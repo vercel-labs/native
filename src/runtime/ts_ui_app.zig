@@ -51,11 +51,13 @@
 //! collection through `status_items_fn`. Both keep shell, presentation, and
 //! menu live. `windows(model): readonly WindowDescriptor[]` owns the
 //! model-declared secondary-window set through `windows_fn`; the launcher or
-//! hand wiring supplies the statically compiled `window_view` registry. In
-//! hand wiring, empty singular shell fields inherit the static `status_item`
-//! options. The two
-//! seams the core owns — `update_fx` and
-//! `init_fx` — are stamped by this adapter and must be left null.
+//! hand wiring supplies the statically compiled `window_view` registry. An
+//! exported `webPanes(model): readonly WebPane[]` helper owns live webview
+//! snap/navigation through `web_panes` (label, anchor, url, reloadToken —
+//! the UiApp `WebViewPane` consumer shape). In hand wiring, empty singular
+//! shell fields inherit the static `status_item` options. The two seams the
+//! core owns — `update_fx` and `init_fx` — are stamped by this adapter and
+//! must be left null.
 //!
 //! `Options.sync` is deliberately unsupported: it mutates the model in
 //! place, which cannot exist for a committed graph. TS apps keep
@@ -454,6 +456,16 @@ pub fn TsUiApp(comptime core: type) type {
                 comptime validateWindowsHelper();
                 stamped.windows_fn = windowsAdapter;
             }
+            // A webPanes helper snaps scene webviews to canvas anchors and
+            // drives navigation from the committed model (Lexical / Open
+            // Slide / browser-pane patterns).
+            if (comptime @hasDecl(Model, "webPanes")) {
+                if (options.web_panes != null) {
+                    @panic("TsUiApp wires web_panes from the core's webPanes helper - remove the wiring's web_panes");
+                }
+                comptime validateWebPanesHelper();
+                stamped.web_panes = webPanesAdapter;
+            }
             // The core's host-event channels, comptime-detected from its
             // exports (export exists -> wired; every shape mismatch is a
             // teaching compile error in the adapter below). A wiring that
@@ -521,6 +533,75 @@ pub fn TsUiApp(comptime core: type) type {
         fn themePackAdapter(model: *const Model) canvas.ThemePack {
             const pack = model.themePack();
             return canvas.ThemePack.fromName(@tagName(pack)).?;
+        }
+
+        fn webPanesAdapter(model: *const Model, out: []App.WebViewPane) usize {
+            const params = @typeInfo(@TypeOf(Model.webPanes)).@"fn".params;
+            const panes = if (comptime params.len == 1)
+                model.webPanes()
+            else
+                model.webPanes(core.rt.frameAllocator());
+            var count: usize = 0;
+            for (panes) |pane_ptr| {
+                if (count >= out.len) break;
+                const pane = if (comptime @typeInfo(@TypeOf(pane_ptr)) == .pointer)
+                    pane_ptr.*
+                else
+                    pane_ptr;
+                const reload_raw = pane.reloadToken;
+                var reload: u64 = 0;
+                if (reload_raw >= 0) {
+                    if (reload_raw <= std.math.maxInt(u64)) {
+                        reload = @intCast(reload_raw);
+                    }
+                }
+                out[count] = .{
+                    .label = pane.label,
+                    .anchor = if (pane.anchor.len == 0) null else pane.anchor,
+                    .url = pane.url,
+                    .reload_token = reload,
+                };
+                count += 1;
+            }
+            return count;
+        }
+
+        fn validateWebPanesHelper() void {
+            const teaching = "TsUiApp: webPanes must be exported from core.ts as webPanes(model: Model): readonly WebPane[], where WebPane is { label, anchor, url, reloadToken }";
+            const helper_info = @typeInfo(@TypeOf(Model.webPanes));
+            if (helper_info != .@"fn") @compileError(teaching);
+            const function = helper_info.@"fn";
+            if (function.params.len < 1 or function.params[0].type == null or function.params[0].type.? != *const Model) {
+                @compileError(teaching);
+            }
+            if (function.params.len > 1) {
+                if (function.params.len != 2 or function.params[1].type == null or
+                    function.params[1].type.? != std.mem.Allocator or
+                    !@hasDecl(core, "rt") or !@hasDecl(core.rt, "frameAllocator"))
+                {
+                    @compileError(teaching);
+                }
+            }
+            const Return = function.return_type orelse @compileError(teaching);
+            const return_info = @typeInfo(Return);
+            if (return_info != .pointer or return_info.pointer.size != .slice or !return_info.pointer.is_const) {
+                @compileError(teaching);
+            }
+            const Elem = return_info.pointer.child;
+            const Pane = if (@typeInfo(Elem) == .pointer) @typeInfo(Elem).pointer.child else Elem;
+            const PaneRecord = statusItemRecordType(Pane, teaching);
+            if (!@hasField(PaneRecord, "label") or !@hasField(PaneRecord, "anchor") or
+                !@hasField(PaneRecord, "url") or !@hasField(PaneRecord, "reloadToken"))
+            {
+                @compileError(teaching);
+            }
+            if (@FieldType(PaneRecord, "label") != []const u8 or
+                @FieldType(PaneRecord, "anchor") != []const u8 or
+                @FieldType(PaneRecord, "url") != []const u8 or
+                !statusItemNumericType(@FieldType(PaneRecord, "reloadToken")))
+            {
+                @compileError(teaching);
+            }
         }
 
         fn validateThemePackHelper() void {

@@ -32,6 +32,9 @@
 //!                    install-time icon/click hooks and live menu-bar
 //!                    presentation + rows; the adapter patches the two
 //!                    live parts independently after committed updates.
+//!   web panes        a core exporting `webPanes(model)` snaps scene
+//!                    webviews to canvas anchors and drives navigation
+//!                    (label / anchor / url / reloadToken).
 //!   host events      the adapter wires the core's opt-in channels from
 //!                    its exports (export exists -> wired): `frameMsg`
 //!                    (presented frames), `keyMsg` (the app-level key
