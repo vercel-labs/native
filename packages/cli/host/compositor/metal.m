@@ -978,6 +978,15 @@ static CompBackend *mt_backend_with_layer(void *layer) {
   return b;
 }
 
+/** Whether the backend hands each drawn frame to the presenter thread, which is where the wait
+ *  for a drawable and the display happens: the thread that runs the page has no present to block
+ *  on, so a frame loop can start each frame on the display's refresh. */
+int mt_presenter_active(CompBackend *b) {
+  if (b == NULL) return 0;
+  MtBackend *m = impl_of(b);
+  return m != nil && m.presenterOn;
+}
+
 CompBackend *comp_metal_backend(void) { return mt_backend_with_layer(NULL); }
 
 CompBackend *comp_metal_backend_for_layer(void *layer) { return mt_backend_with_layer(layer); }

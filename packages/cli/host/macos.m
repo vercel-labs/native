@@ -8218,11 +8218,19 @@ static void present_mark(const char *what) {
 
 /** Whether a canvas in the window presents through GL, whose swap waits for the display itself. */
 int32_t host_gl_window(void) {
+  int gl = 0;
   for (int i = 0; i < g_canvas_count; i++) {
     Canvas *c = g_canvases[i];
-    if (c != NULL && c->gl != NULL) return 1;
+    if (c != NULL && c->gl != NULL) {
+      gl = 1;
+      break;
+    }
   }
-  return 0;
+  // A compositing window hands a finished frame to the presenter thread, and that thread is where
+  // the wait for the display happens: the frame loop has no present to block on here, so it can
+  // start each frame on the display's refresh as a window without GL does.
+  if (gl && g_window_backend != NULL && mt_presenter_active(g_window_backend)) return 0;
+  return gl;
 }
 
 @implementation NativeView
@@ -8833,6 +8841,9 @@ void host_open(double width, double height, const uint8_t *title, size_t title_l
       if (ml.device != nil) {
         ml.pixelFormat = MTLPixelFormatBGRA8Unorm;
         ml.framebufferOnly = YES;
+        // Three drawables, as a browser's compositor keeps: one on the display, one waiting for
+        // its refresh, and one for the next frame, so feeding a frame never waits for the display.
+        ml.maximumDrawableCount = 3;
         ml.opaque = YES;
         ml.contentsScale = g_window.backingScaleFactor;
         ml.drawableSize = CGSizeMake(width * ml.contentsScale, height * ml.contentsScale);
