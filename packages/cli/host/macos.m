@@ -4114,12 +4114,104 @@ void host_canvas_draw_image(int32_t id, int32_t imageId, double dx, double dy, d
 // Draws a canvas's bitmap into a canvas: the source rect (bitmap pixels) into the dest rect,
 // under the destination's transform, with its globalAlpha and blend mode already on the context.
 // A canvas drawn into itself reads the bitmap it had before the draw.
+/**
+ * A 1:1 blit of one canvas onto another at a uniform alpha, onto an unclipped canvas. The source
+ * pixels are already in the destination's layout, so the blend is a pair of table multiplies
+ * rather than a trip through the drawing engine's image pipeline. Canvas space is y down and the
+ * bitmap is y up, so rows are mirrored on the way in. Returns 1 when it painted the rect.
+ */
+static int canvas_over_tile(Canvas *c, Canvas *src, long x, long y, long w, long h,
+                            long sx, long sy) {
+  if (CGBitmapContextGetBitsPerPixel(c->ctx) != 32) return 0;
+  if (CGBitmapContextGetBitsPerPixel(src->ctx) != 32) return 0;
+  if (CGBitmapContextGetAlphaInfo(c->ctx) != kCGImageAlphaPremultipliedLast) return 0;
+  if (CGBitmapContextGetAlphaInfo(src->ctx) != kCGImageAlphaPremultipliedLast) return 0;
+  if ((CGBitmapContextGetBitmapInfo(c->ctx) & kCGBitmapByteOrderMask) !=
+      (CGBitmapContextGetBitmapInfo(src->ctx) & kCGBitmapByteOrderMask)) return 0;
+  // Both bitmaps hold everything drawn so far once their contexts are flushed.
+  CGContextFlush(c->ctx);
+  CGContextFlush(src->ctx);
+  uint8_t *d = (uint8_t *)CGBitmapContextGetData(c->ctx);
+  const uint8_t *s = (const uint8_t *)CGBitmapContextGetData(src->ctx);
+  if (!d || !s) return 0;
+  size_t dRow = CGBitmapContextGetBytesPerRow(c->ctx);
+  size_t sRow = CGBitmapContextGetBytesPerRow(src->ctx);
+  // The alpha the canvas draws at, and the two integer divides the blend is made of: the source
+  // scaled by that alpha, and a value laid over the destination at the complement. Both round the
+  // same way the engine's own blend does.
+  unsigned a = (unsigned)lround(c->alpha * 255.0);
+  static uint8_t by_alpha[256];
+  static uint8_t by_inverse[256][256];
+  static int tables_alpha = -1;
+  static int tables_ready = 0;
+  if ((int)a != tables_alpha) {
+    for (unsigned v = 0; v < 256; v++) by_alpha[v] = (uint8_t)((v * a + 127u) / 255u);
+    tables_alpha = (int)a;
+  }
+  if (!tables_ready) {
+    for (unsigned k = 0; k < 256; k++) {
+      for (unsigned v = 0; v < 256; v++) by_inverse[k][v] = (uint8_t)((v * k + 127u) / 255u);
+    }
+    tables_ready = 1;
+  }
+  size_t dH = (size_t)c->h;
+  for (long row = 0; row < h; row++) {
+    // Canvas space and the bitmap agree row for row: the context's flip and the bitmap's own
+    // bottom-up rows cancel.
+    uint8_t *dp = d + (size_t)(y + row) * dRow + (size_t)x * 4;
+    const uint8_t *sp = s + (size_t)(sy + row) * sRow + (size_t)sx * 4;
+    for (long col = 0; col < w; col++) {
+      unsigned sa = by_alpha[sp[3]];
+      if (sa == 0) {
+        sp += 4;
+        dp += 4;
+        continue;
+      }
+      unsigned k = 255u - sa;
+      unsigned r = by_alpha[sp[0]] + by_inverse[k][dp[0]];
+      unsigned g = by_alpha[sp[1]] + by_inverse[k][dp[1]];
+      unsigned b = by_alpha[sp[2]] + by_inverse[k][dp[2]];
+      unsigned oa = sa + by_inverse[k][dp[3]];
+      dp[0] = (uint8_t)(r > 255u ? 255u : r);
+      dp[1] = (uint8_t)(g > 255u ? 255u : g);
+      dp[2] = (uint8_t)(b > 255u ? 255u : b);
+      dp[3] = (uint8_t)(oa > 255u ? 255u : oa);
+      sp += 4;
+      dp += 4;
+    }
+  }
+  return 1;
+}
+
 void host_canvas_draw_canvas(int32_t id, int32_t sourceId, double dx, double dy, double dw, double dh,
                              double sx, double sy, double sw, double sh, double smooth) {
   Canvas *c = canvas_at(id);
   Canvas *src = canvas_at(sourceId);
   if (!c || !c->ctx || !src || !src->ctx) return;
   if (!(dw > 0) || !(dh > 0) || !(sw > 0) || !(sh > 0)) return;
+
+  // A 1:1 blit at a uniform alpha onto an unclipped canvas: the pixels are already in the
+  // destination's layout, so the engine's image pipeline is not needed to blend them. A canvas
+  // drawn onto itself can overlap, which this blend cannot do; that case keeps the engine's copy.
+  if (c != src && smooth <= 0.5 && c->composite == 0 && c->alpha < 1 && dw == sw && dh == sh &&
+      dx == (double)(long)dx && dy == (double)(long)dy && sx == (double)(long)sx &&
+      sy == (double)(long)sy) {
+    CGAffineTransform m = CGContextGetCTM(c->ctx);
+    int identity = fabs(m.a - c->base.a) < 1e-6 && fabs(m.b - c->base.b) < 1e-6 &&
+                   fabs(m.c - c->base.c) < 1e-6 && fabs(m.d - c->base.d) < 1e-6 &&
+                   fabs(m.tx - c->base.tx) < 1e-6 && fabs(m.ty - c->base.ty) < 1e-6;
+    CGRect clip = CGContextGetClipBoundingBox(c->ctx);
+    long x = (long)dx, y = (long)dy, w = (long)dw, h = (long)dh;
+    long ux = (long)sx, uy = (long)sy;
+    if (identity && clip.origin.x <= 0 && clip.origin.y <= 0 &&
+        clip.origin.x + clip.size.width >= c->w && clip.origin.y + clip.size.height >= c->h &&
+        x >= 0 && y >= 0 && x + w <= (long)c->w && y + h <= (long)c->h &&
+        ux >= 0 && uy >= 0 && ux + w <= (long)src->w && uy + h <= (long)src->h &&
+        canvas_over_tile(c, src, x, y, w, h, ux, uy)) {
+      canvas_changed(c);
+      return;
+    }
+  }
   CGContextFlush(src->ctx);
   CGImageRef img = src->image;
   int created = 0;
