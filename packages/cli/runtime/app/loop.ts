@@ -8,6 +8,7 @@ import { hostEventPhase, hostGlWindow, hostRefreshInterval, hostPoll, hostUntilR
 import { pumpImages } from "../images.ts";
 import { messageDelivered, openedWindowClosed, pollSystemSettings, reportUncaughtError, requestQuit, runFrameCallbacks, windowBlurred, windowFocused, windowMoved, windowResized } from "../window.ts";
 import { setClock } from "../animation.ts";
+import { frameTimes } from "../frame-times.ts";
 import { rasterScale } from "../device.ts";
 import { usesDisplaySchedule } from "./refresh.ts";
 import { hostComposition, hostKey, hostKeyUp } from "./keyboard.ts";
@@ -152,6 +153,9 @@ function tickOnce(): void {
     }
     if (performance.now() >= nextFrameAt) break;
   }
+  // Where this frame began against the display's next refresh, for NATIVE_FRAME_TIMES: a frame
+  // that starts late has that much less of the period left to finish in.
+  if (frameTimes.on) frameTimes.startUntil = hostUntilRefresh();
   const focused = focusState.el;
   if (focused instanceof HTMLInputElement || (focused !== null && editingHostFor(focused) !== null)) {
     const visible = Math.floor((Date.now() - blink.last) / 530) % 2 === 0;

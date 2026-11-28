@@ -41,6 +41,8 @@ typedef struct {
 @property(nonatomic) int state;
 @property(nonatomic) int width;
 @property(nonatomic) int height;
+// Which frame of the window this stage holds, so a present line names the frame it carried.
+@property(nonatomic) int serial;
 @property(nonatomic, strong) id<MTLTexture> texture;
 @end
 
@@ -83,6 +85,8 @@ typedef struct {
 @property(nonatomic, strong) NSCondition *stageLock;
 @property(nonatomic, strong) NSMutableArray *stages;
 @property(nonatomic, strong) MtStage *drawing;
+// The frames this window has drawn into a stage, counting from one.
+@property(nonatomic) int frameSeq;
 @property(nonatomic) BOOL quit;
 @property(nonatomic) BOOL presenterDone;
 @property(nonatomic) int framesPresented;
@@ -168,6 +172,18 @@ static int mt_presenter_on(void) {
   return !(env != NULL && env[0] == '0' && env[1] == 0);
 }
 
+/** Whether NATIVE_FRAME_TIMES asks for the present times too: how long the presenter waited for a
+ *  drawable, and when it committed the frame to the display. Same clock as the host's vsync lines,
+ *  so a frame that lands past a refresh reads off the two. */
+static int mt_frame_times(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *env = getenv("NATIVE_FRAME_TIMES");
+    on = env != NULL && env[0] != 0 && strcmp(env, "0") != 0;
+  }
+  return on;
+}
+
 /** Whether the presenter prints its frame and wait counters. */
 static int mt_presenter_debug(void) {
   const char *env = getenv("NATIVE_PRESENTER_DEBUG");
@@ -242,6 +258,7 @@ static MtStage *mt_stage_take(MtBackend *m, int w, int h) {
   }
   if (pick != nil) {
     pick.state = 1;
+    pick.serial = ++m.frameSeq;
     if (pick.texture == nil || pick.width != w || pick.height != h) {
       id<MTLTexture> t = mt_make_texture(m, w, h, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
       if (t == nil) {
@@ -460,6 +477,9 @@ static int mt_present_stage(MtBackend *m, MtStage *s) {
   [enc setFragmentTexture:s.texture atIndex:0];
   [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
   [enc endEncoding];
+  if (mt_frame_times()) {
+    fprintf(stderr, "native: stage %d draw ca=%.3f\n", s.serial, CACurrentMediaTime() * 1000.0);
+  }
   [cb presentDrawable:d];
   // The stage is free again once the GPU has read it: until then the page would be drawing
   // into a texture this pass is still copying out of.
@@ -477,6 +497,10 @@ static int mt_present_stage(MtBackend *m, MtStage *s) {
     [mm.stageLock unlock];
   }];
   [cb commit];
+  if (mt_frame_times()) {
+    fprintf(stderr, "native: stage %d present wait=%.3f acquire=%.3f commit=%.3f\n", s.serial,
+            waited, started + waited, CACurrentMediaTime() * 1000.0);
+  }
   [m.stageLock lock];
   m.framesPresented++;
   m.drawableWaitMs += waited;
@@ -609,6 +633,10 @@ static void mt_pass_begin(CompBackend *b, int target, int w, int h, uint32_t bac
     m.drawable = [m.layer nextDrawable];
     [m.stageLock lock];
     double waited = CACurrentMediaTime() * 1000.0 - started;
+    if (mt_frame_times()) {
+      fprintf(stderr, "native: drawable wait=%.3f acquire=%.3f\n", waited,
+              CACurrentMediaTime() * 1000.0);
+    }
     m.framesPresented++;
     m.drawableWaitMs += waited;
     if (waited > m.drawableWaitMax) m.drawableWaitMax = waited;
