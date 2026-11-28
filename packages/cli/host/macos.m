@@ -100,6 +100,9 @@ typedef struct {
   double q[8];
   // An alpha a later frame may set on a composited opacity group without re-recording its spec.
   int alpha_override;
+  // A backdrop effect whose filtered backdrop the compositor supplies: its own raster holds the
+  // element alone.
+  int skip_backdrop;
   double alpha;
   char *text;
   size_t len;
@@ -6941,80 +6944,79 @@ static void drop_shadow(unsigned char *px, size_t w, size_t h, size_t stride, co
 }
 
 /** The filter chain, in order: each function takes the whole layer as its input. */
+/** The colour matrix a filter function applies, if it is one: 20 numbers on straight colour (see
+ *  color_matrix). Answers 0 for a blur or a shadow, which aren't a colour change. */
+static int filter_matrix(const FilterOp *op, double *m) {
+  switch (op->kind) {
+    case FK_BRIGHTNESS:
+      matrix_identity(m);
+      m[0] = m[6] = m[12] = op->a;
+      return 1;
+    case FK_CONTRAST:
+      matrix_identity(m);
+      m[0] = m[6] = m[12] = op->a;
+      m[4] = m[9] = m[14] = 0.5 - 0.5 * op->a;
+      return 1;
+    case FK_GRAYSCALE: {
+      double t = 1 - op->a;
+      matrix_identity(m);
+      m[0] = 0.2126 + 0.7874 * t; m[1] = 0.7152 - 0.7152 * t; m[2] = 0.0722 - 0.0722 * t;
+      m[5] = 0.2126 - 0.2126 * t; m[6] = 0.7152 + 0.2848 * t; m[7] = 0.0722 - 0.0722 * t;
+      m[10] = 0.2126 - 0.2126 * t; m[11] = 0.7152 - 0.7152 * t; m[12] = 0.0722 + 0.9278 * t;
+      return 1;
+    }
+    case FK_HUE_ROTATE: {
+      double c = cos(op->a), s = sin(op->a);
+      matrix_identity(m);
+      m[0] = 0.213 + c * 0.787 - s * 0.213; m[1] = 0.715 - c * 0.715 - s * 0.715;
+      m[2] = 0.072 - c * 0.072 + s * 0.928;
+      m[5] = 0.213 - c * 0.213 + s * 0.143; m[6] = 0.715 + c * 0.285 + s * 0.140;
+      m[7] = 0.072 - c * 0.072 - s * 0.283;
+      m[10] = 0.213 - c * 0.213 - s * 0.787; m[11] = 0.715 - c * 0.715 + s * 0.715;
+      m[12] = 0.072 + c * 0.928 + s * 0.072;
+      return 1;
+    }
+    case FK_INVERT:
+      matrix_identity(m);
+      m[0] = m[6] = m[12] = 1 - 2 * op->a;
+      m[4] = m[9] = m[14] = op->a;
+      return 1;
+    case FK_OPACITY:
+      matrix_identity(m);
+      m[18] = op->a;
+      return 1;
+    case FK_SATURATE: {
+      double s = op->a;
+      matrix_identity(m);
+      m[0] = 0.213 + 0.787 * s; m[1] = 0.715 - 0.715 * s; m[2] = 0.072 - 0.072 * s;
+      m[5] = 0.213 - 0.213 * s; m[6] = 0.715 + 0.285 * s; m[7] = 0.072 - 0.072 * s;
+      m[10] = 0.213 - 0.213 * s; m[11] = 0.715 - 0.715 * s; m[12] = 0.072 + 0.928 * s;
+      return 1;
+    }
+    case FK_SEPIA: {
+      double t = 1 - op->a;
+      matrix_identity(m);
+      m[0] = 0.393 + 0.607 * t; m[1] = 0.769 - 0.769 * t; m[2] = 0.189 - 0.189 * t;
+      m[5] = 0.349 - 0.349 * t; m[6] = 0.686 + 0.314 * t; m[7] = 0.168 - 0.168 * t;
+      m[10] = 0.272 - 0.272 * t; m[11] = 0.534 - 0.534 * t; m[12] = 0.131 + 0.869 * t;
+      return 1;
+    }
+    default:
+      return 0;
+  }
+}
+
+/** The filter chain, in order: each function takes the whole layer as its input. */
 static void apply_filters(LayerBitmap *b, const FilterOp *ops, int count, double scale) {
   for (int i = 0; i < count; i++) {
     const FilterOp *op = &ops[i];
     double m[20];
-    switch (op->kind) {
-      case FK_BLUR:
-        gauss_blur(b->px, b->w, b->h, b->stride, op->a * scale);
-        break;
-      case FK_BRIGHTNESS:
-        matrix_identity(m);
-        m[0] = m[6] = m[12] = op->a;
-        color_matrix(b->px, b->w, b->h, b->stride, m);
-        break;
-      case FK_CONTRAST:
-        matrix_identity(m);
-        m[0] = m[6] = m[12] = op->a;
-        m[4] = m[9] = m[14] = 0.5 - 0.5 * op->a;
-        color_matrix(b->px, b->w, b->h, b->stride, m);
-        break;
-      case FK_GRAYSCALE: {
-        double t = 1 - op->a;
-        matrix_identity(m);
-        m[0] = 0.2126 + 0.7874 * t; m[1] = 0.7152 - 0.7152 * t; m[2] = 0.0722 - 0.0722 * t;
-        m[5] = 0.2126 - 0.2126 * t; m[6] = 0.7152 + 0.2848 * t; m[7] = 0.0722 - 0.0722 * t;
-        m[10] = 0.2126 - 0.2126 * t; m[11] = 0.7152 - 0.7152 * t; m[12] = 0.0722 + 0.9278 * t;
-        color_matrix(b->px, b->w, b->h, b->stride, m);
-        break;
-      }
-      case FK_HUE_ROTATE: {
-        double c = cos(op->a), s = sin(op->a);
-        matrix_identity(m);
-        m[0] = 0.213 + c * 0.787 - s * 0.213; m[1] = 0.715 - c * 0.715 - s * 0.715;
-        m[2] = 0.072 - c * 0.072 + s * 0.928;
-        m[5] = 0.213 - c * 0.213 + s * 0.143; m[6] = 0.715 + c * 0.285 + s * 0.140;
-        m[7] = 0.072 - c * 0.072 - s * 0.283;
-        m[10] = 0.213 - c * 0.213 - s * 0.787; m[11] = 0.715 - c * 0.715 + s * 0.715;
-        m[12] = 0.072 + c * 0.928 + s * 0.072;
-        color_matrix(b->px, b->w, b->h, b->stride, m);
-        break;
-      }
-      case FK_INVERT:
-        matrix_identity(m);
-        m[0] = m[6] = m[12] = 1 - 2 * op->a;
-        m[4] = m[9] = m[14] = op->a;
-        color_matrix(b->px, b->w, b->h, b->stride, m);
-        break;
-      case FK_OPACITY:
-        matrix_identity(m);
-        m[18] = op->a;
-        color_matrix(b->px, b->w, b->h, b->stride, m);
-        break;
-      case FK_SATURATE: {
-        double s = op->a;
-        matrix_identity(m);
-        m[0] = 0.213 + 0.787 * s; m[1] = 0.715 - 0.715 * s; m[2] = 0.072 - 0.072 * s;
-        m[5] = 0.213 - 0.213 * s; m[6] = 0.715 + 0.285 * s; m[7] = 0.072 - 0.072 * s;
-        m[10] = 0.213 - 0.213 * s; m[11] = 0.715 - 0.715 * s; m[12] = 0.072 + 0.928 * s;
-        color_matrix(b->px, b->w, b->h, b->stride, m);
-        break;
-      }
-      case FK_SEPIA: {
-        double t = 1 - op->a;
-        matrix_identity(m);
-        m[0] = 0.393 + 0.607 * t; m[1] = 0.769 - 0.769 * t; m[2] = 0.189 - 0.189 * t;
-        m[5] = 0.349 - 0.349 * t; m[6] = 0.686 + 0.314 * t; m[7] = 0.168 - 0.168 * t;
-        m[10] = 0.272 - 0.272 * t; m[11] = 0.534 - 0.534 * t; m[12] = 0.131 + 0.869 * t;
-        color_matrix(b->px, b->w, b->h, b->stride, m);
-        break;
-      }
-      case FK_DROP_SHADOW:
-        drop_shadow(b->px, b->w, b->h, b->stride, op, scale);
-        break;
-      default:
-        break;
+    if (op->kind == FK_BLUR) {
+      gauss_blur(b->px, b->w, b->h, b->stride, op->a * scale);
+    } else if (op->kind == FK_DROP_SHADOW) {
+      drop_shadow(b->px, b->w, b->h, b->stride, op, scale);
+    } else if (filter_matrix(op, m)) {
+      color_matrix(b->px, b->w, b->h, b->stride, m);
     }
   }
 }
@@ -7198,6 +7200,9 @@ static void apply_backdrop(CGContextRef ctx, const Cmd *c, const EffectSpec *spe
                            const Cmd *clip) {
   unsigned char *base = CGBitmapContextGetData(ctx);
   if (!base || spec->bcount == 0) return;
+  // A compositor chunk draws the element over the backdrop its backend filtered: this raster is
+  // the element alone.
+  if (c->skip_backdrop) return;
   // The filter is part of the element's painting: an element faded to nothing paints nothing, and
   // its backdrop filter must not leave the filtered backdrop behind.
   if (!(spec->alpha > 0)) return;
@@ -10946,6 +10951,9 @@ static int metal_cmd_view(void *ctx, int list_id, int index, CompCmdView *out) {
       out->simple = spec.count == 0 && spec.bcount == 0 && spec.blend == 0;
       // A backdrop filter shows the pixels behind it, so a mask that holds one stays whole.
       out->backdrop = spec.bcount != 0;
+      // A filter or opacity group can be rastered as a chunk; a blend mode cannot, since it needs
+      // the pixels under it.
+      out->effect_chunk = spec.blend == 0 && !out->simple;
       return 1;
     }
     case CMD_UNCLIP:
@@ -11554,6 +11562,133 @@ static CompRect chunk_region(const CompWalkChunk *c, const CompMatrix *m, int pw
   if (y1 > ph) y1 = ph;
   if (x1 <= x0 || y1 <= y0) return (CompRect){0, 0, 0, 0};
   return (CompRect){x0, y0, x1 - x0, y1 - y0};
+}
+
+/** out = b * a, for the 4x5 colour matrices color_matrix takes (straight colour, alpha row). */
+static void color_matrix_mul(double *out, const double *b, const double *a) {
+  for (int row = 0; row < 4; row++) {
+    for (int col = 0; col < 4; col++) {
+      double v = 0;
+      for (int k = 0; k < 4; k++) v += b[row * 5 + k] * a[k * 5 + col];
+      out[row * 5 + col] = v;
+    }
+    double v = b[row * 5 + 4];
+    for (int k = 0; k < 4; k++) v += b[row * 5 + k] * a[k * 5 + 4];
+    out[row * 5 + 4] = v;
+  }
+}
+
+/** The colour change a backdrop chain makes, as one matrix in the order the chain names. Answers 0
+ *  when it holds a shadow or anything else the GPU pass can't run. */
+static int chunk_backdrop_color(const EffectSpec *spec, int bcount, double *out) {
+  matrix_identity(out);
+  for (int i = 0; i < bcount; i++) {
+    if (spec->bops[i].kind == FK_BLUR) continue;
+    double m[20];
+    if (!filter_matrix(&spec->bops[i], m)) return 0;
+    double t[20];
+    color_matrix_mul(t, m, out);
+    memcpy(out, t, sizeof(t));
+  }
+  return 1;
+}
+
+/** The backdrop a chunk's element sits over, in device pixels: the blur the chain asks for and the
+ *  colour it leaves. Answers 0 when the chain holds something the GPU pass can't run. */
+static int chunk_backdrop_params(const CompWalkChunk *c, double *sigma, double color[20]) {
+  if (c->list_id >= g_layer_count) return 0;
+  CmdList *l = c->list_id < 0 ? &g_root : &g_layers[c->list_id].list;
+  if ((size_t)c->first >= l->count) return 0;
+  Cmd *eff = &l->cmds[c->first];
+  if (eff->kind != CMD_EFFECT_PUSH) return 0;
+  EffectSpec spec;
+  effect_spec_parse(&spec, eff->text);
+  int bcount = spec.bcount < 0 ? -spec.bcount : spec.bcount;
+  if (bcount <= 0) return 0;
+  // A box faded to nothing paints nothing, backdrop filter included.
+  if (!(spec.alpha > 0)) return 0;
+  double css = 0;
+  for (int i = 0; i < bcount; i++) {
+    if (spec.bops[i].kind == FK_BLUR) css += spec.bops[i].a;
+  }
+  if (!chunk_backdrop_color(&spec, bcount, color)) return 0;
+  // A backdrop filter inside this element's own contents reads the element's layer, not the
+  // frame; the chunk raster can't filter it, so such a frame keeps the flat replay.
+  for (size_t k = (size_t)c->first + 1; k < (size_t)c->first + (size_t)c->count && k < l->count; k++) {
+    if (l->cmds[k].kind != CMD_EFFECT_PUSH || l->cmds[k].text == NULL) continue;
+    EffectSpec inner;
+    effect_spec_parse(&inner, l->cmds[k].text);
+    if (inner.bcount != 0) return 0;
+  }
+  // The chain's lengths are the page's pixels; the chunk's matrix carries the element's own
+  // transform and the device scale, so its determinant gives device pixels per CSS pixel.
+  double mscale = sqrt(fabs(c->m.m[0] * c->m.m[5] - c->m.m[1] * c->m.m[4]));
+  *sigma = css * mscale;
+  return 1;
+}
+
+/** Whether every backdrop chunk of the frame is one the GPU pass can draw. */
+static int chunks_backdrop_ok(const CompWalk *walk) {
+  for (int i = 0; i < walk->count; i++) {
+    double sigma = 0, color[20];
+    if (walk->chunks[i].backdrop && !chunk_backdrop_params(&walk->chunks[i], &sigma, color)) return 0;
+  }
+  return 1;
+}
+
+/** Marks (or unmarks) the effect command of every backdrop chunk: its raster then holds the
+ *  element alone, since the compositor draws the filtered backdrop under it. */
+static void backdrop_chunk_marks(CompWalk *walk, int on) {
+  for (int i = 0; i < walk->count; i++) {
+    const CompWalkChunk *c = &walk->chunks[i];
+    if (!c->backdrop || c->list_id >= g_layer_count) continue;
+    CmdList *l = c->list_id < 0 ? &g_root : &g_layers[c->list_id].list;
+    if ((size_t)c->first < l->count && l->cmds[c->first].kind == CMD_EFFECT_PUSH) {
+      l->cmds[c->first].skip_backdrop = on;
+    }
+  }
+}
+
+/** Draws the backdrop under a chunk's element: the frame's pixels in the element's box, blurred on
+ *  the GPU and drawn back there, cut to the box's border shape. The chunk's own rasters go over it
+ *  afterwards. Answers 0 when the backend could not. */
+static int draw_chunk_backdrop(CompBackend *b, const CompWalkChunk *c, int pw, int ph) {
+  double sigma = 0, color[20];
+  if (!chunk_backdrop_params(c, &sigma, color)) return 0;
+  CmdList *l = c->list_id < 0 ? &g_root : &g_layers[c->list_id].list;
+  Cmd *eff = &l->cmds[c->first];
+  double minx = 0, miny = 0, maxx = 0, maxy = 0;
+  for (int k = 0; k < 4; k++) {
+    double ux = k == 0 || k == 3 ? eff->x : eff->x + eff->w;
+    double uy = k < 2 ? eff->y : eff->y + eff->h;
+    double x = c->m.m[0] * ux + c->m.m[4] * uy + c->m.m[12];
+    double y = c->m.m[1] * ux + c->m.m[5] * uy + c->m.m[13];
+    if (k == 0 || x < minx) minx = x;
+    if (k == 0 || y < miny) miny = y;
+    if (k == 0 || x > maxx) maxx = x;
+    if (k == 0 || y > maxy) maxy = y;
+  }
+  int x0 = (int)floor(minx), y0 = (int)floor(miny);
+  int x1 = (int)ceil(maxx), y1 = (int)ceil(maxy);
+  if (x0 < 0) x0 = 0;
+  if (y0 < 0) y0 = 0;
+  if (x1 > pw) x1 = pw;
+  if (y1 > ph) y1 = ph;
+  if (x1 <= x0 || y1 <= y0) return 1; // nothing on screen to filter
+  // The box's border shape, when it has rounded corners: the filtered backdrop is cut by it.
+  const Cmd *clip = effect_round_clip_list(l->cmds, l->count, (size_t)c->first + 1, (size_t)c->first + c->count, eff, 0);
+  double mscale = sqrt(fabs(c->m.m[0] * c->m.m[5] - c->m.m[1] * c->m.m[4]));
+  float radius = 0.0f;
+  if (clip != NULL) {
+    double r = 0;
+    for (int k = 0; k < 8; k++) if (clip->r[k] > r) r = clip->r[k];
+    radius = (float)(r * mscale);
+  }
+  int taps = (int)ceil(3.0 * sigma);
+  if (taps > 96) taps = 96;
+  if (taps < 0) taps = 0;
+  return b->vt->backdrop_blur(b, (CompRect){x0, y0, x1 - x0, y1 - y0}, (float)sigma, taps, radius,
+                              color);
 }
 
 // ---------------------------------------------------------------------------
@@ -12176,10 +12311,15 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
   comp_walk_set_mask_split(mask_split_wanted(b));
   comp_walk_set_mask_max(MAX_MASK_GROUPS);
   // A backdrop filter reads the pixels the frame has drawn so far, which a chunk's own raster
-  // does not hold, so a frame with one is drawn whole as a flat picture and composited from
-  // that.
+  // can't hold; the compositor can hand a backdrop chunk those pixels through the backend's blur
+  // pass. Without that pass (or for a chain it can't run) the frame keeps the flat picture.
+  const char *no_backdrop_chunks = getenv("NATIVE_NO_BACKDROP_CHUNKS");
+  int backdrop_chunks = no_backdrop_chunks == NULL || no_backdrop_chunks[0] == 0 ||
+                        strcmp(no_backdrop_chunks, "0") == 0;
   int chunked = walk != NULL && comp_walk_nested(&METAL_CHUNK_SOURCE, NULL, scale, walk) &&
-                !g_needs_backdrop;
+                (!g_needs_backdrop ||
+                 (backdrop_chunks && b->vt->backdrop_blur != NULL && chunks_backdrop_ok(walk)));
+  if (chunked) backdrop_chunk_marks(walk, 1);
   if (chunked) mask_groups_collect(walk);
   else g_mask_group_count = 0;
   if (chunked && mask_split_debug_on()) {
@@ -12395,6 +12535,9 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
       // a composited layer; one that only moves keeps every texel as it is.
       int resampled = e->own && (fabs(c->m.m[0] / scale - 1.0) > 1e-4 || fabs(c->m.m[5] / scale - 1.0) > 1e-4 ||
                                  fabs(c->m.m[1]) > 1e-6 || fabs(c->m.m[4]) > 1e-6);
+      // A backdrop filter: the frame under the box, blurred, goes down first; the box's own rasters
+      // paint over it.
+      if (c->backdrop) draw_chunk_backdrop(b, c, pw, ph);
       for (int t = 0; t < e->tex_count; t++) {
         CompRect r = e->tiles[t].rect;
         CompMatrix M;
@@ -12422,6 +12565,7 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
       raster_ms = now_ms() - raster_started;
       waiting = 0;
     }
+    backdrop_chunk_marks(walk, 0);
   } else {
     b->vt->pass_begin(b, into, pw, ph, g_background);
     if (g_flat_tex < 0 || g_flat_w != pw || g_flat_h != ph) {

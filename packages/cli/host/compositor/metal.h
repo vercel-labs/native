@@ -43,6 +43,18 @@ int mt_draw_quad_masked(CompBackend *backend, int content, int mask, CompRect sr
 
 #ifdef __OBJC__
 @class MTLTexture;
+/**
+ * Blurs `src` into `dst` with a separable Gaussian: the horizontal pass writes `tmp`, the vertical
+ * one `dst`. `sigma` is in texels, `taps` how far each side of a texel the kernel reaches.
+ * Answers 0 when the backend has no blur pipeline or a texture is missing.
+ */
+int mt_tex_blur(CompBackend *backend, id<MTLTexture> src, id<MTLTexture> tmp, id<MTLTexture> dst,
+                double sigma, int taps);
+
+/** Blurs a region of the pass's target in place and draws it back over the region, with `color`
+ *  (the 4x5 CSS filter matrix on straight colour, or NULL) applied. */
+int mt_backdrop_blur(CompBackend *b, CompRect rect, float sigma, int taps, float radius,
+                     const double *color);
 #endif
 
 #endif

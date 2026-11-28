@@ -9,6 +9,7 @@ struct Uniforms {
   float2 view;
   float2 flags; // MT_SAMPLE_* bits (metal.m), then unused
   float4 tint;
+  float4 blur; // the blur pass: 1 along y (0 along x), the tap count, the sigma in texels
 };
 struct VOut { float4 pos [[position]]; float2 uv; };
 
@@ -52,4 +53,59 @@ fragment float4 quad_mask_fragment(VOut in [[stage_in]], texture2d<float> conten
   float4 c = content.sample(s, in.uv);
   float a = mask.sample(s, in.uv).a;
   return c * a * u.params.x;
+}
+
+// A separable Gaussian blur: run it twice, once along x and once along y, with `flags.x/y` the
+// direction and `flags.z` the tap count, `params.w` the sigma in texels. It is the pass a blurred
+// line or a blurred backdrop runs on the GPU instead of three box passes over the CPU bitmap.
+fragment float4 blur_fragment(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]],
+                              constant Uniforms &u [[buffer(0)]]) {
+  constexpr sampler lin(coord::normalized, filter::linear, address::clamp_to_edge);
+  float2 texel = float2(1.0f / max(u.params.y, 1.0f), 1.0f / max(u.params.z, 1.0f));
+  float2 dir = float2(1.0f - u.blur.x, u.blur.x);
+  float sigma = max(u.blur.z, 0.5f);
+  int taps = (int)u.blur.y;
+  if (taps < 1) return tex.sample(lin, in.uv);
+  float4 sum = float4(0.0f);
+  float wsum = 0.0f;
+  for (int i = -taps; i <= taps; i++) {
+    float w = exp(-float(i * i) / (2.0f * sigma * sigma));
+    sum += tex.sample(lin, in.uv + dir * texel * float(i)) * w;
+    wsum += w;
+  }
+  return sum / wsum;
+}
+
+// A backdrop filter's colour change: the 4x5 matrix CSS filters are defined as, on straight
+// colour, with the offsets already scaled to 0..1. The backdrop itself has been blurred into the
+// texture already; this draws it over the box with that change and the element's corner shape.
+struct BackdropColor {
+  float4 row0;
+  float4 row1;
+  float4 row2;
+  float4 row3;
+  float4 off;
+};
+
+fragment float4 backdrop_fragment(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]],
+                                  constant Uniforms &u [[buffer(0)]],
+                                  constant BackdropColor &cm [[buffer(1)]]) {
+  constexpr sampler lin(coord::normalized, filter::linear, address::clamp_to_edge);
+  if (u.params.w > 0.0f) {
+    float2 size = float2(u.params.y, u.params.z);
+    float2 p = in.uv * size;
+    float2 q = abs(p - size * 0.5f) - (size * 0.5f - u.params.w);
+    if (max(q.x, q.y) > 0.0f) discard_fragment();
+  }
+  float4 c = tex.sample(lin, in.uv);
+  // The matrices are defined on straight colour; a transparent pixel keeps its alpha.
+  if (c.a <= 0.0f) return float4(0.0f);
+  float3 s = c.rgb / c.a;
+  float4 o;
+  o.x = dot(cm.row0.xyz, s) + cm.row0.w * c.a + cm.off.x;
+  o.y = dot(cm.row1.xyz, s) + cm.row1.w * c.a + cm.off.y;
+  o.z = dot(cm.row2.xyz, s) + cm.row2.w * c.a + cm.off.z;
+  o.w = dot(cm.row3.xyz, s) + cm.row3.w * c.a + cm.off.w;
+  o = clamp(o, 0.0f, 1.0f);
+  return float4(o.rgb * o.a, o.a) * u.tint * u.params.x;
 }
