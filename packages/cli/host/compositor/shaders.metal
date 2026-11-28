@@ -94,8 +94,12 @@ fragment float4 backdrop_fragment(VOut in [[stage_in]], texture2d<float> tex [[t
   if (u.params.w > 0.0f) {
     float2 size = float2(u.params.y, u.params.z);
     float2 p = in.uv * size;
-    float2 q = abs(p - size * 0.5f) - (size * 0.5f - u.params.w);
-    if (max(q.x, q.y) > 0.0f) discard_fragment();
+    // The corner radius is measured in the blurred texture's texels, and the box is not square
+    // there, so each axis has its own: params.w along x, flags.x along y.
+    float2 r = float2(u.params.w, u.flags.x > 0.0f ? u.flags.x : u.params.w);
+    float2 q = abs(p - size * 0.5f) - (size * 0.5f - r);
+    float2 qn = q / r;
+    if (max(qn.x, qn.y) > 0.0f && length(max(qn, 0.0f)) > 1.0f) discard_fragment();
   }
   float4 c = tex.sample(lin, in.uv);
   // The matrices are defined on straight colour; a transparent pixel keeps its alpha.

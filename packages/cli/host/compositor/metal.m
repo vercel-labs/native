@@ -632,8 +632,10 @@ int mt_backdrop_blur(CompBackend *b, CompRect rect, float sigma, int taps, float
   u.params[0] = 1.0f;
   u.params[1] = (float)sw;
   u.params[2] = (float)sh;
-  // The corner radius is a device-pixel length; the source here is the small texture.
+  // The corner radius is a device-pixel length; the source here is the small texture, whose x and y
+  // scales differ when the box is not square, so each axis has its own radius.
   u.params[3] = radius > 0.0f ? radius * (float)sw / (float)rect.w : 0.0f;
+  u.flags[0] = radius > 0.0f ? radius * (float)sh / (float)rect.h : 0.0f;
   u.view[0] = (float)tw;
   u.view[1] = (float)th;
   u.tint[0] = u.tint[1] = u.tint[2] = u.tint[3] = 1.0f;

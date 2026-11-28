@@ -11675,18 +11675,33 @@ static int draw_chunk_backdrop(CompBackend *b, const CompWalkChunk *c, int pw, i
   if (x1 > pw) x1 = pw;
   if (y1 > ph) y1 = ph;
   if (x1 <= x0 || y1 <= y0) return 1; // nothing on screen to filter
-  // The box's border shape, when it has rounded corners: the filtered backdrop is cut by it.
-  const Cmd *clip = effect_round_clip_list(l->cmds, l->count, (size_t)c->first + 1, (size_t)c->first + c->count, eff, 0);
+  // The box's border shape, when it has rounded corners: the filtered backdrop is cut by it. The
+  // chunk's own clips hold the shape the element paints under, with the radius already in device
+  // pixels; a box whose radius comes from a clip inside it is covered by the command scan.
   double mscale = sqrt(fabs(c->m.m[0] * c->m.m[5] - c->m.m[1] * c->m.m[4]));
   float radius = 0.0f;
-  if (clip != NULL) {
-    double r = 0;
-    for (int k = 0; k < 8; k++) if (clip->r[k] > r) r = clip->r[k];
-    radius = (float)(r * mscale);
+  for (int k = c->clip_count - 1; k >= 0; k--) {
+    if (c->clips[k].r > 0) {
+      radius = (float)c->clips[k].r;
+      break;
+    }
+  }
+  if (radius == 0.0f) {
+    const Cmd *clip = effect_round_clip_list(l->cmds, l->count, (size_t)c->first + 1,
+                                             (size_t)c->first + c->count, eff, 0);
+    if (clip != NULL) {
+      double r = 0;
+      for (int k = 0; k < 8; k++) if (clip->r[k] > r) r = clip->r[k];
+      radius = (float)(r * mscale);
+    }
   }
   int taps = (int)ceil(3.0 * sigma);
   if (taps > 96) taps = 96;
   if (taps < 0) taps = 0;
+  // CSS clips the backdrop image to the element's border box, and the blur's edge pixels extend
+  // from that box, so the pass reads the box alone. Sampling the page past it pulls in content the
+  // element does not cover: where a neighbour's colour ends at the box's right or bottom edge it
+  // darkens a band inside the edge, which Chrome's frame does not have.
   return b->vt->backdrop_blur(b, (CompRect){x0, y0, x1 - x0, y1 - y0}, (float)sigma, taps, radius,
                               color);
 }
