@@ -128,6 +128,43 @@ promise_test(async function () {
 }, "an editing host takes focus");
 </script>`));
 
+// A focus that changes the layout — a :focus rule, or a handler that moves something — is laid
+// out in the frame it applied: the frame's observers measure the new boxes, not the old ones.
+writeFileSync(join(root, "pages", "focus-layout.html"), page("focus layout", `<style>#i { width: 20px; padding: 0; border: 0; } #i:focus { width: 120px; }</style>
+<input id="i" autofocus>
+<script>
+${SETTLE}
+var widths = [];
+var seen = new ResizeObserver(function (entries) {
+  for (var k = 0; k < entries.length; k++) widths.push(Math.round(entries[k].contentRect.width));
+});
+seen.observe(document.getElementById("i"));
+promise_test(async function () {
+  await settle();
+  assert_equals(document.activeElement.id, "i", "the autofocus element took the focus");
+  assert_equals(widths[0], 120, "the first frame the observer heard about is the focused one");
+  seen.disconnect();
+}, "an autofocus that changes the style is laid out in the same frame");
+</script>`));
+
+writeFileSync(join(root, "pages", "focus-handler-layout.html"), page("focus handler layout", `<style>#i { width: 20px; padding: 0; border: 0; }</style>
+<input id="i" autofocus>
+<script>
+${SETTLE}
+var i = document.getElementById("i");
+i.addEventListener("focus", function () { i.style.width = "80px"; });
+var widths = [];
+var seen = new ResizeObserver(function (entries) {
+  for (var k = 0; k < entries.length; k++) widths.push(Math.round(entries[k].contentRect.width));
+});
+seen.observe(i);
+promise_test(async function () {
+  await settle();
+  assert_equals(widths[0], 80, "the frame the handler changed is the one observed");
+  seen.disconnect();
+}, "a focus handler that changes the layout is laid out in the same frame");
+</script>`));
+
 const out = join(root, "results.json");
 const r = spawnSync("node", ["compiler/cli.ts", "wpt", "run", "pages", "--jobs", "1", "--batch", "10", "--out", out], {
   encoding: "utf8",
@@ -145,7 +182,7 @@ function check(name: string, ok: boolean, detail = ""): void {
   if (!ok) failed++;
   console.log(`${ok ? "ok  " : "FAIL"} ${name}${ok || detail === "" ? "" : ` — ${detail}`}`);
 }
-for (const name of ["first", "nonfocusable", "temporal", "reconnect", "late", "hidden", "hidden-wrapper", "not-retried", "contenteditable"]) {
+for (const name of ["first", "nonfocusable", "temporal", "reconnect", "late", "hidden", "hidden-wrapper", "not-retried", "contenteditable", "focus-layout", "focus-handler-layout"]) {
   const got = results.find((x) => x.path === `pages/${name}.html`);
   check(`pages/${name}.html`, got !== undefined && got.status === "pass",
     got === undefined ? "missing" : `${got.status}: ${got.reason ?? ""}`);

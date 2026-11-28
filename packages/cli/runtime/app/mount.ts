@@ -819,7 +819,9 @@ export function frame(): void {
   flushStyleAndLayout();
   // A page's autofocus candidates take focus in this rendering update, once the styles that say
   // whether each one is drawn are resolved and before observers see the frame, as a browser's do.
-  flushAutofocus();
+  // A focus changes the styles (:focus rules) and can move boxes from a focus handler, so the
+  // frame is laid out once more before the observers measure it and the paint reads it.
+  if (flushAutofocus()) flushStyleAndLayout();
   // A focused element that the style change hid loses the focus before anything observes it.
   if (dropFocusIfUnrendered()) flushStyleAndLayout();
   // Sizes and positions are final for this frame, so the observers hear about them after the

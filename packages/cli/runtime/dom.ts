@@ -10885,12 +10885,12 @@ export function hasAutofocusCandidates(): boolean {
  * A candidate that cannot take focus yet stays queued, so one that becomes focusable before the
  * next frame still gets its turn.
  */
-export function flushAutofocus(): void {
-  if (!autofocusDirty) return;
+export function flushAutofocus(): boolean {
+  if (!autofocusDirty) return false;
   autofocusDirty = false;
   const doc = document;
   const list = doc.autofocusCandidates;
-  if (list.length === 0) return;
+  if (list.length === 0) return false;
   doc.autofocusCandidates = [];
   for (const el of list) {
     if (!el.isConnected) continue;
@@ -10899,8 +10899,9 @@ export function flushAutofocus(): void {
     // first flush, as a script that makes it focusable while the page parses does.
     if (!el.isFocusable || !isRenderedForFocus(el)) continue;
     setFocus(el, false);
-    return;
+    return true;
   }
+  return false;
 }
 
 /** Queues the autofocus attributes a mounted page begins with, in tree order: the order a browser's
