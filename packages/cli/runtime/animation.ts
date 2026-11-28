@@ -1111,6 +1111,7 @@ export function noteComputed(el: Element): void {
     copyBase(el, st);
     st.props.length = 0;
     st.settled = true;
+    for (const a of st.anims) if (a !== null && a.customs.length > 0) dirty.style = true;
     // A run a script started still shows its value: a pseudo-element's style carrier is a
     // display:none child, and the box that paints with it reads the value from its style.
     if (st.script.length > 0) {
@@ -1214,6 +1215,16 @@ function reconcileAnimations(el: Element, st: AnimState): void {
   for (let i = 0; i < names.length; i++) {
     const name = names[i];
     if (name < 0) {
+      // `animation-name: none`: the run that was here is canceled, and one that owned custom
+      // properties asks for the pass that resolves the element without them.
+      const old = i < st.anims.length ? st.anims[i] : null;
+      if (old !== null) {
+        queue("animationcancel", el, "", animNames.name(old.name), old.elapsed - old.delay);
+        const held = old.handle;
+        old.handle = null;
+        abandon(held);
+        if (old.customs.length > 0) dirty.style = true;
+      }
       next.push(null);
       continue;
     }
@@ -1224,7 +1235,9 @@ function reconcileAnimations(el: Element, st: AnimState): void {
     }
     let a = i < st.anims.length ? st.anims[i] : null;
     if (a !== null && a.name !== name) {
-      // The list entry names another animation now, so the one there is canceled.
+      // The list entry names another animation now, so the one there is canceled. A run that
+      // owned custom properties leaves them behind until a pass resolves the element again.
+      if (a.customs.length > 0) dirty.style = true;
       queue("animationcancel", el, "", animNames.name(a.name), a.elapsed - a.delay);
       const held = a.handle;
       a.handle = null;
@@ -1547,6 +1560,7 @@ const ownCustoms: WeakMap<Element, Map<string, string>> = new WeakMap();
 /** Set when a keyframe moved a custom property this frame: its descendants inherit the value. */
 let customsMoved = false;
 
+
 /** Writes the custom properties a run sets at `t` over the element's own values. */
 function applyCustomKeyframes(a: KeyframeRun, t: number, el: Element): void {
   for (const c of a.customs) {
@@ -1617,27 +1631,31 @@ function runProgress(a: KeyframeRun): number | null {
  * that reads one through var() — `color: var(--value)` — is computed from the animated value, as it
  * is in a browser.
  */
-export function applyAnimatedCustoms(el: Element): void {
+export function animatedCustoms(el: Element): Map<string, string> | null {
   const st = states.get(el);
-  if (st === undefined) return;
-  for (const a of st.anims) {
-    if (a === null || a.customs.length === 0 || a.customsCleared) continue;
+  if (st === undefined) return null;
+  let out: Map<string, string> | null = null;
+  const collect = (a: KeyframeRun | null): void => {
+    if (a === null || a.customs.length === 0 || a.customsCleared) return;
     const p = runProgress(a);
-    if (p === null) continue;
+    if (p === null) return;
     for (const c of a.customs) {
       const v = customKeyframeValue(c, p, el, a);
-      if (v !== null) setAnimatedCustom(el, c.name, v);
+      if (v === null) continue;
+      if (out === null) out = new Map();
+      out.set(c.name, v);
     }
-  }
-  for (const a of st.script) {
-    if (a.customs.length === 0) continue;
-    const p = runProgress(a);
-    if (p === null) continue;
-    for (const c of a.customs) {
-      const v = customKeyframeValue(c, p, el, a);
-      if (v !== null) setAnimatedCustom(el, c.name, v);
-    }
-  }
+  };
+  for (const a of st.anims) collect(a);
+  for (const a of st.script) collect(a);
+  return out;
+}
+
+/** Writes the element's animated custom values over its map, for the frame ticks. */
+export function applyAnimatedCustoms(el: Element): void {
+  const values = animatedCustoms(el);
+  if (values === null) return;
+  for (const [name, value] of values) if (setAnimatedCustom(el, name, value)) customsMoved = true;
 }
 
 /** The element's own copy of its custom-property map, made before an animation writes it. */
