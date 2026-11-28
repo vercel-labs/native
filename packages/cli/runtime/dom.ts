@@ -3288,6 +3288,8 @@ export class Node extends EventTarget {
     if (!atomicMove && wasConnected && focusState.el !== null && !focusState.el.isConnected) setFocus(null);
     // A popover that leaves the document closes, going away from the screen it was on.
     if (wasConnected && openPopoverCount > 0) hidePopoversIn(child);
+    // A dialog that leaves it drops off the top layer, its backdrop with it.
+    if (wasConnected && topLayer.length > 0) dropTopLayerIn(child);
     if (wasConnected && CUSTOM_DEFS > 0) disconnectedSubtree(child);
     if (wasConnected && svgDetach.fn !== null) svgDetach.fn(child);
     // A transition doesn't survive the element leaving the document: it is canceled there.
@@ -3382,6 +3384,7 @@ export class Node extends EventTarget {
     this.kids = pseudo;
     this.ownText = "";
     if (wasConnected && openPopoverCount > 0) for (const c of removed) hidePopoversIn(c);
+    if (wasConnected && topLayer.length > 0) for (const c of removed) dropTopLayerIn(c);
     if (wasConnected && CUSTOM_DEFS > 0) for (const c of removed) disconnectedSubtree(c);
     if (wasConnected && svgDetach.fn !== null) for (const c of removed) svgDetach.fn(c);
     // One childList record carries both sides: replace all is a single mutation, as a browser
@@ -6173,6 +6176,9 @@ export class Element extends Node {
     if (tag === "a" || tag === "area") return this.hasAttribute("href") && !this.hasAttribute("disabled");
     if (tag === "input" || tag === "select" || tag === "textarea" || tag === "button" ||
       tag === "iframe" || tag === "summary") return !this.hasAttribute("disabled");
+    // An open dialog takes the focus, which is where its focusing steps put it when nothing
+    // inside can take it.
+    if (tag === "dialog") return this.hasAttribute("open");
     return false;
   }
 
@@ -7519,11 +7525,66 @@ export class HTMLDetailsElement extends HTMLElement {
   }
 }
 
+/** The element a dialog took the focus from, for close() to give it back. */
+const DIALOG_PREVIOUS = new WeakMap<HTMLDialogElement, Element | null>();
+
+/**
+ * The focusing steps a dialog runs when show() or showModal() opens it: the dialog itself when
+ * it carries an autofocus attribute, else the first descendant with one that can take the focus,
+ * else the first descendant Tab reaches, else the first that can take the focus at all, else the
+ * dialog itself. A dialog that is inert, hidden or without a box runs none and changes nothing,
+ * and the focus keeps where it had been.
+ */
+function dialogFocusingSteps(d: HTMLDialogElement): void {
+  // The box decides whether the dialog and its children can take the focus at all, and the style
+  // of the newly open dialog is not worked out yet.
+  flushLayoutHook();
+  if (d.inertRoot() !== null || hiddenByStyle(d) || !isRenderedForFocus(d)) return;
+  const focusable: Element[] = [];
+  const keyboardFocusable: Element[] = [];
+  let autofocus: Element | null = null;
+  const walk = (n: Node): void => {
+    for (const k of n.kids) {
+      if (!k.isElementNode || k.pseudoKind !== P.PE_NONE) continue;
+      const el = k as Element;
+      if (el.sv[P.P_DISPLAY] === P.D_NONE) continue;
+      if (el.isFocusable && isRenderedForFocus(el)) {
+        focusable.push(el);
+        if (el.isTabbable) keyboardFocusable.push(el);
+        if (autofocus === null && el.hasAttribute("autofocus")) autofocus = el;
+      }
+      walk(el);
+    }
+  };
+  walk(d);
+  const from = focusState.el;
+  if (from === null || (from !== d && !d.contains(from))) DIALOG_PREVIOUS.set(d, from);
+  // The dialog's own autofocus attribute names it, ahead of anything inside. Otherwise the focus
+  // goes to the autofocus element, else the first element Tab reaches, else the first element
+  // that can take the focus at all, else the dialog itself.
+  if (d.hasAttribute("autofocus")) setFocus(d);
+  else if (autofocus !== null) setFocus(autofocus);
+  else if (keyboardFocusable.length > 0) setFocus(keyboardFocusable[0]);
+  else if (focusable.length > 0) setFocus(focusable[0]);
+  else setFocus(d);
+}
+
+/** The dialogs showing modally: a dialog that leaves its document stops being one. */
+const MODAL_DIALOGS = new WeakMap<HTMLDialogElement, boolean>();
+
 export class HTMLDialogElement extends HTMLElement {
   get [Symbol.toStringTag](): string { return "HTMLDialogElement"; }
+  /** What close() was given, kept off the IDL attribute so close() never runs a script's setter. */
+  private returnVal = "";
   /** What close() was given, which a script reads after the dialog closes. */
-  returnValue = "";
-  private modal = false;
+  get returnValue(): string {
+    return this.returnVal;
+  }
+  set returnValue(value: any) {
+    // The attribute is a DOMString: null spells "null", and a number its digits.
+    this.returnVal = value === null ? "null" : String(value);
+  }
+
 
   constructor(id: string = "", text: string = "", rules: readonly number[] = [], states: number = 0, inline: boolean = false) {
     super();
@@ -7534,50 +7595,63 @@ export class HTMLDialogElement extends HTMLElement {
   }
   set open(value: boolean) {
     setAttributeFlag(this, "open", value);
-    if (!value && this.modal) {
-      this.modal = false;
+    if (!value && this.isModal) {
+      MODAL_DIALOGS.set(this, false);
       removeFromTopLayer(this);
     }
   }
   /** Whether showModal() opened it, which puts it on top with a ::backdrop under it. */
   get isModal(): boolean {
-    return this.modal;
+    return MODAL_DIALOGS.get(this) === true;
   }
   /**
    * Shows the dialog non-modally. An already-open non-modal dialog stays as it is; a modal one
    * can't become non-modal without closing first.
    */
   show(): void {
-    if (this.modal) {
+    if (this.isModal) {
       throw new Error("InvalidStateError: Failed to execute 'show' on 'HTMLDialogElement': The dialog is already open as a modal dialog.");
     }
     if (this.open) return;
     this.open = true;
+    dialogFocusingSteps(this);
   }
   /** Shows the dialog as a modal dialog, on top of the page with a ::backdrop under it. */
   showModal(): void {
     if (this.open) {
       // A dialog already showing modally stays as it is; one showing non-modally can't become modal.
-      if (this.modal) return;
+      if (this.isModal) return;
       throw new Error("InvalidStateError: Failed to execute 'showModal' on 'HTMLDialogElement': The dialog is already open.");
     }
     if (!this.isConnected) {
       throw new Error("InvalidStateError: Failed to execute 'showModal' on 'HTMLDialogElement': The dialog is not in a document.");
     }
     this.open = true;
-    this.modal = true;
+    MODAL_DIALOGS.set(this, true);
     addToTopLayer(this);
+    dialogFocusingSteps(this);
   }
   /**
    * Closes the dialog. A close event is queued as a task, so a handler never runs inside the call
    * that closed the dialog.
    */
   close(returnValue?: string): void {
-    if (returnValue !== undefined) this.returnValue = returnValue;
+    // A dialog that is not open has nothing to shut: the steps stop before the return value moves.
     if (!this.open) return;
+    if (returnValue !== undefined) this.returnVal = returnValue === null ? "null" : String(returnValue);
+    const focused = focusState.el;
+    // The focus the dialog still holds goes back where the dialog took it from; a focus the page
+    // moved out of the dialog stays where it is.
+    const held = focused !== null && (focused === this || this.contains(focused));
+    const back = DIALOG_PREVIOUS.get(this) ?? null;
+    DIALOG_PREVIOUS.set(this, null);
     this.open = false;
-    this.modal = false;
+    MODAL_DIALOGS.set(this, false);
     removeFromTopLayer(this);
+    if (held) {
+      if (back !== null && back.isConnected && back.isFocusable && !hiddenByStyle(back) && isRenderedForFocus(back)) setFocus(back);
+      else setFocus(null);
+    }
     Promise.resolve().then(() => dispatch(trusted(new Event("close")), this));
   }
 }
@@ -12653,6 +12727,16 @@ function hidePopoverNow(el: Element, honorCancel: boolean = true): void {
 }
 
 /** Hides the popovers in a subtree that is leaving the document, as removing one does. */
+/** Takes a subtree leaving the document off the top layer: a modal dialog that leaves no longer
+ *  paints above the page, its ::backdrop included, and stays open as a non-modal dialog when it
+ *  comes back, as in a browser. */
+function dropTopLayerIn(node: Node): void {
+  if (topLayer.length === 0) return;
+  if (node instanceof HTMLDialogElement) MODAL_DIALOGS.set(node, false);
+  if (node instanceof Element && node.pseudoKind === P.PE_NONE) removeFromTopLayer(node);
+  for (const c of node.kids) if (c.pseudoKind === P.PE_NONE) dropTopLayerIn(c);
+}
+
 function hidePopoversIn(node: Node): void {
   if (node.isElementNode && (node.state & P.S_POPOVER_OPEN) !== 0) hidePopoverNow(node as Element, false);
   for (const c of node.kids) if (c.pseudoKind === P.PE_NONE) hidePopoversIn(c);
