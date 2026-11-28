@@ -305,6 +305,33 @@ function requireScriptc(): string {
   process.exit(1);
 }
 
+/**
+ * What identifies the compiler every runner is built with: the path it resolved to and the version
+ * it reports. The runner cache is shared by every checkout on the machine, so a batch built by one
+ * compiler must not answer for another — naming a different compiler with `NATIVE_SCRIPTC`, or
+ * upgrading the installed one in place, changes the key and the batch is built again instead of
+ * silently reusing a runner the selected compiler did not produce. A compiler that cannot say its
+ * version is identified by its size and modification time, which a replaced binary changes.
+ */
+let compilerIdentity: string | undefined;
+async function scriptcIdentity(): Promise<string> {
+  if (compilerIdentity !== undefined) return compilerIdentity;
+  const compiler = requireScriptc();
+  let version = "";
+  const v = await exec(compiler, ["--version"], 30_000);
+  if (v.status === 0) version = (v.stdout || v.stderr).split("\n").map((l) => l.trim()).find(Boolean) ?? "";
+  if (version === "") {
+    try {
+      const st = statSync(compiler);
+      version = `stat:${st.size}:${Math.floor(st.mtimeMs)}`;
+    } catch {
+      version = "unknown";
+    }
+  }
+  compilerIdentity = `${compiler}\0${version}`;
+  return compilerIdentity;
+}
+
 function importPath(fromDir: string, target: string): string {
   let p = relative(fromDir, target);
   if (!p.startsWith(".")) p = "./" + p;
@@ -894,8 +921,12 @@ async function runBatchInDir(dir: string, jobs: Job[], outDir: string, hostObjs:
     for (const j of active) files.push(...writePageModules(dir, j));
     return { main: writeMain(dir, active.map((j) => j.page.key), active.map((j) => j.layout), active.map((j) => j.test)), files };
   };
+  // The compiler is part of what a cached runner is: the same pages, runtime and flags built by a
+  // different scriptc are a different program, and the cache is shared machine-wide.
+  const compiler = await scriptcIdentity();
   const runnerKey = (main: string, files: string[]) => {
-    const h = createHash("sha256").update(sourceDigest()).update(RUNNER_BUILD_FLAGS.join("\0")).update(readFileSync(main));
+    const h = createHash("sha256").update(sourceDigest()).update(RUNNER_BUILD_FLAGS.join("\0"))
+      .update(compiler).update(readFileSync(main));
     for (const f of files) h.update(readFileSync(join(dir, f)));
     return join(RUNNER_CACHE, h.digest("hex"));
   };
