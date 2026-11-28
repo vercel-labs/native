@@ -2880,7 +2880,9 @@ function styleDescendants(el: Node, parent: Node | null, prepassEntry: PrepassNo
 /** Turned off by NATIVE_INHERITED_ONLY=0, to measure (and check pixels) with and without it. */
 const inheritedFastPathOn = process.env.NATIVE_INHERITED_ONLY !== "0";
 
-/** The properties whose change is painted and nothing else, made once from their names. */
+/** The properties whose change a box's descendants cannot see: painted values, and the ones that
+ *  move the box without inheriting. A write that moves only between these leaves every descendant's
+ *  own cascade what it was, so only the box is styled again. */
 let paintOnlyCache: Uint8Array | null = null;
 
 function paintOnlyTable(): Uint8Array {
@@ -2894,7 +2896,10 @@ function paintOnlyTable(): Uint8Array {
       n === "filter" || n === "backdrop-filter" || n === "mix-blend-mode" || n === "isolation" ||
       n.startsWith("mask") || n.startsWith("clip-path") || n.startsWith("outline") ||
       n.startsWith("text-decoration") || n.startsWith("text-emphasis") ||
-      n === "cursor" || n === "pointer-events" || n === "user-select") paint[p] = 1;
+      n === "cursor" || n === "pointer-events" || n === "user-select" ||
+      // A transform reaches a descendant's corners through layout and not through its style: the
+      // box is laid out again, but no descendant's cascade changes.
+      n === "transform" || n === "translate" || n === "rotate" || n === "scale") paint[p] = 1;
   }
   paintOnlyCache = paint;
   return paint;
