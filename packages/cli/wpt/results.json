@@ -109701,8 +109701,7 @@
   {
    "path": "css/css-variables/missing-closing-nested-fallback.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "test: assert_equals: Should substitute correctly: expected \"rgb(245, 245, 245) 10px 10px 10px 10px, rgb(1, 255, 148) 0px 0px 4px 2px\", got \"none\""
+   "status": "pass"
   },
   {
    "path": "css/css-variables/registered-property-light-dark.html",
