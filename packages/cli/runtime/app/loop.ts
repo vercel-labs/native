@@ -8,6 +8,7 @@ import { hostEventPhase, hostGlWindow, hostRefreshInterval, hostPoll, hostUntilR
 import { pumpImages } from "../images.ts";
 import { messageDelivered, openedWindowClosed, pollSystemSettings, reportUncaughtError, requestQuit, runFrameCallbacks, windowBlurred, windowFocused, windowMoved, windowResized } from "../window.ts";
 import { setClock } from "../animation.ts";
+import { frameTimes } from "../frame-times.ts";
 import { rasterScale } from "../device.ts";
 import { usesDisplaySchedule } from "./refresh.ts";
 import { hostComposition, hostKey, hostKeyUp } from "./keyboard.ts";
@@ -152,6 +153,13 @@ function tickOnce(): void {
     }
     if (performance.now() >= nextFrameAt) break;
   }
+  // Where this frame began against the display's next refresh: a frame that starts late has that
+  // much less of the period left to finish in. The same reading, taken here rather than after the
+  // frame's work, is the one the next frame's target is measured from.
+  const frameStart = performance.now();
+  const displaySchedule = usesDisplaySchedule(forcedHz, frameTimerOnly, hostGlWindow());
+  const untilTarget = displaySchedule ? hostUntilRefresh() : 0;
+  if (frameTimes.on) frameTimes.startUntil = untilTarget;
   const focused = focusState.el;
   if (focused instanceof HTMLInputElement || (focused !== null && editingHostFor(focused) !== null)) {
     const visible = Math.floor((Date.now() - blink.last) / 530) % 2 === 0;
@@ -168,14 +176,18 @@ function tickOnce(): void {
   setClock(time);
   runFrameCallbacks(time);
   frame();
-  // A window that doesn't present through GL starts its next frame at the display's next refresh
-  // rather than one free-running period from this one: a timer that drifts slightly behind the
-  // display every frame eventually presents just after a refresh and misses it, which shows up as
-  // an occasional double-length interval. A GL window keeps the old schedule: its present already
-  // waits for the display, and adding a wait after that block costs a whole period.
-  const untilNext = usesDisplaySchedule(forcedHz, frameTimerOnly, hostGlWindow()) ? hostUntilRefresh() : 0;
-  if (untilNext > 0) {
-    nextFrameAt = performance.now() + untilNext;
+  // The next frame belongs to the refresh after the one this frame began just after: a frame that
+  // starts on a refresh has the whole period to run in, one that starts late only what is left of
+  // it. Work that overran its refresh leaves the next frame to the refresh after that, rather than
+  // running a burst of late frames back to back to catch up. A window that presents through GL
+  // itself keeps the free-running schedule: its present waits for the display, and adding a wait
+  // after that block costs a whole period.
+  if (displaySchedule) {
+    // untilTarget was read at the frame's start, so this is the very next refresh; a frame that
+    // starts a fraction of a millisecond past it is still worth running.
+    nextFrameAt = untilTarget > 0 ? frameStart + untilTarget : nextFrameAt + period;
+    const now = performance.now();
+    while (nextFrameAt + 0.5 < now) nextFrameAt += period;
   } else {
     nextFrameAt += period;
     if (nextFrameAt < time) nextFrameAt = time;

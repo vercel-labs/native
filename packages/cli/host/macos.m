@@ -8207,13 +8207,30 @@ double host_until_refresh(void) {
   return until > 0 ? until * 1000.0 : 0;
 }
 
+/** NATIVE_FRAME_TIMES: when the page hands a frame to the window, on the display's clock, and how
+ *  long the display has left in the period; a frame that arrives just after a refresh has a whole
+ *  period to go before the next one, one that arrives late has less. */
+static void present_mark(const char *what) {
+  if (!frame_times()) return;
+  fprintf(stderr, "native: %s ca=%.3f until=%.3f\n", what, CACurrentMediaTime() * 1000.0,
+          host_until_refresh());
+}
+
 /** Whether a canvas in the window presents through GL, whose swap waits for the display itself. */
 int32_t host_gl_window(void) {
+  int gl = 0;
   for (int i = 0; i < g_canvas_count; i++) {
     Canvas *c = g_canvases[i];
-    if (c != NULL && c->gl != NULL) return 1;
+    if (c != NULL && c->gl != NULL) {
+      gl = 1;
+      break;
+    }
   }
-  return 0;
+  // A compositing window hands a finished frame to the presenter thread, and that thread is where
+  // the wait for the display happens: the frame loop has no present to block on here, so it can
+  // start each frame on the display's refresh as a window without GL does.
+  if (gl && g_window_backend != NULL && mt_presenter_active(g_window_backend)) return 0;
+  return gl;
 }
 
 @implementation NativeView
@@ -8225,6 +8242,10 @@ int32_t host_gl_window(void) {
     double period = dl.targetTimestamp - dl.timestamp;
     if (period > 0 && period < 0.1) g_refresh_ms = period * 1000.0;
     g_next_target = dl.targetTimestamp;
+    if (frame_times()) {
+      fprintf(stderr, "native: vsync ca=%.3f target=%.3f period=%.3f\n",
+              CACurrentMediaTime() * 1000.0, g_next_target * 1000.0, g_refresh_ms);
+    }
   }
 }
 - (BOOL)isFlipped { return YES; }
@@ -8820,6 +8841,9 @@ void host_open(double width, double height, const uint8_t *title, size_t title_l
       if (ml.device != nil) {
         ml.pixelFormat = MTLPixelFormatBGRA8Unorm;
         ml.framebufferOnly = YES;
+        // Three drawables, as a browser's compositor keeps: one on the display, one waiting for
+        // its refresh, and one for the next frame, so feeding a frame never waits for the display.
+        ml.maximumDrawableCount = 3;
         ml.opaque = YES;
         ml.contentsScale = g_window.backingScaleFactor;
         ml.drawableSize = CGSizeMake(width * ml.contentsScale, height * ml.contentsScale);
@@ -10586,6 +10610,7 @@ void host_present(double width, double height) {
     headless_live_composite();
     return;
   }
+  present_mark("page-present");
   double started = frame_times() ? now_ms() : 0;
   int composited = 0;
   @autoreleasepool {
@@ -10639,6 +10664,7 @@ void host_present_region(const uint8_t *rects, size_t n, double width, double he
     headless_live_composite();
     return;
   }
+  present_mark("page-present");
   if (g_needs_backdrop && !backdrop_cache_ready()) {
     // A backdrop filter reads pixels outside the moved rectangles, and nothing was kept for one
     // of them: replay the whole frame.
@@ -10675,6 +10701,7 @@ void host_present_region(const uint8_t *rects, size_t n, double width, double he
 /** Presents only the damaged rectangles: the view keeps the rest of its backing. */
 void host_present_damage(const uint8_t *rects, size_t n, double width, double height) {
   if (!g_view) return;
+  present_mark("page-present");
   parse_damage_rects(rects, n);
   // A compositing window patches its chunk list instead of drawing the view's backing.
   if (g_damage_frame && window_compositing() && window_composite()) {
