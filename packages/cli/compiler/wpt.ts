@@ -257,9 +257,52 @@ function scriptProblem(app: CompiledApp, kind: Kind): string | null {
 // ---------------------------------------------------------------------------
 // Batch runner
 
-function findScriptc(): string {
-  const local = join(ROOT, "node_modules", ".bin", "scriptc");
-  return existsSync(local) ? local : "scriptc";
+/** Whether a compiler named on the command line or in `NATIVE_SCRIPTC` can be found: a path when
+ *  the name holds one, else an executable on `PATH`. */
+function scriptcFound(name: string): boolean {
+  if (name.includes("/") || name.includes("\\") || name.includes(":")) return existsSync(name);
+  const exts = process.platform === "win32"
+    ? (process.env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM").split(";")
+    : [""];
+  for (const dir of (process.env.PATH ?? "").split(process.platform === "win32" ? ";" : ":")) {
+    if (dir === "") continue;
+    for (const ext of exts) if (existsSync(join(dir, name + ext))) return true;
+  }
+  return false;
+}
+
+/**
+ * The compiler every batch is built with: `NATIVE_SCRIPTC` when it names one, else this
+ * checkout's own `node_modules/.bin/scriptc`, else one on `PATH`. Null when there is none — a run
+ * whose compiler is missing used to spawn an empty command and report every page as a batch that
+ * failed to build, which reads as a renderer defect rather than a setup mistake. Resolved once,
+ * so a run builds every batch with the same compiler.
+ */
+let cachedScriptc: string | null | undefined;
+function findScriptc(): string | null {
+  if (cachedScriptc !== undefined) return cachedScriptc;
+  const named = process.env.NATIVE_SCRIPTC;
+  if (named !== undefined && named !== "") {
+    cachedScriptc = scriptcFound(named) ? named : null;
+  } else {
+    const local = join(ROOT, "node_modules", ".bin", "scriptc");
+    if (existsSync(local)) cachedScriptc = local;
+    else cachedScriptc = scriptcFound("scriptc") ? "scriptc" : null;
+  }
+  return cachedScriptc;
+}
+
+/** findScriptc, or the exit that says what to install when there is no compiler at all. */
+function requireScriptc(): string {
+  const found = findScriptc();
+  if (found !== null) return found;
+  const named = process.env.NATIVE_SCRIPTC;
+  if (named !== undefined && named !== "") {
+    console.error(`native wpt: NATIVE_SCRIPTC names no compiler: ${named}`);
+  } else {
+    console.error("native wpt: no scriptc compiler found: set NATIVE_SCRIPTC to one, or run pnpm install in packages/cli");
+  }
+  process.exit(1);
 }
 
 function importPath(fromDir: string, target: string): string {
@@ -883,7 +926,7 @@ async function runBatchInDir(dir: string, jobs: Job[], outDir: string, hostObjs:
     if (copyCached()) return true;
     // Type errors first, all of them in one pass: a page whose scripts don't typecheck is a skip
     // with the error as its reason, and the rest of the batch still builds.
-    const cov = await exec(findScriptc(), ["coverage", gen.main]);
+    const cov = await exec(requireScriptc(), ["coverage", gen.main]);
     if (cov.status !== 0 && cov.stdout + cov.stderr !== "") {
       const errs = scriptErrors(cov.stdout + cov.stderr, known);
       if (errs.size > 0) {
@@ -895,7 +938,7 @@ async function runBatchInDir(dir: string, jobs: Job[], outDir: string, hostObjs:
       }
     }
     for (let round = 0; ; round++) {
-      const sc = await exec(findScriptc(), ["build", gen.main, "--ffi", join(dir, "ffi.json"), "-o", exe, ...RUNNER_BUILD_FLAGS], 0, RUNNER_BUILD_ENV());
+      const sc = await exec(requireScriptc(), ["build", gen.main, "--ffi", join(dir, "ffi.json"), "-o", exe, ...RUNNER_BUILD_FLAGS], 0, RUNNER_BUILD_ENV());
       if (sc.status === 0) {
         if (store) {
           mkdirSync(RUNNER_CACHE, { recursive: true });
@@ -909,7 +952,11 @@ async function runBatchInDir(dir: string, jobs: Job[], outDir: string, hostObjs:
       const errs = scriptErrors(sc.stdout + sc.stderr, known);
       const fresh = [...errs].filter(([k]) => !failures.has(k));
       if (fresh.length === 0 || round >= 8) {
-        const msg = (sc.stderr || sc.stdout).split("\n").find((l) => /error/.test(l)) ?? "scriptc build failed";
+        // The last line that names an error is scriptc's own account of the failure (its first
+        // line is often a warning or a file header); with none, the last line it wrote is still
+        // more use than a bare "build failed".
+        const lines = (sc.stderr || sc.stdout).split("\n").map((l) => l.trim()).filter(Boolean);
+        const msg = [...lines].reverse().find((l) => /error/i.test(l)) ?? lines[lines.length - 1] ?? "scriptc build failed";
         for (const j of active) out.set(j.page.key, `ERROR ${msg.trim()}`.slice(0, 200));
         return false;
       }
@@ -1012,20 +1059,26 @@ async function runBatch(index: number, jobs: Job[], outDir: string, hostObjs: st
   // share the module failed with it. A runner that died before its first page began is split the
   // same way, for the same reason: the batch is one program, and smaller programs build and run.
   const why = first.built === false ? "build failed" : "";
-  // A program that dies before its first page cannot say which of its pages did it, and no split
-  // of it is needed to find out: the pages are run one per program, so the page whose program
-  // cannot start is the one reported as a crash and every other page is measured.
+  // A program that dies before its first page cannot say which of its pages did it. Halve it and
+  // look again, the way a failed build is split: running every page on its own costs a build per
+  // page — tens of compiles for a batch of ten pages, hours for a larger default — while halving
+  // finds the page that cannot start in a logarithmic number of builds.
+  if (first.startup === true && jobs.length === 1) {
+    for (const j of jobs) first.outputs.set(j.page.key, "CRASH the runner died before its first page started");
+    return first;
+  }
   if (first.startup === true && jobs.length > 1) {
+    const mid = Math.ceil(jobs.length / 2);
+    process.stderr.write(`\nnative wpt: batch ${index}: the runner died before its first page for ${jobs.length} page(s); splitting in halves\n`);
+    const half = async (part: Job[]): Promise<BatchOutput> =>
+      runBatch(splitIndex++, part, outDir, hostObjs, depth + 1);
+    const a = await half(jobs.slice(0, mid));
+    const b = await half(jobs.slice(mid));
     const outputs = new Map(first.outputs);
     const failures = new Map(first.failures);
-    process.stderr.write(`\nnative wpt: batch ${index}: the runner died before its first page for ${jobs.length} page(s); running them one per program to find the one that breaks it\n`);
-    const dirs = [...(first.dirs ?? [])];
-    for (let n = 0; n < jobs.length; n++) {
-      const part = await runBatch(splitIndex++, [jobs[n]], outDir, hostObjs, depth + 1);
-      for (const [k, v] of part.outputs) outputs.set(k, v);
-      for (const [k, v] of part.failures) failures.set(k, v);
-      if (part.dirs !== undefined) dirs.push(...part.dirs);
-    }
+    for (const m of [a.outputs, b.outputs]) for (const [k, v] of m) outputs.set(k, v);
+    for (const m of [a.failures, b.failures]) for (const [k, v] of m) failures.set(k, v);
+    const dirs = [...(first.dirs ?? []), ...(a.dirs ?? []), ...(b.dirs ?? [])];
     return { outputs, failures, built: true, dirs };
   }
   if (jobs.length <= 1 || why === "") return first;
@@ -1036,24 +1089,6 @@ async function runBatch(index: number, jobs: Job[], outDir: string, hostObjs: st
     }
   }
   if (depth >= MAX_SPLIT_DEPTH) {
-    // One page's tables can keep a whole program from starting, so a batch that still cannot
-    // start at this depth is broken into one-page programs: every page runs on its own, and only
-    // the page whose program cannot start is reported as a crash.
-    if (first.startup === true && jobs.length > 1) {
-      const outputs = new Map(first.outputs);
-      const failures = new Map(first.failures);
-      const dirs = [...(first.dirs ?? [])];
-      for (let n = 0; n < jobs.length; n++) {
-        const part = await runBatch(splitIndex++, [jobs[n]], outDir, hostObjs, depth + 1);
-        for (const [k, v] of part.outputs) outputs.set(k, v);
-        for (const [k, v] of part.failures) failures.set(k, v);
-        if (part.dirs !== undefined) dirs.push(...part.dirs);
-      }
-      return { outputs, failures, built: true, dirs };
-    }
-    if (first.startup === true) {
-      for (const j of jobs) first.outputs.set(j.page.key, "CRASH the runner died before its first page started");
-    }
     process.stderr.write(`\nnative wpt: batch ${index}: ${why} for ${jobs.length} page(s); reported as build failures\n`);
     return first;
   }
@@ -1120,6 +1155,9 @@ async function run(args: string[]): Promise<void> {
     console.error(`native wpt: no WPT checkout at ${WPT}; run 'native wpt fetch' first`);
     process.exit(1);
   }
+  // A run cannot build a single page without its compiler, so it says so before it starts
+  // instead of reporting every page of every batch as a build failure.
+  requireScriptc();
   const opt = (name: string) => {
     const i = args.indexOf(name);
     if (i < 0) return undefined;
@@ -1130,10 +1168,12 @@ async function run(args: string[]): Promise<void> {
   const filter = opt("--filter");
   const set = opt("--set");
   const extended = set === "extended" || process.env.NATIVE_WPT_EXTENDED === "1";
-  // The default batch is fifty pages: a runner holds all of its pages in one program, and a
-  // hundred pages can make a document the program cannot start, which would report every page in
-  // the batch as crashing at startup. Fifty starts.
-  const batchSize = Number(opt("--batch") ?? 50);
+  // The default batch is ten pages. A runner holds all of its pages in one program, and the dev
+  // build of that program holds a few gigabytes per page group; fifty pages makes a compiler of
+  // four to five gigabytes, which a machine with 8 GB cannot finish (the build is killed, and the
+  // batch reports every page as a failed build) and can make a document the program cannot start.
+  // Ten starts on a small machine and splits cleanly on a large one.
+  const batchSize = Number(opt("--batch") ?? 10);
   // A build holds a few gigabytes (scriptc plus its LLVM helper), so the default count of at-once
   // batches is bounded by memory as well as by cores: eight builds on a 16 GB machine would be
   // killed for running the machine out of memory, which the build then reports as a batch that
@@ -1493,6 +1533,7 @@ function composeShow(test: Buffer, ref: Buffer | null): Buffer {
 }
 
 async function show(args: string[]): Promise<void> {
+  requireScriptc();
   const target = args.find((a) => !a.startsWith("--"));
   if (!target) {
     console.error("usage: native wpt show <test path relative to the WPT root>");
