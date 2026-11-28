@@ -3288,8 +3288,9 @@ export class Node extends EventTarget {
     if (!atomicMove && wasConnected && focusState.el !== null && !focusState.el.isConnected) setFocus(null);
     // A popover that leaves the document closes, going away from the screen it was on.
     if (wasConnected && openPopoverCount > 0) hidePopoversIn(child);
-    // A dialog that leaves it drops off the top layer, its backdrop with it.
-    if (wasConnected && topLayer.length > 0) dropTopLayerIn(child);
+    // A dialog that leaves it drops off the top layer, its backdrop with it. A move keeps it
+    // there: moveBefore() carries the state of the subtree it moves.
+    if (!atomicMove && wasConnected && topLayer.length > 0) dropTopLayerIn(child);
     if (wasConnected && CUSTOM_DEFS > 0) disconnectedSubtree(child);
     if (wasConnected && svgDetach.fn !== null) svgDetach.fn(child);
     // A transition doesn't survive the element leaving the document: it is canceled there.
@@ -7558,7 +7559,7 @@ function dialogFocusingSteps(d: HTMLDialogElement): void {
   };
   walk(d);
   const from = focusState.el;
-  if (from === null || (from !== d && !d.contains(from))) DIALOG_PREVIOUS.set(d, from);
+  if (from === null || (from !== d && !shadowIncludingContains(d, from))) DIALOG_PREVIOUS.set(d, from);
   // The dialog's own autofocus attribute names it, ahead of anything inside. Otherwise the focus
   // goes to the autofocus element, else the first element Tab reaches, else the first element
   // that can take the focus at all, else the dialog itself.
@@ -7642,7 +7643,7 @@ export class HTMLDialogElement extends HTMLElement {
     const focused = focusState.el;
     // The focus the dialog still holds goes back where the dialog took it from; a focus the page
     // moved out of the dialog stays where it is.
-    const held = focused !== null && (focused === this || this.contains(focused));
+    const held = focused !== null && shadowIncludingContains(this, focused);
     const back = DIALOG_PREVIOUS.get(this) ?? null;
     DIALOG_PREVIOUS.set(this, null);
     this.open = false;
@@ -12582,6 +12583,18 @@ function hiddenByStyle(el: Element): boolean {
     if (shadowTrees > 0 && n instanceof Element && n.assignedSlot !== null) { n = n.assignedSlot; continue; }
     if (n instanceof ShadowRoot) { n = n.host; continue; }
     n = n.parentNode;
+  }
+  return false;
+}
+
+/** Whether `el` is the node itself or inside it, shadow trees included: a focus inside a
+ *  descendant's shadow tree still belongs to the dialog around it. */
+function shadowIncludingContains(root: Node, el: Node): boolean {
+  let n: Node | null = el;
+  while (n !== null) {
+    if (n === root) return true;
+    if (n instanceof ShadowRoot) n = n.host;
+    else n = n.parentNode;
   }
   return false;
 }

@@ -88,6 +88,42 @@ t.step(function () {
 });
 </script>`));
 
+// A dialog moved to another parent with moveBefore() stays modal, keeps the focus and its place
+// on the top layer: the move carries the state of the subtree it moves.
+writeFileSync(join(root, "pages", "moved.html"), page("moved", `<div id="a"><dialog id="d"><button id="b">b</button></dialog></div>
+<div id="c"></div>
+<script>
+test(function () {
+  var d = document.getElementById("d");
+  d.showModal();
+  assert_equals(document.activeElement.id, "b", "the dialog's button took the focus");
+  document.getElementById("c").moveBefore(d, null);
+  assert_true(d.isModal, "the moved dialog is still modal");
+  assert_equals(document.activeElement.id, "b", "the focus stayed with it");
+  d.close();
+}, "a moved dialog stays on the top layer");
+</script>`));
+
+// Closing gives the focus back even when it is inside a shadow tree of a descendant.
+writeFileSync(join(root, "pages", "shadow-close.html"), page("shadow close", `<button id="before">before</button>
+<dialog id="d"><div id="host"></div></dialog>
+<script>
+test(function () {
+  var host = document.getElementById("host");
+  var root = host.attachShadow({ mode: "open" });
+  var button = document.createElement("button");
+  button.textContent = "in";
+  root.appendChild(button);
+  var before = document.getElementById("before");
+  before.focus();
+  var d = document.getElementById("d");
+  d.showModal();
+  button.focus();
+  d.close();
+  assert_equals(document.activeElement, before, "the focus came back to the page");
+}, "closing gives the focus back from a shadow tree");
+</script>`));
+
 const out = join(root, "results.json");
 const r = spawnSync("node", ["compiler/cli.ts", "wpt", "run", "pages", "--jobs", "1", "--batch", "10", "--out", out], {
   encoding: "utf8",
@@ -105,7 +141,7 @@ function check(name: string, ok: boolean, detail = ""): void {
   if (!ok) failed++;
   console.log(`${ok ? "ok  " : "FAIL"} ${name}${ok || detail === "" ? "" : ` — ${detail}`}`);
 }
-for (const name of ["closed", "return-value", "close-event", "removed"]) {
+for (const name of ["closed", "return-value", "close-event", "removed", "moved", "shadow-close"]) {
   const got = results.find((x) => x.path === `pages/${name}.html`);
   check(`pages/${name}.html`, got !== undefined && got.status === "pass",
     got === undefined ? "missing" : `${got.status}: ${got.reason ?? ""}`);
