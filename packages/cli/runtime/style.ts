@@ -24,7 +24,7 @@ import { hasVar, substituteVars, wideKeyword } from "../shared/css/vars.ts";
 import { fitsSyntax } from "../shared/css/syntax.ts";
 import { buttonInputType, document, Element, Text, materializeText, newElementFor, refreshFormState, isInTopLayer, langOf, slotAssignedNodes, slotsIn, ShadowRoot } from "./dom.ts";
 import { textRunDependence } from "./text-runs.ts";
-import { animatedFontSize, elementMoves, noteComputed } from "./animation.ts";
+import { animatedFontSize, applyAnimatedCustoms, elementMoves, noteComputed } from "./animation.ts";
 import { rootFontSize } from "./root-size.ts";
 import { INITIAL_V, INITIAL_U, INHERITS } from "./initial-values.ts";
 import { incremental, invalidateStyle, invalidateStyleOf, noteLayoutInputs, noteQueriedContainer, queriedContainers, textVersion, setRestyleRootFor, setSubtreeRestyleCheck, startUnsupportedCount, takeIdentityChange } from "./invalidation.ts";
@@ -2477,6 +2477,9 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
     // Custom properties inherit, and the element's own declarations override them; every var()
     // resolves against the settled cascade, so this comes before any declaration is applied.
     el.cprops = collectCustoms(el, runtime, parent);
+    // A keyframe may animate a custom property: its value is written before the element's own
+    // declarations resolve, so `color: var(--value)` shows the animated value in this pass.
+    applyAnimatedCustoms(el);
     // The cascade, in order: normal rules, the inline style's normal declarations, important
     // rules, then the inline style's important declarations (which beat author !important).
     // Runtime sheets are later in the document than the compiled ones, so their rules apply

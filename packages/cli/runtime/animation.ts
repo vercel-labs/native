@@ -70,6 +70,8 @@ export class KeyframeRun {
   props: number[] = [];
   /** The custom properties the keyframes set, in name order. */
   customs: CustomKeyframe[] = [];
+  /** A finished run without forwards fill has put its custom properties back. */
+  customsCleared: boolean = false;
   dur: number = 0;
   delay: number = 0;
   /** The timing functions, cycled over the keyframe intervals. */
@@ -1068,6 +1070,15 @@ export function noteComputed(el: Element): void {
     reconcileAnimations(el, st);
     if (st.anims.length > 0) {
       updateElement(el, st, false);
+      // The first pass computed the element before its runs existed, so a declaration reading an
+      // animated custom property still shows the cascade's value: ask for the pass that re-resolves
+      // it, which the next read (or the next frame) takes.
+      for (const a of st.anims) {
+        if (a !== null && a.customs.length > 0) {
+          dirty.style = true;
+          break;
+        }
+      }
       // This pass resolved the element's em lengths against the font size the cascade names; an
       // animation moving the font size only arrived after that, so the next pass has the right
       // base to ask animatedFontSize for.
@@ -1530,8 +1541,8 @@ function applyKeyframes(a: KeyframeRun, t: number, el: Element, out: Value[]): v
   if (a.customs.length > 0) applyCustomKeyframes(a, t, el);
 }
 
-/** The maps an animation wrote into, so the cascade's own map is never written over. */
-const ownedCustoms: WeakSet<Map<string, string>> = new WeakSet();
+/** The map each element's own animation wrote into, so a shared map is copied first. */
+const ownCustoms: WeakMap<Element, Map<string, string>> = new WeakMap();
 
 /** Set when a keyframe moved a custom property this frame: its descendants inherit the value. */
 let customsMoved = false;
@@ -1539,7 +1550,7 @@ let customsMoved = false;
 /** Writes the custom properties a run sets at `t` over the element's own values. */
 function applyCustomKeyframes(a: KeyframeRun, t: number, el: Element): void {
   for (const c of a.customs) {
-    const v = customKeyframeValue(c, t, el);
+    const v = customKeyframeValue(c, t, el, a);
     if (v === null) continue;
     if (setAnimatedCustom(el, c.name, v)) customsMoved = true;
   }
@@ -1550,7 +1561,7 @@ function applyCustomKeyframes(a: KeyframeRun, t: number, el: Element): void {
  * properties animate discretely: the value holds until the middle of the interval and flips there,
  * as Chrome does. A run that leaves out the 0 or 1 endpoint takes the element's own value for it.
  */
-function customKeyframeValue(c: CustomKeyframe, t: number, el: Element): string | null {
+function customKeyframeValue(c: CustomKeyframe, t: number, el: Element, a: KeyframeRun): string | null {
   if (c.offsets.length === 0) return null;
   if (c.base === undefined) {
     const own = el.cprops === null ? undefined : el.cprops.get(c.name);
@@ -1569,25 +1580,93 @@ function customKeyframeValue(c: CustomKeyframe, t: number, el: Element): string 
   if (c.offsets[0] > 0) push(0, c.base);
   for (let i = 0; i < c.offsets.length; i++) push(c.offsets[i], c.values[i]);
   if (c.offsets[c.offsets.length - 1] < 1) push(1, c.base);
+  // The interval's timing function is applied first, and the discrete rule then flips at the
+  // middle of the eased progress: with step-end the starting value holds to the end of the
+  // interval, as it does in Chrome.
   for (let i = 0; i < offsets.length - 1; i++) {
-    if (t < (offsets[i] + offsets[i + 1]) / 2) return values[i];
+    const lo = offsets[i];
+    const hi = offsets[i + 1];
+    if (t >= hi && i < offsets.length - 2) continue;
+    const span = hi - lo;
+    const f = span > 0 ? Math.max(0, Math.min(1, (t - lo) / span)) : 1;
+    const tf = a.tfs.length > 0 ? a.tfs[i % a.tfs.length] : DEFAULT_TF;
+    return ease(tf, f) < 0.5 ? values[i] : values[i + 1];
   }
   return values[values.length - 1];
 }
 
+/** The progress a run shows at the current clock, or null when it shows nothing of its own. */
+function runProgress(a: KeyframeRun): number | null {
+  const local = a.elapsed - a.delay;
+  const total = a.iter < 0 ? -1 : a.dur * a.iter;
+  if (local < 0) {
+    return a.fill === P.AF_BACKWARDS || a.fill === P.AF_BOTH ? directed(a.dir, 0, 0) : null;
+  }
+  if (a.done || (total >= 0 && local >= total)) {
+    return a.fill === P.AF_FORWARDS || a.fill === P.AF_BOTH ? endProgress(a) : null;
+  }
+  let idx = a.dur > 0 ? Math.floor(local / a.dur) : 0;
+  if (a.iter >= 0 && idx > Math.ceil(a.iter) - 1) idx = Math.max(0, Math.ceil(a.iter) - 1);
+  const frac = a.dur > 0 ? (local - idx * a.dur) / a.dur : 1;
+  return directed(a.dir, idx, frac);
+}
+
+/**
+ * Writes the custom properties the element's runs show at the current clock over the cascade's
+ * map. The style pass calls this before the element's declarations are applied, so a declaration
+ * that reads one through var() — `color: var(--value)` — is computed from the animated value, as it
+ * is in a browser.
+ */
+export function applyAnimatedCustoms(el: Element): void {
+  const st = states.get(el);
+  if (st === undefined) return;
+  for (const a of st.anims) {
+    if (a === null || a.customs.length === 0 || a.customsCleared) continue;
+    const p = runProgress(a);
+    if (p === null) continue;
+    for (const c of a.customs) {
+      const v = customKeyframeValue(c, p, el, a);
+      if (v !== null) setAnimatedCustom(el, c.name, v);
+    }
+  }
+  for (const a of st.script) {
+    if (a.customs.length === 0) continue;
+    const p = runProgress(a);
+    if (p === null) continue;
+    for (const c of a.customs) {
+      const v = customKeyframeValue(c, p, el, a);
+      if (v !== null) setAnimatedCustom(el, c.name, v);
+    }
+  }
+}
+
+/** The element's own copy of its custom-property map, made before an animation writes it. */
+function customMapFor(el: Element): Map<string, string> {
+  let map = ownCustoms.get(el);
+  // A child inherits its parent's map: writing into it would leak the child's animated value up
+  // to the parent and across to its siblings, so each element writes into a copy of its own.
+  if (map === undefined || el.cprops !== map) {
+    map = new Map<string, string>(el.cprops ?? []);
+    ownCustoms.set(el, map);
+  }
+  return map;
+}
+
 /** Sets one animated custom property; true when it moved. */
 function setAnimatedCustom(el: Element, name: string, value: string): boolean {
-  let map = el.cprops;
-  if (map === null || !ownedCustoms.has(map)) {
-    map = new Map<string, string>(map ?? []);
-    ownedCustoms.add(map);
-  }
-  if (map.get(name) === value) {
-    el.cprops = map;
-    return false;
-  }
-  map.set(name, value);
+  const map = customMapFor(el);
   el.cprops = map;
+  if (map.get(name) === value) return false;
+  map.set(name, value);
+  return true;
+}
+
+/** Drops one animated custom property, back to what the cascade gave the element. */
+function clearAnimatedCustom(el: Element, name: string): boolean {
+  const map = customMapFor(el);
+  el.cprops = map;
+  if (!map.has(name)) return false;
+  map.delete(name);
   return true;
 }
 
@@ -1757,6 +1836,14 @@ function updateElement(el: Element, st: AnimState, propagate: boolean): boolean 
   }
   // An inherited value that moved between style passes needs one, so the subtree catches up — and
   // only that subtree: the new value flows down the element's descendants, not across the page.
+  // A run that has ended without forwards fill shows the cascade again: its animated custom
+  // properties go back to what the element's own declarations gave it.
+  for (const a of st.anims) {
+    if (a === null || !a.done || a.customs.length === 0 || a.customsCleared) continue;
+    if (a.fill === P.AF_FORWARDS || a.fill === P.AF_BOTH) continue;
+    a.customsCleared = true;
+    for (const c of a.customs) if (clearAnimatedCustom(el, c.name)) customsMoved = true;
+  }
   if ((inherited || customsMoved) && propagate) invalidateStyleOf(el);
   customsMoved = false;
   return !nothingLeft(el, st);
