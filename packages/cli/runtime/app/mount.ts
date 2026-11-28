@@ -37,6 +37,7 @@ import { gridTracks } from "../grid.ts";
 import { filterTables } from "../filters.ts";
 import { animKeyframes, animNames, animRows } from "../../shared/css/anim.ts";
 import { animationTick, flushAnimationEvents, resetAnimations, resetKeyframes } from "../animation.ts";
+import { nextPage } from "./page-clock.ts";
 import { setImageBase, setImageFiles, setInlineImages, setSvgImages } from "../images.ts";
 import { setFetchBase } from "../fetch.ts";
 import { setStoreAppName } from "../sqlite.ts";
@@ -797,6 +798,7 @@ export function resetPage(): void {
   pendingScrollIntoView.el = null;
   // A smooth scroll of the old page has no boxes left to move.
   clearSmoothScrolls();
+  nextPage();
   resetAnimations();
   // A browser gives each page its own event loop and window: the last page's timers, frames and
   // listeners die with it, and the document it listened on starts over.

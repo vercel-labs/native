@@ -2,7 +2,8 @@
 // the event loop until it takes the `reftest-wait` class off the root element, as WPT's runner
 // does before it takes the screenshot.
 
-import { now, setClock } from "../animation.ts";
+import { setClock } from "../animation.ts";
+import { currentPage } from "./page-clock.ts";
 import { document } from "../dom.ts";
 import { dispatchLoad, dispatchTestRendered, runFrameCallbacks, window } from "../window.ts";
 import { frame } from "./mount.ts";
@@ -22,9 +23,16 @@ const MAX_ROUNDS = 1000;
  * page starts at zero as a browser's timeline does.
  */
 let clockOrigin = 0;
+let clockPage = -1;
 function settleTime(): number {
   const t = performance.now();
-  if (now() === 0) clockOrigin = t;
+  // The clock starts at zero for each page, so the first frame of a page takes that moment as the
+  // origin and every later frame is measured from it.
+  const page = currentPage();
+  if (page !== clockPage) {
+    clockPage = page;
+    clockOrigin = t;
+  }
   return t - clockOrigin;
 }
 
