@@ -10892,16 +10892,15 @@ export function flushAutofocus(): void {
   const list = doc.autofocusCandidates;
   if (list.length === 0) return;
   doc.autofocusCandidates = [];
-  const waiting: Element[] = [];
-  let focused = false;
   for (const el of list) {
-    if (!el.isConnected || focused) continue;
-    if (!el.isFocusable) { waiting.push(el); continue; }
+    if (!el.isConnected) continue;
+    // A candidate that is hidden or cannot take focus at this flush is dropped with the rest: it
+    // does not wait for a later frame, though it still counts if it can take focus before the
+    // first flush, as a script that makes it focusable while the page parses does.
+    if (!el.isFocusable || !isRenderedForFocus(el)) continue;
     setFocus(el, false);
-    focused = true;
+    return;
   }
-  if (!focused) doc.autofocusCandidates = waiting;
-  else autofocusDirty = waiting.length > 0;
 }
 
 /** Queues the autofocus attributes a mounted page begins with, in tree order: the order a browser's

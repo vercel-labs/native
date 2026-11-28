@@ -814,12 +814,12 @@ export function resetPage(): void {
 
 export function frame(): void {
   const started = frameClock();
-  // A page's autofocus candidates take focus in this rendering update, before scroll and animation
-  // callbacks observe the frame, as a browser's do.
-  flushAutofocus();
   // A layout that moves boxes moves the accessibility tree with them.
   const moves = dirty.layout || dirty.style;
   flushStyleAndLayout();
+  // A page's autofocus candidates take focus in this rendering update, once the styles that say
+  // whether each one is drawn are resolved and before observers see the frame, as a browser's do.
+  flushAutofocus();
   // A focused element that the style change hid loses the focus before anything observes it.
   if (dropFocusIfUnrendered()) flushStyleAndLayout();
   // Sizes and positions are final for this frame, so the observers hear about them after the

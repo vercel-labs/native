@@ -86,6 +86,38 @@ promise_test(async function () {
 }, "an autofocus element added later takes focus");
 </script>`));
 
+// A hidden candidate does not use up the queue: a visible one after it takes focus.
+writeFileSync(join(root, "pages", "hidden.html"), page("hidden", `<input id="h" autofocus style="display:none"><input id="v" autofocus>
+<script>
+${SETTLE}
+promise_test(async function () {
+  await settle();
+  assert_equals(document.activeElement.id, "v", "the visible candidate took focus");
+}, "a hidden candidate is skipped");
+</script>`));
+
+// The same when the hiding is an ancestor's.
+writeFileSync(join(root, "pages", "hidden-wrapper.html"), page("hidden wrapper", `<div style="display:none"><input id="h" autofocus></div><input id="v" autofocus>
+<script>
+${SETTLE}
+promise_test(async function () {
+  await settle();
+  assert_equals(document.activeElement.id, "v", "the visible candidate took focus");
+}, "a candidate inside a hidden box is skipped");
+</script>`));
+
+// A candidate that cannot take focus at the flush is dropped, not retried when it later can.
+writeFileSync(join(root, "pages", "not-retried.html"), page("not retried", `<div id="nf" autofocus></div>
+<script>
+${SETTLE}
+setTimeout(function () { document.getElementById("nf").setAttribute("tabindex", "0"); }, 50);
+promise_test(async function () {
+  await settle();
+  await settle();
+  assert_not_equals(document.activeElement.id, "nf", "the flushed candidate was not retried");
+}, "a candidate that cannot take focus yet is dropped");
+</script>`));
+
 // An editing host is a candidate too.
 writeFileSync(join(root, "pages", "contenteditable.html"), page("contenteditable", `<div id="ce" contenteditable autofocus>edit</div>
 <script>
@@ -113,7 +145,7 @@ function check(name: string, ok: boolean, detail = ""): void {
   if (!ok) failed++;
   console.log(`${ok ? "ok  " : "FAIL"} ${name}${ok || detail === "" ? "" : ` — ${detail}`}`);
 }
-for (const name of ["first", "nonfocusable", "temporal", "reconnect", "late", "contenteditable"]) {
+for (const name of ["first", "nonfocusable", "temporal", "reconnect", "late", "hidden", "hidden-wrapper", "not-retried", "contenteditable"]) {
   const got = results.find((x) => x.path === `pages/${name}.html`);
   check(`pages/${name}.html`, got !== undefined && got.status === "pass",
     got === undefined ? "missing" : `${got.status}: ${got.reason ?? ""}`);
