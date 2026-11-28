@@ -1318,15 +1318,20 @@ export class StyleDeclaration {
 
   /** A custom property's value: computed, or as set inline. */
   private customValue(prop: string): string {
+    // An existing empty custom property serializes as one space, so a script can tell it from a
+    // property that isn't there at all (CSS Variables 1, serializing custom properties).
     if (this.computed) {
       const cprops = this.el.cprops;
       if (cprops === null) return "";
       const v = cprops.get(prop);
-      return v === undefined ? "" : v;
+      if (v === undefined) return "";
+      return v === "" ? " " : v;
     }
     for (let i = this.decls.length - 1; i >= 0; i--) {
       const d = this.decls[i];
-      if (d.prop === prop) return d.value === undefined ? "" : d.value;
+      if (d.prop !== prop) continue;
+      if (d.value === undefined || d.value === "") return " ";
+      return d.value;
     }
     return "";
   }
@@ -1344,8 +1349,11 @@ export class StyleDeclaration {
     let prop = written.startsWith("--") ? customPropertyName(written) ?? "" : written.toLowerCase();
     if (P.WEBKIT_FLEX_ALIASES.has(prop)) prop = prop.slice("-webkit-".length);
     if (prop === "") return;
-    const text = (value === null ? "" : String(value)).trim();
-    if (text === "") {
+    const raw = value === null ? "" : String(value);
+    const text = raw.trim();
+    // An empty string removes the property, but a whitespace-only value is a custom property's
+    // empty value and stays as a declaration, as it does in Chrome.
+    if (text === "" && (!prop.startsWith("--") || raw === "")) {
       this.removeProperty(prop);
       return;
     }
