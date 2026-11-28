@@ -40,12 +40,36 @@ export class Transition {
 }
 
 /** One running (or filling) CSS animation of an element. */
+/** One custom property a keyframe run sets: its offsets and values, both in offset order. */
+export interface CustomKeyframe {
+  name: string;
+  offsets: number[];
+  values: string[];
+  /** The element's own value, which fills the 0 or 1 endpoint a run leaves out. */
+  base?: string;
+}
+
+let kfTextProps: readonly string[] = [];
+let kfTextValues: readonly string[] = [];
+
+/**
+ * The text tables a keyframe's custom properties resolve through (TEXT_DECL_PROPS and
+ * TEXT_DECL_VALUES). A keyframe row carries such a property as [-1, -1 - id, 0].
+ */
+export function setKeyframeTexts(props: readonly string[], values: readonly string[]): void {
+  kfTextProps = props;
+  kfTextValues = values;
+  blockCache.clear();
+}
+
 export class KeyframeRun {
   name: number = -1;
   /** The @keyframes blocks for the name, each [name id, offset, property, value, unit, ...]. */
   blocks: number[][] = [];
   /** Every property the keyframes declare. */
   props: number[] = [];
+  /** The custom properties the keyframes set, in name order. */
+  customs: CustomKeyframe[] = [];
   dur: number = 0;
   delay: number = 0;
   /** The timing functions, cycled over the keyframe intervals. */
@@ -639,8 +663,41 @@ function declaredProps(blocks: number[][]): number[] {
   for (const row of blocks) {
     for (let k = 2; k + 2 < row.length; k += 3) {
       const p = row[k];
-      if (out.indexOf(p) < 0) out.push(p);
+      if (p >= 0 && out.indexOf(p) < 0) out.push(p);
     }
+  }
+  return out;
+}
+
+/** The custom properties the blocks set, each with its offsets sorted and a later one winning. */
+function declaredCustoms(blocks: number[][]): CustomKeyframe[] {
+  const byName: Map<string, { offsets: number[]; values: string[] }> = new Map();
+  for (const row of blocks) {
+    const offset = row[1];
+    if (offset < 0) continue;
+    for (let k = 2; k + 2 < row.length; k += 3) {
+      if (row[k] !== -1) continue;
+      const id = -1 - row[k + 1];
+      const name = kfTextProps[id];
+      const value = kfTextValues[id];
+      if (name === undefined || value === undefined) continue;
+      let c = byName.get(name);
+      if (c === undefined) {
+        c = { offsets: [], values: [] };
+        byName.set(name, c);
+      }
+      const at = c.offsets.indexOf(offset);
+      if (at >= 0) c.values[at] = value;
+      else {
+        c.offsets.push(offset);
+        c.values.push(value);
+      }
+    }
+  }
+  const out: CustomKeyframe[] = [];
+  for (const [name, c] of byName) {
+    const order = c.offsets.map((_, i) => i).sort((a, b) => c.offsets[a] - c.offsets[b]);
+    out.push({ name, offsets: order.map((i) => c.offsets[i]), values: order.map((i) => c.values[i]) });
   }
   return out;
 }
@@ -1168,6 +1225,7 @@ function reconcileAnimations(el: Element, st: AnimState): void {
       a.name = name;
       a.blocks = blocks;
       a.props = declaredProps(blocks);
+      a.customs = declaredCustoms(blocks);
       a.startAt = clock;
     } else if (a.play === P.APS_RUNNING && !a.done) {
       // A style recompute between ticks still lets the time that passed count.
@@ -1469,6 +1527,68 @@ function applyKeyframes(a: KeyframeRun, t: number, el: Element, out: Value[]): v
     }
     addValue(out, p, v, u);
   }
+  if (a.customs.length > 0) applyCustomKeyframes(a, t, el);
+}
+
+/** The maps an animation wrote into, so the cascade's own map is never written over. */
+const ownedCustoms: WeakSet<Map<string, string>> = new WeakSet();
+
+/** Set when a keyframe moved a custom property this frame: its descendants inherit the value. */
+let customsMoved = false;
+
+/** Writes the custom properties a run sets at `t` over the element's own values. */
+function applyCustomKeyframes(a: KeyframeRun, t: number, el: Element): void {
+  for (const c of a.customs) {
+    const v = customKeyframeValue(c, t, el);
+    if (v === null) continue;
+    if (setAnimatedCustom(el, c.name, v)) customsMoved = true;
+  }
+}
+
+/**
+ * The value a custom property shows at `t` of the way through the run. Unregistered custom
+ * properties animate discretely: the value holds until the middle of the interval and flips there,
+ * as Chrome does. A run that leaves out the 0 or 1 endpoint takes the element's own value for it.
+ */
+function customKeyframeValue(c: CustomKeyframe, t: number, el: Element): string | null {
+  if (c.offsets.length === 0) return null;
+  if (c.base === undefined) {
+    const own = el.cprops === null ? undefined : el.cprops.get(c.name);
+    c.base = own === undefined ? "" : own;
+  }
+  const offsets: number[] = [];
+  const values: string[] = [];
+  const push = (offset: number, value: string): void => {
+    if (offsets.length > 0 && offsets[offsets.length - 1] === offset) {
+      values[values.length - 1] = value;
+      return;
+    }
+    offsets.push(offset);
+    values.push(value);
+  };
+  if (c.offsets[0] > 0) push(0, c.base);
+  for (let i = 0; i < c.offsets.length; i++) push(c.offsets[i], c.values[i]);
+  if (c.offsets[c.offsets.length - 1] < 1) push(1, c.base);
+  for (let i = 0; i < offsets.length - 1; i++) {
+    if (t < (offsets[i] + offsets[i + 1]) / 2) return values[i];
+  }
+  return values[values.length - 1];
+}
+
+/** Sets one animated custom property; true when it moved. */
+function setAnimatedCustom(el: Element, name: string, value: string): boolean {
+  let map = el.cprops;
+  if (map === null || !ownedCustoms.has(map)) {
+    map = new Map<string, string>(map ?? []);
+    ownedCustoms.add(map);
+  }
+  if (map.get(name) === value) {
+    el.cprops = map;
+    return false;
+  }
+  map.set(name, value);
+  el.cprops = map;
+  return true;
 }
 
 /** The row of `add`'s shadows appended to `base`'s, `copies` times, as an additive composition. */
@@ -1637,7 +1757,8 @@ function updateElement(el: Element, st: AnimState, propagate: boolean): boolean 
   }
   // An inherited value that moved between style passes needs one, so the subtree catches up — and
   // only that subtree: the new value flows down the element's descendants, not across the page.
-  if (inherited && propagate) invalidateStyleOf(el);
+  if ((inherited || customsMoved) && propagate) invalidateStyleOf(el);
+  customsMoved = false;
   return !nothingLeft(el, st);
 }
 

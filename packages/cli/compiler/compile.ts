@@ -1079,6 +1079,27 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
   };
   // A list-style-type or counter() that names an @counter-style rule registers the name here.
   contentContext.counterStyle = (name: string): number => counterStylesContext.name(name);
+  // A custom property or a var() value has no numeric form until style time, when the element's
+  // custom properties are known; it is stored as text instead, behind a negative declaration id:
+  // [-1 - id, 0, 0] where id indexes TEXT_DECL_PROPS / TEXT_DECL_VALUES.
+  const textDeclProps: string[] = [];
+  const textDeclValues: string[] = [];
+  const textDeclIds = new Map<string, number>();
+  const textDecl = (prop: string, value: string): number => {
+    const key = prop + "\u0000" + value;
+    let id = textDeclIds.get(key);
+    if (id === undefined) {
+      // A value held as text may still name an image. The runtime resolves those by URL, so a data:
+      // image among them is registered here, where its bytes can be written out.
+      for (const url of urlsInText(value)) if (/^data:/i.test(url)) styleContext.image(url, 1, 1);
+      id = textDeclProps.length;
+      textDeclProps.push(prop);
+      textDeclValues.push(value);
+      textDeclIds.set(key, id);
+    }
+    return -1 - id;
+  };
+
   // The @keyframes rules, by name: a rule replaces what an earlier one of the same name had,
   // and a block replaces an earlier one at the same offset.
   const keyframeBlocks = new Map<string, Map<number, number[]>>();
@@ -1106,6 +1127,23 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
       };
       for (const d of decls) {
         if (d.p < 0) {
+          // A custom property in a keyframe is kept as text behind -1, as a rule's custom
+          // declarations are: [.., -1, text id, 0]. The engine animates it discretely, or by a
+          // registered syntax, and writes it over the element's own value.
+          if (d.prop !== undefined && d.prop.startsWith("--")) {
+            const text = textDecl(d.prop, d.value === undefined ? "" : d.value);
+            let replaced = false;
+            for (let k = 0; k + 2 < row.length; k += 3) {
+              if (row[k] === -1 && row[k + 1] === text) { replaced = true; break; }
+            }
+            if (!replaced) {
+              for (let k = 0; k + 2 < row.length; k += 3) {
+                if (row[k] === -1 && textDeclProps[-1 - row[k + 1]] === d.prop) { row.splice(k, 3); break; }
+              }
+              row.push(-1, text, 0);
+            }
+            continue;
+          }
           // A CSS-wide keyword: the frame carries the keyword and resolves it against the
           // element when the animation applies it (see U_WIDE).
           const ids = longhandIds(d.prop === undefined ? "" : d.prop);
@@ -1599,27 +1637,6 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
       for (const l of r.chain) chainStates |= compoundStates(l);
     }
     return id;
-  };
-
-  // A custom property or a var() value has no numeric form until style time, when the element's
-  // custom properties are known; it is stored as text instead, behind a negative declaration id:
-  // [-1 - id, 0, 0] where id indexes TEXT_DECL_PROPS / TEXT_DECL_VALUES.
-  const textDeclProps: string[] = [];
-  const textDeclValues: string[] = [];
-  const textDeclIds = new Map<string, number>();
-  const textDecl = (prop: string, value: string): number => {
-    const key = prop + "\u0000" + value;
-    let id = textDeclIds.get(key);
-    if (id === undefined) {
-      // A value held as text may still name an image. The runtime resolves those by URL, so a data:
-      // image among them is registered here, where its bytes can be written out.
-      for (const url of urlsInText(value)) if (/^data:/i.test(url)) styleContext.image(url, 1, 1);
-      id = textDeclProps.length;
-      textDeclProps.push(prop);
-      textDeclValues.push(value);
-      textDeclIds.set(key, id);
-    }
-    return -1 - id;
   };
 
   const flatten = (decls: Decl[]): number[] =>
