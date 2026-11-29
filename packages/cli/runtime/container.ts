@@ -87,11 +87,18 @@ function splitName(text: string): { name: string; cond: string } {
   if (text[0] === "(") return { name: "", cond: text };
   let j = 0;
   while (j < text.length && !/[\s(]/.test(text[j])) j++;
+  const word = text.slice(0, j);
+  const low = word.toLowerCase();
   const space = j < text.length && /[\s]/.test(text[j]);
-  const sameWord = !space && text.slice(0, j).toLowerCase() === "style";
-  if (space) return { name: text.slice(0, j), cond: text.slice(j).trim() };
+  // `not`, `and` and `or` open a condition, so none of them is a container name.
+  if (space) {
+    if (low === "not" || low === "and" || low === "or") return { name: "", cond: text };
+    return { name: word, cond: text.slice(j).trim() };
+  }
+  // A function that opens a condition is not a name running into its condition either.
+  const func = !space && (low === "style" || low === "scroll-state");
   // A name running straight into its condition, as `sidebar(width > 20px)` writes it.
-  if (!sameWord && j > 0) return { name: text.slice(0, j), cond: text.slice(j) };
+  if (!func && j > 0 && j < text.length) return { name: word, cond: text.slice(j) };
   return { name: "", cond: text };
 }
 
