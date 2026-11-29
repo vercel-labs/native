@@ -5839,7 +5839,18 @@ static size_t replay_range(Replay *r, size_t i) {
       if (!scroll) r->transforms++;
       cairo_matrix_t m;
       m.xx = c->p0; m.yx = c->p1; m.xy = c->p2; m.yy = c->p3; m.x0 = c->r[0]; m.y0 = c->r[1];
-      cairo_transform(cr, &m);
+      // A matrix with no area (`transform: scale(0)`, or any collapsed transform) paints nothing.
+      // Cairo refuses a singular matrix by putting the context into an error state, and every
+      // later command in the frame is then dropped with it; clip the subtree away instead, so the
+      // page after it still paints.
+      double det = m.xx * m.yy - m.xy * m.yx;
+      if (fabs(det) > 1e-12) {
+        cairo_transform(cr, &m);
+      } else {
+        cairo_new_path(cr);
+        cairo_rectangle(cr, 0, 0, 0, 0);
+        cairo_clip(cr);
+      }
     } else if (c->kind == CMD_UNCLIP) {
       if (r->depth > 0 && r->saved[--r->depth]) r->transforms--;
       cairo_restore(cr);
