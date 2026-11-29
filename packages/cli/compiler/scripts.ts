@@ -228,8 +228,10 @@ export function importBindings(text: string): Set<string> {
     if (depth === 0 && lineStart && code.startsWith("import", i) && !/[\w$.]/.test(code[i + 6] ?? "")) {
       // `import(` is a dynamic import and `import.meta` is the module record: expressions, not
       // declarations, so neither binds a name however the statement ends.
+      // A newline or a comment may sit between `import` and its argument, as in a token stream:
+      // skip all whitespace (the comments are already spaces) before asking what follows.
       let k = i + 6;
-      while (k < n && (code[k] === " " || code[k] === "\t")) k++;
+      while (k < n && /\s/.test(code[k])) k++;
       if (code[k] !== "(" && code[k] !== ".") {
         const parsed = readImport(code, i + 6);
         if (parsed !== null) {

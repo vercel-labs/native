@@ -108,6 +108,23 @@ check("import.meta does not capture a re-export", injectsWindow(inject(importMet
 const windowImport = 'import { Window } from "./b"\nexport const value = Window;\n';
 check("a real import of Window shadows the global", !injectsWindow(inject(windowImport)), injected(inject(windowImport)).join(" | "));
 
+// A newline or a comment between `import` and its argument is still a dynamic import: the token
+// stream has the same words, and the next statement's `from` is not this expression's clause.
+const dynamicNewline = 'import\n("./a")\nexport { Window } from "./b"\nexport const value = () => Window.innerWidth;\n';
+check("a newline before a dynamic import's argument does not capture a re-export", injectsWindow(inject(dynamicNewline)), injected(inject(dynamicNewline)).join(" | "));
+
+const dynamicBlockComment = 'import /* c */ ("./a")\nexport { Window } from "./b"\nexport const value = () => Window.innerWidth;\n';
+check("a block comment before a dynamic import's argument does not capture a re-export", injectsWindow(inject(dynamicBlockComment)), injected(inject(dynamicBlockComment)).join(" | "));
+
+const dynamicLineComment = 'import // c\n("./a")\nexport { Window } from "./b"\nexport const value = () => Window.innerWidth;\n';
+check("a line comment before a dynamic import's argument does not capture a re-export", injectsWindow(inject(dynamicLineComment)), injected(inject(dynamicLineComment)).join(" | "));
+
+const metaNewline = 'console.log(import\n.meta.url)\nexport { Window } from "./b"\nexport const value = () => Window.innerWidth;\n';
+check("import.meta across a newline does not capture a re-export", injectsWindow(inject(metaNewline)), injected(inject(metaNewline)).join(" | "));
+
+const declarationNewline = 'import\n{ Window } from "./b"\nexport const value = Window;\n';
+check("a declaration whose clause starts on the next line still shadows", !injectsWindow(inject(declarationNewline)), injected(inject(declarationNewline)).join(" | "));
+
 // A quoted string inside braces must not swallow the brace that closes them: the scan would then
 // stay a level deep and ignore every later import.
 const bracesThenImport = 'function labels() { return { "a": 1 }; }\nimport * as Option from "./opt.js"\nexport const value = Option;\n';
