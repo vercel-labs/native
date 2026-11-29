@@ -11632,6 +11632,10 @@ static int chunk_backdrop_params(const CompWalkChunk *c, double *sigma, double c
     effect_spec_parse(&inner, l->cmds[k].text);
     if (inner.bcount != 0) return 0;
   }
+  // The GPU pass draws the box as an axis-aligned rect and cuts the float shape in its texels; a
+  // rotated or skewed element paints a parallelogram, so such a frame keeps the flat replay, whose
+  // backdrop is cut by the element's transformed shape.
+  if (fabs(c->m.m[1]) > 1e-4 || fabs(c->m.m[4]) > 1e-4) return 0;
   // The chain's lengths are the page's pixels; the chunk's matrix carries the element's own
   // transform and the device scale, so its determinant gives device pixels per CSS pixel.
   double mscale = sqrt(fabs(c->m.m[0] * c->m.m[5] - c->m.m[1] * c->m.m[4]));
