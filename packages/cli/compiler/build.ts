@@ -1006,10 +1006,13 @@ function typesIn(value: any, dir: string, inTypes = false): string | null {
 }
 
 /** The value an exports map holds for a subpath key, with the text its `*` matched. */
-function exportsEntry(map: any, key: string): { value: any; match: string } | null {
+export function exportsEntry(map: any, key: string): { value: any; match: string } | null {
   if (map === null || typeof map !== "object" || Array.isArray(map)) return null;
   if (Object.prototype.hasOwnProperty.call(map, key)) return { value: map[key], match: "" };
-  let best: { key: string; match: string } | null = null;
+  // Node's PATTERN_KEY_COMPARE: the pattern with the longest prefix before `*` wins, then the
+  // longer pattern overall. Ranking by total length alone lets a broad prefix shadow a narrower
+  // one and picks the wrong declaration.
+  let best: { key: string; match: string; baseLength: number } | null = null;
   for (const pattern of Object.keys(map)) {
     const star = pattern.indexOf("*");
     if (star < 0 || pattern.indexOf("*", star + 1) >= 0) continue;
@@ -1017,7 +1020,11 @@ function exportsEntry(map: any, key: string): { value: any; match: string } | nu
     if (!key.startsWith(prefix) || !key.endsWith(suffix)) continue;
     if (key.length < prefix.length + suffix.length) continue;
     const match = key.slice(prefix.length, key.length - suffix.length);
-    if (best === null || pattern.length > best.key.length) best = { key: pattern, match };
+    const baseLength = star + 1;
+    if (best === null || baseLength > best.baseLength
+      || (baseLength === best.baseLength && pattern.length > best.key.length)) {
+      best = { key: pattern, match, baseLength };
+    }
   }
   return best === null ? null : { value: map[best.key], match: best.match };
 }
