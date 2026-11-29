@@ -644,7 +644,10 @@ int mt_backdrop_blur(CompBackend *b, CompRect rect, float sigma, int taps, float
     for (int row = 0; row < 4; row++) {
       float *dstrow = row == 0 ? cm.row0 : row == 1 ? cm.row1 : row == 2 ? cm.row2 : cm.row3;
       for (int k = 0; k < 4; k++) dstrow[k] = (float)color[row * 5 + k];
-      cm.off[row] = (float)(color[row * 5 + 4] / 255.0);
+      // filter_matrix's offsets are already fractions of full scale (color_matrix multiplies its
+      // m[4] by 255), so they go to the shader as they are; dividing again made invert(1) and
+      // contrast(0) render nearly black.
+      cm.off[row] = (float)color[row * 5 + 4];
     }
   } else {
     memset(&cm, 0, sizeof(cm));
