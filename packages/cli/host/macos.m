@@ -4222,12 +4222,12 @@ static void canvas_do(Canvas *c, CanvasOp *op) {
 static int canvas_gpu_op(Canvas *c, CanvasOp *op) {
   if (!canvas_gpu_ready(c)) return 0;
   if (op->kind != OP_FILL && op->kind != OP_FILL_RECT) return 0;
-  if ((c->fillColor & 255u) == 0) return 1; // a fully transparent fill draws nothing
+  if ((c->fillColor & 255u) == 0) return 2; // a fully transparent fill draws nothing
   if (op->kind == OP_FILL_RECT) {
     double x = op->x, y = op->y, w = op->w, h = op->h;
     if (w < 0) { x += w; w = -w; }
     if (h < 0) { y += h; h = -h; }
-    if (!(w > 0) || !(h > 0)) return 1;
+    if (!(w > 0) || !(h > 0)) return 2;
     double m[6];
     canvas_ctm(c, m);
     canvas_gpu_push(c, CGPU_RECT, m, x, y, w, h);
@@ -4250,8 +4250,11 @@ static int canvas_gpu_op(Canvas *c, CanvasOp *op) {
 }
 
 static void canvas_op(Canvas *c, CanvasOp *op) {
-  if (canvas_gpu_op(c, op)) {
-    canvas_changed(c);
+  int queued = canvas_gpu_op(c, op);
+  if (queued != 0) {
+    // 2 means the fill drew nothing: the canvas has not changed, and a generation with no queued
+    // work would make the next composite take the stale bitmap for the texture's content.
+    if (queued == 1) canvas_changed(c);
     return;
   }
   // Anything the GPU can't draw needs the bitmap, which the queued fills have not reached.
