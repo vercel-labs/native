@@ -14,6 +14,9 @@ import { longhandIds } from "../shared/css/shorthands.ts";
 import type { ContentContext, Decl, FontContext, Selector } from "../shared/css/types.ts";
 import { invalidateStyle, stateUsage } from "./invalidation.ts";
 import { decodeCounterStyle, encodeCounterStyle, parseCounterStyle } from "../shared/css/counter-styles.ts";
+import { parsePropertyRule } from "../shared/css/property.ts";
+import type { PropertyRegistration } from "../shared/css/property.ts";
+import { addRuntimeProperty, removeRuntimeProperty } from "./registered.ts";
 import type { CounterStyleSpec } from "../shared/css/counter-styles.ts";
 
 /** One style rule of a runtime sheet: its selectors, declarations and @media condition. */
@@ -76,6 +79,14 @@ export interface ContainerBlock {
   end: number;
 }
 
+/** A top-level `@property` block of a runtime sheet, as the CSSOM's CSSPropertyRule shows it. */
+export interface PropertyEntry {
+  /** The registration the rule makes. */
+  rule: PropertyRegistration;
+  /** Where the rule sits in the sheet's text. */
+  pos: number;
+}
+
 /** An `@counter-style` rule of a runtime sheet, as the CSSOM's CSSCounterStyleRule shows it. */
 export interface CounterRule {
   name: string;
@@ -84,7 +95,7 @@ export interface CounterRule {
 }
 
 /** A rule facade the CSSOM hands out, style or counter style. */
-type Facade = CSSRule | CSSCounterStyleRule | CSSMediaRule | CSSContainerRule;
+type Facade = CSSRule | CSSCounterStyleRule | CSSMediaRule | CSSContainerRule | CSSPropertyRule;
 
 // The style engine registers a runtime counter style here; it can't be imported (style.ts is a
 // client of this module), so the engine hands its two functions over at load time.
@@ -130,6 +141,12 @@ export class CSSRule {
   /** Not a container rule: the name and query are empty, as the CSSOM reports for a style rule. */
   containerName = "";
   containerQuery = "";
+
+  /** Not a property rule: no name, syntax or initial value of its own. */
+  name = "";
+  syntax = "";
+  inherits = false;
+  initialValue: string | null = null;
 
   /** A style rule holds no rules of its own. */
   cssRules: Facade[] = [];
@@ -435,7 +452,9 @@ export class CSSRuleDeclaration {
 
 /** The rule's place in its sheet's text, for keeping the CSSOM list in text order. */
 function posOf(f: Facade): number {
-  return f instanceof CSSCounterStyleRule ? f.rule.pos : f.pos;
+  if (f instanceof CSSCounterStyleRule) return f.rule.pos;
+  if (f instanceof CSSPropertyRule) return f.entry.pos;
+  return f.pos;
 }
 
 /**
@@ -452,6 +471,12 @@ export class CSSContainerRule {
   get [Symbol.toStringTag](): string { return "CSSContainerRule"; }
   /** The container name the block queries, or "" for the nearest container of any name. */
   containerName = "";
+  /** Not a property rule: no name, syntax or initial value of its own. */
+  name = "";
+  syntax = "";
+  inherits = false;
+  initialValue: string | null = null;
+
   /** The condition the block queries, as CSSOM serializes it. */
   containerQuery = "";
   /** The rules inside the block, in order. */
@@ -481,10 +506,66 @@ export class CSSContainerRule {
   }
 }
 
+/**
+ * A `@property` block as CSSOM shows it: the registration it makes and the descriptors it wrote.
+ * Removing the rule from the sheet drops the registration, unless another live rule asks for it.
+ */
+export class CSSPropertyRule {
+  get [Symbol.toStringTag](): string { return "CSSPropertyRule"; }
+  entry: PropertyEntry;
+  parentStyleSheet: CSSStyleSheet | null = null;
+  /** Not a container rule. */
+  containerName = "";
+  containerQuery = "";
+  /** A property rule holds no rules of its own. */
+  cssRules: Facade[] = [];
+  get conditionText(): string { return ""; }
+
+  constructor(entry: PropertyEntry) {
+    this.entry = entry;
+  }
+
+  /** CSSRule.PROPERTY_RULE. */
+  get type(): number {
+    return 18;
+  }
+
+  /** The custom property the rule registers. */
+  get name(): string {
+    return this.entry.rule.name;
+  }
+
+  /** The syntax descriptor, unquoted as the CSSOM reads it back. */
+  get syntax(): string {
+    return this.entry.rule.syntax;
+  }
+
+  get inherits(): boolean {
+    return this.entry.rule.inherits;
+  }
+
+  /** The initial value the rule gives, or null when it gives none. */
+  get initialValue(): string | null {
+    return this.entry.rule.initialValue;
+  }
+
+  /** The rule as CSSOM serializes it. */
+  get cssText(): string {
+    const initial = this.entry.rule.initialValue;
+    return "@property " + this.entry.rule.name + " { syntax: \"" + this.syntax + "\"; inherits: " +
+      (this.entry.rule.inherits ? "true" : "false") +
+      (initial === null ? "" : "; initial-value: " + initial) + "; }";
+  }
+}
+
 export class CSSCounterStyleRule {
   /** Not a container rule. */
   containerName = "";
   containerQuery = "";
+  /** Not a property rule: no syntax or initial value; its name is the counter style's own. */
+  syntax = "";
+  inherits = false;
+  initialValue: string | null = null;
 
   /** A counter style rule holds no rules of its own. */
   cssRules: Facade[] = [];
@@ -734,6 +815,11 @@ export class CSSMediaRule {
   /** Not a container rule: the name and query are empty, as the CSSOM reports for a media rule. */
   containerName = "";
   containerQuery = "";
+  /** Not a property rule: no name, syntax or initial value of its own. */
+  name = "";
+  syntax = "";
+  inherits = false;
+  initialValue: string | null = null;
   /** The condition the block is gated on. */
   media: MediaList = new MediaList();
   /** The rules inside the block, in order. */
@@ -818,6 +904,8 @@ export class CSSStyleSheet {
   /** The selector rules the cascade matches, in text order. */
   styleRules: SheetRule[] = [];
   counters: CounterRule[] = [];
+  /** The `@property` rules this sheet holds, so a rewrite can drop the registrations it made. */
+  properties: PropertyEntry[] = [];
   cssRules: Facade[] = [];
   /** The counter style names this sheet put in the engine, so a rewrite can take them back. */
   counterNames: string[] = [];
@@ -970,6 +1058,14 @@ export class CSSStyleSheet {
       this.rebuildRules();
       return;
     }
+    if (gone instanceof CSSPropertyRule) {
+      const i = this.properties.indexOf(gone.entry);
+      if (i >= 0) this.properties.splice(i, 1);
+      removeRuntimeProperty(gone.entry.rule.name);
+      this.cssRules.splice(at, 1);
+      invalidateStyle();
+      return;
+    }
     if (gone instanceof CSSCounterStyleRule) {
       const i = this.counters.indexOf(gone.rule);
       if (i >= 0) this.counters.splice(i, 1);
@@ -998,6 +1094,12 @@ export class CSSStyleSheet {
     if (!compiled) noteRuntimeRules(parsed.rules);
     this.styleRules = parsed.rules;
     this.counters = parsed.counters;
+    // A `@property` rule registers the property it names as the sheet parses, and the registration
+    // goes with the rule when the sheet is rewritten without it.
+    const properties = scanPropertyRules(text);
+    for (const p of this.properties) removeRuntimeProperty(p.rule.name);
+    for (const p of properties) addRuntimeProperty(p.rule.name, p.rule.syntax, p.rule.inherits, p.rule.initialValue);
+    this.properties = properties;
     const facades: Facade[] = [];
     // A top-level @container block is one rule the CSSOM shows, with its own rules inside it.
     const inside = new Set<number>();
@@ -1034,6 +1136,11 @@ export class CSSStyleSheet {
       facade.parentStyleSheet = this;
       facades.push(facade);
     }
+    for (const p of properties) {
+      const facade = new CSSPropertyRule(p);
+      facade.parentStyleSheet = this;
+      facades.push(facade);
+    }
     facades.sort((a, b) => posOf(a) - posOf(b));
     this.cssRules = facades;
     this.syncCounterStyles();
@@ -1051,7 +1158,7 @@ export class CSSStyleSheet {
     for (const f of this.cssRules) {
       if (f instanceof CSSMediaRule) {
         for (const r of f.rules) flat.push(r);
-      } else if (f instanceof CSSCounterStyleRule) {
+      } else if (f instanceof CSSCounterStyleRule || f instanceof CSSPropertyRule) {
         continue;
       } else {
         const r = (f as CSSRule).rule;
@@ -1228,6 +1335,46 @@ export function parseRulesText(src: string, media: string, keepEmpty: boolean = 
   const blocks: ContainerBlock[] = [];
   parseBlock(src, media, "", rules, counters, -1, keepEmpty, blocks);
   return { rules, counters, blocks };
+}
+
+/**
+ * The top-level `@property` rules of a sheet, in the order they are written. They register custom
+ * properties rather than styling anything, so they are not part of the sheet's style rules; the
+ * CSSOM shows them among the rules all the same.
+ */
+function scanPropertyRules(src: string): PropertyEntry[] {
+  const text = src.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, " "));
+  const out: PropertyEntry[] = [];
+  let i = 0;
+  let depth = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '"' || ch === "'") {
+      i = skipString(text, i);
+      continue;
+    }
+    if (ch === "{") {
+      depth++;
+      i++;
+      continue;
+    }
+    if (ch === "}") {
+      if (depth > 0) depth--;
+      i++;
+      continue;
+    }
+    if (ch === "@" && depth === 0 && /^@property\b/i.test(text.slice(i, i + 10))) {
+      const open = text.indexOf("{", i);
+      if (open < 0) break;
+      const close = findClose(text, open);
+      const parsed = parsePropertyRule(text.slice(i + 9, open), text.slice(open + 1, close));
+      if (parsed.rule !== null) out.push({ rule: parsed.rule, pos: i });
+      i = close + 1;
+      continue;
+    }
+    i++;
+  }
+  return out;
 }
 
 /** Registers one `@keyframes` rule a runtime sheet holds, as rows the animation engine steps. */
