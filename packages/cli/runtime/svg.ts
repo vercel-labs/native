@@ -465,7 +465,16 @@ function drawPatternFill(canvas: number, pat: SvgPatternTile, bbox: number[], m:
         // The content into the cell: the tile's own space, scaled to the cell's pixels. The
         // tile's corner reaches the pattern space through the fill matrix, not here.
         const cellM = mul([cellW / pat.w, 0, 0, cellH / pat.h, 0, 0], content);
-        drawChildren(pat.content, cell.ctx.hostId, cellM, vw, vh, alpha, null, depth + 1, []);
+        // The cell is the bitmap the content paints into, so a filter inside the cell clamps its
+        // region to the cell's pixels, not to the root SVG's.
+        targetWs.push(cellW);
+        targetHs.push(cellH);
+        try {
+          drawChildren(pat.content, cell.ctx.hostId, cellM, vw, vh, alpha, null, depth + 1, []);
+        } finally {
+          targetWs.pop();
+          targetHs.pop();
+        }
         const tileM = mul(base, [1, 0, 0, 1, pat.x, pat.y]);
         // The tiles cover the grid around the shape's bounds, as drawing every tile does; the
         // fill is clipped to that grid, and the canvas's own clip applies as well.
