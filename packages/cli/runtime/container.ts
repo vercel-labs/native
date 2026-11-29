@@ -7,6 +7,7 @@ import { noteQueriedContainer } from "./invalidation.ts";
 import * as P from "../shared/props.ts";
 import { parseLength } from "../shared/css/declarations.ts";
 import { parseColor } from "../shared/css/colors.ts";
+import { hasVar, substituteVars } from "../shared/css/vars.ts";
 import { Element, type Node } from "./dom.ts";
 import { rootFontSize } from "./root-size.ts";
 import { registeredProperty } from "./registered.ts";
@@ -32,43 +33,92 @@ const AXIS_BOTH = 3;
 export function containerMatches(el: Node, query: string, names: string[]): boolean {
   const text = query.trim();
   if (text === "") return true;
-  // `[ <container-name> ]? <condition>`: the name is the word before the condition, and a
-  // condition starts with a "(" or with a function the build knows (`style(`).
-  let name = "";
-  let cond = text;
-  if (text[0] !== "(") {
-    let j = 0;
-    while (j < text.length && !/[\s(]/.test(text[j])) j++;
-    const space = j < text.length && /[\s]/.test(text[j]);
-    const sameWord = !space && text.slice(0, j).toLowerCase() === "style";
-    if (space) {
-      name = text.slice(0, j);
-      cond = text.slice(j).trim();
-    } else if (!sameWord && j > 0) {
-      // A name running straight into its condition, as `sidebar(width > 20px)` writes it.
-      name = text.slice(0, j);
-      cond = text.slice(j);
+  const item = splitName(text);
+  if (item.cond === "") return false;
+  return evaluate(item.cond, el, names, item.name, axesIn(item.cond)) === TRUE;
+}
+
+/**
+ * The size axes a condition reads. A condition that reads one picks its container among those
+ * that have a `container-type` for the axis, and a style feature in the same condition is then
+ * asked of that same container — not of the nearest element, which may not be it.
+ */
+function axesIn(cond: string): number {
+  const bare = blankStyleQueries(cond).toLowerCase();
+  let axes = 0;
+  if (/(^|[^a-z-])(min-|max-)?(width|inline-size)([^a-z-]|$)/.test(bare)) axes |= AXIS_INLINE;
+  if (/(^|[^a-z-])(min-|max-)?(height|block-size)([^a-z-]|$)/.test(bare)) axes |= AXIS_BLOCK;
+  if (/(^|[^a-z-])(min-|max-)?(aspect-ratio|orientation)([^a-z-]|$)/.test(bare)) axes |= AXIS_BOTH;
+  return axes;
+}
+
+/** The condition with every `style(…)` argument cut out, so its words don't read as features. */
+function blankStyleQueries(cond: string): string {
+  let out = "";
+  let i = 0;
+  while (i < cond.length) {
+    if ((cond[i] === "s" || cond[i] === "S") && cond.slice(i, i + 6).toLowerCase() === "style(" &&
+      (i === 0 || !/[A-Za-z0-9_\-\\]/.test(cond[i - 1]))) {
+      let depth = 1;
+      let j = i + 6;
+      while (j < cond.length && depth > 0) {
+        if (cond[j] === "(") depth++;
+        else if (cond[j] === ")") depth--;
+        j++;
+      }
+      i = j;
+      continue;
     }
+    out += cond[i];
+    i++;
   }
-  if (cond === "") return false;
-  return evaluate(cond, el, names, name) === TRUE;
+  return out;
+}
+
+/**
+ * `[ <container-name> ]? <condition>`: the name is the word before the condition, and a condition
+ * starts with a "(" or with a function the build knows (`style(`). Each item of a comma list
+ * carries its own name, so the two are split again for every item (see `evaluate`).
+ */
+function splitName(text: string): { name: string; cond: string } {
+  if (text[0] === "(") return { name: "", cond: text };
+  let j = 0;
+  while (j < text.length && !/[\s(]/.test(text[j])) j++;
+  const space = j < text.length && /[\s]/.test(text[j]);
+  const sameWord = !space && text.slice(0, j).toLowerCase() === "style";
+  if (space) return { name: text.slice(0, j), cond: text.slice(j).trim() };
+  // A name running straight into its condition, as `sidebar(width > 20px)` writes it.
+  if (!sameWord && j > 0) return { name: text.slice(0, j), cond: text.slice(j) };
+  return { name: "", cond: text };
 }
 
 /** The condition, evaluated top down: a comma list is an `or`, then `and`, then `not`. */
-function evaluate(text: string, el: Node, names: string[], name: string): number {
+function evaluate(text: string, el: Node, names: string[], name: string, axes: number): number {
   const s = stripParens(text.trim());
   if (s === "") return UNKNOWN;
   const commas = splitCommas(s);
-  if (commas !== null) return combine(commas, el, names, name, true);
+  if (commas !== null) {
+    // One comma-separated query per item, each with a container name of its own: they find
+    // different containers when they name different ones.
+    let state = FALSE;
+    for (const part of commas) {
+      const item = splitName(part.trim());
+      if (item.cond === "") continue;
+      const r = evaluate(item.cond, el, names, item.name, axes | axesIn(item.cond));
+      if (r === TRUE) state = TRUE;
+      else if (r === UNKNOWN && state === FALSE) state = UNKNOWN;
+    }
+    return state;
+  }
   const ors = splitKeyword(s, "or");
-  if (ors !== null) return combine(ors, el, names, name, true);
+  if (ors !== null) return combine(ors, el, names, name, axes, true);
   const ands = splitKeyword(s, "and");
-  if (ands !== null) return combine(ands, el, names, name, false);
+  if (ands !== null) return combine(ands, el, names, name, axes, false);
   if (s.toLowerCase().startsWith("not ")) {
-    const r = evaluate(s.slice(4), el, names, name);
+    const r = evaluate(s.slice(4), el, names, name, axes);
     return r === TRUE ? FALSE : r === FALSE ? TRUE : UNKNOWN;
   }
-  return feature(s, el, names, name);
+  return feature(s, el, names, name, axes);
 }
 
 /** Drops one pair of parentheses, but only when the pair covers the whole text. */
@@ -129,10 +179,10 @@ function splitKeyword(s: string, word: string): string[] | null {
   return parts;
 }
 
-function combine(parts: string[], el: Node, names: string[], name: string, or: boolean): number {
+function combine(parts: string[], el: Node, names: string[], name: string, axes: number, or: boolean): number {
   let unknown = false;
   for (const part of parts) {
-    const r = evaluate(part, el, names, name);
+    const r = evaluate(part, el, names, name, axes);
     if (or) {
       if (r === TRUE) return TRUE;
     } else if (r === FALSE) return FALSE;
@@ -231,9 +281,17 @@ function colonAt(s: string): number {
 }
 
 /** One feature of a condition, like `(width > 400px)` or `style(--theme: dark)`. */
-function feature(s: string, el: Node, names: string[], name: string): number {
+function feature(s: string, el: Node, names: string[], name: string, axes: number): number {
   const low = s.toLowerCase();
-  if (low.startsWith("style(") && s[s.length - 1] === ")") return styleFeature(s.slice(6, s.length - 1), el, names, name);
+  if (low.startsWith("style(") && s[s.length - 1] === ")") return styleFeature(s.slice(6, s.length - 1), el, names, name, axes);
+  // A size feature written alone, as `(inline-size)`, asks only that the container reads that
+  // axis: it has no value to compare against.
+  const bare = stripParens(s).trim().toLowerCase();
+  if ((bare === "width" || bare === "height" || bare === "inline-size" || bare === "block-size") &&
+    colonAt(s) < 0 && comparisons(s) === null) {
+    const found = findContainer(el, names, name, (axes & AXIS_INLINE) !== 0, (axes & AXIS_BLOCK) !== 0);
+    return found === null ? UNKNOWN : TRUE;
+  }
   // The comparisons the feature makes, with the feature itself on the left of each.
   const wanted: number[] = [];
   const values: string[] = [];
@@ -268,7 +326,7 @@ function feature(s: string, el: Node, names: string[], name: string): number {
     values.push(s.slice(colon + 1).trim());
   }
   const axis = featureAxis(word);
-  const container = findContainer(el, names, name, (axis & AXIS_INLINE) !== 0, (axis & AXIS_BLOCK) !== 0, false);
+  const container = findContainer(el, names, name, (axes & AXIS_INLINE) !== 0, (axes & AXIS_BLOCK) !== 0);
   if (container === null) return UNKNOWN;
   const w = container.contentW;
   const h = container.contentH;
@@ -385,25 +443,43 @@ function attrQueryValue(text: string, container: Node): string | null {
 }
 
 /** `style(--x: value)` tests the query container's computed custom property. */
-function styleFeature(text: string, el: Node, names: string[], name: string): number {
+function styleFeature(text: string, el: Node, names: string[], name: string, axes: number): number {
   const colon = colonAt(text);
   const prop = (colon < 0 ? text : text.slice(0, colon)).trim();
   if (!prop.startsWith("--")) return UNKNOWN;
-  const container = findContainer(el, names, name, false, false, true);
+  // The same container the condition's size features pick, when it reads any; the nearest
+  // element when the query is a style query alone.
+  const container = findContainer(el, names, name, (axes & AXIS_INLINE) !== 0, (axes & AXIS_BLOCK) !== 0);
   if (container === null) return UNKNOWN;
   const props = container.cprops;
   const have = props === null ? undefined : props.get(prop);
+  const reg = registeredProperty(prop);
   if (colon < 0) {
     // Without a value the query asks only that the property is set and not empty.
     return have !== undefined && have !== "" ? TRUE : FALSE;
   }
   const wanted = text.slice(colon + 1).trim();
+  const keyword = squash(wanted);
+  // `unset` and `initial` name the guaranteed-invalid value, so the query holds for a container
+  // that has no value for the property and no other: Chrome reads them that way, and `revert`
+  // not at all.
+  if (keyword === "unset" || keyword === "initial") {
+    const has = have !== undefined || (reg !== null && reg.initialValue !== null);
+    return has ? FALSE : TRUE;
+  }
   const fromAttr = attrQueryValue(wanted, container);
-  const want = squash(fromAttr === null ? wanted : fromAttr);
+  let wantText = fromAttr === null ? wanted : fromAttr;
+  // A var() in the query reads the container's own custom properties, the way a declaration on
+  // it would; one that still has no value after that makes the query false, not an error.
+  if (fromAttr === null && hasVar(wantText)) {
+    const sub = substituteVars(wantText, (n) => (props === null ? undefined : props.get(n)));
+    if (sub === null) return FALSE;
+    wantText = sub;
+  }
+  const want = squash(wantText);
   const value = have === undefined ? "" : squash(have);
   // A registered color property's computed value is a color, whichever way it was written: ask
   // the color parser, so `contrast-color(#000)` matches `white` where the texts differ.
-  const reg = registeredProperty(prop);
   if (reg !== null && /color/i.test(reg.syntax)) {
     const a = parseColor(value !== "" ? value : reg.initialValue ?? "");
     const b = parseColor(want);
@@ -431,15 +507,13 @@ function squash(s: string): string {
  * The nearest ancestor `el` can query: a container matching the name the query gives (when it
  * gives one) and eligible for the axes the feature reads.
  */
-function findContainer(el: Node, names: string[], name: string, inline: boolean, block: boolean, style: boolean): Node | null {
+function findContainer(el: Node, names: string[], name: string, inline: boolean, block: boolean): Node | null {
   for (let p = el.parentElement; p !== null; p = p.parentElement) {
-    if (style) {
-      // Every element is a query container for container style queries, whatever its type.
-    } else {
-      const type = p.sv[P.P_CONTAINER_TYPE];
-      if (inline && type === P.CT_NORMAL) continue;
-      if (block && type !== P.CT_SIZE) continue;
-    }
+    // Every element is a query container for container style queries; one that reads a size axis
+    // needs a `container-type` for it.
+    const type = p.sv[P.P_CONTAINER_TYPE];
+    if (inline && type === P.CT_NORMAL) continue;
+    if (block && type !== P.CT_SIZE) continue;
     if (name !== "" && !hasName(p, name, names)) continue;
     return p;
   }
