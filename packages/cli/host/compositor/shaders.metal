@@ -104,13 +104,20 @@ vertex SdfOut sdf_vertex(uint vid [[vertex_id]], const device SdfShape *shapes [
 
 // The fraction of the unit pixel at `centre` that lies inside the rect with corners a, b, c, d
 // (any convex quadrilateral in device space): clip the square by each edge and take the area.
+//
+// The corners are moved to the pixel's own corner before any of the arithmetic. At the far edge
+// of a large canvas they are thousands of pixels from the origin, and the cross products that sum
+// to a thin rect's area are then each millions of times larger than the area they add up to: a
+// quarter-pixel band loses its coverage to the rounding, and a band thinner still can round to
+// nothing. Relative to the pixel every corner is within a pixel or two of the origin.
 static float rect_pixel_coverage(float2 centre, float2 a, float2 b, float2 c, float2 d) {
-  float2 corners[4] = {a, b, c, d};
+  float2 o = centre - float2(0.5f, 0.5f); // the pixel's top-left corner
+  float2 corners[4] = {a - o, b - o, c - o, d - o};
   float2 poly[8], out[8];
-  poly[0] = centre + float2(-0.5f, -0.5f);
-  poly[1] = centre + float2(0.5f, -0.5f);
-  poly[2] = centre + float2(0.5f, 0.5f);
-  poly[3] = centre + float2(-0.5f, 0.5f);
+  poly[0] = float2(0.0f, 0.0f);
+  poly[1] = float2(1.0f, 0.0f);
+  poly[2] = float2(1.0f, 1.0f);
+  poly[3] = float2(0.0f, 1.0f);
   float area2 = 0.0f;
   for (int i = 0; i < 4; i++) {
     float2 p0 = corners[i], p1 = corners[(i + 1) & 3];
