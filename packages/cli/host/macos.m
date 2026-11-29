@@ -11734,8 +11734,23 @@ static int draw_chunk_backdrop(CompBackend *b, const CompWalkChunk *c, int pw, i
   // from that box, so the pass reads the box alone. Sampling the page past it pulls in content the
   // element does not cover: where a neighbour's colour ends at the box's right or bottom edge it
   // darkens a band inside the edge, which Chrome's frame does not have.
-  return b->vt->backdrop_blur(b, (CompRect){x0, y0, x1 - x0, y1 - y0}, (float)sigma, taps, radius,
-                              color);
+  // The chunk's clips cut what it paints, and the backdrop pass is part of that paint: an ancestor
+  // overflow clip bounds the filtered result too, so it never shows outside the clip.
+  CompRect clip = {x0, y0, x1 - x0, y1 - y0};
+  int have_clip = 0;
+  for (int k = 0; k < c->clip_count; k++) {
+    const CompWalkClip *cl = &c->clips[k];
+    long cx0 = (long)floor(cl->x), cy0 = (long)floor(cl->y);
+    long cx1 = (long)ceil(cl->x + cl->w), cy1 = (long)ceil(cl->y + cl->h);
+    if (cx0 > clip.x) { clip.w -= (int)(cx0 - clip.x); clip.x = (int)cx0; }
+    if (cy0 > clip.y) { clip.h -= (int)(cy0 - clip.y); clip.y = (int)cy0; }
+    if (cx1 < clip.x + clip.w) clip.w = (int)(cx1 - clip.x);
+    if (cy1 < clip.y + clip.h) clip.h = (int)(cy1 - clip.y);
+    have_clip = 1;
+  }
+  if (clip.w <= 0 || clip.h <= 0) return 1;
+  return b->vt->backdrop_blur(b, (CompRect){x0, y0, x1 - x0, y1 - y0},
+                              have_clip ? &clip : NULL, (float)sigma, taps, radius, color);
 }
 
 // ---------------------------------------------------------------------------

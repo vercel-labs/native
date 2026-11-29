@@ -61,8 +61,8 @@ typedef struct {
    * none). Answers 0 when the backend has no blur pass; a host only marks backdrop chunks in its
    * command view when its backend can draw them, so those hosts keep their own path for the frame.
    */
-  int (*backdrop_blur)(CompBackend *b, CompRect rect, float sigma, int taps, float radius,
-                       const double *color);
+  int (*backdrop_blur)(CompBackend *b, CompRect rect, const CompRect *clip, float sigma, int taps,
+                       float radius, const double *color);
   /** Fills a device-space rect with a straight-alpha 0xRRGGBBAA colour. */
   void (*fill_rect)(CompBackend *b, CompRect rect, uint32_t color);
 

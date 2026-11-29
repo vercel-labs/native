@@ -529,8 +529,8 @@ static void mt_pass_resume(MtBackend *m) {
  *  over it afterwards. `sigma` is in device pixels, `taps` how far each side the kernel reaches,
  *  `radius` rounds the drawn result's corners. Answers 0 when it could not, so the caller can
  *  present the frame the flat way instead. */
-int mt_backdrop_blur(CompBackend *b, CompRect rect, float sigma, int taps, float radius,
-                     const double *color) {
+int mt_backdrop_blur(CompBackend *b, CompRect rect, const CompRect *clip, float sigma, int taps,
+                     float radius, const double *color) {
   if (b == NULL || rect.w <= 0 || rect.h <= 0) return 0;
   MtBackend *m = impl_of(b);
   if (m.encoder == nil || m.target == nil) return 0;
@@ -660,6 +660,17 @@ int mt_backdrop_blur(CompBackend *b, CompRect rect, float sigma, int taps, float
   [m.encoder setFragmentTexture:dst atIndex:0];
   MTLScissorRect scissor = {(NSUInteger)rect.x, (NSUInteger)rect.y, (NSUInteger)rect.w,
                             (NSUInteger)rect.h};
+  if (clip != NULL) {
+    // A clip the chunk sits inside (an ancestor's overflow, beyond the element's own shape) cuts
+    // the result: the filtered pixels never show outside it.
+    int cx0 = clip->x > rect.x ? clip->x : rect.x;
+    int cy0 = clip->y > rect.y ? clip->y : rect.y;
+    int cx1 = clip->x + clip->w < rect.x + rect.w ? clip->x + clip->w : rect.x + rect.w;
+    int cy1 = clip->y + clip->h < rect.y + rect.h ? clip->y + clip->h : rect.y + rect.h;
+    if (cx1 <= cx0 || cy1 <= cy0) return 1;
+    scissor = (MTLScissorRect){(NSUInteger)cx0, (NSUInteger)cy0, (NSUInteger)(cx1 - cx0),
+                               (NSUInteger)(cy1 - cy0)};
+  }
   [m.encoder setScissorRect:scissor];
   [m.encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
   return 1;
