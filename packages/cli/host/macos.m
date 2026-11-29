@@ -2846,6 +2846,9 @@ static void canvas_reset(Canvas *c) {
   c->gpu_unsynced = 0;
   // The textures, if any, were made for the old size. They are destroyed and remade at the next
   // composite; until then nothing may flush into or read back from them.
+  // A canvas made by calloc holds zeros here, and slot 0 is the backend's white texture: an
+  // empty slot is -1, so nothing can mistake the white texture for one of the canvas's own.
+  c->tex[0] = c->tex[1] = -1;
   c->tex_cur = -1;
   c->tex_gen = 0;
   c->tex_w = 0;
@@ -12191,9 +12194,13 @@ static int canvas_texture(CompBackend *b, const Cmd *cmd, CompRect *src, int *fl
   int w = (int)cv->w, h = (int)cv->h;
   if (cv->tex_w != w || cv->tex_h != h) {
     for (int k = 0; k < 2; k++) {
-      if (cv->tex[k] >= 0) {
+      // Slot 0 is the backend's white texture, never a canvas's: with the slots above starting at
+      // -1, a handle of 0 here can only mean the canvas was made before this ran, so it is left
+      // alone rather than destroyed.
+      if (cv->tex[k] > 0) {
         mt_tex_wait_idle(b, cv->tex[k]);
         b->vt->tex_destroy(b, cv->tex[k]);
+        cv->tex[k] = -1;
       }
       cv->tex[k] = mt_tex_create_rgba(b, w, h);
     }
