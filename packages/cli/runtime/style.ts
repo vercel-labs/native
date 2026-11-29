@@ -34,7 +34,7 @@ import { hostBackingScale, hostFontAscentDevice, hostFontDescentDevice, hostFont
 import { mediaMatches } from "./media.ts";
 import { containerMatches } from "./container.ts";
 import { hintDecls } from "./hints.ts";
-import { ADOPTED, getSheetFonts, refreshSheet, runtimeRulesExist, runtimeRulesReachBeyond, setCompiledSheetMediaSink, setCompiledSheetOffSink, setCounterStyleSink, setSheetContent, sheetLayerRank, sheetLayerTotal } from "./sheets.ts";
+import { ADOPTED, getSheetFonts, refreshSheet, runtimeContainerRules, runtimeRulesExist, runtimeRulesReachBeyond, runtimeStyleQueryRules, setCompiledSheetMediaSink, setCompiledSheetOffSink, setCounterStyleSink, setSheetContent, sheetLayerRank, sheetLayerTotal } from "./sheets.ts";
 import type { CSSStyleSheet, SheetRule } from "./sheets.ts";
 import { registrationCount, registeredProperty, registrations } from "./registered.ts";
 import { viewport } from "./viewport.ts";
@@ -3067,6 +3067,7 @@ function pseudoRulesTestIdentity(el: Element, ident: IdentityChange): boolean {
  */
 let styleQueriesSeen = false;
 function styleQueryRulesExist(): boolean {
+  if (runtimeStyleQueryRules()) return true;
   if (styleQueriesSeen) return true;
   for (const c of tables.ruleContainer) {
     if (c.indexOf("style(") >= 0) {
@@ -3081,6 +3082,19 @@ function styleQueryRulesExist(): boolean {
         return true;
       }
     }
+  }
+  return false;
+}
+
+/**
+ * Whether any rule in play has a container condition. A rule below an element finds its container
+ * by walking ancestors and testing their names, so renaming an element here can turn a container
+ * rule on or off for everything inside it.
+ */
+function containerQueryRulesExist(): boolean {
+  if (tables.ruleContainer.length > 0 || runtimeContainerRules()) return true;
+  for (const entry of activeSheets) {
+    for (const r of entry.sheet.styleRules) if (r.container !== "") return true;
   }
   return false;
 }
@@ -3216,7 +3230,10 @@ export function restyleSubtree(root: Node, parent: Node | null): void {
   const prepass = computeStyleCore(root, parent);
   const changed = changedPaintOnly(root, oldV, oldU);
   const customsMoved = !sameCustoms(root.cprops, oldCprops);
-  if (changed === null || customsMoved || descendantsCanSeeChange(root, ident, oldState ^ root.state)) {
+  // A container rule below the element finds its container by name while it is styled, so a
+  // renamed element turns those rules on or off for everything inside it.
+  const renamed = root.sv[P.P_CONTAINER_NAME] !== oldV[P.P_CONTAINER_NAME] && containerQueryRulesExist();
+  if (changed === null || customsMoved || renamed || descendantsCanSeeChange(root, ident, oldState ^ root.state)) {
     styleDescendants(root, parent, prepass);
     return;
   }

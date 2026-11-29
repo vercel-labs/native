@@ -191,10 +191,28 @@ export function setSheetLiveSink(fn: (owner: any) => void): void {
   sheetLiveSink = fn;
 }
 
+/** True once a runtime sheet holds a container condition, or a style query inside one. */
+let runtimeContainerRulesFlag = false;
+let runtimeStyleQueryFlag = false;
+
+export function runtimeContainerRules(): boolean {
+  return runtimeContainerRulesFlag;
+}
+
+export function runtimeStyleQueryRules(): boolean {
+  return runtimeStyleQueryFlag;
+}
+
 /** Rules that now cascade at runtime, which the style engine's indexes don't hold. */
 function noteRuntimeRules(rules: readonly SheetRule[]): void {
   if (rules.length > 0) runtimeRulesExistFlag = true;
   if (rulesReachBeyond(rules)) runtimeRulesWritten = true;
+  for (const rule of rules) {
+    if (rule.container !== "") {
+      runtimeContainerRulesFlag = true;
+      if (rule.container.toLowerCase().indexOf("style(") >= 0) runtimeStyleQueryFlag = true;
+    }
+  }
 }
 
 function makeLive(sheet: CSSStyleSheet): void {
