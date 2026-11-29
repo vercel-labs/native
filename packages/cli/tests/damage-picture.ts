@@ -53,10 +53,13 @@ function check(name: string, ok: boolean, detail = ""): void {
   if (!ok) failed++;
   console.log(`${ok ? "ok  " : "FAIL"} ${name}${ok || detail === "" ? "" : ` — ${detail}`}`);
 }
-// The four corner cards turning white are ~123k device pixels, and the four white cards that must
-// survive are the same size.
-check("the corner cards did change", gained > 60000, `${gained} pixels became bright`);
-check("the cards outside the changed rectangles are still there", lost < 20000, `${lost} bright pixels were lost`);
+// The four corner cards turning white cover about 1.1 % of a 1x screen (31k pixels) and 2 % of a
+// 2x one (123k), and the four white cards that must survive are the same size; the no-fix build
+// loses that whole area while the fixed one loses only antialiasing. Fractions of the capture keep
+// the check honest on both display scales.
+const total = a.w * a.h;
+check("the corner cards did change", gained > total * 0.005, `${gained} of ${total} pixels became bright`);
+check("the cards outside the changed rectangles are still there", lost < total * 0.004, `${lost} of ${total} bright pixels were lost`);
 if (failed > 0) {
   console.error(`\n${failed} check(s) failed`);
   process.exit(1);
