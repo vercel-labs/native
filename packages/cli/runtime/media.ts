@@ -364,6 +364,196 @@ function evalQuery(one: string): boolean {
   return negate ? ok === 0 : ok === 1;
 }
 
+// ---------------------------------------------------------------------------
+// Serialization for MediaQueryList.media
+
+/** `text` with runs of whitespace collapsed to one space and the ends trimmed. */
+function squeeze(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+/**
+ * A resolution calc() written in dppx: its numbers are converted to dppx and the sum folded when
+ * every term is one ("calc(2x)" is "calc(2dppx)", "calc(1x + 2x)" is "calc(3dppx)"). Null when
+ * the text isn't such a calc().
+ */
+function resolutionCalc(text: string): string | null {
+  const t = text.trim();
+  const m = /^calc\(([\s\S]*)\)$/i.exec(t);
+  if (m === null) return null;
+  const inner = m[1];
+  let i = 0;
+  const number = (): number | null => {
+    const n = /^[-+]?(?:\d+\.?\d*|\.\d+)/.exec(inner.slice(i));
+    if (n === null) return null;
+    i += n[0].length;
+    const u = /^[a-z%]+/i.exec(inner.slice(i));
+    const unit = u === null ? "" : u[0].toLowerCase();
+    if (u !== null) i += u[0].length;
+    const value = parseFloat(n[0]);
+    if (unit === "" || unit === "x" || unit === "dppx") return value;
+    if (unit === "dpi") return value / 96;
+    if (unit === "dpcm") return (value * 2.54) / 96;
+    return null;
+  };
+  const term = (): number | null => {
+    let acc = number();
+    if (acc === null) return null;
+    for (;;) {
+      while (i < inner.length && /\s/.test(inner[i])) i++;
+      const op = inner[i];
+      if (op !== "*" && op !== "/") break;
+      i++;
+      while (i < inner.length && /\s/.test(inner[i])) i++;
+      const rhs = number();
+      if (rhs === null || (op === "/" && rhs === 0)) return null;
+      acc = op === "*" ? acc * rhs : acc / rhs;
+    }
+    return acc;
+  };
+  let total = term();
+  if (total === null) return null;
+  for (;;) {
+    while (i < inner.length && /\s/.test(inner[i])) i++;
+    if (i >= inner.length) break;
+    const op = inner[i];
+    if (op !== "+" && op !== "-") return null;
+    i++;
+    while (i < inner.length && /\s/.test(inner[i])) i++;
+    const rhs = term();
+    if (rhs === null) return null;
+    total = op === "+" ? total + rhs : total - rhs;
+  }
+  return "calc(" + String(Number(total.toFixed(6))) + "dppx)";
+}
+
+/** A feature value written the way a browser serializes it. Null when it doesn't parse. */
+function serializeValue(name: string, text: string): string | null {
+  const t = squeeze(text);
+  if (t === "") return "";
+  const calc = resolutionCalc(t);
+  if (calc !== null) return calc;
+  if (name === "resolution" || name === "-webkit-device-pixel-ratio") {
+    return t;
+  }
+  return t;
+}
+
+/** The index of the first colon outside parentheses and strings, or -1. */
+function colonAtDepthZero(text: string): number {
+  let depth = 0;
+  let quote = "";
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote !== "") { if (ch === quote) quote = ""; continue; }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === "(") depth++;
+    else if (ch === ")") depth = Math.max(0, depth - 1);
+    else if (ch === ":" && depth === 0) return i;
+  }
+  return -1;
+}
+
+/** A parenthesised condition written canonically, or null when it doesn't parse. */
+function serializeParen(inner: string): string | null {
+  const t = squeeze(inner);
+  if (t === "") return null;
+  if (t[0] === "(") {
+    const nested = serializeCondition(t);
+    return nested === null || nested === "" ? null : "(" + nested + ")";
+  }
+  const colon = colonAtDepthZero(t);
+  if (colon >= 0) {
+    const name = t.slice(0, colon).trim().toLowerCase();
+    const value = t.slice(colon + 1);
+    const v = serializeValue(name, value);
+    if (v === null) return null;
+    return v === "" ? "(" + name + ")" : "(" + name + ": " + v + ")";
+  }
+  // A range form keeps its own spacing: "width >= 10px", "10px < width < 20px".
+  const range = /^([\s\S]*?)\s*(<=|>=|<|>|=)\s*([\s\S]*)$/.exec(t);
+  if (range !== null) {
+    const left = squeeze(range[1]);
+    const right = squeeze(range[3]);
+    if (left === "" || right === "") return null;
+    return "(" + left + " " + range[2] + " " + right + ")";
+  }
+  return "(" + t.replace(/[\s()]+/g, "") + ")";
+}
+
+/** A condition written canonically, or null when it doesn't parse. */
+function serializeCondition(text: string): string | null {
+  const t = squeeze(text);
+  if (t === "") return "";
+  const ors = splitTop(t, " or ");
+  if (ors.length > 1) {
+    const parts: string[] = [];
+    for (const one of ors) {
+      const p = serializeCondition(one);
+      if (p === null || p === "") return null;
+      parts.push(p);
+    }
+    return parts.join(" or ");
+  }
+  const ands = splitTop(t, " and ");
+  if (ands.length > 1) {
+    const parts: string[] = [];
+    for (const one of ands) {
+      const p = serializeCondition(one);
+      if (p === null || p === "") return null;
+      parts.push(p);
+    }
+    return parts.join(" and ");
+  }
+  const not = /^not\s+/i.exec(t);
+  if (not !== null) {
+    const p = serializeCondition(t.slice(not[0].length));
+    if (p === null || p === "") return null;
+    return "not " + p;
+  }
+  if (t[0] !== "(") return null;
+  // A condition left open at the end is closed there, as a browser reads it.
+  const inner = t.endsWith(")") ? t.slice(1, -1) : t.slice(1);
+  return serializeParen(inner);
+}
+
+/** One comma-separated query written the way a browser serializes it. */
+function serializeQuery(one: string): string {
+  let q = squeeze(one);
+  if (q === "") return "not all";
+  let negate = false;
+  if (/^not\s+/i.test(q)) { negate = true; q = q.slice(4).trim(); }
+  let only = false;
+  if (/^only\s+/i.test(q)) { only = true; q = q.slice(5).trim(); }
+  let type = "";
+  if (q !== "" && q[0] !== "(") {
+    const m = /^([a-z][a-z0-9-]*)/i.exec(q);
+    if (m === null) return "not all";
+    type = m[1].toLowerCase();
+    if (type === "and" || type === "or" || type === "not" || type === "only" || type === "layer") return "not all";
+    q = q.slice(m[1].length).trim();
+    if (q !== "") {
+      if (!/^and\b/i.test(q)) return "not all";
+      q = q.slice(3).trim();
+    }
+  }
+  const cond = serializeCondition(q);
+  if (cond === null) return "not all";
+  const head = (negate ? "" : only ? "only " : "") + type;
+  if (negate) return cond === "" ? "not all" : "not " + (head === "" ? "" : head + " and ") + cond;
+  if (head === "") return cond === "" ? "all" : cond;
+  return cond === "" ? head : head + " and " + cond;
+}
+
+/** A media query list written the way a browser serializes it: normalized, not-all when invalid. */
+export function serializeMediaQueryList(text: string): string {
+  const parts = splitConditions(text);
+  if (parts.length === 1 && squeeze(parts[0]) === "") return "";
+  const out: string[] = [];
+  for (const part of parts) out.push(serializeQuery(part));
+  return out.join(", ");
+}
+
 /** True when the media query list, a comma-separated list of conditions, matches. */
 export function mediaMatches(query: string): boolean {
   for (const q of splitConditions(query)) {

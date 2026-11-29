@@ -144886,8 +144886,7 @@
   {
    "path": "css/mediaqueries/match-media-parsing.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "Test parsing ' ' with matchMedia: assert_equals: expected \"\", got \" \" (+24 more)"
+   "status": "pass"
   },
   {
    "path": "css/mediaqueries/media-queries-001.xht",

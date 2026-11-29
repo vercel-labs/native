@@ -22,7 +22,7 @@ import { ServiceWorkerContainer } from "./updates.ts";
 import { invalidatePaint, invalidateStyle, layoutEpoch, markFullPaint } from "./invalidation.ts";
 import { viewport } from "./viewport.ts";
 import { hostQuit, hostPostMessage, hostWindowBlur, hostWindowClose, hostWindowFocus, hostWindowFrame, hostWindowId, hostWindowOpen, hostWindowSetFrame } from "./host.ts";
-import { mediaMatches, refreshSystemSettings } from "./media.ts";
+import { mediaMatches, refreshSystemSettings, serializeMediaQueryList } from "./media.ts";
 import { setTargetText } from "./target-text.ts";
 import { Clipboard } from "./clipboard.ts";
 import { setFollowLinkHook } from "./link-hook.ts";
@@ -38,7 +38,8 @@ export class MediaQueryList {
   private listeners: EventListener[] = [];
 
   constructor(media: string) {
-    this.media = media;
+    // The list reads back normalized, as a browser serializes it: an invalid query is "not all".
+    this.media = serializeMediaQueryList(media);
     this.matches = mediaMatches(media);
   }
 
