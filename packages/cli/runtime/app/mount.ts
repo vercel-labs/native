@@ -809,7 +809,7 @@ export function resetPage(): void {
   document.listeners.clear();
   // The WPT runner reads a testharness page's result off the window. The last page's result must
   // not stand in for this one's, so a page that reports nothing is not credited with it.
-  (window as unknown as { __nativeTestharness?: string }).__nativeTestharness = undefined;
+  (window as unknown as { __nativeTestharness?: string | undefined }).__nativeTestharness = undefined;
 }
 
 export function frame(): void {
