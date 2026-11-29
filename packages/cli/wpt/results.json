@@ -19401,8 +19401,7 @@
   {
    "path": "css/css-conditional/container-queries/style-query-custom-attr-nested-name-change.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "Changing the attribute named by var(--name) to 'correct' in container makes target color green: assert_equals: expected \"rgb(0, 128, 0)\", got \"rgb(255, 0, 0)\""
+   "status": "pass"
   },
   {
    "path": "css/css-conditional/container-queries/style-query-document-element.html",

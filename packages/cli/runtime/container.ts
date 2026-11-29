@@ -7,7 +7,7 @@ import { noteQueriedContainer } from "./invalidation.ts";
 import * as P from "../shared/props.ts";
 import { parseLength } from "../shared/css/declarations.ts";
 import { parseColor } from "../shared/css/colors.ts";
-import type { Node } from "./dom.ts";
+import { Element, type Node } from "./dom.ts";
 import { rootFontSize } from "./root-size.ts";
 import { registeredProperty } from "./registered.ts";
 
@@ -328,6 +328,62 @@ function lengthPx(text: string, container: Node, w: number, h: number): number {
   return NaN;
 }
 
+/** The index of the first comma outside parentheses and strings, or -1. */
+function queryComma(text: string): number {
+  let depth = 0;
+  let quote = "";
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote !== "") { if (ch === quote) quote = ""; continue; }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === "(" || ch === "{" || ch === "[") depth++;
+    else if (ch === ")" || ch === "}" || ch === "]") depth = Math.max(0, depth - 1);
+    else if (ch === "," && depth === 0) return i;
+  }
+  return -1;
+}
+
+/**
+ * The text an `attr()` in a style query's value stands for, read off the query container, or null
+ * when the value is not an attr(). The attribute name may be written in braces, may come from a
+ * custom property (`attr(var(--name))`), and may carry a type and a fallback; the comparison is by
+ * text whichever type it names.
+ */
+function attrQueryValue(text: string, container: Node): string | null {
+  const m = /^attr\s*\(([\s\S]*)\)$/i.exec(text.trim());
+  if (m === null) return null;
+  let inner = m[1].trim();
+  if (inner.startsWith("{") && inner.endsWith("}")) inner = inner.slice(1, -1).trim();
+  let fallback: string | null = null;
+  const comma = queryComma(inner);
+  if (comma >= 0) {
+    fallback = inner.slice(comma + 1).trim();
+    inner = inner.slice(0, comma).trim();
+  }
+  let typed = "";
+  const typeAt = inner.search(/\s+type\s*\(/i);
+  if (typeAt >= 0) {
+    const tm = /\stype\s*\(([\s\S]*)\)\s*$/i.exec(inner);
+    typed = tm === null ? "" : tm[1].trim().toLowerCase();
+    inner = inner.slice(0, typeAt).trim();
+  }
+  const fromVar = /^var\s*\(([\s\S]*)\)$/i.exec(inner);
+  let name = inner;
+  if (fromVar !== null) {
+    const nm = fromVar[1].split(",")[0].trim();
+    const props = container.cprops;
+    const v = props === null ? undefined : props.get(nm);
+    name = v === undefined ? "" : v.trim();
+  }
+  const attr = container instanceof Element && name !== "" ? container.getAttribute(name) : null;
+  const raw = attr !== null ? attr : fallback;
+  if (raw === null) return null;
+  // Without a type, attr() is a <string>: its value is a quoted string token. A declared type
+  // (type(<custom-ident>) here) reads the attribute as that kind of value instead.
+  if (typed !== "" && typed !== "string") return raw;
+  return '"' + raw.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+}
+
 /** `style(--x: value)` tests the query container's computed custom property. */
 function styleFeature(text: string, el: Node, names: string[], name: string): number {
   const colon = colonAt(text);
@@ -341,7 +397,9 @@ function styleFeature(text: string, el: Node, names: string[], name: string): nu
     // Without a value the query asks only that the property is set and not empty.
     return have !== undefined && have !== "" ? TRUE : FALSE;
   }
-  const want = squash(text.slice(colon + 1));
+  const wanted = text.slice(colon + 1).trim();
+  const fromAttr = attrQueryValue(wanted, container);
+  const want = squash(fromAttr === null ? wanted : fromAttr);
   const value = have === undefined ? "" : squash(have);
   // A registered color property's computed value is a color, whichever way it was written: ask
   // the color parser, so `contrast-color(#000)` matches `white` where the texts differ.
