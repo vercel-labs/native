@@ -226,12 +226,18 @@ export function importBindings(text: string): Set<string> {
       continue;
     }
     if (depth === 0 && lineStart && code.startsWith("import", i) && !/[\w$.]/.test(code[i + 6] ?? "")) {
-      const parsed = readImport(code, i + 6);
-      if (parsed !== null) {
-        for (const name of parsed.bound) bound.add(name);
-        i = parsed.end;
-        lineStart = false;
-        continue;
+      // `import(` is a dynamic import and `import.meta` is the module record: expressions, not
+      // declarations, so neither binds a name however the statement ends.
+      let k = i + 6;
+      while (k < n && (code[k] === " " || code[k] === "\t")) k++;
+      if (code[k] !== "(" && code[k] !== ".") {
+        const parsed = readImport(code, i + 6);
+        if (parsed !== null) {
+          for (const name of parsed.bound) bound.add(name);
+          i = parsed.end;
+          lineStart = false;
+          continue;
+        }
       }
     }
     lineStart = false;

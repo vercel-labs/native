@@ -24,6 +24,8 @@ const inject = (text: string): string => withDomImports(text, join(dir, "gen.js"
 const injected = (text: string): string[] =>
   [...text.matchAll(/import \{([^}]*)\} from "[^"]*\/runtime\/[^"]*";/g)].map((m) => m[1]);
 const injectsOption = (text: string): boolean => injected(text).some((clause) => /\bOption\b/.test(clause));
+/** The same question for the runtime's `Window` class, which a re-export can name. */
+const injectsWindow = (text: string): boolean => injected(text).some((clause) => /\bWindow\b/.test(clause));
 
 const star = 'import * as Option from "./opt.js";\nexport const name = Option.name;\n';
 check("a namespace import shadows the global", !injectsOption(inject(star)), injected(inject(star)).join(" | "));
@@ -88,6 +90,23 @@ check("a re-export binds nothing", injectsOption(inject(reExport)), injected(inj
 
 const nested = 'declare module "m" { import * as Option from "opt" }\nexport const value = () => Option.name;\n';
 check("an import inside declare module does not shadow the global", injectsOption(inject(nested)), injected(inject(nested)).join(" | "));
+
+// A dynamic import is an expression, not a declaration: it must not read the next statement's
+// `from` as its clause and bind the name that re-export names.
+const dynamicReExport = 'import("./a")\nexport { Window } from "./b"\nexport const value = () => Window.innerWidth;\n';
+check("a semicolon-free dynamic import does not capture a re-export", injectsWindow(inject(dynamicReExport)), injected(inject(dynamicReExport)).join(" | "));
+
+const dynamicSpaced = 'import ("./a")\nexport { Window } from "./b"\nexport const value = () => Window.innerWidth;\n';
+check("a dynamic import with a space before its argument does not capture a re-export", injectsWindow(inject(dynamicSpaced)), injected(inject(dynamicSpaced)).join(" | "));
+
+const dynamicTemplate = 'const name = "a"\nimport(`./${name}`)\nexport { Window } from "./b"\nexport const value = () => Window.innerWidth;\n';
+check("a dynamic import with a template argument does not capture a re-export", injectsWindow(inject(dynamicTemplate)), injected(inject(dynamicTemplate)).join(" | "));
+
+const importMeta = 'console.log(import.meta.url)\nexport { Window } from "./b"\nexport const value = () => Window.innerWidth;\n';
+check("import.meta does not capture a re-export", injectsWindow(inject(importMeta)), injected(inject(importMeta)).join(" | "));
+
+const windowImport = 'import { Window } from "./b"\nexport const value = Window;\n';
+check("a real import of Window shadows the global", !injectsWindow(inject(windowImport)), injected(inject(windowImport)).join(" | "));
 
 // A quoted string inside braces must not swallow the brace that closes them: the scan would then
 // stay a level deep and ignore every later import.
