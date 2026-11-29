@@ -115,9 +115,9 @@ export interface Track {
   /** An `auto-fill`/`auto-fit` repetition: the list it repeats, and whether empty copies collapse. */
   repeat?: { entries: Track[]; fit: boolean };
   /** Names on the line this track starts on. */
-  names?: string[];
+  names?: string[] | undefined;
   /** Names on the line that follows this track. */
-  endNames?: string[];
+  endNames?: string[] | undefined;
 }
 
 /** The tracks one row of a track table holds, from `from` to `-1` or `to`. */
