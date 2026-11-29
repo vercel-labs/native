@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { decodePng } from "./png.ts";
 import type { Image } from "./png.ts";
 
-const W = 80, H = 60;
+const W = 120, H = 80;
 const PAGE = `<!doctype html>
 <html><head><meta charset="utf-8"><meta name="native-window" content="width=${W}, height=${H}">
 <style>html, body { margin: 0; width: ${W}px; height: ${H}px; background: #ffffff; }
@@ -37,6 +37,20 @@ for (const [y0, h] of [[35, 0.25], [42.5, 0.5], [50.25, 0.25], [56.75, 0.5]] as 
 c.fillStyle = "rgba(0, 0, 255, 0.5)";
 c.fillRect(55, 5, 0.25, 20);
 c.fillRect(65, 5, 0.5, 20);
+// Rotated slivers: the same 0.25 px and 0.5 px thicknesses at 15, 45 and 90 degrees. The
+// transformed branch has to count both edges of the thin axis too, not a ramp from one. The
+// rotation goes on with setTransform (no save/restore, which would land the batch before it
+// reaches the GPU), so these are drawn by the transformed branch.
+c.fillStyle = "#000000";
+for (const [i, deg] of [15, 45, 90].entries()) {
+  const a = (deg * Math.PI) / 180, cos = Math.cos(a), sin = Math.sin(a);
+  const tx = 88.37 + i * 11.4, ty = 40.61;
+  c.setTransform(2 * cos, 2 * sin, -2 * sin, 2 * cos, 2 * tx, 2 * ty);
+  for (const [y, h] of [[-9.7, 0.25], [-2.9, 0.5], [4.1, 0.25], [11.3, 0.5]] as [number, number][]) {
+    c.fillRect(-8, y, 16, h);
+  }
+}
+c.setTransform(2, 0, 0, 2, 0, 0);
 `;
 
 let failed = 0;
@@ -90,6 +104,15 @@ const d = diff(gpu, cpu);
 console.log(`# thin rects: gpu vs cpu max ${d.max}/255, ${d.over} channels over 2 at ${d.at}`);
 ok("a sub-pixel-thin rect is drawn with the same coverage on both paths", d.max <= 2,
    `max ${d.max} at ${d.at}`);
+// The rotated rects have to be drawn at all: the last one is a 0.5 px sliver at 90 degrees.
+let ink = 0;
+for (let y = 0; y < gpu.h; y++) {
+  for (let x = 0; x < gpu.w; x++) {
+    const i = (y * gpu.w + x) * 4;
+    if (gpu.rgba[i] < 250) ink++;
+  }
+}
+ok("the rotated slivers are drawn", ink > 200, `${ink} dark channels`);
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

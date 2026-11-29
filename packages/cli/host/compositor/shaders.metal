@@ -102,6 +102,45 @@ vertex SdfOut sdf_vertex(uint vid [[vertex_id]], const device SdfShape *shapes [
   return o;
 }
 
+// The fraction of the unit pixel at `centre` that lies inside the rect with corners a, b, c, d
+// (any convex quadrilateral in device space): clip the square by each edge and take the area.
+static float rect_pixel_coverage(float2 centre, float2 a, float2 b, float2 c, float2 d) {
+  float2 corners[4] = {a, b, c, d};
+  float2 poly[8], out[8];
+  poly[0] = centre + float2(-0.5f, -0.5f);
+  poly[1] = centre + float2(0.5f, -0.5f);
+  poly[2] = centre + float2(0.5f, 0.5f);
+  poly[3] = centre + float2(-0.5f, 0.5f);
+  float area2 = 0.0f;
+  for (int i = 0; i < 4; i++) {
+    float2 p0 = corners[i], p1 = corners[(i + 1) & 3];
+    area2 += p0.x * p1.y - p1.x * p0.y;
+  }
+  float sgn = area2 < 0.0f ? -1.0f : 1.0f;
+  int n = 4;
+  for (int e = 0; e < 4 && n > 0; e++) {
+    float2 p0 = corners[e], p1 = corners[(e + 1) & 3];
+    float2 dir = p1 - p0;
+    float2 nrm = float2(-dir.y, dir.x) * sgn;
+    int m = 0;
+    for (int i = 0; i < n; i++) {
+      float2 cur = poly[i], nxt = poly[(i + 1) % n];
+      float dc = dot(nrm, cur - p0);
+      float dn = dot(nrm, nxt - p0);
+      if (dc >= 0.0f) out[m++] = cur;
+      if ((dc >= 0.0f) != (dn >= 0.0f)) out[m++] = cur + (nxt - cur) * (dc / (dc - dn));
+    }
+    for (int i = 0; i < m; i++) poly[i] = out[i];
+    n = m;
+  }
+  float area = 0.0f;
+  for (int i = 0; i < n; i++) {
+    float2 p0 = poly[i], p1 = poly[(i + 1) % n];
+    area += p0.x * p1.y - p1.x * p0.y;
+  }
+  return clamp(fabs(area) * 0.5f, 0.0f, 1.0f);
+}
+
 fragment float4 sdf_fragment(SdfOut in [[stage_in]], const device SdfShape *shapes [[buffer(0)]]) {
   const SdfShape s = shapes[in.which];
   float2 p = in.local;
@@ -127,13 +166,17 @@ fragment float4 sdf_fragment(SdfOut in [[stage_in]], const device SdfShape *shap
       float fy = clamp(min(in.pos.y + 0.5f, hy) - max(in.pos.y - 0.5f, ly), 0.0f, 1.0f);
       cov = fx * fy;
     } else {
-      float2 h = s.box.zw * 0.5f;
-      float2 v = abs(p - c) - h;
-      float sx = length(float2(s.m.w / det, -s.m.z / det));
-      float sy = length(float2(-s.m.y / det, s.m.x / det));
-      float cx = clamp(0.5f - v.x / max(sx, 1e-6f), 0.0f, 1.0f);
-      float cy = clamp(0.5f - v.y / max(sy, 1e-6f), 0.0f, 1.0f);
-      cov = cx * cy;
+      // Turned: the pixel is a square in device space and the rect is a parallelogram; their exact
+      // intersection area is the coverage, so a rect thinner than a pixel is the fraction of the
+      // pixel the band covers, however it is turned, and both of its edges count.
+      float2 ex = float2(s.m.x, s.m.y);
+      float2 ey = float2(s.m.z, s.m.w);
+      float2 o = s.origin.xy + ex * s.box.x + ey * s.box.y;
+      float2 c0 = o;
+      float2 c1 = o + ex * s.box.z;
+      float2 c3 = o + ey * s.box.w;
+      float2 c2 = o + ex * s.box.z + ey * s.box.w;
+      cov = rect_pixel_coverage(in.pos.xy, c0, c1, c2, c3);
     }
   } else {
     // An oval's edge at the pixel centre: its implicit value over its device-space gradient.
