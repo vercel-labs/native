@@ -4142,6 +4142,13 @@ void host_canvas_draw_image(int32_t id, int32_t imageId, double dx, double dy, d
  */
 static int canvas_over_tile(Canvas *c, Canvas *src, long x, long y, long w, long h,
                             long sx, long sy) {
+  // Defence in depth: whatever the caller checked, the rectangle has to sit inside both bitmaps,
+  // compared by subtraction so a large coordinate cannot wrap.
+  if (w <= 0 || h <= 0) return 0;
+  if (x < 0 || x > (long)c->w || w > (long)c->w - x) return 0;
+  if (y < 0 || y > (long)c->h || h > (long)c->h - y) return 0;
+  if (sx < 0 || sx > (long)src->w || w > (long)src->w - sx) return 0;
+  if (sy < 0 || sy > (long)src->h || h > (long)src->h - sy) return 0;
   if (CGBitmapContextGetBitsPerPixel(c->ctx) != 32) return 0;
   if (CGBitmapContextGetBitsPerPixel(src->ctx) != 32) return 0;
   if (CGBitmapContextGetAlphaInfo(c->ctx) != kCGImageAlphaPremultipliedLast) return 0;
@@ -4213,9 +4220,18 @@ void host_canvas_draw_canvas(int32_t id, int32_t sourceId, double dx, double dy,
   // A 1:1 blit at a uniform alpha onto an unclipped canvas: the pixels are already in the
   // destination's layout, so the engine's image pipeline is not needed to blend them. A canvas
   // drawn onto itself can overlap, which this blend cannot do; that case keeps the engine's copy.
-  if (c != src && c->clipComplex == 0 && c->clipOverflow == 0 && smooth <= 0.5 && c->composite == 0 && c->alpha < 1 && dw == sw && dh == sh &&
-      dx == (double)(long)dx && dy == (double)(long)dy && sx == (double)(long)sx &&
-      sy == (double)(long)sy) {
+  // Every coordinate is checked as a double before it becomes a long: the values arrive from SVG
+  // logical geometry, where a dimension can be huge or not a number at all, and a cast of those is
+  // undefined. The range checks use subtraction so a large x cannot wrap past the bitmap edge.
+  if (c != src && c->clipComplex == 0 && c->clipOverflow == 0 && smooth <= 0.5 &&
+      c->composite == 0 && c->alpha < 1 && dw == sw && dh == sh &&
+      isfinite(dx) && isfinite(dy) && isfinite(sx) && isfinite(sy) && isfinite(dw) && isfinite(dh) &&
+      dx >= 0 && dy >= 0 && sx >= 0 && sy >= 0 && dw >= 1 && dh >= 1 &&
+      dx <= (double)c->w && dy <= (double)c->h &&
+      dw <= (double)c->w - dx && dh <= (double)c->h - dy &&
+      sx <= (double)src->w && sy <= (double)src->h &&
+      dw <= (double)src->w - sx && dh <= (double)src->h - sy &&
+      dx == floor(dx) && dy == floor(dy) && sx == floor(sx) && sy == floor(sy)) {
     CGAffineTransform m = CGContextGetCTM(c->ctx);
     int identity = fabs(m.a - c->base.a) < 1e-6 && fabs(m.b - c->base.b) < 1e-6 &&
                    fabs(m.c - c->base.c) < 1e-6 && fabs(m.d - c->base.d) < 1e-6 &&
@@ -4225,8 +4241,10 @@ void host_canvas_draw_canvas(int32_t id, int32_t sourceId, double dx, double dy,
     long ux = (long)sx, uy = (long)sy;
     if (identity && clip.origin.x <= 0 && clip.origin.y <= 0 &&
         clip.origin.x + clip.size.width >= c->w && clip.origin.y + clip.size.height >= c->h &&
-        x >= 0 && y >= 0 && x + w <= (long)c->w && y + h <= (long)c->h &&
-        ux >= 0 && uy >= 0 && ux + w <= (long)src->w && uy + h <= (long)src->h &&
+        x >= 0 && x <= (long)c->w && w > 0 && w <= (long)c->w - x &&
+        y >= 0 && y <= (long)c->h && h > 0 && h <= (long)c->h - y &&
+        ux >= 0 && ux <= (long)src->w && w <= (long)src->w - ux &&
+        uy >= 0 && uy <= (long)src->h && h <= (long)src->h - uy &&
         canvas_over_tile(c, src, x, y, w, h, ux, uy)) {
       canvas_changed(c);
       return;
