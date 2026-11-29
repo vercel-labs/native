@@ -53,13 +53,14 @@ function check(name: string, ok: boolean, detail = ""): void {
   if (!ok) failed++;
   console.log(`${ok ? "ok  " : "FAIL"} ${name}${ok || detail === "" ? "" : ` — ${detail}`}`);
 }
-// The four corner cards turning white cover about 1.1 % of a 1x screen (31k pixels) and 2 % of a
-// 2x one (123k), and the four white cards that must survive are the same size; the no-fix build
-// loses that whole area while the fixed one loses only antialiasing. Fractions of the capture keep
-// the check honest on both display scales.
-const total = a.w * a.h;
-check("the corner cards did change", gained > total * 0.005, `${gained} of ${total} pixels became bright`);
-check("the cards outside the changed rectangles are still there", lost < total * 0.004, `${lost} of ${total} bright pixels were lost`);
+// The four corner cards that changed and the four white cards that must survive cover the same
+// area, so comparing the two counts is independent of the display scale and of the screen's size,
+// which neither a fixed number nor a fraction of the capture is. A correct build loses only the
+// antialiasing around the corners; a broken one loses the four white cards, as many pixels as it
+// gained.
+check("the corner cards did change", gained > 10000, `${gained} pixels became bright`);
+check("the cards outside the changed rectangles are still there", gained > 0 && lost < gained * 0.1,
+  `${lost} bright pixels were lost against ${gained} gained`);
 if (failed > 0) {
   console.error(`\n${failed} check(s) failed`);
   process.exit(1);
