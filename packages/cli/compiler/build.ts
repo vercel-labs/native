@@ -3,7 +3,7 @@
 
 import { declNames, hoistableDecl, identifiersOf, importPath, inPlaceNames, isJs, scriptStatements, splitVar, topLevelDeclarations, windowAliases, withDomImports, windowVarNames, implicitGlobals } from "./scripts.ts";
 import { withoutSdkWarnings } from "./build-output.ts";
-import { readFileSync, writeFileSync, copyFileSync, mkdirSync, mkdtempSync, existsSync, statSync, readdirSync, rmSync, symlinkSync, readlinkSync, renameSync, linkSync } from "node:fs";
+import { readFileSync, writeFileSync, copyFileSync, mkdirSync, mkdtempSync, existsSync, statSync, readdirSync, rmSync, symlinkSync, readlinkSync, realpathSync, renameSync, linkSync } from "node:fs";
 import { dirname, join, relative, resolve, basename, extname } from "node:path";
 import { spawn, spawnSync, type SpawnOptions } from "node:child_process";
 import { availableParallelism, tmpdir, totalmem } from "node:os";
@@ -404,30 +404,85 @@ function declarationFor(spec: string, jsFile: string, fromFile: string): string 
   // file TypeScript reads before it considers what the package's root entry declares.
   const beside = declarationSibling(jsFile);
   if (beside !== null) return beside;
-  const parts = spec.split("/");
-  const scoped = spec.startsWith("@");
-  const pkg = scoped ? parts.slice(0, 2).join("/") : parts[0];
-  const subpath = scoped ? parts.slice(2).join("/") : parts.slice(1).join("/");
   // The specifier's own package: a package can hold a nested one (preact's jsx-runtime has its
   // own package.json), and the exports map that names the types is the outer package's. An alias
   // installed under another name falls back to the package that holds the file.
+  const pkg = packageNameOf(spec);
   const manifest = packageManifest(pkg, jsFile) ?? packageAt(jsFile);
-  if (manifest !== null) {
-    const { dir, data } = manifest;
+  return packageDeclaration(spec, fromFile, manifest);
+}
+
+/** The package a bare specifier names: `@scope/name` or the first segment. */
+function packageNameOf(spec: string): string {
+  const parts = spec.split("/");
+  return spec.startsWith("@") ? parts.slice(0, 2).join("/") : parts[0];
+}
+
+/**
+ * The package a bare specifier names, found the way Node finds it from `fromFile`: the nearest
+ * `node_modules/<name>/package.json` on the way up. A declaration's import of a sibling package
+ * (`effect/Duration` from inside `@effect/ui`) names a package the importing file is not in, which
+ * walking up to a matching `name` would never reach.
+ */
+function resolvePackageDir(pkg: string, fromFile: string): { dir: string; data: any } | null {
+  for (let dir = dirname(fromFile); ; dir = dirname(dir)) {
+    const pj = join(dir, "node_modules", pkg, "package.json");
+    if (existsSync(pj)) {
+      try {
+        return { dir: dirname(pj), data: JSON.parse(readFileSync(pj, "utf8")) };
+      } catch {
+        return null;
+      }
+    }
+    const up = dirname(dir);
+    if (up === dir) return null;
+  }
+}
+
+/**
+ * The declaration a bare specifier names, resolved in the package that holds it: the exports
+ * map's `types` entry for the subpath, the root `types`/`typings` field, the root
+ * `index.d.ts`, or the `@types` package installed for it. `manifest` overrides where the package
+ * is found, for a caller that already knows (the module a copy was made from).
+ */
+function packageDeclaration(spec: string, fromFile: string, manifest?: { dir: string; data: any } | null): string | null {
+  const parts = spec.split("/");
+  const scoped = spec.startsWith("@");
+  const pkg = packageNameOf(spec);
+  const subpath = scoped ? parts.slice(2).join("/") : parts.slice(1).join("/");
+  // `null` asks for the named package only (a copy must not fall back to the package that holds
+  // the declaration: that would resolve a Node builtin to the wrong declarations).
+  const found = manifest === undefined ? (packageManifest(pkg, fromFile) ?? packageAt(fromFile)) : manifest;
+  if (found !== null) {
+    const { dir, data } = found;
     const exportsMap = data.exports;
     if (exportsMap !== null && typeof exportsMap === "object" && !Array.isArray(exportsMap)) {
-      const hit = typesIn(exportsMap[subpath === "" ? "." : "./" + subpath], dir);
+      const entry = exportsEntry(exportsMap, subpath === "" ? "." : "./" + subpath);
+      const hit = entry === null ? null : typesIn(entry.value, dir);
       if (hit !== null && existsSync(hit)) return hit;
+      // An entry that names only JavaScript still has its declaration beside that file, which is
+      // the one TypeScript reads for the import (`@effect/ui/View` resolves through `"./*"`).
+      const file = entry === null ? null : exportsFile(entry.value, dir, entry.match);
+      if (file !== null) {
+        if (/\.d\.[cm]?ts$/.test(file) && existsSync(file)) return file;
+        const sibling = declarationSibling(file);
+        if (sibling !== null) return sibling;
+      }
     }
     // A package's `types` field names its root entry, not a subpath.
     if (subpath === "") {
       for (const field of ["types", "typings"]) {
         if (typeof data[field] === "string" && existsSync(join(dir, data[field]))) return join(dir, data[field]);
       }
-    }
-    if (subpath === "") {
       const index = join(dir, "index.d.ts");
       if (existsSync(index)) return index;
+    }
+  }
+  // A package with no exports map: the declaration beside the subpath, or the one inside it.
+  if (subpath !== "") {
+    const base = join(found?.dir ?? dirname(fromFile), subpath);
+    for (const candidate of [base + ".d.ts", join(base, "index.d.ts")]) {
+      if (existsSync(candidate)) return candidate;
     }
   }
   const typesDir = typesPackageDir(pkg, fromFile);
@@ -479,9 +534,22 @@ function declarationSiblingOfRuntime(js: string): string | null {
 const REFERENCE_PATH = /\/\/\/\s*<reference\s+path\s*=\s*(["'])([^"']+)\1/g;
 
 /** Copies a declaration file to `out`, and through it the declarations it names, so a type the
- *  copy names is the same type through every path that reaches it. A relative import is pointed
- *  at the copy of what it named; a bare one still resolves from the app's node_modules. */
+ *  copy names is the same type through every path that reaches it. Both a relative import and a
+ *  bare one are pointed at the copy of what they named: a bare import left resolving from the
+ *  app's node_modules would give a package's declarations two identities, and a type with a
+ *  private brand (`unique symbol`, Effect's Schema AST) is not assignable across them. */
+/** A file's canonical path: a package linked into node_modules has several spellings, and one
+ *  source must copy once, or its declarations end up with an identity per spelling. */
+function canonicalSource(file: string): string {
+  try {
+    return realpathSync(file);
+  } catch {
+    return file;
+  }
+}
+
 function copyDeclaration(decl: string, out: string, srcOut: string, vendored: Vendored): string | null {
+  decl = canonicalSource(decl);
   if (!/\.d\.[cm]?ts$/.test(decl)) return null;
   vendored.declarations.set(decl, out); // before rewriting, so a cycle of declarations ends
   mkdirSync(dirname(out), { recursive: true });
@@ -489,9 +557,12 @@ function copyDeclaration(decl: string, out: string, srcOut: string, vendored: Ve
   const rewrite = (reference: boolean) => (whole: string, _quote: string, spec: string): string => {
     // A "#" import is the owning package's `imports` map, which a copy outside the package no
     // longer has: resolve it from the file it came from, as the module copy's imports are.
+    const relative = spec.startsWith(".") || spec.startsWith("/");
     const target = !reference && spec.startsWith("#")
       ? importsDeclaration(spec, decl)
-      : resolveDeclaration(reference && !spec.startsWith(".") && !spec.startsWith("/") ? "./" + spec : spec, decl);
+      : relative || reference
+        ? resolveDeclaration(reference && !relative ? "./" + spec : spec, decl)
+        : packageDeclaration(spec, decl, resolvePackageDir(packageNameOf(spec), decl));
     if (target === null) return whole;
     const dest = declarationCopy(target, srcOut, vendored);
     const to = dest === null ? null : reference ? importPath(dirname(out), dest) : declarationSpecifier(out, dest);
@@ -504,6 +575,7 @@ function copyDeclaration(decl: string, out: string, srcOut: string, vendored: Ve
 
 /** The copy of a declaration another declaration names: one more file beside the copies. */
 function declarationCopy(decl: string, srcOut: string, vendored: Vendored): string | null {
+  decl = canonicalSource(decl);
   const hit = vendored.declarations.get(decl);
   if (hit !== undefined) return hit;
   const runtime = runtimeSiblingOfDeclaration(decl);
@@ -535,6 +607,7 @@ function keepDeclarations(source: string, out: string, spec: string | undefined,
  * would read for it.
  */
 function copyDependency(source: string, srcOut: string, vendored: Vendored, spec?: string, fromFile?: string): string {
+  source = canonicalSource(source);
   const hit = vendored.bySource.get(source);
   if (hit !== undefined) return hit;
   // The build dir's package.json makes .js an ES module there; a CommonJS file keeps its kind as .cjs.
@@ -928,6 +1001,44 @@ function typesIn(value: any, dir: string, inTypes = false): string | null {
       const nested = typesIn(value[key], dir, true);
       if (nested !== null) return nested;
     }
+  }
+  return null;
+}
+
+/** The value an exports map holds for a subpath key, with the text its `*` matched. */
+function exportsEntry(map: any, key: string): { value: any; match: string } | null {
+  if (map === null || typeof map !== "object" || Array.isArray(map)) return null;
+  if (Object.prototype.hasOwnProperty.call(map, key)) return { value: map[key], match: "" };
+  let best: { key: string; match: string } | null = null;
+  for (const pattern of Object.keys(map)) {
+    const star = pattern.indexOf("*");
+    if (star < 0 || pattern.indexOf("*", star + 1) >= 0) continue;
+    const prefix = pattern.slice(0, star), suffix = pattern.slice(star + 1);
+    if (!key.startsWith(prefix) || !key.endsWith(suffix)) continue;
+    if (key.length < prefix.length + suffix.length) continue;
+    const match = key.slice(prefix.length, key.length - suffix.length);
+    if (best === null || pattern.length > best.key.length) best = { key: pattern, match };
+  }
+  return best === null ? null : { value: map[best.key], match: best.match };
+}
+
+/** The file an exports-map value names, following its conditions and substituting a `*` match.
+ *  A package may name only the JavaScript it runs (`"./*": "./dist/*.js"`); the declaration
+ *  TypeScript reads for it is the one beside that file. */
+function exportsFile(value: any, dir: string, match: string): string | null {
+  if (typeof value === "string") return join(dir, value.replace(/\*/g, match));
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const hit = exportsFile(item, dir, match);
+      if (hit !== null) return hit;
+    }
+    return null;
+  }
+  if (value === null || typeof value !== "object") return null;
+  for (const condition of ["types", "import", "default", "require", "browser", "node"]) {
+    if (!(condition in value)) continue;
+    const hit = exportsFile(value[condition], dir, match);
+    if (hit !== null) return hit;
   }
   return null;
 }
