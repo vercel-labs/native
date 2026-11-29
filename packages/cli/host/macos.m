@@ -12495,11 +12495,9 @@ static int composite_damaged_into(CompBackend *b, int target, double scale, int 
     if (by > ph) by = ph;
     if (bx > ax && by > ay) region = (CompRect){ax, ay, bx - ax, by - ay};
   }
-  if ((long)region.w * (long)region.h * 4 > (long)pw * (long)ph * 3) {
-    // Most of the frame changed: drawing the page again reuses the tiles the last frame kept,
-    // which is cheaper than rastering and copying a region that size.
-    return composite_frame_into(b, target, scale, pw, ph);
-  }
+  // A damaged list is the page clipped to the damaged rects: drawing it as a whole frame would
+  // leave everything outside them empty. Even when the region covers most of the frame, the
+  // patch is the only correct draw — the rest of the picture is what stays.
   double raster_started = now_ms();
   unsigned char *rgba = NULL;
   if (region.w > 0 && region.h > 0) {
