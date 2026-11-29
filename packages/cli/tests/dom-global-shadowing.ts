@@ -61,6 +61,50 @@ check("the same module still gets the globals it does not import",
   bothLines.some((clause) => /\bdocument\b/.test(clause)) && !bothLines.some((clause) => /\bOption\b/.test(clause)),
   bothLines.join(" | "));
 
+// Source text that mentions an import is not an import: the global is still the module's only
+// binding, so the build has to inject it. A scan over the text got these wrong (an Agent Review
+// caught both), and the parse reads them as the parser that compiles the file does.
+const commented = '/* import * as Option from "./opt.js" */\nexport const value = () => Option.name;\n';
+check("an import in a block comment binds nothing", injectsOption(inject(commented)), injected(inject(commented)).join(" | "));
+
+const templated = 'const sample = `import * as Option from "./opt.js"`\nexport const value = () => [sample, Option.name];\n';
+check("an import in a template string binds nothing", injectsOption(inject(templated)), injected(inject(templated)).join(" | "));
+
+// A template literal's `${…}` is code, and the text around it is not.
+const interpolation = 'const n = 2\nconst sample = `x ${n + 1} import * as Option from "./opt.js"`\nexport const value = () => [sample, Option.name];\n';
+check("a template's ${…} is code and its text is not", injectsOption(inject(interpolation)), injected(inject(interpolation)).join(" | "));
+
+const afterTemplate = 'const sample = `import * as Hidden from "./hidden.js"`\nimport * as Option from "./opt.js"\nexport const value = [sample, Option];\n';
+check("a real import after a template still counts", !injectsOption(inject(afterTemplate)), injected(inject(afterTemplate)).join(" | "));
+
+// A side-effect import has no clause and no semicolon ends it: the next statement's `from` must
+// not be read as its own.
+const sideEffect = 'import "./side.js"\nexport { Option } from "./opt.js"\nexport const value = () => Option.name;\n';
+check("a semicolon-free side-effect import does not consume a re-export",
+  injectsOption(inject(sideEffect)), injected(inject(sideEffect)).join(" | "));
+
+const reExport = 'export { Other as Option } from "./opt.js"\nexport const value = () => Option.name;\n';
+check("a re-export binds nothing", injectsOption(inject(reExport)), injected(inject(reExport)).join(" | "));
+
+const nested = 'declare module "m" { import * as Option from "opt" }\nexport const value = () => Option.name;\n';
+check("an import inside declare module does not shadow the global", injectsOption(inject(nested)), injected(inject(nested)).join(" | "));
+
+// A quoted string inside braces must not swallow the brace that closes them: the scan would then
+// stay a level deep and ignore every later import.
+const bracesThenImport = 'function labels() { return { "a": 1 }; }\nimport * as Option from "./opt.js"\nexport const value = Option;\n';
+check("a quoted string inside braces doesn't hide the import after it", !injectsOption(inject(bracesThenImport)), injected(inject(bracesThenImport)).join(" | "));
+
+const bracesThenGlobal = 'function labels() { return { "a": 1 }; }\nexport const value = () => Option.name;\n';
+check("a quoted string inside braces leaves the global injectable", injectsOption(inject(bracesThenGlobal)), injected(inject(bracesThenGlobal)).join(" | "));
+
+// The same shapes across lines: the module block spans lines, and a brace inside it holds a
+// quoted string.
+const nestedMultiline = 'declare module "m" {\n  import * as Option from "opt"\n}\nexport const value = () => Option.name;\n';
+check("a multi-line declare module's import does not shadow the global", injectsOption(inject(nestedMultiline)), injected(inject(nestedMultiline)).join(" | "));
+
+const nestedBraces = 'declare module "m" {\n  export function f() { return { "a": 1 } }\n  import * as Option from "opt"\n}\nexport const value = () => Option.name;\n';
+check("a multi-line declare module with a quoted string in braces keeps the global", injectsOption(inject(nestedBraces)), injected(inject(nestedBraces)).join(" | "));
+
 // The build itself: a dependency that imports its own `Option` module, as effect's modules do,
 // must compile and run.
 const PAGE = `<!doctype html>

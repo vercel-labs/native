@@ -36,39 +36,209 @@ export function mentions(text: string, name: string): boolean {
 }
 
 /**
+ * The program text with comments blanked and the inside of string literals blanked, keeping the
+ * quotes, the newlines and the code a template literal's `${…}` holds, so a scan for statements
+ * sees only code. An `import` written in a comment or a string is not an import.
+ */
+function codeOnly(text: string): string {
+  const out = text.split("");
+  const n = text.length;
+  const blank = (from: number, to: number): void => {
+    for (let k = from; k < to && k < n; k++) if (out[k] !== "\n") out[k] = " ";
+  };
+  // 0 = code, 1 = template literal content. `braces` counts the open braces of the `${…}` on top.
+  const stack: number[] = [0];
+  const braces: number[] = [];
+  let i = 0;
+  while (i < n) {
+    const c = text[i];
+    if (stack[stack.length - 1] === 1) {
+      if (c === "\\") {
+        blank(i, i + 2);
+        i += 2;
+      } else if (c === "`") {
+        stack.pop();
+        i++;
+      } else if (c === "$" && text[i + 1] === "{") {
+        stack.push(0);
+        braces.push(0);
+        i += 2;
+      } else {
+        blank(i, i + 1);
+        i++;
+      }
+      continue;
+    }
+    if (c === "/" && text[i + 1] === "/") {
+      const nl = text.indexOf("\n", i);
+      const end = nl < 0 ? n : nl;
+      blank(i, end);
+      i = end;
+      continue;
+    }
+    if (c === "/" && text[i + 1] === "*") {
+      const close = text.indexOf("*/", i + 2);
+      const end = close < 0 ? n : close + 2;
+      blank(i, end);
+      i = end;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      let k = i + 1;
+      let closed = false;
+      while (k < n) {
+        if (text[k] === "\\") {
+          k += 2;
+          continue;
+        }
+        if (text[k] === c) {
+          closed = true;
+          break;
+        }
+        if (text[k] === "\n") break;
+        k++;
+      }
+      blank(i + 1, k);
+      // Step past the closing quote: left on it, it would open a second string and blank the
+      // code between the two quotes, a brace included.
+      i = closed ? k + 1 : k;
+      continue;
+    }
+    if (c === "`") {
+      stack.push(1);
+      i++;
+      continue;
+    }
+    if (c === "{") {
+      if (braces.length > 0) braces[braces.length - 1]++;
+      i++;
+      continue;
+    }
+    if (c === "}") {
+      if (braces.length > 0) {
+        if (braces[braces.length - 1] === 0) {
+          braces.pop();
+          stack.pop();
+          i++;
+          continue;
+        }
+        braces[braces.length - 1]--;
+      }
+      i++;
+      continue;
+    }
+    i++;
+  }
+  return out.join("");
+}
+
+/** The index of the quote that closes the string starting at `quote`, or -1. */
+function stringEnd(code: string, quote: number): number {
+  const q = code[quote];
+  for (let k = quote + 1; k < code.length; k++) {
+    if (code[k] === "\\") {
+      k++;
+      continue;
+    }
+    if (code[k] === q) return k;
+  }
+  return -1;
+}
+
+/** The bindings of the import declaration that starts after `import` at `at`, and where the
+ *  declaration ends: a side-effect import stops at its specifier, so the next statement's `from`
+ *  is never read as its own. */
+function readImport(code: string, at: number): { bound: string[]; end: number } | null {
+  const rest = code.slice(at);
+  const bound: string[] = [];
+  const sideEffect = /^\s*(["'])/.exec(rest);
+  if (sideEffect !== null) {
+    const close = stringEnd(code, at + sideEffect[0].length - 1);
+    return close < 0 ? null : { bound, end: close + 1 };
+  }
+  const equals = /^\s*([A-Za-z_$][\w$]*)\s*=/.exec(rest);
+  if (equals !== null) {
+    bound.push(equals[1]);
+    return { bound, end: at + equals[0].length };
+  }
+  const clause = /^\s*(?:type\s+)?([^;]*?)\s+from\s*(["'])/.exec(rest);
+  if (clause === null) return null;
+  const text = clause[1];
+  // `import * as N from` and `import d, * as N from` both bind N.
+  const star = /\*\s*as\s+([A-Za-z_$][\w$]*)/.exec(text);
+  if (star !== null) bound.push(star[1]);
+  const def = /^([A-Za-z_$][\w$]*)\s*(?:,|$)/.exec(text.trim());
+  if (def !== null) bound.push(def[1]);
+  const named = /\{([\s\S]*)\}/.exec(text);
+  if (named !== null) {
+    for (const raw of named[1].split(",")) {
+      const spec = raw.trim().replace(/^type\s+/, "");
+      const local = /(?:^|\bas\s+)([A-Za-z_$][\w$]*)$/.exec(spec);
+      if (local !== null) bound.push(local[1]);
+    }
+  }
+  const close = stringEnd(code, at + clause[0].length - 1);
+  return { bound, end: close < 0 ? at + clause[0].length : close + 1 };
+}
+
+/**
  * The names a file's own import statements bind: a default binding, a namespace
  * (`import * as Option`), named bindings with or without `as`, and `import X = require(...)`.
  * A module that imports a name shadows the global of that name, exactly as a browser's module
  * does, so the build must not inject an import for it — doing so put two bindings of one name in
  * the module and stopped the compile (SC0001 "Duplicate identifier"), as effect's modules that
  * import their own `Option` did.
+ *
+ * The text is scanned, not matched: comments and the inside of string literals are blanked first,
+ * so an `import` written in a comment or a template string binds nothing; a template literal's
+ * `${…}` is code and is kept; a side-effect import ends at its own specifier, so a following
+ * statement's `from` is never read as its clause; and brace depth skips a declaration inside
+ * `declare module` or any other block, which doesn't shadow a page global either.
  */
 export function importBindings(text: string): Set<string> {
   const bound = new Set<string>();
-  const add = (name: string | undefined): void => {
-    if (name !== undefined && name !== "") bound.add(name);
-  };
-  // A clause may span lines: `import {\n  a,\n  b as c,\n} from "m"`. The negated class crosses
-  // newlines, and the lazy match stops at the first `from` and its specifier.
-  for (const m of text.matchAll(/^[ \t]*import\s+(?:type\s+)?([^;]*?)\s+from\s*["'][^"'\n]*["']/gm)) {
-    const clause = m[1].trim();
-    if (clause === "") continue;
-    // `import * as N from` and `import d, * as N from` both bind N.
-    add(/\*\s*as\s+([A-Za-z_$][\w$]*)/.exec(clause)?.[1]);
-    const defaultBinding = /^([A-Za-z_$][\w$]*)\s*(?:,|$)/.exec(clause);
-    add(defaultBinding?.[1]);
-    const named = /\{([\s\S]*)\}/.exec(clause);
-    if (named === null) continue;
-    for (const raw of named[1].split(",")) {
-      const spec = raw.trim().replace(/^type\s+/, "");
-      const local = /(?:^|\bas\s+)([A-Za-z_$][\w$]*)$/.exec(spec);
-      add(local?.[1]);
+  const code = codeOnly(text);
+  const n = code.length;
+  let depth = 0;
+  let lineStart = true;
+  let i = 0;
+  while (i < n) {
+    const c = code[i];
+    if (c === "\n") {
+      lineStart = true;
+      i++;
+      continue;
     }
+    if (c === " " || c === "\t" || c === "\r") {
+      i++;
+      continue;
+    }
+    if (c === "{") {
+      depth++;
+      lineStart = false;
+      i++;
+      continue;
+    }
+    if (c === "}") {
+      if (depth > 0) depth--;
+      lineStart = false;
+      i++;
+      continue;
+    }
+    if (depth === 0 && lineStart && code.startsWith("import", i) && !/[\w$.]/.test(code[i + 6] ?? "")) {
+      const parsed = readImport(code, i + 6);
+      if (parsed !== null) {
+        for (const name of parsed.bound) bound.add(name);
+        i = parsed.end;
+        lineStart = false;
+        continue;
+      }
+    }
+    lineStart = false;
+    i++;
   }
-  for (const m of text.matchAll(/^[ \t]*import\s+([A-Za-z_$][\w$]*)\s*=/gm)) add(m[1]);
   return bound;
 }
-
 /**
  * True when every use of `name` in `text` is a type position — an annotation, a cast, a generic
  * argument or a union — so the name needs no value binding and the type world the program checks
