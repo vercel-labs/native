@@ -36,7 +36,7 @@ import { shadowRows } from "../../shared/css/shadows.ts";
 import { gridTracks } from "../grid.ts";
 import { filterTables } from "../filters.ts";
 import { animKeyframes, animNames, animRows } from "../../shared/css/anim.ts";
-import { animationTick, flushAnimationEvents, resetAnimations, resetKeyframes } from "../animation.ts";
+import { animationTick, flushAnimationEvents, resetAnimations, resetKeyframes, setKeyframeTexts } from "../animation.ts";
 import { nextPage } from "./page-clock.ts";
 import { setImageBase, setImageFiles, setInlineImages, setSvgImages } from "../images.ts";
 import { setFetchBase } from "../fetch.ts";
@@ -439,6 +439,7 @@ export function applyTables(t: AppTables): void {
   animRows.load(t.animRows);
   animKeyframes.load(t.animKeyframes);
   animNames.load(t.animNames);
+  setKeyframeTexts(t.textDeclProps, t.textDeclValues);
   resetKeyframes();
   setImageFiles(t.imageFiles);
   setSvgImages(t.svgImageFiles, t.svgImagePrograms);

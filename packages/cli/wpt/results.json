@@ -109830,8 +109830,7 @@
   {
    "path": "css/css-variables/variable-animation-to-only.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "e.style['width'] = \"var({--x, --y})\" should set the property value: assert_not_equals: property should be set: expected \"\", got \"\" (+7 more)"
+   "status": "pass"
   },
   {
    "path": "css/css-variables/variable-animation-visited-link.html",
@@ -110649,8 +110648,7 @@
   {
    "path": "css/css-variables/variable-transitions-transition-property-all-before-value.html",
    "kind": "testharness",
-   "status": "error",
-   "reason": "script threw: the testharness produced no result"
+   "status": "pass"
   },
   {
    "path": "css/css-variables/variable-transitions-value-before-transition-property-all.html",
