@@ -2846,9 +2846,9 @@ static void canvas_reset(Canvas *c) {
   c->gpu_unsynced = 0;
   // The textures, if any, were made for the old size. They are destroyed and remade at the next
   // composite; until then nothing may flush into or read back from them.
-  // A canvas made by calloc holds zeros here, and slot 0 is the backend's white texture: an
-  // empty slot is -1, so nothing can mistake the white texture for one of the canvas's own.
-  c->tex[0] = c->tex[1] = -1;
+  // The handles stay as they are: the next composite's recreate loop destroys the textures the
+  // old size made and makes new ones. Only a canvas that never had any starts empty (see
+  // host_canvas_create).
   c->tex_cur = -1;
   c->tex_gen = 0;
   c->tex_w = 0;
@@ -2861,6 +2861,7 @@ static void canvas_reset(Canvas *c) {
 
 int32_t host_canvas_create(double w, double h) {
   Canvas *c = calloc(1, sizeof(Canvas));
+  if (c != NULL) c->tex[0] = c->tex[1] = -1; // calloc's zeros are not handles
   if (w < 1 || w > 16384) w = w < 1 ? 1 : 16384;
   if (h < 1 || h > 16384) h = h < 1 ? 1 : 16384;
   c->w = floor(w);
