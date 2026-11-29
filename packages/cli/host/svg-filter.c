@@ -7,6 +7,7 @@
 
 #include <ctype.h>
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #if defined(__ARM_NEON) && defined(__aarch64__)
@@ -219,28 +220,51 @@ static void box_pass(const uint8_t *src, uint8_t *dst, int w, int h, int radius,
   size_t stride = (size_t)w * 4;
   int blockStart = 0;
 #if defined(__ARM_NEON) && defined(__aarch64__)
-  {
+  // Whole blocks only, and only inside the radius the sixteen-bit lanes can carry: a narrower row or
+  // a wider radius has nothing for the vector path to do or cannot use it, so the search below is
+  // not worth running. The caller caps at 128 and this refuses past it as well, because a sum of
+  // 255 * (2 * 128 + 1) is the largest a uint16 lane holds.
+  if (radius <= 128 && w >= BOX_BLOCK) {
     // The same sums in sixteen-bit lanes with the divide as an exact fixed point: (t + n/2) / n is
-    // ((t + n/2) * m) >> k for the (m, k) the search below finds, and every window sum fits a
-    // sixteen bit lane. Falls back to the scalar blocks when no such (m, k) fits 32 bits.
-    int n = radius * 2 + 1;
-    unsigned long long top = (unsigned long long)255 * radius * 2 + 255 + radius + 2;
+    // ((t + n/2) * m) >> k for the (m, k) the search below finds. The answer is remembered per
+    // radius, found or not, so a filter that repeats a radius never searches twice.
+    // Indexed by the radius itself, which the guard above keeps at or below 128: 0 means the
+    // answer is not known yet, 1 that (m, k) was found, 2 that no exact pair exists. Either answer
+    // settles the radius for the life of the process, so no radius is searched twice.
+    static unsigned char answer[129];
+    static unsigned answerMul[129];
+    static signed char answerShift[129];
     unsigned mul = 0;
     int shift = 0;
-    for (int k = 16; k <= 20 && mul == 0; k++) {
-      unsigned long long mm = (((unsigned long long)1 << k) / (unsigned)n) + 1;
-      if (top * mm >= (1ULL << 32)) continue;
-      int ok = 1;
-      for (unsigned long long t = 0; t <= top; t++) {
-        if ((t * mm >> k) != t / (unsigned long long)n) {
-          ok = 0;
-          break;
+    if (answer[radius] == 1) {
+      mul = answerMul[radius];
+      shift = answerShift[radius];
+    } else if (answer[radius] == 0) {
+      int n = radius * 2 + 1;
+      unsigned long long top = (unsigned long long)255 * radius * 2 + 255 + radius + 2;
+      int found = 0;
+      for (int k = 16; k <= 20 && !found; k++) {
+        unsigned long long mm = (((unsigned long long)1 << k) / (unsigned)n) + 1;
+        if (top * mm >= (1ULL << 32)) continue;
+        int ok = 1;
+        for (unsigned long long t = 0; t <= top; t++) {
+          if ((t * mm >> k) != t / (unsigned long long)n) {
+            ok = 0;
+            break;
+          }
+        }
+        if (ok) {
+          mul = (unsigned)mm;
+          shift = k;
+          found = 1;
         }
       }
-      if (ok) {
-        mul = (unsigned)mm;
-        shift = k;
+      if (getenv("NATIVE_SVG_BLUR_SEARCH") != NULL) {
+        fprintf(stderr, "native: blur search n=%d found=%d\n", n, found);
       }
+      answer[radius] = found ? 1 : 2;
+      answerMul[radius] = mul;
+      answerShift[radius] = (signed char)shift;
     }
     if (mul != 0) {
       const uint16x8_t vhalf = vdupq_n_u16((uint16_t)radius);
