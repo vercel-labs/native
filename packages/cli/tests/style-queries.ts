@@ -47,6 +47,12 @@ body { margin: 0; }
 @container (inline-size) and style(--foo: qux) { #t7 { color: green; } }
 #t8 { color: red; }
 @container style(--foo: qux) { #t8 { color: green; } }
+
+/* A name written in front of a comma list belongs to its first item. */
+#o3 { container-name: --c3; --foo: qux; }
+#o3 #i3 { --foo: baz; }
+#t9 { color: red; }
+@container --c3 style(--foo: qux), style(--foo: nope) { #t9 { color: green; } }
 </style></head><body>
 <div id="c1"><div id="t1"></div></div>
 <div id="t2"></div>
@@ -55,6 +61,7 @@ body { margin: 0; }
 <div id="t5"></div>
 <div id="o2"><div id="i2"><div id="t6"></div></div></div>
 <div id="sz"><div id="in"><div id="t7"></div><div id="t8"></div></div></div>
+<div id="o3"><div id="i3"><div id="t9"></div></div></div>
 <script type="module">
 requestAnimationFrame(() => {
   const color = (id: string): string => getComputedStyle(document.getElementById(id)!).color;
@@ -69,6 +76,7 @@ requestAnimationFrame(() => {
   console.log("comma " + color("t6"));
   console.log("mixed " + color("t7"));
   console.log("nearest " + color("t8"));
+  console.log("first item " + color("t9"));
 });
 </script>
 </body></html>`;
@@ -82,6 +90,7 @@ const EXPECTED_LOG = [
   "comma rgb(0, 128, 0)",
   "mixed rgb(0, 128, 0)",
   "nearest rgb(255, 0, 0)",
+  "first item rgb(0, 128, 0)",
 ];
 
 let failed = 0;

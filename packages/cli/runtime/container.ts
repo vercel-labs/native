@@ -33,6 +33,9 @@ const AXIS_BOTH = 3;
 export function containerMatches(el: Node, query: string, names: string[]): boolean {
   const text = query.trim();
   if (text === "") return true;
+  // Each item of a comma separated list carries a name of its own, so the list goes to
+  // `evaluate` whole: a name written in front of it belongs to its first item alone.
+  if (splitCommas(stripParens(text)) !== null) return evaluate(text, el, names, "", 0) === TRUE;
   const item = splitName(text);
   if (item.cond === "") return false;
   return evaluate(item.cond, el, names, item.name, axesIn(item.cond)) === TRUE;
