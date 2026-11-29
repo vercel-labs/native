@@ -7196,8 +7196,8 @@ static void backdrop_store(const Cmd *c, const unsigned char *base, size_t strid
  * the box (a negative backdrop count) — draws the result the last real filter left instead, so a
  * frame that repaints part of a blurred panel costs nothing to filter.
  */
-static void apply_backdrop(CGContextRef ctx, const Cmd *c, const EffectSpec *spec, double scale,
-                           const Cmd *clip) {
+static void apply_backdrop_locked(CGContextRef ctx, const Cmd *c, const EffectSpec *spec,
+                                 double scale, const Cmd *clip) {
   unsigned char *base = CGBitmapContextGetData(ctx);
   if (!base || spec->bcount == 0) return;
   // A compositor chunk draws the element over the backdrop its backend filtered: this raster is
@@ -7301,6 +7301,18 @@ static void apply_backdrop(CGContextRef ctx, const Cmd *c, const EffectSpec *spe
   }
   free(buf);
   if (!g_layer_images_on) backdrop_store(c, base, fstride, bx, by, mrow, bw, bh, scale);
+}
+
+/** The kept images are one cache, and a raster worker can reach this function (a frame that could
+ *  not be chunked draws some of its layers on the pool): the lookup, the draw of a kept image and
+ *  the store all hold the cache's lock, so a worker never frees or copies a buffer another thread
+ *  is drawing. */
+static pthread_mutex_t g_backdrop_lock = PTHREAD_MUTEX_INITIALIZER;
+static void apply_backdrop(CGContextRef ctx, const Cmd *c, const EffectSpec *spec, double scale,
+                           const Cmd *clip) {
+  pthread_mutex_lock(&g_backdrop_lock);
+  apply_backdrop_locked(ctx, c, spec, scale, clip);
+  pthread_mutex_unlock(&g_backdrop_lock);
 }
 
 /** The CoreGraphics blend mode for a mix-blend-mode value. Its order isn't CSS's. */static CGBlendMode blend_mode(int mode) {
@@ -11649,6 +11661,26 @@ static void backdrop_chunk_marks(CompWalk *walk, int on) {
   }
 }
 
+/** Whether every backdrop-filter effect command the frame holds is one the walk claimed: a chunk
+ *  whose raster the compositor draws the backdrop under (skip_backdrop). One it did not claim — a
+ *  backdrop filter inside a retained opacity layer, whose commands are replayed as that layer's
+ *  chunk — would run apply_backdrop inside a chunk's own raster, on a pool worker, and that
+ *  function keeps its filtered image in one cache the worker mutates. Such a frame keeps the flat
+ *  replay, which runs the cache on one thread. */
+static int backdrop_effects_all_owned(void) {
+  for (int l = -1; l < g_layer_count; l++) {
+    CmdList *list = l < 0 ? &g_root : &g_layers[l].list;
+    for (size_t i = 0; i < list->count; i++) {
+      Cmd *cmd = &list->cmds[i];
+      if (cmd->kind != CMD_EFFECT_PUSH || cmd->text == NULL || cmd->skip_backdrop) continue;
+      EffectSpec spec;
+      effect_spec_parse(&spec, cmd->text);
+      if (spec.bcount != 0) return 0;
+    }
+  }
+  return 1;
+}
+
 /** Draws the backdrop under a chunk's element: the frame's pixels in the element's box, blurred on
  *  the GPU and drawn back there, cut to the box's border shape. The chunk's own rasters go over it
  *  afterwards. Answers 0 when the backend could not. */
@@ -12335,6 +12367,11 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
                 (!g_needs_backdrop ||
                  (backdrop_chunks && b->vt->backdrop_blur != NULL && chunks_backdrop_ok(walk)));
   if (chunked) backdrop_chunk_marks(walk, 1);
+  if (chunked && !backdrop_effects_all_owned()) {
+    // A backdrop effect no chunk owns would filter on a worker: keep the frame flat.
+    backdrop_chunk_marks(walk, 0);
+    chunked = 0;
+  }
   if (chunked) mask_groups_collect(walk);
   else g_mask_group_count = 0;
   if (chunked && mask_split_debug_on()) {
