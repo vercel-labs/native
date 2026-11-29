@@ -12092,7 +12092,10 @@ static void canvas_gpu_flush(Canvas *c) {
   // Nothing queued and no clear: the texture already holds what the batch drew.
   if (c->gpu_count == 0 && !c->gpu_cleared) return;
   CompBackend *b = c->backend;
-  if (b == NULL || c->tex[0] < 0 || c->tex[1] < 0) {
+  if (b == NULL || c->tex[0] < 0 || c->tex[1] < 0 || c->tex_w != (int)c->w ||
+      c->tex_h != (int)c->h) {
+    // No texture of the canvas's current size: a resize since the last composite drops the
+    // handles, and until new ones are made the batch belongs on the CPU.
     canvas_gpu_replay_cpu(c);
     return;
   }
