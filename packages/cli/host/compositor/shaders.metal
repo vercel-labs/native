@@ -113,13 +113,28 @@ fragment float4 sdf_fragment(SdfOut in [[stage_in]], const device SdfShape *shap
     // shape's side of each edge, which is exact for an axis-aligned rect and a close estimate
     // when it is turned. The device distance along each local axis is the local distance over the
     // length of that axis's device-space gradient.
-    float2 h = s.box.zw * 0.5f;
-    float2 v = abs(p - c) - h;
-    float sx = length(float2(s.m.w / det, -s.m.z / det));
-    float sy = length(float2(-s.m.y / det, s.m.x / det));
-    float cx = clamp(0.5f - v.x / max(sx, 1e-6f), 0.0f, 1.0f);
-    float cy = clamp(0.5f - v.y / max(sy, 1e-6f), 0.0f, 1.0f);
-    cov = cx * cy;
+    if (fabs(s.m.y) < 1e-6f && fabs(s.m.z) < 1e-6f) {
+      // Axis-aligned: the exact fraction of the pixel each axis covers. Both edges count, which a
+      // ramp from the nearest edge cannot do: a rect thinner than a pixel is inside the pixel, not
+      // partly outside it, so it would otherwise be drawn at nearly full opacity.
+      float x0 = s.m.x * s.box.x + s.origin.x;
+      float x1 = s.m.x * (s.box.x + s.box.z) + s.origin.x;
+      float y0 = s.m.w * s.box.y + s.origin.y;
+      float y1 = s.m.w * (s.box.y + s.box.w) + s.origin.y;
+      float lx = min(x0, x1), hx = max(x0, x1);
+      float ly = min(y0, y1), hy = max(y0, y1);
+      float fx = clamp(min(in.pos.x + 0.5f, hx) - max(in.pos.x - 0.5f, lx), 0.0f, 1.0f);
+      float fy = clamp(min(in.pos.y + 0.5f, hy) - max(in.pos.y - 0.5f, ly), 0.0f, 1.0f);
+      cov = fx * fy;
+    } else {
+      float2 h = s.box.zw * 0.5f;
+      float2 v = abs(p - c) - h;
+      float sx = length(float2(s.m.w / det, -s.m.z / det));
+      float sy = length(float2(-s.m.y / det, s.m.x / det));
+      float cx = clamp(0.5f - v.x / max(sx, 1e-6f), 0.0f, 1.0f);
+      float cy = clamp(0.5f - v.y / max(sy, 1e-6f), 0.0f, 1.0f);
+      cov = cx * cy;
+    }
   } else {
     // An oval's edge at the pixel centre: its implicit value over its device-space gradient.
     float2 r = max(s.radii.xy, float2(1e-5f));
