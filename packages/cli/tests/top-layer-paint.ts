@@ -51,5 +51,33 @@ check("a top-layer dialog paints where its box is, past a body margin",
 check("a top-layer dialog is not painted a body margin up and to the left",
   near(at(43, 63), [230, 230, 230], 12), `got ${at(43, 63)}`);
 
+// A press on a control inside a top-layer dialog reaches it at the place the dialog paints: the
+// hit test starts from the ancestors' offsets, as the paint position does, not from the box's
+// root-relative el.x.
+const CLICK_PAGE = `<!doctype html>
+<html><head><meta name="native-window" content="width=200, height=200"><style>
+#dlg { width: 100px; height: 60px; border: 0; padding: 0; background: #eeeeee; }
+#b { box-sizing: border-box; width: 100%; height: 100%; border: 0; padding: 0; }
+</style></head><body>
+<dialog id="dlg"><button id="b">press</button></dialog>
+<script>
+document.getElementById("b").addEventListener("click", () => console.log("button clicked"));
+document.getElementById("dlg").showModal();
+</script>
+</body></html>`;
+const clickDir = mkdtempSync(join(tmpdir(), "native-top-layer-click-"));
+writeFileSync(join(clickDir, "index.html"), CLICK_PAGE);
+const clickExe = join(clickDir, "app");
+const cb = spawnSync("node", ["compiler/cli.ts", "build", clickDir, "-o", clickExe], { encoding: "utf8" });
+if (cb.status !== 0) throw new Error(`build failed\n${cb.stderr}`);
+// The control fills the dialog's 50,70..150,130 box. A hit test a body margin (8 px) up and left
+// would end at 142,122, so this point is inside the control and outside that box.
+const cr = spawnSync(clickExe, [], { encoding: "utf8",
+  env: { ...process.env, NATIVE_STEPS: "frame 0|frame 16|clickat 147 127|frame 16" } });
+if (cr.status !== 0) throw new Error(`render failed\n${cr.stderr}`);
+check("a press on a control in a top-layer dialog reaches it",
+  `${cr.stdout}`.includes("button clicked"),
+  `got ${JSON.stringify(`${cr.stdout}`.trim().split("\n").slice(-2))}`);
+
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

@@ -3670,6 +3670,21 @@ function viewportPosition(el: Node): number[] {
 }
 
 /**
+ * Where a top-layer element's own hit test starts: the offsets of the ancestors the tree walk
+ * would have added before reaching it. The box's el.x is relative to the root's own offset, and
+ * hitTest() adds it to this origin, so the box is hit tested where paintTopLayer paints it.
+ */
+export function topLayerOrigin(el: Node): number[] {
+  let x = 0;
+  let y = 0;
+  for (let a = el.parentElement; a !== null; a = a.parentElement) {
+    x += a.x;
+    y += a.y;
+  }
+  return [x, y];
+}
+
+/**
  * Paints the ::backdrop a top-layer element carries: the whole viewport, under the element and
  * over everything below it in the layer. The box's own opacity and backdrop-filter count, as
  * they do in a browser; the UA sheet keeps the carrier display:none so it never paints in the
