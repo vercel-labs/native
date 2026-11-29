@@ -1351,6 +1351,11 @@ function releaseLayer(): void {
   targetHs.pop();
   const held = layerBytes[at];
   layerActiveBytes -= held === undefined ? 0 : held;
+  // A nested layer is done with the frame once its result is composited, so its bitmap goes back
+  // instead of staying pooled: the peak is one capture rect rather than one per nesting level.
+  // The outermost layer stays pooled, since it is the one a filtered element draws into every
+  // frame and reusing it saves the resize.
+  if (at > 0) releaseLayerCanvas(at);
 }
 
 /**
