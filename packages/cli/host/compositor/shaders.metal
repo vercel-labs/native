@@ -97,6 +97,10 @@ fragment float4 backdrop_fragment(VOut in [[stage_in]], texture2d<float> tex [[t
     // The corner radius is measured in the blurred texture's texels, and the box is not square
     // there, so each axis has its own: params.w along x, flags.x along y.
     float2 r = float2(u.params.w, u.flags.x > 0.0f ? u.flags.x : u.params.w);
+    // CSS clamps a radius to half the box on each axis. Without the clamp a radius larger than a
+    // side leaves that side's term positive across the whole box, and the test below discards
+    // strips along the two edges the radius does not fit instead of just the corners.
+    r = min(r, size * 0.5f);
     float2 q = abs(p - size * 0.5f) - (size * 0.5f - r);
     float2 qn = q / r;
     if (max(qn.x, qn.y) > 0.0f && length(max(qn, 0.0f)) > 1.0f) discard_fragment();
