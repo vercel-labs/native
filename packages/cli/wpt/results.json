@@ -18522,8 +18522,7 @@
   {
    "path": "css/css-conditional/container-queries/custom-property-style-query-multiline-var.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "TypeError: undefined is not representable in the target union (a value narrowed or asserted past it still held it)"
+   "status": "pass"
   },
   {
    "path": "css/css-conditional/container-queries/deep-nested-inline-size-containers.html",
@@ -18545,14 +18544,12 @@
   {
    "path": "css/css-conditional/container-queries/display-contents-dynamic-style-queries.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "TypeError: undefined is not representable in the target union (a value narrowed or asserted past it still held it)"
+   "status": "pass"
   },
   {
    "path": "css/css-conditional/container-queries/display-contents-style-query-descendant-restyle.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "TypeError: undefined is not representable in the target union (a value narrowed or asserted past it still held it)"
+   "status": "pass"
   },
   {
    "path": "css/css-conditional/container-queries/display-contents.html",
@@ -18823,8 +18820,7 @@
   {
    "path": "css/css-conditional/container-queries/pseudo-elements-005.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "TypeError: undefined is not representable in the target union (a value narrowed or asserted past it still held it)"
+   "status": "pass"
   },
   {
    "path": "css/css-conditional/container-queries/pseudo-elements-006.html",
@@ -19416,8 +19412,7 @@
   {
    "path": "css/css-conditional/container-queries/style-query-guaranteed-invalid.tentative.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "TypeError: undefined is not representable in the target union (a value narrowed or asserted past it still held it)"
+   "status": "pass"
   },
   {
    "path": "css/css-conditional/container-queries/style-query-no-cycle.html",
@@ -19434,8 +19429,7 @@
   {
    "path": "css/css-conditional/container-queries/style-query-registered-custom-invalid.tentative.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "TypeError: undefined is not representable in the target union (a value narrowed or asserted past it still held it)"
+   "status": "pass"
   },
   {
    "path": "css/css-conditional/container-queries/style-query-registered-custom-rem-change.html",
@@ -19469,8 +19463,7 @@
   {
    "path": "css/css-conditional/container-queries/style-query-with-unknown-width.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "TypeError: undefined is not representable in the target union (a value narrowed or asserted past it still held it)"
+   "status": "pass"
   },
   {
    "path": "css/css-conditional/container-queries/style-range-dynamic.html",

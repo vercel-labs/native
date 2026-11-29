@@ -61,6 +61,21 @@ export interface SheetRule {
   layer: number;
 }
 
+/** A top-level `@container` block of a runtime sheet, as the CSSOM's CSSContainerRule shows it. */
+export interface ContainerBlock {
+  /** The name the block queries, or "" for the nearest container of any name. */
+  name: string;
+  /** The condition, as the block wrote it (its function names lower-cased). */
+  query: string;
+  /** The block's text, so a changed condition parses it again. */
+  body: string;
+  /** Where the block sits in the sheet's text. */
+  pos: number;
+  /** The rules it holds, as indices into the sheet's rule list. */
+  start: number;
+  end: number;
+}
+
 /** An `@counter-style` rule of a runtime sheet, as the CSSOM's CSSCounterStyleRule shows it. */
 export interface CounterRule {
   name: string;
@@ -69,7 +84,7 @@ export interface CounterRule {
 }
 
 /** A rule facade the CSSOM hands out, style or counter style. */
-type Facade = CSSRule | CSSCounterStyleRule | CSSMediaRule;
+type Facade = CSSRule | CSSCounterStyleRule | CSSMediaRule | CSSContainerRule;
 
 // The style engine registers a runtime counter style here; it can't be imported (style.ts is a
 // client of this module), so the engine hands its two functions over at load time.
@@ -110,6 +125,18 @@ export class CSSRule {
   /** STYLE_RULE: the kind a selector rule is. */
   get type(): number {
     return 1;
+  }
+
+  /** Not a container rule: the name and query are empty, as the CSSOM reports for a style rule. */
+  containerName = "";
+  containerQuery = "";
+
+  /** A style rule holds no rules of its own. */
+  cssRules: Facade[] = [];
+
+  /** The rule's condition text: empty for a style rule, as the CSSOM reports it. */
+  get conditionText(): string {
+    return "";
   }
 
   /** The rule's declarations, which a script reads and rewrites as the style object. */
@@ -398,7 +425,55 @@ function posOf(f: Facade): number {
  * descriptor is the text the rule wrote; setting one re-parses the whole rule and, when the result
  * still defines a style, hands it to the engine under the same name.
  */
+/**
+ * A `@container` block as CSSOM shows it: the name it queries (empty for any), the condition text
+ * it was written with, and the rules inside it. The style engine matches the rules through the
+ * condition the block wrote, so the block's own facade changes nothing in the cascade.
+ */
+export class CSSContainerRule {
+  get [Symbol.toStringTag](): string { return "CSSContainerRule"; }
+  /** The container name the block queries, or "" for the nearest container of any name. */
+  containerName = "";
+  /** The condition the block queries, as CSSOM serializes it. */
+  containerQuery = "";
+  /** The rules inside the block, in order. */
+  cssRules: Facade[] = [];
+  parentStyleSheet: CSSStyleSheet | null = null;
+  /** The parsed rules the facades show, so the style engine keeps matching them. */
+  rules: SheetRule[] = [];
+  /** Where the block sits among the sheet's rules, for the CSSOM's order. */
+  pos = 0;
+
+  /** CSSRule.CONTAINER_RULE. */
+  get type(): number {
+    return 20;
+  }
+
+  /** CSSOM's `conditionText` is the container's query, as `containerQuery` is. */
+  get conditionText(): string {
+    return this.containerQuery;
+  }
+
+  /** The block as CSSOM serializes it: its condition, then its rules two spaces in. */
+  get cssText(): string {
+    const inner: string[] = [];
+    for (const f of this.cssRules) inner.push("  " + f.cssText);
+    const head = this.containerName === "" ? this.containerQuery : this.containerName + " " + this.containerQuery;
+    return "@container " + head + " {\n" + inner.join("\n") + (inner.length > 0 ? "\n" : "") + "}";
+  }
+}
+
 export class CSSCounterStyleRule {
+  /** Not a container rule. */
+  containerName = "";
+  containerQuery = "";
+
+  /** A counter style rule holds no rules of its own. */
+  cssRules: Facade[] = [];
+  get conditionText(): string {
+    return "";
+  }
+
   get [Symbol.toStringTag](): string { return "CSSCounterStyleRule"; }
   rule: CounterRule;
   parentStyleSheet: CSSStyleSheet | null = null;
@@ -638,6 +713,9 @@ function parseMediaBlock(text: string): { media: string; body: string } | null {
  */
 export class CSSMediaRule {
   get [Symbol.toStringTag](): string { return "CSSMediaRule"; }
+  /** Not a container rule: the name and query are empty, as the CSSOM reports for a media rule. */
+  containerName = "";
+  containerQuery = "";
   /** The condition the block is gated on. */
   media: MediaList = new MediaList();
   /** The rules inside the block, in order. */
@@ -903,7 +981,30 @@ export class CSSStyleSheet {
     this.styleRules = parsed.rules;
     this.counters = parsed.counters;
     const facades: Facade[] = [];
-    for (const r of parsed.rules) {
+    // A top-level @container block is one rule the CSSOM shows, with its own rules inside it.
+    const inside = new Set<number>();
+    for (const b of parsed.blocks) {
+      for (let k = b.start; k < b.end; k++) inside.add(k);
+      const facade = new CSSContainerRule();
+      facade.parentStyleSheet = this;
+      facade.pos = b.pos;
+      facade.containerName = b.name;
+      facade.containerQuery = b.query;
+      facade.rules = parsed.rules.slice(b.start, b.end);
+      const kids: Facade[] = [];
+      for (const r of facade.rules) {
+        const kid = new CSSRule(r.cssText, r.selectorText);
+        kid.rule = r;
+        kid.pos = r.pos;
+        kid.parentStyleSheet = this;
+        kids.push(kid);
+      }
+      facade.cssRules = kids;
+      facades.push(facade);
+    }
+    for (let k = 0; k < parsed.rules.length; k++) {
+      if (inside.has(k)) continue;
+      const r = parsed.rules[k];
       const facade = new CSSRule(r.cssText, r.selectorText);
       facade.rule = r;
       facade.pos = r.pos;
@@ -1099,15 +1200,16 @@ function queryText(query: string): string {
 }
 
 /** Parses a sheet, or the text insertRule() was given, into rules. */
-export function parseRulesText(src: string, media: string, keepEmpty: boolean = false): { rules: SheetRule[]; counters: CounterRule[] } {
+export function parseRulesText(src: string, media: string, keepEmpty: boolean = false): { rules: SheetRule[]; counters: CounterRule[]; blocks: ContainerBlock[] } {
   // Comments are blanked out, keeping offsets and newlines, as the compiler does.
   src = src.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, " "));
   // XHTML viewers wrap sheets in CDATA sections, which the XML parser removes before CSS sees it.
   src = src.replace(/<!\[CDATA\[/g, (m) => " ".repeat(m.length)).replace(/\]\]>/g, (m) => " ".repeat(m.length));
   const rules: SheetRule[] = [];
   const counters: CounterRule[] = [];
-  parseBlock(src, media, "", rules, counters, -1, keepEmpty);
-  return { rules, counters };
+  const blocks: ContainerBlock[] = [];
+  parseBlock(src, media, "", rules, counters, -1, keepEmpty, blocks);
+  return { rules, counters, blocks };
 }
 
 /** Registers one `@keyframes` rule a runtime sheet holds, as rows the animation engine steps. */
@@ -1161,8 +1263,27 @@ function registerKeyframes(name: string, body: string): void {
   invalidateStyle();
 }
 
+/** A container block's prelude with its function names lower-cased and its spaces laid out. */
+function containerQueryText(text: string): string {
+  const t = text.trim().replace(/\s+/g, " ");
+  // Function names are case-insensitive; a browser serializes them lower-case.
+  return t.replace(/([a-zA-Z][\w-]*)\s*\(/g, (_m, n: string) => n.toLowerCase() + "(");
+}
+
+/** A container prelude split into the name it queries and the condition it applies. */
+function containerNameAndQuery(text: string): { name: string; query: string } {
+  const t = containerQueryText(text);
+  if (t === "") return { name: "", query: "" };
+  // A condition that begins with a parenthesis, `not`, or a query function has no name.
+  if (t.startsWith("(") || /^not\b/i.test(t) || /^[a-z-]+\s*\(/i.test(t)) return { name: "", query: t };
+  const m = /^([^\s(]+)\s*([\s\S]*)$/.exec(t);
+  if (m === null) return { name: "", query: t };
+  return { name: m[1], query: m[2].trim() };
+}
+
 function parseBlock(src: string, media: string, container: string, out: SheetRule[],
-  counters: CounterRule[], layer: number = -1, keepEmpty: boolean = false): void {
+  counters: CounterRule[], layer: number = -1, keepEmpty: boolean = false,
+  blocks: ContainerBlock[] = []): void {
   let i = 0;
   while (i < src.length) {
     while (i < src.length && /\s/.test(src[i])) i++;
@@ -1188,7 +1309,7 @@ function parseBlock(src: string, media: string, container: string, out: SheetRul
       if (name === "media" && open < src.length) {
         const close = findClose(src, open);
         const query = queryText(m === null ? "" : src.slice(i + m[0].length, open));
-        parseBlock(src.slice(open + 1, close), media === "" ? query : media + " and " + query, container, out, counters, layer);
+        parseBlock(src.slice(open + 1, close), media === "" ? query : media + " and " + query, container, out, counters, layer, keepEmpty, blocks);
         i = close + 1;
         continue;
       }
@@ -1201,7 +1322,7 @@ function parseBlock(src: string, media: string, container: string, out: SheetRul
           const close = findClose(src, open);
           const inner = prelude === "" ? runtimeLayers.anonymous(layer) : runtimeLayers.declare(layer, prelude);
           runtimeLayerOrder = null;
-          parseBlock(src.slice(open + 1, close), media, container, out, counters, inner);
+          parseBlock(src.slice(open + 1, close), media, container, out, counters, inner, keepEmpty, blocks);
           i = close + 1;
           continue;
         }
@@ -1219,8 +1340,16 @@ function parseBlock(src: string, media: string, container: string, out: SheetRul
         const close = findClose(src, open);
         // The build reads a condition's spacing the same way, and a container query can't nest
         // inside another one, so there is nowhere for a nested condition to go.
-        const query = (m === null ? "" : src.slice(i + m[0].length, open)).trim().replace(/\s+/g, " ");
-        if (container === "") parseBlock(src.slice(open + 1, close), media, query, out, counters, layer);
+        const written = (m === null ? "" : src.slice(i + m[0].length, open)).trim().replace(/\s+/g, " ");
+        const query = containerQueryText(written);
+        if (container === "") {
+          // A top-level block is also a rule the CSSOM shows: its own rules sit inside it.
+          const start = out.length;
+          parseBlock(src.slice(open + 1, close), media, query, out, counters, layer, keepEmpty, []);
+          const end = out.length;
+          const split = containerNameAndQuery(written);
+          blocks.push({ name: split.name, query: split.query, body: src.slice(open + 1, close), pos: i, start, end });
+        }
         i = close + 1;
         continue;
       }
