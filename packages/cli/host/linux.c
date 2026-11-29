@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include "svg-filter.h"
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -34,6 +35,8 @@
 #include FT_FREETYPE_H
 #include FT_BBOX_H
 #include FT_OUTLINE_H
+#include FT_TRUETYPE_TABLES_H
+#include FT_MULTIPLE_MASTERS_H
 #include <hb.h>
 #include <hb-ft.h>
 #include <hb-ot.h>
@@ -222,6 +225,10 @@ typedef struct {
   int ft_failed;
 } Face;
 
+// A family id at FF_CUSTOM and above is one the page's own tables declare (see props.ts); its
+// face index is the id minus FF_CUSTOM.
+#define FF_CUSTOM 7
+
 #define MAX_FACES 4096
 static Face g_faces[MAX_FACES];
 static int g_face_count = 0;
@@ -290,6 +297,35 @@ static const uint8_t *find_table(const Face *f, const char tag[4], uint32_t *out
   return NULL;
 }
 
+/** Reads a face's metric tables through FreeType. A WOFF or WOFF2 file keeps its tables in a
+ *  compressed container this walk can't see into, and FreeType hands the same tables back from
+ *  it, so a face the page names from one is measured and drawn like a plain font file's. */
+static void load_face_via_ft(Face *f) {
+  FT_Library lib = ft_library();
+  if (lib == NULL) return;
+  FT_Face ft = NULL;
+  if (FT_New_Memory_Face(lib, f->data, (FT_Long)f->len, 0, &ft) != 0) return;
+  uint8_t head[54], hhea[36], maxp[6], os2[96];
+  FT_ULong head_len = sizeof(head), hhea_len = sizeof(hhea), maxp_len = sizeof(maxp);
+  FT_ULong os2_len = sizeof(os2);
+  int ok = FT_Load_Sfnt_Table(ft, FT_MAKE_TAG('h', 'e', 'a', 'd'), 0, head, &head_len) == 0 &&
+    FT_Load_Sfnt_Table(ft, FT_MAKE_TAG('h', 'h', 'e', 'a'), 0, hhea, &hhea_len) == 0 &&
+    FT_Load_Sfnt_Table(ft, FT_MAKE_TAG('m', 'a', 'x', 'p'), 0, maxp, &maxp_len) == 0 &&
+    head_len >= 20 && hhea_len >= 36 && maxp_len >= 6;
+  if (ok) {
+    f->upem = be16(head + 18);
+    f->ascent = be16s(hhea + 4);
+    f->descent = be16s(hhea + 6);
+    f->line_gap = be16s(hhea + 8);
+    f->num_hmetrics = be16(hhea + 34);
+    f->num_glyphs = be16(maxp + 4);
+    f->x_height = FT_Load_Sfnt_Table(ft, FT_MAKE_TAG('O', 'S', '/', '2'), 0, os2, &os2_len) == 0 &&
+      os2_len >= 88 && be16(os2) >= 2 ? be16s(os2 + 86) : f->ascent * 0.55;
+    if (f->upem != 0 && f->num_hmetrics != 0) f->loaded = 1;
+  }
+  FT_Done_Face(ft);
+}
+
 static void load_face(Face *f, const uint8_t *path, size_t n) {
   memset(f, 0, sizeof(*f));
   f->data = read_file(path, n, &f->len);
@@ -299,8 +335,10 @@ static void load_face(Face *f, const uint8_t *path, size_t n) {
   const uint8_t *hhea = find_table(f, "hhea", &hhea_len);
   const uint8_t *maxp = find_table(f, "maxp", &maxp_len);
   const uint8_t *hmtx = find_table(f, "hmtx", &f->hmtx_len);
-  if (!head || !hhea || !maxp || !hmtx) return;
-  if (head_len < 20 || hhea_len < 36 || maxp_len < 6) return;
+  if (!head || !hhea || !maxp || !hmtx || head_len < 20 || hhea_len < 36 || maxp_len < 6) {
+    load_face_via_ft(f);
+    return;
+  }
   f->upem = be16(head + 18);
   // These three are signed: a font's descender is negative.
   f->ascent = be16s(hhea + 4);
@@ -381,7 +419,7 @@ static Model model_for(double weight) {
 // The face a family gives a weight and style, as CSS's font matching picks it: a face of the
 // style the text asks for comes before any other, and among those the nearest weight range.
 static Face *face_for_family(int family_id, double w, int italic) {
-  int family = family_id - 6; // a face's index in the page's own tables
+  int family = family_id - FF_CUSTOM; // a face's index in the page's own tables
   Face *best = NULL;
   double best_dist = 0;
   for (int i = 0; i < g_face_count; i++) {
@@ -662,7 +700,7 @@ static Face *system_face(int family, double weight, int italic) {
  *  has one, else the system face fontconfig matches, else NULL for the built-in metrics. */
 static Face *resolve_face(double weight) {
   Face *f = face_for(weight);
-  if (f) return f->loaded ? f : NULL;
+  if (f != NULL && f->loaded) return f;
   int family = 0;
   double w = 400;
   int italic = 0;
@@ -673,7 +711,7 @@ static Face *resolve_face(double weight) {
   if (run != NULL) {
     for (unsigned i = 0; i < run->cascade_count; i++) {
       int id = run->cascade[i];
-      Face *next = id < 6 ? system_face(id, w, italic) : face_for_family(id, w, italic);
+      Face *next = id < FF_CUSTOM ? system_face(id, w, italic) : face_for_family(id, w, italic);
       if (next != NULL && next->loaded) return next;
     }
   }
@@ -738,7 +776,7 @@ static FT_Face face_for_char(FT_Face primary, uint32_t cp, FeatureRun *run, doub
     split_weight(weight, &family_id, &w, &italic);
     for (unsigned i = 0; i < run->cascade_count; i++) {
       int id = run->cascade[i];
-      Face *next = id < 6 ? system_face(id, w, italic) : face_for_family(id, w, italic);
+      Face *next = id < FF_CUSTOM ? system_face(id, w, italic) : face_for_family(id, w, italic);
       if (next == NULL || !next->loaded) continue;
       FT_Face ft = face_ft(next);
       if (ft != NULL && FT_Get_Char_Index(ft, cp) != 0) return ft;
@@ -787,6 +825,62 @@ static void shape_variations(hb_font_t *font, double size, double weight, Featur
     vars[n++].value = (float)run->stretch;
   }
   hb_font_set_variations(font, vars, n);
+}
+
+/**
+ * Sets on the FreeType face the same axes shape_variations sets on the font it shapes with, so
+ * the outlines painting loads are the instance the layout measured. A run without axes still
+ * follows font-weight, font-size and font-stretch, as Chrome's font-optical-sizing: auto does.
+ */
+static void apply_face_variations(FT_Face ft, double size, double weight, FeatureRun *run) {
+  if (!ft || !FT_HAS_MULTIPLE_MASTERS(ft)) return;
+  FT_MM_Var *mm = NULL;
+  if (FT_Get_MM_Var(ft, &mm) != 0 || !mm) return;
+  FT_Fixed *coords = (FT_Fixed *)malloc((size_t)mm->num_axis * sizeof(FT_Fixed));
+  if (coords) {
+    for (FT_UInt i = 0; i < mm->num_axis; i++) coords[i] = mm->axis[i].def;
+    int family = 0, italic = 0;
+    double w = 400;
+    split_weight(weight, &family, &w, &italic);
+    for (FT_UInt i = 0; i < mm->num_axis; i++) {
+      FT_ULong tag = mm->axis[i].tag;
+      int named = 0;
+      if (run) {
+        for (unsigned j = 0; j < run->variation_count; j++) {
+          if (run->variations[j].tag == tag) {
+            coords[i] = (FT_Fixed)(run->variations[j].value * 65536.0);
+            named = 1;
+            break;
+          }
+        }
+      }
+      if (named) continue;
+      if (tag == HB_TAG('w', 'g', 'h', 't')) coords[i] = (FT_Fixed)(w * 65536.0);
+      else if (tag == HB_TAG('o', 'p', 's', 'z')) coords[i] = (FT_Fixed)(size * 65536.0);
+      else if (tag == HB_TAG('w', 'd', 't', 'h') && run && run->stretch != 100) {
+        coords[i] = (FT_Fixed)(run->stretch * 65536.0);
+      }
+    }
+    FT_Set_Var_Design_Coordinates(ft, mm->num_axis, coords);
+    free(coords);
+  }
+  FT_Done_MM_Var(ft->glyph->library, mm);
+}
+
+/** How many faces one run may use (its own and the fallbacks it lands in) before the list stops
+ *  being tracked: every face painted must get the run's axes, and a run rarely uses more. */
+#define MAX_RUN_FACES 8
+
+/**
+ * Gives a face the run's variation axes unless it already has them this run. Painting walks the
+ * primary and every fallback face a glyph came from; each one has its own FreeType coordinates,
+ * so updating only the primary leaves fallback glyphs at whichever weight last touched them.
+ */
+static void ensure_face_variations(FT_Face *faces, int *count, FT_Face ft, double size,
+                                   double weight, FeatureRun *run) {
+  for (int i = 0; i < *count; i++) if (faces[i] == ft) return;
+  apply_face_variations(ft, size, weight, run);
+  if (*count < MAX_RUN_FACES) faces[(*count)++] = ft;
 }
 
 typedef void (*shape_cb)(void *ctx, Face *face, FT_Face ft, unsigned glyph,
@@ -1033,9 +1127,12 @@ typedef void (*metrics_cb)(const uint8_t *, size_t);
 typedef struct {
   FT_Face primary;
   double size;
+  double weight;
   double shear;
   double x_min, x_max, above, below;
   int ink;
+  FT_Face faces[MAX_RUN_FACES];
+  int face_count;
 } InkBox;
 
 static void ink_glyph(void *data, Face *face, FT_Face ft, unsigned glyph, double x,
@@ -1043,6 +1140,8 @@ static void ink_glyph(void *data, Face *face, FT_Face ft, unsigned glyph, double
   (void)face;
   (void)advance;
   InkBox *ink = data;
+  ensure_face_variations(ink->faces, &ink->face_count, ft, ink->size, ink->weight,
+    run_for_weight(ink->weight));
   FT_BBox box;
   if (FT_Load_Glyph(ft, glyph, FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP) != 0) return;
   if (ft->glyph->format != FT_GLYPH_FORMAT_OUTLINE || ft->glyph->outline.n_contours == 0) return;
@@ -1079,9 +1178,11 @@ void host_text_metrics(const uint8_t *s, size_t n, double size, double weight, d
     InkBox ink;
     ink.primary = ft;
     ink.size = size;
+    ink.weight = weight;
     ink.shear = italic && !face_is_italic(ft, weight) ? 0.25 : 0;
     ink.x_min = ink.x_max = ink.above = ink.below = 0;
     ink.ink = 0;
+    ink.face_count = 0;
     shape_text(s, n, size, weight, letter, word, 0, ink_glyph, &ink);
     if (ink.ink) {
       m[1] = -ink.x_min;
@@ -2105,6 +2206,8 @@ typedef struct {
   unsigned glyph;
   double size;
   double shear;
+  /** The packed weight, whose feature run and wght change the outline of a variable font. */
+  double weight;
   cairo_path_t *path;
   int used;
 } GlyphPath;
@@ -2122,12 +2225,14 @@ static void clear_glyph_paths(void) {
   }
 }
 
-static unsigned glyph_path_hash(FT_Face ft, unsigned glyph, double size, double shear) {
+static unsigned glyph_path_hash(FT_Face ft, unsigned glyph, double size, double shear, double weight) {
   uint64_t h = (uint64_t)(uintptr_t)ft * 31u + glyph;
   uint64_t bits = 0;
   memcpy(&bits, &size, sizeof(bits));
   h = h * 1099511628211ull ^ bits;
   memcpy(&bits, &shear, sizeof(bits));
+  h = h * 1099511628211ull ^ bits;
+  memcpy(&bits, &weight, sizeof(bits));
   h = h * 1099511628211ull ^ bits;
   return (unsigned)(h & (GLYPH_PATH_SLOTS - 1));
 }
@@ -2153,12 +2258,14 @@ static cairo_t *glyph_scratch(void) {
 
 /** The path for one glyph at this size and slant, built once. NULL when the glyph has no outline
  *  or the table is full, in which case the caller builds it directly. */
-static cairo_path_t *cached_glyph_path(FT_Face ft, unsigned glyph, double size, double shear) {
-  unsigned at = glyph_path_hash(ft, glyph, size, shear);
+static cairo_path_t *cached_glyph_path(FT_Face ft, unsigned glyph, double size, double shear,
+                                       double weight) {
+  unsigned at = glyph_path_hash(ft, glyph, size, shear, weight);
   for (int probe = 0; probe < 32; probe++, at = (at + 1) & (GLYPH_PATH_SLOTS - 1)) {
     GlyphPath *entry = &g_glyph_paths[at];
     if (entry->used) {
-      if (entry->ft == ft && entry->glyph == glyph && entry->size == size && entry->shear == shear) {
+      if (entry->ft == ft && entry->glyph == glyph && entry->size == size && entry->shear == shear &&
+          entry->weight == weight) {
         return entry->path;
       }
       continue;
@@ -2188,16 +2295,17 @@ static cairo_path_t *cached_glyph_path(FT_Face ft, unsigned glyph, double size, 
     entry->glyph = glyph;
     entry->size = size;
     entry->shear = shear;
+    entry->weight = weight;
     entry->used = 1;
     return entry->path;
   }
   return NULL;
 }
 
-static int glyph_path(cairo_t *cr, FT_Face ft, unsigned glyph, double size, double x, double baseline,
-                      double shear, double y_offset) {
+static int glyph_path(cairo_t *cr, FT_Face ft, unsigned glyph, double size, double weight, double x,
+                      double baseline, double shear, double y_offset) {
   if (glyph == 0) return 0;
-  cairo_path_t *path = cached_glyph_path(ft, glyph, size, shear);
+  cairo_path_t *path = cached_glyph_path(ft, glyph, size, shear, weight);
   if (path) {
     cairo_save(cr);
     cairo_translate(cr, x, baseline - y_offset);
@@ -2266,13 +2374,19 @@ typedef struct {
   Mark *marks;
   int count;
   int cap;
+  /** The faces this run has configured, primary first. */
+  FT_Face faces[MAX_RUN_FACES];
+  int face_count;
 } PaintRun;
 
 static void paint_glyph(void *data, Face *face, FT_Face ft, unsigned glyph, double x,
                         double y_offset, double advance) {
   (void)face;
   PaintRun *p = data;
-  glyph_path(p->cr, ft, glyph, p->size, x, p->baseline, ft == p->primary ? p->shear : 0, y_offset);
+  ensure_face_variations(p->faces, &p->face_count, ft, p->size, p->weight,
+    run_for_weight(p->weight));
+  glyph_path(p->cr, ft, glyph, p->size, p->weight, x, p->baseline,
+    ft == p->primary ? p->shear : 0, y_offset);
   if (p->emphasis > 0 && advance > 0 && p->marks && p->count < p->cap) {
     int below = (p->emphasis >> 8) & 1;
     p->marks[p->count].cy = below
@@ -2294,6 +2408,8 @@ static int paint_run(cairo_t *cr, const uint8_t *s, size_t n, double size, doubl
                      int cap) {
   FT_Face ft = paint_face(weight);
   if (!ft) return 0;
+  // Each face a glyph comes from (the primary and any fallback) is given the run's axes by
+  // paint_glyph before its outline is loaded, so the run draws the instance shaping measured.
   // A run that asks for an italic the face doesn't have is slanted by the host, as a browser
   // slants it.
   int family = 0;
@@ -2312,6 +2428,7 @@ static int paint_run(cairo_t *cr, const uint8_t *s, size_t n, double size, doubl
   p.marks = marks;
   p.count = 0;
   p.cap = cap;
+  p.face_count = 0;
   shape_text(s, n, size, weight, letter, word, x, paint_glyph, &p);
   return p.count;
 }
@@ -2711,6 +2828,9 @@ void host_bundle_dir(dir_cb cb) {
 }
 
 double host_backing_scale(void) { return 1; }
+
+/** The Linux host draws at one device pixel per CSS px, with or without a window. */
+double host_display_scale(void) { return 1; }
 
 int32_t host_reduced_motion(void) {
   const char *env = getenv("NATIVE_REDUCED_MOTION");
@@ -4666,29 +4786,153 @@ static BackdropImage *backdrop_find(int32_t serial, long bx, long by, long bw, l
   return NULL;
 }
 
-/** Draws a kept filtered backdrop where it came from, clipped to what the frame repaints. */
-static int backdrop_draw(Replay *r, BackdropImage *s) {
-  if (s->px == NULL) return 0;
-  cairo_surface_t *img = cairo_image_surface_create_for_data(s->px, CAIRO_FORMAT_ARGB32, (int)s->w,
-                                                             (int)s->h, (int)s->w * 4);
+/** Whether a rounded rect has any corner to cut. */
+static int radii_set(const double *r) {
+  if (r == NULL) return 0;
+  for (int k = 0; k < 8; k++) if (r[k] > 0) return 1;
+  return 0;
+}
+
+/** Adds a rounded rect to the current path, in the context's own space, y down: the corner order
+ *  is CSS's, top-left, top-right, bottom-right, bottom-left, horizontal radius then vertical. */
+static void add_round_path(cairo_t *cr, double x, double y, double w, double h, const double *r) {
+  if (w < 0) w = 0;
+  if (h < 0) h = 0;
+  double tlx = r[0] < 0 ? 0 : r[0], tly = r[1] < 0 ? 0 : r[1];
+  double trx = r[2] < 0 ? 0 : r[2], try_ = r[3] < 0 ? 0 : r[3];
+  double brx = r[4] < 0 ? 0 : r[4], bry = r[5] < 0 ? 0 : r[5];
+  double blx = r[6] < 0 ? 0 : r[6], bly = r[7] < 0 ? 0 : r[7];
+  if (tlx > w) tlx = w; if (trx > w) trx = w; if (brx > w) brx = w; if (blx > w) blx = w;
+  if (tly > h) tly = h; if (try_ > h) try_ = h; if (bry > h) bry = h; if (bly > h) bly = h;
+  static const double k = 0.5522847498307936;
+  cairo_new_path(cr);
+  cairo_move_to(cr, x + tlx, y);
+  cairo_line_to(cr, x + w - trx, y);
+  if (trx > 0 || try_ > 0) {
+    cairo_curve_to(cr, x + w - trx + k * trx, y, x + w, y + try_ - k * try_, x + w, y + try_);
+  }
+  cairo_line_to(cr, x + w, y + h - bry);
+  if (brx > 0 || bry > 0) {
+    cairo_curve_to(cr, x + w, y + h - bry + k * bry, x + w - brx + k * brx, y + h, x + w - brx, y + h);
+  }
+  cairo_line_to(cr, x + blx, y + h);
+  if (blx > 0 || bly > 0) {
+    cairo_curve_to(cr, x + blx - k * blx, y + h, x, y + h - bly + k * bly, x, y + h - bly);
+  }
+  cairo_line_to(cr, x, y + tly);
+  if (tlx > 0 || tly > 0) {
+    cairo_curve_to(cr, x, y + tly - k * tly, x + tlx - k * tlx, y, x + tlx, y);
+  }
+  cairo_close_path(cr);
+}
+
+/** Whether the replay's transform turns or skews the page, which a device-space rounded box
+ *  can't express: those keep the square rect. */
+static int replay_turns(const Replay *r) {
+  return fabs(r->base.xy) > 1e-6 || fabs(r->base.yx) > 1e-6;
+}
+
+/** Draws filtered backdrop pixels over the box they came from, in device pixels and clipped to
+ *  the box's border shape: a backdrop filter is cut by the element's border radius, so none of
+ *  it shows in the corners the element itself doesn't cover. */
+static void draw_backdrop_box(Replay *r, const unsigned char *px, long w, long h, size_t stride,
+                              long x, long y, const Cmd *clip, const double shape[4]) {
+  if (px == NULL || w <= 0 || h <= 0) return;
+  cairo_surface_t *img = cairo_image_surface_create_for_data((unsigned char *)px,
+                                                             CAIRO_FORMAT_ARGB32, (int)w, (int)h,
+                                                             (int)stride);
   if (cairo_surface_status(img) != CAIRO_STATUS_SUCCESS) {
     cairo_surface_destroy(img);
-    return 0;
+    return;
   }
+  double scale = sqrt(fabs(r->base.xx * r->base.yy - r->base.xy * r->base.yx));
+  if (!(scale > 0)) scale = 1;
   cairo_save(r->cr);
   // Device pixels, so the image lands exactly where the filter cut it from whatever the page's
   // transform is; the context's clip keeps it inside the regions being repainted.
   cairo_identity_matrix(r->cr);
-  // The kept pixels are a copy of the box, edge to edge: a pixel-exact replace, no antialiased
-  // seam with the pixels around it.
-  cairo_set_antialias(r->cr, CAIRO_ANTIALIAS_NONE);
-  cairo_set_source_surface(r->cr, img, (double)s->x, (double)s->y);
+  if (clip != NULL && radii_set(clip->r) && shape != NULL && !replay_turns(r)) {
+    double rr[8];
+    for (int k = 0; k < 8; k++) rr[k] = clip->r[k] * scale;
+    add_round_path(r->cr, shape[0], shape[1], shape[2] - shape[0], shape[3] - shape[1], rr);
+    cairo_clip(r->cr);
+  } else {
+    // The kept pixels are a copy of the box, edge to edge: a pixel-exact replace, no antialiased
+    // seam with the pixels around it.
+    cairo_set_antialias(r->cr, CAIRO_ANTIALIAS_NONE);
+  }
+  cairo_set_source_surface(r->cr, img, (double)x, (double)y);
   cairo_set_operator(r->cr, CAIRO_OPERATOR_SOURCE);
-  cairo_rectangle(r->cr, (double)s->x, (double)s->y, (double)s->w, (double)s->h);
+  cairo_rectangle(r->cr, (double)x, (double)y, (double)w, (double)h);
   cairo_fill(r->cr);
   cairo_restore(r->cr);
   cairo_surface_destroy(img);
+}
+
+/** The box's border shape in device pixels, before the frame clips it: the effect box through the
+ *  replay's transform. */
+static void backdrop_shape_rect(const Replay *r, const Cmd *c, double shape[4]) {
+  double x0 = c->x, y0 = c->y, x1 = c->x + c->w, y1 = c->y + c->h;
+  cairo_matrix_transform_point(&r->base, &x0, &y0);
+  cairo_matrix_transform_point(&r->base, &x1, &y1);
+  // A mirroring transform (scaleX(-1) or scaleY(-1)) swaps the corners, and a path built without
+  // swapping them back has no area, which would drop the filter.
+  shape[0] = x0 < x1 ? x0 : x1;
+  shape[1] = y0 < y1 ? y0 : y1;
+  shape[2] = x0 < x1 ? x1 : x0;
+  shape[3] = y0 < y1 ? y1 : y0;
+}
+
+/** Draws a kept filtered backdrop where it came from, clipped to what the frame repaints. */
+static int backdrop_draw(Replay *r, BackdropImage *s, const Cmd *clip, const Cmd *eff) {
+  if (s->px == NULL) return 0;
+  double shape[4];
+  backdrop_shape_rect(r, eff, shape);
+  draw_backdrop_box(r, s->px, s->w, s->h, (size_t)s->w * 4, s->x, s->y, clip, shape);
   return 1;
+}
+
+/** The border radius the element an effect push belongs to paints its box with: the rounded clip
+ *  its background is painted under, in the effect's own range. NULL when the box has square
+ *  corners or the commands carry no rounded clip. */
+static const Cmd *effect_round_clip_list(const Cmd *cmds, size_t count, size_t first,
+                                         size_t last, const Cmd *eff, int layers);
+
+static const Cmd *effect_round_clip(size_t first, size_t last, const Cmd *eff) {
+  return effect_round_clip_list(g_list->cmds, g_list->count, first, last, eff, 1);
+}
+
+/** The same scan over a list the effect sits inside (a layer's own commands). A box with a layer of
+ *  its own (will-change: transform) paints its background, and the rounded clip under it, inside
+ *  that layer, so the shape is looked for there too. */
+static const Cmd *effect_round_clip_list(const Cmd *cmds, size_t count, size_t first, size_t last,
+                                         const Cmd *eff, int layers) {
+  int depth = 0;
+  for (size_t k = first; k < last && k < count; k++) {
+    const Cmd *q = &cmds[k];
+    if (q->kind == CMD_EFFECT_PUSH || q->kind == CMD_MASK_PUSH || q->kind == CMD_PERSPECTIVE_PUSH) {
+      depth++;
+      continue;
+    }
+    if (q->kind == CMD_EFFECT_POP || q->kind == CMD_MASK_POP || q->kind == CMD_PERSPECTIVE_POP) {
+      if (depth > 0) depth--;
+      continue;
+    }
+    if (q->kind == CMD_LAYER_REF && depth == 0 && layers && q->layer >= 0 && q->layer < g_layer_count) {
+      CmdList *inner = &g_layers[q->layer].list;
+      const Cmd *hit = effect_round_clip_list(inner->cmds, inner->count, 0, inner->count, eff, 0);
+      if (hit != NULL) return hit;
+      continue;
+    }
+    if (depth != 0) continue;
+    if (q->kind != CMD_CLIP_ROUND && q->kind != CMD_FILL_ROUND && q->kind != CMD_RING_ROUND) continue;
+    if (q->x < eff->x - 8 || q->y < eff->y - 8) continue;
+    if (q->x + q->w > eff->x + eff->w + 8 || q->y + q->h > eff->y + eff->h + 8) continue;
+    if (q->x > eff->x + 0.01 || q->y > eff->y + 0.01) continue;
+    if (q->x + q->w < eff->x + eff->w - 0.01 || q->y + q->h < eff->y + eff->h - 0.01) continue;
+    if (radii_set(q->r)) return q;
+  }
+  return NULL;
 }
 
 /** Keeps the filtered backdrop just written, for the frames that repaint only part of the box. */
@@ -4733,8 +4977,12 @@ static void backdrop_store(const Cmd *c, const unsigned char *base, size_t strid
  * the box (a negative backdrop count) — draws the result the last real filter left instead, so a
  * frame that repaints part of a blurred panel costs nothing to filter.
  */
-static void apply_backdrop(Replay *r, const Cmd *c, const EffectSpec *spec, double scale) {
+static void apply_backdrop(Replay *r, const Cmd *c, const EffectSpec *spec, double scale,
+                           const Cmd *clip) {
   if (!r->surface || spec->bcount == 0) return;
+  // The filter is part of the element's painting: an element faded to nothing paints nothing, and
+  // its backdrop filter must not leave the filtered backdrop behind.
+  if (!(spec->alpha > 0)) return;
   if (cairo_image_surface_get_format(r->surface) != CAIRO_FORMAT_ARGB32) return;
   int bcount = spec->bcount < 0 ? -spec->bcount : spec->bcount;
   int reuse = spec->bcount < 0;
@@ -4769,7 +5017,9 @@ static void apply_backdrop(Replay *r, const Cmd *c, const EffectSpec *spec, doub
   // the repainted regions get exactly the backdrop they would have filtered to.
   if (reuse) {
     BackdropImage *kept = backdrop_find(c->serial, bx, by, bw, bh, scale);
-    if (kept != NULL && backdrop_draw(r, kept)) return;
+    // The kept pixels are the clipped result, so drawing them back through the clip again would
+    // apply the shape's antialiasing twice.
+    if (kept != NULL && backdrop_draw(r, kept, NULL, c)) return;
   }
   // A blur samples past the box, and the backdrop beyond it isn't the box's to filter: the copy
   // is grown by however far the chain spreads and its edge pixels repeated into that margin.
@@ -4799,9 +5049,19 @@ static void apply_backdrop(Replay *r, const Cmd *c, const EffectSpec *spec, doub
     }
   }
   apply_filters(buf, (size_t)pw, (size_t)ph2, lstride, spec->bops, bcount, scale);
-  for (long y = 0; y < bh; y++) {
-    memcpy(base + (size_t)(mrow + y) * (size_t)stride + (size_t)bx * 4,
-           buf + (size_t)(y + pad) * lstride + (size_t)pad * 4, (size_t)bw * 4);
+  if (clip != NULL && radii_set(clip->r) && !replay_turns(r)) {
+    // The filter's result is the box, cut by the element's border shape: the backdrop in the
+    // corners the element itself doesn't paint stays as it was.
+    double shape[4];
+    backdrop_shape_rect(r, c, shape);
+    draw_backdrop_box(r, buf + (size_t)pad * lstride + (size_t)pad * 4, bw, bh, lstride,
+                      bx, by, clip, shape);
+    cairo_surface_flush(r->surface);
+  } else {
+    for (long y = 0; y < bh; y++) {
+      memcpy(base + (size_t)(mrow + y) * (size_t)stride + (size_t)bx * 4,
+             buf + (size_t)(y + pad) * lstride + (size_t)pad * 4, (size_t)bw * 4);
+    }
   }
   free(buf);
   backdrop_store(c, base, stride, bx, by, bw, bh, scale);
@@ -4869,7 +5129,10 @@ static size_t replay_effect(Replay *r, size_t i) {
     cairo_surface_mark_dirty(layer);
   }
   // What is behind the box is filtered in place before the layer paints over it.
-  if (spec.bcount != 0) apply_backdrop(r, c, &spec, scale);
+  if (spec.bcount != 0) {
+    // The box's own rounded clip, when it has one, is the shape the backdrop filter is cut by.
+    apply_backdrop(r, c, &spec, scale, effect_round_clip(i + 1, pop, c));
+  }
   cairo_destroy(lcr);
   cairo_save(r->cr);
   cairo_identity_matrix(r->cr);
@@ -5408,10 +5671,15 @@ static size_t replay_range(Replay *r, size_t i) {
         continue;
       }
       CmdList *saved = g_list;
+      size_t saved_limit = g_replay_limit;
       if (c->layer >= 0 && c->layer < g_layer_count) {
         g_list = &g_layers[c->layer].list;
+        // The limit is an index into the list being replayed, so a layer reached from a chunk
+        // paints its own commands to their end rather than to the end of the chunk's range.
+        g_replay_limit = (size_t)-1;
         replay_range(r, 0);
       }
+      g_replay_limit = saved_limit;
       g_list = saved;
       continue;
     }
@@ -6311,6 +6579,56 @@ void host_canvas_set_filter(int32_t id, const uint8_t *def, size_t n) {
     c->filter[at].a = a;
     c->filter[at].b = c->filter[at].c = c->filter[at].d = 0;
   }
+}
+
+// An inline SVG filter: the region's pixels are read out of the Cairo image surface, the chain
+// runs over them (the portable engine in svg-filter.c), and the result replaces them. The region
+// is in bitmap pixels, already clamped to the bitmap by the runtime.
+void host_canvas_svg_filter(int32_t id, const uint8_t *def, size_t n, int32_t linear,
+                            double x, double y, double w, double h) {
+  Canvas *c = canvas_at(id);
+  if (!c || !c->ctx || !c->surface || !(w > 0) || !(h > 0)) return;
+  if (cairo_image_surface_get_format(c->surface) != CAIRO_FORMAT_ARGB32) return;
+  ensure_channels();
+  const int R = g_ch_r, G = g_ch_g, B = g_ch_b, A = g_ch_a;
+  int x0 = (int)floor(x), y0 = (int)floor(y);
+  int x1 = (int)ceil(x + w), y1 = (int)ceil(y + h);
+  if (x0 < 0) x0 = 0;
+  if (y0 < 0) y0 = 0;
+  if (x1 > (int)c->w) x1 = (int)c->w;
+  if (y1 > (int)c->h) y1 = (int)c->h;
+  int iw = x1 - x0, ih = y1 - y0;
+  if (iw <= 0 || ih <= 0) return;
+  cairo_surface_flush(c->surface);
+  uint8_t *data = cairo_image_surface_get_data(c->surface);
+  if (!data) return;
+  size_t stride = (size_t)cairo_image_surface_get_stride(c->surface);
+  uint8_t *buf = (uint8_t *)malloc((size_t)iw * (size_t)ih * 4);
+  if (!buf) return;
+  // ARGB32 holds premultiplied pixels in the machine's channel order; the engine takes RGBA.
+  for (int row = 0; row < ih; row++) {
+    const uint8_t *src = data + (size_t)(y0 + row) * stride + (size_t)x0 * 4;
+    uint8_t *dst = buf + (size_t)row * (size_t)iw * 4;
+    for (int col = 0; col < iw; col++) {
+      dst[col * 4 + 0] = src[col * 4 + R];
+      dst[col * 4 + 1] = src[col * 4 + G];
+      dst[col * 4 + 2] = src[col * 4 + B];
+      dst[col * 4 + 3] = src[col * 4 + A];
+    }
+  }
+  svg_filter_apply(buf, iw, ih, (const char *)def, n, linear != 0);
+  for (int row = 0; row < ih; row++) {
+    uint8_t *dst = data + (size_t)(y0 + row) * stride + (size_t)x0 * 4;
+    const uint8_t *src = buf + (size_t)row * (size_t)iw * 4;
+    for (int col = 0; col < iw; col++) {
+      dst[col * 4 + R] = src[col * 4 + 0];
+      dst[col * 4 + G] = src[col * 4 + 1];
+      dst[col * 4 + B] = src[col * 4 + 2];
+      dst[col * 4 + A] = src[col * 4 + 3];
+    }
+  }
+  free(buf);
+  cairo_surface_mark_dirty_rectangle(c->surface, x0, y0, iw, ih);
 }
 
 // --- Paths ------------------------------------------------------------------

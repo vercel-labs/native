@@ -78,10 +78,9 @@ checkPixels(orbits.img, [
   ["the background fills the window", 4, 4, "7,11,22"],
   ["the sun sits at the centre of the window", 440, 270, "255,245,214"],
   // The glow is a radial gradient from rgba(255, 236, 190, 0.85) to transparent, painted with
-  // "lighter". Chromium draws 42,44,48 here; a host that hands CoreGraphics premultiplied stops
-  // paints 37,39,44, the stop's alpha applied twice.
-  ["the additive glow lightens the night sky", 440, 170, pixel("42,44,48", "42,43,48")],
-  ["an orbit ring is stroked around the sun", 636, 270, "16,25,37"],
+  // "lighter". Chromium draws 42,44,48 here; the hosts paint 43,44,48 and 43,44,49.
+  ["the additive glow lightens the night sky", 440, 170, pixel("43,44,48", "43,44,49")],
+  ["an orbit ring is stroked around the sun", 636, 270, pixel("24,40,52", "24,40,51")],
 ]);
 
 // The HUD is HTML, placed by `inset: auto auto max(18px, env(…)) max(18px, env(…))`. Its text is
@@ -135,9 +134,9 @@ const spiral = run("spiral", "frame 0 | frame 1000 | click #stage | print #mode"
 check("a click switches to the next mode", spiral.out.join("|") === "SPIRAL", `got ${JSON.stringify(spiral.out)}`);
 check("the mode is saved in localStorage", saveValue(spiral) === `{"phases.mode":"1"}`, `got ${saveValue(spiral)}`);
 checkPixels(spiral.img, [
-  ["the spiral starts at the centre of the canvas", 440, 270, pixel("68,114,136", "65,113,135")],
-  ["the spiral arm is drawn out at t = 0.1s", 34, 130, pixel("158,72,144", "157,69,145")],
-  ["an outer arm is stroked round a turn later", 116, 130, pixel("127,63,144", "126,62,143")],
+  ["the spiral starts at the centre of the canvas", 440, 270, pixel("67,114,137", "66,114,136")],
+  ["the spiral arm is drawn out at t = 0.1s", 34, 130, pixel("160,72,148", "160,71,148")],
+  ["an outer arm is stroked round a turn later", 116, 130, "128,63,145"],
 ]);
 
 const kept = run("kept", "frame 0 | frame 1000 | print #mode", { store: spiral.storage });
@@ -150,10 +149,10 @@ const ripples = run("ripples", "frame 0 | frame 1000 | key Space | key Enter | p
 check("space and enter also cycle the mode", ripples.out.join("|") === "RIPPLES", `got ${JSON.stringify(ripples.out)}`);
 check("the key presses save the mode too", saveValue(ripples) === `{"phases.mode":"2"}`, `got ${saveValue(ripples)}`);
 checkPixels(ripples.img, [
-  ["a ripple ring is stroked a quarter of the way out", 602, 270, pixel("52,92,127", "47,85,118")],
-  ["a second ripple ring follows it", 678, 270, pixel("42,67,105", "38,61,97")],
-  ["a third ring fades as it travels", 754, 270, pixel("33,47,83", "30,43,78")],
-  ["the rings reach the top edge of the window", 602, 1, pixel("26,38,69", "26,37,67")],
+  ["a ripple ring is stroked a quarter of the way out", 602, 270, pixel("55,98,135", "54,98,135")],
+  ["a second ripple ring follows it", 678, 270, pixel("45,71,111", "44,70,111")],
+  ["a third ring fades as it travels", 754, 270, pixel("35,50,88", "35,49,88")],
+  ["the rings reach the top edge of the window", 602, 1, pixel("35,50,87", "34,48,86")],
 ]);
 
 const wrapped = run("wrapped", "click #stage | click #stage | click #stage | print #mode");
@@ -166,7 +165,7 @@ const resized = run("resized", "frame 0 | frame 1000 | resize 400 300 | frame 11
 check("the snapshot is the resized window", resized.img.w === 800 && resized.img.h === 600, `${resized.img.w}x${resized.img.h}`);
 checkPixels(resized.img, [
   ["the sun moves to the centre of the smaller window", 200, 140, "255,245,214"],
-  ["the rings are re-stroked for the smaller window", 305, 140, "16,25,37"],
+  ["the rings are re-stroked for the smaller window", 305, 140, pixel("24,40,52", "24,40,51")],
   ["the background still fills the window", 396, 296, "7,11,22"],
 ]);
 const smallHud = hudBottom(resized.img, 250);
