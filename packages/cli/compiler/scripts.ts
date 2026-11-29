@@ -28,10 +28,45 @@ export function importPath(fromDir: string, target: string): string {
 export function mentions(text: string, name: string): boolean {
   if (!new RegExp(`\\b${name}\\b`).test(text)) return false;
   // A declaration may be indented (inside a function, say): only the keyword has to start the
-  // line once its leading whitespace is allowed for.
+  // line once its leading whitespace is allowed for. `export default class` and `abstract class`
+  // bind at the top level too.
   return !new RegExp(
-    `^\\s*(?:export\\s+)?(?:declare\\s+)?(?:async\\s+)?(?:function\\s*\\*?|class|const|let|var|interface|type|enum)\\s+${name}\\b`, "m",
+    `^\\s*(?:export\\s+(?:default\\s+)?)?(?:declare\\s+)?(?:async\\s+)?(?:abstract\\s+)?(?:function\\s*\\*?|class|const|let|var|interface|type|enum)\\s+${name}\\b`, "m",
   ).test(text);
+}
+
+/**
+ * The names a file's own import statements bind: a default binding, a namespace
+ * (`import * as Option`), named bindings with or without `as`, and `import X = require(...)`.
+ * A module that imports a name shadows the global of that name, exactly as a browser's module
+ * does, so the build must not inject an import for it — doing so put two bindings of one name in
+ * the module and stopped the compile (SC0001 "Duplicate identifier"), as effect's modules that
+ * import their own `Option` did.
+ */
+export function importBindings(text: string): Set<string> {
+  const bound = new Set<string>();
+  const add = (name: string | undefined): void => {
+    if (name !== undefined && name !== "") bound.add(name);
+  };
+  // A clause may span lines: `import {\n  a,\n  b as c,\n} from "m"`. The negated class crosses
+  // newlines, and the lazy match stops at the first `from` and its specifier.
+  for (const m of text.matchAll(/^[ \t]*import\s+(?:type\s+)?([^;]*?)\s+from\s*["'][^"'\n]*["']/gm)) {
+    const clause = m[1].trim();
+    if (clause === "") continue;
+    // `import * as N from` and `import d, * as N from` both bind N.
+    add(/\*\s*as\s+([A-Za-z_$][\w$]*)/.exec(clause)?.[1]);
+    const defaultBinding = /^([A-Za-z_$][\w$]*)\s*(?:,|$)/.exec(clause);
+    add(defaultBinding?.[1]);
+    const named = /\{([\s\S]*)\}/.exec(clause);
+    if (named === null) continue;
+    for (const raw of named[1].split(",")) {
+      const spec = raw.trim().replace(/^type\s+/, "");
+      const local = /(?:^|\bas\s+)([A-Za-z_$][\w$]*)$/.exec(spec);
+      add(local?.[1]);
+    }
+  }
+  for (const m of text.matchAll(/^[ \t]*import\s+([A-Za-z_$][\w$]*)\s*=/gm)) add(m[1]);
+  return bound;
 }
 
 /**
@@ -1069,6 +1104,9 @@ export function withDomImports(text: string, out: string, classic?: boolean, js?
     wrapped = r.changed;
     imports += r.imports;
   }
+  // A module that imports a name keeps its own binding: the import shadows the global, as it does
+  // in a browser. Injecting the runtime's for it as well would be a second binding of one name.
+  const shadowed = importBindings(text);
   for (const g of opts?.worker ? WORKER_GLOBALS : GLOBALS) {
     const names: string[] = [];
     // A name a file uses only as a type (`el: HTMLInputElement`, `as HTMLDialogElement`) is left
@@ -1079,7 +1117,7 @@ export function withDomImports(text: string, out: string, classic?: boolean, js?
     // TypeScript page whose DOM types come only from a dependency's library request is the
     // exception: it names the runtime's classes, since a browser interface has no lowering.
     for (const n of g.values) {
-      if (!mentions(text, n)) continue;
+      if (!mentions(text, n) || shadowed.has(n)) continue;
       // A name Node's declarations supply keeps the runtime's binding: the global meaning of
       // `Event` there is Node's, not the class the page's listeners carry.
       if (opts?.globalTypes && !opts?.runtimeDomTypes && !js && !opts?.worker && !NODE_SUPPLIED.has(n) && typeOnlyUse(text, n)) continue;
@@ -1088,7 +1126,7 @@ export function withDomImports(text: string, out: string, classic?: boolean, js?
     for (const t of g.types) {
       if (js) break;
       if (g.values.indexOf(t) >= 0) continue; // a value names both the class and its type
-      if (mentions(text, t)) names.push(`type ${t}`);
+      if (mentions(text, t) && !shadowed.has(t)) names.push(`type ${t}`);
     }
     if (names.length === 0) continue;
     const mod = JSON.stringify(importPath(dir, join(RUNTIME, g.file)));
