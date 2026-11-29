@@ -445,7 +445,10 @@ function resolvePackageDir(pkg: string, fromFile: string): { dir: string; data: 
  * `index.d.ts`, or the `@types` package installed for it. `manifest` overrides where the package
  * is found, for a caller that already knows (the module a copy was made from).
  */
-function packageDeclaration(spec: string, fromFile: string, manifest?: { dir: string; data: any } | null): string | null {
+export function packageDeclaration(spec: string, fromFile: string, manifest?: { dir: string; data: any } | null): string | null {
+  // The importing file's module kind picks the condition: a CommonJS declaration reads the
+  // package's require build, an ES module declaration its import build.
+  const conditions = importsWithRequire(fromFile) ? REQUIRE_CONDITIONS : IMPORT_CONDITIONS;
   const parts = spec.split("/");
   const scoped = spec.startsWith("@");
   const pkg = packageNameOf(spec);
@@ -458,11 +461,11 @@ function packageDeclaration(spec: string, fromFile: string, manifest?: { dir: st
     const exportsMap = data.exports;
     if (exportsMap !== null && typeof exportsMap === "object" && !Array.isArray(exportsMap)) {
       const entry = exportsEntry(exportsMap, subpath === "" ? "." : "./" + subpath);
-      const hit = entry === null ? null : typesIn(entry.value, dir);
+      const hit = entry === null ? null : typesIn(entry.value, dir, false, conditions);
       if (hit !== null && existsSync(hit)) return hit;
       // An entry that names only JavaScript still has its declaration beside that file, which is
       // the one TypeScript reads for the import (`@effect/ui/View` resolves through `"./*"`).
-      const file = entry === null ? null : exportsFile(entry.value, dir, entry.match);
+      const file = entry === null ? null : exportsFile(entry.value, dir, entry.match, conditions);
       if (file !== null) {
         if (/\.d\.[cm]?ts$/.test(file) && existsSync(file)) return file;
         const sibling = declarationSibling(file);
@@ -991,14 +994,20 @@ function packageManifest(pkg: string, file: string): { dir: string; data: any } 
 /** The type declarations an exports-map entry names. Only a `types` condition names one: the
  *  other conditions name the JavaScript that runs, which a copy must not be checked against. The
  *  condition's own value may be an object, as DefinitelyTyped writes it. */
-function typesIn(value: any, dir: string, inTypes = false): string | null {
+/** The conditions a bare import resolves with: a CommonJS declaration takes the package's
+ *  `require` build, an ES module declaration its `import` build. A dual package names different
+ *  types for the two, and picking the wrong one hands the program the other module's types. */
+export const IMPORT_CONDITIONS = ["import", "browser", "default", "require"] as const;
+export const REQUIRE_CONDITIONS = ["require", "default", "import", "browser"] as const;
+
+export function typesIn(value: any, dir: string, inTypes = false, conditions: readonly string[] = IMPORT_CONDITIONS): string | null {
   if (typeof value === "string") return inTypes ? join(dir, value) : null;
   if (value === null || typeof value !== "object") return null;
-  const hit = typesIn(value.types, dir, true);
+  const hit = typesIn(value.types, dir, true, conditions);
   if (hit !== null) return hit;
   if (inTypes) {
-    for (const key of ["import", "browser", "default", "require"]) {
-      const nested = typesIn(value[key], dir, true);
+    for (const key of conditions) {
+      const nested = typesIn(value[key], dir, true, conditions);
       if (nested !== null) return nested;
     }
   }
@@ -1032,22 +1041,30 @@ export function exportsEntry(map: any, key: string): { value: any; match: string
 /** The file an exports-map value names, following its conditions and substituting a `*` match.
  *  A package may name only the JavaScript it runs (`"./*": "./dist/*.js"`); the declaration
  *  TypeScript reads for it is the one beside that file. */
-function exportsFile(value: any, dir: string, match: string): string | null {
+function exportsFile(value: any, dir: string, match: string, conditions: readonly string[] = IMPORT_CONDITIONS): string | null {
   if (typeof value === "string") return join(dir, value.replace(/\*/g, match));
   if (Array.isArray(value)) {
     for (const item of value) {
-      const hit = exportsFile(item, dir, match);
+      const hit = exportsFile(item, dir, match, conditions);
       if (hit !== null) return hit;
     }
     return null;
   }
   if (value === null || typeof value !== "object") return null;
-  for (const condition of ["types", "import", "default", "require", "browser", "node"]) {
+  for (const condition of ["types", ...conditions, "node"]) {
     if (!(condition in value)) continue;
-    const hit = exportsFile(value[condition], dir, match);
+    const hit = exportsFile(value[condition], dir, match, conditions);
     if (hit !== null) return hit;
   }
   return null;
+}
+
+/** True when a file is read as CommonJS, so a bare import in it takes the `require` condition: a
+ *  `.cjs`/`.d.cts` file, or a `.js`/`.ts`/`.d.ts` file whose package doesn't say "type": "module". */
+export function importsWithRequire(file: string): boolean {
+  if (/\.(?:cjs|d\.cts)$/.test(file)) return true;
+  if (/\.(?:mjs|d\.mts)$/.test(file)) return false;
+  return !isModulePackage(dirname(file));
 }
 
 /** The `@types` package directory for `pkg`, searching the node_modules directories above
