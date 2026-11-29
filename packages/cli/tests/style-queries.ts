@@ -48,6 +48,18 @@ body { margin: 0; }
 #t8 { color: red; }
 @container style(--foo: qux) { #t8 { color: green; } }
 
+/* A bare name asks only that an ancestor be a container with that name. */
+#o5 { container-name: --c5; }
+#t11 { color: red; }
+@container --c5 { #t11 { color: green; } }
+#t12 { color: red; }
+@container --c6 { #t12 { color: green; } }
+
+/* One invalid name drops the whole comma separated rule. */
+#sz2 { container-type: inline-size; width: 100px; }
+#t13 { color: red; }
+@container #bad, (width > 1px) { #t13 { color: green; } }
+
 /* A top level not opens a condition; it is not a container name. */
 #t10 { color: red; }
 @container not style(--foo: nope) { #t10 { color: green; } }
@@ -67,6 +79,8 @@ body { margin: 0; }
 <div id="sz"><div id="in"><div id="t7"></div><div id="t8"></div></div></div>
 <div id="o3"><div id="i3"><div id="t9"></div></div></div>
 <div id="t10"></div>
+<div id="o5"><div id="t11"></div><div id="t12"></div></div>
+<div id="sz2"><div id="t13"></div></div>
 <script type="module">
 requestAnimationFrame(() => {
   const color = (id: string): string => getComputedStyle(document.getElementById(id)!).color;
@@ -83,6 +97,9 @@ requestAnimationFrame(() => {
   console.log("nearest " + color("t8"));
   console.log("first item " + color("t9"));
   console.log("not " + color("t10"));
+  console.log("bare " + color("t11"));
+  console.log("bare-miss " + color("t12"));
+  console.log("invalid-list " + color("t13"));
 });
 </script>
 </body></html>`;
@@ -98,6 +115,9 @@ const EXPECTED_LOG = [
   "nearest rgb(255, 0, 0)",
   "first item rgb(0, 128, 0)",
   "not rgb(0, 128, 0)",
+  "bare rgb(0, 128, 0)",
+  "bare-miss rgb(255, 0, 0)",
+  "invalid-list rgb(255, 0, 0)",
 ];
 
 let failed = 0;

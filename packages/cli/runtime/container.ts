@@ -35,10 +35,28 @@ export function containerMatches(el: Node, query: string, names: string[]): bool
   if (text === "") return true;
   // Each item of a comma separated list carries a name of its own, so the list goes to
   // `evaluate` whole: a name written in front of it belongs to its first item alone.
-  if (splitCommas(stripParens(text)) !== null) return evaluate(text, el, names, "", 0) === TRUE;
+  const list = splitCommas(stripParens(text));
+  if (list !== null) {
+    // One bad name makes the whole rule invalid, as a browser drops it at parse time, so no item
+    // of the list may match on its own.
+    for (const part of list) if (!validName(splitName(part.trim()).name)) return false;
+    return evaluate(text, el, names, "", 0) === TRUE;
+  }
   const item = splitName(text);
-  if (item.cond === "") return false;
+  if (!validName(item.name)) return false;
+  if (item.cond === "") {
+    // A bare name asks only that an ancestor be a container with that name.
+    return item.name !== "" && findContainer(el, names, item.name, false, false) !== null;
+  }
   return evaluate(item.cond, el, names, item.name, axesIn(item.cond)) === TRUE;
+}
+
+/** Whether a word read off a prelude can be a `<container-name>`: an ident, and no keyword. */
+function validName(name: string): boolean {
+  if (name === "") return true;
+  const low = name.toLowerCase();
+  if (low === "none" || low === "auto" || low === "and" || low === "or" || low === "not" || low === "default") return false;
+  return /^(-?[A-Za-z_\u0080-\uffff][A-Za-z0-9_-\u0080-\uffff]*|--[A-Za-z0-9_-\u0080-\uffff]*)$/.test(name);
 }
 
 /**
@@ -97,8 +115,9 @@ function splitName(text: string): { name: string; cond: string } {
   }
   // A function that opens a condition is not a name running into its condition either.
   const func = !space && (low === "style" || low === "scroll-state");
-  // A name running straight into its condition, as `sidebar(width > 20px)` writes it.
-  if (!func && j > 0 && j < text.length) return { name: word, cond: text.slice(j) };
+  // A name running straight into its condition, as `sidebar(width > 20px)` writes it, or a bare
+  // name with no condition at all.
+  if (!func && j > 0) return { name: word, cond: text.slice(j) };
   return { name: "", cond: text };
 }
 
