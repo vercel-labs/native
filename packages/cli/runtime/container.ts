@@ -8,8 +8,10 @@ import * as P from "../shared/props.ts";
 import { parseLength } from "../shared/css/declarations.ts";
 import { parseColor } from "../shared/css/colors.ts";
 import { hasVar, substituteVars } from "../shared/css/vars.ts";
-import { Element, type Node } from "./dom.ts";
+import { document, Element, type Node } from "./dom.ts";
 import { rootFontSize } from "./root-size.ts";
+import { evalExpr } from "../shared/css/length-exprs.ts";
+import { viewport } from "./viewport.ts";
 import { registeredProperty } from "./registered.ts";
 
 // Three-valued results, so a missing container doesn't turn `not (...)` into a match.
@@ -471,6 +473,43 @@ function attrQueryValue(text: string, container: Node): string | null {
   return '"' + raw.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
 }
 
+/**
+ * A length as px, resolved against the container the way the style engine resolves one: an em is
+ * the container's own font size, a rem the root's, and a calc() with mixed units is stepped with
+ * those sizes in hand.
+ */
+function lengthPxValue(text: string, container: Node): number {
+  const raw = text.trim();
+  // The units the length parser leaves alone: rlh is the root's line height, and vb and vi are the
+  // viewport's block and inline sizes, which swap when the container writes vertically.
+  const m = /^([-+]?(?:\d+\.?\d*|\.\d+))(rlh|vb|vi)$/i.exec(raw);
+  if (m !== null) {
+    const n = parseFloat(m[1]);
+    const unit = m[2].toLowerCase();
+    if (unit === "rlh") {
+      const root = document.documentElement;
+      return n * (root === null ? 16 : root.sv[P.P_LINE_HEIGHT]);
+    }
+    const vertical = container.sv[P.P_WRITING_MODE] !== P.WM_HORIZONTAL_TB;
+    if (unit === "vi") return (n * (vertical ? viewport.h : viewport.w)) / 100;
+    return (n * (vertical ? viewport.w : viewport.h)) / 100;
+  }
+  const l = parseLength(raw, false);
+  if (l === null) return NaN;
+  const size = container.sv[P.P_FONT_SIZE];
+  const lh = container.sv[P.P_LINE_HEIGHT];
+  if (l.u === P.U_PX) return l.v;
+  if (l.u === P.U_EM) return l.v * size;
+  if (l.u === P.U_REM) return l.v * rootFontSize();
+  if (l.u === P.U_LH) return l.v * lh;
+  if (l.u === P.U_VW) return (l.v * viewport.w) / 100;
+  if (l.u === P.U_VH) return (l.v * viewport.h) / 100;
+  if (l.u === P.U_EXPR) {
+    return evalExpr(l.v, 0, viewport.w, viewport.h, size, viewport.w, viewport.h, rootFontSize(), lh);
+  }
+  return NaN;
+}
+
 /** `style(--x: value)` tests the query container's computed custom property. */
 function styleFeature(text: string, el: Node, names: string[], name: string, axes: number): number {
   const colon = colonAt(text);
@@ -513,6 +552,13 @@ function styleFeature(text: string, el: Node, names: string[], name: string, axe
     const a = parseColor(value !== "" ? value : reg.initialValue ?? "");
     const b = parseColor(want);
     if (a !== null && b !== null) return a === b ? TRUE : FALSE;
+  }
+  // A registered length property's computed value is an absolute length, so the two sides are
+  // compared as lengths: `2em` on a container with a 50px font size is the same value as `100px`.
+  if (reg !== null && /<length(-percentage)?>/i.test(reg.syntax)) {
+    const a = lengthPxValue(value !== "" ? value : reg.initialValue ?? "", container);
+    const b = lengthPxValue(want, container);
+    if (!Number.isNaN(a) && !Number.isNaN(b)) return Math.abs(a - b) < 0.01 ? TRUE : FALSE;
   }
   return value === want ? TRUE : FALSE;
 }

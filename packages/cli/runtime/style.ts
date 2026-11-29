@@ -3233,7 +3233,13 @@ export function restyleSubtree(root: Node, parent: Node | null): void {
   // A container rule below the element finds its container by name while it is styled, so a
   // renamed element turns those rules on or off for everything inside it.
   const renamed = root.sv[P.P_CONTAINER_NAME] !== oldV[P.P_CONTAINER_NAME] && containerQueryRulesExist();
-  if (changed === null || customsMoved || renamed || descendantsCanSeeChange(root, ident, oldState ^ root.state)) {
+  // A length in a container query can rest on this element's font size or on the root's, so a
+  // font that moved below restyles the subtree that asks about it.
+  const fontMoved = (root.sv[P.P_FONT_SIZE] !== oldV[P.P_FONT_SIZE] ||
+    root.sv[P.P_LINE_HEIGHT] !== oldV[P.P_LINE_HEIGHT] ||
+    root.sv[P.P_WRITING_MODE] !== oldV[P.P_WRITING_MODE]) && containerQueryRulesExist();
+  if (changed === null || customsMoved || renamed || fontMoved ||
+    descendantsCanSeeChange(root, ident, oldState ^ root.state)) {
     styleDescendants(root, parent, prepass);
     return;
   }
