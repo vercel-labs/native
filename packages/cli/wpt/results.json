@@ -19383,20 +19383,17 @@
   {
    "path": "css/css-conditional/container-queries/style-query-custom-attr-braces-change.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "Changing data-untyped to 'correct' in container makes target color green: assert_equals: expected \"rgb(0, 128, 0)\", got \"rgb(255, 0, 0)\" (+1 more)"
+   "status": "pass"
   },
   {
    "path": "css/css-conditional/container-queries/style-query-custom-attr-change-named-container.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "Changing myAttribute to 'correct' in named container makes target color green: assert_equals: expected \"rgb(0, 128, 0)\", got \"rgb(255, 0, 0)\""
+   "status": "pass"
   },
   {
    "path": "css/css-conditional/container-queries/style-query-custom-attr-change.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "Changing myAttribute to 'correct' in container makes target color green: assert_equals: expected \"rgb(0, 128, 0)\", got \"rgb(255, 0, 0)\""
+   "status": "pass"
   },
   {
    "path": "css/css-conditional/container-queries/style-query-custom-attr-nested-name-change.html",

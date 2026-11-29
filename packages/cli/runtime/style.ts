@@ -3059,6 +3059,32 @@ function pseudoRulesTestIdentity(el: Element, ident: IdentityChange): boolean {
  * tests, a child list whose positions and text runs the pass has to see, or any runtime sheet at
  * all, whose selectors this engine can't index.
  */
+/**
+ * Whether any rule in play is a style query. Its condition is matched against an ancestor's
+ * custom properties and attributes, so an attribute written on an element can turn a rule on for
+ * everything below it — the one way an attribute change reaches descendants that no selector
+ * chain tests.
+ */
+let styleQueriesSeen = false;
+function styleQueryRulesExist(): boolean {
+  if (styleQueriesSeen) return true;
+  for (const c of tables.ruleContainer) {
+    if (c.indexOf("style(") >= 0) {
+      styleQueriesSeen = true;
+      return true;
+    }
+  }
+  for (const entry of activeSheets) {
+    for (const r of entry.sheet.styleRules) {
+      if (r.container.indexOf("style(") >= 0) {
+        styleQueriesSeen = true;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function descendantsCanSeeChange(el: Element, ident: IdentityChange, stateDelta: number): boolean {
   // A child list moved: `:nth-child` below it, `:empty`, and a flex or grid run that has to merge
   // all need the pass.
@@ -3073,6 +3099,8 @@ function descendantsCanSeeChange(el: Element, ident: IdentityChange, stateDelta:
   // A filtered ancestor compound matches through its descendants' positions, so a restyled root
   // can change what a rule below it matches even when the root's own style did not move.
   if (chainNthOfRulesExist()) return true;
+  // A style query can read an attribute of the container from below, which no selector chain sees.
+  if (ident.other && styleQueryRulesExist()) return true;
   ensureChainIndex();
   // An inline style is an attribute too, and only an attribute test can match one: a page whose
   // chains test ids, class prefixes, langs or directions cannot see it from below.
