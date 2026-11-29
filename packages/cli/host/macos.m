@@ -2624,6 +2624,15 @@ typedef struct {
   // textures take turns, so a frame never writes the one the last frame may still be reading.
   unsigned long gen, tex_gen;
   int tex[2], tex_w, tex_h, tex_cur;
+  // Whether a clip that is not a full-canvas rectangle is active, and the saved values the
+  // save/restore stack restores it through. A blit that writes pixels directly cannot honour a
+  // clip shape, so it may only run while this is zero.
+  int clipComplex;
+  int clipSaved[64];
+  int clipSaveDepth;
+  // Set when the save stack is too deep to track: a clip opened past the last saved slot
+  // can never be known to be gone, so the direct blit stays off for the canvas.
+  int clipOverflow;
 } Canvas;
 
 enum {
@@ -2706,6 +2715,9 @@ static void canvas_reset(Canvas *c) {
   c->havePoint = 0;
   c->alpha = 1;
   c->composite = 0;
+  c->clipComplex = 0;
+  c->clipSaveDepth = 0;
+  c->clipOverflow = 0;
   c->filterCount = 0;
   c->fillKind = c->strokeKind = 0;
   c->fillColor = c->strokeColor = 0x000000ff;
@@ -2749,12 +2761,17 @@ void host_canvas_resize(int32_t id, double w, double h) {
 
 void host_canvas_save(int32_t id) {
   Canvas *c = canvas_at(id);
-  if (c) CGContextSaveGState(c->ctx);
+  if (!c) return;
+  CGContextSaveGState(c->ctx);
+  if (c->clipSaveDepth < 64) c->clipSaved[c->clipSaveDepth++] = c->clipComplex;
+  else c->clipOverflow = 1;
 }
 
 void host_canvas_restore(int32_t id) {
   Canvas *c = canvas_at(id);
-  if (c) CGContextRestoreGState(c->ctx);
+  if (!c) return;
+  CGContextRestoreGState(c->ctx);
+  if (c->clipSaveDepth > 0) c->clipComplex = c->clipSaved[--c->clipSaveDepth];
 }
 
 void host_canvas_set_transform(int32_t id, double a, double b, double c0, double d, double e, double f) {
@@ -3609,6 +3626,9 @@ void host_canvas_clip(int32_t id, int32_t rule) {
   CGAffineTransform saved = CGContextGetCTM(ctx);
   context_set_ctm(ctx, CGAffineTransformIdentity);
   CGContextAddPath(ctx, c->path);
+  CGRect rect;
+  CGRect full = CGRectMake(0, 0, c->w, c->h);
+  if (!CGPathIsRect(c->path, &rect) || !CGRectEqualToRect(rect, full)) c->clipComplex = 1;
   if (rule != 0) CGContextEOClip(ctx);
   else CGContextClip(ctx);
   context_set_ctm(ctx, saved);
@@ -4193,7 +4213,7 @@ void host_canvas_draw_canvas(int32_t id, int32_t sourceId, double dx, double dy,
   // A 1:1 blit at a uniform alpha onto an unclipped canvas: the pixels are already in the
   // destination's layout, so the engine's image pipeline is not needed to blend them. A canvas
   // drawn onto itself can overlap, which this blend cannot do; that case keeps the engine's copy.
-  if (c != src && smooth <= 0.5 && c->composite == 0 && c->alpha < 1 && dw == sw && dh == sh &&
+  if (c != src && c->clipComplex == 0 && c->clipOverflow == 0 && smooth <= 0.5 && c->composite == 0 && c->alpha < 1 && dw == sw && dh == sh &&
       dx == (double)(long)dx && dy == (double)(long)dy && sx == (double)(long)sx &&
       sy == (double)(long)sy) {
     CGAffineTransform m = CGContextGetCTM(c->ctx);
