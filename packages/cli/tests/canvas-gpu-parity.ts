@@ -16,6 +16,12 @@ import { decodePng } from "./png.ts";
 import type { Image } from "./png.ts";
 import { PAGES, SIZE, writeApps } from "./canvas-gpu/pages.ts";
 
+if (process.platform !== "darwin") {
+  console.log("ok   skipped: the canvas GPU tier and its compositor logs are macOS only");
+  console.log("\nall passed");
+  process.exit(0);
+}
+
 const CORE = new Set(["circle", "ellipse", "rects", "saverestore", "clip", "transforms"]);
 const TARGET = 2;
 
