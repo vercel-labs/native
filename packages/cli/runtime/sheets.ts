@@ -1053,7 +1053,7 @@ export class CSSStyleSheet {
       throw new Error("IndexSizeError: rule index " + at + " is out of range");
     }
     const gone = this.cssRules[at];
-    if (gone instanceof CSSMediaRule) {
+    if (gone instanceof CSSMediaRule || gone instanceof CSSContainerRule) {
       this.cssRules.splice(at, 1);
       this.rebuildRules();
       return;
@@ -1071,7 +1071,7 @@ export class CSSStyleSheet {
       if (i >= 0) this.counters.splice(i, 1);
     } else {
       const parsed = (gone as CSSRule).rule;
-      if (parsed !== null) {
+      if (parsed !== null && parsed !== undefined) {
         const i = this.styleRules.indexOf(parsed);
         if (i >= 0) this.styleRules.splice(i, 1);
       }
@@ -1156,7 +1156,7 @@ export class CSSStyleSheet {
   rebuildRules(): void {
     const flat: SheetRule[] = [];
     for (const f of this.cssRules) {
-      if (f instanceof CSSMediaRule) {
+      if (f instanceof CSSMediaRule || f instanceof CSSContainerRule) {
         for (const r of f.rules) flat.push(r);
       } else if (f instanceof CSSCounterStyleRule || f instanceof CSSPropertyRule) {
         continue;

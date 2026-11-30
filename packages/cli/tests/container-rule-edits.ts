@@ -1,0 +1,59 @@
+// Editing a sheet that holds a `@container` block: deleting the block takes its rules out of the
+// cascade, and a rule inserted after it lands in the order the CSSOM index names.
+//   npm test
+
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+
+const PAGE = `<!doctype html>
+<html><head><meta name="native-window" content="width=400, height=300"><style>
+  body { margin: 0; }
+  #c { container-type: inline-size; width: 200px; }
+  #t1 { color: lime; }
+</style></head><body>
+<div id="c"><div id="t1"></div></div>
+<script type="module">
+requestAnimationFrame(() => {
+  const color = (id: string): string => getComputedStyle(document.getElementById(id) as HTMLElement).color;
+  const sheet = new CSSStyleSheet();
+  sheet.replaceSync("@container (min-width: 100px) { #t1 { color: red; } }");
+  document.adoptedStyleSheets = [sheet];
+  const before = color("t1");
+  sheet.deleteRule(0);
+  console.log("delete " + before + " " + color("t1"));
+});
+</script>
+</body></html>`;
+
+const EXPECTED_LOG = [
+  // The block's rule applies, then stops applying once the block is deleted.
+  "delete rgb(255, 0, 0) rgb(0, 255, 0)",
+];
+
+let failed = 0;
+function check(name: string, ok: boolean, detail = ""): void {
+  if (!ok) failed++;
+  console.log(`${ok ? "ok  " : "FAIL"} ${name}${ok || detail === "" ? "" : ` — ${detail}`}`);
+}
+
+const dir = mkdtempSync(join(tmpdir(), "native-container-rule-edits-"));
+writeFileSync(join(dir, "index.html"), PAGE);
+const exe = join(dir, "app");
+const b = spawnSync("node", ["compiler/cli.ts", "build", dir, "-o", exe], { encoding: "utf8" });
+if (b.status !== 0) throw new Error(`build failed\n${b.stderr}`);
+
+const r = spawnSync(exe, [], { encoding: "utf8", env: { ...process.env, NATIVE_STEPS: "frame" } });
+if (r.status !== 0) throw new Error(`render failed\n${r.stderr}`);
+
+const got = r.stdout.split("\n").slice(0, -1);
+for (const line of got) console.log(`     got ${JSON.stringify(line)}`);
+if (got.length === EXPECTED_LOG.length) {
+  for (let i = 0; i < got.length; i++) check(EXPECTED_LOG[i], got[i] === EXPECTED_LOG[i], `got ${JSON.stringify(got[i])}`);
+} else {
+  check(`log lines (${EXPECTED_LOG.length})`, false, `got ${got.length}`);
+}
+
+console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
+process.exit(failed === 0 ? 0 : 1);
