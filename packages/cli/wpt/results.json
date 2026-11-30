@@ -109830,8 +109830,7 @@
   {
    "path": "css/css-variables/variable-animation-to-only.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "e.style['width'] = \"var({--x, --y})\" should set the property value: assert_not_equals: property should be set: expected \"\", got \"\" (+7 more)"
+   "status": "pass"
   },
   {
    "path": "css/css-variables/variable-animation-visited-link.html",
@@ -110197,8 +110196,7 @@
   {
    "path": "css/css-variables/variable-exponential-blowup.html",
    "kind": "testharness",
-   "status": "crash",
-   "reason": "CRASH scriptc: out of memory"
+   "status": "pass"
   },
   {
    "path": "css/css-variables/variable-external-declaration-01.html",
@@ -110281,8 +110279,7 @@
   {
    "path": "css/css-variables/variable-substitution-basic.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "Multiple variable references in a single property: assert_equals: Expected Value should match actual value: expected \"19px 47px\", got \"19px\" (+3 more)"
+   "status": "pass"
   },
   {
    "path": "css/css-variables/variable-substitution-filters.html",
@@ -110305,8 +110302,7 @@
   {
    "path": "css/css-variables/variable-substitution-shorthands.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "target3 margin-top: assert_equals: expected \"10px\", got \"8px\""
+   "status": "pass"
   },
   {
    "path": "css/css-variables/variable-substitution-variable-declaration.html",
@@ -110427,8 +110423,7 @@
   {
    "path": "css/css-variables/variable-supports-23.html",
    "kind": "reftest",
-   "status": "fail",
-   "reason": "1017 pixels differ (max 255)"
+   "status": "pass"
   },
   {
    "path": "css/css-variables/variable-supports-24.html",
@@ -110518,14 +110513,12 @@
   {
    "path": "css/css-variables/variable-supports-41.html",
    "kind": "reftest",
-   "status": "fail",
-   "reason": "1017 pixels differ (max 255)"
+   "status": "pass"
   },
   {
    "path": "css/css-variables/variable-supports-42.html",
    "kind": "reftest",
-   "status": "fail",
-   "reason": "1017 pixels differ (max 255)"
+   "status": "pass"
   },
   {
    "path": "css/css-variables/variable-supports-43.html",
@@ -110560,8 +110553,7 @@
   {
    "path": "css/css-variables/variable-supports-49.html",
    "kind": "reftest",
-   "status": "fail",
-   "reason": "1017 pixels differ (max 255)"
+   "status": "pass"
   },
   {
    "path": "css/css-variables/variable-supports-50.html",
@@ -110581,8 +110573,7 @@
   {
    "path": "css/css-variables/variable-supports-53.html",
    "kind": "reftest",
-   "status": "fail",
-   "reason": "1017 pixels differ (max 255)"
+   "status": "pass"
   },
   {
    "path": "css/css-variables/variable-supports-54.html",
@@ -110592,26 +110583,22 @@
   {
    "path": "css/css-variables/variable-supports-55.html",
    "kind": "reftest",
-   "status": "fail",
-   "reason": "1017 pixels differ (max 255)"
+   "status": "pass"
   },
   {
    "path": "css/css-variables/variable-supports-56.html",
    "kind": "reftest",
-   "status": "fail",
-   "reason": "1017 pixels differ (max 255)"
+   "status": "pass"
   },
   {
    "path": "css/css-variables/variable-supports-57.html",
    "kind": "reftest",
-   "status": "fail",
-   "reason": "1017 pixels differ (max 255)"
+   "status": "pass"
   },
   {
    "path": "css/css-variables/variable-supports-58.html",
    "kind": "reftest",
-   "status": "fail",
-   "reason": "1017 pixels differ (max 255)"
+   "status": "pass"
   },
   {
    "path": "css/css-variables/variable-supports-59.html",
@@ -110661,14 +110648,12 @@
   {
    "path": "css/css-variables/variable-transitions-transition-property-all-before-value.html",
    "kind": "testharness",
-   "status": "error",
-   "reason": "script threw: the testharness produced no result"
+   "status": "pass"
   },
   {
    "path": "css/css-variables/variable-transitions-value-before-transition-property-all.html",
    "kind": "testharness",
-   "status": "error",
-   "reason": "script threw: the testharness produced no result"
+   "status": "pass"
   },
   {
    "path": "css/css-variables/variables-animation-math-functions.html",
@@ -144864,20 +144849,17 @@
   {
    "path": "css/mediaqueries/display-mode.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "Should be known: '(display-mode)': SyntaxError: insertRule() takes exactly one rule (+10 more)"
+   "status": "pass"
   },
   {
    "path": "css/mediaqueries/display-mode.tentative.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "Should be known: '(display-mode: unframed)': SyntaxError: insertRule() takes exactly one rule (+1 more)"
+   "status": "pass"
   },
   {
    "path": "css/mediaqueries/display-state.tentative.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "Should be known: '(display-state: normal)': SyntaxError: insertRule() takes exactly one rule (+10 more)"
+   "status": "pass"
   },
   {
    "path": "css/mediaqueries/duplicate-media-stylesheet-crash.html",
@@ -144899,8 +144881,7 @@
   {
    "path": "css/mediaqueries/inverted-colors.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "Should be known: '(inverted-colors)': SyntaxError: insertRule() takes exactly one rule (+8 more)"
+   "status": "pass"
   },
   {
    "path": "css/mediaqueries/match-media-parsing.html",
@@ -145142,8 +145123,7 @@
   {
    "path": "css/mediaqueries/navigation-controls.tentative.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "Should be known: '(navigation-controls)': SyntaxError: insertRule() takes exactly one rule (+5 more)"
+   "status": "pass"
   },
   {
    "path": "css/mediaqueries/negation-001.html",
@@ -145166,8 +145146,7 @@
   {
    "path": "css/mediaqueries/overflow-media-features.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "Should be known: '(overflow-inline)': SyntaxError: insertRule() takes exactly one rule (+16 more)"
+   "status": "pass"
   },
   {
    "path": "css/mediaqueries/prefers-color-scheme-svg-as-image.html",
@@ -145254,8 +145233,7 @@
   {
    "path": "css/mediaqueries/resizable.tentative.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "Should be known: '(resizable: true)': SyntaxError: insertRule() takes exactly one rule (+9 more)"
+   "status": "pass"
   },
   {
    "path": "css/mediaqueries/scripting-print-noscript.html",

@@ -1,7 +1,7 @@
 // Out-of-flow boxes: absolute and fixed positioning against their containing blocks.
 
 import * as P from "../../shared/props.ts";
-import { Node, document, boxKids } from "../dom.ts";
+import { Node, document, boxKids, isInTopLayer } from "../dom.ts";
 import { fitHeight, layoutBox } from "./box.ts";
 import { aspectRatio, aspectW, borderBottom, borderLeft, borderRight, borderTop, boundedRatioH, clampH, clampW, clipsX, clipsY, display, isIntrinsicSize, isOutOfFlow, isReplaced, len, lenPhys, padV, place, sizeUnit, specH, specW, viewport, zeroIfNaN, allChildren } from "./box-model.ts";
 import { contentMinWidth, maxContentWidth } from "./text.ts";
@@ -28,6 +28,9 @@ import { hasMask } from "../mask.ts";
  * containing block for its out-of-flow descendants).
  */
 export function containingBlock(el: Node): Node | null {
+  // An element in the top layer sits in the viewport whatever its ancestors are: a transformed,
+  // filtered, clipped or masked ancestor does not place it, as in a browser.
+  if (isInTopLayer(el)) return null;
   const fixed = el.sv[P.P_POSITION] === P.POS_FIXED;
   let a = el.parentElement;
   while (a !== null) {
@@ -525,8 +528,13 @@ function takeBackTransformGrowth(el: Node): void {
  * then holds nothing back, and the page's scroll range is the one that grows.
  */
 function clipsForOverflow(el: Node, x: boolean): boolean {
-  const root = document.documentElement;
-  if (el === document.body && el.parentElement === root && (x ? !clipsX(root) : !clipsY(root))) return false;
+  // document.body is a getter that walks the root's children and compares tag and namespace
+  // strings, and this runs twice for every box a page level walk visits. Only a box whose own
+  // name says it is a body or a frameset can be that element, so the rest never ask.
+  if (el.localName === "body" || el.localName === "frameset") {
+    const root = document.documentElement;
+    if (el === document.body && el.parentElement === root && (x ? !clipsX(root) : !clipsY(root))) return false;
+  }
   return x ? clipsX(el) : clipsY(el);
 }
 

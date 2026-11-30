@@ -30,8 +30,9 @@ if (b.status !== 0) {
 }
 
 // Incremental layout appends its own counters (laidOut=, cached=, mismatches=) when it is on, and
-// a line may also carry t= (the time into the run) and shape= (the host's text shaping time).
-const LINE = /^native: frame (\d+)(?: t=[\d.]+)? style=([\d.]+) anim=([\d.]+) layout=([\d.]+)(?: shape=[\d.]+)? paint=([\d.]+) layers=(\d+) total=([\d.]+)( [a-zA-Z]+=\d+)*$/;
+// a line may also carry t= (the time into the run), shape= (the host's text shaping time) and
+// start-until= (milliseconds from the frame's start to the display's next refresh).
+const LINE = /^native: frame (\d+)(?: t=[\d.]+)? style=([\d.]+) anim=([\d.]+) layout=([\d.]+)(?: shape=[\d.]+)? paint=([\d.]+) layers=(\d+) total=([\d.]+)( [a-zA-Z-]+=[\d.]+)*$/;
 
 function run(steps: string, times: boolean): { lines: string[]; stderr: string[] } {
   const env: Record<string, string> = { ...process.env, NATIVE_STEPS: steps };

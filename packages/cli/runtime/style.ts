@@ -24,7 +24,7 @@ import { hasVar, substituteVars, wideKeyword } from "../shared/css/vars.ts";
 import { fitsSyntax } from "../shared/css/syntax.ts";
 import { buttonInputType, document, Element, Text, materializeText, newElementFor, refreshFormState, isInTopLayer, langOf, slotAssignedNodes, slotsIn, ShadowRoot } from "./dom.ts";
 import { textRunDependence } from "./text-runs.ts";
-import { animatedFontSize, elementMoves, noteComputed } from "./animation.ts";
+import { animatedCustoms, animatedFontSize, elementMoves, noteComputed } from "./animation.ts";
 import { rootFontSize } from "./root-size.ts";
 import { INITIAL_V, INITIAL_U, INHERITS } from "./initial-values.ts";
 import { incremental, invalidateStyle, invalidateStyleOf, noteLayoutInputs, noteQueriedContainer, queriedContainers, textVersion, setRestyleRootFor, setSubtreeRestyleCheck, startUnsupportedCount, takeIdentityChange } from "./invalidation.ts";
@@ -34,7 +34,7 @@ import { hostBackingScale, hostFontAscentDevice, hostFontDescentDevice, hostFont
 import { mediaMatches } from "./media.ts";
 import { containerMatches } from "./container.ts";
 import { hintDecls } from "./hints.ts";
-import { ADOPTED, getSheetFonts, refreshSheet, runtimeRulesExist, runtimeRulesReachBeyond, setCompiledSheetMediaSink, setCompiledSheetOffSink, setCounterStyleSink, setSheetContent } from "./sheets.ts";
+import { ADOPTED, getSheetFonts, refreshSheet, runtimeRulesExist, runtimeRulesReachBeyond, setCompiledSheetMediaSink, setCompiledSheetOffSink, setCounterStyleSink, setSheetContent, sheetLayerRank, sheetLayerTotal } from "./sheets.ts";
 import type { CSSStyleSheet, SheetRule } from "./sheets.ts";
 import { registrationCount, registeredProperty, registrations } from "./registered.ts";
 import { viewport } from "./viewport.ts";
@@ -1107,7 +1107,8 @@ function checkRegistered(out: Map<string, string>, parent: Map<string, string> |
 /** The map a subtree with no custom properties of its own shares: nothing writes to it. */
 const EMPTY_CUSTOMS: Map<string, string> = new Map();
 
-function collectCustoms(el: Element, runtime: RuntimeMatch[], parent: Node | null): Map<string, string> {
+function collectCustoms(el: Element, runtime: RuntimeMatch[], parent: Node | null,
+  animated: Map<string, string> | null = null): Map<string, string> {
   const fromParent = parent === null ? null : parent.cprops;
   // Nothing this element applies declares a custom property, so its values are its parent's (with
   // a registered property that doesn't inherit replaced by its initial value). Both were settled
@@ -1147,7 +1148,16 @@ function collectCustoms(el: Element, runtime: RuntimeMatch[], parent: Node | nul
         if (isCustom(prop)) setCustom(raw, prop, tables.textDeclValues[id], fromParent);
       }
     }
-    for (const m of runtime) {
+    // Important declarations reverse the layer order, as applyRuntime does for the properties it
+    // sets: the earliest layer's !important wins. Apart from the layers the matches stay in
+    // cascade order: ascending specificity, then source order.
+    let matches = runtime;
+    if (important && runtime.length > 1) {
+      const total = sheetLayerTotal();
+      matches = runtime.slice().sort((a, b) =>
+        (total - a.layer) - (total - b.layer) || a.spec - b.spec || a.order - b.order);
+    }
+    for (const m of matches) {
       for (const d of m.rule.decls) {
         if ((d.important === true) !== important) continue;
         if (d.prop !== undefined && isCustom(d.prop)) setCustom(raw, d.prop, d.value === undefined ? "" : d.value, fromParent);
@@ -1160,6 +1170,8 @@ function collectCustoms(el: Element, runtime: RuntimeMatch[], parent: Node | nul
       }
     }
   }
+  // The values a keyframe run shows replace the cascade's own before the dependencies resolve.
+  if (animated !== null) for (const [name, value] of animated) raw.set(name, value);
   const out = resolveCustoms(raw, inherited);
   checkRegistered(out, fromParent);
   return out;
@@ -2467,7 +2479,11 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
     const runtime = test !== null ? runtimeMatches(test, el.pseudoKind) : [];
     // Custom properties inherit, and the element's own declarations override them; every var()
     // resolves against the settled cascade, so this comes before any declaration is applied.
-    el.cprops = collectCustoms(el, runtime, parent);
+    // A keyframe may animate a custom property: its value takes the place of the cascade's
+    // before custom properties resolve, so `--derived: var(--value)` and `color: var(--value)`
+    // both see the animated value in this pass.
+    const animated = animatedCustoms(el);
+    el.cprops = collectCustoms(el, runtime, parent, animated);
     // The cascade, in order: normal rules, the inline style's normal declarations, important
     // rules, then the inline style's important declarations (which beat author !important).
     // Runtime sheets are later in the document than the compiled ones, so their rules apply
@@ -2924,6 +2940,9 @@ let ancestorClassNames: Set<string> | null = null;
 /** The document mode the chain index was built for: a quirks document folds class names. */
 let chainIndexQuirks = false;
 let ancestorChainsTestMore = false;
+/** Whether an ancestor chain tests an attribute at all: the only way a rule can see an inline style
+ *  from below. An id, a class prefix, a lang or a direction cannot match one. */
+let ancestorChainsTestAttrs = false;
 /**
  * The state bits a rule tests on a compound other than its subject — an ancestor or an earlier
  * sibling — so a move of one of them can change what an element's descendants or later siblings
@@ -2941,6 +2960,7 @@ function ensureChainIndex(): void {
   chainIndexQuirks = foldNames;
   ancestorClassNames = null;
   ancestorChainsTestMore = false;
+  ancestorChainsTestAttrs = false;
   ancestorStates = 0;
   notStates = 0;
   for (let r = 0; r < tables.ruleNots.length; r++) {
@@ -2974,7 +2994,11 @@ function ensureChainIndex(): void {
       for (const link of tables.chainClassPrefixes[r]) if (link.length > 0) { ancestorChainsTestMore = true; break; }
     }
     if (r < tables.chainAttrs.length) {
-      for (const attrs of tables.chainAttrs[r]) if (attrs.length > 0) { ancestorChainsTestMore = true; break; }
+      for (const attrs of tables.chainAttrs[r]) if (attrs.length > 0) {
+        ancestorChainsTestMore = true;
+        ancestorChainsTestAttrs = true;
+        break;
+      }
     }
     if (r < tables.chainLang.length) {
       for (const langs of tables.chainLang[r]) if (langs.length > 0) { ancestorChainsTestMore = true; break; }
@@ -2983,10 +3007,18 @@ function ensureChainIndex(): void {
       for (const dir of tables.chainDir[r]) if (dir !== 0) { ancestorChainsTestMore = true; break; }
     }
     if (r < tables.chainNots.length) {
-      for (const nots of tables.chainNots[r]) if (nots.length > 0) { ancestorChainsTestMore = true; break; }
+      for (const nots of tables.chainNots[r]) if (nots.length > 0) {
+        ancestorChainsTestMore = true;
+        ancestorChainsTestAttrs = true;
+        break;
+      }
     }
     if (r < tables.chainHas.length) {
-      for (const has of tables.chainHas[r]) if (has.length > 0) { ancestorChainsTestMore = true; break; }
+      for (const has of tables.chainHas[r]) if (has.length > 0) {
+        ancestorChainsTestMore = true;
+        ancestorChainsTestAttrs = true;
+        break;
+      }
     }
   }
   // A rule whose subject holds :has() looks down at its descendants, so a state change anywhere
@@ -3042,8 +3074,9 @@ function descendantsCanSeeChange(el: Element, ident: IdentityChange, stateDelta:
   // can change what a rule below it matches even when the root's own style did not move.
   if (chainNthOfRulesExist()) return true;
   ensureChainIndex();
-  // An inline style is an attribute too: a page whose chains test attributes may look for it.
-  if (el.styleDecl !== null && ancestorChainsTestMore) return true;
+  // An inline style is an attribute too, and only an attribute test can match one: a page whose
+  // chains test ids, class prefixes, langs or directions cannot see it from below.
+  if (el.styleDecl !== null && ancestorChainsTestAttrs) return true;
   if (ident.classes !== null && ident.classes.length > 0) {
     if (ancestorChainsTestMore) return true;
     if (ancestorClassNames !== null) {
@@ -3938,6 +3971,8 @@ interface RuntimeMatch {
   rule: SheetRule;
   spec: number;
   order: number;
+  /** The rule's cascade layer rank; unlayered rules sort above every layer. */
+  layer: number;
 }
 
 /**
@@ -4006,14 +4041,17 @@ function runtimeMatches(test: Element, pseudo: number): RuntimeMatch[] {
         if (!selectorFitsSheet(test, sel, root)) continue;
         if (sel.specificity > spec) spec = sel.specificity;
       }
-      if (spec >= 0) out.push({ rule, spec, order });
+      if (spec >= 0) out.push({ rule, spec, order, layer: sheetLayerRank(rule.layer) });
     }
   }
-  // Insertion sort by (specificity, source order): the cascade wants the last applied to win.
+  // Insertion sort by (layer, specificity, source order): the cascade wants the last applied to
+  // win, and a later layer outranks an earlier one.
   for (let i = 1; i < out.length; i++) {
     const m = out[i];
     let k = i - 1;
-    while (k >= 0 && (out[k].spec > m.spec || (out[k].spec === m.spec && out[k].order > m.order))) {
+    while (k >= 0 && (out[k].layer > m.layer ||
+      (out[k].layer === m.layer && (out[k].spec > m.spec ||
+        (out[k].spec === m.spec && out[k].order > m.order))))) {
       out[k + 1] = out[k];
       k--;
     }
@@ -4134,7 +4172,14 @@ function runtimeChainFits(chain: ChainLink[], k: number, el: Element, scope: Ele
 function applyRuntime(el: Element, matched: RuntimeMatch[], important: boolean, parent: Node | null): void {
   const sv = el.sv;
   const su = el.su;
-  for (const m of matched) {
+  // Important declarations reverse the layer order: an earlier layer's !important beats a
+  // later one's, and an unlayered !important is the weakest of them.
+  let list = matched;
+  if (important && matched.length > 1) {
+    const total = sheetLayerTotal();
+    list = matched.slice().sort((a, b) => (total - a.layer) - (total - b.layer) || a.spec - b.spec || a.order - b.order);
+  }
+  for (const m of list) {
     for (const d of m.rule.decls) {
       if ((d.important === true) !== important) continue;
       if (d.prop !== undefined) {
