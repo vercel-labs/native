@@ -9541,11 +9541,13 @@ export class HTMLSelectElement extends HTMLElement {
     if (this.disabled) {
       throw new Error("InvalidStateError: Failed to execute 'showPicker' on 'HTMLSelectElement': The select is disabled.");
     }
-    if (!isBeingRendered(this)) {
-      throw new Error("NotSupportedError: Failed to execute 'showPicker' on 'HTMLSelectElement': The select is not being rendered.");
-    }
+    // A call with no gesture is refused first, whatever else is wrong with the field: Chrome
+    // answers NotAllowedError for a hidden field too when no activation is behind the call.
     if (!hasTransientActivation()) {
       throw new Error("NotAllowedError: Failed to execute 'showPicker' on 'HTMLSelectElement': A user gesture is required.");
+    }
+    if (!isBeingRendered(this)) {
+      throw new Error("NotSupportedError: Failed to execute 'showPicker' on 'HTMLSelectElement': The select is not being rendered.");
     }
     // A gesture opens one picker: the next call has to wait for another.
     consumeUserActivation();
