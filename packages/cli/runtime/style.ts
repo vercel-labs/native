@@ -2737,6 +2737,13 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
     (sv[P.P_POSITION] === P.POS_STATIC || sv[P.P_POSITION] === P.POS_RELATIVE)) {
     sv[P.P_POSITION] = P.POS_ABSOLUTE;
   }
+  // CSS Display 3: `display: contents` computes to block on a top-layer element and on its
+  // ::backdrop: the top layer's own box replaces the children's.
+  if (!el.isTextNode && sv[P.P_DISPLAY] === P.D_CONTENTS &&
+    ((el.pseudoKind === P.PE_NONE && isInTopLayer(el)) ||
+     (el.pseudoKind === P.PE_BACKDROP && el.parentElement !== null && isInTopLayer(el.parentElement)))) {
+    sv[P.P_DISPLAY] = P.D_BLOCK;
+  }
   // An absolutely positioned box is blockified (except for a flex container, which stays flex).
   if (!el.isTextNode && (sv[P.P_POSITION] === P.POS_ABSOLUTE || sv[P.P_POSITION] === P.POS_FIXED)) {
     if (isInlineLevelDisplay(sv[P.P_DISPLAY])) {
