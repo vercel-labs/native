@@ -61,3 +61,10 @@ export class URL {
     if (at > 0 && at < heldBlobs.length) heldBlobs[at] = null;
   }
 }
+
+/** The blob an object URL names, while this page holds it and has not revoked it. */
+export function objectUrlBlob(url: string): Blob | null {
+  if (!url.startsWith(OBJECT_URL_PREFIX)) return null;
+  const at = Number(url.slice(OBJECT_URL_PREFIX.length));
+  return at > 0 && at < heldBlobs.length ? heldBlobs[at] : null;
+}

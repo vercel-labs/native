@@ -18,6 +18,7 @@
 import { plainBytes } from "./bytes.ts";
 import { hostFileRead, hostFileSize } from "./host.ts";
 import { Blob, File, FormData, dictBool, dictUnsignedLong, eventInitArg, eventTypeArg } from "./dom.ts";
+import { objectUrlBlob } from "./url.ts";
 
 /** The directory the page was built from: what a page-relative URL resolves against. */
 let appDir = "";
@@ -1044,7 +1045,7 @@ export function fetch(input: string | Request, init?: RequestInit): Promise<Resp
 }
 
 /** The response for a file: or data: URL, or for a page-relative one. */
-function localFetch(request: Request): Response {
+async function localFetch(request: Request): Promise<Response> {
   const signal = request.signal;
   if (signal !== null && signal.aborted === true) throw abortError();
   const url = request.url;
@@ -1054,6 +1055,16 @@ function localFetch(request: Request): Response {
     const headers = new Headers();
     const type = dataType(url);
     if (!headers.has("content-type")) headers.set("content-type", type === "" ? "text/plain;charset=US-ASCII" : type);
+    headers.set("content-length", String(bytes.length));
+    return Response._bytes(bytes, url, headers);
+  }
+  const objectBlob = objectUrlBlob(url);
+  if (objectBlob !== null) {
+    // A URL createObjectURL made names a blob this page holds: the response is its bytes, with the
+    // blob's type as the content type, as Chrome serves it.
+    const bytes = new Uint8Array(await objectBlob.arrayBuffer());
+    const headers = new Headers();
+    headers.set("content-type", objectBlob.type);
     headers.set("content-length", String(bytes.length));
     return Response._bytes(bytes, url, headers);
   }
