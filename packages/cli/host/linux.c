@@ -2522,6 +2522,39 @@ void draw_emphasis_mark(cairo_t *cr, int style, double cx, double cy, double siz
 static char g_clip_text[4096];
 static int g_clip_looked = 0;
 
+/**
+ * The directory the clipboard's files live in, or NULL when one only this user can enter cannot
+ * be had. XDG_RUNTIME_DIR is private by definition; without it a per-user directory under the
+ * temporary directory takes its place, because a shared /tmp would let another user read the
+ * clipboard or plant the file first.
+ */
+static const char *clipboard_dir(void) {
+  static char dir[4096];
+  static int looked = 0;
+  if (looked) return dir[0] != '\0' ? dir : NULL;
+  looked = 1;
+  const char *runtime = getenv("XDG_RUNTIME_DIR");
+  if (runtime != NULL && runtime[0] != '\0') {
+    snprintf(dir, sizeof(dir), "%s", runtime);
+    return dir;
+  }
+  const char *tmp = getenv("TMPDIR");
+  if (tmp == NULL || tmp[0] == '\0') tmp = "/tmp";
+  if (snprintf(dir, sizeof(dir), "%s/native-pasteboard-%ld", tmp, (long)getuid()) >= (int)sizeof(dir)) {
+    dir[0] = '\0';
+    return NULL;
+  }
+  struct stat st;
+  int ok = stat(dir, &st) == 0 ? 1 : 0;
+  if (!ok && mkdir(dir, 0700) == 0) ok = stat(dir, &st) == 0;
+  // A directory someone else owns, or one that anyone else can enter, is not ours to use.
+  if (!ok || !S_ISDIR(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 077) != 0) {
+    dir[0] = '\0';
+    return NULL;
+  }
+  return dir;
+}
+
 /** The text file the clipboard lives in, or NULL when even that can't be named. */
 static const char *clipboard_text_path(void) {
   if (!g_clip_looked) {
@@ -2530,9 +2563,9 @@ static const char *clipboard_text_path(void) {
     if (named != NULL && named[0] != '\0') {
       snprintf(g_clip_text, sizeof(g_clip_text), "%s", named);
     } else {
-      const char *dir = getenv("XDG_RUNTIME_DIR");
-      if (dir == NULL || dir[0] == '\0') dir = "/tmp";
-      snprintf(g_clip_text, sizeof(g_clip_text), "%s/native-pasteboard-%ld.txt", dir, (long)getuid());
+      const char *dir = clipboard_dir();
+      if (dir == NULL) g_clip_text[0] = '\0';
+      else snprintf(g_clip_text, sizeof(g_clip_text), "%s/clipboard.txt", dir);
     }
   }
   return g_clip_text[0] != '\0' ? g_clip_text : NULL;
@@ -2552,8 +2585,11 @@ static const char *clipboard_path_for(const char *format, size_t n, char *out, s
 
 /** Reads a whole file by its name. NULL when it can't be read, or is empty. */
 static uint8_t *read_named(const char *name, size_t *out_len) {
-  FILE *f = fopen(name, "rb");
-  if (f == NULL) return NULL;
+  // The clipboard's path is ours; a symbolic link there would read a file someone else named.
+  int fd = open(name, O_RDONLY | O_NOFOLLOW);
+  if (fd < 0) return NULL;
+  FILE *f = fdopen(fd, "rb");
+  if (f == NULL) { close(fd); return NULL; }
   if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
   long size = ftell(f);
   if (size <= 0) { fclose(f); return NULL; }
@@ -2567,8 +2603,12 @@ static uint8_t *read_named(const char *name, size_t *out_len) {
 }
 
 static void write_named(const char *name, const uint8_t *data, size_t len) {
-  FILE *f = fopen(name, "wb");
-  if (f == NULL) return;
+  // Owner-only, and never through a symbolic link, so the clipboard a copy leaves behind is the
+  // user's alone.
+  int fd = open(name, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+  if (fd < 0) return;
+  FILE *f = fdopen(fd, "wb");
+  if (f == NULL) { close(fd); return; }
   fwrite(data, 1, len, f);
   fclose(f);
 }
