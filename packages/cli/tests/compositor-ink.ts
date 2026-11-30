@@ -43,6 +43,9 @@ body { margin: 0; background: #060607; color: #f4f2ee; font: 16px/1.3 sans-serif
   -webkit-mask-image: linear-gradient(180deg, transparent 0, #000 30%, #000 70%, transparent 100%);
   mask-image: linear-gradient(180deg, transparent 0, #000 30%, #000 70%, transparent 100%); }
 #mgroup .sib { position: absolute; left: 10px; top: 30px; width: 30px; height: 16px; background: #2a7cff; }
+#dec { position: absolute; left: 260px; top: 20px; width: 60px; height: 4px; opacity: .6; background: #202228; }
+#dec .word { position: absolute; left: 0; top: -4px; font: 12px/1 sans-serif; color: #6dffb0;
+  text-decoration: underline; text-decoration-color: #ff3b30; text-decoration-thickness: 4px; }
 #deep { position: absolute; left: 120px; top: 90px; width: 40px; height: 20px; opacity: .6; }
 .deep { position: absolute; left: 0; top: 0; width: 40px; height: 20px; will-change: transform; }
 .leaf { position: absolute; left: 0; top: 30px; width: 40px; height: 16px; background: #6dffb0; }
@@ -50,6 +53,7 @@ body { margin: 0; background: #060607; color: #f4f2ee; font: 16px/1.3 sans-serif
 <div id="poly"><div class="tri"></div></div>
 <div id="persp"><div class="plane"></div></div>
 <div id="mgroup"><div class="shift"><div class="masked"></div></div><div class="sib"></div></div>
+<div id="dec"><span class="word">Wavy W</span></div>
 <div id="deep">${deep(7)}</div>
 </body></html>`);
 
@@ -123,6 +127,23 @@ ok("a projected child paints outside the group's border box",
 const sib = liveAt(232, 228);
 ok("a sibling after a mask in a transformed subtree is in the bounds", sib[2] > 100 && sib[2] > sib[0] + 40,
   `${sib}`);
+// A text decoration line is painted four pixels below the group's border box (the group is 4 px
+// tall at y 20; the 12 px text hangs under it and its 4 px underline under that). The ink bounds
+// must include the line's thickness, or the composited frame clips it.
+function decorationPixels(img: typeof a, below: number): number {
+  let count = 0;
+  for (let y = Math.round(below * scale); y < Math.round((below + 14) * scale); y++) {
+    for (let x = Math.round(258 * scale); x < Math.round(322 * scale); x++) {
+      const at = (y * img.w + x) * 4;
+      if (img.rgba[at] > 150 && img.rgba[at] > img.rgba[at + 1] + 60) count++;
+    }
+  }
+  return count;
+}
+const decoFlat = decorationPixels(a, 26);
+ok("the underline paints below the group's border box", decoFlat > 40, `${decoFlat} red pixels`);
+ok("the presented frame keeps it", decorationPixels(b, 26) === decoFlat,
+  `${decorationPixels(b, 26)} against ${decoFlat}`);
 // A leaf under seven nested layers sits 30 px below the group's border box.
 const leaf = liveAt(140, 128);
 ok("a leaf under seven nested layers is in the bounds", leaf[1] > 100 && leaf[1] > leaf[0] + 40, `${leaf}`);

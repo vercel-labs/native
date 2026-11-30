@@ -7805,7 +7805,16 @@ static void ink_range(InkBox *box, CmdList *list, size_t first, size_t last, CGA
           pad += fabs(c->dx) + fabs(c->dy) + 2 * fabs(c->blur) + fabs(c->line_width);
         if (c->emphasis != 0) pad += 12;
         double x = c->x, y = c->y, w = c->w, h = c->h;
-        if (c->kind == CMD_POLY) {
+        if (c->kind == CMD_LINE) {
+          // A decoration line has no height of its own: it is its thickness tall from y, and a
+          // wavy one swings a thickness either side of a centre half a thickness down.
+          if ((int)c->radius == 4) {
+            y -= c->line_width * 0.5;
+            h = c->line_width * 2.5;
+          } else {
+            h = c->line_width;
+          }
+        } else if (c->kind == CMD_POLY) {
           // A polygon carries its points in its text; the box fields are not its geometry.
           if (!poly_box(c->text, &x, &y, &w, &h)) break;
         } else if (c->kind == CMD_TEXT || c->kind == CMD_TEXT_SHADOW) {
