@@ -171,6 +171,44 @@ test(function () {
 }, "a filter that removes the node it accepts keeps the walk going");
 </script>`));
 
+// Removing the node the cursor sits at, after an earlier sibling was visited: the cursor moves to
+// where the node was, so the walk goes on to what follows instead of starting over at the root.
+writeFileSync(join(root, "pages", "remove-cursor.html"), page("remove cursor", `<div id="root"><p id="a"></p><p id="b"></p><p id="c"></p></div>
+<script>
+test(function () {
+  var root = document.getElementById("root");
+  var it = document.createNodeIterator(root, NodeFilter.SHOW_ELEMENT);
+  assert_equals(it.nextNode().id, "root", "the root comes first");
+  assert_equals(it.nextNode().id, "a", "then the first child");
+  assert_equals(it.nextNode().id, "b", "then the second child");
+  document.getElementById("b").remove();
+  assert_equals(it.referenceNode.id, "a", "the cursor moves to the node before it");
+  assert_equals(it.pointerBeforeReferenceNode, false, "after it");
+  assert_equals(it.nextNode().id, "c", "the walk goes on past the gap");
+  assert_equals(it.nextNode() === null ? "null" : "more", "null", "and ends at the end");
+
+  var other = document.createElement("div");
+  other.id = "other";
+  var box = document.createElement("section");
+  box.id = "box";
+  var inside = document.createElement("span");
+  inside.id = "s";
+  box.appendChild(inside);
+  var after = document.createElement("p");
+  after.id = "y";
+  other.appendChild(box);
+  other.appendChild(after);
+  var it2 = document.createNodeIterator(other, NodeFilter.SHOW_ELEMENT);
+  assert_equals(it2.nextNode().id, "other", "the root again");
+  assert_equals(it2.nextNode().id, "box", "the box");
+  assert_equals(it2.nextNode().id, "s", "the node inside it");
+  box.remove();
+  assert_equals(it2.referenceNode === other ? "other" : "elsewhere", "other", "a removed ancestor moves the cursor to its parent");
+  assert_equals(it2.pointerBeforeReferenceNode, false, "after it");
+  assert_equals(it2.nextNode().id, "y", "the walk goes on at the next sibling");
+}, "removing the node the cursor sits at keeps the walk going");
+</script>`));
+
 // The document-creation APIs WPT's shared traversal fixtures reach for: the walker pages cannot
 // even build their fixtures without them.
 writeFileSync(join(root, "pages", "doc-apis.html"), page("doc apis", `<script>
@@ -204,7 +242,7 @@ function check(name: string, ok: boolean, detail = ""): void {
   if (!ok) failed++;
   console.log(`${ok ? "ok  " : "FAIL"} ${name}${ok || detail === "" ? "" : ` — ${detail}`}`);
 }
-for (const name of ["interfaces", "current-node", "filters", "siblings", "iterator", "remove-accepted", "doc-apis"]) {
+for (const name of ["interfaces", "current-node", "filters", "siblings", "iterator", "remove-accepted", "remove-cursor", "doc-apis"]) {
   const got = results.find((x) => x.path === `pages/${name}.html`);
   check(`pages/${name}.html`, got !== undefined && got.status === "pass",
     got === undefined ? "missing" : `${got.status}: ${got.reason ?? ""}`);

@@ -3272,6 +3272,9 @@ export class Node extends EventTarget {
     // Asked before the node leaves, since a custom element reports itself disconnected only when
     // it was connected.
     const wasConnected = child.isConnected;
+    // An iterator's pre-remove steps run while the node still has its place: the pointer they
+    // retarget reads the removed node's parent and its siblings.
+    if (liveIterators.length > 0) iteratorsSawRemoval(child);
     this.kids.splice(i, 1);
     child.parentNode = null;
     // Live ranges see the removal as the spec's remove steps say: one whose boundary was inside
@@ -3285,8 +3288,6 @@ export class Node extends EventTarget {
       child.scrollMarkerGroup = null;
       child.scrollMarkers = [];
     }
-    // An iterator whose reference sits at the node, or inside it, moves before the node does.
-    if (liveIterators.length > 0) iteratorsSawRemoval(child);
     noteChildList(this, [], [child], prev, next);
     // Focus doesn't survive the element leaving the page: a browser unfocuses it, and the page's
     // active element falls back to the body. A move keeps it (see moveBefore).
@@ -3381,6 +3382,7 @@ export class Node extends EventTarget {
     const wasConnected = this.isConnected;
     for (const c of this.kids) {
       if (c.pseudoKind === P.PE_NONE) {
+        if (liveIterators.length > 0) iteratorsSawRemoval(c);
         c.parentNode = null;
         removed.push(c);
       } else {
@@ -3389,7 +3391,6 @@ export class Node extends EventTarget {
     }
     this.kids = pseudo;
     this.ownText = "";
-    if (liveIterators.length > 0) for (const c of removed) iteratorsSawRemoval(c);
     if (wasConnected && openPopoverCount > 0) for (const c of removed) hidePopoversIn(c);
     if (wasConnected && topLayer.length > 0) for (const c of removed) dropTopLayerIn(c);
     if (wasConnected && CUSTOM_DEFS > 0) for (const c of removed) disconnectedSubtree(c);
