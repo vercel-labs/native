@@ -208,6 +208,12 @@ function resize(): void {
   renderer.setSize(width, height, false);
   camera.aspect = width / Math.max(1, height);
   camera.updateProjectionMatrix();
+  // A resize discards the drawing buffer. The moving path draws the next frame anyway; the still
+  // path has no loop, so it draws one at the new size.
+  if (still.matches && !running) {
+    running = true;
+    requestAnimationFrame(frame);
+  }
 }
 
 for (let i = 0; i < NAMES.length; i++) {
