@@ -4616,15 +4616,20 @@ function makeFocusGroupList(el: Element): FocusGroupTokenList {
 /** Whether a box is rendered: nothing above it, or on it, says display: none or hides its
  *  contents with content-visibility. A picker can't open for a field the page doesn't draw. */
 function isBeingRendered(el: Element): boolean {
+  // A detached box is not rendered at all, and a shadow tree's box is rendered as its host is.
+  if (!el.isConnected) return false;
   // A call from a page's script can come before the frame that would compute its styles, and a
   // style it just wrote is only laid out then: read the page as a browser has when the call runs.
-  if (el.isConnected) flushLayoutHook();
+  flushLayoutHook();
   let n: Node | null = el;
   while (n !== null) {
     if (n instanceof Element) {
       if (n.sv[P.P_DISPLAY] === P.D_NONE) return false;
       if (n !== el && n.sv[P.P_CONTENT_VISIBILITY] === P.CV_HIDDEN) return false;
     }
+    // A shadow tree's root has no parent: what contains it is its host, whose own rendering
+    // decides.
+    if (n instanceof ShadowRoot) { n = n.host; continue; }
     n = n.parentNode;
   }
   return true;
