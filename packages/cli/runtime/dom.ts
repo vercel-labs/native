@@ -625,6 +625,20 @@ export class HashChangeEvent extends Event {
   }
 }
 
+export interface PopStateEventInit extends EventInit {
+  state?: any;
+}
+
+/** A traversal to another entry of the session history: the entry's state comes along. */
+export class PopStateEvent extends Event {
+  get [Symbol.toStringTag](): string { return "PopStateEvent"; }
+  readonly state: any;
+  constructor(type: string, init: PopStateEventInit = {}) {
+    super(type, init);
+    this.state = init.state === undefined ? null : init.state;
+  }
+}
+
 export interface MessageEventInit extends EventInit {
   data?: any;
   origin?: string;
