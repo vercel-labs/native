@@ -114,6 +114,22 @@ const MINIFIED_PAGE = `<!doctype html>
 <script>var re=/[;{}]/g,t=\`a;\${ {b:1}.b }c}d\`,n=1;console.log("literals "+re.test("{}")+" "+t+" "+n);</script>
 </body></html>`;
 
+// A function declaration followed by an IIFE: a browser reads them as two statements, so the
+// IIFE throws inside its own script's error boundary (reported, the rest of that script stops)
+// and the next script still runs. Merging them would hoist the IIFE out of the boundary.
+const BOUNDARY_PAGE = `<!doctype html>
+<html><head><meta name="native-window" content="width=300, height=200"></head>
+<body onload="onLoaded()"><script>
+window.onerror = function () { console.log("error event"); };
+function f() {}
+(function () { throw new Error("iife boom"); })();
+console.log("same script after iife");
+</script>
+<script>
+console.log("later script runs");
+function onLoaded() { console.log("onload runs"); }
+</script></body></html>`;
+
 let failed = 0;
 function check(name: string, ok: boolean, detail = ""): void {
   if (!ok) failed++;
@@ -153,6 +169,14 @@ run("minified", { "index.html": MINIFIED_PAGE }, [
   "minified ok undefined 41",
   "literals true a;1c}d 1",
 ]);
+
+run("boundary", { "index.html": BOUNDARY_PAGE }, [
+  "error event",
+  "later script runs",
+  "onload runs",
+], "iife boom");
+
+
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

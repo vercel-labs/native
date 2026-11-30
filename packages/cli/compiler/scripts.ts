@@ -552,8 +552,18 @@ export function scriptStatements(text: string): ScriptStatement[] {
         const word = nextWord(text, i + 1);
         if (word === "else" || word === "catch" || word === "finally" || word === "while") continue;
         // A `}` can close a function, class or object expression inside a larger statement.
-        // When the next token continues that expression, the statement goes on.
+        // When the next token continues that expression, the statement goes on — but a `(` or
+        // `[` after a declaration or a block starts a new statement: a browser reads
+        // `function f() {}\n(function () { … })()` as a declaration followed by a call of the
+        // IIFE, and merging the two would hoist the IIFE out of the script's error boundary.
         const next = nextSignificant(text, i + 1);
+        if (next === "(" || next === "[") {
+          const written = start < 0 ? "" : text.slice(start, i + 1).trimStart();
+          if (/^(?:(?:async\s+)?function\b|class\b|abstract\s+class\b|if\b|for\b|while\b|switch\b|try\b|do\b|with\b|\{)/.test(written)) {
+            push(i + 1);
+            continue;
+          }
+        }
         if (next !== "" && CONTINUES_EXPRESSION.has(next)) continue;
         if (word === "instanceof" || word === "in") continue;
         push(i + 1);

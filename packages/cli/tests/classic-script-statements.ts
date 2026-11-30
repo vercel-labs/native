@@ -81,6 +81,24 @@ const asi = statements("var a={x:1}\nfoo()\nvar b=2;");
 check("statements without semicolons still split at the brace", asi.length >= 2, JSON.stringify(asi));
 check("ASI statements have no leading comma", wellFormed(asi));
 
+// A function or class declaration followed by an IIFE is two statements in a browser: the IIFE
+// must keep its own statement (and its script's try), not merge into the declaration, which
+// would hoist it out of the script's error boundary.
+const boundary = statements("function f(){}\n(function(){ throw new Error('x') })();");
+check("a declaration followed by an IIFE splits", boundary.length === 2, JSON.stringify(boundary));
+check("the declaration stays a declaration", boundary[0] === "function f(){}", JSON.stringify(boundary[0]));
+check("the IIFE is its own statement", boundary[1].startsWith("(function(){"), JSON.stringify(boundary[1]));
+
+const classThenIife = statements("class C {}\n(function(){})();");
+check("a class declaration followed by an IIFE splits", classThenIife.length === 2, JSON.stringify(classThenIife));
+
+const blockThenIife = statements("if (x) {}\n(function(){})();");
+check("a block followed by an IIFE splits", blockThenIife.length === 2, JSON.stringify(blockThenIife));
+
+// Inside an expression the `(` still continues the statement: an IIFE assigned to a variable.
+const expressionIife = statements("var f=function(){}(), g=1;");
+check("an expression's IIFE stays in its statement", expressionIife.length === 1, JSON.stringify(expressionIife));
+
 // Whatever the split, the pieces are JavaScript when put back together.
 const SAMPLE = [
   MINIFIED,
