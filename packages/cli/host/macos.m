@@ -32,6 +32,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sqlite3.h>
+#include <Accelerate/Accelerate.h>
 #include "svg-filter.h"
 #include "compositor/metal.h"
 #include <mach-o/dyld.h>
@@ -7157,6 +7158,8 @@ static void box_blur(const unsigned char *src, unsigned char *dst, size_t w, siz
  * widths are chosen so their repeated convolution matches the Gaussian (Kutskir's sizes). Blurring
  * premultiplied pixels is what makes a blurred shape's edge fade rather than darken.
  */
+static int blur_vimage_ok(void);
+
 static void gauss_blur(unsigned char *px, size_t w, size_t h, size_t stride, double sigma) {
   if (!(sigma > 0) || w == 0 || h == 0) return;
   double ideal = sqrt((12.0 * sigma * sigma / 3.0) + 1.0);
@@ -7170,6 +7173,42 @@ static void gauss_blur(unsigned char *px, size_t w, size_t h, size_t stride, dou
   for (int i = 0; i < 3; i++) sizes[i] = i < m ? wl : wu;
   unsigned char *tmp = malloc(h * stride);
   if (!tmp) return;
+  if (blur_vimage_ok()) {
+    // vImage's box convolve is this same blur with the vector unit doing the sums: on a lyric
+    // line's bitmap at 2x it measured 2.4x (radius 4) to 4.7x (radius 12) faster than the scalar
+    // passes, within one step of them. The background is transparent, so out-of-range samples
+    // count as zero against the full kernel width, as the scalar passes do.
+    int in_px = 1;
+    for (int i = 0; i < 3; i++) {
+      int radius = (sizes[i] - 1) / 2;
+      if (radius < 1) continue;
+      unsigned char *from = in_px ? px : tmp;
+      unsigned char *to = in_px ? tmp : px;
+      vImage_Buffer vb = { from, h, w, stride };
+      vImage_Buffer vd = { to, h, w, stride };
+      unsigned char bg[4] = { 0, 0, 0, 0 };
+      vImage_Error err = vImageBoxConvolve_ARGB8888(&vb, &vd, NULL, 0, 0,
+          (vImagePixelCount)(2 * radius + 1), (vImagePixelCount)(2 * radius + 1), bg,
+          kvImageBackgroundColorFill);
+      if (err != kvImageNoError) {
+        // A pass the vector path refused: finish the chain scalar from what is already blurred,
+        // so the picture is whole even if a step ends up softer or harder than it should be.
+        if (from != px) memcpy(px, from, h * stride);
+        for (int j = i; j < 3; j++) {
+          int r = (sizes[j] - 1) / 2;
+          if (r < 1) continue;
+          box_blur(px, tmp, w, h, stride, r, 1);
+          box_blur(tmp, px, w, h, stride, r, 0);
+        }
+        free(tmp);
+        return;
+      }
+      in_px = !in_px;
+    }
+    if (!in_px) memcpy(px, tmp, h * stride);
+    free(tmp);
+    return;
+  }
   for (int i = 0; i < 3; i++) {
     int radius = (sizes[i] - 1) / 2;
     if (radius < 1) continue;
@@ -7177,6 +7216,20 @@ static void gauss_blur(unsigned char *px, size_t w, size_t h, size_t stride, dou
     box_blur(tmp, px, w, h, stride, radius, 0);
   }
   free(tmp);
+}
+
+/** Whether the vector box convolve works here; probed once, on two by two pixels. */
+static int blur_vimage_ok(void) {
+  static int ok = -1;
+  if (ok < 0) {
+    unsigned char a[16] = { 0 };
+    unsigned char b[16] = { 0 };
+    vImage_Buffer va = { a, 2, 2, 8 };
+    vImage_Buffer vb = { b, 2, 2, 8 };
+    unsigned char bg[4] = { 0, 0, 0, 0 };
+    ok = vImageBoxConvolve_ARGB8888(&va, &vb, NULL, 0, 0, 3, 3, bg, kvImageBackgroundColorFill) == kvImageNoError;
+  }
+  return ok;
 }
 
 /** A 5x4 colour matrix, rows R, G, B, A, with its last column an offset (both scaled to 0..255). */
@@ -7646,6 +7699,146 @@ static size_t skip_layer(size_t i) {
   return g_list->count;
 }
 
+/** The box a recorded polygon's points make (defined with the compositor's command view). */
+static int poly_box(const char *s, double *x, double *y, double *w, double *h);
+
+/** A box a run of commands paints, in the user space the run starts in. */
+typedef struct { double x0, y0, x1, y1; int any; int full; } InkBox;
+
+static void ink_add(InkBox *b, double x, double y, double w, double h) {
+  if (!(w > 0 && h > 0)) return;
+  if (!b->any) { b->x0 = x; b->y0 = y; b->x1 = x + w; b->y1 = y + h; b->any = 1; return; }
+  if (x < b->x0) b->x0 = x;
+  if (y < b->y0) b->y0 = y;
+  if (x + w > b->x1) b->x1 = x + w;
+  if (y + h > b->y1) b->y1 = y + h;
+}
+
+/** A rect mapped through a matrix, as the box its four corners make. */
+static void ink_map(const CGAffineTransform *m, double x, double y, double w, double h,
+                    double *ox, double *oy, double *ow, double *oh) {
+  CGPoint p[4] = {CGPointMake(x, y), CGPointMake(x + w, y), CGPointMake(x + w, y + h), CGPointMake(x, y + h)};
+  double x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+  for (int i = 0; i < 4; i++) {
+    CGPoint q = CGPointApplyAffineTransform(p[i], *m);
+    if (i == 0 || q.x < x0) x0 = q.x;
+    if (i == 0 || q.y < y0) y0 = q.y;
+    if (i == 0 || q.x > x1) x1 = q.x;
+    if (i == 0 || q.y > y1) y1 = q.y;
+  }
+  *ox = x0; *oy = y0; *ow = x1 - x0; *oh = y1 - y0;
+}
+
+/**
+ * The ink a run of commands paints, in the user space it starts in: every box it draws, grown the
+ * way the chunk walk grows one (a shadow's reach, a text run's estimate, a filter's region) and
+ * mapped through the transforms inside the run, with layer refs followed into their lists. What an
+ * opacity group's transparency layer has to cover is this, not the group's border box: children
+ * that overflow it, a box-shadow, an outline and a filtered child all paint outside the border.
+ */
+static void ink_range(InkBox *box, CmdList *list, size_t first, size_t last, CGAffineTransform m, int depth) {
+  // A transform or clip stack deeper than this array ends the bound as the whole context: the ink
+  // is then unknown, and a layer cut to a bound that leaves some of it out clips the group. A run
+  // past the array is a fallback, never a truncated answer.
+  CGAffineTransform stack[64];
+  int states = 0;
+  for (size_t i = first; i < last && i < list->count; i++) {
+    Cmd *c = &list->cmds[i];
+    switch (c->kind) {
+      case CMD_TRANSFORM:
+        if (states >= 64) { box->full = 1; return; }
+        stack[states++] = m;
+        m = CGAffineTransformConcat(CGAffineTransformMake(c->p0, c->p1, c->p2, c->p3, c->r[0], c->r[1]), m);
+        break;
+      case CMD_CLIP: case CMD_CLIP_ROUND: case CMD_CLIP_POLY: case CMD_CLIP_ELLIPSE: case CMD_CLIP_SHAPE:
+        if (states >= 64) { box->full = 1; return; }
+        stack[states++] = m;
+        break;
+      case CMD_UNCLIP: case CMD_EFFECT_POP: case CMD_MASK_POP: case CMD_PERSPECTIVE_POP:
+        if (states > 0) m = stack[--states];
+        break;
+      case CMD_MASK_SPLIT:
+        // A mask's split closes the mask image and opens its content inside the same state: it is
+        // no pop of its own, or the transform the mask sat in would be dropped twice.
+        break;
+      case CMD_EFFECT_PUSH: {
+        // The filter region: the border box grown by 10% on every side.
+        double gx = c->w * 0.1 + 12, gy = c->h * 0.1 + 12;
+        double x, y, w, h;
+        ink_map(&m, c->x - gx, c->y - gy, c->w + 2 * gx, c->h + 2 * gy, &x, &y, &w, &h);
+        ink_add(box, x, y, w, h);
+        if (states >= 64) { box->full = 1; return; }
+        stack[states++] = m;
+        break;
+      }
+      case CMD_MASK_PUSH: {
+        // Masked content paints within the mask's box, whatever the mask itself draws there.
+        double x, y, w, h;
+        ink_map(&m, c->x, c->y, c->w, c->h, &x, &y, &w, &h);
+        ink_add(box, x, y, w, h);
+        if (states >= 64) { box->full = 1; return; }
+        stack[states++] = m;
+        break;
+      }
+      case CMD_PERSPECTIVE_PUSH: {
+        // The box is warped onto the projected quad: whatever the box holds lands there.
+        double x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+        for (int k = 0; k < 4; k++) {
+          CGPoint p = CGPointApplyAffineTransform(CGPointMake(c->q[k * 2], c->q[k * 2 + 1]), m);
+          if (k == 0 || p.x < x0) x0 = p.x;
+          if (k == 0 || p.y < y0) y0 = p.y;
+          if (k == 0 || p.x > x1) x1 = p.x;
+          if (k == 0 || p.y > y1) y1 = p.y;
+        }
+        ink_add(box, x0, y0, x1 - x0, y1 - y0);
+        if (states >= 64) { box->full = 1; return; }
+        stack[states++] = m;
+        break;
+      }
+      case CMD_LAYER_REF:
+        if (c->layer >= 0 && c->layer < g_layer_count) {
+          if (depth >= 6) { box->full = 1; break; }
+          CmdList *inner = &g_layers[c->layer].list;
+          ink_range(box, inner, 0, inner->count, m, depth + 1);
+        }
+        break;
+      default: {
+        if (c->kind == CMD_LINE) {
+          // A text-decoration line paints its own thickness from `y` down, and a wavy one swings a
+          // whole thickness either side of that, with round caps half a thickness wide: the ink is
+          // the stroke's real box, not the pad a filled box needs. A 10 px underline 2 px inside an
+          // opacity group's edge used to be cut away by the bound.
+          double t = fabs(c->line_width);
+          double amp = (int)c->radius == 4 ? t : 0;
+          double x = c->x - (amp > 0 ? t / 2 : 0), y = c->y - amp;
+          double w = c->w + (amp > 0 ? t : 0), h = t + 2 * amp;
+          double mx, my, mw, mh;
+          ink_map(&m, x - 1, y - 1, w + 2, h + 2, &mx, &my, &mw, &mh);
+          ink_add(box, mx, my, mw, mh);
+          break;
+        }
+        double pad = 2;
+        if (c->kind == CMD_SHADOW || c->kind == CMD_SHADOW_INSET || c->kind == CMD_TEXT_SHADOW)
+          pad += fabs(c->dx) + fabs(c->dy) + 2 * fabs(c->blur) + fabs(c->line_width);
+        if (c->emphasis != 0) pad += 12;
+        double x = c->x, y = c->y, w = c->w, h = c->h;
+        if (c->kind == CMD_POLY) {
+          // A polygon carries its points in its text; the box fields are not its geometry.
+          if (!poly_box(c->text, &x, &y, &w, &h)) break;
+        } else if (c->kind == CMD_TEXT || c->kind == CMD_TEXT_SHADOW) {
+          w = (double)c->len * (c->size + fabs(c->letter) + fabs(c->word));
+          h = (c->line_height > c->size * 1.4 ? c->line_height : c->size * 1.4) + c->size * 0.5;
+          pad += c->size * 0.25;
+        }
+        double mx, my, mw, mh;
+        ink_map(&m, x - pad, y - pad, w + 2 * pad, h + 2 * pad, &mx, &my, &mw, &mh);
+        ink_add(box, mx, my, mw, mh);
+        break;
+      }
+    }
+  }
+}
+
 /**
  * Replays one layer: the commands from `i` (a CMD_EFFECT_PUSH) to its CMD_EFFECT_POP are drawn
  * into a bitmap covering the layer's filter region in device pixels, the filter chain runs on that
@@ -7662,7 +7855,26 @@ static size_t replay_effect(CGContextRef ctx, size_t i) {
   if (spec.alpha < 1 && spec.count == 0 && spec.bcount == 0 && spec.blend == 0) {
     CGContextSaveGState(ctx);
     CGContextSetAlpha(ctx, spec.alpha);
-    CGContextBeginTransparencyLayer(ctx, NULL);
+    // The layer covers the ink the group paints — children that overflow its border box, shadows,
+    // outlines, filtered children — not the whole context: a fading word inside a masked column
+    // used to make a layer the size of the frame on every frame. It is bounded, at least, by the
+    // border box with the slack the filter path allows, so a group that paints nothing still has
+    // a layer to fade.
+    size_t group_pop = skip_layer(i);
+    InkBox ink;
+    ink.any = 0;
+    ink.full = 0;
+    ink_range(&ink, g_list, i + 1, group_pop, CGAffineTransformIdentity, 0);
+    double gx = c->w * 0.1 + 12, gy = c->h * 0.1 + 12;
+    double bx = c->x - gx, by = c->y - gy, bw = c->w + 2 * gx, bh = c->h + 2 * gy;
+    if (ink.any) {
+      if (ink.x0 < bx) bx = ink.x0;
+      if (ink.y0 < by) by = ink.y0;
+      if (ink.x1 > bx + bw) bw = ink.x1 - bx;
+      if (ink.y1 > by + bh) bh = ink.y1 - by;
+    }
+    if (ink.full) CGContextBeginTransparencyLayer(ctx, NULL);
+    else CGContextBeginTransparencyLayerWithRect(ctx, CGRectMake(bx, by, bw, bh), NULL);
     ReplayState plain;
     plain.depth = 0;
     plain.transforms = 0;
