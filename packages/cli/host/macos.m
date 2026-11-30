@@ -11931,19 +11931,21 @@ static void color_matrix_mul(double *out, const double *b, const double *a) {
 #define BACKDROP_COLOR_MAX 8
 /** The colour change a backdrop chain makes, one matrix per filter in the order the chain names,
  *  so the draw can clamp between them as CSS does. Answers 0 when it holds a shadow or anything
- *  else the GPU pass can't run, or a filter it blurs after. */
+ *  else the GPU pass can't run, or a colour filter the chain blurs after. */
 static int chunk_backdrop_colors(const EffectSpec *spec, int bcount, double colors[][20],
                                  int *count) {
-  int n = 0, blurred = 0;
+  int n = 0, coloured = 0;
   for (int i = 0; i < bcount; i++) {
     if (spec->bops[i].kind == FK_BLUR) {
-      blurred = 1;
+      // The draw blurs the sampled backdrop once and then runs the colour filters in order, so a
+      // colour filter the chain names before the blur would have to be in the blurred picture;
+      // the pass that blurs the sample can't run it. A colour filter the chain names after the
+      // blur is what the draw is built for.
+      if (coloured) return 0;
       continue;
     }
-    // The draw blurs the frame once and then runs the colour filters in order. A filter the chain
-    // blurs after would need that blur in between, which this path cannot express.
-    if (blurred) return 0;
     if (n >= BACKDROP_COLOR_MAX) return 0;
+    coloured = 1;
     if (!filter_matrix(&spec->bops[i], colors[n])) return 0;
     n++;
   }

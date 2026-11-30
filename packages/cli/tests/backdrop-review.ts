@@ -1,8 +1,9 @@
 // The #935 review findings as pages.
 //
-// Page A keeps the chunk path and checks three rendering threads: a backdrop chain's additive
+// Page A keeps the chunk path and checks four rendering threads: a backdrop chain's additive
 // offsets (invert(1)) reach the shader in the right units, an ancestor's overflow clip cuts the
-// filtered result, and a radius larger than half the box's height cuts only the corners.
+// filtered result, a radius larger than half the box's height cuts only the corners, and a blur
+// the chain names before a colour filter stays on the chunk path (the Strata tooltip's shape).
 // Page B must fall back to the flat replay: a backdrop filter inside an opacity layer would run on
 // a raster worker otherwise (the HIGH finding's trigger), and a rotated glass is not an axis-aligned
 // box for the GPU pass.
@@ -37,10 +38,12 @@ html, body { margin: 0; width: 320px; height: 220px; overflow: hidden; backgroun
   border-radius: 40px; background: rgba(0, 0, 0, 0.10); backdrop-filter: blur(4px); }
 #chain { position: absolute; left: 190px; top: 100px; width: 120px; height: 40px;
   backdrop-filter: brightness(2) brightness(0.5); }
+#blursat { position: absolute; left: 190px; top: 150px; width: 120px; height: 60px;
+  backdrop-filter: blur(4px) saturate(1.6); }
 </style></head><body>
 <div id="under"></div><div id="inv"></div>
 <div id="clipbox"><div id="glassclip"></div></div>
-<div id="rad"></div><div id="chain"></div>
+<div id="rad"></div><div id="chain"></div><div id="blursat"></div>
 </body></html>`;
 
 const pageB = `<!doctype html>
@@ -136,6 +139,11 @@ if (!existsSync(aComp.png) || !existsSync(aFlat.png)) {
   // the backdrop's own channel saturates, not the unclamped double.
   const chain = worst(A, F, Math.round(194 * s), Math.round(104 * s), Math.round(306 * s), Math.round(136 * s));
   ok("a colour filter chain clamps between its filters", chain <= 8, `worst ${chain}`);
+  // A blur the chain names before a colour filter: the draw blurs the sampled backdrop and then
+  // runs the filter, which is the order CSS asks for, so this box composites with the page's
+  // chunks instead of sending the whole frame back to the flat replay.
+  const blursat = worst(A, F, Math.round(204 * s), Math.round(164 * s), Math.round(296 * s), Math.round(196 * s));
+  ok("a blur followed by a colour filter keeps the chunk path", blursat <= 8, `worst ${blursat}`);
 }
 
 // Page B: the frame must keep the flat replay, and the picture is the replay's.
