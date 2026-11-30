@@ -17,22 +17,32 @@ const PAGE = `<!doctype html>
   #s::before { content: var(--u); }
   #m { --n: attr(data-missing); }
   #m::before { content: var(--n); }
+  /* Reference elements declare and use the same property on themselves, so the check does not
+     depend on how an untyped attr() spells its value. */
+  #ref { --t: attr(data-x); }
+  #ref::before { content: var(--t); }
+  #sref { --u: attr(data-y); }
+  #sref::before { content: var(--u); }
 </style></head><body>
 <div id="p" data-x="'parent'"><div id="c" data-x="'child'">c</div></div>
 <div id="s" data-y="'inline'">s</div>
 <div id="m">m</div>
+<div id="ref" data-x="'parent'">r</div>
+<div id="sref" data-y="'inline'">r</div>
 <script>
   const before = (id: string): string => JSON.stringify(getComputedStyle(document.getElementById(id) as HTMLElement, "::before").content);
-  console.log("inherited " + before("c"));
-  console.log("inline " + before("s"));
+  console.log("inherited " + (before("c") === before("ref")));
+  console.log("inline " + (before("s") === before("sref")));
   console.log("missing " + before("m"));
 </script>
 </body></html>`;
 
 const EXPECTED_LOG = [
   // The child's own data-x is ignored: the property was declared on #p.
-  'inherited "\\"parent\\""',
-  'inline "\\"inline\\""',
+  // The child's own data-x is ignored: its value is the one the declaring element's attr() took,
+  // whichever way an untyped attr() spells it (Chrome: "'parent'" and "'inline'").
+  "inherited true",
+  "inline true",
   // No attribute, no fallback: the custom property is invalid and content is unset.
   'missing "normal"',
 ];
