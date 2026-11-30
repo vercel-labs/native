@@ -30,7 +30,7 @@ const deep65 = (n: number): string =>
 
 const dir = mkdtempSync(join(tmpdir(), "native-compositor-ink-"));
 writeFileSync(join(dir, "index.html"), `<!doctype html>
-<html><head><meta charset="utf-8"><meta name="native-window" content="width=360, height=400">
+<html><head><meta charset="utf-8"><meta name="native-window" content="width=360, height=480">
 <style>
 body { margin: 0; background: #060607; color: #f4f2ee; font: 16px/1.3 sans-serif; }
 #poly { position: absolute; left: 20px; top: 150px; width: 60px; height: 20px; opacity: .6; }
@@ -49,6 +49,10 @@ body { margin: 0; background: #060607; color: #f4f2ee; font: 16px/1.3 sans-serif
 #mgroup .sib { position: absolute; left: 10px; top: 30px; width: 30px; height: 16px; background: #2a7cff; }
 #deep { position: absolute; left: 120px; top: 90px; width: 40px; height: 20px; opacity: .6; }
 #deep65 { position: absolute; left: 20px; top: 260px; width: 40px; height: 20px; opacity: .6; }
+#edge { position: absolute; left: 220px; top: 300px; width: 80px; height: 20px; opacity: .6; }
+#edge .under { position: absolute; left: 4px; top: 60px; width: 70px; font: 12px/1 sans-serif;
+  color: #2a3bff; text-decoration: underline; text-decoration-thickness: 10px;
+  text-underline-offset: 20px; }
 .deep2 { position: absolute; left: 0; top: 0; width: 40px; height: 20px;
   transform: rotate(0.01deg); clip-path: inset(-400px); }
 .leaf2 { position: absolute; left: 0; top: 30px; width: 40px; height: 16px; background: #ffd166; }
@@ -60,6 +64,7 @@ body { margin: 0; background: #060607; color: #f4f2ee; font: 16px/1.3 sans-serif
 <div id="mgroup"><div class="shift"><div class="masked"></div></div><div class="sib"></div></div>
 <div id="deep">${deep(7)}</div>
 <div id="deep65">${deep65(65)}</div>
+<div id="edge"><span class="under">uuuuuuuuuu</span></div>
 </body></html>`);
 
 const exe = join(dir, "app");
@@ -140,6 +145,22 @@ ok("a leaf under seven nested layers is in the bounds", leaf[1] > 100 && leaf[1]
 const leaf65 = liveAt(40, 298);
 ok("a leaf under 65 nested transforms and clips is in the bounds",
   leaf65[0] > 100 && leaf65[1] > 80 && leaf65[2] < leaf65[1] - 40, `${leaf65}`);
+// A 10 px underline whose offset puts it 60 px below its group's border box: its ink is the
+// stroke's own box, not the pad a filled box gets, so the whole line is in the bounds.
+function bluePixels(x0: number, y0: number, x1: number, y1: number): number {
+  let n = 0;
+  for (let y = Math.round(y0 * scale); y <= Math.round(y1 * scale); y++) {
+    for (let x = Math.round(x0 * scale); x <= Math.round(x1 * scale); x++) {
+      const at = (y * b.w + x) * 4;
+      if (b.rgba[at + 2] > 100 && b.rgba[at + 2] > b.rgba[at] + 40 && b.rgba[at + 2] > b.rgba[at + 1] + 40) n++;
+    }
+  }
+  return n;
+}
+// The whole 10 px underline sits 60 px below the group's border box; the box alone would end 46 px
+// above it. A line is ~68 x 10 CSS px, so at 2x an unclipped one is well over a thousand pixels.
+const under = bluePixels(226, 382, 294, 400);
+ok("a 10 px underline below the group's box is in the bounds", under > 1000, `${under} px`);
 
 if (process.platform === "darwin") {
   const stats = stderr.split("\n").filter((l) => l.startsWith("native: composite chunks="));

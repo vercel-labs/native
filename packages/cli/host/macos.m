@@ -7750,6 +7750,20 @@ static void ink_range(InkBox *box, CmdList *list, size_t first, size_t last, CGA
         }
         break;
       default: {
+        if (c->kind == CMD_LINE) {
+          // A text-decoration line paints its own thickness from `y` down, and a wavy one swings a
+          // whole thickness either side of that, with round caps half a thickness wide: the ink is
+          // the stroke's real box, not the pad a filled box needs. A 10 px underline 2 px inside an
+          // opacity group's edge used to be cut away by the bound.
+          double t = fabs(c->line_width);
+          double amp = (int)c->radius == 4 ? t : 0;
+          double x = c->x - (amp > 0 ? t / 2 : 0), y = c->y - amp;
+          double w = c->w + (amp > 0 ? t : 0), h = t + 2 * amp;
+          double mx, my, mw, mh;
+          ink_map(&m, x - 1, y - 1, w + 2, h + 2, &mx, &my, &mw, &mh);
+          ink_add(box, mx, my, mw, mh);
+          break;
+        }
         double pad = 2;
         if (c->kind == CMD_SHADOW || c->kind == CMD_SHADOW_INSET || c->kind == CMD_TEXT_SHADOW)
           pad += fabs(c->dx) + fabs(c->dy) + 2 * fabs(c->blur) + fabs(c->line_width);
