@@ -2981,8 +2981,11 @@ export class Node extends EventTarget {
     return s === "" ? this.ownText : s;
   }
   set textContent(value: any) {
+    // DOMString: whatever is assigned becomes text, a number included, and null is the empty
+    // string.
+    const text = value === null || value === undefined ? "" : String(value);
     if (this.nodeType === 3 || this.nodeType === 8) {
-      this.setText(value);
+      this.setText(text);
       return;
     }
     // As in a browser, ::before and ::after survive: they're generated from style, not content.
@@ -3001,8 +3004,8 @@ export class Node extends EventTarget {
     this.kids = pseudo;
     this.ownText = "";
     let fresh: Text | null = null;
-    if (value !== "") {
-      const t = new Text(value);
+    if (text !== "") {
+      const t = new Text(text);
       t.parentNode = this;
       // The text follows the marker and ::before, and comes before ::after.
       let at = 0;
@@ -4610,6 +4613,32 @@ function makeFocusGroupList(el: Element): FocusGroupTokenList {
   return list;
 }
 
+/** Whether a box is rendered: nothing above it, or on it, says display: none or hides its
+ *  contents with content-visibility. A picker can't open for a field the page doesn't draw. */
+function isBeingRendered(el: Element): boolean {
+  // A call from a page's script can come before the frame that would compute its styles, and a
+  // style it just wrote is only laid out then: read the page as a browser has when the call runs.
+  if (el.isConnected) flushLayoutHook();
+  let n: Node | null = el;
+  while (n !== null) {
+    if (n instanceof Element) {
+      if (n.sv[P.P_DISPLAY] === P.D_NONE) return false;
+      if (n !== el && n.sv[P.P_CONTENT_VISIBILITY] === P.CV_HIDDEN) return false;
+    }
+    n = n.parentNode;
+  }
+  return true;
+}
+
+/** Whether `el` is an option a list box draws, which takes focus itself in a browser: a click or
+ *  a script puts the active element on the option. A menu's options are only drawn in its picker. */
+function optionInListBox(el: Element): boolean {
+  if (!(el instanceof HTMLOptionElement)) return false;
+  let p: Node | null = el.parentNode;
+  while (p !== null && !(p instanceof HTMLSelectElement)) p = p.parentNode;
+  return p !== null && p.isListBox && !el.disabled;
+}
+
 export class Element extends Node {
   get [Symbol.toStringTag](): string { return "Element"; }
   namespaceURI: string | null = "http://www.w3.org/1999/xhtml";
@@ -6211,7 +6240,7 @@ export class Element extends Node {
    */
   focus(options?: { preventScroll?: boolean; focusVisible?: boolean }): void {
     // An element outside the document takes no focus; a browser leaves the active element alone.
-    if (this.isFocusable && this.isConnected) setFocus(this, options?.focusVisible);
+    if ((this.isFocusable || optionInListBox(this)) && this.isConnected) setFocus(this, options?.focusVisible);
   }
   blur(): void {
     if (focusState.el === this) setFocus(null);
@@ -9505,6 +9534,24 @@ export class HTMLSelectElement extends HTMLElement {
   get length(): number {
     return this.options.length;
   }
+  /** Opens the field's picker, as a click on the closed field does, with the checks a browser
+   *  makes: a disabled field, one the page doesn't render, and a call with no user gesture each
+   *  throw their own error. A list box draws its own options in the page and has no picker. */
+  showPicker(): void {
+    if (this.disabled) {
+      throw new Error("InvalidStateError: Failed to execute 'showPicker' on 'HTMLSelectElement': The select is disabled.");
+    }
+    if (!isBeingRendered(this)) {
+      throw new Error("NotSupportedError: Failed to execute 'showPicker' on 'HTMLSelectElement': The select is not being rendered.");
+    }
+    if (!hasTransientActivation()) {
+      throw new Error("NotAllowedError: Failed to execute 'showPicker' on 'HTMLSelectElement': A user gesture is required.");
+    }
+    // A gesture opens one picker: the next call has to wait for another.
+    consumeUserActivation();
+    if (this.isListBox) return;
+    openSelectMenu(this);
+  }
   /** Whether the field is a list box — `multiple`, or a `size` over one row — rather than a menu. */
   get isListBox(): boolean {
     return this.multiple || this.size > 1;
@@ -12220,10 +12267,19 @@ let activationAt = -1;
 /** How long a gesture keeps counting, the way a browser's transient activation does. */
 const ACTIVATION_WINDOW_MS = 5000;
 
+/** Whether a gesture has ever taken place, as navigator.userActivation.hasBeenActive reports. */
+let activationEver = false;
+
 /** Records a user gesture at the input path: a press or a key the host delivered, never an event
  *  a script dispatched (document.createEvent, element.click() and dispatchEvent are not gestures). */
 export function noteUserActivation(): void {
   activationAt = performance.now();
+  activationEver = true;
+}
+
+/** Whether the page has had a user gesture at all, for navigator.userActivation.hasBeenActive. */
+export function hasEverActivated(): boolean {
+  return activationEver;
 }
 
 /** Spends the current gesture: a transient activation opens at most one window, as a browser's
