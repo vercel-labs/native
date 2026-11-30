@@ -21,6 +21,7 @@ import { homedir, availableParallelism, freemem } from "node:os";
 import { deflateSync } from "node:zlib";
 import { createHash } from "node:crypto";
 import { Diagnostics, type Diagnostic } from "./diagnostics.ts";
+import { WPT_REVISION } from "./wpt-pin.ts";
 import { applyHostLink, buildTarget, hostCommonCompileCommand, hostCompileCommand, hostCompositorCompileCommand, hostSource, hostSources, hostSourceDigest, isCompositorBackend, prepareMetalShaders, MACOS } from "./native-host.ts";
 import { compileApp, type CompiledApp } from "./compile.ts";
 import { TABLE_FIELDS as FIELDS } from "./fields.ts";
@@ -213,7 +214,7 @@ function compilePage(path: string, withScripts: boolean, testharness: boolean = 
   const diags = new Diagnostics();
   let result: Page | { reasons: string[] } | { error: string };
   try {
-    const app = compileApp(join(WPT, path), diags, { root: WPT, ignoreScripts: !withScripts, testharness });
+    const app = compileApp(join(WPT, path), diags, { root: WPT, ignoreScripts: !withScripts, testharness, runner: withScripts });
     const warnings = diags.list.filter((d) => d.severity !== "note");
     const errors = diags.list.filter((d) => d.severity === "error");
     // A script the sparse checkout doesn't hold is a gap in the checkout, not in the page: the
@@ -707,6 +708,8 @@ function writePageModules(dir: string, job: Job): string[] {
     loader += `import { wheel } from ${JSON.stringify(importPath(dir, join(RUNTIME, "app/scroll.ts")))}; `;
     // Input hit-tests where the page is now: lay it out first, as a browser has before input.
     loader += `import { frame } from ${JSON.stringify(importPath(dir, join(RUNTIME, "app/mount.ts")))}; `;
+    // test_driver.bless stands for a user's gesture: the activation it grants is the runtime's.
+    loader += `import { noteUserActivation } from ${JSON.stringify(importPath(dir, join(RUNTIME, "dom.ts")))}; `;
     if (handlers.length > 0) {
       loader += `import { attachHandler } from ${JSON.stringify(importPath(dir, join(RUNTIME, "app.ts")))}; `;
       for (const h of handlers) {
@@ -1099,20 +1102,83 @@ function compareImages(a: string, b: string, fuzzy: Test["fuzzy"], mismatch: boo
 // ---------------------------------------------------------------------------
 // Commands
 
+/**
+ * The WPT revision the gate's coverage numbers are made at. Inside the repository the answer is
+ * scripts/gate/bars.json, so the two can only move together; a shipped package doesn't carry that
+ * file, and uses the revision constant it was built with (a test keeps it equal to bars.json).
+ */
+function pinnedRevision(): string {
+  const bars = join(ROOT, "..", "..", "scripts", "gate", "bars.json");
+  let rev = WPT_REVISION;
+  if (existsSync(bars)) {
+    try {
+      const parsed = JSON.parse(readFileSync(bars, "utf8")) as { coverage?: { wptRevision?: string } };
+      rev = String(parsed.coverage?.wptRevision ?? "");
+    } catch (e) {
+      console.error(`native wpt: could not read ${bars}: ${String(e)}`);
+      process.exit(1);
+    }
+  }
+  if (!/^[0-9a-f]{40}$/.test(rev)) {
+    console.error(`native wpt: no full WPT revision to fetch (expected coverage.wptRevision in ${existsSync(bars) ? bars : "the package's wpt-pin constant"})`);
+    process.exit(1);
+  }
+  return rev;
+}
+
 function fetch(): void {
+  const rev = pinnedRevision();
   if (!existsSync(WPT)) {
     mkdirSync(dirname(WPT), { recursive: true });
-    const c = spawnSync("git", ["clone", "--filter=blob:none", "--depth", "1", "--sparse", "https://github.com/web-platform-tests/wpt.git", WPT], { stdio: "inherit" });
-    if (c.status !== 0) process.exit(1);
+    // An empty repository with one shallow, blobless fetch of the pinned commit: one commit and
+    // no file contents until the sparse checkout asks for them, so a first fetch downloads neither
+    // the repository's history nor the files of the directories it doesn't take.
+    const init = spawnSync("git", ["init", "-q", WPT], { stdio: "inherit" });
+    if (init.status !== 0) process.exit(1);
+    const remote = spawnSync("git", ["-C", WPT, "remote", "add", "origin", "https://github.com/web-platform-tests/wpt.git"], { stdio: "inherit" });
+    if (remote.status !== 0) process.exit(1);
+    const first = spawnSync("git", ["-C", WPT, "fetch", "--depth", "1", "--filter=tree:0", "origin", rev], { stdio: "inherit" });
+    if (first.status !== 0) process.exit(1);
   }
-  // Add to the directories already checked out rather than replacing them: the checkout is shared
-  // by every native checkout on the machine, and an older one must not drop directories a newer
-  // one added.
+  // The checkout is the pinned revision, whatever it held before: fetch that one commit by hash
+  // when it isn't here already. A server that refuses a request for a commit it didn't advertise
+  // ("Server does not allow request for unadvertised object") is answered by fetching the whole
+  // history instead — slower, but it gets the commit.
+  const has = spawnSync("git", ["-C", WPT, "cat-file", "-e", `${rev}^{commit}`]);
+  if (has.status !== 0) {
+    const f = spawnSync("git", ["-C", WPT, "fetch", "--depth", "1", "--filter=blob:none", "origin", rev], { stdio: "inherit" });
+    if (f.status !== 0) {
+      console.warn("native wpt: the server refused a fetch of that commit; fetching the full history instead");
+      const deep = spawnSync("git", ["-C", WPT, "fetch", "--unshallow", "origin"], { stdio: "inherit" });
+      if (deep.status !== 0) spawnSync("git", ["-C", WPT, "fetch", "origin"], { stdio: "inherit" });
+      const again = spawnSync("git", ["-C", WPT, "cat-file", "-e", `${rev}^{commit}`]);
+      if (again.status !== 0) {
+        console.error(`native wpt: ${rev} is not in ${WPT} and the server did not offer it`);
+        process.exit(1);
+      }
+    }
+  }
+  // The sparse directories are set before anything is checked out, in cone mode: the checkout
+  // materialises only them, and with the fetch above keeping blobs out, a first fetch neither
+  // downloads nor writes the rest of the tree. The directories already checked out are added to
+  // rather than replaced: the checkout is shared by every native checkout on the machine, and an
+  // older one must not drop directories a newer one added.
   const current = spawnSync("git", ["-C", WPT, "sparse-checkout", "list"], { encoding: "utf8" });
-  const dirs = new Set(SPARSE.map((d) => `/${d}/`));
-  for (const line of (current.stdout ?? "").split("\n")) if (line.trim()) dirs.add(line.trim());
-  const s = spawnSync("git", ["-C", WPT, "sparse-checkout", "set", "--no-cone", ...[...dirs].sort()], { stdio: "inherit" });
-  process.exit(s.status ?? 1);
+  const dirs = new Set(SPARSE);
+  for (const line of (current.stdout ?? "").split("\n")) {
+    const dir = line.trim().replace(/^\/+|\/+$/g, "");
+    if (dir !== "") dirs.add(dir);
+  }
+  const set = spawnSync("git", ["-C", WPT, "sparse-checkout", "set", "--cone", ...[...dirs].sort()], { stdio: "inherit" });
+  if (set.status !== 0) process.exit(1);
+  const co = spawnSync("git", ["-C", WPT, "-c", "advice.detachedHead=false", "checkout", rev], { stdio: "inherit" });
+  if (co.status !== 0) process.exit(1);
+  const head = spawnSync("git", ["-C", WPT, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
+  if (head !== rev) {
+    console.error(`native wpt: ${WPT} is at ${head}, not the pinned ${rev}`);
+    process.exit(1);
+  }
+  process.exit(0);
 }
 
 async function run(args: string[]): Promise<void> {

@@ -187,7 +187,10 @@ function tickOnce(): void {
     // starts a fraction of a millisecond past it is still worth running.
     nextFrameAt = untilTarget > 0 ? frameStart + untilTarget : nextFrameAt + period;
     const now = performance.now();
-    while (nextFrameAt + 0.5 < now) nextFrameAt += period;
+    // A frame that overran its refresh starts the next one now: waiting for the following boundary
+    // would spend a whole period doing nothing and then run the next frame equally late, so the
+    // app settles a period behind instead of catching up.
+    if (nextFrameAt + 0.5 < now) nextFrameAt = now;
   } else {
     nextFrameAt += period;
     if (nextFrameAt < time) nextFrameAt = time;

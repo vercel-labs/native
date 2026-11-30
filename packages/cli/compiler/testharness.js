@@ -348,6 +348,20 @@ var test_driver = {
     pointerUp(c.x, c.y, 1, 0);
     return Promise.resolve();
   },
+  bless: function (intent, action, context) {
+    // A page's user gesture is the platform's to grant and there is nothing to ask here: the
+    // action a test needs activation for runs at once, as it would after a user's click, and the
+    // gesture counts as a transient activation for what asks.
+    void intent;
+    void context;
+    noteUserActivation();
+    if (typeof action !== "function") return Promise.resolve(null);
+    try {
+      return Promise.resolve(action());
+    } catch (e) {
+      return Promise.reject(e);
+    }
+  },
   hover: function (element) {
     if (element !== null && element !== undefined) {
       frame();

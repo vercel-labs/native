@@ -2981,8 +2981,11 @@ export class Node extends EventTarget {
     return s === "" ? this.ownText : s;
   }
   set textContent(value: any) {
+    // DOMString: whatever is assigned becomes text, a number included, and null is the empty
+    // string.
+    const text = value === null || value === undefined ? "" : String(value);
     if (this.nodeType === 3 || this.nodeType === 8) {
-      this.setText(value);
+      this.setText(text);
       return;
     }
     // As in a browser, ::before and ::after survive: they're generated from style, not content.
@@ -3001,8 +3004,8 @@ export class Node extends EventTarget {
     this.kids = pseudo;
     this.ownText = "";
     let fresh: Text | null = null;
-    if (value !== "") {
-      const t = new Text(value);
+    if (text !== "") {
+      const t = new Text(text);
       t.parentNode = this;
       // The text follows the marker and ::before, and comes before ::after.
       let at = 0;
@@ -4066,6 +4069,10 @@ function refreshLiveCollections(): void {
 /** Forgets the collections of the page that just ended (the WPT runner reuses the process). */
 export function clearLiveCollections(): void {
   liveHead = null;
+  // A page's user activation is the page's: the runner's next page starts with no gesture behind
+  // it, as navigator.userActivation.hasBeenActive then reports.
+  activationEver = false;
+  activationAt = -1;
   // The labels lists a page handed out belong to that page: a runner's next page starts with
   // none, so a previous page's controls are not retained and refreshed on every mutation.
   labelLists.clear();
@@ -4608,6 +4615,43 @@ function makeFocusGroupList(el: Element): FocusGroupTokenList {
   list.el = el;
   list.owner = el;
   return list;
+}
+
+/** Whether a box is rendered: nothing above it, or on it, says display: none or hides its
+ *  contents with content-visibility. A picker can't open for a field the page doesn't draw. */
+function isBeingRendered(el: Element): boolean {
+  // A detached box is not rendered at all, and a shadow tree's box is rendered as its host is.
+  if (!el.isConnected) return false;
+  // A call from a page's script can come before the frame that would compute its styles, and a
+  // style it just wrote is only laid out then: read the page as a browser has when the call runs.
+  flushLayoutHook();
+  let n: Node | null = el;
+  while (n !== null) {
+    if (n instanceof Element) {
+      if (n.sv[P.P_DISPLAY] === P.D_NONE) return false;
+      if (n !== el && n.sv[P.P_CONTENT_VISIBILITY] === P.CV_HIDDEN) return false;
+    }
+    // A shadow tree's root has no parent: what contains it is its host, whose own rendering
+    // decides.
+    if (n instanceof ShadowRoot) { n = n.host; continue; }
+    n = n.parentNode;
+  }
+  return true;
+}
+
+/** Whether `el` is an option a list box draws, which takes focus itself in a browser: a click or
+ *  a script puts the active element on the option. A menu's options are only drawn in its picker. */
+function optionInListBox(el: Element): boolean {
+  if (!(el instanceof HTMLOptionElement)) return false;
+  // Nothing in an inert subtree takes focus, and a disabled field, disabled group or disabled
+  // option takes no focus either.
+  if (el.inertRoot() !== null) return false;
+  let p: Node | null = el.parentNode;
+  while (p !== null && !(p instanceof HTMLSelectElement)) {
+    if (p instanceof HTMLOptGroupElement && p.disabled) return false;
+    p = p.parentNode;
+  }
+  return p !== null && p.isListBox && !p.disabled && !el.disabled;
 }
 
 export class Element extends Node {
@@ -6211,7 +6255,7 @@ export class Element extends Node {
    */
   focus(options?: { preventScroll?: boolean; focusVisible?: boolean }): void {
     // An element outside the document takes no focus; a browser leaves the active element alone.
-    if (this.isFocusable && this.isConnected) setFocus(this, options?.focusVisible);
+    if ((this.isFocusable || optionInListBox(this)) && this.isConnected) setFocus(this, options?.focusVisible);
   }
   blur(): void {
     if (focusState.el === this) setFocus(null);
@@ -9505,6 +9549,26 @@ export class HTMLSelectElement extends HTMLElement {
   get length(): number {
     return this.options.length;
   }
+  /** Opens the field's picker, as a click on the closed field does, with the checks a browser
+   *  makes: a disabled field, one the page doesn't render, and a call with no user gesture each
+   *  throw their own error. A list box draws its own options in the page and has no picker. */
+  showPicker(): void {
+    if (controlDisabled(this)) {
+      throw new Error("InvalidStateError: Failed to execute 'showPicker' on 'HTMLSelectElement': The select is disabled.");
+    }
+    // A call with no gesture is refused first, whatever else is wrong with the field: Chrome
+    // answers NotAllowedError for a hidden field too when no activation is behind the call.
+    if (!hasTransientActivation()) {
+      throw new Error("NotAllowedError: Failed to execute 'showPicker' on 'HTMLSelectElement': A user gesture is required.");
+    }
+    if (!isBeingRendered(this)) {
+      throw new Error("NotSupportedError: Failed to execute 'showPicker' on 'HTMLSelectElement': The select is not being rendered.");
+    }
+    // A gesture opens one picker: the next call has to wait for another.
+    consumeUserActivation();
+    if (this.isListBox) return;
+    openSelectMenu(this);
+  }
   /** Whether the field is a list box — `multiple`, or a `size` over one row — rather than a menu. */
   get isListBox(): boolean {
     return this.multiple || this.size > 1;
@@ -12220,10 +12284,19 @@ let activationAt = -1;
 /** How long a gesture keeps counting, the way a browser's transient activation does. */
 const ACTIVATION_WINDOW_MS = 5000;
 
+/** Whether a gesture has ever taken place, as navigator.userActivation.hasBeenActive reports. */
+let activationEver = false;
+
 /** Records a user gesture at the input path: a press or a key the host delivered, never an event
  *  a script dispatched (document.createEvent, element.click() and dispatchEvent are not gestures). */
 export function noteUserActivation(): void {
   activationAt = performance.now();
+  activationEver = true;
+}
+
+/** Whether the page has had a user gesture at all, for navigator.userActivation.hasBeenActive. */
+export function hasEverActivated(): boolean {
+  return activationEver;
 }
 
 /** Spends the current gesture: a transient activation opens at most one window, as a browser's
@@ -16044,15 +16117,89 @@ export class Document extends Node {
 
   // The tags whose own class the runtime builds (and whose own APIs they carry) name it in the
   // return type, as lib.dom's overloads do; every other tag is a plain HTMLElement.
-  createElement(tag: "input"): HTMLInputElement;
+  createElement(tag: "a"): HTMLAnchorElement;
+  createElement(tag: "area"): HTMLAreaElement;
+  createElement(tag: "base"): HTMLBaseElement;
+  createElement(tag: "body"): HTMLBodyElement;
+  createElement(tag: "br"): HTMLBRElement;
+  createElement(tag: "button"): HTMLButtonElement;
   createElement(tag: "canvas"): HTMLCanvasElement;
+  createElement(tag: "caption"): HTMLTableCaptionElement;
+  createElement(tag: "col"): HTMLTableColElement;
+  createElement(tag: "colgroup"): HTMLTableColElement;
+  createElement(tag: "datalist"): HTMLDataListElement;
+  createElement(tag: "details"): HTMLDetailsElement;
+  createElement(tag: "dialog"): HTMLDialogElement;
+  createElement(tag: "div"): HTMLDivElement;
+  createElement(tag: "fieldset"): HTMLFieldSetElement;
+  createElement(tag: "form"): HTMLFormElement;
+  createElement(tag: "h1"): HTMLHeadingElement;
+  createElement(tag: "h2"): HTMLHeadingElement;
+  createElement(tag: "h3"): HTMLHeadingElement;
+  createElement(tag: "h4"): HTMLHeadingElement;
+  createElement(tag: "h5"): HTMLHeadingElement;
+  createElement(tag: "h6"): HTMLHeadingElement;
+  createElement(tag: "head"): HTMLHeadElement;
+  createElement(tag: "html"): HTMLHtmlElement;
+  createElement(tag: "iframe"): HTMLIFrameElement;
   createElement(tag: "img"): HTMLImageElement;
+  createElement(tag: "input"): HTMLInputElement;
+  createElement(tag: "label"): HTMLLabelElement;
+  createElement(tag: "legend"): HTMLLegendElement;
+  createElement(tag: "li"): HTMLLIElement;
+  createElement(tag: "menu"): HTMLMenuElement;
+  createElement(tag: "meta"): HTMLMetaElement;
+  createElement(tag: "meter"): HTMLMeterElement;
+  createElement(tag: "ol"): HTMLOListElement;
+  createElement(tag: "optgroup"): HTMLOptGroupElement;
+  createElement(tag: "option"): HTMLOptionElement;
+  createElement(tag: "output"): HTMLOutputElement;
+  createElement(tag: "p"): HTMLParagraphElement;
+  createElement(tag: "pre"): HTMLPreElement;
+  createElement(tag: "progress"): HTMLProgressElement;
+  createElement(tag: "script"): HTMLScriptElement;
+  createElement(tag: "select"): HTMLSelectElement;
+  createElement(tag: "slot"): HTMLSlotElement;
+  createElement(tag: "span"): HTMLSpanElement;
+  createElement(tag: "style"): HTMLStyleElement;
+  createElement(tag: "summary"): HTMLSummaryElement;
+  createElement(tag: "table"): HTMLTableElement;
+  createElement(tag: "tbody"): HTMLTableSectionElement;
+  createElement(tag: "thead"): HTMLTableSectionElement;
+  createElement(tag: "tfoot"): HTMLTableSectionElement;
+  createElement(tag: "td"): HTMLTableCellElement;
+  createElement(tag: "th"): HTMLTableCellElement;
   createElement(tag: "template"): HTMLTemplateElement;
+  createElement(tag: "textarea"): HTMLTextAreaElement;
+  createElement(tag: "time"): HTMLTimeElement;
+  createElement(tag: "title"): HTMLTitleElement;
+  createElement(tag: "tr"): HTMLTableRowElement;
+  createElement(tag: "ul"): HTMLUListElement;
+  createElement(tag: "audio"): HTMLAudioElement;
+  createElement(tag: "video"): HTMLVideoElement;
+  createElement(tag: "data"): HTMLDataElement;
+  createElement(tag: "dir"): HTMLDirectoryElement;
+  createElement(tag: "dl"): HTMLDListElement;
+  createElement(tag: "embed"): HTMLEmbedElement;
+  createElement(tag: "font"): HTMLFontElement;
+  createElement(tag: "frame"): HTMLFrameElement;
+  createElement(tag: "frameset"): HTMLFrameSetElement;
+  createElement(tag: "hr"): HTMLHRElement;
+  createElement(tag: "link"): HTMLLinkElement;
+  createElement(tag: "map"): HTMLMapElement;
+  createElement(tag: "del"): HTMLModElement;
+  createElement(tag: "ins"): HTMLModElement;
+  createElement(tag: "object"): HTMLObjectElement;
+  createElement(tag: "param"): HTMLParamElement;
+  createElement(tag: "q"): HTMLQuoteElement;
+  createElement(tag: "blockquote"): HTMLQuoteElement;
+  createElement(tag: "source"): HTMLSourceElement;
+  createElement(tag: "track"): HTMLTrackElement;
   createElement(tag: string): HTMLElement;
   // The implementation names the element type its callers get from the overloads above. Typed
   // rather than untyped so a value crossing to a Node island carries the element's own class
   // (exact-class selection), rather than an untyped dynamic value keyed as HTMLElement.
-  createElement(tag: string): HTMLElement {
+  createElement(tag: string): any {
     // An XML document keeps the name as given; an HTML document lowercases it.
     const name = this.xmlDocument ? tag : tag.toLowerCase();
     // A defined name makes an element of its class here, as a creation context does in a browser.

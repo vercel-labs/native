@@ -5839,7 +5839,22 @@ static size_t replay_range(Replay *r, size_t i) {
       if (!scroll) r->transforms++;
       cairo_matrix_t m;
       m.xx = c->p0; m.yx = c->p1; m.xy = c->p2; m.yy = c->p3; m.x0 = c->r[0]; m.y0 = c->r[1];
-      cairo_transform(cr, &m);
+      // A matrix paints nothing when Cairo cannot invert it: `scale(0)`, `scaleX(0)`, `scaleY(0)`
+      // or a non-finite one. Cairo refuses such a matrix by putting the context into an error
+      // state, and every later command in the frame is then dropped with it, so clip the subtree
+      // away instead. A tiny but invertible scale still paints: a descendant can scale it back up
+      // to full size, so it must not be treated as singular.
+      cairo_matrix_t inv = m;
+      int invertible = isfinite(m.xx) && isfinite(m.yx) && isfinite(m.xy) &&
+        isfinite(m.yy) && isfinite(m.x0) && isfinite(m.y0) &&
+        cairo_matrix_invert(&inv) == CAIRO_STATUS_SUCCESS;
+      if (invertible) {
+        cairo_transform(cr, &m);
+      } else {
+        cairo_new_path(cr);
+        cairo_rectangle(cr, 0, 0, 0, 0);
+        cairo_clip(cr);
+      }
     } else if (c->kind == CMD_UNCLIP) {
       if (r->depth > 0 && r->saved[--r->depth]) r->transforms--;
       cairo_restore(cr);
@@ -6892,6 +6907,14 @@ void host_canvas_fill(int32_t id, int32_t rule) {
   op.kind = OP_FILL;
   op.flag = rule;
   canvas_op(c, &op);
+}
+
+// Tiled fills are the macOS host's path for now: the SVG layer draws each pattern tile here.
+int32_t host_canvas_fill_tile(int32_t id, int32_t sourceId, double a, double b, double c, double d,
+                              double e, double f, double w, double h, int32_t rule) {
+  (void)id; (void)sourceId; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f;
+  (void)w; (void)h; (void)rule;
+  return 0;
 }
 
 void host_canvas_stroke(int32_t id) {

@@ -1,5 +1,7 @@
-// The compositor's one pipeline: every layer is a textured quad drawn with these two functions.
-// The build compiles this file into the metallib the app carries, so a launch never compiles it.
+// The compositor's pipelines: every layer is a textured quad drawn with quad_vertex and
+// quad_fragment, and a 2D canvas's fills can be drawn with sdf_vertex and sdf_fragment, which work
+// out each edge's coverage from the shape instead of sampling it. The build compiles this file into
+// the metallib the app carries, so a launch never compiles it.
 #include <metal_stdlib>
 using namespace metal;
 
@@ -116,4 +118,145 @@ fragment float4 backdrop_fragment(VOut in [[stage_in]], texture2d<float> tex [[t
   o.w = dot(cm.row3.xyz, s) + cm.row3.w * c.a + cm.off.w;
   o = clamp(o, 0.0f, 1.0f);
   return float4(o.rgb * o.a, o.a) * u.tint * u.params.x;
+}
+
+// A canvas fill an implicit shape describes: a rect or an oval. The host sends one per shape in one
+// vertex buffer, and each shape is a quad over its device-space bounds, padded by a pixel and a
+// half so the edge's coverage ramp has room. The fragment converts the interpolated local point to
+// a distance in device pixels and turns that into coverage, which is smooth at any fractional
+// position without multisampling.
+struct SdfShape {
+  float4 m;      // a, b, c, d: local x, local y -> device x = a*x + c*y + tx, y = b*x + d*y + ty
+  float4 origin; // tx, ty, kind (1 rect, 2 oval), unused
+  float4 box;    // x, y, w, h in local space
+  float4 radii;  // oval: rx, ry; rect: unused
+  float4 color;  // premultiplied
+};
+
+struct SdfOut { float4 pos [[position]]; float2 local; uint which [[flat]]; };
+
+static float2 sdf_device(const device SdfShape &s, float2 p) {
+  return float2(s.m.x * p.x + s.m.z * p.y + s.origin.x,
+                s.m.y * p.x + s.m.w * p.y + s.origin.y);
+}
+
+vertex SdfOut sdf_vertex(uint vid [[vertex_id]], const device SdfShape *shapes [[buffer(0)]],
+                         constant float2 &view [[buffer(1)]]) {
+  uint which = vid / 6u;
+  const device SdfShape &s = shapes[which];
+  // Two triangles for the shape's quad: (0,0) (1,0) (1,1), then (0,0) (1,1) (0,1).
+  uint k = vid % 6u;
+  float2 corner = float2((k == 1u || k == 2u || k == 4u) ? 1.0f : 0.0f,
+                         (k == 2u || k == 4u || k == 5u) ? 1.0f : 0.0f);
+  float2 q00 = sdf_device(s, s.box.xy);
+  float2 q10 = sdf_device(s, s.box.xy + float2(s.box.z, 0.0f));
+  float2 q11 = sdf_device(s, s.box.xy + s.box.zw);
+  float2 q01 = sdf_device(s, s.box.xy + float2(0.0f, s.box.w));
+  float2 lo = min(min(q00, q10), min(q11, q01)) - 1.5f;
+  float2 hi = max(max(q00, q10), max(q11, q01)) + 1.5f;
+  float2 q = float2(corner.x > 0.5f ? hi.x : lo.x, corner.y > 0.5f ? hi.y : lo.y);
+  SdfOut o;
+  o.pos = float4(q.x / view.x * 2.0f - 1.0f, 1.0f - q.y / view.y * 2.0f, 0.0f, 1.0f);
+  // The local point this padded corner maps back to, so the local coordinate the fragment gets is
+  // the exact inverse of the shape's transform at every pixel.
+  float det = s.m.x * s.m.w - s.m.y * s.m.z;
+  float2 t = q - s.origin.xy;
+  o.local = float2((s.m.w * t.x - s.m.z * t.y) / det, (-s.m.y * t.x + s.m.x * t.y) / det);
+  o.which = which;
+  return o;
+}
+
+// The fraction of the unit pixel at `centre` that lies inside the rect with corners a, b, c, d
+// (any convex quadrilateral in device space): clip the square by each edge and take the area.
+//
+// The corners are moved to the pixel's own corner before any of the arithmetic. At the far edge
+// of a large canvas they are thousands of pixels from the origin, and the cross products that sum
+// to a thin rect's area are then each millions of times larger than the area they add up to: a
+// quarter-pixel band loses its coverage to the rounding, and a band thinner still can round to
+// nothing. Relative to the pixel every corner is within a pixel or two of the origin.
+static float rect_pixel_coverage(float2 centre, float2 a, float2 b, float2 c, float2 d) {
+  float2 o = centre - float2(0.5f, 0.5f); // the pixel's top-left corner
+  float2 corners[4] = {a - o, b - o, c - o, d - o};
+  float2 poly[8], out[8];
+  poly[0] = float2(0.0f, 0.0f);
+  poly[1] = float2(1.0f, 0.0f);
+  poly[2] = float2(1.0f, 1.0f);
+  poly[3] = float2(0.0f, 1.0f);
+  float area2 = 0.0f;
+  for (int i = 0; i < 4; i++) {
+    float2 p0 = corners[i], p1 = corners[(i + 1) & 3];
+    area2 += p0.x * p1.y - p1.x * p0.y;
+  }
+  float sgn = area2 < 0.0f ? -1.0f : 1.0f;
+  int n = 4;
+  for (int e = 0; e < 4 && n > 0; e++) {
+    float2 p0 = corners[e], p1 = corners[(e + 1) & 3];
+    float2 dir = p1 - p0;
+    float2 nrm = float2(-dir.y, dir.x) * sgn;
+    int m = 0;
+    for (int i = 0; i < n; i++) {
+      float2 cur = poly[i], nxt = poly[(i + 1) % n];
+      float dc = dot(nrm, cur - p0);
+      float dn = dot(nrm, nxt - p0);
+      if (dc >= 0.0f) out[m++] = cur;
+      if ((dc >= 0.0f) != (dn >= 0.0f)) out[m++] = cur + (nxt - cur) * (dc / (dc - dn));
+    }
+    for (int i = 0; i < m; i++) poly[i] = out[i];
+    n = m;
+  }
+  float area = 0.0f;
+  for (int i = 0; i < n; i++) {
+    float2 p0 = poly[i], p1 = poly[(i + 1) % n];
+    area += p0.x * p1.y - p1.x * p0.y;
+  }
+  return clamp(fabs(area) * 0.5f, 0.0f, 1.0f);
+}
+
+fragment float4 sdf_fragment(SdfOut in [[stage_in]], const device SdfShape *shapes [[buffer(0)]]) {
+  const SdfShape s = shapes[in.which];
+  float2 p = in.local;
+  float2 c = s.box.xy + s.box.zw * 0.5f;
+  float det = s.m.x * s.m.w - s.m.y * s.m.z;
+  float cov;
+  if (s.origin.z < 1.5f) {
+    // A rect's coverage is the product of its two edges' coverages: the area of the pixel on the
+    // shape's side of each edge, which is exact for an axis-aligned rect and a close estimate
+    // when it is turned. The device distance along each local axis is the local distance over the
+    // length of that axis's device-space gradient.
+    if (fabs(s.m.y) < 1e-6f && fabs(s.m.z) < 1e-6f) {
+      // Axis-aligned: the exact fraction of the pixel each axis covers. Both edges count, which a
+      // ramp from the nearest edge cannot do: a rect thinner than a pixel is inside the pixel, not
+      // partly outside it, so it would otherwise be drawn at nearly full opacity.
+      float x0 = s.m.x * s.box.x + s.origin.x;
+      float x1 = s.m.x * (s.box.x + s.box.z) + s.origin.x;
+      float y0 = s.m.w * s.box.y + s.origin.y;
+      float y1 = s.m.w * (s.box.y + s.box.w) + s.origin.y;
+      float lx = min(x0, x1), hx = max(x0, x1);
+      float ly = min(y0, y1), hy = max(y0, y1);
+      float fx = clamp(min(in.pos.x + 0.5f, hx) - max(in.pos.x - 0.5f, lx), 0.0f, 1.0f);
+      float fy = clamp(min(in.pos.y + 0.5f, hy) - max(in.pos.y - 0.5f, ly), 0.0f, 1.0f);
+      cov = fx * fy;
+    } else {
+      // Turned: the pixel is a square in device space and the rect is a parallelogram; their exact
+      // intersection area is the coverage, so a rect thinner than a pixel is the fraction of the
+      // pixel the band covers, however it is turned, and both of its edges count.
+      float2 ex = float2(s.m.x, s.m.y);
+      float2 ey = float2(s.m.z, s.m.w);
+      float2 o = s.origin.xy + ex * s.box.x + ey * s.box.y;
+      float2 c0 = o;
+      float2 c1 = o + ex * s.box.z;
+      float2 c3 = o + ey * s.box.w;
+      float2 c2 = o + ex * s.box.z + ey * s.box.w;
+      cov = rect_pixel_coverage(in.pos.xy, c0, c1, c2, c3);
+    }
+  } else {
+    // An oval's edge at the pixel centre: its implicit value over its device-space gradient.
+    float2 r = max(s.radii.xy, float2(1e-5f));
+    float2 u = (p - c) / r;
+    float l = max(length(u), 1e-5f);
+    float2 g = (p - c) / (r * r * l);
+    float2 dg = float2((s.m.w * g.x - s.m.y * g.y) / det, (-s.m.z * g.x + s.m.x * g.y) / det);
+    cov = clamp(0.5f - (l - 1.0f) / max(length(dg), 1e-6f), 0.0f, 1.0f);
+  }
+  return float4(s.color.rgb * cov, s.color.a * cov);
 }

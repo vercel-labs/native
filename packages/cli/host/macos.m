@@ -33,6 +33,7 @@
 #include <unistd.h>
 #include <sqlite3.h>
 #include "svg-filter.h"
+#include "compositor/metal.h"
 #include <mach-o/dyld.h>
 #include <pthread.h>
 
@@ -2585,6 +2586,18 @@ typedef struct {
   CGPoint curve[4][3];
 } Circle;
 
+// A canvas fill the GPU draws from the shape itself. The edge's coverage comes from the shape's
+// distance to the pixel, so a fill at a fractional position is smooth without multisampling.
+enum { CGPU_RECT = 1, CGPU_OVAL };
+
+typedef struct {
+  int kind;       // CGPU_*
+  uint32_t color; // the fill's colour, as the canvas holds it (0xRRGGBBAA)
+  double alpha;   // the globalAlpha it is painted with
+  double m[6];    // local space -> device pixels
+  double x, y, w, h;
+} CanvasGpuCmd;
+
 typedef struct {
   CGContextRef ctx;
   CGMutablePathRef path;
@@ -2627,7 +2640,36 @@ typedef struct {
   // textures take turns, so a frame never writes the one the last frame may still be reading.
   unsigned long gen, tex_gen;
   int tex[2], tex_w, tex_h, tex_cur;
+  // The backend that made tex[2], for a GPU flush or a readback of one.
+  CompBackend *backend;
+  // GPU fills waiting for the canvas texture (NATIVE_GPU_CANVAS=1): shapes the sdf shaders draw
+  // straight into tex[k]. gpu_dirty is set when the texture holds draws the bitmap does not, and
+  // any operation that needs the bitmap flushes and reads it back first.
+  CanvasGpuCmd *gpu;
+  int gpu_count, gpu_cap;
+  int gpu_cleared; // the batch starts from a full-canvas clear
+  int gpu_dirty;   // the texture or the batch holds draws the bitmap does not
+  int gpu_unsynced; // the texture holds draws the bitmap has not taken back yet
+  // Clips in effect. The GPU batch only runs with none, so a clip flushes it first.
+  int clip_depth;
+  int *clip_saved;
+  int clip_saved_n, clip_saved_cap;
+  // The one shape the current path describes (HINT_*), and the circles of a path that holds only
+  // full circles (the grain canvas's per-bucket path). A path that is anything else is
+  // HINT_GENERAL and stays on the CPU.
+  int hint;
+  double hint_x, hint_y, hint_w, hint_h;
+  double hint_m[6];
+  int hint_circles;
+  int oval_count, oval_cap;
+  struct { double cx, cy, r; double m[6]; } *ovals;
+  int path_fresh;  // beginPath since the last element
+  int path_moved;  // the last element was a moveTo, at path_mx, path_my
+  double path_mx, path_my;
+  double path_mm[6];
 } Canvas;
+
+enum { HINT_NONE, HINT_RECT, HINT_OVALS, HINT_GENERAL };
 
 enum {
   FILTER_BLUR = 1,
@@ -2659,6 +2701,87 @@ static size_t g_canvas_count = 0, g_canvas_cap = 0;
 static Canvas *canvas_at(int32_t id) {
   if (id < 0 || (size_t)id >= g_canvas_count) return NULL;
   return g_canvases[(size_t)id];
+}
+
+// --- GPU canvas ------------------------------------------------------------------------------
+//
+// A 2D canvas can draw its solid fills with the sdf shaders, straight into the texture the
+// compositor samples (NATIVE_GPU_CANVAS=1). Shapes whose edges the shaders can describe (a rect,
+// an oval, a path of full circles) are queued; everything else flushes the queue, reads the
+// texture back into the bitmap, and runs on the CPU as before. The bitmap is authoritative
+// whenever anything reads it.
+
+/** Whether fills take the GPU path. Off until the pixels match Chrome on the canvas parity set. */
+static int canvas_gpu_on(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *env = getenv("NATIVE_GPU_CANVAS");
+    on = env != NULL && env[0] == '1' && env[1] == 0;
+  }
+  return on;
+}
+
+static void canvas_gpu_flush(Canvas *c);
+static void canvas_gpu_sync(Canvas *c);
+static void canvas_gpu_replay_cpu(Canvas *c);
+
+/** Whether this canvas can have its fills drawn on the GPU: a 2D canvas, with a solid fill, the
+ *  default composite, no filter and no clip. */
+static int canvas_gpu_ready(Canvas *c) {
+  return canvas_gpu_on() && c->ctx != NULL && c->gl == NULL && c->filterCount == 0 &&
+         c->clip_depth == 0 && c->composite == 0 && c->fillKind == 0 && c->alpha > 0;
+}
+
+/** The context's transform, as a, b, c, d, tx, ty. */
+static void canvas_ctm(Canvas *c, double m[6]) {
+  CGAffineTransform t = CGContextGetCTM(c->ctx);
+  m[0] = t.a; m[1] = t.b; m[2] = t.c; m[3] = t.d; m[4] = t.tx; m[5] = t.ty;
+}
+
+static void canvas_gpu_push(Canvas *c, int kind, const double m[6], double x, double y,
+                            double w, double h) {
+  if (c->gpu_count == c->gpu_cap) {
+    c->gpu_cap = c->gpu_cap ? c->gpu_cap * 2 : 32;
+    c->gpu = realloc(c->gpu, (size_t)c->gpu_cap * sizeof(CanvasGpuCmd));
+  }
+  if (c->gpu == NULL) { c->gpu_count = 0; c->gpu_cap = 0; return; }
+  CanvasGpuCmd *q = &c->gpu[c->gpu_count++];
+  q->kind = kind;
+  q->color = c->fillColor;
+  q->alpha = c->alpha;
+  memcpy(q->m, m, 6 * sizeof(double));
+  q->x = x; q->y = y; q->w = w; q->h = h;
+  c->gpu_dirty = 1;
+}
+
+/** Forgets the shape description of the path being built. */
+static void canvas_hint_begin(Canvas *c) {
+  c->hint = HINT_NONE;
+  c->oval_count = 0;
+  c->path_fresh = 1;
+  c->path_moved = 0;
+}
+
+/** The path is something other than the hint described. */
+static void canvas_hint_general(Canvas *c) {
+  c->hint = HINT_GENERAL;
+  c->oval_count = 0;
+}
+
+/** Adds one full circle to the path's circle list, when the hint is one shape family so far. */
+static void canvas_hint_circle(Canvas *c, double cx, double cy, double r, const double m[6]) {
+  if (c->hint != HINT_NONE && c->hint != HINT_OVALS) { canvas_hint_general(c); return; }
+  if (c->oval_count == c->oval_cap) {
+    c->oval_cap = c->oval_cap ? c->oval_cap * 2 : 64;
+    c->ovals = realloc(c->ovals, (size_t)c->oval_cap * sizeof(*c->ovals));
+  }
+  if (c->ovals == NULL) { c->oval_count = 0; c->oval_cap = 0; canvas_hint_general(c); return; }
+  c->ovals[c->oval_count].cx = cx;
+  c->ovals[c->oval_count].cy = cy;
+  c->ovals[c->oval_count].r = r;
+  memcpy(c->ovals[c->oval_count].m, m, 6 * sizeof(double));
+  c->oval_count++;
+  c->hint = HINT_OVALS;
 }
 
 // WebGL canvases: the bitmap above is filled from the GL drawing buffer instead of drawn into.
@@ -2720,11 +2843,28 @@ static void canvas_reset(Canvas *c) {
   c->cap = c->join = 0;
   c->dashCount = 0;
   c->dashOffset = 0;
+  c->gpu_count = 0;
+  c->gpu_cleared = 0;
+  c->gpu_dirty = 0;
+  c->gpu_unsynced = 0;
+  // The textures, if any, were made for the old size. They are destroyed and remade at the next
+  // composite; until then nothing may flush into or read back from them.
+  // The handles stay as they are: the next composite's recreate loop destroys the textures the
+  // old size made and makes new ones. Only a canvas that never had any starts empty (see
+  // host_canvas_create).
+  c->tex_cur = -1;
+  c->tex_gen = 0;
+  c->tex_w = 0;
+  c->tex_h = 0;
+  c->clip_depth = 0;
+  c->clip_saved_n = 0;
+  canvas_hint_begin(c);
   canvas_make_context(c);
 }
 
 int32_t host_canvas_create(double w, double h) {
   Canvas *c = calloc(1, sizeof(Canvas));
+  if (c != NULL) c->tex[0] = c->tex[1] = -1; // calloc's zeros are not handles
   if (w < 1 || w > 16384) w = w < 1 ? 1 : 16384;
   if (h < 1 || h > 16384) h = h < 1 ? 1 : 16384;
   c->w = floor(w);
@@ -2752,12 +2892,23 @@ void host_canvas_resize(int32_t id, double w, double h) {
 
 void host_canvas_save(int32_t id) {
   Canvas *c = canvas_at(id);
-  if (c) CGContextSaveGState(c->ctx);
+  if (!c) return;
+  CGContextSaveGState(c->ctx);
+  // The clip depth comes back with the state, since a restore puts back the clip too.
+  if (c->clip_saved_n == c->clip_saved_cap) {
+    c->clip_saved_cap = c->clip_saved_cap ? c->clip_saved_cap * 2 : 16;
+    c->clip_saved = realloc(c->clip_saved, (size_t)c->clip_saved_cap * sizeof(int));
+  }
+  if (c->clip_saved != NULL) c->clip_saved[c->clip_saved_n++] = c->clip_depth;
 }
 
 void host_canvas_restore(int32_t id) {
   Canvas *c = canvas_at(id);
-  if (c) CGContextRestoreGState(c->ctx);
+  if (!c) return;
+  // The queued fills were drawn without the clip this restore may remove; they land first.
+  canvas_gpu_sync(c);
+  CGContextRestoreGState(c->ctx);
+  if (c->clip_saved_n > 0) c->clip_depth = c->clip_saved[--c->clip_saved_n];
 }
 
 void host_canvas_set_transform(int32_t id, double a, double b, double c0, double d, double e, double f) {
@@ -2905,6 +3056,7 @@ void host_canvas_svg_filter(int32_t id, const uint8_t *def, size_t n, int32_t li
                             double x, double y, double w, double h) {
   Canvas *c = canvas_at(id);
   if (!c || !c->ctx || !(w > 0) || !(h > 0)) return;
+  canvas_gpu_sync(c);
   uint8_t *data = CGBitmapContextGetData(c->ctx);
   if (!data) return;
   size_t rowBytes = CGBitmapContextGetBytesPerRow(c->ctx);
@@ -3119,6 +3271,7 @@ void host_canvas_begin_path(int32_t id) {
   c->pathKind = 0;
   c->circleCount = 0;
   c->havePoint = 0;
+  canvas_hint_begin(c);
 }
 
 // A circle of user-space radius r, drawn under m, comes out as an ellipse whose semi-axes are
@@ -3199,6 +3352,12 @@ void host_canvas_move_to(int32_t id, double x, double y) {
   c->curX = p.x;
   c->curY = p.y;
   c->havePoint = 1;
+  if (c->hint == HINT_RECT) canvas_hint_general(c);
+  canvas_ctm(c, c->path_mm);
+  c->path_mx = x;
+  c->path_my = y;
+  c->path_moved = 1;
+  c->path_fresh = 0;
 }
 
 void host_canvas_line_to(int32_t id, double x, double y) {
@@ -3210,6 +3369,9 @@ void host_canvas_line_to(int32_t id, double x, double y) {
   c->curX = p.x;
   c->curY = p.y;
   c->havePoint = 1;
+  canvas_hint_general(c);
+  c->path_fresh = 0;
+  c->path_moved = 0;
 }
 
 void host_canvas_quadratic_to(int32_t id, double cx, double cy, double x, double y) {
@@ -3221,6 +3383,9 @@ void host_canvas_quadratic_to(int32_t id, double cx, double cy, double x, double
   c->curX = p.x;
   c->curY = p.y;
   c->havePoint = 1;
+  canvas_hint_general(c);
+  c->path_fresh = 0;
+  c->path_moved = 0;
 }
 
 void host_canvas_bezier_to(int32_t id, double c1x, double c1y, double c2x, double c2y, double x, double y) {
@@ -3232,6 +3397,9 @@ void host_canvas_bezier_to(int32_t id, double c1x, double c1y, double c2x, doubl
   c->curX = p.x;
   c->curY = p.y;
   c->havePoint = 1;
+  canvas_hint_general(c);
+  c->path_fresh = 0;
+  c->path_moved = 0;
 }
 
 void host_canvas_close_path(int32_t id) {
@@ -3239,6 +3407,9 @@ void host_canvas_close_path(int32_t id) {
   if (!c) return;
   CGPathCloseSubpath(c->path);
   canvas_path_other(c);
+  canvas_hint_general(c);
+  c->path_fresh = 0;
+  c->path_moved = 0;
 }
 
 // Arcs and rects go through a user-space path, so the transform applies to them exactly.
@@ -3249,6 +3420,17 @@ void host_canvas_arc(int32_t id, double cx, double cy, double r, double start, d
   // other geometry, the transform leaves it circular to within the pixel gate, and the arc
   // starts where the path already is (or opens the path).
   int full = fabs(fabs(end - start) - 2 * M_PI) < 1e-6;
+  // The same path is what the sdf shaders draw when it holds one full circle: a lone
+  // arc, or a moveTo to the arc's own start point followed by an arc.
+  double hm[6];
+  canvas_ctm(c, hm);
+  int hintCircle = full && r > 0 &&
+                   (c->path_fresh || (c->path_moved &&
+                    fabs(cx + r * cos(start) - c->path_mx) < 1e-6 &&
+                    fabs(cy + r * sin(start) - c->path_my) < 1e-6 &&
+                    memcmp(hm, c->path_mm, sizeof hm) == 0));
+  if (hintCircle) canvas_hint_circle(c, cx, cy, r, hm);
+  else canvas_hint_general(c);
   double radius = 0;
   CGAffineTransform m = CGContextGetCTM(c->ctx);
   if (full && r > 0 && canvas_circle_transform(m, r, &radius)) {
@@ -3275,6 +3457,8 @@ void host_canvas_arc(int32_t id, double cx, double cy, double r, double start, d
       c->curX = sp.x;
       c->curY = sp.y;
       c->havePoint = 1;
+      c->path_fresh = 0;
+      c->path_moved = 0;
       return;
     }
   }
@@ -3287,6 +3471,8 @@ void host_canvas_arc(int32_t id, double cx, double cy, double r, double start, d
   c->curX = ep.x;
   c->curY = ep.y;
   c->havePoint = 1;
+  c->path_fresh = 0;
+  c->path_moved = 0;
 }
 
 void host_canvas_arc_to(int32_t id, double x1, double y1, double x2, double y2, double r) {
@@ -3316,11 +3502,28 @@ void host_canvas_arc_to(int32_t id, double x1, double y1, double x2, double y2, 
   c->curX = CGPathGetCurrentPoint(c->path).x;
   c->curY = CGPathGetCurrentPoint(c->path).y;
   c->havePoint = 1;
+  canvas_hint_general(c);
+  c->path_fresh = 0;
+  c->path_moved = 0;
 }
 
 void host_canvas_rect(int32_t id, double x, double y, double w, double h) {
   Canvas *c = canvas_at(id);
   if (!c) return;
+  if (c->path_fresh && c->hint == HINT_NONE) {
+    double rx = x, ry = y, rw = w, rh = h;
+    if (rw < 0) { rx += rw; rw = -rw; }
+    if (rh < 0) { ry += rh; rh = -rh; }
+    if (rw > 0 && rh > 0) {
+      c->hint = HINT_RECT;
+      c->hint_x = rx; c->hint_y = ry; c->hint_w = rw; c->hint_h = rh;
+      canvas_ctm(c, c->hint_m);
+    } else {
+      canvas_hint_general(c);
+    }
+  } else {
+    canvas_hint_general(c);
+  }
   CGMutablePathRef p = CGPathCreateMutable();
   CGPathAddRect(p, NULL, CGRectMake(x, y, w, h));
   canvas_add_path(c, p, 0);
@@ -3330,6 +3533,8 @@ void host_canvas_rect(int32_t id, double x, double y, double w, double h) {
   c->curX = p1.x;
   c->curY = p1.y;
   c->havePoint = 1;
+  c->path_fresh = 0;
+  c->path_moved = 0;
 }
 
 // --- Fill statistics (NATIVE_CANVAS_STATS=1) ------------------------------------------
@@ -3597,6 +3802,43 @@ void host_canvas_fill(int32_t id, int32_t rule) {
   canvas_op(c, &op);
 }
 
+// Draws a source canvas's bitmap repeated as a tile over the current clip: the matrix maps the
+// tile's square (0,0,w,h) to the bitmap's pixels, and the source canvas is the cell at that
+// resolution. Returns 1 when the fill was drawn. The caller clips the tile grid first, so the
+// canvas path stays for a stroke that follows.
+int32_t host_canvas_fill_tile(int32_t id, int32_t sourceId, double ma, double mb, double mc, double md,
+                              double me, double mf, double w, double h, int32_t rule) {
+  Canvas *c = canvas_at(id);
+  Canvas *src = canvas_at(sourceId);
+  if (!c || !c->ctx || !src || !src->ctx) return 0;
+  (void)rule;
+  if (!(w > 0) || !(h > 0)) return 0;
+  CGContextFlush(src->ctx);
+  CGImageRef img = src->image;
+  int created = 0;
+  if (!img) {
+    img = CGBitmapContextCreateImage(src->ctx);
+    created = 1;
+  }
+  if (!img) return 0;
+  CGContextRef ctx = c->ctx;
+  CGContextSaveGState(ctx);
+  // The caller has already clipped the tile grid (and any canvas clip is in the state).
+  // The tile's space is the caller's device space: its y runs down, which the base transform
+  // turns into CoreGraphics' y up. The image is drawn upright in that space, so the tile's top
+  // edge is where the cell's first row goes.
+  CGAffineTransform tile = CGAffineTransformMake(ma, mb, mc, md, me, mf);
+  context_set_ctm(ctx, CGAffineTransformConcat(tile, c->base));
+  CGContextTranslateCTM(ctx, 0, h);
+  CGContextScaleCTM(ctx, 1, -1);
+  CGContextSetInterpolationQuality(ctx, kCGInterpolationNone);
+  CGContextDrawTiledImage(ctx, CGRectMake(0, 0, w, h), img);
+  CGContextRestoreGState(ctx);
+  if (created) CGImageRelease(img);
+  canvas_changed(c);
+  return 1;
+}
+
 void host_canvas_stroke(int32_t id) {
   Canvas *c = canvas_at(id);
   if (!c) return;
@@ -3608,6 +3850,8 @@ void host_canvas_stroke(int32_t id) {
 void host_canvas_clip(int32_t id, int32_t rule) {
   Canvas *c = canvas_at(id);
   if (!c) return;
+  // The queued fills draw without a clip, so they land before this one begins.
+  canvas_gpu_sync(c);
   CGContextRef ctx = c->ctx;
   CGAffineTransform saved = CGContextGetCTM(ctx);
   context_set_ctm(ctx, CGAffineTransformIdentity);
@@ -3615,6 +3859,7 @@ void host_canvas_clip(int32_t id, int32_t rule) {
   if (rule != 0) CGContextEOClip(ctx);
   else CGContextClip(ctx);
   context_set_ctm(ctx, saved);
+  c->clip_depth++;
 }
 
 // --- Rects ------------------------------------------------------------------
@@ -3650,6 +3895,24 @@ void host_canvas_stroke_rect(int32_t id, double x, double y, double w, double h)
 void host_canvas_clear_rect(int32_t id, double x, double y, double w, double h) {
   Canvas *c = canvas_at(id);
   if (!c) return;
+  if (canvas_gpu_on() && c->gl == NULL && c->filterCount == 0 && c->clip_depth == 0 &&
+      c->gpu_count == 0) {
+    // A clear of the whole canvas with nothing queued starts the next batch from transparent, so
+    // the texture does not have to keep last frame's pixels.
+    CGAffineTransform m = CGContextGetCTM(c->ctx);
+    CGRect r = CGRectStandardize(CGRectApplyAffineTransform(CGRectMake(x, y, w, h), m));
+    // A turned or skewed rect covers its bounding box only in part: its box reaching the
+    // canvas is not the rect clearing it.
+    if (m.b == 0 && m.c == 0 && r.origin.x <= 0 && r.origin.y <= 0 &&
+        r.origin.x + r.size.width >= c->w && r.origin.y + r.size.height >= c->h) {
+      c->gpu_cleared = 1;
+      c->gpu_dirty = 1;
+      c->gpu_unsynced = 0; // the clear throws away whatever the texture held
+      canvas_changed(c);
+      return;
+    }
+  }
+  canvas_gpu_sync(c);
   CGContextClearRect(c->ctx, CGRectMake(x, y, w, h));
   canvas_changed(c);
 }
@@ -3996,7 +4259,47 @@ static void canvas_do(Canvas *c, CanvasOp *op) {
   }
 }
 
+/** Queues a fill whose shape the sdf shaders can draw, and answers 1 when it did. */
+static int canvas_gpu_op(Canvas *c, CanvasOp *op) {
+  if (!canvas_gpu_ready(c)) return 0;
+  if (op->kind != OP_FILL && op->kind != OP_FILL_RECT) return 0;
+  if ((c->fillColor & 255u) == 0) return 2; // a fully transparent fill draws nothing
+  if (op->kind == OP_FILL_RECT) {
+    double x = op->x, y = op->y, w = op->w, h = op->h;
+    if (w < 0) { x += w; w = -w; }
+    if (h < 0) { y += h; h = -h; }
+    if (!(w > 0) || !(h > 0)) return 2;
+    double m[6];
+    canvas_ctm(c, m);
+    canvas_gpu_push(c, CGPU_RECT, m, x, y, w, h);
+    return 1;
+  }
+  if (op->kind != OP_FILL) return 0;
+  if (c->hint == HINT_RECT) {
+    canvas_gpu_push(c, CGPU_RECT, c->hint_m, c->hint_x, c->hint_y, c->hint_w, c->hint_h);
+    return 1;
+  }
+  // One circle is one shape. A path of many circles is a single fill whose overlaps must not
+  // blend twice, which the shaders do not do yet, so it stays on the CPU.
+  if (c->hint == HINT_OVALS && c->oval_count == 1) {
+    double r = c->ovals[0].r;
+    canvas_gpu_push(c, CGPU_OVAL, c->ovals[0].m, c->ovals[0].cx - r, c->ovals[0].cy - r,
+                    2 * r, 2 * r);
+    return 1;
+  }
+  return 0;
+}
+
 static void canvas_op(Canvas *c, CanvasOp *op) {
+  int queued = canvas_gpu_op(c, op);
+  if (queued != 0) {
+    // 2 means the fill drew nothing: the canvas has not changed, and a generation with no queued
+    // work would make the next composite take the stale bitmap for the texture's content.
+    if (queued == 1) canvas_changed(c);
+    return;
+  }
+  // Anything the GPU can't draw needs the bitmap, which the queued fills have not reached.
+  canvas_gpu_sync(c);
   if (c->filterCount == 0) canvas_do(c, op);
   else canvas_filtered(c, op);
   canvas_changed(c);
@@ -4051,6 +4354,8 @@ void host_canvas_get_image_data(int32_t id, double sx, double sy, double sw, dou
   uint8_t *out = n ? calloc(n, 1) : NULL;
   Canvas *c = canvas_at(id);
   if (c && c->ctx && n) {
+    // The bitmap has to hold the fills the GPU drew before they are read.
+    canvas_gpu_sync(c);
     uint8_t *data = CGBitmapContextGetData(c->ctx);
     size_t rowBytes = CGBitmapContextGetBytesPerRow(c->ctx);
     long long x0 = (long long)floor(sx), y0 = (long long)floor(sy);
@@ -4096,6 +4401,7 @@ void host_canvas_draw_image(int32_t id, int32_t imageId, double dx, double dy, d
   Canvas *c = canvas_at(id);
   if (!c || !c->ctx) return;
   if (!(dw > 0) || !(dh > 0) || !(sw > 0) || !(sh > 0)) return;
+  canvas_gpu_sync(c);
   CGImageRef img = image_at(imageId);
   if (!img) return;
   CGContextSaveGState(c->ctx);
@@ -4123,6 +4429,8 @@ void host_canvas_draw_canvas(int32_t id, int32_t sourceId, double dx, double dy,
   Canvas *src = canvas_at(sourceId);
   if (!c || !c->ctx || !src || !src->ctx) return;
   if (!(dw > 0) || !(dh > 0) || !(sw > 0) || !(sh > 0)) return;
+  canvas_gpu_sync(src);
+  canvas_gpu_sync(c);
   CGContextFlush(src->ctx);
   CGImageRef img = src->image;
   int created = 0;
@@ -4148,6 +4456,7 @@ void host_canvas_draw_canvas(int32_t id, int32_t sourceId, double dx, double dy,
 void host_canvas_put_image_data(int32_t id, double dx, double dy, double w, double h, const uint8_t *b64b, size_t n) {
   Canvas *c = canvas_at(id);
   if (!c || !c->ctx) return;
+  canvas_gpu_sync(c);
   int iw = (int)w, ih = (int)h;
   if (iw <= 0 || ih <= 0) return;
   size_t want = (size_t)iw * (size_t)ih * 4;
@@ -6510,6 +6819,8 @@ static size_t replay_range(CGContextRef ctx, size_t i, ReplayState *st) {
       if (cv && cv->ctx) {
         // A WebGL canvas that presented into an IOSurface fills its bitmap from it first.
         gl_sync_bitmap(cv);
+        // Fills the page queued on the GPU come back into the bitmap the snapshot reads.
+        canvas_gpu_sync(cv);
         // The bitmap is snapshotted when the page paints, then cached until the canvas changes.
         if (!cv->image) cv->image = CGBitmapContextCreateImage(cv->ctx);
         // A slice of the bitmap is cut in its own pixels before the scale, as an image's is.
@@ -11228,6 +11539,7 @@ static double g_win_scale = 0; // the device scale the cached tiles were rastere
 static WinChunk g_win_chunks[COMP_MAX_LAYERS];
 static int g_win_count = 0;
 static int g_win_tiles = 0;
+static int g_win_empty_tiles = 0; // tiles whose pixels were all transparent, never uploaded
 
 /** Whether a damaged frame can patch the last picture: the picture has to be there to patch, and
  *  the runtime has to have named what it changed, so the frame is a damage frame and not a full
@@ -11235,7 +11547,7 @@ static int g_win_tiles = 0;
 int32_t host_damage_can_merge(const uint8_t *serials, size_t n, const uint8_t *rects, size_t m) {
   (void)serials; // the boxes are named; the picture is patched over their rectangles
   (void)rects;
-  if (!window_compositing() || g_pic_cur < 0 || n == 0 || m == 0) return 0;
+  if (!window_compositing() || n == 0 || m == 0) return 0;
   // The picture holds the last frame at the size it was drawn: a window that changed size has
   // none of this frame's size to patch, and a damaged list painted as a whole frame would show
   // the rest of the page empty. The frame paints the page whole instead.
@@ -11243,7 +11555,14 @@ int32_t host_damage_can_merge(const uint8_t *serials, size_t n, const uint8_t *r
                                                        : host_backing_scale();
   int pw = (int)lround(host_view_width() * scale);
   int ph = (int)lround(host_view_height() * scale);
-  if (pw <= 0 || ph <= 0 || g_pic_w != pw || g_pic_h != ph) return 0;
+  if (pw <= 0 || ph <= 0) return 0;
+  // A frame the presenter takes is drawn into a stage of its own, and that stage is the picture:
+  // it is held until the next frame draws over it. Without the presenter the picture is one of
+  // the host's own textures.
+  if (g_window_backend != NULL && mt_presenter_active(g_window_backend)) {
+    return mt_stage_picture_ready(g_window_backend, pw, ph);
+  }
+  if (g_pic_cur < 0 || g_pic_w != pw || g_pic_h != ph) return 0;
   return 1;
 }
 
@@ -11286,6 +11605,7 @@ static void win_drop_tiles(WinChunk *e) {
 /** Drops the pictures a damaged frame would patch, for a new scale or a new frame the cache can't
  *  describe. */
 static void win_pic_drop(CompBackend *b) {
+  mt_drop_stage_picture(b);
   for (int i = 0; i < 2; i++) {
     if (g_pic_tex[i] >= 0 && b != NULL) b->vt->tex_destroy(b, g_pic_tex[i]);
     g_pic_tex[i] = -1;
@@ -11311,8 +11631,8 @@ static void win_drop_all(void) {
 static int win_pic_ensure(CompBackend *b, int pw, int ph) {
   if (g_pic_w == pw && g_pic_h == ph && g_pic_tex[0] >= 0 && g_pic_tex[1] >= 0) return 1;
   win_pic_drop(b);
-  g_pic_tex[0] = b->vt->tex_create(b, pw, ph);
-  g_pic_tex[1] = b->vt->tex_create(b, pw, ph);
+  g_pic_tex[0] = mt_tex_create_private(b, pw, ph);
+  g_pic_tex[1] = mt_tex_create_private(b, pw, ph);
   if (g_pic_tex[0] < 0 || g_pic_tex[1] < 0) {
     win_pic_drop(b);
     return 0;
@@ -11354,7 +11674,24 @@ static int win_upload_tiles(WinChunk *e, const unsigned char *rgba, CompRect ink
              rgba + ((size_t)(y0 - ink.y + row) * (size_t)ink.w + (size_t)(x0 - ink.x)) * 4u,
              (size_t)w * 4u);
     }
-    int tex = g_window_backend->vt->tex_create(g_window_backend, w, h);
+    // A tile whose every pixel is transparent draws nothing: a sparse overlay's ink box spans the
+    // whole window, and most of its 256x256 tiles are empty. They are neither uploaded nor drawn.
+    int any = 0;
+    for (int row = 0; row < h && !any; row++) {
+      const unsigned char *px = sub + (size_t)row * (size_t)w * 4u;
+      for (int x = 0; x < w; x++) {
+        if (px[x * 4 + 3] != 0) {
+          any = 1;
+          break;
+        }
+      }
+    }
+    if (!any) {
+      g_win_empty_tiles++;
+      free(sub);
+      continue;
+    }
+    int tex = mt_tex_create_upload(g_window_backend, w, h);
     if (tex >= 0) {
       g_window_backend->vt->tex_upload(g_window_backend, tex, (CompRect){0, 0, w, h}, sub, w * 4);
       e->tiles[e->tex_count].tex = tex;
@@ -12002,6 +12339,140 @@ static uint64_t chunk_key(const CompWalkChunk *c, int own, const CompMatrix *ras
   return h == 0 ? 1 : h;
 }
 
+// --- GPU canvas: drawing a batch --------------------------------------------------------------
+
+/** Draws a batch on the CPU, for a canvas with no texture to draw into: a flat snapshot, or a
+ *  build with no Metal device. The same shapes, filled with CoreGraphics. */
+static void canvas_gpu_replay_cpu(Canvas *c) {
+  uint32_t color = c->fillColor;
+  double alpha = c->alpha;
+  int fillKind = c->fillKind;
+  // The queued fills were drawn with a solid colour under source-over, whatever the canvas
+  // holds now, and a batch that started with a full-canvas clear draws that clear first.
+  if (c->gpu_cleared) {
+    CGContextSaveGState(c->ctx);
+    context_set_ctm(c->ctx, CGAffineTransformIdentity);
+    CGContextClearRect(c->ctx, CGRectMake(0, 0, c->w, c->h));
+    CGContextRestoreGState(c->ctx);
+  }
+  c->fillKind = 0;
+  CGContextSetBlendMode(c->ctx, kCGBlendModeNormal);
+  for (int i = 0; i < c->gpu_count; i++) {
+    const CanvasGpuCmd *q = &c->gpu[i];
+    CGAffineTransform m = CGAffineTransformMake(q->m[0], q->m[1], q->m[2], q->m[3], q->m[4], q->m[5]);
+    CGMutablePathRef p = CGPathCreateMutable();
+    if (q->kind == CGPU_RECT) CGPathAddRect(p, NULL, CGRectMake(q->x, q->y, q->w, q->h));
+    else CGPathAddEllipseInRect(p, NULL, CGRectMake(q->x, q->y, q->w, q->h));
+    CGMutablePathRef device = CGPathCreateMutableCopyByTransformingPath(p, &m);
+    c->fillColor = q->color;
+    c->alpha = q->alpha;
+    CGContextSetAlpha(c->ctx, q->alpha);
+    canvas_fill_device(c, device, 0, 0);
+    CGPathRelease(device);
+    CGPathRelease(p);
+  }
+  c->fillColor = color;
+  c->alpha = alpha;
+  c->fillKind = fillKind;
+  CGContextSetAlpha(c->ctx, alpha);
+  CGContextSetBlendMode(c->ctx, kComposites[c->composite >= 0 && (size_t)c->composite < sizeof(kComposites) / sizeof(kComposites[0]) ? c->composite : 0]);
+  c->gpu_count = 0;
+  c->gpu_cleared = 0;
+  c->gpu_dirty = 0;
+  c->gpu_unsynced = 0;
+}
+
+/** Draws the queued fills into a canvas texture. The target is the texture the last frame is not
+ *  using; the previous texture's pixels are copied in unless the batch started with a clear. The
+ *  bitmap is left as it was, so the canvas reads as stale until canvas_gpu_sync copies back. */
+static void canvas_gpu_flush(Canvas *c) {
+  if (!c->gpu_dirty) return;
+  // Nothing queued and no clear: the texture already holds what the batch drew.
+  if (c->gpu_count == 0 && !c->gpu_cleared) return;
+  CompBackend *b = c->backend;
+  if (b == NULL || c->tex[0] < 0 || c->tex[1] < 0 || c->tex_w != (int)c->w ||
+      c->tex_h != (int)c->h) {
+    // No texture of the canvas's current size: a resize since the last composite drops the
+    // handles, and until new ones are made the batch belongs on the CPU.
+    canvas_gpu_replay_cpu(c);
+    return;
+  }
+  int k = c->tex_cur < 0 ? 0 : 1 - c->tex_cur;
+  // The batch draws over the canvas as it stood: the texture the last frame sampled, when it
+  // holds draws the bitmap has not taken back; otherwise the bitmap, which the CPU drew into
+  // (or which a texture made from this batch's target starts from).
+  int clear = c->gpu_cleared;
+  int src = (!clear && c->gpu_unsynced && c->tex_cur >= 0) ? c->tex_cur : -1;
+  mt_tex_wait_idle(b, c->tex[k]);
+  if (!clear && src < 0 && c->ctx != NULL) {
+    const unsigned char *data = CGBitmapContextGetData(c->ctx);
+    if (data != NULL) mt_tex_upload_rgba(b, c->tex[k], data, CGBitmapContextGetBytesPerRow(c->ctx));
+    else clear = 1;
+  }
+  MtSdfShape *shapes = malloc((size_t)c->gpu_count * sizeof(MtSdfShape));
+  if (shapes == NULL) {
+    canvas_gpu_replay_cpu(c);
+    return;
+  }
+  for (int i = 0; i < c->gpu_count; i++) {
+    const CanvasGpuCmd *q = &c->gpu[i];
+    MtSdfShape *s = &shapes[i];
+    memset(s, 0, sizeof(*s));
+    // The recorded matrix takes a local point to CoreGraphics' y-up device space; the texture's
+    // first row is the top of the canvas, so y is flipped here.
+    s->m[0] = (float)q->m[0];
+    s->m[1] = (float)-q->m[1];
+    s->m[2] = (float)q->m[2];
+    s->m[3] = (float)-q->m[3];
+    s->origin[0] = (float)q->m[4];
+    s->origin[1] = (float)(c->h - q->m[5]);
+    s->origin[2] = (float)q->kind;
+    s->box[0] = (float)q->x;
+    s->box[1] = (float)q->y;
+    s->box[2] = (float)q->w;
+    s->box[3] = (float)q->h;
+    if (q->kind == CGPU_OVAL) {
+      s->radii[0] = (float)(q->w * 0.5);
+      s->radii[1] = (float)(q->h * 0.5);
+    }
+    double a = (double)(q->color & 255u) / 255.0 * q->alpha;
+    s->color[0] = (float)((double)((q->color >> 24) & 255u) / 255.0 * a);
+    s->color[1] = (float)((double)((q->color >> 16) & 255u) / 255.0 * a);
+    s->color[2] = (float)((double)((q->color >> 8) & 255u) / 255.0 * a);
+    s->color[3] = (float)a;
+  }
+  if (getenv("NATIVE_CANVAS_STATS") != NULL) {
+    fprintf(stderr, "native: canvas gpu shapes=%d clear=%d\n", c->gpu_count, c->gpu_cleared);
+  }
+  int ok = mt_canvas_batch(b, c->tex[k], src, clear, shapes, c->gpu_count, (int)c->w, (int)c->h);
+  free(shapes);
+  if (!ok) {
+    canvas_gpu_replay_cpu(c);
+    return;
+  }
+  c->tex_cur = k;
+  c->tex_gen = c->gen;
+  c->gpu_count = 0;
+  c->gpu_cleared = 0;
+  c->gpu_unsynced = 1;
+}
+
+/** Brings the bitmap up to date with the fills drawn on the GPU, so an operation that needs the
+ *  bitmap (text, an image, a filter, a read, a flat snapshot) sees them. */
+static void canvas_gpu_sync(Canvas *c) {
+  if (!c->gpu_dirty) return;
+  canvas_gpu_flush(c);
+  if (!c->gpu_dirty) return;
+  CompBackend *b = c->backend;
+  if (b != NULL && c->tex_cur >= 0 && c->tex_gen == c->gen) {
+    if (mt_tex_readback(b, c->tex[c->tex_cur], CGBitmapContextGetData(c->ctx),
+                        CGBitmapContextGetBytesPerRow(c->ctx))) {
+      c->gpu_dirty = 0;
+      c->gpu_unsynced = 0;
+    }
+  }
+}
+
 /** The texture an external chunk's canvas is drawn from, made current: a WebGL canvas's last
  *  IOSurface, or a 2D canvas's bitmap copied into a texture when it changed. Answers -1 when the
  *  canvas has none, and the chunk is rastered like any other. */
@@ -12024,9 +12495,13 @@ static int canvas_texture(CompBackend *b, const Cmd *cmd, CompRect *src, int *fl
   int w = (int)cv->w, h = (int)cv->h;
   if (cv->tex_w != w || cv->tex_h != h) {
     for (int k = 0; k < 2; k++) {
-      if (cv->tex_w > 0 && cv->tex[k] >= 0) {
+      // Slot 0 is the backend's white texture, never a canvas's: with the slots above starting at
+      // -1, a handle of 0 here can only mean the canvas was made before this ran, so it is left
+      // alone rather than destroyed.
+      if (cv->tex[k] > 0) {
         mt_tex_wait_idle(b, cv->tex[k]);
         b->vt->tex_destroy(b, cv->tex[k]);
+        cv->tex[k] = -1;
       }
       cv->tex[k] = mt_tex_create_rgba(b, w, h);
     }
@@ -12042,6 +12517,11 @@ static int canvas_texture(CompBackend *b, const Cmd *cmd, CompRect *src, int *fl
       return -1;
     }
   }
+  // The textures are this backend's, so a later flush or readback uses it too.
+  cv->backend = b;
+  // Draws the fills the page queued straight into the texture, so the bitmap never has to hold
+  // them and no upload follows.
+  if (cv->gpu_dirty) canvas_gpu_flush(cv);
   if (cv->tex_cur < 0 || cv->tex_gen != cv->gen) {
     const unsigned char *data = CGBitmapContextGetData(cv->ctx);
     if (data == NULL) return -1;
@@ -12177,9 +12657,9 @@ static MaskSurface *mask_surface_for(CompBackend *b, int id, int w, int h) {
     if (s->alpha_tex >= 0) b->vt->tex_destroy(b, s->alpha_tex);
     if (s->content_tex >= 0) b->vt->tex_destroy(b, s->content_tex);
     if (s->composed_tex >= 0) b->vt->tex_destroy(b, s->composed_tex);
-    s->alpha_tex = b->vt->tex_create(b, w, h);
-    s->content_tex = b->vt->tex_create(b, w, h);
-    s->composed_tex = b->vt->tex_create(b, w, h);
+    s->alpha_tex = mt_tex_create_private(b, w, h);
+    s->content_tex = mt_tex_create_private(b, w, h);
+    s->composed_tex = mt_tex_create_private(b, w, h);
     s->alpha_key = 0;
     s->w = w;
     s->h = h;
@@ -12353,11 +12833,16 @@ static int mask_split_wanted(CompBackend *b) {
  *  frame left, and presents it. Every chunk is drawn from a picture of its own current commands:
  *  one the last frame had, or one rastered now. Answers 1 when the target was drawn. */
 static int composite_frame_into(CompBackend *b, int target, double scale, int pw, int ph) {
+  // A windowed frame the presenter takes is drawn straight into the stage the presenter shows it
+  // from: that stage is the picture a damaged frame patches, so no second texture copies it.
+  int staged = target < 0 && mt_presenter_active(b);
   // A damaged frame paints the damaged region over the picture the last frame presented, instead
   // of drawing the page again; with no picture to patch, it is painted whole below.
   if (g_damage_frame) {
     g_damage_frame = 0;
-    if (g_pic_cur >= 0 && g_pic_w == pw && g_pic_h == ph) {
+    int picture = staged ? mt_stage_picture_ready(b, pw, ph)
+                         : (g_pic_cur >= 0 && g_pic_w == pw && g_pic_h == ph);
+    if (picture) {
       return composite_damaged_into(b, target, scale, pw, ph);
     }
     // A damaged list is only part of the page: drawing it as a whole frame would show the rest
@@ -12369,9 +12854,9 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
     g_win_scale = scale;
   }
   // The frame is drawn into a picture of its own first, which the window shows and a damaged
-  // frame patches next time.
-  int pic = win_pic_ensure(b, pw, ph) ? (g_pic_cur == 0 ? 1 : 0) : -1;
-  int into = pic >= 0 ? g_pic_tex[pic] : target;
+  // frame patches next time. With the presenter it is the stage the frame is presented from.
+  int pic = staged ? -1 : (win_pic_ensure(b, pw, ph) ? (g_pic_cur == 0 ? 1 : 0) : -1);
+  int into = staged ? -1 : (pic >= 0 ? g_pic_tex[pic] : target);
   CompWalk *walk = (CompWalk *)malloc(sizeof(CompWalk));
   // A mask is split into its image and its content only when this backend can composite them.
   comp_walk_set_mask_split(mask_split_wanted(b));
@@ -12641,7 +13126,7 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
     b->vt->pass_begin(b, into, pw, ph, g_background);
     if (g_flat_tex < 0 || g_flat_w != pw || g_flat_h != ph) {
       if (g_flat_tex >= 0) b->vt->tex_destroy(b, g_flat_tex);
-      g_flat_tex = b->vt->tex_create(b, pw, ph);
+      g_flat_tex = mt_tex_create_upload(b, pw, ph);
       g_flat_w = pw;
       g_flat_h = ph;
     }
@@ -12652,8 +13137,13 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
     }
   }
   free(flat);
+  if (staged && !mt_pass_open(b)) {
+    // Every stage is with the presenter: this frame drew nothing, and the next damaged frame is
+    // painted whole rather than patched over a picture that missed it.
+    mt_drop_stage_picture(b);
+  }
   b->vt->present(b);
-  if (pic >= 0) {
+  if (!staged && pic >= 0) {
     win_pic_show(b, target, g_pic_tex[pic], pw, ph);
     g_pic_cur = pic;
   }
@@ -12674,15 +13164,17 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
     for (int i = 0; chunked && i < walk->count; i++) if (g_win_keys[i] == 0) keyless++;
     fprintf(stderr, "native: composite chunks=%d tiles=%d kept=%d rastered=%d keyless=%d "
                     "external=%d rasterms=%g flat=%d fail=%d@%d info=%d full=%d flatms=%g replayms=%g "
-                    "workers=%d\n",
+                    "workers=%d empty_tiles=%d\n",
             chunked ? (walk != NULL ? walk->count : 0) : 0, g_win_tiles, kept, rastered, keyless,
             external,
             raster_ms, chunked ? 0 : 1, chunked ? 0 : comp_walk_failure(),
             chunked ? -1 : comp_walk_failure_at(), chunked ? -1 : comp_walk_failure_kind(),
-            full_chunks, flat_ms, chunked ? 0.0 : g_flat_replay_ms, g_pool_threads);
+            full_chunks, flat_ms, chunked ? 0.0 : g_flat_replay_ms, g_pool_threads,
+            g_win_empty_tiles);
     if (mask_groups > 0) {
       fprintf(stderr, "native: composite masks=%d groups=%d\n", mask_groups, g_mask_group_count);
     }
+    g_win_empty_tiles = 0;
   }
   free(walk);
   return 1;
@@ -12717,26 +13209,43 @@ static int composite_damaged_into(CompBackend *b, int target, double scale, int 
     if (by > ph) by = ph;
     if (bx > ax && by > ay) region = (CompRect){ax, ay, bx - ax, by - ay};
   }
-  if ((long)region.w * (long)region.h * 4 > (long)pw * (long)ph * 3) {
-    // Most of the frame changed: drawing the page again reuses the tiles the last frame kept,
-    // which is cheaper than rastering and copying a region that size.
-    return composite_frame_into(b, target, scale, pw, ph);
-  }
+  // A damaged list is the page clipped to the damaged rects: drawing it as a whole frame would
+  // leave everything outside them empty. Even when the region covers most of the frame, the
+  // patch is the only correct draw — the rest of the picture is what stays.
   double raster_started = now_ms();
   unsigned char *rgba = NULL;
   if (region.w > 0 && region.h > 0) {
     raster_region_rgba(scale, region, (double)pw / scale, (double)ph / scale, &rgba);
   }
   double raster_ms = now_ms() - raster_started;
-  int cur = g_pic_cur;
-  int next = cur == 0 ? 1 : 0;
-  b->vt->pass_begin(b, g_pic_tex[next], pw, ph, 0);
-  CompMatrix identity = comp_matrix_identity();
-  b->vt->draw_quad(b, g_pic_tex[cur], (CompRect){0, 0, pw, ph}, &identity, 1.0f, NULL, 0.0f);
+  // With the presenter the base is the stage the last frame was drawn into, and the patch is drawn
+  // into the stage this frame will be presented from; without it the two are the host's pictures.
+  int staged = target < 0 && mt_presenter_active(b);
+  int cur = -1, next = -1;
+  if (staged) {
+    if (!mt_stage_picture_ready(b, pw, ph)) {
+      free(rgba); // the frame is dropped: the region's pixels go with it
+      return 0;
+    }
+    b->vt->pass_begin(b, -1, pw, ph, 0);
+    if (!mt_draw_stage_picture(b)) {
+      // Every stage is with the presenter: no picture was made this frame, so the next one is
+      // painted whole rather than patched over a picture that missed this change.
+      mt_drop_stage_picture(b);
+      free(rgba); // the frame is dropped: the region's pixels go with it
+      return 0;
+    }
+  } else {
+    cur = g_pic_cur;
+    next = cur == 0 ? 1 : 0;
+    b->vt->pass_begin(b, g_pic_tex[next], pw, ph, 0);
+    CompMatrix identity = comp_matrix_identity();
+    b->vt->draw_quad(b, g_pic_tex[cur], (CompRect){0, 0, pw, ph}, &identity, 1.0f, NULL, 0.0f);
+  }
   if (rgba != NULL) {
     if (g_patch_tex < 0 || g_patch_w != region.w || g_patch_h != region.h) {
       if (g_patch_tex >= 0) b->vt->tex_destroy(b, g_patch_tex);
-      g_patch_tex = b->vt->tex_create(b, region.w, region.h);
+      g_patch_tex = mt_tex_create_upload(b, region.w, region.h);
       g_patch_w = region.w;
       g_patch_h = region.h;
     }
@@ -12748,8 +13257,10 @@ static int composite_damaged_into(CompBackend *b, int target, double scale, int 
     free(rgba);
   }
   b->vt->present(b);
-  win_pic_show(b, target, g_pic_tex[next], pw, ph);
-  g_pic_cur = next;
+  if (!staged) {
+    win_pic_show(b, target, g_pic_tex[next], pw, ph);
+    g_pic_cur = next;
+  }
   if (g_win_stats) {
     fprintf(stderr, "native: composite damage region=%d,%d %dx%d rasterms=%g rects=%d\n",
             region.x, region.y, region.w, region.h, raster_ms, g_damage_count);
