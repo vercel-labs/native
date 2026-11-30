@@ -2889,7 +2889,9 @@ function styleDescendants(el: Node, parent: Node | null, prepassEntry: PrepassNo
 /** Turned off by NATIVE_INHERITED_ONLY=0, to measure (and check pixels) with and without it. */
 const inheritedFastPathOn = process.env.NATIVE_INHERITED_ONLY !== "0";
 
-/** The properties whose change is painted and nothing else, made once from their names. */
+/** The properties whose change a box's descendants cannot see: painted values, and the ones that
+ *  move the box without inheriting. A write that moves only between these leaves every descendant's
+ *  own cascade what it was, so only the box is styled again. */
 let paintOnlyCache: Uint8Array | null = null;
 
 function paintOnlyTable(): Uint8Array {
@@ -2903,7 +2905,10 @@ function paintOnlyTable(): Uint8Array {
       n === "filter" || n === "backdrop-filter" || n === "mix-blend-mode" || n === "isolation" ||
       n.startsWith("mask") || n.startsWith("clip-path") || n.startsWith("outline") ||
       n.startsWith("text-decoration") || n.startsWith("text-emphasis") ||
-      n === "cursor" || n === "pointer-events" || n === "user-select") paint[p] = 1;
+      n === "cursor" || n === "pointer-events" || n === "user-select" ||
+      // A transform reaches a descendant's corners through layout and not through its style: the
+      // box is laid out again, but no descendant's cascade changes.
+      n === "transform" || n === "translate" || n === "rotate" || n === "scale") paint[p] = 1;
   }
   paintOnlyCache = paint;
   return paint;
@@ -2942,9 +2947,16 @@ let ancestorClassNames: Set<string> | null = null;
 /** The document mode the chain index was built for: a quirks document folds class names. */
 let chainIndexQuirks = false;
 let ancestorChainsTestMore = false;
-/** Whether an ancestor chain tests an attribute at all: the only way a rule can see an inline style
- *  from below. An id, a class prefix, a lang or a direction cannot match one. */
-let ancestorChainsTestAttrs = false;
+/** Whether any rule in the page tests the `style` attribute, on its subject or in an ancestor
+ *  chain of a descendant selector. It is the only attribute a script's inline style write can
+ *  move, so it is the only one that decides whether descendants have to be styled again. */
+let styleAttrTested = false;
+
+/** The attribute name inside an encoded attribute test ("name<sep>op<sep>want"). */
+function attrTestName(enc: string): string {
+  const at = enc.indexOf(ATTR_SEP);
+  return at < 0 ? enc : enc.slice(0, at);
+}
 /**
  * The state bits a rule tests on a compound other than its subject — an ancestor or an earlier
  * sibling — so a move of one of them can change what an element's descendants or later siblings
@@ -2962,7 +2974,7 @@ function ensureChainIndex(): void {
   chainIndexQuirks = foldNames;
   ancestorClassNames = null;
   ancestorChainsTestMore = false;
-  ancestorChainsTestAttrs = false;
+  styleAttrTested = false;
   ancestorStates = 0;
   notStates = 0;
   for (let r = 0; r < tables.ruleNots.length; r++) {
@@ -2995,11 +3007,25 @@ function ensureChainIndex(): void {
       // checked against it.
       for (const link of tables.chainClassPrefixes[r]) if (link.length > 0) { ancestorChainsTestMore = true; break; }
     }
+    if (r < tables.ruleAttrs.length) {
+      for (const enc of tables.ruleAttrs[r]) if (attrTestName(enc) === "style") { styleAttrTested = true; break; }
+    }
     if (r < tables.chainAttrs.length) {
       for (const attrs of tables.chainAttrs[r]) if (attrs.length > 0) {
         ancestorChainsTestMore = true;
-        ancestorChainsTestAttrs = true;
-        break;
+        for (const enc of attrs) if (attrTestName(enc) === "style") { styleAttrTested = true; break; }
+      }
+    }
+    // A :not() argument tests an attribute just as a plain test does, and an inline style write
+    // is exactly what `:not([style])` can see, so those tests count here too.
+    if (r < tables.chainNots.length) {
+      for (const nots of tables.chainNots[r]) for (const enc of nots) {
+        if (attrTestName(enc) === "style") { styleAttrTested = true; break; }
+      }
+    }
+    if (r < tables.chainNotSels.length) {
+      for (const sels of tables.chainNotSels[r]) for (const t of sels) {
+        if (t.indexOf("[style") >= 0) styleAttrTested = true;
       }
     }
     if (r < tables.chainLang.length) {
@@ -3009,18 +3035,10 @@ function ensureChainIndex(): void {
       for (const dir of tables.chainDir[r]) if (dir !== 0) { ancestorChainsTestMore = true; break; }
     }
     if (r < tables.chainNots.length) {
-      for (const nots of tables.chainNots[r]) if (nots.length > 0) {
-        ancestorChainsTestMore = true;
-        ancestorChainsTestAttrs = true;
-        break;
-      }
+      for (const nots of tables.chainNots[r]) if (nots.length > 0) { ancestorChainsTestMore = true; break; }
     }
     if (r < tables.chainHas.length) {
-      for (const has of tables.chainHas[r]) if (has.length > 0) {
-        ancestorChainsTestMore = true;
-        ancestorChainsTestAttrs = true;
-        break;
-      }
+      for (const has of tables.chainHas[r]) if (has.length > 0) { ancestorChainsTestMore = true; break; }
     }
   }
   // A rule whose subject holds :has() looks down at its descendants, so a state change anywhere
@@ -3076,9 +3094,9 @@ function descendantsCanSeeChange(el: Element, ident: IdentityChange, stateDelta:
   // can change what a rule below it matches even when the root's own style did not move.
   if (chainNthOfRulesExist()) return true;
   ensureChainIndex();
-  // An inline style is an attribute too, and only an attribute test can match one: a page whose
-  // chains test ids, class prefixes, langs or directions cannot see it from below.
-  if (el.styleDecl !== null && ancestorChainsTestAttrs) return true;
+  // An inline style is an attribute too, and only a rule that tests the style attribute can match
+  // one, on this element or in an ancestor chain below it.
+  if (el.styleDecl !== null && styleAttrTested) return true;
   if (ident.classes !== null && ident.classes.length > 0) {
     if (ancestorChainsTestMore) return true;
     if (ancestorClassNames !== null) {
