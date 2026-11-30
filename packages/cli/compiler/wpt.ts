@@ -1135,7 +1135,7 @@ function fetch(): void {
     if (init.status !== 0) process.exit(1);
     const remote = spawnSync("git", ["-C", WPT, "remote", "add", "origin", "https://github.com/web-platform-tests/wpt.git"], { stdio: "inherit" });
     if (remote.status !== 0) process.exit(1);
-    const first = spawnSync("git", ["-C", WPT, "fetch", "--depth", "1", "--filter=blob:none", "origin", rev], { stdio: "inherit" });
+    const first = spawnSync("git", ["-C", WPT, "fetch", "--depth", "1", "--filter=tree:0", "origin", rev], { stdio: "inherit" });
     if (first.status !== 0) process.exit(1);
   }
   // The checkout is the pinned revision, whatever it held before: fetch that one commit by hash
@@ -1144,7 +1144,7 @@ function fetch(): void {
   // history instead — slower, but it gets the commit.
   const has = spawnSync("git", ["-C", WPT, "cat-file", "-e", `${rev}^{commit}`]);
   if (has.status !== 0) {
-    const f = spawnSync("git", ["-C", WPT, "fetch", "--depth", "1", "origin", rev], { stdio: "inherit" });
+    const f = spawnSync("git", ["-C", WPT, "fetch", "--depth", "1", "--filter=blob:none", "origin", rev], { stdio: "inherit" });
     if (f.status !== 0) {
       console.warn("native wpt: the server refused a fetch of that commit; fetching the full history instead");
       const deep = spawnSync("git", ["-C", WPT, "fetch", "--unshallow", "origin"], { stdio: "inherit" });
@@ -1156,6 +1156,19 @@ function fetch(): void {
       }
     }
   }
+  // The sparse directories are set before anything is checked out, in cone mode: the checkout
+  // materialises only them, and with the fetch above keeping blobs out, a first fetch neither
+  // downloads nor writes the rest of the tree. The directories already checked out are added to
+  // rather than replaced: the checkout is shared by every native checkout on the machine, and an
+  // older one must not drop directories a newer one added.
+  const current = spawnSync("git", ["-C", WPT, "sparse-checkout", "list"], { encoding: "utf8" });
+  const dirs = new Set(SPARSE);
+  for (const line of (current.stdout ?? "").split("\n")) {
+    const dir = line.trim().replace(/^\/+|\/+$/g, "");
+    if (dir !== "") dirs.add(dir);
+  }
+  const set = spawnSync("git", ["-C", WPT, "sparse-checkout", "set", "--cone", ...[...dirs].sort()], { stdio: "inherit" });
+  if (set.status !== 0) process.exit(1);
   const co = spawnSync("git", ["-C", WPT, "-c", "advice.detachedHead=false", "checkout", rev], { stdio: "inherit" });
   if (co.status !== 0) process.exit(1);
   const head = spawnSync("git", ["-C", WPT, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
@@ -1163,14 +1176,7 @@ function fetch(): void {
     console.error(`native wpt: ${WPT} is at ${head}, not the pinned ${rev}`);
     process.exit(1);
   }
-  // Add to the directories already checked out rather than replacing them: the checkout is shared
-  // by every native checkout on the machine, and an older one must not drop directories a newer
-  // one added.
-  const current = spawnSync("git", ["-C", WPT, "sparse-checkout", "list"], { encoding: "utf8" });
-  const dirs = new Set(SPARSE.map((d) => `/${d}/`));
-  for (const line of (current.stdout ?? "").split("\n")) if (line.trim()) dirs.add(line.trim());
-  const s = spawnSync("git", ["-C", WPT, "sparse-checkout", "set", "--no-cone", ...[...dirs].sort()], { stdio: "inherit" });
-  process.exit(s.status ?? 1);
+  process.exit(0);
 }
 
 async function run(args: string[]): Promise<void> {
