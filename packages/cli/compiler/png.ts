@@ -73,11 +73,16 @@ export function readPng(file: string): Raster | null {
     }
     at += 12 + len;
   }
-  if (width === 0 || height === 0 || interlace !== 0 || (depth !== 8 && depth !== 16)) return null;
-  const bytes = depth === 16 ? 2 : 1;
+  if (width === 0 || height === 0 || interlace !== 0) return null;
   const channels = color === 0 ? 1 : color === 2 ? 3 : color === 3 ? 1 : color === 4 ? 2 : color === 6 ? 4 : 0;
-  if (channels === 0 || (color === 3 && palette === null)) return null;
-  const stride = width * channels * bytes;
+  // PNG lets grey and palette pictures pack 1, 2 or 4 bits into a byte; RGB, grey+alpha and RGBA
+  // are 8 or 16. A palette also has to fit its indices into the bit depth it names.
+  const depths = color === 0 ? [1, 2, 4, 8, 16] : color === 3 ? [1, 2, 4, 8] : [8, 16];
+  if (channels === 0 || !depths.includes(depth)) return null;
+  if (color === 3 && (palette === null || palette.length < 3 || palette.length % 3 !== 0 ||
+    palette.length / 3 > 1 << depth)) return null;
+  const bitsPerPixel = channels * depth;
+  const stride = Math.ceil(width * bitsPerPixel / 8);
   // The header promises exactly one filter byte plus a stride per row, so that is the most a valid
   // stream can hold: anything longer is a bad file, refused before it is inflated rather than
   // trimmed, and the picture itself is capped so a crafted header cannot ask for more pixels than
@@ -94,7 +99,7 @@ export function readPng(file: string): Raster | null {
   }
   if (raw.length < expected) return null;
   const pixels = new Uint8Array(stride * height);
-  const bpp = channels * bytes;
+  const bpp = Math.max(1, Math.ceil(bitsPerPixel / 8));
   for (let y = 0; y < height; y++) {
     const filter = raw[y * (stride + 1)];
     const line = raw.subarray(y * (stride + 1) + 1, y * (stride + 1) + 1 + stride);
@@ -127,48 +132,50 @@ export function readPng(file: string): Raster | null {
       : [alpha[1], alpha[3], alpha[5]]
     : null;
   const out = new Uint8Array(width * height * 4);
-  const pixelBytes = channels * bytes;
+  const maxSample = (1 << depth) - 1;
+  // The sample at channel `i` of a row. A sub-byte sample is packed most-significant bit first;
+  // grey and palette pictures are the only types that use one, so they have a single channel.
+  const sampleAt = (row: number, i: number): number => {
+    if (depth === 16) return (pixels[row + i * 2] << 8) | pixels[row + i * 2 + 1];
+    if (depth === 8) return pixels[row + i];
+    const bit = i * depth;
+    return (pixels[row + (bit >> 3)] >> (8 - depth - (bit & 7))) & maxSample;
+  };
   for (let y = 0; y < height; y++) {
     const row = y * stride;
     for (let x = 0; x < width; x++) {
       const o = (y * width + x) * 4;
-      const p = row + x * pixelBytes;
       if (color === 3) {
-        const index = pixels[p];
+        const index = sampleAt(row, x);
         out[o] = palette![index * 3];
         out[o + 1] = palette![index * 3 + 1];
         out[o + 2] = palette![index * 3 + 2];
         out[o + 3] = alpha !== null && index < alpha.length ? alpha[index] : 255;
       } else if (color === 0) {
-        const g = pixels[p];
+        const sample = sampleAt(row, x);
+        // A grey sample below eight bits is scaled to the full range, as a display reads it.
+        const g = depth === 16 ? sample >>> 8 : depth === 8 ? sample : Math.round(sample * 255 / maxSample);
         out[o] = out[o + 1] = out[o + 2] = g;
-        const sample = depth === 16 ? (pixels[p] << 8) | pixels[p + 1] : g;
         out[o + 3] = sample === transparentGray ? 0 : 255;
       } else if (color === 4) {
-        const g = pixels[p];
+        const sample = sampleAt(row, x * 2), a = sampleAt(row, x * 2 + 1);
+        const g = depth === 16 ? sample >>> 8 : sample;
         out[o] = out[o + 1] = out[o + 2] = g;
-        out[o + 3] = pixels[p + bytes];
+        out[o + 3] = depth === 16 ? a >>> 8 : a;
       } else if (color === 2) {
-        out[o] = pixels[p];
-        out[o + 1] = pixels[p + bytes];
-        out[o + 2] = pixels[p + 2 * bytes];
-        if (transparentRgb === null) {
-          out[o + 3] = 255;
-        } else if (depth === 16) {
-          const r = (pixels[p] << 8) | pixels[p + 1];
-          const g = (pixels[p + bytes] << 8) | pixels[p + bytes + 1];
-          const b = (pixels[p + 2 * bytes] << 8) | pixels[p + 2 * bytes + 1];
-          out[o + 3] = r === transparentRgb[0] && g === transparentRgb[1] &&
-            b === transparentRgb[2] ? 0 : 255;
-        } else {
-          out[o + 3] = out[o] === transparentRgb[0] && out[o + 1] === transparentRgb[1] &&
-            out[o + 2] === transparentRgb[2] ? 0 : 255;
-        }
+        const r = sampleAt(row, x * 3), g = sampleAt(row, x * 3 + 1), b = sampleAt(row, x * 3 + 2);
+        out[o] = depth === 16 ? r >>> 8 : r;
+        out[o + 1] = depth === 16 ? g >>> 8 : g;
+        out[o + 2] = depth === 16 ? b >>> 8 : b;
+        out[o + 3] = transparentRgb !== null && r === transparentRgb[0] &&
+          g === transparentRgb[1] && b === transparentRgb[2] ? 0 : 255;
       } else {
-        out[o] = pixels[p];
-        out[o + 1] = pixels[p + bytes];
-        out[o + 2] = pixels[p + 2 * bytes];
-        out[o + 3] = pixels[p + 3 * bytes];
+        const r = sampleAt(row, x * 4), g = sampleAt(row, x * 4 + 1);
+        const b = sampleAt(row, x * 4 + 2), a = sampleAt(row, x * 4 + 3);
+        out[o] = depth === 16 ? r >>> 8 : r;
+        out[o + 1] = depth === 16 ? g >>> 8 : g;
+        out[o + 2] = depth === 16 ? b >>> 8 : b;
+        out[o + 3] = depth === 16 ? a >>> 8 : a;
       }
     }
   }

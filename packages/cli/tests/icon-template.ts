@@ -11,10 +11,11 @@
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { deflateSync } from "node:zlib";
 import { appInfoOf } from "../compiler/app-info.ts";
 import { iconChoice, macIcon, platformIcon, writeIcns, MACOS_CANVAS } from "../compiler/app-icon.ts";
 import { alphaBounds, type Raster } from "../compiler/png.ts";
-import { decodePng, encodePng } from "./png.ts";
+import { chunk, decodePng, encodePng } from "./png.ts";
 
 let failed = 0;
 function check(name: string, ok: boolean, detail = ""): void {
@@ -36,6 +37,42 @@ function padded(): Buffer {
     const inside = x >= 128 && x < 384 && y >= 128 && y < 384;
     return inside ? [29, 78, 216, 255] : [0, 0, 0, 0];
   });
+}
+
+/** A picture that touches only the left edge and keeps its padding on the other three. */
+function oneEdge(): Buffer {
+  return encodePng(512, 512, (x, y) => {
+    const inside = x < 384 && y >= 128 && y < 384;
+    return inside ? [29, 78, 216, 255] : [0, 0, 0, 0];
+  });
+}
+
+/** A palette PNG at 1, 2 or 4 bits a pixel, with `index(x, y)` choosing an entry. */
+function palettePng(size: number, depth: 1 | 2 | 4, palette: readonly (readonly number[])[],
+  index: (x: number, y: number) => number, transparent: readonly number[] | null = null): Buffer {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(size, 0);
+  ihdr.writeUInt32BE(size, 4);
+  ihdr[8] = depth;
+  ihdr[9] = 3; // palette
+  const rows: Buffer[] = [];
+  const packed = Math.ceil(size * depth / 8);
+  for (let y = 0; y < size; y++) {
+    const row = Buffer.alloc(packed + 1); // filter 0, then the packed indices
+    for (let x = 0; x < size; x++) {
+      const bit = x * depth;
+      row[1 + (bit >> 3)] |= (index(x, y) & ((1 << depth) - 1)) << (8 - depth - (bit & 7));
+    }
+    rows.push(row);
+  }
+  const parts = [
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk("IHDR", ihdr),
+    chunk("PLTE", Buffer.from(palette.flat())),
+  ];
+  if (transparent !== null) parts.push(chunk("tRNS", Buffer.from(transparent)));
+  parts.push(chunk("IDAT", deflateSync(Buffer.concat(rows))), chunk("IEND", Buffer.alloc(0)));
+  return Buffer.concat(parts);
 }
 
 /** A page's app info, with `body` as its markup and any files written beside it. */
@@ -117,6 +154,41 @@ if (paddedChoice !== null && paddedChoice.raster !== null) {
     `${bounds.left}..${bounds.right}`);
   check("nothing is masked", alphaAt(img, 300, 300) > 200 && alphaAt(img, 5, 5) === 0,
     `corner alpha ${alphaAt(img, 300, 300)}`);
+}
+
+// An icon that touches one edge but keeps padding on the others is not full-bleed: its author's
+// own layout is what it should show, not a mask and inset.
+const edgeChoice = iconChoice(app((files) => {
+  files["one-edge.png"] = oneEdge();
+  return `<!doctype html><html><head>
+<link rel="icon" href="one-edge.png" sizes="512x512" type="image/png"></head><body></body></html>`;
+}), "macos");
+check("an icon touching one edge keeps its own padding",
+  edgeChoice !== null && edgeChoice.raster !== null && !edgeChoice.template,
+  edgeChoice === null ? "no choice" : `template ${edgeChoice.template}`);
+
+// A palette PNG at 1, 2 or 4 bits is a valid icon, and macOS still gets an .icns from it.
+for (const [depth, palette, colour] of [
+  [1, [[0, 0, 0], [60, 180, 60]], [60, 180, 60]],
+  [2, [[0, 0, 0], [200, 30, 30], [0, 0, 0], [0, 0, 0]], [200, 30, 30]],
+  [4, [[0, 0, 0], [29, 78, 216], [250, 250, 250], [0, 0, 0]], [29, 78, 216]],
+] as const) {
+  const bytes = palettePng(512, depth, palette, (x) => (x < 256 ? 0 : 1));
+  const choice = iconChoice(app((files) => {
+    files["palette.png"] = bytes;
+    return `<!doctype html><html><head>
+<link rel="icon" href="palette.png" sizes="512x512" type="image/png"></head><body></body></html>`;
+  }), "macos");
+  check(`a ${depth}-bit palette icon is read`, choice !== null && choice.raster !== null,
+    choice === null ? "no choice" : "raster null");
+  if (choice !== null && choice.raster !== null) {
+    const img = icnsPicture(writeIcns(macIcon(choice.raster, choice.template)));
+    check(`its ${depth}-bit .icns carries the palette colour`,
+      Math.abs(img.rgba[(512 * MACOS_CANVAS + 800) * 4] - colour[0]) < 4 &&
+      Math.abs(img.rgba[(512 * MACOS_CANVAS + 800) * 4 + 1] - colour[1]) < 4 &&
+      Math.abs(img.rgba[(512 * MACOS_CANVAS + 800) * 4 + 2] - colour[2]) < 4,
+      `pixel ${[...img.rgba.slice((512 * MACOS_CANVAS + 800) * 4, (512 * MACOS_CANVAS + 800) * 4 + 3)]}`);
+  }
 }
 
 // Stating the purpose is the opt-out: an explicit `any` full-bleed icon is not templated.

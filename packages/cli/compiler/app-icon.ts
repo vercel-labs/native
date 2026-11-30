@@ -67,15 +67,17 @@ export function iconChoice(info: AppInfo, platform: IconPlatform): IconChoice | 
 /**
  * Whether the icon gets the platform template. A maskable icon is drawn full-bleed for a mask, so
  * it always does. An `any` icon does when its author left the purpose unstated and the picture is
- * full-bleed (its visible pixels reach within 2% of every edge); otherwise the author's own
- * padding is the layout, and the picture is used as it is.
+ * full-bleed: its visible pixels reach within 2% of every edge. An icon touching one edge but
+ * padded elsewhere keeps its own layout, since its padding is what the author drew.
  */
 export function usesTemplate(icon: AppIcon, raster: Raster | null): boolean {
   if (icon.purposes.includes("maskable")) return true;
   if (icon.purposeStated) return false;
   if (raster === null) return false;
   const bounds = alphaBounds(raster);
-  const margin = Math.min(
+  // Full-bleed means every edge, so the widest margin decides; one edge that touches says nothing
+  // about the other three.
+  const margin = Math.max(
     bounds.left, bounds.top, raster.width - bounds.right, raster.height - bounds.bottom,
   ) / Math.min(raster.width, raster.height);
   return margin < 0.02;
