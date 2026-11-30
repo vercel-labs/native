@@ -1128,15 +1128,33 @@ function fetch(): void {
   const rev = pinnedRevision();
   if (!existsSync(WPT)) {
     mkdirSync(dirname(WPT), { recursive: true });
-    const c = spawnSync("git", ["clone", "--filter=blob:none", "--no-checkout", "--sparse", "https://github.com/web-platform-tests/wpt.git", WPT], { stdio: "inherit" });
-    if (c.status !== 0) process.exit(1);
+    // An empty repository with one shallow, blobless fetch of the pinned commit: one commit and
+    // no file contents until the sparse checkout asks for them, so a first fetch downloads neither
+    // the repository's history nor the files of the directories it doesn't take.
+    const init = spawnSync("git", ["init", "-q", WPT], { stdio: "inherit" });
+    if (init.status !== 0) process.exit(1);
+    const remote = spawnSync("git", ["-C", WPT, "remote", "add", "origin", "https://github.com/web-platform-tests/wpt.git"], { stdio: "inherit" });
+    if (remote.status !== 0) process.exit(1);
+    const first = spawnSync("git", ["-C", WPT, "fetch", "--depth", "1", "--filter=blob:none", "origin", rev], { stdio: "inherit" });
+    if (first.status !== 0) process.exit(1);
   }
-  // The checkout is the pinned revision, whatever it held before: fetch that commit by hash when
-  // it isn't here already (a shallow fetch of one commit is small), then check it out.
+  // The checkout is the pinned revision, whatever it held before: fetch that one commit by hash
+  // when it isn't here already. A server that refuses a request for a commit it didn't advertise
+  // ("Server does not allow request for unadvertised object") is answered by fetching the whole
+  // history instead — slower, but it gets the commit.
   const has = spawnSync("git", ["-C", WPT, "cat-file", "-e", `${rev}^{commit}`]);
   if (has.status !== 0) {
     const f = spawnSync("git", ["-C", WPT, "fetch", "--depth", "1", "origin", rev], { stdio: "inherit" });
-    if (f.status !== 0) process.exit(1);
+    if (f.status !== 0) {
+      console.warn("native wpt: the server refused a fetch of that commit; fetching the full history instead");
+      const deep = spawnSync("git", ["-C", WPT, "fetch", "--unshallow", "origin"], { stdio: "inherit" });
+      if (deep.status !== 0) spawnSync("git", ["-C", WPT, "fetch", "origin"], { stdio: "inherit" });
+      const again = spawnSync("git", ["-C", WPT, "cat-file", "-e", `${rev}^{commit}`]);
+      if (again.status !== 0) {
+        console.error(`native wpt: ${rev} is not in ${WPT} and the server did not offer it`);
+        process.exit(1);
+      }
+    }
   }
   const co = spawnSync("git", ["-C", WPT, "-c", "advice.detachedHead=false", "checkout", rev], { stdio: "inherit" });
   if (co.status !== 0) process.exit(1);
