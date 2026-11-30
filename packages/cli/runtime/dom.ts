@@ -9881,6 +9881,7 @@ export class HTMLSelectElement extends HTMLElement {
   }
   /** The option whose id or name attribute is `name`; an empty name names nothing. */
   namedItem(name: string): HTMLOptionElement | null {
+    if (String(name) === "") return null;
     for (const o of this.options) {
       if (o.getAttribute("id") === name || o.getAttribute("name") === name) return o;
     }
