@@ -5795,7 +5795,18 @@ static size_t replay_range(Replay *r, size_t i) {
       } else {
         Box b = snapped_for_ctm(cr, c->x, c->y, c->w, c->h, r->transforms > 0);
         cairo_new_path(cr);
-        fill_box_clamped(cr, b);
+        // A rect whose sides no longer line up with the device pixels — a rotation or skew — has
+        // antialiased edges like any other path, and filling it directly leaves the same
+        // one-unit-low blend over a background of its own colour. An axis-aligned rect covers
+        // whole pixels and keeps the direct path.
+        cairo_matrix_t rm;
+        cairo_get_matrix(cr, &rm);
+        if (fabs(rm.xy) > 1e-9 || fabs(rm.yx) > 1e-9) {
+          cairo_rectangle(cr, b.x, b.y, b.w, b.h);
+          if (!fill_path_rounded(cr)) cairo_fill(cr);
+        } else {
+          fill_box_clamped(cr, b);
+        }
       }
     } else if (c->kind == CMD_FILL_ROUND) {
       set_fill(cr, c->color);
