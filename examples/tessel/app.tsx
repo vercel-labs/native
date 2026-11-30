@@ -436,6 +436,7 @@ function App() {
       slide = false;
       setWritten(WRITTEN);
       setTesting(false);
+      place.textContent = "Ln " + String(BEFORE.length + WRITTEN + 1) + ", Col 1";
     }
 
     function endLine(line: number): void {
@@ -522,7 +523,10 @@ function App() {
       if (changed) drawMinimap(minimap, folded, live, live, editor.rows.length);
     }
 
+    // R replays the stream, unless the key is being typed into a field.
     function onKey(event: KeyboardEvent): void {
+      const target = event.target as HTMLElement | null;
+      if (target !== null && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) return;
       if (event.key === "r" || event.key === "R") reset();
     }
 
