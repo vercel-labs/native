@@ -10,9 +10,46 @@ import type { ContentContext, Decl } from "./types.ts";
 
 export const CONTENT_SEP = "\u0001";
 
+// The record joins its items with U+0001 and its counter fields with U+0002, so page text cannot
+// carry either character as it stands. Text goes in through escapeRecord and comes out through
+// unescapeRecord, which keeps it exact — the page's own control characters survive to the
+// computed value and the painted box, which is what Chrome shows — while the separators in the
+// record mean only what the format means. ESC itself is escaped first, so the escape sequences
+// can never be forged by page text.
+const ESC = "\uE000";
+
+/** Page text as the record stores it. */
+function escapeRecord(text: string): string {
+  let out = "";
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === ESC) out += ESC + "1";
+    else if (ch === CONTENT_SEP) out += ESC + "2";
+    else if (ch === "\u0002") out += ESC + "3";
+    else out += ch;
+  }
+  return out;
+}
+
+/** The page text a stored item holds, with the record's escaping undone. */
+function unescapeRecord(text: string): string {
+  let out = "";
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === ESC && i + 1 < text.length) {
+      const code = text[i + 1];
+      if (code === "1") { out += ESC; i++; continue; }
+      if (code === "2") { out += CONTENT_SEP; i++; continue; }
+      if (code === "3") { out += "\u0002"; i++; continue; }
+    }
+    out += ch;
+  }
+  return out;
+}
+
 /** The encoded item list for one string item. */
 export function textItem(text: string): string {
-  return "t" + text;
+  return "t" + escapeRecord(text);
 }
 
 /** The encoded item list for one attr(name) item. */
@@ -26,12 +63,12 @@ const FIELD = "\u0002";
 
 /** The encoded item for `counter(name)` or `counter(name, style)`. */
 export function counterItem(name: string, style: number): string {
-  return "c" + name + FIELD + style;
+  return "c" + escapeRecord(name) + FIELD + style;
 }
 
 /** The encoded item for `counters(name, separator)` or `counters(name, separator, style)`. */
 export function countersItem(name: string, separator: string, style: number): string {
-  return "s" + name + FIELD + separator + FIELD + style;
+  return "s" + escapeRecord(name) + FIELD + escapeRecord(separator) + FIELD + style;
 }
 
 /** What a counter item resolves its counters through: the stack of a name, innermost last. */
@@ -48,16 +85,16 @@ export function contentText(encoded: string, attribute: (name: string) => string
   for (const item of encoded.split(CONTENT_SEP)) {
     const kind = item.slice(0, 1);
     const value = item.slice(1);
-    if (kind === "t") out += value;
+    if (kind === "t") out += unescapeRecord(value);
     else if (kind === "a") {
-      const v = attribute(value);
+      const v = attribute(unescapeRecord(value));
       if (v !== null) out += v;
     } else if (kind === "c") {
       const f = value.split(FIELD);
-      if (counter !== undefined) out += counter(f[0], Number(f[1]), null);
+      if (counter !== undefined) out += counter(unescapeRecord(f[0]), Number(f[1]), null);
     } else if (kind === "s") {
       const f = value.split(FIELD);
-      if (counter !== undefined) out += counter(f[0], Number(f[2]), f[1]);
+      if (counter !== undefined) out += counter(unescapeRecord(f[0]), Number(f[2]), unescapeRecord(f[1]));
     }
   }
   return out;
@@ -72,26 +109,37 @@ export function contentCss(encoded: string, attribute: (name: string) => string 
   for (const item of encoded.split(CONTENT_SEP)) {
     const kind = item.slice(0, 1);
     const value = item.slice(1);
-    if (kind === "t") parts.push(quote(value));
+    if (kind === "t") parts.push(quote(unescapeRecord(value)));
     else if (kind === "a") {
-      const v = attribute(value);
+      const v = attribute(unescapeRecord(value));
       parts.push(quote(v === null ? "" : v));
     } else if (kind === "c") {
       const f = value.split(FIELD);
       const style = Number(f[1]);
-      parts.push(style === P.LST_DECIMAL ? `counter(${f[0]})` : `counter(${f[0]}, ${counterStyleName(style)})`);
+      parts.push(style === P.LST_DECIMAL ? `counter(${unescapeRecord(f[0])})` : `counter(${unescapeRecord(f[0])}, ${counterStyleName(style)})`);
     } else if (kind === "s") {
       const f = value.split(FIELD);
       const style = Number(f[2]);
-      parts.push(`counters(${f[0]}, ${quote(f[1])}${style === P.LST_DECIMAL ? "" : ", " + counterStyleName(style)})`);
+      parts.push(`counters(${unescapeRecord(f[0])}, ${quote(unescapeRecord(f[1]))}${style === P.LST_DECIMAL ? "" : ", " + counterStyleName(style)})`);
     }
   }
   return parts.join(" ");
 }
 
-/** A CSS string literal, with quotes and backslashes escaped. */
+/** A CSS string literal, as CSSOM serializes one: quotes and backslashes escaped, and a control
+ *  character as its hex escape with a space after it, which is how Chrome 158 writes U+0001 and
+ *  U+0002 (`"A\1 B\2 C"`). */
 function quote(s: string): string {
-  return '"' + s.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\a ") + '"';
+  let out = '"';
+  for (const ch of s) {
+    const code = ch.charCodeAt(0);
+    if (ch === '"') out += '\\"';
+    else if (ch === "\\") out += "\\\\";
+    else if (ch === "\n") out += "\\a ";
+    else if (code < 0x20 || code === 0x7f) out += "\\" + code.toString(16) + " ";
+    else out += ch;
+  }
+  return out + '"';
 }
 
 /** Reads one CSS escape at `i` (a backslash), as [text, index after it]. */
