@@ -19,6 +19,12 @@ const log = (s: string): void => { console.log(s); };
 for (const q of ["", " ", "all", " all , all ", " ( color  )  ", " ( color   ", "color)", " foo,", ",", "(min-resolution: calc(1x))", "(resolution: calc(1x + 2x))", "(resolution: calc(6x / 2))", "screen and (min-width: 10px)"]) {
   log(JSON.stringify(q) + " -> " + JSON.stringify(matchMedia(q).media));
 }
+// A serialized query is asked again: it has to match the way the original did.
+for (const q of ["(min-aspect-ratio: calc(400/600))", "(max-aspect-ratio: calc(400/600))", "(min-width: calc(10em + 2px))"]) {
+  const first = matchMedia(q);
+  const again = matchMedia(first.media);
+  log(JSON.stringify(q) + " -> " + JSON.stringify(first.media) + " again " + (first.matches === again.matches));
+}
 `;
 
 const EXPECTED_LOG = [
@@ -35,6 +41,9 @@ const EXPECTED_LOG = [
   '"(resolution: calc(1x + 2x))" -> "(resolution: calc(3dppx))"',
   '"(resolution: calc(6x / 2))" -> "(resolution: calc(3dppx))"',
   '"screen and (min-width: 10px)" -> "screen and (min-width: 10px)"',
+  '"(min-aspect-ratio: calc(400/600))" -> "(min-aspect-ratio: calc(400/600))" again true',
+  '"(max-aspect-ratio: calc(400/600))" -> "(max-aspect-ratio: calc(400/600))" again true',
+  '"(min-width: calc(10em + 2px))" -> "(min-width: calc(10em + 2px))" again true',
 ];
 
 let failed = 0;

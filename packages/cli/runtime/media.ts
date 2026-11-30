@@ -431,10 +431,12 @@ function resolutionCalc(text: string): string | null {
 function serializeValue(name: string, text: string): string | null {
   const t = squeeze(text);
   if (t === "") return "";
-  const calc = resolutionCalc(t);
-  if (calc !== null) return calc;
-  if (name === "resolution" || name === "-webkit-device-pixel-ratio") {
-    return t;
+  // Only a resolution's numbers are folded into dppx: a ratio or a length keeps the calc() it was
+  // written with, so re-reading the serialized query matches the same way.
+  const bare = name.startsWith("min-") || name.startsWith("max-") ? name.slice(4) : name;
+  if (bare === "resolution" || bare === "-webkit-device-pixel-ratio") {
+    const calc = resolutionCalc(t);
+    return calc === null ? t : calc;
   }
   return t;
 }
