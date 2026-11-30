@@ -2981,8 +2981,11 @@ export class Node extends EventTarget {
     return s === "" ? this.ownText : s;
   }
   set textContent(value: any) {
+    // DOMString: whatever is assigned becomes text, a number included, and null is the empty
+    // string.
+    const text = value === null || value === undefined ? "" : String(value);
     if (this.nodeType === 3 || this.nodeType === 8) {
-      this.setText(value);
+      this.setText(text);
       return;
     }
     // As in a browser, ::before and ::after survive: they're generated from style, not content.
@@ -3001,8 +3004,8 @@ export class Node extends EventTarget {
     this.kids = pseudo;
     this.ownText = "";
     let fresh: Text | null = null;
-    if (value !== "") {
-      const t = new Text(value);
+    if (text !== "") {
+      const t = new Text(text);
       t.parentNode = this;
       // The text follows the marker and ::before, and comes before ::after.
       let at = 0;
@@ -3288,6 +3291,9 @@ export class Node extends EventTarget {
     if (!atomicMove && wasConnected && focusState.el !== null && !focusState.el.isConnected) setFocus(null);
     // A popover that leaves the document closes, going away from the screen it was on.
     if (wasConnected && openPopoverCount > 0) hidePopoversIn(child);
+    // A dialog that leaves it drops off the top layer, its backdrop with it. A move keeps it
+    // there: moveBefore() carries the state of the subtree it moves.
+    if (!atomicMove && wasConnected && topLayer.length > 0) dropTopLayerIn(child);
     if (wasConnected && CUSTOM_DEFS > 0) disconnectedSubtree(child);
     if (wasConnected && svgDetach.fn !== null) svgDetach.fn(child);
     // A transition doesn't survive the element leaving the document: it is canceled there.
@@ -3382,6 +3388,7 @@ export class Node extends EventTarget {
     this.kids = pseudo;
     this.ownText = "";
     if (wasConnected && openPopoverCount > 0) for (const c of removed) hidePopoversIn(c);
+    if (wasConnected && topLayer.length > 0) for (const c of removed) dropTopLayerIn(c);
     if (wasConnected && CUSTOM_DEFS > 0) for (const c of removed) disconnectedSubtree(c);
     if (wasConnected && svgDetach.fn !== null) for (const c of removed) svgDetach.fn(c);
     // One childList record carries both sides: replace all is a single mutation, as a browser
@@ -4066,6 +4073,10 @@ function refreshLiveCollections(): void {
 /** Forgets the collections of the page that just ended (the WPT runner reuses the process). */
 export function clearLiveCollections(): void {
   liveHead = null;
+  // A page's user activation is the page's: the runner's next page starts with no gesture behind
+  // it, as navigator.userActivation.hasBeenActive then reports.
+  activationEver = false;
+  activationAt = -1;
   // The labels lists a page handed out belong to that page: a runner's next page starts with
   // none, so a previous page's controls are not retained and refreshed on every mutation.
   labelLists.clear();
@@ -4608,6 +4619,43 @@ function makeFocusGroupList(el: Element): FocusGroupTokenList {
   list.el = el;
   list.owner = el;
   return list;
+}
+
+/** Whether a box is rendered: nothing above it, or on it, says display: none or hides its
+ *  contents with content-visibility. A picker can't open for a field the page doesn't draw. */
+function isBeingRendered(el: Element): boolean {
+  // A detached box is not rendered at all, and a shadow tree's box is rendered as its host is.
+  if (!el.isConnected) return false;
+  // A call from a page's script can come before the frame that would compute its styles, and a
+  // style it just wrote is only laid out then: read the page as a browser has when the call runs.
+  flushLayoutHook();
+  let n: Node | null = el;
+  while (n !== null) {
+    if (n instanceof Element) {
+      if (n.sv[P.P_DISPLAY] === P.D_NONE) return false;
+      if (n !== el && n.sv[P.P_CONTENT_VISIBILITY] === P.CV_HIDDEN) return false;
+    }
+    // A shadow tree's root has no parent: what contains it is its host, whose own rendering
+    // decides.
+    if (n instanceof ShadowRoot) { n = n.host; continue; }
+    n = n.parentNode;
+  }
+  return true;
+}
+
+/** Whether `el` is an option a list box draws, which takes focus itself in a browser: a click or
+ *  a script puts the active element on the option. A menu's options are only drawn in its picker. */
+function optionInListBox(el: Element): boolean {
+  if (!(el instanceof HTMLOptionElement)) return false;
+  // Nothing in an inert subtree takes focus, and a disabled field, disabled group or disabled
+  // option takes no focus either.
+  if (el.inertRoot() !== null) return false;
+  let p: Node | null = el.parentNode;
+  while (p !== null && !(p instanceof HTMLSelectElement)) {
+    if (p instanceof HTMLOptGroupElement && p.disabled) return false;
+    p = p.parentNode;
+  }
+  return p !== null && p.isListBox && !p.disabled && !el.disabled;
 }
 
 export class Element extends Node {
@@ -5303,6 +5351,7 @@ export class Element extends Node {
         noteSheetAttr(this, key, text);
         if (key === "for") refreshAllLabels();
         if (key === "focusgroup") this.syncFocusGroup();
+        if (key === "autofocus" && this.isConnected) queueAutofocus(this);
       }
     }
   }
@@ -6173,6 +6222,9 @@ export class Element extends Node {
     if (tag === "a" || tag === "area") return this.hasAttribute("href") && !this.hasAttribute("disabled");
     if (tag === "input" || tag === "select" || tag === "textarea" || tag === "button" ||
       tag === "iframe" || tag === "summary") return !this.hasAttribute("disabled");
+    // An open dialog takes the focus, which is where its focusing steps put it when nothing
+    // inside can take it.
+    if (tag === "dialog") return this.hasAttribute("open");
     return false;
   }
 
@@ -6211,7 +6263,7 @@ export class Element extends Node {
    */
   focus(options?: { preventScroll?: boolean; focusVisible?: boolean }): void {
     // An element outside the document takes no focus; a browser leaves the active element alone.
-    if (this.isFocusable && this.isConnected) setFocus(this, options?.focusVisible);
+    if ((this.isFocusable || optionInListBox(this)) && this.isConnected) setFocus(this, options?.focusVisible);
   }
   blur(): void {
     if (focusState.el === this) setFocus(null);
@@ -7519,11 +7571,66 @@ export class HTMLDetailsElement extends HTMLElement {
   }
 }
 
+/** The element a dialog took the focus from, for close() to give it back. */
+const DIALOG_PREVIOUS = new WeakMap<HTMLDialogElement, Element | null>();
+
+/**
+ * The focusing steps a dialog runs when show() or showModal() opens it: the dialog itself when
+ * it carries an autofocus attribute, else the first descendant with one that can take the focus,
+ * else the first descendant Tab reaches, else the first that can take the focus at all, else the
+ * dialog itself. A dialog that is inert, hidden or without a box runs none and changes nothing,
+ * and the focus keeps where it had been.
+ */
+function dialogFocusingSteps(d: HTMLDialogElement): void {
+  // The box decides whether the dialog and its children can take the focus at all, and the style
+  // of the newly open dialog is not worked out yet.
+  flushLayoutHook();
+  if (d.inertRoot() !== null || hiddenByStyle(d) || !isRenderedForFocus(d)) return;
+  const focusable: Element[] = [];
+  const keyboardFocusable: Element[] = [];
+  let autofocus: Element | null = null;
+  const walk = (n: Node): void => {
+    for (const k of n.kids) {
+      if (!k.isElementNode || k.pseudoKind !== P.PE_NONE) continue;
+      const el = k as Element;
+      if (el.sv[P.P_DISPLAY] === P.D_NONE) continue;
+      if (el.isFocusable && isRenderedForFocus(el)) {
+        focusable.push(el);
+        if (el.isTabbable) keyboardFocusable.push(el);
+        if (autofocus === null && el.hasAttribute("autofocus")) autofocus = el;
+      }
+      walk(el);
+    }
+  };
+  walk(d);
+  const from = focusState.el;
+  if (from === null || (from !== d && !shadowIncludingContains(d, from))) DIALOG_PREVIOUS.set(d, from);
+  // The dialog's own autofocus attribute names it, ahead of anything inside. Otherwise the focus
+  // goes to the autofocus element, else the first element Tab reaches, else the first element
+  // that can take the focus at all, else the dialog itself.
+  if (d.hasAttribute("autofocus")) setFocus(d);
+  else if (autofocus !== null) setFocus(autofocus);
+  else if (keyboardFocusable.length > 0) setFocus(keyboardFocusable[0]);
+  else if (focusable.length > 0) setFocus(focusable[0]);
+  else setFocus(d);
+}
+
+/** The dialogs showing modally: a dialog that leaves its document stops being one. */
+const MODAL_DIALOGS = new WeakMap<HTMLDialogElement, boolean>();
+
 export class HTMLDialogElement extends HTMLElement {
   get [Symbol.toStringTag](): string { return "HTMLDialogElement"; }
+  /** What close() was given, kept off the IDL attribute so close() never runs a script's setter. */
+  private returnVal = "";
   /** What close() was given, which a script reads after the dialog closes. */
-  returnValue = "";
-  private modal = false;
+  get returnValue(): string {
+    return this.returnVal;
+  }
+  set returnValue(value: any) {
+    // The attribute is a DOMString: null spells "null", and a number its digits.
+    this.returnVal = value === null ? "null" : String(value);
+  }
+
 
   constructor(id: string = "", text: string = "", rules: readonly number[] = [], states: number = 0, inline: boolean = false) {
     super();
@@ -7534,50 +7641,63 @@ export class HTMLDialogElement extends HTMLElement {
   }
   set open(value: boolean) {
     setAttributeFlag(this, "open", value);
-    if (!value && this.modal) {
-      this.modal = false;
+    if (!value && this.isModal) {
+      MODAL_DIALOGS.set(this, false);
       removeFromTopLayer(this);
     }
   }
   /** Whether showModal() opened it, which puts it on top with a ::backdrop under it. */
   get isModal(): boolean {
-    return this.modal;
+    return MODAL_DIALOGS.get(this) === true;
   }
   /**
    * Shows the dialog non-modally. An already-open non-modal dialog stays as it is; a modal one
    * can't become non-modal without closing first.
    */
   show(): void {
-    if (this.modal) {
+    if (this.isModal) {
       throw new Error("InvalidStateError: Failed to execute 'show' on 'HTMLDialogElement': The dialog is already open as a modal dialog.");
     }
     if (this.open) return;
     this.open = true;
+    dialogFocusingSteps(this);
   }
   /** Shows the dialog as a modal dialog, on top of the page with a ::backdrop under it. */
   showModal(): void {
     if (this.open) {
       // A dialog already showing modally stays as it is; one showing non-modally can't become modal.
-      if (this.modal) return;
+      if (this.isModal) return;
       throw new Error("InvalidStateError: Failed to execute 'showModal' on 'HTMLDialogElement': The dialog is already open.");
     }
     if (!this.isConnected) {
       throw new Error("InvalidStateError: Failed to execute 'showModal' on 'HTMLDialogElement': The dialog is not in a document.");
     }
     this.open = true;
-    this.modal = true;
+    MODAL_DIALOGS.set(this, true);
     addToTopLayer(this);
+    dialogFocusingSteps(this);
   }
   /**
    * Closes the dialog. A close event is queued as a task, so a handler never runs inside the call
    * that closed the dialog.
    */
   close(returnValue?: string): void {
-    if (returnValue !== undefined) this.returnValue = returnValue;
+    // A dialog that is not open has nothing to shut: the steps stop before the return value moves.
     if (!this.open) return;
+    if (returnValue !== undefined) this.returnVal = returnValue === null ? "null" : String(returnValue);
+    const focused = focusState.el;
+    // The focus the dialog still holds goes back where the dialog took it from; a focus the page
+    // moved out of the dialog stays where it is.
+    const held = focused !== null && shadowIncludingContains(this, focused);
+    const back = DIALOG_PREVIOUS.get(this) ?? null;
+    DIALOG_PREVIOUS.set(this, null);
     this.open = false;
-    this.modal = false;
+    MODAL_DIALOGS.set(this, false);
     removeFromTopLayer(this);
+    if (held) {
+      if (back !== null && back.isConnected && back.isFocusable && !hiddenByStyle(back) && isRenderedForFocus(back)) setFocus(back);
+      else setFocus(null);
+    }
     Promise.resolve().then(() => dispatch(trusted(new Event("close")), this));
   }
 }
@@ -9505,6 +9625,26 @@ export class HTMLSelectElement extends HTMLElement {
   get length(): number {
     return this.options.length;
   }
+  /** Opens the field's picker, as a click on the closed field does, with the checks a browser
+   *  makes: a disabled field, one the page doesn't render, and a call with no user gesture each
+   *  throw their own error. A list box draws its own options in the page and has no picker. */
+  showPicker(): void {
+    if (controlDisabled(this)) {
+      throw new Error("InvalidStateError: Failed to execute 'showPicker' on 'HTMLSelectElement': The select is disabled.");
+    }
+    // A call with no gesture is refused first, whatever else is wrong with the field: Chrome
+    // answers NotAllowedError for a hidden field too when no activation is behind the call.
+    if (!hasTransientActivation()) {
+      throw new Error("NotAllowedError: Failed to execute 'showPicker' on 'HTMLSelectElement': A user gesture is required.");
+    }
+    if (!isBeingRendered(this)) {
+      throw new Error("NotSupportedError: Failed to execute 'showPicker' on 'HTMLSelectElement': The select is not being rendered.");
+    }
+    // A gesture opens one picker: the next call has to wait for another.
+    consumeUserActivation();
+    if (this.isListBox) return;
+    openSelectMenu(this);
+  }
   /** Whether the field is a list box — `multiple`, or a `size` over one row — rather than a menu. */
   get isListBox(): boolean {
     return this.multiple || this.size > 1;
@@ -10854,7 +10994,69 @@ function disconnectedSubtree(node: Node): void {
 }
 
 /** Calls an element's connectedCallback if it has one. */
+/** Adds an element to the document's autofocus candidates: the next frame focuses the first one
+ *  that can take focus. A reinserted element joins at the end again, as a browser's does. */
+function queueAutofocus(el: Element): void {
+  const doc = document;
+  const list = doc.autofocusCandidates;
+  const at = list.indexOf(el);
+  if (at >= 0) list.splice(at, 1);
+  list.push(el);
+  autofocusDirty = true;
+}
+
+/** Queues every autofocus attribute in a subtree that has just joined the document. */
+function queueAutofocusSubtree(el: Element): void {
+  if (el.isConnected && el.hasAttribute("autofocus")) queueAutofocus(el);
+  for (const kid of el.kids) if (kid instanceof Element) queueAutofocusSubtree(kid);
+}
+
+/** Whether a candidate is waiting; the frame loop asks before running the flush. */
+let autofocusDirty = false;
+
+export function hasAutofocusCandidates(): boolean {
+  return autofocusDirty;
+}
+
+/**
+ * Flushes the document's autofocus candidates, as a browser does once per rendering update: the
+ * first candidate that is in the document and can take focus takes it, and the rest are dropped.
+ * A candidate that cannot take focus yet stays queued, so one that becomes focusable before the
+ * next frame still gets its turn.
+ */
+export function flushAutofocus(): boolean {
+  if (!autofocusDirty) return false;
+  autofocusDirty = false;
+  const doc = document;
+  const list = doc.autofocusCandidates;
+  if (list.length === 0) return false;
+  doc.autofocusCandidates = [];
+  for (const el of list) {
+    if (!el.isConnected) continue;
+    // A candidate that is hidden or cannot take focus at this flush is dropped with the rest: it
+    // does not wait for a later frame, though it still counts if it can take focus before the
+    // first flush, as a script that makes it focusable while the page parses does.
+    if (!el.isFocusable || !isRenderedForFocus(el)) continue;
+    setFocus(el, false);
+    return true;
+  }
+  return false;
+}
+
+/** Queues the autofocus attributes a mounted page begins with, in tree order: the order a browser's
+ *  parse sees them, before the page's scripts run. */
+export function queueInitialAutofocus(): void {
+  const root = document.documentElement;
+  if (root === null) return;
+  const walk = (el: Element): void => {
+    if (el.hasAttribute("autofocus")) queueAutofocus(el);
+    for (const kid of el.kids) if (kid instanceof Element) walk(kid);
+  };
+  walk(root);
+}
+
 function fireConnected(el: Element): void {
+  if (el.hasAttribute("autofocus")) queueAutofocus(el);
   if (el.hooks === null || !el.hooks.connected) return;
   const callbacks = el as unknown as CustomElementCallbacks;
   if (typeof callbacks.connectedCallback === "function") callbacks.connectedCallback();
@@ -12220,10 +12422,19 @@ let activationAt = -1;
 /** How long a gesture keeps counting, the way a browser's transient activation does. */
 const ACTIVATION_WINDOW_MS = 5000;
 
+/** Whether a gesture has ever taken place, as navigator.userActivation.hasBeenActive reports. */
+let activationEver = false;
+
 /** Records a user gesture at the input path: a press or a key the host delivered, never an event
  *  a script dispatched (document.createEvent, element.click() and dispatchEvent are not gestures). */
 export function noteUserActivation(): void {
   activationAt = performance.now();
+  activationEver = true;
+}
+
+/** Whether the page has had a user gesture at all, for navigator.userActivation.hasBeenActive. */
+export function hasEverActivated(): boolean {
+  return activationEver;
 }
 
 /** Spends the current gesture: a transient activation opens at most one window, as a browser's
@@ -12512,6 +12723,18 @@ function hiddenByStyle(el: Element): boolean {
   return false;
 }
 
+/** Whether `el` is the node itself or inside it, shadow trees included: a focus inside a
+ *  descendant's shadow tree still belongs to the dialog around it. */
+function shadowIncludingContains(root: Node, el: Node): boolean {
+  let n: Node | null = el;
+  while (n !== null) {
+    if (n === root) return true;
+    if (n instanceof ShadowRoot) n = n.host;
+    else n = n.parentNode;
+  }
+  return false;
+}
+
 export function setFocus(el: Element | null, visible?: boolean): void {
   const prev = focusState.el;
   const ring = el !== null && (visible ?? (alwaysFocusVisible(el) || lastInput !== "pointer"));
@@ -12653,6 +12876,16 @@ function hidePopoverNow(el: Element, honorCancel: boolean = true): void {
 }
 
 /** Hides the popovers in a subtree that is leaving the document, as removing one does. */
+/** Takes a subtree leaving the document off the top layer: a modal dialog that leaves no longer
+ *  paints above the page, its ::backdrop included, and stays open as a non-modal dialog when it
+ *  comes back, as in a browser. */
+function dropTopLayerIn(node: Node): void {
+  if (topLayer.length === 0) return;
+  if (node instanceof HTMLDialogElement) MODAL_DIALOGS.set(node, false);
+  if (node instanceof Element && node.pseudoKind === P.PE_NONE) removeFromTopLayer(node);
+  for (const c of node.kids) if (c.pseudoKind === P.PE_NONE) dropTopLayerIn(c);
+}
+
 function hidePopoversIn(node: Node): void {
   if (node.isElementNode && (node.state & P.S_POPOVER_OPEN) !== 0) hidePopoverNow(node as Element, false);
   for (const c of node.kids) if (c.pseudoKind === P.PE_NONE) hidePopoversIn(c);
@@ -15753,6 +15986,9 @@ export class Document extends Node {
   private impl: DOMImplementation | null = null;
   /** The faces the page declares, as document.fonts reports them. */
   readonly fonts = new FontFaceSet();
+  /** Elements with an `autofocus` attribute that are waiting for the next frame, in the order they
+   *  joined — the order the document saw them, not the order the tree holds them. */
+  autofocusCandidates: Element[] = [];
 
   constructor() {
     super("#document", "", [], 0, false);
@@ -16044,15 +16280,89 @@ export class Document extends Node {
 
   // The tags whose own class the runtime builds (and whose own APIs they carry) name it in the
   // return type, as lib.dom's overloads do; every other tag is a plain HTMLElement.
-  createElement(tag: "input"): HTMLInputElement;
+  createElement(tag: "a"): HTMLAnchorElement;
+  createElement(tag: "area"): HTMLAreaElement;
+  createElement(tag: "base"): HTMLBaseElement;
+  createElement(tag: "body"): HTMLBodyElement;
+  createElement(tag: "br"): HTMLBRElement;
+  createElement(tag: "button"): HTMLButtonElement;
   createElement(tag: "canvas"): HTMLCanvasElement;
+  createElement(tag: "caption"): HTMLTableCaptionElement;
+  createElement(tag: "col"): HTMLTableColElement;
+  createElement(tag: "colgroup"): HTMLTableColElement;
+  createElement(tag: "datalist"): HTMLDataListElement;
+  createElement(tag: "details"): HTMLDetailsElement;
+  createElement(tag: "dialog"): HTMLDialogElement;
+  createElement(tag: "div"): HTMLDivElement;
+  createElement(tag: "fieldset"): HTMLFieldSetElement;
+  createElement(tag: "form"): HTMLFormElement;
+  createElement(tag: "h1"): HTMLHeadingElement;
+  createElement(tag: "h2"): HTMLHeadingElement;
+  createElement(tag: "h3"): HTMLHeadingElement;
+  createElement(tag: "h4"): HTMLHeadingElement;
+  createElement(tag: "h5"): HTMLHeadingElement;
+  createElement(tag: "h6"): HTMLHeadingElement;
+  createElement(tag: "head"): HTMLHeadElement;
+  createElement(tag: "html"): HTMLHtmlElement;
+  createElement(tag: "iframe"): HTMLIFrameElement;
   createElement(tag: "img"): HTMLImageElement;
+  createElement(tag: "input"): HTMLInputElement;
+  createElement(tag: "label"): HTMLLabelElement;
+  createElement(tag: "legend"): HTMLLegendElement;
+  createElement(tag: "li"): HTMLLIElement;
+  createElement(tag: "menu"): HTMLMenuElement;
+  createElement(tag: "meta"): HTMLMetaElement;
+  createElement(tag: "meter"): HTMLMeterElement;
+  createElement(tag: "ol"): HTMLOListElement;
+  createElement(tag: "optgroup"): HTMLOptGroupElement;
+  createElement(tag: "option"): HTMLOptionElement;
+  createElement(tag: "output"): HTMLOutputElement;
+  createElement(tag: "p"): HTMLParagraphElement;
+  createElement(tag: "pre"): HTMLPreElement;
+  createElement(tag: "progress"): HTMLProgressElement;
+  createElement(tag: "script"): HTMLScriptElement;
+  createElement(tag: "select"): HTMLSelectElement;
+  createElement(tag: "slot"): HTMLSlotElement;
+  createElement(tag: "span"): HTMLSpanElement;
+  createElement(tag: "style"): HTMLStyleElement;
+  createElement(tag: "summary"): HTMLSummaryElement;
+  createElement(tag: "table"): HTMLTableElement;
+  createElement(tag: "tbody"): HTMLTableSectionElement;
+  createElement(tag: "thead"): HTMLTableSectionElement;
+  createElement(tag: "tfoot"): HTMLTableSectionElement;
+  createElement(tag: "td"): HTMLTableCellElement;
+  createElement(tag: "th"): HTMLTableCellElement;
   createElement(tag: "template"): HTMLTemplateElement;
+  createElement(tag: "textarea"): HTMLTextAreaElement;
+  createElement(tag: "time"): HTMLTimeElement;
+  createElement(tag: "title"): HTMLTitleElement;
+  createElement(tag: "tr"): HTMLTableRowElement;
+  createElement(tag: "ul"): HTMLUListElement;
+  createElement(tag: "audio"): HTMLAudioElement;
+  createElement(tag: "video"): HTMLVideoElement;
+  createElement(tag: "data"): HTMLDataElement;
+  createElement(tag: "dir"): HTMLDirectoryElement;
+  createElement(tag: "dl"): HTMLDListElement;
+  createElement(tag: "embed"): HTMLEmbedElement;
+  createElement(tag: "font"): HTMLFontElement;
+  createElement(tag: "frame"): HTMLFrameElement;
+  createElement(tag: "frameset"): HTMLFrameSetElement;
+  createElement(tag: "hr"): HTMLHRElement;
+  createElement(tag: "link"): HTMLLinkElement;
+  createElement(tag: "map"): HTMLMapElement;
+  createElement(tag: "del"): HTMLModElement;
+  createElement(tag: "ins"): HTMLModElement;
+  createElement(tag: "object"): HTMLObjectElement;
+  createElement(tag: "param"): HTMLParamElement;
+  createElement(tag: "q"): HTMLQuoteElement;
+  createElement(tag: "blockquote"): HTMLQuoteElement;
+  createElement(tag: "source"): HTMLSourceElement;
+  createElement(tag: "track"): HTMLTrackElement;
   createElement(tag: string): HTMLElement;
   // The implementation names the element type its callers get from the overloads above. Typed
   // rather than untyped so a value crossing to a Node island carries the element's own class
   // (exact-class selection), rather than an untyped dynamic value keyed as HTMLElement.
-  createElement(tag: string): HTMLElement {
+  createElement(tag: string): any {
     // An XML document keeps the name as given; an HTML document lowercases it.
     const name = this.xmlDocument ? tag : tag.toLowerCase();
     // A defined name makes an element of its class here, as a creation context does in a browser.
@@ -16383,6 +16693,9 @@ function markTreeStale(node: Element): void {
 function refreshAdded(node: Node): void {
   if (node.nodeType === 1) {
     markTreeStale(node as Element);
+    // An element that arrives in the document with an autofocus attribute is a candidate from now
+    // on, at the end of the queue, as a browser's insertion is.
+    queueAutofocusSubtree(node as Element);
     if (CUSTOM_DEFS > 0) {
       // A defined tag makes the node an instance of its class before its callbacks run, and the
       // elements that are in the document report themselves connected once the subtree is in.

@@ -6,7 +6,7 @@ import { restyleForState } from "../style.ts";
 import { invalidateLayout } from "../invalidation.ts";
 import { inputIndexAt } from "../layout.ts";
 import { rangeValueAt } from "../controls.ts";
-import { hitTest, caret, textAreaIndexAt, dateSegmentAtPoint, dateIconContains } from "../paint.ts";
+import { hitTest, topLayerOrigin, caret, textAreaIndexAt, dateSegmentAtPoint, dateIconContains } from "../paint.ts";
 import { openDatePicker, datePickerPress, datePickerRelease, datePickerContains, isDatePickerOpen } from "../date-picker.ts";
 import { hostSetCursor, hostSetCursorImage, MOD_META, MOD_SHIFT, MOD_ALT, MOD_CTRL } from "../host.ts";
 import { appRegionAt, dragWindow } from "./titlebar.ts";
@@ -175,7 +175,10 @@ export function hitAt(x: number, y: number): Node | null {
   let modal: Element | null = null;
   for (let i = layer.length - 1; i >= 0; i--) {
     const el = layer[i];
-    const hit = hitTest(el, x, y, 0, 0);
+    // The box is hit tested where paintTopLayer paints it: its own el.x is relative to the
+    // root's offset, so the ancestors' offsets the tree walk would have added come first.
+    const o = topLayerOrigin(el);
+    const hit = hitTest(el, x, y, o[0], o[1]);
     if (hit !== null) return hit;
     if (el instanceof HTMLDialogElement && el.isModal) modal = el;
   }

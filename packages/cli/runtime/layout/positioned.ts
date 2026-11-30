@@ -1,7 +1,7 @@
 // Out-of-flow boxes: absolute and fixed positioning against their containing blocks.
 
 import * as P from "../../shared/props.ts";
-import { Node, document, boxKids } from "../dom.ts";
+import { Node, document, boxKids, isInTopLayer } from "../dom.ts";
 import { fitHeight, layoutBox } from "./box.ts";
 import { aspectRatio, aspectW, borderBottom, borderLeft, borderRight, borderTop, boundedRatioH, clampH, clampW, clipsX, clipsY, display, isIntrinsicSize, isOutOfFlow, isReplaced, len, lenPhys, padV, place, sizeUnit, specH, specW, viewport, zeroIfNaN, allChildren } from "./box-model.ts";
 import { contentMinWidth, maxContentWidth } from "./text.ts";
@@ -28,6 +28,9 @@ import { hasMask } from "../mask.ts";
  * containing block for its out-of-flow descendants).
  */
 export function containingBlock(el: Node): Node | null {
+  // An element in the top layer sits in the viewport whatever its ancestors are: a transformed,
+  // filtered, clipped or masked ancestor does not place it, as in a browser.
+  if (isInTopLayer(el)) return null;
   const fixed = el.sv[P.P_POSITION] === P.POS_FIXED;
   let a = el.parentElement;
   while (a !== null) {

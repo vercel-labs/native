@@ -220,6 +220,13 @@ const EXAMPLES: { [name: string]: Example } = {
     steps: "frame 0 | frame 16 | click #album-still-harbor | frame 500 | click #track-still-harbor-1 | frame 1000 | print #now-playing",
     want: ["Still Harbor · Marlow Vane"],
   },
+  orbit: {
+    open: "frame 0 | frame 16",
+    // The page's scroll position selects the chapter and moves the 3D camera; two wheels take it
+    // from the first chapter to the last.
+    steps: "frame 0 | frame 16 | print #progress | wheel #page 900 | frame 100 | print #progress | print #state | scrolltop #page",
+    want: ["01 / 04 · Approach", "02 / 04 · Assemble", "Ready", "900"],
+  },
   animation: {
     open: "frame 0 | frame 16",
     // The counters run on the frame clock, so frames move them; the theme button switches without a
