@@ -7203,22 +7203,22 @@ export class FormData {
   }
 
   /** The entries in order, each a [name, value] pair, as a browser's entries() iterator. */
-  entries(): Iterator<[string, FormDataEntryValue]> {
+  entries(): IterableIterator<[string, FormDataEntryValue]> {
     const pairs: [string, FormDataEntryValue][] = [];
     for (let i = 0; i < this.entryNames.length; i++) pairs.push([this.entryNames[i], this.entryValues[i]]);
     return pairs[Symbol.iterator]();
   }
 
-  keys(): Iterator<string> {
+  keys(): IterableIterator<string> {
     return this.entryNames.slice()[Symbol.iterator]();
   }
 
-  values(): Iterator<FormDataEntryValue> {
+  values(): IterableIterator<FormDataEntryValue> {
     return this.entryValues.slice()[Symbol.iterator]();
   }
 
   /** The entries are what a `for…of` over a FormData walks, as a browser's are. */
-  [Symbol.iterator](): Iterator<[string, FormDataEntryValue]> {
+  [Symbol.iterator](): IterableIterator<[string, FormDataEntryValue]> {
     return this.entries();
   }
 
