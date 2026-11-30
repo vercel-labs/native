@@ -4069,6 +4069,10 @@ function refreshLiveCollections(): void {
 /** Forgets the collections of the page that just ended (the WPT runner reuses the process). */
 export function clearLiveCollections(): void {
   liveHead = null;
+  // A page's user activation is the page's: the runner's next page starts with no gesture behind
+  // it, as navigator.userActivation.hasBeenActive then reports.
+  activationEver = false;
+  activationAt = -1;
   // The labels lists a page handed out belong to that page: a runner's next page starts with
   // none, so a previous page's controls are not retained and refreshed on every mutation.
   labelLists.clear();
