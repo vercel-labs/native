@@ -174,6 +174,10 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
   let contentSeen = false;
   let lastBlock: Node | null = null;
   let contentAfter = false;
+  // Whether every block child so far collapsed through, with no line box between them: the
+  // margins that collapse through such children are one group at the block-start edge, so a trim
+  // there takes them all (css-box-4 §margin-trim; block-container-block-start-collapsed-margins).
+  let collapsedOnly = true;
   // The children whose margins make up the group at the block-end edge, newest first: the last
   // block child, and the self-collapsing children after it whose margins collapse into it. A trim
   // of that edge drops the group, and the self-collapsing boxes move up with it.
@@ -267,6 +271,7 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
         // the last one placed before it is not at the block-end edge either.
         contentSeen = true;
         contentAfter = true;
+        collapsedOnly = false;
         y = next;
         pendP = 0;
         pendN = 0;
@@ -358,13 +363,14 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
     }
     // A child at the box's block-start edge has its block-start margin taken out of use; one at
     // the block-end edge is dealt with when the flow ends, once the last child is known.
-    const trimTop = trimsStart && !contentSeen;
+    const trimTop = trimsStart && (!contentSeen || collapsedOnly);
     const mt = trimTop ? 0 : zeroIfNaN(len(c, P.P_MARGIN_TOP, innerW));
     const mb = zeroIfNaN(len(c, P.P_MARGIN_BOTTOM, innerW));
     contentSeen = true;
     lastBlock = c;
     contentAfter = false;
     const startsBfc = isBfcRoot(c);
+    if (startsBfc) collapsedOnly = false;
     if (startsBfc && ctx.boxes.length > 0) {
       // A box with its own formatting context avoids the floats itself: it narrows into the
       // space beside them, and goes below them when there is none (CSS 2.1 9.5, 10.3.3).
@@ -516,9 +522,10 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
     const aboveN = pendN;
     if (c.collapsesThrough) {
       // Its margins collapse through it: it takes no space, and the margins around it stay
-      // adjoining.
-      const mbP = Math.max(0, mb, c.escBotP);
-      const mbN = Math.min(0, mb, c.escBotN);
+      // adjoining. A trim of the block-start edge takes the whole group, the block-end margin a
+      // self-collapsing child would leave there included.
+      const mbP = trimTop ? 0 : Math.max(0, mb, c.escBotP);
+      const mbN = trimTop ? 0 : Math.min(0, mb, c.escBotN);
       if (mbP > pendP) pendP = mbP;
       if (mbN < pendN) pendN = mbN;
       // Its position is inside the group waiting at the edge, so a trim of that edge moves it.
@@ -575,6 +582,7 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
       continue;
     }
     allThrough = false;
+    collapsedOnly = false;
     // clear moves the child's top border edge below the floats it clears, and its top margin
     // no longer escapes this box's top edge.
     let top2 = 0;

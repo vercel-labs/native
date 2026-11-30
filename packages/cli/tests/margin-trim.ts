@@ -21,6 +21,7 @@ body { margin: 0; background: #fff; }
 .box.block-end { margin-trim: block-end; }
 .box.block-start { margin-trim: block-start; }
 .child { width: 100px; height: 50px; background: #008000; }
+.edge { width: 100px; border-top: 1px solid #008000; border-bottom: 1px solid #008000; }
 </style></head><body>
 <div class="box" id="plain"><div class="child" id="plainChild" style="margin-top: 50px; margin-bottom: 50px"></div></div>
 <div class="box block-end" id="open"><div id="openWrap" style="margin-bottom: 20px"><div class="child" id="openChild" style="margin-bottom: 50px"></div></div></div>
@@ -29,6 +30,8 @@ body { margin: 0; background: #fff; }
 <div class="box block-start" id="start"><div id="startWrap" style="margin-top: 20px"><div class="child" id="startChild" style="margin-top: 50px"></div></div></div>
 <div class="box" id="staleOff" style="margin-trim: none; border: 1px solid #008000"><div id="soMid" style="margin-top: 30px; margin-bottom: 30px"><div class="child" id="soLeaf" style="height: 50px; margin-top: 20px; margin-bottom: 20px"></div></div></div>
 <div class="box" id="staleOn" style="border: 1px solid #008000"><div id="snMid" style="margin-top: 30px; margin-bottom: 30px"><div class="child" id="snLeaf" style="height: 50px; margin-top: 20px; margin-bottom: 20px"></div></div></div>
+<div class="edge" id="bsCtl"><div id="bsCtlFirst" style="margin-top: 10px; margin-bottom: 20px"></div><div class="child" style="height: 30px"></div></div>
+<div class="edge" id="bsTr" style="margin-trim: block-start"><div id="bsTrFirst" style="margin-top: 10px; margin-bottom: 20px"></div><div class="child" style="height: 30px"></div></div>
 <script src="app.ts"></script>
 </body></html>`;
 
@@ -52,6 +55,10 @@ el("staleOn").style.setProperty("margin-trim", "none");
 const afterOn = boxH("staleOn") + "," + leafY("staleOn", "snLeaf");
 console.log("OUT staleOff=" + beforeOff + "->" + afterOff);
 console.log("OUT staleOn=" + beforeOn + "->" + afterOn);
+const firstAt = (box: string, first: string): number =>
+  Math.round(el(first).getBoundingClientRect().y - el(box).getBoundingClientRect().y);
+console.log("OUT blockStart=" + boxH("bsCtl") + "," + firstAt("bsCtl", "bsCtlFirst") +
+  "->" + boxH("bsTr") + "," + firstAt("bsTr", "bsTrFirst"));
 `;
 
 const dir = mkdtempSync(join(tmpdir(), "native-margin-trim-"));
@@ -76,6 +83,8 @@ check("a definite height stops the trim at the wrapper", out.fixed === "100|20px
 check("block-start trimming follows the same rules", out.start === "50|20px|50px", out.start);
 check("turning margin-trim on drops a child layout cached without it", out.staleOff === "112,31->52,1", out.staleOff);
 check("turning margin-trim off brings the cached margins back", out.staleOn === "52,1->112,31", out.staleOn);
+check("a trimmed block-start edge takes a self-collapsing first child's block-end margin with it",
+  out.blockStart === "52,11->32,1", out.blockStart);
 
 if (failed > 0) {
   console.log(`${failed} check(s) failed`);
