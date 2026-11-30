@@ -424,6 +424,14 @@ function test(fn, name) {
   return t;
 }
 
+/**
+ * A test that runs only for the subset `key` names. The runner selects every subset of a file, so
+ * the key only groups the test for a harness that filters, as WPT's own does.
+ */
+function subsetTestByKey(key, testFn, fn, name) {
+  return testFn(fn, name);
+}
+
 function async_test(fn, name) {
   // WPT's form also allows async_test("name") when the test is driven by a listener it
   // registers later, so a string first argument is the name and there is no test function.

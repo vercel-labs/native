@@ -80,6 +80,12 @@ export type { WebGLContextAttributes, WebGLBuffer, WebGLTexture, WebGLFramebuffe
   WebGLRenderbuffer, WebGLProgram, WebGLShader, WebGLVertexArrayObject, WebGLUniformLocation,
   WebGLActiveInfo, WebGLShaderPrecisionFormat } from "./webgl.ts";
 
+/** Handed over by app/scrollend.ts: a box moved, and its scrollend is due once it stops. */
+let scrollEndHook: ((el: Element) => void) | null = null;
+export function setScrollEndHook(f: ((el: Element) => void) | null): void {
+  scrollEndHook = f;
+}
+
 /** A listener function, called with the event and the target as its `this`. */
 export type EventListener = (event: Event) => void;
 
@@ -5729,6 +5735,8 @@ export class Element extends Node {
     // after that the frame composites and carries the thumb.
     const faded = scrollBarState(this) === BAR_FADED;
     noteScroll(this);
+    // The scroll is over once the box stops moving: app/scrollend.ts reports that as scrollend.
+    if (scrollEndHook !== null) scrollEndHook(this);
     const composited = updateScroll(this, this.scrollX, this.scrollY, this.clientWidth,
       this.clientHeight, this.scrollWidth, this.scrollHeight);
     if (faded || !composited) {

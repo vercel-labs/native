@@ -1,7 +1,7 @@
 // Wheel scrolling and overlay scrollbar fading.
 
 import * as P from "../../shared/props.ts";
-import { Node, Element, Event, document, dispatch, trusted, invalidatePaint } from "../dom.ts";
+import { Node, Element, Event, document, dispatch, trusted, invalidatePaint, setScrollEndHook } from "../dom.ts";
 import { markPaintRects } from "../invalidation.ts";
 import { viewportScrollsX, viewportScrollsY, wheelScrollsX, wheelScrollsY } from "../layout/box-model.ts";
 import { hitTest } from "../paint.ts";
@@ -11,6 +11,7 @@ import { pointer, updateHover } from "./pointer.ts";
 import { noteScroll, scrolling } from "./scrollbar.ts";
 import { cancelSmoothScroll } from "./smooth.ts";
 import { selectPopupWheel } from "../select-popup.ts";
+import { noteScrollEnd } from "./scrollend.ts";
 
 // ---------------------------------------------------------------------------
 // Scrolling
@@ -127,3 +128,6 @@ export function fadeScrollbars(): void {
   }
   scrolling.active = still;
 }
+
+// Every scroll, whether a wheel step, a script write or a smooth journey, settles into scrollend.
+setScrollEndHook(noteScrollEnd);
