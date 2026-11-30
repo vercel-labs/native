@@ -9544,7 +9544,7 @@ export class HTMLSelectElement extends HTMLElement {
    *  makes: a disabled field, one the page doesn't render, and a call with no user gesture each
    *  throw their own error. A list box draws its own options in the page and has no picker. */
   showPicker(): void {
-    if (this.disabled) {
+    if (controlDisabled(this)) {
       throw new Error("InvalidStateError: Failed to execute 'showPicker' on 'HTMLSelectElement': The select is disabled.");
     }
     // A call with no gesture is refused first, whatever else is wrong with the field: Chrome
