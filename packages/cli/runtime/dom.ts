@@ -2993,6 +2993,9 @@ export class Node extends EventTarget {
     const removed: Node[] = [];
     for (const c of this.kids) {
       if (c.pseudoKind === P.PE_NONE) {
+        // Clearing the element is a removal of each child, and a live iterator sitting in one of
+        // them has to be moved before the child loses its place.
+        if (liveIterators.length > 0) iteratorsSawRemoval(c);
         c.parentNode = null;
         removed.push(c);
       } else {

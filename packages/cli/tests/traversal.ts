@@ -209,6 +209,37 @@ test(function () {
 }, "removing the node the cursor sits at keeps the walk going");
 </script>`));
 
+// Clearing an element's content removes the nodes a cursor may sit in, and the cursor moves to the
+// element: textContent and innerHTML both go through a removal.
+writeFileSync(join(root, "pages", "remove-cleared.html"), page("remove cleared", `<div id="root"><div id="x"><span id="s"></span></div><p id="y"></p></div>
+<script>
+test(function () {
+  var root = document.getElementById("root");
+  var it = document.createNodeIterator(root, NodeFilter.SHOW_ELEMENT);
+  assert_equals(it.nextNode().id, "root", "the root comes first");
+  assert_equals(it.nextNode().id, "x", "then the container");
+  assert_equals(it.nextNode().id, "s", "then the node inside it");
+  document.getElementById("x").textContent = "";
+  assert_equals(it.referenceNode.id, "x", "clearing moves the cursor to the container");
+  assert_equals(it.pointerBeforeReferenceNode, false, "after it");
+  assert_equals(it.nextNode().id, "y", "the walk goes on after the container");
+  assert_equals(it.nextNode() === null ? "null" : "more", "null", "and ends at the end");
+
+  var x = document.getElementById("x");
+  var span = document.createElement("span");
+  span.id = "s2";
+  x.appendChild(span);
+  var it2 = document.createNodeIterator(root, NodeFilter.SHOW_ELEMENT);
+  assert_equals(it2.nextNode().id, "root", "the root again");
+  assert_equals(it2.nextNode().id, "x", "the container again");
+  assert_equals(it2.nextNode().id, "s2", "the new node inside it");
+  x.innerHTML = "";
+  assert_equals(it2.referenceNode.id, "x", "innerHTML clearing moves the cursor too");
+  assert_equals(it2.pointerBeforeReferenceNode, false, "after it");
+  assert_equals(it2.nextNode().id, "y", "the walk goes on after the container");
+}, "clearing an element's content keeps a live cursor's place");
+</script>`));
+
 // The document-creation APIs WPT's shared traversal fixtures reach for: the walker pages cannot
 // even build their fixtures without them.
 writeFileSync(join(root, "pages", "doc-apis.html"), page("doc apis", `<script>
@@ -242,7 +273,7 @@ function check(name: string, ok: boolean, detail = ""): void {
   if (!ok) failed++;
   console.log(`${ok ? "ok  " : "FAIL"} ${name}${ok || detail === "" ? "" : ` — ${detail}`}`);
 }
-for (const name of ["interfaces", "current-node", "filters", "siblings", "iterator", "remove-accepted", "remove-cursor", "doc-apis"]) {
+for (const name of ["interfaces", "current-node", "filters", "siblings", "iterator", "remove-accepted", "remove-cursor", "remove-cleared", "doc-apis"]) {
   const got = results.find((x) => x.path === `pages/${name}.html`);
   check(`pages/${name}.html`, got !== undefined && got.status === "pass",
     got === undefined ? "missing" : `${got.status}: ${got.reason ?? ""}`);
