@@ -21,6 +21,7 @@ import { homedir, availableParallelism, freemem } from "node:os";
 import { deflateSync } from "node:zlib";
 import { createHash } from "node:crypto";
 import { Diagnostics, type Diagnostic } from "./diagnostics.ts";
+import { WPT_REVISION } from "./wpt-pin.ts";
 import { applyHostLink, buildTarget, hostCommonCompileCommand, hostCompileCommand, hostCompositorCompileCommand, hostSource, hostSources, hostSourceDigest, isCompositorBackend, prepareMetalShaders, MACOS } from "./native-host.ts";
 import { compileApp, type CompiledApp } from "./compile.ts";
 import { TABLE_FIELDS as FIELDS } from "./fields.ts";
@@ -1099,20 +1100,25 @@ function compareImages(a: string, b: string, fuzzy: Test["fuzzy"], mismatch: boo
 // ---------------------------------------------------------------------------
 // Commands
 
-/** The WPT revision the gate's coverage numbers are made at, from scripts/gate/bars.json: the
- *  fetch checks that revision out, so a run and its bars describe the same tests. */
+/**
+ * The WPT revision the gate's coverage numbers are made at. Inside the repository the answer is
+ * scripts/gate/bars.json, so the two can only move together; a shipped package doesn't carry that
+ * file, and uses the revision constant it was built with (a test keeps it equal to bars.json).
+ */
 function pinnedRevision(): string {
   const bars = join(ROOT, "..", "..", "scripts", "gate", "bars.json");
-  let rev = "";
-  try {
-    const parsed = JSON.parse(readFileSync(bars, "utf8")) as { coverage?: { wptRevision?: string } };
-    rev = String(parsed.coverage?.wptRevision ?? "");
-  } catch (e) {
-    console.error(`native wpt: could not read ${bars}: ${String(e)}`);
-    process.exit(1);
+  let rev = WPT_REVISION;
+  if (existsSync(bars)) {
+    try {
+      const parsed = JSON.parse(readFileSync(bars, "utf8")) as { coverage?: { wptRevision?: string } };
+      rev = String(parsed.coverage?.wptRevision ?? "");
+    } catch (e) {
+      console.error(`native wpt: could not read ${bars}: ${String(e)}`);
+      process.exit(1);
+    }
   }
   if (!/^[0-9a-f]{40}$/.test(rev)) {
-    console.error(`native wpt: ${bars} has no full coverage.wptRevision`);
+    console.error(`native wpt: no full WPT revision to fetch (expected coverage.wptRevision in ${existsSync(bars) ? bars : "the package's wpt-pin constant"})`);
     process.exit(1);
   }
   return rev;
