@@ -130,6 +130,38 @@ console.log("later script runs");
 function onLoaded() { console.log("onload runs"); }
 </script></body></html>`;
 
+// A division inside a function body after `a++` used to open a pattern that skipped the function's
+// closing brace, merging the trailing throw into the function declaration; hoisted as a
+// declaration, the throw then ran outside the script's error boundary. Chrome declares the
+// function, prints the call's result, reports the throw and runs the next script.
+const DIVISION_ESCAPE_PAGE = `<!doctype html>
+<html><head><meta name="native-window" content="width=300, height=200"></head>
+<body><script>
+window.onerror = function () { console.log("error event"); };
+function f() { var a = 1, b = 2; return a++ / b; }
+console.log("declared " + f());
+throw new Error("division escape");
+</script>
+<script>
+console.log("later script runs");
+</script></body></html>`;
+
+// `a++ / b / c` is division: a postfix increment leaves a value, so the `/` does not open a
+// pattern that would swallow the next statement boundary.
+const DIVISION_PAGE = `<!doctype html>
+<html><head><meta name="native-window" content="width=300, height=200"></head>
+<body><script>
+var a = 1, b = 8, c = 2;
+console.log("divided " + (a++ / b / c));
+console.log("a is " + a);
+console.log("still in script");
+</script>
+<script>
+var d = 10, e = 2;
+console.log("second " + (d-- / e));
+console.log("later script runs");
+</script></body></html>`;
+
 let failed = 0;
 function check(name: string, ok: boolean, detail = ""): void {
   if (!ok) failed++;
@@ -176,7 +208,19 @@ run("boundary", { "index.html": BOUNDARY_PAGE }, [
   "onload runs",
 ], "iife boom");
 
+run("division", { "index.html": DIVISION_PAGE }, [
+  "divided 0.0625",
+  "a is 2",
+  "still in script",
+  "second 5",
+  "later script runs",
+]);
 
+run("division-escape", { "index.html": DIVISION_ESCAPE_PAGE }, [
+  "declared 0.5",
+  "error event",
+  "later script runs",
+], "division escape");
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

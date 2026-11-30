@@ -99,6 +99,16 @@ check("a block followed by an IIFE splits", blockThenIife.length === 2, JSON.str
 const expressionIife = statements("var f=function(){}(), g=1;");
 check("an expression's IIFE stays in its statement", expressionIife.length === 1, JSON.stringify(expressionIife));
 
+// A postfix increment or decrement leaves a value, so a following `/` divides (`a++ / b / c`)
+// instead of opening a pattern that would swallow the rest of the statement.
+for (const source of ["a++ / b / c;", "a-- / b / c;", "x = ++a / b;", "x = a++ / b;", "a+++b / c;"]) {
+  const got = statements(source);
+  check(`division after an increment or decrement stays one statement: ${source}`, got.length === 1, JSON.stringify(got));
+}
+const divisionStatements = statements("out = a++ / b / c;");
+const divisionValue = new Function("var a=1,b=8,c=2,out;" + divisionStatements.join("\n") + "return out;")();
+check("a++ / b / c evaluates as division", divisionValue === 0.0625, String(divisionValue));
+
 // Whatever the split, the pieces are JavaScript when put back together.
 const SAMPLE = [
   MINIFIED,
