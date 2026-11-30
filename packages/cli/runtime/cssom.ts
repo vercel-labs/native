@@ -1155,9 +1155,9 @@ export interface CSSStyleDeclaration {
   cssText: string;
   readonly length: number;
   item(index: number): string;
-  getPropertyValue(name: string): string;
+  getPropertyValue(name: any): string;
   setProperty(name: string, value: any, priority?: string): void;
-  removeProperty(name: string): string;
+  removeProperty(name: any): string;
 }
 
 export class StyleDeclaration {
@@ -1225,9 +1225,9 @@ export class StyleDeclaration {
    * The priority a declaration of `name` carries: "important" or "". A shorthand's declaration
    * answers for the longhands it covers, as it does for the values it sets.
    */
-  getPropertyPriority(name: string): string {
+  getPropertyPriority(name: any): string {
     if (this.computed) return "";
-    const written = name.trim();
+    const written = String(name).trim();
     const lower = written.toLowerCase();
     const id = written.startsWith("--") ? -1 : P.propertyId(lower);
     for (const d of this.decls) {
@@ -1244,7 +1244,7 @@ export class StyleDeclaration {
     return "";
   }
 
-  getPropertyValue(name: string): string {
+  getPropertyValue(name: any): string {
     // A computed style is a live view: a read settles the pending style work and brings the
     // transitions and animations to the current time, as a browser's read does.
     if (this.computed) flushComputedStyle(this.el);
@@ -1362,9 +1362,9 @@ export class StyleDeclaration {
     this.setDeclaration(prop, text, prio.trim().toLowerCase() === "important");
   }
 
-  removeProperty(name: string): string {
+  removeProperty(name: any): string {
     if (this.computed) return "";
-    const written = name.trim();
+    const written = String(name).trim();
     let prop = written.startsWith("--") ? customPropertyName(written) ?? "" : written.toLowerCase();
     if (P.WEBKIT_FLEX_ALIASES.has(prop)) prop = prop.slice("-webkit-".length);
     if (prop === "") return "";
@@ -3012,10 +3012,10 @@ export function styleView(decl: StyleDeclaration): CSSStyleDeclaration {
       if (key === "cssText") return decl.cssText;
       if (key === "length") return decl.length;
       if (key === "item") return (index: number) => decl.item(index);
-      if (key === "getPropertyValue") return (name: string) => decl.getPropertyValue(name);
-      if (key === "setProperty") return (name: string, value: any, priority?: any) => decl.setProperty(name, value, priority);
-      if (key === "removeProperty") return (name: string) => decl.removeProperty(name);
-      if (key === "getPropertyPriority") return (name: string) => decl.getPropertyPriority(name);
+      if (key === "getPropertyValue") return (name: any) => decl.getPropertyValue(String(name));
+      if (key === "setProperty") return (name: any, value: any, priority?: any) => decl.setProperty(String(name), value, priority);
+      if (key === "removeProperty") return (name: any) => decl.removeProperty(String(name));
+      if (key === "getPropertyPriority") return (name: any) => decl.getPropertyPriority(String(name));
       if (key === "toString") return () => decl.cssText;
       return undefined;
     },
