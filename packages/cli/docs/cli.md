@@ -26,7 +26,16 @@ $ NATIVE_SCRIPTC=~/src/scriptc/bin/scriptc.exe native build . -o build/app
 ```
 
 A checkout of scriptc has to be built first, and its LLVM helper and runtime pack along with it; see
-its own `CONTRIBUTING.md` for the steps.
+its own `CONTRIBUTING.md` for the steps. `NATIVE_SCRIPTC` names an executable, so a compiler built
+from source is wrapped (`#! /bin/sh` + `exec node <tree>/packages/cli/dist/main.js "$@"`), and a
+build with it sets `SCRIPTC_RUNTIME_PACK` to the runtime pack built from the same tree: without it
+the compiler resolves the npm `@scriptc/runtime-*` pack, whose ABI is the released one and not the
+checkout's.
+
+Native SDK moves to the next scriptc release before it ships, so the tree also builds against
+scriptc's canary branch: `scriptc.canary.json` pins the commit and the toolchain (LLVM and Zig),
+and `.github/workflows/scriptc-canary.yml` builds that commit from source and checks the tree against it —
+typecheck, lint, and the pulse example built and run by the canary compiler.
 
 The compiler's frontend runs in a JavaScript heap the build sizes to the machine — most of its
 memory, up to 8 GB, and never less than Node's own default — so a large app, such as a React

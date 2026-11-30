@@ -1,0 +1,15 @@
+{
+  "//": "The scriptc build the canary lane compiles Native SDK against. npm has no canary packages, so the lane builds this commit from source and points the CLI at it (NATIVE_SCRIPTC plus SCRIPTC_RUNTIME_PACK); the workflow that reads this file is .github/workflows/scriptc-canary.yml.",
+  "//lag": "The pin is meant to lag the canary tip: it names the build the tree is known to work against, and it moves forward only when a newer tip has been re-checked.",
+  "repository": "https://github.com/vercel-labs/scriptc.git",
+  "branch": "canary",
+  "commit": "69c9742ad275f242c0d0fbcfc34536ccfdf871a2",
+  "version": "0.4.17",
+  "runtimeAbi": 54,
+  "node": "24.22.1",
+  "llvm": {
+    "version": "22.1.8",
+    "sha256": "df0e1ecf16caf3489a272a5eea4eec9b0d82878f6477fa309504f918a0006384"
+  },
+  "zig": "0.16.0"
+}
