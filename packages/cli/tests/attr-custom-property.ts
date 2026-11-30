@@ -23,17 +23,27 @@ const PAGE = `<!doctype html>
   #ref::before { content: var(--t); }
   #sref { --u: attr(data-y); }
   #sref::before { content: var(--u); }
+  /* An attr() in a fallback that is never used leaves the property alone. */
+  #y { --y: 1px; --x: var(--y, attr(data-missing)); width: var(--x); }
+  /* A typed attr() that cannot resolve makes the property guaranteed-invalid here, so the var()
+     takes its own fallback instead of the parent's value. */
+  #pp { --z: 50px; }
+  #cc { --z: attr(data-missing type(<length>)); width: var(--z, 7px); }
 </style></head><body>
 <div id="p" data-x="'parent'"><div id="c" data-x="'child'">c</div></div>
 <div id="s" data-y="'inline'">s</div>
 <div id="m">m</div>
 <div id="ref" data-x="'parent'">r</div>
 <div id="sref" data-y="'inline'">r</div>
+<div id="y">y</div>
+<div id="pp"><div id="cc">c</div></div>
 <script>
   const before = (id: string): string => JSON.stringify(getComputedStyle(document.getElementById(id) as HTMLElement, "::before").content);
   console.log("inherited " + (before("c") === before("ref")));
   console.log("inline " + (before("s") === before("sref")));
   console.log("missing " + before("m"));
+  console.log("unused " + String((document.getElementById("y") as HTMLElement).getBoundingClientRect().width));
+  console.log("invalid " + String((document.getElementById("cc") as HTMLElement).getBoundingClientRect().width));
 </script>
 </body></html>`;
 
@@ -45,6 +55,10 @@ const EXPECTED_LOG = [
   "inline true",
   // No attribute, no fallback: the custom property is invalid and content is unset.
   'missing "normal"',
+  // The unused fallback leaves --x as 1px; the failing typed attr() leaves --z invalid so the
+  // var() takes 7px rather than the parent's 50px.
+  "unused 1",
+  "invalid 7",
 ];
 
 let failed = 0;

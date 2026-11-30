@@ -1173,25 +1173,21 @@ function collectCustoms(el: Element, runtime: RuntimeMatch[], parent: Node | nul
   }
   // The values a keyframe run shows replace the cascade's own before the dependencies resolve.
   if (animated !== null) for (const [name, value] of animated) raw.set(name, value);
-  // An attr() written in a custom property is substituted where the property is declared, so a
-  // child that inherits it sees the declaring element's attribute, as a browser does. A generated
-  // box reads its originating element's attributes. A value that cannot resolve is invalid at
-  // computed-value time, so the property is dropped.
-  if (raw.size > 0) {
-    let hasAny = false;
-    for (const v of raw.values()) if (hasAttr(v)) { hasAny = true; break; }
-    if (hasAny) {
-      const origin = el.pseudoKind === P.PE_NONE ? el : el.parentElement;
-      for (const [name, text] of raw) {
-        if (!hasAttr(text)) continue;
-        const sub = substituteAttrs(text, (n: string) => (origin === null ? null : origin.getAttribute(n)),
-          (t: string, x: string) => fitsSyntax(t, x));
-        if (sub === null) raw.delete(name);
-        else raw.set(name, sub);
-      }
-    }
-  }
   const out = resolveCustoms(raw, inherited);
+  // attr() is substituted where the property is declared, after var() has been resolved: an attr()
+  // in a fallback that is never used is gone by now and cannot make the property invalid, and the
+  // attribute read is the declaring element's (or a generated box's originating element's).
+  for (const [name] of raw) {
+    const value = out.get(name);
+    if (value === undefined || !hasAttr(value)) continue;
+    const origin = el.pseudoKind === P.PE_NONE ? el : el.parentElement;
+    const sub = substituteAttrs(value, (n: string) => (origin === null ? null : origin.getAttribute(n)),
+      (t: string, x: string) => fitsSyntax(t, x));
+    // A value that cannot resolve is guaranteed-invalid: absent from here on, so a var() that reads
+    // it takes its own fallback and nothing inherits the parent's value in its place.
+    if (sub === null) out.delete(name);
+    else out.set(name, sub);
+  }
   checkRegistered(out, fromParent);
   return out;
 }
