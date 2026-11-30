@@ -15,6 +15,7 @@ import { longhandIds } from "../shared/css/shorthands.ts";
 import { clipPathText } from "../shared/css/clip-path.ts";
 import { parseCounterStyle } from "../shared/css/counter-styles.ts";
 import { customPropertyName, hasVar, validDeclarationValue } from "../shared/css/vars.ts";
+import { hasAttr } from "../shared/css/attr.ts";
 import { registerCustomProperty, registeredProperty } from "./registered.ts";
 import { GENERIC_FAMILIES } from "../shared/css/types.ts";
 import type { Decl, FontContext } from "../shared/css/types.ts";
@@ -1452,7 +1453,7 @@ export class StyleDeclaration {
     // A custom property, or a value that uses one: held as text, compiled when the element's
     // custom properties are known.
     const textImage = prop === "background-image" && hasTextImage(value);
-    if (prop.startsWith("--") || hasVar(value) || hasLightDark(value) || hasDeferredCurrentColor(value) || hasModernColor(prop, value) || textImage || canonical !== value) {
+    if (prop.startsWith("--") || hasVar(value) || hasAttr(value) || hasLightDark(value) || hasDeferredCurrentColor(value) || hasModernColor(prop, value) || textImage || canonical !== value) {
       // A value that isn't a <declaration-value> is a parse error: the declaration is dropped.
       if (validDeclarationValue(canonical)) {
         this.putText(prop, canonical, important);
@@ -3225,7 +3226,7 @@ function supportsDeclaration(prop: string, value: string): boolean {
   if (lower === "" || text === "") return false;
   // A var() substitutes before the value is parsed, so the declaration is valid for now; a system
   // colour resolves through one at computed-value time, so it is valid the same way.
-  if (hasVar(text) || hasLightDark(text) || hasDeferredCurrentColor(text) || withSystemColors(lower, text) !== text) return true;
+  if (hasVar(text) || hasAttr(text) || hasLightDark(text) || hasDeferredCurrentColor(text) || withSystemColors(lower, text) !== text) return true;
   const out: Decl[] = [];
   return compileValue(lower, text, out) === null && out.length > 0;
 }
