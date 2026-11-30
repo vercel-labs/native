@@ -4634,9 +4634,15 @@ function isBeingRendered(el: Element): boolean {
  *  a script puts the active element on the option. A menu's options are only drawn in its picker. */
 function optionInListBox(el: Element): boolean {
   if (!(el instanceof HTMLOptionElement)) return false;
+  // Nothing in an inert subtree takes focus, and a disabled field, disabled group or disabled
+  // option takes no focus either.
+  if (el.inertRoot() !== null) return false;
   let p: Node | null = el.parentNode;
-  while (p !== null && !(p instanceof HTMLSelectElement)) p = p.parentNode;
-  return p !== null && p.isListBox && !el.disabled;
+  while (p !== null && !(p instanceof HTMLSelectElement)) {
+    if (p instanceof HTMLOptGroupElement && p.disabled) return false;
+    p = p.parentNode;
+  }
+  return p !== null && p.isListBox && !p.disabled && !el.disabled;
 }
 
 export class Element extends Node {
