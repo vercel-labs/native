@@ -4324,8 +4324,8 @@ static void paint_text_shadow(cairo_t *cr, const Cmd *c, cairo_path_t *glyphs,
 }
 
 /**
- * Fills the current path through an 8-bit coverage mask instead of letting Cairo composite its
- * trapezoids straight into the target. Cairo's fill truncates the coverage blend where its mask
+ * Paints the current path — filled, or stroked when `stroke_width` is above zero — through an 8-bit
+ * coverage mask instead of letting Cairo composite its trapezoids straight into the target. Cairo's fill truncates the coverage blend where its mask
  * composite rounds, so a shape painted in a colour the page already shows — a rounded box on a
  * background of its own colour — lands one unit low on every antialiased edge. Rasterizing the
  * same coverage into a mask and compositing that keeps every pixel and blends with rounding.
@@ -4334,7 +4334,7 @@ static void paint_text_shadow(cairo_t *cr, const Cmd *c, cairo_path_t *glyphs,
  * Only a solid source on an image surface takes the mask: a pattern's coordinates belong to a user
  * space the mask paint leaves, and an unbounded operator would not read a mask as coverage.
  */
-static int fill_path_rounded(cairo_t *cr) {
+static int fill_path_covered(cairo_t *cr, double stroke_width) {
   if (cairo_status(cr) != CAIRO_STATUS_SUCCESS) return 0;
   if (cairo_get_operator(cr) != CAIRO_OPERATOR_OVER) return 0;
   cairo_pattern_t *src = cairo_get_source(cr);
@@ -4414,7 +4414,23 @@ static int fill_path_rounded(cairo_t *cr) {
   if (path) cairo_append_path(mc, path);
   cairo_path_destroy(path);
   cairo_set_source_rgba(mc, 1, 1, 1, 1);
-  cairo_fill(mc);
+  if (stroke_width > 0) {
+    // A stroke reaches past the path with its joins and caps; the mask keeps the caller's line
+    // state so the coverage matches what a direct stroke would rasterize.
+    cairo_set_line_width(mc, stroke_width);
+    cairo_set_line_join(mc, cairo_get_line_join(cr));
+    cairo_set_line_cap(mc, cairo_get_line_cap(cr));
+    cairo_set_miter_limit(mc, cairo_get_miter_limit(cr));
+    int dashes = cairo_get_dash_count(cr);
+    double pattern[32], offset = 0;
+    if (dashes > 0 && dashes <= (int)(sizeof(pattern) / sizeof(pattern[0]))) {
+      cairo_get_dash(cr, pattern, &offset);
+      cairo_set_dash(mc, pattern, dashes, offset);
+    }
+    cairo_stroke(mc);
+  } else {
+    cairo_fill(mc);
+  }
   cairo_destroy(mc);
   cairo_surface_flush(mask);
   cairo_save(cr);
@@ -4447,14 +4463,16 @@ static void paint_text(cairo_t *cr, const Cmd *c, int shadowed) {
   FT_Face ft = paint_face(c->weight);
   if (ft && !face_is_bold(ft, c->weight)) {
     set_fill(cr, c->color);
-    cairo_fill_preserve(cr);
+    if (!fill_path_covered(cr, 0)) cairo_fill_preserve(cr);
     set_fill(cr, c->color);
     cairo_set_line_width(cr, c->size / 24.0);
-    cairo_stroke(cr);
+    if (!fill_path_covered(cr, c->size / 24.0)) cairo_stroke(cr);
   } else {
     set_fill(cr, c->color);
-    cairo_fill(cr);
+    if (!fill_path_covered(cr, 0)) cairo_fill(cr);
   }
+  // The mask paints leave the glyphs current; every path since the fill itself must start clean.
+  cairo_new_path(cr);
   if (count > 0) {
     set_fill(cr, c->emphasis_color);
     for (int i = 0; i < count; i++) {
@@ -5791,7 +5809,7 @@ static size_t replay_range(Replay *r, size_t i) {
         Box b = snapped_for_ctm(cr, c->x, c->y, c->w, c->h, r->transforms > 0);
         cairo_new_path(cr);
         rounded_rect_path(cr, b.x, b.y, b.w, b.h, c->radius);
-        if (!fill_path_rounded(cr)) cairo_fill(cr);
+        if (!fill_path_covered(cr, 0)) cairo_fill(cr);
       } else {
         Box b = snapped_for_ctm(cr, c->x, c->y, c->w, c->h, r->transforms > 0);
         cairo_new_path(cr);
@@ -5803,7 +5821,7 @@ static size_t replay_range(Replay *r, size_t i) {
         cairo_get_matrix(cr, &rm);
         if (fabs(rm.xy) > 1e-9 || fabs(rm.yx) > 1e-9) {
           cairo_rectangle(cr, b.x, b.y, b.w, b.h);
-          if (!fill_path_rounded(cr)) cairo_fill(cr);
+          if (!fill_path_covered(cr, 0)) cairo_fill(cr);
         } else {
           fill_box_clamped(cr, b);
         }
@@ -5812,14 +5830,14 @@ static size_t replay_range(Replay *r, size_t i) {
       set_fill(cr, c->color);
       cairo_new_path(cr);
       round_path(cr, c->x, c->y, c->w, c->h, c->r);
-      if (!fill_path_rounded(cr)) cairo_fill(cr);
+      if (!fill_path_covered(cr, 0)) cairo_fill(cr);
     } else if (c->kind == CMD_RING_ROUND) {
       set_fill(cr, c->color);
       cairo_new_path(cr);
       round_path(cr, c->x, c->y, c->w, c->h, c->r);
       inner_round_path(cr, c->x, c->y, c->w, c->h, c->r, c->line_width);
       cairo_set_fill_rule(cr, CAIRO_FILL_RULE_EVEN_ODD);
-      if (!fill_path_rounded(cr)) cairo_fill(cr);
+      if (!fill_path_covered(cr, 0)) cairo_fill(cr);
       cairo_set_fill_rule(cr, CAIRO_FILL_RULE_WINDING);
     } else if (c->kind == CMD_SHADOW) {
       paint_outer_shadow(r, c);
@@ -5862,7 +5880,7 @@ static size_t replay_range(Replay *r, size_t i) {
       rounded_rect_path(cr, c->x, c->y, c->w, c->h, c->radius);
       rounded_rect_path(cr, c->x + b, c->y + b, c->w - 2 * b, c->h - 2 * b, c->radius - b);
       cairo_set_fill_rule(cr, CAIRO_FILL_RULE_EVEN_ODD);
-      if (!fill_path_rounded(cr)) cairo_fill(cr);
+      if (!fill_path_covered(cr, 0)) cairo_fill(cr);
       cairo_set_fill_rule(cr, CAIRO_FILL_RULE_WINDING);
     } else if (c->kind == CMD_LINE) {
       double x0 = c->x, span = c->w, y = c->y, t = c->line_width;
@@ -5925,7 +5943,7 @@ static size_t replay_range(Replay *r, size_t i) {
       set_fill(cr, c->color);
       cairo_new_path(cr);
       poly_path(cr, c->text, r->transforms > 0, 1);
-      if (!fill_path_rounded(cr)) cairo_fill(cr);
+      if (!fill_path_covered(cr, 0)) cairo_fill(cr);
     } else if (c->kind == CMD_CLIP_POLY) {
       cairo_save(cr);
       if (r->depth < 1024) r->saved[r->depth++] = 0;
