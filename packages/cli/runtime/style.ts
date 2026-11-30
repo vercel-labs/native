@@ -1173,6 +1173,24 @@ function collectCustoms(el: Element, runtime: RuntimeMatch[], parent: Node | nul
   }
   // The values a keyframe run shows replace the cascade's own before the dependencies resolve.
   if (animated !== null) for (const [name, value] of animated) raw.set(name, value);
+  // An attr() written in a custom property is substituted where the property is declared, so a
+  // child that inherits it sees the declaring element's attribute, as a browser does. A generated
+  // box reads its originating element's attributes. A value that cannot resolve is invalid at
+  // computed-value time, so the property is dropped.
+  if (raw.size > 0) {
+    let hasAny = false;
+    for (const v of raw.values()) if (hasAttr(v)) { hasAny = true; break; }
+    if (hasAny) {
+      const origin = el.pseudoKind === P.PE_NONE ? el : el.parentElement;
+      for (const [name, text] of raw) {
+        if (!hasAttr(text)) continue;
+        const sub = substituteAttrs(text, (n: string) => (origin === null ? null : origin.getAttribute(n)),
+          (t: string, x: string) => fitsSyntax(t, x));
+        if (sub === null) raw.delete(name);
+        else raw.set(name, sub);
+      }
+    }
+  }
   const out = resolveCustoms(raw, inherited);
   checkRegistered(out, fromParent);
   return out;
