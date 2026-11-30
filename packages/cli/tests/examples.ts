@@ -202,6 +202,13 @@ const EXAMPLES: { [name: string]: Example } = {
     steps: "frame 0 | frame 16 | key Meta+k | frame 16 | type cycle status | frame 16 | key Enter | frame 16 | key Alt+ArrowDown | frame 16 | print #status | print #order-first",
     want: ["HAL-1001 · In progress", "BEA-1002 HAL-1001 HAL-1003"],
   },
+  tessel: {
+    open: "frame 0 | frame 16",
+    // The agent's edit streams from the frame clock: the caret starts on line 20, and four
+    // seconds on the hunk's twelve lines are written and the plan has moved to the tests.
+    steps: "frame 0 | frame 16 | print #place | frame 600 | frame 4000 | frame 4016 | print #place | print [data-current] [data-slot=timeline-title]",
+    want: ["Ln 20, Col 1", "Ln 25, Col 4", "Update tests"],
+  },
   "ui-dashboard": {
     open: "frame 0 | frame 16",
     // React renders on a microtask, so the steps that follow start with a frame.
