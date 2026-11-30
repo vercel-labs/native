@@ -194,6 +194,12 @@ function readScroll(): void {
   const max = Math.max(1, page.scrollHeight - page.clientHeight);
   targetProgress = Math.max(0, Math.min(1, page.scrollTop / max));
   setChapter(chapterAt(targetProgress));
+  if (still.matches && !running) {
+    // Reduced motion draws one still frame per scroll, inside a frame callback.
+    eased = targetProgress;
+    running = true;
+    requestAnimationFrame(frame);
+  }
 }
 
 function resize(): void {
@@ -212,7 +218,7 @@ for (let i = 0; i < NAMES.length; i++) {
 
 page.addEventListener("scroll", readScroll);
 window.addEventListener("resize", resize);
-canvas.addEventListener("pointermove", (event: PointerEvent) => {
+page.addEventListener("pointermove", (event: PointerEvent) => {
   wantX = (event.clientX / Math.max(1, window.innerWidth) - 0.5) * 0.5;
   wantY = (event.clientY / Math.max(1, window.innerHeight) - 0.5) * 0.25;
   state.textContent = "Parallax " + (wantX >= 0 ? "+" : "") + wantX.toFixed(2);
@@ -285,8 +291,8 @@ function start(): void {
   if (still.matches) {
     targetProgress = 0;
     eased = 0;
-    running = false;
-    frame(16);
+    running = true;
+    requestAnimationFrame(frame);
   } else {
     requestAnimationFrame(frame);
   }
