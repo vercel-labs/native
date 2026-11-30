@@ -883,6 +883,10 @@ export class Window {
   set onresize(fn: EventListener | null) { this.setHandler("resize", fn); }
   get onscroll(): EventListener | null { return this.handlerFor("scroll"); }
   set onscroll(fn: EventListener | null) { this.setHandler("scroll", fn); }
+  // scrollend is on the window as scroll is (GlobalEventHandlers): a page asks for it before it
+  // trusts a scroll to end with an event.
+  get onscrollend(): EventListener | null { return this.handlerFor("scrollend"); }
+  set onscrollend(fn: EventListener | null) { this.setHandler("scrollend", fn); }
   get onerror(): EventListener | null { return this.handlerFor("error"); }
   set onerror(fn: EventListener | null) { this.setHandler("error", fn); }
   get onunload(): EventListener | null { return this.handlerFor("unload"); }

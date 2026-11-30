@@ -11,7 +11,7 @@ import { pointer, updateHover } from "./pointer.ts";
 import { noteScroll, scrolling } from "./scrollbar.ts";
 import { cancelSmoothScroll } from "./smooth.ts";
 import { selectPopupWheel } from "../select-popup.ts";
-import { noteScrollEnd } from "./scrollend.ts";
+import { GESTURE_MS, noteScrollEnd } from "./scrollend.ts";
 
 // ---------------------------------------------------------------------------
 // Scrolling
@@ -78,6 +78,8 @@ export function wheel(x: number, y: number, dy: number, dx: number = 0, phase: n
       if (el.scrollTop !== before || el.scrollLeft !== beforeX) {
         noteScroll(el);
         dispatch(trusted(new Event("scroll")), el);
+        // A gesture is over once the wheel stops, not when one of its steps does.
+        noteScrollEnd(el, GESTURE_MS);
         // The hover is tested once the scrolling settles, not on this step — and at once when the
         // event says the gesture has ended.
         if (wheelGestureOver(phase)) settleHoverNow(x, y);
@@ -102,6 +104,8 @@ export function wheel(x: number, y: number, dy: number, dx: number = 0, phase: n
     const ev = trusted(new Event("scroll"));
     dispatch(ev, document);
     dispatchWindow(ev);
+    // A gesture is over once the wheel stops, not when one of its steps does.
+    noteScrollEnd(root, GESTURE_MS);
     // As above: tested once the scrolling settles, not on every step.
     if (wheelGestureOver(phase)) settleHoverNow(x, y);
     else settleHover(x, y);

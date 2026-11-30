@@ -5716,6 +5716,9 @@ export class Element extends Node {
     else {
       cancelSmoothScrollHook(this);
       this.scrollInstant(next[0], next[1]);
+      // A scripted scroll is over when its task is: app/scrollend.ts reports it in the next one,
+      // so four scrolls in four tasks report four times, as Chrome does.
+      if (scrollEndHook !== null) scrollEndHook(this);
     }
   }
 
@@ -5735,8 +5738,6 @@ export class Element extends Node {
     // after that the frame composites and carries the thumb.
     const faded = scrollBarState(this) === BAR_FADED;
     noteScroll(this);
-    // The scroll is over once the box stops moving: app/scrollend.ts reports that as scrollend.
-    if (scrollEndHook !== null) scrollEndHook(this);
     const composited = updateScroll(this, this.scrollX, this.scrollY, this.clientWidth,
       this.clientHeight, this.scrollWidth, this.scrollHeight);
     if (faded || !composited) {
