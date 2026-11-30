@@ -160,6 +160,66 @@ async function main(): Promise<void> {
   for (let i = 0; i < wave.length; i++) if (wave[i] !== 0) nonzero = true;
   ok("analyser time", nonzero, "nonzero=" + nonzero);
 
+  // The analyser matches Chrome's transform: a Blackman window, then the block length as the
+  // divisor — no gain or one-sided correction — so a full-scale sine at a bin reads
+  // 20*log10(0.42/2) = -13.5556 dBFS. Chrome's own OfflineAudioContext values follow.
+  const levelRender = async (sampleRate: number, amplitude: number, smoothing: number) => {
+    const n = 2048;
+    const ctx = new OfflineAudioContext(1, n * 4, sampleRate);
+    const osc = ctx.createOscillator();
+    osc.frequency.value = 64 * sampleRate / n;
+    const g = ctx.createGain();
+    g.gain.value = amplitude;
+    const a = ctx.createAnalyser();
+    a.fftSize = n;
+    a.smoothingTimeConstant = smoothing;
+    a.minDecibels = -60;
+    a.maxDecibels = -10;
+    osc.connect(g);
+    g.connect(a);
+    a.connect(ctx.destination);
+    osc.start(0);
+    await ctx.startRendering();
+    return a;
+  };
+  const full = await levelRender(44100, 1, 0);
+  const fullBins = new Float32Array(full.frequencyBinCount);
+  full.getFloatFrequencyData(fullBins);
+  ok("analyser full-scale dBFS", near(fullBins[64], -13.5556, 0.01), n(fullBins[64]));
+  const fullAgain = new Float32Array(full.frequencyBinCount);
+  full.getFloatFrequencyData(fullAgain);
+  ok("analyser read twice answers the same block", near(fullAgain[64], fullBins[64], 1e-6), n(fullAgain[64]));
+  const fullBytes = new Uint8Array(full.frequencyBinCount);
+  full.getByteFrequencyData(fullBytes);
+  ok("analyser byte at -60..-10", fullBytes[64] === 236, String(fullBytes[64]));
+
+  const half = await levelRender(48000, 0.5, 0);
+  const halfBins = new Float32Array(half.frequencyBinCount);
+  half.getFloatFrequencyData(halfBins);
+  ok("analyser half-scale dBFS at 48k", near(halfBins[64], -19.5762, 0.01), n(halfBins[64]));
+  const halfBytes = new Uint8Array(half.frequencyBinCount);
+  half.getByteFrequencyData(halfBytes);
+  ok("analyser half-scale byte", halfBytes[64] === 206, String(halfBytes[64]));
+
+  const smoothed = await levelRender(44100, 1, 0.8);
+  const smoothedBins = new Float32Array(smoothed.frequencyBinCount);
+  smoothed.getFloatFrequencyData(smoothedBins);
+  ok("analyser smoothing 0.8 first block", near(smoothedBins[64], -27.5350, 0.01), n(smoothedBins[64]));
+  const smoothedHalf = await levelRender(44100, 1, 0.5);
+  const smoothedHalfBins = new Float32Array(smoothedHalf.frequencyBinCount);
+  smoothedHalf.getFloatFrequencyData(smoothedHalfBins);
+  ok("analyser smoothing 0.5 first block", near(smoothedHalfBins[64], -19.5762, 0.01), n(smoothedHalfBins[64]));
+  const frozen = await levelRender(44100, 1, 1);
+  const frozenBins = new Float32Array(frozen.frequencyBinCount);
+  frozen.getFloatFrequencyData(frozenBins);
+  ok("analyser smoothing 1 reads silence", frozenBins[64] === -Infinity, String(frozenBins[64]));
+
+  const levelWave = new Float32Array(2048);
+  full.getFloatTimeDomainData(levelWave);
+  let levelPeak = 0;
+  for (let i = 0; i < levelWave.length; i++) if (Math.abs(levelWave[i]) > levelPeak) levelPeak = Math.abs(levelWave[i]);
+  ok("analyser time domain is unscaled", near(levelPeak, 1, 1e-3), n(levelPeak));
+
   // A WAV decode, and the samples it decoded played back.
   const decodeContext = new OfflineAudioContext(1, 8, 8000);
   const wav = wavBytes();

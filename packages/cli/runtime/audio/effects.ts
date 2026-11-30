@@ -210,7 +210,13 @@ export class AnalyserNode extends AudioNode {
   private smoothing: number = 0.8;
   private minimum: number = -100;
   private maximum: number = -30;
-  private previous: Float32Array | null = null;
+  /** The previous block's magnitudes, zero until the first block is transformed: Chrome smooths
+   *  the first block against silence, so `smoothingTimeConstant` applies to it too. */
+  private previous: Float32Array = new Float32Array(1024);
+  /** The magnitudes last reported, and the block they were computed for: a second read of the
+   *  same block answers the same data, as Chrome does, instead of smoothing it again. */
+  private cached: Float32Array | null = null;
+  private cachedBlock: number = -1;
 
   constructor(context: BaseAudioContext, options?: AnalyserOptions) {
     super(context, TYPE_ANALYSER, 1);
@@ -232,7 +238,9 @@ export class AnalyserNode extends AudioNode {
       throw new Error("IndexSizeError: fftSize must be a power of two from 32 to 32768");
     }
     this.size = size;
-    this.previous = null;
+    this.previous = new Float32Array(size / 2);
+    this.cached = null;
+    this.cachedBlock = -1;
   }
 
   get frequencyBinCount(): number {
@@ -292,8 +300,12 @@ export class AnalyserNode extends AudioNode {
   }
 
   private magnitudes(): Float32Array {
-    const time = this.timeData();
     const n = this.size;
+    // Chrome transforms one block of `fftSize` samples as it arrives and reports that block's
+    // data; reading twice without a new block answers the same values.
+    const block = Math.floor(this.context.currentTime * this.context.sampleRate / n);
+    if (this.cached !== null && this.cachedBlock === block) return this.cached;
+    const time = this.timeData();
     const re = new Float64Array(n);
     const im = new Float64Array(n);
     // The Blackman window the specification applies before the transform.
@@ -306,20 +318,22 @@ export class AnalyserNode extends AudioNode {
     const mag = new Float32Array(bins);
     const previous = this.previous;
     for (let k = 0; k < bins; k++) {
-      // A full-scale sine reads 0 dBFS: the transform's magnitude times two, over the window's
-      // coherent gain.
-      const raw = 2 * Math.sqrt(re[k] * re[k] + im[k] * im[k]) / (n * 0.42);
-      const smoothed = previous === null ? raw : this.smoothing * previous[k] + (1 - this.smoothing) * raw;
-      mag[k] = smoothed;
+      // The Web Audio transform windowed by the Blackman above and divided by the block length,
+      // with no further gain or one-sided correction: a full-scale sine at a bin reads
+      // 20*log10(0.42/2) = -13.56 dBFS, as Chrome does.
+      const raw = Math.sqrt(re[k] * re[k] + im[k] * im[k]) / n;
+      mag[k] = this.smoothing * previous[k] + (1 - this.smoothing) * raw;
     }
     this.previous = mag;
+    this.cached = mag;
+    this.cachedBlock = block;
     return mag;
   }
 
   getFloatFrequencyData(array: Float32Array): void {
     const mag = this.magnitudes();
     const count = Math.min(array.length, mag.length);
-    for (let i = 0; i < count; i++) array[i] = 20 * Math.log10(Math.max(mag[i], 1e-12));
+    for (let i = 0; i < count; i++) array[i] = 20 * Math.log10(mag[i]);
   }
 
   getByteFrequencyData(array: Uint8Array): void {
@@ -327,7 +341,7 @@ export class AnalyserNode extends AudioNode {
     const count = Math.min(array.length, mag.length);
     const range = this.maximum - this.minimum;
     for (let i = 0; i < count; i++) {
-      const db = 20 * Math.log10(Math.max(mag[i], 1e-12));
+      const db = 20 * Math.log10(mag[i]);
       const value = Math.floor(255 * (db - this.minimum) / range);
       array[i] = value < 0 ? 0 : value > 255 ? 255 : value;
     }
