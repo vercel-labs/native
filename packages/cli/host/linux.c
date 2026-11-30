@@ -8708,6 +8708,8 @@ typedef struct {
   int checked;
   int level;
   int expanded, selected, pressed, mixed, required, readonly, multiline, actions;
+  /** A password field: its role is password text and it carries no text interface. */
+  int protected_field;
   int has_now, has_min, has_max;
   double range_now, range_min, range_max;
   int sel_start, sel_end, sel_line;
@@ -8801,6 +8803,7 @@ enum {
   AX_ROLE_CHECK_BOX = 7,
   AX_ROLE_DOCUMENT_WEB = 95,
   AX_ROLE_ENTRY = 79,
+  AX_ROLE_PASSWORD_TEXT = 84,
   AX_ROLE_LANDMARK = 110,
   AX_ROLE_SECTION = 85,
 };
@@ -8892,6 +8895,8 @@ static const AxRoleRow *ax_role_row(const char *role) {
 /** The role an object plays, as the bus numbers roles (a section when nothing else fits). */
 static uint32_t ax_role_of(const AxNode *n) {
   if (ax_is_document(n)) return AX_ROLE_DOCUMENT_WEB;
+  // A password field is not an entry: the bus has a role for it that carries no text.
+  if (n->protected_field) return AX_ROLE_PASSWORD_TEXT;
   const AxRoleRow *row = ax_role_row(n->role);
   return row != NULL ? row->role : AX_ROLE_SECTION;
 }
@@ -8951,7 +8956,8 @@ static uint32_t ax_ifaces(const AxNode *n) {
   uint32_t ifaces = row != NULL ? row->ifaces & ~AX_IF_ACTION : 0;
   if (n->actions & (AXA_PRESS | AXA_SHOW_MENU | AXA_INCREMENT)) ifaces |= AX_IF_ACTION;
   if (ax_valued(n)) ifaces |= AX_IF_VALUE;
-  if (ax_is_field(n)) ifaces |= AX_IF_TEXT | AX_IF_EDITABLE;
+  // A password field takes typing, but its text is not readable: no Text interface.
+  if (ax_is_field(n)) ifaces |= n->protected_field ? AX_IF_EDITABLE : AX_IF_TEXT | AX_IF_EDITABLE;
   if (ax_is(n->role, "link")) ifaces |= AX_IF_HYPERLINK;
   return ifaces;
 }
@@ -8993,6 +8999,7 @@ static const char *ax_role_name(uint32_t role) {
     case 79: return "entry";
     case 81: return "caption";
     case 83: return "heading";
+    case 84: return "password text";
     case 85: return "section";
     case 87: return "form";
     case 88: return "link";
@@ -9462,7 +9469,7 @@ static int ax_parse(const char *text, AxNode **out, int *out_count) {
       } else if (key != NULL && (strcmp(key, "focusable") == 0 || strcmp(key, "focused") == 0 ||
                                  strcmp(key, "disabled") == 0 || strcmp(key, "mixed") == 0 ||
                                  strcmp(key, "required") == 0 || strcmp(key, "readonly") == 0 ||
-                                 strcmp(key, "multiline") == 0)) {
+                                 strcmp(key, "multiline") == 0 || strcmp(key, "protected") == 0)) {
         int value = 0;
         p = ax_json_flag(p, &value);
         if (strcmp(key, "focusable") == 0) n->focusable = value;
@@ -9471,6 +9478,7 @@ static int ax_parse(const char *text, AxNode **out, int *out_count) {
         else if (strcmp(key, "mixed") == 0) n->mixed = value;
         else if (strcmp(key, "required") == 0) n->required = value;
         else if (strcmp(key, "readonly") == 0) n->readonly = value;
+        else if (strcmp(key, "protected") == 0) n->protected_field = value;
         else n->multiline = value;
       } else {
         p = json_skip_value(p);

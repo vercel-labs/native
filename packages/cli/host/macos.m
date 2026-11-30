@@ -8454,7 +8454,11 @@ static NSString *ax_role(NSString *role, NSDictionary *node, NSString **subrole)
   if ([role isEqualToString:@"switch"]) { *subrole = NSAccessibilitySwitchSubrole; return NSAccessibilityCheckBoxRole; }
   if ([role isEqualToString:@"radio"]) return NSAccessibilityRadioButtonRole;
   if ([role isEqualToString:@"radiogroup"]) return NSAccessibilityRadioGroupRole;
-  if ([role isEqualToString:@"textbox"]) return multiline ? NSAccessibilityTextAreaRole : NSAccessibilityTextFieldRole;
+  if ([role isEqualToString:@"textbox"]) {
+    // A password field is AppKit's secure field: its value is the bullets the runtime sends.
+    if ([node[@"protected"] boolValue]) { *subrole = NSAccessibilitySecureTextFieldSubrole; return NSAccessibilityTextFieldRole; }
+    return multiline ? NSAccessibilityTextAreaRole : NSAccessibilityTextFieldRole;
+  }
   if ([role isEqualToString:@"searchbox"]) { *subrole = NSAccessibilitySearchFieldSubrole; return NSAccessibilityTextFieldRole; }
   if ([role isEqualToString:@"spinbutton"]) return NSAccessibilityIncrementorRole;
   // HTML-AAM: a select that shows one option is a pop-up button; an ARIA combobox is a combo box.
