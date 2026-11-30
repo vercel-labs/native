@@ -3,7 +3,7 @@
 // can share them; the DOM reaches the window object through document.defaultView.
 
 import type { Element, EventListener, EventListenerOrEventListenerObject, ListenerOptions, ScrollToOptions, Selection, WindowEventMap } from "./dom.ts";
-import { Event, MediaQueryListEvent, MutationObserver, ResizeObserver, currentEvent, customElements, dispatch, document, dirty, getComputedStyle, hasTransientActivation, consumeUserActivation, setCurrentEvent, setDefaultView, setWindowEventHost, trusted } from "./dom.ts";
+import { Event, MediaQueryListEvent, MutationObserver, ResizeObserver, currentEvent, customElements, dispatch, document, dirty, getComputedStyle, hasTransientActivation, hasEverActivated, consumeUserActivation, setCurrentEvent, setDefaultView, setWindowEventHost, trusted } from "./dom.ts";
 import { CSS } from "./cssom.ts";
 import { rasterScale } from "./device.ts";
 import * as domIface from "./dom.ts";
@@ -170,6 +170,16 @@ export class Navigator {
   /** The Window Controls Overlay: the titlebar region a page that draws under the titlebar can
    *  lay out into, as env(titlebar-area-*) names it in CSS. */
   readonly windowControlsOverlay = windowControlsOverlay;
+  /** Whether the page has a user gesture now, and whether it ever had one. */
+  readonly userActivation: UserActivation = new UserActivation();
+}
+
+/** A page's user activation, as navigator.userActivation reports it: whether a gesture's window is
+ *  open now, and whether the page has ever had one. */
+export class UserActivation {
+  get [Symbol.toStringTag](): string { return "UserActivation"; }
+  get isActive(): boolean { return hasTransientActivation(); }
+  get hasBeenActive(): boolean { return hasEverActivated(); }
 }
 
 export const navigator: Navigator = new Navigator();
@@ -1203,9 +1213,12 @@ let loadFired = false;
  * `TestRendered` makes its change there, so the snapshot shows the state the reference does.
  */
 export function dispatchTestRendered(): void {
+  // WPT fires TestRendered at the document element, and a reftest that changes the page after
+  // its first render listens there to make the change and drop reftest-wait.
   const event = trusted(new Event("TestRendered"));
-  event.target = document;
-  document.dispatchEvent(event);
+  const root = document.documentElement;
+  event.target = root;
+  root.dispatchEvent(event);
 }
 
 export function resetLoadGate(): void { loadFired = false; }

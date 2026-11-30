@@ -214,7 +214,7 @@ function compilePage(path: string, withScripts: boolean, testharness: boolean = 
   const diags = new Diagnostics();
   let result: Page | { reasons: string[] } | { error: string };
   try {
-    const app = compileApp(join(WPT, path), diags, { root: WPT, ignoreScripts: !withScripts, testharness });
+    const app = compileApp(join(WPT, path), diags, { root: WPT, ignoreScripts: !withScripts, testharness, runner: withScripts });
     const warnings = diags.list.filter((d) => d.severity !== "note");
     const errors = diags.list.filter((d) => d.severity === "error");
     // A script the sparse checkout doesn't hold is a gap in the checkout, not in the page: the
@@ -708,6 +708,8 @@ function writePageModules(dir: string, job: Job): string[] {
     loader += `import { wheel } from ${JSON.stringify(importPath(dir, join(RUNTIME, "app/scroll.ts")))}; `;
     // Input hit-tests where the page is now: lay it out first, as a browser has before input.
     loader += `import { frame } from ${JSON.stringify(importPath(dir, join(RUNTIME, "app/mount.ts")))}; `;
+    // test_driver.bless stands for a user's gesture: the activation it grants is the runtime's.
+    loader += `import { noteUserActivation } from ${JSON.stringify(importPath(dir, join(RUNTIME, "dom.ts")))}; `;
     if (handlers.length > 0) {
       loader += `import { attachHandler } from ${JSON.stringify(importPath(dir, join(RUNTIME, "app.ts")))}; `;
       for (const h of handlers) {
