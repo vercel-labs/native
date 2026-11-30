@@ -1432,11 +1432,40 @@ function registerKeyframes(name: string, body: string): void {
   invalidateStyle();
 }
 
-/** A container block's prelude with its function names lower-cased and its spaces laid out. */
+/**
+ * A container block's prelude with its spaces laid out and the query functions lower-cased, as a
+ * browser serializes a condition. Only `style(` and `scroll-state(` are functions of the query
+ * grammar: a container name and anything inside a style() value keep their case, since both are
+ * case-sensitive.
+ */
 function containerQueryText(text: string): string {
-  const t = text.trim().replace(/\s+/g, " ");
-  // Function names are case-insensitive; a browser serializes them lower-case.
-  return t.replace(/([a-zA-Z][\w-]*)\s*\(/g, (_m, n: string) => n.toLowerCase() + "(");
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '"' || ch === "'") {
+      const end = skipString(text, i);
+      out += text.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      // A run of spaces is one space, as the serializer writes it.
+      while (i < text.length && /\s/.test(text[i])) i++;
+      out += " ";
+      continue;
+    }
+    const m = /^[A-Za-z][\w-]*/.exec(text.slice(i));
+    if (m !== null && text[i + m[0].length] === "(") {
+      const low = m[0].toLowerCase();
+      out += low === "style" || low === "scroll-state" ? low : m[0];
+      i += m[0].length;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out.trim();
 }
 
 /** A container prelude split into the name it queries and the condition it applies. */

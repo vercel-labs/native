@@ -31,6 +31,11 @@ requestAnimationFrame(() => {
   ordered.insertRule("#t2 { color: green; }", 1);
   document.adoptedStyleSheets = [ordered];
   console.log("insert " + color("t2"));
+  // Only the query functions are lower-cased: a container name and a style() value keep their case.
+  const cased = new CSSStyleSheet();
+  cased.replaceSync("@container Foo STYLE(--X: Bar) { }");
+  const casedRule = cased.cssRules[0];
+  console.log("case " + JSON.stringify(casedRule.containerName) + " " + JSON.stringify(casedRule.containerQuery));
 });
 </script>
 </body></html>`;
@@ -40,6 +45,7 @@ const EXPECTED_LOG = [
   "delete rgb(255, 0, 0) rgb(0, 255, 0)",
   // The rule that follows the insertion still wins.
   "insert rgb(255, 0, 0)",
+  'case "Foo" "style(--X: Bar)"',
 ];
 
 let failed = 0;
