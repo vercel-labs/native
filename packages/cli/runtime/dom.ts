@@ -4063,6 +4063,7 @@ let liveHead: HTMLCollection | null = null;
 
 function refreshLiveCollections(): void {
   refreshAllLabels();
+  refreshOptionCollections();
   let c: HTMLCollection | null = liveHead;
   while (c !== null) {
     fillCollection(c);
@@ -7307,6 +7308,71 @@ function collectSelectOptions(root: Node, out: HTMLOptionElement[], inOptgroup: 
   }
 }
 
+/** The live options list each select handed out, so the same object answers for the field as it
+ *  is now, as a browser's HTMLOptionsCollection does. */
+const optionCollections = new Map<HTMLSelectElement, HTMLOptionsCollection>();
+
+/** Refills a collection from its select's options, in place: the slots a page indexed before
+ *  point at the field's options as they are now. */
+function fillOptionCollection(sel: HTMLSelectElement, coll: HTMLOptionsCollection): void {
+  const now: HTMLOptionElement[] = [];
+  collectSelectOptions(sel, now, false);
+  while (coll.length > 0) coll.pop();
+  for (const o of now) coll.push(o);
+}
+
+function refreshOptionCollections(): void {
+  for (const sel of optionCollections.keys()) {
+    const coll = optionCollections.get(sel);
+    if (coll !== undefined) fillOptionCollection(sel, coll);
+  }
+}
+
+/**
+ * A select's options, as the live HTMLOptionsCollection a browser hands out: the same object
+ * answers for the field as it is now, its items are the field's own option elements in document
+ * order, and add/remove/item/namedItem work on that list.
+ */
+export class HTMLOptionsCollection extends Array<HTMLOptionElement> {
+  get [Symbol.toStringTag](): string { return "HTMLOptionsCollection"; }
+  /** The field this list belongs to. */
+  select: HTMLSelectElement | null = null;
+  item(index: number): HTMLOptionElement | null {
+    this.refresh();
+    const at = Math.trunc(index);
+    return at >= 0 && at < this.length ? this[at] : null;
+  }
+  namedItem(name: string): HTMLOptionElement | null {
+    this.refresh();
+    const key = String(name);
+    if (key === "") return null;
+    for (const o of this) if (o.id === key) return o;
+    for (const o of this) if (o.getAttribute("name") === key) return o;
+    return null;
+  }
+  add(element: any, before?: any): void {
+    this.refresh();
+    const select = this.select;
+    if (select === null) return;
+    select.addOption(element, before);
+    this.refresh();
+  }
+  remove(index: number): void {
+    this.refresh();
+    const select = this.select;
+    if (select === null) return;
+    select.removeOption(Math.trunc(index));
+    this.refresh();
+  }
+  /** The chosen option's place, as the field reports it. */
+  get selectedIndex(): number { return this.select === null ? -1 : this.select.selectedIndex; }
+  set selectedIndex(value: any) { if (this.select !== null) this.select.selectedIndex = value; }
+  /** Re-reads the field's options into this list, in place. */
+  refresh(): void {
+    if (this.select !== null) fillOptionCollection(this.select, this);
+  }
+}
+
 /** Every element under `root`, in document order. */
 function collectElements(root: Node, out: Element[]): void {
   for (const c of root.kids) {
@@ -9616,14 +9682,70 @@ export class HTMLSelectElement extends HTMLElement {
     super();
     this.initEl("select", id, text, rules, states, inline);
   }
-  /** The options in the select, including those inside option groups, in document order. */
-  get options(): HTMLOptionElement[] {
-    const out: HTMLOptionElement[] = [];
-    collectSelectOptions(this, out, false);
-    return out;
+  /** The options in the select, including those inside option groups, in document order, as the
+   *  live collection a browser hands out: the same object each time, refreshed in place. */
+  get options(): HTMLOptionsCollection {
+    let coll = optionCollections.get(this);
+    if (coll === undefined) {
+      coll = new HTMLOptionsCollection();
+      coll.select = this;
+      optionCollections.set(this, coll);
+    }
+    fillOptionCollection(this, coll);
+    return coll;
   }
   get length(): number {
     return this.options.length;
+  }
+  /** Setting the length grows the field with bare options or trims it from the end, as a
+   *  browser's select.length does. */
+  set length(value: any) {
+    const n = Math.trunc(Number(value));
+    if (isNaN(n) || n < 0) throw new Error("IndexSizeError: Failed to set the 'length' property on 'HTMLSelectElement': The value provided is negative.");
+    const options = this.options;
+    if (n < options.length) {
+      for (let i = options.length - 1; i >= n; i--) this.removeOption(i);
+    } else {
+      for (let i = options.length; i < n; i++) this.appendChild(new HTMLOptionElement("", "", [], 0, false));
+    }
+    this.options.refresh();
+  }
+  /** Appends an option or option group to the field, for the collection's add(). */
+  addOption(element: any, before?: any): void {
+    const el = element;
+    if (!(el instanceof HTMLOptionElement) && !(el instanceof HTMLOptGroupElement)) {
+      throw new Error("TypeError: Failed to execute 'add' on 'HTMLOptionsCollection': The element provided is neither an option nor an optgroup.");
+    }
+    if (before !== undefined && before !== null && typeof before === "number") {
+      const options = this.options;
+      const at = Math.trunc(before);
+      if (at >= 0 && at < options.length) {
+        const target = options[at];
+        const parent = target.parentNode;
+        if (parent !== null) parent.insertBefore(el, target);
+        return;
+      }
+      this.appendChild(el);
+      return;
+    }
+    if (before !== undefined && before !== null) {
+      const ref = before;
+      if (ref instanceof HTMLOptionElement || ref instanceof HTMLOptGroupElement) {
+        const parent = ref.parentNode;
+        if (parent !== null) parent.insertBefore(el, ref);
+        return;
+      }
+      throw new Error("TypeError: Failed to execute 'add' on 'HTMLOptionsCollection': The before element is neither an option nor an optgroup.");
+    }
+    this.appendChild(el);
+  }
+  /** Removes the option at `index` from the field, for the collection's remove() and select.remove(). */
+  removeOption(index: number): void {
+    const options = this.options;
+    if (index < 0 || index >= options.length) return;
+    const o = options[index];
+    if (o.parentNode !== null) o.parentNode.removeChild(o);
+    this.options.refresh();
   }
   /** Opens the field's picker, as a click on the closed field does, with the checks a browser
    *  makes: a disabled field, one the page doesn't render, and a call with no user gesture each
@@ -9757,7 +9879,7 @@ export class HTMLSelectElement extends HTMLElement {
     const options = this.options;
     return index >= 0 && index < options.length ? options[index] : null;
   }
-  /** The option whose id or name attribute is `name`. */
+  /** The option whose id or name attribute is `name`; an empty name names nothing. */
   namedItem(name: string): HTMLOptionElement | null {
     for (const o of this.options) {
       if (o.getAttribute("id") === name || o.getAttribute("name") === name) return o;
