@@ -21,6 +21,14 @@ on:
   # Run the full suite by hand, for example on a release candidate.
   workflow_dispatch:
 
+# A newer push or pull-request update supersedes the run before it: the older run can no longer
+# change what the newer commit ships. A manual run is left alone, since it is the full suite on a
+# commit chosen by hand (a release candidate); release and prerelease builds keep their own
+# non-cancelling groups in their workflows.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
 jobs:
   checks:
     runs-on: ubuntu-24.04
@@ -134,14 +142,55 @@ jobs:
             libegl-dev libgl-dev libgl1-mesa-dri libsqlite3-dev fonts-dejavu-core ffmpeg
           # The archives the install downloaded are no longer needed, and every gigabyte counts.
           sudo apt-get clean
+      - name: Restore the FFmpeg the Linux host decodes video with
+        id: ffmpeg-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: packages/cli/host/ffmpeg/prefix
+          # The build's inputs are the script and the release it fetches, so a change to either
+          # builds a fresh prefix; every other run links the one this key holds.
+          key: ffmpeg-linux-x64-${{ hashFiles('packages/cli/host/ffmpeg/build.sh') }}
       - name: Build the FFmpeg the Linux host decodes video with
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
         working-directory: packages/cli
         run: sh ./host/ffmpeg/build.sh
+      # Four shards would race to write the same key; one writes it, and a later run's shards all
+      # read it. A pull request only reads cache entries, and a save runs only when the steps
+      # before it succeeded, so a failed or superseded build cannot write a partial prefix.
+      - name: Save the FFmpeg with the host's libraries
+        if: >-
+          github.event_name != 'pull_request' && matrix.shard == 1 &&
+          steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: packages/cli/host/ffmpeg/prefix
+          key: ${{ steps.ffmpeg-cache.outputs.cache-primary-key }}
       # The host links the libraries installed into host/ffmpeg/prefix. The source tree and the
       # objects that built them are not read again.
       - name: Drop the FFmpeg build tree
         run: rm -rf packages/cli/host/ffmpeg/build packages/cli/host/ffmpeg/src
       - run: pnpm install --frozen-lockfile
+      - name: Read the compiler version
+        id: scriptc
+        working-directory: packages/cli
+        run: echo "version=$(node -p 'require("./node_modules/scriptc/package.json").version')" >> "$GITHUB_OUTPUT"
+      # scriptc keeps the LLVM objects it compiles in a persistent cache, keyed by the SDK source
+      # it compiled. Restoring the newest cache for this compiler turns a shard's first build from
+      # a compile of the whole runtime into a link of objects this run did not change.
+      - name: Restore the compiler's object cache
+        id: scriptc-cache
+        uses: actions/cache/restore@v4
+        with:
+          # scriptc's own default is ~/.cache/scriptc on Linux and ~/Library/Caches/scriptc on
+          # macOS, so the workflow names one directory and both hosts read and write the same
+          # path within their own cache entry.
+          path: ${{ runner.temp }}/scriptc-cache
+          key: >-
+            scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{
+            hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}
+          restore-keys: |
+            scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-
       # A pull request runs the examples the selection job gives this shard (none is a pass); a
       # push or manual dispatch runs the shard's whole slice of the suite. Both go through
       # tests/scratch.ts so a run's build directories land under TMPDIR and disappear with the job.
@@ -151,6 +200,10 @@ jobs:
           # Each app is built once, so the native cache's copy of every app's executable is only
           # space. (The compiler's own cache is bounded on its own, at 4 GB.)
           NATIVE_NO_CACHE: "1"
+          SCRIPTC_CACHE_DIR: ${{ runner.temp }}/scriptc-cache
+          # scriptc compiles a release executable's LLVM in lanes, one thread each, but uses more
+          # than one only when asked. The standard runner has four cores.
+          SCRIPTC_LANES: "4"
           # shard 1 of 4, or the examples this shard runs on a pull request.
           SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
           SHARDS: ${{ needs.select-examples.outputs.shards }}
@@ -167,6 +220,16 @@ jobs:
           else
             node tests/scratch.ts node tests/examples.ts --shard "$SHARD"
           fi
+      - name: Save the compiler's object cache
+        # A successful run writes the cache; a failed or superseded one leaves it untouched.
+        if: >-
+          github.event_name != 'pull_request' && matrix.shard == 1 &&
+          steps.scriptc-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/scriptc-cache
+          key: ${{ steps.scriptc-cache.outputs.cache-primary-key }}
 
   # The branch protects one check named linux-examples. It keeps that name and stays the Linux
   # examples gate: it is green only when every shard did, and red when one failed or was cancelled
@@ -189,9 +252,24 @@ jobs:
   # Both other hosts are the full tier's. macOS builds every example with the windowed host; Windows
   # downloads zig and builds eight apps, the IME and the accessibility tree. Either costs longer
   # than the whole fast tier, so a pull request leaves them to the push that merges it.
-  macos-examples:
+  #
+  # Every example in one macOS job took longer than GitHub's six-hour limit, so the run was killed
+  # with nothing to show. Four shards each build and run a quarter of the apps: the same suite in
+  # four jobs a quarter as long, and a failure names the shard it came from.
+  macos-examples-shards:
     if: ${{ github.event_name != 'pull_request' }}
     runs-on: macos-15
+    # A quarter of the suite finishes well inside this; a shard that does not is broken rather
+    # than slow, and the cap keeps it from holding a macOS runner for six hours.
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    env:
+      # Each app is built once per shard, so the native cache's copy of every executable is only
+      # space. scriptc's object cache is the one worth keeping warm.
+      NATIVE_NO_CACHE: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -202,15 +280,67 @@ jobs:
       # The runner's Xcode command line tools build the windowed host; the apps run headlessly
       # here, as on Linux, and the macOS host is the one most users build on.
       - run: pnpm install --frozen-lockfile
-      - name: Build and run every example
-        run: pnpm turbo run test:examples --filter=@native-sdk/cli
+      - name: Read the compiler version
+        id: scriptc
+        working-directory: packages/cli
+        run: echo "version=$(node -p 'require("./node_modules/scriptc/package.json").version')" >> "$GITHUB_OUTPUT"
+      # The same warm object cache the Linux shards use: scriptc's own default lives under
+      # ~/Library/Caches on macOS, so the workflow names one directory for both hosts.
+      - name: Restore the compiler's object cache
+        id: scriptc-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/scriptc-cache
+          key: >-
+            scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{
+            hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}
+          restore-keys: |
+            scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-
+      - name: Build and run this shard's examples
+        working-directory: packages/cli
+        env:
+          SCRIPTC_CACHE_DIR: ${{ runner.temp }}/scriptc-cache
+          # The standard macOS runner has three cores, and scriptc compiles a release build's
+          # LLVM in one lane unless asked for more.
+          SCRIPTC_LANES: "3"
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+        run: node tests/scratch.ts node tests/examples.ts --shard "$SHARD"
       # The examples gate checks that each app starts and reacts, not the pixels it draws. The
       # canvas test reads them back from a headless snapshot, so it runs on this lane too: the
       # snapshot rasterizes at 2x here as it does on a developer's Mac, and the samples it checks
-      # are the ones CoreGraphics draws.
+      # are the ones CoreGraphics draws. One job runs it; the others have no test to add.
       - name: Check the canvas drawing pixels
+        if: matrix.shard == 1
         working-directory: packages/cli
+        env:
+          SCRIPTC_CACHE_DIR: ${{ runner.temp }}/scriptc-cache
+          SCRIPTC_LANES: "3"
         run: node tests/scratch.ts node tests/suite.ts canvas
+      - name: Save the compiler's object cache
+        # A successful run writes the cache; a failed or superseded one leaves it untouched.
+        if: >-
+          matrix.shard == 1 && steps.scriptc-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/scriptc-cache
+          key: ${{ steps.scriptc-cache.outputs.cache-primary-key }}
+
+  # The same gate shape as linux-examples: green only when every shard was, and present on a push
+  # so green-next can require it.
+  macos-examples:
+    name: macos-examples
+    needs: macos-examples-shards
+    if: ${{ always() && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every macOS example shard passed
+        env:
+          SHARDS: ${{ needs.macos-examples-shards.result }}
+        run: |
+          echo "macos-examples: four shards -> $SHARDS"
+          test "$SHARDS" = "success"
 
   windows-examples:
     if: ${{ github.event_name != 'pull_request' }}
@@ -274,10 +404,11 @@ jobs:
   # next; the token is GitHub Actions' own, and the job holds `contents: write` only for the tag.
   green-next:
     name: tag green-next
-    needs: [checks, linux-examples, windows-examples]
+    needs: [checks, linux-examples, macos-examples, windows-examples]
     if: >-
       github.event_name == 'push' && needs.checks.result == 'success' &&
-      needs.linux-examples.result == 'success' && needs.windows-examples.result == 'success'
+      needs.linux-examples.result == 'success' && needs.macos-examples.result == 'success' &&
+      needs.windows-examples.result == 'success'
     # Two pushes can finish their runs out of order. One tag job at a time lets each read the tag the
     # one before wrote, so the forward-only check below sees the truth rather than a stale read.
     concurrency:
