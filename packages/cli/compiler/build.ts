@@ -996,20 +996,30 @@ function packageManifest(pkg: string, file: string): { dir: string; data: any } 
  *  condition's own value may be an object, as DefinitelyTyped writes it. */
 /** The conditions a bare import resolves with: a CommonJS declaration takes the package's
  *  `require` build, an ES module declaration its `import` build. A dual package names different
- *  types for the two, and picking the wrong one hands the program the other module's types. */
-export const IMPORT_CONDITIONS = ["import", "browser", "default", "require"] as const;
-export const REQUIRE_CONDITIONS = ["require", "default", "import", "browser"] as const;
+ *  types for the two, and picking the wrong one hands the program the other module's types.
+ *  `node` is a condition of the runtime scriptc produces and `default` is the catch-all; the
+ *  map's own key order decides among the conditions the importing declaration accepts, as Node
+ *  and TypeScript resolve an exports object, so these lists name what is accepted, not an order. */
+export const IMPORT_CONDITIONS = ["import", "node", "browser", "default"] as const;
+export const REQUIRE_CONDITIONS = ["require", "node", "browser", "default"] as const;
+
+/** Whether an exports or imports map key is a condition this resolution accepts: `types` names a
+ *  declaration outright, `default` is the fallback, and the rest are the importing module's. */
+function acceptedCondition(key: string, conditions: readonly string[]): boolean {
+  return key === "types" || key === "default" || conditions.includes(key);
+}
 
 export function typesIn(value: any, dir: string, inTypes = false, conditions: readonly string[] = IMPORT_CONDITIONS): string | null {
   if (typeof value === "string") return inTypes ? join(dir, value) : null;
   if (value === null || typeof value !== "object") return null;
-  const hit = typesIn(value.types, dir, true, conditions);
-  if (hit !== null) return hit;
-  if (inTypes) {
-    for (const key of conditions) {
-      const nested = typesIn(value[key], dir, true, conditions);
-      if (nested !== null) return nested;
-    }
+  // Node and TypeScript read an exports object in its own key order, accepting `types` (a
+  // declaration outright), `default` and the conditions the importing module takes; the first key
+  // that answers wins. A condition that names JavaScript rather than a declaration still answers
+  // nothing where a declaration is wanted, so its string falls through as before.
+  for (const key of Object.keys(value)) {
+    if (!acceptedCondition(key, conditions)) continue;
+    const hit = typesIn(value[key], dir, inTypes || key === "types", conditions);
+    if (hit !== null) return hit;
   }
   return null;
 }
@@ -1051,9 +1061,11 @@ function exportsFile(value: any, dir: string, match: string, conditions: readonl
     return null;
   }
   if (value === null || typeof value !== "object") return null;
-  for (const condition of ["types", ...conditions, "node"]) {
-    if (!(condition in value)) continue;
-    const hit = exportsFile(value[condition], dir, match, conditions);
+  // The map's own key order decides among the conditions the importing module accepts, as Node
+  // resolves the object; `types` names a declaration outright and `default` is the fallback.
+  for (const key of Object.keys(value)) {
+    if (!acceptedCondition(key, conditions)) continue;
+    const hit = exportsFile(value[key], dir, match, conditions);
     if (hit !== null) return hit;
   }
   return null;
