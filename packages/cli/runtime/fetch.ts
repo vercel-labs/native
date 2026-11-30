@@ -354,10 +354,11 @@ function quoted(text: string): string {
 function formDataBytes(form: FormData): { bytes: Uint8Array; type: string } {
   const b = boundary();
   const parts: Uint8Array[] = [];
-  const entries = form.entries();
-  for (let i = 0; i < entries.length; i++) {
-    const name = String(entries[i][0]);
-    const value: any = entries[i][1];
+  const pairs: [string, string | File][] = [];
+  form.forEach((value, name) => { pairs.push([name, value]); });
+  for (let i = 0; i < pairs.length; i++) {
+    const name = String(pairs[i][0]);
+    const value: any = pairs[i][1];
     let head = "--" + b + "\r\nContent-Disposition: form-data; name=\"" + quoted(name) + "\"";
     let body: Uint8Array;
     if (isFileLike(value) && typeof value !== "string") {

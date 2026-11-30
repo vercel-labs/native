@@ -7202,19 +7202,24 @@ export class FormData {
     }
   }
 
-  /** The entries in order, each a [name, value] pair: a browser gives an iterator here. */
-  entries(): [string, FormDataEntryValue][] {
-    const out: [string, FormDataEntryValue][] = [];
-    for (let i = 0; i < this.entryNames.length; i++) out.push([this.entryNames[i], this.entryValues[i]]);
-    return out;
+  /** The entries in order, each a [name, value] pair, as a browser's entries() iterator. */
+  entries(): Iterator<[string, FormDataEntryValue]> {
+    const pairs: [string, FormDataEntryValue][] = [];
+    for (let i = 0; i < this.entryNames.length; i++) pairs.push([this.entryNames[i], this.entryValues[i]]);
+    return pairs[Symbol.iterator]();
   }
 
-  keys(): string[] {
-    return this.entryNames.slice();
+  keys(): Iterator<string> {
+    return this.entryNames.slice()[Symbol.iterator]();
   }
 
-  values(): FormDataEntryValue[] {
-    return this.entryValues.slice();
+  values(): Iterator<FormDataEntryValue> {
+    return this.entryValues.slice()[Symbol.iterator]();
+  }
+
+  /** The entries are what a `for…of` over a FormData walks, as a browser's are. */
+  [Symbol.iterator](): Iterator<[string, FormDataEntryValue]> {
+    return this.entries();
   }
 
   forEach(callback: (value: FormDataEntryValue, name: string, form: FormData) => void): void {
