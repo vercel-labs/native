@@ -35,7 +35,8 @@ typedef struct {
 #define MT_MAX_TEX 4096
 
 /** One frame the main thread has drawn, on its way to the display: three of them let the
- *  renderer start the next frame while the presenter is waiting for a drawable. */
+ *  renderer start the next frame while the presenter is waiting for a drawable, and one more
+ *  holds the last frame as the picture a damaged frame patches. */
 @interface MtStage : NSObject
 // 0 free, 1 the main thread is drawing it, 2 drawn and waiting for the presenter, 3 presenting.
 @property(nonatomic) int state;
@@ -44,6 +45,9 @@ typedef struct {
 // Which frame of the window this stage holds, so a present line names the frame it carried.
 @property(nonatomic) int serial;
 @property(nonatomic, strong) id<MTLTexture> texture;
+// The last frame drawn, kept because the next damaged frame draws it again and patches it. A
+// retained stage is never handed out to draw in; the frame after it is.
+@property(nonatomic) BOOL retained;
 @end
 
 @implementation MtStage
@@ -89,6 +93,8 @@ typedef struct {
 @property(nonatomic, strong) NSCondition *stageLock;
 @property(nonatomic, strong) NSMutableArray *stages;
 @property(nonatomic, strong) MtStage *drawing;
+// The last frame drawn into a stage: the picture a damaged frame patches, at the size it was drawn.
+@property(nonatomic, strong) MtStage *retainedStage;
 // The frames this window has drawn into a stage, counting from one.
 @property(nonatomic) int frameSeq;
 @property(nonatomic) BOOL quit;
@@ -143,6 +149,12 @@ static void mt_end_frame(MtBackend *m) {
     m.target = nil;
     m.ownsTarget = 0;
     [m.stageLock lock];
+    // The frame just drawn is the picture a damaged frame patches next: keep it, and let the one it
+    // replaces go back to drawing. The queue is serial, so a later pass that writes the released
+    // texture runs after the read that made it the base of this frame.
+    if (m.retainedStage != nil && m.retainedStage != s) m.retainedStage.retained = NO;
+    s.retained = YES;
+    m.retainedStage = s;
     s.state = 2;
     [m.stageLock broadcast];
     [m.stageLock unlock];
@@ -155,19 +167,25 @@ static id<MTLTexture> mt_texture(MtBackend *m, int tex) {
   return obj == (id)[NSNull null] ? nil : (id<MTLTexture>)obj;
 }
 
-static id<MTLTexture> mt_make_texture(MtBackend *m, int w, int h, MTLTextureUsage usage) {
+static id<MTLTexture> mt_make_texture_mode(MtBackend *m, int w, int h, MTLTextureUsage usage,
+                                           MTLStorageMode storage) {
   MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                width:(NSUInteger)w
                                                                               height:(NSUInteger)h
                                                                            mipmapped:NO];
   d.usage = usage;
-  d.storageMode = MTLStorageModeShared;
+  d.storageMode = storage;
   return [m.device newTextureWithDescriptor:d];
 }
 
+/** A texture the CPU writes or reads: shared memory, as the upload and readback paths need. */
+static id<MTLTexture> mt_make_texture(MtBackend *m, int w, int h, MTLTextureUsage usage) {
+  return mt_make_texture_mode(m, w, h, usage, MTLStorageModeShared);
+}
+
 /** How many frames can be in flight between the page and the display: one being drawn, one
- *  waiting for the presenter, one the presenter is copying. */
-#define MT_STAGE_SLOTS 3
+ *  waiting for the presenter, one the presenter is copying, and one kept as the last picture. */
+#define MT_STAGE_SLOTS 4
 
 /** Whether the presenter thread takes the frames: `NATIVE_PRESENTER=0` draws into the drawable
  *  on the calling thread, as before. */
@@ -250,7 +268,9 @@ static MtStage *mt_stage_take(MtBackend *m, int w, int h) {
   MtStage *pick = nil;
   [m.stageLock lock];
   for (MtStage *s in m.stages) {
-    if (s.state == 0) {
+    // The retained picture is still what a damaged frame draws over: it stays until the frame
+    // after this one draws and takes its place.
+    if (s.state == 0 && !s.retained) {
       pick = s;
       break;
     }
@@ -264,7 +284,12 @@ static MtStage *mt_stage_take(MtBackend *m, int w, int h) {
     pick.state = 1;
     pick.serial = ++m.frameSeq;
     if (pick.texture == nil || pick.width != w || pick.height != h) {
-      id<MTLTexture> t = mt_make_texture(m, w, h, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+      // The presenter copies the stage to the drawable, so the GPU alone touches it; private memory
+      // is what lets the device keep its lossless framebuffer compression. NATIVE_PRESENT_STATS
+      // reads the stage's pixels back, which only a shared texture allows.
+      id<MTLTexture> t = mt_make_texture_mode(
+          m, w, h, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead,
+          mt_present_stats() ? MTLStorageModeShared : MTLStorageModePrivate);
       if (t == nil) {
         pick.state = 0;
         pick = nil;
@@ -278,6 +303,67 @@ static MtStage *mt_stage_take(MtBackend *m, int w, int h) {
   if (pick == nil) m.framesDropped++;
   [m.stageLock unlock];
   return pick;
+}
+
+/** Whether a pass is open: a window pass into a stage fails when every stage is with the
+ *  presenter, and no draw this frame did anything. */
+int mt_pass_open(CompBackend *b) {
+  if (b == NULL) return 0;
+  MtBackend *m = impl_of(b);
+  return m != nil && m.encoder != nil;
+}
+
+/** Whether the picture the last frame drew is still held, at this size, for a damaged frame to
+ *  draw over and patch. */
+int mt_stage_picture_ready(CompBackend *b, int w, int h) {
+  if (b == NULL) return 0;
+  MtBackend *m = impl_of(b);
+  if (m == nil) return 0;
+  [m.stageLock lock];
+  MtStage *s = m.retainedStage;
+  int ready = s != nil && s.texture != nil && s.width == w && s.height == h;
+  [m.stageLock unlock];
+  return ready;
+}
+
+/** Draws the held picture into the open pass as it is, where the host would copy a picture
+ *  texture: the same quad, the same premultiplied pixels. */
+int mt_draw_stage_picture(CompBackend *b) {
+  if (b == NULL) return 0;
+  MtBackend *m = impl_of(b);
+  if (m == nil || m.encoder == nil) return 0;
+  [m.stageLock lock];
+  id<MTLTexture> tex = m.retainedStage.texture;
+  [m.stageLock unlock];
+  if (tex == nil) return 0;
+  MTUniforms u;
+  memset(&u, 0, sizeof(u));
+  for (int i = 0; i < 4; i++) u.m[i * 5] = 1.0f;
+  u.params[0] = 1.0f;
+  u.params[1] = (float)tex.width;
+  u.params[2] = (float)tex.height;
+  u.view[0] = (float)m.width;
+  u.view[1] = (float)m.height;
+  u.tint[0] = u.tint[1] = u.tint[2] = u.tint[3] = 1.0f;
+  [m.encoder setRenderPipelineState:m.quadPipeline];
+  [m.encoder setVertexBytes:&u length:sizeof(u) atIndex:0];
+  [m.encoder setFragmentBytes:&u length:sizeof(u) atIndex:0];
+  [m.encoder setFragmentTexture:tex atIndex:0];
+  [m.encoder setScissorRect:(MTLScissorRect){0, 0, (NSUInteger)m.width, (NSUInteger)m.height}];
+  [m.encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+  return 1;
+}
+
+/** Lets the held picture go: the window's scale changed, it closed, or a frame could not be drawn
+ *  into a stage, so the next frame is painted whole. */
+void mt_drop_stage_picture(CompBackend *b) {
+  if (b == NULL) return;
+  MtBackend *m = impl_of(b);
+  if (m == nil) return;
+  [m.stageLock lock];
+  if (m.retainedStage != nil) m.retainedStage.retained = NO;
+  m.retainedStage = nil;
+  [m.stageLock unlock];
 }
 
 /** Draws a finished stage into the layer's drawable and presents it: the one place a frame waits
@@ -555,12 +641,10 @@ static int mt_present_stage(MtBackend *m, MtStage *s) {
 }
 @end
 
-static int mt_tex_create(CompBackend *b, int w, int h) {
-  MtBackend *m = impl_of(b);
-  if (w <= 0 || h <= 0) return -1;
-  if (m.freeSlots.count == 0 && m.textures.count >= MT_MAX_TEX) return -1;
-  id<MTLTexture> t = mt_make_texture(m, w, h, MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
+/** Puts a texture into a free slot of the table; -1 when the table is full. */
+static int mt_tex_slot(MtBackend *m, id<MTLTexture> t) {
   if (t == nil) return -1;
+  if (m.freeSlots.count == 0 && m.textures.count >= MT_MAX_TEX) return -1;
   NSUInteger slot = m.freeSlots.firstIndex;
   if (slot != NSNotFound) {
     [m.freeSlots removeIndex:slot];
@@ -569,6 +653,38 @@ static int mt_tex_create(CompBackend *b, int w, int h) {
   }
   [m.textures addObject:t];
   return (int)m.textures.count - 1;
+}
+
+/** Creates a texture the compositor draws into and samples, or uploads or reads back: shared
+ *  memory and both usages, the one shape every caller can use. */
+static int mt_tex_create_mode(CompBackend *b, int w, int h, MTLTextureUsage usage,
+                              MTLStorageMode storage) {
+  MtBackend *m = impl_of(b);
+  if (w <= 0 || h <= 0) return -1;
+  if (m.freeSlots.count == 0 && m.textures.count >= MT_MAX_TEX) return -1;
+  id<MTLTexture> t = mt_make_texture_mode(m, w, h, usage, storage);
+  if (t == nil) return -1;
+  return mt_tex_slot(m, t);
+}
+
+static int mt_tex_create(CompBackend *b, int w, int h) {
+  return mt_tex_create_mode(b, w, h, MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget,
+                            MTLStorageModeShared);
+}
+
+/** A surface only the GPU writes and samples: the compositor's picture and stage, and the mask's
+ *  surfaces. Private memory is what keeps Apple Silicon's framebuffer compression on them, and the
+ *  CPU never touches these pixels. */
+int mt_tex_create_private(CompBackend *b, int w, int h) {
+  return mt_tex_create_mode(b, w, h, MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget,
+                            MTLStorageModePrivate);
+}
+
+/** A texture the CPU fills once with tex_upload and the compositor only samples: tiles, the flat
+ *  picture and the damage patch. Asking for render-target usage it never uses would cost the
+ *  driver the faster read-only layout. */
+int mt_tex_create_upload(CompBackend *b, int w, int h) {
+  return mt_tex_create_mode(b, w, h, MTLTextureUsageShaderRead, MTLStorageModeShared);
 }
 
 static void mt_tex_upload(CompBackend *b, int tex, CompRect dst, const unsigned char *pixels, int stride) {
@@ -815,6 +931,7 @@ static void mt_destroy(CompBackend *b) {
   mt_end_frame(m);
   if (m.presenterOn) {
     [m.stageLock lock];
+    m.retainedStage = nil; // the window is going away, and with it the picture
     m.quit = YES;
     [m.stageLock broadcast];
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:0.3];
@@ -829,20 +946,6 @@ static void mt_destroy(CompBackend *b) {
 // Textures the page's canvases draw into, which the window host draws as they are instead of
 // rastering the canvas into a chunk: a WebGL drawing buffer shares an IOSurface with GL, and a 2D
 // canvas's bitmap is copied in as it is, premultiplied RGBA.
-
-/** Puts a texture into a free slot of the table; -1 when the table is full. */
-static int mt_tex_slot(MtBackend *m, id<MTLTexture> t) {
-  if (t == nil) return -1;
-  if (m.freeSlots.count == 0 && m.textures.count >= MT_MAX_TEX) return -1;
-  NSUInteger slot = m.freeSlots.firstIndex;
-  if (slot != NSNotFound) {
-    [m.freeSlots removeIndex:slot];
-    [m.textures replaceObjectAtIndex:slot withObject:t];
-    return (int)slot;
-  }
-  [m.textures addObject:t];
-  return (int)m.textures.count - 1;
-}
 
 /** A texture over an IOSurface's BGRA pixels, which GL draws into; -1 when Metal can't wrap it. */
 static int mt_tex_wrap_iosurface(CompBackend *b, IOSurfaceRef surface) {

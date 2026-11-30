@@ -11519,6 +11519,7 @@ static double g_win_scale = 0; // the device scale the cached tiles were rastere
 static WinChunk g_win_chunks[COMP_MAX_LAYERS];
 static int g_win_count = 0;
 static int g_win_tiles = 0;
+static int g_win_empty_tiles = 0; // tiles whose pixels were all transparent, never uploaded
 
 /** Whether a damaged frame can patch the last picture: the picture has to be there to patch, and
  *  the runtime has to have named what it changed, so the frame is a damage frame and not a full
@@ -11526,7 +11527,7 @@ static int g_win_tiles = 0;
 int32_t host_damage_can_merge(const uint8_t *serials, size_t n, const uint8_t *rects, size_t m) {
   (void)serials; // the boxes are named; the picture is patched over their rectangles
   (void)rects;
-  if (!window_compositing() || g_pic_cur < 0 || n == 0 || m == 0) return 0;
+  if (!window_compositing() || n == 0 || m == 0) return 0;
   // The picture holds the last frame at the size it was drawn: a window that changed size has
   // none of this frame's size to patch, and a damaged list painted as a whole frame would show
   // the rest of the page empty. The frame paints the page whole instead.
@@ -11534,7 +11535,14 @@ int32_t host_damage_can_merge(const uint8_t *serials, size_t n, const uint8_t *r
                                                        : host_backing_scale();
   int pw = (int)lround(host_view_width() * scale);
   int ph = (int)lround(host_view_height() * scale);
-  if (pw <= 0 || ph <= 0 || g_pic_w != pw || g_pic_h != ph) return 0;
+  if (pw <= 0 || ph <= 0) return 0;
+  // A frame the presenter takes is drawn into a stage of its own, and that stage is the picture:
+  // it is held until the next frame draws over it. Without the presenter the picture is one of
+  // the host's own textures.
+  if (g_window_backend != NULL && mt_presenter_active(g_window_backend)) {
+    return mt_stage_picture_ready(g_window_backend, pw, ph);
+  }
+  if (g_pic_cur < 0 || g_pic_w != pw || g_pic_h != ph) return 0;
   return 1;
 }
 
@@ -11577,6 +11585,7 @@ static void win_drop_tiles(WinChunk *e) {
 /** Drops the pictures a damaged frame would patch, for a new scale or a new frame the cache can't
  *  describe. */
 static void win_pic_drop(CompBackend *b) {
+  mt_drop_stage_picture(b);
   for (int i = 0; i < 2; i++) {
     if (g_pic_tex[i] >= 0 && b != NULL) b->vt->tex_destroy(b, g_pic_tex[i]);
     g_pic_tex[i] = -1;
@@ -11602,8 +11611,8 @@ static void win_drop_all(void) {
 static int win_pic_ensure(CompBackend *b, int pw, int ph) {
   if (g_pic_w == pw && g_pic_h == ph && g_pic_tex[0] >= 0 && g_pic_tex[1] >= 0) return 1;
   win_pic_drop(b);
-  g_pic_tex[0] = b->vt->tex_create(b, pw, ph);
-  g_pic_tex[1] = b->vt->tex_create(b, pw, ph);
+  g_pic_tex[0] = mt_tex_create_private(b, pw, ph);
+  g_pic_tex[1] = mt_tex_create_private(b, pw, ph);
   if (g_pic_tex[0] < 0 || g_pic_tex[1] < 0) {
     win_pic_drop(b);
     return 0;
@@ -11645,7 +11654,24 @@ static int win_upload_tiles(WinChunk *e, const unsigned char *rgba, CompRect ink
              rgba + ((size_t)(y0 - ink.y + row) * (size_t)ink.w + (size_t)(x0 - ink.x)) * 4u,
              (size_t)w * 4u);
     }
-    int tex = g_window_backend->vt->tex_create(g_window_backend, w, h);
+    // A tile whose every pixel is transparent draws nothing: a sparse overlay's ink box spans the
+    // whole window, and most of its 256x256 tiles are empty. They are neither uploaded nor drawn.
+    int any = 0;
+    for (int row = 0; row < h && !any; row++) {
+      const unsigned char *px = sub + (size_t)row * (size_t)w * 4u;
+      for (int x = 0; x < w; x++) {
+        if (px[x * 4 + 3] != 0) {
+          any = 1;
+          break;
+        }
+      }
+    }
+    if (!any) {
+      g_win_empty_tiles++;
+      free(sub);
+      continue;
+    }
+    int tex = mt_tex_create_upload(g_window_backend, w, h);
     if (tex >= 0) {
       g_window_backend->vt->tex_upload(g_window_backend, tex, (CompRect){0, 0, w, h}, sub, w * 4);
       e->tiles[e->tex_count].tex = tex;
@@ -12430,9 +12456,9 @@ static MaskSurface *mask_surface_for(CompBackend *b, int id, int w, int h) {
     if (s->alpha_tex >= 0) b->vt->tex_destroy(b, s->alpha_tex);
     if (s->content_tex >= 0) b->vt->tex_destroy(b, s->content_tex);
     if (s->composed_tex >= 0) b->vt->tex_destroy(b, s->composed_tex);
-    s->alpha_tex = b->vt->tex_create(b, w, h);
-    s->content_tex = b->vt->tex_create(b, w, h);
-    s->composed_tex = b->vt->tex_create(b, w, h);
+    s->alpha_tex = mt_tex_create_private(b, w, h);
+    s->content_tex = mt_tex_create_private(b, w, h);
+    s->composed_tex = mt_tex_create_private(b, w, h);
     s->alpha_key = 0;
     s->w = w;
     s->h = h;
@@ -12606,11 +12632,16 @@ static int mask_split_wanted(CompBackend *b) {
  *  frame left, and presents it. Every chunk is drawn from a picture of its own current commands:
  *  one the last frame had, or one rastered now. Answers 1 when the target was drawn. */
 static int composite_frame_into(CompBackend *b, int target, double scale, int pw, int ph) {
+  // A windowed frame the presenter takes is drawn straight into the stage the presenter shows it
+  // from: that stage is the picture a damaged frame patches, so no second texture copies it.
+  int staged = target < 0 && mt_presenter_active(b);
   // A damaged frame paints the damaged region over the picture the last frame presented, instead
   // of drawing the page again; with no picture to patch, it is painted whole below.
   if (g_damage_frame) {
     g_damage_frame = 0;
-    if (g_pic_cur >= 0 && g_pic_w == pw && g_pic_h == ph) {
+    int picture = staged ? mt_stage_picture_ready(b, pw, ph)
+                         : (g_pic_cur >= 0 && g_pic_w == pw && g_pic_h == ph);
+    if (picture) {
       return composite_damaged_into(b, target, scale, pw, ph);
     }
     // A damaged list is only part of the page: drawing it as a whole frame would show the rest
@@ -12622,9 +12653,9 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
     g_win_scale = scale;
   }
   // The frame is drawn into a picture of its own first, which the window shows and a damaged
-  // frame patches next time.
-  int pic = win_pic_ensure(b, pw, ph) ? (g_pic_cur == 0 ? 1 : 0) : -1;
-  int into = pic >= 0 ? g_pic_tex[pic] : target;
+  // frame patches next time. With the presenter it is the stage the frame is presented from.
+  int pic = staged ? -1 : (win_pic_ensure(b, pw, ph) ? (g_pic_cur == 0 ? 1 : 0) : -1);
+  int into = staged ? -1 : (pic >= 0 ? g_pic_tex[pic] : target);
   CompWalk *walk = (CompWalk *)malloc(sizeof(CompWalk));
   // A mask is split into its image and its content only when this backend can composite them.
   comp_walk_set_mask_split(mask_split_wanted(b));
@@ -12879,7 +12910,7 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
     b->vt->pass_begin(b, into, pw, ph, g_background);
     if (g_flat_tex < 0 || g_flat_w != pw || g_flat_h != ph) {
       if (g_flat_tex >= 0) b->vt->tex_destroy(b, g_flat_tex);
-      g_flat_tex = b->vt->tex_create(b, pw, ph);
+      g_flat_tex = mt_tex_create_upload(b, pw, ph);
       g_flat_w = pw;
       g_flat_h = ph;
     }
@@ -12890,8 +12921,13 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
     }
   }
   free(flat);
+  if (staged && !mt_pass_open(b)) {
+    // Every stage is with the presenter: this frame drew nothing, and the next damaged frame is
+    // painted whole rather than patched over a picture that missed it.
+    mt_drop_stage_picture(b);
+  }
   b->vt->present(b);
-  if (pic >= 0) {
+  if (!staged && pic >= 0) {
     win_pic_show(b, target, g_pic_tex[pic], pw, ph);
     g_pic_cur = pic;
   }
@@ -12912,15 +12948,17 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
     for (int i = 0; chunked && i < walk->count; i++) if (g_win_keys[i] == 0) keyless++;
     fprintf(stderr, "native: composite chunks=%d tiles=%d kept=%d rastered=%d keyless=%d "
                     "external=%d rasterms=%g flat=%d fail=%d@%d info=%d full=%d flatms=%g replayms=%g "
-                    "workers=%d\n",
+                    "workers=%d empty_tiles=%d\n",
             chunked ? (walk != NULL ? walk->count : 0) : 0, g_win_tiles, kept, rastered, keyless,
             external,
             raster_ms, chunked ? 0 : 1, chunked ? 0 : comp_walk_failure(),
             chunked ? -1 : comp_walk_failure_at(), chunked ? -1 : comp_walk_failure_kind(),
-            full_chunks, flat_ms, chunked ? 0.0 : g_flat_replay_ms, g_pool_threads);
+            full_chunks, flat_ms, chunked ? 0.0 : g_flat_replay_ms, g_pool_threads,
+            g_win_empty_tiles);
     if (mask_groups > 0) {
       fprintf(stderr, "native: composite masks=%d groups=%d\n", mask_groups, g_mask_group_count);
     }
+    g_win_empty_tiles = 0;
   }
   free(walk);
   return 1;
@@ -12964,15 +13002,30 @@ static int composite_damaged_into(CompBackend *b, int target, double scale, int 
     raster_region_rgba(scale, region, (double)pw / scale, (double)ph / scale, &rgba);
   }
   double raster_ms = now_ms() - raster_started;
-  int cur = g_pic_cur;
-  int next = cur == 0 ? 1 : 0;
-  b->vt->pass_begin(b, g_pic_tex[next], pw, ph, 0);
-  CompMatrix identity = comp_matrix_identity();
-  b->vt->draw_quad(b, g_pic_tex[cur], (CompRect){0, 0, pw, ph}, &identity, 1.0f, NULL, 0.0f);
+  // With the presenter the base is the stage the last frame was drawn into, and the patch is drawn
+  // into the stage this frame will be presented from; without it the two are the host's pictures.
+  int staged = target < 0 && mt_presenter_active(b);
+  int cur = -1, next = -1;
+  if (staged) {
+    if (!mt_stage_picture_ready(b, pw, ph)) return 0;
+    b->vt->pass_begin(b, -1, pw, ph, 0);
+    if (!mt_draw_stage_picture(b)) {
+      // Every stage is with the presenter: no picture was made this frame, so the next one is
+      // painted whole rather than patched over a picture that missed this change.
+      mt_drop_stage_picture(b);
+      return 0;
+    }
+  } else {
+    cur = g_pic_cur;
+    next = cur == 0 ? 1 : 0;
+    b->vt->pass_begin(b, g_pic_tex[next], pw, ph, 0);
+    CompMatrix identity = comp_matrix_identity();
+    b->vt->draw_quad(b, g_pic_tex[cur], (CompRect){0, 0, pw, ph}, &identity, 1.0f, NULL, 0.0f);
+  }
   if (rgba != NULL) {
     if (g_patch_tex < 0 || g_patch_w != region.w || g_patch_h != region.h) {
       if (g_patch_tex >= 0) b->vt->tex_destroy(b, g_patch_tex);
-      g_patch_tex = b->vt->tex_create(b, region.w, region.h);
+      g_patch_tex = mt_tex_create_upload(b, region.w, region.h);
       g_patch_w = region.w;
       g_patch_h = region.h;
     }
@@ -12984,8 +13037,10 @@ static int composite_damaged_into(CompBackend *b, int target, double scale, int 
     free(rgba);
   }
   b->vt->present(b);
-  win_pic_show(b, target, g_pic_tex[next], pw, ph);
-  g_pic_cur = next;
+  if (!staged) {
+    win_pic_show(b, target, g_pic_tex[next], pw, ph);
+    g_pic_cur = next;
+  }
   if (g_win_stats) {
     fprintf(stderr, "native: composite damage region=%d,%d %dx%d rasterms=%g rects=%d\n",
             region.x, region.y, region.w, region.h, raster_ms, g_damage_count);
