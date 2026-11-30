@@ -381,6 +381,14 @@ export class Animation {
   readonly ready: Promise<Animation>;
   /** The effect a transition reports; made the first time a script asks. */
   private transEffect: KeyframeEffect | null = null;
+  /**
+   * The handler a script assigns for the animation's natural end. Renderers that drive their own
+   * completion from it (Svelte's transitions do) read this property rather than the `finish` event,
+   * so the engine calls it as the run ends, and `oncancel` when a script or a detach cancels it.
+   */
+  onfinish: (() => void) | null = null;
+  /** The handler a script assigns for the animation's cancellation. */
+  oncancel: (() => void) | null = null;
 
   /** What the animation does: its target, keyframes and timing. A transition's effect carries
    *  no keyframes but reports the timing the transition runs with, as a browser's does. */
@@ -393,6 +401,14 @@ export class Animation {
       this.transEffect = made;
     }
     return this.transEffect;
+  }
+
+  /**
+   * Assigning null drops the effect a script no longer needs, as a renderer does after aborting a
+   * transition; the run itself belongs to the element's state and goes on as the frame clock ends.
+   */
+  set effect(_value: KeyframeEffect | null) {
+    // The effect the run reports is its own; a script's null only says it has stopped reading it.
   }
 
   constructor(el: Element, trans: Transition | null, anim: KeyframeRun | null) {
@@ -517,11 +533,13 @@ function handleOf(el: Element, trans: Transition | null, anim: KeyframeRun | nul
 }
 
 /** Settles a handle's `finished` promise, if a script ever asked for one. */
-function settle(held: Animation | null): void {
-  if (held === null || held.resolveFinished === null) return;
+function settle(held: Animation | null, canceled: boolean = false): void {
+  if (held === null) return;
   const resolve = held.resolveFinished;
   held.resolveFinished = null;
-  resolve();
+  if (resolve !== null) resolve();
+  const handler = canceled ? held.oncancel : held.onfinish;
+  if (handler !== null) handler();
 }
 
 /**
@@ -557,7 +575,7 @@ export function cancelTransitionOnDetach(node: Node): void {
 function abandon(held: Animation | null): void {
   if (held === null) return;
   held.canceled = true;
-  settle(held);
+  settle(held, true);
 }
 
 /** Stops one transition or animation where it is and drops it from its element's state. */
@@ -576,13 +594,13 @@ function cancelAnimation(held: Animation): void {
     anim.done = true;
     anim.handle = null;
     queue("animationcancel", held.el, "", animNames.name(anim.name), anim.elapsed - anim.delay);
-    settle(held);
+    settle(held, true);
   } else if (trans !== null) {
     const at = st.trans.indexOf(trans);
     if (at >= 0) st.trans.splice(at, 1);
     trans.handle = null;
     queue("transitioncancel", held.el, P.PROPERTY_NAMES[trans.p], "", transitionElapsed(trans));
-    settle(held);
+    settle(held, true);
   }
   // The values the transition or animation wrote go back to the cascade on the next pass.
   dirty.style = true;
