@@ -54,7 +54,7 @@ import {
 } from "../shared/css/transforms.ts";
 import type { Matrix4, TransformContext } from "../shared/css/transforms.ts";
 import { bboxOf, isPaintUrl, paintUrlIndex, type GradientLookup } from "../shared/svg-paint.ts";
-import { anchorOf, layoutText, ANCHOR_START, type TextPiece } from "../shared/svg-text.ts";
+import { anchorOf, layoutText, ANCHOR_START, type TextPiece, type TextRun } from "../shared/svg-text.ts";
 import { dashRows } from "../shared/css/dasharray.ts";
 import {
   clipPathRows, REF_BORDER_BOX, REF_STROKE_BOX, REF_VIEW_BOX, SH_CIRCLE, SH_ELLIPSE, SH_INSET,
@@ -65,6 +65,7 @@ import { evalExpr } from "../shared/css/length-exprs.ts";
 import { compileValue } from "../shared/css/declarations.ts";
 import type { Decl } from "../shared/css/types.ts";
 import { drawGradient, paintUrlAt, resolveGradient } from "./svg-paint.ts";
+import { setSvgTextHooks } from "./svg-text-length-hook.ts";
 import { compileSvgFilter, shiftFilterDef } from "./svg-filters.ts";
 import { elementFilter } from "./filters.ts";
 import { containerBasis, declaresProperty, fontKey } from "./style.ts";
@@ -658,6 +659,47 @@ function textBBox(node: Element, vw: number, vh: number): number[] {
   if (!(x1 >= x0) || !(y1 >= y0)) return [0, 0, 0, 0];
   return [x0, y0, x1 - x0, y1 - y0];
 }
+
+/** The user-space viewport of the nearest <svg> an element is in: its viewBox, or 0 when it has
+ *  none (percentages inside a text only reach a size with a viewBox, as in the painter). */
+function textViewport(el: Element): [number, number] {
+  let root: Element | null = el;
+  while (root !== null && svgName(root) !== "svg") root = root.parentElement;
+  if (root === null) return [0, 0];
+  const view = svgViewBox(root);
+  return view !== null ? [view[2], view[3]] : [0, 0];
+}
+
+/** A text element's runs, laid out and measured the way the painter measures them. */
+function textRunsOf(el: Element): TextRun[] {
+  const [vw, vh] = textViewport(el);
+  return layoutText(textPieces(el, vw, vh, null), ANCHOR_START,
+    (text, size, font) => hostMeasureText(text, size, font, 0, 0));
+}
+
+/** The advance width of an element's text in user units, as Chrome's getComputedTextLength: the
+ *  distance from where the first run starts to where the last one ends. */
+function computedTextLength(el: Element): number {
+  const runs = textRunsOf(el);
+  if (runs.length === 0) return 0;
+  let start = runs[0].x;
+  let end = start;
+  for (const r of runs) {
+    if (r.x < start) start = r.x;
+    const w = hostMeasureText(r.text, r.size, r.font, 0, 0);
+    if (r.x + w > end) end = r.x + w;
+  }
+  return Math.max(0, end - start);
+}
+
+/** How many characters an element's text holds, as Chrome's getNumberOfChars counts them. */
+function numberOfChars(el: Element): number {
+  let count = 0;
+  for (const r of textRunsOf(el)) count += r.text.length;
+  return count;
+}
+
+setSvgTextHooks(computedTextLength, numberOfChars);
 
 /**
  * The user-space matrix a node draws with: its CSS `transform` and individual `translate`,
