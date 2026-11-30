@@ -21,6 +21,7 @@ import { colorText, systemColorText } from "./system-colors.ts";
 import { evalExpr, exprHasCq, exprHasPercent } from "../shared/css/length-exprs.ts";
 import { longhandIds } from "../shared/css/shorthands.ts";
 import { hasVar, substituteVars, wideKeyword } from "../shared/css/vars.ts";
+import { hasAttr, substituteAttrs } from "../shared/css/attr.ts";
 import { fitsSyntax } from "../shared/css/syntax.ts";
 import { buttonInputType, document, Element, Text, materializeText, newElementFor, refreshFormState, isInTopLayer, langOf, slotAssignedNodes, slotsIn, ShadowRoot } from "./dom.ts";
 import { textRunDependence } from "./text-runs.ts";
@@ -1365,10 +1366,16 @@ function applyText(el: Element, prop: string, value: string, parent: Node | null
   if (hasDeferredCurrentColor(chosen)) chosen = resolveCurrentColor(chosen, colorText(el.sv[P.P_COLOR]));
   const rewritten = withSystemColors(prop, chosen);
   const substituted = !hasVar(rewritten) ? rewritten : substituteVars(rewritten, lookup);
+  // attr() reads the element's own attributes, once the var() around it is settled: the text is
+  // checked against the type the reference gives, and a missing or mismatched attribute takes the
+  // fallback (CSS Values 5 §7).
+  const withAttrs = substituted !== null && hasAttr(substituted)
+    ? substituteAttrs(substituted, (n: string) => el.getAttribute(n), (t: string, v: string) => fitsSyntax(t, v))
+    : substituted;
   // A value that comes out as a CSS-wide keyword behaves as the keyword, which CSS resolves
   // before the property's own grammar ever sees it.
-  const keyword = substituted === null ? "" : wideKeyword(substituted);
-  const text = substituted === null || keyword !== "" ? null : withSystemColors(prop, substituted);
+  const keyword = withAttrs === null ? "" : wideKeyword(withAttrs);
+  const text = withAttrs === null || keyword !== "" ? null : withSystemColors(prop, withAttrs);
   const decls = text === null ? null : compiledText(prop, text);
   if (decls === null) {
     // `all` applies its keyword to every property, at the place the declaration has in the

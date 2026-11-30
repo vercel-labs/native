@@ -13,6 +13,7 @@ import {
 } from "./length-exprs.ts";
 import type { ContentContext, Decl, FontContext, Loc } from "./types.ts";
 import { customPropertyName, hasVar, validDeclarationValue, wideKeyword } from "./vars.ts";
+import { hasAttr } from "./attr.ts";
 import { longhandIds } from "./shorthands.ts";
 
 /** Index just past the string starting at `i` (a quote); unterminated strings end the input. */
@@ -149,7 +150,7 @@ export function parseDeclarationBlock(body: string, fonts?: FontContext, loc?: (
     // A background image whose text is its computed form is held as text too, so CSSOM can read
     // the url back instead of the packed row.
     const textImage = parsed.prop === "background-image" && hasTextImage(value);
-    if (hasVar(value) || hasLightDark(value) || hasDeferredCurrentColor(value) || hasModernColor(parsed.prop, value) || textImage || canonical !== value) {
+    if (hasVar(value) || hasAttr(value) || hasLightDark(value) || hasDeferredCurrentColor(value) || hasModernColor(parsed.prop, value) || textImage || canonical !== value) {
       // A value using a var() has no numeric form until the element's custom properties are
       // known, so it is held as text and compiled once its style is being computed.
       if (!validDeclarationValue(canonical)) {

@@ -1,0 +1,121 @@
+// attr() in a value: the attribute's text stands for a value at computed-value time (CSS Values 5
+// §7). The reference may give the type it reads (`type(<length>)`), an old-style unit for a plain
+// number (`attr(data-w px)`), and a fallback for an attribute that is missing or doesn't fit.
+// The taint rules for urls, images and transitions are not modelled here.
+
+import { closeOf, commaOf, nameChar, skipString } from "./vars.ts";
+import { stringToken } from "./syntax.ts";
+
+/** Does the text name an attr() at a token boundary? */
+export function hasAttr(value: string): boolean {
+  const lower = value.toLowerCase();
+  let at = 0;
+  while (true) {
+    at = lower.indexOf("attr(", at);
+    if (at < 0) return false;
+    if (at === 0 || !nameChar(value[at - 1])) return true;
+    at += 5;
+  }
+}
+
+/** The types an old-style unit stands for; `attr(data-w px)` reads a number and appends the unit. */
+const UNITS: Record<string, string> = {
+  px: "<length>", cm: "<length>", mm: "<length>", in: "<length>", pt: "<length>", pc: "<length>",
+  q: "<length>", em: "<length>", rem: "<length>", ex: "<length>", ch: "<length>", vw: "<length>",
+  vh: "<length>", vmin: "<length>", vmax: "<length>", "%": "<percentage>", deg: "<angle>",
+  grad: "<angle>", rad: "<angle>", turn: "<angle>", s: "<time>", ms: "<time>", hz: "<frequency>",
+  khz: "<frequency>", dpi: "<resolution>", dpcm: "<resolution>", dppx: "<resolution>",
+};
+
+interface AttrUse {
+  name: string;
+  type: string | null;
+  unit: string;
+  fallback: string | null;
+}
+
+/** Reads an attr()'s argument: its name, its type or unit, and its fallback. */
+function parseUse(inner: string): AttrUse | null {
+  let text = inner.trim();
+  let fallback: string | null = null;
+  const comma = commaOf(text);
+  if (comma >= 0) {
+    fallback = text.slice(comma + 1).trim();
+    text = text.slice(0, comma).trim();
+  }
+  const first = /^([^\s,]+)\s*([\s\S]*)$/.exec(text);
+  if (first === null) return null;
+  const name = first[1];
+  const rest = first[2].trim();
+  if (rest === "") return { name, type: null, unit: "", fallback };
+  // `type(<length>)` gives the syntax raw, as CSS Values 5 writes it; a quoted string (the older
+  // form) reads the same way.
+  const typed = /^type\(\s*([\s\S]*?)\s*\)$/i.exec(rest);
+  if (typed !== null) {
+    let type = typed[1].trim();
+    if (type.startsWith('"') || type.startsWith("'")) {
+      const s = stringToken(type);
+      if (s === null) return null;
+      type = s;
+    }
+    return type === "" ? null : { name, type, unit: "", fallback };
+  }
+  if (/^[a-z%]+$/i.test(rest)) {
+    const unit = rest.toLowerCase();
+    const type = UNITS[unit];
+    return type === undefined ? null : { name, type, unit, fallback };
+  }
+  return null;
+}
+
+/**
+ * Substitutes every attr() in the value: `read` gives the element's attribute text, `fits` says
+ * whether that text meets a declared type. A missing or mismatched attribute takes the fallback;
+ * with no fallback the whole value is invalid at computed-value time, which null reports.
+ */
+export function substituteAttrs(value: string,
+  read: (name: string) => string | null,
+  fits: (type: string, text: string) => boolean): string | null {
+  let out = "";
+  let i = 0;
+  while (i < value.length) {
+    const ch = value[i];
+    if (ch === '"' || ch === "'") {
+      const end = skipString(value, i);
+      out += value.slice(i, end);
+      i = end;
+      continue;
+    }
+    if ((ch === "a" || ch === "A") && value.slice(i, i + 5).toLowerCase() === "attr(" &&
+      (i === 0 || !nameChar(value[i - 1]))) {
+      const close = closeOf(value, i + 4);
+      if (close < 0) return null;
+      const use = parseUse(value.slice(i + 5, close));
+      if (use === null) return null;
+      let text: string | null = null;
+      const raw = read(use.name);
+      if (raw !== null) {
+        if (use.type === null) text = raw;
+        else if (use.unit !== "") {
+          // An old-style unit appends to a plain number and rejects anything else.
+          const n = raw.trim();
+          text = /^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$/.test(n) ? n + use.unit : null;
+        } else if (fits(use.type, raw)) {
+          text = raw;
+        }
+      }
+      if (text === null) {
+        if (use.fallback === null) return null;
+        const sub = substituteAttrs(use.fallback, read, fits);
+        if (sub === null) return null;
+        text = sub;
+      }
+      out += text;
+      i = close + 1;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
