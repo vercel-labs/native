@@ -9,13 +9,6 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { decodePng } from "./png.ts";
 
-// Only the macOS host has the direct tile blit this covers; the other hosts clip a blit their
-// own way, so their pixels are not this test's to judge.
-if (process.platform !== "darwin") {
-  console.log("skip the tile blit bounds on a host without the direct blit");
-  process.exit(0);
-}
-
 let failed = 0;
 function ok(name: string, cond: boolean, detail = ""): void {
   if (!cond) failed++;
@@ -34,16 +27,20 @@ const ctx = c.getContext("2d");
 ctx.fillStyle = "#ffffff";
 ctx.fillRect(0, 0, 200, 160);
 const tile = document.createElement("canvas");
-tile.width = 40; tile.height = 40;
+tile.width = 8; tile.height = 8;
 const tctx = tile.getContext("2d");
 tctx.fillStyle = "#ff0000";
-tctx.fillRect(0, 0, 40, 40);
+tctx.fillRect(0, 0, 8, 8);
+// Nothing may reach the canvas from a destination that starts past its edge, whatever the size
+// that goes with it. These land in the top half, which has to stay white.
 for (const v of [1e18, -1e18, 9.2e18, -9.2e18, NaN, Infinity, -Infinity]) {
   ctx.drawImage(tile, v, 10);
   ctx.drawImage(tile, 10, v);
-  ctx.drawImage(tile, 10, 10, v, 40);
-  ctx.drawImage(tile, 10, 10, 40, v);
+  ctx.drawImage(tile, v, v, 40, 40);
 }
+// A huge width, on the other hand, is a real destination that covers the canvas: the visible part
+// must be painted, stretched, and never outside the canvas. This lands in the bottom half.
+ctx.drawImage(tile, 0, 120, 1e6, 20);
 </script>
 </body></html>`;
 
@@ -63,17 +60,19 @@ const run = spawnSync(exe, [], {
 ok("a page of out-of-range drawImage rectangles still runs", run.status === 0, (run.stdout || "") + (run.stderr || ""));
 if (run.status === 0) {
   const img = decodePng(out);
-  let painted = 0;
-  let worst = 0;
-  for (let i = 0; i < img.rgba.length; i += 4) {
-    const a = img.rgba[i + 3];
-    const r = Math.round((img.rgba[i] * a + 255 * (255 - a)) / 255);
-    const g = Math.round((img.rgba[i + 1] * a + 255 * (255 - a)) / 255);
-    const b = Math.round((img.rgba[i + 2] * a + 255 * (255 - a)) / 255);
-    const d = Math.max(255 - r, 255 - g, 255 - b);
-    if (d > 2) painted++;
-    if (d > worst) worst = d;
+  const px = (x: number, y: number): number[] => {
+    const i = (y * img.w + x) * 4;
+    const a2 = img.rgba[i + 3];
+    return [0, 1, 2].map((ch) => Math.round((img.rgba[i + ch] * a2 + 255 * (255 - a2)) / 255));
+  };
+  let paintedTop = 0;
+  for (let y = 2; y < 100; y += 2) for (let x = 2; x < 198; x += 2) {
+    const p = px(x, y);
+    if (255 - Math.min(p[0], p[1], p[2]) > 2) paintedTop++;
   }
-  ok("none of those rectangles painted", painted === 0, `${painted} pixels, worst ${worst} off white`);
+  ok("a destination past the canvas paints nothing", paintedTop === 0, paintedTop + " pixels painted in the top half");
+  const band = px(100, 128);
+  ok("a huge destination width paints only the visible part", band[0] > band[1] + 40 && band[0] > band[2] + 40,
+    "band " + band.join(","));
 }
 if (failed > 0) process.exit(1);
