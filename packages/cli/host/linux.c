@@ -4421,9 +4421,17 @@ static int fill_path_covered(cairo_t *cr, double stroke_width) {
     cairo_set_line_join(mc, cairo_get_line_join(cr));
     cairo_set_line_cap(mc, cairo_get_line_cap(cr));
     cairo_set_miter_limit(mc, cairo_get_miter_limit(cr));
+    // The mask copies the caller's dash pattern into an array this size. A longer one would be
+    // dropped and the mask would stroke a solid line where the caller asked for a dashed one, so
+    // that stroke goes back to the caller instead (nothing has been drawn yet).
     int dashes = cairo_get_dash_count(cr);
     double pattern[32], offset = 0;
-    if (dashes > 0 && dashes <= (int)(sizeof(pattern) / sizeof(pattern[0]))) {
+    if (dashes > (int)(sizeof(pattern) / sizeof(pattern[0]))) {
+      cairo_destroy(mc);
+      cairo_surface_destroy(mask);
+      return 0;
+    }
+    if (dashes > 0) {
       cairo_get_dash(cr, pattern, &offset);
       cairo_set_dash(mc, pattern, dashes, offset);
     }
