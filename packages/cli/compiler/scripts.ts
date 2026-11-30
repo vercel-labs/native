@@ -350,10 +350,138 @@ function nextWord(text: string, i: number): string {
   return m === null ? "" : m[0];
 }
 
+/** The next character that isn't whitespace or a comment, or "" at the end. */
+function nextSignificant(text: string, i: number): string {
+  let j = i;
+  for (;;) {
+    while (j < text.length && /\s/.test(text[j])) j++;
+    if (text[j] === "/" && text[j + 1] === "/") {
+      const nl = text.indexOf("\n", j);
+      j = nl < 0 ? text.length : nl + 1;
+      continue;
+    }
+    if (text[j] === "/" && text[j + 1] === "*") {
+      const close = text.indexOf("*/", j + 2);
+      j = close < 0 ? text.length : close + 2;
+      continue;
+    }
+    return text[j] ?? "";
+  }
+}
+
+/** Characters that, right after a top-level `}`, continue the same expression rather than
+ *  starting a new statement. A closing brace ends a function or object expression as often as
+ *  it ends a block, and minified code puts the next declarator or operator right after it
+ *  (`var f = function(){}, g = 1;`); ending the statement there would emit the rest as a
+ *  statement beginning with `,`, which is not JavaScript. */
+const CONTINUES_EXPRESSION = new Set([",", ".", "?", ":", "+", "-", "*", "/", "%", "&", "|", "^", "<", ">", "=", "!", "~", ")", "]", "}", "(", "[", "`"]);
+
+/** The index of the quote that closes the string literal starting at `start`, or the end of its
+ *  line: a string a script never closes stops there in a browser too. */
+function literalStringEnd(text: string, start: number): number {
+  const quote = text[start];
+  let i = start + 1;
+  while (i < text.length) {
+    if (text[i] === "\\") {
+      i += 2;
+      continue;
+    }
+    if (text[i] === quote) return i;
+    if (text[i] === "\n") return i;
+    i++;
+  }
+  return text.length;
+}
+
+/** The index of the backtick that closes the template literal starting at `start`. An
+ *  interpolation is code: its braces, strings and nested templates are scanned, so a `}` inside
+ *  `${…}` is not read as the statement's. */
+function templateLiteralEnd(text: string, start: number): number {
+  let i = start + 1;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === "\\") {
+      i += 2;
+      continue;
+    }
+    if (c === "`") return i;
+    if (c === "$" && text[i + 1] === "{") {
+      i = interpolationClose(text, i + 2) + 1;
+      continue;
+    }
+    i++;
+  }
+  return text.length;
+}
+
+/** The index of the `}` that closes the interpolation whose code starts at `start`. */
+function interpolationClose(text: string, start: number): number {
+  let depth = 1;
+  let i = start;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === "\\") {
+      i += 2;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      i = literalStringEnd(text, i) + 1;
+      continue;
+    }
+    if (c === "`") {
+      i = templateLiteralEnd(text, i) + 1;
+      continue;
+    }
+    if (c === "/" && text[i + 1] === "/") {
+      const nl = text.indexOf("\n", i);
+      i = nl < 0 ? text.length : nl + 1;
+      continue;
+    }
+    if (c === "/" && text[i + 1] === "*") {
+      const close = text.indexOf("*/", i + 2);
+      i = close < 0 ? text.length : close + 2;
+      continue;
+    }
+    if (c === "{") depth++;
+    else if (c === "}") {
+      depth--;
+      if (depth === 0) return i;
+    }
+    i++;
+  }
+  return text.length;
+}
+
+/** The index of the last character of the regular expression literal starting at `start`. A `/`
+ *  divides as often as it opens a pattern, so the scanner only reads a regex where a value can
+ *  begin; a pattern's `;`, `{` or `}` must not look like the statement's. */
+function regexLiteralEnd(text: string, start: number): number {
+  let i = start + 1;
+  let inClass = false;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === "\\") {
+      i += 2;
+      continue;
+    }
+    if (c === "[") inClass = true;
+    else if (c === "]") inClass = false;
+    else if (c === "/" && !inClass) {
+      i++;
+      while (i < text.length && /[a-z]/i.test(text[i])) i++;
+      return i - 1;
+    } else if (c === "\n" && !inClass) break;
+    i++;
+  }
+  return i - 1;
+}
+
 /**
  * A classic script's top-level statements, in order. Depth is tracked so a `;` or a `}` inside a
  * block, an object literal or a for-header doesn't end the statement; a closing brace ends one
- * unless `else`, `catch`, `finally` or a do-while's `while` follows it.
+ * unless `else`, `catch`, `finally`, a do-while's `while` or the rest of an expression follows
+ * it. Strings, template literals (interpolations included) and regular expressions are skipped
+ * whole, so their contents can't end a statement either.
  */
 export function scriptStatements(text: string): ScriptStatement[] {
   const out: ScriptStatement[] = [];
@@ -366,6 +494,19 @@ export function scriptStatements(text: string): ScriptStatement[] {
     if (s === "") return;
     out.push({ text: s, decl: isDeclaration(s) });
   };
+  const begin = (at: number): void => {
+    if (start < 0) start = at;
+  };
+  // Where the last significant token left the scanner, so a `/` can be told apart from a regex.
+  let prev = "";
+  let prevWord = "";
+  const regexAllowed = (): boolean =>
+    prev === "" || "([{,;:=!&|?+-*%^~<>".includes(prev) ||
+    /^(return|typeof|case|in|of|delete|void|throw|new|do|else|yield|await|instanceof)$/.test(prevWord);
+  const literal = (): void => {
+    prev = "w";
+    prevWord = "";
+  };
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
     if (c === "/" && text[i + 1] === "/") {
@@ -374,28 +515,61 @@ export function scriptStatements(text: string): ScriptStatement[] {
       continue;
     }
     if (c === "/" && text[i + 1] === "*") {
-      const end = text.indexOf("*/", i + 2);
-      i = end < 0 ? text.length : end + 1;
+      const close = text.indexOf("*/", i + 2);
+      i = close < 0 ? text.length : close + 1;
       continue;
     }
-    if (c === '"' || c === "'" || c === "`") {
-      let j = i + 1;
-      while (j < text.length && text[j] !== c) j += text[j] === "\\" ? 2 : 1;
-      i = j;
+    if (c === "/" && regexAllowed()) {
+      begin(i);
+      i = regexLiteralEnd(text, i);
+      literal();
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      begin(i);
+      i = literalStringEnd(text, i);
+      literal();
+      continue;
+    }
+    if (c === "`") {
+      begin(i);
+      i = templateLiteralEnd(text, i);
+      literal();
       continue;
     }
     if (start < 0 && !/\s/.test(c)) start = i;
     if (c === "{" || c === "(" || c === "[") {
       depth++;
+      prev = c;
+      prevWord = "";
       continue;
     }
     if (c === "}" || c === ")" || c === "]") {
       depth--;
+      prev = c;
+      prevWord = "";
       if (depth === 0 && c === "}") {
         const word = nextWord(text, i + 1);
         if (word === "else" || word === "catch" || word === "finally" || word === "while") continue;
+        // A `}` can close a function, class or object expression inside a larger statement.
+        // When the next token continues that expression, the statement goes on.
+        const next = nextSignificant(text, i + 1);
+        if (next !== "" && CONTINUES_EXPRESSION.has(next)) continue;
+        if (word === "instanceof" || word === "in") continue;
         push(i + 1);
       }
+      continue;
+    }
+    if (!/\s/.test(c)) {
+      prev = /[A-Za-z_$]/.test(c) ? "w" : c;
+      prevWord = "";
+      if (/[A-Za-z_$]/.test(c)) {
+        let j = i;
+        while (j < text.length && /[\w$]/.test(text[j])) j++;
+        prevWord = text.slice(i, j);
+        i = j - 1;
+      }
+    } else {
       continue;
     }
     if (depth === 0 && c === ";" && start >= 0) push(i + 1);

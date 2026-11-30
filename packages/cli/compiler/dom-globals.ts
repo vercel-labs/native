@@ -8,7 +8,7 @@
 // type-check with "Cannot find name" at the place that needs it, instead of being typed as
 // something the app can't run.
 
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { GLOBALS } from "./globals.ts";
 
@@ -39,13 +39,45 @@ const FALLBACK_DECLARED = new Set([
   "navigator",
 ]);
 
-/** Names only a project's own @types/node supplies: the undici-backed globals. */
+/** Names only a project's own @types/node supplies: the undici-backed globals, and the web
+ *  globals its `web-globals/*` declarations add (present since Node 20's type packages); which
+ *  names those are depends on the installed version, so the build reads them from the
+ *  declaration files themselves (`nodeDeclaredGlobals`). */
 const PROJECT_NODE_DECLARED = new Set([
   "EventSource",
   "FormData",
   "Storage",
   "WebSocket",
 ]);
+
+/** The global names an installed @types/node's own declarations give a program: its
+ *  `globals.d.ts` and `web-globals/*.d.ts`. Node's declarations declare several DOM names
+ *  themselves (Event, CustomEvent, EventTarget, Navigator, ...), with shapes the runtime's
+ *  differ from in places, and two declarations of one global must agree member for member, so
+ *  the generated module leaves every name Node declares to Node. */
+export function nodeDeclaredGlobals(dir: string): Set<string> {
+  const names = new Set<string>();
+  const add = (text: string): void => {
+    for (const m of text.matchAll(/^[ \t]*(?:interface|type|var|const|let|function|class)[ \t]+([A-Za-z_$][\w$]*)/gm))
+      names.add(m[1]);
+  };
+  const read = (file: string): void => {
+    try {
+      add(readFileSync(file, "utf8"));
+    } catch {
+      // A version without the file contributes nothing.
+    }
+  };
+  read(join(dir, "globals.d.ts"));
+  let entries: string[] = [];
+  try {
+    entries = readdirSync(join(dir, "web-globals"));
+  } catch {
+    // @types/node before the web-globals split.
+  }
+  for (const entry of entries) if (entry.endsWith(".d.ts")) read(join(dir, "web-globals", entry));
+  return names;
+}
 
 /**
  * Every name Node's declarations may supply, so a build that leaves the name to its type world
@@ -210,9 +242,14 @@ interface Global {
  *
  *  `nodeTypes` says whether the build type-checks with the app's own @types/node, which decides
  *  which globals Node's declarations already provide. */
-export function domGlobalsModule(runtimeDir: string, nodeTypes: boolean): string {
+export function domGlobalsModule(
+  runtimeDir: string,
+  nodeTypes: boolean,
+  nodeDeclared: ReadonlySet<string> = new Set(),
+): string {
   const declared = (name: string): boolean =>
-    NODE_DECLARED.has(name) || (nodeTypes ? PROJECT_NODE_DECLARED.has(name) : FALLBACK_DECLARED.has(name));
+    NODE_DECLARED.has(name) ||
+    (nodeTypes ? PROJECT_NODE_DECLARED.has(name) || nodeDeclared.has(name) : FALLBACK_DECLARED.has(name));
   const cache = new Map<string, Module>();
   const from = new Map<string, Global>();
   for (const g of GLOBALS) {
