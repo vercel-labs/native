@@ -6,6 +6,15 @@
 import { closeOf, commaOf, nameChar, skipString } from "./vars.ts";
 import { stringToken } from "./syntax.ts";
 
+/**
+ * How much text one declaration's attr() references may produce together. A page can repeat a
+ * reference thousands of times or point one at a huge attribute, and the substituted text is only
+ * thrown away if the declaration turns out invalid, so past this much the declaration is invalid at
+ * computed-value time and no bigger string is built. The var() expansion has the same cap, for the
+ * same reason.
+ */
+const ATTR_BUDGET = 1 << 20;
+
 /** Does the text name an attr() at a token boundary? */
 export function hasAttr(value: string): boolean {
   const lower = value.toLowerCase();
@@ -110,6 +119,9 @@ export function substituteAttrs(value: string,
         if (sub === null) return null;
         text = sub;
       }
+      // The budget is spent across the whole declaration, so repeated references cannot multiply
+      // past it.
+      if (out.length + text.length > ATTR_BUDGET) return null;
       out += text;
       i = close + 1;
       continue;
