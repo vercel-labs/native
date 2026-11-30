@@ -76,6 +76,27 @@ export function compileValue(prop: string, value: string, out: Decl[], fonts?: F
   return compileProperty(prop, foldColorCalcs(value), out, fonts, loc, content);
 }
 
+/** Where a trailing `!important` starts when it is outside every function and block, or -1. */
+function topLevelImportant(value: string): number {
+  const m = /!\s*important\s*$/i.exec(value);
+  if (m === null) return -1;
+  let depth = 0;
+  let quote = "";
+  for (let i = 0; i < m.index; i++) {
+    const ch = value[i];
+    if (quote !== "") {
+      if (ch === quote) quote = "";
+      else if (ch === "\\") i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === "\\") { i++; continue; }
+    if (ch === "(" || ch === "[" || ch === "{") depth++;
+    else if (ch === ")" || ch === "]" || ch === "}") depth = Math.max(0, depth - 1);
+  }
+  return depth === 0 ? m.index : -1;
+}
+
 /** One `property: value` chunk of a declaration block, compiled. */
 export interface ParsedDeclaration {
   /** Lower-case property name; "" when the chunk has no colon. */
@@ -121,8 +142,12 @@ export function parseDeclarationBlock(body: string, fonts?: FontContext, loc?: (
     const named = chunk.slice(0, colon).trim();
     parsed.prop = named.startsWith("--") ? named : named.toLowerCase();
     let value = chunk.slice(colon + 1).trim();
-    parsed.important = /!\s*important\s*$/i.test(value);
-    if (parsed.important) value = value.replace(/\s*!\s*important\s*$/i, "");
+    // A trailing `!important` is the declaration's flag only when it sits outside every function
+    // and block: inside a var() fallback it is part of the value, and a top-level `!` there
+    // makes the declaration invalid, as Chrome drops "color: var(--missing, red !important".
+    const importantAt = topLevelImportant(value);
+    parsed.important = importantAt >= 0;
+    if (importantAt >= 0) value = value.slice(0, importantAt).trimEnd();
     parsed.value = value;
     if (parsed.prop.startsWith("--")) {
       // The name is decoded here, so `--\30` and `--0` are the same property.

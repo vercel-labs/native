@@ -20,11 +20,11 @@ import { gradientCss } from "../shared/css/gradients.ts";
 import { colorText, systemColorText } from "./system-colors.ts";
 import { evalExpr, exprHasCq, exprHasPercent } from "../shared/css/length-exprs.ts";
 import { longhandIds } from "../shared/css/shorthands.ts";
-import { hasVar, substituteVars, wideKeyword } from "../shared/css/vars.ts";
+import { hasVar, stripComments, substituteVars, wideKeyword } from "../shared/css/vars.ts";
 import { fitsSyntax } from "../shared/css/syntax.ts";
 import { buttonInputType, document, Element, Text, materializeText, newElementFor, refreshFormState, isInTopLayer, langOf, slotAssignedNodes, slotsIn, ShadowRoot } from "./dom.ts";
 import { textRunDependence } from "./text-runs.ts";
-import { animatedFontSize, elementMoves, noteComputed } from "./animation.ts";
+import { animatedCustoms, animatedFontSize, elementMoves, noteComputed } from "./animation.ts";
 import { rootFontSize } from "./root-size.ts";
 import { INITIAL_V, INITIAL_U, INHERITS } from "./initial-values.ts";
 import { incremental, invalidateStyle, invalidateStyleOf, noteLayoutInputs, noteQueriedContainer, queriedContainers, textVersion, setRestyleRootFor, setSubtreeRestyleCheck, startUnsupportedCount, takeIdentityChange } from "./invalidation.ts";
@@ -969,7 +969,9 @@ function isCustom(prop: string): boolean {
  */
 function setCustom(out: Map<string, string>, prop: string, value: string,
   parent: Map<string, string> | null): void {
-  const text = value.trim();
+  // A comment is no token of the value: "--foo: 1px /* hello */ red" stands for "1px red" when a
+  // var() substitutes it.
+  const text = stripComments(value).trim();
   const keyword = wideKeyword(text);
   const reg = registeredProperty(prop);
   if (keyword === "inherit" || keyword === "unset") {
@@ -1107,7 +1109,8 @@ function checkRegistered(out: Map<string, string>, parent: Map<string, string> |
 /** The map a subtree with no custom properties of its own shares: nothing writes to it. */
 const EMPTY_CUSTOMS: Map<string, string> = new Map();
 
-function collectCustoms(el: Element, runtime: RuntimeMatch[], parent: Node | null): Map<string, string> {
+function collectCustoms(el: Element, runtime: RuntimeMatch[], parent: Node | null,
+  animated: Map<string, string> | null = null): Map<string, string> {
   const fromParent = parent === null ? null : parent.cprops;
   // Nothing this element applies declares a custom property, so its values are its parent's (with
   // a registered property that doesn't inherit replaced by its initial value). Both were settled
@@ -1169,6 +1172,8 @@ function collectCustoms(el: Element, runtime: RuntimeMatch[], parent: Node | nul
       }
     }
   }
+  // The values a keyframe run shows replace the cascade's own before the dependencies resolve.
+  if (animated !== null) for (const [name, value] of animated) raw.set(name, value);
   const out = resolveCustoms(raw, inherited);
   checkRegistered(out, fromParent);
   return out;
@@ -2476,7 +2481,11 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
     const runtime = test !== null ? runtimeMatches(test, el.pseudoKind) : [];
     // Custom properties inherit, and the element's own declarations override them; every var()
     // resolves against the settled cascade, so this comes before any declaration is applied.
-    el.cprops = collectCustoms(el, runtime, parent);
+    // A keyframe may animate a custom property: its value takes the place of the cascade's
+    // before custom properties resolve, so `--derived: var(--value)` and `color: var(--value)`
+    // both see the animated value in this pass.
+    const animated = animatedCustoms(el);
+    el.cprops = collectCustoms(el, runtime, parent, animated);
     // The cascade, in order: normal rules, the inline style's normal declarations, important
     // rules, then the inline style's important declarations (which beat author !important).
     // Runtime sheets are later in the document than the compiled ones, so their rules apply
