@@ -5351,7 +5351,9 @@ export class Element extends Node {
         noteSheetAttr(this, key, text);
         if (key === "for") refreshAllLabels();
         if (key === "focusgroup") this.syncFocusGroup();
-        if (key === "autofocus" && this.isConnected) queueAutofocus(this);
+        // Autofocus is the page's: a candidate in a document of its own — one DOMParser or
+        // createHTMLDocument made — is never the active document, so it is not queued.
+        if (key === "autofocus" && this.isConnected && this.ownerDocument === document) queueAutofocus(this);
       }
     }
   }
@@ -17366,6 +17368,7 @@ export class DOMParser {
     for (const k of doc.kids) {
       if (k.isElementNode && k.pseudoKind === P.PE_NONE) {
         doc.documentElement = k as HTMLElement;
+        stampOwner(k, doc);
         break;
       }
     }
@@ -17424,11 +17427,16 @@ function htmlFromMarkup(src: string): Document {
   html.owner = doc;
   if (head !== null) head.owner = doc;
   body.owner = doc;
+  // Every node of the parsed tree belongs to the parsed document: ownerDocument on a node with
+  // none of its own falls back to the page's, which a parsed node is not part of.
+  stampOwner(html, doc);
+  // The root joins the document before the body and head properties are set: a document's body
+  // is only accepted once it has a document element.
+  doc.kids.push(html);
+  html.parentNode = doc;
   doc.documentElement = html;
   doc.body = body;
   doc.headEl = head;
-  doc.kids.push(html);
-  html.parentNode = doc;
   return doc;
 }
 
@@ -17571,10 +17579,10 @@ function xmlFromMarkup(doc: Document, src: string): boolean {
     const next = src.indexOf("<", i);
     const stop = next < 0 ? src.length : next;
     const raw = src.slice(i, stop);
-    let expanded = raw;
-    if (entities.size > 0) for (let round = 0; round < 2; round++) {
-      for (const [k, v] of entities) expanded = expanded.split("&" + k + ";").join(v);
-    }
+    const expanded = entities.size > 0 ? expandXmlEntities(raw, entities) : raw;
+    // A document whose entities expand past the limits is not well-formed for the parser, as
+    // Chrome's is not: it gets the parsererror document.
+    if (expanded === null) return false;
     const text = xmlSanitize(decodeEntities(expanded));
     if (text !== "") {
       // Whitespace between the document's nodes is not content; other text there isn't XML.
@@ -17585,6 +17593,48 @@ function xmlFromMarkup(doc: Document, src: string): boolean {
     i = stop;
   }
   return stack.length === 1;
+}
+
+/**
+ * The text with the document's internal entities expanded, or null when the expansion passes the
+ * limits. Entity values can name other entities, so expansion repeats until nothing is left to
+ * replace; the byte count and the number of rounds are capped, which is what stops a document
+ * built to blow up ("billion laughs").
+ */
+const MAX_ENTITY_BYTES = 10 * 1024 * 1024;
+const MAX_ENTITY_ROUNDS = 16;
+function expandXmlEntities(text: string, entities: Map<string, string>): string | null {
+  let out = text;
+  for (let round = 0; round < MAX_ENTITY_ROUNDS; round++) {
+    let next = "";
+    let i = 0;
+    let changed = false;
+    while (i < out.length) {
+      const amp = out.indexOf("&", i);
+      if (amp < 0) { next += out.slice(i); break; }
+      next += out.slice(i, amp);
+      const semi = out.indexOf(";", amp + 1);
+      if (semi < 0) { next += out.slice(amp); break; }
+      const name = out.slice(amp + 1, semi);
+      const value = entities.get(name);
+      if (value === undefined) { next += out.slice(amp, semi + 1); i = semi + 1; continue; }
+      next += value;
+      changed = true;
+      i = semi + 1;
+      if (next.length > MAX_ENTITY_BYTES) return null;
+    }
+    if (!changed) return next.length > MAX_ENTITY_BYTES ? null : next;
+    out = next;
+    if (out.length > MAX_ENTITY_BYTES) return null;
+  }
+  // A round limit reached with replacements still due: the document expands without end.
+  return null;
+}
+
+/** Gives every node under `node` the document it was parsed into. */
+function stampOwner(node: Node, doc: Document): void {
+  node.owner = doc;
+  for (const k of node.kids) stampOwner(k, doc);
 }
 
 /** The local name of a qualified name. */
