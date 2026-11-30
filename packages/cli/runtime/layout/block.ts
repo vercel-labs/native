@@ -84,6 +84,8 @@ function clearClamp(n: Node): void {
   for (const k of boxKids(n)) clearClamp(k);
 }
 
+
+
 export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number, pt: number, flow?: Flow): number {
   // A fieldset's rendered legend sits in its top border, out of the flow its content runs in:
   // what it adds beyond that border pushes the content down.
@@ -152,6 +154,26 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
   // The children that take part in the flow, counted once: a clamp only needs to know whether one
   // child holds the whole flow.
   const flowKids = entries.filter((e) => e.block !== null && !isFloat(e.block)).length;
+  // A margin-trim of the block axis takes the block margins of the first and last in-flow children
+  // out of use: those margins sit at this box's own block edges (css-box-4 §margin-trim). The loop
+  // below reads them as zero, so they neither make space nor collapse out through the edge, and it
+  // marks the children so the margins read back as zero.
+  const trim = el.sv[P.P_MARGIN_TRIM];
+  // This box's own trim of its block edges, and one inherited from the container whose edge this
+  // box's margin group sits against. The inherited one applies only while the edge is open: a
+  // border, padding or definite height ends the group that a trim follows (css-box-4 §margin-trim).
+  const trimsStart = (trim & (P.MT_BLOCK | P.MT_BLOCK_START)) !== 0 ||
+    (flow !== undefined && flow.trimStart && openTop);
+  const trimsEnd = (trim & (P.MT_BLOCK | P.MT_BLOCK_END)) !== 0 ||
+    (flow !== undefined && flow.trimEnd && openBottom);
+  // Which block child sits at each trimmed edge is only known as the flow is placed: a line box
+  // laid out before a child takes it off the box's block-start edge, and one laid out after it
+  // takes it off the block-end edge (css-box-4 §margin-trim; the block-in-inline cases trim a
+  // block only when no line box separates it from the edge). `contentSeen` and `contentAfter` are
+  // set by the runs below, at the point they lay out a line box.
+  let contentSeen = false;
+  let lastBlock: Node | null = null;
+  let contentAfter = false;
   // The budget this box came in with: the runs below lend it the block children's spend, and it
   // is put back once the flow is placed.
   const clampIncoming = el.clampBudget;
@@ -237,6 +259,10 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
       // DOM's rects, but it drew no line box, so it doesn't stop the margins from collapsing
       // through.
       if (next > top || hasLineFragment(el, before)) {
+        // A line box here means the next block child is not at the box's block-start edge, and
+        // the last one placed before it is not at the block-end edge either.
+        contentSeen = true;
+        contentAfter = true;
         y = next;
         pendP = 0;
         pendN = 0;
@@ -326,8 +352,14 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
       y += th;
       continue;
     }
-    const mt = zeroIfNaN(len(c, P.P_MARGIN_TOP, innerW));
+    // A child at the box's block-start edge has its block-start margin taken out of use; one at
+    // the block-end edge is dealt with when the flow ends, once the last child is known.
+    const trimTop = trimsStart && !contentSeen;
+    const mt = trimTop ? 0 : zeroIfNaN(len(c, P.P_MARGIN_TOP, innerW));
     const mb = zeroIfNaN(len(c, P.P_MARGIN_BOTTOM, innerW));
+    contentSeen = true;
+    lastBlock = c;
+    contentAfter = false;
     const startsBfc = isBfcRoot(c);
     if (startsBfc && ctx.boxes.length > 0) {
       // A box with its own formatting context avoids the floats itself: it narrows into the
@@ -461,7 +493,7 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
     const cx = pl + zeroIfNaN(len(c, P.P_MARGIN_LEFT, innerW)) + inlineStartBorder(c) +
       zeroIfNaN(len(c, P.P_PADDING_LEFT, innerW));
     const childFlow = startsBfc ? undefined
-      : new Flow(ctx, bx + cx, by + pt + top + blockStartBorder(c) + zeroIfNaN(len(c, P.P_PADDING_TOP, innerW)), mgP, mgN);
+      : new Flow(ctx, bx + cx, by + pt + top + blockStartBorder(c) + zeroIfNaN(len(c, P.P_PADDING_TOP, innerW)), mgP, mgN, trimTop, false);
     const boxesBefore = ctx.boxes.length;
     // A button's box is as wide as its content, even as a block-level box.
     const shrink = shrinksToFit(c);
@@ -576,7 +608,7 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
       c.escTopN = 0;
       while (ctx.boxes.length > boxesBefore) ctx.boxes.pop();
       const again = new Flow(ctx, bx + cx, by + pt + top + blockStartBorder(c) +
-        zeroIfNaN(len(c, P.P_PADDING_TOP, innerW)), mtP, mtN);
+        zeroIfNaN(len(c, P.P_PADDING_TOP, innerW)), mtP, mtN, trimTop, false);
       layoutBox(c, innerW, innerH, NaN, NaN, shrink, undefined, again);
     }
     top = top2;
@@ -621,6 +653,12 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
   // The runs above lent the container's budget to the block children's spend; the box leaves
   // with the budget it came in with.
   el.clampBudget = clampIncoming;
+  // A margin-trim of the block-end edge takes the margin group waiting at that edge out of use:
+  // it is the last child's own margin plus whatever collapsed through to it.
+  if (trimsEnd && lastBlock !== null && !contentAfter) {
+    pendP = 0;
+    pendN = 0;
+  }
   if (leading) {
     // Everything collapsed through, so the margin is at both edges of this box at once: it
     // escapes upward, and downward too when nothing separates it from the bottom edge.
