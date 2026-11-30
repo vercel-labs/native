@@ -2545,9 +2545,12 @@ static const char *clipboard_dir(void) {
     return NULL;
   }
   struct stat st;
-  int ok = stat(dir, &st) == 0 ? 1 : 0;
-  if (!ok && mkdir(dir, 0700) == 0) ok = stat(dir, &st) == 0;
-  // A directory someone else owns, or one that anyone else can enter, is not ours to use.
+  // lstat, not stat: a symbolic link planted at the name — even one pointing at a directory of
+  // ours — is not the directory we made, and following it would put the clipboard wherever the
+  // link points.
+  int ok = lstat(dir, &st) == 0 ? 1 : 0;
+  if (!ok && mkdir(dir, 0700) == 0) ok = lstat(dir, &st) == 0;
+  // A link, a plain file, a directory someone else owns, or one anyone else can enter is refused.
   if (!ok || !S_ISDIR(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 077) != 0) {
     dir[0] = '\0';
     return NULL;
