@@ -220,6 +220,13 @@ const EXAMPLES: { [name: string]: Example } = {
     steps: "frame 0 | frame 16 | click #album-still-harbor | frame 500 | click #track-still-harbor-1 | frame 1000 | print #now-playing",
     want: ["Still Harbor · Marlow Vane"],
   },
+  cutline: {
+    open: "frame 0 | frame 16 | wait 800 | frame 32",
+    // The shots decode first; then the playhead's opening move runs from the frame clock and
+    // comes to rest four seconds of film later, on the same shot.
+    steps: "frame 0 | frame 16 | wait 800 | frame 100 | print #digits | frame 1000 | frame 5000 | print #digits | print #meta",
+    want: ["42:05", "46:08", "A014 · 24 fps · 6K"],
+  },
   orbit: {
     open: "frame 0 | frame 16",
     // The page's scroll position selects the chapter and moves the 3D camera; two wheels take it
