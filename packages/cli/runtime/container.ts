@@ -465,12 +465,15 @@ function attrQueryValue(text: string, container: Node): string | null {
     name = v === undefined ? "" : v.trim();
   }
   const attr = container instanceof Element && name !== "" ? container.getAttribute(name) : null;
-  const raw = attr !== null ? attr : fallback;
-  if (raw === null) return null;
-  // Without a type, attr() is a <string>: its value is a quoted string token. A declared type
-  // (type(<custom-ident>) here) reads the attribute as that kind of value instead.
-  if (typed !== "" && typed !== "string") return raw;
-  return '"' + raw.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+  if (attr !== null) {
+    // Without a type, attr() is a <string>: its value is a quoted string token. A declared type
+    // (type(<custom-ident>) here) reads the attribute as that kind of value instead.
+    if (typed !== "" && typed !== "string") return attr;
+    return '"' + attr.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+  }
+  // A fallback is value syntax the author wrote, so it stands as it is; only an attribute's text
+  // is read as a string token.
+  return fallback;
 }
 
 /**

@@ -13,8 +13,11 @@ const PAGE = `<!doctype html>
   #c { container-type: inline-size; width: 200px; }
   #t1 { color: lime; }
   #t2 { color: lime; }
+  #c { --q: yes; }
+  #f { color: lime; }
+  @container style(--q: attr(data-q, yes)) { #f { color: green; } }
 </style></head><body>
-<div id="c"><div id="t1"></div><div id="t2"></div></div>
+<div id="c"><div id="t1"></div><div id="t2"></div><div id="f"></div></div>
 <script type="module">
 requestAnimationFrame(() => {
   const color = (id: string): string => getComputedStyle(document.getElementById(id) as HTMLElement).color;
@@ -36,6 +39,8 @@ requestAnimationFrame(() => {
   cased.replaceSync("@container Foo STYLE(--X: Bar) { }");
   const casedRule = cased.cssRules[0];
   console.log("case " + JSON.stringify(casedRule.containerName) + " " + JSON.stringify(casedRule.containerQuery));
+  // With the attribute missing, the fallback stands as written and matches the container's value.
+  console.log("fallback " + color("f"));
 });
 </script>
 </body></html>`;
@@ -46,6 +51,7 @@ const EXPECTED_LOG = [
   // The rule that follows the insertion still wins.
   "insert rgb(255, 0, 0)",
   'case "Foo" "style(--X: Bar)"',
+  "fallback rgb(0, 128, 0)",
 ];
 
 let failed = 0;
