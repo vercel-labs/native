@@ -13007,12 +13007,16 @@ static int composite_damaged_into(CompBackend *b, int target, double scale, int 
   int staged = target < 0 && mt_presenter_active(b);
   int cur = -1, next = -1;
   if (staged) {
-    if (!mt_stage_picture_ready(b, pw, ph)) return 0;
+    if (!mt_stage_picture_ready(b, pw, ph)) {
+      free(rgba); // the frame is dropped: the region's pixels go with it
+      return 0;
+    }
     b->vt->pass_begin(b, -1, pw, ph, 0);
     if (!mt_draw_stage_picture(b)) {
       // Every stage is with the presenter: no picture was made this frame, so the next one is
       // painted whole rather than patched over a picture that missed this change.
       mt_drop_stage_picture(b);
+      free(rgba); // the frame is dropped: the region's pixels go with it
       return 0;
     }
   } else {
