@@ -6965,11 +6965,19 @@ export class ElementInternals {
  * encoded), buffers or other blobs, read when the blob is made, as a browser copies them. Its
  * bytes are read asynchronously, as a browser's are.
  */
+/**
+ * A blob: an immutable run of bytes with a type. The parts it is built from are strings (UTF-8
+ * encoded), buffers or other blobs, read when the blob is made, as a browser copies them. A file
+ * the host found on disk backs its bytes instead, read when they are asked for. Its bytes are
+ * read asynchronously, as a browser's are.
+ */
 export class Blob {
   get [Symbol.toStringTag](): string { return "Blob"; }
-  readonly size: number;
-  readonly type: string;
-  private data: Uint8Array;
+  /** The path a file on disk backs these bytes with, or "" when the blob holds them itself. */
+  protected source = "";
+  protected data: Uint8Array = new Uint8Array(0);
+  protected sizeValue = 0;
+  protected typeValue = "";
 
   constructor(parts: any[] = [], options?: { type?: string }) {
     const chunks: Uint8Array[] = [];
@@ -7001,7 +7009,7 @@ export class Blob {
       for (let i = 0; i < chunk.length; i++) all[at++] = chunk[i];
     }
     this.data = all;
-    this.size = total;
+    this.sizeValue = total;
     const wanted = options === undefined || options.type === undefined ? "" : String(options.type);
     // The type is lowercased, and any code point above U+007F makes the whole type empty, as
     // the standard says.
@@ -7012,17 +7020,30 @@ export class Blob {
       if (code > 0x7f) { valid = false; break; }
       clean += wanted[i];
     }
-    this.type = valid ? clean.toLowerCase() : "";
+    this.typeValue = valid ? clean.toLowerCase() : "";
   }
 
+  get size(): number { return this.sizeValue; }
+  get type(): string { return this.typeValue; }
+
   private copyBytes(): Uint8Array {
+    if (this.source !== "") return this.readSource();
     const out = new Uint8Array(this.data.length);
     for (let i = 0; i < this.data.length; i++) out[i] = this.data[i];
     return out;
   }
 
+  /** The bytes of the file a path backs this blob with, read through the host in one call. */
+  private readSource(): Uint8Array {
+    const out = new Uint8Array(Math.max(0, this.sizeValue));
+    if (this.source !== "") hostFileRead(this.source, (chunk) => {
+      for (let i = 0; i < chunk.length && i < out.length; i++) out[i] = chunk[i];
+    });
+    return out;
+  }
+
   async arrayBuffer(): Promise<ArrayBuffer> {
-    const bytes = this.data;
+    const bytes = this.copyBytes();
     const buffer = new ArrayBuffer(bytes.length);
     const view = new Uint8Array(buffer);
     for (let i = 0; i < bytes.length; i++) view[i] = bytes[i];
@@ -7034,15 +7055,16 @@ export class Blob {
   }
 
   async text(): Promise<string> {
-    return new TextDecoder().decode(this.data);
+    return new TextDecoder().decode(this.copyBytes());
   }
 
   /** A blob over a range of this one's bytes, with the type asked for. */
   slice(start: number = 0, end: number = this.size, contentType: string = ""): Blob {
+    const bytes = this.copyBytes();
     const from = blobIndex(start, this.size);
     const to = blobIndex(end, this.size);
     const part = new Uint8Array(to > from ? to - from : 0);
-    for (let i = 0; i < part.length; i++) part[i] = this.data[from + i];
+    for (let i = 0; i < part.length; i++) part[i] = bytes[from + i];
     return new Blob([part], { type: contentType });
   }
 
@@ -7070,46 +7092,30 @@ function blobIndex(value: number, size: number): number {
 }
 
 /**
- * One file of a file input, or one a drag from outside the app dropped on it. There is no file
- * picker here, so a script makes its own or a drop hands it one; a dropped file is backed by the
- * file on disk, which `text()` and `arrayBuffer()` read.
+ * One file of a file input, or one a drag from outside the app dropped on it. A script makes one
+ * with its parts and name, as on the web; a dropped or picked file is backed by the file on disk,
+ * whose bytes `text()`, `arrayBuffer()`, `bytes()`, `slice()` and `stream()` read. As a Blob, a
+ * File is everything a Blob is.
  */
-export class File {
+export class File extends Blob {
   get [Symbol.toStringTag](): string { return "File"; }
   readonly name: string;
-  readonly size: number;
-  readonly type: string;
   readonly lastModified: number;
-  /** The path the file's bytes come from, when it came off the disk; "" for a script's own. */
-  private readonly source: string;
-  constructor(name: string, size: number = 0, type: string = "", lastModified: number = 0, source: string = "") {
-    this.name = name;
-    this.size = size;
-    this.type = type;
-    this.lastModified = lastModified;
-    this.source = source;
+
+  constructor(parts: any[], name: string, options?: { type?: string; lastModified?: number }) {
+    super(parts, { type: options === undefined ? undefined : options.type });
+    this.name = String(name);
+    this.lastModified = options === undefined || options.lastModified === undefined
+      ? Date.now() : Number(options.lastModified);
   }
 
-  private bytes(): Uint8Array {
-    const out = new Uint8Array(this.source === "" ? 0 : Math.max(0, this.size));
-    if (this.source !== "") hostFileRead(this.source, (chunk) => {
-      // The host hands the whole file over in one call, inside the call.
-      for (let i = 0; i < chunk.length && i < out.length; i++) out[i] = chunk[i];
-    });
-    return out;
-  }
-
-  /** The file's bytes as text, UTF-8 decoded, as a browser's File reads itself. */
-  async text(): Promise<string> {
-    return new TextDecoder().decode(this.bytes());
-  }
-
-  async arrayBuffer(): Promise<ArrayBuffer> {
-    const bytes = this.bytes();
-    const buffer = new ArrayBuffer(bytes.length);
-    const view = new Uint8Array(buffer);
-    for (let i = 0; i < bytes.length; i++) view[i] = bytes[i];
-    return buffer;
+  /** A file the host found on disk, from a drop or a picker: its bytes are read when asked.
+   *  The runtime builds these; page code builds a file from its parts, as on the web. */
+  static fromPath(name: string, size: number, type: string, lastModified: number, source: string): File {
+    const file = new File([], name, { type, lastModified });
+    file.source = source;
+    file.sizeValue = size < 0 ? 0 : size;
+    return file;
   }
 }
 
@@ -7136,9 +7142,14 @@ export class FormData {
     if (form !== undefined && form !== null) collectFormEntries(form, this);
   }
 
-  append(name: string, value: FormDataEntryValue): void {
+  append(name: string, value: string | Blob, filename?: string): void {
     this.entryNames.push(String(name));
-    this.entryValues.push(value);
+    // A Blob is a file in the entry, named by the filename the call gives it or "blob", and a File
+    // given a filename is a new File with that name, as Chrome makes one.
+    if (typeof value === "string") this.entryValues.push(value);
+    else if (filename !== undefined) this.entryValues.push(new File([value], filename, { type: value.type }));
+    else if (value instanceof File) this.entryValues.push(value);
+    else this.entryValues.push(new File([value], "blob", { type: value.type }));
   }
 
   /** Puts `value` where the first entry under `name` is, and drops any others under it. */

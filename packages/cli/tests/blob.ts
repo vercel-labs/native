@@ -48,6 +48,28 @@ async function main(): Promise<void> {
   const response = new Response(b);
   const copy = await response.blob();
   log("response " + copy.size + " " + (await copy.text()));
+  // A File is a Blob with a name and a last-modified time, as Chrome's is.
+  const file = new File(["hello"], "x.txt", { type: "text/plain" });
+  const asBlob: Blob = file;
+  log("file " + (file instanceof Blob) + " " + asBlob.size + " " + asBlob.type + " " + file.name +
+    " " + (file.lastModified > 0));
+  log("file text " + (await file.text()));
+  log("file slice " + (await file.slice(0, 2).text()) + " [" + file.slice(1, 3).type + "]");
+  const fileReader = file.stream().getReader();
+  const chunk = await fileReader.read();
+  log("file stream " + chunk.value!.length + " " + new TextDecoder().decode(chunk.value!));
+  log("file bytes " + (await file.bytes()).length);
+  // The object-URL pair, a FormData entry renamed by append, and a structured clone of a File.
+  const objectUrl = URL.createObjectURL(file);
+  log("objecturl " + (typeof objectUrl) + " " + objectUrl.startsWith("blob:"));
+  URL.revokeObjectURL(objectUrl);
+  log("revoked true");
+  const form = new FormData();
+  form.append("x", file, "y.txt");
+  const entry = form.get("x") as File;
+  log("formappend " + entry.name + " " + entry.type + " " + entry.size);
+  const cloned = structuredClone(file) as File;
+  log("cloned " + cloned.name + " " + cloned.type + " " + cloned.size + " " + (cloned.lastModified === file.lastModified));
   log("done");
 }
 main();
@@ -68,6 +90,15 @@ const EXPECTED = [
   "bad part TypeError",
   "stream 9",
   "response 9 hi there!",
+  "file true 5 text/plain x.txt true",
+  "file text hello",
+  "file slice he []",
+  "file stream 5 hello",
+  "file bytes 5",
+  "objecturl string true",
+  "revoked true",
+  "formappend y.txt text/plain 5",
+  "cloned x.txt text/plain 5 true",
   "done",
 ];
 

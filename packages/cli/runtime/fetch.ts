@@ -360,8 +360,8 @@ function formDataBytes(form: FormData): { bytes: Uint8Array; type: string } {
     const value: any = entries[i][1];
     let head = "--" + b + "\r\nContent-Disposition: form-data; name=\"" + quoted(name) + "\"";
     let body: Uint8Array;
-    if (isFileLike(value)) {
-      const file = value as { name: string; type: string };
+    if (isFileLike(value) && typeof value !== "string") {
+      const file: File = value;
       const type = file.type !== "" ? file.type : "application/octet-stream";
       head += "; filename=\"" + quoted(file.name) + "\"\r\nContent-Type: " + type + "\r\n\r\n";
       // A File here holds a name and a size but not its bytes yet, so its part is empty.
@@ -427,7 +427,7 @@ function formDataFromMultipart(bytes: Uint8Array, bound: string): FormData {
       const name = nameM[1];
       if (fileM !== null) {
         const type = typeM === null ? "" : typeM[1].trim();
-        form.append(name, new File(fileM[1], body.length, type));
+        form.append(name, new File([body], fileM[1], { type }));
       } else {
         form.append(name, body);
       }

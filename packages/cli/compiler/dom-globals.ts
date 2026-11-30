@@ -25,9 +25,11 @@ const NODE_DECLARED = new Set([
   "MessageEvent",
   "Request",
   "Response",
+  "URL",
   "fetch",
   "localStorage",
   "sessionStorage",
+  "structuredClone",
 ]);
 
 /** Names only scriptc's bundled Node declarations supply (`scriptc-node-fallback.d.ts`), for a
@@ -36,7 +38,9 @@ const FALLBACK_DECLARED = new Set([
   "AddEventListenerOptions",
   "CustomEvent",
   "Navigator",
+  "URL",
   "navigator",
+  "structuredClone",
 ]);
 
 /** Names only a project's own @types/node supplies: the undici-backed globals. */
