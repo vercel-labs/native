@@ -315,6 +315,9 @@ export interface CompileOptions {
   /** Give the page the runner's testharness API in place of /resources/testharness.js, and leave
    *  testharnessreport.js out (the runner reads the outcome itself). */
   testharness?: boolean;
+  /** A page the WPT runner renders: a reftest gets the runner's test driver too, in place of the
+   *  WebDriver plumbing that has nothing to talk to here. */
+  runner?: boolean;
   /** Source text of everything the app's scripts import, transitively. Elements a package
    *  builds are invisible to the build otherwise: their tags and class names have to count
    *  as possible, and their DOM calls make the tree dynamic. */
@@ -730,6 +733,8 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
   // which the runtime tests on every style pass; and whether the element starts out disabled.
   const sheets: { text: string; file: string; line: number; col: number; node: HElement | null; media: string; disabled: boolean }[] = [];
   const scripts: ScriptFile[] = [];
+  /** Whether the runner's testharness shim is in this page's scripts already. */
+  let shimInjected = false;
   const handlers: HandlerAttribute[] = [];
   const scriptText: string[] = [];
 
@@ -817,12 +822,23 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
       }
       if (options.testharness && /(^|\/)testharnessreport\.js$/.test(src)) continue;
       // The test driver's accessibility queries are answered by runtime/a11y.ts (see the shim),
-      // and its WebDriver plumbing has nothing to talk to here.
-      if (options.testharness && /(^|\/)testdriver(-vendor|-actions)?\.js$/.test(src)) continue;
+      // and its WebDriver plumbing has nothing to talk to here: a page the runner renders gets
+      // the runner's own test_driver, as a testharness page does. A reftest that drives the page
+      // with it needs the same shim, injected once however many such scripts it names.
+      if ((options.testharness || options.runner) && /(^|\/)testdriver(-vendor|-actions)?\.js$/.test(src)) {
+        if (!shimInjected) {
+          shimInjected = true;
+          const shim = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "testharness.js"), "utf8");
+          scripts.push({ path: null, text: shim, line: 1, col: 1, order: scriptOrder - 1, module: false });
+          scriptText.push(shim);
+        }
+        continue;
+      }
       if (options.testharness && /(^|\/)testharness\.js$/.test(src)) {
         const shim = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "testharness.js"), "utf8");
         scripts.push({ path: null, text: shim, line: 1, col: 1, order: scriptOrder - 1, module: false });
         scriptText.push(shim);
+        shimInjected = true;
         continue;
       }
       if (/^https?:/.test(src)) {

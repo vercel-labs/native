@@ -32,6 +32,34 @@ console.log(\`empty \${empty.getComputedTextLength()}\`);
 
 const doubled = big.getComputedTextLength();
 console.log(\`doubled \${doubled.toFixed(2)}\`);
+
+// The display rules, the positioned and multiline tspans, and a style change read in the same turn.
+const advance = (s: string): number => measure.measureText(s).width;
+const b = document.getElementById("b")!;
+const c = document.getElementById("c")!;
+const d = document.getElementById("d")!;
+const e = document.getElementById("e")!;
+const f = document.getElementById("f")!;
+const g = document.getElementById("g")!;
+const h = document.getElementById("h")!;
+const hide = document.getElementById("hide")!;
+console.log(\`hidden \${b.getComputedTextLength()} \${b.getNumberOfChars()}\`);
+const plain = document.getElementById("a")!.getComputedTextLength();
+const i = document.getElementById("i")!;
+const j = document.getElementById("j")!;
+console.log(\`ancestor \${Math.abs(c.getComputedTextLength() - plain) <= 0.5} \${c.getNumberOfChars()}\`);
+console.log(\`visible \${Math.abs(j.getComputedTextLength() - plain) <= 0.5} \${j.getNumberOfChars()}\`);
+console.log(\`html-hidden \${i.getComputedTextLength()} \${i.getNumberOfChars()}\`);
+console.log(\`tspan-hidden \${Math.abs(d.getComputedTextLength() - advance("Hello World")) <= 0.5} \${d.getNumberOfChars()}\`);
+const parts = advance("Hello") + advance("World");
+console.log(\`sum \${Math.abs(e.getComputedTextLength() - parts) <= 0.5} \${e.getNumberOfChars()} \${Math.abs(f.getComputedTextLength() - parts) <= 0.5} \${f.getNumberOfChars()}\`);
+console.log(\`rotate \${Math.abs(g.getComputedTextLength() - advance("Hello")) <= 0.5} \${g.getNumberOfChars()}\`);
+console.log(\`dx \${Math.abs(h.getComputedTextLength() - parts) <= 0.5} \${h.getNumberOfChars()}\`);
+hide.setAttribute("style", "display: none");
+const hiddenChars = d.getNumberOfChars();
+hide.setAttribute("style", "");
+const shownChars = d.getNumberOfChars();
+console.log(\`stale \${hiddenChars} \${shownChars}\`);
 `;
 
 writeFileSync(join(app, "app.ts"), appSource);
@@ -46,6 +74,18 @@ writeFileSync(join(app, "index.html"), `<!doctype html>
 <body>
 <svg width="300" height="80" viewBox="0 0 300 80"><text x="10" y="40" style="font: 24px system-ui, sans-serif">Computed length</text></svg>
 <svg width="300" height="120" viewBox="0 0 300 120"><text id="big" x="10" y="60" style="font: 48px system-ui, sans-serif">Computed length</text></svg>
+<svg width="400" height="400" viewBox="0 0 400 400">
+  <text id="a" x="10" y="40" style="font: 24px system-ui, sans-serif">Computed length</text>
+  <text id="b" x="10" y="80" style="font: 24px system-ui, sans-serif; display: none">Computed length</text>
+  <g style="display: none"><text id="c" x="10" y="120" style="font: 24px system-ui, sans-serif">Computed length</text></g>
+  <g style="visibility: hidden"><text id="j" x="10" y="120" style="font: 24px system-ui, sans-serif">Computed length</text></g>
+  <text id="d" x="10" y="160" style="font: 24px system-ui, sans-serif">Hello <tspan id="hide" style="display: none">hidden</tspan>World</text>
+  <text id="e" x="10" y="200" style="font: 24px system-ui, sans-serif"><tspan x="50">Hello</tspan><tspan x="120">World</tspan></text>
+  <text id="f" x="10" y="240" style="font: 24px system-ui, sans-serif"><tspan x="10" y="240">Hello</tspan><tspan x="10" y="280">World</tspan></text>
+  <text id="g" x="10" y="320" style="font: 24px system-ui, sans-serif"><tspan rotate="45">Hello</tspan></text>
+  <text id="h" x="10" y="360" style="font: 24px system-ui, sans-serif"><tspan dx="20">Hello</tspan><tspan dx="10">World</tspan></text>
+</svg>
+<div style="display: none"><svg width="300" height="80" viewBox="0 0 300 80"><text id="i" x="10" y="40" style="font: 24px system-ui, sans-serif">Computed length</text></svg></div>
 <script src="app.ts"></script>
 </body>
 </html>
@@ -73,6 +113,19 @@ check("the text reports its character count", out.includes("chars 15"), `${out.j
 check("an empty text has no length", out.includes("empty 0"), `${out.join(" | ")}`);
 check("twice the font size is twice the length", Math.abs(value("doubled") - 2 * value("length")) <= 1,
   `${out.join(" | ")}`);
+// Chrome 158, on the same page: hidden 0 0; ancestor true 15 (a display:none <g> still measures);
+// visible true 15 (visibility:hidden still measures); html-hidden 0 0 (a display:none HTML block
+// does not); tspan-hidden true 11; sum true 10 true 10; rotate true 5; dx true 10; stale 11 17.
+const line = (prefix: string): string => (out.find((l) => l.startsWith(prefix + " ")) ?? "").slice(prefix.length + 1);
+check("a display:none text has no length and no characters", line("hidden") === "0 0", `got ${line("hidden")}`);
+check("a display:none <g> or a visibility:hidden ancestor still measures", line("ancestor") === "true 15"
+  && line("visible") === "true 15", `got ${line("ancestor")} / ${line("visible")}`);
+check("a display:none HTML block above the svg hides the text", line("html-hidden") === "0 0", `got ${line("html-hidden")}`);
+check("a display:none tspan is left out", line("tspan-hidden") === "true 11", `got ${line("tspan-hidden")}`);
+check("positioned and multiline tspans add their advances", line("sum") === "true 10 true 10", `got ${line("sum")}`);
+check("a rotated tspan measures its unrotated advance", line("rotate") === "true 5", `got ${line("rotate")}`);
+check("a dx shift does not change the length", line("dx") === "true 10", `got ${line("dx")}`);
+check("a display change is reflected in the same turn", line("stale") === "11 17", `got ${line("stale")}`);
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

@@ -670,26 +670,33 @@ function textViewport(el: Element): [number, number] {
   return view !== null ? [view[2], view[3]] : [0, 0];
 }
 
+/** Whether a text is not rendered at all, as Chrome decides it for getComputedTextLength: the
+ *  text's own display:none, or an HTML block above it that is display:none. A display:none or
+ *  visibility:hidden SVG ancestor does not hide the measurement — Chrome still measures the text
+ *  under a hidden <g> or <svg>. */
+function textHidden(el: Element): boolean {
+  if (el.sv[P.P_DISPLAY] === P.D_NONE) return true;
+  for (let node: Element | null = el.parentElement; node !== null; node = node.parentElement) {
+    if (node.namespaceURI !== "http://www.w3.org/2000/svg" && node.sv[P.P_DISPLAY] === P.D_NONE) return true;
+  }
+  return false;
+}
+
 /** A text element's runs, laid out and measured the way the painter measures them. */
 function textRunsOf(el: Element): TextRun[] {
+  if (textHidden(el)) return [];
   const [vw, vh] = textViewport(el);
   return layoutText(textPieces(el, vw, vh, null), ANCHOR_START,
     (text, size, font) => hostMeasureText(text, size, font, 0, 0));
 }
 
 /** The advance width of an element's text in user units, as Chrome's getComputedTextLength: the
- *  distance from where the first run starts to where the last one ends. */
+ *  sum of the runs' shaped advances, so a positioned or multiline tspan adds its width rather than
+ *  its distance from the first one. */
 function computedTextLength(el: Element): number {
-  const runs = textRunsOf(el);
-  if (runs.length === 0) return 0;
-  let start = runs[0].x;
-  let end = start;
-  for (const r of runs) {
-    if (r.x < start) start = r.x;
-    const w = hostMeasureText(r.text, r.size, r.font, 0, 0);
-    if (r.x + w > end) end = r.x + w;
-  }
-  return Math.max(0, end - start);
+  let total = 0;
+  for (const r of textRunsOf(el)) total += hostMeasureText(r.text, r.size, r.font, 0, 0);
+  return total;
 }
 
 /** How many characters an element's text holds, as Chrome's getNumberOfChars counts them. */
