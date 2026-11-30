@@ -201,11 +201,18 @@ function isPasswordField(el: Element): boolean {
 }
 
 /** The value a control exposes: a field's text, a control's state, a range's position. A password
- *  field's value is the bullets it draws, as Chrome gives one per character. */
+ *  field's value is bullets, one per character, as Chrome gives it. */
 function axValue(el: Element): string {
-  // A password field's value is the bullets it draws, as Chrome gives one per character; it wins
-  // over aria-valuetext so no plaintext reaches a client.
-  if (isPasswordField(el)) return (el as any).displayText;
+  // A password field's value is masked under the same check that marks the node protected, not
+  // from the field's type word, which a page may spell in any case (type="PASSWORD"). It wins over
+  // aria-valuetext so no plaintext reaches a client.
+  if (isPasswordField(el)) {
+    const v = (el as any).value;
+    const text = v === undefined || v === null ? "" : String(v);
+    let masked = "";
+    for (let i = 0; i < text.length; i++) masked += "•";
+    return masked;
+  }
   const given = el.getAttribute("aria-valuetext");
   if (given !== null && given !== "") return given;
   if (el.localName === "input" || el.localName === "textarea") {

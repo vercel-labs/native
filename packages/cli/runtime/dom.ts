@@ -13647,8 +13647,10 @@ export class HTMLInputElement extends HTMLElement {
     invalidatePaint();
   }
   get type(): string {
+    // type is an ASCII case-insensitive enumerated attribute: type="PASSWORD" is the password
+    // state, and the field draws bullets and masks its value like any other password field.
     const v = this.getAttribute("type");
-    return v === null ? "text" : v;
+    return v === null ? "text" : v.toLowerCase();
   }
   set type(v: string) {
     this.setAttribute("type", v);
