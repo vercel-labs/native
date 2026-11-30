@@ -12326,8 +12326,13 @@ export class NodeIterator {
         if (now === null) break;
         const result = this.accept(now.node);
         if (result === NodeFilter.FILTER_ACCEPT) {
-          this.refNode = now.node;
-          this.refBefore = now.before;
+          // The filter may have removed the node it was given: the walk goes on from the candidate
+          // the pre-remove steps retargeted it to, while nextNode() answers with the node the
+          // filter accepted, as the standard's traverse steps say.
+          const next = this.cand;
+          if (next === null) break;
+          this.refNode = next.node;
+          this.refBefore = next.before;
           return now.node;
         }
       }

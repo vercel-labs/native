@@ -140,6 +140,37 @@ test(function () {
 }, "the iterator walks in document order and survives a removal");
 </script>`));
 
+// A filter that removes the node it was given and still accepts it: nextNode() answers with that
+// node, and the walk goes on from the place the removal moved it to, not from the detached node.
+writeFileSync(join(root, "pages", "remove-accepted.html"), page("remove accepted", `<div id="root"></div>
+<script>
+test(function () {
+  var root = document.getElementById("root");
+  var ids = ["a", "b", "c"];
+  for (var i = 0; i < ids.length; i++) {
+    var p = document.createElement("p");
+    p.id = ids[i];
+    root.appendChild(p);
+  }
+  var remove = false;
+  var it = document.createNodeIterator(root, NodeFilter.SHOW_ELEMENT, function (n) {
+    if (remove && n.id === "b") n.remove();
+    return NodeFilter.FILTER_ACCEPT;
+  });
+  assert_equals(it.nextNode().id, "root", "the root comes first");
+  assert_equals(it.nextNode().id, "a", "then the first child");
+  assert_equals(it.nextNode().id, "b", "then the middle child");
+  assert_equals(it.previousNode().id, "b", "back to the middle child");
+  assert_equals(it.pointerBeforeReferenceNode, true, "before it now");
+  remove = true;
+  var accepted = it.nextNode();
+  assert_equals(accepted === null ? "null" : accepted.id, "b", "the filter's accepted node is the answer");
+  assert_equals(accepted.isConnected, false, "even though it was just removed");
+  assert_equals(it.nextNode().id, "c", "the walk goes on past where it was");
+  assert_equals(it.nextNode() === null ? "null" : "more", "null", "and ends at the end");
+}, "a filter that removes the node it accepts keeps the walk going");
+</script>`));
+
 // The document-creation APIs WPT's shared traversal fixtures reach for: the walker pages cannot
 // even build their fixtures without them.
 writeFileSync(join(root, "pages", "doc-apis.html"), page("doc apis", `<script>
@@ -173,7 +204,7 @@ function check(name: string, ok: boolean, detail = ""): void {
   if (!ok) failed++;
   console.log(`${ok ? "ok  " : "FAIL"} ${name}${ok || detail === "" ? "" : ` — ${detail}`}`);
 }
-for (const name of ["interfaces", "current-node", "filters", "siblings", "iterator", "doc-apis"]) {
+for (const name of ["interfaces", "current-node", "filters", "siblings", "iterator", "remove-accepted", "doc-apis"]) {
   const got = results.find((x) => x.path === `pages/${name}.html`);
   check(`pages/${name}.html`, got !== undefined && got.status === "pass",
     got === undefined ? "missing" : `${got.status}: ${got.reason ?? ""}`);
