@@ -93,7 +93,14 @@ export declare function hostAxAction(): number;
 export declare function hostAxActionTarget(): number;
 /** The text a set-value or insert-text action carries, handed over inside the call. */
 export declare function hostAxActionText(receive: (text: string) => void): void;
-export declare function hostPoll(timeoutSeconds: number): number;
+/**
+ * Drains the window's messages into the event queue, waiting up to `timeoutSeconds` for one.
+ * `tick` is the runtime's frame, and is valid only for the length of this call: a host whose
+ * own modal loop can hold the thread (Windows pumps a window drag inside DefWindowProc, where
+ * this loop never runs) calls it there to keep frames and input alive. Hosts with no such loop
+ * ignore it.
+ */
+export declare function hostPoll(timeoutSeconds: number, tick: () => void): number;
 /** Where in a wheel gesture the event is: 0 none, 1 began, 2 changed, 3 ended, 4 cancelled, then
  *  5–8 for the momentum that follows the fingers lifting. */
 export declare function hostEventPhase(): number;

@@ -10874,7 +10874,10 @@ void host_bundle_dir(text_cb cb) {
   }
 }
 
-int32_t host_poll(double timeout) {
+int32_t host_poll(double timeout, void (*tick)(void)) {
+  // This host's poll returns to the runtime for each event of a drag, so it has no modal loop to
+  // pump frames from; the tick is the Windows host's contract.
+  (void)tick;
   @autoreleasepool {
     if (g_quit) return EV_QUIT;
     // An image decoded on the pool: the page repaints the pictures that were waiting for it.

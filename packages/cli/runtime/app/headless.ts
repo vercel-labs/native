@@ -10,7 +10,7 @@ import { dispatchLoad, messageDelivered, reportUncaughtError, requestQuit, runFr
 import { setClock } from "../animation.ts";
 import { keyDown, keyUp } from "./keyboard.ts";
 import { compositionCancel, compositionEnd, compositionUpdate } from "../composition.ts";
-import { handleHostEvent, tick } from "./loop.ts";
+import { handleHostEvent, hostFrameTick, tick } from "./loop.ts";
 import { config, frame, paintPage } from "./mount.ts";
 import { windowControlsOverlay } from "../window-controls.ts";
 import { applicationMenuItemIndex, chooseApplicationMenuItem, installApplicationMenu } from "../menus.ts";
@@ -106,10 +106,10 @@ function stepMods(words: string[]): number {
  * reports it. Steps read the page after this, so the state they see is the one that arrived.
  */
 function drainHostEvents(): void {
-  let ev = hostPoll(0);
+  let ev = hostPoll(0, hostFrameTick);
   while (ev !== EV_NONE) {
     if (!handleHostEvent(ev)) process.exit(0);
-    ev = hostPoll(0);
+    ev = hostPoll(0, hostFrameTick);
   }
 }
 

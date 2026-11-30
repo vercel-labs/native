@@ -85,6 +85,39 @@ function deliverMessage(): void {
 
 const blink = { last: 0 };
 
+/**
+ * The host's frame, for a drag the host pumps itself: Windows runs a live size or move in its
+ * own modal loop inside DefWindowProc, which never returns to tick() below, so the message queue
+ * would otherwise stand still until the mouse came up. The host calls this from that loop for the
+ * length of a hostPoll call: the events that arrived (a WM_SIZE above all), the animation
+ * callbacks and the frame all run here, at the display's own period.
+ */
+let hostFrameRunning = false;
+export function hostFrameTick(): void {
+  // A message this frame dispatches can reach the host's timer again; that tick folds into the
+  // frame already running rather than nesting another one inside it.
+  if (hostFrameRunning) return;
+  hostFrameRunning = true;
+  try {
+    let ev = hostPoll(0, hostFrameTick);
+    while (ev !== EV_NONE) {
+      if (!handleHostEvent(ev)) process.exit(0);
+      if (ev === EV_KEY || ev === EV_DOWN) blink.last = Date.now();
+      ev = hostPoll(0, hostFrameTick);
+    }
+    const time = performance.now();
+    setClock(time);
+    runFrameCallbacks(time);
+    frame();
+  } catch (e) {
+    // A drag must not end the app: a script that throws here is reported like one that throws in
+    // an event, and the host's timer offers the next frame.
+    reportUncaughtError(e);
+  } finally {
+    hostFrameRunning = false;
+  }
+}
+
 /** A rate asked for by hand, for a test or a display the host has not reported yet. Unset or
  *  unreadable reads as none. */
 const forcedHz = Number(process.env.NATIVE_REFRESH_HZ) || 0;
@@ -141,7 +174,7 @@ function tickOnce(): void {
   for (;;) {
     const now = performance.now();
     const left = (nextFrameAt - now) / 1000;
-    let ev = hostPoll(left > 0 ? left : 0);
+    let ev = hostPoll(left > 0 ? left : 0, hostFrameTick);
     if (ev === EV_NONE) {
       if (left <= 0) break;
       continue;
@@ -149,7 +182,7 @@ function tickOnce(): void {
     while (ev !== EV_NONE) {
       if (!handleHostEvent(ev)) process.exit(0);
       if (ev === EV_KEY || ev === EV_DOWN) blink.last = Date.now();
-      ev = hostPoll(0);
+      ev = hostPoll(0, hostFrameTick);
     }
     if (performance.now() >= nextFrameAt) break;
   }
