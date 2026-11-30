@@ -22,6 +22,9 @@ const PAGE = `<!doctype html>
 <p id="live" aria-live="polite">Ready</p>
 <button id="go">Refresh</button>
 <input id="val" value="one" aria-label="Amount">
+<label for="pw">Password</label><input id="pw" type="password" value="hunter2">
+<label id="wl">Wrapped <input id="wp" type="password" value="secret"></label>
+<div id="g" role="group" aria-labelledby="wl">x</div>
 <script>
 document.getElementById("go").addEventListener("click", function () {
   document.getElementById("live").textContent = "Updated";
@@ -35,6 +38,12 @@ const ROLES = process.platform === "darwin"
       textField: "AXTextField", checkBox: "AXCheckBox" }
   : { heading: "heading", staticText: "static", button: "button", link: "link",
       textField: "entry", checkBox: "check box" };
+
+/** How each host marks a password field: AppKit's secure subrole, AT-SPI's password text role, or
+ *  UIA's text box with the password marker. */
+const PASSWORD_ROLE = process.platform === "darwin" ? "AXTextField/AXSecureTextField"
+  : process.platform === "win32" ? "textbox" : "password text";
+const PASSWORD_MARK = process.platform === "win32" ? " password" : "";
 
 /** The line a role and a label describe, whatever else the dump says about it. */
 function roleLine(role: string, label: string): RegExp {
@@ -78,6 +87,16 @@ const field = find(new RegExp(`${ROLES.textField} .*label=\\[Search\\] value=\\[
 check("a text field carries its name and value", field !== "", field);
 const box = find(new RegExp(`${ROLES.checkBox} .*label=\\[Agree\\] value=\\[1\\]`));
 check("a checked box says it is checked", box !== "", box);
+// Chrome 158 sends a password field's value as one bullet per character and marks the field
+// protected: a secure subrole on macOS, AT-SPI's password text role, UIA's IsPassword.
+const password = find(new RegExp(`${PASSWORD_ROLE} .*label=\\[Password\\] value=\\[•{7}\\]${PASSWORD_MARK}`));
+check("a password field's value reaches the tree masked", password !== "",
+  password !== "" ? password : lines.find((l) => l.includes("[Password]")) ?? "no password node");
+check("a password's plaintext is nowhere in the tree",
+  !lines.some((l) => l.includes("hunter2") || l.includes("secret")),
+  lines.find((l) => l.includes("hunter2") || l.includes("secret")) ?? "");
+check("a label wrapping a password field names with bullets",
+  find(/label=\[Wrapped •{6}\]/) !== "", lines.find((l) => l.includes("Wrapped")) ?? "");
 check("an aria-hidden subtree is left out", !lines.some((l) => l.includes("[hidden]")),
   lines.find((l) => l.includes("[hidden]")) ?? "");
 check("the tree keeps document order", lines.findIndex((l) => l.includes("[Shop]")) <

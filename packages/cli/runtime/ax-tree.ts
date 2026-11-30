@@ -66,6 +66,8 @@ export interface AxNode {
   readonly: boolean;
   /** A text field that takes more than one line: a textarea, or aria-multiline. */
   multiline: boolean;
+  /** A password field: its value reaches a client masked, and its provider marks it protected. */
+  protected: boolean;
   /** What a client can do to the node, as AXA_* bits. */
   actions: number;
 }
@@ -192,8 +194,18 @@ function hasSemanticKid(el: Element): boolean {
   return false;
 }
 
-/** The value a control exposes: a field's text, a control's state, a range's position. */
+/** Whether the element is a password field, whose value a client must never receive in plaintext. */
+function isPasswordField(el: Element): boolean {
+  if (el.localName !== "input") return false;
+  return (el.getAttribute("type") ?? "text").toLowerCase() === "password";
+}
+
+/** The value a control exposes: a field's text, a control's state, a range's position. A password
+ *  field's value is the bullets it draws, as Chrome gives one per character. */
 function axValue(el: Element): string {
+  // A password field's value is the bullets it draws, as Chrome gives one per character; it wins
+  // over aria-valuetext so no plaintext reaches a client.
+  if (isPasswordField(el)) return (el as any).displayText;
   const given = el.getAttribute("aria-valuetext");
   if (given !== null && given !== "") return given;
   if (el.localName === "input" || el.localName === "textarea") {
@@ -231,7 +243,7 @@ function textNode(label: string, parent: number, x: number, y: number, w: number
     selStart: -1, selEnd: -1, selLine: -1, chars: 0,
     domId: "", description: "", placeholder: "", url: "", roleDescription: "",
     expanded: -1, selected: -1, pressed: -1, mixed: false, required: false, readonly: false,
-    multiline: false, actions: 0,
+    multiline: false, protected: false, actions: 0,
   };
 }
 
@@ -392,6 +404,7 @@ export function buildAxTree(): AxNode[] {
         required: states.required,
         readonly: states.readonly,
         multiline,
+        protected: isPasswordField(el),
         actions: nodeActions(el, role, states.readonly, states.disabled, states.valueNow),
       };
       out.push(node);
