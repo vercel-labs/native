@@ -9,6 +9,13 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { decodePng } from "./png.ts";
 
+// Only the macOS host has the direct tile blit this covers; the other hosts clip a blit their
+// own way, so their pixels are not this test's to judge.
+if (process.platform !== "darwin") {
+  console.log("skip the tile blit bounds on a host without the direct blit");
+  process.exit(0);
+}
+
 let failed = 0;
 function ok(name: string, cond: boolean, detail = ""): void {
   if (!cond) failed++;

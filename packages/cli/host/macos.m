@@ -4222,15 +4222,14 @@ void host_canvas_draw_canvas(int32_t id, int32_t sourceId, double dx, double dy,
   // drawn onto itself can overlap, which this blend cannot do; that case keeps the engine's copy.
   // Every coordinate is checked as a double before it becomes a long: the values arrive from SVG
   // logical geometry, where a dimension can be huge or not a number at all, and a cast of those is
-  // undefined. The range checks use subtraction so a large x cannot wrap past the bitmap edge.
+  // undefined. Sizes and offsets outside a sane range are refused here; a rectangle that merely
+  // starts outside a bitmap is kept and clipped below, because only the non-overlapping part is
+  // invisible, not the whole blit.
   if (c != src && c->clipComplex == 0 && c->clipOverflow == 0 && smooth <= 0.5 &&
       c->composite == 0 && c->alpha < 1 && dw == sw && dh == sh &&
       isfinite(dx) && isfinite(dy) && isfinite(sx) && isfinite(sy) && isfinite(dw) && isfinite(dh) &&
-      dx >= 0 && dy >= 0 && sx >= 0 && sy >= 0 && dw >= 1 && dh >= 1 &&
-      dx <= (double)c->w && dy <= (double)c->h &&
-      dw <= (double)c->w - dx && dh <= (double)c->h - dy &&
-      sx <= (double)src->w && sy <= (double)src->h &&
-      dw <= (double)src->w - sx && dh <= (double)src->h - sy &&
+      dw >= 1 && dh >= 1 && dw <= 1e7 && dh <= 1e7 &&
+      fabs(dx) <= 1e7 && fabs(dy) <= 1e7 && fabs(sx) <= 1e7 && fabs(sy) <= 1e7 &&
       dx == floor(dx) && dy == floor(dy) && sx == floor(sx) && sy == floor(sy)) {
     CGAffineTransform m = CGContextGetCTM(c->ctx);
     int identity = fabs(m.a - c->base.a) < 1e-6 && fabs(m.b - c->base.b) < 1e-6 &&
@@ -4239,15 +4238,24 @@ void host_canvas_draw_canvas(int32_t id, int32_t sourceId, double dx, double dy,
     CGRect clip = CGContextGetClipBoundingBox(c->ctx);
     long x = (long)dx, y = (long)dy, w = (long)dw, h = (long)dh;
     long ux = (long)sx, uy = (long)sy;
-    if (identity && clip.origin.x <= 0 && clip.origin.y <= 0 &&
-        clip.origin.x + clip.size.width >= c->w && clip.origin.y + clip.size.height >= c->h &&
-        x >= 0 && x <= (long)c->w && w > 0 && w <= (long)c->w - x &&
-        y >= 0 && y <= (long)c->h && h > 0 && h <= (long)c->h - y &&
-        ux >= 0 && ux <= (long)src->w && w <= (long)src->w - ux &&
-        uy >= 0 && uy <= (long)src->h && h <= (long)src->h - uy &&
-        canvas_over_tile(c, src, x, y, w, h, ux, uy)) {
-      canvas_changed(c);
-      return;
+    // Clip to the destination and the source alike: what falls outside either bitmap is not
+    // painted, and the rest still is.
+    if (x < 0) { ux -= x; w += x; x = 0; }
+    if (y < 0) { uy -= y; h += y; y = 0; }
+    if (ux < 0) { x -= ux; w += ux; ux = 0; }
+    if (uy < 0) { y -= uy; h += uy; uy = 0; }
+    if (x < (long)c->w && y < (long)c->h && ux < (long)src->w && uy < (long)src->h) {
+      if (w > (long)c->w - x) w = (long)c->w - x;
+      if (h > (long)c->h - y) h = (long)c->h - y;
+      if (w > (long)src->w - ux) w = (long)src->w - ux;
+      if (h > (long)src->h - uy) h = (long)src->h - uy;
+      if (w > 0 && h > 0 && identity && clip.origin.x <= 0 && clip.origin.y <= 0 &&
+          clip.origin.x + clip.size.width >= c->w && clip.origin.y + clip.size.height >= c->h &&
+          canvas_over_tile(c, src, x, y, w, h, ux, uy)) {
+        if (getenv("NATIVE_TILE_STATS") != NULL) fprintf(stderr, "native: tile blit\n");
+        canvas_changed(c);
+        return;
+      }
     }
   }
   CGContextFlush(src->ctx);
