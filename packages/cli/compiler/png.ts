@@ -77,14 +77,22 @@ export function readPng(file: string): Raster | null {
   const bytes = depth === 16 ? 2 : 1;
   const channels = color === 0 ? 1 : color === 2 ? 3 : color === 3 ? 1 : color === 4 ? 2 : color === 6 ? 4 : 0;
   if (channels === 0 || (color === 3 && palette === null)) return null;
+  const stride = width * channels * bytes;
+  // The header promises exactly one filter byte plus a stride per row, so that is the most a valid
+  // stream can hold: anything longer is a bad file, refused before it is inflated rather than
+  // trimmed, and the picture itself is capped so a crafted header cannot ask for more pixels than
+  // an icon could ever have.
+  const MAX_PIXELS = 1 << 24;
+  if (width * height > MAX_PIXELS) return null;
+  const expected = height * (stride + 1);
+  if (!Number.isFinite(expected) || expected <= 0 || expected > MAX_PIXELS * 8 + height) return null;
   let raw: Buffer;
   try {
-    raw = inflateSync(Buffer.concat(idat));
+    raw = inflateSync(Buffer.concat(idat), { maxOutputLength: expected });
   } catch {
     return null;
   }
-  const stride = width * channels * bytes;
-  if (raw.length < height * (stride + 1)) return null;
+  if (raw.length < expected) return null;
   const pixels = new Uint8Array(stride * height);
   const bpp = channels * bytes;
   for (let y = 0; y < height; y++) {
@@ -222,10 +230,14 @@ export function containPng(src: Raster, size: number): Raster {
 /** The picture scaled to cover a square box, centred, and cropped to it. */
 export function coverPng(src: Raster, size: number): Raster {
   const scale = Math.max(size / src.width, size / src.height);
-  const width = Math.max(1, Math.round(src.width * scale));
-  const height = Math.max(1, Math.round(src.height * scale));
-  const scaled = resizeTo(src, width, height);
-  return cropPng(scaled, Math.floor((width - size) / 2), Math.floor((height - size) / 2), size, size);
+  if (!(scale > 0) || !Number.isFinite(scale)) return resizeTo(src, size, size);
+  // Only the part of the source that lands inside the square is scaled: cropping it first keeps
+  // the intermediate no bigger than the output, so a very thin picture (a wide banner, a hairline)
+  // cannot turn its long side into a huge one on the way in.
+  const width = Math.min(src.width, Math.max(1, Math.round(size / scale)));
+  const height = Math.min(src.height, Math.max(1, Math.round(size / scale)));
+  const part = cropPng(src, Math.floor((src.width - width) / 2), Math.floor((src.height - height) / 2), width, height);
+  return resizeTo(part, size, size);
 }
 
 /**
