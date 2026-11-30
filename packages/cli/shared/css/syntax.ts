@@ -42,7 +42,8 @@ function componentFits(type: string, value: string): boolean {
     case "<length>": return numberWith(v, ["px", "em", "rem", "ex", "ch", "lh", "vw", "vh", "vmin", "vmax", "cm", "mm", "in", "pt", "pc", "q"], true);
     case "<percentage>": return numberWith(v, ["%"], false);
     case "<length-percentage>": return componentFits("<length>", v) || componentFits("<percentage>", v);
-    case "<number>": return numberWith(v, [], true);
+    // A <number> is any number, with or without a fraction; only a length needs its zero spelled.
+    case "<number>": return /^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$/.test(v);
     case "<integer>": return /^[-+]?\d+$/.test(v);
     case "<angle>": return numberWith(v, ["deg", "rad", "grad", "turn"], true);
     case "<time>": return numberWith(v, ["s", "ms"], false);

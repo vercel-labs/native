@@ -69,10 +69,14 @@ function parseUse(inner: string): AttrUse | null {
     }
     return type === "" ? null : { name, type, unit: "", fallback };
   }
+  const word = rest.toLowerCase();
+  if (word === "number" || word === "integer" || word === "string") {
+    // The old-style names for a number or a string: the attribute's text is the value itself.
+    return { name, type: "<" + word + ">", unit: "", fallback };
+  }
   if (/^[a-z%]+$/i.test(rest)) {
-    const unit = rest.toLowerCase();
-    const type = UNITS[unit];
-    return type === undefined ? null : { name, type, unit, fallback };
+    const type = UNITS[word];
+    return type === undefined ? null : { name, type, unit: word, fallback };
   }
   return null;
 }
@@ -104,7 +108,8 @@ export function substituteAttrs(value: string,
       let text: string | null = null;
       const raw = read(use.name);
       if (raw !== null) {
-        if (use.type === null) text = raw;
+        // Without a type, attr() is a <string>, so the attribute's text becomes a string token.
+        if (use.type === null) text = "\"" + raw.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + "\"";
         else if (use.unit !== "") {
           // An old-style unit appends to a plain number and rejects anything else.
           const n = raw.trim();

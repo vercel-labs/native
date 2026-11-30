@@ -14,20 +14,24 @@ const PAGE = `<!doctype html>
   #fallback { width: attr(data-missing, 30px); }
   #typed-fallback { width: attr(data-missing type(<length>), 40px); }
   #unit { width: attr(data-n px); }
-  #plain { width: attr(data-w); }
+  #plain::before { content: attr(data-x); }
   #wrong-type { width: attr(data-word type(<length>), 50px); }
   #color { color: attr(data-c type(<color>)); }
+  #cols { columns: attr(data-n number); }
 </style></head><body>
 <div id="typed" data-w="100px"></div>
 <div id="fallback"></div>
 <div id="typed-fallback"></div>
 <div id="unit" data-n="70"></div>
-<div id="plain" data-w="80px"></div>
+<div id="plain" data-x="hello"></div>
 <div id="wrong-type" data-word="wide"></div>
 <div id="color" data-c="rgb(0, 128, 0)">x</div>
+<div id="cols" data-n="3"></div>
 <script>
   const w = (id: string): string => String((document.getElementById(id) as HTMLElement).getBoundingClientRect().width);
-  console.log("widths " + w("typed") + " " + w("fallback") + " " + w("typed-fallback") + " " + w("unit") + " " + w("plain") + " " + w("wrong-type"));
+  console.log("widths " + w("typed") + " " + w("fallback") + " " + w("typed-fallback") + " " + w("unit") + " " + w("wrong-type"));
+  console.log("content " + JSON.stringify(getComputedStyle(document.getElementById("plain") as HTMLElement, "::before").content));
+  console.log("columns " + getComputedStyle(document.getElementById("cols") as HTMLElement).columnCount);
   console.log("color " + getComputedStyle(document.getElementById("color") as HTMLElement).color);
   // An inline declaration written through the CSSOM takes attr() too, and reads it back as written.
   const inline = document.createElement("div") as HTMLElement;
@@ -41,7 +45,10 @@ const PAGE = `<!doctype html>
 const EXPECTED_LOG = [
   // 100px from the attribute, 30px and 40px from the fallbacks, 70px from the px unit, 80px
   // untyped, and 50px because "wide" is not a length.
-  "widths 100 30 40 70 80 50",
+  "widths 100 30 40 70 50",
+  // An untyped attr() is a string token, so content gets the attribute's text quoted.
+  'content "\\"hello\\""',
+  "columns 3",
   "color rgb(0, 128, 0)",
   'inline attr(data-w type(<length>)) 90',
 ];

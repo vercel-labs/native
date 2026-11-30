@@ -1387,8 +1387,11 @@ function applyText(el: Element, prop: string, value: string, parent: Node | null
   // attr() reads the element's own attributes, once the var() around it is settled: the text is
   // checked against the type the reference gives, and a missing or mismatched attribute takes the
   // fallback (CSS Values 5 §7).
+  // A generated box reads the attributes of the element it was made for, not its own.
+  const attrOrigin = el.pseudoKind === P.PE_NONE ? el : el.parentElement;
   const withAttrs = substituted !== null && hasAttr(substituted)
-    ? substituteAttrs(substituted, (n: string) => el.getAttribute(n), (t: string, v: string) => fitsSyntax(t, v))
+    ? substituteAttrs(substituted, (n: string) => (attrOrigin === null ? null : attrOrigin.getAttribute(n)),
+      (t: string, v: string) => fitsSyntax(t, v))
     : substituted;
   // A value that comes out as a CSS-wide keyword behaves as the keyword, which CSS resolves
   // before the property's own grammar ever sees it.
