@@ -3016,6 +3016,18 @@ function ensureChainIndex(): void {
         for (const enc of attrs) if (attrTestName(enc) === "style") { styleAttrTested = true; break; }
       }
     }
+    // A :not() argument tests an attribute just as a plain test does, and an inline style write
+    // is exactly what `:not([style])` can see, so those tests count here too.
+    if (r < tables.chainNots.length) {
+      for (const nots of tables.chainNots[r]) for (const enc of nots) {
+        if (attrTestName(enc) === "style") { styleAttrTested = true; break; }
+      }
+    }
+    if (r < tables.chainNotSels.length) {
+      for (const sels of tables.chainNotSels[r]) for (const t of sels) {
+        if (t.indexOf("[style") >= 0) styleAttrTested = true;
+      }
+    }
     if (r < tables.chainLang.length) {
       for (const langs of tables.chainLang[r]) if (langs.length > 0) { ancestorChainsTestMore = true; break; }
     }
