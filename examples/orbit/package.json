@@ -1,0 +1,15 @@
+{
+  "name": "@native-sdk/example-orbit",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "native build . -o build/orbit"
+  },
+  "dependencies": {
+    "three": "0.187.0"
+  },
+  "devDependencies": {
+    "@native-sdk/cli": "workspace:*",
+    "@types/three": "0.187.0"
+  }
+}

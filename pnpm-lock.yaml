@@ -413,6 +413,19 @@ importers:
         specifier: 4.1.17
         version: 4.1.17
 
+  examples/orbit:
+    dependencies:
+      three:
+        specifier: 0.187.0
+        version: 0.187.0
+    devDependencies:
+      '@native-sdk/cli':
+        specifier: workspace:*
+        version: link:../../packages/cli
+      '@types/three':
+        specifier: 0.187.0
+        version: 0.187.0
+
   examples/places:
     devDependencies:
       '@native-sdk/cli':

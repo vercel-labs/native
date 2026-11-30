@@ -23,7 +23,8 @@
     "images": "Image decoding, scaling and painting",
     "networking": "fetch, XHR, WebSocket, EventSource and streams",
     "dialogs": "Dialogs, menus and popovers",
-    "links": "Links and navigation"
+    "links": "Links and navigation",
+    "scroll-linked": "Page scroll driving scene or layout state"
   },
   "examples": {
     "article": [
@@ -200,6 +201,13 @@
       "editing",
       "text",
       "storage"
+    ],
+    "orbit": [
+      "scroll-linked",
+      "webgl",
+      "animation",
+      "compositing",
+      "layout"
     ]
   },
   "smoke": [
