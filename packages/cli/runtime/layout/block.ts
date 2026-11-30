@@ -174,6 +174,10 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
   let contentSeen = false;
   let lastBlock: Node | null = null;
   let contentAfter = false;
+  // The children whose margins make up the group at the block-end edge, newest first: the last
+  // block child, and the self-collapsing children after it whose margins collapse into it. A trim
+  // of that edge drops the group, and the self-collapsing boxes move up with it.
+  let trail: Node[] = [];
   // The budget this box came in with: the runs below lend it the block children's spend, and it
   // is put back once the flow is placed.
   const clampIncoming = el.clampBudget;
@@ -517,6 +521,8 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
       const mbN = Math.min(0, mb, c.escBotN);
       if (mbP > pendP) pendP = mbP;
       if (mbN < pendN) pendN = mbN;
+      // Its position is inside the group waiting at the edge, so a trim of that edge moves it.
+      if (trimsEnd) trail.push(c);
       // Its top border edge sits after the margin above it, as if it had a bottom border;
       // when nothing is above it inside this box, it sits at the box's top edge instead.
       // Clearance still moves it below the floats it clears, and takes real room there: what
@@ -649,6 +655,10 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
     // The margin below the child, collapsed with whatever escapes its own bottom edge.
     pendP = Math.max(0, mb, c.escBotP);
     pendN = Math.min(0, mb, c.escBotN);
+    if (trimsEnd) {
+      if (c.collapsesThrough) trail.push(c);
+      else trail = [c];
+    }
   }
   // The runs above lent the container's budget to the block children's spend; the box leaves
   // with the budget it came in with.
@@ -656,6 +666,16 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
   // A margin-trim of the block-end edge takes the margin group waiting at that edge out of use:
   // it is the last child's own margin plus whatever collapsed through to it.
   if (trimsEnd && lastBlock !== null && !contentAfter) {
+    const drop = pendP + pendN;
+    if (drop !== 0) {
+      // A self-collapsing child was placed inside the group: with the group trimmed it sits at
+      // the box's block-end edge, so it moves up with the margin that was taken out of use.
+      for (const t of trail) {
+        if (!t.collapsesThrough) continue;
+        t.y -= drop;
+        place(t);
+      }
+    }
     pendP = 0;
     pendN = 0;
   }
