@@ -1099,11 +1099,45 @@ function compareImages(a: string, b: string, fuzzy: Test["fuzzy"], mismatch: boo
 // ---------------------------------------------------------------------------
 // Commands
 
+/** The WPT revision the gate's coverage numbers are made at, from scripts/gate/bars.json: the
+ *  fetch checks that revision out, so a run and its bars describe the same tests. */
+function pinnedRevision(): string {
+  const bars = join(ROOT, "..", "..", "scripts", "gate", "bars.json");
+  let rev = "";
+  try {
+    const parsed = JSON.parse(readFileSync(bars, "utf8")) as { coverage?: { wptRevision?: string } };
+    rev = String(parsed.coverage?.wptRevision ?? "");
+  } catch (e) {
+    console.error(`native wpt: could not read ${bars}: ${String(e)}`);
+    process.exit(1);
+  }
+  if (!/^[0-9a-f]{40}$/.test(rev)) {
+    console.error(`native wpt: ${bars} has no full coverage.wptRevision`);
+    process.exit(1);
+  }
+  return rev;
+}
+
 function fetch(): void {
+  const rev = pinnedRevision();
   if (!existsSync(WPT)) {
     mkdirSync(dirname(WPT), { recursive: true });
-    const c = spawnSync("git", ["clone", "--filter=blob:none", "--depth", "1", "--sparse", "https://github.com/web-platform-tests/wpt.git", WPT], { stdio: "inherit" });
+    const c = spawnSync("git", ["clone", "--filter=blob:none", "--no-checkout", "--sparse", "https://github.com/web-platform-tests/wpt.git", WPT], { stdio: "inherit" });
     if (c.status !== 0) process.exit(1);
+  }
+  // The checkout is the pinned revision, whatever it held before: fetch that commit by hash when
+  // it isn't here already (a shallow fetch of one commit is small), then check it out.
+  const has = spawnSync("git", ["-C", WPT, "cat-file", "-e", `${rev}^{commit}`]);
+  if (has.status !== 0) {
+    const f = spawnSync("git", ["-C", WPT, "fetch", "--depth", "1", "origin", rev], { stdio: "inherit" });
+    if (f.status !== 0) process.exit(1);
+  }
+  const co = spawnSync("git", ["-C", WPT, "-c", "advice.detachedHead=false", "checkout", rev], { stdio: "inherit" });
+  if (co.status !== 0) process.exit(1);
+  const head = spawnSync("git", ["-C", WPT, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
+  if (head !== rev) {
+    console.error(`native wpt: ${WPT} is at ${head}, not the pinned ${rev}`);
+    process.exit(1);
   }
   // Add to the directories already checked out rather than replacing them: the checkout is shared
   // by every native checkout on the machine, and an older one must not drop directories a newer
