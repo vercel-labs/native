@@ -24,9 +24,13 @@ function ok(name: string, cond: boolean, detail = ""): void {
 const deep = (n: number): string =>
   n === 0 ? `<i class="leaf"></i>` : `<div class="deep">${deep(n - 1)}</div>`;
 
+// 65 nested transforms and clips in one list: past the ink walk's own stack array.
+const deep65 = (n: number): string =>
+  n === 0 ? `<i class="leaf2"></i>` : `<div class="deep2">${deep65(n - 1)}</div>`;
+
 const dir = mkdtempSync(join(tmpdir(), "native-compositor-ink-"));
 writeFileSync(join(dir, "index.html"), `<!doctype html>
-<html><head><meta charset="utf-8"><meta name="native-window" content="width=360, height=280">
+<html><head><meta charset="utf-8"><meta name="native-window" content="width=360, height=400">
 <style>
 body { margin: 0; background: #060607; color: #f4f2ee; font: 16px/1.3 sans-serif; }
 #poly { position: absolute; left: 20px; top: 150px; width: 60px; height: 20px; opacity: .6; }
@@ -44,6 +48,10 @@ body { margin: 0; background: #060607; color: #f4f2ee; font: 16px/1.3 sans-serif
   mask-image: linear-gradient(180deg, transparent 0, #000 30%, #000 70%, transparent 100%); }
 #mgroup .sib { position: absolute; left: 10px; top: 30px; width: 30px; height: 16px; background: #2a7cff; }
 #deep { position: absolute; left: 120px; top: 90px; width: 40px; height: 20px; opacity: .6; }
+#deep65 { position: absolute; left: 20px; top: 260px; width: 40px; height: 20px; opacity: .6; }
+.deep2 { position: absolute; left: 0; top: 0; width: 40px; height: 20px;
+  transform: rotate(0.01deg); clip-path: inset(-400px); }
+.leaf2 { position: absolute; left: 0; top: 30px; width: 40px; height: 16px; background: #ffd166; }
 .deep { position: absolute; left: 0; top: 0; width: 40px; height: 20px; will-change: transform; }
 .leaf { position: absolute; left: 0; top: 30px; width: 40px; height: 16px; background: #6dffb0; }
 </style></head><body>
@@ -51,6 +59,7 @@ body { margin: 0; background: #060607; color: #f4f2ee; font: 16px/1.3 sans-serif
 <div id="persp"><div class="plane"></div></div>
 <div id="mgroup"><div class="shift"><div class="masked"></div></div><div class="sib"></div></div>
 <div id="deep">${deep(7)}</div>
+<div id="deep65">${deep65(65)}</div>
 </body></html>`);
 
 const exe = join(dir, "app");
@@ -126,6 +135,11 @@ ok("a sibling after a mask in a transformed subtree is in the bounds", sib[2] > 
 // A leaf under seven nested layers sits 30 px below the group's border box.
 const leaf = liveAt(140, 128);
 ok("a leaf under seven nested layers is in the bounds", leaf[1] > 100 && leaf[1] > leaf[0] + 40, `${leaf}`);
+// The same leaf under 65 nested transforms and clips: past the ink walk's array the bound is the
+// whole context, not a truncation of it, so the ink 30 px below the box is still there.
+const leaf65 = liveAt(40, 298);
+ok("a leaf under 65 nested transforms and clips is in the bounds",
+  leaf65[0] > 100 && leaf65[1] > 80 && leaf65[2] < leaf65[1] - 40, `${leaf65}`);
 
 if (process.platform === "darwin") {
   const stats = stderr.split("\n").filter((l) => l.startsWith("native: composite chunks="));
