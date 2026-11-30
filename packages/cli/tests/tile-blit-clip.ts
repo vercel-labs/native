@@ -1,6 +1,8 @@
-// A blit whose rectangle starts outside the canvas still takes the direct path: the part that falls
-// outside is clipped away, not the whole blit, and the visible part lands where the engine's own
-// copy would put it. A rectangle far outside, or not a number, still falls back.
+// A filter composite whose region starts outside the canvas still takes the direct path: the part
+// that falls outside is clipped away, not the whole blit, and the visible part lands where the
+// engine's own copy would put it. A region far outside, or not a number, still falls back. The page
+// drives an SVG filter composite because that is the only caller that asks for a 1:1 blit
+// (svg.ts passes smooth = 0; a script drawImage goes through canvas.ts with smooth = 1).
 //   npm test
 
 import { spawnSync } from "node:child_process";
@@ -25,22 +27,21 @@ function ok(name: string, cond: boolean, detail = ""): void {
 const PAGE = `<!doctype html>
 <html><head><meta name="native-window" content="width=200, height=160"><style>
 body { margin: 0; background: #ffffff; }
-canvas { position: absolute; left: 0; top: 0; }
+svg { position: absolute; left: 0; top: 0; width: 200px; height: 160px; }
 </style></head><body>
-<canvas id="c" width="200" height="160"></canvas>
-<script>
-const c = document.getElementById("c");
-const ctx = c.getContext("2d");
-ctx.fillStyle = "#ffffff";
-ctx.fillRect(0, 0, 200, 160);
-const tile = document.createElement("canvas");
-tile.width = 40; tile.height = 40;
-const tctx = tile.getContext("2d");
-tctx.fillStyle = "#ff0000";
-tctx.fillRect(0, 0, 40, 40);
-// Ten pixels of the tile sit left of the canvas and ten above it: the blit keeps the rest.
-ctx.drawImage(tile, -10, -10);
-</script>
+<svg width="200" height="160" viewBox="0 0 200 160">
+  <defs>
+    <filter id="soft" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="2"/>
+    </filter>
+  </defs>
+  <!-- The filtered group starts outside the viewport and is small enough to leave background in
+       the far corner, so the composite rect the painter hands to the blit has a negative origin,
+       its visible part must be painted, and the rest of the canvas stays background. -->
+  <g filter="url(#soft)" opacity="0.6" transform="translate(-24 -16)">
+    <rect x="0" y="0" width="60" height="60" fill="#ff0000"/>
+  </g>
+</svg>
 </body></html>`;
 
 const dir = mkdtempSync(join(tmpdir(), "native-tile-clip-blit-"));
@@ -68,7 +69,7 @@ if (run.status === 0) {
   };
   const red = px(2, 2);
   const white = px(150, 150);
-  ok("the visible part of the tile is painted", red[0] > 200 && red[1] < 60 && red[2] < 60, `corner ${red.join(",")}`);
-  ok("nothing is painted past the tile's edge", white[0] > 250 && white[1] > 250 && white[2] > 250, `far ${white.join(",")}`);
+  ok("the visible part of the filtered shape is painted", red[0] > red[1] + 60 && red[0] > red[2] + 60, `centre ${red.join(",")}`);
+  ok("the clipped corner stays background", white[0] > 250 && white[1] > 250 && white[2] > 250, `corner ${white.join(",")}`);
 }
 if (failed > 0) process.exit(1);
