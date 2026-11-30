@@ -18,6 +18,18 @@ const PAGE = `<!doctype html>
   #wrong-type { width: attr(data-word type(<length>), 50px); }
   #color { color: attr(data-c type(<color>)); }
   #cols { columns: attr(data-n number); }
+  #str-raw::before { content: attr(data-r raw-string); }
+  #str-typed::before { content: attr(data-r type(<string>)); }
+  #str-bare::before { content: attr(data-r string); }
+  #q-typed::before { content: attr(data-q type(<string>)); }
+  #u-typed::before { content: attr(data-u type(<string>)); }
+  #b-fb::before { content: attr(data-b string, "fb"); }
+  #b-nofb::before { content: attr(data-b string); }
+  #fb-fb { font-family: attr(data-x string, serif); }
+  #fb-nofb { font-family: attr(data-x string); }
+  #ctrl-serif { font-family: serif; }
+  #r-raw-q::before { content: attr(data-q raw-string); }
+  #r-raw-u::before { content: attr(data-u raw-string); }
 </style></head><body>
 <div id="typed" data-w="100px"></div>
 <div id="fallback"></div>
@@ -27,11 +39,33 @@ const PAGE = `<!doctype html>
 <div id="wrong-type" data-word="wide"></div>
 <div id="color" data-c="rgb(0, 128, 0)">x</div>
 <div id="cols" data-n="3"></div>
+<div id="str-raw" data-r="abc"></div>
+<div id="str-typed" data-r="abc"></div>
+<div id="str-bare" data-r="abc"></div>
+<div id="q-typed" data-q="'abc'">q</div>
+<div id="u-typed" data-u="abc">u</div>
+<div id="b-fb" data-b="abc">b</div>
+<div id="b-nofb" data-b="abc">b</div>
+<div id="fb-fb" data-x="abc">f</div>
+<div id="fb-nofb" data-x="abc">f</div>
+<div id="ctrl-serif">f</div>
+<div id="r-raw-q" data-q="'abc'">r</div>
+<div id="r-raw-u" data-u="abc">r</div>
+<div id="init"></div>
 <script>
   const w = (id: string): string => String((document.getElementById(id) as HTMLElement).getBoundingClientRect().width);
   console.log("widths " + w("typed") + " " + w("fallback") + " " + w("typed-fallback") + " " + w("unit") + " " + w("wrong-type"));
   console.log("content " + JSON.stringify(getComputedStyle(document.getElementById("plain") as HTMLElement, "::before").content));
   console.log("columns " + getComputedStyle(document.getElementById("cols") as HTMLElement).columnCount);
+  const before = (id: string): string => JSON.stringify(getComputedStyle(document.getElementById(id) as HTMLElement, "::before").content);
+  console.log("strings " + before("str-raw") + " " + before("str-typed") + " " + before("str-bare"));
+  const val = (id: string, prop: string, pseudo?: string): string =>
+    getComputedStyle(document.getElementById(id) as HTMLElement, pseudo === undefined ? null : pseudo).getPropertyValue(prop);
+  console.log("typed-string " + JSON.stringify(val("q-typed", "content", "::before")) + " " + JSON.stringify(val("u-typed", "content", "::before")));
+  console.log("bare-string " + JSON.stringify(val("b-fb", "content", "::before")) + " " + JSON.stringify(val("b-nofb", "content", "::before")) + " " +
+    (val("fb-fb", "font-family") === val("ctrl-serif", "font-family")) + " " + (val("fb-nofb", "font-family") === val("init", "font-family")));
+  const rawQ = val("r-raw-q", "content", "::before");
+  console.log("raw-string " + (rawQ === '"' + "'abc'" + '"') + " " + (val("r-raw-u", "content", "::before") === '"abc"'));
   console.log("color " + getComputedStyle(document.getElementById("color") as HTMLElement).color);
   // An inline declaration written through the CSSOM takes attr() too, and reads it back as written.
   const inline = document.createElement("div") as HTMLElement;
@@ -49,6 +83,17 @@ const EXPECTED_LOG = [
   // An untyped attr() is a string token, so content gets the attribute's text quoted.
   'content "\\"hello\\""',
   "columns 3",
+  // raw-string and type(<string>) read the text as a string; a bare `string` does not become text
+  // (an unset content reads back as `normal` here, where Chrome reports `none`).
+  'strings "\\"abc\\"" "normal" "normal"',
+  // type(<string>) parses the attribute text as a string, so a quoted attribute fits and an
+  // unquoted one does not.
+  'typed-string "\\"abc\\"" "normal"',
+  // A bare `string` never fits: the fallback is taken, and with none the property is unset.
+  'bare-string "\\"fb\\"" "normal" true true',
+  // raw-string quotes the attribute's text as written.
+  // raw-string quotes the attribute's text as written, so a single-quoted attribute keeps its quotes.
+  "raw-string true true",
   "color rgb(0, 128, 0)",
   'inline attr(data-w type(<length>)) 90',
 ];

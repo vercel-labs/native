@@ -70,9 +70,17 @@ function parseUse(inner: string): AttrUse | null {
     return type === "" ? null : { name, type, unit: "", fallback };
   }
   const word = rest.toLowerCase();
-  if (word === "number" || word === "integer" || word === "string") {
-    // The old-style names for a number or a string: the attribute's text is the value itself.
+  // `raw-string` reads the attribute's text as the string it is, exactly as an untyped attr() does.
+  if (word === "raw-string") return { name, type: null, unit: "", fallback };
+  if (word === "number" || word === "integer") {
+    // The old-style names for a number: the attribute's text is the value itself.
     return { name, type: "<" + word + ">", unit: "", fallback };
+  }
+  if (word === "string") {
+    // The old-style `string` parses but never becomes a value: Chrome always takes the fallback,
+    // so the type is one no attribute text fits. A string comes from `raw-string` or
+    // `type(<string>)`.
+    return { name, type: "!string", unit: "", fallback };
   }
   if (/^[a-z%]+$/i.test(rest)) {
     const type = UNITS[word];
@@ -109,7 +117,11 @@ export function substituteAttrs(value: string,
       const raw = read(use.name);
       if (raw !== null) {
         // Without a type, attr() is a <string>, so the attribute's text becomes a string token.
-        if (use.type === null) text = "\"" + raw.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + "\"";
+        // With type(<string>) the attribute's text is parsed as one instead, so it has to be
+        // written as a quoted string in the attribute itself; unquoted, it does not fit.
+        if (use.type === null) {
+          text = "\"" + raw.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + "\"";
+        }
         else if (use.unit !== "") {
           // An old-style unit appends to a plain number and rejects anything else.
           const n = raw.trim();

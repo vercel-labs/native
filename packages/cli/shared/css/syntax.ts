@@ -50,6 +50,8 @@ function componentFits(type: string, value: string): boolean {
     case "<resolution>": return numberWith(v, ["dpi", "dpcm", "dppx", "x"], false);
     case "<color>": return parseColor(v) !== null;
     case "<string>": return stringToken(v) !== null;
+    // attr()'s old-style `string`: a type no attribute text ever fits, so the fallback is taken.
+    case "!string": return false;
     case "<custom-ident>": return /^-?[A-Za-z_][\w-]*$/.test(v) && !CSS_WIDE.has(v.toLowerCase());
     case "<url>": return /^url\(/i.test(v);
     case "<image>": case "<transform-function>": case "<transform-list>": case "<filter-function>":
