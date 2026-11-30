@@ -204,7 +204,7 @@ export function fileFromPath(path: string): File {
   const slash = path.lastIndexOf("/");
   const name = slash < 0 ? path : path.slice(slash + 1);
   const size = hostFileSize(path);
-  return new File(name, size < 0 ? 0 : size, fileTypeNamed(name), 0, path);
+  return File.fromPath(name, size < 0 ? 0 : size, fileTypeNamed(name), 0, path);
 }
 
 /**
@@ -237,7 +237,7 @@ export function hostDropFiles(): File[] {
     });
     if (path === "") continue;
     const size = hostFileSize(path);
-    files.push(new File(name, size < 0 ? 0 : size, fileTypeNamed(name), 0, path));
+    files.push(File.fromPath(name, size < 0 ? 0 : size, fileTypeNamed(name), 0, path));
   }
   return files;
 }
