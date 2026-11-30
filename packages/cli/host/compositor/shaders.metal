@@ -91,7 +91,7 @@ struct BackdropColor {
 
 fragment float4 backdrop_fragment(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]],
                                   constant Uniforms &u [[buffer(0)]],
-                                  constant BackdropColor &cm [[buffer(1)]]) {
+                                  constant BackdropColor *cms [[buffer(1)]]) {
   constexpr sampler lin(coord::normalized, filter::linear, address::clamp_to_edge);
   if (u.params.w > 0.0f) {
     float2 size = float2(u.params.y, u.params.z);
@@ -110,14 +110,21 @@ fragment float4 backdrop_fragment(VOut in [[stage_in]], texture2d<float> tex [[t
   float4 c = tex.sample(lin, in.uv);
   // The matrices are defined on straight colour; a transparent pixel keeps its alpha.
   if (c.a <= 0.0f) return float4(0.0f);
-  float3 s = c.rgb / c.a;
-  float4 o;
-  o.x = dot(cm.row0.xyz, s) + cm.row0.w * c.a + cm.off.x;
-  o.y = dot(cm.row1.xyz, s) + cm.row1.w * c.a + cm.off.y;
-  o.z = dot(cm.row2.xyz, s) + cm.row2.w * c.a + cm.off.z;
-  o.w = dot(cm.row3.xyz, s) + cm.row3.w * c.a + cm.off.w;
-  o = clamp(o, 0.0f, 1.0f);
-  return float4(o.rgb * o.a, o.a) * u.tint * u.params.x;
+  float4 o = float4(c.rgb / c.a, c.a);
+  // The chain's filters apply in order and CSS clamps the result of each before the next one
+  // reads it, so a composed matrix would be wrong: brightness(2) is white before brightness(0.5)
+  // sees it. blur.w carries how many matrices follow.
+  int n = max((int)u.blur.w, 1);
+  for (int i = 0; i < n; i++) {
+    BackdropColor cm = cms[i];
+    float4 r;
+    r.x = dot(cm.row0.xyz, o.xyz) + cm.row0.w * o.w + cm.off.x;
+    r.y = dot(cm.row1.xyz, o.xyz) + cm.row1.w * o.w + cm.off.y;
+    r.z = dot(cm.row2.xyz, o.xyz) + cm.row2.w * o.w + cm.off.z;
+    r.w = dot(cm.row3.xyz, o.xyz) + cm.row3.w * o.w + cm.off.w;
+    o = clamp(r, 0.0f, 1.0f);
+  }
+  return float4(o.rgb * o.w, o.w) * u.tint * u.params.x;
 }
 
 // A canvas fill an implicit shape describes: a rect or an oval. The host sends one per shape in one

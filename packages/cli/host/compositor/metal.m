@@ -32,6 +32,9 @@ typedef struct {
   float off[4];
 } MTBackdropColor;
 
+/** How many colour filters one backdrop draw carries; a longer chain keeps the flat replay. */
+#define MT_BACKDROP_COLOR_MAX 8
+
 // How a quad samples its texture: by default the nearest texel, which is the texel itself when
 // the quad lands on whole device pixels at scale 1.
 #define MT_SAMPLE_PREMULTIPLY 1 // the texels are straight alpha (a WebGL buffer): multiply it in
@@ -620,7 +623,7 @@ static void mt_pass_resume(MtBackend *m) {
  *  `radius` rounds the drawn result's corners. Answers 0 when it could not, so the caller can
  *  present the frame the flat way instead. */
 int mt_backdrop_blur(CompBackend *b, CompRect rect, const CompRect *clip, float sigma, int taps,
-                     float radius, const double *color) {
+                     float radius, const double *colors, int color_count) {
   if (b == NULL || rect.w <= 0 || rect.h <= 0) return 0;
   MtBackend *m = impl_of(b);
   if (m.encoder == nil || m.target == nil) return 0;
@@ -729,24 +732,33 @@ int mt_backdrop_blur(CompBackend *b, CompRect rect, const CompRect *clip, float 
   u.view[0] = (float)tw;
   u.view[1] = (float)th;
   u.tint[0] = u.tint[1] = u.tint[2] = u.tint[3] = 1.0f;
-  MTBackdropColor cm;
-  if (color != NULL) {
+  // The chain's colour filters go to the shader as separate matrices so it can clamp between them:
+  // composed first, brightness(2) brightness(0.5) comes out white where CSS gives grey.
+  MTBackdropColor cms[MT_BACKDROP_COLOR_MAX];
+  int color_n = colors != NULL && color_count > 0 ? color_count : 1;
+  if (color_n > MT_BACKDROP_COLOR_MAX) color_n = MT_BACKDROP_COLOR_MAX;
+  for (int i = 0; i < color_n; i++) {
+    MTBackdropColor *cm = &cms[i];
+    if (colors == NULL) {
+      memset(cm, 0, sizeof(*cm));
+      cm->row0[0] = cm->row1[1] = cm->row2[2] = cm->row3[3] = 1.0f;
+      continue;
+    }
+    const double *color = colors + (size_t)i * 20;
     for (int row = 0; row < 4; row++) {
-      float *dstrow = row == 0 ? cm.row0 : row == 1 ? cm.row1 : row == 2 ? cm.row2 : cm.row3;
+      float *dstrow = row == 0 ? cm->row0 : row == 1 ? cm->row1 : row == 2 ? cm->row2 : cm->row3;
       for (int k = 0; k < 4; k++) dstrow[k] = (float)color[row * 5 + k];
       // filter_matrix's offsets are already fractions of full scale (color_matrix multiplies its
       // m[4] by 255), so they go to the shader as they are; dividing again made invert(1) and
       // contrast(0) render nearly black.
-      cm.off[row] = (float)color[row * 5 + 4];
+      cm->off[row] = (float)color[row * 5 + 4];
     }
-  } else {
-    memset(&cm, 0, sizeof(cm));
-    cm.row0[0] = cm.row1[1] = cm.row2[2] = cm.row3[3] = 1.0f;
   }
+  u.blur[3] = (float)color_n;
   [m.encoder setRenderPipelineState:m.backdropPipeline != nil ? m.backdropPipeline : m.quadPipeline];
   [m.encoder setVertexBytes:&u length:sizeof(u) atIndex:0];
   [m.encoder setFragmentBytes:&u length:sizeof(u) atIndex:0];
-  [m.encoder setFragmentBytes:&cm length:sizeof(cm) atIndex:1];
+  [m.encoder setFragmentBytes:cms length:(NSUInteger)color_n * sizeof(MTBackdropColor) atIndex:1];
   [m.encoder setFragmentTexture:dst atIndex:0];
   MTLScissorRect scissor = {(NSUInteger)rect.x, (NSUInteger)rect.y, (NSUInteger)rect.w,
                             (NSUInteger)rect.h};

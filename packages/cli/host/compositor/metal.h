@@ -54,7 +54,7 @@ int mt_tex_blur(CompBackend *backend, id<MTLTexture> src, id<MTLTexture> tmp, id
 /** Blurs a region of the pass's target in place and draws it back over the region, with `color`
  *  (the 4x5 CSS filter matrix on straight colour, or NULL) applied. */
 int mt_backdrop_blur(CompBackend *b, CompRect rect, const CompRect *clip, float sigma, int taps,
-                     float radius, const double *color);
+                     float radius, const double *colors, int color_count);
 #endif
 
 /** One shape of a canvas batch, as sdf_vertex and sdf_fragment read it. Local space is the space

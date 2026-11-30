@@ -612,8 +612,9 @@ int comp_d3d11_has_target(CompBackend *b);
 
 /** The D3D11 backend has no backdrop blur pass: a backdrop frame keeps the host's flat replay. */
 static int d11_backdrop_blur(CompBackend *b, CompRect rect, const CompRect *clip, float sigma,
-                             int taps, float radius, const double *color) {
-  (void)b; (void)rect; (void)clip; (void)sigma; (void)taps; (void)radius; (void)color;
+                             int taps, float radius, const double *colors, int color_count) {
+  (void)b; (void)rect; (void)clip; (void)sigma; (void)taps; (void)radius; (void)colors;
+  (void)color_count;
   return 0;
 }
 

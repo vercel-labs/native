@@ -11927,24 +11927,34 @@ static void color_matrix_mul(double *out, const double *b, const double *a) {
   }
 }
 
-/** The colour change a backdrop chain makes, as one matrix in the order the chain names. Answers 0
- *  when it holds a shadow or anything else the GPU pass can't run. */
-static int chunk_backdrop_color(const EffectSpec *spec, int bcount, double *out) {
-  matrix_identity(out);
+/** How many colour filters one backdrop draw carries; the backend's draw carries the same. */
+#define BACKDROP_COLOR_MAX 8
+/** The colour change a backdrop chain makes, one matrix per filter in the order the chain names,
+ *  so the draw can clamp between them as CSS does. Answers 0 when it holds a shadow or anything
+ *  else the GPU pass can't run, or a filter it blurs after. */
+static int chunk_backdrop_colors(const EffectSpec *spec, int bcount, double colors[][20],
+                                 int *count) {
+  int n = 0, blurred = 0;
   for (int i = 0; i < bcount; i++) {
-    if (spec->bops[i].kind == FK_BLUR) continue;
-    double m[20];
-    if (!filter_matrix(&spec->bops[i], m)) return 0;
-    double t[20];
-    color_matrix_mul(t, m, out);
-    memcpy(out, t, sizeof(t));
+    if (spec->bops[i].kind == FK_BLUR) {
+      blurred = 1;
+      continue;
+    }
+    // The draw blurs the frame once and then runs the colour filters in order. A filter the chain
+    // blurs after would need that blur in between, which this path cannot express.
+    if (blurred) return 0;
+    if (n >= BACKDROP_COLOR_MAX) return 0;
+    if (!filter_matrix(&spec->bops[i], colors[n])) return 0;
+    n++;
   }
+  *count = n;
   return 1;
 }
 
 /** The backdrop a chunk's element sits over, in device pixels: the blur the chain asks for and the
  *  colour it leaves. Answers 0 when the chain holds something the GPU pass can't run. */
-static int chunk_backdrop_params(const CompWalkChunk *c, double *sigma, double color[20]) {
+static int chunk_backdrop_params(const CompWalkChunk *c, double *sigma, double colors[][20],
+                                 int *color_count) {
   if (c->list_id >= g_layer_count) return 0;
   CmdList *l = c->list_id < 0 ? &g_root : &g_layers[c->list_id].list;
   if ((size_t)c->first >= l->count) return 0;
@@ -11960,7 +11970,7 @@ static int chunk_backdrop_params(const CompWalkChunk *c, double *sigma, double c
   for (int i = 0; i < bcount; i++) {
     if (spec.bops[i].kind == FK_BLUR) css += spec.bops[i].a;
   }
-  if (!chunk_backdrop_color(&spec, bcount, color)) return 0;
+  if (!chunk_backdrop_colors(&spec, bcount, colors, color_count)) return 0;
   // A backdrop filter inside this element's own contents reads the element's layer, not the
   // frame; the chunk raster can't filter it, so such a frame keeps the flat replay.
   for (size_t k = (size_t)c->first + 1; k < (size_t)c->first + (size_t)c->count && k < l->count; k++) {
@@ -11983,8 +11993,12 @@ static int chunk_backdrop_params(const CompWalkChunk *c, double *sigma, double c
 /** Whether every backdrop chunk of the frame is one the GPU pass can draw. */
 static int chunks_backdrop_ok(const CompWalk *walk) {
   for (int i = 0; i < walk->count; i++) {
-    double sigma = 0, color[20];
-    if (walk->chunks[i].backdrop && !chunk_backdrop_params(&walk->chunks[i], &sigma, color)) return 0;
+    double sigma = 0, colors[BACKDROP_COLOR_MAX][20];
+    int color_count = 0;
+    if (walk->chunks[i].backdrop &&
+        !chunk_backdrop_params(&walk->chunks[i], &sigma, colors, &color_count)) {
+      return 0;
+    }
   }
   return 1;
 }
@@ -12026,8 +12040,9 @@ static int backdrop_effects_all_owned(void) {
  *  the GPU and drawn back there, cut to the box's border shape. The chunk's own rasters go over it
  *  afterwards. Answers 0 when the backend could not. */
 static int draw_chunk_backdrop(CompBackend *b, const CompWalkChunk *c, int pw, int ph) {
-  double sigma = 0, color[20];
-  if (!chunk_backdrop_params(c, &sigma, color)) return 0;
+  double sigma = 0, colors[BACKDROP_COLOR_MAX][20];
+  int color_count = 0;
+  if (!chunk_backdrop_params(c, &sigma, colors, &color_count)) return 0;
   CmdList *l = c->list_id < 0 ? &g_root : &g_layers[c->list_id].list;
   Cmd *eff = &l->cmds[c->first];
   double minx = 0, miny = 0, maxx = 0, maxy = 0;
@@ -12091,7 +12106,8 @@ static int draw_chunk_backdrop(CompBackend *b, const CompWalkChunk *c, int pw, i
   }
   if (clip.w <= 0 || clip.h <= 0) return 1;
   return b->vt->backdrop_blur(b, (CompRect){x0, y0, x1 - x0, y1 - y0},
-                              have_clip ? &clip : NULL, (float)sigma, taps, radius, color);
+                              have_clip ? &clip : NULL, (float)sigma, taps, radius,
+                              color_count > 0 ? &colors[0][0] : NULL, color_count);
 }
 
 // ---------------------------------------------------------------------------

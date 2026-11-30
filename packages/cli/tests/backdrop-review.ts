@@ -35,10 +35,12 @@ html, body { margin: 0; width: 320px; height: 220px; overflow: hidden; backgroun
   background: rgba(0, 0, 0, 0.10); backdrop-filter: blur(6px); }
 #rad { position: absolute; left: 10px; top: 100px; width: 160px; height: 30px;
   border-radius: 40px; background: rgba(0, 0, 0, 0.10); backdrop-filter: blur(4px); }
+#chain { position: absolute; left: 190px; top: 100px; width: 120px; height: 40px;
+  backdrop-filter: brightness(2) brightness(0.5); }
 </style></head><body>
 <div id="under"></div><div id="inv"></div>
 <div id="clipbox"><div id="glassclip"></div></div>
-<div id="rad"></div>
+<div id="rad"></div><div id="chain"></div>
 </body></html>`;
 
 const pageB = `<!doctype html>
@@ -130,6 +132,10 @@ if (!existsSync(aComp.png) || !existsSync(aFlat.png)) {
   // The oversized radius: the whole box stays filtered (no edge strips).
   const rad = worst(A, F, Math.round(14 * s), Math.round(104 * s), Math.round(166 * s), Math.round(126 * s));
   ok("a radius larger than half the box cuts only the corners", rad <= 8, `worst ${rad}`);
+  // A chain of colour filters clamps between them, so brightness(2) brightness(0.5) is grey where
+  // the backdrop's own channel saturates, not the unclamped double.
+  const chain = worst(A, F, Math.round(194 * s), Math.round(104 * s), Math.round(306 * s), Math.round(136 * s));
+  ok("a colour filter chain clamps between its filters", chain <= 8, `worst ${chain}`);
 }
 
 // Page B: the frame must keep the flat replay, and the picture is the replay's.
