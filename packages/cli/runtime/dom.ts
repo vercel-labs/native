@@ -7147,8 +7147,11 @@ export class FormData {
     // A Blob is a file in the entry, named by the filename the call gives it or "blob", and a File
     // given a filename is a new File with that name, as Chrome makes one.
     if (typeof value === "string") this.entryValues.push(value);
-    else if (filename !== undefined) this.entryValues.push(new File([value], filename, { type: value.type }));
-    else if (value instanceof File) this.entryValues.push(value);
+    else if (filename !== undefined) {
+      // A File keeps its last-modified time when the entry renames it; a Blob is stamped now.
+      const lastModified = value instanceof File ? value.lastModified : Date.now();
+      this.entryValues.push(new File([value], filename, { type: value.type, lastModified }));
+    } else if (value instanceof File) this.entryValues.push(value);
     else this.entryValues.push(new File([value], "blob", { type: value.type }));
   }
 

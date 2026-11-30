@@ -68,6 +68,11 @@ async function main(): Promise<void> {
   form.append("x", file, "y.txt");
   const entry = form.get("x") as File;
   log("formappend " + entry.name + " " + entry.type + " " + entry.size);
+  const stamped = new File(["hello"], "a.txt", { type: "text/plain", lastModified: 12345 });
+  const renamed = new FormData();
+  renamed.append("x", stamped, "y.txt");
+  const kept = renamed.get("x") as File;
+  log("formlastmod " + kept.name + " " + (kept.lastModified === 12345));
   const cloned = structuredClone(file) as File;
   log("cloned " + cloned.name + " " + cloned.type + " " + cloned.size + " " + (cloned.lastModified === file.lastModified));
   log("done");
@@ -98,6 +103,7 @@ const EXPECTED = [
   "objecturl string true",
   "revoked true",
   "formappend y.txt text/plain 5",
+  "formlastmod y.txt true",
   "cloned x.txt text/plain 5 true",
   "done",
 ];
