@@ -10,6 +10,12 @@ on:
     - cron: "17 7 * * *"
   workflow_dispatch:
 
+# The nightly run and a manual one cover the same directories from the same branch; the newer
+# supersedes the older, whose result can no longer change what is checked.
+concurrency:
+  group: wpt-incremental
+  cancel-in-progress: true
+
 jobs:
   verify:
     runs-on: ubuntu-24.04
