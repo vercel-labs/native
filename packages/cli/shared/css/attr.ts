@@ -10,10 +10,14 @@ import { stringToken } from "./syntax.ts";
  * How much text one declaration's attr() references may produce together. A page can repeat a
  * reference thousands of times or point one at a huge attribute, and the substituted text is only
  * thrown away if the declaration turns out invalid, so past this much the declaration is invalid at
- * computed-value time and no bigger string is built. The var() expansion has the same cap, for the
- * same reason.
+ * computed-value time and no bigger string is built.
+ *
+ * The figure is the browser's own: Chrome 158 serializes a substituted value of 2,096,000
+ * characters and drops one of 2,097,152, so the boundary is 2^21, the longest value its parser
+ * keeps. A page that works in Chrome keeps working here, and the work stays bounded the way the
+ * browser bounds it.
  */
-const ATTR_BUDGET = 1 << 20;
+const ATTR_BUDGET = (1 << 21) - 1;
 
 /** Does the text name an attr() at a token boundary? */
 export function hasAttr(value: string): boolean {

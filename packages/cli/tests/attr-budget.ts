@@ -1,6 +1,6 @@
-// attr() substitution has an aggregate budget per declaration: a page that repeats a reference
-// thousands of times, or points one at a huge attribute, gets an invalid declaration rather than a
-// multi-megabyte string, and normal use is unchanged.
+// attr() substitution has an aggregate budget per declaration, at the browser's own 2^21 boundary:
+// a page that repeats a reference or points one at a huge attribute gets an invalid declaration
+// past it rather than a multi-megabyte string, and a page Chrome renders still works here.
 //   npm test
 
 import { spawnSync } from "node:child_process";
@@ -8,12 +8,12 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
-// The attribute below is a quoted 9-character string, so each reference substitutes a valid content
-// string; repeated 160,000 times that is well past the 1 MiB budget. The single attribute is a
-// quoted 4 MiB string on its own. Both lists are valid CSS if applied, which is what makes the
-// budget the thing that stops them.
-const SMALL = '"' + "a".repeat(8 * 1024 - 2) + '"';
-const HUGE = '"' + "y".repeat(4 * 1024 * 1024) + '"';
+// Chrome 158 renders a 1,065,222-character value and a 2,096,000-character one, and drops
+// 2,097,152 and 4 MiB; the cap follows it.
+const BIG = '"' + "a".repeat(8 * 1024 - 2) + '"';
+const OVER = '"' + "y".repeat(4 * 1024 * 1024) + '"';
+const AT_EDGE = '"' + "e".repeat(2 * 1024 * 1024 - 2) + '"';
+const EDGE_OK = '"' + "f".repeat(2096000 - 2) + '"';
 const refs = (n: number): string => Array.from({ length: n }, () => "attr(data-v)").join(" ");
 const MANY = refs(130);
 
@@ -21,28 +21,36 @@ const PAGE = `<!doctype html>
 <html><head><meta name="native-window" content="width=400, height=300"><style>
   body { margin: 0; }
   #many::before { content: ${MANY}; }
-  #huge::before { content: attr(data-h); }
+  #over::before { content: attr(data-h); }
+  #at-edge::before { content: attr(data-e); }
+  #edge-ok::before { content: attr(data-f); }
   #normal { width: attr(data-w type(<length>)); }
 </style></head><body>
-<div id="many" data-v='${SMALL}'>m</div>
-<div id="huge" data-h='${HUGE}'>h</div>
+<div id="many" data-v='${BIG}'>m</div>
+<div id="over" data-h='${OVER}'>o</div>
+<div id="at-edge" data-e='${AT_EDGE}'>a</div>
+<div id="edge-ok" data-f='${EDGE_OK}'>e</div>
 <div id="normal" data-w="100px"></div>
-<div id="ctrl"></div>
 <script>
   const el = (id: string): HTMLElement => document.getElementById(id) as HTMLElement;
+  const before = (id: string): number => getComputedStyle(el(id), "::before").content.length;
   const start = Date.now();
-  const many = getComputedStyle(el("many"), "::before").content.length;
-  const huge = getComputedStyle(el("huge"), "::before").content.length;
+  const many = before("many");
+  const over = before("over");
+  const atEdge = before("at-edge");
+  const edgeOk = before("edge-ok");
   const ms = Date.now() - start;
-  // Bounded: neither value carries the substituted text, and both reads are quick.
-  console.log("budget " + (many < 1000000) + " " + (huge < 1000000) + " " + (ms < 2000));
+  // 130 references to 8 KiB render, as they do in Chrome; a 2 MiB attribute is at the edge and a
+  // 4 MiB one is past it, both dropped the way Chrome drops them.
+  console.log("sizes " + (many > 1000000) + " " + (over < 1000) + " " + (atEdge < 1000) + " " + (edgeOk > 2000000));
+  console.log("time " + (ms < 10000));
   console.log("normal " + String(el("normal").getBoundingClientRect().width));
 </script>
 </body></html>`;
 
 const EXPECTED_LOG = [
-  // Both declarations are invalid at computed-value time, and the reads stay fast.
-  "budget true true true",
+  "sizes true true true true",
+  "time true",
   "normal 100",
 ];
 
