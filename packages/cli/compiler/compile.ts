@@ -801,6 +801,10 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
     // A data block (an import map, a template) is not a script: it doesn't run, and its text isn't
     // JavaScript. The order still counts it, since currentScript indexes the page's script tags.
     if (el.tag === "script" && !isScriptCode(el)) continue;
+    // A `nomodule` script is the fallback a browser without module support runs; one with module
+    // support ignores it, and this runtime always has modules. It neither runs nor compiles, but
+    // it keeps its place in the page's script order for currentScript.
+    if (el.tag === "script" && el.attrs.has("nomodule")) continue;
     if (el.tag === "script" && options.ignoreScripts) {
       const src = el.attrs.get("src");
       if (src) scriptSrcs.push(src);

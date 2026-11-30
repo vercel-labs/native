@@ -6,7 +6,7 @@
 //   npm test
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -160,6 +160,27 @@ const missing = join(build, "src", "dom-missing.ts");
 writeFileSync(missing, 'import "../dom-globals.ts";\ndeclare const shape: SVGElement;\nconsole.log(shape);\n');
 const missingDiag = diagnostics(missing);
 check("an unimplemented DOM name is a diagnostic", missingDiag.some((d) => d.includes("Cannot find name 'SVGElement'")), JSON.stringify(missingDiag));
+
+// Node's declarations declare some DOM names themselves, with shapes the runtime's differ from
+// in places, so the generated globals leave those names to Node: two declarations of one global
+// must agree member for member. A project that installs @types/node (every Next.js or Vite app
+// does) must build, and its generated dom-globals.ts must not declare a name Node already does.
+const nodeTypesSource = join(ROOT, "node_modules", "@types", "node");
+if (existsSync(nodeTypesSource)) {
+  const nodeApp = mkdtempSync(join(tmpdir(), "native-node-types-app-"));
+  writeFileSync(join(nodeApp, "index.html"), PAGE);
+  writeFileSync(join(nodeApp, "app.ts"),
+    'const el = document.createElement("div");\nel.textContent = "ready";\ndocument.getElementById("root")!.appendChild(el);\n');
+  writeFileSync(join(nodeApp, "tsconfig.json"), JSON.stringify({ compilerOptions: { strict: true } }));
+  cpSync(nodeTypesSource, join(nodeApp, "node_modules", "@types", "node"), { recursive: true, dereference: true });
+  const nodeBuild = spawnSync("node", ["compiler/cli.ts", "build", nodeApp, "-o", join(nodeApp, "app")], { encoding: "utf8" });
+  check("an app with its own @types/node builds", nodeBuild.status === 0, nodeBuild.stderr.slice(-1600));
+  const nodeGlobalsFile = join(nodeApp, ".native", "dom-globals.ts");
+  const nodeGlobals = existsSync(nodeGlobalsFile) ? readFileSync(nodeGlobalsFile, "utf8") : "";
+  check("a global @types/node declares is left to Node",
+    nodeGlobals.includes("declare global") && !/interface CustomEvent<|interface Navigator /.test(nodeGlobals),
+    nodeGlobals.split("\n").filter((l) => /CustomEvent|Navigator/.test(l)).join("\n"));
+}
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

@@ -10,8 +10,8 @@ import { createRequire } from "node:module";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { cacheRoot, hashFile, sdkDigest } from "./cache.ts";
-import { buildHostObjects, devBootSource, findScriptc, hostBuildKey, linkScriptcTypes, nodeEnvDefine, nodeTypesInstalled, runScriptc, writeProjectTsconfig, type ScriptcResult } from "./build.ts";
-import { domGlobalsModule, runtimeClassNames, runtimeValueNames } from "./dom-globals.ts";
+import { buildHostObjects, devBootSource, domGlobalsFor, findScriptc, hostBuildKey, linkScriptcTypes, nodeEnvDefine, runScriptc, writeProjectTsconfig, type ScriptcResult } from "./build.ts";
+import { runtimeClassNames, runtimeValueNames } from "./dom-globals.ts";
 import { GLOBALS } from "./globals.ts";
 import { compileApp } from "./compile.ts";
 import { Diagnostics } from "./diagnostics.ts";
@@ -599,7 +599,7 @@ export async function ensureDevHost(log: (message: string) => void, options: Ens
     rmSync(nodeLink, { force: true, recursive: true });
     symlinkSync(node, nodeLink, process.platform === "win32" ? "junction" : "dir");
     writeProjectTsconfig(dir, "./host.ts");
-    writeFileSync(join(dir, "dom-globals.ts"), domGlobalsModule(RUNTIME, nodeTypesInstalled(dir)));
+    writeFileSync(join(dir, "dom-globals.ts"), domGlobalsFor(dir));
     // The placeholder page's tables, so the host mounts before the dev data file arrives.
     const emptyPage = join(dir, "empty.html");
     writeFileSync(emptyPage, EMPTY_PAGE + "\n");
