@@ -542,7 +542,12 @@ function serializeQuery(one: string): string {
   const cond = serializeCondition(q);
   if (cond === null) return "not all";
   const head = (negate ? "" : only ? "only " : "") + type;
-  if (negate) return cond === "" ? "not all" : "not " + (head === "" ? "" : head + " and ") + cond;
+  if (negate) {
+    // `not print` is a valid query as written, and its serialized text has to match the same way:
+    // only a query with nothing left to negate becomes `not all`.
+    if (cond === "") return type === "" ? "not all" : "not " + type;
+    return "not " + (head === "" ? "" : head + " and ") + cond;
+  }
   if (head === "") return cond === "" ? "all" : cond;
   return cond === "" ? head : head + " and " + cond;
 }

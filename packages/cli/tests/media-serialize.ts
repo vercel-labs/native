@@ -25,6 +25,11 @@ for (const q of ["(min-aspect-ratio: calc(400/600))", "(max-aspect-ratio: calc(4
   const again = matchMedia(first.media);
   log(JSON.stringify(q) + " -> " + JSON.stringify(first.media) + " again " + (first.matches === again.matches));
 }
+for (const q of ["not print", "only screen", "not (color)"]) {
+  const first = matchMedia(q);
+  const again = matchMedia(first.media);
+  log(JSON.stringify(q) + " -> " + JSON.stringify(first.media) + " again " + (first.matches === again.matches));
+}
 `;
 
 const EXPECTED_LOG = [
@@ -44,6 +49,9 @@ const EXPECTED_LOG = [
   '"(min-aspect-ratio: calc(400/600))" -> "(min-aspect-ratio: calc(400/600))" again true',
   '"(max-aspect-ratio: calc(400/600))" -> "(max-aspect-ratio: calc(400/600))" again true',
   '"(min-width: calc(10em + 2px))" -> "(min-width: calc(10em + 2px))" again true',
+  '"not print" -> "not print" again true',
+  '"only screen" -> "only screen" again true',
+  '"not (color)" -> "not (color)" again true',
 ];
 
 let failed = 0;
