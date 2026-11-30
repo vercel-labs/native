@@ -1026,10 +1026,14 @@ export class CSSStyleSheet {
       const rule0 = parsed.rules[0];
       // Where the rule goes in the cascade list: every entry before it that holds style rules,
       // a block counting one per rule inside it, a @counter-style rule none.
+      // Where the rule goes in the cascade list: a block counts one per rule inside it, and a
+      // @counter-style or @property entry counts none, since neither style anything.
       let si = 0;
       for (let k = 0; k < at; k++) {
         const f = this.cssRules[k];
-        si += f instanceof CSSMediaRule ? f.rules.length : f instanceof CSSCounterStyleRule ? 0 : 1;
+        if (f instanceof CSSMediaRule || f instanceof CSSContainerRule) si += f.rules.length;
+        else if (f instanceof CSSCounterStyleRule || f instanceof CSSPropertyRule) continue;
+        else si += 1;
       }
       runtimeRulesExistFlag = true;
       if (rulesReachBeyond([rule0])) runtimeRulesWritten = true;

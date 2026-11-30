@@ -12,8 +12,9 @@ const PAGE = `<!doctype html>
   body { margin: 0; }
   #c { container-type: inline-size; width: 200px; }
   #t1 { color: lime; }
+  #t2 { color: lime; }
 </style></head><body>
-<div id="c"><div id="t1"></div></div>
+<div id="c"><div id="t1"></div><div id="t2"></div></div>
 <script type="module">
 requestAnimationFrame(() => {
   const color = (id: string): string => getComputedStyle(document.getElementById(id) as HTMLElement).color;
@@ -23,6 +24,13 @@ requestAnimationFrame(() => {
   const before = color("t1");
   sheet.deleteRule(0);
   console.log("delete " + before + " " + color("t1"));
+  // A rule inserted at index 1, after the @property entry, goes before the style rule that follows
+  // it: that rule is later in the cascade and keeps winning.
+  const ordered = new CSSStyleSheet();
+  ordered.replaceSync("@property --p { syntax: \\"*\\"; inherits: false; } #t2 { color: red; }");
+  ordered.insertRule("#t2 { color: green; }", 1);
+  document.adoptedStyleSheets = [ordered];
+  console.log("insert " + color("t2"));
 });
 </script>
 </body></html>`;
@@ -30,6 +38,8 @@ requestAnimationFrame(() => {
 const EXPECTED_LOG = [
   // The block's rule applies, then stops applying once the block is deleted.
   "delete rgb(255, 0, 0) rgb(0, 255, 0)",
+  // The rule that follows the insertion still wins.
+  "insert rgb(255, 0, 0)",
 ];
 
 let failed = 0;
