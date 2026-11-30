@@ -539,10 +539,10 @@ export class Response {
     this.source = source;
   }
 
-  /** A response over bytes already read: a file or a data: URL. */
-  static _bytes(bytes: Uint8Array, url: string, headers: Headers): Response {
+  /** A response over bytes already read: a file, a data: URL, or a range of an object URL. */
+  static _bytes(bytes: Uint8Array, url: string, headers: Headers, status: number = 200, statusText: string = "OK"): Response {
     return new Response(undefined, undefined, {
-      status: 200, statusText: "OK", source: bytes, url, headers, type: "basic",
+      status, statusText, source: bytes, url, headers, type: "basic",
     });
   }
 
@@ -1061,10 +1061,21 @@ async function localFetch(request: Request): Promise<Response> {
   const objectBlob = objectUrlBlob(url);
   if (objectBlob !== null) {
     // A URL createObjectURL made names a blob this page holds: the response is its bytes, with the
-    // blob's type as the content type, as Chrome serves it.
+    // blob's type as the content type, as Chrome serves it. A Range header names a byte range of
+    // it: 206 with Content-Range for a satisfiable one; an unsatisfiable, multiple or malformed
+    // range fails the fetch as Chrome's blob loader does.
     const bytes = new Uint8Array(await objectBlob.arrayBuffer());
     const headers = new Headers();
     headers.set("content-type", objectBlob.type);
+    const rangeHeader = request.headers.get("range");
+    if (rangeHeader !== null && rangeHeader.trim() !== "") {
+      const range = parseByteRange(rangeHeader, bytes.length);
+      if (range === null || range === "unsatisfiable") throw networkError();
+      const part = bytes.subarray(range.start, range.end + 1);
+      headers.set("content-range", "bytes " + range.start + "-" + range.end + "/" + bytes.length);
+      headers.set("content-length", String(part.length));
+      return Response._bytes(part, url, headers, 206, "Partial Content");
+    }
     headers.set("content-length", String(bytes.length));
     return Response._bytes(bytes, url, headers);
   }
@@ -1081,6 +1092,28 @@ async function localFetch(request: Request): Promise<Response> {
   headers.set("content-type", contentType(path));
   headers.set("content-length", String(size));
   return Response._bytes(bytes, "file://" + path, headers);
+}
+
+/** The byte range a `Range` header names in a body of `size` bytes: `start-end`, `start-` or
+ *  `-suffix`; "unsatisfiable" for a well-formed range that names no byte; null for a malformed
+ *  one or more than one range. Both of the last two fail the fetch, as Chrome's blob loader does. */
+function parseByteRange(header: string, size: number): { start: number; end: number } | "unsatisfiable" | null {
+  const m = /^\s*bytes\s*=\s*(\d*)\s*-\s*(\d*)\s*$/i.exec(header);
+  if (m === null || (m[1] === "" && m[2] === "")) return null;
+  if (m[1] === "") {
+    // A suffix range: the last N bytes.
+    const suffix = Number(m[2]);
+    if (!Number.isSafeInteger(suffix)) return null;
+    if (suffix === 0 || size === 0) return "unsatisfiable";
+    return { start: Math.max(0, size - suffix), end: size - 1 };
+  }
+  const start = Number(m[1]);
+  if (!Number.isSafeInteger(start)) return null;
+  if (start >= size) return "unsatisfiable";
+  if (m[2] === "") return { start, end: size - 1 };
+  const end = Number(m[2]);
+  if (!Number.isSafeInteger(end) || end < start) return "unsatisfiable";
+  return { start, end: Math.min(end, size - 1) };
 }
 
 /** A request over the network, through the runtime's HTTP client. */

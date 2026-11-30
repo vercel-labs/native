@@ -75,6 +75,29 @@ async function main(): Promise<void> {
   log("formlastmod " + kept.name + " " + (kept.lastModified === 12345));
   const cloned = structuredClone(file) as File;
   log("cloned " + cloned.name + " " + cloned.type + " " + cloned.size + " " + (cloned.lastModified === file.lastModified));
+  // An object URL read with a Range: a satisfiable range is 206 with Content-Range and the
+  // slice; an unsatisfiable, multiple or malformed range fails the fetch, as Chrome's loader
+  // fails it.
+  const ranged = new Blob(["abcdefghijklmno"], { type: "text/plain" });
+  const rangedUrl = URL.createObjectURL(ranged);
+  const probeRange = async (range: string): Promise<void> => {
+    try {
+      const response = await fetch(rangedUrl, { headers: { Range: range } });
+      const body = new Uint8Array(await response.arrayBuffer());
+      log("range " + range + " " + response.status + " " + String(response.headers.get("content-range"))
+        + " " + String(response.headers.get("content-length")) + " " + String(response.headers.get("content-type"))
+        + " " + JSON.stringify(new TextDecoder().decode(body)));
+    } catch (e) {
+      log("range " + range + " rejected " + (e as Error).name + " " + (e as Error).message);
+    }
+  };
+  await probeRange("bytes=0-3");
+  await probeRange("bytes=4-");
+  await probeRange("bytes=-4");
+  await probeRange("bytes=14-999");
+  await probeRange("bytes=99-100");
+  await probeRange("bytes=0-3,6-9");
+  URL.revokeObjectURL(rangedUrl);
   log("done");
 }
 main();
@@ -105,6 +128,12 @@ const EXPECTED = [
   "formappend y.txt text/plain 5",
   "formlastmod y.txt true",
   "cloned x.txt text/plain 5 true",
+  "range bytes=0-3 206 bytes 0-3/15 4 text/plain \"abcd\"",
+  "range bytes=4- 206 bytes 4-14/15 11 text/plain \"efghijklmno\"",
+  "range bytes=-4 206 bytes 11-14/15 4 text/plain \"lmno\"",
+  "range bytes=14-999 206 bytes 14-14/15 1 text/plain \"o\"",
+  "range bytes=99-100 rejected TypeError Failed to fetch",
+  "range bytes=0-3,6-9 rejected TypeError Failed to fetch",
   "done",
 ];
 
