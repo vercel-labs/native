@@ -2,7 +2,7 @@
 // it does with a browser's. Everything a URL does is the host's; createObjectURL names a blob this
 // page holds, and revokeObjectURL forgets it.
 import { Blob } from "./dom.ts";
-import { URL as NodeURL } from "node:url";
+import { URL as NodeURL, URLSearchParams as NodeURLSearchParams } from "node:url";
 
 /** The object URLs this page made and has not revoked, by their number. */
 const heldBlobs: (Blob | null)[] = [null];
@@ -40,7 +40,7 @@ export class URL {
   set username(value: string) { this.inner.username = value; }
   get password(): string { return this.inner.password; }
   set password(value: string) { this.inner.password = value; }
-  get searchParams(): unknown { return this.inner.searchParams; }
+  get searchParams(): NodeURLSearchParams { return this.inner.searchParams; }
 
   toString(): string { return this.inner.href; }
   toJSON(): string { return this.inner.href; }
