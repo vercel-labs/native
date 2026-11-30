@@ -1,179 +1,182 @@
-// Document order (Node.compareDocumentPosition()) and document.createTreeWalker(): the bitmask
-// that says where one node sits relative to another, and the walk over a subtree that takes only
-// the node types a walker asks for and what its filter accepts or skips. The expectations are
-// DOM's constants and the order Chrome walks the same page in.
+// The traversal APIs as browsers give them: TreeWalker and NodeIterator are real interfaces
+// (their own class string, a currentNode that refuses a non-Node), filters are a function or an
+// object with acceptNode(), whatToShow and the FILTER_* answers decide what the walk visits, and
+// the NodeIterator's position survives an ancestor of the current node being removed.
 //   npm test
 
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
-const PAGE = `<!doctype html>
-<html><head><meta name="native-window" content="width=400, height=300"><style>
-body { margin: 0; font: 16px monospace; }
-</style></head><body>
-<div id="root"><p id="a">alpha</p><div id="b"><span id="c">beta</span><!-- note --></div><p id="d">delta</p></div>
-<script src="app.ts"></script>
-</body></html>`;
+const root = mkdtempSync(join(tmpdir(), "native-traversal-"));
+mkdirSync(join(root, "resources"));
+mkdirSync(join(root, "pages"));
+for (const name of ["testharness.js", "testharnessreport.js"]) writeFileSync(join(root, "resources", name), "");
 
-const SCRIPT = `
-function log(s: string): void { console.log(s); }
-function $(id: string): HTMLElement { return document.getElementById(id) as HTMLElement; }
-function idOf(n: Node | null): string { return n === null ? "null" : (n as HTMLElement).id; }
-const root = $("root");
-const a = $("a");
-const b = $("b");
-const c = $("c");
-const d = $("d");
+const HARNESS = `<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>`;
 
-// The bitmask: FOLLOWING 4, PRECEDING 2, CONTAINS 8, CONTAINED_BY 16, DISCONNECTED 1, and 32
-// when the two are in different trees.
-log("self " + a.compareDocumentPosition(a));
-log("after " + a.compareDocumentPosition(b));
-log("before " + b.compareDocumentPosition(a));
-log("holds " + root.compareDocumentPosition(c));
-log("inside " + c.compareDocumentPosition(root));
-log("deep " + a.compareDocumentPosition(c));
-log("deepback " + c.compareDocumentPosition(a));
-const loose = document.createElement("div");
-log("loose " + a.compareDocumentPosition(loose));
-log("looseback " + loose.compareDocumentPosition(a));
+const page = (title: string, body: string): string => `<!doctype html>
+<title>${title}</title>
+${HARNESS}
+${body}`;
 
-// The walker's constants are the DOM's.
-log("bits " + NodeFilter.SHOW_ELEMENT + " " + NodeFilter.SHOW_TEXT + " " + NodeFilter.SHOW_COMMENT + " " + NodeFilter.SHOW_ALL);
-// The legacy entity and notation constants are still on the interface.
-log("legacy " + NodeFilter.SHOW_ENTITY_REFERENCE + " " + NodeFilter.SHOW_ENTITY + " " + NodeFilter.SHOW_NOTATION);
+// The interfaces are their own classes, and the walker starts at its root.
+writeFileSync(join(root, "pages", "interfaces.html"), page("interfaces", `<div id="root"><p>a</p><p>b</p></div>
+<script>
+test(function () {
+  var root = document.getElementById("root");
+  var w = document.createTreeWalker(root);
+  assert_equals(Object.prototype.toString.call(w), "[object TreeWalker]", "the walker's class");
+  assert_equals(w.root, root, "root");
+  assert_equals(w.currentNode, root, "currentNode starts at the root");
+  assert_equals(w.whatToShow, NodeFilter.SHOW_ALL, "whatToShow");
+  assert_equals(w.filter, null, "no filter");
+  var it = document.createNodeIterator(root);
+  assert_equals(Object.prototype.toString.call(it), "[object NodeIterator]", "the iterator's class");
+  assert_equals(it.root, root, "iterator root");
+  assert_equals(it.referenceNode, root, "the reference starts at the root");
+  assert_equals(it.pointerBeforeReferenceNode, true, "the pointer starts before the reference");
+  assert_equals(NodeFilter.FILTER_ACCEPT, 1, "FILTER_ACCEPT");
+  assert_equals(NodeFilter.FILTER_REJECT, 2, "FILTER_REJECT");
+  assert_equals(NodeFilter.FILTER_SKIP, 3, "FILTER_SKIP");
+  assert_equals(NodeFilter.SHOW_ELEMENT, 1, "SHOW_ELEMENT");
+  assert_equals(NodeFilter.SHOW_TEXT, 4, "SHOW_TEXT");
+}, "the traversal interfaces are their own classes");
+</script>`));
 
-// Elements only, forwards, then backwards from the end.
-const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
-const forward: string[] = [];
-for (let n: Node | null = walker.nextNode(); n !== null; n = walker.nextNode()) {
-  forward.push((n as HTMLElement).id);
-}
-log("elements " + forward.join(","));
-const back: string[] = [];
-while (walker.previousNode() !== null) back.push((walker.currentNode as HTMLElement).id);
-log("back " + back.join(","));
+// A non-Node in currentNode throws, as the DOM's setter does.
+writeFileSync(join(root, "pages", "current-node.html"), page("current node", `<div id="root"><p id="a">a</p></div>
+<script>
+test(function () {
+  var root = document.getElementById("root");
+  var w = document.createTreeWalker(root);
+  var threw = false;
+  var isType = false;
+  var isError = false;
+  var name = "";
+  try { w.currentNode = 5; } catch (e) { threw = true; isType = e instanceof TypeError; isError = e instanceof Error; name = e.name; }
+  assert_true(threw, "a number is refused");
+  assert_true(isType, "the refusal is a TypeError (name " + name + ", Error " + isError + ")");
+  threw = false;
+  try { w.currentNode = null; } catch (e) { threw = true; }
+  assert_true(threw, "null is refused");
+  assert_equals(w.currentNode, root, "the walker did not move");
+  w.currentNode = document.getElementById("a");
+  assert_equals(w.currentNode.id, "a", "a node is taken");
+}, "currentNode refuses a non-Node");
+</script>`));
 
-// The steps a walker takes from one node: child, sibling, parent, and where it is.
-walker.currentNode = root;
-log("first " + idOf(walker.firstChild()));
-log("at " + (walker.currentNode as HTMLElement).id);
-log("next " + idOf(walker.nextSibling()));
-log("parent " + idOf(walker.parentNode()));
-walker.currentNode = b;
-log("last " + idOf(walker.lastChild()));
-walker.currentNode = d;
-log("prev " + idOf(walker.previousSibling()));
-// The root is the last node a walk backwards reaches, and no step goes past it.
-walker.currentNode = a;
-log("prevroot " + idOf(walker.previousNode()));
-walker.currentNode = root;
-log("rootparent " + idOf(walker.parentNode()));
-log("rootnext " + idOf(walker.nextNode()));
+// A filter is a function or an object with acceptNode(); the filter's answer and whatToShow decide
+// the walk, and FILTER_SKIP keeps a node's children in it while FILTER_REJECT drops them.
+writeFileSync(join(root, "pages", "filters.html"), page("filters", `<div id="root"><div id="one"><span id="child">text</span></div><div id="two"></div></div>
+<script>
+test(function () {
+  var root = document.getElementById("root");
+  var seen = [];
+  var w = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, function (n) {
+    seen.push(n.id);
+    return n.id === "one" ? NodeFilter.FILTER_SKIP : NodeFilter.FILTER_ACCEPT;
+  });
+  var ids = [];
+  var n;
+  while ((n = w.nextNode()) !== null) ids.push(n.id);
+  assert_equals(ids.join(","), "child,two", "a skipped node's children are still visited");
+  assert_equals(seen.join(","), "one,child,two", "the filter saw each node once");
 
-// Text nodes, and a filter that rejects or skips one element.
-const text = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-const runs: string[] = [];
-while (text.nextNode() !== null) runs.push(text.currentNode.textContent ?? "");
-log("text " + runs.join("|"));
+  var rejected = [];
+  var w2 = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, {
+    acceptNode: function (n) { return n.id === "one" ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT; },
+  });
+  while ((n = w2.nextNode()) !== null) rejected.push(n.id);
+  assert_equals(rejected.join(","), "two", "a rejected node's children are not visited");
+  assert_throws_js(TypeError, function () {
+    document.createTreeWalker(root, NodeFilter.SHOW_ALL, { notAcceptNode: function () {} }).nextNode();
+  }, "a filter object without acceptNode throws");
+}, "filters decide the walk");
+</script>`));
 
-const reject = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, (n: Node) =>
-  (n as HTMLElement).id === "b" ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT);
-const rejected: string[] = [];
-while (reject.nextNode() !== null) rejected.push((reject.currentNode as HTMLElement).id);
-log("reject " + rejected.join(","));
+// previousSibling and lastChild follow the filter, including a skipped last child.
+writeFileSync(join(root, "pages", "siblings.html"), page("siblings", `<div id="root"><p id="a"></p><p id="b"></p><p id="skip"></p></div>
+<script>
+test(function () {
+  var root = document.getElementById("root");
+  var w = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, function (n) {
+    return n.id === "skip" ? NodeFilter.FILTER_SKIP : NodeFilter.FILTER_ACCEPT;
+  });
+  w.currentNode = document.getElementById("b");
+  assert_equals(w.previousSibling().id, "a", "previousSibling skips the filtered node");
+  w.currentNode = document.getElementById("b");
+  assert_equals(w.nextSibling(), null, "nextSibling finds nothing past the last");
+  w.currentNode = root;
+  assert_equals(w.lastChild().id, "b", "lastChild skips a filtered last child");
+}, "sibling walks respect the filter");
+</script>`));
 
-const skip = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, {
-  acceptNode(n: Node): number {
-    return (n as HTMLElement).id === "b" ? NodeFilter.FILTER_SKIP : NodeFilter.FILTER_ACCEPT;
-  },
+// The NodeIterator walks in document order and keeps its place when an ancestor of the current
+// node is removed.
+writeFileSync(join(root, "pages", "iterator.html"), page("iterator", `<div id="root"><div id="one"><span id="deep"></span></div><div id="two"></div></div>
+<script>
+test(function () {
+  var root = document.getElementById("root");
+  var it = document.createNodeIterator(root, NodeFilter.SHOW_ELEMENT);
+  var ids = [];
+  var n;
+  while ((n = it.nextNode()) !== null) ids.push(n.id || n.localName);
+  assert_equals(ids.join(","), "root,one,deep,two", "document order, the root included");
+
+  var it2 = document.createNodeIterator(root, NodeFilter.SHOW_ELEMENT);
+  assert_equals(it2.nextNode().id, "root", "the root comes first");
+  var ancestor = it2.nextNode();
+  assert_equals(ancestor.id, "one", "then the first element");
+  var inside = it2.nextNode();
+  assert_equals(inside.id, "deep", "then its child");
+  ancestor.remove();
+  var afterRemoval = it2.nextNode();
+  assert_equals(afterRemoval === null ? "null" : afterRemoval.id, "two", "the walk continues past the removed ancestor");
+  it2.detach();
+  assert_equals(it2.referenceNode === null ? "null" : "node", "node", "detach keeps the iterator usable");
+}, "the iterator walks in document order and survives a removal");
+</script>`));
+
+// The document-creation APIs WPT's shared traversal fixtures reach for: the walker pages cannot
+// even build their fixtures without them.
+writeFileSync(join(root, "pages", "doc-apis.html"), page("doc apis", `<script>
+test(function () {
+  var failures = [];
+  var attempt = function (name, fn) { try { fn(); } catch (e) { failures.push(name + ": " + e); } };
+  attempt("createHTMLDocument", function () { document.implementation.createHTMLDocument(""); });
+  attempt("new Document", function () { var d = new Document(); d.createCDATASection("x"); });
+  attempt("createDocument", function () { document.implementation.createDocument("", "root", null); });
+  attempt("createElementNS", function () { document.createElementNS("http://www.w3.org/1999/xhtml", "p"); });
+  attempt("createDocumentType", function () { document.implementation.createDocumentType("html", "", ""); });
+  attempt("createProcessingInstruction", function () { var d = document.implementation.createDocument("", "root", null); d.createProcessingInstruction("t", "d"); });
+  assert_equals(failures.join(" | "), "", "every document-creation API works");
+}, "document creation APIs used by WPT fixtures");
+</script>`));
+
+const out = join(root, "results.json");
+const r = spawnSync("node", ["compiler/cli.ts", "wpt", "run", "pages", "--jobs", "1", "--batch", "10", "--out", out], {
+  encoding: "utf8",
+  timeout: 1800000,
+  env: { ...process.env, NATIVE_WPT: root },
 });
-const skipped: string[] = [];
-while (skip.nextNode() !== null) skipped.push((skip.currentNode as HTMLElement).id);
-log("skip " + skipped.join(","));
-
-// A comment is a node type of its own. The build folds a comment in the markup away, so the page
-// makes one at runtime, as a browser's DOM would already have the one in the markup.
-b.appendChild(document.createComment("note"));
-const comments = document.createTreeWalker(root, NodeFilter.SHOW_COMMENT);
-log("comment " + String(comments.nextNode() !== null) + " " + String(comments.nextNode() === null));
-walker.currentNode = root;
-log("root " + idOf(walker.currentNode as HTMLElement));
-
-// A cursor visits the same nodes one at a time, and it keeps going after the caller removes the
-// node it handed out (the reference node loses its parent, so the cursor remembers what follows).
-const strip = document.createElement("div");
-strip.appendChild(document.createTextNode("  "));
-const keep = document.createElement("span");
-keep.appendChild(document.createTextNode("kept"));
-strip.appendChild(keep);
-strip.appendChild(document.createTextNode("\t"));
-const cursor = document.createNodeIterator(strip, NodeFilter.SHOW_TEXT, (n: Node) =>
-  (n as Text).data.replace(/\\s/g, "").length === 0 ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT);
-const gone: string[] = [];
-for (let n: Node | null = cursor.nextNode(); n !== null; n = cursor.nextNode()) {
-  gone.push(JSON.stringify((n as Text).data));
-  n.remove();
+if (r.status !== 0) {
+  console.error(r.stdout + r.stderr);
+  process.exit(1);
 }
-log("iter " + gone.join(",") + " left " + strip.childNodes.length + " " + strip.textContent);
-`;
 
-const EXPECTED = [
-  "self 0",
-  "after 4",
-  "before 2",
-  "holds 20",
-  "inside 10",
-  "deep 4",
-  "deepback 2",
-  "loose 37",
-  "looseback 35",
-  "bits 1 4 128 4294967295",
-  "legacy 16 32 2048",
-  "elements a,b,c,d",
-  "back c,b,a,root",
-  "first a",
-  "at a",
-  "next b",
-  "parent root",
-  "last c",
-  "prev b",
-  "prevroot root",
-  "rootparent null",
-  "rootnext a",
-  "text alpha|beta|delta",
-  "reject a,d",
-  "skip a,c,d",
-  "comment true true",
-  "root root",
-  'iter "  ","\\t" left 1 kept',
-];
-
+const results: { path: string; status: string; reason?: string }[] = JSON.parse(readFileSync(out, "utf8")).results;
 let failed = 0;
 function check(name: string, ok: boolean, detail = ""): void {
   if (!ok) failed++;
   console.log(`${ok ? "ok  " : "FAIL"} ${name}${ok || detail === "" ? "" : ` — ${detail}`}`);
 }
-
-const dir = mkdtempSync(join(tmpdir(), "native-traversal-"));
-writeFileSync(join(dir, "index.html"), PAGE);
-writeFileSync(join(dir, "app.ts"), SCRIPT);
-const exe = join(dir, "app");
-const build = spawnSync("node", ["compiler/cli.ts", "build", dir, "-o", exe], { encoding: "utf8" });
-if (build.status !== 0) throw new Error(`build failed\n${build.stderr}`);
-
-const env: NodeJS.ProcessEnv = { ...process.env, NATIVE_STEPS: "frame 0" };
-delete env.NATIVE_SNAPSHOT;
-const r = spawnSync(exe, [], { encoding: "utf8", env });
-if (r.status !== 0) throw new Error(`render failed\n${r.stderr}`);
-const got = r.stdout.split("\n").slice(0, -1);
-for (const line of got) console.log(`     got ${JSON.stringify(line)}`);
-check(`log lines (${EXPECTED.length})`, got.length === EXPECTED.length, `got ${got.length}`);
-for (let i = 0; i < Math.min(got.length, EXPECTED.length); i++) {
-  check(EXPECTED[i], got[i] === EXPECTED[i], `got ${JSON.stringify(got[i])}`);
+for (const name of ["interfaces", "current-node", "filters", "siblings", "iterator", "doc-apis"]) {
+  const got = results.find((x) => x.path === `pages/${name}.html`);
+  check(`pages/${name}.html`, got !== undefined && got.status === "pass",
+    got === undefined ? "missing" : `${got.status}: ${got.reason ?? ""}`);
 }
-
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

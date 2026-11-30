@@ -3285,6 +3285,8 @@ export class Node extends EventTarget {
       child.scrollMarkerGroup = null;
       child.scrollMarkers = [];
     }
+    // An iterator whose reference sits at the node, or inside it, moves before the node does.
+    if (liveIterators.length > 0) iteratorsSawRemoval(child);
     noteChildList(this, [], [child], prev, next);
     // Focus doesn't survive the element leaving the page: a browser unfocuses it, and the page's
     // active element falls back to the body. A move keeps it (see moveBefore).
@@ -3387,6 +3389,7 @@ export class Node extends EventTarget {
     }
     this.kids = pseudo;
     this.ownText = "";
+    if (liveIterators.length > 0) for (const c of removed) iteratorsSawRemoval(c);
     if (wasConnected && openPopoverCount > 0) for (const c of removed) hidePopoversIn(c);
     if (wasConnected && topLayer.length > 0) for (const c of removed) dropTopLayerIn(c);
     if (wasConnected && CUSTOM_DEFS > 0) for (const c of removed) disconnectedSubtree(c);
@@ -12023,10 +12026,11 @@ export class TreeWalker {
 
   constructor(root: Node, whatToShow: number = NodeFilter.SHOW_ALL,
     filter: NodeFilterLike | NodeFilterObject | null = null) {
-    this.root = root;
-    this.whatToShow = whatToShow;
-    this.filter = filter;
-    this.current = requireNode(root, "TreeWalker");
+    this.root = requireNode(root, "TreeWalker");
+    // A null whatToShow is WebIDL's 0, not the default: it asks for no node type at all.
+    this.whatToShow = whatToShow === null ? 0 : whatToShow;
+    this.filter = filter === undefined ? null : filter;
+    this.current = this.root;
   }
 
   /** FILTER_ACCEPT, FILTER_SKIP or FILTER_REJECT for a node: its type, then the filter. */
@@ -12051,158 +12055,151 @@ export class TreeWalker {
     }
   }
 
-  /** The next node in document order after `currentNode`, skipping what the walker leaves out. */
-  nextNode(): Node | null {
-    let node: Node | null = this.currentNode;
-    this.settle(node);
-    let descend = true;
+  /** To traverse children: the walk the DOM gives firstChild() and lastChild(). */
+  private traverseChildren(first: boolean): Node | null {
+    let node: Node | null = first ? this.current.firstChild : this.current.lastChild;
     while (node !== null) {
-      if (descend && node.firstChild !== null) {
-        node = node.firstChild;
-      } else {
-        // Up to the nearest ancestor with a following sibling inside the root.
-        let up: Node | null = node;
-        while (up !== null && up !== this.root && up.nextSibling === null) up = up.parentNode;
-        if (up === null || up === this.root) return null;
-        node = up.nextSibling;
-      }
-      if (node === null) return null;
       const result = this.accept(node);
       if (result === NodeFilter.FILTER_ACCEPT) {
-        this.currentNode = node;
+        this.current = node;
         return node;
       }
-      // A rejected node's children are left out too; a skipped one's are visited.
-      descend = result !== NodeFilter.FILTER_REJECT;
+      if (result === NodeFilter.FILTER_SKIP) {
+        const child = first ? node.firstChild : node.lastChild;
+        if (child !== null) {
+          node = child;
+          continue;
+        }
+      }
+      // Climb until a sibling within the root turns up; the root itself ends the walk.
+      while (node !== null) {
+        const sibling = first ? node.nextSibling : node.previousSibling;
+        if (sibling !== null) {
+          node = sibling;
+          break;
+        }
+        const parent: Node | null = node.parentNode;
+        if (parent === null || parent === this.root || parent === this.current) return null;
+        node = parent;
+      }
     }
     return null;
   }
 
+  /** To traverse siblings: the walk the DOM gives nextSibling() and previousSibling(). */
+  private traverseSiblings(next: boolean): Node | null {
+    let node: Node = this.current;
+    if (node === this.root) return null;
+    while (true) {
+      let sibling: Node | null = next ? node.nextSibling : node.previousSibling;
+      while (sibling !== null) {
+        node = sibling;
+        const result = this.accept(node);
+        if (result === NodeFilter.FILTER_ACCEPT) {
+          this.current = node;
+          return node;
+        }
+        const child = next ? node.firstChild : node.lastChild;
+        sibling = result === NodeFilter.FILTER_SKIP && child !== null ? child : next ? node.nextSibling : node.previousSibling;
+      }
+      const parent = node.parentNode;
+      if (parent === null || parent === this.root) return null;
+      node = parent;
+      if (this.accept(node) === NodeFilter.FILTER_ACCEPT) return null;
+    }
+  }
+
+  /** The next node in document order after `currentNode`, skipping what the walker leaves out. */
+  nextNode(): Node | null {
+    let node: Node | null = this.current;
+    let result = NodeFilter.FILTER_ACCEPT;
+    while (true) {
+      while (result !== NodeFilter.FILTER_REJECT && node !== null && node.firstChild !== null) {
+        node = node.firstChild;
+        result = this.accept(node);
+        if (result === NodeFilter.FILTER_ACCEPT) {
+          this.current = node;
+          return node;
+        }
+      }
+      let sibling: Node | null = null;
+      let temporary: Node | null = node;
+      while (temporary !== null) {
+        if (temporary === this.root) return null;
+        sibling = temporary.nextSibling;
+        if (sibling !== null) break;
+        temporary = temporary.parentNode;
+      }
+      if (sibling === null) return null;
+      node = sibling;
+      result = this.accept(node);
+      if (result === NodeFilter.FILTER_ACCEPT) {
+        this.current = node;
+        return node;
+      }
+    }
+  }
+
   /** The previous node in document order before `currentNode`, as nextNode() walks backwards. */
   previousNode(): Node | null {
-    let node: Node | null = this.currentNode;
+    let node: Node | null = this.current;
     while (node !== null && node !== this.root) {
       let sibling: Node | null = node.previousSibling;
       while (sibling !== null) {
         node = sibling;
         let result = this.accept(node);
-        // Descend to the deepest descendant the filter is willing to look at.
         while (result !== NodeFilter.FILTER_REJECT && node.lastChild !== null) {
           node = node.lastChild;
           result = this.accept(node);
         }
         if (result === NodeFilter.FILTER_ACCEPT) {
-          this.currentNode = node;
+          this.current = node;
           return node;
         }
         sibling = node.previousSibling;
       }
-      node = node.parentNode;
-      if (node === null) return null;
-      // The root is the last node a walk backwards reaches, when the walker takes it.
+      const parent: Node | null = node.parentNode;
+      if (parent === null || node === this.root) return null;
+      node = parent;
       if (this.accept(node) === NodeFilter.FILTER_ACCEPT) {
-        this.currentNode = node;
+        this.current = node;
         return node;
       }
-      if (node === this.root) return null;
     }
     return null;
   }
 
   /** The parent of `currentNode`, when it is inside the root and the walker accepts it. */
   parentNode(): Node | null {
-    if (this.currentNode === this.root) return null;
-    let node: Node | null = this.currentNode.parentNode;
-    while (node !== null) {
-      if (this.accept(node) === NodeFilter.FILTER_ACCEPT) {
-        this.currentNode = node;
+    let node: Node | null = this.current;
+    while (node !== null && node !== this.root) {
+      node = node.parentNode;
+      if (node !== null && this.accept(node) === NodeFilter.FILTER_ACCEPT) {
+        this.current = node;
         return node;
       }
-      if (node === this.root) return null;
-      node = node.parentNode;
     }
     return null;
   }
 
   /** The first accepted node in `currentNode`'s subtree, walking through skipped nodes' children. */
   firstChild(): Node | null {
-    return this.stepChild(true);
+    return this.traverseChildren(true);
   }
 
   /** The last accepted node in `currentNode`'s subtree. */
   lastChild(): Node | null {
-    return this.stepChild(false);
+    return this.traverseChildren(false);
   }
 
   /** The next sibling of `currentNode`, the next node after it at the same level. */
   nextSibling(): Node | null {
-    const current = this.currentNode;
-    if (current === this.root) return null;
-    const parent = current.parentNode;
-    if (parent === null) return null;
-    while (true) {
-      const next = this.nextNode();
-      if (next === null) {
-        this.currentNode = current;
-        return null;
-      }
-      if (next.parentNode === parent) return next;
-      if (!parent.contains(next)) {
-        this.currentNode = current;
-        return null;
-      }
-    }
+    return this.traverseSiblings(true);
   }
 
   /** The previous sibling of `currentNode`, the last node before it at the same level. */
   previousSibling(): Node | null {
-    const current = this.currentNode;
-    if (current === this.root) return null;
-    const parent = current.parentNode;
-    if (parent === null) return null;
-    while (true) {
-      const prev = this.previousNode();
-      if (prev === null) {
-        this.currentNode = current;
-        return null;
-      }
-      if (prev === parent) {
-        this.currentNode = current;
-        return null;
-      }
-      if (prev.parentNode === parent) return prev;
-      if (!parent.contains(prev)) {
-        this.currentNode = current;
-        return null;
-      }
-    }
-  }
-
-  /** The first or last accepted node in the current node's subtree, through skipped children. */
-  private stepChild(first: boolean): Node | null {
-    const parent = this.currentNode;
-    this.settle(parent);
-    let node: Node | null = first ? parent.firstChild : parent.lastChild;
-    while (node !== null) {
-      const result = this.accept(node);
-      if (result === NodeFilter.FILTER_ACCEPT) {
-        this.currentNode = node;
-        return node;
-      }
-      const child: Node | null = first ? node.firstChild : node.lastChild;
-      if (result === NodeFilter.FILTER_SKIP && child !== null) {
-        node = child;
-        continue;
-      }
-      // This node is done; take the next one at this level, backing out of skipped parents.
-      let next: Node | null = first ? node.nextSibling : node.previousSibling;
-      while (next === null && node !== null && node !== parent) {
-        node = node.parentNode;
-        next = node === null || node === parent ? null : first ? node.nextSibling : node.previousSibling;
-      }
-      node = next;
-    }
-    return null;
+    return this.traverseSiblings(false);
   }
 }
 
@@ -12211,33 +12208,58 @@ export class TreeWalker {
  * cursor sits before or after a reference node, so nextNode() and previousNode() walk the same
  * tree a walker does, one node at a time.
  */
+/** A place in an iterator's walk: a node and whether the cursor sits before it. */
+interface IteratorPoint {
+  node: Node;
+  before: boolean;
+}
+
+/** The NodeIterators made in this page, so the pre-remove steps can adjust them. */
+let liveIterators: NodeIterator[] = [];
+
+/** Whether `a` is `b` or one of its ancestors. */
+function isInclusiveAncestor(a: Node, b: Node): boolean {
+  let n: Node | null = b;
+  while (n !== null) {
+    if (n === a) return true;
+    n = n.parentNode;
+  }
+  return false;
+}
+
+/** The pre-remove steps for every live iterator: a node about to leave the tree adjusts a
+ *  reference that sits at it or inside it, before the node loses its place. */
+export function iteratorsSawRemoval(removed: Node): void {
+  for (const it of liveIterators) it.adjustForRemoval(removed);
+}
+
 export class NodeIterator {
   get [Symbol.toStringTag](): string { return "NodeIterator"; }
   readonly root: Node;
   readonly whatToShow: number;
   readonly filter: NodeFilterLike | NodeFilterObject | null;
-  private ref: Node;
-  private before: boolean;
+  private refNode: Node;
+  private refBefore: boolean;
+  /** The candidate reference while a traversal runs; a filter that removes nodes adjusts it. */
+  private cand: IteratorPoint | null = null;
   /** The node the cursor sits at; read-only, as the DOM's interface has it. */
   get referenceNode(): Node {
-    return this.ref;
+    return this.refNode;
   }
   /** Whether the cursor sits before its reference node; read-only. */
   get pointerBeforeReferenceNode(): boolean {
-    return this.before;
+    return this.refBefore;
   }
-  /** The node following the reference as it was last seen. A caller that removes the node it was
-   *  given leaves that node without a parent, so the cursor needs to remember where it went. */
-  private after: Node | null;
 
   constructor(root: Node, whatToShow: number = NodeFilter.SHOW_ALL,
     filter: NodeFilterLike | NodeFilterObject | null = null) {
-    this.root = root;
-    this.whatToShow = whatToShow;
-    this.filter = filter;
-    this.ref = requireNode(root, "NodeIterator");
-    this.before = true;
-    this.after = null;
+    this.root = requireNode(root, "NodeIterator");
+    // A null whatToShow is WebIDL's 0: it asks for no node type at all.
+    this.whatToShow = whatToShow === null ? 0 : whatToShow;
+    this.filter = filter === undefined ? null : filter;
+    this.refNode = this.root;
+    this.refBefore = true;
+    liveIterators.push(this);
   }
 
   /** FILTER_ACCEPT, FILTER_SKIP or FILTER_REJECT for a node: its type, then the filter. */
@@ -12276,53 +12298,83 @@ export class NodeIterator {
     return up === null || up === this.root ? null : up;
   }
 
-  /** Whether `node` is still inside the root's subtree; a node the caller removed is not. */
-  private withinRoot(node: Node): boolean {
-    let n: Node | null = node;
-    while (n !== null) {
-      if (n === this.root) return true;
-      n = n.parentNode;
+  /** To traverse: the walk the DOM gives nextNode() and previousNode(). */
+  private traverse(next: boolean): Node | null {
+    this.cand = { node: this.refNode, before: this.refBefore };
+    try {
+      while (true) {
+        const cand: IteratorPoint | null = this.cand;
+        if (cand === null) break;
+        if (next) {
+          if (!cand.before) {
+            const following = this.following(cand.node);
+            if (following === null) break;
+            this.cand = { node: following, before: false };
+          } else {
+            this.cand = { node: cand.node, before: false };
+          }
+        } else {
+          if (cand.before) {
+            const preceding = this.preceding(cand.node);
+            if (preceding === null) break;
+            this.cand = { node: preceding, before: true };
+          } else {
+            this.cand = { node: cand.node, before: true };
+          }
+        }
+        const now = this.cand;
+        if (now === null) break;
+        const result = this.accept(now.node);
+        if (result === NodeFilter.FILTER_ACCEPT) {
+          this.refNode = now.node;
+          this.refBefore = now.before;
+          return now.node;
+        }
+      }
+      return null;
+    } finally {
+      this.cand = null;
     }
-    return false;
   }
 
   /** The next accepted node in document order, or null at the end of the root's subtree. */
   nextNode(): Node | null {
-    if (this.before) {
-      this.before = false;
-      const ref = this.ref;
-      this.after = this.following(ref);
-      if (this.accept(ref) === NodeFilter.FILTER_ACCEPT) return ref;
-    }
-    let node = this.withinRoot(this.ref) ? this.following(this.ref) : this.after;
-    while (node !== null) {
-      const next = this.following(node);
-      if (this.accept(node) === NodeFilter.FILTER_ACCEPT) {
-        this.ref = node;
-        this.after = next;
-        return node;
-      }
-      // A cursor takes no subtree: a rejected node's children are visited like a skipped one's.
-      node = next;
-    }
-    return null;
+    return this.traverse(true);
   }
 
   /** The previous accepted node in document order, or null at the start of the root's subtree. */
   previousNode(): Node | null {
-    if (!this.before) {
-      this.before = true;
-      if (this.accept(this.ref) === NodeFilter.FILTER_ACCEPT) return this.ref;
+    return this.traverse(false);
+  }
+
+  /** Adjust a node pointer for a removal: to the node after the removed one when the pointer sits
+   *  before it, otherwise to the last node before it, which is where the walk goes on from. */
+  private adjustPoint(point: IteratorPoint, removed: Node): IteratorPoint {
+    if (!isInclusiveAncestor(removed, point.node)) return point;
+    if (isInclusiveAncestor(removed, this.root)) return point;
+    if (point.before) {
+      let next: Node | null = this.following(removed);
+      while (next !== null && isInclusiveAncestor(removed, next)) next = this.following(next);
+      if (next !== null) return { node: next, before: true };
     }
-    let node = this.preceding(this.ref);
-    while (node !== null) {
-      if (this.accept(node) === NodeFilter.FILTER_ACCEPT) {
-        this.ref = node;
-        return node;
-      }
-      node = this.preceding(node);
+    const prev = removed.previousSibling;
+    if (prev === null) {
+      const parent = removed.parentNode;
+      return { node: parent === null ? this.root : parent, before: false };
     }
-    return null;
+    let last: Node = prev;
+    while (last.lastChild !== null) last = last.lastChild;
+    return { node: last, before: false };
+  }
+
+  /** The pre-remove steps: a node leaving the tree moves the reference (and the point a running
+   *  traversal sits at) when it is an inclusive ancestor of them. */
+  adjustForRemoval(removed: Node): void {
+    const ref = this.adjustPoint({ node: this.refNode, before: this.refBefore }, removed);
+    this.refNode = ref.node;
+    this.refBefore = ref.before;
+    const cand = this.cand;
+    if (cand !== null) this.cand = this.adjustPoint(cand, removed);
   }
 
   /** A cursor holds no state a caller can release, as the DOM says; the method stays for history. */
