@@ -40,7 +40,7 @@ import { elementFilter, elementBackdropFilter } from "./filters.ts";
 import type { FilterOp } from "./filters.ts";
 import { paintSelectPopup } from "./select-popup.ts";
 import { willChangeRows } from "../shared/css/willchange.ts";
-import { BAR_DRAWN, BAR_FADED, BAR_NONE, clearPending, clearRecorded, noteOpacity, noteOutsideScrollTransform, noteScroll, noteScrollBar, noteScrollBarState, noteTransform, scrollContentRecorded } from "./compositor.ts";
+import { BAR_DRAWN, BAR_FADED, BAR_NONE, clearPending, clearRecorded, noteOpacity, noteOutsideScrollTransform, noteScroll, noteScrollBar, noteScrollBarState, noteTransform, scrollContentPainted, scrollContentRecorded } from "./compositor.ts";
 import { frameTimes } from "./frame-times.ts";
 
 setPaintBoundsHook(paintBoundsOf);
@@ -2476,7 +2476,10 @@ function paintInlineContent(el: Node, x: number, y: number, opacity: number, scr
   // A textarea draws its placeholder while it holds no text, wrapped into the content width and
   // in the font ::placeholder gives it, as a browser does; a text input draws its own above. An
   // empty textarea may have no laid-out lines, so this runs before that block.
-  if (!vturn && el.sv[P.P_FONT_SIZE] > 0 && el instanceof HTMLTextAreaElement && el.value === "" && el.placeholder !== "") {
+  // A hidden box's own text paints nothing; a descendant that says `visible` still paints, and its
+  // own text is painted through its own box, which this check reads (CSS 2.1 11.2).
+  const ownTextShown = el.sv[P.P_VISIBILITY] === P.VIS_VISIBLE;
+  if (!vturn && ownTextShown && el.sv[P.P_FONT_SIZE] > 0 && el instanceof HTMLTextAreaElement && el.value === "" && el.placeholder !== "") {
     const ph = el.placeholderPseudo;
     const styled = ph !== null && ph.declaredProps !== null && ph.declaredProps[P.P_COLOR] !== 0;
     const phStyle: Node = styled ? ph! : el;
@@ -2494,7 +2497,7 @@ function paintInlineContent(el: Node, x: number, y: number, opacity: number, scr
     }
   }
   // A zero font size draws no glyph; see the fragment loop above for why.
-  if (el.lines.length > 0 && el.sv[P.P_FONT_SIZE] > 0) {
+  if (ownTextShown && el.lines.length > 0 && el.sv[P.P_FONT_SIZE] > 0) {
     const lh = lineHeightPx(el);
     // The box's own text scrolls with its content, like its fragments and children do. In a
     // vertical box the text's own space is the content box's, with the inline axis down the page.
@@ -3281,8 +3284,12 @@ function pushOutsideScrollTransforms(el: Node): Node[] {
   const pushed: Node[] = [];
   for (let p: Node | null = el.parentElement; p !== null; p = p.parentElement) {
     if (p instanceof Element && wrappedScrollers.indexOf(p) < 0 && scrolledContent.indexOf(p) < 0 &&
-      scrollContentRecorded(p)) {
-      noteOutsideScrollTransform(p, hostTransformPushIndexed(el.serial, P.PK_TRANSFORM, 1, 0, 0, 1, 0, 0));
+      scrollContentPainted(p)) {
+      // A damaged list carries the wrapper too: the host snaps what is inside a transform in device
+      // space, and without it the box's edges under a fractional scroll offset would land half a
+      // pixel from where the full frame drew them. Only a full paint hands it to the compositor.
+      const index = hostTransformPushIndexed(el.serial, P.PK_TRANSFORM, 1, 0, 0, 1, 0, 0);
+      if (scrollContentRecorded(p)) noteOutsideScrollTransform(p, index);
       wrappedScrollers.push(p);
       pushed.push(p);
     }

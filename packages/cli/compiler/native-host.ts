@@ -118,7 +118,7 @@ export const LINUX_HOST_LIBRARIES = ["cairo", "freetype", "fontconfig", "harfbuz
 /** The libraries the Windows host links: Direct2D, DirectWrite, Direct3D 11 and the platform's own. */
 export const WINDOWS_HOST_LIBRARIES = [
   "d2d1", "dwrite", "d3d11", "dxgi", "windowscodecs", "uuid", "user32", "gdi32", "ole32",
-  "oleaut32", "shcore", "advapi32", "shell32", "uiautomationcore", "imm32",
+  "oleaut32", "shcore", "advapi32", "shell32", "uiautomationcore", "imm32", "winmm",
 ];
 
 /** Packages the Linux host's headers come from, through pkg-config. */

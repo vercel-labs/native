@@ -10884,7 +10884,14 @@ void host_bundle_dir(text_cb cb) {
   }
 }
 
-int32_t host_poll(double timeout) {
+/** The next event already queued. This host hands its events out of host_poll itself, so nothing
+ *  is queued between calls; it has no modal loop that runs the tick either. */
+int32_t host_next_event(void) { return EV_NONE; }
+
+int32_t host_poll(double timeout, void (*tick)(void)) {
+  // This host's poll returns to the runtime for each event of a drag, so it has no modal loop to
+  // pump frames from; the tick is the Windows host's contract.
+  (void)tick;
   @autoreleasepool {
     if (g_quit) return EV_QUIT;
     // An image decoded on the pool: the page repaints the pictures that were waiting for it.

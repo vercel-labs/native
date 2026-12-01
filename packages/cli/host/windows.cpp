@@ -312,10 +312,32 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
 static void paint_frame(void);
 extern "C" {
 static void present_now(void);
+double host_refresh_interval(void);
 }
 
 /** The window timer the compositor settles a page that stopped moving on (see composite_into). */
 #define COMP_SETTLE_TIMER 0x4e43
+
+/** The window timer that runs the runtime's frames while the system's modal size/move loop has the
+ *  thread (see WM_ENTERSIZEMOVE). */
+#define LIVE_RESIZE_TIMER 0x4e44
+
+/** The system timer's 1 ms resolution, held only for a drag's length: the default 15.6 ms tick
+ *  would pace the drag's timer near 30 Hz. winmm's, so no header's macros are needed. */
+extern "C" __declspec(dllimport) UINT WINAPI timeBeginPeriod(UINT period);
+extern "C" __declspec(dllimport) UINT WINAPI timeEndPeriod(UINT period);
+
+/** The runtime's frame, passed to each host_poll call and valid only for the length of that call.
+ *  A Windows live size or move runs in DefWindowProc's modal loop, which never returns to the
+ *  runtime's loop; this is the frame the host runs from that loop instead. NULL when the runtime
+ *  passed none or no host_poll call is in progress. */
+static void (*g_frame_tick)(void) = NULL;
+/** 1 while a frame tick is inside the runtime, so a message it dispatches cannot nest another. */
+static int g_in_frame_tick = 0;
+/** 1 from WM_ENTERSIZEMOVE until WM_EXITSIZEMOVE. */
+static int g_live_resize = 0;
+/** The host clock reading (ms) the next frame of the drag is due at; 0 when none is. */
+static double g_next_tick_ms = 0;
 
 /** Composites a recorded frame on the window's D3D11 backend; defined with the compositor below. */
 static int window_composite(void);
@@ -800,6 +822,26 @@ static int32_t key_code(WPARAM vk) {
   }
 }
 
+/**
+ * Runs the runtime's frame while the modal size/move loop holds the thread, if one is due. The
+ * drag's WM_SIZE messages arrive far faster than the display refreshes, so the timer alone is not
+ * the frame clock: a size change that lands before the next frame is due folds into that frame
+ * instead of painting one of its own, and a slow drag is carried by the timer between them.
+ */
+static void live_resize_tick(void) {
+  if (g_frame_tick == NULL || g_in_frame_tick) return;
+  double period = host_refresh_interval();
+  if (!(period >= 1.0)) period = 1000.0 / 60.0;
+  double now = now_ms();
+  // A timer fire can land a fraction of a millisecond before the deadline it was armed for; that
+  // is the same frame, not a reason to wait for the following one.
+  if (g_next_tick_ms != 0 && now + 0.5 < g_next_tick_ms) return;
+  g_next_tick_ms = now + period;
+  g_in_frame_tick = 1;
+  g_frame_tick();
+  g_in_frame_tick = 0;
+}
+
 static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
   if (msg == ime_test_message() && getenv("NATIVE_IME_TEST") != NULL) {
     // A test drives the composition itself, one step per message, so the run has no timing in it.
@@ -844,6 +886,13 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
       DestroyWindow(hwnd);
       return 0;
     case WM_DESTROY:
+      if (g_live_resize) {
+        // The window went away inside the drag it was resizing: give back the resolution the
+        // drag took.
+        g_live_resize = 0;
+        KillTimer(hwnd, LIVE_RESIZE_TIMER);
+        timeEndPeriod(1);
+      }
       g_hwnd = NULL;
       if (g_ax_root) {
         g_ax_root->Release();
@@ -861,7 +910,9 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
       PAINTSTRUCT ps;
       BeginPaint(hwnd, &ps);
       EndPaint(hwnd, &ps);
-      present_now();
+      // Mid-drag the timer's frame is the one to show: re-presenting the retained list here
+      // would put the frame before it on the screen at every mouse step instead.
+      if (!g_live_resize || g_frame_tick == NULL) present_now();
       return 0;
     }
     case WM_ERASEBKGND:
@@ -873,12 +924,53 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
         present_now();
         return 0;
       }
+      if (wparam == LIVE_RESIZE_TIMER) {
+        // The drag's frame clock: a move whose size never changes has no WM_SIZE to carry it.
+        if (g_live_resize) live_resize_tick();
+        return 0;
+      }
       break;
+    case WM_ENTERSIZEMOVE:
+      // The system runs the whole drag in a modal loop inside DefWindowProc: this dispatch does
+      // not return until the mouse is up, so the runtime's own loop cannot tick and the window
+      // would show the frame it started with, stretched, for the length of the drag. A timer
+      // here, and the WM_SIZE messages the loop delivers, hand the runtime its frames through
+      // the tick host_poll passed.
+      g_live_resize = 1;
+      g_next_tick_ms = 0;
+      timeBeginPeriod(1);
+      {
+        double interval = host_refresh_interval();
+        if (!(interval >= 1.0)) interval = 1000.0 / 60.0;
+        // A timer shorter than the frame period fires before the next frame is due, and the due
+        // check then skips it: on a 75 Hz display a rounded 13 ms timer against a 13.33 ms period
+        // would run every other fire, halving the drag's frames. Round up instead, so every fire
+        // lands after the deadline it was armed for.
+        UINT period = (UINT)interval;
+        if ((double)period < interval) period++;
+        if (period < 1) period = 1;
+        SetTimer(hwnd, LIVE_RESIZE_TIMER, period, NULL);
+      }
+      return 0;
+    case WM_EXITSIZEMOVE:
+      if (g_live_resize) {
+        g_live_resize = 0;
+        KillTimer(hwnd, LIVE_RESIZE_TIMER);
+        timeEndPeriod(1);
+        // The drag's last size is the one the window keeps: paint it before this loop returns,
+        // so the settled frame is on the glass rather than the one from the last timer.
+        g_next_tick_ms = 0;
+        live_resize_tick();
+      }
+      return 0;
     case WM_SIZE: {
       if (wparam != SIZE_MINIMIZED) {
         update_view_size();
         resize_window_target();
         queue_kind(EV_RESIZE);
+        // Between timer ticks a size change is what the next frame is for: run it now if the
+        // frame grid says one is due, so the page is laid out at the size the window became.
+        if (g_live_resize) live_resize_tick();
       }
       return 0;
     }
@@ -5718,25 +5810,43 @@ static void wait_for_message(double ms) {
   MsgWaitForMultipleObjectsEx(0, NULL, (DWORD)ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
 }
 
-/** Drains the window's messages into the event queue, waiting up to `timeout` seconds for one. */
-int32_t host_poll(double timeout) {
+/** The next event the window has already queued, without pumping its messages. The frame tick
+ *  runs inside DefWindowProc's modal size/move loop, and a nested PeekMessage there would take the
+ *  mouse movement and Escape the loop still needs before it dispatches them; the tick drains the
+ *  queue through this instead of through host_poll. */
+int32_t host_next_event(void) {
+  // A client's accessibility action goes to the runtime first, one per poll, in the order it came.
+  if (ax_take_action()) return EV_AXACTION;
+  return take_event();
+}
+
+/** Drains the window's messages into the event queue, waiting up to `timeout` seconds for one.
+ *  `tick` is the runtime's frame and lasts as long as this call: a modal drag inside a
+ *  DispatchMessage below runs frames through it (see live_resize_tick). */
+int32_t host_poll(double timeout, void (*tick)(void)) {
   // A client's accessibility action goes to the runtime first, one per poll, in the order it came.
   if (ax_take_action()) return EV_AXACTION;
   int32_t queued = take_event();
   if (queued != EV_NONE) return queued;
+  int32_t taken = EV_NONE;
   if (g_hwnd) {
     double ms = timeout > 0 ? timeout * 1000.0 : 0;
     if (ms > 50) ms = 50;
     wait_for_message(ms);
+    // A tick a frame dispatches keeps its own host_poll call's callback: restore the outer one
+    // when this call returns.
+    void (*prev_tick)(void) = g_frame_tick;
+    g_frame_tick = tick;
     MSG msg;
     while (PeekMessageW(&msg, g_hwnd, 0, 0, PM_REMOVE)) {
       TranslateMessage(&msg);
       DispatchMessageW(&msg);
-      int32_t ev = take_event();
-      if (ev != EV_NONE) return ev;
+      taken = take_event();
+      if (taken != EV_NONE) break;
     }
+    g_frame_tick = prev_tick;
   }
-  return take_event();
+  return taken != EV_NONE ? taken : take_event();
 }
 
 double host_view_width(void) { return g_view_w; }

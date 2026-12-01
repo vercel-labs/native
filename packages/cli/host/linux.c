@@ -1791,8 +1791,17 @@ double host_until_refresh(void) { return 0; }
 /** No display link here: the runtime's timer paces frames. */
 int32_t host_gl_window(void) { return 0; }
 
-int32_t host_poll(double timeout) {
+/** The next event already queued, without reading the bus: the frame tick that drains through
+ *  this runs inside a modal loop, where pumping would take input the loop still needs. */
+int32_t host_next_event(void) {
+  if (ax_take_action()) return EV_AXACTION;
+  return take_event();
+}
+
+int32_t host_poll(double timeout, void (*tick)(void)) {
   (void)timeout;
+  // A headless host has no window and so no modal loop to run frames from: it never ticks.
+  (void)tick;
   // Whatever assistive clients asked for arrives on the bus: an event, or an action on a node.
   if (g_ax_bus != NULL) dbus_connection_read_write_dispatch(g_ax_bus, 0);
   // A client's action goes to the runtime first, one per poll, in the order it came.

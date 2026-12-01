@@ -202,6 +202,16 @@ const EXAMPLES: { [name: string]: Example } = {
     steps: "frame 0 | frame 16 | key Meta+k | frame 16 | type cycle status | frame 16 | key Enter | frame 16 | key Alt+ArrowDown | frame 16 | print #status | print #order-first",
     want: ["HAL-1001 · In progress", "BEA-1002 HAL-1001 HAL-1003"],
   },
+  tessel: {
+    open: "frame 0 | frame 16",
+    // The agent's edit streams from the frame clock, and the check reads only what the stream
+    // itself writes as it goes (the status bar's step and position), never text React renders
+    // later. It starts on line 20 of send.ts; twenty seconds on, both hunks are written and the
+    // suite has run. R replays the stream, but an r typed into the steer field belongs to the
+    // field: the stream stays where it ended. Pressed outside the field, it starts over.
+    steps: "frame 0 | frame 16 | print #place | print #phase | frame 600 | frame 20000 | frame 20016 | print #place | print #phase | click #steer | type r | frame 20100 | frame 20900 | print #place | click #code | key r | frame 21000 | frame 21016 | print #place | print #phase",
+    want: ["Ln 20, Col 1", "Rewriting backoff", "Ln 25, Col 4", "Run suite", "Ln 25, Col 4", "Ln 20, Col 1", "Rewriting backoff"],
+  },
   "ui-dashboard": {
     open: "frame 0 | frame 16",
     // React renders on a microtask, so the steps that follow start with a frame.
