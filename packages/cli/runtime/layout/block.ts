@@ -100,13 +100,14 @@ function absStaticX(el: Node, box: Node, ctx: FloatCtx, left: number, innerW: nu
   const w = Math.max(0, Math.min(x1 - x0, absStaticWidth(box, innerW)));
   const t = el.sv[P.P_TEXT_ALIGN];
   const rtl = el.sv[P.P_DIRECTION] === P.DIR_RTL;
-  const end = rtl ? P.T_LEFT : P.T_RIGHT;
-  const start = rtl ? P.T_RIGHT : P.T_LEFT;
+  // start and end name the line's own sides: start is the left edge of a left-to-right line and
+  // the right edge of a right-to-left one, and end is the other way round. justify lays out from
+  // the start, as does the initial value.
+  const atEnd = t === P.T_END || t === (rtl ? P.T_LEFT : P.T_RIGHT);
   // Where the zero-width empty box sits in the line's range, by the container's alignment.
   let point: number;
   if (t === P.T_CENTER) point = x0 + (x1 - x0) / 2;
-  else if (t === end) point = rtl ? x0 : x1;
-  else if (t === start || t === P.T_JUSTIFY) point = rtl ? x1 : x0;
+  else if (atEnd) point = rtl ? x0 : x1;
   else point = rtl ? x1 : x0;
   // A left-to-right line starts at the left edge, so the box begins there; a right-to-left one
   // starts at the right edge, so its left edge is the point less the box's own width.
@@ -118,7 +119,11 @@ function absStaticX(el: Node, box: Node, ctx: FloatCtx, left: number, innerW: nu
 function absStaticWidth(box: Node, innerW: number): number {
   const w = len(box, P.P_WIDTH, innerW);
   if (Number.isNaN(w)) return 0;
-  return w + marginH(box, innerW) + padH(box, innerW) + borderLeft(box) + borderRight(box);
+  // A border-box width already holds the padding and borders, so only the margins are added to
+  // it; a content-box one needs them too, and either way each counted exactly once.
+  const outer = box.sv[P.P_BOX_SIZING] === P.BS_BORDER ? w
+    : w + padH(box, innerW) + borderLeft(box) + borderRight(box);
+  return outer + marginH(box, innerW);
 }
 
 export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number, pt: number, flow?: Flow): number {
@@ -230,7 +235,7 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
       a.staticY = pt + y + (leading ? 0 : pendP + pendN);
       // An inline-level box's static position is where an empty inline box would go: beside the
       // floats that reach the line, not at the box's own content edge (CSS 2.1 9.4.2, 10.3.7).
-      a.staticX = pl + absStaticX(el, a, ctx, f.x, innerW, by + a.staticY);
+      a.staticX = a.wasInline ? pl + absStaticX(el, a, ctx, f.x, innerW, by + a.staticY) : pl;
       a.staticValid = true;
       continue;
     }
@@ -263,7 +268,7 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
         const e = entries[j];
         if (e.abs !== null) {
           e.abs.staticY = pt + y + (leading ? 0 : pendP + pendN);
-          e.abs.staticX = pl + absStaticX(el, e.abs, ctx, f.x, innerW, by + e.abs.staticY);
+          e.abs.staticX = e.abs.wasInline ? pl + absStaticX(el, e.abs, ctx, f.x, innerW, by + e.abs.staticY) : pl;
           e.abs.staticValid = true;
           continue;
         }
