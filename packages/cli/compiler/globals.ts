@@ -202,6 +202,7 @@ export const GLOBALS: { file: string; values: string[]; types: string[] }[] = [
       "NamedNodeMap",
       "NodeList",
       "NodeListOf",
+      "OnErrorEventHandler",
       "ParentNode",
       "PointerEventInit",
       "PopStateEventInit",

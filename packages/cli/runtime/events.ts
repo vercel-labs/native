@@ -292,7 +292,9 @@ export class ErrorEvent extends Event {
     // An unsigned long in WebIDL: a missing value is 0 and a fractional one truncates.
     this.lineno = init.lineno === undefined || init.lineno === null ? 0 : Math.trunc(Number(init.lineno)) >>> 0;
     this.colno = init.colno === undefined || init.colno === null ? 0 : Math.trunc(Number(init.colno)) >>> 0;
-    this.error = init.error === undefined ? null : init.error;
+    // Chrome 158 leaves a missing `error` undefined (`new ErrorEvent("x").error`); only a value
+    // the caller passes is stored. reportError passes the thrown value itself.
+    this.error = init.error;
   }
 }
 

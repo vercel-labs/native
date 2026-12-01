@@ -54,7 +54,7 @@ reportError(new Error("quiet"));
 // ErrorEvent is a page global, as it is in a browser, not only a window property.
 var made = new ErrorEvent("boom", {message: "made", cancelable: true});
 LOG.push("ctor|" + (made instanceof ErrorEvent) + "|" + made.type + "|" + made.message + "|" + made.cancelable +
-  "|" + (made.error === null));
+  "|" + (made.error === undefined));
 
 
 // A React 19 root's default onUncaughtError hands the caught render error to reportError; the
@@ -115,7 +115,49 @@ function buildAndRun(dir: string): { out: string; err: string; status: number | 
   check("a prevented report prints nothing", !r.err.includes("quiet"), JSON.stringify(r.err));
 }
 
-// row 6: the real react-dom 19, whose default onUncaughtError calls reportError. The example
+// row 6: window.onerror's result and arguments. HTML calls the handler with the legacy five
+// arguments and the window as `this`, and its `true` cancels the event, so reportError prints
+// nothing. A handler that declares a single parameter is still called (the rest are ignored, as
+// Chrome ignores them) without a parameter-type throw. A bare ErrorEvent's `error` is undefined,
+// as Chrome 158 reports it.
+const CANCEL_PAGE = `<!doctype html>
+<html><head><meta name="native-window" content="width=300, height=200"></head>
+<body><script>
+var seen = [];
+window.onerror = function (message) {
+  seen.push("handler|" + message + "|" + (this === window));
+  return true;
+};
+window.addEventListener("error", function (e) { seen.push("listener|" + e.defaultPrevented); });
+reportError(new Error("cancelled"));
+var bare = new ErrorEvent("bare");
+seen.push("bare|" + (bare.error === undefined ? "undefined" : String(bare.error)));
+seen.push("after");
+console.log(seen.join("\\n"));
+</script></body></html>`;
+
+{
+  const dir = mkdtempSync(join(tmpdir(), "native-report-error-cancel-"));
+  writeFileSync(join(dir, "index.html"), CANCEL_PAGE);
+  const r = buildAndRun(dir);
+  if (r.status !== 0) throw new Error(`report-error-cancel: render failed\n${r.err}`);
+  const got = r.out.split("\n").slice(0, -1);
+  const expected = [
+    "handler|Uncaught Error: cancelled|true",
+    "listener|true",
+    "bare|undefined",
+    "after",
+  ];
+  for (const line of got) console.log(`     got ${JSON.stringify(line)}`);
+  check(`onerror cancel: log lines (${expected.length})`, got.length === expected.length, `got ${got.length}`);
+  for (let i = 0; i < Math.min(got.length, expected.length); i++) {
+    check(expected[i], got[i] === expected[i], `got ${JSON.stringify(got[i])}`);
+  }
+  check("an onerror returning true cancels the console report",
+    !r.err.includes("Uncaught Error: cancelled"), JSON.stringify(r.err));
+}
+
+// row 7: the real react-dom 19, whose default onUncaughtError calls reportError. The example
 // workspace provides it once installed; without any installed example the row says so and skips,
 // but when it is installed and the row cannot run, that is a failure, not a skip.
 const root = join(import.meta.dirname, "..", "..", "..");

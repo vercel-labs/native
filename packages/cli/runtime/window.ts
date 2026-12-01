@@ -2,7 +2,7 @@
 // window-level events. Kept apart from the DOM so the event loop, layout and the style engine
 // can share them; the DOM reaches the window object through document.defaultView.
 
-import type { Element, EventListener, EventListenerOrEventListenerObject, ListenerOptions, ScrollToOptions, Selection, WindowEventMap } from "./dom.ts";
+import type { Element, EventListener, EventListenerOrEventListenerObject, ListenerOptions, OnErrorEventHandler, ScrollToOptions, Selection, WindowEventMap } from "./dom.ts";
 import { Event, MediaQueryListEvent, MutationObserver, ResizeObserver, currentEvent, customElements, dispatch, document, dirty, getComputedStyle, hasTransientActivation, hasEverActivated, consumeUserActivation, setCurrentEvent, setDefaultView, setWindowEventHost, trusted } from "./dom.ts";
 import { CSS } from "./cssom.ts";
 import { rasterScale } from "./device.ts";
@@ -1132,12 +1132,12 @@ export class Window {
   set onresize(fn: EventListener | null) { this.setHandler("resize", fn); }
   get onscroll(): EventListener | null { return this.handlerFor("scroll"); }
   set onscroll(fn: EventListener | null) { this.setHandler("scroll", fn); }
-  /** The handler assigned to `onerror`. A browser keeps the assigned function and calls it
-   *  with the web's old arguments; the listener registered for it is a wrapper that does that
-   *  (see legacyErrorHandler). */
-  private onerrorRaw: EventListener | null = null;
-  get onerror(): EventListener | null { return this.onerrorRaw; }
-  set onerror(fn: EventListener | null) {
+  /** The handler assigned to `onerror`, with the web's own signature: a browser keeps the
+   *  assigned function and calls it with the old arguments, and reads its result. The listener
+   *  registered for it is a wrapper that does that (see legacyErrorHandler). */
+  private onerrorRaw: OnErrorEventHandler | null = null;
+  get onerror(): OnErrorEventHandler | null { return this.onerrorRaw; }
+  set onerror(fn: OnErrorEventHandler | null) {
     this.onerrorRaw = fn;
     this.setHandler("error", fn === null ? null : legacyErrorHandler(fn));
   }
@@ -1480,30 +1480,31 @@ function announceScroll(beforeX: number, before: number): void {
 /**
  * The listener a window's `onerror` property registers. A browser calls that handler with the
  * web's old arguments rather than the event, with the window as its receiver, and a true return
- * cancels the event — which is how onerror takes a reportError report over. scriptc drops the
- * return value of `.call` on a handler read back from the listener table, so the call is made
- * through `.apply` on this wrapper's own parameter, which keeps both the receiver and the return.
+ * cancels the event — which is how onerror takes a reportError report over. A plain Event named
+ * "error" reaches the handler with the event itself, one argument, as Chrome's does. scriptc
+ * drops the return value of an indirect `.call` on a handler read back from the listener table,
+ * so the call goes through `.apply` on this wrapper's own parameter, which keeps both the
+ * receiver and the return.
  */
 /** Holds an `onerror` handler with the web's signature, so the call to it is a typed method call:
  *  scriptc keeps a typed call's return value where an indirect call's is dropped. */
 class LegacyErrorCall {
-  handler: (message: string, filename: string, lineno: number, colno: number, error: any) => any;
-  constructor(handler: any) {
+  handler: OnErrorEventHandler;
+  constructor(handler: OnErrorEventHandler) {
     this.handler = handler;
   }
-  invoke(e: ErrorEvent): any {
-    const args: any[] = [e.message, e.filename, e.lineno, e.colno, e.error];
+  invoke(args: any[]): any {
     return Reflect.apply(this.handler as any, window, args);
   }
 }
 
-function legacyErrorHandler(raw: EventListener): EventListener {
-  // Bound to the window, as a browser calls the handler.
-  const box = new LegacyErrorCall((raw as any).bind(window));
+function legacyErrorHandler(raw: OnErrorEventHandler): EventListener {
+  const box = new LegacyErrorCall(raw);
   const wrapped: any = function (event: any): void {
-    const e = event as ErrorEvent;
-    const result: any = box.invoke(e);
-    if (result === true) e.preventDefault();
+    const result: any = event instanceof ErrorEvent
+      ? box.invoke([event.message, event.filename, event.lineno, event.colno, event.error])
+      : box.invoke([event]);
+    if (result === true && event instanceof ErrorEvent) event.preventDefault();
   };
   return wrapped as EventListener;
 }

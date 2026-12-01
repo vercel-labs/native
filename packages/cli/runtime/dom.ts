@@ -83,6 +83,13 @@ export type { WebGLContextAttributes, WebGLBuffer, WebGLTexture, WebGLFramebuffe
 /** A listener function, called with the event and the target as its `this`. */
 export type EventListener = (event: Event) => void;
 
+/** The web's legacy `onerror` handler: the browser calls it with the message, source, line,
+ *  column and thrown value rather than an event, and returning true cancels the report (HTML's
+ *  event handler processing for `onerror`). Its result is read, so it returns `any` where the
+ *  other handler properties' results are ignored. */
+export type OnErrorEventHandler = (this: any, event: Event | string, source?: string, lineno?: number,
+  colno?: number, error?: any) => any;
+
 /** How many nodes the runtime has made: it orders two nodes in different trees (see Node.serial). */
 let nodeSerial = 0;
 /** The object form of a listener: addEventListener() takes these too. */
