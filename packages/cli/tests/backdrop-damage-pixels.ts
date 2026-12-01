@@ -63,19 +63,27 @@ if (b.status !== 0) {
   process.exit(1);
 }
 
-/** Runs the page, captures the screen once the change is patched, and returns the log and PNG. */
+/** Runs the page, captures the window alone once the change is patched, and returns the log and PNG. */
 function capture(tag: string, env: Record<string, string>): { png: string; log: string } {
   const png = join(dir, `${tag}.png`);
   const log = join(dir, `${tag}.log`);
-  const run = spawnSync("sh", ["-c",
-    `"${exe}" > "${log}" 2>&1 & pid=$!; sleep 3; screencapture -x "${png}"; kill $pid; wait $pid 2>/dev/null`],
-    { encoding: "utf8", env: { ...process.env, ...env } });
+  // The window is captured by its own number rather than off the screen: a shared display has other
+  // windows over it, and the test is about this window's pixels.
+  const script = `"${exe}" > "${log}" 2>&1 & pid=$!; ` +
+    `for i in $(seq 1 80); do grep -q "native: window id " "${log}" && break; sleep 0.1; done; ` +
+    `sleep 2.4; ` +
+    `id=$(sed -n 's/^native: window id //p' "${log}" | tail -1); ` +
+    `screencapture -x -o -l"$id" "${png}"; ` +
+    `kill $pid; wait $pid 2>/dev/null`;
+  const run = spawnSync("sh", ["-c", script], { encoding: "utf8", env: { ...process.env, ...env } });
   if (run.status !== 0) console.error(run.stderr);
   return { png, log: readFileSync(log, "utf8") };
 }
 
-const damageOn = capture("on", { NATIVE_COMPOSITOR_STATS: "1", NATIVE_DAMAGE_STATS: "1" });
-const damageOff = capture("off", { NATIVE_COMPOSITOR_STATS: "1", NATIVE_DAMAGE: "0" });
+const damageOn = capture("on", {
+  NATIVE_COMPOSITOR_STATS: "1", NATIVE_DAMAGE_STATS: "1", NATIVE_FRAME_TIMES: "1", NATIVE_WINDOW_ID: "1",
+});
+const damageOff = capture("off", { NATIVE_COMPOSITOR_STATS: "1", NATIVE_DAMAGE: "0", NATIVE_WINDOW_ID: "1" });
 
 const patched = [...damageOn.log.matchAll(/native: composite damage /g)].length;
 const limited = [...damageOn.log.matchAll(/native: damage limited=1 /g)].length;

@@ -9353,6 +9353,12 @@ void host_open(double width, double height, const uint8_t *title, size_t title_l
     NSScreen *home = g_window.screen != nil ? g_window.screen : [NSScreen mainScreen];
     if (home != nil) [g_window setFrame:frame_kept_on_screen(g_window.frame, home) display:NO];
     [g_window makeKeyAndOrderFront:nil];
+    // A test that captures this window alone (screencapture -l) needs its window number, which a
+    // shared display can't tell apart from the windows over it.
+    const char *window_id_env = getenv("NATIVE_WINDOW_ID");
+    if (window_id_env != NULL && window_id_env[0] == '1' && window_id_env[1] == 0) {
+      fprintf(stderr, "native: window id %ld\n", (long)g_window.windowNumber);
+    }
     if (g_view != nil) {
       // Follow the display: the link's period is what the frame loop paces itself with, and a
       // display that refreshes at 120 Hz gets 120 frames a second without any other change.
