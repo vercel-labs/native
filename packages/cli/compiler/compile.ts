@@ -430,21 +430,43 @@ function privateTempDir(kind: string): string {
 /** Encoded payloads staged for the rename below; two payloads in one process never share a name. */
 let stagedPayloads = 0;
 
+/** The write a payload goes through: node:fs's `writeSync`, unless a test supplies its own. */
+export type WriteBytes = (fd: number, buffer: Uint8Array, offset: number, length: number) => number;
+
+/** Writes `bytes` to `fd` until every one of them is written. A write that makes no progress is a
+ *  named error: a cache entry holding part of a payload would otherwise be published as if it
+ *  were the whole image. */
+function writeAll(fd: number, bytes: Uint8Array, target: string, write: WriteBytes): void {
+  let written = 0;
+  while (written < bytes.length) {
+    const n = write(fd, bytes, written, bytes.length - written);
+    if (!(n > 0)) {
+      throw new Error(`native: wrote ${written} of ${bytes.length} bytes into ${target}; the build stopped rather than cache a partial payload`);
+    }
+    written += n;
+  }
+}
+
 /** Writes a decoded `data:` payload into the private directory at the name its URL derives, and
  *  answers that path. The bytes land in a fresh file opened with O_NOFOLLOW and are renamed into
  *  place, so whatever sits at the name — a file a previous run wrote, or a symlink planted there
  *  — is replaced, never followed: the file a build embeds is always the one decoded here. */
-function writePrivateBytes(kind: string, url: string, ext: string, bytes: Uint8Array): string {
+export function writePrivateBytes(kind: string, url: string, ext: string, bytes: Uint8Array,
+  write: WriteBytes = writeSync): string {
   const dir = privateTempDir(kind);
   const target = join(dir, createHash("sha1").update(url).digest("hex").slice(0, 20) + ext);
   const staged = join(dir, `.${process.pid}-${stagedPayloads++}${ext}`);
   const fd = openSync(staged,
     fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW, 0o600);
   try {
-    writeSync(fd, bytes);
-  } finally {
+    writeAll(fd, bytes, target, write);
+  } catch (error) {
+    // Nothing half-written is left behind, and nothing half-written is published.
     closeSync(fd);
+    rmSync(staged, { force: true });
+    throw error;
   }
+  closeSync(fd);
   try {
     renameSync(staged, target);
   } catch (error) {

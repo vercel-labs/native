@@ -7,9 +7,10 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { writePrivateBytes } from "../compiler/compile.ts";
 import { decodePng, encodePng } from "./png.ts";
 import type { Image } from "./png.ts";
 
@@ -104,6 +105,44 @@ b = build("recovered");
 check("the build recovers once the name is clean", b.status === 0, b.stderr);
 check("the recovered build embeds its own payload", near(topLeft(join(root, "recovered")), BLUE));
 check("the directory it wrote is a real one", existsSync(privateDir) && !lstatSync(privateDir).isSymbolicLink());
+
+// ---------------------------------------------------------------------------
+// A short write never publishes a partial payload
+
+process.env.TMPDIR = root;
+const unitBytes = Buffer.from([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+const unitUrl = `data:image/png;base64,${unitBytes.toString("base64")}`;
+let writes = 0;
+const partial = writePrivateBytes("native-images", unitUrl, ".png", unitBytes, (fd, buffer, offset, length) => {
+  writes++;
+  const n = Math.min(3, length);
+  writeSync(fd, buffer, offset, n);
+  return n;
+});
+check("a short write is repeated until the payload is complete", writes > 1 && readFileSync(partial).equals(unitBytes),
+  `${writes} writes`);
+check("the payload lands in the directory this test controls", partial.startsWith(`${privateDir}/`), partial);
+
+// A writer that stops making progress after its first byte: the build stops with a named error,
+// and neither the entry nor the staged file is left behind.
+const stalledBytes = Buffer.from([9, 9, 9, 9, 9]);
+const stalledUrl = `data:image/png;base64,${stalledBytes.toString("base64")}`;
+const stalledTarget = join(privateDir, createHash("sha1").update(stalledUrl).digest("hex").slice(0, 20) + ".png");
+let said = "";
+try {
+  writePrivateBytes("native-images", stalledUrl, ".png", stalledBytes, (fd, buffer, offset, length) => {
+    if (offset === 0) {
+      writeSync(fd, buffer, offset, 1);
+      return 1;
+    }
+    return 0;
+  });
+} catch (error) {
+  said = error instanceof Error ? error.message : String(error);
+}
+check("a write that makes no progress fails the build", /wrote 1 of 5 bytes/.test(said), said);
+check("the partial payload is not published", !existsSync(stalledTarget));
+check("no staged file is left behind", readdirSync(privateDir).filter((name) => name.startsWith(".")).length === 0);
 
 rmSync(root, { recursive: true, force: true });
 console.log(failed === 0 ? "all passed" : `${failed} failed`);
