@@ -1611,7 +1611,9 @@ let loadFired = false;
 export function dispatchTestRendered(): void {
   // WPT fires TestRendered at the document element, and a reftest that changes the page after
   // its first render listens there to make the change and drop reftest-wait.
-  const event = trusted(new Event("TestRendered"));
+  // The event bubbles, as WPT's runner sends it: a reftest listens on the document (or the
+  // window) for the event that reaches it from the document element.
+  const event = trusted(new Event("TestRendered", { bubbles: true }));
   const root = document.documentElement;
   event.target = root;
   root.dispatchEvent(event);
