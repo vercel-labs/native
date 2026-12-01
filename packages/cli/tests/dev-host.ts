@@ -64,6 +64,12 @@ check("no type-only name is exported", !["ValidityStateFlags", "DocumentEventMap
 check("the globals module binds values as local consts", globals.source.includes("export const document ="),
   "document is missing");
 check("the globals module exports the handler attach", globals.source.includes("attachHandler"));
+// A re-export isn't shared with the island (it sees undefined), so inline handler attributes
+// would fail with "__nativeAttachHandler is not a function".
+check("the handler attach is a local const, not a re-export", globals.source.includes("export const attachHandler ="),
+  globals.source.split("\n").filter((line) => line.includes("attachHandler")).join(" | "));
+check("the globals module re-exports nothing", !/^export \{[^}]*\} from /m.test(globals.source),
+  globals.source.split("\n").filter((line) => /^export \{/.test(line)).join(" | "));
 
 // ---------------------------------------------------------------------------
 // Every platform the release pipeline builds has a package name, and no other does
