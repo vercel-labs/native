@@ -6081,7 +6081,7 @@ int32_t host_window_open(const uint8_t *url, size_t n, const uint8_t *name, size
 }
 
 void host_window_close(int32_t id) {
-  if (id <= 0) {
+  if (id == 0) {
     queue_kind(EV_QUIT);
     if (g_hwnd) PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
     return;

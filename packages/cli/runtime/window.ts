@@ -629,7 +629,7 @@ let nextExternalWindowId = -1;
  * focus() and postMessage() have no window of the app to act on.
  */
 function externalWindowHandle(name: string): WindowProxy {
-  return new WindowProxy(nextExternalWindowId--, name);
+  return new WindowProxy(nextExternalWindowId--, name, true);
 }
 
 /** One listener the window holds, with the flags a dispatch needs. */
@@ -1327,7 +1327,8 @@ function proxyFor(id: number, name: string): WindowProxy {
  * (window.opener, and a message's `source`). A browser's WindowProxy would also stand for the
  * other window's document; this one is a handle to the window itself — its name, whether it is
  * closed, closing it and focusing it, and posting it messages — because each window is its own
- * run of the app with a heap of its own.
+ * run of the app with a heap of its own. A handle on a window the system opened (the browser, a
+ * mail client) has no run of the app behind it, so nothing this page does reaches that window.
  */
 export class WindowProxy {
   get [Symbol.toStringTag](): string { return "Window"; }
@@ -1336,10 +1337,14 @@ export class WindowProxy {
   /** The browsing context's name, as `window.name` reports it in that window. */
   name: string;
   private done = false;
+  /** True for a handle on a window the system opened (the browser, a mail client): no window of
+   *  the app is behind it, so nothing this page does can close, focus or post to it. */
+  private readonly external: boolean;
 
-  constructor(id: number, name: string) {
+  constructor(id: number, name: string, external: boolean = false) {
     this.id = id;
     this.name = name;
+    this.external = external;
   }
 
   /** True once the window has closed, as a browser's `closed` reports. */
@@ -1347,9 +1352,10 @@ export class WindowProxy {
     return this.done;
   }
 
-  /** Closes the window; it runs its own beforeunload first. */
+  /** Closes the window; it runs its own beforeunload first. A system window has no app window to
+   *  close. */
   close(): void {
-    if (this.done) return;
+    if (this.done || this.external) return;
     // A handle on this page's own window (window.open(…, "_self")) closes it as window.close().
     if (this.id === hostWindowId()) {
       requestCloseWindow();
@@ -1358,15 +1364,15 @@ export class WindowProxy {
     hostWindowClose(this.id);
   }
 
-  /** Brings the window to the front. */
+  /** Brings the window to the front. A system window is not the app's to focus. */
   focus(): void {
-    if (this.done) return;
+    if (this.done || this.external) return;
     hostWindowFocus(this.id === hostWindowId() ? 0 : this.id);
   }
 
   /** Asks the system to move focus off the window, as `window.blur()` does. */
   blur(): void {
-    if (this.done || this.id !== hostWindowId()) return;
+    if (this.done || this.external || this.id !== hostWindowId()) return;
     hostWindowBlur();
   }
 
@@ -1377,7 +1383,7 @@ export class WindowProxy {
    * to an origin it doesn't match does.
    */
   postMessage(data: unknown, targetOrigin?: string): void {
-    if (this.done) return;
+    if (this.done || this.external) return;
     if (targetOrigin !== undefined && targetOrigin !== "*" && targetOrigin !== "null") return;
     const text = JSON.stringify(data);
     hostPostMessage(this.id, text === undefined ? "null" : text);

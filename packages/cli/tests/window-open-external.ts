@@ -14,9 +14,10 @@ const PAGE = `<!doctype html>
 <html><head><meta charset="utf-8"><meta name="native-window" content="width=400, height=600"><style>
 body { margin: 0; }
 #open, #file, #script, #noopener, #noreferrer, #noopener-true, #noopener-one,
-#noreferrer-true, #noreferrer-one, #noopener-zero, #noopener-spaced, #link {
+#noreferrer-true, #noreferrer-one, #noopener-zero, #noopener-spaced, #closehandle, #link {
   display: block; width: 400px; height: 36px;
 }
+#mark { position: absolute; top: 500px; }
 #plain { position: absolute; top: 540px; }
 </style></head><body>
 <button id="open">open</button>
@@ -31,6 +32,8 @@ body { margin: 0; }
 <button id="noopener-zero">noopener=0</button>
 <button id="noopener-spaced">noopener = true</button>
 <a id="link" href="https://example.com/link" target="_blank">link</a>
+<button id="closehandle">close handle</button>
+<p id="mark">still here</p>
 <a id="plain" href="mailto:hello@example.com">mail</a>
 <script type="module" src="app.ts"></script>
 </body></html>`;
@@ -73,6 +76,12 @@ document.getElementById("noopener-zero")!.addEventListener("click", () => {
 });
 document.getElementById("noopener-spaced")!.addEventListener("click", () => {
   console.log("noopener-spaced=" + show(window.open("https://example.com/noopener-spaced", "_blank", "noopener = true")));
+});
+document.getElementById("closehandle")!.addEventListener("click", () => {
+  const w = window.open("https://example.com/close");
+  console.log("closehandle=" + show(w));
+  w?.close();
+  console.log("after-close");
 });
 `;
 
@@ -148,6 +157,14 @@ check("the refused schemes and the blocked load-time call were never recorded",
   !records.stdout.includes("file:///etc/passwd") && !records.stdout.includes("javascript:") &&
     !records.stdout.includes("https://example.com/load"),
   JSON.stringify(records.stdout));
+
+// A handle on a system window has no window of the app behind it: closing it must not close the
+// page's own window, and the steps after the close must still run.
+const closed = run("click #closehandle | print #mark | external");
+check("close() on a system window's handle leaves the app running",
+  closed.stdout.includes("after-close") && closed.stdout.includes("still here"), JSON.stringify(closed.stdout));
+check("the handle's window was opened and recorded",
+  closed.stdout.includes("https://example.com/close"), JSON.stringify(closed.stdout));
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);
