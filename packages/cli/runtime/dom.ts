@@ -17462,6 +17462,8 @@ function xmlFromMarkup(doc: Document, src: string): string | null {
   const stack: Node[] = [doc];
   /** Entities the document's internal subset declares (`<!ENTITY name "value">`). */
   const entities = new Map<string, string>();
+  /** Bytes every entity expansion of this document has produced together, not one text node's. */
+  const budget: number[] = [0];
   const scopes: Map<string, string>[] = [new Map([["xml", "http://www.w3.org/XML/1998/namespace"]])];
   const top = (): Node => stack[stack.length - 1];
   const scope = (): Map<string, string> => scopes[scopes.length - 1];
@@ -17597,7 +17599,7 @@ function xmlFromMarkup(doc: Document, src: string): string | null {
     const next = src.indexOf("<", i);
     const stop = next < 0 ? src.length : next;
     const raw = src.slice(i, stop);
-    const expanded = entities.size > 0 ? expandXmlEntities(raw, entities) : raw;
+    const expanded = entities.size > 0 ? expandXmlEntities(raw, entities, budget) : raw;
     // A document whose entities expand past the limits is not well-formed for the parser, as
     // Chrome's is not: it gets the parsererror document.
     if (expanded === null) return XML_BAD;
@@ -17616,12 +17618,13 @@ function xmlFromMarkup(doc: Document, src: string): string | null {
 /**
  * The text with the document's internal entities expanded, or null when the expansion passes the
  * limits. Entity values can name other entities, so expansion repeats until nothing is left to
- * replace; the byte count and the number of rounds are capped, which is what stops a document
- * built to blow up ("billion laughs").
+ * replace; the number of rounds is capped, and `budget` counts every byte the document's
+ * expansions produce together, so splitting references across elements cannot reset it. The
+ * budget and the round cap are what stop a document built to blow up ("billion laughs").
  */
 const MAX_ENTITY_BYTES = 10 * 1024 * 1024;
 const MAX_ENTITY_ROUNDS = 16;
-function expandXmlEntities(text: string, entities: Map<string, string>): string | null {
+function expandXmlEntities(text: string, entities: Map<string, string>, budget: number[]): string | null {
   let out = text;
   for (let round = 0; round < MAX_ENTITY_ROUNDS; round++) {
     let next = "";
@@ -17637,9 +17640,10 @@ function expandXmlEntities(text: string, entities: Map<string, string>): string 
       const value = entities.get(name);
       if (value === undefined) { next += out.slice(amp, semi + 1); i = semi + 1; continue; }
       next += value;
+      budget[0] += value.length;
       changed = true;
       i = semi + 1;
-      if (next.length > MAX_ENTITY_BYTES) return null;
+      if (next.length > MAX_ENTITY_BYTES || budget[0] > MAX_ENTITY_BYTES) return null;
     }
     if (!changed) return next.length > MAX_ENTITY_BYTES ? null : next;
     out = next;
