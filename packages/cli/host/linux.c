@@ -4360,8 +4360,13 @@ static int fill_path_covered(cairo_t *cr, double stroke_width) {
       if (Y > dy1) dy1 = Y;
     }
   }
-  long bx = (long)floor(dx0 - 1), by = (long)floor(dy0 - 1);
-  long ex = (long)ceil(dx1 + 1), ey = (long)ceil(dy1 + 1);
+  // A stroke reaches half its width past the path on every side: the mask must hold that reach,
+  // or the outer half of a synthetic-bold glyph's stroke is cut off at the mask edge.
+  double scale = sqrt(fabs(m.xx * m.yy - m.xy * m.yx));
+  if (!(scale > 0)) scale = 1;
+  double pad = stroke_width > 0 ? stroke_width * scale / 2 : 0;
+  long bx = (long)floor(dx0 - pad - 1), by = (long)floor(dy0 - pad - 1);
+  long ex = (long)ceil(dx1 + pad + 1), ey = (long)ceil(dy1 + pad + 1);
   long tw = cairo_image_surface_get_width(target), th = cairo_image_surface_get_height(target);
   if (bx < 0) bx = 0;
   if (by < 0) by = 0;
