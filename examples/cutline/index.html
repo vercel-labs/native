@@ -1,0 +1,20 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8">
+    <meta name="native-window" content="width=920, height=920, titlebar=hidden-inset, resizable=no">
+    <title>Cutline</title>
+    <link rel="manifest" href="app.webmanifest">
+    <link rel="stylesheet" href="style.css">
+  </head>
+  <body>
+    <div id="root"></div>
+    <!-- The footage: one plate per shot, decoded once and drawn from as the playhead moves. -->
+    <img id="shot-a012" src="images/a012-ridge.jpg" alt="" hidden>
+    <img id="shot-a013" src="images/a013-tracks.jpg" alt="" hidden>
+    <img id="shot-a014" src="images/a014-rider.jpg" alt="" hidden>
+    <img id="shot-a015" src="images/a015-camp.jpg" alt="" hidden>
+    <img id="shot-drone" src="images/drone-02.jpg" alt="" hidden>
+    <script type="module" src="app.tsx"></script>
+  </body>
+</html>

@@ -13,6 +13,7 @@
     "virtual-list": "Windowed lists and tables that build rows on demand",
     "drag-drop": "HTML5 drag and drop",
     "canvas2d": "Canvas 2D drawing",
+    "scrubbing": "A playhead dragged with pointer capture, with decoded images composited onto canvases every frame",
     "webgl": "WebGL 2 and 3D drawing",
     "svg": "SVG layout and paint",
     "media": "Audio and video",
@@ -81,6 +82,13 @@
       "forms",
       "text",
       "events"
+    ],
+    "cutline": [
+      "scrubbing",
+      "canvas2d",
+      "images",
+      "components",
+      "framework"
     ],
     "player": [
       "media",
