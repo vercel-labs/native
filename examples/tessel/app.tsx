@@ -8,6 +8,7 @@ import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Button } from "@ui-sdk/react/button";
 import { Input } from "@ui-sdk/react/input";
+import { Progress, ProgressIndicator, ProgressTrack } from "@ui-sdk/react/progress";
 import { ScrollArea, ScrollAreaContent, ScrollAreaViewport } from "@ui-sdk/react/scroll-area";
 import { Separator } from "@ui-sdk/react/separator";
 import { Tabs, TabsList, TabsTab } from "@ui-sdk/react/tabs";
@@ -775,9 +776,11 @@ function App() {
         <Separator />
         <div className="card">
           <div className="label"><span>Context</span><span>18% used</span></div>
-          <div role="progressbar" aria-label="Context used" aria-valuemin={0} aria-valuemax={100} aria-valuenow={18} className="progress">
-            <div className="progress-fill" style={{ width: "18%" }}></div>
-          </div>
+          <Progress value={18} aria-label="Context used">
+            <ProgressTrack>
+              <ProgressIndicator />
+            </ProgressTrack>
+          </Progress>
           <div className="chips"><span className="kbd">send.ts</span><span className="kbd">http.ts</span><span className="kbd">timing.ts</span></div>
         </div>
 
