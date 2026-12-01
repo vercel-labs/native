@@ -177,16 +177,20 @@ jobs:
             gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/$prefix.zip"
             unzip -q -o "$RUNNER_TEMP/$prefix.zip" -d "$RUNNER_TEMP/wpt-baseline"
           done
-      - name: Run the WPT smoke sample
+      # A cold smoke sample spends its whole budget compiling the runtime, so build a few pages
+      # first and save their objects: a later timeout in the full sample still keeps the cache
+      # that makes the next run, and a pull request, warm.
+      - name: Build a few pages to warm the object cache
+        if: matrix.shard == 1
+        continue-on-error: true
         working-directory: packages/cli
         env:
           SCRIPTC_CACHE_DIR: ${{ runner.temp }}/scriptc-cache
           SCRIPTC_LANES: "4"
-          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
-        run: |
-          node compiler/cli.ts wpt run --smoke 0.2 --shard "$SHARD" \
-            --batch 10 --jobs 2 --out "$RUNNER_TEMP/wpt-${{ matrix.shard }}.json"
-      # Save the objects the smoke sample just compiled, before the gate check can fail or time out.
+        run: >-
+          node compiler/cli.ts wpt run css/css-box --smoke 0.05 --batch 10 --jobs 2
+          --out "$RUNNER_TEMP/warm.json"
+      # Save the objects those pages just compiled, before the full sample can fail or time out.
       # Only a push to canary in this repository writes the cache; a pull request only restores.
       - name: Save the compiler's object cache
         if: >-
@@ -198,6 +202,15 @@ jobs:
         with:
           path: ${{ runner.temp }}/scriptc-cache
           key: scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}-wpt-${{ github.sha }}
+      - name: Run the WPT smoke sample
+        working-directory: packages/cli
+        env:
+          SCRIPTC_CACHE_DIR: ${{ runner.temp }}/scriptc-cache
+          SCRIPTC_LANES: "4"
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+        run: |
+          node compiler/cli.ts wpt run --smoke 0.2 --shard "$SHARD" \
+            --batch 10 --jobs 2 --out "$RUNNER_TEMP/wpt-${{ matrix.shard }}.json"
       - name: Check the WPT result
         working-directory: packages/cli
         env:
