@@ -176,7 +176,7 @@ jobs:
           path: ${{ runner.temp }}/scriptc-cache
           key: scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}
           restore-keys: |
-            scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-
+            scriptc-${{ runner.os }}-
       - name: Run this shard's compiled tests
         working-directory: packages/cli
         env:
@@ -232,7 +232,7 @@ jobs:
           path: ${{ runner.temp }}/scriptc-cache
           key: scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}
           restore-keys: |
-            scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-
+            scriptc-${{ runner.os }}-
       - name: Fetch the latest WPT baselines
         env:
           GH_TOKEN: ${{ github.token }}
@@ -320,7 +320,7 @@ jobs:
           path: ${{ runner.temp }}/scriptc-cache
           key: scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}
           restore-keys: |
-            scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-
+            scriptc-${{ runner.os }}-
       - name: Build and run this shard's examples
         working-directory: packages/cli
         env:
