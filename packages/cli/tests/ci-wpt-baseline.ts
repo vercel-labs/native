@@ -66,6 +66,8 @@ check("an older trusted run is used when the newest artifact expired", select(
   [artifact({ id: 10, workflow_run: { id: 1 } }), artifact({ id: 21, workflow_run: { id: 2 }, expired: true })],
 ).stdout.includes('"id":10'));
 check("no run history bootstraps without a baseline", select([], []).status === 0);
+check("the in-progress self run bootstraps without a baseline", select([run({ status: "in_progress", conclusion: null })], []).status === 0);
+check("a cancelled-only history bootstraps without a baseline", select([run({ status: "completed", conclusion: "cancelled" })], []).status === 0);
 check("an untrusted-only chrome baseline is optional", select([run({ event: "pull_request" })], [], ["--optional"]).status === 0);
 check("an artifact from another run is rejected", select([run()], [artifact({ workflow_run: { id: 9 } })]).status === 1);
 check("no trusted baseline fails closed", select([run({ head_repository: { full_name: "fork/r" } })], []).status === 1);

@@ -90,7 +90,7 @@ function main() {
     ? (() => { const data = JSON.parse(readFileSync(runsJson, "utf8")); return data.workflow_runs ?? data; })()
     : (() => {
         try {
-          return JSON.parse(gh([`repos/${repo}/actions/workflows/${workflow}/runs?branch=${branch}&per_page=50`])).workflow_runs ?? [];
+          return JSON.parse(gh([`repos/${repo}/actions/workflows/${workflow}/runs?branch=${branch}&status=completed&per_page=50`])).workflow_runs ?? [];
         } catch (error) {
           const text = `${error.stderr ?? ""}${error.message ?? ""}`;
           // The workflow file may not exist on this branch yet: that is no run history, which
@@ -99,9 +99,10 @@ function main() {
           throw error;
         }
       })();
+  const completed = runs.filter((r) => r !== null && typeof r === "object" && r.status === "completed" && r.conclusion !== "cancelled");
   const candidates = trustedRuns(runs, { repository: repo, branch, workflow });
   if (candidates.length === 0) {
-    if (runs.length === 0) {
+    if (completed.length === 0) {
       console.log(`wpt-baseline: no ${workflow} run on ${branch} yet; continuing without a baseline`);
       return;
     }
@@ -109,7 +110,7 @@ function main() {
       console.log(`wpt-baseline: no trusted ${prefix} baseline; continuing without it`);
       return;
     }
-    console.error(`wpt-baseline: ${runs.length} run(s) exist but none is a trusted ${workflow} run on ${branch} in ${repo}`);
+    console.error(`wpt-baseline: ${completed.length} completed run(s) exist but none is a trusted ${workflow} run on ${branch} in ${repo}`);
     process.exit(1);
   }
 
