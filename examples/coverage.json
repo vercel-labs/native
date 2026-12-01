@@ -15,6 +15,7 @@
     "canvas2d": "Canvas 2D drawing",
     "webgl": "WebGL 2 and 3D drawing",
     "svg": "SVG layout and paint",
+    "svg-geometry": "SVG path length and point measurement, dash geometry and text set along a radius",
     "media": "Audio and video",
     "ime": "Input-method composition",
     "editing": "Contenteditable, selection and editing commands",
@@ -219,6 +220,7 @@
     ],
     "mycel": [
       "svg",
+      "svg-geometry",
       "animation",
       "text",
       "components",
