@@ -13,7 +13,7 @@ import type { HTMLCanvasElement, HTMLImageElement, Node } from "./dom.ts";
 import {
   hostCanvasCreate, hostCanvasResize, hostCanvasSave, hostCanvasRestore, hostCanvasSetTransform,
   hostCanvasSetAlpha, hostCanvasSetComposite, hostCanvasSetLineWidth, hostCanvasSetLineCap,
-  hostCanvasSetLineJoin, hostCanvasSetFillColor, hostCanvasSetStrokeColor, hostCanvasSetFillGradient,
+  hostCanvasSetLineJoin, hostCanvasSetLineDash, hostCanvasSetFillColor, hostCanvasSetStrokeColor, hostCanvasSetFillGradient,
   hostCanvasSetStrokeGradient, hostCanvasSetFont, hostCanvasSetFilter, hostCanvasBeginPath,
   hostCanvasMoveTo, hostCanvasLineTo,
   hostCanvasQuadraticTo, hostCanvasBezierTo, hostCanvasClosePath, hostCanvasArc, hostCanvasArcTo,
@@ -185,6 +185,9 @@ class ContextState {
   lineWidth = 1;
   cap = 0;
   join = 0;
+  /** The dash pattern, odd lengths already doubled, and the phase it starts at. */
+  dashes: number[] = [];
+  dashOffset = 0;
   fontSize = 10;
   fontWeight = 400;
   // How text is placed relative to its point: the drawing state's own, though the host never sees
@@ -327,6 +330,31 @@ export interface RoundRectRadius {
  */
 export type RoundRectRadii = number | RoundRectRadius | Array<number | RoundRectRadius>;
 
+/** sequence<unrestricted double> for an IDL argument: the value has to be an object with an
+ *  iterator, and each item converts with ToNumber. A string, a number, a boolean, null, a plain
+ *  object and an array-like without an iterator are all TypeErrors, as a browser's conversion
+ *  gives them; an array, a typed array, a Set and a generator are sequences. */
+function toDoubleSequence(value: any, method: string): number[] {
+  const refuse = new TypeError("Failed to execute '" + method + "' on 'CanvasRenderingContext2D': The provided value cannot be converted to a sequence.");
+  if (value === null || value === undefined) throw refuse;
+  const type = typeof value;
+  if (type !== "object" && type !== "function") throw refuse;
+  const out: number[] = [];
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) out.push(Number(value[i]));
+    return out;
+  }
+  const iterator = value[Symbol.iterator];
+  if (typeof iterator !== "function") throw refuse;
+  const steps: any = (iterator as any).call(value);
+  let step: any = steps.next();
+  while (step.done !== true) {
+    out.push(Number(step.value));
+    step = steps.next();
+  }
+  return out;
+}
+
 export class CanvasRenderingContext2D {
   get [Symbol.toStringTag](): string { return "CanvasRenderingContext2D"; }
   /** The host bitmap; paint draws it wherever the element is. */
@@ -347,6 +375,9 @@ export class CanvasRenderingContext2D {
   private alpha = 1;
   private composite = 0;
   private penWidth = 1;
+  /** The line dash state: the resolved pattern (an odd list doubled) and the phase. */
+  private dashPattern: number[] = [];
+  private dashPhase = 0;
   private cap = 0;
   private join = 0;
   private fontSize = 10;
@@ -383,6 +414,9 @@ export class CanvasRenderingContext2D {
     this.alpha = 1;
     this.composite = 0;
     this.penWidth = 1;
+    this.dashPattern = [];
+    this.dashPhase = 0;
+    hostCanvasSetLineDash(this.hostId, "0");
     this.cap = 0;
     this.join = 0;
     this.fontSize = 10;
@@ -494,6 +528,47 @@ export class CanvasRenderingContext2D {
     hostCanvasSetLineJoin(this.hostId, this.join);
   }
 
+  /** The dash pattern in effect, as a copy; an odd list comes back as it was doubled. */
+  getLineDash(): number[] {
+    return this.dashPattern.slice();
+  }
+
+  /** Sets the dash pattern. An odd list is repeated so the pattern has no seam; a list with a
+   *  negative or non-finite length is ignored, leaving the pattern as it was; an all-zero list is
+   *  kept as given (the host strokes it solid). A value that cannot convert to a sequence is a
+   *  TypeError, as WebIDL's sequence conversion has it. */
+  setLineDash(segments: any): void {
+    const values = toDoubleSequence(segments, "setLineDash");
+    const list: number[] = [];
+    for (const value of values) {
+      if (!isFinite(value) || value < 0) return;
+      list.push(value);
+    }
+    if (list.length % 2 === 1) {
+      const odd = list.length;
+      for (let i = 0; i < odd; i++) list.push(list[i]);
+    }
+    this.dashPattern = list;
+    this.sendLineDash();
+  }
+
+  get lineDashOffset(): number {
+    return this.dashPhase;
+  }
+  set lineDashOffset(value: number) {
+    const phase = Number(value);
+    if (!isFinite(phase)) return;
+    this.dashPhase = phase;
+    this.sendLineDash();
+  }
+
+  /** Hands the host "<offset> <d0> <d1> …", the shape its canvas parses. */
+  private sendLineDash(): void {
+    let text = String(this.dashPhase);
+    for (let i = 0; i < this.dashPattern.length; i++) text += " " + this.dashPattern[i];
+    hostCanvasSetLineDash(this.hostId, text);
+  }
+
   get font(): string {
     return `${this.fontSize}px sans-serif`;
   }
@@ -527,6 +602,8 @@ export class CanvasRenderingContext2D {
     s.lineWidth = this.penWidth;
     s.cap = this.cap;
     s.join = this.join;
+    s.dashes = this.dashPattern.slice();
+    s.dashOffset = this.dashPhase;
     s.fontSize = this.fontSize;
     s.fontWeight = this.fontWeight;
     s.textAlign = this.textAlign;
@@ -572,6 +649,9 @@ export class CanvasRenderingContext2D {
     hostCanvasSetLineCap(this.hostId, s.cap);
     this.join = s.join;
     hostCanvasSetLineJoin(this.hostId, s.join);
+    this.dashPattern = s.dashes.slice();
+    this.dashPhase = s.dashOffset;
+    this.sendLineDash();
     this.fontSize = s.fontSize;
     this.fontWeight = s.fontWeight;
     hostCanvasSetFont(this.hostId, s.fontSize, s.fontWeight);
