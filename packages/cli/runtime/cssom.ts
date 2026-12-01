@@ -21,6 +21,7 @@ import type { Decl, FontContext } from "../shared/css/types.ts";
 import { dirty, invalidateStyle, invalidateStyleOf } from "./invalidation.ts";
 import { animationTick } from "./animation.ts";
 import { flushLayoutHook } from "./layout-flush-hook.ts";
+import { len as boxLen, zeroIfNaN } from "./layout/box-model.ts";
 import {
   computeStyles, featureSpec, logicalPhysicalProp, paletteName, registerFeatureSpec, registerPaletteName,
   registerVariationSpec, tables, variationSpec,
@@ -503,6 +504,21 @@ let bgTextHook: ((el: Node, p: number) => string | null) | null = null;
 
 export function setBgTextHook(fn: (el: Node, p: number) => string | null): void {
   bgTextHook = fn;
+}
+
+/**
+ * The inline size a margin's percentage resolves against: the containing block's content box. For
+ * an in-flow box that is the parent's content box, which is what the layout hands `len()` as the
+ * base it resolves the percentage with.
+ */
+function marginPercentBase(el: Node): number {
+  const parent = el.parentElement;
+  if (parent === null) return NaN;
+  const w = parent.clientWidth;
+  if (!(w > 0)) return 0;
+  const l = zeroIfNaN(boxLen(parent, P.P_PADDING_LEFT, w));
+  const r = zeroIfNaN(boxLen(parent, P.P_PADDING_RIGHT, w));
+  return Math.max(0, w - l - r);
 }
 
 export function valueText(p: number, v: number, u: number, currentColor: number, computed: boolean = false): string {
@@ -1889,6 +1905,12 @@ export class StyleDeclaration {
       if (bgTextHook !== null) {
         const bgText = bgTextHook(this.el, q);
         if (bgText !== null) return bgText;
+      }
+      // CSSOM reports a margin's resolved value, so a percentage reads as the pixels it resolves
+      // to against the containing block's inline size, the way Chrome reports it.
+      if (q >= P.P_MARGIN_TOP && q <= P.P_MARGIN_LEFT && this.el.su[q] === P.U_PCT) {
+        const base = marginPercentBase(this.el);
+        if (!Number.isNaN(base)) return numberText((base * this.el.sv[q]) / 100) + "px";
       }
       return valueText(q, this.el.sv[q], this.el.su[q], this.el.sv[P.P_COLOR], true);
     }
