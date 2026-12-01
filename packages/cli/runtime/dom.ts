@@ -17467,9 +17467,13 @@ function xmlFromMarkup(doc: Document, src: string): string | null {
   const entities = new Map<string, string>();
   /** Bytes every entity expansion of this document has produced together, not one text node's. */
   const budget: number[] = [0];
-  const scopes: Map<string, string>[] = [new Map([["xml", "http://www.w3.org/XML/1998/namespace"]])];
+  // Namespace bindings are a stack of values per prefix: an element pushes only the prefixes it
+  // declares and pops them when it closes, so a deep document's scope costs what it declares, not
+  // a copy of every declaration in scope at every level.
+  const bindings = xmlNsBindings();
+  /** The prefixes each open element declared, parallel to the stack of open elements. */
+  const declaredAt: string[][] = [[]];
   const top = (): Node => stack[stack.length - 1];
-  const scope = (): Map<string, string> => scopes[scopes.length - 1];
   let i = 0;
   while (i < src.length) {
     if (src.startsWith("<!--", i)) {
@@ -17557,7 +17561,7 @@ function xmlFromMarkup(doc: Document, src: string): string | null {
       const open = top();
       if (open.nodeType !== 1 || (open as Element).localName !== localOf(name) || stack.length < 2) return XML_BAD;
       stack.pop();
-      scopes.pop();
+      xmlNsPop(bindings, declaredAt.pop() ?? []);
       i = end + 1;
       continue;
     }
@@ -17577,24 +17581,26 @@ function xmlFromMarkup(doc: Document, src: string): string | null {
       el.tagName = qname;
       el.nodeName = qname;
       const attrs = nameEnd < 0 ? "" : body.slice(nameEnd);
-      const scopeMap = new Map<string, string>();
-      for (const [k, v] of scope()) scopeMap.set(k, v);
       // A tag's own xmlns attributes may come after the names they qualify, so they land first.
-      if (!setXmlAttrs(el, attrs, scopeMap)) return XML_BAD;
+      const declared: string[] = [];
+      if (!setXmlAttrs(el, attrs, bindings, declared)) return XML_BAD;
       const colonAt = qname.indexOf(":");
       const prefix = colonAt > 0 ? qname.slice(0, colonAt) : "";
       if (!validXmlName(colonAt > 0 ? qname.slice(colonAt + 1) : qname) || (colonAt === 0)) return XML_BAD;
-      if (prefix !== "" && (!validXmlName(prefix) || !scopeMap.has(prefix))) return XML_BAD;
-      el.namespaceURI = scopeMap.get(prefix) ?? null;
+      if (prefix !== "" && (!validXmlName(prefix) || xmlNsLookup(bindings, prefix) === null)) return XML_BAD;
+      el.namespaceURI = xmlNsLookup(bindings, prefix);
       el.owner = doc;
       top().appendChild(el);
       if (!selfClosing) {
         stack.push(el);
-        scopes.push(scopeMap);
+        declaredAt.push(declared);
         // The element count is the document's nesting depth (the document itself is the bottom of
         // the stack). Past the depth limit the document is refused rather than built, so a parsed
         // document can never be deeper than the walks over it can handle.
         if (stack.length - 1 > MAX_XML_NESTING) return XML_TOO_DEEP;
+      } else {
+        // A self-closing element declares its namespaces only for itself.
+        xmlNsPop(bindings, declared);
       }
       i = end + 1;
       continue;
@@ -17779,17 +17785,51 @@ function setParsedAttribute(el: Element, name: string, value: string): void {
   el.setAttribute(name, value);
 }
 
-/** Sets a start tag's attributes, declaring namespaces into `scopeMap` (xmlns, xmlns:p). */
-function setXmlAttrs(el: Element, attrs: string, scopeMap: Map<string, string>): boolean {
+/** A document's namespace bindings: one stack of values per prefix, newest last. */
+function xmlNsBindings(): Map<string, string[]> {
+  const bindings = new Map<string, string[]>();
+  bindings.set("xml", ["http://www.w3.org/XML/1998/namespace"]);
+  return bindings;
+}
+
+/** The namespace a prefix names now, or null when it names none (never declared, or xmlns=""). */
+function xmlNsLookup(bindings: Map<string, string[]>, prefix: string): string | null {
+  const values = bindings.get(prefix);
+  if (values === undefined || values.length === 0) return null;
+  const value = values[values.length - 1];
+  return value === "" ? null : value;
+}
+
+/** Binds a prefix for the element being read; the element remembers it declared it. */
+function xmlNsDeclare(bindings: Map<string, string[]>, prefix: string, ns: string, declared: string[]): void {
+  let values = bindings.get(prefix);
+  if (values === undefined) {
+    values = [];
+    bindings.set(prefix, values);
+  }
+  values.push(ns);
+  declared.push(prefix);
+}
+
+/** Pops the bindings the element that declared them leaves with. */
+function xmlNsPop(bindings: Map<string, string[]>, declared: string[]): void {
+  for (let i = declared.length - 1; i >= 0; i--) {
+    const values = bindings.get(declared[i]);
+    if (values !== undefined && values.length > 0) values.pop();
+  }
+}
+
+/** Sets a start tag's attributes, declaring its namespaces (xmlns, xmlns:p) into `bindings`. */
+function setXmlAttrs(el: Element, attrs: string, bindings: Map<string, string[]>, declared: string[]): boolean {
   const pairs = xmlAttrPairs(attrs);
   if (pairs === null) return false;
   // Declarations first: a prefix may be declared after the attribute that uses it in the tag.
   for (const [name, raw] of pairs) {
-    if (name === "xmlns") scopeMap.set("", xmlSanitize(decodeEntities(raw)));
+    if (name === "xmlns") xmlNsDeclare(bindings, "", xmlSanitize(decodeEntities(raw)), declared);
     else if (name.startsWith("xmlns:")) {
       const p = name.slice(6);
       if (p === "" || p === "xmlns" || !validXmlName(p)) return false;
-      scopeMap.set(p, xmlSanitize(decodeEntities(raw)));
+      xmlNsDeclare(bindings, p, xmlSanitize(decodeEntities(raw)), declared);
     }
   }
   for (const [name, raw] of pairs) {
@@ -17802,8 +17842,9 @@ function setXmlAttrs(el: Element, attrs: string, scopeMap: Map<string, string>):
     if (colon === 0 || !validXmlName(colon > 0 ? name.slice(colon + 1) : name) || (prefix !== "" && !validXmlName(prefix))) return false;
     const value = xmlSanitize(decodeEntities(raw));
     if (prefix !== "") {
-      if (!scopeMap.has(prefix)) return false;
-      el.setAttributeNS(scopeMap.get(prefix) ?? null, name, value);
+      const ns = xmlNsLookup(bindings, prefix);
+      if (ns === null) return false;
+      el.setAttributeNS(ns, name, value);
     } else el.setAttribute(name, value);
   }
   return true;
