@@ -7094,6 +7094,9 @@ static void canvas_text(Canvas *c, const uint8_t *s, size_t n, double x, double 
       if (!canvas_fill_rounded(cr)) cairo_fill(cr);
     }
   }
+  // The glyphs are painted; their path must not stay current. cairo_save/restore does not save the
+  // path, so a later operation that builds a path and clips would take the glyphs in with it.
+  cairo_new_path(cr);
   cairo_restore(cr);
 }
 
@@ -7561,6 +7564,8 @@ void host_canvas_draw_image(int32_t id, int32_t imageId, double dx, double dy, d
   cairo_surface_flush(surf);
   int group = c->alpha < 1 || c->composite != 0;
   cairo_save(c->ctx);
+  // The clip is the destination rectangle alone, never whatever path was left current.
+  cairo_new_path(c->ctx);
   if (group) cairo_push_group(c->ctx);
   cairo_rectangle(c->ctx, dx, dy, dw, dh);
   cairo_clip(c->ctx);
@@ -7604,6 +7609,8 @@ void host_canvas_draw_canvas(int32_t id, int32_t sourceId, double dx, double dy,
   cairo_surface_flush(surf);
   int group = c->alpha < 1 || c->composite != 0;
   cairo_save(c->ctx);
+  // The clip is the destination rectangle alone, never whatever path was left current.
+  cairo_new_path(c->ctx);
   if (group) cairo_push_group(c->ctx);
   cairo_rectangle(c->ctx, dx, dy, dw, dh);
   cairo_clip(c->ctx);
