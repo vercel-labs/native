@@ -1121,6 +1121,18 @@ function checkRegistered(out: Map<string, string>, parent: Map<string, string> |
 /** The map a subtree with no custom properties of its own shares: nothing writes to it. */
 const EMPTY_CUSTOMS: Map<string, string> = new Map();
 
+/**
+ * The element a generated box reads attributes from: its originating element, which the box records
+ * when it is made, not whatever node holds it for layout.
+ */
+function attrSource(el: Element): Element {
+  if (el.pseudoKind === P.PE_NONE) return el;
+  const box: Element | null = el.pseudoOrigin;
+  if (box !== null) return box;
+  const parent: Element | null = el.parentElement;
+  return parent === null ? el : parent;
+}
+
 function collectCustoms(el: Element, runtime: RuntimeMatch[], parent: Node | null,
   animated: Map<string, string> | null = null): Map<string, string> {
   const fromParent = parent === null ? null : parent.cprops;
@@ -1186,7 +1198,7 @@ function collectCustoms(el: Element, runtime: RuntimeMatch[], parent: Node | nul
   }
   // attr() is substituted while the property resolves, so a property that reads it through var()
   // sees the failure and takes its own fallback.
-  const origin = el.pseudoKind === P.PE_NONE ? el : el.parentElement;
+  const origin = attrSource(el);
   const out = resolveCustoms(raw, inherited, (text: string) =>
     substituteAttrs(text, (n: string) => (origin === null ? null : origin.getAttribute(n)),
       (t: string, x: string) => fitsSyntax(t, x)));
@@ -1386,7 +1398,7 @@ function applyText(el: Element, prop: string, value: string, parent: Node | null
   // checked against the type the reference gives, and a missing or mismatched attribute takes the
   // fallback (CSS Values 5 §7).
   // A generated box reads the attributes of the element it was made for, not its own.
-  const attrOrigin = el.pseudoKind === P.PE_NONE ? el : el.parentElement;
+  const attrOrigin = attrSource(el);
   const withAttrs = substituted !== null && hasAttr(substituted)
     ? substituteAttrs(substituted, (n: string) => (attrOrigin === null ? null : attrOrigin.getAttribute(n)),
       (t: string, v: string) => fitsSyntax(t, v))
