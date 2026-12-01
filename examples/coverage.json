@@ -24,7 +24,8 @@
     "networking": "fetch, XHR, WebSocket, EventSource and streams",
     "dialogs": "Dialogs, menus and popovers",
     "links": "Links and navigation",
-    "scroll-linked": "Page scroll driving scene or layout state"
+    "scroll-linked": "Page scroll driving scene or layout state",
+    "variable-fonts": "Variable font axes, and several faces and weights of one family"
   },
   "examples": {
     "article": [
@@ -210,6 +211,7 @@
       "layout"
     ],
     "verso": [
+      "variable-fonts",
       "layout",
       "text",
       "animation",
