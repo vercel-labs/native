@@ -230,6 +230,18 @@ jobs:
           key: scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}
           restore-keys: |
             scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-
+      # The gate and its helpers come from the base branch, as the plan's selection does: a pull
+      # request that edits scripts/ci cannot change what checks it. A file the pull request adds
+      # under scripts/ci is left in place, so a helper it needs still runs. Workflow edits are not
+      # covered by this: pull-request workflows run from the merge ref, so .github/workflows stays
+      # protected only by review, CODEOWNERS or fork-workflow approval.
+      - name: Take the gate and its helpers from the base branch
+        if: github.event.pull_request.base.ref != 'main'
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          git fetch --no-tags --depth=1 origin "refs/heads/$BASE_REF:refs/remotes/origin/$BASE_REF"
+          git checkout "origin/$BASE_REF" -- scripts/ci
       - name: Fetch the latest WPT baselines
         continue-on-error: true
         env:
