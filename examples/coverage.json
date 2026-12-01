@@ -216,6 +216,13 @@
       "animation",
       "compositing",
       "layout"
+    ],
+    "mycel": [
+      "svg",
+      "animation",
+      "text",
+      "components",
+      "framework"
     ]
   },
   "smoke": [

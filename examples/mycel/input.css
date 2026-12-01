@@ -1,0 +1,497 @@
+@import "tailwindcss";
+@source "./index.html";
+@source "./app.tsx";
+
+@font-face {
+  font-family: "Geist";
+  src: url("fonts/Geist-Variable.woff2") format("woff2");
+  font-weight: 100 900;
+}
+@font-face {
+  font-family: "Geist Mono";
+  src: url("fonts/GeistMono-Variable.woff2") format("woff2");
+  font-weight: 100 900;
+}
+
+:root {
+  --bg: #101113;
+  --panel: #17181b;
+  --line: #26272b;
+  --line2: #303136;
+  --t1: #ededef;
+  --t2: #a3a4aa;
+  --t3: #6b6c73;
+  --accent: #b9f04a;
+}
+
+/* The type is set on the font's own line height, not the 1.5 the reset gives the page. */
+html {
+  line-height: normal;
+}
+html,
+body {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+body {
+  background: var(--bg);
+  color: var(--t1);
+  font-family: "Geist", system-ui, sans-serif;
+  font-size: 12px;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+.kicker {
+  font-family: "Geist Mono", ui-monospace, monospace;
+  font-size: 9.5px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--t3);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.rule {
+  height: 1px;
+  background: var(--line);
+}
+
+.top {
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 50px;
+  border-bottom: 1px solid var(--line);
+  app-region: drag;
+}
+.app {
+  position: absolute;
+  left: 92px;
+  top: 17px;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.app span {
+  color: var(--t3);
+  font-weight: 450;
+  margin-left: 8px;
+}
+.search {
+  position: absolute;
+  left: 300px;
+  top: 10px;
+  width: 340px;
+  height: 30px;
+  border-radius: 7px;
+  background: var(--panel);
+  box-shadow: inset 0 0 0 1px var(--line2);
+  display: flex;
+  align-items: center;
+  padding: 0 10px;
+  gap: 8px;
+  font-size: 12.5px;
+  app-region: no-drag;
+}
+.search svg {
+  flex: none;
+}
+.query {
+  white-space: pre;
+}
+.query b {
+  font-weight: 450;
+  color: var(--t1);
+}
+.caret {
+  display: inline-block;
+  width: 1.5px;
+  height: 15px;
+  background: var(--accent);
+  vertical-align: -3px;
+  margin-left: 1px;
+  animation: blink 1060ms steps(1, end) infinite;
+}
+@keyframes blink {
+  0% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0;
+  }
+}
+.added {
+  margin-left: auto;
+  font-family: "Geist Mono", ui-monospace, monospace;
+  font-size: 10px;
+  color: var(--accent);
+}
+.kbd {
+  font-family: "Geist Mono", ui-monospace, monospace;
+  font-size: 9.5px;
+  color: var(--t3);
+  box-shadow: inset 0 0 0 1px var(--line2);
+  border-radius: 4px;
+  padding: 2px 5px;
+}
+
+.views {
+  position: absolute;
+  right: 16px;
+  top: 11px;
+  display: flex;
+  isolation: isolate;
+  border-radius: 7px;
+  box-shadow: inset 0 0 0 1px var(--line2);
+  overflow: hidden;
+  app-region: no-drag;
+}
+.view {
+  font-weight: 500;
+  font-size: 11.5px;
+  padding: 7px 13px;
+  color: var(--t3);
+  transition: color 160ms linear;
+}
+.view[data-checked] {
+  color: var(--t1);
+}
+.views-on {
+  position: absolute;
+  z-index: -1;
+  top: var(--segmented-control-indicator-top);
+  left: var(--segmented-control-indicator-left);
+  width: var(--segmented-control-indicator-width);
+  height: var(--segmented-control-indicator-height);
+  background: #232428;
+  transition-property: left, width;
+  transition-duration: 200ms;
+  transition-timing-function: cubic-bezier(0.2, 0, 0, 1);
+}
+.views-on[data-activation-direction="none"] {
+  transition: none;
+}
+
+#graph {
+  position: absolute;
+  left: 0;
+  top: 51px;
+}
+#graph text {
+  font-family: "Geist", system-ui, sans-serif;
+}
+
+.column {
+  position: absolute;
+  right: 16px;
+  top: 66px;
+  width: 246px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.panel {
+  background: var(--panel);
+  border-radius: 8px;
+  box-shadow: inset 0 0 0 1px var(--line);
+  padding: 14px 14px 12px;
+}
+.swap {
+  animation: arrive 140ms linear;
+}
+@keyframes arrive {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+.live {
+  color: var(--accent);
+}
+.live i {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  margin-right: 6px;
+  vertical-align: 1px;
+}
+.panel h2 {
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+  margin: 12px 0 8px;
+  height: 41px;
+  overflow: hidden;
+}
+.panel p {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--t2);
+  height: 56px;
+}
+.panel p u {
+  text-decoration: none;
+  color: var(--t1);
+  box-shadow: inset 0 -1.5px 0 var(--accent);
+}
+.props {
+  margin-top: 12px;
+}
+.props div {
+  display: flex;
+  justify-content: space-between;
+  padding: 7px 0;
+  font-size: 11.5px;
+  color: var(--t3);
+}
+.props div.rule {
+  padding: 0;
+}
+.props b {
+  font-weight: 500;
+  color: var(--t1);
+  font-variant-numeric: tabular-nums;
+}
+.props b.new {
+  color: var(--accent);
+}
+.suggested {
+  margin-top: 12px;
+  height: 124px;
+}
+.suggested .kicker {
+  margin-bottom: 4px;
+}
+.suggested .row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 0;
+  font-size: 11.5px;
+  color: var(--t1);
+  animation: arrive 140ms linear;
+}
+.suggested .row em {
+  font-style: normal;
+  color: var(--t3);
+  margin-left: auto;
+  font-size: 10.5px;
+}
+.suggested .row s {
+  text-decoration: none;
+  font-family: "Geist Mono", ui-monospace, monospace;
+  color: var(--accent);
+  font-size: 11px;
+  width: 10px;
+}
+.suggested .row.pending {
+  color: var(--t3);
+}
+.suggested .hint {
+  padding: 6px 0;
+  font-size: 11.5px;
+  color: var(--t3);
+}
+.progress {
+  flex: 1;
+  max-width: 46px;
+  margin-left: 8px;
+}
+.progress-track {
+  height: 2px;
+  background: var(--line2);
+  border-radius: 1px;
+  overflow: hidden;
+}
+.progress-fill {
+  height: 100%;
+  background: var(--accent);
+}
+.buttons {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+}
+.button {
+  flex: 1;
+  text-align: center;
+  font-size: 11.5px;
+  font-weight: 550;
+  padding: 7px 0;
+  border-radius: 6px;
+  box-shadow: inset 0 0 0 1px var(--line2);
+  color: var(--t1);
+  background: #1d1e22;
+}
+.button.primary {
+  background: var(--t1);
+  color: #101113;
+  box-shadow: none;
+}
+
+.side {
+  background: var(--panel);
+  border-radius: 8px;
+  box-shadow: inset 0 0 0 1px var(--line);
+  padding: 12px 14px;
+}
+.side .head {
+  margin-bottom: 6px;
+}
+.cluster {
+  display: flex;
+  align-items: center;
+  padding: 6px 0;
+  font-size: 11.5px;
+  color: var(--t2);
+}
+.cluster b {
+  font-weight: 500;
+  color: var(--t1);
+  width: 74px;
+}
+.cluster span {
+  font-family: "Geist Mono", ui-monospace, monospace;
+  font-size: 10px;
+  color: var(--t3);
+  width: 34px;
+  text-align: right;
+}
+.cluster i {
+  flex: 1;
+  height: 10px;
+  margin-left: 10px;
+  display: flex;
+  align-items: flex-end;
+  gap: 1.5px;
+}
+.cluster i u {
+  flex: 1;
+  background: #3a3b41;
+  display: block;
+}
+.cluster i u.new {
+  background: var(--accent);
+}
+
+.log {
+  position: relative;
+  height: 84px;
+  overflow: hidden;
+}
+.entry {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 21px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-family: "Geist Mono", ui-monospace, monospace;
+  font-size: 9.8px;
+  color: var(--t3);
+  white-space: nowrap;
+  transition: transform 140ms ease-out;
+}
+.entry s {
+  text-decoration: none;
+  color: var(--t3);
+}
+.entry em {
+  font-style: normal;
+  color: var(--t3);
+  margin-left: auto;
+}
+.entry.fresh {
+  color: var(--t1);
+  animation: arrive 140ms linear;
+}
+.entry.fresh s {
+  color: var(--accent);
+}
+
+.status {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 38px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  padding: 0 16px;
+  gap: 22px;
+  font-size: 11.5px;
+  color: var(--t3);
+}
+.status b {
+  color: var(--t1);
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+  margin-right: 5px;
+}
+.status .plus {
+  color: var(--accent);
+  font-family: "Geist Mono", ui-monospace, monospace;
+  font-size: 10.5px;
+  margin-left: 2px;
+}
+.depth {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.depth b {
+  margin: 0;
+}
+.slider {
+  width: 120px;
+}
+.slider-control {
+  display: flex;
+  touch-action: none;
+  align-items: center;
+  height: 16px;
+}
+.slider-track {
+  position: relative;
+  width: 100%;
+  height: 2px;
+  background: var(--line2);
+}
+.slider-fill {
+  height: 100%;
+  background: var(--t2);
+}
+.slider-thumb {
+  position: absolute;
+  top: 50%;
+  translate: -50% -50%;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--bg);
+  box-shadow: inset 0 0 0 1.5px var(--t1);
+}
+.legend {
+  margin-left: auto;
+  display: flex;
+  gap: 16px;
+  align-items: center;
+  font-size: 11px;
+}
+.legend span {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.legend svg {
+  display: block;
+}
