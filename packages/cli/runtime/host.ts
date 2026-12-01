@@ -117,6 +117,8 @@ export declare function hostRefreshInterval(): number;
 export declare function hostUntilRefresh(): number;
 /** Whether a canvas in the window presents through GL, whose swap waits for the display. */
 export declare function hostGlWindow(): number;
+/** Whether this platform's host backs a WebGL 2 context at all (Windows does not yet). */
+export declare function hostGlSupported(): number;
 export declare function hostEventX(): number;
 export declare function hostEventY(): number;
 export declare function hostViewWidth(): number;
@@ -676,6 +678,101 @@ export declare function hostGlExtensionCount(canvas: number): number;
 export declare function hostGlExtensionString(canvas: number, index: number, receive: (value: string) => void): void;
 export declare function hostGlGetError(canvas: number): number;
 export declare function hostGlReadPixels(canvas: number, x: number, y: number, w: number, h: number, out: Uint8Array): void;
+
+// WebGL 2: multisampling, blits and readback, and the rest of the drawing surface.
+export declare function hostGlRenderbufferStorageMultisample(canvas: number, target: number, samples: number,
+  format: number, width: number, height: number): void;
+export declare function hostGlBlitFramebuffer(canvas: number, sx0: number, sy0: number, sx1: number, sy1: number,
+  dx0: number, dy0: number, dx1: number, dy1: number, mask: number, filter: number): void;
+export declare function hostGlInvalidateFramebuffer(canvas: number, target: number, count: number,
+  attachments: Uint8Array): void;
+export declare function hostGlReadBuffer(canvas: number, src: number): void;
+export declare function hostGlCopyTexImage2D(canvas: number, target: number, level: number, internalformat: number,
+  x: number, y: number, width: number, height: number, border: number): void;
+export declare function hostGlCopyTexSubImage2D(canvas: number, target: number, level: number, xoffset: number,
+  yoffset: number, x: number, y: number, width: number, height: number): void;
+export declare function hostGlCopyTexSubImage3D(canvas: number, target: number, level: number, xoffset: number,
+  yoffset: number, zoffset: number, x: number, y: number, width: number, height: number): void;
+export declare function hostGlTexStorage3D(canvas: number, target: number, levels: number, internalformat: number,
+  width: number, height: number, depth: number): void;
+export declare function hostGlTexSubImage3D(canvas: number, target: number, level: number, x: number, y: number,
+  z: number, width: number, height: number, depth: number, format: number, type: number,
+  pixels: Uint8Array): void;
+export declare function hostGlFramebufferTextureLayer(canvas: number, target: number, attachment: number,
+  textarget: number, texture: number, level: number, layer: number): void;
+export declare function hostGlCompressedTexImage2D(canvas: number, target: number, level: number,
+  internalformat: number, width: number, height: number, border: number, imageSize: number,
+  data: Uint8Array): void;
+export declare function hostGlCompressedTexSubImage2D(canvas: number, target: number, level: number, x: number,
+  y: number, width: number, height: number, format: number, imageSize: number, data: Uint8Array): void;
+export declare function hostGlCompressedTexImage3D(canvas: number, target: number, level: number,
+  internalformat: number, width: number, height: number, depth: number, border: number, imageSize: number,
+  data: Uint8Array): void;
+export declare function hostGlCompressedTexSubImage3D(canvas: number, target: number, level: number, x: number,
+  y: number, z: number, width: number, height: number, depth: number, format: number, imageSize: number,
+  data: Uint8Array): void;
+export declare function hostGlClearBufferfv(canvas: number, buffer: number, drawbuffer: number,
+  data: Uint8Array): void;
+export declare function hostGlClearBufferiv(canvas: number, buffer: number, drawbuffer: number,
+  data: Uint8Array): void;
+export declare function hostGlClearBufferuiv(canvas: number, buffer: number, drawbuffer: number,
+  data: Uint8Array): void;
+export declare function hostGlClearBufferfi(canvas: number, buffer: number, drawbuffer: number, depth: number,
+  stencil: number): void;
+export declare function hostGlBindBufferRange(canvas: number, target: number, index: number, buffer: number,
+  offset: number, size: number): void;
+export declare function hostGlBindBufferBase(canvas: number, target: number, index: number, buffer: number): void;
+export declare function hostGlUniformBlockBinding(canvas: number, program: number, index: number,
+  binding: number): void;
+export declare function hostGlGetActiveUniformBlockParameter(canvas: number, program: number, index: number,
+  pname: number, out: Uint8Array): number;
+export declare function hostGlGetActiveUniformBlockName(canvas: number, program: number, index: number,
+  receive: (name: string) => void): void;
+export declare function hostGlGetActiveUniforms(canvas: number, program: number, count: number,
+  indices: Uint8Array, pname: number, out: Uint8Array): void;
+export declare function hostGlGetInternalformatParameter(canvas: number, target: number, internalformat: number,
+  pname: number, out: Uint8Array): number;
+export declare function hostGlGetRenderbufferParameter(canvas: number, target: number, pname: number): number;
+export declare function hostGlGetFramebufferAttachmentParameter(canvas: number, target: number,
+  attachment: number, pname: number): number;
+export declare function hostGlGetBufferSubData(canvas: number, target: number, offset: number,
+  out: Uint8Array): void;
+export declare function hostGlGetIndexedParameter(canvas: number, index: number, pname: number,
+  out: Uint8Array): number;
+export declare function hostGlCreateQuery(canvas: number): number;
+export declare function hostGlDeleteQuery(canvas: number, query: number): void;
+export declare function hostGlBeginQuery(canvas: number, target: number, query: number): void;
+export declare function hostGlEndQuery(canvas: number, target: number): void;
+export declare function hostGlGetQueryParameter(canvas: number, query: number, pname: number): number;
+export declare function hostGlFenceSync(canvas: number, condition: number, flags: number): number;
+export declare function hostGlClientWaitSync(canvas: number, sync: number, flags: number, timeout: number): number;
+export declare function hostGlWaitSync(canvas: number, sync: number, flags: number, timeout: number): void;
+export declare function hostGlGetSyncParameter(canvas: number, sync: number, pname: number): number;
+export declare function hostGlDeleteSync(canvas: number, sync: number): void;
+export declare function hostGlCreateSampler(canvas: number): number;
+export declare function hostGlDeleteSampler(canvas: number, sampler: number): void;
+export declare function hostGlBindSampler(canvas: number, unit: number, sampler: number): void;
+export declare function hostGlSamplerParameteri(canvas: number, sampler: number, pname: number, param: number): void;
+export declare function hostGlSamplerParameterf(canvas: number, sampler: number, pname: number, param: number): void;
+export declare function hostGlCreateTransformFeedback(canvas: number): number;
+export declare function hostGlDeleteTransformFeedback(canvas: number, feedback: number): void;
+export declare function hostGlBindTransformFeedback(canvas: number, target: number, feedback: number): void;
+export declare function hostGlBeginTransformFeedback(canvas: number, mode: number): void;
+export declare function hostGlEndTransformFeedback(canvas: number): void;
+export declare function hostGlPauseTransformFeedback(canvas: number): void;
+export declare function hostGlResumeTransformFeedback(canvas: number): void;
+export declare function hostGlTransformFeedbackVaryings(canvas: number, program: number, count: number,
+  names: string, bufferMode: number): void;
+export declare function hostGlTransformFeedbackVaryingName(canvas: number, program: number, index: number,
+  receive: (name: string) => void): void;
+export declare function hostGlTransformFeedbackVaryingType(canvas: number, program: number, index: number): number;
+export declare function hostGlTransformFeedbackVaryingSize(canvas: number, program: number, index: number): number;
+export declare function hostGlGetShaderSource(canvas: number, shader: number, receive: (source: string) => void): void;
+export declare function hostGlUniform1ui(canvas: number, location: number, v0: number): void;
+export declare function hostGlUniform2ui(canvas: number, location: number, v0: number, v1: number): void;
+export declare function hostGlUniform3ui(canvas: number, location: number, v0: number, v1: number, v2: number): void;
+export declare function hostGlUniform4ui(canvas: number, location: number, v0: number, v1: number, v2: number,
+  v3: number): void;
 
 export const EV_NONE = 0;
 export const EV_QUIT = 1;

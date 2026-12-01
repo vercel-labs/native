@@ -8,7 +8,7 @@
 // The drawing buffer is a framebuffer object, and painting the canvas reads it back into the
 // canvas bitmap, so the display list and everything else stays CoreGraphics.
 
-import { hostCanvasCreate, hostCanvasResize, hostGlAttach, hostGlSetAlpha, hostGlActiveTexture,
+import { hostCanvasCreate, hostCanvasResize, hostGlAttach, hostGlSetAlpha, hostGlSupported, hostGlActiveTexture,
   hostGlCreateBuffer, hostGlCreateTexture, hostGlCreateFramebuffer, hostGlCreateRenderbuffer,
   hostGlCreateProgram, hostGlCreateShader, hostGlCreateVertexArray, hostGlDeleteObject,
   hostGlBindBuffer, hostGlBufferData, hostGlBufferDataSize, hostGlBufferSubData, hostGlBindTexture,
@@ -17,7 +17,8 @@ import { hostCanvasCreate, hostCanvasResize, hostGlAttach, hostGlSetAlpha, hostG
   hostGlShaderSource, hostGlCompileShader, hostGlGetShaderParameter, hostGlGetShaderInfoLog,
   hostGlAttachShader, hostGlDetachShader, hostGlBindAttribLocation, hostGlLinkProgram,
   hostGlUseProgram, hostGlGetProgramParameter, hostGlGetProgramInfoLog, hostGlGetAttribLocation,
-  hostGlGetUniformLocation, hostGlActiveUniformName, hostGlActiveUniformType, hostGlActiveUniformSize,
+  hostGlGetUniformLocation, hostGlGetUniformBlockIndex, hostGlActiveUniformName, hostGlActiveUniformType,
+  hostGlActiveUniformSize,
   hostGlActiveAttribName, hostGlActiveAttribType, hostGlActiveAttribSize, hostGlUniform1f,
   hostGlUniform1i, hostGlUniform, hostGlUniformMatrix, hostGlBindVertexArray,
   hostGlEnableVertexAttribArray, hostGlDisableVertexAttribArray, hostGlVertexAttribPointer,
@@ -33,7 +34,24 @@ import { hostCanvasCreate, hostCanvasResize, hostGlAttach, hostGlSetAlpha, hostG
   hostGlGetParameterInt, hostGlGetParameterInts, hostGlGetParameterFloats,
   hostGlGetParameterString, hostGlExtensionCount, hostGlExtensionString,
   hostGlTexImage2DFromImage, hostGlTexSubImage2DFromImage, hostGlDrawBuffers,
-  hostGlGetError, hostGlReadPixels } from "./host.ts";
+  hostGlGetError, hostGlReadPixels, hostGlRenderbufferStorageMultisample, hostGlBlitFramebuffer,
+  hostGlInvalidateFramebuffer, hostGlReadBuffer, hostGlCopyTexImage2D, hostGlCopyTexSubImage2D,
+  hostGlCopyTexSubImage3D, hostGlTexStorage3D, hostGlTexSubImage3D, hostGlFramebufferTextureLayer,
+  hostGlCompressedTexImage2D, hostGlCompressedTexSubImage2D, hostGlCompressedTexImage3D,
+  hostGlCompressedTexSubImage3D, hostGlClearBufferfv, hostGlClearBufferiv, hostGlClearBufferuiv,
+  hostGlClearBufferfi, hostGlBindBufferRange, hostGlBindBufferBase, hostGlUniformBlockBinding,
+  hostGlGetActiveUniformBlockParameter, hostGlGetActiveUniformBlockName, hostGlGetActiveUniforms,
+  hostGlGetInternalformatParameter, hostGlGetRenderbufferParameter,
+  hostGlGetFramebufferAttachmentParameter, hostGlGetBufferSubData, hostGlGetIndexedParameter,
+  hostGlCreateQuery, hostGlDeleteQuery, hostGlBeginQuery, hostGlEndQuery, hostGlGetQueryParameter,
+  hostGlFenceSync, hostGlClientWaitSync, hostGlWaitSync, hostGlGetSyncParameter, hostGlDeleteSync,
+  hostGlCreateSampler, hostGlDeleteSampler, hostGlBindSampler, hostGlSamplerParameteri,
+  hostGlSamplerParameterf, hostGlCreateTransformFeedback, hostGlDeleteTransformFeedback,
+  hostGlBindTransformFeedback, hostGlBeginTransformFeedback, hostGlEndTransformFeedback,
+  hostGlPauseTransformFeedback, hostGlResumeTransformFeedback, hostGlTransformFeedbackVaryings,
+  hostGlTransformFeedbackVaryingName, hostGlTransformFeedbackVaryingType,
+  hostGlTransformFeedbackVaryingSize, hostGlGetShaderSource, hostGlUniform1ui, hostGlUniform2ui,
+  hostGlUniform3ui, hostGlUniform4ui } from "./host.ts";
 import { Event } from "./dom.ts";
 import type { HTMLCanvasElement } from "./dom.ts";
 import { invalidatePaint } from "./invalidation.ts";
@@ -249,6 +267,38 @@ export class WebGLVertexArrayObject {
   }
 }
 
+export class WebGLQuery {
+  get [Symbol.toStringTag](): string { return "WebGLQuery"; }
+  readonly id: number;
+  constructor(id: number) {
+    this.id = id;
+  }
+}
+
+export class WebGLSampler {
+  get [Symbol.toStringTag](): string { return "WebGLSampler"; }
+  readonly id: number;
+  constructor(id: number) {
+    this.id = id;
+  }
+}
+
+export class WebGLSync {
+  get [Symbol.toStringTag](): string { return "WebGLSync"; }
+  readonly id: number;
+  constructor(id: number) {
+    this.id = id;
+  }
+}
+
+export class WebGLTransformFeedback {
+  get [Symbol.toStringTag](): string { return "WebGLTransformFeedback"; }
+  readonly id: number;
+  constructor(id: number) {
+    this.id = id;
+  }
+}
+
 export class WebGLUniformLocation {
   get [Symbol.toStringTag](): string { return "WebGLUniformLocation"; }
   readonly location: number;
@@ -348,9 +398,22 @@ class Attributes {
   }
 }
 
+/** The event the element fires before getContext answers null, as the specification orders it. */
+function reportContextCreationFailure(canvas: HTMLCanvasElement, statusMessage: string): void {
+  const failure = new Event("webglcontextcreationerror") as Event & { statusMessage: string };
+  failure.statusMessage = statusMessage;
+  canvas.dispatchEvent(failure);
+}
+
 /** Makes the drawing buffer and GL context for a newly requested "webgl2" canvas context. */
 export function createWebGL2Context(canvas: HTMLCanvasElement, width: number, height: number,
                                     asked: WebGLContextAttributes | null): WebGL2RenderingContext | null {
+  // A platform whose host has no WebGL 2 backend answers exactly as a browser without WebGL 2
+  // does: null, after the creation-error event, so a page can feature-detect and fall back.
+  if (hostGlSupported() <= 0) {
+    reportContextCreationFailure(canvas, "WebGL 2 is not supported on this platform");
+    return null;
+  }
   const w = width < 1 ? 1 : width;
   const h = height < 1 ? 1 : height;
   const attributes = new Attributes(asked);
@@ -360,9 +423,7 @@ export function createWebGL2Context(canvas: HTMLCanvasElement, width: number, he
   if (ok <= 0) {
     // The spec has the element announce the failure before getContext answers null, so a page can
     // tell a machine without WebGL from one that refused this particular context.
-    const failure = new Event("webglcontextcreationerror") as Event & { statusMessage: string };
-    failure.statusMessage = "Could not create a WebGL 2 context";
-    canvas.dispatchEvent(failure);
+    reportContextCreationFailure(canvas, "Could not create a WebGL 2 context");
     return null;
   }
   return new WebGL2RenderingContext(canvas, hostId, w, h, asked);
@@ -392,6 +453,38 @@ export class WebGL2RenderingContext {
   /** The extension names and objects this context offers, worked out once on first ask. */
   private extensionNames: string[] | null = null;
   private extensionObjects: WebGLExtension[] = [];
+  /** The errors WebGL itself detects, ahead of the driver's own: getError returns them first. */
+  private errors: number[] = [];
+  /** Objects by GL name, so an attachment query can answer the API's object, not a bare name. */
+  private buffers = new Map<number, WebGLBuffer>();
+  private textures = new Map<number, WebGLTexture>();
+  private renderbuffers = new Map<number, WebGLRenderbuffer>();
+  private framebuffers = new Map<number, WebGLFramebuffer>();
+  private queries = new Map<number, WebGLQuery>();
+  private activeQueries = new Map<number, WebGLQuery>();
+  private samplers = new Map<number, WebGLSampler>();
+  private syncs = new Map<number, WebGLSync>();
+  private transformFeedbacks = new Map<number, WebGLTransformFeedback>();
+  /** The read and draw framebuffer bindings, and the renderbuffer binding, as the page set them. */
+  private readFramebuffer: WebGLFramebuffer | null = null;
+  private drawFramebuffer: WebGLFramebuffer | null = null;
+  private renderbufferBinding: WebGLRenderbuffer | null = null;
+  /** What each renderbuffer's storage call made, for sample counts and attachment queries. */
+  private renderbufferInfo = new Map<number, { internalformat: number; width: number; height: number; samples: number }>();
+  /** What each texture's base level was stored as, for attachment formats and sizes. */
+  private textureInfo = new Map<number, { internalformat: number; width: number; height: number }>();
+  /** The texture bound to each target, so a storage call knows which texture it reserves. */
+  private textureBindings = new Map<number, WebGLTexture | null>();
+  /** The buffer bound to each target, and every buffer's byte size, for range and readback checks. */
+  private bufferBindings = new Map<number, WebGLBuffer | null>();
+  private bufferInfo = new Map<number, { size: number }>();
+  /** The buffer at each indexed binding point (uniform blocks, transform feedback). */
+  private indexedBindings = new Map<number, Map<number, WebGLBuffer | null>>();
+  /** The read buffer the page selected, checked when pixels are read rather than when it is set. */
+  private readBufferValue = 0x0405; // BACK
+  /** Each framebuffer's attachments, with the format and size a blit has to reason about. */
+  private framebufferInfo = new Map<number, Map<number,
+    { kind: number; id: number; level: number; layer: number; format: number; width: number; height: number }>>();
 
   constructor(canvas: HTMLCanvasElement, hostId: number, width: number, height: number,
               asked: WebGLContextAttributes | null) {
@@ -883,6 +976,7 @@ export class WebGL2RenderingContext {
   readonly TEXTURE_WRAP_S = 0x2802;
   readonly TEXTURE_WRAP_T = 0x2803;
   readonly TIMEOUT_EXPIRED = 0x911B;
+  readonly TIMEOUT_IGNORED = -1;
   readonly TRANSFORM_FEEDBACK = 0x8E22;
   readonly TRANSFORM_FEEDBACK_ACTIVE = 0x8E24;
   readonly TRANSFORM_FEEDBACK_BINDING = 0x8E25;
@@ -985,7 +1079,103 @@ export class WebGL2RenderingContext {
   }
 
   getError(): number {
+    // WebGL's own checks answer first; the driver's errors follow, one per call.
+    if (this.errors.length > 0) return this.errors.shift()!;
     return hostGlGetError(this.hostId);
+  }
+
+  /** Records one error the specification raises before any GL call, the first of each kind kept. */
+  private fail(error: number): void {
+    if (this.errors.indexOf(error) < 0) this.errors.push(error);
+  }
+
+  /** The maximum sample count the context supports; a larger request is INVALID_OPERATION. */
+  private maxSamples(): number {
+    const max = hostGlGetParameterInt(this.hostId, 0x8D57); // GL_MAX_SAMPLES
+    return max > 0 ? max : 1;
+  }
+
+  /** The sample count of a framebuffer: its most-sampled attachment, or the drawing buffer's own. */
+  private framebufferSamples(framebuffer: WebGLFramebuffer | null): number {
+    if (framebuffer === null) return this.antialiasBuffer ? Math.min(4, this.maxSamples()) : 0;
+    const attachments = this.framebufferInfo.get(framebuffer.id);
+    if (attachments === undefined) return 0;
+    let samples = 0;
+    for (const attachment of attachments.values()) {
+      const info = this.renderbufferInfo.get(attachment.id);
+      if (attachment.kind === 3 && info !== undefined && info.samples > samples) samples = info.samples;
+    }
+    return samples;
+  }
+
+  /** The size of a framebuffer: its largest attachment, or the drawing buffer's own. */
+  private framebufferSize(framebuffer: WebGLFramebuffer | null): { width: number; height: number } {
+    if (framebuffer === null) return { width: this.drawingBufferWidth, height: this.drawingBufferHeight };
+    const attachments = this.framebufferInfo.get(framebuffer.id);
+    let width = 0, height = 0;
+    if (attachments !== undefined) {
+      for (const attachment of attachments.values()) {
+        width = Math.max(width, attachment.width);
+        height = Math.max(height, attachment.height);
+      }
+    }
+    return { width, height };
+  }
+
+  /** One attachment's record, with a depth-stencil attachment answering for either half. */
+  private framebufferAttachment(framebuffer: WebGLFramebuffer | null, attachment: number): {
+    kind: number; id: number; level: number; layer: number; format: number; width: number; height: number;
+  } | null {
+    if (framebuffer === null) return { kind: 0, id: 0, level: 0, layer: 0, format: this.RGBA8,
+      width: this.drawingBufferWidth, height: this.drawingBufferHeight };
+    const attachments = this.framebufferInfo.get(framebuffer.id);
+    if (attachments === undefined) return null;
+    const direct = attachments.get(attachment);
+    if (direct !== undefined) return direct;
+    if (attachment === this.DEPTH_ATTACHMENT || attachment === this.STENCIL_ATTACHMENT) {
+      return attachments.get(this.DEPTH_STENCIL_ATTACHMENT) ?? null;
+    }
+    return null;
+  }
+
+  /** Whether the read and draw framebuffers share an object behind the attachment's mask. */
+  private framebufferAliases(read: WebGLFramebuffer | null, draw: WebGLFramebuffer | null, attachment: number): boolean {
+    const a = this.framebufferAttachment(read, attachment);
+    const b = this.framebufferAttachment(draw, attachment);
+    return a !== null && b !== null && a.kind !== 0 && a.kind === b.kind && a.id === b.id;
+  }
+
+  private currentReadFramebuffer(): WebGLFramebuffer | null {
+    return this.readFramebuffer;
+  }
+
+  private currentDrawFramebuffer(): WebGLFramebuffer | null {
+    return this.drawFramebuffer;
+  }
+
+  private framebufferComplete(framebuffer: WebGLFramebuffer | null, target: number): boolean {
+    if (framebuffer === null) return true;
+    return this.checkFramebufferStatus(target) === this.FRAMEBUFFER_COMPLETE;
+  }
+
+  /** The base-level size of a texture attached at `level`, as a framebuffer sees it. */
+  private attachmentSize(texture: WebGLTexture, level: number): { width: number; height: number } {
+    const info = this.textureInfo.get(texture.id);
+    if (info === undefined) return { width: 0, height: 0 };
+    return { width: Math.max(1, info.width >> level), height: Math.max(1, info.height >> level) };
+  }
+
+  private attachInfo(framebuffer: WebGLFramebuffer | undefined, attachment: number, kind: number,
+                     id: number, level: number, layer: number, format: number, width: number,
+                     height: number): void {
+    if (framebuffer === undefined) return;
+    let map = this.framebufferInfo.get(framebuffer.id);
+    if (map === undefined) {
+      map = new Map();
+      this.framebufferInfo.set(framebuffer.id, map);
+    }
+    if (id === 0) map.delete(attachment);
+    else map.set(attachment, { kind, id, level, layer, format, width, height });
   }
 
   getExtension(name: string): any {
@@ -1059,8 +1249,10 @@ export class WebGL2RenderingContext {
     if (pname === this.MAX_VARYING_VECTORS) return this.parameterInt(0x8B4B) / 4;
     if (pname === this.MAX_ELEMENT_INDEX) return 4294967295;
     if (pname === this.MAX_CLIENT_WAIT_TIMEOUT_WEBGL) return 0;
-    if (pname === this.DRAW_FRAMEBUFFER_BINDING || pname === this.FRAMEBUFFER_BINDING) return 0;
-    if (pname === this.READ_FRAMEBUFFER_BINDING) return 0;
+    if (pname === this.DRAW_FRAMEBUFFER_BINDING || pname === this.FRAMEBUFFER_BINDING) {
+      return this.drawFramebuffer;
+    }
+    if (pname === this.READ_FRAMEBUFFER_BINDING) return this.readFramebuffer;
     if (pname === this.GENERATE_MIPMAP_HINT) return this.generateMipmapHint;
     if (pname === this.UNPACK_FLIP_Y_WEBGL) return this.unpackFlipY;
     if (pname === this.UNPACK_PREMULTIPLY_ALPHA_WEBGL) return this.unpackPremultiplyAlpha;
@@ -1111,20 +1303,45 @@ export class WebGL2RenderingContext {
 
   // Buffers
   createBuffer(): WebGLBuffer {
-    return new WebGLBuffer(hostGlCreateBuffer(this.hostId));
+    const buffer = new WebGLBuffer(hostGlCreateBuffer(this.hostId));
+    this.buffers.set(buffer.id, buffer);
+    return buffer;
   }
 
   deleteBuffer(buffer: WebGLBuffer | null): void {
-    if (buffer !== null) hostGlDeleteObject(this.hostId, 0, buffer.id);
+    if (buffer === null) return;
+    hostGlDeleteObject(this.hostId, 0, buffer.id);
+    this.buffers.delete(buffer.id);
+    this.bufferInfo.delete(buffer.id);
+    for (const [target, bound] of this.bufferBindings) {
+      if (bound === buffer) this.bufferBindings.set(target, null);
+    }
+    for (const byIndex of this.indexedBindings.values()) {
+      for (const [index, bound] of byIndex) if (bound === buffer) byIndex.set(index, null);
+    }
+  }
+
+  isBuffer(buffer: WebGLBuffer | null): boolean {
+    return buffer !== null && this.buffers.has(buffer.id);
   }
 
   bindBuffer(target: number, buffer: WebGLBuffer | null): void {
+    this.bufferBindings.set(target, buffer);
     hostGlBindBuffer(this.hostId, target, buffer === null ? 0 : buffer.id);
   }
 
   bufferData(target: number, data: GlView | number, usage: number): void {
-    if (typeof data === "number") hostGlBufferDataSize(this.hostId, target, data, usage);
-    else hostGlBufferData(this.hostId, target, usage, viewBytes(data));
+    let size: number;
+    if (typeof data === "number") {
+      size = data;
+      hostGlBufferDataSize(this.hostId, target, data, usage);
+    } else {
+      const bytes = viewBytes(data);
+      size = bytes.length;
+      hostGlBufferData(this.hostId, target, usage, bytes);
+    }
+    const buffer = this.bufferBindings.get(target) ?? null;
+    if (buffer !== null) this.bufferInfo.set(buffer.id, { size });
   }
 
   bufferSubData(target: number, offset: number, data: GlView): void {
@@ -1133,11 +1350,21 @@ export class WebGL2RenderingContext {
 
   // Textures
   createTexture(): WebGLTexture {
-    return new WebGLTexture(hostGlCreateTexture(this.hostId));
+    const texture = new WebGLTexture(hostGlCreateTexture(this.hostId));
+    this.textures.set(texture.id, texture);
+    return texture;
   }
 
   deleteTexture(texture: WebGLTexture | null): void {
-    if (texture !== null) hostGlDeleteObject(this.hostId, 1, texture.id);
+    if (texture !== null) {
+      hostGlDeleteObject(this.hostId, 1, texture.id);
+      this.textures.delete(texture.id);
+      this.textureInfo.delete(texture.id);
+    }
+  }
+
+  isTexture(texture: WebGLTexture | null): boolean {
+    return texture !== null && this.textures.has(texture.id);
   }
 
   activeTexture(texture: number): void {
@@ -1145,6 +1372,9 @@ export class WebGL2RenderingContext {
   }
 
   bindTexture(target: number, texture: WebGLTexture | null): void {
+    const key = target >= this.TEXTURE_CUBE_MAP_POSITIVE_X && target <= this.TEXTURE_CUBE_MAP_NEGATIVE_Z
+      ? this.TEXTURE_CUBE_MAP : target;
+    this.textureBindings.set(key, texture);
     hostGlBindTexture(this.hostId, target, texture === null ? 0 : texture.id);
   }
 
@@ -1185,6 +1415,7 @@ export class WebGL2RenderingContext {
       if (id >= 0) {
         hostGlTexImage2DFromImage(this.hostId, target, level, internalformat, id, this.unpackFlipY ? 1 : 0,
                                   this.unpackPremultiplyAlpha ? 1 : 0);
+        this.noteTexture(target, level, internalformat, borderOrSource.width, borderOrSource.height);
       }
       return;
     }
@@ -1202,6 +1433,7 @@ export class WebGL2RenderingContext {
       hostGlTexImage2D(this.hostId, target, level, internalformat, width, height, border, format, type,
                        viewBytes(pixels));
     }
+    this.noteTexture(target, level, internalformat, width, height);
   }
 
   /** A whole texture from a canvas or ImageData: straight RGBA8 rows, unpack options applied. */
@@ -1213,12 +1445,14 @@ export class WebGL2RenderingContext {
     hostGlTexImage2D(this.hostId, target, level, internalformat, width, height, 0, RGBA, UNSIGNED_BYTE,
                      unpackPixels(bytes, width, height, RGBA, UNSIGNED_BYTE, this.unpackFlipY,
                                   this.unpackPremultiplyAlpha));
+    this.noteTexture(target, level, internalformat, width, height);
   }
 
   texImage3D(target: number, level: number, internalformat: number, width: number, height: number,
              depth: number, border: number, format: number, type: number, pixels: GlView | null): void {
     hostGlTexImage3D(this.hostId, target, level, internalformat, width, height, depth, border, format, type,
                      pixels === null ? new Uint8Array(0) : viewBytes(pixels));
+    this.noteTexture(target, level, internalformat, width, height);
   }
 
   texSubImage2D(target: number, level: number, x: number, y: number, width: number, height: number,
@@ -1261,8 +1495,19 @@ export class WebGL2RenderingContext {
                                      this.unpackPremultiplyAlpha));
   }
 
+  /** Remembers the format and base size a texture was stored with, for attachment reasoning. */
+  private noteTexture(target: number, level: number, internalformat: number, width: number,
+                      height: number): void {
+    if (level !== 0) return;
+    const key = target >= this.TEXTURE_CUBE_MAP_POSITIVE_X && target <= this.TEXTURE_CUBE_MAP_NEGATIVE_Z
+      ? this.TEXTURE_CUBE_MAP : target;
+    const texture = this.textureBindings.get(key) ?? null;
+    if (texture !== null) this.textureInfo.set(texture.id, { internalformat, width, height });
+  }
+
   texStorage2D(target: number, levels: number, internalformat: number, width: number, height: number): void {
     hostGlTexStorage2D(this.hostId, target, levels, internalformat, width, height);
+    this.noteTexture(target, 0, internalformat, width, height);
   }
 
   // Shaders and programs
@@ -1532,43 +1777,178 @@ export class WebGL2RenderingContext {
 
   // Framebuffers and renderbuffers
   createFramebuffer(): WebGLFramebuffer {
-    return new WebGLFramebuffer(hostGlCreateFramebuffer(this.hostId));
+    const framebuffer = new WebGLFramebuffer(hostGlCreateFramebuffer(this.hostId));
+    this.framebuffers.set(framebuffer.id, framebuffer);
+    return framebuffer;
   }
 
   deleteFramebuffer(framebuffer: WebGLFramebuffer | null): void {
-    if (framebuffer !== null) hostGlDeleteObject(this.hostId, 2, framebuffer.id);
+    if (framebuffer === null) return;
+    hostGlDeleteObject(this.hostId, 2, framebuffer.id);
+    this.framebuffers.delete(framebuffer.id);
+    this.framebufferInfo.delete(framebuffer.id);
+    if (this.readFramebuffer === framebuffer) this.readFramebuffer = null;
+    if (this.drawFramebuffer === framebuffer) this.drawFramebuffer = null;
+  }
+
+  isFramebuffer(framebuffer: WebGLFramebuffer | null): boolean {
+    return framebuffer !== null && this.framebuffers.has(framebuffer.id);
   }
 
   bindFramebuffer(target: number, framebuffer: WebGLFramebuffer | null): void {
+    if (target === this.FRAMEBUFFER || target === this.DRAW_FRAMEBUFFER) this.drawFramebuffer = framebuffer;
+    if (target === this.FRAMEBUFFER || target === this.READ_FRAMEBUFFER) this.readFramebuffer = framebuffer;
     hostGlBindFramebuffer(this.hostId, target, framebuffer === null ? 0 : framebuffer.id);
   }
 
   createRenderbuffer(): WebGLRenderbuffer {
-    return new WebGLRenderbuffer(hostGlCreateRenderbuffer(this.hostId));
+    const renderbuffer = new WebGLRenderbuffer(hostGlCreateRenderbuffer(this.hostId));
+    this.renderbuffers.set(renderbuffer.id, renderbuffer);
+    return renderbuffer;
   }
 
   deleteRenderbuffer(renderbuffer: WebGLRenderbuffer | null): void {
-    if (renderbuffer !== null) hostGlDeleteObject(this.hostId, 3, renderbuffer.id);
+    if (renderbuffer === null) return;
+    hostGlDeleteObject(this.hostId, 3, renderbuffer.id);
+    this.renderbuffers.delete(renderbuffer.id);
+    this.renderbufferInfo.delete(renderbuffer.id);
+    if (this.renderbufferBinding === renderbuffer) this.renderbufferBinding = null;
+  }
+
+  isRenderbuffer(renderbuffer: WebGLRenderbuffer | null): boolean {
+    return renderbuffer !== null && this.renderbuffers.has(renderbuffer.id);
   }
 
   bindRenderbuffer(target: number, renderbuffer: WebGLRenderbuffer | null): void {
+    if (target === this.RENDERBUFFER) this.renderbufferBinding = renderbuffer;
     hostGlBindRenderbuffer(this.hostId, target, renderbuffer === null ? 0 : renderbuffer.id);
   }
 
   renderbufferStorage(target: number, internalformat: number, width: number, height: number): void {
+    if (target !== this.RENDERBUFFER) {
+      this.fail(this.INVALID_ENUM);
+      return;
+    }
+    if (width < 0 || height < 0 || width > this.getParameter(this.MAX_RENDERBUFFER_SIZE) ||
+        height > this.getParameter(this.MAX_RENDERBUFFER_SIZE)) {
+      this.fail(this.INVALID_VALUE);
+      return;
+    }
     hostGlRenderbufferStorage(this.hostId, target, internalformat, width, height);
+    if (this.renderbufferBinding !== null) {
+      this.renderbufferInfo.set(this.renderbufferBinding.id,
+        { internalformat, width, height, samples: 0 });
+    }
+  }
+
+  renderbufferStorageMultisample(target: number, samples: number, internalformat: number, width: number,
+                                 height: number): void {
+    if (target !== this.RENDERBUFFER) {
+      this.fail(this.INVALID_ENUM);
+      return;
+    }
+    if (width < 0 || height < 0 || width > this.getParameter(this.MAX_RENDERBUFFER_SIZE) ||
+        height > this.getParameter(this.MAX_RENDERBUFFER_SIZE)) {
+      this.fail(this.INVALID_VALUE);
+      return;
+    }
+    const count = Math.floor(samples);
+    if (count < 0) {
+      this.fail(this.INVALID_VALUE);
+      return;
+    }
+    // A sample count past the implementation's maximum is INVALID_OPERATION, as Chrome reports.
+    if (count > this.maxSamples()) {
+      this.fail(this.INVALID_OPERATION);
+      return;
+    }
+    hostGlRenderbufferStorageMultisample(this.hostId, target, count, internalformat, width, height);
+    if (this.renderbufferBinding !== null) {
+      this.renderbufferInfo.set(this.renderbufferBinding.id,
+        { internalformat, width, height, samples: count });
+    }
+  }
+
+  getRenderbufferParameter(target: number, pname: number): any {
+    if (target !== this.RENDERBUFFER) {
+      this.fail(this.INVALID_ENUM);
+      return null;
+    }
+    if (this.renderbufferBinding === null) {
+      this.fail(this.INVALID_OPERATION);
+      return null;
+    }
+    return hostGlGetRenderbufferParameter(this.hostId, target, pname);
   }
 
   framebufferTexture2D(target: number, attachment: number, textarget: number,
                        texture: WebGLTexture | null, level: number): void {
     hostGlFramebufferTexture2D(this.hostId, target, attachment, textarget,
                                texture === null ? 0 : texture.id, level);
+    const framebuffer = target === this.READ_FRAMEBUFFER ? this.readFramebuffer : this.drawFramebuffer;
+    if (texture === null) {
+      this.attachInfo(framebuffer ?? undefined, attachment, 0, 0, 0, 0, 0, 0, 0);
+    } else {
+      const info = this.textureInfo.get(texture.id);
+      const size = this.attachmentSize(texture, level);
+      this.attachInfo(framebuffer ?? undefined, attachment, 1, texture.id, level, 0,
+                      info?.internalformat ?? 0, size.width, size.height);
+    }
+  }
+
+  framebufferTextureLayer(target: number, attachment: number, texture: WebGLTexture | null, level: number,
+                          layer: number): void {
+    if (layer < 0) {
+      this.fail(this.INVALID_VALUE);
+      return;
+    }
+    hostGlFramebufferTextureLayer(this.hostId, target, attachment, 0,
+                                  texture === null ? 0 : texture.id, level, layer);
+    const framebuffer = target === this.READ_FRAMEBUFFER ? this.readFramebuffer : this.drawFramebuffer;
+    if (texture === null) {
+      this.attachInfo(framebuffer ?? undefined, attachment, 0, 0, 0, 0, 0, 0, 0);
+    } else {
+      const info = this.textureInfo.get(texture.id);
+      const size = this.attachmentSize(texture, level);
+      this.attachInfo(framebuffer ?? undefined, attachment, 1, texture.id, level, layer,
+                      info?.internalformat ?? 0, size.width, size.height);
+    }
   }
 
   framebufferRenderbuffer(target: number, attachment: number, rbTarget: number,
                           renderbuffer: WebGLRenderbuffer | null): void {
     hostGlFramebufferRenderbuffer(this.hostId, target, attachment, rbTarget,
                                   renderbuffer === null ? 0 : renderbuffer.id);
+    const framebuffer = target === this.READ_FRAMEBUFFER ? this.readFramebuffer : this.drawFramebuffer;
+    if (renderbuffer === null) {
+      this.attachInfo(framebuffer ?? undefined, attachment, 0, 0, 0, 0, 0, 0, 0);
+    } else {
+      const info = this.renderbufferInfo.get(renderbuffer.id);
+      this.attachInfo(framebuffer ?? undefined, attachment, 3, renderbuffer.id, 0, 0,
+                      info?.internalformat ?? 0, info?.width ?? 0, info?.height ?? 0);
+    }
+  }
+
+  getFramebufferAttachmentParameter(target: number, attachment: number, pname: number): any {
+    if (target !== this.FRAMEBUFFER && target !== this.READ_FRAMEBUFFER && target !== this.DRAW_FRAMEBUFFER) {
+      this.fail(this.INVALID_ENUM);
+      return null;
+    }
+    const framebuffer = target === this.READ_FRAMEBUFFER ? this.readFramebuffer : this.drawFramebuffer;
+    if (framebuffer === null) {
+      // The drawing buffer's colour attachment has no object behind it; Chrome answers null for
+      // both the object type and the name, and the component sizes come from the driver.
+      if (pname === this.FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE ||
+          pname === this.FRAMEBUFFER_ATTACHMENT_OBJECT_NAME) return null;
+      return hostGlGetFramebufferAttachmentParameter(this.hostId, target, attachment, pname);
+    }
+    const value = hostGlGetFramebufferAttachmentParameter(this.hostId, target, attachment, pname);
+    if (pname === this.FRAMEBUFFER_ATTACHMENT_OBJECT_NAME) {
+      const info = this.framebufferInfo.get(framebuffer.id)?.get(attachment);
+      if (info === undefined) return null;
+      return info.kind === 3 ? this.renderbuffers.get(info.id) ?? null : this.textures.get(info.id) ?? null;
+    }
+    return value;
   }
 
   checkFramebufferStatus(target: number): number {
@@ -1715,8 +2095,731 @@ export class WebGL2RenderingContext {
     hostGlFlush(this.hostId);
   }
 
+  // --- WebGL 2: multisample resolve, blits and copies -----------------------------------------
+
+  blitFramebuffer(srcX0: number, srcY0: number, srcX1: number, srcY1: number, dstX0: number,
+                  dstY0: number, dstX1: number, dstY1: number, mask: number, filter: number): void {
+    if (filter !== this.NEAREST && filter !== this.LINEAR) {
+      this.fail(this.INVALID_ENUM);
+      return;
+    }
+    const allowed = this.COLOR_BUFFER_BIT | this.DEPTH_BUFFER_BIT | this.STENCIL_BUFFER_BIT;
+    // An empty mask is a no-op; only bits the specification does not name are INVALID_VALUE.
+    if ((mask & ~allowed) !== 0) {
+      this.fail(this.INVALID_VALUE);
+      return;
+    }
+    if (mask === 0) return;
+    const read = this.currentReadFramebuffer();
+    const draw = this.currentDrawFramebuffer();
+    if (read === draw) {
+      this.fail(this.INVALID_OPERATION);
+      return;
+    }
+    // An attachment object behind the same point on both sides is a feedback loop.
+    for (let attachment = this.COLOR_ATTACHMENT0;
+         attachment < this.COLOR_ATTACHMENT0 + 16; attachment++) {
+      if (this.framebufferAliases(read, draw, attachment)) {
+        this.fail(this.INVALID_OPERATION);
+        return;
+      }
+    }
+    if (this.framebufferAliases(read, draw, this.DEPTH_ATTACHMENT) ||
+        this.framebufferAliases(read, draw, this.STENCIL_ATTACHMENT)) {
+      this.fail(this.INVALID_OPERATION);
+      return;
+    }
+    if (!this.framebufferComplete(read, this.READ_FRAMEBUFFER) ||
+        !this.framebufferComplete(draw, this.DRAW_FRAMEBUFFER)) {
+      this.fail(this.INVALID_FRAMEBUFFER_OPERATION);
+      return;
+    }
+    const depthOrStencil = (mask & (this.DEPTH_BUFFER_BIT | this.STENCIL_BUFFER_BIT)) !== 0;
+    if (depthOrStencil && filter !== this.NEAREST) {
+      this.fail(this.INVALID_OPERATION);
+      return;
+    }
+    const x0 = Math.trunc(srcX0), y0 = Math.trunc(srcY0), x1 = Math.trunc(srcX1), y1 = Math.trunc(srcY1);
+    const dx0 = Math.trunc(dstX0), dy0 = Math.trunc(dstY0), dx1 = Math.trunc(dstX1), dy1 = Math.trunc(dstY1);
+    // A rectangle the specification cannot express (empty, inverted, or outside its framebuffer) is
+    // INVALID_OPERATION, as Chrome answers.
+    const readSize = this.framebufferSize(read);
+    const drawSize = this.framebufferSize(draw);
+    if (x0 >= x1 || y0 >= y1 || dx0 >= dx1 || dy0 >= dy1 ||
+        x0 < 0 || y0 < 0 || x1 > readSize.width || y1 > readSize.height ||
+        dx0 < 0 || dy0 < 0 || dx1 > drawSize.width || dy1 > drawSize.height) {
+      this.fail(this.INVALID_OPERATION);
+      return;
+    }
+    const readSamples = this.framebufferSamples(read);
+    const drawSamples = this.framebufferSamples(draw);
+    const multisampled = readSamples > 0 || drawSamples > 0;
+    // A multisampled source resolves into a single-sample destination; a multisampled destination
+    // cannot be written by a blit at all (and two multisampled buffers are likewise refused).
+    if (drawSamples > 0) {
+      this.fail(this.INVALID_OPERATION);
+      return;
+    }
+    const resized = x1 - x0 !== dx1 - dx0 || y1 - y0 !== dy1 - dy0;
+    if (resized && (multisampled || depthOrStencil)) {
+      this.fail(this.INVALID_OPERATION);
+      return;
+    }
+    const sameFormat = (attachment: number): boolean => {
+      const a = this.framebufferAttachment(read, attachment);
+      const b = this.framebufferAttachment(draw, attachment);
+      return a === null || b === null || a.kind === 0 || b.kind === 0 || a.format === b.format;
+    };
+    if ((mask & this.COLOR_BUFFER_BIT) !== 0 && multisampled) {
+      for (let attachment = this.COLOR_ATTACHMENT0;
+           attachment < this.COLOR_ATTACHMENT0 + 16; attachment++) {
+        if (!sameFormat(attachment)) {
+          this.fail(this.INVALID_OPERATION);
+          return;
+        }
+      }
+    }
+    // Depth and stencil copies need identical formats when both sides carry the attachment.
+    if ((mask & this.DEPTH_BUFFER_BIT) !== 0 && !sameFormat(this.DEPTH_ATTACHMENT)) {
+      this.fail(this.INVALID_OPERATION);
+      return;
+    }
+    if ((mask & this.STENCIL_BUFFER_BIT) !== 0 && !sameFormat(this.STENCIL_ATTACHMENT)) {
+      this.fail(this.INVALID_OPERATION);
+      return;
+    }
+    // A masked buffer either side does not carry is a no-op, not an error, as Chrome answers.
+    let effective = mask;
+    if ((effective & this.DEPTH_BUFFER_BIT) !== 0 &&
+        (this.framebufferAttachment(read, this.DEPTH_ATTACHMENT) === null ||
+         this.framebufferAttachment(draw, this.DEPTH_ATTACHMENT) === null)) {
+      effective &= ~this.DEPTH_BUFFER_BIT;
+    }
+    if ((effective & this.STENCIL_BUFFER_BIT) !== 0 &&
+        (this.framebufferAttachment(read, this.STENCIL_ATTACHMENT) === null ||
+         this.framebufferAttachment(draw, this.STENCIL_ATTACHMENT) === null)) {
+      effective &= ~this.STENCIL_BUFFER_BIT;
+    }
+    if (effective === 0) return;
+    hostGlBlitFramebuffer(this.hostId, srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, effective,
+                          filter);
+  }
+
+  invalidateFramebuffer(target: number, attachments: number[]): void {
+    if (target !== this.FRAMEBUFFER && target !== this.READ_FRAMEBUFFER && target !== this.DRAW_FRAMEBUFFER) {
+      this.fail(this.INVALID_ENUM);
+      return;
+    }
+    for (const attachment of attachments) {
+      const color = attachment >= this.COLOR_ATTACHMENT0 && attachment <= this.COLOR_ATTACHMENT15;
+      const other = attachment === this.DEPTH_ATTACHMENT || attachment === this.STENCIL_ATTACHMENT ||
+        attachment === this.DEPTH_STENCIL_ATTACHMENT || attachment === this.DEPTH ||
+        attachment === this.STENCIL || attachment === this.BACK;
+      if (!color && !other) {
+        this.fail(this.INVALID_ENUM);
+        return;
+      }
+    }
+    const ids = new Uint32Array(attachments.length);
+    for (let i = 0; i < attachments.length; i++) ids[i] = attachments[i];
+    hostGlInvalidateFramebuffer(this.hostId, target, ids.length, viewBytes(ids));
+  }
+
+  readBuffer(src: number): void {
+    const color = src >= this.COLOR_ATTACHMENT0 && src <= this.COLOR_ATTACHMENT15;
+    if (src !== this.BACK && src !== this.NONE && !color) {
+      this.fail(this.INVALID_ENUM);
+      return;
+    }
+    const framebuffer = this.currentReadFramebuffer();
+    if (framebuffer === null && color) {
+      this.fail(this.INVALID_OPERATION);
+      return;
+    }
+    if (framebuffer !== null && src === this.BACK) {
+      this.fail(this.INVALID_OPERATION);
+      return;
+    }
+    this.readBufferValue = src;
+    // Naming a colour attachment the framebuffer does not carry is legal here; the error arrives
+    // when pixels are read, as Chrome defers it. The driver is only told about attachments that
+    // exist, so it does not raise at once.
+    if (framebuffer !== null && color &&
+        this.framebufferAttachment(framebuffer, src) === null) return;
+    hostGlReadBuffer(this.hostId, src);
+  }
+
+  copyTexImage2D(target: number, level: number, internalformat: number, x: number, y: number,
+                 width: number, height: number, border: number): void {
+    if (border !== 0) {
+      this.fail(this.INVALID_VALUE);
+      return;
+    }
+    if (x < 0 || y < 0 || width < 0 || height < 0) {
+      this.fail(this.INVALID_VALUE);
+      return;
+    }
+    if (this.currentReadFramebuffer() !== null &&
+        !this.framebufferComplete(this.currentReadFramebuffer(), this.READ_FRAMEBUFFER)) {
+      this.fail(this.INVALID_FRAMEBUFFER_OPERATION);
+      return;
+    }
+    hostGlCopyTexImage2D(this.hostId, target, level, internalformat, x, y, width, height, border);
+  }
+
+  copyTexSubImage2D(target: number, level: number, xoffset: number, yoffset: number, x: number,
+                    y: number, width: number, height: number): void {
+    if (xoffset < 0 || yoffset < 0 || x < 0 || y < 0 || width < 0 || height < 0) {
+      this.fail(this.INVALID_VALUE);
+      return;
+    }
+    if (this.currentReadFramebuffer() !== null &&
+        !this.framebufferComplete(this.currentReadFramebuffer(), this.READ_FRAMEBUFFER)) {
+      this.fail(this.INVALID_FRAMEBUFFER_OPERATION);
+      return;
+    }
+    hostGlCopyTexSubImage2D(this.hostId, target, level, xoffset, yoffset, x, y, width, height);
+  }
+
+  copyTexSubImage3D(target: number, level: number, xoffset: number, yoffset: number, zoffset: number,
+                    x: number, y: number, width: number, height: number): void {
+    if (xoffset < 0 || yoffset < 0 || zoffset < 0 || x < 0 || y < 0 || width < 0 || height < 0) {
+      this.fail(this.INVALID_VALUE);
+      return;
+    }
+    if (this.currentReadFramebuffer() !== null &&
+        !this.framebufferComplete(this.currentReadFramebuffer(), this.READ_FRAMEBUFFER)) {
+      this.fail(this.INVALID_FRAMEBUFFER_OPERATION);
+      return;
+    }
+    hostGlCopyTexSubImage3D(this.hostId, target, level, xoffset, yoffset, zoffset, x, y, width, height);
+  }
+
+  // --- 3D and array textures ------------------------------------------------------------------
+
+  texStorage3D(target: number, levels: number, internalformat: number, width: number, height: number,
+               depth: number): void {
+    if (levels < 1 || width < 1 || height < 1 || depth < 1) {
+      this.fail(this.INVALID_VALUE);
+      return;
+    }
+    hostGlTexStorage3D(this.hostId, target, levels, internalformat, width, height, depth);
+    this.noteTexture(target, 0, internalformat, width, height);
+  }
+
+  texSubImage3D(target: number, level: number, xoffset: number, yoffset: number, zoffset: number,
+                width: number, height: number, depth: number, format: number, type: number,
+                pixels: GlView | null): void {
+    if (xoffset < 0 || yoffset < 0 || zoffset < 0 || width < 0 || height < 0 || depth < 0) {
+      this.fail(this.INVALID_VALUE);
+      return;
+    }
+    hostGlTexSubImage3D(this.hostId, target, level, xoffset, yoffset, zoffset, width, height, depth,
+                        format, type, pixels === null ? new Uint8Array(0) : viewBytes(pixels));
+  }
+
+  compressedTexImage2D(target: number, level: number, internalformat: number, width: number,
+                       height: number, border: number, imageSize: number, data: GlView): void {
+    hostGlCompressedTexImage2D(this.hostId, target, level, internalformat, width, height, border,
+                               imageSize, viewBytes(data));
+  }
+
+  compressedTexSubImage2D(target: number, level: number, xoffset: number, yoffset: number,
+                          width: number, height: number, format: number, imageSize: number,
+                          data: GlView): void {
+    hostGlCompressedTexSubImage2D(this.hostId, target, level, xoffset, yoffset, width, height, format,
+                                  imageSize, viewBytes(data));
+  }
+
+  compressedTexImage3D(target: number, level: number, internalformat: number, width: number,
+                       height: number, depth: number, border: number, imageSize: number,
+                       data: GlView): void {
+    hostGlCompressedTexImage3D(this.hostId, target, level, internalformat, width, height, depth,
+                               border, imageSize, viewBytes(data));
+  }
+
+  compressedTexSubImage3D(target: number, level: number, xoffset: number, yoffset: number,
+                          zoffset: number, width: number, height: number, depth: number,
+                          format: number, imageSize: number, data: GlView): void {
+    hostGlCompressedTexSubImage3D(this.hostId, target, level, xoffset, yoffset, zoffset, width, height,
+                                  depth, format, imageSize, viewBytes(data));
+  }
+
+  // --- Clearing individual buffers ------------------------------------------------------------
+
+  /** Whether an internal format holds integer values, which decides the clear call's type. */
+  private isIntegerFormat(format: number): boolean {
+    switch (format) {
+      case this.R8I: case this.R8UI: case this.R16I: case this.R16UI: case this.R32I: case this.R32UI:
+      case this.RG8I: case this.RG8UI: case this.RG16I: case this.RG16UI: case this.RG32I: case this.RG32UI:
+      case this.RGB8I: case this.RGB8UI: case this.RGB16I: case this.RGB16UI:
+      case this.RGB32I: case this.RGB32UI:
+      case this.RGBA8I: case this.RGBA8UI: case this.RGBA16I: case this.RGBA16UI:
+      case this.RGBA32I: case this.RGBA32UI: case this.RGB10_A2UI:
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  /** The colour format a clear of `drawbuffer` would write, or 0 when it has no attachment. */
+  private clearColorFormat(drawbuffer: number): number {
+    const draw = this.currentDrawFramebuffer();
+    if (draw === null) return this.RGBA8;
+    const attachment = this.framebufferAttachment(draw, this.COLOR_ATTACHMENT0 + drawbuffer);
+    return attachment === null ? 0 : attachment.format;
+  }
+
+  /** Whether a typed colour clear matches the attachment's integer or normalized type. */
+  private clearTypeMatches(drawbuffer: number, integerValues: boolean): boolean {
+    const format = this.clearColorFormat(drawbuffer);
+    if (format === 0) return true; // no attachment: the call is a no-op
+    return this.isIntegerFormat(format) === integerValues;
+  }
+
+  private checkClearBuffer(buffer: number, drawbuffer: number): boolean {
+    if (buffer !== this.COLOR && buffer !== this.DEPTH && buffer !== this.STENCIL) {
+      this.fail(this.INVALID_ENUM);
+      return false;
+    }
+    const max = this.getParameter(this.MAX_DRAW_BUFFERS) as number;
+    if (drawbuffer < 0 || drawbuffer >= max) {
+      this.fail(this.INVALID_VALUE);
+      return false;
+    }
+    if (!this.framebufferComplete(this.currentDrawFramebuffer(), this.DRAW_FRAMEBUFFER)) {
+      this.fail(this.INVALID_FRAMEBUFFER_OPERATION);
+      return false;
+    }
+    // Clearing a depth or stencil buffer the framebuffer does not carry is a no-op, as Chrome.
+    if (buffer === this.DEPTH &&
+        this.framebufferAttachment(this.currentDrawFramebuffer(), this.DEPTH_ATTACHMENT) === null) {
+      return false;
+    }
+    if (buffer === this.STENCIL &&
+        this.framebufferAttachment(this.currentDrawFramebuffer(), this.STENCIL_ATTACHMENT) === null) {
+      return false;
+    }
+    return true;
+  }
+
+  clearBufferfv(buffer: number, drawbuffer: number, values: FloatList): void {
+    if (!this.checkClearBuffer(buffer, drawbuffer)) return;
+    if (buffer === this.COLOR && !this.clearTypeMatches(drawbuffer, false)) {
+      this.fail(this.INVALID_OPERATION);
+      return;
+    }
+    hostGlClearBufferfv(this.hostId, buffer, drawbuffer, floatBytes(values));
+  }
+
+  clearBufferiv(buffer: number, drawbuffer: number, values: IntList): void {
+    if (!this.checkClearBuffer(buffer, drawbuffer)) return;
+    if (buffer === this.COLOR && !this.clearTypeMatches(drawbuffer, true)) {
+      this.fail(this.INVALID_OPERATION);
+      return;
+    }
+    hostGlClearBufferiv(this.hostId, buffer, drawbuffer, intBytes(values));
+  }
+
+  clearBufferuiv(buffer: number, drawbuffer: number, values: UIntList): void {
+    if (!this.checkClearBuffer(buffer, drawbuffer)) return;
+    if (buffer === this.COLOR && !this.clearTypeMatches(drawbuffer, true)) {
+      this.fail(this.INVALID_OPERATION);
+      return;
+    }
+    hostGlClearBufferuiv(this.hostId, buffer, drawbuffer, uintBytes(values));
+  }
+
+  clearBufferfi(buffer: number, drawbuffer: number, depth: number, stencil: number): void {
+    if (!this.checkClearBuffer(buffer, drawbuffer)) return;
+    hostGlClearBufferfi(this.hostId, buffer, drawbuffer, depth, stencil);
+  }
+
+  // --- Uniform blocks and buffer ranges ------------------------------------------------------
+
+  /** The indexed target's limit, or -1 when the target is not an indexed binding point. */
+  private indexedLimit(target: number): number {
+    if (target === this.UNIFORM_BUFFER) return this.getParameter(this.MAX_UNIFORM_BUFFER_BINDINGS) as number;
+    if (target === this.TRANSFORM_FEEDBACK_BUFFER) {
+      return this.getParameter(this.MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS) as number;
+    }
+    return -1;
+  }
+
+  private noteIndexedBinding(target: number, index: number, buffer: WebGLBuffer | null): void {
+    let byIndex = this.indexedBindings.get(target);
+    if (byIndex === undefined) {
+      byIndex = new Map();
+      this.indexedBindings.set(target, byIndex);
+    }
+    byIndex.set(index, buffer);
+  }
+
+  bindBufferRange(target: number, index: number, buffer: WebGLBuffer | null, offset: number,
+                  size: number): void {
+    const limit = this.indexedLimit(target);
+    if (limit < 0) {
+      this.fail(this.INVALID_ENUM);
+      return;
+    }
+    if (index < 0 || index >= limit) {
+      this.fail(this.INVALID_VALUE);
+      return;
+    }
+    if (offset < 0 || size <= 0) {
+      this.fail(this.INVALID_VALUE);
+      return;
+    }
+    if (target === this.UNIFORM_BUFFER) {
+      const alignment = this.getParameter(this.UNIFORM_BUFFER_OFFSET_ALIGNMENT) as number;
+      if (alignment > 1 && offset % alignment !== 0) {
+        this.fail(this.INVALID_VALUE);
+        return;
+      }
+    } else if (offset % 4 !== 0 || size % 4 !== 0) {
+      this.fail(this.INVALID_VALUE);
+      return;
+    }
+    if (buffer !== null) {
+      const info = this.bufferInfo.get(buffer.id);
+      if (info !== undefined && offset + size > info.size) {
+        this.fail(this.INVALID_VALUE);
+        return;
+      }
+    }
+    this.noteIndexedBinding(target, index, buffer);
+    hostGlBindBufferRange(this.hostId, target, index, buffer === null ? 0 : buffer.id, offset, size);
+  }
+
+  bindBufferBase(target: number, index: number, buffer: WebGLBuffer | null): void {
+    const limit = this.indexedLimit(target);
+    if (limit < 0) {
+      this.fail(this.INVALID_ENUM);
+      return;
+    }
+    if (index < 0 || index >= limit) {
+      this.fail(this.INVALID_VALUE);
+      return;
+    }
+    this.noteIndexedBinding(target, index, buffer);
+    hostGlBindBufferBase(this.hostId, target, index, buffer === null ? 0 : buffer.id);
+  }
+
+  /** Whether a buffer sits on a transform feedback binding point, which bars reading it back. */
+  private boundForTransformFeedback(buffer: WebGLBuffer): boolean {
+    const byIndex = this.indexedBindings.get(this.TRANSFORM_FEEDBACK_BUFFER);
+    if (byIndex === undefined) return false;
+    for (const bound of byIndex.values()) if (bound === buffer) return true;
+    return false;
+  }
+
+  getUniformBlockIndex(program: WebGLProgram, uniformBlockName: string): number {
+    const index = hostGlGetUniformBlockIndex(this.hostId, program.id, uniformBlockName);
+    return index < 0 ? this.INVALID_INDEX : index;
+  }
+
+  uniformBlockBinding(program: WebGLProgram, uniformBlockIndex: number, uniformBlockBinding: number): void {
+    hostGlUniformBlockBinding(this.hostId, program.id, uniformBlockIndex, uniformBlockBinding);
+  }
+
+  getActiveUniformBlockParameter(program: WebGLProgram, uniformBlockIndex: number, pname: number): any {
+    const out = new Uint8Array(1024);
+    const count = hostGlGetActiveUniformBlockParameter(this.hostId, program.id, uniformBlockIndex, pname, out);
+    if (pname === this.UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES) {
+      return new Uint32Array(out.buffer, 0, count);
+    }
+    return new Int32Array(out.buffer, 0, 1)[0];
+  }
+
+  getActiveUniformBlockName(program: WebGLProgram, uniformBlockIndex: number): string | null {
+    let name = "";
+    hostGlGetActiveUniformBlockName(this.hostId, program.id, uniformBlockIndex, (v: string) => { name = v; });
+    return name === "" ? null : name;
+  }
+
+  getActiveUniforms(program: WebGLProgram, uniformIndices: UIntList, pname: number): Int32Array {
+    const indices = toUint32(uniformIndices);
+    const out = new Uint8Array(indices.length * 4);
+    hostGlGetActiveUniforms(this.hostId, program.id, indices.length, viewBytes(indices), pname, out);
+    return new Int32Array(out.buffer, 0, indices.length);
+  }
+
+  getInternalformatParameter(target: number, internalformat: number, pname: number): Int32Array | null {
+    if (target !== this.RENDERBUFFER) {
+      this.fail(this.INVALID_ENUM);
+      return null;
+    }
+    // WebGL 2 exposes only SAMPLES; NUM_SAMPLE_COUNTS is not a WebGL parameter (Chrome raises
+    // INVALID_ENUM for it even though OpenGL ES knows it).
+    if (pname !== this.SAMPLES) {
+      this.fail(this.INVALID_ENUM);
+      return null;
+    }
+    const out = new Uint8Array(64 * 4);
+    const count = hostGlGetInternalformatParameter(this.hostId, target, internalformat, pname, out);
+    return new Int32Array(out.buffer, 0, count);
+  }
+
+  // --- Buffer readback -----------------------------------------------------------------------
+
+  getBufferSubData(target: number, srcByteOffset: number, dstData: ArrayBufferView,
+                   dstOffset: number = 0, length: number = 0): void {
+    const valid = target === this.ARRAY_BUFFER || target === this.ELEMENT_ARRAY_BUFFER ||
+      target === this.COPY_READ_BUFFER || target === this.PIXEL_PACK_BUFFER ||
+      target === this.UNIFORM_BUFFER || target === this.TRANSFORM_FEEDBACK_BUFFER;
+    if (!valid) {
+      this.fail(this.INVALID_ENUM);
+      return;
+    }
+    const buffer = this.bufferBindings.get(target) ?? null;
+    if (buffer === null) {
+      this.fail(this.INVALID_OPERATION);
+      return;
+    }
+    if (this.boundForTransformFeedback(buffer)) {
+      this.fail(this.INVALID_OPERATION);
+      return;
+    }
+    if (srcByteOffset < 0 || dstOffset < 0) {
+      this.fail(this.INVALID_VALUE);
+      return;
+    }
+    const bytes = new Uint8Array(dstData.buffer, dstData.byteOffset, dstData.byteLength);
+    const elementSize = (dstData as any).BYTES_PER_ELEMENT ?? 1;
+    const start = dstOffset * elementSize;
+    const want = length > 0 ? length * elementSize : bytes.length - start;
+    if (start + want > bytes.length) {
+      this.fail(this.INVALID_VALUE);
+      return;
+    }
+    const info = this.bufferInfo.get(buffer.id);
+    if (info !== undefined && srcByteOffset + want > info.size) {
+      this.fail(this.INVALID_VALUE);
+      return;
+    }
+    const view = bytes.subarray(start, start + want);
+    hostGlGetBufferSubData(this.hostId, target, srcByteOffset, view);
+  }
+
+  getIndexedParameter(target: number, index: number): any {
+    const binding = target === this.UNIFORM_BUFFER_BINDING || target === this.TRANSFORM_FEEDBACK_BUFFER_BINDING;
+    const out = new Uint8Array(8);
+    const count = hostGlGetIndexedParameter(this.hostId, index, target, out);
+    if (count < 1) return null;
+    const id = new Int32Array(out.buffer, 0, 1)[0];
+    if (binding) return id === 0 ? null : this.buffers.get(id) ?? null;
+    return id;
+  }
+
+  // --- Queries -------------------------------------------------------------------------------
+
+  createQuery(): WebGLQuery {
+    const query = new WebGLQuery(hostGlCreateQuery(this.hostId));
+    this.queries.set(query.id, query);
+    return query;
+  }
+
+  deleteQuery(query: WebGLQuery | null): void {
+    if (query === null) return;
+    hostGlDeleteQuery(this.hostId, query.id);
+    this.queries.delete(query.id);
+  }
+
+  isQuery(query: WebGLQuery | null): boolean {
+    return query !== null && this.queries.has(query.id);
+  }
+
+  beginQuery(target: number, query: WebGLQuery): void {
+    hostGlBeginQuery(this.hostId, target, query.id);
+    this.activeQueries.set(target, query);
+  }
+
+  endQuery(target: number): void {
+    hostGlEndQuery(this.hostId, target);
+    this.activeQueries.delete(target);
+  }
+
+  getQuery(target: number, pname: number): WebGLQuery | null {
+    if (pname !== this.CURRENT_QUERY) return null;
+    return this.activeQueries.get(target) ?? null;
+  }
+
+  getQueryParameter(query: WebGLQuery, pname: number): any {
+    const value = hostGlGetQueryParameter(this.hostId, query.id, pname);
+    if (pname === this.QUERY_RESULT_AVAILABLE) return value !== 0;
+    return value;
+  }
+
+  // --- Samplers ------------------------------------------------------------------------------
+
+  createSampler(): WebGLSampler {
+    const sampler = new WebGLSampler(hostGlCreateSampler(this.hostId));
+    this.samplers.set(sampler.id, sampler);
+    return sampler;
+  }
+
+  deleteSampler(sampler: WebGLSampler | null): void {
+    if (sampler === null) return;
+    hostGlDeleteSampler(this.hostId, sampler.id);
+    this.samplers.delete(sampler.id);
+  }
+
+  isSampler(sampler: WebGLSampler | null): boolean {
+    return sampler !== null && this.samplers.has(sampler.id);
+  }
+
+  bindSampler(unit: number, sampler: WebGLSampler | null): void {
+    if (unit < 0 || unit >= (this.getParameter(this.MAX_COMBINED_TEXTURE_IMAGE_UNITS) as number)) {
+      this.fail(this.INVALID_VALUE);
+      return;
+    }
+    hostGlBindSampler(this.hostId, unit, sampler === null ? 0 : sampler.id);
+  }
+
+  samplerParameteri(sampler: WebGLSampler, pname: number, param: number): void {
+    hostGlSamplerParameteri(this.hostId, sampler.id, pname, param);
+  }
+
+  samplerParameterf(sampler: WebGLSampler, pname: number, param: number): void {
+    hostGlSamplerParameterf(this.hostId, sampler.id, pname, param);
+  }
+
+  // --- Sync objects --------------------------------------------------------------------------
+
+  fenceSync(condition: number, flags: number): WebGLSync {
+    const sync = new WebGLSync(hostGlFenceSync(this.hostId, condition, flags));
+    this.syncs.set(sync.id, sync);
+    return sync;
+  }
+
+  isSync(sync: WebGLSync | null): boolean {
+    return sync !== null && this.syncs.has(sync.id);
+  }
+
+  deleteSync(sync: WebGLSync | null): void {
+    if (sync === null) return;
+    hostGlDeleteSync(this.hostId, sync.id);
+    this.syncs.delete(sync.id);
+  }
+
+  clientWaitSync(sync: WebGLSync, flags: number, timeout: number): number {
+    // A timeout longer than MAX_CLIENT_WAIT_TIMEOUT_WEBGL is INVALID_OPERATION, and the call
+    // answers WAIT_FAILED; Chrome reports the maximum as 0, so only timeout 0 is accepted.
+    const max = this.getParameter(this.MAX_CLIENT_WAIT_TIMEOUT_WEBGL) as number;
+    if (timeout > max) {
+      this.fail(this.INVALID_OPERATION);
+      return this.WAIT_FAILED;
+    }
+    return hostGlClientWaitSync(this.hostId, sync.id, flags, timeout);
+  }
+
+  waitSync(sync: WebGLSync, flags: number, timeout: number): void {
+    const t = timeout === this.TIMEOUT_IGNORED ? -1 : timeout;
+    hostGlWaitSync(this.hostId, sync.id, flags, t);
+  }
+
+  getSyncParameter(sync: WebGLSync, pname: number): any {
+    const value = hostGlGetSyncParameter(this.hostId, sync.id, pname);
+    if (pname === this.OBJECT_TYPE) return this.SYNC_FENCE;
+    return value;
+  }
+
+  // --- Transform feedback --------------------------------------------------------------------
+
+  createTransformFeedback(): WebGLTransformFeedback {
+    const feedback = new WebGLTransformFeedback(hostGlCreateTransformFeedback(this.hostId));
+    this.transformFeedbacks.set(feedback.id, feedback);
+    return feedback;
+  }
+
+  deleteTransformFeedback(feedback: WebGLTransformFeedback | null): void {
+    if (feedback === null) return;
+    hostGlDeleteTransformFeedback(this.hostId, feedback.id);
+    this.transformFeedbacks.delete(feedback.id);
+  }
+
+  isTransformFeedback(feedback: WebGLTransformFeedback | null): boolean {
+    return feedback !== null && this.transformFeedbacks.has(feedback.id);
+  }
+
+  bindTransformFeedback(target: number, feedback: WebGLTransformFeedback | null): void {
+    // Apple's GL answers INVALID_VALUE for a wrong target where the specification says INVALID_ENUM.
+    if (target !== this.TRANSFORM_FEEDBACK) {
+      this.fail(this.INVALID_ENUM);
+      return;
+    }
+    hostGlBindTransformFeedback(this.hostId, target, feedback === null ? 0 : feedback.id);
+  }
+
+  beginTransformFeedback(primitiveMode: number): void {
+    // The primitive mode is checked before the state (a program must be current), as Chrome does.
+    if (primitiveMode !== this.POINTS && primitiveMode !== this.LINES &&
+        primitiveMode !== this.TRIANGLES) {
+      this.fail(this.INVALID_ENUM);
+      return;
+    }
+    hostGlBeginTransformFeedback(this.hostId, primitiveMode);
+  }
+
+  endTransformFeedback(): void {
+    hostGlEndTransformFeedback(this.hostId);
+  }
+
+  pauseTransformFeedback(): void {
+    hostGlPauseTransformFeedback(this.hostId);
+  }
+
+  resumeTransformFeedback(): void {
+    hostGlResumeTransformFeedback(this.hostId);
+  }
+
+  transformFeedbackVaryings(program: WebGLProgram, varyings: string[], bufferMode: number): void {
+    hostGlTransformFeedbackVaryings(this.hostId, program.id, varyings.length, varyings.join("\n"), bufferMode);
+  }
+
+  getTransformFeedbackVarying(program: WebGLProgram, index: number): WebGLActiveInfo | null {
+    let name = "";
+    hostGlTransformFeedbackVaryingName(this.hostId, program.id, index, (v: string) => { name = v; });
+    if (name === "") return null;
+    const type = hostGlTransformFeedbackVaryingType(this.hostId, program.id, index);
+    const size = hostGlTransformFeedbackVaryingSize(this.hostId, program.id, index);
+    return new WebGLActiveInfo(size, type, name);
+  }
+
+  // --- Program and shader reflection -------------------------------------------------------
+
+  getShaderSource(shader: WebGLShader): string {
+    let source = "";
+    hostGlGetShaderSource(this.hostId, shader.id, (v: string) => { source = v; });
+    return source;
+  }
+
+  uniform1ui(location: WebGLUniformLocation | null, v0: number): void {
+    hostGlUniform1ui(this.hostId, loc(location), v0);
+  }
+
+  uniform2ui(location: WebGLUniformLocation | null, v0: number, v1: number): void {
+    hostGlUniform2ui(this.hostId, loc(location), v0, v1);
+  }
+
+  uniform3ui(location: WebGLUniformLocation | null, v0: number, v1: number, v2: number): void {
+    hostGlUniform3ui(this.hostId, loc(location), v0, v1, v2);
+  }
+
+  uniform4ui(location: WebGLUniformLocation | null, v0: number, v1: number, v2: number, v3: number): void {
+    hostGlUniform4ui(this.hostId, loc(location), v0, v1, v2, v3);
+  }
+
   readPixels(x: number, y: number, width: number, height: number, format: number, type: number,
              pixels: Uint8Array): void {
+    const read = this.currentReadFramebuffer();
+    const color = this.readBufferValue >= this.COLOR_ATTACHMENT0 &&
+      this.readBufferValue <= this.COLOR_ATTACHMENT15;
+    if (this.readBufferValue === this.NONE ||
+        (read !== null && color && this.framebufferAttachment(read, this.readBufferValue) === null)) {
+      this.fail(this.INVALID_OPERATION);
+      return;
+    }
     hostGlReadPixels(this.hostId, x, y, width, height, pixels);
   }
 }

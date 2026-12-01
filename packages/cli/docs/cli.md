@@ -142,9 +142,9 @@ its files in `<executable>.resources` beside it.
 
 A Windows app can also be cross-built from Linux or macOS. That needs `zig` on the `PATH`, the
 target's scriptc packs installed in the project (their `os` field is Windows-only, so npm needs
-`--force`), `SCRIPTC_TARGET` naming the target for scriptc and for the host's compiler, and, for
-WebGL 2, `NATIVE_ANGLE_DIR` naming an ANGLE build: the CLI's own one is packaged for Windows x64,
-so npm does not install it on the machine doing the cross-build.
+`--force`), `SCRIPTC_TARGET` naming the target for scriptc and for the host's compiler, and
+`NATIVE_ANGLE_DIR` naming an ANGLE build: the CLI's own one is packaged for Windows x64, so npm
+does not install it on the machine doing the cross-build.
 
 ```console
 $ npm install --force @scriptc/runtime-win32-x64-msvc@0.4.14 @scriptc/llvm-win32-x64-msvc@0.4.14
@@ -158,14 +158,15 @@ The pack versions match the installed `scriptc`. The Windows host draws the page
 and canvas 2D, and publishes the page's accessibility tree through UI Automation; it has no
 input-method composition and does not apply backdrop filters or `mix-blend-mode`.
 
-WebGL 2 runs on ANGLE, which the host loads at run time: the copies in the app's own
-`<executable>.resources` first, then those in `NATIVE_ANGLE_DIR`, then the system's. Every Windows
-build copies `libEGL.dll`, `libGLESv2.dll` and `d3dcompiler_47.dll` into the app's resources from
-the `@native-sdk/angle-win32-x64` package, an optional dependency of `@native-sdk/cli` that npm
-installs on Windows x64, so the app carries WebGL 2 with it and the machine it runs on needs no
-ANGLE. Set `NATIVE_ANGLE_DIR` to build with another ANGLE build instead. Where the libraries are
-found nowhere, `getContext("webgl2")` answers null after firing `webglcontextcreationerror`, as a
-browser without WebGL does.
+WebGL 2 is not enabled on Windows yet. The ANGLE path there does not implement the WebGL 2
+surface this SDK targets — multisampled renderbuffers, blits, readback, `readBuffer`,
+`copyTexSubImage2D` and the rest of the family — so `getContext("webgl2")` on Windows answers null
+after firing `webglcontextcreationerror`, exactly as a browser without WebGL 2 does. Pages
+feature-detect and fall back; nothing silently draws through entry points that would do nothing.
+An app built for Windows still carries `libEGL.dll`, `libGLESv2.dll` and `d3dcompiler_47.dll` in its
+resources (from the `@native-sdk/angle-win32-x64` package that npm installs on Windows x64), so
+turning the backend on needs no packaging change; `NATIVE_ANGLE_DIR` still selects another ANGLE
+build. macOS and Linux run WebGL 2 on their own GL contexts.
 
 
 ## JSX

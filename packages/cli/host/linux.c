@@ -1791,6 +1791,9 @@ double host_until_refresh(void) { return 0; }
 /** No display link here: the runtime's timer paces frames. */
 int32_t host_gl_window(void) { return 0; }
 
+// WebGL 2 is backed on this platform's own GL context.
+int32_t host_gl_supported(void) { return 1; }
+
 /** The next event already queued, without reading the bus: the frame tick that drains through
  *  this runs inside a modal loop, where pumping would take input the loop still needs. */
 int32_t host_next_event(void) {
@@ -13115,6 +13118,670 @@ void host_gl_read_pixels(int32_t id, double x, double y, double w, double h, uin
   glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prev_read);
   glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prev_draw);
   glPixelStorei(GL_PACK_ALIGNMENT, prev_align);
+}
+
+// ---------------------------------------------------------------------------
+// WebGL 2: multisampled renderbuffers, blits and the rest of the drawing surface.
+//
+// The host forwards these to the desktop GL context one-to-one. The page's framebuffer 0 is the
+// canvas's texture-backed FBO, whose multisampled sibling (when the context asked for
+// antialiasing) is what drew: anything that reads it resolves it first, as a browser's
+// readPixels and blit do. Validation the WebGL 2 specification adds on top of OpenGL ES (error
+// codes, clamped sample counts, which attachments a blit may name) belongs to the runtime, which
+// checks it before the call; what is left here is the GL call itself.
+// ---------------------------------------------------------------------------
+
+#if defined(__APPLE__)
+// Apple's <OpenGL/gl3ext.h> stops short of a few 4.x entry points the driver still exports. The
+// prototypes are identical to the ones the extension headers declare elsewhere, so declaring them
+// here is harmless where they already exist.
+extern void glRenderbufferStorageMultisample(GLenum target, GLsizei samples, GLenum internalformat,
+                                             GLsizei width, GLsizei height);
+extern void glBlitFramebuffer(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0,
+                              GLint dstY0, GLint dstX1, GLint dstY1, GLbitfield mask, GLenum filter);
+extern void glInvalidateFramebuffer(GLenum target, GLsizei numAttachments, const GLenum *attachments);
+extern void glReadBuffer(GLenum src);
+extern void glCopyTexImage2D(GLenum target, GLint level, GLenum internalformat, GLint x, GLint y,
+                             GLsizei width, GLsizei height, GLint border);
+extern void glCopyTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint x,
+                                GLint y, GLsizei width, GLsizei height);
+extern void glCopyTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
+                                GLint zoffset, GLint x, GLint y, GLsizei width, GLsizei height);
+extern void glTexStorage3D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width,
+                           GLsizei height, GLsizei depth);
+extern void glTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset,
+                            GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLenum type,
+                            const void *pixels);
+extern void glFramebufferTextureLayer(GLenum target, GLenum attachment, GLuint texture, GLint level,
+                                      GLint layer);
+extern void glCompressedTexImage2D(GLenum target, GLint level, GLenum internalformat, GLsizei width,
+                                   GLsizei height, GLint border, GLsizei imageSize, const void *data);
+extern void glCompressedTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
+                                      GLsizei width, GLsizei height, GLenum format, GLsizei imageSize,
+                                      const void *data);
+extern void glCompressedTexImage3D(GLenum target, GLint level, GLenum internalformat, GLsizei width,
+                                   GLsizei height, GLsizei depth, GLint border, GLsizei imageSize,
+                                   const void *data);
+extern void glCompressedTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
+                                      GLint zoffset, GLsizei width, GLsizei height, GLsizei depth,
+                                      GLenum format, GLsizei imageSize, const void *data);
+extern void glClearBufferfv(GLenum buffer, GLint drawbuffer, const GLfloat *value);
+extern void glClearBufferiv(GLenum buffer, GLint drawbuffer, const GLint *value);
+extern void glClearBufferuiv(GLenum buffer, GLint drawbuffer, const GLuint *value);
+extern void glClearBufferfi(GLenum buffer, GLint drawbuffer, GLfloat depth, GLint stencil);
+extern void glBindBufferRange(GLenum target, GLuint index, GLuint buffer, GLintptr offset,
+                              GLsizeiptr size);
+extern void glBindBufferBase(GLenum target, GLuint index, GLuint buffer);
+extern void glUniformBlockBinding(GLuint program, GLuint uniformBlockIndex, GLuint uniformBlockBinding);
+extern void glGetActiveUniformBlockiv(GLuint program, GLuint uniformBlockIndex, GLenum pname,
+                                      GLint *params);
+extern void glGetActiveUniformBlockName(GLuint program, GLuint uniformBlockIndex, GLsizei bufSize,
+                                        GLsizei *length, GLchar *uniformBlockName);
+extern void glGetActiveUniformsiv(GLuint program, GLsizei uniformCount, const GLuint *uniformIndices,
+                                  GLenum pname, GLint *params);
+extern void glGetInternalformativ(GLenum target, GLenum internalformat, GLenum pname, GLsizei bufSize,
+                                  GLint *params);
+extern void glGetRenderbufferParameteriv(GLenum target, GLenum pname, GLint *params);
+extern void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLenum pname,
+                                                  GLint *params);
+extern void glGetBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, void *data);
+extern void glGetIntegeri_v(GLenum target, GLuint index, GLint *data);
+extern void glGetInteger64i_v(GLenum target, GLuint index, GLint64 *data);
+extern void glGenQueries(GLsizei n, GLuint *ids);
+extern void glDeleteQueries(GLsizei n, const GLuint *ids);
+extern void glBeginQuery(GLenum target, GLuint id);
+extern void glEndQuery(GLenum target);
+extern void glGetQueryObjectuiv(GLuint id, GLenum pname, GLuint *params);
+extern GLsync glFenceSync(GLenum condition, GLbitfield flags);
+extern void glDeleteSync(GLsync sync);
+extern GLenum glClientWaitSync(GLsync sync, GLbitfield flags, GLuint64 timeout);
+extern void glWaitSync(GLsync sync, GLbitfield flags, GLuint64 timeout);
+extern void glGetSynciv(GLsync sync, GLenum pname, GLsizei bufSize, GLsizei *length, GLint *values);
+extern void glGenSamplers(GLsizei count, GLuint *samplers);
+extern void glDeleteSamplers(GLsizei count, const GLuint *samplers);
+extern void glBindSampler(GLuint unit, GLuint sampler);
+extern void glSamplerParameteri(GLuint sampler, GLenum pname, GLint param);
+extern void glSamplerParameterf(GLuint sampler, GLenum pname, GLfloat param);
+extern void glGenTransformFeedbacks(GLsizei n, GLuint *ids);
+extern void glDeleteTransformFeedbacks(GLsizei n, const GLuint *ids);
+extern void glBindTransformFeedback(GLenum target, GLuint id);
+extern void glBeginTransformFeedback(GLenum primitiveMode);
+extern void glEndTransformFeedback(void);
+extern void glPauseTransformFeedback(void);
+extern void glResumeTransformFeedback(void);
+extern void glTransformFeedbackVaryings(GLuint program, GLsizei count, const GLchar *const *varyings,
+                                        GLenum bufferMode);
+extern void glGetTransformFeedbackVarying(GLuint program, GLuint index, GLsizei bufSize,
+                                          GLsizei *length, GLsizei *size, GLenum *type, GLchar *name);
+extern void glGetShaderSource(GLuint shader, GLsizei bufSize, GLsizei *length, GLchar *source);
+extern void glUniform1ui(GLint location, GLuint v0);
+extern void glUniform2ui(GLint location, GLuint v0, GLuint v1);
+extern void glUniform3ui(GLint location, GLuint v0, GLuint v1, GLuint v2);
+extern void glUniform4ui(GLint location, GLuint v0, GLuint v1, GLuint v2, GLuint v3);
+#endif
+
+// Resolves the canvas's multisampled default framebuffer into the texture the canvas bitmap and
+// glReadPixels read. A blit is cut by the scissor box, which the page may have left on, so the
+// scissor test is suspended around it and the page's bindings are put back afterwards.
+static void gl_resolve_default(GlCanvas *g) {
+  if (!g || !g->samples || !g->msaa_fbo || !g->fbo) return;
+  GLint read = 0, draw = 0;
+  glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+  glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+  GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+  if (scissor) glDisable(GL_SCISSOR_TEST);
+  glBindFramebuffer(GL_READ_FRAMEBUFFER, g->msaa_fbo);
+  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g->fbo);
+  glBlitFramebuffer(0, 0, (GLsizei)g->w, (GLsizei)g->h, 0, 0, (GLsizei)g->w, (GLsizei)g->h,
+                    GL_COLOR_BUFFER_BIT, GL_NEAREST);
+  glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
+  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw);
+  if (scissor) glEnable(GL_SCISSOR_TEST);
+}
+
+void host_gl_renderbuffer_storage_multisample(int32_t id, double target, double samples, double format,
+                                              double w, double h) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  glRenderbufferStorageMultisample((GLenum)target, (GLsizei)samples, (GLenum)format, (GLsizei)w,
+                                   (GLsizei)h);
+}
+
+void host_gl_blit_framebuffer(int32_t id, double sx0, double sy0, double sx1, double sy1, double dx0,
+                              double dy0, double dx1, double dy1, double mask, double filter) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  GLint read = 0;
+  glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+  int resolved = g->samples && (GLuint)read == g->msaa_fbo;
+  if (resolved) {
+    gl_resolve_default(g);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, g->fbo);
+  }
+  glBlitFramebuffer((GLint)sx0, (GLint)sy0, (GLint)sx1, (GLint)sy1, (GLint)dx0, (GLint)dy0,
+                    (GLint)dx1, (GLint)dy1, (GLbitfield)mask, (GLenum)filter);
+  if (resolved) glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
+}
+
+// The list arrives as 32-bit ids in a byte view, which is how an array crosses the FFI.
+void host_gl_invalidate_framebuffer(int32_t id, double target, double count, const uint8_t *attachments,
+                                    size_t bytes) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  int n = (int)count;
+  if (n < 0) n = 0;
+  if (bytes < (size_t)n * 4) n = (int)(bytes / 4);
+  if (n > 32) n = 32;
+  GLenum list[32];
+  const uint32_t *ids = (const uint32_t *)attachments;
+  for (int i = 0; i < n; i++) {
+    // The canvas's default framebuffer is a texture-backed FBO here, so WebGL's BACK is its one
+    // colour attachment rather than a real back buffer.
+    list[i] = (GLenum)ids[i] == GL_BACK ? GL_COLOR_ATTACHMENT0 : (GLenum)ids[i];
+  }
+  glInvalidateFramebuffer((GLenum)target, n, list);
+}
+
+void host_gl_read_buffer(int32_t id, double src) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  glReadBuffer((GLenum)src == GL_BACK ? GL_COLOR_ATTACHMENT0 : (GLenum)src);
+}
+
+// A copy reads the read framebuffer's current read buffer, so the canvas's multisampled buffer is
+// resolved first, as a browser's copy does.
+void host_gl_copy_tex_image_2d(int32_t id, double target, double level, double internal, double x,
+                               double y, double w, double h, double border) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  GLint read = 0;
+  glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+  int resolved = g->samples && (GLuint)read == g->msaa_fbo;
+  if (resolved) {
+    gl_resolve_default(g);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, g->fbo);
+  }
+  glCopyTexImage2D((GLenum)target, (GLint)level, (GLint)internal, (GLint)x, (GLint)y, (GLsizei)w,
+                   (GLsizei)h, (GLint)border);
+  if (resolved) glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
+}
+
+void host_gl_copy_tex_sub_image_2d(int32_t id, double target, double level, double xoffset,
+                                   double yoffset, double x, double y, double w, double h) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  GLint read = 0;
+  glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+  int resolved = g->samples && (GLuint)read == g->msaa_fbo;
+  if (resolved) {
+    gl_resolve_default(g);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, g->fbo);
+  }
+  glCopyTexSubImage2D((GLenum)target, (GLint)level, (GLint)xoffset, (GLint)yoffset, (GLint)x,
+                      (GLint)y, (GLsizei)w, (GLsizei)h);
+  if (resolved) glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
+}
+
+void host_gl_copy_tex_sub_image_3d(int32_t id, double target, double level, double xoffset,
+                                   double yoffset, double zoffset, double x, double y, double w,
+                                   double h) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  GLint read = 0;
+  glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+  int resolved = g->samples && (GLuint)read == g->msaa_fbo;
+  if (resolved) {
+    gl_resolve_default(g);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, g->fbo);
+  }
+  glCopyTexSubImage3D((GLenum)target, (GLint)level, (GLint)xoffset, (GLint)yoffset, (GLint)zoffset,
+                      (GLint)x, (GLint)y, (GLsizei)w, (GLsizei)h);
+  if (resolved) glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
+}
+
+void host_gl_tex_storage_3d(int32_t id, double target, double levels, double internal, double w,
+                            double h, double depth) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  glTexStorage3D((GLenum)target, (GLsizei)levels, (GLenum)internal, (GLsizei)w, (GLsizei)h,
+                 (GLsizei)depth);
+}
+
+void host_gl_tex_sub_image_3d(int32_t id, double target, double level, double x, double y, double z,
+                              double w, double h, double depth, double format, double type,
+                              const uint8_t *data, size_t n) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+  glTexSubImage3D((GLenum)target, (GLint)level, (GLint)x, (GLint)y, (GLint)z, (GLsizei)w, (GLsizei)h,
+                  (GLsizei)depth, (GLenum)format, (GLenum)type, n ? data : NULL);
+}
+
+void host_gl_framebuffer_texture_layer(int32_t id, double target, double attachment, double tex_target,
+                                       double texture, double level, double layer) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  glFramebufferTextureLayer((GLenum)target, (GLenum)attachment, (GLuint)texture, (GLint)level,
+                            (GLint)layer);
+}
+
+void host_gl_compressed_tex_image_2d(int32_t id, double target, double level, double internal,
+                                     double w, double h, double border, double imageSize,
+                                     const uint8_t *data, size_t n) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  glCompressedTexImage2D((GLenum)target, (GLint)level, (GLenum)internal, (GLsizei)w, (GLsizei)h,
+                         (GLint)border, (GLsizei)imageSize, n ? data : NULL);
+}
+
+void host_gl_compressed_tex_sub_image_2d(int32_t id, double target, double level, double x, double y,
+                                         double w, double h, double format, double imageSize,
+                                         const uint8_t *data, size_t n) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  glCompressedTexSubImage2D((GLenum)target, (GLint)level, (GLint)x, (GLint)y, (GLsizei)w,
+                            (GLsizei)h, (GLenum)format, (GLsizei)imageSize, n ? data : NULL);
+}
+
+void host_gl_compressed_tex_image_3d(int32_t id, double target, double level, double internal,
+                                     double w, double h, double depth, double border,
+                                     double imageSize, const uint8_t *data, size_t n) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  glCompressedTexImage3D((GLenum)target, (GLint)level, (GLenum)internal, (GLsizei)w, (GLsizei)h,
+                         (GLsizei)depth, (GLint)border, (GLsizei)imageSize, n ? data : NULL);
+}
+
+void host_gl_compressed_tex_sub_image_3d(int32_t id, double target, double level, double x, double y,
+                                         double z, double w, double h, double depth, double format,
+                                         double imageSize, const uint8_t *data, size_t n) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  glCompressedTexSubImage3D((GLenum)target, (GLint)level, (GLint)x, (GLint)y, (GLint)z, (GLsizei)w,
+                            (GLsizei)h, (GLsizei)depth, (GLenum)format, (GLsizei)imageSize,
+                            n ? data : NULL);
+}
+
+void host_gl_clear_buffer_fv(int32_t id, double buffer, double drawbuffer, const uint8_t *data,
+                             size_t n) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g) || n < 16) return;
+  glClearBufferfv((GLenum)buffer, (GLint)drawbuffer, (const GLfloat *)data);
+}
+
+void host_gl_clear_buffer_iv(int32_t id, double buffer, double drawbuffer, const uint8_t *data,
+                             size_t n) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g) || n < 16) return;
+  glClearBufferiv((GLenum)buffer, (GLint)drawbuffer, (const GLint *)data);
+}
+
+void host_gl_clear_buffer_uiv(int32_t id, double buffer, double drawbuffer, const uint8_t *data,
+                              size_t n) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g) || n < 16) return;
+  glClearBufferuiv((GLenum)buffer, (GLint)drawbuffer, (const GLuint *)data);
+}
+
+void host_gl_clear_buffer_fi(int32_t id, double buffer, double drawbuffer, double depth,
+                             double stencil) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  glClearBufferfi((GLenum)buffer, (GLint)drawbuffer, (GLfloat)depth, (GLint)stencil);
+}
+
+void host_gl_bind_buffer_range(int32_t id, double target, double index, double buffer, double offset,
+                               double size) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  glBindBufferRange((GLenum)target, (GLuint)index, (GLuint)buffer, (GLintptr)offset, (GLsizeiptr)size);
+}
+
+void host_gl_bind_buffer_base(int32_t id, double target, double index, double buffer) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  glBindBufferBase((GLenum)target, (GLuint)index, (GLuint)buffer);
+}
+
+void host_gl_uniform_block_binding(int32_t id, double program, double index, double binding) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  glUniformBlockBinding((GLuint)program, (GLuint)index, (GLuint)binding);
+}
+
+// Writes the ints a pname answers to `out` and answers how many. UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES
+// is a list whose length is the block's own active uniform count, which GL reports first.
+int32_t host_gl_get_active_uniform_block_parameter(int32_t id, double program, double index,
+                                                   double pname, uint8_t *out, size_t bytes) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g) || bytes < 4) return 0;
+  GLint count = 1;
+  if ((GLenum)pname == GL_UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES) {
+    glGetActiveUniformBlockiv((GLuint)program, (GLuint)index, GL_UNIFORM_BLOCK_ACTIVE_UNIFORMS, &count);
+  }
+  if (count < 1) count = 1;
+  if ((size_t)count * 4 > bytes) count = (GLint)(bytes / 4);
+  glGetActiveUniformBlockiv((GLuint)program, (GLuint)index, (GLenum)pname, (GLint *)out);
+  return count;
+}
+
+void host_gl_get_active_uniform_block_name(int32_t id, double program, double index, str_cb cb) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  char buf[256];
+  GLsizei len = 0;
+  glGetActiveUniformBlockName((GLuint)program, (GLuint)index, sizeof buf, &len, buf);
+  cb((const uint8_t *)buf, (size_t)len);
+}
+
+void host_gl_get_active_uniforms(int32_t id, double program, double count, const uint8_t *indices,
+                                 size_t bytes, double pname, uint8_t *out, size_t outBytes) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g) || bytes < (size_t)count * 4 || outBytes < (size_t)count * 4) return;
+  glGetActiveUniformsiv((GLuint)program, (GLsizei)count, (const GLuint *)indices, (GLenum)pname,
+                        (GLint *)out);
+}
+
+// getInternalformatParameter: NUM_SAMPLE_COUNTS answers one int, SAMPLES the sample-count list whose
+// length that int is.
+int32_t host_gl_get_internalformat_parameter(int32_t id, double target, double internal, double pname,
+                                             uint8_t *out, size_t bytes) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g) || bytes < 4) return 0;
+  GLint count = 1;
+  if ((GLenum)pname == GL_SAMPLES) {
+    glGetInternalformativ((GLenum)target, (GLenum)internal, GL_NUM_SAMPLE_COUNTS, 1, &count);
+  }
+  if (count < 1) count = 1;
+  if ((size_t)count * 4 > bytes) count = (GLint)(bytes / 4);
+  glGetInternalformativ((GLenum)target, (GLenum)internal, (GLenum)pname, count, (GLint *)out);
+  return count;
+}
+
+double host_gl_get_renderbuffer_parameter(int32_t id, double target, double pname) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return 0;
+  GLint v = 0;
+  glGetRenderbufferParameteriv((GLenum)target, (GLenum)pname, &v);
+  return v;
+}
+
+double host_gl_get_framebuffer_attachment_parameter(int32_t id, double target, double attachment,
+                                                    double pname) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return 0;
+  GLint v = 0;
+  glGetFramebufferAttachmentParameteriv((GLenum)target, (GLenum)attachment, (GLenum)pname, &v);
+  return v;
+}
+
+void host_gl_get_buffer_sub_data(int32_t id, double target, double offset, uint8_t *out, size_t n) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  glGetBufferSubData((GLenum)target, (GLintptr)offset, (GLsizeiptr)n, out);
+}
+
+int32_t host_gl_get_indexed_parameter(int32_t id, double index, double pname, uint8_t *out,
+                                      size_t bytes) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g) || bytes < 4) return 0;
+  GLint v = 0;
+  glGetIntegeri_v((GLenum)pname, (GLuint)index, &v);
+  *(GLint *)out = v;
+  return 1;
+}
+
+// Queries
+int32_t host_gl_create_query(int32_t id) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return 0;
+  GLuint q = 0;
+  glGenQueries(1, &q);
+  return (int32_t)q;
+}
+
+void host_gl_delete_query(int32_t id, double query) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  GLuint q = (GLuint)query;
+  glDeleteQueries(1, &q);
+}
+
+void host_gl_begin_query(int32_t id, double target, double query) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  glBeginQuery((GLenum)target, (GLuint)query);
+}
+
+void host_gl_end_query(int32_t id, double target) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  glEndQuery((GLenum)target);
+}
+
+double host_gl_get_query_parameter(int32_t id, double query, double pname) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return 0;
+  GLuint v = 0;
+  glGetQueryObjectuiv((GLuint)query, (GLenum)pname, &v);
+  return v;
+}
+
+// Sync objects. A GLsync is a pointer, which travels as a double: user-space pointers are well
+// inside the 53 bits a double holds exactly.
+double host_gl_fence_sync(int32_t id, double condition, double flags) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return 0;
+  GLsync s = glFenceSync((GLenum)condition, (GLbitfield)flags);
+  return (double)(uintptr_t)s;
+}
+
+double host_gl_client_wait_sync(int32_t id, double sync, double flags, double timeout) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return 0;
+  GLuint64 t = timeout < 0 ? ~(GLuint64)0 : (GLuint64)timeout;
+  return (double)glClientWaitSync((GLsync)(uintptr_t)sync, (GLbitfield)flags, t);
+}
+
+void host_gl_wait_sync(int32_t id, double sync, double flags, double timeout) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  GLuint64 t = timeout < 0 ? ~(GLuint64)0 : (GLuint64)timeout;
+  glWaitSync((GLsync)(uintptr_t)sync, (GLbitfield)flags, t);
+}
+
+double host_gl_get_sync_parameter(int32_t id, double sync, double pname) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return 0;
+  GLint v = 0;
+  GLsizei n = 0;
+  glGetSynciv((GLsync)(uintptr_t)sync, (GLenum)pname, 1, &n, &v);
+  return v;
+}
+
+void host_gl_delete_sync(int32_t id, double sync) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  glDeleteSync((GLsync)(uintptr_t)sync);
+}
+
+// Samplers
+int32_t host_gl_create_sampler(int32_t id) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return 0;
+  GLuint s = 0;
+  glGenSamplers(1, &s);
+  return (int32_t)s;
+}
+
+void host_gl_delete_sampler(int32_t id, double sampler) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  GLuint s = (GLuint)sampler;
+  glDeleteSamplers(1, &s);
+}
+
+void host_gl_bind_sampler(int32_t id, double unit, double sampler) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  glBindSampler((GLuint)unit, (GLuint)sampler);
+}
+
+void host_gl_sampler_parameter_i(int32_t id, double sampler, double pname, double param) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  glSamplerParameteri((GLuint)sampler, (GLenum)pname, (GLint)param);
+}
+
+void host_gl_sampler_parameter_f(int32_t id, double sampler, double pname, double param) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  glSamplerParameterf((GLuint)sampler, (GLenum)pname, (GLfloat)param);
+}
+
+// Transform feedback
+int32_t host_gl_create_transform_feedback(int32_t id) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return 0;
+  GLuint t = 0;
+  glGenTransformFeedbacks(1, &t);
+  return (int32_t)t;
+}
+
+void host_gl_delete_transform_feedback(int32_t id, double tf) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  GLuint t = (GLuint)tf;
+  glDeleteTransformFeedbacks(1, &t);
+}
+
+void host_gl_bind_transform_feedback(int32_t id, double target, double tf) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  glBindTransformFeedback((GLenum)target, (GLuint)tf);
+}
+
+void host_gl_begin_transform_feedback(int32_t id, double mode) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  glBeginTransformFeedback((GLenum)mode);
+}
+
+void host_gl_end_transform_feedback(int32_t id) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  glEndTransformFeedback();
+}
+
+void host_gl_pause_transform_feedback(int32_t id) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  glPauseTransformFeedback();
+}
+
+void host_gl_resume_transform_feedback(int32_t id) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  glResumeTransformFeedback();
+}
+
+// The varying names arrive newline-joined, the one string shape the FFI carries an array as.
+void host_gl_transform_feedback_varyings(int32_t id, double program, double count, const char *names,
+                                         double bufferMode) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g) || names == NULL) return;
+  char *copy = strdup(names);
+  if (!copy) return;
+  int max = (int)count;
+  if (max < 1) max = 1;
+  const char **list = (const char **)calloc((size_t)max, sizeof(char *));
+  if (!list) {
+    free(copy);
+    return;
+  }
+  int n = 0;
+  char *p = copy;
+  while (p && *p && n < max) {
+    list[n++] = p;
+    char *nl = strchr(p, '\n');
+    if (!nl) break;
+    *nl = 0;
+    p = nl + 1;
+  }
+  if (n > 0) glTransformFeedbackVaryings((GLuint)program, (GLsizei)n, list, (GLenum)bufferMode);
+  free(list);
+  free(copy);
+}
+
+void host_gl_transform_feedback_varying_name(int32_t id, double program, double index, str_cb cb) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  char buf[512];
+  GLsizei len = 0, size = 0;
+  GLenum type = 0;
+  glGetTransformFeedbackVarying((GLuint)program, (GLuint)index, sizeof buf, &len, &size, &type, buf);
+  cb((const uint8_t *)buf, (size_t)len);
+}
+
+double host_gl_transform_feedback_varying_type(int32_t id, double program, double index) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return 0;
+  char buf[1];
+  GLsizei len = 0, size = 0;
+  GLenum type = 0;
+  glGetTransformFeedbackVarying((GLuint)program, (GLuint)index, 0, &len, &size, &type, buf);
+  return type;
+}
+
+double host_gl_transform_feedback_varying_size(int32_t id, double program, double index) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return 0;
+  char buf[1];
+  GLsizei len = 0, size = 0;
+  GLenum type = 0;
+  glGetTransformFeedbackVarying((GLuint)program, (GLuint)index, 0, &len, &size, &type, buf);
+  return size;
+}
+
+void host_gl_get_shader_source(int32_t id, double shader, str_cb cb) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  GLint len = 0;
+  glGetShaderiv((GLuint)shader, GL_SHADER_SOURCE_LENGTH, &len);
+  if (len <= 0) {
+    cb((const uint8_t *)"", 0);
+    return;
+  }
+  char *buf = (char *)malloc((size_t)len);
+  if (!buf) return;
+  GLsizei n = 0;
+  glGetShaderSource((GLuint)shader, (GLsizei)len, &n, buf);
+  cb((const uint8_t *)buf, (size_t)n);
+  free(buf);
+}
+
+void host_gl_uniform1ui(int32_t id, double location, double v0) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  glUniform1ui((GLint)location, (GLuint)v0);
+}
+
+void host_gl_uniform2ui(int32_t id, double location, double v0, double v1) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  glUniform2ui((GLint)location, (GLuint)v0, (GLuint)v1);
+}
+
+void host_gl_uniform3ui(int32_t id, double location, double v0, double v1, double v2) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  glUniform3ui((GLint)location, (GLuint)v0, (GLuint)v1, (GLuint)v2);
+}
+
+void host_gl_uniform4ui(int32_t id, double location, double v0, double v1, double v2, double v3) {
+  GlCanvas *g = gl_at(id);
+  if (!gl_ready(g)) return;
+  glUniform4ui((GLint)location, (GLuint)v0, (GLuint)v1, (GLuint)v2, (GLuint)v3);
 }
 
 static void gl_resize_canvas(int32_t id, double w, double h) {
