@@ -356,6 +356,7 @@ export const GLOBALS: { file: string; values: string[]; types: string[] }[] = [
       "Navigator",
       "navigator",
       "removeEventListener",
+      "reportError",
       "requestAnimationFrame",
       "self",
       "window",

@@ -25,6 +25,7 @@ import { hostQuit, hostPostMessage, hostWindowBlur, hostWindowClose, hostWindowF
 import { mediaMatches, refreshSystemSettings, serializeMediaQueryList } from "./media.ts";
 import { setTargetText } from "./target-text.ts";
 import { Clipboard } from "./clipboard.ts";
+import { ErrorEvent } from "./events.ts";
 import { setFollowLinkHook } from "./link-hook.ts";
 import { WindowControlsOverlay, WindowControlsOverlayGeometryChangeEvent, windowControlsOverlay } from "./window-controls.ts";
 
@@ -696,6 +697,7 @@ export class Window {
   readonly InputEvent = domIface.InputEvent;
   readonly KeyboardEvent = domIface.KeyboardEvent;
   readonly MessageEvent = domIface.MessageEvent;
+  readonly ErrorEvent = ErrorEvent;
   readonly PopStateEvent = domIface.PopStateEvent;
   readonly MouseEvent = domIface.MouseEvent;
   readonly Node = domIface.Node;
@@ -1132,6 +1134,12 @@ export class Window {
   set onscroll(fn: EventListener | null) { this.setHandler("scroll", fn); }
   get onerror(): EventListener | null { return this.handlerFor("error"); }
   set onerror(fn: EventListener | null) { this.setHandler("error", fn); }
+
+  /** Reports an exception as the window's `error` event, then to the console unless a listener
+   *  canceled it: HTML's reportError on the window object. */
+  reportError(e: any): void {
+    reportError(e);
+  }
   get onunload(): EventListener | null { return this.handlerFor("unload"); }
   set onunload(fn: EventListener | null) { this.setHandler("unload", fn); }
   get onbeforeunload(): EventListener | null { return this.handlerFor("beforeunload"); }
@@ -1378,16 +1386,50 @@ export function reportUnhandledRejection(reason: unknown): void {
   window.dispatchEvent(event);
 }
 
+/** The text a thrown value reports as: Chrome's console writes an Error as `Name: message`, a
+ *  string as itself, any other object as `#<Object>`, and a primitive as its string. */
+function thrownText(value: unknown): string {
+  if (value instanceof Error) return value.name + ": " + value.message;
+  if (value === null) return "null";
+  if (typeof value === "string") return value;
+  if (typeof value === "object") return "#<Object>";
+  return String(value);
+}
+
+/** The stack a thrown value carries, on its own line, when the runtime has one. */
+function thrownStack(value: unknown): string {
+  if (!(value instanceof Error)) return "";
+  const stack: any = (value as any).stack;
+  return typeof stack === "string" && stack !== "" ? "\n" + stack : "";
+}
+
 /**
- * Reports a script's uncaught exception the way a browser does: the console prints it and the
- * window gets an error event, which is what window.onerror listens for. A page's classic scripts
- * each run on their own (see compiler/scripts.ts), so a throw in one doesn't stop the next.
+ * HTML's reportError: reports the exception to the page as an `error` event at the window, then to
+ * the console unless a listener took it over with preventDefault(). The message is Chrome's
+ * (`Uncaught Error: boom`, `Uncaught plain string`, `Uncaught #<Object>`), the event carries the
+ * thrown value itself, and it doesn't bubble and is cancelable, as Chrome makes it. The runtime
+ * has no script URLs or source positions, so the event's filename is "" and its line and column
+ * are 0; Chrome's real positions are not available here.
+ */
+export function reportError(value: unknown): void {
+  const heading = "Uncaught";
+  const message = heading + " " + thrownText(value);
+  const event = new ErrorEvent("error", {
+    message, filename: "", lineno: 0, colno: 0, error: value, cancelable: true,
+  });
+  window.dispatchEvent(event);
+  if (event.defaultPrevented) return;
+  printReport(exceptionText !== null ? exceptionText(value, heading) : message + thrownStack(value));
+}
+
+/**
+ * Reports a script's uncaught exception the way a browser does: the window gets an error event,
+ * which is what window.onerror listens for, and the console gets the message unless a listener
+ * canceled it. A page's classic scripts each run on their own (see compiler/scripts.ts), so a
+ * throw in one doesn't stop the next.
  */
 export function reportUncaughtError(e: unknown): void {
-  const heading = "Uncaught";
-  const text = exceptionText !== null ? exceptionText(e, heading) : heading + " " + (e instanceof Error ? e.message : String(e));
-  printReport(text);
-  window.dispatchEvent(new Event("error"));
+  reportError(e);
 }
 setDefaultView(window);
 
@@ -1439,8 +1481,19 @@ export function dispatchWindow(event: Event): void {
       // a caller that sends that event on afterwards reaches only the phase dispatch left.
       if (entry.capture ? event.windowCaptureRan : event.windowBubbleRan) continue;
       event.passiveListener = entry.passive;
-      if (entry.fn !== null) entry.fn.call(window, event);
-      else if (entry.object !== null) (entry.object as { handleEvent(event: Event): void }).handleEvent(event);
+      if (entry.fn !== null) {
+        // window.onerror is the one handler a browser still calls with the web's old arguments
+        // rather than the event, and one whose returning true cancels the event, which is how it
+        // takes the console report over (HTML's event handler processing for `onerror`).
+        if (event.type === "error" && entry.fn === window.onerror && event instanceof ErrorEvent) {
+          const err = event;
+          const handler = entry.fn as unknown as (message: string, filename: string, lineno: number,
+            colno: number, error: any) => void;
+          handler(err.message, err.filename, err.lineno, err.colno, err.error);
+        } else {
+          entry.fn.call(window, event);
+        }
+      } else if (entry.object !== null) (entry.object as { handleEvent(event: Event): void }).handleEvent(event);
       event.passiveListener = false;
       if (event.immediateStopped) return;
     }

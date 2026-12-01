@@ -189,7 +189,7 @@ function run(name: string, files: Record<string, string>, expected: string[], st
   }
 }
 
-run("inline", { "index.html": PAGE }, EXPECTED, "Uncaught boom");
+run("inline", { "index.html": PAGE }, EXPECTED, "Uncaught Error: boom");
 run("typescript", { "index.html": TS_PAGE, "lib.ts": TS_LIB, "app.ts": TS_APP }, TS_EXPECTED);
 
 run("bare-handlers", { "index.html": HANDLER_PAGE }, ["bare onload", "bare onresize"], "",
