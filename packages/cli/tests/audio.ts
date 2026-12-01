@@ -372,6 +372,15 @@ async function main(): Promise<void> {
     n(echoed[0]) + "," + n(echoed[1]) + "," + n(echoed[2]));
 
   // The real-time context's clock runs, freezes on suspend, and stops for good on close.
+  // A second context checks that frequency data moves with each render quantum inside one
+  // fftSize block. Chrome 158, fftSize 32768 at 48 kHz, smoothing 0, reads -76.5 dBFS after
+  // 2048 frames and -37.9 dBFS after 8192 frames; both reads are block 0. A cache keyed by
+  // fftSize returns the first of those for the whole block.
+  let pending = 2;
+  const finish = (): void => {
+    pending--;
+    if (pending === 0) console.log("done");
+  };
   const live = new AudioContext();
   const liveOsc = live.createOscillator();
   liveOsc.connect(live.destination);
@@ -387,11 +396,78 @@ async function main(): Promise<void> {
           n(held) + " -> " + n(live.currentTime));
         live.close().then(() => {
           ok("closed", live.state === "closed", live.state);
-          console.log("done");
+          finish();
         });
       }, 60);
     });
   }, 120);
+
+  const quantumContext = new AudioContext();
+  const quantumRate = quantumContext.sampleRate;
+  const quantumFft = 32768;
+  const quantumOsc = quantumContext.createOscillator();
+  quantumOsc.frequency.value = 64 * quantumRate / quantumFft;
+  const quantumAnalyser = quantumContext.createAnalyser();
+  quantumAnalyser.fftSize = quantumFft;
+  quantumAnalyser.smoothingTimeConstant = 0;
+  quantumOsc.connect(quantumAnalyser);
+  quantumAnalyser.connect(quantumContext.destination);
+  quantumOsc.start(0);
+  const maxDb = (bins: Float32Array): number => {
+    let m = -Infinity;
+    for (let i = 0; i < bins.length; i++) if (bins[i] > m) m = bins[i];
+    return m;
+  };
+  let quantumTries = 0;
+  const quantumPoll = (): void => {
+    quantumTries++;
+    const frames = Math.round(quantumContext.currentTime * quantumRate);
+    if (frames < 256) {
+      if (quantumTries > 200) {
+        ok("analyser updates inside an fftSize block", false, "clock never started frames=" + frames);
+        quantumContext.close().then(() => finish());
+        return;
+      }
+      setTimeout(quantumPoll, 10);
+      return;
+    }
+    quantumContext.suspend().then(() => {
+      const earlyFrames = Math.round(quantumContext.currentTime * quantumRate);
+      const earlyBins = new Float32Array(quantumAnalyser.frequencyBinCount);
+      quantumAnalyser.getFloatFrequencyData(earlyBins);
+      const earlyAgain = new Float32Array(quantumAnalyser.frequencyBinCount);
+      quantumAnalyser.getFloatFrequencyData(earlyAgain);
+      const earlyDb = maxDb(earlyBins);
+      quantumContext.resume().then(() => {
+        let lateTries = 0;
+        const latePoll = (): void => {
+          lateTries++;
+          const now = Math.round(quantumContext.currentTime * quantumRate);
+          if (now < earlyFrames + 4096 && now < quantumFft && lateTries < 200) {
+            setTimeout(latePoll, 10);
+            return;
+          }
+          quantumContext.suspend().then(() => {
+            const lateFrames = Math.round(quantumContext.currentTime * quantumRate);
+            const lateBins = new Float32Array(quantumAnalyser.frequencyBinCount);
+            quantumAnalyser.getFloatFrequencyData(lateBins);
+            const lateDb = maxDb(lateBins);
+            const sameBlock = Math.floor(earlyFrames / quantumFft) === Math.floor(lateFrames / quantumFft);
+            const newQuantum = Math.floor(lateFrames / 128) > Math.floor(earlyFrames / 128);
+            let sameRead = true;
+            for (let i = 0; i < earlyBins.length; i++) if (earlyBins[i] !== earlyAgain[i]) sameRead = false;
+            ok("analyser updates inside an fftSize block",
+              sameRead && sameBlock && newQuantum && lateDb > earlyDb + 6,
+              "early=" + n(earlyDb) + "@" + earlyFrames + " late=" + n(lateDb) + "@" + lateFrames +
+              " sameRead=" + sameRead);
+            quantumContext.close().then(() => finish());
+          });
+        };
+        latePoll();
+      });
+    });
+  };
+  setTimeout(quantumPoll, 10);
 }
 
 main().catch((error) => { console.log("FAIL threw " + String(error)); });
@@ -410,7 +486,7 @@ if (build.status !== 0) {
 
 const run = spawnSync(exe, [], {
   encoding: "utf8",
-  env: { ...process.env, NATIVE_STEPS: "wait 500" },
+  env: { ...process.env, NATIVE_STEPS: "wait 2000" },
 });
 if (run.status !== 0) {
   console.error(run.stdout);
