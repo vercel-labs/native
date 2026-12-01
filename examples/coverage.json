@@ -208,6 +208,15 @@
       "animation",
       "compositing",
       "layout"
+    ],
+    "verso": [
+      "layout",
+      "text",
+      "animation",
+      "components",
+      "framework",
+      "svg",
+      "events"
     ]
   },
   "smoke": [

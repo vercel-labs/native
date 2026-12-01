@@ -635,6 +635,31 @@ importers:
         specifier: 4.1.17
         version: 4.1.17
 
+  examples/verso:
+    dependencies:
+      '@types/react':
+        specifier: 19.2.10
+        version: 19.2.10
+      '@types/react-dom':
+        specifier: 19.2.3
+        version: 19.2.3(@types/react@19.2.10)
+      '@ui-sdk/core':
+        specifier: 0.1.0-beta.13
+        version: 0.1.0-beta.13
+      '@ui-sdk/react':
+        specifier: 0.1.0-beta.13
+        version: 0.1.0-beta.13(@types/react@19.2.10)(@ui-sdk/core@0.1.0-beta.13)(react-dom@19.2.0(react@19.2.0))(react@19.2.0)
+      react:
+        specifier: 19.2.0
+        version: 19.2.0
+      react-dom:
+        specifier: 19.2.0
+        version: 19.2.0(react@19.2.0)
+    devDependencies:
+      '@native-sdk/cli':
+        specifier: workspace:*
+        version: link:../../packages/cli
+
   examples/webgl-cube:
     devDependencies:
       '@native-sdk/cli':

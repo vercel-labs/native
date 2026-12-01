@@ -227,6 +227,13 @@ const EXAMPLES: { [name: string]: Example } = {
     steps: "frame 0 | frame 16 | print #progress | wheel #page 900 | frame 100 | print #progress | print #state | scrolltop #page",
     want: ["01 / 04 · Approach", "02 / 04 · Assemble", "Ready", "900"],
   },
+  verso: {
+    open: "frame 0 | frame 16",
+    // The scripted pointer resizes the three cards; by 1.3 s the selection has snapped to both
+    // guides, and the badge and the inspector read the new size.
+    steps: "frame 0 | frame 16 | print #dim | frame 1716 | print #dim | print #frame-state",
+    want: ["320×214", "392×262", "Live resize"],
+  },
   animation: {
     open: "frame 0 | frame 16",
     // The counters run on the frame clock, so frames move them; the theme button switches without a
