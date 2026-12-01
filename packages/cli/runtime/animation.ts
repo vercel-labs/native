@@ -119,7 +119,11 @@ class AnimState {
   script: KeyframeRun[] = [];
 }
 
-const states: Map<Element, AnimState> = new Map();
+// Keyed weakly: an element that leaves the document must be free to go with its whole subtree,
+// and its state must go with it. A strong map here kept every element that was ever styled
+// alive for the life of the page, so a page that mounts and drops elements (a list that
+// re-renders, a card that lands and is replaced) grew without bound.
+let states: WeakMap<Element, AnimState> = new WeakMap();
 /** The elements with something to update each frame. */
 const running: Element[] = [];
 
@@ -1899,7 +1903,7 @@ export function startScriptRun(el: Element, run: KeyframeRun): Animation {
 
 /** Forgets every element's transitions and animations, so another page can be mounted. */
 export function resetAnimations(): void {
-  states.clear();
+  states = new WeakMap();
   running.length = 0;
   events = [];
   clock = 0;
