@@ -213,10 +213,10 @@ export class AnalyserNode extends AudioNode {
   /** The previous block's magnitudes, zero until the first block is transformed: Chrome smooths
    *  the first block against silence, so `smoothingTimeConstant` applies to it too. */
   private previous: Float32Array = new Float32Array(1024);
-  /** The magnitudes last reported, and the block they were computed for: a second read of the
-   *  same block answers the same data, as Chrome does, instead of smoothing it again. */
+  /** The magnitudes last reported, and the render quantum they were computed for: a second read
+   *  in the same quantum answers the same data, as Chrome does, instead of smoothing it again. */
   private cached: Float32Array | null = null;
-  private cachedBlock: number = -1;
+  private cachedQuantum: number = -1;
 
   constructor(context: BaseAudioContext, options?: AnalyserOptions) {
     super(context, TYPE_ANALYSER, 1);
@@ -240,7 +240,7 @@ export class AnalyserNode extends AudioNode {
     this.size = size;
     this.previous = new Float32Array(size / 2);
     this.cached = null;
-    this.cachedBlock = -1;
+    this.cachedQuantum = -1;
   }
 
   get frequencyBinCount(): number {
@@ -301,10 +301,13 @@ export class AnalyserNode extends AudioNode {
 
   private magnitudes(): Float32Array {
     const n = this.size;
-    // Chrome transforms one block of `fftSize` samples as it arrives and reports that block's
-    // data; reading twice without a new block answers the same values.
-    const block = Math.floor(this.context.currentTime * this.context.sampleRate / n);
-    if (this.cached !== null && this.cachedBlock === block) return this.cached;
+    // Chrome transforms the latest fftSize samples and recomputes when a new render quantum
+    // (128 frames) has arrived. Reading twice in that quantum answers the same values. Keying
+    // the cache by fftSize held one block's answer for up to fftSize/sampleRate seconds after
+    // new audio had already been written into the ring.
+    const frames = Math.round(this.context.currentTime * this.context.sampleRate);
+    const quantum = Math.floor(frames / 128);
+    if (this.cached !== null && this.cachedQuantum === quantum) return this.cached;
     const time = this.timeData();
     const re = new Float64Array(n);
     const im = new Float64Array(n);
@@ -326,7 +329,7 @@ export class AnalyserNode extends AudioNode {
     }
     this.previous = mag;
     this.cached = mag;
-    this.cachedBlock = block;
+    this.cachedQuantum = quantum;
     return mag;
   }
 
