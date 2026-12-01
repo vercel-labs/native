@@ -314,6 +314,13 @@ const EXAMPLES: { [name: string]: Example } = {
     steps: "frame 0 | frame 16 | print #word-count | click #link-open | frame 16 | click #link-url | type https://example.com | click #link-apply | frame 16 | print #saved",
     want: ["54 words", "Select a word first"],
   },
+  kite: {
+    open: "frame 0 | frame 16",
+    // The sort runs on the frame clock: the first card lands 1860 ms in, and the count and the
+    // progress bar move with it.
+    steps: "frame 0 | frame 16 | print #sorted | frame 1000 | frame 1900 | frame 1920 | print #sorted | print #progress",
+    want: ["29 sorted", "30 sorted", "30 / 38"],
+  },
 };
 
 const APP = "../../examples";
