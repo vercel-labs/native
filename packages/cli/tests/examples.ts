@@ -252,6 +252,16 @@ const EXAMPLES: { [name: string]: Example } = {
     steps: "frame 0 | frame 16 | click #continue | frame 16 | print #error-name | click #name | type Robin Avery | click #email | type robin@example.com | click #password | type password1 | click #confirm | type password1 | key Enter | frame 16 | print #step-indicator | print #summary-total",
     want: ["Enter your full name.", "✓Account2Shipping3Payment", "Total$65.00"],
   },
+  tonal: {
+    open: "frame 0 | frame 16 | wait 800 | frame 32",
+    // The curve's opening runs from the frame clock alone (it doesn't wait for the photograph to
+    // decode), and the check reads only what the frame callback writes: the highlight point's
+    // output and its gain. It starts at 198; twenty seconds on it has been up to 232 and eased
+    // back to 222. R replays the opening, but an r typed into a value field belongs to the
+    // field; pressed outside it, the point goes back to 198.
+    steps: "frame 0 | frame 16 | print #io-out | frame 600 | frame 20000 | frame 20016 | print #io-out | print #io-gain | click #value-0 | type r | frame 20100 | frame 21000 | print #io-out | click #share | key r | frame 21100 | print #io-out",
+    want: ["198", "222", "+0.3", "222", "198"],
+  },
   gallery: {
     open: "frame 0 | frame 16",
     // Four thousand plates in a windowed four-column grid; search narrows to the Coast tag and a
