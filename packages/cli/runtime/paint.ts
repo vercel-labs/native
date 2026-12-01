@@ -40,7 +40,7 @@ import { elementFilter, elementBackdropFilter } from "./filters.ts";
 import type { FilterOp } from "./filters.ts";
 import { paintSelectPopup } from "./select-popup.ts";
 import { willChangeRows } from "../shared/css/willchange.ts";
-import { BAR_DRAWN, BAR_FADED, BAR_NONE, clearPending, clearRecorded, noteOpacity, noteOutsideScrollTransform, noteScroll, noteScrollBar, noteScrollBarState, noteTransform, scrollContentRecorded } from "./compositor.ts";
+import { BAR_DRAWN, BAR_FADED, BAR_NONE, clearPending, clearRecorded, noteOpacity, noteOutsideScrollTransform, noteScroll, noteScrollBar, noteScrollBarState, noteTransform, scrollContentPainted, scrollContentRecorded } from "./compositor.ts";
 import { frameTimes } from "./frame-times.ts";
 
 setPaintBoundsHook(paintBoundsOf);
@@ -3281,8 +3281,12 @@ function pushOutsideScrollTransforms(el: Node): Node[] {
   const pushed: Node[] = [];
   for (let p: Node | null = el.parentElement; p !== null; p = p.parentElement) {
     if (p instanceof Element && wrappedScrollers.indexOf(p) < 0 && scrolledContent.indexOf(p) < 0 &&
-      scrollContentRecorded(p)) {
-      noteOutsideScrollTransform(p, hostTransformPushIndexed(el.serial, P.PK_TRANSFORM, 1, 0, 0, 1, 0, 0));
+      scrollContentPainted(p)) {
+      // A damaged list carries the wrapper too: the host snaps what is inside a transform in device
+      // space, and without it the box's edges under a fractional scroll offset would land half a
+      // pixel from where the full frame drew them. Only a full paint hands it to the compositor.
+      const index = hostTransformPushIndexed(el.serial, P.PK_TRANSFORM, 1, 0, 0, 1, 0, 0);
+      if (scrollContentRecorded(p)) noteOutsideScrollTransform(p, index);
       wrappedScrollers.push(p);
       pushed.push(p);
     }
