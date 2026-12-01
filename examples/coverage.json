@@ -1,6 +1,7 @@
 {
   "tags": {
     "text": "Text shaping, fonts, line breaking and text selection",
+    "streaming-text": "Text appended to laid-out lines every frame, with rows that collapse and shift around it",
     "layout": "Block, flex, grid and lanes layout",
     "paint": "Backgrounds, borders, shadows, images and widget painting",
     "compositing": "Transforms, opacity, layers and compositor work",
@@ -59,6 +60,13 @@
       "paint",
       "layout",
       "events"
+    ],
+    "tessel": [
+      "streaming-text",
+      "components",
+      "framework",
+      "animation",
+      "canvas2d"
     ],
     "halyard": [
       "components",
