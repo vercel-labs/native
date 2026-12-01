@@ -205,7 +205,7 @@ function main() {
     if (ciOnly && wptDirs.length > 0) wptSmoke = "0.2";
     // A four-core hosted runner completes about seven batches (70 pages) in the 30-minute WPT
     // lane, so a pull request runs at most 400 runnable pages, sampled at up to 20%, in up to
-    // four shards of about 70.
+    // six shards of about 70.
     const runnablePages = Math.ceil(wptPages * RESULTS_TO_RUNNABLE);
     if (wptDirs.length > 0 && runnablePages > PR_PAGE_CAP) {
       // Round the fraction down so the sampled pages stay under the cap; 0.2 is the most taken.
@@ -216,7 +216,7 @@ function main() {
     // A selected directory with no rows in the committed results (the accessibility suites are
     // one) still needs a job: the shard count is a budget, not a reason to run nothing.
     if (wptDirs.length > 0) {
-      const count = Math.min(4, Math.max(1, Math.ceil(Math.max(1, budgetPages) / PAGES_PER_SHARD)));
+      const count = Math.min(6, Math.max(1, Math.ceil(Math.max(1, budgetPages) / PAGES_PER_SHARD)));
       wptMatrix = Array.from({ length: count }, (_, at) => ({ shard: at + 1 }));
     }
 
@@ -235,7 +235,7 @@ function main() {
     wpt_dirs: wptDirs.join(" "),
     wpt_matrix: JSON.stringify(wptMatrix),
     wpt_pages: String(wptPages),
-    // A pull request runs at most 400 runnable pages, about four shards of 70 on a four-core
+    // A pull request runs at most 400 runnable pages, up to six shards of about 70 on a four-core
     // runner. Above that the deterministic sample keeps it under the cap; the workflow passes
     // it as --smoke.
     wpt_smoke: wptSmoke,
