@@ -2,11 +2,13 @@
 // built, the error rate must stay small, and no page that passed on the Linux baseline may have
 // regressed. A page Chrome itself fails is not a regression (the runtime does not ship it yet).
 //
-//   node scripts/ci/wpt-gate.mjs --results shard-*.json --native-baseline baseline.json [--chrome-baseline chrome.json] [--out merged.json] [--summary summary.md]
+//   node scripts/ci/wpt-gate.mjs --results shard-*.json --native-baseline baseline.json [--chrome-baseline chrome.json] [--base-ref canary] [--out merged.json] [--summary summary.md]
 //
 // The Chrome baseline is the pinned headless Chrome verdict for every page. Live Chrome runs on
 // deltas are a separate, optional pass; this gate's verdict is the two baselines plus batch
-// validity.
+// validity. Without a native baseline, the pages the base branch's committed results already
+// record as an error or a crash are known, and only new errors count toward the cap.
+import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 
 export const STATUSES = new Set(["pass", "fail", "skip", "error", "crash"]);
@@ -22,6 +24,39 @@ export function readResults(path) {
       throw new Error(`${path}: bad result ${JSON.stringify(result).slice(0, 120)}`);
   }
   return results;
+}
+
+/** Runs git in a checkout and returns its stdout, or null when the command fails. */
+function git(cwd, args) {
+  // The committed results are several megabytes; the default 1 MB buffer truncates `git show`.
+  const run = spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  return run.status === 0 && run.error === undefined ? run.stdout : null;
+}
+
+/**
+ * The pages the base branch's committed results already record as an error or a crash. The gate
+ * reads them from the base commit, never from the pull request's tree, so a pull request that
+ * edits results.json cannot widen its own known list. A missing, empty or unreadable base
+ * answers nothing, and the gate then treats every error as new, as it does without a baseline.
+ */
+export function knownErrorsFromBase(baseRef, cwd = process.cwd()) {
+  if (typeof baseRef !== "string" || baseRef === "" || baseRef.startsWith("-")) return [];
+  if (spawnSync("git", ["check-ref-format", "--branch", baseRef]).status !== 0) return [];
+  let rev = `origin/${baseRef}`;
+  if (git(cwd, ["rev-parse", "--verify", "--quiet", rev]) === null) {
+    if (git(cwd, ["fetch", "--no-tags", "--depth=1", "origin", baseRef]) === null) return [];
+    rev = "FETCH_HEAD";
+  }
+  const out = git(cwd, ["show", `${rev}:packages/cli/wpt/results.json`]);
+  if (out === null || out.trim() === "") return [];
+  try {
+    const data = JSON.parse(out);
+    const results = Array.isArray(data) ? data : data.results;
+    if (!Array.isArray(results)) return [];
+    return results.filter((result) => result?.status === "error" || result?.status === "crash");
+  } catch {
+    return [];
+  }
 }
 
 /** Merges shard results, rejecting two verdicts for the same page. */
@@ -45,7 +80,7 @@ export function mergeResults(files) {
 }
 
 /** The gate's verdict for one run against the committed baselines. */
-export function evaluate(results, nativeBaseline, chromeBaseline, { maxErrorRate = 0.02, allowEmpty = false } = {}) {
+export function evaluate(results, nativeBaseline, chromeBaseline, { maxErrorRate = 0.02, allowEmpty = false, knownErrors = [] } = {}) {
   const now = new Map(results.map((result) => [result.path, result]));
   const native = new Map((nativeBaseline ?? []).map((result) => [result.path, result]));
   const chrome = new Map((chromeBaseline ?? []).map((result) => [result.path, result]));
@@ -53,6 +88,7 @@ export function evaluate(results, nativeBaseline, chromeBaseline, { maxErrorRate
   const errors = runnable.filter((result) => result.status === "error" || result.status === "crash");
   const buildFailures = results.filter((result) => /build failed|no output/i.test(result.reason ?? ""));
   const chromeFails = (path) => chrome.get(path)?.status === "fail";
+  const knownError = new Set((knownErrors ?? []).map((result) => result.path));
   const lost = [];
   const gained = [];
   const newErrors = [];
@@ -60,10 +96,11 @@ export function evaluate(results, nativeBaseline, chromeBaseline, { maxErrorRate
     const before = native.get(result.path);
     if (before?.status === "pass" && result.status !== "pass" && !chromeFails(result.path)) lost.push(result);
     if (before !== undefined && before.status !== "pass" && result.status === "pass" && !chromeFails(result.path)) gained.push(result);
-    if ((result.status === "error" || result.status === "crash") && before?.status !== "error" && before?.status !== "crash")
-      newErrors.push(result);
+    const known =
+      before?.status === "error" || before?.status === "crash" || knownError.has(result.path);
+    if ((result.status === "error" || result.status === "crash") && !known) newErrors.push(result);
   }
-  const errorRate = runnable.length === 0 ? 0 : errors.length / runnable.length;
+  const errorRate = runnable.length === 0 ? 0 : newErrors.length / runnable.length;
   // A run with no runnable page is not green unless the selection was explicitly empty: all-skip
   // results are a fail-closed error, not a pass.
   const hasWork = runnable.length > 0 || allowEmpty;
@@ -77,7 +114,7 @@ export function summary(verdict, { maxErrorRate = 0.02 } = {}) {
     "## WPT gate",
     "",
     `- Runnable pages: ${verdict.runnable}`,
-    `- Error/crash: ${verdict.errors} (${(verdict.errorRate * 100).toFixed(2)}%, cap ${(maxErrorRate * 100).toFixed(0)}%)`,
+    `- Error/crash: ${verdict.errors} total, ${verdict.newErrors.length} new (rate ${(verdict.errorRate * 100).toFixed(2)}%, cap ${(maxErrorRate * 100).toFixed(0)}% on new errors)`,
     `- Build failures: ${verdict.buildFailures.length}`,
     `- Regressions: ${verdict.lost.length}`,
     `- Gains: ${verdict.gained.length}`,
@@ -112,6 +149,7 @@ function main() {
   const chromeFile = value("--chrome-baseline");
   const maxErrorRate = Number(value("--max-error-rate") ?? "0.02");
   const allowEmpty = argv.includes("--allow-empty");
+  const baseRef = value("--base-ref") ?? process.env.GITHUB_BASE_REF ?? "";
   for (const [name, path] of [["--native-baseline", nativeFile], ["--chrome-baseline", chromeFile]]) {
     if (path !== undefined && !existsSync(path)) {
       console.error(`wpt-gate: ${name} names a file that does not exist: ${path}`);
@@ -121,7 +159,8 @@ function main() {
   const merged = mergeResults(files);
   const native = nativeFile === undefined ? null : readResults(nativeFile);
   const chrome = chromeFile === undefined ? null : readResults(chromeFile);
-  const verdict = evaluate(merged.results, native, chrome, { maxErrorRate, allowEmpty });
+  const knownErrors = nativeFile === undefined && baseRef !== "" ? knownErrorsFromBase(baseRef) : [];
+  const verdict = evaluate(merged.results, native, chrome, { maxErrorRate, allowEmpty, knownErrors });
   const out = value("--out");
   if (out !== undefined) writeFileSync(out, `${JSON.stringify(merged, null, 2)}\n`);
   const text = summary(verdict, { maxErrorRate });
