@@ -3,7 +3,7 @@
 
 import { declNames, hoistableDecl, identifiersOf, importPath, inPlaceNames, isJs, scriptStatements, splitVar, topLevelDeclarations, windowAliases, withDomImports, windowVarNames, implicitGlobals } from "./scripts.ts";
 import { withoutSdkWarnings } from "./build-output.ts";
-import { readFileSync, writeFileSync, copyFileSync, mkdirSync, mkdtempSync, existsSync, statSync, readdirSync, rmSync, symlinkSync, readlinkSync, renameSync, linkSync } from "node:fs";
+import { readFileSync, writeFileSync, copyFileSync, mkdirSync, mkdtempSync, existsSync, statSync, readdirSync, rmSync, symlinkSync, readlinkSync, realpathSync, renameSync, linkSync } from "node:fs";
 import { dirname, join, relative, resolve, basename, extname } from "node:path";
 import { spawn, spawnSync, type SpawnOptions } from "node:child_process";
 import { availableParallelism, tmpdir, totalmem } from "node:os";
@@ -12,7 +12,7 @@ import { createHash } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { installedPackage, nodeModulesDirs } from "./installed.ts";
 import { Diagnostics } from "./diagnostics.ts";
-import { domGlobalsModule } from "./dom-globals.ts";
+import { domGlobalsModule, nodeDeclaredGlobals } from "./dom-globals.ts";
 import { applyHostLink, buildTarget, buildingWindows, hostCommonCompileCommand, hostCompileCommand, hostCompositorCompileCommand, hostSources, hostSourceDigest, isCompositorBackend, prepareMetalShaders, windowsSqliteImportLibrary, MACOS } from "./native-host.ts";
 import { windowsIconObject } from "./windows-icon.ts";
 import { compileApp, type CompiledApp, type HandlerAttribute, type ScriptFile } from "./compile.ts";
@@ -404,30 +404,88 @@ function declarationFor(spec: string, jsFile: string, fromFile: string): string 
   // file TypeScript reads before it considers what the package's root entry declares.
   const beside = declarationSibling(jsFile);
   if (beside !== null) return beside;
-  const parts = spec.split("/");
-  const scoped = spec.startsWith("@");
-  const pkg = scoped ? parts.slice(0, 2).join("/") : parts[0];
-  const subpath = scoped ? parts.slice(2).join("/") : parts.slice(1).join("/");
   // The specifier's own package: a package can hold a nested one (preact's jsx-runtime has its
   // own package.json), and the exports map that names the types is the outer package's. An alias
   // installed under another name falls back to the package that holds the file.
+  const pkg = packageNameOf(spec);
   const manifest = packageManifest(pkg, jsFile) ?? packageAt(jsFile);
-  if (manifest !== null) {
-    const { dir, data } = manifest;
+  return packageDeclaration(spec, fromFile, manifest);
+}
+
+/** The package a bare specifier names: `@scope/name` or the first segment. */
+function packageNameOf(spec: string): string {
+  const parts = spec.split("/");
+  return spec.startsWith("@") ? parts.slice(0, 2).join("/") : parts[0];
+}
+
+/**
+ * The package a bare specifier names, found the way Node finds it from `fromFile`: the nearest
+ * `node_modules/<name>/package.json` on the way up. A declaration's import of a sibling package
+ * (`effect/Duration` from inside `@effect/ui`) names a package the importing file is not in, which
+ * walking up to a matching `name` would never reach.
+ */
+function resolvePackageDir(pkg: string, fromFile: string): { dir: string; data: any } | null {
+  for (let dir = dirname(fromFile); ; dir = dirname(dir)) {
+    const pj = join(dir, "node_modules", pkg, "package.json");
+    if (existsSync(pj)) {
+      try {
+        return { dir: dirname(pj), data: JSON.parse(readFileSync(pj, "utf8")) };
+      } catch {
+        return null;
+      }
+    }
+    const up = dirname(dir);
+    if (up === dir) return null;
+  }
+}
+
+/**
+ * The declaration a bare specifier names, resolved in the package that holds it: the exports
+ * map's `types` entry for the subpath, the root `types`/`typings` field, the root
+ * `index.d.ts`, or the `@types` package installed for it. `manifest` overrides where the package
+ * is found, for a caller that already knows (the module a copy was made from).
+ */
+export function packageDeclaration(spec: string, fromFile: string, manifest?: { dir: string; data: any } | null): string | null {
+  // The importing file's module kind picks the condition: a CommonJS declaration reads the
+  // package's require build, an ES module declaration its import build.
+  const conditions = importsWithRequire(fromFile) ? REQUIRE_CONDITIONS : IMPORT_CONDITIONS;
+  const parts = spec.split("/");
+  const scoped = spec.startsWith("@");
+  const pkg = packageNameOf(spec);
+  const subpath = scoped ? parts.slice(2).join("/") : parts.slice(1).join("/");
+  // `null` asks for the named package only (a copy must not fall back to the package that holds
+  // the declaration: that would resolve a Node builtin to the wrong declarations).
+  const found = manifest === undefined ? (packageManifest(pkg, fromFile) ?? packageAt(fromFile)) : manifest;
+  if (found !== null) {
+    const { dir, data } = found;
     const exportsMap = data.exports;
     if (exportsMap !== null && typeof exportsMap === "object" && !Array.isArray(exportsMap)) {
-      const hit = typesIn(exportsMap[subpath === "" ? "." : "./" + subpath], dir);
+      const entry = exportsEntry(exportsMap, subpath === "" ? "." : "./" + subpath);
+      const hit = entry === null ? null : typesIn(entry.value, dir, false, conditions);
       if (hit !== null && existsSync(hit)) return hit;
+      // An entry that names only JavaScript still has its declaration beside that file, which is
+      // the one TypeScript reads for the import (`@effect/ui/View` resolves through `"./*"`).
+      const file = entry === null ? null : exportsFile(entry.value, dir, entry.match, conditions);
+      if (file !== null) {
+        if (/\.d\.[cm]?ts$/.test(file) && existsSync(file)) return file;
+        const sibling = declarationSibling(file);
+        if (sibling !== null) return sibling;
+      }
     }
     // A package's `types` field names its root entry, not a subpath.
     if (subpath === "") {
       for (const field of ["types", "typings"]) {
         if (typeof data[field] === "string" && existsSync(join(dir, data[field]))) return join(dir, data[field]);
       }
-    }
-    if (subpath === "") {
       const index = join(dir, "index.d.ts");
       if (existsSync(index)) return index;
+    }
+  }
+  // A package with no exports map: the declaration beside the subpath, or the one inside it.
+  if (subpath !== "") {
+    const base = join(found?.dir ?? dirname(fromFile), subpath);
+    for (const candidate of [base + ".d.ts", join(base, "index.d.ts")]) {
+      if (existsSync(candidate)) return candidate;
     }
   }
   const typesDir = typesPackageDir(pkg, fromFile);
@@ -479,9 +537,22 @@ function declarationSiblingOfRuntime(js: string): string | null {
 const REFERENCE_PATH = /\/\/\/\s*<reference\s+path\s*=\s*(["'])([^"']+)\1/g;
 
 /** Copies a declaration file to `out`, and through it the declarations it names, so a type the
- *  copy names is the same type through every path that reaches it. A relative import is pointed
- *  at the copy of what it named; a bare one still resolves from the app's node_modules. */
+ *  copy names is the same type through every path that reaches it. Both a relative import and a
+ *  bare one are pointed at the copy of what they named: a bare import left resolving from the
+ *  app's node_modules would give a package's declarations two identities, and a type with a
+ *  private brand (`unique symbol`, Effect's Schema AST) is not assignable across them. */
+/** A file's canonical path: a package linked into node_modules has several spellings, and one
+ *  source must copy once, or its declarations end up with an identity per spelling. */
+function canonicalSource(file: string): string {
+  try {
+    return realpathSync(file);
+  } catch {
+    return file;
+  }
+}
+
 function copyDeclaration(decl: string, out: string, srcOut: string, vendored: Vendored): string | null {
+  decl = canonicalSource(decl);
   if (!/\.d\.[cm]?ts$/.test(decl)) return null;
   vendored.declarations.set(decl, out); // before rewriting, so a cycle of declarations ends
   mkdirSync(dirname(out), { recursive: true });
@@ -489,9 +560,12 @@ function copyDeclaration(decl: string, out: string, srcOut: string, vendored: Ve
   const rewrite = (reference: boolean) => (whole: string, _quote: string, spec: string): string => {
     // A "#" import is the owning package's `imports` map, which a copy outside the package no
     // longer has: resolve it from the file it came from, as the module copy's imports are.
+    const relative = spec.startsWith(".") || spec.startsWith("/");
     const target = !reference && spec.startsWith("#")
       ? importsDeclaration(spec, decl)
-      : resolveDeclaration(reference && !spec.startsWith(".") && !spec.startsWith("/") ? "./" + spec : spec, decl);
+      : relative || reference
+        ? resolveDeclaration(reference && !relative ? "./" + spec : spec, decl)
+        : packageDeclaration(spec, decl, resolvePackageDir(packageNameOf(spec), decl));
     if (target === null) return whole;
     const dest = declarationCopy(target, srcOut, vendored);
     const to = dest === null ? null : reference ? importPath(dirname(out), dest) : declarationSpecifier(out, dest);
@@ -504,6 +578,7 @@ function copyDeclaration(decl: string, out: string, srcOut: string, vendored: Ve
 
 /** The copy of a declaration another declaration names: one more file beside the copies. */
 function declarationCopy(decl: string, srcOut: string, vendored: Vendored): string | null {
+  decl = canonicalSource(decl);
   const hit = vendored.declarations.get(decl);
   if (hit !== undefined) return hit;
   const runtime = runtimeSiblingOfDeclaration(decl);
@@ -535,6 +610,7 @@ function keepDeclarations(source: string, out: string, spec: string | undefined,
  * would read for it.
  */
 function copyDependency(source: string, srcOut: string, vendored: Vendored, spec?: string, fromFile?: string): string {
+  source = canonicalSource(source);
   const hit = vendored.bySource.get(source);
   if (hit !== undefined) return hit;
   // The build dir's package.json makes .js an ES module there; a CommonJS file keeps its kind as .cjs.
@@ -876,7 +952,7 @@ function extendsFile(spec: string, fromDir: string): string | null {
  *  @types/node only for a project with a tsconfig: from a directory with none it type-checks
  *  with its own Node declarations instead. With one, it finds the type directive named `node`
  *  by searching the node_modules directories above the entry file. */
-export function nodeTypesInstalled(buildDir: string): boolean {
+export function nodeTypesDir(buildDir: string): string | null {
   let project = false;
   for (let dir = buildDir; ; ) {
     if (existsSync(join(dir, "tsconfig.json"))) {
@@ -887,13 +963,26 @@ export function nodeTypesInstalled(buildDir: string): boolean {
     if (up === dir) break;
     dir = up;
   }
-  if (!project) return false;
+  if (!project) return null;
   for (let dir = buildDir; ; ) {
-    if (existsSync(join(dir, "node_modules", "@types", "node", "package.json"))) return true;
+    const pkg = join(dir, "node_modules", "@types", "node");
+    if (existsSync(join(pkg, "package.json"))) return pkg;
     const up = dirname(dir);
-    if (up === dir) return false;
+    if (up === dir) return null;
     dir = up;
   }
+}
+
+/** True when the build type-checks with the app's own @types/node. */
+export function nodeTypesInstalled(buildDir: string): boolean {
+  return nodeTypesDir(buildDir) !== null;
+}
+
+/** The generated DOM globals for a build, leaving the names the installed @types/node declares
+ *  to Node. */
+export function domGlobalsFor(buildDir: string): string {
+  const nodeDir = nodeTypesDir(buildDir);
+  return domGlobalsModule(RUNTIME, nodeDir !== null, nodeDir === null ? undefined : nodeDeclaredGlobals(nodeDir));
 }
 
 /** The package.json of the installed package `pkg` that holds `file`, or null. */
@@ -918,18 +1007,89 @@ function packageManifest(pkg: string, file: string): { dir: string; data: any } 
 /** The type declarations an exports-map entry names. Only a `types` condition names one: the
  *  other conditions name the JavaScript that runs, which a copy must not be checked against. The
  *  condition's own value may be an object, as DefinitelyTyped writes it. */
-function typesIn(value: any, dir: string, inTypes = false): string | null {
+/** The conditions a bare import resolves with: a CommonJS declaration takes the package's
+ *  `require` build, an ES module declaration its `import` build. A dual package names different
+ *  types for the two, and picking the wrong one hands the program the other module's types.
+ *  `node` is a condition of the runtime scriptc produces and `default` is the catch-all; the
+ *  map's own key order decides among the conditions the importing declaration accepts, as Node
+ *  and TypeScript resolve an exports object, so these lists name what is accepted, not an order. */
+export const IMPORT_CONDITIONS = ["import", "node", "browser", "default"] as const;
+export const REQUIRE_CONDITIONS = ["require", "node", "browser", "default"] as const;
+
+/** Whether an exports or imports map key is a condition this resolution accepts: `types` names a
+ *  declaration outright, `default` is the fallback, and the rest are the importing module's. */
+function acceptedCondition(key: string, conditions: readonly string[]): boolean {
+  return key === "types" || key === "default" || conditions.includes(key);
+}
+
+export function typesIn(value: any, dir: string, inTypes = false, conditions: readonly string[] = IMPORT_CONDITIONS): string | null {
   if (typeof value === "string") return inTypes ? join(dir, value) : null;
   if (value === null || typeof value !== "object") return null;
-  const hit = typesIn(value.types, dir, true);
-  if (hit !== null) return hit;
-  if (inTypes) {
-    for (const key of ["import", "browser", "default", "require"]) {
-      const nested = typesIn(value[key], dir, true);
-      if (nested !== null) return nested;
-    }
+  // Node and TypeScript read an exports object in its own key order, accepting `types` (a
+  // declaration outright), `default` and the conditions the importing module takes; the first key
+  // that answers wins. A condition that names JavaScript rather than a declaration still answers
+  // nothing where a declaration is wanted, so its string falls through as before.
+  for (const key of Object.keys(value)) {
+    if (!acceptedCondition(key, conditions)) continue;
+    const hit = typesIn(value[key], dir, inTypes || key === "types", conditions);
+    if (hit !== null) return hit;
   }
   return null;
+}
+
+/** The value an exports map holds for a subpath key, with the text its `*` matched. */
+export function exportsEntry(map: any, key: string): { value: any; match: string } | null {
+  if (map === null || typeof map !== "object" || Array.isArray(map)) return null;
+  if (Object.prototype.hasOwnProperty.call(map, key)) return { value: map[key], match: "" };
+  // Node's PATTERN_KEY_COMPARE: the pattern with the longest prefix before `*` wins, then the
+  // longer pattern overall. Ranking by total length alone lets a broad prefix shadow a narrower
+  // one and picks the wrong declaration.
+  let best: { key: string; match: string; baseLength: number } | null = null;
+  for (const pattern of Object.keys(map)) {
+    const star = pattern.indexOf("*");
+    if (star < 0 || pattern.indexOf("*", star + 1) >= 0) continue;
+    const prefix = pattern.slice(0, star), suffix = pattern.slice(star + 1);
+    if (!key.startsWith(prefix) || !key.endsWith(suffix)) continue;
+    if (key.length < prefix.length + suffix.length) continue;
+    const match = key.slice(prefix.length, key.length - suffix.length);
+    const baseLength = star + 1;
+    if (best === null || baseLength > best.baseLength
+      || (baseLength === best.baseLength && pattern.length > best.key.length)) {
+      best = { key: pattern, match, baseLength };
+    }
+  }
+  return best === null ? null : { value: map[best.key], match: best.match };
+}
+
+/** The file an exports-map value names, following its conditions and substituting a `*` match.
+ *  A package may name only the JavaScript it runs (`"./*": "./dist/*.js"`); the declaration
+ *  TypeScript reads for it is the one beside that file. */
+function exportsFile(value: any, dir: string, match: string, conditions: readonly string[] = IMPORT_CONDITIONS): string | null {
+  if (typeof value === "string") return join(dir, value.replace(/\*/g, match));
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const hit = exportsFile(item, dir, match, conditions);
+      if (hit !== null) return hit;
+    }
+    return null;
+  }
+  if (value === null || typeof value !== "object") return null;
+  // The map's own key order decides among the conditions the importing module accepts, as Node
+  // resolves the object; `types` names a declaration outright and `default` is the fallback.
+  for (const key of Object.keys(value)) {
+    if (!acceptedCondition(key, conditions)) continue;
+    const hit = exportsFile(value[key], dir, match, conditions);
+    if (hit !== null) return hit;
+  }
+  return null;
+}
+
+/** True when a file is read as CommonJS, so a bare import in it takes the `require` condition: a
+ *  `.cjs`/`.d.cts` file, or a `.js`/`.ts`/`.d.ts` file whose package doesn't say "type": "module". */
+export function importsWithRequire(file: string): boolean {
+  if (/\.(?:cjs|d\.cts)$/.test(file)) return true;
+  if (/\.(?:mjs|d\.mts)$/.test(file)) return false;
+  return !isModulePackage(dirname(file));
 }
 
 /** The `@types` package directory for `pkg`, searching the node_modules directories above
@@ -1406,8 +1566,11 @@ function writeClassicScripts(srcOut: string, classic: ScriptFile[], handlers: Ha
   const mixed = ts.length > 0 && !allTs;
   const out = join(srcOut, allTs || mixed ? ".scripts.ts" : ".scripts.js");
   const lines: string[] = [];
-  // The pragma has to be the file's first line, which is why the banner follows it.
-  if (mixed) lines.push("// @ts-nocheck");
+  // The pragma has to be the file's first line, which is why the banner follows it. A page of
+  // JavaScript gets it too: its scripts are compiled as JavaScript, not checked as TypeScript,
+  // and a minified bundle's inferred types (a `window.x = x` the page never wrote, a nullable
+  // minified name) are not the page's errors. A TypeScript script in the page keeps its checks.
+  if (!allTs) lines.push("// @ts-nocheck");
   lines.push("// Generated by native: the page's classic scripts, in document order and in one scope.");
   lines.push(`import { reportUncaughtError } from ${JSON.stringify(importPath(dirname(out), join(RUNTIME, "window.ts")))};`);
   if (handlers.length > 0) {
@@ -2076,7 +2239,7 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   // dom-globals.ts would; two declarations can't coexist (see declarationsLoadDomLib).
   const writeDomGlobals = !declarationsLoadDomLib(buildDir) && (copied.jsx || !appNamesDomLib(buildDir));
   if (writeDomGlobals) {
-    writeFileSync(join(buildDir, "dom-globals.ts"), domGlobalsModule(RUNTIME, nodeTypesInstalled(buildDir)));
+    writeFileSync(join(buildDir, "dom-globals.ts"), domGlobalsFor(buildDir));
   } else {
     // A build of this app may have written it before the app named DOM in its tsconfig.
     rmSync(join(buildDir, "dom-globals.ts"), { force: true });
@@ -2209,8 +2372,16 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   // leaves breakpoints in the executable. A release build ships without the symbol and debug
   // tables the linker keeps by default, which no app needs at run time: they are a tenth of a
   // small app's executable, and far more of a large one.
-  if (dev) scArgs.push("--optimization", "dev");
-  else scArgs.push("--strip");
+  // A test job can ask for the faster compile without changing what the build produces: scriptc
+  // compiles at -O0, but the executable is still stripped and every production decision below
+  // (bundling, the production NODE_ENV, the cache keys) stays the release one.
+  const posture = compilePosture(dev);
+  const fastCompile = posture === "fast";
+  if (posture === "dev") scArgs.push("--optimization", "dev");
+  else {
+    if (fastCompile) scArgs.push("--optimization", "dev");
+    scArgs.push("--strip");
+  }
   // A Windows app is a windowed program: without the GUI subsystem Windows opens a console
   // window behind it, which a page has no use for. Its output still goes to whatever handles it
   // was started with, which is how a headless run prints what its steps did.
@@ -2221,7 +2392,7 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   // than one only when SCRIPTC_LANES asks. A dev rebuild is the case that can use every core:
   // the window is waiting on it. An explicit setting from the environment still wins.
   const baseEnv = scriptcEnv();
-  const scEnv = dev && (baseEnv.SCRIPTC_LANES === undefined || baseEnv.SCRIPTC_LANES === "")
+  const scEnv = posture !== "release" && (baseEnv.SCRIPTC_LANES === undefined || baseEnv.SCRIPTC_LANES === "")
     ? { ...baseEnv, SCRIPTC_LANES: String(availableParallelism()) }
     : baseEnv;
   // The progress reader is the only consumer of scriptc's timing lines: without one, the run is
@@ -2335,6 +2506,13 @@ function appInfoFor(htmlPath: string, bundled: boolean): AppInfo | null {
   const info = appInfoOf(htmlPath);
   for (const warning of info.warnings) console.error(`native: ${warning}`);
   return info;
+}
+
+/** How a build compiles. A test job's NATIVE_TEST_DEV asks for the faster optimization only; the
+ *  build's production decisions (bundling, NODE_ENV, cache keys) stay the release ones. */
+export function compilePosture(dev: boolean, env: NodeJS.ProcessEnv = process.env): "dev" | "fast" | "release" {
+  if (dev) return "dev";
+  return env["NATIVE_TEST_DEV"] === "1" ? "fast" : "release";
 }
 
 export async function build(input: string, out: string | null, dev: boolean = false, release: boolean = false): Promise<BuildResult> {

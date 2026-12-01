@@ -1,6 +1,7 @@
 {
   "tags": {
     "text": "Text shaping, fonts, line breaking and text selection",
+    "streaming-text": "Text appended to laid-out lines every frame, with rows that collapse and shift around it",
     "layout": "Block, flex, grid and lanes layout",
     "paint": "Backgrounds, borders, shadows, images and widget painting",
     "compositing": "Transforms, opacity, layers and compositor work",
@@ -23,7 +24,8 @@
     "images": "Image decoding, scaling and painting",
     "networking": "fetch, XHR, WebSocket, EventSource and streams",
     "dialogs": "Dialogs, menus and popovers",
-    "links": "Links and navigation"
+    "links": "Links and navigation",
+    "scroll-linked": "Page scroll driving scene or layout state"
   },
   "examples": {
     "article": [
@@ -58,6 +60,13 @@
       "paint",
       "layout",
       "events"
+    ],
+    "tessel": [
+      "streaming-text",
+      "components",
+      "framework",
+      "animation",
+      "canvas2d"
     ],
     "halyard": [
       "components",
@@ -200,6 +209,13 @@
       "editing",
       "text",
       "storage"
+    ],
+    "orbit": [
+      "scroll-linked",
+      "webgl",
+      "animation",
+      "compositing",
+      "layout"
     ]
   },
   "smoke": [

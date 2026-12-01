@@ -1,6 +1,6 @@
 // Compiled app tables, mounting them as a DOM, and the style/layout/paint frame pipeline.
 
-import { DocumentType, HTMLElement, adoptImageSource, adoptMediaSource, HTMLInputElement, HTMLCanvasElement, HTMLTemplateElement, Node, ProcessingInstruction, Text, adoptDeclarativeIn, document, dirty, elementNamespace, invalidateStyle, newElementFor, setElementNamespace, setFocus, resetInput, dropFocusIfUnrendered, pendingScrollIntoView, deliverResizeObservers, resetSelection, clearTopLayer, type Listener, type Event } from "../dom.ts";
+import { DocumentType, HTMLElement, adoptImageSource, adoptMediaSource, HTMLInputElement, HTMLCanvasElement, HTMLTemplateElement, Node, ProcessingInstruction, Text, adoptDeclarativeIn, document, dirty, elementNamespace, invalidateStyle, newElementFor, setElementNamespace, setFocus, resetInput, dropFocusIfUnrendered, pendingScrollIntoView, deliverResizeObservers, resetSelection, clearTopLayer, flushAutofocus, queueInitialAutofocus, type Listener, type Event } from "../dom.ts";
 import { setDocumentMode } from "../quirk.ts";
 import { setPageCharset } from "../dom.ts";
 import { clearPaintDamage, layoutEpoch, stateUsage, takeStyleRoots, paintMarkTrace } from "../invalidation.ts";
@@ -694,6 +694,9 @@ export function mount(t: AppTables): void {
   invalidateStyle();
   // The fragment the app was opened with names a stretch of text to paint as the target.
   readTargetText();
+  // The autofocus attributes the page begins with are candidates from the start, in tree order:
+  // one a script inserts later joins behind them.
+  queueInitialAutofocus();
 }
 
 // ---------------------------------------------------------------------------
@@ -817,6 +820,11 @@ export function frame(): void {
   // A layout that moves boxes moves the accessibility tree with them.
   const moves = dirty.layout || dirty.style;
   flushStyleAndLayout();
+  // A page's autofocus candidates take focus in this rendering update, once the styles that say
+  // whether each one is drawn are resolved and before observers see the frame, as a browser's do.
+  // A focus changes the styles (:focus rules) and can move boxes from a focus handler, so the
+  // frame is laid out once more before the observers measure it and the paint reads it.
+  if (flushAutofocus()) flushStyleAndLayout();
   // A focused element that the style change hid loses the focus before anything observes it.
   if (dropFocusIfUnrendered()) flushStyleAndLayout();
   // Sizes and positions are final for this frame, so the observers hear about them after the

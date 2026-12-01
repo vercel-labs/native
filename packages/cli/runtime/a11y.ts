@@ -355,7 +355,18 @@ function takesPlaceholderName(el: Element): boolean {
  */
 function embeddedText(el: Element): string {
   const tag = el.localName;
-  if (tag === "input") return el.getAttribute("value") ?? "";
+  if (tag === "input") {
+    // A password field contributes its bullets, as Chrome names with it: the plaintext never
+    // reaches the name around it.
+    if ((el.getAttribute("type") ?? "text").toLowerCase() === "password") {
+      const v = (el as any).value;
+      const text = v === undefined || v === null ? "" : String(v);
+      let masked = "";
+      for (let i = 0; i < text.length; i++) masked += "•";
+      return masked;
+    }
+    return el.getAttribute("value") ?? "";
+  }
   // A field's text may be its own or the #text child a DOM read of it gave it; both are its value.
   if (tag === "textarea") return (el as HTMLTextAreaElement).value;
   if (tag === "select") return selectText(el);

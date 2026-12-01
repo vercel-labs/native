@@ -18,6 +18,7 @@
 import { plainBytes } from "./bytes.ts";
 import { hostFileRead, hostFileSize } from "./host.ts";
 import { Blob, File, FormData, dictBool, dictUnsignedLong, eventInitArg, eventTypeArg } from "./dom.ts";
+import { objectUrlBlob } from "./url.ts";
 
 /** The directory the page was built from: what a page-relative URL resolves against. */
 let appDir = "";
@@ -354,14 +355,15 @@ function quoted(text: string): string {
 function formDataBytes(form: FormData): { bytes: Uint8Array; type: string } {
   const b = boundary();
   const parts: Uint8Array[] = [];
-  const entries = form.entries();
-  for (let i = 0; i < entries.length; i++) {
-    const name = String(entries[i][0]);
-    const value: any = entries[i][1];
+  const pairs: [string, string | File][] = [];
+  form.forEach((value, name) => { pairs.push([name, value]); });
+  for (let i = 0; i < pairs.length; i++) {
+    const name = String(pairs[i][0]);
+    const value: any = pairs[i][1];
     let head = "--" + b + "\r\nContent-Disposition: form-data; name=\"" + quoted(name) + "\"";
     let body: Uint8Array;
-    if (isFileLike(value)) {
-      const file = value as { name: string; type: string };
+    if (isFileLike(value) && typeof value !== "string") {
+      const file: File = value;
       const type = file.type !== "" ? file.type : "application/octet-stream";
       head += "; filename=\"" + quoted(file.name) + "\"\r\nContent-Type: " + type + "\r\n\r\n";
       // A File here holds a name and a size but not its bytes yet, so its part is empty.
@@ -427,7 +429,7 @@ function formDataFromMultipart(bytes: Uint8Array, bound: string): FormData {
       const name = nameM[1];
       if (fileM !== null) {
         const type = typeM === null ? "" : typeM[1].trim();
-        form.append(name, new File(fileM[1], body.length, type));
+        form.append(name, new File([body], fileM[1], { type }));
       } else {
         form.append(name, body);
       }
@@ -537,10 +539,10 @@ export class Response {
     this.source = source;
   }
 
-  /** A response over bytes already read: a file or a data: URL. */
-  static _bytes(bytes: Uint8Array, url: string, headers: Headers): Response {
+  /** A response over bytes already read: a file, a data: URL, or a range of an object URL. */
+  static _bytes(bytes: Uint8Array, url: string, headers: Headers, status: number = 200, statusText: string = "OK"): Response {
     return new Response(undefined, undefined, {
-      status: 200, statusText: "OK", source: bytes, url, headers, type: "basic",
+      status, statusText, source: bytes, url, headers, type: "basic",
     });
   }
 
@@ -1043,7 +1045,7 @@ export function fetch(input: string | Request, init?: RequestInit): Promise<Resp
 }
 
 /** The response for a file: or data: URL, or for a page-relative one. */
-function localFetch(request: Request): Response {
+async function localFetch(request: Request): Promise<Response> {
   const signal = request.signal;
   if (signal !== null && signal.aborted === true) throw abortError();
   const url = request.url;
@@ -1053,6 +1055,27 @@ function localFetch(request: Request): Response {
     const headers = new Headers();
     const type = dataType(url);
     if (!headers.has("content-type")) headers.set("content-type", type === "" ? "text/plain;charset=US-ASCII" : type);
+    headers.set("content-length", String(bytes.length));
+    return Response._bytes(bytes, url, headers);
+  }
+  const objectBlob = objectUrlBlob(url);
+  if (objectBlob !== null) {
+    // A URL createObjectURL made names a blob this page holds: the response is its bytes, with the
+    // blob's type as the content type, as Chrome serves it. A Range header names a byte range of
+    // it: 206 with Content-Range for a satisfiable one; an unsatisfiable, multiple or malformed
+    // range fails the fetch as Chrome's blob loader does.
+    const bytes = new Uint8Array(await objectBlob.arrayBuffer());
+    const headers = new Headers();
+    headers.set("content-type", objectBlob.type);
+    const rangeHeader = request.headers.get("range");
+    if (rangeHeader !== null && rangeHeader.trim() !== "") {
+      const range = parseByteRange(rangeHeader, bytes.length);
+      if (range === null || range === "unsatisfiable") throw networkError();
+      const part = bytes.subarray(range.start, range.end + 1);
+      headers.set("content-range", "bytes " + range.start + "-" + range.end + "/" + bytes.length);
+      headers.set("content-length", String(part.length));
+      return Response._bytes(part, url, headers, 206, "Partial Content");
+    }
     headers.set("content-length", String(bytes.length));
     return Response._bytes(bytes, url, headers);
   }
@@ -1069,6 +1092,28 @@ function localFetch(request: Request): Response {
   headers.set("content-type", contentType(path));
   headers.set("content-length", String(size));
   return Response._bytes(bytes, "file://" + path, headers);
+}
+
+/** The byte range a `Range` header names in a body of `size` bytes: `start-end`, `start-` or
+ *  `-suffix`; "unsatisfiable" for a well-formed range that names no byte; null for a malformed
+ *  one or more than one range. Both of the last two fail the fetch, as Chrome's blob loader does. */
+function parseByteRange(header: string, size: number): { start: number; end: number } | "unsatisfiable" | null {
+  const m = /^\s*bytes\s*=\s*(\d*)\s*-\s*(\d*)\s*$/i.exec(header);
+  if (m === null || (m[1] === "" && m[2] === "")) return null;
+  if (m[1] === "") {
+    // A suffix range: the last N bytes.
+    const suffix = Number(m[2]);
+    if (!Number.isSafeInteger(suffix)) return null;
+    if (suffix === 0 || size === 0) return "unsatisfiable";
+    return { start: Math.max(0, size - suffix), end: size - 1 };
+  }
+  const start = Number(m[1]);
+  if (!Number.isSafeInteger(start)) return null;
+  if (start >= size) return "unsatisfiable";
+  if (m[2] === "") return { start, end: size - 1 };
+  const end = Number(m[2]);
+  if (!Number.isSafeInteger(end) || end < start) return "unsatisfiable";
+  return { start, end: Math.min(end, size - 1) };
 }
 
 /** A request over the network, through the runtime's HTTP client. */

@@ -22,7 +22,7 @@ import { ServiceWorkerContainer } from "./updates.ts";
 import { invalidatePaint, invalidateStyle, layoutEpoch, markFullPaint } from "./invalidation.ts";
 import { viewport } from "./viewport.ts";
 import { hostQuit, hostPostMessage, hostWindowBlur, hostWindowClose, hostWindowFocus, hostWindowFrame, hostWindowId, hostWindowOpen, hostWindowSetFrame } from "./host.ts";
-import { mediaMatches, refreshSystemSettings } from "./media.ts";
+import { mediaMatches, refreshSystemSettings, serializeMediaQueryList } from "./media.ts";
 import { setTargetText } from "./target-text.ts";
 import { Clipboard } from "./clipboard.ts";
 import { setFollowLinkHook } from "./link-hook.ts";
@@ -38,7 +38,8 @@ export class MediaQueryList {
   private listeners: EventListener[] = [];
 
   constructor(media: string) {
-    this.media = media;
+    // The list reads back normalized, as a browser serializes it: an invalid query is "not all".
+    this.media = serializeMediaQueryList(media);
     this.matches = mediaMatches(media);
   }
 
@@ -83,6 +84,11 @@ type FrameCallback = (time: number) => void;
 const frameIds: number[] = [];
 const frameCallbacks: FrameCallback[] = [];
 let nextFrameId = 1;
+/** The ids of the batch running now, and the ones of them cancelled since it began: a callback
+ *  cancelled before its turn in the frame does not run (HTML: "run the animation frame
+ *  callbacks" skips a handle that is no longer in the map). */
+let runningIds: number[] = [];
+const cancelledRunning = new Set<number>();
 
 export function requestAnimationFrame(callback: FrameCallback): number {
   const id = nextFrameId++;
@@ -93,19 +99,37 @@ export function requestAnimationFrame(callback: FrameCallback): number {
 
 export function cancelAnimationFrame(id: number): void {
   const i = frameIds.indexOf(id);
-  if (i < 0) return;
-  frameIds.splice(i, 1);
-  frameCallbacks.splice(i, 1);
+  if (i >= 0) {
+    frameIds.splice(i, 1);
+    frameCallbacks.splice(i, 1);
+    return;
+  }
+  // One of this frame's callbacks that has not run yet: an effect cleanup that runs inside an
+  // earlier callback of the same frame cancels the loop it started, as in a browser.
+  if (runningIds.indexOf(id) >= 0) cancelledRunning.add(id);
 }
 
 /** Runs the callbacks due this frame with the frame's timestamp, in ms. */
 export function runFrameCallbacks(time: number): void {
   if (frameCallbacks.length === 0) return;
+  const ids = frameIds.slice();
   const due = frameCallbacks.slice();
   frameIds.length = 0;
   frameCallbacks.length = 0;
-  // A callback that asks for another frame goes into the next batch, not this one.
-  for (const cb of due) cb(time);
+  runningIds = ids;
+  cancelledRunning.clear();
+  try {
+    // A callback that asks for another frame goes into the next batch, not this one.
+    for (let i = 0; i < due.length; i++) {
+      if (cancelledRunning.has(ids[i])) continue;
+      // Its id is spent once it runs: cancelling it from inside itself, or after, does nothing.
+      cancelledRunning.add(ids[i]);
+      due[i](time);
+    }
+  } finally {
+    runningIds = [];
+    cancelledRunning.clear();
+  }
   // What a callback changed is what invalidated the frame: a DOM write, a canvas draw and a
   // style change of their own ask for the paint they need. A callback that only read the page,
   // or only advanced an animation's state, leaves the frame as it stands.
@@ -1244,6 +1268,8 @@ export function clearAllTimers(): void {
   INTERVALS.clear();
   frameIds.length = 0;
   frameCallbacks.length = 0;
+  runningIds = [];
+  cancelledRunning.clear();
 }
 
 /**

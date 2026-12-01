@@ -2993,6 +2993,9 @@ export class Node extends EventTarget {
     const removed: Node[] = [];
     for (const c of this.kids) {
       if (c.pseudoKind === P.PE_NONE) {
+        // Clearing the element is a removal of each child, and a live iterator sitting in one of
+        // them has to be moved before the child loses its place.
+        if (liveIterators.length > 0) iteratorsSawRemoval(c);
         c.parentNode = null;
         removed.push(c);
       } else {
@@ -3272,6 +3275,9 @@ export class Node extends EventTarget {
     // Asked before the node leaves, since a custom element reports itself disconnected only when
     // it was connected.
     const wasConnected = child.isConnected;
+    // An iterator's pre-remove steps run while the node still has its place: the pointer they
+    // retarget reads the removed node's parent and its siblings.
+    if (liveIterators.length > 0) iteratorsSawRemoval(child);
     this.kids.splice(i, 1);
     child.parentNode = null;
     // Live ranges see the removal as the spec's remove steps say: one whose boundary was inside
@@ -3291,6 +3297,9 @@ export class Node extends EventTarget {
     if (!atomicMove && wasConnected && focusState.el !== null && !focusState.el.isConnected) setFocus(null);
     // A popover that leaves the document closes, going away from the screen it was on.
     if (wasConnected && openPopoverCount > 0) hidePopoversIn(child);
+    // A dialog that leaves it drops off the top layer, its backdrop with it. A move keeps it
+    // there: moveBefore() carries the state of the subtree it moves.
+    if (!atomicMove && wasConnected && topLayer.length > 0) dropTopLayerIn(child);
     if (wasConnected && CUSTOM_DEFS > 0) disconnectedSubtree(child);
     if (wasConnected && svgDetach.fn !== null) svgDetach.fn(child);
     // A transition doesn't survive the element leaving the document: it is canceled there.
@@ -3376,6 +3385,7 @@ export class Node extends EventTarget {
     const wasConnected = this.isConnected;
     for (const c of this.kids) {
       if (c.pseudoKind === P.PE_NONE) {
+        if (liveIterators.length > 0) iteratorsSawRemoval(c);
         c.parentNode = null;
         removed.push(c);
       } else {
@@ -3385,6 +3395,7 @@ export class Node extends EventTarget {
     this.kids = pseudo;
     this.ownText = "";
     if (wasConnected && openPopoverCount > 0) for (const c of removed) hidePopoversIn(c);
+    if (wasConnected && topLayer.length > 0) for (const c of removed) dropTopLayerIn(c);
     if (wasConnected && CUSTOM_DEFS > 0) for (const c of removed) disconnectedSubtree(c);
     if (wasConnected && svgDetach.fn !== null) for (const c of removed) svgDetach.fn(c);
     // One childList record carries both sides: replace all is a single mutation, as a browser
@@ -5347,6 +5358,7 @@ export class Element extends Node {
         noteSheetAttr(this, key, text);
         if (key === "for") refreshAllLabels();
         if (key === "focusgroup") this.syncFocusGroup();
+        if (key === "autofocus" && this.isConnected) queueAutofocus(this);
       }
     }
   }
@@ -6217,6 +6229,9 @@ export class Element extends Node {
     if (tag === "a" || tag === "area") return this.hasAttribute("href") && !this.hasAttribute("disabled");
     if (tag === "input" || tag === "select" || tag === "textarea" || tag === "button" ||
       tag === "iframe" || tag === "summary") return !this.hasAttribute("disabled");
+    // An open dialog takes the focus, which is where its focusing steps put it when nothing
+    // inside can take it.
+    if (tag === "dialog") return this.hasAttribute("open");
     return false;
   }
 
@@ -6957,11 +6972,19 @@ export class ElementInternals {
  * encoded), buffers or other blobs, read when the blob is made, as a browser copies them. Its
  * bytes are read asynchronously, as a browser's are.
  */
+/**
+ * A blob: an immutable run of bytes with a type. The parts it is built from are strings (UTF-8
+ * encoded), buffers or other blobs, read when the blob is made, as a browser copies them. A file
+ * the host found on disk backs its bytes instead, read when they are asked for. Its bytes are
+ * read asynchronously, as a browser's are.
+ */
 export class Blob {
   get [Symbol.toStringTag](): string { return "Blob"; }
-  readonly size: number;
-  readonly type: string;
-  private data: Uint8Array;
+  /** The path a file on disk backs these bytes with, or "" when the blob holds them itself. */
+  protected source = "";
+  protected data: Uint8Array = new Uint8Array(0);
+  protected sizeValue = 0;
+  protected typeValue = "";
 
   constructor(parts: any[] = [], options?: { type?: string }) {
     const chunks: Uint8Array[] = [];
@@ -6993,7 +7016,7 @@ export class Blob {
       for (let i = 0; i < chunk.length; i++) all[at++] = chunk[i];
     }
     this.data = all;
-    this.size = total;
+    this.sizeValue = total;
     const wanted = options === undefined || options.type === undefined ? "" : String(options.type);
     // The type is lowercased, and any code point above U+007F makes the whole type empty, as
     // the standard says.
@@ -7004,17 +7027,30 @@ export class Blob {
       if (code > 0x7f) { valid = false; break; }
       clean += wanted[i];
     }
-    this.type = valid ? clean.toLowerCase() : "";
+    this.typeValue = valid ? clean.toLowerCase() : "";
   }
 
+  get size(): number { return this.sizeValue; }
+  get type(): string { return this.typeValue; }
+
   private copyBytes(): Uint8Array {
+    if (this.source !== "") return this.readSource();
     const out = new Uint8Array(this.data.length);
     for (let i = 0; i < this.data.length; i++) out[i] = this.data[i];
     return out;
   }
 
+  /** The bytes of the file a path backs this blob with, read through the host in one call. */
+  private readSource(): Uint8Array {
+    const out = new Uint8Array(Math.max(0, this.sizeValue));
+    if (this.source !== "") hostFileRead(this.source, (chunk) => {
+      for (let i = 0; i < chunk.length && i < out.length; i++) out[i] = chunk[i];
+    });
+    return out;
+  }
+
   async arrayBuffer(): Promise<ArrayBuffer> {
-    const bytes = this.data;
+    const bytes = this.copyBytes();
     const buffer = new ArrayBuffer(bytes.length);
     const view = new Uint8Array(buffer);
     for (let i = 0; i < bytes.length; i++) view[i] = bytes[i];
@@ -7026,15 +7062,16 @@ export class Blob {
   }
 
   async text(): Promise<string> {
-    return new TextDecoder().decode(this.data);
+    return new TextDecoder().decode(this.copyBytes());
   }
 
   /** A blob over a range of this one's bytes, with the type asked for. */
   slice(start: number = 0, end: number = this.size, contentType: string = ""): Blob {
+    const bytes = this.copyBytes();
     const from = blobIndex(start, this.size);
     const to = blobIndex(end, this.size);
     const part = new Uint8Array(to > from ? to - from : 0);
-    for (let i = 0; i < part.length; i++) part[i] = this.data[from + i];
+    for (let i = 0; i < part.length; i++) part[i] = bytes[from + i];
     return new Blob([part], { type: contentType });
   }
 
@@ -7062,46 +7099,30 @@ function blobIndex(value: number, size: number): number {
 }
 
 /**
- * One file of a file input, or one a drag from outside the app dropped on it. There is no file
- * picker here, so a script makes its own or a drop hands it one; a dropped file is backed by the
- * file on disk, which `text()` and `arrayBuffer()` read.
+ * One file of a file input, or one a drag from outside the app dropped on it. A script makes one
+ * with its parts and name, as on the web; a dropped or picked file is backed by the file on disk,
+ * whose bytes `text()`, `arrayBuffer()`, `bytes()`, `slice()` and `stream()` read. As a Blob, a
+ * File is everything a Blob is.
  */
-export class File {
+export class File extends Blob {
   get [Symbol.toStringTag](): string { return "File"; }
   readonly name: string;
-  readonly size: number;
-  readonly type: string;
   readonly lastModified: number;
-  /** The path the file's bytes come from, when it came off the disk; "" for a script's own. */
-  private readonly source: string;
-  constructor(name: string, size: number = 0, type: string = "", lastModified: number = 0, source: string = "") {
-    this.name = name;
-    this.size = size;
-    this.type = type;
-    this.lastModified = lastModified;
-    this.source = source;
+
+  constructor(parts: any[], name: string, options?: { type?: string; lastModified?: number }) {
+    super(parts, { type: options === undefined ? undefined : options.type });
+    this.name = String(name);
+    this.lastModified = options === undefined || options.lastModified === undefined
+      ? Date.now() : Number(options.lastModified);
   }
 
-  private bytes(): Uint8Array {
-    const out = new Uint8Array(this.source === "" ? 0 : Math.max(0, this.size));
-    if (this.source !== "") hostFileRead(this.source, (chunk) => {
-      // The host hands the whole file over in one call, inside the call.
-      for (let i = 0; i < chunk.length && i < out.length; i++) out[i] = chunk[i];
-    });
-    return out;
-  }
-
-  /** The file's bytes as text, UTF-8 decoded, as a browser's File reads itself. */
-  async text(): Promise<string> {
-    return new TextDecoder().decode(this.bytes());
-  }
-
-  async arrayBuffer(): Promise<ArrayBuffer> {
-    const bytes = this.bytes();
-    const buffer = new ArrayBuffer(bytes.length);
-    const view = new Uint8Array(buffer);
-    for (let i = 0; i < bytes.length; i++) view[i] = bytes[i];
-    return buffer;
+  /** A file the host found on disk, from a drop or a picker: its bytes are read when asked.
+   *  The runtime builds these; page code builds a file from its parts, as on the web. */
+  static fromPath(name: string, size: number, type: string, lastModified: number, source: string): File {
+    const file = new File([], name, { type, lastModified });
+    file.source = source;
+    file.sizeValue = size < 0 ? 0 : size;
+    return file;
   }
 }
 
@@ -7128,9 +7149,17 @@ export class FormData {
     if (form !== undefined && form !== null) collectFormEntries(form, this);
   }
 
-  append(name: string, value: FormDataEntryValue): void {
+  append(name: string, value: string | Blob, filename?: string): void {
     this.entryNames.push(String(name));
-    this.entryValues.push(value);
+    // A Blob is a file in the entry, named by the filename the call gives it or "blob", and a File
+    // given a filename is a new File with that name, as Chrome makes one.
+    if (typeof value === "string") this.entryValues.push(value);
+    else if (filename !== undefined) {
+      // A File keeps its last-modified time when the entry renames it; a Blob is stamped now.
+      const lastModified = value instanceof File ? value.lastModified : Date.now();
+      this.entryValues.push(new File([value], filename, { type: value.type, lastModified }));
+    } else if (value instanceof File) this.entryValues.push(value);
+    else this.entryValues.push(new File([value], "blob", { type: value.type }));
   }
 
   /** Puts `value` where the first entry under `name` is, and drops any others under it. */
@@ -7180,19 +7209,24 @@ export class FormData {
     }
   }
 
-  /** The entries in order, each a [name, value] pair: a browser gives an iterator here. */
-  entries(): [string, FormDataEntryValue][] {
-    const out: [string, FormDataEntryValue][] = [];
-    for (let i = 0; i < this.entryNames.length; i++) out.push([this.entryNames[i], this.entryValues[i]]);
-    return out;
+  /** The entries in order, each a [name, value] pair, as a browser's entries() iterator. */
+  entries(): IterableIterator<[string, FormDataEntryValue]> {
+    const pairs: [string, FormDataEntryValue][] = [];
+    for (let i = 0; i < this.entryNames.length; i++) pairs.push([this.entryNames[i], this.entryValues[i]]);
+    return pairs[Symbol.iterator]();
   }
 
-  keys(): string[] {
-    return this.entryNames.slice();
+  keys(): IterableIterator<string> {
+    return this.entryNames.slice()[Symbol.iterator]();
   }
 
-  values(): FormDataEntryValue[] {
-    return this.entryValues.slice();
+  values(): IterableIterator<FormDataEntryValue> {
+    return this.entryValues.slice()[Symbol.iterator]();
+  }
+
+  /** The entries are what a `for…of` over a FormData walks, as a browser's are. */
+  [Symbol.iterator](): IterableIterator<[string, FormDataEntryValue]> {
+    return this.entries();
   }
 
   forEach(callback: (value: FormDataEntryValue, name: string, form: FormData) => void): void {
@@ -7563,11 +7597,66 @@ export class HTMLDetailsElement extends HTMLElement {
   }
 }
 
+/** The element a dialog took the focus from, for close() to give it back. */
+const DIALOG_PREVIOUS = new WeakMap<HTMLDialogElement, Element | null>();
+
+/**
+ * The focusing steps a dialog runs when show() or showModal() opens it: the dialog itself when
+ * it carries an autofocus attribute, else the first descendant with one that can take the focus,
+ * else the first descendant Tab reaches, else the first that can take the focus at all, else the
+ * dialog itself. A dialog that is inert, hidden or without a box runs none and changes nothing,
+ * and the focus keeps where it had been.
+ */
+function dialogFocusingSteps(d: HTMLDialogElement): void {
+  // The box decides whether the dialog and its children can take the focus at all, and the style
+  // of the newly open dialog is not worked out yet.
+  flushLayoutHook();
+  if (d.inertRoot() !== null || hiddenByStyle(d) || !isRenderedForFocus(d)) return;
+  const focusable: Element[] = [];
+  const keyboardFocusable: Element[] = [];
+  let autofocus: Element | null = null;
+  const walk = (n: Node): void => {
+    for (const k of n.kids) {
+      if (!k.isElementNode || k.pseudoKind !== P.PE_NONE) continue;
+      const el = k as Element;
+      if (el.sv[P.P_DISPLAY] === P.D_NONE) continue;
+      if (el.isFocusable && isRenderedForFocus(el)) {
+        focusable.push(el);
+        if (el.isTabbable) keyboardFocusable.push(el);
+        if (autofocus === null && el.hasAttribute("autofocus")) autofocus = el;
+      }
+      walk(el);
+    }
+  };
+  walk(d);
+  const from = focusState.el;
+  if (from === null || (from !== d && !shadowIncludingContains(d, from))) DIALOG_PREVIOUS.set(d, from);
+  // The dialog's own autofocus attribute names it, ahead of anything inside. Otherwise the focus
+  // goes to the autofocus element, else the first element Tab reaches, else the first element
+  // that can take the focus at all, else the dialog itself.
+  if (d.hasAttribute("autofocus")) setFocus(d);
+  else if (autofocus !== null) setFocus(autofocus);
+  else if (keyboardFocusable.length > 0) setFocus(keyboardFocusable[0]);
+  else if (focusable.length > 0) setFocus(focusable[0]);
+  else setFocus(d);
+}
+
+/** The dialogs showing modally: a dialog that leaves its document stops being one. */
+const MODAL_DIALOGS = new WeakMap<HTMLDialogElement, boolean>();
+
 export class HTMLDialogElement extends HTMLElement {
   get [Symbol.toStringTag](): string { return "HTMLDialogElement"; }
+  /** What close() was given, kept off the IDL attribute so close() never runs a script's setter. */
+  private returnVal = "";
   /** What close() was given, which a script reads after the dialog closes. */
-  returnValue = "";
-  private modal = false;
+  get returnValue(): string {
+    return this.returnVal;
+  }
+  set returnValue(value: any) {
+    // The attribute is a DOMString: null spells "null", and a number its digits.
+    this.returnVal = value === null ? "null" : String(value);
+  }
+
 
   constructor(id: string = "", text: string = "", rules: readonly number[] = [], states: number = 0, inline: boolean = false) {
     super();
@@ -7578,50 +7667,63 @@ export class HTMLDialogElement extends HTMLElement {
   }
   set open(value: boolean) {
     setAttributeFlag(this, "open", value);
-    if (!value && this.modal) {
-      this.modal = false;
+    if (!value && this.isModal) {
+      MODAL_DIALOGS.set(this, false);
       removeFromTopLayer(this);
     }
   }
   /** Whether showModal() opened it, which puts it on top with a ::backdrop under it. */
   get isModal(): boolean {
-    return this.modal;
+    return MODAL_DIALOGS.get(this) === true;
   }
   /**
    * Shows the dialog non-modally. An already-open non-modal dialog stays as it is; a modal one
    * can't become non-modal without closing first.
    */
   show(): void {
-    if (this.modal) {
+    if (this.isModal) {
       throw new Error("InvalidStateError: Failed to execute 'show' on 'HTMLDialogElement': The dialog is already open as a modal dialog.");
     }
     if (this.open) return;
     this.open = true;
+    dialogFocusingSteps(this);
   }
   /** Shows the dialog as a modal dialog, on top of the page with a ::backdrop under it. */
   showModal(): void {
     if (this.open) {
       // A dialog already showing modally stays as it is; one showing non-modally can't become modal.
-      if (this.modal) return;
+      if (this.isModal) return;
       throw new Error("InvalidStateError: Failed to execute 'showModal' on 'HTMLDialogElement': The dialog is already open.");
     }
     if (!this.isConnected) {
       throw new Error("InvalidStateError: Failed to execute 'showModal' on 'HTMLDialogElement': The dialog is not in a document.");
     }
     this.open = true;
-    this.modal = true;
+    MODAL_DIALOGS.set(this, true);
     addToTopLayer(this);
+    dialogFocusingSteps(this);
   }
   /**
    * Closes the dialog. A close event is queued as a task, so a handler never runs inside the call
    * that closed the dialog.
    */
   close(returnValue?: string): void {
-    if (returnValue !== undefined) this.returnValue = returnValue;
+    // A dialog that is not open has nothing to shut: the steps stop before the return value moves.
     if (!this.open) return;
+    if (returnValue !== undefined) this.returnVal = returnValue === null ? "null" : String(returnValue);
+    const focused = focusState.el;
+    // The focus the dialog still holds goes back where the dialog took it from; a focus the page
+    // moved out of the dialog stays where it is.
+    const held = focused !== null && shadowIncludingContains(this, focused);
+    const back = DIALOG_PREVIOUS.get(this) ?? null;
+    DIALOG_PREVIOUS.set(this, null);
     this.open = false;
-    this.modal = false;
+    MODAL_DIALOGS.set(this, false);
     removeFromTopLayer(this);
+    if (held) {
+      if (back !== null && back.isConnected && back.isFocusable && !hiddenByStyle(back) && isRenderedForFocus(back)) setFocus(back);
+      else setFocus(null);
+    }
     Promise.resolve().then(() => dispatch(trusted(new Event("close")), this));
   }
 }
@@ -10918,7 +11020,69 @@ function disconnectedSubtree(node: Node): void {
 }
 
 /** Calls an element's connectedCallback if it has one. */
+/** Adds an element to the document's autofocus candidates: the next frame focuses the first one
+ *  that can take focus. A reinserted element joins at the end again, as a browser's does. */
+function queueAutofocus(el: Element): void {
+  const doc = document;
+  const list = doc.autofocusCandidates;
+  const at = list.indexOf(el);
+  if (at >= 0) list.splice(at, 1);
+  list.push(el);
+  autofocusDirty = true;
+}
+
+/** Queues every autofocus attribute in a subtree that has just joined the document. */
+function queueAutofocusSubtree(el: Element): void {
+  if (el.isConnected && el.hasAttribute("autofocus")) queueAutofocus(el);
+  for (const kid of el.kids) if (kid instanceof Element) queueAutofocusSubtree(kid);
+}
+
+/** Whether a candidate is waiting; the frame loop asks before running the flush. */
+let autofocusDirty = false;
+
+export function hasAutofocusCandidates(): boolean {
+  return autofocusDirty;
+}
+
+/**
+ * Flushes the document's autofocus candidates, as a browser does once per rendering update: the
+ * first candidate that is in the document and can take focus takes it, and the rest are dropped.
+ * A candidate that cannot take focus yet stays queued, so one that becomes focusable before the
+ * next frame still gets its turn.
+ */
+export function flushAutofocus(): boolean {
+  if (!autofocusDirty) return false;
+  autofocusDirty = false;
+  const doc = document;
+  const list = doc.autofocusCandidates;
+  if (list.length === 0) return false;
+  doc.autofocusCandidates = [];
+  for (const el of list) {
+    if (!el.isConnected) continue;
+    // A candidate that is hidden or cannot take focus at this flush is dropped with the rest: it
+    // does not wait for a later frame, though it still counts if it can take focus before the
+    // first flush, as a script that makes it focusable while the page parses does.
+    if (!el.isFocusable || !isRenderedForFocus(el)) continue;
+    setFocus(el, false);
+    return true;
+  }
+  return false;
+}
+
+/** Queues the autofocus attributes a mounted page begins with, in tree order: the order a browser's
+ *  parse sees them, before the page's scripts run. */
+export function queueInitialAutofocus(): void {
+  const root = document.documentElement;
+  if (root === null) return;
+  const walk = (el: Element): void => {
+    if (el.hasAttribute("autofocus")) queueAutofocus(el);
+    for (const kid of el.kids) if (kid instanceof Element) walk(kid);
+  };
+  walk(root);
+}
+
 function fireConnected(el: Element): void {
+  if (el.hasAttribute("autofocus")) queueAutofocus(el);
   if (el.hooks === null || !el.hooks.connected) return;
   const callbacks = el as unknown as CustomElementCallbacks;
   if (typeof callbacks.connectedCallback === "function") callbacks.connectedCallback();
@@ -11885,10 +12049,11 @@ export class TreeWalker {
 
   constructor(root: Node, whatToShow: number = NodeFilter.SHOW_ALL,
     filter: NodeFilterLike | NodeFilterObject | null = null) {
-    this.root = root;
-    this.whatToShow = whatToShow;
-    this.filter = filter;
-    this.current = requireNode(root, "TreeWalker");
+    this.root = requireNode(root, "TreeWalker");
+    // A null whatToShow is WebIDL's 0, not the default: it asks for no node type at all.
+    this.whatToShow = whatToShow === null ? 0 : whatToShow;
+    this.filter = filter === undefined ? null : filter;
+    this.current = this.root;
   }
 
   /** FILTER_ACCEPT, FILTER_SKIP or FILTER_REJECT for a node: its type, then the filter. */
@@ -11913,158 +12078,151 @@ export class TreeWalker {
     }
   }
 
-  /** The next node in document order after `currentNode`, skipping what the walker leaves out. */
-  nextNode(): Node | null {
-    let node: Node | null = this.currentNode;
-    this.settle(node);
-    let descend = true;
+  /** To traverse children: the walk the DOM gives firstChild() and lastChild(). */
+  private traverseChildren(first: boolean): Node | null {
+    let node: Node | null = first ? this.current.firstChild : this.current.lastChild;
     while (node !== null) {
-      if (descend && node.firstChild !== null) {
-        node = node.firstChild;
-      } else {
-        // Up to the nearest ancestor with a following sibling inside the root.
-        let up: Node | null = node;
-        while (up !== null && up !== this.root && up.nextSibling === null) up = up.parentNode;
-        if (up === null || up === this.root) return null;
-        node = up.nextSibling;
-      }
-      if (node === null) return null;
       const result = this.accept(node);
       if (result === NodeFilter.FILTER_ACCEPT) {
-        this.currentNode = node;
+        this.current = node;
         return node;
       }
-      // A rejected node's children are left out too; a skipped one's are visited.
-      descend = result !== NodeFilter.FILTER_REJECT;
+      if (result === NodeFilter.FILTER_SKIP) {
+        const child = first ? node.firstChild : node.lastChild;
+        if (child !== null) {
+          node = child;
+          continue;
+        }
+      }
+      // Climb until a sibling within the root turns up; the root itself ends the walk.
+      while (node !== null) {
+        const sibling = first ? node.nextSibling : node.previousSibling;
+        if (sibling !== null) {
+          node = sibling;
+          break;
+        }
+        const parent: Node | null = node.parentNode;
+        if (parent === null || parent === this.root || parent === this.current) return null;
+        node = parent;
+      }
     }
     return null;
   }
 
+  /** To traverse siblings: the walk the DOM gives nextSibling() and previousSibling(). */
+  private traverseSiblings(next: boolean): Node | null {
+    let node: Node = this.current;
+    if (node === this.root) return null;
+    while (true) {
+      let sibling: Node | null = next ? node.nextSibling : node.previousSibling;
+      while (sibling !== null) {
+        node = sibling;
+        const result = this.accept(node);
+        if (result === NodeFilter.FILTER_ACCEPT) {
+          this.current = node;
+          return node;
+        }
+        const child = next ? node.firstChild : node.lastChild;
+        sibling = result === NodeFilter.FILTER_SKIP && child !== null ? child : next ? node.nextSibling : node.previousSibling;
+      }
+      const parent = node.parentNode;
+      if (parent === null || parent === this.root) return null;
+      node = parent;
+      if (this.accept(node) === NodeFilter.FILTER_ACCEPT) return null;
+    }
+  }
+
+  /** The next node in document order after `currentNode`, skipping what the walker leaves out. */
+  nextNode(): Node | null {
+    let node: Node | null = this.current;
+    let result = NodeFilter.FILTER_ACCEPT;
+    while (true) {
+      while (result !== NodeFilter.FILTER_REJECT && node !== null && node.firstChild !== null) {
+        node = node.firstChild;
+        result = this.accept(node);
+        if (result === NodeFilter.FILTER_ACCEPT) {
+          this.current = node;
+          return node;
+        }
+      }
+      let sibling: Node | null = null;
+      let temporary: Node | null = node;
+      while (temporary !== null) {
+        if (temporary === this.root) return null;
+        sibling = temporary.nextSibling;
+        if (sibling !== null) break;
+        temporary = temporary.parentNode;
+      }
+      if (sibling === null) return null;
+      node = sibling;
+      result = this.accept(node);
+      if (result === NodeFilter.FILTER_ACCEPT) {
+        this.current = node;
+        return node;
+      }
+    }
+  }
+
   /** The previous node in document order before `currentNode`, as nextNode() walks backwards. */
   previousNode(): Node | null {
-    let node: Node | null = this.currentNode;
+    let node: Node | null = this.current;
     while (node !== null && node !== this.root) {
       let sibling: Node | null = node.previousSibling;
       while (sibling !== null) {
         node = sibling;
         let result = this.accept(node);
-        // Descend to the deepest descendant the filter is willing to look at.
         while (result !== NodeFilter.FILTER_REJECT && node.lastChild !== null) {
           node = node.lastChild;
           result = this.accept(node);
         }
         if (result === NodeFilter.FILTER_ACCEPT) {
-          this.currentNode = node;
+          this.current = node;
           return node;
         }
         sibling = node.previousSibling;
       }
-      node = node.parentNode;
-      if (node === null) return null;
-      // The root is the last node a walk backwards reaches, when the walker takes it.
+      const parent: Node | null = node.parentNode;
+      if (parent === null || node === this.root) return null;
+      node = parent;
       if (this.accept(node) === NodeFilter.FILTER_ACCEPT) {
-        this.currentNode = node;
+        this.current = node;
         return node;
       }
-      if (node === this.root) return null;
     }
     return null;
   }
 
   /** The parent of `currentNode`, when it is inside the root and the walker accepts it. */
   parentNode(): Node | null {
-    if (this.currentNode === this.root) return null;
-    let node: Node | null = this.currentNode.parentNode;
-    while (node !== null) {
-      if (this.accept(node) === NodeFilter.FILTER_ACCEPT) {
-        this.currentNode = node;
+    let node: Node | null = this.current;
+    while (node !== null && node !== this.root) {
+      node = node.parentNode;
+      if (node !== null && this.accept(node) === NodeFilter.FILTER_ACCEPT) {
+        this.current = node;
         return node;
       }
-      if (node === this.root) return null;
-      node = node.parentNode;
     }
     return null;
   }
 
   /** The first accepted node in `currentNode`'s subtree, walking through skipped nodes' children. */
   firstChild(): Node | null {
-    return this.stepChild(true);
+    return this.traverseChildren(true);
   }
 
   /** The last accepted node in `currentNode`'s subtree. */
   lastChild(): Node | null {
-    return this.stepChild(false);
+    return this.traverseChildren(false);
   }
 
   /** The next sibling of `currentNode`, the next node after it at the same level. */
   nextSibling(): Node | null {
-    const current = this.currentNode;
-    if (current === this.root) return null;
-    const parent = current.parentNode;
-    if (parent === null) return null;
-    while (true) {
-      const next = this.nextNode();
-      if (next === null) {
-        this.currentNode = current;
-        return null;
-      }
-      if (next.parentNode === parent) return next;
-      if (!parent.contains(next)) {
-        this.currentNode = current;
-        return null;
-      }
-    }
+    return this.traverseSiblings(true);
   }
 
   /** The previous sibling of `currentNode`, the last node before it at the same level. */
   previousSibling(): Node | null {
-    const current = this.currentNode;
-    if (current === this.root) return null;
-    const parent = current.parentNode;
-    if (parent === null) return null;
-    while (true) {
-      const prev = this.previousNode();
-      if (prev === null) {
-        this.currentNode = current;
-        return null;
-      }
-      if (prev === parent) {
-        this.currentNode = current;
-        return null;
-      }
-      if (prev.parentNode === parent) return prev;
-      if (!parent.contains(prev)) {
-        this.currentNode = current;
-        return null;
-      }
-    }
-  }
-
-  /** The first or last accepted node in the current node's subtree, through skipped children. */
-  private stepChild(first: boolean): Node | null {
-    const parent = this.currentNode;
-    this.settle(parent);
-    let node: Node | null = first ? parent.firstChild : parent.lastChild;
-    while (node !== null) {
-      const result = this.accept(node);
-      if (result === NodeFilter.FILTER_ACCEPT) {
-        this.currentNode = node;
-        return node;
-      }
-      const child: Node | null = first ? node.firstChild : node.lastChild;
-      if (result === NodeFilter.FILTER_SKIP && child !== null) {
-        node = child;
-        continue;
-      }
-      // This node is done; take the next one at this level, backing out of skipped parents.
-      let next: Node | null = first ? node.nextSibling : node.previousSibling;
-      while (next === null && node !== null && node !== parent) {
-        node = node.parentNode;
-        next = node === null || node === parent ? null : first ? node.nextSibling : node.previousSibling;
-      }
-      node = next;
-    }
-    return null;
+    return this.traverseSiblings(false);
   }
 }
 
@@ -12073,33 +12231,58 @@ export class TreeWalker {
  * cursor sits before or after a reference node, so nextNode() and previousNode() walk the same
  * tree a walker does, one node at a time.
  */
+/** A place in an iterator's walk: a node and whether the cursor sits before it. */
+interface IteratorPoint {
+  node: Node;
+  before: boolean;
+}
+
+/** The NodeIterators made in this page, so the pre-remove steps can adjust them. */
+let liveIterators: NodeIterator[] = [];
+
+/** Whether `a` is `b` or one of its ancestors. */
+function isInclusiveAncestor(a: Node, b: Node): boolean {
+  let n: Node | null = b;
+  while (n !== null) {
+    if (n === a) return true;
+    n = n.parentNode;
+  }
+  return false;
+}
+
+/** The pre-remove steps for every live iterator: a node about to leave the tree adjusts a
+ *  reference that sits at it or inside it, before the node loses its place. */
+export function iteratorsSawRemoval(removed: Node): void {
+  for (const it of liveIterators) it.adjustForRemoval(removed);
+}
+
 export class NodeIterator {
   get [Symbol.toStringTag](): string { return "NodeIterator"; }
   readonly root: Node;
   readonly whatToShow: number;
   readonly filter: NodeFilterLike | NodeFilterObject | null;
-  private ref: Node;
-  private before: boolean;
+  private refNode: Node;
+  private refBefore: boolean;
+  /** The candidate reference while a traversal runs; a filter that removes nodes adjusts it. */
+  private cand: IteratorPoint | null = null;
   /** The node the cursor sits at; read-only, as the DOM's interface has it. */
   get referenceNode(): Node {
-    return this.ref;
+    return this.refNode;
   }
   /** Whether the cursor sits before its reference node; read-only. */
   get pointerBeforeReferenceNode(): boolean {
-    return this.before;
+    return this.refBefore;
   }
-  /** The node following the reference as it was last seen. A caller that removes the node it was
-   *  given leaves that node without a parent, so the cursor needs to remember where it went. */
-  private after: Node | null;
 
   constructor(root: Node, whatToShow: number = NodeFilter.SHOW_ALL,
     filter: NodeFilterLike | NodeFilterObject | null = null) {
-    this.root = root;
-    this.whatToShow = whatToShow;
-    this.filter = filter;
-    this.ref = requireNode(root, "NodeIterator");
-    this.before = true;
-    this.after = null;
+    this.root = requireNode(root, "NodeIterator");
+    // A null whatToShow is WebIDL's 0: it asks for no node type at all.
+    this.whatToShow = whatToShow === null ? 0 : whatToShow;
+    this.filter = filter === undefined ? null : filter;
+    this.refNode = this.root;
+    this.refBefore = true;
+    liveIterators.push(this);
   }
 
   /** FILTER_ACCEPT, FILTER_SKIP or FILTER_REJECT for a node: its type, then the filter. */
@@ -12138,53 +12321,88 @@ export class NodeIterator {
     return up === null || up === this.root ? null : up;
   }
 
-  /** Whether `node` is still inside the root's subtree; a node the caller removed is not. */
-  private withinRoot(node: Node): boolean {
-    let n: Node | null = node;
-    while (n !== null) {
-      if (n === this.root) return true;
-      n = n.parentNode;
+  /** To traverse: the walk the DOM gives nextNode() and previousNode(). */
+  private traverse(next: boolean): Node | null {
+    this.cand = { node: this.refNode, before: this.refBefore };
+    try {
+      while (true) {
+        const cand: IteratorPoint | null = this.cand;
+        if (cand === null) break;
+        if (next) {
+          if (!cand.before) {
+            const following = this.following(cand.node);
+            if (following === null) break;
+            this.cand = { node: following, before: false };
+          } else {
+            this.cand = { node: cand.node, before: false };
+          }
+        } else {
+          if (cand.before) {
+            const preceding = this.preceding(cand.node);
+            if (preceding === null) break;
+            this.cand = { node: preceding, before: true };
+          } else {
+            this.cand = { node: cand.node, before: true };
+          }
+        }
+        const now = this.cand;
+        if (now === null) break;
+        const result = this.accept(now.node);
+        if (result === NodeFilter.FILTER_ACCEPT) {
+          // The filter may have removed the node it was given: the walk goes on from the candidate
+          // the pre-remove steps retargeted it to, while nextNode() answers with the node the
+          // filter accepted, as the standard's traverse steps say.
+          const next = this.cand;
+          if (next === null) break;
+          this.refNode = next.node;
+          this.refBefore = next.before;
+          return now.node;
+        }
+      }
+      return null;
+    } finally {
+      this.cand = null;
     }
-    return false;
   }
 
   /** The next accepted node in document order, or null at the end of the root's subtree. */
   nextNode(): Node | null {
-    if (this.before) {
-      this.before = false;
-      const ref = this.ref;
-      this.after = this.following(ref);
-      if (this.accept(ref) === NodeFilter.FILTER_ACCEPT) return ref;
-    }
-    let node = this.withinRoot(this.ref) ? this.following(this.ref) : this.after;
-    while (node !== null) {
-      const next = this.following(node);
-      if (this.accept(node) === NodeFilter.FILTER_ACCEPT) {
-        this.ref = node;
-        this.after = next;
-        return node;
-      }
-      // A cursor takes no subtree: a rejected node's children are visited like a skipped one's.
-      node = next;
-    }
-    return null;
+    return this.traverse(true);
   }
 
   /** The previous accepted node in document order, or null at the start of the root's subtree. */
   previousNode(): Node | null {
-    if (!this.before) {
-      this.before = true;
-      if (this.accept(this.ref) === NodeFilter.FILTER_ACCEPT) return this.ref;
+    return this.traverse(false);
+  }
+
+  /** Adjust a node pointer for a removal: to the node after the removed one when the pointer sits
+   *  before it, otherwise to the last node before it, which is where the walk goes on from. */
+  private adjustPoint(point: IteratorPoint, removed: Node): IteratorPoint {
+    if (!isInclusiveAncestor(removed, point.node)) return point;
+    if (isInclusiveAncestor(removed, this.root)) return point;
+    if (point.before) {
+      let next: Node | null = this.following(removed);
+      while (next !== null && isInclusiveAncestor(removed, next)) next = this.following(next);
+      if (next !== null) return { node: next, before: true };
     }
-    let node = this.preceding(this.ref);
-    while (node !== null) {
-      if (this.accept(node) === NodeFilter.FILTER_ACCEPT) {
-        this.ref = node;
-        return node;
-      }
-      node = this.preceding(node);
+    const prev = removed.previousSibling;
+    if (prev === null) {
+      const parent = removed.parentNode;
+      return { node: parent === null ? this.root : parent, before: false };
     }
-    return null;
+    let last: Node = prev;
+    while (last.lastChild !== null) last = last.lastChild;
+    return { node: last, before: false };
+  }
+
+  /** The pre-remove steps: a node leaving the tree moves the reference (and the point a running
+   *  traversal sits at) when it is an inclusive ancestor of them. */
+  adjustForRemoval(removed: Node): void {
+    const ref = this.adjustPoint({ node: this.refNode, before: this.refBefore }, removed);
+    this.refNode = ref.node;
+    this.refBefore = ref.before;
+    const cand = this.cand;
+    if (cand !== null) this.cand = this.adjustPoint(cand, removed);
   }
 
   /** A cursor holds no state a caller can release, as the DOM says; the method stays for history. */
@@ -12585,6 +12803,18 @@ function hiddenByStyle(el: Element): boolean {
   return false;
 }
 
+/** Whether `el` is the node itself or inside it, shadow trees included: a focus inside a
+ *  descendant's shadow tree still belongs to the dialog around it. */
+function shadowIncludingContains(root: Node, el: Node): boolean {
+  let n: Node | null = el;
+  while (n !== null) {
+    if (n === root) return true;
+    if (n instanceof ShadowRoot) n = n.host;
+    else n = n.parentNode;
+  }
+  return false;
+}
+
 export function setFocus(el: Element | null, visible?: boolean): void {
   const prev = focusState.el;
   const ring = el !== null && (visible ?? (alwaysFocusVisible(el) || lastInput !== "pointer"));
@@ -12726,6 +12956,16 @@ function hidePopoverNow(el: Element, honorCancel: boolean = true): void {
 }
 
 /** Hides the popovers in a subtree that is leaving the document, as removing one does. */
+/** Takes a subtree leaving the document off the top layer: a modal dialog that leaves no longer
+ *  paints above the page, its ::backdrop included, and stays open as a non-modal dialog when it
+ *  comes back, as in a browser. */
+function dropTopLayerIn(node: Node): void {
+  if (topLayer.length === 0) return;
+  if (node instanceof HTMLDialogElement) MODAL_DIALOGS.set(node, false);
+  if (node instanceof Element && node.pseudoKind === P.PE_NONE) removeFromTopLayer(node);
+  for (const c of node.kids) if (c.pseudoKind === P.PE_NONE) dropTopLayerIn(c);
+}
+
 function hidePopoversIn(node: Node): void {
   if (node.isElementNode && (node.state & P.S_POPOVER_OPEN) !== 0) hidePopoverNow(node as Element, false);
   for (const c of node.kids) if (c.pseudoKind === P.PE_NONE) hidePopoversIn(c);
@@ -13487,8 +13727,10 @@ export class HTMLInputElement extends HTMLElement {
     invalidatePaint();
   }
   get type(): string {
+    // type is an ASCII case-insensitive enumerated attribute: type="PASSWORD" is the password
+    // state, and the field draws bullets and masks its value like any other password field.
     const v = this.getAttribute("type");
-    return v === null ? "text" : v;
+    return v === null ? "text" : v.toLowerCase();
   }
   set type(v: string) {
     this.setAttribute("type", v);
@@ -15826,6 +16068,9 @@ export class Document extends Node {
   private impl: DOMImplementation | null = null;
   /** The faces the page declares, as document.fonts reports them. */
   readonly fonts = new FontFaceSet();
+  /** Elements with an `autofocus` attribute that are waiting for the next frame, in the order they
+   *  joined — the order the document saw them, not the order the tree holds them. */
+  autofocusCandidates: Element[] = [];
 
   constructor() {
     super("#document", "", [], 0, false);
@@ -16530,6 +16775,9 @@ function markTreeStale(node: Element): void {
 function refreshAdded(node: Node): void {
   if (node.nodeType === 1) {
     markTreeStale(node as Element);
+    // An element that arrives in the document with an autofocus attribute is a candidate from now
+    // on, at the end of the queue, as a browser's insertion is.
+    queueAutofocusSubtree(node as Element);
     if (CUSTOM_DEFS > 0) {
       // A defined tag makes the node an instance of its class before its callbacks run, and the
       // elements that are in the document report themselves connected once the subtree is in.

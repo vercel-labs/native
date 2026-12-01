@@ -1791,8 +1791,17 @@ double host_until_refresh(void) { return 0; }
 /** No display link here: the runtime's timer paces frames. */
 int32_t host_gl_window(void) { return 0; }
 
-int32_t host_poll(double timeout) {
+/** The next event already queued, without reading the bus: the frame tick that drains through
+ *  this runs inside a modal loop, where pumping would take input the loop still needs. */
+int32_t host_next_event(void) {
+  if (ax_take_action()) return EV_AXACTION;
+  return take_event();
+}
+
+int32_t host_poll(double timeout, void (*tick)(void)) {
   (void)timeout;
+  // A headless host has no window and so no modal loop to run frames from: it never ticks.
+  (void)tick;
   // Whatever assistive clients asked for arrives on the bus: an event, or an action on a node.
   if (g_ax_bus != NULL) dbus_connection_read_write_dispatch(g_ax_bus, 0);
   // A client's action goes to the runtime first, one per poll, in the order it came.
@@ -2522,6 +2531,42 @@ void draw_emphasis_mark(cairo_t *cr, int style, double cx, double cy, double siz
 static char g_clip_text[4096];
 static int g_clip_looked = 0;
 
+/**
+ * The directory the clipboard's files live in, or NULL when one only this user can enter cannot
+ * be had. XDG_RUNTIME_DIR is private by definition; without it a per-user directory under the
+ * temporary directory takes its place, because a shared /tmp would let another user read the
+ * clipboard or plant the file first.
+ */
+static const char *clipboard_dir(void) {
+  static char dir[4096];
+  static int looked = 0;
+  if (looked) return dir[0] != '\0' ? dir : NULL;
+  looked = 1;
+  const char *runtime = getenv("XDG_RUNTIME_DIR");
+  if (runtime != NULL && runtime[0] != '\0') {
+    snprintf(dir, sizeof(dir), "%s", runtime);
+    return dir;
+  }
+  const char *tmp = getenv("TMPDIR");
+  if (tmp == NULL || tmp[0] == '\0') tmp = "/tmp";
+  if (snprintf(dir, sizeof(dir), "%s/native-pasteboard-%ld", tmp, (long)getuid()) >= (int)sizeof(dir)) {
+    dir[0] = '\0';
+    return NULL;
+  }
+  struct stat st;
+  // lstat, not stat: a symbolic link planted at the name — even one pointing at a directory of
+  // ours — is not the directory we made, and following it would put the clipboard wherever the
+  // link points.
+  int ok = lstat(dir, &st) == 0 ? 1 : 0;
+  if (!ok && mkdir(dir, 0700) == 0) ok = lstat(dir, &st) == 0;
+  // A link, a plain file, a directory someone else owns, or one anyone else can enter is refused.
+  if (!ok || !S_ISDIR(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 077) != 0) {
+    dir[0] = '\0';
+    return NULL;
+  }
+  return dir;
+}
+
 /** The text file the clipboard lives in, or NULL when even that can't be named. */
 static const char *clipboard_text_path(void) {
   if (!g_clip_looked) {
@@ -2530,9 +2575,9 @@ static const char *clipboard_text_path(void) {
     if (named != NULL && named[0] != '\0') {
       snprintf(g_clip_text, sizeof(g_clip_text), "%s", named);
     } else {
-      const char *dir = getenv("XDG_RUNTIME_DIR");
-      if (dir == NULL || dir[0] == '\0') dir = "/tmp";
-      snprintf(g_clip_text, sizeof(g_clip_text), "%s/native-pasteboard-%ld.txt", dir, (long)getuid());
+      const char *dir = clipboard_dir();
+      if (dir == NULL) g_clip_text[0] = '\0';
+      else snprintf(g_clip_text, sizeof(g_clip_text), "%s/clipboard.txt", dir);
     }
   }
   return g_clip_text[0] != '\0' ? g_clip_text : NULL;
@@ -2552,8 +2597,11 @@ static const char *clipboard_path_for(const char *format, size_t n, char *out, s
 
 /** Reads a whole file by its name. NULL when it can't be read, or is empty. */
 static uint8_t *read_named(const char *name, size_t *out_len) {
-  FILE *f = fopen(name, "rb");
-  if (f == NULL) return NULL;
+  // The clipboard's path is ours; a symbolic link there would read a file someone else named.
+  int fd = open(name, O_RDONLY | O_NOFOLLOW);
+  if (fd < 0) return NULL;
+  FILE *f = fdopen(fd, "rb");
+  if (f == NULL) { close(fd); return NULL; }
   if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
   long size = ftell(f);
   if (size <= 0) { fclose(f); return NULL; }
@@ -2567,8 +2615,12 @@ static uint8_t *read_named(const char *name, size_t *out_len) {
 }
 
 static void write_named(const char *name, const uint8_t *data, size_t len) {
-  FILE *f = fopen(name, "wb");
-  if (f == NULL) return;
+  // Owner-only, and never through a symbolic link, so the clipboard a copy leaves behind is the
+  // user's alone.
+  int fd = open(name, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+  if (fd < 0) return;
+  FILE *f = fdopen(fd, "wb");
+  if (f == NULL) { close(fd); return; }
   fwrite(data, 1, len, f);
   fclose(f);
 }
@@ -8665,6 +8717,8 @@ typedef struct {
   int checked;
   int level;
   int expanded, selected, pressed, mixed, required, readonly, multiline, actions;
+  /** A password field: its role is password text and it carries no text interface. */
+  int protected_field;
   int has_now, has_min, has_max;
   double range_now, range_min, range_max;
   int sel_start, sel_end, sel_line;
@@ -8758,6 +8812,7 @@ enum {
   AX_ROLE_CHECK_BOX = 7,
   AX_ROLE_DOCUMENT_WEB = 95,
   AX_ROLE_ENTRY = 79,
+  AX_ROLE_PASSWORD_TEXT = 84,
   AX_ROLE_LANDMARK = 110,
   AX_ROLE_SECTION = 85,
 };
@@ -8849,6 +8904,8 @@ static const AxRoleRow *ax_role_row(const char *role) {
 /** The role an object plays, as the bus numbers roles (a section when nothing else fits). */
 static uint32_t ax_role_of(const AxNode *n) {
   if (ax_is_document(n)) return AX_ROLE_DOCUMENT_WEB;
+  // A password field is not an entry: the bus has a role for it that carries no text.
+  if (n->protected_field) return AX_ROLE_PASSWORD_TEXT;
   const AxRoleRow *row = ax_role_row(n->role);
   return row != NULL ? row->role : AX_ROLE_SECTION;
 }
@@ -8908,7 +8965,8 @@ static uint32_t ax_ifaces(const AxNode *n) {
   uint32_t ifaces = row != NULL ? row->ifaces & ~AX_IF_ACTION : 0;
   if (n->actions & (AXA_PRESS | AXA_SHOW_MENU | AXA_INCREMENT)) ifaces |= AX_IF_ACTION;
   if (ax_valued(n)) ifaces |= AX_IF_VALUE;
-  if (ax_is_field(n)) ifaces |= AX_IF_TEXT | AX_IF_EDITABLE;
+  // A password field takes typing, but its text is not readable: no Text interface.
+  if (ax_is_field(n)) ifaces |= n->protected_field ? AX_IF_EDITABLE : AX_IF_TEXT | AX_IF_EDITABLE;
   if (ax_is(n->role, "link")) ifaces |= AX_IF_HYPERLINK;
   return ifaces;
 }
@@ -8950,6 +9008,7 @@ static const char *ax_role_name(uint32_t role) {
     case 79: return "entry";
     case 81: return "caption";
     case 83: return "heading";
+    case 84: return "password text";
     case 85: return "section";
     case 87: return "form";
     case 88: return "link";
@@ -9419,7 +9478,7 @@ static int ax_parse(const char *text, AxNode **out, int *out_count) {
       } else if (key != NULL && (strcmp(key, "focusable") == 0 || strcmp(key, "focused") == 0 ||
                                  strcmp(key, "disabled") == 0 || strcmp(key, "mixed") == 0 ||
                                  strcmp(key, "required") == 0 || strcmp(key, "readonly") == 0 ||
-                                 strcmp(key, "multiline") == 0)) {
+                                 strcmp(key, "multiline") == 0 || strcmp(key, "protected") == 0)) {
         int value = 0;
         p = ax_json_flag(p, &value);
         if (strcmp(key, "focusable") == 0) n->focusable = value;
@@ -9428,6 +9487,7 @@ static int ax_parse(const char *text, AxNode **out, int *out_count) {
         else if (strcmp(key, "mixed") == 0) n->mixed = value;
         else if (strcmp(key, "required") == 0) n->required = value;
         else if (strcmp(key, "readonly") == 0) n->readonly = value;
+        else if (strcmp(key, "protected") == 0) n->protected_field = value;
         else n->multiline = value;
       } else {
         p = json_skip_value(p);
