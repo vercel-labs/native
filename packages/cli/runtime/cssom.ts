@@ -554,6 +554,9 @@ export function valueText(p: number, v: number, u: number, currentColor: number,
     case P.P_PAGE: return v < 0 || v >= tables.containerNames.length ? "auto" : tables.containerNames[v];
     case P.P_FLEX_DIRECTION: return keyword(FLEX_DIRECTION_NAMES, v);
     case P.P_FLEX_WRAP: return keyword(FLEX_WRAP_NAMES, v);
+    case P.P_COLOR_SCHEME:
+      // `color-scheme` keeps its keywords in a bit set; the computed value is the words again.
+      return v === P.CS_LIGHT ? "light" : v === P.CS_DARK ? "dark" : v === 0 ? "normal" : "light dark";
     case P.P_ALIGN_CONTENT: return alignKeyword(ALIGN_CONTENT_NAMES, v, P.J_FLEX_START, P.J_FLEX_END, computed);
     case P.P_JUSTIFY_CONTENT: return alignKeyword(JUSTIFY_NAMES, v, P.J_FLEX_START, P.J_FLEX_END, computed);
     case P.P_ALIGN_ITEMS: return alignKeyword(ALIGN_NAMES, v, P.A_FLEX_START, P.A_FLEX_END, computed);
