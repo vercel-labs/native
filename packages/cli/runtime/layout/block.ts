@@ -121,8 +121,8 @@ function absStaticWidth(box: Node, innerW: number): number {
   if (Number.isNaN(w)) return 0;
   // A border-box width already holds the padding and borders, so only the margins are added to
   // it; a content-box one needs them too, and either way each counted exactly once.
-  const outer = box.sv[P.P_BOX_SIZING] === P.BS_BORDER ? w
-    : w + padH(box, innerW) + borderLeft(box) + borderRight(box);
+  // padH already carries the inline borders, so adding them again would count them twice.
+  const outer = box.sv[P.P_BOX_SIZING] === P.BS_BORDER ? w : w + padH(box, innerW);
   return outer + marginH(box, innerW);
 }
 

@@ -26,6 +26,7 @@ body { margin: 0; }
 <div class="cb" id="c2" style="text-align: end"><div class="abs" id="endLtr" style="display: inline"></div></div>
 <div class="cb" id="c3" dir="rtl" style="text-align: end"><div class="abs" id="endRtl" style="display: inline"></div></div>
 <div class="cb" id="c4" dir="rtl" style="text-align: right"><div class="abs" id="borderBox" style="display: inline; box-sizing: border-box; width: 60px; padding: 5px; border: 5px solid #000"></div></div>
+<div class="cb" id="c5" dir="rtl" style="text-align: right"><div class="abs" id="contentBox" style="display: inline; box-sizing: content-box; width: 60px; padding: 5px; border: 5px solid #000"></div></div>
 <script src="app.ts"></script>
 </body></html>`;
 
@@ -35,6 +36,7 @@ console.log("OUT c1=" + x("blockAbs") + "," + x("inlineAbs"));
 console.log("OUT c2=" + x("endLtr"));
 console.log("OUT c3=" + x("endRtl"));
 console.log("OUT c4=" + x("borderBox"));
+console.log("OUT c5=" + x("contentBox"));
 `;
 
 const dir = mkdtempSync(join(tmpdir(), "native-static-position-"));
@@ -64,6 +66,9 @@ check("text-align: end resolves by direction", out.c2 === "100" && out.c3 === "-
 // A border-box width already holds padding and borders, so the right-aligned box's left edge is
 // the line's end less that width once (60), not 60 plus padding and borders twice (80).
 check("an rtl right-aligned border-box subtracts its outer width once", out.c4 === "40", out.c4);
+// A content-box width does NOT hold them, so the outer width is the 60px content plus 5px padding
+// and 5px border on each side: 80, and the right-aligned box's left edge is 100 - 80 = 20.
+check("an rtl right-aligned content-box adds padding and borders once", out.c5 === "20", out.c5);
 
 if (failed > 0) {
   console.log(`${failed} check(s) failed`);
