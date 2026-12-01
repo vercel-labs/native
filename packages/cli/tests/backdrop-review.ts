@@ -1,9 +1,10 @@
 // The #935 review findings as pages.
 //
-// Page A keeps the chunk path and checks four rendering threads: a backdrop chain's additive
+// Page A keeps the chunk path and checks five rendering threads: a backdrop chain's additive
 // offsets (invert(1)) reach the shader in the right units, an ancestor's overflow clip cuts the
-// filtered result, a radius larger than half the box's height cuts only the corners, and a blur
-// the chain names before a colour filter stays on the chunk path (the Strata tooltip's shape).
+// filtered result, a radius larger than half the box's height cuts only the corners, a blur the
+// chain names before a colour filter stays on the chunk path (the Strata tooltip's shape), and a
+// colour-only filter does not blur.
 // Page B must fall back to the flat replay: a backdrop filter inside an opacity layer would run on
 // a raster worker otherwise (the HIGH finding's trigger), and a rotated glass is not an axis-aligned
 // box for the GPU pass.
@@ -40,10 +41,15 @@ html, body { margin: 0; width: 320px; height: 220px; overflow: hidden; backgroun
   backdrop-filter: brightness(2) brightness(0.5); }
 #blursat { position: absolute; left: 190px; top: 150px; width: 120px; height: 60px;
   backdrop-filter: blur(4px) saturate(1.6); }
+#stripes { position: absolute; left: 10px; top: 140px; width: 150px; height: 70px;
+  background: repeating-linear-gradient(90deg, #000000 0 3px, #ffffff 3px 6px); }
+#invpat { position: absolute; left: 20px; top: 150px; width: 100px; height: 50px;
+  backdrop-filter: invert(1); }
 </style></head><body>
 <div id="under"></div><div id="inv"></div>
 <div id="clipbox"><div id="glassclip"></div></div>
 <div id="rad"></div><div id="chain"></div><div id="blursat"></div>
+<div id="stripes"></div><div id="invpat"></div>
 </body></html>`;
 
 const pageB = `<!doctype html>
@@ -144,6 +150,11 @@ if (!existsSync(aComp.png) || !existsSync(aFlat.png)) {
   // chunks instead of sending the whole frame back to the flat replay.
   const blursat = worst(A, F, Math.round(204 * s), Math.round(164 * s), Math.round(296 * s), Math.round(196 * s));
   ok("a blur followed by a colour filter keeps the chunk path", blursat <= 8, `worst ${blursat}`);
+  // A colour-only backdrop filter is not a blur: the stripes behind invert(1) stay stripes, and the
+  // box is the flat replay's picture. A zero sigma used to reach the blur pass as a three-tap kernel,
+  // which smeared them.
+  const invpat = worst(A, F, Math.round(26 * s), Math.round(156 * s), Math.round(114 * s), Math.round(194 * s));
+  ok("a colour-only backdrop filter does not blur", invpat <= 2, `worst ${invpat}`);
 }
 
 // Page B: the frame must keep the flat replay, and the picture is the replay's.

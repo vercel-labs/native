@@ -65,9 +65,13 @@ fragment float4 blur_fragment(VOut in [[stage_in]], texture2d<float> tex [[textu
   constexpr sampler lin(coord::normalized, filter::linear, address::clamp_to_edge);
   float2 texel = float2(1.0f / max(u.params.y, 1.0f), 1.0f / max(u.params.z, 1.0f));
   float2 dir = float2(1.0f - u.blur.x, u.blur.x);
-  float sigma = max(u.blur.z, 0.5f);
+  // A sigma of zero is not a blur: the pass samples once, exactly where the caller asked, so a
+  // colour-only backdrop filter such as invert(1) draws the backdrop it sampled instead of the
+  // three-tap kernel the 0.5 floor used to draw for it.
+  float sigma = u.blur.z;
   int taps = (int)u.blur.y;
-  if (taps < 1) return tex.sample(lin, in.uv);
+  if (taps < 1 || !(sigma > 0.0f)) return tex.sample(lin, in.uv);
+  sigma = max(sigma, 0.5f);
   float4 sum = float4(0.0f);
   float wsum = 0.0f;
   for (int i = -taps; i <= taps; i++) {
