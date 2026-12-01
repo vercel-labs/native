@@ -7885,12 +7885,16 @@ void host_canvas_set_line_dash(int32_t id, const uint8_t *dashes, size_t n) {
   c->dash_offset = strtod(p, &end);
   p = end;
   c->dash_count = 0;
+  int positive = 0;
   while (*p && c->dash_count < CANVAS_MAX_DASH) {
     double v = strtod(p, &end);
     if (end == p) break;
+    if (v > 0) positive = 1;
     c->dashes[c->dash_count++] = (FLOAT)v;
     p = end;
   }
+  // An all-zero pattern has no gaps to draw, so the pen stays solid, as on the other hosts.
+  if (!positive) c->dash_count = 0;
 }
 
 void host_canvas_set_font(int32_t id, double size, double weight) {
