@@ -9,7 +9,7 @@
 // What's left for runtime: class and :hover/:active checks for conditional rules,
 // inheritance, layout, and paint.
 
-import { readFileSync, existsSync, writeFileSync, mkdirSync } from "node:fs";
+import { readFileSync, existsSync, writeFileSync, mkdirSync, openSync, closeSync, writeSync, lstatSync, chmodSync, rmSync, renameSync, constants as fsConstants } from "node:fs";
 import { basename, dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
@@ -400,6 +400,84 @@ function jsxElements(src: string): { tags: string[]; any: boolean; unknown: bool
   return { tags, any, unknown };
 }
 
+/** The private directory a build writes a `data:` payload into: one per user under the system
+ *  temp directory, mode 0700 and owned by this process's user. A fixed name in a world-writable
+ *  directory is a name another local user can take first — a directory or file they own there
+ *  decides what a build reads — so the directory is per-user, checked, and tightened when an
+ *  earlier version left it open. Anything else at the path fails the build instead of being
+ *  trusted. */
+function privateTempDir(kind: string): string {
+  const uid = process.getuid?.();
+  const dir = join(tmpdir(), uid === undefined ? kind : `${kind}-${uid}`);
+  try {
+    mkdirSync(dir, { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  }
+  // lstat, so a symlink planted at the name reads as one rather than as what it points at.
+  const st = lstatSync(dir);
+  if (!st.isDirectory()) {
+    throw new Error(`native: ${dir} exists and is not a private directory; remove it and build again`);
+  }
+  if (uid !== undefined && st.uid !== uid) {
+    throw new Error(`native: ${dir} belongs to another user; remove it and build again`);
+  }
+  // An earlier version of the build left it group- and world-readable.
+  if ((st.mode & 0o777) !== 0o700) chmodSync(dir, 0o700);
+  return dir;
+}
+
+/** Encoded payloads staged for the rename below; two payloads in one process never share a name. */
+let stagedPayloads = 0;
+
+/** The write a payload goes through: node:fs's `writeSync`, unless a test supplies its own. */
+export type WriteBytes = (fd: number, buffer: Uint8Array, offset: number, length: number) => number;
+
+/** Writes `bytes` to `fd` until every one of them is written. A write that makes no progress is a
+ *  named error: a cache entry holding part of a payload would otherwise be published as if it
+ *  were the whole image. */
+function writeAll(fd: number, bytes: Uint8Array, target: string, write: WriteBytes): void {
+  let written = 0;
+  while (written < bytes.length) {
+    const n = write(fd, bytes, written, bytes.length - written);
+    if (!(n > 0)) {
+      throw new Error(`native: wrote ${written} of ${bytes.length} bytes into ${target}; the build stopped rather than cache a partial payload`);
+    }
+    written += n;
+  }
+}
+
+/** Writes a decoded `data:` payload into the private directory at the name its URL derives, and
+ *  answers that path. The bytes land in a fresh file opened with O_NOFOLLOW and are renamed into
+ *  place, so whatever sits at the name — a file a previous run wrote, or a symlink planted there
+ *  — is replaced, never followed: the file a build embeds is always the one decoded here. */
+export function writePrivateBytes(kind: string, url: string, ext: string, bytes: Uint8Array,
+  write: WriteBytes = writeSync): string {
+  const dir = privateTempDir(kind);
+  const target = join(dir, createHash("sha1").update(url).digest("hex").slice(0, 20) + ext);
+  const staged = join(dir, `.${process.pid}-${stagedPayloads++}${ext}`);
+  const fd = openSync(staged,
+    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW, 0o600);
+  try {
+    writeAll(fd, bytes, target, write);
+  } catch (error) {
+    // Nothing half-written is left behind, and nothing half-written is published.
+    closeSync(fd);
+    rmSync(staged, { force: true });
+    throw error;
+  }
+  closeSync(fd);
+  try {
+    renameSync(staged, target);
+  } catch (error) {
+    // Windows does not replace an existing file with rename.
+    if (process.platform !== "win32") throw error;
+    rmSync(target, { force: true });
+    renameSync(staged, target);
+  }
+  return target;
+}
+
 export function compileApp(htmlPath: string, diags: Diagnostics, options: CompileOptions = {}): CompiledApp {
   const appDir = dirname(htmlPath);
   const resolveUrl = (href: string) => {
@@ -450,13 +528,7 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
       return null;
     }
     if (bytes.length === 0) return null;
-    const dir = join(tmpdir(), "native-images");
-    const target = join(dir, createHash("sha1").update(url).digest("hex").slice(0, 20) + ext);
-    if (!existsSync(target)) {
-      mkdirSync(dir, { recursive: true });
-      writeFileSync(target, bytes);
-    }
-    return target;
+    return writePrivateBytes("native-images", url, ext, bytes);
   };
 
   const dataFontPath = (url: string): string | null => {
@@ -473,13 +545,7 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
       return null;
     }
     if (bytes.length === 0) return null;
-    const dir = join(tmpdir(), "htmlc-fonts");
-    const target = join(dir, createHash("sha1").update(url).digest("hex").slice(0, 20) + ext);
-    if (!existsSync(target)) {
-      mkdirSync(dir, { recursive: true });
-      writeFileSync(target, bytes);
-    }
-    return target;
+    return writePrivateBytes("htmlc-fonts", url, ext, bytes);
   };
 
   // --- Images --------------------------------------------------------------
