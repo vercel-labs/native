@@ -11,18 +11,25 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 
 const PAGE = `<!doctype html>
-<html><head><meta charset="utf-8"><meta name="native-window" content="width=400, height=300"><style>
+<html><head><meta charset="utf-8"><meta name="native-window" content="width=400, height=600"><style>
 body { margin: 0; }
-#open, #file, #script, #noopener, #noreferrer, #link, #plain {
+#open, #file, #script, #noopener, #noreferrer, #noopener-true, #noopener-one,
+#noreferrer-true, #noreferrer-one, #noopener-zero, #noopener-spaced, #link {
   display: block; width: 400px; height: 36px;
 }
-#plain { position: absolute; top: 260px; }
+#plain { position: absolute; top: 540px; }
 </style></head><body>
 <button id="open">open</button>
 <button id="file">file</button>
 <button id="script">script</button>
 <button id="noopener">noopener</button>
 <button id="noreferrer">noreferrer</button>
+<button id="noopener-true">noopener=true</button>
+<button id="noopener-one">noopener=1</button>
+<button id="noreferrer-true">noreferrer=true</button>
+<button id="noreferrer-one">noreferrer=1</button>
+<button id="noopener-zero">noopener=0</button>
+<button id="noopener-spaced">noopener = true</button>
 <a id="link" href="https://example.com/link" target="_blank">link</a>
 <a id="plain" href="mailto:hello@example.com">mail</a>
 <script type="module" src="app.ts"></script>
@@ -48,6 +55,24 @@ document.getElementById("noopener")!.addEventListener("click", () => {
 });
 document.getElementById("noreferrer")!.addEventListener("click", () => {
   console.log("noreferrer=" + show(window.open("https://example.com/noreferrer", "", "noreferrer")));
+});
+document.getElementById("noopener-true")!.addEventListener("click", () => {
+  console.log("noopener-true=" + show(window.open("https://example.com/noopener-true", "_blank", "noopener=true")));
+});
+document.getElementById("noopener-one")!.addEventListener("click", () => {
+  console.log("noopener-one=" + show(window.open("https://example.com/noopener-one", "_blank", "noopener=1")));
+});
+document.getElementById("noreferrer-true")!.addEventListener("click", () => {
+  console.log("noreferrer-true=" + show(window.open("https://example.com/noreferrer-true", "_blank", "noreferrer=true")));
+});
+document.getElementById("noreferrer-one")!.addEventListener("click", () => {
+  console.log("noreferrer-one=" + show(window.open("https://example.com/noreferrer-one", "_blank", "noreferrer=1")));
+});
+document.getElementById("noopener-zero")!.addEventListener("click", () => {
+  console.log("noopener-zero=" + show(window.open("https://example.com/noopener-zero", "_blank", "noopener=0")));
+});
+document.getElementById("noopener-spaced")!.addEventListener("click", () => {
+  console.log("noopener-spaced=" + show(window.open("https://example.com/noopener-spaced", "_blank", "noopener = true")));
 });
 `;
 
@@ -76,7 +101,9 @@ const load = run("");
 check("window.open() at load answers null", load.stdout.includes("load=null"), JSON.stringify(load.stdout));
 
 // Every gesture-driven case on its own click, so each call has the gesture a real click gives.
-const CLICKS = "click #open | click #file | click #script | click #noopener | click #noreferrer | click #link | click #plain";
+const CLICKS = "click #open | click #file | click #script | click #noopener | click #noreferrer" +
+  " | click #noopener-true | click #noopener-one | click #noreferrer-true | click #noreferrer-one" +
+  " | click #noopener-zero | click #noopener-spaced | click #link | click #plain";
 const behavior = run(CLICKS);
 check("a gesture opens an http address and answers with a handle",
   behavior.stdout.includes("open=window closed=false name=[]"), JSON.stringify(behavior.stdout));
@@ -85,13 +112,29 @@ check("another scheme answers null during a gesture",
 check("noopener and noreferrer answer null",
   behavior.stdout.includes("noopener=null") && behavior.stdout.includes("noreferrer=null"),
   JSON.stringify(behavior.stdout));
+// HTML's parse a boolean feature: an empty value, "yes" or "true" is on, and any nonzero
+// integer is on too ("1"); "0" is off and the call answers with a handle.
+check("noopener=true, noopener=1, noreferrer=true and noreferrer=1 answer null",
+  behavior.stdout.includes("noopener-true=null") && behavior.stdout.includes("noopener-one=null") &&
+    behavior.stdout.includes("noreferrer-true=null") && behavior.stdout.includes("noreferrer-one=null"),
+  JSON.stringify(behavior.stdout));
+check("spaces around the = are tokenized as HTML does",
+  behavior.stdout.includes("noopener-spaced=null"), JSON.stringify(behavior.stdout));
+check("noopener=0 is off and answers with a handle",
+  behavior.stdout.includes("noopener-zero=window closed=false name=[]"), JSON.stringify(behavior.stdout));
 
 // The records come last from the `external` step, one per line, in the order the calls were made:
-// the opened window, the two noopener calls (which opened without a handle), and the two links.
+// the opened windows (the noopener=0 one has a handle), then the two links.
 const expected = [
   "https://example.com/open",
   "https://example.com/noopener",
   "https://example.com/noreferrer",
+  "https://example.com/noopener-true",
+  "https://example.com/noopener-one",
+  "https://example.com/noreferrer-true",
+  "https://example.com/noreferrer-one",
+  "https://example.com/noopener-zero",
+  "https://example.com/noopener-spaced",
   "https://example.com/link",
   "mailto:hello@example.com",
 ];

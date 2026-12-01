@@ -558,15 +558,43 @@ function absoluteAddress(value: string): { scheme: string; href: string } | null
  *  still an address for another site, and is refused rather than opened as an app route. */
 const URL_SCHEME = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 
-/** Whether a window-features string turns `feature` on, the third argument window.open() takes:
- *  naming it with no value ("noopener") or with "yes" does, and "noopener=no" does not, as HTML's
- *  parse a boolean feature has it. */
+/** The name/value pairs in a window-features string, as HTML tokenizes them: ASCII whitespace,
+ *  "," and "=" separate, a name is lowercased, and a name with no "=" has an empty value. */
+function featurePairs(features: string): { name: string; value: string }[] {
+  const isSeparator = (c: string): boolean => c === "," || c === "=" || /\s/.test(c);
+  const pairs: { name: string; value: string }[] = [];
+  let at = 0;
+  while (at < features.length) {
+    while (at < features.length && isSeparator(features[at])) at++;
+    let name = "";
+    while (at < features.length && !isSeparator(features[at])) name += features[at++];
+    // Skips separators up to the "=", but a comma or a non-separator ends the value.
+    while (at < features.length && features[at] !== "=") {
+      if (features[at] === "," || !isSeparator(features[at])) break;
+      at++;
+    }
+    let value = "";
+    if (at < features.length && isSeparator(features[at])) {
+      while (at < features.length && isSeparator(features[at])) {
+        if (features[at] === ",") break;
+        at++;
+      }
+      while (at < features.length && !isSeparator(features[at])) value += features[at++];
+    }
+    pairs.push({ name: name.toLowerCase(), value });
+  }
+  return pairs;
+}
+
+/** Whether a window-features string turns `feature` on, the third argument window.open() takes.
+ *  HTML's parse a boolean feature: an empty value, "yes" or "true" is on, and so is any value
+ *  that parses as a nonzero integer ("noopener=1"); "no", "false" and "0" are off. */
 function featureEnabled(features: string, name: string): boolean {
-  for (const part of features.toLowerCase().split(/[,\s]+/)) {
-    const eq = part.indexOf("=");
-    if ((eq < 0 ? part : part.slice(0, eq)) !== name) continue;
-    const value = eq < 0 ? "" : part.slice(eq + 1);
-    return value === "" || value === "yes";
+  for (const pair of featurePairs(features)) {
+    if (pair.name !== name) continue;
+    const value = pair.value.toLowerCase();
+    if (value === "" || value === "yes" || value === "true") return true;
+    return /^[+-]?\d+$/.test(value) && Number(value) !== 0;
   }
   return false;
 }
