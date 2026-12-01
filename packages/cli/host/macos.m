@@ -7162,6 +7162,9 @@ static int blur_vimage_ok(void);
 
 static void gauss_blur(unsigned char *px, size_t w, size_t h, size_t stride, double sigma) {
   if (!(sigma > 0) || w == 0 || h == 0) return;
+  // A blur wider than the picture is a flat average; past this the picture is uniform anyway, and
+  // the bounds keep the box widths (and the vector unit's kernel) finite for a huge CSS value.
+  if (!(sigma <= 4096)) sigma = 4096;
   double ideal = sqrt((12.0 * sigma * sigma / 3.0) + 1.0);
   int wl = (int)floor(ideal);
   if (wl % 2 == 0) wl--;
@@ -7173,11 +7176,19 @@ static void gauss_blur(unsigned char *px, size_t w, size_t h, size_t stride, dou
   for (int i = 0; i < 3; i++) sizes[i] = i < m ? wl : wu;
   unsigned char *tmp = malloc(h * stride);
   if (!tmp) return;
-  if (blur_vimage_ok()) {
-    // vImage's box convolve is this same blur with the vector unit doing the sums: on a lyric
-    // line's bitmap at 2x it measured 2.4x (radius 4) to 4.7x (radius 12) faster than the scalar
-    // passes, within one step of them. The background is transparent, so out-of-range samples
-    // count as zero against the full kernel width, as the scalar passes do.
+  // vImage's box convolve is this same blur with the vector unit doing the sums: on a lyric line's
+  // bitmap at 2x it measured 2.4x (radius 4) to 4.7x (radius 12) faster than the scalar passes,
+  // within one step of them. The background is transparent, so out-of-range samples count as zero
+  // against the full kernel width, as the scalar passes do. Its temporary buffer grows with the
+  // kernel, and the kernel has to fit the image, so a radius past these bounds (a large blur value
+  // from CSS) keeps the scalar passes, which cost the same whatever the radius.
+  int vector = blur_vimage_ok();
+  for (int i = 0; vector && i < 3; i++) {
+    int radius = (sizes[i] - 1) / 2;
+    if (radius < 1) continue;
+    if (radius > 128 || (size_t)(2 * radius + 1) > w || (size_t)(2 * radius + 1) > h) vector = 0;
+  }
+  if (vector) {
     int in_px = 1;
     for (int i = 0; i < 3; i++) {
       int radius = (sizes[i] - 1) / 2;
