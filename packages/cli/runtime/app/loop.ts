@@ -4,7 +4,7 @@ import { HTMLInputElement, Event, dirty, invalidatePaint, markFullPaint, markPai
 import { layoutEpoch } from "../invalidation.ts";
 import { viewport } from "../layout.ts";
 import { caret } from "../paint.ts";
-import { hostEventPhase, hostGlWindow, hostRefreshInterval, hostPoll, hostUntilRefresh, hostEventX, hostEventY, hostViewWidth, hostViewHeight, hostEventDY, hostEventDX, hostEventClicks, EV_NONE, EV_QUIT, EV_DOWN, EV_UP, EV_MOVE, EV_RESIZE, EV_LEAVE, EV_KEY, EV_WHEEL, EV_SETTINGS, EV_AXFOCUS, EV_AXSELRANGE, EV_DROP, EV_CONTEXT, EV_WINDOWMOVE, EV_FULLSCREEN, EV_FOCUS, EV_BLUR, EV_VISIBILITY, EV_MESSAGE, EV_APPQUIT, EV_WINDOWCLOSED, EV_COMPOSE, EV_AXACTION, EV_KEYUP, EV_IMAGE, hostEventMods, hostAxFocus, hostAxSelection, hostWindowClosed, hostWindowHidden, hostMessageSource, hostMessageData, hostMenuItem, EV_MENU } from "../host.ts";
+import { hostEventPhase, hostGlWindow, hostRefreshInterval, hostPoll, hostNextEvent, hostUntilRefresh, hostEventX, hostEventY, hostViewWidth, hostViewHeight, hostEventDY, hostEventDX, hostEventClicks, EV_NONE, EV_QUIT, EV_DOWN, EV_UP, EV_MOVE, EV_RESIZE, EV_LEAVE, EV_KEY, EV_WHEEL, EV_SETTINGS, EV_AXFOCUS, EV_AXSELRANGE, EV_DROP, EV_CONTEXT, EV_WINDOWMOVE, EV_FULLSCREEN, EV_FOCUS, EV_BLUR, EV_VISIBILITY, EV_MESSAGE, EV_APPQUIT, EV_WINDOWCLOSED, EV_COMPOSE, EV_AXACTION, EV_KEYUP, EV_IMAGE, hostEventMods, hostAxFocus, hostAxSelection, hostWindowClosed, hostWindowHidden, hostMessageSource, hostMessageData, hostMenuItem, EV_MENU } from "../host.ts";
 import { pumpImages } from "../images.ts";
 import { messageDelivered, openedWindowClosed, pollSystemSettings, reportUncaughtError, requestQuit, runFrameCallbacks, windowBlurred, windowFocused, windowMoved, windowResized } from "../window.ts";
 import { setClock } from "../animation.ts";
@@ -85,6 +85,41 @@ function deliverMessage(): void {
 
 const blink = { last: 0 };
 
+/**
+ * The host's frame, for a drag the host pumps itself: Windows runs a live size or move in its
+ * own modal loop inside DefWindowProc, which never returns to tick() below, so the message queue
+ * would otherwise stand still until the mouse came up. The host calls this from that loop for the
+ * length of a hostPoll call: the events that arrived (a WM_SIZE above all), the animation
+ * callbacks and the frame all run here, at the display's own period.
+ */
+let hostFrameRunning = false;
+export function hostFrameTick(): void {
+  // A message this frame dispatches can reach the host's timer again; that tick folds into the
+  // frame already running rather than nesting another one inside it.
+  if (hostFrameRunning) return;
+  hostFrameRunning = true;
+  try {
+    // Drain what the window queued without polling it again: a nested poll here would take the
+    // mouse movement and Escape the modal size/move loop still has to dispatch itself.
+    let ev = hostNextEvent();
+    while (ev !== EV_NONE) {
+      if (!handleHostEvent(ev)) process.exit(0);
+      if (ev === EV_KEY || ev === EV_DOWN) blink.last = Date.now();
+      ev = hostNextEvent();
+    }
+    const time = performance.now();
+    setClock(time);
+    runFrameCallbacks(time);
+    frame();
+  } catch (e) {
+    // A drag must not end the app: a script that throws here is reported like one that throws in
+    // an event, and the host's timer offers the next frame.
+    reportUncaughtError(e);
+  } finally {
+    hostFrameRunning = false;
+  }
+}
+
 /** A rate asked for by hand, for a test or a display the host has not reported yet. Unset or
  *  unreadable reads as none. */
 const forcedHz = Number(process.env.NATIVE_REFRESH_HZ) || 0;
@@ -141,7 +176,7 @@ function tickOnce(): void {
   for (;;) {
     const now = performance.now();
     const left = (nextFrameAt - now) / 1000;
-    let ev = hostPoll(left > 0 ? left : 0);
+    let ev = hostPoll(left > 0 ? left : 0, hostFrameTick);
     if (ev === EV_NONE) {
       if (left <= 0) break;
       continue;
@@ -149,7 +184,7 @@ function tickOnce(): void {
     while (ev !== EV_NONE) {
       if (!handleHostEvent(ev)) process.exit(0);
       if (ev === EV_KEY || ev === EV_DOWN) blink.last = Date.now();
-      ev = hostPoll(0);
+      ev = hostPoll(0, hostFrameTick);
     }
     if (performance.now() >= nextFrameAt) break;
   }
