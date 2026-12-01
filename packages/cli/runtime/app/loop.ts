@@ -4,7 +4,7 @@ import { HTMLInputElement, Event, dirty, invalidatePaint, markFullPaint, markPai
 import { layoutEpoch } from "../invalidation.ts";
 import { viewport } from "../layout.ts";
 import { caret } from "../paint.ts";
-import { hostEventPhase, hostGlWindow, hostRefreshInterval, hostPoll, hostUntilRefresh, hostEventX, hostEventY, hostViewWidth, hostViewHeight, hostEventDY, hostEventDX, hostEventClicks, EV_NONE, EV_QUIT, EV_DOWN, EV_UP, EV_MOVE, EV_RESIZE, EV_LEAVE, EV_KEY, EV_WHEEL, EV_SETTINGS, EV_AXFOCUS, EV_AXSELRANGE, EV_DROP, EV_CONTEXT, EV_WINDOWMOVE, EV_FULLSCREEN, EV_FOCUS, EV_BLUR, EV_VISIBILITY, EV_MESSAGE, EV_APPQUIT, EV_WINDOWCLOSED, EV_COMPOSE, EV_AXACTION, EV_KEYUP, EV_IMAGE, hostEventMods, hostAxFocus, hostAxSelection, hostWindowClosed, hostWindowHidden, hostMessageSource, hostMessageData, hostMenuItem, EV_MENU } from "../host.ts";
+import { hostEventPhase, hostGlWindow, hostRefreshInterval, hostPoll, hostNextEvent, hostUntilRefresh, hostEventX, hostEventY, hostViewWidth, hostViewHeight, hostEventDY, hostEventDX, hostEventClicks, EV_NONE, EV_QUIT, EV_DOWN, EV_UP, EV_MOVE, EV_RESIZE, EV_LEAVE, EV_KEY, EV_WHEEL, EV_SETTINGS, EV_AXFOCUS, EV_AXSELRANGE, EV_DROP, EV_CONTEXT, EV_WINDOWMOVE, EV_FULLSCREEN, EV_FOCUS, EV_BLUR, EV_VISIBILITY, EV_MESSAGE, EV_APPQUIT, EV_WINDOWCLOSED, EV_COMPOSE, EV_AXACTION, EV_KEYUP, EV_IMAGE, hostEventMods, hostAxFocus, hostAxSelection, hostWindowClosed, hostWindowHidden, hostMessageSource, hostMessageData, hostMenuItem, EV_MENU } from "../host.ts";
 import { pumpImages } from "../images.ts";
 import { messageDelivered, openedWindowClosed, pollSystemSettings, reportUncaughtError, requestQuit, runFrameCallbacks, windowBlurred, windowFocused, windowMoved, windowResized } from "../window.ts";
 import { setClock } from "../animation.ts";
@@ -99,11 +99,13 @@ export function hostFrameTick(): void {
   if (hostFrameRunning) return;
   hostFrameRunning = true;
   try {
-    let ev = hostPoll(0, hostFrameTick);
+    // Drain what the window queued without polling it again: a nested poll here would take the
+    // mouse movement and Escape the modal size/move loop still has to dispatch itself.
+    let ev = hostNextEvent();
     while (ev !== EV_NONE) {
       if (!handleHostEvent(ev)) process.exit(0);
       if (ev === EV_KEY || ev === EV_DOWN) blink.last = Date.now();
-      ev = hostPoll(0, hostFrameTick);
+      ev = hostNextEvent();
     }
     const time = performance.now();
     setClock(time);

@@ -101,6 +101,13 @@ export declare function hostAxActionText(receive: (text: string) => void): void;
  * ignore it.
  */
 export declare function hostPoll(timeoutSeconds: number, tick: () => void): number;
+/**
+ * The next event already queued, without pumping the host's messages. A host whose modal loop
+ * holds the thread calls its frame tick from inside that loop, where a nested poll would take
+ * mouse movement and Escape before the loop itself sees them; the tick drains the queue with
+ * this instead.
+ */
+export declare function hostNextEvent(): number;
 /** Where in a wheel gesture the event is: 0 none, 1 began, 2 changed, 3 ended, 4 cancelled, then
  *  5–8 for the momentum that follows the fingers lifting. */
 export declare function hostEventPhase(): number;

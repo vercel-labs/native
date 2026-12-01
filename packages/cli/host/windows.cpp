@@ -5801,6 +5801,16 @@ static void wait_for_message(double ms) {
   MsgWaitForMultipleObjectsEx(0, NULL, (DWORD)ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
 }
 
+/** The next event the window has already queued, without pumping its messages. The frame tick
+ *  runs inside DefWindowProc's modal size/move loop, and a nested PeekMessage there would take the
+ *  mouse movement and Escape the loop still needs before it dispatches them; the tick drains the
+ *  queue through this instead of through host_poll. */
+int32_t host_next_event(void) {
+  // A client's accessibility action goes to the runtime first, one per poll, in the order it came.
+  if (ax_take_action()) return EV_AXACTION;
+  return take_event();
+}
+
 /** Drains the window's messages into the event queue, waiting up to `timeout` seconds for one.
  *  `tick` is the runtime's frame and lasts as long as this call: a modal drag inside a
  *  DispatchMessage below runs frames through it (see live_resize_tick). */
