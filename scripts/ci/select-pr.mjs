@@ -61,6 +61,9 @@ const EXAMPLES = [
   /^package\.json$/,
   /^turbo\.json$/,
   /^tsconfig\.base\.json$/,
+  /^pnpm-lock\.yaml$/,
+  /^pnpm-workspace\.yaml$/,
+  /^packages\/cli\/package\.json$/,
 ];
 
 function isDocs(path) {

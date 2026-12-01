@@ -71,6 +71,8 @@ check("a runtime file (not directory) runs examples", canvas.run_examples === "t
 
 const root = plan(["package.json"]);
 check("the root package.json fails closed to core and examples", root.wpt_dirs.split(" ").length === 6 && root.run_examples === "true", JSON.stringify(root));
+check("the lockfile runs examples", plan(["pnpm-lock.yaml"]).run_examples === "true");
+check("the CLI package runs examples", plan(["packages/cli/package.json"]).run_examples === "true");
 
 const fullGrid = plan(["packages/cli/runtime/layout/grid.ts"], ["--label", "ci:full"]);
 const fullDirs = fullGrid.wpt_dirs.split(" ");

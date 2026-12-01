@@ -45,7 +45,7 @@ export function mergeResults(files) {
 }
 
 /** The gate's verdict for one run against the committed baselines. */
-export function evaluate(results, nativeBaseline, chromeBaseline, { maxErrorRate = 0.02 } = {}) {
+export function evaluate(results, nativeBaseline, chromeBaseline, { maxErrorRate = 0.02, allowEmpty = false } = {}) {
   const now = new Map(results.map((result) => [result.path, result]));
   const native = new Map((nativeBaseline ?? []).map((result) => [result.path, result]));
   const chrome = new Map((chromeBaseline ?? []).map((result) => [result.path, result]));
@@ -64,8 +64,10 @@ export function evaluate(results, nativeBaseline, chromeBaseline, { maxErrorRate
       newErrors.push(result);
   }
   const errorRate = runnable.length === 0 ? 0 : errors.length / runnable.length;
-  // An empty result is not a green run: a shard that produced nothing must fail closed.
-  const pass = results.length > 0 && buildFailures.length === 0 && newErrors.length === 0 && lost.length === 0 && errorRate <= maxErrorRate;
+  // A run with no runnable page is not green unless the selection was explicitly empty: all-skip
+  // results are a fail-closed error, not a pass.
+  const hasWork = runnable.length > 0 || allowEmpty;
+  const pass = hasWork && buildFailures.length === 0 && newErrors.length === 0 && lost.length === 0 && errorRate <= maxErrorRate;
   return { pass, runnable: runnable.length, errors: errors.length, errorRate, buildFailures, lost, gained, newErrors };
 }
 
@@ -109,10 +111,17 @@ function main() {
   const nativeFile = value("--native-baseline");
   const chromeFile = value("--chrome-baseline");
   const maxErrorRate = Number(value("--max-error-rate") ?? "0.02");
+  const allowEmpty = argv.includes("--allow-empty");
+  for (const [name, path] of [["--native-baseline", nativeFile], ["--chrome-baseline", chromeFile]]) {
+    if (path !== undefined && !existsSync(path)) {
+      console.error(`wpt-gate: ${name} names a file that does not exist: ${path}`);
+      process.exit(2);
+    }
+  }
   const merged = mergeResults(files);
-  const native = nativeFile !== undefined && existsSync(nativeFile) ? readResults(nativeFile) : null;
-  const chrome = chromeFile !== undefined && existsSync(chromeFile) ? readResults(chromeFile) : null;
-  const verdict = evaluate(merged.results, native, chrome, { maxErrorRate });
+  const native = nativeFile === undefined ? null : readResults(nativeFile);
+  const chrome = chromeFile === undefined ? null : readResults(chromeFile);
+  const verdict = evaluate(merged.results, native, chrome, { maxErrorRate, allowEmpty });
   const out = value("--out");
   if (out !== undefined) writeFileSync(out, `${JSON.stringify(merged, null, 2)}\n`);
   const text = summary(verdict, { maxErrorRate });

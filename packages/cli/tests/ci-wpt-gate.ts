@@ -24,8 +24,8 @@ function write(name: string, results: object[]): string {
   return path;
 }
 
-function gate(files: string[], baseline?: string, chrome?: string): { status: number; text: string } {
-  const args = [SCRIPT, "--results", ...files];
+function gate(files: string[], baseline?: string, chrome?: string, extra: string[] = []): { status: number; text: string } {
+  const args = [SCRIPT, "--results", ...files, ...extra];
   if (baseline !== undefined) args.push("--native-baseline", baseline);
   if (chrome !== undefined) args.push("--chrome-baseline", chrome);
   const run = spawnSync(process.execPath, args, { encoding: "utf8" });
@@ -42,6 +42,13 @@ check("an unchanged run passes", gate([write("same", [pass("a.html"), pass("b.ht
 const lost = gate([write("lost", [pass("a.html"), fail("b.html")])], baseline);
 check("a lost pass fails", lost.status === 1);
 check("the summary names the lost page", lost.text.includes("b.html"));
+
+const allSkip = gate([write("all-skip", [{ path: "a.html", kind: "reftest", status: "skip", reason: "unsupported" }])]);
+check("a run with only skips fails closed", allSkip.status === 1, allSkip.text);
+check("an explicitly empty selection may pass", gate([write("empty-ok", [])], undefined, undefined, ["--allow-empty"]).status === 0);
+
+const missing = gate([write("missing-baseline", [pass("a.html")])], join(dir, "no-such-baseline.json"));
+check("a named but missing baseline fails loudly", missing.status === 2 && missing.text.includes("does not exist"), `${missing.status} ${missing.text}`);
 
 const skipped = gate([write("skipped", [pass("a.html"), { path: "b.html", kind: "reftest", status: "skip", reason: "unsupported" }])], baseline);
 check("a pass that became a skip fails", skipped.status === 1);
