@@ -3,6 +3,7 @@
 import * as P from "../../shared/props.ts";
 import { Node, Element, HTMLInputElement, document, geometry, boxKids, rtlScrollsX, rtlScrollsY } from "../dom.ts";
 import { fontKey } from "../style.ts";
+import { inputAlignShift } from "./text.ts";
 import { len, measure, viewport, display, zeroIfNaN } from "./box-model.ts";
 import { isScrollContainer } from "./flex.ts";
 import { stickyShift } from "./sticky.ts";
@@ -151,8 +152,9 @@ function alignTarget(edge: string, start: number, size: number, view: number, cu
 
 /** The caret index in an input nearest to viewport x. */
 export function inputIndexAt(input: HTMLInputElement, viewportX: number): number {
-  const local = viewportX - absolutePosition(input)[0] - input.contentX + input.scrollX;
   const text = input.displayText;
+  const local = viewportX - absolutePosition(input)[0] - input.contentX - inputAlignShift(input, text) +
+    input.scrollX;
   const size = input.sv[P.P_FONT_SIZE];
   const weight = fontKey(input);
   let best = 0;

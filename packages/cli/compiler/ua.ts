@@ -123,7 +123,7 @@ button:disabled, input:disabled, select:disabled, textarea:disabled, optgroup:di
 }
 input {
   display: inline-block; padding: 1px 2px; border: 1px solid #767676; border-radius: 2px;
-  background: #fff; font-family: Arial; font-size: 13.33px; cursor: text; text-align: left;
+  background: #fff; font-family: Arial; font-size: 13.33px; cursor: text; text-align: start;
 }
 /* A button, submit or reset input is the box a <button> draws, with its label centred in it: the
    label is the value attribute, or the type's own word when there is no value. */

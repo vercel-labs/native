@@ -292,7 +292,9 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   `text-align` (`start` and `end` line up with the side the direction says the text starts on, and
   `left`, `center` and `right` stay as written; `justify` spreads a line's spare room across its word spaces,
   or between its characters with `text-justify: inter-character`, leaving the last line of the block — and each
-  line a forced break ends — to `text-align-last`, which starts it by default), `direction` (`ltr` or `rtl`, inherited, and set by the `dir`
+  line a forced break ends — to `text-align-last`, which starts it by default; an input's value and
+  placeholder take the input's `text-align` too, placed in its content box, while a value wider than the box starts at
+  the box's start edge), `direction` (`ltr` or `rtl`, inherited, and set by the `dir`
   attribute: it moves `start` and `end`, and an rtl line takes its `text-indent` off the right edge;
   bidi reordering isn't done, so a run of another script stays in the order the document gives it),
   `writing-mode` (`horizontal-tb`, and `vertical-rl`/`vertical-lr`: the lines run down the page and stack across it, right

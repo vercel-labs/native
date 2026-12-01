@@ -8,7 +8,7 @@ import type { Node, Text, ValueRangeGeometry } from "./dom.ts";
 import { lineHeightPx, fontKey, isFlexContainer, isGridContainer, lastLineAlign, lineAlign, isRtl, isLanesContainer, usedWritingMode } from "./style.ts";
 import { hostBegin, hostCompositorOn, hostDamageBegin, hostDamageCanMerge, hostPresentDamage, hostVerifyDamage, hostClipPushShape, hostFillRect, hostVideoDraw, hostFillLine, hostFillRing, hostFillPoly, hostClipPushPoly, hostFillRoundRect, hostFillRoundRing, hostText, hostTextShadow, hostPresent, hostClipPush, hostClipPushRound, hostClipPop, hostCanvasDraw, hostShadowOuter, hostShadowInset, hostTransformPush, hostTransformPushIndexed, hostStatePop, hostEffectPush, hostEffectPushIndexed, hostEffectPop, hostMaskPop, hostPerspectivePush, hostPerspectivePop, hostLayerPush, hostLayerPop } from "./host.ts";
 import { drawImagePath, orientedImage } from "./images.ts";
-import { viewport, measure, isOutOfFlow, baselineOffset, fontMetrics, textWidth, letterSpacingPx, wordSpacingPx, FRAG_TEXT, absolutePosition, containingBlock } from "./layout.ts";
+import { viewport, measure, isOutOfFlow, baselineOffset, fontMetrics, textWidth, inputAlignShift, letterSpacingPx, wordSpacingPx, FRAG_TEXT, absolutePosition, containingBlock } from "./layout.ts";
 import { itemTextSpacing, trailingSeparators } from "./layout/inline.ts";
 import { layoutPasses } from "./layout/box.ts";
 import { paintControl, paintMeter, paintProgress } from "./controls.ts";
@@ -459,13 +459,19 @@ function paintInput(el: HTMLInputElement, x: number, y: number, opacity: number)
   const textW = textWidth(el, text);
   const letter = letterSpacingPx(el);
   const word = wordSpacingPx(el);
+  // `text-align` places the line in the content box when it fits; a line wider than the box has
+  // no spare room to place it in and starts at the box's start edge, as a browser draws it.
+  const shift = inputAlignShift(el, text);
 
-  // Keep the caret in view.
+  // Keep the caret in view. The caret sits where the aligned line draws it, so its offset is the
+  // line's shift plus its own place in the text; a left-aligned field's arithmetic is unchanged.
   const caretX = textWidth(el, text.slice(0, el.caretEnd));
-  if (caretX - el.scrollX > cw - 1) el.scrollX = caretX - cw + 1;
-  if (caretX - el.scrollX < 0) el.scrollX = caretX;
+  const caretShift = shift + caretX;
+  const edge = shift === 0 ? cw - 1 : cw;
+  if (caretShift - el.scrollX > edge) el.scrollX = caretShift - edge;
+  if (caretShift - el.scrollX < 0) el.scrollX = caretShift;
   el.scrollX = Math.max(0, Math.min(el.scrollX, Math.max(0, textW - cw + 1)));
-  const ox = cx - el.scrollX;
+  const ox = cx + shift - el.scrollX;
 
   hostClipPush(el.serial, P.PK_CLIP_RECT, cx - 1, y + el.contentY, cw + 2, el.contentH, 0);
   // A zero font size draws no glyph; see the fragment loop below for why.
@@ -481,7 +487,13 @@ function paintInput(el: HTMLInputElement, x: number, y: number, opacity: number)
         ? withOpacity(ph!.sv[P.P_COLOR], opacity * ph!.sv[P.P_OPACITY])
         : withOpacity(el.sv[P.P_COLOR], opacity * 0.5);
       const phSize = styled ? ph!.sv[P.P_FONT_SIZE] : size;
-      hostText(el.placeholder, cx, ty, lh, phSize, styled ? fontKey(ph!) : weight, phColor, letter, word, 0, 0);
+      // The placeholder's width is measured in the style it is drawn with: its own where
+      // ::placeholder styles it, the field's otherwise. Both sides take that one style, so its
+      // letter and word spacing are the same in the measurement and in the glyphs.
+      const phStyle: Node = styled ? ph! : el;
+      const phShift = inputAlignShift(el, el.placeholder, phStyle);
+      hostText(el.placeholder, cx + phShift, ty, lh, phSize, styled ? fontKey(ph!) : weight, phColor,
+        letterSpacingPx(phStyle), wordSpacingPx(phStyle), 0, 0);
     }
   } else {
     if (focused && el.selectionStart !== el.selectionEnd) {
@@ -590,12 +602,14 @@ export function valueRangeGeometry(el: HTMLElement, start: number, end: number):
 
   if (el instanceof HTMLInputElement) {
     const text = el.displayText;
-    const top = p[1] + el.contentY + (el.contentH - lh) / 2; // centered, as paintInput draws it
+    // The line sits where text-align places it, as paintInput draws it.
+    const textLeft = left + inputAlignShift(el, text);
+    const top = p[1] + el.contentY + (el.contentH - lh) / 2;
     const s = Math.max(0, Math.min(start, text.length));
     const e = Math.max(s, Math.min(end, text.length));
-    if (s === e) return { rects: noRects, bound: new DOMRect(left + textWidth(el, text.slice(0, s)), top, 0, lh) };
-    const x0 = left + textWidth(el, text.slice(0, s));
-    const x1 = left + textWidth(el, text.slice(0, e));
+    if (s === e) return { rects: noRects, bound: new DOMRect(textLeft + textWidth(el, text.slice(0, s)), top, 0, lh) };
+    const x0 = textLeft + textWidth(el, text.slice(0, s));
+    const x1 = textLeft + textWidth(el, text.slice(0, e));
     const rect = new DOMRect(Math.min(x0, x1), top, Math.abs(x1 - x0), lh);
     return { rects: [rect], bound: rect };
   }
