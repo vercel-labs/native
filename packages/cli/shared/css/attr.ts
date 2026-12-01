@@ -124,7 +124,10 @@ export function substituteAttrs(value: string,
         // With type(<string>) the attribute's text is parsed as one instead, so it has to be
         // written as a quoted string in the attribute itself; unquoted, it does not fit.
         if (use.type === null) {
-          text = "\"" + raw.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + "\"";
+          // The attribute's text becomes a string token; a line break or a quote in it is escaped
+          // so the token stays one valid CSS string.
+          text = "\"" + raw.replace(/\\/g, "\\\\").replace(/"/g, '\\"')
+            .replace(/\r\n?/g, "\\D ").replace(/\n/g, "\\A ").replace(/\f/g, "\\C ") + "\"";
         }
         else if (use.unit !== "") {
           // An old-style unit appends to a plain number and rejects anything else.
@@ -135,10 +138,17 @@ export function substituteAttrs(value: string,
         }
       }
       if (text === null) {
-        if (use.fallback === null) return null;
-        const sub = substituteAttrs(use.fallback, read, fits);
-        if (sub === null) return null;
-        text = sub;
+        // A missing attribute with no fallback is the empty string for an untyped attr(); a typed
+        // one still has nothing that fits.
+        if (raw === null && use.type === null && use.fallback === null) {
+          text = "\"\"";
+        } else if (use.fallback === null) {
+          return null;
+        } else {
+          const sub = substituteAttrs(use.fallback, read, fits);
+          if (sub === null) return null;
+          text = sub;
+        }
       }
       // The budget is spent across the whole declaration, so repeated references cannot multiply
       // past it.

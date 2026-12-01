@@ -21,6 +21,9 @@ const PAGE = `<!doctype html>
   #str-raw::before { content: attr(data-r raw-string); }
   #str-typed::before { content: attr(data-r type(<string>)); }
   #str-bare::before { content: attr(data-r string); }
+  #miss::before { content: attr(data-missing); }
+  #multi::before { content: attr(data-ml); }
+  #missfb::before { content: attr(data-missing, "fb"); }
   #q-typed::before { content: attr(data-q type(<string>)); }
   #u-typed::before { content: attr(data-u type(<string>)); }
   #b-fb::before { content: attr(data-b string, "fb"); }
@@ -42,6 +45,7 @@ const PAGE = `<!doctype html>
 <div id="str-raw" data-r="abc"></div>
 <div id="str-typed" data-r="abc"></div>
 <div id="str-bare" data-r="abc"></div>
+<div id="miss"></div><div id="multi" data-ml="a&#10;b"></div><div id="missfb"></div>
 <div id="q-typed" data-q="'abc'">q</div>
 <div id="u-typed" data-u="abc">u</div>
 <div id="b-fb" data-b="abc">b</div>
@@ -59,6 +63,7 @@ const PAGE = `<!doctype html>
   console.log("columns " + getComputedStyle(document.getElementById("cols") as HTMLElement).columnCount);
   const before = (id: string): string => JSON.stringify(getComputedStyle(document.getElementById(id) as HTMLElement, "::before").content);
   console.log("strings " + before("str-raw") + " " + before("str-typed") + " " + before("str-bare"));
+  console.log("defaulting " + before("miss") + " " + before("multi") + " " + before("missfb"));
   const val = (id: string, prop: string, pseudo?: string): string =>
     getComputedStyle(document.getElementById(id) as HTMLElement, pseudo === undefined ? null : pseudo).getPropertyValue(prop);
   console.log("typed-string " + JSON.stringify(val("q-typed", "content", "::before")) + " " + JSON.stringify(val("u-typed", "content", "::before")));
@@ -86,6 +91,9 @@ const EXPECTED_LOG = [
   // raw-string and type(<string>) read the text as a string; a bare `string` does not become text
   // (an unset content reads back as `normal` here, where Chrome reports `none`).
   'strings "\\"abc\\"" "normal" "normal"',
+  // A missing attribute with no fallback is the empty string; a line break is escaped into one
+  // string; a fallback is used when the attribute is missing.
+  "defaulting " + JSON.stringify('""') + " " + JSON.stringify('"a\\a b"') + " " + JSON.stringify('"fb"'),
   // type(<string>) parses the attribute text as a string, so a quoted attribute fits and an
   // unquoted one does not.
   'typed-string "\\"abc\\"" "normal"',
