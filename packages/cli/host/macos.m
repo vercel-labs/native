@@ -311,6 +311,25 @@ static NSMutableArray<HFontFace *> *g_faces = nil;
  * face left behind would answer for the next page's family of that id.
  */
 
+/** The descriptor a @font-face file's face keeps. A variable font's URL yields one descriptor per
+ *  named instance, thinnest first, and a face kept at one of those draws every weight at that
+ *  instance: Geist Mono's first is its Thin face, so every weight came out light. A descriptor
+ *  made from the URL alone is the whole face at the file's default instance with its axes left
+ *  for font_for to set, which is what a browser does with a variable @font-face. A static font
+ *  has one instance and keeps the descriptor the file gave it. */
+static NSFontDescriptor *face_descriptor(NSURL *url, NSArray *descs) {
+  if (descs.count == 0) return nil;
+  CTFontRef probe = CTFontCreateWithFontDescriptor((__bridge CTFontDescriptorRef)descs[0], 12, NULL);
+  NSArray *axes = probe != NULL ? CFBridgingRelease(CTFontCopyVariationAxes(probe)) : nil;
+  if (probe != NULL) CFRelease(probe);
+  if (axes.count == 0) return descs[0];
+  NSFontDescriptor *d = [NSFontDescriptor fontDescriptorWithFontAttributes:
+    @{ (__bridge id)kCTFontURLAttribute: url }];
+  // A URL descriptor CoreText cannot resolve would leave the page without its face at all, so the
+  // file's own descriptor stays the fallback.
+  return d != nil && [NSFont fontWithDescriptor:d size:12] != nil ? d : descs[0];
+}
+
 void host_register_font(const uint8_t *path, size_t path_len, double family, double lo, double hi,
                         double italic, const uint8_t *ranges, size_t ranges_len,
                         const uint8_t *features, size_t features_len, double stretch) {
@@ -323,11 +342,11 @@ void host_register_font(const uint8_t *path, size_t path_len, double family, dou
     CTFontManagerRegisterFontsForURL((__bridge CFURLRef)url, kCTFontManagerScopeProcess, NULL);
     NSArray *descs = CFBridgingRelease(CTFontManagerCreateFontDescriptorsFromURL((__bridge CFURLRef)url));
     HFontFace *face = [HFontFace new];
-    // The file's own descriptor stays as it is: @font-face usually names the family something
-    // else, and fontDescriptorWithFamily: on a descriptor that came from a file makes one
-    // CoreText can't resolve, which would silently fall back to the system font. The family is
-    // only a label anyway: face_for picks the face by the id stored here.
-    face.desc = descs.count > 0 ? descs[0] : [NSFont systemFontOfSize:12].fontDescriptor;
+    // @font-face usually names the family something else than the file does, and
+    // fontDescriptorWithFamily: on a descriptor that came from a file makes one CoreText can't
+    // resolve, which would silently fall back to the system font. The family is only a label
+    // anyway: face_for picks the face by the id stored here.
+    face.desc = face_descriptor(url, descs) ?: [NSFont systemFontOfSize:12].fontDescriptor;
     face.family = (int)family;
     face.lo = lo;
     face.hi = hi;
@@ -1231,7 +1250,7 @@ static NSFont *font_for(double size, double weight) {
         NSArray *cascadeList = language_cascade(f, info.lang);
         if (cascadeList != nil) attrs[(__bridge id)kCTFontCascadeListAttribute] = cascadeList;
       }
-      if (axes != nil && axes.count > 0) attrs[(__bridge id)kCTFontVariationAttribute] = axes;
+      if (axes != nil && axes.count > 0 && !hasLang) attrs[(__bridge id)kCTFontVariationAttribute] = axes;
       if (info.palette >= 0) {
         attrs[(__bridge id)kCTFontPaletteAttribute] = @(info.palette);
         if (info.paletteColors.count > 0) attrs[(__bridge id)kCTFontPaletteColorsAttribute] = info.paletteColors;
@@ -1239,6 +1258,16 @@ static NSFont *font_for(double size, double weight) {
       NSFontDescriptor *d = [NSFontDescriptor fontDescriptorWithFontAttributes:attrs];
       NSFont *withAttrs = [NSFont fontWithDescriptor:d size:size];
       if (withAttrs) f = withAttrs;
+      // A run with a language resolves its face through the system's per-language matching, and
+      // for a face that is not the page's first (Geist Mono beside Geist) that resolution drops
+      // the variation set above. The axes are added to the made font instead, which keeps them
+      // for every face.
+      if (withAttrs != nil && hasLang && axes != nil && axes.count > 0) {
+        NSFontDescriptor *variedDesc = [withAttrs.fontDescriptor fontDescriptorByAddingAttributes:
+          @{ (__bridge id)kCTFontVariationAttribute: axes }];
+        NSFont *varied = variedDesc != nil ? [NSFont fontWithDescriptor:variedDesc size:size] : nil;
+        if (varied != nil) f = varied;
+      }
     }
     // A family with no italic face gets one slanted at drawing time, which leaves the measured
     // advance alone, as a browser's synthetic oblique does.
