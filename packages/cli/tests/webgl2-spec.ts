@@ -108,6 +108,10 @@ const rows = [
   "bigblock-count 300",
   "bigblock-indices 300",
   "bigblock-error 0",
+  "compressed-u16-byte-off16 0",
+  "compressed-u16-byte-off8 1281",
+  "compressed-u32-byte-off16 0",
+  "compressed-u32-byte-off4-len4 1281",
 ];
 
 const app = join(dir, "spec");

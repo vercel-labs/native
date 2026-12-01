@@ -2328,7 +2328,12 @@ export class WebGL2RenderingContext {
                         format, type, pixels === null ? new Uint8Array(0) : viewBytes(pixels));
   }
 
-  /** The bytes a compressed upload sends: WebGL passes the view and an optional sub-range. */
+  /**
+   * The bytes a compressed upload sends: WebGL passes the view and an optional sub-range. Chrome
+   * reads the compressed entry points' srcOffset/srcLengthOverride as byte counts into the view
+   * (its views-with-offsets test and this host both do; the specification's prose says elements,
+   * but only Uint8Array is exercised there, where the two agree).
+   */
   private compressedView(data: GlView, srcOffset: number, srcLengthOverride: number): {
     bytes: Uint8Array; size: number;
   } {

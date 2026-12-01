@@ -458,3 +458,29 @@ drain();
 const bigIndices = gl.getActiveUniformBlockParameter(bigProgram, bigIndex, gl.UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES) as Uint32Array;
 row("bigblock-indices", bigIndices.length);
 row("bigblock-error", code());
+
+// --- compressed subranges are byte ranges, as Chrome 158 (and the Khronos views-with-offsets
+// test) treat them: a 16-byte tail selected from a Uint16Array/Uint32Array view is valid, and a
+// shorter range is refused, whatever the view's element type.
+function compressedTarget(): WebGLTexture {
+  const t = gl.createTexture()!;
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  return t;
+}
+const view16 = new Uint16Array(16).fill(0x1122);
+compressedTarget();
+gl.compressedTexImage2D(gl.TEXTURE_2D, 0, DXT5, 4, 4, 0, view16, 16);
+row("compressed-u16-byte-off16", code());
+drain();
+compressedTarget();
+gl.compressedTexImage2D(gl.TEXTURE_2D, 0, DXT5, 4, 4, 0, view16, 8);
+row("compressed-u16-byte-off8", code());
+drain();
+const view32 = new Uint32Array(8).fill(0x11223344);
+compressedTarget();
+gl.compressedTexImage2D(gl.TEXTURE_2D, 0, DXT5, 4, 4, 0, view32, 16);
+row("compressed-u32-byte-off16", code());
+drain();
+compressedTarget();
+gl.compressedTexImage2D(gl.TEXTURE_2D, 0, DXT5, 4, 4, 0, view32, 4, 4);
+row("compressed-u32-byte-off4-len4", code());
