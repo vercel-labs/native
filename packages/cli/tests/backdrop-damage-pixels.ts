@@ -51,10 +51,17 @@ html, body { margin: 0; width: ${W}px; height: ${H}px; overflow: hidden; backgro
 <div id="glass"><div id="n">0</div></div>
 <script type="module" src="app.ts"></script>
 </body></html>`);
-// One change, after the window has painted whole, and never again: the picture after it is the same
-// in both runs, so the two captures are comparable channel by channel.
+// One change, once the window has painted a few frames whole, and never again: the picture after it
+// is the same in both runs, so the two captures are comparable channel by channel. It is counted in
+// frames rather than milliseconds, because a loaded machine takes seconds to paint its first frame.
 writeFileSync(join(dir, "app.ts"), `const n = document.getElementById("n")!;
-setTimeout(() => { n.textContent = "7"; }, 1200);
+let k = 0;
+function tick(): void {
+  k++;
+  if (k === 8) n.textContent = "7";
+  if (k < 14) requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
 `);
 const exe = join(dir, "app");
 const b = spawnSync("node", ["compiler/cli.ts", "build", dir, "-o", exe], { encoding: "utf8" });
@@ -64,14 +71,17 @@ if (b.status !== 0) {
 }
 
 /** Runs the page, captures the window alone once the change is patched, and returns the log and PNG. */
-function capture(tag: string, env: Record<string, string>): { png: string; log: string } {
+function capture(tag: string, env: Record<string, string>, waitFor: string,
+                 settle: string): { png: string; log: string } {
   const png = join(dir, `${tag}.png`);
   const log = join(dir, `${tag}.log`);
   // The window is captured by its own number rather than off the screen: a shared display has other
-  // windows over it, and the test is about this window's pixels.
+  // windows over it, and the test is about this window's pixels. The capture waits for the frame
+  // the run is about (`waitFor`), with a ceiling, instead of for a fixed time.
   const script = `"${exe}" > "${log}" 2>&1 & pid=$!; ` +
     `for i in $(seq 1 80); do grep -q "native: window id " "${log}" && break; sleep 0.1; done; ` +
-    `sleep 2.4; ` +
+    `for i in $(seq 1 150); do grep -q "${waitFor}" "${log}" && break; sleep 0.2; done; ` +
+    `sleep ${settle}; ` +
     `id=$(sed -n 's/^native: window id //p' "${log}" | tail -1); ` +
     `screencapture -x -o -l"$id" "${png}"; ` +
     `kill $pid; wait $pid 2>/dev/null`;
@@ -82,8 +92,9 @@ function capture(tag: string, env: Record<string, string>): { png: string; log: 
 
 const damageOn = capture("on", {
   NATIVE_COMPOSITOR_STATS: "1", NATIVE_DAMAGE_STATS: "1", NATIVE_FRAME_TIMES: "1", NATIVE_WINDOW_ID: "1",
-});
-const damageOff = capture("off", { NATIVE_COMPOSITOR_STATS: "1", NATIVE_DAMAGE: "0", NATIVE_WINDOW_ID: "1" });
+}, "damage limited=1", "0.3");
+const damageOff = capture("off", { NATIVE_COMPOSITOR_STATS: "1", NATIVE_DAMAGE: "0", NATIVE_WINDOW_ID: "1" },
+  "native: window id ", "8");
 
 const patched = [...damageOn.log.matchAll(/native: composite damage /g)].length;
 const limited = [...damageOn.log.matchAll(/native: damage limited=1 /g)].length;
