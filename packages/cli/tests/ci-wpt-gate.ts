@@ -3,7 +3,7 @@
 //   npm test
 
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,6 +11,9 @@ import { fileURLToPath } from "node:url";
 const ROOT = fileURLToPath(new URL("../../..", import.meta.url));
 const SCRIPT = join(ROOT, "scripts", "ci", "wpt-gate.mjs");
 const dir = mkdtempSync(join(tmpdir(), "native-wpt-gate-"));
+const { knownErrorsFromBase } = await import(SCRIPT) as {
+  knownErrorsFromBase: (baseRef: string, cwd?: string) => { path: string; status: string }[];
+};
 
 let failed = 0;
 function check(name: string, ok: boolean, detail = ""): void {
@@ -24,12 +27,39 @@ function write(name: string, results: object[]): string {
   return path;
 }
 
-function gate(files: string[], baseline?: string, chrome?: string, extra: string[] = []): { status: number; text: string } {
+function gate(files: string[], baseline?: string, chrome?: string, extra: string[] = [], options: { cwd?: string; baseRef?: string } = {}): { status: number; text: string } {
   const args = [SCRIPT, "--results", ...files, ...extra];
   if (baseline !== undefined) args.push("--native-baseline", baseline);
   if (chrome !== undefined) args.push("--chrome-baseline", chrome);
-  const run = spawnSync(process.execPath, args, { encoding: "utf8" });
+  if (options.baseRef !== undefined) args.push("--base-ref", options.baseRef);
+  const env = { ...process.env, GITHUB_BASE_REF: options.baseRef ?? "" };
+  const run = spawnSync(process.execPath, args, { encoding: "utf8", cwd: options.cwd, env });
   return { status: run.status ?? 1, text: `${run.stdout}${run.stderr}` };
+}
+
+/** A repository whose canary commit holds the given results, or no results file for null. */
+function baseRepo(results: object[] | null): string {
+  const repo = mkdtempSync(join(tmpdir(), "native-wpt-base-"));
+  const git = (args: string[]) => {
+    const run = spawnSync("git", ["-C", repo, ...args], { encoding: "utf8" });
+    if (run.status !== 0) throw new Error(`${args.join(" ")}: ${run.stderr}`);
+    return run.stdout;
+  };
+  git(["init", "-q", "-b", "canary"]);
+  git(["config", "user.name", "test"]);
+  git(["config", "user.email", "test@example.com"]);
+  if (results === null) {
+    writeFileSync(join(repo, "README.md"), "base\n");
+  } else {
+    mkdirSync(join(repo, "packages", "cli", "wpt"), { recursive: true });
+    writeFileSync(join(repo, "packages", "cli", "wpt", "results.json"), JSON.stringify({ wpt: "pin", results }));
+  }
+  git(["add", "."]);
+  git(["commit", "-q", "-m", "base"]);
+  const head = git(["rev-parse", "HEAD"]).trim();
+  // The gate reads origin/<base>; point that ref at the commit without a network remote.
+  git(["update-ref", "refs/remotes/origin/canary", head]);
+  return repo;
 }
 
 const pass = (path: string) => ({ path, kind: "reftest", status: "pass" });
@@ -69,6 +99,48 @@ check("the summary names the build failure", built.text.toLowerCase().includes("
 const many = Array.from({ length: 100 }, (_, at) => pass(`p${at}.html`));
 many[0] = error("p0.html", "script threw");
 check("an error rate over the cap fails", gate([write("rate", many)], write("rate-baseline", many.map((r) => pass(String(r.path))))).status === 1);
+
+// Without a native baseline, the errors the base branch's committed results already record are
+// known. The gate reads the base commit, never the pull request's tree.
+const knownBase = baseRepo([pass("a.html"), error("known.html", "known crash")]);
+// A pull request can edit its own results.json; that must not widen the known list.
+writeFileSync(
+  join(knownBase, "packages", "cli", "wpt", "results.json"),
+  JSON.stringify({ results: [pass("a.html"), error("sneaky.html", "edited")] }),
+);
+const known = knownErrorsFromBase("canary", knownBase);
+check(
+  "known errors come from the base commit",
+  known.some((result) => result.path === "known.html") && !known.some((result) => result.path === "sneaky.html"),
+  JSON.stringify(known),
+);
+check("empty base results know no errors", knownErrorsFromBase("canary", baseRepo([])).length === 0);
+check("a base without results knows no errors", knownErrorsFromBase("canary", baseRepo(null)).length === 0);
+check("a bad base ref is not used", knownErrorsFromBase("--upload-pack=x", knownBase).length === 0);
+
+// The committed results are several megabytes; the git output must not be truncated.
+const padding = "x".repeat(600);
+const bigResults = Array.from({ length: 2000 }, (_, at) => ({ path: `p${at}.html`, kind: "reftest", status: "pass", reason: padding }));
+bigResults[0] = error("big-known.html", "known crash");
+check(
+  "a base results file over a megabyte is read in full",
+  knownErrorsFromBase("canary", baseRepo(bigResults)).some((result) => result.path === "big-known.html"),
+);
+
+const knownRun = write("known-run", [pass("a.html"), error("known.html", "known crash")]);
+const fallback = gate([knownRun], undefined, undefined, [], { cwd: knownBase, baseRef: "canary" });
+check("known errors from the base pass without a native baseline", fallback.status === 0, fallback.text);
+
+const sneakyRun = write("sneaky-run", [error("sneaky.html", "edited")]);
+const widened = gate([sneakyRun], undefined, undefined, [], { cwd: knownBase, baseRef: "canary" });
+check("a page a pull request adds to its own results is still a new error", widened.status === 1, widened.text);
+check("without a base ref the old behavior stands", gate([sneakyRun], undefined, undefined, []).status === 1);
+
+const missingFallback = gate([knownRun], undefined, undefined, [], { cwd: baseRepo(null), baseRef: "canary" });
+check("a base without results fails closed", missingFallback.status === 1, missingFallback.text);
+
+const buildFallback = gate([write("build-known-run", [error("known.html", "ERROR scriptc build failed")])], undefined, undefined, [], { cwd: knownBase, baseRef: "canary" });
+check("a build failure still fails with the fallback", buildFallback.status === 1, buildFallback.text);
 
 const merged = join(dir, "merged.json");
 const run = spawnSync(process.execPath, [SCRIPT, "--results", write("s1", [pass("a.html")]), write("s2", [pass("b.html")]), "--out", merged], { encoding: "utf8" });
