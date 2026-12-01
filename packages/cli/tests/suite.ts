@@ -40,6 +40,7 @@ export const FAST_TESTS: ReadonlySet<string> = new Set([
   "ci-fast-tier.ts",
   "ci-green-next.ts",
   "ci-suite-import.ts",
+  "ci-test-dev.ts",
   "ci-wpt-cli.ts",
   "cjs-vendoring.ts",
   "compositor-core.ts",

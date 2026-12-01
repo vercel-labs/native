@@ -2372,8 +2372,16 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   // leaves breakpoints in the executable. A release build ships without the symbol and debug
   // tables the linker keeps by default, which no app needs at run time: they are a tenth of a
   // small app's executable, and far more of a large one.
-  if (dev) scArgs.push("--optimization", "dev");
-  else scArgs.push("--strip");
+  // A test job can ask for the faster compile without changing what the build produces: scriptc
+  // compiles at -O0, but the executable is still stripped and every production decision below
+  // (bundling, the production NODE_ENV, the cache keys) stays the release one.
+  const posture = compilePosture(dev);
+  const fastCompile = posture === "fast";
+  if (posture === "dev") scArgs.push("--optimization", "dev");
+  else {
+    if (fastCompile) scArgs.push("--optimization", "dev");
+    scArgs.push("--strip");
+  }
   // A Windows app is a windowed program: without the GUI subsystem Windows opens a console
   // window behind it, which a page has no use for. Its output still goes to whatever handles it
   // was started with, which is how a headless run prints what its steps did.
@@ -2384,7 +2392,7 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   // than one only when SCRIPTC_LANES asks. A dev rebuild is the case that can use every core:
   // the window is waiting on it. An explicit setting from the environment still wins.
   const baseEnv = scriptcEnv();
-  const scEnv = dev && (baseEnv.SCRIPTC_LANES === undefined || baseEnv.SCRIPTC_LANES === "")
+  const scEnv = posture !== "release" && (baseEnv.SCRIPTC_LANES === undefined || baseEnv.SCRIPTC_LANES === "")
     ? { ...baseEnv, SCRIPTC_LANES: String(availableParallelism()) }
     : baseEnv;
   // The progress reader is the only consumer of scriptc's timing lines: without one, the run is
@@ -2500,11 +2508,14 @@ function appInfoFor(htmlPath: string, bundled: boolean): AppInfo | null {
   return info;
 }
 
+/** How a build compiles. A test job's NATIVE_TEST_DEV asks for the faster optimization only; the
+ *  build's production decisions (bundling, NODE_ENV, cache keys) stay the release ones. */
+export function compilePosture(dev: boolean, env: NodeJS.ProcessEnv = process.env): "dev" | "fast" | "release" {
+  if (dev) return "dev";
+  return env["NATIVE_TEST_DEV"] === "1" ? "fast" : "release";
+}
+
 export async function build(input: string, out: string | null, dev: boolean = false, release: boolean = false): Promise<BuildResult> {
-  // Tests that build through the compiler opt into the fast dev path: the CI test jobs set
-  // NATIVE_TEST_DEV=1 so a compiled test links the cached object shards and compiles at -O0,
-  // as `native dev` does. A release build still wins, so packaging tests keep their posture.
-  if (process.env["NATIVE_TEST_DEV"] === "1" && !release) dev = true;
   const t0 = performance.now();
   const htmlPath = htmlPathOf(input);
   const appDir = dirname(htmlPath);

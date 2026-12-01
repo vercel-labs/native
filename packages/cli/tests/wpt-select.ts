@@ -81,6 +81,7 @@ check("a selected runnable page is kept", keepResult("css/css-grid/a.html", "pas
 check("an unselected pass is dropped", !keepResult("css/css-grid/b.html", "pass", selected));
 check("a frontend error survives every slice", keepResult("css/css-grid/b.html", "error", selected));
 check("a crash survives every slice", keepResult("css/css-grid/b.html", "crash", selected));
+check("a pass that became a skip survives every slice", keepResult("css/css-grid/b.html", "skip", selected));
 
 const twoDirs = smokePages(
   [...many, ...many.map((p) => p.replace("css-grid", "css-text"))],

@@ -60,9 +60,10 @@ function byPath<T>(pathOf: (item: T) => string): (a: T, b: T) => number {
 }
 
 /** Whether a results entry belongs in a shard's report: selected runnable pages, plus every
- *  frontend error or crash, which are not runnable and must survive every slice. */
+ *  non-runnable verdict (skip, error, crash). A page that used to pass and became unsupported is a
+ *  skip, and dropping it would let the regression checker pass a real regression. */
 export function keepResult(path: string, status: string, selectedRunnable: ReadonlySet<string>): boolean {
-  return selectedRunnable.has(path) || status === "error" || status === "crash";
+  return selectedRunnable.has(path) || status === "error" || status === "crash" || status === "skip";
 }
 
 /** The pages of one shard: the sorted list taken round-robin, so even one directory splits evenly. */
