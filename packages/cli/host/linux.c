@@ -4370,28 +4370,10 @@ static int fill_path_covered(cairo_t *cr, double stroke_width) {
   long bw = ex - bx, bh = ey - by;
   // A box's fill is small; something larger is better painted directly than masked.
   if (bw <= 0 || bh <= 0 || bw * bh > 64L * 1024 * 1024) return 0;
-  // A shaped clip is applied as a mask of its own when the fill is composited, so filling through
-  // a mask on top of it multiplies two antialiased coverages and lightens the clip's edge where
-  // the fill colour shows against another colour. A fill in the colour the destination already
-  // holds cannot show that second coverage — any alpha of one colour over itself is that colour —
-  // so the mask stays exact there and is only used for that case. A rectangular clip multiplies
-  // by 0 or 1 only and is always safe.
-  cairo_rectangle_list_t *clip = cairo_copy_clip_rectangle_list(cr);
-  int rectangularClip = clip != NULL && clip->status == CAIRO_STATUS_SUCCESS;
-  if (clip != NULL) cairo_rectangle_list_destroy(clip);
-  if (!rectangularClip) {
-    double sr, sg, sb, sa;
-    if (cairo_pattern_get_rgba(src, &sr, &sg, &sb, &sa) != CAIRO_STATUS_SUCCESS) return 0;
-    cairo_surface_flush(target);
-    const unsigned char *tp = cairo_image_surface_get_data(target);
-    if (tp == NULL) return 0;
-    size_t tstride = (size_t)cairo_image_surface_get_stride(target);
-    long sx = bx + bw / 2, sy = by + bh / 2;
-    const unsigned char *px = tp + (size_t)sy * tstride + (size_t)sx * 4;
-    unsigned dr = px[2], dg = px[1], db = px[0];
-    unsigned fr = (unsigned)lround(sr * 255), fg = (unsigned)lround(sg * 255), fb = (unsigned)lround(sb * 255);
-    if (dr != fr || dg != fg || db != fb) return 0;
-  }
+  // A fill inside a shaped clip is composited through both coverages — the fill's own and the
+  // clip's — and that is what Chrome paints too: at a rounded corner coincident with its clip the
+  // arc's half-covered pixel comes out at about a quarter coverage, and the masked fill matches
+  // Chrome's pixel there while a direct fill (a single coverage) comes out visibly darker.
   cairo_surface_t *mask = cairo_image_surface_create(CAIRO_FORMAT_A8, (int)bw, (int)bh);
   if (cairo_surface_status(mask) != CAIRO_STATUS_SUCCESS) {
     cairo_surface_destroy(mask);
