@@ -23,7 +23,7 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const RUNTIME = join(ROOT, "runtime");
 
 /** A change to the host's generated sources bumps this: an old host answers nothing new. */
-export const DEV_HOST_VERSION = 7;
+export const DEV_HOST_VERSION = 8;
 
 /** The page the host compiles its placeholder tables from: an empty document. The dev data file
  *  replaces them before the first frame. */
