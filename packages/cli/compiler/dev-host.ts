@@ -331,8 +331,10 @@ export function devGlobalsSource(dir: string): { source: string; names: string[]
     }
   });
   // The page's inline handler attributes call this from island code: a compiled function that
-  // attaches the island's handler to the element the compiled tables' index names.
-  lines.push(`export { attachHandler } from ${JSON.stringify(runtimeModule("app.ts"))};`);
+  // attaches the island's handler to the element the compiled tables' index names. A local const
+  // like every other name: as a re-export, the island would see it as undefined.
+  lines.push(`import { attachHandler as attachHandler$app } from ${JSON.stringify(runtimeModule("app.ts"))};`);
+  lines.push("export const attachHandler = attachHandler$app;");
   return { source: lines.join("\n") + "\n", names };
 }
 
