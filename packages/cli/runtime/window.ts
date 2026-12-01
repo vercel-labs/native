@@ -270,6 +270,8 @@ export class History {
   /** Traversals queued but not yet run, and the direction they go. */
   private pending = 0;
   private pendingDirection = 0;
+  /** Bumped when the window is reused, so a traversal queued by the previous page does not run. */
+  private traversalEpoch = 0;
   /**
    * The first entry is recorded when the window is built, before a window opened at a route has
    * that route as its address. Until the first history call, the entry follows the address.
@@ -321,7 +323,10 @@ export class History {
     if (this.pending > 0 && this.pendingDirection !== direction) return;
     this.pending++;
     this.pendingDirection = direction;
+    const epoch = this.traversalEpoch;
     setTimeout(() => {
+      // A reused window cancelled this traversal. Do not touch the new page's queue.
+      if (epoch !== this.traversalEpoch) return;
       this.pending--;
       if (this.pending === 0) this.pendingDirection = 0;
       // The delta is applied when the task runs. A target outside the list is a
@@ -351,6 +356,16 @@ export class History {
   }
   back(): void { this.go(-1); }
   forward(): void { this.go(1); }
+  /** Drops the previous page's entries and cancels traversals still queued for it. */
+  reset(): void {
+    this.traversalEpoch++;
+    this.pending = 0;
+    this.pendingDirection = 0;
+    this.openingSealed = false;
+    this.scrollRestoration = "auto";
+    this.entries = [{ url: this.location.href, state: null }];
+    this.index = 0;
+  }
   /** The address a history call names, resolved against the current one; a call that names none
    *  keeps the current address. */
   private address(url?: string | null): string {
@@ -1069,6 +1084,9 @@ export class Window {
     // text fragment would otherwise leave the next page's identical set looking unchanged.
     loadFired = false;
     this.location.reset();
+    // The history object lives for the life of the window. A reused window is a new page, so the
+    // previous page's entries and any traversal still queued must not carry over.
+    this.history.reset();
   }
 
   private setHandler(type: string, fn: EventListener | null): void {

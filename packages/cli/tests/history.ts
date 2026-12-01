@@ -108,7 +108,27 @@ function runRows(base: string): void {
           history.go(-50);
           setTimeout(() => {
             const after = where() + "|" + (ev.filter((e) => e.startsWith("pop:")).join(",") || "none");
-            console.log(base + "||" + [pushed, frag, both, removed].join(";") + "||" + urls.join(";") + "||" + oor + ";" + after);
+            // Row: a reused window drops the previous page's entries and a traversal still queued.
+            history.scrollRestoration = "manual";
+            history.pushState({ n: 1 }, "", "/one");
+            history.pushState({ n: 2 }, "", "/two");
+            history.back();
+            window.reset();
+            let leaked = 0;
+            window.addEventListener("popstate", () => leaked++);
+            const restored = history.scrollRestoration;
+            const cleared = where() + "|" + String(history.length) + "|" + String(history.state) + "|" + restored;
+            history.back();
+            history.forward();
+            setTimeout(() => {
+              const stayed = where() + "|" + String(history.length) + "|" + String(history.state) + "|pops=" + String(leaked);
+              history.pushState({ n: 3 }, "", "/fresh");
+              history.back();
+              setTimeout(() => {
+                const fresh = where() + "|" + JSON.stringify(history.state);
+                console.log(base + "||" + [pushed, frag, both, removed].join(";") + "||" + urls.join(";") + "||" + oor + ";" + after + "||" + cleared + ";" + stayed + ";" + fresh);
+              }, 30);
+            }, 40);
           }, 30);
         }, 30);
       }, 20);
@@ -136,12 +156,13 @@ function run(env: Record<string, string> = {}, wait = "300"): string {
   return r.stdout.trim().split("\n").pop() ?? "";
 }
 
-const line = run();
+const line = run({}, "400");
 const chunks = line.split("||");
 const parts = (chunks[0] ?? "").split(";");
 const hash = (chunks[1] ?? "").split(";");
 const urls = (chunks[2] ?? "").split(";");
 const range = (chunks[3] ?? "").split(";");
+const reuse = (chunks[4] ?? "").split(";");
 
 check("a page starts with one entry and no state", parts[0] === "start=/index.html|1|null", parts[0]);
 check("pushState and replaceState build three entries and rewrite the last",
@@ -180,6 +201,13 @@ check("row range: an out-of-range go() stays put and does not fire popstate",
   range[0] === "/two/done|none", range[0]);
 check("row range: a further out-of-range go() after a real back does not clamp",
   range[1] === "/one|pop:/one", range[1]);
+
+check("row reuse: reset drops the previous page's entries and restoration",
+  reuse[0] === "/index.html|1|null|auto", reuse[0]);
+check("row reuse: a queued traversal and back/forward do not leak into the new page",
+  reuse[1] === "/index.html|1|null|pops=0", reuse[1]);
+check("row reuse: the new page's own back returns to its own first entry",
+  reuse[2] === "/index.html|null", reuse[2]);
 
 const opened = run({ NATIVE_WINDOW_URL: "file:///settings" }, "80");
 check("row opening: a window opened at a route records that route, not /index.html",
