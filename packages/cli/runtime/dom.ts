@@ -11034,6 +11034,9 @@ export function flushAutofocus(): boolean {
   if (list.length === 0) return false;
   doc.autofocusCandidates = [];
   for (const el of list) {
+    // The candidates are the active document's: a node a parse put in a document of its own is
+    // never the active document, however it got queued.
+    if (el.ownerDocument !== doc) continue;
     if (!el.isConnected) continue;
     // A candidate that is hidden or cannot take focus at this flush is dropped with the rest: it
     // does not wait for a later frame, though it still counts if it can take focus before the
