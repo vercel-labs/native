@@ -9734,6 +9734,13 @@ export class HTMLSelectElement extends HTMLElement {
     if (before !== undefined && before !== null) {
       const ref = before;
       if (ref instanceof HTMLOptionElement || ref instanceof HTMLOptGroupElement) {
+        // The reference belongs to this field's options: another select's option names nothing
+        // here, as a browser's add() answers with NotFoundError.
+        let owner: Node | null = ref.parentNode;
+        while (owner !== null && !(owner instanceof HTMLSelectElement)) owner = owner.parentNode;
+        if (owner !== this) {
+          throw new Error("NotFoundError: Failed to execute 'add' on 'HTMLOptionsCollection': The before element is not a child of this select.");
+        }
         const parent = ref.parentNode;
         if (parent !== null) parent.insertBefore(el, ref);
         return;
