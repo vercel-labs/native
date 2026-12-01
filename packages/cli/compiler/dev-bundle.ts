@@ -99,11 +99,20 @@ function writeScriptSources(built: AppBuild): string {
  * writes that bundle's sources from `built`. Each rebuild takes the build it is given, so an
  * edit to any of the page's scripts — a concatenated classic one included — is what runs next.
  */
+/** The app's JSX settings (tsconfig's names) as esbuild's options: the classic runtime's fragment is
+ *  esbuild's `jsxFragment`, which tsconfig calls `jsxFragmentFactory`. */
+export function esbuildJsx(jsx: ReturnType<typeof jsxSettings>):
+  | { jsx: "automatic"; jsxImportSource: string; jsxDev: boolean }
+  | { jsx: "transform"; jsxFactory: string; jsxFragment: string } {
+  return jsx.jsx !== "react"
+    ? { jsx: "automatic", jsxImportSource: jsx.jsxImportSource, jsxDev: jsx.jsx === "react-jsxdev" }
+    : { jsx: "transform", jsxFactory: jsx.jsxFactory, jsxFragment: jsx.jsxFragmentFactory };
+}
+
 export async function createScriptBundler(built: AppBuild): Promise<ScriptBundler> {
   const appDir = built.appDir;
   const entry = writeScriptSources(built);
   const jsx = jsxSettings(appDir, true);
-  const automatic = jsx.jsx !== "react";
   const bundle = join(appDir, ".native", "dev-bundle.js");
   let ctx: BuildContext | null = await context({
     entryPoints: [entry],
@@ -120,9 +129,7 @@ export async function createScriptBundler(built: AppBuild): Promise<ScriptBundle
     logLevel: "silent",
     absWorkingDir: appDir,
     define: { "process.env.NODE_ENV": '"development"' },
-    ...(automatic
-      ? { jsx: "automatic" as const, jsxImportSource: jsx.jsxImportSource, jsxDev: jsx.jsx === "react-jsxdev" }
-      : { jsx: "transform" as const, jsxFactory: jsx.jsxFactory, jsxFragmentFactory: jsx.jsxFragmentFactory }),
+    ...esbuildJsx(jsx),
   });
 
   return {
