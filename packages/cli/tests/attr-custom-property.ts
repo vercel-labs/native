@@ -29,13 +29,15 @@ const PAGE = `<!doctype html>
      takes its own fallback instead of the parent's value. */
   #pp { --z: 50px; }
   #cc { --z: attr(data-missing type(<length>)); width: var(--z, 7px); }
+  /* A property that reads a failing attr() through var() takes its fallback. */
+  #d { --a: attr(data-missing type(<length>)); --b: var(--a, 5px); width: var(--b); }
 </style></head><body>
 <div id="p" data-x="'parent'"><div id="c" data-x="'child'">c</div></div>
 <div id="s" data-y="'inline'">s</div>
 <div id="m">m</div>
 <div id="ref" data-x="'parent'">r</div>
 <div id="sref" data-y="'inline'">r</div>
-<div id="y">y</div>
+<div id="y">y</div><div id="d">d</div>
 <div id="pp"><div id="cc">c</div></div>
 <script>
   const before = (id: string): string => JSON.stringify(getComputedStyle(document.getElementById(id) as HTMLElement, "::before").content);
@@ -44,6 +46,7 @@ const PAGE = `<!doctype html>
   console.log("missing " + before("m"));
   console.log("unused " + String((document.getElementById("y") as HTMLElement).getBoundingClientRect().width));
   console.log("invalid " + String((document.getElementById("cc") as HTMLElement).getBoundingClientRect().width));
+  console.log("chain " + String((document.getElementById("d") as HTMLElement).getBoundingClientRect().width));
 </script>
 </body></html>`;
 
@@ -54,11 +57,14 @@ const EXPECTED_LOG = [
   "inherited true",
   "inline true",
   // No attribute, no fallback: the custom property is invalid and content is unset.
-  'missing "normal"',
+  // A missing untyped attr() is the empty string, so the custom property is valid and empty.
+  "missing " + JSON.stringify('""'),
   // The unused fallback leaves --x as 1px; the failing typed attr() leaves --z invalid so the
   // var() takes 7px rather than the parent's 50px.
   "unused 1",
   "invalid 7",
+  // --a is invalid, so --b's var() fallback gives 5px.
+  "chain 5",
 ];
 
 let failed = 0;

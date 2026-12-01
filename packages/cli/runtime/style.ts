@@ -1000,7 +1000,8 @@ function setCustom(out: Map<string, string>, prop: string, value: string,
 }
 
 /** Substitutes var() through the custom properties, invalidating the names a cycle reaches. */
-function resolveCustoms(raw: Map<string, string>, inherited: Map<string, string> | null): Map<string, string> {
+function resolveCustoms(raw: Map<string, string>, inherited: Map<string, string> | null,
+  attrSub?: (text: string) => string | null): Map<string, string> {
   const out = new Map<string, string>();
   if (inherited !== null) for (const [k, v] of inherited) out.set(k, v);
   const done = new Map<string, string>();
@@ -1040,8 +1041,20 @@ function resolveCustoms(raw: Map<string, string>, inherited: Map<string, string>
       invalid.add(name);
       return null;
     }
+    // An attr() is substituted here, on the value var() produced: an attr() in a fallback that was
+    // never used is gone by now, and one that cannot resolve makes the property guaranteed-invalid
+    // for everything that reads it, so their own var() fallbacks apply.
+    let value = substituted;
+    if (attrSub !== undefined && hasAttr(value)) {
+      const withAttrs = attrSub(value);
+      if (withAttrs === null) {
+        invalid.add(name);
+        return null;
+      }
+      value = withAttrs;
+    }
     // A value that comes out as a CSS-wide keyword after substitution behaves as the keyword.
-    const keyword = wideKeyword(substituted);
+    const keyword = wideKeyword(value);
     if (keyword === "inherit" || keyword === "unset") {
       const inheritedValue = inherited === null ? undefined : inherited.get(name);
       if (inheritedValue === undefined) {
@@ -1055,8 +1068,8 @@ function resolveCustoms(raw: Map<string, string>, inherited: Map<string, string>
       invalid.add(name);
       return null;
     }
-    done.set(name, substituted);
-    return substituted;
+    done.set(name, value);
+    return value;
   };
   for (const name of raw.keys()) {
     const value = resolve(name);
@@ -1171,23 +1184,12 @@ function collectCustoms(el: Element, runtime: RuntimeMatch[], parent: Node | nul
       }
     }
   }
-  // The values a keyframe run shows replace the cascade's own before the dependencies resolve.
-  if (animated !== null) for (const [name, value] of animated) raw.set(name, value);
-  const out = resolveCustoms(raw, inherited);
-  // attr() is substituted where the property is declared, after var() has been resolved: an attr()
-  // in a fallback that is never used is gone by now and cannot make the property invalid, and the
-  // attribute read is the declaring element's (or a generated box's originating element's).
-  for (const [name] of raw) {
-    const value = out.get(name);
-    if (value === undefined || !hasAttr(value)) continue;
-    const origin = el.pseudoKind === P.PE_NONE ? el : el.parentElement;
-    const sub = substituteAttrs(value, (n: string) => (origin === null ? null : origin.getAttribute(n)),
-      (t: string, x: string) => fitsSyntax(t, x));
-    // A value that cannot resolve is guaranteed-invalid: absent from here on, so a var() that reads
-    // it takes its own fallback and nothing inherits the parent's value in its place.
-    if (sub === null) out.delete(name);
-    else out.set(name, sub);
-  }
+  // attr() is substituted while the property resolves, so a property that reads it through var()
+  // sees the failure and takes its own fallback.
+  const origin = el.pseudoKind === P.PE_NONE ? el : el.parentElement;
+  const out = resolveCustoms(raw, inherited, (text: string) =>
+    substituteAttrs(text, (n: string) => (origin === null ? null : origin.getAttribute(n)),
+      (t: string, x: string) => fitsSyntax(t, x)));
   checkRegistered(out, fromParent);
   return out;
 }
