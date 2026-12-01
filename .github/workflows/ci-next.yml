@@ -1,0 +1,686 @@
+# The full next tier: the checks and example lanes that already gate next, plus every unit test,
+# every WPT batch, the launch apps and an advisory performance smoke. A passing push moves
+# green-next, the commit a prerelease or baseline may cut from.
+name: ci-next
+
+on:
+  push:
+    branches: [next]
+  pull_request:
+    branches: [next]
+  workflow_dispatch:
+    inputs:
+      refresh_chrome_baseline:
+        description: "Publish fresh WPT baselines with this run"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ci-next-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'push' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  select-examples:
+    runs-on: ubuntu-24.04
+    outputs:
+      shards: ${{ steps.select.outputs.shards }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Select the examples this change touches
+        id: select
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            git fetch --no-tags origin next
+            if git rev-parse -q --verify HEAD^2 >/dev/null; then PR_HEAD=HEAD^2; else PR_HEAD=HEAD; fi
+            MERGE_BASE=$(git merge-base origin/next "$PR_HEAD")
+            git diff --name-only "$MERGE_BASE" "$PR_HEAD" > "$RUNNER_TEMP/changed.txt"
+            node packages/cli/scripts/example-selection.ts --changed "$RUNNER_TEMP/changed.txt" \
+              --shards 4 --per-shard 1 --github-output "$GITHUB_OUTPUT"
+          else
+            printf 'shards<<EXAMPLE_SHARDS\n\n\n\n\nEXAMPLE_SHARDS\n' >> "$GITHUB_OUTPUT"
+          fi
+
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install the host's build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang lld pkg-config \
+            libcairo2-dev libfreetype-dev libfontconfig-dev libharfbuzz-dev \
+            libpng-dev libjpeg-dev libgif-dev libdbus-1-dev libasound2-dev \
+            libegl-dev libgl-dev libgl1-mesa-dri libsqlite3-dev fonts-dejavu-core
+          sudo apt-get clean
+      - run: pnpm install --frozen-lockfile
+      - name: Check example coverage
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            git fetch --no-tags origin next
+            if git rev-parse -q --verify HEAD^2 >/dev/null; then PR_HEAD=HEAD^2; else PR_HEAD=HEAD; fi
+            MERGE_BASE=$(git merge-base origin/next "$PR_HEAD")
+            git diff --name-only "$MERGE_BASE" "$PR_HEAD" > "$RUNNER_TEMP/changed.txt"
+            node packages/cli/scripts/example-coverage.ts --base "$MERGE_BASE" --changed "$RUNNER_TEMP/changed.txt"
+          else
+            node packages/cli/scripts/example-coverage.ts
+          fi
+      - run: pnpm turbo run typecheck
+      - run: pnpm turbo run lint
+      - run: pnpm turbo run build --filter=@native-sdk/cli --filter=@native-sdk/docs
+      - name: Check the quarantine for expired entries
+        run: node scripts/ci/ci-quarantine.mjs --check
+      - name: Run the pure-Node and C tests
+        working-directory: packages/cli
+        run: node tests/suite.ts --fast
+
+  linux-examples-shards:
+    needs: select-examples
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Make room for the example builds
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/.ghcup /usr/share/swift
+      - name: Install the host's build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang lld pkg-config \
+            libcairo2-dev libfreetype-dev libfontconfig-dev libharfbuzz-dev \
+            libpng-dev libjpeg-dev libgif-dev libdbus-1-dev libasound2-dev \
+            libegl-dev libgl-dev libgl1-mesa-dri libsqlite3-dev fonts-dejavu-core ffmpeg
+          sudo apt-get clean
+      - name: Restore the FFmpeg the Linux host decodes video with
+        id: ffmpeg-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: packages/cli/host/ffmpeg/prefix
+          key: ffmpeg-linux-x64-${{ hashFiles('packages/cli/host/ffmpeg/build.sh') }}
+      - name: Build the FFmpeg the Linux host decodes video with
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        working-directory: packages/cli
+        run: sh ./host/ffmpeg/build.sh
+      - name: Drop the FFmpeg build tree
+        run: rm -rf packages/cli/host/ffmpeg/build packages/cli/host/ffmpeg/src
+      - run: pnpm install --frozen-lockfile
+      - name: Read the compiler version
+        id: scriptc
+        working-directory: packages/cli
+        run: echo "version=$(node -p 'require("./node_modules/scriptc/package.json").version')" >> "$GITHUB_OUTPUT"
+      - name: Restore the compiler's object cache
+        id: scriptc-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/scriptc-cache
+          key: scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}
+          restore-keys: |
+            scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-
+      - name: Build and run the examples this shard covers
+        working-directory: packages/cli
+        env:
+          NATIVE_NO_CACHE: "1"
+          SCRIPTC_CACHE_DIR: ${{ runner.temp }}/scriptc-cache
+          SCRIPTC_LANES: "4"
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+          SHARDS: ${{ needs.select-examples.outputs.shards }}
+          SHARD_INDEX: ${{ matrix.shard }}
+          TIER: ${{ github.event_name == 'pull_request' && 'fast' || 'full' }}
+        run: |
+          if [ "$TIER" = fast ]; then
+            EXAMPLES=$(printf '%s\n' "$SHARDS" | sed -n "${SHARD_INDEX}p")
+            [ -n "$EXAMPLES" ] || exit 0
+            node tests/scratch.ts node tests/examples.ts $EXAMPLES
+          else
+            node tests/scratch.ts node tests/examples.ts --shard "$SHARD"
+          fi
+      - name: Save the compiler's object cache
+        if: github.event_name != 'pull_request' && matrix.shard == 1 && steps.scriptc-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/scriptc-cache
+          key: ${{ steps.scriptc-cache.outputs.cache-primary-key }}
+      - name: Save the FFmpeg prefix
+        if: github.event_name != 'pull_request' && matrix.shard == 1 && steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: packages/cli/host/ffmpeg/prefix
+          key: ${{ steps.ffmpeg-cache.outputs.cache-primary-key }}
+
+  linux-examples:
+    name: linux-examples
+    needs: linux-examples-shards
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every example shard passed
+        env:
+          SHARDS: ${{ needs.linux-examples-shards.result }}
+        run: test "$SHARDS" = success
+
+  macos-examples-shards:
+    if: github.event_name != 'pull_request'
+    runs-on: macos-15
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    env:
+      NATIVE_NO_CACHE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Read the compiler version
+        id: scriptc
+        working-directory: packages/cli
+        run: echo "version=$(node -p 'require("./node_modules/scriptc/package.json").version')" >> "$GITHUB_OUTPUT"
+      - name: Restore the compiler's object cache
+        id: scriptc-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/scriptc-cache
+          key: scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}
+          restore-keys: |
+            scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-
+      - name: Build and run this shard's examples
+        working-directory: packages/cli
+        env:
+          SCRIPTC_CACHE_DIR: ${{ runner.temp }}/scriptc-cache
+          SCRIPTC_LANES: "3"
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+        run: node tests/scratch.ts node tests/examples.ts --shard "$SHARD"
+      - name: Check the canvas drawing pixels
+        if: matrix.shard == 1
+        working-directory: packages/cli
+        env:
+          SCRIPTC_CACHE_DIR: ${{ runner.temp }}/scriptc-cache
+          SCRIPTC_LANES: "3"
+        run: node tests/scratch.ts node tests/suite.ts canvas
+      - name: Check the macOS unit tests
+        if: matrix.shard == 1
+        working-directory: packages/cli
+        env:
+          SCRIPTC_CACHE_DIR: ${{ runner.temp }}/scriptc-cache
+          SCRIPTC_LANES: "3"
+        run: node tests/suite.ts compositor-metal accessibility-ax backing-scale release-macos
+      - name: Save the compiler's object cache
+        if: github.event_name != 'pull_request' && matrix.shard == 1 && steps.scriptc-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/scriptc-cache
+          key: ${{ steps.scriptc-cache.outputs.cache-primary-key }}
+
+  macos-examples:
+    name: macos-examples
+    needs: macos-examples-shards
+    if: always() && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every macOS example shard passed
+        env:
+          SHARDS: ${{ needs.macos-examples-shards.result }}
+        run: test "$SHARDS" = success
+
+  windows-examples:
+    if: github.event_name != 'pull_request'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install zig
+        shell: pwsh
+        run: |
+          $version = "0.17.1"
+          $root = "$env:RUNNER_TEMP\zig-$version"
+          if (-not (Test-Path "$root\zig.exe")) {
+            Invoke-WebRequest -UseBasicParsing "https://ziglang.org/download/$version/zig-x86_64-windows-$version.zip" -OutFile "$env:RUNNER_TEMP\zig.zip"
+            Expand-Archive "$env:RUNNER_TEMP\zig.zip" -DestinationPath "$env:RUNNER_TEMP\zig-unpack" -Force
+            Move-Item "$env:RUNNER_TEMP\zig-unpack\zig-x86_64-windows-$version" $root
+          }
+          "$root" | Out-File -Append -FilePath $env:GITHUB_PATH
+          & "$root\zig.exe" version
+      - run: pnpm install --frozen-lockfile
+      - name: Compile the Windows host
+        working-directory: packages/cli
+        run: |
+          zig c++ -target x86_64-windows-gnu -c -O2 -Wall -fno-exceptions -fno-rtti host/windows.cpp -o host-check.obj
+          Remove-Item -Force -ErrorAction SilentlyContinue host-check.obj
+      - name: Build and run the examples the Windows host draws
+        working-directory: packages/cli
+        run: node tests/scratch.ts node tests/examples.ts counter article todo dashboard canvas webgl-cube webgl-texture
+      - name: Check the input method's composition
+        working-directory: packages/cli
+        run: node tests/ime.ts
+      - name: Check the accessibility tree over UI Automation
+        working-directory: packages/cli
+        run: node tests/uia.ts
+
+  next-unit-tests-linux:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install the host's build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang lld pkg-config \
+            libcairo2-dev libfreetype-dev libfontconfig-dev libharfbuzz-dev \
+            libpng-dev libjpeg-dev libgif-dev libdbus-1-dev libasound2-dev \
+            libegl-dev libgl-dev libgl1-mesa-dri libsqlite3-dev fonts-dejavu-core
+          sudo apt-get clean
+      - run: pnpm install --frozen-lockfile
+      - name: Read the compiler version
+        id: scriptc
+        working-directory: packages/cli
+        run: echo "version=$(node -p 'require("./node_modules/scriptc/package.json").version')" >> "$GITHUB_OUTPUT"
+      - name: Restore the compiler's object cache
+        id: scriptc-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/scriptc-cache
+          key: scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}
+          restore-keys: |
+            scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-
+      - name: Run this shard of the full suite
+        working-directory: packages/cli
+        env:
+          SCRIPTC_CACHE_DIR: ${{ runner.temp }}/scriptc-cache
+          SCRIPTC_LANES: "4"
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+        run: node tests/scratch.ts node tests/suite.ts --shard "$SHARD"
+      - name: Save the compiler's object cache
+        if: github.event_name != 'pull_request' && matrix.shard == 1 && steps.scriptc-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/scriptc-cache
+          key: ${{ steps.scriptc-cache.outputs.cache-primary-key }}
+
+  next-wpt-full:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install the host's build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang lld pkg-config \
+            libcairo2-dev libfreetype-dev libfontconfig-dev libharfbuzz-dev \
+            libpng-dev libjpeg-dev libgif-dev libdbus-1-dev libasound2-dev \
+            libegl-dev libgl-dev libgl1-mesa-dri libsqlite3-dev fonts-dejavu-core
+          sudo apt-get clean
+      - run: pnpm install --frozen-lockfile
+      - name: Restore the WPT checkout
+        id: wpt-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/native/wpt
+          key: wpt-checkout-${{ hashFiles('packages/cli/compiler/wpt-pin.ts', 'packages/cli/compiler/wpt.ts') }}
+      - name: Fetch the pinned WPT
+        working-directory: packages/cli
+        run: node compiler/cli.ts wpt fetch
+      - name: Read the compiler version
+        id: scriptc
+        working-directory: packages/cli
+        run: echo "version=$(node -p 'require("./node_modules/scriptc/package.json").version')" >> "$GITHUB_OUTPUT"
+      - name: Restore the compiler's object cache
+        id: scriptc-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/scriptc-cache
+          key: scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}
+          restore-keys: |
+            scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-
+      - name: Fetch the latest WPT baselines
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/wpt-baseline"
+          for prefix in wpt-results-linux wpt-chrome-baseline; do
+            id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" \
+              --jq "[.artifacts[] | select(.name | startswith(\"$prefix\")) | select(.expired == false)][0].id // empty")
+            [ -n "$id" ] || continue
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/$prefix.zip"
+            unzip -q -o "$RUNNER_TEMP/$prefix.zip" -d "$RUNNER_TEMP/wpt-baseline"
+          done
+      - name: Run this shard of every WPT directory
+        working-directory: packages/cli
+        env:
+          SCRIPTC_CACHE_DIR: ${{ runner.temp }}/scriptc-cache
+          SCRIPTC_LANES: "4"
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+        run: |
+          node compiler/cli.ts wpt run --set extended --shard "$SHARD" \
+            --batch 10 --jobs 2 --out "$RUNNER_TEMP/wpt-${{ matrix.shard }}.json"
+      - name: Check the WPT result
+        working-directory: packages/cli
+        env:
+          NATIVE_BASELINE: ${{ runner.temp }}/wpt-baseline/wpt-results-linux.json
+        run: |
+          baseline=()
+          [ -f "$NATIVE_BASELINE" ] && baseline+=(--native-baseline "$NATIVE_BASELINE")
+          CHROME_BASELINE=$(ls "$RUNNER_TEMP"/wpt-baseline/wpt-chrome-baseline*.json 2>/dev/null | head -1 || true)
+          [ -n "$CHROME_BASELINE" ] && baseline+=(--chrome-baseline "$CHROME_BASELINE")
+          node ../../scripts/ci/wpt-gate.mjs --results "$RUNNER_TEMP/wpt-${{ matrix.shard }}.json" \
+            "${baseline[@]}" --summary "$GITHUB_STEP_SUMMARY"
+      - name: Save the WPT checkout
+        if: matrix.shard == 1 && steps.wpt-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/native/wpt
+          key: ${{ steps.wpt-cache.outputs.cache-primary-key }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wpt-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/wpt-${{ matrix.shard }}.json
+          retention-days: 7
+
+  next-wpt-merge:
+    needs: next-wpt-full
+    if: always() && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wpt-shard-*
+          path: ${{ runner.temp }}/wpt-shards
+          merge-multiple: true
+      - name: Merge the shard results
+        run: |
+          files=("$RUNNER_TEMP"/wpt-shards/wpt-*.json)
+          node scripts/ci/wpt-gate.mjs --results "${files[@]}" --out "$RUNNER_TEMP/wpt-results-linux.json" \
+            --summary "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wpt-results-linux
+          path: ${{ runner.temp }}/wpt-results-linux.json
+          retention-days: 30
+
+  next-wpt-incremental:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    continue-on-error: ${{ github.event_name == 'pull_request' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        dir:
+          - css/css-position
+          - css/cssom-view
+          - css/css-display
+          - css/css-tables
+          - css/css-flexbox
+          - css/css-grid
+          - css/CSS2/normal-flow
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install the host's build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang lld pkg-config \
+            libcairo2-dev libfreetype-dev libfontconfig-dev libharfbuzz-dev \
+            libpng-dev libjpeg-dev libgif-dev libdbus-1-dev libasound2-dev \
+            libegl-dev libgl-dev libgl1-mesa-dri libsqlite3-dev fonts-dejavu-core
+          sudo apt-get clean
+      - run: pnpm install --frozen-lockfile
+      - name: Fetch WPT
+        working-directory: packages/cli
+        run: node compiler/cli.ts wpt fetch
+      - name: Verify incremental layout
+        working-directory: packages/cli
+        run: node scripts/wpt-verify-incremental.ts --jobs 2 ${{ matrix.dir }}
+
+  next-launch-video-apps:
+    if: github.event_name != 'pull_request'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Make room for the example builds
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/.ghcup /usr/share/swift
+          df -h /
+      - name: Install the host's build dependencies
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang lld pkg-config \
+            libcairo2-dev libfreetype-dev libfontconfig-dev libharfbuzz-dev \
+            libpng-dev libjpeg-dev libgif-dev libdbus-1-dev libasound2-dev \
+            libegl-dev libgl-dev libgl1-mesa-dri libsqlite3-dev fonts-dejavu-core ffmpeg
+          sudo apt-get clean
+      - name: Restore the FFmpeg the Linux host decodes video with
+        if: matrix.os == 'ubuntu-24.04'
+        id: ffmpeg-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: packages/cli/host/ffmpeg/prefix
+          key: ffmpeg-linux-x64-${{ hashFiles('packages/cli/host/ffmpeg/build.sh') }}
+      - name: Build the FFmpeg the Linux host decodes video with
+        if: matrix.os == 'ubuntu-24.04' && steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        working-directory: packages/cli
+        run: sh ./host/ffmpeg/build.sh
+      - name: Drop the FFmpeg build tree
+        if: matrix.os == 'ubuntu-24.04'
+        run: rm -rf packages/cli/host/ffmpeg/build packages/cli/host/ffmpeg/src
+      - run: pnpm install --frozen-lockfile
+      - name: Read the compiler version
+        id: scriptc
+        working-directory: packages/cli
+        run: echo "version=$(node -p 'require("./node_modules/scriptc/package.json").version')" >> "$GITHUB_OUTPUT"
+      - name: Restore the compiler's object cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/scriptc-cache
+          key: scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}
+          restore-keys: |
+            scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-
+      - name: Build and run the launch apps
+        working-directory: packages/cli
+        env:
+          SCRIPTC_CACHE_DIR: ${{ runner.temp }}/scriptc-cache
+          SCRIPTC_LANES: ${{ matrix.os == 'macos-15' && '3' || '4' }}
+        run: |
+          APPS=$(node -p 'require("../../scripts/ci/launch-apps.json").examples.join(" ")')
+          node tests/scratch.ts node tests/examples.ts $APPS
+
+  next-perf-smoke:
+    if: github.event_name != 'pull_request'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install the host's build dependencies
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang lld pkg-config \
+            libcairo2-dev libfreetype-dev libfontconfig-dev libharfbuzz-dev \
+            libpng-dev libjpeg-dev libgif-dev libdbus-1-dev libasound2-dev \
+            libegl-dev libgl-dev libgl1-mesa-dri libsqlite3-dev fonts-dejavu-core ffmpeg
+          sudo apt-get clean
+      - run: pnpm install --frozen-lockfile
+      - name: Build the CLI
+        run: pnpm turbo run build --filter=@native-sdk/cli
+      - name: Measure smoothness and compile time
+        env:
+          NATIVE_FRAME_TIMES: "1"
+        run: node scripts/gate/gate.mjs --only smoothness,compile --examples counter,ui-dashboard,canvas-particles,three-game,halyard
+
+  ci-next:
+    name: ci-next
+    needs:
+      - checks
+      - linux-examples
+      - macos-examples
+      - windows-examples
+      - next-unit-tests-linux
+      - next-wpt-full
+      - next-wpt-merge
+      - next-wpt-incremental
+      - next-launch-video-apps
+      - next-perf-smoke
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every required lane passed
+        env:
+          CHECKS: ${{ needs.checks.result }}
+          LINUX: ${{ needs.linux-examples.result }}
+          MACOS: ${{ needs.macos-examples.result }}
+          WINDOWS: ${{ needs.windows-examples.result }}
+          UNIT: ${{ needs.next-unit-tests-linux.result }}
+          WPT: ${{ needs.next-wpt-full.result }}
+          WPT_MERGE: ${{ needs.next-wpt-merge.result }}
+          INCREMENTAL: ${{ needs.next-wpt-incremental.result }}
+          LAUNCH: ${{ needs.next-launch-video-apps.result }}
+          PERF: ${{ needs.next-perf-smoke.result }}
+        run: |
+          echo "checks=$CHECKS linux=$LINUX macos=$MACOS windows=$WINDOWS unit=$UNIT wpt=$WPT merge=$WPT_MERGE incremental=$INCREMENTAL launch=$LAUNCH perf=$PERF"
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            for required in "$CHECKS" "$LINUX"; do
+              [ "$required" = success ] || { echo "required lane $required"; exit 1; }
+            done
+            echo "pull request scope: checks and linux examples"
+            exit 0
+          fi
+          for required in "$CHECKS" "$LINUX" "$MACOS" "$WINDOWS" "$UNIT" "$WPT" "$WPT_MERGE" "$LAUNCH"; do
+            [ "$required" = success ] || { echo "required lane $required"; exit 1; }
+          done
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$INCREMENTAL" != success ]; then
+            echo "incremental $INCREMENTAL"; exit 1
+          fi
+          case "$INCREMENTAL" in success|failure) ;; *) echo "incremental $INCREMENTAL"; exit 1 ;; esac
+          echo "advisory perf: $PERF"
+
+  green-next:
+    name: tag green-next
+    needs: ci-next
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/next' &&
+      needs.ci-next.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    concurrency:
+      group: green-next
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Move the green-next tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+        run: node scripts/green-next.mjs "$SHA"
