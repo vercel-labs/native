@@ -6,7 +6,7 @@ import { setIncrementalLayout } from "../layout/incremental.ts";
 import { viewport, absolutePosition } from "../layout.ts";
 import { hostOpen, hostViewWidth, hostViewHeight, hostSnapshot, hostSnapshotComposited, hostTitle, hostMenuSpec, hostWindowSetHidden, hostWindowSetFrame, hostPoll, hostImagesSettled, EV_NONE, KEY_TEXT, KEY_BACKSPACE, KEY_ENTER, KEY_LEFT, KEY_RIGHT, KEY_UP, KEY_DOWN, KEY_HOME, KEY_END, KEY_ESCAPE, KEY_TAB, KEY_DELETE, KEY_SELECT_ALL, KEY_COPY, KEY_CUT, KEY_PASTE, MOD_META, MOD_SHIFT, MOD_ALT, MOD_CTRL } from "../host.ts";
 import { imagesDecoding, pumpImages } from "../images.ts";
-import { dispatchLoad, messageDelivered, reportUncaughtError, requestQuit, runFrameCallbacks, windowBlurred, windowFocused, windowResized } from "../window.ts";
+import { dispatchLoad, messageDelivered, pendingTimers, reportUncaughtError, requestQuit, runFrameCallbacks, windowBlurred, windowFocused, windowResized } from "../window.ts";
 import { setClock } from "../animation.ts";
 import { keyDown, keyUp } from "./keyboard.ts";
 import { compositionCancel, compositionEnd, compositionUpdate } from "../composition.ts";
@@ -257,6 +257,9 @@ function runStep(step: string): void {
     process.exit(ok === 1 ? 0 : 1);
   } else if (verb === "paintstats") {
     console.log(`composited ${compositorStats.frames} fallbacks ${compositorStats.fallbacks}`);
+  } else if (verb === "timers") {
+    // timers: the timers the window still holds: those not fired and not cleared.
+    console.log(`timers ${pendingTimers()}`);
   } else if (verb === "contextmenu") {
     // contextmenu <selector>: the second button's press at the element's centre.
     const c = center(arg);
@@ -327,7 +330,7 @@ function runStep(step: string): void {
     const el = document.querySelector(arg);
     console.log(el instanceof HTMLInputElement ? el.value : el !== null ? el.textContent : "<none>");
   } else if (verb !== "") {
-    console.error(`native: unknown step '${step}' (use click, hover, contextmenu, drag, dropfiles, type, key, keydown, keyrepeat, keyup, compose, commit, cancelcompose, wheel, print, scrolltop, scrollleft, frame, resize, layout, menu, menuclick, focus, blur, hide, show, title, message, quit, wait, snapshotnow, snapshotcomposited, paintstats)`);
+    console.error(`native: unknown step '${step}' (use click, hover, contextmenu, drag, dropfiles, type, key, keydown, keyrepeat, keyup, compose, commit, cancelcompose, wheel, print, scrolltop, scrollleft, frame, resize, layout, menu, menuclick, focus, blur, hide, show, title, message, quit, wait, snapshotnow, snapshotcomposited, paintstats, timers)`);
     process.exit(1);
   }
   frame();
