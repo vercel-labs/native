@@ -179,8 +179,38 @@ export function customPropertyName(text: string): string | null {
  * left alone: it is text, not a reference. Null means a var() had no fallback either, so the
  * declaration is invalid at computed-value time.
  */
-export function substituteVars(value: string, lookup: (name: string) => string | undefined): string | null {
+/**
+ * `text` with the parentheses it leaves open closed at the end: CSS syntax closes a function
+ * left open when the value ends, so "var(--x, rgb(1, 2, 3)" is the same value as
+ * "var(--x, rgb(1, 2, 3))" to the parser.
+ */
+function closeParens(text: string): string {
+  let depth = 0;
+  let quote = "";
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote !== "") {
+      if (ch === quote) quote = "";
+      else if (ch === "\\") i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === "\\") { i++; continue; }
+    if (ch === "(") depth++;
+    else if (ch === ")") depth = Math.max(0, depth - 1);
+  }
+  let out = text;
+  while (depth-- > 0) out += ")";
+  return out;
+}
+
+export function substituteVars(text: string, lookup: (name: string) => string | undefined): string | null {
+  const value = closeParens(text);
   let out = "";
+  // A value may name another custom property twice, so 31 levels of `--v1: var(--v0) var(--v0)`
+  // double into gigabytes. Past this much text the value is invalid at computed-value time, as a
+  // browser treats a substitution it won't try to finish.
+  const tooBig = (): boolean => out.length > 1 << 20;
   let i = 0;
   // Whether the last text appended came from a var()'s value, so text after it needs a separator
   // wherever the two would otherwise merge into one token.
@@ -196,6 +226,7 @@ export function substituteVars(value: string, lookup: (name: string) => string |
     seam = text !== "";
   };
   while (i < value.length) {
+    if (tooBig()) return null;
     const ch = value[i];
     if (ch === '"' || ch === "'") {
       const end = skipString(value, i);
@@ -251,7 +282,7 @@ export function substituteVars(value: string, lookup: (name: string) => string |
     appendText(ch);
     i++;
   }
-  return out;
+  return out.length > (1 << 20) ? null : out;
 }
 
 /** Is `s[from..to)` a <declaration-value>: balanced, with no top-level `;` or `!`? */
@@ -285,7 +316,57 @@ function declarationValue(s: string, from: number, to: number): boolean {
       open.pop();
     } else if (open.length === 0 && (ch === ";" || ch === "!")) return false;
   }
-  return open.length === 0;
+  // A function left open when the value ends is closed there by CSS syntax, so "rgb(1, 2, 3" is
+  // a valid value; only a closing bracket that doesn't match is not.
+  return true;
+}
+
+/**
+ * `text` without its comments: a comment is no token of the value, so `1px /* hello *\/ red`
+ * stands for `1px red` when a var() substitutes it. A string's own `/*` stays as text.
+ */
+export function stripComments(text: string): string {
+  if (text.indexOf("/*") < 0) return text;
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '"' || ch === "'") {
+      const end = skipString(text, i);
+      out += text.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (ch === "\\") {
+      out += text.slice(i, i + 2);
+      i += 2;
+      continue;
+    }
+    // An unquoted url() is one token: what looks like a comment inside it is part of the URL.
+    // A quoted url() is walked normally, its string skipped whole.
+    if ((ch === "u" || ch === "U") && text.slice(i, i + 4).toLowerCase() === "url(" &&
+      (i === 0 || !nameChar(text[i - 1]))) {
+      let k = i + 4;
+      while (k < text.length && /\s/.test(text[k])) k++;
+      if (k >= text.length || (text[k] !== '"' && text[k] !== "'")) {
+        const close = text.indexOf(")", k);
+        const end = close < 0 ? text.length : close + 1;
+        out += text.slice(i, end);
+        i = end;
+        continue;
+      }
+    }
+    if (text.startsWith("/*", i)) {
+      const end = text.indexOf("*/", i + 2);
+      if (end < 0) break;
+      out += " ";
+      i = end + 2;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
 }
 
 /**
@@ -309,7 +390,14 @@ export function validDeclarationValue(value: string): boolean {
     if ((ch === "v" || ch === "V") && value.slice(i, i + 4).toLowerCase() === "var(" &&
       (i === 0 || (value[i - 1] !== "\\" && !nameChar(value[i - 1])))) {
       const close = closeOf(value, i + 3);
-      if (close < 0) return false;
+      if (close < 0) {
+        // The value ends inside this var() and CSS closes it there: the rest of the value is its
+        // argument, fallback included.
+        const inner = value.slice(i + 4);
+        const comma = commaOf(inner);
+        if (comma >= 0 && !validDeclarationValue(inner.slice(comma + 1).trim())) return false;
+        break;
+      }
       const inner = value.slice(i + 4, close);
       const comma = commaOf(inner);
       if (comma >= 0 && !validDeclarationValue(inner.slice(comma + 1).trim())) return false;

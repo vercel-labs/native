@@ -1,3 +1,4 @@
+import { svgDetach } from "./svg-detach.ts";
 import { textRunDependence } from "./text-runs.ts";
 // The DOM subset native supports. Anything not declared here is a type error at build time,
 // which is how unsupported DOM APIs get reported.
@@ -7,6 +8,7 @@ import { textRunDependence } from "./text-runs.ts";
 // box-shaped node, which for text is the anonymous box its run of text is formatted in.
 
 import * as P from "../shared/props.ts";
+import { NAMED_ENTITIES } from "../shared/entities.ts";
 import type { DateKind, SegmentDef } from "./date-times.ts";
 import {
   dateKindOf, segmentsFor, segmentValues,
@@ -817,6 +819,14 @@ export function dictStringOrNull(init: any, name: string): string | null {
   return String(v);
 }
 
+/** A DOMString argument, converted as WebIDL converts one: null and undefined become their
+ *  names, and anything else its string form (so an array argument joins with commas). */
+export function domStringArg(value: any): string {
+  if (value === null) return "null";
+  if (value === undefined) return "undefined";
+  return String(value);
+}
+
 /** One double member: WebIDL's ToNumber, which throws a TypeError for a non-finite result (NaN,
  *  an infinity, or a value that can't convert). */
 export function dictDouble(init: any, name: string, fallback: number): number {
@@ -1188,14 +1198,64 @@ export class EventTarget {
  *  the same class text on every frame, and the attribute is otherwise static. */
 const classNameLists: Map<string, string[]> = new Map();
 
+/** The ASCII whitespace a class name list separates its tokens with (HTML's space characters). */
+function isClassSpace(code: number): boolean {
+  return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d;
+}
+
+/** Splits a class name list into its tokens, as the DOM's space-separated tokens do: only ASCII
+ *  whitespace separates them, so a tab or a form feed is as good as a space, while a non-breaking
+ *  space or a line separator is part of the name. */
 function classNamesOf(value: string): string[] {
   const hit = classNameLists.get(value);
   if (hit !== undefined) return hit;
   const names: string[] = [];
-  for (const n of value.split(" ")) if (n !== "" && names.indexOf(n) < 0) names.push(n);
+  let start = -1;
+  for (let i = 0; i <= value.length; i++) {
+    const space = i === value.length || isClassSpace(value.charCodeAt(i));
+    if (space) {
+      if (start >= 0) {
+        const n = value.slice(start, i);
+        if (names.indexOf(n) < 0) names.push(n);
+        start = -1;
+      }
+    } else if (start < 0) {
+      start = i;
+    }
+  }
   if (classNameLists.size > 512) classNameLists.clear();
   classNameLists.set(value, names);
   return names;
+}
+
+/** Whether two class names match under the quirks-mode rule, which folds ASCII letters only (the
+ *  Kelvin sign and other non-ASCII lookalikes stay distinct). */
+function sameClassName(a: string, b: string, fold: boolean): boolean {
+  if (a === b) return true;
+  if (!fold || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    let x = a.charCodeAt(i);
+    let y = b.charCodeAt(i);
+    if (x >= 65 && x <= 90) x += 32;
+    if (y >= 65 && y <= 90) y += 32;
+    if (x !== y) return false;
+  }
+  return true;
+}
+
+/** Whether an element carries every class a getElementsByClassName query names. */
+function elementHasClasses(el: Element, arg: string, fold: boolean): boolean {
+  const want = classNamesOf(arg);
+  // No class name in the query (an empty string, or only whitespace) matches nothing at all.
+  if (want.length === 0) return false;
+  const attr = el.getAttribute("class");
+  const have = attr === null ? classNamesOf("") : classNamesOf(attr);
+  for (const w of want) {
+    let found = false;
+    for (const h of have) if (sameClassName(h, w, fold)) { found = true; break; }
+    if (!found) return false;
+  }
+  return true;
 }
 
 export class DOMTokenList {
@@ -1339,6 +1399,42 @@ export class DOMTokenList {
   }
   toString(): string {
     return this.value;
+  }
+}
+
+/**
+ * An element's `focusgroup` tokens, as Chrome's `focusGroup` reports them: a DOMTokenList bound to
+ * the attribute, so a change to a token writes the attribute and a change to the attribute is read
+ * again.
+ */
+export class FocusGroupTokenList extends DOMTokenList {
+  el: Element | null = null;
+  /** Set while this list writes the attribute itself, so the write is not read back as a change. */
+  writing: boolean = false;
+
+  refresh(): void {
+    const text = this.el === null ? "" : (this.el.getAttribute("focusgroup") ?? "");
+    if (text !== this.value) super.setValue(text);
+  }
+  private write(): void {
+    const el = this.el;
+    if (el === null) return;
+    this.writing = true;
+    el.setAttribute("focusgroup", this.value);
+    this.writing = false;
+  }
+  setValue(value: string): void { super.setValue(value); this.write(); }
+  add(...tokens: string[]): void { super.add(...tokens); this.write(); }
+  remove(...tokens: string[]): void { super.remove(...tokens); this.write(); }
+  toggle(token: string, force?: boolean): boolean {
+    const on = super.toggle(token, force);
+    this.write();
+    return on;
+  }
+  replace(token: string, newToken: string): boolean {
+    const replaced = super.replace(token, newToken);
+    this.write();
+    return replaced;
   }
 }
 
@@ -2119,11 +2215,28 @@ export class Node extends EventTarget {
   static readonly ATTRIBUTE_NODE = 2;
   static readonly TEXT_NODE = 3;
   static readonly CDATA_SECTION_NODE = 4;
+  static readonly ENTITY_REFERENCE_NODE = 5;
+  static readonly ENTITY_NODE = 6;
   static readonly PROCESSING_INSTRUCTION_NODE = 7;
   static readonly COMMENT_NODE = 8;
   static readonly DOCUMENT_NODE = 9;
   static readonly DOCUMENT_TYPE_NODE = 10;
   static readonly DOCUMENT_FRAGMENT_NODE = 11;
+  static readonly NOTATION_NODE = 12;
+  // WebIDL puts an interface's constants on its prototype as well as its interface object, and
+  // pages read them off a node (`child.ELEMENT_NODE`).
+  get ELEMENT_NODE(): number { return 1; }
+  get ATTRIBUTE_NODE(): number { return 2; }
+  get TEXT_NODE(): number { return 3; }
+  get CDATA_SECTION_NODE(): number { return 4; }
+  get ENTITY_REFERENCE_NODE(): number { return 5; }
+  get ENTITY_NODE(): number { return 6; }
+  get PROCESSING_INSTRUCTION_NODE(): number { return 7; }
+  get COMMENT_NODE(): number { return 8; }
+  get DOCUMENT_NODE(): number { return 9; }
+  get DOCUMENT_TYPE_NODE(): number { return 10; }
+  get DOCUMENT_FRAGMENT_NODE(): number { return 11; }
+  get NOTATION_NODE(): number { return 12; }
 
   nodeType: number = 0;
   /**
@@ -2871,8 +2984,11 @@ export class Node extends EventTarget {
     return s === "" ? this.ownText : s;
   }
   set textContent(value: any) {
+    // DOMString: whatever is assigned becomes text, a number included, and null is the empty
+    // string.
+    const text = value === null || value === undefined ? "" : String(value);
     if (this.nodeType === 3 || this.nodeType === 8) {
-      this.setText(value);
+      this.setText(text);
       return;
     }
     // As in a browser, ::before and ::after survive: they're generated from style, not content.
@@ -2891,8 +3007,8 @@ export class Node extends EventTarget {
     this.kids = pseudo;
     this.ownText = "";
     let fresh: Text | null = null;
-    if (value !== "") {
-      const t = new Text(value);
+    if (text !== "") {
+      const t = new Text(text);
       t.parentNode = this;
       // The text follows the marker and ::before, and comes before ::after.
       let at = 0;
@@ -3101,11 +3217,20 @@ export class Node extends EventTarget {
       throw new TypeError("Failed to execute 'moveBefore': 2 arguments required, but only 1 present.");
     }
     if (n.parentNode === this) {
-      // Already here: move within the child list.
-      this.insertBefore(n, child);
+      // Already here: move within the child list. The insert takes the node out and puts it back
+      // in one step, so it is the same state-preserving move as a cross-parent one.
+      const wasMoving = atomicMove;
+      atomicMove = true;
+      try { this.insertBefore(n, child); } finally { atomicMove = wasMoving; }
       return n;
     }
-    if (n.parentNode !== null) n.parentNode.removeChild(n);
+    if (n.parentNode !== null) {
+      // The node keeps its state through the move, the focus it holds included: the removal it
+      // takes in passing is not an element leaving the page.
+      const wasMoving = atomicMove;
+      atomicMove = true;
+      try { n.parentNode.removeChild(n); } finally { atomicMove = wasMoving; }
+    }
     this.insertBefore(n, child);
     return n;
   }
@@ -3168,9 +3293,16 @@ export class Node extends EventTarget {
       child.scrollMarkers = [];
     }
     noteChildList(this, [], [child], prev, next);
+    // Focus doesn't survive the element leaving the page: a browser unfocuses it, and the page's
+    // active element falls back to the body. A move keeps it (see moveBefore).
+    if (!atomicMove && wasConnected && focusState.el !== null && !focusState.el.isConnected) setFocus(null);
     // A popover that leaves the document closes, going away from the screen it was on.
     if (wasConnected && openPopoverCount > 0) hidePopoversIn(child);
+    // A dialog that leaves it drops off the top layer, its backdrop with it. A move keeps it
+    // there: moveBefore() carries the state of the subtree it moves.
+    if (!atomicMove && wasConnected && topLayer.length > 0) dropTopLayerIn(child);
     if (wasConnected && CUSTOM_DEFS > 0) disconnectedSubtree(child);
+    if (wasConnected && svgDetach.fn !== null) svgDetach.fn(child);
     // A transition doesn't survive the element leaving the document: it is canceled there.
     if (wasConnected) cancelTransitionOnDetach(child);
     noteStructureChange(this);
@@ -3263,7 +3395,9 @@ export class Node extends EventTarget {
     this.kids = pseudo;
     this.ownText = "";
     if (wasConnected && openPopoverCount > 0) for (const c of removed) hidePopoversIn(c);
+    if (wasConnected && topLayer.length > 0) for (const c of removed) dropTopLayerIn(c);
     if (wasConnected && CUSTOM_DEFS > 0) for (const c of removed) disconnectedSubtree(c);
+    if (wasConnected && svgDetach.fn !== null) for (const c of removed) svgDetach.fn(c);
     // One childList record carries both sides: replace all is a single mutation, as a browser
     // reports it (removedChildren and addedChildren together), so inserting the new nodes one by
     // one through appendChild would report one record per node instead.
@@ -3923,6 +4057,8 @@ const COLL_TABLE_ROWS = 10;
 const COLL_SECTION_ROWS = 11;
 const COLL_ROW_CELLS = 12;
 const COLL_TABLE_SECTIONS = 13;
+// getElementsByTagNameNS: the argument holds the namespace, then "\0", then the local name.
+const COLL_NS = 14;
 
 const HTML_NS = "http://www.w3.org/1999/xhtml";
 
@@ -3944,6 +4080,10 @@ function refreshLiveCollections(): void {
 /** Forgets the collections of the page that just ended (the WPT runner reuses the process). */
 export function clearLiveCollections(): void {
   liveHead = null;
+  // A page's user activation is the page's: the runner's next page starts with no gesture behind
+  // it, as navigator.userActivation.hasBeenActive then reports.
+  activationEver = false;
+  activationAt = -1;
   // The labels lists a page handed out belong to that page: a runner's next page starts with
   // none, so a previous page's controls are not retained and refreshed on every mutation.
   labelLists.clear();
@@ -4045,11 +4185,25 @@ function collectionMatches(el: Element, kind: number, arg: string, root: Node): 
   if (kind === COLL_SCRIPT) return el.localName === "script";
   if (kind === COLL_APPLET) return el.localName === "applet";
   if (kind === COLL_CLASS) {
-    // Every class in the list is required, however the argument space-separated them.
-    for (const n of arg.split(" ")) if (n !== "" && !el.classList.contains(n)) return false;
-    return true;
+    // Every class in the list is required, however the argument's ASCII whitespace separated
+    // them. In a quirks document the names compare ASCII case-insensitively.
+    return elementHasClasses(el, arg, isQuirks());
   }
-  return el.getAttribute("name") === arg;
+  if (kind === COLL_NS) {
+    const cut = arg.indexOf("\u0000");
+    const ns = arg.slice(0, cut);
+    const local = arg.slice(cut + 1);
+    // "*" is any namespace; the empty string is the null namespace, which HTML elements don't
+    // have (their namespace is the HTML one).
+    if (ns !== "*" && (ns === "" ? el.namespaceURI !== null : el.namespaceURI !== ns)) return false;
+    if (local === "*") return true;
+    if (el.localName === local) return true;
+    // An HTML element's local name is lower case, and the query may name it either way.
+    return el.namespaceURI === HTML_NS && el.localName === local.toLowerCase();
+  }
+  // A name is an HTML attribute: an element in a foreign namespace (MathML, SVG) carrying the
+  // same attribute is not in the document's name list.
+  return el.namespaceURI === HTML_NS && el.getAttribute("name") === arg;
 }
 
 /** Adds every matching element under `node`, in document order. `root` stays the element the
@@ -4128,6 +4282,9 @@ let capturedElement: Element | null = null;
 let capturedPointerId = -1;
 
 /** Records a host press or release: a capture is only possible while the pointer is down. */
+/** True while an atomic move takes its node out of its old parent: the node keeps its state. */
+let atomicMove = false;
+
 export function notePointerActive(id: number, active: boolean): void {
   const i = activePointers.indexOf(id);
   if (active === (i >= 0)) return;
@@ -4463,6 +4620,51 @@ function makeClassList(el: Element): DOMTokenList {
   return list;
 }
 
+/** The focusgroup token list, bound to the element and its focusgroup attribute. */
+function makeFocusGroupList(el: Element): FocusGroupTokenList {
+  const list = new FocusGroupTokenList();
+  list.el = el;
+  list.owner = el;
+  return list;
+}
+
+/** Whether a box is rendered: nothing above it, or on it, says display: none or hides its
+ *  contents with content-visibility. A picker can't open for a field the page doesn't draw. */
+function isBeingRendered(el: Element): boolean {
+  // A detached box is not rendered at all, and a shadow tree's box is rendered as its host is.
+  if (!el.isConnected) return false;
+  // A call from a page's script can come before the frame that would compute its styles, and a
+  // style it just wrote is only laid out then: read the page as a browser has when the call runs.
+  flushLayoutHook();
+  let n: Node | null = el;
+  while (n !== null) {
+    if (n instanceof Element) {
+      if (n.sv[P.P_DISPLAY] === P.D_NONE) return false;
+      if (n !== el && n.sv[P.P_CONTENT_VISIBILITY] === P.CV_HIDDEN) return false;
+    }
+    // A shadow tree's root has no parent: what contains it is its host, whose own rendering
+    // decides.
+    if (n instanceof ShadowRoot) { n = n.host; continue; }
+    n = n.parentNode;
+  }
+  return true;
+}
+
+/** Whether `el` is an option a list box draws, which takes focus itself in a browser: a click or
+ *  a script puts the active element on the option. A menu's options are only drawn in its picker. */
+function optionInListBox(el: Element): boolean {
+  if (!(el instanceof HTMLOptionElement)) return false;
+  // Nothing in an inert subtree takes focus, and a disabled field, disabled group or disabled
+  // option takes no focus either.
+  if (el.inertRoot() !== null) return false;
+  let p: Node | null = el.parentNode;
+  while (p !== null && !(p instanceof HTMLSelectElement)) {
+    if (p instanceof HTMLOptGroupElement && p.disabled) return false;
+    p = p.parentNode;
+  }
+  return p !== null && p.isListBox && !p.disabled && !el.disabled;
+}
+
 export class Element extends Node {
   get [Symbol.toStringTag](): string { return "Element"; }
   namespaceURI: string | null = "http://www.w3.org/1999/xhtml";
@@ -4470,6 +4672,10 @@ export class Element extends Node {
   prefix: string | null = null;
   protected idValue: string;
   readonly classList: DOMTokenList = makeClassList(this);
+  /** The element's focusgroup tokens, as the `focusgroup` attribute spells them. */
+  readonly focusGroup: DOMTokenList = makeFocusGroupList(this);
+  /** The item this focusgroup segment last held, so Tab comes back to it (see app/focusgroup.ts). */
+  fgMemory: Element | null = null;
 
   /** The length of an SVG <path>'s outline in user units, as `getTotalLength()` reports it.
    *  Any other element has no path and answers 0. */
@@ -4558,7 +4764,10 @@ export class Element extends Node {
     if (value !== "") this.recordSlotAttribute("id");
     if (this.dynamic) this.rulesStale = true;
     noteAttribute(this, "id", old);
-    invalidateStyle();
+    // A detached node's id can't be named by any rule of the page it isn't in yet: the insertion
+    // styles its subtree then. Parsing markup that carries ids (an <svg>'s <defs>, say) would
+    // otherwise restyle the whole page for each one.
+    if (this.isConnected) invalidateStyle();
   }
 
   /**
@@ -5111,6 +5320,12 @@ export class Element extends Node {
     this.removeAttribute(attr.name);
     return attr;
   }
+  /** Reads the focusgroup attribute into the token list after a script changed the attribute. */
+  syncFocusGroup(): void {
+    const list = this.focusGroup as FocusGroupTokenList;
+    if (!list.writing) list.refresh();
+  }
+
   setAttribute(name: string, value: any): void {
     const key = this.attrKey(name);
     if (key === "") {
@@ -5142,6 +5357,8 @@ export class Element extends Node {
         if (this.isConnected) invalidateStyleOf(this);
         noteSheetAttr(this, key, text);
         if (key === "for") refreshAllLabels();
+        if (key === "focusgroup") this.syncFocusGroup();
+        if (key === "autofocus" && this.isConnected) queueAutofocus(this);
       }
     }
   }
@@ -5167,6 +5384,7 @@ export class Element extends Node {
         noteOtherIdentityChange(this);
         if (this.isConnected) invalidateStyleOf(this);
         noteSheetAttr(this, key, null);
+        if (key === "focusgroup") this.syncFocusGroup();
       }
       const namespaced = this.nsAttributeNamed(key);
       if (namespaced !== null && this.nsAttrs !== null) {
@@ -5291,11 +5509,11 @@ export class Element extends Node {
     return markupOfChildren(this);
   }
   set innerHTML(html: string) {
-    this.replaceChildren(...parseFragment(html));
+    this.replaceChildren(...parseFragment(html, this));
   }
   /** Parses markup that may hold declarative shadow roots, replacing this element's children. */
   setHTMLUnsafe(html: string): void {
-    const nodes = parseFragment(String(html));
+    const nodes = parseFragment(String(html), this);
     const keep: Node[] = [];
     for (const n of nodes) {
       if (n instanceof HTMLTemplateElement && adoptDeclarative(this, n)) continue;
@@ -5320,7 +5538,7 @@ export class Element extends Node {
   set outerHTML(html: string) {
     const parent = this.parentNode;
     if (parent === null) throw new Error("NoModificationAllowedError: the element has no parent");
-    const nodes = parseFragment(html);
+    const nodes = parseFragment(html, parent instanceof Element ? parent : null);
     const at = parent.kids.indexOf(this);
     parent.removeChild(this);
     for (let i = 0; i < nodes.length; i++) {
@@ -5333,7 +5551,14 @@ export class Element extends Node {
   }
 
   insertAdjacentHTML(where: string, html: string): void {
-    this.insertAdjacent(where, parseFragment(html), true);
+    // The fragment is parsed against the element the new nodes become children of: this element,
+    // or its parent when they go beside it, as HTML's insertAdjacentHTML resolves its context.
+    const position = where.toLowerCase();
+    let context: Element | null = this;
+    if (position === "beforebegin" || position === "afterend") {
+      context = this.parentNode instanceof Element ? (this.parentNode as Element) : null;
+    }
+    this.insertAdjacent(where, parseFragment(html, context), true);
   }
   insertAdjacentElement(where: string, element: Element): Element | null {
     return this.insertAdjacent(where, [element], false) === null ? null : element;
@@ -6004,6 +6229,9 @@ export class Element extends Node {
     if (tag === "a" || tag === "area") return this.hasAttribute("href") && !this.hasAttribute("disabled");
     if (tag === "input" || tag === "select" || tag === "textarea" || tag === "button" ||
       tag === "iframe" || tag === "summary") return !this.hasAttribute("disabled");
+    // An open dialog takes the focus, which is where its focusing steps put it when nothing
+    // inside can take it.
+    if (tag === "dialog") return this.hasAttribute("open");
     return false;
   }
 
@@ -6041,7 +6269,8 @@ export class Element extends Node {
    * the ring, and anything else shows it when the last interaction came from the keyboard.
    */
   focus(options?: { preventScroll?: boolean; focusVisible?: boolean }): void {
-    if (this.isFocusable) setFocus(this, options?.focusVisible);
+    // An element outside the document takes no focus; a browser leaves the active element alone.
+    if ((this.isFocusable || optionInListBox(this)) && this.isConnected) setFocus(this, options?.focusVisible);
   }
   blur(): void {
     if (focusState.el === this) setFocus(null);
@@ -6080,14 +6309,14 @@ export class Element extends Node {
     return new HTMLCollection(this, COLL_TAG, name.toLowerCase());
   }
   /** The descendants carrying every one of the space-separated class names. */
-  getElementsByClassName<T extends Element = Element>(names: string): HTMLCollectionOf<T> {
-    return new HTMLCollection(this, COLL_CLASS, names);
+  getElementsByClassName<T extends Element = Element>(names: string): HTMLCollectionOf<T>;
+  getElementsByClassName<T extends Element = Element>(names: any): HTMLCollectionOf<T>;
+  getElementsByClassName<T extends Element = Element>(names: any): HTMLCollectionOf<T> {
+    return new HTMLCollection(this, COLL_CLASS, domStringArg(names));
   }
   /** The descendants in the namespace and with the local name; "*" is a wildcard for either. */
-  getElementsByTagNameNS(namespace: string, localName: string): Element[] {
-    const out: Element[] = [];
-    for (const c of this.kids) collectByTag(c, namespace, localName, out);
-    return out;
+  getElementsByTagNameNS(namespace: string, localName: string): HTMLCollectionOf<Element> {
+    return new HTMLCollection(this, COLL_NS, namespace + "\u0000" + localName);
   }
 
   /**
@@ -7349,11 +7578,66 @@ export class HTMLDetailsElement extends HTMLElement {
   }
 }
 
+/** The element a dialog took the focus from, for close() to give it back. */
+const DIALOG_PREVIOUS = new WeakMap<HTMLDialogElement, Element | null>();
+
+/**
+ * The focusing steps a dialog runs when show() or showModal() opens it: the dialog itself when
+ * it carries an autofocus attribute, else the first descendant with one that can take the focus,
+ * else the first descendant Tab reaches, else the first that can take the focus at all, else the
+ * dialog itself. A dialog that is inert, hidden or without a box runs none and changes nothing,
+ * and the focus keeps where it had been.
+ */
+function dialogFocusingSteps(d: HTMLDialogElement): void {
+  // The box decides whether the dialog and its children can take the focus at all, and the style
+  // of the newly open dialog is not worked out yet.
+  flushLayoutHook();
+  if (d.inertRoot() !== null || hiddenByStyle(d) || !isRenderedForFocus(d)) return;
+  const focusable: Element[] = [];
+  const keyboardFocusable: Element[] = [];
+  let autofocus: Element | null = null;
+  const walk = (n: Node): void => {
+    for (const k of n.kids) {
+      if (!k.isElementNode || k.pseudoKind !== P.PE_NONE) continue;
+      const el = k as Element;
+      if (el.sv[P.P_DISPLAY] === P.D_NONE) continue;
+      if (el.isFocusable && isRenderedForFocus(el)) {
+        focusable.push(el);
+        if (el.isTabbable) keyboardFocusable.push(el);
+        if (autofocus === null && el.hasAttribute("autofocus")) autofocus = el;
+      }
+      walk(el);
+    }
+  };
+  walk(d);
+  const from = focusState.el;
+  if (from === null || (from !== d && !shadowIncludingContains(d, from))) DIALOG_PREVIOUS.set(d, from);
+  // The dialog's own autofocus attribute names it, ahead of anything inside. Otherwise the focus
+  // goes to the autofocus element, else the first element Tab reaches, else the first element
+  // that can take the focus at all, else the dialog itself.
+  if (d.hasAttribute("autofocus")) setFocus(d);
+  else if (autofocus !== null) setFocus(autofocus);
+  else if (keyboardFocusable.length > 0) setFocus(keyboardFocusable[0]);
+  else if (focusable.length > 0) setFocus(focusable[0]);
+  else setFocus(d);
+}
+
+/** The dialogs showing modally: a dialog that leaves its document stops being one. */
+const MODAL_DIALOGS = new WeakMap<HTMLDialogElement, boolean>();
+
 export class HTMLDialogElement extends HTMLElement {
   get [Symbol.toStringTag](): string { return "HTMLDialogElement"; }
+  /** What close() was given, kept off the IDL attribute so close() never runs a script's setter. */
+  private returnVal = "";
   /** What close() was given, which a script reads after the dialog closes. */
-  returnValue = "";
-  private modal = false;
+  get returnValue(): string {
+    return this.returnVal;
+  }
+  set returnValue(value: any) {
+    // The attribute is a DOMString: null spells "null", and a number its digits.
+    this.returnVal = value === null ? "null" : String(value);
+  }
+
 
   constructor(id: string = "", text: string = "", rules: readonly number[] = [], states: number = 0, inline: boolean = false) {
     super();
@@ -7364,50 +7648,63 @@ export class HTMLDialogElement extends HTMLElement {
   }
   set open(value: boolean) {
     setAttributeFlag(this, "open", value);
-    if (!value && this.modal) {
-      this.modal = false;
+    if (!value && this.isModal) {
+      MODAL_DIALOGS.set(this, false);
       removeFromTopLayer(this);
     }
   }
   /** Whether showModal() opened it, which puts it on top with a ::backdrop under it. */
   get isModal(): boolean {
-    return this.modal;
+    return MODAL_DIALOGS.get(this) === true;
   }
   /**
    * Shows the dialog non-modally. An already-open non-modal dialog stays as it is; a modal one
    * can't become non-modal without closing first.
    */
   show(): void {
-    if (this.modal) {
+    if (this.isModal) {
       throw new Error("InvalidStateError: Failed to execute 'show' on 'HTMLDialogElement': The dialog is already open as a modal dialog.");
     }
     if (this.open) return;
     this.open = true;
+    dialogFocusingSteps(this);
   }
   /** Shows the dialog as a modal dialog, on top of the page with a ::backdrop under it. */
   showModal(): void {
     if (this.open) {
       // A dialog already showing modally stays as it is; one showing non-modally can't become modal.
-      if (this.modal) return;
+      if (this.isModal) return;
       throw new Error("InvalidStateError: Failed to execute 'showModal' on 'HTMLDialogElement': The dialog is already open.");
     }
     if (!this.isConnected) {
       throw new Error("InvalidStateError: Failed to execute 'showModal' on 'HTMLDialogElement': The dialog is not in a document.");
     }
     this.open = true;
-    this.modal = true;
+    MODAL_DIALOGS.set(this, true);
     addToTopLayer(this);
+    dialogFocusingSteps(this);
   }
   /**
    * Closes the dialog. A close event is queued as a task, so a handler never runs inside the call
    * that closed the dialog.
    */
   close(returnValue?: string): void {
-    if (returnValue !== undefined) this.returnValue = returnValue;
+    // A dialog that is not open has nothing to shut: the steps stop before the return value moves.
     if (!this.open) return;
+    if (returnValue !== undefined) this.returnVal = returnValue === null ? "null" : String(returnValue);
+    const focused = focusState.el;
+    // The focus the dialog still holds goes back where the dialog took it from; a focus the page
+    // moved out of the dialog stays where it is.
+    const held = focused !== null && shadowIncludingContains(this, focused);
+    const back = DIALOG_PREVIOUS.get(this) ?? null;
+    DIALOG_PREVIOUS.set(this, null);
     this.open = false;
-    this.modal = false;
+    MODAL_DIALOGS.set(this, false);
     removeFromTopLayer(this);
+    if (held) {
+      if (back !== null && back.isConnected && back.isFocusable && !hiddenByStyle(back) && isRenderedForFocus(back)) setFocus(back);
+      else setFocus(null);
+    }
     Promise.resolve().then(() => dispatch(trusted(new Event("close")), this));
   }
 }
@@ -8369,6 +8666,10 @@ function checkedBits(el: Element): number {
     }
   } else if (el instanceof HTMLButtonElement) {
     if (el.type === "submit" && isDefaultButton(el)) bits |= P.S_DEFAULT;
+  } else if (el instanceof HTMLProgressElement) {
+    // A progress bar with no value attribute is indeterminate; its `value` property reads the
+    // absence as 0, so the attribute is what decides.
+    if (!el.hasAttribute("value")) bits |= P.S_INDETERMINATE;
   } else if (el instanceof HTMLOptionElement) {
     // A select picks an option even without the selected attribute, and :checked follows it.
     if (el.selected) bits |= P.S_CHECKED;
@@ -8514,9 +8815,11 @@ function focusWithinBits(el: Element): number {
   if (focused === null) return 0;
   // The focused node lies within every ancestor of the flattened tree: inside a shadow tree or
   // a slot, that chain runs through the host and past the slot's ancestors, not the DOM's own.
+  // A box on the top layer is where the walk stops: it takes the focus it holds for itself.
   let n: Node | null = focused;
   while (n !== null) {
     if (n === el) return P.S_FOCUS_WITHIN;
+    if (isInTopLayer(n)) return 0;
     if (shadowTrees > 0 && n instanceof Element && n.assignedSlot !== null) { n = n.assignedSlot; continue; }
     if (n instanceof ShadowRoot) { n = n.host; continue; }
     n = n.parentNode;
@@ -9362,6 +9665,26 @@ export class HTMLSelectElement extends HTMLElement {
   }
   get length(): number {
     return this.options.length;
+  }
+  /** Opens the field's picker, as a click on the closed field does, with the checks a browser
+   *  makes: a disabled field, one the page doesn't render, and a call with no user gesture each
+   *  throw their own error. A list box draws its own options in the page and has no picker. */
+  showPicker(): void {
+    if (controlDisabled(this)) {
+      throw new Error("InvalidStateError: Failed to execute 'showPicker' on 'HTMLSelectElement': The select is disabled.");
+    }
+    // A call with no gesture is refused first, whatever else is wrong with the field: Chrome
+    // answers NotAllowedError for a hidden field too when no activation is behind the call.
+    if (!hasTransientActivation()) {
+      throw new Error("NotAllowedError: Failed to execute 'showPicker' on 'HTMLSelectElement': A user gesture is required.");
+    }
+    if (!isBeingRendered(this)) {
+      throw new Error("NotSupportedError: Failed to execute 'showPicker' on 'HTMLSelectElement': The select is not being rendered.");
+    }
+    // A gesture opens one picker: the next call has to wait for another.
+    consumeUserActivation();
+    if (this.isListBox) return;
+    openSelectMenu(this);
   }
   /** Whether the field is a list box — `multiple`, or a `size` over one row — rather than a menu. */
   get isListBox(): boolean {
@@ -10712,7 +11035,69 @@ function disconnectedSubtree(node: Node): void {
 }
 
 /** Calls an element's connectedCallback if it has one. */
+/** Adds an element to the document's autofocus candidates: the next frame focuses the first one
+ *  that can take focus. A reinserted element joins at the end again, as a browser's does. */
+function queueAutofocus(el: Element): void {
+  const doc = document;
+  const list = doc.autofocusCandidates;
+  const at = list.indexOf(el);
+  if (at >= 0) list.splice(at, 1);
+  list.push(el);
+  autofocusDirty = true;
+}
+
+/** Queues every autofocus attribute in a subtree that has just joined the document. */
+function queueAutofocusSubtree(el: Element): void {
+  if (el.isConnected && el.hasAttribute("autofocus")) queueAutofocus(el);
+  for (const kid of el.kids) if (kid instanceof Element) queueAutofocusSubtree(kid);
+}
+
+/** Whether a candidate is waiting; the frame loop asks before running the flush. */
+let autofocusDirty = false;
+
+export function hasAutofocusCandidates(): boolean {
+  return autofocusDirty;
+}
+
+/**
+ * Flushes the document's autofocus candidates, as a browser does once per rendering update: the
+ * first candidate that is in the document and can take focus takes it, and the rest are dropped.
+ * A candidate that cannot take focus yet stays queued, so one that becomes focusable before the
+ * next frame still gets its turn.
+ */
+export function flushAutofocus(): boolean {
+  if (!autofocusDirty) return false;
+  autofocusDirty = false;
+  const doc = document;
+  const list = doc.autofocusCandidates;
+  if (list.length === 0) return false;
+  doc.autofocusCandidates = [];
+  for (const el of list) {
+    if (!el.isConnected) continue;
+    // A candidate that is hidden or cannot take focus at this flush is dropped with the rest: it
+    // does not wait for a later frame, though it still counts if it can take focus before the
+    // first flush, as a script that makes it focusable while the page parses does.
+    if (!el.isFocusable || !isRenderedForFocus(el)) continue;
+    setFocus(el, false);
+    return true;
+  }
+  return false;
+}
+
+/** Queues the autofocus attributes a mounted page begins with, in tree order: the order a browser's
+ *  parse sees them, before the page's scripts run. */
+export function queueInitialAutofocus(): void {
+  const root = document.documentElement;
+  if (root === null) return;
+  const walk = (el: Element): void => {
+    if (el.hasAttribute("autofocus")) queueAutofocus(el);
+    for (const kid of el.kids) if (kid instanceof Element) walk(kid);
+  };
+  walk(root);
+}
+
 function fireConnected(el: Element): void {
+  if (el.hasAttribute("autofocus")) queueAutofocus(el);
   if (el.hooks === null || !el.hooks.connected) return;
   const callbacks = el as unknown as CustomElementCallbacks;
   if (typeof callbacks.connectedCallback === "function") callbacks.connectedCallback();
@@ -12078,10 +12463,19 @@ let activationAt = -1;
 /** How long a gesture keeps counting, the way a browser's transient activation does. */
 const ACTIVATION_WINDOW_MS = 5000;
 
+/** Whether a gesture has ever taken place, as navigator.userActivation.hasBeenActive reports. */
+let activationEver = false;
+
 /** Records a user gesture at the input path: a press or a key the host delivered, never an event
  *  a script dispatched (document.createEvent, element.click() and dispatchEvent are not gestures). */
 export function noteUserActivation(): void {
   activationAt = performance.now();
+  activationEver = true;
+}
+
+/** Whether the page has had a user gesture at all, for navigator.userActivation.hasBeenActive. */
+export function hasEverActivated(): boolean {
+  return activationEver;
 }
 
 /** Spends the current gesture: a transient activation opens at most one window, as a browser's
@@ -12307,6 +12701,14 @@ export function refreshFocusVisible(): void {
  * Focuses `el` (or clears focus). `visible` decides whether the focus counts as keyboard focus,
  * which :focus-visible matches; when it is omitted the element and the last interaction decide.
  */
+/** A hook the focusgroup layer sets: an element took focus, however it came — a click, focus() or
+ *  Tab — so a segment can remember the item it holds. */
+let focusMovedHook: ((el: Element) => void) | null = null;
+
+export function setFocusMovedHook(fn: ((el: Element) => void) | null): void {
+  focusMovedHook = fn;
+}
+
 /** A hook the accessibility layer sets: focus moved, so its tree's focused node changed. */
 let focusChangedHook: (() => void) | null = null;
 
@@ -12362,6 +12764,18 @@ function hiddenByStyle(el: Element): boolean {
   return false;
 }
 
+/** Whether `el` is the node itself or inside it, shadow trees included: a focus inside a
+ *  descendant's shadow tree still belongs to the dialog around it. */
+function shadowIncludingContains(root: Node, el: Node): boolean {
+  let n: Node | null = el;
+  while (n !== null) {
+    if (n === root) return true;
+    if (n instanceof ShadowRoot) n = n.host;
+    else n = n.parentNode;
+  }
+  return false;
+}
+
 export function setFocus(el: Element | null, visible?: boolean): void {
   const prev = focusState.el;
   const ring = el !== null && (visible ?? (alwaysFocusVisible(el) || lastInput !== "pointer"));
@@ -12396,6 +12810,20 @@ export function setFocus(el: Element | null, visible?: boolean): void {
       resetDateEdit(prev);
     }
   }
+  // A blur handler may have focused something else; a browser keeps that focus, and the call
+  // that lost it in passing does not take it back.
+  if (prev !== null && focusState.el !== null) {
+    invalidatePaint();
+    return;
+  }
+  // A focusout handler may have taken the element out of the page: a browser leaves the document
+  // unfocused then, rather than focusing a node that is no longer in it.
+  if (el !== null && !el.isConnected) {
+    focusState.el = null;
+    if (focusChangedHook !== null) focusChangedHook();
+    invalidatePaint();
+    return;
+  }
   if (el !== null) {
     focusState.el = el;
     el.state = el.state | P.S_FOCUS | (ring ? P.S_FOCUS_VISIBLE : 0);
@@ -12410,6 +12838,7 @@ export function setFocus(el: Element | null, visible?: boolean): void {
         dateSetActive(el, 0);
       }
     }
+    if (focusMovedHook !== null) focusMovedHook(el);
     dispatch(trusted(new FocusEvent("focus", { relatedTarget: prev })), el);
     dispatch(trusted(new FocusEvent("focusin", { bubbles: true, composed: true, relatedTarget: prev })), el);
   }
@@ -12488,6 +12917,16 @@ function hidePopoverNow(el: Element, honorCancel: boolean = true): void {
 }
 
 /** Hides the popovers in a subtree that is leaving the document, as removing one does. */
+/** Takes a subtree leaving the document off the top layer: a modal dialog that leaves no longer
+ *  paints above the page, its ::backdrop included, and stays open as a non-modal dialog when it
+ *  comes back, as in a browser. */
+function dropTopLayerIn(node: Node): void {
+  if (topLayer.length === 0) return;
+  if (node instanceof HTMLDialogElement) MODAL_DIALOGS.set(node, false);
+  if (node instanceof Element && node.pseudoKind === P.PE_NONE) removeFromTopLayer(node);
+  for (const c of node.kids) if (c.pseudoKind === P.PE_NONE) dropTopLayerIn(c);
+}
+
 function hidePopoversIn(node: Node): void {
   if (node.isElementNode && (node.state & P.S_POPOVER_OPEN) !== 0) hidePopoverNow(node as Element, false);
   for (const c of node.kids) if (c.pseudoKind === P.PE_NONE) hidePopoversIn(c);
@@ -13022,10 +13461,13 @@ export class HTMLInputElement extends HTMLElement {
     return this.val;
   }
   set value(v: any) {
+    // A script may hand the field anything: the IDL attribute converts with ToString, with null
+    // as the one exception ({ [LegacyNullToEmptyString] }), so undefined reads as "undefined".
+    const given = v === null ? "" : typeof v === "string" ? v : String(v);
     // A date or time field holds a canonical value, or nothing when the text names none.
     const kind = dateKindOf(this.type);
     if (kind !== null) {
-      const text = sanitizeDateText(kind, v);
+      const text = sanitizeDateText(kind, given);
       if (text !== this.val) moveValueRanges(this, 0, this.val.length, text.length);
       this.val = text;
       this.selStart = text.length;
@@ -13038,13 +13480,13 @@ export class HTMLInputElement extends HTMLElement {
     }
     // A colour field takes a simple colour and nothing else: text that names none leaves it black.
     if (this.type.toLowerCase() === "color") {
-      this.val = simpleColor(v) ?? "#000000";
+      this.val = simpleColor(given) ?? "#000000";
       noteControlChange(this);
       return;
     }
     // A number field holds a number in the floating-point form a browser keeps, and nothing else.
     if (this.type.toLowerCase() === "number") {
-      const text = sanitizeNumberText(v);
+      const text = sanitizeNumberText(given);
       if (text !== this.val) moveValueRanges(this, 0, this.val.length, text.length);
       this.val = text;
       this.selStart = text.length;
@@ -13058,7 +13500,7 @@ export class HTMLInputElement extends HTMLElement {
     // page put it, as a browser does; a framework that controls a field rewrites its value after
     // every keystroke, and moving the caret to the end there would send the next character to the
     // end of the field.
-    let text = String(v);
+    let text = given;
     // An email or url field keeps only what its value sanitization allows.
     const fieldType = this.type.toLowerCase();
     if (fieldType === "email" || fieldType === "url") {
@@ -13980,6 +14422,13 @@ function collectMatches(el: Node, sels: Selector[], scope: Element | null, out: 
 /** Is the element generated at all? A display: none box has no rects and no box, and neither
  *  has one that isn't in the document, since nothing laid it out. A box inside a display: none
  *  subtree isn't generated either: the subtree drops out whole, whatever the box's own display. */
+/** Whether an element takes part in focus and hit testing: it is in the document, no box above it
+ *  is display: none, and it is not visibility: hidden or collapse (which inherits, so its own
+ *  computed value covers its ancestors). */
+export function isRenderedForFocus(el: Element): boolean {
+  return !isUnrendered(el) && el.sv[P.P_VISIBILITY] === P.VIS_VISIBLE;
+}
+
 function isUnrendered(el: Element): boolean {
   if (el.nodeType !== 1 || !el.isConnected) return true;
   for (let p: Element | null = el; p !== null; p = p.parentElement) {
@@ -15594,6 +16043,9 @@ export class Document extends Node {
   private impl: DOMImplementation | null = null;
   /** The faces the page declares, as document.fonts reports them. */
   readonly fonts = new FontFaceSet();
+  /** Elements with an `autofocus` attribute that are waiting for the next frame, in the order they
+   *  joined — the order the document saw them, not the order the tree holds them. */
+  autofocusCandidates: Element[] = [];
 
   constructor() {
     super("#document", "", [], 0, false);
@@ -15857,10 +16309,8 @@ export class Document extends Node {
   }
 
   /** Every element in the namespace and with the local name ("*" wildcards either). */
-  getElementsByTagNameNS(namespace: string, localName: string): Element[] {
-    const out: Element[] = [];
-    collectByTag(this.documentElement, namespace, localName, out);
-    return out;
+  getElementsByTagNameNS(namespace: string, localName: string): HTMLCollectionOf<Element> {
+    return new HTMLCollection(this.documentElement, COLL_NS, namespace + "\u0000" + localName, true);
   }
 
   /**
@@ -15887,15 +16337,89 @@ export class Document extends Node {
 
   // The tags whose own class the runtime builds (and whose own APIs they carry) name it in the
   // return type, as lib.dom's overloads do; every other tag is a plain HTMLElement.
-  createElement(tag: "input"): HTMLInputElement;
+  createElement(tag: "a"): HTMLAnchorElement;
+  createElement(tag: "area"): HTMLAreaElement;
+  createElement(tag: "base"): HTMLBaseElement;
+  createElement(tag: "body"): HTMLBodyElement;
+  createElement(tag: "br"): HTMLBRElement;
+  createElement(tag: "button"): HTMLButtonElement;
   createElement(tag: "canvas"): HTMLCanvasElement;
+  createElement(tag: "caption"): HTMLTableCaptionElement;
+  createElement(tag: "col"): HTMLTableColElement;
+  createElement(tag: "colgroup"): HTMLTableColElement;
+  createElement(tag: "datalist"): HTMLDataListElement;
+  createElement(tag: "details"): HTMLDetailsElement;
+  createElement(tag: "dialog"): HTMLDialogElement;
+  createElement(tag: "div"): HTMLDivElement;
+  createElement(tag: "fieldset"): HTMLFieldSetElement;
+  createElement(tag: "form"): HTMLFormElement;
+  createElement(tag: "h1"): HTMLHeadingElement;
+  createElement(tag: "h2"): HTMLHeadingElement;
+  createElement(tag: "h3"): HTMLHeadingElement;
+  createElement(tag: "h4"): HTMLHeadingElement;
+  createElement(tag: "h5"): HTMLHeadingElement;
+  createElement(tag: "h6"): HTMLHeadingElement;
+  createElement(tag: "head"): HTMLHeadElement;
+  createElement(tag: "html"): HTMLHtmlElement;
+  createElement(tag: "iframe"): HTMLIFrameElement;
   createElement(tag: "img"): HTMLImageElement;
+  createElement(tag: "input"): HTMLInputElement;
+  createElement(tag: "label"): HTMLLabelElement;
+  createElement(tag: "legend"): HTMLLegendElement;
+  createElement(tag: "li"): HTMLLIElement;
+  createElement(tag: "menu"): HTMLMenuElement;
+  createElement(tag: "meta"): HTMLMetaElement;
+  createElement(tag: "meter"): HTMLMeterElement;
+  createElement(tag: "ol"): HTMLOListElement;
+  createElement(tag: "optgroup"): HTMLOptGroupElement;
+  createElement(tag: "option"): HTMLOptionElement;
+  createElement(tag: "output"): HTMLOutputElement;
+  createElement(tag: "p"): HTMLParagraphElement;
+  createElement(tag: "pre"): HTMLPreElement;
+  createElement(tag: "progress"): HTMLProgressElement;
+  createElement(tag: "script"): HTMLScriptElement;
+  createElement(tag: "select"): HTMLSelectElement;
+  createElement(tag: "slot"): HTMLSlotElement;
+  createElement(tag: "span"): HTMLSpanElement;
+  createElement(tag: "style"): HTMLStyleElement;
+  createElement(tag: "summary"): HTMLSummaryElement;
+  createElement(tag: "table"): HTMLTableElement;
+  createElement(tag: "tbody"): HTMLTableSectionElement;
+  createElement(tag: "thead"): HTMLTableSectionElement;
+  createElement(tag: "tfoot"): HTMLTableSectionElement;
+  createElement(tag: "td"): HTMLTableCellElement;
+  createElement(tag: "th"): HTMLTableCellElement;
   createElement(tag: "template"): HTMLTemplateElement;
+  createElement(tag: "textarea"): HTMLTextAreaElement;
+  createElement(tag: "time"): HTMLTimeElement;
+  createElement(tag: "title"): HTMLTitleElement;
+  createElement(tag: "tr"): HTMLTableRowElement;
+  createElement(tag: "ul"): HTMLUListElement;
+  createElement(tag: "audio"): HTMLAudioElement;
+  createElement(tag: "video"): HTMLVideoElement;
+  createElement(tag: "data"): HTMLDataElement;
+  createElement(tag: "dir"): HTMLDirectoryElement;
+  createElement(tag: "dl"): HTMLDListElement;
+  createElement(tag: "embed"): HTMLEmbedElement;
+  createElement(tag: "font"): HTMLFontElement;
+  createElement(tag: "frame"): HTMLFrameElement;
+  createElement(tag: "frameset"): HTMLFrameSetElement;
+  createElement(tag: "hr"): HTMLHRElement;
+  createElement(tag: "link"): HTMLLinkElement;
+  createElement(tag: "map"): HTMLMapElement;
+  createElement(tag: "del"): HTMLModElement;
+  createElement(tag: "ins"): HTMLModElement;
+  createElement(tag: "object"): HTMLObjectElement;
+  createElement(tag: "param"): HTMLParamElement;
+  createElement(tag: "q"): HTMLQuoteElement;
+  createElement(tag: "blockquote"): HTMLQuoteElement;
+  createElement(tag: "source"): HTMLSourceElement;
+  createElement(tag: "track"): HTMLTrackElement;
   createElement(tag: string): HTMLElement;
   // The implementation names the element type its callers get from the overloads above. Typed
   // rather than untyped so a value crossing to a Node island carries the element's own class
   // (exact-class selection), rather than an untyped dynamic value keyed as HTMLElement.
-  createElement(tag: string): HTMLElement {
+  createElement(tag: string): any {
     // An XML document keeps the name as given; an HTML document lowercases it.
     const name = this.xmlDocument ? tag : tag.toLowerCase();
     // A defined name makes an element of its class here, as a creation context does in a browser.
@@ -16144,16 +16668,18 @@ export class Document extends Node {
     return new HTMLCollection(this.documentElement, COLL_TAG, name.toLowerCase(), true);
   }
   /** Every element carrying all of the space-separated class names. */
-  getElementsByClassName<T extends Element = Element>(names: string): HTMLCollectionOf<T> {
-    return new HTMLCollection(this.documentElement, COLL_CLASS, names, true);
+  getElementsByClassName<T extends Element = Element>(names: string): HTMLCollectionOf<T>;
+  getElementsByClassName<T extends Element = Element>(names: any): HTMLCollectionOf<T>;
+  getElementsByClassName<T extends Element = Element>(names: any): HTMLCollectionOf<T> {
+    return new HTMLCollection(this.documentElement, COLL_CLASS, domStringArg(names), true);
   }
   /**
    * Every element whose name attribute is exactly this, as a form's controls carry it. The
    * argument is a DOMString, so null and undefined convert to "null" and "undefined" rather than
    * failing the call, as a browser's WebIDL does.
    */
-  getElementsByName<T extends Element = Element>(name: string | null | undefined): HTMLCollectionOf<T> {
-    const text = name === null ? "null" : name === undefined ? "undefined" : name;
+  getElementsByName<T extends Element = Element>(name: any): HTMLCollectionOf<T> {
+    const text = domStringArg(name);
     return new HTMLCollection(this.documentElement, COLL_NAME, text, true);
   }
 
@@ -16202,17 +16728,6 @@ function collectByClass(el: Node, names: string, out: HTMLElement[]): void {
   for (const c of el.kids) collectByClass(c, names, out);
 }
 
-/** The element itself and its descendants, in tree order, matching namespace and local name. */
-function collectByTag(el: Node, namespace: string, localName: string, out: Element[]): void {
-  if (el instanceof Element && el.pseudoKind === P.PE_NONE) {
-    const ns = namespace === "*" || el.namespaceURI === namespace;
-    // HTML tag names match in any case; the parser lowercases them, so are the lookups.
-    const name = localName === "*" || el.localName.toLowerCase() === localName.toLowerCase();
-    if (ns && name) out.push(el);
-  }
-  for (const c of el.kids) collectByTag(c, namespace, localName, out);
-}
-
 function findById(el: Node, id: string): Element | null {
   if (el.isElementNode && el.pseudoKind === P.PE_NONE && (el as Element).id === id) return el as Element;
   for (const c of el.kids) {
@@ -16235,6 +16750,9 @@ function markTreeStale(node: Element): void {
 function refreshAdded(node: Node): void {
   if (node.nodeType === 1) {
     markTreeStale(node as Element);
+    // An element that arrives in the document with an autofocus attribute is a candidate from now
+    // on, at the end of the queue, as a browser's insertion is.
+    queueAutofocusSubtree(node as Element);
     if (CUSTOM_DEFS > 0) {
       // A defined tag makes the node an instance of its class before its callbacks run, and the
       // elements that are in the document report themselves connected once the subtree is in.
@@ -16277,19 +16795,7 @@ const CLOSES_P = new Set([
 const SCOPE_STOP = new Set(["html", "table", "td", "th", "caption", "button", "marquee", "object", "applet", "template", "svg", "math"]);
 const LIST_STOP = new Set(["ul", "ol", "menu"]);
 
-const ENTITIES: Record<string, string> = {
-  amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'", nbsp: " ", minus: "−", times: "×",
-  middot: "·", mdash: "—", ndash: "–", hellip: "…", copy: "©",
-  ensp: " ", emsp: " ", thinsp: " ", hairsp: " ",
-  newline: "\n", tab: "\t", lrm: "\u200E", rlm: "\u200F", zerowidthspace: "\u200B", nobreak: "\u2060",
-  shy: "\u00AD", plusmn: "±", divide: "÷", ne: "≠", le: "≤", ge: "≥",
-  frac12: "½", frac14: "¼", frac34: "¾", deg: "°", micro: "µ",
-  para: "¶", sect: "§", bullet: "•", lsquo: "‘", rsquo: "’",
-  ldquo: "“", rdquo: "”", sbquo: "‚", bdquo: "„", laquo: "«",
-  raquo: "»", prime: "′", reg: "®", trade: "™", euro: "€",
-  pound: "£", yen: "¥", cent: "¢", curren: "¤", larr: "←",
-  rarr: "→", uarr: "↑", darr: "↓", harr: "↔", iquest: "¿", iexcl: "¡",
-};
+
 
 function decodeEntities(s: string): string {
   return s.replace(/&(#x[0-9a-f]+|#[0-9]+|[a-z][a-z0-9]+);/gi, (m: string, name: string) => {
@@ -16297,7 +16803,8 @@ function decodeEntities(s: string): string {
       const code = name[1] === "x" || name[1] === "X" ? parseInt(name.slice(2), 16) : parseInt(name.slice(1), 10);
       return Number.isFinite(code) ? String.fromCodePoint(code) : m;
     }
-    const found = ENTITIES[name.toLowerCase()];
+    // The names are case-sensitive: `&amp;` and `&AMP;` are both references, `&Amp;` is not.
+    const found = NAMED_ENTITIES[name];
     return found === undefined ? m : found;
   });
 }
@@ -16638,8 +17145,12 @@ function parseTarget(el: Element): Node {
   return el instanceof HTMLTemplateElement ? (el as HTMLTemplateElement).content : el;
 }
 
-/** Parses HTML text into detached nodes, as an innerHTML assignment does. */
-function parseFragment(html: string): Node[] {
+/**
+ * Parses HTML text into detached nodes, as an innerHTML assignment does. The context element is
+ * whose innerHTML is being set: its namespace (and an <svg>'s, its subtree's) is the namespace
+ * the top-level nodes get, so markup assigned into an <svg> makes SVG elements, not HTML ones.
+ */
+function parseFragment(html: string, context: Element | null = null): Node[] {
   const root = new DocumentFragment();
   const stack: Element[] = [];
   const top = (): Node => stack.length === 0 ? root : parseTarget(stack[stack.length - 1]);
@@ -16760,19 +17271,24 @@ function parseFragment(html: string): Node[] {
       else if (tag === "option") closeInScope(["option"], null);
       else if (tag === "optgroup") closeInScope(["option", "optgroup"], null);
       const el = document.createElement(tag);
-      const parent = stack.length === 0 ? null : stack[stack.length - 1];
-      // An <svg> enters the SVG namespace, and so does its subtree — except inside foreignObject,
-      // whose children are HTML again. Everything else keeps its parent's namespace.
+      const parent = stack.length === 0 ? context : stack[stack.length - 1];
+      // An <svg> enters the SVG namespace, and so does its subtree — except an SVG
+      // <foreignObject>, whose children are HTML again. Everything else keeps its parent's
+      // namespace. The parent's local name is read lower-cased: a parsed tag is already, and an
+      // element a script made with createElementNS keeps its camel case.
       const SVG_NS = "http://www.w3.org/2000/svg";
       const MATHML_NS = "http://www.w3.org/1998/Math/MathML";
+      const XHTML_NS = "http://www.w3.org/1999/xhtml";
+      const parentLocal = parent === null ? "" : parent.localName.toLowerCase();
       if (tag === "svg") el.namespaceURI = SVG_NS;
       else if (tag === "math") el.namespaceURI = MATHML_NS;
-      else if (parent !== null && parent.namespaceURI === SVG_NS && parent.localName !== "foreignObject") {
-        el.namespaceURI = SVG_NS;
-      } else if (parent !== null && parent.namespaceURI === MATHML_NS && parent.localName !== "annotation-xml") {
+      else if (parent !== null && parent.namespaceURI === SVG_NS) {
+        el.namespaceURI = parentLocal === "foreignobject" ? XHTML_NS : SVG_NS;
+      } else if (parent !== null && parent.namespaceURI === MATHML_NS && parentLocal !== "annotation-xml") {
         el.namespaceURI = MATHML_NS;
       } else if (parent !== null) el.namespaceURI = parent.namespaceURI;
-      if (tag === "foreignObject" && parent !== null) el.namespaceURI = parent.namespaceURI;
+      // A <foreignObject> element itself takes its parent's namespace (SVG inside an <svg>).
+      if (tag === "foreignobject" && parent !== null) el.namespaceURI = parent.namespaceURI;
       for (let a = 0; a < attrs.length; a++) setParsedAttribute(el, attrs[a], values[a]);
       place(el);
       i = j;

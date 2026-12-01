@@ -776,18 +776,18 @@ export interface AccessibilityProperties {
   label: string;
   description: string;
   children: string[];
-  checked?: string;
-  pressed?: string;
-  expanded?: string;
-  selected?: string;
-  disabled?: string;
-  required?: string;
-  readonly?: string;
-  invalid?: string;
-  level?: number;
-  valuenow?: number;
-  valuemin?: number;
-  valuemax?: number;
+  checked?: string | undefined;
+  pressed?: string | undefined;
+  expanded?: string | undefined;
+  selected?: string | undefined;
+  disabled?: string | undefined;
+  required?: string | undefined;
+  readonly?: string | undefined;
+  invalid?: string | undefined;
+  level?: number | undefined;
+  valuenow?: number | undefined;
+  valuemin?: number | undefined;
+  valuemax?: number | undefined;
 }
 
 /** The record itself: every field declared, so no expando writes are needed. */

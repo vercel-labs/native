@@ -20,11 +20,11 @@ import { gradientCss } from "../shared/css/gradients.ts";
 import { colorText, systemColorText } from "./system-colors.ts";
 import { evalExpr, exprHasCq, exprHasPercent } from "../shared/css/length-exprs.ts";
 import { longhandIds } from "../shared/css/shorthands.ts";
-import { hasVar, substituteVars, wideKeyword } from "../shared/css/vars.ts";
+import { hasVar, stripComments, substituteVars, wideKeyword } from "../shared/css/vars.ts";
 import { fitsSyntax } from "../shared/css/syntax.ts";
 import { buttonInputType, document, Element, Text, materializeText, newElementFor, refreshFormState, isInTopLayer, langOf, slotAssignedNodes, slotsIn, ShadowRoot } from "./dom.ts";
 import { textRunDependence } from "./text-runs.ts";
-import { animatedFontSize, elementMoves, noteComputed } from "./animation.ts";
+import { animatedCustoms, animatedFontSize, elementMoves, noteComputed } from "./animation.ts";
 import { rootFontSize } from "./root-size.ts";
 import { INITIAL_V, INITIAL_U, INHERITS } from "./initial-values.ts";
 import { incremental, invalidateStyle, invalidateStyleOf, noteLayoutInputs, noteQueriedContainer, queriedContainers, textVersion, setRestyleRootFor, setSubtreeRestyleCheck, startUnsupportedCount, takeIdentityChange } from "./invalidation.ts";
@@ -34,10 +34,11 @@ import { hostBackingScale, hostFontAscentDevice, hostFontDescentDevice, hostFont
 import { mediaMatches } from "./media.ts";
 import { containerMatches } from "./container.ts";
 import { hintDecls } from "./hints.ts";
-import { ADOPTED, getSheetFonts, refreshSheet, runtimeRulesExist, runtimeRulesReachBeyond, setCompiledSheetMediaSink, setCompiledSheetOffSink, setCounterStyleSink, setSheetContent } from "./sheets.ts";
+import { ADOPTED, getSheetFonts, refreshSheet, runtimeRulesExist, runtimeRulesReachBeyond, setCompiledSheetMediaSink, setCompiledSheetOffSink, setCounterStyleSink, setSheetContent, sheetLayerRank, sheetLayerTotal } from "./sheets.ts";
 import type { CSSStyleSheet, SheetRule } from "./sheets.ts";
 import { registrationCount, registeredProperty, registrations } from "./registered.ts";
 import { viewport } from "./viewport.ts";
+import { isQuirks } from "./quirk.ts";
 import { frameTimes } from "./frame-times.ts";
 
 export class StyleTables {
@@ -379,7 +380,11 @@ function attrMatches(el: Element, enc: string): boolean {
   if (opWithFlag === "") return true;
   const op = opWithFlag.charAt(0);
   const flag = opWithFlag.slice(1);
-  const ci = flag === "i" || (flag === "" && attrDefaultsInsensitive(el, name));
+  // An author's own [id]/[class] condition is case-sensitive even in a quirks document. Only the
+  // condition a subject id becomes when a script may change markup ("Q") folds there, since it
+  // stands for the #id selector, which does.
+  const ci = flag === "i" || (flag === "Q" && isQuirks()) ||
+    (flag === "" && attrDefaultsInsensitive(el, name));
   const h = ci ? have.toLowerCase() : have;
   const w = ci ? want.toLowerCase() : want;
   if (op === "=") return h === w;
@@ -402,10 +407,29 @@ function attrMatches(el: Element, enc: string): boolean {
  *  follows it, and what follows is not another "-" (the separator ends the prefix). */
 export function classPrefixFits(el: Element, prefix: string): boolean {
   const names = el.classList.tokens();
+  // A quirks document reads the class attribute ASCII-lowercased, while the prefix itself keeps
+  // the case it was written with.
+  const fold = isQuirks();
   for (let i = 0; i < names.length; i++) {
-    const n = names[i];
+    const n = fold ? names[i].toLowerCase() : names[i];
     if (n.length > prefix.length && n.startsWith(prefix) && n.charAt(prefix.length) !== "-") return true;
   }
+  return false;
+}
+
+/** Whether an id matches a selector's id: a quirks document reads ids case-insensitively. */
+function idFits(el: Element, want: string): boolean {
+  if (el.id === want) return true;
+  return isQuirks() && el.id.toLowerCase() === want.toLowerCase();
+}
+
+/** Whether the class list carries a class: a quirks document folds the name too. */
+function classFits(el: Element, want: string): boolean {
+  if (el.classList.contains(want)) return true;
+  if (!isQuirks()) return false;
+  const lower = want.toLowerCase();
+  const names = el.classList.tokens();
+  for (let i = 0; i < names.length; i++) if (names[i].toLowerCase() === lower) return true;
   return false;
 }
 
@@ -429,9 +453,9 @@ function encodedMatches(el: Element, enc: string): boolean {
     if (kind === "t") {
       if (el.localName !== v) return false;
     } else if (kind === "i") {
-      if (el.id !== v) return false;
+      if (!idFits(el, v)) return false;
     } else if (kind === "c") {
-      if (!el.classList.contains(v)) return false;
+      if (!classFits(el, v)) return false;
     } else if (kind === "p") {
       if (!classPrefixFits(el, v)) return false;
     } else if (kind === "s") {
@@ -645,7 +669,7 @@ function linkMatches(rule: number, k: number, el: Element): boolean {
   const tag = tables.chainTag[rule][k];
   if (tag !== "" && tag !== el.localName) return false;
   const id = tables.chainId[rule][k];
-  if (id !== "" && id !== el.id) return false;
+  if (id !== "" && !idFits(el, id)) return false;
   if (tables.chainRoot[rule][k] && el !== document.documentElement) return false;
   const states = tables.chainStates[rule][k];
   if ((states & P.S_FORM_STATES) !== 0) refreshFormState(el, states);
@@ -655,7 +679,7 @@ function linkMatches(rule: number, k: number, el: Element): boolean {
   const chainEndOf = rule < tables.chainNthEndOf.length && k < tables.chainNthEndOf[rule].length
     ? tables.chainNthEndOf[rule][k] : NO_OF;
   if (!nthApplies(el, tables.chainNthStart[rule][k], tables.chainNthEnd[rule][k], chainStartOf, chainEndOf)) return false;
-  for (const c of tables.chainClasses[rule][k]) if (!el.classList.contains(c)) return false;
+  for (const c of tables.chainClasses[rule][k]) if (!classFits(el, c)) return false;
   const chainPrefixes = rule < tables.chainClassPrefixes.length && k < tables.chainClassPrefixes[rule].length
     ? tables.chainClassPrefixes[rule][k] : undefined;
   if (chainPrefixes !== undefined) for (const p of chainPrefixes) if (!classPrefixFits(el, p)) return false;
@@ -703,6 +727,8 @@ function chainMatches(rule: number, k: number, el: Element): boolean {
  *  the rules its own classes name instead of the whole table. A page whose elements are built
  *  by script (a UI kit, a list rendered a few rows a frame) asks this for every element. */
 let dynIndexFor: number[] | null = null;
+/** The document mode the index was built for: a quirks document folds names. */
+let dynIndexQuirks = false;
 let dynByClass: Map<string, number[]> = new Map();
 let dynNoClass: number[] = [];
 let dynSeen: Int32Array = new Int32Array(0);
@@ -712,8 +738,12 @@ let dynCandidates: number[] = [];
 /** Builds the class index once per compiled rule table. */
 function dynIndex(): void {
   const dynRules = tables.dynRules;
-  if (dynIndexFor === dynRules) return;
+  // A quirks document reaches a rule through a class or id in any case, so the index it builds
+  // folds the names; a runner that shows pages of both kinds rebuilds it when the mode changes.
+  const fold = isQuirks();
+  if (dynIndexFor === dynRules && dynIndexQuirks === fold) return;
   dynIndexFor = dynRules;
+  dynIndexQuirks = fold;
   dynByClass = new Map();
   dynNoClass = [];
   dynSeen = new Int32Array(dynRules.length);
@@ -725,10 +755,11 @@ function dynIndex(): void {
       continue;
     }
     for (let c = 0; c < classes.length; c++) {
-      let list = dynByClass.get(classes[c]);
+      const key = fold ? classes[c].toLowerCase() : classes[c];
+      let list = dynByClass.get(key);
       if (list === undefined) {
         list = [];
-        dynByClass.set(classes[c], list);
+        dynByClass.set(key, list);
       }
       list.push(i);
     }
@@ -753,8 +784,9 @@ function resolveDynamicRules(el: Element): void {
   // reached through the classes the element actually has.
   for (let i = 0; i < dynNoClass.length; i++) addCandidate(dynNoClass[i]);
   const names = el.classList.tokens();
+  const fold = isQuirks();
   for (let k = 0; k < names.length; k++) {
-    const list = dynByClass.get(names[k]);
+    const list = dynByClass.get(fold ? names[k].toLowerCase() : names[k]);
     if (list === undefined) continue;
     for (let i = 0; i < list.length; i++) addCandidate(list[i]);
   }
@@ -773,7 +805,7 @@ function resolveDynamicRules(el: Element): void {
     const tag = tables.dynTags[i];
     const id = tables.dynIds[i];
     if (tag !== "" && tag !== el.localName) continue;
-    if (id !== "" && id !== el.id) continue;
+    if (id !== "" && !idFits(el, id)) continue;
     const r = tables.dynRules[i];
     if (inShadow && !tables.ruleUa[r]) continue;
     const pseudo = tables.dynPseudo[i];
@@ -937,7 +969,9 @@ function isCustom(prop: string): boolean {
  */
 function setCustom(out: Map<string, string>, prop: string, value: string,
   parent: Map<string, string> | null): void {
-  const text = value.trim();
+  // A comment is no token of the value: "--foo: 1px /* hello */ red" stands for "1px red" when a
+  // var() substitutes it.
+  const text = stripComments(value).trim();
   const keyword = wideKeyword(text);
   const reg = registeredProperty(prop);
   if (keyword === "inherit" || keyword === "unset") {
@@ -1075,7 +1109,8 @@ function checkRegistered(out: Map<string, string>, parent: Map<string, string> |
 /** The map a subtree with no custom properties of its own shares: nothing writes to it. */
 const EMPTY_CUSTOMS: Map<string, string> = new Map();
 
-function collectCustoms(el: Element, runtime: RuntimeMatch[], parent: Node | null): Map<string, string> {
+function collectCustoms(el: Element, runtime: RuntimeMatch[], parent: Node | null,
+  animated: Map<string, string> | null = null): Map<string, string> {
   const fromParent = parent === null ? null : parent.cprops;
   // Nothing this element applies declares a custom property, so its values are its parent's (with
   // a registered property that doesn't inherit replaced by its initial value). Both were settled
@@ -1115,7 +1150,16 @@ function collectCustoms(el: Element, runtime: RuntimeMatch[], parent: Node | nul
         if (isCustom(prop)) setCustom(raw, prop, tables.textDeclValues[id], fromParent);
       }
     }
-    for (const m of runtime) {
+    // Important declarations reverse the layer order, as applyRuntime does for the properties it
+    // sets: the earliest layer's !important wins. Apart from the layers the matches stay in
+    // cascade order: ascending specificity, then source order.
+    let matches = runtime;
+    if (important && runtime.length > 1) {
+      const total = sheetLayerTotal();
+      matches = runtime.slice().sort((a, b) =>
+        (total - a.layer) - (total - b.layer) || a.spec - b.spec || a.order - b.order);
+    }
+    for (const m of matches) {
       for (const d of m.rule.decls) {
         if ((d.important === true) !== important) continue;
         if (d.prop !== undefined && isCustom(d.prop)) setCustom(raw, d.prop, d.value === undefined ? "" : d.value, fromParent);
@@ -1128,6 +1172,8 @@ function collectCustoms(el: Element, runtime: RuntimeMatch[], parent: Node | nul
       }
     }
   }
+  // The values a keyframe run shows replace the cascade's own before the dependencies resolve.
+  if (animated !== null) for (const [name, value] of animated) raw.set(name, value);
   const out = resolveCustoms(raw, inherited);
   checkRegistered(out, fromParent);
   return out;
@@ -1775,7 +1821,7 @@ function ruleApplies(el: Element, rule: number): boolean {
   const test = origin;
   // The subject's own tests come first: a rule that names a class this element doesn't have — the
   // common case — costs one lookup rather than the media, container and scope lookups below.
-  for (const c of tables.ruleClasses[rule]) if (!test.classList.contains(c)) return false;
+  for (const c of tables.ruleClasses[rule]) if (!classFits(test, c)) return false;
   const prefixes = rule < tables.ruleClassPrefixes.length ? tables.ruleClassPrefixes[rule] : undefined;
   if (prefixes !== undefined) for (const p of prefixes) if (!classPrefixFits(test, p)) return false;
   if (!ruleMediaHolds(rule)) return false;
@@ -1826,7 +1872,7 @@ function dynamicPseudoRules(el: Element, kind: number): number[] {
     const tag = tables.dynTags[i];
     const id = tables.dynIds[i];
     if (tag !== "" && tag !== el.localName) continue;
-    if (id !== "" && id !== el.id) continue;
+    if (id !== "" && !idFits(el, id)) continue;
     out.push(tables.dynRules[i]);
   }
   return out;
@@ -2305,7 +2351,7 @@ function syncCarriers(el: Element): void {
   carrierRuleIndex();
   const take = (i: number): void => {
     const id = tables.dynIds[i];
-    if (id !== "" && id !== el.id) return;
+    if (id !== "" && !idFits(el, id)) return;
     const r = tables.dynRules[i];
     // Only a rule that matches now gives the element a carrier: the class or state test is the
     // cascade's own, so a rule that matches later is picked up by a later pass.
@@ -2435,7 +2481,11 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
     const runtime = test !== null ? runtimeMatches(test, el.pseudoKind) : [];
     // Custom properties inherit, and the element's own declarations override them; every var()
     // resolves against the settled cascade, so this comes before any declaration is applied.
-    el.cprops = collectCustoms(el, runtime, parent);
+    // A keyframe may animate a custom property: its value takes the place of the cascade's
+    // before custom properties resolve, so `--derived: var(--value)` and `color: var(--value)`
+    // both see the animated value in this pass.
+    const animated = animatedCustoms(el);
+    el.cprops = collectCustoms(el, runtime, parent, animated);
     // The cascade, in order: normal rules, the inline style's normal declarations, important
     // rules, then the inline style's important declarations (which beat author !important).
     // Runtime sheets are later in the document than the compiled ones, so their rules apply
@@ -2889,7 +2939,12 @@ function sameCustoms(a: Map<string, string> | null, b: Map<string, string> | nul
  */
 let chainIndexFor: number[][] | null = null;
 let ancestorClassNames: Set<string> | null = null;
+/** The document mode the chain index was built for: a quirks document folds class names. */
+let chainIndexQuirks = false;
 let ancestorChainsTestMore = false;
+/** Whether an ancestor chain tests an attribute at all: the only way a rule can see an inline style
+ *  from below. An id, a class prefix, a lang or a direction cannot match one. */
+let ancestorChainsTestAttrs = false;
 /**
  * The state bits a rule tests on a compound other than its subject — an ancestor or an earlier
  * sibling — so a move of one of them can change what an element's descendants or later siblings
@@ -2901,10 +2956,13 @@ let ancestorStates = 0;
 let notStates = 0;
 
 function ensureChainIndex(): void {
-  if (chainIndexFor === tables.chainComb) return;
+  const foldNames = isQuirks();
+  if (chainIndexFor === tables.chainComb && chainIndexQuirks === foldNames) return;
   chainIndexFor = tables.chainComb;
+  chainIndexQuirks = foldNames;
   ancestorClassNames = null;
   ancestorChainsTestMore = false;
+  ancestorChainsTestAttrs = false;
   ancestorStates = 0;
   notStates = 0;
   for (let r = 0; r < tables.ruleNots.length; r++) {
@@ -2925,7 +2983,7 @@ function ensureChainIndex(): void {
       for (const link of links) {
         for (const c of link) {
           if (ancestorClassNames === null) ancestorClassNames = new Set<string>();
-          ancestorClassNames.add(c);
+          ancestorClassNames.add(foldNames ? c.toLowerCase() : c);
         }
       }
     }
@@ -2938,7 +2996,11 @@ function ensureChainIndex(): void {
       for (const link of tables.chainClassPrefixes[r]) if (link.length > 0) { ancestorChainsTestMore = true; break; }
     }
     if (r < tables.chainAttrs.length) {
-      for (const attrs of tables.chainAttrs[r]) if (attrs.length > 0) { ancestorChainsTestMore = true; break; }
+      for (const attrs of tables.chainAttrs[r]) if (attrs.length > 0) {
+        ancestorChainsTestMore = true;
+        ancestorChainsTestAttrs = true;
+        break;
+      }
     }
     if (r < tables.chainLang.length) {
       for (const langs of tables.chainLang[r]) if (langs.length > 0) { ancestorChainsTestMore = true; break; }
@@ -2947,10 +3009,18 @@ function ensureChainIndex(): void {
       for (const dir of tables.chainDir[r]) if (dir !== 0) { ancestorChainsTestMore = true; break; }
     }
     if (r < tables.chainNots.length) {
-      for (const nots of tables.chainNots[r]) if (nots.length > 0) { ancestorChainsTestMore = true; break; }
+      for (const nots of tables.chainNots[r]) if (nots.length > 0) {
+        ancestorChainsTestMore = true;
+        ancestorChainsTestAttrs = true;
+        break;
+      }
     }
     if (r < tables.chainHas.length) {
-      for (const has of tables.chainHas[r]) if (has.length > 0) { ancestorChainsTestMore = true; break; }
+      for (const has of tables.chainHas[r]) if (has.length > 0) {
+        ancestorChainsTestMore = true;
+        ancestorChainsTestAttrs = true;
+        break;
+      }
     }
   }
   // A rule whose subject holds :has() looks down at its descendants, so a state change anywhere
@@ -2969,7 +3039,15 @@ function pseudoRulesTestIdentity(el: Element, ident: IdentityChange): boolean {
     if (!(c instanceof Element) || c.pseudoKind === P.PE_NONE) continue;
     for (const r of c.rules) {
       if (classes !== null && classes.length > 0) {
-        for (const k of tables.ruleClasses[r]) if (classes.indexOf(k) >= 0) return true;
+        // A quirks document folds the names it compares, so "Bar" removed still ends ".bar".
+        const foldIt = isQuirks();
+        for (const k of tables.ruleClasses[r]) {
+          const want = foldIt ? k.toLowerCase() : k;
+          for (let j = 0; j < classes.length; j++) {
+            const c2 = foldIt ? classes[j].toLowerCase() : classes[j];
+            if (c2 === want) return true;
+          }
+        }
       }
       if (ident.other && r < tables.ruleAttrs.length && tables.ruleAttrs[r].length > 0) return true;
     }
@@ -2998,12 +3076,14 @@ function descendantsCanSeeChange(el: Element, ident: IdentityChange, stateDelta:
   // can change what a rule below it matches even when the root's own style did not move.
   if (chainNthOfRulesExist()) return true;
   ensureChainIndex();
-  // An inline style is an attribute too: a page whose chains test attributes may look for it.
-  if (el.styleDecl !== null && ancestorChainsTestMore) return true;
+  // An inline style is an attribute too, and only an attribute test can match one: a page whose
+  // chains test ids, class prefixes, langs or directions cannot see it from below.
+  if (el.styleDecl !== null && ancestorChainsTestAttrs) return true;
   if (ident.classes !== null && ident.classes.length > 0) {
     if (ancestorChainsTestMore) return true;
     if (ancestorClassNames !== null) {
-      for (const c of ident.classes) if (ancestorClassNames.has(c)) return true;
+      const foldNames = isQuirks();
+      for (const c of ident.classes) if (ancestorClassNames.has(foldNames ? c.toLowerCase() : c)) return true;
     }
   }
   if (ident.other && ancestorChainsTestMore) return true;
@@ -3893,6 +3973,8 @@ interface RuntimeMatch {
   rule: SheetRule;
   spec: number;
   order: number;
+  /** The rule's cascade layer rank; unlayered rules sort above every layer. */
+  layer: number;
 }
 
 /**
@@ -3961,14 +4043,17 @@ function runtimeMatches(test: Element, pseudo: number): RuntimeMatch[] {
         if (!selectorFitsSheet(test, sel, root)) continue;
         if (sel.specificity > spec) spec = sel.specificity;
       }
-      if (spec >= 0) out.push({ rule, spec, order });
+      if (spec >= 0) out.push({ rule, spec, order, layer: sheetLayerRank(rule.layer) });
     }
   }
-  // Insertion sort by (specificity, source order): the cascade wants the last applied to win.
+  // Insertion sort by (layer, specificity, source order): the cascade wants the last applied to
+  // win, and a later layer outranks an earlier one.
   for (let i = 1; i < out.length; i++) {
     const m = out[i];
     let k = i - 1;
-    while (k >= 0 && (out[k].spec > m.spec || (out[k].spec === m.spec && out[k].order > m.order))) {
+    while (k >= 0 && (out[k].layer > m.layer ||
+      (out[k].layer === m.layer && (out[k].spec > m.spec ||
+        (out[k].spec === m.spec && out[k].order > m.order))))) {
       out[k + 1] = out[k];
       k--;
     }
@@ -4022,14 +4107,14 @@ function isEmptyElement(el: Element): boolean {
 
 function compoundFits(el: Element, c: Compound, scope: Element | null = null): boolean {
   if (!tagMatches(c, el.localName, el.namespaceURI)) return false;
-  if (c.id !== null && c.id !== el.id) return false;
+  if (c.id !== null && !idFits(el, c.id)) return false;
   if (c.root && el !== document.documentElement) return false;
   if (c.empty === true && !isEmptyElement(el)) return false;
   if (c.dir !== undefined && elementDirection(el) + 1 !== c.dir) return false;
   // :scope is the element a DOM API call was made on. A style sheet's selectors have none, where
   // parseSelector has already turned :scope into :root.
   if (c.scope === true && el !== (scope === null ? document.documentElement : scope)) return false;
-  for (const k of c.classes) if (!el.classList.contains(k)) return false;
+  for (const k of c.classes) if (!classFits(el, k)) return false;
   if (c.classPrefixes !== undefined) for (const p of c.classPrefixes) if (!classPrefixFits(el, p)) return false;
   if ((c.states & P.S_FORM_STATES) !== 0) refreshFormState(el, c.states);
   if ((c.states & el.state) !== c.states) return false;
@@ -4089,7 +4174,14 @@ function runtimeChainFits(chain: ChainLink[], k: number, el: Element, scope: Ele
 function applyRuntime(el: Element, matched: RuntimeMatch[], important: boolean, parent: Node | null): void {
   const sv = el.sv;
   const su = el.su;
-  for (const m of matched) {
+  // Important declarations reverse the layer order: an earlier layer's !important beats a
+  // later one's, and an unlayered !important is the weakest of them.
+  let list = matched;
+  if (important && matched.length > 1) {
+    const total = sheetLayerTotal();
+    list = matched.slice().sort((a, b) => (total - a.layer) - (total - b.layer) || a.spec - b.spec || a.order - b.order);
+  }
+  for (const m of list) {
     for (const d of m.rule.decls) {
       if ((d.important === true) !== important) continue;
       if (d.prop !== undefined) {

@@ -26,7 +26,16 @@ $ NATIVE_SCRIPTC=~/src/scriptc/bin/scriptc.exe native build . -o build/app
 ```
 
 A checkout of scriptc has to be built first, and its LLVM helper and runtime pack along with it; see
-its own `CONTRIBUTING.md` for the steps.
+its own `CONTRIBUTING.md` for the steps. `NATIVE_SCRIPTC` names an executable, so a compiler built
+from source is wrapped (`#! /bin/sh` + `exec node <tree>/packages/cli/dist/main.js "$@"`), and a
+build with it sets `SCRIPTC_RUNTIME_PACK` to the runtime pack built from the same tree: without it
+the compiler resolves the npm `@scriptc/runtime-*` pack, whose ABI is the released one and not the
+checkout's.
+
+Native SDK moves to the next scriptc release before it ships, so the tree also builds against
+scriptc's canary branch: `scriptc.canary.json` pins the commit and the toolchain (LLVM and Zig),
+and `.github/workflows/scriptc-canary.yml` builds that commit from source and checks the tree against it —
+typecheck, lint, and the pulse example built and run by the canary compiler.
 
 The compiler's frontend runs in a JavaScript heap the build sizes to the machine — most of its
 memory, up to 8 GB, and never less than Node's own default — so a large app, such as a React
@@ -112,9 +121,12 @@ from the display name. On macOS the display name is the app menu's ("About Tide"
 
 The bundle gets `.native/app.json` (the same facts, with the icon at `.native/icon.png`) and the
 platform's packaging reads it. On macOS the icon becomes `Contents/Resources/AppIcon.icns` with
-the system's `sips` and `iconutil`, and the `Info.plist` names it with `CFBundleIconFile`. A
-manifest that can't be read, or an icon file that isn't there, prints one warning and the build
-goes on with what it has.
+the system's `sips` and `iconutil`, and the `Info.plist` names it with `CFBundleIconFile`. On
+Windows the same PNG becomes an .ico at 16, 24, 32, 48, 64 and 256 pixels, compiled into the
+executable's icon resource by zig's resource compiler (a Windows build already needs zig), so
+Explorer, Alt-Tab and the taskbar show it, and the window sets it with `WM_SETICON` for its
+titlebar and taskbar icons. A manifest that can't be read, or an icon file that isn't there,
+prints one warning and the build goes on with what it has.
 
 On macOS a release build is also signed and packaged; [Shipping a macOS app](macos.md) covers the
 identity and notary environment variables, the `.dmg`, and how to check a build.
@@ -174,11 +186,14 @@ An exception that no script catches prints against the files the app's author wr
 ## Inspector
 
 `native dev --inspect` serves a browser-devtools-style inspector for the running app on
-`http://127.0.0.1:9229/`; `--inspect=PORT` chooses another port, and `--inspect=0` asks the system
-for one. It shows the page's DOM tree, the computed styles and box model of the selected node, the
-layers the renderer paints (each with the property that gives it a layer, and its z-index), the
-frame times of the last 240 frames, and everything the app prints. The console also evaluates
-read-only expressions against the last snapshot: `document.querySelector('.item').textContent`,
+`http://127.0.0.1:9229/<token>/`; `--inspect=PORT` chooses another port, `--inspect=0` asks the
+system for one, and the printed URL carries a random per-session token, so open the URL the dev
+command prints. Requests without the token, and WebSocket upgrades from another origin or with a
+Host that is not loopback, are refused. It shows the page's DOM tree, the computed styles and box
+model of the selected node, the layers the renderer paints (each with the property that gives it a
+layer, and its z-index), the frame times of the last 240 frames, and everything the app prints. The
+console also evaluates read-only expressions against the last snapshot:
+`document.querySelector('.item').textContent`,
 `getComputedStyle(document.body).getPropertyValue('font-size')`.
 
 The page and a Chrome DevTools Protocol subset come from the same server, so a DevTools client can
@@ -192,7 +207,10 @@ Selecting a node highlights its box in the app; a screenshot comes back as a PNG
 
 The app answers over `.native/.inspect`: a dev build polls that directory and writes the snapshot the
 server asked for. None of it is compiled into a release build, and the server binds to the loopback
-interface only.
+interface only. An evaluated expression runs in an empty `vm` context built from the snapshot's
+JSON; the DOM views, `getComputedStyle` and `console` it uses are created inside that context, so it
+never holds an object or function from the inspector's own realm and the usual constructor-chain
+escapes reach nothing.
 
 ## Build cache
 
@@ -349,7 +367,8 @@ The same tag takes `min-width`, `min-height`, `resizable=no` and a `titlebar` st
 
 A page that draws into the titlebar lays out around the traffic lights with
 `env(titlebar-area-x)`, `env(titlebar-area-y)`, `env(titlebar-area-width)`, `env(titlebar-area-height)`
-and `env(safe-area-inset-top)`, and marks the areas that drag the window with `app-region: drag`
+and `env(safe-area-inset-top)`, reads the same area as `navigator.windowControlsOverlay.getTitlebarAreaRect()`
+(and hears `geometrychange` when a resize moves it), and marks the areas that drag the window with `app-region: drag`
 (`no-drag` keeps a control inside one clickable). Double-clicking a drag area zooms the window. These are the
 names the web's Window Controls Overlay uses:
 

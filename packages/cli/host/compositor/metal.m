@@ -14,6 +14,7 @@
 
 #include "backend.h"
 #include "metal.h"
+#include "shader_manifest.h"
 
 // A quad's uniform block. It must match the shader's `Uniforms` byte for byte.
 typedef struct {
@@ -34,13 +35,19 @@ typedef struct {
 #define MT_MAX_TEX 4096
 
 /** One frame the main thread has drawn, on its way to the display: three of them let the
- *  renderer start the next frame while the presenter is waiting for a drawable. */
+ *  renderer start the next frame while the presenter is waiting for a drawable, and one more
+ *  holds the last frame as the picture a damaged frame patches. */
 @interface MtStage : NSObject
 // 0 free, 1 the main thread is drawing it, 2 drawn and waiting for the presenter, 3 presenting.
 @property(nonatomic) int state;
 @property(nonatomic) int width;
 @property(nonatomic) int height;
+// Which frame of the window this stage holds, so a present line names the frame it carried.
+@property(nonatomic) int serial;
 @property(nonatomic, strong) id<MTLTexture> texture;
+// The last frame drawn, kept because the next damaged frame draws it again and patches it. A
+// retained stage is never handed out to draw in; the frame after it is.
+@property(nonatomic) BOOL retained;
 @end
 
 @implementation MtStage
@@ -49,7 +56,16 @@ typedef struct {
 @interface MtBackend : NSObject
 @property(nonatomic, strong) id<MTLDevice> device;
 @property(nonatomic, strong) id<MTLCommandQueue> queue;
+// Every pipeline shader_manifest.h names, in the manifest's order, built with the same
+// descriptors the build captured.
+@property(nonatomic, strong) NSMutableArray<id<MTLRenderPipelineState>> *pipelines;
+// The manifest's "quad" pipeline, the one every layer draws with.
 @property(nonatomic, strong) id<MTLRenderPipelineState> quadPipeline;
+@property(nonatomic, strong) id<MTLRenderPipelineState> maskPipeline;
+// The manifest's "canvas_sdf" pipeline, which draws a 2D canvas's shapes.
+@property(nonatomic, strong) id<MTLRenderPipelineState> sdfPipeline;
+// The command buffer each canvas texture's last batch was drawn with, so a readback waits for it.
+@property(nonatomic, strong) NSMutableDictionary *canvasWrites;
 @property(nonatomic, strong) id<MTLTexture> white;
 // Untyped: a destroyed texture's slot holds NSNull, which a generic array would reject.
 @property(nonatomic, strong) NSMutableArray *textures;
@@ -57,6 +73,12 @@ typedef struct {
 // the table until it fills.
 @property(nonatomic, strong) NSMutableIndexSet *freeSlots;
 @property(nonatomic, strong) id<MTLTexture> target;
+// A pass into an offscreen surface the host draws a mask's image and content with, on a command
+// buffer of its own so it never shares the frame's pass.
+@property(nonatomic, strong) id<MTLCommandBuffer> surfaceBuffer;
+@property(nonatomic, strong) id<MTLRenderCommandEncoder> surfaceEncoder;
+@property(nonatomic) int surfaceWidth;
+@property(nonatomic) int surfaceHeight;
 @property(nonatomic, strong) CAMetalLayer *layer;
 @property(nonatomic, strong) id<CAMetalDrawable> drawable;
 @property(nonatomic, strong) id<MTLCommandBuffer> commandBuffer;
@@ -71,6 +93,10 @@ typedef struct {
 @property(nonatomic, strong) NSCondition *stageLock;
 @property(nonatomic, strong) NSMutableArray *stages;
 @property(nonatomic, strong) MtStage *drawing;
+// The last frame drawn into a stage: the picture a damaged frame patches, at the size it was drawn.
+@property(nonatomic, strong) MtStage *retainedStage;
+// The frames this window has drawn into a stage, counting from one.
+@property(nonatomic) int frameSeq;
 @property(nonatomic) BOOL quit;
 @property(nonatomic) BOOL presenterDone;
 @property(nonatomic) int framesPresented;
@@ -123,6 +149,12 @@ static void mt_end_frame(MtBackend *m) {
     m.target = nil;
     m.ownsTarget = 0;
     [m.stageLock lock];
+    // The frame just drawn is the picture a damaged frame patches next: keep it, and let the one it
+    // replaces go back to drawing. The queue is serial, so a later pass that writes the released
+    // texture runs after the read that made it the base of this frame.
+    if (m.retainedStage != nil && m.retainedStage != s) m.retainedStage.retained = NO;
+    s.retained = YES;
+    m.retainedStage = s;
     s.state = 2;
     [m.stageLock broadcast];
     [m.stageLock unlock];
@@ -135,25 +167,43 @@ static id<MTLTexture> mt_texture(MtBackend *m, int tex) {
   return obj == (id)[NSNull null] ? nil : (id<MTLTexture>)obj;
 }
 
-static id<MTLTexture> mt_make_texture(MtBackend *m, int w, int h, MTLTextureUsage usage) {
+static id<MTLTexture> mt_make_texture_mode(MtBackend *m, int w, int h, MTLTextureUsage usage,
+                                           MTLStorageMode storage) {
   MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                width:(NSUInteger)w
                                                                               height:(NSUInteger)h
                                                                            mipmapped:NO];
   d.usage = usage;
-  d.storageMode = MTLStorageModeShared;
+  d.storageMode = storage;
   return [m.device newTextureWithDescriptor:d];
 }
 
+/** A texture the CPU writes or reads: shared memory, as the upload and readback paths need. */
+static id<MTLTexture> mt_make_texture(MtBackend *m, int w, int h, MTLTextureUsage usage) {
+  return mt_make_texture_mode(m, w, h, usage, MTLStorageModeShared);
+}
+
 /** How many frames can be in flight between the page and the display: one being drawn, one
- *  waiting for the presenter, one the presenter is copying. */
-#define MT_STAGE_SLOTS 3
+ *  waiting for the presenter, one the presenter is copying, and one kept as the last picture. */
+#define MT_STAGE_SLOTS 4
 
 /** Whether the presenter thread takes the frames: `NATIVE_PRESENTER=0` draws into the drawable
  *  on the calling thread, as before. */
 static int mt_presenter_on(void) {
   const char *env = getenv("NATIVE_PRESENTER");
   return !(env != NULL && env[0] == '0' && env[1] == 0);
+}
+
+/** Whether NATIVE_FRAME_TIMES asks for the present times too: how long the presenter waited for a
+ *  drawable, and when it committed the frame to the display. Same clock as the host's vsync lines,
+ *  so a frame that lands past a refresh reads off the two. */
+static int mt_frame_times(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *env = getenv("NATIVE_FRAME_TIMES");
+    on = env != NULL && env[0] != 0 && strcmp(env, "0") != 0;
+  }
+  return on;
 }
 
 /** Whether the presenter prints its frame and wait counters. */
@@ -218,24 +268,28 @@ static MtStage *mt_stage_take(MtBackend *m, int w, int h) {
   MtStage *pick = nil;
   [m.stageLock lock];
   for (MtStage *s in m.stages) {
-    if (s.state == 0) {
+    // The retained picture is still what a damaged frame draws over: it stays until the frame
+    // after this one draws and takes its place.
+    if (s.state == 0 && !s.retained) {
       pick = s;
       break;
     }
   }
   if (pick == nil) {
-    for (MtStage *s in m.stages) {
-      if (s.state == 2) {
-        pick = s;
-        m.framesDropped++;
-        break;
-      }
-    }
+    // Every stage is with the presenter, and it may be reading any of them right now: drawing
+    // into one would show a frame mid-clear (a blank window), and no frame is better than a
+    // broken one. This one is dropped and the window keeps the picture it has.
   }
   if (pick != nil) {
     pick.state = 1;
+    pick.serial = ++m.frameSeq;
     if (pick.texture == nil || pick.width != w || pick.height != h) {
-      id<MTLTexture> t = mt_make_texture(m, w, h, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+      // The presenter copies the stage to the drawable, so the GPU alone touches it; private memory
+      // is what lets the device keep its lossless framebuffer compression. NATIVE_PRESENT_STATS
+      // reads the stage's pixels back, which only a shared texture allows.
+      id<MTLTexture> t = mt_make_texture_mode(
+          m, w, h, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead,
+          mt_present_stats() ? MTLStorageModeShared : MTLStorageModePrivate);
       if (t == nil) {
         pick.state = 0;
         pick = nil;
@@ -251,8 +305,232 @@ static MtStage *mt_stage_take(MtBackend *m, int w, int h) {
   return pick;
 }
 
+/** Whether a pass is open: a window pass into a stage fails when every stage is with the
+ *  presenter, and no draw this frame did anything. */
+int mt_pass_open(CompBackend *b) {
+  if (b == NULL) return 0;
+  MtBackend *m = impl_of(b);
+  return m != nil && m.encoder != nil;
+}
+
+/** Whether the picture the last frame drew is still held, at this size, for a damaged frame to
+ *  draw over and patch. */
+int mt_stage_picture_ready(CompBackend *b, int w, int h) {
+  if (b == NULL) return 0;
+  MtBackend *m = impl_of(b);
+  if (m == nil) return 0;
+  [m.stageLock lock];
+  MtStage *s = m.retainedStage;
+  int ready = s != nil && s.texture != nil && s.width == w && s.height == h;
+  [m.stageLock unlock];
+  return ready;
+}
+
+/** Draws the held picture into the open pass as it is, where the host would copy a picture
+ *  texture: the same quad, the same premultiplied pixels. */
+int mt_draw_stage_picture(CompBackend *b) {
+  if (b == NULL) return 0;
+  MtBackend *m = impl_of(b);
+  if (m == nil || m.encoder == nil) return 0;
+  [m.stageLock lock];
+  id<MTLTexture> tex = m.retainedStage.texture;
+  [m.stageLock unlock];
+  if (tex == nil) return 0;
+  MTUniforms u;
+  memset(&u, 0, sizeof(u));
+  for (int i = 0; i < 4; i++) u.m[i * 5] = 1.0f;
+  u.params[0] = 1.0f;
+  u.params[1] = (float)tex.width;
+  u.params[2] = (float)tex.height;
+  u.view[0] = (float)m.width;
+  u.view[1] = (float)m.height;
+  u.tint[0] = u.tint[1] = u.tint[2] = u.tint[3] = 1.0f;
+  [m.encoder setRenderPipelineState:m.quadPipeline];
+  [m.encoder setVertexBytes:&u length:sizeof(u) atIndex:0];
+  [m.encoder setFragmentBytes:&u length:sizeof(u) atIndex:0];
+  [m.encoder setFragmentTexture:tex atIndex:0];
+  [m.encoder setScissorRect:(MTLScissorRect){0, 0, (NSUInteger)m.width, (NSUInteger)m.height}];
+  [m.encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+  return 1;
+}
+
+/** Lets the held picture go: the window's scale changed, it closed, or a frame could not be drawn
+ *  into a stage, so the next frame is painted whole. */
+void mt_drop_stage_picture(CompBackend *b) {
+  if (b == NULL) return;
+  MtBackend *m = impl_of(b);
+  if (m == nil) return;
+  [m.stageLock lock];
+  if (m.retainedStage != nil) m.retainedStage.retained = NO;
+  m.retainedStage = nil;
+  [m.stageLock unlock];
+}
+
 /** Draws a finished stage into the layer's drawable and presents it: the one place a frame waits
  *  for the display, and it is not the thread that runs the page. */
+
+/** Starts a pass into surface `target`, cleared to transparent black, on a command buffer of the
+ *  host's own: a mask's image and content are drawn with mt_surface_draw and committed with
+ *  mt_surface_end, apart from the frame's pass. */
+void mt_surface_begin(CompBackend *backend, int target, int w, int h) {
+  if (backend == NULL) return;
+  MtBackend *m = (__bridge MtBackend *)backend->impl;
+  if (m == nil || w <= 0 || h <= 0) return;
+  id<MTLTexture> tex = mt_texture(m, target);
+  if (tex == nil) return;
+  mt_end_frame(m);
+  MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+  rp.colorAttachments[0].texture = tex;
+  rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+  rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+  rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+  m.surfaceBuffer = [m.queue commandBuffer];
+  m.surfaceEncoder = [m.surfaceBuffer renderCommandEncoderWithDescriptor:rp];
+  m.surfaceWidth = w;
+  m.surfaceHeight = h;
+  const char *dbg = getenv("NATIVE_MASK_SPLIT_DEBUG");
+  if (dbg != NULL && dbg[0] == '1') {
+    fprintf(stderr, "native: surface begin target=%d tex=%p %ux%u usage=%lu enc=%d pipe=%p\n",
+            target, (__bridge void *)tex, (unsigned)tex.width, (unsigned)tex.height,
+            (unsigned long)tex.usage, m.surfaceEncoder != nil, (__bridge void *)m.quadPipeline);
+  }
+}
+
+/** Draws `tex`'s `src` rectangle into the open surface, as draw_quad would into a frame. */
+void mt_surface_draw(CompBackend *backend, int tex, CompRect src, const CompMatrix *matrix,
+                     float opacity, const CompRect *clip) {
+  if (backend == NULL) return;
+  MtBackend *m = (__bridge MtBackend *)backend->impl;
+  if (m == nil || m.surfaceEncoder == nil) return;
+  id<MTLTexture> t = mt_texture(m, tex);
+  if (t == nil || opacity <= 0.0f || src.w <= 0 || src.h <= 0) return;
+  MTUniforms u;
+  memset(&u, 0, sizeof(u));
+  if (matrix != NULL) memcpy(u.m, matrix->m, sizeof(u.m));
+  else for (int i = 0; i < 4; i++) u.m[i * 5] = 1.0f;
+  u.params[0] = opacity;
+  u.params[1] = (float)src.w;
+  u.params[2] = (float)src.h;
+  u.view[0] = (float)m.surfaceWidth;
+  u.view[1] = (float)m.surfaceHeight;
+  u.tint[0] = u.tint[1] = u.tint[2] = u.tint[3] = 1.0f;
+  [m.surfaceEncoder setRenderPipelineState:m.quadPipeline];
+  [m.surfaceEncoder setVertexBytes:&u length:sizeof(u) atIndex:0];
+  [m.surfaceEncoder setFragmentBytes:&u length:sizeof(u) atIndex:0];
+  [m.surfaceEncoder setFragmentTexture:t atIndex:0];
+  MTLScissorRect scissor = {0, 0, (NSUInteger)m.surfaceWidth, (NSUInteger)m.surfaceHeight};
+  if (clip != NULL && clip->w > 0 && clip->h > 0) {
+    int x0 = clip->x > 0 ? clip->x : 0;
+    int y0 = clip->y > 0 ? clip->y : 0;
+    int x1 = clip->x + clip->w < m.surfaceWidth ? clip->x + clip->w : m.surfaceWidth;
+    int y1 = clip->y + clip->h < m.surfaceHeight ? clip->y + clip->h : m.surfaceHeight;
+    if (x1 <= x0 || y1 <= y0) return;
+    scissor = (MTLScissorRect){(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0),
+                               (NSUInteger)(y1 - y0)};
+  }
+  [m.surfaceEncoder setScissorRect:scissor];
+  [m.surfaceEncoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+}
+
+/** Draws the content through the mask's alpha into the open surface, so the product is rounded
+ *  to the surface's eight bits before the frame blends it, as the flat replay's image is. */
+int mt_surface_draw_masked(CompBackend *backend, int content, int mask, CompRect src,
+                           const CompMatrix *matrix, float opacity) {
+  if (backend == NULL) return 0;
+  MtBackend *m = (__bridge MtBackend *)backend->impl;
+  if (m == nil || m.surfaceEncoder == nil || m.maskPipeline == nil) return 0;
+  id<MTLTexture> ct = mt_texture(m, content);
+  id<MTLTexture> mt = mt_texture(m, mask);
+  if (ct == nil || mt == nil || src.w <= 0 || src.h <= 0) return 0;
+  MTUniforms u;
+  memset(&u, 0, sizeof(u));
+  if (matrix != NULL) memcpy(u.m, matrix->m, sizeof(u.m));
+  else for (int i = 0; i < 4; i++) u.m[i * 5] = 1.0f;
+  u.params[0] = opacity;
+  u.params[1] = (float)src.w;
+  u.params[2] = (float)src.h;
+  u.view[0] = (float)m.surfaceWidth;
+  u.view[1] = (float)m.surfaceHeight;
+  u.tint[0] = u.tint[1] = u.tint[2] = u.tint[3] = 1.0f;
+  [m.surfaceEncoder setRenderPipelineState:m.maskPipeline];
+  [m.surfaceEncoder setVertexBytes:&u length:sizeof(u) atIndex:0];
+  [m.surfaceEncoder setFragmentBytes:&u length:sizeof(u) atIndex:0];
+  [m.surfaceEncoder setFragmentTexture:ct atIndex:0];
+  [m.surfaceEncoder setFragmentTexture:mt atIndex:1];
+  [m.surfaceEncoder setScissorRect:(MTLScissorRect){0, 0, (NSUInteger)m.surfaceWidth,
+                                                   (NSUInteger)m.surfaceHeight}];
+  [m.surfaceEncoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+  return 1;
+}
+
+/** Ends the surface pass and commits it. */
+void mt_surface_end(CompBackend *backend) {
+  if (backend == NULL) return;
+  MtBackend *m = (__bridge MtBackend *)backend->impl;
+  if (m == nil) return;
+  if (m.surfaceEncoder != nil) {
+    [m.surfaceEncoder endEncoding];
+    m.surfaceEncoder = nil;
+  }
+  if (m.surfaceBuffer != nil) {
+    [m.surfaceBuffer commit];
+    m.lastCommandBuffer = m.surfaceBuffer;
+    m.surfaceBuffer = nil;
+  }
+}
+
+int mt_mask_composite_available(CompBackend *backend) {
+  if (backend == NULL) return 0;
+  MtBackend *m = (__bridge MtBackend *)backend->impl;
+  return m != nil && m.maskPipeline != nil;
+}
+
+/**
+ * Draws a content texture through a mask image's alpha: one quad sampling both textures over the
+ * same rect and multiplying the premultiplied content by the coverage. It is the pass a mask the
+ * walk split runs instead of the CPU multiply over the whole masked box.
+ */
+int mt_draw_quad_masked(CompBackend *backend, int content, int mask, CompRect src,
+                        const CompMatrix *matrix, float opacity, const CompRect *clip) {
+  if (backend == NULL) return 0;
+  MtBackend *m = (__bridge MtBackend *)backend->impl;
+  if (m == nil) return 0;
+  id<MTLTexture> ct = mt_texture(m, content);
+  id<MTLTexture> mt = mt_texture(m, mask);
+  if (m.encoder == nil || m.maskPipeline == nil || ct == nil || mt == nil || opacity <= 0.0f ||
+      src.w <= 0 || src.h <= 0) {
+    return 0;
+  }
+  MTUniforms u;
+  memset(&u, 0, sizeof(u));
+  if (matrix != NULL) memcpy(u.m, matrix->m, sizeof(u.m));
+  else for (int i = 0; i < 4; i++) u.m[i * 5] = 1.0f;
+  u.params[0] = opacity;
+  u.params[1] = (float)src.w;
+  u.params[2] = (float)src.h;
+  u.view[0] = (float)m.width;
+  u.view[1] = (float)m.height;
+  u.tint[0] = u.tint[1] = u.tint[2] = u.tint[3] = 1.0f;
+  [m.encoder setVertexBytes:&u length:sizeof(u) atIndex:0];
+  [m.encoder setFragmentBytes:&u length:sizeof(u) atIndex:0];
+  [m.encoder setRenderPipelineState:m.maskPipeline];
+  [m.encoder setFragmentTexture:ct atIndex:0];
+  [m.encoder setFragmentTexture:mt atIndex:1];
+  MTLScissorRect scissor = {0, 0, (NSUInteger)m.width, (NSUInteger)m.height};
+  if (clip != NULL && clip->w > 0 && clip->h > 0) {
+    int x0 = clip->x > 0 ? clip->x : 0;
+    int y0 = clip->y > 0 ? clip->y : 0;
+    int x1 = clip->x + clip->w < m.width ? clip->x + clip->w : m.width;
+    int y1 = clip->y + clip->h < m.height ? clip->y + clip->h : m.height;
+    if (x1 <= x0 || y1 <= y0) return 0;
+    scissor = (MTLScissorRect){(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0),
+                               (NSUInteger)(y1 - y0)};
+  }
+  [m.encoder setScissorRect:scissor];
+  [m.encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+  return 1;
+}
+
 static int mt_present_stage(MtBackend *m, MtStage *s) {
   double started = CACurrentMediaTime() * 1000.0;
   id<CAMetalDrawable> d = [m.layer nextDrawable];
@@ -289,6 +567,9 @@ static int mt_present_stage(MtBackend *m, MtStage *s) {
   [enc setFragmentTexture:s.texture atIndex:0];
   [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
   [enc endEncoding];
+  if (mt_frame_times()) {
+    fprintf(stderr, "native: stage %d draw ca=%.3f\n", s.serial, CACurrentMediaTime() * 1000.0);
+  }
   [cb presentDrawable:d];
   // The stage is free again once the GPU has read it: until then the page would be drawing
   // into a texture this pass is still copying out of.
@@ -306,6 +587,10 @@ static int mt_present_stage(MtBackend *m, MtStage *s) {
     [mm.stageLock unlock];
   }];
   [cb commit];
+  if (mt_frame_times()) {
+    fprintf(stderr, "native: stage %d present wait=%.3f acquire=%.3f commit=%.3f\n", s.serial,
+            waited, started + waited, CACurrentMediaTime() * 1000.0);
+  }
   [m.stageLock lock];
   m.framesPresented++;
   m.drawableWaitMs += waited;
@@ -356,12 +641,10 @@ static int mt_present_stage(MtBackend *m, MtStage *s) {
 }
 @end
 
-static int mt_tex_create(CompBackend *b, int w, int h) {
-  MtBackend *m = impl_of(b);
-  if (w <= 0 || h <= 0) return -1;
-  if (m.freeSlots.count == 0 && m.textures.count >= MT_MAX_TEX) return -1;
-  id<MTLTexture> t = mt_make_texture(m, w, h, MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
+/** Puts a texture into a free slot of the table; -1 when the table is full. */
+static int mt_tex_slot(MtBackend *m, id<MTLTexture> t) {
   if (t == nil) return -1;
+  if (m.freeSlots.count == 0 && m.textures.count >= MT_MAX_TEX) return -1;
   NSUInteger slot = m.freeSlots.firstIndex;
   if (slot != NSNotFound) {
     [m.freeSlots removeIndex:slot];
@@ -370,6 +653,38 @@ static int mt_tex_create(CompBackend *b, int w, int h) {
   }
   [m.textures addObject:t];
   return (int)m.textures.count - 1;
+}
+
+/** Creates a texture the compositor draws into and samples, or uploads or reads back: shared
+ *  memory and both usages, the one shape every caller can use. */
+static int mt_tex_create_mode(CompBackend *b, int w, int h, MTLTextureUsage usage,
+                              MTLStorageMode storage) {
+  MtBackend *m = impl_of(b);
+  if (w <= 0 || h <= 0) return -1;
+  if (m.freeSlots.count == 0 && m.textures.count >= MT_MAX_TEX) return -1;
+  id<MTLTexture> t = mt_make_texture_mode(m, w, h, usage, storage);
+  if (t == nil) return -1;
+  return mt_tex_slot(m, t);
+}
+
+static int mt_tex_create(CompBackend *b, int w, int h) {
+  return mt_tex_create_mode(b, w, h, MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget,
+                            MTLStorageModeShared);
+}
+
+/** A surface only the GPU writes and samples: the compositor's picture and stage, and the mask's
+ *  surfaces. Private memory is what keeps Apple Silicon's framebuffer compression on them, and the
+ *  CPU never touches these pixels. */
+int mt_tex_create_private(CompBackend *b, int w, int h) {
+  return mt_tex_create_mode(b, w, h, MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget,
+                            MTLStorageModePrivate);
+}
+
+/** A texture the CPU fills once with tex_upload and the compositor only samples: tiles, the flat
+ *  picture and the damage patch. Asking for render-target usage it never uses would cost the
+ *  driver the faster read-only layout. */
+int mt_tex_create_upload(CompBackend *b, int w, int h) {
+  return mt_tex_create_mode(b, w, h, MTLTextureUsageShaderRead, MTLStorageModeShared);
 }
 
 static void mt_tex_upload(CompBackend *b, int tex, CompRect dst, const unsigned char *pixels, int stride) {
@@ -438,6 +753,10 @@ static void mt_pass_begin(CompBackend *b, int target, int w, int h, uint32_t bac
     m.drawable = [m.layer nextDrawable];
     [m.stageLock lock];
     double waited = CACurrentMediaTime() * 1000.0 - started;
+    if (mt_frame_times()) {
+      fprintf(stderr, "native: drawable wait=%.3f acquire=%.3f\n", waited,
+              CACurrentMediaTime() * 1000.0);
+    }
     m.framesPresented++;
     m.drawableWaitMs += waited;
     if (waited > m.drawableWaitMax) m.drawableWaitMax = waited;
@@ -612,6 +931,7 @@ static void mt_destroy(CompBackend *b) {
   mt_end_frame(m);
   if (m.presenterOn) {
     [m.stageLock lock];
+    m.retainedStage = nil; // the window is going away, and with it the picture
     m.quit = YES;
     [m.stageLock broadcast];
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:0.3];
@@ -626,20 +946,6 @@ static void mt_destroy(CompBackend *b) {
 // Textures the page's canvases draw into, which the window host draws as they are instead of
 // rastering the canvas into a chunk: a WebGL drawing buffer shares an IOSurface with GL, and a 2D
 // canvas's bitmap is copied in as it is, premultiplied RGBA.
-
-/** Puts a texture into a free slot of the table; -1 when the table is full. */
-static int mt_tex_slot(MtBackend *m, id<MTLTexture> t) {
-  if (t == nil) return -1;
-  if (m.freeSlots.count == 0 && m.textures.count >= MT_MAX_TEX) return -1;
-  NSUInteger slot = m.freeSlots.firstIndex;
-  if (slot != NSNotFound) {
-    [m.freeSlots removeIndex:slot];
-    [m.textures replaceObjectAtIndex:slot withObject:t];
-    return (int)slot;
-  }
-  [m.textures addObject:t];
-  return (int)m.textures.count - 1;
-}
 
 /** A texture over an IOSurface's BGRA pixels, which GL draws into; -1 when Metal can't wrap it. */
 static int mt_tex_wrap_iosurface(CompBackend *b, IOSurfaceRef surface) {
@@ -662,7 +968,9 @@ static int mt_tex_create_rgba(CompBackend *b, int w, int h) {
                                                                                width:(NSUInteger)w
                                                                               height:(NSUInteger)h
                                                                            mipmapped:NO];
-  d.usage = MTLTextureUsageShaderRead;
+  // A canvas's fills can be drawn straight into it (NATIVE_GPU_CANVAS), so it is a render target
+  // as well as something the compositor samples.
+  d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
   d.storageMode = MTLStorageModeShared;
   return mt_tex_slot(m, [m.device newTextureWithDescriptor:d]);
 }
@@ -684,6 +992,72 @@ static void mt_tex_wait_idle(CompBackend *b, int tex) {
   if (cb == nil || cb == m.commandBuffer) return;
   if (cb.status < MTLCommandBufferStatusCompleted) [cb waitUntilCompleted];
   [m.readers removeObjectForKey:@(tex)];
+}
+
+/** Draws a batch of a canvas's shapes into one of its textures: the previous texture's pixels are
+ *  copied in first (or the target is cleared), then every shape is one quad in one draw call. */
+int mt_canvas_batch(CompBackend *b, int dst, int src, int clear, const MtSdfShape *shapes, int count,
+                    int width, int height) {
+  MtBackend *m = impl_of(b);
+  id<MTLTexture> d = mt_texture(m, dst);
+  if (d == nil || width <= 0 || height <= 0) return 0;
+  id<MTLTexture> s = src >= 0 ? mt_texture(m, src) : nil;
+  id<MTLCommandBuffer> cb = [m.queue commandBuffer];
+  if (!clear && s != nil && s != d) {
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    [blit copyFromTexture:s sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake((NSUInteger)width, (NSUInteger)height, 1)
+                toTexture:d destinationSlice:0 destinationLevel:0
+       destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [blit endEncoding];
+  }
+  // With nothing to copy from and no clear, the texture already holds the canvas's pixels: the
+  // caller wrote them in.
+  MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+  pass.colorAttachments[0].texture = d;
+  pass.colorAttachments[0].loadAction = clear ? MTLLoadActionClear : MTLLoadActionLoad;
+  pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+  pass.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+  id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+  if (count > 0 && m.sdfPipeline == nil) {
+    // No pipeline for the shapes: the caller draws them on the CPU instead.
+    [enc endEncoding];
+    return 0;
+  }
+  if (count > 0) {
+    id<MTLBuffer> buffer = [m.device newBufferWithBytes:shapes
+                                                 length:(NSUInteger)count * sizeof(MtSdfShape)
+                                                options:MTLResourceStorageModeShared];
+    float view[2] = {(float)width, (float)height};
+    [enc setRenderPipelineState:m.sdfPipeline];
+    [enc setVertexBuffer:buffer offset:0 atIndex:0];
+    [enc setVertexBytes:view length:sizeof(view) atIndex:1];
+    [enc setFragmentBuffer:buffer offset:0 atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:(NSUInteger)count * 6];
+  }
+  [enc endEncoding];
+  [cb commit];
+  // A readback has to wait for this work; a later frame samples the texture after it, because a
+  // queue runs committed command buffers in order.
+  if (m.canvasWrites == nil) m.canvasWrites = [NSMutableDictionary dictionary];
+  m.canvasWrites[@(dst)] = cb;
+  return 1;
+}
+
+/** Waits for the batch that last wrote a canvas texture, then copies its pixels out: the bitmap
+ *  the CPU path reads is exactly what the GPU drew. */
+int mt_tex_readback(CompBackend *b, int tex, void *dst, size_t stride) {
+  MtBackend *m = impl_of(b);
+  id<MTLTexture> t = mt_texture(m, tex);
+  if (t == nil || dst == NULL) return 0;
+  id<MTLCommandBuffer> cb = m.canvasWrites[@(tex)];
+  if (cb != nil) {
+    if (cb.status < MTLCommandBufferStatusCompleted) [cb waitUntilCompleted];
+    [m.canvasWrites removeObjectForKey:@(tex)];
+  }
+  [t getBytes:dst bytesPerRow:stride fromRegion:MTLRegionMake2D(0, 0, t.width, t.height)
+   mipmapLevel:0];
+  return 1;
 }
 
 static const CompBackendVTable MT_VT = {
@@ -729,25 +1103,35 @@ static CompBackend *mt_backend_with_layer(void *layer) {
       return NULL;
     }
   }
-  MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
-  pd.vertexFunction = [library newFunctionWithName:@"quad_vertex"];
-  pd.fragmentFunction = [library newFunctionWithName:@"quad_fragment"];
-  MTLRenderPipelineColorAttachmentDescriptor *att = pd.colorAttachments[0];
-  att.pixelFormat = MTLPixelFormatBGRA8Unorm;
-  // The textures hold premultiplied alpha, so the source is taken as it is.
-  att.blendingEnabled = YES;
-  att.rgbBlendOperation = MTLBlendOperationAdd;
-  att.alphaBlendOperation = MTLBlendOperationAdd;
-  att.sourceRGBBlendFactor = MTLBlendFactorOne;
-  att.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-  att.sourceAlphaBlendFactor = MTLBlendFactorOne;
-  att.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-  m.quadPipeline = [device newRenderPipelineStateWithDescriptor:pd error:&error];
-  if (m.quadPipeline == nil) {
-    fprintf(stderr, "native: the compositor's Metal pipeline did not build: %s\n",
-            error == nil ? "unknown error" : [[error description] UTF8String]);
+  // Every pipeline the manifest names, from the descriptors the build captured: a captured
+  // library holds every function the shaders declare, so the mask pass's function is there too.
+  // The textures hold premultiplied alpha, so a quad's source is taken as it is.
+  m.pipelines = [NSMutableArray arrayWithCapacity:NATIVE_SHADER_PIPELINE_COUNT];
+  for (size_t i = 0; i < NATIVE_SHADER_PIPELINE_COUNT; i++) {
+    MTLRenderPipelineDescriptor *pd = native_shader_descriptor(library, &kNativeShaderPipelines[i]);
+    id<MTLRenderPipelineState> state = [device newRenderPipelineStateWithDescriptor:pd error:&error];
+    if (state == nil) {
+      fprintf(stderr, "native: the compositor's %s Metal pipeline did not build: %s\n",
+              kNativeShaderPipelines[i].name,
+              error == nil ? "unknown error" : [[error description] UTF8String]);
+      return NULL;
+    }
+    [m.pipelines addObject:state];
+  }
+  int quad = native_shader_pipeline_index("quad");
+  if (quad < 0) {
+    fprintf(stderr, "native: shader_manifest.h has no quad pipeline\n");
     return NULL;
   }
+  m.quadPipeline = m.pipelines[(NSUInteger)quad];
+  int mask = native_shader_pipeline_index("mask");
+  if (mask < 0) {
+    fprintf(stderr, "native: shader_manifest.h has no mask pipeline\n");
+    return NULL;
+  }
+  m.maskPipeline = m.pipelines[(NSUInteger)mask];
+  int sdf = native_shader_pipeline_index("canvas_sdf");
+  if (sdf >= 0) m.sdfPipeline = m.pipelines[(NSUInteger)sdf];
   m.textures = [NSMutableArray array];
   m.freeSlots = [NSMutableIndexSet indexSet];
   id<MTLTexture> white = mt_make_texture(m, 1, 1, MTLTextureUsageShaderRead);
@@ -769,6 +1153,15 @@ static CompBackend *mt_backend_with_layer(void *layer) {
   b->vt = &MT_VT;
   b->impl = (__bridge_retained void *)m;
   return b;
+}
+
+/** Whether the backend hands each drawn frame to the presenter thread, which is where the wait
+ *  for a drawable and the display happens: the thread that runs the page has no present to block
+ *  on, so a frame loop can start each frame on the display's refresh. */
+int mt_presenter_active(CompBackend *b) {
+  if (b == NULL) return 0;
+  MtBackend *m = impl_of(b);
+  return m != nil && m.presenterOn;
 }
 
 CompBackend *comp_metal_backend(void) { return mt_backend_with_layer(NULL); }

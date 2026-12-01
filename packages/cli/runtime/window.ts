@@ -3,7 +3,7 @@
 // can share them; the DOM reaches the window object through document.defaultView.
 
 import type { Element, EventListener, EventListenerOrEventListenerObject, ListenerOptions, ScrollToOptions, Selection, WindowEventMap } from "./dom.ts";
-import { Event, MediaQueryListEvent, MutationObserver, ResizeObserver, currentEvent, customElements, dispatch, document, dirty, getComputedStyle, hasTransientActivation, consumeUserActivation, setCurrentEvent, setDefaultView, setWindowEventHost, trusted } from "./dom.ts";
+import { Event, MediaQueryListEvent, MutationObserver, ResizeObserver, currentEvent, customElements, dispatch, document, dirty, getComputedStyle, hasTransientActivation, hasEverActivated, consumeUserActivation, setCurrentEvent, setDefaultView, setWindowEventHost, trusted } from "./dom.ts";
 import { CSS } from "./cssom.ts";
 import { rasterScale } from "./device.ts";
 import * as domIface from "./dom.ts";
@@ -22,10 +22,11 @@ import { ServiceWorkerContainer } from "./updates.ts";
 import { invalidatePaint, invalidateStyle, layoutEpoch, markFullPaint } from "./invalidation.ts";
 import { viewport } from "./viewport.ts";
 import { hostQuit, hostPostMessage, hostWindowBlur, hostWindowClose, hostWindowFocus, hostWindowFrame, hostWindowId, hostWindowOpen, hostWindowSetFrame } from "./host.ts";
-import { mediaMatches, refreshSystemSettings } from "./media.ts";
+import { mediaMatches, refreshSystemSettings, serializeMediaQueryList } from "./media.ts";
 import { setTargetText } from "./target-text.ts";
 import { Clipboard } from "./clipboard.ts";
 import { setFollowLinkHook } from "./link-hook.ts";
+import { WindowControlsOverlay, WindowControlsOverlayGeometryChangeEvent, windowControlsOverlay } from "./window-controls.ts";
 
 // The audio element's engine registers here as the window loads, before any page markup is built.
 mediaElementIface.installMediaElement();
@@ -37,7 +38,8 @@ export class MediaQueryList {
   private listeners: EventListener[] = [];
 
   constructor(media: string) {
-    this.media = media;
+    // The list reads back normalized, as a browser serializes it: an invalid query is "not all".
+    this.media = serializeMediaQueryList(media);
     this.matches = mediaMatches(media);
   }
 
@@ -166,6 +168,19 @@ export class Navigator {
   /** The app's update check: an app whose web app manifest names `update_url` gets a
    *  registration here, with the browser's update()/updatefound shape. */
   readonly serviceWorker: ServiceWorkerContainer = new ServiceWorkerContainer();
+  /** The Window Controls Overlay: the titlebar region a page that draws under the titlebar can
+   *  lay out into, as env(titlebar-area-*) names it in CSS. */
+  readonly windowControlsOverlay = windowControlsOverlay;
+  /** Whether the page has a user gesture now, and whether it ever had one. */
+  readonly userActivation: UserActivation = new UserActivation();
+}
+
+/** A page's user activation, as navigator.userActivation reports it: whether a gesture's window is
+ *  open now, and whether the page has ever had one. */
+export class UserActivation {
+  get [Symbol.toStringTag](): string { return "UserActivation"; }
+  get isActive(): boolean { return hasTransientActivation(); }
+  get hasBeenActive(): boolean { return hasEverActivated(); }
 }
 
 export const navigator: Navigator = new Navigator();
@@ -308,6 +323,20 @@ export class Window {
   readonly customElements = customElements;
   readonly localStorage = localStorage;
   readonly sessionStorage = sessionStorage;
+  // The JavaScript built-ins, which a browser's window carries as its own properties: a page that
+  // looks one up by name -- WPT's reflection suite does `window[JsType]` to cast its expectations --
+  // finds it. The rest of the standard globals (Object, Array, Math, JSON, RegExp, Symbol, Map, Set,
+  // Promise, WeakMap, WeakSet, parseInt, parseFloat, isNaN, isFinite) have no scriptc lowering as
+  // values yet, so they stay bare names the compiled page calls instead of properties it reads.
+  readonly String = String;
+  readonly Number = Number;
+  readonly Boolean = Boolean;
+  readonly Date = Date;
+  readonly Error = Error;
+  readonly TypeError = TypeError;
+  readonly RangeError = RangeError;
+  readonly encodeURIComponent = encodeURIComponent;
+  readonly decodeURIComponent = decodeURIComponent;
   // Every name a page can reach through `window` as the global object: the DOM interfaces it
   // can test with `name in window` or `window[name]`, and the other module's classes.
   // CustomEvent is left out: scriptc can't take a generic class as a value (issue 48).
@@ -448,6 +477,8 @@ export class Window {
   readonly ValidityState = domIface.ValidityState;
   readonly WebGL2RenderingContext = domIface.WebGL2RenderingContext;
   readonly WheelEvent = domIface.WheelEvent;
+  readonly WindowControlsOverlay = WindowControlsOverlay;
+  readonly WindowControlsOverlayGeometryChangeEvent = WindowControlsOverlayGeometryChangeEvent;
   readonly XMLDocument = domIface.XMLDocument;
   readonly implementation = domIface.implementation;
   readonly Highlight = highlightIface.Highlight;
@@ -1183,10 +1214,15 @@ let loadFired = false;
  * `TestRendered` makes its change there, so the snapshot shows the state the reference does.
  */
 export function dispatchTestRendered(): void {
+  // WPT fires TestRendered at the document element, and a reftest that changes the page after
+  // its first render listens there to make the change and drop reftest-wait.
   const event = trusted(new Event("TestRendered"));
-  event.target = document;
-  document.dispatchEvent(event);
+  const root = document.documentElement;
+  event.target = root;
+  root.dispatchEvent(event);
 }
+
+export function resetLoadGate(): void { loadFired = false; }
 
 export function dispatchLoad(): void {
   if (loadFired) return;

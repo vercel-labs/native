@@ -440,6 +440,14 @@ export declare function hostCanvasSetFont(id: number, size: number, weight: numb
  * hue-rotate, invert, opacity.
  */
 export declare function hostCanvasSetFilter(id: number, def: string): void;
+/**
+ * Runs an inline SVG filter chain over a rect of the canvas bitmap, in device pixels: the filter
+ * region (x, y, w, h) the region's pixels are the source graphic, and the result replaces them.
+ * `def` is the definition runtime/svg-filters.ts compiles, with lengths already in device pixels;
+ * `linear` is 1 when color-interpolation-filters asks for linear RGB.
+ */
+export declare function hostCanvasSvgFilter(id: number, def: string, linear: number,
+  x: number, y: number, w: number, h: number): void;
 export declare function hostCanvasBeginPath(id: number): void;
 export declare function hostCanvasMoveTo(id: number, x: number, y: number): void;
 export declare function hostCanvasLineTo(id: number, x: number, y: number): void;
@@ -450,6 +458,11 @@ export declare function hostCanvasArc(id: number, cx: number, cy: number, r: num
 export declare function hostCanvasArcTo(id: number, x1: number, y1: number, x2: number, y2: number, r: number): void;
 export declare function hostCanvasRect(id: number, x: number, y: number, w: number, h: number): void;
 export declare function hostCanvasFill(id: number, rule: number): void;
+/** Fills the current path with the source canvas's bitmap repeated as a tile of w x h units under
+ *  the matrix (a, b, c, d, e, f), the way an SVG pattern repeats its cell. Returns 1 when the host
+ *  drew the fill, and 0 when it does not support tiled fills and the caller must draw each tile. */
+export declare function hostCanvasFillTile(id: number, sourceId: number, a: number, b: number,
+  c: number, d: number, e: number, f: number, w: number, h: number, rule: number): number;
 export declare function hostCanvasStroke(id: number): void;
 export declare function hostCanvasClip(id: number, rule: number): void;
 export declare function hostCanvasFillRect(id: number, x: number, y: number, w: number, h: number): void;
@@ -473,6 +486,9 @@ export declare function hostCanvasDrawPart(id: number, x: number, y: number, w: 
 
 /** The window's backing scale factor (2 on a retina display), 1 headless. */
 export declare function hostBackingScale(): number;
+/** The display's own scale factor (2 on a retina display), with or without a window on it: the
+ *  screen a first window opens on. */
+export declare function hostDisplayScale(): number;
 /** 1 when the system asks apps to reduce motion. */
 export declare function hostReducedMotion(): number;
 /** The system's appearance: 1 for dark, 0 for light. */

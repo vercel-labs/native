@@ -2754,8 +2754,10 @@ function paintBox(el: Node, x: number, y: number, parentOpacity: number, skipBg:
       if (effect !== 0) {
         // A floats-only pass paints into a layer of its own, after the box's content has been
         // composited. The backdrop was filtered by the first pass, so filtering it again here
-        // would invert (or blur) it twice.
-        const backdrop = mode === 2 ? [] : elementBackdropFilter(el);
+        // would invert (or blur) it twice. A hidden box paints nothing, and its backdrop filter
+        // shows nothing with it: filtering the page behind it would leave the filtered rectangle.
+        const backdrop = mode === 2 || el.sv[P.P_VISIBILITY] !== P.VIS_VISIBLE
+          ? [] : elementBackdropFilter(el);
         const spec = filterSpec(el, elementFilter(el), backdrop, damage.limited && backdropReuses(el));
         // An opacity group alone can fade in place; filters, blend modes and backdrops are part
         // of the recorded spec and need the page painted for a new value.
@@ -3642,12 +3644,44 @@ function paintTopLayer(): void {
   if (layer.length === 0) return;
   paintingTopLayer = true;
   for (const el of layer) {
-    // Only a modal dialog draws a ::backdrop: a popover on the top layer has none, and a dialog
-    // the page doesn't render draws neither itself nor its backdrop.
-    if (el instanceof HTMLDialogElement && el.isModal && display(el) !== P.D_NONE) paintBackdrop(el);
-    paintContext(el, el.x, el.y, 1, false);
+    // Every element in the top layer draws its ::backdrop: a modal dialog, a popover, a
+    // fullscreen element (CSS Position 4, and the backdrop pseudo-element applies to all of
+    // them). An element the page doesn't render draws neither itself nor its backdrop.
+    if (display(el) !== P.D_NONE) paintBackdrop(el);
+    // The top layer paints the box on its own, outside the tree walk that adds the ancestors'
+    // offsets; el.x is relative to the root's own offset (a body margin moves it), so add those
+    // back or the box paints that far up and to the left of the place its layout gives it.
+    const p = viewportPosition(el);
+    paintContext(el, p[0], p[1], 1, false);
   }
   paintingTopLayer = false;
+}
+
+/** A box's place in viewport coordinates: the offsets of it and its ancestors, as the tree walk
+ *  paints them. A top-layer box has no walked parent to add them for it. */
+function viewportPosition(el: Node): number[] {
+  let x = 0;
+  let y = 0;
+  for (let e: Node | null = el; e !== null; e = e.parentElement) {
+    x += e.x;
+    y += e.y;
+  }
+  return [x, y];
+}
+
+/**
+ * Where a top-layer element's own hit test starts: the offsets of the ancestors the tree walk
+ * would have added before reaching it. The box's el.x is relative to the root's own offset, and
+ * hitTest() adds it to this origin, so the box is hit tested where paintTopLayer paints it.
+ */
+export function topLayerOrigin(el: Node): number[] {
+  let x = 0;
+  let y = 0;
+  for (let a = el.parentElement; a !== null; a = a.parentElement) {
+    x += a.x;
+    y += a.y;
+  }
+  return [x, y];
 }
 
 /**
