@@ -20,6 +20,8 @@ import { AssetBundle, copyBundle, publicDirOf, type BundleCopy, type BundleFile 
 import { workerEntries } from "./worker-entries.ts";
 import { TABLE_FIELDS } from "./fields.ts";
 import { BuildCache, fastKey, programIdentity, programKey, programManifest, readBuildRecord, writeBuildRecord, writeManifest, type CacheEntry } from "./cache.ts";
+import { findScriptc } from "./scriptc.ts";
+export { findScriptc } from "./scriptc.ts";
 import { PAGE_TABLES_DIR, PAGE_TABLES_FILE } from "../shared/page-tables.ts";
 import { writeUpdateConfig } from "./updates.ts";
 import { BuildProgress, parseTimingLine, type TimingEvent } from "./progress.ts";
@@ -35,54 +37,6 @@ export const color = process.stderr.isTTY ?? false;
 /** A build error the caller reports; the dev command catches it and keeps watching. */
 export function die(msg: string): never {
   throw new Error(`native: ${msg}`);
-}
-
-/**
- * The scriptc command. `node_modules/.bin/scriptc` is a symlink to the native compiler on Unix
- * and an npm shell shim on Windows, which a process cannot start directly; the compiler itself
- * lives at `scriptc/bin/scriptc.exe` once its install script has run, and in its platform package
- * when that script was skipped (npm's allowScripts gate, for instance).
- */
-/** The size under which scriptc's executable is still the placeholder its package ships. */
-const PLACEHOLDER_BYTES = 4096;
-
-export function findScriptc(): string {
-  // A path named outright wins: it is how a checkout of the compiler itself, or a build of it in a
-  // directory of its own, is used without installing anything over the project.
-  const chosen = process.env.NATIVE_SCRIPTC;
-  if (chosen !== undefined && chosen !== "" && existsSync(chosen)) return chosen;
-  // scriptc ships a placeholder script as its executable until its install script swaps the
-  // release binary in, so a placeholder is passed over for the platform package's own binary.
-  const scriptcDir = installedPackage(ROOT, "scriptc");
-  const installed = scriptcDir === null ? null : join(scriptcDir, "bin", "scriptc.exe");
-  if (installed !== null && existsSync(installed) && statSync(installed).size > PLACEHOLDER_BYTES) return installed;
-  // The platform package sits beside scriptc: in its own node_modules under pnpm, and in the
-  // nearest one above it, or above the CLI, when npm hoists it.
-  const searched = [...(scriptcDir === null ? [] : nodeModulesDirs(scriptcDir)), ...nodeModulesDirs(ROOT)];
-  for (const modules of searched) {
-    const scoped = join(modules, "@scriptc");
-    if (!existsSync(scoped)) continue;
-    for (const name of readdirSync(scoped)) {
-      if (!name.startsWith("cli-")) continue;
-      for (const rel of [["dist", "bin", "scriptc.exe"], ["bin", "scriptc.exe"], ["dist", "bin", "scriptc"],
-                         ["bin", "scriptc"]]) {
-        const candidate = join(scoped, name, ...rel);
-        if (existsSync(candidate)) return candidate;
-      }
-    }
-  }
-  if (installed !== null && existsSync(installed)) return installed;
-  // npm's own shim: on Windows a .cmd beside the .exe a package's install script places, and it is
-  // what a project that replaced the compiler (a checkout's own CLI, a build of main) ends up
-  // with. The executable above is the published release, so the shim is only reached when that
-  // is gone.
-  for (const modules of nodeModulesDirs(ROOT)) {
-    for (const name of ["scriptc.cmd", "scriptc"]) {
-      const local = join(modules, ".bin", name);
-      if (existsSync(local)) return local;
-    }
-  }
-  return "scriptc";
 }
 
 /**

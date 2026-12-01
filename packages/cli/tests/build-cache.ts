@@ -4,11 +4,11 @@
 //   npm test
 
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { BuildCache, changedModules, fastKey, moduleName, programIdentity, programKey, programManifest, readBuildRecord, sdkDigest, summarizeModules } from "../compiler/cache.ts";
+import { BuildCache, changedModules, fastKey, forgetCacheIdentities, moduleName, programIdentity, programKey, programManifest, readBuildRecord, sdkDigest, summarizeModules } from "../compiler/cache.ts";
 import { build, pageDataPath } from "../compiler/build.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -158,6 +158,110 @@ const changed = changedModules(before, after);
 ok("the change report names edited, removed and added modules", JSON.stringify(changed) === JSON.stringify(["src/added.ts", "src/app.ts", "src/gone.ts"]));
 ok("vendored copies keep their package path", moduleName("src/deps/preact/dist/preact.cjs") === "preact/dist/preact.cjs" && moduleName("src/app.ts") === "app.ts");
 ok("a long change list is shortened", summarizeModules(["a", "b", "c", "d", "e"], 3) === "a, b, c and 2 more");
+
+// The compiler and the runtime pack a build uses are part of the key. Agents patch a compiler's
+// dist in place — same path, same size, sometimes the same mtime — so a dist file's content is
+// what decides the compiler's identity, and a pack's stamp decides the pack's.
+const compilers = join(work, "compilers");
+const compilerA = join(compilers, "a");
+const compilerB = join(compilers, "b");
+for (const root of [compilerA, compilerB]) {
+  mkdirSync(join(root, "bin"), { recursive: true });
+  mkdirSync(join(root, "dist"), { recursive: true });
+  writeFileSync(join(root, "bin", "scriptc.exe"), "#!/bin/sh\nexit 0\n");
+  writeFileSync(join(root, "dist", "frontend.js"), "lowerer one\n");
+  writeFileSync(join(root, "bin", "scriptc.exe.json"), JSON.stringify({ tsc_ts: "../dist/frontend.js" }));
+}
+const packs = join(work, "packs");
+for (const [name, stamp] of [["a", '{"runtime_abi":54,"units":"one"}'], ["b", '{"runtime_abi":54,"units":"two"}']] as const) {
+  mkdirSync(join(packs, name), { recursive: true });
+  writeFileSync(join(packs, name, "runtime-pack.json"), stamp);
+}
+const savedCompiler = process.env["NATIVE_SCRIPTC"];
+const savedPack = process.env["SCRIPTC_RUNTIME_PACK"];
+try {
+  process.env["NATIVE_SCRIPTC"] = join(compilerA, "bin", "scriptc.exe");
+  process.env["SCRIPTC_RUNTIME_PACK"] = join(packs, "a");
+  forgetCacheIdentities();
+  const compilerAKey = fastKey(options);
+  ok("the same compiler and runtime pack share a key", fastKey(options) === compilerAKey);
+
+  process.env["NATIVE_SCRIPTC"] = join(compilerB, "bin", "scriptc.exe");
+  forgetCacheIdentities();
+  ok("a compiler swapped at another path changes the key", fastKey(options) !== compilerAKey);
+
+  process.env["NATIVE_SCRIPTC"] = join(compilerA, "bin", "scriptc.exe");
+  const frontend = join(compilerA, "dist", "frontend.js");
+  const was = statSync(frontend);
+  writeFileSync(frontend, "lowerer two\n");
+  utimesSync(frontend, was.atime, was.mtime);
+  forgetCacheIdentities();
+  const patched = fastKey(options);
+  ok("a dist file patched in place (same size and mtime) changes the key", patched !== compilerAKey);
+  const storedKey = programKey(compilerAKey, new Map());
+  cache!.save({ key: storedKey, fast: compilerAKey, out: output, dev: false, bin: fakeBin,
+    summary: "", stderr: "", diagnostics: "", files: new Map() });
+  ok("the patched compiler misses the entry the old one stored", cache!.lookupFast(patched) === null);
+  ok("the compiler that stored the entry still finds it", cache!.lookupFast(compilerAKey)?.key === storedKey);
+
+  process.env["SCRIPTC_RUNTIME_PACK"] = join(packs, "b");
+  forgetCacheIdentities();
+  ok("a different runtime pack changes the key", fastKey(options) !== patched);
+
+  // pnpm links the compiler's package into node_modules, and the compiler's manifest names its
+  // dist entries by climbing out of the package with ../../../../: those entries resolve only
+  // from the real directory, not from the path a project sees. The identity must read them
+  // through the real directory, and a patch there must still change the key.
+  const store = join(work, "toolchain", "node_modules", ".pnpm");
+  const realPackage = join(store, "scriptc@0.4.17", "node_modules", "scriptc");
+  mkdirSync(join(realPackage, "bin"), { recursive: true });
+  mkdirSync(join(realPackage, "dist", "lib"), { recursive: true });
+  writeFileSync(join(realPackage, "bin", "scriptc.exe"), "#!/bin/sh\nexit 0\n");
+  writeFileSync(join(realPackage, "dist", "lib", "frontend.js"), "linked one\n");
+  const manifestEntry = "../../../../scriptc@0.4.17/node_modules/scriptc/dist/lib/frontend.js";
+  writeFileSync(join(realPackage, "bin", "scriptc.exe.json"), JSON.stringify({ tsc_ts: manifestEntry }));
+  // Outside the app directory, so the app's dependency digest cannot explain a key change.
+  const projectModules = join(work, "project", "node_modules");
+  mkdirSync(projectModules, { recursive: true });
+  const linkedCompiler = join(projectModules, "scriptc");
+  symlinkSync(realPackage, linkedCompiler, "dir");
+  const logicalEntry = resolve(dirname(join(linkedCompiler, "bin", "scriptc.exe.json")), manifestEntry);
+  ok("the manifest's entries do not resolve from the path a project sees", !existsSync(logicalEntry));
+  process.env["NATIVE_SCRIPTC"] = join(linkedCompiler, "bin", "scriptc.exe");
+  delete process.env["SCRIPTC_RUNTIME_PACK"];
+  forgetCacheIdentities();
+  const linkedKey = fastKey(options);
+  const linkedEntry = join(realPackage, "dist", "lib", "frontend.js");
+  const linkedStat = statSync(linkedEntry);
+  writeFileSync(linkedEntry, "linked two\n");
+  utimesSync(linkedEntry, linkedStat.atime, linkedStat.mtime);
+  forgetCacheIdentities();
+  ok("a dist file patched through a symlinked compiler changes the key", fastKey(options) !== linkedKey);
+
+  // A compiler that is a wrapper script (a canary or a source build): its text names the
+  // JavaScript it runs, so that entry's directory is hashed too.
+  const wrapper = join(work, "wrappers", "w");
+  mkdirSync(join(wrapper, "bin"), { recursive: true });
+  mkdirSync(join(wrapper, "dist"), { recursive: true });
+  writeFileSync(join(wrapper, "bin", "scriptc"), "#!/bin/sh\nexec node ../dist/main.js \"$@\"\n");
+  writeFileSync(join(wrapper, "dist", "main.js"), "compiler one\n");
+  process.env["NATIVE_SCRIPTC"] = join(wrapper, "bin", "scriptc");
+  delete process.env["SCRIPTC_RUNTIME_PACK"];
+  forgetCacheIdentities();
+  const wrapped = fastKey(options);
+  const entryFile = join(wrapper, "dist", "main.js");
+  const entryStat = statSync(entryFile);
+  writeFileSync(entryFile, "compiler two\n");
+  utimesSync(entryFile, entryStat.atime, entryStat.mtime);
+  forgetCacheIdentities();
+  ok("an entry patched in place behind a wrapper compiler changes the key", fastKey(options) !== wrapped);
+} finally {
+  if (savedCompiler === undefined) delete process.env["NATIVE_SCRIPTC"];
+  else process.env["NATIVE_SCRIPTC"] = savedCompiler;
+  if (savedPack === undefined) delete process.env["SCRIPTC_RUNTIME_PACK"];
+  else process.env["SCRIPTC_RUNTIME_PACK"] = savedPack;
+  forgetCacheIdentities();
+}
 
 // The cache stays inside its cap.
 process.env["NATIVE_CACHE_MAX_MB"] = "0.001";
