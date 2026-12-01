@@ -225,9 +225,12 @@
     justify-content: space-between;
   }
 
+  /* The stage paints over the whole window, the title bar included; it must not take the pointer,
+     or the title bar stops dragging and the search field stops taking focus. */
   .stage {
     position: absolute;
     inset: 0;
+    pointer-events: none;
   }
   .trails {
     position: absolute;
