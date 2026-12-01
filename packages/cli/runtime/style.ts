@@ -34,7 +34,7 @@ import { hostBackingScale, hostFontAscentDevice, hostFontDescentDevice, hostFont
 import { mediaMatches } from "./media.ts";
 import { containerMatches } from "./container.ts";
 import { hintDecls } from "./hints.ts";
-import { ADOPTED, getSheetFonts, refreshSheet, runtimeRulesExist, runtimeRulesReachBeyond, setCompiledSheetMediaSink, setCompiledSheetOffSink, setCounterStyleSink, setSheetContent, sheetLayerRank, sheetLayerTotal } from "./sheets.ts";
+import { ADOPTED, getSheetFonts, refreshSheet, runtimeContainerRules, runtimeRulesExist, runtimeRulesReachBeyond, runtimeStyleQueryRules, setCompiledSheetMediaSink, setCompiledSheetOffSink, setCounterStyleSink, setSheetContent, sheetLayerRank, sheetLayerTotal } from "./sheets.ts";
 import type { CSSStyleSheet, SheetRule } from "./sheets.ts";
 import { registrationCount, registeredProperty, registrations } from "./registered.ts";
 import { viewport } from "./viewport.ts";
@@ -3086,6 +3086,46 @@ function pseudoRulesTestIdentity(el: Element, ident: IdentityChange): boolean {
  * tests, a child list whose positions and text runs the pass has to see, or any runtime sheet at
  * all, whose selectors this engine can't index.
  */
+/**
+ * Whether any rule in play is a style query. Its condition is matched against an ancestor's
+ * custom properties and attributes, so an attribute written on an element can turn a rule on for
+ * everything below it — the one way an attribute change reaches descendants that no selector
+ * chain tests.
+ */
+let styleQueriesSeen = false;
+function styleQueryRulesExist(): boolean {
+  if (runtimeStyleQueryRules()) return true;
+  if (styleQueriesSeen) return true;
+  for (const c of tables.ruleContainer) {
+    if (c.indexOf("style(") >= 0) {
+      styleQueriesSeen = true;
+      return true;
+    }
+  }
+  for (const entry of activeSheets) {
+    for (const r of entry.sheet.styleRules) {
+      if (r.container.indexOf("style(") >= 0) {
+        styleQueriesSeen = true;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Whether any rule in play has a container condition. A rule below an element finds its container
+ * by walking ancestors and testing their names, so renaming an element here can turn a container
+ * rule on or off for everything inside it.
+ */
+function containerQueryRulesExist(): boolean {
+  if (tables.ruleContainer.length > 0 || runtimeContainerRules()) return true;
+  for (const entry of activeSheets) {
+    for (const r of entry.sheet.styleRules) if (r.container !== "") return true;
+  }
+  return false;
+}
+
 function descendantsCanSeeChange(el: Element, ident: IdentityChange, stateDelta: number): boolean {
   // A child list moved: `:nth-child` below it, `:empty`, and a flex or grid run that has to merge
   // all need the pass.
@@ -3100,6 +3140,8 @@ function descendantsCanSeeChange(el: Element, ident: IdentityChange, stateDelta:
   // A filtered ancestor compound matches through its descendants' positions, so a restyled root
   // can change what a rule below it matches even when the root's own style did not move.
   if (chainNthOfRulesExist()) return true;
+  // A style query can read an attribute of the container from below, which no selector chain sees.
+  if (ident.other && styleQueryRulesExist()) return true;
   ensureChainIndex();
   // An inline style is an attribute too, and only a rule that tests the style attribute can match
   // one, on this element or in an ancestor chain below it.
@@ -3215,7 +3257,16 @@ export function restyleSubtree(root: Node, parent: Node | null): void {
   const prepass = computeStyleCore(root, parent);
   const changed = changedPaintOnly(root, oldV, oldU);
   const customsMoved = !sameCustoms(root.cprops, oldCprops);
-  if (changed === null || customsMoved || descendantsCanSeeChange(root, ident, oldState ^ root.state)) {
+  // A container rule below the element finds its container by name while it is styled, so a
+  // renamed element turns those rules on or off for everything inside it.
+  const renamed = root.sv[P.P_CONTAINER_NAME] !== oldV[P.P_CONTAINER_NAME] && containerQueryRulesExist();
+  // A length in a container query can rest on this element's font size or on the root's, so a
+  // font that moved below restyles the subtree that asks about it.
+  const fontMoved = (root.sv[P.P_FONT_SIZE] !== oldV[P.P_FONT_SIZE] ||
+    root.sv[P.P_LINE_HEIGHT] !== oldV[P.P_LINE_HEIGHT] ||
+    root.sv[P.P_WRITING_MODE] !== oldV[P.P_WRITING_MODE]) && containerQueryRulesExist();
+  if (changed === null || customsMoved || renamed || fontMoved ||
+    descendantsCanSeeChange(root, ident, oldState ^ root.state)) {
     styleDescendants(root, parent, prepass);
     return;
   }
