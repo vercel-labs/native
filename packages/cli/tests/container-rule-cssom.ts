@@ -27,7 +27,7 @@ log("bare " + JSON.stringify(b.containerName) + " " + JSON.stringify(b.container
 
 const EXPECTED_LOG = [
   // CONTAINER_RULE (20), the name, the lower-cased condition, and its one rule.
-  'first 20 "sidebar" "style(--foo: bar)" "style(--foo: bar)" 1',
+  'first 20 "sidebar" "style(--foo: bar)" "sidebar style(--foo: bar)" 1',
   // A bare condition has no name, and an empty block is still a rule.
   'bare "" "style(--x: 1)" 1',
 ];

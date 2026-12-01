@@ -15,9 +15,11 @@ const PAGE = `<!doctype html>
   #t2 { color: lime; }
   #c { --q: yes; }
   #f { color: lime; }
+  #t3 { color: lime; }
   @container style(--q: attr(data-q, yes)) { #f { color: green; } }
+  @container (min-width: 100px) { #t3 { color: red; } }
 </style></head><body>
-<div id="c"><div id="t1"></div><div id="t2"></div><div id="f"></div></div>
+<div id="c"><div id="t1"></div><div id="t2"></div><div id="f"></div><div id="t3"></div></div>
 <script type="module">
 requestAnimationFrame(() => {
   const color = (id: string): string => getComputedStyle(document.getElementById(id) as HTMLElement).color;
@@ -41,6 +43,17 @@ requestAnimationFrame(() => {
   console.log("case " + JSON.stringify(casedRule.containerName) + " " + JSON.stringify(casedRule.containerQuery));
   // With the attribute missing, the fallback stands as written and matches the container's value.
   console.log("fallback " + color("f"));
+  // Deleting a block from a build-compiled <style> takes its compiled styles out too.
+  const page = document.styleSheets[0];
+  const compiled = color("t3");
+  page.deleteRule(page.cssRules.length - 1);
+  console.log("compiled " + compiled + " " + color("t3"));
+  // A named size query keeps its name out of the condition.
+  const named = new CSSStyleSheet();
+  named.replaceSync("@container Sidebar (width > 100px) { }");
+  const namedRule = named.cssRules[0];
+  console.log("named " + JSON.stringify(namedRule.containerName) + " " + JSON.stringify(namedRule.containerQuery) +
+    " " + JSON.stringify(namedRule.conditionText) + " " + JSON.stringify(namedRule.cssText));
 });
 </script>
 </body></html>`;
@@ -52,6 +65,11 @@ const EXPECTED_LOG = [
   "insert rgb(255, 0, 0)",
   'case "Foo" "style(--X: Bar)"',
   "fallback rgb(0, 128, 0)",
+  // A block deleted from a build-compiled <style> stops applying too.
+  "compiled rgb(255, 0, 0) rgb(0, 255, 0)",
+  // A named size query keeps the name out of containerQuery, and conditionText names both, as
+  // Chrome 158 serializes them.
+  'named "Sidebar" "(width > 100px)" "Sidebar (width > 100px)" "@container Sidebar (width > 100px) {\\n}"',
 ];
 
 let failed = 0;

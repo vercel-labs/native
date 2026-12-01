@@ -492,9 +492,9 @@ export class CSSContainerRule {
     return 20;
   }
 
-  /** CSSOM's `conditionText` is the container's query, as `containerQuery` is. */
+  /** CSSOM's `conditionText` is the name and the query, as Chrome serializes them. */
   get conditionText(): string {
-    return this.containerQuery;
+    return this.containerName === "" ? this.containerQuery : this.containerName + " " + this.containerQuery;
   }
 
   /** The block as CSSOM serializes it: its condition, then its rules two spaces in. */
@@ -1060,6 +1060,11 @@ export class CSSStyleSheet {
     if (gone instanceof CSSMediaRule || gone instanceof CSSContainerRule) {
       this.cssRules.splice(at, 1);
       this.rebuildRules();
+      // A sheet the build compiled keeps its rules in the build's tables, so deleting the CSSOM
+      // entry alone leaves them applying. The sheet becomes a runtime sheet, as it does for a
+      // deleted style rule, and the engine stands its compiled copies down.
+      noteSheetStates();
+      makeLive(this);
       return;
     }
     if (gone instanceof CSSPropertyRule) {
@@ -1472,8 +1477,12 @@ function containerQueryText(text: string): string {
 function containerNameAndQuery(text: string): { name: string; query: string } {
   const t = containerQueryText(text);
   if (t === "") return { name: "", query: "" };
-  // A condition that begins with a parenthesis, `not`, or a query function has no name.
-  if (t.startsWith("(") || /^not\b/i.test(t) || /^[a-z-]+\s*\(/i.test(t)) return { name: "", query: t };
+  // A condition that begins with a parenthesis, `not`, or a query function has no name. Only
+  // `style(` and `scroll-state(` are functions of the grammar; a name may be followed by a
+  // parenthesised condition, as in `Sidebar (width > 100px)`.
+  if (t.startsWith("(") || /^not\b/i.test(t) || /^(?:style|scroll-state)\s*\(/i.test(t)) {
+    return { name: "", query: t };
+  }
   const m = /^([^\s(]+)\s*([\s\S]*)$/.exec(t);
   if (m === null) return { name: "", query: t };
   return { name: m[1], query: m[2].trim() };
