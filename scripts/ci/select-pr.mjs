@@ -52,6 +52,21 @@ const ALIASES = {
 };
 
 const DOCS = [/\.md$/, /^apps\/docs\//, /^packages\/cli\/docs\//, /^LICENSE$/, /^\.github\/ISSUE_TEMPLATE\//];
+/** Changes that only touch CI itself: they run the small WPT smoke sample, not the core set. */
+const CI_ONLY = [
+  /^\.github\/workflows\//,
+  /^scripts\/ci\//,
+  /^packages\/cli\/tests\/(ci-|suite\.ts$|flaky-quarantine\.json$)/,
+];
+/** A four-core hosted runner completes about ten batches (100 pages) in the 30-minute WPT lane. */
+const PR_PAGE_CAP = 400;
+const PAGES_PER_SHARD = 100;
+/**
+ * The committed results count fewer pages than the pinned checkout runs: in run 46591762790 the
+ * six core directories held 981 result rows but 1,484 runnable pages (371 per shard). Size the
+ * shards from the larger number so a shard holds about a hundred pages on a four-core runner.
+ */
+const RESULTS_TO_RUNNABLE = 1.5;
 const EXAMPLES = [
   /^examples\//,
   /^packages\/cli\/compiler\//,
@@ -149,12 +164,14 @@ function main() {
   const empty = changed.length === 0;
   const broad = full || empty;
   const docsOnly = !empty && changed.every(isDocs);
+  const ciOnly = !empty && changed.every((path) => CI_ONLY.some((pattern) => pattern.test(path)));
   const mode = deferred ? "deferred-stack" : full || empty ? "full" : docsOnly ? "docs-only" : "pr";
 
   let unitMatrix = [];
   let wptDirs = [];
   let wptMatrix = [];
   let wptPages = 0;
+  let wptSmoke = "";
   let exampleMatrix = [];
   let runExamples = false;
   if (mode === "pr" || mode === "full") {
@@ -183,10 +200,23 @@ function main() {
     wptDirs = broad ? [...new Set([...CORE_DIRS, ...selectWptDirs(changed)])].sort() : selectWptDirs(changed);
     const counts = pagesByDir();
     wptPages = wptDirs.reduce((sum, dir) => sum + (counts.get(dir) ?? 0), 0);
+    // A CI-only change cannot reach a page's rendering, so the core set would spend the whole
+    // budget compiling pages the change cannot affect. Run its deterministic 20% sample instead.
+    if (ciOnly && wptDirs.length > 0) wptSmoke = "0.2";
+    // A four-core hosted runner completes about ten batches (100 pages) in the 30-minute WPT
+    // lane, so a pull request runs at most 400 runnable pages, sampled at up to 20%, in up to
+    // four shards of about 100.
+    const runnablePages = Math.ceil(wptPages * RESULTS_TO_RUNNABLE);
+    if (wptDirs.length > 0 && runnablePages > PR_PAGE_CAP) {
+      // Round the fraction down so the sampled pages stay under the cap; 0.2 is the most taken.
+      const capSmoke = Math.min(0.2, Math.floor((PR_PAGE_CAP / runnablePages) * 1000) / 1000);
+      wptSmoke = wptSmoke === "" ? String(capSmoke) : String(Math.min(Number(wptSmoke), capSmoke));
+    }
+    const budgetPages = Math.ceil(runnablePages * (wptSmoke === "" ? 1 : Number(wptSmoke)));
     // A selected directory with no rows in the committed results (the accessibility suites are
     // one) still needs a job: the shard count is a budget, not a reason to run nothing.
     if (wptDirs.length > 0) {
-      const count = Math.min(4, Math.max(1, Math.ceil(Math.max(1, wptPages) / 300)));
+      const count = Math.min(4, Math.max(1, Math.ceil(Math.max(1, budgetPages) / PAGES_PER_SHARD)));
       wptMatrix = Array.from({ length: count }, (_, at) => ({ shard: at + 1 }));
     }
 
@@ -205,9 +235,10 @@ function main() {
     wpt_dirs: wptDirs.join(" "),
     wpt_matrix: JSON.stringify(wptMatrix),
     wpt_pages: String(wptPages),
-    // A pull request runs at most 1,200 pages. Above that, the deterministic sample keeps the
-    // selected directories under the cap; the workflow passes it as --smoke.
-    wpt_smoke: wptPages > 1200 ? Math.min(0.2, 1200 / wptPages).toFixed(3) : "",
+    // A pull request runs at most 400 runnable pages, about four shards of 100 on a four-core
+    // runner. Above that the deterministic sample keeps it under the cap; the workflow passes
+    // it as --smoke.
+    wpt_smoke: wptSmoke,
     wpt_full: String(broad),
     run_examples: String(runExamples),
     example_matrix: JSON.stringify(exampleMatrix),
