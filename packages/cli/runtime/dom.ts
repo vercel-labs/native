@@ -6657,6 +6657,8 @@ export class HTMLImageElement extends HTMLElement {
   /**
    * Resolves when the image's pixels are ready to paint, as a browser's decode() does, and rejects
    * with an EncodingError when they can't be made, or an InvalidStateError when there is no source.
+   * The element's own load settles first — it is what sets the decoded id that drawImage and
+   * naturalWidth read — so a drawImage on the turn this resolves paints the picture.
    */
   decode(): Promise<void> {
     return new Promise<void>((resolve, reject) => {
