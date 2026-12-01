@@ -1,0 +1,362 @@
+# The pull-request tier: the checks every change runs, the unit tests and WPT directories its diff
+# reaches, and the examples it can affect. It uses Linux runners only and is the required check
+# `ci-pr` on the protected branches.
+#
+# The plan job reads its selectors from the base branch, so a pull request cannot widen its own
+# exemptions. A stacked pull request whose base is another feature branch runs `checks` only until
+# it is retargeted. A docs-only change builds the docs and leaves the code lanes off.
+name: ci-pr
+
+on:
+  pull_request:
+    branches: [canary]
+    types: [opened, synchronize, reopened, labeled]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ci-pr-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      run_docs_build: ${{ steps.plan.outputs.run_docs_build }}
+      unit_matrix: ${{ steps.plan.outputs.unit_matrix }}
+      wpt_dirs: ${{ steps.plan.outputs.wpt_dirs }}
+      wpt_matrix: ${{ steps.plan.outputs.wpt_matrix }}
+      wpt_smoke: ${{ steps.plan.outputs.wpt_smoke }}
+      example_matrix: ${{ steps.plan.outputs.example_matrix }}
+      run_examples: ${{ steps.plan.outputs.run_examples }}
+      unit_any: ${{ steps.lanes.outputs.unit }}
+      wpt_any: ${{ steps.lanes.outputs.wpt }}
+      examples_any: ${{ steps.lanes.outputs.examples }}
+      merge_base: ${{ steps.diff.outputs.merge_base }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Work out the change's own files
+        id: diff
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          git fetch --no-tags origin "$BASE_REF"
+          if git rev-parse -q --verify HEAD^2 >/dev/null; then PR_HEAD=HEAD^2; else PR_HEAD=HEAD; fi
+          MERGE_BASE=$(git merge-base "origin/$BASE_REF" "$PR_HEAD")
+          git diff --name-only "$MERGE_BASE" "$PR_HEAD" > "$RUNNER_TEMP/changed.txt"
+          echo "merge_base=$MERGE_BASE" >> "$GITHUB_OUTPUT"
+      # The selectors come from the base branch. A pull request that edits scripts/ci cannot change
+      # what it is allowed to skip; its own checkout stays for the tests it adds.
+      - name: Take the selectors from the base branch
+        id: selectors
+        if: github.event.pull_request.base.ref != 'main'
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          if git checkout "origin/$BASE_REF" -- scripts/ci 2>/dev/null; then
+            echo "source=base" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::the base branch has no scripts/ci; using this pull request's selectors with the full set"
+            echo "source=pr" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Decide what the pull request runs
+        id: plan
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          SELECTORS: ${{ steps.selectors.outputs.source }}
+        run: |
+          if [ "$BASE_REF" = main ]; then
+            echo "mode=skip" >> "$GITHUB_OUTPUT"
+            echo "::notice::this pull request targets main, which the tiered workflows do not cover"
+            exit 0
+          fi
+          if [ "$SELECTORS" = pr ]; then LABELS="$LABELS,ci:full"; fi
+          args=(--changed "$RUNNER_TEMP/changed.txt" --github-output "$GITHUB_OUTPUT" --label "$LABELS")
+          if [ "$BASE_REF" != next ] && [ "$BASE_REF" != canary ] && [ "$HEAD_REPO" = "$GITHUB_REPOSITORY" ]; then
+            args+=(--deferred-stack)
+          fi
+          node scripts/ci/select-pr.mjs "${args[@]}"
+      - name: Note which lanes the plan turned on
+        id: lanes
+        env:
+          UNIT: ${{ steps.plan.outputs.unit_matrix }}
+          WPT: ${{ steps.plan.outputs.wpt_matrix }}
+          EXAMPLES: ${{ steps.plan.outputs.example_matrix }}
+        run: |
+          echo "unit=$(node -p 'JSON.parse(process.env.UNIT || "[]").length > 0')" >> "$GITHUB_OUTPUT"
+          echo "wpt=$(node -p 'JSON.parse(process.env.WPT || "[]").length > 0')" >> "$GITHUB_OUTPUT"
+          echo "examples=$(node -p 'JSON.parse(process.env.EXAMPLES || "[]").length > 0')" >> "$GITHUB_OUTPUT"
+
+  checks:
+    needs: plan
+    if: needs.plan.outputs.mode != 'skip'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install the host's build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang lld pkg-config \
+            libcairo2-dev libfreetype-dev libfontconfig-dev libharfbuzz-dev \
+            libpng-dev libjpeg-dev libgif-dev libdbus-1-dev libasound2-dev \
+            libegl-dev libgl-dev libgl1-mesa-dri libsqlite3-dev fonts-dejavu-core
+          sudo apt-get clean
+      - run: pnpm install --frozen-lockfile
+      - name: Check example coverage
+        working-directory: packages/cli
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          git fetch --no-tags origin "$BASE_REF"
+          if git rev-parse -q --verify HEAD^2 >/dev/null; then PR_HEAD=HEAD^2; else PR_HEAD=HEAD; fi
+          MERGE_BASE=$(git merge-base "origin/$BASE_REF" "$PR_HEAD")
+          git diff --name-only "$MERGE_BASE" "$PR_HEAD" > "$RUNNER_TEMP/changed.txt"
+          node scripts/example-coverage.ts --base "$MERGE_BASE" --changed "$RUNNER_TEMP/changed.txt"
+      - run: pnpm turbo run typecheck
+      - run: pnpm turbo run lint
+      - name: Build the CLI
+        run: pnpm turbo run build --filter=@native-sdk/cli
+      - name: Build the docs
+        if: needs.plan.outputs.run_docs_build == 'true'
+        run: pnpm turbo run build --filter=@native-sdk/docs
+      - name: Run the pure-Node and C tests
+        working-directory: packages/cli
+        run: node tests/suite.ts --fast
+
+  unit-compiled:
+    needs: plan
+    if: (needs.plan.outputs.mode == 'pr' || needs.plan.outputs.mode == 'full') && needs.plan.outputs.unit_any == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.unit_matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install the host's build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang lld pkg-config libcairo2-dev libfreetype-dev \
+            libfontconfig-dev libharfbuzz-dev libpng-dev libjpeg-dev libgif-dev \
+            libdbus-1-dev libasound2-dev libegl-dev libgl-dev libgl1-mesa-dri libsqlite3-dev fonts-dejavu-core
+          sudo apt-get clean
+      - run: pnpm install --frozen-lockfile
+      - name: Read the compiler version
+        id: scriptc
+        working-directory: packages/cli
+        run: echo "version=$(node -p 'require("./node_modules/scriptc/package.json").version')" >> "$GITHUB_OUTPUT"
+      - name: Restore the compiler's object cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/scriptc-cache
+          key: scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}
+          restore-keys: |
+            scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-
+      - name: Run this shard's compiled tests
+        working-directory: packages/cli
+        env:
+          NATIVE_TEST_DEV: "1"
+          SCRIPTC_CACHE_DIR: ${{ runner.temp }}/scriptc-cache
+          SCRIPTC_LANES: "4"
+          TESTS: ${{ matrix.tests }}
+        run: node tests/scratch.ts node tests/suite.ts $TESTS
+
+  wpt-focused:
+    needs: plan
+    if: (needs.plan.outputs.mode == 'pr' || needs.plan.outputs.mode == 'full') && needs.plan.outputs.wpt_any == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.wpt_matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install the host's build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang lld pkg-config \
+            libcairo2-dev libfreetype-dev libfontconfig-dev libharfbuzz-dev \
+            libpng-dev libjpeg-dev libgif-dev libdbus-1-dev libasound2-dev \
+            libegl-dev libgl-dev libgl1-mesa-dri libsqlite3-dev fonts-dejavu-core
+          sudo apt-get clean
+      - run: pnpm install --frozen-lockfile
+      - name: Restore the WPT checkout
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/native/wpt
+          key: wpt-checkout-${{ hashFiles('packages/cli/compiler/wpt-pin.ts', 'packages/cli/compiler/wpt.ts') }}
+      - name: Fetch the pinned WPT
+        working-directory: packages/cli
+        run: node compiler/cli.ts wpt fetch
+      - name: Read the compiler version
+        id: scriptc
+        working-directory: packages/cli
+        run: echo "version=$(node -p 'require("./node_modules/scriptc/package.json").version')" >> "$GITHUB_OUTPUT"
+      - name: Restore the compiler's object cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/scriptc-cache
+          key: scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}
+          restore-keys: |
+            scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-
+      - name: Fetch the latest WPT baselines
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/wpt-baseline"
+          for prefix in wpt-results-linux wpt-chrome-baseline; do
+            id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" \
+              --jq "[.artifacts[] | select(.name | startswith(\"$prefix\"))][0].id")
+            [ -n "$id" ] || continue
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/$prefix.zip"
+            unzip -q -o "$RUNNER_TEMP/$prefix.zip" -d "$RUNNER_TEMP/wpt-baseline"
+          done
+      - name: Run this shard of WPT
+        working-directory: packages/cli
+        env:
+          WPT_DIRS: ${{ needs.plan.outputs.wpt_dirs }}
+          WPT_SMOKE: ${{ needs.plan.outputs.wpt_smoke }}
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+          SCRIPTC_CACHE_DIR: ${{ runner.temp }}/scriptc-cache
+          SCRIPTC_LANES: "4"
+        run: |
+          args=($WPT_DIRS --shard "$SHARD" --batch 10 --jobs 2 --out "$RUNNER_TEMP/wpt-${{ matrix.shard }}.json")
+          [ -n "$WPT_SMOKE" ] && args+=(--smoke "$WPT_SMOKE")
+          node compiler/cli.ts wpt run "${args[@]}"
+      - name: Check the WPT result
+        working-directory: packages/cli
+        env:
+          NATIVE_BASELINE: ${{ runner.temp }}/wpt-baseline/wpt-results-linux.json
+        run: |
+          baseline=()
+          [ -f "$NATIVE_BASELINE" ] && baseline+=(--native-baseline "$NATIVE_BASELINE")
+          CHROME_BASELINE=$(ls "$RUNNER_TEMP"/wpt-baseline/wpt-chrome-baseline*.json 2>/dev/null | head -1 || true)
+          [ -n "$CHROME_BASELINE" ] && baseline+=(--chrome-baseline "$CHROME_BASELINE")
+          node ../../scripts/ci/wpt-gate.mjs --results "$RUNNER_TEMP/wpt-${{ matrix.shard }}.json" \
+            "${baseline[@]}" --summary "$GITHUB_STEP_SUMMARY"
+
+  pr-examples-smoke:
+    needs: plan
+    if: needs.plan.outputs.examples_any == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.example_matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Make room for the example builds
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/.ghcup /usr/share/swift
+          df -h /
+      - name: Install the host's build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang lld pkg-config \
+            libcairo2-dev libfreetype-dev libfontconfig-dev libharfbuzz-dev \
+            libpng-dev libjpeg-dev libgif-dev libdbus-1-dev libasound2-dev \
+            libegl-dev libgl-dev libgl1-mesa-dri libsqlite3-dev fonts-dejavu-core ffmpeg
+          sudo apt-get clean
+      - name: Restore the FFmpeg the Linux host decodes video with
+        id: ffmpeg-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: packages/cli/host/ffmpeg/prefix
+          key: ffmpeg-linux-x64-${{ hashFiles('packages/cli/host/ffmpeg/build.sh') }}
+      - name: Build the FFmpeg the Linux host decodes video with
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        working-directory: packages/cli
+        run: sh ./host/ffmpeg/build.sh
+      - name: Drop the FFmpeg build tree
+        run: rm -rf packages/cli/host/ffmpeg/build packages/cli/host/ffmpeg/src
+      - run: pnpm install --frozen-lockfile
+      - name: Read the compiler version
+        id: scriptc
+        working-directory: packages/cli
+        run: echo "version=$(node -p 'require("./node_modules/scriptc/package.json").version')" >> "$GITHUB_OUTPUT"
+      - name: Restore the compiler's object cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/scriptc-cache
+          key: scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}
+          restore-keys: |
+            scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-
+      - name: Build and run this shard's examples
+        working-directory: packages/cli
+        env:
+          NATIVE_NO_CACHE: "1"
+          SCRIPTC_CACHE_DIR: ${{ runner.temp }}/scriptc-cache
+          SCRIPTC_LANES: "4"
+          EXAMPLES: ${{ matrix.examples }}
+        run: node tests/scratch.ts node tests/examples.ts $EXAMPLES
+
+  ci-pr:
+    name: ci-pr
+    needs: [plan, checks, unit-compiled, wpt-focused, pr-examples-smoke]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every lane the plan turned on passed
+        env:
+          MODE: ${{ needs.plan.outputs.mode }}
+          PLAN: ${{ needs.plan.result }}
+          CHECKS: ${{ needs.checks.result }}
+          UNIT: ${{ needs.unit-compiled.result }}
+          WPT: ${{ needs.wpt-focused.result }}
+          EXAMPLES: ${{ needs.pr-examples-smoke.result }}
+        run: |
+          if [ "$PLAN" != success ]; then echo "plan $PLAN"; exit 1; fi
+          if [ "$MODE" = skip ]; then
+            echo "::notice::ci-pr does not cover pull requests to main"
+            exit 0
+          fi
+          if [ "$MODE" = deferred-stack ]; then
+            echo "::error::this pull request is stacked on another feature branch; retarget it once the lower pull request lands"
+            exit 1
+          fi
+          [ "$CHECKS" = success ] || { echo "checks $CHECKS"; exit 1; }
+          for lane in "$UNIT" "$WPT" "$EXAMPLES"; do
+            case "$lane" in success|skipped) ;; *) echo "lane $lane"; exit 1 ;; esac
+          done
+          echo "ci-pr: mode $MODE, checks $CHECKS, unit $UNIT, wpt $WPT, examples $EXAMPLES"
