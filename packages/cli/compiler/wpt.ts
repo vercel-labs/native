@@ -24,7 +24,7 @@ import { deflateSync } from "node:zlib";
 import { createHash } from "node:crypto";
 import { Diagnostics, type Diagnostic } from "./diagnostics.ts";
 import { WPT_REVISION } from "./wpt-pin.ts";
-import { parseShard, parseSmoke, keepResult, shardPages, smokePages } from "./wpt-select.ts";
+import { parseShard, parseSmoke, baseSkipPages, keepResult, shardPages, smokePages } from "./wpt-select.ts";
 import { applyHostLink, buildTarget, hostCommonCompileCommand, hostCompileCommand, hostCompositorCompileCommand, hostSource, hostSources, hostSourceDigest, isCompositorBackend, prepareMetalShaders, MACOS } from "./native-host.ts";
 import { compileApp, type CompiledApp } from "./compile.ts";
 import { TABLE_FIELDS as FIELDS } from "./fields.ts";
@@ -1418,6 +1418,10 @@ async function run(rawArgs: string[]): Promise<void> {
   // are dropped with them, so a skipped page elsewhere in the suite cannot look like a failure in
   // this job's report.
   if (smoke !== null) {
+    // A page the base results skip was never expected to run on this platform; leaving it in a
+    // smoke sample can turn a platform gap into a new error a pull request cannot fix.
+    const skipped = baseSkipPages(process.env.GITHUB_BASE_REF);
+    if (skipped.size > 0) runnable = runnable.filter((r) => !skipped.has(r.test.path));
     runnable = smokePages(runnable, (r) => r.test.path, dirs.length > 0 ? dirs : DEFAULT_DIRS, smoke);
   }
   if (shard.count > 1) runnable = shardPages(runnable, (r) => r.test.path, shard);
