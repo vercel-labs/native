@@ -833,7 +833,9 @@ static void live_resize_tick(void) {
   double period = host_refresh_interval();
   if (!(period >= 1.0)) period = 1000.0 / 60.0;
   double now = now_ms();
-  if (g_next_tick_ms != 0 && now < g_next_tick_ms) return;
+  // A timer fire can land a fraction of a millisecond before the deadline it was armed for; that
+  // is the same frame, not a reason to wait for the following one.
+  if (g_next_tick_ms != 0 && now + 0.5 < g_next_tick_ms) return;
   g_next_tick_ms = now + period;
   g_in_frame_tick = 1;
   g_frame_tick();
@@ -938,7 +940,14 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
       g_next_tick_ms = 0;
       timeBeginPeriod(1);
       {
-        UINT period = (UINT)(host_refresh_interval() + 0.5);
+        double interval = host_refresh_interval();
+        if (!(interval >= 1.0)) interval = 1000.0 / 60.0;
+        // A timer shorter than the frame period fires before the next frame is due, and the due
+        // check then skips it: on a 75 Hz display a rounded 13 ms timer against a 13.33 ms period
+        // would run every other fire, halving the drag's frames. Round up instead, so every fire
+        // lands after the deadline it was armed for.
+        UINT period = (UINT)interval;
+        if ((double)period < interval) period++;
         if (period < 1) period = 1;
         SetTimer(hwnd, LIVE_RESIZE_TIMER, period, NULL);
       }
