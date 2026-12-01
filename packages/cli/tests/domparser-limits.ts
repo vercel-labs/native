@@ -34,25 +34,46 @@ const plain = '<!DOCTYPE d [<!ENTITY greet "hello">]><root>&greet; world</root>'
 const plainDoc = parser.parseFromString(plain, "application/xml");
 console.log("plain expanded=" + (plainDoc.documentElement.textContent === "hello world"));
 
-// Chrome's XML parser is libxml2, which refuses a document nested past 256 open elements with
-// "Excessive depth in document: 256 use XML_PARSE_HUGE option". A deep document used to be built
-// and then stamped recursively, which ran the native stack out; it is now refused before any of
-// the tree exists.
+// Chrome's XML parser accepts a document nested 4,096 elements deep and refuses one nested
+// about 5,000 with "Excessive node nesting". A deep document used to be built and then stamped
+// recursively, which ran the native stack out; the parser now stops at the depth Chrome accepts,
+// and every walk over the document it does build (getElementById, querySelector, textContent,
+// cloneNode, XMLSerializer, removal) has to take its depth.
 function repeatTag(tag: string, n: number): string {
   let s = tag;
   while (s.length < tag.length * n) s = s + s;
   return s.slice(0, tag.length * n);
 }
-function deepXml(n: number): string { return "<root>" + repeatTag("<a>", n) + repeatTag("</a>", n) + "</root>"; }
-const atLimit = parser.parseFromString(deepXml(255), "application/xml");
-console.log("256 open elements ok=" + (atLimit.documentElement.localName === "root"));
-const over = parser.parseFromString(deepXml(256), "application/xml");
-console.log("257 open elements parsererror=" + (over.documentElement.localName === "parsererror"));
-console.log("depth message=" + (over.documentElement.textContent.indexOf("Excessive depth in document: 256 use XML_PARSE_HUGE option") >= 0));
+// A document of n open elements: a root, n - 2 plain elements, and a leaf with an id.
+function deepXml(n: number): string {
+  return "<root>" + repeatTag("<a>", n - 2) + '<a id="leaf">x</a>' + repeatTag("</a>", n - 2) + "</root>";
+}
+const atLimit = parser.parseFromString(deepXml(4096), "application/xml");
+console.log("4096 open elements ok=" + (atLimit.documentElement.localName === "root"));
+const over = parser.parseFromString(deepXml(5000), "application/xml");
+console.log("5000 open elements parsererror=" + (over.documentElement.localName === "parsererror"));
+console.log("depth message=" + (over.documentElement.textContent.indexOf("Excessive node nesting") >= 0));
 const deep50 = parser.parseFromString(deepXml(50000), "application/xml");
 console.log("50k deep parsererror=" + (deep50.documentElement.localName === "parsererror"));
 const deep200 = parser.parseFromString(deepXml(200000), "application/xml");
 console.log("200k deep parsererror=" + (deep200.documentElement.localName === "parsererror"));
+
+// Every walk a script takes over the deepest document the parser builds.
+const leaf = atLimit.getElementById("leaf");
+console.log("walk getElementById=" + (leaf !== null && leaf.textContent === "x"));
+const match = atLimit.querySelector("a a");
+console.log("walk querySelector=" + (match !== null));
+console.log("walk textContent=" + (atLimit.documentElement.textContent === "x"));
+const clone = atLimit.documentElement.cloneNode(true) as any;
+console.log("walk cloneNode=" + (clone !== null && clone.localName === "root"));
+const xml = new XMLSerializer().serializeToString(atLimit);
+console.log("walk XMLSerializer=" + (xml.length > 4096));
+let removed = 0;
+if (leaf !== null && leaf.parentNode !== null) {
+  leaf.parentNode.removeChild(leaf);
+  removed = atLimit.getElementById("leaf") === null ? 1 : 0;
+}
+console.log("walk remove=" + (removed === 1));
 
 try {
   const inert = parser.parseFromString('<html><body><input id="x" autofocus></body></html>', "text/html");
@@ -85,9 +106,15 @@ const r = spawnSync(exe, [], { encoding: "utf8", env });
 if (r.status !== 0) throw new Error(`render failed\n${r.stderr}`);
 check("an entity bomb gets the parsererror document", r.stdout.includes("bomb parsererror=true"));
 check("a plain entity still expands", r.stdout.includes("plain expanded=true"));
-check("a document just under the depth limit parses", r.stdout.includes("256 open elements ok=true"));
-check("a document past the depth limit gets the parsererror document", r.stdout.includes("257 open elements parsererror=true"));
-check("the depth parsererror names the limit", r.stdout.includes("depth message=true"));
+check("a document 4,096 elements deep parses", r.stdout.includes("4096 open elements ok=true"));
+check("a document 5,000 elements deep gets the parsererror document", r.stdout.includes("5000 open elements parsererror=true"));
+check("the depth parsererror says Excessive node nesting", r.stdout.includes("depth message=true"));
+check("getElementById walks the deepest parsed document", r.stdout.includes("walk getElementById=true"));
+check("querySelector walks the deepest parsed document", r.stdout.includes("walk querySelector=true"));
+check("textContent walks the deepest parsed document", r.stdout.includes("walk textContent=true"));
+check("cloneNode walks the deepest parsed document", r.stdout.includes("walk cloneNode=true"));
+check("XMLSerializer walks the deepest parsed document", r.stdout.includes("walk XMLSerializer=true"));
+check("removal walks the deepest parsed document", r.stdout.includes("walk remove=true"));
 check("a 50,000-deep document gets the parsererror document", r.stdout.includes("50k deep parsererror=true"),
   r.stdout.split("\n").filter((l) => /50k/i.test(l)).join(" | "));
 check("a 200,000-deep document gets the parsererror document", r.stdout.includes("200k deep parsererror=true"),

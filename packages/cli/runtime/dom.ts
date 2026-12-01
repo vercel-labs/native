@@ -17448,13 +17448,13 @@ function htmlFromMarkup(src: string): Document {
 }
 
 /**
- * What the parser says about markup that isn't well-formed. Chrome parses XML with libxml2, whose
- * default limit is 256 open elements; a document nested past it is refused, with the message below
- * naming the limit.
+ * What the parser says about markup it refuses. Chrome's XML parser accepts a document nested
+ * 4,096 elements deep and refuses one nested about 5,000 with "Excessive node nesting"; the limit
+ * here is the depth Chrome is known to accept, so every document it parses parses.
  */
 const XML_BAD = "not well-formed";
-const MAX_XML_NESTING = 256;
-const XML_TOO_DEEP = "Excessive depth in document: " + MAX_XML_NESTING + " use XML_PARSE_HUGE option";
+const MAX_XML_NESTING = 4096;
+const XML_TOO_DEEP = "Excessive node nesting";
 
 /**
  * Parses XML markup into `doc`. Returns null on success, or the parser's complaint (an unclosed or
@@ -17603,9 +17603,8 @@ function xmlFromMarkup(doc: Document, src: string): string | null {
     const stop = next < 0 ? src.length : next;
     const raw = src.slice(i, stop);
     const expanded = entities.size > 0 ? expandXmlEntities(raw, entities, budget) : raw;
-    // A document whose entities expand past the limits is not well-formed for the parser, as
-    // Chrome's is not: it gets the parsererror document.
-    if (expanded === null) return XML_BAD;
+    // A document whose entities expand past the limits is refused, as Chrome's parser refuses it.
+    if (expanded === null) return XML_ENTITY_TOO_BIG;
     const text = xmlSanitize(decodeEntities(expanded));
     if (text !== "") {
       // Whitespace between the document's nodes is not content; other text there isn't XML.
@@ -17625,7 +17624,12 @@ function xmlFromMarkup(doc: Document, src: string): string | null {
  * expansions produce together, so splitting references across elements cannot reset it. The
  * budget and the round cap are what stop a document built to blow up ("billion laughs").
  */
+const XML_ENTITY_TOO_BIG = "Entity too big";
+/** One entity reference's expansion: libxml2's XML_MAX_TEXT_LENGTH, the limit Chrome errors at. */
 const MAX_ENTITY_BYTES = 10 * 1024 * 1024;
+/** The most a document's entity references may produce together. Chrome parses 12 MB of them, so
+ *  the budget sits well above what a document that means it needs. */
+const MAX_DOCUMENT_ENTITY_BYTES = 64 * 1024 * 1024;
 const MAX_ENTITY_ROUNDS = 16;
 function expandXmlEntities(text: string, entities: Map<string, string>, budget: number[]): string | null {
   let out = text;
@@ -17646,7 +17650,7 @@ function expandXmlEntities(text: string, entities: Map<string, string>, budget: 
       budget[0] += value.length;
       changed = true;
       i = semi + 1;
-      if (next.length > MAX_ENTITY_BYTES || budget[0] > MAX_ENTITY_BYTES) return null;
+      if (next.length > MAX_ENTITY_BYTES || budget[0] > MAX_DOCUMENT_ENTITY_BYTES) return null;
     }
     if (!changed) return next.length > MAX_ENTITY_BYTES ? null : next;
     out = next;

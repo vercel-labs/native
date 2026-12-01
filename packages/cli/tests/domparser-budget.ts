@@ -29,7 +29,23 @@ console.log("one entity under the budget ok=" + (one.documentElement.localName =
 // Twelve references, each inside the budget, expand to 12 MB together: the document's budget, not
 // a text node's, is what the expansion is held to.
 const split = parser.parseFromString('<!DOCTYPE d [<!ENTITY big "' + repeatTag("x", MB) + '">]><root>' + repeatTag("<e>&big;</e>", 12) + '</root>', "application/xml");
-console.log("split entities past the budget parsererror=" + (split.documentElement.localName === "parsererror"));
+console.log("twelve references parse=" + (split.documentElement.localName === "root"));
+
+// A real bomb is refused as an entity that grew too big, as Chrome's parser refuses it.
+const bomb = '<!DOCTYPE lolz [<!ENTITY lol "lol">' +
+  '<!ENTITY lol1 "&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;">' +
+  '<!ENTITY lol2 "&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;">' +
+  '<!ENTITY lol3 "&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;">' +
+  '<!ENTITY lol4 "&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;">' +
+  '<!ENTITY lol5 "&lol4;&lol4;&lol4;&lol4;&lol4;&lol4;&lol4;&lol4;&lol4;&lol4;">' +
+  '<!ENTITY lol6 "&lol5;&lol5;&lol5;&lol5;&lol5;&lol5;&lol5;&lol5;&lol5;&lol5;">' +
+  '<!ENTITY lol7 "&lol6;&lol6;&lol6;&lol6;&lol6;&lol6;&lol6;&lol6;&lol6;&lol6;">' +
+  '<!ENTITY lol8 "&lol7;&lol7;&lol7;&lol7;&lol7;&lol7;&lol7;&lol7;&lol7;&lol7;">' +
+  '<!ENTITY lol9 "&lol8;&lol8;&lol8;&lol8;&lol8;&lol8;&lol8;&lol8;&lol8;&lol8;">' +
+  ']><root>&lol9;</root>';
+const bombDoc = parser.parseFromString(bomb, "application/xml");
+console.log("bomb parsererror=" + (bombDoc.documentElement.localName === "parsererror"));
+console.log("bomb message=" + (bombDoc.documentElement.textContent.indexOf("Entity too big") >= 0));
 
 // An autofocus element inserted into a parsed HTML document is that document's, not the page's.
 const parsed = parser.parseFromString('<html><body><p id="host"></p></body></html>', "text/html");
@@ -65,8 +81,10 @@ const r = spawnSync(exe, [], { encoding: "utf8", env });
 if (r.status !== 0) throw new Error(`render failed\n${r.stderr}`);
 check("one entity under the budget parses", r.stdout.includes("one entity under the budget ok=true"),
   r.stdout.split("\n").filter((l) => /budget|entity/i.test(l)).join(" | "));
-check("entities split across elements are held to one document budget", r.stdout.includes("split entities past the budget parsererror=true"),
-  r.stdout.split("\n").filter((l) => /split/i.test(l)).join(" | "));
+check("twelve 1 MB references parse", r.stdout.includes("twelve references parse=true"),
+  r.stdout.split("\n").filter((l) => /twelve|reference/i.test(l)).join(" | "));
+check("an entity bomb is refused as Entity too big", r.stdout.includes("bomb parsererror=true") && r.stdout.includes("bomb message=true"),
+  r.stdout.split("\n").filter((l) => /bomb/i.test(l)).join(" | "));
 
 check("autofocus in a parsed document does not take the page's focus", r.stdout.includes("parsed autofocus did not take the page's focus=true"),
   r.stdout.split("\n").filter((l) => /active|autofocus/i.test(l)).join(" | "));
