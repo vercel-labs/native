@@ -1,0 +1,131 @@
+// The board's server: an RFC 6455 WebSocket server over node:http with no dependencies, holding the
+// cards and broadcasting them to every client. Run it beside the page: node server.mjs.
+
+import http from "node:http";
+import { createHash } from "node:crypto";
+
+const GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const PORT = 8787;
+
+let cards = [
+  { id: 1, text: "Sketch the launch page", column: 0 },
+  { id: 2, text: "Wire the live board", column: 1 },
+];
+let nextId = 3;
+const clients = new Set();
+
+function frame(opcode, payload) {
+  const body = Buffer.from(payload);
+  const length = body.length;
+  const head = length < 126 ? Buffer.alloc(2) : length < 65536 ? Buffer.alloc(4) : Buffer.alloc(10);
+  head[0] = 0x80 | opcode;
+  if (length < 126) head[1] = length;
+  else if (length < 65536) {
+    head[1] = 126;
+    head.writeUInt16BE(length, 2);
+  } else {
+    head[1] = 127;
+    head.writeBigUInt64BE(BigInt(length), 2);
+  }
+  return Buffer.concat([head, body]);
+}
+
+function readFrame(buffer, start) {
+  if (buffer.length - start < 2) return null;
+  const b0 = buffer[start];
+  const b1 = buffer[start + 1];
+  const opcode = b0 & 0x0f;
+  const masked = (b1 & 0x80) !== 0;
+  let length = b1 & 0x7f;
+  let at = start + 2;
+  if (length === 126) {
+    if (buffer.length - at < 2) return null;
+    length = buffer.readUInt16BE(at);
+    at += 2;
+  } else if (length === 127) {
+    if (buffer.length - at < 8) return null;
+    length = Number(buffer.readBigUInt64BE(at));
+    at += 8;
+  }
+  const maskAt = at;
+  if (masked) at += 4;
+  if (buffer.length - at < length) return null;
+  const payload = Buffer.alloc(length);
+  for (let i = 0; i < length; i++) {
+    payload[i] = masked ? buffer[at + i] ^ buffer[maskAt + (i % 4)] : buffer[at + i];
+  }
+  return { opcode, payload, end: at + length };
+}
+
+function broadcast() {
+  const message = frame(1, JSON.stringify({ type: "state", cards, peers: clients.size }));
+  for (const client of clients) client.write(message);
+}
+
+function handleMessage(text) {
+  let message = null;
+  try {
+    message = JSON.parse(text);
+  } catch {
+    return;
+  }
+  if (message === null || typeof message.type !== "string") return;
+  if (message.type === "add" && typeof message.text === "string") {
+    const value = message.text.trim();
+    if (value === "") return;
+    cards.push({ id: nextId++, text: value, column: 0 });
+  } else if (message.type === "move" && typeof message.id === "number") {
+    for (const card of cards) {
+      if (card.id === message.id) card.column = (card.column + 1) % 3;
+    }
+  } else {
+    return;
+  }
+  broadcast();
+}
+
+const server = http.createServer((request, response) => {
+  response.writeHead(200, { "content-type": "text/plain" });
+  response.end("Board is running: open the page, then add cards.\n");
+});
+
+server.on("upgrade", (request, socket) => {
+  const key = request.headers["sec-websocket-key"];
+  if (typeof key !== "string") {
+    socket.destroy();
+    return;
+  }
+  const accept = createHash("sha1").update(key + GUID).digest("base64");
+  socket.write(
+    "HTTP/1.1 101 Switching Protocols\r\n" +
+      "Upgrade: websocket\r\n" +
+      "Connection: Upgrade\r\n" +
+      "Sec-WebSocket-Accept: " + accept + "\r\n\r\n",
+  );
+  clients.add(socket);
+  let pending = Buffer.alloc(0);
+  socket.on("data", (chunk) => {
+    pending = Buffer.concat([pending, chunk]);
+    for (;;) {
+      const read = readFrame(pending, 0);
+      if (read === null) break;
+      pending = pending.subarray(read.end);
+      if (read.opcode === 1) handleMessage(read.payload.toString("utf8"));
+      else if (read.opcode === 8) {
+        clients.delete(socket);
+        socket.end();
+        broadcast();
+        return;
+      } else if (read.opcode === 9) socket.write(frame(10, read.payload));
+    }
+  });
+  socket.on("close", () => {
+    clients.delete(socket);
+    broadcast();
+  });
+  broadcast();
+});
+
+server.listen(PORT, "127.0.0.1", () => {
+  console.log("board: listening on ws://127.0.0.1:" + PORT + " (and http://127.0.0.1:" + PORT + ")");
+});
