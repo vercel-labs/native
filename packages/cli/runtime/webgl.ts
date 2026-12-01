@@ -481,7 +481,8 @@ export class WebGL2RenderingContext {
   /** The buffer at each indexed binding point (uniform blocks, transform feedback). */
   private indexedBindings = new Map<number, Map<number, WebGLBuffer | null>>();
   /** The read buffer the page selected, checked when pixels are read rather than when it is set. */
-  private readBufferValue = 0x0405; // BACK
+  /** The read buffer each framebuffer selected, keyed by framebuffer id (0 for the default). */
+  private readBuffers = new Map<number, number>();
   /** Each framebuffer's attachments, with the format and size a blit has to reason about. */
   private framebufferInfo = new Map<number, Map<number,
     { kind: number; id: number; level: number; layer: number; format: number; width: number; height: number }>>();
@@ -1787,6 +1788,7 @@ export class WebGL2RenderingContext {
     hostGlDeleteObject(this.hostId, 2, framebuffer.id);
     this.framebuffers.delete(framebuffer.id);
     this.framebufferInfo.delete(framebuffer.id);
+    this.readBuffers.delete(framebuffer.id);
     if (this.readFramebuffer === framebuffer) this.readFramebuffer = null;
     if (this.drawFramebuffer === framebuffer) this.drawFramebuffer = null;
   }
@@ -2139,29 +2141,35 @@ export class WebGL2RenderingContext {
       this.fail(this.INVALID_OPERATION);
       return;
     }
-    const x0 = Math.trunc(srcX0), y0 = Math.trunc(srcY0), x1 = Math.trunc(srcX1), y1 = Math.trunc(srcY1);
-    const dx0 = Math.trunc(dstX0), dy0 = Math.trunc(dstY0), dx1 = Math.trunc(dstX1), dy1 = Math.trunc(dstY1);
-    // A rectangle the specification cannot express (empty, inverted, or outside its framebuffer) is
-    // INVALID_OPERATION, as Chrome answers.
-    const readSize = this.framebufferSize(read);
-    const drawSize = this.framebufferSize(draw);
-    if (x0 >= x1 || y0 >= y1 || dx0 >= dx1 || dy0 >= dy1 ||
-        x0 < 0 || y0 < 0 || x1 > readSize.width || y1 > readSize.height ||
-        dx0 < 0 || dy0 < 0 || dx1 > drawSize.width || dy1 > drawSize.height) {
-      this.fail(this.INVALID_OPERATION);
-      return;
-    }
     const readSamples = this.framebufferSamples(read);
     const drawSamples = this.framebufferSamples(draw);
     const multisampled = readSamples > 0 || drawSamples > 0;
-    // A multisampled source resolves into a single-sample destination; a multisampled destination
-    // cannot be written by a blit at all (and two multisampled buffers are likewise refused).
+    // A multisampled destination cannot be written by a blit at all (a resolve writes the
+    // single-sample side); two multisampled buffers are refused the same way.
     if (drawSamples > 0) {
       this.fail(this.INVALID_OPERATION);
       return;
     }
+    const x0 = Math.trunc(srcX0), y0 = Math.trunc(srcY0), x1 = Math.trunc(srcX1), y1 = Math.trunc(srcY1);
+    const dx0 = Math.trunc(dstX0), dy0 = Math.trunc(dstY0), dx1 = Math.trunc(dstX1), dy1 = Math.trunc(dstY1);
     const resized = x1 - x0 !== dx1 - dx0 || y1 - y0 !== dy1 - dy0;
-    if (resized && (multisampled || depthOrStencil)) {
+    if (multisampled) {
+      // A resolve cannot scale, flip or read outside the drawing buffer: Chrome answers
+      // INVALID_OPERATION for each of those.
+      const readSize = this.framebufferSize(read);
+      const drawSize = this.framebufferSize(draw);
+      if (x0 >= x1 || y0 >= y1 || dx0 >= dx1 || dy0 >= dy1 ||
+          x0 < 0 || y0 < 0 || x1 > readSize.width || y1 > readSize.height ||
+          dx0 < 0 || dy0 < 0 || dx1 > drawSize.width || dy1 > drawSize.height) {
+        this.fail(this.INVALID_OPERATION);
+        return;
+      }
+      if (resized) {
+        this.fail(this.INVALID_OPERATION);
+        return;
+      }
+    } else if (depthOrStencil && resized) {
+      // Depth and stencil copies cannot be scaled; a single-sample colour blit can.
       this.fail(this.INVALID_OPERATION);
       return;
     }
@@ -2240,7 +2248,9 @@ export class WebGL2RenderingContext {
       this.fail(this.INVALID_OPERATION);
       return;
     }
-    this.readBufferValue = src;
+    // The selection belongs to the framebuffer that is bound: one framebuffer's NONE or an
+    // unattached attachment must not change another's read.
+    this.readBuffers.set(framebuffer === null ? 0 : framebuffer.id, src);
     // Naming a colour attachment the framebuffer does not carry is legal here; the error arrives
     // when pixels are read, as Chrome defers it. The driver is only told about attachments that
     // exist, so it does not raise at once.
@@ -2318,31 +2328,48 @@ export class WebGL2RenderingContext {
                         format, type, pixels === null ? new Uint8Array(0) : viewBytes(pixels));
   }
 
+  /** The bytes a compressed upload sends: WebGL passes the view and an optional sub-range. */
+  private compressedView(data: GlView, srcOffset: number, srcLengthOverride: number): {
+    bytes: Uint8Array; size: number;
+  } {
+    const all = viewBytes(data);
+    const offset = srcOffset > 0 ? Math.min(srcOffset, all.length) : 0;
+    const length = srcLengthOverride > 0
+      ? Math.min(srcLengthOverride, all.length - offset) : all.length - offset;
+    return { bytes: all.subarray(offset, offset + length), size: length };
+  }
+
   compressedTexImage2D(target: number, level: number, internalformat: number, width: number,
-                       height: number, border: number, imageSize: number, data: GlView): void {
+                       height: number, border: number, data: GlView, srcOffset: number = 0,
+                       srcLengthOverride: number = 0): void {
+    const { bytes, size } = this.compressedView(data, srcOffset, srcLengthOverride);
     hostGlCompressedTexImage2D(this.hostId, target, level, internalformat, width, height, border,
-                               imageSize, viewBytes(data));
+                               size, bytes);
   }
 
   compressedTexSubImage2D(target: number, level: number, xoffset: number, yoffset: number,
-                          width: number, height: number, format: number, imageSize: number,
-                          data: GlView): void {
+                          width: number, height: number, format: number, data: GlView,
+                          srcOffset: number = 0, srcLengthOverride: number = 0): void {
+    const { bytes, size } = this.compressedView(data, srcOffset, srcLengthOverride);
     hostGlCompressedTexSubImage2D(this.hostId, target, level, xoffset, yoffset, width, height, format,
-                                  imageSize, viewBytes(data));
+                                  size, bytes);
   }
 
   compressedTexImage3D(target: number, level: number, internalformat: number, width: number,
-                       height: number, depth: number, border: number, imageSize: number,
-                       data: GlView): void {
+                       height: number, depth: number, border: number, data: GlView,
+                       srcOffset: number = 0, srcLengthOverride: number = 0): void {
+    const { bytes, size } = this.compressedView(data, srcOffset, srcLengthOverride);
     hostGlCompressedTexImage3D(this.hostId, target, level, internalformat, width, height, depth,
-                               border, imageSize, viewBytes(data));
+                               border, size, bytes);
   }
 
   compressedTexSubImage3D(target: number, level: number, xoffset: number, yoffset: number,
                           zoffset: number, width: number, height: number, depth: number,
-                          format: number, imageSize: number, data: GlView): void {
+                          format: number, data: GlView, srcOffset: number = 0,
+                          srcLengthOverride: number = 0): void {
+    const { bytes, size } = this.compressedView(data, srcOffset, srcLengthOverride);
     hostGlCompressedTexSubImage3D(this.hostId, target, level, xoffset, yoffset, zoffset, width, height,
-                                  depth, format, imageSize, viewBytes(data));
+                                  depth, format, size, bytes);
   }
 
   // --- Clearing individual buffers ------------------------------------------------------------
@@ -2431,7 +2458,20 @@ export class WebGL2RenderingContext {
   }
 
   clearBufferfi(buffer: number, drawbuffer: number, depth: number, stencil: number): void {
-    if (!this.checkClearBuffer(buffer, drawbuffer)) return;
+    // The combined clear names DEPTH_STENCIL; DEPTH or STENCIL here is INVALID_ENUM, as Chrome.
+    if (buffer !== this.DEPTH_STENCIL) {
+      this.fail(this.INVALID_ENUM);
+      return;
+    }
+    const max = this.getParameter(this.MAX_DRAW_BUFFERS) as number;
+    if (drawbuffer < 0 || drawbuffer >= max) {
+      this.fail(this.INVALID_VALUE);
+      return;
+    }
+    if (!this.framebufferComplete(this.currentDrawFramebuffer(), this.DRAW_FRAMEBUFFER)) {
+      this.fail(this.INVALID_FRAMEBUFFER_OPERATION);
+      return;
+    }
     hostGlClearBufferfi(this.hostId, buffer, drawbuffer, depth, stencil);
   }
 
@@ -2523,11 +2563,18 @@ export class WebGL2RenderingContext {
   }
 
   getActiveUniformBlockParameter(program: WebGLProgram, uniformBlockIndex: number, pname: number): any {
-    const out = new Uint8Array(1024);
-    const count = hostGlGetActiveUniformBlockParameter(this.hostId, program.id, uniformBlockIndex, pname, out);
     if (pname === this.UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES) {
-      return new Uint32Array(out.buffer, 0, count);
+      // The list can be as long as the block's active uniform count, which is often more than a
+      // fixed 1024-byte buffer holds; ask for the count first, then allocate exactly.
+      const count = this.getActiveUniformBlockParameter(program, uniformBlockIndex,
+        this.UNIFORM_BLOCK_ACTIVE_UNIFORMS) as number;
+      const out = new Uint8Array(Math.max(count, 1) * 4);
+      const wrote = hostGlGetActiveUniformBlockParameter(this.hostId, program.id, uniformBlockIndex,
+                                                          pname, out);
+      return new Uint32Array(out.buffer, 0, wrote);
     }
+    const out = new Uint8Array(4);
+    hostGlGetActiveUniformBlockParameter(this.hostId, program.id, uniformBlockIndex, pname, out);
     return new Int32Array(out.buffer, 0, 1)[0];
   }
 
@@ -2813,10 +2860,11 @@ export class WebGL2RenderingContext {
   readPixels(x: number, y: number, width: number, height: number, format: number, type: number,
              pixels: Uint8Array): void {
     const read = this.currentReadFramebuffer();
-    const color = this.readBufferValue >= this.COLOR_ATTACHMENT0 &&
-      this.readBufferValue <= this.COLOR_ATTACHMENT15;
-    if (this.readBufferValue === this.NONE ||
-        (read !== null && color && this.framebufferAttachment(read, this.readBufferValue) === null)) {
+    const selection = this.readBuffers.get(read === null ? 0 : read.id) ??
+      (read === null ? this.BACK : this.COLOR_ATTACHMENT0);
+    const color = selection >= this.COLOR_ATTACHMENT0 && selection <= this.COLOR_ATTACHMENT15;
+    if (selection === this.NONE ||
+        (read !== null && color && this.framebufferAttachment(read, selection) === null)) {
       this.fail(this.INVALID_OPERATION);
       return;
     }

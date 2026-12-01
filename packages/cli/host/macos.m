@@ -6093,14 +6093,16 @@ void host_gl_compressed_tex_sub_image_3d(int32_t id, double target, double level
 void host_gl_clear_buffer_fv(int32_t id, double buffer, double drawbuffer, const uint8_t *data,
                              size_t n) {
   GlCanvas *g = gl_at(id);
-  if (!gl_ready(g) || n < 16) return;
+  // A colour clear takes four components; the depth clear takes one.
+  if (!gl_ready(g) || n < ((GLenum)buffer == GL_COLOR ? 16u : 4u)) return;
   glClearBufferfv((GLenum)buffer, (GLint)drawbuffer, (const GLfloat *)data);
 }
 
 void host_gl_clear_buffer_iv(int32_t id, double buffer, double drawbuffer, const uint8_t *data,
                              size_t n) {
   GlCanvas *g = gl_at(id);
-  if (!gl_ready(g) || n < 16) return;
+  // A colour clear takes four components; the stencil clear takes one.
+  if (!gl_ready(g) || n < ((GLenum)buffer == GL_COLOR ? 16u : 4u)) return;
   glClearBufferiv((GLenum)buffer, (GLint)drawbuffer, (const GLint *)data);
 }
 
@@ -6148,7 +6150,9 @@ int32_t host_gl_get_active_uniform_block_parameter(int32_t id, double program, d
     glGetActiveUniformBlockiv((GLuint)program, (GLuint)index, GL_UNIFORM_BLOCK_ACTIVE_UNIFORMS, &count);
   }
   if (count < 1) count = 1;
-  if ((size_t)count * 4 > bytes) count = (GLint)(bytes / 4);
+  // GL writes the whole list for this pname, so a buffer that cannot hold it is refused rather
+  // than overrun; the runtime allocates from the block's own active uniform count.
+  if ((size_t)count * 4 > bytes) return 0;
   glGetActiveUniformBlockiv((GLuint)program, (GLuint)index, (GLenum)pname, (GLint *)out);
   return count;
 }

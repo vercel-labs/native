@@ -226,7 +226,7 @@ gl.blitFramebuffer(0, 0, 4, 4, 0, 0, 4, 4, gl.COLOR_BUFFER_BIT, gl.NEAREST);
 row("blit-format-nons", code());
 
 gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fbRGBA);
-gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, fbRGBA);
+gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, fbRGB);
 gl.blitFramebuffer(-1, 0, 3, 4, 0, 0, 4, 4, gl.COLOR_BUFFER_BIT, gl.NEAREST);
 row("blit-out-nons", code());
 gl.blitFramebuffer(4, 4, 0, 0, 0, 0, 4, 4, gl.COLOR_BUFFER_BIT, gl.NEAREST);
@@ -355,3 +355,106 @@ gl.getBufferSubData(gl.UNIFORM_BUFFER, 56, new Uint8Array(8));
 row("getbuffersub-ubo-edge", code());
 gl.getBufferSubData(gl.ELEMENT_ARRAY_BUFFER, 0, new Uint8Array(4));
 row("getbuffersub-no-binding", code());
+
+
+// --- single-sample clipping and the per-framebuffer read buffer ------------------------------
+drain();
+gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fbRGBA);
+gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, fbRGB);
+gl.blitFramebuffer(2, 2, 6, 6, 0, 0, 4, 4, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+row("blit-over-single", code());
+
+drain();
+gl.bindFramebuffer(gl.FRAMEBUFFER, mrt);
+gl.readBuffer(gl.NONE);
+drain();
+gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+row("readbuffer-none-other-framebuffer", code());
+
+drain();
+gl.bindFramebuffer(gl.FRAMEBUFFER, mrt);
+gl.readBuffer(gl.COLOR_ATTACHMENT1);
+drain();
+gl.bindFramebuffer(gl.FRAMEBUFFER, fbRGBA);
+gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+row("readbuffer-unattached-other-framebuffer", code());
+
+// --- clearBufferfi and single-element clears -------------------------------------------------
+drain();
+gl.bindFramebuffer(gl.FRAMEBUFFER, fbDS);
+gl.clearBufferfi(gl.DEPTH_STENCIL, 0, 0.5, 3);
+row("clearbufferfi-valid", code());
+drain();
+gl.clearBufferfi(gl.DEPTH, 0, 0.5, 3);
+row("clearbufferfi-depth", code());
+drain();
+gl.clearBufferfi(gl.COLOR, 0, 0.5, 3);
+row("clearbufferfi-color", code());
+drain();
+gl.bindFramebuffer(gl.FRAMEBUFFER, fbRGB);
+gl.clearBufferfi(gl.DEPTH_STENCIL, 0, 0.5, 3);
+row("clearbufferfi-missing", code());
+
+drain();
+gl.bindFramebuffer(gl.FRAMEBUFFER, fbDepth24);
+gl.clearBufferfv(gl.DEPTH, 0, new Float32Array([0.5]));
+row("clear-depth-one", code());
+
+const rbStencil = gl.createRenderbuffer()!;
+gl.bindRenderbuffer(gl.RENDERBUFFER, rbStencil);
+gl.renderbufferStorage(gl.RENDERBUFFER, gl.STENCIL_INDEX8, 4, 4);
+const texStencil = texture(gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE);
+const fbStencil = gl.createFramebuffer()!;
+gl.bindFramebuffer(gl.FRAMEBUFFER, fbStencil);
+gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texStencil, 0);
+gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.STENCIL_ATTACHMENT, gl.RENDERBUFFER, rbStencil);
+drain();
+gl.clearBufferiv(gl.STENCIL, 0, new Int32Array([1]));
+row("clear-stencil-one", code());
+
+// --- compressed uploads use the WebGL signatures (no imageSize argument) ---------------------
+// Chrome only accepts the format once the extension is enabled; native backs S3TC through the
+// host's GL even though it does not advertise the extension object (which is a separate gap).
+const s3tc = gl.getExtension("WEBGL_compressed_texture_s3tc") as { COMPRESSED_RGBA_S3TC_DXT5_EXT: number } | null;
+const DXT5 = s3tc ? s3tc.COMPRESSED_RGBA_S3TC_DXT5_EXT : 0x83f3;
+const texCompressed = gl.createTexture()!;
+gl.bindTexture(gl.TEXTURE_2D, texCompressed);
+gl.compressedTexImage2D(gl.TEXTURE_2D, 0, DXT5, 4, 4, 0, new Uint8Array(16));
+row("compressed-image2d", code());
+drain();
+gl.compressedTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 4, 4, DXT5, new Uint8Array(16));
+row("compressed-sub2d", code());
+drain();
+const texCompressed3 = gl.createTexture()!;
+gl.bindTexture(gl.TEXTURE_2D_ARRAY, texCompressed3);
+gl.compressedTexImage3D(gl.TEXTURE_2D_ARRAY, 0, DXT5, 4, 4, 1, 0, new Uint8Array(16));
+row("compressed-image3d", code());
+drain();
+gl.compressedTexSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, 0, 4, 4, 1, DXT5, new Uint8Array(16));
+row("compressed-sub3d", code());
+
+// --- a uniform block with more members than a fixed 256-int buffer ---------------------------
+const members = Array.from({ length: 300 }, (_, i) => `float v${i};`).join("");
+function shader(type: number, source: string): WebGLShader {
+  const s = gl.createShader(type)!;
+  gl.shaderSource(s, source);
+  gl.compileShader(s);
+  return s;
+}
+const bigProgram = gl.createProgram()!;
+gl.attachShader(bigProgram, shader(gl.VERTEX_SHADER,
+  `#version 300 es\nlayout(std140) uniform Big { ${members} } big;\nin vec2 p;\n` +
+  `void main() { gl_Position = vec4(p + vec2(big.v0), 0.0, 1.0); }`));
+gl.attachShader(bigProgram, shader(gl.FRAGMENT_SHADER,
+  "#version 300 es\nprecision mediump float;\nout vec4 o;\nvoid main() { o = vec4(1.0); }"));
+gl.linkProgram(bigProgram);
+row("bigblock-linked", gl.getProgramParameter(bigProgram, gl.LINK_STATUS) as boolean);
+drain();
+const bigIndex = gl.getUniformBlockIndex(bigProgram, "Big");
+const bigCount = gl.getActiveUniformBlockParameter(bigProgram, bigIndex, gl.UNIFORM_BLOCK_ACTIVE_UNIFORMS) as number;
+row("bigblock-count", bigCount);
+drain();
+const bigIndices = gl.getActiveUniformBlockParameter(bigProgram, bigIndex, gl.UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES) as Uint32Array;
+row("bigblock-indices", bigIndices.length);
+row("bigblock-error", code());
