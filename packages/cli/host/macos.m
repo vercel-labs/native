@@ -10693,6 +10693,22 @@ static int32_t spawn_window(NSString *route, NSString *name, NSString *features)
   return child_id;
 }
 
+/**
+ * Opens `url` in the user's default application for it: the browser for an address a page opens,
+ * the mail client for a mailto: one. Only a page that asked during a user gesture gets here, and
+ * the runtime refuses every scheme but http, https and mailto before the call. 1 when the system
+ * took the URL, 0 when it did not.
+ */
+int32_t host_open_external(const uint8_t *url, size_t n) {
+  // A run with no window (a headless one: a snapshot, or the WPT runner) has no desktop to open
+  // anything on, and never reaches this call with a gesture of its own.
+  if (g_window == nil) return 0;
+  @autoreleasepool {
+    NSURL *target = [NSURL URLWithString:str_from(url, n)];
+    return target != nil && [[NSWorkspace sharedWorkspace] openURL:target] ? 1 : 0;
+  }
+}
+
 int32_t host_window_open(const uint8_t *url, size_t n, const uint8_t *name, size_t name_len,
                          const uint8_t *features, size_t features_len) {
   @autoreleasepool {

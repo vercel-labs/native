@@ -6030,6 +6030,22 @@ void host_window_zoom(void) {
 
 void host_title(window_text_cb cb) { cb((const uint8_t *)g_title, strlen(g_title)); }
 
+/**
+ * Opens `url` with the application Windows has registered for it: the browser for a page's
+ * address, the mail client for a mailto: one. The runtime refuses every other scheme and every
+ * call outside a user gesture before this. 1 when the shell took it, 0 when it did not.
+ */
+int32_t host_open_external(const uint8_t *url, size_t n) {
+  // A run with no window (a headless one: a snapshot, or the WPT runner) has no desktop to open
+  // anything on, and never reaches this call with a gesture of its own.
+  if (!g_hwnd) return 0;
+  wchar_t *target = utf8_to_utf16(url, n, NULL);
+  if (!target) return 0;
+  HINSTANCE result = ShellExecuteW(NULL, L"open", target, NULL, NULL, SW_SHOWNORMAL);
+  free(target);
+  return (INT_PTR)result > 32 ? 1 : 0;
+}
+
 /** A window this one opened is recorded rather than started: what reports it is its handle. */
 typedef struct {
   int32_t id;

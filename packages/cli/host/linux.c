@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <setjmp.h>
+#include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1980,6 +1981,28 @@ int32_t host_menu_item(void) { return -1; }
 void host_menu_spec(window_text_cb cb) {
   const char *spec = g_menu_last == NULL ? "" : g_menu_last;
   cb((const uint8_t *)spec, strlen(spec));
+}
+
+/**
+ * Opens `url` with the desktop's handler, as a page opening another site in the browser does. This
+ * host has no display of its own: without one, and in a headless run that never gets here, the
+ * caller records the call instead. 1 when `xdg-open` started, 0 when it could not.
+ */
+int32_t host_open_external(const uint8_t *url, size_t n) {
+  if (getenv("DISPLAY") == NULL && getenv("WAYLAND_DISPLAY") == NULL) return 0;
+  char *target = (char *)malloc(n + 1);
+  if (target == NULL) return 0;
+  memcpy(target, url, n);
+  target[n] = '\0';
+  extern char **environ;
+  char *argv[3];
+  argv[0] = (char *)"xdg-open";
+  argv[1] = target;
+  argv[2] = NULL;
+  pid_t pid = 0;
+  int rc = posix_spawnp(&pid, "xdg-open", NULL, NULL, argv, environ);
+  free(target);
+  return rc == 0 ? 1 : 0;
 }
 
 /** A window this one opens is recorded rather than started: there is no process to run here, so
