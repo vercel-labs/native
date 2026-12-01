@@ -64,9 +64,9 @@ import type { Location, Window } from "./window.ts";
 
 export { dirty, invalidateStyle, invalidateStyleOf, invalidateLayout, invalidatePaint, markFullPaint, markPaintDirty };
 
-import { Event, CustomEvent, MessageEvent, trusted, eventTypeArg, eventInitArg, dictBool, dictString } from "./events.ts";
+import { Event, CustomEvent, ErrorEvent, MessageEvent, trusted, eventTypeArg, eventInitArg, dictBool, dictString } from "./events.ts";
 import type { EventInit, PathItem, CustomEventInit } from "./events.ts";
-export { Event, CustomEvent, MessageEvent, trusted, eventTypeArg, eventInitArg, dictBool, dictString };
+export { Event, CustomEvent, ErrorEvent, MessageEvent, trusted, eventTypeArg, eventInitArg, dictBool, dictString };
 export type { EventInit, PathItem, CustomEventInit };
 // The style-sheet classes a script builds and reads, re-exported with the DOM that owns them.
 export { CSSRule, CSSCounterStyleRule, CSSMediaRule, CSSStyleSheet, MediaList } from "./sheets.ts";

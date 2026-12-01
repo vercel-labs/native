@@ -30,7 +30,9 @@ function rec(tag, e) {
 }
 window.addEventListener("error", function (e) { rec("ev", e); });
 window.onerror = function (m, f, l, c, err) {
-  LOG.push("onerror|" + m + "|" + f + "|" + l + "|" + c + "|" + (err === window.__last ? "same" : typeof err));
+  // The receiver is the window, as a browser calls it.
+  LOG.push("onerror|" + m + "|" + f + "|" + l + "|" + c + "|" + (err === window.__last ? "same" : typeof err) +
+    "|this=" + (this === window));
   return false;
 };
 var boom = new Error("boom");
@@ -49,6 +51,12 @@ window.addEventListener("error", function (e) {
 }, true);
 reportError(new Error("quiet"));
 
+// ErrorEvent is a page global, as it is in a browser, not only a window property.
+var made = new ErrorEvent("boom", {message: "made", cancelable: true});
+LOG.push("ctor|" + (made instanceof ErrorEvent) + "|" + made.type + "|" + made.message + "|" + made.cancelable +
+  "|" + (made.error === null));
+
+
 // A React 19 root's default onUncaughtError hands the caught render error to reportError; the
 // error must reach the console and the page must keep running.
 function Root(render) { this.render = render; }
@@ -62,19 +70,20 @@ console.log(LOG.join("\\n"));
 
 const EXPECTED = [
   "ev|error|Uncaught Error: boom||0|0|same|false|true|false",
-  "onerror|Uncaught Error: boom||0|0|same",
+  "onerror|Uncaught Error: boom||0|0|same|this=true",
   "ev|error|Uncaught plain string||0|0|string|false|true|false",
-  "onerror|Uncaught plain string||0|0|string",
+  "onerror|Uncaught plain string||0|0|string|this=true",
   "ev|error|Uncaught #<Object>||0|0|same|false|true|false",
-  "onerror|Uncaught #<Object>||0|0|same",
+  "onerror|Uncaught #<Object>||0|0|same|this=true",
   "ev|error|Uncaught 42||0|0|number|false|true|false",
-  "onerror|Uncaught 42||0|0|number",
+  "onerror|Uncaught 42||0|0|number|this=true",
   "ev|error|Uncaught Error: quiet||0|0|object|false|true|false",
-  "onerror|Uncaught Error: quiet||0|0|object",
+  "onerror|Uncaught Error: quiet||0|0|object|this=true",
   // The capture listener that prevents the quiet report runs last, in registration order.
   "prevented|true",
+  "ctor|true|boom|made|true|true",
   "ev|error|Uncaught Error: scheduler boom||0|0|object|false|true|false",
-  "onerror|Uncaught Error: scheduler boom||0|0|object",
+  "onerror|Uncaught Error: scheduler boom||0|0|object|this=true",
   "after-start",
 ];
 

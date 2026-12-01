@@ -117,6 +117,7 @@ export const GLOBALS: { file: string; values: string[]; types: string[] }[] = [
       "HTMLUListElement",
       "HTMLUnknownElement",
       "HTMLVideoElement",
+      "ErrorEvent",
       "HashChangeEvent",
       "Image",
       "InputEvent",

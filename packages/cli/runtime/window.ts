@@ -1132,8 +1132,15 @@ export class Window {
   set onresize(fn: EventListener | null) { this.setHandler("resize", fn); }
   get onscroll(): EventListener | null { return this.handlerFor("scroll"); }
   set onscroll(fn: EventListener | null) { this.setHandler("scroll", fn); }
-  get onerror(): EventListener | null { return this.handlerFor("error"); }
-  set onerror(fn: EventListener | null) { this.setHandler("error", fn); }
+  /** The handler assigned to `onerror`. A browser keeps the assigned function and calls it
+   *  with the web's old arguments; the listener registered for it is a wrapper that does that
+   *  (see legacyErrorHandler). */
+  private onerrorRaw: EventListener | null = null;
+  get onerror(): EventListener | null { return this.onerrorRaw; }
+  set onerror(fn: EventListener | null) {
+    this.onerrorRaw = fn;
+    this.setHandler("error", fn === null ? null : legacyErrorHandler(fn));
+  }
 
   /** Reports an exception as the window's `error` event, then to the console unless a listener
    *  canceled it: HTML's reportError on the window object. */
@@ -1470,6 +1477,37 @@ function announceScroll(beforeX: number, before: number): void {
   dispatchWindow(ev);
 }
 
+/**
+ * The listener a window's `onerror` property registers. A browser calls that handler with the
+ * web's old arguments rather than the event, with the window as its receiver, and a true return
+ * cancels the event — which is how onerror takes a reportError report over. scriptc drops the
+ * return value of `.call` on a handler read back from the listener table, so the call is made
+ * through `.apply` on this wrapper's own parameter, which keeps both the receiver and the return.
+ */
+/** Holds an `onerror` handler with the web's signature, so the call to it is a typed method call:
+ *  scriptc keeps a typed call's return value where an indirect call's is dropped. */
+class LegacyErrorCall {
+  handler: (message: string, filename: string, lineno: number, colno: number, error: any) => any;
+  constructor(handler: any) {
+    this.handler = handler;
+  }
+  invoke(e: ErrorEvent): any {
+    const args: any[] = [e.message, e.filename, e.lineno, e.colno, e.error];
+    return Reflect.apply(this.handler as any, window, args);
+  }
+}
+
+function legacyErrorHandler(raw: EventListener): EventListener {
+  // Bound to the window, as a browser calls the handler.
+  const box = new LegacyErrorCall((raw as any).bind(window));
+  const wrapped: any = function (event: any): void {
+    const e = event as ErrorEvent;
+    const result: any = box.invoke(e);
+    if (result === true) e.preventDefault();
+  };
+  return wrapped as EventListener;
+}
+
 /** Sends an event to the window's listeners, after it has bubbled through the document. */
 export function dispatchWindow(event: Event): void {
   const list = window.listeners.get(event.type);
@@ -1481,19 +1519,8 @@ export function dispatchWindow(event: Event): void {
       // a caller that sends that event on afterwards reaches only the phase dispatch left.
       if (entry.capture ? event.windowCaptureRan : event.windowBubbleRan) continue;
       event.passiveListener = entry.passive;
-      if (entry.fn !== null) {
-        // window.onerror is the one handler a browser still calls with the web's old arguments
-        // rather than the event, and one whose returning true cancels the event, which is how it
-        // takes the console report over (HTML's event handler processing for `onerror`).
-        if (event.type === "error" && entry.fn === window.onerror && event instanceof ErrorEvent) {
-          const err = event;
-          const handler = entry.fn as unknown as (message: string, filename: string, lineno: number,
-            colno: number, error: any) => void;
-          handler(err.message, err.filename, err.lineno, err.colno, err.error);
-        } else {
-          entry.fn.call(window, event);
-        }
-      } else if (entry.object !== null) (entry.object as { handleEvent(event: Event): void }).handleEvent(event);
+      if (entry.fn !== null) entry.fn.call(window, event);
+      else if (entry.object !== null) (entry.object as { handleEvent(event: Event): void }).handleEvent(event);
       event.passiveListener = false;
       if (event.immediateStopped) return;
     }
