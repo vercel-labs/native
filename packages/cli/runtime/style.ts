@@ -1196,6 +1196,9 @@ function collectCustoms(el: Element, runtime: RuntimeMatch[], parent: Node | nul
       }
     }
   }
+  // The values a keyframe run shows replace the cascade's own before the dependencies resolve, so a
+  // property that reads an animated custom property through var() takes the animated value.
+  if (animated !== null) for (const [name, value] of animated) raw.set(name, value);
   // attr() is substituted while the property resolves, so a property that reads it through var()
   // sees the failure and takes its own fallback.
   const origin = attrSource(el);
