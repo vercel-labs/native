@@ -486,8 +486,13 @@ function paintInput(el: HTMLInputElement, x: number, y: number, opacity: number)
         ? withOpacity(ph!.sv[P.P_COLOR], opacity * ph!.sv[P.P_OPACITY])
         : withOpacity(el.sv[P.P_COLOR], opacity * 0.5);
       const phSize = styled ? ph!.sv[P.P_FONT_SIZE] : size;
-      const phShift = inputAlignShift(el, el.placeholder, styled ? ph! : el);
-      hostText(el.placeholder, cx + phShift, ty, lh, phSize, styled ? fontKey(ph!) : weight, phColor, letter, word, 0, 0);
+      // The placeholder's width is measured in the style it is drawn with: its own where
+      // ::placeholder styles it, the field's otherwise. Both sides take that one style, so its
+      // letter and word spacing are the same in the measurement and in the glyphs.
+      const phStyle: Node = styled ? ph! : el;
+      const phShift = inputAlignShift(el, el.placeholder, phStyle);
+      hostText(el.placeholder, cx + phShift, ty, lh, phSize, styled ? fontKey(ph!) : weight, phColor,
+        letterSpacingPx(phStyle), wordSpacingPx(phStyle), 0, 0);
     }
   } else {
     if (focused && el.selectionStart !== el.selectionEnd) {
