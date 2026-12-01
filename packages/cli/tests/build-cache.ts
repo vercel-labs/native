@@ -4,7 +4,7 @@
 //   npm test
 
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -214,6 +214,34 @@ try {
   utimesSync(exeFile, exeStat.atime, exeStat.mtime);
   forgetCacheIdentities();
   ok("a binary swapped in place with the same dist changes the key", fastKey(options) !== patched);
+
+  // A compiler binary in the released size class is not read: its inode and ctime name it, and a
+  // rewrite that keeps the size and restores the mtime cannot keep the ctime.
+  const largeCompiler = join(work, "large");
+  mkdirSync(join(largeCompiler, "bin"), { recursive: true });
+  mkdirSync(join(largeCompiler, "dist"), { recursive: true });
+  const largeExe = join(largeCompiler, "bin", "scriptc.exe");
+  writeFileSync(largeExe, Buffer.alloc(9 * 1024 * 1024, 7));
+  writeFileSync(join(largeCompiler, "dist", "frontend.js"), "large one\n");
+  writeFileSync(join(largeCompiler, "bin", "scriptc.exe.json"), JSON.stringify({ tsc_ts: "../dist/frontend.js" }));
+  process.env["NATIVE_SCRIPTC"] = largeExe;
+  delete process.env["SCRIPTC_RUNTIME_PACK"];
+  forgetCacheIdentities();
+  const largeKey = fastKey(options);
+  const largeStat = statSync(largeExe);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const replaced = Buffer.alloc(largeStat.size, 7);
+  replaced[0] = 8;
+  writeFileSync(largeExe, replaced);
+  utimesSync(largeExe, largeStat.atime, largeStat.mtime);
+  forgetCacheIdentities();
+  ok("a large binary rewritten with the same size and mtime changes the key", fastKey(options) !== largeKey);
+  const replacedPath = join(largeCompiler, "bin", "next.exe");
+  writeFileSync(replacedPath, replaced);
+  utimesSync(replacedPath, largeStat.atime, largeStat.mtime);
+  renameSync(replacedPath, largeExe);
+  forgetCacheIdentities();
+  ok("a large binary replaced by rename (new inode) changes the key", fastKey(options) !== largeKey);
 
   process.env["SCRIPTC_RUNTIME_PACK"] = join(packs, "b");
   forgetCacheIdentities();

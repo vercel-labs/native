@@ -277,16 +277,17 @@ const runtimePackIdentities = new Map<string, string>();
  *  its manifest names in its dist, content-hashed. A compiler swapped at the same path — agents
  *  patch a dist file in place and can keep its mtime — is a different compiler, and the cache
  *  must not answer with the executable that compiler produced. */
-/** The executable file itself: its path, size and mtime, and — for a file small enough to read
- *  without slowing a build — its content, so a binary replaced in place with the same size and
- *  mtime still changes the identity. The released compiler is a ~100 MB binary: its size and
- *  mtime name it without reading it. */
+/** The executable file itself. Its path, size, mtime, inode and ctime name it: a replacement —
+ *  even one that keeps the size and restores the mtime — moves the inode or the ctime, which a
+ *  tool cannot set. A file small enough to read without slowing a build is content-hashed too, so
+ *  a wrapper or a test binary rewritten in place with everything else preserved still changes the
+ *  identity. The released compiler is a ~100 MB binary and is never read here. */
 const SMALL_EXECUTABLE_BYTES = 8 * 1024 * 1024;
 
 function executableIdentity(path: string): string {
   try {
     const st = statSync(path);
-    const identity = `${path}:${st.size}:${Math.floor(st.mtimeMs)}`;
+    const identity = `${path}:${st.size}:${Math.floor(st.mtimeMs)}:${st.ino}:${Math.floor(st.ctimeMs)}`;
     return st.size <= SMALL_EXECUTABLE_BYTES ? `${identity}:${hashFile(path)}` : identity;
   } catch {
     return `${path}:missing`;
