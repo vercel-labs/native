@@ -11,7 +11,7 @@ import type { CounterStyleSpec, StyleLookup } from "../shared/css/counter-styles
 import { firstLetterLength } from "../shared/css/first-letter.ts";
 import { contentText } from "../shared/css/content.ts";
 import type { CounterLookup } from "../shared/css/content.ts";
-import { COMB_ADJACENT, COMB_CHILD, COMB_DESCENDANT, COMB_GENERAL } from "../shared/css/types.ts";
+import { COMB_ADJACENT, COMB_CHILD, COMB_DESCENDANT, COMB_GENERAL, genericFamily } from "../shared/css/types.ts";
 import type { ChainLink, Compound, ContentContext, Decl, Selector } from "../shared/css/types.ts";
 import { compoundStates, parseSelector, splitTopLevel, tagMatches } from "../shared/css/selectors.ts";
 import { compileValue } from "../shared/css/declarations.ts";
@@ -4492,6 +4492,51 @@ export function fontKey(el: Node): number {
     (el.sv[P.P_FONT_STYLE] === P.FS_ITALIC ? 1000 : 0) + el.sv[P.P_FONT_WEIGHT];
 }
 
+/**
+ * The family id a name set by a script resolves to, the way a value parsed at runtime does: a
+ * generic keyword, a family the page declared with @font-face, or one the build left to the
+ * system and the host opened by name. A name the page never used falls to the system font.
+ */
+export function runtimeFamilyId(name: string): number {
+  const generic = genericFamily(name);
+  if (generic !== undefined) return generic;
+  // A family name matches case-insensitively, as CSS matches it, and the build's rows are lower
+  // case: "Geist Test" in a script names the face its `@font-face` declared.
+  const key = name.toLowerCase();
+  const face = tables.fontFamilies.indexOf(key);
+  if (face >= 0) return P.FF_CUSTOM + face;
+  const installed = tables.fontInstalledFamilies.indexOf(key);
+  if (installed >= 0) return P.FF_CUSTOM + tables.fontFamilies.length + installed;
+  return P.FF_SYSTEM;
+}
+
+/** The runs registered for fonts a script set, by the family cascade and stretch they name. */
+const scriptFontRuns = new Map<string, number>();
+
+/** Forgets the script fonts' runs: a mount replaces the tables their family ids index. */
+export function resetFontRuns(): void {
+  scriptFontRuns.clear();
+}
+
+/**
+ * The font run a family list set by script needs: the families after the first, which a
+ * character the first has no glyph for falls to, and its stretch. 0 when it has neither.
+ */
+export function fontRunForFamilies(families: number[], stretch: number): number {
+  let cascade = "";
+  for (let i = 1; i < families.length; i++) cascade += (i > 1 ? ";" : "") + families[i];
+  if (cascade === "" && stretch === 100) return 0;
+  const key = cascade + "|" + stretch;
+  const hit = scriptFontRuns.get(key);
+  if (hit !== undefined) return hit;
+  let spec = "f:|v:|s:" + P.FSYNTH_ALL;
+  if (cascade !== "") spec += "|c:" + cascade;
+  if (stretch !== 100) spec += "|t:" + stretch;
+  const run = hostRegisterFeatures(spec);
+  scriptFontRuns.set(key, run);
+  return run;
+}
+
 /** Bumped when the compiled font tables are replaced or appended to, which is when a remembered
  *  font run can no longer name the same list. */
 let fontTables = 0;
@@ -4518,6 +4563,7 @@ export function setFontFeatures(specs: string[]): void {
   featureSpecs = specs;
   extraFeatures = [];
   fontTables++;
+  scriptFontRuns.clear();
 }
 
 /**

@@ -8,6 +8,7 @@
 
 import { parseColor } from "../shared/css/colors.ts";
 import { FF_SANS } from "../shared/props.ts";
+import { fontRunForFamilies, runtimeFamilyId } from "./style.ts";
 import { invalidatePaint, markPaintDirty } from "./invalidation.ts";
 import type { HTMLCanvasElement, HTMLImageElement, Node } from "./dom.ts";
 import {
@@ -189,7 +190,8 @@ class ContextState {
   dashes: number[] = [];
   dashOffset = 0;
   fontSize = 10;
-  fontWeight = 400;
+  fontKey = FF_SANS * 10000 + 400;
+  fontText = "10px sans-serif";
   // How text is placed relative to its point: the drawing state's own, though the host never sees
   // it (the painter offsets each run before the call).
   textAlign = "start";
@@ -211,42 +213,138 @@ function multiply(a: number[], b: number[]): number[] {
   ];
 }
 
-/** The CSS font string's size, and the weight packed for the host's font cache. */
-function parseFont(font: string): number[] {
-  let size = 10;
-  const px = font.indexOf("px");
-  if (px > 0) {
-    let s = px - 1;
-    while (s >= 0 && "0123456789.".indexOf(font[s]) >= 0) s--;
-    const n = parseFloat(font.slice(s + 1, px));
-    if (Number.isFinite(n) && n > 0) size = n;
+/** A family name as CSS serializes it: bare when it is one identifier, else quoted. */
+function familyCss(name: string): string {
+  if (/^[a-zA-Z_][a-zA-Z0-9_-]*$/.test(name)) return name;
+  return '"' + name.replace(/"/g, '\\"') + '"';
+}
+
+/** The family names a canvas font's list holds, in order, or null when it isn't a list. */
+function parseFamilies(text: string): string[] | null {
+  const out: string[] = [];
+  const n = text.length;
+  let i = 0;
+  while (i < n) {
+    while (i < n && text[i] === " ") i++;
+    if (i >= n) return null;
+    let name = "";
+    if (text[i] === '"' || text[i] === "'") {
+      const quote = text[i];
+      i++;
+      while (i < n && text[i] !== quote) name += text[i++];
+      if (i >= n) return null; // an unterminated string
+      i++;
+      while (i < n && text[i] === " ") i++;
+    } else {
+      while (i < n && text[i] !== ",") name += text[i++];
+      name = name.trim();
+    }
+    if (name === "") return null;
+    out.push(name);
+    if (i < n && text[i] === ",") {
+      i++;
+      while (i < n && text[i] === " ") i++;
+      if (i >= n) return null;
+    } else if (i < n) return null;
   }
+  return out.length > 0 ? out : null;
+}
+
+// The font-stretch keywords, as the percentages a variation run carries.
+const STRETCH: Record<string, number> = {
+  "ultra-condensed": 50, "extra-condensed": 62.5, condensed: 75, "semi-condensed": 87.5,
+  "semi-expanded": 112.5, expanded: 125, "extra-expanded": 150, "ultra-expanded": 200,
+};
+
+interface CanvasFont {
+  /** The font shorthand as its getter reads it back. */
+  text: string;
+  size: number;
+  families: number[];
+  weight: number;
+  italic: boolean;
+  stretch: number;
+}
+
+/**
+ * A canvas font, parsed as the CSS font shorthand a browser takes: the style, variant, weight and
+ * stretch before a size in px (with an optional line height), then the family list. A value the
+ * shorthand can't parse is null, and setting `font` to null leaves the previous font as it was.
+ */
+function parseFont(font: string): CanvasFont | null {
+  const raw = font.trim().replace(/\s+/g, " ");
+  if (raw === "") return null;
+  let style = "";
+  let variant = "";
   let weight = 400;
-  let italic = 0;
-  for (const token of font.split(" ")) {
-    const t = token.toLowerCase();
-    if (t === "bold" || t === "bolder") weight = 700;
-    else if (t === "lighter") weight = 300;
-    else if (t === "italic" || t === "oblique") italic = 1000;
-    else if (/^[0-9]+$/.test(t)) weight = parseInt(t, 10);
+  let weightText = "";
+  let stretch = 100;
+  let stretchText = "";
+  let sizeText = "";
+  let lineText = "";
+  let at = 0;
+  const n = raw.length;
+  let sawSize = false;
+  while (at < n && !sawSize) {
+    let j = at;
+    while (j < n && raw[j] !== " " && raw[j] !== "/") j++;
+    const tok = raw.slice(at, j).toLowerCase();
+    if (tok === "") return null;
+    if (/^[0-9.]+px$/.test(tok) && parseFloat(tok) > 0) {
+      sizeText = tok;
+      sawSize = true;
+      at = j;
+      break;
+    }
+    if (tok === "italic" || tok === "oblique") style = tok;
+    else if (tok === "small-caps") variant = tok;
+    else if (tok === "bold") { weight = 700; weightText = "bold"; }
+    else if (tok === "bolder") { weight = 700; weightText = "700"; }
+    else if (tok === "lighter") { weight = 300; weightText = "300"; }
+    else if (/^[0-9]+$/.test(tok)) {
+      const w = parseInt(tok, 10);
+      if (w < 1 || w > 1000) return null;
+      weight = w;
+      weightText = w === 400 ? "" : tok;
+    } else if (STRETCH[tok] !== undefined) {
+      stretch = STRETCH[tok];
+      stretchText = tok;
+    } else if (tok !== "normal") return null;
+    at = j;
+    while (at < n && raw[at] === " ") at++;
   }
-  // Font family ids match the rest of the runtime: 0 system, 1 monospace, 2 serif, FF_SANS the
-  // generic sans.
-  let family = 0;
-  const families = px >= 0 ? font.slice(px + 2) : font;
-  if (families.indexOf("monospace") >= 0) family = 1;
-  else if (families.indexOf("serif") >= 0 && families.indexOf("sans-serif") < 0) family = 2;
-  else {
-    // `sans-serif`, when no system-ui keyword comes before it, is the system's standard sans
-    // (Helvetica on macOS): a different face from the system UI font a browser draws by name.
-    const sans = families.indexOf("sans-serif");
-    const system = ["system-ui", "-apple-system", "ui-sans-serif", "blinkmacsystemfont"]
-      .map((name) => families.indexOf(name))
-      .filter((at) => at >= 0)
-      .sort((a, b) => a - b)[0] ?? -1;
-    if (sans >= 0 && (system < 0 || sans < system)) family = FF_SANS;
+  if (!sawSize) return null;
+  if (raw[at] === "/") {
+    let j = at + 1;
+    while (j < n && raw[j] === " ") j++;
+    let k = j;
+    while (k < n && raw[k] !== " ") k++;
+    lineText = raw.slice(j, k);
+    if (lineText === "") return null;
+    at = k;
+    while (at < n && raw[at] === " ") at++;
   }
-  return [size, weight + italic + family * 10000];
+  const names = parseFamilies(raw.slice(at).trim());
+  if (names === null) return null;
+  const families: number[] = [];
+  for (const name of names) families.push(runtimeFamilyId(name));
+  let text = "";
+  if (style !== "") text += style + " ";
+  if (variant !== "") text += variant + " ";
+  if (weightText !== "") text += weightText + " ";
+  if (stretchText !== "") text += stretchText + " ";
+  text += sizeText;
+  if (lineText !== "") text += "/" + lineText;
+  text += " ";
+  for (let i = 0; i < names.length; i++) text += (i > 0 ? ", " : "") + familyCss(names[i]);
+  return { text, size: parseFloat(sizeText), families, weight, italic: style !== "", stretch };
+}
+
+/** The font packed for the host: its run (the families after the first and its stretch), its
+ *  first family, its italic flag and its weight, as the rest of the runtime packs a text run. */
+function canvasFontKey(f: CanvasFont): number {
+  const run = fontRunForFamilies(f.families, f.stretch);
+  return run * 10000000 + f.families[0] * 10000 + (f.italic ? 1000 : 0) + f.weight;
 }
 
 // The CSS filter functions the canvas knows, in the order the host's FILTER_* kinds count them:
@@ -381,7 +479,8 @@ export class CanvasRenderingContext2D {
   private cap = 0;
   private join = 0;
   private fontSize = 10;
-  private fontWeight = 400;
+  private fontKey = FF_SANS * 10000 + 400;
+  private fontText = "10px sans-serif";
   private filterText = "none";
   private filterDef = "";
   private stack: ContextState[] = [];
@@ -393,6 +492,7 @@ export class CanvasRenderingContext2D {
     this.width = width;
     this.height = height;
     this.hostId = hostCanvasCreate(width, height);
+    hostCanvasSetFont(this.hostId, this.fontSize, this.fontKey);
   }
 
   /** A draw changed what the canvas shows: its own box needs painting again, not the page. */
@@ -420,7 +520,8 @@ export class CanvasRenderingContext2D {
     this.cap = 0;
     this.join = 0;
     this.fontSize = 10;
-    this.fontWeight = 400;
+    this.fontKey = FF_SANS * 10000 + 400;
+    this.fontText = "10px sans-serif";
     this.filterText = "none";
     this.filterDef = "";
     this.textAlign = "start";
@@ -433,7 +534,7 @@ export class CanvasRenderingContext2D {
     hostCanvasSetLineWidth(this.hostId, 1);
     hostCanvasSetLineCap(this.hostId, 0);
     hostCanvasSetLineJoin(this.hostId, 0);
-    hostCanvasSetFont(this.hostId, 10, 400);
+    hostCanvasSetFont(this.hostId, 10, this.fontKey);
     hostCanvasSetFilter(this.hostId, "");
   }
 
@@ -570,13 +671,15 @@ export class CanvasRenderingContext2D {
   }
 
   get font(): string {
-    return `${this.fontSize}px sans-serif`;
+    return this.fontText;
   }
   set font(value: string) {
-    const parts = parseFont(value);
-    this.fontSize = parts[0];
-    this.fontWeight = parts[1];
-    hostCanvasSetFont(this.hostId, this.fontSize, this.fontWeight);
+    const f = parseFont(value);
+    if (f === null) return; // a value the shorthand can't parse leaves the font as it was
+    this.fontSize = f.size;
+    this.fontKey = canvasFontKey(f);
+    this.fontText = f.text;
+    hostCanvasSetFont(this.hostId, this.fontSize, this.fontKey);
   }
 
   /** The CSS filter string drawing operations go through; "none" for no filter. */
@@ -605,7 +708,8 @@ export class CanvasRenderingContext2D {
     s.dashes = this.dashPattern.slice();
     s.dashOffset = this.dashPhase;
     s.fontSize = this.fontSize;
-    s.fontWeight = this.fontWeight;
+    s.fontKey = this.fontKey;
+    s.fontText = this.fontText;
     s.textAlign = this.textAlign;
     s.textBaseline = this.textBaseline;
     s.filterText = this.filterText;
@@ -653,8 +757,9 @@ export class CanvasRenderingContext2D {
     this.dashPhase = s.dashOffset;
     this.sendLineDash();
     this.fontSize = s.fontSize;
-    this.fontWeight = s.fontWeight;
-    hostCanvasSetFont(this.hostId, s.fontSize, s.fontWeight);
+    this.fontKey = s.fontKey;
+    this.fontText = s.fontText;
+    hostCanvasSetFont(this.hostId, s.fontSize, s.fontKey);
     this.textAlign = s.textAlign;
     this.textBaseline = s.textBaseline;
     this.filterText = s.filterText;
@@ -935,12 +1040,12 @@ export class CanvasRenderingContext2D {
   // --- Text ----------------------------------------------------------------
 
   private textWidth(text: string): number {
-    return hostMeasureText(text, this.fontSize, this.fontWeight, 0, 0);
+    return hostMeasureText(text, this.fontSize, this.fontKey, 0, 0);
   }
 
   measureText(text: string): TextMetrics {
     let m: number[] = [0, 0, 0, 0, 0, 0, 0];
-    hostTextMetrics(text, this.fontSize, this.fontWeight, 0, 0, (bytes) => { m = unpackMetrics(bytes); });
+    hostTextMetrics(text, this.fontSize, this.fontKey, 0, 0, (bytes) => { m = unpackMetrics(bytes); });
     return new TextMetrics(m, this.fontSize);
   }
 
@@ -951,8 +1056,8 @@ export class CanvasRenderingContext2D {
   }
 
   private baselineOffset(): number {
-    const ascent = hostFontAscent(this.fontSize, this.fontWeight);
-    const descent = hostFontDescent(this.fontSize, this.fontWeight);
+    const ascent = hostFontAscent(this.fontSize, this.fontKey);
+    const descent = hostFontDescent(this.fontSize, this.fontKey);
     if (this.textBaseline === "top" || this.textBaseline === "hanging") return ascent;
     if (this.textBaseline === "middle") return (ascent - descent) / 2;
     if (this.textBaseline === "bottom" || this.textBaseline === "ideographic") return -descent;
