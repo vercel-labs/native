@@ -19,7 +19,7 @@ import { compileApp, type CompiledApp, type HandlerAttribute, type ScriptFile } 
 import { AssetBundle, copyBundle, publicDirOf, type BundleCopy, type BundleFile } from "./bundle.ts";
 import { workerEntries } from "./worker-entries.ts";
 import { TABLE_FIELDS } from "./fields.ts";
-import { BuildCache, fastKey, programIdentity, programKey, programManifest, readBuildRecord, writeBuildRecord, writeManifest, type CacheEntry } from "./cache.ts";
+import { BuildCache, cacheEnabled, fastKey, programIdentity, programKey, programManifest, readBuildRecord, writeBuildRecord, writeManifest, type CacheEntry } from "./cache.ts";
 import { findScriptc } from "./scriptc.ts";
 export { findScriptc } from "./scriptc.ts";
 import { PAGE_TABLES_DIR, PAGE_TABLES_FILE } from "../shared/page-tables.ts";
@@ -2292,7 +2292,10 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   // files beside the executable it already has.
   const files = programManifest(buildDir);
   const identity = programIdentity({ appDir, out: wanted, dev, packaged: info !== null, root: ROOT, input: built.htmlPath }, files);
-  if (!dev && paths.resources !== "") {
+  // NATIVE_NO_CACHE turns off the whole cache: the build cache above, and the record a release
+  // build keeps of the program its executable compiles. With the cache off, an unchanged program
+  // still runs scriptc — a compiler swap must never be answered from a record that cannot see it.
+  if (!dev && paths.resources !== "" && cacheEnabled()) {
     const record = readBuildRecord(appDir, output);
     const existing = record !== null && existsSync(output) ? statSync(output) : null;
     if (record !== null && existing !== null && record.program === identity &&

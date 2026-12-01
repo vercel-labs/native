@@ -184,6 +184,7 @@ try {
   process.env["SCRIPTC_RUNTIME_PACK"] = join(packs, "a");
   forgetCacheIdentities();
   const compilerAKey = fastKey(options);
+  const compilerAIdentity = programIdentity(options, new Map());
   ok("the same compiler and runtime pack share a key", fastKey(options) === compilerAKey);
 
   process.env["NATIVE_SCRIPTC"] = join(compilerB, "bin", "scriptc.exe");
@@ -198,6 +199,7 @@ try {
   forgetCacheIdentities();
   const patched = fastKey(options);
   ok("a dist file patched in place (same size and mtime) changes the key", patched !== compilerAKey);
+  ok("the program identity changes with the compiler too", programIdentity(options, new Map()) !== compilerAIdentity);
   const storedKey = programKey(compilerAKey, new Map());
   cache!.save({ key: storedKey, fast: compilerAKey, out: output, dev: false, bin: fakeBin,
     summary: "", stderr: "", diagnostics: "", files: new Map() });
@@ -293,6 +295,21 @@ ok("the dev command's files are not program inputs",
 
 process.env["NATIVE_NO_CACHE"] = "1";
 ok("NATIVE_NO_CACHE turns the cache off", BuildCache.open() === null);
+delete process.env["NATIVE_NO_CACHE"];
+
+// A release build keeps a record of the program its executable compiles (.native/builds.json).
+// NATIVE_NO_CACHE=1 must ignore that record as well: a compiler swap must never be answered from
+// an executable no compiler ran for this build.
+const example = join(ROOT, "..", "..", "examples", "counter");
+const releaseOut = join(work, "release", "counter");
+delete process.env["NATIVE_NO_CACHE"];
+const firstRelease = await build(example, releaseOut, false, true);
+ok("a release build compiles", firstRelease.scriptcMs > 0);
+const reusedRelease = await build(example, releaseOut, false, true);
+ok("an unchanged release build reuses its record", reusedRelease.scriptcMs === 0);
+process.env["NATIVE_NO_CACHE"] = "1";
+const forcedRelease = await build(example, releaseOut, false, true);
+ok("NATIVE_NO_CACHE=1 runs scriptc again", forcedRelease.scriptcMs > 0);
 delete process.env["NATIVE_NO_CACHE"];
 
 process.exitCode = failed > 0 ? 1 : 0;
