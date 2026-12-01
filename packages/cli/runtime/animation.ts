@@ -381,6 +381,14 @@ export class Animation {
   readonly ready: Promise<Animation>;
   /** The effect a transition reports; made the first time a script asks. */
   private transEffect: KeyframeEffect | null = null;
+  /**
+   * The handler a script assigns for the animation's natural end. Renderers that drive their own
+   * completion from it (Svelte's transitions do) read this property rather than the `finish` event,
+   * so the engine calls it as the run ends, and `oncancel` when a script or a detach cancels it.
+   */
+  onfinish: (() => void) | null = null;
+  /** The handler a script assigns for the animation's cancellation. */
+  oncancel: (() => void) | null = null;
 
   /** What the animation does: its target, keyframes and timing. A transition's effect carries
    *  no keyframes but reports the timing the transition runs with, as a browser's does. */
@@ -393,6 +401,14 @@ export class Animation {
       this.transEffect = made;
     }
     return this.transEffect;
+  }
+
+  /**
+   * Assigning null drops the effect a script no longer needs, as a renderer does after aborting a
+   * transition; the run itself belongs to the element's state and goes on as the frame clock ends.
+   */
+  set effect(_value: KeyframeEffect | null) {
+    // The effect the run reports is its own; a script's null only says it has stopped reading it.
   }
 
   constructor(el: Element, trans: Transition | null, anim: KeyframeRun | null) {
@@ -516,12 +532,31 @@ function handleOf(el: Element, trans: Transition | null, anim: KeyframeRun | nul
   return made;
 }
 
-/** Settles a handle's `finished` promise, if a script ever asked for one. */
-function settle(held: Animation | null): void {
-  if (held === null || held.resolveFinished === null) return;
+/** Settles a handle's `finished` promise and returns the handler to run, if a script asked for
+ *  one. The caller runs it after the frame's lists stop changing: a handler that removes its
+ *  element detaches every transition in that subtree, so invoking it inside a settlement loop
+ *  would clear the list the loop is walking. */
+function settle(held: Animation | null, canceled: boolean = false): void {
+  if (held === null) return;
   const resolve = held.resolveFinished;
   held.resolveFinished = null;
-  resolve();
+  if (resolve !== null) resolve();
+  const handler = canceled ? held.oncancel : held.onfinish;
+  if (handler !== null) pendingHandlers.push(handler);
+}
+
+/** Handlers for runs that just settled, run at the next safe point: a handler may remove its
+ *  element, which detaches the subtree's animations and clears the lists a settlement loop is
+ *  walking. */
+let pendingHandlers: (() => void)[] = [];
+
+/** Runs the pending settled handlers, including handlers a handler settles. */
+function runHandlers(): void {
+  while (pendingHandlers.length > 0) {
+    const handlers = pendingHandlers;
+    pendingHandlers = [];
+    for (const handler of handlers) handler();
+  }
 }
 
 /**
@@ -550,14 +585,16 @@ export function cancelTransitionOnDetach(node: Node): void {
       if (at >= 0) running.splice(at, 1);
     }
   }
-  for (const k of node.kids) cancelTransitionOnDetach(k);
+  const kids = node.kids.slice();
+  for (const k of kids) cancelTransitionOnDetach(k);
+  runHandlers();
 }
 
 /** Settles a handle whose transition or animation was canceled, so it reads as idle. */
 function abandon(held: Animation | null): void {
   if (held === null) return;
   held.canceled = true;
-  settle(held);
+  settle(held, true);
 }
 
 /** Stops one transition or animation where it is and drops it from its element's state. */
@@ -576,13 +613,13 @@ function cancelAnimation(held: Animation): void {
     anim.done = true;
     anim.handle = null;
     queue("animationcancel", held.el, "", animNames.name(anim.name), anim.elapsed - anim.delay);
-    settle(held);
+    settle(held, true);
   } else if (trans !== null) {
     const at = st.trans.indexOf(trans);
     if (at >= 0) st.trans.splice(at, 1);
     trans.handle = null;
     queue("transitioncancel", held.el, P.PROPERTY_NAMES[trans.p], "", transitionElapsed(trans));
-    settle(held);
+    settle(held, true);
   }
   // The values the transition or animation wrote go back to the cascade on the next pass.
   dirty.style = true;
@@ -1198,6 +1235,8 @@ export function noteComputed(el: Element): void {
   // are part of this: an animation Element.animate() made puts its value back over the cascade,
   // including on a pseudo-element's box, which has no frames of its own to wait for.
   if (st.trans.length > 0 || st.anims.length > 0 || st.script.length > 0) updateElement(el, st, false);
+  // Settled handlers may detach elements: run them once this pass stops changing state.
+  runHandlers();
 }
 
 /** Keeps the animations the element's animation-* lists ask for, restarting changed ones. */
@@ -1268,6 +1307,8 @@ function reconcileAnimations(el: Element, st: AnimState): void {
   }
   st.anims = next;
   syncRunning(el, st);
+  // Settled handlers may detach elements: run them once this pass stops changing state.
+  runHandlers();
 }
 
 /** Adds or removes the element from the per-frame list. */
@@ -1747,13 +1788,16 @@ function updateElement(el: Element, st: AnimState, propagate: boolean): boolean 
       addValue(out, t.p, mixed[0], mixed[1]);
     }
   }
-  for (let i = st.trans.length - 1; i >= 0; i--) {
-    if (!st.trans[i].done) continue;
+  // Settle in transition-list order (the order the properties started, Chrome's finish order),
+  // then remove from the end so the splice indices stay valid.
+  const ended: number[] = [];
+  for (let i = 0; i < st.trans.length; i++) if (st.trans[i].done) ended.push(i);
+  for (const i of ended) {
     const held = st.trans[i].handle;
     st.trans[i].handle = null;
     settle(held);
-    st.trans.splice(i, 1);
   }
+  for (let k = ended.length - 1; k >= 0; k--) st.trans.splice(ended[k], 1);
 
   const runs: KeyframeRun[] = [];
   for (const a of st.anims) if (a !== null) runs.push(a);
@@ -1864,6 +1908,10 @@ function updateElement(el: Element, st: AnimState, propagate: boolean): boolean 
   }
   if ((inherited || customsMoved) && propagate) invalidateStyleOf(el);
   customsMoved = false;
+  // Two-phase settlement: the lists are final now, so a handler that removes its element (and
+  // detaches the subtree's animations with it) cannot invalidate an iterator.
+  runHandlers();
+  if (states.get(el) !== st) return true;
   return !nothingLeft(el, st);
 }
 
@@ -1911,6 +1959,10 @@ export function animationTick(): void {
   for (let i = running.length - 1; i >= 0; i--) {
     const el = running[i];
     const st = states.get(el);
-    if (st === undefined || !updateElement(el, st, true)) running.splice(i, 1);
+    if (st !== undefined && updateElement(el, st, true)) continue;
+    // An onfinish handler may have detached the element, which already took it (and possibly
+    // others) out of the list: remove this one by identity, not by the loop's index.
+    const at = running.indexOf(el);
+    if (at >= 0) running.splice(at, 1);
   }
 }

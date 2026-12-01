@@ -443,7 +443,9 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   (`requestAnimationFrame`'s timestamp, which headless runs set with `frame <ms>` so tests are deterministic),
   `getAnimations()` on an element (with `{ subtree: true }`) and on `document`, reporting each running
   transition and animation with `transitionProperty`, `animationName`, `playState`, `currentTime`,
-  `startTime`, `cancel()`, `finish()`, `pause()`, `play()` and a `finished` promise,
+  `startTime`, `cancel()`, `finish()`, `pause()`, `play()`, a `finished` promise, an assigned
+  `onfinish`/`oncancel` handler (run when the animation reaches its end or is canceled), and an assignable
+  `effect` (assigning `null` drops the script's handle to it, as a renderer does when it aborts a transition),
   and `!important` on any declaration (an important declaration beats normal ones whatever their specificity or order;
   among important declarations the origin order reverses, so an important inline style outranks an important rule,
   which outranks a normal inline style)
