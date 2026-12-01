@@ -1,5 +1,6 @@
-// The cached dev host: its key covers the SDK's own sources and not the app's, its globals
-// module holds every runtime global, and it is built once and shared.
+// The cached dev host: its key covers the SDK's own sources and the compiler code that
+// generates them, and not the app's; its globals module holds every runtime global, and it is
+// built once and shared.
 //
 //   node tests/dev-host.ts
 
@@ -12,8 +13,8 @@ const ROOT = fileURLToPath(new URL("..", import.meta.url));
 process.env["NATIVE_CACHE_DIR"] = mkdtempSync(join(process.env["TMPDIR"] ?? "/tmp", "native-dev-host-cache-"));
 
 const {
-  DEV_HOST_VERSION, PREBUILT_SCHEMA, devGlobalsSource, devHostDir, devHostKey, devHostLibc,
-  devHostSourceDigest, ensureDevHost, forgetDevHostKey, libnodePack, libnodeAbiIdentity,
+  DEV_HOST_VERSION, PREBUILT_SCHEMA, devGlobalsSource, devHostDir, devHostGeneratorDigest, devHostKey,
+  devHostLibc, devHostSourceDigest, ensureDevHost, forgetDevHostKey, libnodePack, libnodeAbiIdentity,
   prebuiltPackageName, readPrebuiltHost,
 } = await import("../compiler/dev-host.ts");
 const { GLOBALS } = await import("../compiler/globals.ts");
@@ -49,6 +50,41 @@ try {
   forgetDevHostKey();
 }
 check("the key returns to its value", devHostKey() === before);
+
+// A compiler module that generates the host's sources is an input too: a generator fix changes
+// what the host is built from, so the key follows it without a manual version bump.
+const generatorFile = join(ROOT, "compiler", "dev-host.ts");
+const originalGenerator = readFileSync(generatorFile);
+try {
+  appendFileSync(generatorFile, "\n// dev host generator key test\n");
+  forgetDevHostKey();
+  check("a generator change changes the key", devHostKey() !== before);
+} finally {
+  writeFileSync(generatorFile, originalGenerator);
+  forgetDevHostKey();
+}
+check("the key returns to its value after a generator change", devHostKey() === before);
+
+// Every other compiler module is not a generator of the host's sources.
+const unrelatedCompilerFile = join(ROOT, "compiler", "wpt.ts");
+const originalUnrelated = readFileSync(unrelatedCompilerFile);
+try {
+  appendFileSync(unrelatedCompilerFile, "\n// dev host key test: not a generator\n");
+  forgetDevHostKey();
+  check("an unrelated compiler file does not change the key", devHostKey() === before);
+} finally {
+  writeFileSync(unrelatedCompilerFile, originalUnrelated);
+  forgetDevHostKey();
+}
+
+// A published CLI ships no compiler sources: its compiled bundle carries the same generator
+// code, so a new bundle changes the generator digest too.
+const installedRoot = mkdtempSync(join(process.env["TMPDIR"] ?? "/tmp", "native-dev-host-install-"));
+mkdirSync(join(installedRoot, "dist"), { recursive: true });
+writeFileSync(join(installedRoot, "dist", "native.js"), "// compiler bundle one\n");
+const firstBundle = devHostGeneratorDigest(installedRoot);
+writeFileSync(join(installedRoot, "dist", "native.js"), "// compiler bundle two\n");
+check("an installed compiler bundle changes the generator digest", devHostGeneratorDigest(installedRoot) !== firstBundle);
 
 // ---------------------------------------------------------------------------
 // The globals module
