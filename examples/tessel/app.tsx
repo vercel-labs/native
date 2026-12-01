@@ -496,6 +496,7 @@ function App() {
     const bars = document.getElementById("bars") as HTMLCanvasElement;
     const count = document.getElementById("count")!;
     const place = document.getElementById("place")!;
+    const phase = document.getElementById("phase")!;
     const emits = schedule();
     const finish = emits[emits.length - 1].at;
 
@@ -535,6 +536,7 @@ function App() {
       setSent(SEND.written);
       setTested(TESTS.written);
       setPassed(-1);
+      phase.textContent = STEPS[2];
       place.textContent = "Ln " + String(SEND.before.length + SEND.written + 1) + ", Col 1";
     }
 
@@ -552,6 +554,7 @@ function App() {
         place.textContent = "Ln " + String(doc.before.length + doc.added.length) + ", Col " + String(doc.added[line].length + 1);
         live = doc.added.length;
         wrote(index, doc.added.length);
+        phase.textContent = STEPS[index + 3];
         return;
       }
       live = line + 1;
@@ -805,7 +808,7 @@ function App() {
       </aside>
 
       <footer className="status">
-        <span><b>Streaming</b></span>
+        <span><b id="phase">Rewriting backoff</b></span>
         <span id="place">Ln 20, Col 1</span>
         <span>TypeScript 7</span>
         <span className="end">UTF-8</span>

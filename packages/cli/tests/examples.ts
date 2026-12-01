@@ -204,12 +204,13 @@ const EXAMPLES: { [name: string]: Example } = {
   },
   tessel: {
     open: "frame 0 | frame 16",
-    // The agent's edit streams from the frame clock: the caret starts on line 20 of send.ts, and
-    // twelve seconds on both hunks are written, the test file is open and the suite has run. R
-    // replays the stream, but an r typed into the steer field belongs to the field: the stream
-    // stays where it ended. Pressed outside the field, it starts over.
-    steps: "frame 0 | frame 16 | print #place | frame 600 | frame 12000 | frame 12016 | print #place | print #written | print [data-current] [data-slot=timeline-title] | click #steer | type r | frame 12100 | frame 12900 | print #place | click #code | key r | frame 13000 | frame 13016 | print #place",
-    want: ["Ln 20, Col 1", "Ln 25, Col 4", "28 of 28", "Run suite", "Ln 25, Col 4", "Ln 20, Col 1"],
+    // The agent's edit streams from the frame clock, and the check reads only what the stream
+    // itself writes as it goes (the status bar's step and position), never text React renders
+    // later. It starts on line 20 of send.ts; twenty seconds on, both hunks are written and the
+    // suite has run. R replays the stream, but an r typed into the steer field belongs to the
+    // field: the stream stays where it ended. Pressed outside the field, it starts over.
+    steps: "frame 0 | frame 16 | print #place | print #phase | frame 600 | frame 20000 | frame 20016 | print #place | print #phase | click #steer | type r | frame 20100 | frame 20900 | print #place | click #code | key r | frame 21000 | frame 21016 | print #place | print #phase",
+    want: ["Ln 20, Col 1", "Rewriting backoff", "Ln 25, Col 4", "Run suite", "Ln 25, Col 4", "Ln 20, Col 1", "Rewriting backoff"],
   },
   "ui-dashboard": {
     open: "frame 0 | frame 16",
