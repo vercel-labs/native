@@ -606,7 +606,12 @@ function shapeOf(el: Element, name: string, vw: number, vh: number): number[] {
   const attrs = SHAPE_ATTRS[name];
   if (attrs === undefined) return [];
   let key = name;
-  for (const a of attrs) key += "\u0000" + (el.getAttribute(a) ?? "");
+  for (const a of attrs) {
+    const v = el.getAttribute(a);
+    // An attribute that is present and empty is not the same as one that is absent: an empty
+    // rx or ry is auto, and the path builder tells the two apart.
+    key += "\u0000" + (v === null ? "\u0001" : v);
+  }
   key += "\u0000" + vw + "\u0000" + vh;
   const hit = shapeCache.get(el);
   if (hit !== undefined && hit.key === key) return hit.ops;
