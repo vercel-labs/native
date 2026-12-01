@@ -253,7 +253,12 @@ export class Location {
   get host(): string { return ""; }
   get hostname(): string { return ""; }
   get port(): string { return ""; }
-  get pathname(): string { const i = this.href.indexOf("file://"); return i < 0 ? this.href : this.href.slice(i + 7).split(/[?#]/)[0]; }
+  get pathname(): string {
+    const i = this.href.indexOf("file://");
+    const path = i < 0 ? this.href : this.href.slice(i + 7).split(/[?#]/)[0];
+    // A file URL with no path is the root, as a browser's `file:///` reports.
+    return path === "" ? "/" : path;
+  }
   get search(): string { const i = this.href.indexOf("?"); return i < 0 ? "" : this.href.slice(i).split("#")[0]; }
   get hash(): string { const i = this.href.indexOf("#"); return i < 0 ? "" : this.href.slice(i); }
   set hash(value: string) {
@@ -269,6 +274,219 @@ export class Location {
   assign(url: string): void { this.href = url; }
   replace(url: string): void { this.href = url; }
   reload(): void {}
+  /** Moves the address for a same-document navigation (history.pushState and its relatives): no
+   *  load happens, and neither hashchange nor the text fragment's effect fires. */
+  navigate(href: string): void { this.hrefValue = href; }
+}
+
+/**
+ * The window's session history: the entries pushState and replaceState record, and the traversal
+ * back(), forward() and go() walk. An app is one document, so every entry is that document at a
+ * different address: a traversal moves the address and fires popstate, as a browser's
+ * same-document navigation does.
+ */
+export class History {
+  get [Symbol.toStringTag](): string { return "History"; }
+  private entries: { url: string; state: any }[];
+  private index: number;
+  private readonly location: Location;
+  /** Traversals queued but not yet run, and the direction they go. */
+  private pending = 0;
+  private pendingDirection = 0;
+  /** Bumped when the window is reused, so a traversal queued by the previous page does not run. */
+  private traversalEpoch = 0;
+  /**
+   * The first entry is recorded when the window is built, before a window opened at a route has
+   * that route as its address. Until the first history call, the entry follows the address.
+   */
+  private openingSealed = false;
+  scrollRestoration = "auto";
+  constructor(location: Location) {
+    this.location = location;
+    this.entries = [{ url: location.href, state: null }];
+    this.index = 0;
+  }
+  get length(): number { return this.entries.length; }
+  get state(): any { return this.entries[this.index].state; }
+  /** Freezes the opening entry at the address the window actually started at. */
+  private sealOpening(): void {
+    if (this.openingSealed) return;
+    this.openingSealed = true;
+    this.entries[0].url = this.location.href;
+  }
+  /** The URL an entry names. The opening entry tracks the address until it is sealed. */
+  private urlOf(index: number): string {
+    if (index === 0 && !this.openingSealed) return this.location.href;
+    return this.entries[index].url;
+  }
+  pushState(data: any, unused: string, url?: string | null): void {
+    this.sealOpening();
+    const address = this.address(url);
+    // A push from an earlier entry drops the entries ahead of it, as a browser's does.
+    if (this.index + 1 < this.entries.length) this.entries = this.entries.slice(0, this.index + 1);
+    this.entries.push({ url: address, state: data });
+    this.index = this.entries.length - 1;
+    this.location.navigate(address);
+  }
+  replaceState(data: any, unused: string, url?: string | null): void {
+    this.sealOpening();
+    this.entries[this.index] = { url: this.address(url), state: data };
+    this.location.navigate(this.entries[this.index].url);
+  }
+  go(delta?: number): void {
+    const step = delta === undefined ? 0 : Math.trunc(delta);
+    if (step === 0) return;
+    // A traversal is a task, as in a browser: go(), back() and forward()
+    // return with the old address and state, and the entry is entered (the
+    // address and state follow it, popstate fires) when the task runs.
+    // Traversals queued before then run in order, each by its own delta; a
+    // call in the opposite direction to one already queued is dropped, as a
+    // browser drops it (back() then forward() in one task moves back once).
+    const direction = step < 0 ? -1 : 1;
+    if (this.pending > 0 && this.pendingDirection !== direction) return;
+    this.pending++;
+    this.pendingDirection = direction;
+    const epoch = this.traversalEpoch;
+    setTimeout(() => {
+      // A reused window cancelled this traversal. Do not touch the new page's queue.
+      if (epoch !== this.traversalEpoch) return;
+      this.pending--;
+      if (this.pending === 0) this.pendingDirection = 0;
+      // The delta is applied when the task runs. A target outside the list is a
+      // no-op: Chrome does not clamp to the nearest end, and it does not fire popstate.
+      const target = this.index + step;
+      if (target < 0 || target >= this.entries.length) return;
+      if (this.index === 0) this.sealOpening();
+      this.index = target;
+      const entry = this.entries[target];
+      const oldURL = this.location.href;
+      const newURL = this.urlOf(target);
+      this.location.navigate(newURL);
+      dispatchWindow(trusted(new domIface.PopStateEvent("popstate", { state: entry.state })));
+      const oldFrag = fragmentOf(oldURL);
+      const newFrag = fragmentOf(newURL);
+      if (oldFrag === newFrag) return;
+      // Chrome fires hashchange after popstate, and only when the fragment changed
+      // while the path and query did not. A text fragment still takes effect either way.
+      if (withoutFragment(oldURL) === withoutFragment(newURL)) {
+        applyFragment(newFrag, oldURL, newURL);
+        return;
+      }
+      const at = newFrag.indexOf(":~:text=");
+      setTargetText(at >= 0 ? newFrag.slice(at + 8).split("&")[0] : "");
+      invalidatePaint();
+    }, 0);
+  }
+  back(): void { this.go(-1); }
+  forward(): void { this.go(1); }
+  /** Drops the previous page's entries and cancels traversals still queued for it. */
+  reset(): void {
+    this.traversalEpoch++;
+    this.pending = 0;
+    this.pendingDirection = 0;
+    this.openingSealed = false;
+    this.scrollRestoration = "auto";
+    this.entries = [{ url: this.location.href, state: null }];
+    this.index = 0;
+  }
+  /** The address a history call names, resolved against the current one; a call that names none
+   *  keeps the current address. */
+  private address(url?: string | null): string {
+    if (url === undefined || url === null || url === "") return this.location.href;
+    return resolveAddress(this.location.href, String(url));
+  }
+}
+
+/** The fragment of `url`, without the leading `#`, or empty when it has none. */
+function fragmentOf(url: string): string {
+  const i = url.indexOf("#");
+  return i < 0 ? "" : url.slice(i + 1);
+}
+
+/** `url` with its fragment removed. */
+function withoutFragment(url: string): string {
+  const i = url.indexOf("#");
+  return i < 0 ? url : url.slice(0, i);
+}
+
+/** Path, query and fragment of a URL that has already lost its scheme. The fragment is not a path. */
+function splitUrlRest(s: string): { path: string; query: string; hash: string } {
+  let hash = "";
+  let rest = s;
+  const h = s.indexOf("#");
+  if (h >= 0) {
+    hash = s.slice(h);
+    rest = s.slice(0, h);
+  }
+  const q = rest.indexOf("?");
+  if (q < 0) return { path: rest, query: "", hash: hash };
+  return { path: rest.slice(0, q), query: rest.slice(q), hash: hash };
+}
+
+/** Removes `.` and `..` segments. Empty segments stay, so a trailing slash and `//` survive. */
+function removeDotSegments(path: string): string {
+  let input = path;
+  let output = "";
+  while (input.length > 0) {
+    if (input.startsWith("../")) input = input.slice(3);
+    else if (input.startsWith("./")) input = input.slice(2);
+    else if (input.startsWith("/./")) input = "/" + input.slice(3);
+    else if (input === "/.") input = "/";
+    else if (input.startsWith("/../")) {
+      input = "/" + input.slice(4);
+      const i = output.lastIndexOf("/");
+      output = i >= 0 ? output.slice(0, i) : "";
+    } else if (input === "/..") {
+      input = "/";
+      const i = output.lastIndexOf("/");
+      output = i >= 0 ? output.slice(0, i) : "";
+    } else if (input === "." || input === "..") input = "";
+    else {
+      const start = input.startsWith("/") ? 1 : 0;
+      const slash = input.indexOf("/", start);
+      if (slash < 0) {
+        output += input;
+        input = "";
+      } else {
+        output += input.slice(0, slash);
+        input = input.slice(slash);
+      }
+    }
+  }
+  return output;
+}
+
+/** `url` resolved against `from` for a same-document navigation. An absolute URL stands alone.
+ *  One starting with `/` replaces the path, `?` replaces the query, `#` replaces the fragment,
+ *  and the rest are relative to the current directory. Dot segments collapse in the path only:
+ *  a trailing slash stays, and a fragment is never read as path segments. */
+function resolveAddress(from: string, url: string): string {
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(url)) return url;
+  const schemeEnd = from.indexOf("://");
+  const prefix = schemeEnd < 0 ? "" : from.slice(0, schemeEnd + 3);
+  const rest = schemeEnd < 0 ? from : from.slice(schemeEnd + 3);
+  // A scheme-relative URL keeps this URL's scheme and names its own host.
+  if (url.startsWith("//")) {
+    const body = splitUrlRest(url.slice(2));
+    const slash = body.path.indexOf("/");
+    const host = slash < 0 ? body.path : body.path.slice(0, slash);
+    let path = slash < 0 ? "/" : removeDotSegments(body.path.slice(slash));
+    if (path === "") path = "/";
+    return prefix + host + path + body.query + body.hash;
+  }
+  const base = splitUrlRest(rest);
+  if (url.startsWith("#")) return prefix + base.path + base.query + url;
+  if (url.startsWith("?")) {
+    const q = splitUrlRest(url);
+    return prefix + base.path + q.query + q.hash;
+  }
+  const next = splitUrlRest(url);
+  const joined = next.path.startsWith("/")
+    ? next.path
+    : base.path.slice(0, base.path.lastIndexOf("/") + 1) + next.path;
+  let path = removeDotSegments(joined);
+  if (path === "") path = "/";
+  return prefix + path + next.query + next.hash;
 }
 
 /**
@@ -330,6 +548,7 @@ export class Window {
   }
   readonly document = document;
   readonly location = new Location();
+  readonly history = new History(this.location);
   /** The window's origin: a built app's page is a file, whose origin is opaque. */
   readonly origin = "null";
   readonly navigator = navigator;
@@ -477,6 +696,7 @@ export class Window {
   readonly InputEvent = domIface.InputEvent;
   readonly KeyboardEvent = domIface.KeyboardEvent;
   readonly MessageEvent = domIface.MessageEvent;
+  readonly PopStateEvent = domIface.PopStateEvent;
   readonly MouseEvent = domIface.MouseEvent;
   readonly Node = domIface.Node;
   readonly NodeFilter = domIface.NodeFilter;
@@ -887,6 +1107,9 @@ export class Window {
     // text fragment would otherwise leave the next page's identical set looking unchanged.
     loadFired = false;
     this.location.reset();
+    // The history object lives for the life of the window. A reused window is a new page, so the
+    // previous page's entries and any traversal still queued must not carry over.
+    this.history.reset();
   }
 
   private setHandler(type: string, fn: EventListener | null): void {
@@ -1111,6 +1334,7 @@ export function dispatchEvent(event: Event): boolean {
 
 /** The page's address, bare as a classic script names it. */
 export const location: Location = window.location;
+export const history: History = window.history;
 
 /**
  * Formats an exception for the console. A dev build sets it to a report that names the app's own
