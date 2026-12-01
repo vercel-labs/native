@@ -17362,7 +17362,8 @@ export class DOMParser {
     const doc = new Document();
     doc.mimeType = mime;
     doc.readyState = "complete";
-    if (!xmlFromMarkup(doc, src)) return xmlParserError(mime);
+    const bad = xmlFromMarkup(doc, src);
+    if (bad !== null) return xmlParserError(mime, bad);
     // The parsed tree's root is the document element; a fresh Document() starts out with an
     // html element placeholder that a parsed XML document doesn't have.
     for (const k of doc.kids) {
@@ -17376,8 +17377,11 @@ export class DOMParser {
   }
 }
 
-/** The document a browser gives for malformed XML: one parsererror element, in its namespace. */
-function xmlParserError(mime: string): Document {
+/**
+ * The document a browser gives for XML it won't parse: one parsererror element, in its namespace,
+ * whose text carries the parser's complaint.
+ */
+function xmlParserError(mime: string, detail: string): Document {
   const doc = new Document();
   doc.mimeType = mime;
   doc.readyState = "complete";
@@ -17388,7 +17392,7 @@ function xmlParserError(mime: string): Document {
   err.nodeName = "parsererror";
   err.owner = doc;
   err.namespaceURI = "http://www.mozilla.org/newlayout/xml/parsererror.xml";
-  err.textContent = "This page contains the following errors:\n\nerror on line 1 at column 1: not well-formed\n";
+  err.textContent = "This page contains the following errors:\n\nerror on line 1 at column 1: " + detail + "\n";
   doc.documentElement = err;
   doc.kids.push(err);
   err.parentNode = doc;
@@ -17441,10 +17445,20 @@ function htmlFromMarkup(src: string): Document {
 }
 
 /**
- * Parses XML markup into `doc`. Returns false when the markup isn't well-formed (an unclosed or
- * mismatched tag, or a stray end tag), which the caller turns into a parsererror document.
+ * What the parser says about markup that isn't well-formed. Chrome parses XML with libxml2, whose
+ * default limit is 256 open elements; a document nested past it is refused, with the message below
+ * naming the limit.
  */
-function xmlFromMarkup(doc: Document, src: string): boolean {
+const XML_BAD = "not well-formed";
+const MAX_XML_NESTING = 256;
+const XML_TOO_DEEP = "Excessive depth in document: " + MAX_XML_NESTING + " use XML_PARSE_HUGE option";
+
+/**
+ * Parses XML markup into `doc`. Returns null on success, or the parser's complaint (an unclosed or
+ * mismatched tag, a stray end tag, or nesting past the depth limit) that the caller turns into a
+ * parsererror document.
+ */
+function xmlFromMarkup(doc: Document, src: string): string | null {
   const stack: Node[] = [doc];
   /** Entities the document's internal subset declares (`<!ENTITY name "value">`). */
   const entities = new Map<string, string>();
@@ -17455,21 +17469,21 @@ function xmlFromMarkup(doc: Document, src: string): boolean {
   while (i < src.length) {
     if (src.startsWith("<!--", i)) {
       const end = src.indexOf("-->", i + 4);
-      if (end < 0) return false;
+      if (end < 0) return XML_BAD;
       top().appendChild(new Comment(src.slice(i + 4, end)));
       i = end + 3;
       continue;
     }
     if (src.startsWith("<![CDATA[", i)) {
       const end = src.indexOf("]]>", i + 9);
-      if (end < 0) return false;
+      if (end < 0) return XML_BAD;
       top().appendChild(new CDATASection(xmlSanitize(src.slice(i + 9, end))));
       i = end + 3;
       continue;
     }
     if (src.startsWith("<?", i)) {
       const end = src.indexOf("?>", i);
-      if (end < 0) return false;
+      if (end < 0) return XML_BAD;
       const body = src.slice(i + 2, end);
       const sp = body.search(/\s/);
       const target = (sp < 0 ? body : body.slice(0, sp)).trim();
@@ -17489,7 +17503,7 @@ function xmlFromMarkup(doc: Document, src: string): boolean {
         else if (c === ">" && depth <= 0) break;
         end++;
       }
-      if (end >= src.length) return false;
+      if (end >= src.length) return XML_BAD;
       const body = src.slice(i + 9, end).trim();
       const nm = /^([^\s\[]+)/.exec(body);
       if (nm !== null) {
@@ -17501,10 +17515,10 @@ function xmlFromMarkup(doc: Document, src: string): boolean {
         const isPublic = /^\s*PUBLIC/i.test(rest);
         const isSystem = /^\s*SYSTEM/i.test(rest);
         // PUBLIC needs the public id and the system id; SYSTEM needs exactly one literal.
-        if (isPublic && ids.length < 1) return false;
+        if (isPublic && ids.length < 1) return XML_BAD;
         const sys = isPublic ? (ids.length > 1 ? ids[1] : null) : ids.length > 0 ? ids[0] : null;
-        if (isPublic && sys === null) return false;
-        if (isSystem && ids.length !== 1) return false;
+        if (isPublic && sys === null) return XML_BAD;
+        if (isSystem && ids.length !== 1) return XML_BAD;
         // An internal subset may declare general entities; they are expanded as text is read.
         const subsetOpen = body.indexOf("[");
         const subsetClose = body.lastIndexOf("]");
@@ -17523,20 +17537,20 @@ function xmlFromMarkup(doc: Document, src: string): boolean {
     }
     if (src.startsWith("<!", i)) {
       const end = src.indexOf(">", i);
-      if (end < 0) return false;
+      if (end < 0) return XML_BAD;
       i = end + 1;
       continue;
     }
     if (src.startsWith("</", i)) {
       const end = src.indexOf(">", i);
-      if (end < 0) return false;
+      if (end < 0) return XML_BAD;
       const rawName = src.slice(i + 2, end);
       const name = rawName.trim();
       // An end tag is `</name>` exactly: spaces inside the name are a parse error in XML.
-      if (rawName !== name || !validXmlName(localOf(name)) || (name.indexOf(":") > 0 && !validXmlName(name.slice(0, name.indexOf(":"))))) return false;
-      if (stack.length <= 1) return false;
+      if (rawName !== name || !validXmlName(localOf(name)) || (name.indexOf(":") > 0 && !validXmlName(name.slice(0, name.indexOf(":"))))) return XML_BAD;
+      if (stack.length <= 1) return XML_BAD;
       const open = top();
-      if (open.nodeType !== 1 || (open as Element).localName !== localOf(name) || stack.length < 2) return false;
+      if (open.nodeType !== 1 || (open as Element).localName !== localOf(name) || stack.length < 2) return XML_BAD;
       stack.pop();
       scopes.pop();
       i = end + 1;
@@ -17544,13 +17558,13 @@ function xmlFromMarkup(doc: Document, src: string): boolean {
     }
     if (src[i] === "<") {
       const end = tagEnd(src, i);
-      if (end < 0) return false;
+      if (end < 0) return XML_BAD;
       const raw = src.slice(i + 1, end);
       const selfClosing = raw.endsWith("/");
       const body = selfClosing ? raw.slice(0, raw.length - 1) : raw;
       const nameEnd = body.search(/\s/);
       const qname = (nameEnd < 0 ? body : body.slice(0, nameEnd)).trim();
-      if (qname === "") return false;
+      if (qname === "") return XML_BAD;
       const el = doc.createElement(qname);
       // XML names keep their case, and an element's tagName is its qualified name as written
       // (an HTML element uppercases both, which is why createElement made one).
@@ -17561,17 +17575,21 @@ function xmlFromMarkup(doc: Document, src: string): boolean {
       const scopeMap = new Map<string, string>();
       for (const [k, v] of scope()) scopeMap.set(k, v);
       // A tag's own xmlns attributes may come after the names they qualify, so they land first.
-      if (!setXmlAttrs(el, attrs, scopeMap)) return false;
+      if (!setXmlAttrs(el, attrs, scopeMap)) return XML_BAD;
       const colonAt = qname.indexOf(":");
       const prefix = colonAt > 0 ? qname.slice(0, colonAt) : "";
-      if (!validXmlName(colonAt > 0 ? qname.slice(colonAt + 1) : qname) || (colonAt === 0)) return false;
-      if (prefix !== "" && (!validXmlName(prefix) || !scopeMap.has(prefix))) return false;
+      if (!validXmlName(colonAt > 0 ? qname.slice(colonAt + 1) : qname) || (colonAt === 0)) return XML_BAD;
+      if (prefix !== "" && (!validXmlName(prefix) || !scopeMap.has(prefix))) return XML_BAD;
       el.namespaceURI = scopeMap.get(prefix) ?? null;
       el.owner = doc;
       top().appendChild(el);
       if (!selfClosing) {
         stack.push(el);
         scopes.push(scopeMap);
+        // The element count is the document's nesting depth (the document itself is the bottom of
+        // the stack). Past the depth limit the document is refused rather than built, so a parsed
+        // document can never be deeper than the walks over it can handle.
+        if (stack.length - 1 > MAX_XML_NESTING) return XML_TOO_DEEP;
       }
       i = end + 1;
       continue;
@@ -17582,17 +17600,17 @@ function xmlFromMarkup(doc: Document, src: string): boolean {
     const expanded = entities.size > 0 ? expandXmlEntities(raw, entities) : raw;
     // A document whose entities expand past the limits is not well-formed for the parser, as
     // Chrome's is not: it gets the parsererror document.
-    if (expanded === null) return false;
+    if (expanded === null) return XML_BAD;
     const text = xmlSanitize(decodeEntities(expanded));
     if (text !== "") {
       // Whitespace between the document's nodes is not content; other text there isn't XML.
       if (top().nodeType === 9) {
-        if (text.trim() !== "") return false;
+        if (text.trim() !== "") return XML_BAD;
       } else top().appendChild(new Text(text));
     }
     i = stop;
   }
-  return stack.length === 1;
+  return stack.length === 1 ? null : XML_BAD;
 }
 
 /**
