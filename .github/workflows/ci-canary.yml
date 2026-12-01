@@ -54,7 +54,12 @@ jobs:
   canary-unit-tests:
     if: github.ref == 'refs/heads/canary'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # The first run on a branch compiles the runtime from cold; later runs restore it from the
+    # cache this job saves below.
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: write
     strategy:
       fail-fast: false
       matrix:
@@ -96,11 +101,27 @@ jobs:
           SCRIPTC_LANES: "4"
           SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
         run: node tests/scratch.ts node tests/suite.ts --shard "$SHARD"
+      # Save the objects the tests just compiled, before a later step can fail or time out.
+      # Only a push to canary in this repository writes the cache; a pull request only restores.
+      - name: Save the compiler's object cache
+        if: >-
+          always() && matrix.shard == 1 && github.event_name == 'push' &&
+          github.ref == 'refs/heads/canary' && github.repository == 'vercel-labs/native' &&
+          steps.scriptc-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/scriptc-cache
+          key: scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}-unit-${{ github.sha }}
 
   canary-wpt-smoke:
     if: github.ref == 'refs/heads/canary'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # A cold smoke sample compiles the runtime once per shard; a warm one links the saved objects.
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: write
     strategy:
       fail-fast: false
       matrix:
@@ -153,6 +174,31 @@ jobs:
             --out "$RUNNER_TEMP/wpt-baseline"
           node scripts/ci/wpt-baseline.mjs --repo "$GITHUB_REPOSITORY" --branch next \
             --workflow ci-next.yml --prefix wpt-chrome-baseline --out "$RUNNER_TEMP/wpt-baseline" --optional
+      # A cold smoke sample spends its whole budget compiling the runtime, so build a few pages
+      # first and save their objects: a later timeout in the full sample still keeps the cache
+      # that makes the next run, and a pull request, warm.
+      - name: Build a few pages to warm the object cache
+        if: matrix.shard == 1
+        continue-on-error: true
+        working-directory: packages/cli
+        env:
+          SCRIPTC_CACHE_DIR: ${{ runner.temp }}/scriptc-cache
+          SCRIPTC_LANES: "4"
+        run: >-
+          node compiler/cli.ts wpt run css/css-box --smoke 0.05 --batch 10 --jobs 2
+          --out "$RUNNER_TEMP/warm.json"
+      # Save the objects those pages just compiled, before the full sample can fail or time out.
+      # Only a push to canary in this repository writes the cache; a pull request only restores.
+      - name: Save the compiler's object cache
+        if: >-
+          always() && matrix.shard == 1 && github.event_name == 'push' &&
+          github.ref == 'refs/heads/canary' && github.repository == 'vercel-labs/native' &&
+          steps.scriptc-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/scriptc-cache
+          key: scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}-wpt-${{ github.sha }}
       - name: Run the WPT smoke sample
         working-directory: packages/cli
         env:
@@ -173,13 +219,6 @@ jobs:
           [ -n "$CHROME_BASELINE" ] && baseline+=(--chrome-baseline "$CHROME_BASELINE")
           node ../../scripts/ci/wpt-gate.mjs --results "$RUNNER_TEMP/wpt-${{ matrix.shard }}.json" \
             "${baseline[@]}" --summary "$GITHUB_STEP_SUMMARY"
-      - name: Save the compiler's object cache
-        if: matrix.shard == 1 && steps.scriptc-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/scriptc-cache
-          key: ${{ steps.scriptc-cache.outputs.cache-primary-key }}
       - name: Save the WPT checkout
         if: matrix.shard == 1 && steps.wpt-cache.outputs.cache-hit != 'true'
         continue-on-error: true
@@ -191,7 +230,8 @@ jobs:
   canary-linux-examples:
     if: github.ref == 'refs/heads/canary'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # The first run builds every example from cold; later runs restore the compiler's objects.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -261,7 +301,8 @@ jobs:
   canary-macos-examples:
     if: github.ref == 'refs/heads/canary'
     runs-on: macos-15
-    timeout-minutes: 90
+    # The first run builds every example from cold; later runs restore the compiler's objects.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
