@@ -1274,7 +1274,7 @@ export class DOMTokenList {
     // as the id setter does for an id. A compiled element's rules already cover every class a
     // script can add, since the build keeps them all.
     if (this.owner !== null && this.owner.dynamic) this.owner.rulesStale = true;
-    if (liveHead !== null) refreshLiveCollections();
+    if (liveHead !== null || optionCollections.size > 0) refreshLiveCollections();
     else refreshLabelsIfHeld();
   }
 
@@ -1711,7 +1711,7 @@ function noteChildList(target: Node, added: Node[], removed: Node[], previousSib
   for (const r of removed) if (holdsPositioned(r)) boxChanges.growthStale = true;
   // The live getElements* lists read the tree, which has just changed, and a labels list a
   // script kept names elements by where they are.
-  if (liveHead !== null) refreshLiveCollections();
+  if (liveHead !== null || optionCollections.size > 0) refreshLiveCollections();
   else refreshLabelsIfHeld();
 }
 /** Whether a subtree holds a box incremental layout counts as positioned. */
@@ -1742,7 +1742,7 @@ function noteAttribute(target: Element, name: string, oldValue: string | null): 
   notifyAttribute(target, name, oldValue);
   // Only these attributes decide which lists an element belongs to or answers for.
   if (name === "id" || name === "class" || name === "name") {
-    if (liveHead !== null) refreshLiveCollections();
+    if (liveHead !== null || optionCollections.size > 0) refreshLiveCollections();
     else refreshLabelsIfHeld();
   } else if (name === "type" || name === "for") {
     // An input's type decides whether it is labelable, and a label's for= names its control.
