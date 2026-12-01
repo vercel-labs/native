@@ -270,6 +270,11 @@ export class History {
   /** Traversals queued but not yet run, and the direction they go. */
   private pending = 0;
   private pendingDirection = 0;
+  /**
+   * The first entry is recorded when the window is built, before a window opened at a route has
+   * that route as its address. Until the first history call, the entry follows the address.
+   */
+  private openingSealed = false;
   scrollRestoration = "auto";
   constructor(location: Location) {
     this.location = location;
@@ -278,7 +283,19 @@ export class History {
   }
   get length(): number { return this.entries.length; }
   get state(): any { return this.entries[this.index].state; }
+  /** Freezes the opening entry at the address the window actually started at. */
+  private sealOpening(): void {
+    if (this.openingSealed) return;
+    this.openingSealed = true;
+    this.entries[0].url = this.location.href;
+  }
+  /** The URL an entry names. The opening entry tracks the address until it is sealed. */
+  private urlOf(index: number): string {
+    if (index === 0 && !this.openingSealed) return this.location.href;
+    return this.entries[index].url;
+  }
   pushState(data: any, unused: string, url?: string | null): void {
+    this.sealOpening();
     const address = this.address(url);
     // A push from an earlier entry drops the entries ahead of it, as a browser's does.
     if (this.index + 1 < this.entries.length) this.entries = this.entries.slice(0, this.index + 1);
@@ -287,6 +304,7 @@ export class History {
     this.location.navigate(address);
   }
   replaceState(data: any, unused: string, url?: string | null): void {
+    this.sealOpening();
     this.entries[this.index] = { url: this.address(url), state: data };
     this.location.navigate(this.entries[this.index].url);
   }
@@ -306,12 +324,29 @@ export class History {
     setTimeout(() => {
       this.pending--;
       if (this.pending === 0) this.pendingDirection = 0;
-      const target = Math.min(this.entries.length - 1, Math.max(0, this.index + step));
-      if (target === this.index) return;
+      // The delta is applied when the task runs. A target outside the list is a
+      // no-op: Chrome does not clamp to the nearest end, and it does not fire popstate.
+      const target = this.index + step;
+      if (target < 0 || target >= this.entries.length) return;
+      if (this.index === 0) this.sealOpening();
       this.index = target;
       const entry = this.entries[target];
-      this.location.navigate(entry.url);
+      const oldURL = this.location.href;
+      const newURL = this.urlOf(target);
+      this.location.navigate(newURL);
       dispatchWindow(trusted(new domIface.PopStateEvent("popstate", { state: entry.state })));
+      const oldFrag = fragmentOf(oldURL);
+      const newFrag = fragmentOf(newURL);
+      if (oldFrag === newFrag) return;
+      // Chrome fires hashchange after popstate, and only when the fragment changed
+      // while the path and query did not. A text fragment still takes effect either way.
+      if (withoutFragment(oldURL) === withoutFragment(newURL)) {
+        applyFragment(newFrag, oldURL, newURL);
+        return;
+      }
+      const at = newFrag.indexOf(":~:text=");
+      setTargetText(at >= 0 ? newFrag.slice(at + 8).split("&")[0] : "");
+      invalidatePaint();
     }, 0);
   }
   back(): void { this.go(-1); }
@@ -324,34 +359,96 @@ export class History {
   }
 }
 
-/** `url` resolved against `from` for a same-document navigation: an absolute URL stands alone,
- *  one starting with `/` replaces the path, and the rest are relative to the current directory.
- *  Dot segments collapse, as URL resolution does. */
+/** The fragment of `url`, without the leading `#`, or empty when it has none. */
+function fragmentOf(url: string): string {
+  const i = url.indexOf("#");
+  return i < 0 ? "" : url.slice(i + 1);
+}
+
+/** `url` with its fragment removed. */
+function withoutFragment(url: string): string {
+  const i = url.indexOf("#");
+  return i < 0 ? url : url.slice(0, i);
+}
+
+/** Path, query and fragment of a URL that has already lost its scheme. The fragment is not a path. */
+function splitUrlRest(s: string): { path: string; query: string; hash: string } {
+  let hash = "";
+  let rest = s;
+  const h = s.indexOf("#");
+  if (h >= 0) {
+    hash = s.slice(h);
+    rest = s.slice(0, h);
+  }
+  const q = rest.indexOf("?");
+  if (q < 0) return { path: rest, query: "", hash: hash };
+  return { path: rest.slice(0, q), query: rest.slice(q), hash: hash };
+}
+
+/** Removes `.` and `..` segments. Empty segments stay, so a trailing slash and `//` survive. */
+function removeDotSegments(path: string): string {
+  let input = path;
+  let output = "";
+  while (input.length > 0) {
+    if (input.startsWith("../")) input = input.slice(3);
+    else if (input.startsWith("./")) input = input.slice(2);
+    else if (input.startsWith("/./")) input = "/" + input.slice(3);
+    else if (input === "/.") input = "/";
+    else if (input.startsWith("/../")) {
+      input = "/" + input.slice(4);
+      const i = output.lastIndexOf("/");
+      output = i >= 0 ? output.slice(0, i) : "";
+    } else if (input === "/..") {
+      input = "/";
+      const i = output.lastIndexOf("/");
+      output = i >= 0 ? output.slice(0, i) : "";
+    } else if (input === "." || input === "..") input = "";
+    else {
+      const start = input.startsWith("/") ? 1 : 0;
+      const slash = input.indexOf("/", start);
+      if (slash < 0) {
+        output += input;
+        input = "";
+      } else {
+        output += input.slice(0, slash);
+        input = input.slice(slash);
+      }
+    }
+  }
+  return output;
+}
+
+/** `url` resolved against `from` for a same-document navigation. An absolute URL stands alone.
+ *  One starting with `/` replaces the path, `?` replaces the query, `#` replaces the fragment,
+ *  and the rest are relative to the current directory. Dot segments collapse in the path only:
+ *  a trailing slash stays, and a fragment is never read as path segments. */
 function resolveAddress(from: string, url: string): string {
   if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(url)) return url;
   const schemeEnd = from.indexOf("://");
   const prefix = schemeEnd < 0 ? "" : from.slice(0, schemeEnd + 3);
   const rest = schemeEnd < 0 ? from : from.slice(schemeEnd + 3);
-  let pathEnd = rest.length;
-  const query = rest.indexOf("?");
-  if (query >= 0 && query < pathEnd) pathEnd = query;
-  const hash = rest.indexOf("#");
-  if (hash >= 0 && hash < pathEnd) pathEnd = hash;
-  const path = rest.slice(0, pathEnd);
-  let next: string;
-  if (url.startsWith("?")) next = path + url;
-  else if (url.startsWith("#")) next = path + rest.slice(pathEnd).split("#")[0] + url;
-  else if (url.startsWith("/")) next = url;
-  else next = path.slice(0, path.lastIndexOf("/") + 1) + url;
-  const pieces: string[] = [];
-  const tail = next.slice(next.indexOf("?") >= 0 ? next.indexOf("?") : next.length);
-  const head = next.slice(0, next.indexOf("?") >= 0 ? next.indexOf("?") : next.length);
-  for (const piece of head.split("/")) {
-    if (piece === "" || piece === ".") continue;
-    if (piece === "..") pieces.pop();
-    else pieces.push(piece);
+  // A scheme-relative URL keeps this URL's scheme and names its own host.
+  if (url.startsWith("//")) {
+    const body = splitUrlRest(url.slice(2));
+    const slash = body.path.indexOf("/");
+    const host = slash < 0 ? body.path : body.path.slice(0, slash);
+    let path = slash < 0 ? "/" : removeDotSegments(body.path.slice(slash));
+    if (path === "") path = "/";
+    return prefix + host + path + body.query + body.hash;
   }
-  return prefix + "/" + pieces.join("/") + tail;
+  const base = splitUrlRest(rest);
+  if (url.startsWith("#")) return prefix + base.path + base.query + url;
+  if (url.startsWith("?")) {
+    const q = splitUrlRest(url);
+    return prefix + base.path + q.query + q.hash;
+  }
+  const next = splitUrlRest(url);
+  const joined = next.path.startsWith("/")
+    ? next.path
+    : base.path.slice(0, base.path.lastIndexOf("/") + 1) + next.path;
+  let path = removeDotSegments(joined);
+  if (path === "") path = "/";
+  return prefix + path + next.query + next.hash;
 }
 
 /**
