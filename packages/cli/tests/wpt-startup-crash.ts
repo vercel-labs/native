@@ -83,6 +83,9 @@ check("the page beside it is still measured", fine !== undefined && fine.status 
 const runs = results.find((x) => x.path === "pages/runs.html");
 check("the page that used to crash the runner now runs", runs !== undefined && runs.status === "pass",
   runs === undefined ? "missing" : `${runs.status}: ${runs.reason ?? ""}`);
-check("the runner never died, so the batch was not split", !/splitting to find/.test(log) && !/one per program/.test(log));
+// Any split is a failure: the runner says "splitting in halves" when a program dies before its
+// first page and "splitting to find the page" when a program fails to build, and either means the
+// page under test did not run as one program with its neighbours.
+check("the runner never died, so the batch was not split", !/splitting/.test(log) && !/one per program/.test(log));
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);
