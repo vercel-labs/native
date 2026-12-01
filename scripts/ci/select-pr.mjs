@@ -1,0 +1,222 @@
+// Decides what a pull request runs. The workflow calls this from the base branch with the
+// pull request's changed-file list, so a pull request cannot widen its own exemptions.
+//
+// Outputs (one per line in --github-output, or one JSON object in --json):
+//   mode             docs-only | deferred-stack | pr | full
+//   run_docs_build   true when docs changed (or a full run)
+//   unit_matrix      JSON array of { shard, tests } for the compiled unit tests
+//   wpt_dirs         space-separated WPT directories
+//   wpt_matrix       JSON array of { shard } for the WPT page shards
+//   wpt_pages        runnable pages those directories hold
+//   wpt_full         true when the label asks for the broad smoke set
+//   run_examples     true when the change can reach an example
+//   example_matrix   JSON array of { shard, examples }
+//
+//   node scripts/ci/select-pr.mjs --changed changed.txt --github-output "$GITHUB_OUTPUT"
+//   node scripts/ci/select-pr.mjs --changed changed.txt --label ci:full --json
+//   node scripts/ci/select-pr.mjs --changed changed.txt --deferred-stack
+
+import { spawnSync } from "node:child_process";
+import { appendFileSync, existsSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { CORE_DIRS, KNOWN_WPT_DIRS, selectWptDirs } from "./select-wpt-dirs.mjs";
+
+const ROOT = fileURLToPath(new URL("../../", import.meta.url));
+const TESTS = join(ROOT, "packages", "cli", "tests");
+const RESULTS = join(ROOT, "packages", "cli", "wpt", "results.json");
+
+/** Tests in tests/ that are helpers, local-only checks or another host's. */
+const NOT_TESTS = new Set(["suite.ts", "scratch.ts", "png.ts", "wpt-regressions.ts", "lorenz.ts"]);
+const OTHER_HOST = [
+  /^accessibility-ax\.ts$/,
+  /^compositor-metal\.ts$/,
+  /^release-macos\.ts$/,
+  /^ime\.ts$/,
+  /^uia(-patterns)?\.ts$/,
+  /^windows.*\.ts$/,
+];
+
+/** Stems a changed file's tests can also be named after. */
+const ALIASES = {
+  "packages/cli/shared/css/vars.ts": ["var", "cssom-var"],
+  "packages/cli/runtime/layout/table.ts": ["table", "collapsed-borders"],
+  "packages/cli/shared/css/properties/table.ts": ["table", "collapsed-borders"],
+  "packages/cli/runtime/layout/flex.ts": ["flex"],
+  "packages/cli/runtime/layout/grid.ts": ["grid"],
+  "packages/cli/runtime/layout/box.ts": ["box"],
+  "packages/cli/runtime/layout/block.ts": ["block"],
+  "packages/cli/runtime/layout/inline.ts": ["inline"],
+  "packages/cli/runtime/layout/multicol.ts": ["multicol"],
+  "packages/cli/runtime/layout/floats.ts": ["float"],
+};
+
+const DOCS = [/\.md$/, /^apps\/docs\//, /^packages\/cli\/docs\//, /^LICENSE$/, /^\.github\/ISSUE_TEMPLATE\//];
+const EXAMPLES = [
+  /^examples\//,
+  /^packages\/cli\/compiler\//,
+  /^packages\/cli\/host\//,
+  /^packages\/cli\/runtime\/(canvas|webgl|paint|compositor|animation|app)(\/|\.ts$)/,
+  /^packages\/cli\/shared\/css\/(anim|transforms|filters|gradients|shadows)\.ts$/,
+  /^package\.json$/,
+  /^turbo\.json$/,
+  /^tsconfig\.base\.json$/,
+];
+
+function isDocs(path) {
+  return DOCS.some((pattern) => pattern.test(path));
+}
+
+function testsInTree() {
+  if (!existsSync(TESTS)) return [];
+  return readdirSync(TESTS)
+    .filter((file) => file.endsWith(".ts") && !NOT_TESTS.has(file))
+    .filter((file) => !OTHER_HOST.some((pattern) => pattern.test(file)));
+}
+
+/** The compiled tests a changed source file is likely to exercise. */
+function subsystemTests(path, tests) {
+  const base = path.split("/").at(-1).replace(/\.[^.]+$/, "");
+  const stems = [base, ...(ALIASES[path] ?? [])];
+  return tests.filter((file) => {
+    const name = file.replace(/\.ts$/, "");
+    return stems.some((stem) => name === stem || name.startsWith(`${stem}-`) || name.endsWith(`-${stem}`));
+  });
+}
+
+/** Runnable pages per WPT directory, from the committed results; skip does not run. */
+function pagesByDir() {
+  const counts = new Map();
+  if (!existsSync(RESULTS)) return counts;
+  const result = JSON.parse(readFileSync(RESULTS, "utf8"));
+  for (const test of result.results ?? []) {
+    if (test.status === "skip") continue;
+    const path = String(test.path ?? "");
+    const dir = [...KNOWN_WPT_DIRS]
+      .filter((candidate) => path === candidate || path.startsWith(`${candidate}/`))
+      .sort((a, b) => b.length - a.length)[0];
+    if (dir !== undefined) counts.set(dir, (counts.get(dir) ?? 0) + 1);
+  }
+  return counts;
+}
+
+/** The example shards from example-selection.ts, at one example per shard. */
+function exampleShards(changedFile, full) {
+  const output = join(dirname(changedFile), "example-shards.txt");
+  rmSync(output, { force: true });
+  const args = [
+    join(ROOT, "packages", "cli", "scripts", "example-selection.ts"),
+    "--changed", changedFile,
+    "--shards", "4",
+    "--per-shard", "1",
+    "--github-output", output,
+  ];
+  if (full) args.push("--all");
+  const run = spawnSync(process.execPath, args, { cwd: ROOT, encoding: "utf8" });
+  if (run.status !== 0) throw new Error(`example-selection failed: ${run.stdout}${run.stderr}`);
+  const block = /^shards<<EXAMPLE_SHARDS\n([\s\S]*?)\nEXAMPLE_SHARDS$/m.exec(readFileSync(output, "utf8"));
+  if (block === null) throw new Error("example-selection wrote no shards");
+  return block[1].split("\n").map((line) => line.split(/\s+/).filter((name) => name !== ""));
+}
+
+function append(output, key, value) {
+  const delimiter = `EOF_${key}`;
+  output.push(`${key}<<${delimiter}`, String(value), delimiter);
+}
+
+function main() {
+  const argv = process.argv.slice(2);
+  const value = (name) => {
+    const at = argv.indexOf(name);
+    return at < 0 ? undefined : argv[at + 1];
+  };
+  const changedFile = value("--changed");
+  if (changedFile === undefined) {
+    console.error("usage: node scripts/ci/select-pr.mjs --changed <file> [--label labels] [--deferred-stack] [--json]");
+    process.exit(2);
+  }
+  const labels = (value("--label") ?? "").split(",").map((label) => label.trim());
+  const changed = readFileSync(changedFile, "utf8")
+    .split("\n")
+    .map((line) => line.trim().replace(/^\.\//, ""))
+    .filter((line) => line !== "");
+
+  const full = labels.includes("ci:full");
+  const deferred = argv.includes("--deferred-stack");
+  const empty = changed.length === 0;
+  const broad = full || empty;
+  const docsOnly = !empty && changed.every(isDocs);
+  const mode = deferred ? "deferred-stack" : full || empty ? "full" : docsOnly ? "docs-only" : "pr";
+
+  let unitMatrix = [];
+  let wptDirs = [];
+  let wptMatrix = [];
+  let wptPages = 0;
+  let exampleMatrix = [];
+  let runExamples = false;
+  if (mode === "pr" || mode === "full") {
+    const tests = testsInTree();
+    const direct = changed
+      .filter((path) => path.startsWith("packages/cli/tests/") && path.endsWith(".ts"))
+      .map((path) => path.split("/").at(-1))
+      .filter((file) => !NOT_TESTS.has(file) && !OTHER_HOST.some((pattern) => pattern.test(file)))
+      .filter((file, at, all) => all.indexOf(file) === at)
+      .filter((file) => existsSync(join(TESTS, file)));
+    const matched = [];
+    for (const path of changed) {
+      if (!/^packages\/cli\/(runtime|shared|compiler)\//.test(path)) continue;
+      for (const test of subsystemTests(path, tests)) if (!matched.includes(test)) matched.push(test);
+    }
+    // Direct changes come first, so a new test is never dropped by the cap in favour of a
+    // subsystem match. At most twelve tests run in a shard, and at most two shards.
+    const selected = [...new Set([...direct, ...matched])].slice(0, 24).sort();
+    if (selected.length > 0) {
+      const count = Math.min(2, Math.max(1, Math.ceil(selected.length / 12)));
+      const shards = Array.from({ length: count }, () => []);
+      selected.forEach((test, at) => shards[at % count].push(test));
+      unitMatrix = shards.map((forShard, at) => ({ shard: at + 1, tests: forShard.join(" ") }));
+    }
+
+    wptDirs = broad ? [...new Set([...CORE_DIRS, ...selectWptDirs(changed)])].sort() : selectWptDirs(changed);
+    const counts = pagesByDir();
+    wptPages = wptDirs.reduce((sum, dir) => sum + (counts.get(dir) ?? 0), 0);
+    // A selected directory with no rows in the committed results (the accessibility suites are
+    // one) still needs a job: the shard count is a budget, not a reason to run nothing.
+    if (wptDirs.length > 0) {
+      const count = Math.min(4, Math.max(1, Math.ceil(Math.max(1, wptPages) / 300)));
+      wptMatrix = Array.from({ length: count }, (_, at) => ({ shard: at + 1 }));
+    }
+
+    runExamples = broad || changed.some((path) => EXAMPLES.some((pattern) => pattern.test(path)));
+    if (runExamples) {
+      exampleMatrix = exampleShards(changedFile, broad)
+        .map((examples, at) => ({ shard: at + 1, examples: examples.join(" ") }))
+        .filter((shard) => shard.examples !== "");
+    }
+  }
+
+  const result = {
+    mode,
+    run_docs_build: String(mode === "full" || changed.some(isDocs)),
+    unit_matrix: JSON.stringify(unitMatrix),
+    wpt_dirs: wptDirs.join(" "),
+    wpt_matrix: JSON.stringify(wptMatrix),
+    wpt_pages: String(wptPages),
+    // A pull request runs at most 1,200 pages. Above that, the deterministic sample keeps the
+    // selected directories under the cap; the workflow passes it as --smoke.
+    wpt_smoke: wptPages > 1200 ? Math.min(0.2, 1200 / wptPages).toFixed(3) : "",
+    wpt_full: String(broad),
+    run_examples: String(runExamples),
+    example_matrix: JSON.stringify(exampleMatrix),
+  };
+
+  const outputFile = value("--github-output");
+  if (argv.includes("--json")) console.log(JSON.stringify(result, null, 2));
+  if (outputFile !== undefined) {
+    const lines = [];
+    for (const [key, resultValue] of Object.entries(result)) append(lines, key, resultValue);
+    appendFileSync(outputFile, `${lines.join("\n")}\n`);
+  }
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) main();
