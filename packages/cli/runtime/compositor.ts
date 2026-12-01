@@ -181,6 +181,17 @@ export function scrollContentRecorded(el: Node): boolean {
 }
 
 /**
+ * Whether the current paint, full or damage-limited, has painted `el`'s content under a scroll
+ * transform. A positioned box painted outside that transform carries its wrapper in either list,
+ * so a damaged list draws (and snaps) the box as the full one does; only a full paint records the
+ * wrapper for the compositor's scroll edits.
+ */
+export function scrollContentPainted(el: Node): boolean {
+  const r = scrollRecords.get(el);
+  return r !== undefined && r.content >= 0;
+}
+
+/**
  * The paint pass is painting a positioned box from a context that is not inside `el`'s content
  * transform, so the box carries a transform of its own at `index`: identity where it was painted,
  * and moved by every scroll of `el`, which edits the command along with the content transform.
