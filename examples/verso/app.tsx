@@ -17,7 +17,7 @@ import { Switch, SwitchThumb } from "@ui-sdk/react/switch";
 import { Toggle, ToggleGroup } from "@ui-sdk/react/toggle";
 import { Toolbar, ToolbarButton, ToolbarSeparator } from "@ui-sdk/react/toolbar";
 import { Tree, TreeGroup, TreeItem, TreeItemLabel } from "@ui-sdk/react/tree";
-import { Stage } from "./stage.ts";
+import { Stage } from "./stage";
 
 function Icon(props: { size: number; children: ReactNode }) {
   return (
