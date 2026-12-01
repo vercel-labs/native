@@ -139,23 +139,23 @@ export interface Compound {
    * The namespace a namespaced type selector names: an element namespace URI, "" for none,
    * "*" for any, or undefined when the selector doesn't constrain it.
    */
-  tagNs?: string;
+  tagNs?: string | undefined;
   id: string | null;
   /** :root: the condition is that the element is the document's root element. */
   root: boolean;
   /** :dir(ltr|rtl): 1 for ltr, 2 for rtl, absent when the selector doesn't ask. */
-  dir?: number;
+  dir?: number | undefined;
   /**
    * :scope: the condition is that the element is the scope a DOM API call was made on. A style
    * sheet has no scope, so there :scope is the root element and is stored as `root` instead.
    */
-  scope?: boolean;
+  scope?: boolean | undefined;
   classes: string[];
   /**
    * Class-prefix selectors (".foo-*"): a class token that starts with the prefix, has at least
    * one character after it, and that character is not "-".
    */
-  classPrefixes?: string[];
+  classPrefixes?: string[] | undefined;
   states: number; // S_HOVER | S_ACTIVE | S_FOCUS | S_FOCUS_VISIBLE
   /**
    * Sibling-count conditions, as triplets [A, B, ofType] for :nth-child(An+B) (and the
@@ -170,29 +170,29 @@ export interface Compound {
    * triplets: a selector's text, or "" for a condition without one. Absent when no condition of
    * that direction has one.
    */
-  nthStartOf?: string[];
-  nthEndOf?: string[];
+  nthStartOf?: string[] | undefined;
+  nthEndOf?: string[] | undefined;
   /** :lang(): language ranges the element's language has to match (case-folded). */
-  lang?: string[];
+  lang?: string[] | undefined;
   /** Attribute conditions, encoded "name\u0002op\u0002value" (an empty op = present). */
   attrs: string[];
   /** :not() arguments, as compounds; the element must match none of them. */
   nots: Compound[];
   /** :not() arguments that are complex selectors, as text; the element must match none. */
-  notSels?: string[];
+  notSels?: string[] | undefined;
   /** :empty: the element has no child elements and no text. */
-  empty?: boolean;
+  empty?: boolean | undefined;
   /**
    * :host, on the subject compound of a shadow tree's sheet: the rule styles the tree's host, not
    * the elements inside it. `hostArg` is the compound :host(...) requires of the host.
    */
-  host?: boolean;
-  hostArg?: Compound;
+  host?: boolean | undefined;
+  hostArg?: Compound | undefined;
   /**
    * ::slotted(...): the subject compound is the pseudo-element's argument, and the rule styles a
    * node the tree's slot took (one whose assignedSlot sits in the sheet's tree).
    */
-  slotted?: boolean;
+  slotted?: boolean | undefined;
   /**
    * :has() arguments, each a relative selector: a combinator (`>`, `+`, `~`, or "" for a
    * descendant), a \u0003 separator, then the selector's text. The element must have a relative

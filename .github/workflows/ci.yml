@@ -204,6 +204,13 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Build and run every example
         run: pnpm turbo run test:examples --filter=@native-sdk/cli
+      # The examples gate checks that each app starts and reacts, not the pixels it draws. The
+      # canvas test reads them back from a headless snapshot, so it runs on this lane too: the
+      # snapshot rasterizes at 2x here as it does on a developer's Mac, and the samples it checks
+      # are the ones CoreGraphics draws.
+      - name: Check the canvas drawing pixels
+        working-directory: packages/cli
+        run: node tests/scratch.ts node tests/suite.ts canvas
 
   windows-examples:
     if: ${{ github.event_name != 'pull_request' }}

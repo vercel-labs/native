@@ -1034,6 +1034,7 @@ function shorthandIds(name: string): number[] | null {
   if (name === "margin") return [P.P_MARGIN_TOP, P.P_MARGIN_RIGHT, P.P_MARGIN_BOTTOM, P.P_MARGIN_LEFT];
   if (name === "padding") return [P.P_PADDING_TOP, P.P_PADDING_RIGHT, P.P_PADDING_BOTTOM, P.P_PADDING_LEFT];
   if (name === "inset") return [P.P_TOP, P.P_RIGHT, P.P_BOTTOM, P.P_LEFT];
+  if (name === "border-spacing") return [P.P_BORDER_SPACING_H, P.P_BORDER_SPACING_V];
   if (name === "animation") {
     return [P.P_ANIMATION_DURATION, P.P_ANIMATION_TIMING_FUNCTION, P.P_ANIMATION_DELAY,
       P.P_ANIMATION_ITERATION_COUNT, P.P_ANIMATION_DIRECTION, P.P_ANIMATION_FILL_MODE,
@@ -1219,6 +1220,29 @@ export class StyleDeclaration {
     this.setBlock(text);
   }
 
+  /**
+   * The priority a declaration of `name` carries: "important" or "". A shorthand's declaration
+   * answers for the longhands it covers, as it does for the values it sets.
+   */
+  getPropertyPriority(name: string): string {
+    if (this.computed) return "";
+    const written = name.trim();
+    const lower = written.toLowerCase();
+    const id = written.startsWith("--") ? -1 : P.propertyId(lower);
+    for (const d of this.decls) {
+      if (d.prop !== undefined) {
+        if (d.prop === written) return d.important ? "important" : "";
+        if (id >= 0) {
+          const ids = longhandIds(d.prop);
+          if (ids !== null && ids.indexOf(id) >= 0) return d.important ? "important" : "";
+        }
+        continue;
+      }
+      if (id >= 0 && d.p === id) return d.important ? "important" : "";
+    }
+    return "";
+  }
+
   getPropertyValue(name: string): string {
     // A computed style is a live view: a read settles the pending style work and brings the
     // transitions and animations to the current time, as a browser's read does.
@@ -1294,15 +1318,20 @@ export class StyleDeclaration {
 
   /** A custom property's value: computed, or as set inline. */
   private customValue(prop: string): string {
+    // An existing empty custom property serializes as one space, so a script can tell it from a
+    // property that isn't there at all (CSS Variables 1, serializing custom properties).
     if (this.computed) {
       const cprops = this.el.cprops;
       if (cprops === null) return "";
       const v = cprops.get(prop);
-      return v === undefined ? "" : v;
+      if (v === undefined) return "";
+      return v === "" ? " " : v;
     }
     for (let i = this.decls.length - 1; i >= 0; i--) {
       const d = this.decls[i];
-      if (d.prop === prop) return d.value === undefined ? "" : d.value;
+      if (d.prop !== prop) continue;
+      if (d.value === undefined || d.value === "") return " ";
+      return d.value;
     }
     return "";
   }
@@ -1320,8 +1349,11 @@ export class StyleDeclaration {
     let prop = written.startsWith("--") ? customPropertyName(written) ?? "" : written.toLowerCase();
     if (P.WEBKIT_FLEX_ALIASES.has(prop)) prop = prop.slice("-webkit-".length);
     if (prop === "") return;
-    const text = (value === null ? "" : String(value)).trim();
-    if (text === "") {
+    const raw = value === null ? "" : String(value);
+    const text = raw.trim();
+    // An empty string removes the property, but a whitespace-only value is a custom property's
+    // empty value and stays as a declaration, as it does in Chrome.
+    if (text === "" && (!prop.startsWith("--") || raw === "")) {
       this.removeProperty(prop);
       return;
     }
@@ -1382,7 +1414,7 @@ export class StyleDeclaration {
     this.present = true;
     for (const d of parseDeclarationBlock(text, fonts, undefined, getSheetContent())) {
       for (const c of d.decls) {
-        if (c.prop !== undefined) this.putText(c.prop, c.value === undefined ? "" : c.value, d.important);
+        if (c.prop !== undefined) this.putText(c.prop, c.value === undefined ? "" : c.value, d.important, true);
         else this.put(c.p, c.v, c.u, d.important);
       }
     }
@@ -1432,13 +1464,21 @@ export class StyleDeclaration {
     const err = compileValue(prop, value, out, fonts, undefined, getSheetContent());
     // An invalid value leaves the property as it was, as in a browser.
     if (err !== null) return;
+    // The value written may spell the declaration the object already holds another way — a
+    // settled `scale(1.0000)` against `scale(1)` — so the block the write leaves decides, in its
+    // order: it is applied, then compared with the block before it. A write that leaves the block
+    // as it was changed nothing; one that puts a declaration back after a later one (`all`, a
+    // shorthand) moved it in the cascade and invalidates.
+    const before = out.length > 0 ? this.declBlockText() : null;
     for (const d of out) {
       // A CSS-wide keyword compiles to a declaration kept as text, which the style pass resolves
       // against the parent and the initial value once it has the property's longhands in hand.
       if (d.prop !== undefined) this.putText(d.prop, d.value === undefined ? "" : d.value, important);
       else this.put(d.p, d.v, d.u, important);
     }
-    if (out.length > 0) invalidateStyleOf(this.el, true, this.compositesOnly(out));
+    if (out.length === 0) return;
+    if (before !== null && before === this.declBlockText()) return;
+    invalidateStyleOf(this.el, true, this.compositesOnly(out));
   }
 
   /**
@@ -1460,6 +1500,20 @@ export class StyleDeclaration {
     return true;
   }
 
+  /**
+   * The whole declaration block as text, in order: what a write that leaves it unchanged writes
+   * back is this same string, and any re-ordering, removal or new declaration makes it differ.
+   */
+  private declBlockText(): string {
+    let out = "";
+    for (const d of this.decls) {
+      if (d.prop !== undefined) out += d.prop + ":" + (d.value === undefined ? "" : d.value);
+      else out += "#" + d.p + "=" + d.v + "/" + d.u;
+      out += d.important === true ? "!" : ";";
+    }
+    return out;
+  }
+
   private put(p: number, v: number, u: number, important: boolean): void {
     this.present = true;
     // A declaration written for this property name replaces the text one left behind by a
@@ -1469,22 +1523,43 @@ export class StyleDeclaration {
       const d = this.decls[i];
       if (d.prop !== undefined && d.prop === name) this.decls.splice(i, 1);
     }
-    for (const d of this.decls) {
-      if (d.p === p) {
-        d.v = v;
-        d.u = u;
-        d.important = important;
-        return;
-      }
+    let at = -1;
+    for (let i = 0; i < this.decls.length; i++) {
+      if (this.decls[i].p === p) { at = i; break; }
+    }
+    // A write that lands before a shorthand covering it would be put back by the shorthand's
+    // expansion, so it is written after that shorthand instead: "margin: var(--m)" then
+    // "margin-top: 20px" keeps the 20px.
+    if (at >= 0 && this.textCoversAfter(p, at)) {
+      this.decls.splice(at, 1);
+      at = -1;
+    }
+    if (at >= 0) {
+      const d = this.decls[at];
+      d.v = v;
+      d.u = u;
+      d.important = important;
+      return;
     }
     this.decls.push({ p, v, u, important });
+  }
+
+  /** Whether a text shorthand after `at` covers the longhand `p`. */
+  private textCoversAfter(p: number, at: number): boolean {
+    for (let i = at + 1; i < this.decls.length; i++) {
+      const d = this.decls[i];
+      if (d.prop === undefined) continue;
+      const ids = longhandIds(d.prop);
+      if (ids !== null && ids.indexOf(p) >= 0) return true;
+    }
+    return false;
   }
 
   /**
    * Sets a declaration kept as text. It replaces a numeric declaration of the same property, and
    * a shorthand replaces every longhand it covers, as a shorthand declaration does.
    */
-  private putText(prop: string, value: string, important: boolean): void {
+  private putText(prop: string, value: string, important: boolean, parsed: boolean = false): void {
     this.present = true;
     const ids = longhandIds(prop);
     for (let i = this.decls.length - 1; i >= 0; i--) {
@@ -1495,7 +1570,11 @@ export class StyleDeclaration {
         if (d.prop === prop) this.decls.splice(i, 1);
         continue;
       }
-      if (ids !== null && ids.indexOf(d.p) >= 0) this.decls.splice(i, 1);
+      // A parsed block keeps an !important longhand that a later shorthand covers, and the
+      // cascade decides: "margin-top: 10px !important; margin: var(--m)" keeps 10px. A scripted
+      // write of the shorthand replaces the longhands it covers, priority included, as Chrome
+      // does: setting "margin" over an important "margin-top" leaves one normal shorthand.
+      if (ids !== null && ids.indexOf(d.p) >= 0 && !(parsed && d.important)) this.decls.splice(i, 1);
     }
     this.decls.push({ p: -1, v: 0, u: 0, important, prop, value });
   }
@@ -1636,6 +1715,8 @@ export class StyleDeclaration {
       if (texts[1] === "auto") return texts[0];
       return texts[0] === "nowrap" ? texts[0] + " " + texts[1] : texts[1];
     }
+    // border-spacing writes its vertical value only when it differs from the horizontal one.
+    if (name === "border-spacing") return texts[0] === texts[1] ? texts[0] : texts[0] + " " + texts[1];
     // Outlines serialize in CSS's order: color, style, width.
     if (name === "outline") return texts[2] + " " + texts[0] + " " + texts[1];
     // A decoration writes its line, then the thickness, style and colour that aren't initial, in
@@ -2933,7 +3014,7 @@ export function styleView(decl: StyleDeclaration): CSSStyleDeclaration {
       if (key === "getPropertyValue") return (name: string) => decl.getPropertyValue(name);
       if (key === "setProperty") return (name: string, value: any, priority?: any) => decl.setProperty(name, value, priority);
       if (key === "removeProperty") return (name: string) => decl.removeProperty(name);
-      if (key === "getPropertyPriority") return () => "";
+      if (key === "getPropertyPriority") return (name: string) => decl.getPropertyPriority(name);
       if (key === "toString") return () => decl.cssText;
       return undefined;
     },
