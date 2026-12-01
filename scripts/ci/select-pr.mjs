@@ -58,9 +58,9 @@ const CI_ONLY = [
   /^scripts\/ci\//,
   /^packages\/cli\/tests\/(ci-|suite\.ts$|flaky-quarantine\.json$)/,
 ];
-/** A four-core hosted runner completes about eight batches (80 pages) in the 30-minute WPT lane. */
+/** A four-core hosted runner completes about seven batches (70 pages) in the 30-minute WPT lane. */
 const PR_PAGE_CAP = 400;
-const PAGES_PER_SHARD = 80;
+const PAGES_PER_SHARD = 70;
 /**
  * The committed results count fewer pages than the pinned checkout runs: in run 46591762790 the
  * six core directories held 981 result rows but 1,484 runnable pages (371 per shard). Size the
@@ -203,9 +203,9 @@ function main() {
     // A CI-only change cannot reach a page's rendering, so the core set would spend the whole
     // budget compiling pages the change cannot affect. Run its deterministic 20% sample instead.
     if (ciOnly && wptDirs.length > 0) wptSmoke = "0.2";
-    // A four-core hosted runner completes about eight batches (80 pages) in the 30-minute WPT
+    // A four-core hosted runner completes about seven batches (70 pages) in the 30-minute WPT
     // lane, so a pull request runs at most 400 runnable pages, sampled at up to 20%, in up to
-    // four shards of about 80.
+    // four shards of about 70.
     const runnablePages = Math.ceil(wptPages * RESULTS_TO_RUNNABLE);
     if (wptDirs.length > 0 && runnablePages > PR_PAGE_CAP) {
       // Round the fraction down so the sampled pages stay under the cap; 0.2 is the most taken.
@@ -235,7 +235,7 @@ function main() {
     wpt_dirs: wptDirs.join(" "),
     wpt_matrix: JSON.stringify(wptMatrix),
     wpt_pages: String(wptPages),
-    // A pull request runs at most 400 runnable pages, about four shards of 100 on a four-core
+    // A pull request runs at most 400 runnable pages, about four shards of 70 on a four-core
     // runner. Above that the deterministic sample keeps it under the cap; the workflow passes
     // it as --smoke.
     wpt_smoke: wptSmoke,

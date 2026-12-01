@@ -66,7 +66,7 @@ check("the smoke sample is a fraction", Number(many.wpt_smoke) > 0 && Number(man
 // The committed results undercount the pages the checkout runs (~1.5x in run 46591762790), so
 // the cap is applied to the larger estimate.
 const manyPages = Math.ceil(Number(many.wpt_pages) * 1.5) * Number(many.wpt_smoke);
-check("the smoke sample fits four shards of a hundred pages", manyPages <= 402 && JSON.parse(many.wpt_matrix).length <= 4, `${many.wpt_pages} ${many.wpt_smoke} ${many.wpt_matrix}`);
+check("the smoke sample fits four shards", manyPages <= 402 && JSON.parse(many.wpt_matrix).length <= 4, `${many.wpt_pages} ${many.wpt_smoke} ${many.wpt_matrix}`);
 
 const empty = plan([]);
 check("an empty change fails closed as a full run", empty.mode === "full" && empty.wpt_dirs.split(" ").length === 6 && empty.run_examples === "true", JSON.stringify(empty));
