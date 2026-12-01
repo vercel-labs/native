@@ -283,7 +283,10 @@ jobs:
     needs: plan
     if: needs.plan.outputs.examples_any == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # The shard builds one example from cold. ui-dashboard's release build ran past the old
+    # fifteen-minute cap (counter, a lighter app, took about six and a half minutes), so thirty
+    # minutes mirrors the WPT lane.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
