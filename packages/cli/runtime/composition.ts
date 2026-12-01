@@ -17,7 +17,7 @@ import {
 import type { Element, Node } from "./dom.ts";
 import { hostCompositionRect } from "./host.ts";
 import { textAreaLineStarts } from "./paint.ts";
-import { textWidth } from "./layout.ts";
+import { textWidth, inputAlignShift } from "./layout.ts";
 import { lineHeightPx } from "./style.ts";
 import { dispatchWindow } from "./window.ts";
 
@@ -53,8 +53,8 @@ function reportInput(el: HTMLInputElement): void {
   const rect = el.getBoundingClientRect();
   const lh = lineHeightPx(el);
   const caret = el.caretEnd;
-  hostCompositionRect(rect.left + el.contentX + textWidth(el, el.value.slice(0, caret)) - el.scrollX,
-    rect.top + el.contentY, 1, lh);
+  hostCompositionRect(rect.left + el.contentX + inputAlignShift(el, el.value) +
+    textWidth(el, el.value.slice(0, caret)) - el.scrollX, rect.top + el.contentY, 1, lh);
 }
 
 function reportArea(el: HTMLTextAreaElement): void {

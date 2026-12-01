@@ -745,6 +745,20 @@ export function wordSpacingPx(el: Node): number {
 }
 
 /**
+ * How far an input's line sits from the start of its content box, as `text-align` asks: a centred
+ * line moves half the spare room and an end-aligned one all of it. A line wider than the box has
+ * no spare room and starts at the box's start edge, which is what browsers draw. `style` names the
+ * node whose font measures the text, which for a placeholder is its own pseudo-element.
+ */
+export function inputAlignShift(el: Node, text: string, style: Node = el): number {
+  const align = lineAlign(el);
+  if (align !== P.T_CENTER && align !== P.T_RIGHT) return 0;
+  const spare = el.contentW - textWidth(style, text);
+  if (!(spare > 0)) return 0;
+  return align === P.T_CENTER ? spare / 2 : spare;
+}
+
+/**
  * The width of a run of text in an element's font, with its letter and word spacing. Browsers add
  * the letter spacing after every character, the last one included, so the run's width has one
  * more spacing than the gaps between its glyphs.
