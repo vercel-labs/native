@@ -73,20 +73,33 @@ export function readPng(file: string): Raster | null {
     }
     at += 12 + len;
   }
-  if (width === 0 || height === 0 || interlace !== 0 || (depth !== 8 && depth !== 16)) return null;
-  const bytes = depth === 16 ? 2 : 1;
+  if (width === 0 || height === 0 || interlace !== 0) return null;
   const channels = color === 0 ? 1 : color === 2 ? 3 : color === 3 ? 1 : color === 4 ? 2 : color === 6 ? 4 : 0;
-  if (channels === 0 || (color === 3 && palette === null)) return null;
+  // PNG lets grey and palette pictures pack 1, 2 or 4 bits into a byte; RGB, grey+alpha and RGBA
+  // are 8 or 16. A palette also has to fit its indices into the bit depth it names.
+  const depths = color === 0 ? [1, 2, 4, 8, 16] : color === 3 ? [1, 2, 4, 8] : [8, 16];
+  if (channels === 0 || !depths.includes(depth)) return null;
+  if (color === 3 && (palette === null || palette.length < 3 || palette.length % 3 !== 0 ||
+    palette.length / 3 > 1 << depth)) return null;
+  const bitsPerPixel = channels * depth;
+  const stride = Math.ceil(width * bitsPerPixel / 8);
+  // The header promises exactly one filter byte plus a stride per row, so that is the most a valid
+  // stream can hold: anything longer is a bad file, refused before it is inflated rather than
+  // trimmed, and the picture itself is capped so a crafted header cannot ask for more pixels than
+  // an icon could ever have.
+  const MAX_PIXELS = 1 << 24;
+  if (width * height > MAX_PIXELS) return null;
+  const expected = height * (stride + 1);
+  if (!Number.isFinite(expected) || expected <= 0 || expected > MAX_PIXELS * 8 + height) return null;
   let raw: Buffer;
   try {
-    raw = inflateSync(Buffer.concat(idat));
+    raw = inflateSync(Buffer.concat(idat), { maxOutputLength: expected });
   } catch {
     return null;
   }
-  const stride = width * channels * bytes;
-  if (raw.length < height * (stride + 1)) return null;
+  if (raw.length < expected) return null;
   const pixels = new Uint8Array(stride * height);
-  const bpp = channels * bytes;
+  const bpp = Math.max(1, Math.ceil(bitsPerPixel / 8));
   for (let y = 0; y < height; y++) {
     const filter = raw[y * (stride + 1)];
     const line = raw.subarray(y * (stride + 1) + 1, y * (stride + 1) + 1 + stride);
@@ -119,64 +132,66 @@ export function readPng(file: string): Raster | null {
       : [alpha[1], alpha[3], alpha[5]]
     : null;
   const out = new Uint8Array(width * height * 4);
-  const pixelBytes = channels * bytes;
+  const maxSample = (1 << depth) - 1;
+  // The sample at channel `i` of a row. A sub-byte sample is packed most-significant bit first;
+  // grey and palette pictures are the only types that use one, so they have a single channel.
+  const sampleAt = (row: number, i: number): number => {
+    if (depth === 16) return (pixels[row + i * 2] << 8) | pixels[row + i * 2 + 1];
+    if (depth === 8) return pixels[row + i];
+    const bit = i * depth;
+    return (pixels[row + (bit >> 3)] >> (8 - depth - (bit & 7))) & maxSample;
+  };
   for (let y = 0; y < height; y++) {
     const row = y * stride;
     for (let x = 0; x < width; x++) {
       const o = (y * width + x) * 4;
-      const p = row + x * pixelBytes;
       if (color === 3) {
-        const index = pixels[p];
+        const index = sampleAt(row, x);
         out[o] = palette![index * 3];
         out[o + 1] = palette![index * 3 + 1];
         out[o + 2] = palette![index * 3 + 2];
         out[o + 3] = alpha !== null && index < alpha.length ? alpha[index] : 255;
       } else if (color === 0) {
-        const g = pixels[p];
+        const sample = sampleAt(row, x);
+        // A grey sample below eight bits is scaled to the full range, as a display reads it.
+        const g = depth === 16 ? sample >>> 8 : depth === 8 ? sample : Math.round(sample * 255 / maxSample);
         out[o] = out[o + 1] = out[o + 2] = g;
-        const sample = depth === 16 ? (pixels[p] << 8) | pixels[p + 1] : g;
         out[o + 3] = sample === transparentGray ? 0 : 255;
       } else if (color === 4) {
-        const g = pixels[p];
+        const sample = sampleAt(row, x * 2), a = sampleAt(row, x * 2 + 1);
+        const g = depth === 16 ? sample >>> 8 : sample;
         out[o] = out[o + 1] = out[o + 2] = g;
-        out[o + 3] = pixels[p + bytes];
+        out[o + 3] = depth === 16 ? a >>> 8 : a;
       } else if (color === 2) {
-        out[o] = pixels[p];
-        out[o + 1] = pixels[p + bytes];
-        out[o + 2] = pixels[p + 2 * bytes];
-        if (transparentRgb === null) {
-          out[o + 3] = 255;
-        } else if (depth === 16) {
-          const r = (pixels[p] << 8) | pixels[p + 1];
-          const g = (pixels[p + bytes] << 8) | pixels[p + bytes + 1];
-          const b = (pixels[p + 2 * bytes] << 8) | pixels[p + 2 * bytes + 1];
-          out[o + 3] = r === transparentRgb[0] && g === transparentRgb[1] &&
-            b === transparentRgb[2] ? 0 : 255;
-        } else {
-          out[o + 3] = out[o] === transparentRgb[0] && out[o + 1] === transparentRgb[1] &&
-            out[o + 2] === transparentRgb[2] ? 0 : 255;
-        }
+        const r = sampleAt(row, x * 3), g = sampleAt(row, x * 3 + 1), b = sampleAt(row, x * 3 + 2);
+        out[o] = depth === 16 ? r >>> 8 : r;
+        out[o + 1] = depth === 16 ? g >>> 8 : g;
+        out[o + 2] = depth === 16 ? b >>> 8 : b;
+        out[o + 3] = transparentRgb !== null && r === transparentRgb[0] &&
+          g === transparentRgb[1] && b === transparentRgb[2] ? 0 : 255;
       } else {
-        out[o] = pixels[p];
-        out[o + 1] = pixels[p + bytes];
-        out[o + 2] = pixels[p + 2 * bytes];
-        out[o + 3] = pixels[p + 3 * bytes];
+        const r = sampleAt(row, x * 4), g = sampleAt(row, x * 4 + 1);
+        const b = sampleAt(row, x * 4 + 2), a = sampleAt(row, x * 4 + 3);
+        out[o] = depth === 16 ? r >>> 8 : r;
+        out[o + 1] = depth === 16 ? g >>> 8 : g;
+        out[o + 2] = depth === 16 ? b >>> 8 : b;
+        out[o + 3] = depth === 16 ? a >>> 8 : a;
       }
     }
   }
   return { width, height, rgba: out };
 }
 
-/** The picture at another size, sampled bilinearly. */
-export function resizePng(src: Raster, size: number): Raster {
-  const out = new Uint8Array(size * size * 4);
-  for (let y = 0; y < size; y++) {
-    const sy = Math.min(src.height - 1, Math.max(0, ((y + 0.5) * src.height) / size - 0.5));
+/** The picture scaled to exactly this size, sampling bilinearly. */
+export function resizeTo(src: Raster, width: number, height: number): Raster {
+  const out = new Uint8Array(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    const sy = Math.min(src.height - 1, Math.max(0, ((y + 0.5) * src.height) / height - 0.5));
     const y0 = Math.floor(sy), y1 = Math.min(src.height - 1, y0 + 1), fy = sy - y0;
-    for (let x = 0; x < size; x++) {
-      const sx = Math.min(src.width - 1, Math.max(0, ((x + 0.5) * src.width) / size - 0.5));
+    for (let x = 0; x < width; x++) {
+      const sx = Math.min(src.width - 1, Math.max(0, ((x + 0.5) * src.width) / width - 0.5));
       const x0 = Math.floor(sx), x1 = Math.min(src.width - 1, x0 + 1), fx = sx - x0;
-      const o = (y * size + x) * 4;
+      const o = (y * width + x) * 4;
       for (let k = 0; k < 4; k++) {
         const p00 = src.rgba[(y0 * src.width + x0) * 4 + k];
         const p10 = src.rgba[(y0 * src.width + x1) * 4 + k];
@@ -187,7 +202,68 @@ export function resizePng(src: Raster, size: number): Raster {
       }
     }
   }
+  return { width, height, rgba: out };
+}
+
+/** The picture at another size, sampled bilinearly. */
+export function resizePng(src: Raster, size: number): Raster {
+  return resizeTo(src, size, size);
+}
+
+/** A box of the picture, as a picture of its own. */
+export function cropPng(src: Raster, x: number, y: number, width: number, height: number): Raster {
+  const out = new Uint8Array(width * height * 4);
+  for (let row = 0; row < height; row++) {
+    const from = ((y + row) * src.width + x) * 4;
+    out.set(src.rgba.subarray(from, from + width * 4), row * width * 4);
+  }
+  return { width, height, rgba: out };
+}
+
+/** The picture scaled to fit a square canvas, centred, with its aspect ratio kept. */
+export function containPng(src: Raster, size: number): Raster {
+  const scale = Math.min(size / src.width, size / src.height);
+  const width = Math.max(1, Math.round(src.width * scale));
+  const height = Math.max(1, Math.round(src.height * scale));
+  const scaled = resizeTo(src, width, height);
+  const out = new Uint8Array(size * size * 4);
+  const left = Math.floor((size - width) / 2), top = Math.floor((size - height) / 2);
+  for (let row = 0; row < height; row++) {
+    out.set(scaled.rgba.subarray(row * width * 4, (row + 1) * width * 4), ((top + row) * size + left) * 4);
+  }
   return { width: size, height: size, rgba: out };
+}
+
+/** The picture scaled to cover a square box, centred, and cropped to it. */
+export function coverPng(src: Raster, size: number): Raster {
+  const scale = Math.max(size / src.width, size / src.height);
+  if (!(scale > 0) || !Number.isFinite(scale)) return resizeTo(src, size, size);
+  // Only the part of the source that lands inside the square is scaled: cropping it first keeps
+  // the intermediate no bigger than the output, so a very thin picture (a wide banner, a hairline)
+  // cannot turn its long side into a huge one on the way in.
+  const width = Math.min(src.width, Math.max(1, Math.round(size / scale)));
+  const height = Math.min(src.height, Math.max(1, Math.round(size / scale)));
+  const part = cropPng(src, Math.floor((src.width - width) / 2), Math.floor((src.height - height) / 2), width, height);
+  return resizeTo(part, size, size);
+}
+
+/**
+ * The box the picture's visible pixels occupy: left and top inclusive, right and bottom exclusive.
+ * A pixel counts when its alpha is more than a faint edge (8 of 255), so a one-pixel anti-aliased
+ * border around an otherwise full-bleed picture doesn't read as padding.
+ */
+export function alphaBounds(img: Raster): { left: number; top: number; right: number; bottom: number } {
+  let left = img.width, top = img.height, right = 0, bottom = 0;
+  for (let y = 0; y < img.height; y++) {
+    for (let x = 0; x < img.width; x++) {
+      if (img.rgba[(y * img.width + x) * 4 + 3] <= 8) continue;
+      if (x < left) left = x;
+      if (x >= right) right = x + 1;
+      if (y < top) top = y;
+      if (y >= bottom) bottom = y + 1;
+    }
+  }
+  return right > left && bottom > top ? { left, top, right, bottom } : { left: 0, top: 0, right: img.width, bottom: img.height };
 }
 
 /** A PNG holding the picture, 8-bit RGBA with no row filters. */
