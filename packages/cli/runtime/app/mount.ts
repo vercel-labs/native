@@ -1,5 +1,6 @@
 // Compiled app tables, mounting them as a DOM, and the style/layout/paint frame pipeline.
 
+import { beginScrollbarFrame } from "./scrollbar.ts";
 import { DocumentType, HTMLElement, adoptImageSource, adoptMediaSource, HTMLInputElement, HTMLCanvasElement, HTMLTemplateElement, Node, ProcessingInstruction, Text, adoptDeclarativeIn, document, dirty, elementNamespace, invalidateStyle, newElementFor, setElementNamespace, setFocus, resetInput, dropFocusIfUnrendered, pendingScrollIntoView, deliverResizeObservers, resetSelection, clearTopLayer, flushAutofocus, queueInitialAutofocus, type Listener, type Event } from "../dom.ts";
 import { setDocumentMode } from "../quirk.ts";
 import { setPageCharset } from "../dom.ts";
@@ -817,6 +818,8 @@ export function resetPage(): void {
 
 export function frame(): void {
   const started = frameClock();
+  // One wall-clock reading decides every scrollbar this frame draws (scrollbar.ts).
+  beginScrollbarFrame();
   // A layout that moves boxes moves the accessibility tree with them.
   const moves = dirty.layout || dirty.style;
   flushStyleAndLayout();

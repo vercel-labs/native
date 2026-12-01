@@ -8,7 +8,7 @@ import { hitTest } from "../paint.ts";
 import { SCROLLBAR_VISIBLE_MS } from "../../shared/props.ts";
 import { dispatchWindow } from "../window.ts";
 import { pointer, updateHover } from "./pointer.ts";
-import { noteScroll, scrolling } from "./scrollbar.ts";
+import { noteScroll, readScrollbarClock, scrollbarClock, scrolling } from "./scrollbar.ts";
 import { cancelSmoothScroll } from "./smooth.ts";
 import { selectPopupWheel } from "../select-popup.ts";
 
@@ -109,7 +109,9 @@ export function wheel(x: number, y: number, dy: number, dx: number = 0, phase: n
 
 /** Repaints once more when an overlay scrollbar should fade out. */
 export function fadeScrollbars(): void {
-  const now = Date.now();
+  // The frame after this check paints its bars at the same instant (scrollbar.ts).
+  readScrollbarClock();
+  const now = scrollbarClock.now;
   const root = document.documentElement;
   // The viewport's scrollbar is not an element's, but it fades on the same clock.
   const active = scrolling.active.indexOf(root) < 0 ? [root, ...scrolling.active] : scrolling.active;

@@ -40,6 +40,7 @@ import { elementFilter, elementBackdropFilter } from "./filters.ts";
 import type { FilterOp } from "./filters.ts";
 import { paintSelectPopup } from "./select-popup.ts";
 import { willChangeRows } from "../shared/css/willchange.ts";
+import { scrollbarNow } from "./app/scrollbar.ts";
 import { BAR_DRAWN, BAR_FADED, BAR_NONE, clearPending, clearRecorded, noteOpacity, noteOutsideScrollTransform, noteScroll, noteScrollBar, noteScrollBarState, noteTransform, scrollContentPainted, scrollContentRecorded } from "./compositor.ts";
 import { frameTimes } from "./frame-times.ts";
 
@@ -3447,7 +3448,7 @@ function paintScrollbar(el: Element, x: number, y: number, opacity: number): voi
   }
   const alwaysX = el.sv[P.P_OVERFLOW_X] === P.OV_SCROLL;
   const alwaysY = el.sv[P.P_OVERFLOW_Y] === P.OV_SCROLL;
-  if (!alwaysX && !alwaysY && Date.now() - el.lastScroll > P.SCROLLBAR_VISIBLE_MS) {
+  if (!alwaysX && !alwaysY && scrollbarNow() - el.lastScroll > P.SCROLLBAR_VISIBLE_MS) {
     // A faded bar comes back with the next scroll, which only a paint can draw.
     noteScrollBarState(el, BAR_FADED);
     return;
@@ -3486,7 +3487,7 @@ function paintViewportScrollbar(root: Element): void {
     return;
   }
   const always = viewportOverflowX() === P.OV_SCROLL || viewportOverflowY() === P.OV_SCROLL;
-  if (!always && Date.now() - root.lastScroll > P.SCROLLBAR_VISIBLE_MS) {
+  if (!always && scrollbarNow() - root.lastScroll > P.SCROLLBAR_VISIBLE_MS) {
     noteScrollBarState(root, BAR_FADED);
     return;
   }
