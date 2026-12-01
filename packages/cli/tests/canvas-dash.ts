@@ -1,7 +1,8 @@
 // Canvas 2D line dash: the state (setLineDash, getLineDash, lineDashOffset, validation, save and
 // restore) and the painted strokes, read back from the bitmap and checked in the page's snapshot
 // at 2x. The rows are Chrome 158's for the same page: two 1 px dashed lines with a 3-on, 3-off
-// pattern, the second shifted by 3 px.
+// pattern, the second shifted by 3 px, then the same pattern on a 4 px pen and an odd pattern with
+// a phase on a 3 px pen.
 //   npm test
 
 import { spawnSync } from "node:child_process";
@@ -12,11 +13,11 @@ import { decodePng } from "./png.ts";
 import type { Image } from "./png.ts";
 
 const PAGE = `<!doctype html>
-<html><head><meta name="native-window" content="width=200, height=60"><style>
+<html><head><meta name="native-window" content="width=200, height=100"><style>
 body { margin: 0; background: #ffffff; }
 canvas { position: absolute; left: 0; top: 0; }
 </style></head><body>
-<canvas id="c" width="200" height="60"></canvas>
+<canvas id="c" width="200" height="100"></canvas>
 <script src="app.ts"></script>
 </body></html>`;
 
@@ -106,6 +107,30 @@ console.log("solid " + (dark(10, 50) && dark(15, 50) && dark(25, 50)));
 // A butt cap ends at x = 23, so the last whole pixel the line covers is 22.
 const rowZero = dark(10, 10) && dark(15, 10) && dark(22, 10);
 console.log("row zero " + rowZero + " [" + at(10, 10) + " " + at(22, 10) + " " + at(10, 11) + " " + at(10, 9) + "]");
+
+// A dash is a length in canvas px whatever the pen's width: the 3-on, 3-off pattern keeps its
+// runs on a 4 px line, as it does on the 1 px one above.
+ctx.setLineDash([3, 3]);
+ctx.lineDashOffset = 0;
+ctx.lineWidth = 4;
+ctx.beginPath();
+ctx.moveTo(10, 60.5);
+ctx.lineTo(30, 60.5);
+ctx.stroke();
+console.log("row wide " + (dark(10, 60) && dark(11, 60) && dark(12, 60) &&
+  clear(13, 60) && clear(14, 60) && clear(15, 60) && dark(16, 60) && dark(17, 60) && dark(18, 60)));
+// An odd pattern repeats; with a 3 px pen and the phase 1 px in, the runs are 2 on, 1 off, 2 on,
+// 3 off, 1 on, 2 off, ... from x 10.
+ctx.setLineDash([3, 1, 2]);
+ctx.lineDashOffset = 1;
+ctx.lineWidth = 3;
+ctx.beginPath();
+ctx.moveTo(10, 80.5);
+ctx.lineTo(40, 80.5);
+ctx.stroke();
+console.log("row odd " + (dark(10, 80) && dark(11, 80) && clear(12, 80) &&
+  dark(13, 80) && dark(14, 80) && clear(15, 80) && clear(16, 80) && clear(17, 80) &&
+  dark(18, 80) && clear(19, 80) && clear(20, 80)));
 `;
 
 const EXPECTED = [
@@ -122,6 +147,8 @@ const EXPECTED = [
   "row offset true",
   "solid true",
   "row zero true [20,20,20,255 20,20,20,255 0,0,0,0 0,0,0,0]",
+  "row wide true",
+  "row odd true",
 ];
 
 const dir = mkdtempSync(join(tmpdir(), "native-canvas-dash-"));

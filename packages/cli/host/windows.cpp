@@ -7560,7 +7560,30 @@ static ID2D1StrokeStyle *canvas_stroke_style(Canvas *c) {
                          : c->join == 2 ? D2D1_LINE_JOIN_BEVEL
                                         : D2D1_LINE_JOIN_MITER;
   D2D1_DASH_STYLE dash = c->dash_count > 0 ? D2D1_DASH_STYLE_CUSTOM : D2D1_DASH_STYLE_SOLID;
-  D2D1_STROKE_STYLE_PROPERTIES props = D2D1::StrokeStyleProperties(cap, cap, cap, join, 10.0f, dash, 0.0f);
+  // Direct2D states a custom dash's lengths and its offset as multiples of the stroke width, while
+  // canvas states both in CSS px: divide them by the pen's width so a dash keeps its length at any
+  // `lineWidth`. The phase folds into one period, and a negative offset lands where the positive
+  // one a period further on does, which is where canvas's own phase would put it.
+  double width = c->line_width > 0 ? c->line_width : 1.0;
+  FLOAT dashes[CANVAS_MAX_DASH];
+  FLOAT dash_offset = 0.0f;
+  if (c->dash_count > 0) {
+    double period = 0;
+    for (int i = 0; i < c->dash_count; i++) {
+      dashes[i] = (FLOAT)(c->dashes[i] / width);
+      period += c->dashes[i];
+    }
+    double off = c->dash_offset;
+    if (period > 0) {
+      off = fmod(off, period);
+      if (off < 0) off += period;
+    }
+    dash_offset = (FLOAT)(off / width);
+  } else {
+    dashes[0] = 0;
+  }
+  D2D1_STROKE_STYLE_PROPERTIES props =
+    D2D1::StrokeStyleProperties(cap, cap, cap, join, 10.0f, dash, dash_offset);
   // An undashed pen is one of nine, made once each: it belongs to the factory, not a context.
   static ID2D1StrokeStyle *plain[3][3];
   if (c->dash_count == 0 && c->cap >= 0 && c->cap < 3 && c->join >= 0 && c->join < 3) {
@@ -7570,7 +7593,7 @@ static ID2D1StrokeStyle *canvas_stroke_style(Canvas *c) {
     return *kept;
   }
   ID2D1StrokeStyle *style = NULL;
-  g_d2d_factory->CreateStrokeStyle(props, c->dash_count > 0 ? c->dashes : NULL, (UINT32)c->dash_count, &style);
+  g_d2d_factory->CreateStrokeStyle(props, c->dash_count > 0 ? dashes : NULL, (UINT32)c->dash_count, &style);
   return style;
 }
 
