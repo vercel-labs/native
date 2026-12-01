@@ -306,6 +306,14 @@ const EXAMPLES: { [name: string]: Example } = {
     steps: "frame 0 | frame 16 | click #save | frame 16 | print #saved | click #tab-appearance | frame 16 | print #text-size | click #tab-advanced | frame 16 | click #reset-open | frame 100 | print #reset-dialog | click #reset-confirm | frame 100 | print #saved",
     want: ["Saved just now", "16", "Restore every default?This puts the profile, appearance, notifications and privacy settings back to their defaults. Forwarding addresses are cleared too.CancelRestore defaults", "Defaults restored"],
   },
+  rollout: {
+    open: "frame 0 | frame 16",
+    // No server runs in the gate: the source cannot connect, says it is reconnecting and retries,
+    // and no line ever arrives, so the picture is the same as the first frame's.
+    steps: "frame 0 | frame 16 | wait 800 | frame 16 | print #status | print #lines | print #progress",
+    want: ["Reconnecting…", "0 lines", "0 / 4 steps"],
+    changes: false,
+  },
   editor: {
     open: "frame 0 | frame 16",
     // The sample draft's counts, then the link dialog: a URL with nothing selected says what it
