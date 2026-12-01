@@ -206,6 +206,15 @@ try {
   ok("the patched compiler misses the entry the old one stored", cache!.lookupFast(patched) === null);
   ok("the compiler that stored the entry still finds it", cache!.lookupFast(compilerAKey)?.key === storedKey);
 
+  // A different binary at the same path, with the same dist and its size and mtime kept, is still
+  // a different compiler.
+  const exeFile = join(compilerA, "bin", "scriptc.exe");
+  const exeStat = statSync(exeFile);
+  writeFileSync(exeFile, "#!/bin/sh\nexit 1\n");
+  utimesSync(exeFile, exeStat.atime, exeStat.mtime);
+  forgetCacheIdentities();
+  ok("a binary swapped in place with the same dist changes the key", fastKey(options) !== patched);
+
   process.env["SCRIPTC_RUNTIME_PACK"] = join(packs, "b");
   forgetCacheIdentities();
   ok("a different runtime pack changes the key", fastKey(options) !== patched);
@@ -257,6 +266,38 @@ try {
   utimesSync(entryFile, entryStat.atime, entryStat.mtime);
   forgetCacheIdentities();
   ok("an entry patched in place behind a wrapper compiler changes the key", fastKey(options) !== wrapped);
+
+  // A compiler whose executable is itself a symlink: the manifest and the pack sit beside the
+  // real file, so they are found (and hashed) only when the executable is resolved first.
+  const realCompiler = join(work, "sym-exe", "real");
+  mkdirSync(join(realCompiler, "bin"), { recursive: true });
+  mkdirSync(join(realCompiler, "dist"), { recursive: true });
+  mkdirSync(join(realCompiler, "pack"), { recursive: true });
+  writeFileSync(join(realCompiler, "bin", "compiler.bin"), "#!/bin/sh\nexit 0\n");
+  writeFileSync(join(realCompiler, "dist", "frontend.js"), "sym one\n");
+  writeFileSync(join(realCompiler, "pack", "runtime-pack.json"), '{"runtime_abi":54,"units":"sym"}');
+  writeFileSync(join(realCompiler, "bin", "scriptc.exe.json"),
+    JSON.stringify({ tsc_ts: "../dist/frontend.js", runtime_pack: "../pack" }));
+  const linkDir = join(work, "sym-exe", "bin");
+  mkdirSync(linkDir, { recursive: true });
+  const linkExe = join(linkDir, "scriptc.exe");
+  symlinkSync(join(realCompiler, "bin", "compiler.bin"), linkExe);
+  process.env["NATIVE_SCRIPTC"] = linkExe;
+  delete process.env["SCRIPTC_RUNTIME_PACK"];
+  forgetCacheIdentities();
+  const viaLink = fastKey(options);
+  const symPack = join(realCompiler, "pack", "runtime-pack.json");
+  const symPackStat = statSync(symPack);
+  writeFileSync(symPack, '{"runtime_abi":54,"units":"SYM"}');
+  utimesSync(symPack, symPackStat.atime, symPackStat.mtime);
+  forgetCacheIdentities();
+  ok("a compiler reached through a symlinked executable finds its manifest and pack", fastKey(options) !== viaLink);
+  const symDist = join(realCompiler, "dist", "frontend.js");
+  const symDistStat = statSync(symDist);
+  writeFileSync(symDist, "sym two\n");
+  utimesSync(symDist, symDistStat.atime, symDistStat.mtime);
+  forgetCacheIdentities();
+  ok("its dist entries are hashed through the link too", fastKey(options) !== viaLink);
 } finally {
   if (savedCompiler === undefined) delete process.env["NATIVE_SCRIPTC"];
   else process.env["NATIVE_SCRIPTC"] = savedCompiler;

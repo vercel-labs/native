@@ -277,22 +277,46 @@ const runtimePackIdentities = new Map<string, string>();
  *  its manifest names in its dist, content-hashed. A compiler swapped at the same path — agents
  *  patch a dist file in place and can keep its mtime — is a different compiler, and the cache
  *  must not answer with the executable that compiler produced. */
+/** The executable file itself: its path, size and mtime, and — for a file small enough to read
+ *  without slowing a build — its content, so a binary replaced in place with the same size and
+ *  mtime still changes the identity. The released compiler is a ~100 MB binary: its size and
+ *  mtime name it without reading it. */
+const SMALL_EXECUTABLE_BYTES = 8 * 1024 * 1024;
+
+function executableIdentity(path: string): string {
+  try {
+    const st = statSync(path);
+    const identity = `${path}:${st.size}:${Math.floor(st.mtimeMs)}`;
+    return st.size <= SMALL_EXECUTABLE_BYTES ? `${identity}:${hashFile(path)}` : identity;
+  } catch {
+    return `${path}:missing`;
+  }
+}
+
+/** Where the compiler really is: a project's compiler is often a symlink (pnpm's bin link, a
+ *  packaged install's swap), and the manifest and the entries it names sit beside the real file,
+ *  so the file is resolved before its directory is taken. */
+function realExecutablePath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
+
 function compilerIdentity(): string {
   const path = findScriptc();
   const remembered = compilerIdentities.get(path);
   if (remembered !== undefined) return remembered;
-  let identity: string;
-  try {
-    const st = statSync(path);
-    identity = `${path}:${st.size}:${Math.floor(st.mtimeMs)}`;
-  } catch {
-    identity = `${path}:missing`;
-  }
+  // The executable's own identity is kept even when a manifest is found: a binary swapped in
+  // place while its dist stays the same is still a different compiler.
+  const executable = executableIdentity(path);
+  let identity = executable;
   try {
     // The manifest's entries are relative to where the compiler really lives: pnpm links
     // node_modules/scriptc to the store, and the entries' ../../../../ paths only resolve from
     // the real directory, not from the path a project sees.
-    const manifestDir = realpathSync(dirname(path));
+    const manifestDir = dirname(realExecutablePath(path));
     const manifestPath = join(manifestDir, "scriptc.exe.json");
     const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
     const parts: [string, string][] = [["manifest", hashFile(manifestPath)]];
@@ -308,7 +332,7 @@ function compilerIdentity(): string {
         // A manifest entry this install does not carry.
       }
     }
-    identity = `${path}:${digestOf(parts)}`;
+    identity = `${executable}:${digestOf(parts)}`;
   } catch {
     // A compiler without a manifest is usually a wrapper around a checkout's own entry (a canary
     // build, a compiler built from source): its text names the JavaScript to run, and that
@@ -335,12 +359,7 @@ function scriptWrapperIdentity(path: string): string | null {
   if (named === null) return `${path}:${hashFile(path)}`;
   try {
     // A linked wrapper names its entry beside its real location, not the link's.
-    let base = dirname(path);
-    try {
-      base = realpathSync(base);
-    } catch {
-      // The path itself is the best name it has.
-    }
+    const base = dirname(realExecutablePath(path));
     const entry = resolve(base, named[1]!);
     const dist = statSync(entry).isFile() ? dirname(entry) : entry;
     return `${path}:${hashFile(path)}:${hashDirectory(dist, new Set(["node_modules"]))}`;
@@ -358,8 +377,8 @@ function runtimePackIdentity(): string {
   let dir: string | null = named !== undefined && named !== "" ? named : null;
   if (dir === null) {
     try {
-      // As above: the manifest and its entries live beside the compiler's real path.
-      const manifestDir = realpathSync(dirname(executable));
+      // As above: the manifest and its entries live beside the compiler's real file.
+      const manifestDir = dirname(realExecutablePath(executable));
       const manifestPath = join(manifestDir, "scriptc.exe.json");
       const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
         runtime_pack?: unknown;
