@@ -250,11 +250,13 @@ export function layoutBox(el: Node, cbW: number, cbH: number, fixedW: number, fi
     const before = inFlow ? flow.ctx.boxes.length : 0;
     const mgP = inFlow ? flow.mgP : 0;
     const mgN = inFlow ? flow.mgN : 0;
-    if (before === 0 && reuseLayout(el, cbW, cbH, fixedW, fixedH, shrink, autoHeight, inFlow, mgP, mgN)) return;
+    const trimStart = inFlow ? flow.trimStart : false;
+    const trimEnd = inFlow ? flow.trimEnd : false;
+    if (before === 0 && reuseLayout(el, cbW, cbH, fixedW, fixedH, shrink, autoHeight, inFlow, trimStart, trimEnd, mgP, mgN)) return;
     keepOlderLayout(el);
     layoutBoxFull(el, cbW, cbH, fixedW, fixedH, shrink, autoHeight, flow);
     const floatFree = before === 0 && (!inFlow || flow.ctx.boxes.length === 0);
-    recordLayout(el, cbW, cbH, fixedW, fixedH, shrink, autoHeight, inFlow, mgP, mgN, floatFree);
+    recordLayout(el, cbW, cbH, fixedW, fixedH, shrink, autoHeight, inFlow, trimStart, trimEnd, mgP, mgN, floatFree);
     return;
   }
   layoutBoxFull(el, cbW, cbH, fixedW, fixedH, shrink, autoHeight, flow);
@@ -989,10 +991,12 @@ let laidOutViewH = -1;
 
 /** How incremental.ts lays a box out again with the arguments one of its layouts kept. */
 function relayout(el: Node, cbW: number, cbH: number, fixedW: number, fixedH: number, shrink: boolean,
-  autoHeight: boolean | undefined, inFlow: boolean, mgP: number, mgN: number): void {
+  autoHeight: boolean | undefined, inFlow: boolean, trimStart: boolean, trimEnd: boolean,
+  mgP: number, mgN: number): void {
   // A layout made in its parent's float context had no floats there, so a context of its own
   // with the same collapsed margin above it stands in for that one.
-  layoutBox(el, cbW, cbH, fixedW, fixedH, shrink, autoHeight, inFlow ? new Flow(new FloatCtx(), 0, 0, mgP, mgN) : undefined);
+  layoutBox(el, cbW, cbH, fixedW, fixedH, shrink, autoHeight,
+    inFlow ? new Flow(new FloatCtx(), 0, 0, mgP, mgN, trimStart, trimEnd) : undefined);
 }
 
 /**

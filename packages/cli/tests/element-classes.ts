@@ -116,7 +116,7 @@ log("made " + String(div instanceof HTMLDivElement) +
   " " + String(document.createElement("ul") instanceof HTMLUListElement) +
   " " + String(document.createElement("td") instanceof HTMLTableCellElement) +
   " " + String(document.createElement("td") instanceof HTMLTableElement));
-const file = new File("resume.txt", 12, "text/plain");
+const file = new File(["123456789012"], "resume.txt", { type: "text/plain" });
 const picker = document.createElement("input") as HTMLInputElement;
 picker.type = "file";
 picker.files = [file];

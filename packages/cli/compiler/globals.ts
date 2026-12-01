@@ -366,6 +366,32 @@ export const GLOBALS: { file: string; values: string[]; types: string[] }[] = [
     ],
   },
   {
+    file: "structured-clone.ts",
+    values: [
+      "structuredClone"
+    ],
+    types: []
+  },
+  {
+    file: "url.ts",
+    values: [
+      "URL"
+    ],
+    types: [
+      "URL"
+    ]
+  },
+  {
+    file: "window-controls.ts",
+    values: [
+      "WindowControlsOverlay",
+      "WindowControlsOverlayGeometryChangeEvent",
+    ],
+    types: [
+      "WindowControlsOverlayGeometryChangeEventInit",
+    ],
+  },
+  {
     file: "storage.ts",
     values: [
       "localStorage",

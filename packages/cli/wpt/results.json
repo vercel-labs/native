@@ -109701,8 +109701,7 @@
   {
    "path": "css/css-variables/missing-closing-nested-fallback.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "test: assert_equals: Should substitute correctly: expected \"rgb(245, 245, 245) 10px 10px 10px 10px, rgb(1, 255, 148) 0px 0px 4px 2px\", got \"none\""
+   "status": "pass"
   },
   {
    "path": "css/css-variables/registered-property-light-dark.html",
@@ -109830,8 +109829,7 @@
   {
    "path": "css/css-variables/variable-animation-to-only.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "e.style['width'] = \"var({--x, --y})\" should set the property value: assert_not_equals: property should be set: expected \"\", got \"\" (+7 more)"
+   "status": "pass"
   },
   {
    "path": "css/css-variables/variable-animation-visited-link.html",
@@ -110197,8 +110195,7 @@
   {
    "path": "css/css-variables/variable-exponential-blowup.html",
    "kind": "testharness",
-   "status": "crash",
-   "reason": "CRASH scriptc: out of memory"
+   "status": "pass"
   },
   {
    "path": "css/css-variables/variable-external-declaration-01.html",
@@ -110281,8 +110278,7 @@
   {
    "path": "css/css-variables/variable-substitution-basic.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "Multiple variable references in a single property: assert_equals: Expected Value should match actual value: expected \"19px 47px\", got \"19px\" (+3 more)"
+   "status": "pass"
   },
   {
    "path": "css/css-variables/variable-substitution-filters.html",
@@ -110299,14 +110295,12 @@
   {
    "path": "css/css-variables/variable-substitution-shadow-properties.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "box-shadow-with-comment: assert_equals: Expected Value should match actual value: expected \"rgb(0, 128, 0) 1px 1px 1px 1px\", got \"none\""
+   "status": "pass"
   },
   {
    "path": "css/css-variables/variable-substitution-shorthands.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "target3 margin-top: assert_equals: expected \"10px\", got \"8px\""
+   "status": "pass"
   },
   {
    "path": "css/css-variables/variable-substitution-variable-declaration.html",
@@ -110652,14 +110646,12 @@
   {
    "path": "css/css-variables/variable-transitions-transition-property-all-before-value.html",
    "kind": "testharness",
-   "status": "error",
-   "reason": "script threw: the testharness produced no result"
+   "status": "pass"
   },
   {
    "path": "css/css-variables/variable-transitions-value-before-transition-property-all.html",
    "kind": "testharness",
-   "status": "error",
-   "reason": "script threw: the testharness produced no result"
+   "status": "pass"
   },
   {
    "path": "css/css-variables/variables-animation-math-functions.html",
@@ -144892,8 +144884,7 @@
   {
    "path": "css/mediaqueries/match-media-parsing.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "Test parsing ' ' with matchMedia: assert_equals: expected \"\", got \" \" (+24 more)"
+   "status": "pass"
   },
   {
    "path": "css/mediaqueries/media-queries-001.xht",

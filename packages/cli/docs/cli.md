@@ -26,7 +26,16 @@ $ NATIVE_SCRIPTC=~/src/scriptc/bin/scriptc.exe native build . -o build/app
 ```
 
 A checkout of scriptc has to be built first, and its LLVM helper and runtime pack along with it; see
-its own `CONTRIBUTING.md` for the steps.
+its own `CONTRIBUTING.md` for the steps. `NATIVE_SCRIPTC` names an executable, so a compiler built
+from source is wrapped (`#! /bin/sh` + `exec node <tree>/packages/cli/dist/main.js "$@"`), and a
+build with it sets `SCRIPTC_RUNTIME_PACK` to the runtime pack built from the same tree: without it
+the compiler resolves the npm `@scriptc/runtime-*` pack, whose ABI is the released one and not the
+checkout's.
+
+Native SDK moves to the next scriptc release before it ships, so the tree also builds against
+scriptc's canary branch: `scriptc.canary.json` pins the commit and the toolchain (LLVM and Zig),
+and `.github/workflows/scriptc-canary.yml` builds that commit from source and checks the tree against it —
+typecheck, lint, and the pulse example built and run by the canary compiler.
 
 The compiler's frontend runs in a JavaScript heap the build sizes to the machine — most of its
 memory, up to 8 GB, and never less than Node's own default — so a large app, such as a React
@@ -358,7 +367,8 @@ The same tag takes `min-width`, `min-height`, `resizable=no` and a `titlebar` st
 
 A page that draws into the titlebar lays out around the traffic lights with
 `env(titlebar-area-x)`, `env(titlebar-area-y)`, `env(titlebar-area-width)`, `env(titlebar-area-height)`
-and `env(safe-area-inset-top)`, and marks the areas that drag the window with `app-region: drag`
+and `env(safe-area-inset-top)`, reads the same area as `navigator.windowControlsOverlay.getTitlebarAreaRect()`
+(and hears `geometrychange` when a resize moves it), and marks the areas that drag the window with `app-region: drag`
 (`no-drag` keeps a control inside one clickable). Double-clicking a drag area zooms the window. These are the
 names the web's Window Controls Overlay uses:
 

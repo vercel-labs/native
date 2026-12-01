@@ -74,8 +74,14 @@ const LAYOUT_SLOTS = 8;
 
 /** Flag 4 marks a layout made in the parent's float context, with no float in it either way. */
 const IN_FLOW = 4;
-function inputFlags(shrink: boolean, autoHeight: boolean | undefined, inFlow: boolean): number {
-  return (shrink ? 1 : 0) | (autoHeight === true ? 2 : 0) | (inFlow ? IN_FLOW : 0);
+/** Flags 8 and 16 mark a block edge the flow above trims: a trimmed edge takes the margins inside
+ *  it out of use, so a layout made for one edge can't stand for a layout made for the other. */
+const TRIM_START = 8;
+const TRIM_END = 16;
+function inputFlags(shrink: boolean, autoHeight: boolean | undefined, inFlow: boolean,
+  trimStart: boolean, trimEnd: boolean): number {
+  return (shrink ? 1 : 0) | (autoHeight === true ? 2 : 0) | (inFlow ? IN_FLOW : 0) |
+    (trimStart ? TRIM_START : 0) | (trimEnd ? TRIM_END : 0);
 }
 
 function same(a: number, b: number): boolean {
@@ -164,7 +170,8 @@ const pending: Node[] = [];
  * nothing does, settleLayouts lays the box out for real at the end of the pass.
  */
 export function reuseLayout(el: Node, cbW: number, cbH: number, fixedW: number, fixedH: number, shrink: boolean,
-  autoHeight: boolean | undefined, inFlow: boolean, mgP: number, mgN: number): boolean {
+  autoHeight: boolean | undefined, inFlow: boolean, trimStart: boolean, trimEnd: boolean,
+  mgP: number, mgN: number): boolean {
   // A box under a clamp is laid out against a budget its cached inputs don't record.
   if (el.clampBudget >= 0 || el.clampEllipsis) return false;
   if (forceFull || el === forceNode || el.lN === 0) return false;
@@ -173,7 +180,7 @@ export function reuseLayout(el: Node, cbW: number, cbH: number, fixedW: number, 
   if (el.inVtext !== 0) return false;
   const parent = el.parentElement;
   if (parent !== null && parent.vtext !== 0) return false;
-  const flags = inputFlags(shrink, autoHeight, inFlow);
+  const flags = inputFlags(shrink, autoHeight, inFlow, trimStart, trimEnd);
   const s = el.lSlots;
   if (debugMisses) noteMiss(el, cbW, cbH, fixedW, fixedH, flags, mgP, mgN);
   if (current(el, 0) && sameInputs(s, 0, cbW, cbH, fixedW, fixedH, flags, mgP, mgN)) {
@@ -272,7 +279,8 @@ export function settleNode(el: Node): void {
 function layoutSlot(el: Node, s: number[], at: number): void {
   const flags = s[at + S_FLAGS];
   layoutBoxAgain!(el, s[at + S_CBW], s[at + S_CBH], s[at + S_FIXW], s[at + S_FIXH], (flags & 1) !== 0,
-    (flags & 2) !== 0 ? true : undefined, (flags & IN_FLOW) !== 0, s[at + S_MGP], s[at + S_MGN]);
+    (flags & 2) !== 0 ? true : undefined, (flags & IN_FLOW) !== 0, (flags & TRIM_START) !== 0,
+    (flags & TRIM_END) !== 0, s[at + S_MGP], s[at + S_MGN]);
 }
 
 /**
@@ -326,7 +334,8 @@ function cacheable(el: Node): boolean {
  * outputs there, for resetNaturalSizes.
  */
 export function recordLayout(el: Node, cbW: number, cbH: number, fixedW: number, fixedH: number, shrink: boolean,
-  autoHeight: boolean | undefined, inFlow: boolean, mgP: number, mgN: number, floatFree: boolean): void {
+  autoHeight: boolean | undefined, inFlow: boolean, trimStart: boolean, trimEnd: boolean,
+  mgP: number, mgN: number, floatFree: boolean): void {
   layoutCounts.laidOut++;
   // A box laid out again while it lays itself out (an intrinsic height measured by laying the box
   // out) may have taken an older layout's outputs in there: the layout finishing now is the one its
@@ -343,7 +352,7 @@ export function recordLayout(el: Node, cbW: number, cbH: number, fixedW: number,
   s[at + S_CBH] = cbH;
   s[at + S_FIXW] = fixedW;
   s[at + S_FIXH] = fixedH;
-  s[at + S_FLAGS] = inputFlags(shrink, autoHeight, inFlow);
+  s[at + S_FLAGS] = inputFlags(shrink, autoHeight, inFlow, trimStart, trimEnd);
   s[at + S_MGP] = mgP;
   s[at + S_MGN] = mgN;
   s[at + S_USED] = pass;
@@ -477,7 +486,8 @@ function relayoutAlone(el: Node): boolean {
 
 /** layoutBox, which this module can't import without a cycle; box.ts hands it over. */
 type Relayout = (el: Node, cbW: number, cbH: number, fixedW: number, fixedH: number, shrink: boolean,
-  autoHeight: boolean | undefined, inFlow: boolean, mgP: number, mgN: number) => void;
+  autoHeight: boolean | undefined, inFlow: boolean, trimStart: boolean, trimEnd: boolean,
+  mgP: number, mgN: number) => void;
 let layoutBoxAgain: Relayout | null = null;
 export function setRelayoutHook(f: Relayout): void {
   layoutBoxAgain = f;

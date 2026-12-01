@@ -7988,6 +7988,14 @@ void host_canvas_fill(int32_t id, int32_t rule) {
   path->Release();
 }
 
+// Tiled fills are the macOS host's path for now: the SVG layer draws each pattern tile here.
+int32_t host_canvas_fill_tile(int32_t id, int32_t sourceId, double a, double b, double c, double d,
+                              double e, double f, double w, double h, int32_t rule) {
+  (void)id; (void)sourceId; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f;
+  (void)w; (void)h; (void)rule;
+  return 0;
+}
+
 void host_canvas_stroke(int32_t id) {
   Canvas *c = canvas_at(id);
   if (!c || c->seg_count == 0) return;
@@ -8427,6 +8435,8 @@ typedef struct {
   double x, y, w, h;
   int focusable, focused, disabled, checked, level;
   int expanded, selected, pressed, mixed, required, readonly, multiline, actions;
+  /** A password field: UIA's IsPassword, with the value masked by the runtime. */
+  int protected_field;
   double value_now, value_min, value_max;
   int has_now, has_min, has_max;
   int sel_start, sel_end;
@@ -8603,6 +8613,7 @@ static AxNode *ax_parse(const char *text, int *out_count) {
         else if (strcmp(key, "required") == 0) node.required = truth;
         else if (strcmp(key, "readonly") == 0) node.readonly = truth;
         else if (strcmp(key, "multiline") == 0) node.multiline = truth;
+        else if (strcmp(key, "protected") == 0) node.protected_field = truth;
         p += truth ? 4 : 5;
       } else {
         double number = 0;
@@ -9323,6 +9334,12 @@ class AxProvider : public IRawElementProviderSimple,
         out->vt = VT_I4;
         out->lVal = (LONG)ax_control_type(n);
         break;
+      case UIA_IsPasswordPropertyId:
+        // A password field is UIA's password: clients know not to speak or copy its value, which
+        // the runtime hands over masked.
+        out->vt = VT_BOOL;
+        out->boolVal = n->protected_field ? VARIANT_TRUE : VARIANT_FALSE;
+        break;
       case UIA_LocalizedControlTypePropertyId:
         if (c.role_description[0]) {
           out->vt = VT_BSTR;
@@ -9983,8 +10000,9 @@ static void ax_dump(void) {
       strncat(pats, pats[0] ? "," : " patterns=", sizeof pats - strlen(pats) - 1);
       strncat(pats, patterns[k].name, sizeof pats - strlen(pats) - 1);
     }
-    fprintf(stdout, "%*s%s %.0f,%.0f %.0fx%.0f label=[%s] value=[%s]%s%s%s%s\n", depth * 2, "", n->role,
+    fprintf(stdout, "%*s%s %.0f,%.0f %.0fx%.0f label=[%s] value=[%s]%s%s%s%s%s\n", depth * 2, "", n->role,
             n->x, n->y, n->w, n->h, n->label ? n->label : "", n->value ? n->value : "",
+            n->protected_field ? " password" : "",
             n->dom_id ? " id=" : "", n->dom_id ? n->dom_id : "", pats, n->focused ? " focused" : "");
   }
   ax_unlock();

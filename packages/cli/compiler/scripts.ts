@@ -28,12 +28,225 @@ export function importPath(fromDir: string, target: string): string {
 export function mentions(text: string, name: string): boolean {
   if (!new RegExp(`\\b${name}\\b`).test(text)) return false;
   // A declaration may be indented (inside a function, say): only the keyword has to start the
-  // line once its leading whitespace is allowed for.
+  // line once its leading whitespace is allowed for. `export default class` and `abstract class`
+  // bind at the top level too.
   return !new RegExp(
-    `^\\s*(?:export\\s+)?(?:declare\\s+)?(?:async\\s+)?(?:function\\s*\\*?|class|const|let|var|interface|type|enum)\\s+${name}\\b`, "m",
+    `^\\s*(?:export\\s+(?:default\\s+)?)?(?:declare\\s+)?(?:async\\s+)?(?:abstract\\s+)?(?:function\\s*\\*?|class|const|let|var|interface|type|enum)\\s+${name}\\b`, "m",
   ).test(text);
 }
 
+/**
+ * The program text with comments blanked and the inside of string literals blanked, keeping the
+ * quotes, the newlines and the code a template literal's `${…}` holds, so a scan for statements
+ * sees only code. An `import` written in a comment or a string is not an import.
+ */
+function codeOnly(text: string): string {
+  const out = text.split("");
+  const n = text.length;
+  const blank = (from: number, to: number): void => {
+    for (let k = from; k < to && k < n; k++) if (out[k] !== "\n") out[k] = " ";
+  };
+  // 0 = code, 1 = template literal content. `braces` counts the open braces of the `${…}` on top.
+  const stack: number[] = [0];
+  const braces: number[] = [];
+  let i = 0;
+  while (i < n) {
+    const c = text[i];
+    if (stack[stack.length - 1] === 1) {
+      if (c === "\\") {
+        blank(i, i + 2);
+        i += 2;
+      } else if (c === "`") {
+        stack.pop();
+        i++;
+      } else if (c === "$" && text[i + 1] === "{") {
+        stack.push(0);
+        braces.push(0);
+        i += 2;
+      } else {
+        blank(i, i + 1);
+        i++;
+      }
+      continue;
+    }
+    if (c === "/" && text[i + 1] === "/") {
+      const nl = text.indexOf("\n", i);
+      const end = nl < 0 ? n : nl;
+      blank(i, end);
+      i = end;
+      continue;
+    }
+    if (c === "/" && text[i + 1] === "*") {
+      const close = text.indexOf("*/", i + 2);
+      const end = close < 0 ? n : close + 2;
+      blank(i, end);
+      i = end;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      let k = i + 1;
+      let closed = false;
+      while (k < n) {
+        if (text[k] === "\\") {
+          k += 2;
+          continue;
+        }
+        if (text[k] === c) {
+          closed = true;
+          break;
+        }
+        if (text[k] === "\n") break;
+        k++;
+      }
+      blank(i + 1, k);
+      // Step past the closing quote: left on it, it would open a second string and blank the
+      // code between the two quotes, a brace included.
+      i = closed ? k + 1 : k;
+      continue;
+    }
+    if (c === "`") {
+      stack.push(1);
+      i++;
+      continue;
+    }
+    if (c === "{") {
+      if (braces.length > 0) braces[braces.length - 1]++;
+      i++;
+      continue;
+    }
+    if (c === "}") {
+      if (braces.length > 0) {
+        if (braces[braces.length - 1] === 0) {
+          braces.pop();
+          stack.pop();
+          i++;
+          continue;
+        }
+        braces[braces.length - 1]--;
+      }
+      i++;
+      continue;
+    }
+    i++;
+  }
+  return out.join("");
+}
+
+/** The index of the quote that closes the string starting at `quote`, or -1. */
+function stringEnd(code: string, quote: number): number {
+  const q = code[quote];
+  for (let k = quote + 1; k < code.length; k++) {
+    if (code[k] === "\\") {
+      k++;
+      continue;
+    }
+    if (code[k] === q) return k;
+  }
+  return -1;
+}
+
+/** The bindings of the import declaration that starts after `import` at `at`, and where the
+ *  declaration ends: a side-effect import stops at its specifier, so the next statement's `from`
+ *  is never read as its own. */
+function readImport(code: string, at: number): { bound: string[]; end: number } | null {
+  const rest = code.slice(at);
+  const bound: string[] = [];
+  const sideEffect = /^\s*(["'])/.exec(rest);
+  if (sideEffect !== null) {
+    const close = stringEnd(code, at + sideEffect[0].length - 1);
+    return close < 0 ? null : { bound, end: close + 1 };
+  }
+  const equals = /^\s*([A-Za-z_$][\w$]*)\s*=/.exec(rest);
+  if (equals !== null) {
+    bound.push(equals[1]);
+    return { bound, end: at + equals[0].length };
+  }
+  const clause = /^\s*(?:type\s+)?([^;]*?)\s+from\s*(["'])/.exec(rest);
+  if (clause === null) return null;
+  const text = clause[1];
+  // `import * as N from` and `import d, * as N from` both bind N.
+  const star = /\*\s*as\s+([A-Za-z_$][\w$]*)/.exec(text);
+  if (star !== null) bound.push(star[1]);
+  const def = /^([A-Za-z_$][\w$]*)\s*(?:,|$)/.exec(text.trim());
+  if (def !== null) bound.push(def[1]);
+  const named = /\{([\s\S]*)\}/.exec(text);
+  if (named !== null) {
+    for (const raw of named[1].split(",")) {
+      const spec = raw.trim().replace(/^type\s+/, "");
+      const local = /(?:^|\bas\s+)([A-Za-z_$][\w$]*)$/.exec(spec);
+      if (local !== null) bound.push(local[1]);
+    }
+  }
+  const close = stringEnd(code, at + clause[0].length - 1);
+  return { bound, end: close < 0 ? at + clause[0].length : close + 1 };
+}
+
+/**
+ * The names a file's own import statements bind: a default binding, a namespace
+ * (`import * as Option`), named bindings with or without `as`, and `import X = require(...)`.
+ * A module that imports a name shadows the global of that name, exactly as a browser's module
+ * does, so the build must not inject an import for it — doing so put two bindings of one name in
+ * the module and stopped the compile (SC0001 "Duplicate identifier"), as effect's modules that
+ * import their own `Option` did.
+ *
+ * The text is scanned, not matched: comments and the inside of string literals are blanked first,
+ * so an `import` written in a comment or a template string binds nothing; a template literal's
+ * `${…}` is code and is kept; a side-effect import ends at its own specifier, so a following
+ * statement's `from` is never read as its clause; and brace depth skips a declaration inside
+ * `declare module` or any other block, which doesn't shadow a page global either.
+ */
+export function importBindings(text: string): Set<string> {
+  const bound = new Set<string>();
+  const code = codeOnly(text);
+  const n = code.length;
+  let depth = 0;
+  let lineStart = true;
+  let i = 0;
+  while (i < n) {
+    const c = code[i];
+    if (c === "\n") {
+      lineStart = true;
+      i++;
+      continue;
+    }
+    if (c === " " || c === "\t" || c === "\r") {
+      i++;
+      continue;
+    }
+    if (c === "{") {
+      depth++;
+      lineStart = false;
+      i++;
+      continue;
+    }
+    if (c === "}") {
+      if (depth > 0) depth--;
+      lineStart = false;
+      i++;
+      continue;
+    }
+    if (depth === 0 && lineStart && code.startsWith("import", i) && !/[\w$.]/.test(code[i + 6] ?? "")) {
+      // `import(` is a dynamic import and `import.meta` is the module record: expressions, not
+      // declarations, so neither binds a name however the statement ends.
+      // A newline or a comment may sit between `import` and its argument, as in a token stream:
+      // skip all whitespace (the comments are already spaces) before asking what follows.
+      let k = i + 6;
+      while (k < n && /\s/.test(code[k])) k++;
+      if (code[k] !== "(" && code[k] !== ".") {
+        const parsed = readImport(code, i + 6);
+        if (parsed !== null) {
+          for (const name of parsed.bound) bound.add(name);
+          i = parsed.end;
+          lineStart = false;
+          continue;
+        }
+      }
+    }
+    lineStart = false;
+    i++;
+  }
+  return bound;
+}
 /**
  * True when every use of `name` in `text` is a type position — an annotation, a cast, a generic
  * argument or a union — so the name needs no value binding and the type world the program checks
@@ -137,10 +350,138 @@ function nextWord(text: string, i: number): string {
   return m === null ? "" : m[0];
 }
 
+/** The next character that isn't whitespace or a comment, or "" at the end. */
+function nextSignificant(text: string, i: number): string {
+  let j = i;
+  for (;;) {
+    while (j < text.length && /\s/.test(text[j])) j++;
+    if (text[j] === "/" && text[j + 1] === "/") {
+      const nl = text.indexOf("\n", j);
+      j = nl < 0 ? text.length : nl + 1;
+      continue;
+    }
+    if (text[j] === "/" && text[j + 1] === "*") {
+      const close = text.indexOf("*/", j + 2);
+      j = close < 0 ? text.length : close + 2;
+      continue;
+    }
+    return text[j] ?? "";
+  }
+}
+
+/** Characters that, right after a top-level `}`, continue the same expression rather than
+ *  starting a new statement. A closing brace ends a function or object expression as often as
+ *  it ends a block, and minified code puts the next declarator or operator right after it
+ *  (`var f = function(){}, g = 1;`); ending the statement there would emit the rest as a
+ *  statement beginning with `,`, which is not JavaScript. */
+const CONTINUES_EXPRESSION = new Set([",", ".", "?", ":", "+", "-", "*", "/", "%", "&", "|", "^", "<", ">", "=", "!", "~", ")", "]", "}", "(", "[", "`"]);
+
+/** The index of the quote that closes the string literal starting at `start`, or the end of its
+ *  line: a string a script never closes stops there in a browser too. */
+function literalStringEnd(text: string, start: number): number {
+  const quote = text[start];
+  let i = start + 1;
+  while (i < text.length) {
+    if (text[i] === "\\") {
+      i += 2;
+      continue;
+    }
+    if (text[i] === quote) return i;
+    if (text[i] === "\n") return i;
+    i++;
+  }
+  return text.length;
+}
+
+/** The index of the backtick that closes the template literal starting at `start`. An
+ *  interpolation is code: its braces, strings and nested templates are scanned, so a `}` inside
+ *  `${…}` is not read as the statement's. */
+function templateLiteralEnd(text: string, start: number): number {
+  let i = start + 1;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === "\\") {
+      i += 2;
+      continue;
+    }
+    if (c === "`") return i;
+    if (c === "$" && text[i + 1] === "{") {
+      i = interpolationClose(text, i + 2) + 1;
+      continue;
+    }
+    i++;
+  }
+  return text.length;
+}
+
+/** The index of the `}` that closes the interpolation whose code starts at `start`. */
+function interpolationClose(text: string, start: number): number {
+  let depth = 1;
+  let i = start;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === "\\") {
+      i += 2;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      i = literalStringEnd(text, i) + 1;
+      continue;
+    }
+    if (c === "`") {
+      i = templateLiteralEnd(text, i) + 1;
+      continue;
+    }
+    if (c === "/" && text[i + 1] === "/") {
+      const nl = text.indexOf("\n", i);
+      i = nl < 0 ? text.length : nl + 1;
+      continue;
+    }
+    if (c === "/" && text[i + 1] === "*") {
+      const close = text.indexOf("*/", i + 2);
+      i = close < 0 ? text.length : close + 2;
+      continue;
+    }
+    if (c === "{") depth++;
+    else if (c === "}") {
+      depth--;
+      if (depth === 0) return i;
+    }
+    i++;
+  }
+  return text.length;
+}
+
+/** The index of the last character of the regular expression literal starting at `start`. A `/`
+ *  divides as often as it opens a pattern, so the scanner only reads a regex where a value can
+ *  begin; a pattern's `;`, `{` or `}` must not look like the statement's. */
+function regexLiteralEnd(text: string, start: number): number {
+  let i = start + 1;
+  let inClass = false;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === "\\") {
+      i += 2;
+      continue;
+    }
+    if (c === "[") inClass = true;
+    else if (c === "]") inClass = false;
+    else if (c === "/" && !inClass) {
+      i++;
+      while (i < text.length && /[a-z]/i.test(text[i])) i++;
+      return i - 1;
+    } else if (c === "\n" && !inClass) break;
+    i++;
+  }
+  return i - 1;
+}
+
 /**
  * A classic script's top-level statements, in order. Depth is tracked so a `;` or a `}` inside a
  * block, an object literal or a for-header doesn't end the statement; a closing brace ends one
- * unless `else`, `catch`, `finally` or a do-while's `while` follows it.
+ * unless `else`, `catch`, `finally`, a do-while's `while` or the rest of an expression follows
+ * it. Strings, template literals (interpolations included) and regular expressions are skipped
+ * whole, so their contents can't end a statement either.
  */
 export function scriptStatements(text: string): ScriptStatement[] {
   const out: ScriptStatement[] = [];
@@ -153,6 +494,19 @@ export function scriptStatements(text: string): ScriptStatement[] {
     if (s === "") return;
     out.push({ text: s, decl: isDeclaration(s) });
   };
+  const begin = (at: number): void => {
+    if (start < 0) start = at;
+  };
+  // Where the last significant token left the scanner, so a `/` can be told apart from a regex.
+  let prev = "";
+  let prevWord = "";
+  const regexAllowed = (): boolean =>
+    prev === "" || "([{,;:=!&|?+-*%^~<>".includes(prev) ||
+    /^(return|typeof|case|in|of|delete|void|throw|new|do|else|yield|await|instanceof)$/.test(prevWord);
+  const literal = (): void => {
+    prev = "w";
+    prevWord = "";
+  };
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
     if (c === "/" && text[i + 1] === "/") {
@@ -161,28 +515,79 @@ export function scriptStatements(text: string): ScriptStatement[] {
       continue;
     }
     if (c === "/" && text[i + 1] === "*") {
-      const end = text.indexOf("*/", i + 2);
-      i = end < 0 ? text.length : end + 1;
+      const close = text.indexOf("*/", i + 2);
+      i = close < 0 ? text.length : close + 1;
       continue;
     }
-    if (c === '"' || c === "'" || c === "`") {
-      let j = i + 1;
-      while (j < text.length && text[j] !== c) j += text[j] === "\\" ? 2 : 1;
-      i = j;
+    if (c === "/" && regexAllowed()) {
+      begin(i);
+      i = regexLiteralEnd(text, i);
+      literal();
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      begin(i);
+      i = literalStringEnd(text, i);
+      literal();
+      continue;
+    }
+    if (c === "`") {
+      begin(i);
+      i = templateLiteralEnd(text, i);
+      literal();
       continue;
     }
     if (start < 0 && !/\s/.test(c)) start = i;
+    if ((c === "+" && text[i + 1] === "+") || (c === "-" && text[i + 1] === "-")) {
+      // An increment or decrement leaves a value where a value can stand, so a `/` after it
+      // divides (`a++ / b / c`) instead of opening a pattern, as it does after any other value.
+      i++;
+      prev = "w";
+      prevWord = "";
+      continue;
+    }
     if (c === "{" || c === "(" || c === "[") {
       depth++;
+      prev = c;
+      prevWord = "";
       continue;
     }
     if (c === "}" || c === ")" || c === "]") {
       depth--;
+      prev = c;
+      prevWord = "";
       if (depth === 0 && c === "}") {
         const word = nextWord(text, i + 1);
         if (word === "else" || word === "catch" || word === "finally" || word === "while") continue;
+        // A `}` can close a function, class or object expression inside a larger statement.
+        // When the next token continues that expression, the statement goes on — but a `(` or
+        // `[` after a declaration or a block starts a new statement: a browser reads
+        // `function f() {}\n(function () { … })()` as a declaration followed by a call of the
+        // IIFE, and merging the two would hoist the IIFE out of the script's error boundary.
+        const next = nextSignificant(text, i + 1);
+        if (next === "(" || next === "[") {
+          const written = start < 0 ? "" : text.slice(start, i + 1).trimStart();
+          if (/^(?:(?:async\s+)?function\b|class\b|abstract\s+class\b|if\b|for\b|while\b|switch\b|try\b|do\b|with\b|\{)/.test(written)) {
+            push(i + 1);
+            continue;
+          }
+        }
+        if (next !== "" && CONTINUES_EXPRESSION.has(next)) continue;
+        if (word === "instanceof" || word === "in") continue;
         push(i + 1);
       }
+      continue;
+    }
+    if (!/\s/.test(c)) {
+      prev = /[A-Za-z_$]/.test(c) ? "w" : c;
+      prevWord = "";
+      if (/[A-Za-z_$]/.test(c)) {
+        let j = i;
+        while (j < text.length && /[\w$]/.test(text[j])) j++;
+        prevWord = text.slice(i, j);
+        i = j - 1;
+      }
+    } else {
       continue;
     }
     if (depth === 0 && c === ";" && start >= 0) push(i + 1);
@@ -1069,6 +1474,9 @@ export function withDomImports(text: string, out: string, classic?: boolean, js?
     wrapped = r.changed;
     imports += r.imports;
   }
+  // A module that imports a name keeps its own binding: the import shadows the global, as it does
+  // in a browser. Injecting the runtime's for it as well would be a second binding of one name.
+  const shadowed = importBindings(text);
   for (const g of opts?.worker ? WORKER_GLOBALS : GLOBALS) {
     const names: string[] = [];
     // A name a file uses only as a type (`el: HTMLInputElement`, `as HTMLDialogElement`) is left
@@ -1079,7 +1487,7 @@ export function withDomImports(text: string, out: string, classic?: boolean, js?
     // TypeScript page whose DOM types come only from a dependency's library request is the
     // exception: it names the runtime's classes, since a browser interface has no lowering.
     for (const n of g.values) {
-      if (!mentions(text, n)) continue;
+      if (!mentions(text, n) || shadowed.has(n)) continue;
       // A name Node's declarations supply keeps the runtime's binding: the global meaning of
       // `Event` there is Node's, not the class the page's listeners carry.
       if (opts?.globalTypes && !opts?.runtimeDomTypes && !js && !opts?.worker && !NODE_SUPPLIED.has(n) && typeOnlyUse(text, n)) continue;
@@ -1088,7 +1496,7 @@ export function withDomImports(text: string, out: string, classic?: boolean, js?
     for (const t of g.types) {
       if (js) break;
       if (g.values.indexOf(t) >= 0) continue; // a value names both the class and its type
-      if (mentions(text, t)) names.push(`type ${t}`);
+      if (mentions(text, t) && !shadowed.has(t)) names.push(`type ${t}`);
     }
     if (names.length === 0) continue;
     const mod = JSON.stringify(importPath(dir, join(RUNTIME, g.file)));

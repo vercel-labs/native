@@ -315,6 +315,9 @@ export interface CompileOptions {
   /** Give the page the runner's testharness API in place of /resources/testharness.js, and leave
    *  testharnessreport.js out (the runner reads the outcome itself). */
   testharness?: boolean;
+  /** A page the WPT runner renders: a reftest gets the runner's test driver too, in place of the
+   *  WebDriver plumbing that has nothing to talk to here. */
+  runner?: boolean;
   /** Source text of everything the app's scripts import, transitively. Elements a package
    *  builds are invisible to the build otherwise: their tags and class names have to count
    *  as possible, and their DOM calls make the tree dynamic. */
@@ -730,6 +733,8 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
   // which the runtime tests on every style pass; and whether the element starts out disabled.
   const sheets: { text: string; file: string; line: number; col: number; node: HElement | null; media: string; disabled: boolean }[] = [];
   const scripts: ScriptFile[] = [];
+  /** Whether the runner's testharness shim is in this page's scripts already. */
+  let shimInjected = false;
   const handlers: HandlerAttribute[] = [];
   const scriptText: string[] = [];
 
@@ -796,6 +801,10 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
     // A data block (an import map, a template) is not a script: it doesn't run, and its text isn't
     // JavaScript. The order still counts it, since currentScript indexes the page's script tags.
     if (el.tag === "script" && !isScriptCode(el)) continue;
+    // A `nomodule` script is the fallback a browser without module support runs; one with module
+    // support ignores it, and this runtime always has modules. It neither runs nor compiles, but
+    // it keeps its place in the page's script order for currentScript.
+    if (el.tag === "script" && el.attrs.has("nomodule")) continue;
     if (el.tag === "script" && options.ignoreScripts) {
       const src = el.attrs.get("src");
       if (src) scriptSrcs.push(src);
@@ -817,12 +826,23 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
       }
       if (options.testharness && /(^|\/)testharnessreport\.js$/.test(src)) continue;
       // The test driver's accessibility queries are answered by runtime/a11y.ts (see the shim),
-      // and its WebDriver plumbing has nothing to talk to here.
-      if (options.testharness && /(^|\/)testdriver(-vendor|-actions)?\.js$/.test(src)) continue;
+      // and its WebDriver plumbing has nothing to talk to here: a page the runner renders gets
+      // the runner's own test_driver, as a testharness page does. A reftest that drives the page
+      // with it needs the same shim, injected once however many such scripts it names.
+      if ((options.testharness || options.runner) && /(^|\/)testdriver(-vendor|-actions)?\.js$/.test(src)) {
+        if (!shimInjected) {
+          shimInjected = true;
+          const shim = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "testharness.js"), "utf8");
+          scripts.push({ path: null, text: shim, line: 1, col: 1, order: scriptOrder - 1, module: false });
+          scriptText.push(shim);
+        }
+        continue;
+      }
       if (options.testharness && /(^|\/)testharness\.js$/.test(src)) {
         const shim = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "testharness.js"), "utf8");
         scripts.push({ path: null, text: shim, line: 1, col: 1, order: scriptOrder - 1, module: false });
         scriptText.push(shim);
+        shimInjected = true;
         continue;
       }
       if (/^https?:/.test(src)) {
@@ -1079,6 +1099,27 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
   };
   // A list-style-type or counter() that names an @counter-style rule registers the name here.
   contentContext.counterStyle = (name: string): number => counterStylesContext.name(name);
+  // A custom property or a var() value has no numeric form until style time, when the element's
+  // custom properties are known; it is stored as text instead, behind a negative declaration id:
+  // [-1 - id, 0, 0] where id indexes TEXT_DECL_PROPS / TEXT_DECL_VALUES.
+  const textDeclProps: string[] = [];
+  const textDeclValues: string[] = [];
+  const textDeclIds = new Map<string, number>();
+  const textDecl = (prop: string, value: string): number => {
+    const key = prop + "\u0000" + value;
+    let id = textDeclIds.get(key);
+    if (id === undefined) {
+      // A value held as text may still name an image. The runtime resolves those by URL, so a data:
+      // image among them is registered here, where its bytes can be written out.
+      for (const url of urlsInText(value)) if (/^data:/i.test(url)) styleContext.image(url, 1, 1);
+      id = textDeclProps.length;
+      textDeclProps.push(prop);
+      textDeclValues.push(value);
+      textDeclIds.set(key, id);
+    }
+    return -1 - id;
+  };
+
   // The @keyframes rules, by name: a rule replaces what an earlier one of the same name had,
   // and a block replaces an earlier one at the same offset.
   const keyframeBlocks = new Map<string, Map<number, number[]>>();
@@ -1106,6 +1147,23 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
       };
       for (const d of decls) {
         if (d.p < 0) {
+          // A custom property in a keyframe is kept as text behind -1, as a rule's custom
+          // declarations are: [.., -1, text id, 0]. The engine animates it discretely, or by a
+          // registered syntax, and writes it over the element's own value.
+          if (d.prop !== undefined && d.prop.startsWith("--")) {
+            const text = textDecl(d.prop, d.value === undefined ? "" : d.value);
+            let replaced = false;
+            for (let k = 0; k + 2 < row.length; k += 3) {
+              if (row[k] === -1 && row[k + 1] === text) { replaced = true; break; }
+            }
+            if (!replaced) {
+              for (let k = 0; k + 2 < row.length; k += 3) {
+                if (row[k] === -1 && textDeclProps[-1 - row[k + 1]] === d.prop) { row.splice(k, 3); break; }
+              }
+              row.push(-1, text, 0);
+            }
+            continue;
+          }
           // A CSS-wide keyword: the frame carries the keyword and resolves it against the
           // element when the animation applies it (see U_WIDE).
           const ids = longhandIds(d.prop === undefined ? "" : d.prop);
@@ -1599,27 +1657,6 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
       for (const l of r.chain) chainStates |= compoundStates(l);
     }
     return id;
-  };
-
-  // A custom property or a var() value has no numeric form until style time, when the element's
-  // custom properties are known; it is stored as text instead, behind a negative declaration id:
-  // [-1 - id, 0, 0] where id indexes TEXT_DECL_PROPS / TEXT_DECL_VALUES.
-  const textDeclProps: string[] = [];
-  const textDeclValues: string[] = [];
-  const textDeclIds = new Map<string, number>();
-  const textDecl = (prop: string, value: string): number => {
-    const key = prop + "\u0000" + value;
-    let id = textDeclIds.get(key);
-    if (id === undefined) {
-      // A value held as text may still name an image. The runtime resolves those by URL, so a data:
-      // image among them is registered here, where its bytes can be written out.
-      for (const url of urlsInText(value)) if (/^data:/i.test(url)) styleContext.image(url, 1, 1);
-      id = textDeclProps.length;
-      textDeclProps.push(prop);
-      textDeclValues.push(value);
-      textDeclIds.set(key, id);
-    }
-    return -1 - id;
   };
 
   const flatten = (decls: Decl[]): number[] =>

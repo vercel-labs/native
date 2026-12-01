@@ -101,6 +101,10 @@ function fnTokens(value: string): string[] | null {
     if (depth === 0 && /\s/.test(ch)) {
       if (start >= 0) out.push(value.slice(start, i));
       start = -1;
+    } else if (depth === 0 && ch === ")" && start >= 0) {
+      // A function list needs no space between its functions: the ")" that closes one ends it.
+      out.push(value.slice(start, i + 1));
+      start = -1;
     } else if (start < 0) start = i;
   }
   if (start >= 0) out.push(value.slice(start));

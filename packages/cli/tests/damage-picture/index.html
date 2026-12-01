@@ -1,0 +1,50 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="native-window" content="width=1120, height=720">
+<style>
+  html, body { margin: 0; background: #000; }
+  .card { position: absolute; width: 120px; height: 64px; background: #0a0a0a; }
+  .card.bright { background: #ffffff; }
+  .card.hot { background: #ffffff; }
+</style>
+</head>
+<body>
+<div id="grid"></div>
+<script type="module">
+  // Four white cards at the window's edges stay put; four near-black ones in the corners turn
+  // white at 1.5 s. The changed rectangles are four small corners — a small total area — but their
+  // bounding box is the whole window. A damaged frame must patch those corners over the previous
+  // picture; presenting the clipped list as a whole frame would blank the four white cards.
+  const grid = document.getElementById("grid");
+  const fixed = [[500, 0], [1000, 330], [500, 656], [0, 330]];
+  const moving = [[0, 0], [1000, 0], [0, 656], [1000, 656]];
+  for (const [x, y] of fixed) {
+    const el = document.createElement("div");
+    el.className = "card bright";
+    el.style.left = x + "px";
+    el.style.top = y + "px";
+    grid.appendChild(el);
+  }
+  const cards = moving.map(([x, y], i) => {
+    const el = document.createElement("div");
+    el.className = "card";
+    el.style.left = x + "px";
+    el.style.top = y + "px";
+    el.textContent = "c" + i;
+    grid.appendChild(el);
+    return el;
+  });
+  let changed = false;
+  function frame(): void {
+    if (!changed && performance.now() > 1500) {
+      changed = true;
+      for (const el of cards) { el.className = "card hot"; el.textContent += " ✓"; }
+    }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+</script>
+</body>
+</html>

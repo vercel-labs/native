@@ -20,11 +20,11 @@ import { gradientCss } from "../shared/css/gradients.ts";
 import { colorText, systemColorText } from "./system-colors.ts";
 import { evalExpr, exprHasCq, exprHasPercent } from "../shared/css/length-exprs.ts";
 import { longhandIds } from "../shared/css/shorthands.ts";
-import { hasVar, substituteVars, wideKeyword } from "../shared/css/vars.ts";
+import { hasVar, stripComments, substituteVars, wideKeyword } from "../shared/css/vars.ts";
 import { fitsSyntax } from "../shared/css/syntax.ts";
 import { buttonInputType, document, Element, Text, materializeText, newElementFor, refreshFormState, isInTopLayer, langOf, slotAssignedNodes, slotsIn, ShadowRoot } from "./dom.ts";
 import { textRunDependence } from "./text-runs.ts";
-import { animatedFontSize, elementMoves, noteComputed } from "./animation.ts";
+import { animatedCustoms, animatedFontSize, elementMoves, noteComputed } from "./animation.ts";
 import { rootFontSize } from "./root-size.ts";
 import { INITIAL_V, INITIAL_U, INHERITS } from "./initial-values.ts";
 import { incremental, invalidateStyle, invalidateStyleOf, noteLayoutInputs, noteQueriedContainer, queriedContainers, textVersion, setRestyleRootFor, setSubtreeRestyleCheck, startUnsupportedCount, takeIdentityChange } from "./invalidation.ts";
@@ -969,7 +969,9 @@ function isCustom(prop: string): boolean {
  */
 function setCustom(out: Map<string, string>, prop: string, value: string,
   parent: Map<string, string> | null): void {
-  const text = value.trim();
+  // A comment is no token of the value: "--foo: 1px /* hello */ red" stands for "1px red" when a
+  // var() substitutes it.
+  const text = stripComments(value).trim();
   const keyword = wideKeyword(text);
   const reg = registeredProperty(prop);
   if (keyword === "inherit" || keyword === "unset") {
@@ -1107,7 +1109,8 @@ function checkRegistered(out: Map<string, string>, parent: Map<string, string> |
 /** The map a subtree with no custom properties of its own shares: nothing writes to it. */
 const EMPTY_CUSTOMS: Map<string, string> = new Map();
 
-function collectCustoms(el: Element, runtime: RuntimeMatch[], parent: Node | null): Map<string, string> {
+function collectCustoms(el: Element, runtime: RuntimeMatch[], parent: Node | null,
+  animated: Map<string, string> | null = null): Map<string, string> {
   const fromParent = parent === null ? null : parent.cprops;
   // Nothing this element applies declares a custom property, so its values are its parent's (with
   // a registered property that doesn't inherit replaced by its initial value). Both were settled
@@ -1169,6 +1172,8 @@ function collectCustoms(el: Element, runtime: RuntimeMatch[], parent: Node | nul
       }
     }
   }
+  // The values a keyframe run shows replace the cascade's own before the dependencies resolve.
+  if (animated !== null) for (const [name, value] of animated) raw.set(name, value);
   const out = resolveCustoms(raw, inherited);
   checkRegistered(out, fromParent);
   return out;
@@ -2476,7 +2481,11 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
     const runtime = test !== null ? runtimeMatches(test, el.pseudoKind) : [];
     // Custom properties inherit, and the element's own declarations override them; every var()
     // resolves against the settled cascade, so this comes before any declaration is applied.
-    el.cprops = collectCustoms(el, runtime, parent);
+    // A keyframe may animate a custom property: its value takes the place of the cascade's
+    // before custom properties resolve, so `--derived: var(--value)` and `color: var(--value)`
+    // both see the animated value in this pass.
+    const animated = animatedCustoms(el);
+    el.cprops = collectCustoms(el, runtime, parent, animated);
     // The cascade, in order: normal rules, the inline style's normal declarations, important
     // rules, then the inline style's important declarations (which beat author !important).
     // Runtime sheets are later in the document than the compiled ones, so their rules apply
@@ -2728,6 +2737,13 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
     (sv[P.P_POSITION] === P.POS_STATIC || sv[P.P_POSITION] === P.POS_RELATIVE)) {
     sv[P.P_POSITION] = P.POS_ABSOLUTE;
   }
+  // CSS Display 3: `display: contents` computes to block on a top-layer element and on its
+  // ::backdrop: the top layer's own box replaces the children's.
+  if (!el.isTextNode && sv[P.P_DISPLAY] === P.D_CONTENTS &&
+    ((el.pseudoKind === P.PE_NONE && isInTopLayer(el)) ||
+     (el.pseudoKind === P.PE_BACKDROP && el.parentElement !== null && isInTopLayer(el.parentElement)))) {
+    sv[P.P_DISPLAY] = P.D_BLOCK;
+  }
   // An absolutely positioned box is blockified (except for a flex container, which stays flex).
   if (!el.isTextNode && (sv[P.P_POSITION] === P.POS_ABSOLUTE || sv[P.P_POSITION] === P.POS_FIXED)) {
     if (isInlineLevelDisplay(sv[P.P_DISPLAY])) {
@@ -2880,7 +2896,9 @@ function styleDescendants(el: Node, parent: Node | null, prepassEntry: PrepassNo
 /** Turned off by NATIVE_INHERITED_ONLY=0, to measure (and check pixels) with and without it. */
 const inheritedFastPathOn = process.env.NATIVE_INHERITED_ONLY !== "0";
 
-/** The properties whose change is painted and nothing else, made once from their names. */
+/** The properties whose change a box's descendants cannot see: painted values, and the ones that
+ *  move the box without inheriting. A write that moves only between these leaves every descendant's
+ *  own cascade what it was, so only the box is styled again. */
 let paintOnlyCache: Uint8Array | null = null;
 
 function paintOnlyTable(): Uint8Array {
@@ -2894,7 +2912,10 @@ function paintOnlyTable(): Uint8Array {
       n === "filter" || n === "backdrop-filter" || n === "mix-blend-mode" || n === "isolation" ||
       n.startsWith("mask") || n.startsWith("clip-path") || n.startsWith("outline") ||
       n.startsWith("text-decoration") || n.startsWith("text-emphasis") ||
-      n === "cursor" || n === "pointer-events" || n === "user-select") paint[p] = 1;
+      n === "cursor" || n === "pointer-events" || n === "user-select" ||
+      // A transform reaches a descendant's corners through layout and not through its style: the
+      // box is laid out again, but no descendant's cascade changes.
+      n === "transform" || n === "translate" || n === "rotate" || n === "scale") paint[p] = 1;
   }
   paintOnlyCache = paint;
   return paint;
@@ -2933,6 +2954,16 @@ let ancestorClassNames: Set<string> | null = null;
 /** The document mode the chain index was built for: a quirks document folds class names. */
 let chainIndexQuirks = false;
 let ancestorChainsTestMore = false;
+/** Whether any rule in the page tests the `style` attribute, on its subject or in an ancestor
+ *  chain of a descendant selector. It is the only attribute a script's inline style write can
+ *  move, so it is the only one that decides whether descendants have to be styled again. */
+let styleAttrTested = false;
+
+/** The attribute name inside an encoded attribute test ("name<sep>op<sep>want"). */
+function attrTestName(enc: string): string {
+  const at = enc.indexOf(ATTR_SEP);
+  return at < 0 ? enc : enc.slice(0, at);
+}
 /**
  * The state bits a rule tests on a compound other than its subject — an ancestor or an earlier
  * sibling — so a move of one of them can change what an element's descendants or later siblings
@@ -2950,6 +2981,7 @@ function ensureChainIndex(): void {
   chainIndexQuirks = foldNames;
   ancestorClassNames = null;
   ancestorChainsTestMore = false;
+  styleAttrTested = false;
   ancestorStates = 0;
   notStates = 0;
   for (let r = 0; r < tables.ruleNots.length; r++) {
@@ -2982,8 +3014,26 @@ function ensureChainIndex(): void {
       // checked against it.
       for (const link of tables.chainClassPrefixes[r]) if (link.length > 0) { ancestorChainsTestMore = true; break; }
     }
+    if (r < tables.ruleAttrs.length) {
+      for (const enc of tables.ruleAttrs[r]) if (attrTestName(enc) === "style") { styleAttrTested = true; break; }
+    }
     if (r < tables.chainAttrs.length) {
-      for (const attrs of tables.chainAttrs[r]) if (attrs.length > 0) { ancestorChainsTestMore = true; break; }
+      for (const attrs of tables.chainAttrs[r]) if (attrs.length > 0) {
+        ancestorChainsTestMore = true;
+        for (const enc of attrs) if (attrTestName(enc) === "style") { styleAttrTested = true; break; }
+      }
+    }
+    // A :not() argument tests an attribute just as a plain test does, and an inline style write
+    // is exactly what `:not([style])` can see, so those tests count here too.
+    if (r < tables.chainNots.length) {
+      for (const nots of tables.chainNots[r]) for (const enc of nots) {
+        if (attrTestName(enc) === "style") { styleAttrTested = true; break; }
+      }
+    }
+    if (r < tables.chainNotSels.length) {
+      for (const sels of tables.chainNotSels[r]) for (const t of sels) {
+        if (t.indexOf("[style") >= 0) styleAttrTested = true;
+      }
     }
     if (r < tables.chainLang.length) {
       for (const langs of tables.chainLang[r]) if (langs.length > 0) { ancestorChainsTestMore = true; break; }
@@ -3051,8 +3101,9 @@ function descendantsCanSeeChange(el: Element, ident: IdentityChange, stateDelta:
   // can change what a rule below it matches even when the root's own style did not move.
   if (chainNthOfRulesExist()) return true;
   ensureChainIndex();
-  // An inline style is an attribute too: a page whose chains test attributes may look for it.
-  if (el.styleDecl !== null && ancestorChainsTestMore) return true;
+  // An inline style is an attribute too, and only a rule that tests the style attribute can match
+  // one, on this element or in an ancestor chain below it.
+  if (el.styleDecl !== null && styleAttrTested) return true;
   if (ident.classes !== null && ident.classes.length > 0) {
     if (ancestorChainsTestMore) return true;
     if (ancestorClassNames !== null) {
