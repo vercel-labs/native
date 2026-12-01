@@ -330,6 +330,31 @@ export interface RoundRectRadius {
  */
 export type RoundRectRadii = number | RoundRectRadius | Array<number | RoundRectRadius>;
 
+/** sequence<unrestricted double> for an IDL argument: the value has to be an object with an
+ *  iterator, and each item converts with ToNumber. A string, a number, a boolean, null, a plain
+ *  object and an array-like without an iterator are all TypeErrors, as a browser's conversion
+ *  gives them; an array, a typed array, a Set and a generator are sequences. */
+function toDoubleSequence(value: any, method: string): number[] {
+  const refuse = new TypeError("Failed to execute '" + method + "' on 'CanvasRenderingContext2D': The provided value cannot be converted to a sequence.");
+  if (value === null || value === undefined) throw refuse;
+  const type = typeof value;
+  if (type !== "object" && type !== "function") throw refuse;
+  const out: number[] = [];
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) out.push(Number(value[i]));
+    return out;
+  }
+  const iterator = value[Symbol.iterator];
+  if (typeof iterator !== "function") throw refuse;
+  const steps: any = (iterator as any).call(value);
+  let step: any = steps.next();
+  while (step.done !== true) {
+    out.push(Number(step.value));
+    step = steps.next();
+  }
+  return out;
+}
+
 export class CanvasRenderingContext2D {
   get [Symbol.toStringTag](): string { return "CanvasRenderingContext2D"; }
   /** The host bitmap; paint draws it wherever the element is. */
@@ -513,17 +538,9 @@ export class CanvasRenderingContext2D {
    *  kept as given (the host strokes it solid). A value that cannot convert to a sequence is a
    *  TypeError, as WebIDL's sequence conversion has it. */
   setLineDash(segments: any): void {
-    if (segments === null || segments === undefined || (typeof segments !== "object" && typeof segments !== "string")) {
-      throw new TypeError("Failed to execute 'setLineDash' on 'CanvasRenderingContext2D': The provided value cannot be converted to a sequence.");
-    }
-    const length = Number(segments.length);
-    if (!isFinite(length) || length < 0) {
-      throw new TypeError("Failed to execute 'setLineDash' on 'CanvasRenderingContext2D': The provided value cannot be converted to a sequence.");
-    }
-    const count = Math.floor(length);
+    const values = toDoubleSequence(segments, "setLineDash");
     const list: number[] = [];
-    for (let i = 0; i < count; i++) {
-      const value = Number(segments[i]);
+    for (const value of values) {
       if (!isFinite(value) || value < 0) return;
       list.push(value);
     }
