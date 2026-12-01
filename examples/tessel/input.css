@@ -652,6 +652,12 @@ body {
   color: #6fcf8e;
 }
 
+.edit span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .edit.new {
   color: #f1efea;
 }

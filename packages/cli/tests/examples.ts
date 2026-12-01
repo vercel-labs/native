@@ -204,12 +204,12 @@ const EXAMPLES: { [name: string]: Example } = {
   },
   tessel: {
     open: "frame 0 | frame 16",
-    // The agent's edit streams from the frame clock: the caret starts on line 20, and four
-    // seconds on the hunk's twelve lines are written and the plan has moved to the tests. R
+    // The agent's edit streams from the frame clock: the caret starts on line 20 of send.ts, and
+    // twelve seconds on both hunks are written, the test file is open and the suite has run. R
     // replays the stream, but an r typed into the steer field belongs to the field: the stream
     // stays where it ended. Pressed outside the field, it starts over.
-    steps: "frame 0 | frame 16 | print #place | frame 600 | frame 4000 | frame 4016 | print #place | print [data-current] [data-slot=timeline-title] | click #steer | type r | frame 4100 | frame 4900 | print #place | click #code | key r | frame 5000 | frame 5016 | print #place",
-    want: ["Ln 20, Col 1", "Ln 25, Col 4", "Update tests", "Ln 25, Col 4", "Ln 20, Col 1"],
+    steps: "frame 0 | frame 16 | print #place | frame 600 | frame 12000 | frame 12016 | print #place | print #written | print [data-current] [data-slot=timeline-title] | click #steer | type r | frame 12100 | frame 12900 | print #place | click #code | key r | frame 13000 | frame 13016 | print #place",
+    want: ["Ln 20, Col 1", "Ln 25, Col 4", "28 of 28", "Run suite", "Ln 25, Col 4", "Ln 20, Col 1"],
   },
   "ui-dashboard": {
     open: "frame 0 | frame 16",

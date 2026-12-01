@@ -2,9 +2,10 @@
 
 A code editor with an agent's edit streaming into the open file. The removed lines fold away,
 the added lines arrive in pieces behind a caret, each piece white at first and settling to its
-syntax colour, and placeholder rows stand in for the lines still to come. The agent panel follows
-along: plan steps, a token counter over a scrolling bar chart, the changed files, and a log of
-the lines written so far.
+syntax colour, and placeholder rows stand in for the lines still to come. When the file is done
+the agent opens the test file and writes the tests the same way, then runs the suite. The agent
+panel follows along: plan steps, a token counter over a scrolling bar chart, the changed files,
+and a log of the lines written so far.
 
 React 19 renders the window and Tailwind 4 builds the stylesheet. The file tree, the tabs, the
 plan, the edit log, the buttons and the field are `@ui-sdk/react` parts (`Tree`, `Tabs`,
@@ -20,7 +21,7 @@ value with `Intl.NumberFormat`, which the macOS runtime doesn't have yet.
 
 ```console
 $ node ../../packages/cli/compiler/cli.ts build . -o build/tessel
-$ NATIVE_STEPS='frame 0 | frame 16 | frame 1500 | frame 1516 | print #place' NATIVE_SNAPSHOT=tessel.png ./build/tessel
+$ NATIVE_STEPS='frame 0 | frame 16 | frame 1500 | frame 4500 | frame 4516 | print #place' NATIVE_SNAPSHOT=tessel.png ./build/tessel
 ```
 
 ## Styles

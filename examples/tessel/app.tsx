@@ -1,7 +1,8 @@
 // Tessel, a code editor with an agent's edit streaming into the open file: removed lines fold
-// away, added lines arrive token by token behind a caret, and the agent panel follows along with
-// its plan, a token counter and a log of the lines written. React renders the window, the parts
-// with behaviour come from the UI SDK, and the stream itself is drawn from one frame callback.
+// away, added lines arrive in pieces behind a caret, and when the file is done the agent opens
+// the test file and carries on there. The agent panel follows with its plan, a token counter and
+// a log of the lines written. React renders the window, the parts with behaviour come from the
+// UI SDK, and the stream itself is drawn from one frame callback.
 
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -13,68 +14,145 @@ import { Tabs, TabsList, TabsTab } from "@ui-sdk/react/tabs";
 import { Timeline, TimelineConnector, TimelineDescription, TimelineItem, TimelineMarker, TimelineTitle } from "@ui-sdk/react/timeline";
 import { Tree, TreeGroup, TreeItem, TreeItemLabel } from "@ui-sdk/react/tree";
 
-const BEFORE: string[] = [
-  'import { sleep } from "./timing";',
-  'import { HttpError, NetworkError, RetryError } from "./errors";',
-  'import type { Request, Result } from "./types";',
-  "",
-  "const MAX_ATTEMPTS = 5;",
-  "",
-  "// Sends one request, retrying when the failure may be transient.",
-  "export async function send(req: Request): Promise<Result> {",
-  "  let attempt = 0;",
-  "  let lastError: unknown;",
-  "",
-  "  while (attempt < MAX_ATTEMPTS) {",
-  "    try {",
-];
+// A file the agent edits: the lines above its hunk, the lines the hunk removes and adds, the
+// lines below, and how many of the added lines are already written when it opens.
+interface Doc {
+  name: string;
+  title: string;
+  before: string[];
+  removed: string[];
+  added: string[];
+  after: string[];
+  written: number;
+}
 
-const REMOVED: string[] = [
-  "      return await transport.post(req);",
-  "    } catch (err) {",
-  "      lastError = err;",
-  "      attempt += 1;",
-  "      await sleep(1000);",
-];
+const SEND: Doc = {
+  name: "send.ts",
+  title: "Backoff rewrite",
+  before: [
+    'import { sleep } from "./timing";',
+    'import { HttpError, RetryError } from "./http";',
+    'import type { Request, Result } from "./types";',
+    "",
+    "const MAX_ATTEMPTS = 5;",
+    "",
+    "// Sends a request, retrying transient failures.",
+    "export async function send(req: Request) {",
+    "  let attempt = 0;",
+    "  let lastError: unknown;",
+    "",
+    "  while (attempt < MAX_ATTEMPTS) {",
+    "    try {",
+  ],
+  removed: [
+    "      return await transport.post(req);",
+    "    } catch (err) {",
+    "      lastError = err;",
+    "      attempt += 1;",
+    "      await sleep(1000);",
+  ],
+  added: [
+    "      return await transport.post(req, signal);",
+    "    } catch (err) {",
+    "      if (!isRetryable(err)) throw err;",
+    "      lastError = err;",
+    "      attempt += 1;",
+    "      let base = Math.min(8000, 125 << attempt);",
+    "      const jitter = base * Math.random();",
+    "      const delay = Math.round(base + jitter);",
+    "      onRetry({ attempt, delay });",
+    "      await sleep(delay, signal);",
+    "    }",
+    "  }",
+  ],
+  after: [
+    "",
+    '  throw new RetryError("gave up", lastError);',
+    "}",
+    "",
+    "function isRetryable(err: unknown): boolean {",
+    "  if (err instanceof HttpError) {",
+    "    return err.status === 429 || err.retry;",
+    "  }",
+    "  return err instanceof TypeError;",
+    "}",
+    "",
+    "function onRetry(event: RetryEvent): void {",
+    '  metrics.count("send.retry", 1);',
+    '  metrics.timing("send.delay", event.delay);',
+    '  log.debug("retrying", event);',
+    "}",
+    "",
+  ],
+  written: 6,
+};
 
-const ADDED: string[] = [
-  "      return await transport.post(req, { signal });",
-  "    } catch (err) {",
-  "      if (!isRetryable(err)) throw err;",
-  "      lastError = err;",
-  "      attempt += 1;",
-  "      const base = Math.min(8000, 250 * 2 ** attempt);",
-  "      const jitter = base * (0.5 + Math.random() * 0.5);",
-  "      const delay = Math.round(base + jitter);",
-  "      onRetry({ attempt, delay, cause: err });",
-  "      await sleep(delay, { signal });",
-  "    }",
-  "  }",
-];
+const TESTS: Doc = {
+  name: "send.test.ts",
+  title: "Backoff tests",
+  before: [
+    'import { expect, test, vi } from "vitest";',
+    'import { HttpError } from "./http";',
+    'import { send } from "./send";',
+    "",
+    'test("returns the first success", async () => {',
+    "  const result = await send(request);",
+    "  expect(result.status).toBe(200);",
+    "});",
+    "",
+  ],
+  removed: [],
+  added: [
+    'test("backs off between attempts", async () => {',
+    "  vi.useFakeTimers();",
+    "  transport.fail(new HttpError(503), 3);",
+    "  const pending = send(request);",
+    "  await vi.advanceTimersByTimeAsync(250);",
+    "  expect(transport.calls).toBe(1);",
+    "  await vi.runAllTimersAsync();",
+    "  expect(transport.calls).toBe(4);",
+    "  expect((await pending).status).toBe(200);",
+    "});",
+    "",
+    'test("stops on a client error", async () => {',
+    "  transport.fail(new HttpError(404), 1);",
+    "  await expect(send(request)).rejects.toThrow();",
+    "  expect(transport.calls).toBe(1);",
+    "});",
+  ],
+  after: [
+    "",
+    'test("gives up after five tries", async () => {',
+    "  transport.fail(new HttpError(503), 9);",
+    "  await expect(send(request)).rejects.toThrow();",
+    "  expect(transport.calls).toBe(5);",
+    "});",
+    "",
+    'test("passes the signal through", async () => {',
+    "  const controller = new AbortController();",
+    "  const pending = send(request, controller);",
+    "  controller.abort();",
+    "  await expect(pending).rejects.toThrow();",
+    "});",
+    "",
+    'test("reports each retry", async () => {',
+    "  const seen = vi.spyOn(metrics, \"count\");",
+    "  transport.fail(new HttpError(503), 2);",
+    "  await send(request);",
+    "  expect(seen).toHaveBeenCalledTimes(2);",
+    "});",
+  ],
+  written: 0,
+};
 
-const AFTER: string[] = [
-  "",
-  '  throw new RetryError("send failed", { cause: lastError });',
-  "}",
-  "",
-  "function isRetryable(err: unknown): boolean {",
-  "  if (err instanceof HttpError) {",
-  "    return err.status === 429 || err.status >= 500;",
-  "  }",
-  "  return err instanceof NetworkError;",
-  "}",
-  "",
-  "function onRetry(event: RetryEvent): void {",
-  "  metrics.count(\"send.retry\", 1);",
-  "  metrics.timing(\"send.delay\", event.delay);",
-  "  log.debug(\"retrying\", event);",
-  "}",
-  "",
-];
+const DOCS: Doc[] = [SEND, TESTS];
 
-// The lines already written when the window opens, and the delay before the stream goes on.
-const WRITTEN = 6;
+// The delay before the stream goes on, the pause between the two files, and how long the
+// suite takes once the tests are written.
 const HOLD = 500;
+const SWITCH = 320;
+const SUITE = 24;
+const SUITE_STEP = 90;
 const ROW = 20;
 const GHOSTS = 4;
 const GHOST_OPACITY: number[] = [0.8, 0.55, 0.34, 0.18];
@@ -91,6 +169,7 @@ interface Token {
 
 interface Emit {
   at: number;
+  doc: number;
   line: number;
   text: string;
   kind: string;
@@ -190,24 +269,33 @@ function pieces(src: string): Token[] {
 }
 
 // When each piece lands: bursts of one to three, 16 to 48 ms apart, and a breath between lines.
+// The second file starts a moment after the first is done; `open` marks where it is opened.
 function schedule(): Emit[] {
   const random = seeded(20);
   const out: Emit[] = [];
   let at = 0;
-  for (let line = WRITTEN; line < ADDED.length; line++) {
-    const parts = pieces(ADDED[line]);
-    let i = 0;
-    while (i < parts.length) {
-      const burst = 1 + Math.floor(random() * 3);
-      for (let b = 0; b < burst && i < parts.length; b++) {
-        out.push({ at: at, line: line, text: parts[i].text, kind: parts[i].kind, end: false });
-        i++;
-      }
-      at += 16 + Math.floor(random() * 32);
+  for (let doc = 0; doc < DOCS.length; doc++) {
+    if (doc > 0) {
+      at += SWITCH;
+      out.push({ at: at, doc: doc, line: -1, text: "", kind: "open", end: false });
+      at += 160;
     }
-    at += 110 + Math.floor(random() * 60);
-    out.push({ at: at, line: line, text: "", kind: "", end: true });
-    at += 50;
+    const added = DOCS[doc].added;
+    for (let line = DOCS[doc].written; line < added.length; line++) {
+      const parts = pieces(added[line]);
+      let i = 0;
+      while (i < parts.length) {
+        const burst = 1 + Math.floor(random() * 3);
+        for (let b = 0; b < burst && i < parts.length; b++) {
+          out.push({ at: at, doc: doc, line: line, text: parts[i].text, kind: parts[i].kind, end: false });
+          i++;
+        }
+        at += 16 + Math.floor(random() * 32);
+      }
+      at += 110 + Math.floor(random() * 60);
+      out.push({ at: at, doc: doc, line: line, text: "", kind: "", end: true });
+      at += 50;
+    }
   }
   return out;
 }
@@ -238,6 +326,7 @@ function bones(line: HTMLElement, src: string): void {
   let indent = 0;
   while (indent < src.length && src[indent] === " ") indent++;
   line.appendChild(document.createTextNode(src.slice(0, indent)));
+  if (indent === src.length) return;
   for (const word of src.slice(indent).split(" ")) {
     const bone = el("i", "bone", "");
     bone.style.width = String(Math.min(64, 6 + word.length * 5)) + "px";
@@ -255,33 +344,33 @@ interface Editor {
   state: HTMLElement;
 }
 
-function ghost(index: number, opacity: number): HTMLElement {
-  const line = row("ln add ghost", String(BEFORE.length + index + 1), "+");
-  bones(line, ADDED[index]);
+function ghost(doc: Doc, index: number, opacity: number): HTMLElement {
+  const line = row("ln add ghost", String(doc.before.length + index + 1), "+");
+  bones(line, doc.added[index]);
   line.style.opacity = String(opacity);
   return line;
 }
 
-// Builds the file as it stands when the window opens: the hunk's first lines written, the
-// next one live and empty, and placeholders under it.
-function buildEditor(code: HTMLElement): Editor {
+// Builds a file as it stands when it opens: the hunk's first lines written, the next one live
+// and empty, and placeholders under it.
+function buildEditor(code: HTMLElement, doc: Doc): Editor {
   while (code.firstChild !== null) code.removeChild(code.firstChild);
-  for (let i = 0; i < BEFORE.length; i++) {
+  for (let i = 0; i < doc.before.length; i++) {
     const line = row("ln", String(i + 1), "");
-    fill(line, BEFORE[i]);
+    fill(line, doc.before[i]);
     code.appendChild(line);
   }
 
   const hunk = el("div", "hunk", "");
-  hunk.appendChild(el("b", "", "Backoff rewrite"));
-  hunk.appendChild(el("span", "plus", "+12"));
-  hunk.appendChild(el("span", "minus", "−5"));
+  hunk.appendChild(el("b", "", doc.title));
+  hunk.appendChild(el("span", "plus", "+" + String(doc.added.length)));
+  if (doc.removed.length > 0) hunk.appendChild(el("span", "minus", "−" + String(doc.removed.length)));
   const state = el("span", "", "streaming");
   hunk.appendChild(state);
   code.appendChild(hunk);
 
   const removed: HTMLElement[] = [];
-  for (const src of REMOVED) {
+  for (const src of doc.removed) {
     const line = row("ln del", "", "−");
     line.appendChild(el("span", "tx", src));
     code.appendChild(line);
@@ -290,20 +379,20 @@ function buildEditor(code: HTMLElement): Editor {
 
   const adds = el("div", "adds", "");
   const band = el("div", "band", "");
-  band.style.transform = "translateY(" + String(WRITTEN * ROW) + "px)";
+  band.style.transform = "translateY(" + String(doc.written * ROW) + "px)";
   adds.appendChild(band);
   const rows: HTMLElement[] = [];
   const caret = el("i", "caret", "");
-  for (let i = 0; i < ADDED.length && i <= WRITTEN + GHOSTS; i++) {
+  for (let i = 0; i < doc.added.length && i <= doc.written + GHOSTS; i++) {
     let line: HTMLElement;
-    if (i < WRITTEN) {
-      line = row("ln add", String(BEFORE.length + i + 1), "+");
-      fill(line, ADDED[i]);
-    } else if (i === WRITTEN) {
-      line = row("ln add live", String(BEFORE.length + i + 1), "+");
+    if (i < doc.written) {
+      line = row("ln add", String(doc.before.length + i + 1), "+");
+      fill(line, doc.added[i]);
+    } else if (i === doc.written) {
+      line = row("ln add live", String(doc.before.length + i + 1), "+");
       line.appendChild(caret);
     } else {
-      line = ghost(i, GHOST_OPACITY[i - WRITTEN - 1]);
+      line = ghost(doc, i, GHOST_OPACITY[i - doc.written - 1]);
     }
     adds.appendChild(line);
     rows.push(line);
@@ -311,9 +400,9 @@ function buildEditor(code: HTMLElement): Editor {
   code.appendChild(adds);
 
   const tail = el("div", "tail", "");
-  for (let i = 0; i < AFTER.length; i++) {
-    const line = row("ln", String(BEFORE.length + ADDED.length + i + 1), "");
-    fill(line, AFTER[i]);
+  for (let i = 0; i < doc.after.length; i++) {
+    const line = row("ln", String(doc.before.length + doc.added.length + i + 1), "");
+    fill(line, doc.after[i]);
     tail.appendChild(line);
   }
   code.appendChild(tail);
@@ -327,35 +416,35 @@ function indentOf(src: string): number {
 }
 
 // The minimap: one thin bar per line, in the colour of what the line is.
-function drawMinimap(canvas: HTMLCanvasElement, folded: number, written: number, live: number, shown: number): void {
+function drawMinimap(canvas: HTMLCanvasElement, doc: Doc, folded: number, live: number, shown: number): void {
   const ctx = canvas.getContext("2d")!;
   ctx.setTransform(2, 0, 0, 2, 0, 0);
   ctx.clearRect(0, 0, 42, 560);
   let y = 4;
   ctx.fillStyle = "rgba(214, 212, 207, 0.22)";
-  for (const src of BEFORE) {
+  for (const src of doc.before) {
     if (src.length > 0) ctx.fillRect(3 + indentOf(src) * 0.6, y, (src.length - indentOf(src)) * 0.6, 1.6);
     y += 4.2;
   }
   y += 4.2;
   ctx.fillStyle = "rgba(199, 123, 110, 0.6)";
-  for (let i = folded; i < REMOVED.length; i++) {
-    const src = REMOVED[i];
+  for (let i = folded; i < doc.removed.length; i++) {
+    const src = doc.removed[i];
     ctx.fillRect(3 + indentOf(src) * 0.6, y, (src.length - indentOf(src)) * 0.6, 1.6);
     y += 3.2;
   }
   for (let i = 0; i < shown; i++) {
-    const src = ADDED[i];
+    const src = doc.added[i];
     const x = 3 + indentOf(src) * 0.6;
     const width = (src.length - indentOf(src)) * 0.6;
-    if (i < written) {
+    if (i < live) {
       ctx.fillStyle = "rgba(111, 207, 142, 0.7)";
       ctx.fillRect(x, y, width, 1.6);
     } else if (i === live) {
       ctx.fillStyle = "rgba(111, 207, 142, 0.18)";
       ctx.fillRect(0, y - 3, 42, 8);
       ctx.fillStyle = "#6fcf8e";
-      ctx.fillRect(x, y, width, 2.4);
+      ctx.fillRect(x, y, Math.max(width, 3), 2.4);
     } else {
       ctx.fillStyle = "rgba(120, 120, 112, 0.6)";
       ctx.fillRect(x, y, width, 1.6);
@@ -363,7 +452,7 @@ function drawMinimap(canvas: HTMLCanvasElement, folded: number, written: number,
     y += 4.2;
   }
   ctx.fillStyle = "rgba(214, 212, 207, 0.22)";
-  for (const src of AFTER) {
+  for (const src of doc.after) {
     if (src.length > 0) ctx.fillRect(3 + indentOf(src) * 0.6, y, (src.length - indentOf(src)) * 0.6, 1.6);
     y += 4.2;
   }
@@ -390,18 +479,16 @@ function drawTokens(canvas: HTMLCanvasElement, elapsed: number): void {
   }
 }
 
-const STEPS = [
-  { title: "Read send.ts", note: "42 lines · 1 loop" },
-  { title: "Found fixed delay", note: "sleep(1000) on line 18" },
-  { title: "Rewriting backoff", note: "" },
-  { title: "Update tests", note: "send.test.ts" },
-  { title: "Run suite", note: "" },
-];
+const STEPS: string[] = ["Read send.ts", "Found fixed delay", "Rewriting backoff", "Update tests", "Run suite"];
+const TOTAL = SEND.added.length + TESTS.added.length;
 
 function App() {
-  // How many of the hunk's lines are written, and whether the agent has moved on to the tests.
-  const [written, setWritten] = useState(WRITTEN);
-  const [testing, setTesting] = useState(false);
+  // Which file is open, how many of each hunk's lines are written, and how many tests of the
+  // suite have passed (-1 until it starts).
+  const [open, setOpen] = useState(0);
+  const [sent, setSent] = useState(SEND.written);
+  const [tested, setTested] = useState(TESTS.written);
+  const [passed, setPassed] = useState(-1);
 
   useEffect(() => {
     const code = document.getElementById("code")!;
@@ -410,46 +497,61 @@ function App() {
     const count = document.getElementById("count")!;
     const place = document.getElementById("place")!;
     const emits = schedule();
+    const finish = emits[emits.length - 1].at;
 
-    let editor = buildEditor(code);
+    let doc = SEND;
+    let editor = buildEditor(code, doc);
     let start = -1;
     let next = 0;
     let folded = 0;
-    let live = WRITTEN;
+    let live = doc.written;
     let column = 0;
+    let suite = -1;
     let fresh: HTMLElement[] = [];
     let settle: HTMLElement[] = [];
     let appear: HTMLElement[] = [];
     let slide = false;
     let handle = 0;
 
-    function reset(): void {
-      editor = buildEditor(code);
-      start = -1;
-      next = 0;
+    function show(index: number): void {
+      doc = DOCS[index];
+      editor = buildEditor(code, doc);
       folded = 0;
-      live = WRITTEN;
+      live = doc.written;
       column = 0;
       fresh = [];
       settle = [];
       appear = [];
       slide = false;
-      setWritten(WRITTEN);
-      setTesting(false);
-      place.textContent = "Ln " + String(BEFORE.length + WRITTEN + 1) + ", Col 1";
+      drawMinimap(minimap, doc, 0, live, editor.rows.length);
     }
 
-    function endLine(line: number): void {
-      const done = editor.rows[line];
-      done.className = "ln add";
-      if (line + 1 >= ADDED.length) {
+    function reset(): void {
+      show(0);
+      start = -1;
+      next = 0;
+      suite = -1;
+      setOpen(0);
+      setSent(SEND.written);
+      setTested(TESTS.written);
+      setPassed(-1);
+      place.textContent = "Ln " + String(SEND.before.length + SEND.written + 1) + ", Col 1";
+    }
+
+    function wrote(index: number, lines: number): void {
+      if (index === 0) setSent(lines);
+      else setTested(lines);
+    }
+
+    function endLine(index: number, line: number): void {
+      editor.rows[line].className = "ln add";
+      if (line + 1 >= doc.added.length) {
         editor.caret.remove();
         editor.band.style.opacity = "0";
         editor.state.textContent = "ready";
-        place.textContent = "Ln " + String(BEFORE.length + ADDED.length) + ", Col " + String(ADDED[line].length + 1);
-        live = ADDED.length;
-        setWritten(ADDED.length);
-        setTesting(true);
+        place.textContent = "Ln " + String(doc.before.length + doc.added.length) + ", Col " + String(doc.added[line].length + 1);
+        live = doc.added.length;
+        wrote(index, doc.added.length);
         return;
       }
       live = line + 1;
@@ -464,8 +566,8 @@ function App() {
         editor.rows[i].style.opacity = String(GHOST_OPACITY[i - live - 1]);
       }
       // One more placeholder comes into view under the last, and the file below makes room.
-      if (editor.rows.length < ADDED.length && editor.rows.length <= live + GHOSTS) {
-        const more = ghost(editor.rows.length, 0);
+      if (editor.rows.length < doc.added.length && editor.rows.length <= live + GHOSTS) {
+        const more = ghost(doc, editor.rows.length, 0);
         editor.adds.appendChild(more);
         editor.rows.push(more);
         appear.push(more);
@@ -473,7 +575,7 @@ function App() {
         editor.tail.style.transform = "translateY(" + String(-ROW) + "px)";
         slide = true;
       }
-      setWritten(live);
+      wrote(index, live);
     }
 
     function frame(time: number): void {
@@ -499,7 +601,7 @@ function App() {
       if (elapsed < 0) return;
 
       let changed = false;
-      while (folded < REMOVED.length && elapsed >= folded * 180) {
+      while (folded < doc.removed.length && elapsed >= folded * 180) {
         editor.removed[folded].className = "ln del gone";
         folded++;
         changed = true;
@@ -507,20 +609,32 @@ function App() {
       while (next < emits.length && emits[next].at <= elapsed) {
         const emit = emits[next];
         next++;
-        if (emit.end) {
-          endLine(emit.line);
+        if (emit.kind === "open") {
+          show(emit.doc);
+          setOpen(emit.doc);
+        } else if (emit.end) {
+          endLine(emit.doc, emit.line);
           changed = true;
-          continue;
+        } else {
+          const span = el("span", "tok fresh " + emit.kind, emit.text);
+          editor.rows[emit.line].insertBefore(span, editor.caret);
+          fresh.push(span);
+          column += emit.text.length;
         }
-        const span = el("span", "tok fresh " + emit.kind, emit.text);
-        editor.rows[emit.line].insertBefore(span, editor.caret);
-        fresh.push(span);
-        column += emit.text.length;
       }
-      if (live < ADDED.length) {
-        place.textContent = "Ln " + String(BEFORE.length + live + 1) + ", Col " + String(column + 1);
+      if (live < doc.added.length) {
+        place.textContent = "Ln " + String(doc.before.length + live + 1) + ", Col " + String(column + 1);
       }
-      if (changed) drawMinimap(minimap, folded, live, live, editor.rows.length);
+      if (changed) drawMinimap(minimap, doc, folded, live, editor.rows.length);
+
+      // The suite runs once the tests are written: a test passes every 90 ms.
+      if (elapsed >= finish) {
+        const now = Math.min(SUITE, Math.floor((elapsed - finish) / SUITE_STEP));
+        if (now !== suite) {
+          suite = now;
+          setPassed(now);
+        }
+      }
     }
 
     // R replays the stream, unless the key is being typed into a field.
@@ -530,7 +644,7 @@ function App() {
       if (event.key === "r" || event.key === "R") reset();
     }
 
-    drawMinimap(minimap, 0, WRITTEN, WRITTEN, editor.rows.length);
+    drawMinimap(minimap, doc, 0, live, editor.rows.length);
     drawTokens(bars, 0);
     handle = window.requestAnimationFrame(frame);
     window.addEventListener("keydown", onKey);
@@ -544,29 +658,49 @@ function App() {
   useEffect(() => {
     const viewport = document.getElementById("edits");
     if (viewport !== null) viewport.scrollTop = viewport.scrollHeight;
-  }, [written]);
+  }, [sent, tested]);
 
-  const edits: number[] = [];
-  for (let i = 0; i < written; i++) edits.push(i);
-  const line = written < ADDED.length ? written + 1 : ADDED.length;
+  const file = DOCS[open].name;
+  const testing = sent >= SEND.added.length;
+  const running = passed >= 0;
+  const current = running ? 4 : testing ? 3 : 2;
+  const edits: { key: string; number: number; text: string }[] = [];
+  for (let i = 0; i < sent; i++) edits.push({ key: "s" + String(i), number: SEND.before.length + i + 1, text: SEND.added[i].trim() });
+  for (let i = 0; i < tested; i++) edits.push({ key: "t" + String(i), number: TESTS.before.length + i + 1, text: TESTS.added[i].trim() });
+
+  function note(index: number): string {
+    if (index === 0) return "42 lines · 1 loop";
+    if (index === 1) return "sleep(1000) on line 18";
+    if (index === 2) {
+      if (testing) return "12 lines · send.ts";
+      return "line " + String(SEND.before.length + sent + 1) + " · " + String(sent + 1) + " of 12";
+    }
+    if (index === 3) {
+      if (running) return "16 lines · send.test.ts";
+      if (!testing) return "send.test.ts";
+      return "line " + String(TESTS.before.length + Math.min(tested + 1, TESTS.added.length)) + " · " + String(Math.min(tested + 1, TESTS.added.length)) + " of 16";
+    }
+    if (!running) return "";
+    return passed >= SUITE ? "24 passed" : String(passed) + " of 24 passed";
+  }
 
   return (
     <div className="app">
       <div className="bar"></div>
-      <div className="title">relay-client<span>send.ts</span></div>
+      <div className="title">relay-client<span>{file}</span></div>
       <Button className="cmd"><span>Search or ask</span><span className="kbd">⌘K</span></Button>
       <div className="branch"><i className="dot"></i>retry-backoff</div>
 
       <nav className="tree">
         <div className="label">Source</div>
-        <Tree aria-label="Source" defaultValue="send.ts" defaultExpanded={["transport", "queue", "tests"]}>
+        <Tree aria-label="Source" value={file} defaultExpanded={["transport", "queue", "tests"]}>
           <TreeItem value="transport">
             <TreeItemLabel>transport</TreeItemLabel>
             <TreeGroup>
-              <TreeItem value="send.ts"><TreeItemLabel><i className="leaf"></i>send.ts<span className="note plus">+{written}</span></TreeItemLabel></TreeItem>
+              <TreeItem value="send.ts"><TreeItemLabel><i className="leaf"></i>send.ts<span className="note plus">+{sent}</span></TreeItemLabel></TreeItem>
               <TreeItem value="timing.ts"><TreeItemLabel><i className="leaf"></i>timing.ts</TreeItemLabel></TreeItem>
               <TreeItem value="types.ts"><TreeItemLabel><i className="leaf"></i>types.ts</TreeItemLabel></TreeItem>
-              <TreeItem value="errors.ts"><TreeItemLabel><i className="leaf"></i>errors.ts</TreeItemLabel></TreeItem>
+              <TreeItem value="http.ts"><TreeItemLabel><i className="leaf"></i>http.ts</TreeItemLabel></TreeItem>
             </TreeGroup>
           </TreeItem>
           <TreeItem value="queue">
@@ -579,7 +713,7 @@ function App() {
           <TreeItem value="tests">
             <TreeItemLabel>tests</TreeItemLabel>
             <TreeGroup>
-              <TreeItem value="send.test.ts"><TreeItemLabel><i className="leaf"></i>send.test.ts<span className={testing ? "note plus" : "note"}>{testing ? "now" : "next"}</span></TreeItemLabel></TreeItem>
+              <TreeItem value="send.test.ts"><TreeItemLabel><i className="leaf"></i>send.test.ts<span className={testing ? "note plus" : "note"}>{testing ? "+" + String(tested) : "next"}</span></TreeItemLabel></TreeItem>
               <TreeItem value="queue.test.ts"><TreeItemLabel><i className="leaf"></i>queue.test.ts</TreeItemLabel></TreeItem>
             </TreeGroup>
           </TreeItem>
@@ -588,7 +722,7 @@ function App() {
         </Tree>
       </nav>
 
-      <Tabs defaultValue="send.ts">
+      <Tabs value={file}>
         <TabsList aria-label="Open files">
           <TabsTab value="send.ts"><i className="dot"></i>send.ts</TabsTab>
           <TabsTab value="types.ts">types.ts</TabsTab>
@@ -607,17 +741,15 @@ function App() {
         <div className="ask">Make retries exponential with jitter, and stop on errors that can’t succeed.</div>
 
         <Timeline aria-label="Plan">
-          {STEPS.map((step, index) => {
-            const current = testing ? 3 : 2;
+          {STEPS.map((title, index) => {
             const status = index < current ? "complete" : index === current ? "current" : "upcoming";
-            let note = step.note;
-            if (index === 2) note = testing ? "12 lines · send.ts" : "line " + String(BEFORE.length + line) + " · " + String(line) + " of 12";
+            const text = note(index);
             return (
-              <TimelineItem key={step.title} status={status}>
+              <TimelineItem key={title} status={status}>
                 <TimelineMarker />
                 {index < STEPS.length - 1 && <TimelineConnector />}
-                <TimelineTitle>{step.title}</TimelineTitle>
-                {note !== "" && <TimelineDescription>{note}</TimelineDescription>}
+                <TimelineTitle>{title}</TimelineTitle>
+                {text !== "" && <TimelineDescription>{text}</TimelineDescription>}
               </TimelineItem>
             );
           })}
@@ -633,8 +765,8 @@ function App() {
         <Separator />
         <div className="card">
           <div className="label"><span>Changes</span><span>2 files</span></div>
-          <div className="file" style={{ marginTop: "6px" }}>send.ts<span><span className="plus">+{written}</span><span className="minus">−5</span></span></div>
-          <div className={testing ? "file" : "file idle"}>send.test.ts<span className={testing ? "plus" : ""}>{testing ? "writing" : "queued"}</span></div>
+          <div className="file" style={{ marginTop: "6px" }}>send.ts<span><span className="plus">+{sent}</span><span className="minus">−5</span></span></div>
+          <div className={testing ? "file" : "file idle"}>send.test.ts<span className={testing ? "plus" : ""}>{testing ? "+" + String(tested) : "queued"}</span></div>
         </div>
 
         <Separator />
@@ -643,18 +775,18 @@ function App() {
           <div role="progressbar" aria-label="Context used" aria-valuemin={0} aria-valuemax={100} aria-valuenow={18} className="progress">
             <div className="progress-fill" style={{ width: "18%" }}></div>
           </div>
-          <div className="chips"><span className="kbd">send.ts</span><span className="kbd">errors.ts</span><span className="kbd">timing.ts</span></div>
+          <div className="chips"><span className="kbd">send.ts</span><span className="kbd">http.ts</span><span className="kbd">timing.ts</span></div>
         </div>
 
         <Separator />
         <div className="edits">
-          <div className="label"><span>Edits</span><span>{written} of 12</span></div>
+          <div className="label"><span>Edits</span><span id="written">{sent + tested} of {TOTAL}</span></div>
           <ScrollArea>
             <ScrollAreaViewport id="edits" role="log" aria-label="Edits">
               <ScrollAreaContent>
-                {edits.map((index) => (
-                  <div key={index} className={index === written - 1 ? "edit new" : "edit"}>
-                    <i>{BEFORE.length + index + 1}</i><b>+</b>{ADDED[index].trim()}
+                {edits.map((edit, index) => (
+                  <div key={edit.key} className={index === edits.length - 1 ? "edit new" : "edit"}>
+                    <i>{edit.number}</i><b>+</b><span>{edit.text}</span>
                   </div>
                 ))}
               </ScrollAreaContent>
