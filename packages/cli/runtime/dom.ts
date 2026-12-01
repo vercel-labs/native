@@ -4081,6 +4081,9 @@ export function clearLiveCollections(): void {
   // The labels lists a page handed out belong to that page: a runner's next page starts with
   // none, so a previous page's controls are not retained and refreshed on every mutation.
   labelLists.clear();
+  // A page's options collections are the page's too: the next page's selects make their own, and
+  // a previous page's are not refreshed on its mutations.
+  optionCollections.clear();
 }
 
 /**
