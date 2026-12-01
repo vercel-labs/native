@@ -2501,6 +2501,10 @@ function appInfoFor(htmlPath: string, bundled: boolean): AppInfo | null {
 }
 
 export async function build(input: string, out: string | null, dev: boolean = false, release: boolean = false): Promise<BuildResult> {
+  // Tests that build through the compiler opt into the fast dev path: the CI test jobs set
+  // NATIVE_TEST_DEV=1 so a compiled test links the cached object shards and compiles at -O0,
+  // as `native dev` does. A release build still wins, so packaging tests keep their posture.
+  if (process.env["NATIVE_TEST_DEV"] === "1" && !release) dev = true;
   const t0 = performance.now();
   const htmlPath = htmlPathOf(input);
   const appDir = dirname(htmlPath);

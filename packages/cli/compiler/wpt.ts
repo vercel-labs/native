@@ -4,6 +4,8 @@
 //   native wpt run [dir...] [options]   run tests under the given WPT directories
 //   native wpt show <test>              render one test, its reference and their diff into a PNG
 //       --filter <regex>   only tests whose path matches
+//       --shard i/n        run only this shard of the sorted runnable pages, as 1/4
+//       --smoke <fraction> run a deterministic sample of each directory, as 0.2
 //       --batch <n>        pages per compiled runner binary (default 50)
 //       --jobs <n>         batches built and run in parallel (default: CPU count - 2, at most 8)
 //       --out <file>       results JSON (default wpt/results.json)
@@ -22,6 +24,7 @@ import { deflateSync } from "node:zlib";
 import { createHash } from "node:crypto";
 import { Diagnostics, type Diagnostic } from "./diagnostics.ts";
 import { WPT_REVISION } from "./wpt-pin.ts";
+import { parseShard, parseSmoke, keepResult, shardPages, smokePages } from "./wpt-select.ts";
 import { applyHostLink, buildTarget, hostCommonCompileCommand, hostCompileCommand, hostCompositorCompileCommand, hostSource, hostSources, hostSourceDigest, isCompositorBackend, prepareMetalShaders, MACOS } from "./native-host.ts";
 import { compileApp, type CompiledApp } from "./compile.ts";
 import { TABLE_FIELDS as FIELDS } from "./fields.ts";
@@ -1247,23 +1250,50 @@ function fetch(): void {
   process.exit(0);
 }
 
-async function run(args: string[]): Promise<void> {
-  if (!existsSync(WPT)) {
-    console.error(`native wpt: no WPT checkout at ${WPT}; run 'native wpt fetch' first`);
-    process.exit(1);
+async function run(rawArgs: string[]): Promise<void> {
+  // `--name=value` is the same option as `--name value`. Expand it first, so a value never ends up
+  // treated as a directory and an option is never silently ignored.
+  const args: string[] = [];
+  for (const arg of rawArgs) {
+    const match = /^(--[^=]+)=(.*)$/.exec(arg);
+    if (match === null) args.push(arg);
+    else args.push(match[1], match[2]);
   }
-  // A run cannot build a single page without its compiler, so it says so before it starts
-  // instead of reporting every page of every batch as a build failure.
-  requireScriptc();
-  const opt = (name: string) => {
+  const usage = (message: string): never => {
+    console.error(`native wpt: ${message}`);
+    process.exit(2);
+  };
+  const opt = (name: string): string | undefined => {
     const i = args.indexOf(name);
     if (i < 0) return undefined;
-    const v = args[i + 1];
+    const value = args[i + 1];
+    if (value === undefined || value.startsWith("--")) usage(`${name} needs a value`);
     args.splice(i, 2);
-    return v;
+    return value;
+  };
+  const flag = (name: string): boolean => {
+    const i = args.indexOf(name);
+    if (i < 0) return false;
+    args.splice(i, 1);
+    return true;
   };
   const filter = opt("--filter");
   const set = opt("--set");
+  const shard = (() => {
+    try {
+      return parseShard(opt("--shard"));
+    } catch (error) {
+      return usage((error as Error).message);
+    }
+  })();
+  const smoke = (() => {
+    try {
+      return parseSmoke(opt("--smoke"));
+    } catch (error) {
+      return usage((error as Error).message);
+    }
+  })();
+  const verbose = flag("--verbose");
   const extended = set === "extended" || process.env.NATIVE_WPT_EXTENDED === "1";
   // The default batch is ten pages. A runner holds all of its pages in one program, and the dev
   // build of that program holds a few gigabytes per page group; fifty pages makes a compiler of
@@ -1288,7 +1318,16 @@ async function run(args: string[]): Promise<void> {
   // The committed results are the macOS host's. A Linux run writes its own file instead of
   // overwriting them.
   const outFile = resolve(opt("--out") ?? join(ROOT, "wpt", MACOS ? "results.json" : "results-linux.json"));
-  const verbose = args.includes("--verbose");
+  // Everything left must be a directory. A stray option is a mistake, not something to run the
+  // whole suite for: fail closed.
+  for (const arg of args) if (arg.startsWith("--")) usage(`unknown option ${arg}`);
+  if (!existsSync(WPT)) {
+    console.error(`native wpt: no WPT checkout at ${WPT}; run 'native wpt fetch' first`);
+    process.exit(1);
+  }
+  // A run cannot build a single page without its compiler, so it says so before it starts
+  // instead of reporting every page of every batch as a build failure.
+  requireScriptc();
   const dirs = args.filter((a) => !a.startsWith("--"));
   // No directory named: the default set, plus the extended one for a full run.
   if (dirs.length === 0 && extended) dirs.push(...DEFAULT_DIRS, ...EXTENDED_DIRS);
@@ -1307,7 +1346,7 @@ async function run(args: string[]): Promise<void> {
     process.exit(1);
   }
   const results: Result[] = [];
-  const runnable: { test: Test; page: Page; matchRefs: Page[]; mismatchRefs: Page[] }[] = [];
+  let runnable: { test: Test; page: Page; matchRefs: Page[]; mismatchRefs: Page[] }[] = [];
   for (const f of files.sort()) {
     if (filter && !new RegExp(filter).test(relative(WPT, f))) continue;
     const c = classify(f);
@@ -1371,6 +1410,24 @@ async function run(args: string[]): Promise<void> {
       continue;
     }
     runnable.push({ test: c, page: p, matchRefs, mismatchRefs });
+  }
+
+  // A CI job runs one slice of the suite: a smoke sample of every selected directory, one shard of
+  // the pages, or both. The sample and shards only reorder and cut the runnable list, so the pages
+  // one job runs are the same whichever machine runs it. Results for pages this job did not select
+  // are dropped with them, so a skipped page elsewhere in the suite cannot look like a failure in
+  // this job's report.
+  if (smoke !== null) {
+    runnable = smokePages(runnable, (r) => r.test.path, dirs.length > 0 ? dirs : DEFAULT_DIRS, smoke);
+  }
+  if (shard.count > 1) runnable = shardPages(runnable, (r) => r.test.path, shard);
+  if (smoke !== null || shard.count > 1) {
+    const selected = new Set(runnable.map((r) => r.test.path));
+    // Runnable pages are the slice; a frontend error or crash is not runnable and must survive
+    // every slice, or a shard would silently drop the compiler failures this run exists to report.
+    for (let at = results.length - 1; at >= 0; at--) {
+      if (!keepResult(results[at].path, results[at].status, selected)) results.splice(at, 1);
+    }
   }
 
   // Unique pages to render (references are shared between tests).
@@ -1721,7 +1778,7 @@ export async function main(args: string[]): Promise<void> {
   else if (sub === "run") await run(args.slice(1));
   else if (sub === "show") await show(args.slice(1));
   else {
-    console.error("usage: native wpt <fetch|run|show> [dir...] [--set extended] [--filter re] [--batch n] [--jobs n] [--out file] [--verbose]");
+    console.error("usage: native wpt <fetch|run|show> [dir...] [--set extended] [--filter re] [--shard i/n] [--smoke fraction] [--batch n] [--jobs n] [--out file] [--verbose]");
     console.error("  --set extended (or NATIVE_WPT_EXTENDED=1) adds the html dirs a full run measures");
     process.exit(2);
   }
