@@ -13093,15 +13093,17 @@ export function isInTopLayer(el: Node): boolean {
 export function requestClose(): boolean {
   for (let i = topLayer.length - 1; i >= 0; i--) {
     const el = topLayer[i];
+    // A dialog element can carry the popover attribute too: what the top layer holds is then its
+    // popover, whose close request is the light dismiss, not the dialog's close steps.
+    if ((el.state & P.S_POPOVER_OPEN) !== 0 && el.popover === "auto") {
+      hidePopoverNow(el);
+      return true;
+    }
     if (el instanceof HTMLDialogElement) {
       if (!el.open || MODAL_DIALOGS.get(el) !== true) continue;
       // A listener that cancels the cancel event keeps the dialog open, and the request is spent.
       if (!dispatch(trusted(new Event("cancel", { cancelable: true })), el)) return true;
       el.close("");
-      return true;
-    }
-    if ((el.state & P.S_POPOVER_OPEN) !== 0 && el.popover === "auto") {
-      hidePopoverNow(el);
       return true;
     }
   }

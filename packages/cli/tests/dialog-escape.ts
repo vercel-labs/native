@@ -22,14 +22,18 @@ dialog { width: 240px; }
 <button id="open-manual">manual</button>
 <button id="close-nonmodal">close</button>
 <button id="close-manual">close manual</button>
+<button id="open-pd">popover dialog</button>
 <dialog id="d1">
   <button id="guard">guard</button>
   <button id="inner">inner</button>
   <button id="menu-in-dialog">menu</button>
+  <button id="pd-in-dialog">popover dialog</button>
   <dialog id="d2"></dialog>
 </dialog>
 <div id="menu" popover>menu</div>
 <div id="manual" popover="manual">manual</div>
+<dialog id="pd" popover>popover dialog</dialog>
+<span id="pd-state">closed</span>
 <script src="app.ts"></script>
 </body></html>`;
 
@@ -39,6 +43,7 @@ var d1 = document.getElementById("d1") as HTMLDialogElement;
 var d2 = document.getElementById("d2") as HTMLDialogElement;
 var menu = document.getElementById("menu") as HTMLElement;
 var manual = document.getElementById("manual") as HTMLElement;
+var pd = document.getElementById("pd") as HTMLDialogElement;
 var guard = false;
 
 // The first cancel reports the event's shape; a browser makes later ones plain, so the rest
@@ -73,6 +78,11 @@ manual.addEventListener("toggle", function (e: Event) {
   var t = e as ToggleEvent;
   log("toggle manual " + t.oldState + ">" + t.newState);
 });
+pd.addEventListener("toggle", function (e: Event) {
+  var t = e as ToggleEvent;
+  log("toggle pd " + t.oldState + ">" + t.newState);
+  (document.getElementById("pd-state") as HTMLElement).textContent = t.newState;
+});
 
 (document.getElementById("open-d1") as HTMLButtonElement).addEventListener("click", function () {
   d1.returnValue = "kept";
@@ -99,6 +109,14 @@ manual.addEventListener("toggle", function (e: Event) {
   log("show manual");
   manual.showPopover();
 });
+(document.getElementById("open-pd") as HTMLButtonElement).addEventListener("click", function () {
+  log("show pd");
+  pd.showPopover();
+});
+(document.getElementById("pd-in-dialog") as HTMLButtonElement).addEventListener("click", function () {
+  log("show pd");
+  pd.showPopover();
+});
 (document.getElementById("close-manual") as HTMLButtonElement).addEventListener("click", function () {
   manual.hidePopover();
 });
@@ -112,7 +130,7 @@ manual.addEventListener("toggle", function (e: Event) {
 `;
 
 const STEPS = [
-  // A modal dialog closes: cancel, then close, with the return value left as it was.
+  // A modal dialog closes: cancel, then close, with the return value emptied.
   "click #open-d1",
   "key Escape",
   // A listener that cancels the cancel event keeps the dialog open for that press.
@@ -133,6 +151,15 @@ const STEPS = [
   "click #open-d1",
   "click #menu-in-dialog",
   "key Escape",
+  "key Escape",
+  // A dialog element shown as an auto popover closes on its own, over a modal dialog too.
+  "click #open-pd",
+  "key Escape",
+  "print #pd-state",
+  "click #open-d1",
+  "click #pd-in-dialog",
+  "key Escape",
+  "print #pd-state",
   "key Escape",
   // A non-modal dialog is not a close watcher.
   "click #open-nonmodal",
@@ -191,6 +218,19 @@ const want = [
   "show menu",
   "toggle menu closed>open",
   "toggle menu open>closed",
+  "cancel d1",
+  "close d1 open=false returnValue=",
+
+  "show pd",
+  "toggle pd closed>open",
+  "toggle pd open>closed",
+  "closed",
+
+  "show d1 returnValue=kept",
+  "show pd",
+  "toggle pd closed>open",
+  "toggle pd open>closed",
+  "closed",
   "cancel d1",
   "close d1 open=false returnValue=",
 
