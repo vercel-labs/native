@@ -402,18 +402,15 @@ jobs:
           restore-keys: |
             scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-
       - name: Fetch the latest WPT baselines
-        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p "$RUNNER_TEMP/wpt-baseline"
-          for prefix in wpt-results-linux wpt-chrome-baseline; do
-            id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" \
-              --jq "[.artifacts[] | select(.name | startswith(\"$prefix\")) | select(.expired == false)][0].id // empty")
-            [ -n "$id" ] || continue
-            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/$prefix.zip"
-            unzip -q -o "$RUNNER_TEMP/$prefix.zip" -d "$RUNNER_TEMP/wpt-baseline"
-          done
+          node scripts/ci/wpt-baseline.mjs --repo "$GITHUB_REPOSITORY" --branch next \
+            --workflow ci-next.yml --prefix wpt-results-linux --name wpt-results-linux.json \
+            --out "$RUNNER_TEMP/wpt-baseline"
+          node scripts/ci/wpt-baseline.mjs --repo "$GITHUB_REPOSITORY" --branch next \
+            --workflow ci-next.yml --prefix wpt-chrome-baseline --out "$RUNNER_TEMP/wpt-baseline" --optional
       - name: Run this shard of every WPT directory
         working-directory: packages/cli
         env:
