@@ -17632,9 +17632,15 @@ function expandXmlEntities(text: string, entities: Map<string, string>): string 
 }
 
 /** Gives every node under `node` the document it was parsed into. */
-function stampOwner(node: Node, doc: Document): void {
-  node.owner = doc;
-  for (const k of node.kids) stampOwner(k, doc);
+function stampOwner(root: Node, doc: Document): void {
+  // An explicit stack, not recursion: a document can nest as deep as its text allows, and the
+  // native stack cannot.
+  const pending: Node[] = [root];
+  while (pending.length > 0) {
+    const node = pending.pop() as Node;
+    node.owner = doc;
+    for (const k of node.kids) pending.push(k);
+  }
 }
 
 /** The local name of a qualified name. */
