@@ -17,7 +17,8 @@ permissions:
   actions: read
 
 concurrency:
-  group: ci-pr-${{ github.event.pull_request.number || github.ref }}
+  # One group per pull request: a newer commit cancels the older run of the same PR only.
+  group: ci-pr-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -189,7 +190,9 @@ jobs:
     needs: plan
     if: (needs.plan.outputs.mode == 'pr' || needs.plan.outputs.mode == 'full') && needs.plan.outputs.wpt_any == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # The measured shard took 15m15s at the old 15-minute cap; 30 minutes is that p95 plus about
+    # 50% headroom. A timeout still cancels the lane and fails ci-pr.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:

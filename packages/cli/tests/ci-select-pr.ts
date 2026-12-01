@@ -56,6 +56,9 @@ check("ci:full mode", full.mode === "full", full.mode);
 check("ci:full runs examples", full.run_examples === "true");
 check("ci:full marks the broad WPT run", full.wpt_full === "true");
 
+const ciOnly = plan([".github/workflows/ci-pr.yml", "scripts/ci/wpt-baseline.mjs"]);
+check("a CI-only change uses the WPT smoke sample", ciOnly.wpt_smoke === "0.2" && JSON.parse(ciOnly.wpt_matrix).length === 1, JSON.stringify(ciOnly));
+
 const many = plan(["packages/cli/runtime/layout/flex.ts", "packages/cli/runtime/layout/text.ts"]);
 check("a pull request over the page cap asks for a smoke sample", Number(many.wpt_pages) > 1200 && many.wpt_smoke !== "", `${many.wpt_pages} ${many.wpt_smoke}`);
 check("the smoke sample is a fraction", Number(many.wpt_smoke) > 0 && Number(many.wpt_smoke) <= 0.2, many.wpt_smoke);

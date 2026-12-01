@@ -52,6 +52,12 @@ const ALIASES = {
 };
 
 const DOCS = [/\.md$/, /^apps\/docs\//, /^packages\/cli\/docs\//, /^LICENSE$/, /^\.github\/ISSUE_TEMPLATE\//];
+/** Changes that only touch CI itself: they run the small WPT smoke sample, not the core set. */
+const CI_ONLY = [
+  /^\.github\/workflows\//,
+  /^scripts\/ci\//,
+  /^packages\/cli\/tests\/(ci-|suite\.ts$|flaky-quarantine\.json$)/,
+];
 const EXAMPLES = [
   /^examples\//,
   /^packages\/cli\/compiler\//,
@@ -149,12 +155,14 @@ function main() {
   const empty = changed.length === 0;
   const broad = full || empty;
   const docsOnly = !empty && changed.every(isDocs);
+  const ciOnly = !empty && changed.every((path) => CI_ONLY.some((pattern) => pattern.test(path)));
   const mode = deferred ? "deferred-stack" : full || empty ? "full" : docsOnly ? "docs-only" : "pr";
 
   let unitMatrix = [];
   let wptDirs = [];
   let wptMatrix = [];
   let wptPages = 0;
+  let wptSmoke = "";
   let exampleMatrix = [];
   let runExamples = false;
   if (mode === "pr" || mode === "full") {
@@ -183,10 +191,14 @@ function main() {
     wptDirs = broad ? [...new Set([...CORE_DIRS, ...selectWptDirs(changed)])].sort() : selectWptDirs(changed);
     const counts = pagesByDir();
     wptPages = wptDirs.reduce((sum, dir) => sum + (counts.get(dir) ?? 0), 0);
+    // A CI-only change cannot reach a page's rendering, so the core set would spend the whole
+    // budget compiling pages the change cannot affect. Run its deterministic 20% sample instead.
+    if (ciOnly && wptDirs.length > 0) wptSmoke = "0.2";
+    const budgetPages = wptSmoke === "" ? wptPages : Math.ceil(wptPages * Number(wptSmoke));
     // A selected directory with no rows in the committed results (the accessibility suites are
     // one) still needs a job: the shard count is a budget, not a reason to run nothing.
     if (wptDirs.length > 0) {
-      const count = Math.min(4, Math.max(1, Math.ceil(Math.max(1, wptPages) / 300)));
+      const count = Math.min(4, Math.max(1, Math.ceil(Math.max(1, budgetPages) / 300)));
       wptMatrix = Array.from({ length: count }, (_, at) => ({ shard: at + 1 }));
     }
 
@@ -207,7 +219,7 @@ function main() {
     wpt_pages: String(wptPages),
     // A pull request runs at most 1,200 pages. Above that, the deterministic sample keeps the
     // selected directories under the cap; the workflow passes it as --smoke.
-    wpt_smoke: wptPages > 1200 ? Math.min(0.2, 1200 / wptPages).toFixed(3) : "",
+    wpt_smoke: wptSmoke !== "" ? wptSmoke : wptPages > 1200 ? Math.min(0.2, 1200 / wptPages).toFixed(3) : "",
     wpt_full: String(broad),
     run_examples: String(runExamples),
     example_matrix: JSON.stringify(exampleMatrix),
