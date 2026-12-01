@@ -22,7 +22,7 @@ import { evalExpr, exprHasCq, exprHasPercent } from "../shared/css/length-exprs.
 import { longhandIds } from "../shared/css/shorthands.ts";
 import { hasVar, stripComments, substituteVars, wideKeyword } from "../shared/css/vars.ts";
 import { fitsSyntax } from "../shared/css/syntax.ts";
-import { buttonInputType, document, Element, Text, materializeText, newElementFor, refreshFormState, isInTopLayer, langOf, slotAssignedNodes, slotsIn, ShadowRoot } from "./dom.ts";
+import { buttonInputType, document, Element, HTMLDialogElement, Text, materializeText, newElementFor, refreshFormState, isInTopLayer, langOf, slotAssignedNodes, slotsIn, ShadowRoot } from "./dom.ts";
 import { textRunDependence } from "./text-runs.ts";
 import { animatedCustoms, animatedFontSize, elementMoves, noteComputed } from "./animation.ts";
 import { rootFontSize } from "./root-size.ts";
@@ -2743,6 +2743,15 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
     ((el.pseudoKind === P.PE_NONE && isInTopLayer(el)) ||
      (el.pseudoKind === P.PE_BACKDROP && el.parentElement !== null && isInTopLayer(el.parentElement)))) {
     sv[P.P_DISPLAY] = P.D_BLOCK;
+  }
+  // Chrome's UA sheet gives a modal dialog `dialog:modal { position: fixed; inset-block-start: 0;
+  // inset-block-end: 0; }`, while its `dialog` rule has only the inline insets: a dialog in the
+  // top layer is centred by its auto block margins unless the author positions it, and a
+  // non-modal dialog keeps its static position. (Hand-resolved on top of the landed
+  // display-contents change; both blocks stay.)
+  if (!el.isTextNode && el.pseudoKind === P.PE_NONE && el instanceof HTMLDialogElement && isInTopLayer(el)) {
+    if (el.su[P.P_TOP] === P.U_AUTO) { el.sv[P.P_TOP] = 0; el.su[P.P_TOP] = P.U_PX; }
+    if (el.su[P.P_BOTTOM] === P.U_AUTO) { el.sv[P.P_BOTTOM] = 0; el.su[P.P_BOTTOM] = P.U_PX; }
   }
   // An absolutely positioned box is blockified (except for a flex container, which stays flex).
   if (!el.isTextNode && (sv[P.P_POSITION] === P.POS_ABSOLUTE || sv[P.P_POSITION] === P.POS_FIXED)) {

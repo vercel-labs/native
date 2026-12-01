@@ -38,6 +38,11 @@ export function containingBlock(el: Node): Node | null {
       a.sv[P.P_PERSPECTIVE] >= 0 || a.sv[P.P_BACKFACE_VISIBILITY] === P.BFV_HIDDEN ||
       (a.sv[P.P_CONTAIN] & P.CONTAIN_LAYOUT) !== 0) return a;
     if (!fixed && a.sv[P.P_POSITION] !== P.POS_STATIC) return a;
+    // A box in the top layer is placed against the viewport, and a fixed box inside it is too: an
+    // ancestor above the top layer (a contained, transformed or filtered one) does not place the
+    // top layer, and so it does not place what a top-layer box holds. An absolutely positioned
+    // box is still placed by the top-layer box itself, which is positioned.
+    if (fixed && isInTopLayer(a)) return null;
     a = a.parentElement;
   }
   return null;

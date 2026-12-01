@@ -2078,9 +2078,18 @@ function paintDevHighlight(): void {
  * belong to it. A positioned box with a z-index starts a context of its own, so its own
  * positioned descendants are collected by that context instead.
  */
-function collectPositioned(node: Node, list: Node[], damageLimited: boolean = true): void {
+function collectPositioned(node: Node, list: Node[], damageLimited: boolean = true,
+  paintWalk: boolean = true): void {
   for (const c of childOrder(node)) {
     if (c.sv[P.P_DISPLAY] === P.D_NONE) continue;
+    // A top-layer box is painted from paintTopLayer, with its positioned descendants; the tree
+    // walk must not collect them into a page context's layer as well. While the layer itself is
+    // painted — paintingTopLayer is true, or the element being painted — only that box's own
+    // descendants are collected. A hit test collects the whole layer: it answers for the
+    // document, top layer included.
+    const layerFlag = paintingTopLayer as unknown;
+    const inLayerPaint = layerFlag === true || layerFlag === (c as unknown);
+    if (paintWalk && !inLayerPaint && isInTopLayer(c)) continue;
     // Nothing in a box whose recorded ink misses the damage can paint in it, positioned boxes
     // included: skip the whole subtree here as the paint walk does. A hit test collects the whole
     // layer, since a box the last limited paint left alone is still under the pointer.
@@ -2088,10 +2097,10 @@ function collectPositioned(node: Node, list: Node[], damageLimited: boolean = tr
     if (paintedByContext(c)) {
       list.push(c);
       // A box that paints its own layer paints its positioned descendants itself.
-      if (!paintsItsOwnLayer(c)) collectPositioned(c, list, damageLimited);
+      if (!paintsItsOwnLayer(c)) collectPositioned(c, list, damageLimited, paintWalk);
       continue;
     }
-    collectPositioned(c, list, damageLimited);
+    collectPositioned(c, list, damageLimited, paintWalk);
   }
 }
 
@@ -2703,8 +2712,10 @@ function scrollsContent(el: Element): boolean {
 function paintBox(el: Node, x: number, y: number, parentOpacity: number, skipBg: boolean,
   below: Node[] | null = null, mode: number = 0, wrapped: boolean = false, groupApplied: boolean = false): void {
   frameTimes.painted++;
-  // A top-layer element paints from paintTopLayer instead, after the whole tree.
-  if (!paintingTopLayer && isInTopLayer(el)) return;
+  // A top-layer element paints from paintTopLayer instead, after the whole tree — the one being
+  // painted now excepted. A top-layer element nested inside another one is not part of the
+  // outer box's paint: the layer's own order decides where it goes.
+  if (paintingTopLayer !== el && isInTopLayer(el)) return;
   // A box turned so its back faces the viewer is not painted when backface-visibility says so,
   // and neither is anything it holds: the whole plane is hidden.
   if (el.sv[P.P_BACKFACE_VISIBILITY] === P.BFV_HIDDEN && isBackFacing(el)) return;
@@ -3664,19 +3675,37 @@ function recordFull(root: Node, present: boolean): void {
 function paintTopLayer(): void {
   const layer = topLayerElements();
   if (layer.length === 0) return;
-  paintingTopLayer = true;
   for (const el of layer) {
     // Every element in the top layer draws its ::backdrop: a modal dialog, a popover, a
     // fullscreen element (CSS Position 4, and the backdrop pseudo-element applies to all of
-    // them). An element the page doesn't render draws neither itself nor its backdrop.
-    if (display(el) !== P.D_NONE) paintBackdrop(el);
+    // them). An element the page doesn't render draws neither itself nor its backdrop: that
+    // includes one inside an ancestor that draws nothing or makes no box — a dialog the page
+    // still has open inside one it closed, or inside a display: table-column box, which carries
+    // column styling and lays no child out.
+    if (display(el) === P.D_NONE || hiddenByAncestor(el)) continue;
+    paintBackdrop(el);
     // The top layer paints the box on its own, outside the tree walk that adds the ancestors'
     // offsets; el.x is relative to the root's own offset (a body margin moves it), so add those
     // back or the box paints that far up and to the left of the place its layout gives it.
     const p = viewportPosition(el);
+    paintingTopLayer = el;
     paintContext(el, p[0], p[1], 1, false);
   }
-  paintingTopLayer = false;
+  paintingTopLayer = null;
+}
+
+/**
+ * Whether an ancestor of the box draws nothing or makes no box for the box to live in — it is
+ * display: none, or a table column box, which carries column styling and never lays a child out.
+ * A box inside one is not rendered, the top layer's own painting included: a browser lays a
+ * top-layer box out as part of its DOM tree, and the layer only moves where it paints.
+ */
+function hiddenByAncestor(el: Node): boolean {
+  for (let a = el.parentElement; a !== null; a = a.parentElement) {
+    const d = display(a);
+    if (d === P.D_NONE || d === P.D_TABLE_COLUMN || d === P.D_TABLE_COLUMN_GROUP) return true;
+  }
+  return false;
 }
 
 /** A box's place in viewport coordinates: the offsets of it and its ancestors, as the tree walk
@@ -3782,7 +3811,7 @@ function paintBackdrop(el: Element): void {
 }
 
 /** True while the top-layer elements are being painted, which the tree walk skips. */
-let paintingTopLayer = false;
+let paintingTopLayer: Element | null = null;
 
 /**
  * Whether the node is inside an inert subtree. Its boxes draw, but take no pointer events, so
@@ -3850,7 +3879,7 @@ function hitContext(el: Node, px: number, py: number, x: number, y: number,
     mapped = true;
   }
   const list: Node[] = [];
-  collectPositioned(el, list, false);
+  collectPositioned(el, list, false, false);
   list.sort((a, b) => zIndexOf(a) - zIndexOf(b));
   // Reverse painting order, so the topmost box wins: positive and zero z-index first, then the
   // in-flow content, then the negative z-index boxes.
