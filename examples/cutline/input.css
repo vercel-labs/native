@@ -281,11 +281,24 @@ body {
 }
 
 /* In and out points, with the playhead between them. */
-.scrub {
+[data-slot="slider"].scrub {
   position: absolute;
   left: 0;
   right: 0;
   bottom: 13px;
+  height: 14px;
+}
+
+.scrub-control {
+  position: absolute;
+  inset: 0;
+}
+
+.scrub-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 6px;
   height: 2px;
   background: #2e2e31;
 }
@@ -299,12 +312,11 @@ body {
   background: #8a8a90;
 }
 
-.thumb {
-  position: absolute;
-  top: -6px;
+.scrub-thumb {
   width: 2px;
   height: 14px;
   margin-left: -1px;
+  top: -6px;
   background: #8fe3f5;
 }
 
@@ -437,7 +449,8 @@ body {
 }
 
 .rows b,
-.rows input {
+.rows input,
+.rows [data-slot="number-input-control"] {
   width: 64px;
   text-align: right;
   font-family: "Geist Mono", ui-monospace, monospace;
@@ -571,10 +584,15 @@ body {
 }
 
 /* A track's level: a thin bar in its header that fills from the bottom. */
-.meter {
-  position: relative;
+[data-slot="meter"].meter {
   width: 3px;
   height: 60%;
+}
+
+.meter-track {
+  position: relative;
+  width: 3px;
+  height: 100%;
   background: #333336;
 }
 
@@ -582,7 +600,8 @@ body {
   position: absolute;
   left: 0;
   bottom: 0;
-  width: 3px;
+  width: 3px !important;
+  height: var(--meter-value);
   background: #9a9aa0;
 }
 

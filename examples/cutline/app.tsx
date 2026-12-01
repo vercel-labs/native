@@ -8,8 +8,10 @@ import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Avatar, AvatarFallback } from "@ui-sdk/react/avatar";
 import { Button } from "@ui-sdk/react/button";
-import { Input } from "@ui-sdk/react/input";
+import { Meter, MeterIndicator, MeterTrack } from "@ui-sdk/react/meter";
+import { NumberInput, NumberInputControl, NumberInputGroup } from "@ui-sdk/react/number-input";
 import { SegmentedControl, SegmentedControlIndicator, SegmentedControlItem } from "@ui-sdk/react/segmented-control";
+import { Slider, SliderControl, SliderThumb, SliderTrack } from "@ui-sdk/react/slider";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@ui-sdk/react/tooltip";
 
 // The timeline's scale: a second is 31.5 px, and the playhead starts at 00:01:42:05.
@@ -291,10 +293,14 @@ function Scrub() {
     setValue(next);
   };
   return (
-    <div role="slider" aria-label="Playhead" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(value)} className="scrub">
-      <div className="range"></div>
-      <div className="thumb" style={{ left: value.toFixed(2) + "%" }}></div>
-    </div>
+    <Slider value={value} min={0} max={100} aria-label="Playhead" className="scrub">
+      <SliderControl className="scrub-control">
+        <SliderTrack className="scrub-track">
+          <i className="range"></i>
+          <SliderThumb className="scrub-thumb" />
+        </SliderTrack>
+      </SliderControl>
+    </Slider>
   );
 }
 
@@ -304,9 +310,11 @@ function Level(props: { index: number; start: number }) {
     setValue(next);
   };
   return (
-    <div role="meter" aria-label="Level" aria-valuemin={0} aria-valuemax={100} aria-valuenow={value} className="meter">
-      <div className="meter-fill" style={{ height: String(value) + "%" }}></div>
-    </div>
+    <Meter value={value} min={0} max={100} aria-label="Level" className="meter">
+      <MeterTrack className="meter-track">
+        <MeterIndicator className="meter-fill" />
+      </MeterTrack>
+    </Meter>
   );
 }
 
@@ -615,11 +623,17 @@ function App() {
           <div className="rows">
             <span>Duration</span><b>00:09:14</b>
             <span>Speed</span>
-            <Input id="speed" aria-label="Speed" defaultValue="100 %" />
+            <NumberInput id="speed" aria-label="Speed" defaultValue={1} format={{ style: "percent" }}>
+              <NumberInputGroup className="field"><NumberInputControl /></NumberInputGroup>
+            </NumberInput>
             <span>Opacity</span>
-            <Input aria-label="Opacity" defaultValue="100.0" />
+            <NumberInput aria-label="Opacity" defaultValue={100} format={{ minimumFractionDigits: 1, maximumFractionDigits: 1 }}>
+              <NumberInputGroup className="field"><NumberInputControl /></NumberInputGroup>
+            </NumberInput>
             <span>Zoom</span>
-            <Input aria-label="Zoom" defaultValue="1.000" />
+            <NumberInput aria-label="Zoom" defaultValue={1} format={{ minimumFractionDigits: 3, maximumFractionDigits: 3 }}>
+              <NumberInputGroup className="field"><NumberInputControl /></NumberInputGroup>
+            </NumberInput>
           </div>
         </section>
       </div>
