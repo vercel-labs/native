@@ -21,6 +21,7 @@ import type { Decl, FontContext } from "../shared/css/types.ts";
 import { dirty, invalidateStyle, invalidateStyleOf } from "./invalidation.ts";
 import { animationTick } from "./animation.ts";
 import { flushLayoutHook } from "./layout-flush-hook.ts";
+import { len as boxLen, zeroIfNaN } from "./layout/box-model.ts";
 import {
   computeStyles, featureSpec, logicalPhysicalProp, paletteName, registerFeatureSpec, registerPaletteName,
   registerVariationSpec, tables, variationSpec,
@@ -503,6 +504,41 @@ let bgTextHook: ((el: Node, p: number) => string | null) | null = null;
 
 export function setBgTextHook(fn: (el: Node, p: number) => string | null): void {
   bgTextHook = fn;
+}
+
+/**
+ * The inline size a percentage margin resolves against, per CSS 2.1 10.2 and 8.3: the containing
+ * block. For an in-flow box that is the parent's content box; for an absolutely positioned box the
+ * padding box of its nearest positioned ancestor; for a fixed box the initial containing block.
+ */
+function containingInlineSize(el: Node): number {
+  const pos = el.sv[P.P_POSITION];
+  if (pos === P.POS_FIXED) return viewport.w;
+  if (pos === P.POS_ABSOLUTE) {
+    // An absolutely positioned box measures against the nearest positioned ancestor's padding box,
+    // and against the initial containing block when there is none.
+    for (let a = el.parentElement; a !== null; a = a.parentElement) {
+      if (a.sv[P.P_POSITION] !== P.POS_STATIC) return a.clientWidth;
+    }
+    return viewport.w;
+  }
+  const parent = el.parentElement;
+  return parent === null ? viewport.w : contentInlineSize(parent);
+}
+
+/**
+ * The inline size of a box's content box: its padding box less its used padding. A percentage
+ * padding resolves against *its own* containing block, not against the box's own width, so a
+ * 300px-wide box with 10% padding inside a 600px block has 60px of padding a side and 300px of
+ * content.
+ */
+function contentInlineSize(el: Element): number {
+  const w = el.clientWidth;
+  if (!(w > 0)) return 0;
+  const base = containingInlineSize(el);
+  const l = zeroIfNaN(boxLen(el, P.P_PADDING_LEFT, base));
+  const r = zeroIfNaN(boxLen(el, P.P_PADDING_RIGHT, base));
+  return Math.max(0, w - l - r);
 }
 
 export function valueText(p: number, v: number, u: number, currentColor: number, computed: boolean = false): string {
@@ -1889,6 +1925,13 @@ export class StyleDeclaration {
       if (bgTextHook !== null) {
         const bgText = bgTextHook(this.el, q);
         if (bgText !== null) return bgText;
+      }
+      // CSSOM reports the resolved value of a margin or a padding, so a percentage reads as the
+      // pixels it resolves to against the containing block's inline size, the way Chrome reports it.
+      if (this.el.su[q] === P.U_PCT &&
+        ((q >= P.P_MARGIN_TOP && q <= P.P_MARGIN_LEFT) || (q >= P.P_PADDING_TOP && q <= P.P_PADDING_LEFT))) {
+        const base = containingInlineSize(this.el);
+        if (!Number.isNaN(base)) return numberText((base * this.el.sv[q]) / 100) + "px";
       }
       return valueText(q, this.el.sv[q], this.el.su[q], this.el.sv[P.P_COLOR], true);
     }
