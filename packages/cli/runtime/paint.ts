@@ -41,7 +41,7 @@ import type { FilterOp } from "./filters.ts";
 import { paintSelectPopup } from "./select-popup.ts";
 import { willChangeRows } from "../shared/css/willchange.ts";
 import { scrollbarNow } from "./app/scrollbar.ts";
-import { BAR_DRAWN, BAR_FADED, BAR_NONE, clearPending, clearRecorded, noteOpacity, noteOutsideScrollTransform, noteScroll, noteScrollBar, noteScrollBarState, noteScrollText, noteTransform, scrollContentPainted, scrollContentRecorded } from "./compositor.ts";
+import { BAR_DRAWN, BAR_FADED, BAR_NONE, clearPending, clearRecorded, noteOpacity, noteOutsideScrollTransform, noteScroll, noteScrollBar, noteScrollBarState, noteScrollFloat, noteScrollText, noteTransform, scrollContentPainted, scrollContentRecorded } from "./compositor.ts";
 import { frameTimes } from "./frame-times.ts";
 
 setPaintBoundsHook(paintBoundsOf);
@@ -3082,17 +3082,20 @@ function paintBox(el: Node, x: number, y: number, parentOpacity: number, skipBg:
   // compositor.ts). The content is painted in page space, and the transform puts it where the
   // offset says, so the flat replay draws what it always did.
   // The floats-only pass paints the box a second time with `own` false: that pass must not
-  // record the scroller again, or its transform would replace the one the content was painted
-  // under in the scroll record the compositor edits.
-  const scrollsOurs = own && el instanceof Element &&
+  // replace the scroll record the content pass made, but its floats are still content and need
+  // the same transform.
+  const scrollsHere = el instanceof Element &&
     (el === document.documentElement || scrollsContent(el));
+  const scrollsOurs = own && scrollsHere;
   // A scroller's content is a layer of its own, as a browser promotes a scroller. The layer sits
   // inside the scroll transform and the scrollport clip, so a scroll moves the layer without
   // moving the clip and the compositor can keep the tiles it rastered for content the viewport
   // did not show, filling in the cells a scroll exposes.
-  const scrollLayer = scrollsOurs && own && scrollsAsLayer(el);
-  if (scrollsOurs) {
-    noteScroll(el, hostTransformPushIndexed(el.serial, P.PK_SCROLL, 1, 0, 0, 1, -scrollX, -scrollY), !paintState.partial);
+  const scrollLayer = scrollsOurs && scrollsAsLayer(el);
+  if (scrollsHere) {
+    const transform = hostTransformPushIndexed(el.serial, P.PK_SCROLL, 1, 0, 0, 1, -scrollX, -scrollY);
+    if (own) noteScroll(el, transform, !paintState.partial);
+    else noteScrollFloat(el, transform);
     scrolledContent.push(el);
     openScrollX += scrollX;
     openScrollY += scrollY;
@@ -3158,7 +3161,7 @@ function paintBox(el: Node, x: number, y: number, parentOpacity: number, skipBg:
     flushTextJobs(textMark);
     heldClipMark = outerClipMark;
   }
-  if (scrollsOurs) {
+  if (scrollsHere) {
     if (scrollLayer) hostLayerPop();
     hostStatePop();
     scrolledContent.pop();

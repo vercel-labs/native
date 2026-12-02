@@ -25,6 +25,7 @@ writeFileSync(join(dir, "index.html"), `<!doctype html>
 html, body { margin: 0; background: #ffffff; font: 13px/${ROW_H}px sans-serif; color: #1f2937; }
 #pane { height: ${VIEW}px; overflow-y: scroll; }
 .row { height: ${ROW_H}px; padding: 0 8px; white-space: nowrap; }
+.mark { float: left; width: 40px; height: 40px; background: #ff0000; }
 </style></head><body>
 <div id="pane"></div>
 <script type="module" src="app.ts"></script>
@@ -36,6 +37,12 @@ for (let i = 0; i < ${ROWS}; i++) {
   row.textContent = "Row " + String(i + 1) + " of ${ROWS} — the rows a scroll reveals";
   pane.appendChild(row);
 }
+// A float at content y=700: at scrollTop 600 it sits 100px into the scrollport, and a scroll
+// must move it with the in-flow rows. The floats-only pass paints it outside the content
+// transform, so it needs a transform of its own in the scroll record.
+const mark = document.createElement("div");
+mark.className = "mark";
+pane.insertBefore(mark, pane.children[35]);
 // The page opens already scrolled: the first paint has to raster the part the scroll shows, not
 // the top of the content.
 pane.scrollTop = 600;
@@ -73,6 +80,11 @@ function run(extra: Record<string, string>): string {
 }
 
 const composedRun = run({ NATIVE_STEPS: `${steps} | snapshotcomposited ${composed}` });
+// The opening frame, before any scroll: the float at content y=700 sits at 100 CSS px in the
+// scrollport. A floats-only pass without the scroller's transform would paint it at y=700,
+// outside the scrollport entirely.
+const initial = join(dir, "initial.png");
+run({ NATIVE_STEPS: `frame 0 | frame 16 | snapshotcomposited ${initial}` });
 const flatRun = spawnSync(exe, [], {
   encoding: "utf8",
   env: { ...process.env, NATIVE_COMPOSITOR_LIVE: "1", NATIVE_STEPS: steps, NATIVE_SNAPSHOT: flat },
@@ -92,6 +104,13 @@ if (process.platform === "darwin") {
   const m = /chunks=(\d+) .*kept=(\d+) rastered=(\d+)/.exec(last);
   ok("a scroll keeps the scroller's tiles", m !== null && Number(m[2]) > 0, last);
 }
+
+const opening = decodePng(initial);
+// SNAPSHOT_SCALE is 2: the float's top-left is at CSS (0, 100), so device (8, 208) is inside it.
+const mi = (208 * opening.w + 8) * 4;
+ok("a float in a scroller paints at the scrolled offset",
+  opening.rgba[mi] > 200 && opening.rgba[mi + 1] < 60 && opening.rgba[mi + 2] < 60,
+  `pixel ${opening.rgba[mi]},${opening.rgba[mi + 1]},${opening.rgba[mi + 2]}`);
 
 const a = decodePng(composed);
 const b = decodePng(flat);
