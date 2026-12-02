@@ -50,7 +50,15 @@ EVENTS.push({ event: "done", data: { ok: true, seconds: 2.4 } });
 let dropped = false;
 
 const server = createServer((req, res) => {
-  const url = new URL(req.url, "http://127.0.0.1");
+  // A request target the URL parser refuses is the client's, not a reason to stop serving.
+  let url;
+  try {
+    url = new URL(req.url, "http://127.0.0.1");
+  } catch {
+    res.writeHead(400, { "content-type": "text/plain; charset=utf-8" });
+    res.end("Bad Request\n");
+    return;
+  }
   if (url.pathname !== "/events") {
     res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
     res.end("Rollout is running. The page streams /events.\n");
@@ -87,5 +95,5 @@ const server = createServer((req, res) => {
 });
 
 server.listen(PORT, "127.0.0.1", () => {
-  console.log("Rollout server on http://127.0.0.1:" + PORT);
+  console.log("Rollout server on http://127.0.0.1:" + server.address().port);
 });
