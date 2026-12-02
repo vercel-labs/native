@@ -194,6 +194,8 @@ static unsigned long g_raster_epoch = 1;
 
 static NSWindow *g_window = nil;
 static NSView *g_view = nil;
+/** A headless run's page size: the frame there is no window to report, defined with the window. */
+static double g_headless_w, g_headless_h;
 /// Whether the window's frames go through the compositor; defined with the window compositing.
 static int window_compositing(void);
 /** Whether a headless run composites every frame into a texture; defined with the compositor. */
@@ -213,6 +215,18 @@ static int g_app_quit = 0;
 static int g_close_approved = 0;
 /** This window's identity: its id, the name it was opened with, and the window that opened it. */
 static int32_t g_win_id = 0, g_opener_id = 0;
+/** Whether the user can resize the window, and its content size limits in CSS px (0 = none).
+ *  A page sets them at run time through window.resizable and window.minWidth & co. */
+static int32_t g_resizable = 1;
+static double g_min_w = 0, g_min_h = 0, g_max_w = 0, g_max_h = 0;
+
+/** A content dimension within the window's limits: a min of 0 is unset, and so is a max of 0. */
+static double clamp_content(double value, double min, double max) {
+  if (min > 0 && value < min) value = min;
+  if (max > 0 && value > max) value = max;
+  return value;
+}
+
 static NSString *g_win_name = @"";
 static NSString *g_win_title = @"";
 /** The pipes to the window that opened this one: fd 3 carries its messages in, fd 4 ours out. */
@@ -9274,13 +9288,19 @@ void host_open(double width, double height, const uint8_t *title, size_t title_l
 
     NSString *opts = str_from(options, options_len);
     NSString *tbStyle = window_option(opts, @"titlebar") ?: @"default";
+    // The resizability and size limits are the state the runtime set while the page mounted
+    // (window.resizable and friends), so a script that changed them before the window opened is
+    // not overridden by the markup it started from.
     NSWindowStyleMask mask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable;
-    if (![window_option(opts, @"resizable") isEqualToString:@"no"]) mask |= NSWindowStyleMaskResizable;
+    if (g_resizable) mask |= NSWindowStyleMaskResizable;
     // Every style but the default draws the page under the titlebar, with the traffic lights over it.
     g_tb_overlay = ![tbStyle isEqualToString:@"default"];
     if (g_tb_overlay) mask |= NSWindowStyleMaskFullSizeContentView;
+    // The opening size stays within the limits the page set, as a later resize would.
+    const double open_w = clamp_content(width, g_min_w, g_max_w);
+    const double open_h = clamp_content(height, g_min_h, g_max_h);
     g_window = [[NativeWindow alloc]
-        initWithContentRect:NSMakeRect(0, 0, width, height)
+        initWithContentRect:NSMakeRect(0, 0, open_w, open_h)
                   styleMask:mask
                     backing:NSBackingStoreBuffered
                       defer:NO];
@@ -9298,9 +9318,12 @@ void host_open(double width, double height, const uint8_t *title, size_t title_l
         g_window.toolbarStyle = NSWindowToolbarStyleUnified;
       }
     }
-    NSString *minW = window_option(opts, @"min-width"), *minH = window_option(opts, @"min-height");
-    if (minW || minH) g_window.contentMinSize = NSMakeSize(minW ? minW.doubleValue : 0, minH ? minH.doubleValue : 0);
-    g_view = [[NativeView alloc] initWithFrame:NSMakeRect(0, 0, width, height)];
+    if (g_min_w > 0 || g_min_h > 0) g_window.contentMinSize = NSMakeSize(g_min_w, g_min_h);
+    if (g_max_w > 0 || g_max_h > 0) {
+      g_window.contentMaxSize = NSMakeSize(g_max_w > 0 ? g_max_w : CGFLOAT_MAX,
+                                           g_max_h > 0 ? g_max_h : CGFLOAT_MAX);
+    }
+    g_view = [[NativeView alloc] initWithFrame:NSMakeRect(0, 0, open_w, open_h)];
     if (window_compositing()) {
       // The view hosts a CAMetalLayer: the compositor draws each frame into its drawable, and
       // AppKit has no backing store of its own to draw a second copy into.
@@ -9540,8 +9563,8 @@ void host_ax_tree(const uint8_t *json, size_t n) {
   }
 }
 
-double host_view_width(void) { return g_view ? g_view.bounds.size.width : 0; }
-double host_view_height(void) { return g_view ? g_view.bounds.size.height : 0; }
+double host_view_width(void) { return g_view ? g_view.bounds.size.width : g_headless_w; }
+double host_view_height(void) { return g_view ? g_view.bounds.size.height : g_headless_h; }
 double host_event_x(void) { return g_ex; }
 double host_event_dx(void) { return g_dx; }
 double host_event_dy(void) { return g_dy; }
@@ -10749,20 +10772,24 @@ void host_window_blur(void) { [NSApp deactivate]; }
 
 int32_t host_window_closed(void) { return g_closed_child; }
 
-/** A headless run's page size, from the frame the runtime gives the window it doesn't open. */
-static double g_headless_w = 0, g_headless_h = 0;
 
 void host_window_set_frame(double x, double y, double w, double h) {
   if (g_window == nil) {
-    if (w >= 0) g_headless_w = w;
-    if (h >= 0) g_headless_h = h;
+    // A headless run has no window to resize, but it has a frame: the page's size, kept here.
+    // A change to it is the resize event a window would send, so `resizeTo` under NATIVE_STEPS
+    // behaves as it does in a window.
+    const int first = g_headless_w == 0 && g_headless_h == 0;
+    int resized = 0;
+    if (w >= 0) { const double v = clamp_content(w, g_min_w, g_max_w); if (v != g_headless_w) { g_headless_w = v; resized = 1; } }
+    if (h >= 0) { const double v = clamp_content(h, g_min_h, g_max_h); if (v != g_headless_h) { g_headless_h = v; resized = 1; } }
+    if (resized && !first) g_resized = 1;
     return;
   }
   NSRect frame = g_window.frame;
   if (w >= 0 || h >= 0) {
     NSSize content = g_window.contentLayoutRect.size;
-    if (w >= 0) content.width = w;
-    if (h >= 0) content.height = h;
+    if (w >= 0) content.width = clamp_content(w, g_min_w, g_max_w);
+    if (h >= 0) content.height = clamp_content(h, g_min_h, g_max_h);
     frame = [g_window frameRectForContentRect:NSMakeRect(0, 0, content.width, content.height)];
     frame.origin = g_window.frame.origin;
   }
@@ -10781,13 +10808,51 @@ void host_window_set_frame(double x, double y, double w, double h) {
 }
 
 double host_window_frame(int32_t which) {
-  if (g_window == nil) return 0;
+  if (g_window == nil) {
+    if (which == 2) return g_headless_w;
+    if (which == 3) return g_headless_h;
+    return 0;
+  }
   NSRect frame = g_window.frame;
   NSRect visible = g_window.screen != nil ? g_window.screen.visibleFrame : [NSScreen mainScreen].visibleFrame;
   if (which == 0) return frame.origin.x - visible.origin.x;
   if (which == 1) return (visible.origin.y + visible.size.height) - NSMaxY(frame);
   if (which == 2) return frame.size.width;
   return frame.size.height;
+}
+
+int32_t host_window_resizable(void) {
+  if (g_window != nil) return (g_window.styleMask & NSWindowStyleMaskResizable) != 0 ? 1 : 0;
+  return g_resizable;
+}
+
+void host_window_set_resizable(int32_t on) {
+  g_resizable = on != 0;
+  if (g_window == nil) return;
+  // The resizable style is what gives the edge its drag and lights the zoom control; taking it
+  // off leaves resizeTo() free to set any size the page asks for.
+  NSWindowStyleMask mask = g_window.styleMask;
+  if (g_resizable) mask |= NSWindowStyleMaskResizable;
+  else mask &= ~NSWindowStyleMaskResizable;
+  if (mask != g_window.styleMask) g_window.styleMask = mask;
+}
+
+void host_window_set_size_limits(double minW, double minH, double maxW, double maxH) {
+  g_min_w = minW > 0 ? minW : 0;
+  g_min_h = minH > 0 ? minH : 0;
+  g_max_w = maxW > 0 ? maxW : 0;
+  g_max_h = maxH > 0 ? maxH : 0;
+  if (g_window == nil) return;
+  g_window.contentMinSize = NSMakeSize(g_min_w, g_min_h);
+  g_window.contentMaxSize = NSMakeSize(g_max_w > 0 ? g_max_w : CGFLOAT_MAX,
+                                       g_max_h > 0 ? g_max_h : CGFLOAT_MAX);
+}
+
+double host_window_size_limit(int32_t which) {
+  if (which == 0) return g_min_w;
+  if (which == 1) return g_min_h;
+  if (which == 2) return g_max_w;
+  return g_max_h;
 }
 
 void host_window_fullscreen(int32_t on) {

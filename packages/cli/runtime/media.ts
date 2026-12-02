@@ -7,7 +7,7 @@ import { evalExpr } from "../shared/css/length-exprs.ts";
 import { viewport } from "./viewport.ts";
 import {
   hostBackingScale, hostColorScheme, hostFontXHeight, hostIncreaseContrast, hostMeasureText,
-  hostMediaType, hostReduceTransparency, hostReducedMotion,
+  hostMediaType, hostReduceTransparency, hostReducedMotion, hostWindowResizable,
 } from "./host.ts";
 
 // The system's settings, read now and again as the app runs: switching the appearance or an
@@ -98,7 +98,8 @@ function keywordFeature(name: string): string | null {
     case "update": return "fast";
     case "display-mode": return "browser";
     case "display-state": return "normal";
-    case "resizable": return "true";
+    // Read live: a page changes it while it runs, and a sync resize is no system setting.
+    case "resizable": return hostWindowResizable() !== 0 ? "true" : "false";
     case "inverted-colors": return "none";
     case "navigation-controls": return "none";
     case "scan": return "progressive";
@@ -215,8 +216,9 @@ function evalNamed(name: string, value: string): number {
   const word = keywordFeature(feature);
   if (word === null) return INVALID;
   const want = value.trim().toLowerCase();
-  // A media feature in a boolean context is true unless it has no value at all.
-  if (want === "") return word !== "none" && word !== "no-preference" ? 1 : 0;
+  // A media feature in a boolean context is true unless its value is one that says it is off:
+  // `(resizable)` is false for `false`, as `(prefers-reduced-motion)` is for `no-preference`.
+  if (want === "") return word !== "none" && word !== "no-preference" && word !== "false" ? 1 : 0;
   const allowed = KEYWORD_VALUES[feature];
   if (allowed !== undefined && !allowed.includes(want)) return INVALID;
   return word === want ? 1 : 0;
