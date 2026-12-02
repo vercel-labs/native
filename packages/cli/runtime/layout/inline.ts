@@ -79,6 +79,23 @@ export function isBlankPieces(pieces: Piece[]): boolean {
 }
 
 /**
+ * True when a run of pieces draws no line box: collapsible white space, inline box edges and
+ * out-of-flow boxes leave no line behind, so the block edges on either side of the run still
+ * adjoin. A forced break (a <br>) or preserved white space (white-space: pre, pre-wrap,
+ * break-spaces) makes a line, so such a run is not blank. A soft hyphen shows only where the
+ * line breaks, so on its own it leaves no line.
+ */
+export function isNoLineBoxRun(pieces: Piece[]): boolean {
+  for (const p of pieces) {
+    if (p.kind === K_ABS || p.kind === K_OPEN || p.kind === K_CLOSE || p.kind === K_SPACE) continue;
+    if (p.kind === K_SHY) continue;
+    if (p.kind === K_TEXT && p.style.sv[P.P_WHITE_SPACE] === P.W_NOWRAP && !/[^ \t\f\r\n]/.test(p.text)) continue;
+    return false;
+  }
+  return true;
+}
+
+/**
  * True for a run of pieces that is nothing but collapsible white space. Such a run makes no line
  * box: white space between block-level boxes, or before the first one, leaves no line behind.
  * `nowrap` keeps its spaces as text so they can hang at the end of a line, but they still collapse

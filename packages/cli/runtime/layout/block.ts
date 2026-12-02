@@ -5,7 +5,7 @@ import { Element, Node, boxKids, hasLineFragment } from "../dom.ts";
 import { layoutBox } from "./box.ts";
 import { allChildren, aspectRatio, blockEndBorder, blockStartBorder, borderBottom, borderLeft, borderRight, borderTop, clampW, display, inlineStartBorder, isBfcRoot, isButtonBox, isFloat, isOutOfFlow, isReplaced, len, marginH, padH, padV, place, sizeUnit, specW, zeroIfNaN } from "./box-model.ts";
 import { clearBottom, FloatBox, FloatCtx, floatBottom, floatFitY, floatSides, Flow, floatSlot, lineFitY } from "./floats.ts";
-import { breakLines, floatLineTop, isBlankPieces, isCollapsibleRun, layoutInlinePieces, measurePieces, piecesClearFloat, placeAbsOfBlankRun, Piece, splitFlow } from "./inline.ts";
+import { breakLines, floatLineTop, isBlankPieces, isCollapsibleRun, isNoLineBoxRun, layoutInlinePieces, measurePieces, piecesClearFloat, placeAbsOfBlankRun, Piece, splitFlow } from "./inline.ts";
 import { anonymousTableWidth, isTableDisplay, isTableInternal, layoutAnonymousTable, tableShrinkWidth, tableUsedWidth } from "./table.ts";
 import { maxContentWidth, minContentWidth } from "./text.ts";
 import { floatShapePolygon } from "../clip.ts";
@@ -188,9 +188,9 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
     for (let j = i + 1; j < entries.length; j++) {
       const e = entries[j];
       if (e.abs !== null || (e.block !== null && isFloat(e.block))) continue;
-      // A run of only the white space between block children draws no line box, so it does not
-      // separate the child from the edge; one with anything in it does.
-      if (e.block === null && (e.pieces.length === 0 || isBlankPieces(e.pieces))) continue;
+      // A run that draws no line box does not separate the child from the edge; a forced break
+      // or preserved white space makes a line, so it does.
+      if (e.block === null && isNoLineBoxRun(e.pieces)) continue;
       last = false;
       break;
     }
@@ -562,9 +562,10 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
     // own formatting context starts afresh.
     const cx = pl + zeroIfNaN(len(c, P.P_MARGIN_LEFT, innerW)) + inlineStartBorder(c) +
       zeroIfNaN(len(c, P.P_PADDING_LEFT, innerW));
+    const trimChildEnd = trimsEnd && openBottom && lastInFlow[i];
     const childFlow = startsBfc ? undefined
       : new Flow(ctx, bx + cx, by + pt + top + blockStartBorder(c) + zeroIfNaN(len(c, P.P_PADDING_TOP, innerW)), mgP, mgN, trimTop,
-        trimsEnd && openBottom && lastInFlow[i]);
+        trimChildEnd);
     const boxesBefore = ctx.boxes.length;
     // A button's box is as wide as its content, even as a block-level box.
     const shrink = shrinksToFit(c);
@@ -683,7 +684,7 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
       c.escTopN = 0;
       while (ctx.boxes.length > boxesBefore) ctx.boxes.pop();
       const again = new Flow(ctx, bx + cx, by + pt + top + blockStartBorder(c) +
-        zeroIfNaN(len(c, P.P_PADDING_TOP, innerW)), mtP, mtN, trimTop, false);
+        zeroIfNaN(len(c, P.P_PADDING_TOP, innerW)), mtP, mtN, trimTop, trimChildEnd);
       layoutBox(c, innerW, innerH, NaN, NaN, shrink, undefined, again);
     }
     top = top2;
