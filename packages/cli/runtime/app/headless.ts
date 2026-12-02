@@ -20,14 +20,18 @@ import { dropFilesAt, fileFromPath } from "./dnd.ts";
 import { fadeScrollbars, wheel } from "./scroll.ts";
 import { SNAPSHOT_SCALE, setSnapshotScale } from "../device.ts";
 import { compositorStats } from "../compositor.ts";
+import { recordedProcesses } from "../process-stubs.ts";
 
 // ---------------------------------------------------------------------------
 // Headless mode for tests and CI:
 //   NATIVE_STEPS='click #new | type Buy milk | key Enter | hover #add | drag #stage 40 0' NATIVE_SNAPSHOT=out.png ./app
 // Steps go through the same pointer and keyboard paths as real input, and `axpress <selector>` goes
 // through the press an accessibility client's activation runs. `frame <ms>` runs the animation
-// callbacks at a chosen timestamp, and `resize <w> <h>` changes the viewport. With steps but no
-// snapshot the app still runs them headlessly, then exits instead of leaving a window up.
+// callbacks at a chosen timestamp, and `resize <w> <h>` changes the viewport. `stub <program>
+// <json>` answers a child process's command with fixed stdout, stderr and exit code (installed as
+// the page mounts, before its scripts run), and `processes` prints the calls it recorded. With
+// steps but no snapshot the app still runs them headlessly, then exits instead of leaving a
+// window up.
 
 const KEY_CODES: Map<string, number> = new Map([
   ["Backspace", KEY_BACKSPACE], ["Enter", KEY_ENTER], ["ArrowLeft", KEY_LEFT], ["ArrowRight", KEY_RIGHT],
@@ -327,12 +331,20 @@ function runStep(step: string): void {
     // checked against a full layout (see layout/incremental.ts).
     setIncrementalLayout(arg === "incremental" || arg === "verify", arg === "verify");
     dirty.layout = true;
+  } else if (verb === "stub") {
+    // stub <program> <json>: registered as the page mounted, before its scripts ran, so a data
+    // loader that calls the command at import time already asks the stub. A `stub` step here is
+    // a no-op that keeps the steps readable in the order they were written.
+  } else if (verb === "processes") {
+    // processes: every call a stub recorded, one per line as `<program>\t<arguments>`.
+    const calls = recordedProcesses();
+    console.log(calls === "" ? "<none>" : calls.replace(/\n$/, ""));
   } else if (verb === "print") {
     // Prints an element's value (inputs) or text content, for assertions in tests.
     const el = document.querySelector(arg);
     console.log(el instanceof HTMLInputElement ? el.value : el !== null ? el.textContent : "<none>");
   } else if (verb !== "") {
-    console.error(`native: unknown step '${step}' (use click, hover, contextmenu, drag, dropfiles, type, key, keydown, keyrepeat, keyup, compose, commit, cancelcompose, wheel, print, scrolltop, scrollleft, frame, resize, layout, menu, menuclick, external, focus, blur, hide, show, title, message, quit, wait, snapshotnow, snapshotcomposited, paintstats)`);
+    console.error(`native: unknown step '${step}' (use click, hover, contextmenu, drag, dropfiles, type, key, keydown, keyrepeat, keyup, compose, commit, cancelcompose, wheel, print, scrolltop, scrollleft, frame, resize, layout, menu, menuclick, external, focus, blur, hide, show, title, message, quit, wait, stub, processes, snapshotnow, snapshotcomposited, paintstats)`);
     process.exit(1);
   }
   frame();

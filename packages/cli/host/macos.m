@@ -4392,7 +4392,10 @@ static int b64_value(uint8_t ch) {
 // putImageData writes pixels, and only pixels.
 // Draws a decoded image into a canvas bitmap: the source rect (image pixels) into the dest rect.
 // Canvas space is y-down (the base CTM flips the context), so the local flip after the translate
-// keeps the image upright; globalAlpha and the blend mode are already set on the context.
+// keeps the image upright; globalAlpha and the blend mode are already set on the context. The
+// source rect's top edge sits `H - sy - sh` above the image's bottom edge in the flipped space,
+// where H is the image's pixel height: translating by that (not by sy) makes sy count from the
+// top, the way Chrome's drawImage does.
 void host_canvas_draw_image(int32_t id, int32_t imageId, double dx, double dy, double dw, double dh,
                             double sx, double sy, double sw, double sh, double smooth) {
   Canvas *c = canvas_at(id);
@@ -4405,7 +4408,7 @@ void host_canvas_draw_image(int32_t id, int32_t imageId, double dx, double dy, d
   CGContextClipToRect(c->ctx, CGRectMake(dx, dy, dw, dh));
   CGContextTranslateCTM(c->ctx, dx, dy + dh);
   CGContextScaleCTM(c->ctx, dw / sw, -(dh / sh));
-  CGContextTranslateCTM(c->ctx, -sx, -sy);
+  CGContextTranslateCTM(c->ctx, -sx, -((double)CGImageGetHeight(img) - sy - sh));
   CGContextSetInterpolationQuality(c->ctx,
                                    smooth > 0.5 ? kCGInterpolationMedium : kCGInterpolationNone);
   // CoreGraphics always draws the whole image into the rect, so the rect is the image's own
@@ -4419,7 +4422,9 @@ void host_canvas_draw_image(int32_t id, int32_t imageId, double dx, double dy, d
 
 // Draws a canvas's bitmap into a canvas: the source rect (bitmap pixels) into the dest rect,
 // under the destination's transform, with its globalAlpha and blend mode already on the context.
-// A canvas drawn into itself reads the bitmap it had before the draw.
+// A canvas drawn into itself reads the bitmap it had before the draw. As with a decoded image,
+// the source rect's top edge is `H - sy - sh` above the bitmap's bottom edge in the flipped
+// space, so the translate carries that instead of sy.
 void host_canvas_draw_canvas(int32_t id, int32_t sourceId, double dx, double dy, double dw, double dh,
                              double sx, double sy, double sw, double sh, double smooth) {
   Canvas *c = canvas_at(id);
@@ -4440,7 +4445,7 @@ void host_canvas_draw_canvas(int32_t id, int32_t sourceId, double dx, double dy,
   CGContextClipToRect(c->ctx, CGRectMake(dx, dy, dw, dh));
   CGContextTranslateCTM(c->ctx, dx, dy + dh);
   CGContextScaleCTM(c->ctx, dw / sw, -(dh / sh));
-  CGContextTranslateCTM(c->ctx, -sx, -sy);
+  CGContextTranslateCTM(c->ctx, -sx, -((double)CGImageGetHeight(img) - sy - sh));
   CGContextSetInterpolationQuality(c->ctx,
                                    smooth > 0.5 ? kCGInterpolationMedium : kCGInterpolationNone);
   CGContextDrawImage(c->ctx,
