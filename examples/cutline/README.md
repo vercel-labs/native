@@ -8,10 +8,8 @@ After the opening move the playhead follows a drag anywhere on the timeline.
 
 React 19 renders the window and Tailwind 4 builds the stylesheet. The workspace switch, the
 buttons with their tooltips, the avatars and the clip's fields are `@ui-sdk/react` parts
-(`SegmentedControl`, `Button`, `Tooltip`, `Avatar`, `Input`). The in and out bar and the track
-meters are plain `role="slider"` and `role="meter"` elements for now: the UI SDK's `Slider`, `Meter`
-and `NumberInput` format their values with `Intl.NumberFormat`, which the macOS runtime doesn't
-have yet. The footage is one photograph per shot in `images/`, decoded
+(`SegmentedControl`, `Button`, `Tooltip`, `Avatar`, `NumberInput`); the playhead is a `Slider` and
+each track's meter is a `Meter`. The footage is one photograph per shot in `images/`, decoded
 once; a shot's frames are a camera move over its plate, drawn with `drawImage`. The parade reads
 a small copy of the viewer with `getImageData` and writes its plot with `putImageData`. Press R to
 play the opening move again.
