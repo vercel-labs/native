@@ -108,6 +108,9 @@ class ScrollRecord {
   full: boolean = false;
   barV: number = -1;
   barH: number = -1;
+  /** Transforms around inline content held back for floats: they reapply the scroll the content
+   *  was laid out under outside the scroller, so a scroll edits them to the new offsets too. */
+  textCmds: number[] = [];
   /**
    * The transform commands that carry positioned boxes painted outside the content transform
    * (positioned boxes are painted by the stacking context that contains them, above this
@@ -205,6 +208,14 @@ export function noteOutsideScrollTransform(el: Node, index: number): void {
   r.outsideCmds.push({ index, baseX: e.scrollX, baseY: e.scrollY });
 }
 
+/** The paint pass wrapped held-back inline content in a transform at `index`, outside the
+ *  scroll transform `el` had open when the content was laid out. */
+export function noteScrollText(el: Node, index: number): void {
+  const r = scrollRecords.get(el);
+  if (r === undefined || r.content < 0) return;
+  r.textCmds.push(index);
+}
+
 /** The paint pass drew a scrollbar thumb under the transform at `index`. */
 export function noteScrollBar(el: Node, index: number, horizontal: boolean): void {
   const r = scrollRecordFor(el);
@@ -223,6 +234,9 @@ export function updateScroll(el: Node, x: number, y: number, viewW: number, view
   const r = scrollRecords.get(el);
   if (r === undefined || r.content < 0 || !r.full) return false;
   if (hostUpdateTransform(r.content, 1, 0, 0, 1, -x, -y) === 0) return false;
+  for (let i = 0; i < r.textCmds.length; i++) {
+    if (hostUpdateTransform(r.textCmds[i], 1, 0, 0, 1, -x, -y) === 0) return false;
+  }
   // A positioned box painted outside the content transform moved by the change in the offsets
   // since its paint: it carries that in a transform command of its own.
   for (let i = 0; i < r.outsideCmds.length; i++) {
