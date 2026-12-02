@@ -20,6 +20,7 @@ import { dropFilesAt, fileFromPath } from "./dnd.ts";
 import { fadeScrollbars, wheel } from "./scroll.ts";
 import { SNAPSHOT_SCALE, setSnapshotScale } from "../device.ts";
 import { compositorStats } from "../compositor.ts";
+import { animationStateCount } from "../animation.ts";
 
 // ---------------------------------------------------------------------------
 // Headless mode for tests and CI:
@@ -257,6 +258,8 @@ function runStep(step: string): void {
     process.exit(ok === 1 ? 0 : 1);
   } else if (verb === "paintstats") {
     console.log(`composited ${compositorStats.frames} fallbacks ${compositorStats.fallbacks}`);
+  } else if (verb === "animstats") {
+    console.log(`animation states=${animationStateCount()}`);
   } else if (verb === "contextmenu") {
     // contextmenu <selector>: the second button's press at the element's centre.
     const c = center(arg);

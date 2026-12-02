@@ -1914,3 +1914,29 @@ export function animationTick(): void {
     if (st === undefined || !updateElement(el, st, true)) running.splice(i, 1);
   }
 }
+
+/** The elements that hold animation state: a test hook for the state's lifetime. */
+export function animationStateCount(): number {
+  return states.size;
+}
+
+/** Forgets the animation state of a subtree that never animated. Every element gets a state on
+ *  its first style pass, so a page that mounts and drops subtrees would otherwise keep one entry
+ *  per element for the document's lifetime (a mount/unmount churn grows it without bound). A state
+ *  whose animations have all finished (or that never had one) is dropped; one with a running
+ *  transition, animation or script run is kept, since its runs may still be asked about; a
+ *  re-inserted element gets a fresh state from its next style pass, as a browser restarts an
+ *  element that left the document. Called when a detached subtree was connected and
+ *  the removal is not a move. */
+export function forgetPristineAnimations(node: Node): void {
+  if (node.nodeType !== 1) return;
+  const el = node as Element;
+  const st = states.get(el);
+  if (st !== undefined && nothingLeft(el, st)) states.delete(el);
+  for (const k of el.kids) forgetPristineAnimations(k);
+}
+
+/** Throwaway debug (not for a PR): animation state keyed by elements. */
+export function debugAnimationSizes(): string {
+  return "states=" + String(states.size) + " running=" + String(running.length);
+}

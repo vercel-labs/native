@@ -56,7 +56,7 @@ import { pointHitsHook } from "./point-hook.ts";
 import { flushLayoutHook } from "./layout-flush-hook.ts";
 import { cancelSmoothScrollHook, smoothScrollHook } from "./smooth-hook.ts";
 import { snapScrollPositionHook } from "./snap-hook.ts";
-import { Animation, KeyframeEffect, KeyframeRun, cancelTransitionOnDetach, elementAnimations, startScriptRun } from "./animation.ts";
+import { Animation, KeyframeEffect, KeyframeRun, cancelTransitionOnDetach, elementAnimations, forgetPristineAnimations, startScriptRun } from "./animation.ts";
 export { KeyframeEffect };
 export type { ComputedEffectTiming, EffectTiming, KeyframeAnimationOptions } from "./animation.ts";
 import type { KeyframeAnimationOptions } from "./animation.ts";
@@ -3318,6 +3318,9 @@ export class Node extends EventTarget {
     if (wasConnected && svgDetach.fn !== null) svgDetach.fn(child);
     // A transition doesn't survive the element leaving the document: it is canceled there.
     if (wasConnected) cancelTransitionOnDetach(child);
+    // The element's style pass made an animation state for it; a state that never animated goes
+    // with the removed subtree instead of staying in the map for the document's lifetime.
+    if (!atomicMove && wasConnected) forgetPristineAnimations(child);
     noteStructureChange(this);
     invalidateStyleOf(this);
     return child;
@@ -18113,3 +18116,17 @@ function xmlMarkup(node: Node): string {
 
 // Filled in by mount() from the compiled node tables before user code runs.
 export const document: Document = new HTMLDocument();
+
+/** Throwaway debug (not for a PR): sizes of the module-level node/element collections. */
+export function debugDomSizes(): string {
+  let live = 0;
+  let c: HTMLCollection | null = liveHead;
+  while (c !== null) {
+    live++;
+    c = c.nextLive;
+  }
+  return "classNameLists=" + String(classNameLists.size) + " labelLists=" + String(labelLists.size) +
+    " observers=" + String(OBSERVERS.length) + " topLayer=" + String(topLayer.length) +
+    " popovers=" + String(openPopovers.length) + " iterators=" + String(liveIterators.length) +
+    " liveCollections=" + String(live);
+}
