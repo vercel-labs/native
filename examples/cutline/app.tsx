@@ -353,6 +353,8 @@ const FRAME_SLOTS: number[] = [];
 for (let i = 0; i < FRAMES; i++) FRAME_SLOTS.push(i);
 
 function App() {
+  const [clipName, setClipName] = useState("A014 Rider");
+  const [clipLength, setClipLength] = useState("00:09:14");
   useEffect(() => {
     const view = document.getElementById("view") as HTMLCanvasElement;
     const viewCtx = view.getContext("2d")!;
@@ -363,6 +365,7 @@ function App() {
     const sample = sampleCanvas.getContext("2d")!;
     const parade = scope.createImageData(SCOPE_W, SCOPE_H);
     const digits = document.getElementById("digits")!;
+    let shownClipName = "";
     const flag = document.getElementById("flag")!;
     const playhead = document.getElementById("playhead")!;
     const title = document.getElementById("super")!;
@@ -454,6 +457,17 @@ function App() {
         const top = clipAt(V2, x);
         const playing = top !== null ? top : clipAt(V1, x);
         meta.textContent = (playing === null ? "—" : playing.name.split(" ")[0]) + " · 24 fps · 6K";
+        const shownName = playing === null ? "—" : playing.name;
+        if (shownName !== shownClipName) {
+          shownClipName = shownName;
+          setClipName(shownName);
+          let length = "—";
+          if (playing !== null) {
+            const span = Math.max(1, Math.round((framesAt(playing.x + playing.width) - framesAt(playing.x)) / FPS));
+            length = two(Math.floor(span / 3600)) + ":" + two(Math.floor(span / 60) % 60) + ":" + two(span % 60);
+          }
+          setClipLength(length);
+        }
         const fade = Math.min(x - TITLE.x, TITLE.x + TITLE.width - x) / 24;
         title.style.opacity = String(clamp(fade, 0, 1));
 
@@ -619,9 +633,9 @@ function App() {
           </div>
         </section>
         <section className="panel grow">
-          <div className="label"><span>Clip</span><b>A014 Rider</b></div>
+          <div className="label"><span>Clip</span><b id="clip-name">{clipName}</b></div>
           <div className="rows">
-            <span>Duration</span><b>00:09:14</b>
+            <span>Duration</span><b>{clipLength}</b>
             <span>Speed</span>
             <NumberInput id="speed" aria-label="Speed" defaultValue={1} format={{ style: "percent" }}>
               <NumberInputGroup className="field"><NumberInputControl /></NumberInputGroup>
