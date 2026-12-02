@@ -1461,7 +1461,7 @@ export class WebGL2RenderingContext {
    * is the right one then.
    */
   private requiredUploadBytes(width: number, height: number, depth: number, format: number,
-                              type: number): number {
+                              type: number, threeDimensional: boolean): number {
     if ((this.bufferBindings.get(this.PIXEL_UNPACK_BUFFER) ?? null) !== null) return -1;
     const bytesPerPixel = pixelBytes(format, type);
     if (bytesPerPixel <= 0) return -1;
@@ -1471,28 +1471,43 @@ export class WebGL2RenderingContext {
     if (width > 65536 || height > 65536 || depth > 65536) return -1;
     if (width <= 0 || height <= 0 || depth <= 0) return 0;
     const rowLength = this.unpackRowLength > 0 ? this.unpackRowLength : width;
-    const imageHeight = this.unpackImageHeight > 0 ? this.unpackImageHeight : height;
     const rowBytes = rowLength * bytesPerPixel;
     // Chrome's count: every row but the last is padded to the alignment, the last is not, and a
     // row length that differs from the width leaves the last row its own width.
     const lastRowBytes = this.unpackRowLength > 0 && this.unpackRowLength !== width
       ? width * bytesPerPixel : rowBytes;
     const paddedRowBytes = rowBytes + (alignment - (rowBytes % alignment)) % alignment;
-    const rows = imageHeight * (depth - 1) + height;
-    const imageBytes = paddedRowBytes * (rows - 1) + lastRowBytes;
-    const skipBytes = this.unpackSkipImages * paddedRowBytes * imageHeight +
-      this.unpackSkipRows * paddedRowBytes + this.unpackSkipPixels * bytesPerPixel;
-    return imageBytes + skipBytes;
+    if (!threeDimensional) {
+      // A 2D upload ignores UNPACK_IMAGE_HEIGHT and UNPACK_SKIP_IMAGES, as Chrome does.
+      const imageBytes = paddedRowBytes * (height - 1) + lastRowBytes;
+      const skipBytes = this.unpackSkipRows * paddedRowBytes +
+        this.unpackSkipPixels * bytesPerPixel;
+      return imageBytes + skipBytes;
+    }
+    // A 3D upload reads its region out of a source image UNPACK_IMAGE_HEIGHT rows tall (the region
+    // height when that is 0). The rows it skips are inside that image, so a region that would run
+    // past the image's bottom is INVALID_OPERATION, whatever the view's length; Chrome raises it.
+    const imageHeight = this.unpackImageHeight > 0 ? this.unpackImageHeight : height;
+    if (this.unpackSkipRows + height > imageHeight) return -2;
+    // Each image is imageHeight padded rows; the region sits at skipRows rows into the first, and
+    // every later image follows a whole image (skip images before it too).
+    const imageStride = paddedRowBytes * imageHeight;
+    const regionBytes = paddedRowBytes * (this.unpackSkipRows + height - 1) + lastRowBytes;
+    return this.unpackSkipImages * imageStride + (depth - 1) * imageStride + regionBytes +
+      this.unpackSkipPixels * bytesPerPixel;
   }
 
   /** Whether a pixel view holds the bytes the region needs. A shorter one is INVALID_OPERATION
    *  with no upload, as Chrome refuses it, so the driver never reads past the view. */
   private uploadFits(width: number, height: number, depth: number, format: number, type: number,
-                     pixels: GlView): boolean {
-    const needed = this.requiredUploadBytes(width, height, depth, format, type);
-    if (needed < 0 || viewBytes(pixels).length >= needed) return true;
-    this.fail(this.INVALID_OPERATION);
-    return false;
+                     pixels: GlView, threeDimensional: boolean): boolean {
+    const needed = this.requiredUploadBytes(width, height, depth, format, type, threeDimensional);
+    if (needed === -1) return true; // the driver's own error is the right one
+    if (needed === -2 || viewBytes(pixels).length < needed) {
+      this.fail(this.INVALID_OPERATION);
+      return false;
+    }
+    return true;
   }
 
   // Uploads take any typed array, as the IDL's ArrayBufferView allows: three.js sends half-float
@@ -1526,7 +1541,7 @@ export class WebGL2RenderingContext {
     if (pixels === null) {
       hostGlTexImage2DNull(this.hostId, target, level, internalformat, width, height, border, format, type);
     } else {
-      if (!this.uploadFits(width, height, 1, format, type, pixels)) return;
+      if (!this.uploadFits(width, height, 1, format, type, pixels, false)) return;
       hostGlTexImage2D(this.hostId, target, level, internalformat, width, height, border, format, type,
                        viewBytes(pixels));
     }
@@ -1547,7 +1562,7 @@ export class WebGL2RenderingContext {
 
   texImage3D(target: number, level: number, internalformat: number, width: number, height: number,
              depth: number, border: number, format: number, type: number, pixels: GlView | null): void {
-    if (pixels !== null && !this.uploadFits(width, height, depth, format, type, pixels)) return;
+    if (pixels !== null && !this.uploadFits(width, height, depth, format, type, pixels, true)) return;
     hostGlTexImage3D(this.hostId, target, level, internalformat, width, height, depth, border, format, type,
                      pixels === null ? new Uint8Array(0) : viewBytes(pixels));
     this.noteTexture(target, level, internalformat, width, height);
@@ -1579,7 +1594,7 @@ export class WebGL2RenderingContext {
     const height = heightOrFormat;
     const format = typeof formatOrType === "number" ? formatOrType : 0;
     const type = typeof typeOrSource === "number" ? typeOrSource : 0;
-    if (!this.uploadFits(width, height, 1, format, type, pixels)) return;
+    if (!this.uploadFits(width, height, 1, format, type, pixels, false)) return;
     hostGlTexSubImage2D(this.hostId, target, level, x, y, width, height, format, type, viewBytes(pixels));
   }
 
@@ -2422,7 +2437,7 @@ export class WebGL2RenderingContext {
       this.fail(this.INVALID_VALUE);
       return;
     }
-    if (pixels !== null && !this.uploadFits(width, height, depth, format, type, pixels)) return;
+    if (pixels !== null && !this.uploadFits(width, height, depth, format, type, pixels, true)) return;
     hostGlTexSubImage3D(this.hostId, target, level, xoffset, yoffset, zoffset, width, height, depth,
                         format, type, pixels === null ? new Uint8Array(0) : viewBytes(pixels));
   }

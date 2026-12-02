@@ -568,3 +568,66 @@ gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, 2, gl.RGB, gl.UNSIGNED_BYTE, new Uin
 row("unpack-align-short", code());
 gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, 2, gl.RGB, gl.UNSIGNED_BYTE, new Uint8Array(7));
 row("unpack-align-exact", code());
+
+
+// --- the source image height for 3D uploads -------------------------------------------------
+// A 3D upload reads its region out of a source image UNPACK_IMAGE_HEIGHT rows tall (the region
+// height when that is 0); skipRows + height must fit inside it or the call is INVALID_OPERATION,
+// however long the view is. 2D uploads ignore UNPACK_IMAGE_HEIGHT and have no such rule.
+tex3D();
+gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 8);
+gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 1);
+gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 2, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(40));
+row("imageheight-missing", code());
+gl.pixelStorei(gl.UNPACK_IMAGE_HEIGHT, 2);
+gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 2, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(39));
+row("imageheight-39", code());
+gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 2, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(40));
+row("imageheight-40", code());
+gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 2, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(63));
+row("imageheight-63", code());
+gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 2, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(160));
+row("imageheight-160", code());
+gl.pixelStorei(gl.UNPACK_SKIP_IMAGES, 1);
+gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 2, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(103));
+row("imageheight-skipimage-103", code());
+gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 2, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(104));
+row("imageheight-skipimage-104", code());
+for (const p of [gl.UNPACK_ROW_LENGTH, gl.UNPACK_IMAGE_HEIGHT, gl.UNPACK_SKIP_ROWS, gl.UNPACK_SKIP_IMAGES]) {
+  gl.pixelStorei(p, 0);
+}
+
+mutable3D();
+gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 8);
+gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 1);
+gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA8, 2, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(40));
+row("image3d-imageheight-missing", code());
+gl.pixelStorei(gl.UNPACK_IMAGE_HEIGHT, 2);
+gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA8, 2, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(40));
+row("image3d-imageheight-40", code());
+for (const p of [gl.UNPACK_ROW_LENGTH, gl.UNPACK_IMAGE_HEIGHT, gl.UNPACK_SKIP_ROWS]) {
+  gl.pixelStorei(p, 0);
+}
+
+const t2u = gl.createTexture()!;
+gl.bindTexture(gl.TEXTURE_2D, t2u);
+gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, 4, 4);
+gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 8);
+gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 1);
+gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 2, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(39));
+row("imageheight-2d-39", code());
+gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 2, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(40));
+row("imageheight-2d-40", code());
+gl.pixelStorei(gl.UNPACK_IMAGE_HEIGHT, 2);
+gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 2, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(40));
+row("imageheight-2d-img2-40", code());
+for (const p of [gl.UNPACK_ROW_LENGTH, gl.UNPACK_IMAGE_HEIGHT, gl.UNPACK_SKIP_ROWS]) {
+  gl.pixelStorei(p, 0);
+}
+
+gl.pixelStorei(gl.UNPACK_SKIP_IMAGES, 2);
+gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 2, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(7));
+row("imageheight-2d-skipimages-7", code());
+gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 2, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(8));
+row("imageheight-2d-skipimages-8", code());
+gl.pixelStorei(gl.UNPACK_SKIP_IMAGES, 0);
