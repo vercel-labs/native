@@ -295,6 +295,45 @@ try {
   forgetCacheIdentities();
   ok("an entry patched in place behind a wrapper compiler changes the key", fastKey(options) !== wrapped);
 
+  // A wrapper around a compiler built from source: the wrapper names the JavaScript front end,
+  // and the toolchain it runs — the native compiler and its runtime pack — sits under it in the
+  // same tree. Swapping either in place rebuilds nothing visible in the wrapper or its dist, so
+  // the cache must key on the resolved compiler and pack, not stop at the wrapper.
+  const tree = join(work, "tree");
+  mkdirSync(join(tree, "bin"), { recursive: true });
+  mkdirSync(join(tree, "packages", "cli", "dist"), { recursive: true });
+  mkdirSync(join(tree, "runtime"), { recursive: true });
+  writeFileSync(join(tree, "bin", "scriptc.exe"), "#!/bin/sh\nexit 0\n");
+  writeFileSync(join(tree, "bin", "scriptc.exe.json"),
+    JSON.stringify({ tsc_ts: "../packages/cli/dist/main.js", runtime_pack: "../runtime" }));
+  writeFileSync(join(tree, "packages", "cli", "dist", "main.js"), "frontend one\n");
+  writeFileSync(join(tree, "runtime", "runtime-pack.json"), '{"runtime_abi":54,"units":"one"}');
+  const treeWrapper = join(work, "wrappers-tree", "scriptc");
+  mkdirSync(dirname(treeWrapper), { recursive: true });
+  writeFileSync(treeWrapper, `#!/bin/sh\nexec node ${join(tree, "packages", "cli", "dist", "main.js")} "$@"\n`);
+  process.env["NATIVE_SCRIPTC"] = treeWrapper;
+  delete process.env["SCRIPTC_RUNTIME_PACK"];
+  forgetCacheIdentities();
+  const wrappedTree = fastKey(options);
+  cache!.save({ key: programKey(wrappedTree, new Map()), fast: wrappedTree, out: output, dev: false,
+    bin: fakeBin, summary: "", stderr: "", diagnostics: "", files: new Map() });
+
+  const treeBin = join(tree, "bin", "scriptc.exe");
+  const treeBinStat = statSync(treeBin);
+  writeFileSync(treeBin, "#!/bin/sh\nexit 1\n");
+  utimesSync(treeBin, treeBinStat.atime, treeBinStat.mtime);
+  forgetCacheIdentities();
+  const wrappedTreeRebuilt = fastKey(options);
+  ok("the compiler under a wrapper rebuilt in place changes the key", wrappedTreeRebuilt !== wrappedTree);
+  ok("a rebuild under a wrapper misses the entry the old toolchain stored", cache!.lookupFast(wrappedTreeRebuilt) === null);
+
+  const treePack = join(tree, "runtime", "runtime-pack.json");
+  const treePackStat = statSync(treePack);
+  writeFileSync(treePack, '{"runtime_abi":54,"units":"two"}');
+  utimesSync(treePack, treePackStat.atime, treePackStat.mtime);
+  forgetCacheIdentities();
+  ok("the runtime pack under a wrapper rebuilt in place changes the key", fastKey(options) !== wrappedTreeRebuilt);
+
   // A compiler whose executable is itself a symlink: the manifest and the pack sit beside the
   // real file, so they are found (and hashed) only when the executable is resolved first.
   const realCompiler = join(work, "sym-exe", "real");
