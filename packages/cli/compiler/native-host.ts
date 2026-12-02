@@ -198,6 +198,58 @@ function cString(text: string): string {
   }).join("\n  ");
 }
 
+/** The shaders compile at Metal 3.0, which macOS 13 provides and every newer macOS runs. The build
+ *  Mac's toolchain otherwise takes its own newest version (Metal 4.0 from the runtime compiler on
+ *  macOS 26 and 27, 4.1 from Xcode 27's `metal`), and a library that asks for a language version
+ *  the running OS does not have is rejected. */
+export const METAL_LANGUAGE_VERSION = { major: 3, minor: 0 } as const;
+/** The app's macOS deployment floor. Only `xcrun metal` can record it: Xcode's toolchain targets
+ *  an older OS than the Mac it runs on, while the runtime compiler used by the capture helper has
+ *  no deployment-target option and always targets the build OS. */
+const METAL_MACOS_MIN = "14.0";
+/** The flags `xcrun metal` needs to record the floor and the language version. */
+const METAL_TOOLCHAIN_FLAGS = [`-mmacosx-version-min=${METAL_MACOS_MIN}`,
+                               `-std=metal${METAL_LANGUAGE_VERSION.major}.${METAL_LANGUAGE_VERSION.minor}`];
+
+/** What the VERS records in a metallib ask of the OS: the newest Metal language version, and the
+ *  newest macOS deployment target (Darwin major - 17; null when the record names no target). A
+ *  metallib carries one record per AIR module. */
+export interface MetallibVers {
+  language: { major: number; minor: number } | null;
+  deployment: number | null;
+  records: number;
+}
+
+/** Reads the VERS records a metallib carries, so the build can refuse one that asks for a newer
+ *  Metal language version than the app supports (a record is marked "VERS", then an 8-byte size
+ *  and the macOS platform, then the target and language version). */
+export function metallibVers(bytes: Buffer): MetallibVers {
+  let records = 0;
+  let deployment: number | null = null;
+  let language: { major: number; minor: number } | null = null;
+  for (let at = bytes.indexOf("VERS"); at >= 0; at = bytes.indexOf("VERS", at + 1)) {
+    // Platform 2 is macOS; a record for another platform is not an ask this app has to meet.
+    if (at + 14 > bytes.length || bytes.readUInt16LE(at + 4) !== 8 || bytes.readUInt16LE(at + 6) !== 2) continue;
+    records++;
+    const target = bytes.readUInt16LE(at + 8);
+    if (deployment === null || target > deployment) deployment = target;
+    const major = bytes.readUInt16LE(at + 10);
+    const minor = bytes.readUInt16LE(at + 12);
+    if (language === null || major > language.major || (major === language.major && minor > language.minor)) {
+      language = { major, minor };
+    }
+  }
+  return { language, deployment, records };
+}
+
+/** Whether a metallib asks for a newer Metal language version than the app's floor. */
+export function metallibTooNew(bytes: Buffer): boolean {
+  const { language } = metallibVers(bytes);
+  if (language === null) return false;
+  return language.major > METAL_LANGUAGE_VERSION.major ||
+    (language.major === METAL_LANGUAGE_VERSION.major && language.minor > METAL_LANGUAGE_VERSION.minor);
+}
+
 /** The header's text for a metallib (which may be empty) and the shader source. */
 function shaderHeader(bytes: Buffer | null, source: string): string {
   const byteLines: string[] = [];
@@ -215,8 +267,8 @@ function shaderHeader(bytes: Buffer | null, source: string): string {
     "",
     "#include <stddef.h>",
     "",
-    "// The compositor's shaders, compiled when the app was built. Empty when the build had no",
-    "// Metal toolchain, in which case the source below is compiled at launch.",
+    "// The compositor's shaders, compiled when the app was built. Empty when the build could",
+    "// not precompile them, in which case the source below is compiled at launch.",
     "static const unsigned char native_quad_metallib[] = {",
     ...byteLines,
     "};",
@@ -237,6 +289,12 @@ function shaderHeader(bytes: Buffer | null, source: string): string {
  * Without it, the Metal compiler every Mac has still produces one at build time: capture-shaders
  * takes the AIR library it writes. When neither can, the header carries only the source, and the
  * app compiles that at launch.
+ *
+ * Both compile at Metal 3.0, the language version every macOS the host supports has. Xcode's
+ * `xcrun metal` can also record the macOS 14.0 deployment floor; the runtime compiler the capture
+ * helper uses cannot target an older OS than the build Mac, so a library captured on a newer Mac
+ * only runs there. The app falls back to compiling the source when opening the library or building
+ * its pipelines fails, which covers an app carried to an older macOS.
  */
 export function prepareMetalShaders(hostDir: string, buildDir: string,
                                     platform: NodeJS.Platform = process.platform): MetalShaders | null {
@@ -252,11 +310,12 @@ export function prepareMetalShaders(hostDir: string, buildDir: string,
   const metallibPath = join(buildDir, "native-metal-shaders.metallib");
   const keyPath = headerPath + ".key";
   const tools = hasMetalTools();
-  // The toolchain belongs in the key: a build that had no Metal compiler is worth redoing once
-  // one is installed, since the app then carries the shaders instead of compiling them.
+  // The toolchain and the flags belong in the key: a build that had no Metal compiler is worth
+  // redoing once one is installed, and a header built with different flags must be rebuilt.
   const key = createHash("sha256")
     .update(source).update("\0").update(helperSource).update("\0")
     .update(manifestSource).update("\0")
+    .update(METAL_TOOLCHAIN_FLAGS.join(" ")).update("\0")
     .update(tools ? "xcrun" : "capture")
     .digest("hex");
   if (existsSync(headerPath) && existsSync(keyPath) && readFileSync(keyPath, "utf8") === key) {
@@ -274,12 +333,24 @@ export function prepareMetalShaders(hostDir: string, buildDir: string,
   let note = "";
   if (tools) {
     const air = join(buildDir, "native-metal-shaders.air");
-    const compiled = spawnSync("xcrun", ["--sdk", "macosx", "metal", "-c", shaderPath, "-o", air], { encoding: "utf8" });
+    const compiled = spawnSync("xcrun", ["--sdk", "macosx", "metal", ...METAL_TOOLCHAIN_FLAGS, "-c", shaderPath, "-o", air],
+                                { encoding: "utf8" });
+    // `metallib` links the AIR the compile step wrote and takes no deployment-target flag: the
+    // target is recorded in the AIR by `metal -mmacosx-version-min=14.0` above. The clang-style
+    // flag is not a metallib option, and passing it makes the link fail (which would drop this
+    // build to the capture path and lose the macOS 14-targeted library).
     const linked = compiled.status === 0 && !compiled.error
       ? spawnSync("xcrun", ["--sdk", "macosx", "metallib", air, "-o", metallibPath], { encoding: "utf8" })
       : compiled;
     if (compiled.status === 0 && linked.status === 0 && !linked.error && existsSync(metallibPath)) {
-      bytes = readFileSync(metallibPath);
+      const built = readFileSync(metallibPath);
+      if (metallibTooNew(built)) {
+        const asked = metallibVers(built).language;
+        note = `the Metal toolchain produced a ${asked === null ? "?" : asked.major + "." + asked.minor} library, newer than the ` +
+          `${METAL_LANGUAGE_VERSION.major}.${METAL_LANGUAGE_VERSION.minor} the app supports; using the pinned capture instead`;
+      } else {
+        bytes = built;
+      }
     } else {
       note = `the Metal toolchain did not compile the shaders: ${(compiled.stderr || linked.stderr || "").trim() || "no output"}`;
     }
@@ -293,8 +364,17 @@ export function prepareMetalShaders(hostDir: string, buildDir: string,
     if (helper.status === 0 && !helper.error) {
       const captured = spawnSync(helperBin, [shaderPath, metallibPath], { encoding: "utf8" });
       if (captured.status === 0 && !captured.error && existsSync(metallibPath)) {
-        bytes = readFileSync(metallibPath);
-        note = "";
+        const capturedBytes = readFileSync(metallibPath);
+        if (metallibTooNew(capturedBytes)) {
+          const asked = metallibVers(capturedBytes).language;
+          if (note === "") {
+            note = `the Metal compiler produced a ${asked === null ? "?" : asked.major + "." + asked.minor} library, newer than the ` +
+              `${METAL_LANGUAGE_VERSION.major}.${METAL_LANGUAGE_VERSION.minor} the app supports`;
+          }
+        } else {
+          bytes = capturedBytes;
+          note = "";
+        }
       } else if (note === "") {
         note = `the Metal compiler could not make the shaders' library: ${(captured.stderr || "").trim() || "no output"}`;
       }
