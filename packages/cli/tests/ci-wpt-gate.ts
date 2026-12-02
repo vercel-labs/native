@@ -11,8 +11,8 @@ import { fileURLToPath } from "node:url";
 const ROOT = fileURLToPath(new URL("../../..", import.meta.url));
 const SCRIPT = join(ROOT, "scripts", "ci", "wpt-gate.mjs");
 const dir = mkdtempSync(join(tmpdir(), "native-wpt-gate-"));
-const { knownErrorsFromBase } = await import(SCRIPT) as {
-  knownErrorsFromBase: (baseRef: string, cwd?: string) => { path: string; status: string }[];
+const { knownNonPassFromBase } = await import(SCRIPT) as {
+  knownNonPassFromBase: (baseRef: string, cwd?: string) => { path: string; status: string }[];
 };
 
 let failed = 0;
@@ -65,6 +65,7 @@ function baseRepo(results: object[] | null): string {
 const pass = (path: string) => ({ path, kind: "reftest", status: "pass" });
 const fail = (path: string) => ({ path, kind: "reftest", status: "fail", reason: "pixels differ" });
 const error = (path: string, reason: string) => ({ path, kind: "reftest", status: "error", reason });
+const crash = (path: string, reason: string) => ({ path, kind: "reftest", status: "crash", reason });
 
 const baseline = write("baseline", [pass("a.html"), pass("b.html"), pass("c.html")]);
 check("an unchanged run passes", gate([write("same", [pass("a.html"), pass("b.html")])], baseline).status === 0);
@@ -100,23 +101,28 @@ const many = Array.from({ length: 100 }, (_, at) => pass(`p${at}.html`));
 many[0] = error("p0.html", "script threw");
 check("an error rate over the cap fails", gate([write("rate", many)], write("rate-baseline", many.map((r) => pass(String(r.path))))).status === 1);
 
-// Without a native baseline, the errors the base branch's committed results already record are
-// known. The gate reads the base commit, never the pull request's tree.
-const knownBase = baseRepo([pass("a.html"), error("known.html", "known crash")]);
+// Without a native baseline, the pages the base branch's committed results do not pass are known:
+// an error or crash on a page that already failed is not a new error. The gate reads the base
+// commit, never the pull request's tree.
+const knownBase = baseRepo([pass("a.html"), error("known.html", "known crash"), fail("failed.html"), crash("crashed.html", "SIGSEGV")]);
 // A pull request can edit its own results.json; that must not widen the known list.
 writeFileSync(
   join(knownBase, "packages", "cli", "wpt", "results.json"),
   JSON.stringify({ results: [pass("a.html"), error("sneaky.html", "edited")] }),
 );
-const known = knownErrorsFromBase("canary", knownBase);
+const known = knownNonPassFromBase("canary", knownBase);
 check(
-  "known errors come from the base commit",
-  known.some((result) => result.path === "known.html") && !known.some((result) => result.path === "sneaky.html"),
+  "known pages come from the base commit",
+  known.some((result) => result.path === "known.html") &&
+    known.some((result) => result.path === "failed.html") &&
+    known.some((result) => result.path === "crashed.html") &&
+    !known.some((result) => result.path === "a.html") &&
+    !known.some((result) => result.path === "sneaky.html"),
   JSON.stringify(known),
 );
-check("empty base results know no errors", knownErrorsFromBase("canary", baseRepo([])).length === 0);
-check("a base without results knows no errors", knownErrorsFromBase("canary", baseRepo(null)).length === 0);
-check("a bad base ref is not used", knownErrorsFromBase("--upload-pack=x", knownBase).length === 0);
+check("empty base results know nothing", knownNonPassFromBase("canary", baseRepo([])).length === 0);
+check("a base without results knows nothing", knownNonPassFromBase("canary", baseRepo(null)).length === 0);
+check("a bad base ref is not used", knownNonPassFromBase("--upload-pack=x", knownBase).length === 0);
 
 // The committed results are several megabytes; the git output must not be truncated.
 const padding = "x".repeat(600);
@@ -124,12 +130,32 @@ const bigResults = Array.from({ length: 2000 }, (_, at) => ({ path: `p${at}.html
 bigResults[0] = error("big-known.html", "known crash");
 check(
   "a base results file over a megabyte is read in full",
-  knownErrorsFromBase("canary", baseRepo(bigResults)).some((result) => result.path === "big-known.html"),
+  knownNonPassFromBase("canary", baseRepo(bigResults)).some((result) => result.path === "big-known.html"),
 );
 
 const knownRun = write("known-run", [pass("a.html"), error("known.html", "known crash")]);
 const fallback = gate([knownRun], undefined, undefined, [], { cwd: knownBase, baseRef: "canary" });
 check("known errors from the base pass without a native baseline", fallback.status === 0, fallback.text);
+
+const driftRun = write("drift-run", [pass("a.html"), error("failed.html", "compiler crash")]);
+const drift = gate([driftRun], undefined, undefined, [], { cwd: knownBase, baseRef: "canary" });
+check("a page the base already fails is not a new error when it errors", drift.status === 0, drift.text);
+
+const passToErrorRun = write("pass-to-error", [error("a.html", "script threw")]);
+const passToError = gate([passToErrorRun], undefined, undefined, [], { cwd: knownBase, baseRef: "canary" });
+check("a page that passed on the base still fails when it errors", passToError.status === 1, passToError.text);
+
+const failCrashRun = write("fail-crash", [crash("failed.html", "SIGSEGV")]);
+const failCrash = gate([failCrashRun], undefined, undefined, [], { cwd: knownBase, baseRef: "canary" });
+check("a crash on a page that only failed is a new error", failCrash.status === 1, failCrash.text);
+
+const knownCrashRun = write("known-crash", [crash("crashed.html", "SIGSEGV")]);
+const knownCrash = gate([knownCrashRun], undefined, undefined, [], { cwd: knownBase, baseRef: "canary" });
+check("a crash the base already records is known", knownCrash.status === 0, knownCrash.text);
+
+const passCrashRun = write("pass-crash", [crash("a.html", "SIGSEGV")]);
+const passCrash = gate([passCrashRun], undefined, undefined, [], { cwd: knownBase, baseRef: "canary" });
+check("a crash on a page that passed is a new error", passCrash.status === 1, passCrash.text);
 
 const sneakyRun = write("sneaky-run", [error("sneaky.html", "edited")]);
 const widened = gate([sneakyRun], undefined, undefined, [], { cwd: knownBase, baseRef: "canary" });
