@@ -15,6 +15,13 @@ import { tmpdir } from "node:os";
 import { decodePng } from "./png.ts";
 import type { Image } from "./png.ts";
 
+// The GPU arm only exists on macOS: elsewhere the test would ask for log lines the host never
+// prints, which failed the Linux suite.
+if (process.platform !== "darwin") {
+  console.log("ok   svg-filter-gpu: skipped (needs macOS and its Metal device)");
+  process.exit(0);
+}
+
 const PAGE = `<!doctype html>
 <html><head><meta name="native-window" content="width=320, height=180"><style>
 body { margin: 0; background: #ffffff; }
