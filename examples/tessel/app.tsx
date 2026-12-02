@@ -384,7 +384,7 @@ function buildEditor(code: HTMLElement, doc: Doc): Editor {
   adds.appendChild(band);
   const rows: HTMLElement[] = [];
   const caret = el("i", "caret", "");
-  for (let i = 0; i < doc.added.length && i <= doc.written + GHOSTS; i++) {
+  for (let i = 0; i < doc.added.length; i++) {
     let line: HTMLElement;
     if (i < doc.written) {
       line = row("ln add", String(doc.before.length + i + 1), "+");
@@ -393,7 +393,7 @@ function buildEditor(code: HTMLElement, doc: Doc): Editor {
       line = row("ln add live", String(doc.before.length + i + 1), "+");
       line.appendChild(caret);
     } else {
-      line = ghost(doc, i, GHOST_OPACITY[i - doc.written - 1]);
+      line = ghost(doc, i, GHOST_OPACITY[Math.min(i - doc.written - 1, GHOSTS - 1)]);
     }
     adds.appendChild(line);
     rows.push(line);
@@ -567,7 +567,7 @@ function App() {
       now.appendChild(editor.caret);
       editor.band.style.transform = "translateY(" + String(live * ROW) + "px)";
       for (let i = live + 1; i < editor.rows.length; i++) {
-        editor.rows[i].style.opacity = String(GHOST_OPACITY[i - live - 1]);
+        editor.rows[i].style.opacity = String(GHOST_OPACITY[Math.min(i - live - 1, GHOSTS - 1)]);
       }
       // One more placeholder comes into view under the last, and the file below makes room.
       if (editor.rows.length < doc.added.length && editor.rows.length <= live + GHOSTS) {
@@ -701,7 +701,7 @@ function App() {
           <TreeItem value="transport">
             <TreeItemLabel>transport</TreeItemLabel>
             <TreeGroup>
-              <TreeItem value="send.ts"><TreeItemLabel><i className="leaf"></i>send.ts<span className="note plus">+{sent}</span></TreeItemLabel></TreeItem>
+              <TreeItem value="send.ts"><TreeItemLabel><i className="leaf"></i>send.ts<span className="note plus">+{SEND.added.length}</span></TreeItemLabel></TreeItem>
               <TreeItem value="timing.ts"><TreeItemLabel><i className="leaf"></i>timing.ts</TreeItemLabel></TreeItem>
               <TreeItem value="types.ts"><TreeItemLabel><i className="leaf"></i>types.ts</TreeItemLabel></TreeItem>
               <TreeItem value="http.ts"><TreeItemLabel><i className="leaf"></i>http.ts</TreeItemLabel></TreeItem>
@@ -769,7 +769,7 @@ function App() {
         <Separator />
         <div className="card">
           <div className="label"><span>Changes</span><span>2 files</span></div>
-          <div className="file" style={{ marginTop: "6px" }}>send.ts<span><span className="plus">+{sent}</span><span className="minus">−5</span></span></div>
+          <div className="file" style={{ marginTop: "6px" }}>send.ts<span><span className="plus">+{SEND.added.length}</span><span className="minus">−{SEND.removed.length}</span></span></div>
           <div className={testing ? "file" : "file idle"}>send.test.ts<span className={testing ? "plus" : ""}>{testing ? "+" + String(tested) : "queued"}</span></div>
         </div>
 
