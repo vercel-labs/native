@@ -484,3 +484,87 @@ drain();
 compressedTarget();
 gl.compressedTexImage2D(gl.TEXTURE_2D, 0, DXT5, 4, 4, 0, view32, 4, 4);
 row("compressed-u32-byte-off4-len4", code());
+
+// --- an upload's view must hold the bytes its region and the pixel storage parameters describe:
+// Chrome refuses a shorter one with INVALID_OPERATION and uploads nothing.
+function tex3D(): WebGLTexture {
+  const t = gl.createTexture()!;
+  gl.bindTexture(gl.TEXTURE_3D, t);
+  gl.texStorage3D(gl.TEXTURE_3D, 1, gl.RGBA8, 2, 2, 2);
+  return t;
+}
+tex3D();
+gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 2, 2, 2, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(28));
+row("sub3d-short", code());
+tex3D();
+gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 2, 2, 2, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(32));
+row("sub3d-exact", code());
+function mutable3D(): WebGLTexture {
+  const t = gl.createTexture()!;
+  gl.bindTexture(gl.TEXTURE_3D, t);
+  return t;
+}
+mutable3D();
+gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA8, 2, 2, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(28));
+row("image3d-short", code());
+mutable3D();
+gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA8, 2, 2, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(32));
+row("image3d-exact", code());
+
+// The refused upload left the texture as it was: red where a green one would have written.
+const t3 = tex3D();
+const red = new Uint8Array(32);
+for (let i = 0; i < 32; i += 4) {
+  red[i] = 255;
+  red[i + 3] = 255;
+}
+gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 2, 2, 2, gl.RGBA, gl.UNSIGNED_BYTE, red);
+const fb3 = gl.createFramebuffer()!;
+gl.bindFramebuffer(gl.FRAMEBUFFER, fb3);
+gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, t3, 0, 0);
+const green = new Uint8Array(4);
+green[1] = 255;
+green[3] = 255;
+gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 2, 2, 2, gl.RGBA, gl.UNSIGNED_BYTE, green);
+row("sub3d-short-error", code());
+const px3 = new Uint8Array(4);
+gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px3);
+row("sub3d-short-unchanged", px3[0] === 255 && px3[1] === 0);
+gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+// The 2D uploads follow the same rule.
+const t2d = gl.createTexture()!;
+gl.bindTexture(gl.TEXTURE_2D, t2d);
+gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, 4, 4);
+gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 4, 4, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(60));
+row("sub2d-short", code());
+gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 4, 4, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(64));
+row("sub2d-exact", code());
+const tImg = gl.createTexture()!;
+gl.bindTexture(gl.TEXTURE_2D, tImg);
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 4, 4, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(60));
+row("image2d-short", code());
+gl.bindTexture(gl.TEXTURE_2D, tImg);
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 4, 4, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(64));
+row("image2d-exact", code());
+
+// The pixel storage parameters are part of the count: row length 8 with one skipped row over a
+// 2x1 region needs two 32-byte rows.
+tex3D();
+gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 8);
+gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 1);
+gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 2, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(36));
+row("unpack-row-skip-short", code());
+gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 2, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(40));
+row("unpack-row-skip-exact", code());
+gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
+gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+
+// Alignment pads every row: a 1x2 RGB8 region's rows are 3 bytes padded to 4.
+const tRGB = gl.createTexture()!;
+gl.bindTexture(gl.TEXTURE_2D, tRGB);
+gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGB8, 1, 2);
+gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, 2, gl.RGB, gl.UNSIGNED_BYTE, new Uint8Array(6));
+row("unpack-align-short", code());
+gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, 2, gl.RGB, gl.UNSIGNED_BYTE, new Uint8Array(7));
+row("unpack-align-exact", code());

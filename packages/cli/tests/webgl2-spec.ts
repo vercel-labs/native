@@ -112,6 +112,22 @@ const rows = [
   "compressed-u16-byte-off8 1281",
   "compressed-u32-byte-off16 0",
   "compressed-u32-byte-off4-len4 1281",
+  // A view shorter than the region and the pixel storage parameters need is refused with
+  // INVALID_OPERATION and nothing is uploaded; an exact one is accepted.
+  "sub3d-short 1282",
+  "sub3d-exact 0",
+  "image3d-short 1282",
+  "image3d-exact 0",
+  "sub3d-short-error 1282",
+  "sub3d-short-unchanged true",
+  "sub2d-short 1282",
+  "sub2d-exact 0",
+  "image2d-short 1282",
+  "image2d-exact 0",
+  "unpack-row-skip-short 1282",
+  "unpack-row-skip-exact 0",
+  "unpack-align-short 1282",
+  "unpack-align-exact 0",
 ];
 
 const app = join(dir, "spec");
