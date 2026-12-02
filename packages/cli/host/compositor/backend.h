@@ -53,6 +53,16 @@ typedef struct {
    */
   void (*draw_quad)(CompBackend *b, int tex, CompRect src, const CompMatrix *matrix, float opacity,
                     const CompRect *clip, float radius);
+  /**
+   * Blurs `rect` of the pass's target in place and draws the result back over it, for a backdrop
+   * filter. The caller has drawn what is behind the element and draws the element over the result.
+   * `sigma` is in device pixels, `taps` how far each side the kernel reaches, `radius` rounds the
+   * drawn result's corners, and `color` is the 4x5 CSS filter matrix on straight colour (NULL for
+   * none). Answers 0 when the backend has no blur pass; a host only marks backdrop chunks in its
+   * command view when its backend can draw them, so those hosts keep their own path for the frame.
+   */
+  int (*backdrop_blur)(CompBackend *b, CompRect rect, const CompRect *clip, float sigma, int taps,
+                       float radius, const double *color);
   /** Fills a device-space rect with a straight-alpha 0xRRGGBBAA colour. */
   void (*fill_rect)(CompBackend *b, CompRect rect, uint32_t color);
 

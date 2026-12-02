@@ -23,7 +23,15 @@ typedef struct {
   float view[2];   // device width, height
   float flags[2];  // MT_SAMPLE_* bits, then unused
   float tint[4];   // colour multiplied into the sample, white for a plain quad
+  float blur[4];   // the blur pass: 1 along y (0 along x), the tap count, then unused
+  float w[129];    // the blur pass's kernel, centre first (see shaders.metal)
 } MTUniforms;
+
+// The colour matrix a backdrop filter's draw takes, matching BackdropColor in shaders.metal.
+typedef struct {
+  float row0[4], row1[4], row2[4], row3[4];
+  float off[4];
+} MTBackdropColor;
 
 // How a quad samples its texture: by default the nearest texel, which is the texel itself when
 // the quad lands on whole device pixels at scale 1.
@@ -53,6 +61,19 @@ typedef struct {
 @implementation MtStage
 @end
 
+// The textures one in-place blur size runs through. Kept on the backend keyed by the padded size,
+// the downsample factor and the region, so the same filter reuses them frame after frame.
+@interface MtBlurSet : NSObject
+@property(nonatomic, strong) id<MTLTexture> fullA;
+@property(nonatomic, strong) id<MTLTexture> fullB;
+@property(nonatomic, strong) id<MTLTexture> smallA;
+@property(nonatomic, strong) id<MTLTexture> smallB;
+@property(nonatomic) int fullW, fullH, smallW, smallH, factor, regionW, regionH, reach;
+@end
+
+@implementation MtBlurSet
+@end
+
 @interface MtBackend : NSObject
 @property(nonatomic, strong) id<MTLDevice> device;
 @property(nonatomic, strong) id<MTLCommandQueue> queue;
@@ -62,10 +83,15 @@ typedef struct {
 // The manifest's "quad" pipeline, the one every layer draws with.
 @property(nonatomic, strong) id<MTLRenderPipelineState> quadPipeline;
 @property(nonatomic, strong) id<MTLRenderPipelineState> maskPipeline;
+@property(nonatomic, strong) id<MTLRenderPipelineState> blurPipeline;
+@property(nonatomic, strong) id<MTLRenderPipelineState> backdropPipeline;
 // The manifest's "canvas_sdf" pipeline, which draws a 2D canvas's shapes.
 @property(nonatomic, strong) id<MTLRenderPipelineState> sdfPipeline;
 // The command buffer each canvas texture's last batch was drawn with, so a readback waits for it.
 @property(nonatomic, strong) NSMutableDictionary *canvasWrites;
+// The texture sets an in-place bitmap blur runs through (mt_blur_rgba), a few of them: a page that
+// filters regions of more than one size every frame must not re-make them every call.
+@property(nonatomic, strong) NSMutableArray *blurSets;
 @property(nonatomic, strong) id<MTLTexture> white;
 // Untyped: a destroyed texture's slot holds NSNull, which a generic array would reject.
 @property(nonatomic, strong) NSMutableArray *textures;
@@ -525,6 +551,463 @@ int mt_draw_quad_masked(CompBackend *backend, int content, int mask, CompRect sr
     if (x1 <= x0 || y1 <= y0) return 0;
     scissor = (MTLScissorRect){(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0),
                                (NSUInteger)(y1 - y0)};
+  }
+  [m.encoder setScissorRect:scissor];
+  [m.encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+  return 1;
+}
+
+/** How far a Gaussian blur of `sigma` texels reaches on each side: three deviations, which is
+ *  where the kernel's tail is under a thousandth of its peak. */
+static int mt_blur_reach(double sigma) {
+  if (!isfinite(sigma) || sigma <= 0.0) return 0;
+  double reach = ceil(3.0 * sigma);
+  return reach > 128.0 ? 128 : (int)reach;
+}
+
+/** Fills a blur pass's kernel: `taps` weights, the centre first, for `sigma` texels. The shader
+ *  divides by their sum, so the scale here only has to be consistent. */
+static void mt_blur_kernel(MTUniforms *u, double sigma, int taps) {
+  if (taps < 0) taps = 0;
+  if (taps > 128) taps = 128;
+  double s = sigma > 0.0 ? sigma : 0.5;
+  for (int i = 0; i <= taps; i++) {
+    u->w[i] = (float)exp(-(double)(i * i) / (2.0 * s * s));
+  }
+}
+
+/**
+ * Blurs `src` into `dst` with a separable Gaussian: the horizontal pass writes `tmp`, the vertical
+ * one `dst`. `sigma` is in texels; `taps` is how far each side of a texel the kernel reaches.
+ * Answers 0 when the blur pipeline or one of the textures is missing.
+ */
+int mt_tex_blur(CompBackend *backend, id<MTLTexture> src, id<MTLTexture> tmp, id<MTLTexture> dst,
+                double sigma, int taps) {
+  if (backend == NULL) return 0;
+  MtBackend *m = (__bridge MtBackend *)backend->impl;
+  if (m == nil || m.blurPipeline == nil || src == nil || tmp == nil || dst == nil) return 0;
+  id<MTLCommandBuffer> cb = [m.queue commandBuffer];
+  if (cb == nil) return 0;
+  for (int pass = 0; pass < 2; pass++) {
+    id<MTLTexture> from = pass == 0 ? src : tmp;
+    id<MTLTexture> to = pass == 0 ? tmp : dst;
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = to;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+    if (enc == nil) return 0;
+    MTUniforms u;
+    memset(&u, 0, sizeof(u));
+    u.m[0] = 1.0f;
+    u.m[5] = 1.0f;
+    u.m[10] = 1.0f;
+    u.m[15] = 1.0f;
+    u.params[0] = 1.0f;
+    u.params[1] = (float)from.width;
+    u.params[2] = (float)from.height;
+    u.view[0] = (float)to.width;
+    u.view[1] = (float)to.height;
+    u.tint[0] = u.tint[1] = u.tint[2] = u.tint[3] = 1.0f;
+    u.blur[0] = pass == 0 ? 0.0f : 1.0f;
+    u.blur[1] = (float)taps;
+    mt_blur_kernel(&u, sigma, taps);
+    [enc setRenderPipelineState:m.blurPipeline];
+    [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
+    [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+    [enc setFragmentTexture:from atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    [enc endEncoding];
+  }
+  [cb commit];
+  return 1;
+}
+
+/** The texture set an in-place blur of `w` by `h` padded texels, downsampled by `f`, runs
+ *  through: reused when the backend already holds one for this size and region, else made and
+ *  zeroed here. Answers nil when a texture could not be made. */
+static MtBlurSet *mt_blur_set(MtBackend *m, int w, int h, int f, int sw, int sh, int regionW,
+                              int regionH, int reach) {
+  for (NSUInteger i = 0; i < m.blurSets.count; i++) {
+    MtBlurSet *s = m.blurSets[i];
+    if (s.fullW == w && s.fullH == h && s.factor == f && s.smallW == sw && s.smallH == sh &&
+        s.regionW == regionW && s.regionH == regionH && s.reach == reach) {
+      if (i + 1 < m.blurSets.count) {
+        [m.blurSets removeObjectAtIndex:i];
+        [m.blurSets addObject:s]; // most recently used last
+      }
+      return s;
+    }
+  }
+  uint32_t usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+  MtBlurSet *s = [[MtBlurSet alloc] init];
+  s.fullA = mt_make_texture(m, w, h, usage);
+  s.fullB = mt_make_texture(m, w, h, usage);
+  s.smallA = f > 1 ? mt_make_texture(m, sw, sh, usage) : nil;
+  s.smallB = f > 1 ? mt_make_texture(m, sw, sh, usage) : nil;
+  s.fullW = w;
+  s.fullH = h;
+  s.smallW = sw;
+  s.smallH = sh;
+  s.factor = f;
+  s.regionW = regionW;
+  s.regionH = regionH;
+  s.reach = reach;
+  if (s.fullA == nil || s.fullB == nil || (f > 1 && (s.smallA == nil || s.smallB == nil))) {
+    return nil;
+  }
+  // The ring around the region is transparent and stays that way: each blur uploads only the
+  // region into the middle of fullA, so the texture is zeroed here, once, before anything on the
+  // queue can run. (A queued clear would race the first CPU upload and could wipe the region.)
+  unsigned char *zeros = (unsigned char *)calloc((size_t)w * (size_t)h, 4);
+  if (zeros != NULL) {
+    [s.fullA replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)w, (NSUInteger)h)
+               mipmapLevel:0
+                 withBytes:zeros
+               bytesPerRow:(NSUInteger)w * 4];
+    free(zeros);
+  }
+  if (m.blurSets == nil) m.blurSets = [NSMutableArray array];
+  while (m.blurSets.count >= 4) [m.blurSets removeObjectAtIndex:0];
+  [m.blurSets addObject:s];
+  return s;
+}
+
+/** Draws `from` over all of `to` with the quad pipeline, filtered linearly: the resample a wide
+ *  blur runs before and after its small pass. Answers 0 when the pass could not be encoded. */
+static int mt_encode_resample(id<MTLCommandBuffer> cb, id<MTLTexture> from, id<MTLTexture> to,
+                              id<MTLRenderPipelineState> pipeline) {
+  if (cb == nil || from == nil || to == nil || pipeline == nil) return 0;
+  MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+  rp.colorAttachments[0].texture = to;
+  rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+  rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+  rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+  id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+  if (enc == nil) return 0;
+  MTUniforms u;
+  memset(&u, 0, sizeof(u));
+  // The quad is the source's own rectangle, so it has to be scaled to fill the target's.
+  u.m[0] = (float)to.width / (float)from.width;
+  u.m[5] = (float)to.height / (float)from.height;
+  u.m[10] = 1.0f;
+  u.m[15] = 1.0f;
+  u.params[0] = 1.0f;
+  u.params[1] = (float)from.width;
+  u.params[2] = (float)from.height;
+  u.view[0] = (float)to.width;
+  u.view[1] = (float)to.height;
+  u.tint[0] = u.tint[1] = u.tint[2] = u.tint[3] = 1.0f;
+  u.flags[0] = (float)MT_SAMPLE_LINEAR;
+  [enc setRenderPipelineState:pipeline];
+  [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
+  [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+  [enc setFragmentTexture:from atIndex:0];
+  [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+  [enc endEncoding];
+  return 1;
+}
+
+/** One axis of the separable blur: `from` into `to`, with the backend's blur pipeline. */
+static int mt_encode_blur(id<MTLCommandBuffer> cb, id<MTLTexture> from, id<MTLTexture> to,
+                          id<MTLRenderPipelineState> pipeline, int vertical, double sigma,
+                          int taps) {
+  if (cb == nil || from == nil || to == nil || pipeline == nil) return 0;
+  MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+  rp.colorAttachments[0].texture = to;
+  rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+  rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+  rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+  id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+  if (enc == nil) return 0;
+  MTUniforms u;
+  memset(&u, 0, sizeof(u));
+  u.m[0] = 1.0f;
+  u.m[5] = 1.0f;
+  u.m[10] = 1.0f;
+  u.m[15] = 1.0f;
+  u.params[0] = 1.0f;
+  u.params[1] = (float)from.width;
+  u.params[2] = (float)from.height;
+  u.view[0] = (float)to.width;
+  u.view[1] = (float)to.height;
+  u.tint[0] = u.tint[1] = u.tint[2] = u.tint[3] = 1.0f;
+  u.blur[0] = vertical ? 1.0f : 0.0f;
+  u.blur[1] = (float)taps; // zero for an axis with no blur: the pass copies its input
+  mt_blur_kernel(&u, sigma, taps);
+  [enc setRenderPipelineState:pipeline];
+  [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
+  [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+  [enc setFragmentTexture:from atIndex:0];
+  [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+  [enc endEncoding];
+  return 1;
+}
+
+/**
+ * Blurs a bitmap in place for an SVG filter (see metal.h). The region is padded with the
+ * transparent texels the portable kernel counts outside the buffer, so the edge falloff matches
+ * it, and both axes run on the same quad-and-blur pipelines the backdrop filter uses. A blur wide
+ * enough to have no detail left below two texels runs on a quarter of them: the padded region is
+ * resampled down, blurred with a proportionally small sigma, and resampled back.
+ */
+int mt_blur_rgba(CompBackend *b, uint8_t *pixels, int w, int h, int stride, double sigmaX,
+                 double sigmaY) {
+  if (b == NULL || pixels == NULL || w <= 0 || h <= 0 || stride < w * 4) return 0;
+  MtBackend *m = (__bridge MtBackend *)b->impl;
+  if (m == nil || m.blurPipeline == nil || m.quadPipeline == nil) return 0;
+  if (!isfinite(sigmaX) || !isfinite(sigmaY)) return 0;
+  if (sigmaX < 0.0) sigmaX = 0.0;
+  if (sigmaY < 0.0) sigmaY = 0.0;
+  // The portable kernel returns the pixels untouched for either: nothing to do here.
+  if (sigmaX <= 0.3 && sigmaY <= 0.3) return 1;
+  double sigma = sigmaX > sigmaY ? sigmaX : sigmaY;
+  // The pass reaches three deviations each side, and the shader's tap loop stops at 128 texels:
+  // past that a blur would be cut short, so the CPU kernel (which caps its box radius the same
+  // way) takes it instead.
+  if (sigma > 42.0) return 0;
+  int reach = mt_blur_reach(sigma);
+  if (reach < 1) return 0;
+  int f = sigma >= 6.0 ? 2 : 1;
+  // NATIVE_SVG_BLUR_FACTOR overrides the downsample, the A/B for the pixel cost of a wider one.
+  const char *factor = getenv("NATIVE_SVG_BLUR_FACTOR");
+  if (factor != NULL && factor[0] >= '1' && factor[0] <= '8' && factor[1] == 0) {
+    f = factor[0] - '0';
+  }
+  if (f > 1 && (w < 16 || h < 16)) f = 1;
+  long long pw = (long long)w + 2LL * (long long)reach;
+  long long ph = (long long)h + 2LL * (long long)reach;
+  // Two full-size textures: keep the whole pass inside 160 MB of device memory.
+  if (pw <= 0 || ph <= 0 || pw * ph > 16LL * 1024LL * 1024LL) return 0;
+  int sw = f > 1 ? (int)((pw + f - 1) / f) : 0;
+  int sh = f > 1 ? (int)((ph + f - 1) / f) : 0;
+  MtBlurSet *set = mt_blur_set(m, (int)pw, (int)ph, f, sw, sh, w, h, reach);
+  if (set == nil) return 0;
+  // Only the region goes in: the ring around it is the transparent padding the portable kernel
+  // counts outside the buffer, and the texture was cleared when it was made.
+  int stats = getenv("NATIVE_SVG_FILTER_STATS") != NULL;
+  struct timespec t0, t1, t2, t3;
+  if (stats) clock_gettime(CLOCK_MONOTONIC, &t0);
+  [set.fullA replaceRegion:MTLRegionMake2D((NSUInteger)reach, (NSUInteger)reach, (NSUInteger)w,
+                                             (NSUInteger)h)
+                 mipmapLevel:0
+                   withBytes:pixels
+                 bytesPerRow:(NSUInteger)stride];
+  if (stats) clock_gettime(CLOCK_MONOTONIC, &t1);
+  id<MTLCommandBuffer> cb = [m.queue commandBuffer];
+  if (cb == nil) return 0;
+  id<MTLTexture> result = nil;
+  if (f > 1) {
+    double small = (double)f;
+    if (!mt_encode_resample(cb, set.fullA, set.smallA, m.quadPipeline) ||
+        !mt_encode_blur(cb, set.smallA, set.smallB, m.blurPipeline, 0, sigmaX / small,
+                        mt_blur_reach(sigmaX / small)) ||
+        !mt_encode_blur(cb, set.smallB, set.smallA, m.blurPipeline, 1, sigmaY / small,
+                        mt_blur_reach(sigmaY / small)) ||
+        !mt_encode_resample(cb, set.smallA, set.fullB, m.quadPipeline))
+      return 0;
+    result = set.fullB;
+  } else {
+    if (!mt_encode_blur(cb, set.fullA, set.fullB, m.blurPipeline, 0, sigmaX,
+                        mt_blur_reach(sigmaX)) ||
+        !mt_encode_blur(cb, set.fullB, set.fullA, m.blurPipeline, 1, sigmaY,
+                        mt_blur_reach(sigmaY)))
+      return 0;
+    result = set.fullA;
+  }
+  [cb commit];
+  [cb waitUntilCompleted];
+  if (stats) clock_gettime(CLOCK_MONOTONIC, &t2);
+  if (cb.status != MTLCommandBufferStatusCompleted) return 0;
+  [result getBytes:pixels
+       bytesPerRow:(NSUInteger)stride
+        fromRegion:MTLRegionMake2D((NSUInteger)reach, (NSUInteger)reach, (NSUInteger)w,
+                                   (NSUInteger)h)
+       mipmapLevel:0];
+  if (stats) {
+    clock_gettime(CLOCK_MONOTONIC, &t3);
+    double stage_ms = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
+    double gpu_ms = (double)(t2.tv_sec - t1.tv_sec) * 1e3 + (double)(t2.tv_nsec - t1.tv_nsec) / 1e6;
+    double read_ms = (double)(t3.tv_sec - t2.tv_sec) * 1e3 + (double)(t3.tv_nsec - t2.tv_nsec) / 1e6;
+    fprintf(stderr, "native: blur stages %dx%d factor %d stage %.2f gpu %.2f read %.2f ms\n", w, h, f,
+            stage_ms, gpu_ms, read_ms);
+  }
+  return 1;
+}
+
+/** Ends the pass a frame is drawing into and commits what it has drawn, leaving the target's
+ *  pixels in place for the next thing that reads them. Assumes `target` is the pass's texture. */
+static id<MTLCommandBuffer> mt_pass_cut(MtBackend *m) {
+  if (m.encoder != nil) {
+    [m.encoder endEncoding];
+    m.encoder = nil;
+  }
+  id<MTLCommandBuffer> cb = m.commandBuffer;
+  if (cb != nil) [cb commit];
+  m.commandBuffer = nil;
+  return cb;
+}
+
+/** Starts a new pass over the target the last one drew into, keeping its pixels: what a backdrop
+ *  filter needs, since it reads the frame under the box it is about to cover. */
+static void mt_pass_resume(MtBackend *m) {
+  id<MTLTexture> target = m.target;
+  if (target == nil) return;
+  m.commandBuffer = [m.queue commandBuffer];
+  MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+  rp.colorAttachments[0].texture = target;
+  rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+  rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+  m.encoder = [m.commandBuffer renderCommandEncoderWithDescriptor:rp];
+}
+
+/** Blurs `rect` of the pass's target in place and draws the result back over `rect`, for a
+ *  backdrop filter: the caller has drawn what is behind the element and will draw the element
+ *  over it afterwards. `sigma` is in device pixels, `taps` how far each side the kernel reaches,
+ *  `radius` rounds the drawn result's corners. Answers 0 when it could not, so the caller can
+ *  present the frame the flat way instead. */
+int mt_backdrop_blur(CompBackend *b, CompRect rect, const CompRect *clip, float sigma, int taps,
+                     float radius, const double *color) {
+  if (b == NULL || rect.w <= 0 || rect.h <= 0) return 0;
+  MtBackend *m = impl_of(b);
+  if (m.encoder == nil || m.target == nil) return 0;
+  id<MTLTexture> target = m.target;
+  int tw = m.width, th = m.height;
+  // A big blur has no detail left to keep, so it runs on a smaller texture: the region is drawn
+  // down by `f`, blurred there with a proportionally small sigma, and drawn back up when composited.
+  int f = (int)ceil((double)sigma / 2.0);
+  if (f < 1) f = 1;
+  if (f > 8) f = 8;
+  if (f > rect.w) f = rect.w;
+  if (f > rect.h) f = rect.h;
+  int sw = rect.w / f > 0 ? rect.w / f : 1;
+  int sh = rect.h / f > 0 ? rect.h / f : 1;
+  uint32_t usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+  id<MTLTexture> src = mt_make_texture(m, rect.w, rect.h, usage);
+  id<MTLTexture> small = f > 1 ? mt_make_texture(m, sw, sh, usage) : nil;
+  id<MTLTexture> tmp = mt_make_texture(m, sw, sh, usage);
+  id<MTLTexture> dst = mt_make_texture(m, sw, sh, usage);
+  if (src == nil || tmp == nil || dst == nil || (f > 1 && small == nil)) return 0;
+  // The frame so far goes to the queue first, so the copy below reads it rather than a blank.
+  mt_pass_cut(m);
+  id<MTLCommandBuffer> copy = [m.queue commandBuffer];
+  if (copy == nil) {
+    mt_pass_resume(m);
+    return 0;
+  }
+  id<MTLBlitCommandEncoder> blit = [copy blitCommandEncoder];
+  if (blit == nil) {
+    mt_pass_resume(m);
+    return 0;
+  }
+  [blit copyFromTexture:target sourceSlice:0 sourceLevel:0
+           sourceOrigin:MTLOriginMake((NSUInteger)rect.x, (NSUInteger)rect.y, 0)
+             sourceSize:MTLSizeMake((NSUInteger)rect.w, (NSUInteger)rect.h, 1)
+              toTexture:src destinationSlice:0 destinationLevel:0
+     destinationOrigin:MTLOriginMake(0, 0, 0)];
+  [blit endEncoding];
+  [copy commit];
+  id<MTLTexture> from = src;
+  if (f > 1) {
+    // One quad draws the region into the smaller texture with linear sampling.
+    id<MTLCommandBuffer> cb = [m.queue commandBuffer];
+    if (cb == nil) {
+      mt_pass_resume(m);
+      return 0;
+    }
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = small;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+    if (enc == nil) {
+      mt_pass_resume(m);
+      return 0;
+    }
+    MTUniforms du;
+    memset(&du, 0, sizeof(du));
+    du.m[0] = (float)sw / (float)rect.w;
+    du.m[5] = (float)sh / (float)rect.h;
+    du.m[10] = 1.0f;
+    du.m[15] = 1.0f;
+    du.params[0] = 1.0f;
+    du.params[1] = (float)rect.w;
+    du.params[2] = (float)rect.h;
+    du.view[0] = (float)sw;
+    du.view[1] = (float)sh;
+    du.tint[0] = du.tint[1] = du.tint[2] = du.tint[3] = 1.0f;
+    du.flags[0] = (float)MT_SAMPLE_LINEAR;
+    [enc setRenderPipelineState:m.quadPipeline];
+    [enc setVertexBytes:&du length:sizeof(du) atIndex:0];
+    [enc setFragmentBytes:&du length:sizeof(du) atIndex:0];
+    [enc setFragmentTexture:src atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    [enc endEncoding];
+    [cb commit];
+    from = small;
+  }
+  // The kernel runs in the small texture's texels, so its reach is a fraction of the caller's.
+  int smallTaps = (int)ceil(3.0 * (double)sigma / (double)f);
+  if (taps > smallTaps) taps = smallTaps;
+  if (taps < 1) taps = 1;
+  if (!mt_tex_blur(b, from, tmp, dst, (double)sigma / (double)f, taps)) {
+    mt_pass_resume(m);
+    return 0;
+  }
+  // A pass of its own over the same target, loading the pixels the cut left.
+  mt_pass_resume(m);
+  if (m.encoder == nil) return 0;
+  MTUniforms u;
+  memset(&u, 0, sizeof(u));
+  u.m[0] = (float)rect.w / (float)sw;
+  u.m[5] = (float)rect.h / (float)sh;
+  u.m[10] = 1.0f;
+  u.m[12] = (float)rect.x;
+  u.m[13] = (float)rect.y;
+  u.m[15] = 1.0f;
+  u.params[0] = 1.0f;
+  u.params[1] = (float)sw;
+  u.params[2] = (float)sh;
+  // The corner radius is a device-pixel length; the source here is the small texture, whose x and y
+  // scales differ when the box is not square, so each axis has its own radius.
+  u.params[3] = radius > 0.0f ? radius * (float)sw / (float)rect.w : 0.0f;
+  u.flags[0] = radius > 0.0f ? radius * (float)sh / (float)rect.h : 0.0f;
+  u.view[0] = (float)tw;
+  u.view[1] = (float)th;
+  u.tint[0] = u.tint[1] = u.tint[2] = u.tint[3] = 1.0f;
+  MTBackdropColor cm;
+  if (color != NULL) {
+    for (int row = 0; row < 4; row++) {
+      float *dstrow = row == 0 ? cm.row0 : row == 1 ? cm.row1 : row == 2 ? cm.row2 : cm.row3;
+      for (int k = 0; k < 4; k++) dstrow[k] = (float)color[row * 5 + k];
+      // filter_matrix's offsets are already fractions of full scale (color_matrix multiplies its
+      // m[4] by 255), so they go to the shader as they are; dividing again made invert(1) and
+      // contrast(0) render nearly black.
+      cm.off[row] = (float)color[row * 5 + 4];
+    }
+  } else {
+    memset(&cm, 0, sizeof(cm));
+    cm.row0[0] = cm.row1[1] = cm.row2[2] = cm.row3[3] = 1.0f;
+  }
+  [m.encoder setRenderPipelineState:m.backdropPipeline != nil ? m.backdropPipeline : m.quadPipeline];
+  [m.encoder setVertexBytes:&u length:sizeof(u) atIndex:0];
+  [m.encoder setFragmentBytes:&u length:sizeof(u) atIndex:0];
+  [m.encoder setFragmentBytes:&cm length:sizeof(cm) atIndex:1];
+  [m.encoder setFragmentTexture:dst atIndex:0];
+  MTLScissorRect scissor = {(NSUInteger)rect.x, (NSUInteger)rect.y, (NSUInteger)rect.w,
+                            (NSUInteger)rect.h};
+  if (clip != NULL) {
+    // A clip the chunk sits inside (an ancestor's overflow, beyond the element's own shape) cuts
+    // the result: the filtered pixels never show outside it.
+    int cx0 = clip->x > rect.x ? clip->x : rect.x;
+    int cy0 = clip->y > rect.y ? clip->y : rect.y;
+    int cx1 = clip->x + clip->w < rect.x + rect.w ? clip->x + clip->w : rect.x + rect.w;
+    int cy1 = clip->y + clip->h < rect.y + rect.h ? clip->y + clip->h : rect.y + rect.h;
+    if (cx1 <= cx0 || cy1 <= cy0) return 1;
+    scissor = (MTLScissorRect){(NSUInteger)cx0, (NSUInteger)cy0, (NSUInteger)(cx1 - cx0),
+                               (NSUInteger)(cy1 - cy0)};
   }
   [m.encoder setScissorRect:scissor];
   [m.encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
@@ -1062,7 +1545,7 @@ int mt_tex_readback(CompBackend *b, int tex, void *dst, size_t stride) {
 
 static const CompBackendVTable MT_VT = {
     mt_tex_create, mt_tex_upload, mt_tex_destroy, mt_pass_begin,
-    mt_draw_quad, mt_fill_rect, mt_readback, mt_present, mt_destroy,
+    mt_draw_quad, mt_backdrop_blur, mt_fill_rect, mt_readback, mt_present, mt_destroy,
 };
 
 static CompBackend *mt_backend_with_layer(void *layer) {
@@ -1130,6 +1613,12 @@ static CompBackend *mt_backend_with_layer(void *layer) {
     return NULL;
   }
   m.maskPipeline = m.pipelines[(NSUInteger)mask];
+  // The blur pass and the backdrop draw are pipelines like any other, so they come from the same
+  // manifest (and the build's capture archives them with it).
+  int blur = native_shader_pipeline_index("blur");
+  m.blurPipeline = blur >= 0 ? m.pipelines[(NSUInteger)blur] : nil;
+  int backdrop = native_shader_pipeline_index("backdrop");
+  m.backdropPipeline = backdrop >= 0 ? m.pipelines[(NSUInteger)backdrop] : nil;
   int sdf = native_shader_pipeline_index("canvas_sdf");
   if (sdf >= 0) m.sdfPipeline = m.pipelines[(NSUInteger)sdf];
   m.textures = [NSMutableArray array];

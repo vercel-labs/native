@@ -46,6 +46,11 @@ static const NativeShaderPipeline kNativeShaderPipelines[] = {
   // premultiplied, blended as a quad is.
   { "mask", "quad_vertex", "quad_mask_fragment", MTLPixelFormatBGRA8Unorm, MTLPixelFormatInvalid, 1,
     NativeShaderBlendPremultiplied },
+  // The separable blur pass and the backdrop filter's draw: both replace the pixels they run on.
+  { "blur", "quad_vertex", "blur_fragment", MTLPixelFormatBGRA8Unorm, MTLPixelFormatInvalid, 1,
+    NativeShaderBlendNone },
+  { "backdrop", "quad_vertex", "backdrop_fragment", MTLPixelFormatBGRA8Unorm, MTLPixelFormatInvalid, 1,
+    NativeShaderBlendNone },
   // A 2D canvas's fills, drawn straight into the canvas texture.
   { "canvas_sdf", "sdf_vertex", "sdf_fragment", MTLPixelFormatRGBA8Unorm, MTLPixelFormatInvalid, 1,
     NativeShaderBlendPremultiplied },

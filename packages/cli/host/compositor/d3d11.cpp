@@ -610,9 +610,16 @@ static void d11_destroy(CompBackend *b) {
 
 int comp_d3d11_has_target(CompBackend *b);
 
+/** The D3D11 backend has no backdrop blur pass: a backdrop frame keeps the host's flat replay. */
+static int d11_backdrop_blur(CompBackend *b, CompRect rect, const CompRect *clip, float sigma,
+                             int taps, float radius, const double *color) {
+  (void)b; (void)rect; (void)clip; (void)sigma; (void)taps; (void)radius; (void)color;
+  return 0;
+}
+
 static const CompBackendVTable D11_VT = {
     d11_tex_create, d11_tex_upload, d11_tex_destroy, d11_pass_begin,
-    d11_draw_quad,  d11_fill_rect,  d11_readback,    d11_present,    d11_destroy,
+    d11_draw_quad,  d11_backdrop_blur, d11_fill_rect, d11_readback, d11_present, d11_destroy,
 };
 
 CompBackend *comp_d3d11_backend(void *device) {
