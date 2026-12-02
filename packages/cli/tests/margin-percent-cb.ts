@@ -38,6 +38,10 @@ body { margin: 0; }
 #ib { display: inline-block; margin-left: 10%; }
 #vis { visibility: hidden; margin-top: 10%; }
 #img { margin-left: 10%; width: 10px; height: 10px; }
+/* A grid item's containing block is its grid area: column 2 is 200px, a two-column span 300px. */
+#grid { display: grid; grid-template-columns: 100px 200px; width: 400px; }
+#cell { grid-column: 2; margin-left: 10%; padding-left: 10%; height: 10px; }
+#span2 { grid-column: 1 / span 2; margin-left: 10%; height: 10px; }
 </style></head><body>
 <div id="outer"><div id="padparent"><div id="kid"></div></div></div>
 <div id="pos"><div id="mid"><div id="abs"></div></div></div>
@@ -47,6 +51,7 @@ body { margin: 0; }
 <div id="line"><span id="span">x</span><div id="ib">i</div><div id="vis">v</div><img id="img" src="data:image/gif;base64,R0lGODlhAQABAAAAACw="></div>
 <div id="hidden">h</div>
 <div id="contents">c</div>
+<div id="grid"><div id="cell"></div><div id="span2"></div></div>
 <script src="app.ts"></script>
 </body></html>`;
 
@@ -67,6 +72,8 @@ say("contents", cs("contents", "margin-top"));
 say("inlineblock", cs("ib", "margin-left"));
 say("visibility", cs("vis", "margin-top"));
 say("replaced", cs("img", "margin-left"));
+say("griditem", cs("cell", "margin-left") + "," + cs("cell", "padding-left"));
+say("gridspan", cs("span2", "margin-left"));
 `;
 
 let failed = 0;
@@ -110,6 +117,10 @@ check("display:contents keeps the percentage", got.get("contents") === "10%", go
 check("an inline-block resolves its percentage", got.get("inlineblock") === "20px", got.get("inlineblock"));
 check("a visibility:hidden box still resolves", got.get("visibility") === "20px", got.get("visibility"));
 check("a replaced inline resolves its percentage", got.get("replaced") === "20px", got.get("replaced"));
+// Chrome 158: a grid item's percentage resolves against its grid area — 10% of the 200px second
+// column for the item placed there, and 10% of the 300px the two columns span for the spanning one.
+check("a grid item uses its grid area", got.get("griditem") === "20px,20px", got.get("griditem"));
+check("a spanning grid item uses the spanned area", got.get("gridspan") === "30px", got.get("gridspan"));
 
 if (failed > 0) {
   console.log(`${failed} check(s) failed`);

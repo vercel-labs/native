@@ -540,6 +540,15 @@ function containingInlineSize(el: Node): number {
     return viewport.w;
   }
   const parent = el.parentElement;
+  if (parent !== null) {
+    const d = parent.sv[P.P_DISPLAY];
+    // A grid item's containing block is the grid area it was placed in, not the container's
+    // content box; layout records that area's inline size on the item.
+    if ((d === P.D_GRID || d === P.D_INLINE_GRID || d === P.D_GRID_LANES ||
+        d === P.D_INLINE_GRID_LANES) && el.gridAreaW >= 0) {
+      return el.gridAreaW;
+    }
+  }
   return parent === null ? viewport.w : contentInlineSize(parent);
 }
 
