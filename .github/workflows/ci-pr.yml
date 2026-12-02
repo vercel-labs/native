@@ -153,10 +153,10 @@ jobs:
     needs: plan
     if: (needs.plan.outputs.mode == 'pr' || needs.plan.outputs.mode == 'full') && needs.plan.outputs.unit_any == 'true'
     runs-on: ubuntu-24.04
-    # The slowest shards compile twelve test files and ran 14.75-14.87 minutes; 37 shards were
-    # cut at the old fifteen-minute cap while still compiling. Twenty-five minutes leaves the
-    # measured 15.3-minute upper bound room for a cold object cache.
-    timeout-minutes: 25
+    # A runtime change misses the scriptc object cache, and every compiled test then builds its
+    # own app. The animation shard now holds eight such tests at about three minutes each, and
+    # was still running when the twenty-five-minute cap cancelled it.
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:

@@ -119,7 +119,11 @@ class AnimState {
   script: KeyframeRun[] = [];
 }
 
-const states: Map<Element, AnimState> = new Map();
+// Keyed weakly: an element that leaves the document must be free to go with its whole subtree,
+// and its state must go with it. A strong map here kept every element that was ever styled
+// alive for the life of the page, so a page that mounts and drops elements (a list that
+// re-renders, a card that lands and is replaced) grew without bound.
+let states: WeakMap<Element, AnimState> = new WeakMap();
 /** The elements with something to update each frame. */
 const running: Element[] = [];
 
@@ -534,20 +538,46 @@ export function cancelTransitionOnDetach(node: Node): void {
   if (node.nodeType === 1) {
     const el = node as Element;
     const st = states.get(el);
-    if (st !== undefined && st.trans.length > 0) {
+    if (st !== undefined) {
+      let canceled = false;
       for (const t of st.trans) {
         queue("transitioncancel", el, P.PROPERTY_NAMES[t.p], "", transitionElapsed(t));
         const held = t.handle;
         t.handle = null;
         abandon(held);
+        canceled = true;
       }
       st.trans.length = 0;
-      st.props.length = 0;
-      dirty.style = true;
-      dirty.layout = true;
-      markFullPaint();
-      const at = running.indexOf(el);
-      if (at >= 0) running.splice(at, 1);
+      // CSS animations are styled effects: an element that leaves the document stops showing
+      // them, reports animationcancel where it stood, and an insertion starts them over. A run a
+      // script started is dropped with them, so a removed subtree does not keep its frame work.
+      const cancelRun = (a: KeyframeRun): void => {
+        queue("animationcancel", el, "", animNames.name(a.name), a.elapsed - a.delay);
+        const held = a.handle;
+        a.handle = null;
+        abandon(held);
+        a.done = true;
+        for (const c of a.customs) clearAnimatedCustom(el, c.name);
+        canceled = true;
+      };
+      for (const a of st.anims) if (a !== null) cancelRun(a);
+      st.anims = [];
+      for (const a of st.script) cancelRun(a);
+      st.script = [];
+      if (canceled) {
+        // The values the runs wrote go back to the cascade now, so a detached element reads the
+        // style it would have without them, and re-inserting it starts from there.
+        for (const p of st.props) {
+          el.sv[p] = st.base[p];
+          el.su[p] = st.baseU[p];
+        }
+        st.props.length = 0;
+        dirty.style = true;
+        dirty.layout = true;
+        markFullPaint();
+        const at = running.indexOf(el);
+        if (at >= 0) running.splice(at, 1);
+      }
     }
   }
   for (const k of node.kids) cancelTransitionOnDetach(k);
@@ -1062,6 +1092,24 @@ export function noteComputed(el: Element): void {
   const sv = el.sv;
   const su = el.su;
   let st = states.get(el);
+  // A tree outside the document is not rendered: a style read on it (a detached element's
+  // getComputedStyle, while a script builds or after a removal) must not start the transitions or
+  // animations its cascade names. Inserting it later is the style pass that starts them.
+  if (!el.isConnected) {
+    if (st === undefined) {
+      st = stateFor(el);
+      states.set(el, st);
+    }
+    copyBase(el, st);
+    st.trans.length = 0;
+    st.anims = [];
+    st.script = [];
+    st.props.length = 0;
+    st.settled = true;
+    const at = running.indexOf(el);
+    if (at >= 0) running.splice(at, 1);
+    return;
+  }
   if (st === undefined) {
     st = stateFor(el);
     st.settled = true; // the initial style is not a change to transition from
@@ -1899,7 +1947,7 @@ export function startScriptRun(el: Element, run: KeyframeRun): Animation {
 
 /** Forgets every element's transitions and animations, so another page can be mounted. */
 export function resetAnimations(): void {
-  states.clear();
+  states = new WeakMap();
   running.length = 0;
   events = [];
   clock = 0;

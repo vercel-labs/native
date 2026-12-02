@@ -3316,8 +3316,9 @@ export class Node extends EventTarget {
     if (!atomicMove && wasConnected && topLayer.length > 0) dropTopLayerIn(child);
     if (wasConnected && CUSTOM_DEFS > 0) disconnectedSubtree(child);
     if (wasConnected && svgDetach.fn !== null) svgDetach.fn(child);
-    // A transition doesn't survive the element leaving the document: it is canceled there.
-    if (wasConnected) cancelTransitionOnDetach(child);
+    // A transition or animation doesn't survive the element leaving the document: it is canceled
+    // there. A move is not leaving: moveBefore carries the subtree's animation state.
+    if (wasConnected && !atomicMove) cancelTransitionOnDetach(child);
     noteStructureChange(this);
     invalidateStyleOf(this);
     return child;
