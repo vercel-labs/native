@@ -2991,8 +2991,11 @@ static int tiff_orientation(const uint8_t *tiff, size_t len) {
   else if (tiff[0] == 'M' && tiff[1] == 'M') big = 1;
   else return 1;
   if (tiff16(tiff + 2, big) != 42) return 1;
-  uint32_t ifd = tiff32(tiff + 4, big);
-  if (ifd + 2 > len) return 1;
+  // The IFD offset comes from the file. Check it by subtraction: an offset near the top of its
+  // 32-bit range would wrap an addition and pass a check on the sum, and the read would land
+  // outside the segment (the JPEG APP1 slice or the TIFF file's head).
+  size_t ifd = (size_t)tiff32(tiff + 4, big);
+  if (ifd > len || len - ifd < 2) return 1;
   uint16_t count = tiff16(tiff + ifd, big);
   for (uint16_t i = 0; i < count; i++) {
     size_t at = (size_t)ifd + 2 + (size_t)i * 12;
