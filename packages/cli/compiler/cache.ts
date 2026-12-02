@@ -14,11 +14,13 @@
 // content hash. The manifest is what tells a dev session which modules an edit changed.
 
 import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { publicDirOf, type BundleFile } from "./bundle.ts";
-import { installedPackage } from "./installed.ts";
+import { installedPackage, nodeModulesDirs } from "./installed.ts";
+import { findScriptc, PLACEHOLDER_BYTES } from "./scriptc.ts";
 import { PAGE_TABLES_FILE } from "../shared/page-tables.ts";
 
 /** The on-disk format of an entry and of the manifest it carries. */
@@ -261,12 +263,335 @@ function nodeModulesDigest(appDir: string): string {
   return digestOf([...manifest, ...locks]);
 }
 
+/** The files a compiler's own manifest (`scriptc.exe.json`, beside the executable) names in its
+ *  dist: the JS frontend, the TypeScript it embeds, the runtime sources it compiles with, and the
+ *  declarations it type-checks against. */
+const COMPILER_DIST_FILES = ["tsc_ts", "ts7", "runtime_sources", "declarations", "lib_diagnostics",
+  "wasi_node_runner"] as const;
+
+/** Compiler and runtime-pack identities, by the path they belong to: a process computes each once.
+ *  `forgetCacheIdentities` lets a test that patches in place ask again. */
+const compilerIdentities = new Map<string, string>();
+const runtimePackIdentities = new Map<string, string>();
+/** The compiler a wrapper runs, and the version an opaque one reports: computed once per wrapper. */
+const wrappedCompilers = new Map<string, string | null>();
+const compilerVersions = new Map<string, string>();
+
+/** The compiler a build runs: the path findScriptc() resolves, its size and mtime, and the files
+ *  its manifest names in its dist, content-hashed. A compiler swapped at the same path — agents
+ *  patch a dist file in place and can keep its mtime — is a different compiler, and the cache
+ *  must not answer with the executable that compiler produced. */
+/** The executable file itself. Its path, size, mtime, inode and ctime name it: a replacement —
+ *  even one that keeps the size and restores the mtime — moves the inode or the ctime, which a
+ *  tool cannot set. A file small enough to read without slowing a build is content-hashed too, so
+ *  a wrapper or a test binary rewritten in place with everything else preserved still changes the
+ *  identity. The released compiler is a ~100 MB binary and is never read here. */
+const SMALL_EXECUTABLE_BYTES = 8 * 1024 * 1024;
+
+function executableIdentity(path: string): string {
+  try {
+    const st = statSync(path);
+    const identity = `${path}:${st.size}:${Math.floor(st.mtimeMs)}:${st.ino}:${Math.floor(st.ctimeMs)}`;
+    return st.size <= SMALL_EXECUTABLE_BYTES ? `${identity}:${hashFile(path)}` : identity;
+  } catch {
+    return `${path}:missing`;
+  }
+}
+
+/** Where the compiler really is: a project's compiler is often a symlink (pnpm's bin link, a
+ *  packaged install's swap), and the manifest and the entries it names sit beside the real file,
+ *  so the file is resolved before its directory is taken. */
+function realExecutablePath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
+
+/** A compiler executable's own identity: its path, size, mtime, inode and ctime (and content,
+ *  when small enough to read), plus the files its manifest names in its dist. `manifest` says
+ *  whether one was found: a compiler without one is a wrapper, and the compiler it runs decides
+ *  the rest. */
+function installedCompilerIdentity(path: string): { identity: string; manifest: boolean } {
+  // The executable's own identity is kept even when a manifest is found: a binary swapped in
+  // place while its dist stays the same is still a different compiler.
+  const executable = executableIdentity(path);
+  try {
+    // The manifest's entries are relative to where the compiler really lives: pnpm links
+    // node_modules/scriptc to the store, and the entries' ../../../../ paths only resolve from
+    // the real directory, not from the path a project sees.
+    const manifestDir = dirname(realExecutablePath(path));
+    // An installed compiler's manifest is scriptc.exe.json; a platform package's own binary sits
+    // beside scriptc.json, which names the same dist files when the install script never ran.
+    let manifestPath = join(manifestDir, "scriptc.exe.json");
+    if (!existsSync(manifestPath)) manifestPath = join(manifestDir, "scriptc.json");
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
+    const parts: [string, string][] = [["manifest", hashFile(manifestPath)]];
+    for (const key of COMPILER_DIST_FILES) {
+      const rel = manifest[key];
+      if (typeof rel !== "string") continue;
+      const target = resolve(manifestDir, rel);
+      try {
+        const st = statSync(target);
+        if (st.isDirectory()) parts.push([key, hashDirectory(target, new Set())]);
+        else if (st.isFile()) parts.push([key, hashFile(target)]);
+      } catch {
+        // A manifest entry this install does not carry.
+      }
+    }
+    // A version (or build id) the manifest states is part of what it names: a toolchain rebuilt
+    // at another commit but with the same dist files still reports a different one.
+    const version = manifest["compiler_version"] ?? manifest["build_id"] ?? manifest["buildId"];
+    if (typeof version === "string") parts.push(["version", version]);
+    return { identity: `${executable}:${digestOf(parts)}`, manifest: true };
+  } catch {
+    return { identity: executable, manifest: false };
+  }
+}
+
+/** The compiler a wrapper runs: a source-built toolchain keeps its native compiler in `bin/`
+ *  at or above the JavaScript front end (`packages/cli/dist/main.js`), and an installed one
+ *  under `node_modules/scriptc` or its platform package. The wrapper's dist does not change when
+ *  the toolchain below it is rebuilt, so this is what the cache must key on. */
+function compilerBelowEntry(entryDir: string, wrapper: string): string | null {
+  const skip = realExecutablePath(wrapper);
+  const first = (base: string, rels: string[][]): string | null => {
+    for (const rel of rels) {
+      const path = join(base, ...rel);
+      // The wrapper itself often sits in a `bin` directory an upward search passes: it is the
+      // front end being wrapped, not the compiler under it.
+      if (existsSync(path) && realExecutablePath(path) !== skip) return path;
+    }
+    return null;
+  };
+  for (let base = entryDir; ; base = dirname(base)) {
+    const hit = first(base, [["bin", "scriptc.exe"], ["bin", "scriptc"],
+      ["packages", "cli", "bin", "scriptc.exe"], ["packages", "cli", "bin", "scriptc"]]);
+    if (hit !== null) return hit;
+    if (dirname(base) === base) break;
+  }
+  const pkg = installedPackage(entryDir, "scriptc");
+  let placeholder: string | null = null;
+  if (pkg !== null) {
+    for (const rel of [["bin", "scriptc.exe"], ["bin", "scriptc"]]) {
+      const path = join(pkg, ...rel);
+      if (!existsSync(path) || realExecutablePath(path) === skip) continue;
+      // scriptc ships a placeholder until its install script swaps the release binary in. The
+      // compiler that runs then is the platform package's, so that is the one to key on.
+      try {
+        if (statSync(path).size <= PLACEHOLDER_BYTES) {
+          placeholder = path;
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      return path;
+    }
+  }
+  const searched: string[] = [];
+  for (const from of pkg === null ? [entryDir] : [pkg, entryDir]) {
+    for (const modules of nodeModulesDirs(from)) if (!searched.includes(modules)) searched.push(modules);
+  }
+  for (const modules of searched) {
+    const scoped = join(modules, "@scriptc");
+    if (!existsSync(scoped)) continue;
+    for (const name of readdirSync(scoped)) {
+      if (!name.startsWith("cli-")) continue;
+      const hit = first(join(scoped, name), [["dist", "bin", "scriptc.exe"], ["bin", "scriptc.exe"],
+        ["dist", "bin", "scriptc"], ["bin", "scriptc"]]);
+      if (hit !== null) return hit;
+    }
+  }
+  // An install whose platform package is missing has only the placeholder; its own identity is
+  // all there is to key on.
+  return placeholder;
+}
+
+/** The wrapper script's text, when it is a small text script (a binary is identified by its
+ *  path, size and times instead). Null for anything else. */
+function wrapperText(path: string): string | null {
+  try {
+    if (statSync(path).size > 1 << 20) return null;
+    const text = readFileSync(path, "utf8");
+    return text.includes("\0") ? null : text;
+  } catch {
+    return null;
+  }
+}
+
+/** The JavaScript entry a wrapper script runs, resolved the way the wrapper runs it. */
+function wrapperEntry(path: string, text: string): string | null {
+  const named = /(?:^|[^\w-])node\s+([^\s"']+\.(?:m?js|cjs))/m.exec(text);
+  if (named === null) return null;
+  try {
+    // A linked wrapper names its entry beside its real location, not the link's.
+    const entry = resolve(dirname(realExecutablePath(path)), named[1]!);
+    return statSync(entry).isFile() ? entry : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The compiler behind a wrapper, remembered per wrapper path; null when the wrapper is not a
+ *  script that names an entry, or nothing below the entry looks like a compiler. */
+function wrappedCompiler(path: string): string | null {
+  const remembered = wrappedCompilers.get(path);
+  if (remembered !== undefined) return remembered;
+  const text = wrapperText(path);
+  const entry = text === null ? null : wrapperEntry(path, text);
+  const found = entry === null ? null : compilerBelowEntry(dirname(entry), path);
+  wrappedCompilers.set(path, found);
+  return found;
+}
+
+/** The version a wrapper's compiler reports, asked of the wrapper itself. This is the identity a
+ *  wrapper whose entry names no toolchain on disk has: a rebuild that changes what the compiler
+ *  prints changes the key, and one that does not cannot be told apart. */
+function compilerVersion(path: string): string {
+  const remembered = compilerVersions.get(path);
+  if (remembered !== undefined) return remembered;
+  let version = "unknown";
+  try {
+    const run = spawnSync(path, ["--version"], { encoding: "utf8", timeout: 10_000, windowsHide: true });
+    version = `${run.status}:${hashText(`${run.stdout ?? ""}\0${run.stderr ?? ""}`)}`;
+  } catch {
+    // A wrapper that cannot run has no version; its executable identity is all it has.
+  }
+  compilerVersions.set(path, version);
+  return version;
+}
+
+function compilerIdentity(): string {
+  const path = findScriptc();
+  const remembered = compilerIdentities.get(path);
+  if (remembered !== undefined) return remembered;
+  const direct = installedCompilerIdentity(path);
+  let identity = direct.identity;
+  if (!direct.manifest) {
+    // A compiler without a manifest is usually a wrapper around a checkout's own entry (a canary
+    // build, a compiler built from source): its text names the JavaScript to run, that entry's
+    // directory is the dist to hash, and the compiler below it is the toolchain that really
+    // compiles. Keying on the wrapper alone reuses an executable the old toolchain built.
+    identity = scriptWrapperIdentity(path) ?? identity;
+  }
+  compilerIdentities.set(path, identity);
+  return identity;
+}
+
+/** The identity of a compiler that is a script rather than a packaged executable: the script's
+ *  own content and its dist directory, then the compiler and the runtime pack it runs (or, when
+ *  the wrapper names no entry a compiler can be found under, the version it reports). Null when
+ *  the file is not a small text script. */
+function scriptWrapperIdentity(path: string): string | null {
+  const text = wrapperText(path);
+  if (text === null) return null;
+  const parts: [string, string][] = [["wrapper", hashFile(path)]];
+  const entry = wrapperEntry(path, text);
+  if (entry === null) {
+    parts.push(["version", compilerVersion(path)]);
+    return `${path}:${digestOf(parts)}`;
+  }
+  try {
+    parts.push(["dist", hashDirectory(dirname(entry), new Set(["node_modules"]))]);
+  } catch {
+    // The entry went away between the resolution and the hash; the wrapper's own bytes remain.
+  }
+  const below = compilerBelowEntry(dirname(entry), path);
+  parts.push(below === null ? ["version", compilerVersion(path)] : ["compiler", installedCompilerIdentity(below).identity]);
+  return `${path}:${digestOf(parts)}`;
+}
+
+/** The runtime pack a build links against: its stamp, content-hashed (`runtime-pack.json` carries
+ *  the unit digests that cover the pack). SCRIPTC_RUNTIME_PACK names one outright; otherwise the
+ *  compiler's manifest names the pack it will use. */
+/** The pack a compiler's own manifest names, resolved as the manifest's entries are. */
+function packFromManifest(executable: string): string | null {
+  try {
+    const manifestDir = dirname(realExecutablePath(executable));
+    let manifestPath = join(manifestDir, "scriptc.exe.json");
+    if (!existsSync(manifestPath)) manifestPath = join(manifestDir, "scriptc.json");
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
+      target?: unknown;
+      runtime_pack?: unknown;
+      runtime_packs?: { target?: string; path?: string }[];
+    };
+    const target = process.env["SCRIPTC_TARGET"];
+    const chosen = target !== undefined && target !== ""
+      ? manifest.runtime_packs?.find((pack) => pack.target === target)?.path
+      : undefined;
+    const rel = chosen ?? (typeof manifest.runtime_pack === "string" ? manifest.runtime_pack : undefined);
+    if (rel !== undefined) return resolve(manifestDir, rel);
+    // A platform package's manifest names no pack; the pack it builds against is its sibling
+    // runtime package for the target it states.
+    if (typeof manifest.target === "string" && manifest.target !== "") {
+      for (const modules of nodeModulesDirs(manifestDir)) {
+        const candidate = join(modules, "@scriptc", "runtime-" + manifest.target);
+        if (existsSync(join(candidate, "package.json"))) return candidate;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function runtimePackIdentity(): string {
+  const executable = findScriptc();
+  const named = process.env["SCRIPTC_RUNTIME_PACK"];
+  let dir: string | null = named !== undefined && named !== "" ? named : null;
+  if (dir === null) {
+    // As above: the manifest and its entries live beside the compiler's real file. A wrapper has
+    // no manifest of its own; the compiler it runs does, and that compiler's pack is the one a
+    // build links against.
+    dir = packFromManifest(executable);
+    if (dir === null) {
+      const wrapped = wrappedCompiler(executable);
+      if (wrapped !== null) dir = packFromManifest(wrapped);
+    }
+  }
+  if (dir === null) return "none";
+  let real = dir;
+  try {
+    real = realpathSync(dir);
+  } catch {
+    // A pack path that does not exist is still a distinct identity by its name.
+  }
+  const remembered = runtimePackIdentities.get(real);
+  if (remembered !== undefined) return remembered;
+  let identity = `${real}:no-stamp`;
+  for (const name of ["runtime-pack.json", "manifest.json"]) {
+    try {
+      identity = `${real}:${hashFile(join(real, name))}`;
+      break;
+    } catch {
+      // Try the next stamp name.
+    }
+  }
+  runtimePackIdentities.set(real, identity);
+  return identity;
+}
+
+/** Forgets the identities this process remembers: a test that patches a compiler or a pack in
+ *  place asks again. A build starts a new process, so it asks anyway. */
+export function forgetCacheIdentities(): void {
+  compilerIdentities.clear();
+  runtimePackIdentities.clear();
+  wrappedCompilers.clear();
+  compilerVersions.clear();
+}
+
 /** The fast key's inputs: everything a build reads before it copies or generates a module. */
 export function fastManifest(options: CacheOptions): Manifest {
   const { appDir, root } = options;
   const manifest: Manifest = new Map();
   manifest.set("sdk", sdkDigest(root));
   manifest.set("toolchain", toolchainDigest(root));
+  // The compiler and the runtime pack it links against: a scriptc swap — including a dist file
+  // patched in place — or a pack swap is a different build, never this cache's old executable.
+  manifest.set("compiler", compilerIdentity());
+  manifest.set("runtime-pack", runtimePackIdentity());
   manifest.set("environment", environmentDigest());
   // Diagnostics are stored as they were printed, and a terminal gets colours a pipe doesn't.
   manifest.set("tty", String(process.stderr.isTTY === true));

@@ -99,11 +99,17 @@ jobs:
     needs: plan
     if: needs.plan.outputs.mode != 'skip'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    # The pure-Node and C suite is the long step: over the last 69 runs the job ran 7.97 minutes
+    # at the median and 9.79 at p95, and 21 runs were cut at the ten-minute cap. Fifteen minutes
+    # is half again the p95.
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          # Full depth fetched every origin branch, history this job never reads: the coverage
+          # check below fetches the two commits it compares. One shallow ref leaves the tests
+          # and builds unchanged.
+          fetch-depth: 1
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
@@ -122,12 +128,15 @@ jobs:
       - name: Check example coverage
         working-directory: packages/cli
         env:
-          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          MERGE_BASE: ${{ needs.plan.outputs.merge_base }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          git fetch --no-tags origin "$BASE_REF"
-          if git rev-parse -q --verify HEAD^2 >/dev/null; then PR_HEAD=HEAD^2; else PR_HEAD=HEAD; fi
-          MERGE_BASE=$(git merge-base "origin/$BASE_REF" "$PR_HEAD")
-          git diff --name-only "$MERGE_BASE" "$PR_HEAD" > "$RUNNER_TEMP/changed.txt"
+          # The plan computed the merge base against the base branch. Fetch just that commit and
+          # the pull request head, each at depth one: the shallow checkout above has neither the
+          # base branch's history nor the head's, and the check only needs the two trees.
+          git fetch --no-tags --depth=1 origin "$MERGE_BASE"
+          git fetch --no-tags --depth=1 origin "refs/pull/$PR_NUMBER/head:refs/remotes/pull/head"
+          git diff --name-only "$MERGE_BASE" refs/remotes/pull/head > "$RUNNER_TEMP/changed.txt"
           node scripts/example-coverage.ts --base "$MERGE_BASE" --changed "$RUNNER_TEMP/changed.txt"
       - run: pnpm turbo run typecheck
       - run: pnpm turbo run lint
@@ -144,7 +153,10 @@ jobs:
     needs: plan
     if: (needs.plan.outputs.mode == 'pr' || needs.plan.outputs.mode == 'full') && needs.plan.outputs.unit_any == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # The slowest shards compile twelve test files and ran 14.75-14.87 minutes; 37 shards were
+    # cut at the old fifteen-minute cap while still compiling. Twenty-five minutes leaves the
+    # measured 15.3-minute upper bound room for a cold object cache.
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -283,7 +295,12 @@ jobs:
     needs: plan
     if: needs.plan.outputs.examples_any == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # One example per shard, built from cold in release mode. Shards that completed ran 11.72
+    # minutes at the median and 14.23 at p95; the heavy examples never completed under the old
+    # fifteen-minute cap, and the same builds take 21-25 minutes on the canary examples lane
+    # (ui-dashboard 21.0, tessel 23.5, three-game 25.1), about four minutes more with setup.
+    # Thirty-five minutes is half again the 24-minute p95 build.
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:

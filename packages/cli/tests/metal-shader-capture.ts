@@ -8,6 +8,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { METAL_LANGUAGE_VERSION, metallibVers } from "../compiler/native-host.ts";
 
 let failed = 0;
 function ok(name: string, cond: boolean, detail = ""): void {
@@ -58,6 +59,17 @@ if (!existsSync(metallib)) {
   for (const { kind, name } of declared) {
     ok(`the library has the ${kind} ${name}`, bytes.includes(name), `${bytes.length} bytes`);
   }
+  // The build runs on whatever Mac it runs on, whose Metal compiler otherwise takes its own
+  // newest language version (4.0 on macOS 26 and 27 from the runtime compiler, 4.1 from Xcode
+  // 27's metal). A library newer than the OS opening it is rejected, so check the build wrote the
+  // app's language version, not the builder's.
+  const vers = metallibVers(bytes);
+  const language = vers.language;
+  ok("the library records a Metal version", language !== null, `${vers.records} VERS records`);
+  ok("the library asks for no newer Metal language version than the app's floor",
+     language !== null && (language.major < METAL_LANGUAGE_VERSION.major ||
+       (language.major === METAL_LANGUAGE_VERSION.major && language.minor <= METAL_LANGUAGE_VERSION.minor)),
+     language === null ? "none" : `${language.major}.${language.minor} > ${METAL_LANGUAGE_VERSION.major}.${METAL_LANGUAGE_VERSION.minor}`);
 }
 
 // The capture helper itself: the functions a build has to carry are the ones a pipeline names,

@@ -625,6 +625,20 @@ export class HashChangeEvent extends Event {
   }
 }
 
+export interface PopStateEventInit extends EventInit {
+  state?: any;
+}
+
+/** A traversal to another entry of the session history: the entry's state comes along. */
+export class PopStateEvent extends Event {
+  get [Symbol.toStringTag](): string { return "PopStateEvent"; }
+  readonly state: any;
+  constructor(type: string, init: PopStateEventInit = {}) {
+    super(type, init);
+    this.state = init.state === undefined ? null : init.state;
+  }
+}
+
 export interface MessageEventInit extends EventInit {
   data?: any;
   origin?: string;
@@ -1274,7 +1288,7 @@ export class DOMTokenList {
     // as the id setter does for an id. A compiled element's rules already cover every class a
     // script can add, since the build keeps them all.
     if (this.owner !== null && this.owner.dynamic) this.owner.rulesStale = true;
-    if (liveHead !== null) refreshLiveCollections();
+    if (liveHead !== null || optionCollections.size > 0) refreshLiveCollections();
     else refreshLabelsIfHeld();
   }
 
@@ -1711,7 +1725,7 @@ function noteChildList(target: Node, added: Node[], removed: Node[], previousSib
   for (const r of removed) if (holdsPositioned(r)) boxChanges.growthStale = true;
   // The live getElements* lists read the tree, which has just changed, and a labels list a
   // script kept names elements by where they are.
-  if (liveHead !== null) refreshLiveCollections();
+  if (liveHead !== null || optionCollections.size > 0) refreshLiveCollections();
   else refreshLabelsIfHeld();
 }
 /** Whether a subtree holds a box incremental layout counts as positioned. */
@@ -1742,7 +1756,7 @@ function noteAttribute(target: Element, name: string, oldValue: string | null): 
   notifyAttribute(target, name, oldValue);
   // Only these attributes decide which lists an element belongs to or answers for.
   if (name === "id" || name === "class" || name === "name") {
-    if (liveHead !== null) refreshLiveCollections();
+    if (liveHead !== null || optionCollections.size > 0) refreshLiveCollections();
     else refreshLabelsIfHeld();
   } else if (name === "type" || name === "for") {
     // An input's type decides whether it is labelable, and a label's for= names its control.
@@ -4070,6 +4084,7 @@ let liveHead: HTMLCollection | null = null;
 
 function refreshLiveCollections(): void {
   refreshAllLabels();
+  refreshOptionCollections();
   let c: HTMLCollection | null = liveHead;
   while (c !== null) {
     fillCollection(c);
@@ -4087,6 +4102,9 @@ export function clearLiveCollections(): void {
   // The labels lists a page handed out belong to that page: a runner's next page starts with
   // none, so a previous page's controls are not retained and refreshed on every mutation.
   labelLists.clear();
+  // A page's options collections are the page's too: the next page's selects make their own, and
+  // a previous page's are not refreshed on its mutations.
+  optionCollections.clear();
 }
 
 /**
@@ -5358,7 +5376,9 @@ export class Element extends Node {
         noteSheetAttr(this, key, text);
         if (key === "for") refreshAllLabels();
         if (key === "focusgroup") this.syncFocusGroup();
-        if (key === "autofocus" && this.isConnected) queueAutofocus(this);
+        // Autofocus is the page's: a candidate in a document of its own — one DOMParser or
+        // createHTMLDocument made — is never the active document, so it is not queued.
+        if (key === "autofocus" && this.isConnected && this.ownerDocument === document) queueAutofocus(this);
       }
     }
   }
@@ -6657,6 +6677,8 @@ export class HTMLImageElement extends HTMLElement {
   /**
    * Resolves when the image's pixels are ready to paint, as a browser's decode() does, and rejects
    * with an EncodingError when they can't be made, or an InvalidStateError when there is no source.
+   * The element's own load settles first — it is what sets the decoded id that drawImage and
+   * naturalWidth read — so a drawImage on the turn this resolves paints the picture.
    */
   decode(): Promise<void> {
     return new Promise<void>((resolve, reject) => {
@@ -7330,6 +7352,71 @@ function collectSelectOptions(root: Node, out: HTMLOptionElement[], inOptgroup: 
       continue;
     }
     collectSelectOptions(e, out, inOptgroup);
+  }
+}
+
+/** The live options list each select handed out, so the same object answers for the field as it
+ *  is now, as a browser's HTMLOptionsCollection does. */
+const optionCollections = new Map<HTMLSelectElement, HTMLOptionsCollection>();
+
+/** Refills a collection from its select's options, in place: the slots a page indexed before
+ *  point at the field's options as they are now. */
+function fillOptionCollection(sel: HTMLSelectElement, coll: HTMLOptionsCollection): void {
+  const now: HTMLOptionElement[] = [];
+  collectSelectOptions(sel, now, false);
+  while (coll.length > 0) coll.pop();
+  for (const o of now) coll.push(o);
+}
+
+function refreshOptionCollections(): void {
+  for (const sel of optionCollections.keys()) {
+    const coll = optionCollections.get(sel);
+    if (coll !== undefined) fillOptionCollection(sel, coll);
+  }
+}
+
+/**
+ * A select's options, as the live HTMLOptionsCollection a browser hands out: the same object
+ * answers for the field as it is now, its items are the field's own option elements in document
+ * order, and add/remove/item/namedItem work on that list.
+ */
+export class HTMLOptionsCollection extends Array<HTMLOptionElement> {
+  get [Symbol.toStringTag](): string { return "HTMLOptionsCollection"; }
+  /** The field this list belongs to. */
+  select: HTMLSelectElement | null = null;
+  item(index: number): HTMLOptionElement | null {
+    this.refresh();
+    const at = Math.trunc(index);
+    return at >= 0 && at < this.length ? this[at] : null;
+  }
+  namedItem(name: string): HTMLOptionElement | null {
+    this.refresh();
+    const key = String(name);
+    if (key === "") return null;
+    for (const o of this) if (o.id === key) return o;
+    for (const o of this) if (o.getAttribute("name") === key) return o;
+    return null;
+  }
+  add(element: any, before?: any): void {
+    this.refresh();
+    const select = this.select;
+    if (select === null) return;
+    select.addOption(element, before);
+    this.refresh();
+  }
+  remove(index: number): void {
+    this.refresh();
+    const select = this.select;
+    if (select === null) return;
+    select.removeOption(Math.trunc(index));
+    this.refresh();
+  }
+  /** The chosen option's place, as the field reports it. */
+  get selectedIndex(): number { return this.select === null ? -1 : this.select.selectedIndex; }
+  set selectedIndex(value: any) { if (this.select !== null) this.select.selectedIndex = value; }
+  /** Re-reads the field's options into this list, in place. */
+  refresh(): void {
+    if (this.select !== null) fillOptionCollection(this.select, this);
   }
 }
 
@@ -9642,14 +9729,77 @@ export class HTMLSelectElement extends HTMLElement {
     super();
     this.initEl("select", id, text, rules, states, inline);
   }
-  /** The options in the select, including those inside option groups, in document order. */
-  get options(): HTMLOptionElement[] {
-    const out: HTMLOptionElement[] = [];
-    collectSelectOptions(this, out, false);
-    return out;
+  /** The options in the select, including those inside option groups, in document order, as the
+   *  live collection a browser hands out: the same object each time, refreshed in place. */
+  get options(): HTMLOptionsCollection {
+    let coll = optionCollections.get(this);
+    if (coll === undefined) {
+      coll = new HTMLOptionsCollection();
+      coll.select = this;
+      optionCollections.set(this, coll);
+    }
+    fillOptionCollection(this, coll);
+    return coll;
   }
   get length(): number {
     return this.options.length;
+  }
+  /** Setting the length grows the field with bare options or trims it from the end, as a
+   *  browser's select.length does. */
+  set length(value: any) {
+    const n = Math.trunc(Number(value));
+    if (isNaN(n) || n < 0) throw new Error("IndexSizeError: Failed to set the 'length' property on 'HTMLSelectElement': The value provided is negative.");
+    const options = this.options;
+    if (n < options.length) {
+      for (let i = options.length - 1; i >= n; i--) this.removeOption(i);
+    } else {
+      for (let i = options.length; i < n; i++) this.appendChild(new HTMLOptionElement("", "", [], 0, false));
+    }
+    this.options.refresh();
+  }
+  /** Appends an option or option group to the field, for the collection's add(). */
+  addOption(element: any, before?: any): void {
+    const el = element;
+    if (!(el instanceof HTMLOptionElement) && !(el instanceof HTMLOptGroupElement)) {
+      throw new Error("TypeError: Failed to execute 'add' on 'HTMLOptionsCollection': The element provided is neither an option nor an optgroup.");
+    }
+    if (before !== undefined && before !== null && typeof before === "number") {
+      const options = this.options;
+      const at = Math.trunc(before);
+      if (at >= 0 && at < options.length) {
+        const target = options[at];
+        const parent = target.parentNode;
+        if (parent !== null) parent.insertBefore(el, target);
+        return;
+      }
+      this.appendChild(el);
+      return;
+    }
+    if (before !== undefined && before !== null) {
+      const ref = before;
+      if (ref instanceof HTMLOptionElement || ref instanceof HTMLOptGroupElement) {
+        // The reference belongs to this field's options: another select's option names nothing
+        // here, as a browser's add() answers with NotFoundError.
+        let owner: Node | null = ref.parentNode;
+        while (owner !== null && !(owner instanceof HTMLSelectElement)) owner = owner.parentNode;
+        if (owner !== this) {
+          throw new Error("NotFoundError: Failed to execute 'add' on 'HTMLOptionsCollection': The before element is not a child of this select.");
+        }
+        const parent = ref.parentNode;
+        if (parent !== null) parent.insertBefore(el, ref);
+        return;
+      }
+      throw new Error("TypeError: Failed to execute 'add' on 'HTMLOptionsCollection': The before element is neither an option nor an optgroup.");
+    }
+    this.appendChild(el);
+  }
+  /** Removes the option at `index` from the field, for the collection's remove() and select.remove(). */
+  removeOption(index: number): void {
+    const options = this.options;
+    if (index < 0 || index >= options.length) return;
+    const o = options[index];
+    if (o.parentNode !== null) o.parentNode.removeChild(o);
+    this.options.refresh();
   }
   /** Opens the field's picker, as a click on the closed field does, with the checks a browser
    *  makes: a disabled field, one the page doesn't render, and a call with no user gesture each
@@ -9783,8 +9933,9 @@ export class HTMLSelectElement extends HTMLElement {
     const options = this.options;
     return index >= 0 && index < options.length ? options[index] : null;
   }
-  /** The option whose id or name attribute is `name`. */
+  /** The option whose id or name attribute is `name`; an empty name names nothing. */
   namedItem(name: string): HTMLOptionElement | null {
+    if (String(name) === "") return null;
     for (const o of this.options) {
       if (o.getAttribute("id") === name || o.getAttribute("name") === name) return o;
     }
@@ -11058,6 +11209,9 @@ export function flushAutofocus(): boolean {
   if (list.length === 0) return false;
   doc.autofocusCandidates = [];
   for (const el of list) {
+    // The candidates are the active document's: a node a parse put in a document of its own is
+    // never the active document, however it got queued.
+    if (el.ownerDocument !== doc) continue;
     if (!el.isConnected) continue;
     // A candidate that is hidden or cannot take focus at this flush is dropped with the rest: it
     // does not wait for a later frame, though it still counts if it can take focus before the
@@ -17440,12 +17594,14 @@ export class DOMParser {
     const doc = new Document();
     doc.mimeType = mime;
     doc.readyState = "complete";
-    if (!xmlFromMarkup(doc, src)) return xmlParserError(mime);
+    const bad = xmlFromMarkup(doc, src);
+    if (bad !== null) return xmlParserError(mime, bad);
     // The parsed tree's root is the document element; a fresh Document() starts out with an
     // html element placeholder that a parsed XML document doesn't have.
     for (const k of doc.kids) {
       if (k.isElementNode && k.pseudoKind === P.PE_NONE) {
         doc.documentElement = k as HTMLElement;
+        stampOwner(k, doc);
         break;
       }
     }
@@ -17453,8 +17609,11 @@ export class DOMParser {
   }
 }
 
-/** The document a browser gives for malformed XML: one parsererror element, in its namespace. */
-function xmlParserError(mime: string): Document {
+/**
+ * The document a browser gives for XML it won't parse: one parsererror element, in its namespace,
+ * whose text carries the parser's complaint.
+ */
+function xmlParserError(mime: string, detail: string): Document {
   const doc = new Document();
   doc.mimeType = mime;
   doc.readyState = "complete";
@@ -17465,7 +17624,7 @@ function xmlParserError(mime: string): Document {
   err.nodeName = "parsererror";
   err.owner = doc;
   err.namespaceURI = "http://www.mozilla.org/newlayout/xml/parsererror.xml";
-  err.textContent = "This page contains the following errors:\n\nerror on line 1 at column 1: not well-formed\n";
+  err.textContent = "This page contains the following errors:\n\nerror on line 1 at column 1: " + detail + "\n";
   doc.documentElement = err;
   doc.kids.push(err);
   err.parentNode = doc;
@@ -17504,44 +17663,65 @@ function htmlFromMarkup(src: string): Document {
   html.owner = doc;
   if (head !== null) head.owner = doc;
   body.owner = doc;
+  // Every node of the parsed tree belongs to the parsed document: ownerDocument on a node with
+  // none of its own falls back to the page's, which a parsed node is not part of.
+  stampOwner(html, doc);
+  // The root joins the document before the body and head properties are set: a document's body
+  // is only accepted once it has a document element.
+  doc.kids.push(html);
+  html.parentNode = doc;
   doc.documentElement = html;
   doc.body = body;
   doc.headEl = head;
-  doc.kids.push(html);
-  html.parentNode = doc;
   return doc;
 }
 
 /**
- * Parses XML markup into `doc`. Returns false when the markup isn't well-formed (an unclosed or
- * mismatched tag, or a stray end tag), which the caller turns into a parsererror document.
+ * What the parser says about markup it refuses. Chrome's XML parser accepts a document nested
+ * 4,096 elements deep and refuses one nested about 5,000 with "Excessive node nesting"; the limit
+ * here is the depth Chrome is known to accept, so every document it parses parses.
  */
-function xmlFromMarkup(doc: Document, src: string): boolean {
+const XML_BAD = "not well-formed";
+const MAX_XML_NESTING = 4096;
+const XML_TOO_DEEP = "Excessive node nesting";
+
+/**
+ * Parses XML markup into `doc`. Returns null on success, or the parser's complaint (an unclosed or
+ * mismatched tag, a stray end tag, or nesting past the depth limit) that the caller turns into a
+ * parsererror document.
+ */
+function xmlFromMarkup(doc: Document, src: string): string | null {
   const stack: Node[] = [doc];
   /** Entities the document's internal subset declares (`<!ENTITY name "value">`). */
   const entities = new Map<string, string>();
-  const scopes: Map<string, string>[] = [new Map([["xml", "http://www.w3.org/XML/1998/namespace"]])];
+  /** Bytes every entity expansion of this document has produced together, not one text node's. */
+  const budget: number[] = [0];
+  // Namespace bindings are a stack of values per prefix: an element pushes only the prefixes it
+  // declares and pops them when it closes, so a deep document's scope costs what it declares, not
+  // a copy of every declaration in scope at every level.
+  const bindings = xmlNsBindings();
+  /** The prefixes each open element declared, parallel to the stack of open elements. */
+  const declaredAt: string[][] = [[]];
   const top = (): Node => stack[stack.length - 1];
-  const scope = (): Map<string, string> => scopes[scopes.length - 1];
   let i = 0;
   while (i < src.length) {
     if (src.startsWith("<!--", i)) {
       const end = src.indexOf("-->", i + 4);
-      if (end < 0) return false;
+      if (end < 0) return XML_BAD;
       top().appendChild(new Comment(src.slice(i + 4, end)));
       i = end + 3;
       continue;
     }
     if (src.startsWith("<![CDATA[", i)) {
       const end = src.indexOf("]]>", i + 9);
-      if (end < 0) return false;
+      if (end < 0) return XML_BAD;
       top().appendChild(new CDATASection(xmlSanitize(src.slice(i + 9, end))));
       i = end + 3;
       continue;
     }
     if (src.startsWith("<?", i)) {
       const end = src.indexOf("?>", i);
-      if (end < 0) return false;
+      if (end < 0) return XML_BAD;
       const body = src.slice(i + 2, end);
       const sp = body.search(/\s/);
       const target = (sp < 0 ? body : body.slice(0, sp)).trim();
@@ -17561,7 +17741,7 @@ function xmlFromMarkup(doc: Document, src: string): boolean {
         else if (c === ">" && depth <= 0) break;
         end++;
       }
-      if (end >= src.length) return false;
+      if (end >= src.length) return XML_BAD;
       const body = src.slice(i + 9, end).trim();
       const nm = /^([^\s\[]+)/.exec(body);
       if (nm !== null) {
@@ -17573,10 +17753,10 @@ function xmlFromMarkup(doc: Document, src: string): boolean {
         const isPublic = /^\s*PUBLIC/i.test(rest);
         const isSystem = /^\s*SYSTEM/i.test(rest);
         // PUBLIC needs the public id and the system id; SYSTEM needs exactly one literal.
-        if (isPublic && ids.length < 1) return false;
+        if (isPublic && ids.length < 1) return XML_BAD;
         const sys = isPublic ? (ids.length > 1 ? ids[1] : null) : ids.length > 0 ? ids[0] : null;
-        if (isPublic && sys === null) return false;
-        if (isSystem && ids.length !== 1) return false;
+        if (isPublic && sys === null) return XML_BAD;
+        if (isSystem && ids.length !== 1) return XML_BAD;
         // An internal subset may declare general entities; they are expanded as text is read.
         const subsetOpen = body.indexOf("[");
         const subsetClose = body.lastIndexOf("]");
@@ -17595,34 +17775,34 @@ function xmlFromMarkup(doc: Document, src: string): boolean {
     }
     if (src.startsWith("<!", i)) {
       const end = src.indexOf(">", i);
-      if (end < 0) return false;
+      if (end < 0) return XML_BAD;
       i = end + 1;
       continue;
     }
     if (src.startsWith("</", i)) {
       const end = src.indexOf(">", i);
-      if (end < 0) return false;
+      if (end < 0) return XML_BAD;
       const rawName = src.slice(i + 2, end);
       const name = rawName.trim();
       // An end tag is `</name>` exactly: spaces inside the name are a parse error in XML.
-      if (rawName !== name || !validXmlName(localOf(name)) || (name.indexOf(":") > 0 && !validXmlName(name.slice(0, name.indexOf(":"))))) return false;
-      if (stack.length <= 1) return false;
+      if (rawName !== name || !validXmlName(localOf(name)) || (name.indexOf(":") > 0 && !validXmlName(name.slice(0, name.indexOf(":"))))) return XML_BAD;
+      if (stack.length <= 1) return XML_BAD;
       const open = top();
-      if (open.nodeType !== 1 || (open as Element).localName !== localOf(name) || stack.length < 2) return false;
+      if (open.nodeType !== 1 || (open as Element).localName !== localOf(name) || stack.length < 2) return XML_BAD;
       stack.pop();
-      scopes.pop();
+      xmlNsPop(bindings, declaredAt.pop() ?? []);
       i = end + 1;
       continue;
     }
     if (src[i] === "<") {
       const end = tagEnd(src, i);
-      if (end < 0) return false;
+      if (end < 0) return XML_BAD;
       const raw = src.slice(i + 1, end);
       const selfClosing = raw.endsWith("/");
       const body = selfClosing ? raw.slice(0, raw.length - 1) : raw;
       const nameEnd = body.search(/\s/);
       const qname = (nameEnd < 0 ? body : body.slice(0, nameEnd)).trim();
-      if (qname === "") return false;
+      if (qname === "") return XML_BAD;
       const el = doc.createElement(qname);
       // XML names keep their case, and an element's tagName is its qualified name as written
       // (an HTML element uppercases both, which is why createElement made one).
@@ -17630,20 +17810,26 @@ function xmlFromMarkup(doc: Document, src: string): boolean {
       el.tagName = qname;
       el.nodeName = qname;
       const attrs = nameEnd < 0 ? "" : body.slice(nameEnd);
-      const scopeMap = new Map<string, string>();
-      for (const [k, v] of scope()) scopeMap.set(k, v);
       // A tag's own xmlns attributes may come after the names they qualify, so they land first.
-      if (!setXmlAttrs(el, attrs, scopeMap)) return false;
+      const declared: string[] = [];
+      if (!setXmlAttrs(el, attrs, bindings, declared)) return XML_BAD;
       const colonAt = qname.indexOf(":");
       const prefix = colonAt > 0 ? qname.slice(0, colonAt) : "";
-      if (!validXmlName(colonAt > 0 ? qname.slice(colonAt + 1) : qname) || (colonAt === 0)) return false;
-      if (prefix !== "" && (!validXmlName(prefix) || !scopeMap.has(prefix))) return false;
-      el.namespaceURI = scopeMap.get(prefix) ?? null;
+      if (!validXmlName(colonAt > 0 ? qname.slice(colonAt + 1) : qname) || (colonAt === 0)) return XML_BAD;
+      if (prefix !== "" && (!validXmlName(prefix) || xmlNsLookup(bindings, prefix) === null)) return XML_BAD;
+      el.namespaceURI = xmlNsLookup(bindings, prefix);
       el.owner = doc;
       top().appendChild(el);
       if (!selfClosing) {
         stack.push(el);
-        scopes.push(scopeMap);
+        declaredAt.push(declared);
+        // The element count is the document's nesting depth (the document itself is the bottom of
+        // the stack). Past the depth limit the document is refused rather than built, so a parsed
+        // document can never be deeper than the walks over it can handle.
+        if (stack.length - 1 > MAX_XML_NESTING) return XML_TOO_DEEP;
+      } else {
+        // A self-closing element declares its namespaces only for itself.
+        xmlNsPop(bindings, declared);
       }
       i = end + 1;
       continue;
@@ -17651,20 +17837,74 @@ function xmlFromMarkup(doc: Document, src: string): boolean {
     const next = src.indexOf("<", i);
     const stop = next < 0 ? src.length : next;
     const raw = src.slice(i, stop);
-    let expanded = raw;
-    if (entities.size > 0) for (let round = 0; round < 2; round++) {
-      for (const [k, v] of entities) expanded = expanded.split("&" + k + ";").join(v);
-    }
+    const expanded = entities.size > 0 ? expandXmlEntities(raw, entities, budget) : raw;
+    // A document whose entities expand past the limits is refused, as Chrome's parser refuses it.
+    if (expanded === null) return XML_ENTITY_TOO_BIG;
     const text = xmlSanitize(decodeEntities(expanded));
     if (text !== "") {
       // Whitespace between the document's nodes is not content; other text there isn't XML.
       if (top().nodeType === 9) {
-        if (text.trim() !== "") return false;
+        if (text.trim() !== "") return XML_BAD;
       } else top().appendChild(new Text(text));
     }
     i = stop;
   }
-  return stack.length === 1;
+  return stack.length === 1 ? null : XML_BAD;
+}
+
+/**
+ * The text with the document's internal entities expanded, or null when the expansion passes the
+ * limits. Entity values can name other entities, so expansion repeats until nothing is left to
+ * replace; the number of rounds is capped, and `budget` counts every byte the document's
+ * expansions produce together, so splitting references across elements cannot reset it. The
+ * budget and the round cap are what stop a document built to blow up ("billion laughs").
+ */
+const XML_ENTITY_TOO_BIG = "Entity too big";
+/** One entity reference's expansion: libxml2's XML_MAX_TEXT_LENGTH, the limit Chrome errors at. */
+const MAX_ENTITY_BYTES = 10 * 1024 * 1024;
+/** The most a document's entity references may produce together. Chrome parses 12 MB of them, so
+ *  the budget sits well above what a document that means it needs. */
+const MAX_DOCUMENT_ENTITY_BYTES = 64 * 1024 * 1024;
+const MAX_ENTITY_ROUNDS = 16;
+function expandXmlEntities(text: string, entities: Map<string, string>, budget: number[]): string | null {
+  let out = text;
+  for (let round = 0; round < MAX_ENTITY_ROUNDS; round++) {
+    let next = "";
+    let i = 0;
+    let changed = false;
+    while (i < out.length) {
+      const amp = out.indexOf("&", i);
+      if (amp < 0) { next += out.slice(i); break; }
+      next += out.slice(i, amp);
+      const semi = out.indexOf(";", amp + 1);
+      if (semi < 0) { next += out.slice(amp); break; }
+      const name = out.slice(amp + 1, semi);
+      const value = entities.get(name);
+      if (value === undefined) { next += out.slice(amp, semi + 1); i = semi + 1; continue; }
+      next += value;
+      budget[0] += value.length;
+      changed = true;
+      i = semi + 1;
+      if (next.length > MAX_ENTITY_BYTES || budget[0] > MAX_DOCUMENT_ENTITY_BYTES) return null;
+    }
+    if (!changed) return next.length > MAX_ENTITY_BYTES ? null : next;
+    out = next;
+    if (out.length > MAX_ENTITY_BYTES) return null;
+  }
+  // A round limit reached with replacements still due: the document expands without end.
+  return null;
+}
+
+/** Gives every node under `node` the document it was parsed into. */
+function stampOwner(root: Node, doc: Document): void {
+  // An explicit stack, not recursion: a document can nest as deep as its text allows, and the
+  // native stack cannot.
+  const pending: Node[] = [root];
+  while (pending.length > 0) {
+    const node = pending.pop() as Node;
+    node.owner = doc;
+    for (const k of node.kids) pending.push(k);
+  }
 }
 
 /** The local name of a qualified name. */
@@ -17774,17 +18014,51 @@ function setParsedAttribute(el: Element, name: string, value: string): void {
   el.setAttribute(name, value);
 }
 
-/** Sets a start tag's attributes, declaring namespaces into `scopeMap` (xmlns, xmlns:p). */
-function setXmlAttrs(el: Element, attrs: string, scopeMap: Map<string, string>): boolean {
+/** A document's namespace bindings: one stack of values per prefix, newest last. */
+function xmlNsBindings(): Map<string, string[]> {
+  const bindings = new Map<string, string[]>();
+  bindings.set("xml", ["http://www.w3.org/XML/1998/namespace"]);
+  return bindings;
+}
+
+/** The namespace a prefix names now, or null when it names none (never declared, or xmlns=""). */
+function xmlNsLookup(bindings: Map<string, string[]>, prefix: string): string | null {
+  const values = bindings.get(prefix);
+  if (values === undefined || values.length === 0) return null;
+  const value = values[values.length - 1];
+  return value === "" ? null : value;
+}
+
+/** Binds a prefix for the element being read; the element remembers it declared it. */
+function xmlNsDeclare(bindings: Map<string, string[]>, prefix: string, ns: string, declared: string[]): void {
+  let values = bindings.get(prefix);
+  if (values === undefined) {
+    values = [];
+    bindings.set(prefix, values);
+  }
+  values.push(ns);
+  declared.push(prefix);
+}
+
+/** Pops the bindings the element that declared them leaves with. */
+function xmlNsPop(bindings: Map<string, string[]>, declared: string[]): void {
+  for (let i = declared.length - 1; i >= 0; i--) {
+    const values = bindings.get(declared[i]);
+    if (values !== undefined && values.length > 0) values.pop();
+  }
+}
+
+/** Sets a start tag's attributes, declaring its namespaces (xmlns, xmlns:p) into `bindings`. */
+function setXmlAttrs(el: Element, attrs: string, bindings: Map<string, string[]>, declared: string[]): boolean {
   const pairs = xmlAttrPairs(attrs);
   if (pairs === null) return false;
   // Declarations first: a prefix may be declared after the attribute that uses it in the tag.
   for (const [name, raw] of pairs) {
-    if (name === "xmlns") scopeMap.set("", xmlSanitize(decodeEntities(raw)));
+    if (name === "xmlns") xmlNsDeclare(bindings, "", xmlSanitize(decodeEntities(raw)), declared);
     else if (name.startsWith("xmlns:")) {
       const p = name.slice(6);
       if (p === "" || p === "xmlns" || !validXmlName(p)) return false;
-      scopeMap.set(p, xmlSanitize(decodeEntities(raw)));
+      xmlNsDeclare(bindings, p, xmlSanitize(decodeEntities(raw)), declared);
     }
   }
   for (const [name, raw] of pairs) {
@@ -17797,8 +18071,9 @@ function setXmlAttrs(el: Element, attrs: string, scopeMap: Map<string, string>):
     if (colon === 0 || !validXmlName(colon > 0 ? name.slice(colon + 1) : name) || (prefix !== "" && !validXmlName(prefix))) return false;
     const value = xmlSanitize(decodeEntities(raw));
     if (prefix !== "") {
-      if (!scopeMap.has(prefix)) return false;
-      el.setAttributeNS(scopeMap.get(prefix) ?? null, name, value);
+      const ns = xmlNsLookup(bindings, prefix);
+      if (ns === null) return false;
+      el.setAttributeNS(ns, name, value);
     } else el.setAttribute(name, value);
   }
   return true;

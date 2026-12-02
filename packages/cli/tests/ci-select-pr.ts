@@ -58,7 +58,12 @@ check("ci:full marks the broad WPT run", full.wpt_full === "true");
 
 const ciOnly = plan([".github/workflows/ci-pr.yml", "scripts/ci/wpt-baseline.mjs"]);
 check("a CI-only change uses the WPT smoke sample", ciOnly.wpt_smoke === "0.2", JSON.stringify(ciOnly));
-check("a CI-only change runs at most four shards", JSON.parse(ciOnly.wpt_matrix).length <= 4, ciOnly.wpt_matrix);
+const ciOnlyBudget = Math.ceil(Math.ceil(Number(ciOnly.wpt_pages) * 1.5) * Number(ciOnly.wpt_smoke));
+check(
+  "a CI-only change runs five shards of about sixty pages",
+  JSON.parse(ciOnly.wpt_matrix).length === 5 && Math.ceil(ciOnlyBudget / 5) <= 60,
+  `${ciOnlyBudget} ${ciOnly.wpt_matrix}`,
+);
 
 const many = plan(["packages/cli/runtime/layout/flex.ts", "packages/cli/runtime/layout/text.ts"]);
 check("a pull request over the page cap asks for a smoke sample", Number(many.wpt_pages) > 400 && many.wpt_smoke !== "", `${many.wpt_pages} ${many.wpt_smoke}`);
@@ -66,7 +71,11 @@ check("the smoke sample is a fraction", Number(many.wpt_smoke) > 0 && Number(man
 // The committed results undercount the pages the checkout runs (~1.5x in run 46591762790), so
 // the cap is applied to the larger estimate.
 const manyPages = Math.ceil(Number(many.wpt_pages) * 1.5) * Number(many.wpt_smoke);
-check("the smoke sample fits four shards of a hundred pages", manyPages <= 402 && JSON.parse(many.wpt_matrix).length <= 4, `${many.wpt_pages} ${many.wpt_smoke} ${many.wpt_matrix}`);
+check(
+  "a large sample runs six shards of about seventy pages",
+  manyPages <= 402 && JSON.parse(many.wpt_matrix).length === 6 && Math.ceil(manyPages / 6) <= 67,
+  `${manyPages} ${many.wpt_matrix}`,
+);
 
 const empty = plan([]);
 check("an empty change fails closed as a full run", empty.mode === "full" && empty.wpt_dirs.split(" ").length === 6 && empty.run_examples === "true", JSON.stringify(empty));
