@@ -3,7 +3,35 @@
 // machine it runs on, or two jobs would report different pages.
 //   npm test
 
-import { directoryOf, parseShard, parseSmoke, keepResult, shardPages, smokePages } from "../compiler/wpt-select.ts";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { baseSkipPages, directoryOf, parseShard, parseSmoke, keepResult, shardPages, smokePages } from "../compiler/wpt-select.ts";
+
+/** A repository whose canary commit holds the given results, or no results file for null. */
+function baseRepo(results: object[] | null): string {
+  const repo = mkdtempSync(join(tmpdir(), "native-wpt-skip-"));
+  const git = (args: string[]): string => {
+    const run = spawnSync("git", ["-C", repo, ...args], { encoding: "utf8" });
+    if (run.status !== 0) throw new Error(`${args.join(" ")}: ${run.stderr}`);
+    return run.stdout;
+  };
+  git(["init", "-q", "-b", "canary"]);
+  git(["config", "user.name", "test"]);
+  git(["config", "user.email", "test@example.com"]);
+  if (results === null) {
+    writeFileSync(join(repo, "README.md"), "base\n");
+  } else {
+    mkdirSync(join(repo, "packages", "cli", "wpt"), { recursive: true });
+    writeFileSync(join(repo, "packages", "cli", "wpt", "results.json"), JSON.stringify({ wpt: "pin", results }));
+  }
+  git(["add", "."]);
+  git(["commit", "-q", "-m", "base"]);
+  // The helper reads origin/<base>; point it at the commit without a network remote.
+  git(["update-ref", "refs/remotes/origin/canary", git(["rev-parse", "HEAD"]).trim()]);
+  return repo;
+}
 
 let failed = 0;
 function check(name: string, ok: boolean, detail = ""): void {
@@ -90,6 +118,48 @@ const twoDirs = smokePages(
   0.2,
 );
 check("each directory is sampled on its own", twoDirs.length === 40, String(twoDirs.length));
+
+// A smoke sample leaves out the pages the base results skip, so a platform gap cannot fail a
+// pull request. The list is the base commit's, never the pull request's tree.
+const baseWithSkip = baseRepo([
+  { path: "dom/events/skipped.html", kind: "reftest", status: "skip", reason: "unsupported" },
+  { path: "dom/events/passes.html", kind: "reftest", status: "pass" },
+  { path: "dom/events/fails.html", kind: "reftest", status: "fail", reason: "pixels differ" },
+  { path: "dom/events/errors.html", kind: "reftest", status: "error", reason: "script threw" },
+]);
+writeFileSync(
+  join(baseWithSkip, "packages", "cli", "wpt", "results.json"),
+  JSON.stringify({ results: [{ path: "dom/events/leaked.html", kind: "reftest", status: "skip" }] }),
+);
+const skipped = baseSkipPages("canary", baseWithSkip);
+check("the base results name their skipped pages", skipped.has("dom/events/skipped.html") && !skipped.has("dom/events/passes.html"), JSON.stringify([...skipped]));
+check("a pull request cannot add to the skip list", !skipped.has("dom/events/leaked.html"), JSON.stringify([...skipped]));
+check("empty base results skip nothing", baseSkipPages("canary", baseRepo([])).size === 0);
+check("a base without results skips nothing", baseSkipPages("canary", baseRepo(null)).size === 0);
+check("a bad base ref skips nothing", baseSkipPages("--upload-pack=x", baseWithSkip).size === 0);
+
+const candidates = ["dom/events/skipped.html", "dom/events/passes.html", "dom/events/fails.html", "dom/events/errors.html"];
+const kept = smokePages(
+  candidates.filter((page) => !skipped.has(page)),
+  (page) => page,
+  ["dom/events"],
+  1,
+);
+check("a base-skip page is never sampled", !kept.includes("dom/events/skipped.html"), JSON.stringify(kept));
+check(
+  "pass, fail and error pages are still sampled",
+  ["passes", "fails", "errors"].every((name) => kept.includes(`dom/events/${name}.html`)),
+  JSON.stringify(kept),
+);
+
+const nothingSkipped = baseSkipPages("canary", baseRepo(null));
+const oldSample = smokePages(
+  candidates.filter((page) => !nothingSkipped.has(page)),
+  (page) => page,
+  ["dom/events"],
+  1,
+);
+check("a base without results keeps the old sample", oldSample.length === candidates.length, JSON.stringify(oldSample));
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);
