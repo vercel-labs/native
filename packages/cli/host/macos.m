@@ -11716,6 +11716,42 @@ static int g_win_count = 0;
 static int g_win_tiles = 0;
 static int g_win_empty_tiles = 0; // tiles whose pixels were all transparent, never uploaded
 
+/** The tile budget. `NATIVE_TILE_BUDGET` lets a test cross it with a short page. */
+static int win_tile_budget(void) {
+  static int budget = -1;
+  if (budget < 0) {
+    const char *env = getenv("NATIVE_TILE_BUDGET");
+    budget = env != NULL ? atoi(env) : WIN_TILE_BUDGET;
+    if (budget <= 0) budget = WIN_TILE_BUDGET;
+  }
+  return budget;
+}
+
+/** Whether `NATIVE_TILE_CHECK=1` asks for the host's tile invariants. */
+static int win_tile_check_enabled(void) {
+  static int enabled = -1;
+  if (enabled < 0) {
+    const char *env = getenv("NATIVE_TILE_CHECK");
+    enabled = env != NULL && env[0] == '1' && env[1] == 0;
+  }
+  return enabled;
+}
+
+/** With `NATIVE_TILE_CHECK=1`, compares the counted tiles with the tiles the retained chunks
+ *  hold after the frame's transient chunks were dropped. */
+static void win_check_tile_counter(void) {
+  if (!win_tile_check_enabled()) return;
+  int counted = 0;
+  for (int i = 0; i < g_win_count; i++) {
+    if (!g_win_chunks[i].transient) counted += g_win_chunks[i].tex_count;
+  }
+  if (counted != g_win_tiles) {
+    fprintf(stderr, "native: tile counter mismatch counted=%d budgeted=%d\n", counted, g_win_tiles);
+  } else {
+    fprintf(stderr, "native: tile counter counted=%d budgeted=%d\n", counted, g_win_tiles);
+  }
+}
+
 /** Whether a damaged frame can patch the last picture: the picture has to be there to patch, and
  *  the runtime has to have named what it changed, so the frame is a damage frame and not a full
  *  paint it chose to present as one. */
@@ -12178,6 +12214,7 @@ typedef struct {
 
 static RasterJob g_jobs[COMP_MAX_LAYERS];
 static int g_job_count = 0;
+
 static int g_job_next = 0;
 static int g_job_done = 0;
 static int g_job_active = 0;
@@ -12269,7 +12306,17 @@ static void install_raster_jobs(void) {
     WinChunk *e = &g_win_chunks[r->entry];
     CompRect ink = r->rgba != NULL ? (CompRect){r->x, r->y, r->w, r->h}
                                    : (CompRect){0, 0, 0, 0};
-    e->transient = g_win_tiles + comp_tile_count(r->region) > WIN_TILE_BUDGET;
+    // A retained chunk getting new tiles can take the cache over budget. Its existing tiles
+    // were counted, so they leave the budget when the chunk becomes transient: they are dropped
+    // with the new ones after this frame, and win_drop_tiles will not count them out again.
+    if (!e->transient && g_win_tiles + comp_tile_count(r->region) > win_tile_budget()) {
+      e->transient = 1;
+      g_win_tiles -= e->tex_count;
+      if (g_win_tiles < 0) g_win_tiles = 0;
+      if (win_tile_check_enabled()) {
+        fprintf(stderr, "native: tile chunk transient entry=%d tiles=%d\n", r->entry, g_win_tiles);
+      }
+    }
     // A chunk with no ink has a picture too: nothing, which the next frame can keep, and every
     // cell the raster was asked for counts as rastered either way.
     win_upload_tiles(e, r->rgba, ink, r->region);
@@ -13298,6 +13345,7 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
   for (int i = 0; chunked && i < g_win_count; i++) {
     if (g_win_chunks[i].transient) win_drop_tiles(&g_win_chunks[i]);
   }
+  if (chunked) win_check_tile_counter();
   if (g_win_stats) {
     int group = chunked ? 0 : comp_walk_group_count();
     for (int k = 0; k < group && k < 6; k++) {
