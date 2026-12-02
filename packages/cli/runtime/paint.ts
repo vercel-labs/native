@@ -2220,6 +2220,7 @@ const heldBoxes: Node[] = [];
 const heldX: number[] = [];
 const heldY: number[] = [];
 const heldOpacity: number[] = [];
+const heldMoves: number[] = [];
 /** How many collapsing tables the painter is inside; inline boxes wait while this is above zero. */
 let holdDepth = 0;
 
@@ -2235,6 +2236,7 @@ function holdBox(el: Node, x: number, y: number, opacity: number): void {
   heldX.push(x);
   heldY.push(y);
   heldOpacity.push(opacity);
+  heldMoves.push(paintMoves);
 }
 
 /** Paints the boxes a collapsing table held back, under the clips their ancestors impose. */
@@ -2247,13 +2249,17 @@ function paintHeld(from: number): void {
     // their page-space rectangles under this CTM would put them where the scroll has not reached,
     // so the boxes they hold could be cut away. Shift them into the current painting space.
     for (const r of clips) hostClipPush(holder.serial, P.PK_CLIP_RECT, r[0] + openScrollX, r[1] + openScrollY, r[2], r[3], 0);
+    const savedMoves = paintMoves;
+    if (heldMoves[i] > paintMoves) paintMoves = heldMoves[i];
     paintBox(holder, heldX[i], heldY[i], heldOpacity[i], false, null, 1);
+    paintMoves = savedMoves;
     for (let k = 0; k < clips.length; k++) hostClipPop();
   }
   heldBoxes.length = from;
   heldX.length = from;
   heldY.length = from;
   heldOpacity.length = from;
+  heldMoves.length = from;
 }
 
 /**
@@ -2382,7 +2388,7 @@ function paintFragmentBoxes(el: Node, frags: number[], x: number, boxY: number, 
  * formatting context that flushes this goes down, and content painted without them would show
  * outside the box it belongs to.
  */
-interface TextJob { run: () => void; clips: number[][]; sx: number; sy: number }
+interface TextJob { run: () => void; clips: number[][]; sx: number; sy: number; moves: number }
 let textJobs: TextJob[] = [];
 /** How many context boxes are holding their inline content back for their floats. */
 let deferDepth = 0;
@@ -2401,6 +2407,10 @@ const clipScrollY: number[] = [];
 /** The scroll offsets the scroll transforms still open have moved the content by, in total. */
 let openScrollX = 0;
 let openScrollY = 0;
+/** How deep the paint is inside something the compositor moves after the paint: an element's
+ *  transform or layer it edits in place, or the content of a scroll it composites. A box in there
+ *  can be shown somewhere else by a later edit, so culling it by where it stands now is wrong. */
+let paintMoves = 0;
 /** How deep `paintedClips` stood when the innermost formatting context took its hold. */
 let heldClipMark = 0;
 /** How many positioned boxes are painting: their layer holds its own content, so nothing waits. */
@@ -2457,7 +2467,10 @@ function flushTextJobs(mark: number): void {
     const mx = job.sx - openScrollX, my = job.sy - openScrollY;
     const serial = job.clips.length > 0 ? job.clips[0][0] : 0;
     if (mx !== 0 || my !== 0) hostTransformPush(serial, P.PK_TRANSFORM, 1, 0, 0, 1, -mx, -my);
+    const savedMoves = paintMoves;
+    if (job.moves > paintMoves) paintMoves = job.moves;
     job.run();
+    paintMoves = savedMoves;
     if (mx !== 0 || my !== 0) hostStatePop();
     for (let k = 0; k < job.clips.length; k++) hostClipPop();
   }
@@ -2786,10 +2799,15 @@ function paintBox(el: Node, x: number, y: number, parentOpacity: number, skipBg:
         }
       }
       if (layered) hostLayerPush(el.serial, (layerBits & LAYER_TRANSFORM) !== 0 ? P.PK_TRANSFORM : P.PK_EFFECT);
+      // Everything this transform paints moves with it: a later frame edits the command instead
+      // of painting the page again, so nothing under it is culled by where it stands now.
+      const outerMoves = paintMoves;
+      if (m !== null || quad !== null || identity) paintMoves++;
       // The floats-only pass stays a floats-only pass: it runs again once the box's own content
       // has been painted, so it must not paint that content a second time.
       if (mode === 2) paintBox(el, x, y, parentOpacity, skipBg, below, 2, true);
       else paintContext(el, x, y, parentOpacity, skipBg, true);
+      paintMoves = outerMoves;
       if (layered) hostLayerPop();
       if (effect !== 0) hostEffectPop();
       if (masking) hostMaskPop();
@@ -3051,13 +3069,16 @@ function paintBox(el: Node, x: number, y: number, parentOpacity: number, skipBg:
     scrolledContent.push(el);
     openScrollX += scrollX;
     openScrollY += scrollY;
+    // A full paint of a list whose scroll will composite is the list a later scroll moves: every
+    // box a scroll can show has to be in it, so none is culled by where it stands at this offset.
+    if (!paintState.partial && scrollComposites(el)) paintMoves++;
   }
   if (own && !skipContent) {
     if (holdText) {
       textJobs.push({
         run: () => paintInlineContent(el, x, y, opacity, 0, 0),
         clips: paintedClips.slice(heldClipMark),
-        sx: openScrollX, sy: openScrollY,
+        sx: openScrollX, sy: openScrollY, moves: paintMoves,
       });
     } else paintInlineContent(el, x, y, opacity, 0, 0);
   }
@@ -3079,7 +3100,7 @@ function paintBox(el: Node, x: number, y: number, parentOpacity: number, skipBg:
         textJobs.push({
           run: () => paintBox(c, cx, cy, opacity, false, null, 0),
           clips: paintedClips.slice(heldClipMark),
-          sx: openScrollX, sy: openScrollY,
+          sx: openScrollX, sy: openScrollY, moves: paintMoves,
         });
       } else {
         // A box that paints only inside itself, and misses the clip, is not painted at all: this
@@ -3107,6 +3128,7 @@ function paintBox(el: Node, x: number, y: number, parentOpacity: number, skipBg:
     heldClipMark = outerClipMark;
   }
   if (scrollsOurs) {
+    if (!paintState.partial && scrollComposites(el)) paintMoves--;
     hostStatePop();
     scrolledContent.pop();
     openScrollX -= scrollX;
@@ -3255,6 +3277,8 @@ function screenInClip(x: number, y: number, w: number, h: number): boolean {
 
 /** Whether a box could reach the clip it is painted inside, with the room a border or edge needs. */
 function reachesClip(x: number, y: number, w: number, h: number, clip: number[] | null): boolean {
+  // Inside something that moves, where a box stands now says nothing about where it is shown.
+  if (paintMoves > 0) return true;
   const cx = clip === null ? 0 : clip[1];
   const cy = clip === null ? 0 : clip[2];
   const cw = clip === null ? viewport.w : clip[3];
@@ -3313,15 +3337,66 @@ function pushOutsideScrollTransforms(el: Node): Node[] {
   return pushed;
 }
 
+/** Whether a scroll step of `el` moves the recorded list instead of painting the scrollport again:
+ *  its bar is always drawn (`overflow: scroll`), so no faded bar comes back to force a paint. A
+ *  list whose overlay bar has faded paints its scrollport on the first step, then the damaged
+ *  list can't be composited and every step paints. */
+function scrollComposites(el: Element): boolean {
+  if (el.sv[P.P_SCROLLBAR_WIDTH] === P.SBW_NONE) return true;
+  if (el === document.documentElement) {
+    return viewportOverflowX() === P.OV_SCROLL || viewportOverflowY() === P.OV_SCROLL;
+  }
+  return el.sv[P.P_OVERFLOW_X] === P.OV_SCROLL || el.sv[P.P_OVERFLOW_Y] === P.OV_SCROLL;
+}
+
+/** Whether a positioned box will carry a scroll transform of its own (see
+ *  pushOutsideScrollTransforms): it paints outside a container whose scroll the compositor moves. */
+function movesWithScroll(el: Node): boolean {
+  if (el.sv[P.P_POSITION] === P.POS_FIXED) return false;
+  for (let p: Node | null = el.parentElement; p !== null; p = p.parentElement) {
+    if (p instanceof Element && wrappedScrollers.indexOf(p) < 0 && scrolledContent.indexOf(p) < 0 &&
+      scrollComposites(p) && scrollContentPainted(p)) return true;
+    if (p instanceof Element && paintsItsOwnLayer(p)) break;
+  }
+  return false;
+}
+
+/** The clips a positioned box's paint has open, as [x, y, w, h]: a positioned box painted inside
+ *  another one (a list row inside its list) is already inside its ancestor's clips, and pushing
+ *  them a second time would put those clips inside the ancestor's transform wrapper -- where the
+ *  compositor moving the wrapper would carry the clip off the screen with it. */
+const positionedClips: number[][] = [];
+
+/** Whether a rectangle is one of the clips a positioned box's paint already has open. */
+function positionedClipOpen(x: number, y: number, w: number, h: number): boolean {
+  for (let i = 0; i < positionedClips.length; i++) {
+    const c = positionedClips[i];
+    if (Math.abs(c[0] - x) < 0.01 && Math.abs(c[1] - y) < 0.01 &&
+        Math.abs(c[2] - w) < 0.01 && Math.abs(c[3] - h) < 0.01) return true;
+  }
+  return false;
+}
+
 /** Paints one positioned box and, when it is a stacking context, its own positioned layer. */
 function paintPositioned(el: Node, parentOpacity: number): void {
   if (el.sv[P.P_DISPLAY] === P.D_NONE) return;
   const p = absolutePosition(el);
+  // A positioned box painted outside a scroll container it will move with carries a transform the
+  // scroll edits, so where it stands now is not where a later scroll shows it: it paints whole.
+  const moving = movesWithScroll(el);
   // A positioned box whose own rectangle, children and shadows all stay inside it is skipped
   // when the clip misses that rectangle, as the in-flow walk skips its children.
-  if (cullingOn() && subtreeFitsBox(el) && !screenInClip(p[0], p[1], el.w, el.h)) return;
+  if (cullingOn() && !moving && subtreeFitsBox(el) && !screenInClip(p[0], p[1], el.w, el.h)) return;
   const clips = clipChain(el);
-  for (const r of clips) hostClipPush(el.serial, P.PK_CLIP_RECT, r[0], r[1], r[2], r[3], 0);
+  let pushedClips = 0;
+  for (const r of clips) {
+    // Inside a wrapper the compositor moves, an ancestor's clip is already open outside it; a
+    // second copy pushed in here would travel with the wrapper and cut the box away.
+    if (paintMoves > 0 && positionedClipOpen(r[0], r[1], r[2], r[3])) continue;
+    hostClipPush(el.serial, P.PK_CLIP_RECT, r[0], r[1], r[2], r[3], 0);
+    positionedClips.push(r);
+    pushedClips++;
+  }
   // This box is painted by the context around it, outside the content transform of every scroll
   // container between it and that context. It still scrolls with the content: it carries a
   // transform of its own for each, identity where it was painted, which the scroll edits along
@@ -3333,14 +3408,20 @@ function paintPositioned(el: Node, parentOpacity: number): void {
   // inside it; going through paintContext here would paint that context's positioned layer a
   // second time, outside the transform.
   positionedDepth++;
+  const outerMoves = paintMoves;
+  if (moving) paintMoves++;
   if (!hasTransform(el) && paintsItsOwnLayer(el)) paintContext(el, p[0], p[1], parentOpacity, false);
   else paintBox(el, p[0], p[1], parentOpacity, false, null, 1);
+  paintMoves = outerMoves;
   positionedDepth--;
   for (let k = scrolling.length - 1; k >= 0; k--) {
     wrappedScrollers.pop();
     hostStatePop();
   }
-  for (let k = 0; k < clips.length; k++) hostClipPop();
+  for (let k = 0; k < pushedClips; k++) {
+    positionedClips.pop();
+    hostClipPop();
+  }
 }
 
 /**
@@ -3525,6 +3606,8 @@ export function paintRootDamage(root: Node, rects: number[][]): void {
   beginSelectionPaint();
   openScrollX = 0;
   openScrollY = 0;
+  paintMoves = 0;
+  positionedClips.length = 0;
   const background = canvasColor(root);
   const spec = rectsText(rects);
   // On a compositing window a damaged frame is patched over the picture the last frame presented:
@@ -3633,6 +3716,8 @@ function recordFull(root: Node, present: boolean): void {
   // clips are pushed and popped in pairs within one pass.
   openScrollX = 0;
   openScrollY = 0;
+  paintMoves = 0;
+  positionedClips.length = 0;
   hostBegin(canvasColor(root));
   // The canvas takes the root's (or body's) background as a whole: its colour and its images.
   canvasEl = canvasSource(root);
