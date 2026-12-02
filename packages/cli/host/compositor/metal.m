@@ -794,6 +794,36 @@ int mt_blur_rgba(CompBackend *b, uint8_t *pixels, int w, int h, int stride, doub
                  mipmapLevel:0
                    withBytes:pixels
                  bytesPerRow:(NSUInteger)stride];
+  // The blur passes write the whole padded texture, so a reused set carries the last blur's
+  // pixels in its ring; the portable kernel counts everything outside the region as transparent,
+  // so the ring is zeroed again before this blur reads it.
+  unsigned char *band = (unsigned char *)calloc((size_t)pw * (size_t)reach, 4);
+  if (band != NULL) {
+    [set.fullA replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)pw, (NSUInteger)reach)
+                 mipmapLevel:0
+                   withBytes:band
+                 bytesPerRow:(NSUInteger)pw * 4];
+    [set.fullA replaceRegion:MTLRegionMake2D(0, (NSUInteger)(reach + h), (NSUInteger)pw,
+                                             (NSUInteger)reach)
+                 mipmapLevel:0
+                   withBytes:band
+                 bytesPerRow:(NSUInteger)pw * 4];
+    free(band);
+  }
+  unsigned char *sides = (unsigned char *)calloc((size_t)reach * (size_t)h, 4);
+  if (sides != NULL) {
+    [set.fullA replaceRegion:MTLRegionMake2D(0, (NSUInteger)reach, (NSUInteger)reach,
+                                             (NSUInteger)h)
+                 mipmapLevel:0
+                   withBytes:sides
+                 bytesPerRow:(NSUInteger)reach * 4];
+    [set.fullA replaceRegion:MTLRegionMake2D((NSUInteger)(reach + w), (NSUInteger)reach,
+                                             (NSUInteger)reach, (NSUInteger)h)
+                 mipmapLevel:0
+                   withBytes:sides
+                 bytesPerRow:(NSUInteger)reach * 4];
+    free(sides);
+  }
   if (stats) clock_gettime(CLOCK_MONOTONIC, &t1);
   id<MTLCommandBuffer> cb = [m.queue commandBuffer];
   if (cb == nil) return 0;
