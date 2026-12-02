@@ -334,7 +334,18 @@ function drawChart(ctx: CanvasRenderingContext2D, candles: Candle[], scale: Char
     ctx.fillRect(CHART_W - 60 - width, at - binH / 2, width, binH);
   }
   ctx.fillStyle = AMBER;
-  ctx.fillText("POC", CHART_W - 60 - 86 - 26, y(scale.low + ((scale.high - scale.low) * (scale.peak + 0.5)) / BINS));
+  const pocX = CHART_W - 60 - 86 - 26;
+  const pocY = y(scale.low + ((scale.high - scale.low) * (scale.peak + 0.5)) / BINS);
+  // The label is an orange chip the height of the text at the bar's left end, black text on it,
+  // the same treatment as the last-price tag.
+  ctx.textAlign = "left";
+  const pocText = "POC";
+  const pocChipX = CHART_W - 60 - 86;
+  const pocChipW = ctx.measureText(pocText).width + 8;
+  ctx.fillStyle = AMBER;
+  ctx.fillRect(pocChipX, pocY - 11, pocChipW, 15);
+  ctx.fillStyle = "#000";
+  ctx.fillText(pocText, pocChipX + 4, pocY + 2);
 
   // The price axis, leaving room for the last price's tag.
   const lastY = y(price);
@@ -391,8 +402,27 @@ function drawChart(ctx: CanvasRenderingContext2D, candles: Candle[], scale: Char
     ctx.fillStyle = "rgb(" + item.colour + ")";
     ctx.fillRect(0, at - 0.5, PLOT_W, 1);
     ctx.fillRect(PLOT_W - 4 - 60 * item.left, at - 3, 4 + 60 * item.left, 6);
-    ctx.fillText(item.label, 10, at + (item.price > LAST ? -9 : 10));
   }
+  // Labels after every line and bar, each on its own patch of background, well clear of the
+  // price line so the candles behind them cannot touch the glyphs.
+  for (const item of walls) {
+    const at = Math.round(y(item.price));
+    ctx.fillStyle = "rgb(" + item.colour + ")";
+    if (item.price > LAST) {
+      ctx.textAlign = "left";
+      ctx.fillText(item.label, 10, at - 8);
+    } else {
+      // Right-aligned against the price axis, where no candle reaches, on a panel chip.
+      ctx.textAlign = "right";
+      const right = CHART_W - 64;
+      const width = ctx.measureText(item.label).width;
+      ctx.fillStyle = "#0a0a0a";
+      ctx.fillRect(right - width - 6, at - 5, width + 12, 14);
+      ctx.fillStyle = "rgb(" + item.colour + ")";
+      ctx.fillText(item.label, right, at + 6);
+    }
+  }
+  ctx.textAlign = "left";
 
   // The last price: a dashed line across the chart and a square on the live candle.
   ctx.setLineDash([3, 3]);
