@@ -335,9 +335,12 @@ export function prepareMetalShaders(hostDir: string, buildDir: string,
     const air = join(buildDir, "native-metal-shaders.air");
     const compiled = spawnSync("xcrun", ["--sdk", "macosx", "metal", ...METAL_TOOLCHAIN_FLAGS, "-c", shaderPath, "-o", air],
                                 { encoding: "utf8" });
+    // `metallib` links the AIR the compile step wrote and takes no deployment-target flag: the
+    // target is recorded in the AIR by `metal -mmacosx-version-min=14.0` above. The clang-style
+    // flag is not a metallib option, and passing it makes the link fail (which would drop this
+    // build to the capture path and lose the macOS 14-targeted library).
     const linked = compiled.status === 0 && !compiled.error
-      ? spawnSync("xcrun", ["--sdk", "macosx", "metallib", `-mmacosx-version-min=${METAL_MACOS_MIN}`, air, "-o", metallibPath],
-                  { encoding: "utf8" })
+      ? spawnSync("xcrun", ["--sdk", "macosx", "metallib", air, "-o", metallibPath], { encoding: "utf8" })
       : compiled;
     if (compiled.status === 0 && linked.status === 0 && !linked.error && existsSync(metallibPath)) {
       const built = readFileSync(metallibPath);
