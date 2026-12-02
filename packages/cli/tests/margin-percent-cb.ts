@@ -30,12 +30,23 @@ body { margin: 0; }
 #basic { margin-top: 10%; margin-left: 10%; height: 10px; }
 #basic2 { margin-top: 25%; height: 10px; }
 #fixedlen { margin-top: 20px; height: 10px; }
+/* Elements without a box keep the computed percentage; a box of another kind resolves it. */
+#line { width: 200px; }
+#span { margin-left: 10%; padding-left: 10%; }
+#hidden { display: none; margin-top: 10%; padding-top: 10%; }
+#contents { display: contents; margin-top: 10%; }
+#ib { display: inline-block; margin-left: 10%; }
+#vis { visibility: hidden; margin-top: 10%; }
+#img { margin-left: 10%; width: 10px; height: 10px; }
 </style></head><body>
 <div id="outer"><div id="padparent"><div id="kid"></div></div></div>
 <div id="pos"><div id="mid"><div id="abs"></div></div></div>
 <div id="narrowhost"><div id="fix"></div></div>
 <div id="wide"><div id="basic"></div><div id="fixedlen"></div></div>
 <div id="narrow"><div id="basic2"></div></div>
+<div id="line"><span id="span">x</span><div id="ib">i</div><div id="vis">v</div><img id="img" src="data:image/gif;base64,R0lGODlhAQABAAAAACw="></div>
+<div id="hidden">h</div>
+<div id="contents">c</div>
 <script src="app.ts"></script>
 </body></html>`;
 
@@ -50,6 +61,12 @@ say("padding", cs("padparent", "padding-left"));
 say("basic", cs("basic", "margin-top") + "," + cs("basic", "margin-left"));
 say("basic2", cs("basic2", "margin-top"));
 say("fixedlen", cs("fixedlen", "margin-top"));
+say("inline", cs("span", "margin-left") + "," + cs("span", "padding-left"));
+say("hidden", cs("hidden", "margin-top") + "," + cs("hidden", "padding-top"));
+say("contents", cs("contents", "margin-top"));
+say("inlineblock", cs("ib", "margin-left"));
+say("visibility", cs("vis", "margin-top"));
+say("replaced", cs("img", "margin-left"));
 `;
 
 let failed = 0;
@@ -84,6 +101,15 @@ check("the parent's percentage padding resolves against its own containing block
 check("the plain cases still read as pixels", got.get("basic") === "20px,20px", got.get("basic"));
 check("a percentage of a narrower box uses that box", got.get("basic2") === "25px", got.get("basic2"));
 check("a length margin is unchanged", got.get("fixedlen") === "20px", got.get("fixedlen"));
+// Chrome 158 keeps the computed percentage where there is no box, and resolves it where there is:
+// the inline span reads 10%/10%, the display:none panel 10%/10%, display:contents 10%; an
+// inline-block, a visibility:hidden block and a replaced inline all resolve 10% of 200px.
+check("a non-replaced inline keeps the percentage", got.get("inline") === "10%,10%", got.get("inline"));
+check("display:none keeps the percentage", got.get("hidden") === "10%,10%", got.get("hidden"));
+check("display:contents keeps the percentage", got.get("contents") === "10%", got.get("contents"));
+check("an inline-block resolves its percentage", got.get("inlineblock") === "20px", got.get("inlineblock"));
+check("a visibility:hidden box still resolves", got.get("visibility") === "20px", got.get("visibility"));
+check("a replaced inline resolves its percentage", got.get("replaced") === "20px", got.get("replaced"));
 
 if (failed > 0) {
   console.log(`${failed} check(s) failed`);

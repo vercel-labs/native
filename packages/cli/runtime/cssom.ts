@@ -21,7 +21,7 @@ import type { Decl, FontContext } from "../shared/css/types.ts";
 import { dirty, invalidateStyle, invalidateStyleOf } from "./invalidation.ts";
 import { animationTick } from "./animation.ts";
 import { flushLayoutHook } from "./layout-flush-hook.ts";
-import { len as boxLen, zeroIfNaN } from "./layout/box-model.ts";
+import { isReplaced, len as boxLen, zeroIfNaN } from "./layout/box-model.ts";
 import {
   computeStyles, featureSpec, logicalPhysicalProp, paletteName, registerFeatureSpec, registerPaletteName,
   registerVariationSpec, tables, variationSpec,
@@ -504,6 +504,23 @@ let bgTextHook: ((el: Node, p: number) => string | null) | null = null;
 
 export function setBgTextHook(fn: (el: Node, p: number) => string | null): void {
   bgTextHook = fn;
+}
+
+/**
+ * Whether the element generates a box whose margins and paddings are used. CSSOM reports a
+ * margin's or padding's resolved value only then; an element with no box keeps the percentage it
+ * was computed with, as Chrome does. A block, an inline-block or other atomic inline, and a
+ * replaced inline all generate a box; a non-replaced inline, display:none (and anything inside it)
+ * and display:contents do not.
+ */
+function hasLayoutBox(el: Node): boolean {
+  const display = el.sv[P.P_DISPLAY];
+  if (display === P.D_NONE || display === P.D_CONTENTS) return false;
+  for (let a = el.parentElement; a !== null; a = a.parentElement) {
+    if (a.sv[P.P_DISPLAY] === P.D_NONE) return false;
+  }
+  if (display === P.D_INLINE) return isReplaced(el);
+  return true;
 }
 
 /**
@@ -1926,9 +1943,10 @@ export class StyleDeclaration {
         const bgText = bgTextHook(this.el, q);
         if (bgText !== null) return bgText;
       }
-      // CSSOM reports the resolved value of a margin or a padding, so a percentage reads as the
-      // pixels it resolves to against the containing block's inline size, the way Chrome reports it.
-      if (this.el.su[q] === P.U_PCT &&
+      // CSSOM reports the resolved value of a margin or a padding only for a box whose margins
+      // and paddings are used: a percentage then reads as the pixels it resolves to against the
+      // containing block's inline size, and without a box it keeps the percentage, as Chrome does.
+      if (this.el.su[q] === P.U_PCT && hasLayoutBox(this.el) &&
         ((q >= P.P_MARGIN_TOP && q <= P.P_MARGIN_LEFT) || (q >= P.P_PADDING_TOP && q <= P.P_PADDING_LEFT))) {
         const base = containingInlineSize(this.el);
         if (!Number.isNaN(base)) return numberText((base * this.el.sv[q]) / 100) + "px";
