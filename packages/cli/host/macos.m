@@ -12154,13 +12154,19 @@ static void color_matrix_mul(double *out, const double *b, const double *a) {
  *  when it holds a shadow or anything else the GPU pass can't run. */
 static int chunk_backdrop_color(const EffectSpec *spec, int bcount, double *out) {
   matrix_identity(out);
+  int folded = 0;
   for (int i = 0; i < bcount; i++) {
     if (spec->bops[i].kind == FK_BLUR) continue;
+    // Every filter step clamps its own result to 0..1, and a product of two matrices cannot: the
+    // first step's out-of-range values would pass into the second. One step folds exactly; a chain
+    // of them keeps the flat replay.
+    if (folded > 0) return 0;
     double m[20];
     if (!filter_matrix(&spec->bops[i], m)) return 0;
     double t[20];
     color_matrix_mul(t, m, out);
     memcpy(out, t, sizeof(t));
+    folded++;
   }
   return 1;
 }
