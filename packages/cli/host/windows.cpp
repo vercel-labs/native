@@ -6046,6 +6046,8 @@ void host_window_set_size_limits(double minW, double minH, double maxW, double m
 double host_window_size_limit(int32_t which) {
   return which == 0 ? g_min_w : which == 1 ? g_min_h : which == 2 ? g_max_w : g_max_h;
 }
+
+void host_window_fullscreen(int32_t on) {
   if ((on != 0) == (g_fullscreen != 0)) return;
   g_fullscreen = on != 0;
   if (g_hwnd) {
