@@ -111,8 +111,8 @@ const names = readdirSync(join(ROOT, "packages", "cli", "tests"))
   .map((file) => `packages/cli/tests/${file}`);
 const manyTests = plan(names);
 const manyShards = JSON.parse(manyTests.unit_matrix) as { shard: number; tests: string }[];
-check("24 compiled tests use two shards", manyShards.length === 2, manyTests.unit_matrix);
-check("no shard carries more than twelve tests", manyShards.every((shard) => shard.tests.split(" ").length <= 12), manyTests.unit_matrix);
+check("24 compiled tests use three shards", manyShards.length === 3, manyTests.unit_matrix);
+check("no shard carries more than eight tests", manyShards.every((shard) => shard.tests.split(" ").length <= 8), manyTests.unit_matrix);
 
 const direct = plan(["packages/cli/tests/var-blowup.ts"]);
 const directUnits = JSON.parse(direct.unit_matrix) as { shard: number; tests: string }[];

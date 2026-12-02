@@ -550,7 +550,8 @@ export function cancelTransitionOnDetach(node: Node): void {
       st.trans.length = 0;
       // CSS animations are styled effects: an element that leaves the document stops showing
       // them, reports animationcancel where it stood, and an insertion starts them over. A run a
-      // script started is dropped with them, so a removed subtree does not keep its frame work.
+      // script started is different: it is not part of the cascade, keeps its clock running off
+      // the document, and resumes where it was when the element is inserted again.
       const cancelRun = (a: KeyframeRun): void => {
         queue("animationcancel", el, "", animNames.name(a.name), a.elapsed - a.delay);
         const held = a.handle;
@@ -562,21 +563,24 @@ export function cancelTransitionOnDetach(node: Node): void {
       };
       for (const a of st.anims) if (a !== null) cancelRun(a);
       st.anims = [];
-      for (const a of st.script) cancelRun(a);
-      st.script = [];
       if (canceled) {
-        // The values the runs wrote go back to the cascade now, so a detached element reads the
-        // style it would have without them, and re-inserting it starts from there.
-        for (const p of st.props) {
-          el.sv[p] = st.base[p];
-          el.su[p] = st.baseU[p];
+        // The values the CSS runs wrote go back to the cascade now, so a detached element reads
+        // the style it would have without them, and re-inserting it starts from there. A run a
+        // script started keeps its values: writing the remaining runs again drops only the
+        // properties no run still covers.
+        if (st.script.length > 0) {
+          updateElement(el, st, false);
+        } else {
+          for (const p of st.props) {
+            el.sv[p] = st.base[p];
+            el.su[p] = st.baseU[p];
+          }
+          st.props.length = 0;
         }
-        st.props.length = 0;
         dirty.style = true;
         dirty.layout = true;
         markFullPaint();
-        const at = running.indexOf(el);
-        if (at >= 0) running.splice(at, 1);
+        syncRunning(el, st);
       }
     }
   }
@@ -641,6 +645,9 @@ export function elementAnimations(el: Element, subtree: boolean): Animation[] {
 }
 
 function collectAnimations(el: Element, subtree: boolean, out: Animation[]): void {
+  // getAnimations() on a detached element reports nothing, as a browser's does; a script's
+  // animation keeps its state and is reported again once the element is back in the document.
+  if (!el.isConnected) return;
   const st = states.get(el);
   if (st !== undefined) {
     // Transitions come first, then CSS animations, then the ones a script started: the order a
@@ -1094,7 +1101,9 @@ export function noteComputed(el: Element): void {
   let st = states.get(el);
   // A tree outside the document is not rendered: a style read on it (a detached element's
   // getComputedStyle, while a script builds or after a removal) must not start the transitions or
-  // animations its cascade names. Inserting it later is the style pass that starts them.
+  // animations its cascade names. Inserting it later is the style pass that starts them. An
+  // animation a script started is not a styled effect: it keeps running, so put its values back
+  // over the cascade just computed.
   if (!el.isConnected) {
     if (st === undefined) {
       st = stateFor(el);
@@ -1103,11 +1112,10 @@ export function noteComputed(el: Element): void {
     copyBase(el, st);
     st.trans.length = 0;
     st.anims = [];
-    st.script = [];
     st.props.length = 0;
     st.settled = true;
-    const at = running.indexOf(el);
-    if (at >= 0) running.splice(at, 1);
+    if (st.script.length > 0) updateElement(el, st, false);
+    syncRunning(el, st);
     return;
   }
   if (st === undefined) {

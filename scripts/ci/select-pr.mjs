@@ -188,10 +188,12 @@ function main() {
       for (const test of subsystemTests(path, tests)) if (!matched.includes(test)) matched.push(test);
     }
     // Direct changes come first, so a new test is never dropped by the cap in favour of a
-    // subsystem match. At most twelve tests run in a shard, and at most two shards.
+    // subsystem match. At most eight tests run in a shard: a runtime change misses the scriptc
+    // object cache, and each compiled test then builds its own app for about three minutes. At
+    // most three shards, for twenty-four selected tests.
     const selected = [...new Set([...direct, ...matched])].slice(0, 24).sort();
     if (selected.length > 0) {
-      const count = Math.min(2, Math.max(1, Math.ceil(selected.length / 12)));
+      const count = Math.min(3, Math.max(1, Math.ceil(selected.length / 8)));
       const shards = Array.from({ length: count }, () => []);
       selected.forEach((test, at) => shards[at % count].push(test));
       unitMatrix = shards.map((forShard, at) => ({ shard: at + 1, tests: forShard.join(" ") }));
