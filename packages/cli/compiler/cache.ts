@@ -20,7 +20,7 @@ import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { publicDirOf, type BundleFile } from "./bundle.ts";
 import { installedPackage, nodeModulesDirs } from "./installed.ts";
-import { findScriptc } from "./scriptc.ts";
+import { findScriptc, PLACEHOLDER_BYTES } from "./scriptc.ts";
 import { PAGE_TABLES_FILE } from "../shared/page-tables.ts";
 
 /** The on-disk format of an entry and of the manifest it carries. */
@@ -322,7 +322,10 @@ function installedCompilerIdentity(path: string): { identity: string; manifest: 
     // node_modules/scriptc to the store, and the entries' ../../../../ paths only resolve from
     // the real directory, not from the path a project sees.
     const manifestDir = dirname(realExecutablePath(path));
-    const manifestPath = join(manifestDir, "scriptc.exe.json");
+    // An installed compiler's manifest is scriptc.exe.json; a platform package's own binary sits
+    // beside scriptc.json, which names the same dist files when the install script never ran.
+    let manifestPath = join(manifestDir, "scriptc.exe.json");
+    if (!existsSync(manifestPath)) manifestPath = join(manifestDir, "scriptc.json");
     const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
     const parts: [string, string][] = [["manifest", hashFile(manifestPath)]];
     for (const key of COMPILER_DIST_FILES) {
@@ -369,11 +372,29 @@ function compilerBelowEntry(entryDir: string, wrapper: string): string | null {
     if (dirname(base) === base) break;
   }
   const pkg = installedPackage(entryDir, "scriptc");
+  let placeholder: string | null = null;
   if (pkg !== null) {
-    const hit = first(pkg, [["bin", "scriptc.exe"], ["bin", "scriptc"]]);
-    if (hit !== null) return hit;
+    for (const rel of [["bin", "scriptc.exe"], ["bin", "scriptc"]]) {
+      const path = join(pkg, ...rel);
+      if (!existsSync(path) || realExecutablePath(path) === skip) continue;
+      // scriptc ships a placeholder until its install script swaps the release binary in. The
+      // compiler that runs then is the platform package's, so that is the one to key on.
+      try {
+        if (statSync(path).size <= PLACEHOLDER_BYTES) {
+          placeholder = path;
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      return path;
+    }
   }
-  for (const modules of nodeModulesDirs(entryDir)) {
+  const searched: string[] = [];
+  for (const from of pkg === null ? [entryDir] : [pkg, entryDir]) {
+    for (const modules of nodeModulesDirs(from)) if (!searched.includes(modules)) searched.push(modules);
+  }
+  for (const modules of searched) {
     const scoped = join(modules, "@scriptc");
     if (!existsSync(scoped)) continue;
     for (const name of readdirSync(scoped)) {
@@ -383,7 +404,9 @@ function compilerBelowEntry(entryDir: string, wrapper: string): string | null {
       if (hit !== null) return hit;
     }
   }
-  return null;
+  // An install whose platform package is missing has only the placeholder; its own identity is
+  // all there is to key on.
+  return placeholder;
 }
 
 /** The wrapper script's text, when it is a small text script (a binary is identified by its
@@ -487,8 +510,10 @@ function scriptWrapperIdentity(path: string): string | null {
 function packFromManifest(executable: string): string | null {
   try {
     const manifestDir = dirname(realExecutablePath(executable));
-    const manifestPath = join(manifestDir, "scriptc.exe.json");
+    let manifestPath = join(manifestDir, "scriptc.exe.json");
+    if (!existsSync(manifestPath)) manifestPath = join(manifestDir, "scriptc.json");
     const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
+      target?: unknown;
       runtime_pack?: unknown;
       runtime_packs?: { target?: string; path?: string }[];
     };
@@ -497,7 +522,16 @@ function packFromManifest(executable: string): string | null {
       ? manifest.runtime_packs?.find((pack) => pack.target === target)?.path
       : undefined;
     const rel = chosen ?? (typeof manifest.runtime_pack === "string" ? manifest.runtime_pack : undefined);
-    return rel === undefined ? null : resolve(manifestDir, rel);
+    if (rel !== undefined) return resolve(manifestDir, rel);
+    // A platform package's manifest names no pack; the pack it builds against is its sibling
+    // runtime package for the target it states.
+    if (typeof manifest.target === "string" && manifest.target !== "") {
+      for (const modules of nodeModulesDirs(manifestDir)) {
+        const candidate = join(modules, "@scriptc", "runtime-" + manifest.target);
+        if (existsSync(join(candidate, "package.json"))) return candidate;
+      }
+    }
+    return null;
   } catch {
     return null;
   }
