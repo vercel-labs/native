@@ -32,11 +32,27 @@ const port = await new Promise<number>((resolvePort, reject) => {
   server.on("exit", () => reject(new Error("the server exited before it listened")));
 });
 
-/** A WebSocket upgrade with the Origin a page would send (none when it is undefined); what the
- *  server wrote back before the socket closed. */
-function upgrade(origin?: string): Promise<string> {
+/** One HTTP request on a fresh socket; everything the server wrote back. */
+function fetch(path: string): Promise<string> {
+  return new Promise((resolveRequest) => {
+    const socket = connect(port, "127.0.0.1", () => {
+      socket.write(`GET ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n`);
+    });
+    let received = "";
+    socket.setEncoding("utf8");
+    socket.on("data", (chunk: string) => {
+      received += chunk;
+    });
+    socket.on("close", () => resolveRequest(received));
+    socket.on("error", () => resolveRequest(received));
+  });
+}
+
+/** A WebSocket upgrade with the Origin a page would send (none when it is undefined) and the
+ *  path it connects to; what the server wrote back before the socket closed. */
+function upgrade(origin?: string, path = "/"): Promise<string> {
   const headers = [
-    "GET / HTTP/1.1",
+    "GET " + path + " HTTP/1.1",
     "Host: 127.0.0.1:" + port,
     "Upgrade: websocket",
     "Connection: Upgrade",
@@ -69,10 +85,20 @@ const refusedSecure = await upgrade("https://evil.example");
 ok("another origin is refused over https too", refusedSecure.startsWith("HTTP/1.1 403"), refusedSecure.split("\r\n")[0]);
 const app = await upgrade();
 ok("the app's own client, which sends no Origin, is served", app.startsWith("HTTP/1.1 101"), app.split("\r\n")[0]);
-const built = await upgrade("null");
-ok("the built app's page (an opaque origin) is served", built.startsWith("HTTP/1.1 101"), built.split("\r\n")[0]);
 const own = await upgrade("http://127.0.0.1:" + port);
 ok("a page this server serves is served", own.startsWith("HTTP/1.1 101"), own.split("\r\n")[0]);
+
+// An opaque origin can be forged by any page, so it needs the token the served page carries.
+const page = await fetch("/");
+const match = /<meta name="board-token" content="([^"]+)">/.exec(page);
+ok("the page this server serves carries this run's token", match !== null, page.slice(0, 120));
+const token = match === null ? "" : match[1];
+const anonymous = await upgrade("null");
+ok("an opaque origin without the token is refused", anonymous.startsWith("HTTP/1.1 403"), anonymous.split("\r\n")[0]);
+const wrong = await upgrade("null", "/?token=not-this-run");
+ok("an opaque origin with the wrong token is refused", wrong.startsWith("HTTP/1.1 403"), wrong.split("\r\n")[0]);
+const carrying = await upgrade("null", "/?token=" + encodeURIComponent(token));
+ok("an opaque origin carrying the token is served", carrying.startsWith("HTTP/1.1 101"), carrying.split("\r\n")[0]);
 
 server.kill();
 process.exitCode = failed > 0 ? 1 : 0;

@@ -20,7 +20,13 @@ interface Card {
   column: number;
 }
 
-const ADDRESS = "ws://127.0.0.1:8787";
+// A page this server serves carries this run's token in its markup; the app's own window has
+// no token and connects to the fixed loopback port instead.
+const servedToken = document.querySelector('meta[name="board-token"]')?.getAttribute("content") ?? null;
+const ADDRESS = location.protocol === "http:" || location.protocol === "https:"
+  ? (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/"
+    + (servedToken === null ? "" : "?token=" + encodeURIComponent(servedToken))
+  : "ws://127.0.0.1:8787";
 
 let socket: WebSocket | null = null;
 let cards: Card[] = [];

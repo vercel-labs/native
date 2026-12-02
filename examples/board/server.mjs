@@ -2,10 +2,13 @@
 // cards and broadcasting them to every client. Run it beside the page: node server.mjs.
 
 import http from "node:http";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 
 const GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const PORT = Number(process.env.PORT ?? 8787);
+// A fresh token for this run: a page this server serves carries it, and a page with an opaque
+// origin must present it to connect. Pages from other sites never see it.
+const TOKEN = randomBytes(16).toString("base64url");
 
 let cards = [
   { id: 1, text: "Sketch the launch page", column: 0 },
@@ -92,8 +95,14 @@ function handleMessage(text) {
 }
 
 const server = http.createServer((request, response) => {
-  response.writeHead(200, { "content-type": "text/plain" });
-  response.end("Board is running: open the page, then add cards.\n");
+  // The token is in the page this server serves, which only this origin can read: a page at
+  // another origin, or one with an opaque origin, cannot fetch it.
+  response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+  response.end(
+    '<!doctype html><meta charset="utf-8"><title>Board</title>' +
+      '<meta name="board-token" content="' + TOKEN + '">' +
+      "<p>Board is running: open the page, then add cards.</p>\n",
+  );
 });
 
 /** Whether an Origin is the page this board belongs to: the built app's own opaque origin, or
@@ -110,7 +119,19 @@ server.on("upgrade", (request, socket) => {
   const origin = request.headers.origin;
   // A browser always sends Origin, and one from another site is not this board's to read or
   // change. The app's own client sends none, so a missing header is the app, not a browser.
-  if (origin !== undefined && !ownOrigin(origin, boundPort)) {
+  // An opaque origin ("null", a sandboxed or data: page) can be forged by any site, so it is
+  // trusted only when it carries this run's token, which only the page this server serves has.
+  let allowed = origin === undefined || (origin !== "null" && ownOrigin(origin, boundPort));
+  if (origin === "null") {
+    let token = null;
+    try {
+      token = new URL(request.url, "http://127.0.0.1").searchParams.get("token");
+    } catch {
+      token = null;
+    }
+    allowed = token === TOKEN;
+  }
+  if (!allowed) {
     socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
     socket.destroy();
     return;
