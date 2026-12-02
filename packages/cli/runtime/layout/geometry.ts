@@ -42,12 +42,17 @@ export function offsetParent(el: Node): Node | null {
 /** offsetLeft/offsetTop: the border-box edge relative to the offsetParent's padding edge. */
 function offsetFrom(el: Node, horizontal: boolean): number {
   const op = offsetParent(el);
-  // The body is the offset parent of a static in-flow box, but its offsets are measured from the
-  // initial containing block origin, so a body margin shows up in offsetTop and offsetLeft.
-  const stop = op !== null && op === (document.body as Node | null) ? null : op;
+  const body = document.body as Node | null;
+  // A static body is the offset parent of a static in-flow box, but offsets are measured from the
+  // initial containing block origin, so a body margin shows up in offsetTop and offsetLeft. A
+  // positioned body is measured from its own border box instead (Chrome's behavior), so the walk
+  // ends there rather than running on to the root and adding the body's page offset.
+  const positionedBody = body !== null && op === body && body.sv[P.P_POSITION] !== P.POS_STATIC;
+  const stop = op !== null && op === body ? null : op;
   let v = 0;
   let e: Node | null = el;
   while (e !== null && e !== stop) {
+    if (positionedBody && e === body) break;
     v += horizontal ? e.x + stickyShift(e, true) : e.y + stickyShift(e, false);
     e = e.parentElement;
   }
