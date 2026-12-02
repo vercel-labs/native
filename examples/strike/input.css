@@ -315,11 +315,11 @@
     padding: 0 8px;
     background-color: #000;
     font-size: 10.5px;
-    transition: background-color 160ms linear;
   }
+  /* The flash holds for the tick it belongs to and clears at the next tick, on the frame clock:
+     a scripted capture always lands on the same phase, and no CSS transition clock is involved. */
   .book-flash {
     background-color: #1c1c1c;
-    transition: none;
   }
   .book-wall {
     box-shadow: inset 0 0 0 1px var(--color-amber);
