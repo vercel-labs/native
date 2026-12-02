@@ -12281,14 +12281,11 @@ static int draw_chunk_backdrop(CompBackend *b, const CompWalkChunk *c, int pw, i
   // chunk's own clips hold the shape the element paints under, with the radius already in device
   // pixels; a box whose radius comes from a clip inside it is covered by the command scan.
   double mscale = sqrt(fabs(c->m.m[0] * c->m.m[5] - c->m.m[1] * c->m.m[4]));
+  // Only the element's own radius rounds the result: a rounded ancestor clip cuts square children
+  // too, and taking its radius here cut pixels out of them. The scan finds the element's own
+  // rounded clip by its box.
   float radius = 0.0f;
-  for (int k = c->clip_count - 1; k >= 0; k--) {
-    if (c->clips[k].r > 0) {
-      radius = (float)c->clips[k].r;
-      break;
-    }
-  }
-  if (radius == 0.0f) {
+  {
     const Cmd *clip = effect_round_clip_list(l->cmds, l->count, (size_t)c->first + 1,
                                              (size_t)c->first + c->count, eff, 0);
     if (clip != NULL) {
