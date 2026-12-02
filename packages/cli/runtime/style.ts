@@ -1363,8 +1363,16 @@ function applyText(el: Element, prop: string, value: string, parent: Node | null
   // behind, which then resolves through a custom property, so it becomes that var() before the
   // reference is substituted — and again after, since a var() a page wrote may name a colour.
   let chosen = resolveLightDark(prop, value, dark);
-  // A colour function that names currentColor needs the element's own colour to finish.
-  if (hasDeferredCurrentColor(chosen)) chosen = resolveCurrentColor(chosen, colorText(el.sv[P.P_COLOR]));
+  // A colour function that names currentColor needs the element's own colour to finish. A
+  // generated box (::placeholder, ::before, ::after, ::marker) takes it from the element it
+  // belongs to: the box inherits that colour, and reading the box's own property here would read
+  // the initial value it has not been given yet — Tailwind's preflight sets
+  // `::placeholder { color: color-mix(in oklab, currentcolor 50%, transparent) }` and that came
+  // out as half-opacity white on a field whose colour was still inherited.
+  if (hasDeferredCurrentColor(chosen)) {
+    const owner = pseudoTest(el);
+    chosen = resolveCurrentColor(chosen, colorText(owner !== null ? owner.sv[P.P_COLOR] : el.sv[P.P_COLOR]));
+  }
   const rewritten = withSystemColors(prop, chosen);
   const substituted = !hasVar(rewritten) ? rewritten : substituteVars(rewritten, lookup);
   // A value that comes out as a CSS-wide keyword behaves as the keyword, which CSS resolves
