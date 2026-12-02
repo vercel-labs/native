@@ -113,6 +113,110 @@ try {
 child.kill();
 ok("a running executable is replaced, not written into", replaced && readFileSync(running, "utf8").includes("restored"));
 
+// The compiler and the runtime pack behind a wrapper are part of the key. These rows come before
+// the build() assertions below, so a host whose bundle layout fails those (macOS, the page-table
+// path) still reports them.
+const savedWrapperCompiler = process.env["NATIVE_SCRIPTC"];
+const savedWrapperPack = process.env["SCRIPTC_RUNTIME_PACK"];
+try {
+  // A wrapper around a compiler built from source: the wrapper names the JavaScript front end,
+  // and the toolchain it runs — the native compiler and its runtime pack — sits under it in the
+  // same tree. Swapping either in place rebuilds nothing visible in the wrapper or its dist, so
+  // the cache must key on the resolved compiler and pack, not stop at the wrapper.
+  const tree = join(work, "tree");
+  mkdirSync(join(tree, "bin"), { recursive: true });
+  mkdirSync(join(tree, "packages", "cli", "dist"), { recursive: true });
+  mkdirSync(join(tree, "runtime"), { recursive: true });
+  writeFileSync(join(tree, "bin", "scriptc.exe"), "#!/bin/sh\nexit 0\n");
+  writeFileSync(join(tree, "bin", "scriptc.exe.json"),
+    JSON.stringify({ tsc_ts: "../packages/cli/dist/main.js", runtime_pack: "../runtime" }));
+  writeFileSync(join(tree, "packages", "cli", "dist", "main.js"), "frontend one\n");
+  writeFileSync(join(tree, "runtime", "runtime-pack.json"), '{"runtime_abi":54,"units":"one"}');
+  const treeWrapper = join(work, "wrappers-tree", "scriptc");
+  mkdirSync(dirname(treeWrapper), { recursive: true });
+  writeFileSync(treeWrapper, `#!/bin/sh\nexec node ${join(tree, "packages", "cli", "dist", "main.js")} "$@"\n`);
+  process.env["NATIVE_SCRIPTC"] = treeWrapper;
+  delete process.env["SCRIPTC_RUNTIME_PACK"];
+  forgetCacheIdentities();
+  const wrappedTree = fastKey(options);
+  cache!.save({ key: programKey(wrappedTree, new Map()), fast: wrappedTree, out: output, dev: false,
+    bin: fakeBin, summary: "", stderr: "", diagnostics: "", files: new Map() });
+
+  const treeBin = join(tree, "bin", "scriptc.exe");
+  const treeBinStat = statSync(treeBin);
+  writeFileSync(treeBin, "#!/bin/sh\nexit 1\n");
+  utimesSync(treeBin, treeBinStat.atime, treeBinStat.mtime);
+  forgetCacheIdentities();
+  const wrappedTreeRebuilt = fastKey(options);
+  ok("the compiler under a wrapper rebuilt in place changes the key", wrappedTreeRebuilt !== wrappedTree);
+  ok("a rebuild under a wrapper misses the entry the old toolchain stored", cache!.lookupFast(wrappedTreeRebuilt) === null);
+
+  const treePack = join(tree, "runtime", "runtime-pack.json");
+  const treePackStat = statSync(treePack);
+  writeFileSync(treePack, '{"runtime_abi":54,"units":"two"}');
+  utimesSync(treePack, treePackStat.atime, treePackStat.mtime);
+  forgetCacheIdentities();
+  ok("the runtime pack under a wrapper rebuilt in place changes the key", fastKey(options) !== wrappedTreeRebuilt);
+
+  // An install whose postinstall never ran: node_modules/scriptc/bin/scriptc.exe is still the
+  // placeholder, and the compiler that runs is the platform package's binary. The key follows
+  // that binary, the dist its manifest names, and the pack for the target it states.
+  const install = join(work, "placeholder-install");
+  const installedScriptc = join(install, "node_modules", "scriptc");
+  mkdirSync(join(installedScriptc, "bin"), { recursive: true });
+  writeFileSync(join(installedScriptc, "package.json"), '{"name":"scriptc"}');
+  writeFileSync(join(installedScriptc, "bin", "scriptc.exe"), "#!/usr/bin/env node\n// placeholder\n");
+  const platform = join(install, "node_modules", "@scriptc", "cli-test-arch");
+  mkdirSync(join(platform, "dist", "bin"), { recursive: true });
+  mkdirSync(join(platform, "dist", "lib"), { recursive: true });
+  writeFileSync(join(platform, "dist", "bin", "scriptc.exe"), "#!/bin/sh\nexit 0\n");
+  writeFileSync(join(platform, "dist", "bin", "scriptc.json"),
+    JSON.stringify({ compiler_version: "0.4.17", target: "test-arch", tsc_ts: "../lib/frontend.js" }));
+  writeFileSync(join(platform, "dist", "lib", "frontend.js"), "platform one\n");
+  const packDir = join(install, "node_modules", "@scriptc", "runtime-test-arch");
+  mkdirSync(packDir, { recursive: true });
+  writeFileSync(join(packDir, "package.json"), '{"name":"@scriptc/runtime-test-arch"}');
+  writeFileSync(join(packDir, "runtime-pack.json"), '{"runtime_abi":54,"units":"one"}');
+  writeFileSync(join(install, "main.js"), "frontend\n");
+  const installWrapper = join(work, "wrappers-placeholder", "scriptc");
+  mkdirSync(dirname(installWrapper), { recursive: true });
+  writeFileSync(installWrapper, `#!/bin/sh\nexec node ${join(install, "main.js")} "$@"\n`);
+  process.env["NATIVE_SCRIPTC"] = installWrapper;
+  delete process.env["SCRIPTC_RUNTIME_PACK"];
+  forgetCacheIdentities();
+  const placeholderKey = fastKey(options);
+
+  const platformBin = join(platform, "dist", "bin", "scriptc.exe");
+  const platformBinStat = statSync(platformBin);
+  writeFileSync(platformBin, "#!/bin/sh\nexit 1\n");
+  utimesSync(platformBin, platformBinStat.atime, platformBinStat.mtime);
+  forgetCacheIdentities();
+  const platformRebuilt = fastKey(options);
+  ok("the platform compiler a placeholder install runs is part of the key", platformRebuilt !== placeholderKey);
+
+  const platformDist = join(platform, "dist", "lib", "frontend.js");
+  const platformDistStat = statSync(platformDist);
+  writeFileSync(platformDist, "platform two\n");
+  utimesSync(platformDist, platformDistStat.atime, platformDistStat.mtime);
+  forgetCacheIdentities();
+  const platformDistChanged = fastKey(options);
+  ok("the dist a platform compiler names is part of the key", platformDistChanged !== platformRebuilt);
+
+  const platformPack = join(packDir, "runtime-pack.json");
+  const platformPackStat = statSync(platformPack);
+  writeFileSync(platformPack, '{"runtime_abi":54,"units":"two"}');
+  utimesSync(platformPack, platformPackStat.atime, platformPackStat.mtime);
+  forgetCacheIdentities();
+  ok("the runtime pack for a platform compiler's target is part of the key", fastKey(options) !== platformDistChanged);
+} finally {
+  // A wrapper leaves its own compiler and pack named: put back whatever the run had.
+  if (savedWrapperCompiler === undefined) delete process.env["NATIVE_SCRIPTC"];
+  else process.env["NATIVE_SCRIPTC"] = savedWrapperCompiler;
+  if (savedWrapperPack === undefined) delete process.env["SCRIPTC_RUNTIME_PACK"];
+  else process.env["SCRIPTC_RUNTIME_PACK"] = savedWrapperPack;
+  forgetCacheIdentities();
+}
+
 // A release entry carries the page tables its bundle needs, and the identity of the program its
 // executable compiles. An edit to the page alone leaves that identity as it is; the app's scripts
 // are part of it.
