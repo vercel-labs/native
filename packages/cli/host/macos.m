@@ -12208,6 +12208,7 @@ typedef struct {
   int x, y, w, h;
   int entry;           // the WinChunk the pixels belong to
   uint64_t key;        // what they are a picture of
+  int fill;            // a cell a kept chunk was missing, rather than the chunk's first raster
 } RasterJob;
 
 #define RASTER_MAX_WORKERS 6
@@ -12215,6 +12216,22 @@ typedef struct {
 static RasterJob g_jobs[COMP_MAX_LAYERS];
 static int g_job_count = 0;
 
+/** With `NATIVE_TILE_CHECK=1`, checks that every queued job's chunk is marked pending, so the
+ *  draw waits for its new cells before using the chunk. */
+static void win_check_fill_pending(void) {
+  if (!win_tile_check_enabled()) return;
+  int checked = 0;
+  for (int j = 0; j < g_job_count; j++) {
+    if (!g_jobs[j].fill) continue;
+    int entry = g_jobs[j].entry;
+    if (entry < 0 || entry >= g_win_count) continue;
+    checked++;
+    if (!g_win_chunks[entry].pending) {
+      fprintf(stderr, "native: tile fill pending unset entry=%d\n", entry);
+    }
+  }
+  if (checked > 0) fprintf(stderr, "native: tile fill pending checked=%d\n", checked);
+}
 static int g_job_next = 0;
 static int g_job_done = 0;
 static int g_job_active = 0;
@@ -12399,6 +12416,7 @@ static void win_fill_visible_tiles(int entry, const CompWalkChunk *c, int pw, in
     return;
   }
   int count = comp_tile_count(want);
+  int queued = 0;
   for (int t = 0; t < count && g_job_count < COMP_MAX_LAYERS; t++) {
     CompRect cell;
     if (!comp_tile_at(want, t, &cell) || win_covers_tile(e, cell)) continue;
@@ -12411,7 +12429,12 @@ static void win_fill_visible_tiles(int entry, const CompWalkChunk *c, int pw, in
     job->x = job->y = job->w = job->h = 0;
     job->entry = entry;
     job->key = key;
+    job->fill = 1;
+    queued = 1;
   }
+  // The frame must wait for this chunk's new cells before drawing it: its existing tiles cover
+  // only the old viewport, and drawing now would leave the exposed band empty.
+  if (queued) e->pending = 1;
 }
 
 // What a chunk's tiles are a picture of. A chunk's place in the walk and the command index it
@@ -13216,6 +13239,7 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
       job->rgba = NULL;
       job->entry = i;
       job->key = key;
+      job->fill = 0;
       e->pending = 1;
     }
     // A kept chunk whose transform moved shows cells the paint never rastered: make just those.
@@ -13223,6 +13247,7 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
       if (g_win_chunks[i].pending) continue;
       win_fill_visible_tiles(i, &walk->chunks[i], pw, ph, scale, g_win_keys[i]);
     }
+    win_check_fill_pending();
     // The last frame's pictures that no chunk of this one is: their textures go.
     for (int j = 0; j < prev_count; j++) {
       if (!g_win_prev_used[j]) win_drop_tiles(&g_win_prev[j]);
