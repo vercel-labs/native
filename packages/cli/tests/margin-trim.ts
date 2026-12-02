@@ -22,6 +22,7 @@ body { margin: 0; background: #fff; }
 .box.block-start { margin-trim: block-start; }
 .child { width: 100px; height: 50px; background: #008000; }
 .edge { width: 100px; border-top: 1px solid #008000; border-bottom: 1px solid #008000; }
+.nest { width: 100px; margin-trim: block; }
 </style></head><body>
 <div class="box" id="plain"><div class="child" id="plainChild" style="margin-top: 50px; margin-bottom: 50px"></div></div>
 <div class="box block-end" id="open"><div id="openWrap" style="margin-bottom: 20px"><div class="child" id="openChild" style="margin-bottom: 50px"></div></div></div>
@@ -32,6 +33,14 @@ body { margin: 0; background: #fff; }
 <div class="box" id="staleOn" style="border: 1px solid #008000"><div id="snMid" style="margin-top: 30px; margin-bottom: 30px"><div class="child" id="snLeaf" style="height: 50px; margin-top: 20px; margin-bottom: 20px"></div></div></div>
 <div class="edge" id="bsCtl"><div id="bsCtlFirst" style="margin-top: 10px; margin-bottom: 20px"></div><div class="child" style="height: 30px"></div></div>
 <div class="edge" id="bsTr" style="margin-trim: block-start"><div id="bsTrFirst" style="margin-top: 10px; margin-bottom: 20px"></div><div class="child" style="height: 30px"></div></div>
+<div class="nest" id="nest"><div id="nestMid"><div class="child" id="nestA" style="height: 50px; margin-bottom: 40px"></div><div id="nestB" style="margin-top: 50px; height: 0"></div><div id="nestC" style="margin-top: 50px; height: 0"></div></div></div>
+<div class="nest" id="nestws">
+  <div id="nestwsMid">
+    <div class="child" id="nestwsA" style="height: 50px; margin-bottom: 40px"></div>
+    <div id="nestwsB" style="margin-top: 50px; height: 0"></div>
+    <div id="nestwsC" style="margin-top: 50px; height: 0"></div>
+  </div>
+</div>
 <script src="app.ts"></script>
 </body></html>`;
 
@@ -59,6 +68,11 @@ const firstAt = (box: string, first: string): number =>
   Math.round(el(first).getBoundingClientRect().y - el(box).getBoundingClientRect().y);
 console.log("OUT blockStart=" + boxH("bsCtl") + "," + firstAt("bsCtl", "bsCtlFirst") +
   "->" + boxH("bsTr") + "," + firstAt("bsTr", "bsTrFirst"));
+const offY = (box: string, id: string): number =>
+  Math.round(el(id).getBoundingClientRect().y - el(box).getBoundingClientRect().y);
+console.log("OUT nest=" + boxH("nest") + "," + offY("nest", "nestA") + "," + offY("nest", "nestB") + "," + offY("nest", "nestC"));
+console.log("OUT nestws=" + boxH("nestws") + "," + offY("nestws", "nestwsA") + "," + offY("nestws", "nestwsB") + "," +
+  offY("nestws", "nestwsC"));
 `;
 
 const dir = mkdtempSync(join(tmpdir(), "native-margin-trim-"));
@@ -85,6 +99,12 @@ check("turning margin-trim on drops a child layout cached without it", out.stale
 check("turning margin-trim off brings the cached margins back", out.staleOn === "52,1->112,31", out.staleOn);
 check("a trimmed block-start edge takes a self-collapsing first child's block-end margin with it",
   out.blockStart === "52,11->32,1", out.blockStart);
+check("a trimmed block-end edge follows an open nested container",
+  out.nest === "50,0,50,50", out.nest);
+// The same page written with the white space a hand-written page has between elements: a blank run
+// draws no line box, so it must not stop the trim from reaching the last child.
+check("white space between the elements does not stop the trim",
+  out.nestws === "50,0,50,50", out.nestws);
 
 if (failed > 0) {
   console.log(`${failed} check(s) failed`);
