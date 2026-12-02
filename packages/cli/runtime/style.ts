@@ -1370,8 +1370,22 @@ function applyText(el: Element, prop: string, value: string, parent: Node | null
   // `::placeholder { color: color-mix(in oklab, currentcolor 50%, transparent) }` and that came
   // out as half-opacity white on a field whose colour was still inherited.
   if (hasDeferredCurrentColor(chosen)) {
+    // On the `color` property itself, currentColor is the colour this element inherits; for a
+    // generated box (::placeholder, ::before, ::after, ::marker) that is the colour of the element
+    // that makes it (Tailwind's preflight writes `::placeholder { color: color-mix(in oklab,
+    // currentcolor 50%, transparent) }`). Every other property resolves currentColor against the
+    // box's own computed colour — its declared colour when it has one, else the inherited one — so
+    // a `border-color: currentcolor` next to `color: red` on the box is red, not the field's.
     const owner = pseudoTest(el);
-    chosen = resolveCurrentColor(chosen, colorText(owner !== null ? owner.sv[P.P_COLOR] : el.sv[P.P_COLOR]));
+    const inherited = parent instanceof Element ? parent.sv[P.P_COLOR] : 0x000000ff;
+    let source: number;
+    if (prop === "color") {
+      source = owner !== null && owner !== el && owner.sv[P.P_COLOR] !== -1
+        ? owner.sv[P.P_COLOR] : inherited;
+    } else {
+      source = el.sv[P.P_COLOR] !== -1 ? el.sv[P.P_COLOR] : inherited;
+    }
+    chosen = resolveCurrentColor(chosen, colorText(source));
   }
   const rewritten = withSystemColors(prop, chosen);
   const substituted = !hasVar(rewritten) ? rewritten : substituteVars(rewritten, lookup);
@@ -2520,7 +2534,10 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
       const waiting = deferredCurrent;
       deferredCurrent = [];
       flushingCurrent = true;
-      for (const d of waiting) applyText(el, d.prop, d.value, parent, d.important, d.author);
+      // The box's `color` settles first: every other currentColor reads it, whichever order the
+      // declarations had in the cascade.
+      for (const d of waiting) if (d.prop === "color") applyText(el, d.prop, d.value, parent, d.important, d.author);
+      for (const d of waiting) if (d.prop !== "color") applyText(el, d.prop, d.value, parent, d.important, d.author);
       flushingCurrent = false;
     }
     // currentColor: on `color` itself it is the inherited colour, and elsewhere the element's own.

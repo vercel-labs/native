@@ -38,6 +38,11 @@ button, input, select, optgroup, textarea, ::file-selector-button {
     }
   }
 }
+/* A generated box that sets its own colour: only the color property itself takes the field's
+   colour, so its currentColor border is its own #c81e1e, not the field's #111111. This rule is on
+   its own page because a bare ::placeholder rule (the preflight's form) is the one a class- or
+   id-qualified origin selector did not override in the compiled sheet. */
+::placeholder { color: #c81e1e !important; border-style: solid; border-width: 1px; border-color: currentcolor; }
 </style></head><body>
 <input id="a" placeholder="Plain placeholder">
 <input id="b" placeholder="Second placeholder">
@@ -45,6 +50,35 @@ button, input, select, optgroup, textarea, ::file-selector-button {
 <script>
 var cs = getComputedStyle(document.getElementById("a"), "::placeholder");
 console.log("ph " + cs.color + " opacity " + cs.opacity);
+</script>
+</body></html>`;
+
+const OWN_PAGE = `<!doctype html>
+<html><head><meta charset="utf-8"><meta name="native-window" content="width=420, height=200"><style>
+body { margin: 0; padding: 20px; background: #ffffff; color: #111111; font: 16px sans-serif; }
+/* The field is #c81e1e; the placeholder's own colour is that at half opacity (preflight's rule). */
+input { display: block; margin: 12px 0; font: 16px sans-serif; padding: 6px; border: 0;
+        background-color: #ffffff; color: #c81e1e; }
+@supports (not (-webkit-appearance: -apple-pay-button))  or (contain-intrinsic-size: 1px) {
+  ::placeholder {
+    color: currentcolor;
+    @supports (color: color-mix(in lab, red, red)) {
+      color: color-mix(in oklab, currentcolor 50%, transparent);
+    }
+  }
+}
+/* The box sets its own colour; only the color property itself inherits from the field. This
+   currentcolor in a colour function must use the box's own half-opacity #c81e1e, so mixing it
+   with transparent gives alpha ~0.25 — the field's opaque colour would give ~0.5. */
+::placeholder {
+  border-style: solid; border-width: 1px;
+  border-color: color-mix(in srgb, currentcolor 50%, transparent);
+}
+</style></head><body>
+<input id="d" placeholder="Own-colour placeholder">
+<script>
+var cds = getComputedStyle(document.getElementById("d"), "::placeholder");
+console.log("phbox " + cds.color + " | " + cds.borderTopColor);
 </script>
 </body></html>`;
 
@@ -71,4 +105,24 @@ for (let i = 0; i < img.rgba.length; i += 4) {
   if (img.rgba[i] < 200 && img.rgba[i + 1] < 200 && img.rgba[i + 2] < 200) dark++;
 }
 ok("the placeholders paint", dark > 1000, `${dark} dark samples`);
+// A generated box that sets its own colour: only the color property inherits from the field, so
+// the box's `border-color: currentcolor` is its own #c81e1e — the field's #111111 would be wrong.
+const dir2 = mkdtempSync(join(tmpdir(), "native-placeholder-own-"));
+writeFileSync(join(dir2, "index.html"), OWN_PAGE);
+const exe2 = join(dir2, "app");
+const build2 = spawnSync("node", ["compiler/cli.ts", "build", dir2, "-o", exe2], { encoding: "utf8" });
+if (build2.status !== 0) throw new Error(`own page build failed\n${build2.stderr}`);
+const run2 = spawnSync(exe2, [], {
+  encoding: "utf8",
+  env: { ...process.env, NATIVE_STEPS: "frame 0" },
+});
+if (run2.status !== 0) throw new Error(`own page render failed\n${run2.stderr}`);
+const boxLine = run2.stdout.split("\n").find((l) => l.startsWith("phbox ")) ?? "<missing>";
+// The border comes out as color(srgb … / alpha) or rgba(… / alpha) depending on the mix's form;
+// the box's own half-opacity colour mixed 50 % with transparent has alpha ~0.25, the field's
+// opaque colour gives ~0.5.
+const box = /^phbox oklab\([^)]*\/ [\d.]+\) \| (?:color\(srgb [\d.]+ [\d.]+ [\d.]+ \/ ([\d.]+)\)|rgba\(200, 30, 30, ([\d.]+)\))$/.exec(boxLine);
+const boxAlpha = box === null ? null : Number(box[1] ?? box[2]);
+ok("a generated box's currentcolor border uses the box's own colour",
+  boxAlpha !== null && boxAlpha > 0.2 && boxAlpha < 0.3, boxLine);
 if (failed > 0) process.exit(1);
