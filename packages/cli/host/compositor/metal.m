@@ -874,6 +874,10 @@ int mt_backdrop_blur(CompBackend *b, CompRect rect, const CompRect *clip, float 
   if (m.encoder == nil || m.target == nil) return 0;
   id<MTLTexture> target = m.target;
   int tw = m.width, th = m.height;
+  // A chain with no blur op has nothing for the kernel to do: a colour-only backdrop draws the
+  // pixels behind the box as they are, and running a Gaussian over them anyway softened the box's
+  // edge with a blur the page never asked for.
+  int do_blur = sigma > 0.0f;
   // A big blur has no detail left to keep, so it runs on a smaller texture: the region is drawn
   // down by `f`, blurred there with a proportionally small sigma, and drawn back up when composited.
   int f = (int)ceil((double)sigma / 2.0);
@@ -949,12 +953,14 @@ int mt_backdrop_blur(CompBackend *b, CompRect rect, const CompRect *clip, float 
     from = small;
   }
   // The kernel runs in the small texture's texels, so its reach is a fraction of the caller's.
-  int smallTaps = (int)ceil(3.0 * (double)sigma / (double)f);
-  if (taps > smallTaps) taps = smallTaps;
-  if (taps < 1) taps = 1;
-  if (!mt_tex_blur(b, from, tmp, dst, (double)sigma / (double)f, taps)) {
-    mt_pass_resume(m);
-    return 0;
+  if (do_blur) {
+    int smallTaps = (int)ceil(3.0 * (double)sigma / (double)f);
+    if (taps > smallTaps) taps = smallTaps;
+    if (taps < 1) taps = 1;
+    if (!mt_tex_blur(b, from, tmp, dst, (double)sigma / (double)f, taps)) {
+      mt_pass_resume(m);
+      return 0;
+    }
   }
   // A pass of its own over the same target, loading the pixels the cut left.
   mt_pass_resume(m);
@@ -995,7 +1001,7 @@ int mt_backdrop_blur(CompBackend *b, CompRect rect, const CompRect *clip, float 
   [m.encoder setVertexBytes:&u length:sizeof(u) atIndex:0];
   [m.encoder setFragmentBytes:&u length:sizeof(u) atIndex:0];
   [m.encoder setFragmentBytes:&cm length:sizeof(cm) atIndex:1];
-  [m.encoder setFragmentTexture:dst atIndex:0];
+  [m.encoder setFragmentTexture:(do_blur ? dst : from) atIndex:0];
   MTLScissorRect scissor = {(NSUInteger)rect.x, (NSUInteger)rect.y, (NSUInteger)rect.w,
                             (NSUInteger)rect.h};
   if (clip != NULL) {
