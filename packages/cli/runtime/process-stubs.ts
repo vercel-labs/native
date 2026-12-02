@@ -76,12 +76,24 @@ function stubsIn(steps: string): Stub[] {
 /** Writes the stub `stub` into `dir`, replacing one an earlier stub step put there. */
 function writeStub(dir: string, stub: Stub, windows: boolean): void {
   if (windows) {
-    // cmd looks a bare name up through PATHEXT, and a .cmd is one of them. PowerShell writes the
-    // bytes without adding a newline of its own, so a stub's stdout is exactly what it named.
+    // A stub's bytes go in files, and the batch line only names the files: a value with a newline
+    // in it would otherwise split this one-line command and the rest of it would run as batches.
+    // PowerShell copies the bytes out unchanged, with the exit code the step named.
+    const outFile = join(dir, stub.program + ".stdout.bin");
+    const errFile = join(dir, stub.program + ".stderr.bin");
+    writeFileSync(outFile, stub.stdout);
+    writeFileSync(errFile, stub.stderr);
+    const copy = [
+      `$out = [IO.File]::ReadAllBytes(${powerShellQuote(outFile)})`,
+      `$err = [IO.File]::ReadAllBytes(${powerShellQuote(errFile)})`,
+      "$o = [Console]::OpenStandardOutput(); $o.Write($out, 0, $out.Length); $o.Flush()",
+      "$e = [Console]::OpenStandardError(); $e.Write($err, 0, $err.Length); $e.Flush()",
+      `exit ${stub.code}`,
+    ].join("; ");
     const script = [
       "@echo off",
-      `>>"%${PROCESS_LOG_ENV}%" echo ${stub.program} %*`,
-      `powershell -NoProfile -Command "[Console]::Out.Write(${powerShellQuote(stub.stdout)}); [Console]::Error.Write(${powerShellQuote(stub.stderr)}); exit ${stub.code}"`,
+      `>>"%${PROCESS_LOG_ENV}%" echo ${stub.program}\t%*`,
+      `"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -NoProfile -Command "${copy}"`,
       "",
     ].join("\r\n");
     writeFileSync(join(dir, stub.program + ".cmd"), script);

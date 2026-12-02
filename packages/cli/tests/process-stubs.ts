@@ -24,7 +24,11 @@ writeFileSync(join(dir, "index.html"), `<!doctype html>
 // The data loader runs as the module loads — before any step does — so it only sees a stub
 // installed as the page mounts.
 writeFileSync(join(dir, "app.ts"), `import { spawnSync } from "node:child_process";
-const run = spawnSync("gh", ["pr", "view", "7", "--json", "title"]);
+// A shell finds the stub on both hosts: cmd looks .cmd up through PATHEXT on Windows, sh runs the
+// executable file on POSIX.
+const run = process.platform === "win32"
+  ? spawnSync(process.env.ComSpec ?? "cmd.exe", ["/d", "/s", "/c", "gh pr view 7 --json title"])
+  : spawnSync("gh", ["pr", "view", "7", "--json", "title"]);
 document.getElementById("out")!.textContent = JSON.stringify({
   stdout: run.stdout === null ? "" : String(run.stdout).trim(),
   stderr: run.stderr === null ? "" : String(run.stderr).trim(),
@@ -41,7 +45,7 @@ if (built.status !== 0) {
 }
 ok("the app builds", true);
 
-const answer = JSON.stringify({ stdout: '{"title":"Fix the cache"}\n', stderr: "warning: draft\n", code: 3 });
+const answer = JSON.stringify({ stdout: "line one\nline two\n", stderr: "warn one\nwarn two\n", code: 3 });
 const steps = `stub gh ${answer} | wait 20 | print #out | processes`;
 const ran = spawnSync(exe, [], { encoding: "utf8", env: { ...process.env, NATIVE_STEPS: steps } });
 if (ran.status !== 0) {
@@ -51,7 +55,7 @@ if (ran.status !== 0) {
 }
 const lines = ran.stdout.trim().split("\n");
 ok("the stub answers with the stdout, stderr and exit code it named",
-  lines[0] === '{"stdout":"{\\"title\\":\\"Fix the cache\\"}","stderr":"warning: draft","status":3}', lines.join("\n"));
+  lines[0] === '{"stdout":"line one\\nline two","stderr":"warn one\\nwarn two","status":3}', lines.join("\n"));
 ok("the stub records the call, and the processes step prints it",
   lines.includes("gh\tpr view 7 --json title"), lines.join("\n"));
 
