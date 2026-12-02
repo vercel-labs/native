@@ -2184,7 +2184,7 @@ function clipChain(el: Node): number[][] {
       // A box may clip one axis only (overflow-x: clip with overflow-y: visible), so the other
       // axis stays unbounded.
       out.push([cx ? f[0] - gx : -UNCLIPPED, cy ? f[1] - gy : -UNCLIPPED,
-        cx ? f[2] + 2 * gx : 2 * UNCLIPPED, cy ? f[3] + 2 * gy : 2 * UNCLIPPED]);
+        cx ? f[2] + 2 * gx : 2 * UNCLIPPED, cy ? f[3] + 2 * gy : 2 * UNCLIPPED, a.serial]);
     }
     a = a.parentElement;
   }
@@ -2195,7 +2195,7 @@ function clipChain(el: Node): number[][] {
     if (c.su[P.P_CLIP] !== P.U_LIST) continue;
     const p = absolutePosition(c);
     const r = clipRect(c, p[0], p[1], c.w, c.h);
-    if (r !== null) out.push(r);
+    if (r !== null) out.push([r[0], r[1], r[2], r[3], c.serial]);
   }
   out.reverse();
   return out;
@@ -3367,11 +3367,13 @@ function movesWithScroll(el: Node): boolean {
  *  compositor moving the wrapper would carry the clip off the screen with it. */
 const positionedClips: number[][] = [];
 
-/** Whether a rectangle is one of the clips a positioned box's paint already has open. */
-function positionedClipOpen(x: number, y: number, w: number, h: number): boolean {
+/** Whether a positioned box's paint already has this clip open. Two different overflow ancestors
+ *  can have the same layout rectangle on opposite sides of a transform; their clips are in
+ *  different spaces, so only the same clipping element may be skipped. */
+function positionedClipOpen(x: number, y: number, w: number, h: number, serial: number): boolean {
   for (let i = 0; i < positionedClips.length; i++) {
     const c = positionedClips[i];
-    if (Math.abs(c[0] - x) < 0.01 && Math.abs(c[1] - y) < 0.01 &&
+    if (c[4] === serial && Math.abs(c[0] - x) < 0.01 && Math.abs(c[1] - y) < 0.01 &&
         Math.abs(c[2] - w) < 0.01 && Math.abs(c[3] - h) < 0.01) return true;
   }
   return false;
@@ -3392,9 +3394,10 @@ function paintPositioned(el: Node, parentOpacity: number): void {
   for (const r of clips) {
     // Inside a wrapper the compositor moves, an ancestor's clip is already open outside it; a
     // second copy pushed in here would travel with the wrapper and cut the box away.
-    if (paintMoves > 0 && positionedClipOpen(r[0], r[1], r[2], r[3])) continue;
+    const serial = r[4] ?? 0;
+    if (paintMoves > 0 && positionedClipOpen(r[0], r[1], r[2], r[3], serial)) continue;
     hostClipPush(el.serial, P.PK_CLIP_RECT, r[0], r[1], r[2], r[3], 0);
-    positionedClips.push(r);
+    positionedClips.push([r[0], r[1], r[2], r[3], serial]);
     pushedClips++;
   }
   // This box is painted by the context around it, outside the content transform of every scroll
