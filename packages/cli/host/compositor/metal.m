@@ -64,6 +64,27 @@ typedef struct {
 @property(nonatomic, strong) id<MTLRenderPipelineState> maskPipeline;
 // The manifest's "canvas_sdf" pipeline, which draws a 2D canvas's shapes.
 @property(nonatomic, strong) id<MTLRenderPipelineState> sdfPipeline;
+// The path rasterizer: the multisampled load that starts from the canvas's pixels, the stencil
+// pass that counts the path's windings, and the cover pass that paints the shape through them.
+@property(nonatomic, strong) id<MTLRenderPipelineState> msLoadPipeline;
+@property(nonatomic, strong) id<MTLRenderPipelineState> pathPipeline;
+@property(nonatomic, strong) id<MTLRenderPipelineState> coverPipeline;
+// The same cover pass painting a linear gradient instead of one colour.
+@property(nonatomic, strong) id<MTLRenderPipelineState> coverGradPipeline;
+// One stencil state per fill rule for the stencil pass, and the one the cover pass tests with.
+@property(nonatomic, strong) id<MTLDepthStencilState> stencilNonzero;
+@property(nonatomic, strong) id<MTLDepthStencilState> stencilEvenodd;
+@property(nonatomic, strong) id<MTLDepthStencilState> stencilCover;
+// The four-sample attachments a path draws through, kept for the canvas size they were made for:
+// colour and stencil in tile memory, so they hold nothing in DRAM.
+@property(nonatomic, strong) id<MTLTexture> pathMsaa;
+@property(nonatomic, strong) id<MTLTexture> pathStencil;
+@property(nonatomic) int pathMsaaWidth;
+@property(nonatomic) int pathMsaaHeight;
+// The attachments hold their pixels in tile memory, so no pass may store them to DRAM: an
+// intermediate pass leaves them for the next one. A device that keeps them in private storage
+// stores them instead.
+@property(nonatomic) BOOL pathMemoryless;
 // The command buffer each canvas texture's last batch was drawn with, so a readback waits for it.
 @property(nonatomic, strong) NSMutableDictionary *canvasWrites;
 @property(nonatomic, strong) id<MTLTexture> white;
@@ -81,6 +102,7 @@ typedef struct {
 @property(nonatomic) int surfaceHeight;
 @property(nonatomic, strong) CAMetalLayer *layer;
 @property(nonatomic, strong) id<CAMetalDrawable> drawable;
+@property(nonatomic, strong) NSLock *canvasLock;
 @property(nonatomic, strong) id<MTLCommandBuffer> commandBuffer;
 @property(nonatomic, strong) id<MTLCommandBuffer> lastCommandBuffer;
 @property(nonatomic, strong) id<MTLRenderCommandEncoder> encoder;
@@ -996,11 +1018,228 @@ static void mt_tex_wait_idle(CompBackend *b, int tex) {
 
 /** Draws a batch of a canvas's shapes into one of its textures: the previous texture's pixels are
  *  copied in first (or the target is cleared), then every shape is one quad in one draw call. */
-int mt_canvas_batch(CompBackend *b, int dst, int src, int clear, const MtSdfShape *shapes, int count,
-                    int width, int height) {
+/** Whether the backend can draw a path: every pipeline and stencil state the two passes need. */
+/** One stencil state from one set of settings, so nothing another state changes can reach it. */
+static id<MTLDepthStencilState> mt_stencil_state(id<MTLDevice> device, MTLStencilOperation frontPass,
+                                                 MTLStencilOperation backPass,
+                                                 MTLCompareFunction compare, uint32_t readMask,
+                                                 uint32_t writeMask) {
+  MTLStencilDescriptor *front = [[MTLStencilDescriptor alloc] init];
+  front.stencilCompareFunction = compare;
+  front.stencilFailureOperation = MTLStencilOperationKeep;
+  front.depthFailureOperation = MTLStencilOperationKeep;
+  front.depthStencilPassOperation = frontPass;
+  front.readMask = readMask;
+  front.writeMask = writeMask;
+  MTLStencilDescriptor *back = [front copy];
+  back.depthStencilPassOperation = backPass;
+  MTLDepthStencilDescriptor *ds = [[MTLDepthStencilDescriptor alloc] init];
+  ds.depthCompareFunction = MTLCompareFunctionAlways;
+  ds.depthWriteEnabled = NO;
+  ds.frontFaceStencil = front;
+  ds.backFaceStencil = back;
+  return [device newDepthStencilStateWithDescriptor:ds];
+}
+
+static int mt_path_ready(MtBackend *m) {
+  return m.pathPipeline != nil && m.coverPipeline != nil && m.msLoadPipeline != nil &&
+         m.stencilNonzero != nil && m.stencilEvenodd != nil && m.stencilCover != nil;
+}
+
+/** A probe switch: draw the path through attachments in private storage instead of tile memory. */
+static int mt_path_plain(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *env = getenv("NATIVE_PATH_PLAIN");
+    on = env != NULL && env[0] == '1' && env[1] == 0;
+  }
+  return on;
+}
+
+/** The four-sample attachments a path draws through, made for the canvas's size and reused for
+ *  the next shape. Tile-memory storage keeps them out of DRAM; a device that cannot hold them
+ *  that way gets private storage instead. Answers 0 when neither could be made. */
+static int mt_path_targets(MtBackend *m, int width, int height) {
+  if (m.pathMsaa != nil && m.pathMsaaWidth == width && m.pathMsaaHeight == height) return 1;
+  MTLTextureDescriptor *cd =
+      [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                         width:(NSUInteger)width
+                                                        height:(NSUInteger)height
+                                                     mipmapped:NO];
+  cd.textureType = MTLTextureType2DMultisample;
+  cd.sampleCount = 4;
+  cd.usage = MTLTextureUsageRenderTarget;
+  cd.storageMode = MTLStorageModeMemoryless;
+  if (mt_path_plain()) cd.storageMode = MTLStorageModePrivate;
+  id<MTLTexture> colour = [m.device newTextureWithDescriptor:cd];
+  if (colour == nil) {
+    cd.storageMode = MTLStorageModePrivate;
+    colour = [m.device newTextureWithDescriptor:cd];
+  }
+  MTLTextureDescriptor *sd =
+      [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatStencil8
+                                                         width:(NSUInteger)width
+                                                        height:(NSUInteger)height
+                                                     mipmapped:NO];
+  sd.textureType = MTLTextureType2DMultisample;
+  sd.sampleCount = 4;
+  sd.usage = MTLTextureUsageRenderTarget;
+  sd.storageMode = MTLStorageModeMemoryless;
+  if (mt_path_plain()) sd.storageMode = MTLStorageModePrivate;
+  id<MTLTexture> stencil = [m.device newTextureWithDescriptor:sd];
+  if (stencil == nil) {
+    sd.storageMode = MTLStorageModePrivate;
+    stencil = [m.device newTextureWithDescriptor:sd];
+  }
+  if (colour == nil || stencil == nil) return 0;
+  m.pathMemoryless = colour.storageMode == MTLStorageModeMemoryless;
+  m.pathMsaa = colour;
+  m.pathStencil = stencil;
+  m.pathMsaaWidth = width;
+  m.pathMsaaHeight = height;
+  return 1;
+}
+
+/** A private texture one path's four samples resolve into, made to the canvas's size. */
+static id<MTLTexture> mt_path_resolve_texture(MtBackend *m, int width, int height) {
+  MTLTextureDescriptor *rd =
+      [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                         width:(NSUInteger)width
+                                                        height:(NSUInteger)height
+                                                     mipmapped:NO];
+  rd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+  rd.storageMode = MTLStorageModePrivate;
+  return [m.device newTextureWithDescriptor:rd];
+}
+
+/** Draws one triangle range through the stencil and paints it through the cover, resolving the
+ *  four samples into `d`. Everything happens in one render pass: a memoryless attachment holds its
+ *  pixels in tile memory and cannot be loaded again in a later pass, so the canvas copy, the
+ *  stencil pass and the cover pass are three draws of the same pass, in that order. The stencil
+ *  written by the second draw is what the third tests. */
+static void mt_path_draw(MtBackend *m, id<MTLCommandBuffer> cb, id<MTLTexture> d, const float *pts,
+                         int count, const MtCanvasOp *op, const MtGradStop *stops, float view[2],
+                         int width, int height) {
+  MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+  rp.colorAttachments[0].texture = m.pathMsaa;
+  rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+  rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+  // A resolve texture of its own for this path: several paths share one command buffer, and the
+  // same texture resolved into twice around a blit is a hazard the driver must not be given.
+  id<MTLTexture> resolve = mt_path_resolve_texture(m, width, height);
+  if (resolve == nil) return;
+  [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+    (void)resolve;
+  }];
+  rp.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+  rp.colorAttachments[0].resolveTexture = resolve;
+  rp.stencilAttachment.texture = m.pathStencil;
+  rp.stencilAttachment.loadAction = MTLLoadActionClear;
+  rp.stencilAttachment.clearStencil = 0;
+  rp.stencilAttachment.storeAction =
+      m.pathMemoryless ? MTLStoreActionDontCare : MTLStoreActionStore;
+  id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+
+  // The canvas's pixels as the cover's backdrop: every sample of a pixel starts at the colour the
+  // canvas holds.
+  MTUniforms qu;
+  memset(&qu, 0, sizeof(qu));
+  qu.m[0] = 1.0f;
+  qu.m[5] = 1.0f;
+  qu.m[10] = 1.0f;
+  qu.m[15] = 1.0f;
+  qu.params[0] = 1.0f;
+  qu.params[1] = (float)width;
+  qu.params[2] = (float)height;
+  qu.view[0] = (float)width;
+  qu.view[1] = (float)height;
+  qu.tint[0] = qu.tint[1] = qu.tint[2] = qu.tint[3] = 1.0f;
+  [enc setRenderPipelineState:m.msLoadPipeline];
+  [enc setVertexBytes:&qu length:sizeof(qu) atIndex:0];
+  [enc setFragmentBytes:&qu length:sizeof(qu) atIndex:0];
+  [enc setFragmentTexture:d atIndex:0];
+  [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+
+  // The stencil pass: the path's triangles, counted the way the fill rule says.
+  if (getenv("NATIVE_CANVAS_STATS") != NULL) {
+    fprintf(stderr, "native: canvas path verts=%d bounds=%.1f,%.1f %.1fx%.1f rule=%d\n", count,
+            op->bounds[0], op->bounds[1], op->bounds[2], op->bounds[3], op->rule);
+  }
+  id<MTLBuffer> vbuf =
+      [m.device newBufferWithBytes:pts
+                            length:(NSUInteger)count * sizeof(float) * 2
+                           options:MTLResourceStorageModeShared];
+  // Held until the command buffer that reads it completes.
+  [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+    (void)vbuf;
+  }];
+  [enc setRenderPipelineState:m.pathPipeline];
+  [enc setDepthStencilState:op->rule != 0 ? m.stencilEvenodd : m.stencilNonzero];
+  [enc setFrontFacingWinding:MTLWindingCounterClockwise];
+  [enc setCullMode:MTLCullModeNone];
+  [enc setVertexBuffer:vbuf offset:0 atIndex:0];
+  [enc setVertexBytes:view length:sizeof(float) * 2 atIndex:1];
+  [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:(NSUInteger)count];
+
+  // The cover: the shape's bounds painted where the stencil is not zero.
+  float bounds[4] = {op->bounds[0], op->bounds[1], op->bounds[2], op->bounds[3]};
+  float colour[4] = {op->color[0], op->color[1], op->color[2], op->color[3]};
+  int gradient = op->hasGrad != 0 && m.coverGradPipeline != nil && op->stopCount > 0;
+  [enc setRenderPipelineState:gradient ? m.coverGradPipeline : m.coverPipeline];
+  [enc setDepthStencilState:m.stencilCover];
+  [enc setStencilReferenceValue:0];
+  [enc setVertexBytes:bounds length:sizeof(bounds) atIndex:0];
+  [enc setVertexBytes:view length:sizeof(float) * 2 atIndex:1];
+  if (gradient) {
+    // p0.xy and p1.xy in canvas texture pixels, the stop count, and the global alpha.
+    float info[8] = {op->g0[0], op->g0[1], op->g1[0], op->g1[1],
+                     (float)op->stopCount, op->galpha, 0.0f, 0.0f};
+    [enc setFragmentBytes:info length:sizeof(info) atIndex:3];
+    [enc setFragmentBytes:&stops[op->stopFirst]
+                   length:(NSUInteger)op->stopCount * sizeof(MtGradStop)
+                  atIndex:4];
+  } else {
+    [enc setFragmentBytes:colour length:sizeof(colour) atIndex:2];
+  }
+  int x0 = (int)floorf(bounds[0]), y0 = (int)floorf(bounds[1]);
+  int x1 = (int)ceilf(bounds[0] + bounds[2]), y1 = (int)ceilf(bounds[1] + bounds[3]);
+  if (x0 < 0) x0 = 0;
+  if (y0 < 0) y0 = 0;
+  if (x1 > width) x1 = width;
+  if (y1 > height) y1 = height;
+  if (x1 > x0 && y1 > y0) {
+    MTLScissorRect sc = {(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0),
+                         (NSUInteger)(y1 - y0)};
+    [enc setScissorRect:sc];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+  }
+  [enc endEncoding];
+
+  // The resolved pixels go into the canvas with a copy of their own.
+  id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+  [blit copyFromTexture:resolve sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+             sourceSize:MTLSizeMake((NSUInteger)width, (NSUInteger)height, 1)
+              toTexture:d destinationSlice:0 destinationLevel:0
+     destinationOrigin:MTLOriginMake(0, 0, 0)];
+  [blit endEncoding];
+}
+
+static int mt_canvas_batch_ops_locked(CompBackend *b, int dst, int src, int clear,
+                                      const MtSdfShape *shapes, const MtCanvasOp *ops, int nops,
+                                      const float *tris, int ntris, const MtGradStop *stops,
+                                      int width, int height) {
   MtBackend *m = impl_of(b);
   id<MTLTexture> d = mt_texture(m, dst);
   if (d == nil || width <= 0 || height <= 0) return 0;
+  int anyShape = 0, anyPath = 0;
+  for (int i = 0; i < nops; i++) {
+    if (ops[i].count <= 0) continue;
+    if (ops[i].kind == 0) anyShape = 1;
+    else if (ops[i].count >= 3) anyPath = 1;
+  }
+  // No pipeline for what the batch holds: the caller draws it on the CPU instead.
+  if (anyShape && m.sdfPipeline == nil) return 0;
+  if (anyPath && (!mt_path_ready(m) || !mt_path_targets(m, width, height))) return 0;
   id<MTLTexture> s = src >= 0 ? mt_texture(m, src) : nil;
   id<MTLCommandBuffer> cb = [m.queue commandBuffer];
   if (!clear && s != nil && s != d) {
@@ -1011,31 +1250,55 @@ int mt_canvas_batch(CompBackend *b, int dst, int src, int clear, const MtSdfShap
        destinationOrigin:MTLOriginMake(0, 0, 0)];
     [blit endEncoding];
   }
+  // A clear is a pass of its own, so a path that follows starts from the cleared canvas.
+  if (clear) {
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = d;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+    [enc endEncoding];
+  }
   // With nothing to copy from and no clear, the texture already holds the canvas's pixels: the
   // caller wrote them in.
-  MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
-  pass.colorAttachments[0].texture = d;
-  pass.colorAttachments[0].loadAction = clear ? MTLLoadActionClear : MTLLoadActionLoad;
-  pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-  pass.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
-  id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
-  if (count > 0 && m.sdfPipeline == nil) {
-    // No pipeline for the shapes: the caller draws them on the CPU instead.
-    [enc endEncoding];
-    return 0;
+  float view[2] = {(float)width, (float)height};
+  // The buffers a batch draws from have to outlive the command buffer that reads them: Metal does
+  // not hold a reference for the draw, so the batch keeps them until the buffer completes.
+  NSMutableArray *keep = [NSMutableArray array];
+  for (int i = 0; i < nops; i++) {
+    const MtCanvasOp *op = &ops[i];
+    if (op->count <= 0) continue;
+    if (op->kind == 0) {
+      MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+      pass.colorAttachments[0].texture = d;
+      pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
+      pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+      id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+      id<MTLBuffer> buffer =
+          [m.device newBufferWithBytes:&shapes[op->first]
+                                length:(NSUInteger)op->count * sizeof(MtSdfShape)
+                               options:MTLResourceStorageModeShared];
+      [keep addObject:buffer];
+      [enc setRenderPipelineState:m.sdfPipeline];
+      [enc setVertexBuffer:buffer offset:0 atIndex:0];
+      [enc setVertexBytes:view length:sizeof(view) atIndex:1];
+      [enc setFragmentBuffer:buffer offset:0 atIndex:0];
+      [enc drawPrimitives:MTLPrimitiveTypeTriangle
+              vertexStart:0
+              vertexCount:(NSUInteger)op->count * 6];
+      [enc endEncoding];
+    } else {
+      mt_path_draw(m, cb, d, tris + (size_t)op->first * 2, op->count, op, stops, view, width,
+                   height);
+    }
   }
-  if (count > 0) {
-    id<MTLBuffer> buffer = [m.device newBufferWithBytes:shapes
-                                                 length:(NSUInteger)count * sizeof(MtSdfShape)
-                                                options:MTLResourceStorageModeShared];
-    float view[2] = {(float)width, (float)height};
-    [enc setRenderPipelineState:m.sdfPipeline];
-    [enc setVertexBuffer:buffer offset:0 atIndex:0];
-    [enc setVertexBytes:view length:sizeof(view) atIndex:1];
-    [enc setFragmentBuffer:buffer offset:0 atIndex:0];
-    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:(NSUInteger)count * 6];
+  (void)ntris;
+  if (keep.count > 0) {
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+      (void)keep;
+    }];
   }
-  [enc endEncoding];
   [cb commit];
   // A readback has to wait for this work; a later frame samples the texture after it, because a
   // queue runs committed command buffers in order.
@@ -1044,6 +1307,29 @@ int mt_canvas_batch(CompBackend *b, int dst, int src, int clear, const MtSdfShap
   return 1;
 }
 
+/** A canvas's GPU work is small and ordered; a lock keeps two canvases that flush from different
+ *  threads from sharing a command buffer, a pipeline cache or the multisampled attachments at once. */
+int mt_canvas_batch_ops(CompBackend *b, int dst, int src, int clear, const MtSdfShape *shapes,
+                        const MtCanvasOp *ops, int nops, const float *tris, int ntris,
+                        const MtGradStop *stops, int width, int height) {
+  MtBackend *m = impl_of(b);
+  [m.canvasLock lock];
+  int ok = mt_canvas_batch_ops_locked(b, dst, src, clear, shapes, ops, nops, tris, ntris, stops,
+                                      width, height);
+  [m.canvasLock unlock];
+  return ok;
+}
+
+int mt_canvas_batch(CompBackend *b, int dst, int src, int clear, const MtSdfShape *shapes, int count,
+                    int width, int height) {
+  MtCanvasOp op;
+  memset(&op, 0, sizeof(op));
+  op.kind = 0;
+  op.first = 0;
+  op.count = count;
+  return mt_canvas_batch_ops(b, dst, src, clear, shapes, &op, count > 0 ? 1 : 0, NULL, 0, NULL,
+                             width, height);
+}
 /** Waits for the batch that last wrote a canvas texture, then copies its pixels out: the bitmap
  *  the CPU path reads is exactly what the GPU drew. */
 int mt_tex_readback(CompBackend *b, int tex, void *dst, size_t stride) {
@@ -1106,6 +1392,7 @@ static CompBackend *mt_backend_with_layer(void *layer) {
   // Every pipeline the manifest names, from the descriptors the build captured: a captured
   // library holds every function the shaders declare, so the mask pass's function is there too.
   // The textures hold premultiplied alpha, so a quad's source is taken as it is.
+  m.canvasLock = [[NSLock alloc] init];
   m.pipelines = [NSMutableArray arrayWithCapacity:NATIVE_SHADER_PIPELINE_COUNT];
   for (size_t i = 0; i < NATIVE_SHADER_PIPELINE_COUNT; i++) {
     MTLRenderPipelineDescriptor *pd = native_shader_descriptor(library, &kNativeShaderPipelines[i]);
@@ -1132,6 +1419,24 @@ static CompBackend *mt_backend_with_layer(void *layer) {
   m.maskPipeline = m.pipelines[(NSUInteger)mask];
   int sdf = native_shader_pipeline_index("canvas_sdf");
   if (sdf >= 0) m.sdfPipeline = m.pipelines[(NSUInteger)sdf];
+  int msLoad = native_shader_pipeline_index("canvas_ms_load");
+  if (msLoad >= 0) m.msLoadPipeline = m.pipelines[(NSUInteger)msLoad];
+  int stencil = native_shader_pipeline_index("canvas_stencil");
+  if (stencil >= 0) m.pathPipeline = m.pipelines[(NSUInteger)stencil];
+  int cover = native_shader_pipeline_index("canvas_cover");
+  if (cover >= 0) m.coverPipeline = m.pipelines[(NSUInteger)cover];
+  int coverGrad = native_shader_pipeline_index("canvas_cover_grad");
+  if (coverGrad >= 0) m.coverGradPipeline = m.pipelines[(NSUInteger)coverGrad];
+  // Each state is built from fresh descriptors: Metal snapshots a depth-stencil descriptor when it
+  // makes the state, and a state that shared the mutable objects with another could take whichever
+  // settings were written last.
+  m.stencilNonzero = mt_stencil_state(m.device, MTLStencilOperationIncrementWrap,
+                                      MTLStencilOperationDecrementWrap, MTLCompareFunctionAlways,
+                                      0xff, 0x7f);
+  m.stencilEvenodd = mt_stencil_state(m.device, MTLStencilOperationInvert, MTLStencilOperationInvert,
+                                      MTLCompareFunctionAlways, 0xff, 0x01);
+  m.stencilCover = mt_stencil_state(m.device, MTLStencilOperationZero, MTLStencilOperationZero,
+                                    MTLCompareFunctionNotEqual, 0xff, 0x7f);
   m.textures = [NSMutableArray array];
   m.freeSlots = [NSMutableIndexSet indexSet];
   id<MTLTexture> white = mt_make_texture(m, 1, 1, MTLTextureUsageShaderRead);

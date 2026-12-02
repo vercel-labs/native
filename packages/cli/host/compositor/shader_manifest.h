@@ -36,19 +36,38 @@ typedef struct {
   MTLPixelFormat stencilFormat;
   NSUInteger sampleCount;
   NativeShaderBlend blend;
+  /** Which colour channels the fragment may write, as MTLColorWriteMask. A stencil pass writes
+   *  none: it only counts windings. */
+  MTLColorWriteMask writeMask;
 } NativeShaderPipeline;
 
 static const NativeShaderPipeline kNativeShaderPipelines[] = {
   // Every layer, drawn from its texture into the window's picture.
   { "quad", "quad_vertex", "quad_fragment", MTLPixelFormatBGRA8Unorm, MTLPixelFormatInvalid, 1,
-    NativeShaderBlendPremultiplied },
+    NativeShaderBlendPremultiplied, MTLColorWriteMaskAll },
   // A mask the walk split: the content's texels cut by the mask image's alpha, each already
   // premultiplied, blended as a quad is.
   { "mask", "quad_vertex", "quad_mask_fragment", MTLPixelFormatBGRA8Unorm, MTLPixelFormatInvalid, 1,
-    NativeShaderBlendPremultiplied },
+    NativeShaderBlendPremultiplied, MTLColorWriteMaskAll },
   // A 2D canvas's fills, drawn straight into the canvas texture.
   { "canvas_sdf", "sdf_vertex", "sdf_fragment", MTLPixelFormatRGBA8Unorm, MTLPixelFormatInvalid, 1,
-    NativeShaderBlendPremultiplied },
+    NativeShaderBlendPremultiplied, MTLColorWriteMaskAll },
+  // A canvas fill of an arbitrary path: the multisampled colour attachment starts as the canvas
+  // itself, the stencil pass counts the path's windings, and the cover pass paints the shape over
+  // the canvas wherever the stencil is not zero. Four samples make the edge coverage those samples
+  // pass; the resolve that ends the cover pass writes the result back into the canvas texture.
+  // It draws into the same pass as the stencil pass, so its descriptor carries the stencil
+  // attachment that pass has, even though it never tests or writes it.
+  { "canvas_ms_load", "quad_vertex", "quad_fragment", MTLPixelFormatRGBA8Unorm,
+    MTLPixelFormatStencil8, 4, NativeShaderBlendNone, MTLColorWriteMaskAll },
+  { "canvas_stencil", "canvas_stencil_vertex", "canvas_stencil_fragment",
+    MTLPixelFormatRGBA8Unorm, MTLPixelFormatStencil8, 4, NativeShaderBlendNone,
+    MTLColorWriteMaskNone },
+  { "canvas_cover", "canvas_cover_vertex", "canvas_cover_solid_fragment", MTLPixelFormatRGBA8Unorm,
+    MTLPixelFormatStencil8, 4, NativeShaderBlendPremultiplied, MTLColorWriteMaskAll },
+  { "canvas_cover_grad", "canvas_cover_vertex", "canvas_cover_grad_fragment",
+    MTLPixelFormatRGBA8Unorm, MTLPixelFormatStencil8, 4, NativeShaderBlendPremultiplied,
+    MTLColorWriteMaskAll },
 };
 
 #define NATIVE_SHADER_PIPELINE_COUNT (sizeof(kNativeShaderPipelines) / sizeof(kNativeShaderPipelines[0]))
@@ -71,6 +90,7 @@ static inline MTLRenderPipelineDescriptor *native_shader_descriptor(id<MTLLibrar
   }
   MTLRenderPipelineColorAttachmentDescriptor *att = pd.colorAttachments[0];
   att.pixelFormat = pipeline->colorFormat;
+  att.writeMask = pipeline->writeMask;
   if (pipeline->blend == NativeShaderBlendPremultiplied) {
     att.blendingEnabled = YES;
     att.rgbBlendOperation = MTLBlendOperationAdd;

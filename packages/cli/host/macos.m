@@ -2585,7 +2585,7 @@ typedef struct {
 
 // A canvas fill the GPU draws from the shape itself. The edge's coverage comes from the shape's
 // distance to the pixel, so a fill at a fractional position is smooth without multisampling.
-enum { CGPU_RECT = 1, CGPU_OVAL };
+enum { CGPU_RECT = 1, CGPU_OVAL, CGPU_PATH };
 
 typedef struct {
   int kind;       // CGPU_*
@@ -2593,7 +2593,31 @@ typedef struct {
   double alpha;   // the globalAlpha it is painted with
   double m[6];    // local space -> device pixels
   double x, y, w, h;
+  // A path fill: the triangles the stencil rasterizer draws, in canvas texture pixels, the bounds
+  // those triangles cover, the fill rule, and a copy of the path for the CPU replay.
+  float *tris;
+  int ntris;
+  float bounds[4];
+  int rule;
+  CGPathRef path;
+  // A linear gradient paint, when the fill has one: its ends in canvas texture pixels, its stops in
+  // straight colour, and the global alpha the cover pass folds in.
+  int hasGrad;
+  float g0[2], g1[2];
+  float galpha;
+  MtGradStop *stops;
+  int nstops;
 } CanvasGpuCmd;
+
+/** Releases the geometry one queued fill owns. */
+static void canvas_gpu_cmd_free(CanvasGpuCmd *q) {
+  if (q->tris != NULL) free(q->tris);
+  if (q->stops != NULL) free(q->stops);
+  if (q->path != NULL) CGPathRelease(q->path);
+  q->tris = NULL;
+  q->stops = NULL;
+  q->path = NULL;
+}
 
 typedef struct {
   CGContextRef ctx;
@@ -2722,17 +2746,153 @@ static void canvas_gpu_flush(Canvas *c);
 static void canvas_gpu_sync(Canvas *c);
 static void canvas_gpu_replay_cpu(Canvas *c);
 
+/** A canvas's queued fills and its texture belong to the canvas, but the compositor flushes and
+ *  reads it back from another thread than the one the canvas is drawn on. The lock is recursive
+ *  because a readback asks the queue to flush first. */
+static NSRecursiveLock *canvas_gpu_lock(void) {
+  static NSRecursiveLock *lock = nil;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{ lock = [[NSRecursiveLock alloc] init]; });
+  return lock;
+}
+
 /** Whether this canvas can have its fills drawn on the GPU: a 2D canvas, with a solid fill, the
  *  default composite, no filter and no clip. */
 static int canvas_gpu_ready(Canvas *c) {
+  // A linear gradient is a paint the cover pass knows; a radial one is not.
+  int grad = c->fillKind == 1 && c->fillGrad.radial == 0 && c->fillGrad.n >= 1 &&
+             c->fillGrad.n <= 64;
   return canvas_gpu_on() && c->ctx != NULL && c->gl == NULL && c->filterCount == 0 &&
-         c->clip_depth == 0 && c->composite == 0 && c->fillKind == 0 && c->alpha > 0;
+         c->clip_depth == 0 && c->composite == 0 && (c->fillKind == 0 || grad) && c->alpha > 0;
 }
 
 /** The context's transform, as a, b, c, d, tx, ty. */
 static void canvas_ctm(Canvas *c, double m[6]) {
   CGAffineTransform t = CGContextGetCTM(c->ctx);
   m[0] = t.a; m[1] = t.b; m[2] = t.c; m[3] = t.d; m[4] = t.tx; m[5] = t.ty;
+}
+
+// --- Flattening a path to the stencil rasterizer's triangles ----------------------------------
+
+/** The points a flattened path's triangles collect, in canvas texture pixels. */
+typedef struct {
+  float *v;
+  int n, cap;
+  int failed;
+} CanvasTris;
+
+static void canvas_tris_add(CanvasTris *t, float x, float y) {
+  if (t->n + 2 > t->cap) {
+    int cap = t->cap ? t->cap * 2 : 384;
+    float *v = realloc(t->v, (size_t)cap * sizeof(float));
+    if (v == NULL) {
+      t->failed = 1;
+      return;
+    }
+    t->v = v;
+    t->cap = cap;
+  }
+  t->v[t->n++] = x;
+  t->v[t->n++] = y;
+}
+
+/** What one CGPathApply walk carries while it flattens a path: the current point in device space,
+ *  the contour's first point, and the bounds of every vertex it has emitted. */
+typedef struct {
+  CanvasTris *tris;
+  double h;         // the canvas's height, which turns a device y into the texture's row
+  double dx, dy;    // the current point, device space
+  double sx, sy;    // the contour's first point, device space
+  float px, py;     // the contour's first point, texture space
+  int open;         // the contour has emitted a vertex
+  float minx, miny, maxx, maxy;
+} CanvasFlatten;
+
+static void canvas_flatten_vertex(CanvasFlatten *f, float x, float y) {
+  if (x < f->minx) f->minx = x;
+  if (y < f->miny) f->miny = y;
+  if (x > f->maxx) f->maxx = x;
+  if (y > f->maxy) f->maxy = y;
+}
+
+/** One straight segment, emitted as a triangle of the fan the contour turns around its first
+ *  point: taken together they fill the contour by the winding rule the stencil applies. */
+static void canvas_flatten_line(CanvasFlatten *f, double x1, double y1) {
+  float x0 = (float)f->dx, y0 = (float)(f->h - f->dy);
+  float xa = (float)x1, ya = (float)(f->h - y1);
+  // Every edge becomes a triangle with the canvas's corner as its third point: the winding a
+  // triangle adds at a pixel is its edge's contribution, and the sum over a closed contour is the
+  // contour's winding number there. A pivot on the contour itself leaves the pixels beside it to
+  // triangles that meet only at that point, which the rasterizer does not have to cancel.
+  f->open = 1;
+  canvas_tris_add(f->tris, 0.0f, 0.0f);
+  canvas_tris_add(f->tris, x0, y0);
+  canvas_tris_add(f->tris, xa, ya);
+  canvas_flatten_vertex(f, x0, y0);
+  canvas_flatten_vertex(f, xa, ya);
+  f->dx = x1;
+  f->dy = y1;
+}
+
+/** A cubic, cut into straight segments close enough that no chord strays more than a quarter of
+ *  a device pixel from the curve (Wang's formula for the segment count). */
+static void canvas_flatten_cubic(CanvasFlatten *f, double x1, double y1, double x2, double y2,
+                                 double x3, double y3) {
+  double x0 = f->dx, y0 = f->dy;
+  double d1 = hypot(x0 - 2 * x1 + x2, y0 - 2 * y1 + y2);
+  double d2 = hypot(x1 - 2 * x2 + x3, y1 - 2 * y2 + y3);
+  double d = d1 > d2 ? d1 : d2;
+  int n = (int)ceil(sqrt(3.0 * d / (4.0 * 0.25)));
+  if (n < 1) n = 1;
+  if (n > 512) n = 512;
+  for (int i = 1; i <= n; i++) {
+    double t = (double)i / (double)n, mt = 1.0 - t;
+    double a = mt * mt * mt, b = 3.0 * mt * mt * t, c = 3.0 * mt * t * t, e = t * t * t;
+    double x = a * x0 + b * x1 + c * x2 + e * x3;
+    double y = a * y0 + b * y1 + c * y2 + e * y3;
+    if (i == n) {
+      x = x3;
+      y = y3;
+    }
+    canvas_flatten_line(f, x, y);
+  }
+}
+
+static void canvas_flatten_apply(void *info, const CGPathElement *el) {
+  CanvasFlatten *f = info;
+  const CGPoint *p = el->points;
+  switch (el->type) {
+    case kCGPathElementMoveToPoint:
+      f->dx = p[0].x;
+      f->dy = p[0].y;
+      f->sx = p[0].x;
+      f->sy = p[0].y;
+      f->open = 0;
+      break;
+    case kCGPathElementAddLineToPoint:
+      canvas_flatten_line(f, p[0].x, p[0].y);
+      break;
+    case kCGPathElementAddQuadCurveToPoint: {
+      // A quadratic is the cubic whose control points pull two thirds of the way to its own.
+      double c1x = f->dx + 2.0 / 3.0 * (p[0].x - f->dx);
+      double c1y = f->dy + 2.0 / 3.0 * (p[0].y - f->dy);
+      double c2x = p[1].x + 2.0 / 3.0 * (p[0].x - p[1].x);
+      double c2y = p[1].y + 2.0 / 3.0 * (p[0].y - p[1].y);
+      canvas_flatten_cubic(f, c1x, c1y, c2x, c2y, p[1].x, p[1].y);
+      break;
+    }
+    case kCGPathElementAddCurveToPoint:
+      canvas_flatten_cubic(f, p[0].x, p[0].y, p[1].x, p[1].y, p[2].x, p[2].y);
+      break;
+    case kCGPathElementCloseSubpath:
+      if (f->open) canvas_flatten_line(f, f->sx, f->sy);
+      f->open = 0;
+      // Closing leaves the current point at the contour's first point, where a path that goes on
+      // without a move starts its next subpath.
+      f->dx = f->sx;
+      f->dy = f->sy;
+      break;
+  }
 }
 
 static void canvas_gpu_push(Canvas *c, int kind, const double m[6], double x, double y,
@@ -2748,6 +2908,59 @@ static void canvas_gpu_push(Canvas *c, int kind, const double m[6], double x, do
   q->alpha = c->alpha;
   memcpy(q->m, m, 6 * sizeof(double));
   q->x = x; q->y = y; q->w = w; q->h = h;
+  c->gpu_dirty = 1;
+}
+
+static void canvas_gpu_push_path(Canvas *c, CGPathRef path, int rule, const float *tris, int ntris,
+                                 const float bounds[4]) {
+  if (c->gpu_count == c->gpu_cap) {
+    c->gpu_cap = c->gpu_cap ? c->gpu_cap * 2 : 32;
+    c->gpu = realloc(c->gpu, (size_t)c->gpu_cap * sizeof(CanvasGpuCmd));
+  }
+  if (c->gpu == NULL) { c->gpu_count = 0; c->gpu_cap = 0; return; }
+  CanvasGpuCmd *q = &c->gpu[c->gpu_count];
+  memset(q, 0, sizeof(*q));
+  q->tris = malloc((size_t)ntris * sizeof(float));
+  if (q->tris == NULL) return;
+  memcpy(q->tris, tris, (size_t)ntris * sizeof(float));
+  q->path = CGPathCreateMutableCopy(path);
+  if (q->path == NULL) { free(q->tris); q->tris = NULL; return; }
+  q->kind = CGPU_PATH;
+  q->color = c->fillColor;
+  q->alpha = c->alpha;
+  q->ntris = ntris;
+  q->rule = rule;
+  memcpy(q->bounds, bounds, 4 * sizeof(float));
+  if (c->fillKind == 1) {
+    // The gradient's ends are in the space the fill is painted in; the texture's rows run the
+    // other way, so y turns here as the path's points did.
+    double m[6];
+    canvas_ctm(c, m);
+    const Gradient *g = &c->fillGrad;
+    double x0 = m[0] * g->x0 + m[2] * g->y0 + m[4];
+    double y0 = m[1] * g->x0 + m[3] * g->y0 + m[5];
+    double x1 = m[0] * g->x1 + m[2] * g->y1 + m[4];
+    double y1 = m[1] * g->x1 + m[3] * g->y1 + m[5];
+    q->g0[0] = (float)x0;
+    q->g0[1] = (float)(c->h - y0);
+    q->g1[0] = (float)x1;
+    q->g1[1] = (float)(c->h - y1);
+    q->galpha = (float)c->alpha;
+    q->nstops = (int)g->n;
+    q->stops = malloc((size_t)q->nstops * sizeof(MtGradStop));
+    if (q->stops != NULL) {
+      for (int i = 0; i < q->nstops; i++) {
+        uint32_t col = g->col[i];
+        q->stops[i].color[0] = (float)((col >> 24) & 255u) / 255.0f;
+        q->stops[i].color[1] = (float)((col >> 16) & 255u) / 255.0f;
+        q->stops[i].color[2] = (float)((col >> 8) & 255u) / 255.0f;
+        q->stops[i].color[3] = (float)(col & 255u) / 255.0f;
+        q->stops[i].pos = (float)g->loc[i];
+      }
+      q->hasGrad = 1;
+    }
+  }
+  c->gpu_count++;
   c->gpu_dirty = 1;
 }
 
@@ -2840,6 +3053,7 @@ static void canvas_reset(Canvas *c) {
   c->cap = c->join = 0;
   c->dashCount = 0;
   c->dashOffset = 0;
+  for (int i = 0; i < c->gpu_count; i++) canvas_gpu_cmd_free(&c->gpu[i]);
   c->gpu_count = 0;
   c->gpu_cleared = 0;
   c->gpu_dirty = 0;
@@ -4261,7 +4475,8 @@ static int canvas_gpu_op(Canvas *c, CanvasOp *op) {
   if (!canvas_gpu_ready(c)) return 0;
   if (op->kind != OP_FILL && op->kind != OP_FILL_RECT) return 0;
   if ((c->fillColor & 255u) == 0) return 2; // a fully transparent fill draws nothing
-  if (op->kind == OP_FILL_RECT) {
+  // The sdf shaders paint one colour; a gradient fill goes the path's way instead.
+  if (op->kind == OP_FILL_RECT && c->fillKind == 0) {
     double x = op->x, y = op->y, w = op->w, h = op->h;
     if (w < 0) { x += w; w = -w; }
     if (h < 0) { y += h; h = -h; }
@@ -4272,27 +4487,52 @@ static int canvas_gpu_op(Canvas *c, CanvasOp *op) {
     return 1;
   }
   if (op->kind != OP_FILL) return 0;
-  if (c->hint == HINT_RECT) {
+  if (c->fillKind == 0 && c->hint == HINT_RECT) {
     canvas_gpu_push(c, CGPU_RECT, c->hint_m, c->hint_x, c->hint_y, c->hint_w, c->hint_h);
     return 1;
   }
   // One circle is one shape. A path of many circles is a single fill whose overlaps must not
   // blend twice, which the shaders do not do yet, so it stays on the CPU.
-  if (c->hint == HINT_OVALS && c->oval_count == 1) {
+  if (c->fillKind == 0 && c->hint == HINT_OVALS && c->oval_count == 1) {
     double r = c->ovals[0].r;
     canvas_gpu_push(c, CGPU_OVAL, c->ovals[0].m, c->ovals[0].cx - r, c->ovals[0].cy - r,
                     2 * r, 2 * r);
     return 1;
   }
-  return 0;
+  // Any other path: the stencil rasterizer draws it from triangles flattened here, at a quarter of
+  // a device pixel of chord error. The path is copied so the CPU replay can fill it exactly.
+  if (c->path == NULL || CGPathIsEmpty(c->path)) return 2;
+  // The fan triangles count every contour's winding exactly, so a nonzero fill is right for any
+  // path. The even-odd rule counts crossings, which a fan of a contour with more than one crossing
+  // does not carry, so those fills stay on the CPU until the stencil can count them.
+  if (op->flag != 0) return 0;
+  CanvasTris tb;
+  memset(&tb, 0, sizeof(tb));
+  CanvasFlatten f;
+  memset(&f, 0, sizeof(f));
+  f.tris = &tb;
+  f.h = (double)c->h;
+  f.minx = f.miny = 1e30f;
+  f.maxx = f.maxy = -1e30f;
+  CGPathApply(c->path, &f, canvas_flatten_apply);
+  int ok = !tb.failed && tb.n >= 6 && f.maxx > f.minx && f.maxy > f.miny;
+  if (ok) {
+    float bounds[4] = {f.minx, f.miny, f.maxx - f.minx, f.maxy - f.miny};
+    canvas_gpu_push_path(c, c->path, op->flag, tb.v, tb.n, bounds);
+    ok = c->gpu_count > 0 && c->gpu[c->gpu_count - 1].kind == CGPU_PATH;
+  }
+  free(tb.v);
+  return ok ? 1 : 0;
 }
 
 static void canvas_op(Canvas *c, CanvasOp *op) {
+  [canvas_gpu_lock() lock];
   int queued = canvas_gpu_op(c, op);
   if (queued != 0) {
     // 2 means the fill drew nothing: the canvas has not changed, and a generation with no queued
     // work would make the next composite take the stale bitmap for the texture's content.
     if (queued == 1) canvas_changed(c);
+    [canvas_gpu_lock() unlock];
     return;
   }
   // Anything the GPU can't draw needs the bitmap, which the queued fills have not reached.
@@ -4300,6 +4540,7 @@ static void canvas_op(Canvas *c, CanvasOp *op) {
   if (c->filterCount == 0) canvas_do(c, op);
   else canvas_filtered(c, op);
   canvas_changed(c);
+  [canvas_gpu_lock() unlock];
 }
 
 // Places the part of a canvas bitmap within a source rect, in bitmap pixels, into a rect in the
@@ -12340,6 +12581,14 @@ static void canvas_gpu_replay_cpu(Canvas *c) {
   CGContextSetBlendMode(c->ctx, kCGBlendModeNormal);
   for (int i = 0; i < c->gpu_count; i++) {
     const CanvasGpuCmd *q = &c->gpu[i];
+    if (q->kind == CGPU_PATH) {
+      // The path as it was when it was filled, with the colour and rule it was filled with.
+      c->fillColor = q->color;
+      c->alpha = q->alpha;
+      CGContextSetAlpha(c->ctx, q->alpha);
+      canvas_fill_device(c, q->path, q->rule != 0, 0);
+      continue;
+    }
     CGAffineTransform m = CGAffineTransformMake(q->m[0], q->m[1], q->m[2], q->m[3], q->m[4], q->m[5]);
     CGMutablePathRef p = CGPathCreateMutable();
     if (q->kind == CGPU_RECT) CGPathAddRect(p, NULL, CGRectMake(q->x, q->y, q->w, q->h));
@@ -12357,6 +12606,7 @@ static void canvas_gpu_replay_cpu(Canvas *c) {
   c->fillKind = fillKind;
   CGContextSetAlpha(c->ctx, alpha);
   CGContextSetBlendMode(c->ctx, kComposites[c->composite >= 0 && (size_t)c->composite < sizeof(kComposites) / sizeof(kComposites[0]) ? c->composite : 0]);
+  for (int i = 0; i < c->gpu_count; i++) canvas_gpu_cmd_free(&c->gpu[i]);
   c->gpu_count = 0;
   c->gpu_cleared = 0;
   c->gpu_dirty = 0;
@@ -12366,7 +12616,7 @@ static void canvas_gpu_replay_cpu(Canvas *c) {
 /** Draws the queued fills into a canvas texture. The target is the texture the last frame is not
  *  using; the previous texture's pixels are copied in unless the batch started with a clear. The
  *  bitmap is left as it was, so the canvas reads as stale until canvas_gpu_sync copies back. */
-static void canvas_gpu_flush(Canvas *c) {
+static void canvas_gpu_flush_locked(Canvas *c) {
   if (!c->gpu_dirty) return;
   // Nothing queued and no clear: the texture already holds what the batch drew.
   if (c->gpu_count == 0 && !c->gpu_cleared) return;
@@ -12390,14 +12640,71 @@ static void canvas_gpu_flush(Canvas *c) {
     if (data != NULL) mt_tex_upload_rgba(b, c->tex[k], data, CGBitmapContextGetBytesPerRow(c->ctx));
     else clear = 1;
   }
-  MtSdfShape *shapes = malloc((size_t)c->gpu_count * sizeof(MtSdfShape));
-  if (shapes == NULL) {
+  // The queue in draw order: a run of sdf shapes is one step, and a path is a step of its own
+  // that the stencil rasterizer draws from its triangles.
+  int nshapes = 0, ntris = 0, npaths = 0, nstops = 0;
+  for (int i = 0; i < c->gpu_count; i++) {
+    if (c->gpu[i].kind == CGPU_PATH) {
+      ntris += c->gpu[i].ntris;
+      nstops += c->gpu[i].hasGrad ? c->gpu[i].nstops : 0;
+      npaths++;
+    } else {
+      nshapes++;
+    }
+  }
+  MtSdfShape *shapes = nshapes > 0 ? malloc((size_t)nshapes * sizeof(MtSdfShape)) : NULL;
+  MtCanvasOp *ops = malloc((size_t)c->gpu_count * sizeof(MtCanvasOp));
+  float *tris = ntris > 0 ? malloc((size_t)ntris * sizeof(float)) : NULL;
+  MtGradStop *stops = nstops > 0 ? malloc((size_t)nstops * sizeof(MtGradStop)) : NULL;
+  if ((nshapes > 0 && shapes == NULL) || ops == NULL || (ntris > 0 && tris == NULL) ||
+      (nstops > 0 && stops == NULL)) {
+    free(shapes);
+    free(ops);
+    free(tris);
+    free(stops);
     canvas_gpu_replay_cpu(c);
     return;
   }
+  int si = 0, ti = 0, oi = 0, gi = 0;
   for (int i = 0; i < c->gpu_count; i++) {
     const CanvasGpuCmd *q = &c->gpu[i];
-    MtSdfShape *s = &shapes[i];
+    if (q->kind == CGPU_PATH) {
+      MtCanvasOp *o = &ops[oi++];
+      memset(o, 0, sizeof(*o));
+      o->kind = 1;
+      o->first = ti / 2;      // vertices, not floats
+      o->count = q->ntris / 2;
+      o->rule = q->rule;
+      memcpy(o->bounds, q->bounds, sizeof(o->bounds));
+      double a = (double)(q->color & 255u) / 255.0 * q->alpha;
+      o->color[0] = (float)((double)((q->color >> 24) & 255u) / 255.0 * a);
+      o->color[1] = (float)((double)((q->color >> 16) & 255u) / 255.0 * a);
+      o->color[2] = (float)((double)((q->color >> 8) & 255u) / 255.0 * a);
+      o->color[3] = (float)a;
+      if (q->hasGrad && q->stops != NULL && q->nstops > 0) {
+        o->hasGrad = 1;
+        o->stopFirst = gi;
+        o->stopCount = q->nstops;
+        o->g0[0] = q->g0[0];
+        o->g0[1] = q->g0[1];
+        o->g1[0] = q->g1[0];
+        o->g1[1] = q->g1[1];
+        o->galpha = q->galpha;
+        memcpy(stops + gi, q->stops, (size_t)q->nstops * sizeof(MtGradStop));
+        gi += q->nstops;
+      }
+      memcpy(tris + ti, q->tris, (size_t)q->ntris * sizeof(float));
+      ti += q->ntris;
+      continue;
+    }
+    if (oi == 0 || ops[oi - 1].kind != 0) {
+      MtCanvasOp *o = &ops[oi++];
+      memset(o, 0, sizeof(*o));
+      o->kind = 0;
+      o->first = si;
+    }
+    ops[oi - 1].count++;
+    MtSdfShape *s = &shapes[si++];
     memset(s, 0, sizeof(*s));
     // The recorded matrix takes a local point to CoreGraphics' y-up device space; the texture's
     // first row is the top of the canvas, so y is flipped here.
@@ -12423,10 +12730,15 @@ static void canvas_gpu_flush(Canvas *c) {
     s->color[3] = (float)a;
   }
   if (getenv("NATIVE_CANVAS_STATS") != NULL) {
-    fprintf(stderr, "native: canvas gpu shapes=%d clear=%d\n", c->gpu_count, c->gpu_cleared);
+    fprintf(stderr, "native: canvas gpu shapes=%d paths=%d clear=%d\n", nshapes, npaths,
+            c->gpu_cleared);
   }
-  int ok = mt_canvas_batch(b, c->tex[k], src, clear, shapes, c->gpu_count, (int)c->w, (int)c->h);
+  int ok = mt_canvas_batch_ops(b, c->tex[k], src, clear, shapes, ops, oi, tris, ntris / 2, stops,
+                               (int)c->w, (int)c->h);
   free(shapes);
+  free(ops);
+  free(tris);
+  free(stops);
   if (!ok) {
     canvas_gpu_replay_cpu(c);
     return;
@@ -12438,20 +12750,37 @@ static void canvas_gpu_flush(Canvas *c) {
   c->gpu_unsynced = 1;
 }
 
+/** Draws the canvas's queued fills under the lock every other path into that queue takes. */
+static void canvas_gpu_flush(Canvas *c) {
+  [canvas_gpu_lock() lock];
+  canvas_gpu_flush_locked(c);
+  [canvas_gpu_lock() unlock];
+}
+
 /** Brings the bitmap up to date with the fills drawn on the GPU, so an operation that needs the
  *  bitmap (text, an image, a filter, a read, a flat snapshot) sees them. */
-static void canvas_gpu_sync(Canvas *c) {
+static void canvas_gpu_sync_locked(Canvas *c) {
   if (!c->gpu_dirty) return;
   canvas_gpu_flush(c);
   if (!c->gpu_dirty) return;
   CompBackend *b = c->backend;
-  if (b != NULL && c->tex_cur >= 0 && c->tex_gen == c->gen) {
+  // A readback copies the texture's width at the bitmap's row stride: a texture of another size
+  // would write past the rows the bitmap holds.
+  if (b != NULL && c->tex_cur >= 0 && c->tex_gen == c->gen && c->tex_w == (int)c->w &&
+      c->tex_h == (int)c->h && c->ctx != NULL) {
     if (mt_tex_readback(b, c->tex[c->tex_cur], CGBitmapContextGetData(c->ctx),
                         CGBitmapContextGetBytesPerRow(c->ctx))) {
       c->gpu_dirty = 0;
       c->gpu_unsynced = 0;
     }
   }
+}
+
+/** Reads a canvas's texture back into its bitmap, under the lock the queue takes. */
+static void canvas_gpu_sync(Canvas *c) {
+  [canvas_gpu_lock() lock];
+  canvas_gpu_sync_locked(c);
+  [canvas_gpu_lock() unlock];
 }
 
 /** The texture an external chunk's canvas is drawn from, made current: a WebGL canvas's last

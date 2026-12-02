@@ -196,3 +196,67 @@ fragment float4 sdf_fragment(SdfOut in [[stage_in]], const device SdfShape *shap
   }
   return float4(s.color.rgb * cov, s.color.a * cov);
 }
+
+// A canvas fill of an arbitrary path, drawn the way a GPU rasterizer draws one: the host flattens
+// the path into device-space triangles, the stencil pass adds one for every triangle facing one
+// way and subtracts one for the other (nonzero), or flips the value (evenodd), and the cover pass
+// paints the shape's bounds wherever the stencil is not zero. The colour attachment is four-way
+// multisampled, so a pixel's coverage is the fraction of its samples the stencil passed, and the
+// resolve that ends the cover pass multiplies the shape's colour by it.
+struct PathOut { float4 pos [[position]]; };
+
+vertex PathOut canvas_stencil_vertex(uint vid [[vertex_id]], const device float2 *pts [[buffer(0)]],
+                           constant float2 &view [[buffer(1)]]) {
+  float2 p = pts[vid];
+  PathOut o;
+  o.pos = float4(p.x / view.x * 2.0f - 1.0f, 1.0f - p.y / view.y * 2.0f, 0.0f, 1.0f);
+  return o;
+}
+
+fragment float4 canvas_stencil_fragment() { return float4(0.0f); }
+
+// The cover pass: one quad over the shape's device bounds, painted where the stencil is not zero.
+// The fragment's own position is carried so a gradient fill can read it.
+struct CoverOut { float4 pos [[position]]; float2 dev; };
+
+vertex CoverOut canvas_cover_vertex(uint vid [[vertex_id]], constant float4 &bounds [[buffer(0)]],
+                             constant float2 &view [[buffer(1)]]) {
+  float2 c = float2((vid & 1) ? bounds.z : 0.0f, (vid & 2) ? bounds.w : 0.0f);
+  float2 p = bounds.xy + c;
+  CoverOut o;
+  o.pos = float4(p.x / view.x * 2.0f - 1.0f, 1.0f - p.y / view.y * 2.0f, 0.0f, 1.0f);
+  o.dev = p;
+  return o;
+}
+
+fragment float4 canvas_cover_solid_fragment(CoverOut in [[stage_in]], constant float4 &color [[buffer(2)]]) {
+  return color; // premultiplied; the resolve averages it over the pixel's samples
+}
+
+// A canvas fill painted with a linear gradient instead of one colour. The stops arrive in a buffer
+// in straight colour and are interpolated there, then premultiplied once at the end, which is what
+// a canvas gradient does; the global alpha folds in with the colour's own.
+struct GradStop { float4 color; float pos; };
+struct GradInfo { float4 p0p1; float4 misc; }; // p0.xy, p1.xy; misc.x stop count, misc.y global alpha
+
+fragment float4 canvas_cover_grad_fragment(CoverOut in [[stage_in]], constant GradInfo &g [[buffer(3)]],
+                                           const device GradStop *stops [[buffer(4)]]) {
+  float2 p0 = g.p0p1.xy;
+  float2 d = g.p0p1.zw - p0;
+  float dd = dot(d, d);
+  float t = dd > 1e-9f ? dot(in.dev - p0, d) / dd : 0.0f;
+  t = clamp(t, 0.0f, 1.0f);
+  int n = max((int)g.misc.x, 1);
+  float4 c = stops[0].color;
+  for (int i = 1; i < n; i++) {
+    float a = stops[i - 1].pos;
+    float b = stops[i].pos;
+    if (t <= b || i == n - 1) {
+      float k = b > a ? clamp((t - a) / (b - a), 0.0f, 1.0f) : 0.0f;
+      c = mix(stops[i - 1].color, stops[i].color, k);
+      break;
+    }
+  }
+  float alpha = c.a * g.misc.y;
+  return float4(c.rgb * alpha, alpha);
+}
