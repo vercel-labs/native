@@ -5,7 +5,7 @@ import http from "node:http";
 import { createHash } from "node:crypto";
 
 const GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-const PORT = 8787;
+const PORT = Number(process.env.PORT ?? 8787);
 
 let cards = [
   { id: 1, text: "Sketch the launch page", column: 0 },
@@ -59,7 +59,14 @@ function readFrame(buffer, start) {
 
 function broadcast() {
   const message = frame(1, JSON.stringify({ type: "state", cards, peers: clients.size }));
-  for (const client of clients) client.write(message);
+  for (const client of clients) {
+    // A client can close between a broadcast and its write; that is not the server's to crash on.
+    if (client.destroyed || !client.writable) {
+      clients.delete(client);
+      continue;
+    }
+    client.write(message);
+  }
 }
 
 function handleMessage(text) {
@@ -89,7 +96,25 @@ const server = http.createServer((request, response) => {
   response.end("Board is running: open the page, then add cards.\n");
 });
 
+/** Whether an Origin is the page this board belongs to: the built app's own opaque origin, or
+ *  the page this server serves. */
+function ownOrigin(origin, port) {
+  return origin === "null"
+    || origin === "http://127.0.0.1:" + port
+    || origin === "http://localhost:" + port;
+}
+
+let boundPort = PORT;
+
 server.on("upgrade", (request, socket) => {
+  const origin = request.headers.origin;
+  // A browser always sends Origin, and one from another site is not this board's to read or
+  // change. The app's own client sends none, so a missing header is the app, not a browser.
+  if (origin !== undefined && !ownOrigin(origin, boundPort)) {
+    socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    socket.destroy();
+    return;
+  }
   const key = request.headers["sec-websocket-key"];
   if (typeof key !== "string") {
     socket.destroy();
@@ -103,6 +128,7 @@ server.on("upgrade", (request, socket) => {
       "Sec-WebSocket-Accept: " + accept + "\r\n\r\n",
   );
   clients.add(socket);
+  socket.on("error", () => clients.delete(socket));
   let pending = Buffer.alloc(0);
   socket.on("data", (chunk) => {
     pending = Buffer.concat([pending, chunk]);
@@ -127,5 +153,6 @@ server.on("upgrade", (request, socket) => {
 });
 
 server.listen(PORT, "127.0.0.1", () => {
-  console.log("board: listening on ws://127.0.0.1:" + PORT + " (and http://127.0.0.1:" + PORT + ")");
+  boundPort = server.address().port;
+  console.log("board: listening on ws://127.0.0.1:" + boundPort + " (and http://127.0.0.1:" + boundPort + ")");
 });
