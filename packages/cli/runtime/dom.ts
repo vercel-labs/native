@@ -577,8 +577,8 @@ export class DragEvent extends MouseEvent {
 /** The event a page gets when it asks whether the window may unload. */
 export class BeforeUnloadEvent extends Event {
   get [Symbol.toStringTag](): string { return "BeforeUnloadEvent"; }
-  constructor(type: string) {
-    super(type, {});
+  constructor(type: string, init: EventInit = {}) {
+    super(type, init);
   }
 }
 

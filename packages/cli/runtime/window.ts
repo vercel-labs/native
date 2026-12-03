@@ -3,7 +3,7 @@
 // can share them; the DOM reaches the window object through document.defaultView.
 
 import type { Element, EventListener, EventListenerOrEventListenerObject, ListenerOptions, ScrollToOptions, Selection, WindowEventMap } from "./dom.ts";
-import { Event, MediaQueryListEvent, MutationObserver, ResizeObserver, currentEvent, customElements, dispatch, document, dirty, getComputedStyle, hasTransientActivation, hasEverActivated, consumeUserActivation, setCurrentEvent, setDefaultView, setWindowEventHost, trusted } from "./dom.ts";
+import { BeforeUnloadEvent, Event, MediaQueryListEvent, MutationObserver, ResizeObserver, currentEvent, customElements, dispatch, document, dirty, getComputedStyle, hasTransientActivation, hasEverActivated, consumeUserActivation, setCurrentEvent, setDefaultView, setWindowEventHost, trusted } from "./dom.ts";
 import { CSS } from "./cssom.ts";
 import { rasterScale } from "./device.ts";
 import * as domIface from "./dom.ts";
@@ -1300,7 +1300,9 @@ function requestCloseWindow(): void {
 
 /** Runs the page's `beforeunload` listeners: false when one of them cancelled the close. */
 function requestClose(): boolean {
-  const ev = trusted(new Event("beforeunload", { cancelable: true }));
+  // The event a page's beforeunload listener is typed for (WindowEventMap): a plain Event is
+  // refused at the listener's boundary, so a close would throw instead of asking the page.
+  const ev = trusted(new BeforeUnloadEvent("beforeunload", { cancelable: true }));
   dispatchWindow(ev);
   return !ev.defaultPrevented;
 }
