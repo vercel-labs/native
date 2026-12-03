@@ -9117,6 +9117,7 @@ static BOOL ax_switch_attribute(NSString *attribute) {
 @implementation NativeDelegate
 - (void)windowWillClose:(NSNotification *)n {
   close_children();
+  gpu_raster_shutdown();
   g_quit = 1;
 }
 /** The red button asks the page first: its beforeunload decides, as a browser's close does. The
@@ -9320,12 +9321,15 @@ void host_open(double width, double height, const uint8_t *title, size_t title_l
         // Three drawables, as a browser's compositor keeps: one on the display, one waiting for
         // its refresh, and one for the next frame, so feeding a frame never waits for the display.
         ml.maximumDrawableCount = 3;
-        // The page's colours are sRGB; naming the layer's space keeps a wide-gamut display from
-        // reinterpreting them as Display P3.
-        CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-        if (srgb != NULL) {
-          ml.colorspace = srgb;
-          CGColorSpaceRelease(srgb);
+        // The GPU rasterizer's page colours are sRGB; naming the layer's space keeps a
+        // wide-gamut display from reinterpreting them as Display P3. The flag-off compositor
+        // keeps the layer setup it always had.
+        if (gpu_raster_on()) {
+          CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+          if (srgb != NULL) {
+            ml.colorspace = srgb;
+            CGColorSpaceRelease(srgb);
+          }
         }
         ml.opaque = YES;
         ml.contentsScale = g_window.backingScaleFactor;
@@ -11661,24 +11665,18 @@ static int32_t snapshot_metal(const uint8_t *path, size_t path_len, double width
   int tex = b->vt->tex_create(b, pw, ph);
   if (tex < 0) return -1;
   int gpu = gpu_raster_on();
-  int done;
-  if (gpu) {
-    done = gpu_raster_frame(tex, scale, pw, ph);
-    if (!done) {
-      b->vt->tex_destroy(b, tex);
-      return -1;
-    }
-  } else {
-    done = composite_frame_into(b, tex, scale, pw, ph);
-  }
+  int drew_gpu = gpu && gpu_raster_frame(tex, scale, pw, ph);
+  // A frame the GPU scene cannot express (a keyless canvas/video fallback, a walk failure) takes
+  // the existing compositor, exactly as the window and headless paths do.
+  int done = drew_gpu ? 1 : composite_frame_into(b, tex, scale, pw, ph);
   unsigned char *out = NULL;
   int ok = 0;
   if (done) {
     out = (unsigned char *)malloc((size_t)pw * 4u * (size_t)ph);
     int read = 0;
     if (out != NULL) {
-      read = gpu ? gpu_raster_readback(tex, out, pw * 4)
-                 : b->vt->readback(b, -1, (CompRect){0, 0, pw, ph}, out, pw * 4);
+      read = drew_gpu ? gpu_raster_readback(tex, out, pw * 4)
+                      : b->vt->readback(b, -1, (CompRect){0, 0, pw, ph}, out, pw * 4);
     }
     if (read) ok = write_rgba_png(path, path_len, pw, ph, out);
   }

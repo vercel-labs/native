@@ -302,24 +302,16 @@ int gpu_scene_build(GpuScene *s, GpuMetal *gpu, double scale, int pw, int ph, ui
   // image quad uses this entry.
   if (gpu_scene_clip(s, 0, 0, pw, ph) != 0) return 0;
 
-  CompWalk *walk = (CompWalk *)malloc(sizeof(CompWalk));
-  if (walk == NULL) return 0;
+  // One walk buffer for the process: a frame must not allocate it again.
+  static CompWalk walk;
   comp_walk_set_mask_split(0);
-  int ok = comp_walk_nested(&METAL_CHUNK_SOURCE, NULL, scale, walk);
-  if (!ok) {
-    free(walk);
-    return 0;
-  }
-  for (int i = 0; i < walk->count; i++) {
-    const CompWalkChunk *c = &walk->chunks[i];
+  if (!comp_walk_nested(&METAL_CHUNK_SOURCE, NULL, scale, &walk)) return 0;
+  for (int i = 0; i < walk.count; i++) {
+    const CompWalkChunk *c = &walk.chunks[i];
     if (c->count <= 0) continue;
     if (scene_chunk_quads(s, c, pw, ph)) continue;
-    if (!scene_chunk_fallback(s, gpu, c, pw, ph)) {
-      free(walk);
-      return 0;
-    }
+    if (!scene_chunk_fallback(s, gpu, c, pw, ph)) return 0;
   }
-  free(walk);
   return 1;
 }
 
@@ -329,6 +321,7 @@ int gpu_raster_frame(int target, double scale, int pw, int ph) {
   if (b == NULL) return 0;
   if (g_gpu_metal == NULL) {
     g_gpu_metal = gpu_metal_create(b, (__bridge void *)g_metal_layer);
+    if (g_gpu_metal != NULL) atexit(gpu_raster_shutdown);
   }
   if (g_gpu_metal == NULL) return 0;
   // Begin the frame first: the scene build touches fallback textures, whose LRU stamps carry the
@@ -346,6 +339,14 @@ int gpu_raster_frame(int target, double scale, int pw, int ph) {
   gpu_metal_end_frame(g_gpu_metal);
   gpu_metal_fallback_end_frame(g_gpu_metal);
   return 1;
+}
+
+void gpu_raster_shutdown(void) {
+  if (g_gpu_metal != NULL) {
+    gpu_metal_destroy(g_gpu_metal);
+    g_gpu_metal = NULL;
+  }
+  gpu_scene_destroy(&g_gpu_scene);
 }
 
 int gpu_raster_readback(int target, unsigned char *out, int stride) {

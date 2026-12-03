@@ -102,6 +102,8 @@ int gpu_scene_build(GpuScene *scene, GPU_METAL_PTR gpu, double scale, int pw, in
 int gpu_raster_frame(int target, double scale, int pw, int ph);
 /** Reads the last GPU frame drawn into `target` back as straight RGBA8, rows top down. */
 int gpu_raster_readback(int target, unsigned char *out, int stride);
+/** Releases the rasterizer's Metal state and scene buffers (window close, process exit). */
+void gpu_raster_shutdown(void);
 
 #ifdef __cplusplus
 }

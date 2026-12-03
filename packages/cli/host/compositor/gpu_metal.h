@@ -42,8 +42,9 @@ void gpu_metal_cancel_frame(GpuMetal *m);
 int gpu_metal_readback(GpuMetal *m, int target, unsigned char *out, int stride);
 
 /** The fallback texture for `key`, uploading `rgba` on a miss. Answers a backend texture id, or
- *  -1 when the cache is full. Textures not touched for GPU_FALLBACK_IDLE_FRAMES are freed at the
- *  end of a frame. */
+ *  -1 when the cache cannot grow. The cache is capped at 64 MB and evicts the least-recently-used
+ *  entries the current frame did not use; entries idle for GPU_FALLBACK_IDLE_FRAMES are dropped
+ *  even under the cap. */
 #define GPU_FALLBACK_IDLE_FRAMES 60
 int gpu_metal_fallback_texture(GpuMetal *m, uint64_t key, const unsigned char *rgba, int w, int h);
 /** Marks the start/end of a frame's fallback cache use, for the LRU. */

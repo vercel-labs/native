@@ -151,25 +151,43 @@ int gpu_metal_begin_frame(GpuMetal *m) {
 
 void gpu_metal_fallback_begin_frame(GpuMetal *m) { (void)m; }
 
-/** Drops cached fallback textures whose frame is long past, when the cache is over budget. */
+/** Removes one cache entry and its texture. */
+static void gpu_fallback_remove(GpuMetal *m, NSUInteger i) {
+  int tex = m->fbTex[i].intValue;
+  size_t bytes = (size_t)m->fbW[i].intValue * (size_t)m->fbH[i].intValue * 4u;
+  if (tex >= 0) m->backend->vt->tex_destroy(m->backend, tex);
+  m->fbBytes = m->fbBytes > bytes ? m->fbBytes - bytes : 0;
+  [m->fbKey removeObjectAtIndex:i];
+  [m->fbTex removeObjectAtIndex:i];
+  [m->fbW removeObjectAtIndex:i];
+  [m->fbH removeObjectAtIndex:i];
+  [m->fbUsed removeObjectAtIndex:i];
+}
+
+/** Enforces the 64 MB cap: evicts the least-recently-used entries that this frame does not use.
+ *  An entry the current frame did use stays, since a command buffer may still sample it; the next
+ *  frame evicts it once it is cold. */
 void gpu_metal_fallback_end_frame(GpuMetal *m) {
   if (m == NULL) return;
-  if (m->fbBytes <= GPU_FALLBACK_BUDGET_BYTES) return;
-  for (NSUInteger i = 0; i < m->fbTex.count && m->fbBytes > GPU_FALLBACK_BUDGET_BYTES;) {
+  while (m->fbBytes > GPU_FALLBACK_BUDGET_BYTES) {
+    NSUInteger pick = NSNotFound;
+    uint64_t oldest = UINT64_MAX;
+    for (NSUInteger i = 0; i < m->fbUsed.count; i++) {
+      uint64_t used = m->fbUsed[i].unsignedLongLongValue;
+      if (used == m->frameSeq) continue; // in this frame's scene
+      if (used < oldest) { oldest = used; pick = i; }
+    }
+    if (pick == NSNotFound) break; // every byte belongs to the frame being drawn
+    gpu_fallback_remove(m, pick);
+  }
+  // Under the cap, entries no frame has used for a while still go.
+  for (NSUInteger i = 0; i < m->fbUsed.count;) {
     uint64_t used = m->fbUsed[i].unsignedLongLongValue;
-    if (m->frameSeq - used <= GPU_FALLBACK_IDLE_FRAMES) {
-      i++;
+    if (used != m->frameSeq && m->frameSeq - used > GPU_FALLBACK_IDLE_FRAMES) {
+      gpu_fallback_remove(m, i);
       continue;
     }
-    int tex = m->fbTex[i].intValue;
-    size_t bytes = (size_t)m->fbW[i].intValue * (size_t)m->fbH[i].intValue * 4u;
-    if (tex >= 0) m->backend->vt->tex_destroy(m->backend, tex);
-    m->fbBytes = m->fbBytes > bytes ? m->fbBytes - bytes : 0;
-    [m->fbKey removeObjectAtIndex:i];
-    [m->fbTex removeObjectAtIndex:i];
-    [m->fbW removeObjectAtIndex:i];
-    [m->fbH removeObjectAtIndex:i];
-    [m->fbUsed removeObjectAtIndex:i];
+    i++;
   }
 }
 
