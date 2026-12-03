@@ -1189,3 +1189,25 @@ int mt_presenter_active(CompBackend *b) {
 CompBackend *comp_metal_backend(void) { return mt_backend_with_layer(NULL); }
 
 CompBackend *comp_metal_backend_for_layer(void *layer) { return mt_backend_with_layer(layer); }
+
+id<MTLDevice> mt_backend_device(CompBackend *b) {
+  MtBackend *m = b != NULL ? impl_of(b) : nil;
+  return m.device;
+}
+
+id<MTLCommandQueue> mt_backend_queue(CompBackend *b) {
+  MtBackend *m = b != NULL ? impl_of(b) : nil;
+  return m.queue;
+}
+
+id<MTLTexture> mt_backend_texture(CompBackend *b, int tex) {
+  MtBackend *m = b != NULL ? impl_of(b) : nil;
+  return m != nil ? mt_texture(m, tex) : nil;
+}
+
+id<MTLRenderPipelineState> mt_backend_pipeline(CompBackend *b, const char *name) {
+  MtBackend *m = b != NULL ? impl_of(b) : nil;
+  int at = native_shader_pipeline_index(name);
+  if (m == nil || at < 0 || (NSUInteger)at >= m.pipelines.count) return nil;
+  return m.pipelines[(NSUInteger)at];
+}

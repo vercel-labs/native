@@ -42,7 +42,15 @@ int mt_draw_quad_masked(CompBackend *backend, int content, int mask, CompRect sr
                         const CompMatrix *matrix, float opacity, const CompRect *clip);
 
 #ifdef __OBJC__
+#import <Metal/Metal.h>
 @class MTLTexture;
+
+/** The backend's device, queue, a texture by id, and a pipeline by manifest name. The GPU
+ *  rasterizer shares them so its targets and the window's drawable belong to one device. */
+id<MTLDevice> mt_backend_device(CompBackend *b);
+id<MTLCommandQueue> mt_backend_queue(CompBackend *b);
+id<MTLTexture> mt_backend_texture(CompBackend *b, int tex);
+id<MTLRenderPipelineState> mt_backend_pipeline(CompBackend *b, const char *name);
 #endif
 
 /** One shape of a canvas batch, as sdf_vertex and sdf_fragment read it. Local space is the space
