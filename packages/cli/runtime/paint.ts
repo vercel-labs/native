@@ -3337,6 +3337,11 @@ function paintCullByInk(el: Node): boolean {
   for (let p: Node | null = el.parentElement; p !== null; p = p.parentElement) {
     if (p instanceof Element && isScrollContainer(p)) culledScrollers.add(p);
   }
+  // The document's own scroll moves the viewport's content without a repaint, whatever the root's
+  // overflow says, and a skipped box is recorded in that content: a scroll of the root has to
+  // paint the page again, as a scroll of any other container does.
+  const root = el.ownerDocument === null ? null : el.ownerDocument.documentElement;
+  if (root !== null) culledScrollers.add(root);
   cullSeen++;
   return true;
 }
