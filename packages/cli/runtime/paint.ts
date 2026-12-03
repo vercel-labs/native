@@ -3198,6 +3198,8 @@ function paintsInsideBox(el: Node): boolean {
   const name = el.localName;
   if (name === "img" || name === "canvas" || name === "video" || name === "svg" ||
       name === "input" || name === "select" || name === "textarea") return false;
+  // A border image paints past the border box by its outset.
+  if (el.sv[P.P_BORDER_IMAGE_SOURCE] !== -1) return false;
   // Text that outgrows its box is drawn past the box's edge.
   if (el.naturalW > el.w + 0.5 || el.naturalH > el.h + 0.5) return false;
   return true;
@@ -3234,6 +3236,8 @@ function computeFits(el: Node): boolean {
   if (hasClipPath(el) || hasMask(el) || willChangeBits(el) !== 0) return false;
   if (boxShadows(el).length > 0 || textShadows(el).length > 0) return false;
   if (el.sv[P.P_OUTLINE_STYLE] !== 0 && el.sv[P.P_OUTLINE_WIDTH] > 0) return false;
+  // A border image paints past the border box by its outset.
+  if (el.sv[P.P_BORDER_IMAGE_SOURCE] !== -1) return false;
   const name = el.localName;
   if (name === "img" || name === "canvas" || name === "video" || name === "svg" ||
       name === "input" || name === "select" || name === "textarea") return false;
@@ -3318,7 +3322,10 @@ function paintCullByInk(el: Node): boolean {
   if (el.vtext !== 0) return false;
   if (hasTransform(el) || effectKind(el) !== 0 || willChangeBits(el) !== 0) return false;
   if (hasClipPath(el) || hasMask(el)) return false;
-  if (el.sv[P.P_BORDER_IMAGE_SOURCE] >= 0) return false;
+  // A border image is not part of the ink's bound: it paints past the border box by its outset,
+  // into the clip if the outset reaches. Any source but -1 is a border image — a gradient's id is
+  // negative and its unit is not U_NONE, so neither a non-negative test nor hasBorderImage() sees it.
+  if (el.sv[P.P_BORDER_IMAGE_SOURCE] !== -1) return false;
   const name = el.localName;
   if (name === "img" || name === "canvas" || name === "video" || name === "svg" ||
       name === "input" || name === "select" || name === "textarea") return false;
