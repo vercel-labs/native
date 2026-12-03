@@ -1586,6 +1586,7 @@ export function appendedSubtreeStylesAlone(): boolean {
   for (let r = 0; ok && r < tables.chainHas.length; r++) {
     for (const l of tables.chainHas[r]) if (l.length > 0) ok = false;
   }
+  if (ok && ofFilterMentions(":has(")) ok = false;
   for (let r = 0; ok && r < tables.rulePseudo.length; r++) {
     const p = tables.rulePseudo[r];
     if (p === P.PE_SCROLL_MARKER || p === P.PE_SCROLL_MARKER_GROUP || p === P.PE_TARGET_TEXT) ok = false;
@@ -1623,6 +1624,9 @@ export function subtreeRestyleReach(): number {
     for (let r = 0; ok && r < tables.chainHas.length; r++) {
       for (const l of tables.chainHas[r]) if (l.length > 0) ok = false;
     }
+    // A :has() inside an "of S" filter asks the same question of a sibling's subtree: a change
+    // below a sibling can move its match, and only a page pass sees the ancestors it moves.
+    if (ok && ofFilterMentions(":has(")) ok = false;
     for (let r = 0; ok && r < tables.rulePseudo.length; r++) {
       const p = tables.rulePseudo[r];
       if (p === P.PE_SCROLL_MARKER || p === P.PE_SCROLL_MARKER_GROUP || p === P.PE_TARGET_TEXT) ok = false;
@@ -1768,12 +1772,47 @@ export function refreshTextRunDependence(): void {
   textRunDependence.affectSelectors = textRunsAffectSelectors();
 }
 
+/**
+ * Whether any "of S" filter's selector text mentions `needle` (":empty", ":has("). The filters
+ * are selector text, so the check reads the text; an occurrence inside :not() or :has() is the
+ * same text.
+ */
+function ofFilterMentions(needle: string): boolean {
+  const has = (texts: readonly string[]): boolean => {
+    for (const t of texts) if (t.indexOf(needle) >= 0) return true;
+    return false;
+  };
+  for (let r = 0; r < tables.ruleNthStartOf.length; r++) if (has(tables.ruleNthStartOf[r])) return true;
+  for (let r = 0; r < tables.ruleNthEndOf.length; r++) if (has(tables.ruleNthEndOf[r])) return true;
+  for (let r = 0; r < tables.chainNthStartOf.length; r++) {
+    for (const link of tables.chainNthStartOf[r]) if (has(link)) return true;
+  }
+  for (let r = 0; r < tables.chainNthEndOf.length; r++) {
+    for (const link of tables.chainNthEndOf[r]) if (has(link)) return true;
+  }
+  for (let r = 0; r < tables.ruleNots.length; r++) if (has(tables.ruleNots[r])) return true;
+  for (let r = 0; r < tables.chainNots.length; r++) {
+    for (const nots of tables.chainNots[r]) if (has(nots)) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether an "of S" filter reads emptiness. `:nth-child(1 of :empty)` names the first empty
+ * sibling, so a text edit that starts or stops making one element empty moves the answer for its
+ * siblings: the page has to be restyled for the edit like any other :empty page.
+ */
+function ofFilterReadsText(): boolean {
+  return ofFilterMentions(":empty");
+}
+
 function textRunsAffectSelectors(): boolean {
   if (textSelectors < 0) {
     // Only a rule that reads the text can change its answer when the text of a box changes:
     // `:empty` (on the subject or an ancestor), a `:has()` argument (`:has(:empty)` reaches the
-    // text below), and `::first-letter` / `::first-line`, which are computed from it. Counters
-    // and `:nth-child(… of S)` count elements, not text, so a text edit leaves them alone.
+    // text below), `::first-letter` / `::first-line`, which are computed from it, and an `of S`
+    // filter whose S reads emptiness (checked below). Counters count elements, not text, so a
+    // text edit leaves them alone.
     let why = "";
     for (let r = 0; why === "" && r < tables.ruleEmpty.length; r++) if (tables.ruleEmpty[r]) why = ":empty";
     for (let r = 0; why === "" && r < tables.chainEmpty.length; r++) {
@@ -1788,6 +1827,9 @@ function textRunsAffectSelectors(): boolean {
       if (p === P.PE_FIRST_LETTER) why = "::first-letter";
       else if (p === P.PE_FIRST_LINE) why = "::first-line";
     }
+    // An "of S" filter counts elements, but S itself can read emptiness: `:nth-child(1 of
+    // :empty)` moves to the next sibling when one stops being empty.
+    if (why === "" && ofFilterReadsText()) why = "of :empty";
     textSelectors = why !== "" ? 1 : 0;
   }
   return textSelectors === 1;
