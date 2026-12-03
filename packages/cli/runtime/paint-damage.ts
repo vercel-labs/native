@@ -223,7 +223,9 @@ export function computeDamage(): void {
     }
     const rect = before === null ? now : union(before, now);
     rects.push(rect);
-    addFollowingSiblingDamage(node, rects);
+    // A box that moved or resized moves the in-flow boxes after it; one whose bounds are the
+    // same paints in place and leaves its siblings where they were.
+    if (before === null || !sameBounds(before, now)) addFollowingSiblingDamage(node, rects);
     addScrollbarDamage(node, rects);
     // The changed box paints in full, and every ancestor paints its own box, whatever their
     // recorded ink covered: a box that grew past its old bounds still has to draw the new part.
@@ -280,6 +282,11 @@ function addFollowingSiblingDamage(node: Node, rects: number[][]): void {
     child = parent;
     parent = parent.parentElement;
   }
+}
+
+/** Whether two paint bounds are the same rectangle. */
+function sameBounds(a: number[], b: number[]): boolean {
+  return a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3];
 }
 
 /** Whether `parent` lays out anything in flow after `child`. */

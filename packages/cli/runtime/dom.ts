@@ -13059,7 +13059,8 @@ export function setFocus(el: Element | null, visible?: boolean): void {
         el.state = ring ? el.state | P.S_FOCUS_VISIBLE : el.state & ~P.S_FOCUS_VISIBLE;
         if (el.state !== was) restyleForState(el, P.S_FOCUS_VISIBLE);
       }
-      invalidatePaint();
+      // Only the ring's own box changed, so the repaint stays inside the focused element.
+      markPaintDirty(el);
     }
     return;
   }
@@ -13084,7 +13085,8 @@ export function setFocus(el: Element | null, visible?: boolean): void {
   // A blur handler may have focused something else; a browser keeps that focus, and the call
   // that lost it in passing does not take it back.
   if (prev !== null && focusState.el !== null) {
-    invalidatePaint();
+    markPaintDirty(prev);
+    if (focusState.el !== prev) markPaintDirty(focusState.el);
     return;
   }
   // A focusout handler may have taken the element out of the page: a browser leaves the document
@@ -13092,7 +13094,7 @@ export function setFocus(el: Element | null, visible?: boolean): void {
   if (el !== null && !el.isConnected) {
     focusState.el = null;
     if (focusChangedHook !== null) focusChangedHook();
-    invalidatePaint();
+    if (prev !== null) markPaintDirty(prev);
     return;
   }
   if (el !== null) {
@@ -13114,7 +13116,9 @@ export function setFocus(el: Element | null, visible?: boolean): void {
     dispatch(trusted(new FocusEvent("focusin", { bubbles: true, composed: true, relatedTarget: prev })), el);
   }
   if (focusChangedHook !== null) focusChangedHook();
-  invalidatePaint();
+  // A focus move repaints the two rings, not the page: each element's own box carries its ring.
+  if (prev !== null) markPaintDirty(prev);
+  if (el !== null) markPaintDirty(el);
 }
 
 // ---------------------------------------------------------------------------

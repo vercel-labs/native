@@ -1764,19 +1764,25 @@ export function refreshTextRunDependence(): void {
 
 function textRunsAffectSelectors(): boolean {
   if (textSelectors < 0) {
-    let found = tables.counterItems.length > 0;
-    for (let r = 0; !found && r < tables.ruleEmpty.length; r++) if (tables.ruleEmpty[r]) found = true;
-    for (let r = 0; !found && r < tables.chainEmpty.length; r++) {
-      for (const empty of tables.chainEmpty[r]) if (empty) found = true;
+    // Only a rule that reads the text can change its answer when the text of a box changes:
+    // `:empty` (on the subject or an ancestor), a `:has()` argument (`:has(:empty)` reaches the
+    // text below), and `::first-letter` / `::first-line`, which are computed from it. Counters
+    // and `:nth-child(… of S)` count elements, not text, so a text edit leaves them alone.
+    let why = "";
+    for (let r = 0; why === "" && r < tables.ruleEmpty.length; r++) if (tables.ruleEmpty[r]) why = ":empty";
+    for (let r = 0; why === "" && r < tables.chainEmpty.length; r++) {
+      for (const empty of tables.chainEmpty[r]) if (empty) why = "chain :empty";
     }
-    for (let r = 0; !found && r < tables.ruleHas.length; r++) if (tables.ruleHas[r].length > 0) found = true;
-    for (let r = 0; !found && r < tables.chainHas.length; r++) {
-      for (const has of tables.chainHas[r]) if (has.length > 0) found = true;
+    for (let r = 0; why === "" && r < tables.ruleHas.length; r++) if (tables.ruleHas[r].length > 0) why = ":has()";
+    for (let r = 0; why === "" && r < tables.chainHas.length; r++) {
+      for (const has of tables.chainHas[r]) if (has.length > 0) why = "chain :has()";
     }
-    for (let r = 0; !found && r < tables.ruleNthStartOf.length; r++) {
-      for (const f of tables.ruleNthStartOf[r]) if (f !== "") found = true;
+    for (let r = 0; why === "" && r < tables.rulePseudo.length; r++) {
+      const p = tables.rulePseudo[r];
+      if (p === P.PE_FIRST_LETTER) why = "::first-letter";
+      else if (p === P.PE_FIRST_LINE) why = "::first-line";
     }
-    textSelectors = found ? 1 : 0;
+    textSelectors = why !== "" ? 1 : 0;
   }
   return textSelectors === 1;
 }
