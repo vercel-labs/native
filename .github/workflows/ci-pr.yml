@@ -17,7 +17,8 @@ permissions:
   actions: read
 
 concurrency:
-  group: ci-pr-${{ github.event.pull_request.number || github.ref }}
+  # One group per pull request: a newer commit cancels the older run of the same PR only.
+  group: ci-pr-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -187,7 +188,7 @@ jobs:
           path: ${{ runner.temp }}/scriptc-cache
           key: scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}
           restore-keys: |
-            scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-
+            scriptc-${{ runner.os }}-
       - name: Run this shard's compiled tests
         working-directory: packages/cli
         env:
@@ -204,7 +205,7 @@ jobs:
     # Across the last 16 pull request runs the shards that finished took 15.3-27.0 minutes
     # (median 21.4, p90 24.1), while shards cut at the thirty-minute cap had not finished.
     # Forty-five minutes is half again the thirty-minute cap and leaves the slowest observed
-    # shard room.
+    # shard room. The cap still bounds the lane: a timeout cancels it and fails ci-pr.
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -245,7 +246,7 @@ jobs:
           path: ${{ runner.temp }}/scriptc-cache
           key: scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}
           restore-keys: |
-            scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-
+            scriptc-${{ runner.os }}-
       # The gate and its helpers come from the base branch, as the plan's selection does: a pull
       # request that edits scripts/ci cannot change what checks it. A file the pull request adds
       # under scripts/ci is left in place, so a helper it needs still runs. Workflow edits are not
@@ -259,18 +260,15 @@ jobs:
           git fetch --no-tags --depth=1 origin "refs/heads/$BASE_REF:refs/remotes/origin/$BASE_REF"
           git checkout "origin/$BASE_REF" -- scripts/ci
       - name: Fetch the latest WPT baselines
-        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p "$RUNNER_TEMP/wpt-baseline"
-          for prefix in wpt-results-linux wpt-chrome-baseline; do
-            id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" \
-              --jq "[.artifacts[] | select(.name | startswith(\"$prefix\"))][0].id")
-            [ -n "$id" ] || continue
-            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/$prefix.zip"
-            unzip -q -o "$RUNNER_TEMP/$prefix.zip" -d "$RUNNER_TEMP/wpt-baseline"
-          done
+          node scripts/ci/wpt-baseline.mjs --repo "$GITHUB_REPOSITORY" --branch next \
+            --workflow ci-next.yml --prefix wpt-results-linux --name wpt-results-linux.json \
+            --out "$RUNNER_TEMP/wpt-baseline"
+          node scripts/ci/wpt-baseline.mjs --repo "$GITHUB_REPOSITORY" --branch next \
+            --workflow ci-next.yml --prefix wpt-chrome-baseline --out "$RUNNER_TEMP/wpt-baseline" --optional
       - name: Run this shard of WPT
         working-directory: packages/cli
         env:
@@ -352,7 +350,7 @@ jobs:
           path: ${{ runner.temp }}/scriptc-cache
           key: scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}
           restore-keys: |
-            scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-
+            scriptc-${{ runner.os }}-
       - name: Build and run this shard's examples
         working-directory: packages/cli
         env:
