@@ -617,7 +617,14 @@ export class WebSocket {
       this.dispatchEvent(new MessageEvent("message", { data: text, origin: this.endpoint === null ? "" : this.endpoint.origin }));
       return;
     }
-    const data = this.binary === "arraybuffer" ? plainArrayBuffer(bytes) : new Blob([plainBytes(bytes)], { type: "" });
+    // Each arm keeps its own concrete type: a union of an ArrayBuffer and a Blob would hold the
+    // value as a checked-dynamic local.
+    if (this.binary === "arraybuffer") {
+      const data = plainArrayBuffer(bytes);
+      this.dispatchEvent(new MessageEvent("message", { data, origin: this.endpoint === null ? "" : this.endpoint.origin }));
+      return;
+    }
+    const data = new Blob([plainBytes(bytes)], { type: "" });
     this.dispatchEvent(new MessageEvent("message", { data, origin: this.endpoint === null ? "" : this.endpoint.origin }));
   }
 
