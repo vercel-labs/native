@@ -1757,6 +1757,7 @@ export class StyleDeclaration {
     // serializes it that way. The duration stays: it is the shorthand's first time, so a layer
     // always writes it.
     const isTransition = ids.indexOf(P.P_TRANSITION_BEHAVIOR) >= 0;
+    const durationAt = ids.indexOf(P.P_TRANSITION_DURATION);
     const timingAt = ids.indexOf(P.P_TRANSITION_TIMING_FUNCTION);
     const delayAt = ids.indexOf(P.P_TRANSITION_DELAY);
     const behaviorAt = ids.indexOf(P.P_TRANSITION_BEHAVIOR);
@@ -1768,6 +1769,12 @@ export class StyleDeclaration {
         const items = lists[k];
         const item = items[i % items.length];
         if (isTransition) {
+          // A zero duration goes too, unless the layer has a delay: the shorthand's first time
+          // is always the duration, so `opacity 0s 1s` needs the `0s` to parse.
+          if (k === durationAt && item === 0) {
+            const delayItems = lists[delayAt];
+            if (delayItems[i % delayItems.length] === 0) continue;
+          }
           if (k === timingAt && item === P.TF_EASE) continue;
           if (k === delayAt && item === 0) continue;
           if (k === behaviorAt && item === P.TB_NORMAL) continue;
