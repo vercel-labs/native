@@ -3305,6 +3305,12 @@ function layoutMark(): number {
 function paintCullByInk(el: Node): boolean {
   if (cullIdle || !cullingOn() || !damage.full || cullBlocked > 0 || scrollDepth > 0) return false;
   if (!(el instanceof Element)) return false;
+  const ink = lastInkFor(el);
+  if (ink === undefined || ink === null) return false;
+  // The common case: the box reaches the clip, so it paints and nothing more is looked at. On a
+  // page whose boxes all reach the clip (a scene that fills the window) this is the whole cost of
+  // the cull — one ink lookup and four comparisons per box.
+  if (reachesClip(ink[0], ink[1], ink[2], ink[3], activeClip())) return false;
   // What the ink pass cannot bound, or what the compositor can move without a repaint, is
   // painted wherever it says it is: a turned box, a transform, effect or will-change layer, a
   // clip or mask, a border image that may outset past the box, and replaced content or a control
@@ -3316,10 +3322,6 @@ function paintCullByInk(el: Node): boolean {
   const name = el.localName;
   if (name === "img" || name === "canvas" || name === "video" || name === "svg" ||
       name === "input" || name === "select" || name === "textarea") return false;
-  const ink = lastInkFor(el);
-  if (ink === undefined || ink === null) return false;
-  // The common case: the box reaches the clip, so it paints and nothing else is needed.
-  if (reachesClip(ink[0], ink[1], ink[2], ink[3], activeClip())) return false;
   // A box inside a scroll container carries that container's scroll transform (a positioned box
   // takes it when it is painted), so a later scroll can move it into view without a repaint. The
   // containers that hold a skipped box are remembered, and a scroll of one paints the page again
