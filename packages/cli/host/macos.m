@@ -257,6 +257,10 @@ static double g_caret_x = 0, g_caret_y = 0, g_caret_w = 1, g_caret_h = 16;
 static NSArray<NSString *> *g_drop_files = nil;
 static int g_drop_pending = 0;
 static NSMutableDictionary<NSString *, NSFont *> *g_fonts = nil;
+// Newest last; a page keeps at most 256 resolved fonts alive, as an animated axis can ask for a
+// new size/weight pair every frame.
+static NSMutableArray<NSString *> *g_font_order = nil;
+#define FONT_CACHE_MAX 256
 
 // Filled in with the line, font and metric caches below; registration and reset drop them.
 static void clear_text_caches(void);
@@ -463,6 +467,8 @@ int32_t host_register_font_named(const uint8_t *name, size_t name_len, double fa
 // The language the text is in, as a BCP 47 tag: the system's own fallback follows it, so the font
 // a script gets is the one its language asks for.
 @property NSString *lang;
+// A canonical string of the resolved settings, for recognising a run registered again.
+@property NSString *key;
 @end
 @implementation HFontRun
 @end
@@ -496,6 +502,38 @@ static uint32_t axis_code(NSString *tag) {
     code = code << 8 | (c & 0xFF);
   }
   return code;
+}
+
+/** A canonical string for a run's settings, so an animation that asks for a setting it already
+ *  registered reuses the run instead of adding a new one every frame. */
+static NSString *font_run_key(HFontRun *run) {
+  NSMutableString *key = [NSMutableString stringWithFormat:@"s%d|t%.4f|k%d|a%.4f|p%d|g%@|",
+    run.synth, run.stretch, run.kerning, run.adjust, run.palette, run.lang];
+  NSMutableArray *features = [NSMutableArray array];
+  for (NSDictionary *f in run.features) {
+    [features addObject:[NSString stringWithFormat:@"%@=%d",
+      f[(__bridge id)kCTFontOpenTypeFeatureTag],
+      [f[(__bridge id)kCTFontOpenTypeFeatureValue] intValue]]];
+  }
+  [features sortUsingSelector:@selector(compare:)];
+  [key appendFormat:@"f%@|", [features componentsJoinedByString:@","]];
+  for (NSNumber *axis in [[run.variations allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
+    [key appendFormat:@"v%u=%.4f,", axis.unsignedIntValue,
+      [run.variations[axis] doubleValue]];
+  }
+  [key appendString:@"|"];
+  for (NSNumber *entry in [[run.paletteColors allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
+    CGColorRef c = (__bridge CGColorRef)run.paletteColors[entry];
+    size_t n = c != NULL ? CGColorGetNumberOfComponents(c) : 0;
+    const CGFloat *comp = n > 0 ? CGColorGetComponents(c) : NULL;
+    if (comp != NULL) {
+      [key appendFormat:@"%d=%.4f,%.4f,%.4f,%.4f;", entry.intValue, comp[0], comp[n > 1 ? 1 : 0],
+        comp[n > 2 ? 2 : 0], comp[n > 3 ? 3 : 0]];
+    }
+  }
+  [key appendString:@"|"];
+  for (HFontFallback *fb in run.cascade) [key appendFormat:@"c%d=%d,", fb.family, fb.palette];
+  return key;
 }
 
 double host_register_features(const uint8_t *spec, size_t spec_len) {
@@ -615,6 +653,9 @@ double host_register_features(const uint8_t *spec, size_t spec_len) {
         NSString *tag = [pair substringToIndex:eq.location];
         NSString *v = [pair substringFromIndex:eq.location + 1];
         if (tag.length != 4) continue;
+        // The values stay exact: the raster path renders them as it does today. An axis that
+        // moves continuously is handled by reusing a run whose settings already match and by the
+        // bounded font cache, not by rounding the value the text is drawn with.
         if (variations) axes[@(axis_code(tag))] = @(v.doubleValue);
         else {
           [settings addObject:@{
@@ -625,6 +666,10 @@ double host_register_features(const uint8_t *spec, size_t spec_len) {
       }
       if (variations) run.variations = axes;
       else run.features = settings;
+    }
+    run.key = font_run_key(run);
+    for (NSUInteger i = 0; i < g_font_runs.count; i++) {
+      if ([g_font_runs[i].key isEqualToString:run.key]) return (double)(i + 1);
     }
     [g_font_runs addObject:run];
     return (double)g_font_runs.count;
@@ -756,6 +801,7 @@ void host_reset_fonts(void) {
   g_raster_epoch++;
   if (g_faces) [g_faces removeAllObjects];
   if (g_fonts) [g_fonts removeAllObjects];
+  if (g_font_order) [g_font_order removeAllObjects];
   if (g_entry_fonts) [g_entry_fonts removeAllObjects];
   if (g_fake_bold) [g_fake_bold removeAllObjects];
   if (g_fake_italic) [g_fake_italic removeAllObjects];
@@ -1249,6 +1295,15 @@ static NSFont *font_for(double size, double weight) {
     g_fake_bold[key] = @(fakeBold);
     g_fake_italic[key] = @(fakeItalic);
     g_fonts[key] = f;
+    if (!g_font_order) g_font_order = [NSMutableArray array];
+    [g_font_order addObject:key];
+    while (g_font_order.count > FONT_CACHE_MAX) {
+      NSString *old = g_font_order[0];
+      [g_font_order removeObjectAtIndex:0];
+      [g_fonts removeObjectForKey:old];
+      [g_fake_bold removeObjectForKey:old];
+      [g_fake_italic removeObjectForKey:old];
+    }
   }
   return f;
 }
@@ -1497,7 +1552,10 @@ static CTFontRef font_ref(NSFont *f) {
   if (hit != nil) return (__bridge CTFontRef)hit;
   CTFontRef ct = CTFontCreateWithFontDescriptor((__bridge CTFontDescriptorRef)f.fontDescriptor,
                                                 f.pointSize, NULL);
-  if (ct != NULL) [cache.fonts setObject:(__bridge id)ct forKey:f];
+  if (ct != NULL) {
+    [cache.fonts setObject:(__bridge id)ct forKey:f];
+    if (cache.fonts.count > FONT_CACHE_MAX) [cache.fonts removeAllObjects];
+  }
   return ct;
 }
 
