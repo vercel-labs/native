@@ -28,12 +28,15 @@ html, body { margin: 0; width: 320px; height: 320px; background: #f7f6f3; overfl
   border-radius: 20px; background: rgba(255, 255, 255, 0.10);
   backdrop-filter: blur(10px) saturate(1.6); }
 /* A chain whose colour step comes before its blur: CSS brightens the backdrop and then blurs it,
-   which is a different picture from blurring first and brightening the result. */
+   which is a different picture from blurring first and brightening the result. The ramp is smooth
+   and the brightness clips part of it, so the two orders differ across the soft edge the clipping
+   leaves; a radius wide enough to resample the backdrop (sigma over 2 device pixels) exercises the
+   downsampled path too. */
 #under2 { position: absolute; left: 20px; top: 180px; width: 280px; height: 120px;
-  background: linear-gradient(90deg, #000000 0 50%, #ffffff 50% 100%); }
-#ordered { position: absolute; left: 40px; top: 200px; width: 240px; height: 80px;
+  background: linear-gradient(90deg, #000000 0%, #f2f2f2 100%); }
+#ordered { position: absolute; left: 20px; top: 180px; width: 280px; height: 120px;
   border-radius: 20px; background: rgba(255, 255, 255, 0.10);
-  backdrop-filter: brightness(1.8) blur(8px); }
+  backdrop-filter: brightness(2) blur(16px); }
 </style></head><body>
 <div id="under"></div><div id="glass"></div>
 <div id="under2"></div><div id="ordered"></div>

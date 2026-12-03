@@ -1054,7 +1054,8 @@ int mt_backdrop_blur(CompBackend *b, CompRect rect, const CompRect *clip,
     [enc setRenderPipelineState:m.quadPipeline];
     [enc setVertexBytes:&du length:sizeof(du) atIndex:0];
     [enc setFragmentBytes:&du length:sizeof(du) atIndex:0];
-    [enc setFragmentTexture:src atIndex:0];
+    // Whatever the pass so far has produced: the copied region, or the colour pass over it.
+    [enc setFragmentTexture:from atIndex:0];
     [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
     [enc endEncoding];
     [cb commit];
