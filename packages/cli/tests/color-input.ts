@@ -81,11 +81,15 @@ if (r.status !== 0) throw new Error(`render failed\n${r.stderr}`);
 const line = (r.stdout + r.stderr).split("\n").find((l) => l.startsWith("OUT ")) ?? "";
 const got = line.replace(/^OUT /, "");
 const field = (name: string): string => {
-  const at = got.indexOf("|" + name + "=");
+  // The first field of the line has no "|" in front of it; searching a copy that has one makes
+  // every key readable, t0 included. The search and the slice both use that copy, so their
+  // offsets agree.
+  const prefixed = "|" + got;
+  const at = prefixed.indexOf("|" + name + "=");
   if (at < 0) return "";
   const start = at + name.length + 2;
-  const end = got.indexOf("|", start);
-  return got.slice(start, end < 0 ? got.length : end);
+  const end = prefixed.indexOf("|", start);
+  return prefixed.slice(start, end < 0 ? prefixed.length : end);
 };
 const values = ["", "#ffffff", "#FFFFFF", "#0F0F0F", "#fff", "fffffff", "#gggggg", "foobar",
   " #ffffff ", "crimson", "transparent", "inherit", "currentColor", "rgb(1,1,1)",
