@@ -20,6 +20,13 @@ export const dirty = { style: true, layout: true, paint: true, composite: false 
 export const textVersion = { n: 0 };
 
 /**
+ * Scroll containers that held a box the last full paint skipped because its ink missed the clip.
+ * Their recorded content is incomplete, so a scroll of one of them paints the page again instead
+ * of moving a layer the display list only partly holds (see scrollInstant).
+ */
+export const culledScrollers: Set<Node> = new Set();
+
+/**
  * The pseudo-class state bits the app's rules ask about: the compiled tables' rule and ancestor
  * states, and every form state a runtime sheet may name. A script that changes a control's state
  * reads it to know whether a restyle is due. There is no per-element record of who cares, since
