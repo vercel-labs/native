@@ -3,8 +3,10 @@
 // element reports. The host bridge reads accessibleNode() for VoiceOver; nothing here draws.
 
 import * as P from "../shared/props.ts";
-import { Document, Element, HTMLInputElement, HTMLSelectElement, HTMLSlotElement, HTMLTextAreaElement, Node, Text, document, elementNamespace } from "./dom.ts";
+import { Document, Element, HTMLInputElement, HTMLSelectElement, HTMLSlotElement, HTMLTextAreaElement, Node, ShadowRoot, Text, document, elementNamespace } from "./dom.ts";
 import { selectPopupSerial } from "./select-popup.ts";
+import { dirty } from "./invalidation.ts";
+import { computeStyles } from "./style.ts";
 
 /** The states an accessible node reports. A null means the state doesn't apply. */
 export interface AccessibleStates {
@@ -205,6 +207,25 @@ const NAME_FROM_CONTENT = new Set([
   "switch", "tab", "tooltip", "treeitem",
 ]);
 
+/**
+ * Display and visibility are style values, and a page can ask for a name before its first style
+ * pass has run: the pending pass runs here, as a computed-style read runs it (see cssom.ts), so
+ * the hidden checks below see the page's own display and visibility.
+ */
+function flushNameStyles(el: Element): void {
+  if (!dirty.style || !el.isConnected) return;
+  let root: any = el;
+  for (;;) {
+    const parent = root.parentElement;
+    if (parent !== null) { root = parent; continue; }
+    const up = root.parentNode;
+    if (up instanceof ShadowRoot) { root = up.host; continue; }
+    break;
+  }
+  if (root === document.documentElement) dirty.style = false;
+  computeStyles(root, null);
+}
+
 /** Is the element or an ancestor hidden from the accessibility tree? */
 function hiddenToAT(el: Element): boolean {
   let n: Node | null = el;
@@ -246,6 +267,7 @@ function computeName(node: Node, recursive: boolean, visited: Element[], fromCon
   if (node.isTextNode) return node.ownText;
   if (!node.isElementNode) return "";
   const el = node as Element;
+  flushNameStyles(el);
   if (visited.indexOf(el) >= 0) return "";
   if (visited.length > 12) return "";
   visited.push(el);
@@ -315,7 +337,9 @@ function computeName(node: Node, recursive: boolean, visited: Element[], fromCon
     }
   }
 
-  if (!fromContent && (NAME_FROM_CONTENT.has(role) || tag === "summary")) {
+  // An element the tree hides keeps its role but not a name from its content: the subtree is out
+  // of the tree. A hidden node that a name references still contributes through the branch below.
+  if (!fromContent && !hiddenToAT(el) && (NAME_FROM_CONTENT.has(role) || tag === "summary")) {
     const content = flatName(contentName(el, visited));
     if (content !== "") return content;
   }
