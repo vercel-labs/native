@@ -192,9 +192,9 @@ function fnRecord(token: string): number[] | null {
       return len(args[0], 1) ? record(rec, np) : null;
     }
     if (kind === TK_PERSPECTIVE) {
-      // A perspective distance is a non-negative length (not a percentage); a negative one is
-      // invalid, and a distance under 1px draws as 1px without changing the computed value.
-      if (args.length !== 1 || !len(args[0], 1) || rec[2] === P.U_PCT || rec[1] < 0) return null;
+      // A perspective distance is a positive length (not a percentage, not zero); a distance
+      // under 1px draws as 1px without changing the computed value.
+      if (args.length !== 1 || !len(args[0], 1) || rec[2] === P.U_PCT || rec[1] <= 0) return null;
       return record(rec, np);
     }
     if (kind === TK_SCALE) {
