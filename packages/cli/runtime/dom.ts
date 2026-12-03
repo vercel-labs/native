@@ -1734,6 +1734,17 @@ function holdsPositioned(n: Node): boolean {
   for (const c of n.kids) if (holdsPositioned(c)) return true;
   return false;
 }
+/** Whether a subtree holds an element whose rules join or leave the page's cascade with it: a
+ *  <style> element or a stylesheet <link>. */
+function holdsStyleSheet(n: Node): boolean {
+  if (n instanceof Element && n.pseudoKind === P.PE_NONE) {
+    if (n.localName === "style") return true;
+    if (n.localName === "link")
+      return (n.getAttribute("rel") ?? "").toLowerCase().split(/\s+/).includes("stylesheet");
+  }
+  for (const c of n.kids) if (c.pseudoKind === P.PE_NONE && holdsStyleSheet(c)) return true;
+  return false;
+}
 function noteAttribute(target: Element, name: string, oldValue: string | null): void {
   // An attribute can move a used value an element kind depends on (an input's type, a picture's
   // source), so what display() remembered for this element is dropped.
@@ -3319,7 +3330,11 @@ export class Node extends EventTarget {
     // A transition doesn't survive the element leaving the document: it is canceled there.
     if (wasConnected) cancelTransitionOnDetach(child);
     noteStructureChange(this);
-    invalidateStyleOf(this);
+    // A sheet that leaves the document changes the cascade for every element its rules reached,
+    // and a pass rebuilds the document's sheet list only from the root: a restyle of this subtree
+    // would keep the rules the sheet had.
+    if (wasConnected && holdsStyleSheet(child)) invalidateStyle();
+    else invalidateStyleOf(this);
     return child;
   }
   replaceChild(next?: any, old?: any): Node {
