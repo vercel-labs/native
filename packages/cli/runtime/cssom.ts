@@ -45,7 +45,7 @@ import { listCss, lengthText as sharedLengthText, originRows, transformRows } fr
 import { hasTransform, individualCss, originCss, transformCss } from "./transform.ts";
 import { getSheetContent, setSheetFonts } from "./sheets.ts";
 import { setHintFonts } from "./hints.ts";
-import { ANIMATION_LONGHANDS, TRANSITION_LONGHANDS, animValueText, itemText, valueList } from "../shared/css/anim.ts";
+import { ANIMATION_LONGHANDS, TRANSITION_LONGHANDS, animRows, animValueText, itemText, valueList } from "../shared/css/anim.ts";
 
 /** One declaration held by el.style: the property it sets, and its value and unit. */
 export interface InlineDecl {
@@ -1162,6 +1162,12 @@ export interface CSSStyleDeclaration {
   removeProperty(name: string): string;
 }
 
+/** Whether a stored timing function (a row id) is the ease curve the transition shorthand omits. */
+function timingRowIsEase(item: number): boolean {
+  const row = animRows.row(item);
+  return row === null || (row.length > 0 ? row[0] : P.TF_EASE) === P.TF_EASE;
+}
+
 export class StyleDeclaration {
   get [Symbol.toStringTag](): string { return "StyleDeclaration"; }
   private el: Element;
@@ -1775,7 +1781,10 @@ export class StyleDeclaration {
             const delayItems = lists[delayAt];
             if (delayItems[i % delayItems.length] === 0) continue;
           }
-          if (k === timingAt && item === P.TF_EASE) continue;
+          // A timing function is a row id, not a kind: compare the row's own kind with ease, so
+          // a cubic-bezier, steps() or linear curve that happens to sit in the row ease uses is
+          // still written. A layer whose function is omitted re-parses as ease.
+          if (k === timingAt && timingRowIsEase(item)) continue;
           if (k === delayAt && item === 0) continue;
           if (k === behaviorAt && item === P.TB_NORMAL) continue;
         }
