@@ -14,7 +14,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { request as httpRequest } from "node:http";
 import type { ClientRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
-import { Event, MessageEvent } from "./dom.ts";
+import { Blob, Event, MessageEvent } from "./dom.ts";
 import { plainBytes } from "./bytes.ts";
 
 const CONNECTING = 0;
