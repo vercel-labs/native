@@ -54,6 +54,12 @@ static const NativeShaderPipeline kNativeShaderPipelines[] = {
   // A 2D canvas's fills, drawn straight into the canvas texture.
   { "canvas_sdf", "sdf_vertex", "sdf_fragment", MTLPixelFormatRGBA8Unorm, MTLPixelFormatInvalid, 1,
     NativeShaderBlendPremultiplied },
+  // The GPU rasterizer's solid quads (Stage A: axis-aligned fills and decoration lines).
+  { "ui_quad", "ui_quad_vertex", "ui_quad_fragment", MTLPixelFormatBGRA8Unorm, MTLPixelFormatInvalid,
+    1, NativeShaderBlendPremultiplied },
+  // The GPU rasterizer's images, including CoreGraphics fallback spans and offscreen targets.
+  { "ui_image", "ui_image_vertex", "ui_image_fragment", MTLPixelFormatBGRA8Unorm,
+    MTLPixelFormatInvalid, 1, NativeShaderBlendPremultiplied },
 };
 
 #define NATIVE_SHADER_PIPELINE_COUNT (sizeof(kNativeShaderPipelines) / sizeof(kNativeShaderPipelines[0]))

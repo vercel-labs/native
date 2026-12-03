@@ -4,6 +4,7 @@
 // the metallib the app carries, so a launch never compiles it.
 #include <metal_stdlib>
 using namespace metal;
+#include "gpu_types.h"
 
 struct Uniforms {
   float4x4 m;
@@ -281,4 +282,112 @@ fragment float4 sdf_fragment(SdfOut in [[stage_in]], const device SdfShape *shap
     cov = clamp(0.5f - (l - 1.0f) / max(length(dg), 1e-6f), 0.0f, 1.0f);
   }
   return float4(s.color.rgb * cov, s.color.a * cov);
+}
+
+// ---------------------------------------------------------------------------
+// The GPU rasterizer's pipelines (Stage A): solid axis-aligned quads and fallback image quads,
+// both indexed through the frame's GpuTransform and GpuClip tables.
+
+struct UiQuadOut {
+  float4 pos [[position]];
+  float4 rect_dev;
+  float4 color;
+  uint clip_id [[flat]];
+};
+
+static float2 ui_xform_point(const GpuTransform t, float2 p) {
+  return float2(t.m[0] * p.x + t.m[2] * p.y + t.t[0],
+                t.m[1] * p.x + t.m[3] * p.y + t.t[1]);
+}
+
+static float ui_axis_coverage(float lo, float hi, float centre) {
+  return clamp(min(centre + 0.5f, hi) - max(centre - 0.5f, lo), 0.0f, 1.0f);
+}
+
+static float ui_rect_coverage(float4 rect, float2 p) {
+  return ui_axis_coverage(rect.x, rect.x + rect.z, p.x) *
+         ui_axis_coverage(rect.y, rect.y + rect.w, p.y);
+}
+
+vertex UiQuadOut ui_quad_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
+                                const device GpuQuad *quads [[buffer(0)]],
+                                const device GpuTransform *xforms [[buffer(1)]],
+                                constant float2 &view [[buffer(3)]]) {
+  GpuQuad q = quads[iid];
+  GpuTransform x = xforms[q.xform_id];
+  float2 origin = float2(q.box[0], q.box[1]);
+  float2 size = float2(q.box[2], q.box[3]);
+  float2 p00 = ui_xform_point(x, origin);
+  float2 p10 = ui_xform_point(x, origin + float2(size.x, 0.0f));
+  float2 p01 = ui_xform_point(x, origin + float2(0.0f, size.y));
+  float2 p11 = ui_xform_point(x, origin + size);
+  float2 lo = min(min(p00, p10), min(p01, p11));
+  float2 hi = max(max(p00, p10), max(p01, p11));
+  // One and a half device pixels around the box, so the coverage ramp at a fractional edge has a
+  // fragment to land in.
+  float2 corner = float2((vid & 1u) ? 1.0f : 0.0f, (vid & 2u) ? 1.0f : 0.0f);
+  float2 p = float2(corner.x > 0.5f ? hi.x + 1.5f : lo.x - 1.5f,
+                    corner.y > 0.5f ? hi.y + 1.5f : lo.y - 1.5f);
+  UiQuadOut o;
+  o.pos = float4(p.x / view.x * 2.0f - 1.0f, 1.0f - p.y / view.y * 2.0f, 0.0f, 1.0f);
+  o.rect_dev = float4(lo, hi - lo);
+  o.color = float4(q.fill_color[0], q.fill_color[1], q.fill_color[2], q.fill_color[3]);
+  o.clip_id = q.clip_id;
+  return o;
+}
+
+fragment float4 ui_quad_fragment(UiQuadOut in [[stage_in]],
+                                 const device GpuClip *clips [[buffer(2)]]) {
+  GpuClip cl = clips[in.clip_id];
+  float cov = ui_rect_coverage(in.rect_dev, in.pos.xy);
+  cov *= ui_rect_coverage(float4(cl.rect[0], cl.rect[1], cl.rect[2] - cl.rect[0],
+                                 cl.rect[3] - cl.rect[1]), in.pos.xy);
+  return in.color * cov;
+}
+
+struct UiImageOut {
+  float4 pos [[position]];
+  float2 uv;
+  float4 tint;
+  float4 rect_dev;
+  uint clip_id [[flat]];
+  uint flags [[flat]];
+};
+
+vertex UiImageOut ui_image_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
+                                  const device GpuImage *images [[buffer(0)]],
+                                  const device GpuTransform *xforms [[buffer(1)]],
+                                  constant float2 &view [[buffer(3)]]) {
+  GpuImage im = images[iid];
+  GpuTransform x = xforms[im.xform_id];
+  float2 corner = float2((vid & 1u) ? 1.0f : 0.0f, (vid & 2u) ? 1.0f : 0.0f);
+  float2 origin = float2(im.dst_box[0], im.dst_box[1]);
+  float2 size = float2(im.dst_box[2], im.dst_box[3]);
+  float2 local = origin + corner * size;
+  float2 dev = ui_xform_point(x, local);
+  UiImageOut o;
+  o.pos = float4(dev.x / view.x * 2.0f - 1.0f, 1.0f - dev.y / view.y * 2.0f, 0.0f, 1.0f);
+  o.uv = float2(im.src_uv[0], im.src_uv[1]) +
+         corner * (float2(im.src_uv[2], im.src_uv[3]) - float2(im.src_uv[0], im.src_uv[1]));
+  o.tint = float4(im.tint[0], im.tint[1], im.tint[2], im.tint[3]);
+  o.rect_dev = float4(min(ui_xform_point(x, origin), ui_xform_point(x, origin + size)),
+                       abs(size * float2(x.scale, x.scale)));
+  o.clip_id = im.clip_id;
+  o.flags = im.flags;
+  return o;
+}
+
+fragment float4 ui_image_fragment(UiImageOut in [[stage_in]],
+                                  texture2d<float> tex [[texture(0)]],
+                                  const device GpuClip *clips [[buffer(2)]]) {
+  constexpr sampler nearest_s(coord::normalized, filter::nearest, address::clamp_to_edge);
+  constexpr sampler linear_s(coord::normalized, filter::linear, address::clamp_to_edge);
+  float4 c = (in.flags & GPU_IMAGE_LINEAR) != 0u ? tex.sample(linear_s, in.uv)
+                                                  : tex.sample(nearest_s, in.uv);
+  if ((in.flags & GPU_IMAGE_PREMULTIPLY) != 0u) c.rgb *= c.a;
+  if ((in.flags & GPU_IMAGE_OPAQUE) != 0u) c.a = 1.0f;
+  GpuClip cl = clips[in.clip_id];
+  float cov = ui_rect_coverage(float4(cl.rect[0], cl.rect[1], cl.rect[2] - cl.rect[0],
+                                      cl.rect[3] - cl.rect[1]), in.pos.xy);
+  return c * in.tint * cov;
 }

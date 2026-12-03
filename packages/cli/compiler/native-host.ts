@@ -296,11 +296,22 @@ function shaderHeader(bytes: Buffer | null, source: string): string {
  * only runs there. The app falls back to compiling the source when opening the library or building
  * its pipelines fails, which covers an app carried to an older macOS.
  */
+/** Inlines quoted includes from the shader's directory into its text. The Metal compiler opens a
+ *  file's includes by path, but `newLibraryWithSource` (the launch-time fallback) and the capture
+ *  helper receive the text alone, so the header's source must already carry the shared layouts. */
+function inlineLocalIncludes(source: string, dir: string): string {
+  return source.replace(/^[ \t]*#[ \t]*include[ \t]*"([^"]+)"[ \t]*$/gm, (line, name: string) => {
+    const path = join(dir, name);
+    if (!existsSync(path)) return line;
+    return inlineLocalIncludes(readFileSync(path, "utf8"), dir);
+  });
+}
+
 export function prepareMetalShaders(hostDir: string, buildDir: string,
                                     platform: NodeJS.Platform = process.platform): MetalShaders | null {
   if (platform !== "darwin") return null;
   const shaderPath = join(hostDir, "compositor", "shaders.metal");
-  const source = readFileSync(shaderPath, "utf8");
+  const source = inlineLocalIncludes(readFileSync(shaderPath, "utf8"), join(hostDir, "compositor"));
   const helperPath = join(hostDir, "compositor", "capture-shaders.m");
   const helperSource = readFileSync(helperPath, "utf8");
   // The helper archives the pipelines shader_manifest.h names, so a change to the manifest is a
@@ -329,11 +340,15 @@ export function prepareMetalShaders(hostDir: string, buildDir: string,
     };
   }
   mkdirSync(buildDir, { recursive: true });
+  // Both compilers get this file: its includes are already inlined, so a header the build did not
+  // precompile still compiles at launch from the source string the header carries.
+  const compiledShaderPath = join(buildDir, "shaders-inlined.metal");
+  writeFileSync(compiledShaderPath, source);
   let bytes: Buffer | null = null;
   let note = "";
   if (tools) {
     const air = join(buildDir, "native-metal-shaders.air");
-    const compiled = spawnSync("xcrun", ["--sdk", "macosx", "metal", ...METAL_TOOLCHAIN_FLAGS, "-c", shaderPath, "-o", air],
+    const compiled = spawnSync("xcrun", ["--sdk", "macosx", "metal", ...METAL_TOOLCHAIN_FLAGS, "-c", compiledShaderPath, "-o", air],
                                 { encoding: "utf8" });
     // `metallib` links the AIR the compile step wrote and takes no deployment-target flag: the
     // target is recorded in the AIR by `metal -mmacosx-version-min=14.0` above. The clang-style
@@ -362,7 +377,7 @@ export function prepareMetalShaders(hostDir: string, buildDir: string,
     const helper = spawnSync("clang", ["-fobjc-arc", "-O2", "-Wall", "-framework", "Metal", "-framework", "Foundation",
                                        helperPath, "-o", helperBin], { encoding: "utf8" });
     if (helper.status === 0 && !helper.error) {
-      const captured = spawnSync(helperBin, [shaderPath, metallibPath], { encoding: "utf8" });
+      const captured = spawnSync(helperBin, [compiledShaderPath, metallibPath], { encoding: "utf8" });
       if (captured.status === 0 && !captured.error && existsSync(metallibPath)) {
         const capturedBytes = readFileSync(metallibPath);
         if (metallibTooNew(capturedBytes)) {
