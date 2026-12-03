@@ -4264,11 +4264,22 @@ static void draw_surface_part(cairo_t *cr, cairo_surface_t *surf, double x, doub
   Box r = snapped_rect(x, y, w, h);
   if (!(r.w > 0) || !(r.h > 0) || !(sw > 0) || !(sh > 0)) return;
   double rx = r.w / sw, ry = r.h / sh;
-  cairo_pattern_t *pat = cairo_pattern_create_for_surface(surf);
+  // The pattern is the source rectangle alone, not the whole picture: the filter kernel at the
+  // rectangle's edge then clamps to that edge instead of reading the pixels beside it, which for
+  // a border image would be the neighbouring slice.
+  cairo_surface_t *part = cairo_surface_create_for_rectangle(surf, sx, sy, sw, sh);
+  if (cairo_surface_status(part) != CAIRO_STATUS_SUCCESS) {
+    cairo_surface_destroy(part);
+    part = surf;
+    cairo_surface_reference(part);
+  }
+  double ox = part == surf ? sx : 0;
+  double oy = part == surf ? sy : 0;
+  cairo_pattern_t *pat = cairo_pattern_create_for_surface(part);
   cairo_matrix_t m;
   m.xx = 1 / rx; m.yy = 1 / ry; m.xy = 0; m.yx = 0;
-  m.x0 = sx - r.x / rx;
-  m.y0 = sy - r.y / ry;
+  m.x0 = ox - r.x / rx;
+  m.y0 = oy - r.y / ry;
   cairo_pattern_set_matrix(pat, &m);
   cairo_pattern_set_filter(pat, smooth ? CAIRO_FILTER_GOOD : CAIRO_FILTER_NEAREST);
   // A scaled image's filter kernel reaches past the edge texels; a browser clamps them, so the
@@ -4282,6 +4293,7 @@ static void draw_surface_part(cairo_t *cr, cairo_surface_t *surf, double x, doub
   cairo_paint_with_alpha(cr, alpha);
   cairo_restore(cr);
   cairo_pattern_destroy(pat);
+  cairo_surface_destroy(part);
 }
 
 
