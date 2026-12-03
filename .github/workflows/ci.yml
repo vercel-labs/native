@@ -21,13 +21,16 @@ on:
   # Run the full suite by hand, for example on a release candidate.
   workflow_dispatch:
 
-# A newer push or pull-request update supersedes the run before it: the older run can no longer
-# change what the newer commit ships. A manual run is left alone, since it is the full suite on a
-# commit chosen by hand (a release candidate); release and prerelease builds keep their own
-# non-cancelling groups in their workflows.
+# A pull-request update supersedes the run before it: the older run can no longer change what the
+# newer commit ships, so it is cancelled. A push to next is the full post-merge run, and its result
+# is what the green-next tag records, so the run already under way is never cancelled partway.
+# When more pushes arrive while it runs, GitHub replaces the queued run with the newest one, so a
+# burst of merges still coalesces onto the latest commit instead of running every commit. A manual
+# run is the full suite on a commit chosen by hand (a release candidate) and is never cancelled
+# either; release and prerelease builds keep their own non-cancelling groups in their workflows.
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   checks:

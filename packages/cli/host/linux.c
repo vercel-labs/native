@@ -7030,6 +7030,86 @@ void host_canvas_clear_rect(int32_t id, double x, double y, double w, double h) 
 // --- Text -------------------------------------------------------------------
 
 /** Fills or strokes a text run at the canvas pen, condensing it into `maxWidth` when needed. */
+/**
+ * Fills the current path through an 8-bit coverage mask instead of letting Cairo composite its
+ * trapezoids straight into the target. Cairo's fill truncates the coverage blend where its mask
+ * composite rounds, so canvas text drawn in a colour the canvas already shows — text over a fill
+ * of its own colour — lands one unit low on every antialiased edge. Rasterizing the same coverage
+ * into a mask and compositing that keeps every pixel and blends with rounding.
+ *
+ * The path is left current, so a caller that falls back (see the return) can still fill it itself.
+ * Only a solid source on an image surface takes the mask: a pattern's coordinates belong to a user
+ * space the mask paint leaves, and an unbounded operator would not read a mask as coverage (canvas
+ * composite modes other than source-over, for one).
+ */
+static int canvas_fill_rounded(cairo_t *cr) {
+  if (cairo_status(cr) != CAIRO_STATUS_SUCCESS) return 0;
+  if (cairo_get_operator(cr) != CAIRO_OPERATOR_OVER) return 0;
+  cairo_pattern_t *src = cairo_get_source(cr);
+  if (src == NULL || cairo_pattern_get_type(src) != CAIRO_PATTERN_TYPE_SOLID) return 0;
+  cairo_surface_t *target = cairo_get_target(cr);
+  if (target == NULL || cairo_surface_get_type(target) != CAIRO_SURFACE_TYPE_IMAGE) return 0;
+  cairo_format_t format = cairo_image_surface_get_format(target);
+  if (format != CAIRO_FORMAT_ARGB32 && format != CAIRO_FORMAT_RGB24) return 0;
+  double ux0, uy0, ux1, uy1;
+  cairo_path_extents(cr, &ux0, &uy0, &ux1, &uy1);
+  if (!(ux1 > ux0) || !(uy1 > uy0)) return 0;
+  cairo_matrix_t m;
+  cairo_get_matrix(cr, &m);
+  double dx0 = 1e18, dy0 = 1e18, dx1 = -1e18, dy1 = -1e18;
+  double xs[2] = {ux0, ux1}, ys[2] = {uy0, uy1};
+  for (int i = 0; i < 2; i++) {
+    for (int j = 0; j < 2; j++) {
+      double X = xs[i], Y = ys[j];
+      cairo_matrix_transform_point(&m, &X, &Y);
+      if (X < dx0) dx0 = X;
+      if (X > dx1) dx1 = X;
+      if (Y < dy0) dy0 = Y;
+      if (Y > dy1) dy1 = Y;
+    }
+  }
+  long bx = (long)floor(dx0 - 1), by = (long)floor(dy0 - 1);
+  long ex = (long)ceil(dx1 + 1), ey = (long)ceil(dy1 + 1);
+  long tw = cairo_image_surface_get_width(target), th = cairo_image_surface_get_height(target);
+  if (bx < 0) bx = 0;
+  if (by < 0) by = 0;
+  if (ex > tw) ex = tw;
+  if (ey > th) ey = th;
+  long bw = ex - bx, bh = ey - by;
+  if (bw <= 0 || bh <= 0 || bw * bh > 64L * 1024 * 1024) return 0;
+  cairo_surface_t *mask = cairo_image_surface_create(CAIRO_FORMAT_A8, (int)bw, (int)bh);
+  if (cairo_surface_status(mask) != CAIRO_STATUS_SUCCESS) {
+    cairo_surface_destroy(mask);
+    return 0;
+  }
+  cairo_t *mc = cairo_create(mask);
+  if (cairo_status(mc) != CAIRO_STATUS_SUCCESS) {
+    cairo_destroy(mc);
+    cairo_surface_destroy(mask);
+    return 0;
+  }
+  cairo_matrix_t shift, nm;
+  cairo_matrix_init_translate(&shift, -(double)bx, -(double)by);
+  cairo_matrix_multiply(&nm, &m, &shift);
+  cairo_set_matrix(mc, &nm);
+  cairo_set_antialias(mc, cairo_get_antialias(cr));
+  cairo_set_fill_rule(mc, cairo_get_fill_rule(cr));
+  cairo_set_tolerance(mc, cairo_get_tolerance(cr));
+  cairo_path_t *path = cairo_copy_path(cr);
+  if (path) cairo_append_path(mc, path);
+  cairo_path_destroy(path);
+  cairo_set_source_rgba(mc, 1, 1, 1, 1);
+  cairo_fill(mc);
+  cairo_destroy(mc);
+  cairo_surface_flush(mask);
+  cairo_save(cr);
+  cairo_identity_matrix(cr);
+  cairo_mask_surface(cr, mask, (double)bx, (double)by);
+  cairo_restore(cr);
+  cairo_surface_destroy(mask);
+  return 1;
+}
+
 static void canvas_text(Canvas *c, const uint8_t *s, size_t n, double x, double y, double maxWidth,
                         int stroke) {
   cairo_t *cr = c->ctx;
@@ -7057,15 +7137,18 @@ static void canvas_text(Canvas *c, const uint8_t *s, size_t n, double x, double 
     FT_Face ft = paint_face(c->fontWeight);
     if (ft && !face_is_bold(ft, c->fontWeight)) {
       set_fill(cr, c->fillColor);
-      cairo_fill_preserve(cr);
+      if (!canvas_fill_rounded(cr)) cairo_fill_preserve(cr);
       set_fill(cr, c->fillColor);
       cairo_set_line_width(cr, c->fontSize / 24.0);
       cairo_stroke(cr);
     } else {
       set_fill(cr, c->fillColor);
-      cairo_fill(cr);
+      if (!canvas_fill_rounded(cr)) cairo_fill(cr);
     }
   }
+  // The glyphs are painted; their path must not stay current. cairo_save/restore does not save the
+  // path, so a later operation that builds a path and clips would take the glyphs in with it.
+  cairo_new_path(cr);
   cairo_restore(cr);
 }
 
@@ -7533,6 +7616,8 @@ void host_canvas_draw_image(int32_t id, int32_t imageId, double dx, double dy, d
   cairo_surface_flush(surf);
   int group = c->alpha < 1 || c->composite != 0;
   cairo_save(c->ctx);
+  // The clip is the destination rectangle alone, never whatever path was left current.
+  cairo_new_path(c->ctx);
   if (group) cairo_push_group(c->ctx);
   cairo_rectangle(c->ctx, dx, dy, dw, dh);
   cairo_clip(c->ctx);
@@ -7576,6 +7661,8 @@ void host_canvas_draw_canvas(int32_t id, int32_t sourceId, double dx, double dy,
   cairo_surface_flush(surf);
   int group = c->alpha < 1 || c->composite != 0;
   cairo_save(c->ctx);
+  // The clip is the destination rectangle alone, never whatever path was left current.
+  cairo_new_path(c->ctx);
   if (group) cairo_push_group(c->ctx);
   cairo_rectangle(c->ctx, dx, dy, dw, dh);
   cairo_clip(c->ctx);

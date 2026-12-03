@@ -824,7 +824,10 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   `filter` (the CSS filter functions `blur`, `brightness`, `contrast`, `saturate`, `grayscale`, `sepia`, `hue-rotate`,
   `invert` and `opacity`, alone or in a chain, applied to each drawing operation as the page draws it; `drop-shadow()`
   and `url()` references are not supported),
-  `lineWidth`, `lineCap`, `lineJoin`, `fillText`/`strokeText` with `font`, `textAlign` and `textBaseline`,
+  `lineWidth`, `lineCap`, `lineJoin`, `setLineDash`/`getLineDash` and `lineDashOffset` (an odd pattern is
+  repeated so it has no seam, a list with a negative or non-finite length leaves the pattern as it was, an
+  all-zero pattern strokes solid, a value that can't be a sequence is a `TypeError`, and the dash is part of
+  `save()`/`restore()`), `fillText`/`strokeText` with `font`, `textAlign` and `textBaseline`,
   and `measureText` (the advance, the ink box `actualBoundingBox*`, the font box `fontBoundingBox*` and the
   hanging/alphabetic/ideographic baselines). `createImageData`, `getImageData` and `putImageData` move the bitmap's
   pixels in and out as straight RGBA (`putImageData` writes where it is told and ignores the transform, the clip and

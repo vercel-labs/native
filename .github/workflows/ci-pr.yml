@@ -100,11 +100,17 @@ jobs:
     needs: plan
     if: needs.plan.outputs.mode != 'skip'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    # The pure-Node and C suite is the long step: across the last 16 pull request runs the job
+    # ran 8.1 minutes at its fastest and 12.9 at its longest, and runs cut at the old
+    # ten-minute cap were still working. Twenty minutes is half again the 12.9-minute run.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          # Full depth fetched every origin branch, history this job never reads: the coverage
+          # check below fetches the two commits it compares. One shallow ref leaves the tests
+          # and builds unchanged.
+          fetch-depth: 1
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
@@ -123,12 +129,15 @@ jobs:
       - name: Check example coverage
         working-directory: packages/cli
         env:
-          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          MERGE_BASE: ${{ needs.plan.outputs.merge_base }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          git fetch --no-tags origin "$BASE_REF"
-          if git rev-parse -q --verify HEAD^2 >/dev/null; then PR_HEAD=HEAD^2; else PR_HEAD=HEAD; fi
-          MERGE_BASE=$(git merge-base "origin/$BASE_REF" "$PR_HEAD")
-          git diff --name-only "$MERGE_BASE" "$PR_HEAD" > "$RUNNER_TEMP/changed.txt"
+          # The plan computed the merge base against the base branch. Fetch just that commit and
+          # the pull request head, each at depth one: the shallow checkout above has neither the
+          # base branch's history nor the head's, and the check only needs the two trees.
+          git fetch --no-tags --depth=1 origin "$MERGE_BASE"
+          git fetch --no-tags --depth=1 origin "refs/pull/$PR_NUMBER/head:refs/remotes/pull/head"
+          git diff --name-only "$MERGE_BASE" refs/remotes/pull/head > "$RUNNER_TEMP/changed.txt"
           node scripts/example-coverage.ts --base "$MERGE_BASE" --changed "$RUNNER_TEMP/changed.txt"
       - run: pnpm turbo run typecheck
       - run: pnpm turbo run lint
@@ -145,7 +154,10 @@ jobs:
     needs: plan
     if: (needs.plan.outputs.mode == 'pr' || needs.plan.outputs.mode == 'full') && needs.plan.outputs.unit_any == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # The slowest shards compile twelve test files. Across the last 16 pull request runs the
+    # shards that finished took 1.0-21.1 minutes, and shards cut at the twenty-five-minute cap
+    # were still compiling. Thirty-five minutes is half again the 21.1-minute shard.
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -190,9 +202,11 @@ jobs:
     needs: plan
     if: (needs.plan.outputs.mode == 'pr' || needs.plan.outputs.mode == 'full') && needs.plan.outputs.wpt_any == 'true'
     runs-on: ubuntu-24.04
-    # The measured shard took 15m15s at the old 15-minute cap; 30 minutes is that p95 plus about
-    # 50% headroom. A timeout still cancels the lane and fails ci-pr.
-    timeout-minutes: 30
+    # Across the last 16 pull request runs the shards that finished took 15.3-27.0 minutes
+    # (median 21.4, p90 24.1), while shards cut at the thirty-minute cap had not finished.
+    # Forty-five minutes is half again the thirty-minute cap and leaves the slowest observed
+    # shard room. The cap still bounds the lane: a timeout cancels it and fails ci-pr.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -283,7 +297,11 @@ jobs:
     needs: plan
     if: needs.plan.outputs.examples_any == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # One example per shard, built from cold in release mode. Shards that completed ran 9.0
+    # minutes at their fastest and 34.2 at their longest across the last 16 pull request runs,
+    # and a shard cut at the thirty-five-minute cap had not finished. Fifty minutes is about
+    # half again the 34.2-minute shard.
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
