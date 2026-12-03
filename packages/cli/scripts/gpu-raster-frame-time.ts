@@ -6,7 +6,7 @@
 // rebuilt every frame without recolouring 2,000 elements first.
 //
 // Not part of the test suite (it measures a machine, it does not assert pixels):
-//   node tests/scratch.ts node tests/gpu-raster-frame-time.ts
+//   node tests/scratch.ts node scripts/gpu-raster-frame-time.ts
 // Timing belongs on the build Mac, normally macos-27-a.
 
 import { spawnSync } from "node:child_process";

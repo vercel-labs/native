@@ -24,7 +24,6 @@ const NOT_TESTS = new Set([
   "suite.ts",
   "scratch.ts", // the TMPDIR wrapper npm test runs this file in
   "png.ts", // the PNG reader the pixel tests import
-  "gpu-raster-frame-time.ts", // measures a machine's frame times; run by hand
   "wpt-regressions.ts", // compares WPT results with a git revision; run by hand or by a gate
   "lorenz.ts", // needs a fixture outside the repository
 ]);
