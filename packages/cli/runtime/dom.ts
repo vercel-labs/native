@@ -2103,6 +2103,14 @@ export function requireNode(value: any, method: string): Node {
   throw new TypeError("Failed to execute '" + method + "': parameter is not of type 'Node'.");
 }
 
+/** The filter a walker takes: a function, an object with a callable acceptNode(), or null. The
+ *  WebIDL conversion of a callback interface throws for anything else. */
+function requireNodeFilter(filter: NodeFilterLike | NodeFilterObject | null, method: string): NodeFilterLike | NodeFilterObject | null {
+  if (filter === null || typeof filter === "function") return filter;
+  if (typeof (filter as any).acceptNode === "function") return filter;
+  throw new TypeError("Failed to execute '" + method + "': The provided value is not of type 'NodeFilter'.");
+}
+
 /** The element child of a document, when it has one. */
 function documentElementChild(doc: Node): Element | null {
   for (const k of doc.kids) if (k.isElementNode && k.pseudoKind === P.PE_NONE) return k as Element;
@@ -12212,16 +12220,18 @@ export class TreeWalker {
   get currentNode(): Node {
     return this.current;
   }
-  set currentNode(value: Node) {
+  // `any` on purpose: a page's JavaScript may pass anything, and the WebIDL conversion below —
+  // not the compiler's argument guard — decides the error, so a non-Node is a TypeError.
+  set currentNode(value: any) {
     this.current = requireNode(value, "TreeWalker.currentNode");
   }
 
-  constructor(root: Node, whatToShow: number = NodeFilter.SHOW_ALL,
-    filter: NodeFilterLike | NodeFilterObject | null = null) {
+  constructor(root: any, whatToShow: any = NodeFilter.SHOW_ALL,
+    filter: any = null) {
     this.root = requireNode(root, "TreeWalker");
     // A null whatToShow is WebIDL's 0, not the default: it asks for no node type at all.
     this.whatToShow = whatToShow === null ? 0 : whatToShow;
-    this.filter = filter === undefined ? null : filter;
+    this.filter = filter === undefined ? null : requireNodeFilter(filter, "createTreeWalker");
     this.current = this.root;
   }
 
@@ -12443,12 +12453,12 @@ export class NodeIterator {
     return this.refBefore;
   }
 
-  constructor(root: Node, whatToShow: number = NodeFilter.SHOW_ALL,
-    filter: NodeFilterLike | NodeFilterObject | null = null) {
+  constructor(root: any, whatToShow: any = NodeFilter.SHOW_ALL,
+    filter: any = null) {
     this.root = requireNode(root, "NodeIterator");
     // A null whatToShow is WebIDL's 0: it asks for no node type at all.
     this.whatToShow = whatToShow === null ? 0 : whatToShow;
-    this.filter = filter === undefined ? null : filter;
+    this.filter = filter === undefined ? null : requireNodeFilter(filter, "createNodeIterator");
     this.refNode = this.root;
     this.refBefore = true;
     liveIterators.push(this);
@@ -16832,13 +16842,13 @@ export class Document extends Node {
   }
   /** A walker over `root`'s subtree, taking only the node types `whatToShow` names and what
    *  `filter` accepts. Every document makes walkers the same way, as a browser's does. */
-  createTreeWalker(root: Node, whatToShow: number = NodeFilter.SHOW_ALL,
-    filter: NodeFilterLike | NodeFilterObject | null = null): TreeWalker {
+  createTreeWalker(root: any, whatToShow: any = NodeFilter.SHOW_ALL,
+    filter: any = null): TreeWalker {
     return new TreeWalker(root, whatToShow, filter);
   }
   /** A cursor over `root`'s subtree in document order, taking the types and filter a walker does. */
-  createNodeIterator(root: Node, whatToShow: number = NodeFilter.SHOW_ALL,
-    filter: NodeFilterLike | NodeFilterObject | null = null): NodeIterator {
+  createNodeIterator(root: any, whatToShow: any = NodeFilter.SHOW_ALL,
+    filter: any = null): NodeIterator {
     return new NodeIterator(root, whatToShow, filter);
   }
   /** A query from the document searches the whole tree, root element included, and its :scope
