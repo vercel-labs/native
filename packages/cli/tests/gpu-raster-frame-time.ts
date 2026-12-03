@@ -110,6 +110,62 @@ function median(xs: number[]): number {
   return s.length % 2 === 1 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
 }
 
+function percentile(sorted: number[], p: number): number {
+  if (sorted.length === 0) return NaN;
+  const at = Math.min(sorted.length - 1, Math.max(0, Math.round(p * (sorted.length - 1))));
+  return sorted[at];
+}
+
+/** Deterministic PRNG so two reports of the same samples agree. */
+function rng(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** A 95% bootstrap confidence interval for the median. */
+function medianCI(xs: number[], seed: number, iters = 2000): [number, number] {
+  if (xs.length === 0) return [NaN, NaN];
+  const r = rng(seed);
+  const meds: number[] = [];
+  for (let i = 0; i < iters; i++) {
+    const draw: number[] = new Array(xs.length);
+    for (let j = 0; j < xs.length; j++) draw[j] = xs[Math.floor(r() * xs.length)];
+    meds.push(median(draw));
+  }
+  meds.sort((a, b) => a - b);
+  return [percentile(meds, 0.025), percentile(meds, 0.975)];
+}
+
+/** A 95% bootstrap confidence interval for median(a) / median(b). */
+function ratioCI(a: number[], b: number[], seed: number, iters = 2000): [number, number] {
+  if (a.length === 0 || b.length === 0) return [NaN, NaN];
+  const r = rng(seed);
+  const ratios: number[] = [];
+  for (let i = 0; i < iters; i++) {
+    const da: number[] = new Array(a.length);
+    const db: number[] = new Array(b.length);
+    for (let j = 0; j < a.length; j++) da[j] = a[Math.floor(r() * a.length)];
+    for (let j = 0; j < b.length; j++) db[j] = b[Math.floor(r() * b.length)];
+    ratios.push(median(da) / median(db));
+  }
+  ratios.sort((x, y) => x - y);
+  return [percentile(ratios, 0.025), percentile(ratios, 0.975)];
+}
+
+function fmtCI(centre: number, ci: [number, number], unit = ""): string {
+  return `${centre.toFixed(2)}${unit} [${ci[0].toFixed(2)}, ${ci[1].toFixed(2)}]`;
+}
+
+function fmtRatio(centre: number, ci: [number, number]): string {
+  return `${centre.toFixed(2)}× [${ci[0].toFixed(2)}, ${ci[1].toFixed(2)}]`;
+}
+
 /** The median over the steady-state painting frames: the first few include the first paint and
  *  the JIT, and a step's second frame is idle (a repaint runs once per recolour). */
 function steady(samples: Sample[], field: keyof Sample): number {
@@ -120,6 +176,13 @@ function steady(samples: Sample[], field: keyof Sample): number {
 const REPS = 3;
 const off: { [k in keyof Sample]: number[] } = { style: [], anim: [], layout: [], shape: [], paint: [], total: [], raster: [], painted: [] };
 const on: { [k in keyof Sample]: number[] } = { style: [], anim: [], layout: [], shape: [], paint: [], total: [], raster: [], painted: [] };
+// Every steady-state painting frame, for the bootstrap intervals.
+const offRaw: { [k in keyof Sample]: number[] } = { style: [], anim: [], layout: [], shape: [], paint: [], total: [], raster: [], painted: [] };
+const onRaw: { [k in keyof Sample]: number[] } = { style: [], anim: [], layout: [], shape: [], paint: [], total: [], raster: [], painted: [] };
+function rawPainting(samples: Sample[]): Sample[] {
+  const painting = samples.filter((s) => s.painted >= COUNT);
+  return (painting.length > 5 ? painting : samples).slice(5);
+}
 for (let rep = 0; rep < REPS; rep++) {
   const offSamples = measure(false);
   const onSamples = measure(true);
@@ -127,6 +190,8 @@ for (let rep = 0; rep < REPS; rep++) {
     off[field].push(steady(offSamples, field));
     on[field].push(steady(onSamples, field));
   }
+  for (const s of rawPainting(offSamples)) for (const f of ["paint", "total", "raster"] as (keyof Sample)[]) offRaw[f].push(s[f]);
+  for (const s of rawPainting(onSamples)) for (const f of ["paint", "total", "raster"] as (keyof Sample)[]) onRaw[f].push(s[f]);
   console.log(`# rep ${rep + 1}: off frame=${steady(offSamples, "total").toFixed(2)} paint=${steady(offSamples, "paint").toFixed(2)} ms, ` +
               `on frame=${steady(onSamples, "total").toFixed(2)} paint=${steady(onSamples, "paint").toFixed(2)} ms, ` +
               `frames=${Math.min(offSamples.length, onSamples.length)}`);
@@ -138,8 +203,10 @@ const offRaster = median(off.raster), onRaster = median(on.raster);
 const speedTotal = offTotal / onTotal;
 const speedPaint = offPaint / onPaint;
 const speedRaster = offRaster / onRaster;
-console.log(`# ${COUNT} rects, ${W}x${H}, ${FRAMES} frames, median of ${REPS} runs`);
-console.log(`# flag off: frame ${offTotal.toFixed(2)} ms (style ${median(off.style).toFixed(2)} anim ${median(off.anim).toFixed(2)} layout ${median(off.layout).toFixed(2)} paint ${offPaint.toFixed(2)}, raster batch ${offRaster.toFixed(2)} ms)`);
-console.log(`# flag on:  frame ${onTotal.toFixed(2)} ms (style ${median(on.style).toFixed(2)} anim ${median(on.anim).toFixed(2)} layout ${median(on.layout).toFixed(2)} paint ${onPaint.toFixed(2)}, raster batch ${onRaster.toFixed(2)} ms)`);
-console.log(`# GPU raster path: ${speedTotal.toFixed(2)}× ${speedTotal >= 1 ? "faster" : "slower"} per frame ` +
-            `(${speedPaint.toFixed(2)}× on the paint stage, ${speedRaster.toFixed(2)}× on the raster batch)`);
+const n = Math.min(offRaw.total.length, onRaw.total.length);
+console.log(`# ${COUNT} rects, ${W}x${H}, ${FRAMES} frames, median of ${REPS} interleaved runs, ${n} painting frames per path`);
+console.log(`# flag off: frame ${fmtCI(offTotal, medianCI(offRaw.total, 1), " ms")}, paint ${fmtCI(offPaint, medianCI(offRaw.paint, 2), " ms")}, raster batch ${fmtCI(offRaster, medianCI(offRaw.raster, 3), " ms")}`);
+console.log(`# flag on:  frame ${fmtCI(onTotal, medianCI(onRaw.total, 4), " ms")}, paint ${fmtCI(onPaint, medianCI(onRaw.paint, 5), " ms")}, raster batch ${fmtCI(onRaster, medianCI(onRaw.raster, 6), " ms")}`);
+console.log(`# GPU raster path: frame ${fmtRatio(speedTotal, ratioCI(offRaw.total, onRaw.total, 7))} ${speedTotal >= 1 ? "faster" : "slower"}, ` +
+            `paint ${fmtRatio(speedPaint, ratioCI(offRaw.paint, onRaw.paint, 8))} ${speedPaint >= 1 ? "faster" : "slower"}, ` +
+            `raster batch ${fmtRatio(speedRaster, ratioCI(offRaw.raster, onRaw.raster, 9))} ${speedRaster >= 1 ? "faster" : "slower"}`);
