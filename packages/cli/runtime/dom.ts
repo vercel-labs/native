@@ -1736,14 +1736,50 @@ function holdsPositioned(n: Node): boolean {
 }
 /** Whether a subtree holds an element whose rules join or leave the page's cascade with it: a
  *  <style> element or a stylesheet <link>. */
-function holdsStyleSheet(n: Node): boolean {
-  if (n instanceof Element && n.pseudoKind === P.PE_NONE) {
-    if (n.localName === "style") return true;
-    if (n.localName === "link")
-      return (n.getAttribute("rel") ?? "").toLowerCase().split(/\s+/).includes("stylesheet");
+function styleCarriersIn(node: Node, out: Element[]): void {
+  if (node instanceof Element && node.pseudoKind === P.PE_NONE) {
+    if (node.localName === "style") out.push(node);
+    else if (node.localName === "link" &&
+      (node.getAttribute("rel") ?? "").toLowerCase().split(/\s+/).includes("stylesheet")) out.push(node);
   }
-  for (const c of n.kids) if (c.pseudoKind === P.PE_NONE && holdsStyleSheet(c)) return true;
-  return false;
+  for (const c of node.kids) if (c.pseudoKind === P.PE_NONE) styleCarriersIn(c, out);
+  // A host carries its shadow root's sheets in and out with it.
+  const shadow = node.shadowTree();
+  if (shadow !== null) styleCarriersIn(shadow, out);
+}
+
+/** Whether a sheet element's own flag keeps it out of the cascade: a <style>'s sheet flag, or a
+ *  <link>'s disabled attribute (its rules are only in the build's tables). */
+function sheetElementDisabled(el: Element): boolean {
+  if (el instanceof HTMLStyleElement) {
+    if (el.sheet === null) refreshSheet(el);
+    return el.sheet !== null && el.sheet.disabledFlag;
+  }
+  return el.getAttribute("disabled") !== null;
+}
+
+/** The style elements and stylesheet links a subtree holds. */
+function styleCarriers(nodes: readonly Node[]): Element[] {
+  const out: Element[] = [];
+  for (const n of nodes) styleCarriersIn(n, out);
+  return out;
+}
+
+/**
+ * A subtree joined (`connected`) or left the document: every sheet element it holds takes its
+ * rules with it. A compiled sheet's rows stand down while its element is out and come back with
+ * it, keeping the sheet's own disabled flag (a <link>'s disabled attribute); a runtime sheet joins
+ * or leaves the next pass's sheet list, which only a pass from the root rebuilds. Answers whether
+ * any sheet element was found — a page pass has then already been asked for.
+ */
+function noteSheetsConnected(nodes: readonly Node[], connected: boolean): boolean {
+  const sheets = styleCarriers(nodes);
+  if (sheets.length === 0) return false;
+  for (const el of sheets) {
+    if (el.sheetIndex >= 0) setCompiledSheetOffByIndex(el.sheetIndex, !connected || sheetElementDisabled(el));
+  }
+  invalidateStyle();
+  return true;
 }
 function noteAttribute(target: Element, name: string, oldValue: string | null): void {
   // An attribute can move a used value an element kind depends on (an input's type, a picture's
@@ -2215,6 +2251,9 @@ function appendChecked(parent: Node, node: Node): void {
   // What a detached tree holds has no box to style yet: the insertion that puts it in the
   // document styles the subtree then.
   if (!parent.isConnected) return;
+  // A sheet element joining the page changes the cascade for everything its rules reach, and the
+  // pass rebuilds the sheet list from the root; ask for that pass instead of this subtree's.
+  if (noteSheetsConnected([node], true)) return;
   if (styleInsertedText(parent, node) || styleAppendedBox(parent, node)) return;
   noteStructureChange(parent);
   noteDetailsInserted(node);
@@ -3054,6 +3093,8 @@ export class Node extends EventTarget {
     }
     // A <style>'s text is its sheet's source.
     refreshSheet(this);
+    // A sheet element among the cleared children takes its rules with it.
+    if (this.isConnected && removed.length > 0) noteSheetsConnected(removed, false);
     if (!this.isConnected) return;
     let textOnly = true;
     for (const c of removed) if (!c.isTextNode) { textOnly = false; break; }
@@ -3293,6 +3334,9 @@ export class Node extends EventTarget {
     noteChildList(this, [node], [], node.previousSibling, before);
     refreshAdded(node);
     if (!this.isConnected) return node;
+    // A sheet element joining the page changes the cascade for everything its rules reach; a pass
+    // from the root rebuilds the sheet list.
+    if (noteSheetsConnected([node], true)) return node;
     if (styleInsertedText(this, node)) return node;
     noteStructureChange(this);
     invalidateStyleOf(this);
@@ -3338,11 +3382,14 @@ export class Node extends EventTarget {
     // A transition doesn't survive the element leaving the document: it is canceled there.
     if (wasConnected) cancelTransitionOnDetach(child);
     noteStructureChange(this);
-    // A sheet that leaves the document changes the cascade for every element its rules reached,
-    // and a pass rebuilds the document's sheet list only from the root: a restyle of this subtree
-    // would keep the rules the sheet had.
-    if (wasConnected && holdsStyleSheet(child)) invalidateStyle();
-    else invalidateStyleOf(this);
+    // A sheet that leaves the document takes its rules with it: a compiled sheet's rows stand
+    // down, and a runtime sheet leaves the pass's sheet list, which only a pass from the root
+    // rebuilds — a restyle of this subtree would keep the rules the sheet had.
+    if (!atomicMove && wasConnected && noteSheetsConnected([child], false)) {
+      // The sheet pass has already restyled the page.
+    } else {
+      invalidateStyleOf(this);
+    }
     return child;
   }
   replaceChild(next?: any, old?: any): Node {
@@ -3465,6 +3512,10 @@ export class Node extends EventTarget {
     if (added.length > 0 || removed.length > 0) noteChildList(this, added, removed);
     refreshSheet(this);
     if (added.length > 0 || removed.length > 0) noteStructureChange(this);
+    // A sheet element among the children that left or arrived takes its rules with it, whatever
+    // path removed it: replaceChildren also answers innerHTML and setHTMLUnsafe.
+    if (wasConnected && removed.length > 0) noteSheetsConnected(removed, false);
+    if (this.isConnected && added.length > 0) noteSheetsConnected(added, true);
     if (this.isConnected) invalidateStyleOf(this);
   }
   replaceWith(...nodes: (Node | string | number | null | undefined)[]): void {
@@ -10165,7 +10216,9 @@ function noteSheetAttr(el: Element, name: string, value: string | null): void {
       setCompiledSheetMediaByIndex(el.sheetIndex, value === null ? "" : value);
     }
   } else if (name === "disabled" && el.localName === "link" && el instanceof HTMLLinkElement) {
-    setCompiledSheetOffByIndex(el.sheetIndex, value !== null);
+    // A link out of the document keeps its rules stood down whatever the attribute says; the
+    // insertion that brings it back reads the attribute again.
+    setCompiledSheetOffByIndex(el.sheetIndex, value !== null || !el.isConnected);
   }
 }
 
