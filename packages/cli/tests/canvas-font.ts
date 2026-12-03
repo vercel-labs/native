@@ -110,8 +110,9 @@ function check(name: string, ok: boolean, detail = ""): void {
 const line = (i: number): string => got[i] ?? "no line";
 
 // The getter reads back the shorthand Chrome reads back for the same string, and the width a
-// character run takes in that face is Chrome's within a pixel. The system monospace rows have no
-// width of their own to compare (their face is the machine's), so only their read-back is checked.
+// character run takes in that face is Chrome's within a pixel. A system monospace row has no fixed
+// width to compare (its face is the machine's), so only its read-back is checked; a list that
+// starts with monospace is checked against plain monospace below.
 const READBACK = [
   '500 16px "Geist Test"',
   '16px "Geist Test"',
@@ -146,6 +147,14 @@ for (let i = 0; i < READBACK.length; i++) {
     `got ${JSON.stringify(line(i))}, want "${i}|${READBACK[i]}|${width === null ? "any" : width.toFixed(2)}"`);
 }
 check("a value the shorthand can't parse leaves the font alone", line(16) === "invalid 16px monospace", `got ${JSON.stringify(line(16))}`);
+// A list that starts with a generic family draws that face, as Chrome does: the rows that name
+// monospace first measure exactly what plain monospace does, whatever the machine's face is.
+const monoWidth = parseFloat(line(3).split("|")[2] ?? "");
+for (const i of [13, 14, 15]) {
+  const w = parseFloat(line(i).split("|")[2] ?? "");
+  check(`set ${i + 1} draws the monospace the list starts with`, Number.isFinite(w) && Math.abs(w - monoWidth) <= 0.01,
+    `got ${JSON.stringify(line(i))}, want width ${monoWidth}`);
+}
 // Chrome paints the 12px face at x 11..105 (95 wide), the 16px face at 11..138 (128 wide) and the
 // 500-weight face at 11..141 (131 wide); a pixel of antialiasing may differ by host.
 const painted = /^painted ([0-9]+:[0-9]+) ([0-9]+:[0-9]+) ([0-9]+:[0-9]+)$/.exec(line(17));

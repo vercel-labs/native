@@ -705,6 +705,13 @@ static Face *resolve_face(double weight) {
   double w = 400;
   int italic = 0;
   split_weight(weight, &family, &w, &italic);
+  // A generic family (system-ui, monospace, serif…) is a face the host draws itself, so a list
+  // that starts with one draws it whatever it names after: only a family with no face of its own
+  // walks the rest of the list. The macOS host resolves the same list this way.
+  if (family < FF_CUSTOM) {
+    Face *base = system_face(family, w, italic);
+    if (base != NULL && base->loaded) return base;
+  }
   // A family with no face of its own falls to the next one the list names, in order, and only
   // the end of the list falls to the standard font.
   FeatureRun *run = run_for_weight(weight);
