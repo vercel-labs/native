@@ -27,7 +27,7 @@ const PAGE = `<!doctype html>
 </body></html>`;
 
 const SCRIPT = `
-const out = [];
+const out: string[] = [];
 const put = (k: string, v: string) => out.push(k + "=" + v);
 // Every value a colour field takes, and what its value reads back as.
 const values: string[] = [
