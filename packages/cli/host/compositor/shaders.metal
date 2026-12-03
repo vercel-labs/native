@@ -92,14 +92,18 @@ struct BackdropColor {
   float4 row2;
   float4 row3;
   float4 off;
+  // The clips the chunk sits inside that round their corners, in the blurred texture's texels: x,
+  // y, w, h, then the radius along each axis. A box of no width or height is unused.
+  float4 clipBox[4];
+  float4 clipRadii[4];
 };
 
 fragment float4 backdrop_fragment(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]],
                                   constant Uniforms &u [[buffer(0)]],
                                   constant BackdropColor &cm [[buffer(1)]]) {
   constexpr sampler lin(coord::normalized, filter::linear, address::clamp_to_edge);
+  float2 size = float2(u.params.y, u.params.z);
   if (u.params.w > 0.0f) {
-    float2 size = float2(u.params.y, u.params.z);
     float2 p = in.uv * size;
     // The corner radius is measured in the blurred texture's texels, and the box is not square
     // there, so each axis has its own: params.w along x, flags.x along y.
@@ -110,6 +114,19 @@ fragment float4 backdrop_fragment(VOut in [[stage_in]], texture2d<float> tex [[t
     r = min(r, size * 0.5f);
     float2 q = abs(p - size * 0.5f) - (size * 0.5f - r);
     float2 qn = q / r;
+    if (max(qn.x, qn.y) > 0.0f && length(max(qn, 0.0f)) > 1.0f) discard_fragment();
+  }
+  // The rounded clips around the element cut the filtered pixels too: an overflow box with a
+  // border radius keeps its content, and the blur drawn under it, out of its corners.
+  for (int i = 0; i < 4; i++) {
+    float2 box = cm.clipBox[i].zw;
+    if (box.x <= 0.0f || box.y <= 0.0f) continue;
+    float2 local = in.uv * size - cm.clipBox[i].xy;
+    if (local.x < 0.0f || local.y < 0.0f || local.x > box.x || local.y > box.y) discard_fragment();
+    float2 rr = min(float2(cm.clipRadii[i].x, cm.clipRadii[i].y), box * 0.5f);
+    if (rr.x <= 0.0f || rr.y <= 0.0f) continue;
+    float2 q = abs(local - box * 0.5f) - (box * 0.5f - rr);
+    float2 qn = q / rr;
     if (max(qn.x, qn.y) > 0.0f && length(max(qn, 0.0f)) > 1.0f) discard_fragment();
   }
   float4 c = tex.sample(lin, in.uv);

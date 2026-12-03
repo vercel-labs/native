@@ -31,6 +31,10 @@ typedef struct {
 typedef struct {
   float row0[4], row1[4], row2[4], row3[4];
   float off[4];
+  // The rounded clips the chunk sits inside, in the blurred texture's texels: x, y, w, h, then the
+  // radius along each axis. A box of no width or height is unused.
+  float clipBox[COMP_ROUND_CLIPS][4];
+  float clipRadii[COMP_ROUND_CLIPS][4];
 } MTBackdropColor;
 
 // How a quad samples its texture: by default the nearest texel, which is the texel itself when
@@ -897,7 +901,8 @@ static void mt_pass_resume(MtBackend *m) {
  *  over it afterwards. `sigma` is in device pixels, `taps` how far each side the kernel reaches,
  *  `radius` rounds the drawn result's corners. Answers 0 when it could not, so the caller can
  *  present the frame the flat way instead. */
-int mt_backdrop_blur(CompBackend *b, CompRect rect, const CompRect *clip, float sigma, int taps,
+int mt_backdrop_blur(CompBackend *b, CompRect rect, const CompRect *clip,
+                     const CompRoundClip *rounds, int nrounds, float sigma, int taps,
                      float radius, const double *color) {
   if (b == NULL || rect.w <= 0 || rect.h <= 0) return 0;
   MtBackend *m = impl_of(b);
@@ -1026,6 +1031,21 @@ int mt_backdrop_blur(CompBackend *b, CompRect rect, const CompRect *clip, float 
   } else {
     memset(&cm, 0, sizeof(cm));
     cm.row0[0] = cm.row1[1] = cm.row2[2] = cm.row3[3] = 1.0f;
+  }
+  // An ancestor's rounded clip cuts the result with its corners, as it cuts the element drawn over
+  // it: the clip is in device pixels, the drawn quad covers `rect`, so each length scales by the
+  // small texture's rate on its own axis.
+  for (int i = 0; i < COMP_ROUND_CLIPS; i++) {
+    cm.clipBox[i][2] = cm.clipBox[i][3] = 0.0f;
+  }
+  for (int i = 0; rounds != NULL && i < nrounds && i < COMP_ROUND_CLIPS; i++) {
+    const CompRoundClip *rc = &rounds[i];
+    cm.clipBox[i][0] = (rc->x - (float)rect.x) * (float)sw / (float)rect.w;
+    cm.clipBox[i][1] = (rc->y - (float)rect.y) * (float)sh / (float)rect.h;
+    cm.clipBox[i][2] = rc->w * (float)sw / (float)rect.w;
+    cm.clipBox[i][3] = rc->h * (float)sh / (float)rect.h;
+    cm.clipRadii[i][0] = rc->r * (float)sw / (float)rect.w;
+    cm.clipRadii[i][1] = rc->r * (float)sh / (float)rect.h;
   }
   [m.encoder setRenderPipelineState:m.backdropPipeline != nil ? m.backdropPipeline : m.quadPipeline];
   [m.encoder setVertexBytes:&u length:sizeof(u) atIndex:0];

@@ -65,8 +65,10 @@ int mt_blur_rgba(CompBackend *backend, uint8_t *pixels, int w, int h, int stride
                  double sigmaY);
 
 /** Blurs a region of the pass's target in place and draws it back over the region, with `color`
- *  (the 4x5 CSS filter matrix on straight colour, or NULL) applied. */
-int mt_backdrop_blur(CompBackend *b, CompRect rect, const CompRect *clip, float sigma, int taps,
+ *  (the 4x5 CSS filter matrix on straight colour, or NULL) applied, cut by the rounded clips the
+ *  chunk sits inside. */
+int mt_backdrop_blur(CompBackend *b, CompRect rect, const CompRect *clip,
+                     const CompRoundClip *rounds, int nrounds, float sigma, int taps,
                      float radius, const double *color);
 #endif
 

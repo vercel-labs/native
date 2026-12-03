@@ -7646,10 +7646,11 @@ static void apply_backdrop_locked(CGContextRef ctx, const Cmd *c, const EffectSp
                       bx, by, shape);
     CGPathRelease(shape);
   } else {
-    for (long y = 0; y < bh; y++) {
-      memcpy(base + (size_t)(mrow + y) * fstride + (size_t)bx * 4,
-        buf + (size_t)(y + pad) * lstride + (size_t)pad * 4, (size_t)bw * 4);
-    }
+    // With no border shape of its own the result still goes through CoreGraphics: the clips the
+    // element sits inside — a rounded overflow box — cut the filtered pixels as they cut the
+    // element, and a write straight into the bitmap's rows would step around them.
+    draw_backdrop_box(ctx, buf + (size_t)pad * lstride + (size_t)pad * 4, bw, bh, lstride, bx, by,
+                      NULL);
   }
   free(buf);
   if (!g_layer_images_on) backdrop_store(c, base, fstride, bx, by, mrow, bw, bh, scale);
@@ -11461,8 +11462,12 @@ static int metal_cmd_view(void *ctx, int list_id, int index, CompCmdView *out) {
       out->matrix.m[15] = 1.0f;
       return 1;
     case CMD_CLIP:
-      out->kind = COMP_CMD_CLIP;
+      // A clip's own radius is part of its shape: the walk and the compositor cut by it, not by
+      // the box alone. Without it a child painting into a rounded ancestor's corner kept its
+      // square corner, and a backdrop filter drawn under it escaped the same way.
+      out->kind = c->radius > 0 ? COMP_CMD_CLIP_ROUND : COMP_CMD_CLIP;
       out->x = c->x; out->y = c->y; out->w = c->w; out->h = c->h;
+      out->radius = c->radius;
       return 1;
     case CMD_CLIP_ROUND: {
       out->kind = COMP_CMD_CLIP_ROUND;
@@ -12212,8 +12217,14 @@ static int chunk_backdrop_params(const CompWalkChunk *c, double *sigma, double c
 /** Whether every backdrop chunk of the frame is one the GPU pass can draw. */
 static int chunks_backdrop_ok(const CompWalk *walk) {
   for (int i = 0; i < walk->count; i++) {
+    const CompWalkChunk *c = &walk->chunks[i];
     double sigma = 0, color[20];
-    if (walk->chunks[i].backdrop && !chunk_backdrop_params(&walk->chunks[i], &sigma, color)) return 0;
+    if (c->backdrop && !chunk_backdrop_params(c, &sigma, color)) return 0;
+    // The pass cuts the result by the rounded clips the chunk sits inside; a chunk inside more of
+    // them than it carries keeps the flat replay, which clips it exactly.
+    int rounded = 0;
+    for (int k = 0; k < c->clip_count; k++) if (c->clips[k].r > 0) rounded++;
+    if (c->backdrop && rounded > COMP_ROUND_CLIPS) return 0;
   }
   return 1;
 }
@@ -12316,8 +12327,19 @@ static int draw_chunk_backdrop(CompBackend *b, const CompWalkChunk *c, int pw, i
     have_clip = 1;
   }
   if (clip.w <= 0 || clip.h <= 0) return 1;
+  // A rounded clip cuts the result with its corners too: the rectangular intersection above only
+  // scissors the region, so the pass is told the shape and cuts the pixels the element's ancestor
+  // keeps out of its corners.
+  CompRoundClip rounds[COMP_ROUND_CLIPS];
+  int nrounds = 0;
+  for (int k = 0; k < c->clip_count && nrounds < COMP_ROUND_CLIPS; k++) {
+    const CompWalkClip *cl = &c->clips[k];
+    if (cl->r > 0) rounds[nrounds++] = (CompRoundClip){(float)cl->x, (float)cl->y, (float)cl->w,
+                                                      (float)cl->h, (float)cl->r};
+  }
   return b->vt->backdrop_blur(b, (CompRect){x0, y0, x1 - x0, y1 - y0},
-                              have_clip ? &clip : NULL, (float)sigma, taps, radius, color);
+                              have_clip ? &clip : NULL, rounds, nrounds, (float)sigma, taps,
+                              radius, color);
 }
 
 // ---------------------------------------------------------------------------

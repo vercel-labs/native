@@ -16,6 +16,16 @@ typedef struct {
   int x, y, w, h;
 } CompRect;
 
+/** A rounded clip a backdrop result is cut by: a device-pixel box and its corner radius, in the
+ *  same pixels. A box of no width or height is unused. */
+typedef struct {
+  float x, y, w, h, r;
+} CompRoundClip;
+
+/** How many rounded clips one backdrop pass carries. A chunk inside more than this many rounded
+ *  clips keeps the flat replay, which clips it exactly. */
+#define COMP_ROUND_CLIPS 4
+
 /** A 4x4 matrix in column-major order, mapping texture pixels to the target's device pixels. */
 typedef struct {
   float m[16];
@@ -58,10 +68,13 @@ typedef struct {
    * filter. The caller has drawn what is behind the element and draws the element over the result.
    * `sigma` is in device pixels, `taps` how far each side the kernel reaches, `radius` rounds the
    * drawn result's corners, and `color` is the 4x5 CSS filter matrix on straight colour (NULL for
-   * none). Answers 0 when the backend has no blur pass; a host only marks backdrop chunks in its
-   * command view when its backend can draw them, so those hosts keep their own path for the frame.
+   * none). `rounds`, `nrounds` are the rounded clips the chunk sits inside: the result is cut by
+   * their corners as the element's own paint is. Answers 0 when the backend has no blur pass; a
+   * host only marks backdrop chunks in its command view when its backend can draw them, so those
+   * hosts keep their own path for the frame.
    */
-  int (*backdrop_blur)(CompBackend *b, CompRect rect, const CompRect *clip, float sigma, int taps,
+  int (*backdrop_blur)(CompBackend *b, CompRect rect, const CompRect *clip,
+                       const CompRoundClip *rounds, int nrounds, float sigma, int taps,
                        float radius, const double *color);
   /** Fills a device-space rect with a straight-alpha 0xRRGGBBAA colour. */
   void (*fill_rect)(CompBackend *b, CompRect rect, uint32_t color);
