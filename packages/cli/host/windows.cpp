@@ -2107,6 +2107,28 @@ double host_font_x_height(double size, double weight) {
   return size * 0.5;
 }
 
+/** The font's average character width at this size, from its OS/2 xAvgCharWidth, or 0 when the
+ *  table has no usable value (a text field sizes its columns in it, as a browser does). */
+double host_font_avg_char_width(double size, double weight) {
+  FontPick pick = pick_font(weight);
+  if (!pick.face) return 0;
+  const void *data = NULL;
+  UINT32 len = 0;
+  void *context = NULL;
+  BOOL exists = FALSE;
+  HRESULT hr = pick.face->TryGetFontTable(DWRITE_MAKE_OPENTYPE_TAG('O', 'S', '/', '2'),
+                                          &data, &len, &context, &exists);
+  double out = 0;
+  if (SUCCEEDED(hr) && exists && data != NULL && len >= 4) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint16_t version = (uint16_t)((p[0] << 8) | p[1]);
+    int16_t avg = (int16_t)((p[2] << 8) | p[3]);
+    if (version != 0xFFFF && avg > 0) out = (double)avg * size / em_of(&pick.metrics);
+  }
+  if (context != NULL) pick.face->ReleaseFontTable(context);
+  return out;
+}
+
 double host_font_ascent_device(double size, double weight) { return round(host_font_ascent(size, weight)); }
 double host_font_descent_device(double size, double weight) { return round(host_font_descent(size, weight)); }
 double host_font_line_gap_device(double size, double weight) { return round(host_font_line_gap(size, weight)); }
