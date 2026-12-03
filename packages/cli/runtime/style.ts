@@ -4495,7 +4495,8 @@ export function fontKey(el: Node): number {
 /**
  * The family id a name set by a script resolves to, the way a value parsed at runtime does: a
  * generic keyword, a family the page declared with @font-face, or one the build left to the
- * system and the host opened by name. A name the page never used falls to the system font.
+ * system and the host opened by name. -1 for a name no face stands behind: the list walks past
+ * it, as Chrome does, and only a list with no available family falls to the system font.
  */
 export function runtimeFamilyId(name: string): number {
   const generic = genericFamily(name);
@@ -4507,7 +4508,23 @@ export function runtimeFamilyId(name: string): number {
   if (face >= 0) return P.FF_CUSTOM + face;
   const installed = tables.fontInstalledFamilies.indexOf(key);
   if (installed >= 0) return P.FF_CUSTOM + tables.fontFamilies.length + installed;
-  return P.FF_SYSTEM;
+  return -1;
+}
+
+/**
+ * The family ids a list set by a script draws with, in order: the families the page declared, the
+ * system families the build opened by name, and the generic keywords, with a name the host has
+ * no face for left out. Chrome walks the list the same way, so the first available family draws
+ * the text and the ones after it are the fallback; a list with no available family draws in the
+ * system font, as a single unknown name does.
+ */
+export function runtimeFamilyIds(names: string[]): number[] {
+  const ids: number[] = [];
+  for (const name of names) {
+    const id = runtimeFamilyId(name);
+    if (id >= 0) ids.push(id);
+  }
+  return ids.length > 0 ? ids : [P.FF_SYSTEM];
 }
 
 /** The runs registered for fonts a script set, by the family cascade and stretch they name. */

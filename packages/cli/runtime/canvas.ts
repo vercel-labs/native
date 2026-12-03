@@ -8,7 +8,7 @@
 
 import { parseColor } from "../shared/css/colors.ts";
 import { FF_SANS } from "../shared/props.ts";
-import { fontRunForFamilies, runtimeFamilyId } from "./style.ts";
+import { fontRunForFamilies, runtimeFamilyIds } from "./style.ts";
 import { invalidatePaint, markPaintDirty } from "./invalidation.ts";
 import type { HTMLCanvasElement, HTMLImageElement, Node } from "./dom.ts";
 import {
@@ -330,8 +330,7 @@ function parseFont(font: string): CanvasFont | null {
   }
   const names = parseFamilies(raw.slice(at).trim());
   if (names === null) return null;
-  const families: number[] = [];
-  for (const name of names) families.push(runtimeFamilyId(name));
+  const families = runtimeFamilyIds(names);
   let text = "";
   if (style !== "") text += style + " ";
   if (variant !== "") text += variant + " ";

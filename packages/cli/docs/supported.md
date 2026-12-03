@@ -829,9 +829,9 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   all-zero pattern strokes solid, a value that can't be a sequence is a `TypeError`, and the dash is part of
   `save()`/`restore()`), `fillText`/`strokeText` with `font` (the CSS shorthand:
   style, weight, size and a family list, the face coming from the same `@font-face` and system
-  families DOM text uses; `ctx.font` reads back the serialized shorthand, without the line height
-  a canvas font doesn't have, and a value it can't parse leaves the font as it was), `textAlign`
-  and `textBaseline`,
+  families DOM text uses, and the first family the page or system has drawing the text; `ctx.font`
+  reads back the serialized shorthand, without the line height a canvas font doesn't have, and a
+  value it can't parse leaves the font as it was), `textAlign` and `textBaseline`,
   and `measureText` (the advance, the ink box `actualBoundingBox*`, the font box `fontBoundingBox*` and the
   hanging/alphabetic/ideographic baselines). `createImageData`, `getImageData` and `putImageData` move the bitmap's
   pixels in and out as straight RGBA (`putImageData` writes where it is told and ignores the transform, the clip and
