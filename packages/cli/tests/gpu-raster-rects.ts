@@ -11,7 +11,7 @@
 import { spawnSync } from "node:child_process";
 import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { decodePng, encodePng } from "./png.ts";
 import type { Image } from "./png.ts";
 
@@ -166,11 +166,18 @@ function writePrivate(path: string, data: Buffer): void {
   }
 }
 
-// GPU_RASTER_KEEP=1 leaves the two snapshots and the diff somewhere that survives the TMPDIR.
-// The destination is a fresh 0700 directory this process owns; each file is created O_EXCL and
-// never follows a link, so another local user cannot redirect the write with a planted symlink.
+// GPU_RASTER_KEEP=1 leaves the two snapshots and the diff where the wrapper's TMPDIR teardown
+// can't delete them: under GPU_RASTER_KEEP_DIR when it is set, otherwise in a fixed per-user
+// folder outside TMPDIR. The destination is a fresh 0700 directory this process owns; each file
+// is created O_EXCL and never follows a link, so another local user cannot redirect the write
+// with a planted symlink.
 if (process.env.GPU_RASTER_KEEP !== undefined && process.env.GPU_RASTER_KEEP !== "0") {
-  const keep = mkdtempSync(join(tmpdir(), "native-gpu-raster-keep-"));
+  const parent = process.env.GPU_RASTER_KEEP_DIR !== undefined &&
+                 process.env.GPU_RASTER_KEEP_DIR !== ""
+    ? process.env.GPU_RASTER_KEEP_DIR
+    : join(homedir(), ".native-gpu-raster-keep");
+  mkdirSync(parent, { recursive: true, mode: 0o700 });
+  const keep = mkdtempSync(join(parent, "run-"));
   writePrivate(join(keep, "off.png"), readFileSync(off.out));
   writePrivate(join(keep, "on.png"), readFileSync(on.out));
   writePrivate(join(keep, "diff.png"), readFileSync(diffPath));
