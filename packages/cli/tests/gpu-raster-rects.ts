@@ -9,7 +9,7 @@
 //   npm test
 
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { decodePng, encodePng } from "./png.ts";
@@ -154,12 +154,27 @@ const on = snapshot(rectExe, "on", true);
 const d = diffImages(off.image, on.image);
 const diffPath = join(root, "diff.png");
 writeDiffImage(diffPath, off.image, on.image);
+
+/** Writes a private copy without following a link or trusting an existing file. */
+function writePrivate(path: string, data: Buffer): void {
+  const fd = openSync(path,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+  try {
+    writeSync(fd, data);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 // GPU_RASTER_KEEP=1 leaves the two snapshots and the diff somewhere that survives the TMPDIR.
+// The destination is a fresh 0700 directory this process owns; each file is created O_EXCL and
+// never follows a link, so another local user cannot redirect the write with a planted symlink.
 if (process.env.GPU_RASTER_KEEP !== undefined && process.env.GPU_RASTER_KEEP !== "0") {
-  copyFileSync(off.out, "/tmp/native-gpu-raster-off.png");
-  copyFileSync(on.out, "/tmp/native-gpu-raster-on.png");
-  copyFileSync(diffPath, "/tmp/native-gpu-raster-diff.png");
-  console.log("# kept /tmp/native-gpu-raster-{off,on,diff}.png");
+  const keep = mkdtempSync(join(tmpdir(), "native-gpu-raster-keep-"));
+  writePrivate(join(keep, "off.png"), readFileSync(off.out));
+  writePrivate(join(keep, "on.png"), readFileSync(on.out));
+  writePrivate(join(keep, "diff.png"), readFileSync(diffPath));
+  console.log(`# kept ${keep}/{off,on,diff}.png`);
 }
 console.log(`# gpu-raster-rects: differing=${d.differing} max=${d.max}/255 at ${d.at}, diff=${diffPath}`);
 ok("both paths render the same size", off.image.w === on.image.w && off.image.h === on.image.h,
