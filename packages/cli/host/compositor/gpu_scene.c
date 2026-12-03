@@ -199,23 +199,50 @@ static int scene_uniform_scale(const SceneAffine *t, double scale) {
          fabs(t->d - scale) < 1e-6;
 }
 
+/** CoreGraphics rasters the fallback bridge made, counted per frame for the stats line and the
+ *  cache test. */
+static unsigned long g_gpu_scene_rasters = 0;
+
+/** Whether any recorded effect is a backdrop filter. A backdrop reads the page painted behind the
+ *  box, which a chunk's own cached raster cannot hold, so the frame must take the replay until
+ *  Stage F renders backdrops against the live scene. */
+static int gpu_scene_has_backdrop(void) {
+  for (int l = -1; l < g_layer_count; l++) {
+    CmdList *list = l < 0 ? &g_root : &g_layers[l].list;
+    for (size_t i = 0; i < list->count; i++) {
+      const Cmd *cmd = &list->cmds[i];
+      if (cmd->kind != CMD_EFFECT_PUSH || cmd->text == NULL) continue;
+      EffectSpec spec;
+      effect_spec_parse(&spec, cmd->text);
+      if (spec.bcount != 0) return 1;
+    }
+  }
+  return 0;
+}
+
 /** Builds the quads for a chunk whose commands are all solid axis fills or solid decoration
- *  lines. Answers 1 when every command was expressed (0 = the chunk must fall back). */
+ *  lines. Answers 1 when every command was expressed (0 = the chunk must fall back). The batch is
+ *  transactional: a chunk that turns out to hold an unsupported command rolls back what it added,
+ *  so the fallback raster draws every command exactly once. */
 static int scene_chunk_quads(GpuScene *s, const CompWalkChunk *c, int pw, int ph) {
+  int quads_before = s->quad_count, draws_before = s->draw_count, clips_before = s->clip_count;
+#define SCENE_QUADS_DECLINE() do { \
+    s->quad_count = quads_before; s->draw_count = draws_before; s->clip_count = clips_before; \
+    return 0; } while (0)
   CmdList *list = c->list_id < 0 ? &g_root
                                 : (c->list_id < g_layer_count ? &g_layers[c->list_id].list : NULL);
-  if (list == NULL || c->count <= 0) return 0;
+  if (list == NULL || c->count <= 0) SCENE_QUADS_DECLINE();
   // An opacity group's alpha multiplies the whole group, not each draw; fading the individual
   // quads would darken wherever they overlap. Stage A sends such a chunk through the one CG span.
-  if (c->alpha < 1.0f) return 0;
+  if (c->alpha < 1.0f) SCENE_QUADS_DECLINE();
   size_t first = (size_t)c->first, end = first + (size_t)c->count;
-  if (end > list->count) return 0;
+  if (end > list->count) SCENE_QUADS_DECLINE();
   SceneAffine t = {c->m.m[0], c->m.m[1], c->m.m[4], c->m.m[5], c->m.m[12], c->m.m[13]};
-  if (!scene_uniform_scale(&t, s->scale)) return 0;
+  if (!scene_uniform_scale(&t, s->scale)) SCENE_QUADS_DECLINE();
   double cx0 = 0, cy0 = 0, cx1 = pw, cy1 = ph;
   for (int k = 0; k < c->clip_count; k++) {
     const CompWalkClip *cl = &c->clips[k];
-    if (cl->r > 0) return 0;
+    if (cl->r > 0) SCENE_QUADS_DECLINE();
     double x0 = cl->x > cx0 ? cl->x : cx0;
     double y0 = cl->y > cy0 ? cl->y : cy0;
     double x1 = cl->x + cl->w < cx1 ? cl->x + cl->w : cx1;
@@ -225,7 +252,7 @@ static int scene_chunk_quads(GpuScene *s, const CompWalkChunk *c, int pw, int ph
   }
   if (cx1 <= cx0 || cy1 <= cy0) return 1; // nothing of the chunk is visible
   int clip = gpu_scene_clip(s, cx0, cy0, cx1, cy1);
-  if (clip < 0) return 0;
+  if (clip < 0) SCENE_QUADS_DECLINE();
   for (size_t i = first; i < end; i++) {
     const Cmd *cmd = &list->cmds[i];
     double x = 0, y = 0, w = 0, h = 0;
@@ -234,12 +261,13 @@ static int scene_chunk_quads(GpuScene *s, const CompWalkChunk *c, int pw, int ph
     } else if (cmd->kind == CMD_LINE && (int)cmd->radius == 0 && cmd->line_width > 0) {
       x = cmd->x; y = cmd->y; w = cmd->w; h = cmd->line_width;
     } else {
-      return 0;
+      SCENE_QUADS_DECLINE();
     }
     double dx, dy, dw, dh;
     scene_snap_rect(&t, c->transforms, x, y, w, h, &dx, &dy, &dw, &dh);
     gpu_scene_quad(s, dx, dy, dw, dh, clip, cmd->color, c->alpha);
   }
+#undef SCENE_QUADS_DECLINE
   return 1;
 }
 
@@ -253,12 +281,17 @@ static int scene_chunk_fallback(GpuScene *s, GpuMetal *gpu, const CompWalkChunk 
   // A chunk whose pixels its commands do not pin down (a canvas, a video) must not be cached;
   // Stage A leaves those frames to the existing replay.
   if (key == 0) return 0;
-  unsigned char *rgba = NULL;
   int x = 0, y = 0, w = 0, h = 0;
-  if (!raster_chunk_rgba(c, &c->m, 1, region, &rgba, &x, &y, &w, &h)) return 1;
-  int tex = gpu_metal_fallback_texture(gpu, key, rgba, w, h);
-  free(rgba);
-  if (tex < 0) return 0;
+  int tex = gpu_metal_fallback_lookup(gpu, key, &x, &y, &w, &h);
+  if (tex < 0) {
+    // Only a cache miss pays the CoreGraphics raster; unchanged content draws its kept texture.
+    unsigned char *rgba = NULL;
+    g_gpu_scene_rasters++;
+    if (!raster_chunk_rgba(c, &c->m, 1, region, &rgba, &x, &y, &w, &h)) return 1;
+    tex = gpu_metal_fallback_texture(gpu, key, rgba, w, h, x, y);
+    free(rgba);
+    if (tex < 0) return 0;
+  }
   gpu_scene_image(s, x, y, w, h, tex, c->alpha);
   if (s->fallback_count < GPU_SCENE_MAX_FALLBACKS) {
     GpuFallbackSpan *span = &s->fallbacks[s->fallback_count++];
@@ -277,6 +310,8 @@ static int scene_chunk_fallback(GpuScene *s, GpuMetal *gpu, const CompWalkChunk 
 
 int gpu_scene_build(GpuScene *s, GpuMetal *gpu, double scale, int pw, int ph, uint32_t background) {
   gpu_scene_reset(s);
+  // A backdrop filter needs the scene behind it; until Stage F, the whole frame replays.
+  if (gpu_scene_has_backdrop()) return 0;
   if (s->fallbacks == NULL) {
     s->fallbacks = (GpuFallbackSpan *)calloc(GPU_SCENE_MAX_FALLBACKS, sizeof(GpuFallbackSpan));
     if (s->fallbacks == NULL) return 0;
@@ -324,6 +359,7 @@ int gpu_raster_frame(int target, double scale, int pw, int ph) {
     if (g_gpu_metal != NULL) atexit(gpu_raster_shutdown);
   }
   if (g_gpu_metal == NULL) return 0;
+  g_gpu_scene_rasters = 0;
   // Begin the frame first: the scene build touches fallback textures, whose LRU stamps carry the
   // current frame number.
   if (!gpu_metal_begin_frame(g_gpu_metal)) return 0;
@@ -338,6 +374,10 @@ int gpu_raster_frame(int target, double scale, int pw, int ph) {
   }
   gpu_metal_end_frame(g_gpu_metal);
   gpu_metal_fallback_end_frame(g_gpu_metal);
+  if (gpu_raster_stats()) {
+    fprintf(stderr, "native: gpu_raster_scene: fallbacks=%d rasters=%lu\n",
+            g_gpu_scene.fallback_count, g_gpu_scene_rasters);
+  }
   return 1;
 }
 

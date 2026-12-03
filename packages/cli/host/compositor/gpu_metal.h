@@ -41,12 +41,17 @@ void gpu_metal_cancel_frame(GpuMetal *m);
 /** Reads the last frame drawn into `target` back as straight RGBA8, rows top down. */
 int gpu_metal_readback(GpuMetal *m, int target, unsigned char *out, int stride);
 
-/** The fallback texture for `key`, uploading `rgba` on a miss. Answers a backend texture id, or
- *  -1 when the cache cannot grow. The cache is capped at 64 MB and evicts the least-recently-used
+/** Looks up the fallback texture for `key`, marking it used by this frame. Answers a backend
+ *  texture id, or -1 on a miss; on a hit the span's device rect is written through the pointers. */
+int gpu_metal_fallback_lookup(GpuMetal *m, uint64_t key, int *x, int *y, int *w, int *h);
+
+/** Adds the fallback texture for `key`, uploading `rgba` at the span's device rect. Answers a
+ *  backend texture id, or -1 when the cache cannot grow. The cache is capped at 64 MB and evicts the least-recently-used
  *  entries the current frame did not use; entries idle for GPU_FALLBACK_IDLE_FRAMES are dropped
  *  even under the cap. */
 #define GPU_FALLBACK_IDLE_FRAMES 60
-int gpu_metal_fallback_texture(GpuMetal *m, uint64_t key, const unsigned char *rgba, int w, int h);
+int gpu_metal_fallback_texture(GpuMetal *m, uint64_t key, const unsigned char *rgba, int w, int h,
+                               int x, int y);
 /** Marks the start/end of a frame's fallback cache use, for the LRU. */
 void gpu_metal_fallback_begin_frame(GpuMetal *m);
 void gpu_metal_fallback_end_frame(GpuMetal *m);

@@ -38,7 +38,8 @@
   NSMutableArray *ring;
   NSUInteger ringCap[GPU_RING_SLOTS];
   size_t ringCursor;
-  int ringSlot;
+  int ringSlot;   // the slot this frame encodes into
+  int ringNext;   // the slot the next submitted frame will use; cancels do not consume one
   dispatch_semaphore_t inFlight;
 
   uint64_t frameSeq;
@@ -54,6 +55,8 @@
   NSMutableArray<NSNumber *> *fbTex;
   NSMutableArray<NSNumber *> *fbW;
   NSMutableArray<NSNumber *> *fbH;
+  NSMutableArray<NSNumber *> *fbX;
+  NSMutableArray<NSNumber *> *fbY;
   NSMutableArray<NSNumber *> *fbUsed;
   size_t fbBytes;
 }
@@ -86,6 +89,8 @@ GpuMetal *gpu_metal_create(CompBackend *backend, void *layer) {
   m->fbTex = [NSMutableArray array];
   m->fbW = [NSMutableArray array];
   m->fbH = [NSMutableArray array];
+  m->fbX = [NSMutableArray array];
+  m->fbY = [NSMutableArray array];
   m->fbUsed = [NSMutableArray array];
   return m;
 }
@@ -137,7 +142,9 @@ int gpu_metal_begin_frame(GpuMetal *m) {
   if (m == NULL || m->frameOpen) return 0;
   dispatch_semaphore_wait(m->inFlight, DISPATCH_TIME_FOREVER);
   m->frameSeq++;
-  m->ringSlot = (int)((m->frameSeq - 1) % GPU_RING_SLOTS);
+  // A cancelled frame must not consume a slot: ringNext advances only when a command buffer is
+  // submitted, so the next frame cannot reuse a buffer an in-flight frame still reads.
+  m->ringSlot = m->ringNext;
   m->ringCursor = 0;
   m->frameOpen = YES;
   m->lastStatsDraws = 0;
@@ -161,6 +168,8 @@ static void gpu_fallback_remove(GpuMetal *m, NSUInteger i) {
   [m->fbTex removeObjectAtIndex:i];
   [m->fbW removeObjectAtIndex:i];
   [m->fbH removeObjectAtIndex:i];
+  [m->fbX removeObjectAtIndex:i];
+  [m->fbY removeObjectAtIndex:i];
   [m->fbUsed removeObjectAtIndex:i];
 }
 
@@ -191,7 +200,24 @@ void gpu_metal_fallback_end_frame(GpuMetal *m) {
   }
 }
 
-int gpu_metal_fallback_texture(GpuMetal *m, uint64_t key, const unsigned char *rgba, int w, int h) {
+int gpu_metal_fallback_lookup(GpuMetal *m, uint64_t key, int *x, int *y, int *w, int *h) {
+  if (m == NULL) return -1;
+  NSNumber *want = @(key);
+  for (NSUInteger i = 0; i < m->fbKey.count; i++) {
+    if ([m->fbKey[i] isEqualToNumber:want]) {
+      m->fbUsed[i] = @(m->frameSeq);
+      if (x != NULL) *x = m->fbX[i].intValue;
+      if (y != NULL) *y = m->fbY[i].intValue;
+      if (w != NULL) *w = m->fbW[i].intValue;
+      if (h != NULL) *h = m->fbH[i].intValue;
+      return m->fbTex[i].intValue;
+    }
+  }
+  return -1;
+}
+
+int gpu_metal_fallback_texture(GpuMetal *m, uint64_t key, const unsigned char *rgba, int w, int h,
+                               int x, int y) {
   if (m == NULL || rgba == NULL || w <= 0 || h <= 0) return -1;
   NSNumber *want = @(key);
   for (NSUInteger i = 0; i < m->fbKey.count; i++) {
@@ -207,6 +233,8 @@ int gpu_metal_fallback_texture(GpuMetal *m, uint64_t key, const unsigned char *r
   [m->fbTex addObject:@(tex)];
   [m->fbW addObject:@(w)];
   [m->fbH addObject:@(h)];
+  [m->fbX addObject:@(x)];
+  [m->fbY addObject:@(y)];
   [m->fbUsed addObject:@(m->frameSeq)];
   m->fbBytes += (size_t)w * (size_t)h * 4u;
   return tex;
@@ -315,6 +343,7 @@ int gpu_metal_draw_scene(GpuMetal *m, const GpuScene *scene, int target, int pw,
   }];
   if (drawable != nil) [cb presentDrawable:drawable];
   [cb commit];
+  m->ringNext = (m->ringSlot + 1) % GPU_RING_SLOTS;
   m->lastStatsInstances = instances;
   m->lastCommandBuffer = cb;
   m->lastCpuMs = CACurrentMediaTime() * 1000.0 - started;
