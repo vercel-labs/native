@@ -261,6 +261,9 @@ static NSMutableDictionary<NSString *, NSFont *> *g_fonts = nil;
 // new size/weight pair every frame.
 static NSMutableArray<NSString *> *g_font_order = nil;
 #define FONT_CACHE_MAX 256
+// The raster workers resolve fonts in parallel: one mutex covers the resolved fonts, the
+// insertion order the bound evicts from, the fake-face flags and the registered runs.
+static pthread_mutex_t g_font_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 
 // Filled in with the line, font and metric caches below; registration and reset drop them.
 static void clear_text_caches(void);
@@ -536,7 +539,7 @@ static NSString *font_run_key(HFontRun *run) {
   return key;
 }
 
-double host_register_features(const uint8_t *spec, size_t spec_len) {
+static double register_features_locked(const uint8_t *spec, size_t spec_len) {
   @autoreleasepool {
     if (!g_font_runs) g_font_runs = [NSMutableArray array];
     HFontRun *run = [HFontRun new];
@@ -676,6 +679,13 @@ double host_register_features(const uint8_t *spec, size_t spec_len) {
   }
 }
 
+double host_register_features(const uint8_t *spec, size_t spec_len) {
+  pthread_mutex_lock(&g_font_cache_lock);
+  double answer = register_features_locked(spec, spec_len);
+  pthread_mutex_unlock(&g_font_cache_lock);
+  return answer;
+}
+
 // Whether the host draws the run's glyphs thicker or slanted itself, because the family has no
 // bold or italic face: one dictionary per kind, keyed like the font cache.
 static NSMutableDictionary<NSString *, NSNumber *> *g_fake_bold = nil;
@@ -687,8 +697,18 @@ static BOOL fake_flag(NSMutableDictionary<NSString *, NSNumber *> *d, double siz
   return flag.boolValue;
 }
 
-static BOOL font_is_fake_bold(double size, double weight) { return fake_flag(g_fake_bold, size, weight); }
-static BOOL font_is_fake_italic(double size, double weight) { return fake_flag(g_fake_italic, size, weight); }
+static BOOL font_is_fake_bold(double size, double weight) {
+  pthread_mutex_lock(&g_font_cache_lock);
+  BOOL answer = fake_flag(g_fake_bold, size, weight);
+  pthread_mutex_unlock(&g_font_cache_lock);
+  return answer;
+}
+static BOOL font_is_fake_italic(double size, double weight) {
+  pthread_mutex_lock(&g_font_cache_lock);
+  BOOL answer = fake_flag(g_fake_italic, size, weight);
+  pthread_mutex_unlock(&g_font_cache_lock);
+  return answer;
+}
 
 // A page's faces belong to it: a family id is an index into the page's own tables, so a batch that
 // renders several pages in one process starts each page without the last one's faces, and the
@@ -797,6 +817,7 @@ static HTextCache *thread_text_cache(void) {
 }
 
 void host_reset_fonts(void) {
+  pthread_mutex_lock(&g_font_cache_lock);
   clear_text_caches();
   g_raster_epoch++;
   if (g_faces) [g_faces removeAllObjects];
@@ -807,6 +828,7 @@ void host_reset_fonts(void) {
   if (g_fake_italic) [g_fake_italic removeAllObjects];
   if (g_break_ids) [g_break_ids removeAllObjects];
   if (g_break_lists) [g_break_lists removeAllObjects];
+  pthread_mutex_unlock(&g_font_cache_lock);
 }
 
 
@@ -1187,7 +1209,7 @@ static NSArray *merged_feature_list(NSString *faceSpec, NSArray *run) {
 static NSFont *family_font(HFontFallback *fb, double size, double weight, BOOL italic, NSString *lang);
 static NSArray *language_cascade(NSFont *f, NSString *lang);
 
-static NSFont *font_for(double size, double weight) {
+static NSFont *font_for_locked(double size, double weight) {
   if (!g_fonts) g_fonts = [NSMutableDictionary dictionary];
   NSString *key = [NSString stringWithFormat:@"%g/%g", size, weight];
   NSFont *f = g_fonts[key];
@@ -1308,12 +1330,24 @@ static NSFont *font_for(double size, double weight) {
   return f;
 }
 
+/** The resolved font for a size and packed weight, from the shared cache. */
+static NSFont *font_for(double size, double weight) {
+  pthread_mutex_lock(&g_font_cache_lock);
+  NSFont *font = font_for_locked(size, weight);
+  pthread_mutex_unlock(&g_font_cache_lock);
+  return font;
+}
+
 // A line of text. `letter` is added after each character and `word` to each space as well, the
 // way letter-spacing and word-spacing work; both are zero for ordinary text.
 // The run a packed font weight names, or nil for the plain font.
 static HFontRun *run_for_weight(double weight) {
+  pthread_mutex_lock(&g_font_cache_lock);
   double run = floor(weight / 10000000.0);
-  return run >= 1 && g_font_runs && run <= g_font_runs.count ? g_font_runs[(NSUInteger)(run - 1)] : nil;
+  HFontRun *found = run >= 1 && g_font_runs && run <= g_font_runs.count
+    ? g_font_runs[(NSUInteger)(run - 1)] : nil;
+  pthread_mutex_unlock(&g_font_cache_lock);
+  return found;
 }
 
 // The face a packed font weight's own family gives its weight and style, as font_for picks it.
