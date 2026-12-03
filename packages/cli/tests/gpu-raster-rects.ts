@@ -61,6 +61,25 @@ const s = document.getElementById("scroller") as HTMLElement;
 s.scrollTop = 13;
 `;
 
+// A page the GPU scene cannot express as primitives: a 2D canvas is keyless (its pixels change
+// without a new command), so the frame must fall back to the existing compositor even with the
+// flag on. The snapshot must still be written and must match the flag-off picture.
+const CANVAS_PAGE = `<!doctype html>
+<html><head><meta charset="utf-8">
+<meta name="native-window" content="width=120, height=80">
+<style>html, body { margin: 0; width: 120px; height: 80px; background: #ffffff; }
+canvas { display: block; position: absolute; left: 10px; top: 8px; width: 100px; height: 64px; }</style>
+</head><body><canvas id="c" width="200" height="128"></canvas><script src="app.ts"></script></body></html>`;
+
+const CANVAS_SCRIPT = `
+const c = document.getElementById("c") as HTMLCanvasElement;
+const ctx = c.getContext("2d")!;
+ctx.fillStyle = "#123456";
+ctx.fillRect(0, 0, 100, 64);
+ctx.fillStyle = "#e11d48";
+ctx.fillRect(60, 20, 30, 30);
+`;
+
 let failed = 0;
 function ok(name: string, cond: boolean, detail = ""): void {
   if (!cond) failed++;
@@ -97,17 +116,19 @@ function writeDiffImage(path: string, a: Image, b: Image): void {
 
 const root = mkdtempSync(join(tmpdir(), "native-gpu-raster-rects-"));
 mkdirSync(root, { recursive: true });
-writeFileSync(join(root, "index.html"), PAGE);
-writeFileSync(join(root, "app.ts"), SCRIPT);
-const exe = join(root, "app");
-const build = spawnSync("node", ["compiler/cli.ts", "build", root, "-o", exe], { encoding: "utf8" });
-ok("the page builds", build.status === 0, (build.stderr ?? "").slice(-800));
-if (build.status !== 0) {
-  console.log(`\n${failed} failed`);
-  process.exit(1);
+
+function buildPage(name: string, html: string, script: string): string {
+  const dir = join(root, name);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "index.html"), html);
+  writeFileSync(join(dir, "app.ts"), script);
+  const exe = join(dir, "app");
+  const build = spawnSync("node", ["compiler/cli.ts", "build", dir, "-o", exe], { encoding: "utf8" });
+  ok(`${name}: the page builds`, build.status === 0, (build.stderr ?? "").slice(-800));
+  return exe;
 }
 
-function snapshot(name: string, gpu: boolean): { image: Image; stderr: string; out: string } {
+function snapshot(exe: string, name: string, gpu: boolean): { image: Image; stderr: string; out: string } {
   const out = join(root, `${name}.png`);
   const r = spawnSync(exe, [], { encoding: "utf8", env: {
     ...process.env,
@@ -123,8 +144,13 @@ function snapshot(name: string, gpu: boolean): { image: Image; stderr: string; o
   return { image: decodePng(out), stderr: r.stderr, out };
 }
 
-const off = snapshot("off", false);
-const on = snapshot("on", true);
+const rectExe = buildPage("rects", PAGE, SCRIPT);
+if (!existsSync(rectExe)) {
+  console.log(`\n${failed} failed`);
+  process.exit(1);
+}
+const off = snapshot(rectExe, "off", false);
+const on = snapshot(rectExe, "on", true);
 const d = diffImages(off.image, on.image);
 const diffPath = join(root, "diff.png");
 writeDiffImage(diffPath, off.image, on.image);
@@ -151,6 +177,19 @@ console.log(`# stats: draws=${draws} instances=${instances} fallbacks=${fallback
 ok("the GPU rasterizer drew the rect page", draws > 0 && instances > 0, `${draws} draws, ${instances} instances`);
 ok("no chunk of the rect page needed the fallback", fallbacks === 0, `${fallbacks} fallback spans`);
 ok("the flag-off path does not run the GPU rasterizer", !/gpu_raster:/.test(off.stderr));
+
+// The keyless canvas frame: the GPU scene declines it, so both the live composite and the
+// snapshot must fall back to the replay rather than failing.
+const canvasExe = buildPage("canvas", CANVAS_PAGE, CANVAS_SCRIPT);
+if (existsSync(canvasExe)) {
+  const canvasOff = snapshot(canvasExe, "canvas-off", false);
+  const canvasOn = snapshot(canvasExe, "canvas-on", true);
+  const cd = diffImages(canvasOff.image, canvasOn.image);
+  console.log(`# canvas fallback: differing=${cd.differing} max=${cd.max}/255 at ${cd.at}`);
+  ok("the canvas page still snapshots with the flag on", canvasOn.image.w > 0 && canvasOn.image.h > 0);
+  ok("the canvas page matches both paths", cd.differing === 0,
+     `${cd.differing} pixels differ, max ${cd.max} at ${cd.at}`);
+}
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);
