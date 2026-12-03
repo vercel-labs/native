@@ -3600,6 +3600,10 @@ export function paintRootDamage(root: Node, rects: number[][]): void {
   // when the host has no picture to patch, or can't place the damaged boxes in it, it answers no
   // and the frame paints the whole page instead.
   if (hostCompositorOn() !== 0 && hostDamageCanMerge(damageSerialsText(), spec) === 0) {
+    // The rectangles were worked out, but the host had no picture to patch them into (a headless
+    // run presents none), so this frame paints the page whole. The stats line says so: a test that
+    // reads the paint stage must not take this frame for a damaged one.
+    damage.reason = "damaged-fallback";
     paintRoot(root);
     return;
   }
