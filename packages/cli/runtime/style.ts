@@ -510,6 +510,12 @@ function parsedHas(body: string): Selector[] | null {
   return v;
 }
 
+/** A node a :has() walk visits: a DOM element, never a box the style pass generates (::before,
+ *  ::backdrop and the like live among their owner's kids but are not its children). */
+function domElement(n: Node): boolean {
+  return n.isElementNode && n.pseudoKind === P.PE_NONE;
+}
+
 /** Does the element have a relative match for one of the compound's :has() arguments? */
 function hasApplies(el: Element, list: readonly string[]): boolean {
   for (const raw of list) {
@@ -551,15 +557,15 @@ function hasOne(anchor: Element, comb: number, body: string, onSubject: boolean 
       return false;
     }
     if (comb === COMB_CHILD) {
-      for (const k of anchor.kids) if (k instanceof Element && at(k)) return true;
+      for (const k of anchor.kids) if (domElement(k) && at(k as Element)) return true;
       return false;
     }
     let found = false;
     const walk = (n: Node): void => {
       if (found) return;
       for (const k of n.kids) {
-        if (!(k instanceof Element)) continue;
-        if (at(k)) { found = true; return; }
+        if (!domElement(k)) continue;
+        if (at(k as Element)) { found = true; return; }
         walk(k);
       }
     };
@@ -591,19 +597,19 @@ function hasOne(anchor: Element, comb: number, body: string, onSubject: boolean 
   let found = false;
   const walk = (n: Node): void => {
     if (found) return;
-    if (n instanceof Element) {
-      if (tryAt(n)) { found = true; return; }
+    if (n.isElementNode && (n as Element).pseudoKind === P.PE_NONE) {
+      if (tryAt(n as Element)) { found = true; return; }
       for (const kid of n.kids) walk(kid);
     }
   };
-  for (const kid of anchor.kids) walk(kid);
+  for (const kid of anchor.kids) if (domElement(kid)) walk(kid);
   return found;
 }
 
 /** Whether `el` or anything below it matches `f`. */
 function subtreeMatches(el: Element, f: (c: Element) => boolean): boolean {
   if (f(el)) return true;
-  for (const kid of el.kids) if (kid instanceof Element && subtreeMatches(kid, f)) return true;
+  for (const kid of el.kids) if (domElement(kid) && subtreeMatches(kid as Element, f)) return true;
   return false;
 }
 
