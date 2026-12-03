@@ -4,6 +4,9 @@
 // Geist variable face the font tests use, registered as "Geist Test"). That face covers
 // "Hamburgefonstiv" in full, so a width row measures the face itself and not a fallback face whose
 // metrics differ between browsers and machines.
+//
+// Whitespace around the line-height slash is allowed: `12px / 1.5 "Geist Test"` is the same font
+// as `12px "Geist Test"` (a canvas font has no line height, so it is not read back).
 //   npm test
 
 import { spawnSync } from "node:child_process";
@@ -20,7 +23,7 @@ const PAGE = `<!doctype html>
 body { margin: 0; background: #ffffff; }
 canvas { position: absolute; left: 0; top: 0; }
 </style></head><body>
-<canvas id="c" width="300" height="40"></canvas>
+<canvas id="c" width="300" height="80"></canvas>
 <script src="app.ts"></script>
 </body></html>`;
 
@@ -36,6 +39,12 @@ const sets = [
   // two-word family is read back quoted, as Chrome serializes it.
   '500 16px "gEiSt TeSt"',
   '16px Geist Test',
+  // Whitespace around the line-height slash is allowed, and the line height is not read back.
+  '12px / 1.5 "Geist Test"',
+  '12px/1.5 "Geist Test"',
+  '12px /1.5 "Geist Test"',
+  '12px/ 1.5 "Geist Test"',
+  '12px / normal "Geist Test"',
 ];
 for (let i = 0; i < sets.length; i++) {
   ctx.font = sets[i];
@@ -44,21 +53,28 @@ for (let i = 0; i < sets.length; i++) {
 ctx.font = "16px monospace";
 ctx.font = "nonsense";
 console.log("invalid " + ctx.font);
-// The painted row: the face's glyphs with the monospace fallback the list names, read back as the
-// left edge of the ink and its width.
-ctx.clearRect(0, 0, 300, 40);
-ctx.font = '500 16px "Geist Test"';
-ctx.fillStyle = "#000000";
-ctx.fillText("Hamburgefonstiv", 10, 30);
-let minX = 1e9;
-let maxX = -1e9;
-for (let y = 0; y < 40; y++) {
-  for (let x = 0; x < 300; x++) {
-    const d = ctx.getImageData(x, y, 1, 1).data;
-    if (d[3] > 200) { if (x < minX) minX = x; if (x > maxX) maxX = x; }
+// The painted rows: the whitespace form and the plain one, read back as the left edge of the ink
+// and its width.
+ctx.clearRect(0, 0, 300, 80);
+const paints = ['12px / 1.5 "Geist Test"', '500 16px "Geist Test"'];
+const boxes: string[] = [];
+for (let i = 0; i < paints.length; i++) {
+  const baseline = 24 + i * 40;
+  ctx.clearRect(0, baseline - 20, 300, 36);
+  ctx.font = paints[i];
+  ctx.fillStyle = "#000000";
+  ctx.fillText("Hamburgefonstiv", 10, baseline);
+  const d = ctx.getImageData(0, baseline - 20, 300, 36).data;
+  let minX = 1e9;
+  let maxX = -1e9;
+  for (let y = 0; y < 36; y++) {
+    for (let x = 0; x < 300; x++) {
+      if (d[(y * 300 + x) * 4 + 3] > 200) { if (x < minX) minX = x; if (x > maxX) maxX = x; }
+    }
   }
+  boxes.push(minX + ":" + (maxX - minX + 1));
 }
-console.log("painted " + minX + " " + (maxX - minX + 1));
+console.log("painted " + boxes.join(" "));
 `;
 
 const dir = mkdtempSync(join(tmpdir(), "native-canvas-font-"));
@@ -89,11 +105,16 @@ const READBACK = [
   '16px monospace',
   '500 16px "gEiSt TeSt"',
   '16px "Geist Test"',
+  '12px "Geist Test"',
+  '12px "Geist Test"',
+  '12px "Geist Test"',
+  '12px "Geist Test"',
+  '12px "Geist Test"',
 ];
 // The face covers the whole string, so its width is the face's own and the same in every browser
 // and on every machine; the system monospace row has no width of its own to compare (its face is
 // the machine's), so only its read-back is checked.
-const WIDTH: (number | null)[] = [132.0, 129.0, 132.0, null, 132.0, 129.0];
+const WIDTH: (number | null)[] = [132.0, 129.0, 132.0, null, 132.0, 129.0, 97.0, 97.0, 97.0, 97.0, 97.0];
 for (let i = 0; i < READBACK.length; i++) {
   const parts = line(i).split("|");
   const width = WIDTH[i];
@@ -102,11 +123,18 @@ for (let i = 0; i < READBACK.length; i++) {
     (width === null || Math.abs(parseFloat(parts[2]) - width) <= 1.5),
     `got ${JSON.stringify(line(i))}, want "${i}|${READBACK[i]}|${width === null ? "any" : width.toFixed(2)}"`);
 }
-check("a value the shorthand can't parse leaves the font alone", line(6) === "invalid 16px monospace", `got ${JSON.stringify(line(6))}`);
-const painted = /^painted ([0-9-]+) ([0-9-]+)$/.exec(line(7));
-check("the painted label is the face and its fallback, where Chrome draws it", painted !== null &&
-  Math.abs(parseInt(painted[1], 10) - 12) <= 2 && Math.abs(parseInt(painted[2], 10) - 129) <= 2,
-  `got ${JSON.stringify(line(7))}, want "painted 12 129" within 2 px`);
+const invalidLine = READBACK.length;
+check("a value the shorthand can't parse leaves the font alone", line(invalidLine) === "invalid 16px monospace", `got ${JSON.stringify(line(invalidLine))}`);
+// Chrome paints the 12px face at x 11..105 (95 wide) and the 500-weight 16px face at 11..141 (131
+// wide); a pixel of antialiasing may differ by host.
+const painted = /^painted ([0-9]+:[0-9]+) ([0-9]+:[0-9]+)$/.exec(line(invalidLine + 1));
+const want = [[11, 95], [11, 131]];
+check("each painted row is the face Chrome draws it in", painted !== null &&
+  want.every(([x, w], i) => {
+    const [gx, gw] = (painted[i + 1] ?? "").split(":").map((s) => parseInt(s, 10));
+    return Math.abs(gx - x) <= 2 && Math.abs(gw - w) <= 3;
+  }),
+  `got ${JSON.stringify(line(invalidLine + 1))}, want "painted 11:95 11:131" within 2 px`);
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

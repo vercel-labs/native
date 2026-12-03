@@ -281,7 +281,6 @@ function parseFont(font: string): CanvasFont | null {
   let stretch = 100;
   let stretchText = "";
   let sizeText = "";
-  let lineText = "";
   let at = 0;
   const n = raw.length;
   let sawSize = false;
@@ -314,15 +313,20 @@ function parseFont(font: string): CanvasFont | null {
     while (at < n && raw[at] === " ") at++;
   }
   if (!sawSize) return null;
-  if (raw[at] === "/") {
-    let j = at + 1;
+  // CSS allows whitespace around the line-height slash (`12px / 1.5 Inter`). A canvas font has no
+  // line height, so Chrome parses it and leaves it out of the shorthand it reads back.
+  let afterSize = at;
+  while (afterSize < n && raw[afterSize] === " ") afterSize++;
+  if (raw[afterSize] === "/") {
+    let j = afterSize + 1;
     while (j < n && raw[j] === " ") j++;
     let k = j;
     while (k < n && raw[k] !== " ") k++;
-    lineText = raw.slice(j, k);
-    if (lineText === "") return null;
+    if (k === j) return null; // a slash with no line height
     at = k;
     while (at < n && raw[at] === " ") at++;
+  } else {
+    at = afterSize;
   }
   const names = parseFamilies(raw.slice(at).trim());
   if (names === null) return null;
@@ -334,7 +338,6 @@ function parseFont(font: string): CanvasFont | null {
   if (weightText !== "") text += weightText + " ";
   if (stretchText !== "") text += stretchText + " ";
   text += sizeText;
-  if (lineText !== "") text += "/" + lineText;
   text += " ";
   for (let i = 0; i < names.length; i++) text += (i > 0 ? ", " : "") + familyCss(names[i]);
   return { text, size: parseFloat(sizeText), families, weight, italic: style !== "", stretch };
