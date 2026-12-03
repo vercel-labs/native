@@ -4281,15 +4281,33 @@ static void draw_surface_part(cairo_t *cr, cairo_surface_t *surf, double x, doub
   double rx = r.w / sw, ry = r.h / sh;
   // The pattern is the source rectangle alone, not the whole picture: the filter kernel at the
   // rectangle's edge then clamps to that edge instead of reading the pixels beside it, which for
-  // a border image would be the neighbouring slice.
-  cairo_surface_t *part = cairo_surface_create_for_rectangle(surf, sx, sy, sw, sh);
-  if (cairo_surface_status(part) != CAIRO_STATUS_SUCCESS) {
-    cairo_surface_destroy(part);
+  // a border image would be the neighbouring slice. Two cases keep the whole picture instead: a
+  // rectangle that is the whole picture (every edge is then the surface's own), and a rectangle
+  // too thin to be a surface of its own (a 1x1 picture under a 100% slice), whose subsurface has
+  // no extent to sample and would read as nothing.
+  cairo_surface_t *part = NULL;
+  if (cairo_surface_get_type(surf) == CAIRO_SURFACE_TYPE_IMAGE) {
+    const int iw = cairo_image_surface_get_width(surf);
+    const int ih = cairo_image_surface_get_height(surf);
+    // A rectangle that is the whole picture (a 1x1 picture under a 100% slice) has no edge of
+    // its own to clamp to: the surface's own edges already do. A rectangle with no whole pixel
+    // in it cannot be a subsurface and keeps the same path.
+    const int whole = sx <= 0 && sy <= 0 && sw >= iw && sh >= ih;
+    if (!whole && sw >= 1 && sh >= 1) {
+      cairo_surface_t *sub = cairo_surface_create_for_rectangle(surf, sx, sy, sw, sh);
+      if (sub != NULL) {
+        if (cairo_surface_status(sub) == CAIRO_STATUS_SUCCESS) part = sub;
+        else cairo_surface_destroy(sub);
+      }
+    }
+  }
+  const int wholePattern = part == NULL;
+  if (wholePattern) {
     part = surf;
     cairo_surface_reference(part);
   }
-  double ox = part == surf ? sx : 0;
-  double oy = part == surf ? sy : 0;
+  double ox = wholePattern ? sx : 0;
+  double oy = wholePattern ? sy : 0;
   cairo_pattern_t *pat = cairo_pattern_create_for_surface(part);
   cairo_matrix_t m;
   m.xx = 1 / rx; m.yy = 1 / ry; m.xy = 0; m.yx = 0;
