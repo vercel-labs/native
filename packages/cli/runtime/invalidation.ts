@@ -348,10 +348,11 @@ export function markLayoutDirty(el: Node): void {
  */
 export function markPaintDirty(node: Node, fresh: boolean = false): void {
   if (paintDamage.full) return;
-  if (!node.isConnected) {
-    markFullPaint("dirty-disconnected");
-    return;
-  }
+  // A node the document doesn't hold has no painted span, so a change to it paints nothing. It
+  // is painted when it is put in the document: the layout pass that follows records its box. This
+  // is the scratch-canvas path — an app samples a picture into a canvas made with createElement
+  // every frame, and its draws must not paint the page.
+  if (!node.isConnected) return;
   if (paintDamage.nodes.length < 256) {
     paintDamage.nodes.push(node);
     // A box that arrived this frame has no old pixels; its bounds before layout would resolve to
