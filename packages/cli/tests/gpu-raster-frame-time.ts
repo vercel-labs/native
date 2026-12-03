@@ -10,7 +10,7 @@
 // Timing belongs on the build Mac, normally macos-27-a.
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -47,25 +47,35 @@ const tick = (ms: number): void => {
 requestAnimationFrame(tick);
 `;
 
-const dir = mkdtempSync(join(tmpdir(), "native-gpu-raster-perf-"));
+// GPU_RASTER_DIR keeps the built app between runs, so tuning the measurement does not rebuild it.
+const dir = process.env.GPU_RASTER_DIR ?? mkdtempSync(join(tmpdir(), "native-gpu-raster-perf-"));
+mkdirSync(dir, { recursive: true });
 writeFileSync(join(dir, "index.html"), PAGE);
 writeFileSync(join(dir, "app.ts"), SCRIPT);
 const exe = join(dir, "app");
-const build = spawnSync("node", ["compiler/cli.ts", "build", dir, "-o", exe], { encoding: "utf8" });
-if (build.status !== 0 || !existsSync(exe)) {
-  console.error(build.stderr);
-  process.exit(1);
+if (!existsSync(exe)) {
+  const build = spawnSync("node", ["compiler/cli.ts", "build", dir, "-o", exe], { encoding: "utf8" });
+  if (build.status !== 0 || !existsSync(exe)) {
+    console.error(build.stderr ?? build.stdout);
+    process.exit(1);
+  }
+} else {
+  console.log("# reusing " + exe);
 }
 
 const steps = Array.from({ length: FRAMES + 5 }, (_, i) => `frame ${i * 16}`).join(" | ");
 
-interface Sample { paint: number; total: number; raster: number; painted: number }
+interface Sample {
+  style: number; anim: number; layout: number; shape: number;
+  paint: number; total: number; raster: number; painted: number;
+}
 
 function measure(gpu: boolean): Sample[] {
   const r = spawnSync(exe, [], { encoding: "utf8", env: {
     ...process.env,
     NATIVE_STEPS: steps,
     NATIVE_FRAME_TIMES: "1",
+    NATIVE_COMPOSITOR_STATS: "1",
     NATIVE_DAMAGE: "0",
     NATIVE_COMPOSITOR_LIVE: "1",
     NATIVE_GPU_RASTER: gpu ? "1" : "0",
@@ -78,11 +88,15 @@ function measure(gpu: boolean): Sample[] {
   const out: Sample[] = [];
   let raster = 0;
   for (const line of r.stderr.split("\n")) {
-    const stats = /cpu_ms=([\d.]+)/.exec(line);
-    if (stats !== null && line.includes("gpu_raster:")) raster = Number(stats[1]);
-    const m = /^native: frame \d+ .* paint=([\d.]+) .* total=([\d.]+).* painted=(\d+)/.exec(line);
+    const gpuStats = /gpu_raster: .*cpu_ms=([\d.]+) gpu_ms=([\d.]+)/.exec(line);
+    if (gpuStats !== null) raster = Number(gpuStats[1]) + Number(gpuStats[2]);
+    const stats = /rasterms=([\d.]+)/.exec(line);
+    if (stats !== null) raster = Number(stats[1]);
+    const m = /^native: frame \d+ .* style=([\d.]+) anim=([\d.]+) layout=([\d.]+)(?: shape=([\d.]+))? paint=([\d.]+) .* total=([\d.]+).* painted=(\d+)/.exec(line);
     if (m !== null) {
-      out.push({ paint: Number(m[1]), total: Number(m[2]), raster, painted: Number(m[3]) });
+      out.push({ style: Number(m[1]), anim: Number(m[2]), layout: Number(m[3]),
+                 shape: m[4] === undefined ? 0 : Number(m[4]), paint: Number(m[5]),
+                 total: Number(m[6]), raster, painted: Number(m[7]) });
       raster = 0;
     }
   }
@@ -104,12 +118,12 @@ function steady(samples: Sample[], field: keyof Sample): number {
 }
 
 const REPS = 3;
-const off: { [k in keyof Sample]: number[] } = { paint: [], total: [], raster: [], painted: [] };
-const on: { [k in keyof Sample]: number[] } = { paint: [], total: [], raster: [], painted: [] };
+const off: { [k in keyof Sample]: number[] } = { style: [], anim: [], layout: [], shape: [], paint: [], total: [], raster: [], painted: [] };
+const on: { [k in keyof Sample]: number[] } = { style: [], anim: [], layout: [], shape: [], paint: [], total: [], raster: [], painted: [] };
 for (let rep = 0; rep < REPS; rep++) {
   const offSamples = measure(false);
   const onSamples = measure(true);
-  for (const field of ["paint", "total", "raster"] as (keyof Sample)[]) {
+  for (const field of ["style", "anim", "layout", "shape", "paint", "total", "raster"] as (keyof Sample)[]) {
     off[field].push(steady(offSamples, field));
     on[field].push(steady(onSamples, field));
   }
@@ -120,10 +134,12 @@ for (let rep = 0; rep < REPS; rep++) {
 
 const offTotal = median(off.total), onTotal = median(on.total);
 const offPaint = median(off.paint), onPaint = median(on.paint);
+const offRaster = median(off.raster), onRaster = median(on.raster);
 const speedTotal = offTotal / onTotal;
 const speedPaint = offPaint / onPaint;
+const speedRaster = offRaster / onRaster;
 console.log(`# ${COUNT} rects, ${W}x${H}, ${FRAMES} frames, median of ${REPS} runs`);
-console.log(`# flag off: frame ${offTotal.toFixed(2)} ms (paint ${offPaint.toFixed(2)} ms)`);
-console.log(`# flag on:  frame ${onTotal.toFixed(2)} ms (paint ${onPaint.toFixed(2)} ms)`);
+console.log(`# flag off: frame ${offTotal.toFixed(2)} ms (style ${median(off.style).toFixed(2)} anim ${median(off.anim).toFixed(2)} layout ${median(off.layout).toFixed(2)} paint ${offPaint.toFixed(2)}, raster batch ${offRaster.toFixed(2)} ms)`);
+console.log(`# flag on:  frame ${onTotal.toFixed(2)} ms (style ${median(on.style).toFixed(2)} anim ${median(on.anim).toFixed(2)} layout ${median(on.layout).toFixed(2)} paint ${onPaint.toFixed(2)}, raster batch ${onRaster.toFixed(2)} ms)`);
 console.log(`# GPU raster path: ${speedTotal.toFixed(2)}× ${speedTotal >= 1 ? "faster" : "slower"} per frame ` +
-            `(${speedPaint.toFixed(2)}× on the paint stage)`);
+            `(${speedPaint.toFixed(2)}× on the paint stage, ${speedRaster.toFixed(2)}× on the raster batch)`);
