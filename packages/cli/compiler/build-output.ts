@@ -5,7 +5,9 @@ import { join, resolve, sep } from "node:path";
 /** scriptc's warnings about the SDK's own runtime, shared and host code are ours to fix, not
  *  the app author's, so a build leaves them out (NATIVE_SDK_WARNINGS=1 shows them). A warning
  *  block runs from its `file:line:col - warning SC…` header to the next header or summary line;
- *  the SC6101 list drops its SDK entries, and the summary lines go when nothing is left. */
+ *  the SC6101 list drops its SDK entries, and the summary lines go when nothing is left. The
+ *  statements scriptc defers to run time print as their own block, and it goes when every site
+ *  in it is the SDK's. */
 export function withoutSdkWarnings(text: string, sdkRoot: string, bases: string[], mapPath?: (abs: string) => string): string {
   if (process.env.NATIVE_SDK_WARNINGS === "1") return text;
   const dirs = [join(sdkRoot, "runtime"), join(sdkRoot, "shared"), join(sdkRoot, "host")];
@@ -13,6 +15,29 @@ export function withoutSdkWarnings(text: string, sdkRoot: string, bases: string[
   // resolve() answers with the platform's separator, so a Windows path is matched on its own.
   const inSdk = (file: string): boolean =>
     bases.some((base) => { const abs = resolve(base, file); return dirs.some((d) => abs.startsWith(d + sep)); });
+  // scriptc prints the statements it defers to run time as a block of its own: a header line and
+  // one indented `file:line:col: SC1090: …` per site, with no `- warning` header to hang the path
+  // check on. An SDK-only block goes the way of every other SDK warning; a block naming a site of
+  // the app's stays whole.
+  const deferredHead = /^(?:This statement defers|These \d+ statements defer) to run time:/;
+  const deferredSite = /^ {2}(\S+?):\d+:\d+: SC\d+:/;
+  const body: string[] = [];
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const head = deferredHead.exec(lines[i]);
+    if (head === null) { body.push(lines[i]); continue; }
+    const sites: string[] = [];
+    let j = i + 1;
+    for (; j < lines.length; j++) {
+      const site = deferredSite.exec(lines[j]);
+      if (site === null) break;
+      sites.push(site[1]);
+    }
+    if (sites.length > 0 && sites.every(inSdk)) { i = j - 1; continue; }
+    body.push(...lines.slice(i, j));
+    i = j - 1;
+  }
+  text = body.join("\n");
   const out: string[] = [];
   let dropping = false;
   let kept = 0;

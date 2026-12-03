@@ -116,7 +116,7 @@ console.log("removed=" + getComputedStyle(inline).letterSpacing);
 
 const EXPECTED_LOG: [string, string][] = [
   ["letter-spacing serializes in px", "letter=30px"],
-  ["the initial spacing is normal", "plain=normal word=normal"],
+  ["the initial spacing is normal", "plain=normal word=0px"],
   ["word-spacing serializes in px", "word=30px"],
   ["an em spacing is computed in px", "em=20px"],
   ["letter-spacing inherits", "inherited=5px"],

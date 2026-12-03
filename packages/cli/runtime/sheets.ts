@@ -759,7 +759,12 @@ export class CSSStyleSheet {
     const off = Boolean(value);
     if (off === this.disabledFlag) return;
     this.disabledFlag = off;
-    if (this.compiled >= 0 && compiledOffSink !== null) compiledOffSink(this.compiled, off);
+    if (this.compiled >= 0 && compiledOffSink !== null) {
+      // A sheet whose element is out of the document keeps its rows stood down whatever this flag
+      // says; the insertion that brings the element back reads the flag again.
+      const owner = this.ownerNode;
+      compiledOffSink(this.compiled, off || (owner !== null && owner !== undefined && !owner.isConnected));
+    }
     invalidateStyle();
   }
   /** The text the current rules came from, so a <style> is parsed again only when it changes. */

@@ -783,6 +783,9 @@ function timingAt(el: Element, p: number, i: number): number[] {
  */
 function needsBehavior(p: number, au: number, bu: number): boolean {
   if (p === P.P_DISPLAY) return true;
+  // A vertical-align keyword and a length can't interpolate (baseline alone stands for 0): the
+  // pair changes only where transition-behavior allows a discrete change.
+  if (p === P.P_VERTICAL_ALIGN) return true;
   if (au === P.U_AUTO || bu === P.U_AUTO) {
     return p === P.P_WIDTH || p === P.P_HEIGHT || p === P.P_MIN_WIDTH || p === P.P_MAX_WIDTH ||
       p === P.P_MIN_HEIGHT || p === P.P_MAX_HEIGHT || p === P.P_FLEX_BASIS;
@@ -792,13 +795,9 @@ function needsBehavior(p: number, au: number, bu: number): boolean {
 
 function discretePair(p: number, av: number, au: number, bv: number, bu: number): boolean {
   if (p === P.P_VERTICAL_ALIGN) {
-    // `baseline` interpolates as the length 0, so only another keyword makes the pair discrete.
-    const aKw = au === P.U_NONE;
-    const bKw = bu === P.U_NONE;
-    if (aKw && bKw) return false;
-    if (aKw) return av !== P.VA_BASELINE;
-    if (bKw) return bv !== P.VA_BASELINE;
-    return false;
+    // A keyword and a length never interpolate (baseline included): the pair changes discretely,
+    // and only transition-behavior: allow-discrete starts a transition for it.
+    return au === P.U_NONE || bu === P.U_NONE;
   }
   if (p === P.P_DISPLAY) return true;
   return needsSameUnit(p) && au !== bu;

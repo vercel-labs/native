@@ -45,7 +45,7 @@ import { listCss, lengthText as sharedLengthText, originRows, transformRows } fr
 import { hasTransform, individualCss, originCss, transformCss } from "./transform.ts";
 import { getSheetContent, setSheetFonts } from "./sheets.ts";
 import { setHintFonts } from "./hints.ts";
-import { ANIMATION_LONGHANDS, TRANSITION_LONGHANDS, animValueText, itemText, valueList } from "../shared/css/anim.ts";
+import { ANIMATION_LONGHANDS, TRANSITION_LONGHANDS, animRows, animValueText, itemText, valueList } from "../shared/css/anim.ts";
 
 /** One declaration held by el.style: the property it sets, and its value and unit. */
 export interface InlineDecl {
@@ -1162,6 +1162,12 @@ export interface CSSStyleDeclaration {
   removeProperty(name: string): string;
 }
 
+/** Whether a stored timing function (a row id) is the ease curve the transition shorthand omits. */
+function timingRowIsEase(item: number): boolean {
+  const row = animRows.row(item);
+  return row === null || (row.length > 0 ? row[0] : P.TF_EASE) === P.TF_EASE;
+}
+
 export class StyleDeclaration {
   get [Symbol.toStringTag](): string { return "StyleDeclaration"; }
   private el: Element;
@@ -1752,13 +1758,39 @@ export class StyleDeclaration {
       lists.push(items);
       if (items.length > layers) layers = items.length;
     }
+    // The transition shorthand leaves out, layer by layer, a longhand whose value is its initial
+    // one (`ease`, `0s` and `normal`): the omitted value re-parses to the same, and Chrome 158
+    // serializes it that way. The duration stays: it is the shorthand's first time, so a layer
+    // always writes it.
+    const isTransition = ids.indexOf(P.P_TRANSITION_BEHAVIOR) >= 0;
+    const durationAt = ids.indexOf(P.P_TRANSITION_DURATION);
+    const timingAt = ids.indexOf(P.P_TRANSITION_TIMING_FUNCTION);
+    const delayAt = ids.indexOf(P.P_TRANSITION_DELAY);
+    const behaviorAt = ids.indexOf(P.P_TRANSITION_BEHAVIOR);
     let out = "";
     for (let i = 0; i < layers; i++) {
       if (i > 0) out += ", ";
+      let written = 0;
       for (let k = 0; k < ids.length; k++) {
-        if (k > 0) out += " ";
         const items = lists[k];
-        out += itemText(ids[k], items[i % items.length]);
+        const item = items[i % items.length];
+        if (isTransition) {
+          // A zero duration goes too, unless the layer has a delay: the shorthand's first time
+          // is always the duration, so `opacity 0s 1s` needs the `0s` to parse.
+          if (k === durationAt && item === 0) {
+            const delayItems = lists[delayAt];
+            if (delayItems[i % delayItems.length] === 0) continue;
+          }
+          // A timing function is a row id, not a kind: compare the row's own kind with ease, so
+          // a cubic-bezier, steps() or linear curve that happens to sit in the row ease uses is
+          // still written. A layer whose function is omitted re-parses as ease.
+          if (k === timingAt && timingRowIsEase(item)) continue;
+          if (k === delayAt && item === 0) continue;
+          if (k === behaviorAt && item === P.TB_NORMAL) continue;
+        }
+        if (written > 0) out += " ";
+        written++;
+        out += itemText(ids[k], item);
       }
     }
     return out;
