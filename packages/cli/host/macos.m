@@ -12160,30 +12160,46 @@ static void color_matrix_mul(double *out, const double *b, const double *a) {
   }
 }
 
-/** The colour change a backdrop chain makes, as one matrix in the order the chain names. Answers 0
- *  when it holds a shadow or anything else the GPU pass can't run. */
-static int chunk_backdrop_color(const EffectSpec *spec, int bcount, double *out) {
-  matrix_identity(out);
-  int folded = 0;
+/** How a backdrop chain's colour step splits around its blur. The chain is a list of filter
+ *  functions CSS applies left to right, so a colour step before the blur colours the pixels the
+ *  blur then spreads, and one after it colours the blurred result: the two are different pictures.
+ *  `pre` takes the step when it comes before the first blur, `post` when it comes after the last
+ *  one. Answers 0 when the chain holds a shadow, more than one colour step, or a colour step the
+ *  order can't place. */
+static int chunk_backdrop_color(const EffectSpec *spec, int bcount, double pre[20],
+                                double post[20]) {
+  matrix_identity(pre);
+  matrix_identity(post);
+  int color_at = -1, first_blur = -1, last_blur = -1;
   for (int i = 0; i < bcount; i++) {
-    if (spec->bops[i].kind == FK_BLUR) continue;
-    // Every filter step clamps its own result to 0..1, and a product of two matrices cannot: the
-    // first step's out-of-range values would pass into the second. One step folds exactly; a chain
-    // of them keeps the flat replay.
-    if (folded > 0) return 0;
-    double m[20];
-    if (!filter_matrix(&spec->bops[i], m)) return 0;
-    double t[20];
-    color_matrix_mul(t, m, out);
-    memcpy(out, t, sizeof(t));
-    folded++;
+    if (spec->bops[i].kind == FK_BLUR) {
+      if (first_blur < 0) first_blur = i;
+      last_blur = i;
+      continue;
+    }
+    // Every filter step clamps its own result to 0..1, and a product of two matrices cannot: one
+    // step folds exactly; a chain of them keeps the flat replay.
+    if (color_at >= 0) return 0;
+    color_at = i;
   }
-  return 1;
+  if (color_at < 0) return 1; // blur alone
+  double m[20];
+  if (!filter_matrix(&spec->bops[color_at], m)) return 0;
+  if (first_blur < 0 || color_at > last_blur) {
+    memcpy(post, m, sizeof(m));
+    return 1;
+  }
+  if (color_at < first_blur) {
+    memcpy(pre, m, sizeof(m));
+    return 1;
+  }
+  return 0; // between two blurs: the pass has one colour point on each side of one blur
 }
 
 /** The backdrop a chunk's element sits over, in device pixels: the blur the chain asks for and the
  *  colour it leaves. Answers 0 when the chain holds something the GPU pass can't run. */
-static int chunk_backdrop_params(const CompWalkChunk *c, double *sigma, double color[20]) {
+static int chunk_backdrop_params(const CompWalkChunk *c, double *sigma, double pre[20],
+                                 double post[20]) {
   if (c->list_id >= g_layer_count) return 0;
   CmdList *l = c->list_id < 0 ? &g_root : &g_layers[c->list_id].list;
   if ((size_t)c->first >= l->count) return 0;
@@ -12199,7 +12215,7 @@ static int chunk_backdrop_params(const CompWalkChunk *c, double *sigma, double c
   for (int i = 0; i < bcount; i++) {
     if (spec.bops[i].kind == FK_BLUR) css += spec.bops[i].a;
   }
-  if (!chunk_backdrop_color(&spec, bcount, color)) return 0;
+  if (!chunk_backdrop_color(&spec, bcount, pre, post)) return 0;
   // A backdrop filter inside this element's own contents reads the element's layer, not the
   // frame; the chunk raster can't filter it, so such a frame keeps the flat replay.
   for (size_t k = (size_t)c->first + 1; k < (size_t)c->first + (size_t)c->count && k < l->count; k++) {
@@ -12223,8 +12239,8 @@ static int chunk_backdrop_params(const CompWalkChunk *c, double *sigma, double c
 static int chunks_backdrop_ok(const CompWalk *walk) {
   for (int i = 0; i < walk->count; i++) {
     const CompWalkChunk *c = &walk->chunks[i];
-    double sigma = 0, color[20];
-    if (c->backdrop && !chunk_backdrop_params(c, &sigma, color)) return 0;
+    double sigma = 0, pre[20], post[20];
+    if (c->backdrop && !chunk_backdrop_params(c, &sigma, pre, post)) return 0;
     // The pass cuts the result by the rounded clips the chunk sits inside; a chunk inside more of
     // them than it carries keeps the flat replay, which clips it exactly.
     int rounded = 0;
@@ -12271,8 +12287,8 @@ static int backdrop_effects_all_owned(void) {
  *  the GPU and drawn back there, cut to the box's border shape. The chunk's own rasters go over it
  *  afterwards. Answers 0 when the backend could not. */
 static int draw_chunk_backdrop(CompBackend *b, const CompWalkChunk *c, int pw, int ph) {
-  double sigma = 0, color[20];
-  if (!chunk_backdrop_params(c, &sigma, color)) return 0;
+  double sigma = 0, pre[20], post[20];
+  if (!chunk_backdrop_params(c, &sigma, pre, post)) return 0;
   CmdList *l = c->list_id < 0 ? &g_root : &g_layers[c->list_id].list;
   Cmd *eff = &l->cmds[c->first];
   double minx = 0, miny = 0, maxx = 0, maxy = 0;
@@ -12342,9 +12358,16 @@ static int draw_chunk_backdrop(CompBackend *b, const CompWalkChunk *c, int pw, i
     if (cl->r > 0) rounds[nrounds++] = (CompRoundClip){(float)cl->x, (float)cl->y, (float)cl->w,
                                                       (float)cl->h, (float)cl->r};
   }
+  // The pre-blur colour step is only handed over when it came before the blur; an identity matrix
+  // there would run a full-region pass for nothing.
+  int has_pre = 0;
+  for (int i = 0; i < 20; i++) {
+    double identity = (i % 5 == 0) ? 1.0 : 0.0;
+    if (pre[i] != identity) { has_pre = 1; break; }
+  }
   return b->vt->backdrop_blur(b, (CompRect){x0, y0, x1 - x0, y1 - y0},
-                              have_clip ? &clip : NULL, rounds, nrounds, (float)sigma, taps,
-                              radius, color);
+                              have_clip ? &clip : NULL, rounds, nrounds, has_pre ? pre : NULL,
+                              (float)sigma, taps, radius, post);
 }
 
 // ---------------------------------------------------------------------------

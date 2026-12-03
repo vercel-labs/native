@@ -68,8 +68,8 @@ int mt_blur_rgba(CompBackend *backend, uint8_t *pixels, int w, int h, int stride
  *  (the 4x5 CSS filter matrix on straight colour, or NULL) applied, cut by the rounded clips the
  *  chunk sits inside. */
 int mt_backdrop_blur(CompBackend *b, CompRect rect, const CompRect *clip,
-                     const CompRoundClip *rounds, int nrounds, float sigma, int taps,
-                     float radius, const double *color);
+                     const CompRoundClip *rounds, int nrounds, const double *pre_color,
+                     float sigma, int taps, float radius, const double *color);
 #endif
 
 /** One shape of a canvas batch, as sdf_vertex and sdf_fragment read it. Local space is the space

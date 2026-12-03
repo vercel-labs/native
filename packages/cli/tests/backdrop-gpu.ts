@@ -19,16 +19,24 @@ function ok(name: string, cond: boolean, detail = ""): void {
 
 const dir = mkdtempSync(join(tmpdir(), "native-backdrop-gpu-"));
 const html = `<!doctype html>
-<html><head><meta charset="utf-8"><meta name="native-window" content="width=320, height=220">
+<html><head><meta charset="utf-8"><meta name="native-window" content="width=320, height=320">
 <style>
-html, body { margin: 0; width: 320px; height: 220px; background: #f7f6f3; overflow: hidden; }
-#under { position: absolute; left: 20px; top: 20px; width: 280px; height: 180px;
+html, body { margin: 0; width: 320px; height: 320px; background: #f7f6f3; overflow: hidden; }
+#under { position: absolute; left: 20px; top: 20px; width: 280px; height: 120px;
   background: linear-gradient(90deg, #2b46d8 0 50%, #f0873a 50% 100%); }
-#glass { position: absolute; left: 40px; top: 40px; width: 240px; height: 140px;
-  border-radius: 26px; background: rgba(255, 255, 255, 0.10);
+#glass { position: absolute; left: 40px; top: 40px; width: 240px; height: 80px;
+  border-radius: 20px; background: rgba(255, 255, 255, 0.10);
   backdrop-filter: blur(10px) saturate(1.6); }
+/* A chain whose colour step comes before its blur: CSS brightens the backdrop and then blurs it,
+   which is a different picture from blurring first and brightening the result. */
+#under2 { position: absolute; left: 20px; top: 180px; width: 280px; height: 120px;
+  background: linear-gradient(90deg, #000000 0 50%, #ffffff 50% 100%); }
+#ordered { position: absolute; left: 40px; top: 200px; width: 240px; height: 80px;
+  border-radius: 20px; background: rgba(255, 255, 255, 0.10);
+  backdrop-filter: brightness(1.8) blur(8px); }
 </style></head><body>
 <div id="under"></div><div id="glass"></div>
+<div id="under2"></div><div id="ordered"></div>
 </body></html>`;
 writeFileSync(join(dir, "index.html"), html);
 writeFileSync(join(dir, "app.ts"), `// A static page: the snapshot is its only frame.
@@ -88,14 +96,18 @@ ok("both pictures have the same size", a.w === b.w && a.h === b.h, `${a.w}x${a.h
 // the rounded corners, which the GPU cuts without antialiasing) they can differ, so those pixels
 // are left out of the comparison and the interior has to match closely.
 const cssScale = a.w / 320; // the snapshot is drawn at the display scale (2x in the tests)
-const edge = 60 * cssScale;
-const boxes: number[][] = []; // glass boxes in device pixels: [x0, y0, x1, y1]
-for (const m of html.matchAll(/#glass[^}]*left:\s*(\d+)px;\s*top:\s*(\d+)px;\s*width:\s*(\d+)px;\s*height:\s*(\d+)px/g)) {
-  boxes.push([+m[1] * cssScale, +m[2] * cssScale, (+m[1] + +m[3]) * cssScale, (+m[2] + +m[4]) * cssScale]);
+// Each box keeps its own margin inside its own edges, at most 60 CSS pixels and never more than
+// half its shorter side.
+const boxes: number[][] = []; // glass boxes in device pixels: [x0, y0, x1, y1, margin]
+for (const m of html.matchAll(/#(?:glass|ordered)[^}]*left:\s*(\d+)px;\s*top:\s*(\d+)px;\s*width:\s*(\d+)px;\s*height:\s*(\d+)px/g)) {
+  const x0 = +m[1] * cssScale, y0 = +m[2] * cssScale;
+  const w = +m[3] * cssScale, h = +m[4] * cssScale;
+  const margin = Math.min(60 * cssScale, Math.min(w, h) / 2 - 4 * cssScale);
+  boxes.push([x0, y0, x0 + w, y0 + h, margin]);
 }
 function insideAnyBoxInterior(x: number, y: number): boolean {
-  for (const [x0, y0, x1, y1] of boxes) {
-    if (x >= x0 + edge && x <= x1 - edge && y >= y0 + edge && y <= y1 - edge) return true;
+  for (const [x0, y0, x1, y1, margin] of boxes) {
+    if (x >= x0 + margin && x <= x1 - margin && y >= y0 + margin && y <= y1 - margin) return true;
   }
   return false;
 }

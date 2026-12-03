@@ -68,14 +68,16 @@ typedef struct {
    * filter. The caller has drawn what is behind the element and draws the element over the result.
    * `sigma` is in device pixels, `taps` how far each side the kernel reaches, `radius` rounds the
    * drawn result's corners, and `color` is the 4x5 CSS filter matrix on straight colour (NULL for
-   * none). `rounds`, `nrounds` are the rounded clips the chunk sits inside: the result is cut by
+   * none). `pre_color` is the chain's colour step when the chain puts it before the blur (NULL for
+   * none): CSS applies filter functions in order, so it colours the backdrop the blur then
+   * spreads. `rounds`, `nrounds` are the rounded clips the chunk sits inside: the result is cut by
    * their corners as the element's own paint is. Answers 0 when the backend has no blur pass; a
    * host only marks backdrop chunks in its command view when its backend can draw them, so those
    * hosts keep their own path for the frame.
    */
   int (*backdrop_blur)(CompBackend *b, CompRect rect, const CompRect *clip,
-                       const CompRoundClip *rounds, int nrounds, float sigma, int taps,
-                       float radius, const double *color);
+                       const CompRoundClip *rounds, int nrounds, const double *pre_color,
+                       float sigma, int taps, float radius, const double *color);
   /** Fills a device-space rect with a straight-alpha 0xRRGGBBAA colour. */
   void (*fill_rect)(CompBackend *b, CompRect rect, uint32_t color);
 

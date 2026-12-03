@@ -45,6 +45,10 @@ body { margin: 0; background: #ffffff; }
         <feMergeNode in="SourceGraphic"/>
       </feMerge>
     </filter>
+    <!-- A blur along x only: the y axis keeps every edge it has. -->
+    <filter id="flat" x="-60%" y="-60%" width="220%" height="220%">
+      <feGaussianBlur stdDeviation="8 0"/>
+    </filter>
     <!-- feDropShadow blurs its own shadow. -->
     <filter id="shadow" color-interpolation-filters="sRGB" x="-60%" y="-60%" width="220%" height="220%">
       <feDropShadow dx="5" dy="5" stdDeviation="3" flood-color="#204080" flood-opacity="0.8"/>
@@ -56,6 +60,14 @@ body { margin: 0; background: #ffffff; }
   <rect x="220" y="20" width="70" height="50" fill="#3060ff" filter="url(#glow)"/>
   <rect x="20" y="100" width="60" height="40" fill="#ffff00" filter="url(#shadow)"/>
   <rect x="120" y="100" width="60" height="40" fill="#00ffff"/>
+  <g filter="url(#flat)">
+    <rect x="200" y="95" width="100" height="60" fill="#101820"/>
+    <rect x="204" y="99" width="92" height="3" fill="#f0f0f0"/>
+    <rect x="204" y="108" width="92" height="3" fill="#f0f0f0"/>
+    <rect x="204" y="117" width="92" height="3" fill="#f0f0f0"/>
+    <rect x="204" y="126" width="92" height="3" fill="#f0f0f0"/>
+    <rect x="204" y="135" width="92" height="3" fill="#f0f0f0"/>
+  </g>
 </svg>
 </body></html>`;
 
@@ -87,7 +99,7 @@ function check(name: string, ok: boolean, detail = ""): void {
 
 const gpuLines = (gpu.stderr.match(/svg filter blur gpu/g) ?? []).length;
 const cpuLines = (cpu.stderr.match(/svg filter blur gpu/g) ?? []).length;
-check("the GPU arm blurs on the GPU", gpuLines >= 4, `${gpuLines} gpu blur lines: ${gpu.stderr.slice(-600)}`);
+check("the GPU arm blurs on the GPU", gpuLines >= 5, `${gpuLines} gpu blur lines: ${gpu.stderr.slice(-600)}`);
 check("the CPU arm blurs on the CPU", cpuLines === 0, `${cpuLines} gpu blur lines with NATIVE_SVG_FILTER_GPU=0`);
 
 if (gpu.image.w !== cpu.image.w || gpu.image.h !== cpu.image.h) {
@@ -108,6 +120,32 @@ if (gpu.image.w !== cpu.image.w || gpu.image.h !== cpu.image.h) {
   check("a true Gaussian against three box passes stays within a level on average", mean <= 1.2, `mean ${mean.toFixed(3)}`);
   check("no pixel moves by more than a sixth of the range", max <= 42, `max ${max}`);
   check("most pixels agree exactly or to one level", share <= 0.3, `${(share * 100).toFixed(1)}% over 2`);
+}
+
+// A blur with no deviation along y must not resample that axis: the stripes in the box stay
+// stripes, so the rows of the box alternate as strongly in the GPU arm as in the CPU arm.
+{
+  const scale = gpu.image.w / 320;
+  const box = [200 * scale, 95 * scale, 300 * scale, 155 * scale];
+  function rowContrast(img: Image): number {
+    const means: number[] = [];
+    for (let y = Math.ceil(box[1]); y < Math.floor(box[3]); y++) {
+      let sum = 0, n = 0;
+      for (let x = Math.ceil(box[0]); x < Math.floor(box[2]); x++) {
+        const i = (y * img.w + x) * 4;
+        sum += img.rgba[i] + img.rgba[i + 1] + img.rgba[i + 2];
+        n++;
+      }
+      means.push(sum / n / 3);
+    }
+    const mean = means.reduce((a, v) => a + v, 0) / means.length;
+    return Math.sqrt(means.reduce((a, v) => a + (v - mean) * (v - mean), 0) / means.length);
+  }
+  const gc = rowContrast(gpu.image);
+  const cc = rowContrast(cpu.image);
+  console.log(`# flat blur row contrast: gpu ${gc.toFixed(1)}, cpu ${cc.toFixed(1)}`);
+  check("a horizontal-only blur keeps the vertical detail", gc >= 8 && gc >= 0.7 * cc,
+    `gpu contrast ${gc.toFixed(1)} against cpu ${cc.toFixed(1)}`);
 }
 
 if (failed > 0) {

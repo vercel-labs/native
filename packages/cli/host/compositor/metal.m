@@ -72,7 +72,7 @@ typedef struct {
 @property(nonatomic, strong) id<MTLTexture> fullB;
 @property(nonatomic, strong) id<MTLTexture> smallA;
 @property(nonatomic, strong) id<MTLTexture> smallB;
-@property(nonatomic) int fullW, fullH, smallW, smallH, factor, regionW, regionH, reach;
+@property(nonatomic) int fullW, fullH, smallW, smallH, factorX, factorY, regionW, regionH, reach;
 @end
 
 @implementation MtBlurSet
@@ -631,12 +631,12 @@ int mt_tex_blur(CompBackend *backend, id<MTLTexture> src, id<MTLTexture> tmp, id
 /** The texture set an in-place blur of `w` by `h` padded texels, downsampled by `f`, runs
  *  through: reused when the backend already holds one for this size and region, else made and
  *  zeroed here. Answers nil when a texture could not be made. */
-static MtBlurSet *mt_blur_set(MtBackend *m, int w, int h, int f, int sw, int sh, int regionW,
-                              int regionH, int reach) {
+static MtBlurSet *mt_blur_set(MtBackend *m, int w, int h, int fx, int fy, int sw, int sh,
+                              int regionW, int regionH, int reach) {
   for (NSUInteger i = 0; i < m.blurSets.count; i++) {
     MtBlurSet *s = m.blurSets[i];
-    if (s.fullW == w && s.fullH == h && s.factor == f && s.smallW == sw && s.smallH == sh &&
-        s.regionW == regionW && s.regionH == regionH && s.reach == reach) {
+    if (s.fullW == w && s.fullH == h && s.factorX == fx && s.factorY == fy && s.smallW == sw &&
+        s.smallH == sh && s.regionW == regionW && s.regionH == regionH && s.reach == reach) {
       if (i + 1 < m.blurSets.count) {
         [m.blurSets removeObjectAtIndex:i];
         [m.blurSets addObject:s]; // most recently used last
@@ -648,17 +648,19 @@ static MtBlurSet *mt_blur_set(MtBackend *m, int w, int h, int f, int sw, int sh,
   MtBlurSet *s = [[MtBlurSet alloc] init];
   s.fullA = mt_make_texture(m, w, h, usage);
   s.fullB = mt_make_texture(m, w, h, usage);
-  s.smallA = f > 1 ? mt_make_texture(m, sw, sh, usage) : nil;
-  s.smallB = f > 1 ? mt_make_texture(m, sw, sh, usage) : nil;
+  int resample = fx > 1 || fy > 1;
+  s.smallA = resample ? mt_make_texture(m, sw, sh, usage) : nil;
+  s.smallB = resample ? mt_make_texture(m, sw, sh, usage) : nil;
   s.fullW = w;
   s.fullH = h;
   s.smallW = sw;
   s.smallH = sh;
-  s.factor = f;
+  s.factorX = fx;
+  s.factorY = fy;
   s.regionW = regionW;
   s.regionH = regionH;
   s.reach = reach;
-  if (s.fullA == nil || s.fullB == nil || (f > 1 && (s.smallA == nil || s.smallB == nil))) {
+  if (s.fullA == nil || s.fullB == nil || (resample && (s.smallA == nil || s.smallB == nil))) {
     return nil;
   }
   // The ring around the region is transparent and stays that way: each blur uploads only the
@@ -773,20 +775,25 @@ int mt_blur_rgba(CompBackend *b, uint8_t *pixels, int w, int h, int stride, doub
   if (sigma > 42.0) return 0;
   int reach = mt_blur_reach(sigma);
   if (reach < 1) return 0;
-  int f = sigma >= 6.0 ? 2 : 1;
+  // Each axis resamples on its own: a deviation of zero along an axis means no blur there, and
+  // halving that axis anyway threw its detail away — stdDeviation="8 0" has to smear sideways and
+  // keep every vertical edge.
+  int fx = sigmaX >= 6.0 ? 2 : 1;
+  int fy = sigmaY >= 6.0 ? 2 : 1;
   // NATIVE_SVG_BLUR_FACTOR overrides the downsample, the A/B for the pixel cost of a wider one.
   const char *factor = getenv("NATIVE_SVG_BLUR_FACTOR");
   if (factor != NULL && factor[0] >= '1' && factor[0] <= '8' && factor[1] == 0) {
-    f = factor[0] - '0';
+    fx = fy = factor[0] - '0';
   }
-  if (f > 1 && (w < 16 || h < 16)) f = 1;
+  if (fx > 1 && w < 16) fx = 1;
+  if (fy > 1 && h < 16) fy = 1;
   long long pw = (long long)w + 2LL * (long long)reach;
   long long ph = (long long)h + 2LL * (long long)reach;
   // Two full-size textures: keep the whole pass inside 160 MB of device memory.
   if (pw <= 0 || ph <= 0 || pw * ph > 16LL * 1024LL * 1024LL) return 0;
-  int sw = f > 1 ? (int)((pw + f - 1) / f) : 0;
-  int sh = f > 1 ? (int)((ph + f - 1) / f) : 0;
-  MtBlurSet *set = mt_blur_set(m, (int)pw, (int)ph, f, sw, sh, w, h, reach);
+  int sw = fx > 1 ? (int)((pw + fx - 1) / fx) : (int)pw;
+  int sh = fy > 1 ? (int)((ph + fy - 1) / fy) : (int)ph;
+  MtBlurSet *set = mt_blur_set(m, (int)pw, (int)ph, fx, fy, sw, sh, w, h, reach);
   if (set == nil) return 0;
   // Only the region goes in: the ring around it is the transparent padding the portable kernel
   // counts outside the buffer, and the texture was cleared when it was made.
@@ -832,13 +839,13 @@ int mt_blur_rgba(CompBackend *b, uint8_t *pixels, int w, int h, int stride, doub
   id<MTLCommandBuffer> cb = [m.queue commandBuffer];
   if (cb == nil) return 0;
   id<MTLTexture> result = nil;
-  if (f > 1) {
-    double small = (double)f;
+  if (fx > 1 || fy > 1) {
+    double smallX = (double)fx, smallY = (double)fy;
     if (!mt_encode_resample(cb, set.fullA, set.smallA, m.quadPipeline) ||
-        !mt_encode_blur(cb, set.smallA, set.smallB, m.blurPipeline, 0, sigmaX / small,
-                        mt_blur_reach(sigmaX / small)) ||
-        !mt_encode_blur(cb, set.smallB, set.smallA, m.blurPipeline, 1, sigmaY / small,
-                        mt_blur_reach(sigmaY / small)) ||
+        !mt_encode_blur(cb, set.smallA, set.smallB, m.blurPipeline, 0, sigmaX / smallX,
+                        mt_blur_reach(sigmaX / smallX)) ||
+        !mt_encode_blur(cb, set.smallB, set.smallA, m.blurPipeline, 1, sigmaY / smallY,
+                        mt_blur_reach(sigmaY / smallY)) ||
         !mt_encode_resample(cb, set.smallA, set.fullB, m.quadPipeline))
       return 0;
     result = set.fullB;
@@ -864,8 +871,8 @@ int mt_blur_rgba(CompBackend *b, uint8_t *pixels, int w, int h, int stride, doub
     double stage_ms = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
     double gpu_ms = (double)(t2.tv_sec - t1.tv_sec) * 1e3 + (double)(t2.tv_nsec - t1.tv_nsec) / 1e6;
     double read_ms = (double)(t3.tv_sec - t2.tv_sec) * 1e3 + (double)(t3.tv_nsec - t2.tv_nsec) / 1e6;
-    fprintf(stderr, "native: blur stages %dx%d factor %d stage %.2f gpu %.2f read %.2f ms\n", w, h, f,
-            stage_ms, gpu_ms, read_ms);
+    fprintf(stderr, "native: blur stages %dx%d factor %dx%d stage %.2f gpu %.2f read %.2f ms\n", w,
+            h, fx, fy, stage_ms, gpu_ms, read_ms);
   }
   return 1;
 }
@@ -896,14 +903,32 @@ static void mt_pass_resume(MtBackend *m) {
   m.encoder = [m.commandBuffer renderCommandEncoderWithDescriptor:rp];
 }
 
+/** Fills the colour change a backdrop pass applies from a 4x5 matrix on straight colour; NULL is
+ *  the identity. */
+static void mt_backdrop_color(MTBackdropColor *cm, const double *color) {
+  memset(cm, 0, sizeof(*cm));
+  if (color == NULL) {
+    cm->row0[0] = cm->row1[1] = cm->row2[2] = cm->row3[3] = 1.0f;
+    return;
+  }
+  for (int row = 0; row < 4; row++) {
+    float *dstrow = row == 0 ? cm->row0 : row == 1 ? cm->row1 : row == 2 ? cm->row2 : cm->row3;
+    for (int k = 0; k < 4; k++) dstrow[k] = (float)color[row * 5 + k];
+    // filter_matrix's offsets are already fractions of full scale (color_matrix multiplies its
+    // m[4] by 255), so they go to the shader as they are; dividing again made invert(1) and
+    // contrast(0) render nearly black.
+    cm->off[row] = (float)color[row * 5 + 4];
+  }
+}
+
 /** Blurs `rect` of the pass's target in place and draws the result back over `rect`, for a
  *  backdrop filter: the caller has drawn what is behind the element and will draw the element
  *  over it afterwards. `sigma` is in device pixels, `taps` how far each side the kernel reaches,
  *  `radius` rounds the drawn result's corners. Answers 0 when it could not, so the caller can
  *  present the frame the flat way instead. */
 int mt_backdrop_blur(CompBackend *b, CompRect rect, const CompRect *clip,
-                     const CompRoundClip *rounds, int nrounds, float sigma, int taps,
-                     float radius, const double *color) {
+                     const CompRoundClip *rounds, int nrounds, const double *pre_color,
+                     float sigma, int taps, float radius, const double *color) {
   if (b == NULL || rect.w <= 0 || rect.h <= 0) return 0;
   MtBackend *m = impl_of(b);
   if (m.encoder == nil || m.target == nil) return 0;
@@ -948,6 +973,54 @@ int mt_backdrop_blur(CompBackend *b, CompRect rect, const CompRect *clip,
   [blit endEncoding];
   [copy commit];
   id<MTLTexture> from = src;
+  if (pre_color != NULL) {
+    // The chain names this colour step before its blur, and CSS applies filter functions in order:
+    // colour the region the blur is about to spread rather than the blurred result, which is a
+    // different picture wherever the backdrop has a gradient or an edge.
+    if (m.backdropPipeline == nil) {
+      mt_pass_resume(m);
+      return 0;
+    }
+    id<MTLTexture> pre = mt_make_texture(m, rect.w, rect.h, usage);
+    id<MTLCommandBuffer> cb = pre != nil ? [m.queue commandBuffer] : nil;
+    if (cb == nil) {
+      mt_pass_resume(m);
+      return 0;
+    }
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = pre;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+    if (enc == nil) {
+      mt_pass_resume(m);
+      return 0;
+    }
+    MTUniforms pu;
+    memset(&pu, 0, sizeof(pu));
+    pu.m[0] = 1.0f;
+    pu.m[5] = 1.0f;
+    pu.m[10] = 1.0f;
+    pu.m[15] = 1.0f;
+    pu.params[0] = 1.0f;
+    pu.params[1] = (float)rect.w;
+    pu.params[2] = (float)rect.h;
+    pu.view[0] = (float)rect.w;
+    pu.view[1] = (float)rect.h;
+    pu.tint[0] = pu.tint[1] = pu.tint[2] = pu.tint[3] = 1.0f;
+    MTBackdropColor pcm;
+    mt_backdrop_color(&pcm, pre_color);
+    [enc setRenderPipelineState:m.backdropPipeline];
+    [enc setVertexBytes:&pu length:sizeof(pu) atIndex:0];
+    [enc setFragmentBytes:&pu length:sizeof(pu) atIndex:0];
+    [enc setFragmentBytes:&pcm length:sizeof(pcm) atIndex:1];
+    [enc setFragmentTexture:src atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    [enc endEncoding];
+    [cb commit];
+    from = pre;
+  }
   if (f > 1) {
     // One quad draws the region into the smaller texture with linear sampling.
     id<MTLCommandBuffer> cb = [m.queue commandBuffer];
@@ -1019,19 +1092,7 @@ int mt_backdrop_blur(CompBackend *b, CompRect rect, const CompRect *clip,
   u.view[1] = (float)th;
   u.tint[0] = u.tint[1] = u.tint[2] = u.tint[3] = 1.0f;
   MTBackdropColor cm;
-  if (color != NULL) {
-    for (int row = 0; row < 4; row++) {
-      float *dstrow = row == 0 ? cm.row0 : row == 1 ? cm.row1 : row == 2 ? cm.row2 : cm.row3;
-      for (int k = 0; k < 4; k++) dstrow[k] = (float)color[row * 5 + k];
-      // filter_matrix's offsets are already fractions of full scale (color_matrix multiplies its
-      // m[4] by 255), so they go to the shader as they are; dividing again made invert(1) and
-      // contrast(0) render nearly black.
-      cm.off[row] = (float)color[row * 5 + 4];
-    }
-  } else {
-    memset(&cm, 0, sizeof(cm));
-    cm.row0[0] = cm.row1[1] = cm.row2[2] = cm.row3[3] = 1.0f;
-  }
+  mt_backdrop_color(&cm, color);
   // An ancestor's rounded clip cuts the result with its corners, as it cuts the element drawn over
   // it: the clip is in device pixels, the drawn quad covers `rect`, so each length scales by the
   // small texture's rate on its own axis.
