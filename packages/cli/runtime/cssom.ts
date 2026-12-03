@@ -1752,13 +1752,29 @@ export class StyleDeclaration {
       lists.push(items);
       if (items.length > layers) layers = items.length;
     }
+    // The transition shorthand leaves out, layer by layer, a longhand whose value is its initial
+    // one (`ease`, `0s` and `normal`): the omitted value re-parses to the same, and Chrome 158
+    // serializes it that way. The duration stays: it is the shorthand's first time, so a layer
+    // always writes it.
+    const isTransition = ids.indexOf(P.P_TRANSITION_BEHAVIOR) >= 0;
+    const timingAt = ids.indexOf(P.P_TRANSITION_TIMING_FUNCTION);
+    const delayAt = ids.indexOf(P.P_TRANSITION_DELAY);
+    const behaviorAt = ids.indexOf(P.P_TRANSITION_BEHAVIOR);
     let out = "";
     for (let i = 0; i < layers; i++) {
       if (i > 0) out += ", ";
+      let written = 0;
       for (let k = 0; k < ids.length; k++) {
-        if (k > 0) out += " ";
         const items = lists[k];
-        out += itemText(ids[k], items[i % items.length]);
+        const item = items[i % items.length];
+        if (isTransition) {
+          if (k === timingAt && item === P.TF_EASE) continue;
+          if (k === delayAt && item === 0) continue;
+          if (k === behaviorAt && item === P.TB_NORMAL) continue;
+        }
+        if (written > 0) out += " ";
+        written++;
+        out += itemText(ids[k], item);
       }
     }
     return out;
