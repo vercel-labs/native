@@ -1,0 +1,63 @@
+// The Metal side of the GPU rasterizer: the frame ring, the ui_quad/ui_image pipelines, the
+// fallback texture cache, and one frame's encode.
+//
+// It reuses the compositor's MTLDevice, MTLCommandQueue and texture table through the small
+// accessors in metal.h, so the window's CAMetalLayer (and the compositor's offscreen targets) are
+// valid render targets. The layer is used directly on the main thread: under NATIVE_GPU_RASTER=1
+// there is no retained stage and no presenter copy.
+
+#ifndef NATIVE_GPU_METAL_H
+#define NATIVE_GPU_METAL_H
+
+#include <stdint.h>
+
+#include "backend.h"
+#include "gpu_scene.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#ifdef __OBJC__
+@class GpuMetal;
+#else
+typedef struct GpuMetal GpuMetal;
+#endif
+
+/** Creates the rasterizer over `backend`'s device, queue and texture table. `layer` is the
+ *  window's CAMetalLayer, or NULL for a headless run that renders into a texture. */
+GpuMetal *gpu_metal_create(CompBackend *backend, void *layer);
+void gpu_metal_destroy(GpuMetal *m);
+
+/** The frame ring: waits for a slot, resets its bump cursor and makes it current. */
+int gpu_metal_begin_frame(GpuMetal *m);
+/** Draws a built scene into `target` (a backend texture id, or -1 for the layer's drawable). */
+int gpu_metal_draw_scene(GpuMetal *m, const GpuScene *scene, int target, int pw, int ph);
+/** Commits the frame; for a drawable target this presents it. */
+int gpu_metal_end_frame(GpuMetal *m);
+/** Releases the frame's ring slot after a draw that never committed (a failed allocation). */
+void gpu_metal_cancel_frame(GpuMetal *m);
+
+/** Reads the last frame drawn into `target` back as straight RGBA8, rows top down. */
+int gpu_metal_readback(GpuMetal *m, int target, unsigned char *out, int stride);
+
+/** Looks up the fallback texture for `key`, marking it used by this frame. Answers a backend
+ *  texture id, or -1 on a miss; on a hit the span's device rect is written through the pointers. */
+int gpu_metal_fallback_lookup(GpuMetal *m, uint64_t key, int *x, int *y, int *w, int *h);
+
+/** Adds the fallback texture for `key`, uploading `rgba` at the span's device rect. Answers a
+ *  backend texture id, or -1 when the cache cannot grow. The cache is capped at 64 MB and evicts the least-recently-used
+ *  entries the current frame did not use; entries idle for GPU_FALLBACK_IDLE_FRAMES are dropped
+ *  even under the cap. */
+#define GPU_FALLBACK_IDLE_FRAMES 60
+int gpu_metal_fallback_texture(GpuMetal *m, uint64_t key, const unsigned char *rgba, int w, int h,
+                               int x, int y);
+/** Marks the start/end of a frame's fallback cache use, for the LRU. */
+void gpu_metal_fallback_begin_frame(GpuMetal *m);
+void gpu_metal_fallback_end_frame(GpuMetal *m);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

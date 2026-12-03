@@ -1065,6 +1065,44 @@ static const CompBackendVTable MT_VT = {
     mt_draw_quad, mt_fill_rect, mt_readback, mt_present, mt_destroy,
 };
 
+/** Builds every pipeline the manifest names from `library`. A library can open on an OS whose GPU
+ *  compiler cannot load its AIR (one captured on a newer Mac records that Mac's AIR version), and
+ *  the pipeline is where that shows; the app then compiles the shaders from source instead.
+ *  Answers NO with `error` set. */
+static BOOL mt_build_pipelines(MtBackend *m, id<MTLLibrary> library, NSError **error) {
+  // Every pipeline the manifest names, from the descriptors the build captured: a captured
+  // library holds every function the shaders declare, so the mask pass's function is there too.
+  // The textures hold premultiplied alpha, so a quad's source is taken as it is.
+  NSMutableArray<id<MTLRenderPipelineState>> *pipelines =
+      [NSMutableArray arrayWithCapacity:NATIVE_SHADER_PIPELINE_COUNT];
+  for (size_t i = 0; i < NATIVE_SHADER_PIPELINE_COUNT; i++) {
+    MTLRenderPipelineDescriptor *pd = native_shader_descriptor(library, &kNativeShaderPipelines[i]);
+    id<MTLRenderPipelineState> state = [m.device newRenderPipelineStateWithDescriptor:pd error:error];
+    if (state == nil) {
+      if (mt_debug()) fprintf(stderr, "native: the compositor's %s Metal pipeline did not build\n",
+                              kNativeShaderPipelines[i].name);
+      return NO;
+    }
+    [pipelines addObject:state];
+  }
+  m.pipelines = pipelines;
+  int quad = native_shader_pipeline_index("quad");
+  if (quad < 0) {
+    fprintf(stderr, "native: shader_manifest.h has no quad pipeline\n");
+    return NO;
+  }
+  m.quadPipeline = m.pipelines[(NSUInteger)quad];
+  int mask = native_shader_pipeline_index("mask");
+  if (mask < 0) {
+    fprintf(stderr, "native: shader_manifest.h has no mask pipeline\n");
+    return NO;
+  }
+  m.maskPipeline = m.pipelines[(NSUInteger)mask];
+  int sdf = native_shader_pipeline_index("canvas_sdf");
+  if (sdf >= 0) m.sdfPipeline = m.pipelines[(NSUInteger)sdf];
+  return YES;
+}
+
 static CompBackend *mt_backend_with_layer(void *layer) {
   id<MTLDevice> device = MTLCreateSystemDefaultDevice();
   if (device == nil) return NULL;
@@ -1089,7 +1127,15 @@ static CompBackend *mt_backend_with_layer(void *layer) {
               error == nil ? "unknown error" : [[error description] UTF8String]);
     }
   } else {
-    fprintf(stderr, "native: this build has no precompiled Metal shaders (the Metal toolchain was missing when it was built); compiling them when the app starts\n");
+    fprintf(stderr, "native: this build has no precompiled Metal shaders; compiling them when the app starts\n");
+  }
+  if (library != nil && !mt_build_pipelines(m, library, &error)) {
+    // A library that opens can still be unusable here: the runtime compiler records the Mac that
+    // built it, and an older macOS cannot load that AIR when the pipeline is built. Compile the
+    // source instead, which is the same fallback a library that did not open takes.
+    fprintf(stderr, "native: the precompiled Metal shaders opened but their pipelines did not build (%s); compiling them from source instead\n",
+            error == nil ? "unknown error" : [[error description] UTF8String]);
+    library = nil;
   }
   if (library == nil) {
     if (mt_debug()) fprintf(stderr, "native: metal library=source compiled at launch\n");
@@ -1102,36 +1148,12 @@ static CompBackend *mt_backend_with_layer(void *layer) {
               error == nil ? "unknown error" : [[error description] UTF8String]);
       return NULL;
     }
-  }
-  // Every pipeline the manifest names, from the descriptors the build captured: a captured
-  // library holds every function the shaders declare, so the mask pass's function is there too.
-  // The textures hold premultiplied alpha, so a quad's source is taken as it is.
-  m.pipelines = [NSMutableArray arrayWithCapacity:NATIVE_SHADER_PIPELINE_COUNT];
-  for (size_t i = 0; i < NATIVE_SHADER_PIPELINE_COUNT; i++) {
-    MTLRenderPipelineDescriptor *pd = native_shader_descriptor(library, &kNativeShaderPipelines[i]);
-    id<MTLRenderPipelineState> state = [device newRenderPipelineStateWithDescriptor:pd error:&error];
-    if (state == nil) {
-      fprintf(stderr, "native: the compositor's %s Metal pipeline did not build: %s\n",
-              kNativeShaderPipelines[i].name,
+    if (!mt_build_pipelines(m, library, &error)) {
+      fprintf(stderr, "native: the compositor's Metal pipelines did not build: %s\n",
               error == nil ? "unknown error" : [[error description] UTF8String]);
       return NULL;
     }
-    [m.pipelines addObject:state];
   }
-  int quad = native_shader_pipeline_index("quad");
-  if (quad < 0) {
-    fprintf(stderr, "native: shader_manifest.h has no quad pipeline\n");
-    return NULL;
-  }
-  m.quadPipeline = m.pipelines[(NSUInteger)quad];
-  int mask = native_shader_pipeline_index("mask");
-  if (mask < 0) {
-    fprintf(stderr, "native: shader_manifest.h has no mask pipeline\n");
-    return NULL;
-  }
-  m.maskPipeline = m.pipelines[(NSUInteger)mask];
-  int sdf = native_shader_pipeline_index("canvas_sdf");
-  if (sdf >= 0) m.sdfPipeline = m.pipelines[(NSUInteger)sdf];
   m.textures = [NSMutableArray array];
   m.freeSlots = [NSMutableIndexSet indexSet];
   id<MTLTexture> white = mt_make_texture(m, 1, 1, MTLTextureUsageShaderRead);
@@ -1167,3 +1189,25 @@ int mt_presenter_active(CompBackend *b) {
 CompBackend *comp_metal_backend(void) { return mt_backend_with_layer(NULL); }
 
 CompBackend *comp_metal_backend_for_layer(void *layer) { return mt_backend_with_layer(layer); }
+
+id<MTLDevice> mt_backend_device(CompBackend *b) {
+  MtBackend *m = b != NULL ? impl_of(b) : nil;
+  return m.device;
+}
+
+id<MTLCommandQueue> mt_backend_queue(CompBackend *b) {
+  MtBackend *m = b != NULL ? impl_of(b) : nil;
+  return m.queue;
+}
+
+id<MTLTexture> mt_backend_texture(CompBackend *b, int tex) {
+  MtBackend *m = b != NULL ? impl_of(b) : nil;
+  return m != nil ? mt_texture(m, tex) : nil;
+}
+
+id<MTLRenderPipelineState> mt_backend_pipeline(CompBackend *b, const char *name) {
+  MtBackend *m = b != NULL ? impl_of(b) : nil;
+  int at = native_shader_pipeline_index(name);
+  if (m == nil || at < 0 || (NSUInteger)at >= m.pipelines.count) return nil;
+  return m.pipelines[(NSUInteger)at];
+}

@@ -99,10 +99,10 @@ jobs:
     needs: plan
     if: needs.plan.outputs.mode != 'skip'
     runs-on: ubuntu-24.04
-    # The pure-Node and C suite is the long step: over the last 69 runs the job ran 7.97 minutes
-    # at the median and 9.79 at p95, and 21 runs were cut at the ten-minute cap. Fifteen minutes
-    # is half again the p95.
-    timeout-minutes: 15
+    # The pure-Node and C suite is the long step: across the last 16 pull request runs the job
+    # ran 8.1 minutes at its fastest and 12.9 at its longest, and runs cut at the old
+    # ten-minute cap were still working. Twenty minutes is half again the 12.9-minute run.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -154,8 +154,10 @@ jobs:
     if: (needs.plan.outputs.mode == 'pr' || needs.plan.outputs.mode == 'full') && needs.plan.outputs.unit_any == 'true'
     runs-on: ubuntu-24.04
     # A runtime change misses the scriptc object cache, and every compiled test then builds its
-    # own app. The animation shard now holds eight such tests at about three minutes each, and
-    # was still running when the twenty-five-minute cap cancelled it.
+    # own app for about three minutes, eight to a shard (select-pr.mjs); the animation shard was
+    # still running when the twenty-five-minute cap cancelled it. Across the last 16 pull request
+    # runs, shards that finished took 1.0-21.1 minutes and shards cut at the twenty-five-minute
+    # cap were still compiling, so forty minutes leaves both cases room for a cold object cache.
     timeout-minutes: 40
     strategy:
       fail-fast: false
@@ -201,7 +203,11 @@ jobs:
     needs: plan
     if: (needs.plan.outputs.mode == 'pr' || needs.plan.outputs.mode == 'full') && needs.plan.outputs.wpt_any == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # Across the last 16 pull request runs the shards that finished took 15.3-27.0 minutes
+    # (median 21.4, p90 24.1), while shards cut at the thirty-minute cap had not finished.
+    # Forty-five minutes is half again the thirty-minute cap and leaves the slowest observed
+    # shard room.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -295,12 +301,11 @@ jobs:
     needs: plan
     if: needs.plan.outputs.examples_any == 'true'
     runs-on: ubuntu-24.04
-    # One example per shard, built from cold in release mode. Shards that completed ran 11.72
-    # minutes at the median and 14.23 at p95; the heavy examples never completed under the old
-    # fifteen-minute cap, and the same builds take 21-25 minutes on the canary examples lane
-    # (ui-dashboard 21.0, tessel 23.5, three-game 25.1), about four minutes more with setup.
-    # Thirty-five minutes is half again the 24-minute p95 build.
-    timeout-minutes: 35
+    # One example per shard, built from cold in release mode. Shards that completed ran 9.0
+    # minutes at their fastest and 34.2 at their longest across the last 16 pull request runs,
+    # and a shard cut at the thirty-five-minute cap had not finished. Fifty minutes is about
+    # half again the 34.2-minute shard.
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
