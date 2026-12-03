@@ -1106,6 +1106,21 @@ double host_measure_text(const uint8_t *s, size_t n, double size, double weight,
   return w + letter * chars + word * spaces;
 }
 
+/** The font's average character width at this size, from its OS/2 xAvgCharWidth, or 0 when the
+ *  table has no usable value (a text field sizes its columns in it, as a browser does). */
+double host_font_avg_char_width(double size, double weight) {
+  Face *face = resolve_face(weight);
+  if (face) {
+    FT_Face ft = face_ft(face);
+    if (ft) {
+      TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(ft, ft_sfnt_os2);
+      if (os2 && os2->version != 0xFFFF && os2->xAvgCharWidth != 0 && face->upem > 0)
+        return (double)os2->xAvgCharWidth * size / face->upem;
+    }
+  }
+  return 0;
+}
+
 double host_font_ascent(double size, double weight) {
   Face *face = resolve_face(weight);
   if (face) return face->ascent * size / face->upem;

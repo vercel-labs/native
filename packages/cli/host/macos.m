@@ -1627,6 +1627,28 @@ static TextMetric text_metric(double size, double weight) {
   return m;
 }
 
+/** The font's average character width at this size, from its OS/2 xAvgCharWidth, or 0 when the
+ *  table has no usable value (a text field sizes its columns in it, as a browser does). */
+double host_font_avg_char_width(double size, double weight) {
+  NSFont *f = font_for(size, weight);
+  if (f == nil) return 0;
+  CTFontRef ct = font_ref(f);
+  if (ct == NULL) return 0;
+  CFDataRef table = CTFontCopyTable(ct, kCTFontTableOS2, 0);
+  if (table == NULL) return 0;
+  const uint8_t *p = CFDataGetBytePtr(table);
+  CFIndex n = CFDataGetLength(table);
+  double out = 0;
+  if (p != NULL && n >= 4) {
+    uint16_t version = (uint16_t)((p[0] << 8) | p[1]);
+    int16_t avg = (int16_t)((p[2] << 8) | p[3]);
+    double upem = CTFontGetUnitsPerEm(ct);
+    if (version != 0xFFFF && avg > 0 && upem > 0) out = (double)avg * size / upem;
+  }
+  CFRelease(table);
+  return out;
+}
+
 double host_font_ascent(double size, double weight) { return text_metric(size, weight).ascent; }
 double host_font_descent(double size, double weight) { return text_metric(size, weight).descent; }
 double host_font_line_gap(double size, double weight) { return text_metric(size, weight).gap; }
