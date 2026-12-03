@@ -2139,12 +2139,28 @@ export function requireNode(value: any, method: string): Node {
   throw new TypeError("Failed to execute '" + method + "': parameter is not of type 'Node'.");
 }
 
-/** The filter a walker takes: a function, an object with a callable acceptNode(), or null. The
- *  WebIDL conversion of a callback interface throws for anything else. */
-function requireNodeFilter(filter: NodeFilterLike | NodeFilterObject | null, method: string): NodeFilterLike | NodeFilterObject | null {
-  if (filter === null || typeof filter === "function") return filter;
-  if (typeof (filter as any).acceptNode === "function") return filter;
+/** The filter a walker takes: any object, a function included, or null. WebIDL's conversion of a
+ *  callback interface refuses a primitive, and does not look at acceptNode: the operation is read
+ *  when a node is tested, so a getter runs once per test and an object without one is refused at
+ *  that test, not when the walker is made (DOM Standard, TreeWalker / NodeIterator). */
+function requireNodeFilter(filter: any, method: string): any {
+  if (filter === null || typeof filter === "function" || typeof filter === "object") return filter;
   throw new TypeError("Failed to execute '" + method + "': The provided value is not of type 'NodeFilter'.");
+}
+
+/**
+ * Asks a filter about a node the way WebIDL invokes a callback interface: a function filter is
+ * the callback itself; any other object's acceptNode is read now (a getter runs on every test)
+ * and called with the filter as its `this`. A value that is not callable throws the TypeError a
+ * browser throws at the same point, and nothing before the first test does.
+ */
+function filterAnswer(filter: any, node: Node): number {
+  if (typeof filter === "function") return filter(node);
+  const accept = (filter as any).acceptNode;
+  if (typeof accept !== "function") {
+    throw new TypeError("Failed to execute 'acceptNode' on 'NodeFilter': The provided callback is not callable.");
+  }
+  return accept.call(filter, node);
 }
 
 /** The element child of a document, when it has one. */
@@ -12267,7 +12283,9 @@ export class TreeWalker {
   get [Symbol.toStringTag](): string { return "TreeWalker"; }
   readonly root: Node;
   readonly whatToShow: number;
-  readonly filter: NodeFilterLike | NodeFilterObject | null;
+  // The filter is kept as the page gave it (`any` on purpose): WebIDL reads acceptNode when a
+  // node is tested, so a typed field here would have the build check or copy it at construction.
+  readonly filter: any;
   private current: Node;
   /** Where the walk is; assigning a non-Node throws, as the DOM's currentNode does. */
   get currentNode(): Node {
@@ -12295,8 +12313,7 @@ export class TreeWalker {
     if ((this.whatToShow & bit) === 0) return NodeFilter.FILTER_SKIP;
     const filter = this.filter;
     if (filter === null) return NodeFilter.FILTER_ACCEPT;
-    if (typeof filter === "function") return filter(node);
-    return filter.acceptNode(node);
+    return filterAnswer(filter, node);
   }
 
   /**
@@ -12492,7 +12509,8 @@ export class NodeIterator {
   get [Symbol.toStringTag](): string { return "NodeIterator"; }
   readonly root: Node;
   readonly whatToShow: number;
-  readonly filter: NodeFilterLike | NodeFilterObject | null;
+  // Kept as the page gave it, as the walker's is above.
+  readonly filter: any;
   private refNode: Node;
   private refBefore: boolean;
   /** The candidate reference while a traversal runs; a filter that removes nodes adjusts it. */
@@ -12528,8 +12546,7 @@ export class NodeIterator {
     if ((this.whatToShow & bit) === 0) return NodeFilter.FILTER_SKIP;
     const filter = this.filter;
     if (filter === null) return NodeFilter.FILTER_ACCEPT;
-    if (typeof filter === "function") return filter(node);
-    return filter.acceptNode(node);
+    return filterAnswer(filter, node);
   }
 
   /** The node after `node` in tree order, staying inside the root's subtree. */
