@@ -84,6 +84,7 @@ typedef struct {
 
   uint64_t frameSeq;
   id<MTLCommandBuffer> lastCommandBuffer;
+  id<MTLTexture> stageTexture;
   int lastWidth, lastHeight;
   int lastStatsDraws, lastStatsInstances, lastStatsFallbacks;
   double lastCpuMs;
@@ -510,6 +511,11 @@ int gpu_metal_atlas_upload(GpuMetal *m, int color, int page, int x, int y, int w
   return 1;
 }
 
+void gpu_metal_set_stage_texture(GpuMetal *m, void *texture) {
+  if (m == NULL) return;
+  m->stageTexture = (__bridge id<MTLTexture>)texture;
+}
+
 int gpu_metal_draw_scene(GpuMetal *m, const GpuScene *scene, int target, int pw, int ph) {
   if (m == NULL || scene == NULL || !m->frameOpen || pw <= 0 || ph <= 0) return 0;
   double started = CACurrentMediaTime() * 1000.0;
@@ -545,6 +551,11 @@ int gpu_metal_draw_scene(GpuMetal *m, const GpuScene *scene, int target, int pw,
   m->lastOffscreen = target >= 0;
   if (target >= 0) {
     tex = mt_backend_texture(m->backend, target);
+  } else if (m->stageTexture != nil) {
+    // The presenter's stage: the frame is the picture the window shows and a damaged frame
+    // patches, with no picture texture of ours and no copy back to the drawable.
+    tex = m->stageTexture;
+    m->stageTexture = nil;
   } else if (m->layer != nil) {
     drawable = [m->layer nextDrawable];
     tex = drawable.texture;
@@ -883,6 +894,7 @@ void gpu_metal_wait_texture(GpuMetal *m, int tex) {
 
 void gpu_metal_cancel_frame(GpuMetal *m) {
   if (m == NULL || !m->frameOpen) return;
+  m->stageTexture = nil;
   m->frameOpen = NO;
   m->lastCommandBuffer = nil;
   dispatch_semaphore_signal(m->inFlight);
