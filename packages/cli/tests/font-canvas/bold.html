@@ -3,17 +3,17 @@
 <style>
 @font-face { font-family: Synth; src: url(inter.ttf); font-weight: 400; }
 html, body { margin: 0; background: #ffffff; }
-img { position: absolute; left: 0; display: block; }
+canvas { position: absolute; left: 0; top: 0; }
 /* Off the window but still laid out: 600 sizes of the same face, past the host cache's bound. */
 #churn { position: absolute; left: 0; top: -6000px; width: 420px; color: #000000; white-space: nowrap; }
 </style></head><body>
-<img id="r" src="regular.svg" width="420" height="80" style="top:0">
-<img id="b" src="bold.svg" width="420" height="80" style="top:80px">
+<canvas id="c" width="840" height="320" style="width:420px;height:160px"></canvas>
 <div id="churn"></div>
 <script>
 // The churn lands on the second frame; every span asks for its own size of the same face, more than
-// the 256-entry bound, so the images' font is evicted while their shaped lines stay cached. The
-// images are re-rastered every frame by a size that changes, so their text is drawn again.
+// the 256-entry bound, so the canvas text's font is evicted while its shaped line stays cached. The
+// canvas is redrawn every frame, so its text is drawn again from the cached line.
+const ctx = document.getElementById('c').getContext('2d');
 let n = 0;
 function tick() {
   n++;
@@ -22,9 +22,12 @@ function tick() {
     for (let i = 0; i < 600; i++) s += '<span style="font-family:Synth;font-size:' + (9 + i * 0.01) + 'px">A</span>';
     document.getElementById('churn').innerHTML = s;
   }
-  const w = 420 + (n % 2);
-  document.getElementById('r').width = w;
-  document.getElementById('b').width = w;
+  ctx.clearRect(0, 0, 840, 320);
+  ctx.fillStyle = '#000000';
+  ctx.font = '400 96px Synth';
+  ctx.fillText('Hamburgefonstiv', 20, 110);
+  ctx.font = '700 96px Synth';
+  ctx.fillText('Hamburgefonstiv', 20, 300);
   requestAnimationFrame(tick);
 }
 requestAnimationFrame(tick);

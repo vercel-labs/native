@@ -1,9 +1,9 @@
-// SVG image text keeps the synthesis its shaped line was made with: a regular and a bold image of one
+// Canvas text keeps the synthesis its shaped line was made with: a regular and a bold run of one
 // face that has no bold file are shaped once, then a full repaint resolves 600 other sizes of the
 // same face (past the 256-entry font bound, evicting their font), and the SVG text is drawn again
 // from its cached shaped line. The bold run must still be drawn synthetically bold.
 //
-// The canvas text path the SVG painter uses takes its line from the line cache and reads the
+// The canvas text path takes its line from the line cache and reads the
 // synthesis flag without re-resolving the font, so an evicted flag is what a later draw sees; the
 // page therefore compares the bold run's ink against the regular run's on the same snapshot.
 //   npm test
@@ -16,7 +16,7 @@ import { decodePng } from "./png.ts";
 import type { Image } from "./png.ts";
 
 if (process.platform !== "darwin") {
-  console.log("ok   the SVG synthetic-bold eviction test renders through the macOS host (skipped)");
+  console.log("ok   the canvas synthetic-bold eviction test renders through the macOS host (skipped)");
   console.log("\nall passed");
   process.exit(0);
 }
@@ -28,10 +28,8 @@ function ok(name: string, cond: boolean, detail = ""): void {
 }
 
 const here = import.meta.dirname;
-const dir = mkdtempSync(join(tmpdir(), "native-font-svg-synth-"));
-copyFileSync(join(here, "font-svg", "bold.html"), join(dir, "index.html"));
-copyFileSync(join(here, "font-svg", "regular.svg"), join(dir, "regular.svg"));
-copyFileSync(join(here, "font-svg", "bold.svg"), join(dir, "bold.svg"));
+const dir = mkdtempSync(join(tmpdir(), "native-font-canvas-synth-"));
+copyFileSync(join(here, "font-canvas", "bold.html"), join(dir, "index.html"));
 copyFileSync(join(here, "fixtures", "inter-regular.ttf"), join(dir, "inter.ttf"));
 const exe = join(dir, "app");
 const build = spawnSync("node", ["compiler/cli.ts", "build", dir, "-o", exe], { encoding: "utf8" });
