@@ -33,6 +33,7 @@
 #include <unistd.h>
 #include <sqlite3.h>
 #include "svg-filter.h"
+#include "gl-upload-size.h"
 #include "compositor/metal.h"
 #include <mach-o/dyld.h>
 #include <pthread.h>
@@ -5030,6 +5031,9 @@ void host_gl_tex_image_3d(int32_t id, double target, double level, double intern
                           double border, double format, double type, const uint8_t *data, size_t n) {
   GlCanvas *g = gl_at(id);
   if (!gl_ready(g)) return;
+  // The runtime checked the view before calling; check again here, because the driver reads the
+  // whole region from this pointer and must never be handed one that does not cover it.
+  if (n != 0 && !gl_upload_fits(w, h, depth, format, type, n)) return;
   glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
   glTexImage3D((GLenum)target, (GLint)level, (GLint)internal, (GLsizei)w, (GLsizei)h, (GLsizei)depth,
                (GLint)border, (GLenum)format, (GLenum)type, n ? data : NULL);
@@ -6040,6 +6044,7 @@ void host_gl_tex_sub_image_3d(int32_t id, double target, double level, double x,
                               const uint8_t *data, size_t n) {
   GlCanvas *g = gl_at(id);
   if (!gl_ready(g)) return;
+  if (n != 0 && !gl_upload_fits(w, h, depth, format, type, n)) return;
   glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
   glTexSubImage3D((GLenum)target, (GLint)level, (GLint)x, (GLint)y, (GLint)z, (GLsizei)w, (GLsizei)h,
                   (GLsizei)depth, (GLenum)format, (GLenum)type, n ? data : NULL);

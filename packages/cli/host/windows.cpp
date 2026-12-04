@@ -45,6 +45,7 @@
 #include <uiautomationcoreapi.h>
 #include "windows_gl.h"
 #include "svg-filter.h"
+#include "gl-upload-size.h"
 // SQLite: the Windows host calls the system's winsqlite3.dll, the SQLite Windows 10 and later
 // ship, through the import library a build makes from vendor/winsqlite3.def. The API is declared
 // here rather than included, since winsqlite3 brings no header and the host uses only these calls.
@@ -11189,6 +11190,7 @@ void host_gl_tex_image_3d(int32_t id, double target, double level, double intern
                           double border, double format, double type, const uint8_t *data, size_t n) {
   CanvasGl *g = gl_at(id);
   if (!gl_ready(g)) return;
+  if (n != 0 && !gl_upload_fits(w, h, depth, format, type, n)) return;
   glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
   glTexImage3D((GLenum)target, (GLint)level, (GLint)internal, (GLsizei)w, (GLsizei)h, (GLsizei)depth,
                (GLint)border, (GLenum)format, (GLenum)type, n ? data : NULL);
