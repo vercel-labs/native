@@ -76,10 +76,11 @@ function words(n: number): string {
 }
 
 const PAGE = `<!doctype html>
-<html><head><meta name="native-window" content="width=600, height=1700"><style>
+<html><head><meta name="native-window" content="width=600, height=1900"><style>
 body { margin: 0; font-size: 16px; font-family: Helvetica; line-height: 20px; color: black; }
 .row { width: 200px; }
 .big { font-size: 40px; line-height: 50px; width: 60px; height: 100px; }
+.shyrow { font-size: 22px; line-height: 26px; hyphens: manual; }
 </style></head><body>
 <div class="row" id="w1">${words(9)}</div>
 <div class="row" id="b1" style="text-wrap: balance">${words(9)}</div>
@@ -104,6 +105,12 @@ body { margin: 0; font-size: 16px; font-family: Helvetica; line-height: 20px; co
 <div class="big" id="h5">hyphen</div>
 <div class="big" id="h6">hy-</div>
 <div class="big" id="h7">hy</div>
+<div class="shyrow" id="c1" style="width: 120px">co&#173;oper&#173;ation</div>
+<div class="shyrow" id="c2" style="width: 50px">re&#173;spon&#173;si&#173;bil&#173;ity</div>
+<div class="shyrow" id="c3" style="width: 60px">re&#173;spon&#173;si&#173;bil&#173;ity</div>
+<div class="shyrow" id="c4" style="width: 70px">re&#173;spon&#173;si&#173;bil&#173;ity</div>
+<div class="shyrow" id="c5" style="width: 80px">re&#173;spon&#173;si&#173;bil&#173;ity</div>
+<div class="shyrow" id="c6" style="width: 80px">hyphen&#173;omenon</div>
 <script src="app.ts"></script>
 </body></html>`;
 
@@ -142,6 +149,17 @@ requestAnimationFrame(() => {
     }
     for (const id of ["w1", "b1", "n1", "n2", "n3", "n4", "h1", "h2", "h3", "h4", "h5", "h6", "h7"]) {
       out.push("r" + id + "=" + box(id).getBoundingClientRect().top.toFixed(1) + "/" + box(id).getBoundingClientRect().height.toFixed(1));
+    }
+    for (const id of ["c1", "c2", "c3", "c4", "c5", "c6"]) {
+      const el = box(id);
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const rects = range.getClientRects();
+      const parts: string[] = [];
+      for (let i = 0; i < rects.length; i++) {
+        parts.push(rects[i].left.toFixed(1) + "+" + rects[i].width.toFixed(1));
+      }
+      out.push(id + "l=" + Math.round(el.getBoundingClientRect().height / 26) + "|" + parts.join(","));
     }
     for (const id of ["w1", "b1", "n1", "n2", "n3", "n4", "h1", "h2", "h3", "h4"]) {
       const cs = getComputedStyle(box(id));
@@ -296,6 +314,20 @@ check("the mark drawn is a hyphen",
 check("a soft hyphen that isn't needed draws nothing",
   !secondLine("h4") && Math.abs(ink("h4", 0).right - ink("h5", 0).right) < 1.5,
   `the word ends at ${ink("h4", 0).right.toFixed(1)}px with the soft hyphen, ${ink("h5", 0).right.toFixed(1)}px without`);
+
+// A soft hyphen takes no room until its break is taken. `co­oper­ation` at 22px fits a 120px
+// line as Chrome paints it (115px); counting its two marks would wrap it. The narrower blocks
+// then break at the marks Chrome breaks at, not an extra line earlier.
+const shy = (id: string): { lines: number; rects: string } => {
+  const [lines, rects] = (logged[id + "l"] ?? "0|").split("|");
+  return { lines: Number(lines), rects: rects ?? "" };
+};
+check("a soft hyphen word that fits is one line",
+  shy("c1").lines === 1, `got ${shy("c1").lines} lines`);
+check("soft hyphens break only where Chrome breaks them",
+  shy("c2").lines === 4 && shy("c3").lines === 3 && shy("c4").lines === 3 &&
+  shy("c5").lines === 2 && shy("c6").lines === 2,
+  `got ${["c2", "c3", "c4", "c5", "c6"].map((id) => shy(id).lines).join("/")}, want 4/3/3/2/2`);
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

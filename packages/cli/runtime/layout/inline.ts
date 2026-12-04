@@ -1075,7 +1075,10 @@ export function breakLines(pieces: Piece[], avail: number, avails?: number[], fi
       lineW = 0;
     } else {
       segment.push(p);
-      segW += p.w;
+      // A soft hyphen takes no room until its break is taken: the mark then adds its own width
+      // where the line ends. Counting it here would make a word that fits without a break
+      // measure as if every soft hyphen in it were drawn.
+      segW += p.kind === K_SHY ? 0 : p.w;
       // A break inside a word: the queued text no longer fits the line, so the last piece
       // starts the next one. This also holds on an empty line, where each character becomes a
       // line of its own once it is past the edge: that is what break-all's min-content is.
@@ -1083,19 +1086,61 @@ export function breakLines(pieces: Piece[], avail: number, avails?: number[], fi
         const content = lineHasContent(lines[lines.length - 1]);
         const sw = content && space !== null ? space.w : 0;
         if ((content || segW > p.w) && lineW - Math.max(0, lineTrail()) + sw + segW - Math.max(0, segmentTrail()) > lineAvail() + 0.5) {
-          segment.pop();
-          segW -= p.w;
-          // A soft hyphen just before the piece shows, since the line breaks before it.
-          let shy: Piece | null = null;
-          if (segment.length > 0 && segment[segment.length - 1].kind === K_SHY) {
-            const popped = segment.pop();
-            if (popped !== undefined) shy = popped;
+          // The break goes at the last soft hyphen whose line, its mark included, fits: the
+          // mark is zero width until the break is taken, and a break whose hyphen would hang
+          // past the line is not the one Chrome takes — an earlier one is.
+          const hasShy = segment.some((q) => q.kind === K_SHY);
+          const scan = (base: number): number => {
+            let pick = -1;
+            let at = base;
+            for (let i = 0; i < segment.length; i++) {
+              const q = segment[i];
+              if (q.kind === K_SHY) {
+                if (at + q.w <= lineAvail() + 0.5) pick = i;
+                continue;
+              }
+              at += q.w;
+            }
+            return pick;
+          };
+          let pick = scan(lineW - Math.max(0, lineTrail()) + sw);
+          // A line with no room even for the first part starts the text on a new line and looks
+          // again there. Only a part wider than an empty line then overflows.
+          if (pick < 0 && content && hasShy) {
+            lines.push(new Line());
+            lineW = 0;
+            lineLast = "";
+            pick = scan(0);
           }
-          if (shy !== null) segW -= shy.w;
-          commit();
-          if (shy !== null && lineHasContent(lines[lines.length - 1])) place(shy);
-          segment = [p];
-          segW = p.w;
+          if (pick >= 0) {
+            const shy = segment[pick];
+            const tail = segment.slice(pick + 1);
+            segment = segment.slice(0, pick);
+            segW = 0;
+            for (const q of segment) if (q.kind !== K_SHY) segW += q.w;
+            commit();
+            if (shy !== undefined && lineHasContent(lines[lines.length - 1])) place(shy);
+            lines.push(new Line());
+            lineW = 0;
+            lineLast = "";
+            segment = tail;
+            segW = 0;
+            for (const q of segment) if (q.kind !== K_SHY) segW += q.w;
+          } else {
+            // No soft hyphen fits even on an empty line: the part itself overflows, so break
+            // before the piece as the line breaker does for an unbreakable word.
+            segment.pop();
+            segW -= p.w;
+            let shy: Piece | null = null;
+            if (segment.length > 0 && segment[segment.length - 1].kind === K_SHY) {
+              const popped = segment.pop();
+              if (popped !== undefined) shy = popped;
+            }
+            commit();
+            if (shy !== null && lineHasContent(lines[lines.length - 1])) place(shy);
+            segment = [p];
+            segW = p.w;
+          }
         }
       }
     }
