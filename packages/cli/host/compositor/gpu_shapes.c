@@ -32,6 +32,13 @@ static void snap_user_space(double *x, double *y, double *w, double *h) {
   *h = y1 - y0;
 }
 
+/** A device-space y rounded the way the replay's flipped CTM rounds it: CoreGraphics rounds in
+ *  its y-up space, so a half-pixel tie lands on the lower device row. The target height is a
+ *  whole number of pixels, which makes this exactly that space's rounding reflected back. */
+static double snap_device_y(double y) {
+  return ceil(y - 0.5);
+}
+
 static int keeps_rect_axis_aligned(const GpuTransform *t, int *diagonal, int *anti) {
   double a = t->m[0], b = t->m[1], c = t->m[2], d = t->m[3];
   *diagonal = b == 0 && c == 0 && a != 0 && d != 0;
@@ -62,9 +69,9 @@ static void snap_rect(const GpuTransform *t, int transformed, double *x, double 
   double y0 = fmin(fmin(dy[0], dy[1]), fmin(dy[2], dy[3]));
   double y1 = fmax(fmax(dy[0], dy[1]), fmax(dy[2], dy[3]));
   x0 = round(x0);
-  y0 = round(y0);
+  y0 = snap_device_y(y0);
   x1 = round(x1);
-  y1 = round(y1);
+  y1 = snap_device_y(y1);
   double den = a * d - b * c;
   double ux[4], uy[4];
   for (int i = 0; i < 4; i++) {
@@ -93,7 +100,7 @@ static void gpu_snap_vertex(const GpuTransform *t, int transformed, double *px, 
   if (!keeps_rect_axis_aligned(t, &diagonal, &anti)) return;
   double a = t->m[0], b = t->m[1], c = t->m[2], d = t->m[3], tx = t->t[0], ty = t->t[1];
   double X = round(a * *px + c * *py + tx);
-  double Y = round(b * *px + d * *py + ty);
+  double Y = snap_device_y(b * *px + d * *py + ty);
   double rx = X - tx, ry = Y - ty;
   double den = a * d - b * c;
   *px = (d * rx - c * ry) / den;

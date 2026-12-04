@@ -36,7 +36,8 @@ typedef struct {
   int32_t serial;
   double x, y, w, h, radius; // a clip's or a draw's geometry, in page pixels
   CompMatrix matrix;         // the page-space matrix a transform opens
-  int scroll;                // the transform is a scroll container's translation, not a CSS one
+  int scroll;                // the transform is a scroll translation: it moves content but is
+                             // not a transform for snapping (macos.m's replay counts it out too)
   float alpha;               // an effect group's alpha
   int simple;                // an effect whose only work is that alpha
   int32_t layer;             // the layer a ref paints
@@ -88,8 +89,7 @@ typedef struct {
   int clip_count;
   CompWalkClip clips[COMP_WALK_CLIPS];
   float alpha;
-  int transforms;
-  int scroll_transforms; // how many of `transforms` are scroll translations
+  int transforms; // non-scroll transforms open around the run, for snapping
   // The box the run's commands draw into, in the run's own space before `m`: what a host rasters
   // instead of a whole surface, so a page with many layers doesn't pay for a surface each.
   double bx, by, bw, bh;

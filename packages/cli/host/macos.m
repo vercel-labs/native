@@ -11422,6 +11422,7 @@ static int metal_cmd_view(void *ctx, int list_id, int index, CompCmdView *out) {
   switch (c->kind) {
     case CMD_TRANSFORM:
       out->kind = COMP_CMD_TRANSFORM;
+      out->scroll = c->pkind == CMD_PK_SCROLL;
       out->matrix.m[0] = (float)c->p0;
       out->matrix.m[1] = (float)c->p1;
       out->matrix.m[4] = (float)c->p2;
