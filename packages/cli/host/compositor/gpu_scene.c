@@ -426,15 +426,18 @@ static int scene_text_pass(GpuScene *s, const Cmd *cmd, const SceneAffine *t, in
                            double x_local, double baseline_local, uint32_t color) {
   CTLineRef line = line_for_text(cmd->text, cmd->len, cmd->size, cmd->weight, cmd->letter, cmd->word, NO);
   if (line == NULL) return 0;
-  GpuGlyph *room = scene_glyph_block(s, 1);
+  // The block must cover every glyph the line can add, not just the first: the run writes up to
+  // its capacity into it, and the array only grows to what was asked for.
+  CFIndex want = CTLineGetGlyphCount(line);
+  if (want <= 0) { CFRelease(line); return 1; }
+  GpuGlyph *room = scene_glyph_block(s, (int)want);
   if (room == NULL) { CFRelease(line); return 0; }
   double x_css = x_local + t->tx / s->scale;
   double baseline_css = (round(baseline_local * s->scale) + t->ty) / s->scale;
   GpuTextRun run;
   gpu_text_run_init(&run, g_gpu_text_fonts, &g_gpu_atlas, &g_gpu_text_raster, s->scale, color,
                     font_is_fake_bold(cmd->size, cmd->weight),
-                    font_is_fake_italic(cmd->size, cmd->weight), room,
-                    GPU_SCENE_MAX_GLYPHS - s->glyph_count);
+                    font_is_fake_italic(cmd->size, cmd->weight), room, (int)want);
   int added = gpu_text_add_line(&run, line, x_css, baseline_css);
   CFRelease(line);
   if (added < 0 || run.fallback) return 0;
