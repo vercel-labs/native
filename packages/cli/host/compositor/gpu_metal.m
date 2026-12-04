@@ -30,6 +30,7 @@
   id<MTLDevice> device;
   id<MTLCommandQueue> queue;
   id<MTLRenderPipelineState> quadPipeline;
+  id<MTLRenderPipelineState> polyPipeline;
   id<MTLRenderPipelineState> imagePipeline;
   id<MTLRenderPipelineState> gradientPipeline;
   CAMetalLayer *layer;
@@ -79,10 +80,11 @@ GpuMetal *gpu_metal_create(CompBackend *backend, void *layer) {
   m->device = mt_backend_device(backend);
   m->queue = mt_backend_queue(backend);
   m->quadPipeline = mt_backend_pipeline(backend, "ui_quad");
+  m->polyPipeline = mt_backend_pipeline(backend, "ui_poly");
   m->imagePipeline = mt_backend_pipeline(backend, "ui_image");
   m->gradientPipeline = mt_backend_pipeline(backend, "ui_gradient");
-  if (m->device == nil || m->queue == nil || m->quadPipeline == nil || m->imagePipeline == nil ||
-      m->gradientPipeline == nil) {
+  if (m->device == nil || m->queue == nil || m->quadPipeline == nil ||
+      m->polyPipeline == nil || m->imagePipeline == nil || m->gradientPipeline == nil) {
     return NULL;
   }
   if (layer != NULL) m->layer = (__bridge CAMetalLayer *)layer;
@@ -323,6 +325,8 @@ int gpu_metal_draw_scene(GpuMetal *m, const GpuScene *scene, int target, int pw,
       [enc setVertexBuffer:tableBuf offset:xformOff atIndex:1];
       [enc setVertexBuffer:tableBuf offset:clipOff atIndex:2];
       [enc setFragmentBuffer:tableBuf offset:clipOff atIndex:2];
+      [enc setFragmentBuffer:ringBuf offset:ringOff atIndex:0];
+      [enc setFragmentBuffer:tableBuf offset:xformOff atIndex:1];
       [enc setVertexBytes:view length:sizeof(view) atIndex:3];
       [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4
              instanceCount:(NSUInteger)run];
@@ -350,6 +354,31 @@ int gpu_metal_draw_scene(GpuMetal *m, const GpuScene *scene, int target, int pw,
       continue;
     }
     // A fallback span or any other image primitive: one textured quad.
+    if (draw->kind == GPU_BATCH_POLY) {
+      int run = 0;
+      while (i + run < scene->draw_count && scene->draws[i + run].kind == GPU_BATCH_POLY) run++;
+      ringBuf = gpu_ring_alloc(m, sizeof(GpuPoly) * (size_t)run, &ringOff);
+      if (ringBuf == nil) { [enc endEncoding]; return 0; }
+      unsigned char *dst = (unsigned char *)ringBuf.contents + ringOff;
+      for (int r = 0; r < run; r++) {
+        GpuPoly g = scene->polys[scene->draws[i + r].index];
+        memcpy(dst + (size_t)r * sizeof(GpuPoly), &g, sizeof(g));
+      }
+      [enc setRenderPipelineState:m->polyPipeline];
+      [enc setVertexBuffer:ringBuf offset:ringOff atIndex:0];
+      [enc setVertexBuffer:tableBuf offset:xformOff atIndex:1];
+      [enc setVertexBytes:view length:sizeof(view) atIndex:3];
+      [enc setFragmentBuffer:ringBuf offset:ringOff atIndex:0];
+      [enc setFragmentBuffer:tableBuf offset:xformOff atIndex:1];
+      [enc setFragmentBuffer:tableBuf offset:clipOff atIndex:2];
+      [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4
+             instanceCount:(NSUInteger)run];
+      instances += run;
+      m->lastStatsDraws++;
+      i += run;
+      continue;
+    }
+    // A fallback span or any later image primitive: one textured quad.
     ringBuf = gpu_ring_alloc(m, sizeof(GpuImage), &ringOff);
     if (ringBuf == nil) { [enc endEncoding]; return 0; }
     GpuImage im = scene->images[draw->index];

@@ -115,6 +115,7 @@ typedef enum {
   GPU_BATCH_STENCIL_PUSH = 7,
   GPU_BATCH_STENCIL_POP = 8,
   GPU_BATCH_BACKDROP_BLUR = 9,
+  GPU_BATCH_POLY = 10,
 } GpuBatchKind;
 
 /** Indirection table 0: an active 2D affine map (local -> device) and its inverse. Slot 0 is the
@@ -226,6 +227,18 @@ typedef GPU_STRUCT(GpuPathVertex) {
   gpu_u32 _pad[3];
 } GpuPathVertex;
 
+/** Primitive 7: one convex filled subpath (CMD_POLY). Stage B: a border side's mitered quad or a
+ *  path subpath is one instance whose fragment computes the exact pixel coverage; convex subpaths
+ *  that do not touch composite as a union because a pixel lies inside at most one. */
+typedef GPU_STRUCT(GpuPoly) {
+  float pos[8][2];    // up to 8 convex vertices in local space, either winding
+  float color[4];     // premultiplied RGBA
+  gpu_u32 count;      // 3..8 vertices
+  gpu_u32 xform_id;
+  gpu_u32 clip_id;
+  gpu_u32 flags;
+} GpuPoly;
+
 /** One run of adjacent primitives that share a binding. byte_offset is a 16-byte-aligned offset
  *  in the current frame ring slot. */
 typedef GPU_STRUCT(GpuBatch) {
@@ -247,6 +260,7 @@ GPU_STATIC_ASSERT(sizeof(GpuImage) == 80, "GpuImage must be 80 bytes");
 GPU_STATIC_ASSERT(sizeof(GpuGradient) == 64, "GpuGradient must be 64 bytes");
 GPU_STATIC_ASSERT(sizeof(GpuGradientStop) == 32, "GpuGradientStop must be 32 bytes");
 GPU_STATIC_ASSERT(sizeof(GpuPathVertex) == 32, "GpuPathVertex must be 32 bytes");
+GPU_STATIC_ASSERT(sizeof(GpuPoly) == 96, "GpuPoly must be 96 bytes");
 GPU_STATIC_ASSERT(sizeof(GpuBatch) == 48, "GpuBatch must be 48 bytes");
 
 #ifndef __METAL_VERSION__
