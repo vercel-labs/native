@@ -299,9 +299,23 @@ static NSFontWeight weight_for(double w) {
 // The face's own font-feature-settings, and the font-stretch percentage it covers.
 @property (nonatomic, strong) NSString *features;
 @property (nonatomic) double stretch;
+// Whether the file has variation axes: a variable face is one font with many instances, so CSS's
+// font-weight, font-size and font-stretch select an instance of it.
+@property (nonatomic) int variable;
 @end
 @implementation HFontFace
 @end
+
+/** Whether the font a descriptor names has variation axes. Probed once, when the face is
+ *  registered: the answer belongs to the file, not to a size. */
+static int descriptor_has_axes(NSFontDescriptor *desc) {
+  NSFont *probe = desc != nil ? [NSFont fontWithDescriptor:desc size:12] : nil;
+  if (probe == nil) return 0;
+  CFArrayRef axes = CTFontCopyVariationAxes((__bridge CTFontRef)probe);
+  int has = axes != NULL && CFArrayGetCount(axes) > 0;
+  if (axes != NULL) CFRelease(axes);
+  return has;
+}
 
 static NSMutableArray<HFontFace *> *g_faces = nil;
 
@@ -335,6 +349,7 @@ void host_register_font(const uint8_t *path, size_t path_len, double family, dou
     face.ranges = ranges_len > 0 ? str_from(ranges, ranges_len) : @"";
     face.features = features_len > 0 ? str_from(features, features_len) : @"";
     face.stretch = stretch;
+    face.variable = descriptor_has_axes(face.desc);
     [g_faces addObject:face];
   }
 }
@@ -385,6 +400,7 @@ int32_t host_register_font_local(const uint8_t *name, size_t name_len, double fa
     face.ranges = ranges_len > 0 ? str_from(ranges, ranges_len) : @"";
     face.features = features_len > 0 ? str_from(features, features_len) : @"";
     face.stretch = stretch;
+    face.variable = descriptor_has_axes(face.desc);
     [g_faces addObject:face];
     return 1;
   }
@@ -1209,14 +1225,18 @@ static NSFont *font_for(double size, double weight) {
     // font's palette 0. A font with no run keeps its descriptor untouched.
     NSArray *features = merged_feature_list(matched ? matched.features : @"", info ? info.features : @[]);
     BOOL hasLang = info != nil && info.lang.length > 0;
-    // A face that covers a weight range is a variable one: font-weight sets its wght axis,
-    // font-size its opsz axis and a font-stretch its wdth axis, as a browser does. The run's own
-    // font-variation-settings override each of them, and a static face has no axis to set.
+    // A variable face is one file with the weight, optical size and stretch as instances of it:
+    // CSS's font-weight, font-size and font-stretch select the instance even when the @font-face
+    // rule declares one weight instead of a range, which otherwise used the file's own default
+    // instance. A weight outside the face's range uses the nearest instance in it, the way font
+    // matching does. The run's own font-variation-settings override each axis, and a static face
+    // has no axis to set. An installed family's faces keep the range test: the system's own bold
+    // face already is the instance the rule names.
     NSMutableDictionary *axes = info != nil && info.variations.count > 0 ? [info.variations mutableCopy] : nil;
-    if (matched != nil && matched.hi > matched.lo) {
+    if (matched != nil && (matched.variable || matched.hi > matched.lo)) {
       if (axes == nil) axes = [NSMutableDictionary dictionary];
-      if (axes[@(axis_code(@"wght"))] == nil && w >= matched.lo && w <= matched.hi)
-        axes[@(axis_code(@"wght"))] = @(w);
+      double face_w = w < matched.lo ? matched.lo : (w > matched.hi ? matched.hi : w);
+      if (axes[@(axis_code(@"wght"))] == nil) axes[@(axis_code(@"wght"))] = @(face_w);
       if (axes[@(axis_code(@"opsz"))] == nil) axes[@(axis_code(@"opsz"))] = @((double)size);
       if (axes[@(axis_code(@"wdth"))] == nil && g_stretch_request != 100)
         axes[@(axis_code(@"wdth"))] = @(g_stretch_request);
