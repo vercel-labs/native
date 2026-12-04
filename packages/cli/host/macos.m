@@ -507,6 +507,19 @@ static uint32_t axis_code(NSString *tag) {
   return code;
 }
 
+/** Appends a palette's overridden entries in a stable order, for the run key. */
+static void append_palette_colors(NSMutableString *key, NSDictionary *colors) {
+  for (NSNumber *entry in [[colors allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
+    CGColorRef c = (__bridge CGColorRef)colors[entry];
+    size_t n = c != NULL ? CGColorGetNumberOfComponents(c) : 0;
+    const CGFloat *comp = n > 0 ? CGColorGetComponents(c) : NULL;
+    if (comp != NULL) {
+      [key appendFormat:@"%d=%.4f,%.4f,%.4f,%.4f;", entry.intValue, comp[0], comp[n > 1 ? 1 : 0],
+        comp[n > 2 ? 2 : 0], comp[n > 3 ? 3 : 0]];
+    }
+  }
+}
+
 /** A canonical string for a run's settings, so an animation that asks for a setting it already
  *  registered reuses the run instead of adding a new one every frame. */
 static NSString *font_run_key(HFontRun *run) {
@@ -525,17 +538,14 @@ static NSString *font_run_key(HFontRun *run) {
       [run.variations[axis] doubleValue]];
   }
   [key appendString:@"|"];
-  for (NSNumber *entry in [[run.paletteColors allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
-    CGColorRef c = (__bridge CGColorRef)run.paletteColors[entry];
-    size_t n = c != NULL ? CGColorGetNumberOfComponents(c) : 0;
-    const CGFloat *comp = n > 0 ? CGColorGetComponents(c) : NULL;
-    if (comp != NULL) {
-      [key appendFormat:@"%d=%.4f,%.4f,%.4f,%.4f;", entry.intValue, comp[0], comp[n > 1 ? 1 : 0],
-        comp[n > 2 ? 2 : 0], comp[n > 3 ? 3 : 0]];
-    }
-  }
+  append_palette_colors(key, run.paletteColors);
   [key appendString:@"|"];
-  for (HFontFallback *fb in run.cascade) [key appendFormat:@"c%d=%d,", fb.family, fb.palette];
+  for (HFontFallback *fb in run.cascade) {
+    [key appendFormat:@"c%d=%d,", fb.family, fb.palette];
+    // A fallback entry's palette overrides are part of the glyphs it draws: two runs that differ
+    // only here must not share a run id.
+    append_palette_colors(key, fb.paletteColors);
+  }
   return key;
 }
 
@@ -1323,8 +1333,9 @@ static NSFont *font_for_locked(double size, double weight) {
       NSString *old = g_font_order[0];
       [g_font_order removeObjectAtIndex:0];
       [g_fonts removeObjectForKey:old];
-      [g_fake_bold removeObjectForKey:old];
-      [g_fake_italic removeObjectForKey:old];
+      // The synthesis flags stay: a shaped line cached on another thread still asks for them by
+      // (size, weight), and dropping them would draw that line without its synthetic bold. They
+      // are a bool per key and are cleared with the other caches on reset.
     }
   }
   return f;
