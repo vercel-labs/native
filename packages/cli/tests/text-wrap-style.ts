@@ -111,6 +111,11 @@ body { margin: 0; font-size: 16px; font-family: Helvetica; line-height: 20px; co
 <div class="shyrow" id="c4" style="width: 70px">re&#173;spon&#173;si&#173;bil&#173;ity</div>
 <div class="shyrow" id="c5" style="width: 80px">re&#173;spon&#173;si&#173;bil&#173;ity</div>
 <div class="shyrow" id="c6" style="width: 80px">hyphen&#173;omenon</div>
+<div class="shyrow" id="c7" style="width: 60px">co&#173;oper&#173;ation</div>
+<div class="shyrow" id="c8" style="width: 70px">co&#173;oper&#173;ation</div>
+<div class="shyrow" id="c9" style="width: 60px">in&#173;ter&#173;na&#173;tion&#173;al&#173;iza&#173;tion</div>
+<div class="shyrow" id="c10" style="width: 70px">in&#173;ter&#173;na&#173;tion&#173;al&#173;iza&#173;tion</div>
+<div class="shyrow" id="c11" style="width: 70px">con&#173;sider&#173;ation</div>
 <script src="app.ts"></script>
 </body></html>`;
 
@@ -150,7 +155,7 @@ requestAnimationFrame(() => {
     for (const id of ["w1", "b1", "n1", "n2", "n3", "n4", "h1", "h2", "h3", "h4", "h5", "h6", "h7"]) {
       out.push("r" + id + "=" + box(id).getBoundingClientRect().top.toFixed(1) + "/" + box(id).getBoundingClientRect().height.toFixed(1));
     }
-    for (const id of ["c1", "c2", "c3", "c4", "c5", "c6"]) {
+    for (const id of ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10", "c11"]) {
       const el = box(id);
       const range = document.createRange();
       range.selectNodeContents(el);
@@ -326,8 +331,9 @@ check("a soft hyphen word that fits is one line",
   shy("c1").lines === 1, `got ${shy("c1").lines} lines`);
 check("soft hyphens break only where Chrome breaks them",
   shy("c2").lines === 4 && shy("c3").lines === 3 && shy("c4").lines === 3 &&
-  shy("c5").lines === 2 && shy("c6").lines === 2,
-  `got ${["c2", "c3", "c4", "c5", "c6"].map((id) => shy(id).lines).join("/")}, want 4/3/3/2/2`);
+  shy("c5").lines === 2 && shy("c6").lines === 2 && shy("c7").lines === 3 &&
+  shy("c8").lines === 3 && shy("c9").lines === 5 && shy("c10").lines === 4 && shy("c11").lines === 3,
+  `got ${["c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10", "c11"].map((id) => shy(id).lines).join("/")}, want 4/3/3/2/2/3/3/5/4/3`);
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

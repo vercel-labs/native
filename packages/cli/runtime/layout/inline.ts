@@ -1013,6 +1013,60 @@ export function breakLines(pieces: Piece[], avail: number, avails?: number[], fi
     space = null;
   };
 
+  /**
+   * A break inside a word goes at the last soft hyphen whose line, its mark included, fits. The
+   * mark is zero width until the break is taken, and a break whose hyphen would hang past the
+   * line is not the one Chrome takes: an earlier soft hyphen is. Answers false when the segment
+   * fits, carries no soft hyphen, or no break fits even on an empty line.
+   */
+  const splitSoftHyphen = (): boolean => {
+    if (space !== null && space.kind !== K_SPACE) return false;
+    if (!segment.some((q) => q.kind === K_SHY)) return false;
+    const content = lineHasContent(lines[lines.length - 1]);
+    const sw = content && space !== null ? space.w : 0;
+    if (lineW - Math.max(0, lineTrail()) + sw + segW - Math.max(0, segmentTrail()) <= lineAvail() + 0.5) {
+      return false;
+    }
+    const scan = (base: number): number => {
+      let pick = -1;
+      let at = base;
+      for (let i = 0; i < segment.length; i++) {
+        const q = segment[i];
+        if (q.kind === K_SHY) {
+          if (at + q.w <= lineAvail() + 0.5) pick = i;
+          continue;
+        }
+        at += q.w;
+      }
+      return pick;
+    };
+    let pick = scan(lineW - Math.max(0, lineTrail()) + sw);
+    // A line with no room even for the first part starts the text on a new line and looks again
+    // there. Only a part wider than an empty line then overflows.
+    if (pick < 0 && content) {
+      lines.push(new Line());
+      lineW = 0;
+      lineLast = "";
+      pick = scan(0);
+    }
+    if (pick < 0) return false;
+    const shy = segment[pick];
+    const tail = segment.slice(pick + 1);
+    if (tail.length === 0) return false;
+    segment = segment.slice(0, pick);
+    segW = 0;
+    for (const q of segment) if (q.kind !== K_SHY) segW += q.w;
+    commit();
+    if (shy !== undefined && lineHasContent(lines[lines.length - 1])) place(shy);
+    lines.push(new Line());
+    lineW = 0;
+    lineLast = "";
+    segment = tail;
+    segW = 0;
+    for (const q of segment) if (q.kind !== K_SHY) segW += q.w;
+    return true;
+  };
+
   for (const p of pieces) {
     if (p.kind === K_SPACE || p.kind === K_PSPACE || p.kind === K_BSPACE) {
       // A break-spaces space is preserved and can't hang past the line's end, so the text before
@@ -1085,66 +1139,28 @@ export function breakLines(pieces: Piece[], avail: number, avails?: number[], fi
       if (p.brk) {
         const content = lineHasContent(lines[lines.length - 1]);
         const sw = content && space !== null ? space.w : 0;
-        if ((content || segW > p.w) && lineW - Math.max(0, lineTrail()) + sw + segW - Math.max(0, segmentTrail()) > lineAvail() + 0.5) {
-          // The break goes at the last soft hyphen whose line, its mark included, fits: the
-          // mark is zero width until the break is taken, and a break whose hyphen would hang
-          // past the line is not the one Chrome takes — an earlier one is.
-          const hasShy = segment.some((q) => q.kind === K_SHY);
-          const scan = (base: number): number => {
-            let pick = -1;
-            let at = base;
-            for (let i = 0; i < segment.length; i++) {
-              const q = segment[i];
-              if (q.kind === K_SHY) {
-                if (at + q.w <= lineAvail() + 0.5) pick = i;
-                continue;
-              }
-              at += q.w;
-            }
-            return pick;
-          };
-          let pick = scan(lineW - Math.max(0, lineTrail()) + sw);
-          // A line with no room even for the first part starts the text on a new line and looks
-          // again there. Only a part wider than an empty line then overflows.
-          if (pick < 0 && content && hasShy) {
-            lines.push(new Line());
-            lineW = 0;
-            lineLast = "";
-            pick = scan(0);
+        if ((content || segW > p.w) && lineW - Math.max(0, lineTrail()) + sw + segW - Math.max(0, segmentTrail()) > lineAvail() + 0.5 &&
+          !splitSoftHyphen()) {
+          // No soft hyphen fits even on an empty line: the part itself overflows, so break
+          // before the piece as the line breaker does for an unbreakable word.
+          segment.pop();
+          segW -= p.w;
+          let shy: Piece | null = null;
+          if (segment.length > 0 && segment[segment.length - 1].kind === K_SHY) {
+            const popped = segment.pop();
+            if (popped !== undefined) shy = popped;
           }
-          if (pick >= 0) {
-            const shy = segment[pick];
-            const tail = segment.slice(pick + 1);
-            segment = segment.slice(0, pick);
-            segW = 0;
-            for (const q of segment) if (q.kind !== K_SHY) segW += q.w;
-            commit();
-            if (shy !== undefined && lineHasContent(lines[lines.length - 1])) place(shy);
-            lines.push(new Line());
-            lineW = 0;
-            lineLast = "";
-            segment = tail;
-            segW = 0;
-            for (const q of segment) if (q.kind !== K_SHY) segW += q.w;
-          } else {
-            // No soft hyphen fits even on an empty line: the part itself overflows, so break
-            // before the piece as the line breaker does for an unbreakable word.
-            segment.pop();
-            segW -= p.w;
-            let shy: Piece | null = null;
-            if (segment.length > 0 && segment[segment.length - 1].kind === K_SHY) {
-              const popped = segment.pop();
-              if (popped !== undefined) shy = popped;
-            }
-            commit();
-            if (shy !== null && lineHasContent(lines[lines.length - 1])) place(shy);
-            segment = [p];
-            segW = p.w;
-          }
+          commit();
+          if (shy !== null && lineHasContent(lines[lines.length - 1])) place(shy);
+          segment = [p];
+          segW = p.w;
         }
       }
     }
   }
+  // The piece that ends the run can be the one that overflows: the queued remainder still holds
+  // soft hyphens to break at, so split it the same way a mid-text break does.
+  while (splitSoftHyphen()) {}
   commit();
   // Trailing preserved spaces are part of the last line; collapsible ones are not.
   if (space !== null && space.kind !== K_SPACE) {
