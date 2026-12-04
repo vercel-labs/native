@@ -12144,6 +12144,19 @@ static int window_composite(void) {
   // picture it kept, reusing its chunks. Full frames draw through the GPU scene into the same
   // picture texture, so a later damage patch has the picture the window shows.
   if (!g_damage_frame && !g_gpu_skip_frame && gpu_raster_on()) {
+    // With the presenter, draw straight into the stage the window shows: that stage is the picture
+    // a damaged frame patches next, so there is no picture texture of ours and no full-surface
+    // copy back to the drawable (and no synchronous wait for the GPU at the end of the frame).
+    if (mt_presenter_active(g_window_backend)) {
+      id<MTLTexture> stage = mt_stage_frame_begin(g_window_backend, pw, ph);
+      if (stage != nil) {
+        if (gpu_raster_frame_stage((__bridge void *)stage, scale, pw, ph)) {
+          mt_stage_frame_end(g_window_backend);
+          return 1;
+        }
+        mt_stage_frame_release(g_window_backend);
+      }
+    }
     int pic = win_pic_ensure(g_window_backend, pw, ph) ? (g_pic_cur == 0 ? 1 : 0) : -1;
     if (pic >= 0 && gpu_raster_frame(g_pic_tex[pic], scale, pw, ph)) {
       win_pic_show(g_window_backend, -1, g_pic_tex[pic], pw, ph);
