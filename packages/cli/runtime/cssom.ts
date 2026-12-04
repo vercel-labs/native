@@ -1481,7 +1481,7 @@ export class StyleDeclaration {
     }
     if (out.length === 0) return;
     if (before !== null && before === this.declBlockText()) return;
-    invalidateStyleOf(this.el, true, this.compositesOnly(out));
+    invalidateStyleOf(this.el, true, this.compositesOnly(out), this.paintOnlyProps(out));
   }
 
   /**
@@ -1492,6 +1492,17 @@ export class StyleDeclaration {
    * updates the recorded layer instead of repainting the page, the way an animation of the same
    * properties does.
    */
+  private paintOnlyProps(out: Decl[]): boolean {
+    for (const d of out) {
+      if (d.prop !== undefined) return false;
+      if (d.p === P.P_OPACITY || d.p === P.P_Z_INDEX) continue;
+      if (d.p !== P.P_TRANSFORM && d.p !== P.P_TRANSLATE && d.p !== P.P_ROTATE && d.p !== P.P_SCALE) return false;
+      // A box that had no transform moves its positioned descendants when it gains one.
+      if (!hasTransform(this.el)) return false;
+    }
+    return true;
+  }
+
   private compositesOnly(out: Decl[]): boolean {
     for (const d of out) {
       if (d.prop !== undefined) return false; // kept as text: it resolves to something unknown

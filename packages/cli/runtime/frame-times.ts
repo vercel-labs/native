@@ -27,6 +27,8 @@ export interface FrameSample {
   /** Whether the frame painted only damaged regions, and how many there were. */
   damaged: boolean;
   damageRects: number;
+  /** Surfaces (canvases, videos) drawn on their own over the picture the host keeps. */
+  damageSurfaces: number;
   /** The area the frame's damage covered, in CSS px². */
   damageArea: number;
   damageReason: string;
@@ -56,6 +58,7 @@ export const frameTimes = {
   painted: 0,
   damaged: false,
   damageRects: 0,
+  damageSurfaces: 0,
   damageArea: 0,
   damageReason: "start",
   frames: 0,
@@ -104,6 +107,7 @@ export function endFrame(started: number): void {
     painted: frameTimes.painted,
     damaged: frameTimes.damaged,
     damageRects: frameTimes.damageRects,
+    damageSurfaces: frameTimes.damageSurfaces,
     damageArea: frameTimes.damageArea,
     damageReason: frameTimes.damageReason,
   });
@@ -117,7 +121,7 @@ export function endFrame(started: number): void {
         (incremental.verify ? ` mismatches=${layoutCounts.mismatches}` : "") : ""));
   }
   if (process.env.NATIVE_DAMAGE_STATS !== undefined && process.env.NATIVE_DAMAGE_STATS !== "0") {
-    console.error(`native: damage limited=${frameTimes.damaged ? 1 : 0} rects=${frameTimes.damageRects} reason=${frameTimes.damageReason} area=${Math.round(frameTimes.damageArea)}`);
+    console.error(`native: damage limited=${frameTimes.damaged ? 1 : 0} rects=${frameTimes.damageRects} surfaces=${frameTimes.damageSurfaces} reason=${frameTimes.damageReason} area=${Math.round(frameTimes.damageArea)}`);
   }
   frameTimes.style = 0;
   frameTimes.startUntil = 0;
@@ -131,6 +135,7 @@ export function endFrame(started: number): void {
   frameTimes.laidOut = 0;
   frameTimes.painted = 0;
   frameTimes.damageArea = 0;
+  frameTimes.damageSurfaces = 0;
 }
 
 /** A number of milliseconds to two decimals; scriptc has no toFixed. */

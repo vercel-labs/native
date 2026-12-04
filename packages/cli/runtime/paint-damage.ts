@@ -18,6 +18,7 @@ import { absolutePosition } from "./layout/geometry.ts";
 import { layoutPasses } from "./layout/box.ts";
 import { boxShadows, textShadows } from "./shadows.ts";
 import { hasTransform, pageQuad } from "./transform.ts";
+import { hasMask } from "./mask.ts";
 import { elementFilter, elementBackdropFilter } from "./filters.ts";
 import { display, isReplaced, borderPx } from "./layout/box-model.ts";
 import { hostCompositorOn } from "./host.ts";
@@ -92,12 +93,16 @@ function within(el: Node, box: Node): boolean {
  * region's edge instead. A change that isn't inside the box (one behind it, or damage the DOM
  * couldn't name) can change what the filter shows anywhere in it, so the whole box repaints.
  */
-export function addBackdropDamage(rects: number[][], changed: Node[], explicit: number[][]): void {
+export function addBackdropDamage(rects: number[][], changed: Node[], explicit: number[][],
+                                  surfaces: number[][] = []): void {
   if (backdropBoxes.length === 0) return;
   const count = rects.length;
   for (const b of backdropBoxes) {
     let reached = false;
     for (let i = 0; i < count; i++) if (overlaps(rects[i], b.box)) { reached = true; break; }
+    // A surface's pixels are behind the filter too: whatever changed there has to be filtered
+    // again, even when no page box in the filter's region did.
+    if (!reached) for (const r of surfaces) if (overlaps(r, b.box)) { reached = true; break; }
     if (!reached) continue;
     let inside = true;
     for (const r of explicit) if (overlaps(r, b.box)) { inside = false; break; }
@@ -117,6 +122,12 @@ export function addBackdropDamage(rects: number[][], changed: Node[], explicit: 
 export const damage = {
   full: true,
   rects: [] as number[][],
+  /** The rectangles of surfaces (canvases, videos) whose own pixels changed: painted with the
+   *  page's damage, but never counted towards the area that gives up on damage-limited painting. */
+  surfaceRects: [] as number[][],
+  /** The surfaces that can be drawn on their own over the page the host keeps: their textures are
+   *  the only thing that changed in their place. */
+  surfaceNodes: [] as Node[],
   /** The nodes that named the damage, for tests and the frame timings. */
   nodes: 0,
   /** Whether the frame painted only damaged regions. */
@@ -186,6 +197,8 @@ export function beginDamageFrame(): void {
   backdropReuse = new Map();
   damage.full = true;
   damage.rects = [];
+  damage.surfaceRects = [];
+  damage.surfaceNodes = [];
 }
 
 /**
@@ -198,7 +211,8 @@ export function computeDamage(): void {
   if (!primed) return damageFull("unprimed");
   if (paintDamage.full) return damageFull("full-mark");
   if (layoutPasses.full !== seenFullPasses) return damageFull("full-layout");
-  if (paintDamage.nodes.length === 0 && paintDamage.rects.length === 0) return damageFull("no-nodes");
+  if (paintDamage.nodes.length === 0 && paintDamage.rects.length === 0 &&
+      paintDamage.surfaces.length === 0) return damageFull("no-nodes");
   changedSet.clear();
   ancestorPath.clear();
   const rects: number[][] = [];
@@ -231,15 +245,89 @@ export function computeDamage(): void {
     for (let p: Node | null = node.parentNode; p !== null; p = p.parentNode) ancestorPath.set(p, true);
   }
   for (const r of paintDamage.rects) rects.push(r);
+  // A surface's own pixels changed: the box is repainted, but a texel upload is not page content,
+  // so its rectangles are merged apart from the page's and do not count towards the area the
+  // damage has to cover before the page is painted whole.
+  let surfaceRects: number[][] = [];
+  let surfaceNodes: Node[] = [];
+  let surfaceCovered: boolean[] = [];
+  for (let i = 0; i < paintDamage.surfaces.length; i++) {
+    const node = paintDamage.surfaces[i];
+    if (!node.isConnected) return damageFull("disconnected");
+    const now = paintBoundsOf(node);
+    const before = paintDamage.surfaceBounds[i];
+    if (now === null) return damageFull("no-bounds");
+    const rect = before === null ? now : union(before, now);
+    // A surface with nothing composed around it is drawn on its own over the page the host keeps,
+    // so the boxes under it are not painted at all; anything else is page damage, as before.
+    if (paintsAlone(node)) {
+      surfaceRects.push(rect);
+      surfaceNodes.push(node);
+      // A box painted over the surface would be covered by the surface's own pixels: the surface
+      // is painted with the page instead.
+      const own = surfaceBox(node);
+      surfaceCovered.push(own !== null && paintsOverSurface(node, own));
+    } else {
+      rects.push(rect);
+    }
+    changedSet.set(node, true);
+    for (let p: Node | null = node.parentNode; p !== null; p = p.parentNode) ancestorPath.set(p, true);
+  }
   // A backdrop filter samples the pixels behind its box: the damage covers the filter's region.
-  addBackdropDamage(rects, paintDamage.nodes, paintDamage.rects);
-  const merged = mergeRects(rects);
-  if (merged === null) return damageFull(mergeReason);
+  // A surface whose texture changed inside one has to be seen by the filter again, so it counts
+  // as changed here too.
+  addBackdropDamage(rects, paintDamage.nodes.concat(paintDamage.surfaces),
+                    paintDamage.rects.concat(surfaceRects), surfaceRects);
+  // A frame whose only damage is a surface's pixels has no page rectangles to merge.
+  let merged: number[][] = [];
+  if (rects.length > 0) {
+    const page = mergeRects(rects, PAGE_DAMAGE_AREA);
+    if (page === null) return damageFull(mergeReason);
+    merged = page;
+  }
+  // A surface the page's own damage reaches is painted by the page walk, in its place: drawn on its
+  // own it would go over content painted above it, a backdrop filter's box or a sibling's.
+  if (surfaceRects.length > 0) {
+    const keepRects: number[][] = [];
+    const keepNodes: Node[] = [];
+    let demoted = false;
+    for (let i = 0; i < surfaceRects.length; i++) {
+      let reached = surfaceCovered[i];
+      if (!reached) for (let j = 0; j < merged.length; j++) {
+        if (overlaps(merged[j], surfaceRects[i])) { reached = true; break; }
+      }
+      if (reached) { rects.push(surfaceRects[i]); demoted = true; }
+      else { keepRects.push(surfaceRects[i]); keepNodes.push(surfaceNodes[i]); }
+    }
+    if (demoted) {
+      const page = mergeRects(rects, PAGE_DAMAGE_AREA);
+      if (page === null) return damageFull(mergeReason);
+      merged = page;
+      surfaceRects = keepRects;
+      surfaceNodes = keepNodes;
+    }
+  }
+  let surfaces: number[][] = [];
+  if (surfaceRects.length > 0) {
+    const sm = mergeRects(surfaceRects, SURFACE_DAMAGE_AREA);
+    if (sm === null) return damageFull(mergeReason);
+    surfaces = sm;
+  }
+  // The host holds one list of rectangles: when the page's and the surfaces' together are more
+  // than it holds, fold them as one set.
+  if (merged.length + surfaces.length > MAX_RECTS) {
+    const all = merged.concat(surfaces);
+    foldRects(all, MAX_RECTS);
+    merged = all;
+    surfaces = [];
+  }
   damage.full = false;
   damage.rects = merged;
+  damage.surfaceRects = surfaces;
+  damage.surfaceNodes = surfaceNodes;
   damage.limited = true;
   damage.reason = "damaged";
-  damage.nodes = paintDamage.nodes.length;
+  damage.nodes = paintDamage.nodes.length + paintDamage.surfaces.length;
 }
 
 /** The thumb of each scroll container as the last paint left it, in page coordinates: a box
@@ -350,6 +438,8 @@ function damageFull(reason: string): void {
   damage.limited = false;
   damage.reason = reason;
   damage.rects = [];
+  damage.surfaceRects = [];
+  damage.surfaceNodes = [];
   damage.nodes = 0;
 }
 
@@ -359,8 +449,18 @@ function damageFull(reason: string): void {
  */
 export function addDamageRects(extra: number[][]): boolean {
   if (damage.full) return false;
-  const merged = mergeRects(damage.rects.concat(extra));
+  // A frame with no extra rectangles adds nothing; a surface-only frame has no page damage to
+  // merge them into, which is not a reason to paint the page.
+  if (extra.length === 0) return true;
+  const merged = mergeRects(damage.rects.concat(extra), PAGE_DAMAGE_AREA);
   if (merged === null) return false;
+  if (merged.length + damage.surfaceRects.length > MAX_RECTS) {
+    const all = merged.concat(damage.surfaceRects);
+    foldRects(all, MAX_RECTS);
+    damage.rects = all;
+    damage.surfaceRects = [];
+    return true;
+  }
   damage.rects = merged;
   return true;
 }
@@ -371,6 +471,12 @@ export function damageSerialsText(): string {
   let out = "";
   for (let i = 0; i < paintDamage.nodes.length; i++) {
     const node = paintDamage.nodes[i];
+    out += (out === "" ? "" : ",") + node.serial;
+  }
+  // A surface's pixels changed without a page box changing: the host still has to see that this
+  // frame chose damage, so the surfaces name themselves too.
+  for (let i = 0; i < paintDamage.surfaces.length; i++) {
+    const node = paintDamage.surfaces[i];
     out += (out === "" ? "" : ",") + node.serial;
   }
   return out;
@@ -388,13 +494,36 @@ function union(a: number[], b: number[]): number[] {
   return [x, y, Math.max(a[0] + a[2], b[0] + b[2]) - x, Math.max(a[1] + a[3], b[1] + b[3]) - y];
 }
 
+/** The share of the viewport the page's own damage may cover before it paints the page whole. */
+const PAGE_DAMAGE_AREA = 0.6;
+
+/** Surfaces (canvases and videos) are a texture upload: their damage is never too much. */
+const SURFACE_DAMAGE_AREA = 4;
+
+/** Painting a little more is cheaper than painting the whole page: when the damage is a scatter
+ *  of small rectangles, fold the pair whose union adds the least area until it fits. */
+function foldRects(out: number[][], max: number): void {
+  while (out.length > max) {
+    let bi = 0, bj = 1, best = -1;
+    for (let i = 0; i < out.length; i++) {
+      for (let j = i + 1; j < out.length; j++) {
+        const b = union(out[i], out[j]);
+        const more = b[2] * b[3] - out[i][2] * out[i][3] - out[j][2] * out[j][3];
+        if (best < 0 || more < best) { best = more; bi = i; bj = j; }
+      }
+    }
+    out[bi] = union(out[bi], out[bj]);
+    out.splice(bj, 1);
+  }
+}
+
 /**
  * Merges the damaged rectangles, cuts them to the viewport, and answers null when there are too
- * many or they cover too much: the whole page is simpler then.
+ * many or they cover more than `over` of the viewport: the whole page is simpler then.
  */
 let mergeReason = "too-much";
 
-function mergeRects(input: number[][]): number[][] | null {
+function mergeRects(input: number[][], over: number): number[][] | null {
   const out: number[][] = [];
   for (const r of input) {
     const x0 = Math.max(0, Math.floor(r[0]));
@@ -421,10 +550,10 @@ function mergeRects(input: number[][]): number[][] | null {
     out.push(rect);
   }
   if (out.length === 0) { mergeReason = "empty"; return null; }
-  if (out.length > MAX_RECTS) { mergeReason = "too-many:" + out.length; return null; }
+  foldRects(out, MAX_RECTS);
   let area = 0;
   for (const r of out) area += r[2] * r[3];
-  if (area >= viewport.w * viewport.h * 0.6) {
+  if (area >= viewport.w * viewport.h * over) {
     mergeReason = "too-big:" + Math.round((area * 100) / (viewport.w * viewport.h));
     return null;
   }
@@ -432,14 +561,94 @@ function mergeRects(input: number[][]): number[][] | null {
   return out;
 }
 
+/** Whether any box painted after `node` has ink inside its box: a surface lays its pixels over the
+ *  page in its place, so such a box would be covered by it. An ancestor paints before the boxes
+ *  inside it and a descendant after them; elsewhere the serials, handed out as nodes are made,
+ *  say so. */
+/** The box a surface actually paints in, tight: the layout box (the transformed quad when it has a
+ *  transform), without the paint bounds' slack for shadows, outlines and filter regions. A box
+ *  twenty pixels away must not count as covering it. */
+function surfaceBox(node: Node): number[] | null {
+  if (!(node instanceof Element)) return null;
+  const p = absolutePosition(node);
+  if (hasTransform(node)) {
+    const quad = pageQuad(node, p[0], p[1]);
+    if (quad !== null) {
+      const x = Math.min(quad[0], quad[2], quad[4], quad[6]);
+      const y = Math.min(quad[1], quad[3], quad[5], quad[7]);
+      return [x, y, Math.max(quad[0], quad[2], quad[4], quad[6]) - x,
+              Math.max(quad[1], quad[3], quad[5], quad[7]) - y];
+    }
+  }
+  return [p[0], p[1], node.w, node.h];
+}
+
+function paintsOverSurface(node: Node, box: number[]): boolean {
+  for (let n: Node = node; n.parentNode !== null; n = n.parentNode) {
+    for (let s: Node | null = n.nextSibling; s !== null; s = s.nextSibling) {
+      if (!(s instanceof Element)) continue;
+      const name = s.localName;
+      // Elements that carry data rather than pixels never paint over a surface.
+      if (name === "script" || name === "style" || name === "head" || name === "link" ||
+          name === "meta" || name === "title" || name === "template") continue;
+      if (display(s) === P.D_NONE) continue;
+      const ink = lastInk.get(s);
+      if (ink === null) continue;
+      // A box made since the last full paint was never inked: its own bounds say where it paints.
+      const at = ink === undefined ? surfaceBox(s) : ink;
+      if (at !== null && overlaps(at, box)) return true;
+    }
+  }
+  return false;
+}
+
 function overlaps(a: number[], b: number[]): boolean {
   return a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3];
+}
+
+/**
+ * Whether a surface can be drawn on its own: its texture is the only thing that changed in its
+ * place, and a plain box around it means painting just the box puts every pixel where the walk
+ * would have. A filter, a mask, a clip path, a blend, a transform, a will-change or a scroll above
+ * it composes the surface with the page, so its place is painted as page damage instead. A group
+ * opacity is carried onto the surface's own quad, and an overflow clip above it is fine when the
+ * surface lies wholly inside the clip.
+ */
+function paintsAlone(node: Node): boolean {
+  if (!(node instanceof Element)) return false;
+  if (node.sv[P.P_FILTER] >= 0 || node.sv[P.P_BACKDROP_FILTER] >= 0) return false;
+  if (node.sv[P.P_MIX_BLEND_MODE] !== P.MB_NORMAL || node.sv[P.P_ISOLATION] === P.ISO_ISOLATE) return false;
+  if (node.sv[P.P_CLIP_PATH] >= 0 || hasMask(node)) return false;
+  const box = absolutePosition(node);
+  const x0 = box[0], y0 = box[1], x1 = box[0] + node.w, y1 = box[1] + node.h;
+  for (let a: Node | null = node.parentNode; a !== null; a = a.parentNode) {
+    if (!(a instanceof Element)) continue;
+    if (a.localName === "html") {
+      // The document's own scroll is the viewport's; a scrolled page moves the surface with it.
+      if (a.scrollX !== 0 || a.scrollY !== 0) return false;
+      break;
+    }
+    if (hasTransform(a) || a.sv[P.P_FILTER] >= 0 || a.sv[P.P_BACKDROP_FILTER] >= 0) return false;
+    // A group opacity above it is fine: the surface's chunk is drawn with the group's alpha.
+    if (a.sv[P.P_MIX_BLEND_MODE] !== P.MB_NORMAL || a.sv[P.P_ISOLATION] === P.ISO_ISOLATE) return false;
+    if (a.sv[P.P_CLIP_PATH] >= 0 || a.sv[P.P_WILL_CHANGE] >= 0 || hasMask(a)) return false;
+    if (a.scrollX !== 0 || a.scrollY !== 0) return false;
+    if (a.sv[P.P_OVERFLOW_X] !== P.OV_VISIBLE || a.sv[P.P_OVERFLOW_Y] !== P.OV_VISIBLE) {
+      const p = absolutePosition(a);
+      const cx = p[0] + a.contentX, cy = p[1] + a.contentY;
+      if (x0 < cx || y0 < cy || x1 > cx + a.contentW || y1 > cy + a.contentH) return false;
+    }
+  }
+  return true;
 }
 
 /** True when any damage rectangle touches the rectangle given. */
 export function damageTouches(x: number, y: number, w: number, h: number): boolean {
   if (damage.full) return true;
   for (const r of damage.rects) {
+    if (x < r[0] + r[2] && r[0] < x + w && y < r[1] + r[3] && r[1] < y + h) return true;
+  }
+  for (const r of damage.surfaceRects) {
     if (x < r[0] + r[2] && r[0] < x + w && y < r[1] + r[3] && r[1] < y + h) return true;
   }
   return false;
@@ -526,6 +735,11 @@ export function subtreeInk(el: Node): number[] | null {
 /** Starts a paint's ink cache. */
 export function beginInk(): void {
   inkCache = new Map<Node, number[] | null>();
+}
+
+/** The box's recorded subtree ink (viewport coordinates), or undefined when none was recorded. */
+export function lastInkFor(el: Node): number[] | null | undefined {
+  return lastInk.get(el);
 }
 
 /** Whether the box is a changed box or inside one: it paints regardless of its recorded ink. */
