@@ -51,6 +51,34 @@ id<MTLDevice> mt_backend_device(CompBackend *b);
 id<MTLCommandQueue> mt_backend_queue(CompBackend *b);
 id<MTLTexture> mt_backend_texture(CompBackend *b, int tex);
 id<MTLRenderPipelineState> mt_backend_pipeline(CompBackend *b, const char *name);
+
+/**
+ * Blurs `src` into `dst` with a separable Gaussian: the horizontal pass writes `tmp`, the vertical
+ * one `dst`. `sigma` is in texels, `taps` how far each side of a texel the kernel reaches.
+ * Answers 0 when the backend has no blur pipeline or a texture is missing.
+ */
+int mt_tex_blur(CompBackend *backend, id<MTLTexture> src, id<MTLTexture> tmp, id<MTLTexture> dst,
+                double sigma, int taps);
+
+/**
+ * Blurs premultiplied RGBA8 pixels in place for an SVG filter: `w` by `h` at `stride` bytes a
+ * row, in the filter's working space (sRGB, or linear when the chain interpolates there). The
+ * region is staged into a texture padded by the kernel's reach on every side — the portable
+ * kernel counts outside the buffer as transparent — run through the same two separable passes the
+ * backdrop filter uses, and read back. The bytes go into the texture untouched and come back in
+ * their own order: the blur weights every channel alike, so the RGBA/BGRA swap cancels out.
+ * Answers 0 when the backend has no blur pipeline or the blur is outside what it runs, and the
+ * caller keeps the portable kernel.
+ */
+int mt_blur_rgba(CompBackend *backend, uint8_t *pixels, int w, int h, int stride, double sigmaX,
+                 double sigmaY);
+
+/** Blurs a region of the pass's target in place and draws it back over the region, with `color`
+ *  (the 4x5 CSS filter matrix on straight colour, or NULL) applied, cut by the rounded clips the
+ *  chunk sits inside. */
+int mt_backdrop_blur(CompBackend *b, CompRect rect, const CompRect *clip,
+                     const CompRoundClip *rounds, int nrounds, const double *pre_color,
+                     float sigma, int taps, float radius, const double *color);
 #endif
 
 /** One shape of a canvas batch, as sdf_vertex and sdf_fragment read it. Local space is the space

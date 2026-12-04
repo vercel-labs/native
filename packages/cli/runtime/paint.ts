@@ -2183,8 +2183,17 @@ function clipChain(el: Node): number[][] {
       const gy = clipGrowth(a, P.P_OVERFLOW_Y);
       // A box may clip one axis only (overflow-x: clip with overflow-y: visible), so the other
       // axis stays unbounded.
-      out.push([cx ? f[0] - gx : -UNCLIPPED, cy ? f[1] - gy : -UNCLIPPED,
-        cx ? f[2] + 2 * gx : 2 * UNCLIPPED, cy ? f[3] + 2 * gy : 2 * UNCLIPPED]);
+      const box = [cx ? f[0] - gx : -UNCLIPPED, cy ? f[1] - gy : -UNCLIPPED,
+        cx ? f[2] + 2 * gx : 2 * UNCLIPPED, cy ? f[3] + 2 * gy : 2 * UNCLIPPED];
+      if (cx && cy) {
+        // The clip is the box's padding box, and a border radius rounds it. An out-of-flow box
+        // painted outside the box's content still sits inside that shape: its clips have to carry
+        // the corners, or it paints into them.
+        const ob = overflowClipBox(a, p[0], p[1]);
+        const fr = insetRadii(borderRadii(a, a.w, a.h), ob[4], ob[5], ob[6], ob[7]);
+        box.push(...(gx !== 0 || gy !== 0 ? grownRadii(fr, gx, gy) : fr));
+      }
+      out.push(box);
     }
     a = a.parentElement;
   }
@@ -2199,6 +2208,17 @@ function clipChain(el: Node): number[][] {
   }
   out.reverse();
   return out;
+}
+
+/** Pushes one clip of an ancestor chain: its box, rounded when the box that clips has corners.
+ *  `dx`, `dy` move it into the painting space a held-back box is painted in. */
+function pushChainClip(serial: number, c: number[], dx = 0, dy = 0): void {
+  if (c.length >= 12) {
+    hostClipPushRound(serial, P.PK_CLIP_RECT, c[0] + dx, c[1] + dy, c[2], c[3],
+      c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11]);
+  } else {
+    hostClipPush(serial, P.PK_CLIP_RECT, c[0] + dx, c[1] + dy, c[2], c[3], 0);
+  }
 }
 
 function insideAny(rects: number[][], px: number, py: number): boolean {
@@ -2246,7 +2266,7 @@ function paintHeld(from: number): void {
     // The clips were recorded before the scroll transforms now open moved the content: pushing
     // their page-space rectangles under this CTM would put them where the scroll has not reached,
     // so the boxes they hold could be cut away. Shift them into the current painting space.
-    for (const r of clips) hostClipPush(holder.serial, P.PK_CLIP_RECT, r[0] + openScrollX, r[1] + openScrollY, r[2], r[3], 0);
+    for (const r of clips) pushChainClip(holder.serial, r, openScrollX, openScrollY);
     paintBox(holder, heldX[i], heldY[i], heldOpacity[i], false, null, 1);
     for (let k = 0; k < clips.length; k++) hostClipPop();
   }
@@ -2282,7 +2302,7 @@ function flushBar(i: number): void {
   const br = borderRight(el);
   const bb = borderBottom(el);
   const clips = clipChain(el);
-  for (const r of clips) hostClipPush(el.serial, P.PK_CLIP_RECT, r[0], r[1], r[2], r[3], 0);
+  for (const r of clips) pushChainClip(el.serial, r);
   hostClipPush(el.serial, P.PK_CLIP_RECT, x + bl, y + bt, el.w - bl - br, el.h - bt - bb, 0);
   paintScrollbar(el, x, y, b.opacity);
   hostClipPop();
@@ -3321,7 +3341,7 @@ function paintPositioned(el: Node, parentOpacity: number): void {
   // when the clip misses that rectangle, as the in-flow walk skips its children.
   if (cullingOn() && subtreeFitsBox(el) && !screenInClip(p[0], p[1], el.w, el.h)) return;
   const clips = clipChain(el);
-  for (const r of clips) hostClipPush(el.serial, P.PK_CLIP_RECT, r[0], r[1], r[2], r[3], 0);
+  for (const r of clips) pushChainClip(el.serial, r);
   // This box is painted by the context around it, outside the content transform of every scroll
   // container between it and that context. It still scrolls with the content: it carries a
   // transform of its own for each, identity where it was painted, which the scroll edits along
