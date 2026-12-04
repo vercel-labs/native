@@ -261,9 +261,12 @@ fragment float4 ui_quad_fragment(UiQuadOut in [[stage_in]],
 
 struct UiImageOut {
   float4 pos [[position]];
-  float2 uv;
-  float4 tint;
-  float4 rect_dev;
+  float2 local;
+  float4 rect_dev [[flat]]; // the destination box in device pixels: x, y, w, h
+  float4 box [[flat]];      // dst_box in local space
+  float4 src_uv [[flat]];
+  float4 uv_clamp [[flat]];
+  float4 tint [[flat]];
   uint clip_id [[flat]];
   uint flags [[flat]];
 };
@@ -274,34 +277,155 @@ vertex UiImageOut ui_image_vertex(uint vid [[vertex_id]], uint iid [[instance_id
                                   constant float2 &view [[buffer(3)]]) {
   GpuImage im = images[iid];
   GpuTransform x = xforms[im.xform_id];
-  float2 corner = float2((vid & 1u) ? 1.0f : 0.0f, (vid & 2u) ? 1.0f : 0.0f);
   float2 origin = float2(im.dst_box[0], im.dst_box[1]);
   float2 size = float2(im.dst_box[2], im.dst_box[3]);
-  float2 local = origin + corner * size;
-  float2 dev = ui_xform_point(x, local);
+  float2 p00 = ui_xform_point(x, origin);
+  float2 p10 = ui_xform_point(x, origin + float2(size.x, 0.0f));
+  float2 p01 = ui_xform_point(x, origin + float2(0.0f, size.y));
+  float2 p11 = ui_xform_point(x, origin + size);
+  float2 lo = min(min(p00, p10), min(p01, p11));
+  float2 hi = max(max(p00, p10), max(p01, p11));
+  // One and a half device pixels around the box, so the fragment's edge coverage has a
+  // fragment to land in at a fractional or turned edge.
+  float2 corner = float2((vid & 1u) ? 1.0f : 0.0f, (vid & 2u) ? 1.0f : 0.0f);
+  float2 d = float2(corner.x > 0.5f ? hi.x + 1.5f : lo.x - 1.5f,
+                    corner.y > 0.5f ? hi.y + 1.5f : lo.y - 1.5f);
   UiImageOut o;
-  o.pos = float4(dev.x / view.x * 2.0f - 1.0f, 1.0f - dev.y / view.y * 2.0f, 0.0f, 1.0f);
-  o.uv = float2(im.src_uv[0], im.src_uv[1]) +
-         corner * (float2(im.src_uv[2], im.src_uv[3]) - float2(im.src_uv[0], im.src_uv[1]));
+  o.pos = float4(d.x / view.x * 2.0f - 1.0f, 1.0f - d.y / view.y * 2.0f, 0.0f, 1.0f);
+  // The local point the padded corner maps back to, so the interpolated local coordinate is
+  // the exact inverse of the transform at every pixel.
+  float det = x.m[0] * x.m[3] - x.m[1] * x.m[2];
+  float2 q = d - float2(x.t[0], x.t[1]);
+  o.local = float2((x.m[3] * q.x - x.m[2] * q.y) / det, (-x.m[1] * q.x + x.m[0] * q.y) / det);
+  o.rect_dev = float4(lo, hi - lo);
+  o.box = float4(im.dst_box[0], im.dst_box[1], im.dst_box[2], im.dst_box[3]);
+  o.src_uv = float4(im.src_uv[0], im.src_uv[1], im.src_uv[2], im.src_uv[3]);
+  o.uv_clamp = float4(im.uv_clamp[0], im.uv_clamp[1], im.uv_clamp[2], im.uv_clamp[3]);
   o.tint = float4(im.tint[0], im.tint[1], im.tint[2], im.tint[3]);
-  o.rect_dev = float4(min(ui_xform_point(x, origin), ui_xform_point(x, origin + size)),
-                       abs(size * float2(x.scale, x.scale)));
   o.clip_id = im.clip_id;
   o.flags = im.flags;
   return o;
 }
 
 fragment float4 ui_image_fragment(UiImageOut in [[stage_in]],
-                                  texture2d<float> tex [[texture(0)]],
-                                  const device GpuClip *clips [[buffer(2)]]) {
+                                  const device GpuClip *clips [[buffer(2)]],
+                                  texture2d<float> tex [[texture(0)]]) {
+  float2 u = (in.local - in.box.xy) / max(in.box.zw, float2(1e-6f));
+  float2 uv = in.src_uv.xy + u * (in.src_uv.zw - in.src_uv.xy);
   constexpr sampler nearest_s(coord::normalized, filter::nearest, address::clamp_to_edge);
   constexpr sampler linear_s(coord::normalized, filter::linear, address::clamp_to_edge);
-  float4 c = (in.flags & GPU_IMAGE_LINEAR) != 0u ? tex.sample(linear_s, in.uv)
-                                                  : tex.sample(nearest_s, in.uv);
-  if ((in.flags & GPU_IMAGE_PREMULTIPLY) != 0u) c.rgb *= c.a;
+  float4 c;
+  if ((in.flags & GPU_IMAGE_NEAREST) != 0u) {
+    // image-rendering: pixelated / crisp-edges. The texel under the destination pixel centre,
+    // computed from the device rect in one step so integer scaling matches Chrome exactly.
+    float2 tw = float2((float)tex.get_width(), (float)tex.get_height());
+    float2 rel = (in.pos.xy - in.rect_dev.xy) / max(in.rect_dev.zw, float2(1e-6f));
+    float2 coord = rel * (in.src_uv.zw - in.src_uv.xy) * tw + in.src_uv.xy * tw;
+    if ((in.flags & GPU_IMAGE_FLIP_Y) != 0u) coord.y = tw.y - coord.y;
+    coord = clamp(coord, in.uv_clamp.xy * tw, in.uv_clamp.zw * tw);
+    uint2 t = uint2(clamp(floor(coord), float2(0.0f), tw - 1.0f));
+    c = tex.read(t, 0);
+  } else {
+    if ((in.flags & GPU_IMAGE_FLIP_Y) != 0u) uv.y = 1.0f - uv.y;
+    uv = clamp(uv, in.uv_clamp.xy, in.uv_clamp.zw);
+    c = (in.flags & GPU_IMAGE_LINEAR) != 0u ? tex.sample(linear_s, uv) : tex.sample(nearest_s, uv);
+  }
+  // The compositor's order: an opaque buffer's alpha is forced first, then a straight-alpha
+  // buffer is premultiplied.
   if ((in.flags & GPU_IMAGE_OPAQUE) != 0u) c.a = 1.0f;
+  if ((in.flags & GPU_IMAGE_PREMULTIPLY) != 0u) c.rgb *= c.a;
+  if ((in.flags & GPU_IMAGE_BGRA_SWIZZLE) != 0u) c.rgb = c.bgr;
   GpuClip cl = clips[in.clip_id];
-  float cov = ui_rect_coverage(float4(cl.rect[0], cl.rect[1], cl.rect[2] - cl.rect[0],
+  float cov = ui_rect_coverage(in.rect_dev, in.pos.xy) *
+              ui_rect_coverage(float4(cl.rect[0], cl.rect[1], cl.rect[2] - cl.rect[0],
                                       cl.rect[3] - cl.rect[1]), in.pos.xy);
   return c * in.tint * cov;
+}
+
+// ---------------------------------------------------------------------------
+// Gradients (Stage E): the tile box is clipped analytically in the fragment, the gradient is
+// evaluated at the local point, and the stops live in the frame ring (buffer 4).
+
+struct UiGradientOut {
+  float4 pos [[position]];
+  float2 local;
+  float4 rect_dev [[flat]];
+  float4 geom [[flat]];
+  float alpha [[flat]];
+  uint stop_offset [[flat]];
+  uint stop_count [[flat]];
+  uint kind [[flat]];
+  uint clip_id [[flat]];
+};
+
+vertex UiGradientOut ui_gradient_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
+                                        const device GpuGradient *grads [[buffer(0)]],
+                                        const device GpuTransform *xforms [[buffer(1)]],
+                                        constant float2 &view [[buffer(3)]]) {
+  GpuGradient g = grads[iid];
+  GpuTransform x = xforms[g.xform_id];
+  float2 origin = float2(g.box[0], g.box[1]);
+  float2 size = float2(g.box[2], g.box[3]);
+  float2 p00 = ui_xform_point(x, origin);
+  float2 p10 = ui_xform_point(x, origin + float2(size.x, 0.0f));
+  float2 p01 = ui_xform_point(x, origin + float2(0.0f, size.y));
+  float2 p11 = ui_xform_point(x, origin + size);
+  float2 lo = min(min(p00, p10), min(p01, p11));
+  float2 hi = max(max(p00, p10), max(p01, p11));
+  float2 corner = float2((vid & 1u) ? 1.0f : 0.0f, (vid & 2u) ? 1.0f : 0.0f);
+  float2 d = float2(corner.x > 0.5f ? hi.x + 1.5f : lo.x - 1.5f,
+                    corner.y > 0.5f ? hi.y + 1.5f : lo.y - 1.5f);
+  UiGradientOut o;
+  o.pos = float4(d.x / view.x * 2.0f - 1.0f, 1.0f - d.y / view.y * 2.0f, 0.0f, 1.0f);
+  float det = x.m[0] * x.m[3] - x.m[1] * x.m[2];
+  float2 q = d - float2(x.t[0], x.t[1]);
+  o.local = float2((x.m[3] * q.x - x.m[2] * q.y) / det, (-x.m[1] * q.x + x.m[0] * q.y) / det);
+  o.rect_dev = float4(lo, hi - lo);
+  o.geom = float4(g.geom[0], g.geom[1], g.geom[2], g.geom[3]);
+  o.alpha = g.alpha;
+  o.stop_offset = g.stop_offset;
+  o.stop_count = g.stop_count;
+  o.kind = g.kind;
+  o.clip_id = g.clip_id;
+  return o;
+}
+
+fragment float4 ui_gradient_fragment(UiGradientOut in [[stage_in]],
+                                     const device GpuClip *clips [[buffer(2)]],
+                                     const device GpuGradientStop *stops [[buffer(4)]]) {
+  float2 p = in.local;
+  float2 geom0 = in.geom.xy;
+  float t;
+  if (in.kind == GPU_GRADIENT_LINEAR) {
+    float2 d = in.geom.zw - geom0;
+    t = dot(p - geom0, d) / max(dot(d, d), 1e-12f);
+  } else if (in.kind == GPU_GRADIENT_RADIAL) {
+    float2 r = max(in.geom.zw, float2(1e-6f));
+    t = length((p - geom0) / r);
+  } else {
+    float a = atan2(p.y - in.geom.y, p.x - in.geom.x) - in.geom.z;
+    t = fract(a / (2.0f * M_PI_F));
+  }
+  // The stop walk of gradient_colour_at: the last stop with pos <= t starts the segment, a
+  // zero-length span holds the start stop's colour, and t clamps to the end colours.
+  uint base = in.stop_offset;
+  uint n = in.stop_count;
+  uint i = 0u;
+  while (i + 1u < n && stops[base + i + 1u].pos <= t) i++;
+  uint nx = i + 1u < n ? i + 1u : i;
+  const device GpuGradientStop &sa = stops[base + i];
+  const device GpuGradientStop &sb = stops[base + nx];
+  float span = sb.pos - sa.pos;
+  float k = (span > 0.0f && t > sa.pos) ? (t - sa.pos) / span : 0.0f;
+  k = clamp(k, 0.0f, 1.0f);
+  float4 col = float4(sa.color[0] + (sb.color[0] - sa.color[0]) * k,
+                      sa.color[1] + (sb.color[1] - sa.color[1]) * k,
+                      sa.color[2] + (sb.color[2] - sa.color[2]) * k,
+                      sa.color[3] + (sb.color[3] - sa.color[3]) * k);
+  float4 result = float4(col.rgb * col.a, col.a) * in.alpha;
+  GpuClip cl = clips[in.clip_id];
+  float cov = ui_rect_coverage(in.rect_dev, in.pos.xy) *
+              ui_rect_coverage(float4(cl.rect[0], cl.rect[1], cl.rect[2] - cl.rect[0],
+                                      cl.rect[3] - cl.rect[1]), in.pos.xy);
+  return result * cov;
 }

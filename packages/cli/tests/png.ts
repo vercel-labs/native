@@ -16,6 +16,7 @@ export function decodePng(path: string): Image {
   let i = 8;
   let w = 0;
   let h = 0;
+  let color = 6;
   const idat: Buffer[] = [];
   while (i < b.length) {
     const len = b.readUInt32BE(i);
@@ -24,23 +25,25 @@ export function decodePng(path: string): Image {
     if (type === "IHDR") {
       w = data.readUInt32BE(0);
       h = data.readUInt32BE(4);
+      color = data[9];
     }
     if (type === "IDAT") idat.push(data);
     i += 12 + len;
   }
   const raw = inflateSync(Buffer.concat(idat));
-  const bpp = 4;
-  const stride = w * bpp + 1;
-  const out = new Uint8Array(w * h * bpp);
-  let prev = new Uint8Array(w * bpp);
+  // A screenshot can be RGB (color type 2) as well as RGBA; expand RGB to opaque RGBA.
+  const srcBpp = color === 2 ? 3 : 4;
+  const stride = w * srcBpp + 1;
+  const out = new Uint8Array(w * h * 4);
+  let prev = new Uint8Array(w * srcBpp);
   for (let y = 0; y < h; y++) {
     const filter = raw[y * stride];
-    const line = raw.subarray(y * stride + 1, y * stride + 1 + w * bpp);
-    const cur = new Uint8Array(w * bpp);
-    for (let x = 0; x < w * bpp; x++) {
-      const a = x >= bpp ? cur[x - bpp] : 0;
+    const line = raw.subarray(y * stride + 1, y * stride + 1 + w * srcBpp);
+    const cur = new Uint8Array(w * srcBpp);
+    for (let x = 0; x < w * srcBpp; x++) {
+      const a = x >= srcBpp ? cur[x - srcBpp] : 0;
       const up = prev[x];
-      const c = x >= bpp ? prev[x - bpp] : 0;
+      const c = x >= srcBpp ? prev[x - srcBpp] : 0;
       let v = line[x];
       if (filter === 1) v += a;
       else if (filter === 2) v += up;
@@ -54,7 +57,17 @@ export function decodePng(path: string): Image {
       }
       cur[x] = v & 255;
     }
-    out.set(cur, y * w * bpp);
+    if (srcBpp === 4) {
+      out.set(cur, y * w * 4);
+    } else {
+      for (let x = 0; x < w; x++) {
+        const o = (y * w + x) * 4;
+        out[o] = cur[x * 3];
+        out[o + 1] = cur[x * 3 + 1];
+        out[o + 2] = cur[x * 3 + 2];
+        out[o + 3] = 255;
+      }
+    }
     prev = cur;
   }
   return { w, h, rgba: out };

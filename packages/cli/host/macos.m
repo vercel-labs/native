@@ -2074,6 +2074,7 @@ typedef struct {
   int state;       // 0 pending, 1 decoded, -1 failed
   CGImageRef img;  // the pixels once state is 1; kept for the life of the process
   int w, h;        // the size it paints at, with its EXIF orientation applied
+  int gpu_tex;     // the GPU rasterizer's texture over the pixels, -1 until it draws one
 } ImageSlot;
 
 static ImageSlot *g_image_slots = NULL;
@@ -2251,6 +2252,7 @@ static int32_t image_slot_new(int w, int h) {
   g_image_slots[id].img = NULL;
   g_image_slots[id].w = w;
   g_image_slots[id].h = h;
+  g_image_slots[id].gpu_tex = -1;
   pthread_mutex_unlock(&g_image_lock);
   return id;
 }
