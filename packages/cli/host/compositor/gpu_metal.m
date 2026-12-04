@@ -308,9 +308,23 @@ int gpu_metal_draw_scene(GpuMetal *m, const GpuScene *scene, int target, int pw,
   int instances = 0;
   for (int i = 0; i < scene->draw_count;) {
     const GpuDraw *draw = &scene->draws[i];
+    // Every draw names a slot the scene builder published. An unknown kind or an index outside
+    // the scene's arrays means the scene is inconsistent: encode nothing, and the frame takes the
+    // existing replay, rather than reading a draw the builder never filled in.
+    if (draw->kind != GPU_BATCH_QUAD && draw->kind != GPU_BATCH_GRADIENT &&
+        draw->kind != GPU_BATCH_IMAGE) {
+      [enc endEncoding];
+      return 0;
+    }
     if (draw->kind == GPU_BATCH_QUAD) {
       int run = 0;
       while (i + run < scene->draw_count && scene->draws[i + run].kind == GPU_BATCH_QUAD) run++;
+      for (int r = 0; r < run; r++) {
+        if ((size_t)scene->draws[i + r].index >= (size_t)scene->quad_count) {
+          [enc endEncoding];
+          return 0;
+        }
+      }
       ringBuf = gpu_ring_alloc(m, sizeof(GpuQuad) * (size_t)run, &ringOff);
       if (ringBuf == nil) { [enc endEncoding]; return 0; }
       unsigned char *dst = (unsigned char *)ringBuf.contents + ringOff;
@@ -332,6 +346,10 @@ int gpu_metal_draw_scene(GpuMetal *m, const GpuScene *scene, int target, int pw,
       continue;
     }
     if (draw->kind == GPU_BATCH_GRADIENT) {
+      if ((size_t)draw->index >= (size_t)scene->gradient_count) {
+        [enc endEncoding];
+        return 0;
+      }
       ringBuf = gpu_ring_alloc(m, sizeof(GpuGradient), &ringOff);
       if (ringBuf == nil) { [enc endEncoding]; return 0; }
       GpuGradient g = scene->gradients[draw->index];
@@ -349,7 +367,11 @@ int gpu_metal_draw_scene(GpuMetal *m, const GpuScene *scene, int target, int pw,
       i++;
       continue;
     }
-    // A fallback span or any other image primitive: one textured quad.
+    // A fallback span or a decoded image: one textured quad.
+    if (draw->kind != GPU_BATCH_IMAGE || (size_t)draw->index >= (size_t)scene->image_count) {
+      [enc endEncoding];
+      return 0;
+    }
     ringBuf = gpu_ring_alloc(m, sizeof(GpuImage), &ringOff);
     if (ringBuf == nil) { [enc endEncoding]; return 0; }
     GpuImage im = scene->images[draw->index];

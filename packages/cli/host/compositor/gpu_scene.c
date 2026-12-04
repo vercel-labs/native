@@ -117,6 +117,26 @@ static void *gpu_scene_next(void **items, int *count, int *cap, int max, size_t 
   return (unsigned char *)*items + (size_t)(*count)++ * size;
 }
 
+/** Appends one primitive and the draw that names it together. A draw never exists without the
+ *  slot it indexes: when either array is full, both counts stay as they were and the caller must
+ *  fall back (the chunk to its CoreGraphics raster, the frame to the replay). Answers 0 then. */
+static int gpu_scene_pair(GpuScene *s, void **items, int *count, int *cap, int max, size_t size,
+                          void **slot, GpuDraw **draw) {
+  if (*count >= max || s->draw_count >= GPU_SCENE_MAX_DRAWS) return 0;
+  void *item = gpu_scene_next(items, count, cap, max, size);
+  if (item == NULL) return 0;
+  GpuDraw *d = (GpuDraw *)gpu_scene_next((void **)&s->draws, &s->draw_count, &s->draw_cap,
+                                         GPU_SCENE_MAX_DRAWS, sizeof(GpuDraw));
+  if (d == NULL) {
+    // The slot is not referenced by any draw, so leaving it out keeps the arrays consistent.
+    (*count)--;
+    return 0;
+  }
+  *slot = item;
+  *draw = d;
+  return 1;
+}
+
 static int gpu_scene_clip(GpuScene *s, double x0, double y0, double x1, double y1) {
   if (x1 < x0) { double t = x0; x0 = x1; x1 = t; }
   if (y1 < y0) { double t = y0; y0 = y1; y1 = t; }
@@ -135,14 +155,14 @@ static int gpu_scene_clip(GpuScene *s, double x0, double y0, double x1, double y
   return s->clip_count - 1;
 }
 
-static void gpu_scene_quad(GpuScene *s, double devX, double devY, double devW, double devH,
-                           int clipId, uint32_t color, double alpha) {
-  if (devW <= 0 || devH <= 0 || alpha <= 0) return;
-  GpuQuad *q = (GpuQuad *)gpu_scene_next((void **)&s->quads, &s->quad_count, &s->quad_cap,
-                                         GPU_SCENE_MAX_QUADS, sizeof(GpuQuad));
-  GpuDraw *d = (GpuDraw *)gpu_scene_next((void **)&s->draws, &s->draw_count, &s->draw_cap,
-                                         GPU_SCENE_MAX_DRAWS, sizeof(GpuDraw));
-  if (q == NULL || d == NULL) return;
+/** Appends one solid quad. Answers 0 when the scene is full, in which case nothing was added. */
+static int gpu_scene_quad(GpuScene *s, double devX, double devY, double devW, double devH,
+                          int clipId, uint32_t color, double alpha) {
+  if (devW <= 0 || devH <= 0 || alpha <= 0) return 1;
+  GpuQuad *q;
+  GpuDraw *d;
+  if (!gpu_scene_pair(s, (void **)&s->quads, &s->quad_count, &s->quad_cap, GPU_SCENE_MAX_QUADS,
+                      sizeof(GpuQuad), (void **)&q, &d)) return 0;
   memset(q, 0, sizeof(*q));
   // Slot 0 is the uniform device scale, so a device-space box is stored in that slot's local
   // units and the vertex shader's scale maps it back to exactly these device pixels.
@@ -160,16 +180,18 @@ static void gpu_scene_quad(GpuScene *s, double devX, double devY, double devW, d
   q->flags = GPU_QUAD_AXIS_FAST;
   d->kind = GPU_BATCH_QUAD;
   d->index = (uint32_t)(s->quad_count - 1);
+  return 1;
 }
 
-static void gpu_scene_image(GpuScene *s, double devX, double devY, double devW, double devH,
-                            int tex, double alpha) {
-  if (tex < 0 || devW <= 0 || devH <= 0) return;
-  GpuImage *im = (GpuImage *)gpu_scene_next((void **)&s->images, &s->image_count, &s->image_cap,
-                                            GPU_SCENE_MAX_IMAGES, sizeof(GpuImage));
-  GpuDraw *d = (GpuDraw *)gpu_scene_next((void **)&s->draws, &s->draw_count, &s->draw_cap,
-                                         GPU_SCENE_MAX_DRAWS, sizeof(GpuDraw));
-  if (im == NULL || d == NULL) return;
+/** Appends one image quad (a decoded image or a cached fallback raster). Answers 0 when the
+ *  scene is full, in which case nothing was added. */
+static int gpu_scene_image(GpuScene *s, double devX, double devY, double devW, double devH,
+                           int tex, double alpha) {
+  if (tex < 0 || devW <= 0 || devH <= 0) return 1;
+  GpuImage *im;
+  GpuDraw *d;
+  if (!gpu_scene_pair(s, (void **)&s->images, &s->image_count, &s->image_cap, GPU_SCENE_MAX_IMAGES,
+                      sizeof(GpuImage), (void **)&im, &d)) return 0;
   memset(im, 0, sizeof(*im));
   im->dst_box[0] = (float)(devX / s->scale);
   im->dst_box[1] = (float)(devY / s->scale);
@@ -184,6 +206,7 @@ static void gpu_scene_image(GpuScene *s, double devX, double devY, double devW, 
   im->flags = 0; // the fallback raster is premultiplied and has real alpha
   d->kind = GPU_BATCH_IMAGE;
   d->index = (uint32_t)(s->image_count - 1);
+  return 1;
 }
 
 static int gpu_scene_grow_keys(GpuScene *s) {
@@ -374,19 +397,20 @@ static int scene_video_texture(GpuMetal *gpu, CompBackend *b, const Cmd *c, int 
   return tex;
 }
 
-/** A GpuImage over a device box (stored in the uniform-scale transform's local units). */
-static void scene_media_image(GpuScene *s, int tex, double devX, double devY, double devW,
-                              double devH, const SceneSlice *slice, gpu_u32 flags, double alpha,
-                              int clipId) {
+/** Appends one image quad for a command, over a device box (stored in the uniform-scale
+ *  transform's local units). Answers 1 when it was added or paints nothing, 0 when
+ *  the scene is full; the caller then declines the chunk so its CoreGraphics raster draws it. */
+static int scene_media_image(GpuScene *s, int tex, double devX, double devY, double devW,
+                             double devH, const SceneSlice *slice, gpu_u32 flags, double alpha,
+                             int clipId) {
   if (tex < 0 || devW <= 0 || devH <= 0 || slice->uv[2] <= slice->uv[0] ||
       slice->uv[3] <= slice->uv[1]) {
-    return;
+    return 1;
   }
-  GpuImage *im = (GpuImage *)gpu_scene_next((void **)&s->images, &s->image_count, &s->image_cap,
-                                            GPU_SCENE_MAX_IMAGES, sizeof(GpuImage));
-  GpuDraw *d = (GpuDraw *)gpu_scene_next((void **)&s->draws, &s->draw_count, &s->draw_cap,
-                                         GPU_SCENE_MAX_DRAWS, sizeof(GpuDraw));
-  if (im == NULL || d == NULL) return;
+  GpuImage *im;
+  GpuDraw *d;
+  if (!gpu_scene_pair(s, (void **)&s->images, &s->image_count, &s->image_cap, GPU_SCENE_MAX_IMAGES,
+                      sizeof(GpuImage), (void **)&im, &d)) return 0;
   memset(im, 0, sizeof(*im));
   im->dst_box[0] = (float)(devX / s->scale);
   im->dst_box[1] = (float)(devY / s->scale);
@@ -401,6 +425,7 @@ static void scene_media_image(GpuScene *s, int tex, double devX, double devY, do
   im->flags = flags;
   d->kind = GPU_BATCH_IMAGE;
   d->index = (gpu_u32)(s->image_count - 1);
+  return 1;
 }
 
 /** One chunk's state: the map from the chunk's coordinates to device pixels, and the rect clip
@@ -462,12 +487,10 @@ static int scene_chunk_gradient(GpuScene *s, const CompWalkChunk *c, const Scene
   // The conic path clips to a plain snapped rect in user space even inside a transform.
   scene_snap_rect(t, cmd->kind == CMD_GRADIENT_CONIC ? 0 : c->transforms,
                   cmd->x, cmd->y, cmd->w, cmd->h, &bx, &by, &bw, &bh);
-  GpuGradient *g = (GpuGradient *)gpu_scene_next((void **)&s->gradients, &s->gradient_count,
-                                                 &s->gradient_cap, GPU_SCENE_MAX_GRADIENTS,
-                                                 sizeof(GpuGradient));
-  GpuDraw *d = (GpuDraw *)gpu_scene_next((void **)&s->draws, &s->draw_count, &s->draw_cap,
-                                         GPU_SCENE_MAX_DRAWS, sizeof(GpuDraw));
-  if (g == NULL || d == NULL) return 0;
+  GpuGradient *g;
+  GpuDraw *d;
+  if (!gpu_scene_pair(s, (void **)&s->gradients, &s->gradient_count, &s->gradient_cap,
+                      GPU_SCENE_MAX_GRADIENTS, sizeof(GpuGradient), (void **)&g, &d)) return 0;
   memset(g, 0, sizeof(*g));
   g->box[0] = (float)(bx / s->scale);
   g->box[1] = (float)(by / s->scale);
@@ -575,12 +598,12 @@ static int scene_chunk_quads(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c,
     if (cmd->kind == CMD_FILL && cmd->radius <= 0) {
       double dx, dy, dw, dh;
       scene_snap_rect(&t, c->transforms, cmd->x, cmd->y, cmd->w, cmd->h, &dx, &dy, &dw, &dh);
-      gpu_scene_quad(s, dx, dy, dw, dh, clip, cmd->color, c->alpha);
+      if (!gpu_scene_quad(s, dx, dy, dw, dh, clip, cmd->color, c->alpha)) SCENE_QUADS_DECLINE();
     } else if (cmd->kind == CMD_LINE && (int)cmd->radius == 0 && cmd->line_width > 0) {
       double dx, dy, dw, dh;
       scene_snap_rect(&t, c->transforms, cmd->x, cmd->y, cmd->w, cmd->line_width,
                       &dx, &dy, &dw, &dh);
-      gpu_scene_quad(s, dx, dy, dw, dh, clip, cmd->color, c->alpha);
+      if (!gpu_scene_quad(s, dx, dy, dw, dh, clip, cmd->color, c->alpha)) SCENE_QUADS_DECLINE();
     } else if (cmd->kind == CMD_IMAGE) {
       int tw = 0, th = 0;
       int tex = scene_image_texture(b, cmd->image, &tw, &th);
@@ -590,7 +613,9 @@ static int scene_chunk_quads(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c,
       double dx, dy, dw, dh;
       scene_snap_rect(&t, c->transforms, cmd->x, cmd->y, cmd->w, cmd->h, &dx, &dy, &dw, &dh);
       gpu_u32 flags = cmd->smooth ? GPU_IMAGE_LINEAR : GPU_IMAGE_NEAREST;
-      scene_media_image(s, tex, dx, dy, dw, dh, &slice, flags, cmd->size, clip);
+      if (!scene_media_image(s, tex, dx, dy, dw, dh, &slice, flags, cmd->size, clip)) {
+        SCENE_QUADS_DECLINE();
+      }
     } else if (cmd->kind == CMD_CANVAS) {
       CompRect src;
       int flags = 0;
@@ -613,7 +638,10 @@ static int scene_chunk_quads(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c,
       gpu_u32 gflags = (gpu_u32)(flags & (GPU_IMAGE_PREMULTIPLY | GPU_IMAGE_OPAQUE |
                                           GPU_IMAGE_LINEAR));
       if (cmd->smooth) gflags |= GPU_IMAGE_LINEAR;
-      scene_media_image(s, tex, dx0, dy0, dx1 - dx0, dy1 - dy0, &slice, gflags, cmd->size, clip);
+      if (!scene_media_image(s, tex, dx0, dy0, dx1 - dx0, dy1 - dy0, &slice, gflags, cmd->size,
+                             clip)) {
+        SCENE_QUADS_DECLINE();
+      }
     } else if (cmd->kind == CMD_VIDEO) {
       int tw = 0, th = 0;
       int tex = scene_video_texture(gpu, b, cmd, &tw, &th);
@@ -622,7 +650,9 @@ static int scene_chunk_quads(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c,
       double dx, dy, dw, dh;
       scene_snap_rect(&t, c->transforms, cmd->x, cmd->y, cmd->w, cmd->h, &dx, &dy, &dw, &dh);
       gpu_u32 gflags = GPU_IMAGE_PREMULTIPLY | GPU_IMAGE_LINEAR | GPU_IMAGE_TRACKED;
-      scene_media_image(s, tex, dx, dy, dw, dh, &slice, gflags, cmd->size, clip);
+      if (!scene_media_image(s, tex, dx, dy, dw, dh, &slice, gflags, cmd->size, clip)) {
+        SCENE_QUADS_DECLINE();
+      }
     } else if (cmd->kind == CMD_GRADIENT_LINEAR || cmd->kind == CMD_GRADIENT_RADIAL ||
                cmd->kind == CMD_GRADIENT_CONIC) {
       if (!scene_chunk_gradient(s, c, &t, cmd, clip)) SCENE_QUADS_DECLINE();
@@ -655,7 +685,9 @@ static int scene_chunk_fallback(GpuScene *s, GpuMetal *gpu, const CompWalkChunk 
     free(rgba);
     if (tex < 0) return 0;
   }
-  gpu_scene_image(s, x, y, w, h, tex, c->alpha);
+  // A full image table takes the whole frame through the replay, rather than publishing a draw
+  // the encoder cannot resolve.
+  if (!gpu_scene_image(s, x, y, w, h, tex, c->alpha)) return 0;
   if (s->fallback_count < GPU_SCENE_MAX_FALLBACKS) {
     GpuFallbackSpan *span = &s->fallbacks[s->fallback_count++];
     span->list_id = c->list_id;
