@@ -1198,6 +1198,11 @@ export function balanceLines(pieces: Piece[], avail: number, lines: Line[], inde
   return out.length === lines.length ? out : lines;
 }
 
+/** The most visible words a balanced block may hold before the ordinary breaker takes it. Six
+ *  lines of ordinary text hold far fewer; the cap only keeps a pathological block from turning
+ *  the split's quadratic work into a stall. */
+const MAX_BALANCE_WORDS = 2048;
+
 /**
  * The per-line widths a balanced run of `lineCount` lines should aim for, or null when the
  * segment has a shape this can't measure. Only text, collapsible spaces and zero-width inline
@@ -1226,6 +1231,10 @@ function balancedAvails(seg: Piece[], lineCount: number, indent: number, avail: 
   while (words.length > 0 && words[words.length - 1] <= 0) words.pop();
   const n = words.length;
   if (n < lineCount) return null;
+  // Chrome balances a short block: the least-squares split is quadratic in the words, so a block
+  // with thousands of them is left to the ordinary breaker rather than spending that work to
+  // shave a few pixels off six lines nobody could see.
+  if (n > MAX_BALANCE_WORDS) return null;
   const prefix: number[] = [0];
   for (let i = 0; i < n; i++) prefix.push(prefix[i] + words[i]);
   // The first line starts at the indent; the space between words is the one the run carries.
@@ -1304,6 +1313,11 @@ function lineSpread(lines: Line[]): number {
  * broken in, or one outside the six lines balancing covers, keeps the lines it came with.
  */
 function balanceSegment(seg: Piece[], avail: number, indent: number): Line[] {
+  // pushText emits one collapsible space per newline, and a run of them only collapses when the
+  // text is broken into lines. Balancing measures the words itself, so merge those spaces first:
+  // otherwise a hundred thousand collapsed newlines become a hundred thousand empty words and the
+  // least-squares split does quadratic work over text that shows as a few lines.
+  seg = collapseSpaces(seg);
   const natural = breakLines(seg, avail, undefined, indent);
   if (natural.length < 2 || natural.length > 6) return natural;
   const avails = balancedAvails(seg, natural.length, indent, avail);
