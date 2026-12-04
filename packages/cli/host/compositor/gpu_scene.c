@@ -13,6 +13,7 @@
 
 #include "gpu_scene.h"
 #include "gpu_shadow.h"
+#include "gpu_text.h"
 
 /** One packed stop list in the frame's stop buffer, deduplicated by its exact text. */
 typedef struct {
@@ -71,6 +72,15 @@ int gpu_raster_stats(void) {
 #define GPU_SCENE_MAX_CLIPS 512
 #define GPU_SCENE_MAX_DRAWS 65536
 #define GPU_SCENE_MAX_FALLBACKS 4096
+#define GPU_SCENE_MAX_GLYPHS 131072
+
+/** The glyph atlas and its face table outlive a frame. */
+static GpuAtlas g_gpu_atlas;
+static GpuTextFonts *g_gpu_text_fonts = NULL;
+static GpuGlyphRasterizer g_gpu_text_raster;
+static int g_gpu_atlas_ready = 0;
+static int g_gpu_text_on = 0;
+static uint64_t g_gpu_atlas_seq = 0;
 
 void gpu_scene_init(GpuScene *s) { memset(s, 0, sizeof(*s)); }
 
@@ -78,6 +88,7 @@ void gpu_scene_reset(GpuScene *s) {
   s->quad_count = 0;
   s->poly_count = 0;
   s->shadow_count = 0;
+  s->glyph_count = 0;
   s->image_count = 0;
   s->gradient_count = 0;
   s->stop_count = 0;
@@ -106,6 +117,7 @@ void gpu_scene_destroy(GpuScene *s) {
     for (int i = 0; i < s->stop_key_count; i++) free(keys[i].text);
     free(keys);
   }
+  free(s->glyphs);
   free(s->transforms);
   free(s->clips);
   free(s->draws);
@@ -391,6 +403,74 @@ static void scene_media_image(GpuScene *s, int tex, double devX, double devY, do
 typedef struct {
   double a, b, c, d, tx, ty;
 } SceneAffine;
+
+/** The scene's glyph array, grown to hold `want` more. Answers the first new slot. */
+static GpuGlyph *scene_glyph_block(GpuScene *s, int want) {
+  if (want <= 0 || s->glyph_count + want > GPU_SCENE_MAX_GLYPHS) return NULL;
+  if (s->glyph_count + want > s->glyph_cap) {
+    int cap = s->glyph_cap == 0 ? 4096 : s->glyph_cap;
+    while (cap < s->glyph_count + want) cap *= 2;
+    if (cap > GPU_SCENE_MAX_GLYPHS) cap = GPU_SCENE_MAX_GLYPHS;
+    GpuGlyph *grown = (GpuGlyph *)realloc(s->glyphs, (size_t)cap * sizeof(GpuGlyph));
+    if (grown == NULL) return NULL;
+    s->glyphs = grown;
+    s->glyph_cap = cap;
+  }
+  return &s->glyphs[s->glyph_count];
+}
+
+/** Adds one shaped line's glyphs to the scene. The chunk's map is a uniform scale plus a
+ *  translation, so the device pen is scale * x_local + tx and the device baseline is the replay's
+ *  device_round of the local baseline plus ty. Answers 0 when the line must stay on the fallback. */
+static int scene_text_pass(GpuScene *s, const Cmd *cmd, const SceneAffine *t, int clip,
+                           double x_local, double baseline_local, uint32_t color) {
+  CTLineRef line = line_for_text(cmd->text, cmd->len, cmd->size, cmd->weight, cmd->letter, cmd->word, NO);
+  if (line == NULL) return 0;
+  // The block must cover every glyph the line can add, not just the first: the run writes up to
+  // its capacity into it, and the array only grows to what was asked for.
+  CFIndex want = CTLineGetGlyphCount(line);
+  if (want <= 0) { CFRelease(line); return 1; }
+  GpuGlyph *room = scene_glyph_block(s, (int)want);
+  if (room == NULL) { CFRelease(line); return 0; }
+  double x_css = x_local + t->tx / s->scale;
+  double baseline_css = (round(baseline_local * s->scale) + t->ty) / s->scale;
+  GpuTextRun run;
+  gpu_text_run_init(&run, g_gpu_text_fonts, &g_gpu_atlas, &g_gpu_text_raster, s->scale, color,
+                    font_is_fake_bold(cmd->size, cmd->weight),
+                    font_is_fake_italic(cmd->size, cmd->weight), room, (int)want);
+  int added = gpu_text_add_line(&run, line, x_css, baseline_css);
+  CFRelease(line);
+  if (added < 0 || run.fallback) return 0;
+  for (int i = 0; i < run.count; i++) {
+    GpuGlyph *g = &room[i];
+    g->xform_id = 0;
+    g->clip_id = (gpu_u32)clip;
+    GpuDraw *d = (GpuDraw *)gpu_scene_next((void **)&s->draws, &s->draw_count, &s->draw_cap,
+                                           GPU_SCENE_MAX_DRAWS, sizeof(GpuDraw));
+    if (d == NULL) return 0;
+    d->kind = (g->flags & GPU_GLYPH_IS_COLOR) ? GPU_BATCH_GLYPH_COLOR : GPU_BATCH_GLYPH_MONO;
+    d->index = (uint32_t)(s->glyph_count + i);
+  }
+  s->glyph_count += run.count;
+  return 1;
+}
+
+/** A CMD_TEXT or a hard CMD_TEXT_SHADOW. Emphasis marks, a blurred shadow and (through the
+ *  chunk's clip test) a curved clip keep the chunk on the CoreGraphics span. */
+static int scene_text_cmd(GpuScene *s, const Cmd *cmd, const SceneAffine *t, int clip) {
+  if (!g_gpu_text_on || cmd->emphasis != 0) return 0;
+  int shadow = cmd->kind == CMD_TEXT_SHADOW;
+  if (shadow && cmd->blur > 0) return 0;
+  NSFont *font = font_for(cmd->size, cmd->weight);
+  if (font == NULL) return 0;
+  double baseline = text_baseline(font, cmd->y, cmd->line_height);
+  if (shadow) {
+    if (!scene_text_pass(s, cmd, t, clip, cmd->x + cmd->dx, baseline + cmd->dy, cmd->shadow_color)) {
+      return 0;
+    }
+  }
+  return scene_text_pass(s, cmd, t, clip, cmd->x, baseline, cmd->color);
+}
 
 static void scene_point(const SceneAffine *t, double x, double y, double *ox, double *oy) {
   *ox = t->a * x + t->c * y + t->tx;
@@ -764,6 +844,16 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
       case CMD_GRADIENT_CONIC:
         if (!scene_chunk_gradient(s, c, &t, cmd, clip, ph)) goto fail;
         break;
+      case CMD_TEXT:
+      case CMD_TEXT_SHADOW: {
+        int before_glyphs = s->glyph_count, before_draws = s->draw_count;
+        if (!scene_text_cmd(s, cmd, &t, clip)) {
+          s->glyph_count = before_glyphs;
+          s->draw_count = before_draws;
+          goto fail;
+        }
+        break;
+      }
       default:
         goto fail;
     }
@@ -842,6 +932,21 @@ int gpu_scene_build(GpuScene *s, GpuMetal *gpu, double scale, int pw, int ph, ui
   s->ph = ph;
   s->background = background;
 
+  if (!g_gpu_atlas_ready) {
+    gpu_atlas_init(&g_gpu_atlas);
+    g_gpu_text_fonts = gpu_text_fonts_create();
+    if (g_gpu_text_fonts != NULL) {
+      g_gpu_text_raster = gpu_text_rasterizer(g_gpu_text_fonts);
+      g_gpu_atlas_ready = 1;
+    }
+  }
+  // The triple buffer guarantees the GPU has finished the frames at or below N - 3, so a page
+  // that frame last used can be reset.
+  uint64_t seq = gpu != NULL ? gpu_metal_frame_seq(gpu) : ++g_gpu_atlas_seq;
+  gpu_atlas_begin_frame(&g_gpu_atlas, seq);
+  gpu_atlas_completed(&g_gpu_atlas, seq > GPU_RING_SLOTS ? seq - GPU_RING_SLOTS : 0);
+  g_gpu_text_on = g_gpu_atlas_ready && (gpu == NULL || gpu_metal_glyphs_available(gpu));
+
   // Slot 0: the uniform device scale. A fallback image stores its device-space box in this slot's
   // local units, so the same scale maps it back to exactly those device pixels.
   GpuTransform *x = (GpuTransform *)gpu_scene_next((void **)&s->transforms, &s->transform_count,
@@ -873,6 +978,22 @@ int gpu_scene_build(GpuScene *s, GpuMetal *gpu, double scale, int pw, int ph, ui
     if (c->count <= 0) continue;
     if (scene_chunk_gpu(s, gpu, c, pw, ph)) continue;
     if (!scene_chunk_fallback(s, gpu, c, pw, ph)) return 0;
+  }
+  if (gpu != NULL) {
+    for (int kind = 0; kind < 2; kind++) {
+      int px = gpu_atlas_pixel_size(kind);
+      for (int page = 0; page < 8; page++) {
+        GpuAtlasRect rect;
+        const uint8_t *pixels = NULL;
+        size_t stride = 0;
+        if (!gpu_atlas_take_upload(&g_gpu_atlas, kind, page, &rect, &pixels, &stride)) continue;
+        const uint8_t *src = pixels + (size_t)rect.y * stride + (size_t)rect.x * (size_t)px;
+        if (!gpu_metal_atlas_upload(gpu, kind, page, rect.x, rect.y, rect.w, rect.h, src,
+                                    (int)stride)) {
+          return 0;
+        }
+      }
+    }
   }
   return 1;
 }
@@ -914,6 +1035,12 @@ void gpu_raster_shutdown(void) {
     g_gpu_metal = NULL;
   }
   gpu_scene_destroy(&g_gpu_scene);
+  if (g_gpu_atlas_ready) {
+    gpu_atlas_free(&g_gpu_atlas);
+    if (g_gpu_text_fonts != NULL) gpu_text_fonts_destroy(g_gpu_text_fonts);
+    g_gpu_text_fonts = NULL;
+    g_gpu_atlas_ready = 0;
+  }
 }
 
 int gpu_raster_readback(int target, unsigned char *out, int stride) {

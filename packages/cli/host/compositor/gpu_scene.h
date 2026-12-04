@@ -44,11 +44,10 @@ typedef struct {
   uint64_t key;       // content hash used by the fallback texture cache
 } GpuFallbackSpan;
 
-/** One entry in the scene's paint-ordered draw list: a quad, shadow or image in the arrays
- *  below. */
+/** One entry in the scene's paint-ordered draw list: a primitive in the arrays below. */
 typedef struct {
   uint32_t kind;  // GpuBatchKind
-  uint32_t index; // index into quads, shadows or images
+  uint32_t index; // index into quads, shadows, images, glyphs or gradients by kind
 } GpuDraw;
 
 typedef struct {
@@ -74,6 +73,9 @@ typedef struct {
   void *stop_keys;
   int stop_key_count;
   int stop_key_cap;
+  GpuGlyph *glyphs;
+  int glyph_count;
+  int glyph_cap;
   GpuTransform *transforms;
   int transform_count;
   int transform_cap;

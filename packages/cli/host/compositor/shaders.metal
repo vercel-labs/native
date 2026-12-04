@@ -1039,3 +1039,83 @@ fragment float4 ui_shadow_fragment(ShadowOut in [[stage_in]],
   cov *= cx * cy;
   return float4(s.color[0] * cov, s.color[1] * cov, s.color[2] * cov, s.color[3] * cov);
 }
+
+// Glyphs (Stage D): one instance an atlas glyph, a quad over its ink box sampling its page.
+
+struct GlyphOut {
+  float4 pos [[position]];
+  float2 uv;
+  float4 color;
+  uint flags [[flat]];
+  uint clip_id [[flat]];
+  uint scaled [[flat]];
+};
+
+// The two ends of the text coverage curve. The host binds the measured pair (1.0, 1.0).
+struct GlyphTune {
+  float gamma_dark;
+  float gamma_light;
+  float pad[2];
+};
+
+vertex GlyphOut ui_glyph_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
+                                const device GpuGlyph *glyphs [[buffer(0)]],
+                                const device GpuTransform *transforms [[buffer(1)]],
+                                constant float2 &view [[buffer(3)]]) {
+  GpuGlyph g = glyphs[iid];
+  float2 corner = float2((vid & 1u) ? 1.0f : 0.0f, (vid & 2u) ? 1.0f : 0.0f);
+  float2 local = float2(g.pos_size[0], g.pos_size[1]) +
+                 corner * float2(g.pos_size[2], g.pos_size[3]);
+  float2 dev = local;
+  if (g.xform_id != 0u) {
+    GpuTransform t = transforms[g.xform_id];
+    dev = float2(t.m[0] * local.x + t.m[2] * local.y + t.t[0],
+                 t.m[1] * local.x + t.m[3] * local.y + t.t[1]);
+  }
+  GlyphOut o;
+  o.pos = float4(dev.x / view.x * 2.0f - 1.0f, 1.0f - dev.y / view.y * 2.0f, 0.0f, 1.0f);
+  o.uv = float2(g.uv_rect[0], g.uv_rect[1]) +
+         corner * float2(g.uv_rect[2] - g.uv_rect[0], g.uv_rect[3] - g.uv_rect[1]);
+  o.color = float4((float)((g.color_rgba8 >> 24) & 255u), (float)((g.color_rgba8 >> 16) & 255u),
+                   (float)((g.color_rgba8 >> 8) & 255u), (float)(g.color_rgba8 & 255u)) *
+            (1.0f / 255.0f);
+  o.flags = g.flags;
+  o.clip_id = g.clip_id;
+  o.scaled = g.xform_id != 0u ? 1u : 0u;
+  return o;
+}
+
+// The rect clip is snapped in device pixels, so a pixel centre is inside or outside it exactly.
+// Curved clips are Stage F's; the scene builder keeps text under one on the CoreGraphics span.
+static bool glyph_clipped(float2 p, constant GpuClip *clips, uint clip_id) {
+  GpuClip c = clips[clip_id];
+  return p.x < c.rect[0] || p.y < c.rect[1] || p.x >= c.rect[2] || p.y >= c.rect[3];
+}
+
+fragment float4 ui_glyph_mono_fragment(GlyphOut in [[stage_in]],
+                                       texture2d<float> atlas [[texture(0)]],
+                                       constant GpuClip *clips [[buffer(2)]],
+                                       constant GlyphTune &tune [[buffer(4)]]) {
+  if (glyph_clipped(in.pos.xy, clips, in.clip_id)) discard_fragment();
+  constexpr sampler nearest_s(coord::normalized, filter::nearest, address::clamp_to_edge);
+  constexpr sampler linear_s(coord::normalized, filter::linear, address::clamp_to_edge);
+  float cov = in.scaled != 0u ? atlas.sample(linear_s, in.uv).r : atlas.sample(nearest_s, in.uv).r;
+  float a = in.color.a;
+  if ((in.flags & GPU_GLYPH_APPLY_GAMMA) != 0u && a > 0.0f) {
+    float3 straight = in.color.rgb / a;
+    float luma = dot(straight, float3(0.2126f, 0.7152f, 0.0722f));
+    cov = pow(cov, mix(tune.gamma_dark, tune.gamma_light, luma));
+  }
+  return float4(in.color.rgb * cov, a * cov);
+}
+
+// A colour glyph's page holds premultiplied BGRA; the instance's alpha scales all four.
+fragment float4 ui_glyph_color_fragment(GlyphOut in [[stage_in]],
+                                        texture2d<float> atlas [[texture(0)]],
+                                        constant GpuClip *clips [[buffer(2)]]) {
+  if (glyph_clipped(in.pos.xy, clips, in.clip_id)) discard_fragment();
+  constexpr sampler nearest_s(coord::normalized, filter::nearest, address::clamp_to_edge);
+  constexpr sampler linear_s(coord::normalized, filter::linear, address::clamp_to_edge);
+  float4 c = in.scaled != 0u ? atlas.sample(linear_s, in.uv) : atlas.sample(nearest_s, in.uv);
+  return c * in.color.a;
+}

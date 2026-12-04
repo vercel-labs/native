@@ -9,6 +9,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
+#import <CoreText/CoreText.h>
 
 #include <math.h>
 #include <stdio.h>
@@ -17,6 +18,8 @@
 
 #include "backend.h"
 #include "gpu_metal.h"
+#include "gpu_atlas.h"
+#include "gpu_text.h"
 #include "gpu_scene.h"
 #include "gpu_types.h"
 #include "metal.h"
@@ -54,8 +57,15 @@ typedef struct {
   id<MTLRenderPipelineState> imagePipeline;
   id<MTLRenderPipelineState> gradientPipeline;
   id<MTLRenderPipelineState> shadowPipeline;
+  id<MTLRenderPipelineState> glyphMonoPipeline;
+  id<MTLRenderPipelineState> glyphColorPipeline;
   id<MTLTexture> erfLut; // erf over [-4, 4], sampled by the shadow shader
   CAMetalLayer *layer;
+
+  // The glyph atlases: one texture per page of each kind, created when the page first packs a
+  // glyph.
+  id<MTLTexture> atlasTex[2][8];
+  int atlasPages;
 
   // The shadow mask cache: one rendered coverage texture per unique shadow shape (a repeated
   // shadow is then a tinted textured quad instead of the whole analytic convolution).
@@ -291,10 +301,13 @@ GpuMetal *gpu_metal_create(CompBackend *backend, void *layer) {
   m->imagePipeline = mt_backend_pipeline(backend, "ui_image");
   m->gradientPipeline = mt_backend_pipeline(backend, "ui_gradient");
   m->shadowPipeline = mt_backend_pipeline(backend, "ui_shadow");
+  m->glyphMonoPipeline = mt_backend_pipeline(backend, "ui_glyph_mono");
+  m->glyphColorPipeline = mt_backend_pipeline(backend, "ui_glyph_color");
   m->erfLut = gpu_make_erf_lut(m->device);
   if (m->device == nil || m->queue == nil || m->quadPipeline == nil ||
       m->polyPipeline == nil || m->imagePipeline == nil || m->gradientPipeline == nil ||
-      m->shadowPipeline == nil || m->erfLut == nil) {
+      m->shadowPipeline == nil || m->erfLut == nil ||
+      m->glyphMonoPipeline == nil || m->glyphColorPipeline == nil) {
     return NULL;
   }
   if (layer != NULL) m->layer = (__bridge CAMetalLayer *)layer;
@@ -466,6 +479,37 @@ int gpu_metal_fallback_texture(GpuMetal *m, uint64_t key, const unsigned char *r
   return tex;
 }
 
+uint64_t gpu_metal_frame_seq(GpuMetal *m) { return m == NULL ? 0 : m->frameSeq; }
+
+int gpu_metal_glyphs_available(GpuMetal *m) {
+  return m != NULL && m->glyphMonoPipeline != nil && m->glyphColorPipeline != nil;
+}
+
+int gpu_metal_atlas_pages(GpuMetal *m) { return m == NULL ? 0 : m->atlasPages; }
+
+int gpu_metal_atlas_upload(GpuMetal *m, int color, int page, int x, int y, int w, int h,
+                           const void *pixels, int stride) {
+  if (m == NULL || pixels == NULL || page < 0 || page >= 8 || w <= 0 || h <= 0) return 0;
+  if (m->atlasTex[color][page] == nil) {
+    int pw = color ? GPU_ATLAS_COLOR_PAGE_W : GPU_ATLAS_MONO_PAGE_W;
+    int ph = color ? GPU_ATLAS_COLOR_PAGE_H : GPU_ATLAS_MONO_PAGE_H;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:(color ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatR8Unorm)
+                                     width:(NSUInteger)pw
+                                    height:(NSUInteger)ph
+                                 mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead;
+    td.storageMode = MTLStorageModeShared;
+    m->atlasTex[color][page] = [m->device newTextureWithDescriptor:td];
+    if (m->atlasTex[color][page] == nil) return 0;
+    m->atlasPages++;
+  }
+  [m->atlasTex[color][page] replaceRegion:MTLRegionMake2D((NSUInteger)x, (NSUInteger)y,
+                                                          (NSUInteger)w, (NSUInteger)h)
+                              mipmapLevel:0 withBytes:pixels bytesPerRow:(NSUInteger)stride];
+  return 1;
+}
+
 int gpu_metal_draw_scene(GpuMetal *m, const GpuScene *scene, int target, int pw, int ph) {
   if (m == NULL || scene == NULL || !m->frameOpen || pw <= 0 || ph <= 0) return 0;
   double started = CACurrentMediaTime() * 1000.0;
@@ -594,7 +638,8 @@ int gpu_metal_draw_scene(GpuMetal *m, const GpuScene *scene, int target, int pw,
       i++;
       continue;
     }
-    // A fallback span or any other image primitive: one textured quad.
+
+    // A fallback span or any later image primitive: one textured quad.
     if (draw->kind == GPU_BATCH_POLY) {
       int run = 0;
       while (i + run < scene->draw_count && scene->draws[i + run].kind == GPU_BATCH_POLY) run++;
@@ -722,6 +767,42 @@ int gpu_metal_draw_scene(GpuMetal *m, const GpuScene *scene, int target, int pw,
       i += run;
       continue;
     }
+    if (draw->kind == GPU_BATCH_GLYPH_MONO || draw->kind == GPU_BATCH_GLYPH_COLOR) {
+      int color = draw->kind == GPU_BATCH_GLYPH_COLOR;
+      uint32_t page = scene->glyphs[draw->index].flags & GPU_GLYPH_PAGE_MASK;
+      int run = 0;
+      while (i + run < scene->draw_count && scene->draws[i + run].kind == draw->kind &&
+             (scene->glyphs[scene->draws[i + run].index].flags & GPU_GLYPH_PAGE_MASK) == page) {
+        run++;
+      }
+      id<MTLTexture> atlas = page < 8 ? m->atlasTex[color][page] : nil;
+      if (atlas != nil) {
+        ringBuf = gpu_ring_alloc(m, sizeof(GpuGlyph) * (size_t)run, &ringOff);
+        if (ringBuf == nil) { [enc endEncoding]; return 0; }
+        unsigned char *dst = (unsigned char *)ringBuf.contents + ringOff;
+        for (int r = 0; r < run; r++) {
+          GpuGlyph g = scene->glyphs[scene->draws[i + r].index];
+          memcpy(dst + (size_t)r * sizeof(GpuGlyph), &g, sizeof(g));
+        }
+        GlyphTune tune = {1.0f, 1.0f, {0.0f, 0.0f}};
+        [enc setRenderPipelineState:color ? m->glyphColorPipeline : m->glyphMonoPipeline];
+        [enc setVertexBuffer:ringBuf offset:ringOff atIndex:0];
+        [enc setVertexBuffer:tableBuf offset:xformOff atIndex:1];
+        [enc setVertexBuffer:tableBuf offset:clipOff atIndex:2];
+        [enc setVertexBytes:view length:sizeof(view) atIndex:3];
+        [enc setFragmentBuffer:tableBuf offset:clipOff atIndex:2];
+        [enc setFragmentTexture:atlas atIndex:0];
+        [enc setFragmentBytes:&tune length:sizeof(tune) atIndex:4];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4
+               instanceCount:(NSUInteger)run];
+        instances += run;
+        m->lastStatsDraws++;
+      } else {
+        m->lastStatsFallbacks++;
+      }
+      i += run;
+      continue;
+    }
     // A fallback span or any later image primitive: one textured quad.
     ringBuf = gpu_ring_alloc(m, sizeof(GpuImage), &ringOff);
     if (ringBuf == nil) { [enc endEncoding]; return 0; }
@@ -786,8 +867,9 @@ int gpu_metal_end_frame(GpuMetal *m) {
     if (cb != nil && cb.GPUStartTime > 0 && cb.GPUEndTime >= cb.GPUStartTime) {
       gpuMs = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
     }
-    fprintf(stderr, "native: gpu_raster: draws=%d instances=%d fallbacks=%d atlas_pages=0 cpu_ms=%.2f gpu_ms=%.2f\n",
-            m->lastStatsDraws, m->lastStatsInstances, m->lastStatsFallbacks, m->lastCpuMs, gpuMs);
+    fprintf(stderr, "native: gpu_raster: draws=%d instances=%d fallbacks=%d atlas_pages=%d cpu_ms=%.2f gpu_ms=%.2f\n",
+            m->lastStatsDraws, m->lastStatsInstances, m->lastStatsFallbacks, m->atlasPages,
+            m->lastCpuMs, gpuMs);
   }
   return 1;
 }
