@@ -223,6 +223,10 @@ function lineBreakOffsets(style: Node, text: string): number[] | null {
   const n = id > 0 ? hostLineBreakCount(id) : 0;
   for (let i = 0; i < n; i++) {
     const at = hostLineBreakAt(id, i);
+    // A soft hyphen is the layout's own break opportunity: pushWord splits the word there, keeps
+    // the mark when the break is taken, and takes the hyphen out for `hyphens: none`. A split at
+    // the line breaker's offset instead loses the mark, and `none` would break the word anyway.
+    if ((at > 0 && text.charCodeAt(at - 1) === 0xad) || (at < text.length && text.charCodeAt(at) === 0xad)) continue;
     // `word-break: keep-all` forbids breaking within a CJK word: no break next to a CJK character,
     // except at an explicit opportunity — after an ideographic comma or period, or after a zero
     // width space. Latin text, and breaks at spaces, are unaffected.
@@ -1134,13 +1138,118 @@ export function balanceLines(pieces: Piece[], avail: number, lines: Line[], inde
 }
 
 /**
- * The lines one group of pieces wraps to, balanced: the smallest width that still takes the
- * same number of lines leaves them as even as the text allows. A group a word can't be broken
- * in, or one outside the six lines balancing covers, keeps the lines it came with.
+ * The per-line widths a balanced run of `lineCount` lines should aim for, or null when the
+ * segment has a shape this can't measure. Only text, collapsible spaces and zero-width inline
+ * box edges are simple enough: the words are what falls between the spaces, and a least-squares
+ * split puts them on the lines as evenly as their widths allow. Chrome balances uneven words
+ * this way, not by wrapping every line at one narrower width, which a greedy breaker can't turn
+ * into a shorter first line once the last word of the text shares the final line.
+ */
+function balancedAvails(seg: Piece[], lineCount: number, indent: number, avail: number): number[] | null {
+  let space = -1;
+  for (const p of seg) {
+    if (p.kind === K_TEXT || p.kind === K_OPEN || p.kind === K_CLOSE) continue;
+    if (p.kind === K_SPACE) { if (space < 0) space = p.w; continue; }
+    return null;
+  }
+  if (space < 0) return null;
+  // A word's width, with empty words at either edge of the run dropped.
+  const words: number[] = [];
+  let w = 0;
+  for (const p of seg) {
+    if (p.kind === K_SPACE) { words.push(w); w = 0; continue; }
+    w += p.w;
+  }
+  words.push(w);
+  while (words.length > 0 && words[0] <= 0) words.shift();
+  while (words.length > 0 && words[words.length - 1] <= 0) words.pop();
+  const n = words.length;
+  if (n < lineCount) return null;
+  const prefix: number[] = [0];
+  for (let i = 0; i < n; i++) prefix.push(prefix[i] + words[i]);
+  // The first line starts at the indent; the space between words is the one the run carries.
+  const width = (i: number, j: number): number =>
+    prefix[j] - prefix[i] + space * (j - i - 1) + (i === 0 ? indent : 0);
+  const INF = Number.POSITIVE_INFINITY;
+  const best: number[][] = [];
+  const prev: number[][] = [];
+  for (let k = 0; k <= lineCount; k++) {
+    best.push(new Array<number>(n + 1).fill(INF));
+    prev.push(new Array<number>(n + 1).fill(-1));
+  }
+  best[0][0] = 0;
+  for (let k = 1; k <= lineCount; k++) {
+    // Every line needs a word, and each of the lines after this one needs one too.
+    for (let j = k; j <= n - (lineCount - k); j++) {
+      for (let i = k - 1; i < j; i++) {
+        if (best[k - 1][i] === INF) continue;
+        const cost = best[k - 1][i] + width(i, j) * width(i, j);
+        // On a tie, the later break wins: the longest line goes first, as Chrome's balance
+        // leaves it, instead of the same words with the long line at the end.
+        if (cost <= best[k][j]) { best[k][j] = cost; prev[k][j] = i; }
+      }
+    }
+  }
+  if (best[lineCount][n] === INF) return null;
+  const ends: number[] = [];
+  let j = n;
+  for (let k = lineCount; k >= 1; k--) {
+    const i = prev[k][j];
+    if (i < 0) return null;
+    ends.push(j);
+    j = i;
+  }
+  ends.reverse();
+  const out: number[] = [];
+  let start = 0;
+  for (const end of ends) {
+    const line = width(start, end);
+    // A line that still needs more than the container is not a balance the breaker can build.
+    if (line - (start === 0 ? indent : 0) > avail + 0.5) return null;
+    // The breaker takes the first line's indent off its width, so the target keeps it on.
+    out.push(line + 0.25);
+    start = end;
+  }
+  return out;
+}
+
+/** The width of a line's painted content, from its first to its last item. */
+function lineWidth(line: Line): number {
+  let lo = Number.POSITIVE_INFINITY;
+  let hi = 0;
+  for (const item of line.items) {
+    if (item.w <= 0) continue;
+    if (item.x < lo) lo = item.x;
+    if (item.x + item.w > hi) hi = item.x + item.w;
+  }
+  return hi > lo ? hi - lo : 0;
+}
+
+/** The difference between a set of lines' widest and narrowest content. */
+function lineSpread(lines: Line[]): number {
+  let lo = Number.POSITIVE_INFINITY;
+  let hi = 0;
+  for (const line of lines) {
+    const w = lineWidth(line);
+    if (w < lo) lo = w;
+    if (w > hi) hi = w;
+  }
+  return hi - lo;
+}
+
+/**
+ * The lines one group of pieces wraps to, balanced: every line as wide as the others, with the
+ * last word of the text sharing the final line, as Chrome balances. A group a word can't be
+ * broken in, or one outside the six lines balancing covers, keeps the lines it came with.
  */
 function balanceSegment(seg: Piece[], avail: number, indent: number): Line[] {
   const natural = breakLines(seg, avail, undefined, indent);
   if (natural.length < 2 || natural.length > 6) return natural;
+  const avails = balancedAvails(seg, natural.length, indent, avail);
+  if (avails !== null) {
+    const even = breakLines(seg, avail, avails, indent);
+    if (even.length === natural.length && lineSpread(even) < lineSpread(natural)) return even;
+  }
   let lo = 1;
   let hi = avail;
   for (let i = 0; i < 14 && hi - lo > 0.25; i++) {

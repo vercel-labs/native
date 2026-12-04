@@ -244,8 +244,11 @@ check("balance evens out the lines",
 check("balance spreads the words over the lines",
   lines("b1")[0].words < lines("w1")[0].words && lines("b1")[1].words > lines("w1")[1].words,
   `${lines("b1").map((l) => l.words).join("/")} against ${lines("w1").map((l) => l.words).join("/")}`);
+// The wrapped block is six words, six words, four: the best a three-line split can do is five
+// words on each of the last two lines, which is exactly half the wrapped spread (Chrome lands on
+// that half too), so equality is a balanced block here.
 check("balance evens out a block of three lines too",
-  spread(lines("b2")) < spread(lines("w2")) / 2 && lines("b2").length === 3,
+  spread(lines("b2")) <= spread(lines("w2")) / 2 + 0.5 && lines("b2").length === 3,
   `balanced ${lines("b2").map((l) => l.width.toFixed(0)).join("/")}, wrapped ${lines("w2").map((l) => l.width.toFixed(0)).join("/")}`);
 check("a block of six lines is balanced",
   spread(lines("b6")) < spread(lines("w6")) && lines("b6").length === 6,
