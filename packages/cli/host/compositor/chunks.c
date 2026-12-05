@@ -33,6 +33,7 @@ typedef struct {
   int clip_count;
   float alpha;
   int transforms;
+  int scrolls;
   int chunks_at;
   int at; // the command that opened this state
   // A plain clip inside a plain clip is folded into it: the clip it replaced, for the pop.
@@ -47,6 +48,7 @@ typedef struct {
   int clip_count;
   float alpha;
   int transforms;
+  int scrolls;
   int32_t element; // the element whose state the commands being read sit under
   int effects;     // the opacity groups open around the list, which one chunk has to fill
   // The range of the list this call walks, so a mask's image and content are walked without
@@ -81,7 +83,7 @@ static void grow_box(CompWalkChunk *c, const CompCmdView *v) {
 
 static void add_chunk(CompWalk *w, int list_id, int first, int count, int32_t serial,
                       const CompMatrix *m, const CompWalkClip *clips, int clip_count, float alpha,
-                      int transforms) {
+                      int transforms, int scroll_transforms) {
   if (w->count >= COMP_MAX_LAYERS) return;
   CompWalkChunk *c = &w->chunks[w->count++];
   c->list_id = list_id;
@@ -93,12 +95,14 @@ static void add_chunk(CompWalk *w, int list_id, int first, int count, int32_t se
   for (int i = 0; i < clip_count; i++) c->clips[i] = clips[i];
   c->alpha = alpha;
   c->transforms = transforms;
+  c->scroll_transforms = scroll_transforms;
   c->bx = c->by = c->bw = c->bh = 0;
   c->full = 0;
   c->external = 0;
   c->mask_role = COMP_MASK_NONE;
   c->mask_id = 0;
   memset(&c->mask_box, 0, sizeof(c->mask_box));
+  c->backdrop = 0;
 }
 
 /** Stamps a chunk just added with the mask role of the state it was walked in. */
@@ -326,7 +330,8 @@ static void walk_layer_ref(const CompCmdSource *src, void *ctx, const CompCmdVie
     g_walk_group_span = span;
   }
   int at = w->count;
-  add_chunk(w, c->layer, 0, n, c->serial, &s->m, s->clips, s->clip_count, s->alpha, s->transforms);
+  add_chunk(w, c->layer, 0, n, c->serial, &s->m, s->clips, s->clip_count, s->alpha, s->transforms,
+            s->scrolls);
   if (w->count > at) {
     layer_box(src, ctx, c->layer, &w->chunks[at]);
     stamp_mask(w, at, s);
@@ -342,6 +347,7 @@ static int walk_open(WalkState *st, int *depth, int kind, const WalkCtx *s, int 
   o->clip_count = s->clip_count;
   o->alpha = s->alpha;
   o->transforms = s->transforms;
+  o->scrolls = s->scrolls;
   o->chunks_at = chunks_at;
   o->at = at;
   o->serial = s->element;
@@ -525,6 +531,7 @@ static int walk_list(const CompCmdSource *src, void *ctx, int list_id, double sc
         for (int k = 0; k < s->clip_count; k++) run.clips[k] = s->clips[k];
         run.alpha = s->alpha;
         run.transforms = s->transforms;
+        run.scroll_transforms = s->scrolls;
         run.mask_role = s->mask_role;
         run.mask_id = s->mask_id;
         run.mask_box = s->mask_box;
@@ -606,15 +613,24 @@ static int walk_list(const CompCmdSource *src, void *ctx, int list_id, double sc
         }
       }
     }
+    // A blend group's colours depend on the page behind it, which its chunk's own raster does
+    // not hold: the frame keeps the flat replay rather than composing a picture of the group.
+    if (c.kind == COMP_CMD_EFFECT && c.blend) WALK_FAIL(10, i, (int)c.kind);
     int boundary = c.kind != COMP_CMD_DRAW;
     if (boundary) open = -1;
-    if ((grouped || c.kind == COMP_CMD_MASK || c.kind == COMP_CMD_PERSPECTIVE) && opens_state(&c)) {
+    if ((grouped || c.kind == COMP_CMD_MASK || c.kind == COMP_CMD_PERSPECTIVE ||
+         (c.kind == COMP_CMD_EFFECT && (c.backdrop || c.effect_chunk))) && opens_state(&c)) {
       // A state the chunks can't carry across their quads: it and all it holds is one chunk,
       // rastered with the state in it, under the state the walk has around it.
       int unsplittable =
           ((c.kind == COMP_CMD_CLIP || c.kind == COMP_CMD_CLIP_ROUND) &&
            (fabs(s->m.m[1]) > 1e-6 || fabs(s->m.m[4]) > 1e-6)) ||
           c.kind == COMP_CMD_CLIP_SHAPED || (c.kind == COMP_CMD_EFFECT && !c.simple) ||
+          // A backdrop filter needs the frame under the box, which only the compositor has: the
+          // group is one chunk, its raster holds the element, and the host filters under it.
+          (c.kind == COMP_CMD_EFFECT && c.backdrop) ||
+          // A filter or opacity group the host can apply to the chunk's own raster.
+          (c.kind == COMP_CMD_EFFECT && c.effect_chunk) ||
           c.kind == COMP_CMD_MASK || c.kind == COMP_CMD_PERSPECTIVE ||
           // Past the walk's budgets the state is the chunk's own to replay, too.
           ((c.kind == COMP_CMD_CLIP || c.kind == COMP_CMD_CLIP_ROUND) &&
@@ -625,10 +641,11 @@ static int walk_list(const CompCmdSource *src, void *ctx, int list_id, double sc
         if (end < 0) WALK_FAIL(9, i, (int)c.kind);
         int at = w->count;
         add_chunk(w, list_id, i, end + 1 - i, c.serial != 0 ? c.serial : s->element, &s->m, s->clips,
-                  s->clip_count, s->alpha, s->transforms);
+                  s->clip_count, s->alpha, s->transforms, s->scrolls);
         if (w->count > at) {
           group_box(src, ctx, list_id, i, end + 1, &w->chunks[at]);
           stamp_mask(w, at, s);
+          if (c.kind == COMP_CMD_EFFECT && c.backdrop) w->chunks[at].backdrop = 1;
         }
         i = end;
         continue;
@@ -673,6 +690,7 @@ static int walk_list(const CompCmdSource *src, void *ctx, int list_id, double sc
       // The page's own transform applies to a point first, then the device scale: m = S . t.
       s->m = comp_matrix_mul(s->m, c.matrix);
       s->transforms++;
+      if (c.scroll) s->scrolls++;
     } else if (c.kind == COMP_CMD_EFFECT) {
       if (!c.simple) WALK_FAIL(5, i, (int)c.kind);
       if (!walk_open(st, &depth, 3, s, w->count, i)) WALK_FAIL(3, i, (int)c.kind);
@@ -688,7 +706,7 @@ static int walk_list(const CompCmdSource *src, void *ctx, int list_id, double sc
         int first = st[depth].at + 1;
         w->count = st[depth].chunks_at;
         add_chunk(w, list_id, first, i - first, s->element, &st[depth].m, s->clips,
-                  st[depth].clip_count, s->alpha, st[depth].transforms);
+                  st[depth].clip_count, s->alpha, st[depth].transforms, st[depth].scrolls);
         if (w->count > st[depth].chunks_at)
           group_box(src, ctx, list_id, first, i, &w->chunks[w->count - 1]);
       } else if (st[depth].kind == 3 && w->count - st[depth].chunks_at > 1) {
@@ -707,6 +725,7 @@ static int walk_list(const CompCmdSource *src, void *ctx, int list_id, double sc
       if (st[depth].merged && s->clip_count > 0) s->clips[s->clip_count - 1] = st[depth].replaced;
       s->alpha = st[depth].alpha;
       s->transforms = st[depth].transforms;
+      s->scrolls = st[depth].scrolls;
       s->element = st[depth].serial;
     } else if (c.kind == COMP_CMD_LAYER_REF) {
       walk_layer_ref(src, ctx, &c, scale, w, s, nested, grouped);
@@ -726,7 +745,7 @@ static int walk_list(const CompCmdSource *src, void *ctx, int list_id, double sc
         // of it rastered and kept on their own.
         int at = w->count;
         add_chunk(w, list_id, i, 1, s->element, &s->m, s->clips, s->clip_count, s->alpha,
-                  s->transforms);
+                  s->transforms, s->scrolls);
         if (w->count > at) {
           w->chunks[at].external = 1;
           grow_box(&w->chunks[at], &c);
@@ -738,7 +757,7 @@ static int walk_list(const CompCmdSource *src, void *ctx, int list_id, double sc
       if (open < 0) {
         int at = w->count;
         add_chunk(w, list_id, i, 0, s->element, &s->m, s->clips, s->clip_count, s->alpha,
-                  s->transforms);
+                  s->transforms, s->scrolls);
         open = w->count - 1;
         stamp_mask(w, at, s);
       }
