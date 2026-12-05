@@ -528,6 +528,11 @@ export function beginInk(): void {
   inkCache = new Map<Node, number[] | null>();
 }
 
+/** The box's recorded subtree ink (viewport coordinates), or undefined when none was recorded. */
+export function lastInkFor(el: Node): number[] | null | undefined {
+  return lastInk.get(el);
+}
+
 /** Whether the box is a changed box or inside one: it paints regardless of its recorded ink. */
 export function onDamagePath(el: Node): boolean {
   if (ancestorPath.get(el) === true) return true;
