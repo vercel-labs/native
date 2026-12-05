@@ -31,6 +31,7 @@
   id<MTLCommandQueue> queue;
   id<MTLRenderPipelineState> quadPipeline;
   id<MTLRenderPipelineState> imagePipeline;
+  id<MTLRenderPipelineState> gradientPipeline;
   CAMetalLayer *layer;
 
   // The frame ring: three slots of shared memory, reused once the frame that ran in a slot has
@@ -45,10 +46,14 @@
   uint64_t frameSeq;
   id<MTLCommandBuffer> lastCommandBuffer;
   int lastWidth, lastHeight;
-  int lastStatsDraws, lastStatsInstances, lastStatsFallbacks;
+  int lastStatsDraws, lastStatsInstances, lastStatsFallbacks, lastStatsTracked;
   double lastCpuMs;
   BOOL frameOpen;
   BOOL lastOffscreen;
+
+  // The last command buffer that sampled each GPU_IMAGE_TRACKED texture (a video frame or a
+  // canvas), by backend texture id.
+  NSMutableDictionary *readers;
 
   // The fallback cache: backend texture ids keyed by the span's content hash.
   NSMutableArray<NSNumber *> *fbKey;
@@ -75,7 +80,9 @@ GpuMetal *gpu_metal_create(CompBackend *backend, void *layer) {
   m->queue = mt_backend_queue(backend);
   m->quadPipeline = mt_backend_pipeline(backend, "ui_quad");
   m->imagePipeline = mt_backend_pipeline(backend, "ui_image");
-  if (m->device == nil || m->queue == nil || m->quadPipeline == nil || m->imagePipeline == nil) {
+  m->gradientPipeline = mt_backend_pipeline(backend, "ui_gradient");
+  if (m->device == nil || m->queue == nil || m->quadPipeline == nil || m->imagePipeline == nil ||
+      m->gradientPipeline == nil) {
     return NULL;
   }
   if (layer != NULL) m->layer = (__bridge CAMetalLayer *)layer;
@@ -92,6 +99,7 @@ GpuMetal *gpu_metal_create(CompBackend *backend, void *layer) {
   m->fbX = [NSMutableArray array];
   m->fbY = [NSMutableArray array];
   m->fbUsed = [NSMutableArray array];
+  m->readers = [NSMutableDictionary dictionary];
   return m;
 }
 
@@ -150,6 +158,7 @@ int gpu_metal_begin_frame(GpuMetal *m) {
   m->lastStatsDraws = 0;
   m->lastStatsInstances = 0;
   m->lastStatsFallbacks = 0;
+  m->lastStatsTracked = 0;
   m->lastCommandBuffer = nil;
   m->lastOffscreen = NO;
   m->lastCpuMs = 0;
@@ -260,6 +269,15 @@ int gpu_metal_draw_scene(GpuMetal *m, const GpuScene *scene, int target, int pw,
   tableBuf = m->ring[(NSUInteger)m->ringSlot];
   memcpy((unsigned char *)tableBuf.contents + clipOff, scene->clips,
          sizeof(GpuClip) * (size_t)scene->clip_count);
+  NSUInteger stopOff = 0;
+  if (scene->stop_count > 0) {
+    if (gpu_ring_alloc(m, sizeof(GpuGradientStop) * (size_t)scene->stop_count, &stopOff) == nil) {
+      return 0;
+    }
+    tableBuf = m->ring[(NSUInteger)m->ringSlot];
+    memcpy((unsigned char *)tableBuf.contents + stopOff, scene->stops,
+           sizeof(GpuGradientStop) * (size_t)scene->stop_count);
+  }
 
   id<MTLTexture> tex = nil;
   id<CAMetalDrawable> drawable = nil;
@@ -291,9 +309,23 @@ int gpu_metal_draw_scene(GpuMetal *m, const GpuScene *scene, int target, int pw,
   int instances = 0;
   for (int i = 0; i < scene->draw_count;) {
     const GpuDraw *draw = &scene->draws[i];
+    // Every draw names a slot the scene builder published. An unknown kind or an index outside
+    // the scene's arrays means the scene is inconsistent: encode nothing, and the frame takes the
+    // existing replay, rather than reading a draw the builder never filled in.
+    if (draw->kind != GPU_BATCH_QUAD && draw->kind != GPU_BATCH_GRADIENT &&
+        draw->kind != GPU_BATCH_IMAGE) {
+      [enc endEncoding];
+      return 0;
+    }
     if (draw->kind == GPU_BATCH_QUAD) {
       int run = 0;
       while (i + run < scene->draw_count && scene->draws[i + run].kind == GPU_BATCH_QUAD) run++;
+      for (int r = 0; r < run; r++) {
+        if ((size_t)scene->draws[i + r].index >= (size_t)scene->quad_count) {
+          [enc endEncoding];
+          return 0;
+        }
+      }
       ringBuf = gpu_ring_alloc(m, sizeof(GpuQuad) * (size_t)run, &ringOff);
       if (ringBuf == nil) { [enc endEncoding]; return 0; }
       unsigned char *dst = (unsigned char *)ringBuf.contents + ringOff;
@@ -314,7 +346,33 @@ int gpu_metal_draw_scene(GpuMetal *m, const GpuScene *scene, int target, int pw,
       i += run;
       continue;
     }
-    // A fallback span or any later image primitive: one textured quad.
+    if (draw->kind == GPU_BATCH_GRADIENT) {
+      if ((size_t)draw->index >= (size_t)scene->gradient_count) {
+        [enc endEncoding];
+        return 0;
+      }
+      ringBuf = gpu_ring_alloc(m, sizeof(GpuGradient), &ringOff);
+      if (ringBuf == nil) { [enc endEncoding]; return 0; }
+      GpuGradient g = scene->gradients[draw->index];
+      memcpy((unsigned char *)ringBuf.contents + ringOff, &g, sizeof(g));
+      [enc setRenderPipelineState:m->gradientPipeline];
+      [enc setVertexBuffer:ringBuf offset:ringOff atIndex:0];
+      [enc setVertexBuffer:tableBuf offset:xformOff atIndex:1];
+      [enc setVertexBuffer:tableBuf offset:clipOff atIndex:2];
+      [enc setVertexBytes:view length:sizeof(view) atIndex:3];
+      [enc setFragmentBuffer:tableBuf offset:clipOff atIndex:2];
+      [enc setFragmentBuffer:tableBuf offset:stopOff atIndex:4];
+      [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+      instances++;
+      m->lastStatsDraws++;
+      i++;
+      continue;
+    }
+    // A fallback span or a decoded image: one textured quad.
+    if (draw->kind != GPU_BATCH_IMAGE || (size_t)draw->index >= (size_t)scene->image_count) {
+      [enc endEncoding];
+      return 0;
+    }
     ringBuf = gpu_ring_alloc(m, sizeof(GpuImage), &ringOff);
     if (ringBuf == nil) { [enc endEncoding]; return 0; }
     GpuImage im = scene->images[draw->index];
@@ -331,7 +389,10 @@ int gpu_metal_draw_scene(GpuMetal *m, const GpuScene *scene, int target, int pw,
       [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
       instances++;
       m->lastStatsDraws++;
-      m->lastStatsFallbacks++;
+      if ((im.flags & GPU_IMAGE_TRACKED) != 0u) {
+        m->readers[@(im.texture_id)] = cb;
+        m->lastStatsTracked++;
+      }
     }
     i++;
   }
@@ -345,6 +406,7 @@ int gpu_metal_draw_scene(GpuMetal *m, const GpuScene *scene, int target, int pw,
   [cb commit];
   m->ringNext = (m->ringSlot + 1) % GPU_RING_SLOTS;
   m->lastStatsInstances = instances;
+  m->lastStatsFallbacks = scene->fallback_count;
   m->lastCommandBuffer = cb;
   m->lastCpuMs = CACurrentMediaTime() * 1000.0 - started;
   return 1;
@@ -365,10 +427,18 @@ int gpu_metal_end_frame(GpuMetal *m) {
     if (cb != nil && cb.GPUStartTime > 0 && cb.GPUEndTime >= cb.GPUStartTime) {
       gpuMs = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
     }
-    fprintf(stderr, "native: gpu_raster: draws=%d instances=%d fallbacks=%d atlas_pages=0 cpu_ms=%.2f gpu_ms=%.2f\n",
-            m->lastStatsDraws, m->lastStatsInstances, m->lastStatsFallbacks, m->lastCpuMs, gpuMs);
+    fprintf(stderr, "native: gpu_raster: draws=%d instances=%d fallbacks=%d tracked=%d atlas_pages=0 cpu_ms=%.2f gpu_ms=%.2f\n",
+            m->lastStatsDraws, m->lastStatsInstances, m->lastStatsFallbacks, m->lastStatsTracked,
+            m->lastCpuMs, gpuMs);
   }
   return 1;
+}
+
+void gpu_metal_wait_texture(GpuMetal *m, int tex) {
+  if (m == NULL) return;
+  id<MTLCommandBuffer> cb = m->readers[@(tex)];
+  if (cb != nil && cb.status < MTLCommandBufferStatusCompleted) [cb waitUntilCompleted];
+  [m->readers removeObjectForKey:@(tex)];
 }
 
 void gpu_metal_cancel_frame(GpuMetal *m) {

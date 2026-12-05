@@ -57,6 +57,16 @@ typedef struct {
   GpuImage *images;
   int image_count;
   int image_cap;
+  GpuGradient *gradients;
+  int gradient_count;
+  int gradient_cap;
+  GpuGradientStop *stops;
+  int stop_count;
+  int stop_cap;
+  /** Per-frame stop-list dedupe: a gradient tiled many times packs its stops once. */
+  void *stop_keys;
+  int stop_key_count;
+  int stop_key_cap;
   GpuTransform *transforms;
   int transform_count;
   int transform_cap;

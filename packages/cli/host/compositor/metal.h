@@ -79,6 +79,10 @@ int mt_blur_rgba(CompBackend *backend, uint8_t *pixels, int w, int h, int stride
 int mt_backdrop_blur(CompBackend *b, CompRect rect, const CompRect *clip,
                      const CompRoundClip *rounds, int nrounds, const double *pre_color,
                      float sigma, int taps, float radius, const double *color);
+
+/** Wraps a CVPixelBuffer's current frame as a BGRA8Unorm texture (zero copy) and answers its
+ *  backend texture id, or -1. The texture stays valid until its slot is destroyed. */
+int mt_tex_wrap_cv_pixelbuffer(CompBackend *b, void *pixelBuffer, int *w, int *h);
 #endif
 
 /** One shape of a canvas batch, as sdf_vertex and sdf_fragment read it. Local space is the space

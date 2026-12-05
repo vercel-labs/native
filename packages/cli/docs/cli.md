@@ -147,7 +147,7 @@ WebGL 2, `NATIVE_ANGLE_DIR` naming an ANGLE build: the CLI's own one is packaged
 so npm does not install it on the machine doing the cross-build.
 
 ```console
-$ npm install --force @scriptc/runtime-win32-x64-msvc@0.4.14 @scriptc/llvm-win32-x64-msvc@0.4.14
+$ npm install --force @scriptc/runtime-win32-x64-msvc@0.5.0 @scriptc/llvm-win32-x64-msvc@0.5.0
 $ SCRIPTC_TARGET=x86_64-windows-gnu node compiler/cli.ts build examples/counter -o build/counter
 ```
 

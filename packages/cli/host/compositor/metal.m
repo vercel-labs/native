@@ -7,6 +7,7 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <IOSurface/IOSurface.h>
+#import <CoreVideo/CoreVideo.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -135,6 +136,11 @@ typedef struct {
 @property(nonatomic) double drawableWaitMax;
 // The last command buffer that sampled each MT_SAMPLE_TRACKED texture, by slot.
 @property(nonatomic, strong) NSMutableDictionary *readers;
+// The CVMetalTexture behind each slot filled from a CVPixelBuffer, kept alive while the texture
+// table holds the MTLTexture.
+@property(nonatomic, strong) NSMutableDictionary *cvTex;
+// The cache the video frames are wrapped through, made on first use.
+@property(nonatomic) CVMetalTextureCacheRef videoCache;
 @end
 
 
@@ -1325,6 +1331,7 @@ static void mt_tex_destroy(CompBackend *b, int tex) {
   if (t == (id)[NSNull null]) return;
   if (t == m.target) m.target = nil;
   [m.readers removeObjectForKey:@(tex)];
+  [m.cvTex removeObjectForKey:@(tex)];
   [m.textures replaceObjectAtIndex:(NSUInteger)tex withObject:[NSNull null]];
   [m.freeSlots addIndex:(NSUInteger)tex];
   (void)t;
@@ -1539,7 +1546,11 @@ static void mt_destroy(CompBackend *b) {
     while (!m.presenterDone && [deadline timeIntervalSinceNow] > 0) [m.stageLock waitUntilDate:deadline];
     [m.stageLock unlock];
   }
-  (void)m;
+  if (m.videoCache != NULL) {
+    CVMetalTextureCacheFlush(m.videoCache, 0);
+    CFRelease(m.videoCache);
+    m.videoCache = NULL;
+  }
   b->impl = NULL;
   free(b);
 }
@@ -1574,6 +1585,40 @@ static int mt_tex_create_rgba(CompBackend *b, int w, int h) {
   d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
   d.storageMode = MTLStorageModeShared;
   return mt_tex_slot(m, [m.device newTextureWithDescriptor:d]);
+}
+
+/** A texture over a CVPixelBuffer's BGRA frame, through a CVMetalTextureCache: the video path's
+ *  zero-copy wrap. The CVMetalTexture is kept until the slot is destroyed, so the buffer stays
+ *  alive while a frame samples it. */
+int mt_tex_wrap_cv_pixelbuffer(CompBackend *b, void *pixelBuffer, int *w, int *h) {
+  MtBackend *m = impl_of(b);
+  if (m == nil || pixelBuffer == NULL) return -1;
+  CVPixelBufferRef pb = (CVPixelBufferRef)pixelBuffer;
+  if (m.videoCache == NULL) {
+    CVMetalTextureCacheRef made = NULL;
+    if (CVMetalTextureCacheCreate(kCFAllocatorDefault, NULL, m.device, NULL, &made) !=
+            kCVReturnSuccess || made == NULL) {
+      return -1;
+    }
+    m.videoCache = made;
+  }
+  size_t tw = CVPixelBufferGetWidth(pb), th = CVPixelBufferGetHeight(pb);
+  CVMetalTextureRef cv = NULL;
+  if (CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, m.videoCache, pb, NULL,
+                                                MTLPixelFormatBGRA8Unorm, tw, th, 0, &cv) !=
+          kCVReturnSuccess || cv == NULL) {
+    return -1;
+  }
+  id<MTLTexture> t = CVMetalTextureGetTexture(cv);
+  if (t == nil) { CFRelease(cv); return -1; }
+  int slot = mt_tex_slot(m, t);
+  if (slot < 0) { CFRelease(cv); return -1; }
+  if (m.cvTex == nil) m.cvTex = [NSMutableDictionary dictionary];
+  m.cvTex[@(slot)] = (__bridge id)cv;
+  CFRelease(cv);
+  if (w != NULL) *w = (int)tw;
+  if (h != NULL) *h = (int)th;
+  return slot;
 }
 
 /** Copies a bitmap's rows into a texture from mt_tex_create_rgba as they are. */

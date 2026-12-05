@@ -45,6 +45,7 @@ export const FAST_TESTS: ReadonlySet<string> = new Set([
   "ci-select-wpt-dirs.ts",
   "ci-suite-import.ts",
   "ci-test-dev.ts",
+  "ci-wpt-baseline.ts",
   "ci-wpt-cli.ts",
   "ci-wpt-gate.ts",
   "cjs-vendoring.ts",
