@@ -1,0 +1,91 @@
+:root {
+  --night: #070910;
+  --ink: #eef2fb;
+  --muted: #8d99b1;
+  --accent: #fca5a5;
+  --line: rgba(238, 242, 251, 0.14);
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+  background: var(--night);
+  color: var(--ink);
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  overflow: hidden;
+}
+
+#page { position: fixed; inset: 0; display: flex; flex-direction: column; }
+
+.bar { display: flex; align-items: center; justify-content: space-between; padding: 24px 32px 10px; }
+
+.mark { font-size: 15px; font-weight: 650; letter-spacing: 0.32em; text-transform: uppercase; }
+
+.stats { margin: 0; font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--muted); }
+
+main { flex: 1; display: flex; flex-direction: column; gap: 16px; padding: 0 32px 28px; min-height: 0; }
+
+.composer { display: flex; gap: 10px; }
+
+#text {
+  flex: 1;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px 14px;
+  background: rgba(8, 11, 18, 0.7);
+  color: var(--ink);
+  font: inherit;
+}
+
+.composer button {
+  border: 1px solid rgba(252, 165, 165, 0.5);
+  border-radius: 10px;
+  padding: 10px 18px;
+  background: rgba(252, 165, 165, 0.12);
+  color: var(--accent);
+  font: inherit;
+  cursor: pointer;
+}
+
+.columns { flex: 1; display: flex; gap: 16px; min-height: 0; }
+
+.column {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: rgba(8, 11, 18, 0.55);
+  min-height: 0;
+}
+
+.column h2 { margin: 0; font-size: 12px; letter-spacing: 0.18em; text-transform: uppercase; color: var(--muted); }
+
+.cards { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; overflow: auto; }
+
+.card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #0d1220;
+  font-size: 14px;
+}
+
+.card button {
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 4px 9px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}

@@ -1,0 +1,11 @@
+{
+  "name": "@native-sdk/example-board",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "native build . -o build/board"
+  },
+  "devDependencies": {
+    "@native-sdk/cli": "workspace:*"
+  }
+}
