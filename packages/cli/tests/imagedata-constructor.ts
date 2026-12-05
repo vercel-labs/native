@@ -1,8 +1,9 @@
 // ImageData's two DOM constructor forms: `new ImageData(width, height[, data])` and
 // `new ImageData(data, width[, height])`, the form a page writes when it converts pixels back
 // from a canvas (a size-first-only constructor refused the second form with a type error).
-// The data form's height follows from the buffer when it is omitted, and a buffer whose length
-// does not match the size is an IndexSizeError, as a browser's constructor throws.
+// The data form's height follows from the buffer when it is omitted; a buffer whose length is
+// not a multiple of four is an InvalidStateError, and one that does not make whole rows of the
+// named width is an IndexSizeError, as Chrome's constructor throws.
 //   npm test
 
 import { spawnSync } from "node:child_process";
@@ -37,6 +38,51 @@ try {
 }
 console.log("bad " + err);
 
+// The size-first constructor refuses an empty size, and the data form refuses an empty buffer.
+let zeroSize = "none";
+try {
+  new ImageData(0, 1);
+} catch (e) {
+  zeroSize = (e as Error).message.split(":")[0];
+}
+console.log("zero-size " + zeroSize);
+let zeroData = "none";
+try {
+  new ImageData(new Uint8ClampedArray(0), 1);
+} catch (e) {
+  zeroData = (e as Error).message.split(":")[0];
+}
+console.log("zero-data " + zeroData);
+
+// The settings object names a color space and pixel format; an unknown color space is a
+// TypeError, as the enum conversion is.
+const tuned = new ImageData(2, 2, { colorSpace: "display-p3" });
+console.log("tuned " + tuned.colorSpace + " " + tuned.pixelFormat);
+let badSpace = "none";
+try {
+  new ImageData(2, 2, { colorSpace: "bogus" });
+} catch (e) {
+  badSpace = (e as Error).message.split(":")[0];
+}
+console.log("bad-space " + badSpace);
+
+// The data form's errors: empty or ragged buffers are InvalidStateError, a size the buffer can't
+// fill is IndexSizeError, and a view that isn't a Uint8ClampedArray is a TypeError.
+function kindOf(f: () => void): string {
+  try {
+    f();
+    return "none";
+  } catch (e) {
+    return (e as Error).message.split(":")[0];
+  }
+}
+console.log("bounds " + kindOf(() => new ImageData(new Uint8ClampedArray(0), 1))
+  + " " + kindOf(() => new ImageData(new Uint8ClampedArray(3), 1))
+  + " " + kindOf(() => new ImageData(new Uint8ClampedArray(4), 0))
+  + " " + kindOf(() => new ImageData(new Uint8ClampedArray(4), 1, 2))
+  + " " + kindOf(() => new ImageData(new Uint8Array(8), 1, 2))
+  + " " + kindOf(() => new ImageData(new Int8Array(8), 1, 2)));
+
 // A canvas round trip through the data form: read the pixels, hand them back, write them down.
 const ctx = (document.getElementById("c") as HTMLCanvasElement).getContext("2d")!;
 ctx.fillStyle = "#ff0000";
@@ -62,7 +108,12 @@ const EXPECTED = [
   "size 2x3 24 0",
   "data 2x1 8 255 255",
   "sized 2x1 8",
-  "bad IndexSizeError",
+  "bad InvalidStateError",
+  "zero-size IndexSizeError",
+  "zero-data InvalidStateError",
+  "tuned display-p3 rgba-unorm8",
+  "bad-space TypeError",
+  "bounds InvalidStateError InvalidStateError IndexSizeError IndexSizeError TypeError TypeError",
   "round 2x1 255,0,0,255",
 ];
 
