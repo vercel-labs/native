@@ -274,6 +274,30 @@ export class MessageEvent extends Event {
   }
 }
 
+/** The `error` event at a window (HTML's ErrorEvent): the message, where the script was, and the
+ *  value that was thrown. Chrome makes it non-bubbling and cancelable, so a listener can take the
+ *  report over with preventDefault() and nothing reaches the console. */
+export class ErrorEvent extends Event {
+  get [Symbol.toStringTag](): string { return "ErrorEvent"; }
+  readonly message: string;
+  readonly filename: string;
+  readonly lineno: number;
+  readonly colno: number;
+  readonly error: any;
+  constructor(...args: any[]) {
+    super(eventTypeArg(args), eventInitArg(args));
+    const init = eventInitArg(args);
+    this.message = dictString(init, "message", "");
+    this.filename = dictString(init, "filename", "");
+    // An unsigned long in WebIDL: a missing value is 0 and a fractional one truncates.
+    this.lineno = init.lineno === undefined || init.lineno === null ? 0 : Math.trunc(Number(init.lineno)) >>> 0;
+    this.colno = init.colno === undefined || init.colno === null ? 0 : Math.trunc(Number(init.colno)) >>> 0;
+    // Chrome 158 leaves a missing `error` undefined (`new ErrorEvent("x").error`); only a value
+    // the caller passes is stored. reportError passes the thrown value itself.
+    this.error = init.error;
+  }
+}
+
 /** The event a worker's script and its page exchange. It is not a DOM Event: its target is the
  *  worker's global object or the worker handle rather than a Node, and scriptc keeps an event
  *  class's field types static, so the worker's event is a class of its own with the web's fields. */

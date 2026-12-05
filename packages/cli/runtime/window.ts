@@ -2,7 +2,7 @@
 // window-level events. Kept apart from the DOM so the event loop, layout and the style engine
 // can share them; the DOM reaches the window object through document.defaultView.
 
-import type { Element, EventListener, EventListenerOrEventListenerObject, ListenerOptions, ScrollToOptions, Selection, WindowEventMap } from "./dom.ts";
+import type { Element, EventListener, EventListenerOrEventListenerObject, ListenerOptions, OnErrorEventHandler, ScrollToOptions, Selection, WindowEventMap } from "./dom.ts";
 import { Event, MediaQueryListEvent, MutationObserver, ResizeObserver, currentEvent, customElements, dispatch, document, dirty, getComputedStyle, hasTransientActivation, hasEverActivated, consumeUserActivation, setCurrentEvent, setDefaultView, setWindowEventHost, trusted } from "./dom.ts";
 import { CSS } from "./cssom.ts";
 import { rasterScale } from "./device.ts";
@@ -25,6 +25,7 @@ import { hostQuit, hostPostMessage, hostWindowBlur, hostWindowClose, hostWindowF
 import { mediaMatches, refreshSystemSettings, serializeMediaQueryList } from "./media.ts";
 import { setTargetText } from "./target-text.ts";
 import { Clipboard } from "./clipboard.ts";
+import { ErrorEvent } from "./events.ts";
 import { setFollowLinkHook } from "./link-hook.ts";
 import { WindowControlsOverlay, WindowControlsOverlayGeometryChangeEvent, windowControlsOverlay } from "./window-controls.ts";
 
@@ -696,6 +697,7 @@ export class Window {
   readonly InputEvent = domIface.InputEvent;
   readonly KeyboardEvent = domIface.KeyboardEvent;
   readonly MessageEvent = domIface.MessageEvent;
+  readonly ErrorEvent = ErrorEvent;
   readonly PopStateEvent = domIface.PopStateEvent;
   readonly MouseEvent = domIface.MouseEvent;
   readonly Node = domIface.Node;
@@ -1130,8 +1132,21 @@ export class Window {
   set onresize(fn: EventListener | null) { this.setHandler("resize", fn); }
   get onscroll(): EventListener | null { return this.handlerFor("scroll"); }
   set onscroll(fn: EventListener | null) { this.setHandler("scroll", fn); }
-  get onerror(): EventListener | null { return this.handlerFor("error"); }
-  set onerror(fn: EventListener | null) { this.setHandler("error", fn); }
+  /** The handler assigned to `onerror`, with the web's own signature: a browser keeps the
+   *  assigned function and calls it with the old arguments, and reads its result. The listener
+   *  registered for it is a wrapper that does that (see legacyErrorHandler). */
+  private onerrorRaw: OnErrorEventHandler | null = null;
+  get onerror(): OnErrorEventHandler | null { return this.onerrorRaw; }
+  set onerror(fn: OnErrorEventHandler | null) {
+    this.onerrorRaw = fn;
+    this.setHandler("error", fn === null ? null : legacyErrorHandler(fn));
+  }
+
+  /** Reports an exception as the window's `error` event, then to the console unless a listener
+   *  canceled it: HTML's reportError on the window object. */
+  reportError(e: any): void {
+    reportError(e);
+  }
   get onunload(): EventListener | null { return this.handlerFor("unload"); }
   set onunload(fn: EventListener | null) { this.setHandler("unload", fn); }
   get onbeforeunload(): EventListener | null { return this.handlerFor("beforeunload"); }
@@ -1378,16 +1393,50 @@ export function reportUnhandledRejection(reason: unknown): void {
   window.dispatchEvent(event);
 }
 
+/** The text a thrown value reports as: Chrome's console writes an Error as `Name: message`, a
+ *  string as itself, any other object as `#<Object>`, and a primitive as its string. */
+function thrownText(value: unknown): string {
+  if (value instanceof Error) return value.name + ": " + value.message;
+  if (value === null) return "null";
+  if (typeof value === "string") return value;
+  if (typeof value === "object") return "#<Object>";
+  return String(value);
+}
+
+/** The stack a thrown value carries, on its own line, when the runtime has one. */
+function thrownStack(value: unknown): string {
+  if (!(value instanceof Error)) return "";
+  const stack: any = (value as any).stack;
+  return typeof stack === "string" && stack !== "" ? "\n" + stack : "";
+}
+
 /**
- * Reports a script's uncaught exception the way a browser does: the console prints it and the
- * window gets an error event, which is what window.onerror listens for. A page's classic scripts
- * each run on their own (see compiler/scripts.ts), so a throw in one doesn't stop the next.
+ * HTML's reportError: reports the exception to the page as an `error` event at the window, then to
+ * the console unless a listener took it over with preventDefault(). The message is Chrome's
+ * (`Uncaught Error: boom`, `Uncaught plain string`, `Uncaught #<Object>`), the event carries the
+ * thrown value itself, and it doesn't bubble and is cancelable, as Chrome makes it. The runtime
+ * has no script URLs or source positions, so the event's filename is "" and its line and column
+ * are 0; Chrome's real positions are not available here.
+ */
+export function reportError(value: unknown): void {
+  const heading = "Uncaught";
+  const message = heading + " " + thrownText(value);
+  const event = new ErrorEvent("error", {
+    message, filename: "", lineno: 0, colno: 0, error: value, cancelable: true,
+  });
+  window.dispatchEvent(event);
+  if (event.defaultPrevented) return;
+  printReport(exceptionText !== null ? exceptionText(value, heading) : message + thrownStack(value));
+}
+
+/**
+ * Reports a script's uncaught exception the way a browser does: the window gets an error event,
+ * which is what window.onerror listens for, and the console gets the message unless a listener
+ * canceled it. A page's classic scripts each run on their own (see compiler/scripts.ts), so a
+ * throw in one doesn't stop the next.
  */
 export function reportUncaughtError(e: unknown): void {
-  const heading = "Uncaught";
-  const text = exceptionText !== null ? exceptionText(e, heading) : heading + " " + (e instanceof Error ? e.message : String(e));
-  printReport(text);
-  window.dispatchEvent(new Event("error"));
+  reportError(e);
 }
 setDefaultView(window);
 
@@ -1426,6 +1475,38 @@ function announceScroll(beforeX: number, before: number): void {
   const ev = trusted(new Event("scroll"));
   dispatch(ev, document);
   dispatchWindow(ev);
+}
+
+/**
+ * The listener a window's `onerror` property registers. A browser calls that handler with the
+ * web's old arguments rather than the event, with the window as its receiver, and a true return
+ * cancels the event — which is how onerror takes a reportError report over. A plain Event named
+ * "error" reaches the handler with the event itself, one argument, as Chrome's does. scriptc
+ * drops the return value of an indirect `.call` on a handler read back from the listener table,
+ * so the call goes through `.apply` on this wrapper's own parameter, which keeps both the
+ * receiver and the return.
+ */
+/** Holds an `onerror` handler with the web's signature, so the call to it is a typed method call:
+ *  scriptc keeps a typed call's return value where an indirect call's is dropped. */
+class LegacyErrorCall {
+  handler: OnErrorEventHandler;
+  constructor(handler: OnErrorEventHandler) {
+    this.handler = handler;
+  }
+  invoke(args: any[]): any {
+    return Reflect.apply(this.handler as any, window, args);
+  }
+}
+
+function legacyErrorHandler(raw: OnErrorEventHandler): EventListener {
+  const box = new LegacyErrorCall(raw);
+  const wrapped: any = function (event: any): void {
+    const result: any = event instanceof ErrorEvent
+      ? box.invoke([event.message, event.filename, event.lineno, event.colno, event.error])
+      : box.invoke([event]);
+    if (result === true && event instanceof ErrorEvent) event.preventDefault();
+  };
+  return wrapped as EventListener;
 }
 
 /** Sends an event to the window's listeners, after it has bubbled through the document. */
