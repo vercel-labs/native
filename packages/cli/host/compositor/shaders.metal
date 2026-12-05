@@ -67,7 +67,27 @@ fragment float4 quad_mask_fragment(VOut in [[stage_in]], texture2d<float> conten
 // line or a blurred backdrop runs on the GPU instead of three box passes over the CPU bitmap.
 fragment float4 blur_fragment(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]],
                               constant Uniforms &u [[buffer(0)]]) {
-  constexpr sampler lin(coord::normalized, filter::linear, address::clamp_to_edge);
+  constexpr sampler lin(coord::normalized, filter::linear, address::clamp_to_edge);  float2 texel = float2(1.0f / max(u.params.y, 1.0f), 1.0f / max(u.params.z, 1.0f));
+  float2 dir = float2(1.0f - u.blur.x, u.blur.x);
+  int taps = (int)u.blur.y;
+  if (taps < 1) return tex.sample(lin, in.uv);
+  // The kernel is symmetric and comes from the host: one fetch per tap either side, weighted.
+  float4 sum = tex.sample(lin, in.uv) * u.w[0];
+  float wsum = u.w[0];
+  for (int i = 1; i <= taps; i++) {
+    float w = u.w[i];
+    sum += tex.sample(lin, in.uv + dir * texel * float(i)) * w;
+    sum += tex.sample(lin, in.uv - dir * texel * float(i)) * w;
+    wsum += 2.0f * w;
+  }
+  return sum / wsum;
+}
+
+// The same Gaussian for a filtered group's own layer: outside the layer is transparent, as the
+// CG filter bitmap is, so a blur at the edge fades instead of extending the last row outward.
+fragment float4 blur_group_fragment(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]],
+                                    constant Uniforms &u [[buffer(0)]]) {
+  constexpr sampler lin(coord::normalized, filter::linear, address::clamp_to_zero);
   float2 texel = float2(1.0f / max(u.params.y, 1.0f), 1.0f / max(u.params.z, 1.0f));
   float2 dir = float2(1.0f - u.blur.x, u.blur.x);
   int taps = (int)u.blur.y;
@@ -142,7 +162,6 @@ fragment float4 backdrop_fragment(VOut in [[stage_in]], texture2d<float> tex [[t
   o = clamp(o, 0.0f, 1.0f);
   return float4(o.rgb * o.a, o.a) * u.tint * u.params.x;
 }
-
 // A canvas fill an implicit shape describes: a rect or an oval. The host sends one per shape in one
 // vertex buffer, and each shape is a quad over its device-space bounds, padded by a pixel and a
 // half so the edge's coverage ramp has room. The fragment converts the interpolated local point to
@@ -697,6 +716,24 @@ fragment float4 ui_image_fragment(UiImageOut in [[stage_in]],
               ui_rect_coverage(float4(cl.rect[0], cl.rect[1], cl.rect[2] - cl.rect[0],
                                       cl.rect[3] - cl.rect[1]), in.pos.xy);
   return c * in.tint * cov;
+}
+
+// A mask group: the content's texels cut by the mask image's alpha, both sampled at the same
+// point of the same box, then composited as the image quad's tint and clip say.
+fragment float4 ui_mask_fragment(UiImageOut in [[stage_in]],
+                                 const device GpuClip *clips [[buffer(2)]],
+                                 texture2d<float> content [[texture(0)]],
+                                 texture2d<float> mask [[texture(1)]]) {
+  float2 u = (in.local - in.box.xy) / max(in.box.zw, float2(1e-6f));
+  float2 uv = in.src_uv.xy + u * (in.src_uv.zw - in.src_uv.xy);
+  constexpr sampler nearest_s(coord::normalized, filter::nearest, address::clamp_to_edge);
+  float4 c = content.sample(nearest_s, uv);
+  float m = mask.sample(nearest_s, uv).a;
+  GpuClip cl = clips[in.clip_id];
+  float cov = ui_rect_coverage(in.rect_dev, in.pos.xy) *
+              ui_rect_coverage(float4(cl.rect[0], cl.rect[1], cl.rect[2] - cl.rect[0],
+                                      cl.rect[3] - cl.rect[1]), in.pos.xy);
+  return c * in.tint * (m * cov);
 }
 
 // ---------------------------------------------------------------------------
