@@ -7,7 +7,7 @@ import { viewport, absolutePosition } from "../layout.ts";
 import { hostOpen, hostViewWidth, hostViewHeight, hostSnapshot, hostSnapshotComposited, hostTitle, hostMenuSpec, hostWindowSetHidden, hostWindowSetFrame, hostPoll, hostImagesSettled, EV_NONE, KEY_TEXT, KEY_BACKSPACE, KEY_ENTER, KEY_LEFT, KEY_RIGHT, KEY_UP, KEY_DOWN, KEY_HOME, KEY_END, KEY_ESCAPE, KEY_TAB, KEY_DELETE, KEY_SELECT_ALL, KEY_COPY, KEY_CUT, KEY_PASTE, MOD_META, MOD_SHIFT, MOD_ALT, MOD_CTRL } from "../host.ts";
 import { imagesDecoding, pumpImages } from "../images.ts";
 import { dispatchLoad, messageDelivered, reportUncaughtError, requestQuit, runFrameCallbacks, windowBlurred, windowFocused, windowResized } from "../window.ts";
-import { setClock } from "../animation.ts";
+import { now, setClock } from "../animation.ts";
 import { keyDown, keyUp } from "./keyboard.ts";
 import { compositionCancel, compositionEnd, compositionUpdate } from "../composition.ts";
 import { handleHostEvent, hostFrameTick, tick } from "./loop.ts";
@@ -27,11 +27,11 @@ import { recordedProcesses } from "../process-stubs.ts";
 //   NATIVE_STEPS='click #new | type Buy milk | key Enter | hover #add | drag #stage 40 0' NATIVE_SNAPSHOT=out.png ./app
 // Steps go through the same pointer and keyboard paths as real input, and `axpress <selector>` goes
 // through the press an accessibility client's activation runs. `frame <ms>` runs the animation
-// callbacks at a chosen timestamp, and `resize <w> <h>` changes the viewport. `stub <program>
-// <json>` answers a child process's command with fixed stdout, stderr and exit code (installed as
-// the page mounts, before its scripts run), and `processes` prints the calls it recorded. With
-// steps but no snapshot the app still runs them headlessly, then exits instead of leaving a
-// window up.
+// callbacks at a chosen timestamp, `wait <ms>` lets real time pass with a frame per 60 Hz period,
+// and `resize <w> <h>` changes the viewport. `stub <program> <json>` answers a child process's
+// command with fixed stdout, stderr and exit code (installed as the page mounts, before its
+// scripts run), and `processes` prints the calls it recorded. With steps but no snapshot the app
+// still runs them headlessly, then exits instead of leaving a window up.
 
 const KEY_CODES: Map<string, number> = new Map([
   ["Backspace", KEY_BACKSPACE], ["Enter", KEY_ENTER], ["ArrowLeft", KEY_LEFT], ["ArrowRight", KEY_RIGHT],
@@ -354,6 +354,34 @@ function flushMicrotasks(): Promise<void> {
   return new Promise<void>((resolve) => setTimeout(() => resolve(), 0));
 }
 
+/** The display period a headless wait draws at, in ms: 60 Hz. */
+const WAIT_FRAME_MS = 1000 / 60;
+
+/** Waits `ms` of real time for timers and I/O, running a frame for every whole display period it
+ *  covers: the frame clock advances by one period and the animation callbacks run. A remainder
+ *  shorter than a period only lets timers run. */
+async function waitFrames(ms: number): Promise<void> {
+  // Counted rather than subtracted: 100 ms is six periods exactly, which repeated subtraction of
+  // a third-of-a-millisecond fraction rounds down to five.
+  const frames = Math.floor(ms / WAIT_FRAME_MS + 1e-9);
+  const start = now();
+  for (let i = 1; i <= frames; i++) {
+    await new Promise<void>((resolve) => setTimeout(() => resolve(), WAIT_FRAME_MS));
+    const t = start + i * WAIT_FRAME_MS;
+    fadeScrollbars();
+    setClock(t);
+    try {
+      runFrameCallbacks(t);
+    } catch (e) {
+      reportUncaughtError(e);
+    }
+    await flushMicrotasks();
+    frame();
+  }
+  const rest = ms - frames * WAIT_FRAME_MS;
+  if (rest > 0) await new Promise<void>((resolve) => setTimeout(() => resolve(), rest));
+}
+
 async function runSteps(): Promise<void> {
   // Headless time starts at zero; `frame <ms>` moves it, so runs are deterministic.
   setClock(0);
@@ -364,10 +392,14 @@ async function runSteps(): Promise<void> {
   for (const s of steps.split("|")) {
     const step = s.trim();
     // `wait <ms>` lets the run's own timers, network requests and promise work finish before the
-    // next step (or the snapshot); the other steps are instantaneous.
+    // next step (or the snapshot); the other steps are instantaneous. A browser keeps drawing
+    // while time passes, so every display refresh (60 Hz) the wait covers is a frame: the clock
+    // moves on by one period and the animation callbacks run, as a `frame` step runs them. A
+    // requestAnimationFrame loop goes on through a wait, and a snapshot after one shows the
+    // frame the loop drew last.
     if (step.startsWith("wait ")) {
       const ms = Number(step.slice(5).trim());
-      await new Promise<void>((resolve) => setTimeout(() => resolve(), isNaN(ms) ? 0 : ms));
+      await waitFrames(isNaN(ms) ? 0 : ms);
       frame();
       continue;
     }
