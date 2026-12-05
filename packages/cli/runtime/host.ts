@@ -30,6 +30,13 @@ export declare function hostMenuSpec(receive: (spec: string) => void): void;
  * Returns the window's id, or -1 when no window could be opened.
  */
 export declare function hostWindowOpen(url: string, name: string, features: string): number;
+/**
+ * Opens `url` in the application the system has for it — the browser for http and https, the mail
+ * client for mailto — as a link to another site does. The runtime has already refused every other
+ * scheme and every call outside a user gesture. Returns 1 when the system took the URL, 0 when it
+ * did not.
+ */
+export declare function hostOpenExternal(url: string): number;
 /** This window's id, the same number a WindowProxy for it reports. */
 export declare function hostWindowId(): number;
 /** Asks the window `id` to close; 0 is this window. */

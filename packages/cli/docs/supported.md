@@ -1024,9 +1024,13 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   `width`, `height`, `left` and `top`. `window.open()` returns a `WindowProxy` — `closed`, `name`,
   `close()`, `focus()`, `blur()`, `postMessage()` — and `window.opener` and a message's `source` are
   the same kind of handle; a handle reaches the windows the page opened and the window that opened
-  it, and nothing of another window's document. `postMessage` carries JSON data to the window, whose
-  `message` listener gets a `MessageEvent` with `data`, `source` and the app's opaque `"null"`
-  origin. A window has `name`, `close()`, `closed`, `focus()`, `blur()`, `resizeTo()`, `moveTo()`,
+  it, and nothing of another window's document. An `http`, `https` or `mailto` address is another
+  site, which the system's browser or mail client opens from a link or `window.open()` during a
+  user gesture (outside one the call is blocked, and any other scheme is refused); `window.open()`
+  answers a handle, or null under `noopener`/`noreferrer`. `postMessage` carries JSON data to the
+  window, whose `message` listener gets a `MessageEvent` with `data`, `source` and the app's opaque
+  `"null"` origin. A window has `name`, `close()`, `closed`, `focus()`, `blur()`, `resizeTo()`,
+  `moveTo()`,
   `screenX`/`screenY`, `outerWidth`/`outerHeight`, and the Fullscreen API's
   `requestFullscreen()`/`exitFullscreen()` with `document.fullscreenElement` and
   `fullscreenchange`. Its lifecycle events are `focus`, `blur`, `resize`, `move`, `beforeunload`

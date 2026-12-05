@@ -11,6 +11,7 @@
     { "name": "hostMenuSpec", "symbol": "host_menu_spec", "params": [{ "callback": { "id": "spec", "params": ["string"], "returns": "void", "lifetime": "call" } }], "returns": "void" },
 
     { "name": "hostWindowOpen", "symbol": "host_window_open", "params": ["string", "string", "string"], "returns": "i32" },
+    { "name": "hostOpenExternal", "symbol": "host_open_external", "params": ["string"], "returns": "i32" },
     { "name": "hostWindowId", "symbol": "host_window_id", "params": [], "returns": "i32" },
     { "name": "hostWindowClose", "symbol": "host_window_close", "params": ["i32"], "returns": "void" },
     { "name": "hostWindowFocus", "symbol": "host_window_focus", "params": ["i32"], "returns": "void" },
