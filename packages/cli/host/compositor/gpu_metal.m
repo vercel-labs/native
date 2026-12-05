@@ -46,7 +46,7 @@
   uint64_t frameSeq;
   id<MTLCommandBuffer> lastCommandBuffer;
   int lastWidth, lastHeight;
-  int lastStatsDraws, lastStatsInstances, lastStatsFallbacks;
+  int lastStatsDraws, lastStatsInstances, lastStatsFallbacks, lastStatsTracked;
   double lastCpuMs;
   BOOL frameOpen;
   BOOL lastOffscreen;
@@ -158,6 +158,7 @@ int gpu_metal_begin_frame(GpuMetal *m) {
   m->lastStatsDraws = 0;
   m->lastStatsInstances = 0;
   m->lastStatsFallbacks = 0;
+  m->lastStatsTracked = 0;
   m->lastCommandBuffer = nil;
   m->lastOffscreen = NO;
   m->lastCpuMs = 0;
@@ -388,7 +389,10 @@ int gpu_metal_draw_scene(GpuMetal *m, const GpuScene *scene, int target, int pw,
       [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
       instances++;
       m->lastStatsDraws++;
-      if ((im.flags & GPU_IMAGE_TRACKED) != 0u) m->readers[@(im.texture_id)] = cb;
+      if ((im.flags & GPU_IMAGE_TRACKED) != 0u) {
+        m->readers[@(im.texture_id)] = cb;
+        m->lastStatsTracked++;
+      }
     }
     i++;
   }
@@ -423,8 +427,9 @@ int gpu_metal_end_frame(GpuMetal *m) {
     if (cb != nil && cb.GPUStartTime > 0 && cb.GPUEndTime >= cb.GPUStartTime) {
       gpuMs = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
     }
-    fprintf(stderr, "native: gpu_raster: draws=%d instances=%d fallbacks=%d atlas_pages=0 cpu_ms=%.2f gpu_ms=%.2f\n",
-            m->lastStatsDraws, m->lastStatsInstances, m->lastStatsFallbacks, m->lastCpuMs, gpuMs);
+    fprintf(stderr, "native: gpu_raster: draws=%d instances=%d fallbacks=%d tracked=%d atlas_pages=0 cpu_ms=%.2f gpu_ms=%.2f\n",
+            m->lastStatsDraws, m->lastStatsInstances, m->lastStatsFallbacks, m->lastStatsTracked,
+            m->lastCpuMs, gpuMs);
   }
   return 1;
 }

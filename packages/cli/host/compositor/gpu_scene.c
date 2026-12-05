@@ -620,7 +620,13 @@ static int scene_chunk_quads(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c,
       CompRect src;
       int flags = 0;
       int tex = canvas_texture(b, cmd, &src, &flags);
-      if (tex < 0) continue;
+      if (tex < 0) {
+        // No texture to sample (a WebGL canvas without IOSurfaces, NATIVE_GL_SURFACE=0, or a
+        // canvas whose texture could not be made): the canvas is not empty, it is only not
+        // drawable here. Decline the chunk so its CoreGraphics raster draws the canvas bitmap,
+        // as the compositor's own external chunk path does; skipping it would lose the canvas.
+        SCENE_QUADS_DECLINE();
+      }
       // A canvas is drawn at its unsnapped box, as the external chunk path does.
       double dx0 = 0, dy0 = 0, dx1 = 0, dy1 = 0;
       double xs[2] = {cmd->x, cmd->x + cmd->w}, ys[2] = {cmd->y, cmd->y + cmd->h};
@@ -638,6 +644,9 @@ static int scene_chunk_quads(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c,
       gpu_u32 gflags = (gpu_u32)(flags & (GPU_IMAGE_PREMULTIPLY | GPU_IMAGE_OPAQUE |
                                           GPU_IMAGE_LINEAR));
       if (cmd->smooth) gflags |= GPU_IMAGE_LINEAR;
+      // The canvas writes this texture again on its next present, so the frame that samples it
+      // is recorded: before the host overwrites the buffer, gpu_raster_wait_texture waits for it.
+      gflags |= GPU_IMAGE_TRACKED;
       if (!scene_media_image(s, tex, dx0, dy0, dx1 - dx0, dy1 - dy0, &slice, gflags, cmd->size,
                              clip)) {
         SCENE_QUADS_DECLINE();
@@ -775,6 +784,14 @@ int gpu_raster_frame(int target, double scale, int pw, int ph) {
             g_gpu_scene.fallback_count, g_gpu_scene_rasters);
   }
   return 1;
+}
+
+/** Waits until a GPU raster frame still sampling `tex` has completed, so the host can write that
+ *  texture again (a canvas's next present or upload, or a texture it is about to destroy). The
+ *  raster frames record their tracked reads in GpuMetal, apart from the compositor backend's
+ *  own waits, so the canvas paths call this as well as mt_tex_wait_idle. */
+static void gpu_raster_wait_texture(int tex) {
+  if (g_gpu_metal != NULL && tex >= 0) gpu_metal_wait_texture(g_gpu_metal, tex);
 }
 
 void gpu_raster_shutdown(void) {
