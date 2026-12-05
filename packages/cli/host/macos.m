@@ -11874,7 +11874,15 @@ typedef struct {
   int own; // rastered in the layer's own space, so the compositor can move it with a matrix
   int transient; // drawn this frame only: the budget was full, so the tiles are dropped after
   int tex_count;
+  int tile_cap;
   WinTile *tiles;
+  // The 256-pixel cells of the chunk's own raster space that have been rastered, whether or not
+  // their pixels were empty. A scroll can expose a cell outside the frame the paint recorded; the
+  // compositor rasteres the cells the viewport now needs that this list doesn't hold (see
+  // win_fill_visible_tiles).
+  int cover_count;
+  int cover_cap;
+  CompRect *covers;
   CompMatrix raster_m; // the matrix a chunk whose state is baked in was rastered with
   int pending; // this frame queued its raster and has not taken the pixels yet
   unsigned long serial; // the paint the tiles were made in; 0 when the entry has no picture
@@ -11892,6 +11900,42 @@ static WinChunk g_win_chunks[COMP_MAX_LAYERS];
 static int g_win_count = 0;
 static int g_win_tiles = 0;
 static int g_win_empty_tiles = 0; // tiles whose pixels were all transparent, never uploaded
+
+/** The tile budget. `NATIVE_TILE_BUDGET` lets a test cross it with a short page. */
+static int win_tile_budget(void) {
+  static int budget = -1;
+  if (budget < 0) {
+    const char *env = getenv("NATIVE_TILE_BUDGET");
+    budget = env != NULL ? atoi(env) : WIN_TILE_BUDGET;
+    if (budget <= 0) budget = WIN_TILE_BUDGET;
+  }
+  return budget;
+}
+
+/** Whether `NATIVE_TILE_CHECK=1` asks for the host's tile invariants. */
+static int win_tile_check_enabled(void) {
+  static int enabled = -1;
+  if (enabled < 0) {
+    const char *env = getenv("NATIVE_TILE_CHECK");
+    enabled = env != NULL && env[0] == '1' && env[1] == 0;
+  }
+  return enabled;
+}
+
+/** With `NATIVE_TILE_CHECK=1`, compares the counted tiles with the tiles the retained chunks
+ *  hold after the frame's transient chunks were dropped. */
+static void win_check_tile_counter(void) {
+  if (!win_tile_check_enabled()) return;
+  int counted = 0;
+  for (int i = 0; i < g_win_count; i++) {
+    if (!g_win_chunks[i].transient) counted += g_win_chunks[i].tex_count;
+  }
+  if (counted != g_win_tiles) {
+    fprintf(stderr, "native: tile counter mismatch counted=%d budgeted=%d\n", counted, g_win_tiles);
+  } else {
+    fprintf(stderr, "native: tile counter counted=%d budgeted=%d\n", counted, g_win_tiles);
+  }
+}
 
 /** Whether a damaged frame can patch the last picture: the picture has to be there to patch, and
  *  the runtime has to have named what it changed, so the frame is a damage frame and not a full
@@ -11946,8 +11990,13 @@ static void win_drop_tiles(WinChunk *e) {
   if (!e->transient) g_win_tiles -= e->tex_count;
   if (g_win_tiles < 0) g_win_tiles = 0;
   free(e->tiles);
+  free(e->covers);
   e->tiles = NULL;
+  e->covers = NULL;
   e->tex_count = 0;
+  e->tile_cap = 0;
+  e->cover_count = 0;
+  e->cover_cap = 0;
   e->serial = 0;
   e->key = 0;
   e->own = 0;
@@ -12004,20 +12053,69 @@ static void win_pic_show(CompBackend *b, int target, int tex, int pw, int ph) {
   b->vt->present(b);
 }
 
-/** Cuts a chunk's raster into tiles, uploads them, and records where each sits. */
-static int win_upload_tiles(WinChunk *e, const unsigned char *rgba, CompRect ink) {
-  int count = comp_tile_count(ink);
+/** Makes room for `add` more tiles on a chunk. */
+static int win_reserve_tiles(WinChunk *e, int add) {
+  int need = e->tex_count + add;
+  if (need <= e->tile_cap) return 1;
+  int cap = e->tile_cap > 0 ? e->tile_cap : 8;
+  while (cap < need) cap *= 2;
+  WinTile *grown = (WinTile *)realloc(e->tiles, (size_t)cap * sizeof(WinTile));
+  if (grown == NULL) return 0;
+  e->tiles = grown;
+  e->tile_cap = cap;
+  return 1;
+}
+
+/** Records a cell as rastered on a chunk, whether its pixels were empty or not. */
+static int win_cover_add(WinChunk *e, CompRect cell) {
+  if (e->cover_count >= e->cover_cap) {
+    int cap = e->cover_cap > 0 ? e->cover_cap * 2 : 16;
+    CompRect *grown = (CompRect *)realloc(e->covers, (size_t)cap * sizeof(CompRect));
+    if (grown == NULL) return 0;
+    e->covers = grown;
+    e->cover_cap = cap;
+  }
+  e->covers[e->cover_count++] = cell;
+  return 1;
+}
+
+/** Whether a chunk has rastered the 256-pixel cell at `cell`. */
+static int win_covers_tile(const WinChunk *e, CompRect cell) {
+  for (int i = 0; i < e->cover_count; i++) {
+    const CompRect *c = &e->covers[i];
+    if (c->x == cell.x && c->y == cell.y && c->w == cell.w && c->h == cell.h) return 1;
+  }
+  return 0;
+}
+
+/**
+ * Cuts a chunk's raster into tiles, uploads them, and records where each sits. `cover` is the
+ * region the raster was asked for, on the 256-pixel grid: every one of its cells is marked as
+ * rastered, including a cell with no ink, so a later scroll knows what it still has to make.
+ */
+static int win_upload_tiles(WinChunk *e, const unsigned char *rgba, CompRect ink, CompRect cover) {
+  int count = comp_tile_count(cover);
+  // A region is at most the frame: an own-space band past the budget already fell back to the
+  // frame-clamped device-space raster (win_visible_tiles). A frame-sized region past the tile
+  // budget is a transient chunk, which this frame draws and then drops, so it must still upload:
+  // refusing it would leave the chunk blank.
   if (count <= 0) return 0;
-  e->tiles = (WinTile *)calloc((size_t)count, sizeof(WinTile));
-  if (e->tiles == NULL) return 0;
   for (int t = 0; t < count; t++) {
     CompRect tile;
-    if (!comp_tile_at(ink, t, &tile)) break;
+    if (!comp_tile_at(cover, t, &tile)) break;
+    if (rgba == NULL) {
+      win_cover_add(e, tile);
+      continue;
+    }
     int x0 = tile.x > ink.x ? tile.x : ink.x;
     int y0 = tile.y > ink.y ? tile.y : ink.y;
     int x1 = tile.x + tile.w < ink.x + ink.w ? tile.x + tile.w : ink.x + ink.w;
     int y1 = tile.y + tile.h < ink.y + ink.h ? tile.y + tile.h : ink.y + ink.h;
-    if (x1 <= x0 || y1 <= y0) continue;
+    if (x1 <= x0 || y1 <= y0) {
+      // The cell holds no ink: the raster's pixels there are the transparent ones it started with.
+      win_cover_add(e, tile);
+      continue;
+    }
     int w = x1 - x0, h = y1 - y0;
     unsigned char *sub = (unsigned char *)malloc((size_t)w * 4u * (size_t)h);
     if (sub == NULL) continue;
@@ -12040,6 +12138,11 @@ static int win_upload_tiles(WinChunk *e, const unsigned char *rgba, CompRect ink
     }
     if (!any) {
       g_win_empty_tiles++;
+      win_cover_add(e, tile);
+      free(sub);
+      continue;
+    }
+    if (!win_reserve_tiles(e, 1)) {
       free(sub);
       continue;
     }
@@ -12050,10 +12153,22 @@ static int win_upload_tiles(WinChunk *e, const unsigned char *rgba, CompRect ink
       e->tiles[e->tex_count].rect = (CompRect){x0, y0, w, h};
       e->tex_count++;
       if (!e->transient) g_win_tiles++;
+      win_cover_add(e, tile);
     }
     free(sub);
   }
   return e->tex_count;
+}
+
+/** The 256-pixel cells a device-space rect touches, as one rect aligned to their grid. */
+static CompRect tile_aligned(CompRect r) {
+  int count = comp_tile_count(r);
+  if (count <= 0) return (CompRect){0, 0, 0, 0};
+  CompRect first, last;
+  if (!comp_tile_at(r, 0, &first) || !comp_tile_at(r, count - 1, &last)) {
+    return (CompRect){0, 0, 0, 0};
+  }
+  return (CompRect){first.x, first.y, last.x + last.w - first.x, last.y + last.h - first.y};
 }
 
 /**
@@ -12517,12 +12632,30 @@ typedef struct {
   int x, y, w, h;
   int entry;           // the WinChunk the pixels belong to
   uint64_t key;        // what they are a picture of
+  int fill;            // a cell a kept chunk was missing, rather than the chunk's first raster
 } RasterJob;
 
 #define RASTER_MAX_WORKERS 6
 
 static RasterJob g_jobs[COMP_MAX_LAYERS];
 static int g_job_count = 0;
+
+/** With `NATIVE_TILE_CHECK=1`, checks that every queued job's chunk is marked pending, so the
+ *  draw waits for its new cells before using the chunk. */
+static void win_check_fill_pending(void) {
+  if (!win_tile_check_enabled()) return;
+  int checked = 0;
+  for (int j = 0; j < g_job_count; j++) {
+    if (!g_jobs[j].fill) continue;
+    int entry = g_jobs[j].entry;
+    if (entry < 0 || entry >= g_win_count) continue;
+    checked++;
+    if (!g_win_chunks[entry].pending) {
+      fprintf(stderr, "native: tile fill pending unset entry=%d\n", entry);
+    }
+  }
+  if (checked > 0) fprintf(stderr, "native: tile fill pending checked=%d\n", checked);
+}
 static int g_job_next = 0;
 static int g_job_done = 0;
 static int g_job_active = 0;
@@ -12612,12 +12745,22 @@ static void install_raster_jobs(void) {
   for (int j = 0; j < g_job_count; j++) {
     RasterJob *r = &g_jobs[j];
     WinChunk *e = &g_win_chunks[r->entry];
-    if (r->rgba != NULL) {
-      CompRect ink = (CompRect){r->x, r->y, r->w, r->h};
-      e->transient = g_win_tiles + comp_tile_count(ink) > WIN_TILE_BUDGET;
-      win_upload_tiles(e, r->rgba, ink);
+    CompRect ink = r->rgba != NULL ? (CompRect){r->x, r->y, r->w, r->h}
+                                   : (CompRect){0, 0, 0, 0};
+    // A retained chunk getting new tiles can take the cache over budget. Its existing tiles
+    // were counted, so they leave the budget when the chunk becomes transient: they are dropped
+    // with the new ones after this frame, and win_drop_tiles will not count them out again.
+    if (!e->transient && g_win_tiles + comp_tile_count(r->region) > win_tile_budget()) {
+      e->transient = 1;
+      g_win_tiles -= e->tex_count;
+      if (g_win_tiles < 0) g_win_tiles = 0;
+      if (win_tile_check_enabled()) {
+        fprintf(stderr, "native: tile chunk transient entry=%d tiles=%d\n", r->entry, g_win_tiles);
+      }
     }
-    // A chunk with no ink has a picture too: nothing, which the next frame can keep.
+    // A chunk with no ink has a picture too: nothing, which the next frame can keep, and every
+    // cell the raster was asked for counts as rastered either way.
+    win_upload_tiles(e, r->rgba, ink, r->region);
     e->serial = g_paint_serial;
     e->key = r->key;
     e->pending = 0;
@@ -12625,6 +12768,105 @@ static void install_raster_jobs(void) {
     r->rgba = NULL;
   }
   g_job_count = 0;
+}
+
+/**
+ * The cells of an own-space chunk's raster the frame shows through the chunk's current matrix,
+ * aligned to the 256-pixel grid. The chunk's box is in its own space, so the frame's rect is
+ * mapped back through the matrix: a scroll moves the box's visible part without moving the box.
+ * Answers 0 for a chunk with nothing in the frame, -1 for a visible band larger than the tile
+ * budget, and -2 when the question does not apply (a rotated chunk or a zero scale); the last two
+ * mean the chunk must be rastered flat in device space.
+ */
+static int win_visible_tiles(const CompWalkChunk *c, int pw, int ph, double scale, CompRect *out) {
+  if (c->bw <= 0 || c->bh <= 0 || pw <= 0 || ph <= 0) return 0;
+  double sx = c->m.m[0], sy = c->m.m[5], tx = c->m.m[12], ty = c->m.m[13];
+  if (fabs(c->m.m[1]) > 1e-6 || fabs(c->m.m[4]) > 1e-6 || sx <= 1e-6 || sy <= 1e-6) return -2;
+  CompRect screen = {0, 0, pw, ph};
+  for (int k = 0; k < c->clip_count; k++) {
+    const CompWalkClip *cl = &c->clips[k];
+    if (cl->r > 0 || cl->x != (double)(int)cl->x || cl->y != (double)(int)cl->y ||
+        cl->w != (double)(int)cl->w || cl->h != (double)(int)cl->h) {
+      // A rounded or off-grid clip can crop the visible band without changing the cells it
+      // needs; the whole frame over-asks at worst, and the clip still cuts the draw.
+      continue;
+    }
+    CompRect r = {(int)cl->x, (int)cl->y, (int)cl->w, (int)cl->h};
+    int x0 = screen.x > r.x ? screen.x : r.x;
+    int y0 = screen.y > r.y ? screen.y : r.y;
+    int x1 = screen.x + screen.w < r.x + r.w ? screen.x + screen.w : r.x + r.w;
+    int y1 = screen.y + screen.h < r.y + r.h ? screen.y + screen.h : r.y + r.h;
+    screen = (CompRect){x0, y0, x1 > x0 ? x1 - x0 : 0, y1 > y0 ? y1 - y0 : 0};
+  }
+  if (screen.w <= 0 || screen.h <= 0) return 0;
+  // The part of the chunk's own box the frame shows, in the raster's device-pixel space.
+  double vx0 = (screen.x - tx) / sx, vx1 = (screen.x + screen.w - tx) / sx;
+  double vy0 = (screen.y - ty) / sy, vy1 = (screen.y + screen.h - ty) / sy;
+  double cx0 = c->bx, cy0 = c->by, cx1 = c->bx + c->bw, cy1 = c->by + c->bh;
+  if (vx0 < cx0) vx0 = cx0;
+  if (vy0 < cy0) vy0 = cy0;
+  if (vx1 > cx1) vx1 = cx1;
+  if (vy1 > cy1) vy1 = cy1;
+  if (vx1 <= vx0 || vy1 <= vy0) return 0;
+  int wx0 = (int)floor(vx0 * scale) - 1, wy0 = (int)floor(vy0 * scale) - 1;
+  int wx1 = (int)ceil(vx1 * scale) + 1, wy1 = (int)ceil(vy1 * scale) + 1;
+  CompRect want = tile_aligned((CompRect){wx0, wy0, wx1 - wx0, wy1 - wy0});
+  if (want.w <= 0 || want.h <= 0) return 0;
+  // A tiny positive scale maps the viewport to an enormous span of the chunk's own space; its
+  // tiles would be millions of cells for a picture no bigger than the window. Past the tile
+  // budget the chunk falls back to a flat device-space raster (see the layer's own-space
+  // decision), so nothing enumerates those cells.
+  if (comp_tile_count(want) > win_tile_budget()) return -1;
+  *out = want;
+  return 1;
+}
+
+/**
+ * Queues a raster for each 256-pixel cell the frame now shows that a kept own-space chunk has
+ * not made yet. A scroll moves the chunk's transform without changing its commands, so its tiles
+ * are kept and drawn at the new offset; the band the scroll exposed has no tile, and the display
+ * list still holds its commands (a scroll layer records all of its content). Rastering just that
+ * band is what makes a scroll cost the newly exposed pixels rather than the scrollport.
+ */
+static void win_fill_visible_tiles(int entry, const CompWalkChunk *c, int pw, int ph,
+                                   double scale, uint64_t key) {
+  WinChunk *e = &g_win_chunks[entry];
+  // A keyless chunk (a canvas) is kept only within the paint that rastered it; inside that paint
+  // its commands still say what it shows, so a cell the viewport exposes can be made from them.
+  if ((key == 0 && e->serial != g_paint_serial) || !e->own || e->ext || e->pending ||
+      e->serial == 0 || c->count <= 0 || c->full || c->bw <= 0 || c->bh <= 0 ||
+      pw <= 0 || ph <= 0) {
+    return;
+  }
+  CompRect want;
+  CompWalkChunk baked;
+  CompRect scissor;
+  int has_scissor = 0;
+  if (win_visible_tiles(c, pw, ph, scale, &want) != 1 ||
+      !own_space_clips(c, scale, &baked, &scissor, &has_scissor)) {
+    return;
+  }
+  int count = comp_tile_count(want);
+  if (count > win_tile_budget()) return;
+  int queued = 0;
+  for (int t = 0; t < count && g_job_count < COMP_MAX_LAYERS; t++) {
+    CompRect cell;
+    if (!comp_tile_at(want, t, &cell) || win_covers_tile(e, cell)) continue;
+    RasterJob *job = &g_jobs[g_job_count++];
+    job->chunk = baked;
+    job->m = comp_matrix_scale((float)scale, (float)scale);
+    job->clips = 1;
+    job->region = cell;
+    job->rgba = NULL;
+    job->x = job->y = job->w = job->h = 0;
+    job->entry = entry;
+    job->key = key;
+    job->fill = 1;
+    queued = 1;
+  }
+  // The frame must wait for this chunk's new cells before drawing it: its existing tiles cover
+  // only the old viewport, and drawing now would leave the exposed band empty.
+  if (queued) e->pending = 1;
 }
 
 // What a chunk's tiles are a picture of. A chunk's place in the walk and the command index it
@@ -12746,6 +12988,8 @@ static uint64_t chunk_key(const CompWalkChunk *c, int own, const CompMatrix *ras
 }
 
 // The GPU rasterizer's scene builder sees the display list and the chunk rasterer above.
+#include "compositor/gpu_atlas.c"
+#include "compositor/gpu_text_mac.m"
 #include "compositor/gpu_scene.c"
 
 // --- GPU canvas: drawing a batch --------------------------------------------------------------
@@ -13367,7 +13611,9 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
       CompWalkChunk baked;
       CompRect scissor;
       int has_scissor = 0;
-      if (!own_space_clips(c, scale, &baked, &scissor, &has_scissor) || chunk_has_layer_ref(c)) {
+      CompRect visible;
+      if (!own_space_clips(c, scale, &baked, &scissor, &has_scissor) || chunk_has_layer_ref(c) ||
+          c->full || win_visible_tiles(c, pw, ph, scale, &visible) < 0) {
         g_layer_own[c->list_id] = 0;
       }
     }
@@ -13397,7 +13643,7 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
         }
       }
       int own = c->list_id >= 0 && c->list_id < MAX_LAYERS && g_layer_own[c->list_id] &&
-                clips && c->count > 0 && !chunk_has_layer_ref(c);
+                clips && c->count > 0 && !c->full && !chunk_has_layer_ref(c);
       CompMatrix raster_m = own ? device : c->m;
       // A chunk in its own space is rastered with the clips own_space_clips baked; any other with
       // its clips as they are, in device pixels.
@@ -13456,12 +13702,43 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
       job->chunk = *rc;
       job->m = raster_m;
       job->clips = 1;
-      job->region = chunk_region(c, &job->m, pw, ph);
+      // A raster is asked for whole tile cells: a scroll that later exposes the rest of an edge
+      // cell finds it already made, so the cell is a unit the cache can count as done. An
+      // own-space chunk's cells are the part of its box the frame shows through its matrix, which
+      // already has the scroll or transform in it.
+      CompRect visible;
+      int vis = own ? win_visible_tiles(c, pw, ph, scale, &visible) : 0;
+      if (vis > 0) {
+        job->region = visible;
+      } else {
+        if (own && vis == 0) {
+          // Nothing of the chunk is in the frame: no raster this frame. A later scroll fills the
+          // cells it exposes from the chunk's commands (win_fill_visible_tiles).
+          g_job_count--;
+          e->serial = g_paint_serial;
+          continue;
+        }
+        if (own) {
+          // The visible band was past the tile budget: raster the chunk flat, in device space.
+          e->own = 0;
+          e->raster_m = c->m;
+          job->chunk = *c;
+          job->m = c->m;
+        }
+        job->region = tile_aligned(chunk_region(c, &job->m, pw, ph));
+      }
       job->rgba = NULL;
       job->entry = i;
       job->key = key;
+      job->fill = 0;
       e->pending = 1;
     }
+    // A kept chunk whose transform moved shows cells the paint never rastered: make just those.
+    for (int i = 0; i < n; i++) {
+      if (g_win_chunks[i].pending) continue;
+      win_fill_visible_tiles(i, &walk->chunks[i], pw, ph, scale, g_win_keys[i]);
+    }
+    win_check_fill_pending();
     // The last frame's pictures that no chunk of this one is: their textures go.
     for (int j = 0; j < prev_count; j++) {
       if (!g_win_prev_used[j]) win_drop_tiles(&g_win_prev[j]);
@@ -13588,6 +13865,7 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
   for (int i = 0; chunked && i < g_win_count; i++) {
     if (g_win_chunks[i].transient) win_drop_tiles(&g_win_chunks[i]);
   }
+  if (chunked) win_check_tile_counter();
   if (g_win_stats) {
     int group = chunked ? 0 : comp_walk_group_count();
     for (int k = 0; k < group && k < 6; k++) {

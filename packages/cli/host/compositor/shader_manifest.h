@@ -69,6 +69,11 @@ static const NativeShaderPipeline kNativeShaderPipelines[] = {
   // Stage E: linear, radial and conic gradients over a clipped tile.
   { "ui_gradient", "ui_gradient_vertex", "ui_gradient_fragment", MTLPixelFormatBGRA8Unorm,
     MTLPixelFormatInvalid, 1, NativeShaderBlendPremultiplied },
+  // The GPU rasterizer's text: one quad an atlas glyph, monochrome coverage or colour BGRA.
+  { "ui_glyph_mono", "ui_glyph_vertex", "ui_glyph_mono_fragment", MTLPixelFormatBGRA8Unorm,
+    MTLPixelFormatInvalid, 1, NativeShaderBlendPremultiplied },
+  { "ui_glyph_color", "ui_glyph_vertex", "ui_glyph_color_fragment", MTLPixelFormatBGRA8Unorm,
+    MTLPixelFormatInvalid, 1, NativeShaderBlendPremultiplied },
 };
 
 #define NATIVE_SHADER_PIPELINE_COUNT (sizeof(kNativeShaderPipelines) / sizeof(kNativeShaderPipelines[0]))
