@@ -246,7 +246,9 @@ export function noteScrollBarFill(el: Node, handle: number, color: number, visib
  */
 export function setScrollBarVisible(el: Node, visible: boolean): boolean {
   const r = scrollRecords.get(el);
-  if (r === undefined || !r.full) return false;
+  // A scroller that left the document while its bar was up has no geometry to name any more;
+  // the fade is dropped, and the next paint has no bar for it (WPT pages remove scrolled nodes).
+  if (r === undefined || !r.full || !el.isConnected) return false;
   if (r.barVFill < 0 && r.barHFill < 0) return false;
   let changed = false;
   if (r.barVFill >= 0 && r.barVShown !== visible) {

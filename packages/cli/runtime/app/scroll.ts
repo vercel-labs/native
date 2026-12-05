@@ -119,6 +119,8 @@ export function fadeScrollbars(): void {
   const still: Node[] = [];
   for (const el of active) {
     if (el.lastScroll < -1e8) continue;
+    // A scroller removed from the page keeps no geometry: there is no bar left to fade.
+    if (!el.isConnected) continue;
     if (now - el.lastScroll > SCROLLBAR_VISIBLE_MS) {
       el.lastScroll = -1e9;
       // `overflow: scroll` keeps its bar: only a bar that fades may be faded. The paint draws
