@@ -11569,6 +11569,18 @@ static int metal_cmd_view(void *ctx, int list_id, int index, CompCmdView *out) {
       out->simple = spec.count == 0 && spec.bcount == 0 && spec.blend == 0;
       // A backdrop filter shows the pixels behind it, so a mask that holds one stays whole.
       out->backdrop = spec.bcount != 0;
+      // A blend group's result depends on the page behind it, which its own commands don't hold.
+      out->blend = spec.blend != 0;
+      // A filter paints its region past the boxes inside it: the border box grown as the
+      // transparency layer's ink is (see ink_range), so a chunk's raster covers the whole result.
+      if (spec.count > 0) {
+        double grow_x = c->w * 0.1 + 12, grow_y = c->h * 0.1 + 12;
+        out->x = c->x - grow_x;
+        out->y = c->y - grow_y;
+        out->w = c->w + 2 * grow_x;
+        out->h = c->h + 2 * grow_y;
+        out->boxed = 1;
+      }
       return 1;
     }
     case CMD_UNCLIP:
