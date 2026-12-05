@@ -848,6 +848,11 @@ export function frame(): void {
   deliverIntersectionObservers();
   const root = document.documentElement;
   if (dirty.paint || dirty.layout || dirty.style) {
+    // A composited change may have named rectangles already this frame — a scrollbar fading or
+    // coming back, a scroll's scrollport. A paint that happens anyway replaces the retained list,
+    // so it has to record those rectangles too; otherwise the picture keeps the old pixels there
+    // (a faded bar stays visible until something else repaints it).
+    const composited = compositeDamage.rects.slice();
     const painted = frameClock();
     beginDamageFrame();
     computeDamage();
@@ -861,6 +866,9 @@ export function frame(): void {
         addBackdropDamage(extra, pendingElements(), []);
         if (!addDamageRects(extra)) markDamageFull("composite-overflow");
       }
+    }
+    if (!damage.full && composited.length > 0 && !addDamageRects(composited)) {
+      markDamageFull("composite-overflow");
     }
     if (damage.full) {
       paintRoot(root);
