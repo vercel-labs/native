@@ -230,6 +230,16 @@ const EXAMPLES: { [name: string]: Example } = {
     steps: "frame 0 | frame 16 | click #album-still-harbor | frame 500 | click #track-still-harbor-1 | frame 1000 | print #now-playing",
     want: ["Still Harbor · Marlow Vane"],
   },
+  cutline: {
+    open: "frame 0 | frame 16 | wait 800 | frame 32",
+    // The playhead's opening move runs from the frame clock alone (it doesn't wait for the shots
+    // to decode), and the check reads only what the frame callback writes: the timecode and the
+    // clip under the playhead. Twenty seconds on it has come to rest four seconds of film later,
+    // on the same shot. R replays the move, but an r typed into the Speed field belongs to the
+    // field; pressed outside it, the playhead goes back to the start.
+    steps: "frame 0 | frame 16 | print #digits | frame 600 | frame 20000 | frame 20016 | print #digits | print #meta | click #speed | type r | frame 20100 | frame 21000 | print #digits | click #export | key r | frame 21100 | print #digits",
+    want: ["42:05", "46:08", "A014 · 24 fps · 6K", "46:08", "42:05"],
+  },
   orbit: {
     open: "frame 0 | frame 16",
     // The page's scroll position selects the chapter and moves the 3D camera; two wheels take it
