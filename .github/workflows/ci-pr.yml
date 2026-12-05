@@ -17,7 +17,8 @@ permissions:
   actions: read
 
 concurrency:
-  group: ci-pr-${{ github.event.pull_request.number || github.ref }}
+  # One group per pull request: a newer commit cancels the older run of the same PR only.
+  group: ci-pr-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -99,11 +100,17 @@ jobs:
     needs: plan
     if: needs.plan.outputs.mode != 'skip'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    # The pure-Node and C suite is the long step: across the last 16 pull request runs the job
+    # ran 8.1 minutes at its fastest and 12.9 at its longest, and runs cut at the old
+    # ten-minute cap were still working. Twenty minutes is half again the 12.9-minute run.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          # Full depth fetched every origin branch, history this job never reads: the coverage
+          # check below fetches the two commits it compares. One shallow ref leaves the tests
+          # and builds unchanged.
+          fetch-depth: 1
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
@@ -122,12 +129,15 @@ jobs:
       - name: Check example coverage
         working-directory: packages/cli
         env:
-          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          MERGE_BASE: ${{ needs.plan.outputs.merge_base }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          git fetch --no-tags origin "$BASE_REF"
-          if git rev-parse -q --verify HEAD^2 >/dev/null; then PR_HEAD=HEAD^2; else PR_HEAD=HEAD; fi
-          MERGE_BASE=$(git merge-base "origin/$BASE_REF" "$PR_HEAD")
-          git diff --name-only "$MERGE_BASE" "$PR_HEAD" > "$RUNNER_TEMP/changed.txt"
+          # The plan computed the merge base against the base branch. Fetch just that commit and
+          # the pull request head, each at depth one: the shallow checkout above has neither the
+          # base branch's history nor the head's, and the check only needs the two trees.
+          git fetch --no-tags --depth=1 origin "$MERGE_BASE"
+          git fetch --no-tags --depth=1 origin "refs/pull/$PR_NUMBER/head:refs/remotes/pull/head"
+          git diff --name-only "$MERGE_BASE" refs/remotes/pull/head > "$RUNNER_TEMP/changed.txt"
           node scripts/example-coverage.ts --base "$MERGE_BASE" --changed "$RUNNER_TEMP/changed.txt"
       - run: pnpm turbo run typecheck
       - run: pnpm turbo run lint
@@ -144,7 +154,10 @@ jobs:
     needs: plan
     if: (needs.plan.outputs.mode == 'pr' || needs.plan.outputs.mode == 'full') && needs.plan.outputs.unit_any == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # The slowest shards compile twelve test files. Across the last 16 pull request runs the
+    # shards that finished took 1.0-21.1 minutes, and shards cut at the twenty-five-minute cap
+    # were still compiling. Thirty-five minutes is half again the 21.1-minute shard.
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -175,7 +188,7 @@ jobs:
           path: ${{ runner.temp }}/scriptc-cache
           key: scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}
           restore-keys: |
-            scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-
+            scriptc-${{ runner.os }}-
       - name: Run this shard's compiled tests
         working-directory: packages/cli
         env:
@@ -189,7 +202,11 @@ jobs:
     needs: plan
     if: (needs.plan.outputs.mode == 'pr' || needs.plan.outputs.mode == 'full') && needs.plan.outputs.wpt_any == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # Across the last 16 pull request runs the shards that finished took 15.3-27.0 minutes
+    # (median 21.4, p90 24.1), while shards cut at the thirty-minute cap had not finished.
+    # Forty-five minutes is half again the thirty-minute cap and leaves the slowest observed
+    # shard room. The cap still bounds the lane: a timeout cancels it and fails ci-pr.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -229,7 +246,7 @@ jobs:
           path: ${{ runner.temp }}/scriptc-cache
           key: scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}
           restore-keys: |
-            scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-
+            scriptc-${{ runner.os }}-
       # The gate and its helpers come from the base branch, as the plan's selection does: a pull
       # request that edits scripts/ci cannot change what checks it. A file the pull request adds
       # under scripts/ci is left in place, so a helper it needs still runs. Workflow edits are not
@@ -243,18 +260,15 @@ jobs:
           git fetch --no-tags --depth=1 origin "refs/heads/$BASE_REF:refs/remotes/origin/$BASE_REF"
           git checkout "origin/$BASE_REF" -- scripts/ci
       - name: Fetch the latest WPT baselines
-        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p "$RUNNER_TEMP/wpt-baseline"
-          for prefix in wpt-results-linux wpt-chrome-baseline; do
-            id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" \
-              --jq "[.artifacts[] | select(.name | startswith(\"$prefix\"))][0].id")
-            [ -n "$id" ] || continue
-            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/$prefix.zip"
-            unzip -q -o "$RUNNER_TEMP/$prefix.zip" -d "$RUNNER_TEMP/wpt-baseline"
-          done
+          node scripts/ci/wpt-baseline.mjs --repo "$GITHUB_REPOSITORY" --branch next \
+            --workflow ci-next.yml --prefix wpt-results-linux --name wpt-results-linux.json \
+            --out "$RUNNER_TEMP/wpt-baseline"
+          node scripts/ci/wpt-baseline.mjs --repo "$GITHUB_REPOSITORY" --branch next \
+            --workflow ci-next.yml --prefix wpt-chrome-baseline --out "$RUNNER_TEMP/wpt-baseline" --optional
       - name: Run this shard of WPT
         working-directory: packages/cli
         env:
@@ -283,7 +297,11 @@ jobs:
     needs: plan
     if: needs.plan.outputs.examples_any == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # One example per shard, built from cold in release mode. Shards that completed ran 9.0
+    # minutes at their fastest and 34.2 at their longest across the last 16 pull request runs,
+    # and a shard cut at the thirty-five-minute cap had not finished. Fifty minutes is about
+    # half again the 34.2-minute shard.
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
@@ -332,7 +350,7 @@ jobs:
           path: ${{ runner.temp }}/scriptc-cache
           key: scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}
           restore-keys: |
-            scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-
+            scriptc-${{ runner.os }}-
       - name: Build and run this shard's examples
         working-directory: packages/cli
         env:
