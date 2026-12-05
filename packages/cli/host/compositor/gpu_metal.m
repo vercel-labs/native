@@ -47,7 +47,7 @@
   uint64_t frameSeq;
   id<MTLCommandBuffer> lastCommandBuffer;
   int lastWidth, lastHeight;
-  int lastStatsDraws, lastStatsInstances, lastStatsFallbacks;
+  int lastStatsDraws, lastStatsInstances, lastStatsFallbacks, lastStatsTracked;
   double lastCpuMs;
   BOOL frameOpen;
   BOOL lastOffscreen;
@@ -160,6 +160,7 @@ int gpu_metal_begin_frame(GpuMetal *m) {
   m->lastStatsDraws = 0;
   m->lastStatsInstances = 0;
   m->lastStatsFallbacks = 0;
+  m->lastStatsTracked = 0;
   m->lastCommandBuffer = nil;
   m->lastOffscreen = NO;
   m->lastCpuMs = 0;
@@ -310,9 +311,23 @@ int gpu_metal_draw_scene(GpuMetal *m, const GpuScene *scene, int target, int pw,
   int instances = 0;
   for (int i = 0; i < scene->draw_count;) {
     const GpuDraw *draw = &scene->draws[i];
+    // Every draw names a slot the scene builder published. An unknown kind or an index outside
+    // the scene's arrays means the scene is inconsistent: encode nothing, and the frame takes the
+    // existing replay, rather than reading a draw the builder never filled in.
+    if (draw->kind != GPU_BATCH_QUAD && draw->kind != GPU_BATCH_GRADIENT &&
+        draw->kind != GPU_BATCH_POLY && draw->kind != GPU_BATCH_IMAGE) {
+      [enc endEncoding];
+      return 0;
+    }
     if (draw->kind == GPU_BATCH_QUAD) {
       int run = 0;
       while (i + run < scene->draw_count && scene->draws[i + run].kind == GPU_BATCH_QUAD) run++;
+      for (int r = 0; r < run; r++) {
+        if ((size_t)scene->draws[i + r].index >= (size_t)scene->quad_count) {
+          [enc endEncoding];
+          return 0;
+        }
+      }
       ringBuf = gpu_ring_alloc(m, sizeof(GpuQuad) * (size_t)run, &ringOff);
       if (ringBuf == nil) { [enc endEncoding]; return 0; }
       unsigned char *dst = (unsigned char *)ringBuf.contents + ringOff;
@@ -336,6 +351,10 @@ int gpu_metal_draw_scene(GpuMetal *m, const GpuScene *scene, int target, int pw,
       continue;
     }
     if (draw->kind == GPU_BATCH_GRADIENT) {
+      if ((size_t)draw->index >= (size_t)scene->gradient_count) {
+        [enc endEncoding];
+        return 0;
+      }
       ringBuf = gpu_ring_alloc(m, sizeof(GpuGradient), &ringOff);
       if (ringBuf == nil) { [enc endEncoding]; return 0; }
       GpuGradient g = scene->gradients[draw->index];
@@ -379,6 +398,11 @@ int gpu_metal_draw_scene(GpuMetal *m, const GpuScene *scene, int target, int pw,
       continue;
     }
     // A fallback span or any later image primitive: one textured quad.
+    // A fallback span or a decoded image: one textured quad.
+    if (draw->kind != GPU_BATCH_IMAGE || (size_t)draw->index >= (size_t)scene->image_count) {
+      [enc endEncoding];
+      return 0;
+    }
     ringBuf = gpu_ring_alloc(m, sizeof(GpuImage), &ringOff);
     if (ringBuf == nil) { [enc endEncoding]; return 0; }
     GpuImage im = scene->images[draw->index];
@@ -395,7 +419,10 @@ int gpu_metal_draw_scene(GpuMetal *m, const GpuScene *scene, int target, int pw,
       [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
       instances++;
       m->lastStatsDraws++;
-      if ((im.flags & GPU_IMAGE_TRACKED) != 0u) m->readers[@(im.texture_id)] = cb;
+      if ((im.flags & GPU_IMAGE_TRACKED) != 0u) {
+        m->readers[@(im.texture_id)] = cb;
+        m->lastStatsTracked++;
+      }
     }
     i++;
   }
@@ -430,8 +457,9 @@ int gpu_metal_end_frame(GpuMetal *m) {
     if (cb != nil && cb.GPUStartTime > 0 && cb.GPUEndTime >= cb.GPUStartTime) {
       gpuMs = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
     }
-    fprintf(stderr, "native: gpu_raster: draws=%d instances=%d fallbacks=%d atlas_pages=0 cpu_ms=%.2f gpu_ms=%.2f\n",
-            m->lastStatsDraws, m->lastStatsInstances, m->lastStatsFallbacks, m->lastCpuMs, gpuMs);
+    fprintf(stderr, "native: gpu_raster: draws=%d instances=%d fallbacks=%d tracked=%d atlas_pages=0 cpu_ms=%.2f gpu_ms=%.2f\n",
+            m->lastStatsDraws, m->lastStatsInstances, m->lastStatsFallbacks, m->lastStatsTracked,
+            m->lastCpuMs, gpuMs);
   }
   return 1;
 }
