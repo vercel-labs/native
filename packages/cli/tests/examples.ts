@@ -314,6 +314,13 @@ const EXAMPLES: { [name: string]: Example } = {
     steps: "frame 0 | frame 16 | print #word-count | click #link-open | frame 16 | click #link-url | type https://example.com | click #link-apply | frame 16 | print #saved",
     want: ["54 words", "Select a word first"],
   },
+  strike: {
+    open: "frame 0 | frame 16",
+    // The feed runs on the frame clock once the canvas font has loaded: the clock in the title bar
+    // ticks and the last price follows the large buy 900 ms in.
+    steps: "frame 0 | wait 100 | frame 16 | print #clock | frame 900 | frame 1300 | frame 1316 | print #clock | print #last",
+    want: ["14:32:47", "14:32:48", "3,483.01"],
+  },
 };
 
 const APP = "../../examples";
