@@ -36,6 +36,7 @@ typedef struct {
   int32_t serial;
   double x, y, w, h, radius; // a clip's or a draw's geometry, in page pixels
   CompMatrix matrix;         // the page-space matrix a transform opens
+  int scroll;                // the transform is a scroll container's translation, not a CSS one
   float alpha;               // an effect group's alpha
   int simple;                // an effect whose only work is that alpha
   int32_t layer;             // the layer a ref paints
@@ -50,6 +51,10 @@ typedef struct {
   // An effect whose filter shows the pixels behind it (a backdrop filter): what it draws depends
   // on the frame around it, so a mask that holds one is not split.
   int backdrop;
+  // An effect group whose chain blends the group with the page behind it (mix-blend-mode): the
+  // backdrop is not in the group's own commands, so a raster of the group alone cannot reproduce
+  // it, and the frame keeps the flat replay.
+  int blend;
 } CompCmdView;
 
 /** How the walker reads a host's display list: the root is list -1, a layer its id. */
@@ -88,6 +93,7 @@ typedef struct {
   CompWalkClip clips[COMP_WALK_CLIPS];
   float alpha;
   int transforms;
+  int scroll_transforms; // how many of `transforms` are scroll translations
   // The box the run's commands draw into, in the run's own space before `m`: what a host rasters
   // instead of a whole surface, so a page with many layers doesn't pay for a surface each.
   double bx, by, bw, bh;
