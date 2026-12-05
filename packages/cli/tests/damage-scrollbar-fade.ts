@@ -60,7 +60,9 @@ const bad: string[] = [];
 for (let run = 0; run < 6; run++) {
   const r = spawnSync(exe, [], {
     encoding: "utf8",
-    env: { ...process.env, NATIVE_STEPS: steps, NATIVE_INCREMENTAL_LAYOUT: "1", NATIVE_VERIFY_DAMAGE: "1", NATIVE_DAMAGE_STATS: "1", NATIVE_FRAME_TIMES: "1" },
+    // No compositor, as in a headless run with no retained picture: the damaged list is painted and
+    // verified instead of the frame falling back to a full paint.
+    env: { ...process.env, NATIVE_STEPS: steps, NATIVE_INCREMENTAL_LAYOUT: "1", NATIVE_COMPOSITOR: "0", NATIVE_VERIFY_DAMAGE: "1", NATIVE_DAMAGE_STATS: "1", NATIVE_FRAME_TIMES: "1" },
   });
   if (r.status !== 0) throw new Error(`run failed\n${r.stderr}`);
   for (const line of r.stderr.split("\n")) {

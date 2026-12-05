@@ -5,6 +5,7 @@ import { Node, Element, Event, document, dispatch, trusted, invalidatePaint } fr
 import { markPaintRects } from "../invalidation.ts";
 import { viewportScrollsX, viewportScrollsY, wheelScrollsX, wheelScrollsY } from "../layout/box-model.ts";
 import { hitTest } from "../paint.ts";
+import { scrollbarStripRects, setScrollBarVisible } from "../compositor.ts";
 import { SCROLLBAR_VISIBLE_MS } from "../../shared/props.ts";
 import { dispatchWindow } from "../window.ts";
 import { pointer, updateHover } from "./pointer.ts";
@@ -120,10 +121,18 @@ export function fadeScrollbars(): void {
     if (el.lastScroll < -1e8) continue;
     if (now - el.lastScroll > SCROLLBAR_VISIBLE_MS) {
       el.lastScroll = -1e9;
-      // The bar is drawn inside its own box: repaint that box, not the page around it.
+      // Fade the bar by taking its painted fill's alpha, so the frame composites and the page's
+      // retained list (and any scroll that is compositing) is untouched. Only when that list
+      // can't answer does the bar's own strip get painted; never the box, and never the page.
       if (el instanceof Element) {
-        const box = el.getBoundingClientRect();
-        markPaintRects([[box.left, box.top, box.width, box.height]]);
+        if (!setScrollBarVisible(el, false)) {
+          const strips = scrollbarStripRects(el);
+          if (strips.length > 0) markPaintRects(strips);
+          else {
+            const box = el.getBoundingClientRect();
+            markPaintRects([[box.left, box.top, box.width, box.height]]);
+          }
+        }
       } else invalidatePaint();
     } else still.push(el);
   }

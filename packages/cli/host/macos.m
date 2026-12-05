@@ -2047,6 +2047,15 @@ void host_fill_rect(double x, double y, double w, double h, double radius, uint3
   c->x = x; c->y = y; c->w = w; c->h = h; c->radius = radius; c->color = color;
 }
 
+/** The same fill, reporting the command's handle so a later frame can change its colour (an
+ *  overlay scrollbar made transparent or shown again without repainting the page). */
+int32_t host_fill_rect_indexed(double x, double y, double w, double h, double radius, uint32_t color) {
+  Cmd *c = push_cmd();
+  c->kind = CMD_FILL;
+  c->x = x; c->y = y; c->w = w; c->h = h; c->radius = radius; c->color = color;
+  return c->handle;
+}
+
 // A text-decoration line from x0 to x1, `thickness` tall, whose top edge is `y`. `style` is a
 // TDS_* value: solid, double, dotted, dashed or wavy.
 void host_fill_line(double x0, double x1, double y, double thickness, uint32_t color, double style) {
@@ -8251,6 +8260,15 @@ int32_t host_update_transform(int32_t handle, double a, double b, double cc, dou
   c->p0 = a; c->p1 = b; c->p2 = cc; c->p3 = d;
   c->r[0] = e;
   c->r[1] = f;
+  return 1;
+}
+
+/** Repaints a recorded fill in a new colour: an overlay scrollbar's thumb is faded out and back
+ *  by taking its alpha away and restoring it, with no page paint. */
+int32_t host_update_color(int32_t handle, uint32_t color) {
+  Cmd *c = find_command(handle);
+  if (c == NULL || c->kind != CMD_FILL) return 0;
+  c->color = color;
   return 1;
 }
 

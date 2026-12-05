@@ -422,12 +422,11 @@ function mergeRects(input: number[][]): number[][] | null {
   }
   if (out.length === 0) { mergeReason = "empty"; return null; }
   if (out.length > MAX_RECTS) { mergeReason = "too-many:" + out.length; return null; }
-  let area = 0;
-  for (const r of out) area += r[2] * r[3];
-  if (area >= viewport.w * viewport.h * 0.6) {
-    mergeReason = "too-big:" + Math.round((area * 100) / (viewport.w * viewport.h));
-    return null;
-  }
+  // No area cutoff: the damaged list is clipped to these rectangles and walks past the boxes
+  // they miss, so it never records more than a full paint would, and for a document taller than
+  // the window it records far less. A full paint walks and records every offscreen box, which is
+  // what made a window-sized scroll damage — a scrollport, a fading bar — cost a second on a
+  // long list.
   mergeReason = "ok";
   return out;
 }

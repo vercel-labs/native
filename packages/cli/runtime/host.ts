@@ -126,6 +126,8 @@ export declare function hostSetCursorImage(image: number, x: number, y: number):
 
 export declare function hostBegin(background: number): void;
 export declare function hostFillRect(x: number, y: number, w: number, h: number, radius: number, color: number): void;
+/** The same fill, answering the command's handle so a later frame can change its colour. */
+export declare function hostFillRectIndexed(x: number, y: number, w: number, h: number, radius: number, color: number): number;
 export declare function hostFillRing(x: number, y: number, w: number, h: number, radius: number, lineWidth: number, color: number): void;
 /**
  * A filled polygon, or several as one path: `points` is `x,y x,y x,y` vertices with the path's
@@ -214,6 +216,8 @@ export declare function hostEffectPushIndexed(serial: number, kind: number, x: n
 export declare function hostUpdateTransform(index: number, a: number, b: number, c: number, d: number, e: number, f: number): number;
 /** Sets the alpha of the opacity command at `index`, as hostUpdateTransform does. */
 export declare function hostUpdateOpacity(index: number, alpha: number): number;
+/** Repaints a recorded fill in a new colour; 0 when the command is gone. */
+export declare function hostUpdateColor(index: number, color: number): number;
 export declare function hostEffectPop(): void;
 /**
  * Starts a mask layer over the box (x, y, w, h), the border box in the current user space. What

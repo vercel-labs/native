@@ -1396,6 +1396,15 @@ int32_t host_update_transform(int32_t handle, double a, double b, double c, doub
   return 1;
 }
 
+/** Repaints a recorded fill in a new colour: an overlay scrollbar's thumb is faded out and back
+ *  by taking its alpha away and restoring it, with no page paint. */
+int32_t host_update_color(int32_t handle, uint32_t color) {
+  Cmd *cmd = command_at(handle);
+  if (cmd == NULL || cmd->kind != CMD_FILL) return 0;
+  cmd->color = color;
+  return 1;
+}
+
 int32_t host_update_opacity(int32_t handle, double alpha) {
   Cmd *cmd = command_at(handle);
   if (cmd == NULL || cmd->kind != CMD_EFFECT_PUSH) return 0;
@@ -1424,6 +1433,15 @@ void host_fill_rect(double x, double y, double w, double h, double radius, uint3
   c->h = h;
   c->radius = radius;
   c->color = color;
+}
+
+/** The same fill, reporting the command's handle so a later frame can change its colour (an
+ *  overlay scrollbar made transparent or shown again without repainting the page). */
+int32_t host_fill_rect_indexed(double x, double y, double w, double h, double radius, uint32_t color) {
+  host_fill_rect(x, y, w, h, radius, color);
+  Cmd *cmd = &g_cmds[g_count - 1];
+  cmd->handle = command_handle(cmd);
+  return cmd->handle;
 }
 
 /** A text-decoration line from x0 to x1, `thickness` tall, whose top edge is `y`. */

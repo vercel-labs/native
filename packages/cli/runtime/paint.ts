@@ -6,7 +6,7 @@ import { autoInsetPx } from "../shared/css/anim.ts";
 import { Element, HTMLElement, HTMLCanvasElement, HTMLDialogElement, HTMLVideoElement, HTMLInputElement, HTMLMeterElement, HTMLOptionElement, HTMLProgressElement, HTMLSelectElement, HTMLTextAreaElement, EMPTY_LINE, DOMRect, document, focusState, controlKind, CONTROL_NONE, buttonInputType, isInTopLayer, topLayerElements, rangeStreamSpan, langOf, boxKids, dateKind, dateFieldView, editingHostFor } from "./dom.ts";
 import type { Node, Text, ValueRangeGeometry } from "./dom.ts";
 import { lineHeightPx, fontKey, isFlexContainer, isGridContainer, lastLineAlign, lineAlign, isRtl, isLanesContainer, usedWritingMode } from "./style.ts";
-import { hostBegin, hostCompositorOn, hostDamageBegin, hostDamageCanMerge, hostPresentDamage, hostVerifyDamage, hostClipPushShape, hostFillRect, hostVideoDraw, hostFillLine, hostFillRing, hostFillPoly, hostClipPushPoly, hostFillRoundRect, hostFillRoundRing, hostText, hostTextShadow, hostPresent, hostClipPush, hostClipPushRound, hostClipPop, hostCanvasDraw, hostShadowOuter, hostShadowInset, hostTransformPush, hostTransformPushIndexed, hostStatePop, hostEffectPush, hostEffectPushIndexed, hostEffectPop, hostMaskPop, hostPerspectivePush, hostPerspectivePop, hostLayerPush, hostLayerPop } from "./host.ts";
+import { hostBegin, hostCompositorOn, hostDamageBegin, hostDamageCanMerge, hostPresentDamage, hostVerifyDamage, hostClipPushShape, hostFillRect, hostFillRectIndexed, hostVideoDraw, hostFillLine, hostFillRing, hostFillPoly, hostClipPushPoly, hostFillRoundRect, hostFillRoundRing, hostText, hostTextShadow, hostPresent, hostClipPush, hostClipPushRound, hostClipPop, hostCanvasDraw, hostShadowOuter, hostShadowInset, hostTransformPush, hostTransformPushIndexed, hostStatePop, hostEffectPush, hostEffectPushIndexed, hostEffectPop, hostMaskPop, hostPerspectivePush, hostPerspectivePop, hostLayerPush, hostLayerPop } from "./host.ts";
 import { drawImagePath, orientedImage } from "./images.ts";
 import { viewport, measure, isOutOfFlow, baselineOffset, fontMetrics, textWidth, inputAlignShift, letterSpacingPx, wordSpacingPx, FRAG_TEXT, absolutePosition, containingBlock } from "./layout.ts";
 import { itemTextSpacing, trailingSeparators } from "./layout/inline.ts";
@@ -41,7 +41,7 @@ import type { FilterOp } from "./filters.ts";
 import { paintSelectPopup } from "./select-popup.ts";
 import { willChangeRows } from "../shared/css/willchange.ts";
 import { scrollbarNow } from "./app/scrollbar.ts";
-import { BAR_DRAWN, BAR_FADED, BAR_NONE, clearPending, clearRecorded, noteOpacity, noteOutsideScrollTransform, noteScroll, noteScrollBar, noteScrollBarState, noteTransform, scrollContentPainted, scrollContentRecorded } from "./compositor.ts";
+import { BAR_DRAWN, BAR_FADED, BAR_NONE, clearPending, clearRecorded, noteOpacity, noteOutsideScrollTransform, noteScroll, noteScrollBar, noteScrollBarFill, noteScrollBarState, noteTransform, scrollContentPainted, scrollContentRecorded } from "./compositor.ts";
 import { frameTimes } from "./frame-times.ts";
 
 setPaintBoundsHook(paintBoundsOf);
@@ -3426,7 +3426,7 @@ function scrollbarThumbColor(el: Node): number {
 
 /** The scrollbar thumb down a scroll box's right edge, at the box's scroll position. */
 function paintScrollbarThumb(el: Element, right: number, top: number, view: number, total: number,
-    offset: number, opacity: number): void {
+    offset: number, opacity: number, visible: boolean): void {
   const w = scrollbarThickness(el);
   const track = view - 4;
   const thumb = Math.max(24, (track * view) / total);
@@ -3435,20 +3435,26 @@ function paintScrollbarThumb(el: Element, right: number, top: number, view: numb
   const shift = ((track - thumb) * offset) / (total - view);
   noteScrollBar(el, hostTransformPushIndexed(el.serial, P.PK_SCROLL, 1, 0, 0, 1, 0, shift), false);
   noteScrollThumb(el, right - (w + 3), top + 2 + shift, w, thumb, false);
-  hostFillRect(right - (w + 3), top + 2, w, thumb, w / 2, withOpacity(scrollbarThumbColor(el), opacity));
+  // A faded bar is still recorded, transparent: a scroll or the fade can put its alpha back
+  // through the compositor without repainting the page (compositor.ts, setScrollBarVisible).
+  const color = withOpacity(scrollbarThumbColor(el), opacity);
+  const fill = hostFillRectIndexed(right - (w + 3), top + 2, w, thumb, w / 2, visible ? color : (color & 0xffffff00));
+  noteScrollBarFill(el, fill, color, visible, false);
   hostStatePop();
 }
 
 /** The same thumb along a scroll box's bottom edge, for its horizontal scroll. */
 function paintScrollbarThumbH(el: Element, left: number, bottom: number, view: number, total: number,
-    offset: number, opacity: number): void {
+    offset: number, opacity: number, visible: boolean): void {
   const w = scrollbarThickness(el);
   const track = view - 4;
   const thumb = Math.max(24, (track * view) / total);
   const shift = ((track - thumb) * offset) / (total - view);
   noteScrollBar(el, hostTransformPushIndexed(el.serial, P.PK_SCROLL, 1, 0, 0, 1, shift, 0), true);
   noteScrollThumb(el, left + 2 + shift, bottom - (w + 3), thumb, w, true);
-  hostFillRect(left + 2, bottom - (w + 3), thumb, w, w / 2, withOpacity(scrollbarThumbColor(el), opacity));
+  const color = withOpacity(scrollbarThumbColor(el), opacity);
+  const fill = hostFillRectIndexed(left + 2, bottom - (w + 3), thumb, w, w / 2, visible ? color : (color & 0xffffff00));
+  noteScrollBarFill(el, fill, color, visible, true);
   hostStatePop();
 }
 
@@ -3462,12 +3468,10 @@ function paintScrollbar(el: Element, x: number, y: number, opacity: number): voi
   }
   const alwaysX = el.sv[P.P_OVERFLOW_X] === P.OV_SCROLL;
   const alwaysY = el.sv[P.P_OVERFLOW_Y] === P.OV_SCROLL;
-  if (!alwaysX && !alwaysY && scrollbarNow() - el.lastScroll > P.SCROLLBAR_VISIBLE_MS) {
-    // A faded bar comes back with the next scroll, which only a paint can draw.
-    noteScrollBarState(el, BAR_FADED);
-    return;
-  }
-  noteScrollBarState(el, BAR_DRAWN);
+  // A faded bar is still painted, transparent: it has to be in the display list for a composite
+  // frame to bring it back without a paint (see compositor.ts, setScrollBarVisible).
+  const visible = alwaysX || alwaysY || scrollbarNow() - el.lastScroll <= P.SCROLLBAR_VISIBLE_MS;
+  noteScrollBarState(el, visible ? BAR_DRAWN : BAR_FADED);
   // `overflow: hidden` and `overflow: clip` never show a bar, however far the content reaches.
   const barX = el.sv[P.P_OVERFLOW_X] === P.OV_AUTO || alwaysX;
   const barY = el.sv[P.P_OVERFLOW_Y] === P.OV_AUTO || alwaysY;
@@ -3476,14 +3480,14 @@ function paintScrollbar(el: Element, x: number, y: number, opacity: number): voi
   if (barY && total > view + 0.5) {
     const bt = borderPx(el.sv[P.P_BORDER_TOP_WIDTH]);
     const br = borderPx(el.sv[P.P_BORDER_RIGHT_WIDTH]);
-    paintScrollbarThumb(el, x + el.w - br, y + bt, view, total, el.scrollY, opacity);
+    paintScrollbarThumb(el, x + el.w - br, y + bt, view, total, el.scrollY, opacity, visible);
   }
   const totalW = el.scrollWidth;
   const viewW = el.clientWidth;
   if (barX && totalW > viewW + 0.5) {
     const bl = borderPx(el.sv[P.P_BORDER_LEFT_WIDTH]);
     const bb = borderPx(el.sv[P.P_BORDER_BOTTOM_WIDTH]);
-    paintScrollbarThumbH(el, x + bl, y + el.h - bb, viewW, totalW, el.scrollX, opacity);
+    paintScrollbarThumbH(el, x + bl, y + el.h - bb, viewW, totalW, el.scrollX, opacity, visible);
   }
 }
 
@@ -3501,17 +3505,15 @@ function paintViewportScrollbar(root: Element): void {
     return;
   }
   const always = viewportOverflowX() === P.OV_SCROLL || viewportOverflowY() === P.OV_SCROLL;
-  if (!always && scrollbarNow() - root.lastScroll > P.SCROLLBAR_VISIBLE_MS) {
-    noteScrollBarState(root, BAR_FADED);
-    return;
-  }
-  noteScrollBarState(root, BAR_DRAWN);
+  // As above: a faded viewport bar stays in the list, transparent.
+  const visible = always || scrollbarNow() - root.lastScroll <= P.SCROLLBAR_VISIBLE_MS;
+  noteScrollBarState(root, visible ? BAR_DRAWN : BAR_FADED);
   const total = root.scrollHeight;
   const view = viewport.h;
-  if (scrollsY && total > view + 0.5) paintScrollbarThumb(root, viewport.w, 0, view, total, root.scrollY, 1);
+  if (scrollsY && total > view + 0.5) paintScrollbarThumb(root, viewport.w, 0, view, total, root.scrollY, 1, visible);
   const totalW = root.scrollWidth;
   const viewW = viewport.w;
-  if (scrollsX && totalW > viewW + 0.5) paintScrollbarThumbH(root, 0, viewport.h, viewW, totalW, root.scrollX, 1);
+  if (scrollsX && totalW > viewW + 0.5) paintScrollbarThumbH(root, 0, viewport.h, viewW, totalW, root.scrollX, 1, visible);
 }
 
 /** A display list of only the damaged regions: the page is walked once with a clip made of every
