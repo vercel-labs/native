@@ -246,7 +246,8 @@ function thumbShift(view: number, total: number, offset: number): number {
   if (total <= view) return 0;
   const track = view - 4;
   const thumb = Math.max(24, (track * view) / total);
-  return ((track - thumb) * offset) / (total - view);
+  // Whole pixels, as paint.ts records the thumb's box and move (see paintScrollbarThumb).
+  return Math.round(((track - thumb) * offset) / (total - view));
 }
 
 function recordFor(el: Node): Recorded {
