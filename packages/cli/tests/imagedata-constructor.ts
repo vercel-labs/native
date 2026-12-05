@@ -66,6 +66,23 @@ try {
 }
 console.log("bad-space " + badSpace);
 
+// Chrome converts an explicit height whenever a settings argument follows it: an explicit
+// undefined height with settings is an IndexSizeError, while the same call without settings
+// derives the height. A real height keeps the settings, and these P3 bytes become red in the
+// sRGB canvas while the unlabelled copy keeps its bytes.
+const p3pixels = new Uint8ClampedArray([234, 51, 35, 255]);
+let undefinedSettings = "none";
+try {
+  new ImageData(p3pixels, 1, undefined, { colorSpace: "display-p3" });
+} catch (e) {
+  undefinedSettings = (e as Error).message.split(":")[0];
+}
+console.log("undefined-settings " + undefinedSettings);
+const plain = new ImageData(p3pixels, 1, undefined);
+console.log("plain-height " + plain.width + "x" + plain.height + " " + plain.colorSpace);
+const labelled = new ImageData(p3pixels, 1, 1, { colorSpace: "display-p3" });
+console.log("explicit-height " + labelled.colorSpace);
+
 // The data form's errors: empty or ragged buffers are InvalidStateError, a size the buffer can't
 // fill is IndexSizeError, and a view that isn't a Uint8ClampedArray is a TypeError.
 function kindOf(f: () => void): string {
@@ -90,6 +107,12 @@ ctx.fillRect(0, 0, 2, 1);
 const read = ctx.getImageData(0, 0, 2, 1);
 const copy = new ImageData(read.data, 2, 1);
 console.log("round " + copy.width + "x" + copy.height + " " + copy.data[0] + "," + copy.data[1] + "," + copy.data[2] + "," + copy.data[3]);
+ctx.putImageData(labelled, 2, 0);
+ctx.putImageData(plain, 3, 0);
+const converted = ctx.getImageData(2, 0, 1, 1).data;
+const kept = ctx.getImageData(3, 0, 1, 1).data;
+console.log("explicit-p3 " + converted[0] + "," + converted[1] + "," + converted[2] + "," + converted[3]
+  + " plain-srgb " + kept[0] + "," + kept[1] + "," + kept[2] + "," + kept[3]);
 `;
 
 const dir = mkdtempSync(join(tmpdir(), "native-imagedata-"));
@@ -113,8 +136,12 @@ const EXPECTED = [
   "zero-data InvalidStateError",
   "tuned display-p3 rgba-unorm8",
   "bad-space TypeError",
+  "undefined-settings IndexSizeError",
+  "plain-height 1x1 srgb",
+  "explicit-height display-p3",
   "bounds InvalidStateError InvalidStateError IndexSizeError IndexSizeError TypeError TypeError",
   "round 2x1 255,0,0,255",
+  "explicit-p3 255,0,0,255 plain-srgb 234,51,35,255",
 ];
 
 const got = r.stdout.split("\n").slice(0, -1);

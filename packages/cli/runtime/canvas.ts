@@ -197,6 +197,15 @@ export class ImageData {
     }
     if (!(a instanceof Uint8ClampedArray))
       throw new TypeError("TypeError: the ImageData data must be a Uint8ClampedArray");
+    // Chrome converts an explicit height to an unsigned long whenever one is present: an
+    // undefined height is only an omitted one when no settings argument follows it. Null and any
+    // other non-number convert to 0, which is an IndexSizeError.
+    if (c === undefined) {
+      if (d !== undefined)
+        throw new Error("IndexSizeError: the ImageData height is zero or not a number");
+    } else if (typeof c !== "number") {
+      throw new Error("IndexSizeError: the ImageData height is zero or not a number");
+    }
     const width = b >>> 0;
     const length = a.length;
     if (length === 0) throw new Error("InvalidStateError: the ImageData data is empty");
@@ -207,7 +216,7 @@ export class ImageData {
     const height = pixels / width;
     if (typeof c === "number" && c !== height)
       throw new Error("IndexSizeError: the data length does not match the ImageData size");
-    const opts = settingsOf(typeof c === "number" ? d : (c as ImageDataSettings | undefined));
+    const opts = settingsOf(d);
     this._colorSpace = colorSpaceOf(opts, "srgb");
     this._pixelFormat = pixelFormatOf(opts);
     this._width = width;
