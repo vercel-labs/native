@@ -3610,10 +3610,15 @@ function paintScrollbarThumb(el: Element, right: number, top: number, view: numb
   const thumb = Math.max(24, (track * view) / total);
   // The thumb rides a transform of its own: on a scrolled frame the compositor moves it without
   // painting the page (see compositor.ts, which computes the same shift from the element).
-  const shift = ((track - thumb) * offset) / (total - view);
+  // The thumb's box and its shift are whole pixels, so the paint and a composited move draw it
+  // in the same place: the host snaps an untransformed fill in page space and a transformed one
+  // in device space, and an integer box and move land on the same pixels either way.
+  const len = Math.round(thumb);
+  const start = Math.round(top + 2);
+  const shift = Math.round(((track - thumb) * offset) / (total - view));
   noteScrollBar(el, hostTransformPushIndexed(el.serial, P.PK_SCROLL, 1, 0, 0, 1, 0, shift), false);
-  noteScrollThumb(el, right - (w + 3), top + 2 + shift, w, thumb, false);
-  hostFillRect(right - (w + 3), top + 2, w, thumb, w / 2, withOpacity(scrollbarThumbColor(el), opacity));
+  noteScrollThumb(el, right - (w + 3), start + shift, w, len, false);
+  hostFillRect(right - (w + 3), start, w, len, w / 2, withOpacity(scrollbarThumbColor(el), opacity));
   hostStatePop();
 }
 
@@ -3623,10 +3628,13 @@ function paintScrollbarThumbH(el: Element, left: number, bottom: number, view: n
   const w = scrollbarThickness(el);
   const track = view - 4;
   const thumb = Math.max(24, (track * view) / total);
-  const shift = ((track - thumb) * offset) / (total - view);
+  const len = Math.round(thumb);
+  const start = Math.round(left + 2);
+  const cross = Math.round(bottom - (w + 3));
+  const shift = Math.round(((track - thumb) * offset) / (total - view));
   noteScrollBar(el, hostTransformPushIndexed(el.serial, P.PK_SCROLL, 1, 0, 0, 1, shift, 0), true);
-  noteScrollThumb(el, left + 2 + shift, bottom - (w + 3), thumb, w, true);
-  hostFillRect(left + 2, bottom - (w + 3), thumb, w, w / 2, withOpacity(scrollbarThumbColor(el), opacity));
+  noteScrollThumb(el, start + shift, cross, len, w, true);
+  hostFillRect(start, cross, len, w, w / 2, withOpacity(scrollbarThumbColor(el), opacity));
   hostStatePop();
 }
 
