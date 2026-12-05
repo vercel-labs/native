@@ -36,6 +36,10 @@
 #include "compositor/metal.h"
 #include "compositor/gpu_scene.h"
 #include "compositor/gpu_metal.h"
+
+/** gpu_scene.c: waits for a GPU raster frame still sampling `tex`, so the canvas reuse paths
+ *  below never overwrite a buffer an in-flight frame reads. */
+static void gpu_raster_wait_texture(int tex);
 #include <mach-o/dyld.h>
 #include <pthread.h>
 
@@ -2177,6 +2181,7 @@ typedef struct {
   int state;       // 0 pending, 1 decoded, -1 failed
   CGImageRef img;  // the pixels once state is 1; kept for the life of the process
   int w, h;        // the size it paints at, with its EXIF orientation applied
+  int gpu_tex;     // the GPU rasterizer's texture over the pixels, -1 until it draws one
 } ImageSlot;
 
 static ImageSlot *g_image_slots = NULL;
@@ -2354,6 +2359,7 @@ static int32_t image_slot_new(int w, int h) {
   g_image_slots[id].img = NULL;
   g_image_slots[id].w = w;
   g_image_slots[id].h = h;
+  g_image_slots[id].gpu_tex = -1;
   pthread_mutex_unlock(&g_image_lock);
   return id;
 }
@@ -4824,6 +4830,7 @@ static int gl_surfaces_on(void) {
 static void gl_surfaces_drop(GlCanvas *g) {
   for (int k = 0; k < GL_SURFACES; k++) {
     if (g->surf_mt[k] >= 0 && g_window_backend != NULL) {
+      gpu_raster_wait_texture(g->surf_mt[k]);
       mt_tex_wait_idle(g_window_backend, g->surf_mt[k]);
       g_window_backend->vt->tex_destroy(g_window_backend, g->surf_mt[k]);
     }
@@ -4937,7 +4944,9 @@ static int gl_present_surface(Canvas *c) {
   if (!gl_surfaces_ensure(g, w, h)) return 0;
   int k = (g->surf_cur + 1) % GL_SURFACES;
   // The surface was drawn GL_SURFACES frames ago; the frame that sampled it is normally long done.
+  // Both the compositor's own frames and a GPU raster frame may have sampled it: wait for both.
   if (g->surf_mt[k] >= 0 && g_window_backend != NULL) mt_tex_wait_idle(g_window_backend, g->surf_mt[k]);
+  gpu_raster_wait_texture(g->surf_mt[k]);
   GLint prev_read = 0, prev_draw = 0;
   glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read);
   glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prev_draw);
@@ -12616,6 +12625,7 @@ static int canvas_texture(CompBackend *b, const Cmd *cmd, CompRect *src, int *fl
       // -1, a handle of 0 here can only mean the canvas was made before this ran, so it is left
       // alone rather than destroyed.
       if (cv->tex[k] > 0) {
+        gpu_raster_wait_texture(cv->tex[k]);
         mt_tex_wait_idle(b, cv->tex[k]);
         b->vt->tex_destroy(b, cv->tex[k]);
         cv->tex[k] = -1;
@@ -12627,7 +12637,10 @@ static int canvas_texture(CompBackend *b, const Cmd *cmd, CompRect *src, int *fl
     cv->tex_cur = -1;
     if (cv->tex[0] < 0 || cv->tex[1] < 0) {
       for (int k = 0; k < 2; k++) {
-        if (cv->tex[k] >= 0) b->vt->tex_destroy(b, cv->tex[k]);
+        if (cv->tex[k] >= 0) {
+          gpu_raster_wait_texture(cv->tex[k]);
+          b->vt->tex_destroy(b, cv->tex[k]);
+        }
         cv->tex[k] = -1;
       }
       cv->tex_w = cv->tex_h = 0;
@@ -12643,6 +12656,7 @@ static int canvas_texture(CompBackend *b, const Cmd *cmd, CompRect *src, int *fl
     const unsigned char *data = CGBitmapContextGetData(cv->ctx);
     if (data == NULL) return -1;
     int k = cv->tex_cur < 0 ? 0 : 1 - cv->tex_cur;
+    gpu_raster_wait_texture(cv->tex[k]);
     mt_tex_wait_idle(b, cv->tex[k]);
     mt_tex_upload_rgba(b, cv->tex[k], data, CGBitmapContextGetBytesPerRow(cv->ctx));
     cv->tex_cur = k;

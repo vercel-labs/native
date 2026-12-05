@@ -52,6 +52,8 @@ int gpu_metal_fallback_lookup(GpuMetal *m, uint64_t key, int *x, int *y, int *w,
 #define GPU_FALLBACK_IDLE_FRAMES 60
 int gpu_metal_fallback_texture(GpuMetal *m, uint64_t key, const unsigned char *rgba, int w, int h,
                                int x, int y);
+/** Waits until no in-flight frame samples `tex`, so the host can destroy or rewrite it. */
+void gpu_metal_wait_texture(GpuMetal *m, int tex);
 /** Marks the start/end of a frame's fallback cache use, for the LRU. */
 void gpu_metal_fallback_begin_frame(GpuMetal *m);
 void gpu_metal_fallback_end_frame(GpuMetal *m);
