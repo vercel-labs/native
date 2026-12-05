@@ -5139,13 +5139,18 @@ static size_t replay_effect(Replay *r, size_t i) {
     return pop;
   }
   // The filter region is the border box grown by 10% on every side (CSS Filter Effects), mapped
-  // through the page's transform into the device pixels the layer is cut from.
+  // through the transform that reaches this box into the device pixels the layer is cut from. The
+  // current CTM, not the page's base, carries the box's own transform (and every transform above
+  // it): a box that isolates or filters *and* translates is painted where its transform puts it,
+  // so its layer has to be cut and replayed in that same space.
+  cairo_matrix_t ctm;
+  cairo_get_matrix(r->cr, &ctm);
   double ex = c->w * 0.1, ey = c->h * 0.1;
   double minx = 0, miny = 0, maxx = 0, maxy = 0;
   for (int k = 0; k < 4; k++) {
     double ux = k == 0 || k == 3 ? c->x - ex : c->x + c->w + ex;
     double uy = k < 2 ? c->y - ey : c->y + c->h + ey;
-    cairo_matrix_transform_point(&r->base, &ux, &uy);
+    cairo_matrix_transform_point(&ctm, &ux, &uy);
     if (k == 0 || ux < minx) minx = ux;
     if (k == 0 || uy < miny) miny = uy;
     if (k == 0 || ux > maxx) maxx = ux;
@@ -5153,7 +5158,7 @@ static size_t replay_effect(Replay *r, size_t i) {
   }
   double dx = floor(minx), dy = floor(miny);
   double dw = ceil(maxx) - dx, dh = ceil(maxy) - dy;
-  double scale = sqrt(fabs(r->base.xx * r->base.yy - r->base.xy * r->base.yx));
+  double scale = sqrt(fabs(ctm.xx * ctm.yy - ctm.xy * ctm.yx));
   if (!(scale > 0)) scale = 1;
   if (dw * dh > 16.0 * 1024 * 1024) return skip_layer(i);
   if (!(dw > 0 && dh > 0)) {
@@ -5169,7 +5174,7 @@ static size_t replay_effect(Replay *r, size_t i) {
   cairo_t *lcr = cairo_create(layer);
   cairo_matrix_t shift, sub_base;
   cairo_matrix_init_translate(&shift, -dx, -dy);
-  cairo_matrix_multiply(&sub_base, &r->base, &shift);
+  cairo_matrix_multiply(&sub_base, &ctm, &shift);
   cairo_set_matrix(lcr, &sub_base);
   Replay sub = {lcr, layer, sub_base, {0}, 0, 0};
   size_t pop = replay_range(&sub, i + 1);
