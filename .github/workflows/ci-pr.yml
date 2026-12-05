@@ -154,10 +154,12 @@ jobs:
     needs: plan
     if: (needs.plan.outputs.mode == 'pr' || needs.plan.outputs.mode == 'full') && needs.plan.outputs.unit_any == 'true'
     runs-on: ubuntu-24.04
-    # The slowest shards compile twelve test files. Across the last 16 pull request runs the
-    # shards that finished took 1.0-21.1 minutes, and shards cut at the twenty-five-minute cap
-    # were still compiling. Thirty-five minutes is half again the 21.1-minute shard.
-    timeout-minutes: 35
+    # A runtime change misses the scriptc object cache, and every compiled test then builds its
+    # own app for about three minutes, eight to a shard (select-pr.mjs); the animation shard was
+    # still running when the twenty-five-minute cap cancelled it. Across the last 16 pull request
+    # runs, shards that finished took 1.0-21.1 minutes and shards cut at the twenty-five-minute
+    # cap were still compiling, so forty minutes leaves both cases room for a cold object cache.
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
