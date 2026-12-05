@@ -70,11 +70,13 @@ const b = decodePng(composited);
 ok("both pictures have the same size", a.w === b.w && a.h === b.h, `${a.w}x${a.h} vs ${b.w}x${b.h}`);
 const scale = a.w / 400;
 
+// The content is compared pixel for pixel; the host draws the scrollbar itself, with its own
+// rounding of the thumb's ends, and that is the scrollbar test's subject, not this one's.
 let differing = 0;
 let worst = 0;
 let first = "";
 for (let y = 0; y < Math.round(200 * scale); y++) {
-  for (let x = 0; x < Math.round(300 * scale); x++) {
+  for (let x = 0; x < Math.round(288 * scale); x++) {
     const o = (y * a.w + x) * 4;
     const d = Math.max(
       Math.abs(a.rgba[o] - b.rgba[o]),
@@ -90,6 +92,21 @@ for (let y = 0; y < Math.round(200 * scale); y++) {
 }
 ok("the scrolled scrollport is the flat paint, fractional edges included", differing === 0,
   `${differing} pixels differ, worst ${worst}${first === "" ? "" : `, first at ${first}`}`);
+
+// The thumb still has to sit where the scroll put it in both pictures.
+const barX = Math.round(294 * scale);
+function thumbTop(img: { rgba: Uint8Array; w: number }): number {
+  for (let y = 0; y < Math.round(200 * scale); y++) {
+    const o = (y * img.w + barX) * 4;
+    if (img.rgba[o] < 200 && img.rgba[o + 1] < 200 && img.rgba[o + 2] < 200) return y;
+  }
+  return -1;
+}
+const flatTop = thumbTop(a);
+const compTop = thumbTop(b);
+ok("the scrollbar thumb sits at the scrolled position in both pictures",
+  flatTop >= 0 && Math.abs(compTop - flatTop) <= Math.round(scale),
+  `flat ${flatTop}, composited ${compTop}`);
 
 // The scroll happened: the paint of the page at that offset shows the second row's box.
 let ink = 0;
