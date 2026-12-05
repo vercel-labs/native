@@ -102,6 +102,7 @@ static void add_chunk(CompWalk *w, int list_id, int first, int count, int32_t se
   c->mask_role = COMP_MASK_NONE;
   c->mask_id = 0;
   memset(&c->mask_box, 0, sizeof(c->mask_box));
+  c->backdrop = 0;
 }
 
 /** Stamps a chunk just added with the mask role of the state it was walked in. */
@@ -617,13 +618,19 @@ static int walk_list(const CompCmdSource *src, void *ctx, int list_id, double sc
     if (c.kind == COMP_CMD_EFFECT && c.blend) WALK_FAIL(10, i, (int)c.kind);
     int boundary = c.kind != COMP_CMD_DRAW;
     if (boundary) open = -1;
-    if ((grouped || c.kind == COMP_CMD_MASK || c.kind == COMP_CMD_PERSPECTIVE) && opens_state(&c)) {
+    if ((grouped || c.kind == COMP_CMD_MASK || c.kind == COMP_CMD_PERSPECTIVE ||
+         (c.kind == COMP_CMD_EFFECT && (c.backdrop || c.effect_chunk))) && opens_state(&c)) {
       // A state the chunks can't carry across their quads: it and all it holds is one chunk,
       // rastered with the state in it, under the state the walk has around it.
       int unsplittable =
           ((c.kind == COMP_CMD_CLIP || c.kind == COMP_CMD_CLIP_ROUND) &&
            (fabs(s->m.m[1]) > 1e-6 || fabs(s->m.m[4]) > 1e-6)) ||
           c.kind == COMP_CMD_CLIP_SHAPED || (c.kind == COMP_CMD_EFFECT && !c.simple) ||
+          // A backdrop filter needs the frame under the box, which only the compositor has: the
+          // group is one chunk, its raster holds the element, and the host filters under it.
+          (c.kind == COMP_CMD_EFFECT && c.backdrop) ||
+          // A filter or opacity group the host can apply to the chunk's own raster.
+          (c.kind == COMP_CMD_EFFECT && c.effect_chunk) ||
           c.kind == COMP_CMD_MASK || c.kind == COMP_CMD_PERSPECTIVE ||
           // Past the walk's budgets the state is the chunk's own to replay, too.
           ((c.kind == COMP_CMD_CLIP || c.kind == COMP_CMD_CLIP_ROUND) &&
@@ -638,6 +645,7 @@ static int walk_list(const CompCmdSource *src, void *ctx, int list_id, double sc
         if (w->count > at) {
           group_box(src, ctx, list_id, i, end + 1, &w->chunks[at]);
           stamp_mask(w, at, s);
+          if (c.kind == COMP_CMD_EFFECT && c.backdrop) w->chunks[at].backdrop = 1;
         }
         i = end;
         continue;
