@@ -12046,7 +12046,9 @@ static int win_covers_tile(const WinChunk *e, CompRect cell) {
  */
 static int win_upload_tiles(WinChunk *e, const unsigned char *rgba, CompRect ink, CompRect cover) {
   int count = comp_tile_count(cover);
-  if (count <= 0) return 0;
+  // A raster region is at most the frame except for an own-space band, which the tile budget
+  // already bounds. Refuse anything larger rather than enumerate cells without bound.
+  if (count <= 0 || count > win_tile_budget()) return 0;
   for (int t = 0; t < count; t++) {
     CompRect tile;
     if (!comp_tile_at(cover, t, &tile)) break;
@@ -12487,12 +12489,14 @@ static void install_raster_jobs(void) {
  * The cells of an own-space chunk's raster the frame shows through the chunk's current matrix,
  * aligned to the 256-pixel grid. The chunk's box is in its own space, so the frame's rect is
  * mapped back through the matrix: a scroll moves the box's visible part without moving the box.
- * Answers 0 for a chunk that isn't axis-aligned (its visible cells can't be a rect).
+ * Answers 0 for a chunk with nothing in the frame, -1 for a visible band larger than the tile
+ * budget, and -2 when the question does not apply (a rotated chunk or a zero scale); the last two
+ * mean the chunk must be rastered flat in device space.
  */
 static int win_visible_tiles(const CompWalkChunk *c, int pw, int ph, double scale, CompRect *out) {
   if (c->bw <= 0 || c->bh <= 0 || pw <= 0 || ph <= 0) return 0;
   double sx = c->m.m[0], sy = c->m.m[5], tx = c->m.m[12], ty = c->m.m[13];
-  if (fabs(c->m.m[1]) > 1e-6 || fabs(c->m.m[4]) > 1e-6 || sx <= 1e-6 || sy <= 1e-6) return 0;
+  if (fabs(c->m.m[1]) > 1e-6 || fabs(c->m.m[4]) > 1e-6 || sx <= 1e-6 || sy <= 1e-6) return -2;
   CompRect screen = {0, 0, pw, ph};
   for (int k = 0; k < c->clip_count; k++) {
     const CompWalkClip *cl = &c->clips[k];
@@ -12523,6 +12527,11 @@ static int win_visible_tiles(const CompWalkChunk *c, int pw, int ph, double scal
   int wx1 = (int)ceil(vx1 * scale) + 1, wy1 = (int)ceil(vy1 * scale) + 1;
   CompRect want = tile_aligned((CompRect){wx0, wy0, wx1 - wx0, wy1 - wy0});
   if (want.w <= 0 || want.h <= 0) return 0;
+  // A tiny positive scale maps the viewport to an enormous span of the chunk's own space; its
+  // tiles would be millions of cells for a picture no bigger than the window. Past the tile
+  // budget the chunk falls back to a flat device-space raster (see the layer's own-space
+  // decision), so nothing enumerates those cells.
+  if (comp_tile_count(want) > win_tile_budget()) return -1;
   *out = want;
   return 1;
 }
@@ -12548,11 +12557,12 @@ static void win_fill_visible_tiles(int entry, const CompWalkChunk *c, int pw, in
   CompWalkChunk baked;
   CompRect scissor;
   int has_scissor = 0;
-  if (!win_visible_tiles(c, pw, ph, scale, &want) ||
+  if (win_visible_tiles(c, pw, ph, scale, &want) != 1 ||
       !own_space_clips(c, scale, &baked, &scissor, &has_scissor)) {
     return;
   }
   int count = comp_tile_count(want);
+  if (count > win_tile_budget()) return;
   int queued = 0;
   for (int t = 0; t < count && g_job_count < COMP_MAX_LAYERS; t++) {
     CompRect cell;
@@ -13281,8 +13291,9 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
       CompWalkChunk baked;
       CompRect scissor;
       int has_scissor = 0;
+      CompRect visible;
       if (!own_space_clips(c, scale, &baked, &scissor, &has_scissor) || chunk_has_layer_ref(c) ||
-          c->full) {
+          c->full || win_visible_tiles(c, pw, ph, scale, &visible) < 0) {
         g_layer_own[c->list_id] = 0;
       }
     }
@@ -13376,9 +13387,24 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
       // own-space chunk's cells are the part of its box the frame shows through its matrix, which
       // already has the scroll or transform in it.
       CompRect visible;
-      if (own && win_visible_tiles(c, pw, ph, scale, &visible)) {
+      int vis = own ? win_visible_tiles(c, pw, ph, scale, &visible) : 0;
+      if (vis > 0) {
         job->region = visible;
       } else {
+        if (own && vis == 0) {
+          // Nothing of the chunk is in the frame: no raster this frame. A later scroll fills the
+          // cells it exposes from the chunk's commands (win_fill_visible_tiles).
+          g_job_count--;
+          e->serial = g_paint_serial;
+          continue;
+        }
+        if (own) {
+          // The visible band was past the tile budget: raster the chunk flat, in device space.
+          e->own = 0;
+          e->raster_m = c->m;
+          job->chunk = *c;
+          job->m = c->m;
+        }
         job->region = tile_aligned(chunk_region(c, &job->m, pw, ph));
       }
       job->rgba = NULL;
