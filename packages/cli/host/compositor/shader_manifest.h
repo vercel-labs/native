@@ -60,6 +60,9 @@ static const NativeShaderPipeline kNativeShaderPipelines[] = {
   // The GPU rasterizer's images, including CoreGraphics fallback spans and offscreen targets.
   { "ui_image", "ui_image_vertex", "ui_image_fragment", MTLPixelFormatBGRA8Unorm,
     MTLPixelFormatInvalid, 1, NativeShaderBlendPremultiplied },
+  // The GPU rasterizer's convex polygons (Stage B: mitered border sides and path subpaths).
+  { "ui_poly", "ui_poly_vertex", "ui_poly_fragment", MTLPixelFormatBGRA8Unorm,
+    MTLPixelFormatInvalid, 1, NativeShaderBlendPremultiplied },
   // Stage E: linear, radial and conic gradients over a clipped tile.
   { "ui_gradient", "ui_gradient_vertex", "ui_gradient_fragment", MTLPixelFormatBGRA8Unorm,
     MTLPixelFormatInvalid, 1, NativeShaderBlendPremultiplied },

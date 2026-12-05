@@ -57,6 +57,9 @@ typedef struct {
   GpuImage *images;
   int image_count;
   int image_cap;
+  GpuPoly *polys;
+  int poly_count;
+  int poly_cap;
   GpuGradient *gradients;
   int gradient_count;
   int gradient_cap;
