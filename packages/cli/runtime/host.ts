@@ -390,17 +390,18 @@ export declare function hostTextMetrics(text: string, size: number, weight: numb
 
 /**
  * A rect of the canvas bitmap's own pixels, as getImageData hands them over: RGBA with every
- * channel straight rather than premultiplied, rows top down. Pixels outside the bitmap read as
- * transparent black. The bytes come to the callback once, inside the call.
+ * channel straight rather than premultiplied, rows top down, written into `out` (which holds
+ * `sw * sh * 4` bytes). Pixels outside the bitmap read as transparent black.
  */
 export declare function hostCanvasGetImageData(id: number, sx: number, sy: number, sw: number, sh: number,
-  receive: (bytes: Uint8Array) => void): void;
+  out: Uint8Array): void;
 /**
- * Writes straight RGBA pixels into the bitmap at an integer offset, replacing what is there. The
- * pixels are base64: FFI strings are the only bytes that can be handed to the host, and a pixel
- * buffer isn't text.
+ * Writes the `w * h` block at (x0, y0) of a `srcWidth`-wide straight RGBA image into the bitmap at
+ * (dx + x0, dy + y0), replacing what is there. The host premultiplies as it stores, so the bytes
+ * go across the FFI as they are.
  */
-export declare function hostCanvasPutImageData(id: number, dx: number, dy: number, w: number, h: number, pixels: string): void;
+export declare function hostCanvasPutImageData(id: number, dx: number, dy: number, srcWidth: number,
+  x0: number, y0: number, w: number, h: number, pixels: Uint8Array): void;
 
 /** Registers a font file and binds it to a family name. Call before drawing text in it. */
 /** One @font-face file: its family id minus FF_CUSTOM, its weight range and 1 when italic. */

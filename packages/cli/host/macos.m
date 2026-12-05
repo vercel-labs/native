@@ -34,7 +34,14 @@
 #include <sqlite3.h>
 #include "svg-filter.h"
 #include "gl-upload-size.h"
+#include "premultiply.h"
 #include "compositor/metal.h"
+#include "compositor/gpu_scene.h"
+#include "compositor/gpu_metal.h"
+
+/** gpu_scene.c: waits for a GPU raster frame still sampling `tex`, so the canvas reuse paths
+ *  below never overwrite a buffer an in-flight frame reads. */
+static void gpu_raster_wait_texture(int tex);
 #include <mach-o/dyld.h>
 #include <pthread.h>
 
@@ -258,6 +265,13 @@ static double g_caret_x = 0, g_caret_y = 0, g_caret_w = 1, g_caret_h = 16;
 static NSArray<NSString *> *g_drop_files = nil;
 static int g_drop_pending = 0;
 static NSMutableDictionary<NSString *, NSFont *> *g_fonts = nil;
+// Newest last; a page keeps at most 256 resolved fonts alive, as an animated axis can ask for a
+// new size/weight pair every frame.
+static NSMutableArray<NSString *> *g_font_order = nil;
+#define FONT_CACHE_MAX 256
+// The raster workers resolve fonts in parallel: one mutex covers the resolved fonts, the
+// insertion order the bound evicts from, the fake-face flags and the registered runs.
+static pthread_mutex_t g_font_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 
 // Filled in with the line, font and metric caches below; registration and reset drop them.
 static void clear_text_caches(void);
@@ -464,6 +478,8 @@ int32_t host_register_font_named(const uint8_t *name, size_t name_len, double fa
 // The language the text is in, as a BCP 47 tag: the system's own fallback follows it, so the font
 // a script gets is the one its language asks for.
 @property NSString *lang;
+// A canonical string of the resolved settings, for recognising a run registered again.
+@property NSString *key;
 @end
 @implementation HFontRun
 @end
@@ -499,7 +515,49 @@ static uint32_t axis_code(NSString *tag) {
   return code;
 }
 
-double host_register_features(const uint8_t *spec, size_t spec_len) {
+/** Appends a palette's overridden entries in a stable order, for the run key. */
+static void append_palette_colors(NSMutableString *key, NSDictionary *colors) {
+  for (NSNumber *entry in [[colors allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
+    CGColorRef c = (__bridge CGColorRef)colors[entry];
+    size_t n = c != NULL ? CGColorGetNumberOfComponents(c) : 0;
+    const CGFloat *comp = n > 0 ? CGColorGetComponents(c) : NULL;
+    if (comp != NULL) {
+      [key appendFormat:@"%d=%.4f,%.4f,%.4f,%.4f;", entry.intValue, comp[0], comp[n > 1 ? 1 : 0],
+        comp[n > 2 ? 2 : 0], comp[n > 3 ? 3 : 0]];
+    }
+  }
+}
+
+/** A canonical string for a run's settings, so an animation that asks for a setting it already
+ *  registered reuses the run instead of adding a new one every frame. */
+static NSString *font_run_key(HFontRun *run) {
+  NSMutableString *key = [NSMutableString stringWithFormat:@"s%d|t%.4f|k%d|a%.4f|p%d|g%@|",
+    run.synth, run.stretch, run.kerning, run.adjust, run.palette, run.lang];
+  NSMutableArray *features = [NSMutableArray array];
+  for (NSDictionary *f in run.features) {
+    [features addObject:[NSString stringWithFormat:@"%@=%d",
+      f[(__bridge id)kCTFontOpenTypeFeatureTag],
+      [f[(__bridge id)kCTFontOpenTypeFeatureValue] intValue]]];
+  }
+  [features sortUsingSelector:@selector(compare:)];
+  [key appendFormat:@"f%@|", [features componentsJoinedByString:@","]];
+  for (NSNumber *axis in [[run.variations allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
+    [key appendFormat:@"v%u=%.4f,", axis.unsignedIntValue,
+      [run.variations[axis] doubleValue]];
+  }
+  [key appendString:@"|"];
+  append_palette_colors(key, run.paletteColors);
+  [key appendString:@"|"];
+  for (HFontFallback *fb in run.cascade) {
+    [key appendFormat:@"c%d=%d,", fb.family, fb.palette];
+    // A fallback entry's palette overrides are part of the glyphs it draws: two runs that differ
+    // only here must not share a run id.
+    append_palette_colors(key, fb.paletteColors);
+  }
+  return key;
+}
+
+static double register_features_locked(const uint8_t *spec, size_t spec_len) {
   @autoreleasepool {
     if (!g_font_runs) g_font_runs = [NSMutableArray array];
     HFontRun *run = [HFontRun new];
@@ -616,6 +674,9 @@ double host_register_features(const uint8_t *spec, size_t spec_len) {
         NSString *tag = [pair substringToIndex:eq.location];
         NSString *v = [pair substringFromIndex:eq.location + 1];
         if (tag.length != 4) continue;
+        // The values stay exact: the raster path renders them as it does today. An axis that
+        // moves continuously is handled by reusing a run whose settings already match and by the
+        // bounded font cache, not by rounding the value the text is drawn with.
         if (variations) axes[@(axis_code(tag))] = @(v.doubleValue);
         else {
           [settings addObject:@{
@@ -627,9 +688,20 @@ double host_register_features(const uint8_t *spec, size_t spec_len) {
       if (variations) run.variations = axes;
       else run.features = settings;
     }
+    run.key = font_run_key(run);
+    for (NSUInteger i = 0; i < g_font_runs.count; i++) {
+      if ([g_font_runs[i].key isEqualToString:run.key]) return (double)(i + 1);
+    }
     [g_font_runs addObject:run];
     return (double)g_font_runs.count;
   }
+}
+
+double host_register_features(const uint8_t *spec, size_t spec_len) {
+  pthread_mutex_lock(&g_font_cache_lock);
+  double answer = register_features_locked(spec, spec_len);
+  pthread_mutex_unlock(&g_font_cache_lock);
+  return answer;
 }
 
 // Whether the host draws the run's glyphs thicker or slanted itself, because the family has no
@@ -643,8 +715,18 @@ static BOOL fake_flag(NSMutableDictionary<NSString *, NSNumber *> *d, double siz
   return flag.boolValue;
 }
 
-static BOOL font_is_fake_bold(double size, double weight) { return fake_flag(g_fake_bold, size, weight); }
-static BOOL font_is_fake_italic(double size, double weight) { return fake_flag(g_fake_italic, size, weight); }
+static BOOL font_is_fake_bold(double size, double weight) {
+  pthread_mutex_lock(&g_font_cache_lock);
+  BOOL answer = fake_flag(g_fake_bold, size, weight);
+  pthread_mutex_unlock(&g_font_cache_lock);
+  return answer;
+}
+static BOOL font_is_fake_italic(double size, double weight) {
+  pthread_mutex_lock(&g_font_cache_lock);
+  BOOL answer = fake_flag(g_fake_italic, size, weight);
+  pthread_mutex_unlock(&g_font_cache_lock);
+  return answer;
+}
 
 // A page's faces belong to it: a family id is an index into the page's own tables, so a batch that
 // renders several pages in one process starts each page without the last one's faces, and the
@@ -753,15 +835,18 @@ static HTextCache *thread_text_cache(void) {
 }
 
 void host_reset_fonts(void) {
+  pthread_mutex_lock(&g_font_cache_lock);
   clear_text_caches();
   g_raster_epoch++;
   if (g_faces) [g_faces removeAllObjects];
   if (g_fonts) [g_fonts removeAllObjects];
+  if (g_font_order) [g_font_order removeAllObjects];
   if (g_entry_fonts) [g_entry_fonts removeAllObjects];
   if (g_fake_bold) [g_fake_bold removeAllObjects];
   if (g_fake_italic) [g_fake_italic removeAllObjects];
   if (g_break_ids) [g_break_ids removeAllObjects];
   if (g_break_lists) [g_break_lists removeAllObjects];
+  pthread_mutex_unlock(&g_font_cache_lock);
 }
 
 
@@ -1142,7 +1227,7 @@ static NSArray *merged_feature_list(NSString *faceSpec, NSArray *run) {
 static NSFont *family_font(HFontFallback *fb, double size, double weight, BOOL italic, NSString *lang);
 static NSArray *language_cascade(NSFont *f, NSString *lang);
 
-static NSFont *font_for(double size, double weight) {
+static NSFont *font_for_locked(double size, double weight) {
   if (!g_fonts) g_fonts = [NSMutableDictionary dictionary];
   NSString *key = [NSString stringWithFormat:@"%g/%g", size, weight];
   NSFont *f = g_fonts[key];
@@ -1250,16 +1335,38 @@ static NSFont *font_for(double size, double weight) {
     g_fake_bold[key] = @(fakeBold);
     g_fake_italic[key] = @(fakeItalic);
     g_fonts[key] = f;
+    if (!g_font_order) g_font_order = [NSMutableArray array];
+    [g_font_order addObject:key];
+    while (g_font_order.count > FONT_CACHE_MAX) {
+      NSString *old = g_font_order[0];
+      [g_font_order removeObjectAtIndex:0];
+      [g_fonts removeObjectForKey:old];
+      // The synthesis flags stay: a shaped line cached on another thread still asks for them by
+      // (size, weight), and dropping them would draw that line without its synthetic bold. They
+      // are a bool per key and are cleared with the other caches on reset.
+    }
   }
   return f;
+}
+
+/** The resolved font for a size and packed weight, from the shared cache. */
+static NSFont *font_for(double size, double weight) {
+  pthread_mutex_lock(&g_font_cache_lock);
+  NSFont *font = font_for_locked(size, weight);
+  pthread_mutex_unlock(&g_font_cache_lock);
+  return font;
 }
 
 // A line of text. `letter` is added after each character and `word` to each space as well, the
 // way letter-spacing and word-spacing work; both are zero for ordinary text.
 // The run a packed font weight names, or nil for the plain font.
 static HFontRun *run_for_weight(double weight) {
+  pthread_mutex_lock(&g_font_cache_lock);
   double run = floor(weight / 10000000.0);
-  return run >= 1 && g_font_runs && run <= g_font_runs.count ? g_font_runs[(NSUInteger)(run - 1)] : nil;
+  HFontRun *found = run >= 1 && g_font_runs && run <= g_font_runs.count
+    ? g_font_runs[(NSUInteger)(run - 1)] : nil;
+  pthread_mutex_unlock(&g_font_cache_lock);
+  return found;
 }
 
 // The face a packed font weight's own family gives its weight and style, as font_for picks it.
@@ -1498,7 +1605,10 @@ static CTFontRef font_ref(NSFont *f) {
   if (hit != nil) return (__bridge CTFontRef)hit;
   CTFontRef ct = CTFontCreateWithFontDescriptor((__bridge CTFontDescriptorRef)f.fontDescriptor,
                                                 f.pointSize, NULL);
-  if (ct != NULL) [cache.fonts setObject:(__bridge id)ct forKey:f];
+  if (ct != NULL) {
+    [cache.fonts setObject:(__bridge id)ct forKey:f];
+    if (cache.fonts.count > FONT_CACHE_MAX) [cache.fonts removeAllObjects];
+  }
   return ct;
 }
 
@@ -2073,6 +2183,7 @@ typedef struct {
   int state;       // 0 pending, 1 decoded, -1 failed
   CGImageRef img;  // the pixels once state is 1; kept for the life of the process
   int w, h;        // the size it paints at, with its EXIF orientation applied
+  int gpu_tex;     // the GPU rasterizer's texture over the pixels, -1 until it draws one
 } ImageSlot;
 
 static ImageSlot *g_image_slots = NULL;
@@ -2250,6 +2361,7 @@ static int32_t image_slot_new(int w, int h) {
   g_image_slots[id].img = NULL;
   g_image_slots[id].w = w;
   g_image_slots[id].h = h;
+  g_image_slots[id].gpu_tex = -1;
   pthread_mutex_unlock(&g_image_lock);
   return id;
 }
@@ -4334,24 +4446,17 @@ void host_canvas_draw(int32_t id, double x, double y, double w, double h, double
 
 // The bitmap's own pixels, the way getImageData hands them over: RGBA with every channel straight
 // rather than premultiplied, rows top down. A pixel the rect asks for outside the bitmap reads as
-// transparent black, as a browser's does. The bytes go to the callback once, inside the call.
-typedef void (*pixels_cb)(const uint8_t *, size_t);
+// transparent black, as a browser's does. The runtime's buffer is written in place.
 
-// A premultiplied channel as the straight one it stands for; rounding can leave it a step above
-// its alpha, which still means fully opaque.
-static uint8_t straight_channel(uint8_t v, unsigned a) {
-  unsigned s = ((unsigned)v * 255 + a / 2) / a;
-  return (uint8_t)(s > 255 ? 255 : s);
-}
-
-void host_canvas_get_image_data(int32_t id, double sx, double sy, double sw, double sh, pixels_cb cb) {
+void host_canvas_get_image_data(int32_t id, double sx, double sy, double sw, double sh, uint8_t *out, size_t n) {
   int w = (int)sw, h = (int)sh;
   if (w < 0) w = 0;
   if (h < 0) h = 0;
-  size_t n = (size_t)w * (size_t)h * 4;
-  uint8_t *out = n ? calloc(n, 1) : NULL;
+  size_t want = (size_t)w * (size_t)h * 4;
+  if (out == NULL || want > n) return;
+  memset(out, 0, want);
   Canvas *c = canvas_at(id);
-  if (c && c->ctx && n) {
+  if (c && c->ctx && want) {
     // The bitmap has to hold the fills the GPU drew before they are read.
     canvas_gpu_sync(c);
     uint8_t *data = CGBitmapContextGetData(c->ctx);
@@ -4366,34 +4471,22 @@ void host_canvas_get_image_data(int32_t id, double sx, double sy, double sw, dou
         const uint8_t *p = data + (size_t)sy2 * rowBytes + (size_t)sx2 * 4;
         uint8_t *o = out + ((size_t)y * (size_t)w + (size_t)x) * 4;
         unsigned a = p[3];
-        if (a == 0) continue; // transparent black, which calloc already left there
-        // Premultiplied to straight: the most the 8-bit source can say.
-        o[0] = straight_channel(p[0], a);
-        o[1] = straight_channel(p[1], a);
-        o[2] = straight_channel(p[2], a);
+        if (a == 0) continue; // transparent black, which the clear above left there
+        o[0] = unpremul_round(p[0], (uint8_t)a);
+        o[1] = unpremul_round(p[1], (uint8_t)a);
+        o[2] = unpremul_round(p[2], (uint8_t)a);
         o[3] = (uint8_t)a;
       }
     }
   }
-  cb(out, n);
-  free(out);
 }
 
-static int b64_value(uint8_t ch) {
-  if (ch >= 'A' && ch <= 'Z') return ch - 'A';
-  if (ch >= 'a' && ch <= 'z') return ch - 'a' + 26;
-  if (ch >= '0' && ch <= '9') return ch - '0' + 52;
-  if (ch == '+') return 62;
-  if (ch == '/') return 63;
-  return -1;
-}
-
-// Straight RGBA bytes, base64 in as many bytes as `n * 3 / 4`: pixels written at an integer offset
-// in the bitmap's own space, replacing what is there, whatever the transform, clip and alpha are —
-// putImageData writes pixels, and only pixels.
 // Draws a decoded image into a canvas bitmap: the source rect (image pixels) into the dest rect.
 // Canvas space is y-down (the base CTM flips the context), so the local flip after the translate
-// keeps the image upright; globalAlpha and the blend mode are already set on the context.
+// keeps the image upright; globalAlpha and the blend mode are already set on the context. The
+// source rect's top edge sits `H - sy - sh` above the image's bottom edge in the flipped space,
+// where H is the image's pixel height: translating by that (not by sy) makes sy count from the
+// top, the way Chrome's drawImage does.
 void host_canvas_draw_image(int32_t id, int32_t imageId, double dx, double dy, double dw, double dh,
                             double sx, double sy, double sw, double sh, double smooth) {
   Canvas *c = canvas_at(id);
@@ -4406,7 +4499,7 @@ void host_canvas_draw_image(int32_t id, int32_t imageId, double dx, double dy, d
   CGContextClipToRect(c->ctx, CGRectMake(dx, dy, dw, dh));
   CGContextTranslateCTM(c->ctx, dx, dy + dh);
   CGContextScaleCTM(c->ctx, dw / sw, -(dh / sh));
-  CGContextTranslateCTM(c->ctx, -sx, -sy);
+  CGContextTranslateCTM(c->ctx, -sx, -((double)CGImageGetHeight(img) - sy - sh));
   CGContextSetInterpolationQuality(c->ctx,
                                    smooth > 0.5 ? kCGInterpolationMedium : kCGInterpolationNone);
   // CoreGraphics always draws the whole image into the rect, so the rect is the image's own
@@ -4420,7 +4513,9 @@ void host_canvas_draw_image(int32_t id, int32_t imageId, double dx, double dy, d
 
 // Draws a canvas's bitmap into a canvas: the source rect (bitmap pixels) into the dest rect,
 // under the destination's transform, with its globalAlpha and blend mode already on the context.
-// A canvas drawn into itself reads the bitmap it had before the draw.
+// A canvas drawn into itself reads the bitmap it had before the draw. As with a decoded image,
+// the source rect's top edge is `H - sy - sh` above the bitmap's bottom edge in the flipped
+// space, so the translate carries that instead of sy.
 void host_canvas_draw_canvas(int32_t id, int32_t sourceId, double dx, double dy, double dw, double dh,
                              double sx, double sy, double sw, double sh, double smooth) {
   Canvas *c = canvas_at(id);
@@ -4441,7 +4536,7 @@ void host_canvas_draw_canvas(int32_t id, int32_t sourceId, double dx, double dy,
   CGContextClipToRect(c->ctx, CGRectMake(dx, dy, dw, dh));
   CGContextTranslateCTM(c->ctx, dx, dy + dh);
   CGContextScaleCTM(c->ctx, dw / sw, -(dh / sh));
-  CGContextTranslateCTM(c->ctx, -sx, -sy);
+  CGContextTranslateCTM(c->ctx, -sx, -((double)CGImageGetHeight(img) - sy - sh));
   CGContextSetInterpolationQuality(c->ctx,
                                    smooth > 0.5 ? kCGInterpolationMedium : kCGInterpolationNone);
   CGContextDrawImage(c->ctx,
@@ -4451,51 +4546,34 @@ void host_canvas_draw_canvas(int32_t id, int32_t sourceId, double dx, double dy,
   canvas_changed(c);
 }
 
-void host_canvas_put_image_data(int32_t id, double dx, double dy, double w, double h, const uint8_t *b64b, size_t n) {
+void host_canvas_put_image_data(int32_t id, double dx, double dy, double srcWidth,
+                                double x0, double y0, double w, double h, const uint8_t *pixels, size_t n) {
   Canvas *c = canvas_at(id);
   if (!c || !c->ctx) return;
   canvas_gpu_sync(c);
   int iw = (int)w, ih = (int)h;
-  if (iw <= 0 || ih <= 0) return;
-  size_t want = (size_t)iw * (size_t)ih * 4;
-  uint8_t *px = malloc(want);
-  if (!px) return;
-  size_t at = 0;
-  int acc = 0, bits = 0;
-  for (size_t i = 0; i < n && at < want; i++) {
-    int v = b64_value(b64b[i]);
-    if (v < 0) continue; // the '=' padding, and anything that isn't base64
-    acc = (acc << 6) | v;
-    bits += 6;
-    if (bits >= 8) {
-      bits -= 8;
-      px[at++] = (uint8_t)((acc >> bits) & 0xff);
-    }
-  }
+  int stride = (int)srcWidth;
+  int sx = (int)x0, sy = (int)y0;
+  if (iw <= 0 || ih <= 0 || stride <= 0) return;
+  if (sx < 0 || sy < 0 || (uint64_t)(sx + iw) > (uint64_t)stride) return;
+  if ((uint64_t)(sy + ih) * (uint64_t)stride * 4u > (uint64_t)n) return;
   uint8_t *data = CGBitmapContextGetData(c->ctx);
   size_t rowBytes = CGBitmapContextGetBytesPerRow(c->ctx);
-  long long x0 = (long long)floor(dx), y0 = (long long)floor(dy);
+  long long tx0 = (long long)floor(dx) + sx;
+  long long ty0 = (long long)floor(dy) + sy;
+  // The visible part of the block on each row, in bitmap pixels.
+  long long left = tx0 < 0 ? -tx0 : 0;
+  long long right = tx0 + iw;
+  if (right > (long long)c->w) right = (long long)c->w;
+  long long count = right - tx0 - left;
+  if (count <= 0) return;
   for (int y = 0; y < ih; y++) {
-    long long ty = y0 + y;
+    long long ty = ty0 + y;
     if (ty < 0 || ty >= (long long)c->h) continue;
-    for (int x = 0; x < iw; x++) {
-      long long tx = x0 + x;
-      if (tx < 0 || tx >= (long long)c->w) continue;
-      size_t i = ((size_t)y * (size_t)iw + (size_t)x) * 4;
-      unsigned a = px[i + 3];
-      uint8_t *p = data + (size_t)ty * rowBytes + (size_t)tx * 4;
-      if (a == 0) {
-        p[0] = p[1] = p[2] = p[3] = 0;
-      } else {
-        // Straight to premultiplied, the way the bitmap stores a pixel.
-        p[0] = (uint8_t)((px[i] * a + 127) / 255);
-        p[1] = (uint8_t)((px[i + 1] * a + 127) / 255);
-        p[2] = (uint8_t)((px[i + 2] * a + 127) / 255);
-        p[3] = (uint8_t)a;
-      }
-    }
+    const uint8_t *from = pixels + (((size_t)(sy + y) * (size_t)stride) + (size_t)(sx + left)) * 4;
+    uint8_t *to = data + (size_t)ty * rowBytes + (size_t)(tx0 + left) * 4;
+    premul_row(to, from, (int)count, 0);
   }
-  free(px);
   canvas_changed(c);
 }
 
@@ -4513,6 +4591,7 @@ typedef void (*text_cb)(const uint8_t *, size_t);
  *  below). */
 static int composite_damaged_into(CompBackend *b, int target, double scale, int pw, int ph);
 #include "compositor/metal.m"
+#include "compositor/gpu_metal.m"
 
 /// The layer the window composites onto, held from the view's creation.
 static CAMetalLayer *g_metal_layer = nil;
@@ -4714,6 +4793,7 @@ static int gl_surfaces_on(void) {
 static void gl_surfaces_drop(GlCanvas *g) {
   for (int k = 0; k < GL_SURFACES; k++) {
     if (g->surf_mt[k] >= 0 && g_window_backend != NULL) {
+      gpu_raster_wait_texture(g->surf_mt[k]);
       mt_tex_wait_idle(g_window_backend, g->surf_mt[k]);
       g_window_backend->vt->tex_destroy(g_window_backend, g->surf_mt[k]);
     }
@@ -4827,7 +4907,9 @@ static int gl_present_surface(Canvas *c) {
   if (!gl_surfaces_ensure(g, w, h)) return 0;
   int k = (g->surf_cur + 1) % GL_SURFACES;
   // The surface was drawn GL_SURFACES frames ago; the frame that sampled it is normally long done.
+  // Both the compositor's own frames and a GPU raster frame may have sampled it: wait for both.
   if (g->surf_mt[k] >= 0 && g_window_backend != NULL) mt_tex_wait_idle(g_window_backend, g->surf_mt[k]);
+  gpu_raster_wait_texture(g->surf_mt[k]);
   GLint prev_read = 0, prev_draw = 0;
   glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read);
   glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prev_draw);
@@ -9827,6 +9909,7 @@ static BOOL ax_switch_attribute(NSString *attribute) {
 @implementation NativeDelegate
 - (void)windowWillClose:(NSNotification *)n {
   close_children();
+  gpu_raster_shutdown();
   g_quit = 1;
 }
 /** The red button asks the page first: its beforeunload decides, as a browser's close does. The
@@ -10030,6 +10113,16 @@ void host_open(double width, double height, const uint8_t *title, size_t title_l
         // Three drawables, as a browser's compositor keeps: one on the display, one waiting for
         // its refresh, and one for the next frame, so feeding a frame never waits for the display.
         ml.maximumDrawableCount = 3;
+        // The GPU rasterizer's page colours are sRGB; naming the layer's space keeps a
+        // wide-gamut display from reinterpreting them as Display P3. The flag-off compositor
+        // keeps the layer setup it always had.
+        if (gpu_raster_on()) {
+          CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+          if (srgb != NULL) {
+            ml.colorspace = srgb;
+            CGColorSpaceRelease(srgb);
+          }
+        }
         ml.opaque = YES;
         ml.contentsScale = g_window.backingScaleFactor;
         ml.drawableSize = CGSizeMake(width * ml.contentsScale, height * ml.contentsScale);
@@ -12363,14 +12456,21 @@ static int32_t snapshot_metal(const uint8_t *path, size_t path_len, double width
   if (pw <= 0 || ph <= 0) return -1;
   int tex = b->vt->tex_create(b, pw, ph);
   if (tex < 0) return -1;
-  int done = composite_frame_into(b, tex, scale, pw, ph);
+  int gpu = gpu_raster_on();
+  int drew_gpu = gpu && gpu_raster_frame(tex, scale, pw, ph);
+  // A frame the GPU scene cannot express (a keyless canvas/video fallback, a walk failure) takes
+  // the existing compositor, exactly as the window and headless paths do.
+  int done = drew_gpu ? 1 : composite_frame_into(b, tex, scale, pw, ph);
   unsigned char *out = NULL;
   int ok = 0;
   if (done) {
     out = (unsigned char *)malloc((size_t)pw * 4u * (size_t)ph);
-    if (out != NULL && b->vt->readback(b, -1, (CompRect){0, 0, pw, ph}, out, pw * 4)) {
-      ok = write_rgba_png(path, path_len, pw, ph, out);
+    int read = 0;
+    if (out != NULL) {
+      read = drew_gpu ? gpu_raster_readback(tex, out, pw * 4)
+                      : b->vt->readback(b, -1, (CompRect){0, 0, pw, ph}, out, pw * 4);
     }
+    if (read) ok = write_rgba_png(path, path_len, pw, ph, out);
   }
   free(out);
   b->vt->tex_destroy(b, tex);
@@ -12425,6 +12525,9 @@ static int g_win_empty_tiles = 0; // tiles whose pixels were all transparent, ne
  *  the runtime has to have named what it changed, so the frame is a damage frame and not a full
  *  paint it chose to present as one. */
 int32_t host_damage_can_merge(const uint8_t *serials, size_t n, const uint8_t *rects, size_t m) {
+  // The GPU rasterizer redraws a dirty frame whole, so a damaged list is never merged into a
+  // retained picture while it is on.
+  if (gpu_raster_on()) return 0;
   (void)serials; // the boxes are named; the picture is patched over their rectangles
   (void)rects;
   if (!window_compositing() || n == 0 || m == 0) return 0;
@@ -12760,6 +12863,7 @@ static int window_composite(void) {
   if ((int)g_metal_layer.drawableSize.width != pw || (int)g_metal_layer.drawableSize.height != ph) {
     g_metal_layer.drawableSize = CGSizeMake(pw, ph);
   }
+  if (gpu_raster_on() && gpu_raster_frame(-1, scale, pw, ph)) return 1;
   return composite_frame_into(g_window_backend, -1, scale, pw, ph);
 }
 
@@ -13038,6 +13142,9 @@ static uint64_t chunk_key(const CompWalkChunk *c, int own, const CompMatrix *ras
   return h == 0 ? 1 : h;
 }
 
+// The GPU rasterizer's scene builder sees the display list and the chunk rasterer above.
+#include "compositor/gpu_scene.c"
+
 // --- GPU canvas: drawing a batch --------------------------------------------------------------
 
 /** Draws a batch on the CPU, for a canvas with no texture to draw into: a flat snapshot, or a
@@ -13198,6 +13305,7 @@ static int canvas_texture(CompBackend *b, const Cmd *cmd, CompRect *src, int *fl
       // -1, a handle of 0 here can only mean the canvas was made before this ran, so it is left
       // alone rather than destroyed.
       if (cv->tex[k] > 0) {
+        gpu_raster_wait_texture(cv->tex[k]);
         mt_tex_wait_idle(b, cv->tex[k]);
         b->vt->tex_destroy(b, cv->tex[k]);
         cv->tex[k] = -1;
@@ -13209,7 +13317,10 @@ static int canvas_texture(CompBackend *b, const Cmd *cmd, CompRect *src, int *fl
     cv->tex_cur = -1;
     if (cv->tex[0] < 0 || cv->tex[1] < 0) {
       for (int k = 0; k < 2; k++) {
-        if (cv->tex[k] >= 0) b->vt->tex_destroy(b, cv->tex[k]);
+        if (cv->tex[k] >= 0) {
+          gpu_raster_wait_texture(cv->tex[k]);
+          b->vt->tex_destroy(b, cv->tex[k]);
+        }
         cv->tex[k] = -1;
       }
       cv->tex_w = cv->tex_h = 0;
@@ -13225,6 +13336,7 @@ static int canvas_texture(CompBackend *b, const Cmd *cmd, CompRect *src, int *fl
     const unsigned char *data = CGBitmapContextGetData(cv->ctx);
     if (data == NULL) return -1;
     int k = cv->tex_cur < 0 ? 0 : 1 - cv->tex_cur;
+    gpu_raster_wait_texture(cv->tex[k]);
     mt_tex_wait_idle(b, cv->tex[k]);
     mt_tex_upload_rgba(b, cv->tex[k], data, CGBitmapContextGetBytesPerRow(cv->ctx));
     cv->tex_cur = k;
@@ -13972,6 +14084,10 @@ static void headless_live_composite(void) {
   }
   if (g_live_tex < 0) return;
   double started = frame_times() ? now_ms() : 0;
+  if (gpu_raster_on() && gpu_raster_frame(g_live_tex, scale, pw, ph)) {
+    if (frame_times()) fprintf(stderr, "native: composite %g ms\n", now_ms() - started);
+    return;
+  }
   composite_frame_into(b, g_live_tex, scale, pw, ph);
   if (frame_times()) fprintf(stderr, "native: composite %g ms\n", now_ms() - started);
 }
