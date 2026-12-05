@@ -1029,7 +1029,8 @@ fragment float4 ui_shadow_fragment(ShadowOut in [[stage_in]],
   const GpuShadow s = items[in.which];
   const GpuTransform x = xforms[s.xform_id];
   float2 dev = in.pos.xy;
-  float2 d = dev - float2(x.t[0], x.t[1]);
+  // inv_t is already -M^-1 t, so the translation must not be subtracted from dev again.
+  float2 d = dev;
   float2 p = float2(x.inv[0] * d.x + x.inv[1] * d.y + x.inv_t[0],
                     x.inv[2] * d.x + x.inv[3] * d.y + x.inv_t[1]);
   float cast = shadow_cov(erf_lut, p, dev, s.cast_box, s.cast_r0, s.cast_r1, s.sigma, x);

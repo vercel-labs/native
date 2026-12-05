@@ -556,7 +556,8 @@ int gpu_metal_draw_scene(GpuMetal *m, const GpuScene *scene, int target, int pw,
     // the scene's arrays means the scene is inconsistent: encode nothing, and the frame takes the
     // existing replay, rather than reading a draw the builder never filled in.
     if (draw->kind != GPU_BATCH_QUAD && draw->kind != GPU_BATCH_GRADIENT &&
-        draw->kind != GPU_BATCH_POLY && draw->kind != GPU_BATCH_IMAGE) {
+        draw->kind != GPU_BATCH_POLY && draw->kind != GPU_BATCH_SHADOW &&
+        draw->kind != GPU_BATCH_IMAGE) {
       [enc endEncoding];
       return 0;
     }
