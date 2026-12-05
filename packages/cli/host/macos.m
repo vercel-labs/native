@@ -7944,10 +7944,22 @@ static size_t replay_effect(CGContextRef ctx, size_t i) {
     CGContextRestoreGState(ctx);
     return pop;
   }
-  // The filter region is the border box grown by 10% on every side (CSS Filter Effects), mapped
-  // through the page's transform into the device pixels the layer is cut from.
+  // The filter region is the border box grown by 10% on every side (CSS Filter Effects), and by
+  // how far each filter in the chain spreads past the box: a blur of r reaches about 3r, which is
+  // further than 10% of a small box, and a region cut at 10% leaves a hard edge where the blur is
+  // still fading. A drop shadow reaches its offset plus its own blur.
   CGAffineTransform m = CGContextGetCTM(ctx);
   double ex = c->w * 0.1, ey = c->h * 0.1;
+  for (int k = 0; k < spec.count; k++) {
+    const FilterOp *op = &spec.ops[k];
+    if (op->kind == FK_BLUR) {
+      ex += op->a * 3;
+      ey += op->a * 3;
+    } else if (op->kind == FK_DROP_SHADOW) {
+      ex += fabs(op->dx) + op->blur * 3;
+      ey += fabs(op->dy) + op->blur * 3;
+    }
+  }
   double minx = 0, miny = 0, maxx = 0, maxy = 0;
   for (int k = 0; k < 4; k++) {
     double ux = k == 0 || k == 3 ? c->x - ex : c->x + c->w + ex;
