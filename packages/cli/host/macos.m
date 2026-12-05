@@ -12046,9 +12046,11 @@ static int win_covers_tile(const WinChunk *e, CompRect cell) {
  */
 static int win_upload_tiles(WinChunk *e, const unsigned char *rgba, CompRect ink, CompRect cover) {
   int count = comp_tile_count(cover);
-  // A raster region is at most the frame except for an own-space band, which the tile budget
-  // already bounds. Refuse anything larger rather than enumerate cells without bound.
-  if (count <= 0 || count > win_tile_budget()) return 0;
+  // A region is at most the frame: an own-space band past the budget already fell back to the
+  // frame-clamped device-space raster (win_visible_tiles). A frame-sized region past the tile
+  // budget is a transient chunk, which this frame draws and then drops, so it must still upload:
+  // refusing it would leave the chunk blank.
+  if (count <= 0) return 0;
   for (int t = 0; t < count; t++) {
     CompRect tile;
     if (!comp_tile_at(cover, t, &tile)) break;
