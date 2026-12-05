@@ -1,6 +1,6 @@
 // Compiled app tables, mounting them as a DOM, and the style/layout/paint frame pipeline.
 
-import { beginScrollbarFrame } from "./scrollbar.ts";
+import { beginScrollbarFrame, resetScrollbarFades } from "./scrollbar.ts";
 import { DocumentType, HTMLElement, adoptImageSource, adoptMediaSource, HTMLInputElement, HTMLCanvasElement, HTMLTemplateElement, Node, ProcessingInstruction, Text, adoptDeclarativeIn, document, dirty, elementNamespace, invalidateStyle, newElementFor, setElementNamespace, setFocus, resetInput, dropFocusIfUnrendered, pendingScrollIntoView, deliverResizeObservers, resetSelection, clearTopLayer, flushAutofocus, queueInitialAutofocus, type Listener, type Event } from "../dom.ts";
 import { setDocumentMode } from "../quirk.ts";
 import { setPageCharset } from "../dom.ts";
@@ -812,6 +812,9 @@ export function resetPage(): void {
   // A browser gives each page its own event loop and window: the last page's timers, frames and
   // listeners die with it, and the document it listened on starts over.
   clearAllTimers();
+  // The bars that were fading belonged to the page that just left; a scroller from it must not
+  // stay in the fade list of the next page in the same process.
+  resetScrollbarFades();
   window.reset();
   resetLoadGate();
   document.listeners.clear();
