@@ -52,6 +52,10 @@ typedef struct {
   // An effect whose filter shows the pixels behind it (a backdrop filter): what it draws depends
   // on the frame around it, so a mask that holds one is not split.
   int backdrop;
+  // An effect group whose chain blends the group with the page behind it (mix-blend-mode): the
+  // backdrop is not in the group's own commands, so a raster of the group alone cannot reproduce
+  // it, and the frame keeps the flat replay.
+  int blend;
 } CompCmdView;
 
 /** How the walker reads a host's display list: the root is list -1, a layer its id. */

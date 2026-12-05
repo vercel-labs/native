@@ -132,7 +132,7 @@ ok("the page's mean difference is a text-edge delta", d.mean < 6,
 const onLog = readFileSync(onErr, "utf8");
 const offLog = readFileSync(offErr, "utf8");
 let draws = 0, instances = 0, fallbacks = 0, atlasPages = 0;
-for (const m of onLog.matchAll(/gpu_raster: draws=(\d+) instances=(\d+) fallbacks=(\d+) atlas_pages=(\d+)/g)) {
+for (const m of onLog.matchAll(/gpu_raster: draws=(\d+) instances=(\d+) fallbacks=(\d+) tracked=\d+ atlas_pages=(\d+)/g)) {
   draws += Number(m[1]);
   instances += Number(m[2]);
   fallbacks += Number(m[3]);

@@ -293,60 +293,63 @@ static float ui_corner_distance(float2 p, float2 s, float2 k1, float2 k2, float2
 
 // Coverage of one filled rounded rect at the device pixel in.pos.xy, from the local point.
 static float ui_rounded_coverage(const GpuTransform t, float2 p, float4 box, float4 r0, float4 r1) {
-  float2 centre = box.xy + 0.5f * box.zw;
-  float2 hsize = 0.5f * box.zw;
-  if (hsize.x < 0.0f) hsize.x = 0.0f;
-  if (hsize.y < 0.0f) hsize.y = 0.0f;
-  float2 rel = p - centre;
-  bool right = rel.x >= 0.0f, low = rel.y >= 0.0f;
-  float rx = right ? (low ? r1.x : r0.z) : (low ? r1.z : r0.x);
-  float ry = right ? (low ? r1.y : r0.w) : (low ? r1.w : r0.y);
-  // round_path clamps a radius to the box's own width or height, not to half of it: with the
-  // CSS overlap scaling applied on the CPU, a single corner may legitimately take the whole side.
-  rx = clamp(rx, 0.0f, box.z);
-  ry = clamp(ry, 0.0f, box.w);
-  float2 e = abs(rel) - hsize;
+  float2 box_lo = box.xy;
+  float2 box_hi = box.xy + box.zw;
+  if (box_hi.x < box_lo.x) { float swap = box_lo.x; box_lo.x = box_hi.x; box_hi.x = swap; }
+  if (box_hi.y < box_lo.y) { float swap = box_lo.y; box_lo.y = box_hi.y; box_hi.y = swap; }
+  float2 dims = box_hi - box_lo;
+  float2 centre = 0.5f * (box_lo + box_hi);
+  float2 hsize = 0.5f * dims;
+  float2 e = abs(p - centre) - hsize;
   float2x2 inv = float2x2(float2(t.inv[0], t.inv[1]), float2(t.inv[2], t.inv[3]));
   float gx = length(inv * float2(1.0f, 0.0f));
   float gy = length(inv * float2(0.0f, 1.0f));
-  float d;
-  float2 q = e + float2(rx, ry);
-  if (rx > 1e-6f && ry > 1e-6f && q.x > 0.0f && q.y > 0.0f) {
-    float2 box_lo = box.xy, box_hi = box.xy + box.zw;
-    float2 s, end, k1, k2, cc;
+  // The shape is the box minus the four corner regions outside their ellipses. round_path clamps
+  // a radius to the box's width or height, not to half of it: with the CSS overlap scaling applied
+  // on the CPU, one corner may take the whole side and its ellipse reaches past the box's
+  // midpoint. A point can then lie beyond more than one corner's centre, so every corner that
+  // constrains it is tested and the shape's distance is the largest of the constraints.
+  float d = ui_square_distance(e, gx, gy);
+  for (int i = 0; i < 4; i++) {
+    bool right = (i == 1 || i == 2);
+    bool low = (i == 2 || i == 3);
+    float rx = right ? (low ? r1.x : r0.z) : (low ? r1.z : r0.x);
+    float ry = right ? (low ? r1.y : r0.w) : (low ? r1.w : r0.y);
+    rx = clamp(rx, 0.0f, dims.x);
+    ry = clamp(ry, 0.0f, dims.y);
+    if (!(rx > 1e-6f && ry > 1e-6f)) continue;
+    float2 cc = float2(right ? box_hi.x - rx : box_lo.x + rx, low ? box_hi.y - ry : box_lo.y + ry);
+    bool beyondX = right ? p.x > cc.x : p.x < cc.x;
+    bool beyondY = low ? p.y > cc.y : p.y < cc.y;
+    if (!beyondX || !beyondY) continue;
+    float2 s, end, k1, k2;
     if (!right && !low) { // top-left
       s = float2(box_lo.x, box_lo.y + ry);
       end = float2(box_lo.x + rx, box_lo.y);
       k1 = s + float2(0.0f, -UI_CORNER_K * ry);
       k2 = end + float2(-UI_CORNER_K * rx, 0.0f);
-      cc = float2(box_lo.x + rx, box_lo.y + ry);
     } else if (right && !low) { // top-right
       s = float2(box_hi.x - rx, box_lo.y);
       end = float2(box_hi.x, box_lo.y + ry);
       k1 = s + float2(UI_CORNER_K * rx, 0.0f);
       k2 = end + float2(0.0f, -UI_CORNER_K * ry);
-      cc = float2(box_hi.x - rx, box_lo.y + ry);
     } else if (right && low) { // bottom-right
       s = float2(box_hi.x, box_hi.y - ry);
       end = float2(box_hi.x - rx, box_hi.y);
       k1 = s + float2(0.0f, UI_CORNER_K * ry);
       k2 = end + float2(UI_CORNER_K * rx, 0.0f);
-      cc = float2(box_hi.x - rx, box_hi.y - ry);
     } else { // bottom-left
       s = float2(box_lo.x + rx, box_hi.y);
       end = float2(box_lo.x, box_hi.y - ry);
       k1 = s + float2(-UI_CORNER_K * rx, 0.0f);
       k2 = end + float2(0.0f, UI_CORNER_K * ry);
-      cc = float2(box_lo.x + rx, box_hi.y - ry);
     }
     // Inside is the ellipse's side of the arc. Comparing the point's distance to the corner
     // centre with the closest point's is unreliable on an eccentric corner: the boundary's
     // distance from that centre runs from one radius to the other along the arc.
     float2 u = (p - cc) / float2(rx, ry);
     float dl = ui_corner_distance(p, s, k1, k2, end);
-    d = (dot(u, u) > 1.0f ? 1.0f : -1.0f) * dl * t.scale;
-  } else {
-    d = ui_square_distance(e, gx, gy);
+    d = max(d, (dot(u, u) > 1.0f ? 1.0f : -1.0f) * dl * t.scale);
   }
   return clamp(0.5f - d, 0.0f, 1.0f);
 }
@@ -1026,7 +1029,8 @@ fragment float4 ui_shadow_fragment(ShadowOut in [[stage_in]],
   const GpuShadow s = items[in.which];
   const GpuTransform x = xforms[s.xform_id];
   float2 dev = in.pos.xy;
-  float2 d = dev - float2(x.t[0], x.t[1]);
+  // inv_t is already -M^-1 t, so the translation must not be subtracted from dev again.
+  float2 d = dev;
   float2 p = float2(x.inv[0] * d.x + x.inv[1] * d.y + x.inv_t[0],
                     x.inv[2] * d.x + x.inv[3] * d.y + x.inv_t[1]);
   float cast = shadow_cov(erf_lut, p, dev, s.cast_box, s.cast_r0, s.cast_r1, s.sigma, x);

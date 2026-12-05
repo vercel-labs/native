@@ -60,6 +60,8 @@ html, body { margin: 0; width: ${W}px; height: ${H}px; background: #eef2f7; }
 <div class="box" style="left:140px;top:120px;width:80px;height:60px;background:#ffffff;box-shadow:inset 6px 6px 16px 2px rgba(22,163,74,0.8)"></div>
 <div class="box" style="left:250px;top:120px;width:50px;height:60px;background:#f59e0b;box-shadow:-8px 0 8px -2px #f59e0b"></div>
 <div class="box" style="left:20px;top:190px;width:100px;height:40px;background:#0ea5e9;box-shadow:0 4px 32px #0f766e"></div>
+<div class="box" style="left:140.5px;top:190.25px;width:70.5px;height:40px;background:#a16207;box-shadow:0 6px 12px rgba(2,6,23,0.5)"></div>
+<div class="box" style="left:250.5px;top:185.75px;width:50.5px;height:45px;background:#7c3aed;transform:translate(3.5px,2.25px);box-shadow:0 4px 10px rgba(15,23,42,0.6)"></div>
 </body></html>`;
 
 // A stack of shadow-only boxes: consecutive CMD_SHADOW commands with nothing between them, so
