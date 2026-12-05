@@ -49,9 +49,14 @@ typedef struct {
   // The command draws a texture the host keeps up to date itself (a canvas's buffer): it is a
   // chunk of its own, which the host draws from that texture instead of rastering.
   int external;
-  // An effect whose filter shows the pixels behind it (a backdrop filter): what it draws depends
-  // on the frame around it, so a mask that holds one is not split.
+  // An effect group whose filter chain includes a backdrop filter: it reads the pixels behind its
+  // box, which only the host's compositor can give it, so it is always a chunk of its own. What it
+  // draws depends on the frame around it, so a mask that holds one is not split.
   int backdrop;
+  // An effect group the host can raster as one chunk of its own: a filter or an opacity group,
+  // which its replay applies to the chunk's own pixels. A blend mode needs what is under it and
+  // leaves this clear, which keeps such a frame on the flat replay.
+  int effect_chunk;
   // An effect group whose chain blends the group with the page behind it (mix-blend-mode): the
   // backdrop is not in the group's own commands, so a raster of the group alone cannot reproduce
   // it, and the frame keeps the flat replay.
@@ -105,6 +110,7 @@ typedef struct {
   int mask_role;
   int mask_id;
   CompRect mask_box;
+  int backdrop; // the run is one effect group with a backdrop filter, drawn over a sampled backdrop
 } CompWalkChunk;
 
 typedef struct {
