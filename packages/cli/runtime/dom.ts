@@ -2568,6 +2568,8 @@ export class Node extends EventTarget {
   gridCbY = 0;
   gridCbW = 0;
   gridCbH = 0;
+  /** The inline size of the grid area this item was placed in, or -1 while it is not a grid item. */
+  gridAreaW = -1;
   /** Out of flow and inline-level before it was blockified: its static position is inline. */
   wasInline = false;
   /** Which of `lines` a forced break ended (1) rather than the wrap (0), for text-align-last. */
