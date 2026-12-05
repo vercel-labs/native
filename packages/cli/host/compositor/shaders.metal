@@ -12,6 +12,11 @@ struct Uniforms {
   float2 view;
   float2 flags; // MT_SAMPLE_* bits (metal.m), then unused
   float4 tint;
+  float4 blur; // the blur pass: 1 along y (0 along x), the tap count, then unused
+  // The blur pass's kernel, centre first: the weight of the tap i texels from the centre, filled
+  // by the host so the shader never recomputes a Gaussian for every pixel. A tap reach past 128
+  // texels is not used: the host keeps the CPU kernel for those.
+  float w[129];
 };
 struct VOut { float4 pos [[position]]; float2 uv; };
 
@@ -55,6 +60,87 @@ fragment float4 quad_mask_fragment(VOut in [[stage_in]], texture2d<float> conten
   float4 c = content.sample(s, in.uv);
   float a = mask.sample(s, in.uv).a;
   return c * a * u.params.x;
+}
+
+// A separable Gaussian blur: run it twice, once along x and once along y, with `flags.x/y` the
+// direction and `flags.z` the tap count, `params.w` the sigma in texels. It is the pass a blurred
+// line or a blurred backdrop runs on the GPU instead of three box passes over the CPU bitmap.
+fragment float4 blur_fragment(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]],
+                              constant Uniforms &u [[buffer(0)]]) {
+  constexpr sampler lin(coord::normalized, filter::linear, address::clamp_to_edge);
+  float2 texel = float2(1.0f / max(u.params.y, 1.0f), 1.0f / max(u.params.z, 1.0f));
+  float2 dir = float2(1.0f - u.blur.x, u.blur.x);
+  int taps = (int)u.blur.y;
+  if (taps < 1) return tex.sample(lin, in.uv);
+  // The kernel is symmetric and comes from the host: one fetch per tap either side, weighted.
+  float4 sum = tex.sample(lin, in.uv) * u.w[0];
+  float wsum = u.w[0];
+  for (int i = 1; i <= taps; i++) {
+    float w = u.w[i];
+    sum += tex.sample(lin, in.uv + dir * texel * float(i)) * w;
+    sum += tex.sample(lin, in.uv - dir * texel * float(i)) * w;
+    wsum += 2.0f * w;
+  }
+  return sum / wsum;
+}
+
+// A backdrop filter's colour change: the 4x5 matrix CSS filters are defined as, on straight
+// colour, with the offsets already scaled to 0..1. The backdrop itself has been blurred into the
+// texture already; this draws it over the box with that change and the element's corner shape.
+struct BackdropColor {
+  float4 row0;
+  float4 row1;
+  float4 row2;
+  float4 row3;
+  float4 off;
+  // The clips the chunk sits inside that round their corners, in the blurred texture's texels: x,
+  // y, w, h, then the radius along each axis. A box of no width or height is unused.
+  float4 clipBox[4];
+  float4 clipRadii[4];
+};
+
+fragment float4 backdrop_fragment(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]],
+                                  constant Uniforms &u [[buffer(0)]],
+                                  constant BackdropColor &cm [[buffer(1)]]) {
+  constexpr sampler lin(coord::normalized, filter::linear, address::clamp_to_edge);
+  float2 size = float2(u.params.y, u.params.z);
+  if (u.params.w > 0.0f) {
+    float2 p = in.uv * size;
+    // The corner radius is measured in the blurred texture's texels, and the box is not square
+    // there, so each axis has its own: params.w along x, flags.x along y.
+    float2 r = float2(u.params.w, u.flags.x > 0.0f ? u.flags.x : u.params.w);
+    // CSS clamps a radius to half the box on each axis. Without the clamp a radius larger than a
+    // side leaves that side's term positive across the whole box, and the test below discards
+    // strips along the two edges the radius does not fit instead of just the corners.
+    r = min(r, size * 0.5f);
+    float2 q = abs(p - size * 0.5f) - (size * 0.5f - r);
+    float2 qn = q / r;
+    if (max(qn.x, qn.y) > 0.0f && length(max(qn, 0.0f)) > 1.0f) discard_fragment();
+  }
+  // The rounded clips around the element cut the filtered pixels too: an overflow box with a
+  // border radius keeps its content, and the blur drawn under it, out of its corners.
+  for (int i = 0; i < 4; i++) {
+    float2 box = cm.clipBox[i].zw;
+    if (box.x <= 0.0f || box.y <= 0.0f) continue;
+    float2 local = in.uv * size - cm.clipBox[i].xy;
+    if (local.x < 0.0f || local.y < 0.0f || local.x > box.x || local.y > box.y) discard_fragment();
+    float2 rr = min(float2(cm.clipRadii[i].x, cm.clipRadii[i].y), box * 0.5f);
+    if (rr.x <= 0.0f || rr.y <= 0.0f) continue;
+    float2 q = abs(local - box * 0.5f) - (box * 0.5f - rr);
+    float2 qn = q / rr;
+    if (max(qn.x, qn.y) > 0.0f && length(max(qn, 0.0f)) > 1.0f) discard_fragment();
+  }
+  float4 c = tex.sample(lin, in.uv);
+  // The matrices are defined on straight colour; a transparent pixel keeps its alpha.
+  if (c.a <= 0.0f) return float4(0.0f);
+  float3 s = c.rgb / c.a;
+  float4 o;
+  o.x = dot(cm.row0.xyz, s) + cm.row0.w * c.a + cm.off.x;
+  o.y = dot(cm.row1.xyz, s) + cm.row1.w * c.a + cm.off.y;
+  o.z = dot(cm.row2.xyz, s) + cm.row2.w * c.a + cm.off.z;
+  o.w = dot(cm.row3.xyz, s) + cm.row3.w * c.a + cm.off.w;
+  o = clamp(o, 0.0f, 1.0f);
+  return float4(o.rgb * o.a, o.a) * u.tint * u.params.x;
 }
 
 // A canvas fill an implicit shape describes: a rect or an oval. The host sends one per shape in one
@@ -1026,7 +1112,8 @@ fragment float4 ui_shadow_fragment(ShadowOut in [[stage_in]],
   const GpuShadow s = items[in.which];
   const GpuTransform x = xforms[s.xform_id];
   float2 dev = in.pos.xy;
-  float2 d = dev - float2(x.t[0], x.t[1]);
+  // inv_t is already -M^-1 t, so the translation must not be subtracted from dev again.
+  float2 d = dev;
   float2 p = float2(x.inv[0] * d.x + x.inv[1] * d.y + x.inv_t[0],
                     x.inv[2] * d.x + x.inv[3] * d.y + x.inv_t[1]);
   float cast = shadow_cov(erf_lut, p, dev, s.cast_box, s.cast_r0, s.cast_r1, s.sigma, x);

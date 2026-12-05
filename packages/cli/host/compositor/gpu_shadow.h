@@ -154,16 +154,16 @@ static inline void gpu_shadow_encode(GpuShadow *out, int inset,
 
   // A hard shadow is the shape itself, so a square one snaps to the pixel grid exactly as the
   // box's own fill does; a rounded one keeps its path unsnapped. A blurred shadow's shape is
-  // drawn far off screen and never rasterized, so its box is never snapped.
-  if (hard) {
-    if (gpu_shadow_square(cast_r)) {
-      double s[4]; gpu_shadow_snap_box(cast[0], cast[1], cast[2], cast[3], m, t, transformed, ph, s);
-      cast[0] = s[0]; cast[1] = s[1]; cast[2] = s[2]; cast[3] = s[3];
-    }
-    if (gpu_shadow_square(clip_r)) {
-      double s[4]; gpu_shadow_snap_box(clip[0], clip[1], clip[2], clip[3], m, t, transformed, ph, s);
-      clip[0] = s[0]; clip[1] = s[1]; clip[2] = s[2]; clip[3] = s[3];
-    }
+  // drawn far off screen and never rasterized, so its own box is never snapped, but its clip is
+  // the element's box, which the page paints snapped: an unsnapped clip leaves a fringe along
+  // the background at a fractional position.
+  if (hard && gpu_shadow_square(cast_r)) {
+    double s[4]; gpu_shadow_snap_box(cast[0], cast[1], cast[2], cast[3], m, t, transformed, ph, s);
+    cast[0] = s[0]; cast[1] = s[1]; cast[2] = s[2]; cast[3] = s[3];
+  }
+  if (gpu_shadow_square(clip_r)) {
+    double s[4]; gpu_shadow_snap_box(clip[0], clip[1], clip[2], clip[3], m, t, transformed, ph, s);
+    clip[0] = s[0]; clip[1] = s[1]; clip[2] = s[2]; clip[3] = s[3];
   }
 
   out->cast_box[0] = (float)cast[0]; out->cast_box[1] = (float)cast[1];
