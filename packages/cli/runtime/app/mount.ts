@@ -867,8 +867,12 @@ export function frame(): void {
         if (!addDamageRects(extra)) markDamageFull("composite-overflow");
       }
     }
-    if (!damage.full && composited.length > 0 && !addDamageRects(composited)) {
-      markDamageFull("composite-overflow");
+    if (!damage.full && composited.length > 0) {
+      // A backdrop filter samples the pixels behind its box: a composited region that reaches a
+      // filtered panel (a scrollbar fading behind one) changes the filtered result across the
+      // whole panel, so the panel's region joins the damage like any other.
+      addBackdropDamage(composited, [], composited.slice());
+      if (!addDamageRects(composited)) markDamageFull("composite-overflow");
     }
     if (damage.full) {
       paintRoot(root);
