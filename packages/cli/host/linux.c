@@ -5902,6 +5902,10 @@ static size_t replay_range(Replay *r, size_t i) {
         cairo_matrix_invert(&inv) == CAIRO_STATUS_SUCCESS;
       if (invertible) {
         cairo_transform(cr, &m);
+        // A filter, mask or backdrop region cut further in is the box mapped through this matrix:
+        // the element's own transform has to be in it, or the filtered picture is cut where the
+        // box sat before the transform and the transform inside the group paints it out of frame.
+        cairo_get_matrix(cr, &r->base);
       } else {
         cairo_new_path(cr);
         cairo_rectangle(cr, 0, 0, 0, 0);
@@ -5910,6 +5914,7 @@ static size_t replay_range(Replay *r, size_t i) {
     } else if (c->kind == CMD_UNCLIP) {
       if (r->depth > 0 && r->saved[--r->depth]) r->transforms--;
       cairo_restore(cr);
+      cairo_get_matrix(cr, &r->base); // the matrix the popped state saved is current again
     } else if (c->kind == CMD_IMAGE) {
       cairo_surface_t *surf = image_surface(c->image);
       if (surf && c->image >= 0 && c->image < g_image_count) {
