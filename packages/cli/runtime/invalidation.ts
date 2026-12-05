@@ -20,6 +20,13 @@ export const dirty = { style: true, layout: true, paint: true, composite: false 
 export const textVersion = { n: 0 };
 
 /**
+ * Scroll containers that held a box the last full paint skipped because its ink missed the clip.
+ * Their recorded content is incomplete, so a scroll of one of them paints the page again instead
+ * of moving a layer the display list only partly holds (see scrollInstant).
+ */
+export const culledScrollers: Set<Node> = new Set();
+
+/**
  * The pseudo-class state bits the app's rules ask about: the compiled tables' rule and ancestor
  * states, and every form state a runtime sheet may name. A script that changes a control's state
  * reads it to know whether a restyle is due. There is no per-element record of who cares, since
@@ -75,13 +82,28 @@ export function setCompositorStyleInvalidation(fn: (el: Node) => boolean): void 
  * says the change only moves or fades the box, so the compositor may take it instead of a paint.
  */
 export function invalidateStyleOf(el: Node, textMoves: boolean = true,
-                                  compositorOnly: boolean = false): void {
+                                  compositorOnly: boolean = false,
+                                  paintOnly: boolean = false): void {
   // The element whose own style changed, whichever subtree the restyle has to start from.
   const changed = el;
   // A change can reach further than its own subtree: an ancestor whose `dir=auto` reads the
   // text below it, for one. style.ts says where the restyle has to start.
   const root = restyleRootFor(el);
   if (root !== null) el = root;
+  // A write that only changes how the element paints - opacity, z-index, a transform it already
+  // had - moves no box, inherits to nothing and no selector can test the element's own values, so
+  // its own style is resolved again and its box painted, with no pass over anything else. A rule
+  // that tests the style attribute is the exception: the write then changes which rules match.
+  if (paintOnly && !styleAttrTested(el)) {
+    // The element's own values are resolved again whatever takes the frame: a transform the
+    // compositor moves is read from the computed style, and an opacity group's alpha is too. The
+    // style root goes in before the compositor answers, as the page pass's did.
+    selfStyleRoots.push(changed);
+    if (compositorOnly && compositorStyleChange(changed)) return;
+    if (incremental.on) markPaintDirty(changed);
+    else markFullPaint();
+    return;
+  }
   const reach = el.isConnected ? subtreeRestyleOk(el) : 0;
   if (reach === 0) {
     invalidateStyle();
@@ -126,6 +148,21 @@ export function setRestyleRootFor(fn: (el: Node) => Node | null): void {
 export function takeStyleRoots(): Node[] {
   const out = styleRoots.splice(0, styleRoots.length);
   return out;
+}
+
+/** The elements whose own style is due a computation and nothing else's (see invalidateStyleOf). */
+export const selfStyleRoots: Node[] = [];
+
+export function takeSelfStyleRoots(): Node[] {
+  const out = selfStyleRoots.splice(0, selfStyleRoots.length);
+  return out;
+}
+
+/** Installs whether a rule in the page tests the style attribute: style.ts answers it. */
+let styleAttrTested: (el: Node) => boolean = () => false;
+
+export function setStyleAttrTestedCheck(fn: (el: Node) => boolean): void {
+  styleAttrTested = fn;
 }
 
 /**
@@ -258,6 +295,14 @@ export const paintDamage = {
   /** Each node's painted bounds when it was marked, parallel to `nodes`; null when it had none. */
   oldBounds: [] as (number[] | null)[],
   /**
+   * The boxes whose pixels are a surface of their own: a canvas or a video the host draws from a
+   * texture. Repainting one costs a texture upload and the quad, not the page's content, so their
+   * damage never makes a frame paint the whole page (see computeDamage).
+   */
+  surfaces: [] as Node[],
+  /** Each surface's painted bounds when it was marked, parallel to `surfaces`. */
+  surfaceBounds: [] as (number[] | null)[],
+  /**
    * Rectangles in viewport coordinates to record again, for a change that has geometry of its
    * own: a scroll's scrollport, or the band a selection highlight grew over. They are the old
    * and the new regions together, so they need no bounds captured before the change.
@@ -290,6 +335,8 @@ export function markFullPaint(site: string = ""): void {
   paintDamage.full = true;
   paintDamage.nodes.length = 0;
   paintDamage.oldBounds.length = 0;
+  paintDamage.surfaces.length = 0;
+  paintDamage.surfaceBounds.length = 0;
   paintDamage.rects.length = 0;
   dirty.paint = true;
 }
@@ -303,6 +350,23 @@ let paintBoundsHook: (node: Node) => number[] | null = () => null;
 
 export function setPaintBoundsHook(fn: (node: Node) => number[] | null): void {
   paintBoundsHook = fn;
+}
+
+/**
+ * Installs where a node last painted, for a box the compositor moved since: the paint pass answers
+ * with the box's recorded place, so a later paint damages the place the pixels are actually at.
+ */
+let oldBoundsHook: (node: Node) => number[] | null = () => null;
+let oldBoundsSet = false;
+
+export function setOldBoundsHook(fn: (node: Node) => number[] | null): void {
+  oldBoundsHook = fn;
+  oldBoundsSet = true;
+}
+
+/** The recorded place of a node the compositor moved, or null. */
+export function recordedPlaceOf(node: Node): number[] | null {
+  return oldBoundsSet ? oldBoundsHook(node) : null;
 }
 
 /**
@@ -341,17 +405,52 @@ export function markLayoutDirty(el: Node): void {
  */
 export function markPaintDirty(node: Node, fresh: boolean = false): void {
   if (paintDamage.full) return;
-  if (!node.isConnected) {
-    markFullPaint("dirty-disconnected");
-    return;
-  }
+  // A node the document doesn't hold has no painted span, so a change to it paints nothing. It
+  // is painted when it is put in the document: the layout pass that follows records its box. This
+  // is the scratch-canvas path — an app samples a picture into a canvas made with createElement
+  // every frame, and its draws must not paint the page.
+  if (!node.isConnected) return;
+  // One entry per node per frame: a canvas redrawn in a hundred pieces is still one box.
+  if (node.paintMark === markStamp) return;
+  node.paintMark = markStamp;
   if (paintDamage.nodes.length < 256) {
     paintDamage.nodes.push(node);
     // A box that arrived this frame has no old pixels; its bounds before layout would resolve to
     // the block it was put in, and damaging that whole block is what repainted a whole list.
-    paintDamage.oldBounds.push(fresh ? null : paintBoundsHook(node));
+    // A box the compositor moved since its last paint is damaged where the pixels are, not where
+    // its layout says: the recorded place is the one the picture holds.
+    const was = fresh ? null : recordedPlaceOf(node);
+    paintDamage.oldBounds.push(was !== null ? was : (fresh ? null : paintBoundsHook(node)));
   } else {
     markFullPaint("dirty-overflow");
+    return;
+  }
+  dirty.paint = true;
+}
+
+/** The frame's mark generation: a node already in `paintDamage.nodes` is not added again. A canvas
+ *  an app draws a hundred pieces into is one box to repaint, and a page that marked it per draw
+ *  would otherwise overflow the list and paint the whole page. */
+let markStamp = 1;
+
+/** The surface generation, for `markSurfaceDirty`. */
+let surfaceStamp = 1;
+
+/**
+ * Asks for a repaint of a surface's box: a canvas or a video whose own pixels changed. The host
+ * draws such a box from a texture, so the box is repainted with the page's other damage but its
+ * area does not count towards the area that gives up on damage-limited painting.
+ */
+export function markSurfaceDirty(node: Node): void {
+  if (paintDamage.full) return;
+  if (!node.isConnected) return;
+  if (node.surfaceMark === surfaceStamp) return;
+  node.surfaceMark = surfaceStamp;
+  if (paintDamage.surfaces.length < 256) {
+    paintDamage.surfaces.push(node);
+    paintDamage.surfaceBounds.push(paintBoundsHook(node));
+  } else {
+    markFullPaint("surface-overflow");
     return;
   }
   dirty.paint = true;
@@ -362,7 +461,11 @@ export function clearPaintDamage(): void {
   paintDamage.full = false;
   paintDamage.nodes.length = 0;
   paintDamage.oldBounds.length = 0;
+  paintDamage.surfaces.length = 0;
+  paintDamage.surfaceBounds.length = 0;
   paintDamage.rects.length = 0;
+  markStamp++;
+  surfaceStamp++;
 }
 
 export function invalidatePaint(): void {

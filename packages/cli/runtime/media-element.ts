@@ -10,7 +10,8 @@ import { AudioContext } from "./audio/context.ts";
 import type { AudioBuffer } from "./audio/buffer.ts";
 import type { AudioBufferSourceNode } from "./audio/sources.ts";
 import type { GainNode } from "./audio/effects.ts";
-import { Event, HTMLMediaElement, HTMLVideoElement, invalidatePaint, setMediaDelegate, setMediaRouteHook } from "./dom.ts";
+import { Event, HTMLMediaElement, HTMLVideoElement, setMediaDelegate, setMediaRouteHook } from "./dom.ts";
+import { markSurfaceDirty } from "./invalidation.ts";
 import { fetch, resolveAssetPath } from "./fetch.ts";
 import {
   hostVideoClose, hostVideoDuration, hostVideoHeight, hostVideoOpen, hostVideoPause, hostVideoPlay,
@@ -254,7 +255,8 @@ function tickVideo(v: VideoState): void {
   if (!v.playing || v.handle < 0) return;
   const time = hostVideoTime(v.handle);
   el._setCurrentTime(time);
-  invalidatePaint();
+  // The frame the video shows changed: its own box repaints from the video's texture, not the page.
+  markSurfaceDirty(el);
   const now = Date.now();
   if (now - v.lastUpdate >= 250) {
     v.lastUpdate = now;

@@ -17,6 +17,7 @@ import { borderBottom, borderLeft, borderPx, borderRight, borderTop, clipMargin,
 import { paintSvg } from "./svg.ts";
 import { contentRect, smoothImage } from "./image-fit.ts";
 import { isEmptyCell, isVoidTablePart } from "./layout/table.ts";
+import { isScrollContainer } from "./layout/flex.ts";
 import { paintBackgroundImages, paintCanvasImages, hasBackgroundImage, backgroundClipBox, backgroundClipRadii, boxRect, scrollsWithContents } from "./background.ts";
 import { hasBorderImage, paintBorderImage } from "./border-image.ts";
 import { borderRadii, insetRadii, rounded } from "./radius.ts";
@@ -33,15 +34,15 @@ import { hasTransform, isBackFacing, pageMatrix, pageQuad, toLocalPoint } from "
 import { compositableBits } from "./animation.ts";
 import { LAYER_TRANSFORM, willChangeBits } from "./layers.ts";
 import { setPointHitsHook } from "./point-hook.ts";
-import { backdropReuses, damage, damageSerialsText, damageVerify, lastInkHitsDamage,noteScrollThumb, onDamagePath, paintBoundsOf, recordFullInk } from "./paint-damage.ts";
-import { setPaintBoundsHook } from "./invalidation.ts";
+import { backdropReuses, damage, damageSerialsText, damageVerify, lastInkFor, lastInkHitsDamage,noteScrollThumb, onDamagePath, paintBoundsOf, recordFullInk } from "./paint-damage.ts";
+import { culledScrollers, setPaintBoundsHook } from "./invalidation.ts";
 import { flushLayoutHook } from "./layout-flush-hook.ts";
 import { elementFilter, elementBackdropFilter } from "./filters.ts";
 import type { FilterOp } from "./filters.ts";
 import { paintSelectPopup } from "./select-popup.ts";
 import { willChangeRows } from "../shared/css/willchange.ts";
 import { scrollbarNow } from "./app/scrollbar.ts";
-import { BAR_DRAWN, BAR_FADED, BAR_NONE, clearPending, clearRecorded, noteOpacity, noteOutsideScrollTransform, noteScroll, noteScrollBar, noteScrollBarState, noteTransform, scrollContentPainted, scrollContentRecorded } from "./compositor.ts";
+import { BAR_DRAWN, BAR_FADED, BAR_NONE, clearPending, clearRecorded, forgetCommands, noteOpacity, noteOutsideScrollTransform, noteScroll, noteScrollBar, noteScrollBarState, noteTransform, scrollContentPainted, scrollContentRecorded } from "./compositor.ts";
 import { frameTimes } from "./frame-times.ts";
 
 setPaintBoundsHook(paintBoundsOf);
@@ -157,6 +158,9 @@ function editableCaretBox(host: Element, node: Node, offset: number): EditableCa
 function caretHitsDamage(left: number, top: number, height: number): boolean {
   if (!damage.limited) return true;
   for (const r of damage.rects) {
+    if (left + 2 > r[0] && left < r[0] + r[2] && top + height > r[1] && top < r[1] + r[3]) return true;
+  }
+  for (const r of damage.surfaceRects) {
     if (left + 2 > r[0] && left < r[0] + r[2] && top + height > r[1] && top < r[1] + r[3]) return true;
   }
   return false;
@@ -2788,8 +2792,10 @@ function paintBox(el: Node, x: number, y: number, parentOpacity: number, skipBg:
       if (layered) hostLayerPush(el.serial, (layerBits & LAYER_TRANSFORM) !== 0 ? P.PK_TRANSFORM : P.PK_EFFECT);
       // The floats-only pass stays a floats-only pass: it runs again once the box's own content
       // has been painted, so it must not paint that content a second time.
+      cullBlocked++;
       if (mode === 2) paintBox(el, x, y, parentOpacity, skipBg, below, 2, true);
       else paintContext(el, x, y, parentOpacity, skipBg, true);
+      cullBlocked--;
       if (layered) hostLayerPop();
       if (effect !== 0) hostEffectPop();
       if (masking) hostMaskPop();
@@ -3051,6 +3057,7 @@ function paintBox(el: Node, x: number, y: number, parentOpacity: number, skipBg:
     scrolledContent.push(el);
     openScrollX += scrollX;
     openScrollY += scrollY;
+    scrollDepth++;
   }
   if (own && !skipContent) {
     if (holdText) {
@@ -3086,6 +3093,7 @@ function paintBox(el: Node, x: number, y: number, parentOpacity: number, skipBg:
         // is what keeps a full paint proportional to the visible rows rather than to the list.
         const bx = px + c.x;
         if (cullingOn() && paintsInsideBox(c) && !inClip(bx, cy, c.w, c.h)) continue;
+        if (paintCullByInk(c)) continue;
         // A caption sits outside the table's border box, so the table's own overflow clip doesn't
         // cut it, though it still cuts everything else the table paints.
         const caption = clipped && display(c) === P.D_TABLE_CAPTION && paintedClips.length > 0;
@@ -3107,6 +3115,7 @@ function paintBox(el: Node, x: number, y: number, parentOpacity: number, skipBg:
     heldClipMark = outerClipMark;
   }
   if (scrollsOurs) {
+    scrollDepth--;
     hostStatePop();
     scrolledContent.pop();
     openScrollX -= scrollX;
@@ -3192,6 +3201,8 @@ function paintsInsideBox(el: Node): boolean {
   const name = el.localName;
   if (name === "img" || name === "canvas" || name === "video" || name === "svg" ||
       name === "input" || name === "select" || name === "textarea") return false;
+  // A border image paints past the border box by its outset.
+  if (el.sv[P.P_BORDER_IMAGE_SOURCE] !== -1) return false;
   // Text that outgrows its box is drawn past the box's edge.
   if (el.naturalW > el.w + 0.5 || el.naturalH > el.h + 0.5) return false;
   return true;
@@ -3228,6 +3239,8 @@ function computeFits(el: Node): boolean {
   if (hasClipPath(el) || hasMask(el) || willChangeBits(el) !== 0) return false;
   if (boxShadows(el).length > 0 || textShadows(el).length > 0) return false;
   if (el.sv[P.P_OUTLINE_STYLE] !== 0 && el.sv[P.P_OUTLINE_WIDTH] > 0) return false;
+  // A border image paints past the border box by its outset.
+  if (el.sv[P.P_BORDER_IMAGE_SOURCE] !== -1) return false;
   const name = el.localName;
   if (name === "img" || name === "canvas" || name === "video" || name === "svg" ||
       name === "input" || name === "select" || name === "textarea") return false;
@@ -3266,6 +3279,74 @@ function reachesClip(x: number, y: number, w: number, h: number, clip: number[] 
 /** The innermost clip the paint is inside, or null at the page's own top. */
 function activeClip(): number[] | null {
   return paintedClips.length > 0 ? paintedClips[paintedClips.length - 1] : null;
+}
+
+/** How deep the painter is inside a wrapper (transform, layer, effect, mask, clip path) and
+ *  inside a scroll container's content. There the compositor can move what was recorded without
+ *  a repaint, so a box's ink this frame does not bound where it can show; the walk does not cull.
+ */
+let cullBlocked = 0;
+let scrollDepth = 0;
+
+/**
+ * Whether the last full paint skipped nothing and nothing has been laid out since. The per-box
+ * checks are then left out entirely: a page whose content all reaches the clip (a fully visible
+ * canvas app, say) pays one boolean per box instead of the cull's guards and ink lookups. Any
+ * layout pass re-arms them, and so does a paint that did skip something.
+ */
+let cullIdle = false;
+let cullMark = -1;
+let cullSeen = 0;
+
+/** A number that changes with every full and local layout pass. */
+function layoutMark(): number {
+  return layoutPasses.full * 1000000 + layoutPasses.local;
+}
+
+/**
+ * Whether the box's subtree ink misses the clip, so nothing it holds can paint inside it. The
+ * ink is this frame's (recordFullInk runs before the walk); a damaged frame limits itself by its
+ * rectangles instead. Inside a wrapper or a scroller the compositor may move the content later,
+ * so a box there is always painted.
+ */
+function paintCullByInk(el: Node): boolean {
+  if (cullIdle || !cullingOn() || !damage.full || cullBlocked > 0 || scrollDepth > 0) return false;
+  if (!(el instanceof Element)) return false;
+  const ink = lastInkFor(el);
+  if (ink === undefined || ink === null) return false;
+  // The common case: the box reaches the clip, so it paints and nothing more is looked at. On a
+  // page whose boxes all reach the clip (a scene that fills the window) this is the whole cost of
+  // the cull — one ink lookup and four comparisons per box.
+  if (reachesClip(ink[0], ink[1], ink[2], ink[3], activeClip())) return false;
+  // What the ink pass cannot bound, or what the compositor can move without a repaint, is
+  // painted wherever it says it is: a turned box, a transform, effect or will-change layer, a
+  // clip or mask, a border image that may outset past the box, and replaced content or a control
+  // that draws its own object.
+  if (el.vtext !== 0) return false;
+  if (hasTransform(el) || effectKind(el) !== 0 || willChangeBits(el) !== 0) return false;
+  if (hasClipPath(el) || hasMask(el)) return false;
+  // A border image is not part of the ink's bound: it paints past the border box by its outset,
+  // into the clip if the outset reaches. Any source but -1 is a border image — a gradient's id is
+  // negative and its unit is not U_NONE, so neither a non-negative test nor hasBorderImage() sees it.
+  if (el.sv[P.P_BORDER_IMAGE_SOURCE] !== -1) return false;
+  const name = el.localName;
+  if (name === "img" || name === "canvas" || name === "video" || name === "svg" ||
+      name === "input" || name === "select" || name === "textarea") return false;
+  // A box inside a scroll container carries that container's scroll transform (a positioned box
+  // takes it when it is painted), so a later scroll can move it into view without a repaint. The
+  // containers that hold a skipped box are remembered, and a scroll of one paints the page again
+  // (see scrollInstant): nothing that was skipped can then be shown from a display list without it.
+  // Only a skipped box walks its ancestors, so a page that culls nothing pays nothing here.
+  for (let p: Node | null = el.parentElement; p !== null; p = p.parentElement) {
+    if (p instanceof Element && isScrollContainer(p)) culledScrollers.add(p);
+  }
+  // The document's own scroll moves the viewport's content without a repaint, whatever the root's
+  // overflow says, and a skipped box is recorded in that content: a scroll of the root has to
+  // paint the page again, as a scroll of any other container does.
+  const root = el.ownerDocument === null ? null : el.ownerDocument.documentElement;
+  if (root !== null) culledScrollers.add(root);
+  cullSeen++;
+  return true;
 }
 
 /** Paints the floats of a box's children in tree order, each with its own content. */
@@ -3320,6 +3401,9 @@ function paintPositioned(el: Node, parentOpacity: number): void {
   // A positioned box whose own rectangle, children and shadows all stay inside it is skipped
   // when the clip misses that rectangle, as the in-flow walk skips its children.
   if (cullingOn() && subtreeFitsBox(el) && !screenInClip(p[0], p[1], el.w, el.h)) return;
+  // A box whose subtree ink misses the clip holds nothing that can paint inside it, whatever
+  // shape its subtree has (a row whose pseudo box is positioned, say): skip the whole subtree.
+  if (paintCullByInk(el)) return;
   const clips = clipChain(el);
   for (const r of clips) hostClipPush(el.serial, P.PK_CLIP_RECT, r[0], r[1], r[2], r[3], 0);
   // This box is painted by the context around it, outside the content transform of every scroll
@@ -3517,7 +3601,7 @@ function paintViewportScrollbar(root: Element): void {
 /** A display list of only the damaged regions: the page is walked once with a clip made of every
  *  damaged rectangle, so the commands recorded are the ones the retained backing has to repaint. */
 export function paintRootDamage(root: Node, rects: number[][]): void {
-  clearRecorded();
+  forgetCommands();
   clearPending();
   wrappedScrollers.length = 0;
   scrolledContent.length = 0;
@@ -3526,11 +3610,19 @@ export function paintRootDamage(root: Node, rects: number[][]): void {
   openScrollX = 0;
   openScrollY = 0;
   const background = canvasColor(root);
-  const spec = rectsText(rects);
+  const spec = rectsText(rects.concat(damage.surfaceRects));
   // On a compositing window a damaged frame is patched over the picture the last frame presented:
   // when the host has no picture to patch, or can't place the damaged boxes in it, it answers no
   // and the frame paints the whole page instead.
-  if (hostCompositorOn() !== 0 && hostDamageCanMerge(damageSerialsText(), spec) === 0) {
+  // A frame with no named box (a surface-only or compositor-only frame) still chose damage: the
+  // root names it, so the host patches the picture rather than being asked for a full paint.
+  let serials = damageSerialsText();
+  if (serials === "") serials = String(root.serial);
+  if (hostCompositorOn() !== 0 && hostDamageCanMerge(serials, spec) === 0) {
+    // The rectangles were worked out, but the host had no picture to patch them into (a headless
+    // run presents none), so this frame paints the page whole. The stats line says so: a test that
+    // reads the paint stage must not take this frame for a damaged one.
+    damage.reason = "damaged-fallback";
     paintRoot(root);
     return;
   }
@@ -3538,25 +3630,47 @@ export function paintRootDamage(root: Node, rects: number[][]): void {
   // composited from it: noteScroll records that for the scroll containers it walks.
   paintState.partial = true;
   hostDamageBegin(background, spec);
-  // One clip holding every damaged rectangle, so the walk happens once. Culling uses their
-  // bounding box: a box outside it is skipped, and one inside is painted (the clip cuts the rest).
-  const bbox = rectsBBox(rects);
-  hostClipPushShape(root.serial, P.PK_CLIP_SHAPE, rectsPath(rects), 0);
-  paintedClips.push([root.serial, bbox[0], bbox[1], bbox[2], bbox[3], 0, 0, 0, 0, 0, 0, 0, 0]);
-  clipScrollX.push(openScrollX);
-  clipScrollY.push(openScrollY);
-  canvasEl = canvasSource(root);
-  for (const r of rects) hostFillRect(r[0], r[1], r[2], r[3], 0, background);
-  if (canvasEl !== null) paintCanvasImages(canvasEl, root, canvasEl.sv[P.P_OPACITY]);
-  paintContext(root, root.x, root.y, 1, true);
-  paintViewportScrollbar(root as Element);
-  paintEditableCaret();
-  paintTopLayer();
-  paintDatePicker();
-  paintSelectPopup();
-  paintDevHighlight();
-  popContentClip();
-  canvasEl = null;
+  if (rects.length > 0) {
+    // One clip holding every damaged rectangle, so the walk happens once. Culling uses their
+    // bounding box: a box outside it is skipped, and one inside is painted (the clip cuts the rest).
+    const bbox = rectsBBox(rects);
+    hostClipPushShape(root.serial, P.PK_CLIP_SHAPE, rectsPath(rects), 0);
+    paintedClips.push([root.serial, bbox[0], bbox[1], bbox[2], bbox[3], 0, 0, 0, 0, 0, 0, 0, 0]);
+    clipScrollX.push(openScrollX);
+    clipScrollY.push(openScrollY);
+    canvasEl = canvasSource(root);
+    for (const r of rects) hostFillRect(r[0], r[1], r[2], r[3], 0, background);
+    if (canvasEl !== null) paintCanvasImages(canvasEl, root, canvasEl.sv[P.P_OPACITY]);
+    paintContext(root, root.x, root.y, 1, true);
+    paintViewportScrollbar(root as Element);
+    paintEditableCaret();
+    paintTopLayer();
+    paintDatePicker();
+    paintSelectPopup();
+    paintDevHighlight();
+    popContentClip();
+    canvasEl = null;
+  }
+  // A surface whose texture alone changed is drawn over the page the host keeps: nothing under or
+  // around it is walked again, and the compositor patches only the chunks its box touches.
+  const own = damage.surfaceNodes;
+  for (let i = 0; i < own.length; i++) {
+    const el = own[i];
+    const at = absolutePosition(el);
+    // The groups the surface sits in, outermost first: their alpha goes on the surface's own
+    // quad, so the box fades exactly as the page it replaces did, and the host draws the chunk
+    // with it rather than the page being painted under it.
+    let groups = 0;
+    for (let a: Node | null = el.parentNode; a !== null; a = a.parentNode) {
+      if (!(a instanceof Element) || a.localName === "html") continue;
+      if (a.sv[P.P_OPACITY] < 1) {
+        hostEffectPush(a.serial, P.PK_EFFECT, at[0], at[1], el.w, el.h, filterSpec(a, [], []));
+        groups++;
+      }
+    }
+    paintBox(el, at[0], at[1], 1, false, null, 0);
+    for (let k = 0; k < groups; k++) hostEffectPop();
+  }
   if (damageVerify.on) hostVerifyDamage(spec, viewport.w, viewport.h);
   hostPresentDamage(spec, widthOf(root), heightOf(root));
   endSelectionPaint();
@@ -3640,6 +3754,15 @@ function recordFull(root: Node, present: boolean): void {
     paintCanvasImages(canvasEl, root, canvasEl.sv[P.P_OPACITY]);
   }
   // The root's (or body's) background has already been used for the whole canvas.
+  // Every box's ink, worked out before the walk: a box whose subtree ink misses the clip paints
+  // nothing, so the walk can skip it (see paintCullByInk). A full paint records the page again,
+  // so the scroll containers holding a box the last paint skipped start over. When the last full
+  // paint skipped nothing and no layout pass has run since, the checks stay out of the walk.
+  const mark = layoutMark();
+  cullIdle = mark === cullMark && cullSeen === 0;
+  cullSeen = 0;
+  culledScrollers.clear();
+  recordFullInk(root);
   paintContext(root, root.x, root.y, 1, true);
   paintViewportScrollbar(root as Element);
   paintEditableCaret();
@@ -3650,8 +3773,7 @@ function recordFull(root: Node, present: boolean): void {
   paintSelectPopup();
   canvasEl = null;
   paintDevHighlight();
-  // Every box's ink, for the damaged frames that follow to cull against.
-  recordFullInk(root);
+  cullMark = mark;
   if (present) hostPresent(widthOf(root), heightOf(root));
   endSelectionPaint();
 }

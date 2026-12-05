@@ -14,7 +14,7 @@ import * as P from "../shared/props.ts";
 import type { Node } from "./dom.ts";
 import { Element } from "./dom.ts";
 import { display } from "./layout/box-model.ts";
-import { dirty, markPaintDirty, setCompositorStyleInvalidation } from "./invalidation.ts";
+import { dirty, markPaintDirty, setCompositorStyleInvalidation, setOldBoundsHook } from "./invalidation.ts";
 import { hasTransform, pageMatrix } from "./transform.ts";
 import { viewport } from "./layout.ts";
 import { absolutePosition } from "./layout/geometry.ts";
@@ -39,7 +39,19 @@ export function pendingDamageRects(): number[][] | null {
     if (rec === undefined) return null;
     if (el.sv[P.P_BACKFACE_VISIBILITY] === P.BFV_HIDDEN) return null;
     const hasT = hasTransform(el);
-    if (hasT !== ((rec.bits & RECORDED_TRANSFORM) !== 0)) return null;
+    if (hasT !== ((rec.bits & RECORDED_TRANSFORM) !== 0)) {
+      // A transform that appeared or went away is a paint of the box, not of the page: the old
+      // and the new place are both known, in the box the last paint recorded and the box now.
+      out.push([rec.x, rec.y, rec.w, rec.h]);
+      if (hasT) {
+        const m2 = pageMatrix(el, rec.x, rec.y);
+        if (m2 === null) return null; // a projection's quad: the page paints it
+        out.push(quadBounds(rec.x, rec.y, rec.w, rec.h, [m2.a, m2.b, m2.c, m2.d, m2.e, m2.f]));
+      } else if (rec.m !== null) {
+        out.push(quadBounds(rec.x, rec.y, rec.w, rec.h, rec.m));
+      }
+      continue;
+    }
     if (hasT) {
       const m = pageMatrix(el, rec.x, rec.y);
       if (m === null || rec.m === null) return null;
@@ -64,6 +76,16 @@ export function pendingDamageRects(): number[][] | null {
   }
   return out;
 }
+
+/** Where the last paint drew a box the compositor has moved since, or null: the old place a paint
+ *  damages together with the new one (see invalidateStyleOf's mark). */
+function recordedPlace(el: Node): number[] | null {
+  const rec = recorded.get(el);
+  if (rec === undefined || rec.m === null) return null;
+  return quadBounds(rec.x, rec.y, rec.w, rec.h, rec.m);
+}
+
+setOldBoundsHook(recordedPlace);
 
 /** The elements this frame's animation moved through the compositor, in frame order. */
 export function pendingElements(): Node[] {
@@ -136,6 +158,19 @@ const barStates = new Map<Node, number>();
 /** Forgets the commands a full paint is about to replace. */
 export function clearRecorded(): void {
   recorded.clear();
+  scrollRecords.clear();
+  barStates.clear();
+}
+
+/** Forgets the command indices a damaged paint replaces, keeping where each box was: a change to
+ *  a box the damaged paint didn't cover still names its old and new rectangles, and the frame
+ *  paints those instead of the page. The host's list is the damaged one, so the box can't be
+ *  moved through the compositor until a full paint records it again. */
+export function forgetCommands(): void {
+  for (const rec of recorded.values()) {
+    rec.transforms.length = 0;
+    rec.opacities.length = 0;
+  }
   scrollRecords.clear();
   barStates.clear();
 }
@@ -351,6 +386,7 @@ export function compositeFrame(): boolean {
       } else {
         compositeDamage.valid = false;
       }
+      if (rec.transforms.length === 0) return fallback(); // the last paint didn't record the box
       for (let k = 0; k < rec.transforms.length; k++) {
         if (hostUpdateTransform(rec.transforms[k], m.a, m.b, m.c, m.d, m.e, m.f) === 0) return fallback();
       }
@@ -360,6 +396,7 @@ export function compositeFrame(): boolean {
     const group = el.sv[P.P_OPACITY] < 1;
     if (group !== ((bits & RECORDED_OPACITY) !== 0)) return fallback();
     if (group) {
+      if (rec.opacities.length === 0) return fallback(); // the last paint didn't record the box
       const alpha = el.sv[P.P_OPACITY];
       if (!hasT) compositeDamage.rects.push([rec.x, rec.y, rec.w, rec.h]);
       for (let k = 0; k < rec.opacities.length; k++) {

@@ -27,7 +27,7 @@ import { textRunDependence } from "./text-runs.ts";
 import { animatedCustoms, animatedFontSize, elementMoves, noteComputed } from "./animation.ts";
 import { rootFontSize } from "./root-size.ts";
 import { INITIAL_V, INITIAL_U, INHERITS } from "./initial-values.ts";
-import { incremental, invalidateStyle, invalidateStyleOf, noteLayoutInputs, noteQueriedContainer, queriedContainers, textVersion, setRestyleRootFor, setSubtreeRestyleCheck, startUnsupportedCount, takeIdentityChange } from "./invalidation.ts";
+import { incremental, invalidateStyle, invalidateStyleOf, noteLayoutInputs, noteQueriedContainer, queriedContainers, textVersion, setRestyleRootFor, setStyleAttrTestedCheck, setSubtreeRestyleCheck, startUnsupportedCount, takeIdentityChange } from "./invalidation.ts";
 import type { IdentityChange } from "./invalidation.ts";
 import type { Node } from "./dom.ts";
 import { hostBackingScale, hostFontAscentDevice, hostFontDescentDevice, hostFontLineGapDevice, hostRegisterFeatures } from "./host.ts";
@@ -1742,6 +1742,34 @@ function subtreeRestyleOk(el: Node): number {
 }
 
 setSubtreeRestyleCheck(subtreeRestyleOk);
+
+/** -1 until asked: whether any rule tests the style attribute. An inline style write changes which
+ *  rules match only through such a rule; without one its matching cannot change at all. */
+let styleAttrRules = -1;
+
+function styleAttributeRulesExist(): boolean {
+  if (styleAttrRules < 0) {
+    styleAttrRules = 0;
+    for (let r = 0; r < tables.ruleAttrs.length; r++) {
+      const attrs = tables.ruleAttrs[r];
+      for (let i = 0; i < attrs.length; i++) {
+        if (attrTestName(attrs[i]) === "style") { styleAttrRules = 1; break; }
+      }
+      if (styleAttrRules !== 0) break;
+    }
+  }
+  return styleAttrRules !== 0;
+}
+
+setStyleAttrTestedCheck(() => styleAttributeRulesExist());
+
+/** Styles one element against its parent's current style and nothing below it: for a change that
+ *  only repaints the element's own box (see invalidateStyleOf). */
+export function restyleElementOnly(el: Node): void {
+  const parent = el.parentNode;
+  if (parent === null || !el.isConnected) return;
+  computeStyleCore(el, parent.nodeType === 1 ? parent : null);
+}
 setRestyleRootFor((n) => {
   // An element with `dir=auto` (or a <bdi>) takes its direction from the text below it, so a
   // change anywhere inside has to restyle from there, not just from the changed element.

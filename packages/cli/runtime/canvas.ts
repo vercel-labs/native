@@ -8,7 +8,7 @@
 
 import { parseColor } from "../shared/css/colors.ts";
 import { FF_SANS } from "../shared/props.ts";
-import { invalidatePaint, markPaintDirty } from "./invalidation.ts";
+import { invalidatePaint, markSurfaceDirty } from "./invalidation.ts";
 import type { HTMLCanvasElement, HTMLImageElement, Node } from "./dom.ts";
 import {
   hostCanvasCreate, hostCanvasResize, hostCanvasSave, hostCanvasRestore, hostCanvasSetTransform,
@@ -395,9 +395,10 @@ export class CanvasRenderingContext2D {
     this.hostId = hostCanvasCreate(width, height);
   }
 
-  /** A draw changed what the canvas shows: its own box needs painting again, not the page. */
+  /** A draw changed what the canvas shows: its own box needs painting again, not the page. The box
+   *  is a surface of its own, so the damage it carries never makes a frame paint the whole page. */
   private touched(): void {
-    if (this.canvasEl !== null) markPaintDirty(this.canvasEl);
+    if (this.canvasEl !== null) markSurfaceDirty(this.canvasEl);
     else invalidatePaint();
   }
 

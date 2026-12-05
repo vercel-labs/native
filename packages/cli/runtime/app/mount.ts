@@ -4,8 +4,8 @@ import { beginScrollbarFrame } from "./scrollbar.ts";
 import { DocumentType, HTMLElement, adoptImageSource, adoptMediaSource, HTMLInputElement, HTMLCanvasElement, HTMLTemplateElement, Node, ProcessingInstruction, Text, adoptDeclarativeIn, document, dirty, elementNamespace, invalidateStyle, newElementFor, setElementNamespace, setFocus, resetInput, dropFocusIfUnrendered, pendingScrollIntoView, deliverResizeObservers, resetSelection, clearTopLayer, flushAutofocus, queueInitialAutofocus, type Listener, type Event } from "../dom.ts";
 import { setDocumentMode } from "../quirk.ts";
 import { setPageCharset } from "../dom.ts";
-import { clearPaintDamage, layoutEpoch, stateUsage, takeStyleRoots, paintMarkTrace } from "../invalidation.ts";
-import { computeStyles, restyleSubtree, containerStale, disableCompiledSheet, resetCompiledText, setCompiledSheetOff, resetCounterStyles, resetDeviceMetrics, resetDisabledSheets, resetAppendedSubtreeCheck, refreshTextRunDependence, setFontFeatures, setFontPalettes, setFontVariations, tables, takeStartingDirty } from "../style.ts";
+import { clearPaintDamage, layoutEpoch, stateUsage, takeSelfStyleRoots, takeStyleRoots, paintMarkTrace } from "../invalidation.ts";
+import { computeStyles, restyleElementOnly, restyleSubtree, containerStale, disableCompiledSheet, resetCompiledText, setCompiledSheetOff, resetCounterStyles, resetDeviceMetrics, resetDisabledSheets, resetAppendedSubtreeCheck, refreshTextRunDependence, setFontFeatures, setFontPalettes, setFontVariations, tables, takeStartingDirty } from "../style.ts";
 import { absolutePosition, layoutRoot, viewport, scrollIntoView, snapAfterLayout } from "../layout.ts";
 import { resetMeasureCache } from "../layout/box-model.ts";
 import { resetBreakCache } from "../layout/inline.ts";
@@ -867,8 +867,10 @@ export function frame(): void {
       frameTimes.paint += performance.now() - painted;
       frameTimes.layers = hostLayerCount();
       frameTimes.damaged = damage.limited;
-      frameTimes.damageRects = damage.rects.length;
-      frameTimes.damageArea = damage.limited ? rectsArea(damage.rects) : viewport.w * viewport.h;
+      const allRects = damage.rects.concat(damage.surfaceRects);
+      frameTimes.damageRects = allRects.length;
+      frameTimes.damageSurfaces = damage.surfaceRects.length;
+      frameTimes.damageArea = damage.limited ? rectsArea(allRects) : viewport.w * viewport.h;
       frameTimes.damageReason = damage.reason;
     }
     endDamageFrame();
@@ -988,6 +990,9 @@ function flushStyleAndLayoutInner(): void {
   } else if (roots.length > 0) {
     styleSubtrees(roots);
   }
+  // Elements whose own paint-only properties changed: no descendant's style depends on them.
+  const self = takeSelfStyleRoots();
+  for (let i = 0; i < self.length; i++) restyleElementOnly(self[i]);
   // A @starting-style first state gave way to the real one: compute that now, so the transition
   // from the starting values starts before the tick below moves it.
   if (takeStartingDirty()) computeStyles(root, null);
