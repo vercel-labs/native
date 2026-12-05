@@ -22,6 +22,12 @@ import { tmpdir } from "node:os";
 import { decodePng } from "./png.ts";
 import type { Image } from "./png.ts";
 
+if (process.platform !== "darwin") {
+  console.log("ok   skipped: the GPU raster statistics are macOS only");
+  console.log("\nall passed");
+  process.exit(0);
+}
+
 const PAGE = `<!doctype html>
 <html><head><meta name="native-window" content="width=240, height=640"><style>
 body { margin: 0; background: #fff; }
@@ -41,6 +47,7 @@ body { margin: 0; background: #fff; }
          border-style: solid; border-width: 10px 6px 4px 8px;
          border-color: #ff0000 #00aa00 #0000ff #aa00aa; }
 #frac { top: 460px; width: 60.4px; height: 30.7px; background: #228844; left: 10.6px; }
+#big { top: 530px; width: 100px; height: 60px; background: #774422; border-radius: 100px 0 0 0; }
 </style></head><body>
 <div class="box" id="solid"></div>
 <div class="box" id="round"></div>
@@ -50,6 +57,7 @@ body { margin: 0; background: #fff; }
 <div class="box" id="frame"></div>
 <div class="box" id="multi"></div>
 <div class="box" id="frac"></div>
+<div class="box" id="big"></div>
 <script src="app.ts"></script>
 </body></html>`;
 
@@ -108,6 +116,9 @@ const REGIONS: Region[] = [
   { name: "four-colour border", x: 10, y: 390, w: 100, h: 60, radii: null, fillG: 0,
     maxTol: 2 },
   { name: "fractional fill", x: 10, y: 460, w: 61, h: 31, radii: null, fillG: 136 },
+  // One corner takes the whole box height, so its ellipse reaches past the box's midpoint.
+  { name: "large corner", x: 10, y: 530, w: 100, h: 60, radii: [60, 60, 0, 0, 0, 0, 0, 0],
+    fillG: 68 },
 ];
 
 let failed = 0;

@@ -606,6 +606,9 @@ static int walk_list(const CompCmdSource *src, void *ctx, int list_id, double sc
         }
       }
     }
+    // A blend group's colours depend on the page behind it, which its chunk's own raster does
+    // not hold: the frame keeps the flat replay rather than composing a picture of the group.
+    if (c.kind == COMP_CMD_EFFECT && c.blend) WALK_FAIL(10, i, (int)c.kind);
     int boundary = c.kind != COMP_CMD_DRAW;
     if (boundary) open = -1;
     if ((grouped || c.kind == COMP_CMD_MASK || c.kind == COMP_CMD_PERSPECTIVE) && opens_state(&c)) {

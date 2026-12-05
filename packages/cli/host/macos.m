@@ -36,6 +36,10 @@
 #include "compositor/metal.h"
 #include "compositor/gpu_scene.h"
 #include "compositor/gpu_metal.h"
+
+/** gpu_scene.c: waits for a GPU raster frame still sampling `tex`, so the canvas reuse paths
+ *  below never overwrite a buffer an in-flight frame reads. */
+static void gpu_raster_wait_texture(int tex);
 #include <mach-o/dyld.h>
 #include <pthread.h>
 
@@ -262,6 +266,13 @@ static double g_caret_x = 0, g_caret_y = 0, g_caret_w = 1, g_caret_h = 16;
 static NSArray<NSString *> *g_drop_files = nil;
 static int g_drop_pending = 0;
 static NSMutableDictionary<NSString *, NSFont *> *g_fonts = nil;
+// Newest last; a page keeps at most 256 resolved fonts alive, as an animated axis can ask for a
+// new size/weight pair every frame.
+static NSMutableArray<NSString *> *g_font_order = nil;
+#define FONT_CACHE_MAX 256
+// The raster workers resolve fonts in parallel: one mutex covers the resolved fonts, the
+// insertion order the bound evicts from, the fake-face flags and the registered runs.
+static pthread_mutex_t g_font_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 
 // Filled in with the line, font and metric caches below; registration and reset drop them.
 static void clear_text_caches(void);
@@ -468,6 +479,8 @@ int32_t host_register_font_named(const uint8_t *name, size_t name_len, double fa
 // The language the text is in, as a BCP 47 tag: the system's own fallback follows it, so the font
 // a script gets is the one its language asks for.
 @property NSString *lang;
+// A canonical string of the resolved settings, for recognising a run registered again.
+@property NSString *key;
 @end
 @implementation HFontRun
 @end
@@ -503,7 +516,49 @@ static uint32_t axis_code(NSString *tag) {
   return code;
 }
 
-double host_register_features(const uint8_t *spec, size_t spec_len) {
+/** Appends a palette's overridden entries in a stable order, for the run key. */
+static void append_palette_colors(NSMutableString *key, NSDictionary *colors) {
+  for (NSNumber *entry in [[colors allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
+    CGColorRef c = (__bridge CGColorRef)colors[entry];
+    size_t n = c != NULL ? CGColorGetNumberOfComponents(c) : 0;
+    const CGFloat *comp = n > 0 ? CGColorGetComponents(c) : NULL;
+    if (comp != NULL) {
+      [key appendFormat:@"%d=%.4f,%.4f,%.4f,%.4f;", entry.intValue, comp[0], comp[n > 1 ? 1 : 0],
+        comp[n > 2 ? 2 : 0], comp[n > 3 ? 3 : 0]];
+    }
+  }
+}
+
+/** A canonical string for a run's settings, so an animation that asks for a setting it already
+ *  registered reuses the run instead of adding a new one every frame. */
+static NSString *font_run_key(HFontRun *run) {
+  NSMutableString *key = [NSMutableString stringWithFormat:@"s%d|t%.4f|k%d|a%.4f|p%d|g%@|",
+    run.synth, run.stretch, run.kerning, run.adjust, run.palette, run.lang];
+  NSMutableArray *features = [NSMutableArray array];
+  for (NSDictionary *f in run.features) {
+    [features addObject:[NSString stringWithFormat:@"%@=%d",
+      f[(__bridge id)kCTFontOpenTypeFeatureTag],
+      [f[(__bridge id)kCTFontOpenTypeFeatureValue] intValue]]];
+  }
+  [features sortUsingSelector:@selector(compare:)];
+  [key appendFormat:@"f%@|", [features componentsJoinedByString:@","]];
+  for (NSNumber *axis in [[run.variations allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
+    [key appendFormat:@"v%u=%.4f,", axis.unsignedIntValue,
+      [run.variations[axis] doubleValue]];
+  }
+  [key appendString:@"|"];
+  append_palette_colors(key, run.paletteColors);
+  [key appendString:@"|"];
+  for (HFontFallback *fb in run.cascade) {
+    [key appendFormat:@"c%d=%d,", fb.family, fb.palette];
+    // A fallback entry's palette overrides are part of the glyphs it draws: two runs that differ
+    // only here must not share a run id.
+    append_palette_colors(key, fb.paletteColors);
+  }
+  return key;
+}
+
+static double register_features_locked(const uint8_t *spec, size_t spec_len) {
   @autoreleasepool {
     if (!g_font_runs) g_font_runs = [NSMutableArray array];
     HFontRun *run = [HFontRun new];
@@ -620,6 +675,9 @@ double host_register_features(const uint8_t *spec, size_t spec_len) {
         NSString *tag = [pair substringToIndex:eq.location];
         NSString *v = [pair substringFromIndex:eq.location + 1];
         if (tag.length != 4) continue;
+        // The values stay exact: the raster path renders them as it does today. An axis that
+        // moves continuously is handled by reusing a run whose settings already match and by the
+        // bounded font cache, not by rounding the value the text is drawn with.
         if (variations) axes[@(axis_code(tag))] = @(v.doubleValue);
         else {
           [settings addObject:@{
@@ -631,9 +689,20 @@ double host_register_features(const uint8_t *spec, size_t spec_len) {
       if (variations) run.variations = axes;
       else run.features = settings;
     }
+    run.key = font_run_key(run);
+    for (NSUInteger i = 0; i < g_font_runs.count; i++) {
+      if ([g_font_runs[i].key isEqualToString:run.key]) return (double)(i + 1);
+    }
     [g_font_runs addObject:run];
     return (double)g_font_runs.count;
   }
+}
+
+double host_register_features(const uint8_t *spec, size_t spec_len) {
+  pthread_mutex_lock(&g_font_cache_lock);
+  double answer = register_features_locked(spec, spec_len);
+  pthread_mutex_unlock(&g_font_cache_lock);
+  return answer;
 }
 
 // Whether the host draws the run's glyphs thicker or slanted itself, because the family has no
@@ -647,8 +716,18 @@ static BOOL fake_flag(NSMutableDictionary<NSString *, NSNumber *> *d, double siz
   return flag.boolValue;
 }
 
-static BOOL font_is_fake_bold(double size, double weight) { return fake_flag(g_fake_bold, size, weight); }
-static BOOL font_is_fake_italic(double size, double weight) { return fake_flag(g_fake_italic, size, weight); }
+static BOOL font_is_fake_bold(double size, double weight) {
+  pthread_mutex_lock(&g_font_cache_lock);
+  BOOL answer = fake_flag(g_fake_bold, size, weight);
+  pthread_mutex_unlock(&g_font_cache_lock);
+  return answer;
+}
+static BOOL font_is_fake_italic(double size, double weight) {
+  pthread_mutex_lock(&g_font_cache_lock);
+  BOOL answer = fake_flag(g_fake_italic, size, weight);
+  pthread_mutex_unlock(&g_font_cache_lock);
+  return answer;
+}
 
 // A page's faces belong to it: a family id is an index into the page's own tables, so a batch that
 // renders several pages in one process starts each page without the last one's faces, and the
@@ -757,15 +836,18 @@ static HTextCache *thread_text_cache(void) {
 }
 
 void host_reset_fonts(void) {
+  pthread_mutex_lock(&g_font_cache_lock);
   clear_text_caches();
   g_raster_epoch++;
   if (g_faces) [g_faces removeAllObjects];
   if (g_fonts) [g_fonts removeAllObjects];
+  if (g_font_order) [g_font_order removeAllObjects];
   if (g_entry_fonts) [g_entry_fonts removeAllObjects];
   if (g_fake_bold) [g_fake_bold removeAllObjects];
   if (g_fake_italic) [g_fake_italic removeAllObjects];
   if (g_break_ids) [g_break_ids removeAllObjects];
   if (g_break_lists) [g_break_lists removeAllObjects];
+  pthread_mutex_unlock(&g_font_cache_lock);
 }
 
 
@@ -1146,7 +1228,7 @@ static NSArray *merged_feature_list(NSString *faceSpec, NSArray *run) {
 static NSFont *family_font(HFontFallback *fb, double size, double weight, BOOL italic, NSString *lang);
 static NSArray *language_cascade(NSFont *f, NSString *lang);
 
-static NSFont *font_for(double size, double weight) {
+static NSFont *font_for_locked(double size, double weight) {
   if (!g_fonts) g_fonts = [NSMutableDictionary dictionary];
   NSString *key = [NSString stringWithFormat:@"%g/%g", size, weight];
   NSFont *f = g_fonts[key];
@@ -1254,16 +1336,38 @@ static NSFont *font_for(double size, double weight) {
     g_fake_bold[key] = @(fakeBold);
     g_fake_italic[key] = @(fakeItalic);
     g_fonts[key] = f;
+    if (!g_font_order) g_font_order = [NSMutableArray array];
+    [g_font_order addObject:key];
+    while (g_font_order.count > FONT_CACHE_MAX) {
+      NSString *old = g_font_order[0];
+      [g_font_order removeObjectAtIndex:0];
+      [g_fonts removeObjectForKey:old];
+      // The synthesis flags stay: a shaped line cached on another thread still asks for them by
+      // (size, weight), and dropping them would draw that line without its synthetic bold. They
+      // are a bool per key and are cleared with the other caches on reset.
+    }
   }
   return f;
+}
+
+/** The resolved font for a size and packed weight, from the shared cache. */
+static NSFont *font_for(double size, double weight) {
+  pthread_mutex_lock(&g_font_cache_lock);
+  NSFont *font = font_for_locked(size, weight);
+  pthread_mutex_unlock(&g_font_cache_lock);
+  return font;
 }
 
 // A line of text. `letter` is added after each character and `word` to each space as well, the
 // way letter-spacing and word-spacing work; both are zero for ordinary text.
 // The run a packed font weight names, or nil for the plain font.
 static HFontRun *run_for_weight(double weight) {
+  pthread_mutex_lock(&g_font_cache_lock);
   double run = floor(weight / 10000000.0);
-  return run >= 1 && g_font_runs && run <= g_font_runs.count ? g_font_runs[(NSUInteger)(run - 1)] : nil;
+  HFontRun *found = run >= 1 && g_font_runs && run <= g_font_runs.count
+    ? g_font_runs[(NSUInteger)(run - 1)] : nil;
+  pthread_mutex_unlock(&g_font_cache_lock);
+  return found;
 }
 
 // The face a packed font weight's own family gives its weight and style, as font_for picks it.
@@ -1502,7 +1606,10 @@ static CTFontRef font_ref(NSFont *f) {
   if (hit != nil) return (__bridge CTFontRef)hit;
   CTFontRef ct = CTFontCreateWithFontDescriptor((__bridge CTFontDescriptorRef)f.fontDescriptor,
                                                 f.pointSize, NULL);
-  if (ct != NULL) [cache.fonts setObject:(__bridge id)ct forKey:f];
+  if (ct != NULL) {
+    [cache.fonts setObject:(__bridge id)ct forKey:f];
+    if (cache.fonts.count > FONT_CACHE_MAX) [cache.fonts removeAllObjects];
+  }
   return ct;
 }
 
@@ -4726,6 +4833,7 @@ static int gl_surfaces_on(void) {
 static void gl_surfaces_drop(GlCanvas *g) {
   for (int k = 0; k < GL_SURFACES; k++) {
     if (g->surf_mt[k] >= 0 && g_window_backend != NULL) {
+      gpu_raster_wait_texture(g->surf_mt[k]);
       mt_tex_wait_idle(g_window_backend, g->surf_mt[k]);
       g_window_backend->vt->tex_destroy(g_window_backend, g->surf_mt[k]);
     }
@@ -4839,7 +4947,9 @@ static int gl_present_surface(Canvas *c) {
   if (!gl_surfaces_ensure(g, w, h)) return 0;
   int k = (g->surf_cur + 1) % GL_SURFACES;
   // The surface was drawn GL_SURFACES frames ago; the frame that sampled it is normally long done.
+  // Both the compositor's own frames and a GPU raster frame may have sampled it: wait for both.
   if (g->surf_mt[k] >= 0 && g_window_backend != NULL) mt_tex_wait_idle(g_window_backend, g->surf_mt[k]);
+  gpu_raster_wait_texture(g->surf_mt[k]);
   GLint prev_read = 0, prev_draw = 0;
   glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read);
   glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prev_draw);
@@ -11460,6 +11570,18 @@ static int metal_cmd_view(void *ctx, int list_id, int index, CompCmdView *out) {
       out->simple = spec.count == 0 && spec.bcount == 0 && spec.blend == 0;
       // A backdrop filter shows the pixels behind it, so a mask that holds one stays whole.
       out->backdrop = spec.bcount != 0;
+      // A blend group's result depends on the page behind it, which its own commands don't hold.
+      out->blend = spec.blend != 0;
+      // A filter paints its region past the boxes inside it: the border box grown as the
+      // transparency layer's ink is (see ink_range), so a chunk's raster covers the whole result.
+      if (spec.count > 0) {
+        double grow_x = c->w * 0.1 + 12, grow_y = c->h * 0.1 + 12;
+        out->x = c->x - grow_x;
+        out->y = c->y - grow_y;
+        out->w = c->w + 2 * grow_x;
+        out->h = c->h + 2 * grow_y;
+        out->boxed = 1;
+      }
       return 1;
     }
     case CMD_UNCLIP:
@@ -12534,6 +12656,7 @@ static int canvas_texture(CompBackend *b, const Cmd *cmd, CompRect *src, int *fl
       // -1, a handle of 0 here can only mean the canvas was made before this ran, so it is left
       // alone rather than destroyed.
       if (cv->tex[k] > 0) {
+        gpu_raster_wait_texture(cv->tex[k]);
         mt_tex_wait_idle(b, cv->tex[k]);
         b->vt->tex_destroy(b, cv->tex[k]);
         cv->tex[k] = -1;
@@ -12545,7 +12668,10 @@ static int canvas_texture(CompBackend *b, const Cmd *cmd, CompRect *src, int *fl
     cv->tex_cur = -1;
     if (cv->tex[0] < 0 || cv->tex[1] < 0) {
       for (int k = 0; k < 2; k++) {
-        if (cv->tex[k] >= 0) b->vt->tex_destroy(b, cv->tex[k]);
+        if (cv->tex[k] >= 0) {
+          gpu_raster_wait_texture(cv->tex[k]);
+          b->vt->tex_destroy(b, cv->tex[k]);
+        }
         cv->tex[k] = -1;
       }
       cv->tex_w = cv->tex_h = 0;
@@ -12561,6 +12687,7 @@ static int canvas_texture(CompBackend *b, const Cmd *cmd, CompRect *src, int *fl
     const unsigned char *data = CGBitmapContextGetData(cv->ctx);
     if (data == NULL) return -1;
     int k = cv->tex_cur < 0 ? 0 : 1 - cv->tex_cur;
+    gpu_raster_wait_texture(cv->tex[k]);
     mt_tex_wait_idle(b, cv->tex[k]);
     mt_tex_upload_rgba(b, cv->tex[k], data, CGBitmapContextGetBytesPerRow(cv->ctx));
     cv->tex_cur = k;
