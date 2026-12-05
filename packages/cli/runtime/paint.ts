@@ -3598,7 +3598,9 @@ export function paintRootDamage(root: Node, rects: number[][]): void {
   // On a compositing window a damaged frame is patched over the picture the last frame presented:
   // when the host has no picture to patch, or can't place the damaged boxes in it, it answers no
   // and the frame paints the whole page instead.
-  if (hostCompositorOn() !== 0 && hostDamageCanMerge(damageSerialsText(), spec) === 0) {
+  // A host with no compositor has no picture to patch, so a damaged frame is painted whole:
+  // ask the host whether it can merge even when it reports no compositor.
+  if (hostCompositorOn() === 0 || hostDamageCanMerge(damageSerialsText(), spec) === 0) {
     paintRoot(root);
     return;
   }
