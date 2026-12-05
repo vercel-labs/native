@@ -626,14 +626,20 @@ static int gpu_scene_xform(GpuScene *s, const SceneAffine *t, int transformed) {
   return s->transform_count - 1;
 }
 
-static void gpu_scene_shadow(GpuScene *s, const Cmd *cmd, const SceneAffine *t, int transformed,
-                             int clipId, uint32_t xformId, double ph) {
+static int gpu_scene_shadow(GpuScene *s, const Cmd *cmd, const SceneAffine *t, int transformed,
+                            int clipId, uint32_t xformId, double ph) {
+  // The shadow is allocated first: a draw never exists without the shadow it indexes. A full
+  // shadow table makes the whole chunk fall back; it must not publish a draw with no shadow.
   GpuShadow *sh = (GpuShadow *)gpu_scene_next((void **)&s->shadows, &s->shadow_count,
                                               &s->shadow_cap, GPU_SCENE_MAX_SHADOWS,
                                               sizeof(GpuShadow));
+  if (sh == NULL) return 0;
   GpuDraw *d = (GpuDraw *)gpu_scene_next((void **)&s->draws, &s->draw_count, &s->draw_cap,
                                          GPU_SCENE_MAX_DRAWS, sizeof(GpuDraw));
-  if (sh == NULL || d == NULL) return;
+  if (d == NULL) {
+    s->shadow_count--; // the shadow is not referenced by any draw
+    return 0;
+  }
   double m[4] = {t->a, t->b, t->c, t->d};
   double tt[2] = {t->tx, t->ty};
   gpu_shadow_encode(sh, cmd->kind == CMD_SHADOW_INSET, cmd->x, cmd->y, cmd->w, cmd->h, cmd->r,
@@ -641,6 +647,7 @@ static void gpu_scene_shadow(GpuScene *s, const Cmd *cmd, const SceneAffine *t, 
                     ph, xformId, (uint32_t)(clipId < 0 ? 0 : clipId));
   d->kind = GPU_BATCH_SHADOW;
   d->index = (uint32_t)(s->shadow_count - 1);
+  return 1;
 }
 
 /** Scratch for one command's lowering: a decoration line may expand to hundreds of spans. */
@@ -684,6 +691,7 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
   static GpuQuad scratch_quads[GPU_SHAPE_QUAD_SCRATCH];
   static GpuPoly scratch_polys[GPU_SHAPE_POLY_SCRATCH];
   int quad0 = s->quad_count, poly0 = s->poly_count, draw0 = s->draw_count;
+  int shadow0 = s->shadow_count;
   for (size_t i = first; i < end; i++) {
     const Cmd *cmd = &list->cmds[i];
     int n = 0, nq = 0, np = 0;
@@ -732,7 +740,7 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
       }
       case CMD_SHADOW:
       case CMD_SHADOW_INSET:
-        gpu_scene_shadow(s, cmd, &t, transformed, clip, (uint32_t)xf, ph);
+        if (!gpu_scene_shadow(s, cmd, &t, transformed, clip, (uint32_t)xf, ph)) goto fail;
         break;
       case CMD_IMAGE: {
         int tw = 0, th = 0;
@@ -806,6 +814,7 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
       s->quad_count = quad0;
       s->poly_count = poly0;
       s->draw_count = draw0;
+      s->shadow_count = shadow0;
       return 0;
     }
     for (int k = 0; k < nq; k++) {
@@ -820,6 +829,7 @@ fail:
   s->quad_count = quad0;
   s->poly_count = poly0;
   s->draw_count = draw0;
+  s->shadow_count = shadow0;
   return 0;
 }
 

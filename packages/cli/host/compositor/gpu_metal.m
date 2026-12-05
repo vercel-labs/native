@@ -526,7 +526,11 @@ int gpu_metal_draw_scene(GpuMetal *m, const GpuScene *scene, int target, int pw,
   if (no_masks == NULL || strcmp(no_masks, "0") == 0) {
     for (int i = 0; i < scene->draw_count; i++) {
       if (scene->draws[i].kind != GPU_BATCH_SHADOW) continue;
+      // The prepass trusts the draw's shadow index: a draw that names a shadow outside the
+      // table would read past it. The scene builder never publishes one, so skip it if it does.
+      if ((size_t)scene->draws[i].index >= (size_t)scene->shadow_count) continue;
       const GpuShadow *sh = &scene->shadows[scene->draws[i].index];
+      if (sh->xform_id < 0 || (size_t)sh->xform_id >= (size_t)scene->transform_count) continue;
       const GpuTransform *x = &scene->transforms[sh->xform_id];
       ShadowMaskKey k;
       float lo[2], hi[2];
@@ -538,7 +542,9 @@ int gpu_metal_draw_scene(GpuMetal *m, const GpuScene *scene, int target, int pw,
     ShadowMask *mask = &m->masks[mi];
     if (!mask->queued) continue;
     mask->queued = 0;
+    if (mask->shadowIndex < 0 || (size_t)mask->shadowIndex >= (size_t)scene->shadow_count) continue;
     const GpuShadow *sh = &scene->shadows[mask->shadowIndex];
+    if (sh->xform_id < 0 || (size_t)sh->xform_id >= (size_t)scene->transform_count) continue;
     const GpuTransform *x = &scene->transforms[sh->xform_id];
     if (gpu_mask_render(m, cb, mask, sh, x)) m->lastStatsDraws++;
   }
@@ -643,6 +649,17 @@ int gpu_metal_draw_scene(GpuMetal *m, const GpuScene *scene, int target, int pw,
     if (draw->kind == GPU_BATCH_SHADOW) {
       int run = 0;
       while (i + run < scene->draw_count && scene->draws[i + run].kind == GPU_BATCH_SHADOW) run++;
+      // Each instance reads its shadow and its transform through the draw's index: keep the run
+      // inside both tables rather than trusting an index the builder should never publish.
+      for (int q = 0; q < run; q++) {
+        const GpuDraw *dq = &scene->draws[i + q];
+        if ((size_t)dq->index >= (size_t)scene->shadow_count) { [enc endEncoding]; return 0; }
+        const GpuShadow *sq = &scene->shadows[dq->index];
+        if (sq->xform_id < 0 || (size_t)sq->xform_id >= (size_t)scene->transform_count) {
+          [enc endEncoding];
+          return 0;
+        }
+      }
       int r = 0;
       while (r < run) {
         const GpuShadow *sh = &scene->shadows[scene->draws[i + r].index];
