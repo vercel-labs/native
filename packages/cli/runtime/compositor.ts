@@ -260,6 +260,10 @@ export function setScrollBarVisible(el: Node, visible: boolean): boolean {
     changed = true;
   }
   if (changed) {
+    // The bar's state moves with its pixels: a scroll after a composited fade must show it again
+    // (the paint-time state still says what the last paint drew), and a bar this frame showed is
+    // drawn for the fade that follows.
+    noteScrollBarState(el, visible ? BAR_DRAWN : BAR_FADED);
     // Only the strips the bars draw in change; the scroll (or the idle frame) presents them.
     for (const s of scrollbarStripRects(el as Element)) compositeDamage.rects.push(s);
     dirty.composite = true;
@@ -312,19 +316,33 @@ export function scrollbarStripRects(el: Element): number[][] {
   const boxH = root ? viewport.h : el.h;
   const viewW = root ? viewport.w : el.clientWidth;
   const viewH = root ? viewport.h : el.clientHeight;
-  const bt = borderPx(el.sv[P.P_BORDER_TOP_WIDTH]);
-  const br = borderPx(el.sv[P.P_BORDER_RIGHT_WIDTH]);
-  const bl = borderPx(el.sv[P.P_BORDER_LEFT_WIDTH]);
-  const bb = borderPx(el.sv[P.P_BORDER_BOTTOM_WIDTH]);
   // The root's scrollbar is the viewport's, whose axes follow the overflow propagated to the
   // viewport (as paintViewportScrollbar reads them), not the root box's own computed overflow.
   const showsY = root ? viewportScrollsY() : el.sv[P.P_OVERFLOW_Y] === P.OV_AUTO || el.sv[P.P_OVERFLOW_Y] === P.OV_SCROLL;
   const showsX = root ? viewportScrollsX() : el.sv[P.P_OVERFLOW_X] === P.OV_AUTO || el.sv[P.P_OVERFLOW_X] === P.OV_SCROLL;
+  if (root) {
+    // paintViewportScrollbar draws at the window's edge, not inside the root's border box.
+    if (showsY && el.scrollHeight > viewH + 0.5) {
+      out.push([viewport.w - (thick + 3), 2, thick, Math.max(1, viewport.h - 4)]);
+    }
+    if (showsX && el.scrollWidth > viewW + 0.5) {
+      out.push([2, viewport.h - (thick + 3), Math.max(1, viewport.w - 4), thick]);
+    }
+    return out;
+  }
+  const bt = borderPx(el.sv[P.P_BORDER_TOP_WIDTH]);
+  const br = borderPx(el.sv[P.P_BORDER_RIGHT_WIDTH]);
+  const bl = borderPx(el.sv[P.P_BORDER_LEFT_WIDTH]);
+  const bb = borderPx(el.sv[P.P_BORDER_BOTTOM_WIDTH]);
+  // The thumb paints inside the element's transform: a scaled or moved scroll container shows
+  // its bar where the transform puts it, so the region a fade presents is the transformed strip.
+  const m = hasTransform(el) ? pageMatrix(el, p[0], p[1]) : null;
+  const place = (r: number[]): number[] => m === null ? r : quadBounds(r[0], r[1], r[2], r[3], [m.a, m.b, m.c, m.d, m.e, m.f]);
   if (showsY && el.scrollHeight > viewH + 0.5) {
-    out.push([p[0] + boxW - br - (thick + 3), p[1] + bt + 2, thick, Math.max(1, viewH - 4)]);
+    out.push(place([p[0] + boxW - br - (thick + 3), p[1] + bt + 2, thick, Math.max(1, viewH - 4)]));
   }
   if (showsX && el.scrollWidth > viewW + 0.5) {
-    out.push([p[0] + bl + 2, p[1] + boxH - bb - (thick + 3), Math.max(1, viewW - 4), thick]);
+    out.push(place([p[0] + bl + 2, p[1] + boxH - bb - (thick + 3), Math.max(1, viewW - 4), thick]));
   }
   return out;
 }

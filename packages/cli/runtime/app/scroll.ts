@@ -3,7 +3,7 @@
 import * as P from "../../shared/props.ts";
 import { Node, Element, Event, document, dispatch, trusted, invalidatePaint } from "../dom.ts";
 import { markPaintRects } from "../invalidation.ts";
-import { viewportScrollsX, viewportScrollsY, wheelScrollsX, wheelScrollsY } from "../layout/box-model.ts";
+import { viewportOverflowX, viewportOverflowY, viewportScrollsX, viewportScrollsY, wheelScrollsX, wheelScrollsY } from "../layout/box-model.ts";
 import { hitTest } from "../paint.ts";
 import { scrollbarStripRects, setScrollBarVisible } from "../compositor.ts";
 import { SCROLLBAR_VISIBLE_MS } from "../../shared/props.ts";
@@ -121,6 +121,13 @@ export function fadeScrollbars(): void {
     if (el.lastScroll < -1e8) continue;
     if (now - el.lastScroll > SCROLLBAR_VISIBLE_MS) {
       el.lastScroll = -1e9;
+      // `overflow: scroll` keeps its bar: only a bar that fades may be faded. The paint draws
+      // these bars permanently (paintScrollbar/paintViewportScrollbar), so compositing their
+      // alpha away would hide the one case the page asked to keep.
+      const always = el === root
+        ? viewportOverflowX() === P.OV_SCROLL || viewportOverflowY() === P.OV_SCROLL
+        : el instanceof Element && (el.sv[P.P_OVERFLOW_X] === P.OV_SCROLL || el.sv[P.P_OVERFLOW_Y] === P.OV_SCROLL);
+      if (always) continue;
       // Fade the bar by taking its painted fill's alpha, so the frame composites and the page's
       // retained list (and any scroll that is compositing) is untouched. Only when that list
       // can't answer does the bar's own strip get painted; never the box, and never the page.

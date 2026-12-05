@@ -820,6 +820,14 @@ export function resetPage(): void {
   (window as unknown as { __nativeTestharness?: string | undefined }).__nativeTestharness = undefined;
 }
 
+/** The frame's damage rectangles as the frame-timing line carries them, for a test that checks
+ *  where a frame painted (the viewer of a scrollbar's fade, a scaled strip). */
+function damageRegionText(rects: number[][]): string {
+  let out = "";
+  for (const r of rects) out += (out === "" ? "" : ";") + r[0] + "," + r[1] + "," + r[2] + "," + r[3];
+  return out;
+}
+
 export function frame(): void {
   const started = frameClock();
   // One wall-clock reading decides every scrollbar this frame draws (scrollbar.ts).
@@ -870,6 +878,7 @@ export function frame(): void {
       frameTimes.damageRects = damage.rects.length;
       frameTimes.damageArea = damage.limited ? rectsArea(damage.rects) : viewport.w * viewport.h;
       frameTimes.damageReason = damage.reason;
+      frameTimes.damageRegion = damage.limited ? damageRegionText(damage.rects) : "";
     }
     endDamageFrame();
     dirty.paint = false;
@@ -899,6 +908,7 @@ export function frame(): void {
         frameTimes.damageRects = compositeDamage.rects.length;
         frameTimes.damageArea = compositeDamage.usedRegion ? rectsArea(compositeDamage.rects) : viewport.w * viewport.h;
         frameTimes.damageReason = "composite";
+        frameTimes.damageRegion = compositeDamage.usedRegion ? damageRegionText(compositeDamage.rects) : "";
       }
     } else if (moved !== null) {
       beginDamageFrame();
@@ -920,6 +930,7 @@ export function frame(): void {
         frameTimes.damageRects = moved.length;
         frameTimes.damageArea = rectsArea(moved);
         frameTimes.damageReason = "composite";
+        frameTimes.damageRegion = damageRegionText(moved);
       }
     } else {
       paintRoot(root);
@@ -931,6 +942,7 @@ export function frame(): void {
         frameTimes.damageRects = 0;
         frameTimes.damageArea = viewport.w * viewport.h;
         frameTimes.damageReason = "composite-full";
+        frameTimes.damageRegion = "";
       }
     }
   }
