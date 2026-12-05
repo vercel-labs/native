@@ -33,6 +33,7 @@
 #include <unistd.h>
 #include <sqlite3.h>
 #include "svg-filter.h"
+#include "premultiply.h"
 #include "compositor/metal.h"
 #include "compositor/gpu_scene.h"
 #include "compositor/gpu_metal.h"
@@ -208,6 +209,9 @@ static int headless_live(void);
 static int window_composite(void);
 /** Set while a damaged display list is being presented: the frame patches the previous chunks. */
 static int g_damage_frame = 0;
+/** Set while a compositor-only frame is presented: it reuses the kept chunks instead of a GPU
+ *  scene rebuild. */
+static int g_gpu_skip_frame = 0;
 static int g_quit = 0, g_resized = 0, g_cursor = 0;
 /** The window moved, changed key state, was hidden or changed fullscreen; a menu item was chosen;
  *  the app was asked to quit. Each waits for host_poll to hand its event out. */
@@ -4444,24 +4448,17 @@ void host_canvas_draw(int32_t id, double x, double y, double w, double h, double
 
 // The bitmap's own pixels, the way getImageData hands them over: RGBA with every channel straight
 // rather than premultiplied, rows top down. A pixel the rect asks for outside the bitmap reads as
-// transparent black, as a browser's does. The bytes go to the callback once, inside the call.
-typedef void (*pixels_cb)(const uint8_t *, size_t);
+// transparent black, as a browser's does. The runtime's buffer is written in place.
 
-// A premultiplied channel as the straight one it stands for; rounding can leave it a step above
-// its alpha, which still means fully opaque.
-static uint8_t straight_channel(uint8_t v, unsigned a) {
-  unsigned s = ((unsigned)v * 255 + a / 2) / a;
-  return (uint8_t)(s > 255 ? 255 : s);
-}
-
-void host_canvas_get_image_data(int32_t id, double sx, double sy, double sw, double sh, pixels_cb cb) {
+void host_canvas_get_image_data(int32_t id, double sx, double sy, double sw, double sh, uint8_t *out, size_t n) {
   int w = (int)sw, h = (int)sh;
   if (w < 0) w = 0;
   if (h < 0) h = 0;
-  size_t n = (size_t)w * (size_t)h * 4;
-  uint8_t *out = n ? calloc(n, 1) : NULL;
+  size_t want = (size_t)w * (size_t)h * 4;
+  if (out == NULL || want > n) return;
+  memset(out, 0, want);
   Canvas *c = canvas_at(id);
-  if (c && c->ctx && n) {
+  if (c && c->ctx && want) {
     // The bitmap has to hold the fills the GPU drew before they are read.
     canvas_gpu_sync(c);
     uint8_t *data = CGBitmapContextGetData(c->ctx);
@@ -4476,31 +4473,16 @@ void host_canvas_get_image_data(int32_t id, double sx, double sy, double sw, dou
         const uint8_t *p = data + (size_t)sy2 * rowBytes + (size_t)sx2 * 4;
         uint8_t *o = out + ((size_t)y * (size_t)w + (size_t)x) * 4;
         unsigned a = p[3];
-        if (a == 0) continue; // transparent black, which calloc already left there
-        // Premultiplied to straight: the most the 8-bit source can say.
-        o[0] = straight_channel(p[0], a);
-        o[1] = straight_channel(p[1], a);
-        o[2] = straight_channel(p[2], a);
+        if (a == 0) continue; // transparent black, which the clear above left there
+        o[0] = unpremul_round(p[0], (uint8_t)a);
+        o[1] = unpremul_round(p[1], (uint8_t)a);
+        o[2] = unpremul_round(p[2], (uint8_t)a);
         o[3] = (uint8_t)a;
       }
     }
   }
-  cb(out, n);
-  free(out);
 }
 
-static int b64_value(uint8_t ch) {
-  if (ch >= 'A' && ch <= 'Z') return ch - 'A';
-  if (ch >= 'a' && ch <= 'z') return ch - 'a' + 26;
-  if (ch >= '0' && ch <= '9') return ch - '0' + 52;
-  if (ch == '+') return 62;
-  if (ch == '/') return 63;
-  return -1;
-}
-
-// Straight RGBA bytes, base64 in as many bytes as `n * 3 / 4`: pixels written at an integer offset
-// in the bitmap's own space, replacing what is there, whatever the transform, clip and alpha are —
-// putImageData writes pixels, and only pixels.
 // Draws a decoded image into a canvas bitmap: the source rect (image pixels) into the dest rect.
 // Canvas space is y-down (the base CTM flips the context), so the local flip after the translate
 // keeps the image upright; globalAlpha and the blend mode are already set on the context. The
@@ -4566,51 +4548,34 @@ void host_canvas_draw_canvas(int32_t id, int32_t sourceId, double dx, double dy,
   canvas_changed(c);
 }
 
-void host_canvas_put_image_data(int32_t id, double dx, double dy, double w, double h, const uint8_t *b64b, size_t n) {
+void host_canvas_put_image_data(int32_t id, double dx, double dy, double srcWidth,
+                                double x0, double y0, double w, double h, const uint8_t *pixels, size_t n) {
   Canvas *c = canvas_at(id);
   if (!c || !c->ctx) return;
   canvas_gpu_sync(c);
   int iw = (int)w, ih = (int)h;
-  if (iw <= 0 || ih <= 0) return;
-  size_t want = (size_t)iw * (size_t)ih * 4;
-  uint8_t *px = malloc(want);
-  if (!px) return;
-  size_t at = 0;
-  int acc = 0, bits = 0;
-  for (size_t i = 0; i < n && at < want; i++) {
-    int v = b64_value(b64b[i]);
-    if (v < 0) continue; // the '=' padding, and anything that isn't base64
-    acc = (acc << 6) | v;
-    bits += 6;
-    if (bits >= 8) {
-      bits -= 8;
-      px[at++] = (uint8_t)((acc >> bits) & 0xff);
-    }
-  }
+  int stride = (int)srcWidth;
+  int sx = (int)x0, sy = (int)y0;
+  if (iw <= 0 || ih <= 0 || stride <= 0) return;
+  if (sx < 0 || sy < 0 || (uint64_t)(sx + iw) > (uint64_t)stride) return;
+  if ((uint64_t)(sy + ih) * (uint64_t)stride * 4u > (uint64_t)n) return;
   uint8_t *data = CGBitmapContextGetData(c->ctx);
   size_t rowBytes = CGBitmapContextGetBytesPerRow(c->ctx);
-  long long x0 = (long long)floor(dx), y0 = (long long)floor(dy);
+  long long tx0 = (long long)floor(dx) + sx;
+  long long ty0 = (long long)floor(dy) + sy;
+  // The visible part of the block on each row, in bitmap pixels.
+  long long left = tx0 < 0 ? -tx0 : 0;
+  long long right = tx0 + iw;
+  if (right > (long long)c->w) right = (long long)c->w;
+  long long count = right - tx0 - left;
+  if (count <= 0) return;
   for (int y = 0; y < ih; y++) {
-    long long ty = y0 + y;
+    long long ty = ty0 + y;
     if (ty < 0 || ty >= (long long)c->h) continue;
-    for (int x = 0; x < iw; x++) {
-      long long tx = x0 + x;
-      if (tx < 0 || tx >= (long long)c->w) continue;
-      size_t i = ((size_t)y * (size_t)iw + (size_t)x) * 4;
-      unsigned a = px[i + 3];
-      uint8_t *p = data + (size_t)ty * rowBytes + (size_t)tx * 4;
-      if (a == 0) {
-        p[0] = p[1] = p[2] = p[3] = 0;
-      } else {
-        // Straight to premultiplied, the way the bitmap stores a pixel.
-        p[0] = (uint8_t)((px[i] * a + 127) / 255);
-        p[1] = (uint8_t)((px[i + 1] * a + 127) / 255);
-        p[2] = (uint8_t)((px[i + 2] * a + 127) / 255);
-        p[3] = (uint8_t)a;
-      }
-    }
+    const uint8_t *from = pixels + (((size_t)(sy + y) * (size_t)stride) + (size_t)(sx + left)) * 4;
+    uint8_t *to = data + (size_t)ty * rowBytes + (size_t)(tx0 + left) * 4;
+    premul_row(to, from, (int)count, 0);
   }
-  free(px);
   canvas_changed(c);
 }
 
@@ -11217,6 +11182,9 @@ static int window_composite(void);
 /** Composites a headless frame as the window would; defined with the window's compositing. */
 static void headless_live_composite(void);
 
+/** Whether an unsplittable page may fall back to the grouped chunk walk. */
+static int compositor_grouped_fallback(void);
+
 void host_present(double width, double height) {
   if (!g_view) {
     headless_live_composite();
@@ -11289,7 +11257,9 @@ void host_present_region(const uint8_t *rects, size_t n, double width, double he
     // A picture the compositor couldn't chunk is not patchable: the window shows that picture,
     // not the view's backing, so the frame is presented whole instead of over a backing that
     // never held it.
+    g_gpu_skip_frame = 1;
     host_present(width, height);
+    g_gpu_skip_frame = 0;
     return;
   }
   // The frame is drawn by the view instead, so the picture no longer matches what it shows.
@@ -11532,6 +11502,9 @@ static int metal_cmd_view(void *ctx, int list_id, int index, CompCmdView *out) {
       out->matrix.m[12] = (float)c->r[0];
       out->matrix.m[13] = (float)c->r[1];
       out->matrix.m[15] = 1.0f;
+      // A scroll container's translation snaps in page space, as the replay does; a CSS
+      // transform snaps in device space.
+      out->scroll = c->pkind == CMD_PK_SCROLL;
       return 1;
     case CMD_CLIP:
       out->kind = COMP_CMD_CLIP;
@@ -11558,6 +11531,18 @@ static int metal_cmd_view(void *ctx, int list_id, int index, CompCmdView *out) {
       out->simple = spec.count == 0 && spec.bcount == 0 && spec.blend == 0;
       // A backdrop filter shows the pixels behind it, so a mask that holds one stays whole.
       out->backdrop = spec.bcount != 0;
+      // A blend group's result depends on the page behind it, which its own commands don't hold.
+      out->blend = spec.blend != 0;
+      // A filter paints its region past the boxes inside it: the border box grown as the
+      // transparency layer's ink is (see ink_range), so a chunk's raster covers the whole result.
+      if (spec.count > 0) {
+        double grow_x = c->w * 0.1 + 12, grow_y = c->h * 0.1 + 12;
+        out->x = c->x - grow_x;
+        out->y = c->y - grow_y;
+        out->w = c->w + 2 * grow_x;
+        out->h = c->h + 2 * grow_y;
+        out->boxed = 1;
+      }
       return 1;
     }
     case CMD_UNCLIP:
@@ -11845,9 +11830,6 @@ static int g_win_empty_tiles = 0; // tiles whose pixels were all transparent, ne
  *  the runtime has to have named what it changed, so the frame is a damage frame and not a full
  *  paint it chose to present as one. */
 int32_t host_damage_can_merge(const uint8_t *serials, size_t n, const uint8_t *rects, size_t m) {
-  // The GPU rasterizer redraws a dirty frame whole, so a damaged list is never merged into a
-  // retained picture while it is on.
-  if (gpu_raster_on()) return 0;
   (void)serials; // the boxes are named; the picture is patched over their rectangles
   (void)rects;
   if (!window_compositing() || n == 0 || m == 0) return 0;
@@ -12183,7 +12165,17 @@ static int window_composite(void) {
   if ((int)g_metal_layer.drawableSize.width != pw || (int)g_metal_layer.drawableSize.height != ph) {
     g_metal_layer.drawableSize = CGSizeMake(pw, ph);
   }
-  if (gpu_raster_on() && gpu_raster_frame(-1, scale, pw, ph)) return 1;
+  // A damage-limited frame is a partial display list: the existing compositor patches it into the
+  // picture it kept, reusing its chunks. Full frames draw through the GPU scene into the same
+  // picture texture, so a later damage patch has the picture the window shows.
+  if (!g_damage_frame && !g_gpu_skip_frame && gpu_raster_on()) {
+    int pic = win_pic_ensure(g_window_backend, pw, ph) ? (g_pic_cur == 0 ? 1 : 0) : -1;
+    if (pic >= 0 && gpu_raster_frame(g_pic_tex[pic], scale, pw, ph)) {
+      win_pic_show(g_window_backend, -1, g_pic_tex[pic], pw, ph);
+      g_pic_cur = pic;
+      return 1;
+    }
+  }
   return composite_frame_into(g_window_backend, -1, scale, pw, ph);
 }
 
@@ -12963,6 +12955,17 @@ static int mask_split_wanted(CompBackend *b) {
 /** Composites the frame into `target` (-1 for the window's drawable), reusing the tiles the last
  *  frame left, and presents it. Every chunk is drawn from a picture of its own current commands:
  *  one the last frame had, or one rastered now. Answers 1 when the target was drawn. */
+/** Whether a page the nested walk can't split falls back to the grouped walk. On by default;
+ *  NATIVE_COMPOSITOR_GROUPED=0 keeps the old flat replay, for measuring the difference. */
+static int compositor_grouped_fallback(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *env = getenv("NATIVE_COMPOSITOR_GROUPED");
+    on = !(env != NULL && env[0] == '0' && env[1] == 0);
+  }
+  return on;
+}
+
 static int composite_frame_into(CompBackend *b, int target, double scale, int pw, int ph) {
   // A windowed frame the presenter takes is drawn straight into the stage the presenter shows it
   // from: that stage is the picture a damaged frame patches, so no second texture copies it.
@@ -12994,8 +12997,14 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
   comp_walk_set_mask_max(MAX_MASK_GROUPS);
   // A backdrop filter reads the pixels the frame has drawn so far, which a chunk's own raster
   // does not hold, so a frame with one is drawn whole as a flat picture and composited from that.
-  int chunked = walk != NULL && comp_walk_nested(&METAL_CHUNK_SOURCE, NULL, scale, walk) &&
-                !g_needs_backdrop;
+  // The nested walk keeps the layer cache, but it gives up on a page with an opacity group (or a
+  // filter group) over several chunks; such a page used to flat-replay whole, so no chunk was ever
+  // built. The grouped walk expresses those groups as one replayable chunk, so the page keeps its
+  // chunks and the unchanged ones stay in the tile cache.
+  int chunked = walk != NULL && !g_needs_backdrop &&
+                (comp_walk_nested(&METAL_CHUNK_SOURCE, NULL, scale, walk) ||
+                 (compositor_grouped_fallback() &&
+                  comp_walk_grouped(&METAL_CHUNK_SOURCE, NULL, scale, walk)));
   if (chunked) mask_groups_collect(walk);
   else g_mask_group_count = 0;
   if (chunked && mask_split_debug_on()) {
@@ -13404,7 +13413,7 @@ static void headless_live_composite(void) {
   }
   if (g_live_tex < 0) return;
   double started = frame_times() ? now_ms() : 0;
-  if (gpu_raster_on() && gpu_raster_frame(g_live_tex, scale, pw, ph)) {
+  if (!g_damage_frame && !g_gpu_skip_frame && gpu_raster_on() && gpu_raster_frame(g_live_tex, scale, pw, ph)) {
     if (frame_times()) fprintf(stderr, "native: composite %g ms\n", now_ms() - started);
     return;
   }

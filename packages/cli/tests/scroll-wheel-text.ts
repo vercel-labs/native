@@ -1,8 +1,8 @@
 // A wheel scroll of a scroller the compositor can move must show the text that scrolls into view.
-// The paint records only the rows its scrollport shows, so a scroll step that moved the recorded
-// list alone leaves the newly exposed rows' text blank; the step has to paint the scrollport
-// instead. Positioned boxes are painted outside the scroll transform, so they scrolled correctly
-// and hid the case. Chrome paints the text.
+// A full paint of such a scroller records every row its scroll can reveal, so the wheel step moves
+// the recorded list and the move shows the newly exposed rows. Positioned boxes are painted
+// outside the scroll transform, so they scrolled correctly and hid the case. Chrome paints the
+// text.
 //   npm test
 
 import { spawnSync } from "node:child_process";
@@ -98,12 +98,14 @@ const compPositionedInk = textInk(b, 100);
 ok("the positioned row keeps its text", compPositionedInk > flatPositionedInk * 0.9,
   `${compPositionedInk} dark pixels against the reference's ${flatPositionedInk}`);
 
-// The rest of the scrollport must come out the same too, not just the glyphs. A composited frame
-// may round an antialiased edge by one step, so a pixel within two of the reference's is equal.
+// The content must come out the same too, not just the glyphs. A composited frame may round an
+// antialiased edge by one step, so a pixel within two of the reference's is equal. The host draws
+// the scrollbar itself, with its own rounding of the thumb's ends, so the bar is compared apart
+// from the content: its thumb has to sit at the scrolled position in both pictures.
 let differing = 0;
 let worst = 0;
 for (let y = 0; y < Math.round(200 * scale); y++) {
-  for (let x = 0; x < Math.round(300 * scale); x++) {
+  for (let x = 0; x < Math.round(288 * scale); x++) {
     const o = (y * a.w + x) * 4;
     const d = Math.max(
       Math.abs(a.rgba[o] - b.rgba[o]),
@@ -116,9 +118,24 @@ for (let y = 0; y < Math.round(200 * scale); y++) {
 }
 ok("the composited scrollport matches the flat paint", differing === 0, `${differing} pixels differ, worst ${worst}`);
 
-// The wheel step itself must paint: a compositor step moves the pixels already recorded, and the
-// rows it would reveal were not among them. The opening frame paints the page, so a frame after it
-// that walks boxes is the scroll step's own.
+// A column inside the bar, below the track and clear of the text, finds the thumb's first row.
+const barX = Math.round(294 * scale);
+function thumbTop(img: { rgba: Uint8Array; w: number }): number {
+  for (let y = 0; y < Math.round(200 * scale); y++) {
+    const o = (y * img.w + barX) * 4;
+    if (img.rgba[o] < 200 && img.rgba[o + 1] < 200 && img.rgba[o + 2] < 200) return y;
+  }
+  return -1;
+}
+const flatTop = thumbTop(a);
+const compTop = thumbTop(b);
+ok("the scrollbar thumb sits at the scrolled position in both pictures",
+  flatTop >= 0 && Math.abs(compTop - flatTop) <= Math.round(scale),
+  `flat ${flatTop}, composited ${compTop}`);
+
+// The wheel step moves the recorded list instead of painting the scrollport: a full paint of a
+// scroller whose scroll composites keeps the rows the move can reveal. The opening frame paints
+// the page, so a later frame that walks boxes would be a paint this page no longer needs.
 let paintedAfterOpen = 0;
 {
   let seen = 0;
@@ -129,8 +146,8 @@ let paintedAfterOpen = 0;
     if (seen > 1) paintedAfterOpen++;
   }
 }
-ok("the wheel paints the scrollport instead of moving recorded pixels", paintedAfterOpen > 0,
-  "no frame after the opening one painted boxes");
+ok("the wheel moves the recorded list instead of painting it", paintedAfterOpen === 0,
+  `${paintedAfterOpen} frames after the opening one painted boxes`);
 
 // A list the paint recorded whole still scrolls with the compositor: the step only stops moving
 // a list with holes in it. Painting every box (NATIVE_PAINT_CULL=0) leaves no hole.
