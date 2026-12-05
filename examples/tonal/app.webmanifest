@@ -1,0 +1,7 @@
+{
+  "name": "Tonal",
+  "short_name": "Tonal",
+  "id": "dev.native-sdk.tonal",
+  "version": "1.0.0",
+  "icons": [{ "src": "icon.png", "sizes": "1024x1024", "type": "image/png" }]
+}
