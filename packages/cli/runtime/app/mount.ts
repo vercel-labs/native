@@ -48,7 +48,7 @@ import * as P from "../../shared/props.ts";
 import { pointer } from "./pointer.ts";
 import { clearSmoothScrolls } from "./smooth.ts";
 import { clearAdopted, refreshSheet, setSheetLiveSink, resetRuntimeLayers } from "../sheets.ts";
-import { applyWindowEnvironment, clearAllTimers, resetLoadGate, window, reportUnhandledRejection } from "../window.ts";
+import { applyWindowEnvironment, clearAllTimers, resetLoadGate, resetWindowState, window, reportUnhandledRejection } from "../window.ts";
 import { installProcessStubs } from "../process-stubs.ts";
 import { clearLiveCollections, clearLiveRanges, setValueRangeGeometryHook } from "../dom.ts";
 import { resetAccessibleProperties } from "../a11y.ts";
@@ -815,7 +815,10 @@ export function resetPage(): void {
   // The bars that were fading belonged to the page that just left; a scroller from it must not
   // stay in the fade list of the next page in the same process.
   resetScrollbarFades();
-  window.reset();
+  // Through the module's own function, not `window.reset()`: a page's top-level `function
+  // reset()` is a property of the window, so it would replace this call for the rest of the
+  // process and run the last page's code against a document that is already gone.
+  resetWindowState(window);
   resetLoadGate();
   document.listeners.clear();
   // The WPT runner reads a testharness page's result off the window. The last page's result must

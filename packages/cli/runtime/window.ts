@@ -1088,8 +1088,9 @@ export class Window {
   // The window's own handler properties (load, resize, error, the page's lifecycle): each one
   // below registers a listener when set, as the browser's does.
 
-  /** Handlers assigned as properties, keyed by event type; they are in `listeners` too. */
-  private propertyHandlers: Map<string, EventListener> | null = null;
+  /** Handlers assigned as properties, keyed by event type; they are in `listeners` too. Read by
+   *  `resetWindowState`, which the runner calls between the pages of a batch. */
+  propertyHandlers: Map<string, EventListener> | null = null;
 
   private handlerFor(type: string): EventListener | null {
     const map = this.propertyHandlers;
@@ -1100,16 +1101,7 @@ export class Window {
 
   /** Forgets every listener and handler property: the next page gets a window of its own. */
   reset(): void {
-    this.listeners.clear();
-    this.propertyHandlers = null;
-    this.queries.length = 0;
-    // The next page hasn't loaded yet, and it starts at the app's own address: a page that set a
-    // text fragment would otherwise leave the next page's identical set looking unchanged.
-    loadFired = false;
-    this.location.reset();
-    // The history object lives for the life of the window. A reused window is a new page, so the
-    // previous page's entries and any traversal still queued must not carry over.
-    this.history.reset();
+    resetWindowState(this);
   }
 
   private setHandler(type: string, fn: EventListener | null): void {
@@ -1170,6 +1162,31 @@ export class Window {
 
 export const window: Window = new Window();
 setWindowEventHost(window);
+
+/**
+ * Forgets every listener, handler property, media query and the address: the next page gets a
+ * window of its own.
+ *
+ * This has to be a binding of the module rather than a method reached through the window. A
+ * page's top-level `function reset()` is a property of the window, so it replaces `Window.reset`
+ * for the rest of the process (`css-scroll-snap/scroll-padding-focus.html` declares one), and the
+ * next page of a WPT batch would then run the previous page's function while it was being
+ * mounted, after the document that function looks elements up in had been cleared. The uncaught
+ * error killed the runner and left the page under test without a result. Page script cannot
+ * replace a binding of the module.
+ */
+export function resetWindowState(w: Window): void {
+  w.listeners.clear();
+  w.propertyHandlers = null;
+  w.queries.length = 0;
+  // The next page hasn't loaded yet, and it starts at the app's own address: a page that set a
+  // text fragment would otherwise leave the next page's identical set looking unchanged.
+  loadFired = false;
+  w.location.reset();
+  // The history object lives for the life of the window. A reused window is a new page, so the
+  // previous page's entries and any traversal still queued must not carry over.
+  w.history.reset();
+}
 
 /** The handles this page has on other windows, by id: the ones it opened, and its opener. */
 const proxies: Map<number, WindowProxy> = new Map();
