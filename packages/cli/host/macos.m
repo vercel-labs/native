@@ -12746,6 +12746,8 @@ static uint64_t chunk_key(const CompWalkChunk *c, int own, const CompMatrix *ras
 }
 
 // The GPU rasterizer's scene builder sees the display list and the chunk rasterer above.
+#include "compositor/gpu_atlas.c"
+#include "compositor/gpu_text_mac.m"
 #include "compositor/gpu_scene.c"
 
 // --- GPU canvas: drawing a batch --------------------------------------------------------------
