@@ -12,6 +12,8 @@
 #include <string.h>
 
 #include "gpu_scene.h"
+#include "gpu_shadow.h"
+#include "gpu_text.h"
 
 /** One packed stop list in the frame's stop buffer, deduplicated by its exact text. */
 typedef struct {
@@ -61,6 +63,7 @@ int gpu_raster_stats(void) {
 /** How many primitives one scene may hold before the frame falls back. */
 #define GPU_SCENE_MAX_QUADS 65536
 #define GPU_SCENE_MAX_POLYS 16384
+#define GPU_SCENE_MAX_SHADOWS 65536
 #define GPU_SCENE_MAX_IMAGES 8192
 #define GPU_SCENE_MAX_GRADIENTS 8192
 #define GPU_SCENE_MAX_STOPS 262144
@@ -69,12 +72,23 @@ int gpu_raster_stats(void) {
 #define GPU_SCENE_MAX_CLIPS 512
 #define GPU_SCENE_MAX_DRAWS 65536
 #define GPU_SCENE_MAX_FALLBACKS 4096
+#define GPU_SCENE_MAX_GLYPHS 131072
+
+/** The glyph atlas and its face table outlive a frame. */
+static GpuAtlas g_gpu_atlas;
+static GpuTextFonts *g_gpu_text_fonts = NULL;
+static GpuGlyphRasterizer g_gpu_text_raster;
+static int g_gpu_atlas_ready = 0;
+static int g_gpu_text_on = 0;
+static uint64_t g_gpu_atlas_seq = 0;
 
 void gpu_scene_init(GpuScene *s) { memset(s, 0, sizeof(*s)); }
 
 void gpu_scene_reset(GpuScene *s) {
   s->quad_count = 0;
   s->poly_count = 0;
+  s->shadow_count = 0;
+  s->glyph_count = 0;
   s->image_count = 0;
   s->gradient_count = 0;
   s->stop_count = 0;
@@ -94,6 +108,7 @@ static void scene_reset_tables(GpuScene *s) {
 void gpu_scene_destroy(GpuScene *s) {
   free(s->quads);
   free(s->polys);
+  free(s->shadows);
   free(s->images);
   free(s->gradients);
   free(s->stops);
@@ -102,6 +117,7 @@ void gpu_scene_destroy(GpuScene *s) {
     for (int i = 0; i < s->stop_key_count; i++) free(keys[i].text);
     free(keys);
   }
+  free(s->glyphs);
   free(s->transforms);
   free(s->clips);
   free(s->draws);
@@ -412,14 +428,85 @@ typedef struct {
   double a, b, c, d, tx, ty;
 } SceneAffine;
 
+/** The scene's glyph array, grown to hold `want` more. Answers the first new slot. */
+static GpuGlyph *scene_glyph_block(GpuScene *s, int want) {
+  if (want <= 0 || s->glyph_count + want > GPU_SCENE_MAX_GLYPHS) return NULL;
+  if (s->glyph_count + want > s->glyph_cap) {
+    int cap = s->glyph_cap == 0 ? 4096 : s->glyph_cap;
+    while (cap < s->glyph_count + want) cap *= 2;
+    if (cap > GPU_SCENE_MAX_GLYPHS) cap = GPU_SCENE_MAX_GLYPHS;
+    GpuGlyph *grown = (GpuGlyph *)realloc(s->glyphs, (size_t)cap * sizeof(GpuGlyph));
+    if (grown == NULL) return NULL;
+    s->glyphs = grown;
+    s->glyph_cap = cap;
+  }
+  return &s->glyphs[s->glyph_count];
+}
+
+/** Adds one shaped line's glyphs to the scene. The chunk's map is a uniform scale plus a
+ *  translation, so the device pen is scale * x_local + tx and the device baseline is the replay's
+ *  device_round of the local baseline plus ty. Answers 0 when the line must stay on the fallback. */
+static int scene_text_pass(GpuScene *s, const Cmd *cmd, const SceneAffine *t, int clip,
+                           double x_local, double baseline_local, uint32_t color) {
+  CTLineRef line = line_for_text(cmd->text, cmd->len, cmd->size, cmd->weight, cmd->letter, cmd->word, NO);
+  if (line == NULL) return 0;
+  // The block must cover every glyph the line can add, not just the first: the run writes up to
+  // its capacity into it, and the array only grows to what was asked for.
+  CFIndex want = CTLineGetGlyphCount(line);
+  if (want <= 0) { CFRelease(line); return 1; }
+  GpuGlyph *room = scene_glyph_block(s, (int)want);
+  if (room == NULL) { CFRelease(line); return 0; }
+  double x_css = x_local + t->tx / s->scale;
+  double baseline_css = (round(baseline_local * s->scale) + t->ty) / s->scale;
+  GpuTextRun run;
+  gpu_text_run_init(&run, g_gpu_text_fonts, &g_gpu_atlas, &g_gpu_text_raster, s->scale, color,
+                    font_is_fake_bold(cmd->size, cmd->weight),
+                    font_is_fake_italic(cmd->size, cmd->weight), room, (int)want);
+  int added = gpu_text_add_line(&run, line, x_css, baseline_css);
+  CFRelease(line);
+  if (added < 0 || run.fallback) return 0;
+  for (int i = 0; i < run.count; i++) {
+    GpuGlyph *g = &room[i];
+    g->xform_id = 0;
+    g->clip_id = (gpu_u32)clip;
+    GpuDraw *d = (GpuDraw *)gpu_scene_next((void **)&s->draws, &s->draw_count, &s->draw_cap,
+                                           GPU_SCENE_MAX_DRAWS, sizeof(GpuDraw));
+    if (d == NULL) return 0;
+    d->kind = (g->flags & GPU_GLYPH_IS_COLOR) ? GPU_BATCH_GLYPH_COLOR : GPU_BATCH_GLYPH_MONO;
+    d->index = (uint32_t)(s->glyph_count + i);
+  }
+  s->glyph_count += run.count;
+  return 1;
+}
+
+/** A CMD_TEXT or a hard CMD_TEXT_SHADOW. Emphasis marks, a blurred shadow and (through the
+ *  chunk's clip test) a curved clip keep the chunk on the CoreGraphics span. */
+static int scene_text_cmd(GpuScene *s, const Cmd *cmd, const SceneAffine *t, int clip) {
+  if (!g_gpu_text_on || cmd->emphasis != 0) return 0;
+  int shadow = cmd->kind == CMD_TEXT_SHADOW;
+  if (shadow && cmd->blur > 0) return 0;
+  NSFont *font = font_for(cmd->size, cmd->weight);
+  if (font == NULL) return 0;
+  double baseline = text_baseline(font, cmd->y, cmd->line_height);
+  if (shadow) {
+    if (!scene_text_pass(s, cmd, t, clip, cmd->x + cmd->dx, baseline + cmd->dy, cmd->shadow_color)) {
+      return 0;
+    }
+  }
+  return scene_text_pass(s, cmd, t, clip, cmd->x, baseline, cmd->color);
+}
+
 static void scene_point(const SceneAffine *t, double x, double y, double *ox, double *oy) {
   *ox = t->a * x + t->c * y + t->tx;
   *oy = t->b * x + t->d * y + t->ty;
 }
 
-/** The rect the replay fills or clips: the same snapping snapped_for_ctm applies. */
-static void scene_snap_rect(const SceneAffine *t, int transforms, double x, double y, double w,
-                            double h, double *ox, double *oy, double *ow, double *oh) {
+/** The rect the replay fills or clips: the same snapping snapped_for_ctm applies. In device
+ *  space CoreGraphics rounds in its flipped (y-up) space, where a half-pixel tie goes to the
+ *  other side than in the y-down space this build works in, so the y rounding is reflected about
+ *  the target's height. */
+static void scene_snap_rect(const SceneAffine *t, int transforms, double ph, double x, double y,
+                            double w, double h, double *ox, double *oy, double *ow, double *oh) {
   if (transforms == 0) {
     double x0 = round(x), y0 = round(y), x1 = round(x + w), y1 = round(y + h);
     x = x0; y = y0; w = x1 - x0; h = y1 - y0;
@@ -444,26 +531,28 @@ static void scene_snap_rect(const SceneAffine *t, int transforms, double x, doub
   for (int i = 0; i < 4; i++) {
     double px, py;
     scene_point(t, ax[i], ay[i], &px, &py);
+    // The replay's CTM is the page map flipped about the target height; rounding happens there.
+    px = round(px);
+    py = ph - round(ph - py);
     if (i == 0) { minx = maxx = px; miny = maxy = py; }
     else {
       if (px < minx) minx = px; if (px > maxx) maxx = px;
       if (py < miny) miny = py; if (py > maxy) maxy = py;
     }
   }
-  double x0 = round(minx), y0 = round(miny), x1 = round(maxx), y1 = round(maxy);
-  *ox = x0; *oy = y0; *ow = x1 - x0; *oh = y1 - y0;
+  *ox = minx; *oy = miny; *ow = maxx - minx; *oh = maxy - miny;
 }
 
 /** Encodes a gradient over the chunk's transform: the tile box uses the host's snapping and
  *  the geometry is mapped into the uniform-scale slot's local units. Answers 1 when the command
  *  was expressed (or painted nothing), 0 when the scene is full. */
 static int scene_chunk_gradient(GpuScene *s, const CompWalkChunk *c, const SceneAffine *t,
-                                const Cmd *cmd, int clip) {
+                                const Cmd *cmd, int clip, double ph) {
   gpu_u32 off = 0, count = 0;
   if (!scene_pack_stops(s, cmd->text, &off, &count)) return 1;
   double bx, by, bw, bh;
   // The conic path clips to a plain snapped rect in user space even inside a transform.
-  scene_snap_rect(t, cmd->kind == CMD_GRADIENT_CONIC ? 0 : c->transforms,
+  scene_snap_rect(t, cmd->kind == CMD_GRADIENT_CONIC ? 0 : c->transforms, ph,
                   cmd->x, cmd->y, cmd->w, cmd->h, &bx, &by, &bw, &bh);
   GpuGradient *g;
   GpuDraw *d;
@@ -589,6 +678,58 @@ static int gpu_scene_add_poly(GpuScene *s, const GpuPoly *p) {
   return 1;
 }
 
+/** The transform table entry for a chunk's map, reusing an identical one. */
+static int gpu_scene_xform(GpuScene *s, const SceneAffine *t, int transformed) {
+  uint32_t flags = (fabs(t->b) < 1e-9 && fabs(t->c) < 1e-9 ? GPU_XFORM_AXIS_ALIGNED : 0u) |
+                   (transformed ? GPU_XFORM_HAS_NON_SCROLL_TRANSFORM : 0u);
+  for (int i = 0; i < s->transform_count; i++) {
+    const GpuTransform *x = &s->transforms[i];
+    if (x->m[0] == (float)t->a && x->m[1] == (float)t->b && x->m[2] == (float)t->c &&
+        x->m[3] == (float)t->d && x->t[0] == (float)t->tx && x->t[1] == (float)t->ty &&
+        x->flags == flags) return i;
+  }
+  GpuTransform *x = (GpuTransform *)gpu_scene_next((void **)&s->transforms, &s->transform_count,
+                                                   &s->transform_cap, GPU_SCENE_MAX_TRANSFORMS,
+                                                   sizeof(GpuTransform));
+  if (x == NULL) return -1;
+  memset(x, 0, sizeof(*x));
+  x->m[0] = (float)t->a; x->m[1] = (float)t->b; x->m[2] = (float)t->c; x->m[3] = (float)t->d;
+  x->t[0] = (float)t->tx; x->t[1] = (float)t->ty;
+  double det = t->a * t->d - t->b * t->c;
+  if (fabs(det) < 1e-12) det = det < 0 ? -1e-12 : 1e-12;
+  double i0 = t->d / det, i1 = -t->c / det, i2 = -t->b / det, i3 = t->a / det;
+  x->inv[0] = (float)i0; x->inv[1] = (float)i1; x->inv[2] = (float)i2; x->inv[3] = (float)i3;
+  x->inv_t[0] = (float)(-(i0 * t->tx + i1 * t->ty));
+  x->inv_t[1] = (float)(-(i2 * t->tx + i3 * t->ty));
+  x->scale = (float)sqrt(fabs(det));
+  x->flags = flags;
+  return s->transform_count - 1;
+}
+
+static int gpu_scene_shadow(GpuScene *s, const Cmd *cmd, const SceneAffine *t, int transformed,
+                            int clipId, uint32_t xformId, double ph) {
+  // The shadow is allocated first: a draw never exists without the shadow it indexes. A full
+  // shadow table makes the whole chunk fall back; it must not publish a draw with no shadow.
+  GpuShadow *sh = (GpuShadow *)gpu_scene_next((void **)&s->shadows, &s->shadow_count,
+                                              &s->shadow_cap, GPU_SCENE_MAX_SHADOWS,
+                                              sizeof(GpuShadow));
+  if (sh == NULL) return 0;
+  GpuDraw *d = (GpuDraw *)gpu_scene_next((void **)&s->draws, &s->draw_count, &s->draw_cap,
+                                         GPU_SCENE_MAX_DRAWS, sizeof(GpuDraw));
+  if (d == NULL) {
+    s->shadow_count--; // the shadow is not referenced by any draw
+    return 0;
+  }
+  double m[4] = {t->a, t->b, t->c, t->d};
+  double tt[2] = {t->tx, t->ty};
+  gpu_shadow_encode(sh, cmd->kind == CMD_SHADOW_INSET, cmd->x, cmd->y, cmd->w, cmd->h, cmd->r,
+                    cmd->dx, cmd->dy, cmd->blur, cmd->line_width, cmd->color, m, tt, transformed,
+                    ph, xformId, (uint32_t)(clipId < 0 ? 0 : clipId));
+  d->kind = GPU_BATCH_SHADOW;
+  d->index = (uint32_t)(s->shadow_count - 1);
+  return 1;
+}
+
 /** Scratch for one command's lowering: a decoration line may expand to hundreds of spans. */
 #define GPU_SHAPE_QUAD_SCRATCH 512
 #define GPU_SHAPE_POLY_SCRATCH 16
@@ -620,7 +761,7 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
   if (cx1 <= cx0 || cy1 <= cy0) return 1; // nothing of the chunk is visible
   int clip = gpu_scene_clip(s, cx0, cy0, cx1, cy1);
   if (clip < 0) return 0;
-  int transformed = c->transforms > c->scroll_transforms;
+  int transformed = c->transforms > 0;
   int xf = gpu_scene_transform(s, &t, transformed);
   if (xf < 0) return 0;
   // The lowering reads the shared GpuTransform layout, not this file's double-precision affine.
@@ -630,6 +771,7 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
   static GpuQuad scratch_quads[GPU_SHAPE_QUAD_SCRATCH];
   static GpuPoly scratch_polys[GPU_SHAPE_POLY_SCRATCH];
   int quad0 = s->quad_count, poly0 = s->poly_count, draw0 = s->draw_count;
+  int shadow0 = s->shadow_count;
   for (size_t i = first; i < end; i++) {
     const Cmd *cmd = &list->cmds[i];
     int n = 0, nq = 0, np = 0;
@@ -676,6 +818,10 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
         }
         break;
       }
+      case CMD_SHADOW:
+      case CMD_SHADOW_INSET:
+        if (!gpu_scene_shadow(s, cmd, &t, transformed, clip, (uint32_t)xf, ph)) goto fail;
+        break;
       case CMD_IMAGE: {
         int tw = 0, th = 0;
         int tex = scene_image_texture(b, cmd->image, &tw, &th);
@@ -683,7 +829,7 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
         SceneSlice slice = scene_slice(tw, th, cmd->sx, cmd->sy, cmd->sw, cmd->sh);
         if (!(slice.uv[2] > slice.uv[0]) || !(slice.uv[3] > slice.uv[1])) continue;
         double dx, dy, dw, dh;
-        scene_snap_rect(&t, c->transforms, cmd->x, cmd->y, cmd->w, cmd->h, &dx, &dy, &dw, &dh);
+        scene_snap_rect(&t, c->transforms, ph, cmd->x, cmd->y, cmd->w, cmd->h, &dx, &dy, &dw, &dh);
         gpu_u32 flags = cmd->smooth ? GPU_IMAGE_LINEAR : GPU_IMAGE_NEAREST;
         if (!scene_media_image(s, tex, dx, dy, dw, dh, &slice, flags, cmd->size, clip)) goto fail;
         break;
@@ -729,7 +875,7 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
         if (tex < 0) continue; // no frame yet, as the CG path paints nothing
         SceneSlice slice = scene_slice(tw, th, 0, 0, 0, 0);
         double dx, dy, dw, dh;
-        scene_snap_rect(&t, c->transforms, cmd->x, cmd->y, cmd->w, cmd->h, &dx, &dy, &dw, &dh);
+        scene_snap_rect(&t, c->transforms, ph, cmd->x, cmd->y, cmd->w, cmd->h, &dx, &dy, &dw, &dh);
         gpu_u32 gflags = GPU_IMAGE_PREMULTIPLY | GPU_IMAGE_LINEAR | GPU_IMAGE_TRACKED;
         if (!scene_media_image(s, tex, dx, dy, dw, dh, &slice, gflags, cmd->size, clip)) goto fail;
         break;
@@ -737,8 +883,18 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
       case CMD_GRADIENT_LINEAR:
       case CMD_GRADIENT_RADIAL:
       case CMD_GRADIENT_CONIC:
-        if (!scene_chunk_gradient(s, c, &t, cmd, clip)) goto fail;
+        if (!scene_chunk_gradient(s, c, &t, cmd, clip, ph)) goto fail;
         break;
+      case CMD_TEXT:
+      case CMD_TEXT_SHADOW: {
+        int before_glyphs = s->glyph_count, before_draws = s->draw_count;
+        if (!scene_text_cmd(s, cmd, &t, clip)) {
+          s->glyph_count = before_glyphs;
+          s->draw_count = before_draws;
+          goto fail;
+        }
+        break;
+      }
       default:
         goto fail;
     }
@@ -748,6 +904,7 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
       s->quad_count = quad0;
       s->poly_count = poly0;
       s->draw_count = draw0;
+      s->shadow_count = shadow0;
       return 0;
     }
     for (int k = 0; k < nq; k++) {
@@ -762,8 +919,10 @@ fail:
   s->quad_count = quad0;
   s->poly_count = poly0;
   s->draw_count = draw0;
+  s->shadow_count = shadow0;
   return 0;
 }
+
 
 /** Rasters a chunk with CoreGraphics and adds it as a cached image quad. Answers 1 when the span
  *  was added (or painted nothing), 0 when the frame must use the existing replay. */
@@ -818,6 +977,21 @@ int gpu_scene_build(GpuScene *s, GpuMetal *gpu, double scale, int pw, int ph, ui
   s->ph = ph;
   s->background = background;
 
+  if (!g_gpu_atlas_ready) {
+    gpu_atlas_init(&g_gpu_atlas);
+    g_gpu_text_fonts = gpu_text_fonts_create();
+    if (g_gpu_text_fonts != NULL) {
+      g_gpu_text_raster = gpu_text_rasterizer(g_gpu_text_fonts);
+      g_gpu_atlas_ready = 1;
+    }
+  }
+  // The triple buffer guarantees the GPU has finished the frames at or below N - 3, so a page
+  // that frame last used can be reset.
+  uint64_t seq = gpu != NULL ? gpu_metal_frame_seq(gpu) : ++g_gpu_atlas_seq;
+  gpu_atlas_begin_frame(&g_gpu_atlas, seq);
+  gpu_atlas_completed(&g_gpu_atlas, seq > GPU_RING_SLOTS ? seq - GPU_RING_SLOTS : 0);
+  g_gpu_text_on = g_gpu_atlas_ready && (gpu == NULL || gpu_metal_glyphs_available(gpu));
+
   // Slot 0: the uniform device scale. A fallback image stores its device-space box in this slot's
   // local units, so the same scale maps it back to exactly those device pixels.
   GpuTransform *x = (GpuTransform *)gpu_scene_next((void **)&s->transforms, &s->transform_count,
@@ -849,6 +1023,22 @@ int gpu_scene_build(GpuScene *s, GpuMetal *gpu, double scale, int pw, int ph, ui
     if (c->count <= 0) continue;
     if (scene_chunk_gpu(s, gpu, c, pw, ph)) continue;
     if (!scene_chunk_fallback(s, gpu, c, pw, ph)) return 0;
+  }
+  if (gpu != NULL) {
+    for (int kind = 0; kind < 2; kind++) {
+      int px = gpu_atlas_pixel_size(kind);
+      for (int page = 0; page < 8; page++) {
+        GpuAtlasRect rect;
+        const uint8_t *pixels = NULL;
+        size_t stride = 0;
+        if (!gpu_atlas_take_upload(&g_gpu_atlas, kind, page, &rect, &pixels, &stride)) continue;
+        const uint8_t *src = pixels + (size_t)rect.y * stride + (size_t)rect.x * (size_t)px;
+        if (!gpu_metal_atlas_upload(gpu, kind, page, rect.x, rect.y, rect.w, rect.h, src,
+                                    (int)stride)) {
+          return 0;
+        }
+      }
+    }
   }
   return 1;
 }
@@ -898,6 +1088,12 @@ void gpu_raster_shutdown(void) {
     g_gpu_metal = NULL;
   }
   gpu_scene_destroy(&g_gpu_scene);
+  if (g_gpu_atlas_ready) {
+    gpu_atlas_free(&g_gpu_atlas);
+    if (g_gpu_text_fonts != NULL) gpu_text_fonts_destroy(g_gpu_text_fonts);
+    g_gpu_text_fonts = NULL;
+    g_gpu_atlas_ready = 0;
+  }
 }
 
 int gpu_raster_readback(int target, unsigned char *out, int stride) {
