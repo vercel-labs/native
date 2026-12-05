@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "gpu_scene.h"
+#include "gpu_shadow.h"
 
 /** One packed stop list in the frame's stop buffer, deduplicated by its exact text. */
 typedef struct {
@@ -61,6 +62,7 @@ int gpu_raster_stats(void) {
 /** How many primitives one scene may hold before the frame falls back. */
 #define GPU_SCENE_MAX_QUADS 65536
 #define GPU_SCENE_MAX_POLYS 16384
+#define GPU_SCENE_MAX_SHADOWS 65536
 #define GPU_SCENE_MAX_IMAGES 8192
 #define GPU_SCENE_MAX_GRADIENTS 8192
 #define GPU_SCENE_MAX_STOPS 262144
@@ -75,6 +77,7 @@ void gpu_scene_init(GpuScene *s) { memset(s, 0, sizeof(*s)); }
 void gpu_scene_reset(GpuScene *s) {
   s->quad_count = 0;
   s->poly_count = 0;
+  s->shadow_count = 0;
   s->image_count = 0;
   s->gradient_count = 0;
   s->stop_count = 0;
@@ -94,6 +97,7 @@ static void scene_reset_tables(GpuScene *s) {
 void gpu_scene_destroy(GpuScene *s) {
   free(s->quads);
   free(s->polys);
+  free(s->shadows);
   free(s->images);
   free(s->gradients);
   free(s->stops);
@@ -417,9 +421,12 @@ static void scene_point(const SceneAffine *t, double x, double y, double *ox, do
   *oy = t->b * x + t->d * y + t->ty;
 }
 
-/** The rect the replay fills or clips: the same snapping snapped_for_ctm applies. */
-static void scene_snap_rect(const SceneAffine *t, int transforms, double x, double y, double w,
-                            double h, double *ox, double *oy, double *ow, double *oh) {
+/** The rect the replay fills or clips: the same snapping snapped_for_ctm applies. In device
+ *  space CoreGraphics rounds in its flipped (y-up) space, where a half-pixel tie goes to the
+ *  other side than in the y-down space this build works in, so the y rounding is reflected about
+ *  the target's height. */
+static void scene_snap_rect(const SceneAffine *t, int transforms, double ph, double x, double y,
+                            double w, double h, double *ox, double *oy, double *ow, double *oh) {
   if (transforms == 0) {
     double x0 = round(x), y0 = round(y), x1 = round(x + w), y1 = round(y + h);
     x = x0; y = y0; w = x1 - x0; h = y1 - y0;
@@ -444,26 +451,28 @@ static void scene_snap_rect(const SceneAffine *t, int transforms, double x, doub
   for (int i = 0; i < 4; i++) {
     double px, py;
     scene_point(t, ax[i], ay[i], &px, &py);
+    // The replay's CTM is the page map flipped about the target height; rounding happens there.
+    px = round(px);
+    py = ph - round(ph - py);
     if (i == 0) { minx = maxx = px; miny = maxy = py; }
     else {
       if (px < minx) minx = px; if (px > maxx) maxx = px;
       if (py < miny) miny = py; if (py > maxy) maxy = py;
     }
   }
-  double x0 = round(minx), y0 = round(miny), x1 = round(maxx), y1 = round(maxy);
-  *ox = x0; *oy = y0; *ow = x1 - x0; *oh = y1 - y0;
+  *ox = minx; *oy = miny; *ow = maxx - minx; *oh = maxy - miny;
 }
 
 /** Encodes a gradient over the chunk's transform: the tile box uses the host's snapping and
  *  the geometry is mapped into the uniform-scale slot's local units. Answers 1 when the command
  *  was expressed (or painted nothing), 0 when the scene is full. */
 static int scene_chunk_gradient(GpuScene *s, const CompWalkChunk *c, const SceneAffine *t,
-                                const Cmd *cmd, int clip) {
+                                const Cmd *cmd, int clip, double ph) {
   gpu_u32 off = 0, count = 0;
   if (!scene_pack_stops(s, cmd->text, &off, &count)) return 1;
   double bx, by, bw, bh;
   // The conic path clips to a plain snapped rect in user space even inside a transform.
-  scene_snap_rect(t, cmd->kind == CMD_GRADIENT_CONIC ? 0 : c->transforms,
+  scene_snap_rect(t, cmd->kind == CMD_GRADIENT_CONIC ? 0 : c->transforms, ph,
                   cmd->x, cmd->y, cmd->w, cmd->h, &bx, &by, &bw, &bh);
   GpuGradient *g;
   GpuDraw *d;
@@ -589,6 +598,58 @@ static int gpu_scene_add_poly(GpuScene *s, const GpuPoly *p) {
   return 1;
 }
 
+/** The transform table entry for a chunk's map, reusing an identical one. */
+static int gpu_scene_xform(GpuScene *s, const SceneAffine *t, int transformed) {
+  uint32_t flags = (fabs(t->b) < 1e-9 && fabs(t->c) < 1e-9 ? GPU_XFORM_AXIS_ALIGNED : 0u) |
+                   (transformed ? GPU_XFORM_HAS_NON_SCROLL_TRANSFORM : 0u);
+  for (int i = 0; i < s->transform_count; i++) {
+    const GpuTransform *x = &s->transforms[i];
+    if (x->m[0] == (float)t->a && x->m[1] == (float)t->b && x->m[2] == (float)t->c &&
+        x->m[3] == (float)t->d && x->t[0] == (float)t->tx && x->t[1] == (float)t->ty &&
+        x->flags == flags) return i;
+  }
+  GpuTransform *x = (GpuTransform *)gpu_scene_next((void **)&s->transforms, &s->transform_count,
+                                                   &s->transform_cap, GPU_SCENE_MAX_TRANSFORMS,
+                                                   sizeof(GpuTransform));
+  if (x == NULL) return -1;
+  memset(x, 0, sizeof(*x));
+  x->m[0] = (float)t->a; x->m[1] = (float)t->b; x->m[2] = (float)t->c; x->m[3] = (float)t->d;
+  x->t[0] = (float)t->tx; x->t[1] = (float)t->ty;
+  double det = t->a * t->d - t->b * t->c;
+  if (fabs(det) < 1e-12) det = det < 0 ? -1e-12 : 1e-12;
+  double i0 = t->d / det, i1 = -t->c / det, i2 = -t->b / det, i3 = t->a / det;
+  x->inv[0] = (float)i0; x->inv[1] = (float)i1; x->inv[2] = (float)i2; x->inv[3] = (float)i3;
+  x->inv_t[0] = (float)(-(i0 * t->tx + i1 * t->ty));
+  x->inv_t[1] = (float)(-(i2 * t->tx + i3 * t->ty));
+  x->scale = (float)sqrt(fabs(det));
+  x->flags = flags;
+  return s->transform_count - 1;
+}
+
+static int gpu_scene_shadow(GpuScene *s, const Cmd *cmd, const SceneAffine *t, int transformed,
+                            int clipId, uint32_t xformId, double ph) {
+  // The shadow is allocated first: a draw never exists without the shadow it indexes. A full
+  // shadow table makes the whole chunk fall back; it must not publish a draw with no shadow.
+  GpuShadow *sh = (GpuShadow *)gpu_scene_next((void **)&s->shadows, &s->shadow_count,
+                                              &s->shadow_cap, GPU_SCENE_MAX_SHADOWS,
+                                              sizeof(GpuShadow));
+  if (sh == NULL) return 0;
+  GpuDraw *d = (GpuDraw *)gpu_scene_next((void **)&s->draws, &s->draw_count, &s->draw_cap,
+                                         GPU_SCENE_MAX_DRAWS, sizeof(GpuDraw));
+  if (d == NULL) {
+    s->shadow_count--; // the shadow is not referenced by any draw
+    return 0;
+  }
+  double m[4] = {t->a, t->b, t->c, t->d};
+  double tt[2] = {t->tx, t->ty};
+  gpu_shadow_encode(sh, cmd->kind == CMD_SHADOW_INSET, cmd->x, cmd->y, cmd->w, cmd->h, cmd->r,
+                    cmd->dx, cmd->dy, cmd->blur, cmd->line_width, cmd->color, m, tt, transformed,
+                    ph, xformId, (uint32_t)(clipId < 0 ? 0 : clipId));
+  d->kind = GPU_BATCH_SHADOW;
+  d->index = (uint32_t)(s->shadow_count - 1);
+  return 1;
+}
+
 /** Scratch for one command's lowering: a decoration line may expand to hundreds of spans. */
 #define GPU_SHAPE_QUAD_SCRATCH 512
 #define GPU_SHAPE_POLY_SCRATCH 16
@@ -620,7 +681,7 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
   if (cx1 <= cx0 || cy1 <= cy0) return 1; // nothing of the chunk is visible
   int clip = gpu_scene_clip(s, cx0, cy0, cx1, cy1);
   if (clip < 0) return 0;
-  int transformed = c->transforms > c->scroll_transforms;
+  int transformed = c->transforms > 0;
   int xf = gpu_scene_transform(s, &t, transformed);
   if (xf < 0) return 0;
   // The lowering reads the shared GpuTransform layout, not this file's double-precision affine.
@@ -630,6 +691,7 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
   static GpuQuad scratch_quads[GPU_SHAPE_QUAD_SCRATCH];
   static GpuPoly scratch_polys[GPU_SHAPE_POLY_SCRATCH];
   int quad0 = s->quad_count, poly0 = s->poly_count, draw0 = s->draw_count;
+  int shadow0 = s->shadow_count;
   for (size_t i = first; i < end; i++) {
     const Cmd *cmd = &list->cmds[i];
     int n = 0, nq = 0, np = 0;
@@ -676,6 +738,10 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
         }
         break;
       }
+      case CMD_SHADOW:
+      case CMD_SHADOW_INSET:
+        if (!gpu_scene_shadow(s, cmd, &t, transformed, clip, (uint32_t)xf, ph)) goto fail;
+        break;
       case CMD_IMAGE: {
         int tw = 0, th = 0;
         int tex = scene_image_texture(b, cmd->image, &tw, &th);
@@ -683,7 +749,7 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
         SceneSlice slice = scene_slice(tw, th, cmd->sx, cmd->sy, cmd->sw, cmd->sh);
         if (!(slice.uv[2] > slice.uv[0]) || !(slice.uv[3] > slice.uv[1])) continue;
         double dx, dy, dw, dh;
-        scene_snap_rect(&t, c->transforms, cmd->x, cmd->y, cmd->w, cmd->h, &dx, &dy, &dw, &dh);
+        scene_snap_rect(&t, c->transforms, ph, cmd->x, cmd->y, cmd->w, cmd->h, &dx, &dy, &dw, &dh);
         gpu_u32 flags = cmd->smooth ? GPU_IMAGE_LINEAR : GPU_IMAGE_NEAREST;
         if (!scene_media_image(s, tex, dx, dy, dw, dh, &slice, flags, cmd->size, clip)) goto fail;
         break;
@@ -729,7 +795,7 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
         if (tex < 0) continue; // no frame yet, as the CG path paints nothing
         SceneSlice slice = scene_slice(tw, th, 0, 0, 0, 0);
         double dx, dy, dw, dh;
-        scene_snap_rect(&t, c->transforms, cmd->x, cmd->y, cmd->w, cmd->h, &dx, &dy, &dw, &dh);
+        scene_snap_rect(&t, c->transforms, ph, cmd->x, cmd->y, cmd->w, cmd->h, &dx, &dy, &dw, &dh);
         gpu_u32 gflags = GPU_IMAGE_PREMULTIPLY | GPU_IMAGE_LINEAR | GPU_IMAGE_TRACKED;
         if (!scene_media_image(s, tex, dx, dy, dw, dh, &slice, gflags, cmd->size, clip)) goto fail;
         break;
@@ -737,7 +803,7 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
       case CMD_GRADIENT_LINEAR:
       case CMD_GRADIENT_RADIAL:
       case CMD_GRADIENT_CONIC:
-        if (!scene_chunk_gradient(s, c, &t, cmd, clip)) goto fail;
+        if (!scene_chunk_gradient(s, c, &t, cmd, clip, ph)) goto fail;
         break;
       default:
         goto fail;
@@ -748,6 +814,7 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
       s->quad_count = quad0;
       s->poly_count = poly0;
       s->draw_count = draw0;
+      s->shadow_count = shadow0;
       return 0;
     }
     for (int k = 0; k < nq; k++) {
@@ -762,8 +829,10 @@ fail:
   s->quad_count = quad0;
   s->poly_count = poly0;
   s->draw_count = draw0;
+  s->shadow_count = shadow0;
   return 0;
 }
+
 
 /** Rasters a chunk with CoreGraphics and adds it as a cached image quad. Answers 1 when the span
  *  was added (or painted nothing), 0 when the frame must use the existing replay. */
