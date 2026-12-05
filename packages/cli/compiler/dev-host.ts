@@ -22,7 +22,9 @@ import { BuildProgress } from "./progress.ts";
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const RUNTIME = join(ROOT, "runtime");
 
-/** A change to the host's generated sources bumps this: an old host answers nothing new. */
+/** The host format version. A change to the key's own shape, or to a host input no digest covers,
+ *  bumps this: an old host answers nothing new. A change to the generators of the host's sources
+ *  does not need a bump — devHostGeneratorDigest covers their code by content. */
 export const DEV_HOST_VERSION = 8;
 
 /** The page the host compiles its placeholder tables from: an empty document. The dev data file
@@ -261,6 +263,48 @@ function scriptcIdentity(): string {
   }
 }
 
+/** The compiler modules that generate the dev host's sources: the host and island module
+ *  writers, the globals module, the placeholder page's tables and the tables' field list. Their
+ *  code decides what the host is compiled from, so it is an input of the host like the runtime
+ *  is; hashing it by content means a generator fix changes the key instead of needing a manual
+ *  version bump. A published CLI ships no compiler sources, so its bundle of them stands in. */
+const DEV_HOST_GENERATORS = [
+  "compiler/dev-host.ts",
+  "compiler/build.ts",
+  "compiler/compile.ts",
+  "compiler/dom-globals.ts",
+  "compiler/globals.ts",
+  "compiler/fields.ts",
+];
+
+/** The content digest of the compiler code that generates the host's sources. Read on every call
+ *  so a checkout that edits a generator changes the key: devHostKey() memoizes the assembled key. */
+export function devHostGeneratorDigest(root: string): string {
+  const hash = createHash("sha256");
+  hash.update("native-dev-host-generators\0");
+  let sources = 0;
+  for (const rel of DEV_HOST_GENERATORS) {
+    let content: string;
+    try {
+      content = hashFile(join(root, rel));
+    } catch {
+      continue;
+    }
+    sources++;
+    hash.update(`${rel}\0${content}\0`);
+  }
+  // A checkout runs compiler/ directly; an installed CLI runs dist/native.js, which carries the
+  // same code bundled. Where the sources don't ship, the bundle is the generator to hash.
+  if (sources === 0) {
+    try {
+      hash.update(`dist/native.js\0${hashFile(join(root, "dist", "native.js"))}\0`);
+    } catch {
+      hash.update("no-generator\0");
+    }
+  }
+  return hash.digest("hex");
+}
+
 /** The key of the dev host this machine would build: every input that changes its code. The
  *  digest is taken once per process (the second `native dev` of a session answers in
  *  milliseconds); forgetDevHostKey() exists for tests that change an input. */
@@ -279,6 +323,9 @@ function computeDevHostKey(): string {
   hash.update(`native-dev-host\0${DEV_HOST_VERSION}\0${process.platform}\0${process.arch}\0`);
   // The whole SDK runtime and host, by content.
   hash.update(sdkDigest(ROOT));
+  hash.update("\0");
+  // The compiler code that writes the host's sources, by content: a generator fix is a new host.
+  hash.update(devHostGeneratorDigest(ROOT));
   hash.update("\0");
   hash.update(scriptcIdentity());
   hash.update("\0");
