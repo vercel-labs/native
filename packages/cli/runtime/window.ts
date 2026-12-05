@@ -143,6 +143,11 @@ type TimerHandle = ReturnType<typeof setTimeout>;
 
 /** The window's timers by the number a script gets back, so clearTimeout can find the handle. */
 const TIMERS = new Map<number, TimerHandle>();
+
+/** How many timers this window still holds: one that has not fired and was not cleared. */
+export function pendingTimers(): number {
+  return TIMERS.size;
+}
 /** The window's intervals, kept apart so clearing everything can tell them from timers. */
 const INTERVALS = new Map<number, TimerHandle>();
 let nextTimerId = 1;
@@ -787,7 +792,12 @@ export class Window {
    */
   setTimeout(handler: () => void, timeout?: number): number {
     const id = nextTimerId++;
-    TIMERS.set(id, setTimeout(handler, timeout));
+    // The entry lives until the timer fires or is cleared. A fired timer that kept its entry would
+    // keep its handler's closure, and everything the closure captured, for the life of the page.
+    TIMERS.set(id, setTimeout(() => {
+      TIMERS.delete(id);
+      handler();
+    }, timeout));
     return id;
   }
   clearTimeout(id: number | undefined): void {
