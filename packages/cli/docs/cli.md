@@ -7,7 +7,7 @@ Run the CLI with `node compiler/cli.ts <command>` (shown as `native` below).
 - `native build <dir> [-o out] [--release]`: compile to a self-contained app bundle
 - `native run <dir> [--release]`: build, then run
 - `native dev <dir> [-o out] [--inspect[=port]] [--compiled]`: watch the app, applying edits as they are saved, with a dev inspector on a local port (`--compiled` rebuilds and relaunches on every script edit instead of rerunning the scripts in the dev host)
-- `native check <dir>`: diagnostics only
+- `native check <dir>`: diagnostics only: what the app uses that isn't supported, and the type errors in its scripts that a build would stop on
 - `native wpt <fetch|run>`: run web-platform-tests; see [wpt.md](wpt.md)
 
 A release build is linked without the symbol table and debug info the linker would otherwise keep, which no app reads at run time. A dev build keeps both, so a debugger can break in the app.

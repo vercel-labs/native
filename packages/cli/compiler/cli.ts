@@ -9,6 +9,7 @@
 import { build, color, compileFrontEnd, htmlPathOf } from "./build.ts";
 import { packageLinux } from "./package-linux.ts";
 import { spawnSync } from "node:child_process";
+import { join, relative } from "node:path";
 
 function usage(): never {
   console.error("usage: native <build|run|dev|check> <app-dir | index.html> [-o out] [--release] [--inspect[=port]] [--compiled]");
@@ -71,7 +72,26 @@ try {
   } else if (cmd === "check") {
     // The same front end a build compiles, so what it reports is what the build would do: the
     // page's scripts' imports included, since their tags and classes count as possible.
-    const { app, diags } = compileFrontEnd(input);
+    const front = compileFrontEnd(input);
+    const { app, diags } = front;
+    // The page's scripts are type-checked by the compiler a build runs, so a type error a build
+    // stops on is an error here too. `scriptc coverage` analyzes them without generating code,
+    // as the dev loop does; its warnings are about how the code compiles and are left out.
+    const { runCoverage, writeCoverageProject } = await import("./dev-coverage.ts");
+    const entry = writeCoverageProject({ ...front, diagnostics: "" });
+    if (entry !== null) {
+      const report = await runCoverage(front.appDir, entry, process.env);
+      const shownPath = (file: string) => relative(process.cwd(), join(front.appDir, file));
+      if (report === null) {
+        diags.note(shownPath(relative(front.appDir, front.htmlPath)), 1, 1,
+          "the page's scripts weren't type-checked: scriptc coverage did not finish");
+      } else {
+        for (const finding of report.findings) {
+          if (finding.severity !== "error") continue;
+          diags.error(shownPath(finding.file), finding.line, finding.column, `${finding.code}: ${finding.message}`);
+        }
+      }
+    }
     if (diags.list.length) console.error(diags.format(color));
     // The summary counts what was printed: a collapsed warning is one warning on screen.
     const shown = diags.collapsed();
