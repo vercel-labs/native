@@ -48,6 +48,7 @@ int main(void) {
       g_root.count = 2;
       CompWalkChunk c;
       memset(&c, 0, sizeof(c));
+      c.alpha = 1.0f;
       c.list_id = -1;
       c.first = 0;
       c.count = 2;
