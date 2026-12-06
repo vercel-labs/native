@@ -3969,6 +3969,14 @@ int32_t host_canvas_fill_tile(int32_t id, int32_t sourceId, double ma, double mb
   if (!c || !c->ctx || !src || !src->ctx) return 0;
   (void)rule;
   if (!(w > 0) || !(h > 0)) return 0;
+  // A clear or a batch of shapes still queued for the GPU lives in the texture, not in the
+  // bitmap: the tile is read from the bitmap, so they are applied before it is taken. Without
+  // this a scratch cell canvas reused for a later pattern hands the previous tile's pixels back.
+  canvas_gpu_sync(src);
+  if (src->image) {
+    CGImageRelease(src->image);
+    src->image = NULL;
+  }
   CGContextFlush(src->ctx);
   CGImageRef img = src->image;
   int created = 0;
