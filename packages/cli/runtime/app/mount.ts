@@ -1,7 +1,7 @@
 // Compiled app tables, mounting them as a DOM, and the style/layout/paint frame pipeline.
 
 import { beginScrollbarFrame } from "./scrollbar.ts";
-import { DocumentType, HTMLElement, adoptImageSource, adoptMediaSource, HTMLInputElement, HTMLCanvasElement, HTMLTemplateElement, Node, ProcessingInstruction, Text, adoptDeclarativeIn, document, dirty, elementNamespace, invalidateStyle, newElementFor, setElementNamespace, setFocus, resetInput, dropFocusIfUnrendered, pendingScrollIntoView, deliverResizeObservers, resetSelection, clearTopLayer, flushAutofocus, queueInitialAutofocus, type Listener, type Event } from "../dom.ts";
+import { DocumentType, Element, HTMLElement, adoptImageSource, adoptMediaSource, HTMLInputElement, HTMLCanvasElement, HTMLTemplateElement, Node, ProcessingInstruction, Text, adoptDeclarativeIn, document, dirty, elementNamespace, invalidateStyle, newElementFor, setElementNamespace, setFocus, resetInput, dropFocusIfUnrendered, pendingScrollIntoView, deliverResizeObservers, resetSelection, clearTopLayer, flushAutofocus, queueInitialAutofocus, type Listener, type Event } from "../dom.ts";
 import { setDocumentMode } from "../quirk.ts";
 import { setPageCharset } from "../dom.ts";
 import { clearPaintDamage, layoutEpoch, stateUsage, takeStyleRoots, paintMarkTrace } from "../invalidation.ts";
@@ -750,6 +750,12 @@ function styleSubtrees(roots: Node[]): void {
     for (let p = r.parentNode; p !== null; p = p.parentNode) {
       if (pending.has(p)) { covered = true; break; }
     }
+    // A root an ancestor root covers waits for that ancestor's pass only when it has no identity
+    // change of its own. One that has (a class or attribute written on it) is styled for itself:
+    // the ancestor's restyle may take the inherited-only fast path, which reaches a descendant
+    // only through the values that moved and would leave this one's own cascade stale.
+    if (covered && r instanceof Element &&
+      (r.identClasses !== null || r.identOther || r.identStructure || r.rulesStale)) covered = false;
     if (covered) continue;
     const parent = r.parentNode;
     if (parent === null) continue;
