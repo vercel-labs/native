@@ -1724,6 +1724,29 @@ export function outputPath(appDir: string, out: string | null): string {
   return resolve(out ?? join(appDir, basename(appDir)));
 }
 
+/** The compiler's private files beside an output, `.scriptc-<label>-<pid>-<random>`: its LLVM
+ *  input and IR. A build needs the executable, not the scratch, and on macOS the output lives in
+ *  the .app's Contents/MacOS, so a scratch file a killed or interrupted build left there would be
+ *  packaged inside the app bundle (the IR of a large app is over a gigabyte). */
+function removeScriptcScratch(output: string): void {
+  const dir = dirname(output);
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    if (!name.startsWith(".scriptc-")) continue;
+    const path = join(dir, name);
+    try {
+      if (statSync(path).isFile()) rmSync(path, { force: true });
+    } catch {
+      // A file another process already removed is nothing to report.
+    }
+  }
+}
+
 /** Checks that the output's nearest existing ancestor is a directory, and creates the ones
  *  below it. */
 function ensureOutputDir(output: string): void {
@@ -1734,6 +1757,9 @@ function ensureOutputDir(output: string): void {
     }
   }
   mkdirSync(dirname(output), { recursive: true });
+  // A reused executable never runs scriptc again, so the cleanup has to happen here too: a
+  // scratch file an earlier build left beside the output would otherwise stay in the bundle.
+  removeScriptcScratch(output);
 }
 
 /** The page's compiled statistics, as the summary line prints them. */
@@ -1834,6 +1860,9 @@ function writeAppMetadata(resources: string, info: AppInfo): string | null {
  *  writes the app's identity and icon. */
 function installBundle(paths: OutputPaths, output: string, title: string, files: readonly BundleFile[],
   info: AppInfo | null = null): BundleCopy {
+  // Every build path installs files here, including a page-only edit that skipped scriptc; sweep
+  // the compiler's scratch so a stale IR can never be published beside the executable.
+  removeScriptcScratch(output);
   if (paths.resources === "") return { count: 0, bytes: 0 };
   let copy: BundleCopy = { count: 0, bytes: 0 };
   if (files.length > 0) copy = copyBundle(files, paths.resources);
@@ -2314,11 +2343,14 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
 
   ensureOutputDir(output);
   const t1 = performance.now();
-  // scriptc writes the program's LLVM IR next to the executable (<entry>.ll); remove it after the
-  // build unless a file of that name was already there.
+  // An older scriptc wrote the program's LLVM IR next to the executable as <entry>.ll; remove it
+  // after the build unless a file of that name was already there.
   const irFile = join(dirname(output), "entry.ll");
   const irExisted = existsSync(irFile);
   const scArgs = ["build", join(buildDir, "entry.ts"), "--ffi", join(buildDir, "ffi.json")];
+  // The compiler keeps its LLVM IR beside the output by default. A build needs the executable,
+  // and on macOS that output is inside the .app, so the IR would be packaged into the app.
+  scArgs.push("--no-keep-llvm");
   // A bundler defines process.env.NODE_ENV for the libraries it compiles, and packages such as
   // React branch on it: the development build reports every warning in detail, the production one
   // strips them. Without the define the compiler sees `process.env.NODE_ENV === "production"` as
@@ -2377,6 +2409,7 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
     return withoutSdkWarnings(text, ROOT, [process.cwd(), buildDir], (abs) => relative(process.cwd(), abs.split(srcOut + "/").join(appDir + "/"))).split(srcOut + "/").join(appDir + "/");
   };
   if (!irExisted && existsSync(irFile)) rmSync(irFile, { force: true });
+  removeScriptcScratch(output);
   const printed = (sc.status !== 0 && sc.stdout ? fix(sc.stdout) : "") + (sc.stderr ? fix(sc.stderr) : "");
   if (printed !== "") {
     // The compiler's warnings and errors take lines of their own; the running phase redraws below.
