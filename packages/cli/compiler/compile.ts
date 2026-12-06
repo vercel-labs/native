@@ -1771,9 +1771,10 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
 
   // A node's unconditional declarations merge into as few baked rules as the cascade allows, but
   // a merged run belongs to one sheet (see below), which costs a rule per sheet per node. Only a
-  // page with a script can reach a sheet through the CSSOM at all, so a build that compiles no
-  // script keeps the compact one-rule-per-node form.
-  const sheetRuns = !options.ignoreScripts && sheets.length > 1 &&
+  // page with a script can reach a sheet at all — through the CSSOM, or by detaching the element
+  // that owns it — so a build that compiles no script keeps the compact one-rule-per-node form.
+  // One sheet is enough to need the index: a script can remove its <style> and put it back.
+  const sheetRuns = !options.ignoreScripts &&
     (scripts.length > 0 || handlers.length > 0 || scriptText.length > 0);
   nodes.forEach((node, i) => {
     if (node.tag === "#text") return;

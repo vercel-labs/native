@@ -4,9 +4,10 @@
 //   npm test
 
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
 import { inflateSync } from "node:zlib";
 
 interface Image {
@@ -72,7 +73,8 @@ function decodePng(path: string): Image {
 // m  an axis whose value comes from var(), the custom property's own value winning
 const PAGE = `<!doctype html>
 <html><head><meta name="native-window" content="width=400, height=820"><style>
-body { margin: 0; font-size: 40px; color: black; font-family: system-ui; }
+@font-face { font-family: Fixture; src: url("fixture.ttf"); }
+body { margin: 0; font-size: 40px; color: black; font-family: Fixture; }
 div { width: 400px; height: 60px; line-height: 50px; }
 #a { }
 #b { font-variation-settings: "wght" 700; }
@@ -126,6 +128,8 @@ function check(name: string, ok: boolean, detail = ""): void {
 }
 
 const dir = mkdtempSync(join(tmpdir(), "native-variations-"));
+const FONT = fileURLToPath(new URL("./fonts/NotoSans-Variable-Subset.ttf", import.meta.url));
+copyFileSync(FONT, join(dir, "fixture.ttf"));
 writeFileSync(join(dir, "index.html"), PAGE);
 writeFileSync(join(dir, "app.ts"), SCRIPT);
 const exe = join(dir, "app");

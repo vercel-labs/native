@@ -520,13 +520,15 @@ function toDoubleSequence(value: any, method: string): number[] {
     for (let i = 0; i < value.length; i++) out.push(Number(value[i]));
     return out;
   }
-  const iterator = value[Symbol.iterator];
-  if (typeof iterator !== "function") throw refuse;
-  const steps: any = (iterator as any).call(value);
-  let step: any = steps.next();
+  // A typed array, a Set, a generator: anything with the iterator protocol. Reading the value as
+  // a sequence type first keeps the protocol static; a value without an iterator throws the
+  // TypeError a browser gives.
+  const iterable = value as Iterable<number>;
+  const iterator = iterable[Symbol.iterator]();
+  let step = iterator.next();
   while (step.done !== true) {
     out.push(Number(step.value));
-    step = steps.next();
+    step = iterator.next();
   }
   return out;
 }

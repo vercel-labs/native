@@ -510,6 +510,12 @@ function parsedHas(body: string): Selector[] | null {
   return v;
 }
 
+/** A node a :has() walk visits: a DOM element, never a box the style pass generates (::before,
+ *  ::backdrop and the like live among their owner's kids but are not its children). */
+function domElement(n: Node): boolean {
+  return n.isElementNode && n.pseudoKind === P.PE_NONE;
+}
+
 /** Does the element have a relative match for one of the compound's :has() arguments? */
 function hasApplies(el: Element, list: readonly string[]): boolean {
   for (const raw of list) {
@@ -551,15 +557,15 @@ function hasOne(anchor: Element, comb: number, body: string, onSubject: boolean 
       return false;
     }
     if (comb === COMB_CHILD) {
-      for (const k of anchor.kids) if (k instanceof Element && at(k)) return true;
+      for (const k of anchor.kids) if (domElement(k) && at(k as Element)) return true;
       return false;
     }
     let found = false;
     const walk = (n: Node): void => {
       if (found) return;
       for (const k of n.kids) {
-        if (!(k instanceof Element)) continue;
-        if (at(k)) { found = true; return; }
+        if (!domElement(k)) continue;
+        if (at(k as Element)) { found = true; return; }
         walk(k);
       }
     };
@@ -591,19 +597,19 @@ function hasOne(anchor: Element, comb: number, body: string, onSubject: boolean 
   let found = false;
   const walk = (n: Node): void => {
     if (found) return;
-    if (n instanceof Element) {
-      if (tryAt(n)) { found = true; return; }
+    if (n.isElementNode && (n as Element).pseudoKind === P.PE_NONE) {
+      if (tryAt(n as Element)) { found = true; return; }
       for (const kid of n.kids) walk(kid);
     }
   };
-  for (const kid of anchor.kids) walk(kid);
+  for (const kid of anchor.kids) if (domElement(kid)) walk(kid);
   return found;
 }
 
 /** Whether `el` or anything below it matches `f`. */
 function subtreeMatches(el: Element, f: (c: Element) => boolean): boolean {
   if (f(el)) return true;
-  for (const kid of el.kids) if (kid instanceof Element && subtreeMatches(kid, f)) return true;
+  for (const kid of el.kids) if (domElement(kid) && subtreeMatches(kid as Element, f)) return true;
   return false;
 }
 
@@ -1580,6 +1586,7 @@ export function appendedSubtreeStylesAlone(): boolean {
   for (let r = 0; ok && r < tables.chainHas.length; r++) {
     for (const l of tables.chainHas[r]) if (l.length > 0) ok = false;
   }
+  if (ok && ofFilterMentions(":has(")) ok = false;
   for (let r = 0; ok && r < tables.rulePseudo.length; r++) {
     const p = tables.rulePseudo[r];
     if (p === P.PE_SCROLL_MARKER || p === P.PE_SCROLL_MARKER_GROUP || p === P.PE_TARGET_TEXT) ok = false;
@@ -1617,6 +1624,9 @@ export function subtreeRestyleReach(): number {
     for (let r = 0; ok && r < tables.chainHas.length; r++) {
       for (const l of tables.chainHas[r]) if (l.length > 0) ok = false;
     }
+    // A :has() inside an "of S" filter asks the same question of a sibling's subtree: a change
+    // below a sibling can move its match, and only a page pass sees the ancestors it moves.
+    if (ok && ofFilterMentions(":has(")) ok = false;
     for (let r = 0; ok && r < tables.rulePseudo.length; r++) {
       const p = tables.rulePseudo[r];
       if (p === P.PE_SCROLL_MARKER || p === P.PE_SCROLL_MARKER_GROUP || p === P.PE_TARGET_TEXT) ok = false;
@@ -1762,21 +1772,65 @@ export function refreshTextRunDependence(): void {
   textRunDependence.affectSelectors = textRunsAffectSelectors();
 }
 
+/**
+ * Whether any "of S" filter's selector text mentions `needle` (":empty", ":has("). The filters
+ * are selector text, so the check reads the text; an occurrence inside :not() or :has() is the
+ * same text.
+ */
+function ofFilterMentions(needle: string): boolean {
+  const has = (texts: readonly string[]): boolean => {
+    for (const t of texts) if (t.indexOf(needle) >= 0) return true;
+    return false;
+  };
+  for (let r = 0; r < tables.ruleNthStartOf.length; r++) if (has(tables.ruleNthStartOf[r])) return true;
+  for (let r = 0; r < tables.ruleNthEndOf.length; r++) if (has(tables.ruleNthEndOf[r])) return true;
+  for (let r = 0; r < tables.chainNthStartOf.length; r++) {
+    for (const link of tables.chainNthStartOf[r]) if (has(link)) return true;
+  }
+  for (let r = 0; r < tables.chainNthEndOf.length; r++) {
+    for (const link of tables.chainNthEndOf[r]) if (has(link)) return true;
+  }
+  for (let r = 0; r < tables.ruleNots.length; r++) if (has(tables.ruleNots[r])) return true;
+  for (let r = 0; r < tables.chainNots.length; r++) {
+    for (const nots of tables.chainNots[r]) if (has(nots)) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether an "of S" filter reads emptiness. `:nth-child(1 of :empty)` names the first empty
+ * sibling, so a text edit that starts or stops making one element empty moves the answer for its
+ * siblings: the page has to be restyled for the edit like any other :empty page.
+ */
+function ofFilterReadsText(): boolean {
+  return ofFilterMentions(":empty");
+}
+
 function textRunsAffectSelectors(): boolean {
   if (textSelectors < 0) {
-    let found = tables.counterItems.length > 0;
-    for (let r = 0; !found && r < tables.ruleEmpty.length; r++) if (tables.ruleEmpty[r]) found = true;
-    for (let r = 0; !found && r < tables.chainEmpty.length; r++) {
-      for (const empty of tables.chainEmpty[r]) if (empty) found = true;
+    // Only a rule that reads the text can change its answer when the text of a box changes:
+    // `:empty` (on the subject or an ancestor), a `:has()` argument (`:has(:empty)` reaches the
+    // text below), `::first-letter` / `::first-line`, which are computed from it, and an `of S`
+    // filter whose S reads emptiness (checked below). Counters count elements, not text, so a
+    // text edit leaves them alone.
+    let why = "";
+    for (let r = 0; why === "" && r < tables.ruleEmpty.length; r++) if (tables.ruleEmpty[r]) why = ":empty";
+    for (let r = 0; why === "" && r < tables.chainEmpty.length; r++) {
+      for (const empty of tables.chainEmpty[r]) if (empty) why = "chain :empty";
     }
-    for (let r = 0; !found && r < tables.ruleHas.length; r++) if (tables.ruleHas[r].length > 0) found = true;
-    for (let r = 0; !found && r < tables.chainHas.length; r++) {
-      for (const has of tables.chainHas[r]) if (has.length > 0) found = true;
+    for (let r = 0; why === "" && r < tables.ruleHas.length; r++) if (tables.ruleHas[r].length > 0) why = ":has()";
+    for (let r = 0; why === "" && r < tables.chainHas.length; r++) {
+      for (const has of tables.chainHas[r]) if (has.length > 0) why = "chain :has()";
     }
-    for (let r = 0; !found && r < tables.ruleNthStartOf.length; r++) {
-      for (const f of tables.ruleNthStartOf[r]) if (f !== "") found = true;
+    for (let r = 0; why === "" && r < tables.rulePseudo.length; r++) {
+      const p = tables.rulePseudo[r];
+      if (p === P.PE_FIRST_LETTER) why = "::first-letter";
+      else if (p === P.PE_FIRST_LINE) why = "::first-line";
     }
-    textSelectors = found ? 1 : 0;
+    // An "of S" filter counts elements, but S itself can read emptiness: `:nth-child(1 of
+    // :empty)` moves to the next sibling when one stops being empty.
+    if (why === "" && ofFilterReadsText()) why = "of :empty";
+    textSelectors = why !== "" ? 1 : 0;
   }
   return textSelectors === 1;
 }

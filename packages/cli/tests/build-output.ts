@@ -58,6 +58,21 @@ ok("a summary of the warnings it hid prints nothing either", hiddenOut.trim() ==
 const mixed = `${hidden}\n/app/src/app.ts:4:2 - warning SC6014: the app's own`;
 ok("but it stays beside a warning of the app's", withoutSdkWarnings(mixed, sdk, ["/"]).includes("more warnings not shown"));
 
+// scriptc prints the statements it defers to run time as a block of its own, with no `- warning`
+// header to hang the path check on. An SDK-only block goes whole; one naming the app keeps it.
+const deferred = [
+  "These 2 statements defer to run time: each throws where it runs, and a program that never reaches it runs as it does under Node.",
+  "  /sdk/runtime/canvas.ts:347:20: SC1090: a runtime-provided class value ('Error') as an untyped value is not supported yet",
+  "  /sdk/runtime/invalidation.ts:106:18: SC1090: a runtime-provided class value ('Error') as an untyped value is not supported yet",
+].join("\n");
+const deferredOut = withoutSdkWarnings(deferred, sdk, ["/"]);
+ok("a deferred-statement block about the SDK goes",
+  !deferredOut.includes("defer to run time") && !deferredOut.includes("SC1090"));
+const deferredMixed = deferred.replace("/sdk/runtime/invalidation.ts", "/app/src/app.ts");
+const deferredKept = withoutSdkWarnings(deferredMixed, sdk, ["/"]);
+ok("a deferred-statement block naming the app stays",
+  deferredKept.includes("defer to run time") && deferredKept.includes("/app/src/app.ts"));
+
 const dir = mkdtempSync(join(tmpdir(), "native-build-output-"));
 writeFileSync(join(dir, "index.html"), '<html><body><p id="o">-</p><script type="module" src="app.ts"></script></body></html>');
 writeFileSync(join(dir, "app.ts"), 'document.getElementById("o")!.textContent = "hi";\n');

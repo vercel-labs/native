@@ -2325,6 +2325,12 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   // false whatever the build is, so every app ships the development build — larger, and slower to
   // start — and React's development build fails at run time on scriptc 0.4.15.
   scArgs.push("--define", nodeEnvDefine(dev));
+  // Every app program carries the SDK runtime, whose API boundaries take untyped values by design
+  // (a sequence<>, an attribute of any type, an event's init dictionary). scriptc's advisory that
+  // likely-hot functions use untyped values therefore names the runtime in every app build, which
+  // the app's author cannot act on; `scriptc coverage --explain-dynamic` still lists those
+  // functions for us.
+  scArgs.push("--no-dynamic-tier-warning");
   // A dev build compiles at -O0 with scriptc's cached object shards: faster to rebuild, and it
   // leaves breakpoints in the executable. A release build ships without the symbol and debug
   // tables the linker keeps by default, which no app needs at run time: they are a tenth of a

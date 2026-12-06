@@ -854,6 +854,10 @@ export function frame(): void {
         if (!addDamageRects(extra)) markDamageFull("composite-overflow");
       }
     }
+    // For the damage tests: the rectangles a limited frame is about to repaint.
+    if (!damage.full && process.env.NATIVE_DAMAGE_STATS !== undefined && process.env.NATIVE_DAMAGE_STATS !== "0") {
+      console.error("native: damage rects " + damage.rects.map((r) => r.join(",")).join(";"));
+    }
     if (damage.full) {
       paintRoot(root);
     } else {

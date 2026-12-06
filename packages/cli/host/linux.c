@@ -1107,6 +1107,21 @@ double host_measure_text(const uint8_t *s, size_t n, double size, double weight,
   return w + letter * chars + word * spaces;
 }
 
+/** The font's average character width at this size, from its OS/2 xAvgCharWidth, or 0 when the
+ *  table has no usable value (a text field sizes its columns in it, as a browser does). */
+double host_font_avg_char_width(double size, double weight) {
+  Face *face = resolve_face(weight);
+  if (face) {
+    FT_Face ft = face_ft(face);
+    if (ft) {
+      TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(ft, ft_sfnt_os2);
+      if (os2 && os2->version != 0xFFFF && os2->xAvgCharWidth != 0 && face->upem > 0)
+        return (double)os2->xAvgCharWidth * size / face->upem;
+    }
+  }
+  return 0;
+}
+
 double host_font_ascent(double size, double weight) {
   Face *face = resolve_face(weight);
   if (face) return face->ascent * size / face->upem;
@@ -4265,11 +4280,40 @@ static void draw_surface_part(cairo_t *cr, cairo_surface_t *surf, double x, doub
   Box r = snapped_rect(x, y, w, h);
   if (!(r.w > 0) || !(r.h > 0) || !(sw > 0) || !(sh > 0)) return;
   double rx = r.w / sw, ry = r.h / sh;
-  cairo_pattern_t *pat = cairo_pattern_create_for_surface(surf);
+  // The pattern is the source rectangle alone, not the whole picture: the filter kernel at the
+  // rectangle's edge then clamps to that edge instead of reading the pixels beside it, which for
+  // a border image would be the neighbouring slice. Two cases keep the whole picture instead: a
+  // rectangle that is the whole picture (every edge is then the surface's own), and a rectangle
+  // too thin to be a surface of its own (a 1x1 picture under a 100% slice), whose subsurface has
+  // no extent to sample and would read as nothing.
+  cairo_surface_t *part = NULL;
+  if (cairo_surface_get_type(surf) == CAIRO_SURFACE_TYPE_IMAGE) {
+    const int iw = cairo_image_surface_get_width(surf);
+    const int ih = cairo_image_surface_get_height(surf);
+    // A rectangle that is the whole picture (a 1x1 picture under a 100% slice) has no edge of
+    // its own to clamp to: the surface's own edges already do. A rectangle with no whole pixel
+    // in it cannot be a subsurface and keeps the same path.
+    const int whole = sx <= 0 && sy <= 0 && sw >= iw && sh >= ih;
+    if (!whole && sw >= 1 && sh >= 1) {
+      cairo_surface_t *sub = cairo_surface_create_for_rectangle(surf, sx, sy, sw, sh);
+      if (sub != NULL) {
+        if (cairo_surface_status(sub) == CAIRO_STATUS_SUCCESS) part = sub;
+        else cairo_surface_destroy(sub);
+      }
+    }
+  }
+  const int wholePattern = part == NULL;
+  if (wholePattern) {
+    part = surf;
+    cairo_surface_reference(part);
+  }
+  double ox = wholePattern ? sx : 0;
+  double oy = wholePattern ? sy : 0;
+  cairo_pattern_t *pat = cairo_pattern_create_for_surface(part);
   cairo_matrix_t m;
   m.xx = 1 / rx; m.yy = 1 / ry; m.xy = 0; m.yx = 0;
-  m.x0 = sx - r.x / rx;
-  m.y0 = sy - r.y / ry;
+  m.x0 = ox - r.x / rx;
+  m.y0 = oy - r.y / ry;
   cairo_pattern_set_matrix(pat, &m);
   cairo_pattern_set_filter(pat, smooth ? CAIRO_FILTER_GOOD : CAIRO_FILTER_NEAREST);
   // A scaled image's filter kernel reaches past the edge texels; a browser clamps them, so the
@@ -4283,6 +4327,7 @@ static void draw_surface_part(cairo_t *cr, cairo_surface_t *surf, double x, doub
   cairo_paint_with_alpha(cr, alpha);
   cairo_restore(cr);
   cairo_pattern_destroy(pat);
+  cairo_surface_destroy(part);
 }
 
 
@@ -4855,8 +4900,14 @@ static void add_round_path(cairo_t *cr, double x, double y, double w, double h, 
   double trx = r[2] < 0 ? 0 : r[2], try_ = r[3] < 0 ? 0 : r[3];
   double brx = r[4] < 0 ? 0 : r[4], bry = r[5] < 0 ? 0 : r[5];
   double blx = r[6] < 0 ? 0 : r[6], bly = r[7] < 0 ? 0 : r[7];
-  if (tlx > w) tlx = w; if (trx > w) trx = w; if (brx > w) brx = w; if (blx > w) blx = w;
-  if (tly > h) tly = h; if (try_ > h) try_ = h; if (bry > h) bry = h; if (bly > h) bly = h;
+  if (tlx > w) tlx = w;
+  if (trx > w) trx = w;
+  if (brx > w) brx = w;
+  if (blx > w) blx = w;
+  if (tly > h) tly = h;
+  if (try_ > h) try_ = h;
+  if (bry > h) bry = h;
+  if (bly > h) bly = h;
   static const double k = 0.5522847498307936;
   cairo_new_path(cr);
   cairo_move_to(cr, x + tlx, y);

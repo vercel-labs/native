@@ -7,6 +7,15 @@ to just "HH", a primary face with no "a" so a family list falls back for the tes
 Copyright (c) 2023 Vercel, in collaboration with basement.studio, under the SIL Open Font License
 1.1 in `OFL.txt`.
 
+`NotoSans-Variable-Subset.ttf` is a subset of Noto Sans Variable (wght and wdth axes), cut to
+ASCII with `pyftsubset` and its layout features, for the variation tests: the system's own faces
+are static on some machines, so the tests name this face with `@font-face` instead of relying on
+one. Noto Sans is Copyright (c) Google, under the SIL Open Font License 1.1.
+
+`Literata-Variable-Subset.ttf` is a subset of Literata Variable (wght and opsz axes) cut the same
+way, whose default figures are proportional and which carries `tnum` and `smcp`, for the feature
+tests. Literata is Copyright (c) Google and Typotheca, under the SIL Open Font License 1.1.
+
 `COLR-palettes-test-font.ttf` is the colour-font fixture from Web Platform Tests
 (`css/css-fonts/resources/COLR-palettes-test-font.ttf`), under WPT's 3-clause BSD license; the
 font-palette test uses it to paint the same glyph with two different palette overrides.
