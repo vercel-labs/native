@@ -6,6 +6,7 @@ import type { Element, EventListener, EventListenerOrEventListenerObject, Listen
 import { Event, MediaQueryListEvent, MutationObserver, ResizeObserver, currentEvent, customElements, dispatch, document, dirty, getComputedStyle, hasTransientActivation, hasEverActivated, consumeUserActivation, setCurrentEvent, setDefaultView, setWindowEventHost, trusted } from "./dom.ts";
 import { CSS } from "./cssom.ts";
 import { rasterScale } from "./device.ts";
+import { URL } from "./url.ts";
 import * as domIface from "./dom.ts";
 import * as highlightIface from "./highlights.ts";
 import * as intersectIface from "./intersection.ts";
@@ -21,7 +22,7 @@ import { localStorage, sessionStorage } from "./storage.ts";
 import { ServiceWorkerContainer } from "./updates.ts";
 import { invalidatePaint, invalidateStyle, layoutEpoch, markFullPaint } from "./invalidation.ts";
 import { viewport } from "./viewport.ts";
-import { hostQuit, hostPostMessage, hostWindowBlur, hostWindowClose, hostWindowFocus, hostWindowFrame, hostWindowId, hostWindowOpen, hostWindowResizable, hostWindowSetFrame, hostWindowSetResizable, hostWindowSetSizeLimits, hostWindowSizeLimit } from "./host.ts";
+import { hostOpenExternal, hostQuit, hostPostMessage, hostWindowBlur, hostWindowClose, hostWindowFocus, hostWindowFrame, hostWindowId, hostWindowOpen, hostWindowResizable, hostWindowSetFrame, hostWindowSetResizable, hostWindowSetSizeLimits, hostWindowSizeLimit } from "./host.ts";
 import { mediaMatches, refreshSystemSettings, serializeMediaQueryList } from "./media.ts";
 import { setTargetText } from "./target-text.ts";
 import { Clipboard } from "./clipboard.ts";
@@ -531,6 +532,106 @@ export function applyWindowEnvironment(): void {
   if (opener !== undefined && opener !== "") openerWindowId = Number(opener);
 }
 
+// ---------------------------------------------------------------------------
+// Opening an address in the system's own application
+//
+// An app's page can't show another site: a link or window.open() with an http, https or mailto
+// address goes to the system — the browser or the mail client — as another site opened from a
+// page does. Every other scheme is refused, and like a popup without a gesture the call has no
+// effect, so a page can't launch a program by writing a URL.
+
+/** The schemes the system opens for a page: a site's own, and a mail client's. */
+const EXTERNAL_SCHEMES: ReadonlySet<string> = new Set(["http:", "https:", "mailto:"]);
+
+/** The scheme an absolute URL names and the URL as a browser resolves and serializes it, or null
+ *  for a relative address (an app route such as "#/settings", which this page shows itself). */
+function absoluteAddress(value: string): { scheme: string; href: string } | null {
+  try {
+    const url = new URL(value);
+    return { scheme: url.protocol, href: url.href };
+  } catch (e) {
+    return null;
+  }
+}
+
+/** A URL's scheme prefix, for an address the parser rejects ("https://" with no host): it is
+ *  still an address for another site, and is refused rather than opened as an app route. */
+const URL_SCHEME = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+
+/** The name/value pairs in a window-features string, as HTML tokenizes them: ASCII whitespace,
+ *  "," and "=" separate, a name is lowercased, and a name with no "=" has an empty value. */
+function featurePairs(features: string): { name: string; value: string }[] {
+  const isSeparator = (c: string): boolean => c === "," || c === "=" || /\s/.test(c);
+  const pairs: { name: string; value: string }[] = [];
+  let at = 0;
+  while (at < features.length) {
+    while (at < features.length && isSeparator(features[at])) at++;
+    let name = "";
+    while (at < features.length && !isSeparator(features[at])) name += features[at++];
+    // Skips separators up to the "=", but a comma or a non-separator ends the value.
+    while (at < features.length && features[at] !== "=") {
+      if (features[at] === "," || !isSeparator(features[at])) break;
+      at++;
+    }
+    let value = "";
+    if (at < features.length && isSeparator(features[at])) {
+      while (at < features.length && isSeparator(features[at])) {
+        if (features[at] === ",") break;
+        at++;
+      }
+      while (at < features.length && !isSeparator(features[at])) value += features[at++];
+    }
+    pairs.push({ name: name.toLowerCase(), value });
+  }
+  return pairs;
+}
+
+/** Whether a window-features string turns `feature` on, the third argument window.open() takes.
+ *  HTML's parse a boolean feature: an empty value, "yes" or "true" is on, and so is any value
+ *  that parses as a nonzero integer ("noopener=1"); "no", "false" and "0" are off. */
+function featureEnabled(features: string, name: string): boolean {
+  for (const pair of featurePairs(features)) {
+    if (pair.name !== name) continue;
+    const value = pair.value.toLowerCase();
+    if (value === "" || value === "yes" || value === "true") return true;
+    return /^[+-]?\d+$/.test(value) && Number(value) !== 0;
+  }
+  return false;
+}
+
+/** A headless run has no desktop to hand an address to, so it records the calls instead of
+ *  opening anything, for the `external` step a test reads. */
+const headlessRun = process.env.NATIVE_STEPS !== undefined || process.env.NATIVE_SNAPSHOT !== undefined ||
+  process.env.NATIVE_SNAPSHOT_COMPOSITED !== undefined;
+
+/** The addresses this run handed to the system, in the order it did. */
+const externalOpens: string[] = [];
+
+/** The addresses handed to the system browser, in order, for a headless run's `external` step. */
+export function recordedExternalOpens(): readonly string[] { return externalOpens; }
+
+/** Hands `href` to the system, as a page opening another site does: true when it took it. */
+function openExternally(href: string): boolean {
+  if (headlessRun) {
+    externalOpens.push(href);
+    return true;
+  }
+  return hostOpenExternal(href) !== 0;
+}
+
+/** The ids of the handles a page gets on windows the system opened: no window of the app has one,
+ *  so these count down from -1 and never name a window an app call could reach. */
+let nextExternalWindowId = -1;
+
+/**
+ * The handle window.open() returns for a window the system opened in the browser. It answers as a
+ * browser's WindowProxy does — not closed, with the name it was opened under — and its close(),
+ * focus() and postMessage() have no window of the app to act on.
+ */
+function externalWindowHandle(name: string): WindowProxy {
+  return new WindowProxy(nextExternalWindowId--, name, true);
+}
+
 /** One listener the window holds, with the flags a dispatch needs. */
 export interface WindowListenerEntry {
   fn: EventListener | null;
@@ -831,13 +932,26 @@ export class Window {
    * Opens the window `url` names, as a browser's window.open() does. `url` is an address for this
    * app — "#/settings" or "?doc=2" added to the page's own — and `name` the browsing context's
    * name: a window this page already opened under that name is focused and returned again;
-   * "_blank" or no name always opens a new one. `features` is the features string a browser takes
-   * (`"width=420,height=300,left=100,top=100"`), here for the window's size and position.
-   * Returns a handle to the window, or null when no window could be opened.
+   * "_blank" or no name always opens a new one. An http, https or mailto address is another site,
+   * which the system opens in its own browser or mail client; it needs a user gesture like any
+   * popup, and answers null under "noopener" as Chrome does. `features` is the features string a
+   * browser takes (`"width=420,height=300,left=100,top=100"`), here for the window's size and
+   * position. Returns a handle to the window, or null when no window could be opened.
    */
   open(url?: string, name?: string, features?: string): WindowProxy | null {
     const route = url === undefined ? "" : url;
     const target = name === undefined ? "" : name;
+    const featureText = features === undefined ? "" : features;
+    // A page shows its own routes, and hands every other absolute address to the system: the web's
+    // schemes (http, https, mailto) open there, and every other scheme — file:, javascript:, data:
+    // — is refused, as a browser refuses to navigate to it, leaving this page where it is.
+    const address = absoluteAddress(route);
+    if (address !== null) {
+      if (!EXTERNAL_SCHEMES.has(address.scheme)) return null;
+      return this.openExternal(address.href, target, featureText);
+    }
+    // A scheme the URL parser rejects is still another site's address, not a route of this app.
+    if (URL_SCHEME.test(route.trim())) return null;
     if (target === "_self" || target === "_parent" || target === "_top") {
       // The app has no frames: these all name the window doing the navigation.
       const href = addressWith(route);
@@ -860,7 +974,7 @@ export class Window {
     // A page opens a new window only while a user gesture counts, as a browser's popup blocker
     // has it: outside one the call does nothing and answers null.
     if (!hasTransientActivation()) return null;
-    const id = hostWindowOpen(route, target === "_blank" ? "" : target, features === undefined ? "" : features);
+    const id = hostWindowOpen(route, target === "_blank" ? "" : target, featureText);
     if (id < 0) return null;
     // The gesture that opened this window is spent, as a browser spends a transient activation on
     // one popup.
@@ -868,6 +982,26 @@ export class Window {
     const openedName = target === "_blank" ? "" : target;
     if (openedName !== "") namedWindows.set(openedName, id);
     return proxyFor(id, openedName);
+  }
+
+  /**
+   * Opens `href` — an http, https or mailto address — in the system's own application, as a
+   * browser hands another site to it. Like a popup the call needs a user gesture; the gesture is
+   * spent on it. Without "noopener" (or "noreferrer", which implies it) the call answers with the
+   * window's handle, as Chrome's WindowProxy does; with it, null.
+   */
+  private openExternal(href: string, target: string, features: string): WindowProxy | null {
+    // _self, _parent and _top name this window. A browser would navigate it to the site; this app
+    // keeps its page and opens the site in the browser, and the handle it answers is its own.
+    const sameWindow = target === "_self" || target === "_parent" || target === "_top";
+    if (!hasTransientActivation()) return null;
+    consumeUserActivation();
+    if (!openExternally(href)) return null;
+    // noopener opens a window without a handle. A named window of this page is not one of those,
+    // so the same-window targets still answer with their own handle, as the spec has it.
+    if (!sameWindow && (featureEnabled(features, "noopener") || featureEnabled(features, "noreferrer"))) return null;
+    if (sameWindow) return proxyFor(hostWindowId(), this.name);
+    return externalWindowHandle(target === "_blank" ? "" : target);
   }
 
   /**
@@ -1275,7 +1409,8 @@ function proxyFor(id: number, name: string): WindowProxy {
  * (window.opener, and a message's `source`). A browser's WindowProxy would also stand for the
  * other window's document; this one is a handle to the window itself — its name, whether it is
  * closed, closing it and focusing it, and posting it messages — because each window is its own
- * run of the app with a heap of its own.
+ * run of the app with a heap of its own. A handle on a window the system opened (the browser, a
+ * mail client) has no run of the app behind it, so nothing this page does reaches that window.
  */
 export class WindowProxy {
   get [Symbol.toStringTag](): string { return "Window"; }
@@ -1284,10 +1419,14 @@ export class WindowProxy {
   /** The browsing context's name, as `window.name` reports it in that window. */
   name: string;
   private done = false;
+  /** True for a handle on a window the system opened (the browser, a mail client): no window of
+   *  the app is behind it, so nothing this page does can close, focus or post to it. */
+  private readonly external: boolean;
 
-  constructor(id: number, name: string) {
+  constructor(id: number, name: string, external: boolean = false) {
     this.id = id;
     this.name = name;
+    this.external = external;
   }
 
   /** True once the window has closed, as a browser's `closed` reports. */
@@ -1295,9 +1434,10 @@ export class WindowProxy {
     return this.done;
   }
 
-  /** Closes the window; it runs its own beforeunload first. */
+  /** Closes the window; it runs its own beforeunload first. A system window has no app window to
+   *  close. */
   close(): void {
-    if (this.done) return;
+    if (this.done || this.external) return;
     // A handle on this page's own window (window.open(…, "_self")) closes it as window.close().
     if (this.id === hostWindowId()) {
       requestCloseWindow();
@@ -1306,15 +1446,15 @@ export class WindowProxy {
     hostWindowClose(this.id);
   }
 
-  /** Brings the window to the front. */
+  /** Brings the window to the front. A system window is not the app's to focus. */
   focus(): void {
-    if (this.done) return;
+    if (this.done || this.external) return;
     hostWindowFocus(this.id === hostWindowId() ? 0 : this.id);
   }
 
   /** Asks the system to move focus off the window, as `window.blur()` does. */
   blur(): void {
-    if (this.done || this.id !== hostWindowId()) return;
+    if (this.done || this.external || this.id !== hostWindowId()) return;
     hostWindowBlur();
   }
 
@@ -1325,7 +1465,7 @@ export class WindowProxy {
    * to an origin it doesn't match does.
    */
   postMessage(data: unknown, targetOrigin?: string): void {
-    if (this.done) return;
+    if (this.done || this.external) return;
     if (targetOrigin !== undefined && targetOrigin !== "*" && targetOrigin !== "null") return;
     const text = JSON.stringify(data);
     hostPostMessage(this.id, text === undefined ? "null" : text);
@@ -1475,8 +1615,16 @@ setDefaultView(window);
 
 // A link follows its href: a target name opens or reuses that window, and everything else — no
 // target, or _self, _parent and _top, which name this window as the app has no frames — changes
-// this page's address, which for an app is its fragment or query.
+// this page's address, which for an app is its fragment or query. An absolute address is another
+// site, which the system's browser opens, as a link to one leaves the page; a scheme the browser
+// refuses is refused here too.
 setFollowLinkHook((href: string, target: string | null) => {
+  const address = absoluteAddress(href);
+  if (address !== null) {
+    if (EXTERNAL_SCHEMES.has(address.scheme)) window.open(address.href, target === null ? "" : target);
+    return;
+  }
+  if (URL_SCHEME.test(href.trim())) return;
   if (target !== null && target !== "" && target !== "_self" && target !== "_parent" && target !== "_top") {
     window.open(href, target);
     return;
