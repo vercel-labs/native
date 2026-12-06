@@ -3,7 +3,7 @@
 
 import { declNames, hoistableDecl, identifiersOf, importPath, inPlaceNames, isJs, scriptStatements, splitVar, topLevelDeclarations, windowAliases, withDomImports, windowVarNames, implicitGlobals } from "./scripts.ts";
 import { withoutSdkWarnings } from "./build-output.ts";
-import { readFileSync, writeFileSync, copyFileSync, mkdirSync, mkdtempSync, existsSync, statSync, readdirSync, rmSync, symlinkSync, readlinkSync, realpathSync, renameSync, linkSync } from "node:fs";
+import { readFileSync, writeFileSync, copyFileSync, mkdirSync, mkdtempSync, existsSync, statSync, lstatSync, readdirSync, rmSync, unlinkSync, symlinkSync, readlinkSync, realpathSync, renameSync, linkSync } from "node:fs";
 import { dirname, join, relative, resolve, basename, extname } from "node:path";
 import { spawn, spawnSync, type SpawnOptions } from "node:child_process";
 import { availableParallelism, tmpdir, totalmem } from "node:os";
@@ -1464,6 +1464,7 @@ export function writeInfoPlist(bundleDir: string, executableName: string, title:
     "",
   ];
   mkdirSync(join(bundleDir, "Contents"), { recursive: true });
+  refuseSymlink(join(bundleDir, "Contents", "Info.plist"), "the app bundle's Info.plist");
   writeFileSync(join(bundleDir, "Contents", "Info.plist"), lines.join("\n"));
 }
 
@@ -1724,16 +1725,180 @@ export function outputPath(appDir: string, out: string | null): string {
   return resolve(out ?? join(appDir, basename(appDir)));
 }
 
-/** Checks that the output's nearest existing ancestor is a directory, and creates the ones
- *  below it. */
-function ensureOutputDir(output: string): void {
-  for (let d = dirname(output); d !== dirname(d); d = dirname(d)) {
-    if (existsSync(d)) {
-      if (!statSync(d).isDirectory()) die(`can't write ${relative(process.cwd(), output)}: ${relative(process.cwd(), d) || d} is a file, not a directory`);
-      break;
-    }
+/** The private directory one build compiles in, beside its output. scriptc writes its scratch
+ *  (`.scriptc-<label>-<pid>-<random>`) beside whatever output path it is given, and on macOS a
+ *  bundled build's output is inside the .app's Contents/MacOS. Giving each output its own stable
+ *  scratch directory keeps that scratch out of the bundle, lets a reuse or page-only build sweep
+ *  only the directory it owns, and keeps two concurrent builds of different outputs in one
+ *  directory from deleting each other's files. The name is stable per output so scriptc's
+ *  executable cache (keyed by the output path) still hits across builds. */
+export function scriptcScratchDir(output: string): string {
+  const tag = createHash("sha256").update(basename(output)).digest("hex").slice(0, 16);
+  return join(dirname(output), `.scriptc-build-${tag}`);
+}
+
+/** The marker a published debug-symbol bundle carries with the output that made it, so a later
+ *  build can tell its own bundle from a directory it must not delete. */
+const DSYM_OWNER = ".native-build-output";
+
+/** lstat that treats "a component is missing or is not a directory" as "nothing is there".
+ *  Without this, a regular file above the output path makes lstat throw a raw ENOTDIR before the
+ *  build's own "is a file, not a directory" diagnostic can report it. */
+function lstatIfPresent(path: string): ReturnType<typeof lstatSync> | undefined {
+  try {
+    return lstatSync(path);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return undefined;
+    throw error;
   }
-  mkdirSync(dirname(output), { recursive: true });
+}
+
+/** Refuses a symbolic link where a build is about to write. Building through a link is how an
+ *  untrusted app could make the output (or the .app's Contents/MacOS) name a directory outside
+ *  the project, so none of the published paths may be a link. */
+function refuseSymlink(path: string, what: string): void {
+  if (lstatIfPresent(path)?.isSymbolicLink() === true)
+    die(`can't write ${relative(process.cwd(), path)}: ${what} is a symbolic link, not a directory`);
+}
+
+/** Checks the published output paths before anything is compiled or moved: no component the
+ *  build writes through may be a symbolic link, and the executable may not be a directory. */
+function assertSafeOutput(paths: OutputPaths, output: string): void {
+  if (paths.bundle !== null) {
+    refuseSymlink(dirname(paths.bundle), "the app bundle's parent directory");
+    refuseSymlink(paths.bundle, "the app bundle");
+    refuseSymlink(join(paths.bundle, "Contents"), "the app bundle's Contents directory");
+    refuseSymlink(join(paths.bundle, "Contents", "MacOS"), "the app bundle's Contents/MacOS directory");
+    refuseSymlink(join(paths.bundle, "Contents", "Resources"), "the app bundle's Resources directory");
+  }
+  refuseSymlink(dirname(output), "the executable's directory");
+  refuseSymlink(output, "the executable");
+  const existing = lstatIfPresent(output);
+  if (existing?.isDirectory() === true)
+    die(`can't write ${relative(process.cwd(), output)}: it is a directory, not a file`);
+  if (paths.alias !== output && paths.alias !== paths.bundle) {
+    refuseSymlink(paths.alias, "the output path");
+    const alias = lstatIfPresent(paths.alias);
+    if (alias?.isDirectory() === true) die(`can't write ${relative(process.cwd(), paths.alias)}: it is a directory, not a file`);
+  }
+}
+
+/** Removes this output's own scratch directory. A link or file planted at its name is unlinked,
+ *  never followed; only a real directory is removed recursively. */
+function removeOwnScratch(output: string): void {
+  const dir = scriptcScratchDir(output);
+  const existing = lstatIfPresent(dir);
+  if (existing === undefined) return;
+  if (existing.isDirectory()) rmSync(dir, { recursive: true, force: true });
+  else unlinkSync(dir);
+}
+
+/** Creates this output's scratch directory after clearing a stale one, and refuses to compile
+ *  through a link planted at the path. */
+function prepareScratchDir(output: string): string {
+  removeOwnScratch(output);
+  const dir = scriptcScratchDir(output);
+  mkdirSync(dir);
+  if (lstatSync(dir).isSymbolicLink()) die(`can't build ${relative(process.cwd(), output)}: ${relative(process.cwd(), dir)} is a symbolic link`);
+  return dir;
+}
+
+/** Moves a file over `to`. A symbolic link or directory already at the destination is refused:
+ *  the build replaces only a regular file it wrote, never a directory it cannot prove it made. */
+function replaceFile(from: string, to: string): void {
+  const existing = lstatIfPresent(to);
+  if (existing !== undefined) {
+    if (existing.isSymbolicLink()) die(`refusing to replace ${relative(process.cwd(), to)}: it is a symbolic link`);
+    if (!existing.isFile()) die(`refusing to replace ${relative(process.cwd(), to)}: it is not a regular file`);
+  }
+  try {
+    renameSync(from, to);
+  } catch {
+    // A Windows rename does not replace an existing file; remove the file (never recursive).
+    rmSync(to, { force: true });
+    renameSync(from, to);
+  }
+}
+
+/** Publishes a build's debug-symbol bundle. An existing bundle is replaced only when it carries
+ *  this output's marker (a bundle this build wrote earlier); anything else is refused rather than
+ *  deleted. */
+function publishDebugSymbols(from: string, to: string, output: string): void {
+  const existing = lstatIfPresent(to);
+  if (existing !== undefined) {
+    if (existing.isSymbolicLink()) die(`refusing to replace ${relative(process.cwd(), to)}: it is a symbolic link`);
+    if (!existing.isDirectory()) die(`refusing to replace ${relative(process.cwd(), to)}: it is not a directory`);
+    let owner: string | null = null;
+    try {
+      owner = readFileSync(join(to, DSYM_OWNER), "utf8");
+    } catch {
+      // No marker: not a bundle this build made.
+    }
+    if (owner !== output) die(`refusing to replace ${relative(process.cwd(), to)}: it is a directory this build did not create`);
+    rmSync(to, { recursive: true, force: true });
+  }
+  renameSync(from, to);
+  writeFileSync(join(to, DSYM_OWNER), output);
+}
+
+/** Removes this output's own debug-symbol bundle from an earlier build, if one is there. A link
+ *  or a directory without this output's marker is left alone. */
+function removeOwnedDebugSymbols(output: string): void {
+  const to = `${output}.dSYM`;
+  const existing = lstatIfPresent(to);
+  if (existing === undefined || existing.isSymbolicLink() || !existing.isDirectory()) return;
+  let owner: string | null = null;
+  try {
+    owner = readFileSync(join(to, DSYM_OWNER), "utf8");
+  } catch {
+    return;
+  }
+  if (owner === output) rmSync(to, { recursive: true, force: true });
+}
+
+/** Publishes a finished build from its private scratch directory: the executable takes the
+ *  requested path, the runtime data files sit beside it, and a debug-symbol bundle takes the
+ *  executable's name. Nothing else in the directory is published; the scratch is removed. */
+function installStagedBuild(staged: string, output: string): void {
+  const dir = dirname(staged);
+  const name = basename(staged);
+  replaceFile(staged, output);
+  let publishedSymbols = false;
+  for (const entry of readdirSync(dir)) {
+    // Only the executable, its debug symbols and the runtime's data files are published; an
+    // interrupted or older compiler's IR stays in the scratch and is removed with it.
+    if (entry.startsWith(".scriptc-") || entry.endsWith(".ll")) continue;
+    const from = join(dir, entry);
+    if (entry === `${name}.dSYM`) {
+      publishDebugSymbols(from, `${output}.dSYM`, output);
+      publishedSymbols = true;
+    } else replaceFile(from, join(dirname(output), entry));
+  }
+  // A release build has no symbols; do not leave an earlier dev build's bundle behind.
+  if (!publishedSymbols) removeOwnedDebugSymbols(output);
+  rmSync(dir, { recursive: true, force: true });
+}
+
+/** Creates the output's directory and checks that it is a real directory, not a symbolic link:
+ *  a link there could name a directory outside the project, and every later write (the scratch,
+ *  the executable, the bundle) would follow it. */
+function ensureOutputDir(output: string): void {
+  const dir = dirname(output);
+  try {
+    mkdirSync(dir, { recursive: true });
+  } catch {
+    die(`can't write ${relative(process.cwd(), output)}: ${relative(process.cwd(), dir) || dir} is a file, not a directory`);
+  }
+  const existing = lstatSync(dir);
+  if (existing.isSymbolicLink())
+    die(`can't write ${relative(process.cwd(), output)}: ${relative(process.cwd(), dir)} is a symbolic link, not a directory`);
+  if (!existing.isDirectory())
+    die(`can't write ${relative(process.cwd(), output)}: ${relative(process.cwd(), dir) || dir} is a file, not a directory`);
+  // A reused executable never runs scriptc again, so the cleanup has to happen here too: this
+  // output's own scratch directory, if an earlier build was killed inside it, would otherwise
+  // stay in the bundle. It is keyed by this output, so another output's build is untouched.
+  removeOwnScratch(output);
 }
 
 /** The page's compiled statistics, as the summary line prints them. */
@@ -1820,12 +1985,16 @@ function writeIcns(png: string, out: string): boolean {
  *  (without its extension) when the bundle has one. */
 function writeAppMetadata(resources: string, info: AppInfo): string | null {
   const dir = join(resources, PAGE_TABLES_DIR);
+  refuseSymlink(dir, "the app bundle's compiled tables directory");
   mkdirSync(dir, { recursive: true });
+  refuseSymlink(join(dir, "app.json"), "the app bundle's app.json");
   writeFileSync(join(dir, "app.json"), JSON.stringify(bundledInfo(info), null, 2) + "\n");
   if (info.icon === null) return null;
   const png = join(dir, "icon.png");
+  refuseSymlink(png, "the app bundle's icon");
   copyFileSync(info.icon.source, png);
   if (!MACOS) return null;
+  refuseSymlink(join(resources, "AppIcon.icns"), "the app bundle's AppIcon.icns");
   return writeIcns(png, join(resources, "AppIcon.icns")) ? "AppIcon" : null;
 }
 
@@ -1834,6 +2003,12 @@ function writeAppMetadata(resources: string, info: AppInfo): string | null {
  *  writes the app's identity and icon. */
 function installBundle(paths: OutputPaths, output: string, title: string, files: readonly BundleFile[],
   info: AppInfo | null = null): BundleCopy {
+  // Every build path installs files here, including a page-only edit that skipped scriptc. Refuse
+  // a symlinked bundle/output path before writing through it, and remove only this output's own
+  // scratch directory, left by a build that was killed inside it; another build's scratch is
+  // keyed by its own output and is never touched.
+  assertSafeOutput(paths, output);
+  removeOwnScratch(output);
   if (paths.resources === "") return { count: 0, bytes: 0 };
   let copy: BundleCopy = { count: 0, bytes: 0 };
   if (files.length > 0) copy = copyBundle(files, paths.resources);
@@ -1880,6 +2055,7 @@ function reuseBuild(cache: BuildCache, entry: CacheEntry, paths: OutputPaths, de
   appDir: string, app: CompiledApp | null, t0: number, printDiagnostics: boolean,
   files: readonly BundleFile[], title: string, info: AppInfo | null = null, release: boolean = false): BuildResult {
   const output = paths.executable;
+  assertSafeOutput(paths, output);
   ensureOutputDir(output);
   cache.restore(entry, output, dev ? devDataPath(appDir) : null);
   writeManifest(appDir, entry.files);
@@ -2129,6 +2305,9 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   const wanted = outputPath(appDir, out);
   const paths = outputPaths(wanted, built.bundle !== null);
   const output = paths.executable;
+  // Refuse a symlinked output/bundle path before the cache, the compiler or a move can write
+  // through it. Cached and page-only builds reach installBundle too, which checks again.
+  assertSafeOutput(paths, output);
   // The cache is consulted before anything in the build directory is touched: a hit means
   // none of it is written.
   const cache = BuildCache.open();
@@ -2314,11 +2493,16 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
 
   ensureOutputDir(output);
   const t1 = performance.now();
-  // scriptc writes the program's LLVM IR next to the executable (<entry>.ll); remove it after the
-  // build unless a file of that name was already there.
-  const irFile = join(dirname(output), "entry.ll");
-  const irExisted = existsSync(irFile);
+  // Compile into this output's own scratch directory. scriptc writes its private files beside
+  // whatever output it is given; keeping them under one directory per output means the published
+  // directory never sees them, and a concurrent build of another output in the same directory is
+  // never disturbed.
+  const scratchDir = prepareScratchDir(output);
+  const stagedOutput = join(scratchDir, basename(output));
   const scArgs = ["build", join(buildDir, "entry.ts"), "--ffi", join(buildDir, "ffi.json")];
+  // The compiler keeps its LLVM IR beside the output by default. A build needs the executable,
+  // and on macOS that output is inside the .app, so the IR would be packaged into the app.
+  scArgs.push("--no-keep-llvm");
   // A bundler defines process.env.NODE_ENV for the libraries it compiles, and packages such as
   // React branch on it: the development build reports every warning in detail, the production one
   // strips them. Without the define the compiler sees `process.env.NODE_ENV === "production"` as
@@ -2343,7 +2527,7 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   // window behind it, which a page has no use for. Its output still goes to whatever handles it
   // was started with, which is how a headless run prints what its steps did.
   if (buildingWindows()) scArgs.push("--windows-subsystem", "gui");
-  scArgs.push("-o", output);
+  scArgs.push("-o", stagedOutput);
   progress?.beginScriptc();
   // scriptc compiles an executable's LLVM in partitions, one thread per lane, but it uses more
   // than one only when SCRIPTC_LANES asks. A dev rebuild is the case that can use every core:
@@ -2356,14 +2540,20 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   // exactly the one it was before, and a user's SCRIPTC_TIMING output stays in the build's log.
   // The compiler's frontend is a JavaScript program, so the build hands it a heap sized to the
   // machine (see scriptcEnv).
-  const sc = progress === undefined
-    ? await runScriptc(scArgs, scEnv)
-    : await runScriptc(scArgs, { ...scEnv, SCRIPTC_TIMING: "1" }, (event) => progress.scriptc(event.phase));
+  let sc: ScriptcResult;
+  try {
+    sc = progress === undefined
+      ? await runScriptc(scArgs, scEnv)
+      : await runScriptc(scArgs, { ...scEnv, SCRIPTC_TIMING: "1" }, (event) => progress.scriptc(event.phase));
+  } catch (error) {
+    removeOwnScratch(output);
+    throw error;
+  }
   // Point diagnostics in copied sources back at the originals, on their original lines.
   // A diagnostic in a copy points at the file the app installed.
   const origins = [...copied.bySource].map(([source, out]) => [out, source] as const);
   const fix = (s: string) => {
-    let text = s;
+    let text = s.split(stagedOutput).join(output);
     for (const [out, source] of origins) text = text.split(out).join(source);
     // A message can quote the specifier the app wrote, as the build rewrote it to reach the copy
     // ("Module '\"./deps/@ui-sdk/react/dist/slider.js\"' has no exported member"). Name the
@@ -2376,7 +2566,6 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
     }
     return withoutSdkWarnings(text, ROOT, [process.cwd(), buildDir], (abs) => relative(process.cwd(), abs.split(srcOut + "/").join(appDir + "/"))).split(srcOut + "/").join(appDir + "/");
   };
-  if (!irExisted && existsSync(irFile)) rmSync(irFile, { force: true });
   const printed = (sc.status !== 0 && sc.stdout ? fix(sc.stdout) : "") + (sc.stderr ? fix(sc.stderr) : "");
   if (printed !== "") {
     // The compiler's warnings and errors take lines of their own; the running phase redraws below.
@@ -2411,7 +2600,16 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
     const listenerHint = /variadic function values stored as/.test(printed)
       ? " (a function passed to addEventListener must name its event parameter; see compiler-limitations.md)"
       : "";
+    removeOwnScratch(output);
     die(`scriptc build failed: ${how}` + (first === "" ? "" : " — " + first + listenerHint));
+  }
+
+  // The compiler wrote the executable (and any runtime data file) into this output's scratch
+  // directory. Publish exactly those, then drop the scratch; nothing of another build is touched.
+  try {
+    installStagedBuild(stagedOutput, output);
+  } finally {
+    removeOwnScratch(output);
   }
 
   // The app's own files, the page's tables, and the macOS wrapper that makes them a Finder app.
