@@ -422,6 +422,7 @@ int gpu_metal_begin_frame(GpuMetal *m) {
   m->lastStatsInstances = 0;
   m->lastStatsFallbacks = 0;
   m->lastStatsGroups = 0;
+  m->groupBytesFrame = 0;
   m->lastCommandBuffer = nil;
   m->lastOffscreen = NO;
   m->lastCpuMs = 0;
@@ -1018,19 +1019,21 @@ static id<MTLTexture> gpu_group_texture(GpuMetal *m, int w, int h) {
  *  has taken this frame, so a column of equal lyric boxes does not make textures every frame. */
 static id<MTLTexture> gpu_pool_texture(GpuMetal *m, int w, int h) {
   if (m == nil || w <= 0 || h <= 0) return nil;
-  // A frame's group layers are capped as a whole: a page of many translucent elements must not
-  // pin a gigabyte of shared textures for the frame.
-  if (m->groupBytesFrame + (size_t)w * (size_t)h * 4u > 64u * 1024u * 1024u) return nil;
-  m->groupBytesFrame += (size_t)w * (size_t)h * 4u;
   for (NSUInteger i = 0; i < m->groupTexPool.count; i++) {
     GpuGroupTex *e = m->groupTexPool[i];
     if (e.w == w && e.h == h && e.lastFrame != m->frameSeq) {
+      // A pooled texture the frame reuses costs no new memory, so it does not count against the
+      // frame's group budget.
       e.lastFrame = m->frameSeq;
       return e.tex;
     }
   }
+  // Only a new allocation is charged: a page of many translucent elements must not pin a
+  // gigabyte of shared textures for the frame.
+  if (m->groupBytesFrame + (size_t)w * (size_t)h * 4u > 64u * 1024u * 1024u) return nil;
   id<MTLTexture> tex = gpu_group_texture(m, w, h);
   if (tex == nil) return nil;
+  m->groupBytesFrame += (size_t)w * (size_t)h * 4u;
   GpuGroupTex *e = [[GpuGroupTex alloc] init];
   e.tex = tex;
   e.w = w;
@@ -1174,9 +1177,10 @@ int gpu_metal_end_frame(GpuMetal *m) {
     if (cb != nil && cb.GPUStartTime > 0 && cb.GPUEndTime >= cb.GPUStartTime) {
       gpuMs = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
     }
-    fprintf(stderr, "native: gpu_raster: draws=%d instances=%d fallbacks=%d tracked=%d atlas_pages=%d cpu_ms=%.2f gpu_ms=%.2f groups=%d\n",
+    fprintf(stderr, "native: gpu_raster: draws=%d instances=%d fallbacks=%d tracked=%d atlas_pages=%d cpu_ms=%.2f gpu_ms=%.2f groups=%d groups_kb=%zu fb_kb=%zu\n",
             m->lastStatsDraws, m->lastStatsInstances, m->lastStatsFallbacks, m->lastStatsTracked,
-            m->atlasPages, m->lastCpuMs, gpuMs, m->lastStatsGroups);
+            m->atlasPages, m->lastCpuMs, gpuMs, m->lastStatsGroups, m->groupBytesFrame / 1024u,
+            m->fbBytes / 1024u);
   }
   return 1;
 }
@@ -1190,6 +1194,23 @@ void gpu_metal_wait_texture(GpuMetal *m, int tex) {
 
 void gpu_metal_cancel_frame(GpuMetal *m) {
   if (m == NULL || !m->frameOpen) return;
+  // Readers registered by a command buffer that never committed must not survive the cancel: a
+  // later canvas reuse would wait for a frame that will never run. (A command buffer submitted
+  // but not yet complete stays registered, so reuse still waits for it.)
+  NSMutableArray *drop = [NSMutableArray array];
+  for (NSNumber *key in m->readers) {
+    id<MTLCommandBuffer> cb = m->readers[key];
+    if (cb == nil || cb.status < MTLCommandBufferStatusCommitted) [drop addObject:key];
+  }
+  for (NSNumber *key in drop) [m->readers removeObjectForKey:key];
+  // The failed draw may have added fallback textures this frame marked as in use; clear that
+  // mark so the cache can evict them, or animated content would grow it without bound.
+  for (NSUInteger i = 0; i < m->fbUsed.count; i++) {
+    if (m->fbUsed[i].unsignedLongLongValue == m->frameSeq) {
+      m->fbUsed[i] = @(m->frameSeq > 0 ? m->frameSeq - 1 : 0);
+    }
+  }
+  gpu_metal_fallback_end_frame(m);
   m->stageTexture = nil;
   m->frameOpen = NO;
   m->lastCommandBuffer = nil;
