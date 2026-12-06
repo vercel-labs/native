@@ -1444,7 +1444,12 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
   size_t first = (size_t)c->first, end = first + (size_t)c->count;
   if (end > list->count) return 0;
   SceneAffine t = {c->m.m[0], c->m.m[1], c->m.m[4], c->m.m[5], c->m.m[12], c->m.m[13]};
-  if (fabs(t.b) > 1e-9 || fabs(t.c) > 1e-9 || fabs(t.a - t.d) > 1e-6 || !(t.a > 0.0)) {
+  // A rotation and a uniform scale are a matrix the quads and the shaders carry as they stand;
+  // only a skew or an uneven scale needs the replay. Caught here so a turned box (a slab, a
+  // turntable) keeps its frame on the GPU.
+  double sx = hypot(t.a, t.b), sy = hypot(t.c, t.d);
+  double det = t.a * t.d - t.b * t.c;
+  if (sx <= 0.0 || fabs(sx - sy) > 1e-6 || det <= 0.0) {
     g_scene_decline_reason = "transform";
     if (gpu_raster_stats()) {
       fprintf(stderr, "native: gpu_raster_decline: transform a=%.6f b=%.6f c=%.6f d=%.6f scale=%.6f list=%d first=%d\n",
