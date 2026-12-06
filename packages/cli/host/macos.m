@@ -22,6 +22,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <string.h>
 #include <math.h>
 #include <fcntl.h>
@@ -12703,6 +12704,13 @@ typedef struct {
 } RasterJob;
 
 #define RASTER_MAX_WORKERS 6
+/** How many rasters run at once by default. Each worker carries its own copy of the runtime's
+ *  thread-local state, so the pool stays small; a second worker takes most of the pool's speedup.
+ *  `NATIVE_RASTER_WORKERS` overrides the count, and 0 keeps every raster on the caller. */
+#define RASTER_POOL_WORKERS 2
+/** How long a worker waits for another batch before it exits: leaving frees the thread-local state
+ *  it caused, and the next batch starts the pool again. */
+#define RASTER_IDLE_MS 2000
 
 static RasterJob g_jobs[COMP_MAX_LAYERS];
 static int g_job_count = 0;
@@ -12726,9 +12734,9 @@ static void win_check_fill_pending(void) {
 static int g_job_next = 0;
 static int g_job_done = 0;
 static int g_job_active = 0;
-static int g_pool_state = 0; // 0 not started, 1 started
-static int g_pool_threads = 0;
-static pthread_t g_pool_threads_handle[RASTER_MAX_WORKERS];
+static int g_job_on_pool = 0;  // the batch in progress is being done by the pool's threads
+static int g_pool_live = 0;    // worker threads that have not exited (guarded by g_job_lock)
+static int g_pool_target = -1; // workers to keep, or -1 before the first batch
 static pthread_mutex_t g_job_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_job_wake = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t g_job_all_done = PTHREAD_COND_INITIALIZER;
@@ -12745,7 +12753,25 @@ static void *raster_worker(void *unused) {
   (void)unused;
   for (;;) {
     pthread_mutex_lock(&g_job_lock);
-    while (g_job_active == 0) pthread_cond_wait(&g_job_wake, &g_job_lock);
+    while (g_job_active == 0) {
+      // No batch is being done: wait for one, and leave once the wait runs out. A thread that
+      // exits takes the runtime state it instantiated on first touch with it.
+      struct timespec until;
+      clock_gettime(CLOCK_REALTIME, &until);
+      until.tv_sec += RASTER_IDLE_MS / 1000;
+      until.tv_nsec += (long)(RASTER_IDLE_MS % 1000) * 1000000L;
+      if (until.tv_nsec >= 1000000000L) {
+        until.tv_sec++;
+        until.tv_nsec -= 1000000000L;
+      }
+      int waited = pthread_cond_timedwait(&g_job_wake, &g_job_lock, &until);
+      if (waited == ETIMEDOUT && g_job_active == 0) {
+        g_pool_live--;
+        if (g_win_stats) fprintf(stderr, "native: raster pool exit live=%d\n", g_pool_live);
+        pthread_mutex_unlock(&g_job_lock);
+        return NULL;
+      }
+    }
     while (g_job_next < g_job_count) {
       int j = g_job_next++;
       pthread_mutex_unlock(&g_job_lock);
@@ -12759,51 +12785,56 @@ static void *raster_worker(void *unused) {
   return NULL;
 }
 
-/** Starts the pool on first use; `NATIVE_RASTER_WORKERS=0` keeps every raster on the main thread. */
-static void start_raster_pool(void) {
-  if (g_pool_state != 0) return;
-  g_pool_state = 1;
+/** How many raster threads to keep, read once from `NATIVE_RASTER_WORKERS`. */
+static int raster_pool_target(void) {
+  if (g_pool_target >= 0) return g_pool_target;
+  int n = RASTER_POOL_WORKERS;
   const char *env = getenv("NATIVE_RASTER_WORKERS");
-  if (env != NULL && strcmp(env, "0") == 0) return;
-  long cores = sysconf(_SC_NPROCESSORS_ONLN);
-  int n = cores > 1 ? (int)cores : 0;
+  if (env != NULL && env[0] != 0) n = atoi(env);
   if (n > RASTER_MAX_WORKERS) n = RASTER_MAX_WORKERS;
-  int started = 0;
-  for (int i = 0; i < n; i++) {
-    if (pthread_create(&g_pool_threads_handle[i], NULL, raster_worker, NULL) != 0) break;
-    started++;
-  }
-  g_pool_threads = started;
+  if (n < 0) n = 0;
+  g_pool_target = n;
+  return n;
 }
 
-/** Rasters a frame's batch of jobs, on the pool when it has threads and inline otherwise, and
- *  returns once every job is done: a frame never goes out with a chunk whose pixels are still
- *  being made. */
-/** Gives the batch to the pool; with no pool threads the jobs run here, since there is nowhere
- *  else for them to run. */
+/** Rasters a frame's batch of jobs, on the pool when it has threads and inline otherwise: the
+ *  frame never goes out with a chunk whose pixels are still being made. */
 static void start_raster_jobs(void) {
-  start_raster_pool();
   if (g_job_count == 0) return;
-  if (g_pool_threads == 0) {
+  g_job_on_pool = 0;
+  int target = raster_pool_target();
+  if (target > 0) {
+    pthread_mutex_lock(&g_job_lock);
+    // Threads that left while idle are started again for this batch.
+    while (g_pool_live < target) {
+      pthread_t thread;
+      if (pthread_create(&thread, NULL, raster_worker, NULL) != 0) break;
+      pthread_detach(thread);
+      g_pool_live++;
+    }
+    if (g_pool_live > 0) {
+      g_job_next = 0;
+      g_job_done = 0;
+      g_job_active = 1;
+      g_job_on_pool = 1;
+      pthread_cond_broadcast(&g_job_wake);
+    }
+    pthread_mutex_unlock(&g_job_lock);
+  }
+  if (!g_job_on_pool) {
     for (int j = 0; j < g_job_count; j++) raster_job(&g_jobs[j]);
     g_job_done = g_job_count;
-    return;
   }
-  pthread_mutex_lock(&g_job_lock);
-  g_job_next = 0;
-  g_job_done = 0;
-  g_job_active = 1;
-  pthread_cond_broadcast(&g_job_wake);
-  pthread_mutex_unlock(&g_job_lock);
 }
 
 /** Waits for the batch to be done, so its pixels can be installed. */
 static void wait_raster_jobs(void) {
-  if (g_job_count == 0 || g_pool_threads == 0) return;
+  if (g_job_count == 0 || !g_job_on_pool) return;
   pthread_mutex_lock(&g_job_lock);
   while (g_job_done < g_job_count) pthread_cond_wait(&g_job_all_done, &g_job_lock);
   // The workers go back to waiting for the next batch instead of polling for this one's end.
   g_job_active = 0;
+  g_job_on_pool = 0;
   pthread_mutex_unlock(&g_job_lock);
 }
 
@@ -13950,7 +13981,7 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
             external,
             raster_ms, chunked ? 0 : 1, chunked ? 0 : comp_walk_failure(),
             chunked ? -1 : comp_walk_failure_at(), chunked ? -1 : comp_walk_failure_kind(),
-            full_chunks, flat_ms, chunked ? 0.0 : g_flat_replay_ms, g_pool_threads,
+            full_chunks, flat_ms, chunked ? 0.0 : g_flat_replay_ms, g_pool_live,
             g_win_empty_tiles);
     if (mask_groups > 0) {
       fprintf(stderr, "native: composite masks=%d groups=%d\n", mask_groups, g_mask_group_count);
