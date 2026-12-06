@@ -3,7 +3,7 @@
   "//lag": "The pin is meant to lag the canary tip: it names the build the tree is known to work against, and it moves forward only when a newer tip has been re-checked.",
   "repository": "https://github.com/vercel-labs/scriptc.git",
   "branch": "canary",
-  "commit": "1be922ae8e2494de6e015bc57a47f2e18514ac0a",
+  "commit": "44503854e0d7ecf4bd8ea9bdadab3af713affdad",
   "version": "0.5.0",
   "runtimeAbi": 54,
   "node": "24.22.1",
