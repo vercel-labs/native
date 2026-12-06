@@ -45,6 +45,7 @@
 #include <uiautomationcoreapi.h>
 #include "windows_gl.h"
 #include "svg-filter.h"
+#include "premultiply.h"
 // SQLite: the Windows host calls the system's winsqlite3.dll, the SQLite Windows 10 and later
 // ship, through the import library a build makes from vendor/winsqlite3.def. The API is declared
 // here rather than included, since winsqlite3 brings no header and the host uses only these calls.
@@ -3018,8 +3019,11 @@ static int tiff_orientation(const uint8_t *tiff, size_t len) {
   else if (tiff[0] == 'M' && tiff[1] == 'M') big = 1;
   else return 1;
   if (tiff16(tiff + 2, big) != 42) return 1;
-  uint32_t ifd = tiff32(tiff + 4, big);
-  if (ifd + 2 > len) return 1;
+  // The IFD offset comes from the file. Check it by subtraction: an offset near the top of its
+  // 32-bit range would wrap an addition and pass a check on the sum, and the read would land
+  // outside the segment (the JPEG APP1 slice or the TIFF file's head).
+  size_t ifd = (size_t)tiff32(tiff + 4, big);
+  if (ifd > len || len - ifd < 2) return 1;
   uint16_t count = tiff16(tiff + ifd, big);
   for (uint16_t i = 0; i < count; i++) {
     size_t at = (size_t)ifd + 2 + (size_t)i * 12;
@@ -6283,9 +6287,9 @@ static void straight_rgba(const uint8_t *bgra, uint8_t *rgba, int w, int h, int 
       if (a == 0) {
         dst[x * 4 + 0] = dst[x * 4 + 1] = dst[x * 4 + 2] = dst[x * 4 + 3] = 0;
       } else {
-        dst[x * 4 + 0] = (uint8_t)(src[x * 4 + 2] * 255 / a);
-        dst[x * 4 + 1] = (uint8_t)(src[x * 4 + 1] * 255 / a);
-        dst[x * 4 + 2] = (uint8_t)(src[x * 4 + 0] * 255 / a);
+        dst[x * 4 + 0] = unpremul_round(src[x * 4 + 2], (uint8_t)a);
+        dst[x * 4 + 1] = unpremul_round(src[x * 4 + 1], (uint8_t)a);
+        dst[x * 4 + 2] = unpremul_round(src[x * 4 + 0], (uint8_t)a);
         dst[x * 4 + 3] = (uint8_t)a;
       }
     }
@@ -8328,74 +8332,48 @@ void host_canvas_draw_part(int32_t id, double x, double y, double w, double h, d
 }
 
 /** The canvas's own pixels, straight RGBA, as getImageData hands them over. */
-void host_canvas_get_image_data(int32_t id, double sx, double sy, double sw, double sh, cb_t cb) {
+void host_canvas_get_image_data(int32_t id, double sx, double sy, double sw, double sh,
+                                uint8_t *out, size_t n) {
+  int iw = (int)sw, ih = (int)sh;
+  if (iw < 0) iw = 0;
+  if (ih < 0) ih = 0;
+  size_t want = (size_t)iw * (size_t)ih * 4;
+  if (out == NULL || want > n) return;
+  memset(out, 0, want);
   Canvas *c = canvas_at(id);
-  if (!c || !c->bitmap || !(sw > 0) || !(sh > 0)) {
-    cb(NULL, 0);
-    return;
-  }
+  if (!c || !c->bitmap || !want) return;
   canvas_flush(c);
-  int x0 = (int)floor(sx), y0 = (int)floor(sy);
-  int w = (int)ceil(sw), h = (int)ceil(sh);
-  if (x0 < 0) {
-    w += x0;
-    x0 = 0;
-  }
-  if (y0 < 0) {
-    h += y0;
-    y0 = 0;
-  }
-  if (x0 + w > (int)c->w) w = (int)c->w - x0;
-  if (y0 + h > (int)c->h) h = (int)c->h - y0;
-  if (w <= 0 || h <= 0) {
-    cb(NULL, 0);
-    return;
-  }
+  long long x0 = (long long)floor(sx), y0 = (long long)floor(sy);
+  // Only the part of the rect the bitmap covers is copied out; the rest stays transparent black.
+  long long vx0 = x0 < 0 ? 0 : x0, vy0 = y0 < 0 ? 0 : y0;
+  long long vx1 = x0 + iw > (long long)c->w ? (long long)c->w : x0 + iw;
+  long long vy1 = y0 + ih > (long long)c->h ? (long long)c->h : y0 + ih;
+  if (vx1 <= vx0 || vy1 <= vy0) return;
+  int vw = (int)(vx1 - vx0), vh = (int)(vy1 - vy0);
   D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
       (D2D1_BITMAP_OPTIONS)(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW),
       D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
   ID2D1Bitmap1 *cpu = NULL;
-  if (FAILED(c->dc->CreateBitmap(D2D1::SizeU((UINT32)c->w, (UINT32)c->h), NULL, 0, &props, &cpu)) || !cpu) {
-    cb(NULL, 0);
-    return;
-  }
-  D2D1_RECT_U region = {(UINT32)x0, (UINT32)y0, (UINT32)(x0 + w), (UINT32)(y0 + h)};
+  if (FAILED(c->dc->CreateBitmap(D2D1::SizeU((UINT32)vw, (UINT32)vh), NULL, 0, &props, &cpu)) || !cpu) return;
+  D2D1_RECT_U region = {(UINT32)vx0, (UINT32)vy0, (UINT32)vx1, (UINT32)vy1};
   D2D1_MAPPED_RECT mapped = {0};
-  uint8_t *rgba = NULL;
   if (SUCCEEDED(cpu->CopyFromBitmap(NULL, c->bitmap, &region)) &&
       SUCCEEDED(cpu->Map(D2D1_MAP_OPTIONS_READ, &mapped))) {
-    rgba = (uint8_t *)malloc((size_t)w * (size_t)h * 4);
-    if (rgba) {
-      for (int y = 0; y < h; y++) {
-        const uint8_t *src = mapped.bits + (size_t)y * (size_t)mapped.pitch;
-        uint8_t *dst = rgba + (size_t)y * (size_t)w * 4;
-        for (int x = 0; x < w; x++) {
-          unsigned a = src[x * 4 + 3];
-          dst[x * 4 + 0] = a ? (uint8_t)(src[x * 4 + 2] * 255 / a) : 0;
-          dst[x * 4 + 1] = a ? (uint8_t)(src[x * 4 + 1] * 255 / a) : 0;
-          dst[x * 4 + 2] = a ? (uint8_t)(src[x * 4 + 0] * 255 / a) : 0;
-          dst[x * 4 + 3] = (uint8_t)a;
-        }
+    for (int y = 0; y < vh; y++) {
+      const uint8_t *src = mapped.bits + (size_t)y * (size_t)mapped.pitch;
+      uint8_t *dst = out + (((size_t)(vy0 - y0 + y) * (size_t)iw) + (size_t)(vx0 - x0)) * 4;
+      for (int x = 0; x < vw; x++, dst += 4) {
+        unsigned a = src[x * 4 + 3];
+        if (a == 0) continue; // the memset above left transparent black
+        dst[0] = unpremul_round(src[x * 4 + 2], (uint8_t)a);
+        dst[1] = unpremul_round(src[x * 4 + 1], (uint8_t)a);
+        dst[2] = unpremul_round(src[x * 4 + 0], (uint8_t)a);
+        dst[3] = (uint8_t)a;
       }
     }
     cpu->Unmap();
   }
   cpu->Release();
-  if (!rgba) {
-    cb(NULL, 0);
-    return;
-  }
-  cb(rgba, (size_t)w * (size_t)h * 4);
-  free(rgba);
-}
-
-static int base64_value(int ch) {
-  if (ch >= 'A' && ch <= 'Z') return ch - 'A';
-  if (ch >= 'a' && ch <= 'z') return ch - 'a' + 26;
-  if (ch >= '0' && ch <= '9') return ch - '0' + 52;
-  if (ch == '+') return 62;
-  if (ch == '/') return 63;
-  return -1;
 }
 
 /** Draws a decoded image into a canvas bitmap: the source rect (image pixels) into the dest rect,
@@ -8458,62 +8436,35 @@ void host_canvas_draw_canvas(int32_t id, int32_t sourceId, double dx, double dy,
 }
 
 /** Straight RGBA pixels written at a canvas offset, with every channel as given. */
-void host_canvas_put_image_data(int32_t id, double dx, double dy, double w, double h,
-                                const uint8_t *pixels, size_t n) {
+void host_canvas_put_image_data(int32_t id, double dx, double dy, double srcWidth,
+                                double x0, double y0, double w, double h, const uint8_t *pixels, size_t n) {
   Canvas *c = canvas_at(id);
-  if (!c || !c->bitmap || !(w > 0) || !(h > 0)) return;
-  int pw = (int)w, ph = (int)h;
-  // The bytes arrive base64'd, because an FFI call carries text.
-  size_t bytes = (n / 4) * 3;
-  uint8_t *raw = (uint8_t *)malloc(bytes ? bytes : 1);
-  if (!raw) return;
-  size_t at = 0;
-  uint32_t acc = 0;
-  int bits = 0;
-  for (size_t i = 0; i < n && at < bytes; i++) {
-    int v = base64_value(pixels[i]);
-    if (v < 0) continue;
-    acc = (acc << 6) | (uint32_t)v;
-    bits += 6;
-    if (bits >= 8) {
-      bits -= 8;
-      raw[at++] = (uint8_t)((acc >> bits) & 0xff);
-    }
-  }
-  if (at < (size_t)pw * (size_t)ph * 4) {
-    free(raw);
-    return;
-  }
+  int iw = (int)w, ih = (int)h;
+  int stride = (int)srcWidth;
+  int sx = (int)x0, sy = (int)y0;
+  if (!c || !c->bitmap || iw <= 0 || ih <= 0 || stride <= 0) return;
+  if (sx < 0 || sy < 0 || (uint64_t)(sx + iw) > (uint64_t)stride) return;
+  if ((uint64_t)(sy + ih) * (uint64_t)stride * 4u > (uint64_t)n) return;
   // Direct2D takes premultiplied BGRA; canvas pixels are straight RGBA.
-  uint8_t *bgra = (uint8_t *)malloc((size_t)pw * (size_t)ph * 4);
-  if (!bgra) {
-    free(raw);
-    return;
+  uint8_t *bgra = (uint8_t *)malloc((size_t)iw * (size_t)ih * 4);
+  if (!bgra) return;
+  for (int y = 0; y < ih; y++) {
+    const uint8_t *from = pixels + ((size_t)(sy + y) * (size_t)stride + (size_t)sx) * 4;
+    premul_row(bgra + (size_t)y * (size_t)iw * 4, from, iw, 1);
   }
-  for (int y = 0; y < ph; y++) {
-    for (int x = 0; x < pw; x++) {
-      const uint8_t *p = raw + ((size_t)y * (size_t)pw + (size_t)x) * 4;
-      uint8_t *o = bgra + ((size_t)y * (size_t)pw + (size_t)x) * 4;
-      unsigned a = p[3];
-      o[0] = (uint8_t)(p[2] * a / 255);
-      o[1] = (uint8_t)(p[1] * a / 255);
-      o[2] = (uint8_t)(p[0] * a / 255);
-      o[3] = (uint8_t)a;
-    }
-  }
-  free(raw);
   D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
       D2D1_BITMAP_OPTIONS_NONE,
       D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
   ID2D1Bitmap1 *src = NULL;
   ID2D1DeviceContext *dc = canvas_begin(c);
   if (dc &&
-      SUCCEEDED(dc->CreateBitmap(D2D1::SizeU((UINT32)pw, (UINT32)ph), bgra, (UINT32)pw * 4, &props, &src)) &&
+      SUCCEEDED(dc->CreateBitmap(D2D1::SizeU((UINT32)iw, (UINT32)ih), bgra, (UINT32)iw * 4, &props, &src)) &&
       src) {
     dc->SetTransform(D2D1::IdentityMatrix());
     dc->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
     // putImageData is unaffected by the transform, alpha or composite in effect.
-    D2D1_RECT_F dest = D2D1::RectF((FLOAT)dx, (FLOAT)dy, (FLOAT)(dx + pw), (FLOAT)(dy + ph));
+    FLOAT left = (FLOAT)(dx + sx), top = (FLOAT)(dy + sy);
+    D2D1_RECT_F dest = D2D1::RectF(left, top, left + (FLOAT)iw, top + (FLOAT)ih);
     dc->DrawBitmap(src, &dest, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, NULL);
     dc->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
     src->Release();

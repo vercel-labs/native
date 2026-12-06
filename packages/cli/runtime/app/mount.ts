@@ -49,6 +49,7 @@ import { pointer } from "./pointer.ts";
 import { clearSmoothScrolls } from "./smooth.ts";
 import { clearAdopted, refreshSheet, setSheetLiveSink, resetRuntimeLayers } from "../sheets.ts";
 import { applyWindowEnvironment, applyWindowOptions, clearAllTimers, resetLoadGate, window, reportUnhandledRejection } from "../window.ts";
+import { installProcessStubs } from "../process-stubs.ts";
 import { clearLiveCollections, clearLiveRanges, setValueRangeGeometryHook } from "../dom.ts";
 import { resetAccessibleProperties } from "../a11y.ts";
 import { clearRegistrations, registerCustomProperty } from "../registered.ts";
@@ -580,6 +581,9 @@ function applyWindowEnvironmentOverrides(): void {
 let rejectionListener = false;
 
 export function mount(t: AppTables): void {
+  // A headless run's `stub` steps go on PATH before any of the page's scripts run: a screen
+  // whose data loader shells out to `gh`, say, asks the stub for its answer.
+  installProcessStubs();
   // A rejection nothing handled is reported and the page keeps running, as in a browser.
   if (!rejectionListener) {
     rejectionListener = true;

@@ -832,7 +832,9 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   hanging/alphabetic/ideographic baselines). `createImageData`, `getImageData` and `putImageData` move the bitmap's
   pixels in and out as straight RGBA (`putImageData` writes where it is told and ignores the transform, the clip and
   `globalAlpha`, as a browser's does; the bitmap is premultiplied inside, so a translucent colour reads back within a
-  step). The bitmap is backed by a CoreGraphics bitmap context in the host and drawn into the page as an image,
+  step). The `ImageDataSettings` color space (`srgb`, `srgb-linear`, `display-p3` or `display-p3-linear`) is converted
+  to and from the canvas's sRGB, a negative dirty or read size turns the rect around its origin, non-finite arguments
+  are a `TypeError`, and an unknown color space or pixel format is one too (`rgba-float16` ImageData is not supported). The bitmap is backed by a CoreGraphics bitmap context in the host and drawn into the page as an image,
   so a canvas scales and clips like any replaced element, and a snapshot is pixel-exact.
 - **WebGL 2:** `canvas.getContext("webgl2", attributes)` returns a typed `WebGL2RenderingContext` backed by a desktop OpenGL core context of its own (CGL on macOS, EGL surfaceless on Linux);
   calls execute as they are made, and each paint resolves the drawing buffer into the canvas bitmap the page draws,
