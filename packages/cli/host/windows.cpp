@@ -1416,6 +1416,17 @@ void host_layer_pop(void) {}
 
 int32_t host_layer_count(void) { return 0; }
 
+/** The retained display list is the macOS host's and the headless host's: a Windows frame is
+ *  recorded straight into the window's context, so there is no list to index or replay, and the
+ *  painter walks every box. */
+double host_paint_index(void) { return 0; }
+
+double host_paint_replay(double first, double count) {
+  (void)first;
+  (void)count;
+  return -1;
+}
+
 void host_fill_rect(double x, double y, double w, double h, double radius, uint32_t color) {
   Cmd *c = push_cmd();
   c->kind = CMD_FILL;

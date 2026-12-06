@@ -1536,7 +1536,8 @@ function paintFragments(el: Node, x: number, y: number, opacity: number, bsign: 
         const k = order[next++];
         // A box shadow reaches past its background's rectangle; such a box is painted whole.
         if (dcull && !pathBlock && bandH > 0 && boxShadows(boxes[k]).length === 0 &&
-          !damageTouches(x + x0[k] - 2, bandY - 2, x1[k] - x0[k] + 4, bandH + 4)) continue;
+          !damageTouches(x + x0[k] - openScrollX - 2, bandY - openScrollY - 2,
+            x1[k] - x0[k] + 4, bandH + 4)) continue;
         // A relative or vertical-align shift moved the fragments, not the line's baseline: the
         // box's background goes where its own fragment went. A box whose first fragment on the
         // line is an atomic box (an image, say) is placed by that box's baseline, so its own
@@ -1575,8 +1576,10 @@ function paintFragments(el: Node, x: number, y: number, opacity: number, bsign: 
       const top = blockTop(el.fragTop[i], lh);
       // A damaged frame skips a run the damage doesn't reach; its pixels are already on screen.
       // A text shadow reaches past the run's own rectangle; a run that has one is painted whole.
+      // The run is drawn in the scroll container's page coordinates and the damage is the
+      // viewport's: the scroll the container carries comes off before the test.
       if (dcull && !pathBlock && textShadows(s).length === 0 &&
-        !damageTouches(tx - 2, top - 2, el.fragW[i] + 4, lh + 4)) continue;
+        !damageTouches(tx - openScrollX - 2, top - openScrollY - 2, el.fragW[i] + 4, lh + 4)) continue;
       paintTextShadows(s, text, tx, top, lh, color, sop, extraWord, extraLetter);
       paintHighlightBackgrounds(s, s, text, tx, top, lh, start);
       if (part !== null) {

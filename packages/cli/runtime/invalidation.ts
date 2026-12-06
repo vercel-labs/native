@@ -94,10 +94,14 @@ export function invalidateStyleOf(el: Node, textMoves: boolean = true,
   if (textMoves) textVersion.n++;
   if (reach === 3) {
     // Every sibling can see the change (a filtered :nth-child() count), before it as well as
-    // after it, so each sibling's subtree is styled.
+    // after it, so each sibling's subtree is styled and each sibling's subtree records again.
     const parent = el.parentNode;
     if (parent === null) styleRoots.push(el);
-    else for (const s of parent.kids) if (s.nodeType === 1) styleRoots.push(s);
+    else for (const s of parent.kids) {
+      if (s.nodeType !== 1) continue;
+      styleRoots.push(s);
+      stampSubtree(s);
+    }
     dirty.layout = true;
     if (incremental.on) markPaintDirty(el);
     else markFullPaint();
@@ -105,9 +109,14 @@ export function invalidateStyleOf(el: Node, textMoves: boolean = true,
   }
   styleRoots.push(el);
   // A page whose rules use `+` or `~` can see the change from the boxes after this one: they test
-  // their previous siblings, so they are styled too rather than the whole page.
+  // their previous siblings, so they are styled too rather than the whole page — and they record
+  // again, since a rule this change flipped can have moved any box in their subtrees.
   if (reach === 2) {
-    for (let s = el.nextSibling; s !== null; s = s.nextSibling) if (s.nodeType === 1) styleRoots.push(s);
+    for (let s = el.nextSibling; s !== null; s = s.nextSibling) {
+      if (s.nodeType !== 1) continue;
+      styleRoots.push(s);
+      stampSubtree(s);
+    }
   }
   // A write that only moves or fades the box still has to be resolved by the style pass, but no
   // box moves for it and nothing has to be painted: the frame updates the recorded layer.
