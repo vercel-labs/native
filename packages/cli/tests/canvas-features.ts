@@ -75,6 +75,29 @@ check(
     ),
 );
 
+// A script that names a WebGL class is copied (and its DOM imports rewritten)
+// before the feature scan: the import target must already be the generated
+// features module, not dom.ts, or a fresh build fails with a missing export.
+const classApp = mkdtempSync(join(tmpdir(), "native-canvas-class-"));
+writeFileSync(
+  join(classApp, "index.html"),
+  '<!doctype html><html><body><script type="module" src="./app.ts"></script></body></html>\n',
+);
+writeFileSync(
+  join(classApp, "app.ts"),
+  "const C = WebGL2RenderingContext;\nconsole.log(typeof C);\n",
+);
+const classBuild = spawnSync("node", ["compiler/cli.ts", "build", classApp, "-o", join(classApp, "app")], {
+  cwd: join(import.meta.dirname, ".."),
+  encoding: "utf8",
+  env: process.env,
+});
+check(
+  "a copied script naming a WebGL class builds in a fresh process",
+  classBuild.status === 0,
+  classBuild.stderr.slice(0, 400),
+);
+
 if (failed > 0) {
   console.error(`\n${failed} failed`);
   process.exit(1);
