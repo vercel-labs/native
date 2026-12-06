@@ -381,11 +381,13 @@ jobs:
         run: |
           zig c++ -target x86_64-windows-gnu -c -O2 -Wall -fno-exceptions -fno-rtti host/windows.cpp -o host-check.obj
           Remove-Item -Force -ErrorAction SilentlyContinue host-check.obj
-      # Every example the Windows host draws, WebGL 2 included; preact-todo needs a package install
-      # of its own, which the Linux job covers.
+      # Every example the Windows host draws. The WebGL 2 examples are not here yet: the Windows
+      # host refuses a "webgl2" context until its ANGLE backend carries the full WebGL 2 surface
+      # (multisample, blits, readback), and getContext answers null so pages fall back.
+      # preact-todo needs a package install of its own, which the Linux job covers.
       - name: Build and run the examples the Windows host draws
         working-directory: packages/cli
-        run: node tests/scratch.ts node tests/examples.ts counter article todo dashboard canvas webgl-cube webgl-texture
+        run: node tests/scratch.ts node tests/examples.ts counter article todo dashboard canvas
 
       # The input method's own path: the app gives its window an IME context (NATIVE_IME_TEST) and a
       # PowerShell client posts the composition messages a keyboard would, while the page prints

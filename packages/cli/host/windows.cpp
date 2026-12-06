@@ -45,6 +45,7 @@
 #include <uiautomationcoreapi.h>
 #include "windows_gl.h"
 #include "svg-filter.h"
+#include "gl-upload-size.h"
 #include "premultiply.h"
 // SQLite: the Windows host calls the system's winsqlite3.dll, the SQLite Windows 10 and later
 // ship, through the import library a build makes from vendor/winsqlite3.def. The API is declared
@@ -5780,6 +5781,11 @@ double host_until_refresh(void) { return 0; }
 /** No display link here: the runtime's timer paces frames. */
 int32_t host_gl_window(void) { return 0; }
 
+// WebGL 2 is refused on Windows until the host backs the whole surface (multisample, blits and
+// readback included): a page then gets null from getContext("webgl2") and falls back, as it would
+// in a browser without WebGL 2, instead of drawing through entry points that would do nothing.
+int32_t host_gl_supported(void) { return 0; }
+
 
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
@@ -11135,6 +11141,7 @@ void host_gl_tex_image_3d(int32_t id, double target, double level, double intern
                           double border, double format, double type, const uint8_t *data, size_t n) {
   CanvasGl *g = gl_at(id);
   if (!gl_ready(g)) return;
+  if (n != 0 && !gl_upload_fits(w, h, depth, format, type, n)) return;
   glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
   glTexImage3D((GLenum)target, (GLint)level, (GLint)internal, (GLsizei)w, (GLsizei)h, (GLsizei)depth,
                (GLint)border, (GLenum)format, (GLenum)type, n ? data : NULL);
@@ -11777,5 +11784,493 @@ void host_gl_read_pixels(int32_t id, double x, double y, double w, double h, uin
   glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prev_draw);
   glPixelStorei(GL_PACK_ALIGNMENT, prev_align);
 }
+
+
+
+// WebGL 2 entry points the Windows host does not implement yet (the ANGLE path is a follow-up):
+// the symbols exist with the manifest's signatures, so the FFI table stays one across platforms.
+
+void host_gl_renderbuffer_storage_multisample(int32_t id, double a0, double a1, double a2, double a3, double a4) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  (void)a2;
+  (void)a3;
+  (void)a4;
+}
+
+void host_gl_blit_framebuffer(int32_t id, double a0, double a1, double a2, double a3, double a4, double a5, double a6, double a7, double a8, double a9) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  (void)a2;
+  (void)a3;
+  (void)a4;
+  (void)a5;
+  (void)a6;
+  (void)a7;
+  (void)a8;
+  (void)a9;
+}
+
+void host_gl_invalidate_framebuffer(int32_t id, double a0, double a1, uint8_t *data, size_t n) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  (void)data;
+  (void)n;
+}
+
+void host_gl_read_buffer(int32_t id, double a0) {
+  (void)id;
+  (void)a0;
+}
+
+void host_gl_copy_tex_image_2d(int32_t id, double a0, double a1, double a2, double a3, double a4, double a5, double a6, double a7) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  (void)a2;
+  (void)a3;
+  (void)a4;
+  (void)a5;
+  (void)a6;
+  (void)a7;
+}
+
+void host_gl_copy_tex_sub_image_2d(int32_t id, double a0, double a1, double a2, double a3, double a4, double a5, double a6, double a7) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  (void)a2;
+  (void)a3;
+  (void)a4;
+  (void)a5;
+  (void)a6;
+  (void)a7;
+}
+
+void host_gl_copy_tex_sub_image_3d(int32_t id, double a0, double a1, double a2, double a3, double a4, double a5, double a6, double a7, double a8) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  (void)a2;
+  (void)a3;
+  (void)a4;
+  (void)a5;
+  (void)a6;
+  (void)a7;
+  (void)a8;
+}
+
+void host_gl_tex_storage_3d(int32_t id, double a0, double a1, double a2, double a3, double a4, double a5) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  (void)a2;
+  (void)a3;
+  (void)a4;
+  (void)a5;
+}
+
+void host_gl_tex_sub_image_3d(int32_t id, double a0, double a1, double a2, double a3, double a4, double a5, double a6, double a7, double a8, double a9, uint8_t *data, size_t n) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  (void)a2;
+  (void)a3;
+  (void)a4;
+  (void)a5;
+  (void)a6;
+  (void)a7;
+  (void)a8;
+  (void)a9;
+  (void)data;
+  (void)n;
+}
+
+void host_gl_framebuffer_texture_layer(int32_t id, double a0, double a1, double a2, double a3, double a4, double a5) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  (void)a2;
+  (void)a3;
+  (void)a4;
+  (void)a5;
+}
+
+void host_gl_compressed_tex_image_2d(int32_t id, double a0, double a1, double a2, double a3, double a4, double a5, double a6, uint8_t *data, size_t n) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  (void)a2;
+  (void)a3;
+  (void)a4;
+  (void)a5;
+  (void)a6;
+  (void)data;
+  (void)n;
+}
+
+void host_gl_compressed_tex_sub_image_2d(int32_t id, double a0, double a1, double a2, double a3, double a4, double a5, double a6, double a7, uint8_t *data, size_t n) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  (void)a2;
+  (void)a3;
+  (void)a4;
+  (void)a5;
+  (void)a6;
+  (void)a7;
+  (void)data;
+  (void)n;
+}
+
+void host_gl_compressed_tex_image_3d(int32_t id, double a0, double a1, double a2, double a3, double a4, double a5, double a6, double a7, uint8_t *data, size_t n) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  (void)a2;
+  (void)a3;
+  (void)a4;
+  (void)a5;
+  (void)a6;
+  (void)a7;
+  (void)data;
+  (void)n;
+}
+
+void host_gl_compressed_tex_sub_image_3d(int32_t id, double a0, double a1, double a2, double a3, double a4, double a5, double a6, double a7, double a8, double a9, uint8_t *data, size_t n) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  (void)a2;
+  (void)a3;
+  (void)a4;
+  (void)a5;
+  (void)a6;
+  (void)a7;
+  (void)a8;
+  (void)a9;
+  (void)data;
+  (void)n;
+}
+
+void host_gl_clear_buffer_fv(int32_t id, double a0, double a1, uint8_t *data, size_t n) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  (void)data;
+  (void)n;
+}
+
+void host_gl_clear_buffer_iv(int32_t id, double a0, double a1, uint8_t *data, size_t n) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  (void)data;
+  (void)n;
+}
+
+void host_gl_clear_buffer_uiv(int32_t id, double a0, double a1, uint8_t *data, size_t n) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  (void)data;
+  (void)n;
+}
+
+void host_gl_clear_buffer_fi(int32_t id, double a0, double a1, double a2, double a3) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  (void)a2;
+  (void)a3;
+}
+
+void host_gl_bind_buffer_range(int32_t id, double a0, double a1, double a2, double a3, double a4) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  (void)a2;
+  (void)a3;
+  (void)a4;
+}
+
+void host_gl_bind_buffer_base(int32_t id, double a0, double a1, double a2) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  (void)a2;
+}
+
+void host_gl_uniform_block_binding(int32_t id, double a0, double a1, double a2) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  (void)a2;
+}
+
+int32_t host_gl_get_active_uniform_block_parameter(int32_t id, double a0, double a1, double a2, uint8_t *data, size_t n) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  (void)a2;
+  (void)data;
+  (void)n;
+  return 0;
+}
+
+void host_gl_get_active_uniform_block_name(int32_t id, double a0, double a1, cb_t cb) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  (void)cb;
+}
+
+void host_gl_get_active_uniforms(int32_t id, double a0, double a1, uint8_t *data, size_t n, double a2,
+                                 uint8_t *out, size_t out_n) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  (void)data;
+  (void)n;
+  (void)a2;
+  (void)out;
+  (void)out_n;
+}
+
+int32_t host_gl_get_internalformat_parameter(int32_t id, double a0, double a1, double a2, uint8_t *data, size_t n) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  (void)a2;
+  (void)data;
+  (void)n;
+  return 0;
+}
+
+double host_gl_get_renderbuffer_parameter(int32_t id, double a0, double a1) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  return 0;
+}
+
+double host_gl_get_framebuffer_attachment_parameter(int32_t id, double a0, double a1, double a2) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  (void)a2;
+  return 0;
+}
+
+void host_gl_get_buffer_sub_data(int32_t id, double a0, double a1, uint8_t *data, size_t n) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  (void)data;
+  (void)n;
+}
+
+int32_t host_gl_get_indexed_parameter(int32_t id, double a0, double a1, uint8_t *data, size_t n) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  (void)data;
+  (void)n;
+  return 0;
+}
+
+int32_t host_gl_create_query(int32_t id) {
+  (void)id;
+  return 0;
+}
+
+void host_gl_delete_query(int32_t id, double a0) {
+  (void)id;
+  (void)a0;
+}
+
+void host_gl_begin_query(int32_t id, double a0, double a1) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+}
+
+void host_gl_end_query(int32_t id, double a0) {
+  (void)id;
+  (void)a0;
+}
+
+double host_gl_get_query_parameter(int32_t id, double a0, double a1) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  return 0;
+}
+
+double host_gl_fence_sync(int32_t id, double a0, double a1) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  return 0;
+}
+
+double host_gl_client_wait_sync(int32_t id, double a0, double a1, double a2) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  (void)a2;
+  return 0;
+}
+
+void host_gl_wait_sync(int32_t id, double a0, double a1, double a2) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  (void)a2;
+}
+
+double host_gl_get_sync_parameter(int32_t id, double a0, double a1) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  return 0;
+}
+
+void host_gl_delete_sync(int32_t id, double a0) {
+  (void)id;
+  (void)a0;
+}
+
+int32_t host_gl_create_sampler(int32_t id) {
+  (void)id;
+  return 0;
+}
+
+void host_gl_delete_sampler(int32_t id, double a0) {
+  (void)id;
+  (void)a0;
+}
+
+void host_gl_bind_sampler(int32_t id, double a0, double a1) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+}
+
+void host_gl_sampler_parameter_i(int32_t id, double a0, double a1, double a2) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  (void)a2;
+}
+
+void host_gl_sampler_parameter_f(int32_t id, double a0, double a1, double a2) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  (void)a2;
+}
+
+int32_t host_gl_create_transform_feedback(int32_t id) {
+  (void)id;
+  return 0;
+}
+
+void host_gl_delete_transform_feedback(int32_t id, double a0) {
+  (void)id;
+  (void)a0;
+}
+
+void host_gl_bind_transform_feedback(int32_t id, double a0, double a1) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+}
+
+void host_gl_begin_transform_feedback(int32_t id, double a0) {
+  (void)id;
+  (void)a0;
+}
+
+void host_gl_end_transform_feedback(int32_t id) {
+  (void)id;
+}
+
+void host_gl_pause_transform_feedback(int32_t id) {
+  (void)id;
+}
+
+void host_gl_resume_transform_feedback(int32_t id) {
+  (void)id;
+}
+
+void host_gl_transform_feedback_varyings(int32_t id, double a0, double a1, const char *text, double a2) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  (void)text;
+  (void)a2;
+}
+
+void host_gl_transform_feedback_varying_name(int32_t id, double a0, double a1, cb_t cb) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  (void)cb;
+}
+
+double host_gl_transform_feedback_varying_type(int32_t id, double a0, double a1) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  return 0;
+}
+
+double host_gl_transform_feedback_varying_size(int32_t id, double a0, double a1) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  return 0;
+}
+
+void host_gl_get_shader_source(int32_t id, double a0, cb_t cb) {
+  (void)id;
+  (void)a0;
+  (void)cb;
+}
+
+void host_gl_uniform1ui(int32_t id, double a0, double a1) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+}
+
+void host_gl_uniform2ui(int32_t id, double a0, double a1, double a2) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  (void)a2;
+}
+
+void host_gl_uniform3ui(int32_t id, double a0, double a1, double a2, double a3) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  (void)a2;
+  (void)a3;
+}
+
+void host_gl_uniform4ui(int32_t id, double a0, double a1, double a2, double a3, double a4) {
+  (void)id;
+  (void)a0;
+  (void)a1;
+  (void)a2;
+  (void)a3;
+  (void)a4;
+}
+
 
 }  // extern "C"
