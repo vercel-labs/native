@@ -2,7 +2,8 @@
 // page names its classes, requests its kind (through any expression), or
 // reaches getContext through the app's module graph or an inline handler.
 //   npm test
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { canvasFeatureSources, canvasFeatureUse } from "../compiler/build.ts";
@@ -47,6 +48,32 @@ const incomplete = canvasFeatureUse("", "", false);
 check("an incomplete scan keeps both", incomplete.two && incomplete.webgl);
 const handler = canvasFeatureSources("/nonexistent/index.html", join(dir, "src"), [{ code: "canvas.getContext('webgl2')" }], []);
 check("inline handlers are scanned", canvasFeatureUse("<canvas></canvas>", handler.code).webgl);
+
+// An app whose drawing code lives in an imported module: the scan must run
+// over the copied module graph, not just the page's own script list.
+const imported = mkdtempSync(join(tmpdir(), "native-canvas-imported-"));
+writeFileSync(
+  join(imported, "index.html"),
+  '<!doctype html><html><body><canvas id="c"></canvas><script type="module" src="./app.ts"></script></body></html>\n',
+);
+writeFileSync(join(imported, "app.ts"), 'import "./draw.ts";\n');
+writeFileSync(
+  join(imported, "draw.ts"),
+  'const c = document.getElementById("c") as HTMLCanvasElement;\nc.getContext("2d");\n',
+);
+const built = spawnSync("node", ["compiler/cli.ts", "build", imported, "-o", join(imported, "app")], {
+  cwd: join(import.meta.dirname, ".."),
+  encoding: "utf8",
+  env: process.env,
+});
+check("an imported drawing module builds", built.status === 0, built.stderr.slice(0, 400));
+check(
+  "an imported drawing module keeps canvas",
+  built.status === 0 &&
+    readFileSync(join(imported, ".native", "features.ts"), "utf8").includes(
+      'import * as canvas from',
+    ),
+);
 
 if (failed > 0) {
   console.error(`\n${failed} failed`);
