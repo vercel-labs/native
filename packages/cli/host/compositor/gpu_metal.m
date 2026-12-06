@@ -924,7 +924,12 @@ static id<MTLTexture> gpu_pool_texture(GpuMetal *m, int w, int h);
 static int gpu_render_scene_effects(GpuMetal *m, id<MTLCommandBuffer> cb, const GpuScene *scene) {
   if (scene == NULL || scene->effect_count <= 0) return 1;
   m->lastStatsGroups += scene->effect_count;
-  ((GpuScene *)scene)->effect_slot = (int)m->effectTex.count;
+  NSUInteger base = m->effectTex.count;
+  ((GpuScene *)scene)->effect_slot = (int)base;
+  // Reserve every group's two slots before rendering any of them: a group's content can hold
+  // nested groups, which append their own textures while it renders, and a later sibling must
+  // still find its textures at base + index * 2.
+  for (int i = 0; i < scene->effect_count * 2; i++) [m->effectTex addObject:[NSNull null]];
   for (int i = 0; i < scene->effect_count; i++) {
     const GpuEffect *e = &scene->effects[i];
     int bw = (int)ceil(e->box[2]), bh = (int)ceil(e->box[3]);
@@ -932,13 +937,13 @@ static int gpu_render_scene_effects(GpuMetal *m, id<MTLCommandBuffer> cb, const 
     id<MTLTexture> a = gpu_pool_texture(m, bw, bh);
     id<MTLTexture> b = gpu_pool_texture(m, bw, bh);
     if (a == nil || b == nil || es == NULL) return 0;
-    [m->effectTex addObject:a];
-    [m->effectTex addObject:b];
     if (!gpu_render_subscene(m, cb, es, a, bw, bh)) return 0;
     double sigma = (double)e->sigma;
     int reach = (int)ceil(3.0 * sigma);
     if (reach > 128) return 0;
     if (reach > 0 && !mt_tex_blur_cb(m->backend, cb, a, b, a, sigma, reach)) return 0;
+    [m->effectTex replaceObjectAtIndex:base + (NSUInteger)i * 2u withObject:a];
+    [m->effectTex replaceObjectAtIndex:base + (NSUInteger)i * 2u + 1u withObject:b];
   }
   return 1;
 }
@@ -948,7 +953,14 @@ static int gpu_render_scene_effects(GpuMetal *m, id<MTLCommandBuffer> cb, const 
 static int gpu_render_scene_masks(GpuMetal *m, id<MTLCommandBuffer> cb, const GpuScene *scene) {
   if (scene == NULL || scene->mask_count <= 0) return 1;
   m->lastStatsGroups += scene->mask_count;
-  ((GpuScene *)scene)->mask_slot = (int)m->maskMaskTex.count;
+  NSUInteger base = m->maskMaskTex.count;
+  ((GpuScene *)scene)->mask_slot = (int)base;
+  // Reserve every mask's two slots first: a mask's image or content can hold nested groups, and
+  // those append textures while it renders; a later sibling must not take their places.
+  for (int i = 0; i < scene->mask_count; i++) {
+    [m->maskMaskTex addObject:[NSNull null]];
+    [m->maskContentTex addObject:[NSNull null]];
+  }
   for (int i = 0; i < scene->mask_count; i++) {
     const GpuMask *mk = &scene->masks[i];
     int gw = (int)ceil(mk->box[2]), gh = (int)ceil(mk->box[3]);
@@ -957,10 +969,10 @@ static int gpu_render_scene_masks(GpuMetal *m, id<MTLCommandBuffer> cb, const Gp
     id<MTLTexture> mtex = gpu_pool_texture(m, gw, gh);
     id<MTLTexture> ctex = gpu_pool_texture(m, gw, gh);
     if (mtex == nil || ctex == nil || ms == NULL || cs == NULL) return 0;
-    [m->maskMaskTex addObject:mtex];
-    [m->maskContentTex addObject:ctex];
     if (!gpu_render_subscene(m, cb, ms, mtex, gw, gh)) return 0;
     if (!gpu_render_subscene(m, cb, cs, ctex, gw, gh)) return 0;
+    [m->maskMaskTex replaceObjectAtIndex:base + (NSUInteger)i withObject:mtex];
+    [m->maskContentTex replaceObjectAtIndex:base + (NSUInteger)i withObject:ctex];
   }
   return 1;
 }

@@ -59,10 +59,11 @@ function diffRegion(a: Image, b: Image, x: number, y: number, w: number, h: numb
 
 const root = mkdtempSync(join(tmpdir(), "native-gpu-raster-effects-"));
 
-function buildPage(name: string, html: string): string {
+function buildPage(name: string, html: string, script = ""): string {
   const dir = join(root, name);
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "index.html"), html);
+  if (script !== "") writeFileSync(join(dir, "app.ts"), script);
   const exe = join(dir, "app");
   const build = spawnSync("node", ["compiler/cli.ts", "build", dir, "-o", exe], { encoding: "utf8" });
   ok(`${name}: the page builds`, build.status === 0, (build.stderr ?? "").slice(-800));
@@ -169,6 +170,163 @@ const PAGE = `<!doctype html><html><head><meta charset="utf-8">
   console.log(`# whole page: differing=${whole.differing} max=${whole.max}/255 mean=${whole.mean.toFixed(3)}`);
   ok("effects: the page stays within the blur budget", whole.max <= 42 && whole.mean <= 1.2,
      `max ${whole.max}/255, mean ${whole.mean.toFixed(3)}`);
+}
+
+// 4. Transforms the replay lowering cannot express inside a group: rotated text in a mask, a
+//    scaled line in a blur, and a rotated canvas in a blur. Each group must decline to the
+//    CoreGraphics replay as a whole, so its region matches the flag-off picture exactly.
+const TW = 320, TH = 200;
+const TRANSFORMED_PAGE = `<!doctype html><html><head><meta charset="utf-8">
+<meta name="native-window" content="width=${TW}, height=${TH}">
+<style>html, body { margin: 0; width: ${TW}px; height: ${TH}px; background: #ffffff; }
+#mask { position: absolute; left: 20px; top: 10px; width: 160px; height: 80px;
+  background: linear-gradient(90deg, #1d4ed8, #dc2626);
+  -webkit-mask-image: linear-gradient(180deg, transparent 0, #000 30%, #000 100%);
+  mask-image: linear-gradient(180deg, transparent 0, #000 30%, #000 100%); }
+#mask .t { display: inline-block; font: 18px Helvetica; color: #ffffff;
+  transform: rotate(18deg); transform-origin: 0 0; }
+#blur { position: absolute; left: 200px; top: 10px; width: 100px; height: 80px;
+  background: linear-gradient(90deg, #059669, #f59e0b); filter: blur(1px); }
+#blur .t { display: inline-block; font: 16px Helvetica; color: #ffffff; transform: scale(1.6);
+  transform-origin: 0 0; }
+#canvasbox { position: absolute; left: 20px; top: 110px; width: 160px; height: 70px;
+  background: #111827; filter: blur(1px); }
+#canvasbox canvas { position: absolute; left: 20px; top: 10px; width: 100px; height: 50px;
+  transform: rotate(15deg); transform-origin: 0 0; }
+</style></head><body>
+<div id="mask"><span class="t">Rotated</span></div>
+<div id="blur"><span class="t">Scaled</span></div>
+<div id="canvasbox"><canvas id="cv" width="100" height="50"></canvas></div>
+<script>
+const ctx = (document.getElementById("cv") as HTMLCanvasElement).getContext("2d")!;
+ctx.fillStyle = "#7c3aed";
+ctx.fillRect(0, 0, 100, 50);
+ctx.fillStyle = "#fbbf24";
+ctx.fillRect(20, 10, 40, 30);
+</script>
+</body></html>`;
+
+{
+  const exe = buildPage("transformed", TRANSFORMED_PAGE);
+  const off = snapshot(exe, "transformed-off", false, false);
+  const on = snapshot(exe, "transformed-on", true, true);
+  const declined: Array<[string, number, number, number, number]> = [
+    ["rotated text in a mask", 40, 20, 320, 160],
+    ["rotated canvas in a blur", 40, 220, 320, 140],
+  ];
+  for (const [name, x, y, w, h] of declined) {
+    const d = diffRegion(off.image, on.image, x, y, w, h);
+    console.log(`# ${name}: differing=${d.differing} max=${d.max}/255 mean=${d.mean.toFixed(3)}`);
+    // A declined group is rastered by CoreGraphics through the scene's fallback span; the mask's
+    // alpha rounding there can move a channel by one level, so the rule is "within 1/255".
+    ok(`${name}: falls back to the replay`, d.max <= 1 && d.mean <= 0.05,
+       `${d.differing} differ, max ${d.max} at ${d.at}, mean ${d.mean.toFixed(3)}`);
+  }
+  {
+    // A uniform scale is lowered with its full transform: glyphs are rastered at the scaled
+    // device size, so the picture stays the replay's within the glyph budget (a wrong scale
+    // would move every glyph and show a far larger mean).
+    const d = diffRegion(off.image, on.image, 400, 20, 200, 160);
+    console.log(`# scaled text in a blur: differing=${d.differing} max=${d.max}/255 mean=${d.mean.toFixed(3)}`);
+    ok("scaled text in a blur: lowered within the glyph budget", d.differing > 0 && d.mean <= 1.2,
+       `${d.differing} differ, max ${d.max}, mean ${d.mean.toFixed(3)}`);
+  }
+  const reasons = on.stderr.match(/gpu_raster_decline: [^\n]*reason=(text-transform|canvas-transform|image-transform|clip-transform)/g) ?? [];
+  console.log(`# transformed declines: ${reasons.length} reported (${reasons[0] ?? "none"})`);
+  ok("transformed: the decline names the transform", reasons.length > 0, "no transform decline reported");
+}
+
+// 5. Nested groups of the same kind with later siblings: a mask inside a mask and a blur inside
+//    a blur, each followed by a sibling group. Every group must lower, and the later siblings
+//    must sample their own textures (a shifted slot would show the nested group's pixels).
+const NW = 320, NH = 200;
+const NESTED_PAGE = `<!doctype html><html><head><meta charset="utf-8">
+<meta name="native-window" content="width=${NW}, height=${NH}">
+<style>html, body { margin: 0; width: ${NW}px; height: ${NH}px; background: #ffffff; }
+.box { position: absolute; width: 140px; height: 70px; font: 16px Helvetica; color: #ffffff; }
+#m1 { left: 20px; top: 10px; background: linear-gradient(90deg, #1d4ed8, #dc2626);
+  -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 35%, #000 100%);
+  mask-image: linear-gradient(90deg, transparent 0, #000 35%, #000 100%); }
+#m1 .inner { position: absolute; left: 20px; top: 15px; width: 100px; height: 40px;
+  background: linear-gradient(180deg, #059669, #f59e0b);
+  -webkit-mask-image: linear-gradient(180deg, transparent 0, #000 45%, #000 100%);
+  mask-image: linear-gradient(180deg, transparent 0, #000 45%, #000 100%); }
+#m2 { left: 180px; top: 10px; background: linear-gradient(90deg, #0f766e, #7c3aed);
+  -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 40%, #000 100%);
+  mask-image: linear-gradient(90deg, transparent 0, #000 40%, #000 100%); }
+#b1 { left: 20px; top: 100px; background: linear-gradient(90deg, #1d4ed8, #dc2626);
+  filter: blur(1px); }
+#b1 .inner { position: absolute; left: 20px; top: 15px; width: 100px; height: 40px;
+  background: linear-gradient(180deg, #059669, #f59e0b); filter: blur(1.5px); }
+#b2 { left: 180px; top: 100px; background: linear-gradient(90deg, #0f766e, #7c3aed);
+  filter: blur(1px); }
+</style></head><body>
+<div class="box" id="m1"><div class="inner"></div></div>
+<div class="box" id="m2"><div style="position: absolute; left: 20px; top: 20px; width: 80px;
+  height: 30px; background: linear-gradient(90deg, #fbbf24, #ef4444)"></div></div>
+<div class="box" id="b1"><div class="inner"></div></div>
+<div class="box" id="b2">Sibling blur</div>
+</body></html>`;
+
+{
+  const exe = buildPage("nested", NESTED_PAGE);
+  const off = snapshot(exe, "nested-off", false, false);
+  const on = snapshot(exe, "nested-on", true, true);
+  const st = frameStats(on.stderr);
+  console.log(`# nested: draws=${st.draws} groups=${st.groups} fallbacks=${st.fallbacks} rasters=${st.rasters}`);
+  ok("nested: every group lowers", st.groups >= 4 && st.fallbacks === 0 && st.rasters === 0,
+     `${st.groups} groups, ${st.fallbacks} fallbacks, ${st.rasters} rasters`);
+  const regions: Array<[string, number, number, number, number]> = [
+    ["mask in mask", 40, 20, 280, 140],
+    ["sibling mask", 360, 20, 280, 140],
+    ["blur in blur", 40, 200, 280, 140],
+    ["sibling blur", 360, 200, 280, 140],
+  ];
+  for (const [name, x, y, w, h] of regions) {
+    const d = diffRegion(off.image, on.image, x, y, w, h);
+    console.log(`# ${name}: differing=${d.differing} max=${d.max}/255 mean=${d.mean.toFixed(3)}`);
+    ok(`${name}: within the blur budget of the replay`, d.max <= 42 && d.mean <= 1.2,
+       `max ${d.max}/255, mean ${d.mean.toFixed(3)}`);
+  }
+}
+
+// 6. Content that reaches a rounded clip's corner cannot be cut by the rect shortcut: the chunk
+//    must decline (and be rastered by the replay) rather than paint the corner square.
+const RW = 240, RH = 160;
+const ROUNDED_PAGE = `<!doctype html><html><head><meta charset="utf-8">
+<meta name="native-window" content="width=${RW}, height=${RH}">
+<style>html, body { margin: 0; width: ${RW}px; height: ${RH}px; background: #ffffff; }
+#r1 { position: absolute; left: 20px; top: 10px; width: 160px; height: 70px; border-radius: 24px;
+  overflow: hidden; }
+#r1 .fill { position: absolute; left: 0; top: 0; width: 160px; height: 70px;
+  background: linear-gradient(90deg, #1d4ed8, #dc2626); }
+#r2 { position: absolute; left: 20px; top: 90px; width: 160px; height: 60px; border-radius: 24px;
+  overflow: hidden; }
+#r2 .inner { position: absolute; left: 30px; top: 15px; width: 100px; height: 30px;
+  background: #059669; }
+</style></head><body>
+<div id="r1"><div class="fill"></div></div>
+<div id="r2"><div class="inner"></div></div>
+</body></html>`;
+
+{
+  const exe = buildPage("rounded", ROUNDED_PAGE);
+  const off = snapshot(exe, "rounded-off", false, false);
+  const on = snapshot(exe, "rounded-on", true, true);
+  const regions: Array<[string, number, number, number, number]> = [
+    ["rounded corner content", 40, 20, 320, 140],
+    ["interior content under a rounded clip", 40, 180, 320, 120],
+  ];
+  for (const [name, x, y, w, h] of regions) {
+    const d = diffRegion(off.image, on.image, x, y, w, h);
+    console.log(`# ${name}: differing=${d.differing} max=${d.max}/255 mean=${d.mean.toFixed(3)}`);
+    ok(`${name}: matches the replay`, d.max <= 1 && d.mean <= 0.05,
+       `${d.differing} differ, max ${d.max}, mean ${d.mean.toFixed(3)}`);
+  }
+  const reasons = on.stderr.match(/gpu_raster_decline: [^\n]*reason=clip-rounded/g) ?? [];
+  console.log(`# rounded declines: ${reasons.length} reported (${reasons[0] ?? "none"})`);
+  ok("rounded: the corner-reaching content declines", reasons.length > 0,
+     "no clip-rounded decline reported");
 }
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);

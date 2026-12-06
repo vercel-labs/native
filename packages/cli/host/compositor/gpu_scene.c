@@ -559,10 +559,14 @@ static int scene_text_pass(GpuScene *s, const Cmd *cmd, const SceneAffine *t, in
   if (want <= 0) { CFRelease(line); return 1; }
   GpuGlyph *room = scene_glyph_block(s, (int)want);
   if (room == NULL) { CFRelease(line); return 0; }
-  double x_css = x_local + t->tx / s->scale;
-  double baseline_css = (round(baseline_local * s->scale) + t->ty) / s->scale;
+  // The run is rastered at the uniform scale of the transform the text sits under, and its
+  // positions are baked into device pixels: a scaled chunk or group keeps its glyph size.
+  double scale = t->a;
+  if (!(scale > 0.0)) return 0;
+  double x_css = x_local + t->tx / scale;
+  double baseline_css = (round(baseline_local * scale) + t->ty) / scale;
   GpuTextRun run;
-  gpu_text_run_init(&run, g_gpu_text_fonts, &g_gpu_atlas, &g_gpu_text_raster, s->scale, color,
+  gpu_text_run_init(&run, g_gpu_text_fonts, &g_gpu_atlas, &g_gpu_text_raster, scale, color,
                     font_is_fake_bold(cmd->size, cmd->weight),
                     font_is_fake_italic(cmd->size, cmd->weight), room, (int)want);
   int added = gpu_text_add_line(&run, line, x_css, baseline_css);
@@ -651,6 +655,8 @@ static void scene_snap_rect(const SceneAffine *t, int transforms, double ph, dou
  *  was expressed (or painted nothing), 0 when the scene is full. */
 static int scene_chunk_gradient(GpuScene *s, const CompWalkChunk *c, const SceneAffine *t,
                                 const Cmd *cmd, int clip, double ph) {
+  // The tile is stored as an axis-aligned device box; a rotation or shear would become its bbox.
+  if (fabs(t->b) > 1e-9 || fabs(t->c) > 1e-9) return 0;
   gpu_u32 off = 0, count = 0;
   if (!scene_pack_stops(s, cmd->text, &off, &count)) return 1;
   double bx, by, bw, bh;
@@ -896,12 +902,79 @@ static int scene_replay_range(GpuScene *s, GpuMetal *gpu, CmdList *list, size_t 
     int n = 0, nq = 0, np = 0;
     switch (cmd->kind) {
       case CMD_TRANSFORM:
-      case CMD_CLIP: {
+      case CMD_CLIP:
+      case CMD_CLIP_ROUND: {
         if (states >= 64) return 0;
         tstack[states] = st.t;
         cstack[states] = st;
         states++;
-        if (cmd->kind == CMD_CLIP) {
+        if (cmd->kind == CMD_CLIP_ROUND) {
+          // The clip table holds rects. A rounded clip is exact as its rect when the ink it
+          // holds never reaches one of its rounded corners; the ink is measured over the
+          // clipped range, so a rounded ancestor around interior content still lowers.
+          if (fabs(st.t.b) > 1e-9 || fabs(st.t.c) > 1e-9 || fabs(st.t.a - st.t.d) > 1e-6 ||
+              !(st.t.a > 0.0)) {
+            g_scene_decline_reason = "clip-transform";
+            g_scene_decline_kind = cmd->kind;
+            return 0;
+          }
+          size_t pop = 0;
+          int inner = 0;
+          for (size_t j = i + 1; j < end; j++) {
+            int k2 = list->cmds[j].kind;
+            if (k2 == CMD_CLIP || k2 == CMD_CLIP_ROUND) {
+              inner++;
+            } else if (k2 == CMD_UNCLIP) {
+              if (inner == 0) { pop = j; break; }
+              inner--;
+            }
+          }
+          if (pop == 0) {
+            g_scene_decline_reason = "clip-rounded";
+            g_scene_decline_kind = cmd->kind;
+            return 0;
+          }
+          double rx0, ry0, rx1, ry1;
+          scene_point(&st.t, cmd->x, cmd->y, &rx0, &ry0);
+          double ax, ay;
+          scene_point(&st.t, cmd->x + cmd->w, cmd->y, &ax, &ay);
+          rx1 = ax; ry1 = ay;
+          scene_point(&st.t, cmd->x, cmd->y + cmd->h, &ax, &ay);
+          rx0 = fmin(rx0, ax); ry0 = fmin(ry0, ay);
+          rx1 = fmax(rx1, ax); ry1 = fmax(ry1, ay);
+          scene_point(&st.t, cmd->x + cmd->w, cmd->y + cmd->h, &ax, &ay);
+          rx0 = fmin(rx0, ax); ry0 = fmin(ry0, ay);
+          rx1 = fmax(rx1, ax); ry1 = fmax(ry1, ay);
+          double r = cmd->radius * st.t.a;
+          if (r > (rx1 - rx0) * 0.5) r = (rx1 - rx0) * 0.5;
+          if (r > (ry1 - ry0) * 0.5) r = (ry1 - ry0) * 0.5;
+          InkBox ink;
+          ink.x0 = ink.y0 = ink.x1 = ink.y1 = 0.0;
+          ink.any = 0;
+          ink.full = 0;
+          CGAffineTransform m = CGAffineTransformMake(st.t.a, st.t.b, st.t.c, st.t.d, st.t.tx, st.t.ty);
+          ink_range(&ink, list, i + 1, pop, m, 0);
+          int reaches = ink.full;
+          if (!reaches && ink.any && r > 0.0) {
+            reaches = (ink.x0 < rx0 + r && ink.x1 > rx0 && ink.y0 < ry0 + r && ink.y1 > ry0) ||
+                      (ink.x0 < rx1 && ink.x1 > rx1 - r && ink.y0 < ry0 + r && ink.y1 > ry0) ||
+                      (ink.x0 < rx0 + r && ink.x1 > rx0 && ink.y0 < ry1 && ink.y1 > ry1 - r) ||
+                      (ink.x0 < rx1 && ink.x1 > rx1 - r && ink.y0 < ry1 && ink.y1 > ry1 - r);
+          }
+          if (reaches) {
+            g_scene_decline_reason = "clip-rounded";
+            g_scene_decline_kind = cmd->kind;
+            return 0;
+          }
+        }
+        if (cmd->kind == CMD_CLIP || cmd->kind == CMD_CLIP_ROUND) {
+          // The clip is kept as a device rect: a rotated or sheared clip would become its bbox
+          // and over-clip, so such a group declines to the replay.
+          if (fabs(st.t.b) > 1e-9 || fabs(st.t.c) > 1e-9) {
+            g_scene_decline_reason = "clip-transform";
+            g_scene_decline_kind = cmd->kind;
+            return 0;
+          }
           double x0 = cmd->x, y0 = cmd->y;
           double x1 = cmd->x + cmd->w, y1 = cmd->y + cmd->h;
           double px, py;
@@ -935,8 +1008,11 @@ static int scene_replay_range(GpuScene *s, GpuMetal *gpu, CmdList *list, size_t 
       case CMD_MASK_PUSH: {
         size_t after = i;
         if (!scene_mask_group(s, gpu, list, i, end, st, depth, &after)) {
-          g_scene_decline_reason = "mask-group";
-          g_scene_decline_kind = CMD_MASK_PUSH;
+          // Keep the reason and command the group's own replay recorded when it has one.
+          if (g_scene_decline_reason == NULL) {
+            g_scene_decline_reason = "mask-group";
+            g_scene_decline_kind = CMD_MASK_PUSH;
+          }
           return 0;
         }
         i = after;
@@ -945,14 +1021,15 @@ static int scene_replay_range(GpuScene *s, GpuMetal *gpu, CmdList *list, size_t 
       case CMD_EFFECT_PUSH: {
         size_t after = i;
         if (!scene_effect_group(s, gpu, list, i, end, st, depth, &after)) {
-          g_scene_decline_reason = "effect-group";
-          g_scene_decline_kind = CMD_EFFECT_PUSH;
+          if (g_scene_decline_reason == NULL) {
+            g_scene_decline_reason = "effect-group";
+            g_scene_decline_kind = CMD_EFFECT_PUSH;
+          }
           return 0;
         }
         i = after;
         continue;
       }
-      case CMD_CLIP_ROUND:
       case CMD_CLIP_POLY:
       case CMD_CLIP_ELLIPSE:
       case CMD_CLIP_SHAPE:
@@ -962,6 +1039,10 @@ static int scene_replay_range(GpuScene *s, GpuMetal *gpu, CmdList *list, size_t 
       case CMD_PERSPECTIVE_POP:
         g_scene_decline_reason = "shape-or-perspective";
         g_scene_decline_kind = cmd->kind;
+        if (gpu_raster_stats()) {
+          fprintf(stderr, "native: gpu_raster_decline: unsupported kind=%d at=%zu depth=%d\n",
+                  cmd->kind, i, depth);
+        }
         return 0; // rounded clips wait for their own pass
       case CMD_LAYER_REF: {
         if (depth >= 8 || cmd->layer < 0 || cmd->layer >= g_layer_count) return 0;
@@ -1013,9 +1094,14 @@ static int scene_replay_range(GpuScene *s, GpuMetal *gpu, CmdList *list, size_t 
         if (!gpu_scene_shadow(s, cmd, &st.t, st.transformed, clip, (uint32_t)xf, ph)) return 0;
         break;
       case CMD_IMAGE: {
+        if (fabs(st.t.b) > 1e-9 || fabs(st.t.c) > 1e-9) {
+          g_scene_decline_reason = "image-transform";
+          g_scene_decline_kind = cmd->kind;
+          return 0;
+        }
         int tw = 0, th = 0;
         int tex = scene_image_texture(b, cmd->image, &tw, &th);
-        if (tex < 0) continue;
+        if (tex < 0) continue; // not decoded yet, as the CG path paints nothing
         SceneSlice slice = scene_slice(tw, th, cmd->sx, cmd->sy, cmd->sw, cmd->sh);
         if (!(slice.uv[2] > slice.uv[0]) || !(slice.uv[3] > slice.uv[1])) continue;
         double dx, dy, dw, dh;
@@ -1025,10 +1111,21 @@ static int scene_replay_range(GpuScene *s, GpuMetal *gpu, CmdList *list, size_t 
         break;
       }
       case CMD_CANVAS: {
+        if (fabs(st.t.b) > 1e-9 || fabs(st.t.c) > 1e-9) {
+          g_scene_decline_reason = "canvas-transform";
+          g_scene_decline_kind = cmd->kind;
+          return 0;
+        }
         CompRect src;
         int flags = 0;
         int tex = canvas_texture(b, cmd, &src, &flags);
-        if (tex < 0) continue;
+        if (tex < 0) {
+          // No texture to sample (a WebGL canvas without IOSurfaces, NATIVE_GL_SURFACE=0, or a
+          // canvas whose texture could not be made): the canvas is not empty, it is only not
+          // drawable here. Decline the chunk so its CoreGraphics raster draws the canvas bitmap,
+          // as the compositor's own external chunk path does; skipping it would lose the canvas.
+          return 0;
+        }
         double dx0 = 0, dy0 = 0, dx1 = 0, dy1 = 0;
         double xs[2] = {cmd->x, cmd->x + cmd->w}, ys[2] = {cmd->y, cmd->y + cmd->h};
         for (int k = 0; k < 4; k++) {
@@ -1045,14 +1142,22 @@ static int scene_replay_range(GpuScene *s, GpuMetal *gpu, CmdList *list, size_t 
         gpu_u32 gflags = (gpu_u32)(flags & (GPU_IMAGE_PREMULTIPLY | GPU_IMAGE_OPAQUE |
                                             GPU_IMAGE_LINEAR));
         if (cmd->smooth) gflags |= GPU_IMAGE_LINEAR;
+        // The canvas writes this texture again on its next present, so the frame that samples it
+        // is recorded: before the host overwrites the buffer, gpu_raster_wait_texture waits for it.
+        gflags |= GPU_IMAGE_TRACKED;
         if (!scene_media_image(s, tex, dx0, dy0, dx1 - dx0, dy1 - dy0, &slice, gflags,
                                cmd->size, clip)) return 0;
         break;
       }
       case CMD_VIDEO: {
+        if (fabs(st.t.b) > 1e-9 || fabs(st.t.c) > 1e-9) {
+          g_scene_decline_reason = "video-transform";
+          g_scene_decline_kind = cmd->kind;
+          return 0;
+        }
         int tw = 0, th = 0;
         int tex = scene_video_texture(gpu, b, cmd, &tw, &th);
-        if (tex < 0) continue;
+        if (tex < 0) continue; // no frame yet, as the CG path paints nothing
         SceneSlice slice = scene_slice(tw, th, 0, 0, 0, 0);
         double dx, dy, dw, dh;
         scene_snap_rect(&st.t, st.transformed, ph, cmd->x, cmd->y, cmd->w, cmd->h, &dx, &dy, &dw, &dh);
@@ -1071,6 +1176,15 @@ static int scene_replay_range(GpuScene *s, GpuMetal *gpu, CmdList *list, size_t 
       }
       case CMD_TEXT:
       case CMD_TEXT_SHADOW: {
+        // Glyphs are baked into device pixels at the transform's uniform scale, so a rotation or
+        // shear inside a replayed group cannot be expressed: the group declines to the replay,
+        // where CoreGraphics applies the full transform. A uniform scale of its own is lowered.
+        if (fabs(st.t.b) > 1e-9 || fabs(st.t.c) > 1e-9 || fabs(st.t.a - st.t.d) > 1e-6 ||
+            !(st.t.a > 0.0)) {
+          g_scene_decline_reason = "text-transform";
+          g_scene_decline_kind = cmd->kind;
+          return 0;
+        }
         int before_glyphs = s->glyph_count, before_draws = s->draw_count;
         if (!scene_text_cmd(s, cmd, &st.t, clip)) {
           s->glyph_count = before_glyphs;
@@ -1285,6 +1399,8 @@ static int scene_effect_group(GpuScene *s, GpuMetal *gpu, CmdList *list, size_t 
 /** Lowers a chunk's commands to GPU primitives, replaying the transform and clip state inside the
  *  range. Answers 1 when every command was expressed (0 = the chunk must fall back). */
 static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, int pw, int ph) {
+  g_scene_decline_reason = NULL;
+  g_scene_decline_kind = 0;
   CmdList *list = c->list_id < 0 ? &g_root
                                 : (c->list_id < g_layer_count ? &g_layers[c->list_id].list : NULL);
   if (list == NULL || c->count <= 0) {
@@ -1294,16 +1410,39 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
   size_t first = (size_t)c->first, end = first + (size_t)c->count;
   if (end > list->count) return 0;
   SceneAffine t = {c->m.m[0], c->m.m[1], c->m.m[4], c->m.m[5], c->m.m[12], c->m.m[13]};
-  if (!scene_uniform_scale(&t, s->scale)) {
+  if (fabs(t.b) > 1e-9 || fabs(t.c) > 1e-9 || fabs(t.a - t.d) > 1e-6 || !(t.a > 0.0)) {
     g_scene_decline_reason = "transform";
+    if (gpu_raster_stats()) {
+      fprintf(stderr, "native: gpu_raster_decline: transform a=%.6f b=%.6f c=%.6f d=%.6f scale=%.6f list=%d first=%d\n",
+              t.a, t.b, t.c, t.d, s->scale, c->list_id, c->first);
+    }
     return 0;
   }
   double cx0 = 0, cy0 = 0, cx1 = pw, cy1 = ph;
   for (int k = 0; k < c->clip_count; k++) {
     const CompWalkClip *cl = &c->clips[k];
     if (cl->r > 0) {
-      g_scene_decline_reason = "clip-rounded";
-      return 0;
+      // The walk carries a rounded clip's radius; the GPU clip table holds rects. The rect is
+      // exact for this chunk when the chunk's own paint box misses all four rounded corner
+      // squares, which is the common case for a rounded ancestor around interior content.
+      CompRect box = chunk_region(c, &c->m, pw, ph);
+      double x0 = cl->x, y0 = cl->y, x1 = cl->x + cl->w, y1 = cl->y + cl->h;
+      double r = cl->r;
+      if (r > (x1 - x0) * 0.5) r = (x1 - x0) * 0.5;
+      if (r > (y1 - y0) * 0.5) r = (y1 - y0) * 0.5;
+      double b0 = box.x, c0 = box.y, b1 = box.x + box.w, c1 = box.y + box.h;
+      int hits = (b0 < x0 + r && b1 > x0 && c0 < y0 + r && c1 > y0) ||
+                 (b0 < x1 && b1 > x1 - r && c0 < y0 + r && c1 > y0) ||
+                 (b0 < x0 + r && b1 > x0 && c0 < y1 && c1 > y1 - r) ||
+                 (b0 < x1 && b1 > x1 - r && c0 < y1 && c1 > y1 - r);
+      if (hits) {
+        g_scene_decline_reason = "clip-rounded";
+        if (gpu_raster_stats()) {
+          fprintf(stderr, "native: gpu_raster_decline: clip-rounded r=%.2f clip=%.1f,%.1f,%.1f,%.1f box=%.1f,%.1f,%.1f,%.1f list=%d first=%d\n",
+                  cl->r, x0, y0, x1 - x0, y1 - y0, b0, c0, b1 - b0, c1 - c0, c->list_id, c->first);
+        }
+        return 0;
+      }
     }
     double x0 = cl->x > cx0 ? cl->x : cx0;
     double y0 = cl->y > cy0 ? cl->y : cy0;
@@ -1385,7 +1524,7 @@ static int scene_chunk_media(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c,
   const Cmd *cmd = &list->cmds[c->first];
   if (cmd->kind != CMD_CANVAS && cmd->kind != CMD_VIDEO) return 0;
   SceneAffine t = {c->m.m[0], c->m.m[1], c->m.m[4], c->m.m[5], c->m.m[12], c->m.m[13]};
-  if (!scene_uniform_scale(&t, s->scale)) return 0;
+  if (fabs(t.b) > 1e-9 || fabs(t.c) > 1e-9 || fabs(t.a - t.d) > 1e-6 || !(t.a > 0.0)) return 0;
   double cx0 = 0, cy0 = 0, cx1 = pw, cy1 = ph;
   for (int k = 0; k < c->clip_count; k++) {
     const CompWalkClip *cl = &c->clips[k];
@@ -1740,9 +1879,12 @@ int gpu_scene_build(GpuScene *s, GpuMetal *gpu, double scale, int pw, int ph, ui
   // A page the nested walk can't split (an opacity group over several chunks, a filter group)
   // still gives a paint-ordered chunk list from the grouped walk; chunks holding state replay
   // through the fallback bridge, and the rest can use GPU primitives.
-  if (!comp_walk_nested(&METAL_CHUNK_SOURCE, NULL, scale, &walk) &&
-      !(compositor_grouped_fallback() &&
-        comp_walk_grouped(&METAL_CHUNK_SOURCE, NULL, scale, &walk))) return 0;
+  int nested_walk = comp_walk_nested(&METAL_CHUNK_SOURCE, NULL, scale, &walk);
+  if (!nested_walk && gpu_raster_stats()) {
+    fprintf(stderr, "native: gpu_raster_decline: walk=grouped\n");
+  }
+  if (!nested_walk && !(compositor_grouped_fallback() &&
+                        comp_walk_grouped(&METAL_CHUNK_SOURCE, NULL, scale, &walk))) return 0;
   int ok = 1;
   for (int i = 0; i < walk.count; i++) {
     const CompWalkChunk *c = &walk.chunks[i];
@@ -1815,6 +1957,14 @@ int gpu_raster_frame(int target, double scale, int pw, int ph) {
   return 1;
 }
 
+/** Waits until a GPU raster frame still sampling `tex` has completed, so the host can write that
+ *  texture again (a canvas's next present or upload, or a texture it is about to destroy). The
+ *  raster frames record their tracked reads in GpuMetal, apart from the compositor backend's
+ *  own waits, so the canvas paths call this as well as mt_tex_wait_idle. */
+static void gpu_raster_wait_texture(int tex) {
+  if (g_gpu_metal != NULL && tex >= 0) gpu_metal_wait_texture(g_gpu_metal, tex);
+}
+
 int gpu_raster_frame_stage(void *texture, double scale, int pw, int ph) {
   if (!gpu_raster_on() || texture == NULL || pw <= 0 || ph <= 0) return 0;
   CompBackend *b = window_backend();
@@ -1826,12 +1976,6 @@ int gpu_raster_frame_stage(void *texture, double scale, int pw, int ph) {
   if (g_gpu_metal == NULL) return 0;
   gpu_metal_set_stage_texture(g_gpu_metal, texture);
   return gpu_raster_frame(-1, scale, pw, ph);
-}
-
-/** Waits until a GPU raster frame still sampling `tex` has completed, so the host can write that
- *  texture again (a canvas's next present or upload, or a texture it is about to destroy). */
-static void gpu_raster_wait_texture(int tex) {
-  if (g_gpu_metal != NULL && tex >= 0) gpu_metal_wait_texture(g_gpu_metal, tex);
 }
 
 void gpu_raster_shutdown(void) {
