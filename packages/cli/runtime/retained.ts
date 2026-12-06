@@ -41,6 +41,9 @@ export const retained = {
   /** Commands the paint walk emitted that a recorded range can't hold (they name a layer, a
    *  canvas or an edit a later frame makes in place). */
   specials: 0,
+  /** The frame a subtree stamp was last made in, or -1: when it predates the presented list no
+   *  box above a replayed one can hold a newer stamp. */
+  subtreeStampFrame: -1,
 };
 
 /** Starts a frame: the clock moves before anything can change or paint. */
@@ -66,6 +69,7 @@ export function stampDirty(node: Node): void {
  *  below it records again too, through the subtree stamp the walk carries down. */
 export function stampSubtree(node: Node): void {
   node.subtreeDirtyAt = retained.frame;
+  retained.subtreeStampFrame = retained.frame;
   stampDirty(node);
 }
 

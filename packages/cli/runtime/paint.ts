@@ -2853,7 +2853,15 @@ let layerDepth = 0;
 /** Whether a box's recorded range can stand in for walking it this frame. */
 function canReplay(el: Node, x: number, y: number, parentOpacity: number, skipBg: boolean): boolean {
   if (el.paintCount <= 0 || el.paintEpoch !== retained.presentedEpoch) return false;
-  const dirty = el.dirtyAt > carriedSubtree ? el.dirtyAt : carriedSubtree;
+  let dirty = el.dirtyAt > carriedSubtree ? el.dirtyAt : carriedSubtree;
+  // A positioned box is painted by the stacking context that reaches it, not by the boxes between
+  // it and that context in the tree: the carried subtree stamp can miss one of its own ancestors
+  // (an inherited value restyled there). Consult that chain while a fresh stamp exists to find.
+  if (dirty < retained.presentedFrame && retained.subtreeStampFrame >= retained.presentedFrame) {
+    for (let p: Node | null = el.parentNode; p !== null; p = p.parentNode) {
+      if (p.subtreeDirtyAt > dirty) dirty = p.subtreeDirtyAt;
+    }
+  }
   if (dirty >= retained.presentedFrame) return false;
   return el.paintX === x && el.paintY === y && el.paintW === el.w && el.paintH === el.h &&
     el.paintOpacity === parentOpacity && el.paintBg === (skipBg ? 1 : 0) &&
