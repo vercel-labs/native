@@ -388,6 +388,28 @@ const REVIEW_PAGE = `<!doctype html><html><head><meta charset="utf-8">
     ok("rounded overflow clip in a mask: stays on the GPU", reasons.length === 0,
        `${reasons.length} clip-rounded declines: ${reasons[0] ?? ""}`);
   }
+  // (2b) A blurred child inside a rounded overflow clip: the filter reads the pixels just outside
+  //      the rounded arc and only the filtered result is clipped, as the replay draws it.
+  {
+    const BLUR_CLIP_PAGE = `<!doctype html><html><head><meta charset="utf-8">
+<meta name="native-window" content="width=460, height=340"><style>
+html, body { margin: 0; background: #f7f8fa; }
+#outer { position: absolute; left: 20px; top: 20px; width: 180px; height: 130px;
+  border-radius: 40px; overflow: hidden; }
+#child { position: absolute; left: -30px; top: -30px; width: 240px; height: 190px;
+  background-image: linear-gradient(135deg, #1d4ed8, #dc2626); filter: blur(8px); }
+</style></head><body><div id="outer"><div id="child"></div></div></body></html>`;
+    const exe = buildPage("blurclip", BLUR_CLIP_PAGE);
+    const off = snapshot(exe, "blurclip-off", false, true);
+    const on = snapshot(exe, "blurclip-on", true, true);
+    const d = diffRegion(off.image, on.image, 0, 0, 460, 360);
+    console.log(`# blurred child in a rounded clip: differing=${d.differing} max=${d.max}/255 mean=${d.mean.toFixed(3)}`);
+    ok("blurred child in a rounded clip: within the blur budget", d.max <= 42 && d.mean <= 1.2,
+       `${d.differing} differ, max ${d.max}, mean ${d.mean.toFixed(3)}`);
+    const reasons = on.stderr.match(/gpu_raster_decline: [^\n]*reason=clip-rounded/g) ?? [];
+    ok("blurred child in a rounded clip: stays on the GPU", reasons.length === 0,
+       `${reasons.length} clip-rounded declines: ${reasons[0] ?? ""}`);
+  }
   // (3) A blur group under a CSS scale blurs at the scaled device size.
   {
     const d = diffRegion(off.image, on.image, 20, 180, 384, 192);

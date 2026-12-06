@@ -1426,15 +1426,15 @@ static int scene_effect_group(GpuScene *s, GpuMetal *gpu, CmdList *list, size_t 
   int clip = gpu_scene_clip_curves(s, st.cx0, st.cy0, st.cx1, st.cy1, &st.curves);
   if (clip < 0) return 0;
   // The layer's own bitmap is the whole clip: its content can reach outside the page and the
-  // filtered result is clipped only where it composites.
+  // filtered result is clipped only where it composites. A rounded ancestor clip cuts the result
+  // after the filter, not the pixels that feed it: clipping the content here would take away the
+  // pixels just outside the arc that the blur pulls back in, so the sub-scene paints unclipped and
+  // the effect's own clip (with its curves) cuts the composite.
   RangeState sub = st;
   sub.t.tx -= bx;
   sub.t.ty -= by;
   sub.cx0 = 0; sub.cy0 = 0; sub.cx1 = bw; sub.cy1 = bh;
-  for (int k = 0; k < sub.curves.n; k++) {
-    sub.curves.c[k].x -= bx;
-    sub.curves.c[k].y -= by;
-  }
+  sub.curves.n = 0;
   if (!scene_replay_range(cs, gpu, list, at + 1, pop, sub, bw, bh, depth + 1)) return 0;
   GpuEffect *e;
   GpuDraw *d;

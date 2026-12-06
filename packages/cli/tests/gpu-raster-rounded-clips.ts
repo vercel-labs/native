@@ -1,6 +1,7 @@
 // A rounded clip cuts every primitive in the chunk on the GPU: a gradient card, an image with a
 // 50% radius, nested rounded clips and per-corner radii all stay in the GPU scene instead of
-// falling back to CoreGraphics.
+// falling back to CoreGraphics. A reflected or half-turned clip cuts the corners the untransformed
+// box with the mirrored radii does.
 //   npm test
 
 import { spawnSync } from "node:child_process";
@@ -56,16 +57,21 @@ html, body { margin: 0; width: ${W}px; height: ${H}px; background: #f7f8fa;
 </body></html>`);
 writeFileSync(join(dir, "app.ts"), "console.log('ready');\n");
 
-const exe = join(dir, "app");
-const build = spawnSync("node", ["compiler/cli.ts", "build", dir, "-o", exe], { encoding: "utf8" });
-if (build.status !== 0) {
-  console.error(build.stderr);
-  process.exit(1);
+function buildPage(pageDir: string): string {
+  const exe = join(pageDir, "app");
+  const build = spawnSync("node", ["compiler/cli.ts", "build", pageDir, "-o", exe], { encoding: "utf8" });
+  if (build.status !== 0) {
+    console.error(build.stderr);
+    process.exit(1);
+  }
+  return exe;
 }
+const exe = buildPage(dir);
 
-function shot(name: string, gpu: boolean): { rgba: Uint8Array; w: number; h: number; stderr: string } {
-  const png = join(dir, `${name}.png`);
-  const r = spawnSync(exe, [], { encoding: "utf8", env: {
+function shot(app: string, pageDir: string, name: string, gpu: boolean):
+    { rgba: Uint8Array; w: number; h: number; stderr: string } {
+  const png = join(pageDir, `${name}.png`);
+  const r = spawnSync(app, [], { encoding: "utf8", env: {
     ...process.env, NATIVE_COMPOSITOR_LIVE: "1", NATIVE_SNAPSHOT_COMPOSITED: png,
     NATIVE_GPU_RASTER: gpu ? "1" : "0", NATIVE_GPU_RASTER_STATS: gpu ? "1" : "0",
   } });
@@ -77,8 +83,8 @@ function shot(name: string, gpu: boolean): { rgba: Uint8Array; w: number; h: num
   return { rgba: img.rgba, w: img.w, h: img.h, stderr: `${r.stdout}${r.stderr}` };
 }
 
-const replay = shot("replay", false);
-const gpu = shot("gpu", true);
+const replay = shot(exe, dir, "replay", false);
+const gpu = shot(exe, dir, "gpu", true);
 ok("both pictures have the same size", replay.w === gpu.w && replay.h === gpu.h,
   `${replay.w}x${replay.h} vs ${gpu.w}x${gpu.h}`);
 const scale = replay.w / W;
@@ -149,6 +155,83 @@ const stats = /gpu_raster: draws=(\d+) instances=(\d+) fallbacks=(\d+)/.exec(gpu
 ok("the GPU rasterizer drew the page with no fallbacks",
   stats !== null && Number(stats[1]) > 0 && Number(stats[3]) === 0,
   stats === null ? "no raster stats" : stats[0]);
+
+// A reflection or a half turn around a rounded clip has to carry the corners across the axis with
+// the normalized box: the mirrored box is the same shape without the transform. The content is a
+// solid fill, symmetric under both flips, so only the corners can differ.
+{
+  const W2 = 560, H2 = 140;
+  const dir2 = mkdtempSync(join(tmpdir(), "native-gpu-raster-rounded-mirror-"));
+  writeFileSync(join(dir2, "index.html"), `<!doctype html>
+<html><head><meta charset="utf-8"><meta name="native-window" content="width=${W2}, height=${H2}"><style>
+html, body { margin: 0; width: ${W2}px; height: ${H2}px; background: #f7f8fa; }
+.f { position: absolute; top: 20px; width: 100px; height: 70px; }
+.b { position: relative; width: 100px; height: 70px; box-sizing: border-box;
+  border: 1px solid #224466; overflow: hidden; }
+/* A solid interior: symmetric under both flips, and drawn the same way by both rasterisers, so
+   a difference is the clip's corner and nothing else. */
+.g { position: absolute; inset: 0; background: #88aacc; }
+#mir { left: 20px; transform: scaleX(-1); }
+#mir-ref { left: 160px; }
+#turn { left: 300px; transform: rotate(180deg); }
+#turn-ref { left: 440px; }
+#mir .b, #turn .b { border-radius: 30px 5px 10px 0; }
+#mir-ref .b { border-radius: 5px 30px 0 10px; }
+#turn-ref .b { border-radius: 10px 0 30px 5px; }
+</style></head><body>
+<div id="mir" class="f"><div class="b"><div class="g"></div></div></div>
+<div id="mir-ref" class="f"><div class="b"><div class="g"></div></div></div>
+<div id="turn" class="f"><div class="b"><div class="g"></div></div></div>
+<div id="turn-ref" class="f"><div class="b"><div class="g"></div></div></div>
+</body></html>`);
+  writeFileSync(join(dir2, "app.ts"), "console.log('ready');\n");
+  const exe2 = buildPage(dir2);
+  const off2 = shot(exe2, dir2, "replay", false);
+  const on2 = shot(exe2, dir2, "gpu", true);
+  const s2 = off2.w / W2;
+  const crop = (img: { rgba: Uint8Array; w: number }, cssX: number) => ({
+    img, x: Math.round(cssX * s2), y: Math.round(20 * s2),
+    w: Math.round(100 * s2), h: Math.round(70 * s2),
+  });
+  const versus = (a: ReturnType<typeof crop>, b: ReturnType<typeof crop>, flipX: boolean, flipY: boolean,
+                  imgA: { rgba: Uint8Array; w: number }, imgB: { rgba: Uint8Array; w: number }) => {
+    let max = 0, total = 0;
+    for (let y = 0; y < a.h; y++) {
+      for (let x = 0; x < a.w; x++) {
+        const o = ((a.y + y) * imgA.w + a.x + x) * 4;
+        const bx = b.x + (flipX ? a.w - 1 - x : x), by = b.y + (flipY ? a.h - 1 - y : y);
+        const n = (by * imgB.w + bx) * 4;
+        for (let c = 0; c < 3; c++) {
+          const d = Math.abs(imgA.rgba[o + c] - imgB.rgba[n + c]);
+          if (d > max) max = d;
+          total += d;
+        }
+      }
+    }
+    return { max, mean: total / (a.w * a.h * 3) };
+  };
+  // The device corners a reflected box shows are the element's mirrored radii, which is exactly
+  // the untransformed reference box: the two must paint the same pixels without any extra flip.
+  const A = crop(on2, 20), B = crop(on2, 160), C = crop(on2, 300), D = crop(on2, 440);
+  const mirror = versus(A, B, false, false, on2, on2);
+  ok("a reflected rounded clip cuts its mirror's corners", mirror.max <= 40 && mirror.mean <= 0.05,
+    `max ${mirror.max}/255, mean ${mirror.mean.toFixed(3)}`);
+  const turn = versus(C, D, false, false, on2, on2);
+  ok("a half-turned rounded clip cuts its counterpart's corners", turn.max <= 40 && turn.mean <= 0.05,
+    `max ${turn.max}/255, mean ${turn.mean.toFixed(3)}`);
+  // And each transformed box agrees with the replay's drawing of it.
+  let worstBox = 0, worstMean = 0;
+  for (const [name, cssX] of [["mirror", 20], ["mirror ref", 160], ["half turn", 300], ["half-turn ref", 440]] as const) {
+    const d = versus(crop(on2, cssX), crop(off2, cssX), false, false, on2, off2);
+    if (d.max > worstBox) worstBox = d.max;
+    if (d.mean > worstMean) worstMean = d.mean;
+    console.log(`# ${name}: max ${d.max}/255 mean ${d.mean.toFixed(3)} against the replay`);
+  }
+  ok("every transformed box matches the replay", worstBox <= 40 && worstMean <= 0.05,
+    `worst max ${worstBox}/255, mean ${worstMean.toFixed(3)} (in ${dir2})`);
+  const declined2 = on2.stderr.split("\n").filter((l) => l.includes("gpu_raster_decline: clip-rounded"));
+  ok("no mirrored chunk declined for its rounded clip", declined2.length === 0, declined2.slice(0, 2).join(" | "));
+}
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);
