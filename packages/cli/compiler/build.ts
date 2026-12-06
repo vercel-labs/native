@@ -1562,7 +1562,7 @@ export function canvasFeatureSources(
   htmlPath: string,
   sources: string,
   handlers: readonly { code: string }[],
-  scripts: readonly { text: string }[],
+  scripts: readonly { text: string; path: string | null }[],
 ): { html: string; code: string; complete: boolean } {
   let html = "";
   let complete = true;
