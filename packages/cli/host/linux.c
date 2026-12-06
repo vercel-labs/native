@@ -3083,13 +3083,20 @@ void host_damage_begin(uint32_t background, const uint8_t *rects, size_t n) {
 
 static void verify_capture_full(double width, double height);
 static int verify_enabled(void);
+/** The picture the last full frame left, for a damaged frame to patch (see the damage section). */
+static void picture_keep_full(double width, double height);
+static void picture_patch_damaged(double width, double height);
+static int picture_ready(void);
 
-/** The headless host has no window: presenting only keeps the verification's previous frame. */
+/** The headless host has no window: presenting keeps the verification's previous frame and the
+ *  picture a later damaged frame patches over. */
 void host_present(double width, double height) {
   if (verify_enabled()) verify_capture_full(width, height);
+  picture_keep_full(width, height);
 }
 
-/** The headless host has no compositor, so damage-limited frames reach it as flat lists. */
+/** The headless host has no compositor, but it keeps the picture of its last full frame, so a
+ *  damage-limited frame still patches instead of painting the page again. */
 int32_t host_compositor_on(void) { return 0; }
 
 /** The headless host has no retained window: a composite frame's display list is only replayed
@@ -3101,12 +3108,12 @@ void host_present_region(const uint8_t *rects, size_t n, double width, double he
   (void)height;
 }
 
-/** The headless host has no window: the damaged list is only ever replayed into a snapshot. */
+/** Composes a damaged list over the picture the last full frame left, so the next snapshot shows
+ *  the whole frame rather than the damaged regions alone. */
 void host_present_damage(const uint8_t *rects, size_t n, double width, double height) {
   (void)rects;
   (void)n;
-  (void)width;
-  (void)height;
+  picture_patch_damaged(width, height);
 }
 
 /** The number of layers the last frame recorded. */
@@ -6075,6 +6082,82 @@ static cairo_surface_t *damage_raster(double width, double height) {
   return surface;
 }
 
+// ---------------------------------------------------------------------------
+// The retained picture
+//
+// A host without a compositor still presents a frame: the picture the last full frame left is
+// kept when a damaged frame asks for it, the damaged list is replayed over a copy of it, and a
+// snapshot that follows shows that composed frame rather than the damaged regions alone.
+
+static cairo_surface_t *g_pic = NULL;
+static int g_pic_damaged = 0;
+
+static int picture_ready(void) { return g_pic != NULL; }
+
+static void picture_keep_full(double width, double height) {
+  int pw = (int)ceil(width), ph = (int)ceil(height);
+  if (pw <= 0 || ph <= 0 || pw > 16384 || ph > 16384) return;
+  cairo_surface_t *surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, pw, ph);
+  if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
+    cairo_surface_destroy(surface);
+    return;
+  }
+  cairo_t *cr = cairo_create(surface);
+  if (cairo_status(cr) != CAIRO_STATUS_SUCCESS) {
+    cairo_destroy(cr);
+    cairo_surface_destroy(surface);
+    return;
+  }
+  // The same replay a snapshot takes, so the picture is the frame the paint recorded.
+  double saved = g_scale;
+  g_scale = 1;
+  Replay r;
+  replay(&r, cr, surface, width, height);
+  g_scale = saved;
+  cairo_destroy(cr);
+  cairo_surface_flush(surface);
+  if (g_pic != NULL) cairo_surface_destroy(g_pic);
+  g_pic = surface;
+  g_pic_damaged = 0;
+}
+
+static void picture_patch_damaged(double width, double height) {
+  int want_w = (int)ceil(width), want_h = (int)ceil(height);
+  if (g_pic == NULL) return;
+  if (cairo_image_surface_get_width(g_pic) != want_w ||
+      cairo_image_surface_get_height(g_pic) != want_h) return;
+  cairo_surface_t *next = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, want_w, want_h);
+  if (cairo_surface_status(next) != CAIRO_STATUS_SUCCESS) {
+    cairo_surface_destroy(next);
+    return;
+  }
+  cairo_t *cr = cairo_create(next);
+  if (cairo_status(cr) != CAIRO_STATUS_SUCCESS) {
+    cairo_destroy(cr);
+    cairo_surface_destroy(next);
+    return;
+  }
+  // Start from the picture the last frame left, then replay just the damaged list over it: the
+  // list holds the damaged commands under their clip and no background fill.
+  cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+  cairo_set_source_surface(cr, g_pic, 0, 0);
+  cairo_paint(cr);
+  cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+  double saved = g_scale;
+  LayerRaster *saved_rasters = g_rasters;
+  g_rasters = NULL;
+  g_scale = 1;
+  Replay r;
+  replay(&r, cr, next, width, height);
+  g_scale = saved;
+  g_rasters = saved_rasters;
+  cairo_destroy(cr);
+  cairo_surface_flush(next);
+  cairo_surface_destroy(g_pic);
+  g_pic = next;
+  g_pic_damaged = 1;
+}
+
 /** Keeps a full frame's pixels as the base a later damaged frame is replayed over. */
 static void verify_capture_full(double width, double height) {
   cairo_surface_t *surface = damage_raster(width, height);
@@ -6107,10 +6190,11 @@ void host_damage_reference(double width, double height) {
   cairo_surface_destroy(surface);
 }
 
-/** No chunked compositor on this host: a damaged frame paints fully instead of patching. */
+/** A damaged frame patches the picture the last full frame left; the first one after a full
+ *  frame asks for that picture to be kept, and the full paint it gets takes it. */
 int32_t host_damage_can_merge(const uint8_t *serials, size_t n, const uint8_t *rects, size_t m) {
   (void)serials; (void)n; (void)rects; (void)m;
-  return 0;
+  return picture_ready() ? 1 : 0;
 }
 
 int32_t host_verify_damage(const uint8_t *rects, size_t n, double width, double height) {
@@ -8281,7 +8365,21 @@ int32_t host_snapshot(const uint8_t *path, size_t path_len, double width, double
     return 0;
   }
   cairo_t *cr = cairo_create(surface);
-  if (cairo_status(cr) == CAIRO_STATUS_SUCCESS) {
+  int drew_picture = 0;
+  if (g_pic_damaged && g_pic != NULL &&
+      cairo_image_surface_get_width(g_pic) == (int)ceil(width) &&
+      cairo_image_surface_get_height(g_pic) == (int)ceil(height)) {
+    // The last frame was damage-limited: the host's kept picture is the frame, not the list.
+    cairo_save(cr);
+    cairo_identity_matrix(cr);
+    cairo_scale(cr, scale, scale);
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+    cairo_set_source_surface(cr, g_pic, 0, 0);
+    cairo_paint(cr);
+    cairo_restore(cr);
+    drew_picture = 1;
+  }
+  if (!drew_picture && cairo_status(cr) == CAIRO_STATUS_SUCCESS) {
     cairo_scale(cr, scale, scale);
     // The replay rounds text baselines and raster tiles to the bitmap's pixels, so it needs the
     // scale the bitmap is drawn at.
