@@ -115,6 +115,10 @@ typedef struct {
   // The last command buffer that sampled each GPU_IMAGE_TRACKED texture (a video frame or a
   // canvas), by backend texture id.
   NSMutableDictionary *readers;
+  // The command buffer being encoded, so a cancelled frame can drop the readers it registered
+  // before committing (an uncommitted reader would make a later canvas reuse wait forever).
+  id<MTLCommandBuffer> frameCb;
+  size_t groupBytesFrame;
 
   // The fallback cache: backend texture ids keyed by the span's content hash.
   NSMutableArray<NSNumber *> *fbKey;
@@ -1014,6 +1018,10 @@ static id<MTLTexture> gpu_group_texture(GpuMetal *m, int w, int h) {
  *  has taken this frame, so a column of equal lyric boxes does not make textures every frame. */
 static id<MTLTexture> gpu_pool_texture(GpuMetal *m, int w, int h) {
   if (m == nil || w <= 0 || h <= 0) return nil;
+  // A frame's group layers are capped as a whole: a page of many translucent elements must not
+  // pin a gigabyte of shared textures for the frame.
+  if (m->groupBytesFrame + (size_t)w * (size_t)h * 4u > 64u * 1024u * 1024u) return nil;
+  m->groupBytesFrame += (size_t)w * (size_t)h * 4u;
   for (NSUInteger i = 0; i < m->groupTexPool.count; i++) {
     GpuGroupTex *e = m->groupTexPool[i];
     if (e.w == w && e.h == h && e.lastFrame != m->frameSeq) {
@@ -1081,6 +1089,7 @@ int gpu_metal_draw_scene(GpuMetal *m, const GpuScene *scene, int target, int pw,
       (double)((scene->background >> 8) & 255u) / 255.0,
       (double)(scene->background & 255u) / 255.0);
   id<MTLCommandBuffer> cb = [m->queue commandBuffer];
+  m->frameCb = cb;
 
   // Mask groups: render the mask image and the content into their own textures first, then the
   // frame composites the content through the mask's alpha as one quad.

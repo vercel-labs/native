@@ -1261,6 +1261,12 @@ static int scene_mask_group(GpuScene *s, GpuMetal *gpu, CmdList *list, size_t at
   int bx = (int)floor(minx), by = (int)floor(miny);
   int bw = (int)ceil(maxx) - bx, bh = (int)ceil(maxy) - by;
   if (bw <= 0 || bh <= 0) { *after = pop; return 1; }
+  // The mask renders two full-size layers; the same 16 MP bitmap limit the filter path uses
+  // keeps a pathological mask from asking for gigabytes of shared textures.
+  if (bw > 8192 || bh > 8192 || (double)bw * bh > 16.0 * 1024.0 * 1024.0) {
+    g_scene_decline_reason = "mask-too-large";
+    return 0;
+  }
   RangeState sub = st;
   sub.t.tx -= bx;
   sub.t.ty -= by;
@@ -1385,7 +1391,12 @@ static int scene_effect_group(GpuScene *s, GpuMetal *gpu, CmdList *list, size_t 
   if (bw > 8192 || bh > 8192 || (double)bw * bh > 16.0 * 1024.0 * 1024.0) return 0;
   // The filter's sigma is in the element's CSS units; a CSS scale on the group changes the
   // device scale the blur runs at, so use the transform's uniform scale, not the display's.
-  double sigma = sigma_css * st.t.a;
+  // The filter's sigma is in the element's CSS units; the device scale is the magnitude of the
+  // transform's linear part, not its `a` entry (a 90-degree rotation has a == 0, a 180-degree one
+  // a negative). A non-uniform scale uses its geometric mean.
+  double mscale = sqrt(fabs(st.t.a * st.t.d - st.t.b * st.t.c));
+  if (!(mscale > 0.0)) mscale = 1.0;
+  double sigma = sigma_css * mscale;
   double reach = ceil(3.0 * sigma);
   if (reach > 128.0) return 0; // past the kernel the GPU blur carries
   if (!(alpha > 0.0)) { *after = pop; return 1; } // fully transparent: nothing to paint
