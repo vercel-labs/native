@@ -236,6 +236,45 @@ async function main(): Promise<void> {
   const played = (await decodeContext.startRendering()).getChannelData(0);
   ok("decode plays", near(played[1], 0.25, 1e-5), "v=" + n(played[1]));
 
+  // A file rate outside 3000..768000 is EncodingError, the range Chrome uses for a
+  // BaseAudioContext. A ~40 KB 1 Hz WAV must fail before the resampler expands it
+  // (20000 samples at 1 Hz into 48 kHz is about 3.8 GB); the clock must barely move.
+  function wavAt(rate: number, samples: number): Uint8Array {
+    const bytes = new Uint8Array(44 + samples * 2);
+    const put16 = (o: number, v: number) => { bytes[o] = v & 255; bytes[o + 1] = (v >> 8) & 255; };
+    const put32 = (o: number, v: number) => { put16(o, v & 65535); put16(o + 2, v >> 16); };
+    const text = (o: number, s: string) => { for (let i = 0; i < s.length; i++) bytes[o + i] = s.charCodeAt(i); };
+    text(0, "RIFF"); put32(4, 36 + samples * 2); text(8, "WAVE");
+    text(12, "fmt "); put32(16, 16); put16(20, 1); put16(22, 1); put32(24, rate);
+    put32(28, rate * 2); put16(32, 2); put16(34, 16);
+    text(36, "data"); put32(40, samples * 2);
+    return bytes;
+  }
+  const rateContext = new OfflineAudioContext(1, 8, 48000);
+  const rateClock = new AudioContext();
+  async function expectReject(name: string, rate: number, samples: number): Promise<void> {
+    const started = rateClock.currentTime;
+    let message = "";
+    try {
+      await rateContext.decodeAudioData(wavAt(rate, samples).buffer as ArrayBuffer);
+      message = "decoded";
+    } catch (error) {
+      message = String(error);
+    }
+    const elapsed = rateClock.currentTime - started;
+    ok(name, message.indexOf("EncodingError") >= 0 && elapsed < 0.5,
+      message + " elapsed=" + n(elapsed));
+  }
+  await expectReject("low-rate wav rejected", 1, 20000);
+  await expectReject("wav rate 2999 rejected", 2999, 8);
+  await expectReject("wav rate 768001 rejected", 768001, 8);
+  const inRange = await rateContext.decodeAudioData(wavAt(3000, 16).buffer as ArrayBuffer);
+  ok("in-range wav decodes", inRange.length === 256 && inRange.sampleRate === 48000 &&
+    inRange.numberOfChannels === 1, inRange.length + "/" + inRange.sampleRate);
+  const topRate = await rateContext.decodeAudioData(wavAt(768000, 16).buffer as ArrayBuffer);
+  ok("max wav rate decodes", topRate.length === 1 && topRate.sampleRate === 48000, String(topRate.length));
+  rateClock.close();
+
   // The compressed decoders, through fetch so the app's bundled file reaches decodeAudioData.
   const fileContext = new OfflineAudioContext(1, 1, 44100);
   const mp3 = await fileContext.decodeAudioData(await (await fetch("tone.mp3")).arrayBuffer());
@@ -486,6 +525,7 @@ if (build.status !== 0) {
 
 const run = spawnSync(exe, [], {
   encoding: "utf8",
+  timeout: 20000,
   env: { ...process.env, NATIVE_STEPS: "wait 2000" },
 });
 if (run.status !== 0) {

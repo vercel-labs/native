@@ -6,6 +6,7 @@
 // Every decoder produces planar float32 at the file's own rate; a buffer for a context with a
 // different rate is resampled linearly on the way in, as decodeAudioData specifies.
 
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -43,6 +44,30 @@ static void decoded_free(Decoded *d) {
   memset(d, 0, sizeof(*d));
 }
 
+/* BaseAudioContext accepts 3000 to 768000 Hz. Chrome rejects a file outside that
+   range with EncodingError instead of resampling it. */
+static int rate_in_range(double rate) {
+  return rate >= 3000.0 && rate <= 768000.0;
+}
+
+/* Decoded float samples, every channel together. Checked before a resample
+   allocation so a low-rate file cannot expand into gigabytes. 512 MiB is about
+   23 minutes of 48 kHz stereo, well above the suite's fixtures. */
+#define AUDIO_DECODE_MAX_BYTES ((size_t)512 * 1024 * 1024)
+
+/** The resampled frame count, or -1 when it would overflow or exceed the budget.
+ *  A short downsample still yields one frame, as the resampler did before the cap. */
+static int resample_frames(int frames, double from, double to, int channels, int *out_n) {
+  if (frames <= 0 || channels < 1 || channels > 2 || !(from > 0.0) || !(to > 0.0)) return -1;
+  double n = floor((double)frames * to / from + 0.5);
+  if (!(n <= (double)INT_MAX)) return -1;
+  if (n < 1.0) n = 1.0;
+  size_t count = (size_t)n;
+  if (count > AUDIO_DECODE_MAX_BYTES / ((size_t)channels * sizeof(float))) return -1;
+  *out_n = (int)count;
+  return 0;
+}
+
 // ---------------------------------------------------------------------------
 // WAV (RIFF/WAVE, PCM and IEEE float)
 
@@ -70,7 +95,7 @@ static int decode_wav(const uint8_t *data, size_t len, Decoded *out) {
     }
     pos += size + (size & 1);
   }
-  if (pcm == NULL || channels < 1 || channels > 2 || rate == 0) return -1;
+  if (pcm == NULL || channels < 1 || channels > 2 || !rate_in_range((double)rate)) return -1;
   int bytes = bits / 8;
   if (bytes <= 0) return -1;
   size_t frame_bytes = (size_t)bytes * (size_t)channels;
@@ -376,12 +401,13 @@ static int decode_any(const uint8_t *data, size_t len, Decoded *out) {
 }
 
 static float *resample_linear(const float *in, int frames, double from, double to, int *out_frames) {
-  if (frames <= 0) {
+  int n = 0;
+  /* Refuse one channel before malloc. The caller has already refused a total
+     that would not fit the budget, so this is the last check on the way in. */
+  if (resample_frames(frames, from, to, 1, &n) != 0) {
     *out_frames = 0;
     return NULL;
   }
-  int n = (int)floor((double)frames * to / from + 0.5);
-  if (n <= 0) n = 1;
   float *out = (float *)malloc((size_t)n * sizeof(float));
   if (out == NULL) {
     *out_frames = 0;
@@ -410,8 +436,18 @@ int32_t host_audio_decode(int32_t context_id, const uint8_t *data, size_t len) {
   float *right = decoded.right;
   int frames = decoded.frames;
   int channels = decoded.channels > 1 ? 2 : 1;
-  if (decoded.rate > 0 && fabs(decoded.rate - rate) > 0.5) {
+  /* Vorbis and the platform reader can name any rate. Reject the same range
+     Chrome rejects, before the shared resampler expands the buffer. */
+  if (!rate_in_range(decoded.rate)) {
+    decoded_free(&decoded);
+    return -1;
+  }
+  if (fabs(decoded.rate - rate) > 0.5) {
     int n = 0;
+    if (resample_frames(frames, decoded.rate, rate, channels, &n) != 0) {
+      decoded_free(&decoded);
+      return -1;
+    }
     left = resample_linear(decoded.left, frames, decoded.rate, rate, &n);
     if (right != NULL) right = resample_linear(decoded.right, frames, decoded.rate, rate, &n);
     if (left == NULL || (channels > 1 && right == NULL)) {
