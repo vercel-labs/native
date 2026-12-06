@@ -211,7 +211,25 @@ static GpuScene *scene_sub_scene(GpuScene *s) {
   return sub;
 }
 
+/** A rounded clip the GPU evaluates per fragment: its device box and per-corner radii (device
+ *  pixels, tl.x,tl.y,tr.x,tr.y,br.x,br.y,bl.x,bl.y). Up to two nested ones fit the clip table,
+ *  innermost first; a third keeps the chunk on the replay. */
+typedef struct {
+  double x, y, w, h;
+  float radii[8];
+} SceneClipCurve;
+
+typedef struct {
+  int n;
+  SceneClipCurve c[2];
+} SceneClipCurves;
+
 static int gpu_scene_clip(GpuScene *s, double x0, double y0, double x1, double y1);
+
+/** The same clip with the rounded corners it cuts: `curves` holds the innermost rounded clips
+ *  the range sits inside, in device pixels. */
+static int gpu_scene_clip_curves(GpuScene *s, double x0, double y0, double x1, double y1,
+                                 const SceneClipCurves *curves);
 
 /** Readies a sub-scene to render a group into a texture of w by h device pixels whose top-left is
  *  the group's box corner: its root transform is the device scale and its clip the whole texture,
@@ -239,7 +257,8 @@ static int scene_sub_init(GpuScene *sub, double scale, int w, int h) {
   return 1;
 }
 
-static int gpu_scene_clip(GpuScene *s, double x0, double y0, double x1, double y1) {
+static int gpu_scene_clip_curves(GpuScene *s, double x0, double y0, double x1, double y1,
+                                 const SceneClipCurves *curves) {
   // Disjoint nested clips intersect to an empty rect. Swapping its edges would turn it into a
   // visible box between the clips; a zero-area clip covers nothing, which is what empty means.
   if (x1 < x0 || y1 < y0) {
@@ -248,19 +267,43 @@ static int gpu_scene_clip(GpuScene *s, double x0, double y0, double x1, double y
   }
   x0 -= s->off_x; x1 -= s->off_x;
   y0 -= s->off_y; y1 -= s->off_y;
+  GpuClip tc;
+  memset(&tc, 0, sizeof(tc));
+  tc.rect[0] = (float)x0;
+  tc.rect[1] = (float)y0;
+  tc.rect[2] = (float)x1;
+  tc.rect[3] = (float)y1;
+  int n = curves != NULL ? curves->n : 0;
+  if (n > 2) return -1;
+  for (int i = 0; i < n; i++) {
+    const SceneClipCurve *q = &curves->c[i];
+    float *box = i == 0 ? tc.curve0_box : tc.curve1_box;
+    float *r0 = i == 0 ? tc.curve0_r0 : tc.curve1_r0;
+    float *r1 = i == 0 ? tc.curve0_r1 : tc.curve1_r1;
+    box[0] = (float)(q->x - s->off_x);
+    box[1] = (float)(q->y - s->off_y);
+    box[2] = (float)q->w;
+    box[3] = (float)q->h;
+    // The packing the fill shader already uses: r0 is the top row (tl, tr), r1 the bottom
+    // (br, bl), each (x, y) in that order.
+    r0[0] = q->radii[0]; r0[1] = q->radii[1]; r0[2] = q->radii[2]; r0[3] = q->radii[3];
+    r1[0] = q->radii[4]; r1[1] = q->radii[5]; r1[2] = q->radii[6]; r1[3] = q->radii[7];
+    if (i == 0) tc.curve0_mode = GPU_CLIP_CURVE_ROUNDED_RECT;
+    else tc.curve1_mode = GPU_CLIP_CURVE_ROUNDED_RECT;
+  }
+  // Two clips can share a rect and differ in their corners, so the whole slot is compared.
   for (int i = 0; i < s->clip_count; i++) {
-    const GpuClip *c = &s->clips[i];
-    if (c->rect[0] == x0 && c->rect[1] == y0 && c->rect[2] == x1 && c->rect[3] == y1) return i;
+    if (memcmp(&s->clips[i], &tc, sizeof(tc)) == 0) return i;
   }
   GpuClip *c = (GpuClip *)gpu_scene_next((void **)&s->clips, &s->clip_count, &s->clip_cap,
                                          GPU_SCENE_MAX_CLIPS, sizeof(GpuClip));
   if (c == NULL) return -1;
-  memset(c, 0, sizeof(*c));
-  c->rect[0] = (float)x0;
-  c->rect[1] = (float)y0;
-  c->rect[2] = (float)x1;
-  c->rect[3] = (float)y1;
+  *c = tc;
   return s->clip_count - 1;
+}
+
+static int gpu_scene_clip(GpuScene *s, double x0, double y0, double x1, double y1) {
+  return gpu_scene_clip_curves(s, x0, y0, x1, y1, NULL);
 }
 
 static int gpu_scene_image(GpuScene *s, double devX, double devY, double devW, double devH,
@@ -856,6 +899,8 @@ typedef struct {
   SceneAffine t;
   int transformed;
   double cx0, cy0, cx1, cy1;
+  // The rounded clips the range sits in, innermost first (the clip table's curve0, then curve1).
+  SceneClipCurves curves;
 } RangeState;
 
 static int scene_replay_range(GpuScene *s, GpuMetal *gpu, CmdList *list, size_t first, size_t end,
@@ -900,7 +945,7 @@ static int scene_replay_range(GpuScene *s, GpuMetal *gpu, CmdList *list, size_t 
   static GpuPoly scratch_polys[GPU_SHAPE_POLY_SCRATCH];
   for (size_t i = first; i < end; i++) {
     const Cmd *cmd = &list->cmds[i];
-    int clip = gpu_scene_clip(s, st.cx0, st.cy0, st.cx1, st.cy1);
+    int clip = gpu_scene_clip_curves(s, st.cx0, st.cy0, st.cx1, st.cy1, &st.curves);
     if (clip < 0) return 0;
     int xf = gpu_scene_transform(s, &st.t, st.transformed);
     if (xf < 0) return 0;
@@ -915,34 +960,17 @@ static int scene_replay_range(GpuScene *s, GpuMetal *gpu, CmdList *list, size_t 
         tstack[states] = st.t;
         cstack[states] = st;
         states++;
-        if (cmd->kind == CMD_CLIP_ROUND) {
-          // The clip table holds rects. A rounded clip is exact as its rect when the ink it
-          // holds never reaches one of its rounded corners; the ink is measured over the
-          // clipped range, so a rounded ancestor around interior content still lowers.
+        if (cmd->kind == CMD_CLIP_ROUND || (cmd->kind == CMD_CLIP && cmd->radius > 0)) {
+          // A rounded clip inside the range: the fragment cuts by the corner arcs, so the range
+          // carries it as a curve. Its geometry and radii are device pixels here; a rotated or
+          // unevenly scaled clip would be an ellipse the table can't turn, and declines.
           if (fabs(st.t.b) > 1e-9 || fabs(st.t.c) > 1e-9 || fabs(st.t.a - st.t.d) > 1e-6 ||
               !(st.t.a > 0.0)) {
             g_scene_decline_reason = "clip-transform";
             g_scene_decline_kind = cmd->kind;
             return 0;
           }
-          size_t pop = 0;
-          int inner = 0;
-          for (size_t j = i + 1; j < end; j++) {
-            int k2 = list->cmds[j].kind;
-            // Every state opened inside the clipped range has its own pop: a transform or a clip
-            // closes with CMD_UNCLIP, an effect with CMD_EFFECT_POP, a mask with CMD_MASK_POP, a
-            // perspective with CMD_PERSPECTIVE_POP. The clip's own pop is the one that returns
-            // the depth to zero, so ink from later siblings is never left out of the scan.
-            if (k2 == CMD_CLIP || k2 == CMD_CLIP_ROUND || k2 == CMD_TRANSFORM ||
-                k2 == CMD_EFFECT_PUSH || k2 == CMD_MASK_PUSH || k2 == CMD_PERSPECTIVE_PUSH) {
-              inner++;
-            } else if (k2 == CMD_UNCLIP || k2 == CMD_EFFECT_POP || k2 == CMD_MASK_POP ||
-                       k2 == CMD_PERSPECTIVE_POP) {
-              if (inner == 0) { pop = j; break; }
-              inner--;
-            }
-          }
-          if (pop == 0) {
+          if (st.curves.n >= 2) {
             g_scene_decline_reason = "clip-rounded";
             g_scene_decline_kind = cmd->kind;
             return 0;
@@ -958,35 +986,22 @@ static int scene_replay_range(GpuScene *s, GpuMetal *gpu, CmdList *list, size_t 
           scene_point(&st.t, cmd->x + cmd->w, cmd->y + cmd->h, &ax, &ay);
           rx0 = fmin(rx0, ax); ry0 = fmin(ry0, ay);
           rx1 = fmax(rx1, ax); ry1 = fmax(ry1, ay);
-          // CMD_CLIP_ROUND keeps its radii per corner in r[] as (horizontal, vertical) pairs; the
-          // scalar radius is unset there. Each axis is clamped on its own: an asymmetric corner is
-          // as wide as its horizontal radius even when the vertical one is small.
-          double rh = cmd->radius, rv = cmd->radius;
-          for (int k = 0; k < 8; k += 2) {
-            if (cmd->r[k] > rh) rh = cmd->r[k];
-            if (cmd->r[k + 1] > rv) rv = cmd->r[k + 1];
+          SceneClipCurve q;
+          memset(&q, 0, sizeof(q));
+          q.x = rx0; q.y = ry0;
+          q.w = rx1 - rx0; q.h = ry1 - ry0;
+          for (int k = 0; k < 4; k++) {
+            // CMD_CLIP_ROUND keeps (horizontal, vertical) pairs in r[]; a plain CMD_CLIP with a
+            // radius carries the same radius on every corner.
+            double hx = cmd->kind == CMD_CLIP_ROUND ? cmd->r[k * 2] : cmd->radius;
+            double vy = cmd->kind == CMD_CLIP_ROUND ? cmd->r[k * 2 + 1] : cmd->radius;
+            q.radii[k * 2] = (float)(hx > 0.0 ? hx * st.t.a : 0.0);
+            q.radii[k * 2 + 1] = (float)(vy > 0.0 ? vy * st.t.d : 0.0);
           }
-          double rx = rh * st.t.a, ry = rv * st.t.a;
-          if (rx > (rx1 - rx0) * 0.5) rx = (rx1 - rx0) * 0.5;
-          if (ry > (ry1 - ry0) * 0.5) ry = (ry1 - ry0) * 0.5;
-          InkBox ink;
-          ink.x0 = ink.y0 = ink.x1 = ink.y1 = 0.0;
-          ink.any = 0;
-          ink.full = 0;
-          CGAffineTransform m = CGAffineTransformMake(st.t.a, st.t.b, st.t.c, st.t.d, st.t.tx, st.t.ty);
-          ink_range(&ink, list, i + 1, pop, m, 0);
-          int reaches = ink.full;
-          if (!reaches && ink.any && (rx > 0.0 || ry > 0.0)) {
-            reaches = (ink.x0 < rx0 + rx && ink.x1 > rx0 && ink.y0 < ry0 + ry && ink.y1 > ry0) ||
-                      (ink.x0 < rx1 && ink.x1 > rx1 - rx && ink.y0 < ry0 + ry && ink.y1 > ry0) ||
-                      (ink.x0 < rx0 + rx && ink.x1 > rx0 && ink.y0 < ry1 && ink.y1 > ry1 - ry) ||
-                      (ink.x0 < rx1 && ink.x1 > rx1 - rx && ink.y0 < ry1 && ink.y1 > ry1 - ry);
-          }
-          if (reaches) {
-            g_scene_decline_reason = "clip-rounded";
-            g_scene_decline_kind = cmd->kind;
-            return 0;
-          }
+          // Innermost first, so curve0 is the clip closest to the ink.
+          for (int k = st.curves.n; k > 0; k--) st.curves.c[k] = st.curves.c[k - 1];
+          st.curves.c[0] = q;
+          st.curves.n++;
         }
         if (cmd->kind == CMD_CLIP || cmd->kind == CMD_CLIP_ROUND) {
           // The clip is kept as a device rect: a rotated or sheared clip would become its bbox
@@ -1276,6 +1291,10 @@ static int scene_mask_group(GpuScene *s, GpuMetal *gpu, CmdList *list, size_t at
   if (sub.cy1 > by + bh) sub.cy1 = by + bh;
   sub.cx0 -= bx; sub.cx1 -= bx;
   sub.cy0 -= by; sub.cy1 -= by;
+  for (int k = 0; k < sub.curves.n; k++) {
+    sub.curves.c[k].x -= bx;
+    sub.curves.c[k].y -= by;
+  }
   if (sub.cx1 <= sub.cx0 || sub.cy1 <= sub.cy0) { *after = pop; return 1; }
   int mask_scene = s->sub_count;
   GpuScene *ms = scene_sub_scene(s);
@@ -1404,14 +1423,18 @@ static int scene_effect_group(GpuScene *s, GpuMetal *gpu, CmdList *list, size_t 
   GpuScene *cs = scene_sub_scene(s);
   if (cs == NULL) return 0;
   if (!scene_sub_init(cs, s->scale, bw, bh)) return 0;
-  int clip = gpu_scene_clip(s, st.cx0, st.cy0, st.cx1, st.cy1);
+  int clip = gpu_scene_clip_curves(s, st.cx0, st.cy0, st.cx1, st.cy1, &st.curves);
   if (clip < 0) return 0;
   // The layer's own bitmap is the whole clip: its content can reach outside the page and the
-  // filtered result is clipped only where it composites.
+  // filtered result is clipped only where it composites. A rounded ancestor clip cuts the result
+  // after the filter, not the pixels that feed it: clipping the content here would take away the
+  // pixels just outside the arc that the blur pulls back in, so the sub-scene paints unclipped and
+  // the effect's own clip (with its curves) cuts the composite.
   RangeState sub = st;
   sub.t.tx -= bx;
   sub.t.ty -= by;
   sub.cx0 = 0; sub.cy0 = 0; sub.cx1 = bw; sub.cy1 = bh;
+  sub.curves.n = 0;
   if (!scene_replay_range(cs, gpu, list, at + 1, pop, sub, bw, bh, depth + 1)) return 0;
   GpuEffect *e;
   GpuDraw *d;
@@ -1458,31 +1481,13 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
     return 0;
   }
   double cx0 = 0, cy0 = 0, cx1 = pw, cy1 = ph;
+  SceneClipCurves rounds;
+  memset(&rounds, 0, sizeof(rounds));
   for (int k = 0; k < c->clip_count; k++) {
     const CompWalkClip *cl = &c->clips[k];
-    if (cl->r > 0) {
-      // The walk carries a rounded clip's radius; the GPU clip table holds rects. The rect is
-      // exact for this chunk when the chunk's own paint box misses all four rounded corner
-      // squares, which is the common case for a rounded ancestor around interior content.
-      CompRect box = chunk_region(c, &c->m, pw, ph);
-      double x0 = cl->x, y0 = cl->y, x1 = cl->x + cl->w, y1 = cl->y + cl->h;
-      double rx = cl->r, ry = cl->r;
-      if (rx > (x1 - x0) * 0.5) rx = (x1 - x0) * 0.5;
-      if (ry > (y1 - y0) * 0.5) ry = (y1 - y0) * 0.5;
-      double b0 = box.x, c0 = box.y, b1 = box.x + box.w, c1 = box.y + box.h;
-      int hits = (b0 < x0 + rx && b1 > x0 && c0 < y0 + ry && c1 > y0) ||
-                 (b0 < x1 && b1 > x1 - rx && c0 < y0 + ry && c1 > y0) ||
-                 (b0 < x0 + rx && b1 > x0 && c0 < y1 && c1 > y1 - ry) ||
-                 (b0 < x1 && b1 > x1 - rx && c0 < y1 && c1 > y1 - ry);
-      if (hits) {
-        g_scene_decline_reason = "clip-rounded";
-        if (gpu_raster_stats()) {
-          fprintf(stderr, "native: gpu_raster_decline: clip-rounded r=%.2f clip=%.1f,%.1f,%.1f,%.1f box=%.1f,%.1f,%.1f,%.1f list=%d first=%d\n",
-                  cl->r, x0, y0, x1 - x0, y1 - y0, b0, c0, b1 - b0, c1 - c0, c->list_id, c->first);
-        }
-        return 0;
-      }
-    }
+    // A rounded clip cuts by its corner arcs, which the fragment evaluates; the walk carries the
+    // corners in device pixels. The innermost two fit the clip table, and the rest of the range
+    // is still cut by every clip's rect.
     double x0 = cl->x > cx0 ? cl->x : cx0;
     double y0 = cl->y > cy0 ? cl->y : cy0;
     double x1 = cl->x + cl->w < cx1 ? cl->x + cl->w : cx1;
@@ -1491,7 +1496,24 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
     if (cx1 <= cx0 || cy1 <= cy0) break;
   }
   if (cx1 <= cx0 || cy1 <= cy0) return 1;
+  for (int k = c->clip_count - 1; k >= 0; k--) {
+    const CompWalkClip *cl = &c->clips[k];
+    if (cl->r <= 0) continue;
+    if (rounds.n >= 2) {
+      g_scene_decline_reason = "clip-rounded";
+      if (gpu_raster_stats()) {
+        fprintf(stderr, "native: gpu_raster_decline: clip-rounded clips=%d list=%d first=%d\n",
+                c->clip_count, c->list_id, c->first);
+      }
+      return 0;
+    }
+    SceneClipCurve *q = &rounds.c[rounds.n++];
+    memset(q, 0, sizeof(*q));
+    q->x = cl->x; q->y = cl->y; q->w = cl->w; q->h = cl->h;
+    for (int i = 0; i < 8; i++) q->radii[i] = cl->radii[i] > 0.0f ? cl->radii[i] : 0.0f;
+  }
   RangeState st = {t, c->transforms - c->scroll_transforms, cx0, cy0, cx1, cy1};
+  st.curves = rounds;
   // An opacity group's alpha multiplies the whole group, not each draw: the chunk's commands go
   // into a layer of the chunk's clip rect, composited once at that alpha, as the compositor does.
   if (c->alpha < 1.0f) {
@@ -1511,6 +1533,11 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
     sub.t.ty -= by;
     sub.cx0 -= bx; sub.cy0 -= by;
     sub.cx1 -= bx; sub.cy1 -= by;
+    // The rounded clips are in the group's coordinates too.
+    for (int k = 0; k < sub.curves.n; k++) {
+      sub.curves.c[k].x -= bx;
+      sub.curves.c[k].y -= by;
+    }
     if (!scene_replay_range(cs, gpu, list, first, end, sub, bw, bh, 0)) {
       if (gpu_raster_stats()) {
         fprintf(stderr, "native: gpu_raster_decline: list=%d first=%d reason=%s kind=%d\n",
@@ -1565,9 +1592,10 @@ static int scene_chunk_media(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c,
   SceneAffine t = {c->m.m[0], c->m.m[1], c->m.m[4], c->m.m[5], c->m.m[12], c->m.m[13]};
   if (fabs(t.b) > 1e-9 || fabs(t.c) > 1e-9 || fabs(t.a - t.d) > 1e-6 || !(t.a > 0.0)) return 0;
   double cx0 = 0, cy0 = 0, cx1 = pw, cy1 = ph;
+  SceneClipCurves rounds;
+  memset(&rounds, 0, sizeof(rounds));
   for (int k = 0; k < c->clip_count; k++) {
     const CompWalkClip *cl = &c->clips[k];
-    if (cl->r > 0) return 0;
     double x0 = cl->x > cx0 ? cl->x : cx0;
     double y0 = cl->y > cy0 ? cl->y : cy0;
     double x1 = cl->x + cl->w < cx1 ? cl->x + cl->w : cx1;
@@ -1576,7 +1604,16 @@ static int scene_chunk_media(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c,
     if (cx1 <= cx0 || cy1 <= cy0) break;
   }
   if (cx1 <= cx0 || cy1 <= cy0) return 1; // nothing of the chunk is visible
-  int clip = gpu_scene_clip(s, cx0, cy0, cx1, cy1);
+  for (int k = c->clip_count - 1; k >= 0; k--) {
+    const CompWalkClip *cl = &c->clips[k];
+    if (cl->r <= 0) continue;
+    if (rounds.n >= 2) return 0;
+    SceneClipCurve *q = &rounds.c[rounds.n++];
+    memset(q, 0, sizeof(*q));
+    q->x = cl->x; q->y = cl->y; q->w = cl->w; q->h = cl->h;
+    for (int i = 0; i < 8; i++) q->radii[i] = cl->radii[i] > 0.0f ? cl->radii[i] : 0.0f;
+  }
+  int clip = gpu_scene_clip_curves(s, cx0, cy0, cx1, cy1, &rounds);
   if (clip < 0) return 0;
   CompBackend *b = window_backend();
   // The chunk's group alpha multiplies the command's own, as one draw makes it exact.

@@ -320,13 +320,16 @@ const ROUNDED_PAGE = `<!doctype html><html><head><meta charset="utf-8">
   for (const [name, x, y, w, h] of regions) {
     const d = diffRegion(off.image, on.image, x, y, w, h);
     console.log(`# ${name}: differing=${d.differing} max=${d.max}/255 mean=${d.mean.toFixed(3)}`);
-    ok(`${name}: matches the replay`, d.max <= 1 && d.mean <= 0.05,
+    // The clip's corner arcs are CoreGraphics paths in the replay and an analytic SDF on the GPU,
+    // the model difference gpu-raster-borders accepts up to 40/255 in the two-pixel band along an
+    // arc; the region's interior and everything away from those arcs still has to match.
+    ok(`${name}: matches the replay`, d.max <= 40 && d.mean <= 0.05,
        `${d.differing} differ, max ${d.max}, mean ${d.mean.toFixed(3)}`);
   }
   const reasons = on.stderr.match(/gpu_raster_decline: [^\n]*reason=clip-rounded/g) ?? [];
   console.log(`# rounded declines: ${reasons.length} reported (${reasons[0] ?? "none"})`);
-  ok("rounded: the corner-reaching content declines", reasons.length > 0,
-     "no clip-rounded decline reported");
+  ok("rounded: the corner-reaching content stays on the GPU", reasons.length === 0,
+     `${reasons.length} clip-rounded declines: ${reasons[0] ?? ""}`);
 }
 
 // 7. Review-thread cases: disjoint nested clips inside a group, a rounded overflow clip inside a
@@ -378,10 +381,34 @@ const REVIEW_PAGE = `<!doctype html><html><head><meta charset="utf-8">
   {
     const d = diffRegion(off.image, on.image, 260, 20, 200, 120);
     console.log(`# rounded clip in a mask: differing=${d.differing} max=${d.max}/255 mean=${d.mean.toFixed(3)}`);
-    ok("rounded overflow clip in a mask: corners match the replay", d.max <= 1 && d.mean <= 0.05,
+    // Same arc-model budget as the rounded page above: the corners are a CG path on one side.
+    ok("rounded overflow clip in a mask: corners match the replay", d.max <= 40 && d.mean <= 0.05,
        `${d.differing} differ, max ${d.max}, mean ${d.mean.toFixed(3)}`);
     const reasons = on.stderr.match(/gpu_raster_decline: [^\n]*reason=clip-rounded/g) ?? [];
-    ok("rounded overflow clip in a mask: declines", reasons.length > 0, "no clip-rounded decline");
+    ok("rounded overflow clip in a mask: stays on the GPU", reasons.length === 0,
+       `${reasons.length} clip-rounded declines: ${reasons[0] ?? ""}`);
+  }
+  // (2b) A blurred child inside a rounded overflow clip: the filter reads the pixels just outside
+  //      the rounded arc and only the filtered result is clipped, as the replay draws it.
+  {
+    const BLUR_CLIP_PAGE = `<!doctype html><html><head><meta charset="utf-8">
+<meta name="native-window" content="width=460, height=340"><style>
+html, body { margin: 0; background: #f7f8fa; }
+#outer { position: absolute; left: 20px; top: 20px; width: 180px; height: 130px;
+  border-radius: 40px; overflow: hidden; }
+#child { position: absolute; left: -30px; top: -30px; width: 240px; height: 190px;
+  background-image: linear-gradient(135deg, #1d4ed8, #dc2626); filter: blur(8px); }
+</style></head><body><div id="outer"><div id="child"></div></div></body></html>`;
+    const exe = buildPage("blurclip", BLUR_CLIP_PAGE);
+    const off = snapshot(exe, "blurclip-off", false, true);
+    const on = snapshot(exe, "blurclip-on", true, true);
+    const d = diffRegion(off.image, on.image, 0, 0, 460, 360);
+    console.log(`# blurred child in a rounded clip: differing=${d.differing} max=${d.max}/255 mean=${d.mean.toFixed(3)}`);
+    ok("blurred child in a rounded clip: within the blur budget", d.max <= 42 && d.mean <= 1.2,
+       `${d.differing} differ, max ${d.max}, mean ${d.mean.toFixed(3)}`);
+    const reasons = on.stderr.match(/gpu_raster_decline: [^\n]*reason=clip-rounded/g) ?? [];
+    ok("blurred child in a rounded clip: stays on the GPU", reasons.length === 0,
+       `${reasons.length} clip-rounded declines: ${reasons[0] ?? ""}`);
   }
   // (3) A blur group under a CSS scale blurs at the scaled device size.
   {
@@ -444,19 +471,18 @@ if (gl) { gl.clearColor(0.1, 0.7, 0.35, 1); gl.clear(gl.COLOR_BUFFER_BIT); }
   {
     const d = diffRegion(off.image, on.image, 20, 20, 240, 120);
     console.log(`# transform inside a rounded clip: differing=${d.differing} max=${d.max}/255 mean=${d.mean.toFixed(3)}`);
-    ok("transform inside a rounded clip: the scan reaches later siblings", d.max <= 1 && d.mean <= 0.05,
+    ok("transform inside a rounded clip: matches the replay", d.max <= 40 && d.mean <= 0.05,
        `${d.differing} differ, max ${d.max}, mean ${d.mean.toFixed(3)}`);
     const reasons = on.stderr.match(/gpu_raster_decline: [^\n]*reason=clip-rounded/g) ?? [];
-    ok("transform inside a rounded clip: declines", reasons.length > 0, "no clip-rounded decline");
+    ok("transform inside a rounded clip: stays on the GPU", reasons.length === 0,
+       `${reasons.length} clip-rounded declines: ${reasons[0] ?? ""}`);
   }
   {
     const d = diffRegion(off.image, on.image, 300, 20, 240, 120);
     console.log(`# asymmetric rounded corner: differing=${d.differing} max=${d.max}/255 mean=${d.mean.toFixed(3)}`);
-    // An asymmetric rounded clip can only be *drawn* correctly once the GPU rounded-clip pass
-    // lands (pending follow-up PR); a declined chunk's CG fallback loses the rounding. The
-    // per-axis reach fix is exercised by the decline itself, so the pixels are recorded here and
-    // gated by the rounded-clip PR.
-    console.log(`# asymmetric rounded corner (deferred to the rounded-clip PR): max ${d.max}/255`);
+    // Per-corner radii: each corner's own arc is evaluated per fragment against the replay.
+    ok("asymmetric rounded corner: matches the replay", d.max <= 4 && d.mean <= 0.05,
+       `${d.differing} differ, max ${d.max}, mean ${d.mean.toFixed(3)}`);
   }
   {
     const noSurface = { NATIVE_GL_SURFACE: "0" };

@@ -662,6 +662,35 @@ static int walk_list(const CompCmdSource *src, void *ctx, int list_id, double sc
       cl.w = fabs(x1 - x0);
       cl.h = fabs(y1 - y0);
       cl.r = c.kind == COMP_CMD_CLIP_ROUND ? c.radius * scale : 0;
+      // The corners the GPU cuts each fragment by, in device pixels. A host that only filled the
+      // single radius (an older lowering) still rounds all four corners with it.
+      for (int k = 0; k < 8; k++) cl.radii[k] = 0.0f;
+      if (c.kind == COMP_CMD_CLIP_ROUND) {
+        double sx = fabs(s->m.m[0]), sy = fabs(s->m.m[5]);
+        int any = 0;
+        for (int k = 0; k < 8; k++) any |= c.radii[k] > 0.0;
+        for (int k = 0; k < 8; k++) {
+          double r = any ? c.radii[k] : c.radius;
+          cl.radii[k] = (float)(r > 0.0 ? r * (k & 1 ? sy : sx) : 0.0);
+        }
+        // The box is normalized to its device rect, so a reflected axis has to carry its corners
+        // across with it: a mirror swaps left and right, or top and bottom, and a 180-degree turn
+        // does both. Otherwise an asymmetric radius cuts the corner the box held before the flip.
+        if (s->m.m[0] < 0) {
+          float t;
+          t = cl.radii[0]; cl.radii[0] = cl.radii[2]; cl.radii[2] = t;
+          t = cl.radii[1]; cl.radii[1] = cl.radii[3]; cl.radii[3] = t;
+          t = cl.radii[4]; cl.radii[4] = cl.radii[6]; cl.radii[6] = t;
+          t = cl.radii[5]; cl.radii[5] = cl.radii[7]; cl.radii[7] = t;
+        }
+        if (s->m.m[5] < 0) {
+          float t;
+          t = cl.radii[0]; cl.radii[0] = cl.radii[6]; cl.radii[6] = t;
+          t = cl.radii[1]; cl.radii[1] = cl.radii[7]; cl.radii[7] = t;
+          t = cl.radii[2]; cl.radii[2] = cl.radii[4]; cl.radii[4] = t;
+          t = cl.radii[3]; cl.radii[3] = cl.radii[5]; cl.radii[5] = t;
+        }
+      }
       cl.transforms = s->transforms; // how many transforms were open when the clip was pushed
       CompWalkClip *top = s->clip_count > 0 ? &s->clips[s->clip_count - 1] : NULL;
       if (nested && cl.r <= 0 && top != NULL && top->r <= 0) {
