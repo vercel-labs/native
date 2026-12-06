@@ -104,6 +104,7 @@
     { "name": "hostPresentDamage", "symbol": "host_present_damage", "params": ["string", "f64", "f64"], "returns": "void" },
     { "name": "hostPresentRegion", "symbol": "host_present_region", "params": ["string", "f64", "f64"], "returns": "void" },
     { "name": "hostCompositorOn", "symbol": "host_compositor_on", "params": [], "returns": "i32" },
+    { "name": "hostFrameListWhole", "symbol": "host_frame_list_whole", "params": [], "returns": "i32" },
     { "name": "hostDamageReference", "symbol": "host_damage_reference", "params": ["f64", "f64"], "returns": "void" },
     { "name": "hostVerifyDamage", "symbol": "host_verify_damage", "params": ["string", "f64", "f64"], "returns": "i32" },
     { "name": "hostLayerPush", "symbol": "host_layer_push", "params": ["i32", "i32"], "returns": "void" },

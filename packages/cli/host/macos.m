@@ -11326,8 +11326,19 @@ static void headless_live_composite(void);
 /** Whether an unsplittable page may fall back to the grouped chunk walk. */
 static int compositor_grouped_fallback(void);
 
+/** The picture a headless run keeps of its last full frame (see the damage section below). */
+static unsigned char *g_head_pic;
+static int g_head_pic_w, g_head_pic_h;
+static int g_head_pic_damaged;
+static int head_pic_ready(void);
+static void head_pic_capture(double width, double height);
+static void head_pic_patch(double width, double height);
+
 void host_present(double width, double height) {
   if (!g_view) {
+    // The frame just painted is the picture a later damaged frame patches over — unless the run
+    // composites as a window does, in which case the compositor keeps the picture.
+    if (!(headless_live() && window_compositing())) head_pic_capture(width, height);
     headless_live_composite();
     return;
   }
@@ -11381,6 +11392,15 @@ static int backdrop_cache_ready(void) {
  *  the rectangles the frame moved are marked for display. */
 void host_present_region(const uint8_t *rects, size_t n, double width, double height) {
   if (!g_view) {
+    // A frame that moves transforms or opacities presents without damage rects, so the picture a
+    // later damaged frame patches has to be refreshed from this frame's list.
+    if (!(headless_live() && window_compositing())) {
+      if (verify_enabled()) verify_capture_full(width, height);
+      // After a damaged frame the list holds only that damage: composing it over the picture
+      // keeps the rest of the frame, while replacing the picture with it would blank it.
+      if (g_head_pic_damaged) head_pic_patch(width, height);
+      else head_pic_capture(width, height);
+    }
     // A headless run composites its frame the way the window would, whole list and all.
     headless_live_composite();
     return;
@@ -11423,7 +11443,10 @@ void host_present_region(const uint8_t *rects, size_t n, double width, double he
 
 /** Presents only the damaged rectangles: the view keeps the rest of its backing. */
 void host_present_damage(const uint8_t *rects, size_t n, double width, double height) {
-  if (!g_view) return;
+  if (!g_view) {
+    head_pic_patch(width, height);
+    return;
+  }
   present_mark("page-present");
   parse_damage_rects(rects, n);
   // A compositing window patches its chunk list instead of drawing the view's backing.
@@ -11462,6 +11485,68 @@ static void verify_capture_full(double width, double height) {
   g_mac_prev_px = rgba;
   g_mac_prev_w = pw;
   g_mac_prev_h = ph;
+}
+
+// A headless run keeps the picture its last full frame left, so a damaged frame patches it and
+// the snapshot that follows shows the composed frame rather than the damaged regions alone.
+static unsigned char *g_head_pic = NULL;
+static int g_head_pic_w = 0, g_head_pic_h = 0;
+static int g_head_pic_damaged = 0;
+/** Device pixels per CSS px the retained picture is kept at: a headless snapshot's scale. */
+static const double HEAD_PIC_SCALE = 2.0;
+
+static int head_pic_ready(void) { return g_head_pic != NULL; }
+
+static void head_pic_capture(double width, double height) {
+  int pw = (int)ceil(width * HEAD_PIC_SCALE), ph = (int)ceil(height * HEAD_PIC_SCALE);
+  if (pw <= 0 || ph <= 0) return;
+  unsigned char *rgba = NULL;
+  if (!raster_flat_rgba(HEAD_PIC_SCALE, pw, ph, &rgba)) return;
+  free(g_head_pic);
+  g_head_pic = rgba;
+  g_head_pic_w = pw;
+  g_head_pic_h = ph;
+  g_head_pic_damaged = 0;
+}
+
+/** Replays the damaged list over the picture the last full frame left. */
+static void head_pic_patch(double width, double height) {
+  int pw = (int)ceil(width * HEAD_PIC_SCALE), ph = (int)ceil(height * HEAD_PIC_SCALE);
+  if (g_head_pic == NULL || g_head_pic_w != pw || g_head_pic_h != ph) return;
+  CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+  CGContextRef ctx = CGBitmapContextCreate(NULL, (size_t)pw, (size_t)ph, 8, 0, cs,
+                                           (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+  CGColorSpaceRelease(cs);
+  if (ctx == NULL) return;
+  unsigned char *data = CGBitmapContextGetData(ctx);
+  size_t stride = CGBitmapContextGetBytesPerRow(ctx);
+  if (data != NULL) {
+    for (int y = 0; y < ph; y++) {
+      memcpy(data + (size_t)y * stride, g_head_pic + (size_t)y * (size_t)pw * 4u, (size_t)pw * 4u);
+    }
+  }
+  CGContextTranslateCTM(ctx, 0, ph);
+  CGContextScaleCTM(ctx, HEAD_PIC_SCALE, -HEAD_PIC_SCALE);
+  int saved = g_layer_images_on;
+  int saved_region = g_present_region;
+  g_layer_images_on = 0;
+  g_present_region = 1;
+  replay(ctx, width, height);
+  g_present_region = saved_region;
+  g_layer_images_on = saved;
+  CGContextFlush(ctx);
+  if (data != NULL) {
+    unsigned char *next = (unsigned char *)malloc((size_t)pw * 4u * (size_t)ph);
+    if (next != NULL) {
+      for (int y = 0; y < ph; y++) {
+        memcpy(next + (size_t)y * (size_t)pw * 4u, data + (size_t)y * stride, (size_t)pw * 4u);
+      }
+      free(g_head_pic);
+      g_head_pic = next;
+      g_head_pic_damaged = 1;
+    }
+  }
+  CGContextRelease(ctx);
 }
 
 void host_damage_reference(double width, double height) {
@@ -12027,6 +12112,12 @@ static void win_check_tile_counter(void) {
 int32_t host_damage_can_merge(const uint8_t *serials, size_t n, const uint8_t *rects, size_t m) {
   (void)serials; // the boxes are named; the picture is patched over their rectangles
   (void)rects;
+  // A headless run with no compositor has no window context to patch: it keeps the picture its
+  // last full frame left. A headless run that composites presents through the compositor, as a
+  // window does, and follows the window's rules below.
+  if (g_view == nil && !(headless_live() && window_compositing())) {
+    return head_pic_ready() ? 1 : 0;
+  }
   if (!window_compositing() || n == 0 || m == 0) return 0;
   // The picture holds the last frame at the size it was drawn: a window that changed size has
   // none of this frame's size to patch, and a damaged list painted as a whole frame would show
@@ -12043,6 +12134,14 @@ int32_t host_damage_can_merge(const uint8_t *serials, size_t n, const uint8_t *r
     return mt_stage_picture_ready(g_window_backend, pw, ph);
   }
   if (g_pic_cur < 0 || g_pic_w != pw || g_pic_h != ph) return 0;
+  return 1;
+}
+
+/** Whether the host's display list holds the whole frame: a headless run with no compositor
+ *  patches the picture its last full frame left, and a damaged frame's list holds only its
+ *  regions, so a transform-only frame can't be composited from it. */
+int32_t host_frame_list_whole(void) {
+  if (g_view == nil && !(headless_live() && window_compositing())) return g_head_pic_damaged ? 0 : 1;
   return 1;
 }
 
@@ -14167,7 +14266,35 @@ static int32_t snapshot_to(const uint8_t *path, size_t path_len, double width, d
       }
       // No Metal device, or a frame the walk can't express: the cached rasters below.
     }
-    replay(ctx, width, height);
+    int drew_picture = 0;
+    if (!cached && g_head_pic_damaged && g_head_pic != NULL &&
+        g_head_pic_w == (int)(width * HEAD_PIC_SCALE) &&
+        g_head_pic_h == (int)(height * HEAD_PIC_SCALE)) {
+      // The last frame was damage-limited: the host's kept picture is the frame, not the list.
+      CGColorSpaceRef cs2 = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+      CGDataProviderRef prov = CGDataProviderCreateWithData(NULL, g_head_pic,
+                                                           (size_t)g_head_pic_w * 4u * (size_t)g_head_pic_h,
+                                                           NULL);
+      CGImageRef img = prov != NULL
+          ? CGImageCreate((size_t)g_head_pic_w, (size_t)g_head_pic_h, 8, 32,
+                          (size_t)g_head_pic_w * 4u, cs2, kCGImageAlphaPremultipliedLast, prov,
+                          NULL, false, kCGRenderingIntentDefault)
+          : NULL;
+      CGColorSpaceRelease(cs2);
+      if (img != NULL) {
+        CGContextSaveGState(ctx);
+        // A y-down context draws an image upside down unless it is flipped about its own rect.
+        CGContextTranslateCTM(ctx, 0, height);
+        CGContextScaleCTM(ctx, 1, -1);
+        CGContextSetBlendMode(ctx, kCGBlendModeCopy);
+        CGContextDrawImage(ctx, CGRectMake(0, 0, width, height), img);
+        CGContextRestoreGState(ctx);
+        drew_picture = 1;
+        CGImageRelease(img);
+      }
+      if (prov != NULL) CGDataProviderRelease(prov);
+    }
+    if (!drew_picture) replay(ctx, width, height);
     g_layer_images_on = saved_cached;
     NSString *pathStr = str_from(path, path_len);
     if ([pathStr hasSuffix:@".rgba"]) {
