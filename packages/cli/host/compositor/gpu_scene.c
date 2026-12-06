@@ -1392,6 +1392,19 @@ static void gpu_raster_wait_texture(int tex) {
   if (g_gpu_metal != NULL && tex >= 0) gpu_metal_wait_texture(g_gpu_metal, tex);
 }
 
+int gpu_raster_frame_stage(void *texture, double scale, int pw, int ph) {
+  if (!gpu_raster_on() || texture == NULL || pw <= 0 || ph <= 0) return 0;
+  CompBackend *b = window_backend();
+  if (b == NULL) return 0;
+  if (g_gpu_metal == NULL) {
+    g_gpu_metal = gpu_metal_create(b, (__bridge void *)g_metal_layer);
+    if (g_gpu_metal != NULL) atexit(gpu_raster_shutdown);
+  }
+  if (g_gpu_metal == NULL) return 0;
+  gpu_metal_set_stage_texture(g_gpu_metal, texture);
+  return gpu_raster_frame(-1, scale, pw, ph);
+}
+
 void gpu_raster_shutdown(void) {
   if (g_gpu_metal != NULL) {
     gpu_metal_destroy(g_gpu_metal);

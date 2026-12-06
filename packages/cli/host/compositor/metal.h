@@ -50,6 +50,14 @@ int mt_draw_quad_masked(CompBackend *backend, int content, int mask, CompRect sr
 id<MTLDevice> mt_backend_device(CompBackend *b);
 id<MTLCommandQueue> mt_backend_queue(CompBackend *b);
 id<MTLTexture> mt_backend_texture(CompBackend *b, int tex);
+
+/** Takes the presenter stage the next full frame will draw into and answers its texture, so a
+ *  backend can render straight into the picture the window shows (and a damaged frame patches).
+ *  NULL when the presenter is off or every stage is busy. Call mt_stage_frame_end to hand it to
+ *  the presenter, or mt_stage_frame_release to give it back undrawn. */
+id<MTLTexture> mt_stage_frame_begin(CompBackend *b, int w, int h);
+void mt_stage_frame_end(CompBackend *b);
+void mt_stage_frame_release(CompBackend *b);
 id<MTLRenderPipelineState> mt_backend_pipeline(CompBackend *b, const char *name);
 
 /**
