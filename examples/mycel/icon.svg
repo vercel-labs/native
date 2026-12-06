@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="#17181b"/>
+  <rect x="100.5" y="100.5" width="823" height="823" rx="185.5" fill="none" stroke="#ffffff" stroke-opacity=".1"/>
+  <path d="M512 512L512.0 362.0" stroke="#ededef" stroke-width="12" stroke-linecap="round"/>
+  <path d="M512.0 362.0C512.0 297.0 436.3 310.8 413.4 249.9" fill="none" stroke="#6b6c73" stroke-width="9" stroke-linecap="round"/>
+  <circle cx="413.4" cy="249.9" r="15" fill="#a3a4aa"/>
+  <path d="M512.0 362.0C512.0 297.0 512.0 297.0 512.0 232.0" fill="none" stroke="#6b6c73" stroke-width="9" stroke-linecap="round"/>
+  <circle cx="512.0" cy="232.0" r="15" fill="#a3a4aa"/>
+  <path d="M512.0 362.0C512.0 297.0 587.7 310.8 610.6 249.9" fill="none" stroke="#6b6c73" stroke-width="9" stroke-linecap="round"/>
+  <circle cx="610.6" cy="249.9" r="15" fill="#a3a4aa"/>
+  <circle cx="512.0" cy="362.0" r="24" fill="#ededef"/>
+  <path d="M512 512L654.7 465.6" stroke="#ededef" stroke-width="12" stroke-linecap="round"/>
+  <path d="M654.7 465.6C716.5 445.6 680.0 377.8 730.7 337.2" fill="none" stroke="#6b6c73" stroke-width="9" stroke-linecap="round"/>
+  <circle cx="730.7" cy="337.2" r="15" fill="#a3a4aa"/>
+  <path d="M654.7 465.6C716.5 445.6 716.5 445.6 778.3 425.5" fill="none" stroke="#b9f04a" stroke-width="9" stroke-linecap="round"/>
+  <circle cx="778.3" cy="425.5" r="20" fill="#b9f04a"/>
+  <path d="M654.7 465.6C716.5 445.6 726.8 521.9 791.7 524.8" fill="none" stroke="#6b6c73" stroke-width="9" stroke-linecap="round"/>
+  <circle cx="791.7" cy="524.8" r="15" fill="#a3a4aa"/>
+  <circle cx="654.7" cy="465.6" r="24" fill="#ededef"/>
+  <path d="M512 512L600.2 633.4" stroke="#ededef" stroke-width="12" stroke-linecap="round"/>
+  <path d="M600.2 633.4C638.4 685.9 691.5 630.3 745.8 666.0" fill="none" stroke="#6b6c73" stroke-width="9" stroke-linecap="round"/>
+  <circle cx="745.8" cy="666.0" r="15" fill="#a3a4aa"/>
+  <path d="M600.2 633.4C638.4 685.9 638.4 685.9 676.6 738.5" fill="none" stroke="#6b6c73" stroke-width="9" stroke-linecap="round"/>
+  <circle cx="676.6" cy="738.5" r="15" fill="#a3a4aa"/>
+  <path d="M600.2 633.4C638.4 685.9 569.0 719.3 586.2 782.0" fill="none" stroke="#6b6c73" stroke-width="9" stroke-linecap="round"/>
+  <circle cx="586.2" cy="782.0" r="15" fill="#a3a4aa"/>
+  <circle cx="600.2" cy="633.4" r="24" fill="#ededef"/>
+  <path d="M512 512L423.8 633.4" stroke="#ededef" stroke-width="12" stroke-linecap="round"/>
+  <path d="M423.8 633.4C385.6 685.9 455.0 719.3 437.8 782.0" fill="none" stroke="#6b6c73" stroke-width="9" stroke-linecap="round"/>
+  <circle cx="437.8" cy="782.0" r="15" fill="#a3a4aa"/>
+  <path d="M423.8 633.4C385.6 685.9 385.6 685.9 347.4 738.5" fill="none" stroke="#6b6c73" stroke-width="9" stroke-linecap="round"/>
+  <circle cx="347.4" cy="738.5" r="15" fill="#a3a4aa"/>
+  <path d="M423.8 633.4C385.6 685.9 332.5 630.3 278.2 666.0" fill="none" stroke="#6b6c73" stroke-width="9" stroke-linecap="round"/>
+  <circle cx="278.2" cy="666.0" r="15" fill="#a3a4aa"/>
+  <circle cx="423.8" cy="633.4" r="24" fill="#ededef"/>
+  <path d="M512 512L369.3 465.6" stroke="#ededef" stroke-width="12" stroke-linecap="round"/>
+  <path d="M369.3 465.6C307.5 445.6 297.2 521.9 232.3 524.8" fill="none" stroke="#6b6c73" stroke-width="9" stroke-linecap="round"/>
+  <circle cx="232.3" cy="524.8" r="15" fill="#a3a4aa"/>
+  <path d="M369.3 465.6C307.5 445.6 307.5 445.6 245.7 425.5" fill="none" stroke="#6b6c73" stroke-width="9" stroke-linecap="round"/>
+  <circle cx="245.7" cy="425.5" r="15" fill="#a3a4aa"/>
+  <path d="M369.3 465.6C307.5 445.6 344.0 377.8 293.3 337.2" fill="none" stroke="#6b6c73" stroke-width="9" stroke-linecap="round"/>
+  <circle cx="293.3" cy="337.2" r="15" fill="#a3a4aa"/>
+  <circle cx="369.3" cy="465.6" r="24" fill="#ededef"/>
+  <circle cx="512" cy="512" r="58" fill="#17181b"/>
+  <circle cx="512" cy="512" r="42" fill="none" stroke="#b9f04a" stroke-width="13"/>
+  <circle cx="512" cy="512" r="15" fill="#b9f04a"/>
+</svg>

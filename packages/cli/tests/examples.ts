@@ -237,6 +237,13 @@ const EXAMPLES: { [name: string]: Example } = {
     steps: "frame 0 | frame 16 | print #progress | wheel #page 900 | frame 100 | print #progress | print #state | scrolltop #page",
     want: ["01 / 04 · Approach", "02 / 04 · Assemble", "Ready", "900"],
   },
+  mycel: {
+    open: "frame 0 | frame 16",
+    // The query types itself on the frame clock; by 2600 ms the links it found are drawn and
+    // counted.
+    steps: "frame 0 | frame 16 | frame 2600 | frame 2616 | print #query | print #links | print #added",
+    want: ["how do forests remember", "1,206", "+6 links"],
+  },
   animation: {
     open: "frame 0 | frame 16",
     // The counters run on the frame clock, so frames move them; the theme button switches without a
