@@ -63,7 +63,10 @@ interface Rect { x: number; y: number; w: number; h: number }
 function run(steps: string): Rect[] {
   const r = spawnSync(exe, [], {
     encoding: "utf8",
-    env: { ...process.env, NATIVE_STEPS: steps, NATIVE_FRAME_TIMES: "1", NATIVE_DAMAGE_STATS: "1" },
+    // #1050 paints the page whole on a host with no picture to patch a damaged list into, so the
+  // stats name the whole paint. What these check is the damage decision, which
+  // NATIVE_VERIFY_DAMAGE still records and reports (paintRootDamage).
+  env: { ...process.env, NATIVE_STEPS: steps, NATIVE_VERIFY_DAMAGE: "1", NATIVE_FRAME_TIMES: "1", NATIVE_DAMAGE_STATS: "1" },
   });
   if (r.status !== 0) {
     console.error(r.stderr);

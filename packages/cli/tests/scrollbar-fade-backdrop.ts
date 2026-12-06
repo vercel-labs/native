@@ -55,7 +55,10 @@ if (build.status !== 0) {
 const steps = "wheel #pane 200 | frame 16 | wait 1400 | frame 16 | frame 16";
 const r = spawnSync(exe, [], {
   encoding: "utf8",
-  env: { ...process.env, NATIVE_STEPS: steps, NATIVE_COMPOSITOR: "0", NATIVE_FRAME_TIMES: "1", NATIVE_DAMAGE_STATS: "1" },
+  // #1050 paints the page whole on a host with no picture to patch a damaged list into, so the
+  // stats name the whole paint. What these check is the damage decision, which
+  // NATIVE_VERIFY_DAMAGE still records and reports (paintRootDamage).
+  env: { ...process.env, NATIVE_STEPS: steps, NATIVE_COMPOSITOR: "0", NATIVE_VERIFY_DAMAGE: "1", NATIVE_FRAME_TIMES: "1", NATIVE_DAMAGE_STATS: "1" },
 });
 if (r.status !== 0) {
   console.error(r.stderr);

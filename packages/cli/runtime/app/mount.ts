@@ -887,7 +887,9 @@ export function frame(): void {
         paintRootReference(root);
         hostDamageReference(viewport.w, viewport.h);
       }
-      paintRootDamage(root, damage.rects);
+      // The reference above is this frame's: the damaged list can be checked against it. A frame
+      // painted from the composite fallback below has no reference of its own.
+      paintRootDamage(root, damage.rects, damageVerify.on);
     }
     if (frameTimes.on) {
       frameTimes.paint += performance.now() - painted;
