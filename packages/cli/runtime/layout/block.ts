@@ -5,7 +5,7 @@ import { Element, Node, boxKids, hasLineFragment } from "../dom.ts";
 import { layoutBox } from "./box.ts";
 import { allChildren, aspectRatio, blockEndBorder, blockStartBorder, borderBottom, borderLeft, borderRight, borderTop, clampW, display, inlineStartBorder, isBfcRoot, isButtonBox, isFloat, isOutOfFlow, isReplaced, len, marginH, padH, padV, place, sizeUnit, specW, zeroIfNaN } from "./box-model.ts";
 import { clearBottom, FloatBox, FloatCtx, floatBottom, floatFitY, floatSides, Flow, floatSlot, lineFitY } from "./floats.ts";
-import { breakLines, floatLineTop, isBlankPieces, isCollapsibleRun, layoutInlinePieces, measurePieces, piecesClearFloat, placeAbsOfBlankRun, Piece, splitFlow } from "./inline.ts";
+import { breakLines, floatLineTop, isBlankPieces, isCollapsibleRun, isNoLineBoxRun, layoutInlinePieces, measurePieces, piecesClearFloat, placeAbsOfBlankRun, Piece, splitFlow } from "./inline.ts";
 import { anonymousTableWidth, isTableDisplay, isTableInternal, layoutAnonymousTable, tableShrinkWidth, tableUsedWidth } from "./table.ts";
 import { maxContentWidth, minContentWidth } from "./text.ts";
 import { floatShapePolygon } from "../clip.ts";
@@ -179,6 +179,23 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
   // content, first in the item.
   const entries = splitFlow(allChildren(el).filter((c) => c !== legend && (c.pseudoKind !== P.PE_MARKER ||
     c.sv[P.P_LIST_STYLE_POSITION] !== P.LSP_OUTSIDE)), innerW, innerH);
+  // Whether each entry is the last in-flow content of the box: a line box, a float-run or an
+  // in-flow block child after it means the margin group at the block-end edge starts below it, so
+  // only the last one can carry a trim of that edge into its own children.
+  const lastInFlow: boolean[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    let last = true;
+    for (let j = i + 1; j < entries.length; j++) {
+      const e = entries[j];
+      if (e.abs !== null || (e.block !== null && isFloat(e.block))) continue;
+      // A run that draws no line box does not separate the child from the edge; a forced break
+      // or preserved white space makes a line, so it does.
+      if (e.block === null && isNoLineBoxRun(e.pieces)) continue;
+      last = false;
+      break;
+    }
+    lastInFlow.push(last);
+  }
   // Inline-level content between block-level siblings, floats included, forms one anonymous
   // block box. The floats in it are out of flow, so they don't start a new inline formatting
   // context: the runs on either side of one share its lines, laid out together. They go as high
@@ -545,8 +562,10 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
     // own formatting context starts afresh.
     const cx = pl + zeroIfNaN(len(c, P.P_MARGIN_LEFT, innerW)) + inlineStartBorder(c) +
       zeroIfNaN(len(c, P.P_PADDING_LEFT, innerW));
+    const trimChildEnd = trimsEnd && openBottom && lastInFlow[i];
     const childFlow = startsBfc ? undefined
-      : new Flow(ctx, bx + cx, by + pt + top + blockStartBorder(c) + zeroIfNaN(len(c, P.P_PADDING_TOP, innerW)), mgP, mgN, trimTop, false);
+      : new Flow(ctx, bx + cx, by + pt + top + blockStartBorder(c) + zeroIfNaN(len(c, P.P_PADDING_TOP, innerW)), mgP, mgN, trimTop,
+        trimChildEnd);
     const boxesBefore = ctx.boxes.length;
     // A button's box is as wide as its content, even as a block-level box.
     const shrink = shrinksToFit(c);
@@ -665,7 +684,7 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
       c.escTopN = 0;
       while (ctx.boxes.length > boxesBefore) ctx.boxes.pop();
       const again = new Flow(ctx, bx + cx, by + pt + top + blockStartBorder(c) +
-        zeroIfNaN(len(c, P.P_PADDING_TOP, innerW)), mtP, mtN, trimTop, false);
+        zeroIfNaN(len(c, P.P_PADDING_TOP, innerW)), mtP, mtN, trimTop, trimChildEnd);
       layoutBox(c, innerW, innerH, NaN, NaN, shrink, undefined, again);
     }
     top = top2;
