@@ -12,7 +12,7 @@
 import * as P from "../shared/props.ts";
 import type { Node } from "./dom.ts";
 import { Element } from "./dom.ts";
-import { paintDamage } from "./invalidation.ts";
+import { paintDamage, setMarginSignatureHook } from "./invalidation.ts";
 import { viewport } from "./layout.ts";
 import { absolutePosition } from "./layout/geometry.ts";
 import { layoutPasses } from "./layout/box.ts";
@@ -25,6 +25,30 @@ import { isScrollContainer } from "./layout/flex.ts";
 
 /** Room around a box for antialiased edges and small overhangs; shadows and outlines add more. */
 const SLACK = 24;
+
+/** The margins a box's flow depends on: a change to one can move the boxes after it. */
+const MARGIN_PROPS = [
+  P.P_MARGIN_TOP, P.P_MARGIN_RIGHT, P.P_MARGIN_BOTTOM, P.P_MARGIN_LEFT,
+  P.P_MARGIN_BLOCK_START, P.P_MARGIN_BLOCK_END, P.P_MARGIN_INLINE_START, P.P_MARGIN_INLINE_END,
+];
+
+/** A box's margin values as numbers and units, or null for a node that isn't an element. */
+function marginSignature(node: Node): number[] | null {
+  if (!(node instanceof Element)) return null;
+  const out: number[] = [];
+  for (let k = 0; k < MARGIN_PROPS.length; k++) out.push(node.sv[MARGIN_PROPS[k]], node.su[MARGIN_PROPS[k]]);
+  return out;
+}
+setMarginSignatureHook(marginSignature);
+
+/** Whether a marked box's margins changed since it was marked. */
+function marginsMoved(node: Node, before: number[] | null | undefined): boolean {
+  if (before === undefined || before === null) return false;
+  const now = marginSignature(node);
+  if (now === null || now.length !== before.length) return false;
+  for (let k = 0; k < now.length; k++) if (now[k] !== before[k]) return true;
+  return false;
+}
 
 /** How many separate rectangles are worth repainting before the whole page is cheaper. */
 const MAX_RECTS = 8;
@@ -224,8 +248,10 @@ export function computeDamage(): void {
     const rect = before === null ? now : union(before, now);
     rects.push(rect);
     // A box that moved or resized moves the in-flow boxes after it; one whose bounds are the
-    // same paints in place and leaves its siblings where they were.
-    if (before === null || !sameBounds(before, now)) addFollowingSiblingDamage(node, rects);
+    // same paints in place and leaves its siblings where they were — unless its margin box
+    // changed, which moves the boxes after it without moving the box itself.
+    if (before === null || !sameBounds(before, now) ||
+      marginsMoved(node, paintDamage.oldMargins[i])) addFollowingSiblingDamage(node, rects);
     addScrollbarDamage(node, rects);
     // The changed box paints in full, and every ancestor paints its own box, whatever their
     // recorded ink covered: a box that grew past its old bounds still has to draw the new part.

@@ -279,6 +279,12 @@ export const paintDamage = {
   /** Each node's painted bounds when it was marked, parallel to `nodes`; null when it had none. */
   oldBounds: [] as (number[] | null)[],
   /**
+   * Each node's used margin values when it was marked, parallel to `nodes`; null for a node
+   * that isn't an element. A margin-box change can move the boxes after it without moving the
+   * box itself, so the damage pass compares these as well as the painted bounds.
+   */
+  oldMargins: [] as (number[] | null)[],
+  /**
    * Rectangles in viewport coordinates to record again, for a change that has geometry of its
    * own: a scroll's scrollport, or the band a selection highlight grew over. They are the old
    * and the new regions together, so they need no bounds captured before the change.
@@ -311,6 +317,7 @@ export function markFullPaint(site: string = ""): void {
   paintDamage.full = true;
   paintDamage.nodes.length = 0;
   paintDamage.oldBounds.length = 0;
+  paintDamage.oldMargins.length = 0;
   paintDamage.rects.length = 0;
   dirty.paint = true;
 }
@@ -324,6 +331,17 @@ let paintBoundsHook: (node: Node) => number[] | null = () => null;
 
 export function setPaintBoundsHook(fn: (node: Node) => number[] | null): void {
   paintBoundsHook = fn;
+}
+
+/**
+ * The painter installs this: a node's margin values as numbers and units, or null when it isn't
+ * an element. Marking a node records them now, before the style pass gives it the new margins,
+ * so a frame can tell a margin change that moved the boxes after it from one that didn't.
+ */
+let marginSignatureHook: (node: Node) => number[] | null = () => null;
+
+export function setMarginSignatureHook(fn: (node: Node) => number[] | null): void {
+  marginSignatureHook = fn;
 }
 
 /**
@@ -371,6 +389,9 @@ export function markPaintDirty(node: Node, fresh: boolean = false): void {
     // A box that arrived this frame has no old pixels; its bounds before layout would resolve to
     // the block it was put in, and damaging that whole block is what repainted a whole list.
     paintDamage.oldBounds.push(fresh ? null : paintBoundsHook(node));
+    // Its margins before the restyle: a bottom margin that grows moves the boxes after it
+    // without moving this box, so the damage pass needs the old margin box to notice.
+    paintDamage.oldMargins.push(fresh ? null : marginSignatureHook(node));
   } else {
     markFullPaint("dirty-overflow");
     return;
@@ -383,6 +404,7 @@ export function clearPaintDamage(): void {
   paintDamage.full = false;
   paintDamage.nodes.length = 0;
   paintDamage.oldBounds.length = 0;
+  paintDamage.oldMargins.length = 0;
   paintDamage.rects.length = 0;
 }
 
