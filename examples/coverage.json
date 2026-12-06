@@ -22,6 +22,7 @@
     "components": "UI SDK primitives",
     "framework": "React and Preact integration",
     "images": "Image decoding, scaling and painting",
+    "pixels": "Canvas pixel readback and writes: getImageData, a per-pixel pass and putImageData every frame",
     "networking": "fetch, XHR, WebSocket, EventSource and streams",
     "dialogs": "Dialogs, menus and popovers",
     "links": "Links and navigation",
@@ -148,6 +149,13 @@
       "components",
       "layout",
       "events"
+    ],
+    "tonal": [
+      "pixels",
+      "canvas2d",
+      "svg",
+      "components",
+      "framework"
     ],
     "gallery": [
       "virtual-list",
