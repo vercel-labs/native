@@ -47,7 +47,7 @@ import { decodedImageNow, imageId, imageSizeById, resolveImageSource, whenImageR
 import { borderBottom, borderTop, display, isReplaced, len, measure, scriptScrollsX, scriptScrollsY, zeroIfNaN, padV } from "./layout/box-model.ts";
 import { appendedSubtreeStylesAlone, restyleForState, fontBoxHeight, fontBoxLeading, computeStyles, fontKey, lineAlign, lineHeightPx, selectorMatches, usedWritingMode } from "./style.ts";
 import { letterSpacingPx, spacingPx, textWidth, wordSpacingPx } from "./layout/text.ts";
-import { dirty, invalidateStyle, invalidateStyleOf, invalidateLayout, invalidatePaint, markFullPaint, markPaintDirty, markPaintRects, stateUsage, textVersion, LAYOUT_SELF, boxChanges, markLayoutDirty, noteBoxKindChanged, noteClassChange, noteOtherIdentityChange, noteStructureChange } from "./invalidation.ts";
+import { dirty, invalidateStyle, invalidateStyleOf, invalidateLayout, invalidatePaint, invalidatePaintOf, markFullPaint, markPaintDirty, markPaintRects, markPaintRectsScrolled, stateUsage, textVersion, LAYOUT_SELF, boxChanges, markLayoutDirty, noteBoxKindChanged, noteClassChange, noteOtherIdentityChange, noteStructureChange } from "./invalidation.ts";
 import { ADOPTED, getSheetFonts, refreshSheet, refreshSubtree, refreshTextOwner, setCompiledSheetMediaByIndex, setCompiledSheetOffByIndex } from "./sheets.ts";
 import type { CSSStyleSheet } from "./sheets.ts";
 import { viewport } from "./viewport.ts";
@@ -62,7 +62,7 @@ export type { ComputedEffectTiming, EffectTiming, KeyframeAnimationOptions } fro
 import type { KeyframeAnimationOptions } from "./animation.ts";
 import type { Location, Window } from "./window.ts";
 
-export { dirty, invalidateStyle, invalidateStyleOf, invalidateLayout, invalidatePaint, markFullPaint, markPaintDirty };
+export { dirty, invalidateStyle, invalidateStyleOf, invalidateLayout, invalidatePaint, invalidatePaintOf, markFullPaint, markPaintDirty };
 
 import { Event, CustomEvent, MessageEvent, trusted, eventTypeArg, eventInitArg, dictBool, dictString } from "./events.ts";
 import type { EventInit, PathItem, CustomEventInit } from "./events.ts";
@@ -2512,6 +2512,26 @@ export class Node extends EventTarget {
    * alone; the style pass clears the list and fills it again.
    */
   impProps: number[] = [];
+
+  // Retained display lists (retained.ts): the frame this box's own painting was last marked
+  // changed, and the frame its subtree was (a value its descendants inherit or read); a box whose
+  // range was recorded at a frame both stamps are older than can replay it.
+  dirtyAt = 0;
+  subtreeDirtyAt = 0;
+  /** The paint that recorded the command range below, and where in that list it starts. */
+  paintEpoch = 0;
+  paintFirst = 0;
+  paintCount = 0;
+  /** The box as that paint saw it: a box that has moved, resized, faded or scrolled since records
+   *  again instead of replaying what the old place held. */
+  paintX = 0;
+  paintY = 0;
+  paintW = 0;
+  paintH = 0;
+  paintOpacity = 0;
+  paintBg = 0;
+  paintScrollX = 0;
+  paintScrollY = 0;
 
   // Layout output, border box relative to the parent's border box.
   x = 0;
@@ -5766,7 +5786,7 @@ export class Element extends Node {
     if (faded || !composited) {
       // A scroll repaints the scrollport and nothing else: the page around it keeps its pixels.
       const box = this.getBoundingClientRect();
-      markPaintRects([[box.left, box.top, box.width, box.height]]);
+      markPaintRectsScrolled([[box.left, box.top, box.width, box.height]]);
     }
   }
 

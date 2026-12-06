@@ -5,6 +5,7 @@
 import { incremental } from "./invalidation.ts";
 import { layoutCounts } from "./layout/incremental.ts";
 import { hostTextShapeTime } from "./host.ts";
+import { retained } from "./retained.ts";
 
 /** One frame's stage times, as the inspector's frame panel lists them. */
 export interface FrameSample {
@@ -30,6 +31,8 @@ export interface FrameSample {
   /** The area the frame's damage covered, in CSS px². */
   damageArea: number;
   damageReason: string;
+  /** The damaged rectangles themselves ("x,y,w,h;…"), for diagnosing a large damage. */
+  damageRect: string;
 }
 
 /**
@@ -58,6 +61,21 @@ export const frameTimes = {
   damageRects: 0,
   damageArea: 0,
   damageReason: "start",
+  damageRect: "",
+  /** On a damaged frame, the boxes the walk entered, and how many it culled (their subtree ink
+   *  missed every damaged rect), kept because they were on a damaged box's path, or painted
+   *  because their own ink reached the damage. */
+  paintVisits: 0,
+  paintCulled: 0,
+  paintPath: 0,
+  paintInk: 0,
+  /** Of the boxes kept because their ink reached the damage: elements on a line (inline),
+   *  elements with a box of their own, and text runs. */
+  paintInkInline: 0,
+  paintInkBlock: 0,
+  paintInkText: 0,
+  /** The commands the frame's list holds after the walk. */
+  paintCommands: 0,
   frames: 0,
   /** The most recent frames, oldest first: the inspector's frame panel reads these. */
   history: [] as FrameSample[],
@@ -106,6 +124,7 @@ export function endFrame(started: number): void {
     damageRects: frameTimes.damageRects,
     damageArea: frameTimes.damageArea,
     damageReason: frameTimes.damageReason,
+    damageRect: frameTimes.damageRect,
   });
   if (frameTimes.history.length > HISTORY) frameTimes.history.shift();
   if (frameTimes.print) {
@@ -113,11 +132,14 @@ export function endFrame(started: number): void {
       ` layout=${ms(frameTimes.layout)} shape=${ms(frameTimes.shape)} paint=${ms(frameTimes.paint)}` +
       ` layers=${frameTimes.layers} total=${ms(frameTimes.total)} start-until=${ms(frameTimes.startUntil)}` +
       ` styled=${frameTimes.styled} laidOut=${frameTimes.laidOut} painted=${frameTimes.painted}` +
+      ` replayed=${retained.replays} replaycmds=${retained.replayCmds} recorded=${retained.records}` +
+      ` culled=${frameTimes.paintCulled} dpath=${frameTimes.paintPath} dink=${frameTimes.paintInk}` +
+      ` dkinline=${frameTimes.paintInkInline} dkblock=${frameTimes.paintInkBlock} dktext=${frameTimes.paintInkText} cmds=${frameTimes.paintCommands}` +
       (incremental.on ? ` cached=${layoutCounts.cached}` +
         (incremental.verify ? ` mismatches=${layoutCounts.mismatches}` : "") : ""));
   }
   if (process.env.NATIVE_DAMAGE_STATS !== undefined && process.env.NATIVE_DAMAGE_STATS !== "0") {
-    console.error(`native: damage limited=${frameTimes.damaged ? 1 : 0} rects=${frameTimes.damageRects} reason=${frameTimes.damageReason} area=${Math.round(frameTimes.damageArea)}`);
+    console.error(`native: damage limited=${frameTimes.damaged ? 1 : 0} rects=${frameTimes.damageRects} reason=${frameTimes.damageReason} area=${Math.round(frameTimes.damageArea)} at=${frameTimes.damageRect}`);
   }
   frameTimes.style = 0;
   frameTimes.startUntil = 0;
@@ -130,7 +152,16 @@ export function endFrame(started: number): void {
   frameTimes.styled = 0;
   frameTimes.laidOut = 0;
   frameTimes.painted = 0;
+  frameTimes.paintVisits = 0;
+  frameTimes.paintCulled = 0;
+  frameTimes.paintPath = 0;
+  frameTimes.paintInk = 0;
+  frameTimes.paintInkInline = 0;
+  frameTimes.paintInkBlock = 0;
+  frameTimes.paintInkText = 0;
+  frameTimes.paintCommands = 0;
   frameTimes.damageArea = 0;
+  frameTimes.damageRect = "";
 }
 
 /** A number of milliseconds to two decimals; scriptc has no toFixed. */
