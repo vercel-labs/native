@@ -113,53 +113,229 @@ export class TextMetrics {
   }
 }
 
+/** The color spaces a page may name for an ImageData. */
+const COLOR_SPACES = ["srgb", "srgb-linear", "display-p3", "display-p3-linear"];
+
+/** What `new ImageData(..., settings)` and `getImageData(..., settings)` may ask for. */
+export interface ImageDataSettings {
+  colorSpace?: string;
+  pixelFormat?: string;
+}
+
+/** A settings argument, or the empty settings an omitted one names. */
+function settingsOf(settings: ImageDataSettings | null | undefined): ImageDataSettings {
+  if (settings === undefined || settings === null) return {};
+  if (typeof settings !== "object") throw new TypeError("TypeError: the ImageData settings must be an object");
+  return settings;
+}
+
+/** The settings' colorSpace as the enum value it names, or the fallback when it names none. */
+function colorSpaceOf(settings: ImageDataSettings, fallback: string): string {
+  const value = settings.colorSpace;
+  if (value === undefined) return fallback;
+  if (COLOR_SPACES.indexOf(value) >= 0) return value;
+  throw new TypeError("TypeError: the ImageData colorSpace is not a predefined color space");
+}
+
+/** The settings' pixelFormat; only the 8-bit format the canvas stores exists here. */
+function pixelFormatOf(settings: ImageDataSettings): string {
+  const value = settings.pixelFormat;
+  if (value === undefined) return "rgba-unorm8";
+  if (value === "rgba-unorm8") return "rgba-unorm8";
+  if (value === "rgba-float16") throw new Error("NotSupportedError: rgba-float16 ImageData is not supported");
+  throw new TypeError("TypeError: the ImageData pixelFormat is not a pixel format");
+}
+
 /** A rect of pixels: a byte an RGBA channel, straight (not premultiplied), rows top down. */
 export class ImageData {
   get [Symbol.toStringTag](): string { return "ImageData"; }
-  readonly width: number;
-  readonly height: number;
-  readonly data: Uint8ClampedArray;
-  readonly colorSpace: string = "srgb";
+  private _width = 0;
+  private _height = 0;
+  private _data: Uint8ClampedArray = new Uint8ClampedArray(0);
+  private _colorSpace = "srgb";
+  private _pixelFormat = "rgba-unorm8";
 
-  /** `new ImageData(width, height)` or `new ImageData(width, height, data)`, as the DOM spells
-   *  the size-first form. */
-  constructor(width: number, height: number, data?: Uint8ClampedArray);
-  /** `new ImageData(data, width)` (the height follows from the data) or
-   *  `new ImageData(data, width, height)`, the form a page converting pixels back from a canvas
-   *  writes. */
-  constructor(data: Uint8ClampedArray, width: number, height?: number);
-  constructor(a: number | Uint8ClampedArray, b: number, c?: Uint8ClampedArray | number) {
+  get width(): number { return this._width; }
+  get height(): number { return this._height; }
+  get data(): Uint8ClampedArray { return this._data; }
+  get colorSpace(): string { return this._colorSpace; }
+  get pixelFormat(): string { return this._pixelFormat; }
+  // The DOM's are read-only accessors: a page's assignment leaves them as they were. The setters
+  // are no-ops instead of absent because a compiled page is a module and would throw on a store
+  // to a getter-only property, while a browser's classic script silently keeps the old value.
+  set width(value: number) { void value; }
+  set height(value: number) { void value; }
+  set data(value: any) { void value; }
+  set colorSpace(value: string) { void value; }
+  set pixelFormat(value: string) { void value; }
+
+  /** `new ImageData(width, height, settings)`; the third argument may also be the data array the
+   *  engine's own callers pass, which a size-first Chrome constructor doesn't take. */
+  constructor(width: number, height: number, data?: Uint8ClampedArray | ImageDataSettings,
+    settings?: ImageDataSettings);
+  /** `new ImageData(data, width)`, `(data, width, height)` or `(data, width, height, settings)`,
+   *  the form a page converting pixels back from a canvas writes. */
+  constructor(data: Uint8ClampedArray, width: number, height?: number, settings?: ImageDataSettings);
+  /** Any other view is a TypeError at run time, as a browser's ImageDataArray conversion is; the
+   *  overload keeps the compiler from refusing the call the page makes before the check runs. */
+  constructor(data: Uint8Array | Int8Array, width: number, height?: number, settings?: ImageDataSettings);
+  constructor(a: number | Uint8ClampedArray | Uint8Array | Int8Array, b?: number, c?: Uint8ClampedArray | number | ImageDataSettings,
+    d?: ImageDataSettings) {
+    if (b === undefined) throw new TypeError("TypeError: ImageData needs a size");
     if (typeof a === "number") {
-      this.width = a;
-      this.height = b;
-      this.data = c instanceof Uint8ClampedArray ? c : new Uint8ClampedArray(a * b * 4);
+      const width = a >>> 0, height = b >>> 0;
+      const opts = settingsOf(c instanceof Uint8ClampedArray ? d : (c as ImageDataSettings | undefined));
+      if (width === 0 || height === 0) throw new Error("IndexSizeError: an ImageData can't have an empty size");
+      const size = width * height * 4;
+      if (!(size < 2147483648)) throw new Error("IndexSizeError: the ImageData is too big");
+      this._colorSpace = colorSpaceOf(opts, "srgb");
+      this._pixelFormat = pixelFormatOf(opts);
+      this._width = width;
+      this._height = height;
+      this._data = c instanceof Uint8ClampedArray && c.length === size ? c : new Uint8ClampedArray(size);
       return;
     }
-    const height = typeof c === "number" ? c : b === 0 ? 0 : Math.floor(a.length / 4 / b);
-    if (a.length !== b * height * 4)
+    if (!(a instanceof Uint8ClampedArray))
+      throw new TypeError("TypeError: the ImageData data must be a Uint8ClampedArray");
+    // Chrome converts an explicit height to an unsigned long whenever one is present: an
+    // undefined height is only an omitted one when no settings argument follows it. Null and any
+    // other non-number convert to 0, which is an IndexSizeError.
+    if (c === undefined) {
+      if (d !== undefined)
+        throw new Error("IndexSizeError: the ImageData height is zero or not a number");
+    } else if (typeof c !== "number") {
+      throw new Error("IndexSizeError: the ImageData height is zero or not a number");
+    }
+    const width = b >>> 0;
+    const length = a.length;
+    if (length === 0) throw new Error("InvalidStateError: the ImageData data is empty");
+    if (length % 4 !== 0) throw new Error("InvalidStateError: the data length is not a multiple of 4");
+    if (width === 0) throw new Error("IndexSizeError: the ImageData width is zero");
+    const pixels = length / 4;
+    if (pixels % width !== 0) throw new Error("IndexSizeError: the data length does not match the ImageData size");
+    const height = pixels / width;
+    if (typeof c === "number" && c !== height)
       throw new Error("IndexSizeError: the data length does not match the ImageData size");
-    this.width = b;
-    this.height = height;
-    this.data = a;
+    const opts = settingsOf(d);
+    this._colorSpace = colorSpaceOf(opts, "srgb");
+    this._pixelFormat = pixelFormatOf(opts);
+    this._width = width;
+    this._height = height;
+    this._data = a as Uint8ClampedArray;
   }
 }
 
-const BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+/** A Uint8ClampedArray's bytes as the Uint8Array an FFI buffer parameter takes: the same
+ *  storage, no copy. */
+function bytesView(bytes: Uint8ClampedArray): Uint8Array {
+  return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}
 
-/** Pixel bytes as base64, the one way a buffer crosses to the host: an FFI string is the only
- *  bytes a call can carry, and a pixel buffer isn't text. */
-function base64Pixels(bytes: Uint8ClampedArray): string {
-  let out = "";
-  for (let i = 0; i < bytes.length; i += 3) {
-    const a = bytes[i];
-    const b = i + 1 < bytes.length ? bytes[i + 1] : 0;
-    const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
-    out += BASE64.charAt(a >> 2);
-    out += BASE64.charAt(((a & 3) << 4) | (b >> 4));
-    out += i + 1 < bytes.length ? BASE64.charAt(((b & 15) << 2) | (c >> 6)) : "=";
-    out += i + 2 < bytes.length ? BASE64.charAt(c & 63) : "=";
+/** The long an argument converts to: a finite number truncated toward zero and inside the
+ *  32-bit range, else a TypeError, as WebIDL's [EnforceRange] does. */
+function enforceLong(v: number | undefined): number {
+  const n = +v!;
+  if (n !== n || n === Infinity || n === -Infinity) throw new TypeError("TypeError: the argument is not a finite number");
+  const t = whole(n);
+  if (t < -2147483648 || t > 2147483647) throw new TypeError("TypeError: the argument is outside the range of a long");
+  return t;
+}
+
+/** A byte for a value on 0..255, rounded to nearest with ties to even, as Chrome's pixel
+ *  conversion rounds. */
+function unorm8(v: number): number {
+  const x = v < 0 ? 0 : v > 255 ? 255 : v;
+  const f = Math.floor(x);
+  const d = x - f;
+  if (d > 0.5) return f + 1;
+  if (d < 0.5) return f;
+  return (f & 1) === 1 ? f + 1 : f;
+}
+
+/** One sRGB byte as linear-light sRGB. */
+function srgbToLinear(c: number): number {
+  const v = c / 255;
+  return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+}
+
+/** One linear-light sRGB channel as the sRGB value it shows. */
+function linearToSrgb(c: number): number {
+  return c <= 0.0031308 ? 12.92 * c : 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
+}
+
+/** A row of linear-light sRGB into XYZ D65, and the inverse. */
+function linearSrgbToXyz(r: number, g: number, b: number): number[] {
+  return [
+    0.41239079926595934 * r + 0.357584339383878 * g + 0.1804807884018343 * b,
+    0.21263900587151027 * r + 0.7151686787677559 * g + 0.07219231536073371 * b,
+    0.019330818715591851 * r + 0.11919477979462599 * g + 0.9505321522496606 * b,
+  ];
+}
+
+function xyzToLinearSrgb(x: number, y: number, z: number): number[] {
+  return [
+    3.2409699419045217 * x - 1.5373831775700939 * y - 0.49861076029300333 * z,
+    -0.96924363628087951 * x + 1.8759675015077204 * y + 0.041555057407175584 * z,
+    0.05563007969699358 * x - 0.20397695888897649 * y + 1.0569715142428784 * z,
+  ];
+}
+
+/** XYZ D65 into linear-light Display P3, and the inverse. */
+function xyzToLinearP3(x: number, y: number, z: number): number[] {
+  return [
+    2.493496911941425 * x - 0.93138361791912372 * y - 0.40271078445071679 * z,
+    -0.8294889695615747 * x + 1.7626640603183459 * y + 0.023624685841943584 * z,
+    0.035845830243784363 * x - 0.076172389268041762 * y + 0.95688452400768709 * z,
+  ];
+}
+
+function linearP3ToXyz(r: number, g: number, b: number): number[] {
+  return [
+    0.4865709486482162 * r + 0.26566769316909306 * g + 0.1982172852343625 * b,
+    0.2289745640697488 * r + 0.6917385218365064 * g + 0.079286914093745 * b,
+    0.04511338185890264 * g + 1.043944368900976 * b,
+  ];
+}
+
+/** Rewrites straight RGBA bytes in Chrome's sRGB into another of the predefined spaces. */
+function convertFromSrgb(bytes: Uint8ClampedArray, to: string): void {
+  for (let i = 0; i < bytes.length; i += 4) {
+    const lr = srgbToLinear(bytes[i]), lg = srgbToLinear(bytes[i + 1]), lb = srgbToLinear(bytes[i + 2]);
+    let r = lr, g = lg, b = lb;
+    if (to !== "srgb-linear") {
+      const xyz = linearSrgbToXyz(lr, lg, lb);
+      const p3 = xyzToLinearP3(xyz[0], xyz[1], xyz[2]);
+      if (to === "display-p3-linear") {
+        r = p3[0]; g = p3[1]; b = p3[2];
+      } else {
+        r = linearToSrgb(p3[0]); g = linearToSrgb(p3[1]); b = linearToSrgb(p3[2]);
+      }
+    }
+    bytes[i] = unorm8(r * 255);
+    bytes[i + 1] = unorm8(g * 255);
+    bytes[i + 2] = unorm8(b * 255);
   }
-  return out;
+}
+
+/** Rewrites straight RGBA bytes in one of the predefined spaces into Chrome's sRGB. */
+function convertToSrgb(bytes: Uint8ClampedArray, from: string): void {
+  for (let i = 0; i < bytes.length; i += 4) {
+    let lr: number, lg: number, lb: number;
+    if (from === "srgb-linear") {
+      lr = bytes[i] / 255; lg = bytes[i + 1] / 255; lb = bytes[i + 2] / 255;
+    } else if (from === "display-p3-linear") {
+      const xyz = linearP3ToXyz(bytes[i] / 255, bytes[i + 1] / 255, bytes[i + 2] / 255);
+      const rgb = xyzToLinearSrgb(xyz[0], xyz[1], xyz[2]);
+      lr = rgb[0]; lg = rgb[1]; lb = rgb[2];
+    } else {
+      const xyz = linearP3ToXyz(srgbToLinear(bytes[i]), srgbToLinear(bytes[i + 1]), srgbToLinear(bytes[i + 2]));
+      const rgb = xyzToLinearSrgb(xyz[0], xyz[1], xyz[2]);
+      lr = rgb[0]; lg = rgb[1]; lb = rgb[2];
+    }
+    bytes[i] = unorm8(linearToSrgb(lr) * 255);
+    bytes[i + 1] = unorm8(linearToSrgb(lg) * 255);
+    bytes[i + 2] = unorm8(linearToSrgb(lb) * 255);
+  }
 }
 
 /** A count of pixels, or the whole number a fraction of one names: toward zero, as a long is. */
@@ -848,24 +1024,35 @@ export class CanvasRenderingContext2D {
 
   // --- Pixels --------------------------------------------------------------
 
-  /** A blank ImageData of the given size in device pixels, for filling in and putting back. */
-  createImageData(sw: number, sh: number): ImageData {
-    const w = whole(sw), h = whole(sh);
-    if (w < 0 || h < 0) throw new Error("IndexSizeError: an ImageData can't have a negative size");
-    return new ImageData(w, h);
+  /** A blank ImageData of the given size in device pixels, for filling in and putting back. A
+   *  negative size names its magnitude; a zero one is an IndexSizeError, as in a browser. */
+  createImageData(a: number | ImageData, b?: number, settings?: ImageDataSettings): ImageData {
+    if (a instanceof ImageData) {
+      return new ImageData(a.width, a.height, { colorSpace: a.colorSpace, pixelFormat: a.pixelFormat });
+    }
+    const w = enforceLong(a), h = enforceLong(b);
+    if (w === 0 || h === 0) throw new Error("IndexSizeError: an ImageData can't have an empty size");
+    return new ImageData(w < 0 ? -w : w, h < 0 ? -h : h, settings);
   }
 
   /** The bitmap's pixels in the rect (in device pixels) as straight RGBA: what the canvas holds
-   *  now, with the parts of the rect outside it transparent. The transform doesn't apply. */
-  getImageData(sx: number, sy: number, sw: number, sh: number): ImageData {
-    const w = whole(sw), h = whole(sh);
-    if (w < 0 || h < 0) throw new Error("IndexSizeError: a rect of getImageData can't be negative");
+   *  now, with the parts of the rect outside it transparent. A negative width or height turns
+   *  the rect around its origin, and a zero one is an IndexSizeError, as Chrome does. The
+   *  transform doesn't apply. */
+  getImageData(sx: number, sy: number, sw: number, sh: number, settings?: ImageDataSettings): ImageData {
+    let x = enforceLong(sx), y = enforceLong(sy);
+    let w = enforceLong(sw), h = enforceLong(sh);
+    if (w < 0) { x += w; w = -w; }
+    if (h < 0) { y += h; h = -h; }
+    if (w === 0 || h === 0) throw new Error("IndexSizeError: a rect of getImageData can't have an empty size");
     if (w > 16384 || h > 16384) throw new Error("IndexSizeError: a rect of getImageData is too big");
-    let raw = new Uint8Array(w * h * 4);
-    hostCanvasGetImageData(this.hostId, sx, sy, w, h, (bytes) => {
-      for (let i = 0; i < bytes.length && i < raw.length; i++) raw[i] = bytes[i];
-    });
-    return new ImageData(w, h, new Uint8ClampedArray(raw.buffer));
+    const opts = settingsOf(settings);
+    const space = colorSpaceOf(opts, "srgb");
+    pixelFormatOf(opts);
+    const image = new ImageData(w, h, { colorSpace: space });
+    hostCanvasGetImageData(this.hostId, x, y, w, h, bytesView(image.data));
+    if (space !== "srgb") convertFromSrgb(image.data, space);
+    return image;
   }
 
   /** Draws an image or another canvas into the bitmap: the source rect (in the source's own
@@ -908,27 +1095,40 @@ export class CanvasRenderingContext2D {
 
   /** Writes pixels into the bitmap at (dx, dy), device pixels, replacing what is there: the
    *  transform, the clip and globalAlpha don't apply, as a browser's putImageData doesn't either.
-   *  The dirty rect picks the part of the image to write, in the image's own coordinates. */
+   *  The dirty rect picks the part of the image to write, in the image's own coordinates; a
+   *  negative width or height turns it around its origin, as Chrome does. */
   putImageData(data: ImageData, dx: number, dy: number, dirtyX: number = 0, dirtyY: number = 0,
     dirtyWidth: number = data.width, dirtyHeight: number = data.height): void {
-    const x0 = Math.max(0, whole(dirtyX));
-    const y0 = Math.max(0, whole(dirtyY));
-    const x1 = Math.min(data.width, whole(dirtyX) + whole(dirtyWidth));
-    const y1 = Math.min(data.height, whole(dirtyY) + whole(dirtyHeight));
-    if (x1 <= x0 || y1 <= y0) return;
-    const w = x1 - x0, h = y1 - y0;
-    const pixels = new Uint8ClampedArray(w * h * 4);
-    for (let y = 0; y < h; y++) {
-      for (let x = 0; x < w; x++) {
-        const from = ((y + y0) * data.width + (x + x0)) * 4;
-        const to = (y * w + x) * 4;
-        pixels[to] = data.data[from];
-        pixels[to + 1] = data.data[from + 1];
-        pixels[to + 2] = data.data[from + 2];
-        pixels[to + 3] = data.data[from + 3];
+    if (!(data instanceof ImageData)) throw new TypeError("TypeError: putImageData needs an ImageData");
+    const destX = enforceLong(dx), destY = enforceLong(dy);
+    let x = enforceLong(dirtyX), y = enforceLong(dirtyY);
+    let w = enforceLong(dirtyWidth), h = enforceLong(dirtyHeight);
+    if (w < 0) { x += w; w = -w; }
+    if (h < 0) { y += h; h = -h; }
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > data.width) w = data.width - x;
+    if (y + h > data.height) h = data.height - y;
+    if (w <= 0 || h <= 0) return;
+    if (data.colorSpace === "srgb") {
+      // The image's own bytes go across as they are; the host premultiplies them.
+      hostCanvasPutImageData(this.hostId, destX, destY, data.width, x, y, w, h, bytesView(data.data));
+    } else {
+      // A color-managed ImageData is converted into the bitmap's sRGB first.
+      const pixels = new Uint8ClampedArray(w * h * 4);
+      for (let row = 0; row < h; row++) {
+        for (let col = 0; col < w; col++) {
+          const from = ((row + y) * data.width + (col + x)) * 4;
+          const to = (row * w + col) * 4;
+          pixels[to] = data.data[from];
+          pixels[to + 1] = data.data[from + 1];
+          pixels[to + 2] = data.data[from + 2];
+          pixels[to + 3] = data.data[from + 3];
+        }
       }
+      convertToSrgb(pixels, data.colorSpace);
+      hostCanvasPutImageData(this.hostId, destX + x, destY + y, w, 0, 0, w, h, bytesView(pixels));
     }
-    hostCanvasPutImageData(this.hostId, dx + x0, dy + y0, w, h, base64Pixels(pixels));
     this.touched();
   }
 
