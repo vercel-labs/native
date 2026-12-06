@@ -22,7 +22,7 @@ import { localStorage, sessionStorage } from "./storage.ts";
 import { ServiceWorkerContainer } from "./updates.ts";
 import { invalidatePaint, invalidateStyle, layoutEpoch, markFullPaint } from "./invalidation.ts";
 import { viewport } from "./viewport.ts";
-import { hostOpenExternal, hostQuit, hostPostMessage, hostWindowBlur, hostWindowClose, hostWindowFocus, hostWindowFrame, hostWindowId, hostWindowOpen, hostWindowSetFrame } from "./host.ts";
+import { hostOpenExternal, hostQuit, hostPostMessage, hostWindowBlur, hostWindowClose, hostWindowFocus, hostWindowFrame, hostWindowId, hostWindowOpen, hostWindowResizable, hostWindowSetFrame, hostWindowSetResizable, hostWindowSetSizeLimits, hostWindowSizeLimit } from "./host.ts";
 import { mediaMatches, refreshSystemSettings, serializeMediaQueryList } from "./media.ts";
 import { setTargetText } from "./target-text.ts";
 import { Clipboard } from "./clipboard.ts";
@@ -1047,6 +1047,50 @@ export class Window {
     hostWindowSetFrame(Math.round(x), Math.round(y), -1, -1);
   }
 
+  /**
+   * Whether the user can resize this window by dragging its edges (and with the system's zoom
+   * control). A window can change this while it runs — a setup window that becomes the main
+   * workspace, for instance. Like a browser window, a window that is not resizable can still be
+   * resized by `resizeTo()`, which a page uses to lay itself out at a size it chooses.
+   */
+  get resizable(): boolean {
+    return hostWindowResizable() !== 0;
+  }
+  set resizable(on: boolean) {
+    hostWindowSetResizable(on ? 1 : 0);
+    windowConstraintsChanged();
+  }
+
+  /**
+   * The window's content limits, in CSS px, the same pixels `resizeTo()` takes; 0 means the
+   * limit is not set. A resize the page asks for, and a drag of the window's edge, stay within
+   * them. Setting a limit does not resize the window now; the next resize respects it.
+   */
+  get minWidth(): number {
+    return hostWindowSizeLimit(0);
+  }
+  set minWidth(px: number) {
+    setWindowSizeLimits(sizeLimit(px), this.minHeight, this.maxWidth, this.maxHeight);
+  }
+  get minHeight(): number {
+    return hostWindowSizeLimit(1);
+  }
+  set minHeight(px: number) {
+    setWindowSizeLimits(this.minWidth, sizeLimit(px), this.maxWidth, this.maxHeight);
+  }
+  get maxWidth(): number {
+    return hostWindowSizeLimit(2);
+  }
+  set maxWidth(px: number) {
+    setWindowSizeLimits(this.minWidth, this.minHeight, sizeLimit(px), this.maxHeight);
+  }
+  get maxHeight(): number {
+    return hostWindowSizeLimit(3);
+  }
+  set maxHeight(px: number) {
+    setWindowSizeLimits(this.minWidth, this.minHeight, this.maxWidth, sizeLimit(px));
+  }
+
   /** The window's left edge on screen, in CSS px. */
   get screenX(): number {
     return hostWindowFrame(0);
@@ -1304,6 +1348,44 @@ export class Window {
 
 export const window: Window = new Window();
 setWindowEventHost(window);
+
+/** A size limit as the host takes it: whole CSS px, and 0 for "not set". */
+function sizeLimit(px: number): number {
+  const n = Number(px);
+  return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+}
+
+/** Hands the four limits to the host in one call, each setter changing only its own. */
+function setWindowSizeLimits(minWidth: number, minHeight: number, maxWidth: number, maxHeight: number): void {
+  hostWindowSetSizeLimits(minWidth, minHeight, maxWidth, maxHeight);
+}
+
+/** Applies the resizability and size limits a build or an opened window named, before the page's
+ *  own scripts run: a page reads the same values from `resizable`, `minWidth` and their siblings
+ *  that a user would change later. */
+export function applyWindowOptions(options: string): void {
+  const values = new Map<string, string>();
+  for (const part of options.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq > 0) values.set(part.slice(0, eq).trim(), part.slice(eq + 1).trim());
+  }
+  if (values.has("resizable")) hostWindowSetResizable(values.get("resizable") === "yes" ? 1 : 0);
+  const limit = (key: string): number => {
+    const value = values.get(key);
+    return value === undefined ? 0 : sizeLimit(Number(value));
+  };
+  if (values.has("min-width") || values.has("min-height") || values.has("max-width") || values.has("max-height")) {
+    hostWindowSetSizeLimits(limit("min-width"), limit("min-height"), limit("max-width"), limit("max-height"));
+  }
+}
+
+/** A window's resizability changed under the page: `(resizable)` and any `@media` it guards are
+ *  evaluated again, as a system setting's change would have them. */
+function windowConstraintsChanged(): void {
+  markFullPaint();
+  invalidateStyle();
+  for (const q of window.queries) q.update();
+}
 
 /** The handles this page has on other windows, by id: the ones it opened, and its opener. */
 const proxies: Map<number, WindowProxy> = new Map();

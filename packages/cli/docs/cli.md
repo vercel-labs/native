@@ -147,7 +147,7 @@ WebGL 2, `NATIVE_ANGLE_DIR` naming an ANGLE build: the CLI's own one is packaged
 so npm does not install it on the machine doing the cross-build.
 
 ```console
-$ npm install --force @scriptc/runtime-win32-x64-msvc@0.4.14 @scriptc/llvm-win32-x64-msvc@0.4.14
+$ npm install --force @scriptc/runtime-win32-x64-msvc@0.5.0 @scriptc/llvm-win32-x64-msvc@0.5.0
 $ SCRIPTC_TARGET=x86_64-windows-gnu node compiler/cli.ts build examples/counter -o build/counter
 ```
 
@@ -358,12 +358,25 @@ Set the window's initial size in the page's `<head>`:
 <meta name="native-window" content="width=420, height=480">
 ```
 
-The same tag takes `min-width`, `min-height`, `resizable=no` and a `titlebar` style:
+The same tag takes `min-width`, `min-height`, `max-width`, `max-height`, `resizable=no` and a
+`titlebar` style:
 
 - `default`: the standard macOS titlebar.
 - `hidden`: the page draws to the top edge, under a transparent titlebar, with the traffic lights over it.
 - `hidden-inset`: the same, with a taller bar and the traffic lights set in, as in an app with its own toolbar.
 - `transparent`: like `hidden`, keeping the window title.
+
+The window can change these while it runs, as a browser exposes its own window's members:
+`window.resizable` is whether the user can drag the window's edges (a window that is not
+resizable can still be resized by `resizeTo()`), `window.minWidth`, `minHeight`, `maxWidth` and
+`maxHeight` are content limits in CSS px with `0` for a limit that is not set, and the
+`(resizable)` media feature follows `window.resizable`. A setup window that becomes the main
+workspace is one assignment:
+
+```ts
+window.resizable = false;   // the user can no longer drag the edges
+window.maxWidth = 1200;     // and resizeTo() stays within the page's limits
+```
 
 A page that draws into the titlebar lays out around the traffic lights with
 `env(titlebar-area-x)`, `env(titlebar-area-y)`, `env(titlebar-area-width)`, `env(titlebar-area-height)`

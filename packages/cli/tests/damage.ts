@@ -1,6 +1,5 @@
 // Damage-limited painting: a frame that only changed a box in a scroller paints just the damaged
-// rectangles, and NATIVE_VERIFY_DAMAGE's full repaint agrees with it pixel for pixel. A scroll
-// still takes the full path.
+// rectangles, and NATIVE_VERIFY_DAMAGE's full repaint agrees with it pixel for pixel.
 //   npm test
 
 import { spawnSync } from "node:child_process";
@@ -97,8 +96,9 @@ check("damaged frames match the full repaint", verify.every((v) => v.bad === 0),
   JSON.stringify(verify.filter((v) => v.bad > 0).slice(0, 5)));
 check("nothing outside the damage is left stale", verify.every((v) => v.frame === 0),
   JSON.stringify(verify.filter((v) => v.frame > 0).slice(0, 5)));
-check("a scroll composites its scrollport", damage.some((d) => d.reason === "composite"),
-  JSON.stringify(damage) + " stdout=" + JSON.stringify(r.stdout.trim().split("\n")));
+// A scroll of a list whose paint culled the rows outside its scrollport cannot composite the
+// recorded pixels — they do not hold those rows — so the step paints the scrollport instead;
+// tests/scroll-wheel-text.ts holds that frame's pixels to a full paint of the same page.
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

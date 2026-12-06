@@ -45,6 +45,7 @@
 #include <uiautomationcoreapi.h>
 #include "windows_gl.h"
 #include "svg-filter.h"
+#include "premultiply.h"
 // SQLite: the Windows host calls the system's winsqlite3.dll, the SQLite Windows 10 and later
 // ship, through the import library a build makes from vendor/winsqlite3.def. The API is declared
 // here rather than included, since winsqlite3 brings no header and the host uses only these calls.
@@ -307,6 +308,15 @@ static double g_scale = 1;         // device pixels per CSS pixel
 static double g_view_w = 0, g_view_h = 0;  // the view in CSS px
 static double g_win_w = 0, g_win_h = 0;
 static int g_window_shown = 0;
+/** Whether the user can resize the window, and its content size limits in CSS px (0 = none).
+ *  A page sets them at run time through window.resizable and window.minWidth & co. */
+static int g_resizable = 1;
+static double g_min_w = 0, g_min_h = 0, g_max_w = 0, g_max_h = 0;
+static double clamp_content(double value, double min, double max) {
+  if (min > 0 && value < min) value = min;
+  if (max > 0 && value > max) value = max;
+  return value;
+}
 
 static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
 static void paint_frame(void);
@@ -849,6 +859,24 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
     return 0;
   }
   switch (msg) {
+    case WM_GETMINMAXINFO: {
+      // The content limits a page set, in CSS px, as the frame sizes a drag may reach.
+      MINMAXINFO *mm = (MINMAXINFO *)lparam;
+      RECT min = {0, 0, (LONG)ceil(g_min_w * g_scale), (LONG)ceil(g_min_h * g_scale)};
+      RECT max = {0, 0, (LONG)ceil(g_max_w * g_scale), (LONG)ceil(g_max_h * g_scale)};
+      if (g_min_w > 0 || g_min_h > 0) {
+        AdjustWindowRectEx(&min, (DWORD)GetWindowLongW(hwnd, GWL_STYLE), GetMenu(hwnd) != NULL, 0);
+        mm->ptMinTrackSize.x = min.right - min.left;
+        mm->ptMinTrackSize.y = min.bottom - min.top;
+      }
+      if (g_max_w > 0 || g_max_h > 0) {
+        AdjustWindowRectEx(&max, (DWORD)GetWindowLongW(hwnd, GWL_STYLE), GetMenu(hwnd) != NULL, 0);
+        const LONG max_x = max.right - max.left, max_y = max.bottom - max.top;
+        if (g_max_w > 0) mm->ptMaxTrackSize.x = max_x > mm->ptMinTrackSize.x ? max_x : mm->ptMinTrackSize.x;
+        if (g_max_h > 0) mm->ptMaxTrackSize.y = max_y > mm->ptMinTrackSize.y ? max_y : mm->ptMinTrackSize.y;
+      }
+      return 0;
+    }
     case WM_GETOBJECT:
       if ((LONG)lparam == (LONG)UiaRootObjectId && g_ax_root) {
         // A UI Automation client asked for the window's tree: from the next frame on, it is built.
@@ -4731,11 +4759,21 @@ void host_open(double width, double height, const uint8_t *title, size_t title_l
   DragAcceptFiles(g_hwnd, TRUE);
   ax_ensure();
   g_scale = window_scale(g_hwnd);
+  // The resizability a page set before the window opened: the frame's drag edge and the
+  // maximize box go with it, while SetWindowPos (what resizeTo uses) still honours any size.
+  if (!g_resizable) {
+    LONG style = GetWindowLongW(g_hwnd, GWL_STYLE);
+    SetWindowLongW(g_hwnd, GWL_STYLE, style & ~(WS_THICKFRAME | WS_MAXIMIZEBOX));
+  }
   // The client area is the page's own size, whatever the frame around it costs.
-  RECT want = {0, 0, (LONG)ceil(width * g_scale), (LONG)ceil(height * g_scale)};
-  AdjustWindowRectEx(&want, WS_OVERLAPPEDWINDOW, g_menu_bar != NULL, 0);
+  double open_w = clamp_content(width, g_min_w, g_max_w);
+  double open_h = clamp_content(height, g_min_h, g_max_h);
+  RECT want = {0, 0, (LONG)ceil(open_w * g_scale), (LONG)ceil(open_h * g_scale)};
+  // The frame around the client area is the one this window has: a non-resizable window has no
+  // thick frame or maximize box, so its non-client metrics (and so its content size) differ.
+  AdjustWindowRectEx(&want, (DWORD)GetWindowLongW(g_hwnd, GWL_STYLE), g_menu_bar != NULL, 0);
   SetWindowPos(g_hwnd, NULL, 0, 0, want.right - want.left, want.bottom - want.top,
-               SWP_NOMOVE | SWP_NOZORDER);
+               SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED);
   update_view_size();
   ensure_window_target();
   ShowWindow(g_hwnd, SW_SHOW);
@@ -5952,11 +5990,11 @@ void host_window_set_frame(double x, double y, double w, double h) {
   double old_w = g_view_w, old_h = g_view_h;
   if (x >= 0) g_win_x = x;
   if (y >= 0) g_win_y = y;
-  if (w >= 0) g_win_w = w;
-  if (h >= 0) g_win_h = h;
+  if (w >= 0) g_win_w = clamp_content(w, g_min_w, g_max_w);
+  if (h >= 0) g_win_h = clamp_content(h, g_min_h, g_max_h);
   if (g_hwnd && !first) {
     RECT want = {0, 0, (LONG)ceil(g_win_w * g_scale), (LONG)ceil(g_win_h * g_scale)};
-    AdjustWindowRectEx(&want, WS_OVERLAPPEDWINDOW, g_menu_bar != NULL, 0);
+    AdjustWindowRectEx(&want, (DWORD)GetWindowLongW(g_hwnd, GWL_STYLE), g_menu_bar != NULL, 0);
     SetWindowPos(g_hwnd, NULL, (int)g_win_x, (int)g_win_y, want.right - want.left,
                  want.bottom - want.top, SWP_NOZORDER | SWP_NOACTIVATE);
     update_view_size();
@@ -5982,6 +6020,39 @@ double host_window_frame(int32_t which) {
   return which == 0 ? g_win_x : which == 1 ? g_win_y : which == 2 ? g_win_w : g_win_h;
 }
 
+int32_t host_window_resizable(void) {
+  if (g_hwnd) return (GetWindowLongW(g_hwnd, GWL_STYLE) & WS_THICKFRAME) != 0 ? 1 : 0;
+  return g_resizable;
+}
+
+void host_window_set_resizable(int32_t on) {
+  g_resizable = on != 0;
+  if (!g_hwnd) return;
+  LONG style = GetWindowLongW(g_hwnd, GWL_STYLE);
+  style = g_resizable ? (style | WS_THICKFRAME | WS_MAXIMIZEBOX)
+                      : (style & ~(WS_THICKFRAME | WS_MAXIMIZEBOX));
+  SetWindowLongW(g_hwnd, GWL_STYLE, style);
+  // The frame is redrawn for the new edge; the window keeps its place and size.
+  SetWindowPos(g_hwnd, NULL, 0, 0, 0, 0,
+               SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void host_window_set_size_limits(double minW, double minH, double maxW, double maxH) {
+  g_min_w = minW > 0 ? minW : 0;
+  g_min_h = minH > 0 ? minH : 0;
+  g_max_w = maxW > 0 ? maxW : 0;
+  g_max_h = maxH > 0 ? maxH : 0;
+  if (g_hwnd) {
+    // WM_GETMINMAXINFO reads the limits when the user next drags the frame.
+    SetWindowPos(g_hwnd, NULL, 0, 0, 0, 0,
+                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+  }
+}
+
+double host_window_size_limit(int32_t which) {
+  return which == 0 ? g_min_w : which == 1 ? g_min_h : which == 2 ? g_max_w : g_max_h;
+}
+
 void host_window_fullscreen(int32_t on) {
   if ((on != 0) == (g_fullscreen != 0)) return;
   g_fullscreen = on != 0;
@@ -5997,7 +6068,11 @@ void host_window_fullscreen(int32_t on) {
                      info.rcMonitor.right - info.rcMonitor.left,
                      info.rcMonitor.bottom - info.rcMonitor.top, SWP_FRAMECHANGED);
     } else {
-      SetWindowLongW(g_hwnd, GWL_STYLE, WS_OVERLAPPEDWINDOW | WS_VISIBLE);
+      // Leaving fullscreen restores the frame the page set: a window that was non-resizable
+      // before it went fullscreen stays non-resizable after it comes back.
+      LONG restore = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
+      if (!g_resizable) restore &= ~(WS_THICKFRAME | WS_MAXIMIZEBOX);
+      SetWindowLongW(g_hwnd, GWL_STYLE, restore);
       SetWindowPos(g_hwnd, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
     }
     release_target();
@@ -6234,9 +6309,9 @@ static void straight_rgba(const uint8_t *bgra, uint8_t *rgba, int w, int h, int 
       if (a == 0) {
         dst[x * 4 + 0] = dst[x * 4 + 1] = dst[x * 4 + 2] = dst[x * 4 + 3] = 0;
       } else {
-        dst[x * 4 + 0] = (uint8_t)(src[x * 4 + 2] * 255 / a);
-        dst[x * 4 + 1] = (uint8_t)(src[x * 4 + 1] * 255 / a);
-        dst[x * 4 + 2] = (uint8_t)(src[x * 4 + 0] * 255 / a);
+        dst[x * 4 + 0] = unpremul_round(src[x * 4 + 2], (uint8_t)a);
+        dst[x * 4 + 1] = unpremul_round(src[x * 4 + 1], (uint8_t)a);
+        dst[x * 4 + 2] = unpremul_round(src[x * 4 + 0], (uint8_t)a);
         dst[x * 4 + 3] = (uint8_t)a;
       }
     }
@@ -8279,74 +8354,48 @@ void host_canvas_draw_part(int32_t id, double x, double y, double w, double h, d
 }
 
 /** The canvas's own pixels, straight RGBA, as getImageData hands them over. */
-void host_canvas_get_image_data(int32_t id, double sx, double sy, double sw, double sh, cb_t cb) {
+void host_canvas_get_image_data(int32_t id, double sx, double sy, double sw, double sh,
+                                uint8_t *out, size_t n) {
+  int iw = (int)sw, ih = (int)sh;
+  if (iw < 0) iw = 0;
+  if (ih < 0) ih = 0;
+  size_t want = (size_t)iw * (size_t)ih * 4;
+  if (out == NULL || want > n) return;
+  memset(out, 0, want);
   Canvas *c = canvas_at(id);
-  if (!c || !c->bitmap || !(sw > 0) || !(sh > 0)) {
-    cb(NULL, 0);
-    return;
-  }
+  if (!c || !c->bitmap || !want) return;
   canvas_flush(c);
-  int x0 = (int)floor(sx), y0 = (int)floor(sy);
-  int w = (int)ceil(sw), h = (int)ceil(sh);
-  if (x0 < 0) {
-    w += x0;
-    x0 = 0;
-  }
-  if (y0 < 0) {
-    h += y0;
-    y0 = 0;
-  }
-  if (x0 + w > (int)c->w) w = (int)c->w - x0;
-  if (y0 + h > (int)c->h) h = (int)c->h - y0;
-  if (w <= 0 || h <= 0) {
-    cb(NULL, 0);
-    return;
-  }
+  long long x0 = (long long)floor(sx), y0 = (long long)floor(sy);
+  // Only the part of the rect the bitmap covers is copied out; the rest stays transparent black.
+  long long vx0 = x0 < 0 ? 0 : x0, vy0 = y0 < 0 ? 0 : y0;
+  long long vx1 = x0 + iw > (long long)c->w ? (long long)c->w : x0 + iw;
+  long long vy1 = y0 + ih > (long long)c->h ? (long long)c->h : y0 + ih;
+  if (vx1 <= vx0 || vy1 <= vy0) return;
+  int vw = (int)(vx1 - vx0), vh = (int)(vy1 - vy0);
   D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
       (D2D1_BITMAP_OPTIONS)(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW),
       D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
   ID2D1Bitmap1 *cpu = NULL;
-  if (FAILED(c->dc->CreateBitmap(D2D1::SizeU((UINT32)c->w, (UINT32)c->h), NULL, 0, &props, &cpu)) || !cpu) {
-    cb(NULL, 0);
-    return;
-  }
-  D2D1_RECT_U region = {(UINT32)x0, (UINT32)y0, (UINT32)(x0 + w), (UINT32)(y0 + h)};
+  if (FAILED(c->dc->CreateBitmap(D2D1::SizeU((UINT32)vw, (UINT32)vh), NULL, 0, &props, &cpu)) || !cpu) return;
+  D2D1_RECT_U region = {(UINT32)vx0, (UINT32)vy0, (UINT32)vx1, (UINT32)vy1};
   D2D1_MAPPED_RECT mapped = {0};
-  uint8_t *rgba = NULL;
   if (SUCCEEDED(cpu->CopyFromBitmap(NULL, c->bitmap, &region)) &&
       SUCCEEDED(cpu->Map(D2D1_MAP_OPTIONS_READ, &mapped))) {
-    rgba = (uint8_t *)malloc((size_t)w * (size_t)h * 4);
-    if (rgba) {
-      for (int y = 0; y < h; y++) {
-        const uint8_t *src = mapped.bits + (size_t)y * (size_t)mapped.pitch;
-        uint8_t *dst = rgba + (size_t)y * (size_t)w * 4;
-        for (int x = 0; x < w; x++) {
-          unsigned a = src[x * 4 + 3];
-          dst[x * 4 + 0] = a ? (uint8_t)(src[x * 4 + 2] * 255 / a) : 0;
-          dst[x * 4 + 1] = a ? (uint8_t)(src[x * 4 + 1] * 255 / a) : 0;
-          dst[x * 4 + 2] = a ? (uint8_t)(src[x * 4 + 0] * 255 / a) : 0;
-          dst[x * 4 + 3] = (uint8_t)a;
-        }
+    for (int y = 0; y < vh; y++) {
+      const uint8_t *src = mapped.bits + (size_t)y * (size_t)mapped.pitch;
+      uint8_t *dst = out + (((size_t)(vy0 - y0 + y) * (size_t)iw) + (size_t)(vx0 - x0)) * 4;
+      for (int x = 0; x < vw; x++, dst += 4) {
+        unsigned a = src[x * 4 + 3];
+        if (a == 0) continue; // the memset above left transparent black
+        dst[0] = unpremul_round(src[x * 4 + 2], (uint8_t)a);
+        dst[1] = unpremul_round(src[x * 4 + 1], (uint8_t)a);
+        dst[2] = unpremul_round(src[x * 4 + 0], (uint8_t)a);
+        dst[3] = (uint8_t)a;
       }
     }
     cpu->Unmap();
   }
   cpu->Release();
-  if (!rgba) {
-    cb(NULL, 0);
-    return;
-  }
-  cb(rgba, (size_t)w * (size_t)h * 4);
-  free(rgba);
-}
-
-static int base64_value(int ch) {
-  if (ch >= 'A' && ch <= 'Z') return ch - 'A';
-  if (ch >= 'a' && ch <= 'z') return ch - 'a' + 26;
-  if (ch >= '0' && ch <= '9') return ch - '0' + 52;
-  if (ch == '+') return 62;
-  if (ch == '/') return 63;
-  return -1;
 }
 
 /** Draws a decoded image into a canvas bitmap: the source rect (image pixels) into the dest rect,
@@ -8409,62 +8458,35 @@ void host_canvas_draw_canvas(int32_t id, int32_t sourceId, double dx, double dy,
 }
 
 /** Straight RGBA pixels written at a canvas offset, with every channel as given. */
-void host_canvas_put_image_data(int32_t id, double dx, double dy, double w, double h,
-                                const uint8_t *pixels, size_t n) {
+void host_canvas_put_image_data(int32_t id, double dx, double dy, double srcWidth,
+                                double x0, double y0, double w, double h, const uint8_t *pixels, size_t n) {
   Canvas *c = canvas_at(id);
-  if (!c || !c->bitmap || !(w > 0) || !(h > 0)) return;
-  int pw = (int)w, ph = (int)h;
-  // The bytes arrive base64'd, because an FFI call carries text.
-  size_t bytes = (n / 4) * 3;
-  uint8_t *raw = (uint8_t *)malloc(bytes ? bytes : 1);
-  if (!raw) return;
-  size_t at = 0;
-  uint32_t acc = 0;
-  int bits = 0;
-  for (size_t i = 0; i < n && at < bytes; i++) {
-    int v = base64_value(pixels[i]);
-    if (v < 0) continue;
-    acc = (acc << 6) | (uint32_t)v;
-    bits += 6;
-    if (bits >= 8) {
-      bits -= 8;
-      raw[at++] = (uint8_t)((acc >> bits) & 0xff);
-    }
-  }
-  if (at < (size_t)pw * (size_t)ph * 4) {
-    free(raw);
-    return;
-  }
+  int iw = (int)w, ih = (int)h;
+  int stride = (int)srcWidth;
+  int sx = (int)x0, sy = (int)y0;
+  if (!c || !c->bitmap || iw <= 0 || ih <= 0 || stride <= 0) return;
+  if (sx < 0 || sy < 0 || (uint64_t)(sx + iw) > (uint64_t)stride) return;
+  if ((uint64_t)(sy + ih) * (uint64_t)stride * 4u > (uint64_t)n) return;
   // Direct2D takes premultiplied BGRA; canvas pixels are straight RGBA.
-  uint8_t *bgra = (uint8_t *)malloc((size_t)pw * (size_t)ph * 4);
-  if (!bgra) {
-    free(raw);
-    return;
+  uint8_t *bgra = (uint8_t *)malloc((size_t)iw * (size_t)ih * 4);
+  if (!bgra) return;
+  for (int y = 0; y < ih; y++) {
+    const uint8_t *from = pixels + ((size_t)(sy + y) * (size_t)stride + (size_t)sx) * 4;
+    premul_row(bgra + (size_t)y * (size_t)iw * 4, from, iw, 1);
   }
-  for (int y = 0; y < ph; y++) {
-    for (int x = 0; x < pw; x++) {
-      const uint8_t *p = raw + ((size_t)y * (size_t)pw + (size_t)x) * 4;
-      uint8_t *o = bgra + ((size_t)y * (size_t)pw + (size_t)x) * 4;
-      unsigned a = p[3];
-      o[0] = (uint8_t)(p[2] * a / 255);
-      o[1] = (uint8_t)(p[1] * a / 255);
-      o[2] = (uint8_t)(p[0] * a / 255);
-      o[3] = (uint8_t)a;
-    }
-  }
-  free(raw);
   D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
       D2D1_BITMAP_OPTIONS_NONE,
       D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
   ID2D1Bitmap1 *src = NULL;
   ID2D1DeviceContext *dc = canvas_begin(c);
   if (dc &&
-      SUCCEEDED(dc->CreateBitmap(D2D1::SizeU((UINT32)pw, (UINT32)ph), bgra, (UINT32)pw * 4, &props, &src)) &&
+      SUCCEEDED(dc->CreateBitmap(D2D1::SizeU((UINT32)iw, (UINT32)ih), bgra, (UINT32)iw * 4, &props, &src)) &&
       src) {
     dc->SetTransform(D2D1::IdentityMatrix());
     dc->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
     // putImageData is unaffected by the transform, alpha or composite in effect.
-    D2D1_RECT_F dest = D2D1::RectF((FLOAT)dx, (FLOAT)dy, (FLOAT)(dx + pw), (FLOAT)(dy + ph));
+    FLOAT left = (FLOAT)(dx + sx), top = (FLOAT)(dy + sy);
+    D2D1_RECT_F dest = D2D1::RectF(left, top, left + (FLOAT)iw, top + (FLOAT)ih);
     dc->DrawBitmap(src, &dest, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, NULL);
     dc->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
     src->Release();

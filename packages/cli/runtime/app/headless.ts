@@ -473,6 +473,10 @@ export function run(): void {
     publishTitlebarArea(config.windowOptions, config.width, false);
     // The run has no window to open: its frame is the page's size, at the screen's corner.
     hostWindowSetFrame(0, 0, config.width, config.height);
+    // A size limit can clamp the frame the host was just asked for. The page lays out at the
+    // frame it actually got, as a windowed run does at hostViewWidth/hostViewHeight.
+    viewport.w = hostViewWidth();
+    viewport.h = hostViewHeight();
   }
   if (wantsSnapshot) {
     // Let module-level user code and its timers settle first.

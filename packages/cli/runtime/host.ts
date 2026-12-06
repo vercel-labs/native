@@ -51,6 +51,15 @@ export declare function hostWindowClosed(): number;
 export declare function hostWindowSetFrame(x: number, y: number, w: number, h: number): void;
 /** One number of this window's frame: 0 x, 1 y, 2 width, 3 height, in screen coordinates. */
 export declare function hostWindowFrame(which: number): number;
+/** 1 while the user can resize this window by its edges, 0 when they cannot. */
+export declare function hostWindowResizable(): number;
+/** Lets the user resize this window, or stops them; resizeTo() still works either way. */
+export declare function hostWindowSetResizable(on: number): void;
+/** One of this window's content size limits: 0 min width, 1 min height, 2 max width, 3 max height;
+ *  0 for a limit that is not set. */
+export declare function hostWindowSizeLimit(which: number): number;
+/** Sets this window's content size limits, in CSS px; 0 leaves that limit unset. */
+export declare function hostWindowSetSizeLimits(minWidth: number, minHeight: number, maxWidth: number, maxHeight: number): void;
 /** Puts this window in or out of fullscreen, as the green button does. */
 export declare function hostWindowFullscreen(on: number): void;
 /** 1 while this window is fullscreen. */
@@ -395,17 +404,18 @@ export declare function hostTextMetrics(text: string, size: number, weight: numb
 
 /**
  * A rect of the canvas bitmap's own pixels, as getImageData hands them over: RGBA with every
- * channel straight rather than premultiplied, rows top down. Pixels outside the bitmap read as
- * transparent black. The bytes come to the callback once, inside the call.
+ * channel straight rather than premultiplied, rows top down, written into `out` (which holds
+ * `sw * sh * 4` bytes). Pixels outside the bitmap read as transparent black.
  */
 export declare function hostCanvasGetImageData(id: number, sx: number, sy: number, sw: number, sh: number,
-  receive: (bytes: Uint8Array) => void): void;
+  out: Uint8Array): void;
 /**
- * Writes straight RGBA pixels into the bitmap at an integer offset, replacing what is there. The
- * pixels are base64: FFI strings are the only bytes that can be handed to the host, and a pixel
- * buffer isn't text.
+ * Writes the `w * h` block at (x0, y0) of a `srcWidth`-wide straight RGBA image into the bitmap at
+ * (dx + x0, dy + y0), replacing what is there. The host premultiplies as it stores, so the bytes
+ * go across the FFI as they are.
  */
-export declare function hostCanvasPutImageData(id: number, dx: number, dy: number, w: number, h: number, pixels: string): void;
+export declare function hostCanvasPutImageData(id: number, dx: number, dy: number, srcWidth: number,
+  x0: number, y0: number, w: number, h: number, pixels: Uint8Array): void;
 
 /** Registers a font file and binds it to a family name. Call before drawing text in it. */
 /** One @font-face file: its family id minus FF_CUSTOM, its weight range and 1 when italic. */
