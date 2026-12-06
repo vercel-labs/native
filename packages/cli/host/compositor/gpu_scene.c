@@ -665,7 +665,8 @@ static int scene_chunk_gradient(GpuScene *s, const CompWalkChunk *c, const Scene
   if (!scene_pack_stops(s, cmd->text, &off, &count)) return 1;
   double bx, by, bw, bh;
   // The conic path clips to a plain snapped rect in user space even inside a transform.
-  scene_snap_rect(t, cmd->kind == CMD_GRADIENT_CONIC ? 0 : c->transforms, ph,
+  scene_snap_rect(t, cmd->kind == CMD_GRADIENT_CONIC ? 0 :
+                      c->transforms - c->scroll_transforms, ph,
                   cmd->x, cmd->y, cmd->w, cmd->h, &bx, &by, &bw, &bh);
   GpuGradient *g;
   GpuDraw *d;
@@ -928,9 +929,15 @@ static int scene_replay_range(GpuScene *s, GpuMetal *gpu, CmdList *list, size_t 
           int inner = 0;
           for (size_t j = i + 1; j < end; j++) {
             int k2 = list->cmds[j].kind;
-            if (k2 == CMD_CLIP || k2 == CMD_CLIP_ROUND) {
+            // Every state opened inside the clipped range has its own pop: a transform or a clip
+            // closes with CMD_UNCLIP, an effect with CMD_EFFECT_POP, a mask with CMD_MASK_POP, a
+            // perspective with CMD_PERSPECTIVE_POP. The clip's own pop is the one that returns
+            // the depth to zero, so ink from later siblings is never left out of the scan.
+            if (k2 == CMD_CLIP || k2 == CMD_CLIP_ROUND || k2 == CMD_TRANSFORM ||
+                k2 == CMD_EFFECT_PUSH || k2 == CMD_MASK_PUSH || k2 == CMD_PERSPECTIVE_PUSH) {
               inner++;
-            } else if (k2 == CMD_UNCLIP) {
+            } else if (k2 == CMD_UNCLIP || k2 == CMD_EFFECT_POP || k2 == CMD_MASK_POP ||
+                       k2 == CMD_PERSPECTIVE_POP) {
               if (inner == 0) { pop = j; break; }
               inner--;
             }
@@ -951,12 +958,17 @@ static int scene_replay_range(GpuScene *s, GpuMetal *gpu, CmdList *list, size_t 
           scene_point(&st.t, cmd->x + cmd->w, cmd->y + cmd->h, &ax, &ay);
           rx0 = fmin(rx0, ax); ry0 = fmin(ry0, ay);
           rx1 = fmax(rx1, ax); ry1 = fmax(ry1, ay);
-          // CMD_CLIP_ROUND keeps its radii per corner in r[]; the scalar radius is unset there.
-          double rad = cmd->radius;
-          for (int k = 0; k < 8; k++) if (cmd->r[k] > rad) rad = cmd->r[k];
-          double r = rad * st.t.a;
-          if (r > (rx1 - rx0) * 0.5) r = (rx1 - rx0) * 0.5;
-          if (r > (ry1 - ry0) * 0.5) r = (ry1 - ry0) * 0.5;
+          // CMD_CLIP_ROUND keeps its radii per corner in r[] as (horizontal, vertical) pairs; the
+          // scalar radius is unset there. Each axis is clamped on its own: an asymmetric corner is
+          // as wide as its horizontal radius even when the vertical one is small.
+          double rh = cmd->radius, rv = cmd->radius;
+          for (int k = 0; k < 8; k += 2) {
+            if (cmd->r[k] > rh) rh = cmd->r[k];
+            if (cmd->r[k + 1] > rv) rv = cmd->r[k + 1];
+          }
+          double rx = rh * st.t.a, ry = rv * st.t.a;
+          if (rx > (rx1 - rx0) * 0.5) rx = (rx1 - rx0) * 0.5;
+          if (ry > (ry1 - ry0) * 0.5) ry = (ry1 - ry0) * 0.5;
           InkBox ink;
           ink.x0 = ink.y0 = ink.x1 = ink.y1 = 0.0;
           ink.any = 0;
@@ -964,11 +976,11 @@ static int scene_replay_range(GpuScene *s, GpuMetal *gpu, CmdList *list, size_t 
           CGAffineTransform m = CGAffineTransformMake(st.t.a, st.t.b, st.t.c, st.t.d, st.t.tx, st.t.ty);
           ink_range(&ink, list, i + 1, pop, m, 0);
           int reaches = ink.full;
-          if (!reaches && ink.any && r > 0.0) {
-            reaches = (ink.x0 < rx0 + r && ink.x1 > rx0 && ink.y0 < ry0 + r && ink.y1 > ry0) ||
-                      (ink.x0 < rx1 && ink.x1 > rx1 - r && ink.y0 < ry0 + r && ink.y1 > ry0) ||
-                      (ink.x0 < rx0 + r && ink.x1 > rx0 && ink.y0 < ry1 && ink.y1 > ry1 - r) ||
-                      (ink.x0 < rx1 && ink.x1 > rx1 - r && ink.y0 < ry1 && ink.y1 > ry1 - r);
+          if (!reaches && ink.any && (rx > 0.0 || ry > 0.0)) {
+            reaches = (ink.x0 < rx0 + rx && ink.x1 > rx0 && ink.y0 < ry0 + ry && ink.y1 > ry0) ||
+                      (ink.x0 < rx1 && ink.x1 > rx1 - rx && ink.y0 < ry0 + ry && ink.y1 > ry0) ||
+                      (ink.x0 < rx0 + rx && ink.x1 > rx0 && ink.y0 < ry1 && ink.y1 > ry1 - ry) ||
+                      (ink.x0 < rx1 && ink.x1 > rx1 - rx && ink.y0 < ry1 && ink.y1 > ry1 - ry);
           }
           if (reaches) {
             g_scene_decline_reason = "clip-rounded";
@@ -1438,14 +1450,14 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
       // squares, which is the common case for a rounded ancestor around interior content.
       CompRect box = chunk_region(c, &c->m, pw, ph);
       double x0 = cl->x, y0 = cl->y, x1 = cl->x + cl->w, y1 = cl->y + cl->h;
-      double r = cl->r;
-      if (r > (x1 - x0) * 0.5) r = (x1 - x0) * 0.5;
-      if (r > (y1 - y0) * 0.5) r = (y1 - y0) * 0.5;
+      double rx = cl->r, ry = cl->r;
+      if (rx > (x1 - x0) * 0.5) rx = (x1 - x0) * 0.5;
+      if (ry > (y1 - y0) * 0.5) ry = (y1 - y0) * 0.5;
       double b0 = box.x, c0 = box.y, b1 = box.x + box.w, c1 = box.y + box.h;
-      int hits = (b0 < x0 + r && b1 > x0 && c0 < y0 + r && c1 > y0) ||
-                 (b0 < x1 && b1 > x1 - r && c0 < y0 + r && c1 > y0) ||
-                 (b0 < x0 + r && b1 > x0 && c0 < y1 && c1 > y1 - r) ||
-                 (b0 < x1 && b1 > x1 - r && c0 < y1 && c1 > y1 - r);
+      int hits = (b0 < x0 + rx && b1 > x0 && c0 < y0 + ry && c1 > y0) ||
+                 (b0 < x1 && b1 > x1 - rx && c0 < y0 + ry && c1 > y0) ||
+                 (b0 < x0 + rx && b1 > x0 && c0 < y1 && c1 > y1 - ry) ||
+                 (b0 < x1 && b1 > x1 - rx && c0 < y1 && c1 > y1 - ry);
       if (hits) {
         g_scene_decline_reason = "clip-rounded";
         if (gpu_raster_stats()) {
@@ -1463,7 +1475,7 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
     if (cx1 <= cx0 || cy1 <= cy0) break;
   }
   if (cx1 <= cx0 || cy1 <= cy0) return 1;
-  RangeState st = {t, c->transforms > c->scroll_transforms, cx0, cy0, cx1, cy1};
+  RangeState st = {t, c->transforms - c->scroll_transforms, cx0, cy0, cx1, cy1};
   // An opacity group's alpha multiplies the whole group, not each draw: the chunk's commands go
   // into a layer of the chunk's clip rect, composited once at that alpha, as the compositor does.
   if (c->alpha < 1.0f) {
@@ -1557,7 +1569,12 @@ static int scene_chunk_media(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c,
     CompRect src;
     int flags = 0;
     int tex = canvas_texture(b, cmd, &src, &flags);
-    if (tex < 0) return 1; // not presented yet, as the CG path paints nothing
+    if (tex < 0) {
+      // No texture to sample (a WebGL canvas without IOSurfaces, NATIVE_GL_SURFACE=0, or a canvas
+      // whose texture could not be made): the chunk must decline so its CoreGraphics raster draws
+      // the canvas bitmap, not be reported as handled with nothing painted.
+      return 0;
+    }
     double dx0 = 0, dy0 = 0, dx1 = 0, dy1 = 0;
     double xs[2] = {cmd->x, cmd->x + cmd->w}, ys[2] = {cmd->y, cmd->y + cmd->h};
     for (int k = 0; k < 4; k++) {
@@ -1576,6 +1593,9 @@ static int scene_chunk_media(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c,
     gpu_u32 gflags = (gpu_u32)(flags & (GPU_IMAGE_PREMULTIPLY | GPU_IMAGE_OPAQUE |
                                         GPU_IMAGE_LINEAR));
     if (cmd->smooth) gflags |= GPU_IMAGE_LINEAR;
+    // The canvas writes this texture again on its next present, so the frame that samples it is
+    // recorded and waits before the host overwrites the buffer, as the chunk path does.
+    gflags |= GPU_IMAGE_TRACKED;
     if (!scene_media_image(s, tex, dx0, dy0, dx1 - dx0, dy1 - dy0, &slice, gflags, alpha,
                            clip)) return 0;
     return 1;
@@ -1585,7 +1605,8 @@ static int scene_chunk_media(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c,
   if (tex < 0) return 1;
   SceneSlice slice = scene_slice(tw, th, 0, 0, 0, 0);
   double dx, dy, dw, dh;
-  scene_snap_rect(&t, c->transforms, ph, cmd->x, cmd->y, cmd->w, cmd->h, &dx, &dy, &dw, &dh);
+  scene_snap_rect(&t, c->transforms - c->scroll_transforms, ph, cmd->x, cmd->y, cmd->w,
+                  cmd->h, &dx, &dy, &dw, &dh);
   gpu_u32 gflags = GPU_IMAGE_PREMULTIPLY | GPU_IMAGE_LINEAR | GPU_IMAGE_TRACKED;
   if (!scene_media_image(s, tex, dx, dy, dw, dh, &slice, gflags, alpha, clip)) return 0;
   return 1;

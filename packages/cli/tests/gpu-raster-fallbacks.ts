@@ -271,6 +271,14 @@ g.fillRect(24, 24, 120, 60);
   ok("canvas-opacity: the GPU scene draws the canvas", draws > 0, `${draws} draws`);
   ok("canvas-opacity: the canvas took its texture, not a CG raster", fallbacks === 0,
      `${fallbacks} fallback spans`);
+  let tracked = 0;
+  for (const m of on.stderr.matchAll(/gpu_raster: draws=\d+ instances=\d+ fallbacks=\d+ tracked=(\d+)/g)) {
+    tracked += Number(m[1]);
+  }
+  // A canvas is written again by its next present: the frame that samples it has to be recorded
+  // as a reader of that texture, or the buffer is overwritten under the frame.
+  ok("canvas-opacity: the canvas texture is tracked for the frame", tracked > 0,
+     `${tracked} tracked reads`);
 }
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
