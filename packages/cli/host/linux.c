@@ -19,6 +19,7 @@
 #include <string.h>
 #include <strings.h>
 #include "svg-filter.h"
+#include "premultiply.h"
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -7601,23 +7602,17 @@ static void canvas_paint(cairo_t *cr, const Cmd *c) {
 
 // The bitmap's own pixels, the way getImageData hands them over: RGBA with every channel straight,
 // rows top down. A pixel the rect asks for outside the bitmap reads as transparent black.
-typedef void (*pixels_cb)(const uint8_t *, size_t);
 
-/** A premultiplied channel as the straight one it stands for. */
-static uint8_t straight_channel(uint8_t v, unsigned a) {
-  unsigned s = ((unsigned)v * 255 + a / 2) / a;
-  return (uint8_t)(s > 255 ? 255 : s);
-}
-
-void host_canvas_get_image_data(int32_t id, double sx, double sy, double sw, double sh, pixels_cb cb) {
+void host_canvas_get_image_data(int32_t id, double sx, double sy, double sw, double sh, uint8_t *out, size_t n) {
   ensure_channels();
   int w = (int)sw, h = (int)sh;
   if (w < 0) w = 0;
   if (h < 0) h = 0;
-  size_t n = (size_t)w * (size_t)h * 4;
-  uint8_t *out = n ? (uint8_t *)calloc(n, 1) : NULL;
+  size_t want = (size_t)w * (size_t)h * 4;
+  if (out == NULL || want > n) return;
+  memset(out, 0, want);
   Canvas *c = canvas_at(id);
-  if (c && c->ctx && n) {
+  if (c && c->ctx && want) {
     cairo_surface_flush(c->surface);
     const uint8_t *data = cairo_image_surface_get_data(c->surface);
     size_t stride = (size_t)cairo_image_surface_get_stride(c->surface);
@@ -7632,29 +7627,16 @@ void host_canvas_get_image_data(int32_t id, double sx, double sy, double sw, dou
         const uint8_t *p = data + (size_t)ty * stride + (size_t)tx * 4;
         uint8_t *o = out + ((size_t)y * (size_t)w + (size_t)x) * 4;
         unsigned a = p[A];
-        if (a == 0) continue; // transparent black, which calloc already left there
-        o[0] = straight_channel(p[R], a);
-        o[1] = straight_channel(p[G], a);
-        o[2] = straight_channel(p[B], a);
+        if (a == 0) continue; // transparent black, which the clear above left there
+        o[0] = unpremul_round(p[R], (uint8_t)a);
+        o[1] = unpremul_round(p[G], (uint8_t)a);
+        o[2] = unpremul_round(p[B], (uint8_t)a);
         o[3] = (uint8_t)a;
       }
     }
   }
-  cb(out, n);
-  free(out);
 }
 
-static int b64_value(uint8_t ch) {
-  if (ch >= 'A' && ch <= 'Z') return ch - 'A';
-  if (ch >= 'a' && ch <= 'z') return ch - 'a' + 26;
-  if (ch >= '0' && ch <= '9') return ch - '0' + 52;
-  if (ch == '+') return 62;
-  if (ch == '/') return 63;
-  return -1;
-}
-
-// Straight RGBA bytes, base64 in as many bytes as `n * 3 / 4`: pixels written at an integer offset
-// in the bitmap's own space, replacing what is there, whatever the transform, clip and alpha are.
 // Draws a decoded image into a canvas bitmap: the source rect (image pixels) into the dest rect,
 // with the canvas's globalAlpha and composite mode applied to the whole operation.
 void host_canvas_draw_image(int32_t id, int32_t imageId, double dx, double dy, double dw, double dh,
@@ -7734,54 +7716,53 @@ void host_canvas_draw_canvas(int32_t id, int32_t sourceId, double dx, double dy,
   cairo_surface_mark_dirty(c->surface);
 }
 
-void host_canvas_put_image_data(int32_t id, double dx, double dy, double w, double h, const uint8_t *b64b, size_t n) {
+void host_canvas_put_image_data(int32_t id, double dx, double dy, double srcWidth,
+                                double x0, double y0, double w, double h, const uint8_t *pixels, size_t n) {
   ensure_channels();
   Canvas *c = canvas_at(id);
   if (!c || !c->ctx) return;
   int iw = (int)w, ih = (int)h;
-  if (iw <= 0 || ih <= 0) return;
-  size_t want = (size_t)iw * (size_t)ih * 4;
-  uint8_t *px = (uint8_t *)malloc(want);
-  if (!px) return;
-  size_t at = 0;
-  int acc = 0, bits = 0;
-  for (size_t i = 0; i < n && at < want; i++) {
-    int v = b64_value(b64b[i]);
-    if (v < 0) continue;
-    acc = (acc << 6) | v;
-    bits += 6;
-    if (bits >= 8) {
-      bits -= 8;
-      px[at++] = (uint8_t)((acc >> bits) & 0xff);
-    }
-  }
+  int stride = (int)srcWidth;
+  int sx = (int)x0, sy = (int)y0;
+  if (iw <= 0 || ih <= 0 || stride <= 0) return;
+  if (sx < 0 || sy < 0 || (uint64_t)(sx + iw) > (uint64_t)stride) return;
+  if ((uint64_t)(sy + ih) * (uint64_t)stride * 4u > (uint64_t)n) return;
   cairo_surface_flush(c->surface);
   uint8_t *data = cairo_image_surface_get_data(c->surface);
-  size_t stride = (size_t)cairo_image_surface_get_stride(c->surface);
-  const int R = g_ch_r, G = g_ch_g, B = g_ch_b, A = g_ch_a;
-  long long x0 = (long long)floor(dx), y0 = (long long)floor(dy);
+  size_t rowBytes = (size_t)cairo_image_surface_get_stride(c->surface);
+  // ARGB32 in memory is BGRA on a little-endian machine; the detected channel offsets say
+  // whether the bitmap happens to be that, and an unusual order falls back to the scalar loop.
+  int bgra = g_ch_r == 2 && g_ch_g == 1 && g_ch_b == 0 && g_ch_a == 3;
+  long long tx0 = (long long)floor(dx) + sx;
+  long long ty0 = (long long)floor(dy) + sy;
+  long long left = tx0 < 0 ? -tx0 : 0;
+  long long right = tx0 + iw;
+  if (right > (long long)c->w) right = (long long)c->w;
+  long long count = right - tx0 - left;
+  if (count <= 0) return;
   for (int y = 0; y < ih; y++) {
-    long long ty = y0 + y;
+    long long ty = ty0 + y;
     if (ty < 0 || ty >= (long long)c->h) continue;
-    for (int x = 0; x < iw; x++) {
-      long long tx = x0 + x;
-      if (tx < 0 || tx >= (long long)c->w) continue;
-      size_t i = ((size_t)y * (size_t)iw + (size_t)x) * 4;
-      unsigned a = px[i + 3];
-      uint8_t *p = data + (size_t)ty * stride + (size_t)tx * 4;
-      if (a == 0) {
-        p[0] = p[1] = p[2] = p[3] = 0;
-      } else {
-        // Straight to premultiplied, the way the bitmap stores a pixel.
-        p[R] = (uint8_t)((px[i] * a + 127) / 255);
-        p[G] = (uint8_t)((px[i + 1] * a + 127) / 255);
-        p[B] = (uint8_t)((px[i + 2] * a + 127) / 255);
-        p[A] = (uint8_t)a;
+    const uint8_t *from = pixels + (((size_t)(sy + y) * (size_t)stride) + (size_t)(sx + left)) * 4;
+    uint8_t *to = data + (size_t)ty * rowBytes + (size_t)(tx0 + left) * 4;
+    if (bgra) {
+      premul_row(to, from, (int)count, 1);
+    } else {
+      for (long long x = 0; x < count; x++) {
+        uint8_t a = from[(size_t)x * 4 + 3];
+        uint8_t *p = to + (size_t)x * 4;
+        if (a == 0) {
+          p[0] = p[1] = p[2] = p[3] = 0;
+        } else {
+          p[g_ch_r] = premul_round(from[(size_t)x * 4], a);
+          p[g_ch_g] = premul_round(from[(size_t)x * 4 + 1], a);
+          p[g_ch_b] = premul_round(from[(size_t)x * 4 + 2], a);
+          p[g_ch_a] = a;
+        }
       }
     }
   }
   cairo_surface_mark_dirty(c->surface);
-  free(px);
 }
 
 // ---------------------------------------------------------------------------
@@ -7853,9 +7834,9 @@ static int snapshot_write_png(const char *name, cairo_surface_t *surface) {
             o[0] = o[1] = o[2] = o[3] = 0;
           } else {
             // Premultiplied to straight, the way a PNG holds a pixel.
-            o[0] = straight_channel(p[R], a);
-            o[1] = straight_channel(p[G], a);
-            o[2] = straight_channel(p[B], a);
+            o[0] = unpremul_round(p[R], (uint8_t)a);
+            o[1] = unpremul_round(p[G], (uint8_t)a);
+            o[2] = unpremul_round(p[B], (uint8_t)a);
             o[3] = (unsigned char)a;
           }
         }

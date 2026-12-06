@@ -15,3 +15,7 @@ one. Noto Sans is Copyright (c) Google, under the SIL Open Font License 1.1.
 `Literata-Variable-Subset.ttf` is a subset of Literata Variable (wght and opsz axes) cut the same
 way, whose default figures are proportional and which carries `tnum` and `smcp`, for the feature
 tests. Literata is Copyright (c) Google and Typotheca, under the SIL Open Font License 1.1.
+
+`COLR-palettes-test-font.ttf` is the colour-font fixture from Web Platform Tests
+(`css/css-fonts/resources/COLR-palettes-test-font.ttf`), under WPT's 3-clause BSD license; the
+font-palette test uses it to paint the same glyph with two different palette overrides.
