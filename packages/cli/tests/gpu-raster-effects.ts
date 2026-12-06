@@ -329,5 +329,76 @@ const ROUNDED_PAGE = `<!doctype html><html><head><meta charset="utf-8">
      "no clip-rounded decline reported");
 }
 
+// 7. Review-thread cases: disjoint nested clips inside a group, a rounded overflow clip inside a
+//    group, a blur group under a CSS scale, and a radial gradient under a CSS scale.
+const CW = 400, CH = 240;
+const REVIEW_PAGE = `<!doctype html><html><head><meta charset="utf-8">
+<meta name="native-window" content="width=${CW}, height=${CH}">
+<style>html, body { margin: 0; width: ${CW}px; height: ${CH}px; background: #ffffff; }
+.m { position: absolute; top: 10px; height: 60px;
+  -webkit-mask-image: linear-gradient(#000, #000); mask-image: linear-gradient(#000, #000); }
+#d1 { left: 10px; width: 100px; }
+#d1 .outer { position: absolute; left: 0; top: 0; width: 60px; height: 60px; overflow: hidden; }
+#d1 .inner { position: absolute; left: 80px; top: 0; width: 60px; height: 60px; overflow: hidden;
+  background: #1d4ed8; }
+#d1 .inner div { width: 100%; height: 100%; background: #dc2626; }
+#d2 { left: 130px; width: 100px; }
+#d2 .round { position: absolute; left: 0; top: 0; width: 100px; height: 60px;
+  border-radius: 28px; overflow: hidden; }
+#d2 .round div { width: 100%; height: 100%; background: linear-gradient(90deg, #059669, #f59e0b); }
+#d3 { position: absolute; left: 10px; top: 90px; width: 120px; height: 60px;
+  transform: scale(1.6); transform-origin: 0 0; }
+#d3 div { position: absolute; left: 10px; top: 10px; width: 80px; height: 40px;
+  background: linear-gradient(90deg, #1d4ed8, #dc2626); filter: blur(1px); }
+#d4 { position: absolute; left: 240px; top: 90px; width: 100px; height: 60px;
+  transform: scale(1.5); transform-origin: 0 0;
+  background: radial-gradient(circle at 50% 50%, #fbbf24 0, #dc2626 60%, #1d4ed8 100%); }
+</style></head><body>
+<div class="m" id="d1"><div class="outer"><div class="inner"><div></div></div></div></div>
+<div class="m" id="d2"><div class="round"><div></div></div></div>
+<div id="d3"><div></div></div>
+<div id="d4"></div>
+</body></html>`;
+
+{
+  const exe = buildPage("review", REVIEW_PAGE);
+  const off = snapshot(exe, "review-off", false, false);
+  const on = snapshot(exe, "review-on", true, true);
+  const gpuNoFx = snapshot(exe, "review-gpu-no-effects", true, false);
+
+  // (1) Disjoint clips inside a mask: the intersection is empty, so nothing of the child paints.
+  {
+    const d = diffRegion(off.image, on.image, 20, 20, 200, 120);
+    console.log(`# disjoint clips: differing=${d.differing} max=${d.max}/255 mean=${d.mean.toFixed(3)}`);
+    ok("disjoint nested clips: nothing paints between them", d.max <= 1 && d.mean <= 0.05,
+       `${d.differing} differ, max ${d.max}, mean ${d.mean.toFixed(3)}`);
+  }
+  // (2) A rounded overflow clip inside a mask whose content reaches the corners: the group must
+  //     decline and the corners must match the replay.
+  {
+    const d = diffRegion(off.image, on.image, 260, 20, 200, 120);
+    console.log(`# rounded clip in a mask: differing=${d.differing} max=${d.max}/255 mean=${d.mean.toFixed(3)}`);
+    ok("rounded overflow clip in a mask: corners match the replay", d.max <= 1 && d.mean <= 0.05,
+       `${d.differing} differ, max ${d.max}, mean ${d.mean.toFixed(3)}`);
+    const reasons = on.stderr.match(/gpu_raster_decline: [^\n]*reason=clip-rounded/g) ?? [];
+    ok("rounded overflow clip in a mask: declines", reasons.length > 0, "no clip-rounded decline");
+  }
+  // (3) A blur group under a CSS scale blurs at the scaled device size.
+  {
+    const d = diffRegion(off.image, on.image, 20, 180, 384, 192);
+    console.log(`# scaled blur: differing=${d.differing} max=${d.max}/255 mean=${d.mean.toFixed(3)}`);
+    ok("scaled blur: within the blur budget", d.max <= 42 && d.mean <= 1.2,
+       `max ${d.max}/255, mean ${d.mean.toFixed(3)}`);
+  }
+  // (4) A radial gradient under a CSS scale reaches its stops at the scaled radii, with the
+  //     effects gate off (this is the plain chunk lowering).
+  {
+    const d = diffRegion(off.image, gpuNoFx.image, 480, 180, 300, 180);
+    console.log(`# scaled radial: differing=${d.differing} max=${d.max}/255 mean=${d.mean.toFixed(3)}`);
+    ok("scaled radial gradient: within the gradient budget", d.max <= 8 && d.mean <= 0.5,
+       `max ${d.max}/255, mean ${d.mean.toFixed(3)}`);
+  }
+}
+
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

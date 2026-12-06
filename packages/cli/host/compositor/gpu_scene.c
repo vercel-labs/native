@@ -240,8 +240,12 @@ static int scene_sub_init(GpuScene *sub, double scale, int w, int h) {
 }
 
 static int gpu_scene_clip(GpuScene *s, double x0, double y0, double x1, double y1) {
-  if (x1 < x0) { double t = x0; x0 = x1; x1 = t; }
-  if (y1 < y0) { double t = y0; y0 = y1; y1 = t; }
+  // Disjoint nested clips intersect to an empty rect. Swapping its edges would turn it into a
+  // visible box between the clips; a zero-area clip covers nothing, which is what empty means.
+  if (x1 < x0 || y1 < y0) {
+    x0 = y0 = 0.0;
+    x1 = y1 = 0.0;
+  }
   x0 -= s->off_x; x1 -= s->off_x;
   y0 -= s->off_y; y1 -= s->off_y;
   for (int i = 0; i < s->clip_count; i++) {
@@ -685,9 +689,11 @@ static int scene_chunk_gradient(GpuScene *s, const CompWalkChunk *c, const Scene
     scene_point(t, cmd->p0, cmd->p1, &x0, &y0);
     g->geom[0] = (float)(x0 / s->scale);
     g->geom[1] = (float)(y0 / s->scale);
-    // A uniform scale leaves the ellipse's radii as they are in the slot's local units.
-    g->geom[2] = (float)cmd->p2;
-    g->geom[3] = (float)cmd->p3;
+    // The radii are CSS lengths in the element's space: a uniform chunk scale enlarges them by
+    // the same factor as the centre, then both land in the slot's local units.
+    double rs = s->scale != 0.0 ? t->a / s->scale : 1.0;
+    g->geom[2] = (float)(cmd->p2 * rs);
+    g->geom[3] = (float)(cmd->p3 * rs);
     g->kind = GPU_GRADIENT_RADIAL;
   } else {
     scene_point(t, cmd->p0, cmd->p1, &x0, &y0);
@@ -945,7 +951,10 @@ static int scene_replay_range(GpuScene *s, GpuMetal *gpu, CmdList *list, size_t 
           scene_point(&st.t, cmd->x + cmd->w, cmd->y + cmd->h, &ax, &ay);
           rx0 = fmin(rx0, ax); ry0 = fmin(ry0, ay);
           rx1 = fmax(rx1, ax); ry1 = fmax(ry1, ay);
-          double r = cmd->radius * st.t.a;
+          // CMD_CLIP_ROUND keeps its radii per corner in r[]; the scalar radius is unset there.
+          double rad = cmd->radius;
+          for (int k = 0; k < 8; k++) if (cmd->r[k] > rad) rad = cmd->r[k];
+          double r = rad * st.t.a;
           if (r > (rx1 - rx0) * 0.5) r = (rx1 - rx0) * 0.5;
           if (r > (ry1 - ry0) * 0.5) r = (ry1 - ry0) * 0.5;
           InkBox ink;
@@ -1362,7 +1371,9 @@ static int scene_effect_group(GpuScene *s, GpuMetal *gpu, CmdList *list, size_t 
   if (bw <= 0 || bh <= 0) { *after = pop; return 1; }
   // A layer this large would exhaust memory on the CG side too; keep it there.
   if (bw > 8192 || bh > 8192 || (double)bw * bh > 16.0 * 1024.0 * 1024.0) return 0;
-  double sigma = sigma_css * s->scale;
+  // The filter's sigma is in the element's CSS units; a CSS scale on the group changes the
+  // device scale the blur runs at, so use the transform's uniform scale, not the display's.
+  double sigma = sigma_css * st.t.a;
   double reach = ceil(3.0 * sigma);
   if (reach > 128.0) return 0; // past the kernel the GPU blur carries
   if (!(alpha > 0.0)) { *after = pop; return 1; } // fully transparent: nothing to paint
