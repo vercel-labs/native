@@ -223,6 +223,10 @@ function lineBreakOffsets(style: Node, text: string): number[] | null {
   const n = id > 0 ? hostLineBreakCount(id) : 0;
   for (let i = 0; i < n; i++) {
     const at = hostLineBreakAt(id, i);
+    // A soft hyphen is the layout's own break opportunity: pushWord splits the word there, keeps
+    // the mark when the break is taken, and takes the hyphen out for `hyphens: none`. A split at
+    // the line breaker's offset instead loses the mark, and `none` would break the word anyway.
+    if ((at > 0 && text.charCodeAt(at - 1) === 0xad) || (at < text.length && text.charCodeAt(at) === 0xad)) continue;
     // `word-break: keep-all` forbids breaking within a CJK word: no break next to a CJK character,
     // except at an explicit opportunity — after an ideographic comma or period, or after a zero
     // width space. Latin text, and breaks at spaces, are unaffected.
@@ -1009,6 +1013,60 @@ export function breakLines(pieces: Piece[], avail: number, avails?: number[], fi
     space = null;
   };
 
+  /**
+   * A break inside a word goes at the last soft hyphen whose line, its mark included, fits. The
+   * mark is zero width until the break is taken, and a break whose hyphen would hang past the
+   * line is not the one Chrome takes: an earlier soft hyphen is. Answers false when the segment
+   * fits, carries no soft hyphen, or no break fits even on an empty line.
+   */
+  const splitSoftHyphen = (): boolean => {
+    if (space !== null && space.kind !== K_SPACE) return false;
+    if (!segment.some((q) => q.kind === K_SHY)) return false;
+    const content = lineHasContent(lines[lines.length - 1]);
+    const sw = content && space !== null ? space.w : 0;
+    if (lineW - Math.max(0, lineTrail()) + sw + segW - Math.max(0, segmentTrail()) <= lineAvail() + 0.5) {
+      return false;
+    }
+    const scan = (base: number): number => {
+      let pick = -1;
+      let at = base;
+      for (let i = 0; i < segment.length; i++) {
+        const q = segment[i];
+        if (q.kind === K_SHY) {
+          if (at + q.w <= lineAvail() + 0.5) pick = i;
+          continue;
+        }
+        at += q.w;
+      }
+      return pick;
+    };
+    let pick = scan(lineW - Math.max(0, lineTrail()) + sw);
+    // A line with no room even for the first part starts the text on a new line and looks again
+    // there. Only a part wider than an empty line then overflows.
+    if (pick < 0 && content) {
+      lines.push(new Line());
+      lineW = 0;
+      lineLast = "";
+      pick = scan(0);
+    }
+    if (pick < 0) return false;
+    const shy = segment[pick];
+    const tail = segment.slice(pick + 1);
+    if (tail.length === 0) return false;
+    segment = segment.slice(0, pick);
+    segW = 0;
+    for (const q of segment) if (q.kind !== K_SHY) segW += q.w;
+    commit();
+    if (shy !== undefined && lineHasContent(lines[lines.length - 1])) place(shy);
+    lines.push(new Line());
+    lineW = 0;
+    lineLast = "";
+    segment = tail;
+    segW = 0;
+    for (const q of segment) if (q.kind !== K_SHY) segW += q.w;
+    return true;
+  };
+
   for (const p of pieces) {
     if (p.kind === K_SPACE || p.kind === K_PSPACE || p.kind === K_BSPACE) {
       // A break-spaces space is preserved and can't hang past the line's end, so the text before
@@ -1071,23 +1129,27 @@ export function breakLines(pieces: Piece[], avail: number, avails?: number[], fi
       lineW = 0;
     } else {
       segment.push(p);
-      segW += p.w;
+      // A soft hyphen takes no room until its break is taken: the mark then adds its own width
+      // where the line ends. Counting it here would make a word that fits without a break
+      // measure as if every soft hyphen in it were drawn.
+      segW += p.kind === K_SHY ? 0 : p.w;
       // A break inside a word: the queued text no longer fits the line, so the last piece
       // starts the next one. This also holds on an empty line, where each character becomes a
       // line of its own once it is past the edge: that is what break-all's min-content is.
       if (p.brk) {
         const content = lineHasContent(lines[lines.length - 1]);
         const sw = content && space !== null ? space.w : 0;
-        if ((content || segW > p.w) && lineW - Math.max(0, lineTrail()) + sw + segW - Math.max(0, segmentTrail()) > lineAvail() + 0.5) {
+        if ((content || segW > p.w) && lineW - Math.max(0, lineTrail()) + sw + segW - Math.max(0, segmentTrail()) > lineAvail() + 0.5 &&
+          !splitSoftHyphen()) {
+          // No soft hyphen fits even on an empty line: the part itself overflows, so break
+          // before the piece as the line breaker does for an unbreakable word.
           segment.pop();
           segW -= p.w;
-          // A soft hyphen just before the piece shows, since the line breaks before it.
           let shy: Piece | null = null;
           if (segment.length > 0 && segment[segment.length - 1].kind === K_SHY) {
             const popped = segment.pop();
             if (popped !== undefined) shy = popped;
           }
-          if (shy !== null) segW -= shy.w;
           commit();
           if (shy !== null && lineHasContent(lines[lines.length - 1])) place(shy);
           segment = [p];
@@ -1096,6 +1158,9 @@ export function breakLines(pieces: Piece[], avail: number, avails?: number[], fi
       }
     }
   }
+  // The piece that ends the run can be the one that overflows: the queued remainder still holds
+  // soft hyphens to break at, so split it the same way a mid-text break does.
+  while (splitSoftHyphen()) {}
   commit();
   // Trailing preserved spaces are part of the last line; collapsible ones are not.
   if (space !== null && space.kind !== K_SPACE) {
@@ -1133,14 +1198,133 @@ export function balanceLines(pieces: Piece[], avail: number, lines: Line[], inde
   return out.length === lines.length ? out : lines;
 }
 
+/** The most visible words a balanced block may hold before the ordinary breaker takes it. Six
+ *  lines of ordinary text hold far fewer; the cap only keeps a pathological block from turning
+ *  the split's quadratic work into a stall. */
+const MAX_BALANCE_WORDS = 2048;
+
 /**
- * The lines one group of pieces wraps to, balanced: the smallest width that still takes the
- * same number of lines leaves them as even as the text allows. A group a word can't be broken
- * in, or one outside the six lines balancing covers, keeps the lines it came with.
+ * The per-line widths a balanced run of `lineCount` lines should aim for, or null when the
+ * segment has a shape this can't measure. Only text, collapsible spaces and zero-width inline
+ * box edges are simple enough: the words are what falls between the spaces, and a least-squares
+ * split puts them on the lines as evenly as their widths allow. Chrome balances uneven words
+ * this way, not by wrapping every line at one narrower width, which a greedy breaker can't turn
+ * into a shorter first line once the last word of the text shares the final line.
+ */
+function balancedAvails(seg: Piece[], lineCount: number, indent: number, avail: number): number[] | null {
+  let space = -1;
+  for (const p of seg) {
+    if (p.kind === K_TEXT || p.kind === K_OPEN || p.kind === K_CLOSE) continue;
+    if (p.kind === K_SPACE) { if (space < 0) space = p.w; continue; }
+    return null;
+  }
+  if (space < 0) return null;
+  // A word's width, with empty words at either edge of the run dropped.
+  const words: number[] = [];
+  let w = 0;
+  for (const p of seg) {
+    if (p.kind === K_SPACE) { words.push(w); w = 0; continue; }
+    w += p.w;
+  }
+  words.push(w);
+  while (words.length > 0 && words[0] <= 0) words.shift();
+  while (words.length > 0 && words[words.length - 1] <= 0) words.pop();
+  const n = words.length;
+  if (n < lineCount) return null;
+  // Chrome balances a short block: the least-squares split is quadratic in the words, so a block
+  // with thousands of them is left to the ordinary breaker rather than spending that work to
+  // shave a few pixels off six lines nobody could see.
+  if (n > MAX_BALANCE_WORDS) return null;
+  const prefix: number[] = [0];
+  for (let i = 0; i < n; i++) prefix.push(prefix[i] + words[i]);
+  // The first line starts at the indent; the space between words is the one the run carries.
+  const width = (i: number, j: number): number =>
+    prefix[j] - prefix[i] + space * (j - i - 1) + (i === 0 ? indent : 0);
+  const INF = Number.POSITIVE_INFINITY;
+  const best: number[][] = [];
+  const prev: number[][] = [];
+  for (let k = 0; k <= lineCount; k++) {
+    best.push(new Array<number>(n + 1).fill(INF));
+    prev.push(new Array<number>(n + 1).fill(-1));
+  }
+  best[0][0] = 0;
+  for (let k = 1; k <= lineCount; k++) {
+    // Every line needs a word, and each of the lines after this one needs one too.
+    for (let j = k; j <= n - (lineCount - k); j++) {
+      for (let i = k - 1; i < j; i++) {
+        if (best[k - 1][i] === INF) continue;
+        const cost = best[k - 1][i] + width(i, j) * width(i, j);
+        // On a tie, the later break wins: the longest line goes first, as Chrome's balance
+        // leaves it, instead of the same words with the long line at the end.
+        if (cost <= best[k][j]) { best[k][j] = cost; prev[k][j] = i; }
+      }
+    }
+  }
+  if (best[lineCount][n] === INF) return null;
+  const ends: number[] = [];
+  let j = n;
+  for (let k = lineCount; k >= 1; k--) {
+    const i = prev[k][j];
+    if (i < 0) return null;
+    ends.push(j);
+    j = i;
+  }
+  ends.reverse();
+  const out: number[] = [];
+  let start = 0;
+  for (const end of ends) {
+    const line = width(start, end);
+    // A line that still needs more than the container is not a balance the breaker can build.
+    if (line - (start === 0 ? indent : 0) > avail + 0.5) return null;
+    // The breaker takes the first line's indent off its width, so the target keeps it on.
+    out.push(line + 0.25);
+    start = end;
+  }
+  return out;
+}
+
+/** The width of a line's painted content, from its first to its last item. */
+function lineWidth(line: Line): number {
+  let lo = Number.POSITIVE_INFINITY;
+  let hi = 0;
+  for (const item of line.items) {
+    if (item.w <= 0) continue;
+    if (item.x < lo) lo = item.x;
+    if (item.x + item.w > hi) hi = item.x + item.w;
+  }
+  return hi > lo ? hi - lo : 0;
+}
+
+/** The difference between a set of lines' widest and narrowest content. */
+function lineSpread(lines: Line[]): number {
+  let lo = Number.POSITIVE_INFINITY;
+  let hi = 0;
+  for (const line of lines) {
+    const w = lineWidth(line);
+    if (w < lo) lo = w;
+    if (w > hi) hi = w;
+  }
+  return hi - lo;
+}
+
+/**
+ * The lines one group of pieces wraps to, balanced: every line as wide as the others, with the
+ * last word of the text sharing the final line, as Chrome balances. A group a word can't be
+ * broken in, or one outside the six lines balancing covers, keeps the lines it came with.
  */
 function balanceSegment(seg: Piece[], avail: number, indent: number): Line[] {
+  // pushText emits one collapsible space per newline, and a run of them only collapses when the
+  // text is broken into lines. Balancing measures the words itself, so merge those spaces first:
+  // otherwise a hundred thousand collapsed newlines become a hundred thousand empty words and the
+  // least-squares split does quadratic work over text that shows as a few lines.
+  seg = collapseSpaces(seg);
   const natural = breakLines(seg, avail, undefined, indent);
   if (natural.length < 2 || natural.length > 6) return natural;
+  const avails = balancedAvails(seg, natural.length, indent, avail);
+  if (avails !== null) {
+    const even = breakLines(seg, avail, avails, indent);
+    if (even.length === natural.length && lineSpread(even) < lineSpread(natural)) return even;
+  }
   let lo = 1;
   let hi = avail;
   for (let i = 0; i < 14 && hi - lo > 0.25; i++) {
