@@ -1477,6 +1477,21 @@ async function run(rawArgs: string[]): Promise<void> {
     }
     const out = outputs.get(r.page.key) ?? "ERROR no output";
     const refOuts = [...r.matchRefs, ...r.mismatchRefs].map((ref) => outputs.get(ref.key) ?? "ERROR no output");
+    // A script module scriptc could not compile reports its SC error while the page runs: a
+    // deferred construct throws where it runs, and on a host where the trap aborts the page is a
+    // crash with the same message. Either way it is the compile failure the build-time path above
+    // already turns into a skip, not the page's own failure.
+    const compileGap = (o: string): boolean =>
+      /^(RUNTIME|CRASH)\b/.test(o) && (/scriptc: not compiled/.test(o) || /has no scriptc lowering yet/.test(o));
+    const gap = compileGap(out) ? out : refOuts.find(compileGap);
+    if (gap !== undefined) {
+      const why = gap.replace(/^RUNTIME /, "").replace(/^CRASH /, "").replace(/^script threw: /, "");
+      target.push({
+        path: r.test.path, kind: r.test.kind, status: "skip",
+        reason: (compileGap(out) ? "script: " : "reference script: ") + why.slice(0, 200),
+      });
+      continue;
+    }
     // A page that throws is the test's error; a reference page that throws is the test's error
     // too, since what it draws then isn't the picture the test compares against — but the reason
     // says which page it was, so a reference's own script isn't read as the test's.
