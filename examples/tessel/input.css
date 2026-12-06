@@ -586,14 +586,14 @@ body {
 .file .plus { color: #6fcf8e; }
 .file .minus { margin-left: 6px; color: #c77b6e; }
 
-.progress {
+[data-slot="progress-track"] {
   height: 2px;
   margin-top: 10px;
   overflow: hidden;
   background: #3a3a36;
 }
 
-.progress-fill {
+[data-slot="progress-indicator"] {
   height: 100%;
   background: #a3a19a;
 }
