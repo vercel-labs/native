@@ -41,7 +41,7 @@ import type { FilterOp } from "./filters.ts";
 import { paintSelectPopup } from "./select-popup.ts";
 import { willChangeRows } from "../shared/css/willchange.ts";
 import { scrollbarNow } from "./app/scrollbar.ts";
-import { BAR_DRAWN, BAR_FADED, BAR_NONE, clearPending, clearRecorded, noteOpacity, noteOutsideScrollTransform, noteScroll, noteScrollBar, noteScrollBarFill, noteScrollBarState, noteScrollCulled, noteScrollFloat, noteScrollText, noteTransform, scrollContentPainted, scrollContentRecorded } from "./compositor.ts";
+import { BAR_DRAWN, BAR_FADED, BAR_NONE, clearPending, clearRecorded, noteOpacity, noteOutsideScrollTransform, noteScroll, noteScrollBar, noteScrollBarFill, noteScrollBarState, noteScrollCulled, noteScrollFloat, noteScrollText, noteTransform, scrollContentPainted, scrollContentRecorded, retainedList } from "./compositor.ts";
 import { frameTimes } from "./frame-times.ts";
 
 setPaintBoundsHook(paintBoundsOf);
@@ -3761,6 +3761,7 @@ export function paintRootDamage(root: Node, rects: number[][], verify: boolean =
   // The list from here holds only the damaged regions, so a scroll of what it paints can't be
   // composited from it: noteScroll records that for the scroll containers it walks.
   paintState.partial = true;
+  retainedList.full = false;
   hostDamageBegin(background, spec);
   // One clip holding every damaged rectangle, so the walk happens once. Culling uses their
   // bounding box: a box outside it is skipped, and one inside is painted (the clip cuts the rest).
@@ -3862,6 +3863,7 @@ function recordFull(root: Node, present: boolean): void {
   clearRecorded();
   clearPending();
   paintState.partial = false;
+  retainedList.full = true;
   wrappedScrollers.length = 0;
   scrolledContent.length = 0;
   readHighlightCovers();

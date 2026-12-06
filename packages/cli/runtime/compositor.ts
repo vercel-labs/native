@@ -18,7 +18,7 @@ import { dirty, markPaintDirty, setCompositorStyleInvalidation } from "./invalid
 import { hasTransform, pageMatrix } from "./transform.ts";
 import { viewport } from "./layout.ts";
 import { absolutePosition } from "./layout/geometry.ts";
-import { hostDamageReference, hostPresent, hostPresentRegion, hostUpdateColor, hostUpdateOpacity, hostUpdateTransform, hostVerifyDamage } from "./host.ts";
+import { hostDamageReference, hostPresent, hostPresentRegion, hostUpdateColor, hostUpdateOpacity, hostUpdateTransform, hostVerifyDamage, hostCompositorOn } from "./host.ts";
 import { damageVerify } from "./paint-damage.ts";
 
 /** Bit flags for what the last paint recorded for an element. */
@@ -140,6 +140,13 @@ interface OutsideScroll {
   baseY: number;
 }
 const scrollRecords = new Map<Node, ScrollRecord>();
+
+/** Whether the display list the host holds is the whole page. A damaged paint records only the
+ *  regions that changed, and presenting a compositor frame on a compositing window re-presents
+ *  the list whole (host_present_region on macOS): over a damaged list that would erase the page
+ *  outside the damage. A frame whose only changes are compositor properties refuses to compose
+ *  over one, and the caller paints instead. */
+export const retainedList = { full: true };
 
 // What the last paint did with an element's scrollbars: 0 draws none (the style hides them), 1 drew
 // them, 2 left them out because they had faded. A scroll step composites over a bar that is drawn,
@@ -291,10 +298,9 @@ export function setScrollBarVisible(el: Node, visible: boolean): boolean {
   const r = scrollRecords.get(el);
   // A scroller that left the document while its bar was up has no geometry to name any more;
   // the fade is dropped, and the next paint has no bar for it (WPT pages remove scrolled nodes).
-  // The fill handles below are this paint's (clearRecorded drops them at its start), so editing
-  // them is an edit of the list the window holds -- full or damaged alike: a bar a damaged frame
-  // drew is in that frame's patch, and its fade is an alpha change of that fill.
-  if (r === undefined || !el.isConnected) return false;
+  // Only the whole page's list may be presented as a frame: a fade from a damaged list would
+  // re-present that list and erase the page around the damage (see retainedList).
+  if (r === undefined || !r.full || !el.isConnected) return false;
   if (r.barVFill < 0 && r.barHFill < 0) return false;
   let changed = false;
   if (r.barVFill >= 0 && r.barVShown !== visible) {
@@ -492,6 +498,12 @@ export function clearPending(): void {
  */
 export function compositeFrame(): boolean {
   compositorStats.frames++;
+  // A compositing window presents a compositor frame by re-drawing the list whole
+  // (host_present_region): over a damaged list, which holds only the regions that changed, that
+  // erases everything the last full paint drew around them (see retainedList). A host without a
+  // compositor presents through the view, which patches the damage, so it can composite from a
+  // damaged list as before.
+  if (!retainedList.full && hostCompositorOn() !== 0) return fallback();
   for (let i = 0; i < pendingList.length; i++) {
     const el = pendingList[i];
     const rec = recorded.get(el);
