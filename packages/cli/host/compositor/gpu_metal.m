@@ -1185,6 +1185,8 @@ int gpu_metal_end_frame(GpuMetal *m) {
   return 1;
 }
 
+int gpu_metal_reader_count(GpuMetal *m) { return m == NULL ? 0 : (int)m->readers.count; }
+
 void gpu_metal_wait_texture(GpuMetal *m, int tex) {
   if (m == NULL) return;
   id<MTLCommandBuffer> cb = m->readers[@(tex)];
@@ -1211,6 +1213,9 @@ void gpu_metal_cancel_frame(GpuMetal *m) {
     }
   }
   gpu_metal_fallback_end_frame(m);
+  if (getenv("NATIVE_GPU_RASTER_STATS") != NULL) {
+    fprintf(stderr, "native: gpu_raster_cancel: readers=%lu\n", (unsigned long)m->readers.count);
+  }
   m->stageTexture = nil;
   m->frameOpen = NO;
   m->lastCommandBuffer = nil;

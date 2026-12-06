@@ -71,6 +71,10 @@ int gpu_metal_fallback_texture(GpuMetal *m, uint64_t key, const unsigned char *r
                                int x, int y);
 /** Waits until no in-flight frame samples `tex`, so the host can destroy or rewrite it. */
 void gpu_metal_wait_texture(GpuMetal *m, int tex);
+/** How many canvas readers the frame has registered and not yet waited on. A frame that is
+ *  cancelled must leave none that its command buffer never committed. (For the reader-table
+ *  harness: tests/gpu-raster-reader-cancel.m.) */
+int gpu_metal_reader_count(GpuMetal *m);
 /** Marks the start/end of a frame's fallback cache use, for the LRU. */
 void gpu_metal_fallback_begin_frame(GpuMetal *m);
 void gpu_metal_fallback_end_frame(GpuMetal *m);
