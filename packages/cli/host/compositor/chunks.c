@@ -83,7 +83,7 @@ static void grow_box(CompWalkChunk *c, const CompCmdView *v) {
 
 static void add_chunk(CompWalk *w, int list_id, int first, int count, int32_t serial,
                       const CompMatrix *m, const CompWalkClip *clips, int clip_count, float alpha,
-                      int transforms) {
+                      int transforms, int scroll_transforms) {
   if (w->count >= COMP_MAX_LAYERS) return;
   CompWalkChunk *c = &w->chunks[w->count++];
   c->list_id = list_id;
@@ -95,6 +95,7 @@ static void add_chunk(CompWalk *w, int list_id, int first, int count, int32_t se
   for (int i = 0; i < clip_count; i++) c->clips[i] = clips[i];
   c->alpha = alpha;
   c->transforms = transforms;
+  c->scroll_transforms = scroll_transforms;
   c->bx = c->by = c->bw = c->bh = 0;
   c->full = 0;
   c->external = 0;
@@ -329,7 +330,7 @@ static void walk_layer_ref(const CompCmdSource *src, void *ctx, const CompCmdVie
     g_walk_group_span = span;
   }
   int at = w->count;
-  add_chunk(w, c->layer, 0, n, c->serial, &s->m, s->clips, s->clip_count, s->alpha, s->transforms);
+  add_chunk(w, c->layer, 0, n, c->serial, &s->m, s->clips, s->clip_count, s->alpha, s->transforms, s->scrolls);
   if (w->count > at) {
     layer_box(src, ctx, c->layer, &w->chunks[at]);
     stamp_mask(w, at, s);
@@ -528,6 +529,7 @@ static int walk_list(const CompCmdSource *src, void *ctx, int list_id, double sc
         for (int k = 0; k < s->clip_count; k++) run.clips[k] = s->clips[k];
         run.alpha = s->alpha;
         run.transforms = s->transforms;
+        run.scroll_transforms = s->scrolls;
         run.mask_role = s->mask_role;
         run.mask_id = s->mask_id;
         run.mask_box = s->mask_box;
@@ -637,7 +639,7 @@ static int walk_list(const CompCmdSource *src, void *ctx, int list_id, double sc
         if (end < 0) WALK_FAIL(9, i, (int)c.kind);
         int at = w->count;
         add_chunk(w, list_id, i, end + 1 - i, c.serial != 0 ? c.serial : s->element, &s->m, s->clips,
-                  s->clip_count, s->alpha, s->transforms);
+                  s->clip_count, s->alpha, s->transforms, s->scrolls);
         if (w->count > at) {
           group_box(src, ctx, list_id, i, end + 1, &w->chunks[at]);
           stamp_mask(w, at, s);
@@ -702,7 +704,7 @@ static int walk_list(const CompCmdSource *src, void *ctx, int list_id, double sc
         int first = st[depth].at + 1;
         w->count = st[depth].chunks_at;
         add_chunk(w, list_id, first, i - first, s->element, &st[depth].m, s->clips,
-                  st[depth].clip_count, s->alpha, st[depth].transforms);
+                  st[depth].clip_count, s->alpha, st[depth].transforms, st[depth].scrolls);
         if (w->count > st[depth].chunks_at)
           group_box(src, ctx, list_id, first, i, &w->chunks[w->count - 1]);
       } else if (st[depth].kind == 3 && w->count - st[depth].chunks_at > 1) {
@@ -740,7 +742,7 @@ static int walk_list(const CompCmdSource *src, void *ctx, int list_id, double sc
         // of it rastered and kept on their own.
         int at = w->count;
         add_chunk(w, list_id, i, 1, s->element, &s->m, s->clips, s->clip_count, s->alpha,
-                  s->transforms);
+                  s->transforms, s->scrolls);
         if (w->count > at) {
           w->chunks[at].external = 1;
           grow_box(&w->chunks[at], &c);
@@ -752,7 +754,7 @@ static int walk_list(const CompCmdSource *src, void *ctx, int list_id, double sc
       if (open < 0) {
         int at = w->count;
         add_chunk(w, list_id, i, 0, s->element, &s->m, s->clips, s->clip_count, s->alpha,
-                  s->transforms);
+                  s->transforms, s->scrolls);
         open = w->count - 1;
         stamp_mask(w, at, s);
       }
