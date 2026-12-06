@@ -1964,6 +1964,9 @@ export function layoutGrid(el: Node, innerW: number, innerH: number, pl: number,
     const c = items[i];
     const a = areas[i];
     const w = Math.max(0, spanW(a));
+    // The area is the item's containing block, so a percentage margin or padding on it resolves
+    // against this inline size, as Chrome reports (CSS Grid 6.6).
+    c.gridAreaW = w;
     const h = Math.max(0, spanH(a));
     const mh = marginH(c, w);
     const mv = marginV(c, w);
