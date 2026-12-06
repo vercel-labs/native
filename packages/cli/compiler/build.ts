@@ -1724,27 +1724,45 @@ export function outputPath(appDir: string, out: string | null): string {
   return resolve(out ?? join(appDir, basename(appDir)));
 }
 
-/** The compiler's private files beside an output, `.scriptc-<label>-<pid>-<random>`: its LLVM
- *  input and IR. A build needs the executable, not the scratch, and on macOS the output lives in
- *  the .app's Contents/MacOS, so a scratch file a killed or interrupted build left there would be
- *  packaged inside the app bundle (the IR of a large app is over a gigabyte). */
-function removeScriptcScratch(output: string): void {
-  const dir = dirname(output);
-  let names: string[];
+/** The private directory one build compiles in, beside its output. scriptc writes its scratch
+ *  (`.scriptc-<label>-<pid>-<random>`) beside whatever output path it is given, and on macOS a
+ *  bundled build's output is inside the .app's Contents/MacOS. Giving each output its own stable
+ *  scratch directory keeps that scratch out of the bundle, lets a reuse or page-only build sweep
+ *  only the directory it owns, and keeps two concurrent builds of different outputs in one
+ *  directory from deleting each other's files. The name is stable per output so scriptc's
+ *  executable cache (keyed by the output path) still hits across builds. */
+export function scriptcScratchDir(output: string): string {
+  const tag = createHash("sha256").update(basename(output)).digest("hex").slice(0, 16);
+  return join(dirname(output), `.scriptc-build-${tag}`);
+}
+
+/** Moves a file or directory over `to`, replacing what is there. rename(2) replaces a file
+ *  atomically; a directory destination has to be removed first. */
+function moveInto(from: string, to: string): void {
   try {
-    names = readdirSync(dir);
+    renameSync(from, to);
   } catch {
-    return;
+    rmSync(to, { recursive: true, force: true });
+    renameSync(from, to);
   }
-  for (const name of names) {
-    if (!name.startsWith(".scriptc-")) continue;
-    const path = join(dir, name);
-    try {
-      if (statSync(path).isFile()) rmSync(path, { force: true });
-    } catch {
-      // A file another process already removed is nothing to report.
-    }
+}
+
+/** Publishes a finished build from its private scratch directory: the executable takes the
+ *  requested path, the runtime data files sit beside it, and a debug-symbol bundle takes the
+ *  executable's name. Nothing else in the directory is published; the scratch is removed. */
+function installStagedBuild(staged: string, output: string): void {
+  const dir = dirname(staged);
+  const name = basename(staged);
+  moveInto(staged, output);
+  for (const entry of readdirSync(dir)) {
+    // Only the executable, its debug symbols and the runtime's data files are published; an
+    // interrupted or older compiler's IR stays in the scratch and is removed with it.
+    if (entry.startsWith(".scriptc-") || entry.endsWith(".ll")) continue;
+    const from = join(dir, entry);
+    const to = entry === `${name}.dSYM` ? `${output}.dSYM` : join(dirname(output), entry);
+    moveInto(from, to);
   }
+  rmSync(dir, { recursive: true, force: true });
 }
 
 /** Checks that the output's nearest existing ancestor is a directory, and creates the ones
@@ -1757,9 +1775,10 @@ function ensureOutputDir(output: string): void {
     }
   }
   mkdirSync(dirname(output), { recursive: true });
-  // A reused executable never runs scriptc again, so the cleanup has to happen here too: a
-  // scratch file an earlier build left beside the output would otherwise stay in the bundle.
-  removeScriptcScratch(output);
+  // A reused executable never runs scriptc again, so the cleanup has to happen here too: this
+  // output's own scratch directory, if an earlier build was killed inside it, would otherwise
+  // stay in the bundle. It is keyed by this output, so another output's build is untouched.
+  rmSync(scriptcScratchDir(output), { recursive: true, force: true });
 }
 
 /** The page's compiled statistics, as the summary line prints them. */
@@ -1860,9 +1879,10 @@ function writeAppMetadata(resources: string, info: AppInfo): string | null {
  *  writes the app's identity and icon. */
 function installBundle(paths: OutputPaths, output: string, title: string, files: readonly BundleFile[],
   info: AppInfo | null = null): BundleCopy {
-  // Every build path installs files here, including a page-only edit that skipped scriptc; sweep
-  // the compiler's scratch so a stale IR can never be published beside the executable.
-  removeScriptcScratch(output);
+  // Every build path installs files here, including a page-only edit that skipped scriptc. Remove
+  // only this output's own scratch directory, left by a build that was killed inside it; another
+  // build's scratch is keyed by its own output and is never touched.
+  rmSync(scriptcScratchDir(output), { recursive: true, force: true });
   if (paths.resources === "") return { count: 0, bytes: 0 };
   let copy: BundleCopy = { count: 0, bytes: 0 };
   if (files.length > 0) copy = copyBundle(files, paths.resources);
@@ -2343,10 +2363,13 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
 
   ensureOutputDir(output);
   const t1 = performance.now();
-  // An older scriptc wrote the program's LLVM IR next to the executable as <entry>.ll; remove it
-  // after the build unless a file of that name was already there.
-  const irFile = join(dirname(output), "entry.ll");
-  const irExisted = existsSync(irFile);
+  // Compile into this output's own scratch directory. scriptc writes its private files beside
+  // whatever output it is given; keeping them under one directory per output means the published
+  // directory never sees them, and a concurrent build of another output in the same directory is
+  // never disturbed.
+  const scratchDir = scriptcScratchDir(output);
+  mkdirSync(scratchDir, { recursive: true });
+  const stagedOutput = join(scratchDir, basename(output));
   const scArgs = ["build", join(buildDir, "entry.ts"), "--ffi", join(buildDir, "ffi.json")];
   // The compiler keeps its LLVM IR beside the output by default. A build needs the executable,
   // and on macOS that output is inside the .app, so the IR would be packaged into the app.
@@ -2375,7 +2398,7 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   // window behind it, which a page has no use for. Its output still goes to whatever handles it
   // was started with, which is how a headless run prints what its steps did.
   if (buildingWindows()) scArgs.push("--windows-subsystem", "gui");
-  scArgs.push("-o", output);
+  scArgs.push("-o", stagedOutput);
   progress?.beginScriptc();
   // scriptc compiles an executable's LLVM in partitions, one thread per lane, but it uses more
   // than one only when SCRIPTC_LANES asks. A dev rebuild is the case that can use every core:
@@ -2388,14 +2411,20 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   // exactly the one it was before, and a user's SCRIPTC_TIMING output stays in the build's log.
   // The compiler's frontend is a JavaScript program, so the build hands it a heap sized to the
   // machine (see scriptcEnv).
-  const sc = progress === undefined
-    ? await runScriptc(scArgs, scEnv)
-    : await runScriptc(scArgs, { ...scEnv, SCRIPTC_TIMING: "1" }, (event) => progress.scriptc(event.phase));
+  let sc: ScriptcResult;
+  try {
+    sc = progress === undefined
+      ? await runScriptc(scArgs, scEnv)
+      : await runScriptc(scArgs, { ...scEnv, SCRIPTC_TIMING: "1" }, (event) => progress.scriptc(event.phase));
+  } catch (error) {
+    rmSync(scratchDir, { recursive: true, force: true });
+    throw error;
+  }
   // Point diagnostics in copied sources back at the originals, on their original lines.
   // A diagnostic in a copy points at the file the app installed.
   const origins = [...copied.bySource].map(([source, out]) => [out, source] as const);
   const fix = (s: string) => {
-    let text = s;
+    let text = s.split(stagedOutput).join(output);
     for (const [out, source] of origins) text = text.split(out).join(source);
     // A message can quote the specifier the app wrote, as the build rewrote it to reach the copy
     // ("Module '\"./deps/@ui-sdk/react/dist/slider.js\"' has no exported member"). Name the
@@ -2408,8 +2437,6 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
     }
     return withoutSdkWarnings(text, ROOT, [process.cwd(), buildDir], (abs) => relative(process.cwd(), abs.split(srcOut + "/").join(appDir + "/"))).split(srcOut + "/").join(appDir + "/");
   };
-  if (!irExisted && existsSync(irFile)) rmSync(irFile, { force: true });
-  removeScriptcScratch(output);
   const printed = (sc.status !== 0 && sc.stdout ? fix(sc.stdout) : "") + (sc.stderr ? fix(sc.stderr) : "");
   if (printed !== "") {
     // The compiler's warnings and errors take lines of their own; the running phase redraws below.
@@ -2444,7 +2471,16 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
     const listenerHint = /variadic function values stored as/.test(printed)
       ? " (a function passed to addEventListener must name its event parameter; see compiler-limitations.md)"
       : "";
+    rmSync(scratchDir, { recursive: true, force: true });
     die(`scriptc build failed: ${how}` + (first === "" ? "" : " — " + first + listenerHint));
+  }
+
+  // The compiler wrote the executable (and any runtime data file) into this output's scratch
+  // directory. Publish exactly those, then drop the scratch; nothing of another build is touched.
+  try {
+    installStagedBuild(stagedOutput, output);
+  } finally {
+    rmSync(scratchDir, { recursive: true, force: true });
   }
 
   // The app's own files, the page's tables, and the macOS wrapper that makes them a Finder app.
