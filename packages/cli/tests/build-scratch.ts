@@ -7,7 +7,7 @@
 //   npm test
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { emitApp, openApp, outputPaths, scriptcScratchDir } from "../compiler/build.ts";
@@ -22,6 +22,13 @@ function makeApp(dir: string, text: string): void {
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "index.html"), `<html><body><p id="o">-</p><script type="module" src="app.ts"></script></body></html>`);
   writeFileSync(join(dir, "app.ts"), `document.getElementById("o")!.textContent = "${text}";\n`);
+}
+
+function buildTo(app: string, target: string) {
+  return spawnSync("node", ["compiler/cli.ts", "build", app, "-o", target], {
+    encoding: "utf8",
+    env: { ...process.env, SCRIPTC_LANES: "1" },
+  });
 }
 
 const scratchNames = (dir: string): string[] => {
@@ -88,6 +95,38 @@ rmSync(foreign, { force: true });
 ok("concurrent outputs get different scratch directories",
   scriptcScratchDir(apps[0].out) !== scriptcScratchDir(apps[1].out));
 ok("concurrent builds leave no scratch", apps.every((app) => !existsSync(scriptcScratchDir(app.out))) && scratchNames(concurrent).length === 0);
+
+// An untrusted project can place a link where the build writes. On macOS the executable lives in
+// the .app's Contents/MacOS; a link there must be refused before anything is written through it,
+// and its target must survive. On other platforms the bare output directory is the same escape.
+const victim = join(root, "victim");
+mkdirSync(join(victim, "app"), { recursive: true });
+writeFileSync(join(victim, "keep.txt"), "keep\n");
+const linkedApp = join(root, "linked-app");
+makeApp(linkedApp, "linked");
+const linkedOut = join(root, "linked-out");
+if (process.platform === "darwin") {
+  mkdirSync(join(linkedOut, "app.app", "Contents"), { recursive: true });
+  symlinkSync(victim, join(linkedOut, "app.app", "Contents", "MacOS"));
+} else {
+  mkdirSync(linkedOut, { recursive: true });
+  symlinkSync(victim, join(linkedOut, "app"));
+}
+const linked = buildTo(linkedApp, join(linkedOut, "app"));
+ok("a symbolic link on the output path is refused", linked.status !== 0 && /symbolic link/.test(linked.stderr));
+ok("the symlink target is untouched", existsSync(join(victim, "keep.txt")) && existsSync(join(victim, "app")));
+
+// A directory where the executable goes is somebody else's data; the build must refuse it, not
+// replace it recursively.
+const dirApp = join(root, "dir-app");
+makeApp(dirApp, "directory");
+const dirOut = join(root, "dir-out");
+const dirExe = process.platform === "darwin" ? join(dirOut, "app.app", "Contents", "MacOS", "app") : join(dirOut, "app");
+mkdirSync(dirExe, { recursive: true });
+writeFileSync(join(dirExe, "keep.txt"), "keep\n");
+const directory = buildTo(dirApp, join(dirOut, "app"));
+ok("a directory at the executable path is refused", directory.status !== 0 && /is a directory/.test(directory.stderr));
+ok("the directory at the executable path survives", existsSync(join(dirExe, "keep.txt")));
 
 rmSync(root, { recursive: true, force: true });
 if (failed > 0) {
