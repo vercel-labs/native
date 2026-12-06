@@ -304,7 +304,7 @@ const WINDOW_OWNED = new Set([
   "devicePixelRatio", "innerWidth", "innerHeight", "outerWidth", "outerHeight", "scrollX", "scrollY",
   "pageXOffset", "pageYOffset", "locationbar", "menubar", "personalbar", "scrollbars", "statusbar",
   "toolbar", "frameElement", "visualViewport", "speechSynthesis", "getSelection", "getComputedStyle",
-  "matchMedia", "requestAnimationFrame", "cancelAnimationFrame", "setTimeout", "clearTimeout",
+  "matchMedia", "reportError", "requestAnimationFrame", "cancelAnimationFrame", "setTimeout", "clearTimeout",
   "setInterval", "clearInterval", "queueMicrotask", "fetch", "alert", "confirm", "prompt", "print",
   "focus", "blur", "open", "close", "stop", "postMessage", "addEventListener",
   "removeEventListener", "dispatchEvent", "scroll", "scrollTo", "scrollBy", "structuredClone",
