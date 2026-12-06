@@ -8111,7 +8111,8 @@ static int render_walk(CompWalk *w, double scale, int pw, int ph, cairo_surface_
       r.cr = cr;
       r.surface = full;
       r.base = cm;
-      r.transforms = c->transforms;
+      // The replay counts a scroll translation out of its snapping (see CMD_TRANSFORM).
+      r.transforms = c->transforms - c->scroll_transforms;
       ensure_channels();
       replay_range(&r, (size_t)c->first);
       g_replay_limit = saved_limit;
