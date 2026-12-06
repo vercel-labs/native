@@ -1731,6 +1731,17 @@ static double g_win_w = 0, g_win_h = 0;
 static char g_title[512] = "";
 /** This window's id: a headless run starts the first one, or the id its env names. */
 static int32_t g_win_id = 1;
+/** Whether the user could resize the window, and its content size limits in CSS px (0 = none).
+ *  There is no window here, so these are the state a page sets and reads back. */
+static int32_t g_resizable = 1;
+static double g_min_w = 0, g_min_h = 0, g_max_w = 0, g_max_h = 0;
+
+/** A content dimension within the window's limits: a min of 0 is unset, and so is a max of 0. */
+static double clamp_content(double value, double min, double max) {
+  if (min > 0 && value < min) value = min;
+  if (max > 0 && value > max) value = max;
+  return value;
+}
 
 /** The page's title, which is what the accessibility tree calls the application. */
 static char g_ax_title[256] = "native";
@@ -1751,8 +1762,8 @@ void host_open(double width, double height, const uint8_t *title, size_t title_l
   g_title[title_len] = '\0';
   const char *id = getenv("NATIVE_WINDOW_ID");
   if (id != NULL) g_win_id = (int32_t)strtol(id, NULL, 10);
-  g_view_w = g_win_w = width;
-  g_view_h = g_win_h = height;
+  g_view_w = g_win_w = clamp_content(width, g_min_w, g_max_w);
+  g_view_h = g_win_h = clamp_content(height, g_min_h, g_max_h);
   ax_set_title(title, title_len);
   // The application joins the accessibility bus now, so a client can find it before the page is
   // built; its one child, the document, arrives when a client first asks for the tree.
@@ -2039,8 +2050,14 @@ void host_window_set_frame(double x, double y, double w, double h) {
   int moved = 0, resized = 0;
   if (x >= 0 && x != g_win_x) { g_win_x = x; moved = 1; }
   if (y >= 0 && y != g_win_y) { g_win_y = y; moved = 1; }
-  if (w >= 0 && w != g_win_w) { g_view_w = g_win_w = w; resized = 1; }
-  if (h >= 0 && h != g_win_h) { g_view_h = g_win_h = h; resized = 1; }
+  if (w >= 0) {
+    double wanted = clamp_content(w, g_min_w, g_max_w);
+    if (wanted != g_win_w) { g_view_w = g_win_w = wanted; resized = 1; }
+  }
+  if (h >= 0) {
+    double wanted = clamp_content(h, g_min_h, g_max_h);
+    if (wanted != g_win_h) { g_view_h = g_win_h = wanted; resized = 1; }
+  }
   if (first) return;
   if (moved) queue_event(EV_WINDOWMOVE);
   if (resized) queue_event(EV_RESIZE);
@@ -2048,6 +2065,21 @@ void host_window_set_frame(double x, double y, double w, double h) {
 
 double host_window_frame(int32_t which) {
   return which == 0 ? g_win_x : which == 1 ? g_win_y : which == 2 ? g_win_w : g_win_h;
+}
+
+int32_t host_window_resizable(void) { return g_resizable; }
+
+void host_window_set_resizable(int32_t on) { g_resizable = on != 0; }
+
+void host_window_set_size_limits(double minW, double minH, double maxW, double maxH) {
+  g_min_w = minW > 0 ? minW : 0;
+  g_min_h = minH > 0 ? minH : 0;
+  g_max_w = maxW > 0 ? maxW : 0;
+  g_max_h = maxH > 0 ? maxH : 0;
+}
+
+double host_window_size_limit(int32_t which) {
+  return which == 0 ? g_min_w : which == 1 ? g_min_h : which == 2 ? g_max_w : g_max_h;
 }
 
 void host_window_fullscreen(int32_t on) {

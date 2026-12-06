@@ -308,6 +308,15 @@ static double g_scale = 1;         // device pixels per CSS pixel
 static double g_view_w = 0, g_view_h = 0;  // the view in CSS px
 static double g_win_w = 0, g_win_h = 0;
 static int g_window_shown = 0;
+/** Whether the user can resize the window, and its content size limits in CSS px (0 = none).
+ *  A page sets them at run time through window.resizable and window.minWidth & co. */
+static int g_resizable = 1;
+static double g_min_w = 0, g_min_h = 0, g_max_w = 0, g_max_h = 0;
+static double clamp_content(double value, double min, double max) {
+  if (min > 0 && value < min) value = min;
+  if (max > 0 && value > max) value = max;
+  return value;
+}
 
 static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
 static void paint_frame(void);
@@ -850,6 +859,24 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
     return 0;
   }
   switch (msg) {
+    case WM_GETMINMAXINFO: {
+      // The content limits a page set, in CSS px, as the frame sizes a drag may reach.
+      MINMAXINFO *mm = (MINMAXINFO *)lparam;
+      RECT min = {0, 0, (LONG)ceil(g_min_w * g_scale), (LONG)ceil(g_min_h * g_scale)};
+      RECT max = {0, 0, (LONG)ceil(g_max_w * g_scale), (LONG)ceil(g_max_h * g_scale)};
+      if (g_min_w > 0 || g_min_h > 0) {
+        AdjustWindowRectEx(&min, (DWORD)GetWindowLongW(hwnd, GWL_STYLE), GetMenu(hwnd) != NULL, 0);
+        mm->ptMinTrackSize.x = min.right - min.left;
+        mm->ptMinTrackSize.y = min.bottom - min.top;
+      }
+      if (g_max_w > 0 || g_max_h > 0) {
+        AdjustWindowRectEx(&max, (DWORD)GetWindowLongW(hwnd, GWL_STYLE), GetMenu(hwnd) != NULL, 0);
+        const LONG max_x = max.right - max.left, max_y = max.bottom - max.top;
+        if (g_max_w > 0) mm->ptMaxTrackSize.x = max_x > mm->ptMinTrackSize.x ? max_x : mm->ptMinTrackSize.x;
+        if (g_max_h > 0) mm->ptMaxTrackSize.y = max_y > mm->ptMinTrackSize.y ? max_y : mm->ptMinTrackSize.y;
+      }
+      return 0;
+    }
     case WM_GETOBJECT:
       if ((LONG)lparam == (LONG)UiaRootObjectId && g_ax_root) {
         // A UI Automation client asked for the window's tree: from the next frame on, it is built.
@@ -4732,11 +4759,21 @@ void host_open(double width, double height, const uint8_t *title, size_t title_l
   DragAcceptFiles(g_hwnd, TRUE);
   ax_ensure();
   g_scale = window_scale(g_hwnd);
+  // The resizability a page set before the window opened: the frame's drag edge and the
+  // maximize box go with it, while SetWindowPos (what resizeTo uses) still honours any size.
+  if (!g_resizable) {
+    LONG style = GetWindowLongW(g_hwnd, GWL_STYLE);
+    SetWindowLongW(g_hwnd, GWL_STYLE, style & ~(WS_THICKFRAME | WS_MAXIMIZEBOX));
+  }
   // The client area is the page's own size, whatever the frame around it costs.
-  RECT want = {0, 0, (LONG)ceil(width * g_scale), (LONG)ceil(height * g_scale)};
-  AdjustWindowRectEx(&want, WS_OVERLAPPEDWINDOW, g_menu_bar != NULL, 0);
+  double open_w = clamp_content(width, g_min_w, g_max_w);
+  double open_h = clamp_content(height, g_min_h, g_max_h);
+  RECT want = {0, 0, (LONG)ceil(open_w * g_scale), (LONG)ceil(open_h * g_scale)};
+  // The frame around the client area is the one this window has: a non-resizable window has no
+  // thick frame or maximize box, so its non-client metrics (and so its content size) differ.
+  AdjustWindowRectEx(&want, (DWORD)GetWindowLongW(g_hwnd, GWL_STYLE), g_menu_bar != NULL, 0);
   SetWindowPos(g_hwnd, NULL, 0, 0, want.right - want.left, want.bottom - want.top,
-               SWP_NOMOVE | SWP_NOZORDER);
+               SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED);
   update_view_size();
   ensure_window_target();
   ShowWindow(g_hwnd, SW_SHOW);
@@ -5953,11 +5990,11 @@ void host_window_set_frame(double x, double y, double w, double h) {
   double old_w = g_view_w, old_h = g_view_h;
   if (x >= 0) g_win_x = x;
   if (y >= 0) g_win_y = y;
-  if (w >= 0) g_win_w = w;
-  if (h >= 0) g_win_h = h;
+  if (w >= 0) g_win_w = clamp_content(w, g_min_w, g_max_w);
+  if (h >= 0) g_win_h = clamp_content(h, g_min_h, g_max_h);
   if (g_hwnd && !first) {
     RECT want = {0, 0, (LONG)ceil(g_win_w * g_scale), (LONG)ceil(g_win_h * g_scale)};
-    AdjustWindowRectEx(&want, WS_OVERLAPPEDWINDOW, g_menu_bar != NULL, 0);
+    AdjustWindowRectEx(&want, (DWORD)GetWindowLongW(g_hwnd, GWL_STYLE), g_menu_bar != NULL, 0);
     SetWindowPos(g_hwnd, NULL, (int)g_win_x, (int)g_win_y, want.right - want.left,
                  want.bottom - want.top, SWP_NOZORDER | SWP_NOACTIVATE);
     update_view_size();
@@ -5983,6 +6020,39 @@ double host_window_frame(int32_t which) {
   return which == 0 ? g_win_x : which == 1 ? g_win_y : which == 2 ? g_win_w : g_win_h;
 }
 
+int32_t host_window_resizable(void) {
+  if (g_hwnd) return (GetWindowLongW(g_hwnd, GWL_STYLE) & WS_THICKFRAME) != 0 ? 1 : 0;
+  return g_resizable;
+}
+
+void host_window_set_resizable(int32_t on) {
+  g_resizable = on != 0;
+  if (!g_hwnd) return;
+  LONG style = GetWindowLongW(g_hwnd, GWL_STYLE);
+  style = g_resizable ? (style | WS_THICKFRAME | WS_MAXIMIZEBOX)
+                      : (style & ~(WS_THICKFRAME | WS_MAXIMIZEBOX));
+  SetWindowLongW(g_hwnd, GWL_STYLE, style);
+  // The frame is redrawn for the new edge; the window keeps its place and size.
+  SetWindowPos(g_hwnd, NULL, 0, 0, 0, 0,
+               SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void host_window_set_size_limits(double minW, double minH, double maxW, double maxH) {
+  g_min_w = minW > 0 ? minW : 0;
+  g_min_h = minH > 0 ? minH : 0;
+  g_max_w = maxW > 0 ? maxW : 0;
+  g_max_h = maxH > 0 ? maxH : 0;
+  if (g_hwnd) {
+    // WM_GETMINMAXINFO reads the limits when the user next drags the frame.
+    SetWindowPos(g_hwnd, NULL, 0, 0, 0, 0,
+                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+  }
+}
+
+double host_window_size_limit(int32_t which) {
+  return which == 0 ? g_min_w : which == 1 ? g_min_h : which == 2 ? g_max_w : g_max_h;
+}
+
 void host_window_fullscreen(int32_t on) {
   if ((on != 0) == (g_fullscreen != 0)) return;
   g_fullscreen = on != 0;
@@ -5998,7 +6068,11 @@ void host_window_fullscreen(int32_t on) {
                      info.rcMonitor.right - info.rcMonitor.left,
                      info.rcMonitor.bottom - info.rcMonitor.top, SWP_FRAMECHANGED);
     } else {
-      SetWindowLongW(g_hwnd, GWL_STYLE, WS_OVERLAPPEDWINDOW | WS_VISIBLE);
+      // Leaving fullscreen restores the frame the page set: a window that was non-resizable
+      // before it went fullscreen stays non-resizable after it comes back.
+      LONG restore = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
+      if (!g_resizable) restore &= ~(WS_THICKFRAME | WS_MAXIMIZEBOX);
+      SetWindowLongW(g_hwnd, GWL_STYLE, restore);
       SetWindowPos(g_hwnd, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
     }
     release_target();

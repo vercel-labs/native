@@ -44,6 +44,15 @@ export declare function hostWindowClosed(): number;
 export declare function hostWindowSetFrame(x: number, y: number, w: number, h: number): void;
 /** One number of this window's frame: 0 x, 1 y, 2 width, 3 height, in screen coordinates. */
 export declare function hostWindowFrame(which: number): number;
+/** 1 while the user can resize this window by its edges, 0 when they cannot. */
+export declare function hostWindowResizable(): number;
+/** Lets the user resize this window, or stops them; resizeTo() still works either way. */
+export declare function hostWindowSetResizable(on: number): void;
+/** One of this window's content size limits: 0 min width, 1 min height, 2 max width, 3 max height;
+ *  0 for a limit that is not set. */
+export declare function hostWindowSizeLimit(which: number): number;
+/** Sets this window's content size limits, in CSS px; 0 leaves that limit unset. */
+export declare function hostWindowSetSizeLimits(minWidth: number, minHeight: number, maxWidth: number, maxHeight: number): void;
 /** Puts this window in or out of fullscreen, as the green button does. */
 export declare function hostWindowFullscreen(on: number): void;
 /** 1 while this window is fullscreen. */
