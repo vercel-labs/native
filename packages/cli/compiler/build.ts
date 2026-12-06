@@ -1741,11 +1741,24 @@ export function scriptcScratchDir(output: string): string {
  *  build can tell its own bundle from a directory it must not delete. */
 const DSYM_OWNER = ".native-build-output";
 
+/** lstat that treats "a component is missing or is not a directory" as "nothing is there".
+ *  Without this, a regular file above the output path makes lstat throw a raw ENOTDIR before the
+ *  build's own "is a file, not a directory" diagnostic can report it. */
+function lstatIfPresent(path: string): ReturnType<typeof lstatSync> | undefined {
+  try {
+    return lstatSync(path);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return undefined;
+    throw error;
+  }
+}
+
 /** Refuses a symbolic link where a build is about to write. Building through a link is how an
  *  untrusted app could make the output (or the .app's Contents/MacOS) name a directory outside
  *  the project, so none of the published paths may be a link. */
 function refuseSymlink(path: string, what: string): void {
-  if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink() === true)
+  if (lstatIfPresent(path)?.isSymbolicLink() === true)
     die(`can't write ${relative(process.cwd(), path)}: ${what} is a symbolic link, not a directory`);
 }
 
@@ -1761,12 +1774,12 @@ function assertSafeOutput(paths: OutputPaths, output: string): void {
   }
   refuseSymlink(dirname(output), "the executable's directory");
   refuseSymlink(output, "the executable");
-  const existing = lstatSync(output, { throwIfNoEntry: false });
+  const existing = lstatIfPresent(output);
   if (existing?.isDirectory() === true)
     die(`can't write ${relative(process.cwd(), output)}: it is a directory, not a file`);
   if (paths.alias !== output && paths.alias !== paths.bundle) {
     refuseSymlink(paths.alias, "the output path");
-    const alias = lstatSync(paths.alias, { throwIfNoEntry: false });
+    const alias = lstatIfPresent(paths.alias);
     if (alias?.isDirectory() === true) die(`can't write ${relative(process.cwd(), paths.alias)}: it is a directory, not a file`);
   }
 }
@@ -1775,7 +1788,7 @@ function assertSafeOutput(paths: OutputPaths, output: string): void {
  *  never followed; only a real directory is removed recursively. */
 function removeOwnScratch(output: string): void {
   const dir = scriptcScratchDir(output);
-  const existing = lstatSync(dir, { throwIfNoEntry: false });
+  const existing = lstatIfPresent(dir);
   if (existing === undefined) return;
   if (existing.isDirectory()) rmSync(dir, { recursive: true, force: true });
   else unlinkSync(dir);
@@ -1794,7 +1807,7 @@ function prepareScratchDir(output: string): string {
 /** Moves a file over `to`. A symbolic link or directory already at the destination is refused:
  *  the build replaces only a regular file it wrote, never a directory it cannot prove it made. */
 function replaceFile(from: string, to: string): void {
-  const existing = lstatSync(to, { throwIfNoEntry: false });
+  const existing = lstatIfPresent(to);
   if (existing !== undefined) {
     if (existing.isSymbolicLink()) die(`refusing to replace ${relative(process.cwd(), to)}: it is a symbolic link`);
     if (!existing.isFile()) die(`refusing to replace ${relative(process.cwd(), to)}: it is not a regular file`);
@@ -1812,7 +1825,7 @@ function replaceFile(from: string, to: string): void {
  *  this output's marker (a bundle this build wrote earlier); anything else is refused rather than
  *  deleted. */
 function publishDebugSymbols(from: string, to: string, output: string): void {
-  const existing = lstatSync(to, { throwIfNoEntry: false });
+  const existing = lstatIfPresent(to);
   if (existing !== undefined) {
     if (existing.isSymbolicLink()) die(`refusing to replace ${relative(process.cwd(), to)}: it is a symbolic link`);
     if (!existing.isDirectory()) die(`refusing to replace ${relative(process.cwd(), to)}: it is not a directory`);
@@ -1833,7 +1846,7 @@ function publishDebugSymbols(from: string, to: string, output: string): void {
  *  or a directory without this output's marker is left alone. */
 function removeOwnedDebugSymbols(output: string): void {
   const to = `${output}.dSYM`;
-  const existing = lstatSync(to, { throwIfNoEntry: false });
+  const existing = lstatIfPresent(to);
   if (existing === undefined || existing.isSymbolicLink() || !existing.isDirectory()) return;
   let owner: string | null = null;
   try {
