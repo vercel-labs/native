@@ -3084,6 +3084,10 @@ void host_damage_begin(uint32_t background, const uint8_t *rects, size_t n) {
 static void verify_capture_full(double width, double height);
 static int verify_enabled(void);
 /** The picture the last full frame left, for a damaged frame to patch (see the damage section). */
+static cairo_surface_t *g_pic;
+static int g_pic_damaged;
+/** Device pixels per CSS px the retained picture is kept at: a headless snapshot's scale. */
+static const double PICTURE_SCALE = 2.0;
 static void picture_keep_full(double width, double height);
 static void picture_patch_damaged(double width, double height);
 static int picture_ready(void);
@@ -3105,7 +3109,11 @@ void host_present_region(const uint8_t *rects, size_t n, double width, double he
   (void)rects;
   (void)n;
   if (verify_enabled()) verify_capture_full(width, height);
-  picture_keep_full(width, height);
+  // A frame that follows a damaged one holds only that damage's commands: replacing the picture
+  // with them would blank everything outside the damage. Composing them over the picture keeps
+  // it whole, and carries the edits the frame made to those commands.
+  if (g_pic_damaged) picture_patch_damaged(width, height);
+  else picture_keep_full(width, height);
 }
 
 /** Composes a damaged list over the picture the last full frame left, so the next snapshot shows
@@ -6089,11 +6097,6 @@ static cairo_surface_t *damage_raster(double width, double height) {
 // kept when a damaged frame asks for it, the damaged list is replayed over a copy of it, and a
 // snapshot that follows shows that composed frame rather than the damaged regions alone.
 
-static cairo_surface_t *g_pic = NULL;
-static int g_pic_damaged = 0;
-/** Device pixels per CSS px the retained picture is kept at: a headless snapshot's scale. */
-static const double PICTURE_SCALE = 2.0;
-
 static int picture_ready(void) { return g_pic != NULL; }
 
 static void picture_keep_full(double width, double height) {
@@ -6200,6 +6203,10 @@ int32_t host_damage_can_merge(const uint8_t *serials, size_t n, const uint8_t *r
   (void)serials; (void)n; (void)rects; (void)m;
   return picture_ready() ? 1 : 0;
 }
+
+/** A damaged frame's list holds only its regions: a transform-only frame can't be composited
+ *  from it, and paints what it moved over the picture instead. */
+int32_t host_frame_list_whole(void) { return g_pic_damaged ? 0 : 1; }
 
 int32_t host_verify_damage(const uint8_t *rects, size_t n, double width, double height) {
   parse_damage_rects(rects, n);

@@ -11314,7 +11314,10 @@ void host_present_region(const uint8_t *rects, size_t n, double width, double he
     // later damaged frame patches has to be refreshed from this frame's list.
     if (!(headless_live() && window_compositing())) {
       if (verify_enabled()) verify_capture_full(width, height);
-      head_pic_capture(width, height);
+      // After a damaged frame the list holds only that damage: composing it over the picture
+      // keeps the rest of the frame, while replacing the picture with it would blank it.
+      if (g_head_pic_damaged) head_pic_patch(width, height);
+      else head_pic_capture(width, height);
     }
     // A headless run composites its frame the way the window would, whole list and all.
     headless_live_composite();
@@ -12049,6 +12052,14 @@ int32_t host_damage_can_merge(const uint8_t *serials, size_t n, const uint8_t *r
     return mt_stage_picture_ready(g_window_backend, pw, ph);
   }
   if (g_pic_cur < 0 || g_pic_w != pw || g_pic_h != ph) return 0;
+  return 1;
+}
+
+/** Whether the host's display list holds the whole frame: a headless run with no compositor
+ *  patches the picture its last full frame left, and a damaged frame's list holds only its
+ *  regions, so a transform-only frame can't be composited from it. */
+int32_t host_frame_list_whole(void) {
+  if (g_view == nil && !(headless_live() && window_compositing())) return g_head_pic_damaged ? 0 : 1;
   return 1;
 }
 

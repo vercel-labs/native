@@ -178,6 +178,10 @@ export declare function hostPresentDamage(rects: string, width: number, height: 
 export declare function hostPresentRegion(rects: string, width: number, height: number): void;
 /** 1 while the window draws through the compositor, which needs the whole display list. */
 export declare function hostCompositorOn(): number;
+/** Whether the host's display list holds the whole frame, so a transform- or opacity-only frame
+ *  can be composited from it. A host that patches a kept picture answers 0 after a damage-limited
+ *  frame, whose list holds only the damaged regions. */
+export declare function hostFrameListWhole(): number;
 /** Rasters the display list the painter just recorded as the reference a damaged frame is held
  *  to (NATIVE_VERIFY_DAMAGE). */
 export declare function hostDamageReference(width: number, height: number): void;
