@@ -22,7 +22,7 @@ writeFileSync(join(dir, "index.html"), `<!doctype html>
 <title>Window constraints</title></head>
 <body><p id="log">-</p>
 <button id="on">on</button><button id="max">max</button><button id="open">open</button>
-<button id="min">min</button><button id="off">off</button>
+<button id="min">min</button><button id="off">off</button><button id="full">full</button>
 <script type="module" src="app.ts"></script></body></html>
 `);
 writeFileSync(join(dir, "app.ts"), `const log = document.getElementById("log")!;
@@ -31,7 +31,10 @@ function note(s: string): void { lines.push(s); log.textContent = lines.join("|"
 function state(): string {
   return String(window.resizable) + " " + String(window.minWidth) + "x" + String(window.minHeight) +
     " " + String(window.maxWidth) + "x" + String(window.maxHeight) +
-    " mq=" + String(matchMedia("(resizable)").matches);
+    " mq=" + String(matchMedia("(resizable)").matches) +
+    // The content size the page lays out at. A non-resizable window is framed with its own
+    // non-client metrics, so it has to match the size the markup named, not a resizable frame's.
+    " inner=" + String(window.innerWidth) + "x" + String(window.innerHeight);
 }
 function frame(): string {
   return String(window.outerWidth) + "x" + String(window.outerHeight);
@@ -63,6 +66,17 @@ document.getElementById("off")!.addEventListener("click", () => {
   window.resizable = false;
   note("off " + state());
 });
+// Fullscreen and back must restore the frame the page set: a window the page made
+// non-resizable is still non-resizable after it leaves fullscreen.
+document.getElementById("full")!.addEventListener("click", () => {
+  const back = () => note("full " + state());
+  try {
+    Promise.resolve(document.documentElement.requestFullscreen())
+      .then(() => document.exitFullscreen()).catch(() => {}).then(back);
+  } catch {
+    back();
+  }
+});
 `);
 
 const exe = join(dir, "window-constraints");
@@ -74,7 +88,7 @@ if (built.status !== 0) {
 }
 ok("the app builds", true);
 
-const steps = "wait 10 | click #on | click #max | click #open | click #min | click #off | print #log";
+const steps = "wait 10 | click #on | click #max | click #open | click #min | click #off | click #full | wait 100 | print #log";
 const ran = spawnSync(exe, [], { encoding: "utf8", env: { ...process.env, NATIVE_STEPS: steps } });
 if (ran.status !== 0) {
   console.error(ran.stderr);
@@ -83,15 +97,16 @@ if (ran.status !== 0) {
 }
 const log = ran.stdout.trim();
 const lines = log.split("|");
-ok("the markup's limits are the window's at start", lines[0] === "start false 200x100 600x450 mq=false", log);
-ok("the window becomes resizable at run time", lines[1] === "on true 200x100 600x450 mq=true", log);
+ok("the markup's limits are the window's at start", lines[0] === "start false 200x100 600x450 mq=false inner=400x300", log);
+ok("the window becomes resizable at run time", lines[1] === "on true 200x100 600x450 mq=true inner=400x300", log);
 ok("resizeTo() clamps to the maximum size", lines[2] === "max 600x450", log);
 ok("the clamped resize fires resize with the size it landed on", lines[3] === "resize 600x450", log);
 ok("the page lifts one limit and keeps the other", lines[4] === "open 500x800", log);
 ok("the second clamped resize fires resize too", lines[5] === "resize 500x800", log);
 ok("resizeTo() clamps to the minimum size", lines[6] === "min 200x100", log);
 ok("the last clamped resize fires resize", lines[7] === "resize 200x100", log);
-ok("the window stops being resizable, and (resizable) says so", lines[8] === "off false 200x100 500x0 mq=false", log);
+ok("the window stops being resizable, and (resizable) says so", lines[8] === "off false 200x100 500x0 mq=false inner=200x100", log);
+ok("leaving fullscreen keeps the window non-resizable", lines[9] === "full false 200x100 500x0 mq=false inner=200x100", log);
 
 process.exitCode = failed > 0 ? 1 : 0;
 if (failed > 0) console.error(`${failed} check(s) failed`);

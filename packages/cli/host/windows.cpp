@@ -865,12 +865,12 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
       RECT min = {0, 0, (LONG)ceil(g_min_w * g_scale), (LONG)ceil(g_min_h * g_scale)};
       RECT max = {0, 0, (LONG)ceil(g_max_w * g_scale), (LONG)ceil(g_max_h * g_scale)};
       if (g_min_w > 0 || g_min_h > 0) {
-        AdjustWindowRectEx(&min, WS_OVERLAPPEDWINDOW, GetMenu(hwnd) != NULL, 0);
+        AdjustWindowRectEx(&min, (DWORD)GetWindowLongW(hwnd, GWL_STYLE), GetMenu(hwnd) != NULL, 0);
         mm->ptMinTrackSize.x = min.right - min.left;
         mm->ptMinTrackSize.y = min.bottom - min.top;
       }
       if (g_max_w > 0 || g_max_h > 0) {
-        AdjustWindowRectEx(&max, WS_OVERLAPPEDWINDOW, GetMenu(hwnd) != NULL, 0);
+        AdjustWindowRectEx(&max, (DWORD)GetWindowLongW(hwnd, GWL_STYLE), GetMenu(hwnd) != NULL, 0);
         const LONG max_x = max.right - max.left, max_y = max.bottom - max.top;
         if (g_max_w > 0) mm->ptMaxTrackSize.x = max_x > mm->ptMinTrackSize.x ? max_x : mm->ptMinTrackSize.x;
         if (g_max_h > 0) mm->ptMaxTrackSize.y = max_y > mm->ptMinTrackSize.y ? max_y : mm->ptMinTrackSize.y;
@@ -4769,7 +4769,9 @@ void host_open(double width, double height, const uint8_t *title, size_t title_l
   double open_w = clamp_content(width, g_min_w, g_max_w);
   double open_h = clamp_content(height, g_min_h, g_max_h);
   RECT want = {0, 0, (LONG)ceil(open_w * g_scale), (LONG)ceil(open_h * g_scale)};
-  AdjustWindowRectEx(&want, WS_OVERLAPPEDWINDOW, g_menu_bar != NULL, 0);
+  // The frame around the client area is the one this window has: a non-resizable window has no
+  // thick frame or maximize box, so its non-client metrics (and so its content size) differ.
+  AdjustWindowRectEx(&want, (DWORD)GetWindowLongW(g_hwnd, GWL_STYLE), g_menu_bar != NULL, 0);
   SetWindowPos(g_hwnd, NULL, 0, 0, want.right - want.left, want.bottom - want.top,
                SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED);
   update_view_size();
@@ -5992,7 +5994,7 @@ void host_window_set_frame(double x, double y, double w, double h) {
   if (h >= 0) g_win_h = clamp_content(h, g_min_h, g_max_h);
   if (g_hwnd && !first) {
     RECT want = {0, 0, (LONG)ceil(g_win_w * g_scale), (LONG)ceil(g_win_h * g_scale)};
-    AdjustWindowRectEx(&want, WS_OVERLAPPEDWINDOW, g_menu_bar != NULL, 0);
+    AdjustWindowRectEx(&want, (DWORD)GetWindowLongW(g_hwnd, GWL_STYLE), g_menu_bar != NULL, 0);
     SetWindowPos(g_hwnd, NULL, (int)g_win_x, (int)g_win_y, want.right - want.left,
                  want.bottom - want.top, SWP_NOZORDER | SWP_NOACTIVATE);
     update_view_size();
@@ -6066,7 +6068,11 @@ void host_window_fullscreen(int32_t on) {
                      info.rcMonitor.right - info.rcMonitor.left,
                      info.rcMonitor.bottom - info.rcMonitor.top, SWP_FRAMECHANGED);
     } else {
-      SetWindowLongW(g_hwnd, GWL_STYLE, WS_OVERLAPPEDWINDOW | WS_VISIBLE);
+      // Leaving fullscreen restores the frame the page set: a window that was non-resizable
+      // before it went fullscreen stays non-resizable after it comes back.
+      LONG restore = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
+      if (!g_resizable) restore &= ~(WS_THICKFRAME | WS_MAXIMIZEBOX);
+      SetWindowLongW(g_hwnd, GWL_STYLE, restore);
       SetWindowPos(g_hwnd, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
     }
     release_target();
