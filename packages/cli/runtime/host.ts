@@ -159,6 +159,10 @@ export declare function hostLineBreakCount(id: number): number;
 export declare function hostLineBreakAt(id: number, i: number): number;
 export declare function hostAtomicBreakForbidden(cp: number): number;
 
+/** How many commands the frame's list holds so far. */
+export declare function hostPaintIndex(): number;
+/** Appends a copy of the previous frame's commands `first .. first+count` to this frame's list. */
+export declare function hostPaintReplay(first: number, count: number): number;
 export declare function hostText(text: string, x: number, y: number, lineHeight: number, size: number, weight: number, color: number, letter: number, word: number, emphasis: number, emphasisColor: number): void;
 export declare function hostTextShadow(text: string, x: number, y: number, lineHeight: number, size: number, weight: number, color: number, shadowColor: number, letter: number, word: number, dx: number, dy: number, blur: number, emphasis: number, emphasisColor: number): void;
 export declare function hostPresent(width: number, height: number): void;

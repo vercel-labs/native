@@ -4,6 +4,7 @@
 import type { Node } from "./dom.ts";
 import * as P from "../shared/props.ts";
 import { INITIAL_U, INITIAL_V } from "./initial-values.ts";
+import { noteUnknown, stampDirty, stampSubtree } from "./retained.ts";
 
 /**
  * `composite` asks for a frame that only updates recorded compositor values (a transform or an
@@ -87,6 +88,9 @@ export function invalidateStyleOf(el: Node, textMoves: boolean = true,
     invalidateStyle();
     return;
   }
+  // A style pass over this subtree can change any box inside it: what a range can't see is which
+  // properties moved, so every box below the restyled root records again.
+  stampSubtree(el);
   if (textMoves) textVersion.n++;
   if (reach === 3) {
     // Every sibling can see the change (a filtered :nth-child() count), before it as well as
@@ -242,6 +246,7 @@ export function invalidateLayout(el: Node | null = null, paint: Node | null = nu
   } else {
     markPaintDirty(span, fresh);
   }
+
   if (el === null) layoutEpoch.n++;
   else markLayoutDirty(el);
 }
@@ -270,6 +275,21 @@ export const paintDamage = {
  * the frame. A full paint marked earlier this frame already covers them.
  */
 export function markPaintRects(rects: number[][]): void {
+  // The regions are drawn over by painting nobody attributed to a box (a selection changing):
+  // the next full paint records the page rather than replays what the regions held.
+  if (rects.length > 0) noteUnknown();
+  if (paintDamage.full) return;
+  for (const r of rects) paintDamage.rects.push(r);
+  if (rects.length > 0) dirty.paint = true;
+}
+
+/**
+ * Asks for a repaint of the regions a scroll moved, or of a scrollbar coming or going. What is
+ * inside a scroll container is painted in page space under the container's own scroll transform,
+ * which a retained range never holds (the container is walked every frame and edits it), so the
+ * boxes under the scroll keep their commands and a later full paint can still replay them.
+ */
+export function markPaintRectsScrolled(rects: number[][]): void {
   if (paintDamage.full) return;
   for (const r of rects) paintDamage.rects.push(r);
   if (rects.length > 0) dirty.paint = true;
@@ -283,6 +303,7 @@ export const paintMarkTrace = {
 
 /** Asks for a repaint of the whole page: the conservative answer, and free to give. */
 export function markFullPaint(site: string = ""): void {
+  noteUnknown();
   if (paintMarkTrace.on) {
     const key = site === "" ? "(untagged)" : site;
     paintMarkTrace.counts.set(key, (paintMarkTrace.counts.get(key) ?? 0) + 1);
@@ -340,6 +361,9 @@ export function markLayoutDirty(el: Node): void {
  * localisable, since boxes after it move.
  */
 export function markPaintDirty(node: Node, fresh: boolean = false): void {
+  // The retained list records this span again, whole page or not: a full mark has no boxes to name
+  // and asks for the page-wide answer below.
+  stampDirty(node);
   if (paintDamage.full) return;
   if (!node.isConnected) {
     markFullPaint("dirty-disconnected");
@@ -367,6 +391,22 @@ export function clearPaintDamage(): void {
 
 export function invalidatePaint(): void {
   markFullPaint("invalidatePaint");
+}
+
+/**
+ * Asks for a whole-page repaint for a change that is exactly one box's own pixels: a canvas
+ * drawing into itself, or a video presenting a frame. The damage stays the conservative page-wide
+ * mark it always was — the compositor re-rasters the frame — but a retained list knows the box the
+ * change belongs to, so the rest of the page can still replay its recorded ranges.
+ */
+export function invalidatePaintOf(el: Node): void {
+  if (paintMarkTrace.on) paintMarkTrace.counts.set("canvas", (paintMarkTrace.counts.get("canvas") ?? 0) + 1);
+  paintDamage.full = true;
+  paintDamage.nodes.length = 0;
+  paintDamage.oldBounds.length = 0;
+  paintDamage.rects.length = 0;
+  dirty.paint = true;
+  stampDirty(el);
 }
 
 /**

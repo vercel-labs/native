@@ -14,6 +14,7 @@ import { installGeometryQueries } from "../layout/geometry.ts";
 import { paintRoot, paintRootDamage, paintRootReference, paintState, valueRangeGeometry } from "../paint.ts";
 import { backgroundLonghandText } from "../background.ts";
 import { setBgTextHook } from "../cssom.ts";
+import { nextFrame, walkWholePage } from "../retained.ts";
 import { closeSelectPopup } from "../select-popup.ts";
 import { resetHighlights } from "../highlights.ts";
 import { readTargetText, resetTargetText } from "../target-text.ts";
@@ -721,6 +722,8 @@ export function renderFrame(): void {
 export function paintPage(): void {
   // A snapshot paints the page as it stands, so a subtree a change restyled is styled first.
   styleSubtrees(takeStyleRoots());
+  // The caller is about to read the pixels: walk the page rather than trust a recorded range.
+  walkWholePage();
   paintRoot(document.documentElement);
   dirty.paint = false;
   clearPaintDamage();
@@ -820,8 +823,20 @@ export function resetPage(): void {
   (window as unknown as { __nativeTestharness?: string | undefined }).__nativeTestharness = undefined;
 }
 
+/** "x,y,w,h;…" for the damage diagnostics: the first eight rectangles, rounded. */
+function rectListText(rects: number[][]): string {
+  let out = "";
+  for (let i = 0; i < rects.length && i < 8; i++) {
+    const r = rects[i];
+    out += (out === "" ? "" : ";") + Math.round(r[0]) + "," + Math.round(r[1]) + "," + Math.round(r[2]) + "," + Math.round(r[3]);
+  }
+  return out;
+}
+
 export function frame(): void {
   const started = frameClock();
+  // The frame's clock moves before style or layout can stamp a change with it.
+  nextFrame();
   // One wall-clock reading decides every scrollbar this frame draws (scrollbar.ts).
   beginScrollbarFrame();
   // A layout that moves boxes moves the accessibility tree with them.
@@ -870,6 +885,7 @@ export function frame(): void {
       frameTimes.damageRects = damage.rects.length;
       frameTimes.damageArea = damage.limited ? rectsArea(damage.rects) : viewport.w * viewport.h;
       frameTimes.damageReason = damage.reason;
+      frameTimes.damageRect = rectListText(damage.rects);
     }
     endDamageFrame();
     dirty.paint = false;
@@ -899,6 +915,7 @@ export function frame(): void {
         frameTimes.damageRects = compositeDamage.rects.length;
         frameTimes.damageArea = compositeDamage.usedRegion ? rectsArea(compositeDamage.rects) : viewport.w * viewport.h;
         frameTimes.damageReason = "composite";
+        frameTimes.damageRect = rectListText(compositeDamage.rects);
       }
     } else if (moved !== null) {
       beginDamageFrame();
@@ -920,6 +937,7 @@ export function frame(): void {
         frameTimes.damageRects = moved.length;
         frameTimes.damageArea = rectsArea(moved);
         frameTimes.damageReason = "composite";
+        frameTimes.damageRect = rectListText(moved);
       }
     } else {
       paintRoot(root);

@@ -2,7 +2,7 @@
 
 import * as P from "../../shared/props.ts";
 import { Node, Element, Event, document, dispatch, trusted, invalidatePaint } from "../dom.ts";
-import { markPaintRects } from "../invalidation.ts";
+import { markPaintRectsScrolled } from "../invalidation.ts";
 import { viewportScrollsX, viewportScrollsY, wheelScrollsX, wheelScrollsY } from "../layout/box-model.ts";
 import { hitTest } from "../paint.ts";
 import { SCROLLBAR_VISIBLE_MS } from "../../shared/props.ts";
@@ -123,7 +123,7 @@ export function fadeScrollbars(): void {
       // The bar is drawn inside its own box: repaint that box, not the page around it.
       if (el instanceof Element) {
         const box = el.getBoundingClientRect();
-        markPaintRects([[box.left, box.top, box.width, box.height]]);
+        markPaintRectsScrolled([[box.left, box.top, box.width, box.height]]);
       } else invalidatePaint();
     } else still.push(el);
   }

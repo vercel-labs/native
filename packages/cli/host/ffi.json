@@ -195,6 +195,8 @@
     { "name": "hostFontLineGapDevice", "symbol": "host_font_line_gap_device", "params": ["f64", "f64"], "returns": "f64" },
     { "name": "hostFontXHeight", "symbol": "host_font_x_height", "params": ["f64", "f64"], "returns": "f64" },
     { "name": "hostMeasureText", "symbol": "host_measure_text", "params": ["string", "f64", "f64", "f64", "f64"], "returns": "f64" },
+    { "name": "hostPaintIndex", "symbol": "host_paint_index", "params": [], "returns": "f64" },
+    { "name": "hostPaintReplay", "symbol": "host_paint_replay", "params": ["f64", "f64"], "returns": "f64" },
     { "name": "hostTextShapeTime", "symbol": "host_text_shape_time", "params": [], "returns": "f64" },
     { "name": "hostTextMetrics", "symbol": "host_text_metrics", "params": ["string", "f64", "f64", "f64", "f64", {"callback": {"id": "metrics", "params": ["bytes"], "returns": "void", "lifetime": "call"}}], "returns": "void" },
     { "name": "hostRegisterFont", "symbol": "host_register_font", "params": ["string", "f64", "f64", "f64", "f64", "string", "string", "f64"], "returns": "void" },
