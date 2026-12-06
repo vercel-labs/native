@@ -1457,6 +1457,24 @@ export interface InjectOptions {
  *  their values only. Classic scripts are JavaScript, so a page's scripts are written that way.
  *  A worker entry gets the worker's globals instead, and every `new Worker(...)` in the app's
  *  scripts is wrapped in the web API helper. */
+/** The names whose implementation module is optional: a generated features
+ * module re-exports them (undefined when the build left the feature out),
+ * and the page's scripts import them from there instead of canvas.ts or
+ * dom.ts. */
+const FEATURE_GLOBALS: ReadonlySet<string> = new Set([
+  "WebGL2RenderingContext",
+  "CanvasRenderingContext2D",
+  "ImageData",
+]);
+
+let featureGlobalsFile: string | null = null;
+
+/** The build's generated features module, which re-exports the optional
+ * class globals; null keeps the runtime modules' own bindings. */
+export function setFeatureGlobalsFile(file: string | null): void {
+  featureGlobalsFile = file;
+}
+
 export function withDomImports(text: string, out: string, classic?: boolean, js?: boolean, opts?: InjectOptions): string {
   const isClassic = classic ?? !isModuleText(text);
   if (opts?.worker) text = workerGlobals(text);
@@ -1499,10 +1517,20 @@ export function withDomImports(text: string, out: string, classic?: boolean, js?
       if (mentions(text, t) && !shadowed.has(t)) names.push(`type ${t}`);
     }
     if (names.length === 0) continue;
-    const mod = JSON.stringify(importPath(dir, join(RUNTIME, g.file)));
-    imports += commonjs
-      ? `const { ${names.join(", ")} } = require(${mod}); `
-      : `import { ${names.join(", ")} } from ${mod}; `;
+    const fromFeatures = featureGlobalsFile === null ? [] : names.filter((n) => FEATURE_GLOBALS.has(n));
+    const local = fromFeatures.length === 0 ? names : names.filter((n) => !FEATURE_GLOBALS.has(n));
+    if (local.length > 0) {
+      const mod = JSON.stringify(importPath(dir, join(RUNTIME, g.file)));
+      imports += commonjs
+        ? `const { ${local.join(", ")} } = require(${mod}); `
+        : `import { ${local.join(", ")} } from ${mod}; `;
+    }
+    if (fromFeatures.length > 0) {
+      const mod = JSON.stringify(importPath(dir, featureGlobalsFile!));
+      imports += commonjs
+        ? `const { ${fromFeatures.join(", ")} } = require(${mod}); `
+        : `import { ${fromFeatures.join(", ")} } from ${mod}; `;
+    }
   }
   // The rewritten construction's `new Worker(...)` is scriptc's worker_threads constructor: it
   // is the one lowering that both starts the thread and compiles the entry module it names.

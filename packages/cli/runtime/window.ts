@@ -10,7 +10,7 @@ import { URL } from "./url.ts";
 import * as domIface from "./dom.ts";
 import * as highlightIface from "./highlights.ts";
 import * as intersectIface from "./intersection.ts";
-import * as canvasIface from "./canvas.ts";
+import { canvasFeatures, webglFeatures } from "./features.ts";
 import * as fetchIface from "./fetch.ts";
 import * as xhrIface from "./xhr.ts";
 import * as eventSourceIface from "./eventsource.ts";
@@ -819,7 +819,7 @@ export class Window {
   readonly TreeWalker = domIface.TreeWalker;
   readonly UIEvent = domIface.UIEvent;
   readonly ValidityState = domIface.ValidityState;
-  readonly WebGL2RenderingContext = domIface.WebGL2RenderingContext;
+  readonly WebGL2RenderingContext = webglFeatures()?.WebGL2RenderingContext;
   readonly WheelEvent = domIface.WheelEvent;
   readonly WindowControlsOverlay = WindowControlsOverlay;
   readonly WindowControlsOverlayGeometryChangeEvent = WindowControlsOverlayGeometryChangeEvent;
@@ -828,7 +828,7 @@ export class Window {
   readonly Highlight = highlightIface.Highlight;
   readonly HighlightRegistry = highlightIface.HighlightRegistry;
   readonly IntersectionObserverEntry = intersectIface.IntersectionObserverEntry;
-  readonly ImageData = canvasIface.ImageData;
+  readonly ImageData = canvasFeatures()?.ImageData;
   readonly Navigator = Navigator;
   /** The window is the global object: `self` is the window itself. */
   get self(): Window {
