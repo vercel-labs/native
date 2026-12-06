@@ -11310,6 +11310,12 @@ static int backdrop_cache_ready(void) {
  *  the rectangles the frame moved are marked for display. */
 void host_present_region(const uint8_t *rects, size_t n, double width, double height) {
   if (!g_view) {
+    // A frame that moves transforms or opacities presents without damage rects, so the picture a
+    // later damaged frame patches has to be refreshed from this frame's list.
+    if (!(headless_live() && window_compositing())) {
+      if (verify_enabled()) verify_capture_full(width, height);
+      head_pic_capture(width, height);
+    }
     // A headless run composites its frame the way the window would, whole list and all.
     headless_live_composite();
     return;
@@ -11401,14 +11407,16 @@ static void verify_capture_full(double width, double height) {
 static unsigned char *g_head_pic = NULL;
 static int g_head_pic_w = 0, g_head_pic_h = 0;
 static int g_head_pic_damaged = 0;
+/** Device pixels per CSS px the retained picture is kept at: a headless snapshot's scale. */
+static const double HEAD_PIC_SCALE = 2.0;
 
 static int head_pic_ready(void) { return g_head_pic != NULL; }
 
 static void head_pic_capture(double width, double height) {
-  int pw = (int)ceil(width), ph = (int)ceil(height);
+  int pw = (int)ceil(width * HEAD_PIC_SCALE), ph = (int)ceil(height * HEAD_PIC_SCALE);
   if (pw <= 0 || ph <= 0) return;
   unsigned char *rgba = NULL;
-  if (!raster_flat_rgba(1.0, pw, ph, &rgba)) return;
+  if (!raster_flat_rgba(HEAD_PIC_SCALE, pw, ph, &rgba)) return;
   free(g_head_pic);
   g_head_pic = rgba;
   g_head_pic_w = pw;
@@ -11418,7 +11426,7 @@ static void head_pic_capture(double width, double height) {
 
 /** Replays the damaged list over the picture the last full frame left. */
 static void head_pic_patch(double width, double height) {
-  int pw = (int)ceil(width), ph = (int)ceil(height);
+  int pw = (int)ceil(width * HEAD_PIC_SCALE), ph = (int)ceil(height * HEAD_PIC_SCALE);
   if (g_head_pic == NULL || g_head_pic_w != pw || g_head_pic_h != ph) return;
   CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
   CGContextRef ctx = CGBitmapContextCreate(NULL, (size_t)pw, (size_t)ph, 8, 0, cs,
@@ -11433,7 +11441,7 @@ static void head_pic_patch(double width, double height) {
     }
   }
   CGContextTranslateCTM(ctx, 0, ph);
-  CGContextScaleCTM(ctx, 1, -1);
+  CGContextScaleCTM(ctx, HEAD_PIC_SCALE, -HEAD_PIC_SCALE);
   int saved = g_layer_images_on;
   int saved_region = g_present_region;
   g_layer_images_on = 0;
@@ -14136,8 +14144,9 @@ static int32_t snapshot_to(const uint8_t *path, size_t path_len, double width, d
       // No Metal device, or a frame the walk can't express: the cached rasters below.
     }
     int drew_picture = 0;
-    if (!cached && g_head_pic_damaged && g_head_pic != NULL && scale == 1.0 &&
-        g_head_pic_w == (int)width && g_head_pic_h == (int)height) {
+    if (!cached && g_head_pic_damaged && g_head_pic != NULL &&
+        g_head_pic_w == (int)(width * HEAD_PIC_SCALE) &&
+        g_head_pic_h == (int)(height * HEAD_PIC_SCALE)) {
       // The last frame was damage-limited: the host's kept picture is the frame, not the list.
       CGColorSpaceRef cs2 = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
       CGDataProviderRef prov = CGDataProviderCreateWithData(NULL, g_head_pic,

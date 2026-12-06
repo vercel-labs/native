@@ -3099,13 +3099,13 @@ void host_present(double width, double height) {
  *  damage-limited frame still patches instead of painting the page again. */
 int32_t host_compositor_on(void) { return 0; }
 
-/** The headless host has no retained window: a composite frame's display list is only replayed
- *  into a snapshot, which replays the whole list anyway. */
+/** A frame that moves transforms or opacities presents without damage rects, so the picture a
+ *  later damaged frame patches is refreshed from this frame's list. */
 void host_present_region(const uint8_t *rects, size_t n, double width, double height) {
   (void)rects;
   (void)n;
-  (void)width;
-  (void)height;
+  if (verify_enabled()) verify_capture_full(width, height);
+  picture_keep_full(width, height);
 }
 
 /** Composes a damaged list over the picture the last full frame left, so the next snapshot shows
@@ -6091,11 +6091,13 @@ static cairo_surface_t *damage_raster(double width, double height) {
 
 static cairo_surface_t *g_pic = NULL;
 static int g_pic_damaged = 0;
+/** Device pixels per CSS px the retained picture is kept at: a headless snapshot's scale. */
+static const double PICTURE_SCALE = 2.0;
 
 static int picture_ready(void) { return g_pic != NULL; }
 
 static void picture_keep_full(double width, double height) {
-  int pw = (int)ceil(width), ph = (int)ceil(height);
+  int pw = (int)ceil(width * PICTURE_SCALE), ph = (int)ceil(height * PICTURE_SCALE);
   if (pw <= 0 || ph <= 0 || pw > 16384 || ph > 16384) return;
   cairo_surface_t *surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, pw, ph);
   if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
@@ -6110,7 +6112,8 @@ static void picture_keep_full(double width, double height) {
   }
   // The same replay a snapshot takes, so the picture is the frame the paint recorded.
   double saved = g_scale;
-  g_scale = 1;
+  cairo_scale(cr, PICTURE_SCALE, PICTURE_SCALE);
+  g_scale = PICTURE_SCALE;
   Replay r;
   replay(&r, cr, surface, width, height);
   g_scale = saved;
@@ -6122,7 +6125,7 @@ static void picture_keep_full(double width, double height) {
 }
 
 static void picture_patch_damaged(double width, double height) {
-  int want_w = (int)ceil(width), want_h = (int)ceil(height);
+  int want_w = (int)ceil(width * PICTURE_SCALE), want_h = (int)ceil(height * PICTURE_SCALE);
   if (g_pic == NULL) return;
   if (cairo_image_surface_get_width(g_pic) != want_w ||
       cairo_image_surface_get_height(g_pic) != want_h) return;
@@ -6146,7 +6149,8 @@ static void picture_patch_damaged(double width, double height) {
   double saved = g_scale;
   LayerRaster *saved_rasters = g_rasters;
   g_rasters = NULL;
-  g_scale = 1;
+  cairo_scale(cr, PICTURE_SCALE, PICTURE_SCALE);
+  g_scale = PICTURE_SCALE;
   Replay r;
   replay(&r, cr, next, width, height);
   g_scale = saved;
@@ -8301,6 +8305,34 @@ int32_t host_snapshot_composited(const uint8_t *path, size_t path_len, double wi
   if (fw > 16384 || fh > 16384) return 0;
   int pw = (int)fw, ph = (int)fh;
   if (pw <= 0 || ph <= 0) return 0;
+  // The last frame was damage-limited: the host's kept picture is the whole frame, and the list
+  // holds only the damaged commands, so a chunked or flat replay of it would lose the rest.
+  if (g_pic_damaged && g_pic != NULL &&
+      cairo_image_surface_get_width(g_pic) == (int)ceil(width * PICTURE_SCALE) &&
+      cairo_image_surface_get_height(g_pic) == (int)ceil(height * PICTURE_SCALE)) {
+    cairo_surface_t *surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, pw, ph);
+    if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
+      cairo_surface_destroy(surface);
+      return 0;
+    }
+    cairo_t *cr = cairo_create(surface);
+    if (cairo_status(cr) == CAIRO_STATUS_SUCCESS) {
+      // The picture is the frame at the snapshot scale, so drawing it one to one is exact.
+      cairo_scale(cr, scale / PICTURE_SCALE, scale / PICTURE_SCALE);
+      cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+      cairo_set_source_surface(cr, g_pic, 0, 0);
+      cairo_paint(cr);
+    }
+    cairo_destroy(cr);
+    cairo_surface_flush(surface);
+    char name[4096];
+    memcpy(name, path, path_len);
+    name[path_len] = '\0';
+    int ok = path_len >= 5 && memcmp(name + path_len - 5, ".rgba", 5) == 0
+        ? snapshot_write_rgba(name, surface) : snapshot_write_png(name, surface);
+    cairo_surface_destroy(surface);
+    return ok ? 1 : 0;
+  }
   cairo_surface_t *surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, pw, ph);
   if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
     cairo_surface_destroy(surface);
@@ -8367,12 +8399,12 @@ int32_t host_snapshot(const uint8_t *path, size_t path_len, double width, double
   cairo_t *cr = cairo_create(surface);
   int drew_picture = 0;
   if (g_pic_damaged && g_pic != NULL &&
-      cairo_image_surface_get_width(g_pic) == (int)ceil(width) &&
-      cairo_image_surface_get_height(g_pic) == (int)ceil(height)) {
+      cairo_image_surface_get_width(g_pic) == (int)ceil(width * PICTURE_SCALE) &&
+      cairo_image_surface_get_height(g_pic) == (int)ceil(height * PICTURE_SCALE)) {
     // The last frame was damage-limited: the host's kept picture is the frame, not the list.
     cairo_save(cr);
     cairo_identity_matrix(cr);
-    cairo_scale(cr, scale, scale);
+    cairo_scale(cr, scale / PICTURE_SCALE, scale / PICTURE_SCALE);
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
     cairo_set_source_surface(cr, g_pic, 0, 0);
     cairo_paint(cr);
