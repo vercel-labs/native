@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="native-window" content="width=1100, height=760">
+  <title>Board · a live collaborative board</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="page">
+    <header class="bar">
+      <span class="mark">Board</span>
+      <p class="stats"><span id="status">Connecting…</span> · <span id="cards">2 cards</span> · <span id="columns">0 / 0 / 0</span></p>
+    </header>
+    <main>
+      <form id="composer" class="composer">
+        <input id="text" type="text" placeholder="A card to add" aria-label="Card text">
+        <button id="add" type="submit">Add</button>
+      </form>
+      <section class="columns">
+        <article class="column">
+          <h2>Todo</h2>
+          <ul id="todo" class="cards" aria-label="Todo cards"></ul>
+        </article>
+        <article class="column">
+          <h2>Doing</h2>
+          <ul id="doing" class="cards" aria-label="Doing cards"></ul>
+        </article>
+        <article class="column">
+          <h2>Done</h2>
+          <ul id="done" class="cards" aria-label="Done cards"></ul>
+        </article>
+      </section>
+    </main>
+  </div>
+  <script type="module" src="app.ts"></script>
+</body>
+</html>

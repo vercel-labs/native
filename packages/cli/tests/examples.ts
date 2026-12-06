@@ -279,6 +279,15 @@ const EXAMPLES: { [name: string]: Example } = {
     steps: "frame 0 | frame 16 | drag #card-k6 -280 0 | frame 16 | print #board-status | print #count-next",
     want: ["Moved “Drag a card between columns” to Next up", "3"],
   },
+  board: {
+    open: "frame 0 | frame 16",
+    // No server runs in the gate: the page says it is offline, and a card added meanwhile waits for
+    // the connection rather than appearing.
+    steps: "frame 0 | frame 16 | wait 400 | frame 16 | print #status | click #text | type Buy milk | click #add | frame 16 | print #cards",
+    want: ["Offline", "0 cards"],
+    // Offline, the card that was typed waits for the connection, so the picture is the same.
+    changes: false,
+  },
   chat: {
     open: "frame 0 | frame 16",
     // Enter sends; the reply streams from a timer, so the count is read once the two messages are

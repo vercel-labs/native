@@ -36,6 +36,7 @@ const NOT_TESTS = new Set([
  */
 export const FAST_TESTS: ReadonlySet<string> = new Set([
   "app-info.ts",
+  "board-server.ts",
   "build-cache.ts",
   "canvas-premultiply.ts",
   "ci-fast-tier.ts",
