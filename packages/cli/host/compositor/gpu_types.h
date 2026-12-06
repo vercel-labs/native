@@ -116,7 +116,35 @@ typedef enum {
   GPU_BATCH_STENCIL_POP = 8,
   GPU_BATCH_BACKDROP_BLUR = 9,
   GPU_BATCH_POLY = 10,
+  /** An effect group rendered offscreen, filtered (blur), and composited back in place. */
+  GPU_BATCH_EFFECT_BLUR = 11,
+  /** A mask group: content rendered offscreen and composited through the mask image's alpha. */
+  GPU_BATCH_MASK = 12,
 } GpuBatchKind;
+
+/** Stage F: one element filter group. The group's content is a scene of its own (built by the
+ *  scene builder); this entry says where it sits, how wide its blur is and how it composites. */
+typedef GPU_STRUCT(GpuEffect) {
+  float box[4];    // device-space x, y, w, h of the group's box
+  float sigma;     // blur sigma in device pixels (CSS radius * scale)
+  gpu_u32 flags;   // GPU_EFFECT_*
+  gpu_u32 scene;   // index of the group's sub-scene in the frame's effect scenes
+  float alpha;     // the alpha the filtered result composites with
+  gpu_u32 clip_id; // the clip the group composites inside
+  float _pad[2];
+} GpuEffect;
+
+/** Stage F: one masked group. The mask image and the content are scenes of their own, rendered
+ *  into textures of the mask's device box and composited as a single quad. */
+typedef GPU_STRUCT(GpuMask) {
+  float box[4];    // device-space x, y, w, h of the mask's box
+  float alpha;     // the alpha the masked result composites with
+  gpu_u32 flags;   // GPU_MASK_*
+  gpu_u32 mask_scene;    // sub-scene for the mask image
+  gpu_u32 content_scene; // sub-scene for the content
+  float radius[4]; // the rounded corners the group sits inside, in device pixels
+  float _pad[2];
+} GpuMask;
 
 /** Indirection table 0: an active 2D affine map (local -> device) and its inverse. Slot 0 is the
  *  uniform device scale (a = d = scale, b = c = tx = ty = 0). */

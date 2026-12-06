@@ -69,6 +69,16 @@ int mt_tex_blur(CompBackend *backend, id<MTLTexture> src, id<MTLTexture> tmp, id
                 double sigma, int taps);
 
 /**
+ * Blurs `src` into `dst` on `cb`, the frame's own command buffer, so a group's layer is blurred
+ * in the frame that renders it: the horizontal pass writes `tmp`, the vertical one `dst`. `sigma`
+ * is in texels, `taps` how far each side of a texel the kernel reaches (at most 128). Samples
+ * past the layer are transparent, as the CG filter bitmap's edge is. Answers 0 when the blur
+ * pipeline or a texture is missing, or the reach is past the kernel the shader carries.
+ */
+int mt_tex_blur_cb(CompBackend *b, id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> tmp,
+                   id<MTLTexture> dst, double sigma, int taps);
+
+/**
  * Blurs premultiplied RGBA8 pixels in place for an SVG filter: `w` by `h` at `stride` bytes a
  * row, in the filter's working space (sRGB, or linear when the chain interpolates there). The
  * region is staged into a texture padded by the kernel's reach on every side — the portable
@@ -87,7 +97,6 @@ int mt_blur_rgba(CompBackend *backend, uint8_t *pixels, int w, int h, int stride
 int mt_backdrop_blur(CompBackend *b, CompRect rect, const CompRect *clip,
                      const CompRoundClip *rounds, int nrounds, const double *pre_color,
                      float sigma, int taps, float radius, const double *color);
-
 /** Wraps a CVPixelBuffer's current frame as a BGRA8Unorm texture (zero copy) and answers its
  *  backend texture id, or -1. The texture stays valid until its slot is destroyed. */
 int mt_tex_wrap_cv_pixelbuffer(CompBackend *b, void *pixelBuffer, int *w, int *h);

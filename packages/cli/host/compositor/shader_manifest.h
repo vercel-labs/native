@@ -49,15 +49,19 @@ static const NativeShaderPipeline kNativeShaderPipelines[] = {
   // The separable blur pass and the backdrop filter's draw: both replace the pixels they run on.
   { "blur", "quad_vertex", "blur_fragment", MTLPixelFormatBGRA8Unorm, MTLPixelFormatInvalid, 1,
     NativeShaderBlendNone },
+  // The same Gaussian for a filtered group's own layer: outside the layer samples as transparent.
+  { "ui_blur_group", "quad_vertex", "blur_group_fragment", MTLPixelFormatBGRA8Unorm,
+    MTLPixelFormatInvalid, 1, NativeShaderBlendNone },
   { "backdrop", "quad_vertex", "backdrop_fragment", MTLPixelFormatBGRA8Unorm, MTLPixelFormatInvalid, 1,
-    NativeShaderBlendNone },
-  // A 2D canvas's fills, drawn straight into the canvas texture.
+    NativeShaderBlendNone },  // A 2D canvas's fills, drawn straight into the canvas texture.
   { "canvas_sdf", "sdf_vertex", "sdf_fragment", MTLPixelFormatRGBA8Unorm, MTLPixelFormatInvalid, 1,
     NativeShaderBlendPremultiplied },
   // The GPU rasterizer's solid quads (Stage A: axis-aligned fills and decoration lines).
   { "ui_quad", "ui_quad_vertex", "ui_quad_fragment", MTLPixelFormatBGRA8Unorm, MTLPixelFormatInvalid,
     1, NativeShaderBlendPremultiplied },
   // The GPU rasterizer's images, including CoreGraphics fallback spans and offscreen targets.
+  { "ui_mask", "ui_image_vertex", "ui_mask_fragment", MTLPixelFormatBGRA8Unorm,
+    MTLPixelFormatInvalid, 1, NativeShaderBlendPremultiplied },
   { "ui_image", "ui_image_vertex", "ui_image_fragment", MTLPixelFormatBGRA8Unorm,
     MTLPixelFormatInvalid, 1, NativeShaderBlendPremultiplied },
   // The GPU rasterizer's convex polygons (Stage B: mitered border sides and path subpaths).
