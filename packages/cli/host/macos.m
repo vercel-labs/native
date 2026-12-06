@@ -11745,7 +11745,9 @@ static int raster_chunk_rgba(const CompWalkChunk *c, const CompMatrix *m, int cl
   g_replay_limit = (size_t)(c->first + c->count);
   ReplayState st;
   st.depth = 0;
-  st.transforms = c->transforms;
+  // The replay counts a scroll translation out of its snapping (see CMD_TRANSFORM), so the
+  // chunk's own count starts from the transforms that are not scrolls.
+  st.transforms = c->transforms - c->scroll_transforms;
   replay_range(bctx, (size_t)c->first, &st);
   g_replay_limit = saved_limit;
   g_list = saved;
