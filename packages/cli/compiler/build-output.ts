@@ -20,7 +20,32 @@ export function withoutSdkWarnings(text: string, sdkRoot: string, bases: string[
   let slowKept = 0;
   let slowDropped = 0;
   let inSlowList = false;
+  // scriptc's deferred-statement report is a header naming a count followed by one indented
+  // `file:line:col: SC…` line per statement. Its entries are not `- warning` headers, so match
+  // them here; a block whose entries are all the SDK's goes with them.
+  let deferredHeader: string | null = null;
+  let deferredKept: string[] = [];
+  const flushDeferred = (): void => {
+    if (deferredHeader !== null && deferredKept.length > 0) out.push(deferredHeader, ...deferredKept);
+    deferredHeader = null;
+    deferredKept = [];
+  };
   for (const line of text.split("\n")) {
+    if (/^These \d+ statements? defer to run time:/.test(line)) {
+      flushDeferred();
+      deferredHeader = line;
+      inSlowList = false;
+      dropping = false;
+      continue;
+    }
+    if (deferredHeader !== null) {
+      const entry = /^ {2}(.+?):\d+:\d+: SC\d+:/.exec(line);
+      if (entry) {
+        if (!inSdk(entry[1])) deferredKept.push(line);
+        continue;
+      }
+      flushDeferred();
+    }
     const head = /^(\S+?):\d+:\d+ - warning SC\d+/.exec(line);
     if (head) {
       inSlowList = false;
