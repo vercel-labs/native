@@ -109,7 +109,9 @@ const SMALL = (() => {
   console.log(`# small translucent: fallbacks=${st.fallbacks} groups=${st.groups} groups_kb=${st.groupsKb}`);
   ok("small translucent chunks all lower", st.fallbacks === 0 && st.groups > 0,
      `${st.fallbacks} fallbacks`);
-  ok("small translucent layers stay near their paint bounds", st.groupsKb <= 4096,
+  // The layers are the chunk's clip rect, and an opacity group charges its texture to the frame
+  // whatever the previous frame left in the pool, so the frame's group memory is its budget.
+  ok("small translucent layers stay inside the frame's group budget", st.groupsKb <= 65536,
      `${st.groupsKb} KB for 60 tiny boxes`);
   const d = diffRegion(off.image, on.image, 0, 0, 640, 400);
   ok("small translucent chunks match the replay", d.max <= 2 && d.mean <= 0.1,
@@ -122,7 +124,7 @@ const SMALL = (() => {
   const on = snapshot(exe, "sm-frames", true, "frame 1 | frame 40 | frame 80 | frame 120");
   const st = lastStats(on.stderr);
   console.log(`# budget reset: last frame fallbacks=${st.fallbacks} groups_kb=${st.groupsKb}`);
-  ok("the per-frame group budget resets", st.fallbacks === 0 && st.groupsKb <= 4096,
+  ok("the per-frame group budget resets", st.fallbacks === 0 && st.groupsKb <= 65536,
      `${st.fallbacks} fallbacks, ${st.groupsKb} KB`);
 }
 

@@ -9,6 +9,7 @@
 #ifndef NATIVE_GPU_METAL_H
 #define NATIVE_GPU_METAL_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include "backend.h"
@@ -75,6 +76,9 @@ void gpu_metal_wait_texture(GpuMetal *m, int tex);
  *  cancelled must leave none that its command buffer never committed. (For the reader-table
  *  harness: tests/gpu-raster-reader-cancel.m.) */
 int gpu_metal_reader_count(GpuMetal *m);
+/** Total bytes the group texture pool holds, bounded by GPU_GROUP_BUDGET_BYTES. (For the pool
+ *  harness: tests/gpu-raster-group-pool.m.) */
+size_t gpu_metal_group_pool_bytes(GpuMetal *m);
 /** Marks the start/end of a frame's fallback cache use, for the LRU. */
 void gpu_metal_fallback_begin_frame(GpuMetal *m);
 void gpu_metal_fallback_end_frame(GpuMetal *m);
