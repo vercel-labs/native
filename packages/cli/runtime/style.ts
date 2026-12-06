@@ -1250,6 +1250,8 @@ function noteDependency(el: Element, p: number): void {
 function noteFollowsParent(el: Element, p: number): void {
   if (el.inhDeclared !== null) clearPropBit(el.inhDeclared, p);
   noteDependency(el, p);
+  // A property that doesn't normally inherit, declared `inherit`: its value follows the parent's.
+  if (!INHERITS[p]) explicitInheritSeen = true;
 }
 
 /** The properties that are a background's or a border's, by index; see faceDeclared. */
@@ -1595,6 +1597,10 @@ export function resetAppendedSubtreeCheck(): void {
   sideLooking = -1;
   nthOf = -1;
   chainNthOf = -1;
+  containerRulesPresent = -1;
+  containerUnitsSeen = false;
+  containerUnitsInTables = -1;
+  explicitInheritSeen = false;
   textSelectors = -1;
 }
 
@@ -2617,6 +2623,7 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
       continue;
     }
     if (su[p] >= P.U_CQW && su[p] <= P.U_CQMAX) {
+      containerUnitsSeen = true;
       // A container query unit is a percentage of the nearest container's content box, or of the
       // viewport when the element has no container above it.
       const unit = su[p];
@@ -2896,45 +2903,93 @@ function styleDescendants(el: Node, parent: Node | null, prepassEntry: PrepassNo
 /** Turned off by NATIVE_INHERITED_ONLY=0, to measure (and check pixels) with and without it. */
 const inheritedFastPathOn = process.env.NATIVE_INHERITED_ONLY !== "0";
 
-/** The properties whose change a box's descendants cannot see: painted values, and the ones that
- *  move the box without inheriting. A write that moves only between these leaves every descendant's
- *  own cascade what it was, so only the box is styled again. */
-let paintOnlyCache: Uint8Array | null = null;
-
-function paintOnlyTable(): Uint8Array {
-  if (paintOnlyCache !== null) return paintOnlyCache;
-  const paint = new Uint8Array(P.PROP_COUNT);
-  for (let p = 0; p < P.PROP_COUNT; p++) {
-    const n = P.PROPERTY_NAMES[p];
-    if (n === "color" || n === "fill" || n === "stroke" || n === "fill-opacity" ||
-      n === "stroke-opacity" || n === "opacity" || n.endsWith("-color") ||
-      n.startsWith("background") || n === "box-shadow" || n === "text-shadow" ||
-      n === "filter" || n === "backdrop-filter" || n === "mix-blend-mode" || n === "isolation" ||
-      n.startsWith("mask") || n.startsWith("clip-path") || n.startsWith("outline") ||
-      n.startsWith("text-decoration") || n.startsWith("text-emphasis") ||
-      n === "cursor" || n === "pointer-events" || n === "user-select" ||
-      // A transform reaches a descendant's corners through layout and not through its style: the
-      // box is laid out again, but no descendant's cascade changes.
-      n === "transform" || n === "translate" || n === "rotate" || n === "scale") paint[p] = 1;
-  }
-  paintOnlyCache = paint;
-  return paint;
-}
-
-/** The properties a pass changed on `el`, or null when one of them is more than a painted value. */
-function changedPaintOnly(el: Node, oldV: Float64Array, oldU: Float64Array): { mask: Uint32Array; list: number[] } | null {
-  const paint = paintOnlyTable();
+/** The properties a pass changed on `el`, as a bit mask and a list. */
+function changedProps(el: Node, oldV: Float64Array, oldU: Float64Array): { mask: Uint32Array; list: number[] } {
   const mask = new Uint32Array(PROP_WORDS);
   const list: number[] = [];
-  let paintOnly = true;
   for (let p = 0; p < P.PROP_COUNT; p++) {
     if (el.sv[p] === oldV[p] && el.su[p] === oldU[p]) continue;
     list.push(p);
     setPropBit(mask, p);
-    if (paint[p] === 0) paintOnly = false;
   }
-  return paintOnly ? { mask, list } : null;
+  return { mask, list };
 }
+
+/**
+ * The properties whose change reaches a descendant's computed values without inheriting: a child
+ * of a flex or grid container is blockified from the container's `display`, and a `@container`
+ * rule below an element resolves against the new container. Every other property a descendant
+ * cannot see unless it inherits (see INHERITS), so the subtree keeps its own cascades.
+ */
+let reachesDescendantsCache: Uint8Array | null = null;
+function reachesDescendantsTable(): Uint8Array {
+  if (reachesDescendantsCache !== null) return reachesDescendantsCache;
+  const out = new Uint8Array(P.PROP_COUNT);
+  out[P.P_DISPLAY] = 1;
+  out[P.P_CONTAINER_TYPE] = 1;
+  out[P.P_CONTAINER_NAME] = 1;
+  reachesDescendantsCache = out;
+  return out;
+}
+
+/**
+ * Whether the page has any `@container` rule. A change to an element that resizes a container
+ * (its width, padding, a child's display…) can change what a query below it resolves against,
+ * whichever property moved, so a page with container rules keeps the full subtree pass. Pages
+ * without them — the common case — take the fast path.
+ */
+let containerRulesPresent = -1;
+/**
+ * Whether a container unit (cqw, cqh, cqi, cqb, cqmin, cqmax) has been resolved or is in the
+ * tables. A descendant length in a container unit moves when its container resizes even with no
+ * `@container` rule, so the localised fast path must take the full subtree pass for such a page.
+ * Sticky: a value computed with one keeps the page container-dependent for its lifetime.
+ */
+let containerUnitsSeen = false;
+
+/** Whether the compiled declarations use a container unit; text values are scanned too, since a
+ *  var() may resolve to one after substitution. */
+let containerUnitsInTables = -1;
+function tablesUseContainerUnits(): boolean {
+  if (containerUnitsInTables >= 0) return containerUnitsInTables === 1;
+  let found = false;
+  for (let r = 0; !found && r < tables.ruleDecls.length; r++) {
+    const decls = tables.ruleDecls[r];
+    for (let k = 0; k + 2 < decls.length; k += 3) {
+      const u = decls[k + 2];
+      if (u >= P.U_CQW && u <= P.U_CQMAX) {
+        found = true;
+        break;
+      }
+    }
+  }
+  for (let i = 0; !found && i < tables.textDeclValues.length; i++) {
+    if (tables.textDeclValues[i].indexOf("cq") >= 0) found = true;
+  }
+  containerUnitsInTables = found ? 1 : 0;
+  return found;
+}
+
+function containerStylesExist(): boolean {
+  if (containerUnitsSeen || tablesUseContainerUnits()) return true;
+  if (containerRulesPresent >= 0) return containerRulesPresent === 1;
+  let found = false;
+  for (let r = 0; r < tables.ruleContainer.length; r++) {
+    if (tables.ruleContainer[r] !== "") {
+      found = true;
+      break;
+    }
+  }
+  containerRulesPresent = found ? 1 : 0;
+  return found;
+}
+
+/**
+ * Whether an element in the page declares `inherit` for a property that does not normally
+ * inherit: its computed value follows its parent's for that property too, so the localised fast
+ * path has to walk the subtree (see fastWalk's dependsOnAny) rather than skip it.
+ */
+let explicitInheritSeen = false;
 
 function sameCustoms(a: Map<string, string> | null, b: Map<string, string> | null): boolean {
   if (a === b) return true;
@@ -3213,9 +3268,16 @@ export function restyleSubtree(root: Node, parent: Node | null): void {
   // seen it, so the flags only say what the descendants have to be checked against.
   const ident = takeIdentityChange(root);
   const prepass = computeStyleCore(root, parent);
-  const changed = changedPaintOnly(root, oldV, oldU);
+  const changed = changedProps(root, oldV, oldU);
   const customsMoved = !sameCustoms(root.cprops, oldCprops);
-  if (changed === null || customsMoved || descendantsCanSeeChange(root, ident, oldState ^ root.state)) {
+  // A runtime sheet can hold a rule the compiled tables don't, including a `@container` rule a
+  // style element's text or insertRule added: the compiled scan above can't see it, and a
+  // container's inline width change must reach the queries below it. With any runtime rule the
+  // subtree takes the full pass, as it did before the fast path.
+  // A container rule or unit below this element, or any runtime rule, may read the change from
+  // the subtree, so the full pass is taken: the compiled scan alone cannot see a runtime sheet.
+  if (customsMoved || containerStylesExist() || runtimeRulesExist() ||
+    descendantsCanSeeChange(root, ident, oldState ^ root.state)) {
     styleDescendants(root, parent, prepass);
     return;
   }
@@ -3229,7 +3291,22 @@ export function restyleSubtree(root: Node, parent: Node | null): void {
       }
     }
   } else {
-    fastWalk(root, changed.mask, changed.list);
+    // A property that reaches a descendant without inheriting needs the full pass; one that
+    // inherits needs the inherited values walked down; the rest (a box's own top, width, opacity,
+    // colour…) leaves every descendant's cascade as it was, so none is styled again.
+    const reaches = reachesDescendantsTable();
+    let inheritedMoved = false;
+    for (const p of changed.list) {
+      if (reaches[p] !== 0) {
+        styleDescendants(root, parent, prepass);
+        return;
+      }
+      if (INHERITS[p]) inheritedMoved = true;
+    }
+    // A descendant may declare `inherit` for a property that does not normally inherit, so with
+    // one anywhere in the page the subtree is walked too (fastWalk restyles exactly those that
+    // depend on a changed property and copies the inherited values that moved).
+    if (inheritedMoved || explicitInheritSeen) fastWalk(root, changed.mask, changed.list);
   }
   // The root's text or children can have moved without its style (an emptied box), and only
   // styleDescendants tells layout so otherwise.
