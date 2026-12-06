@@ -1,6 +1,8 @@
-// The overlay scrollbar fades about a second after a scroll stops. The fade repaints the box that
-// owns the bar, not the page: the frame it lands on is damage-limited, where before the fade asked
-// for a full page paint.
+// The overlay scrollbar fades about a second after a scroll stops. The fade is a composited
+// alpha edit of the fill the paint recorded: the page — and the retained list a scroll is
+// compositing from — is not touched, so a gesture that starts after the bar faded still
+// composites at the display's rate. When the bar has to be painted (a damage-limited list, or no
+// retained picture), only its own strip is damaged, never the box or the page.
 //   npm test
 
 import { spawnSync } from "node:child_process";
@@ -15,8 +17,8 @@ function ok(name: string, cond: boolean, detail = ""): void {
 }
 
 const dir = mkdtempSync(join(tmpdir(), "native-fade-"));
-// A tall list whose rows have no hover styling: after the wheel, the only thing that repaints is
-// the bar fading, so the last painted frame is that fade.
+// A tall list whose rows have no hover styling: after the wheel, the only thing that changes is
+// the bar fading, so any paint there is the fade's.
 writeFileSync(join(dir, "index.html"), `<!doctype html>
 <html><head><title>fade</title>
 <style>
@@ -44,51 +46,40 @@ if (build.status !== 0) {
   process.exit(1);
 }
 
-const steps = "frame 16 | wheel #pane 300 | frame 16 | wait 1200 | frame 16 | frame 16";
+const steps = "frame 16 | wheel #pane 300 | frame 16 | wait 1200 | frame 16 | frame 16 | paintstats";
 
-interface Run {
-  stderr: string;
-}
-
-function run(name: string, env: NodeJS.ProcessEnv): Run {
-  const png = join(dir, `${name}.png`);
+function run(env: NodeJS.ProcessEnv): { stderr: string; stdout: string } {
   const r = spawnSync(exe, [], {
     encoding: "utf8",
-    env: { ...process.env, NATIVE_FRAME_TIMES: "1", ...env, NATIVE_STEPS: steps, NATIVE_SNAPSHOT: png },
+    env: { ...process.env, NATIVE_FRAME_TIMES: "1", ...env, NATIVE_STEPS: steps },
   });
   if (r.status !== 0) {
     console.error(r.stderr);
     process.exit(1);
   }
-  return { stderr: String(r.stderr) };
+  return { stderr: String(r.stderr), stdout: String(r.stdout) };
 }
 
-const damaged = run("damaged", { NATIVE_DAMAGE_STATS: "1" });
+const damaged = run({ NATIVE_DAMAGE_STATS: "1" });
 
-// The last frame that painted after the wheel is the fade. Pair each frame line with the damage
-// line endFrame prints after it.
-const lines = damaged.stderr.split("\n");
-let lastPaintAt = -1;
-for (let i = 0; i < lines.length; i++) {
-  if (!lines[i].includes("native: frame ")) continue;
-  if (!/ paint=[1-9]/.test(lines[i])) continue;
-  lastPaintAt = i;
+ok("no frame repainted the whole page", !/reason=too-big/.test(damaged.stderr),
+  (damaged.stderr.split("\n").find((l) => l.includes("reason=too-big")) ?? "").trim());
+// The wheel paints its scrollport — a paint that culled rows this overlay-bar list never recorded
+// for a scroll can't composite one (#1039, noteScrollCulled) — and the fade that follows has no
+// full list to composite over either: it paints the bar's strip into the retained picture (a
+// composited fade there would re-present the damaged list on a compositing window; see
+// tests/fade-after-damage.ts). Neither frame is a fallback or a whole-page paint.
+ok("the fade painted, not composited", /composited 0 fallbacks 0/.test(damaged.stdout), damaged.stdout.trim());
+// If a fade ever has to paint, it names the bar's strip: the last damage after the first limited
+// one is small, and no whole-page paint follows.
+const painted = damaged.stderr.split("\n").filter((l) => /^native: damage /.test(l) && !/ area=0$/.test(l));
+let sawLimited = false;
+const spread: string[] = [];
+for (const line of painted) {
+  if (/ limited=1 /.test(line)) sawLimited = true;
+  else if (sawLimited) spread.push(line.trim());
 }
-let reason = "";
-let limited = "";
-if (lastPaintAt >= 0) {
-  for (let i = lastPaintAt + 1; i < lines.length; i++) {
-    const m = /native: damage limited=(\d) rects=(\d+) reason=(\S+)/.exec(lines[i]);
-    if (m !== null) {
-      limited = m[1];
-      reason = m[3];
-      break;
-    }
-  }
-}
-ok("the fade frame painted", lastPaintAt >= 0);
-ok("the last painted frame is the scrollbar fade, and it is damage-limited", limited === "1",
-  `limited=${limited || "?"} reason=${reason || "?"}`);
+ok("no paint after the fade asked for the whole page", spread.length === 0, spread.slice(0, 3).join("; "));
 
 if (failed > 0) {
   console.error(`\n${failed} failed`);

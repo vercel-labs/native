@@ -3,8 +3,9 @@
 import * as P from "../../shared/props.ts";
 import { Node, Element, Event, document, dispatch, trusted, invalidatePaint } from "../dom.ts";
 import { markPaintRects } from "../invalidation.ts";
-import { viewportScrollsX, viewportScrollsY, wheelScrollsX, wheelScrollsY } from "../layout/box-model.ts";
+import { viewportOverflowX, viewportOverflowY, viewportScrollsX, viewportScrollsY, wheelScrollsX, wheelScrollsY } from "../layout/box-model.ts";
 import { hitTest } from "../paint.ts";
+import { scrollbarStripRects, setScrollBarVisible } from "../compositor.ts";
 import { SCROLLBAR_VISIBLE_MS } from "../../shared/props.ts";
 import { dispatchWindow } from "../window.ts";
 import { pointer, updateHover } from "./pointer.ts";
@@ -118,12 +119,29 @@ export function fadeScrollbars(): void {
   const still: Node[] = [];
   for (const el of active) {
     if (el.lastScroll < -1e8) continue;
+    // A scroller removed from the page keeps no geometry: there is no bar left to fade.
+    if (!el.isConnected) continue;
     if (now - el.lastScroll > SCROLLBAR_VISIBLE_MS) {
       el.lastScroll = -1e9;
-      // The bar is drawn inside its own box: repaint that box, not the page around it.
+      // `overflow: scroll` keeps its bar: only a bar that fades may be faded. The paint draws
+      // these bars permanently (paintScrollbar/paintViewportScrollbar), so compositing their
+      // alpha away would hide the one case the page asked to keep.
+      const always = el === root
+        ? viewportOverflowX() === P.OV_SCROLL || viewportOverflowY() === P.OV_SCROLL
+        : el instanceof Element && (el.sv[P.P_OVERFLOW_X] === P.OV_SCROLL || el.sv[P.P_OVERFLOW_Y] === P.OV_SCROLL);
+      if (always) continue;
+      // Fade the bar by taking its painted fill's alpha, so the frame composites and the page's
+      // retained list (and any scroll that is compositing) is untouched. Only when that list
+      // can't answer does the bar's own strip get painted; never the box, and never the page.
       if (el instanceof Element) {
-        const box = el.getBoundingClientRect();
-        markPaintRects([[box.left, box.top, box.width, box.height]]);
+        if (!setScrollBarVisible(el, false)) {
+          const strips = scrollbarStripRects(el);
+          if (strips.length > 0) markPaintRects(strips);
+          else {
+            const box = el.getBoundingClientRect();
+            markPaintRects([[box.left, box.top, box.width, box.height]]);
+          }
+        }
       } else invalidatePaint();
     } else still.push(el);
   }

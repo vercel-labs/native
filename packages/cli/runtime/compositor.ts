@@ -13,12 +13,12 @@
 import * as P from "../shared/props.ts";
 import type { Node } from "./dom.ts";
 import { Element } from "./dom.ts";
-import { display } from "./layout/box-model.ts";
+import { borderPx, display, viewportScrollsX, viewportScrollsY } from "./layout/box-model.ts";
 import { dirty, markPaintDirty, setCompositorStyleInvalidation } from "./invalidation.ts";
 import { hasTransform, pageMatrix } from "./transform.ts";
 import { viewport } from "./layout.ts";
 import { absolutePosition } from "./layout/geometry.ts";
-import { hostDamageReference, hostPresent, hostPresentRegion, hostUpdateOpacity, hostUpdateTransform, hostVerifyDamage } from "./host.ts";
+import { hostDamageReference, hostPresent, hostPresentRegion, hostUpdateColor, hostUpdateOpacity, hostUpdateTransform, hostVerifyDamage, hostCompositorOn } from "./host.ts";
 import { damageVerify } from "./paint-damage.ts";
 
 /** Bit flags for what the last paint recorded for an element. */
@@ -121,6 +121,16 @@ class ScrollRecord {
    * content, so those boxes move with it instead of the container painting the page again.
    */
   outsideCmds: OutsideScroll[] = [];
+  /** Each overlay thumb's fill command and the colour it was painted with, so a fade can take
+   *  the alpha away and a scroll can put it back without repainting the page. -1 when that bar
+   *  was not painted; a damage-limited paint records nothing that a compositor frame can present. */
+  barVFill: number = -1;
+  barVColor: number = 0;
+  barHFill: number = -1;
+  barHColor: number = 0;
+  /** Whether the last paint or compositor edit left each thumb visible. */
+  barVShown: boolean = false;
+  barHShown: boolean = false;
 }
 
 /** One positioned box's scroll transform: its command, and the offsets it was painted at. */
@@ -130,6 +140,13 @@ interface OutsideScroll {
   baseY: number;
 }
 const scrollRecords = new Map<Node, ScrollRecord>();
+
+/** Whether the display list the host holds is the whole page. A damaged paint records only the
+ *  regions that changed, and presenting a compositor frame on a compositing window re-presents
+ *  the list whole (host_present_region on macOS): over a damaged list that would erase the page
+ *  outside the damage. A frame whose only changes are compositor properties refuses to compose
+ *  over one, and the caller paints instead. */
+export const retainedList = { full: true };
 
 // What the last paint did with an element's scrollbars: 0 draws none (the style hides them), 1 drew
 // them, 2 left them out because they had faded. A scroll step composites over a bar that is drawn,
@@ -255,6 +272,60 @@ export function noteScrollBar(el: Node, index: number, horizontal: boolean): voi
   else r.barV = index;
 }
 
+/** The paint pass drew an overlay thumb as the fill command at `handle`, in `color`, visible or
+ *  transparent. A later fade edits that colour's alpha rather than repainting the page. */
+export function noteScrollBarFill(el: Node, handle: number, color: number, visible: boolean, horizontal: boolean): void {
+  const r = scrollRecordFor(el);
+  if (horizontal) {
+    r.barHFill = handle;
+    r.barHColor = color;
+    r.barHShown = visible;
+  } else {
+    r.barVFill = handle;
+    r.barVColor = color;
+    r.barVShown = visible;
+  }
+}
+
+/**
+ * Shows or fades an element's overlay scrollbars by editing the fills the last paint recorded:
+ * only the alpha byte changes, so no box is painted and a scroll can keep compositing. Answers
+ * false when there is nothing to edit — no bar was painted, or the last paint was damage-limited
+ * and its list cannot be presented whole — and the caller then paints the bar's strip, the one
+ * case that costs a paint.
+ */
+export function setScrollBarVisible(el: Node, visible: boolean): boolean {
+  const r = scrollRecords.get(el);
+  // A scroller that left the document while its bar was up has no geometry to name any more;
+  // the fade is dropped, and the next paint has no bar for it (WPT pages remove scrolled nodes).
+  // Only the whole page's list may be presented as a frame: a fade from a damaged list would
+  // re-present that list and erase the page around the damage (see retainedList).
+  if (r === undefined || !r.full || !el.isConnected) return false;
+  if (r.barVFill < 0 && r.barHFill < 0) return false;
+  let changed = false;
+  if (r.barVFill >= 0 && r.barVShown !== visible) {
+    if (hostUpdateColor(r.barVFill, visible ? r.barVColor : (r.barVColor & 0xffffff00)) === 0) return false;
+    r.barVShown = visible;
+    changed = true;
+  }
+  if (r.barHFill >= 0 && r.barHShown !== visible) {
+    if (hostUpdateColor(r.barHFill, visible ? r.barHColor : (r.barHColor & 0xffffff00)) === 0) return false;
+    r.barHShown = visible;
+    changed = true;
+  }
+  if (changed) {
+    // The bar's state moves with its pixels: a scroll after a composited fade must show it again
+    // (the paint-time state still says what the last paint drew), and a bar this frame showed is
+    // drawn for the fade that follows.
+    noteScrollBarState(el, visible ? BAR_DRAWN : BAR_FADED);
+    // Only the strips the bars draw in change; the scroll (or the idle frame) presents them.
+    for (const s of scrollbarStripRects(el as Element)) compositeDamage.rects.push(s);
+    dirty.composite = true;
+  }
+  // Already where it should be: nothing to present, and the frame is answered.
+  return true;
+}
+
 /**
  * A scroll moved: the recorded transforms carry the content, the positioned boxes painted outside
  * it and the thumb, and the frame only composites. Answers false when the list can't answer for
@@ -287,6 +358,53 @@ export function updateScroll(el: Node, x: number, y: number, viewW: number, view
   compositeDamage.rects.push([p[0], p[1], el.w, el.h]);
   dirty.composite = true;
   return true;
+}
+
+/**
+ * The strip an element's overlay scrollbars can draw in, in viewport coordinates: the track a
+ * thumb rides, not the box around it. A bar appearing or fading repaints only this strip, so a
+ * scroll container that fills most of the window does not ask for a page-sized repaint when its
+ * bar comes back or goes away. Empty when the element can show no bar.
+ */
+export function scrollbarStripRects(el: Element): number[][] {
+  const out: number[][] = [];
+  if (el.sv[P.P_SCROLLBAR_WIDTH] === P.SBW_NONE) return out;
+  const root = el === el.ownerDocument?.documentElement;
+  const thick = el.sv[P.P_SCROLLBAR_WIDTH] === P.SBW_THIN ? 3 : 6;
+  const p = root ? [0, 0] : absolutePosition(el);
+  const boxW = root ? viewport.w : el.w;
+  const boxH = root ? viewport.h : el.h;
+  const viewW = root ? viewport.w : el.clientWidth;
+  const viewH = root ? viewport.h : el.clientHeight;
+  // The root's scrollbar is the viewport's, whose axes follow the overflow propagated to the
+  // viewport (as paintViewportScrollbar reads them), not the root box's own computed overflow.
+  const showsY = root ? viewportScrollsY() : el.sv[P.P_OVERFLOW_Y] === P.OV_AUTO || el.sv[P.P_OVERFLOW_Y] === P.OV_SCROLL;
+  const showsX = root ? viewportScrollsX() : el.sv[P.P_OVERFLOW_X] === P.OV_AUTO || el.sv[P.P_OVERFLOW_X] === P.OV_SCROLL;
+  if (root) {
+    // paintViewportScrollbar draws at the window's edge, not inside the root's border box.
+    if (showsY && el.scrollHeight > viewH + 0.5) {
+      out.push([viewport.w - (thick + 3), 2, thick, Math.max(1, viewport.h - 4)]);
+    }
+    if (showsX && el.scrollWidth > viewW + 0.5) {
+      out.push([2, viewport.h - (thick + 3), Math.max(1, viewport.w - 4), thick]);
+    }
+    return out;
+  }
+  const bt = borderPx(el.sv[P.P_BORDER_TOP_WIDTH]);
+  const br = borderPx(el.sv[P.P_BORDER_RIGHT_WIDTH]);
+  const bl = borderPx(el.sv[P.P_BORDER_LEFT_WIDTH]);
+  const bb = borderPx(el.sv[P.P_BORDER_BOTTOM_WIDTH]);
+  // The thumb paints inside the element's transform: a scaled or moved scroll container shows
+  // its bar where the transform puts it, so the region a fade presents is the transformed strip.
+  const m = hasTransform(el) ? pageMatrix(el, p[0], p[1]) : null;
+  const place = (r: number[]): number[] => m === null ? r : quadBounds(r[0], r[1], r[2], r[3], [m.a, m.b, m.c, m.d, m.e, m.f]);
+  if (showsY && el.scrollHeight > viewH + 0.5) {
+    out.push(place([p[0] + boxW - br - (thick + 3), p[1] + bt + 2, thick, Math.max(1, viewH - 4)]));
+  }
+  if (showsX && el.scrollWidth > viewW + 0.5) {
+    out.push(place([p[0] + bl + 2, p[1] + boxH - bb - (thick + 3), Math.max(1, viewW - 4), thick]));
+  }
+  return out;
 }
 
 /** The distance a thumb sits from the start of its track: the one formula the paint and a scroll
@@ -380,6 +498,12 @@ export function clearPending(): void {
  */
 export function compositeFrame(): boolean {
   compositorStats.frames++;
+  // A compositing window presents a compositor frame by re-drawing the list whole
+  // (host_present_region): over a damaged list, which holds only the regions that changed, that
+  // erases everything the last full paint drew around them (see retainedList). A host without a
+  // compositor presents through the view, which patches the damage, so it can composite from a
+  // damaged list as before.
+  if (!retainedList.full && hostCompositorOn() !== 0) return fallback();
   for (let i = 0; i < pendingList.length; i++) {
     const el = pendingList[i];
     const rec = recorded.get(el);

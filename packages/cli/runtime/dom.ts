@@ -25,7 +25,7 @@ import { parseDeclarationBlock } from "../shared/css/declarations.ts";
 import { SYSTEM_COLOR_NAMES, parseColor } from "../shared/css/colors.ts";
 import { systemColorValue } from "./system-colors.ts";
 import { pathPointAtLength, pathTotalLength } from "./svg-geometry.ts";
-import { BAR_FADED, scrollBarState, updateScroll } from "./compositor.ts";
+import { BAR_FADED, scrollBarState, scrollbarStripRects, setScrollBarVisible, updateScroll } from "./compositor.ts";
 import { noteScroll } from "./app/scrollbar.ts";
 import type { Decl, Selector } from "../shared/css/types.ts";
 import { CanvasRenderingContext2D, createContext } from "./canvas.ts";
@@ -5763,10 +5763,20 @@ export class Element extends Node {
     noteScroll(this);
     const composited = updateScroll(this, this.scrollX, this.scrollY, this.clientWidth,
       this.clientHeight, this.scrollWidth, this.scrollHeight);
-    if (faded || !composited) {
+    if (!composited) {
       // A scroll repaints the scrollport and nothing else: the page around it keeps its pixels.
       const box = this.getBoundingClientRect();
       markPaintRects([[box.left, box.top, box.width, box.height]]);
+    } else if (faded && !setScrollBarVisible(this, true)) {
+      // The bar's fill is in the retained list: put its alpha back through the compositor, so the
+      // gesture keeps compositing. If that list can't answer (no bar painted, or a damaged list),
+      // paint the bar's strip — never the scrollport or the page.
+      const strips = scrollbarStripRects(this);
+      if (strips.length > 0) markPaintRects(strips);
+      else {
+        const box = this.getBoundingClientRect();
+        markPaintRects([[box.left, box.top, box.width, box.height]]);
+      }
     }
   }
 
