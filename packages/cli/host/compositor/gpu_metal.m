@@ -626,11 +626,18 @@ static int gpu_encode_runs(GpuMetal *m, const GpuScene *scene, id<MTLCommandBuff
       continue;
     }
     if (draw->kind == GPU_BATCH_GRADIENT) {
-      if ((size_t)draw->index >= (size_t)scene->gradient_count) return -1;
-      ringBuf = gpu_ring_alloc(m, sizeof(GpuGradient), &ringOff);
+      int run = 0;
+      while (i + run < scene->draw_count && scene->draws[i + run].kind == GPU_BATCH_GRADIENT) run++;
+      for (int r = 0; r < run; r++) {
+        if ((size_t)scene->draws[i + r].index >= (size_t)scene->gradient_count) return -1;
+      }
+      ringBuf = gpu_ring_alloc(m, sizeof(GpuGradient) * (size_t)run, &ringOff);
       if (ringBuf == nil) { return -1; }
-      GpuGradient g = scene->gradients[draw->index];
-      memcpy((unsigned char *)ringBuf.contents + ringOff, &g, sizeof(g));
+      unsigned char *dst = (unsigned char *)ringBuf.contents + ringOff;
+      for (int r = 0; r < run; r++) {
+        GpuGradient g = scene->gradients[scene->draws[i + r].index];
+        memcpy(dst + (size_t)r * sizeof(GpuGradient), &g, sizeof(g));
+      }
       [enc setRenderPipelineState:m->gradientPipeline];
       [enc setVertexBuffer:ringBuf offset:ringOff atIndex:0];
       [enc setVertexBuffer:tableBuf offset:xformOff atIndex:1];
@@ -638,10 +645,11 @@ static int gpu_encode_runs(GpuMetal *m, const GpuScene *scene, id<MTLCommandBuff
       [enc setVertexBytes:view length:viewBytes atIndex:3];
       [enc setFragmentBuffer:tableBuf offset:clipOff atIndex:2];
       [enc setFragmentBuffer:tableBuf offset:stopOff atIndex:4];
-      [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
-      instances++;
+      [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4
+             instanceCount:(NSUInteger)run];
+      instances += run;
       m->lastStatsDraws++;
-      i++;
+      i += run;
       continue;
     }
 
