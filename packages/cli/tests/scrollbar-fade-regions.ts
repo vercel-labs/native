@@ -96,8 +96,9 @@ ok("a scaled scroller's bar strip follows its transform",
   strips(scaled, 250, 290, 12, 40).length > 0 && strips(scaled, 180, 205, 4, 8).length === 0,
   scaled.map((r) => `${r.x},${r.y},${r.w},${r.h}`).join(" | "));
 
-// 2. Bordered root: the viewport bar is at 800 - 9 = 791px, not 800 - 16 - 9 = 775px.
-const bordered = run("wheel #filler 300 | frame 16 | frame 16");
+// 2. Bordered root: the viewport bar is at 800 - 9 = 791px, not 800 - 16 - 9 = 775px. The
+//    wheel paints the viewport (its list culled rows), so the strip is named by the fade after it.
+const bordered = run("wheel #filler 300 | frame 16 | wait 1200 | frame 16 | frame 16");
 ok("the bordered root's scrollbar strip is at the window edge",
   strips(bordered, 785, 795, 5, 7).length > 0 && strips(bordered, 770, 780, 5, 7).length === 0,
   bordered.map((r) => `${r.x},${r.y},${r.w},${r.h}`).join(" | "));
@@ -107,10 +108,14 @@ const always = run("wheel #always 200 | frame 16 | wait 1200 | frame 16 | frame 
 ok("an overflow: scroll bar is never faded", strips(always, 445, 460, 4, 8).length === 0,
   always.map((r) => `${r.x},${r.y},${r.w},${r.h}`).join(" | "));
 
-// 4. Fade then scroll: the bar is shown (strip), faded (strip), shown again (strip).
+// 4. Fade then scroll: the fade names its strip, and a later scroll shows the bar again. A scroll
+//    of a list the paint culled rows from paints its scrollport (#1039, noteScrollCulled), so the
+//    wheel's own damage is the box; the fade that follows must still be the bar's strip.
 const plain = run("wheel #plain 200 | frame 16 | wait 1200 | frame 16 | wheel #plain 200 | frame 16 | frame 16");
-ok("a bar shown again after a composited fade names its strip", strips(plain, 665, 685, 4, 8).length >= 3,
-  plain.map((r) => `${r.x},${r.y},${r.w},${r.h}`).join(" | "));
+const plainRects = plain.map((r) => `${r.x},${r.y},${r.w},${r.h}`);
+ok("a bar shown again after a composited fade names its strip",
+  strips(plain, 665, 685, 4, 8).length >= 1 && !plain.some((r) => r.w >= 780 && r.h >= 580),
+  plainRects.join(" | "));
 
 if (failed > 0) {
   console.error(`\n${failed} failed`);

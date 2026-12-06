@@ -149,11 +149,17 @@ const BAR_DRAWN = 1;
 const BAR_FADED = 2;
 const barStates = new Map<Node, number>();
 
+/** The scroll containers this paint culled content from, whatever order it noted them in: a box
+ *  can be painted twice (its floats get a pass of their own), and the second pass must not record
+ *  a complete list again. */
+const culledScrollers = new Set<Node>();
+
 /** Forgets the commands a full paint is about to replace. */
 export function clearRecorded(): void {
   recorded.clear();
   scrollRecords.clear();
   barStates.clear();
+  culledScrollers.clear();
 }
 
 /** The paint pass drew this element's scrollbars, left them out, or has none to draw. */
@@ -179,12 +185,27 @@ function scrollRecordFor(el: Node): ScrollRecord {
 }
 
 /** The paint pass recorded a scroll container's content under the transform at `index`; `full` is
- *  false for a damaged list, which holds only the regions that changed and can't be composited
+ *  false for a damaged list, which holds only the regions that changed, and for a paint that
+ *  culled content inside the container (see `noteScrollCulled`), and neither can be composited
  *  as a whole. */
 export function noteScroll(el: Node, index: number, full: boolean): void {
   const r = scrollRecordFor(el);
   r.content = index;
-  r.full = full;
+  r.full = full && !culledScrollers.has(el);
+}
+
+/**
+ * The paint left some of `el`'s content out of the list: it culled a box or a text line that the
+ * scrollport's clip hid at the offset it painted. A scroll edits the recorded transform and moves
+ * the pixels already recorded, so it can only reveal what the list holds; from here a scroll of
+ * this container paints the scrollport instead of compositing it.
+ */
+export function noteScrollCulled(el: Node): void {
+  const r = scrollRecords.get(el);
+  if (r !== undefined && r.content >= 0) {
+    culledScrollers.add(el);
+    r.full = false;
+  }
 }
 
 /**
@@ -270,7 +291,10 @@ export function setScrollBarVisible(el: Node, visible: boolean): boolean {
   const r = scrollRecords.get(el);
   // A scroller that left the document while its bar was up has no geometry to name any more;
   // the fade is dropped, and the next paint has no bar for it (WPT pages remove scrolled nodes).
-  if (r === undefined || !r.full || !el.isConnected) return false;
+  // The fill handles below are this paint's (clearRecorded drops them at its start), so editing
+  // them is an edit of the list the window holds -- full or damaged alike: a bar a damaged frame
+  // drew is in that frame's patch, and its fade is an alpha change of that fill.
+  if (r === undefined || !el.isConnected) return false;
   if (r.barVFill < 0 && r.barHFill < 0) return false;
   let changed = false;
   if (r.barVFill >= 0 && r.barVShown !== visible) {
@@ -299,8 +323,8 @@ export function setScrollBarVisible(el: Node, visible: boolean): boolean {
 /**
  * A scroll moved: the recorded transforms carry the content, the positioned boxes painted outside
  * it and the thumb, and the frame only composites. Answers false when the list can't answer for
- * it — nothing recorded (the element wasn't painted as a scroll container) — and the caller
- * paints the page instead.
+ * it — nothing recorded (the element wasn't painted as a scroll container), a damaged list, or a
+ * paint that culled content inside the scrollport — and the caller paints the scrollport instead.
  */
 export function updateScroll(el: Node, x: number, y: number, viewW: number, viewH: number,
                             totalW: number, totalH: number): boolean {
@@ -383,7 +407,8 @@ function thumbShift(view: number, total: number, offset: number): number {
   if (total <= view) return 0;
   const track = view - 4;
   const thumb = Math.max(24, (track * view) / total);
-  return ((track - thumb) * offset) / (total - view);
+  // Whole pixels, as paint.ts records the thumb's box and move (see paintScrollbarThumb).
+  return Math.round(((track - thumb) * offset) / (total - view));
 }
 
 function recordFor(el: Node): Recorded {

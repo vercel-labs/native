@@ -3,7 +3,7 @@
 import * as P from "../shared/props.ts";
 import { firstLetterLength } from "../shared/css/first-letter.ts";
 import { autoInsetPx } from "../shared/css/anim.ts";
-import { Element, HTMLElement, HTMLCanvasElement, HTMLDialogElement, HTMLVideoElement, HTMLInputElement, HTMLMeterElement, HTMLOptionElement, HTMLProgressElement, HTMLSelectElement, HTMLTextAreaElement, EMPTY_LINE, DOMRect, document, focusState, controlKind, CONTROL_NONE, buttonInputType, isInTopLayer, topLayerElements, rangeStreamSpan, langOf, boxKids, dateKind, dateFieldView, editingHostFor } from "./dom.ts";
+import { Element, HTMLElement, HTMLCanvasElement, HTMLDialogElement, HTMLVideoElement, HTMLInputElement, HTMLMeterElement, HTMLOptionElement, HTMLProgressElement, HTMLSelectElement, HTMLTextAreaElement, ShadowRoot, EMPTY_LINE, DOMRect, document, focusState, controlKind, CONTROL_NONE, buttonInputType, isInTopLayer, topLayerElements, rangeStreamSpan, langOf, boxKids, dateKind, dateFieldView, editingHostFor } from "./dom.ts";
 import type { Node, Text, ValueRangeGeometry } from "./dom.ts";
 import { lineHeightPx, fontKey, isFlexContainer, isGridContainer, lastLineAlign, lineAlign, isRtl, isLanesContainer, usedWritingMode } from "./style.ts";
 import { hostBegin, hostCompositorOn, hostDamageBegin, hostDamageCanMerge, hostPresentDamage, hostVerifyDamage, hostClipPushShape, hostFillRect, hostFillRectIndexed, hostVideoDraw, hostFillLine, hostFillRing, hostFillPoly, hostClipPushPoly, hostFillRoundRect, hostFillRoundRing, hostText, hostTextShadow, hostPresent, hostClipPush, hostClipPushRound, hostClipPop, hostCanvasDraw, hostShadowOuter, hostShadowInset, hostTransformPush, hostTransformPushIndexed, hostStatePop, hostEffectPush, hostEffectPushIndexed, hostEffectPop, hostMaskPop, hostPerspectivePush, hostPerspectivePop, hostLayerPush, hostLayerPop } from "./host.ts";
@@ -41,7 +41,7 @@ import type { FilterOp } from "./filters.ts";
 import { paintSelectPopup } from "./select-popup.ts";
 import { willChangeRows } from "../shared/css/willchange.ts";
 import { scrollbarNow } from "./app/scrollbar.ts";
-import { BAR_DRAWN, BAR_FADED, BAR_NONE, clearPending, clearRecorded, noteOpacity, noteOutsideScrollTransform, noteScroll, noteScrollBar, noteScrollBarFill, noteScrollBarState, noteScrollFloat, noteScrollText, noteTransform, scrollContentPainted, scrollContentRecorded } from "./compositor.ts";
+import { BAR_DRAWN, BAR_FADED, BAR_NONE, clearPending, clearRecorded, noteOpacity, noteOutsideScrollTransform, noteScroll, noteScrollBar, noteScrollBarFill, noteScrollBarState, noteScrollCulled, noteScrollFloat, noteScrollText, noteTransform, scrollContentPainted, scrollContentRecorded } from "./compositor.ts";
 import { frameTimes } from "./frame-times.ts";
 
 setPaintBoundsHook(paintBoundsOf);
@@ -1442,7 +1442,10 @@ function paintFragments(el: Node, x: number, y: number, opacity: number, bsign: 
       const top = lineTop[line];
       const bottom = lineBottom[line] + lhAll;
       const y0 = bsign > 0 ? y + top : y - bottom;
-      if (!inClip(x, y0, el.w, bottom - top)) continue;
+      if (!inClip(x, y0, el.w, bottom - top)) {
+        noteCulled(el);
+        continue;
+      }
     }
     // One background rect per inline element per line, spanning its fragments, and the fragment
     // each box first shows on there. A line paints its inline boxes and its runs as they come,
@@ -2505,6 +2508,23 @@ function inClip(x: number, y: number, w: number, h: number): boolean {
   return reachesClip(x + clipShiftX(), y + clipShiftY(), w, h, activeClip());
 }
 
+/**
+ * The paint skipped a box or a line the clip hid. Any scroll container around it whose content
+ * transform this paint recorded no longer holds a complete list — a scroll of it edits that
+ * transform and moves the pixels already recorded, so the content it culled would never reach the
+ * screen — and the scroll has to paint the scrollport instead of compositing it. A positioned box
+ * is painted outside the content transform of the containers around it, but its content still
+ * belongs to them, so the walk covers its ancestors either way.
+ */
+function noteCulled(el: Node): void {
+  for (let p: Node | null = el; p !== null;) {
+    if (p instanceof Element && scrollContentPainted(p)) noteScrollCulled(p);
+    // A shadow tree's root is not an element; what paints around its content is the host.
+    const parent: Element | null = p.parentElement;
+    p = parent !== null ? parent : (p.parentNode instanceof ShadowRoot ? p.parentNode.host : null);
+  }
+}
+
 /** Paints the content held back since `mark`, in the order it was laid out. */
 function flushTextJobs(mark: number): void {
   const outer = flushingText;
@@ -2630,6 +2650,7 @@ function paintInlineContent(el: Node, x: number, y: number, opacity: number, scr
       // own height is the ::first-line font's on the first line, which may be taller.
       const cullH = first && firstLine !== null && el.firstLineStyle !== null ? lineHeightPx(firstLine) : lh;
       if (!vturn && cullingOn() && cullAllowed() && !inClip(left, ty, innerW, cullH)) {
+        noteCulled(el);
         ty += cullH;
         continue;
       }
@@ -3187,7 +3208,10 @@ function paintBox(el: Node, x: number, y: number, parentOpacity: number, skipBg:
         // later scroll can expose, and the compositor has no commands for it if this paint culls
         // it. A damaged paint records only the damage it was asked for, so it still culls.
         if (cullingOn() && cullAllowed() &&
-          paintsInsideBox(c) && !inClip(bx, cy, c.w, c.h)) continue;
+          paintsInsideBox(c) && !inClip(bx, cy, c.w, c.h)) {
+          noteCulled(c);
+          continue;
+        }
         // A caption sits outside the table's border box, so the table's own overflow clip doesn't
         // cut it, though it still cuts everything else the table paints.
         const caption = clipped && display(c) === P.D_TABLE_CAPTION && paintedClips.length > 0;
@@ -3482,7 +3506,10 @@ function paintPositioned(el: Node, parentOpacity: number): void {
   const moving = movesWithScroll(el);
   // A positioned box whose own rectangle, children and shadows all stay inside it is skipped
   // when the clip misses that rectangle, as the in-flow walk skips its children.
-  if (cullingOn() && !moving && subtreeFitsBox(el) && !screenInClip(p[0], p[1], el.w, el.h)) return;
+  if (cullingOn() && !moving && subtreeFitsBox(el) && !screenInClip(p[0], p[1], el.w, el.h)) {
+    noteCulled(el);
+    return;
+  }
   const clips = clipChain(el);
   let pushedClips = 0;
   for (const r of clips) {
@@ -3610,13 +3637,18 @@ function paintScrollbarThumb(el: Element, right: number, top: number, view: numb
   const thumb = Math.max(24, (track * view) / total);
   // The thumb rides a transform of its own: on a scrolled frame the compositor moves it without
   // painting the page (see compositor.ts, which computes the same shift from the element).
-  const shift = ((track - thumb) * offset) / (total - view);
+  // The thumb's box and its shift are whole pixels, so the paint and a composited move draw it
+  // in the same place: the host snaps an untransformed fill in page space and a transformed one
+  // in device space, and an integer box and move land on the same pixels either way.
+  const len = Math.round(thumb);
+  const start = Math.round(top + 2);
+  const shift = Math.round(((track - thumb) * offset) / (total - view));
   noteScrollBar(el, hostTransformPushIndexed(el.serial, P.PK_SCROLL, 1, 0, 0, 1, 0, shift), false);
-  noteScrollThumb(el, right - (w + 3), top + 2 + shift, w, thumb, false);
+  noteScrollThumb(el, right - (w + 3), start + shift, w, len, false);
   // A faded bar is still recorded, transparent: a scroll or the fade can put its alpha back
   // through the compositor without repainting the page (compositor.ts, setScrollBarVisible).
   const color = withOpacity(scrollbarThumbColor(el), opacity);
-  const fill = hostFillRectIndexed(right - (w + 3), top + 2, w, thumb, w / 2, visible ? color : (color & 0xffffff00));
+  const fill = hostFillRectIndexed(right - (w + 3), start, w, len, w / 2, visible ? color : (color & 0xffffff00));
   noteScrollBarFill(el, fill, color, visible, false);
   hostStatePop();
 }
@@ -3627,11 +3659,14 @@ function paintScrollbarThumbH(el: Element, left: number, bottom: number, view: n
   const w = scrollbarThickness(el);
   const track = view - 4;
   const thumb = Math.max(24, (track * view) / total);
-  const shift = ((track - thumb) * offset) / (total - view);
+  const len = Math.round(thumb);
+  const start = Math.round(left + 2);
+  const cross = Math.round(bottom - (w + 3));
+  const shift = Math.round(((track - thumb) * offset) / (total - view));
   noteScrollBar(el, hostTransformPushIndexed(el.serial, P.PK_SCROLL, 1, 0, 0, 1, shift, 0), true);
-  noteScrollThumb(el, left + 2 + shift, bottom - (w + 3), thumb, w, true);
+  noteScrollThumb(el, start + shift, cross, len, w, true);
   const color = withOpacity(scrollbarThumbColor(el), opacity);
-  const fill = hostFillRectIndexed(left + 2, bottom - (w + 3), thumb, w, w / 2, visible ? color : (color & 0xffffff00));
+  const fill = hostFillRectIndexed(start, cross, len, w, w / 2, visible ? color : (color & 0xffffff00));
   noteScrollBarFill(el, fill, color, visible, true);
   hostStatePop();
 }

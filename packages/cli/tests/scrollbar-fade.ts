@@ -64,9 +64,12 @@ const damaged = run({ NATIVE_DAMAGE_STATS: "1" });
 
 ok("no frame repainted the whole page", !/reason=too-big/.test(damaged.stderr),
   (damaged.stderr.split("\n").find((l) => l.includes("reason=too-big")) ?? "").trim());
-// The wheel and the fade are composite frames. A compositor fallback would repaint the box, and a
-// full paint would show as a damage frame that isn't limited.
-ok("the wheel and the fade composited", /composited [1-9]\d* fallbacks 0/.test(damaged.stdout), damaged.stdout.trim());
+// The fade is a composite frame: it edits the alpha of the bar's recorded fill. The wheel paints
+// its scrollport instead — a paint that culled rows this overlay-bar list never recorded for a
+// scroll can't composite one (#1039, noteScrollCulled) — and that frame is damage-limited, not a
+// fallback: a fallback would repaint the box, and a full paint would show as a damage frame that
+// isn't limited.
+ok("the fade composited", /composited [1-9]\d* fallbacks 0/.test(damaged.stdout), damaged.stdout.trim());
 // If a fade ever has to paint, it names the bar's strip: the last damage after the first limited
 // one is small, and no whole-page paint follows.
 const painted = damaged.stderr.split("\n").filter((l) => /^native: damage /.test(l) && !/ area=0$/.test(l));
