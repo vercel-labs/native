@@ -10,6 +10,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BuildCache, changedModules, fastKey, forgetCacheIdentities, moduleName, programIdentity, programKey, programManifest, readBuildRecord, sdkDigest, summarizeModules } from "../compiler/cache.ts";
 import { build, pageDataPath } from "../compiler/build.ts";
+import { ELEMENT_SET_FILE } from "../compiler/element-set.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -238,6 +239,7 @@ cache!.save({
   bin: fakeBin,
   pageData: releasePage,
   program,
+  elementSet: { tags: ["p"], complete: true },
   summary: "1 node, 0 rules (0 conditional, 0 dead removed)",
   stderr: "",
   diagnostics: "",
@@ -254,6 +256,9 @@ ok("build() writes the entry's page tables into the bundle", readFileSync(pageDa
 ok("build() returns the requested output", result.output === output);
 ok("build() records the program its executable compiles", readBuildRecord(appDir, output)?.program === program);
 ok("a build record is kept per output", readBuildRecord(appDir, join(work, "elsewhere")) === null);
+const factPath = join(appDir, ".native", ELEMENT_SET_FILE);
+ok("a cached build writes the element-set fact",
+  existsSync(factPath) && JSON.parse(readFileSync(factPath, "utf8")).tags.join(",") === "p");
 
 // The manifest tells a dev session which modules an edit changed.
 const before = new Map([["src/app.ts", "a"], ["src/gen.ts", "b"], ["src/gone.ts", "c"]]);

@@ -3,10 +3,10 @@
 // build-directory scan: page tags plus the sources' tags, incomplete if any source is.
 //   npm test
 
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ELEMENT_SET_FILE, elementSetFor, scanElementSet } from "../compiler/element-set.ts";
+import { ELEMENT_SET_FILE, elementSetFor, scanElementSet, writeElementSet } from "../compiler/element-set.ts";
 
 let failed = 0;
 function ok(name: string, cond: boolean): void {
@@ -42,6 +42,9 @@ ok("literal createContextualFragment names its tags", tags(`range.createContextu
 ok("a run-time createContextualFragment makes the set incomplete", !complete("range.createContextualFragment(html)"));
 ok("literal document.write names its tags", tags(`document.write("<h1>x</h1>")`) === "h1");
 ok("a run-time document.write makes the set incomplete", !complete("document.write(html)"));
+ok("a computed document write makes the set incomplete", !complete(`document["write"]("<p>")`));
+ok("a computed document writeln makes the set incomplete", !complete(`document["writeln"](html)`));
+ok("a computed document property that is not a write stays complete", complete(`document["title"]`));
 ok("new Option/Image/Audio name their tags", tags("const a = new Option(); const b = new Image(); const c = new Audio();") === "audio,img,option");
 ok("a creating API held as a value makes the set incomplete", !complete("const make = document.createElement;"));
 ok("a createElement named in a comment or a string is not a call",
@@ -66,9 +69,17 @@ writeFileSync(join(work, ELEMENT_SET_FILE), "ignored");
 const built = elementSetFor(work, ["#doctype:html", "#text", "article", "p"]);
 ok("the build scan unions page tags with the sources' tags", built.tags.join(",") === "article,dialog,p");
 ok("the build scan is complete when every source is", built.complete);
+mkdirSync(join(work, "src", "cache"), { recursive: true });
+writeFileSync(join(work, "src", "cache", "mod.js"), `document.createElement("section");\n`);
+const withCacheDir = elementSetFor(work, ["p"]);
+ok("an app directory named cache is scanned", withCacheDir.tags.includes("section") && withCacheDir.complete);
+// A cached build writes the fact into a workspace whose build directory does not exist yet.
+const fresh = join(work, "fresh", ".native");
+writeElementSet(fresh, { tags: ["p"], complete: true });
+ok("writing the fact creates the build directory", JSON.parse(readFileSync(join(fresh, ELEMENT_SET_FILE), "utf8")).tags.join(",") === "p");
 writeFileSync(join(work, "src", "deps", "lib.js"), `export const el = document.createElement(name);\n`);
 const dynamic = elementSetFor(work, ["p"]);
-ok("one dynamic source makes the build scan incomplete", !dynamic.complete && dynamic.tags.join(",") === "dialog,p");
+ok("one dynamic source makes the build scan incomplete", !dynamic.complete && dynamic.tags.join(",") === "dialog,p,section");
 rmSync(work, { recursive: true, force: true });
 
 if (failed > 0) process.exit(1);

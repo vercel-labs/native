@@ -5,7 +5,7 @@
 // time — a computed createElement, a computed innerHTML, a createElement held as a value — keeps
 // the full set. A false "complete" would change behavior; a false "incomplete" only costs bytes.
 
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 export interface ElementSet {
@@ -346,6 +346,14 @@ export function scanElementSet(text: string): { tags: Set<string>; complete: boo
       break;
     }
   }
+  // document["write"]/document["writeln"] with a literal key are HTML sources too.
+  for (const match of text.matchAll(/\bdocument\s*\[\s*(["'`])((?:\\.|(?!\1)[^\\])*)\1\s*\]/g)) {
+    const key = decodeLiteral(match[2]!);
+    if (key === "write" || key === "writeln") {
+      complete = false;
+      break;
+    }
+  }
 
   return { tags, complete };
 }
@@ -354,12 +362,17 @@ const SOURCE = /\.(?:[cm]?[jt]sx?)$/;
 
 /** Every program source under `dir`, recursively; build outputs and dependencies' build trees
  *  are not program sources. */
-function sourcesUnder(dir: string): string[] {
+function sourcesUnder(dir: string, root: string): string[] {
   const files: string[] = [];
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    if (entry.name === "node_modules" || entry.name === "cache") continue;
+    // A node_modules tree holds tooling (the build's declarations), never a copied program
+    // source: dependencies' sources are vendored under src/ as the build copies them. The build
+    // cache is skipped only where the build keeps it: a directory an app happens to name `cache`
+    // is source and must be scanned.
+    if (entry.name === "node_modules") continue;
+    if (dir === root && entry.name === "cache") continue;
     const path = join(dir, entry.name);
-    if (entry.isDirectory()) files.push(...sourcesUnder(path));
+    if (entry.isDirectory()) files.push(...sourcesUnder(path, root));
     else if (entry.isFile() && SOURCE.test(entry.name)) files.push(path);
   }
   return files;
@@ -372,7 +385,7 @@ export function elementSetFor(buildDir: string, pageTags: readonly string[]): El
   for (const tag of pageTags) if (/^[a-z][a-z0-9-]*$/.test(tag)) tags.add(tag);
   let complete = true;
   if (existsSync(buildDir)) {
-    for (const file of sourcesUnder(buildDir)) {
+    for (const file of sourcesUnder(buildDir, buildDir)) {
       const scan = scanElementSet(readFileSync(file, "utf8"));
       for (const tag of scan.tags) tags.add(tag);
       if (!scan.complete) complete = false;
@@ -386,5 +399,6 @@ export function elementSetFor(buildDir: string, pageTags: readonly string[]): El
 export const ELEMENT_SET_FILE = ".element-set.json";
 
 export function writeElementSet(buildDir: string, set: ElementSet): void {
+  mkdirSync(buildDir, { recursive: true });
   writeFileSync(join(buildDir, ELEMENT_SET_FILE), JSON.stringify(set) + "\n");
 }

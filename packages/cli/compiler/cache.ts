@@ -19,6 +19,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSy
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { publicDirOf, type BundleFile } from "./bundle.ts";
+import type { ElementSet } from "./element-set.ts";
 import { installedPackage, nodeModulesDirs } from "./installed.ts";
 import { findScriptc, PLACEHOLDER_BYTES } from "./scriptc.ts";
 import { PAGE_TABLES_FILE } from "../shared/page-tables.ts";
@@ -58,6 +59,12 @@ export interface CacheOptions {
   input: string;
 }
 
+function isElementSet(value: unknown): value is ElementSet {
+  if (typeof value !== "object" || value === null) return false;
+  const set = value as { tags?: unknown; complete?: unknown };
+  return Array.isArray(set.tags) && set.tags.every((tag) => typeof tag === "string") && typeof set.complete === "boolean";
+}
+
 export interface CacheEntry {
   /** The program key. */
   key: string;
@@ -84,6 +91,8 @@ export interface CacheEntry {
   assets: BundleFile[];
   /** The page's title, for the app bundle's Info.plist. */
   title: string;
+  /** The element interfaces the build can construct, so a cache hit writes the build's fact. */
+  elementSet?: ElementSet;
   /** The entry's directory. */
   dir: string;
 }
@@ -761,6 +770,7 @@ export class BuildCache {
         pageTables: existsSync(join(dir, PAGE_TABLES_FILE)),
         assets,
         title: typeof meta.title === "string" ? meta.title : "",
+        ...(isElementSet(meta.elementSet) ? { elementSet: meta.elementSet } : {}),
         dir,
       };
     } catch {
@@ -769,7 +779,7 @@ export class BuildCache {
   }
 
   /** Stores a build's executable, tables, warnings and manifest. */
-  save(entry: { key: string; fast: string; out: string; dev: boolean; bin: string; devData?: string | null; pageData?: string | null; program?: string; summary: string; stderr: string; diagnostics: string; files: Manifest; assets?: readonly BundleFile[]; title?: string }): void {
+  save(entry: { key: string; fast: string; out: string; dev: boolean; bin: string; devData?: string | null; pageData?: string | null; program?: string; summary: string; stderr: string; diagnostics: string; files: Manifest; assets?: readonly BundleFile[]; title?: string; elementSet?: ElementSet }): void {
     const dir = this.entryPath(entry.key);
     const temp = dir + ".tmp-" + process.pid;
     try {
@@ -794,6 +804,7 @@ export class BuildCache {
         files: Object.fromEntries(entry.files),
         assets: entry.assets === undefined ? [] : entry.assets,
         title: entry.title === undefined ? "" : entry.title,
+        elementSet: entry.elementSet,
         createdAt: Date.now(),
       };
       writeFileSync(join(temp, "meta.json"), JSON.stringify(meta));
