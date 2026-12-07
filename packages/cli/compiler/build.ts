@@ -2042,10 +2042,56 @@ function installBundle(paths: OutputPaths, output: string, title: string, files:
   return copy;
 }
 
-/** Signs and packages a release build's .app on macOS. A plain build, a dev build and a build on
- *  another platform have nothing to do here. */
+/** Replaces the linker's ad-hoc signature on a plain macOS build with one codesign writes.
+ *  The compiler's linker hashes 4 KiB pages on every target; an arm64 Mac's pages are 16 KiB,
+ *  so the signature it leaves carries four times the hashes the loader checks (about 380 KB on
+ *  a 68 MB app). codesign uses the platform's page size. A release build is signed again, with
+ *  the hardened runtime, after its resources are in place. */
+function signPlainMacBuild(paths: OutputPaths): void {
+  // codesign reads the bundle an executable path sits in, and a data file the compiler installs
+  // into Contents/MacOS (ICU's icudt78l.dat) is not a code item there, so signing in place fails
+  // with "In subcomponent". Sign a copy outside the bundle and write the signed bytes back over
+  // the executable; the file keeps its inode, so the output path's hard link is still the same one.
+  const dir = mkdtempSync(join(tmpdir(), "native-sign-"));
+  const staged = join(dir, basename(paths.executable));
+  try {
+    copyFileSync(paths.executable, staged);
+    const sign = spawnSync("codesign", ["--force", "--sign", "-", staged], { encoding: "utf8" });
+    if (sign.status !== 0) {
+      const why = (sign.stderr ?? "").trim().split("\n")[0];
+      console.error(`native: could not re-sign ${basename(paths.executable)}${why === "" ? "" : ` (${why})`}`);
+      return;
+    }
+    copyFileSync(staged, paths.executable);
+    // A copy that had to replace the file rather than write through it would leave the output
+    // path's hard link on the unsigned inode; point it at the signed file again.
+    if (paths.alias !== paths.bundle) {
+      const signed = statSync(paths.executable);
+      const alias = existsSync(paths.alias) ? statSync(paths.alias) : null;
+      if (alias === null || alias.ino !== signed.ino || alias.dev !== signed.dev) {
+        rmSync(paths.alias, { force: true });
+        try {
+          linkSync(paths.executable, paths.alias);
+        } catch {
+          copyFileSync(paths.executable, paths.alias);
+        }
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** Signs a build's .app on macOS: a plain build gets the compact signature above, a release
+ *  build is signed and packaged by packageMacApp. A dev build and a build on another platform
+ *  have nothing to do here. */
 function packageRelease(paths: OutputPaths, info: AppInfo | null, release: boolean): void {
-  if (!release || info === null || !MACOS || paths.bundle === null) return;
+  if (!MACOS || paths.bundle === null) return;
+  if (!release) {
+    signPlainMacBuild(paths);
+    return;
+  }
+  if (info === null) return;
   packageMacApp({ bundle: paths.bundle, executable: paths.executable, alias: paths.alias }, info);
 }
 
