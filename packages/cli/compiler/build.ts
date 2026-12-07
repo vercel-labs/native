@@ -17,6 +17,7 @@ import { applyHostLink, buildTarget, buildingWindows, hostCommonCompileCommand, 
 import { windowsIconObject } from "./windows-icon.ts";
 import { compileApp, type CompiledApp, type HandlerAttribute, type ScriptFile } from "./compile.ts";
 import { AssetBundle, copyBundle, publicDirOf, type BundleCopy, type BundleFile } from "./bundle.ts";
+import { elementSetFor, writeElementSet } from "./element-set.ts";
 import { workerEntries } from "./worker-entries.ts";
 import { TABLE_FIELDS } from "./fields.ts";
 import { BuildCache, cacheEnabled, fastKey, programIdentity, programKey, programManifest, readBuildRecord, writeBuildRecord, writeManifest, type CacheEntry } from "./cache.ts";
@@ -2516,6 +2517,14 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   // path was built from has nothing for scriptc to do: it writes the new tables and the app's
   // files beside the executable it already has.
   const files = programManifest(buildDir);
+  // The element interfaces this program can construct: the page's tags plus every tag its
+  // sources name, complete only when no source can name one at run time (element-set.ts).
+  const elementSet = elementSetFor(buildDir, app.tables.tags);
+  writeElementSet(buildDir, elementSet);
+  if (process.env["NATIVE_ELEMENT_SET"] === "1") {
+    console.error(`native: element set ${elementSet.tags.length} tags ` +
+      `(${elementSet.complete ? "complete" : "incomplete"}): ${elementSet.tags.join(" ")}`);
+  }
   const identity = programIdentity({ appDir, out: wanted, dev, packaged: info !== null, root: ROOT, input: built.htmlPath }, files);
   // NATIVE_NO_CACHE turns off the whole cache: the build cache above, and the record a release
   // build keeps of the program its executable compiles. With the cache off, an unchanged program

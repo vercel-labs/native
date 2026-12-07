@@ -1,0 +1,65 @@
+// The element-interface set: a literal createElement/innerHTML names a tag, a run-time one makes
+// the set incomplete, and anything that holds a creating API as a value fails closed. Also the
+// build-directory scan: page tags plus the sources' tags, incomplete if any source is.
+//   npm test
+
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ELEMENT_SET_FILE, elementSetFor, scanElementSet } from "../compiler/element-set.ts";
+
+let failed = 0;
+function ok(name: string, cond: boolean): void {
+  if (!cond) failed++;
+  console.log(`${cond ? "ok  " : "FAIL"} ${name}`);
+}
+
+function tags(text: string): string {
+  return [...scanElementSet(text).tags].sort().join(",");
+}
+function complete(text: string): boolean {
+  return scanElementSet(text).complete;
+}
+
+ok("a source with no creation names no tags", tags("const el = document.body;") === "" && complete("const el = document.body;"));
+ok("a literal createElement names its tag", tags(`document.createElement("div")`) === "div");
+ok("a run-time createElement makes the set incomplete", !complete("document.createElement(tag)"));
+ok("a concatenated createElement tag makes the set incomplete", !complete(`document.createElement("di" + suffix)`));
+ok("a literal createElementNS names its tag", tags(`document.createElementNS("http://www.w3.org/1999/xhtml", "SPAN")`) === "span");
+ok("a run-time createElementNS tag makes the set incomplete", !complete("document.createElementNS(ns, tag)"));
+ok("literal innerHTML names the tags it holds", tags(`el.innerHTML = "<p>hi</p><b>x</b>"`) === "b,p");
+ok("appending literal innerHTML names its tags", tags(`el.innerHTML += "<i>x</i>"`) === "i");
+ok("a run-time innerHTML makes the set incomplete", !complete("el.innerHTML = markup"));
+ok("a concatenated innerHTML makes the set incomplete", !complete(`el.innerHTML = "<p>" + html`));
+ok("a computed innerHTML write makes the set incomplete", !complete(`el["innerHTML"] = markup`));
+ok("literal outerHTML names its tags", tags(`el.outerHTML = "<tr><td>x</td></tr>"`) === "td,tr");
+ok("literal insertAdjacentHTML names its tags", tags(`el.insertAdjacentHTML("beforeend", "<li>x</li>")`) === "li");
+ok("a run-time insertAdjacentHTML makes the set incomplete", !complete(`el.insertAdjacentHTML("beforeend", html)`));
+ok("literal DOMParser HTML names its tags", tags(`new DOMParser().parseFromString("<table><tbody></tbody></table>", "text/html")`) === "table,tbody");
+ok("a run-time DOMParser source makes the set incomplete", !complete(`new DOMParser().parseFromString(html, "text/html")`));
+ok("an XML DOMParser source names no HTML tags", tags(`new DOMParser().parseFromString("<svg/>", "image/svg+xml")`) === "" && complete(`new DOMParser().parseFromString("<svg/>", "image/svg+xml")`));
+ok("literal createContextualFragment names its tags", tags(`range.createContextualFragment("<div><span></span></div>")`) === "div,span");
+ok("a run-time createContextualFragment makes the set incomplete", !complete("range.createContextualFragment(html)"));
+ok("literal document.write names its tags", tags(`document.write("<h1>x</h1>")`) === "h1");
+ok("a run-time document.write makes the set incomplete", !complete("document.write(html)"));
+ok("new Option/Image/Audio name their tags", tags("const a = new Option(); const b = new Image(); const c = new Audio();") === "audio,img,option");
+ok("a creating API held as a value makes the set incomplete", !complete("const make = document.createElement;"));
+ok("a createElement named in a comment or a string is not a call",
+  tags(`// document.createElement("div")\nconst s = "document.createElement('x')";`) === "");
+ok("a createElement inside a template substitution is still scanned",
+  tags("const s = `${document.createElement(\"em\")}`;") === "em");
+
+const work = mkdtempSync(join(tmpdir(), "native-element-set-"));
+mkdirSync(join(work, "src", "deps"), { recursive: true });
+writeFileSync(join(work, "src", "app.ts"), `document.createElement("dialog");\n`);
+writeFileSync(join(work, "src", "deps", "lib.js"), `export const p = "<div>";\n`);
+writeFileSync(join(work, ELEMENT_SET_FILE), "ignored");
+const built = elementSetFor(work, ["#doctype:html", "#text", "article", "p"]);
+ok("the build scan unions page tags with the sources' tags", built.tags.join(",") === "article,dialog,p");
+ok("the build scan is complete when every source is", built.complete);
+writeFileSync(join(work, "src", "deps", "lib.js"), `export const el = document.createElement(name);\n`);
+const dynamic = elementSetFor(work, ["p"]);
+ok("one dynamic source makes the build scan incomplete", !dynamic.complete && dynamic.tags.join(",") === "dialog,p");
+rmSync(work, { recursive: true, force: true });
+
+if (failed > 0) process.exit(1);
