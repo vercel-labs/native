@@ -16,7 +16,7 @@ import { domGlobalsModule, nodeDeclaredGlobals } from "./dom-globals.ts";
 import { applyHostLink, buildTarget, buildingWindows, hostCommonCompileCommand, hostCompileCommand, hostCompositorCompileCommand, hostSources, hostSourceDigest, isCompositorBackend, prepareMetalShaders, windowsSqliteImportLibrary, MACOS } from "./native-host.ts";
 import { windowsIconObject } from "./windows-icon.ts";
 import { compileApp, type CompiledApp, type HandlerAttribute, type ScriptFile } from "./compile.ts";
-import { AssetBundle, copyBundle, publicDirOf, type BundleCopy, type BundleFile } from "./bundle.ts";
+import { AssetBundle, clearBundleDir, copyBundle, publicDirOf, type BundleCopy, type BundleFile } from "./bundle.ts";
 import { workerEntries } from "./worker-entries.ts";
 import { TABLE_FIELDS } from "./fields.ts";
 import { BuildCache, cacheEnabled, fastKey, programIdentity, programKey, programManifest, readBuildRecord, writeBuildRecord, writeManifest, type CacheEntry } from "./cache.ts";
@@ -2065,16 +2065,13 @@ function writeAppMetadata(resources: string, info: AppInfo): string | null {
  *  page-only build does not run the compiler to install it again. A link whose file is gone is
  *  removed with it. */
 function removeBundleFiles(paths: OutputPaths): void {
-  if (!existsSync(paths.resources)) return;
+  clearBundleDir(paths.resources, installedRuntimeData(paths), paths.bundle ?? dirname(paths.executable));
+  // A link beside the executable whose data file is gone is removed with it.
   const beside = dirname(paths.executable);
-  for (const name of readdirSync(paths.resources)) {
+  for (const name of readdirSync(beside)) {
     const link = join(beside, name);
     const held = lstatIfPresent(link);
-    if (held !== undefined && held.isSymbolicLink()) {
-      if (existsSync(link)) continue;
-      rmSync(link, { force: true });
-    }
-    rmSync(join(paths.resources, name), { recursive: true, force: true });
+    if (held !== undefined && held.isSymbolicLink() && !existsSync(link)) rmSync(link, { force: true });
   }
 }
 
@@ -2091,7 +2088,10 @@ function installBundle(paths: OutputPaths, output: string, title: string, files:
   removeOwnScratch(output);
   if (paths.resources === "") return { count: 0, bytes: 0 };
   let copy: BundleCopy = { count: 0, bytes: 0 };
-  if (files.length > 0) copy = copyBundle(files, paths.resources, installedRuntimeData(paths));
+  if (files.length > 0) {
+    copy = copyBundle(files, paths.resources, installedRuntimeData(paths),
+      paths.bundle ?? dirname(paths.executable));
+  }
   else {
     // An app bundle always has a Resources directory; one whose app has no files leaves it
     // empty, and an earlier build's files don't stay. A Linux build with nothing to bundle has

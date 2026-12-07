@@ -4,7 +4,7 @@
 //   npm test
 
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -111,6 +111,49 @@ copyBundle([{ source: asset, dest: "asset.txt" }], bundleDir, ["icudt78l.dat"]);
 ok("a bundle rebuild keeps the runtime data file", readFileSync(join(bundleDir, "icudt78l.dat"), "utf8") === "icu data");
 ok("a bundle rebuild removes the file it replaced", !existsSync(join(bundleDir, "stale.txt")));
 ok("a bundle rebuild copies the app's files", readFileSync(join(bundleDir, "asset.txt"), "utf8") === "new");
+
+// The cleanup never follows a symbolic link: a linked resources path is removed itself and
+// replaced, a linked entry inside it is unlinked rather than recursed through, and a directory
+// that resolves outside the build's output is refused. An untrusted project can plant these.
+if (process.platform !== "win32") {
+  const linkedAsset = join(work, "linked-asset.txt");
+  writeFileSync(linkedAsset, "asset");
+
+  const target = join(work, "bundle-target");
+  mkdirSync(target, { recursive: true });
+  writeFileSync(join(target, "keep.txt"), "outside");
+  const link = join(work, "bundle-link");
+  symlinkSync(target, link, "dir");
+  copyBundle([{ source: linkedAsset, dest: "asset.txt" }], link);
+  ok("a linked bundle directory is replaced, not followed",
+    existsSync(join(target, "keep.txt")) && !lstatSync(link).isSymbolicLink() &&
+    readFileSync(join(link, "asset.txt"), "utf8") === "asset");
+
+  const outer = join(work, "bundle-outer");
+  mkdirSync(outer, { recursive: true });
+  const outside = join(work, "bundle-outside");
+  mkdirSync(outside, { recursive: true });
+  writeFileSync(join(outside, "keep.txt"), "outside");
+  symlinkSync(outside, join(outer, "sub"), "dir");
+  copyBundle([{ source: linkedAsset, dest: "asset.txt" }], outer);
+  ok("a linked directory inside the bundle is unlinked, not emptied",
+    existsSync(join(outside, "keep.txt")) && !existsSync(join(outer, "sub")) &&
+    readFileSync(join(outer, "asset.txt"), "utf8") === "asset");
+
+  const root = join(work, "bundle-root");
+  mkdirSync(root, { recursive: true });
+  const elsewhere = join(work, "bundle-elsewhere", "resources");
+  mkdirSync(elsewhere, { recursive: true });
+  writeFileSync(join(elsewhere, "keep.txt"), "outside");
+  let refused = false;
+  try {
+    copyBundle([{ source: linkedAsset, dest: "asset.txt" }], elsewhere, [], root);
+  } catch {
+    refused = true;
+  }
+  ok("a directory outside the output root is refused",
+    refused && existsSync(join(elsewhere, "keep.txt")) && !existsSync(join(elsewhere, "asset.txt")));
+}
 
 // Restoring lands a new executable while a dev session still runs the old one: the write
 // goes to a temporary name and is renamed, so a running executable is never written into.
