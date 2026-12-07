@@ -7,7 +7,7 @@
 // script that sets an Image's src, or fetches a URL the build couldn't see, resolves it against
 // the bundle just as it resolved against the app's directory before.
 
-import { type Stats, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync } from "node:fs";
+import { type Stats, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createHash } from "node:crypto";
 
@@ -185,6 +185,41 @@ export function removeStaleRuntimeLinks(beside: string, resources: string): void
   }
 }
 
+/** Refuses a write whose destination directory does not resolve inside the build's output root:
+ *  a symbolic link planted in the output could otherwise aim a copy at another directory. */
+export function assertInsideOutput(path: string, root: string): void {
+  const real = realpathSync(path);
+  const realRoot = realpathSync(root);
+  if (real !== realRoot && !real.startsWith(realRoot + sep)) {
+    throw new Error(`native: refusing to write ${path}: its directory resolves to ${real}, outside ${realRoot}`);
+  }
+}
+
+/** Moves a runtime data file into place without following any link: a fresh temporary directory
+ *  beside the destination holds the copy (so a filename planted there cannot redirect it), the
+ *  destination may not be a symbolic link or a directory, and the destination's directory must
+ *  resolve inside the output root. */
+export function installRuntimeDataFile(from: string, to: string, root: string): void {
+  const existing = lstatIfPresent(to);
+  if (existing !== null) {
+    if (existing.isSymbolicLink()) throw new Error(`native: refusing to replace ${to}: it is a symbolic link`);
+    if (!existing.isFile()) throw new Error(`native: refusing to replace ${to}: it is not a regular file`);
+  }
+  const parent = dirname(to);
+  mkdirSync(parent, { recursive: true });
+  assertInsideOutput(parent, root);
+  const tempDir = mkdtempSync(join(parent, ".native-data-"));
+  try {
+    const temp = join(tempDir, basename(to));
+    copyFileSync(from, temp);
+    if (existing !== null) rmSync(to, { force: true });
+    renameSync(temp, to);
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+  rmSync(from, { force: true });
+}
+
 /** Empties a bundle directory of what an earlier build left there, keeping `keep`. A symbolic
  *  link at `dir` is removed itself, never followed — clearing through one would delete another
  *  directory's files with the builder's permissions — and a real directory must resolve inside
@@ -225,7 +260,13 @@ export function copyBundle(files: readonly BundleFile[], dir: string, keep: read
       throw new Error(`native: asset '${relative(process.cwd(), file.source) || file.source}' is missing`);
     }
     const dest = join(dir, ...file.dest.split("/"));
-    mkdirSync(dirname(dest), { recursive: true });
+    const parent = dirname(dest);
+    mkdirSync(parent, { recursive: true });
+    assertInsideOutput(parent, root);
+    const existing = lstatIfPresent(dest);
+    if (existing !== null && existing.isSymbolicLink()) {
+      throw new Error(`native: refusing to write ${dest}: it is a symbolic link`);
+    }
     copyFileSync(file.source, dest);
     bytes += statSync(dest).size;
   }

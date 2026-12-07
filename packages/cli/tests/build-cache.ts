@@ -3,14 +3,15 @@
 // the dev tables and the manifest of every module.
 //   npm test
 
-import { spawn } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { fileURLToPath } from "node:url";
-import { BuildCache, changedModules, fastKey, forgetCacheIdentities, moduleName, programIdentity, programKey, programManifest, readBuildRecord, sdkDigest, summarizeModules } from "../compiler/cache.ts";
-import { build, pageDataPath } from "../compiler/build.ts";
-import { copyBundle, removeStaleRuntimeLinks } from "../compiler/bundle.ts";
+import { BuildCache, changedModules, fastKey, forgetCacheIdentities, moduleName, programIdentity, programKey, programManifest, readBuildRecord, sdkDigest, summarizeModules, writeBuildRecord } from "../compiler/cache.ts";
+import { build, pageDataPath, writePageData } from "../compiler/build.ts";
+import { copyBundle, installRuntimeDataFile, removeStaleRuntimeLinks } from "../compiler/bundle.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -99,6 +100,18 @@ ok("the executable is restored", existsSync(restored));
 ok("the dev tables are restored beside the app", readFileSync(join(appDir, ".native", "dev.json"), "utf8") === '{"page":1}');
 ok("the restored executable runs", readFileSync(restored, "utf8").includes("restored"));
 
+// A temporary name a plant could predict is not used: the cached executable is copied in a fresh
+// directory, so a link planted at the old pid-based name overwrites nothing.
+if (process.platform !== "win32") {
+  const target = join(work, "out", "restored-planted");
+  const externalRestore = join(work, "external-restore.txt");
+  writeFileSync(externalRestore, "external");
+  symlinkSync(externalRestore, `${target}.native-${process.pid}`, "file");
+  cache!.restore(hit!, target, null);
+  ok("a planted cache restore temp link is not followed",
+    readFileSync(externalRestore, "utf8") === "external" && readFileSync(target, "utf8").includes("restored"));
+}
+
 // Replacing a bundle's files keeps the runtime's data files: a symbolic link beside the
 // executable names each one, and a page-only build runs no compiler to put it back.
 const bundleDir = join(work, "bundle");
@@ -172,7 +185,61 @@ if (process.platform !== "win32") {
   ok("a stale link into the resources is removed", !linkAt(join(beside2, "gone.dat")));
   ok("a live link into the resources is kept", linkAt(join(beside2, "keep.dat")));
   ok("an unrelated link beside the executable is kept", linkAt(join(beside2, "unrelated")));
+
+  // A runtime data copy uses a fresh directory beside the destination: a planted pid-based
+  // temporary link is not followed, and a destination that is a link is refused.
+  const dataRoot = join(work, "data-root");
+  mkdirSync(dataRoot, { recursive: true });
+  const dataFrom = join(work, "data-from");
+  writeFileSync(dataFrom, "payload");
+  const dataTo = join(dataRoot, "icudt78l.dat");
+  const externalData = join(work, "external-data.txt");
+  writeFileSync(externalData, "external");
+  symlinkSync(externalData, `${dataTo}.native-${process.pid}`, "file");
+  installRuntimeDataFile(dataFrom, dataTo, dataRoot);
+  ok("a planted runtime data temp link is not followed",
+    readFileSync(externalData, "utf8") === "external" && readFileSync(dataTo, "utf8") === "payload");
+  ok("the runtime data source is consumed", !existsSync(dataFrom));
+  const dataFrom2 = join(work, "data-from-2");
+  writeFileSync(dataFrom2, "payload");
+  let refusedData = false;
+  try {
+    installRuntimeDataFile(dataFrom2, externalData, dataRoot);
+  } catch {
+    refusedData = true;
+  }
+  ok("a linked runtime data destination is refused",
+    refusedData && readFileSync(externalData, "utf8") === "external");
+
+  // Page-table writes: a planted temporary link is not followed, and a linked tables directory
+  // is refused instead of written through.
+  const pageRes = join(work, "page-res");
+  mkdirSync(join(pageRes, ".native"), { recursive: true });
+  const externalPage = join(work, "external-page.txt");
+  writeFileSync(externalPage, "external");
+  symlinkSync(externalPage, join(pageRes, ".native", "page.json.tmp"), "file");
+  writePageData(pageRes, { tables: { planted: 1 } } as unknown as Parameters<typeof writePageData>[1], pageRes);
+  ok("a planted page-table temp link is not followed", readFileSync(externalPage, "utf8") === "external");
+  ok("the page tables are written", JSON.parse(readFileSync(pageDataPath(pageRes), "utf8")).planted === 1);
+
+  const badPageRes = join(work, "page-bad");
+  mkdirSync(badPageRes, { recursive: true });
+  const outsideTables = join(work, "outside-tables");
+  mkdirSync(outsideTables, { recursive: true });
+  symlinkSync(outsideTables, join(badPageRes, ".native"), "dir");
+  const buildUrl = pathToFileURL(join(ROOT, "compiler", "build.ts")).href;
+  const childRun = spawnSync(process.execPath, ["-e",
+    `import { writePageData } from ${JSON.stringify(buildUrl)}; writePageData(${JSON.stringify(badPageRes)}, { tables: {} });`],
+    { encoding: "utf8" });
+  ok("a linked page-tables directory is refused", childRun.status !== 0 && readdirSync(outsideTables).length === 0);
 }
+
+// A record rewrite without data names keeps the ones the compile recorded: a later page-only
+// build may keep exactly those, never what a planted link claims.
+const recordOut = join(work, "record-out");
+writeBuildRecord(work, recordOut, { program: "p", size: 1, mtimeMs: 1, data: ["icudt78l.dat"] });
+writeBuildRecord(work, recordOut, { program: "p", size: 2, mtimeMs: 2 });
+ok("a record rewrite keeps the runtime data names", readBuildRecord(work, recordOut)?.data?.join(",") === "icudt78l.dat");
 
 // Restoring lands a new executable while a dev session still runs the old one: the write
 // goes to a temporary name and is renamed, so a running executable is never written into.
