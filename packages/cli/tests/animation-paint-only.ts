@@ -1,0 +1,158 @@
+// A value the animation loop writes is "paint-only" only when layout cannot see it. A filter makes
+// the box a containing block for fixed and absolute descendants, so it moves them; and a paint-only
+// frame that shrinks what it painted (a shadow, an outline) has to cover the old pixels too.
+//   npm test
+
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { inflateSync } from "node:zlib";
+
+interface Image {
+  w: number;
+  h: number;
+  rgba: Uint8Array;
+}
+
+function decodePng(path: string): Image {
+  const b = readFileSync(path);
+  let i = 8;
+  let w = 0;
+  let h = 0;
+  const idat: Buffer[] = [];
+  while (i < b.length) {
+    const len = b.readUInt32BE(i);
+    const type = b.toString("ascii", i + 4, i + 8);
+    const data = b.subarray(i + 8, i + 8 + len);
+    if (type === "IHDR") {
+      w = data.readUInt32BE(0);
+      h = data.readUInt32BE(4);
+    }
+    if (type === "IDAT") idat.push(data);
+    i += 12 + len;
+  }
+  const raw = inflateSync(Buffer.concat(idat));
+  const bpp = 4;
+  const stride = w * bpp + 1;
+  const out = new Uint8Array(w * h * bpp);
+  let prev = new Uint8Array(w * bpp);
+  for (let y = 0; y < h; y++) {
+    const at = y * stride;
+    const filter = raw[at];
+    const cur = new Uint8Array(w * bpp);
+    for (let x = 0; x < w * bpp; x++) {
+      const v = raw[at + 1 + x];
+      const a = x >= bpp ? cur[x - bpp] : 0;
+      const up = prev[x];
+      const c = x >= bpp ? prev[x - bpp] : 0;
+      if (filter === 0) cur[x] = v;
+      else if (filter === 1) cur[x] = (v + a) & 0xff;
+      else if (filter === 2) cur[x] = (v + up) & 0xff;
+      else if (filter === 3) cur[x] = (v + ((a + up) >> 1)) & 0xff;
+      else {
+        const p = a + up - c;
+        const pa = Math.abs(p - a);
+        const pb = Math.abs(p - up);
+        const pc = Math.abs(p - c);
+        cur[x] = (v + (pa <= pb && pa <= pc ? a : pb <= pc ? up : c)) & 0xff;
+      }
+    }
+    out.set(cur, y * w * bpp);
+    prev = cur;
+  }
+  return { w, h, rgba: out };
+}
+
+let failed = 0;
+function check(name: string, ok: boolean, detail = ""): void {
+  if (!ok) failed++;
+  console.log(`${ok ? "ok  " : "FAIL"} ${name}${ok || detail === "" ? "" : ` — ${detail}`}`);
+}
+
+// --- a filter moves the boxes it contains -----------------------------------
+const FILTER_PAGE = `<!doctype html>
+<html><head><title>filter box</title><style>
+body { margin: 0; }
+#box { position: static; width: 200px; height: 100px; margin: 40px; background: #eeeeee; }
+#kid { position: absolute; left: 50%; top: 0; width: 10px; height: 10px; background: #000000; }
+@keyframes veil { from { filter: none; } to { filter: blur(0px); } }
+/* The negative delay puts the run in its active phase at t=0, so the first flush shows
+     the filtered state, not the from-value. */
+#box.run { animation: veil 1000ms linear both; animation-delay: -500ms; }
+</style></head><body>
+<div id="box"><div id="kid"></div></div>
+<script>
+const box = document.getElementById("box")!;
+const kid = document.getElementById("kid")!;
+const span = () => Math.round(kid.getBoundingClientRect().left) + "+" + Math.round(kid.getBoundingClientRect().left - box.getBoundingClientRect().left);
+console.log("static " + span());
+box.classList.add("run");
+void document.documentElement.offsetTop;
+console.log("filtered " + span());
+</script>
+</body></html>`;
+
+const dirA = mkdtempSync(join(tmpdir(), "native-filter-box-"));
+writeFileSync(join(dirA, "index.html"), FILTER_PAGE);
+const exeA = join(dirA, "app");
+const bA = spawnSync("node", ["compiler/cli.ts", "build", dirA, "-o", exeA], { encoding: "utf8" });
+if (bA.status !== 0) throw new Error(`build failed\n${bA.stderr}`);
+const rA = spawnSync(exeA, [], { encoding: "utf8", env: { ...process.env, NATIVE_SNAPSHOT: join(dirA, "s.png") } });
+if (rA.status !== 0) throw new Error(`run failed\n${rA.stderr}`);
+const spans: Record<string, string> = {};
+for (const line of rA.stdout.split("\n")) {
+  const m = /^(static|filtered) (\d+\+?-?\d+)$/.exec(line.trim());
+  if (m) spans[m[1]] = m[2];
+}
+// Without the filter the kid's containing block is the initial one; with it, the box is, so the
+// kid sits 50% of the box (100px) from the box's left edge instead of 50% of the page.
+check("an absolutely positioned child starts at the page's 50%",
+  spans.static !== undefined && spans.static.split("+")[0] === "400", `got ${spans.static}`);
+check("a filtered box is the child's containing block",
+  spans.filtered !== undefined && spans.filtered.split("+")[1] === "100", `got ${spans.filtered}`);
+
+// --- a paint-only frame covers the pixels it painted before -----------------
+const SHADOW_PAGE = `<!doctype html>
+<html><head><title>shadow shrink</title><style>
+body { margin: 0; background: #ffffff; }
+#s { position: absolute; left: 20px; top: 20px; width: 40px; height: 40px; background: #000000;
+     animation: shrink 100ms linear both; }
+@keyframes shrink {
+  from { box-shadow: 0 0 40px 30px rgb(255, 0, 0); }
+  to { box-shadow: 0 0 0 0 rgb(255, 0, 0); }
+}
+</style></head><body><div id="s"></div></body></html>`;
+
+const dirB = mkdtempSync(join(tmpdir(), "native-shadow-shrink-"));
+writeFileSync(join(dirB, "index.html"), SHADOW_PAGE);
+const exeB = join(dirB, "app");
+const bB = spawnSync("node", ["compiler/cli.ts", "build", dirB, "-o", exeB], { encoding: "utf8" });
+if (bB.status !== 0) throw new Error(`build failed\n${bB.stderr}`);
+function shoot(frame: number, name: string): Image {
+  const png = join(dirB, name + ".png");
+  const r = spawnSync(exeB, [], {
+    encoding: "utf8",
+    env: { ...process.env, NATIVE_SNAPSHOT: png, NATIVE_INCREMENTAL_LAYOUT: "0", NATIVE_STEPS: `frame ${frame}` },
+  });
+  if (r.status !== 0) throw new Error(`render failed\n${r.stderr}`);
+  return decodePng(png);
+}
+function redCount(img: Image): number {
+  let n = 0;
+  for (let o = 0; o < img.rgba.length; o += 4) {
+    if (img.rgba[o] > 200 && img.rgba[o + 1] < 120 && img.rgba[o + 2] < 120) n++;
+  }
+  return n;
+}
+const big = shoot(0, "big");
+const gone = shoot(200, "gone");
+const lit = redCount(big);
+check("the shadow paints first", lit > 1000, `${lit} red pixels in the first frame`);
+check("the frame that shrank it repaints where it was", redCount(gone) === 0, `${redCount(gone)} red pixels left`);
+
+if (failed > 0) {
+  console.log(`\n${failed} failed`);
+  process.exit(1);
+}
+console.log("\nall passed");

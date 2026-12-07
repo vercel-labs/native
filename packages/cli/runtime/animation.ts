@@ -1832,7 +1832,10 @@ function updateElement(el: Element, st: AnimState, propagate: boolean): boolean 
     changed = true;
     if (!isCompositorProperty(p)) {
       compositorOnly = false;
-      if (!paintOnlyProp(p)) movesLayout = true;
+      // A filter makes the box a containing block for fixed and absolute descendants, so a
+      // filter that comes or goes moves them and the percentage sizes they took from it: it is
+      // paint-only for the box's own pixels, never for the layout below it.
+      if (!paintOnlyProp(p) || p === P.P_FILTER || p === P.P_BACKDROP_FILTER) movesLayout = true;
     }
     if (P.INHERITED.indexOf(p) >= 0) inherited = true;
   };
@@ -1861,7 +1864,11 @@ function updateElement(el: Element, st: AnimState, propagate: boolean): boolean 
     if (compositorOnly) {
       invalidateComposite(el);
     } else if (!movesLayout) {
-      markPaintDirty(el);
+      // A paint-only frame still has to cover what it painted before: with incremental layout the
+      // box's own bounds are the damage; without it the frame repaints the page, as the layout
+      // branch below does, so a shadow or outline that shrinks leaves no pixels behind.
+      if (incremental.on) markPaintDirty(el);
+      else markFullPaint();
     } else {
       dirty.layout = true;
       // A box that moved paints its own bounds; with incremental layout the boxes after it are
