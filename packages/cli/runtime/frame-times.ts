@@ -121,7 +121,9 @@ export function endFrame(started: number): void {
         (incremental.verify ? ` mismatches=${layoutCounts.mismatches}` : "") : ""));
   }
   if (process.env.NATIVE_DAMAGE_STATS !== undefined && process.env.NATIVE_DAMAGE_STATS !== "0") {
-    console.error(`native: damage limited=${frameTimes.damaged ? 1 : 0} rects=${frameTimes.damageRects} surfaces=${frameTimes.damageSurfaces} reason=${frameTimes.damageReason} area=${Math.round(frameTimes.damageArea)}`);
+    // The fields every test reads keep their order and the new one goes last: a parser written
+    // for `reason=… area=…` still matches the line.
+    console.error(`native: damage limited=${frameTimes.damaged ? 1 : 0} rects=${frameTimes.damageRects} reason=${frameTimes.damageReason} area=${Math.round(frameTimes.damageArea)} surfaces=${frameTimes.damageSurfaces}`);
   }
   frameTimes.style = 0;
   frameTimes.startUntil = 0;
