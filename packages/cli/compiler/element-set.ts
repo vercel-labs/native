@@ -36,10 +36,137 @@ interface Literal {
   end: number;
 }
 
-function blankSource(text: string): { code: string; literals: Map<number, Literal> } {
+/** Decodes the escapes a JavaScript string or template can carry, so a tag or HTML source
+ *  written as `"d\u0069v"` is read as the value it has at run time. */
+function decodeLiteral(raw: string): string {
+  let out = "";
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i]!;
+    if (c !== "\\") {
+      out += c;
+      continue;
+    }
+    const d = raw[++i];
+    if (d === undefined) break;
+    switch (d) {
+      case "n": out += "\n"; break;
+      case "r": out += "\r"; break;
+      case "t": out += "\t"; break;
+      case "b": out += "\b"; break;
+      case "f": out += "\f"; break;
+      case "v": out += "\v"; break;
+      case "0": out += "\0"; break;
+      case "\n": break;
+      case "\r": if (raw[i + 1] === "\n") i++; break;
+      case "x": {
+        const hex = raw.slice(i + 1, i + 3);
+        if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+          out += String.fromCharCode(parseInt(hex, 16));
+          i += 2;
+        } else out += "x";
+        break;
+      }
+      case "u": {
+        if (raw[i + 1] === "{") {
+          const close = raw.indexOf("}", i + 2);
+          const hex = close < 0 ? "" : raw.slice(i + 2, close);
+          if (/^[0-9a-fA-F]+$/.test(hex)) {
+            out += String.fromCodePoint(parseInt(hex, 16));
+            i = close;
+          } else out += "u";
+        } else {
+          const hex = raw.slice(i + 1, i + 5);
+          if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+            out += String.fromCharCode(parseInt(hex, 16));
+            i += 4;
+          } else out += "u";
+        }
+        break;
+      }
+      default: out += d;
+    }
+  }
+  return out;
+}
+
+/** The offset after the quoted string at `i`. */
+function skipQuoted(text: string, i: number, quote: string): number {
+  let k = i + 1;
+  while (k < text.length) {
+    if (text[k] === "\\") {
+      k += 2;
+      continue;
+    }
+    if (text[k] === quote) return k + 1;
+    if (text[k] === "\n") return k;
+    k++;
+  }
+  return k;
+}
+
+/** The offset after the template at `i`, substitutions included. */
+function skipTemplate(text: string, i: number): number {
+  let k = i + 1;
+  while (k < text.length) {
+    if (text[k] === "\\") {
+      k += 2;
+      continue;
+    }
+    if (text[k] === "`") return k + 1;
+    if (text[k] === "$" && text[k + 1] === "{") {
+      k = skipBraces(text, k + 2);
+      continue;
+    }
+    k++;
+  }
+  return k;
+}
+
+/** The offset after the `}` matching a substitution whose code starts at `i`. */
+function skipBraces(text: string, i: number): number {
+  let depth = 1;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === "\\") {
+      i += 2;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      i = skipQuoted(text, i, c);
+      continue;
+    }
+    if (c === "`") {
+      i = skipTemplate(text, i);
+      continue;
+    }
+    if (c === "/" && text[i + 1] === "/") {
+      const nl = text.indexOf("\n", i);
+      i = nl < 0 ? text.length : nl;
+      continue;
+    }
+    if (c === "/" && text[i + 1] === "*") {
+      const close = text.indexOf("*/", i + 2);
+      i = close < 0 ? text.length : close + 2;
+      continue;
+    }
+    if (c === "{") depth++;
+    else if (c === "}") {
+      depth--;
+      if (depth === 0) return i + 1;
+    }
+    i++;
+  }
+  return i;
+}
+
+/** A source with comments and string contents blanked, each literal's decoded value by its
+ *  opening quote's offset, and whether a template can name a creating API (its substitutions run
+ *  code this scan does not follow, so such a template makes the set incomplete). */
+function blankSource(text: string): { code: string; literals: Map<number, Literal>; dynamicTemplate: boolean } {
   const out = text.split("");
   const literals = new Map<number, Literal>();
   const n = text.length;
+  let dynamicTemplate = false;
   const blank = (from: number, to: number): void => {
     for (let k = from; k < to && k < n; k++) if (out[k] !== "\n") out[k] = " ";
   };
@@ -60,45 +187,34 @@ function blankSource(text: string): { code: string; literals: Map<number, Litera
       i = end;
       continue;
     }
-    if (c === '"' || c === "'" || c === "`") {
-      let k = i + 1;
-      let closed = false;
-      let substitution = false;
-      while (k < n) {
-        if (text[k] === "\\") {
-          k += 2;
-          continue;
-        }
-        if (c === "`" && text[k] === "$" && text[k + 1] === "{") {
-          substitution = true;
-          break;
-        }
-        if (text[k] === c) {
-          closed = true;
-          break;
-        }
-        if (c !== "`" && text[k] === "\n") break;
-        k++;
+    if (c === "`") {
+      const end = skipTemplate(text, i);
+      const body = text.slice(i, end);
+      // A template's substitutions are code this scan does not follow; a template that mentions
+      // a creating API anywhere (including in its text) keeps the full set.
+      if (/\b(?:createElement|createElementNS|insertAdjacentHTML|parseFromString|createContextualFragment|setHTMLUnsafe|innerHTML|outerHTML|write|writeln)\b/.test(body)) {
+        dynamicTemplate = true;
       }
-      if (substitution) {
-        // Blank the template text before the substitution; the substitution runs as code.
-        blank(i + 1, Math.min(k, n));
-        i = k;
-        continue;
-      }
+      if (!body.includes("${")) literals.set(i, { value: decodeLiteral(body.slice(1, -1)), end });
+      blank(i + 1, Math.max(i + 1, end - 1));
+      i = end;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      const end = skipQuoted(text, i, c);
+      const closed = text[end - 1] === c;
       if (closed) {
-        literals.set(i, { value: text.slice(i + 1, k), end: k + 1 });
-        blank(i + 1, k);
-        i = k + 1;
-        continue;
+        literals.set(i, { value: decodeLiteral(text.slice(i + 1, end - 1)), end });
+        blank(i + 1, end - 1);
+      } else {
+        blank(i + 1, end);
       }
-      blank(i + 1, k);
-      i = k;
+      i = end;
       continue;
     }
     i++;
   }
-  return { code: out.join(""), literals };
+  return { code: out.join(""), literals, dynamicTemplate };
 }
 
 /** The string literal that begins at `pos` (after whitespace), or null. */
@@ -148,10 +264,10 @@ function tagsIn(html: string): string[] {
 /** Scans one source string. `complete` is false when it can name a tag or an HTML source at run
  *  time, including through a value that is not called directly. */
 export function scanElementSet(text: string): { tags: Set<string>; complete: boolean } {
-  const { code, literals } = blankSource(text);
+  const { code, literals, dynamicTemplate } = blankSource(text);
   const tags = new Set<string>();
   const handled = new Map<string, number>();
-  let complete = true;
+  let complete = !dynamicTemplate;
   const mark = (name: string): void => {
     handled.set(name, (handled.get(name) ?? 0) + 1);
   };
@@ -220,9 +336,16 @@ export function scanElementSet(text: string): { tags: Set<string>; complete: boo
   }
   const writes = code.match(/\bdocument\s*\.\s*(?:write|writeln)\b/g)?.length ?? 0;
   if (writes > (handled.get("write") ?? 0) + (handled.get("writeln") ?? 0)) complete = false;
-  // A computed write of an HTML property (element["innerHTML"] = …) is not followed. The
-  // string's contents are blanked in `code`, so this looks at the source text.
-  if (/\[\s*["'](?:inner|outer)HTML["']\s*\]\s*=/.test(text)) complete = false;
+  // Computed accesses with a literal key (document["createElement"], element["innerHTML"]) are
+  // read here from the source text, since the key's contents are blanked in `code`. Escapes are
+  // decoded so an escaped key is caught too.
+  for (const match of text.matchAll(/\[\s*(["'`])((?:\\.|(?!\1)[^\\])*)\1\s*\]/g)) {
+    const key = decodeLiteral(match[2]!);
+    if ((CREATING_PROPERTIES as readonly string[]).includes(key) || key === "innerHTML" || key === "outerHTML") {
+      complete = false;
+      break;
+    }
+  }
 
   return { tags, complete };
 }

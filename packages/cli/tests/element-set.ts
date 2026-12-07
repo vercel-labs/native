@@ -46,8 +46,17 @@ ok("new Option/Image/Audio name their tags", tags("const a = new Option(); const
 ok("a creating API held as a value makes the set incomplete", !complete("const make = document.createElement;"));
 ok("a createElement named in a comment or a string is not a call",
   tags(`// document.createElement("div")\nconst s = "document.createElement('x')";`) === "");
-ok("a createElement inside a template substitution is still scanned",
-  tags("const s = `${document.createElement(\"em\")}`;") === "em");
+ok("a template substitution that creates an element makes the set incomplete",
+  !complete("const s = `${document.createElement(\"em\")}`;"));
+ok("a template literal without a substitution is a literal tag",
+  tags("document.createElement(`div`)") === "div");
+ok("code after a template literal is still scanned",
+  tags("const a = `${x}`; document.createElement(\"div\");") === "div");
+ok("an escaped literal tag is decoded", tags(`document.createElement("d\\u0069v")`) === "div");
+ok("escaped HTML is decoded", tags(`el.innerHTML = "<d\\u0069v>x</d\\u0069v>"`) === "div");
+ok("an escaped MIME type is decoded", tags(`new DOMParser().parseFromString("<p>x</p>", "text/ht\\u006dl")`) === "p");
+ok("a computed creating property makes the set incomplete", !complete(`document["createElement"]("div")`));
+ok("a computed creating property with escapes makes the set incomplete", !complete(`document["cre\\u0061teElement"]("div")`));
 
 const work = mkdtempSync(join(tmpdir(), "native-element-set-"));
 mkdirSync(join(work, "src", "deps"), { recursive: true });
