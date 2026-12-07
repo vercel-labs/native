@@ -1888,6 +1888,23 @@ function installStagedBuild(staged: string, output: string): string | null {
   return held;
 }
 
+/** Moves a runtime data file into its place. The holding directory is under TMPDIR, which can be
+ *  a different filesystem from the output (a bundle on another volume), and a rename across the
+ *  two fails with EXDEV; copying through a temporary file beside the destination works either
+ *  way and lands the file in one step. */
+function moveRuntimeData(from: string, to: string): void {
+  const existing = lstatIfPresent(to);
+  if (existing !== undefined) {
+    if (existing.isSymbolicLink()) die(`refusing to replace ${relative(process.cwd(), to)}: it is a symbolic link`);
+    if (!existing.isFile()) die(`refusing to replace ${relative(process.cwd(), to)}: it is not a regular file`);
+  }
+  const temp = `${to}.native-${process.pid}`;
+  copyFileSync(from, temp);
+  if (existing !== undefined) rmSync(to, { force: true });
+  renameSync(temp, to);
+  rmSync(from, { force: true });
+}
+
 /** Installs the runtime's data files (ICU's icudt78l.dat) where the runtime reads them. On
  *  Linux and Windows that is beside the executable. A macOS bundle may hold only its executable
  *  in Contents/MacOS — codesign refuses a bundle with a data file there ("In subcomponent") — so
@@ -1897,18 +1914,32 @@ function installRuntimeData(held: string, paths: OutputPaths): void {
   for (const name of readdirSync(held)) {
     const from = join(held, name);
     if (paths.bundle === null) {
-      replaceFile(from, join(dirname(paths.executable), name));
+      moveRuntimeData(from, join(dirname(paths.executable), name));
       continue;
     }
     const to = join(paths.resources, name);
     mkdirSync(paths.resources, { recursive: true });
-    replaceFile(from, to);
+    moveRuntimeData(from, to);
     const link = join(dirname(paths.executable), name);
     const existing = lstatIfPresent(link);
     if (existing !== undefined && existing.isSymbolicLink()) continue;
     if (existing !== undefined) rmSync(link, { force: true });
     symlinkSync(relative(dirname(paths.executable), to), link);
   }
+}
+
+/** The names in the bundle's resources that a symbolic link beside the executable points at:
+ *  the runtime's data files an earlier build installed. */
+function installedRuntimeData(paths: OutputPaths): string[] {
+  if (paths.bundle === null) return [];
+  const beside = dirname(paths.executable);
+  const names: string[] = [];
+  for (const name of readdirSync(beside)) {
+    const link = join(beside, name);
+    const held = lstatIfPresent(link);
+    if (held !== undefined && held.isSymbolicLink() && existsSync(join(paths.resources, name))) names.push(name);
+  }
+  return names;
 }
 
 /** Creates the output's directory and checks that it is a real directory, not a symbolic link:
@@ -2060,7 +2091,7 @@ function installBundle(paths: OutputPaths, output: string, title: string, files:
   removeOwnScratch(output);
   if (paths.resources === "") return { count: 0, bytes: 0 };
   let copy: BundleCopy = { count: 0, bytes: 0 };
-  if (files.length > 0) copy = copyBundle(files, paths.resources);
+  if (files.length > 0) copy = copyBundle(files, paths.resources, installedRuntimeData(paths));
   else {
     // An app bundle always has a Resources directory; one whose app has no files leaves it
     // empty, and an earlier build's files don't stay. A Linux build with nothing to bundle has

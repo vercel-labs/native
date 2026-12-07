@@ -146,8 +146,18 @@ export interface BundleCopy {
  * directory is the build's own (the .app's Resources, or the one beside the executable), so
  * anything stale in it goes; a file that can't be read is a build error naming it.
  */
-export function copyBundle(files: readonly BundleFile[], dir: string): BundleCopy {
-  rmSync(dir, { recursive: true, force: true });
+export function copyBundle(files: readonly BundleFile[], dir: string, keep: readonly string[] = []): BundleCopy {
+  // A build replaces the app's own files, but the runtime's data files stay: a symbolic link
+  // beside the executable points at each one, and a page-only build runs no compiler to put it
+  // back. Everything else the earlier build copied is removed.
+  if (existsSync(dir)) {
+    const kept = new Set(keep);
+    for (const name of readdirSync(dir)) {
+      if (!kept.has(name)) rmSync(join(dir, name), { recursive: true, force: true });
+    }
+  } else {
+    mkdirSync(dir, { recursive: true });
+  }
   let bytes = 0;
   for (const file of files) {
     if (!existsSync(file.source)) {

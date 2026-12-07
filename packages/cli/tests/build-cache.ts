@@ -10,6 +10,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BuildCache, changedModules, fastKey, forgetCacheIdentities, moduleName, programIdentity, programKey, programManifest, readBuildRecord, sdkDigest, summarizeModules } from "../compiler/cache.ts";
 import { build, pageDataPath } from "../compiler/build.ts";
+import { copyBundle } from "../compiler/bundle.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -97,6 +98,19 @@ cache!.restore(hit!, restored, join(appDir, ".native", "dev.json"));
 ok("the executable is restored", existsSync(restored));
 ok("the dev tables are restored beside the app", readFileSync(join(appDir, ".native", "dev.json"), "utf8") === '{"page":1}');
 ok("the restored executable runs", readFileSync(restored, "utf8").includes("restored"));
+
+// Replacing a bundle's files keeps the runtime's data files: a symbolic link beside the
+// executable names each one, and a page-only build runs no compiler to put it back.
+const bundleDir = join(work, "bundle");
+mkdirSync(bundleDir, { recursive: true });
+writeFileSync(join(bundleDir, "icudt78l.dat"), "icu data");
+writeFileSync(join(bundleDir, "stale.txt"), "old");
+const asset = join(work, "asset.txt");
+writeFileSync(asset, "new");
+copyBundle([{ source: asset, dest: "asset.txt" }], bundleDir, ["icudt78l.dat"]);
+ok("a bundle rebuild keeps the runtime data file", readFileSync(join(bundleDir, "icudt78l.dat"), "utf8") === "icu data");
+ok("a bundle rebuild removes the file it replaced", !existsSync(join(bundleDir, "stale.txt")));
+ok("a bundle rebuild copies the app's files", readFileSync(join(bundleDir, "asset.txt"), "utf8") === "new");
 
 // Restoring lands a new executable while a dev session still runs the old one: the write
 // goes to a temporary name and is renamed, so a running executable is never written into.
