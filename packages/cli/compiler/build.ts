@@ -19,7 +19,7 @@ import { compileApp, type CompiledApp, type HandlerAttribute, type ScriptFile } 
 import { AssetBundle, assertInsideOutput, clearBundleDir, copyBundle, installRuntimeDataFile, publicDirOf, removeStaleRuntimeLinks, type BundleCopy, type BundleFile } from "./bundle.ts";
 import { workerEntries } from "./worker-entries.ts";
 import { TABLE_FIELDS } from "./fields.ts";
-import { BuildCache, cacheEnabled, fastKey, programIdentity, programKey, programManifest, readBuildRecord, writeBuildRecord, writeManifest, type CacheEntry } from "./cache.ts";
+import { BuildCache, cacheEnabled, fastKey, programIdentity, programKey, programManifest, readBuildRecord, runtimeDataFileNames, writeBuildRecord, writeManifest, type CacheEntry } from "./cache.ts";
 import { findScriptc } from "./scriptc.ts";
 export { findScriptc } from "./scriptc.ts";
 import { PAGE_TABLES_DIR, PAGE_TABLES_FILE } from "../shared/page-tables.ts";
@@ -1917,10 +1917,22 @@ function installRuntimeData(held: string, paths: OutputPaths): void {
   }
 }
 
-/** The runtime data files this output's last build installed, from the build's own record. A
- *  link beside the executable is not proof of anything: a project can plant one. */
-function recordedRuntimeData(appDir: string, output: string): string[] {
-  return readBuildRecord(appDir, output)?.data ?? [];
+/**
+ * The runtime data files a bundle cleanup keeps: the names the compiler's own runtime pack
+ * installs, and only in a bundle that holds them. A macOS bundle keeps ICU's data in
+ * Contents/Resources; on Linux and Windows the data sits beside the executable, so nothing in
+ * the resources directory is runtime data and nothing there is kept. A name is kept only while
+ * it is a regular file: a directory or a symbolic link a project planted must never survive the
+ * clean, whatever a build record says.
+ */
+function preservedRuntimeData(paths: OutputPaths): string[] {
+  if (paths.bundle === null || paths.resources === "") return [];
+  const keep: string[] = [];
+  for (const name of runtimeDataFileNames()) {
+    const held = lstatIfPresent(join(paths.resources, name));
+    if (held !== undefined && held.isFile() && !held.isSymbolicLink()) keep.push(name);
+  }
+  return keep;
 }
 
 /** Creates the output's directory and checks that it is a real directory, not a symbolic link:
@@ -2042,11 +2054,10 @@ function writeAppMetadata(resources: string, info: AppInfo): string | null {
 }
 
 /** Removes the files an earlier build put in the bundle's resources, keeping the runtime's data
- *  files: each one is named by a symbolic link beside the executable (installRuntimeData), and a
- *  page-only build does not run the compiler to install it again. A link whose file is gone is
- *  removed with it. */
-function removeBundleFiles(paths: OutputPaths, appDir: string): void {
-  clearBundleDir(paths.resources, recordedRuntimeData(appDir, paths.executable),
+ *  files: on macOS such a file is a resource in Contents/Resources, and a page-only build does
+ *  not run the compiler to install it again. A link whose file is gone is removed with it. */
+function removeBundleFiles(paths: OutputPaths): void {
+  clearBundleDir(paths.resources, preservedRuntimeData(paths),
     paths.bundle ?? dirname(paths.executable));
   // A link beside the executable that pointed at a data file in the bundle is removed with it.
   removeStaleRuntimeLinks(dirname(paths.executable), paths.resources);
@@ -2056,7 +2067,7 @@ function removeBundleFiles(paths: OutputPaths, appDir: string): void {
  *  that makes it a Finder app, and the requested path as a way to run it. A bundled build also
  *  writes the app's identity and icon. */
 function installBundle(paths: OutputPaths, output: string, title: string, files: readonly BundleFile[],
-  info: AppInfo | null = null, appDir: string = ""): BundleCopy {
+  info: AppInfo | null = null): BundleCopy {
   // Every build path installs files here, including a page-only edit that skipped scriptc. Refuse
   // a symlinked bundle/output path before writing through it, and remove only this output's own
   // scratch directory, left by a build that was killed inside it; another build's scratch is
@@ -2066,14 +2077,14 @@ function installBundle(paths: OutputPaths, output: string, title: string, files:
   if (paths.resources === "") return { count: 0, bytes: 0 };
   let copy: BundleCopy = { count: 0, bytes: 0 };
   if (files.length > 0) {
-    copy = copyBundle(files, paths.resources, recordedRuntimeData(appDir, output),
+    copy = copyBundle(files, paths.resources, preservedRuntimeData(paths),
       paths.bundle ?? dirname(paths.executable));
   }
   else {
     // An app bundle always has a Resources directory; one whose app has no files leaves it
     // empty, and an earlier build's files don't stay. A Linux build with nothing to bundle has
     // no resources directory at all, unless a release build writes its app facts there.
-    removeBundleFiles(paths, appDir);
+    removeBundleFiles(paths);
     if (info !== null) mkdirSync(paths.resources, { recursive: true });
   }
   const icon = info === null ? null : writeAppMetadata(paths.resources, info);
@@ -2116,7 +2127,7 @@ function reuseBuild(cache: BuildCache, entry: CacheEntry, paths: OutputPaths, de
   ensureOutputDir(output);
   cache.restore(entry, output, dev ? devDataPath(appDir) : null);
   writeManifest(appDir, entry.files);
-  const assets = installBundle(paths, output, title, files, info, appDir);
+  const assets = installBundle(paths, output, title, files, info);
   // The entry keeps the page tables a release build reads; writing them into the bundle a build
   // has just made is all a markup edit needs, and this build didn't even parse the page.
   if (!dev && paths.resources !== "") {
@@ -2537,7 +2548,7 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
     if (record !== null && existing !== null && record.program === identity &&
         record.size === existing.size && record.mtimeMs === existing.mtimeMs) {
       progress?.phase("packaging");
-      const assets = installBundle(paths, output, app.title, built.bundle === null ? [] : built.bundle.files, info, appDir);
+      const assets = installBundle(paths, output, app.title, built.bundle === null ? [] : built.bundle.files, info);
       writePageData(paths.resources, app, paths.bundle ?? dirname(output));
       packageRelease(paths, info, release);
       writeManifest(appDir, files);
@@ -2674,7 +2685,7 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
 
   // The app's own files, the page's tables, and the macOS wrapper that makes them a Finder app.
   progress?.phase("packaging");
-  const assets = installBundle(paths, output, app.title, built.bundle === null ? [] : built.bundle.files, info, appDir);
+  const assets = installBundle(paths, output, app.title, built.bundle === null ? [] : built.bundle.files, info);
   if (paths.resources !== "") writePageData(paths.resources, app, paths.bundle ?? dirname(output));
   if (runtimeData !== null) {
     try {

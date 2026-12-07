@@ -10,8 +10,10 @@
 // navigator.serviceWorker (see runtime/updates.ts). Nothing is fetched unless the manifest names
 // an update_url, so the check is opt-in.
 
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { assertInsideOutput } from "./bundle.ts";
 import { Diagnostics } from "./diagnostics.ts";
 import { findAll, parseHtml } from "./html.ts";
 import { PAGE_TABLES_DIR } from "../shared/page-tables.ts";
@@ -100,6 +102,32 @@ export function updateConfigOf(resources: string, htmlPath: string): UpdateConfi
 }
 
 /**
+ * Writes `text` to `file` through a fresh exclusive temporary name in its own directory: a
+ * symbolic link a project planted under a predictable name cannot redirect the write, and the
+ * directory must be a real one that resolves inside `root`, the bundle the file belongs to.
+ */
+function writeExclusive(file: string, text: string, root: string): void {
+  const dir = dirname(file);
+  mkdirSync(dir, { recursive: true });
+  const held = lstatSync(dir);
+  if (held.isSymbolicLink() || !held.isDirectory()) {
+    throw new Error(`native: refusing to write ${file}: ${dir} is not a real directory`);
+  }
+  assertInsideOutput(dir, root);
+  for (let attempt = 0; ; attempt++) {
+    const tmp = join(dir, `.update-${randomUUID()}.tmp`);
+    try {
+      writeFileSync(tmp, text, { flag: "wx" });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST" && attempt < 8) continue;
+      throw error;
+    }
+    renameSync(tmp, file);
+    return;
+  }
+}
+
+/**
  * Writes the update config beside the page's tables in a built bundle, or removes a stale one
  * when the app stops naming an update URL. The write is atomic: a running app reads either the
  * old document or the new.
@@ -111,9 +139,6 @@ export function writeUpdateConfig(resources: string, htmlPath: string): UpdateCo
     rmSync(file, { force: true });
     return null;
   }
-  mkdirSync(dirname(file), { recursive: true });
-  const tmp = file + ".tmp";
-  writeFileSync(tmp, JSON.stringify(config, null, 2) + "\n");
-  renameSync(tmp, file);
+  writeExclusive(file, JSON.stringify(config, null, 2) + "\n", resources);
   return config;
 }

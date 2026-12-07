@@ -220,10 +220,12 @@ export function installRuntimeDataFile(from: string, to: string, root: string): 
   rmSync(from, { force: true });
 }
 
-/** Empties a bundle directory of what an earlier build left there, keeping `keep`. A symbolic
- *  link at `dir` is removed itself, never followed — clearing through one would delete another
- *  directory's files with the builder's permissions — and a real directory must resolve inside
- *  `root`, the build's output, so deletion stays under it. */
+/** Empties a bundle directory of what an earlier build left there, keeping the regular files
+ *  named in `keep`. A symbolic link at `dir` is removed itself, never followed — clearing
+ *  through one would delete another directory's files with the builder's permissions — and a
+ *  real directory must resolve inside `root`, the build's output, so deletion stays under it.
+ *  A kept name is checked too: only a regular file survives, so a planted link or directory
+ *  cannot be carried across a clean under a name the build expected. */
 export function clearBundleDir(dir: string, keep: readonly string[] = [], root: string = dir): void {
   const existing = lstatIfPresent(dir);
   if (existing === null) return;
@@ -238,7 +240,14 @@ export function clearBundleDir(dir: string, keep: readonly string[] = [], root: 
   }
   const kept = new Set(keep);
   for (const name of readdirSync(dir)) {
-    if (!kept.has(name)) removeTree(join(dir, name));
+    // Only a regular file is ever kept: a directory (which could hold a link a later write
+    // follows) or a symbolic link a project planted goes with everything else.
+    if (!kept.has(name)) {
+      removeTree(join(dir, name));
+      continue;
+    }
+    const held = lstatIfPresent(join(dir, name));
+    if (held === null || held.isSymbolicLink() || !held.isFile()) removeTree(join(dir, name));
   }
 }
 

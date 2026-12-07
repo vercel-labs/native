@@ -9,9 +9,10 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { fileURLToPath } from "node:url";
-import { BuildCache, changedModules, fastKey, forgetCacheIdentities, moduleName, programIdentity, programKey, programManifest, readBuildRecord, sdkDigest, summarizeModules, writeBuildRecord } from "../compiler/cache.ts";
+import { BuildCache, changedModules, fastKey, forgetCacheIdentities, moduleName, programIdentity, programKey, programManifest, readBuildRecord, runtimeDataFileNames, sdkDigest, summarizeModules, writeBuildRecord } from "../compiler/cache.ts";
 import { build, pageDataPath, writePageData } from "../compiler/build.ts";
-import { copyBundle, installRuntimeDataFile, removeStaleRuntimeLinks } from "../compiler/bundle.ts";
+import { clearBundleDir, copyBundle, installRuntimeDataFile, removeStaleRuntimeLinks } from "../compiler/bundle.ts";
+import { writeUpdateConfig } from "../compiler/updates.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -232,6 +233,71 @@ if (process.platform !== "win32") {
     `import { writePageData } from ${JSON.stringify(buildUrl)}; writePageData(${JSON.stringify(badPageRes)}, { tables: {} });`],
     { encoding: "utf8" });
   ok("a linked page-tables directory is refused", childRun.status !== 0 && readdirSync(outsideTables).length === 0);
+
+  // A cleanup keeps only the regular files it is told to keep: a directory or a link planted at
+  // a kept name goes with everything else, so a kept name cannot carry a link into a later write.
+  const keepDir = join(work, "keep-dir");
+  mkdirSync(join(keepDir, ".native"), { recursive: true });
+  const keepExternal = join(work, "keep-external.txt");
+  writeFileSync(keepExternal, "external");
+  symlinkSync(keepExternal, join(keepDir, ".native", "update.json.tmp"), "file");
+  writeFileSync(join(keepDir, "icudt78l.dat"), "data");
+  symlinkSync(keepExternal, join(keepDir, "linked.dat"), "file");
+  clearBundleDir(keepDir, [".native", "icudt78l.dat", "linked.dat"], keepDir);
+  ok("a kept name that is a directory is removed",
+    !existsSync(join(keepDir, ".native")) && readFileSync(keepExternal, "utf8") === "external");
+  ok("a kept name that is a link is unlinked",
+    !existsSync(join(keepDir, "linked.dat")) && readFileSync(keepExternal, "utf8") === "external");
+  ok("a kept regular file survives the clean", readFileSync(join(keepDir, "icudt78l.dat"), "utf8") === "data");
+
+  // The update config is written through a fresh exclusive name in a real directory: a planted
+  // update.json.tmp link cannot redirect it, and a linked tables directory is refused.
+  const updateRes = join(work, "update-res");
+  const updateManifest = join(work, "update-app.webmanifest");
+  const updateHtml = join(work, "update-app.html");
+  writeFileSync(updateManifest, JSON.stringify({ name: "Up", version: "2.0.0", update_url: "https://example.com/u.json" }));
+  writeFileSync(updateHtml, `<!doctype html><html><head><link rel="manifest" href="update-app.webmanifest"></head><body></body></html>`);
+  mkdirSync(join(updateRes, ".native"), { recursive: true });
+  const updateOutside = join(work, "update-external.txt");
+  writeFileSync(updateOutside, "external");
+  symlinkSync(updateOutside, join(updateRes, ".native", "update.json.tmp"), "file");
+  const updateConfig = writeUpdateConfig(updateRes, updateHtml);
+  ok("a planted update temp link is not followed", readFileSync(updateOutside, "utf8") === "external");
+  ok("the update config is written",
+    updateConfig !== null && JSON.parse(readFileSync(join(updateRes, ".native", "update.json"), "utf8")).version === "2.0.0");
+
+  const linkedUpdateRes = join(work, "update-linked");
+  mkdirSync(linkedUpdateRes, { recursive: true });
+  const updateOutsideDir = join(work, "update-outside-dir");
+  mkdirSync(updateOutsideDir, { recursive: true });
+  symlinkSync(updateOutsideDir, join(linkedUpdateRes, ".native"), "dir");
+  let updateRefused = false;
+  try {
+    writeUpdateConfig(linkedUpdateRes, updateHtml);
+  } catch {
+    updateRefused = true;
+  }
+  ok("a linked update directory is refused",
+    updateRefused && readdirSync(updateOutsideDir).length === 0);
+
+  // The names a cleanup may keep come from the runtime pack, never a project's build record: the
+  // pack's data list is read for its file names, and a path that climbs out names nothing.
+  const fakePack = join(work, "fake-pack");
+  mkdirSync(fakePack, { recursive: true });
+  writeFileSync(join(fakePack, "runtime-pack.json"), JSON.stringify({ data: [
+    { path: "artifacts/icu/icudt78l.dat" },
+    { path: "../escape.dat" },
+    { path: "nested/other.dat" },
+    { path: "plain.dat" },
+  ] }));
+  const savedPack = process.env["SCRIPTC_RUNTIME_PACK"];
+  process.env["SCRIPTC_RUNTIME_PACK"] = fakePack;
+  forgetCacheIdentities();
+  const packNames = runtimeDataFileNames();
+  if (savedPack === undefined) delete process.env["SCRIPTC_RUNTIME_PACK"];
+  else process.env["SCRIPTC_RUNTIME_PACK"] = savedPack;
+  forgetCacheIdentities();
+  ok("runtime data names are the pack's own files", packNames.join(",") === "icudt78l.dat,other.dat,plain.dat");
 }
 
 // A record rewrite without data names keeps the ones the compile recorded: a later page-only
@@ -387,6 +453,20 @@ cache!.save({
   files: releaseFiles,
 });
 
+// A project's build record cannot name what a bundle keeps: the record's data names are never
+// consulted, and a planted .native directory (holding a link a later update write could follow)
+// does not survive a Linux bundle's clean.
+let plantedResources: string | null = null;
+let plantedOutside = "";
+if (process.platform !== "win32") {
+  plantedResources = output + ".resources";
+  mkdirSync(join(plantedResources, ".native"), { recursive: true });
+  plantedOutside = join(work, "planted-outside.txt");
+  writeFileSync(plantedOutside, "outside");
+  symlinkSync(plantedOutside, join(plantedResources, ".native", "update.json.tmp"), "file");
+  writeBuildRecord(appDir, output, { program, size: 1, mtimeMs: 1, data: [".native", "icudt78l.dat"] });
+}
+
 // A build answered from the cache doesn't run the compiler: the entry's executable is the
 // build's output, the bundle gets the entry's page tables, and the build reports itself cached.
 process.env["NATIVE_CACHE_DIR"] = join(work, "cache");
@@ -397,6 +477,19 @@ ok("build() writes the entry's page tables into the bundle", readFileSync(pageDa
 ok("build() returns the requested output", result.output === output);
 ok("build() records the program its executable compiles", readBuildRecord(appDir, output)?.program === program);
 ok("a build record is kept per output", readBuildRecord(appDir, join(work, "elsewhere")) === null);
+if (plantedResources !== null) {
+  ok("a record's data names cannot keep a planted link",
+    lstatSync(join(plantedResources, ".native", "update.json.tmp"), { throwIfNoEntry: false }) === undefined &&
+    readFileSync(plantedOutside, "utf8") === "outside");
+  const cachedHtml = join(work, "cached-update.html");
+  const cachedManifest = join(work, "cached-update.webmanifest");
+  writeFileSync(cachedManifest, JSON.stringify({ name: "Up", update_url: "https://example.com/u.json" }));
+  writeFileSync(cachedHtml,
+    `<!doctype html><html><head><link rel="manifest" href="cached-update.webmanifest"></head><body></body></html>`);
+  writeUpdateConfig(plantedResources, cachedHtml);
+  ok("an update write after a cached build follows no planted link",
+    readFileSync(plantedOutside, "utf8") === "outside");
+}
 
 // The manifest tells a dev session which modules an edit changed.
 const before = new Map([["src/app.ts", "a"], ["src/gen.ts", "b"], ["src/gone.ts", "c"]]);

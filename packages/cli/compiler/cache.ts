@@ -537,20 +537,21 @@ function packFromManifest(executable: string): string | null {
   }
 }
 
-function runtimePackIdentity(): string {
-  const executable = findScriptc();
+function runtimePackDir(): string | null {
   const named = process.env["SCRIPTC_RUNTIME_PACK"];
-  let dir: string | null = named !== undefined && named !== "" ? named : null;
-  if (dir === null) {
-    // As above: the manifest and its entries live beside the compiler's real file. A wrapper has
-    // no manifest of its own; the compiler it runs does, and that compiler's pack is the one a
-    // build links against.
-    dir = packFromManifest(executable);
-    if (dir === null) {
-      const wrapped = wrappedCompiler(executable);
-      if (wrapped !== null) dir = packFromManifest(wrapped);
-    }
-  }
+  if (named !== undefined && named !== "") return named;
+  // As above: the manifest and its entries live beside the compiler's real file. A wrapper has
+  // no manifest of its own; the compiler it runs does, and that compiler's pack is the one a
+  // build links against.
+  const executable = findScriptc();
+  const fromManifest = packFromManifest(executable);
+  if (fromManifest !== null) return fromManifest;
+  const wrapped = wrappedCompiler(executable);
+  return wrapped === null ? null : packFromManifest(wrapped);
+}
+
+function runtimePackIdentity(): string {
+  const dir = runtimePackDir();
   if (dir === null) return "none";
   let real = dir;
   try {
@@ -573,11 +574,57 @@ function runtimePackIdentity(): string {
   return identity;
 }
 
+/** The runtime data files the pack's own manifest lists (`data[].path`), by pack directory. */
+const runtimeDataNames = new Map<string, string[]>();
+
+/**
+ * The names of the runtime data files the runtime pack a build links against installs beside an
+ * executable (ICU's icudt78l.dat today). These are the compiler's own names: a bundle cleanup
+ * keeps a file only while it is one of them, so a project's build record or a planted link can
+ * never name what survives. A name is the file installed beside the executable, which is the
+ * last path component the pack lists.
+ */
+export function runtimeDataFileNames(): string[] {
+  const dir = runtimePackDir();
+  if (dir === null) return [];
+  let real = dir;
+  try {
+    real = realpathSync(dir);
+  } catch {
+    // The name identifies a pack that is not there; it lists no data.
+  }
+  const remembered = runtimeDataNames.get(real);
+  if (remembered !== undefined) return remembered;
+  let names: string[] = [];
+  for (const file of ["runtime-pack.json", "manifest.json"]) {
+    try {
+      const parsed = JSON.parse(readFileSync(join(real, file), "utf8")) as { data?: unknown };
+      if (!Array.isArray(parsed.data)) continue;
+      const found: string[] = [];
+      for (const entry of parsed.data) {
+        if (entry === null || typeof entry !== "object") continue;
+        const path = (entry as { path?: unknown }).path;
+        if (typeof path !== "string") continue;
+        const parts = path.split(/[\\/]/);
+        if (parts.some((part) => part === "" || part === "." || part === "..")) continue;
+        found.push(parts[parts.length - 1]!);
+      }
+      names = found;
+      break;
+    } catch {
+      // Try the next stamp name.
+    }
+  }
+  runtimeDataNames.set(real, names);
+  return names;
+}
+
 /** Forgets the identities this process remembers: a test that patches a compiler or a pack in
  *  place asks again. A build starts a new process, so it asks anyway. */
 export function forgetCacheIdentities(): void {
   compilerIdentities.clear();
   runtimePackIdentities.clear();
+  runtimeDataNames.clear();
   wrappedCompilers.clear();
   compilerVersions.clear();
 }
@@ -942,8 +989,9 @@ export interface BuildRecord {
   /** How long the compile that wrote it took, in milliseconds: the next build's progress
    *  estimate. Absent on records written before it was kept. */
   scriptcMs?: number;
-  /** The runtime data files the build installed (ICU's icudt78l.dat). The only source of truth
-   *  for what a later build may keep: a link beside the executable proves nothing. */
+  /** The runtime data files the build installed (ICU's icudt78l.dat), as a record of what the
+   *  build did. The bundle cleanup does not take names from here — a project can write this file
+   *  — but from the runtime pack (see runtimeDataFileNames). */
   data?: string[];
 }
 
