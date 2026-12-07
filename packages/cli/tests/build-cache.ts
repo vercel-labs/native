@@ -554,5 +554,21 @@ const forcedRelease = await build(example, releaseOut, false, true);
 ok("NATIVE_NO_CACHE=1 runs scriptc again", forcedRelease.scriptcMs > 0);
 delete process.env["NATIVE_NO_CACHE"];
 
+// Cached runtime data counts against the cache's size cap: an entry whose data alone is larger
+// than the cap is evicted rather than left to push the cache past it.
+const bigData = join(work, "icudt-big.dat");
+writeFileSync(bigData, Buffer.alloc(2 * 1024 * 1024, 1));
+const bigFast = `${current}-big-data`;
+const savedCap = process.env["NATIVE_CACHE_MAX_MB"];
+process.env["NATIVE_CACHE_MAX_MB"] = "1";
+try {
+  cache!.save({ key: programKey(current, new Map([["src/app.ts", "e"]])), fast: bigFast, out: output, dev: false,
+    bin: fakeBin, data: [bigData], summary: "", stderr: "", diagnostics: "", files: new Map() });
+  ok("cached runtime data counts against the cache cap", cache!.lookupFast(bigFast) === null);
+} finally {
+  if (savedCap === undefined) delete process.env["NATIVE_CACHE_MAX_MB"];
+  else process.env["NATIVE_CACHE_MAX_MB"] = savedCap;
+}
+
 process.exitCode = failed > 0 ? 1 : 0;
 if (failed > 0) console.error(`${failed} check(s) failed`);

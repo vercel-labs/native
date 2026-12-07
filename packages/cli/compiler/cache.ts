@@ -782,9 +782,14 @@ export class BuildCache {
       if (!entry.dev && entry.pageData !== undefined && entry.pageData !== null) copyFileSync(entry.pageData, join(temp, PAGE_TABLES_FILE));
       // The runtime's data files (ICU's icudt78l.dat) are as much a part of the build as its
       // executable: an Intl program answered from this entry needs them beside it again.
+      let dataBytes = 0;
       if (entry.data !== undefined && entry.data.length > 0) {
         mkdirSync(join(temp, "data"), { recursive: true });
-        for (const file of entry.data) copyFileSync(file, join(temp, "data", basename(file)));
+        for (const file of entry.data) {
+          const dest = join(temp, "data", basename(file));
+          copyFileSync(file, dest);
+          dataBytes += statSync(dest).size;
+        }
       }
       const meta = {
         schema: SCHEMA,
@@ -793,6 +798,7 @@ export class BuildCache {
         out: entry.out,
         dev: entry.dev,
         bytes: statSync(join(temp, "bin")).size,
+        dataBytes,
         program: entry.program === undefined ? "" : entry.program,
         summary: entry.summary,
         diagnostics: entry.diagnostics,
@@ -880,8 +886,8 @@ export class BuildCache {
         const dir = join(this.entryDir, bucket, name);
         try {
           const path = join(dir, "meta.json");
-          const meta = JSON.parse(readFileSync(path, "utf8")) as { bytes?: number };
-          const size = (meta.bytes ?? 0) + 4096;
+          const meta = JSON.parse(readFileSync(path, "utf8")) as { bytes?: number; dataBytes?: number };
+          const size = (meta.bytes ?? 0) + (meta.dataBytes ?? 0) + 4096;
           total += size;
           entries.push({ dir, size, at: statSync(path).mtimeMs });
         } catch {
