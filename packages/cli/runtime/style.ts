@@ -551,14 +551,14 @@ function hasOne(anchor: Element, comb: number, body: string, onSubject: boolean 
       return false;
     }
     if (comb === COMB_CHILD) {
-      for (const k of anchor.kids) if (k instanceof Element && at(k)) return true;
+      for (const k of anchor.kids) if (k instanceof Element && k.pseudoKind === P.PE_NONE && at(k)) return true;
       return false;
     }
     let found = false;
     const walk = (n: Node): void => {
       if (found) return;
       for (const k of n.kids) {
-        if (!(k instanceof Element)) continue;
+        if (!(k instanceof Element) || k.pseudoKind !== P.PE_NONE) continue;
         if (at(k)) { found = true; return; }
         walk(k);
       }
@@ -592,6 +592,9 @@ function hasOne(anchor: Element, comb: number, body: string, onSubject: boolean 
   const walk = (n: Node): void => {
     if (found) return;
     if (n instanceof Element) {
+      // A box a pseudo-element generated is not a child of the tree: `:has()` looks at the
+      // element's own descendants, and an empty ::before would make every `:has(:empty)` true.
+      if (n.pseudoKind !== P.PE_NONE) return;
       if (tryAt(n)) { found = true; return; }
       for (const kid of n.kids) walk(kid);
     }
@@ -603,7 +606,7 @@ function hasOne(anchor: Element, comb: number, body: string, onSubject: boolean 
 /** Whether `el` or anything below it matches `f`. */
 function subtreeMatches(el: Element, f: (c: Element) => boolean): boolean {
   if (f(el)) return true;
-  for (const kid of el.kids) if (kid instanceof Element && subtreeMatches(kid, f)) return true;
+  for (const kid of el.kids) if (kid instanceof Element && kid.pseudoKind === P.PE_NONE && subtreeMatches(kid, f)) return true;
   return false;
 }
 
