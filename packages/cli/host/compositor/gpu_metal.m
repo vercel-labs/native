@@ -525,8 +525,37 @@ void gpu_metal_set_stage_texture(GpuMetal *m, void *texture) {
   m->stageTexture = (__bridge id<MTLTexture>)texture;
 }
 
+/** Packs the scene's transform, clip and gradient-stop tables into the frame ring slot and answers
+ *  the buffer holding them (with their offsets), or nil when the ring cannot hold them. */
 static id<MTLBuffer> gpu_tables(GpuMetal *m, const GpuScene *scene, NSUInteger *xformOff,
-                                NSUInteger *clipOff, NSUInteger *stopOff);
+                                NSUInteger *clipOff, NSUInteger *stopOff) {
+  *xformOff = 0;
+  *clipOff = 0;
+  *stopOff = 0;
+  size_t tableBytes = sizeof(GpuTransform) * (size_t)scene->transform_count +
+                      sizeof(GpuClip) * (size_t)scene->clip_count;
+  if (gpu_ring_reserve(m, gpu_align16(m->ringCursor) + gpu_align16(tableBytes)) == nil) return nil;
+  id<MTLBuffer> tableBuf = gpu_ring_alloc(m, sizeof(GpuTransform) * (size_t)scene->transform_count, xformOff);
+  if (tableBuf == nil) return nil;
+  memcpy((unsigned char *)tableBuf.contents + *xformOff, scene->transforms,
+         sizeof(GpuTransform) * (size_t)scene->transform_count);
+  if (gpu_ring_alloc(m, sizeof(GpuClip) * (size_t)scene->clip_count, clipOff) == nil) return nil;
+  // The slot's buffer may have been replaced by the allocations above; bind the current one.
+  tableBuf = m->ring[(NSUInteger)m->ringSlot];
+  memcpy((unsigned char *)tableBuf.contents + *clipOff, scene->clips,
+         sizeof(GpuClip) * (size_t)scene->clip_count);
+  if (scene->stop_count > 0) {
+    if (gpu_ring_alloc(m, sizeof(GpuGradientStop) * (size_t)scene->stop_count, stopOff) == nil) {
+      return nil;
+    }
+    tableBuf = m->ring[(NSUInteger)m->ringSlot];
+    memcpy((unsigned char *)tableBuf.contents + *stopOff, scene->stops,
+           sizeof(GpuGradientStop) * (size_t)scene->stop_count);
+  }
+
+  return tableBuf;
+}
+
 static int gpu_encode_draws(GpuMetal *m, const GpuScene *scene, id<MTLCommandBuffer> cb,
                             id<MTLBuffer> tableBuf, NSUInteger xformOff, NSUInteger clipOff,
                             NSUInteger stopOff, float view[2], id<MTLRenderCommandEncoder> enc);
@@ -909,28 +938,9 @@ int gpu_metal_draw_scene(GpuMetal *m, const GpuScene *scene, int target, int pw,
   m->lastHeight = ph;
 
   // The indirection tables and the instance runs all live in the current ring slot.
-  NSUInteger xformOff = 0, clipOff = 0;
-  size_t tableBytes = sizeof(GpuTransform) * (size_t)scene->transform_count +
-                      sizeof(GpuClip) * (size_t)scene->clip_count;
-  if (gpu_ring_reserve(m, gpu_align16(m->ringCursor) + gpu_align16(tableBytes)) == nil) return 0;
-  id<MTLBuffer> tableBuf = gpu_ring_alloc(m, sizeof(GpuTransform) * (size_t)scene->transform_count, &xformOff);
+  NSUInteger xformOff = 0, clipOff = 0, stopOff = 0;
+  id<MTLBuffer> tableBuf = gpu_tables(m, scene, &xformOff, &clipOff, &stopOff);
   if (tableBuf == nil) return 0;
-  memcpy((unsigned char *)tableBuf.contents + xformOff, scene->transforms,
-         sizeof(GpuTransform) * (size_t)scene->transform_count);
-  if (gpu_ring_alloc(m, sizeof(GpuClip) * (size_t)scene->clip_count, &clipOff) == nil) return 0;
-  // The slot's buffer may have been replaced by the allocations above; bind the current one.
-  tableBuf = m->ring[(NSUInteger)m->ringSlot];
-  memcpy((unsigned char *)tableBuf.contents + clipOff, scene->clips,
-         sizeof(GpuClip) * (size_t)scene->clip_count);
-  NSUInteger stopOff = 0;
-  if (scene->stop_count > 0) {
-    if (gpu_ring_alloc(m, sizeof(GpuGradientStop) * (size_t)scene->stop_count, &stopOff) == nil) {
-      return 0;
-    }
-    tableBuf = m->ring[(NSUInteger)m->ringSlot];
-    memcpy((unsigned char *)tableBuf.contents + stopOff, scene->stops,
-           sizeof(GpuGradientStop) * (size_t)scene->stop_count);
-  }
 
   id<MTLTexture> tex = nil;
   id<CAMetalDrawable> drawable = nil;

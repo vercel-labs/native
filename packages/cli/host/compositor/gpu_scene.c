@@ -817,7 +817,8 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
     SceneClipCurve *q = &rounds.c[rounds.n++];
     memset(q, 0, sizeof(*q));
     q->x = cl->x; q->y = cl->y; q->w = cl->w; q->h = cl->h;
-    for (int i = 0; i < 8; i++) q->radii[i] = cl->radii[i] > 0.0f ? cl->radii[i] : (float)cl->r;
+    // Per corner as the walk resolved them: a zero is a square corner, not the uniform radius.
+    for (int i = 0; i < 8; i++) q->radii[i] = cl->radii[i];
   }
   int clip = gpu_scene_clip_curves(s, cx0, cy0, cx1, cy1, &rounds);
   if (clip < 0) return 0;

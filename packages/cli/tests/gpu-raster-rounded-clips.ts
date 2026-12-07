@@ -48,11 +48,17 @@ html, body { margin: 0; width: ${W}px; height: ${H}px; background: #f7f8fa;
 #corners { position: absolute; left: 160px; top: 180px; width: 160px; height: 80px;
   border-radius: 24px 4px 24px 4px; overflow: hidden;
   background-image: linear-gradient(#662244, #ccaa88); }
+/* One rounded corner and three square ones: a zero radius stays square, it is not the clipping
+   radius. The square corners keep their content. */
+#square { position: absolute; left: 240px; top: 180px; width: 96px; height: 40px;
+  border-radius: 24px 0 0 0; overflow: hidden;
+  background-image: linear-gradient(#224466, #66ccaa); }
 </style></head><body>
 <div id="card"><span class="title">Card title</span></div>
 <div id="art"><img src="stripes.png" alt=""></div>
 <div id="nested"><div id="inner"></div></div>
 <div id="corners"></div>
+<div id="square"></div>
 </body></html>`);
 writeFileSync(join(dir, "app.ts"), "console.log('ready');\n");
 
