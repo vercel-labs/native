@@ -12137,12 +12137,18 @@ int32_t host_damage_can_merge(const uint8_t *serials, size_t n, const uint8_t *r
   return 1;
 }
 
+/** Whether the display list the painter last recorded is a damage-limited one: it holds only the
+ *  regions that frame painted, not the page, so it can't be composited as a whole frame. */
+static int g_list_partial = 0;
+
+void host_set_list_partial(int32_t partial) { g_list_partial = partial != 0; }
+
 /** Whether the host's display list holds the whole frame: a headless run with no compositor
  *  patches the picture its last full frame left, and a damaged frame's list holds only its
  *  regions, so a transform-only frame can't be composited from it. */
 int32_t host_frame_list_whole(void) {
   if (g_view == nil && !(headless_live() && window_compositing())) return g_head_pic_damaged ? 0 : 1;
-  return 1;
+  return g_list_partial ? 0 : 1;
 }
 
 /** Whether a headless run composites every frame it presents the way the window does, into a

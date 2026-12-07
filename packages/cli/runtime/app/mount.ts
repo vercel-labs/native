@@ -56,7 +56,7 @@ import { clearRegistrations, registerCustomProperty } from "../registered.ts";
 import { setFlushLayoutHook } from "../layout-flush-hook.ts";
 import { audioFrameHook } from "../audio-hook.ts";
 import { endFrame, frameClock, frameTimes } from "../frame-times.ts";
-import { hostDamageReference, hostLayerCount } from "../host.ts";
+import { hostDamageReference, hostLayerCount, hostSetListPartial } from "../host.ts";
 import { beginDamageFrame, computeDamage, damage, damageVerify, endDamageFrame } from "../paint-damage.ts";
 
 // The offset queries read layout through the dom module, so they are wired in once every module
@@ -726,6 +726,7 @@ export function paintPage(): void {
   // A snapshot paints the page as it stands, so a subtree a change restyled is styled first.
   styleSubtrees(takeStyleRoots());
   paintRoot(document.documentElement);
+  hostSetListPartial(0);
   dirty.paint = false;
   clearPaintDamage();
 }
@@ -860,12 +861,14 @@ export function frame(): void {
     }
     if (damage.full) {
       paintRoot(root);
+      hostSetListPartial(0);
     } else {
       if (damageVerify.on) {
         paintRootReference(root);
         hostDamageReference(viewport.w, viewport.h);
       }
       paintRootDamage(root, damage.rects);
+      hostSetListPartial(1);
     }
     if (frameTimes.on) {
       frameTimes.paint += performance.now() - painted;
@@ -913,6 +916,7 @@ export function frame(): void {
       damage.reason = "composite";
       damage.rects = moved;
       paintRootDamage(root, moved);
+      hostSetListPartial(1);
       endDamageFrame();
       dirty.paint = false;
       clearPaintDamage();
@@ -927,6 +931,7 @@ export function frame(): void {
       }
     } else {
       paintRoot(root);
+      hostSetListPartial(0);
       axGeometryDirty();
       if (frameTimes.on) {
         frameTimes.paint += performance.now() - painted;

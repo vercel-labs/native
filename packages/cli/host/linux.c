@@ -6263,6 +6263,10 @@ int32_t host_damage_can_merge(const uint8_t *serials, size_t n, const uint8_t *r
  *  from it, and paints what it moved over the picture instead. */
 int32_t host_frame_list_whole(void) { return g_pic_damaged ? 0 : 1; }
 
+/** The damage-limited-list flag the runtime sets is the macOS compositor's alone (see
+ *  host_frame_list_whole there); this host tracks the same state with g_pic_damaged. */
+void host_set_list_partial(int32_t partial) { (void)partial; }
+
 int32_t host_verify_damage(const uint8_t *rects, size_t n, double width, double height) {
   parse_damage_rects(rects, n);
   if (g_verify_px == NULL) {
