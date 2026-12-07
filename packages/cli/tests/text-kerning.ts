@@ -102,7 +102,8 @@ const out = `${r.stdout}\n${r.stderr}`;
 // The default sans's expected widths are DejaVu Sans's. Another system font is a different run
 // of the same checks, so the sans checks only run where fontconfig resolves that family.
 const fan = spawnSync("fc-match", ["--format=%{family}", "sans-serif"], { encoding: "utf8" });
-const hasDejaVuSans = fan.status === 0 && fan.stdout.includes("DejaVu Sans");
+const fanFamily = fan.status === 0 && typeof fan.stdout === "string" ? fan.stdout.trim() : "";
+const hasDejaVuSans = fanFamily.split(",")[0].trim() === "DejaVu Sans";
 
 let failed = 0;
 function check(name: string, ok: boolean, detail = ""): void {
@@ -118,7 +119,7 @@ for (const [id, , text, want] of RUNS) {
 }
 for (const [id, , text, want] of SANS_RUNS) {
   if (!hasDejaVuSans) {
-    console.log(`ok   ${id} "${text}" is skipped (sans-serif is not DejaVu Sans here)`);
+    console.log(`ok   ${id} "${text}" is skipped (sans-serif resolves to ${fanFamily === "" ? "nothing" : fanFamily}, not DejaVu Sans)`);
     continue;
   }
   const match = out.match(new RegExp(`^${id}=([0-9.]+)$`, "m"));

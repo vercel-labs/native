@@ -6474,12 +6474,22 @@ static CGPathRef round_path(double x, double y, double w, double h, const double
   if (w < 0) w = 0;
   if (h < 0) h = 0;
   double tlx = r[0], tly = r[1], trx = r[2], trY = r[3], brx = r[4], bry = r[5], blx = r[6], bly = r[7];
-  if (tlx < 0) tlx = 0; if (tly < 0) tly = 0;
-  if (trx < 0) trx = 0; if (trY < 0) trY = 0;
-  if (brx < 0) brx = 0; if (bry < 0) bry = 0;
-  if (blx < 0) blx = 0; if (bly < 0) bly = 0;
-  if (tlx > w) tlx = w; if (trx > w) trx = w; if (brx > w) brx = w; if (blx > w) blx = w;
-  if (tly > h) tly = h; if (trY > h) trY = h; if (bry > h) bry = h; if (bly > h) bly = h;
+  if (tlx < 0) tlx = 0;
+  if (tly < 0) tly = 0;
+  if (trx < 0) trx = 0;
+  if (trY < 0) trY = 0;
+  if (brx < 0) brx = 0;
+  if (bry < 0) bry = 0;
+  if (blx < 0) blx = 0;
+  if (bly < 0) bly = 0;
+  if (tlx > w) tlx = w;
+  if (trx > w) trx = w;
+  if (brx > w) brx = w;
+  if (blx > w) blx = w;
+  if (tly > h) tly = h;
+  if (trY > h) trY = h;
+  if (bry > h) bry = h;
+  if (bly > h) bly = h;
   // The circle-to-cubic magic constant: a quarter arc's control points sit this far along.
   static const double k = 0.5522847498307936;
   CGMutablePathRef p = CGPathCreateMutable();

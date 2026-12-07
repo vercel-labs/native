@@ -27,7 +27,7 @@ const PAGE = `<!doctype html>
 </body></html>`;
 
 const SCRIPT = `
-const out = [];
+const out: string[] = [];
 const put = (k: string, v: string) => out.push(k + "=" + v);
 // Every value a colour field takes, and what its value reads back as.
 const values: string[] = [
@@ -81,9 +81,12 @@ if (r.status !== 0) throw new Error(`render failed\n${r.stderr}`);
 const line = (r.stdout + r.stderr).split("\n").find((l) => l.startsWith("OUT ")) ?? "";
 const got = line.replace(/^OUT /, "");
 const field = (name: string): string => {
+  // The first field has no "|" in front of it; every other one does, and the boundary keeps
+  // "t1" from matching inside "xt1".
   const at = got.indexOf("|" + name + "=");
-  if (at < 0) return "";
-  const start = at + name.length + 2;
+  const start = at >= 0 ? at + name.length + 2
+    : got.startsWith(name + "=") ? name.length + 1 : -1;
+  if (start < 0) return "";
   const end = got.indexOf("|", start);
   return got.slice(start, end < 0 ? got.length : end);
 };

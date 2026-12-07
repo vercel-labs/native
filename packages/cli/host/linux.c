@@ -4925,8 +4925,14 @@ static void add_round_path(cairo_t *cr, double x, double y, double w, double h, 
   double trx = r[2] < 0 ? 0 : r[2], try_ = r[3] < 0 ? 0 : r[3];
   double brx = r[4] < 0 ? 0 : r[4], bry = r[5] < 0 ? 0 : r[5];
   double blx = r[6] < 0 ? 0 : r[6], bly = r[7] < 0 ? 0 : r[7];
-  if (tlx > w) tlx = w; if (trx > w) trx = w; if (brx > w) brx = w; if (blx > w) blx = w;
-  if (tly > h) tly = h; if (try_ > h) try_ = h; if (bry > h) bry = h; if (bly > h) bly = h;
+  if (tlx > w) tlx = w;
+  if (trx > w) trx = w;
+  if (brx > w) brx = w;
+  if (blx > w) blx = w;
+  if (tly > h) tly = h;
+  if (try_ > h) try_ = h;
+  if (bry > h) bry = h;
+  if (bly > h) bly = h;
   static const double k = 0.5522847498307936;
   cairo_new_path(cr);
   cairo_move_to(cr, x + tlx, y);

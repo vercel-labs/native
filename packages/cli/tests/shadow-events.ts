@@ -80,8 +80,8 @@ function probe(): void {
   const inner2 = root2.querySelector("#inner2")!;
   let closedDoc = "";
   let closedRoot = "";
-  document.addEventListener("cl2", (e: Event) => { closedDoc = (e.target as any).localName + "/" + e.composedPath().length; });
-  root2.addEventListener("cl2", (e: Event) => { closedRoot = (e.target as any).localName + "/" + e.composedPath().length; });
+  document.addEventListener("cl2", (e: Event) => { closedDoc = (e.target as Element).localName + "/" + e.composedPath().length; });
+  root2.addEventListener("cl2", (e: Event) => { closedRoot = (e.target as Element).localName + "/" + e.composedPath().length; });
   const cc = new Event("cl2", { bubbles: true, composed: true });
   inner2.dispatchEvent(cc);
   log.push("closed-doc " + closedDoc + " closed-root " + closedRoot
