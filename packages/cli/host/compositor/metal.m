@@ -82,16 +82,15 @@ typedef struct {
 @interface MtBackend : NSObject
 @property(nonatomic, strong) id<MTLDevice> device;
 @property(nonatomic, strong) id<MTLCommandQueue> queue;
-// Every pipeline shader_manifest.h names, in the manifest's order, built with the same
-// descriptors the build captured.
-@property(nonatomic, strong) NSMutableArray<id<MTLRenderPipelineState>> *pipelines;
+// Every pipeline shader_manifest.h names, in the manifest's order. A slot holds its pipeline
+// once something has asked for it and NSNull until then: the quad pipeline every frame draws with
+// is built at startup, and the rest when the first frame that uses them asks. Untyped: a slot
+// that holds NSNull would not go in a typed array.
+@property(nonatomic, strong) NSMutableArray *pipelines;
+// The library the pipelines are built from, kept so one can be made on demand.
+@property(nonatomic, strong) id<MTLLibrary> library;
 // The manifest's "quad" pipeline, the one every layer draws with.
 @property(nonatomic, strong) id<MTLRenderPipelineState> quadPipeline;
-@property(nonatomic, strong) id<MTLRenderPipelineState> maskPipeline;
-@property(nonatomic, strong) id<MTLRenderPipelineState> blurPipeline;
-@property(nonatomic, strong) id<MTLRenderPipelineState> backdropPipeline;
-// The manifest's "canvas_sdf" pipeline, which draws a 2D canvas's shapes.
-@property(nonatomic, strong) id<MTLRenderPipelineState> sdfPipeline;
 // The command buffer each canvas texture's last batch was drawn with, so a readback waits for it.
 @property(nonatomic, strong) NSMutableDictionary *canvasWrites;
 // The texture sets an in-place bitmap blur runs through (mt_blur_rgba), a few of them: a page that
@@ -164,6 +163,10 @@ static int mt_present_stage(MtBackend *m, MtStage *s);
 static MtBackend *impl_of(CompBackend *b) {
   return (__bridge MtBackend *)b->impl;
 }
+
+/** One of the manifest's pipelines, built the first time a pass asks for it (defined below). */
+static id<MTLRenderPipelineState> mt_pipeline_at(MtBackend *m, int at);
+static id<MTLRenderPipelineState> mt_pipeline_named(MtBackend *m, const char *name);
 
 static void mt_end_frame(MtBackend *m) {
   if (m.encoder != nil) {
@@ -474,7 +477,9 @@ int mt_surface_draw_masked(CompBackend *backend, int content, int mask, CompRect
                            const CompMatrix *matrix, float opacity) {
   if (backend == NULL) return 0;
   MtBackend *m = (__bridge MtBackend *)backend->impl;
-  if (m == nil || m.surfaceEncoder == nil || m.maskPipeline == nil) return 0;
+  if (m == nil || m.surfaceEncoder == nil) return 0;
+  id<MTLRenderPipelineState> pipeline = mt_pipeline_named(m, "mask");
+  if (pipeline == nil) return 0;
   id<MTLTexture> ct = mt_texture(m, content);
   id<MTLTexture> mt = mt_texture(m, mask);
   if (ct == nil || mt == nil || src.w <= 0 || src.h <= 0) return 0;
@@ -488,7 +493,7 @@ int mt_surface_draw_masked(CompBackend *backend, int content, int mask, CompRect
   u.view[0] = (float)m.surfaceWidth;
   u.view[1] = (float)m.surfaceHeight;
   u.tint[0] = u.tint[1] = u.tint[2] = u.tint[3] = 1.0f;
-  [m.surfaceEncoder setRenderPipelineState:m.maskPipeline];
+  [m.surfaceEncoder setRenderPipelineState:pipeline];
   [m.surfaceEncoder setVertexBytes:&u length:sizeof(u) atIndex:0];
   [m.surfaceEncoder setFragmentBytes:&u length:sizeof(u) atIndex:0];
   [m.surfaceEncoder setFragmentTexture:ct atIndex:0];
@@ -518,7 +523,7 @@ void mt_surface_end(CompBackend *backend) {
 int mt_mask_composite_available(CompBackend *backend) {
   if (backend == NULL) return 0;
   MtBackend *m = (__bridge MtBackend *)backend->impl;
-  return m != nil && m.maskPipeline != nil;
+  return mt_pipeline_named(m, "mask") != nil;
 }
 
 /**
@@ -531,9 +536,11 @@ int mt_draw_quad_masked(CompBackend *backend, int content, int mask, CompRect sr
   if (backend == NULL) return 0;
   MtBackend *m = (__bridge MtBackend *)backend->impl;
   if (m == nil) return 0;
+  if (m.encoder == nil) return 0;
+  id<MTLRenderPipelineState> pipeline = mt_pipeline_named(m, "mask");
   id<MTLTexture> ct = mt_texture(m, content);
   id<MTLTexture> mt = mt_texture(m, mask);
-  if (m.encoder == nil || m.maskPipeline == nil || ct == nil || mt == nil || opacity <= 0.0f ||
+  if (pipeline == nil || ct == nil || mt == nil || opacity <= 0.0f ||
       src.w <= 0 || src.h <= 0) {
     return 0;
   }
@@ -549,7 +556,7 @@ int mt_draw_quad_masked(CompBackend *backend, int content, int mask, CompRect sr
   u.tint[0] = u.tint[1] = u.tint[2] = u.tint[3] = 1.0f;
   [m.encoder setVertexBytes:&u length:sizeof(u) atIndex:0];
   [m.encoder setFragmentBytes:&u length:sizeof(u) atIndex:0];
-  [m.encoder setRenderPipelineState:m.maskPipeline];
+  [m.encoder setRenderPipelineState:pipeline];
   [m.encoder setFragmentTexture:ct atIndex:0];
   [m.encoder setFragmentTexture:mt atIndex:1];
   MTLScissorRect scissor = {0, 0, (NSUInteger)m.width, (NSUInteger)m.height};
@@ -595,7 +602,9 @@ int mt_tex_blur(CompBackend *backend, id<MTLTexture> src, id<MTLTexture> tmp, id
                 double sigma, int taps) {
   if (backend == NULL) return 0;
   MtBackend *m = (__bridge MtBackend *)backend->impl;
-  if (m == nil || m.blurPipeline == nil || src == nil || tmp == nil || dst == nil) return 0;
+  if (m == nil || src == nil || tmp == nil || dst == nil) return 0;
+  id<MTLRenderPipelineState> pipeline = mt_pipeline_named(m, "blur");
+  if (pipeline == nil) return 0;
   id<MTLCommandBuffer> cb = [m.queue commandBuffer];
   if (cb == nil) return 0;
   for (int pass = 0; pass < 2; pass++) {
@@ -623,7 +632,7 @@ int mt_tex_blur(CompBackend *backend, id<MTLTexture> src, id<MTLTexture> tmp, id
     u.blur[0] = pass == 0 ? 0.0f : 1.0f;
     u.blur[1] = (float)taps;
     mt_blur_kernel(&u, sigma, taps);
-    [enc setRenderPipelineState:m.blurPipeline];
+    [enc setRenderPipelineState:pipeline];
     [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
     [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
     [enc setFragmentTexture:from atIndex:0];
@@ -768,7 +777,9 @@ int mt_blur_rgba(CompBackend *b, uint8_t *pixels, int w, int h, int stride, doub
                  double sigmaY) {
   if (b == NULL || pixels == NULL || w <= 0 || h <= 0 || stride < w * 4) return 0;
   MtBackend *m = (__bridge MtBackend *)b->impl;
-  if (m == nil || m.blurPipeline == nil || m.quadPipeline == nil) return 0;
+  if (m == nil || m.quadPipeline == nil) return 0;
+  id<MTLRenderPipelineState> blur = mt_pipeline_named(m, "blur");
+  if (blur == nil) return 0;
   if (!isfinite(sigmaX) || !isfinite(sigmaY)) return 0;
   if (sigmaX < 0.0) sigmaX = 0.0;
   if (sigmaY < 0.0) sigmaY = 0.0;
@@ -848,17 +859,17 @@ int mt_blur_rgba(CompBackend *b, uint8_t *pixels, int w, int h, int stride, doub
   if (fx > 1 || fy > 1) {
     double smallX = (double)fx, smallY = (double)fy;
     if (!mt_encode_resample(cb, set.fullA, set.smallA, m.quadPipeline) ||
-        !mt_encode_blur(cb, set.smallA, set.smallB, m.blurPipeline, 0, sigmaX / smallX,
+        !mt_encode_blur(cb, set.smallA, set.smallB, blur, 0, sigmaX / smallX,
                         mt_blur_reach(sigmaX / smallX)) ||
-        !mt_encode_blur(cb, set.smallB, set.smallA, m.blurPipeline, 1, sigmaY / smallY,
+        !mt_encode_blur(cb, set.smallB, set.smallA, blur, 1, sigmaY / smallY,
                         mt_blur_reach(sigmaY / smallY)) ||
         !mt_encode_resample(cb, set.smallA, set.fullB, m.quadPipeline))
       return 0;
     result = set.fullB;
   } else {
-    if (!mt_encode_blur(cb, set.fullA, set.fullB, m.blurPipeline, 0, sigmaX,
+    if (!mt_encode_blur(cb, set.fullA, set.fullB, blur, 0, sigmaX,
                         mt_blur_reach(sigmaX)) ||
-        !mt_encode_blur(cb, set.fullB, set.fullA, m.blurPipeline, 1, sigmaY,
+        !mt_encode_blur(cb, set.fullB, set.fullA, blur, 1, sigmaY,
                         mt_blur_reach(sigmaY)))
       return 0;
     result = set.fullA;
@@ -983,7 +994,8 @@ int mt_backdrop_blur(CompBackend *b, CompRect rect, const CompRect *clip,
     // The chain names this colour step before its blur, and CSS applies filter functions in order:
     // colour the region the blur is about to spread rather than the blurred result, which is a
     // different picture wherever the backdrop has a gradient or an edge.
-    if (m.backdropPipeline == nil) {
+    id<MTLRenderPipelineState> backdrop = mt_pipeline_named(m, "backdrop");
+    if (backdrop == nil) {
       mt_pass_resume(m);
       return 0;
     }
@@ -1017,7 +1029,7 @@ int mt_backdrop_blur(CompBackend *b, CompRect rect, const CompRect *clip,
     pu.tint[0] = pu.tint[1] = pu.tint[2] = pu.tint[3] = 1.0f;
     MTBackdropColor pcm;
     mt_backdrop_color(&pcm, pre_color);
-    [enc setRenderPipelineState:m.backdropPipeline];
+    [enc setRenderPipelineState:backdrop];
     [enc setVertexBytes:&pu length:sizeof(pu) atIndex:0];
     [enc setFragmentBytes:&pu length:sizeof(pu) atIndex:0];
     [enc setFragmentBytes:&pcm length:sizeof(pcm) atIndex:1];
@@ -1115,7 +1127,8 @@ int mt_backdrop_blur(CompBackend *b, CompRect rect, const CompRect *clip,
     cm.clipRadii[i][0] = rc->r * (float)sw / (float)rect.w;
     cm.clipRadii[i][1] = rc->r * (float)sh / (float)rect.h;
   }
-  [m.encoder setRenderPipelineState:m.backdropPipeline != nil ? m.backdropPipeline : m.quadPipeline];
+  id<MTLRenderPipelineState> backdrop = mt_pipeline_named(m, "backdrop");
+  [m.encoder setRenderPipelineState:backdrop != nil ? backdrop : m.quadPipeline];
   [m.encoder setVertexBytes:&u length:sizeof(u) atIndex:0];
   [m.encoder setFragmentBytes:&u length:sizeof(u) atIndex:0];
   [m.encoder setFragmentBytes:&cm length:sizeof(cm) atIndex:1];
@@ -1664,8 +1677,9 @@ int mt_canvas_batch(CompBackend *b, int dst, int src, int clear, const MtSdfShap
   pass.colorAttachments[0].loadAction = clear ? MTLLoadActionClear : MTLLoadActionLoad;
   pass.colorAttachments[0].storeAction = MTLStoreActionStore;
   pass.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+  id<MTLRenderPipelineState> sdf = count > 0 ? mt_pipeline_named(m, "canvas_sdf") : nil;
   id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
-  if (count > 0 && m.sdfPipeline == nil) {
+  if (count > 0 && sdf == nil) {
     // No pipeline for the shapes: the caller draws them on the CPU instead.
     [enc endEncoding];
     return 0;
@@ -1675,7 +1689,7 @@ int mt_canvas_batch(CompBackend *b, int dst, int src, int clear, const MtSdfShap
                                                  length:(NSUInteger)count * sizeof(MtSdfShape)
                                                 options:MTLResourceStorageModeShared];
     float view[2] = {(float)width, (float)height};
-    [enc setRenderPipelineState:m.sdfPipeline];
+    [enc setRenderPipelineState:sdf];
     [enc setVertexBuffer:buffer offset:0 atIndex:0];
     [enc setVertexBytes:view length:sizeof(view) atIndex:1];
     [enc setFragmentBuffer:buffer offset:0 atIndex:0];
@@ -1711,52 +1725,67 @@ static const CompBackendVTable MT_VT = {
     mt_draw_quad, mt_backdrop_blur, mt_fill_rect, mt_readback, mt_present, mt_destroy,
 };
 
+/** One of the manifest's pipelines, built the first time a frame asks for it. A nil answer means
+ *  the manifest has no such pipeline or the GPU refused it, and the caller falls back to the CPU
+ *  path that pass has. */
+static id<MTLRenderPipelineState> mt_pipeline_at(MtBackend *m, int at) {
+  @synchronized (m) {
+    if (at < 0 || (NSUInteger)at >= m.pipelines.count) return nil;
+    id slot = m.pipelines[(NSUInteger)at];
+    if (slot != [NSNull null]) return slot;
+    if (m.library == nil) return nil;
+    NSError *error = nil;
+    MTLRenderPipelineDescriptor *pd = native_shader_descriptor(m.library, &kNativeShaderPipelines[at]);
+    id<MTLRenderPipelineState> state = [m.device newRenderPipelineStateWithDescriptor:pd error:&error];
+    if (state == nil) {
+      fprintf(stderr, "native: the compositor's %s Metal pipeline did not build (%s)\n",
+              kNativeShaderPipelines[at].name,
+              error == nil ? "unknown error" : [[error description] UTF8String]);
+    }
+    m.pipelines[(NSUInteger)at] = state != nil ? state : [NSNull null];
+    return state;
+  }
+}
+
+/** The manifest's pipeline named `name`, built now if this is the first frame to ask for it. */
+static id<MTLRenderPipelineState> mt_pipeline_named(MtBackend *m, const char *name) {
+  if (m == nil) return nil;
+  return mt_pipeline_at(m, native_shader_pipeline_index(name));
+}
+
 /** Builds every pipeline the manifest names from `library`. A library can open on an OS whose GPU
  *  compiler cannot load its AIR (one captured on a newer Mac records that Mac's AIR version), and
  *  the pipeline is where that shows; the app then compiles the shaders from source instead.
- *  Answers NO with `error` set. */
-static BOOL mt_build_pipelines(MtBackend *m, id<MTLLibrary> library, NSError **error) {
-  // Every pipeline the manifest names, from the descriptors the build captured: a captured
-  // library holds every function the shaders declare, so the mask pass's function is there too.
-  // The textures hold premultiplied alpha, so a quad's source is taken as it is.
-  NSMutableArray<id<MTLRenderPipelineState>> *pipelines =
-      [NSMutableArray arrayWithCapacity:NATIVE_SHADER_PIPELINE_COUNT];
-  for (size_t i = 0; i < NATIVE_SHADER_PIPELINE_COUNT; i++) {
-    MTLRenderPipelineDescriptor *pd = native_shader_descriptor(library, &kNativeShaderPipelines[i]);
-    id<MTLRenderPipelineState> state = [m.device newRenderPipelineStateWithDescriptor:pd error:error];
-    if (state == nil) {
-      if (mt_debug()) fprintf(stderr, "native: the compositor's %s Metal pipeline did not build\n",
-                              kNativeShaderPipelines[i].name);
-      return NO;
-    }
-    [pipelines addObject:state];
-  }
-  m.pipelines = pipelines;
+ *  Answers NO with `error` set. Only the quad pipeline, which every frame draws with, is built
+ *  here: a page's blur, mask, canvas or GPU-raster pipelines are made by the frame that first
+ *  uses them, so a page that never asks for them never pays for them at startup. */
+static BOOL mt_build_startup_pipelines(MtBackend *m, id<MTLLibrary> library, NSError **error) {
   int quad = native_shader_pipeline_index("quad");
   if (quad < 0) {
     fprintf(stderr, "native: shader_manifest.h has no quad pipeline\n");
     return NO;
   }
-  m.quadPipeline = m.pipelines[(NSUInteger)quad];
-  int mask = native_shader_pipeline_index("mask");
-  if (mask < 0) {
-    fprintf(stderr, "native: shader_manifest.h has no mask pipeline\n");
+  // Every slot starts unbuilt; the lazy builder fills one the first time a pass asks for it.
+  NSMutableArray *pipelines = [NSMutableArray arrayWithCapacity:NATIVE_SHADER_PIPELINE_COUNT];
+  for (size_t i = 0; i < NATIVE_SHADER_PIPELINE_COUNT; i++) [pipelines addObject:[NSNull null]];
+  m.pipelines = pipelines;
+  m.library = library;
+  MTLRenderPipelineDescriptor *pd = native_shader_descriptor(library, &kNativeShaderPipelines[quad]);
+  id<MTLRenderPipelineState> state = [m.device newRenderPipelineStateWithDescriptor:pd error:error];
+  if (state == nil) {
+    fprintf(stderr, "native: the compositor's quad Metal pipeline did not build\n");
     return NO;
   }
-  m.maskPipeline = m.pipelines[(NSUInteger)mask];
-  // The blur pass and the backdrop draw are pipelines like any other, so they come from the same
-  // manifest (and the build's capture archives them with it).
-  int blur = native_shader_pipeline_index("blur");
-  m.blurPipeline = blur >= 0 ? m.pipelines[(NSUInteger)blur] : nil;
-  int backdrop = native_shader_pipeline_index("backdrop");
-  m.backdropPipeline = backdrop >= 0 ? m.pipelines[(NSUInteger)backdrop] : nil;
-  int sdf = native_shader_pipeline_index("canvas_sdf");
-  if (sdf >= 0) m.sdfPipeline = m.pipelines[(NSUInteger)sdf];
+  m.pipelines[(NSUInteger)quad] = state;
+  m.quadPipeline = state;
   return YES;
 }
 
 static CompBackend *mt_backend_with_layer(void *layer) {
-  id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+  // A window's layer already made the device when the window opened: the same one draws its
+  // frames, so a second MTLCreateSystemDefaultDevice only costs its setup.
+  id<MTLDevice> device = layer != NULL ? ((__bridge CAMetalLayer *)layer).device : nil;
+  if (device == nil) device = MTLCreateSystemDefaultDevice();
   if (device == nil) return NULL;
   MtBackend *m = [[MtBackend alloc] init];
   m.device = device;
@@ -1781,7 +1810,7 @@ static CompBackend *mt_backend_with_layer(void *layer) {
   } else {
     fprintf(stderr, "native: this build has no precompiled Metal shaders; compiling them when the app starts\n");
   }
-  if (library != nil && !mt_build_pipelines(m, library, &error)) {
+  if (library != nil && !mt_build_startup_pipelines(m, library, &error)) {
     // A library that opens can still be unusable here: the runtime compiler records the Mac that
     // built it, and an older macOS cannot load that AIR when the pipeline is built. Compile the
     // source instead, which is the same fallback a library that did not open takes.
@@ -1800,7 +1829,7 @@ static CompBackend *mt_backend_with_layer(void *layer) {
               error == nil ? "unknown error" : [[error description] UTF8String]);
       return NULL;
     }
-    if (!mt_build_pipelines(m, library, &error)) {
+    if (!mt_build_startup_pipelines(m, library, &error)) {
       fprintf(stderr, "native: the compositor's Metal pipelines did not build: %s\n",
               error == nil ? "unknown error" : [[error description] UTF8String]);
       return NULL;
@@ -1859,7 +1888,7 @@ id<MTLTexture> mt_backend_texture(CompBackend *b, int tex) {
 
 id<MTLRenderPipelineState> mt_backend_pipeline(CompBackend *b, const char *name) {
   MtBackend *m = b != NULL ? impl_of(b) : nil;
-  int at = native_shader_pipeline_index(name);
-  if (m == nil || at < 0 || (NSUInteger)at >= m.pipelines.count) return nil;
-  return m.pipelines[(NSUInteger)at];
+  // The GPU raster path asks for its pipelines as it sets itself up, so one that is still unbuilt
+  // is made here, on the frame that first draws through it.
+  return mt_pipeline_named(m, name);
 }
