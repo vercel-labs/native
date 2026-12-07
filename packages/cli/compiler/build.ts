@@ -2530,9 +2530,14 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
       writePageData(paths.resources, app);
       packageRelease(paths, info, release);
       writeManifest(appDir, files);
+      // Signing a macOS build is part of publishing it and changes the executable's mtime. The
+      // record names the file the next build looks for, so it is written again here: a stale one
+      // sends every later page edit through a full compile. The compile time it carries stays.
+      const published = statSync(output);
+      writeBuildRecord(appDir, output, { program: identity, size: published.size, mtimeMs: published.mtimeMs });
       const nativeMs = built.frontEndMs + (performance.now() - t0);
       progress?.finish();
-      report(paths.bundle ?? output, existing.size, summaryOf(app), nativeMs, "skipped", assets);
+      report(paths.bundle ?? output, published.size, summaryOf(app), nativeMs, "skipped", assets);
       return { output, resources: paths.resources, assets, nativeMs, scriptcMs: 0, cached: false, app };
     }
   }
