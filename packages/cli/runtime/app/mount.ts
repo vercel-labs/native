@@ -5,7 +5,7 @@ import { DocumentType, HTMLElement, adoptImageSource, adoptMediaSource, HTMLInpu
 import { setDocumentMode } from "../quirk.ts";
 import { setPageCharset } from "../dom.ts";
 import { clearPaintDamage, layoutEpoch, stateUsage, takeStyleRoots, paintMarkTrace } from "../invalidation.ts";
-import { computeStyles, restyleSubtree, containerStale, disableCompiledSheet, resetCompiledText, setCompiledSheetOff, resetCounterStyles, resetDeviceMetrics, resetDisabledSheets, resetAppendedSubtreeCheck, refreshTextRunDependence, setFontFeatures, setFontPalettes, setFontVariations, tables, takeStartingDirty } from "../style.ts";
+import { computeStyles, styleProf, restyleSubtree, containerStale, disableCompiledSheet, resetCompiledText, setCompiledSheetOff, resetCounterStyles, resetDeviceMetrics, resetDisabledSheets, resetAppendedSubtreeCheck, refreshTextRunDependence, setFontFeatures, setFontPalettes, setFontVariations, tables, takeStartingDirty } from "../style.ts";
 import { absolutePosition, layoutRoot, viewport, scrollIntoView, snapAfterLayout } from "../layout.ts";
 import { resetMeasureCache } from "../layout/box-model.ts";
 import { resetBreakCache } from "../layout/inline.ts";
@@ -973,6 +973,37 @@ export function flushStyleAndLayout(): void {
     flushStyleAndLayoutInner();
   } finally {
     flushingLayout = false;
+    if (process.env.NATIVE_STYLE_PROFILE !== undefined && styleProf.nodes > 0) {
+      const r = (v: number) => Math.round(v * 100) / 100;
+      console.error("native: styleprof nodes=" + styleProf.nodes + " rules=" + styleProf.rules +
+        " customMaps=" + styleProf.customMaps + " textRuns=" + styleProf.textRuns +
+        " pre=" + r(styleProf.preMs) + " setup=" + r(styleProf.setupMs) + " dyn=" + r(styleProf.dynMs) + " carriers=" + r(styleProf.carriersMs) + " reset=" + r(styleProf.resetMs) + " customs=" + r(styleProf.customsMs) +
+        " cascade=" + r(styleProf.cascadeMs) + " dyncalls=" + styleProf.dynCalls + " dyncand=" + styleProf.dynCand + " dynrules=" + styleProf.dynRules + " dynix=" + r(styleProf.dynIndexMs) + " dyntok=" + r(styleProf.dynTokensMs) + " dynloop=" + r(styleProf.dynLoopMs) + " dynnames=" + styleProf.dynNames + " dyncls=" + r(styleProf.dynClassMs) + " dynfilt=" + r(styleProf.dynFilterMs) + " dynhits=" + styleProf.dynHits + " dynsiguniq=" + styleProf.dynSigUniq + " core=" + r(styleProf.coreMs) + " resolve=" + r(styleProf.coreMs - styleProf.setupMs - styleProf.dynMs - styleProf.carriersMs - styleProf.resetMs - styleProf.customsMs - styleProf.cascadeMs) + " rest=" + r(styleProf.restMs));
+      styleProf.nodes = 0;
+      styleProf.rules = 0;
+      styleProf.customMaps = 0;
+      styleProf.textRuns = 0;
+      styleProf.preMs = 0;
+      styleProf.setupMs = 0;
+      styleProf.dynMs = 0;
+      styleProf.carriersMs = 0;
+      styleProf.resetMs = 0;
+      styleProf.customsMs = 0;
+      styleProf.cascadeMs = 0;
+      styleProf.restMs = 0;
+      styleProf.resolveMs = 0;
+      styleProf.coreMs = 0;
+      styleProf.dynCalls = 0;
+      styleProf.dynCand = 0;
+      styleProf.dynRules = 0;
+      styleProf.dynIndexMs = 0;
+      styleProf.dynTokensMs = 0;
+      styleProf.dynLoopMs = 0;
+      styleProf.dynNames = 0;
+      styleProf.dynClassMs = 0;
+      styleProf.dynFilterMs = 0;
+      styleProf.dynHits = 0;
+    }
   }
 }
 

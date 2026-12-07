@@ -730,7 +730,10 @@ let dynIndexFor: number[] | null = null;
 /** The document mode the index was built for: a quirks document folds names. */
 let dynIndexQuirks = false;
 let dynByClass: Map<string, number[]> = new Map();
-let dynNoClass: number[] = [];
+/** The classless rules by the tag they name ("" for a universal one): a call reads its own tag's
+ *  list and the universal one instead of every classless rule. */
+let dynNoClassByTag: Map<string, number[]> = new Map();
+let dynNoClassUniversal: number[] = [];
 let dynSeen: Int32Array = new Int32Array(0);
 let dynStamp = 0;
 let dynCandidates: number[] = [];
@@ -745,13 +748,25 @@ function dynIndex(): void {
   dynIndexFor = dynRules;
   dynIndexQuirks = fold;
   dynByClass = new Map();
-  dynNoClass = [];
+  dynNoClassByTag = new Map();
+  dynNoClassUniversal = [];
   dynSeen = new Int32Array(dynRules.length);
   dynStamp = 0;
+  // An answer is only right for the table it was found in.
+  dynAnswers = new Map();
   for (let i = 0; i < dynRules.length; i++) {
     const classes = tables.ruleClasses[dynRules[i]];
     if (classes.length === 0) {
-      dynNoClass.push(i);
+      const tag = tables.dynTags[i];
+      if (tag === "") dynNoClassUniversal.push(i);
+      else {
+        let list = dynNoClassByTag.get(tag);
+        if (list === undefined) {
+          list = [];
+          dynNoClassByTag.set(tag, list);
+        }
+        list.push(i);
+      }
       continue;
     }
     for (let c = 0; c < classes.length; c++) {
@@ -773,23 +788,74 @@ function addCandidate(i: number): void {
   dynCandidates.push(i);
 }
 
+/** What a dynamic-rule call answered for one (tag, id, classes, shadow, quirks) key: the rules
+ *  that fit, split by the box that takes them. A page that builds a list of alike rows asks the
+ *  same question once per row, and the answer is the same for every row. */
+interface DynAnswer {
+  rules: number[];
+  before: number[];
+  after: number[];
+  placeholder: number[];
+  marker: number[];
+  carriers: Map<number, number[]>;
+  states: number;
+}
+
+/** The answers by key, cleared when the rule table or the document's quirks mode changes. */
+let dynAnswers: Map<string, DynAnswer> = new Map();
+
 function resolveDynamicRules(el: Element): void {
   // Rules from the compiled selector table whose tag and id fit this element. Classes and
   // pseudo-states stay per-rule conditions, exactly as at build time.
+  const dprof = process.env.NATIVE_STYLE_PROFILE !== undefined;
+  const dt0 = dprof ? performance.now() : 0;
   dynIndex();
+  if (dprof) { const t = performance.now(); styleProf.dynIndexMs += t - dt0; }
   dynStamp++;
+  styleProf.dynCalls++;
+  const names = el.classList.tokens();
+  const fold = isQuirks();
+  // A document's author rules style the document's own elements, not a shadow tree's: the rules
+  // that tree's sheets carry are matched when the sheet is read (see selectorFitsSheet).
+  const inShadow = shadowRootOf(el) !== null;
+  // Everything a rule's fitness depends on, and nothing else: elements that share a key take the
+  // same answer, and building the key is cheaper than the scan.
+  let key = el.localName + "\u0001" + el.id.length + ":" + el.id + "\u0001";
+  for (let k = 0; k < names.length; k++) {
+    key += (k === 0 ? "" : " ") + (fold ? names[k].toLowerCase() : names[k]);
+  }
+  if (inShadow) key += "\u0001s";
+  const known = dynAnswers.get(key);
+  if (known !== undefined) {
+    el.rules = known.rules;
+    el.sensitiveStates = known.states;
+    el.setPseudoRules(P.PE_BEFORE, known.before);
+    el.setPseudoRules(P.PE_AFTER, known.after);
+    el.setPseudoRules(P.PE_PLACEHOLDER, known.placeholder);
+    for (const [pseudo, list] of known.carriers) el.setCarrierRules(pseudo, list);
+    el.markerRules = known.marker;
+    if (el.markerPseudo !== null) el.markerPseudo.rules = known.marker;
+    el.rulesStale = false;
+    el.carriersDone = true;
+    styleProf.dynHits++;
+    return;
+  }
   const candidates = dynCandidates;
   candidates.length = 0;
   // A rule that names no class can match on its tag or id alone; one that names classes is
   // reached through the classes the element actually has.
-  for (let i = 0; i < dynNoClass.length; i++) addCandidate(dynNoClass[i]);
-  const names = el.classList.tokens();
-  const fold = isQuirks();
+  for (let i = 0; i < dynNoClassUniversal.length; i++) addCandidate(dynNoClassUniversal[i]);
+  const tagList = dynNoClassByTag.get(el.localName);
+  if (tagList !== undefined) for (let i = 0; i < tagList.length; i++) addCandidate(tagList[i]);
+  if (dprof) { const t = performance.now(); styleProf.dynTokensMs += t - dt0; }
+  styleProf.dynNames += names.length;
+  const tTok = dprof ? performance.now() : 0;
   for (let k = 0; k < names.length; k++) {
     const list = dynByClass.get(fold ? names[k].toLowerCase() : names[k]);
     if (list === undefined) continue;
     for (let i = 0; i < list.length; i++) addCandidate(list[i]);
   }
+  if (dprof) { styleProf.dynClassMs += performance.now() - tTok; }
   const rules: number[] = [];
   const before: number[] = [];
   const after: number[] = [];
@@ -797,9 +863,8 @@ function resolveDynamicRules(el: Element): void {
   const placeholder: number[] = [];
   const carriers = new Map<number, number[]>();
   let states = 0;
-  // A document's author rules style the document's own elements, not a shadow tree's: the rules
-  // that tree's sheets carry are matched when the sheet is read (see selectorFitsSheet).
-  const inShadow = shadowRootOf(el) !== null;
+  styleProf.dynCand += candidates.length;
+  const tFilt = dprof ? performance.now() : 0;
   for (let c = 0; c < candidates.length; c++) {
     const i = candidates[c];
     const tag = tables.dynTags[i];
@@ -826,6 +891,16 @@ function resolveDynamicRules(el: Element): void {
     }
     states |= tables.ruleStates[r];
   }
+  if (dprof) { styleProf.dynFilterMs += performance.now() - tFilt; }
+  styleProf.dynRules += rules.length;
+  if (dprof) {
+    const t = performance.now();
+    styleProf.dynLoopMs += t - dt0;
+  }
+  const answer: DynAnswer = { rules, before, after, placeholder, marker, carriers, states };
+  if (dynAnswers.size >= 8192) dynAnswers = new Map();
+  dynAnswers.set(key, answer);
+  styleProf.dynSigUniq = dynAnswers.size;
   el.rules = rules;
   el.sensitiveStates = states;
   el.setPseudoRules(P.PE_BEFORE, before);
@@ -1108,6 +1183,14 @@ function checkRegistered(out: Map<string, string>, parent: Map<string, string> |
  */
 /** The map a subtree with no custom properties of its own shares: nothing writes to it. */
 const EMPTY_CUSTOMS: Map<string, string> = new Map();
+
+/** Counters for NATIVE_STYLE_PROFILE: what a style pass did per node. */
+export const styleProf = { nodes: 0, rules: 0, customMaps: 0, textRuns: 0,
+  preMs: 0, resetMs: 0, customsMs: 0, cascadeMs: 0, restMs: 0,
+  dynMs: 0, carriersMs: 0, setupMs: 0, resolveMs: 0, coreMs: 0,
+  dynCalls: 0, dynCand: 0, dynRules: 0,
+  dynIndexMs: 0, dynTokensMs: 0, dynLoopMs: 0,
+  dynNames: 0, dynClassMs: 0, dynFilterMs: 0, dynSigUniq: 0, dynHits: 0 };
 
 function collectCustoms(el: Element, runtime: RuntimeMatch[], parent: Node | null,
   animated: Map<string, string> | null = null): Map<string, string> {
@@ -2375,7 +2458,21 @@ export function computeStyles(el: Node, parent: Node | null): void {
  * the subtree needs a pass.
  */
 function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
+  const profOn = process.env.NATIVE_STYLE_PROFILE !== undefined;
+  const t0 = profOn ? performance.now() : 0;
+  const out = computeStyleCoreInner(el, parent);
+  if (profOn) styleProf.coreMs += performance.now() - t0;
+  return out;
+}
+
+function computeStyleCoreInner(el: Node, parent: Node | null): PrepassNode | null {
   frameTimes.styled++;
+  const profOn = process.env.NATIVE_STYLE_PROFILE !== undefined;
+  const t0 = profOn ? performance.now() : 0;
+  let tPrev = t0;
+  styleProf.nodes++;
+  if (el.isTextNode) styleProf.textRuns++;
+  else if (el instanceof Element) styleProf.rules += el.rules.length;
   // Any value this pass writes can change a font run, so the remembered one is dropped here
   // rather than compared property by property on every font lookup.
   el.featValid = false;
@@ -2415,15 +2512,19 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
       counterState.clear();
     }
   }
+  if (profOn) { const t = performance.now(); styleProf.setupMs += t - tPrev; tPrev = t; }
   if (el.rulesStale && el instanceof Element) resolveDynamicRules(el);
+  if (profOn) { const t = performance.now(); styleProf.dynMs += t - tPrev; tPrev = t; }
   // A compiled pseudo rule that only starts matching at runtime gets its carrier box here, and
   // every pass rechecks the dynamic table, since a class or state can start matching at any time.
   // A generated box is never a carrier's parent, so carriers don't sync carriers.
   if (el instanceof Element && el.pseudoKind === P.PE_NONE) syncCarriers(el);
+  if (profOn) { const t = performance.now(); styleProf.carriersMs += t - tPrev; tPrev = t; }
   // The container sizes this pass reads are recorded again by the queries that read them, so a
   // layout that changes one of them can tell the answers are out of date (see containerStale).
   el.qUsedW = -1;
   el.qUsedH = -1;
+  if (profOn) { const t = performance.now(); styleProf.preMs += t - tPrev; tPrev = t; }
   const sv = el.sv;
   const su = el.su;
   // A text node lays out the data it has now; a flex run may then fold it into a sibling.
@@ -2437,6 +2538,7 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
       su[p] = INITIAL_U[p];
     }
   }
+  if (profOn) { const t = performance.now(); styleProf.resetMs += t - tPrev; tPrev = t; }
   // A colour's computed form inherits with its value, so a child reads back what its parent set.
   if (el instanceof Element) {
     if (el.colorForm !== null) el.colorForm.clear();
@@ -2485,7 +2587,10 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
     // before custom properties resolve, so `--derived: var(--value)` and `color: var(--value)`
     // both see the animated value in this pass.
     const animated = animatedCustoms(el);
+    if (profOn) { const t = performance.now(); styleProf.customsMs += t - tPrev; tPrev = t; }
     el.cprops = collectCustoms(el, runtime, parent, animated);
+    if (el.cprops !== EMPTY_CUSTOMS) styleProf.customMaps++;
+    if (profOn) { const t = performance.now(); styleProf.customsMs += t - tPrev; tPrev = t; }
     // The cascade, in order: normal rules, the inline style's normal declarations, important
     // rules, then the inline style's important declarations (which beat author !important).
     // Runtime sheets are later in the document than the compiled ones, so their rules apply
@@ -2515,6 +2620,7 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
       for (const d of waiting) applyText(el, d.prop, d.value, parent, d.important, d.author);
       flushingCurrent = false;
     }
+    if (profOn) { const t = performance.now(); styleProf.cascadeMs += t - tPrev; tPrev = t; }
     // currentColor: on `color` itself it is the inherited colour, and elsewhere the element's own.
     if (sv[P.P_COLOR] === -1) sv[P.P_COLOR] = parent !== null ? parent.sv[P.P_COLOR] : 0x000000ff;
     if (sv[P.P_BACKGROUND_COLOR] === -1) sv[P.P_BACKGROUND_COLOR] = sv[P.P_COLOR];
