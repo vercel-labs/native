@@ -1858,13 +1858,16 @@ function removeOwnedDebugSymbols(output: string): void {
 }
 
 /** Publishes a finished build from its private scratch directory: the executable takes the
- *  requested path, the runtime data files sit beside it, and a debug-symbol bundle takes the
- *  executable's name. Nothing else in the directory is published; the scratch is removed. */
-function installStagedBuild(staged: string, output: string): void {
+ *  requested path, a debug-symbol bundle takes the executable's name, and the runtime data files
+ *  go to a holding directory the caller installs once the bundle exists. Nothing else in the
+ *  directory is published; the scratch is removed. */
+function installStagedBuild(staged: string, output: string): string | null {
   const dir = dirname(staged);
   const name = basename(staged);
   replaceFile(staged, output);
   let publishedSymbols = false;
+  // Runtime data (ICU's icudt78l.dat) waits here until the bundle's resources exist.
+  let held: string | null = null;
   for (const entry of readdirSync(dir)) {
     // Only the executable, its debug symbols and the runtime's data files are published; an
     // interrupted or older compiler's IR stays in the scratch and is removed with it.
@@ -1873,11 +1876,39 @@ function installStagedBuild(staged: string, output: string): void {
     if (entry === `${name}.dSYM`) {
       publishDebugSymbols(from, `${output}.dSYM`, output);
       publishedSymbols = true;
-    } else replaceFile(from, join(dirname(output), entry));
+      continue;
+    }
+    if (held === null) held = mkdtempSync(join(tmpdir(), "native-data-"));
+    copyFileSync(from, join(held, entry));
+    rmSync(from, { force: true });
   }
   // A release build has no symbols; do not leave an earlier dev build's bundle behind.
   if (!publishedSymbols) removeOwnedDebugSymbols(output);
   rmSync(dir, { recursive: true, force: true });
+  return held;
+}
+
+/** Installs the runtime's data files (ICU's icudt78l.dat) where the runtime reads them. On
+ *  Linux and Windows that is beside the executable. A macOS bundle may hold only its executable
+ *  in Contents/MacOS — codesign refuses a bundle with a data file there ("In subcomponent") — so
+ *  there the file is a resource in Contents/Resources and a relative symbolic link beside the
+ *  executable keeps the path the runtime opens. */
+function installRuntimeData(held: string, paths: OutputPaths): void {
+  for (const name of readdirSync(held)) {
+    const from = join(held, name);
+    if (paths.bundle === null) {
+      replaceFile(from, join(dirname(paths.executable), name));
+      continue;
+    }
+    const to = join(paths.resources, name);
+    mkdirSync(paths.resources, { recursive: true });
+    replaceFile(from, to);
+    const link = join(dirname(paths.executable), name);
+    const existing = lstatIfPresent(link);
+    if (existing !== undefined && existing.isSymbolicLink()) continue;
+    if (existing !== undefined) rmSync(link, { force: true });
+    symlinkSync(relative(dirname(paths.executable), to), link);
+  }
 }
 
 /** Creates the output's directory and checks that it is a real directory, not a symbolic link:
@@ -1998,6 +2029,24 @@ function writeAppMetadata(resources: string, info: AppInfo): string | null {
   return writeIcns(png, join(resources, "AppIcon.icns")) ? "AppIcon" : null;
 }
 
+/** Removes the files an earlier build put in the bundle's resources, keeping the runtime's data
+ *  files: each one is named by a symbolic link beside the executable (installRuntimeData), and a
+ *  page-only build does not run the compiler to install it again. A link whose file is gone is
+ *  removed with it. */
+function removeBundleFiles(paths: OutputPaths): void {
+  if (!existsSync(paths.resources)) return;
+  const beside = dirname(paths.executable);
+  for (const name of readdirSync(paths.resources)) {
+    const link = join(beside, name);
+    const held = lstatIfPresent(link);
+    if (held !== undefined && held.isSymbolicLink()) {
+      if (existsSync(link)) continue;
+      rmSync(link, { force: true });
+    }
+    rmSync(join(paths.resources, name), { recursive: true, force: true });
+  }
+}
+
 /** Puts the app's own files in place: the bundle beside the executable, the macOS wrapper
  *  that makes it a Finder app, and the requested path as a way to run it. A bundled build also
  *  writes the app's identity and icon. */
@@ -2016,7 +2065,7 @@ function installBundle(paths: OutputPaths, output: string, title: string, files:
     // An app bundle always has a Resources directory; one whose app has no files leaves it
     // empty, and an earlier build's files don't stay. A Linux build with nothing to bundle has
     // no resources directory at all, unless a release build writes its app facts there.
-    rmSync(paths.resources, { recursive: true, force: true });
+    removeBundleFiles(paths);
     if (info !== null) mkdirSync(paths.resources, { recursive: true });
   }
   const icon = info === null ? null : writeAppMetadata(paths.resources, info);
@@ -2605,9 +2654,11 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   }
 
   // The compiler wrote the executable (and any runtime data file) into this output's scratch
-  // directory. Publish exactly those, then drop the scratch; nothing of another build is touched.
+  // directory. Publish the executable and keep the data files until the bundle exists, then
+  // drop the scratch; nothing of another build is touched.
+  let runtimeData: string | null = null;
   try {
-    installStagedBuild(stagedOutput, output);
+    runtimeData = installStagedBuild(stagedOutput, output);
   } finally {
     removeOwnScratch(output);
   }
@@ -2616,6 +2667,13 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   progress?.phase("packaging");
   const assets = installBundle(paths, output, app.title, built.bundle === null ? [] : built.bundle.files, info);
   if (paths.resources !== "") writePageData(paths.resources, app);
+  if (runtimeData !== null) {
+    try {
+      installRuntimeData(runtimeData, paths);
+    } finally {
+      rmSync(runtimeData, { recursive: true, force: true });
+    }
+  }
   // A release build is signed after everything the bundle holds is in place.
   packageRelease(paths, info, release);
 
