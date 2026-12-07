@@ -4,7 +4,7 @@
 //   npm test
 
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -111,6 +111,18 @@ copyBundle([{ source: asset, dest: "asset.txt" }], bundleDir, ["icudt78l.dat"]);
 ok("a bundle rebuild keeps the runtime data file", readFileSync(join(bundleDir, "icudt78l.dat"), "utf8") === "icu data");
 ok("a bundle rebuild removes the file it replaced", !existsSync(join(bundleDir, "stale.txt")));
 ok("a bundle rebuild copies the app's files", readFileSync(join(bundleDir, "asset.txt"), "utf8") === "new");
+// The runtime's data files (ICU's icudt78l.dat) travel with the entry: an Intl program answered
+// from the cache has to put them where its runtime reads them, without a compiler run.
+const dataFile = join(work, "icudt78l.dat");
+writeFileSync(dataFile, "icu data");
+const dataFast = `${current}-data`;
+cache!.save({ key: programKey(current, new Map([["src/app.ts", "d"]])), fast: dataFast, out: output, dev: false,
+  bin: fakeBin, data: [dataFile], summary: "", stderr: "", diagnostics: "", files: new Map() });
+const dataHit = cache!.lookupFast(dataFast);
+const restoredData = dataHit === null ? null : cache!.restoreData(dataHit);
+ok("a runtime data file round-trips through the cache",
+  restoredData !== null && readFileSync(join(restoredData!, "icudt78l.dat"), "utf8") === "icu data");
+if (restoredData !== null) rmSync(restoredData, { recursive: true, force: true });
 
 // The cleanup never follows a symbolic link: a linked resources path is removed itself and
 // replaced, a linked entry inside it is unlinked rather than recursed through, and a directory
