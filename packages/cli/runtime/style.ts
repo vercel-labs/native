@@ -2901,6 +2901,11 @@ const inheritedFastPathOn = process.env.NATIVE_INHERITED_ONLY !== "0";
  *  own cascade what it was, so only the box is styled again. */
 let paintOnlyCache: Uint8Array | null = null;
 
+/** Whether a change to this property only changes what the box paints: layout never reads it. */
+export function paintOnlyProp(p: number): boolean {
+  return paintOnlyTable()[p] === 1;
+}
+
 function paintOnlyTable(): Uint8Array {
   if (paintOnlyCache !== null) return paintOnlyCache;
   const paint = new Uint8Array(P.PROP_COUNT);
