@@ -16,7 +16,7 @@ import { domGlobalsModule, nodeDeclaredGlobals } from "./dom-globals.ts";
 import { applyHostLink, buildTarget, buildingWindows, hostCommonCompileCommand, hostCompileCommand, hostCompositorCompileCommand, hostSources, hostSourceDigest, isCompositorBackend, prepareMetalShaders, windowsSqliteImportLibrary, MACOS } from "./native-host.ts";
 import { windowsIconObject } from "./windows-icon.ts";
 import { compileApp, type CompiledApp, type HandlerAttribute, type ScriptFile } from "./compile.ts";
-import { AssetBundle, clearBundleDir, copyBundle, publicDirOf, type BundleCopy, type BundleFile } from "./bundle.ts";
+import { AssetBundle, copyBundle, publicDirOf, type BundleCopy, type BundleFile } from "./bundle.ts";
 import { workerEntries } from "./worker-entries.ts";
 import { TABLE_FIELDS } from "./fields.ts";
 import { BuildCache, cacheEnabled, fastKey, programIdentity, programKey, programManifest, readBuildRecord, writeBuildRecord, writeManifest, type CacheEntry } from "./cache.ts";
@@ -2065,13 +2065,16 @@ function writeAppMetadata(resources: string, info: AppInfo): string | null {
  *  page-only build does not run the compiler to install it again. A link whose file is gone is
  *  removed with it. */
 function removeBundleFiles(paths: OutputPaths): void {
-  clearBundleDir(paths.resources, installedRuntimeData(paths), paths.bundle ?? dirname(paths.executable));
-  // A link beside the executable whose data file is gone is removed with it.
+  if (!existsSync(paths.resources)) return;
   const beside = dirname(paths.executable);
-  for (const name of readdirSync(beside)) {
+  for (const name of readdirSync(paths.resources)) {
     const link = join(beside, name);
     const held = lstatIfPresent(link);
-    if (held !== undefined && held.isSymbolicLink() && !existsSync(link)) rmSync(link, { force: true });
+    if (held !== undefined && held.isSymbolicLink()) {
+      if (existsSync(link)) continue;
+      rmSync(link, { force: true });
+    }
+    rmSync(join(paths.resources, name), { recursive: true, force: true });
   }
 }
 
@@ -2088,10 +2091,7 @@ function installBundle(paths: OutputPaths, output: string, title: string, files:
   removeOwnScratch(output);
   if (paths.resources === "") return { count: 0, bytes: 0 };
   let copy: BundleCopy = { count: 0, bytes: 0 };
-  if (files.length > 0) {
-    copy = copyBundle(files, paths.resources, installedRuntimeData(paths),
-      paths.bundle ?? dirname(paths.executable));
-  }
+  if (files.length > 0) copy = copyBundle(files, paths.resources, installedRuntimeData(paths));
   else {
     // An app bundle always has a Resources directory; one whose app has no files leaves it
     // empty, and an earlier build's files don't stay. A Linux build with nothing to bundle has
@@ -2140,6 +2140,16 @@ function reuseBuild(cache: BuildCache, entry: CacheEntry, paths: OutputPaths, de
   cache.restore(entry, output, dev ? devDataPath(appDir) : null);
   writeManifest(appDir, entry.files);
   const assets = installBundle(paths, output, title, files, info);
+  // The entry carries the runtime's data files too: an Intl program answered from the cache has
+  // to put them back where its runtime reads them, which this build never ran the compiler for.
+  const restoredData = cache.restoreData(entry);
+  if (restoredData !== null) {
+    try {
+      installRuntimeData(restoredData, paths);
+    } finally {
+      rmSync(restoredData, { recursive: true, force: true });
+    }
+  }
   // The entry keeps the page tables a release build reads; writing them into the bundle a build
   // has just made is all a markup edit needs, and this build didn't even parse the page.
   if (!dev && paths.resources !== "") {
@@ -2693,6 +2703,7 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   } finally {
     removeOwnScratch(output);
   }
+  const runtimeDataNames = runtimeData === null ? [] : readdirSync(runtimeData);
 
   // The app's own files, the page's tables, and the macOS wrapper that makes them a Finder app.
   progress?.phase("packaging");
@@ -2729,6 +2740,8 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
       bin: output,
       devData: dev ? devDataPath(appDir) : null,
       pageData: dev ? null : pageDataPath(paths.resources),
+      data: runtimeDataNames.map((name) =>
+        paths.bundle === null ? join(dirname(output), name) : join(paths.resources, name)),
       program: identity,
       summary,
       stderr: printed,

@@ -7,7 +7,7 @@
 // script that sets an Image's src, or fetches a URL the build couldn't see, resolves it against
 // the bundle just as it resolved against the app's directory before.
 
-import { type Stats, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, relative, sep } from "node:path";
 import { createHash } from "node:crypto";
 
@@ -141,63 +141,23 @@ export interface BundleCopy {
   bytes: number;
 }
 
-/** The directory entry at `path`, without following it, or null when there is none. */
-function lstatIfPresent(path: string): Stats | null {
-  try {
-    return lstatSync(path);
-  } catch {
-    return null;
-  }
-}
-
-/** Removes `path` without ever following a symbolic link: a link is unlinked, a file is removed,
- *  and a directory's entries are removed one at a time so a linked entry is unlinked rather than
- *  recursed through. */
-function removeTree(path: string): void {
-  const info = lstatIfPresent(path);
-  if (info === null) return;
-  if (info.isSymbolicLink() || !info.isDirectory()) {
-    rmSync(path, { force: true });
-    return;
-  }
-  for (const name of readdirSync(path)) removeTree(join(path, name));
-  rmSync(path, { recursive: false, force: true });
-}
-
-/** Empties a bundle directory of what an earlier build left there, keeping `keep`. A symbolic
- *  link at `dir` is removed itself, never followed — clearing through one would delete another
- *  directory's files with the builder's permissions — and a real directory must resolve inside
- *  `root`, the build's output, so deletion stays under it. */
-export function clearBundleDir(dir: string, keep: readonly string[] = [], root: string = dir): void {
-  const existing = lstatIfPresent(dir);
-  if (existing === null) return;
-  if (existing.isSymbolicLink() || !existing.isDirectory()) {
-    rmSync(dir, { force: true });
-    return;
-  }
-  const realDir = realpathSync(dir);
-  const realRoot = realpathSync(root);
-  if (realDir !== realRoot && !realDir.startsWith(realRoot + sep)) {
-    throw new Error(`native: refusing to clear ${dir}: it resolves to ${realDir}, outside ${realRoot}`);
-  }
-  const kept = new Set(keep);
-  for (const name of readdirSync(dir)) {
-    if (!kept.has(name)) removeTree(join(dir, name));
-  }
-}
-
 /**
  * Writes the bundle's files under `dir`, replacing what an earlier build left there. The
  * directory is the build's own (the .app's Resources, or the one beside the executable), so
  * anything stale in it goes; a file that can't be read is a build error naming it.
  */
-export function copyBundle(files: readonly BundleFile[], dir: string, keep: readonly string[] = [],
-  root: string = dir): BundleCopy {
+export function copyBundle(files: readonly BundleFile[], dir: string, keep: readonly string[] = []): BundleCopy {
   // A build replaces the app's own files, but the runtime's data files stay: a symbolic link
   // beside the executable points at each one, and a page-only build runs no compiler to put it
   // back. Everything else the earlier build copied is removed.
-  clearBundleDir(dir, keep, root);
-  mkdirSync(dir, { recursive: true });
+  if (existsSync(dir)) {
+    const kept = new Set(keep);
+    for (const name of readdirSync(dir)) {
+      if (!kept.has(name)) rmSync(join(dir, name), { recursive: true, force: true });
+    }
+  } else {
+    mkdirSync(dir, { recursive: true });
+  }
   let bytes = 0;
   for (const file of files) {
     if (!existsSync(file.source)) {
