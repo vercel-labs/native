@@ -3214,6 +3214,32 @@ static int svg_filter_blur_gpu(void *ctx, uint8_t *px, int w, int h, double sx, 
   return ok;
 }
 
+/** A CSS `filter: blur()` wider than a few texels runs on the same system Metal device, with the
+ *  bitmap's edges clamped as the portable box kernel clamps them. Small blurs keep the portable
+ *  kernel, whose box passes the reference images were made against; `NATIVE_CPU_BLUR=1` keeps
+ *  every blur there, the A/B switch the Windows host uses too. Answers 0 to run the kernel. */
+static int css_filter_blur_gpu(unsigned char *px, size_t w, size_t h, size_t stride,
+                               double sigma) {
+  static int off = -1;
+  if (off < 0) {
+    const char *env = getenv("NATIVE_CPU_BLUR");
+    off = env != NULL && env[0] == '1' && env[1] == 0;
+  }
+  // A narrow blur is cheaper on the CPU than a command buffer and a readback, and its box
+  // approximation is what the small-radius reference images hold.
+  if (off || sigma < 12.0) return 0;
+  CompBackend *b = svg_blur_backend();
+  if (b == NULL) return 0;
+  int stats = getenv("NATIVE_CSS_BLUR_STATS") != NULL;
+  double started = stats ? now_ms() : 0;
+  int ok = mt_blur_rgba_clamp(b, px, (int)w, (int)h, (int)stride, sigma, sigma);
+  if (stats) {
+    fprintf(stderr, "native: css filter blur %s %zux%zu sigma %.2f %.3f ms\n",
+            ok ? "gpu" : "cpu", w, h, sigma, now_ms() - started);
+  }
+  return ok;
+}
+
 // An inline SVG filter: the region's pixels are read out of the bitmap, the chain runs over them
 // (the portable engine in svg-filter.c), and the result replaces them. The region is in bitmap
 // pixels, already clamped to the bitmap by the runtime.
@@ -7464,7 +7490,9 @@ static void apply_filters(LayerBitmap *b, const FilterOp *ops, int count, double
     const FilterOp *op = &ops[i];
     double m[20];
     if (op->kind == FK_BLUR) {
-      gauss_blur(b->px, b->w, b->h, b->stride, op->a * scale);
+      double sigma = op->a * scale;
+      if (!css_filter_blur_gpu(b->px, b->w, b->h, b->stride, sigma))
+        gauss_blur(b->px, b->w, b->h, b->stride, sigma);
     } else if (op->kind == FK_DROP_SHADOW) {
       drop_shadow(b->px, b->w, b->h, b->stride, op, scale);
     } else if (filter_matrix(op, m)) {

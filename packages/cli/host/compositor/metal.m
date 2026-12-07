@@ -883,6 +883,65 @@ int mt_blur_rgba(CompBackend *b, uint8_t *pixels, int w, int h, int stride, doub
   return 1;
 }
 
+/** Blurs premultiplied RGBA8 pixels in place with the bitmap's own edges clamped, for a CSS
+ *  filter: the same separable Gaussian the SVG filter's blurs run, but the region itself is the
+ *  whole texture, so a tap past an edge repeats the edge texel — the clamp the portable box
+ *  kernel's indexing gives. A blur wider than the shader's tap limit runs on a resampled copy.
+ *  Answers 0 when the backend has no blur pipeline or the blur is outside what it runs, and the
+ *  caller keeps the portable kernel. */
+int mt_blur_rgba_clamp(CompBackend *b, uint8_t *pixels, int w, int h, int stride, double sigmaX,
+                       double sigmaY) {
+  if (b == NULL || pixels == NULL || w <= 0 || h <= 0 || stride < w * 4) return 0;
+  MtBackend *m = (__bridge MtBackend *)b->impl;
+  if (m == nil || m.blurPipeline == nil || m.quadPipeline == nil) return 0;
+  if (!isfinite(sigmaX) || !isfinite(sigmaY)) return 0;
+  if (sigmaX < 0.0) sigmaX = 0.0;
+  if (sigmaY < 0.0) sigmaY = 0.0;
+  if (sigmaX <= 0.3 && sigmaY <= 0.3) return 1;
+  int fx = 1, fy = 1;
+  while (sigmaX > 0.3 && fx < 16 && mt_blur_reach(sigmaX / (double)fx) > 120) fx *= 2;
+  while (sigmaY > 0.3 && fy < 16 && mt_blur_reach(sigmaY / (double)fy) > 120) fy *= 2;
+  if (mt_blur_reach(sigmaX / (double)fx) > 120 || mt_blur_reach(sigmaY / (double)fy) > 120) return 0;
+  int sw = (w + fx - 1) / fx, sh = (h + fy - 1) / fy;
+  uint32_t usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+  id<MTLTexture> full = mt_make_texture(m, w, h, usage);
+  id<MTLTexture> back = mt_make_texture(m, w, h, usage);
+  if (full == nil || back == nil) return 0;
+  [full replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)w, (NSUInteger)h)
+           mipmapLevel:0
+             withBytes:pixels
+           bytesPerRow:(NSUInteger)stride];
+  id<MTLCommandBuffer> cb = [m.queue commandBuffer];
+  if (cb == nil) return 0;
+  id<MTLTexture> result = nil;
+  if (fx > 1 || fy > 1) {
+    id<MTLTexture> smallA = mt_make_texture(m, sw, sh, usage);
+    id<MTLTexture> smallB = mt_make_texture(m, sw, sh, usage);
+    if (smallA == nil || smallB == nil) return 0;
+    if (!mt_encode_resample(cb, full, smallA, m.quadPipeline) ||
+        !mt_encode_blur(cb, smallA, smallB, m.blurPipeline, 0, sigmaX / (double)fx,
+                        mt_blur_reach(sigmaX / (double)fx)) ||
+        !mt_encode_blur(cb, smallB, smallA, m.blurPipeline, 1, sigmaY / (double)fy,
+                        mt_blur_reach(sigmaY / (double)fy)) ||
+        !mt_encode_resample(cb, smallA, back, m.quadPipeline))
+      return 0;
+    result = back;
+  } else {
+    if (!mt_encode_blur(cb, full, back, m.blurPipeline, 0, sigmaX, mt_blur_reach(sigmaX)) ||
+        !mt_encode_blur(cb, back, full, m.blurPipeline, 1, sigmaY, mt_blur_reach(sigmaY)))
+      return 0;
+    result = full;
+  }
+  [cb commit];
+  [cb waitUntilCompleted];
+  if (cb.status != MTLCommandBufferStatusCompleted) return 0;
+  [result getBytes:pixels
+       bytesPerRow:(NSUInteger)stride
+        fromRegion:MTLRegionMake2D(0, 0, (NSUInteger)w, (NSUInteger)h)
+       mipmapLevel:0];
+  return 1;
+}
+
 /** Ends the pass a frame is drawing into and commits what it has drawn, leaving the target's
  *  pixels in place for the next thing that reads them. Assumes `target` is the pass's texture. */
 static id<MTLCommandBuffer> mt_pass_cut(MtBackend *m) {

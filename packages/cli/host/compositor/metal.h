@@ -73,6 +73,15 @@ int mt_tex_blur(CompBackend *backend, id<MTLTexture> src, id<MTLTexture> tmp, id
 int mt_blur_rgba(CompBackend *backend, uint8_t *pixels, int w, int h, int stride, double sigmaX,
                  double sigmaY);
 
+/**
+ * Blurs premultiplied RGBA8 pixels in place for a CSS `filter: blur()`, with the region's own
+ * edges clamped: a tap past an edge repeats the edge texel, which is how the portable box kernel
+ * indexes its buffer. A blur wider than the shader's tap limit runs on a resampled copy.
+ * Answers 0 when the backend has no blur pipeline or the blur is outside what it runs.
+ */
+int mt_blur_rgba_clamp(CompBackend *backend, uint8_t *pixels, int w, int h, int stride,
+                       double sigmaX, double sigmaY);
+
 /** Blurs a region of the pass's target in place and draws it back over the region, with `color`
  *  (the 4x5 CSS filter matrix on straight colour, or NULL) applied, cut by the rounded clips the
  *  chunk sits inside. */
