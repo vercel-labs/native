@@ -46,6 +46,11 @@ static const NativeShaderPipeline kNativeShaderPipelines[] = {
   // premultiplied, blended as a quad is.
   { "mask", "quad_vertex", "quad_mask_fragment", MTLPixelFormatBGRA8Unorm, MTLPixelFormatInvalid, 1,
     NativeShaderBlendPremultiplied },
+  // The separable blur pass and the backdrop filter's draw: both replace the pixels they run on.
+  { "blur", "quad_vertex", "blur_fragment", MTLPixelFormatBGRA8Unorm, MTLPixelFormatInvalid, 1,
+    NativeShaderBlendNone },
+  { "backdrop", "quad_vertex", "backdrop_fragment", MTLPixelFormatBGRA8Unorm, MTLPixelFormatInvalid, 1,
+    NativeShaderBlendNone },
   // A 2D canvas's fills, drawn straight into the canvas texture.
   { "canvas_sdf", "sdf_vertex", "sdf_fragment", MTLPixelFormatRGBA8Unorm, MTLPixelFormatInvalid, 1,
     NativeShaderBlendPremultiplied },
@@ -54,6 +59,20 @@ static const NativeShaderPipeline kNativeShaderPipelines[] = {
     1, NativeShaderBlendPremultiplied },
   // The GPU rasterizer's images, including CoreGraphics fallback spans and offscreen targets.
   { "ui_image", "ui_image_vertex", "ui_image_fragment", MTLPixelFormatBGRA8Unorm,
+    MTLPixelFormatInvalid, 1, NativeShaderBlendPremultiplied },
+  // The GPU rasterizer's convex polygons (Stage B: mitered border sides and path subpaths).
+  { "ui_poly", "ui_poly_vertex", "ui_poly_fragment", MTLPixelFormatBGRA8Unorm,
+    MTLPixelFormatInvalid, 1, NativeShaderBlendPremultiplied },
+  // The GPU rasterizer's outer and inset box shadows.
+  { "ui_shadow", "ui_shadow_vertex", "ui_shadow_fragment", MTLPixelFormatBGRA8Unorm,
+    MTLPixelFormatInvalid, 1, NativeShaderBlendPremultiplied },
+  // Stage E: linear, radial and conic gradients over a clipped tile.
+  { "ui_gradient", "ui_gradient_vertex", "ui_gradient_fragment", MTLPixelFormatBGRA8Unorm,
+    MTLPixelFormatInvalid, 1, NativeShaderBlendPremultiplied },
+  // The GPU rasterizer's text: one quad an atlas glyph, monochrome coverage or colour BGRA.
+  { "ui_glyph_mono", "ui_glyph_vertex", "ui_glyph_mono_fragment", MTLPixelFormatBGRA8Unorm,
+    MTLPixelFormatInvalid, 1, NativeShaderBlendPremultiplied },
+  { "ui_glyph_color", "ui_glyph_vertex", "ui_glyph_color_fragment", MTLPixelFormatBGRA8Unorm,
     MTLPixelFormatInvalid, 1, NativeShaderBlendPremultiplied },
 };
 

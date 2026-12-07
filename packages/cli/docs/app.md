@@ -17,7 +17,18 @@ the window it is already open in:
 ```
 
 `_blank` always opens a new window, and a link with no target (or `_self`) changes this page's
-address. `window.open()` does the same from script, with the window's features:
+address.
+
+An address on another site — `http:`, `https:` or `mailto:` — is not the app's to show. A link to
+one, or `window.open()` with one, opens it in the system's browser (or mail client), as leaving a
+page for another site does; it needs a user gesture, like any popup, and outside one the call is
+blocked. Every other scheme — `file:`, `javascript:`, `data:` and the rest — is refused the same
+way. Without `noopener` (or `noreferrer`, which implies it) `window.open()` answers with a handle
+on the window the system opened: `closed` is false, and its `close()`, `focus()` and
+`postMessage()` have no window of the app to act on. With `noopener` it answers null, as Chrome's
+does.
+
+`window.open()` opens a window of the app from script, with the window's features:
 
 ```ts
 const settings = window.open("#/settings", "settings", "width=420,height=300,left=120,top=80");

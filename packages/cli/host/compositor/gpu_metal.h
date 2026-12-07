@@ -41,6 +41,20 @@ void gpu_metal_cancel_frame(GpuMetal *m);
 /** Reads the last frame drawn into `target` back as straight RGBA8, rows top down. */
 int gpu_metal_readback(GpuMetal *m, int target, unsigned char *out, int stride);
 
+/** The frame ring's sequence number, which the glyph atlas fences page reuse on. */
+uint64_t gpu_metal_frame_seq(GpuMetal *m);
+
+/** Whether the glyph pipelines built (text can run on the GPU). */
+int gpu_metal_glyphs_available(GpuMetal *m);
+
+/** Creates a glyph atlas page's texture on first use and copies `rect` from the atlas's page
+ *  pixels. `color` picks the BGRA page set; the pixels are the page's own bytes. */
+int gpu_metal_atlas_upload(GpuMetal *m, int color, int page, int x, int y, int w, int h,
+                           const void *pixels, int stride);
+
+/** How many glyph atlas pages have been allocated, for the stats line. */
+int gpu_metal_atlas_pages(GpuMetal *m);
+
 /** Looks up the fallback texture for `key`, marking it used by this frame. Answers a backend
  *  texture id, or -1 on a miss; on a hit the span's device rect is written through the pointers. */
 int gpu_metal_fallback_lookup(GpuMetal *m, uint64_t key, int *x, int *y, int *w, int *h);
@@ -52,6 +66,8 @@ int gpu_metal_fallback_lookup(GpuMetal *m, uint64_t key, int *x, int *y, int *w,
 #define GPU_FALLBACK_IDLE_FRAMES 60
 int gpu_metal_fallback_texture(GpuMetal *m, uint64_t key, const unsigned char *rgba, int w, int h,
                                int x, int y);
+/** Waits until no in-flight frame samples `tex`, so the host can destroy or rewrite it. */
+void gpu_metal_wait_texture(GpuMetal *m, int tex);
 /** Marks the start/end of a frame's fallback cache use, for the LRU. */
 void gpu_metal_fallback_begin_frame(GpuMetal *m);
 void gpu_metal_fallback_end_frame(GpuMetal *m);

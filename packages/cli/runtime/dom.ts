@@ -14313,7 +14313,9 @@ export class HTMLCanvasElement extends HTMLElement {
     if (this.context2d !== null) this.context2d.resize(this.pixelWidth, this.pixelHeight);
     if (this.contextGL !== null) this.contextGL.resize(this.pixelWidth, this.pixelHeight);
     this.lOwnChanged = true;
-    invalidateLayout(this);
+    // A canvas outside the document has no box in the page to lay out: its size is its bitmap's,
+    // and a page that samples one isn't repainting anything of its own for it.
+    if (this.isConnected) invalidateLayout(this);
   }
 
   setAttribute(name: string, value: string | number | boolean): void {

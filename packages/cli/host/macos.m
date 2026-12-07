@@ -22,6 +22,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <string.h>
 #include <math.h>
 #include <fcntl.h>
@@ -33,9 +34,14 @@
 #include <unistd.h>
 #include <sqlite3.h>
 #include "svg-filter.h"
+#include "premultiply.h"
 #include "compositor/metal.h"
 #include "compositor/gpu_scene.h"
 #include "compositor/gpu_metal.h"
+
+/** gpu_scene.c: waits for a GPU raster frame still sampling `tex`, so the canvas reuse paths
+ *  below never overwrite a buffer an in-flight frame reads. */
+static void gpu_raster_wait_texture(int tex);
 #include <mach-o/dyld.h>
 #include <pthread.h>
 
@@ -103,6 +109,9 @@ typedef struct {
   double q[8];
   // An alpha a later frame may set on a composited opacity group without re-recording its spec.
   int alpha_override;
+  // A backdrop effect whose filtered backdrop the compositor supplies: its own raster holds the
+  // element alone.
+  int skip_backdrop;
   double alpha;
   char *text;
   size_t len;
@@ -196,6 +205,8 @@ static unsigned long g_raster_epoch = 1;
 
 static NSWindow *g_window = nil;
 static NSView *g_view = nil;
+/** A headless run's page size: the frame there is no window to report, defined with the window. */
+static double g_headless_w, g_headless_h;
 /// Whether the window's frames go through the compositor; defined with the window compositing.
 static int window_compositing(void);
 /** Whether a headless run composites every frame into a texture; defined with the compositor. */
@@ -204,6 +215,9 @@ static int headless_live(void);
 static int window_composite(void);
 /** Set while a damaged display list is being presented: the frame patches the previous chunks. */
 static int g_damage_frame = 0;
+/** Set while a compositor-only frame is presented: it reuses the kept chunks instead of a GPU
+ *  scene rebuild. */
+static int g_gpu_skip_frame = 0;
 static int g_quit = 0, g_resized = 0, g_cursor = 0;
 /** The window moved, changed key state, was hidden or changed fullscreen; a menu item was chosen;
  *  the app was asked to quit. Each waits for host_poll to hand its event out. */
@@ -215,6 +229,18 @@ static int g_app_quit = 0;
 static int g_close_approved = 0;
 /** This window's identity: its id, the name it was opened with, and the window that opened it. */
 static int32_t g_win_id = 0, g_opener_id = 0;
+/** Whether the user can resize the window, and its content size limits in CSS px (0 = none).
+ *  A page sets them at run time through window.resizable and window.minWidth & co. */
+static int32_t g_resizable = 1;
+static double g_min_w = 0, g_min_h = 0, g_max_w = 0, g_max_h = 0;
+
+/** A content dimension within the window's limits: a min of 0 is unset, and so is a max of 0. */
+static double clamp_content(double value, double min, double max) {
+  if (min > 0 && value < min) value = min;
+  if (max > 0 && value > max) value = max;
+  return value;
+}
+
 static NSString *g_win_name = @"";
 static NSString *g_win_title = @"";
 /** The pipes to the window that opened this one: fd 3 carries its messages in, fd 4 ours out. */
@@ -259,6 +285,13 @@ static double g_caret_x = 0, g_caret_y = 0, g_caret_w = 1, g_caret_h = 16;
 static NSArray<NSString *> *g_drop_files = nil;
 static int g_drop_pending = 0;
 static NSMutableDictionary<NSString *, NSFont *> *g_fonts = nil;
+// Newest last; a page keeps at most 256 resolved fonts alive, as an animated axis can ask for a
+// new size/weight pair every frame.
+static NSMutableArray<NSString *> *g_font_order = nil;
+#define FONT_CACHE_MAX 256
+// The raster workers resolve fonts in parallel: one mutex covers the resolved fonts, the
+// insertion order the bound evicts from, the fake-face flags and the registered runs.
+static pthread_mutex_t g_font_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 
 // Filled in with the line, font and metric caches below; registration and reset drop them.
 static void clear_text_caches(void);
@@ -465,6 +498,8 @@ int32_t host_register_font_named(const uint8_t *name, size_t name_len, double fa
 // The language the text is in, as a BCP 47 tag: the system's own fallback follows it, so the font
 // a script gets is the one its language asks for.
 @property NSString *lang;
+// A canonical string of the resolved settings, for recognising a run registered again.
+@property NSString *key;
 @end
 @implementation HFontRun
 @end
@@ -500,7 +535,49 @@ static uint32_t axis_code(NSString *tag) {
   return code;
 }
 
-double host_register_features(const uint8_t *spec, size_t spec_len) {
+/** Appends a palette's overridden entries in a stable order, for the run key. */
+static void append_palette_colors(NSMutableString *key, NSDictionary *colors) {
+  for (NSNumber *entry in [[colors allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
+    CGColorRef c = (__bridge CGColorRef)colors[entry];
+    size_t n = c != NULL ? CGColorGetNumberOfComponents(c) : 0;
+    const CGFloat *comp = n > 0 ? CGColorGetComponents(c) : NULL;
+    if (comp != NULL) {
+      [key appendFormat:@"%d=%.4f,%.4f,%.4f,%.4f;", entry.intValue, comp[0], comp[n > 1 ? 1 : 0],
+        comp[n > 2 ? 2 : 0], comp[n > 3 ? 3 : 0]];
+    }
+  }
+}
+
+/** A canonical string for a run's settings, so an animation that asks for a setting it already
+ *  registered reuses the run instead of adding a new one every frame. */
+static NSString *font_run_key(HFontRun *run) {
+  NSMutableString *key = [NSMutableString stringWithFormat:@"s%d|t%.4f|k%d|a%.4f|p%d|g%@|",
+    run.synth, run.stretch, run.kerning, run.adjust, run.palette, run.lang];
+  NSMutableArray *features = [NSMutableArray array];
+  for (NSDictionary *f in run.features) {
+    [features addObject:[NSString stringWithFormat:@"%@=%d",
+      f[(__bridge id)kCTFontOpenTypeFeatureTag],
+      [f[(__bridge id)kCTFontOpenTypeFeatureValue] intValue]]];
+  }
+  [features sortUsingSelector:@selector(compare:)];
+  [key appendFormat:@"f%@|", [features componentsJoinedByString:@","]];
+  for (NSNumber *axis in [[run.variations allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
+    [key appendFormat:@"v%u=%.4f,", axis.unsignedIntValue,
+      [run.variations[axis] doubleValue]];
+  }
+  [key appendString:@"|"];
+  append_palette_colors(key, run.paletteColors);
+  [key appendString:@"|"];
+  for (HFontFallback *fb in run.cascade) {
+    [key appendFormat:@"c%d=%d,", fb.family, fb.palette];
+    // A fallback entry's palette overrides are part of the glyphs it draws: two runs that differ
+    // only here must not share a run id.
+    append_palette_colors(key, fb.paletteColors);
+  }
+  return key;
+}
+
+static double register_features_locked(const uint8_t *spec, size_t spec_len) {
   @autoreleasepool {
     if (!g_font_runs) g_font_runs = [NSMutableArray array];
     HFontRun *run = [HFontRun new];
@@ -617,6 +694,9 @@ double host_register_features(const uint8_t *spec, size_t spec_len) {
         NSString *tag = [pair substringToIndex:eq.location];
         NSString *v = [pair substringFromIndex:eq.location + 1];
         if (tag.length != 4) continue;
+        // The values stay exact: the raster path renders them as it does today. An axis that
+        // moves continuously is handled by reusing a run whose settings already match and by the
+        // bounded font cache, not by rounding the value the text is drawn with.
         if (variations) axes[@(axis_code(tag))] = @(v.doubleValue);
         else {
           [settings addObject:@{
@@ -628,9 +708,20 @@ double host_register_features(const uint8_t *spec, size_t spec_len) {
       if (variations) run.variations = axes;
       else run.features = settings;
     }
+    run.key = font_run_key(run);
+    for (NSUInteger i = 0; i < g_font_runs.count; i++) {
+      if ([g_font_runs[i].key isEqualToString:run.key]) return (double)(i + 1);
+    }
     [g_font_runs addObject:run];
     return (double)g_font_runs.count;
   }
+}
+
+double host_register_features(const uint8_t *spec, size_t spec_len) {
+  pthread_mutex_lock(&g_font_cache_lock);
+  double answer = register_features_locked(spec, spec_len);
+  pthread_mutex_unlock(&g_font_cache_lock);
+  return answer;
 }
 
 // Whether the host draws the run's glyphs thicker or slanted itself, because the family has no
@@ -644,8 +735,18 @@ static BOOL fake_flag(NSMutableDictionary<NSString *, NSNumber *> *d, double siz
   return flag.boolValue;
 }
 
-static BOOL font_is_fake_bold(double size, double weight) { return fake_flag(g_fake_bold, size, weight); }
-static BOOL font_is_fake_italic(double size, double weight) { return fake_flag(g_fake_italic, size, weight); }
+static BOOL font_is_fake_bold(double size, double weight) {
+  pthread_mutex_lock(&g_font_cache_lock);
+  BOOL answer = fake_flag(g_fake_bold, size, weight);
+  pthread_mutex_unlock(&g_font_cache_lock);
+  return answer;
+}
+static BOOL font_is_fake_italic(double size, double weight) {
+  pthread_mutex_lock(&g_font_cache_lock);
+  BOOL answer = fake_flag(g_fake_italic, size, weight);
+  pthread_mutex_unlock(&g_font_cache_lock);
+  return answer;
+}
 
 // A page's faces belong to it: a family id is an index into the page's own tables, so a batch that
 // renders several pages in one process starts each page without the last one's faces, and the
@@ -754,15 +855,18 @@ static HTextCache *thread_text_cache(void) {
 }
 
 void host_reset_fonts(void) {
+  pthread_mutex_lock(&g_font_cache_lock);
   clear_text_caches();
   g_raster_epoch++;
   if (g_faces) [g_faces removeAllObjects];
   if (g_fonts) [g_fonts removeAllObjects];
+  if (g_font_order) [g_font_order removeAllObjects];
   if (g_entry_fonts) [g_entry_fonts removeAllObjects];
   if (g_fake_bold) [g_fake_bold removeAllObjects];
   if (g_fake_italic) [g_fake_italic removeAllObjects];
   if (g_break_ids) [g_break_ids removeAllObjects];
   if (g_break_lists) [g_break_lists removeAllObjects];
+  pthread_mutex_unlock(&g_font_cache_lock);
 }
 
 
@@ -1143,7 +1247,7 @@ static NSArray *merged_feature_list(NSString *faceSpec, NSArray *run) {
 static NSFont *family_font(HFontFallback *fb, double size, double weight, BOOL italic, NSString *lang);
 static NSArray *language_cascade(NSFont *f, NSString *lang);
 
-static NSFont *font_for(double size, double weight) {
+static NSFont *font_for_locked(double size, double weight) {
   if (!g_fonts) g_fonts = [NSMutableDictionary dictionary];
   NSString *key = [NSString stringWithFormat:@"%g/%g", size, weight];
   NSFont *f = g_fonts[key];
@@ -1251,16 +1355,38 @@ static NSFont *font_for(double size, double weight) {
     g_fake_bold[key] = @(fakeBold);
     g_fake_italic[key] = @(fakeItalic);
     g_fonts[key] = f;
+    if (!g_font_order) g_font_order = [NSMutableArray array];
+    [g_font_order addObject:key];
+    while (g_font_order.count > FONT_CACHE_MAX) {
+      NSString *old = g_font_order[0];
+      [g_font_order removeObjectAtIndex:0];
+      [g_fonts removeObjectForKey:old];
+      // The synthesis flags stay: a shaped line cached on another thread still asks for them by
+      // (size, weight), and dropping them would draw that line without its synthetic bold. They
+      // are a bool per key and are cleared with the other caches on reset.
+    }
   }
   return f;
+}
+
+/** The resolved font for a size and packed weight, from the shared cache. */
+static NSFont *font_for(double size, double weight) {
+  pthread_mutex_lock(&g_font_cache_lock);
+  NSFont *font = font_for_locked(size, weight);
+  pthread_mutex_unlock(&g_font_cache_lock);
+  return font;
 }
 
 // A line of text. `letter` is added after each character and `word` to each space as well, the
 // way letter-spacing and word-spacing work; both are zero for ordinary text.
 // The run a packed font weight names, or nil for the plain font.
 static HFontRun *run_for_weight(double weight) {
+  pthread_mutex_lock(&g_font_cache_lock);
   double run = floor(weight / 10000000.0);
-  return run >= 1 && g_font_runs && run <= g_font_runs.count ? g_font_runs[(NSUInteger)(run - 1)] : nil;
+  HFontRun *found = run >= 1 && g_font_runs && run <= g_font_runs.count
+    ? g_font_runs[(NSUInteger)(run - 1)] : nil;
+  pthread_mutex_unlock(&g_font_cache_lock);
+  return found;
 }
 
 // The face a packed font weight's own family gives its weight and style, as font_for picks it.
@@ -1499,7 +1625,10 @@ static CTFontRef font_ref(NSFont *f) {
   if (hit != nil) return (__bridge CTFontRef)hit;
   CTFontRef ct = CTFontCreateWithFontDescriptor((__bridge CTFontDescriptorRef)f.fontDescriptor,
                                                 f.pointSize, NULL);
-  if (ct != NULL) [cache.fonts setObject:(__bridge id)ct forKey:f];
+  if (ct != NULL) {
+    [cache.fonts setObject:(__bridge id)ct forKey:f];
+    if (cache.fonts.count > FONT_CACHE_MAX) [cache.fonts removeAllObjects];
+  }
   return ct;
 }
 
@@ -2074,6 +2203,7 @@ typedef struct {
   int state;       // 0 pending, 1 decoded, -1 failed
   CGImageRef img;  // the pixels once state is 1; kept for the life of the process
   int w, h;        // the size it paints at, with its EXIF orientation applied
+  int gpu_tex;     // the GPU rasterizer's texture over the pixels, -1 until it draws one
 } ImageSlot;
 
 static ImageSlot *g_image_slots = NULL;
@@ -2251,6 +2381,7 @@ static int32_t image_slot_new(int w, int h) {
   g_image_slots[id].img = NULL;
   g_image_slots[id].w = w;
   g_image_slots[id].h = h;
+  g_image_slots[id].gpu_tex = -1;
   pthread_mutex_unlock(&g_image_lock);
   return id;
 }
@@ -3048,6 +3179,41 @@ void host_canvas_set_filter(int32_t id, const uint8_t *def, size_t n) {
   }
 }
 
+/** The backend the SVG filter's blurs run on, made on first use: the system's Metal device,
+ *  not the window's, so a filter blurs the same pixels in a window and in a snapshot.
+ *  NATIVE_SVG_FILTER_GPU=0 keeps every blur on the portable CPU kernel (the A/B switch for the
+ *  pixel and timing checks). */
+static CompBackend *svg_blur_backend(void) {
+  static CompBackend *backend = NULL;
+  static int state = 0; // 0 not asked yet, 1 made, 2 no Metal device
+  if (state == 0) {
+    const char *off = getenv("NATIVE_SVG_FILTER_GPU");
+    if (off != NULL && off[0] == '0' && off[1] == 0) {
+      state = 2;
+    } else {
+      backend = comp_metal_backend();
+      state = backend != NULL ? 1 : 2;
+    }
+  }
+  return state == 1 ? backend : NULL;
+}
+
+/** svg-filter.c's blur hook: the blur pair as one Metal pass. Answers 0 when there is no Metal
+ *  blur to give, and the portable kernel runs instead. */
+static int svg_filter_blur_gpu(void *ctx, uint8_t *px, int w, int h, double sx, double sy) {
+  (void)ctx;
+  if (px == NULL || w <= 0 || h <= 0) return 0;
+  CompBackend *b = svg_blur_backend();
+  int stats = getenv("NATIVE_SVG_FILTER_STATS") != NULL;
+  double started = stats ? now_ms() : 0;
+  int ok = b != NULL && mt_blur_rgba(b, px, w, h, w * 4, sx, sy);
+  if (stats) {
+    fprintf(stderr, "native: svg filter blur %s %dx%d sigma %.2f %.2f %.3f ms\n",
+            ok ? "gpu" : "cpu", w, h, sx, sy, now_ms() - started);
+  }
+  return ok;
+}
+
 // An inline SVG filter: the region's pixels are read out of the bitmap, the chain runs over them
 // (the portable engine in svg-filter.c), and the result replaces them. The region is in bitmap
 // pixels, already clamped to the bitmap by the runtime.
@@ -3074,7 +3240,13 @@ void host_canvas_svg_filter(int32_t id, const uint8_t *def, size_t n, int32_t li
     memcpy(buf + (size_t)row * (size_t)iw * 4,
            data + (size_t)(y0 + row) * rowBytes + (size_t)x0 * 4, (size_t)iw * 4);
   }
-  svg_filter_apply(buf, iw, ih, (const char *)def, n, linear != 0);
+  int stats = getenv("NATIVE_SVG_FILTER_STATS") != NULL;
+  double started = stats ? now_ms() : 0;
+  svg_filter_apply_with_blur(buf, iw, ih, (const char *)def, n, linear != 0, svg_filter_blur_gpu,
+                             NULL);
+  if (stats) {
+    fprintf(stderr, "native: svg filter %dx%d %.3f ms\n", iw, ih, now_ms() - started);
+  }
   for (int row = 0; row < ih; row++) {
     memcpy(data + (size_t)(y0 + row) * rowBytes + (size_t)x0 * 4,
            buf + (size_t)row * (size_t)iw * 4, (size_t)iw * 4);
@@ -4335,24 +4507,17 @@ void host_canvas_draw(int32_t id, double x, double y, double w, double h, double
 
 // The bitmap's own pixels, the way getImageData hands them over: RGBA with every channel straight
 // rather than premultiplied, rows top down. A pixel the rect asks for outside the bitmap reads as
-// transparent black, as a browser's does. The bytes go to the callback once, inside the call.
-typedef void (*pixels_cb)(const uint8_t *, size_t);
+// transparent black, as a browser's does. The runtime's buffer is written in place.
 
-// A premultiplied channel as the straight one it stands for; rounding can leave it a step above
-// its alpha, which still means fully opaque.
-static uint8_t straight_channel(uint8_t v, unsigned a) {
-  unsigned s = ((unsigned)v * 255 + a / 2) / a;
-  return (uint8_t)(s > 255 ? 255 : s);
-}
-
-void host_canvas_get_image_data(int32_t id, double sx, double sy, double sw, double sh, pixels_cb cb) {
+void host_canvas_get_image_data(int32_t id, double sx, double sy, double sw, double sh, uint8_t *out, size_t n) {
   int w = (int)sw, h = (int)sh;
   if (w < 0) w = 0;
   if (h < 0) h = 0;
-  size_t n = (size_t)w * (size_t)h * 4;
-  uint8_t *out = n ? calloc(n, 1) : NULL;
+  size_t want = (size_t)w * (size_t)h * 4;
+  if (out == NULL || want > n) return;
+  memset(out, 0, want);
   Canvas *c = canvas_at(id);
-  if (c && c->ctx && n) {
+  if (c && c->ctx && want) {
     // The bitmap has to hold the fills the GPU drew before they are read.
     canvas_gpu_sync(c);
     uint8_t *data = CGBitmapContextGetData(c->ctx);
@@ -4367,31 +4532,16 @@ void host_canvas_get_image_data(int32_t id, double sx, double sy, double sw, dou
         const uint8_t *p = data + (size_t)sy2 * rowBytes + (size_t)sx2 * 4;
         uint8_t *o = out + ((size_t)y * (size_t)w + (size_t)x) * 4;
         unsigned a = p[3];
-        if (a == 0) continue; // transparent black, which calloc already left there
-        // Premultiplied to straight: the most the 8-bit source can say.
-        o[0] = straight_channel(p[0], a);
-        o[1] = straight_channel(p[1], a);
-        o[2] = straight_channel(p[2], a);
+        if (a == 0) continue; // transparent black, which the clear above left there
+        o[0] = unpremul_round(p[0], (uint8_t)a);
+        o[1] = unpremul_round(p[1], (uint8_t)a);
+        o[2] = unpremul_round(p[2], (uint8_t)a);
         o[3] = (uint8_t)a;
       }
     }
   }
-  cb(out, n);
-  free(out);
 }
 
-static int b64_value(uint8_t ch) {
-  if (ch >= 'A' && ch <= 'Z') return ch - 'A';
-  if (ch >= 'a' && ch <= 'z') return ch - 'a' + 26;
-  if (ch >= '0' && ch <= '9') return ch - '0' + 52;
-  if (ch == '+') return 62;
-  if (ch == '/') return 63;
-  return -1;
-}
-
-// Straight RGBA bytes, base64 in as many bytes as `n * 3 / 4`: pixels written at an integer offset
-// in the bitmap's own space, replacing what is there, whatever the transform, clip and alpha are —
-// putImageData writes pixels, and only pixels.
 // Draws a decoded image into a canvas bitmap: the source rect (image pixels) into the dest rect.
 // Canvas space is y-down (the base CTM flips the context), so the local flip after the translate
 // keeps the image upright; globalAlpha and the blend mode are already set on the context. The
@@ -4457,51 +4607,34 @@ void host_canvas_draw_canvas(int32_t id, int32_t sourceId, double dx, double dy,
   canvas_changed(c);
 }
 
-void host_canvas_put_image_data(int32_t id, double dx, double dy, double w, double h, const uint8_t *b64b, size_t n) {
+void host_canvas_put_image_data(int32_t id, double dx, double dy, double srcWidth,
+                                double x0, double y0, double w, double h, const uint8_t *pixels, size_t n) {
   Canvas *c = canvas_at(id);
   if (!c || !c->ctx) return;
   canvas_gpu_sync(c);
   int iw = (int)w, ih = (int)h;
-  if (iw <= 0 || ih <= 0) return;
-  size_t want = (size_t)iw * (size_t)ih * 4;
-  uint8_t *px = malloc(want);
-  if (!px) return;
-  size_t at = 0;
-  int acc = 0, bits = 0;
-  for (size_t i = 0; i < n && at < want; i++) {
-    int v = b64_value(b64b[i]);
-    if (v < 0) continue; // the '=' padding, and anything that isn't base64
-    acc = (acc << 6) | v;
-    bits += 6;
-    if (bits >= 8) {
-      bits -= 8;
-      px[at++] = (uint8_t)((acc >> bits) & 0xff);
-    }
-  }
+  int stride = (int)srcWidth;
+  int sx = (int)x0, sy = (int)y0;
+  if (iw <= 0 || ih <= 0 || stride <= 0) return;
+  if (sx < 0 || sy < 0 || (uint64_t)(sx + iw) > (uint64_t)stride) return;
+  if ((uint64_t)(sy + ih) * (uint64_t)stride * 4u > (uint64_t)n) return;
   uint8_t *data = CGBitmapContextGetData(c->ctx);
   size_t rowBytes = CGBitmapContextGetBytesPerRow(c->ctx);
-  long long x0 = (long long)floor(dx), y0 = (long long)floor(dy);
+  long long tx0 = (long long)floor(dx) + sx;
+  long long ty0 = (long long)floor(dy) + sy;
+  // The visible part of the block on each row, in bitmap pixels.
+  long long left = tx0 < 0 ? -tx0 : 0;
+  long long right = tx0 + iw;
+  if (right > (long long)c->w) right = (long long)c->w;
+  long long count = right - tx0 - left;
+  if (count <= 0) return;
   for (int y = 0; y < ih; y++) {
-    long long ty = y0 + y;
+    long long ty = ty0 + y;
     if (ty < 0 || ty >= (long long)c->h) continue;
-    for (int x = 0; x < iw; x++) {
-      long long tx = x0 + x;
-      if (tx < 0 || tx >= (long long)c->w) continue;
-      size_t i = ((size_t)y * (size_t)iw + (size_t)x) * 4;
-      unsigned a = px[i + 3];
-      uint8_t *p = data + (size_t)ty * rowBytes + (size_t)tx * 4;
-      if (a == 0) {
-        p[0] = p[1] = p[2] = p[3] = 0;
-      } else {
-        // Straight to premultiplied, the way the bitmap stores a pixel.
-        p[0] = (uint8_t)((px[i] * a + 127) / 255);
-        p[1] = (uint8_t)((px[i + 1] * a + 127) / 255);
-        p[2] = (uint8_t)((px[i + 2] * a + 127) / 255);
-        p[3] = (uint8_t)a;
-      }
-    }
+    const uint8_t *from = pixels + (((size_t)(sy + y) * (size_t)stride) + (size_t)(sx + left)) * 4;
+    uint8_t *to = data + (size_t)ty * rowBytes + (size_t)(tx0 + left) * 4;
+    premul_row(to, from, (int)count, 0);
   }
-  free(px);
   canvas_changed(c);
 }
 
@@ -4721,6 +4854,7 @@ static int gl_surfaces_on(void) {
 static void gl_surfaces_drop(GlCanvas *g) {
   for (int k = 0; k < GL_SURFACES; k++) {
     if (g->surf_mt[k] >= 0 && g_window_backend != NULL) {
+      gpu_raster_wait_texture(g->surf_mt[k]);
       mt_tex_wait_idle(g_window_backend, g->surf_mt[k]);
       g_window_backend->vt->tex_destroy(g_window_backend, g->surf_mt[k]);
     }
@@ -4834,7 +4968,9 @@ static int gl_present_surface(Canvas *c) {
   if (!gl_surfaces_ensure(g, w, h)) return 0;
   int k = (g->surf_cur + 1) % GL_SURFACES;
   // The surface was drawn GL_SURFACES frames ago; the frame that sampled it is normally long done.
+  // Both the compositor's own frames and a GPU raster frame may have sampled it: wait for both.
   if (g->surf_mt[k] >= 0 && g_window_backend != NULL) mt_tex_wait_idle(g_window_backend, g->surf_mt[k]);
+  gpu_raster_wait_texture(g->surf_mt[k]);
   GLint prev_read = 0, prev_draw = 0;
   glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read);
   glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prev_draw);
@@ -7260,80 +7396,79 @@ static void drop_shadow(unsigned char *px, size_t w, size_t h, size_t stride, co
 }
 
 /** The filter chain, in order: each function takes the whole layer as its input. */
+/** The colour matrix a filter function applies, if it is one: 20 numbers on straight colour (see
+ *  color_matrix). Answers 0 for a blur or a shadow, which aren't a colour change. */
+static int filter_matrix(const FilterOp *op, double *m) {
+  switch (op->kind) {
+    case FK_BRIGHTNESS:
+      matrix_identity(m);
+      m[0] = m[6] = m[12] = op->a;
+      return 1;
+    case FK_CONTRAST:
+      matrix_identity(m);
+      m[0] = m[6] = m[12] = op->a;
+      m[4] = m[9] = m[14] = 0.5 - 0.5 * op->a;
+      return 1;
+    case FK_GRAYSCALE: {
+      double t = 1 - op->a;
+      matrix_identity(m);
+      m[0] = 0.2126 + 0.7874 * t; m[1] = 0.7152 - 0.7152 * t; m[2] = 0.0722 - 0.0722 * t;
+      m[5] = 0.2126 - 0.2126 * t; m[6] = 0.7152 + 0.2848 * t; m[7] = 0.0722 - 0.0722 * t;
+      m[10] = 0.2126 - 0.2126 * t; m[11] = 0.7152 - 0.7152 * t; m[12] = 0.0722 + 0.9278 * t;
+      return 1;
+    }
+    case FK_HUE_ROTATE: {
+      double c = cos(op->a), s = sin(op->a);
+      matrix_identity(m);
+      m[0] = 0.213 + c * 0.787 - s * 0.213; m[1] = 0.715 - c * 0.715 - s * 0.715;
+      m[2] = 0.072 - c * 0.072 + s * 0.928;
+      m[5] = 0.213 - c * 0.213 + s * 0.143; m[6] = 0.715 + c * 0.285 + s * 0.140;
+      m[7] = 0.072 - c * 0.072 - s * 0.283;
+      m[10] = 0.213 - c * 0.213 - s * 0.787; m[11] = 0.715 - c * 0.715 + s * 0.715;
+      m[12] = 0.072 + c * 0.928 + s * 0.072;
+      return 1;
+    }
+    case FK_INVERT:
+      matrix_identity(m);
+      m[0] = m[6] = m[12] = 1 - 2 * op->a;
+      m[4] = m[9] = m[14] = op->a;
+      return 1;
+    case FK_OPACITY:
+      matrix_identity(m);
+      m[18] = op->a;
+      return 1;
+    case FK_SATURATE: {
+      double s = op->a;
+      matrix_identity(m);
+      m[0] = 0.213 + 0.787 * s; m[1] = 0.715 - 0.715 * s; m[2] = 0.072 - 0.072 * s;
+      m[5] = 0.213 - 0.213 * s; m[6] = 0.715 + 0.285 * s; m[7] = 0.072 - 0.072 * s;
+      m[10] = 0.213 - 0.213 * s; m[11] = 0.715 - 0.715 * s; m[12] = 0.072 + 0.928 * s;
+      return 1;
+    }
+    case FK_SEPIA: {
+      double t = 1 - op->a;
+      matrix_identity(m);
+      m[0] = 0.393 + 0.607 * t; m[1] = 0.769 - 0.769 * t; m[2] = 0.189 - 0.189 * t;
+      m[5] = 0.349 - 0.349 * t; m[6] = 0.686 + 0.314 * t; m[7] = 0.168 - 0.168 * t;
+      m[10] = 0.272 - 0.272 * t; m[11] = 0.534 - 0.534 * t; m[12] = 0.131 + 0.869 * t;
+      return 1;
+    }
+    default:
+      return 0;
+  }
+}
+
+/** The filter chain, in order: each function takes the whole layer as its input. */
 static void apply_filters(LayerBitmap *b, const FilterOp *ops, int count, double scale) {
   for (int i = 0; i < count; i++) {
     const FilterOp *op = &ops[i];
     double m[20];
-    switch (op->kind) {
-      case FK_BLUR:
-        gauss_blur(b->px, b->w, b->h, b->stride, op->a * scale);
-        break;
-      case FK_BRIGHTNESS:
-        matrix_identity(m);
-        m[0] = m[6] = m[12] = op->a;
-        color_matrix(b->px, b->w, b->h, b->stride, m);
-        break;
-      case FK_CONTRAST:
-        matrix_identity(m);
-        m[0] = m[6] = m[12] = op->a;
-        m[4] = m[9] = m[14] = 0.5 - 0.5 * op->a;
-        color_matrix(b->px, b->w, b->h, b->stride, m);
-        break;
-      case FK_GRAYSCALE: {
-        double t = 1 - op->a;
-        matrix_identity(m);
-        m[0] = 0.2126 + 0.7874 * t; m[1] = 0.7152 - 0.7152 * t; m[2] = 0.0722 - 0.0722 * t;
-        m[5] = 0.2126 - 0.2126 * t; m[6] = 0.7152 + 0.2848 * t; m[7] = 0.0722 - 0.0722 * t;
-        m[10] = 0.2126 - 0.2126 * t; m[11] = 0.7152 - 0.7152 * t; m[12] = 0.0722 + 0.9278 * t;
-        color_matrix(b->px, b->w, b->h, b->stride, m);
-        break;
-      }
-      case FK_HUE_ROTATE: {
-        double c = cos(op->a), s = sin(op->a);
-        matrix_identity(m);
-        m[0] = 0.213 + c * 0.787 - s * 0.213; m[1] = 0.715 - c * 0.715 - s * 0.715;
-        m[2] = 0.072 - c * 0.072 + s * 0.928;
-        m[5] = 0.213 - c * 0.213 + s * 0.143; m[6] = 0.715 + c * 0.285 + s * 0.140;
-        m[7] = 0.072 - c * 0.072 - s * 0.283;
-        m[10] = 0.213 - c * 0.213 - s * 0.787; m[11] = 0.715 - c * 0.715 + s * 0.715;
-        m[12] = 0.072 + c * 0.928 + s * 0.072;
-        color_matrix(b->px, b->w, b->h, b->stride, m);
-        break;
-      }
-      case FK_INVERT:
-        matrix_identity(m);
-        m[0] = m[6] = m[12] = 1 - 2 * op->a;
-        m[4] = m[9] = m[14] = op->a;
-        color_matrix(b->px, b->w, b->h, b->stride, m);
-        break;
-      case FK_OPACITY:
-        matrix_identity(m);
-        m[18] = op->a;
-        color_matrix(b->px, b->w, b->h, b->stride, m);
-        break;
-      case FK_SATURATE: {
-        double s = op->a;
-        matrix_identity(m);
-        m[0] = 0.213 + 0.787 * s; m[1] = 0.715 - 0.715 * s; m[2] = 0.072 - 0.072 * s;
-        m[5] = 0.213 - 0.213 * s; m[6] = 0.715 + 0.285 * s; m[7] = 0.072 - 0.072 * s;
-        m[10] = 0.213 - 0.213 * s; m[11] = 0.715 - 0.715 * s; m[12] = 0.072 + 0.928 * s;
-        color_matrix(b->px, b->w, b->h, b->stride, m);
-        break;
-      }
-      case FK_SEPIA: {
-        double t = 1 - op->a;
-        matrix_identity(m);
-        m[0] = 0.393 + 0.607 * t; m[1] = 0.769 - 0.769 * t; m[2] = 0.189 - 0.189 * t;
-        m[5] = 0.349 - 0.349 * t; m[6] = 0.686 + 0.314 * t; m[7] = 0.168 - 0.168 * t;
-        m[10] = 0.272 - 0.272 * t; m[11] = 0.534 - 0.534 * t; m[12] = 0.131 + 0.869 * t;
-        color_matrix(b->px, b->w, b->h, b->stride, m);
-        break;
-      }
-      case FK_DROP_SHADOW:
-        drop_shadow(b->px, b->w, b->h, b->stride, op, scale);
-        break;
-      default:
-        break;
+    if (op->kind == FK_BLUR) {
+      gauss_blur(b->px, b->w, b->h, b->stride, op->a * scale);
+    } else if (op->kind == FK_DROP_SHADOW) {
+      drop_shadow(b->px, b->w, b->h, b->stride, op, scale);
+    } else if (filter_matrix(op, m)) {
+      color_matrix(b->px, b->w, b->h, b->stride, m);
     }
   }
 }
@@ -7513,10 +7648,13 @@ static void backdrop_store(const Cmd *c, const unsigned char *base, size_t strid
  * the box (a negative backdrop count) — draws the result the last real filter left instead, so a
  * frame that repaints part of a blurred panel costs nothing to filter.
  */
-static void apply_backdrop(CGContextRef ctx, const Cmd *c, const EffectSpec *spec, double scale,
-                           const Cmd *clip) {
+static void apply_backdrop_locked(CGContextRef ctx, const Cmd *c, const EffectSpec *spec,
+                                 double scale, const Cmd *clip) {
   unsigned char *base = CGBitmapContextGetData(ctx);
   if (!base || spec->bcount == 0) return;
+  // A compositor chunk draws the element over the backdrop its backend filtered: this raster is
+  // the element alone.
+  if (c->skip_backdrop) return;
   // The filter is part of the element's painting: an element faded to nothing paints nothing, and
   // its backdrop filter must not leave the filtered backdrop behind.
   if (!(spec->alpha > 0)) return;
@@ -7608,13 +7746,26 @@ static void apply_backdrop(CGContextRef ctx, const Cmd *c, const EffectSpec *spe
                       bx, by, shape);
     CGPathRelease(shape);
   } else {
-    for (long y = 0; y < bh; y++) {
-      memcpy(base + (size_t)(mrow + y) * fstride + (size_t)bx * 4,
-        buf + (size_t)(y + pad) * lstride + (size_t)pad * 4, (size_t)bw * 4);
-    }
+    // With no border shape of its own the result still goes through CoreGraphics: the clips the
+    // element sits inside — a rounded overflow box — cut the filtered pixels as they cut the
+    // element, and a write straight into the bitmap's rows would step around them.
+    draw_backdrop_box(ctx, buf + (size_t)pad * lstride + (size_t)pad * 4, bw, bh, lstride, bx, by,
+                      NULL);
   }
   free(buf);
   if (!g_layer_images_on) backdrop_store(c, base, fstride, bx, by, mrow, bw, bh, scale);
+}
+
+/** The kept images are one cache, and a raster worker can reach this function (a frame that could
+ *  not be chunked draws some of its layers on the pool): the lookup, the draw of a kept image and
+ *  the store all hold the cache's lock, so a worker never frees or copies a buffer another thread
+ *  is drawing. */
+static pthread_mutex_t g_backdrop_lock = PTHREAD_MUTEX_INITIALIZER;
+static void apply_backdrop(CGContextRef ctx, const Cmd *c, const EffectSpec *spec, double scale,
+                           const Cmd *clip) {
+  pthread_mutex_lock(&g_backdrop_lock);
+  apply_backdrop_locked(ctx, c, spec, scale, clip);
+  pthread_mutex_unlock(&g_backdrop_lock);
 }
 
 /** The CoreGraphics blend mode for a mix-blend-mode value. Its order isn't CSS's. */static CGBlendMode blend_mode(int mode) {
@@ -9283,13 +9434,19 @@ void host_open(double width, double height, const uint8_t *title, size_t title_l
 
     NSString *opts = str_from(options, options_len);
     NSString *tbStyle = window_option(opts, @"titlebar") ?: @"default";
+    // The resizability and size limits are the state the runtime set while the page mounted
+    // (window.resizable and friends), so a script that changed them before the window opened is
+    // not overridden by the markup it started from.
     NSWindowStyleMask mask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable;
-    if (![window_option(opts, @"resizable") isEqualToString:@"no"]) mask |= NSWindowStyleMaskResizable;
+    if (g_resizable) mask |= NSWindowStyleMaskResizable;
     // Every style but the default draws the page under the titlebar, with the traffic lights over it.
     g_tb_overlay = ![tbStyle isEqualToString:@"default"];
     if (g_tb_overlay) mask |= NSWindowStyleMaskFullSizeContentView;
+    // The opening size stays within the limits the page set, as a later resize would.
+    const double open_w = clamp_content(width, g_min_w, g_max_w);
+    const double open_h = clamp_content(height, g_min_h, g_max_h);
     g_window = [[NativeWindow alloc]
-        initWithContentRect:NSMakeRect(0, 0, width, height)
+        initWithContentRect:NSMakeRect(0, 0, open_w, open_h)
                   styleMask:mask
                     backing:NSBackingStoreBuffered
                       defer:NO];
@@ -9307,9 +9464,12 @@ void host_open(double width, double height, const uint8_t *title, size_t title_l
         g_window.toolbarStyle = NSWindowToolbarStyleUnified;
       }
     }
-    NSString *minW = window_option(opts, @"min-width"), *minH = window_option(opts, @"min-height");
-    if (minW || minH) g_window.contentMinSize = NSMakeSize(minW ? minW.doubleValue : 0, minH ? minH.doubleValue : 0);
-    g_view = [[NativeView alloc] initWithFrame:NSMakeRect(0, 0, width, height)];
+    if (g_min_w > 0 || g_min_h > 0) g_window.contentMinSize = NSMakeSize(g_min_w, g_min_h);
+    if (g_max_w > 0 || g_max_h > 0) {
+      g_window.contentMaxSize = NSMakeSize(g_max_w > 0 ? g_max_w : CGFLOAT_MAX,
+                                           g_max_h > 0 ? g_max_h : CGFLOAT_MAX);
+    }
+    g_view = [[NativeView alloc] initWithFrame:NSMakeRect(0, 0, open_w, open_h)];
     if (window_compositing()) {
       // The view hosts a CAMetalLayer: the compositor draws each frame into its drawable, and
       // AppKit has no backing store of its own to draw a second copy into.
@@ -9559,8 +9719,8 @@ void host_ax_tree(const uint8_t *json, size_t n) {
   }
 }
 
-double host_view_width(void) { return g_view ? g_view.bounds.size.width : 0; }
-double host_view_height(void) { return g_view ? g_view.bounds.size.height : 0; }
+double host_view_width(void) { return g_view ? g_view.bounds.size.width : g_headless_w; }
+double host_view_height(void) { return g_view ? g_view.bounds.size.height : g_headless_h; }
 double host_event_x(void) { return g_ex; }
 double host_event_dx(void) { return g_dx; }
 double host_event_dy(void) { return g_dy; }
@@ -10712,6 +10872,22 @@ static int32_t spawn_window(NSString *route, NSString *name, NSString *features)
   return child_id;
 }
 
+/**
+ * Opens `url` in the user's default application for it: the browser for an address a page opens,
+ * the mail client for a mailto: one. Only a page that asked during a user gesture gets here, and
+ * the runtime refuses every scheme but http, https and mailto before the call. 1 when the system
+ * took the URL, 0 when it did not.
+ */
+int32_t host_open_external(const uint8_t *url, size_t n) {
+  // A run with no window (a headless one: a snapshot, or the WPT runner) has no desktop to open
+  // anything on, and never reaches this call with a gesture of its own.
+  if (g_window == nil) return 0;
+  @autoreleasepool {
+    NSURL *target = [NSURL URLWithString:str_from(url, n)];
+    return target != nil && [[NSWorkspace sharedWorkspace] openURL:target] ? 1 : 0;
+  }
+}
+
 int32_t host_window_open(const uint8_t *url, size_t n, const uint8_t *name, size_t name_len,
                          const uint8_t *features, size_t features_len) {
   @autoreleasepool {
@@ -10734,7 +10910,7 @@ int32_t host_window_open(const uint8_t *url, size_t n, const uint8_t *name, size
 int32_t host_window_id(void) { return g_win_id; }
 
 void host_window_close(int32_t id) {
-  if (id <= 0) {
+  if (id == 0) {
     if (g_window != nil) {
       g_close_approved = 1;
       [g_window close];
@@ -10750,7 +10926,7 @@ void host_window_close(int32_t id) {
 }
 
 void host_window_focus(int32_t id) {
-  if (id <= 0) {
+  if (id == 0) {
     [NSApp activateIgnoringOtherApps:YES];
     if (g_window != nil) [g_window makeKeyAndOrderFront:nil];
     return;
@@ -10768,20 +10944,24 @@ void host_window_blur(void) { [NSApp deactivate]; }
 
 int32_t host_window_closed(void) { return g_closed_child; }
 
-/** A headless run's page size, from the frame the runtime gives the window it doesn't open. */
-static double g_headless_w = 0, g_headless_h = 0;
 
 void host_window_set_frame(double x, double y, double w, double h) {
   if (g_window == nil) {
-    if (w >= 0) g_headless_w = w;
-    if (h >= 0) g_headless_h = h;
+    // A headless run has no window to resize, but it has a frame: the page's size, kept here.
+    // A change to it is the resize event a window would send, so `resizeTo` under NATIVE_STEPS
+    // behaves as it does in a window.
+    const int first = g_headless_w == 0 && g_headless_h == 0;
+    int resized = 0;
+    if (w >= 0) { const double v = clamp_content(w, g_min_w, g_max_w); if (v != g_headless_w) { g_headless_w = v; resized = 1; } }
+    if (h >= 0) { const double v = clamp_content(h, g_min_h, g_max_h); if (v != g_headless_h) { g_headless_h = v; resized = 1; } }
+    if (resized && !first) g_resized = 1;
     return;
   }
   NSRect frame = g_window.frame;
   if (w >= 0 || h >= 0) {
     NSSize content = g_window.contentLayoutRect.size;
-    if (w >= 0) content.width = w;
-    if (h >= 0) content.height = h;
+    if (w >= 0) content.width = clamp_content(w, g_min_w, g_max_w);
+    if (h >= 0) content.height = clamp_content(h, g_min_h, g_max_h);
     frame = [g_window frameRectForContentRect:NSMakeRect(0, 0, content.width, content.height)];
     frame.origin = g_window.frame.origin;
   }
@@ -10800,13 +10980,51 @@ void host_window_set_frame(double x, double y, double w, double h) {
 }
 
 double host_window_frame(int32_t which) {
-  if (g_window == nil) return 0;
+  if (g_window == nil) {
+    if (which == 2) return g_headless_w;
+    if (which == 3) return g_headless_h;
+    return 0;
+  }
   NSRect frame = g_window.frame;
   NSRect visible = g_window.screen != nil ? g_window.screen.visibleFrame : [NSScreen mainScreen].visibleFrame;
   if (which == 0) return frame.origin.x - visible.origin.x;
   if (which == 1) return (visible.origin.y + visible.size.height) - NSMaxY(frame);
   if (which == 2) return frame.size.width;
   return frame.size.height;
+}
+
+int32_t host_window_resizable(void) {
+  if (g_window != nil) return (g_window.styleMask & NSWindowStyleMaskResizable) != 0 ? 1 : 0;
+  return g_resizable;
+}
+
+void host_window_set_resizable(int32_t on) {
+  g_resizable = on != 0;
+  if (g_window == nil) return;
+  // The resizable style is what gives the edge its drag and lights the zoom control; taking it
+  // off leaves resizeTo() free to set any size the page asks for.
+  NSWindowStyleMask mask = g_window.styleMask;
+  if (g_resizable) mask |= NSWindowStyleMaskResizable;
+  else mask &= ~NSWindowStyleMaskResizable;
+  if (mask != g_window.styleMask) g_window.styleMask = mask;
+}
+
+void host_window_set_size_limits(double minW, double minH, double maxW, double maxH) {
+  g_min_w = minW > 0 ? minW : 0;
+  g_min_h = minH > 0 ? minH : 0;
+  g_max_w = maxW > 0 ? maxW : 0;
+  g_max_h = maxH > 0 ? maxH : 0;
+  if (g_window == nil) return;
+  g_window.contentMinSize = NSMakeSize(g_min_w, g_min_h);
+  g_window.contentMaxSize = NSMakeSize(g_max_w > 0 ? g_max_w : CGFLOAT_MAX,
+                                       g_max_h > 0 ? g_max_h : CGFLOAT_MAX);
+}
+
+double host_window_size_limit(int32_t which) {
+  if (which == 0) return g_min_w;
+  if (which == 1) return g_min_h;
+  if (which == 2) return g_max_w;
+  return g_max_h;
 }
 
 void host_window_fullscreen(int32_t on) {
@@ -11105,8 +11323,22 @@ static int window_composite(void);
 /** Composites a headless frame as the window would; defined with the window's compositing. */
 static void headless_live_composite(void);
 
+/** Whether an unsplittable page may fall back to the grouped chunk walk. */
+static int compositor_grouped_fallback(void);
+
+/** The picture a headless run keeps of its last full frame (see the damage section below). */
+static unsigned char *g_head_pic;
+static int g_head_pic_w, g_head_pic_h;
+static int g_head_pic_damaged;
+static int head_pic_ready(void);
+static void head_pic_capture(double width, double height);
+static void head_pic_patch(double width, double height);
+
 void host_present(double width, double height) {
   if (!g_view) {
+    // The frame just painted is the picture a later damaged frame patches over — unless the run
+    // composites as a window does, in which case the compositor keeps the picture.
+    if (!(headless_live() && window_compositing())) head_pic_capture(width, height);
     headless_live_composite();
     return;
   }
@@ -11160,6 +11392,15 @@ static int backdrop_cache_ready(void) {
  *  the rectangles the frame moved are marked for display. */
 void host_present_region(const uint8_t *rects, size_t n, double width, double height) {
   if (!g_view) {
+    // A frame that moves transforms or opacities presents without damage rects, so the picture a
+    // later damaged frame patches has to be refreshed from this frame's list.
+    if (!(headless_live() && window_compositing())) {
+      if (verify_enabled()) verify_capture_full(width, height);
+      // After a damaged frame the list holds only that damage: composing it over the picture
+      // keeps the rest of the frame, while replacing the picture with it would blank it.
+      if (g_head_pic_damaged) head_pic_patch(width, height);
+      else head_pic_capture(width, height);
+    }
     // A headless run composites its frame the way the window would, whole list and all.
     headless_live_composite();
     return;
@@ -11177,7 +11418,9 @@ void host_present_region(const uint8_t *rects, size_t n, double width, double he
     // A picture the compositor couldn't chunk is not patchable: the window shows that picture,
     // not the view's backing, so the frame is presented whole instead of over a backing that
     // never held it.
+    g_gpu_skip_frame = 1;
     host_present(width, height);
+    g_gpu_skip_frame = 0;
     return;
   }
   // The frame is drawn by the view instead, so the picture no longer matches what it shows.
@@ -11200,7 +11443,10 @@ void host_present_region(const uint8_t *rects, size_t n, double width, double he
 
 /** Presents only the damaged rectangles: the view keeps the rest of its backing. */
 void host_present_damage(const uint8_t *rects, size_t n, double width, double height) {
-  if (!g_view) return;
+  if (!g_view) {
+    head_pic_patch(width, height);
+    return;
+  }
   present_mark("page-present");
   parse_damage_rects(rects, n);
   // A compositing window patches its chunk list instead of drawing the view's backing.
@@ -11239,6 +11485,68 @@ static void verify_capture_full(double width, double height) {
   g_mac_prev_px = rgba;
   g_mac_prev_w = pw;
   g_mac_prev_h = ph;
+}
+
+// A headless run keeps the picture its last full frame left, so a damaged frame patches it and
+// the snapshot that follows shows the composed frame rather than the damaged regions alone.
+static unsigned char *g_head_pic = NULL;
+static int g_head_pic_w = 0, g_head_pic_h = 0;
+static int g_head_pic_damaged = 0;
+/** Device pixels per CSS px the retained picture is kept at: a headless snapshot's scale. */
+static const double HEAD_PIC_SCALE = 2.0;
+
+static int head_pic_ready(void) { return g_head_pic != NULL; }
+
+static void head_pic_capture(double width, double height) {
+  int pw = (int)ceil(width * HEAD_PIC_SCALE), ph = (int)ceil(height * HEAD_PIC_SCALE);
+  if (pw <= 0 || ph <= 0) return;
+  unsigned char *rgba = NULL;
+  if (!raster_flat_rgba(HEAD_PIC_SCALE, pw, ph, &rgba)) return;
+  free(g_head_pic);
+  g_head_pic = rgba;
+  g_head_pic_w = pw;
+  g_head_pic_h = ph;
+  g_head_pic_damaged = 0;
+}
+
+/** Replays the damaged list over the picture the last full frame left. */
+static void head_pic_patch(double width, double height) {
+  int pw = (int)ceil(width * HEAD_PIC_SCALE), ph = (int)ceil(height * HEAD_PIC_SCALE);
+  if (g_head_pic == NULL || g_head_pic_w != pw || g_head_pic_h != ph) return;
+  CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+  CGContextRef ctx = CGBitmapContextCreate(NULL, (size_t)pw, (size_t)ph, 8, 0, cs,
+                                           (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+  CGColorSpaceRelease(cs);
+  if (ctx == NULL) return;
+  unsigned char *data = CGBitmapContextGetData(ctx);
+  size_t stride = CGBitmapContextGetBytesPerRow(ctx);
+  if (data != NULL) {
+    for (int y = 0; y < ph; y++) {
+      memcpy(data + (size_t)y * stride, g_head_pic + (size_t)y * (size_t)pw * 4u, (size_t)pw * 4u);
+    }
+  }
+  CGContextTranslateCTM(ctx, 0, ph);
+  CGContextScaleCTM(ctx, HEAD_PIC_SCALE, -HEAD_PIC_SCALE);
+  int saved = g_layer_images_on;
+  int saved_region = g_present_region;
+  g_layer_images_on = 0;
+  g_present_region = 1;
+  replay(ctx, width, height);
+  g_present_region = saved_region;
+  g_layer_images_on = saved;
+  CGContextFlush(ctx);
+  if (data != NULL) {
+    unsigned char *next = (unsigned char *)malloc((size_t)pw * 4u * (size_t)ph);
+    if (next != NULL) {
+      for (int y = 0; y < ph; y++) {
+        memcpy(next + (size_t)y * (size_t)pw * 4u, data + (size_t)y * stride, (size_t)pw * 4u);
+      }
+      free(g_head_pic);
+      g_head_pic = next;
+      g_head_pic_damaged = 1;
+    }
+  }
+  CGContextRelease(ctx);
 }
 
 void host_damage_reference(double width, double height) {
@@ -11412,6 +11720,7 @@ static int metal_cmd_view(void *ctx, int list_id, int index, CompCmdView *out) {
   switch (c->kind) {
     case CMD_TRANSFORM:
       out->kind = COMP_CMD_TRANSFORM;
+      out->scroll = c->pkind == CMD_PK_SCROLL;
       out->matrix.m[0] = (float)c->p0;
       out->matrix.m[1] = (float)c->p1;
       out->matrix.m[4] = (float)c->p2;
@@ -11420,10 +11729,17 @@ static int metal_cmd_view(void *ctx, int list_id, int index, CompCmdView *out) {
       out->matrix.m[12] = (float)c->r[0];
       out->matrix.m[13] = (float)c->r[1];
       out->matrix.m[15] = 1.0f;
+      // A scroll container's translation snaps in page space, as the replay does; a CSS
+      // transform snaps in device space.
+      out->scroll = c->pkind == CMD_PK_SCROLL;
       return 1;
     case CMD_CLIP:
-      out->kind = COMP_CMD_CLIP;
+      // A clip's own radius is part of its shape: the walk and the compositor cut by it, not by
+      // the box alone. Without it a child painting into a rounded ancestor's corner kept its
+      // square corner, and a backdrop filter drawn under it escaped the same way.
+      out->kind = c->radius > 0 ? COMP_CMD_CLIP_ROUND : COMP_CMD_CLIP;
       out->x = c->x; out->y = c->y; out->w = c->w; out->h = c->h;
+      out->radius = c->radius;
       return 1;
     case CMD_CLIP_ROUND: {
       out->kind = COMP_CMD_CLIP_ROUND;
@@ -11446,6 +11762,21 @@ static int metal_cmd_view(void *ctx, int list_id, int index, CompCmdView *out) {
       out->simple = spec.count == 0 && spec.bcount == 0 && spec.blend == 0;
       // A backdrop filter shows the pixels behind it, so a mask that holds one stays whole.
       out->backdrop = spec.bcount != 0;
+      // A filter or opacity group can be rastered as a chunk; a blend mode cannot, since it needs
+      // the pixels under it.
+      out->effect_chunk = spec.blend == 0 && !out->simple;
+      // A blend group's result depends on the page behind it, which its own commands don't hold.
+      out->blend = spec.blend != 0;
+      // A filter paints its region past the boxes inside it: the border box grown as the
+      // transparency layer's ink is (see ink_range), so a chunk's raster covers the whole result.
+      if (spec.count > 0) {
+        double grow_x = c->w * 0.1 + 12, grow_y = c->h * 0.1 + 12;
+        out->x = c->x - grow_x;
+        out->y = c->y - grow_y;
+        out->w = c->w + 2 * grow_x;
+        out->h = c->h + 2 * grow_y;
+        out->boxed = 1;
+      }
       return 1;
     }
     case CMD_UNCLIP:
@@ -11581,7 +11912,9 @@ static int raster_chunk_rgba(const CompWalkChunk *c, const CompMatrix *m, int cl
   g_replay_limit = (size_t)(c->first + c->count);
   ReplayState st;
   st.depth = 0;
-  st.transforms = c->transforms;
+  // The replay counts a scroll translation out of its snapping (see CMD_TRANSFORM), so the
+  // chunk's own count starts from the transforms that are not scrolls.
+  st.transforms = c->transforms - c->scroll_transforms;
   replay_range(bctx, (size_t)c->first, &st);
   g_replay_limit = saved_limit;
   g_list = saved;
@@ -11710,7 +12043,15 @@ typedef struct {
   int own; // rastered in the layer's own space, so the compositor can move it with a matrix
   int transient; // drawn this frame only: the budget was full, so the tiles are dropped after
   int tex_count;
+  int tile_cap;
   WinTile *tiles;
+  // The 256-pixel cells of the chunk's own raster space that have been rastered, whether or not
+  // their pixels were empty. A scroll can expose a cell outside the frame the paint recorded; the
+  // compositor rasteres the cells the viewport now needs that this list doesn't hold (see
+  // win_fill_visible_tiles).
+  int cover_count;
+  int cover_cap;
+  CompRect *covers;
   CompMatrix raster_m; // the matrix a chunk whose state is baked in was rastered with
   int pending; // this frame queued its raster and has not taken the pixels yet
   unsigned long serial; // the paint the tiles were made in; 0 when the entry has no picture
@@ -11729,15 +12070,54 @@ static int g_win_count = 0;
 static int g_win_tiles = 0;
 static int g_win_empty_tiles = 0; // tiles whose pixels were all transparent, never uploaded
 
+/** The tile budget. `NATIVE_TILE_BUDGET` lets a test cross it with a short page. */
+static int win_tile_budget(void) {
+  static int budget = -1;
+  if (budget < 0) {
+    const char *env = getenv("NATIVE_TILE_BUDGET");
+    budget = env != NULL ? atoi(env) : WIN_TILE_BUDGET;
+    if (budget <= 0) budget = WIN_TILE_BUDGET;
+  }
+  return budget;
+}
+
+/** Whether `NATIVE_TILE_CHECK=1` asks for the host's tile invariants. */
+static int win_tile_check_enabled(void) {
+  static int enabled = -1;
+  if (enabled < 0) {
+    const char *env = getenv("NATIVE_TILE_CHECK");
+    enabled = env != NULL && env[0] == '1' && env[1] == 0;
+  }
+  return enabled;
+}
+
+/** With `NATIVE_TILE_CHECK=1`, compares the counted tiles with the tiles the retained chunks
+ *  hold after the frame's transient chunks were dropped. */
+static void win_check_tile_counter(void) {
+  if (!win_tile_check_enabled()) return;
+  int counted = 0;
+  for (int i = 0; i < g_win_count; i++) {
+    if (!g_win_chunks[i].transient) counted += g_win_chunks[i].tex_count;
+  }
+  if (counted != g_win_tiles) {
+    fprintf(stderr, "native: tile counter mismatch counted=%d budgeted=%d\n", counted, g_win_tiles);
+  } else {
+    fprintf(stderr, "native: tile counter counted=%d budgeted=%d\n", counted, g_win_tiles);
+  }
+}
+
 /** Whether a damaged frame can patch the last picture: the picture has to be there to patch, and
  *  the runtime has to have named what it changed, so the frame is a damage frame and not a full
  *  paint it chose to present as one. */
 int32_t host_damage_can_merge(const uint8_t *serials, size_t n, const uint8_t *rects, size_t m) {
-  // The GPU rasterizer redraws a dirty frame whole, so a damaged list is never merged into a
-  // retained picture while it is on.
-  if (gpu_raster_on()) return 0;
   (void)serials; // the boxes are named; the picture is patched over their rectangles
   (void)rects;
+  // A headless run with no compositor has no window context to patch: it keeps the picture its
+  // last full frame left. A headless run that composites presents through the compositor, as a
+  // window does, and follows the window's rules below.
+  if (g_view == nil && !(headless_live() && window_compositing())) {
+    return head_pic_ready() ? 1 : 0;
+  }
   if (!window_compositing() || n == 0 || m == 0) return 0;
   // The picture holds the last frame at the size it was drawn: a window that changed size has
   // none of this frame's size to patch, and a damaged list painted as a whole frame would show
@@ -11754,6 +12134,14 @@ int32_t host_damage_can_merge(const uint8_t *serials, size_t n, const uint8_t *r
     return mt_stage_picture_ready(g_window_backend, pw, ph);
   }
   if (g_pic_cur < 0 || g_pic_w != pw || g_pic_h != ph) return 0;
+  return 1;
+}
+
+/** Whether the host's display list holds the whole frame: a headless run with no compositor
+ *  patches the picture its last full frame left, and a damaged frame's list holds only its
+ *  regions, so a transform-only frame can't be composited from it. */
+int32_t host_frame_list_whole(void) {
+  if (g_view == nil && !(headless_live() && window_compositing())) return g_head_pic_damaged ? 0 : 1;
   return 1;
 }
 
@@ -11785,8 +12173,13 @@ static void win_drop_tiles(WinChunk *e) {
   if (!e->transient) g_win_tiles -= e->tex_count;
   if (g_win_tiles < 0) g_win_tiles = 0;
   free(e->tiles);
+  free(e->covers);
   e->tiles = NULL;
+  e->covers = NULL;
   e->tex_count = 0;
+  e->tile_cap = 0;
+  e->cover_count = 0;
+  e->cover_cap = 0;
   e->serial = 0;
   e->key = 0;
   e->own = 0;
@@ -11843,20 +12236,69 @@ static void win_pic_show(CompBackend *b, int target, int tex, int pw, int ph) {
   b->vt->present(b);
 }
 
-/** Cuts a chunk's raster into tiles, uploads them, and records where each sits. */
-static int win_upload_tiles(WinChunk *e, const unsigned char *rgba, CompRect ink) {
-  int count = comp_tile_count(ink);
+/** Makes room for `add` more tiles on a chunk. */
+static int win_reserve_tiles(WinChunk *e, int add) {
+  int need = e->tex_count + add;
+  if (need <= e->tile_cap) return 1;
+  int cap = e->tile_cap > 0 ? e->tile_cap : 8;
+  while (cap < need) cap *= 2;
+  WinTile *grown = (WinTile *)realloc(e->tiles, (size_t)cap * sizeof(WinTile));
+  if (grown == NULL) return 0;
+  e->tiles = grown;
+  e->tile_cap = cap;
+  return 1;
+}
+
+/** Records a cell as rastered on a chunk, whether its pixels were empty or not. */
+static int win_cover_add(WinChunk *e, CompRect cell) {
+  if (e->cover_count >= e->cover_cap) {
+    int cap = e->cover_cap > 0 ? e->cover_cap * 2 : 16;
+    CompRect *grown = (CompRect *)realloc(e->covers, (size_t)cap * sizeof(CompRect));
+    if (grown == NULL) return 0;
+    e->covers = grown;
+    e->cover_cap = cap;
+  }
+  e->covers[e->cover_count++] = cell;
+  return 1;
+}
+
+/** Whether a chunk has rastered the 256-pixel cell at `cell`. */
+static int win_covers_tile(const WinChunk *e, CompRect cell) {
+  for (int i = 0; i < e->cover_count; i++) {
+    const CompRect *c = &e->covers[i];
+    if (c->x == cell.x && c->y == cell.y && c->w == cell.w && c->h == cell.h) return 1;
+  }
+  return 0;
+}
+
+/**
+ * Cuts a chunk's raster into tiles, uploads them, and records where each sits. `cover` is the
+ * region the raster was asked for, on the 256-pixel grid: every one of its cells is marked as
+ * rastered, including a cell with no ink, so a later scroll knows what it still has to make.
+ */
+static int win_upload_tiles(WinChunk *e, const unsigned char *rgba, CompRect ink, CompRect cover) {
+  int count = comp_tile_count(cover);
+  // A region is at most the frame: an own-space band past the budget already fell back to the
+  // frame-clamped device-space raster (win_visible_tiles). A frame-sized region past the tile
+  // budget is a transient chunk, which this frame draws and then drops, so it must still upload:
+  // refusing it would leave the chunk blank.
   if (count <= 0) return 0;
-  e->tiles = (WinTile *)calloc((size_t)count, sizeof(WinTile));
-  if (e->tiles == NULL) return 0;
   for (int t = 0; t < count; t++) {
     CompRect tile;
-    if (!comp_tile_at(ink, t, &tile)) break;
+    if (!comp_tile_at(cover, t, &tile)) break;
+    if (rgba == NULL) {
+      win_cover_add(e, tile);
+      continue;
+    }
     int x0 = tile.x > ink.x ? tile.x : ink.x;
     int y0 = tile.y > ink.y ? tile.y : ink.y;
     int x1 = tile.x + tile.w < ink.x + ink.w ? tile.x + tile.w : ink.x + ink.w;
     int y1 = tile.y + tile.h < ink.y + ink.h ? tile.y + tile.h : ink.y + ink.h;
-    if (x1 <= x0 || y1 <= y0) continue;
+    if (x1 <= x0 || y1 <= y0) {
+      // The cell holds no ink: the raster's pixels there are the transparent ones it started with.
+      win_cover_add(e, tile);
+      continue;
+    }
     int w = x1 - x0, h = y1 - y0;
     unsigned char *sub = (unsigned char *)malloc((size_t)w * 4u * (size_t)h);
     if (sub == NULL) continue;
@@ -11879,6 +12321,11 @@ static int win_upload_tiles(WinChunk *e, const unsigned char *rgba, CompRect ink
     }
     if (!any) {
       g_win_empty_tiles++;
+      win_cover_add(e, tile);
+      free(sub);
+      continue;
+    }
+    if (!win_reserve_tiles(e, 1)) {
       free(sub);
       continue;
     }
@@ -11889,10 +12336,22 @@ static int win_upload_tiles(WinChunk *e, const unsigned char *rgba, CompRect ink
       e->tiles[e->tex_count].rect = (CompRect){x0, y0, w, h};
       e->tex_count++;
       if (!e->transient) g_win_tiles++;
+      win_cover_add(e, tile);
     }
     free(sub);
   }
   return e->tex_count;
+}
+
+/** The 256-pixel cells a device-space rect touches, as one rect aligned to their grid. */
+static CompRect tile_aligned(CompRect r) {
+  int count = comp_tile_count(r);
+  if (count <= 0) return (CompRect){0, 0, 0, 0};
+  CompRect first, last;
+  if (!comp_tile_at(r, 0, &first) || !comp_tile_at(r, count - 1, &last)) {
+    return (CompRect){0, 0, 0, 0};
+  }
+  return (CompRect){first.x, first.y, last.x + last.w - first.x, last.y + last.h - first.y};
 }
 
 /**
@@ -12071,7 +12530,17 @@ static int window_composite(void) {
   if ((int)g_metal_layer.drawableSize.width != pw || (int)g_metal_layer.drawableSize.height != ph) {
     g_metal_layer.drawableSize = CGSizeMake(pw, ph);
   }
-  if (gpu_raster_on() && gpu_raster_frame(-1, scale, pw, ph)) return 1;
+  // A damage-limited frame is a partial display list: the existing compositor patches it into the
+  // picture it kept, reusing its chunks. Full frames draw through the GPU scene into the same
+  // picture texture, so a later damage patch has the picture the window shows.
+  if (!g_damage_frame && !g_gpu_skip_frame && gpu_raster_on()) {
+    int pic = win_pic_ensure(g_window_backend, pw, ph) ? (g_pic_cur == 0 ? 1 : 0) : -1;
+    if (pic >= 0 && gpu_raster_frame(g_pic_tex[pic], scale, pw, ph)) {
+      win_pic_show(g_window_backend, -1, g_pic_tex[pic], pw, ph);
+      g_pic_cur = pic;
+      return 1;
+    }
+  }
   return composite_frame_into(g_window_backend, -1, scale, pw, ph);
 }
 
@@ -12105,6 +12574,230 @@ static CompRect chunk_region(const CompWalkChunk *c, const CompMatrix *m, int pw
   return (CompRect){x0, y0, x1 - x0, y1 - y0};
 }
 
+/** out = b * a, for the 4x5 colour matrices color_matrix takes (straight colour, alpha row). */
+static void color_matrix_mul(double *out, const double *b, const double *a) {
+  for (int row = 0; row < 4; row++) {
+    for (int col = 0; col < 4; col++) {
+      double v = 0;
+      for (int k = 0; k < 4; k++) v += b[row * 5 + k] * a[k * 5 + col];
+      out[row * 5 + col] = v;
+    }
+    double v = b[row * 5 + 4];
+    for (int k = 0; k < 4; k++) v += b[row * 5 + k] * a[k * 5 + 4];
+    out[row * 5 + 4] = v;
+  }
+}
+
+/** How a backdrop chain's colour step splits around its blur. The chain is a list of filter
+ *  functions CSS applies left to right, so a colour step before the blur colours the pixels the
+ *  blur then spreads, and one after it colours the blurred result: the two are different pictures.
+ *  `pre` takes the step when it comes before the first blur, `post` when it comes after the last
+ *  one. Answers 0 when the chain holds a shadow, more than one colour step, or a colour step the
+ *  order can't place. */
+static int chunk_backdrop_color(const EffectSpec *spec, int bcount, double pre[20],
+                                double post[20]) {
+  matrix_identity(pre);
+  matrix_identity(post);
+  int color_at = -1, first_blur = -1, last_blur = -1;
+  for (int i = 0; i < bcount; i++) {
+    if (spec->bops[i].kind == FK_BLUR) {
+      if (first_blur < 0) first_blur = i;
+      last_blur = i;
+      continue;
+    }
+    // Every filter step clamps its own result to 0..1, and a product of two matrices cannot: one
+    // step folds exactly; a chain of them keeps the flat replay.
+    if (color_at >= 0) return 0;
+    color_at = i;
+  }
+  if (color_at < 0) return 1; // blur alone
+  double m[20];
+  if (!filter_matrix(&spec->bops[color_at], m)) return 0;
+  if (first_blur < 0 || color_at > last_blur) {
+    memcpy(post, m, sizeof(m));
+    return 1;
+  }
+  if (color_at < first_blur) {
+    memcpy(pre, m, sizeof(m));
+    return 1;
+  }
+  return 0; // between two blurs: the pass has one colour point on each side of one blur
+}
+
+/** The backdrop a chunk's element sits over, in device pixels: the blur the chain asks for and the
+ *  colour it leaves. Answers 0 when the chain holds something the GPU pass can't run. */
+static int chunk_backdrop_params(const CompWalkChunk *c, double *sigma, double pre[20],
+                                 double post[20]) {
+  if (c->list_id >= g_layer_count) return 0;
+  CmdList *l = c->list_id < 0 ? &g_root : &g_layers[c->list_id].list;
+  if ((size_t)c->first >= l->count) return 0;
+  Cmd *eff = &l->cmds[c->first];
+  if (eff->kind != CMD_EFFECT_PUSH) return 0;
+  EffectSpec spec;
+  effect_spec_parse(&spec, eff->text);
+  int bcount = spec.bcount < 0 ? -spec.bcount : spec.bcount;
+  if (bcount <= 0) return 0;
+  // A box faded to nothing paints nothing, backdrop filter included.
+  if (!(spec.alpha > 0)) return 0;
+  double css = 0;
+  for (int i = 0; i < bcount; i++) {
+    if (spec.bops[i].kind == FK_BLUR) css += spec.bops[i].a;
+  }
+  if (!chunk_backdrop_color(&spec, bcount, pre, post)) return 0;
+  // A backdrop filter inside this element's own contents reads the element's layer, not the
+  // frame; the chunk raster can't filter it, so such a frame keeps the flat replay.
+  for (size_t k = (size_t)c->first + 1; k < (size_t)c->first + (size_t)c->count && k < l->count; k++) {
+    if (l->cmds[k].kind != CMD_EFFECT_PUSH || l->cmds[k].text == NULL) continue;
+    EffectSpec inner;
+    effect_spec_parse(&inner, l->cmds[k].text);
+    if (inner.bcount != 0) return 0;
+  }
+  // The GPU pass draws the box as an axis-aligned rect and cuts the float shape in its texels; a
+  // rotated or skewed element paints a parallelogram, so such a frame keeps the flat replay, whose
+  // backdrop is cut by the element's transformed shape.
+  if (fabs(c->m.m[1]) > 1e-4 || fabs(c->m.m[4]) > 1e-4) return 0;
+  // The chain's lengths are the page's pixels; the chunk's matrix carries the element's own
+  // transform and the device scale, so its determinant gives device pixels per CSS pixel.
+  double mscale = sqrt(fabs(c->m.m[0] * c->m.m[5] - c->m.m[1] * c->m.m[4]));
+  *sigma = css * mscale;
+  return 1;
+}
+
+/** Whether every backdrop chunk of the frame is one the GPU pass can draw. */
+static int chunks_backdrop_ok(const CompWalk *walk) {
+  for (int i = 0; i < walk->count; i++) {
+    const CompWalkChunk *c = &walk->chunks[i];
+    double sigma = 0, pre[20], post[20];
+    if (c->backdrop && !chunk_backdrop_params(c, &sigma, pre, post)) return 0;
+    // The pass cuts the result by the rounded clips the chunk sits inside; a chunk inside more of
+    // them than it carries keeps the flat replay, which clips it exactly.
+    int rounded = 0;
+    for (int k = 0; k < c->clip_count; k++) if (c->clips[k].r > 0) rounded++;
+    if (c->backdrop && rounded > COMP_ROUND_CLIPS) return 0;
+  }
+  return 1;
+}
+
+/** Marks (or unmarks) the effect command of every backdrop chunk: its raster then holds the
+ *  element alone, since the compositor draws the filtered backdrop under it. */
+static void backdrop_chunk_marks(CompWalk *walk, int on) {
+  for (int i = 0; i < walk->count; i++) {
+    const CompWalkChunk *c = &walk->chunks[i];
+    if (!c->backdrop || c->list_id >= g_layer_count) continue;
+    CmdList *l = c->list_id < 0 ? &g_root : &g_layers[c->list_id].list;
+    if ((size_t)c->first < l->count && l->cmds[c->first].kind == CMD_EFFECT_PUSH) {
+      l->cmds[c->first].skip_backdrop = on;
+    }
+  }
+}
+
+/** Whether every backdrop-filter effect command the frame holds is one the walk claimed: a chunk
+ *  whose raster the compositor draws the backdrop under (skip_backdrop). One it did not claim — a
+ *  backdrop filter inside a retained opacity layer, whose commands are replayed as that layer's
+ *  chunk — would run apply_backdrop inside a chunk's own raster, on a pool worker, and that
+ *  function keeps its filtered image in one cache the worker mutates. Such a frame keeps the flat
+ *  replay, which runs the cache on one thread. */
+static int backdrop_effects_all_owned(void) {
+  for (int l = -1; l < g_layer_count; l++) {
+    CmdList *list = l < 0 ? &g_root : &g_layers[l].list;
+    for (size_t i = 0; i < list->count; i++) {
+      Cmd *cmd = &list->cmds[i];
+      if (cmd->kind != CMD_EFFECT_PUSH || cmd->text == NULL || cmd->skip_backdrop) continue;
+      EffectSpec spec;
+      effect_spec_parse(&spec, cmd->text);
+      if (spec.bcount != 0) return 0;
+    }
+  }
+  return 1;
+}
+
+/** Draws the backdrop under a chunk's element: the frame's pixels in the element's box, blurred on
+ *  the GPU and drawn back there, cut to the box's border shape. The chunk's own rasters go over it
+ *  afterwards. Answers 0 when the backend could not. */
+static int draw_chunk_backdrop(CompBackend *b, const CompWalkChunk *c, int pw, int ph) {
+  double sigma = 0, pre[20], post[20];
+  if (!chunk_backdrop_params(c, &sigma, pre, post)) return 0;
+  CmdList *l = c->list_id < 0 ? &g_root : &g_layers[c->list_id].list;
+  Cmd *eff = &l->cmds[c->first];
+  double minx = 0, miny = 0, maxx = 0, maxy = 0;
+  for (int k = 0; k < 4; k++) {
+    double ux = k == 0 || k == 3 ? eff->x : eff->x + eff->w;
+    double uy = k < 2 ? eff->y : eff->y + eff->h;
+    double x = c->m.m[0] * ux + c->m.m[4] * uy + c->m.m[12];
+    double y = c->m.m[1] * ux + c->m.m[5] * uy + c->m.m[13];
+    if (k == 0 || x < minx) minx = x;
+    if (k == 0 || y < miny) miny = y;
+    if (k == 0 || x > maxx) maxx = x;
+    if (k == 0 || y > maxy) maxy = y;
+  }
+  int x0 = (int)floor(minx), y0 = (int)floor(miny);
+  int x1 = (int)ceil(maxx), y1 = (int)ceil(maxy);
+  if (x0 < 0) x0 = 0;
+  if (y0 < 0) y0 = 0;
+  if (x1 > pw) x1 = pw;
+  if (y1 > ph) y1 = ph;
+  if (x1 <= x0 || y1 <= y0) return 1; // nothing on screen to filter
+  // The box's border shape, when it has rounded corners: the filtered backdrop is cut by it. The
+  // chunk's own clips hold the shape the element paints under, with the radius already in device
+  // pixels; a box whose radius comes from a clip inside it is covered by the command scan.
+  double mscale = sqrt(fabs(c->m.m[0] * c->m.m[5] - c->m.m[1] * c->m.m[4]));
+  // Only the element's own radius rounds the result: a rounded ancestor clip cuts square children
+  // too, and taking its radius here cut pixels out of them. The scan finds the element's own
+  // rounded clip by its box.
+  float radius = 0.0f;
+  {
+    const Cmd *clip = effect_round_clip_list(l->cmds, l->count, (size_t)c->first + 1,
+                                             (size_t)c->first + c->count, eff, 0);
+    if (clip != NULL) {
+      double r = 0;
+      for (int k = 0; k < 8; k++) if (clip->r[k] > r) r = clip->r[k];
+      radius = (float)(r * mscale);
+    }
+  }
+  int taps = (int)ceil(3.0 * sigma);
+  if (taps > 96) taps = 96;
+  if (taps < 0) taps = 0;
+  // CSS clips the backdrop image to the element's border box, and the blur's edge pixels extend
+  // from that box, so the pass reads the box alone. Sampling the page past it pulls in content the
+  // element does not cover: where a neighbour's colour ends at the box's right or bottom edge it
+  // darkens a band inside the edge, which Chrome's frame does not have.
+  // The chunk's clips cut what it paints, and the backdrop pass is part of that paint: an ancestor
+  // overflow clip bounds the filtered result too, so it never shows outside the clip.
+  CompRect clip = {x0, y0, x1 - x0, y1 - y0};
+  int have_clip = 0;
+  for (int k = 0; k < c->clip_count; k++) {
+    const CompWalkClip *cl = &c->clips[k];
+    long cx0 = (long)floor(cl->x), cy0 = (long)floor(cl->y);
+    long cx1 = (long)ceil(cl->x + cl->w), cy1 = (long)ceil(cl->y + cl->h);
+    if (cx0 > clip.x) { clip.w -= (int)(cx0 - clip.x); clip.x = (int)cx0; }
+    if (cy0 > clip.y) { clip.h -= (int)(cy0 - clip.y); clip.y = (int)cy0; }
+    if (cx1 < clip.x + clip.w) clip.w = (int)(cx1 - clip.x);
+    if (cy1 < clip.y + clip.h) clip.h = (int)(cy1 - clip.y);
+    have_clip = 1;
+  }
+  if (clip.w <= 0 || clip.h <= 0) return 1;
+  // A rounded clip cuts the result with its corners too: the rectangular intersection above only
+  // scissors the region, so the pass is told the shape and cuts the pixels the element's ancestor
+  // keeps out of its corners.
+  CompRoundClip rounds[COMP_ROUND_CLIPS];
+  int nrounds = 0;
+  for (int k = 0; k < c->clip_count && nrounds < COMP_ROUND_CLIPS; k++) {
+    const CompWalkClip *cl = &c->clips[k];
+    if (cl->r > 0) rounds[nrounds++] = (CompRoundClip){(float)cl->x, (float)cl->y, (float)cl->w,
+                                                      (float)cl->h, (float)cl->r};
+  }
+  // The pre-blur colour step is only handed over when it came before the blur; an identity matrix
+  // there would run a full-region pass for nothing.
+  int has_pre = 0;
+  for (int i = 0; i < 20; i++) {
+    double identity = (i % 5 == 0) ? 1.0 : 0.0;
+    if (pre[i] != identity) { has_pre = 1; break; }
+  }
+  return b->vt->backdrop_blur(b, (CompRect){x0, y0, x1 - x0, y1 - y0},
+                              have_clip ? &clip : NULL, rounds, nrounds, has_pre ? pre : NULL,
+                              (float)sigma, taps, radius, post);
+}
+
 // ---------------------------------------------------------------------------
 // The raster pool
 //
@@ -12122,18 +12815,43 @@ typedef struct {
   int x, y, w, h;
   int entry;           // the WinChunk the pixels belong to
   uint64_t key;        // what they are a picture of
+  int fill;            // a cell a kept chunk was missing, rather than the chunk's first raster
 } RasterJob;
 
 #define RASTER_MAX_WORKERS 6
+/** How many rasters run at once by default. Each worker carries its own copy of the runtime's
+ *  thread-local state, so the pool stays small; a second worker takes most of the pool's speedup.
+ *  `NATIVE_RASTER_WORKERS` overrides the count, and 0 keeps every raster on the caller. */
+#define RASTER_POOL_WORKERS 2
+/** How long a worker waits for another batch before it exits: leaving frees the thread-local state
+ *  it caused, and the next batch starts the pool again. */
+#define RASTER_IDLE_MS 2000
 
 static RasterJob g_jobs[COMP_MAX_LAYERS];
 static int g_job_count = 0;
+
+/** With `NATIVE_TILE_CHECK=1`, checks that every queued job's chunk is marked pending, so the
+ *  draw waits for its new cells before using the chunk. */
+static void win_check_fill_pending(void) {
+  if (!win_tile_check_enabled()) return;
+  int checked = 0;
+  for (int j = 0; j < g_job_count; j++) {
+    if (!g_jobs[j].fill) continue;
+    int entry = g_jobs[j].entry;
+    if (entry < 0 || entry >= g_win_count) continue;
+    checked++;
+    if (!g_win_chunks[entry].pending) {
+      fprintf(stderr, "native: tile fill pending unset entry=%d\n", entry);
+    }
+  }
+  if (checked > 0) fprintf(stderr, "native: tile fill pending checked=%d\n", checked);
+}
 static int g_job_next = 0;
 static int g_job_done = 0;
 static int g_job_active = 0;
-static int g_pool_state = 0; // 0 not started, 1 started
-static int g_pool_threads = 0;
-static pthread_t g_pool_threads_handle[RASTER_MAX_WORKERS];
+static int g_job_on_pool = 0;  // the batch in progress is being done by the pool's threads
+static int g_pool_live = 0;    // worker threads that have not exited (guarded by g_job_lock)
+static int g_pool_target = -1; // workers to keep, or -1 before the first batch
 static pthread_mutex_t g_job_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_job_wake = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t g_job_all_done = PTHREAD_COND_INITIALIZER;
@@ -12150,7 +12868,25 @@ static void *raster_worker(void *unused) {
   (void)unused;
   for (;;) {
     pthread_mutex_lock(&g_job_lock);
-    while (g_job_active == 0) pthread_cond_wait(&g_job_wake, &g_job_lock);
+    while (g_job_active == 0) {
+      // No batch is being done: wait for one, and leave once the wait runs out. A thread that
+      // exits takes the runtime state it instantiated on first touch with it.
+      struct timespec until;
+      clock_gettime(CLOCK_REALTIME, &until);
+      until.tv_sec += RASTER_IDLE_MS / 1000;
+      until.tv_nsec += (long)(RASTER_IDLE_MS % 1000) * 1000000L;
+      if (until.tv_nsec >= 1000000000L) {
+        until.tv_sec++;
+        until.tv_nsec -= 1000000000L;
+      }
+      int waited = pthread_cond_timedwait(&g_job_wake, &g_job_lock, &until);
+      if (waited == ETIMEDOUT && g_job_active == 0) {
+        g_pool_live--;
+        if (g_win_stats) fprintf(stderr, "native: raster pool exit live=%d\n", g_pool_live);
+        pthread_mutex_unlock(&g_job_lock);
+        return NULL;
+      }
+    }
     while (g_job_next < g_job_count) {
       int j = g_job_next++;
       pthread_mutex_unlock(&g_job_lock);
@@ -12164,51 +12900,56 @@ static void *raster_worker(void *unused) {
   return NULL;
 }
 
-/** Starts the pool on first use; `NATIVE_RASTER_WORKERS=0` keeps every raster on the main thread. */
-static void start_raster_pool(void) {
-  if (g_pool_state != 0) return;
-  g_pool_state = 1;
+/** How many raster threads to keep, read once from `NATIVE_RASTER_WORKERS`. */
+static int raster_pool_target(void) {
+  if (g_pool_target >= 0) return g_pool_target;
+  int n = RASTER_POOL_WORKERS;
   const char *env = getenv("NATIVE_RASTER_WORKERS");
-  if (env != NULL && strcmp(env, "0") == 0) return;
-  long cores = sysconf(_SC_NPROCESSORS_ONLN);
-  int n = cores > 1 ? (int)cores : 0;
+  if (env != NULL && env[0] != 0) n = atoi(env);
   if (n > RASTER_MAX_WORKERS) n = RASTER_MAX_WORKERS;
-  int started = 0;
-  for (int i = 0; i < n; i++) {
-    if (pthread_create(&g_pool_threads_handle[i], NULL, raster_worker, NULL) != 0) break;
-    started++;
-  }
-  g_pool_threads = started;
+  if (n < 0) n = 0;
+  g_pool_target = n;
+  return n;
 }
 
-/** Rasters a frame's batch of jobs, on the pool when it has threads and inline otherwise, and
- *  returns once every job is done: a frame never goes out with a chunk whose pixels are still
- *  being made. */
-/** Gives the batch to the pool; with no pool threads the jobs run here, since there is nowhere
- *  else for them to run. */
+/** Rasters a frame's batch of jobs, on the pool when it has threads and inline otherwise: the
+ *  frame never goes out with a chunk whose pixels are still being made. */
 static void start_raster_jobs(void) {
-  start_raster_pool();
   if (g_job_count == 0) return;
-  if (g_pool_threads == 0) {
+  g_job_on_pool = 0;
+  int target = raster_pool_target();
+  if (target > 0) {
+    pthread_mutex_lock(&g_job_lock);
+    // Threads that left while idle are started again for this batch.
+    while (g_pool_live < target) {
+      pthread_t thread;
+      if (pthread_create(&thread, NULL, raster_worker, NULL) != 0) break;
+      pthread_detach(thread);
+      g_pool_live++;
+    }
+    if (g_pool_live > 0) {
+      g_job_next = 0;
+      g_job_done = 0;
+      g_job_active = 1;
+      g_job_on_pool = 1;
+      pthread_cond_broadcast(&g_job_wake);
+    }
+    pthread_mutex_unlock(&g_job_lock);
+  }
+  if (!g_job_on_pool) {
     for (int j = 0; j < g_job_count; j++) raster_job(&g_jobs[j]);
     g_job_done = g_job_count;
-    return;
   }
-  pthread_mutex_lock(&g_job_lock);
-  g_job_next = 0;
-  g_job_done = 0;
-  g_job_active = 1;
-  pthread_cond_broadcast(&g_job_wake);
-  pthread_mutex_unlock(&g_job_lock);
 }
 
 /** Waits for the batch to be done, so its pixels can be installed. */
 static void wait_raster_jobs(void) {
-  if (g_job_count == 0 || g_pool_threads == 0) return;
+  if (g_job_count == 0 || !g_job_on_pool) return;
   pthread_mutex_lock(&g_job_lock);
   while (g_job_done < g_job_count) pthread_cond_wait(&g_job_all_done, &g_job_lock);
   // The workers go back to waiting for the next batch instead of polling for this one's end.
   g_job_active = 0;
+  g_job_on_pool = 0;
   pthread_mutex_unlock(&g_job_lock);
 }
 
@@ -12217,12 +12958,22 @@ static void install_raster_jobs(void) {
   for (int j = 0; j < g_job_count; j++) {
     RasterJob *r = &g_jobs[j];
     WinChunk *e = &g_win_chunks[r->entry];
-    if (r->rgba != NULL) {
-      CompRect ink = (CompRect){r->x, r->y, r->w, r->h};
-      e->transient = g_win_tiles + comp_tile_count(ink) > WIN_TILE_BUDGET;
-      win_upload_tiles(e, r->rgba, ink);
+    CompRect ink = r->rgba != NULL ? (CompRect){r->x, r->y, r->w, r->h}
+                                   : (CompRect){0, 0, 0, 0};
+    // A retained chunk getting new tiles can take the cache over budget. Its existing tiles
+    // were counted, so they leave the budget when the chunk becomes transient: they are dropped
+    // with the new ones after this frame, and win_drop_tiles will not count them out again.
+    if (!e->transient && g_win_tiles + comp_tile_count(r->region) > win_tile_budget()) {
+      e->transient = 1;
+      g_win_tiles -= e->tex_count;
+      if (g_win_tiles < 0) g_win_tiles = 0;
+      if (win_tile_check_enabled()) {
+        fprintf(stderr, "native: tile chunk transient entry=%d tiles=%d\n", r->entry, g_win_tiles);
+      }
     }
-    // A chunk with no ink has a picture too: nothing, which the next frame can keep.
+    // A chunk with no ink has a picture too: nothing, which the next frame can keep, and every
+    // cell the raster was asked for counts as rastered either way.
+    win_upload_tiles(e, r->rgba, ink, r->region);
     e->serial = g_paint_serial;
     e->key = r->key;
     e->pending = 0;
@@ -12230,6 +12981,105 @@ static void install_raster_jobs(void) {
     r->rgba = NULL;
   }
   g_job_count = 0;
+}
+
+/**
+ * The cells of an own-space chunk's raster the frame shows through the chunk's current matrix,
+ * aligned to the 256-pixel grid. The chunk's box is in its own space, so the frame's rect is
+ * mapped back through the matrix: a scroll moves the box's visible part without moving the box.
+ * Answers 0 for a chunk with nothing in the frame, -1 for a visible band larger than the tile
+ * budget, and -2 when the question does not apply (a rotated chunk or a zero scale); the last two
+ * mean the chunk must be rastered flat in device space.
+ */
+static int win_visible_tiles(const CompWalkChunk *c, int pw, int ph, double scale, CompRect *out) {
+  if (c->bw <= 0 || c->bh <= 0 || pw <= 0 || ph <= 0) return 0;
+  double sx = c->m.m[0], sy = c->m.m[5], tx = c->m.m[12], ty = c->m.m[13];
+  if (fabs(c->m.m[1]) > 1e-6 || fabs(c->m.m[4]) > 1e-6 || sx <= 1e-6 || sy <= 1e-6) return -2;
+  CompRect screen = {0, 0, pw, ph};
+  for (int k = 0; k < c->clip_count; k++) {
+    const CompWalkClip *cl = &c->clips[k];
+    if (cl->r > 0 || cl->x != (double)(int)cl->x || cl->y != (double)(int)cl->y ||
+        cl->w != (double)(int)cl->w || cl->h != (double)(int)cl->h) {
+      // A rounded or off-grid clip can crop the visible band without changing the cells it
+      // needs; the whole frame over-asks at worst, and the clip still cuts the draw.
+      continue;
+    }
+    CompRect r = {(int)cl->x, (int)cl->y, (int)cl->w, (int)cl->h};
+    int x0 = screen.x > r.x ? screen.x : r.x;
+    int y0 = screen.y > r.y ? screen.y : r.y;
+    int x1 = screen.x + screen.w < r.x + r.w ? screen.x + screen.w : r.x + r.w;
+    int y1 = screen.y + screen.h < r.y + r.h ? screen.y + screen.h : r.y + r.h;
+    screen = (CompRect){x0, y0, x1 > x0 ? x1 - x0 : 0, y1 > y0 ? y1 - y0 : 0};
+  }
+  if (screen.w <= 0 || screen.h <= 0) return 0;
+  // The part of the chunk's own box the frame shows, in the raster's device-pixel space.
+  double vx0 = (screen.x - tx) / sx, vx1 = (screen.x + screen.w - tx) / sx;
+  double vy0 = (screen.y - ty) / sy, vy1 = (screen.y + screen.h - ty) / sy;
+  double cx0 = c->bx, cy0 = c->by, cx1 = c->bx + c->bw, cy1 = c->by + c->bh;
+  if (vx0 < cx0) vx0 = cx0;
+  if (vy0 < cy0) vy0 = cy0;
+  if (vx1 > cx1) vx1 = cx1;
+  if (vy1 > cy1) vy1 = cy1;
+  if (vx1 <= vx0 || vy1 <= vy0) return 0;
+  int wx0 = (int)floor(vx0 * scale) - 1, wy0 = (int)floor(vy0 * scale) - 1;
+  int wx1 = (int)ceil(vx1 * scale) + 1, wy1 = (int)ceil(vy1 * scale) + 1;
+  CompRect want = tile_aligned((CompRect){wx0, wy0, wx1 - wx0, wy1 - wy0});
+  if (want.w <= 0 || want.h <= 0) return 0;
+  // A tiny positive scale maps the viewport to an enormous span of the chunk's own space; its
+  // tiles would be millions of cells for a picture no bigger than the window. Past the tile
+  // budget the chunk falls back to a flat device-space raster (see the layer's own-space
+  // decision), so nothing enumerates those cells.
+  if (comp_tile_count(want) > win_tile_budget()) return -1;
+  *out = want;
+  return 1;
+}
+
+/**
+ * Queues a raster for each 256-pixel cell the frame now shows that a kept own-space chunk has
+ * not made yet. A scroll moves the chunk's transform without changing its commands, so its tiles
+ * are kept and drawn at the new offset; the band the scroll exposed has no tile, and the display
+ * list still holds its commands (a scroll layer records all of its content). Rastering just that
+ * band is what makes a scroll cost the newly exposed pixels rather than the scrollport.
+ */
+static void win_fill_visible_tiles(int entry, const CompWalkChunk *c, int pw, int ph,
+                                   double scale, uint64_t key) {
+  WinChunk *e = &g_win_chunks[entry];
+  // A keyless chunk (a canvas) is kept only within the paint that rastered it; inside that paint
+  // its commands still say what it shows, so a cell the viewport exposes can be made from them.
+  if ((key == 0 && e->serial != g_paint_serial) || !e->own || e->ext || e->pending ||
+      e->serial == 0 || c->count <= 0 || c->full || c->bw <= 0 || c->bh <= 0 ||
+      pw <= 0 || ph <= 0) {
+    return;
+  }
+  CompRect want;
+  CompWalkChunk baked;
+  CompRect scissor;
+  int has_scissor = 0;
+  if (win_visible_tiles(c, pw, ph, scale, &want) != 1 ||
+      !own_space_clips(c, scale, &baked, &scissor, &has_scissor)) {
+    return;
+  }
+  int count = comp_tile_count(want);
+  if (count > win_tile_budget()) return;
+  int queued = 0;
+  for (int t = 0; t < count && g_job_count < COMP_MAX_LAYERS; t++) {
+    CompRect cell;
+    if (!comp_tile_at(want, t, &cell) || win_covers_tile(e, cell)) continue;
+    RasterJob *job = &g_jobs[g_job_count++];
+    job->chunk = baked;
+    job->m = comp_matrix_scale((float)scale, (float)scale);
+    job->clips = 1;
+    job->region = cell;
+    job->rgba = NULL;
+    job->x = job->y = job->w = job->h = 0;
+    job->entry = entry;
+    job->key = key;
+    job->fill = 1;
+    queued = 1;
+  }
+  // The frame must wait for this chunk's new cells before drawing it: its existing tiles cover
+  // only the old viewport, and drawing now would leave the exposed band empty.
+  if (queued) e->pending = 1;
 }
 
 // What a chunk's tiles are a picture of. A chunk's place in the walk and the command index it
@@ -12351,6 +13201,8 @@ static uint64_t chunk_key(const CompWalkChunk *c, int own, const CompMatrix *ras
 }
 
 // The GPU rasterizer's scene builder sees the display list and the chunk rasterer above.
+#include "compositor/gpu_atlas.c"
+#include "compositor/gpu_text_mac.m"
 #include "compositor/gpu_scene.c"
 
 // --- GPU canvas: drawing a batch --------------------------------------------------------------
@@ -12513,6 +13365,7 @@ static int canvas_texture(CompBackend *b, const Cmd *cmd, CompRect *src, int *fl
       // -1, a handle of 0 here can only mean the canvas was made before this ran, so it is left
       // alone rather than destroyed.
       if (cv->tex[k] > 0) {
+        gpu_raster_wait_texture(cv->tex[k]);
         mt_tex_wait_idle(b, cv->tex[k]);
         b->vt->tex_destroy(b, cv->tex[k]);
         cv->tex[k] = -1;
@@ -12524,7 +13377,10 @@ static int canvas_texture(CompBackend *b, const Cmd *cmd, CompRect *src, int *fl
     cv->tex_cur = -1;
     if (cv->tex[0] < 0 || cv->tex[1] < 0) {
       for (int k = 0; k < 2; k++) {
-        if (cv->tex[k] >= 0) b->vt->tex_destroy(b, cv->tex[k]);
+        if (cv->tex[k] >= 0) {
+          gpu_raster_wait_texture(cv->tex[k]);
+          b->vt->tex_destroy(b, cv->tex[k]);
+        }
         cv->tex[k] = -1;
       }
       cv->tex_w = cv->tex_h = 0;
@@ -12540,6 +13396,7 @@ static int canvas_texture(CompBackend *b, const Cmd *cmd, CompRect *src, int *fl
     const unsigned char *data = CGBitmapContextGetData(cv->ctx);
     if (data == NULL) return -1;
     int k = cv->tex_cur < 0 ? 0 : 1 - cv->tex_cur;
+    gpu_raster_wait_texture(cv->tex[k]);
     mt_tex_wait_idle(b, cv->tex[k]);
     mt_tex_upload_rgba(b, cv->tex[k], data, CGBitmapContextGetBytesPerRow(cv->ctx));
     cv->tex_cur = k;
@@ -12846,6 +13703,17 @@ static int mask_split_wanted(CompBackend *b) {
 /** Composites the frame into `target` (-1 for the window's drawable), reusing the tiles the last
  *  frame left, and presents it. Every chunk is drawn from a picture of its own current commands:
  *  one the last frame had, or one rastered now. Answers 1 when the target was drawn. */
+/** Whether a page the nested walk can't split falls back to the grouped walk. On by default;
+ *  NATIVE_COMPOSITOR_GROUPED=0 keeps the old flat replay, for measuring the difference. */
+static int compositor_grouped_fallback(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *env = getenv("NATIVE_COMPOSITOR_GROUPED");
+    on = !(env != NULL && env[0] == '0' && env[1] == 0);
+  }
+  return on;
+}
+
 static int composite_frame_into(CompBackend *b, int target, double scale, int pw, int ph) {
   // A windowed frame the presenter takes is drawn straight into the stage the presenter shows it
   // from: that stage is the picture a damaged frame patches, so no second texture copies it.
@@ -12876,9 +13744,31 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
   comp_walk_set_mask_split(mask_split_wanted(b));
   comp_walk_set_mask_max(MAX_MASK_GROUPS);
   // A backdrop filter reads the pixels the frame has drawn so far, which a chunk's own raster
-  // does not hold, so a frame with one is drawn whole as a flat picture and composited from that.
-  int chunked = walk != NULL && comp_walk_nested(&METAL_CHUNK_SOURCE, NULL, scale, walk) &&
-                !g_needs_backdrop;
+  // can't hold; the compositor can hand a backdrop chunk those pixels through the backend's blur
+  // pass. Without that pass (or for a chain it can't run) the frame keeps the flat picture.
+  const char *no_backdrop_chunks = getenv("NATIVE_NO_BACKDROP_CHUNKS");
+  int backdrop_chunks = no_backdrop_chunks == NULL || no_backdrop_chunks[0] == 0 ||
+                        strcmp(no_backdrop_chunks, "0") == 0;
+  // The nested walk keeps the layer cache, but it gives up on a page with an opacity group (or a
+  // filter group) over several chunks; such a page used to flat-replay whole, so no chunk was ever
+  // built. The grouped walk expresses those groups as one replayable chunk, so the page keeps its
+  // chunks and the unchanged ones stay in the tile cache.
+  int chunked = walk != NULL &&
+                (comp_walk_nested(&METAL_CHUNK_SOURCE, NULL, scale, walk) ||
+                 (compositor_grouped_fallback() &&
+                  comp_walk_grouped(&METAL_CHUNK_SOURCE, NULL, scale, walk)));
+  // A backdrop filter reads the pixels behind it; a chunk owns them only when the backend's blur
+  // pass can hand them over, and every backdrop effect must belong to a chunk.
+  if (chunked && g_needs_backdrop &&
+      !(backdrop_chunks && b->vt->backdrop_blur != NULL && chunks_backdrop_ok(walk))) {
+    chunked = 0;
+  }
+  if (chunked) backdrop_chunk_marks(walk, 1);
+  if (chunked && !backdrop_effects_all_owned()) {
+    // A backdrop effect no chunk owns would filter on a worker: keep the frame flat.
+    backdrop_chunk_marks(walk, 0);
+    chunked = 0;
+  }
   if (chunked) mask_groups_collect(walk);
   else g_mask_group_count = 0;
   if (chunked && mask_split_debug_on()) {
@@ -12934,7 +13824,9 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
       CompWalkChunk baked;
       CompRect scissor;
       int has_scissor = 0;
-      if (!own_space_clips(c, scale, &baked, &scissor, &has_scissor) || chunk_has_layer_ref(c)) {
+      CompRect visible;
+      if (!own_space_clips(c, scale, &baked, &scissor, &has_scissor) || chunk_has_layer_ref(c) ||
+          c->full || win_visible_tiles(c, pw, ph, scale, &visible) < 0) {
         g_layer_own[c->list_id] = 0;
       }
     }
@@ -12964,7 +13856,7 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
         }
       }
       int own = c->list_id >= 0 && c->list_id < MAX_LAYERS && g_layer_own[c->list_id] &&
-                clips && c->count > 0 && !chunk_has_layer_ref(c);
+                clips && c->count > 0 && !c->full && !chunk_has_layer_ref(c);
       CompMatrix raster_m = own ? device : c->m;
       // A chunk in its own space is rastered with the clips own_space_clips baked; any other with
       // its clips as they are, in device pixels.
@@ -13023,12 +13915,43 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
       job->chunk = *rc;
       job->m = raster_m;
       job->clips = 1;
-      job->region = chunk_region(c, &job->m, pw, ph);
+      // A raster is asked for whole tile cells: a scroll that later exposes the rest of an edge
+      // cell finds it already made, so the cell is a unit the cache can count as done. An
+      // own-space chunk's cells are the part of its box the frame shows through its matrix, which
+      // already has the scroll or transform in it.
+      CompRect visible;
+      int vis = own ? win_visible_tiles(c, pw, ph, scale, &visible) : 0;
+      if (vis > 0) {
+        job->region = visible;
+      } else {
+        if (own && vis == 0) {
+          // Nothing of the chunk is in the frame: no raster this frame. A later scroll fills the
+          // cells it exposes from the chunk's commands (win_fill_visible_tiles).
+          g_job_count--;
+          e->serial = g_paint_serial;
+          continue;
+        }
+        if (own) {
+          // The visible band was past the tile budget: raster the chunk flat, in device space.
+          e->own = 0;
+          e->raster_m = c->m;
+          job->chunk = *c;
+          job->m = c->m;
+        }
+        job->region = tile_aligned(chunk_region(c, &job->m, pw, ph));
+      }
       job->rgba = NULL;
       job->entry = i;
       job->key = key;
+      job->fill = 0;
       e->pending = 1;
     }
+    // A kept chunk whose transform moved shows cells the paint never rastered: make just those.
+    for (int i = 0; i < n; i++) {
+      if (g_win_chunks[i].pending) continue;
+      win_fill_visible_tiles(i, &walk->chunks[i], pw, ph, scale, g_win_keys[i]);
+    }
+    win_check_fill_pending();
     // The last frame's pictures that no chunk of this one is: their textures go.
     for (int j = 0; j < prev_count; j++) {
       if (!g_win_prev_used[j]) win_drop_tiles(&g_win_prev[j]);
@@ -13094,6 +14017,9 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
       // a composited layer; one that only moves keeps every texel as it is.
       int resampled = e->own && (fabs(c->m.m[0] / scale - 1.0) > 1e-4 || fabs(c->m.m[5] / scale - 1.0) > 1e-4 ||
                                  fabs(c->m.m[1]) > 1e-6 || fabs(c->m.m[4]) > 1e-6);
+      // A backdrop filter: the frame under the box, blurred, goes down first; the box's own rasters
+      // paint over it.
+      if (c->backdrop) draw_chunk_backdrop(b, c, pw, ph);
       for (int t = 0; t < e->tex_count; t++) {
         CompRect r = e->tiles[t].rect;
         CompMatrix M;
@@ -13121,6 +14047,7 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
       raster_ms = now_ms() - raster_started;
       waiting = 0;
     }
+    backdrop_chunk_marks(walk, 0);
   } else {
     b->vt->pass_begin(b, into, pw, ph, g_background);
     if (g_flat_tex < 0 || g_flat_w != pw || g_flat_h != ph) {
@@ -13151,6 +14078,7 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
   for (int i = 0; chunked && i < g_win_count; i++) {
     if (g_win_chunks[i].transient) win_drop_tiles(&g_win_chunks[i]);
   }
+  if (chunked) win_check_tile_counter();
   if (g_win_stats) {
     int group = chunked ? 0 : comp_walk_group_count();
     for (int k = 0; k < group && k < 6; k++) {
@@ -13168,7 +14096,7 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
             external,
             raster_ms, chunked ? 0 : 1, chunked ? 0 : comp_walk_failure(),
             chunked ? -1 : comp_walk_failure_at(), chunked ? -1 : comp_walk_failure_kind(),
-            full_chunks, flat_ms, chunked ? 0.0 : g_flat_replay_ms, g_pool_threads,
+            full_chunks, flat_ms, chunked ? 0.0 : g_flat_replay_ms, g_pool_live,
             g_win_empty_tiles);
     if (mask_groups > 0) {
       fprintf(stderr, "native: composite masks=%d groups=%d\n", mask_groups, g_mask_group_count);
@@ -13287,7 +14215,7 @@ static void headless_live_composite(void) {
   }
   if (g_live_tex < 0) return;
   double started = frame_times() ? now_ms() : 0;
-  if (gpu_raster_on() && gpu_raster_frame(g_live_tex, scale, pw, ph)) {
+  if (!g_damage_frame && !g_gpu_skip_frame && gpu_raster_on() && gpu_raster_frame(g_live_tex, scale, pw, ph)) {
     if (frame_times()) fprintf(stderr, "native: composite %g ms\n", now_ms() - started);
     return;
   }
@@ -13338,7 +14266,35 @@ static int32_t snapshot_to(const uint8_t *path, size_t path_len, double width, d
       }
       // No Metal device, or a frame the walk can't express: the cached rasters below.
     }
-    replay(ctx, width, height);
+    int drew_picture = 0;
+    if (!cached && g_head_pic_damaged && g_head_pic != NULL &&
+        g_head_pic_w == (int)(width * HEAD_PIC_SCALE) &&
+        g_head_pic_h == (int)(height * HEAD_PIC_SCALE)) {
+      // The last frame was damage-limited: the host's kept picture is the frame, not the list.
+      CGColorSpaceRef cs2 = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+      CGDataProviderRef prov = CGDataProviderCreateWithData(NULL, g_head_pic,
+                                                           (size_t)g_head_pic_w * 4u * (size_t)g_head_pic_h,
+                                                           NULL);
+      CGImageRef img = prov != NULL
+          ? CGImageCreate((size_t)g_head_pic_w, (size_t)g_head_pic_h, 8, 32,
+                          (size_t)g_head_pic_w * 4u, cs2, kCGImageAlphaPremultipliedLast, prov,
+                          NULL, false, kCGRenderingIntentDefault)
+          : NULL;
+      CGColorSpaceRelease(cs2);
+      if (img != NULL) {
+        CGContextSaveGState(ctx);
+        // A y-down context draws an image upside down unless it is flipped about its own rect.
+        CGContextTranslateCTM(ctx, 0, height);
+        CGContextScaleCTM(ctx, 1, -1);
+        CGContextSetBlendMode(ctx, kCGBlendModeCopy);
+        CGContextDrawImage(ctx, CGRectMake(0, 0, width, height), img);
+        CGContextRestoreGState(ctx);
+        drew_picture = 1;
+        CGImageRelease(img);
+      }
+      if (prov != NULL) CGDataProviderRelease(prov);
+    }
+    if (!drew_picture) replay(ctx, width, height);
     g_layer_images_on = saved_cached;
     NSString *pathStr = str_from(path, path_len);
     if ([pathStr hasSuffix:@".rgba"]) {

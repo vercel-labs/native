@@ -48,7 +48,7 @@ import * as P from "../../shared/props.ts";
 import { pointer } from "./pointer.ts";
 import { clearSmoothScrolls } from "./smooth.ts";
 import { clearAdopted, refreshSheet, setSheetLiveSink, resetRuntimeLayers } from "../sheets.ts";
-import { applyWindowEnvironment, clearAllTimers, resetLoadGate, window, reportUnhandledRejection } from "../window.ts";
+import { applyWindowEnvironment, applyWindowOptions, clearAllTimers, resetLoadGate, window, reportUnhandledRejection } from "../window.ts";
 import { installProcessStubs } from "../process-stubs.ts";
 import { clearLiveCollections, clearLiveRanges, setValueRangeGeometryHook } from "../dom.ts";
 import { resetAccessibleProperties } from "../a11y.ts";
@@ -602,6 +602,10 @@ export function mount(t: AppTables): void {
   // for the page's native-window ones; its route is the address the page starts at.
   applyWindowEnvironment();
   applyWindowEnvironmentOverrides();
+  // The resizability and size limits the page named reach the host before the page's scripts
+  // run, so a script that reads them sees the window it was given, and changing them later is a
+  // single assignment.
+  applyWindowOptions(config.windowOptions);
   setDocumentMode(t.quirks);
   setPageCharset(t.charset === undefined ? "UTF-8" : t.charset);
   viewport.w = config.width;

@@ -44,19 +44,38 @@ typedef struct {
   uint64_t key;       // content hash used by the fallback texture cache
 } GpuFallbackSpan;
 
-/** One entry in the scene's paint-ordered draw list: a quad or image in the arrays below. */
+/** One entry in the scene's paint-ordered draw list: a primitive in the arrays below. */
 typedef struct {
-  uint32_t kind;  // GpuBatchKind: GPU_BATCH_QUAD or GPU_BATCH_IMAGE in Stage A
-  uint32_t index; // index into quads or images
+  uint32_t kind;  // GpuBatchKind
+  uint32_t index; // index into quads, shadows, images, glyphs or gradients by kind
 } GpuDraw;
 
 typedef struct {
   GpuQuad *quads;
   int quad_count;
   int quad_cap;
+  GpuShadow *shadows;
+  int shadow_count;
+  int shadow_cap;
   GpuImage *images;
   int image_count;
   int image_cap;
+  GpuPoly *polys;
+  int poly_count;
+  int poly_cap;
+  GpuGradient *gradients;
+  int gradient_count;
+  int gradient_cap;
+  GpuGradientStop *stops;
+  int stop_count;
+  int stop_cap;
+  /** Per-frame stop-list dedupe: a gradient tiled many times packs its stops once. */
+  void *stop_keys;
+  int stop_key_count;
+  int stop_key_cap;
+  GpuGlyph *glyphs;
+  int glyph_count;
+  int glyph_cap;
   GpuTransform *transforms;
   int transform_count;
   int transform_cap;
