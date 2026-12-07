@@ -96,6 +96,9 @@ void gpu_scene_reset(GpuScene *s) {
   s->clip_count = 0;
   s->draw_count = 0;
   s->fallback_count = 0;
+  s->mask_count = 0;
+  s->sub_count = 0;
+  s->off_x = s->off_y = 0;
   scene_reset_tables(s);
 }
 
@@ -108,6 +111,7 @@ static void scene_reset_tables(GpuScene *s) {
 void gpu_scene_destroy(GpuScene *s) {
   free(s->quads);
   free(s->polys);
+  free(s->masks);
   free(s->shadows);
   free(s->images);
   free(s->gradients);
@@ -159,26 +163,72 @@ static int gpu_scene_pair(GpuScene *s, void **items, int *count, int *cap, int m
   return 1;
 }
 
-static int gpu_scene_clip(GpuScene *s, double x0, double y0, double x1, double y1) {
-  if (x1 < x0) { double t = x0; x0 = x1; x1 = t; }
-  if (y1 < y0) { double t = y0; y0 = y1; y1 = t; }
+/** A rounded clip the GPU evaluates per fragment: its device box and per-corner radii (device
+ *  pixels, tl.x,tl.y,tr.x,tr.y,br.x,br.y,bl.x,bl.y). Up to two nested ones fit the clip table,
+ *  innermost first; a third keeps the chunk on the replay. */
+typedef struct {
+  double x, y, w, h;
+  float radii[8];
+} SceneClipCurve;
+
+typedef struct {
+  int n;
+  SceneClipCurve c[2];
+} SceneClipCurves;
+
+static int gpu_scene_clip(GpuScene *s, double x0, double y0, double x1, double y1);
+
+static int gpu_scene_clip_curves(GpuScene *s, double x0, double y0, double x1, double y1,
+                                 const SceneClipCurves *curves);
+
+static int gpu_scene_clip_curves(GpuScene *s, double x0, double y0, double x1, double y1,
+                                 const SceneClipCurves *curves) {
+  // Disjoint nested clips intersect to an empty rect. Swapping its edges would turn it into a
+  // visible box between the clips; a zero-area clip covers nothing, which is what empty means.
+  if (x1 < x0 || y1 < y0) {
+    x0 = y0 = 0.0;
+    x1 = y1 = 0.0;
+  }
+  GpuClip tc;
+  memset(&tc, 0, sizeof(tc));
+  tc.rect[0] = (float)x0;
+  tc.rect[1] = (float)y0;
+  tc.rect[2] = (float)x1;
+  tc.rect[3] = (float)y1;
+  int n = curves != NULL ? curves->n : 0;
+  if (n > 2) return -1;
+  for (int i = 0; i < n; i++) {
+    const SceneClipCurve *q = &curves->c[i];
+    float *box = i == 0 ? tc.curve0_box : tc.curve1_box;
+    float *r0 = i == 0 ? tc.curve0_r0 : tc.curve1_r0;
+    float *r1 = i == 0 ? tc.curve0_r1 : tc.curve1_r1;
+    box[0] = (float)q->x;
+    box[1] = (float)q->y;
+    box[2] = (float)q->w;
+    box[3] = (float)q->h;
+    r0[0] = q->radii[0]; r0[1] = q->radii[1]; r0[2] = q->radii[2]; r0[3] = q->radii[3];
+    r1[0] = q->radii[4]; r1[1] = q->radii[5]; r1[2] = q->radii[6]; r1[3] = q->radii[7];
+    if (i == 0) tc.curve0_mode = GPU_CLIP_CURVE_ROUNDED_RECT;
+    else tc.curve1_mode = GPU_CLIP_CURVE_ROUNDED_RECT;
+  }
+  // Two clips can share a rect and differ in their corners, so the whole slot is compared.
   for (int i = 0; i < s->clip_count; i++) {
-    const GpuClip *c = &s->clips[i];
-    if (c->rect[0] == x0 && c->rect[1] == y0 && c->rect[2] == x1 && c->rect[3] == y1) return i;
+    if (memcmp(&s->clips[i], &tc, sizeof(tc)) == 0) return i;
   }
   GpuClip *c = (GpuClip *)gpu_scene_next((void **)&s->clips, &s->clip_count, &s->clip_cap,
                                          GPU_SCENE_MAX_CLIPS, sizeof(GpuClip));
   if (c == NULL) return -1;
-  memset(c, 0, sizeof(*c));
-  c->rect[0] = (float)x0;
-  c->rect[1] = (float)y0;
-  c->rect[2] = (float)x1;
-  c->rect[3] = (float)y1;
+  *c = tc;
   return s->clip_count - 1;
+}
+
+static int gpu_scene_clip(GpuScene *s, double x0, double y0, double x1, double y1) {
+  return gpu_scene_clip_curves(s, x0, y0, x1, y1, NULL);
 }
 
 /** Appends one image quad (a decoded image or a cached fallback raster). Answers 0 when the
  *  scene is full, in which case nothing was added. */
+
 static int gpu_scene_image(GpuScene *s, double devX, double devY, double devW, double devH,
                            int tex, double alpha) {
   if (tex < 0 || devW <= 0 || devH <= 0) return 1;
@@ -746,9 +796,10 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
   SceneAffine t = {c->m.m[0], c->m.m[1], c->m.m[4], c->m.m[5], c->m.m[12], c->m.m[13]};
   if (!scene_uniform_scale(&t, s->scale)) return 0;
   double cx0 = 0, cy0 = 0, cx1 = pw, cy1 = ph;
+  SceneClipCurves rounds;
+  memset(&rounds, 0, sizeof(rounds));
   for (int k = 0; k < c->clip_count; k++) {
     const CompWalkClip *cl = &c->clips[k];
-    if (cl->r > 0) return 0;
     double x0 = cl->x > cx0 ? cl->x : cx0;
     double y0 = cl->y > cy0 ? cl->y : cy0;
     double x1 = cl->x + cl->w < cx1 ? cl->x + cl->w : cx1;
@@ -757,7 +808,18 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
     if (cx1 <= cx0 || cy1 <= cy0) break;
   }
   if (cx1 <= cx0 || cy1 <= cy0) return 1; // nothing of the chunk is visible
-  int clip = gpu_scene_clip(s, cx0, cy0, cx1, cy1);
+  // The rounded clips around the chunk, innermost first, are cut per fragment by the shader; a
+  // third one keeps the chunk on the replay.
+  for (int k = c->clip_count - 1; k >= 0; k--) {
+    const CompWalkClip *cl = &c->clips[k];
+    if (cl->r <= 0) continue;
+    if (rounds.n >= 2) return 0;
+    SceneClipCurve *q = &rounds.c[rounds.n++];
+    memset(q, 0, sizeof(*q));
+    q->x = cl->x; q->y = cl->y; q->w = cl->w; q->h = cl->h;
+    for (int i = 0; i < 8; i++) q->radii[i] = cl->radii[i] > 0.0f ? cl->radii[i] : (float)cl->r;
+  }
+  int clip = gpu_scene_clip_curves(s, cx0, cy0, cx1, cy1, &rounds);
   if (clip < 0) return 0;
   int transformed = c->transforms > c->scroll_transforms;
   int xf = gpu_scene_transform(s, &t, transformed);
@@ -940,9 +1002,10 @@ static int scene_chunk_media(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c,
   SceneAffine t = {c->m.m[0], c->m.m[1], c->m.m[4], c->m.m[5], c->m.m[12], c->m.m[13]};
   if (!scene_uniform_scale(&t, s->scale)) return 0;
   double cx0 = 0, cy0 = 0, cx1 = pw, cy1 = ph;
+  SceneClipCurves rounds;
+  memset(&rounds, 0, sizeof(rounds));
   for (int k = 0; k < c->clip_count; k++) {
     const CompWalkClip *cl = &c->clips[k];
-    if (cl->r > 0) return 0;
     double x0 = cl->x > cx0 ? cl->x : cx0;
     double y0 = cl->y > cy0 ? cl->y : cy0;
     double x1 = cl->x + cl->w < cx1 ? cl->x + cl->w : cx1;
@@ -951,7 +1014,16 @@ static int scene_chunk_media(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c,
     if (cx1 <= cx0 || cy1 <= cy0) break;
   }
   if (cx1 <= cx0 || cy1 <= cy0) return 1; // nothing of the chunk is visible
-  int clip = gpu_scene_clip(s, cx0, cy0, cx1, cy1);
+  for (int k = c->clip_count - 1; k >= 0; k--) {
+    const CompWalkClip *cl = &c->clips[k];
+    if (cl->r <= 0) continue;
+    if (rounds.n >= 2) return 0;
+    SceneClipCurve *q = &rounds.c[rounds.n++];
+    memset(q, 0, sizeof(*q));
+    q->x = cl->x; q->y = cl->y; q->w = cl->w; q->h = cl->h;
+    for (int i = 0; i < 8; i++) q->radii[i] = cl->radii[i] > 0.0f ? cl->radii[i] : 0.0f;
+  }
+  int clip = gpu_scene_clip_curves(s, cx0, cy0, cx1, cy1, &rounds);
   if (clip < 0) return 0;
   CompBackend *b = window_backend();
   // The chunk's group alpha multiplies the command's own, as one draw makes it exact.

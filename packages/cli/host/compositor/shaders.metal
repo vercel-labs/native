@@ -455,6 +455,37 @@ static float ui_rounded_coverage(const GpuTransform t, float2 p, float4 box, flo
   return clamp(0.5f - d, 0.0f, 1.0f);
 }
 
+// Coverage of the clip at a device pixel: the rect every draw is held to, then the up to two
+// rounded clips the fragment's box sits in. The corner math is ui_rounded_coverage's, in device
+// space: a unit transform means its distances and radii are already device pixels.
+static float ui_clip_coverage(const GpuClip cl, float2 dev) {
+  float cov = ui_rect_coverage(float4(cl.rect[0], cl.rect[1], cl.rect[2] - cl.rect[0],
+                                      cl.rect[3] - cl.rect[1]), dev);
+  if (cov <= 0.0f) return 0.0f;
+  if (cl.curve0_mode == 0u && cl.curve1_mode == 0u) return cov;
+  GpuTransform t;
+  t.m[0] = 1.0f; t.m[1] = 0.0f; t.m[2] = 0.0f; t.m[3] = 1.0f;
+  t.t[0] = 0.0f; t.t[1] = 0.0f;
+  t.inv[0] = 1.0f; t.inv[1] = 0.0f; t.inv[2] = 0.0f; t.inv[3] = 1.0f;
+  t.inv_t[0] = 0.0f; t.inv_t[1] = 0.0f;
+  t.scale = 1.0f;
+  t.flags = 0u;
+  if (cl.curve0_mode == GPU_CLIP_CURVE_ROUNDED_RECT) {
+    cov *= ui_rounded_coverage(t, dev,
+                               float4(cl.curve0_box[0], cl.curve0_box[1], cl.curve0_box[2], cl.curve0_box[3]),
+                               float4(cl.curve0_r0[0], cl.curve0_r0[1], cl.curve0_r0[2], cl.curve0_r0[3]),
+                               float4(cl.curve0_r1[0], cl.curve0_r1[1], cl.curve0_r1[2], cl.curve0_r1[3]));
+    if (cov <= 0.0f) return 0.0f;
+  }
+  if (cl.curve1_mode == GPU_CLIP_CURVE_ROUNDED_RECT) {
+    cov *= ui_rounded_coverage(t, dev,
+                               float4(cl.curve1_box[0], cl.curve1_box[1], cl.curve1_box[2], cl.curve1_box[3]),
+                               float4(cl.curve1_r0[0], cl.curve1_r0[1], cl.curve1_r0[2], cl.curve1_r0[3]),
+                               float4(cl.curve1_r1[0], cl.curve1_r1[1], cl.curve1_r1[2], cl.curve1_r1[3]));
+  }
+  return cov;
+}
+
 static bool ui_has_radii(const GpuQuad q) {
   for (int i = 0; i < 4; i++) {
     if (q.radii0[i] != 0.0f || q.radii1[i] != 0.0f) return true;
@@ -539,8 +570,7 @@ fragment float4 ui_quad_fragment(UiQuadOut in [[stage_in]],
   const GpuTransform x = xforms[q.xform_id];
   float cov = ui_quad_coverage(x, q, in.local, in.pos.xy);
   GpuClip cl = clips[in.clip_id];
-  cov *= ui_rect_coverage(float4(cl.rect[0], cl.rect[1], cl.rect[2] - cl.rect[0],
-                                 cl.rect[3] - cl.rect[1]), in.pos.xy);
+  cov *= ui_clip_coverage(cl, in.pos.xy);
   float4 c = (q.flags & GPU_QUAD_RING) != 0u
                  ? float4(q.border_color[0], q.border_color[1], q.border_color[2], q.border_color[3])
                  : float4(q.fill_color[0], q.fill_color[1], q.fill_color[2], q.fill_color[3]);
@@ -628,8 +658,7 @@ fragment float4 ui_poly_fragment(UiPolyOut in [[stage_in]],
   for (int i = 0; i < n; i++) pts[i] = ui_xform_point(x, float2(g.pos[i][0], g.pos[i][1]));
   float cov = ui_convex_coverage(in.pos.xy, pts, n);
   GpuClip cl = clips[in.clip_id];
-  cov *= ui_rect_coverage(float4(cl.rect[0], cl.rect[1], cl.rect[2] - cl.rect[0],
-                                 cl.rect[3] - cl.rect[1]), in.pos.xy);
+  cov *= ui_clip_coverage(cl, in.pos.xy);
   float4 c = float4(g.color[0], g.color[1], g.color[2], g.color[3]);
   return float4(c.rgb * cov, c.a * cov);
 }
@@ -711,9 +740,7 @@ fragment float4 ui_image_fragment(UiImageOut in [[stage_in]],
   if ((in.flags & GPU_IMAGE_PREMULTIPLY) != 0u) c.rgb *= c.a;
   if ((in.flags & GPU_IMAGE_BGRA_SWIZZLE) != 0u) c.rgb = c.bgr;
   GpuClip cl = clips[in.clip_id];
-  float cov = ui_rect_coverage(in.rect_dev, in.pos.xy) *
-              ui_rect_coverage(float4(cl.rect[0], cl.rect[1], cl.rect[2] - cl.rect[0],
-                                      cl.rect[3] - cl.rect[1]), in.pos.xy);
+  float cov = ui_rect_coverage(in.rect_dev, in.pos.xy) * ui_clip_coverage(cl, in.pos.xy);
   return c * in.tint * cov;
 }
 
@@ -799,9 +826,7 @@ fragment float4 ui_gradient_fragment(UiGradientOut in [[stage_in]],
                       sa.color[3] + (sb.color[3] - sa.color[3]) * k);
   float4 result = float4(col.rgb * col.a, col.a) * in.alpha;
   GpuClip cl = clips[in.clip_id];
-  float cov = ui_rect_coverage(in.rect_dev, in.pos.xy) *
-              ui_rect_coverage(float4(cl.rect[0], cl.rect[1], cl.rect[2] - cl.rect[0],
-                                      cl.rect[3] - cl.rect[1]), in.pos.xy);
+  float cov = ui_rect_coverage(in.rect_dev, in.pos.xy) * ui_clip_coverage(cl, in.pos.xy);
   return result * cov;
 }
 
@@ -1137,11 +1162,9 @@ fragment float4 ui_shadow_fragment(ShadowOut in [[stage_in]],
   float cast = shadow_cov(erf_lut, p, dev, s.cast_box, s.cast_r0, s.cast_r1, s.sigma, x);
   float box = shadow_cov(erf_lut, p, dev, s.clip_box, s.clip_r0, s.clip_r1, 0.0f, x);
   float cov = (s.flags & GPU_SHADOW_INSET) ? box * (1.0f - cast) : cast * (1.0f - box);
-  // A rect clip is snapped to the device grid, so the ramp is exact at its edges.
+  // The clip ramps exactly at its rect edges, and a rounded clip cuts by its corner arcs.
   const GpuClip cl = clips[s.clip_id];
-  float cx = clamp(dev.x - cl.rect[0] + 0.5f, 0.0f, 1.0f) * clamp(cl.rect[2] - dev.x + 0.5f, 0.0f, 1.0f);
-  float cy = clamp(dev.y - cl.rect[1] + 0.5f, 0.0f, 1.0f) * clamp(cl.rect[3] - dev.y + 0.5f, 0.0f, 1.0f);
-  cov *= cx * cy;
+  cov *= ui_clip_coverage(cl, dev);
   return float4(s.color[0] * cov, s.color[1] * cov, s.color[2] * cov, s.color[3] * cov);
 }
 
@@ -1190,18 +1213,13 @@ vertex GlyphOut ui_glyph_vertex(uint vid [[vertex_id]], uint iid [[instance_id]]
   return o;
 }
 
-// The rect clip is snapped in device pixels, so a pixel centre is inside or outside it exactly.
-// Curved clips are Stage F's; the scene builder keeps text under one on the CoreGraphics span.
-static bool glyph_clipped(float2 p, constant GpuClip *clips, uint clip_id) {
-  GpuClip c = clips[clip_id];
-  return p.x < c.rect[0] || p.y < c.rect[1] || p.x >= c.rect[2] || p.y >= c.rect[3];
-}
-
 fragment float4 ui_glyph_mono_fragment(GlyphOut in [[stage_in]],
                                        texture2d<float> atlas [[texture(0)]],
                                        constant GpuClip *clips [[buffer(2)]],
                                        constant GlyphTune &tune [[buffer(4)]]) {
-  if (glyph_clipped(in.pos.xy, clips, in.clip_id)) discard_fragment();
+  // The rect clip is snapped in device pixels, and a rounded ancestor cuts the glyph's coverage.
+  float clip_cov = ui_clip_coverage(clips[in.clip_id], in.pos.xy);
+  if (clip_cov <= 0.0f) discard_fragment();
   constexpr sampler nearest_s(coord::normalized, filter::nearest, address::clamp_to_edge);
   constexpr sampler linear_s(coord::normalized, filter::linear, address::clamp_to_edge);
   float cov = in.scaled != 0u ? atlas.sample(linear_s, in.uv).r : atlas.sample(nearest_s, in.uv).r;
@@ -1211,16 +1229,17 @@ fragment float4 ui_glyph_mono_fragment(GlyphOut in [[stage_in]],
     float luma = dot(straight, float3(0.2126f, 0.7152f, 0.0722f));
     cov = pow(cov, mix(tune.gamma_dark, tune.gamma_light, luma));
   }
-  return float4(in.color.rgb * cov, a * cov);
+  return float4(in.color.rgb * cov * clip_cov, a * cov * clip_cov);
 }
 
 // A colour glyph's page holds premultiplied BGRA; the instance's alpha scales all four.
 fragment float4 ui_glyph_color_fragment(GlyphOut in [[stage_in]],
                                         texture2d<float> atlas [[texture(0)]],
                                         constant GpuClip *clips [[buffer(2)]]) {
-  if (glyph_clipped(in.pos.xy, clips, in.clip_id)) discard_fragment();
+  float clip_cov = ui_clip_coverage(clips[in.clip_id], in.pos.xy);
+  if (clip_cov <= 0.0f) discard_fragment();
   constexpr sampler nearest_s(coord::normalized, filter::nearest, address::clamp_to_edge);
   constexpr sampler linear_s(coord::normalized, filter::linear, address::clamp_to_edge);
   float4 c = in.scaled != 0u ? atlas.sample(linear_s, in.uv) : atlas.sample(nearest_s, in.uv);
-  return c * in.color.a;
+  return c * in.color.a * clip_cov;
 }
