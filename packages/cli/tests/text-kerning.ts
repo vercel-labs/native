@@ -101,8 +101,11 @@ if (r.status !== 0) throw new Error(`run failed\n${r.stderr}`);
 const out = `${r.stdout}\n${r.stderr}`;
 // The default sans's expected widths are DejaVu Sans's. Another system font is a different run
 // of the same checks, so the sans checks only run where fontconfig resolves that family.
-const fan = spawnSync("fc-match", ["--format=%{family}", "sans-serif"], { encoding: "utf8" });
-const fanFamily = fan.status === 0 && typeof fan.stdout === "string" ? fan.stdout.trim() : "";
+// The host maps the sans-serif keyword to Arial before it asks fontconfig, so the face it draws
+// is the one fontconfig gives for Arial — not what its own "sans-serif" alias names. On macOS the
+// host draws Arial itself, which is never DejaVu Sans.
+const fan = spawnSync("fc-match", ["--format=%{family}", "Arial"], { encoding: "utf8" });
+const fanFamily = process.platform === "linux" && fan.status === 0 && typeof fan.stdout === "string" ? fan.stdout.trim() : "";
 const hasDejaVuSans = fanFamily.split(",")[0].trim() === "DejaVu Sans";
 
 let failed = 0;
@@ -119,7 +122,7 @@ for (const [id, , text, want] of RUNS) {
 }
 for (const [id, , text, want] of SANS_RUNS) {
   if (!hasDejaVuSans) {
-    console.log(`ok   ${id} "${text}" is skipped (sans-serif resolves to ${fanFamily === "" ? "nothing" : fanFamily}, not DejaVu Sans)`);
+    console.log(`ok   ${id} "${text}" is skipped (the sans-serif face resolves to ${fanFamily === "" ? "another font" : fanFamily}, not DejaVu Sans)`);
     continue;
   }
   const match = out.match(new RegExp(`^${id}=([0-9.]+)$`, "m"));

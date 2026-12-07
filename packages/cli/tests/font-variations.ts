@@ -4,7 +4,7 @@
 //   npm test
 
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { inflateSync } from "node:zlib";
@@ -144,14 +144,23 @@ for (const line of r.stdout.split("\n")) {
 }
 const width = (id: string): number => Number(logged["s" + id + "w"]);
 
-// The axis checks measure a face that has axes. A machine whose system-ui resolves to a static
-// font has nothing to measure: equal widths would say nothing about the axes, so those checks
-// are skipped there and run wherever the face is variable.
-const face = spawnSync("fc-match", ["--format=%{file}", "system-ui"], { encoding: "utf8" });
+// The axis checks measure a face that has axes, and the face is the one the host draws for
+// system-ui. The host maps that name itself — to Arial through fontconfig on Linux, to the system
+// font on macOS — so asking fontconfig for "system-ui" asks a different question (and on macOS
+// there is no fontconfig to ask). Ask for the face the host would draw.
+function systemUiFaceFile(): string {
+  if (process.platform === "darwin") return "/System/Library/Fonts/SFNS.ttf";
+  if (process.platform !== "linux") return "";
+  const match = spawnSync("fc-match", ["--format=%{file}", "Arial"], { encoding: "utf8" });
+  return match.status === 0 && typeof match.stdout === "string" ? match.stdout.trim() : "";
+}
+
+const faceFile = systemUiFaceFile();
+const faceName = faceFile.slice(faceFile.lastIndexOf("/") + 1);
 let variableFace = false;
-if (face.status === 0 && face.stdout.trim() !== "") {
+if (faceFile !== "" && existsSync(faceFile)) {
   try {
-    variableFace = readFileSync(face.stdout.trim()).includes(Buffer.from("fvar"));
+    variableFace = readFileSync(faceFile).includes(Buffer.from("fvar"));
   } catch {
     variableFace = false;
   }
@@ -159,7 +168,7 @@ if (face.status === 0 && face.stdout.trim() !== "") {
 
 function checkAxis(name: string, ok: boolean, detail = ""): void {
   if (!variableFace) {
-    console.log(`ok   ${name} (skipped: system-ui is not a variable font here)`);
+    console.log(`ok   ${name} (skipped: the system-ui face ${faceName === "" ? "could not be found" : faceName + " has no axes"})`);
     return;
   }
   check(name, ok, detail);
@@ -187,6 +196,15 @@ function row(id: string): { right: number; count: number } {
 
 const plain = width("a");
 const heavy = width("b");
+
+// The guard has to agree with what the page drew: a face it calls static must not move with the
+// axes. If one does, the guard measured a different face from the one the host drew, and a skip
+// would hide a real result.
+if (!variableFace) {
+  check("a face with no axes draws one width at every value",
+    Math.abs(heavy - plain) < 0.5 && Math.abs(width("f") - plain) < 0.5 && Math.abs(width("c") - plain) < 0.5,
+    `"wght" 700 is ${heavy}px, "wght" 100 is ${width("f")}px, "wdth" 80 is ${width("c")}px, the default ${plain}px`);
+}
 
 checkAxis("an axis above the default widens the text",
   heavy > plain + 20, `"wght" 700 is ${heavy}px wide, the default ${plain}px`);
