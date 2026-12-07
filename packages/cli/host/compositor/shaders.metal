@@ -744,6 +744,22 @@ fragment float4 ui_image_fragment(UiImageOut in [[stage_in]],
   return c * in.tint * cov;
 }
 
+
+// A mask group: the content's texels cut by the mask image's alpha, both sampled at the same
+// point of the same box, then composited as the image quad's tint and clip say.
+fragment float4 ui_mask_fragment(UiImageOut in [[stage_in]],
+                                 const device GpuClip *clips [[buffer(2)]],
+                                 texture2d<float> content [[texture(0)]],
+                                 texture2d<float> mask [[texture(1)]]) {
+  float2 u = (in.local - in.box.xy) / max(in.box.zw, float2(1e-6f));
+  float2 uv = in.src_uv.xy + u * (in.src_uv.zw - in.src_uv.xy);
+  constexpr sampler nearest_s(coord::normalized, filter::nearest, address::clamp_to_edge);
+  float4 c = content.sample(nearest_s, uv);
+  float m = mask.sample(nearest_s, uv).a;
+  GpuClip cl = clips[in.clip_id];
+  float cov = ui_rect_coverage(in.rect_dev, in.pos.xy) * ui_clip_coverage(cl, in.pos.xy);
+  return c * in.tint * (m * cov);
+}
 // ---------------------------------------------------------------------------
 // Gradients (Stage E): the tile box is clipped analytically in the fragment, the gradient is
 // evaluated at the local point, and the stops live in the frame ring (buffer 4).

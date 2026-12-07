@@ -84,6 +84,11 @@ typedef struct {
 
   uint64_t frameSeq;
   id<MTLCommandBuffer> lastCommandBuffer;
+  // Mask groups: the mask image and the masked content, rendered into their own textures each
+  // frame and composited as one quad. The arrays are filled by gpu_render_scene_masks.
+  NSMutableArray *maskContentTex;
+  NSMutableArray *maskMaskTex;
+  id<MTLRenderPipelineState> maskPipeline;
   id<MTLTexture> stageTexture;
   int lastWidth, lastHeight;
   int lastStatsDraws, lastStatsInstances, lastStatsFallbacks, lastStatsTracked;
@@ -304,6 +309,9 @@ GpuMetal *gpu_metal_create(CompBackend *backend, void *layer) {
   m->shadowPipeline = mt_backend_pipeline(backend, "ui_shadow");
   m->glyphMonoPipeline = mt_backend_pipeline(backend, "ui_glyph_mono");
   m->glyphColorPipeline = mt_backend_pipeline(backend, "ui_glyph_color");
+  m->maskPipeline = mt_backend_pipeline(backend, "ui_mask");
+  m->maskContentTex = [NSMutableArray array];
+  m->maskMaskTex = [NSMutableArray array];
   m->erfLut = gpu_make_erf_lut(m->device);
   if (m->device == nil || m->queue == nil || m->quadPipeline == nil ||
       m->polyPipeline == nil || m->imagePipeline == nil || m->gradientPipeline == nil ||
@@ -517,6 +525,383 @@ void gpu_metal_set_stage_texture(GpuMetal *m, void *texture) {
   m->stageTexture = (__bridge id<MTLTexture>)texture;
 }
 
+static id<MTLBuffer> gpu_tables(GpuMetal *m, const GpuScene *scene, NSUInteger *xformOff,
+                                NSUInteger *clipOff, NSUInteger *stopOff);
+static int gpu_encode_draws(GpuMetal *m, const GpuScene *scene, id<MTLCommandBuffer> cb,
+                            id<MTLBuffer> tableBuf, NSUInteger xformOff, NSUInteger clipOff,
+                            NSUInteger stopOff, float view[2], id<MTLRenderCommandEncoder> enc);
+static int gpu_render_scene_masks(GpuMetal *m, id<MTLCommandBuffer> cb, const GpuScene *scene);
+
+/** A render-target texture of the mask's device box (shader-readable), or nil. */
+static id<MTLTexture> gpu_mask_texture(GpuMetal *m, int w, int h);
+
+/** Renders every mask group a scene holds, recursively, into its two textures: the mask image and
+ *  the masked content are scenes of their own. */
+static int gpu_render_scene_masks(GpuMetal *m, id<MTLCommandBuffer> cb, const GpuScene *scene) {
+  if (scene == NULL || scene->mask_count <= 0) return 1;
+  if (m->maskPipeline == nil) return 0;
+  NSUInteger base = m->maskMaskTex.count;
+  ((GpuScene *)scene)->mask_slot = (int)base;
+  for (int i = 0; i < scene->mask_count; i++) {
+    [m->maskMaskTex addObject:[NSNull null]];
+    [m->maskContentTex addObject:[NSNull null]];
+  }
+  for (int i = 0; i < scene->mask_count; i++) {
+    const GpuMask *mk = &scene->masks[i];
+    int gw = (int)ceil(mk->box[2]), gh = (int)ceil(mk->box[3]);
+    const GpuScene *ms = (int)mk->mask_scene < scene->sub_count ? scene->subs[mk->mask_scene] : NULL;
+    const GpuScene *cs = (int)mk->content_scene < scene->sub_count ? scene->subs[mk->content_scene] : NULL;
+    id<MTLTexture> mtex = gpu_mask_texture(m, gw, gh);
+    id<MTLTexture> ctex = gpu_mask_texture(m, gw, gh);
+    if (mtex == nil || ctex == nil || ms == NULL || cs == NULL) return 0;
+    NSUInteger xformOff = 0, clipOff = 0, stopOff = 0;
+    for (int pass = 0; pass < 2; pass++) {
+      const GpuScene *sub = pass == 0 ? ms : cs;
+      id<MTLTexture> tex = pass == 0 ? mtex : ctex;
+      if (!gpu_render_scene_masks(m, cb, sub)) return 0;
+      id<MTLBuffer> tb = gpu_tables(m, sub, &xformOff, &clipOff, &stopOff);
+      if (tb == nil) return 0;
+      MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+      rp.colorAttachments[0].texture = tex;
+      rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+      rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+      rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+      id<MTLRenderCommandEncoder> ren = [cb renderCommandEncoderWithDescriptor:rp];
+      [ren setViewport:(MTLViewport){0.0, 0.0, (double)gw, (double)gh, 0.0, 1.0}];
+      float v[2] = {(float)gw, (float)gh};
+      int n = gpu_encode_draws(m, sub, cb, tb, xformOff, clipOff, stopOff, v, ren);
+      [ren endEncoding];
+      if (n < 0) return 0;
+    }
+    [m->maskMaskTex replaceObjectAtIndex:base + (NSUInteger)i withObject:mtex];
+    [m->maskContentTex replaceObjectAtIndex:base + (NSUInteger)i withObject:ctex];
+  }
+  return 1;
+}
+
+static id<MTLTexture> gpu_mask_texture(GpuMetal *m, int w, int h) {
+  if (m == nil || w <= 0 || h <= 0) return nil;
+  MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                 width:(NSUInteger)w
+                                                                                height:(NSUInteger)h
+                                                                             mipmapped:NO];
+  td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+  td.storageMode = MTLStorageModeShared;
+  return [m->device newTextureWithDescriptor:td];
+}
+
+/** Encodes a scene's draw list into the open encoder. Answers the instances drawn, or -1 when a
+ *  draw names a slot the scene does not hold. */
+static int gpu_encode_draws(GpuMetal *m, const GpuScene *scene, id<MTLCommandBuffer> cb,
+                            id<MTLBuffer> tableBuf, NSUInteger xformOff, NSUInteger clipOff,
+                            NSUInteger stopOff, float view[2], id<MTLRenderCommandEncoder> enc) {
+  int instances = 0;
+  id<MTLBuffer> ringBuf = nil;
+  NSUInteger ringOff = 0;
+  const size_t viewBytes = sizeof(float) * 2;
+  for (int i = 0; i < scene->draw_count;) {
+    const GpuDraw *draw = &scene->draws[i];
+    // Every draw names a slot the scene builder published. An unknown kind or an index outside
+    // the scene's arrays means the scene is inconsistent: encode nothing, and the frame takes the
+    // existing replay, rather than reading a draw the builder never filled in.
+    if (draw->kind != GPU_BATCH_QUAD && draw->kind != GPU_BATCH_GRADIENT &&
+        draw->kind != GPU_BATCH_POLY && draw->kind != GPU_BATCH_IMAGE &&
+        draw->kind != GPU_BATCH_SHADOW && draw->kind != GPU_BATCH_GLYPH_MONO &&
+        draw->kind != GPU_BATCH_GLYPH_COLOR && draw->kind != GPU_BATCH_MASK) {
+      return -1;
+    }
+    if (draw->kind == GPU_BATCH_QUAD) {
+      int run = 0;
+      while (i + run < scene->draw_count && scene->draws[i + run].kind == GPU_BATCH_QUAD) run++;
+      for (int r = 0; r < run; r++) {
+        if ((size_t)scene->draws[i + r].index >= (size_t)scene->quad_count) {
+          return -1;
+        }
+      }
+      ringBuf = gpu_ring_alloc(m, sizeof(GpuQuad) * (size_t)run, &ringOff);
+      if (ringBuf == nil) { return -1; }
+      unsigned char *dst = (unsigned char *)ringBuf.contents + ringOff;
+      for (int r = 0; r < run; r++) {
+        GpuQuad q = scene->quads[scene->draws[i + r].index];
+        memcpy(dst + (size_t)r * sizeof(GpuQuad), &q, sizeof(q));
+      }
+      [enc setRenderPipelineState:m->quadPipeline];
+      [enc setVertexBuffer:ringBuf offset:ringOff atIndex:0];
+      [enc setVertexBuffer:tableBuf offset:xformOff atIndex:1];
+      [enc setVertexBuffer:tableBuf offset:clipOff atIndex:2];
+      [enc setFragmentBuffer:tableBuf offset:clipOff atIndex:2];
+      [enc setFragmentBuffer:ringBuf offset:ringOff atIndex:0];
+      [enc setFragmentBuffer:tableBuf offset:xformOff atIndex:1];
+      [enc setVertexBytes:view length:sizeof(float) * 2 atIndex:3];
+      [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4
+             instanceCount:(NSUInteger)run];
+      instances += run;
+      m->lastStatsDraws++;
+      i += run;
+      continue;
+    }
+    if (draw->kind == GPU_BATCH_GRADIENT) {
+      if ((size_t)draw->index >= (size_t)scene->gradient_count) {
+        return -1;
+      }
+      ringBuf = gpu_ring_alloc(m, sizeof(GpuGradient), &ringOff);
+      if (ringBuf == nil) { return -1; }
+      GpuGradient g = scene->gradients[draw->index];
+      memcpy((unsigned char *)ringBuf.contents + ringOff, &g, sizeof(g));
+      [enc setRenderPipelineState:m->gradientPipeline];
+      [enc setVertexBuffer:ringBuf offset:ringOff atIndex:0];
+      [enc setVertexBuffer:tableBuf offset:xformOff atIndex:1];
+      [enc setVertexBuffer:tableBuf offset:clipOff atIndex:2];
+      [enc setVertexBytes:view length:sizeof(float) * 2 atIndex:3];
+      [enc setFragmentBuffer:tableBuf offset:clipOff atIndex:2];
+      [enc setFragmentBuffer:tableBuf offset:stopOff atIndex:4];
+      [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+      instances++;
+      m->lastStatsDraws++;
+      i++;
+      continue;
+    }
+
+    if (draw->kind == GPU_BATCH_MASK) {
+      if ((size_t)draw->index >= (size_t)scene->mask_count) return -1;
+      const GpuMask *mk = &scene->masks[draw->index];
+      NSUInteger mi = (NSUInteger)scene->mask_slot + (NSUInteger)draw->index;
+      id content = mi < m->maskContentTex.count ? m->maskContentTex[mi] : [NSNull null];
+      id mask = mi < m->maskMaskTex.count ? m->maskMaskTex[mi] : [NSNull null];
+      if (content != [NSNull null] && mask != [NSNull null]) {
+        ringBuf = gpu_ring_alloc(m, sizeof(GpuImage), &ringOff);
+        if (ringBuf == nil) return -1;
+        GpuImage im;
+        memset(&im, 0, sizeof(im));
+        im.dst_box[0] = (float)(mk->box[0] / scene->scale);
+        im.dst_box[1] = (float)(mk->box[1] / scene->scale);
+        im.dst_box[2] = (float)(mk->box[2] / scene->scale);
+        im.dst_box[3] = (float)(mk->box[3] / scene->scale);
+        im.src_uv[0] = 0.0f; im.src_uv[1] = 0.0f; im.src_uv[2] = 1.0f; im.src_uv[3] = 1.0f;
+        im.uv_clamp[0] = 0.0f; im.uv_clamp[1] = 0.0f; im.uv_clamp[2] = 1.0f; im.uv_clamp[3] = 1.0f;
+        im.tint[0] = im.tint[1] = im.tint[2] = im.tint[3] = mk->alpha;
+        im.flags = 0;
+        memcpy((unsigned char *)ringBuf.contents + ringOff, &im, sizeof(im));
+        [enc setRenderPipelineState:m->maskPipeline];
+        [enc setVertexBuffer:ringBuf offset:ringOff atIndex:0];
+        [enc setVertexBuffer:tableBuf offset:xformOff atIndex:1];
+        [enc setVertexBuffer:tableBuf offset:clipOff atIndex:2];
+        [enc setFragmentBuffer:tableBuf offset:clipOff atIndex:2];
+        [enc setVertexBytes:view length:viewBytes atIndex:3];
+        [enc setFragmentTexture:(id<MTLTexture>)content atIndex:0];
+        [enc setFragmentTexture:(id<MTLTexture>)mask atIndex:1];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        instances++;
+        m->lastStatsDraws++;
+      }
+      i++;
+      continue;
+    }
+    // A fallback span or any later image primitive: one textured quad.
+    if (draw->kind == GPU_BATCH_POLY) {
+      int run = 0;
+      while (i + run < scene->draw_count && scene->draws[i + run].kind == GPU_BATCH_POLY) run++;
+      ringBuf = gpu_ring_alloc(m, sizeof(GpuPoly) * (size_t)run, &ringOff);
+      if (ringBuf == nil) { return -1; }
+      unsigned char *dst = (unsigned char *)ringBuf.contents + ringOff;
+      for (int r = 0; r < run; r++) {
+        GpuPoly g = scene->polys[scene->draws[i + r].index];
+        memcpy(dst + (size_t)r * sizeof(GpuPoly), &g, sizeof(g));
+      }
+      [enc setRenderPipelineState:m->polyPipeline];
+      [enc setVertexBuffer:ringBuf offset:ringOff atIndex:0];
+      [enc setVertexBuffer:tableBuf offset:xformOff atIndex:1];
+      [enc setVertexBuffer:tableBuf offset:clipOff atIndex:2];
+      [enc setVertexBytes:view length:sizeof(float) * 2 atIndex:3];
+      [enc setFragmentBuffer:ringBuf offset:ringOff atIndex:0];
+      [enc setFragmentBuffer:tableBuf offset:xformOff atIndex:1];
+      [enc setFragmentBuffer:tableBuf offset:clipOff atIndex:2];
+      [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4
+             instanceCount:(NSUInteger)run];
+      instances += run;
+      m->lastStatsDraws++;
+      i += run;
+      continue;
+    }
+    if (draw->kind == GPU_BATCH_SHADOW) {
+      int run = 0;
+      while (i + run < scene->draw_count && scene->draws[i + run].kind == GPU_BATCH_SHADOW) run++;
+      // Each instance reads its shadow and its transform through the draw's index: keep the run
+      // inside both tables rather than trusting an index the builder should never publish.
+      for (int q = 0; q < run; q++) {
+        const GpuDraw *dq = &scene->draws[i + q];
+        if ((size_t)dq->index >= (size_t)scene->shadow_count) { return -1; }
+        const GpuShadow *sq = &scene->shadows[dq->index];
+        if (sq->xform_id < 0 || (size_t)sq->xform_id >= (size_t)scene->transform_count) {
+          return -1;
+        }
+      }
+      int r = 0;
+      while (r < run) {
+        const GpuShadow *sh = &scene->shadows[scene->draws[i + r].index];
+        const GpuTransform *x = &scene->transforms[sh->xform_id];
+        ShadowMaskKey k;
+        float lo[2], hi[2];
+        int mi = gpu_shadow_mask_key(sh, x, &k, lo, hi) ? gpu_mask_find(m, &k) : -1;
+        if (mi >= 0) {
+          // A run of consecutive instances sharing this mask: tinted textured quads, one per
+          // instance at its own padded device box.
+          int n = 0;
+          while (r + n < run) {
+            const GpuShadow *s2 = &scene->shadows[scene->draws[i + r + n].index];
+            const GpuTransform *x2 = &scene->transforms[s2->xform_id];
+            ShadowMaskKey k2;
+            float l2[2], h2[2];
+            if (!gpu_shadow_mask_key(s2, x2, &k2, l2, h2) || gpu_mask_find(m, &k2) != mi) break;
+            n++;
+          }
+          const ShadowMask *mask = &m->masks[mi];
+          ringBuf = gpu_ring_alloc(m, sizeof(GpuImage) * (size_t)n, &ringOff);
+          if (ringBuf == nil) { return -1; }
+          tableBuf = m->ring[(NSUInteger)m->ringSlot];
+          unsigned char *idst = (unsigned char *)ringBuf.contents + ringOff;
+          for (int q = 0; q < n; q++) {
+            const GpuShadow *s2 = &scene->shadows[scene->draws[i + r + q].index];
+            const GpuTransform *x2 = &scene->transforms[s2->xform_id];
+            ShadowMaskKey k2;
+            float l2[2], h2[2];
+            gpu_shadow_mask_key(s2, x2, &k2, l2, h2);
+            float ox = floorf(l2[0]) - 2.0f, oy = floorf(l2[1]) - 2.0f;
+            GpuImage im;
+            memset(&im, 0, sizeof(im));
+            im.dst_box[0] = (float)(ox / scene->scale);
+            im.dst_box[1] = (float)(oy / scene->scale);
+            im.dst_box[2] = (float)((double)mask->w / scene->scale);
+            im.dst_box[3] = (float)((double)mask->h / scene->scale);
+            im.src_uv[0] = 0.0f; im.src_uv[1] = 0.0f; im.src_uv[2] = 1.0f; im.src_uv[3] = 1.0f;
+            im.uv_clamp[0] = 0.0f; im.uv_clamp[1] = 0.0f; im.uv_clamp[2] = 1.0f; im.uv_clamp[3] = 1.0f;
+            im.tint[0] = s2->color[0]; im.tint[1] = s2->color[1];
+            im.tint[2] = s2->color[2]; im.tint[3] = s2->color[3];
+            im.texture_id = (gpu_u32)mask->tex;
+            im.xform_id = 0;
+            im.clip_id = s2->clip_id;
+            im.flags = 0; // the mask is premultiplied coverage; nearest keeps the pixels exact
+            memcpy(idst + (size_t)q * sizeof(GpuImage), &im, sizeof(im));
+          }
+          id<MTLTexture> src = mt_backend_texture(m->backend, mask->tex);
+          if (src != nil) {
+            [enc setRenderPipelineState:m->imagePipeline];
+            [enc setVertexBuffer:ringBuf offset:ringOff atIndex:0];
+            [enc setVertexBuffer:tableBuf offset:xformOff atIndex:1];
+            [enc setVertexBuffer:tableBuf offset:clipOff atIndex:2];
+            [enc setFragmentBuffer:tableBuf offset:clipOff atIndex:2];
+            [enc setVertexBytes:view length:sizeof(float) * 2 atIndex:3];
+            [enc setFragmentTexture:src atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4
+                   instanceCount:(NSUInteger)n];
+            instances += n;
+            m->lastStatsDraws++;
+          }
+          r += n;
+          continue;
+        }
+        // Consecutive shadows a mask cannot stand in for: the analytic shader, instanced.
+        int n = 0;
+        while (r + n < run) {
+          const GpuShadow *s2 = &scene->shadows[scene->draws[i + r + n].index];
+          const GpuTransform *x2 = &scene->transforms[s2->xform_id];
+          ShadowMaskKey k2;
+          float l2[2], h2[2];
+          if (gpu_shadow_mask_key(s2, x2, &k2, l2, h2) && gpu_mask_find(m, &k2) >= 0) break;
+          n++;
+        }
+        ringBuf = gpu_ring_alloc(m, sizeof(GpuShadow) * (size_t)n, &ringOff);
+        if (ringBuf == nil) { return -1; }
+        tableBuf = m->ring[(NSUInteger)m->ringSlot];
+        unsigned char *dst = (unsigned char *)ringBuf.contents + ringOff;
+        for (int q = 0; q < n; q++) {
+          GpuShadow s2 = scene->shadows[scene->draws[i + r + q].index];
+          memcpy(dst + (size_t)q * sizeof(GpuShadow), &s2, sizeof(s2));
+        }
+        [enc setRenderPipelineState:m->shadowPipeline];
+        [enc setVertexBuffer:ringBuf offset:ringOff atIndex:0];
+        [enc setVertexBuffer:tableBuf offset:xformOff atIndex:1];
+        [enc setVertexBytes:view length:sizeof(float) * 2 atIndex:3];
+        [enc setFragmentBuffer:ringBuf offset:ringOff atIndex:0];
+        [enc setFragmentBuffer:tableBuf offset:xformOff atIndex:1];
+        [enc setFragmentBuffer:tableBuf offset:clipOff atIndex:2];
+        [enc setFragmentTexture:m->erfLut atIndex:1];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4
+               instanceCount:(NSUInteger)n];
+        instances += n;
+        m->lastStatsDraws++;
+        r += n;
+      }
+      i += run;
+      continue;
+    }
+    if (draw->kind == GPU_BATCH_GLYPH_MONO || draw->kind == GPU_BATCH_GLYPH_COLOR) {
+      int color = draw->kind == GPU_BATCH_GLYPH_COLOR;
+      uint32_t page = scene->glyphs[draw->index].flags & GPU_GLYPH_PAGE_MASK;
+      int run = 0;
+      while (i + run < scene->draw_count && scene->draws[i + run].kind == draw->kind &&
+             (scene->glyphs[scene->draws[i + run].index].flags & GPU_GLYPH_PAGE_MASK) == page) {
+        run++;
+      }
+      id<MTLTexture> atlas = page < 8 ? m->atlasTex[color][page] : nil;
+      if (atlas != nil) {
+        ringBuf = gpu_ring_alloc(m, sizeof(GpuGlyph) * (size_t)run, &ringOff);
+        if (ringBuf == nil) { return -1; }
+        unsigned char *dst = (unsigned char *)ringBuf.contents + ringOff;
+        for (int r = 0; r < run; r++) {
+          GpuGlyph g = scene->glyphs[scene->draws[i + r].index];
+          memcpy(dst + (size_t)r * sizeof(GpuGlyph), &g, sizeof(g));
+        }
+        GlyphTune tune = {1.0f, 1.0f, {0.0f, 0.0f}};
+        [enc setRenderPipelineState:color ? m->glyphColorPipeline : m->glyphMonoPipeline];
+        [enc setVertexBuffer:ringBuf offset:ringOff atIndex:0];
+        [enc setVertexBuffer:tableBuf offset:xformOff atIndex:1];
+        [enc setVertexBuffer:tableBuf offset:clipOff atIndex:2];
+        [enc setVertexBytes:view length:sizeof(float) * 2 atIndex:3];
+        [enc setFragmentBuffer:tableBuf offset:clipOff atIndex:2];
+        [enc setFragmentTexture:atlas atIndex:0];
+        [enc setFragmentBytes:&tune length:sizeof(tune) atIndex:4];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4
+               instanceCount:(NSUInteger)run];
+        instances += run;
+        m->lastStatsDraws++;
+      } else {
+        m->lastStatsFallbacks++;
+      }
+      i += run;
+      continue;
+    }
+    // A fallback span or any later image primitive: one textured quad.
+    // A fallback span or a decoded image: one textured quad.
+    if (draw->kind != GPU_BATCH_IMAGE || (size_t)draw->index >= (size_t)scene->image_count) {
+      return -1;
+    }
+    ringBuf = gpu_ring_alloc(m, sizeof(GpuImage), &ringOff);
+    if (ringBuf == nil) { return -1; }
+    GpuImage im = scene->images[draw->index];
+    memcpy((unsigned char *)ringBuf.contents + ringOff, &im, sizeof(im));
+    id<MTLTexture> src = mt_backend_texture(m->backend, (int)im.texture_id);
+    if (src != nil) {
+      [enc setRenderPipelineState:m->imagePipeline];
+      [enc setVertexBuffer:ringBuf offset:ringOff atIndex:0];
+      [enc setVertexBuffer:tableBuf offset:xformOff atIndex:1];
+      [enc setVertexBuffer:tableBuf offset:clipOff atIndex:2];
+      [enc setFragmentBuffer:tableBuf offset:clipOff atIndex:2];
+      [enc setVertexBytes:view length:sizeof(float) * 2 atIndex:3];
+      [enc setFragmentTexture:src atIndex:0];
+      [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+      instances++;
+      m->lastStatsDraws++;
+      if ((im.flags & GPU_IMAGE_TRACKED) != 0u) {
+        m->readers[@(im.texture_id)] = cb;
+        m->lastStatsTracked++;
+      }
+    }
+    i++;
+  }
+  return instances;
+}
+
 int gpu_metal_draw_scene(GpuMetal *m, const GpuScene *scene, int target, int pw, int ph) {
   if (m == NULL || scene == NULL || !m->frameOpen || pw <= 0 || ph <= 0) return 0;
   double started = CACurrentMediaTime() * 1000.0;
@@ -573,6 +958,9 @@ int gpu_metal_draw_scene(GpuMetal *m, const GpuScene *scene, int target, int pw,
       (double)((scene->background >> 8) & 255u) / 255.0,
       (double)(scene->background & 255u) / 255.0);
   id<MTLCommandBuffer> cb = [m->queue commandBuffer];
+  [m->maskContentTex removeAllObjects];
+  [m->maskMaskTex removeAllObjects];
+  if (!gpu_render_scene_masks(m, cb, scene)) { return 0; }
 
   // Shadow masks: intern every cacheable shadow's mask, render the new ones with the analytic
   // shader into their own textures, then the frame draws each repeated shadow as a tinted quad.
@@ -607,280 +995,9 @@ int gpu_metal_draw_scene(GpuMetal *m, const GpuScene *scene, int target, int pw,
   id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
   [enc setViewport:(MTLViewport){0.0, 0.0, (double)pw, (double)ph, 0.0, 1.0}];
   float view[2] = {(float)pw, (float)ph};
-  id<MTLBuffer> ringBuf = nil;
-  NSUInteger ringOff = 0;
 
-  int instances = 0;
-  for (int i = 0; i < scene->draw_count;) {
-    const GpuDraw *draw = &scene->draws[i];
-    // Every draw names a slot the scene builder published. An unknown kind or an index outside
-    // the scene's arrays means the scene is inconsistent: encode nothing, and the frame takes the
-    // existing replay, rather than reading a draw the builder never filled in.
-    if (draw->kind != GPU_BATCH_QUAD && draw->kind != GPU_BATCH_GRADIENT &&
-        draw->kind != GPU_BATCH_POLY && draw->kind != GPU_BATCH_IMAGE &&
-        draw->kind != GPU_BATCH_SHADOW && draw->kind != GPU_BATCH_GLYPH_MONO &&
-        draw->kind != GPU_BATCH_GLYPH_COLOR) {
-      [enc endEncoding];
-      return 0;
-    }
-    if (draw->kind == GPU_BATCH_QUAD) {
-      int run = 0;
-      while (i + run < scene->draw_count && scene->draws[i + run].kind == GPU_BATCH_QUAD) run++;
-      for (int r = 0; r < run; r++) {
-        if ((size_t)scene->draws[i + r].index >= (size_t)scene->quad_count) {
-          [enc endEncoding];
-          return 0;
-        }
-      }
-      ringBuf = gpu_ring_alloc(m, sizeof(GpuQuad) * (size_t)run, &ringOff);
-      if (ringBuf == nil) { [enc endEncoding]; return 0; }
-      unsigned char *dst = (unsigned char *)ringBuf.contents + ringOff;
-      for (int r = 0; r < run; r++) {
-        GpuQuad q = scene->quads[scene->draws[i + r].index];
-        memcpy(dst + (size_t)r * sizeof(GpuQuad), &q, sizeof(q));
-      }
-      [enc setRenderPipelineState:m->quadPipeline];
-      [enc setVertexBuffer:ringBuf offset:ringOff atIndex:0];
-      [enc setVertexBuffer:tableBuf offset:xformOff atIndex:1];
-      [enc setVertexBuffer:tableBuf offset:clipOff atIndex:2];
-      [enc setFragmentBuffer:tableBuf offset:clipOff atIndex:2];
-      [enc setFragmentBuffer:ringBuf offset:ringOff atIndex:0];
-      [enc setFragmentBuffer:tableBuf offset:xformOff atIndex:1];
-      [enc setVertexBytes:view length:sizeof(view) atIndex:3];
-      [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4
-             instanceCount:(NSUInteger)run];
-      instances += run;
-      m->lastStatsDraws++;
-      i += run;
-      continue;
-    }
-    if (draw->kind == GPU_BATCH_GRADIENT) {
-      if ((size_t)draw->index >= (size_t)scene->gradient_count) {
-        [enc endEncoding];
-        return 0;
-      }
-      ringBuf = gpu_ring_alloc(m, sizeof(GpuGradient), &ringOff);
-      if (ringBuf == nil) { [enc endEncoding]; return 0; }
-      GpuGradient g = scene->gradients[draw->index];
-      memcpy((unsigned char *)ringBuf.contents + ringOff, &g, sizeof(g));
-      [enc setRenderPipelineState:m->gradientPipeline];
-      [enc setVertexBuffer:ringBuf offset:ringOff atIndex:0];
-      [enc setVertexBuffer:tableBuf offset:xformOff atIndex:1];
-      [enc setVertexBuffer:tableBuf offset:clipOff atIndex:2];
-      [enc setVertexBytes:view length:sizeof(view) atIndex:3];
-      [enc setFragmentBuffer:tableBuf offset:clipOff atIndex:2];
-      [enc setFragmentBuffer:tableBuf offset:stopOff atIndex:4];
-      [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
-      instances++;
-      m->lastStatsDraws++;
-      i++;
-      continue;
-    }
-
-    // A fallback span or any later image primitive: one textured quad.
-    if (draw->kind == GPU_BATCH_POLY) {
-      int run = 0;
-      while (i + run < scene->draw_count && scene->draws[i + run].kind == GPU_BATCH_POLY) run++;
-      ringBuf = gpu_ring_alloc(m, sizeof(GpuPoly) * (size_t)run, &ringOff);
-      if (ringBuf == nil) { [enc endEncoding]; return 0; }
-      unsigned char *dst = (unsigned char *)ringBuf.contents + ringOff;
-      for (int r = 0; r < run; r++) {
-        GpuPoly g = scene->polys[scene->draws[i + r].index];
-        memcpy(dst + (size_t)r * sizeof(GpuPoly), &g, sizeof(g));
-      }
-      [enc setRenderPipelineState:m->polyPipeline];
-      [enc setVertexBuffer:ringBuf offset:ringOff atIndex:0];
-      [enc setVertexBuffer:tableBuf offset:xformOff atIndex:1];
-      [enc setVertexBuffer:tableBuf offset:clipOff atIndex:2];
-      [enc setVertexBytes:view length:sizeof(view) atIndex:3];
-      [enc setFragmentBuffer:ringBuf offset:ringOff atIndex:0];
-      [enc setFragmentBuffer:tableBuf offset:xformOff atIndex:1];
-      [enc setFragmentBuffer:tableBuf offset:clipOff atIndex:2];
-      [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4
-             instanceCount:(NSUInteger)run];
-      instances += run;
-      m->lastStatsDraws++;
-      i += run;
-      continue;
-    }
-    if (draw->kind == GPU_BATCH_SHADOW) {
-      int run = 0;
-      while (i + run < scene->draw_count && scene->draws[i + run].kind == GPU_BATCH_SHADOW) run++;
-      // Each instance reads its shadow and its transform through the draw's index: keep the run
-      // inside both tables rather than trusting an index the builder should never publish.
-      for (int q = 0; q < run; q++) {
-        const GpuDraw *dq = &scene->draws[i + q];
-        if ((size_t)dq->index >= (size_t)scene->shadow_count) { [enc endEncoding]; return 0; }
-        const GpuShadow *sq = &scene->shadows[dq->index];
-        if (sq->xform_id < 0 || (size_t)sq->xform_id >= (size_t)scene->transform_count) {
-          [enc endEncoding];
-          return 0;
-        }
-      }
-      int r = 0;
-      while (r < run) {
-        const GpuShadow *sh = &scene->shadows[scene->draws[i + r].index];
-        const GpuTransform *x = &scene->transforms[sh->xform_id];
-        ShadowMaskKey k;
-        float lo[2], hi[2];
-        int mi = gpu_shadow_mask_key(sh, x, &k, lo, hi) ? gpu_mask_find(m, &k) : -1;
-        if (mi >= 0) {
-          // A run of consecutive instances sharing this mask: tinted textured quads, one per
-          // instance at its own padded device box.
-          int n = 0;
-          while (r + n < run) {
-            const GpuShadow *s2 = &scene->shadows[scene->draws[i + r + n].index];
-            const GpuTransform *x2 = &scene->transforms[s2->xform_id];
-            ShadowMaskKey k2;
-            float l2[2], h2[2];
-            if (!gpu_shadow_mask_key(s2, x2, &k2, l2, h2) || gpu_mask_find(m, &k2) != mi) break;
-            n++;
-          }
-          const ShadowMask *mask = &m->masks[mi];
-          ringBuf = gpu_ring_alloc(m, sizeof(GpuImage) * (size_t)n, &ringOff);
-          if (ringBuf == nil) { [enc endEncoding]; return 0; }
-          tableBuf = m->ring[(NSUInteger)m->ringSlot];
-          unsigned char *idst = (unsigned char *)ringBuf.contents + ringOff;
-          for (int q = 0; q < n; q++) {
-            const GpuShadow *s2 = &scene->shadows[scene->draws[i + r + q].index];
-            const GpuTransform *x2 = &scene->transforms[s2->xform_id];
-            ShadowMaskKey k2;
-            float l2[2], h2[2];
-            gpu_shadow_mask_key(s2, x2, &k2, l2, h2);
-            float ox = floorf(l2[0]) - 2.0f, oy = floorf(l2[1]) - 2.0f;
-            GpuImage im;
-            memset(&im, 0, sizeof(im));
-            im.dst_box[0] = (float)(ox / scene->scale);
-            im.dst_box[1] = (float)(oy / scene->scale);
-            im.dst_box[2] = (float)((double)mask->w / scene->scale);
-            im.dst_box[3] = (float)((double)mask->h / scene->scale);
-            im.src_uv[0] = 0.0f; im.src_uv[1] = 0.0f; im.src_uv[2] = 1.0f; im.src_uv[3] = 1.0f;
-            im.uv_clamp[0] = 0.0f; im.uv_clamp[1] = 0.0f; im.uv_clamp[2] = 1.0f; im.uv_clamp[3] = 1.0f;
-            im.tint[0] = s2->color[0]; im.tint[1] = s2->color[1];
-            im.tint[2] = s2->color[2]; im.tint[3] = s2->color[3];
-            im.texture_id = (gpu_u32)mask->tex;
-            im.xform_id = 0;
-            im.clip_id = s2->clip_id;
-            im.flags = 0; // the mask is premultiplied coverage; nearest keeps the pixels exact
-            memcpy(idst + (size_t)q * sizeof(GpuImage), &im, sizeof(im));
-          }
-          id<MTLTexture> src = mt_backend_texture(m->backend, mask->tex);
-          if (src != nil) {
-            [enc setRenderPipelineState:m->imagePipeline];
-            [enc setVertexBuffer:ringBuf offset:ringOff atIndex:0];
-            [enc setVertexBuffer:tableBuf offset:xformOff atIndex:1];
-            [enc setVertexBuffer:tableBuf offset:clipOff atIndex:2];
-            [enc setFragmentBuffer:tableBuf offset:clipOff atIndex:2];
-            [enc setVertexBytes:view length:sizeof(view) atIndex:3];
-            [enc setFragmentTexture:src atIndex:0];
-            [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4
-                   instanceCount:(NSUInteger)n];
-            instances += n;
-            m->lastStatsDraws++;
-          }
-          r += n;
-          continue;
-        }
-        // Consecutive shadows a mask cannot stand in for: the analytic shader, instanced.
-        int n = 0;
-        while (r + n < run) {
-          const GpuShadow *s2 = &scene->shadows[scene->draws[i + r + n].index];
-          const GpuTransform *x2 = &scene->transforms[s2->xform_id];
-          ShadowMaskKey k2;
-          float l2[2], h2[2];
-          if (gpu_shadow_mask_key(s2, x2, &k2, l2, h2) && gpu_mask_find(m, &k2) >= 0) break;
-          n++;
-        }
-        ringBuf = gpu_ring_alloc(m, sizeof(GpuShadow) * (size_t)n, &ringOff);
-        if (ringBuf == nil) { [enc endEncoding]; return 0; }
-        tableBuf = m->ring[(NSUInteger)m->ringSlot];
-        unsigned char *dst = (unsigned char *)ringBuf.contents + ringOff;
-        for (int q = 0; q < n; q++) {
-          GpuShadow s2 = scene->shadows[scene->draws[i + r + q].index];
-          memcpy(dst + (size_t)q * sizeof(GpuShadow), &s2, sizeof(s2));
-        }
-        [enc setRenderPipelineState:m->shadowPipeline];
-        [enc setVertexBuffer:ringBuf offset:ringOff atIndex:0];
-        [enc setVertexBuffer:tableBuf offset:xformOff atIndex:1];
-        [enc setVertexBytes:view length:sizeof(view) atIndex:3];
-        [enc setFragmentBuffer:ringBuf offset:ringOff atIndex:0];
-        [enc setFragmentBuffer:tableBuf offset:xformOff atIndex:1];
-        [enc setFragmentBuffer:tableBuf offset:clipOff atIndex:2];
-        [enc setFragmentTexture:m->erfLut atIndex:1];
-        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4
-               instanceCount:(NSUInteger)n];
-        instances += n;
-        m->lastStatsDraws++;
-        r += n;
-      }
-      i += run;
-      continue;
-    }
-    if (draw->kind == GPU_BATCH_GLYPH_MONO || draw->kind == GPU_BATCH_GLYPH_COLOR) {
-      int color = draw->kind == GPU_BATCH_GLYPH_COLOR;
-      uint32_t page = scene->glyphs[draw->index].flags & GPU_GLYPH_PAGE_MASK;
-      int run = 0;
-      while (i + run < scene->draw_count && scene->draws[i + run].kind == draw->kind &&
-             (scene->glyphs[scene->draws[i + run].index].flags & GPU_GLYPH_PAGE_MASK) == page) {
-        run++;
-      }
-      id<MTLTexture> atlas = page < 8 ? m->atlasTex[color][page] : nil;
-      if (atlas != nil) {
-        ringBuf = gpu_ring_alloc(m, sizeof(GpuGlyph) * (size_t)run, &ringOff);
-        if (ringBuf == nil) { [enc endEncoding]; return 0; }
-        unsigned char *dst = (unsigned char *)ringBuf.contents + ringOff;
-        for (int r = 0; r < run; r++) {
-          GpuGlyph g = scene->glyphs[scene->draws[i + r].index];
-          memcpy(dst + (size_t)r * sizeof(GpuGlyph), &g, sizeof(g));
-        }
-        GlyphTune tune = {1.0f, 1.0f, {0.0f, 0.0f}};
-        [enc setRenderPipelineState:color ? m->glyphColorPipeline : m->glyphMonoPipeline];
-        [enc setVertexBuffer:ringBuf offset:ringOff atIndex:0];
-        [enc setVertexBuffer:tableBuf offset:xformOff atIndex:1];
-        [enc setVertexBuffer:tableBuf offset:clipOff atIndex:2];
-        [enc setVertexBytes:view length:sizeof(view) atIndex:3];
-        [enc setFragmentBuffer:tableBuf offset:clipOff atIndex:2];
-        [enc setFragmentTexture:atlas atIndex:0];
-        [enc setFragmentBytes:&tune length:sizeof(tune) atIndex:4];
-        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4
-               instanceCount:(NSUInteger)run];
-        instances += run;
-        m->lastStatsDraws++;
-      } else {
-        m->lastStatsFallbacks++;
-      }
-      i += run;
-      continue;
-    }
-    // A fallback span or any later image primitive: one textured quad.
-    // A fallback span or a decoded image: one textured quad.
-    if (draw->kind != GPU_BATCH_IMAGE || (size_t)draw->index >= (size_t)scene->image_count) {
-      [enc endEncoding];
-      return 0;
-    }
-    ringBuf = gpu_ring_alloc(m, sizeof(GpuImage), &ringOff);
-    if (ringBuf == nil) { [enc endEncoding]; return 0; }
-    GpuImage im = scene->images[draw->index];
-    memcpy((unsigned char *)ringBuf.contents + ringOff, &im, sizeof(im));
-    id<MTLTexture> src = mt_backend_texture(m->backend, (int)im.texture_id);
-    if (src != nil) {
-      [enc setRenderPipelineState:m->imagePipeline];
-      [enc setVertexBuffer:ringBuf offset:ringOff atIndex:0];
-      [enc setVertexBuffer:tableBuf offset:xformOff atIndex:1];
-      [enc setVertexBuffer:tableBuf offset:clipOff atIndex:2];
-      [enc setFragmentBuffer:tableBuf offset:clipOff atIndex:2];
-      [enc setVertexBytes:view length:sizeof(view) atIndex:3];
-      [enc setFragmentTexture:src atIndex:0];
-      [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
-      instances++;
-      m->lastStatsDraws++;
-      if ((im.flags & GPU_IMAGE_TRACKED) != 0u) {
-        m->readers[@(im.texture_id)] = cb;
-        m->lastStatsTracked++;
-      }
-    }
-    i++;
-  }
+  int instances = gpu_encode_draws(m, scene, cb, tableBuf, xformOff, clipOff, stopOff, view, enc);
+  if (instances < 0) { [enc endEncoding]; return 0; }
   [enc endEncoding];
   __block dispatch_semaphore_t sem = m->inFlight;
   [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
