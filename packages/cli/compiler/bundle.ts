@@ -7,8 +7,8 @@
 // script that sets an Image's src, or fetches a URL the build couldn't see, resolves it against
 // the bundle just as it resolved against the app's directory before.
 
-import { type Stats, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
-import { basename, dirname, extname, isAbsolute, join, relative, sep } from "node:path";
+import { type Stats, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync } from "node:fs";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createHash } from "node:crypto";
 
 /** One file the bundle holds: where it comes from and where it goes, relative to the bundle. */
@@ -161,7 +161,28 @@ function removeTree(path: string): void {
     return;
   }
   for (const name of readdirSync(path)) removeTree(join(path, name));
-  rmSync(path, { recursive: false, force: true });
+  // The directory is empty now, but rmSync refuses a directory without `recursive`.
+  rmSync(path, { recursive: true, force: true });
+}
+
+/** Removes a symbolic link beside the executable that pointed into the bundle's resources and
+ *  whose target is gone: a runtime data file an earlier build installed. Any other link in that
+ *  directory — dangling or not, into the resources or not — is left alone. */
+export function removeStaleRuntimeLinks(beside: string, resources: string): void {
+  if (!existsSync(beside)) return;
+  const root = resolve(resources);
+  for (const name of readdirSync(beside)) {
+    const link = join(beside, name);
+    const held = lstatIfPresent(link);
+    if (held === null || !held.isSymbolicLink() || existsSync(link)) continue;
+    let target: string;
+    try {
+      target = resolve(beside, readlinkSync(link));
+    } catch {
+      continue;
+    }
+    if (target === root || target.startsWith(root + sep)) rmSync(link, { force: true });
+  }
 }
 
 /** Empties a bundle directory of what an earlier build left there, keeping `keep`. A symbolic

@@ -16,7 +16,7 @@ import { domGlobalsModule, nodeDeclaredGlobals } from "./dom-globals.ts";
 import { applyHostLink, buildTarget, buildingWindows, hostCommonCompileCommand, hostCompileCommand, hostCompositorCompileCommand, hostSources, hostSourceDigest, isCompositorBackend, prepareMetalShaders, windowsSqliteImportLibrary, MACOS } from "./native-host.ts";
 import { windowsIconObject } from "./windows-icon.ts";
 import { compileApp, type CompiledApp, type HandlerAttribute, type ScriptFile } from "./compile.ts";
-import { AssetBundle, clearBundleDir, copyBundle, publicDirOf, type BundleCopy, type BundleFile } from "./bundle.ts";
+import { AssetBundle, clearBundleDir, copyBundle, publicDirOf, removeStaleRuntimeLinks, type BundleCopy, type BundleFile } from "./bundle.ts";
 import { workerEntries } from "./worker-entries.ts";
 import { TABLE_FIELDS } from "./fields.ts";
 import { BuildCache, cacheEnabled, fastKey, programIdentity, programKey, programManifest, readBuildRecord, writeBuildRecord, writeManifest, type CacheEntry } from "./cache.ts";
@@ -2066,13 +2066,8 @@ function writeAppMetadata(resources: string, info: AppInfo): string | null {
  *  removed with it. */
 function removeBundleFiles(paths: OutputPaths): void {
   clearBundleDir(paths.resources, installedRuntimeData(paths), paths.bundle ?? dirname(paths.executable));
-  // A link beside the executable whose data file is gone is removed with it.
-  const beside = dirname(paths.executable);
-  for (const name of readdirSync(beside)) {
-    const link = join(beside, name);
-    const held = lstatIfPresent(link);
-    if (held !== undefined && held.isSymbolicLink() && !existsSync(link)) rmSync(link, { force: true });
-  }
+  // A link beside the executable that pointed at a data file in the bundle is removed with it.
+  removeStaleRuntimeLinks(dirname(paths.executable), paths.resources);
 }
 
 /** Puts the app's own files in place: the bundle beside the executable, the macOS wrapper

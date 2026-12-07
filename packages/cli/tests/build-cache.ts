@@ -10,7 +10,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BuildCache, changedModules, fastKey, forgetCacheIdentities, moduleName, programIdentity, programKey, programManifest, readBuildRecord, sdkDigest, summarizeModules } from "../compiler/cache.ts";
 import { build, pageDataPath } from "../compiler/build.ts";
-import { copyBundle } from "../compiler/bundle.ts";
+import { copyBundle, removeStaleRuntimeLinks } from "../compiler/bundle.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -105,11 +105,14 @@ const bundleDir = join(work, "bundle");
 mkdirSync(bundleDir, { recursive: true });
 writeFileSync(join(bundleDir, "icudt78l.dat"), "icu data");
 writeFileSync(join(bundleDir, "stale.txt"), "old");
+mkdirSync(join(bundleDir, "nested", "deeper"), { recursive: true });
+writeFileSync(join(bundleDir, "nested", "deeper", "old.txt"), "old");
 const asset = join(work, "asset.txt");
 writeFileSync(asset, "new");
 copyBundle([{ source: asset, dest: "asset.txt" }], bundleDir, ["icudt78l.dat"]);
 ok("a bundle rebuild keeps the runtime data file", readFileSync(join(bundleDir, "icudt78l.dat"), "utf8") === "icu data");
 ok("a bundle rebuild removes the file it replaced", !existsSync(join(bundleDir, "stale.txt")));
+ok("a bundle rebuild removes a nested directory", !existsSync(join(bundleDir, "nested")));
 ok("a bundle rebuild copies the app's files", readFileSync(join(bundleDir, "asset.txt"), "utf8") === "new");
 
 // The cleanup never follows a symbolic link: a linked resources path is removed itself and
@@ -153,6 +156,22 @@ if (process.platform !== "win32") {
   }
   ok("a directory outside the output root is refused",
     refused && existsSync(join(elsewhere, "keep.txt")) && !existsSync(join(elsewhere, "asset.txt")));
+
+  // A dangling link beside the executable is removed only when it pointed into the bundle's
+  // resources; an unrelated link there is left alone.
+  const beside2 = join(work, "stale-beside");
+  const resources2 = join(work, "stale-resources");
+  mkdirSync(beside2, { recursive: true });
+  mkdirSync(resources2, { recursive: true });
+  writeFileSync(join(resources2, "keep.dat"), "kept");
+  symlinkSync(join("..", "stale-resources", "gone.dat"), join(beside2, "gone.dat"), "file");
+  symlinkSync(join("..", "stale-resources", "keep.dat"), join(beside2, "keep.dat"), "file");
+  symlinkSync("/nonexistent-elsewhere", join(beside2, "unrelated"), "file");
+  removeStaleRuntimeLinks(beside2, resources2);
+  const linkAt = (path: string): boolean => lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+  ok("a stale link into the resources is removed", !linkAt(join(beside2, "gone.dat")));
+  ok("a live link into the resources is kept", linkAt(join(beside2, "keep.dat")));
+  ok("an unrelated link beside the executable is kept", linkAt(join(beside2, "unrelated")));
 }
 
 // Restoring lands a new executable while a dev session still runs the old one: the write
