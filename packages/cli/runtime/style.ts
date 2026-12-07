@@ -843,10 +843,23 @@ function resolveDynamicRules(el: Element): void {
   const candidates = dynCandidates;
   candidates.length = 0;
   // A rule that names no class can match on its tag or id alone; one that names classes is
-  // reached through the classes the element actually has.
-  for (let i = 0; i < dynNoClassUniversal.length; i++) addCandidate(dynNoClassUniversal[i]);
+  // reached through the classes the element actually has. The two classless buckets are merged by
+  // rule index: the candidates have to keep the order the build gave them, since a later rule in
+  // the cascade has to stay later here.
+  const universal = dynNoClassUniversal;
   const tagList = dynNoClassByTag.get(el.localName);
-  if (tagList !== undefined) for (let i = 0; i < tagList.length; i++) addCandidate(tagList[i]);
+  const tagCount = tagList === undefined ? 0 : tagList.length;
+  let ui = 0;
+  let ti = 0;
+  while (ui < universal.length || ti < tagCount) {
+    if (ui >= universal.length) {
+      addCandidate(tagList![ti++]);
+    } else if (tagList === undefined || ti >= tagCount || universal[ui] < tagList[ti]) {
+      addCandidate(universal[ui++]);
+    } else {
+      addCandidate(tagList[ti++]);
+    }
+  }
   if (dprof) { const t = performance.now(); styleProf.dynTokensMs += t - dt0; }
   styleProf.dynNames += names.length;
   const tTok = dprof ? performance.now() : 0;
