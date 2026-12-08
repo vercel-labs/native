@@ -10,7 +10,7 @@ import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { fileURLToPath } from "node:url";
 import { BuildCache, changedModules, fastKey, forgetCacheIdentities, moduleName, programIdentity, programKey, programManifest, readBuildRecord, runtimeDataFileNames, sdkDigest, summarizeModules, writeBuildRecord } from "../compiler/cache.ts";
-import { build, pageDataPath, writePageData } from "../compiler/build.ts";
+import { build, outputPaths, pageDataPath, writePageData } from "../compiler/build.ts";
 import { clearBundleDir, copyBundle, installRuntimeDataFile, removeStaleRuntimeLinks } from "../compiler/bundle.ts";
 import { writeUpdateConfig } from "../compiler/updates.ts";
 
@@ -453,18 +453,23 @@ cache!.save({
   files: releaseFiles,
 });
 
+// macOS runs a bundled build's executable inside its .app, with the app's files in
+// Contents/Resources; elsewhere both sit beside the requested output.
+const written = outputPaths(output, true).executable;
+const resDir = outputPaths(output, true).resources;
+
 // A project's build record cannot name what a bundle keeps: the record's data names are never
 // consulted, and a planted .native directory (holding a link a later update write could follow)
 // does not survive a Linux bundle's clean.
 let plantedResources: string | null = null;
 let plantedOutside = "";
 if (process.platform !== "win32") {
-  plantedResources = output + ".resources";
+  plantedResources = resDir;
   mkdirSync(join(plantedResources, ".native"), { recursive: true });
   plantedOutside = join(work, "planted-outside.txt");
   writeFileSync(plantedOutside, "outside");
   symlinkSync(plantedOutside, join(plantedResources, ".native", "update.json.tmp"), "file");
-  writeBuildRecord(appDir, output, { program, size: 1, mtimeMs: 1, data: [".native", "icudt78l.dat"] });
+  writeBuildRecord(appDir, written, { program, size: 1, mtimeMs: 1, data: [".native", "icudt78l.dat"] });
 }
 
 // A build answered from the cache doesn't run the compiler: the entry's executable is the
@@ -472,10 +477,10 @@ if (process.platform !== "win32") {
 process.env["NATIVE_CACHE_DIR"] = join(work, "cache");
 const result = await build(appDir, output);
 ok("build() answers from the cache", result.cached);
-ok("build() writes the stored executable", readFileSync(output, "utf8").includes("restored"));
-ok("build() writes the entry's page tables into the bundle", readFileSync(pageDataPath(output + ".resources"), "utf8") === '{"title":"tables"}');
-ok("build() returns the requested output", result.output === output);
-ok("build() records the program its executable compiles", readBuildRecord(appDir, output)?.program === program);
+ok("build() writes the stored executable", readFileSync(written, "utf8").includes("restored"));
+ok("build() writes the entry's page tables into the bundle", readFileSync(pageDataPath(resDir), "utf8") === '{"title":"tables"}');
+ok("build() returns the executable it wrote", result.output === written);
+ok("build() records the program its executable compiles", readBuildRecord(appDir, written)?.program === program);
 ok("a build record is kept per output", readBuildRecord(appDir, join(work, "elsewhere")) === null);
 if (plantedResources !== null) {
   ok("a record's data names cannot keep a planted link",
