@@ -1839,7 +1839,16 @@ void host_event_text(void *receive) { (void)receive; }
 int32_t host_composition_phase(void) { return -1; }
 void host_composition_text(void *receive) { (void)receive; }
 void host_composition_rect(double x, double y, double w, double h) { (void)x; (void)y; (void)w; (void)h; }
-void host_target_text(void *receive) { (void)receive; }
+/**
+ * The text fragment the app was opened with, from NATIVE_TARGET_TEXT: the value a URL's
+ * #:~:text= directive carries, which ::target-text paints. An app opened without one says so by
+ * answering nothing.
+ */
+void host_target_text(str_cb cb) {
+  const char *t = getenv("NATIVE_TARGET_TEXT");
+  if (t == NULL || t[0] == '\0') return;
+  cb((const uint8_t *)t, strlen(t));
+}
 void host_set_cursor(int32_t cursor) { (void)cursor; }
 
 static void clear_glyph_paths(void);
