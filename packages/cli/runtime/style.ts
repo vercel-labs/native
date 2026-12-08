@@ -2806,6 +2806,14 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
       sv[P.P_DISPLAY] = blockified(sv[P.P_DISPLAY]);
     }
   }
+  // A scroll marker group's box is block-level whatever display its rule gives: a browser
+  // blockifies it (Chrome's AdjustStyleForDisplay), since it sits beside its scroll container in
+  // the block flow rather than in it. inline-table is inline-level too, and becomes table.
+  const groupDisplay = sv[P.P_DISPLAY];
+  if (!el.isTextNode && el.pseudoKind === P.PE_SCROLL_MARKER_GROUP &&
+    (isInlineLevelDisplay(groupDisplay) || groupDisplay === P.D_INLINE_TABLE)) {
+    sv[P.P_DISPLAY] = blockEquivalent(groupDisplay);
+  }
   // The formatting context a box takes part in comes from the nearest ancestor that generates a
   // box: a `display: contents` wrapper generates none, so its children are the outer container's
   // own items and floats.
@@ -4324,6 +4332,14 @@ function isInlineLevelDisplay(d: number): boolean {
 function blockified(d: number): number {
   return d === P.D_INLINE_FLEX ? P.D_FLEX : d === P.D_INLINE_GRID ? P.D_GRID
     : d === P.D_INLINE_GRID_LANES ? P.D_GRID_LANES : P.D_BLOCK;
+}
+
+/** The block-level form of an inline-level display, keeping what its inside layout is:
+ * inline-block and inline fall to block, inline-flex to flex, inline-table to table. A browser's
+ * style adjustment gives this to a scroll marker group, which is always block-level. */
+function blockEquivalent(d: number): number {
+  return d === P.D_INLINE_TABLE ? P.D_TABLE : d === P.D_INLINE_FLEX ? P.D_FLEX
+    : d === P.D_INLINE_GRID ? P.D_GRID : d === P.D_INLINE_GRID_LANES ? P.D_GRID_LANES : P.D_BLOCK;
 }
 
 /** A flex container: `flex`, or `inline-flex`, which is also inline-level. */

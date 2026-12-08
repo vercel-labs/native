@@ -77,6 +77,90 @@ for (let y = 0; y < shot.h; y++) {
 check("the group's border encloses the markers", blackAbove > 0 && blackBelow > 0,
   `${blackAbove} black above, ${blackBelow} below`);
 
+const isRed = (r: number, g: number, b: number): boolean => r > 200 && g < 60 && b < 60;
+const isBlue = (r: number, g: number, b: number): boolean => b > 200 && r < 60 && g < 60;
+const marker = 10 * 10 * 4; // a 10px marker at 2x
+
+// The group is a sibling the parent lays out like any other block: before or after its scroll
+// container in the block flow, keeping the blocks around it in order. Its initial display is
+// block, so it fills the line, and a flex group lays its markers out as flex items.
+const AROUND_PAGE = `<!doctype html>
+<html><head><meta name="native-window" content="width=240, height=200"><style>
+body { margin: 0; font: 16px monospace; }
+#before, #after { width: 100px; height: 40px; overflow: scroll; }
+#before { scroll-marker-group: before; }
+#after { scroll-marker-group: after; }
+#before div, #after div { width: 100px; height: 40px; }
+#before div::scroll-marker { content: ""; width: 8px; height: 8px; margin-right: 2px; background-color: rgb(255, 0, 0); }
+#after div::scroll-marker { content: ""; width: 8px; height: 8px; margin-right: 2px; background-color: rgb(128, 0, 128); }
+#before::scroll-marker-group { background-color: rgb(0, 255, 255); line-height: 0; }
+#after::scroll-marker-group { display: flex; height: 12px; background-color: rgb(255, 255, 0); line-height: 0; }
+</style></head><body>
+<div id="top" style="height: 10px; background: rgb(0, 128, 0)"></div>
+<div id="before"><div></div><div></div><div></div></div>
+<div id="mid" style="height: 10px; background: rgb(0, 0, 255)"></div>
+<div id="after"><div></div><div></div><div></div></div>
+<div id="end" style="height: 10px; background: rgb(0, 128, 0)"></div>
+</body></html>`;
+
+const aroundDir = mkdtempSync(join(tmpdir(), "native-scroll-marker-around-"));
+writeFileSync(join(aroundDir, "index.html"), AROUND_PAGE);
+const aroundExe = join(aroundDir, "app");
+const ab = spawnSync("node", ["compiler/cli.ts", "build", aroundDir, "-o", aroundExe], { encoding: "utf8" });
+if (ab.status !== 0) throw new Error(`build failed\n${ab.stderr}`);
+const aroundPng = join(aroundDir, "out.png");
+const ar = spawnSync(aroundExe, [], { encoding: "utf8", env: { ...process.env, NATIVE_SNAPSHOT: aroundPng } });
+if (ar.status !== 0) throw new Error(`render failed\n${ar.stderr}`);
+const around = decodePng(aroundPng);
+const isCyan = (r: number, g: number, b: number): boolean => r < 60 && g > 200 && b > 200;
+const isYellow = (r: number, g: number, b: number): boolean => r > 200 && g > 200 && b < 60;
+const isPurple = (r: number, g: number, b: number): boolean => r > 100 && b > 100 && g < 60;
+const isGreen = (r: number, g: number, b: number): boolean => r < 60 && g > 100 && b < 60;
+const isMidBlue = (r: number, g: number, b: number): boolean => r < 60 && g < 60 && b > 200;
+
+/** The bounds of the pixels `pick` names that lie between two rows of the snapshot. */
+function bandBounds(img: ReturnType<typeof decodePng>,
+  pick: (r: number, g: number, b: number) => boolean, y0: number, y1: number) {
+  let count = 0, minX = 1e9, maxX = -1, minY = 1e9, maxY = -1;
+  for (let y = Math.max(0, y0); y < Math.min(img.h, y1); y++) {
+    for (let x = 0; x < img.w; x++) {
+      const o = (y * img.w + x) * 4;
+      if (!pick(img.rgba[o], img.rgba[o + 1], img.rgba[o + 2])) continue;
+      count++;
+      minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+      minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+    }
+  }
+  return { count, minX, maxX, minY, maxY };
+}
+const cyan = bounds(around, isCyan);
+const red = bounds(around, isRed);
+const yellow = bounds(around, isYellow);
+const purple = bounds(around, isPurple);
+const greenTop = bandBounds(around, isGreen, 0, 100);
+const greenEnd = bandBounds(around, isGreen, 240, 400);
+const midBlue = bounds(around, isMidBlue);
+// The markers paint over the group's background, so the two colours together are exactly the
+// group's rect: the group fills the line edge to edge (the background's left edge is hidden by
+// the first marker, and its top by the first row of markers).
+check("a before group fills the line as a block",
+  cyan.count + red.count === 240 * 8 * 4 && red.minX === 0 && cyan.maxX === 479,
+  `${cyan.count} cyan + ${red.count} red pixels, x ${red.minX}..${cyan.maxX}`);
+check("its markers are inline-blocks inside it", red.count === 3 * 8 * 8 * 4 && red.minX === 0 &&
+  red.maxX === 55 && red.minY >= cyan.minY && red.maxY <= cyan.maxY, `${red.count} red pixels, x ${red.minX}..${red.maxX}`);
+check("the before group sits directly under the block before it, above its scroll container",
+  cyan.minY === greenTop.maxY + 1 && cyan.maxY < midBlue.minY,
+  `cyan y ${cyan.minY}..${cyan.maxY}, green to ${greenTop.maxY}, blue from ${midBlue.minY}`);
+check("an after flex group fills the line too",
+  yellow.count + purple.count === 240 * 12 * 4 && purple.minX === 0 && yellow.maxX === 479,
+  `${yellow.count} yellow + ${purple.count} purple pixels, x ${purple.minX}..${yellow.maxX}`);
+check("a flex group lays its markers out as a row of items", purple.count === 3 * 8 * 8 * 4 &&
+  purple.maxX === 55 && purple.minY >= yellow.minY && purple.maxY <= yellow.maxY,
+  `${purple.count} purple pixels, x ${purple.minX}..${purple.maxX}`);
+check("the after group sits directly above the block after it, below its scroll container",
+  yellow.maxY + 1 === greenEnd.minY && yellow.minY > midBlue.maxY,
+  `yellow y ${yellow.minY}..${yellow.maxY}, green from ${greenEnd.minY} at the bottom`);
+
 // :target-current names the marker whose item the scrollport starts at, and activating a marker
 // scrolls its container to that item.
 const CURRENT_PAGE = `<!doctype html>
@@ -124,9 +208,6 @@ function bounds(img: ReturnType<typeof decodePng>,
   }
   return { count, minX, maxX, minY, maxY };
 }
-const isRed = (r: number, g: number, b: number): boolean => r > 200 && g < 60 && b < 60;
-const isBlue = (r: number, g: number, b: number): boolean => b > 200 && r < 60 && g < 60;
-const marker = 10 * 10 * 4; // a 10px marker at 2x
 
 const start = runCurrent();
 const red0 = bounds(start.img, isRed);

@@ -6134,6 +6134,10 @@ export class Element extends Node {
    * the style pass walks it with the rest of the children.
    */
   setCarrierRules(kind: number, rules: readonly number[]): void {
+    // A scroll marker's box belongs to its scroll container's ::scroll-marker-group, not beside
+    // the element its rule matches, so the style pass makes it (see syncScrollMarkers in
+    // style.ts) and it is never a carrier child.
+    if (kind === P.PE_SCROLL_MARKER || kind === P.PE_SCROLL_MARKER_GROUP) return;
     if (rules.length === 0) return;
     let box: Element | null =
       kind === P.PE_FIRST_LINE ? this.firstLinePseudo
@@ -6184,6 +6188,9 @@ export class Element extends Node {
    */
   ensurePseudoBox(kind: number): Element | null {
     if (kind === P.PE_MARKER) return this.ensureMarker();
+    // A scroll marker's box lives in its scroll container's marker group, never beside the
+    // element its rule matches; the style sync makes it (see syncScrollMarkers in style.ts).
+    if (kind === P.PE_SCROLL_MARKER || kind === P.PE_SCROLL_MARKER_GROUP) return null;
     if (kind === P.PE_PLACEHOLDER) {
       if (this.placeholderPseudo === null && (this.localName === "input" || this.localName === "textarea")) this.addPseudoChild(kind, []);
       return this.placeholderPseudo;
