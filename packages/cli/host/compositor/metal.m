@@ -758,11 +758,12 @@ static int mt_encode_blur(id<MTLCommandBuffer> cb, id<MTLTexture> from, id<MTLTe
 }
 
 /**
- * Blurs a bitmap in place for an SVG filter (see metal.h). The region is padded with the
- * transparent texels the portable kernel counts outside the buffer, so the edge falloff matches
- * it, and both axes run on the same quad-and-blur pipelines the backdrop filter uses. A blur wide
- * enough to have no detail left below two texels runs on a quarter of them: the padded region is
- * resampled down, blurred with a proportionally small sigma, and resampled back.
+ * Blurs a bitmap in place for a filter (see metal.h). The region is padded with the transparent
+ * texels the portable kernel counts outside the buffer — a tap past the edge is a zero sample,
+ * not a repeated edge texel — so the edge falloff matches it, and both axes run on the same
+ * quad-and-blur pipelines the backdrop filter uses. A blur wide enough to have no detail left
+ * below a texel runs on a resampled copy, made by successive halvings so every source texel
+ * contributes (a single bilinear step by more than two would skip texels).
  */
 int mt_blur_rgba(CompBackend *b, uint8_t *pixels, int w, int h, int stride, double sigmaX,
                  double sigmaY) {
@@ -774,102 +775,118 @@ int mt_blur_rgba(CompBackend *b, uint8_t *pixels, int w, int h, int stride, doub
   if (sigmaY < 0.0) sigmaY = 0.0;
   // The portable kernel returns the pixels untouched for either: nothing to do here.
   if (sigmaX <= 0.3 && sigmaY <= 0.3) return 1;
-  double sigma = sigmaX > sigmaY ? sigmaX : sigmaY;
   // The pass reaches three deviations each side, and the shader's tap loop stops at 128 texels:
-  // past that a blur would be cut short, so the CPU kernel (which caps its box radius the same
-  // way) takes it instead.
-  if (sigma > 42.0) return 0;
-  int reach = mt_blur_reach(sigma);
-  if (reach < 1) return 0;
-  // Each axis resamples on its own: a deviation of zero along an axis means no blur there, and
-  // halving that axis anyway threw its detail away — stdDeviation="8 0" has to smear sideways and
-  // keep every vertical edge.
+  // a blur that wide runs on a copy the factor below makes small enough to fit.
   int fx = sigmaX >= 6.0 ? 2 : 1;
   int fy = sigmaY >= 6.0 ? 2 : 1;
-  // NATIVE_SVG_BLUR_FACTOR overrides the downsample, the A/B for the pixel cost of a wider one.
+  while (fx < 8 && ceil(3.0 * sigmaX / (double)fx) > 126.0) fx <<= 1;
+  while (fy < 8 && ceil(3.0 * sigmaY / (double)fy) > 126.0) fy <<= 1;
+  if (ceil(3.0 * sigmaX / (double)fx) > 128.0 || ceil(3.0 * sigmaY / (double)fy) > 128.0) return 0;
+  if (fx > 1 && w < 16) return 0;
+  if (fy > 1 && h < 16) return 0;
+  // NATIVE_SVG_BLUR_FACTOR overrides the downsample, the A/B for the pixel cost of a wider one;
+  // a factor the taps can't carry is ignored.
   const char *factor = getenv("NATIVE_SVG_BLUR_FACTOR");
   if (factor != NULL && factor[0] >= '1' && factor[0] <= '8' && factor[1] == 0) {
-    fx = fy = factor[0] - '0';
+    int want = factor[0] - '0';
+    if (ceil(3.0 * sigmaX / (double)want) <= 128.0 && ceil(3.0 * sigmaY / (double)want) <= 128.0) {
+      fx = fy = want;
+    }
   }
-  if (fx > 1 && w < 16) fx = 1;
-  if (fy > 1 && h < 16) fy = 1;
-  long long pw = (long long)w + 2LL * (long long)reach;
-  long long ph = (long long)h + 2LL * (long long)reach;
-  // Two full-size textures: keep the whole pass inside 160 MB of device memory.
+  int sx = (int)ceil(3.0 * sigmaX / (double)fx);
+  int sy = (int)ceil(3.0 * sigmaY / (double)fy);
+  // The padding is the small pass's reach in full texels: the ring each blur counts as zero is
+  // the same width at either scale.
+  int pad = (sx > sy ? sx : sy) * (fx > fy ? fx : fy);
+  long long pw = (long long)w + 2LL * (long long)pad;
+  long long ph = (long long)h + 2LL * (long long)pad;
   if (pw <= 0 || ph <= 0 || pw * ph > 16LL * 1024LL * 1024LL) return 0;
-  int sw = fx > 1 ? (int)((pw + fx - 1) / fx) : (int)pw;
-  int sh = fy > 1 ? (int)((ph + fy - 1) / fy) : (int)ph;
-  MtBlurSet *set = mt_blur_set(m, (int)pw, (int)ph, fx, fy, sw, sh, w, h, reach);
-  if (set == nil) return 0;
-  // Only the region goes in: the ring around it is the transparent padding the portable kernel
-  // counts outside the buffer, and the texture was cleared when it was made.
+  uint32_t usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+  id<MTLTexture> fullA = mt_make_texture(m, (int)pw, (int)ph, usage);
+  id<MTLTexture> fullB = mt_make_texture(m, (int)pw, (int)ph, usage);
+  if (fullA == nil || fullB == nil) return 0;
   int stats = getenv("NATIVE_SVG_FILTER_STATS") != NULL;
   struct timespec t0, t1, t2, t3;
   if (stats) clock_gettime(CLOCK_MONOTONIC, &t0);
-  [set.fullA replaceRegion:MTLRegionMake2D((NSUInteger)reach, (NSUInteger)reach, (NSUInteger)w,
-                                             (NSUInteger)h)
-                 mipmapLevel:0
-                   withBytes:pixels
-                 bytesPerRow:(NSUInteger)stride];
-  // The blur passes write the whole padded texture, so a reused set carries the last blur's
-  // pixels in its ring; the portable kernel counts everything outside the region as transparent,
-  // so the ring is zeroed again before this blur reads it.
-  unsigned char *band = (unsigned char *)calloc((size_t)pw * (size_t)reach, 4);
+  // Only the region goes in; the ring is zeroed below, which is the transparent padding the
+  // portable kernel counts outside the buffer.
+  [fullA replaceRegion:MTLRegionMake2D((NSUInteger)pad, (NSUInteger)pad, (NSUInteger)w,
+                                       (NSUInteger)h)
+           mipmapLevel:0
+             withBytes:pixels
+           bytesPerRow:(NSUInteger)stride];
+  unsigned char *band = (unsigned char *)calloc((size_t)pw * (size_t)pad, 4);
   if (band != NULL) {
-    [set.fullA replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)pw, (NSUInteger)reach)
-                 mipmapLevel:0
-                   withBytes:band
-                 bytesPerRow:(NSUInteger)pw * 4];
-    [set.fullA replaceRegion:MTLRegionMake2D(0, (NSUInteger)(reach + h), (NSUInteger)pw,
-                                             (NSUInteger)reach)
-                 mipmapLevel:0
-                   withBytes:band
-                 bytesPerRow:(NSUInteger)pw * 4];
+    [fullA replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)pw, (NSUInteger)pad)
+             mipmapLevel:0
+               withBytes:band
+             bytesPerRow:(NSUInteger)pw * 4];
+    [fullA replaceRegion:MTLRegionMake2D(0, (NSUInteger)(pad + h), (NSUInteger)pw,
+                                         (NSUInteger)pad)
+             mipmapLevel:0
+               withBytes:band
+             bytesPerRow:(NSUInteger)pw * 4];
     free(band);
   }
-  unsigned char *sides = (unsigned char *)calloc((size_t)reach * (size_t)h, 4);
+  unsigned char *sides = (unsigned char *)calloc((size_t)pad * (size_t)h, 4);
   if (sides != NULL) {
-    [set.fullA replaceRegion:MTLRegionMake2D(0, (NSUInteger)reach, (NSUInteger)reach,
-                                             (NSUInteger)h)
-                 mipmapLevel:0
-                   withBytes:sides
-                 bytesPerRow:(NSUInteger)reach * 4];
-    [set.fullA replaceRegion:MTLRegionMake2D((NSUInteger)(reach + w), (NSUInteger)reach,
-                                             (NSUInteger)reach, (NSUInteger)h)
-                 mipmapLevel:0
-                   withBytes:sides
-                 bytesPerRow:(NSUInteger)reach * 4];
+    [fullA replaceRegion:MTLRegionMake2D(0, (NSUInteger)pad, (NSUInteger)pad, (NSUInteger)h)
+             mipmapLevel:0
+               withBytes:sides
+             bytesPerRow:(NSUInteger)pad * 4];
+    [fullA replaceRegion:MTLRegionMake2D((NSUInteger)(pad + w), (NSUInteger)pad,
+                                         (NSUInteger)pad, (NSUInteger)h)
+             mipmapLevel:0
+               withBytes:sides
+             bytesPerRow:(NSUInteger)pad * 4];
     free(sides);
   }
   if (stats) clock_gettime(CLOCK_MONOTONIC, &t1);
   id<MTLCommandBuffer> cb = [m.queue commandBuffer];
   if (cb == nil) return 0;
-  id<MTLTexture> result = nil;
-  if (fx > 1 || fy > 1) {
-    double smallX = (double)fx, smallY = (double)fy;
-    if (!mt_encode_resample(cb, set.fullA, set.smallA, m.quadPipeline) ||
-        !mt_encode_blur(cb, set.smallA, set.smallB, m.blurPipeline, 0, sigmaX / smallX,
-                        mt_blur_reach(sigmaX / smallX)) ||
-        !mt_encode_blur(cb, set.smallB, set.smallA, m.blurPipeline, 1, sigmaY / smallY,
-                        mt_blur_reach(sigmaY / smallY)) ||
-        !mt_encode_resample(cb, set.smallA, set.fullB, m.quadPipeline))
-      return 0;
-    result = set.fullB;
-  } else {
-    if (!mt_encode_blur(cb, set.fullA, set.fullB, m.blurPipeline, 0, sigmaX,
-                        mt_blur_reach(sigmaX)) ||
-        !mt_encode_blur(cb, set.fullB, set.fullA, m.blurPipeline, 1, sigmaY,
-                        mt_blur_reach(sigmaY)))
-      return 0;
-    result = set.fullA;
+  // Halve each axis until it reaches its factor: every step averages a 2 by 2 block, so no
+  // source texel is skipped however wide the blur is.
+  int stepsX = 0, stepsY = 0;
+  for (int f = fx; f > 1; f >>= 1) stepsX++;
+  for (int f = fy; f > 1; f >>= 1) stepsY++;
+  int steps = stepsX > stepsY ? stepsX : stepsY;
+  id<MTLTexture> chain[4];
+  chain[0] = fullA;
+  int cw = (int)pw, ch = (int)ph;
+  int ok = 1;
+  for (int s = 1; s <= steps && ok; s++) {
+    cw = s <= stepsX ? (cw + 1) / 2 : cw;
+    ch = s <= stepsY ? (ch + 1) / 2 : ch;
+    chain[s] = mt_make_texture(m, cw, ch, usage);
+    if (chain[s] == nil) { ok = 0; break; }
+    if (!mt_encode_resample(cb, chain[s - 1], chain[s], m.quadPipeline)) ok = 0;
   }
+  id<MTLTexture> result = nil;
+  id<MTLTexture> small = steps > 0 ? chain[steps] : fullA;
+  if (ok && steps > 0) {
+    id<MTLTexture> tmp = mt_make_texture(m, cw, ch, usage);
+    if (tmp == nil) ok = 0;
+    else if (!mt_encode_blur(cb, small, tmp, m.blurPipeline, 0, sigmaX / (double)fx,
+                             mt_blur_reach(sigmaX / (double)fx)) ||
+             !mt_encode_blur(cb, tmp, small, m.blurPipeline, 1, sigmaY / (double)fy,
+                             mt_blur_reach(sigmaY / (double)fy)) ||
+             !mt_encode_resample(cb, small, fullB, m.quadPipeline))
+      ok = 0;
+    result = fullB;
+  } else if (ok) {
+    if (!mt_encode_blur(cb, fullA, fullB, m.blurPipeline, 0, sigmaX, mt_blur_reach(sigmaX)) ||
+        !mt_encode_blur(cb, fullB, fullA, m.blurPipeline, 1, sigmaY, mt_blur_reach(sigmaY)))
+      ok = 0;
+    result = fullA;
+  }
+  if (!ok) return 0;
   [cb commit];
   [cb waitUntilCompleted];
   if (stats) clock_gettime(CLOCK_MONOTONIC, &t2);
   if (cb.status != MTLCommandBufferStatusCompleted) return 0;
   [result getBytes:pixels
        bytesPerRow:(NSUInteger)stride
-        fromRegion:MTLRegionMake2D((NSUInteger)reach, (NSUInteger)reach, (NSUInteger)w,
+        fromRegion:MTLRegionMake2D((NSUInteger)pad, (NSUInteger)pad, (NSUInteger)w,
                                    (NSUInteger)h)
        mipmapLevel:0];
   if (stats) {
@@ -877,68 +894,9 @@ int mt_blur_rgba(CompBackend *b, uint8_t *pixels, int w, int h, int stride, doub
     double stage_ms = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
     double gpu_ms = (double)(t2.tv_sec - t1.tv_sec) * 1e3 + (double)(t2.tv_nsec - t1.tv_nsec) / 1e6;
     double read_ms = (double)(t3.tv_sec - t2.tv_sec) * 1e3 + (double)(t3.tv_nsec - t2.tv_nsec) / 1e6;
-    fprintf(stderr, "native: blur stages %dx%d factor %dx%d stage %.2f gpu %.2f read %.2f ms\n", w,
-            h, fx, fy, stage_ms, gpu_ms, read_ms);
+    fprintf(stderr, "native: blur stages %dx%d factor %dx%d pad %d stage %.2f gpu %.2f read %.2f ms\n",
+            w, h, fx, fy, pad, stage_ms, gpu_ms, read_ms);
   }
-  return 1;
-}
-
-/** Blurs premultiplied RGBA8 pixels in place with the bitmap's own edges clamped, for a CSS
- *  filter: the same separable Gaussian the SVG filter's blurs run, but the region itself is the
- *  whole texture, so a tap past an edge repeats the edge texel — the clamp the portable box
- *  kernel's indexing gives. A blur wider than the shader's tap limit runs on a resampled copy.
- *  Answers 0 when the backend has no blur pipeline or the blur is outside what it runs, and the
- *  caller keeps the portable kernel. */
-int mt_blur_rgba_clamp(CompBackend *b, uint8_t *pixels, int w, int h, int stride, double sigmaX,
-                       double sigmaY) {
-  if (b == NULL || pixels == NULL || w <= 0 || h <= 0 || stride < w * 4) return 0;
-  MtBackend *m = (__bridge MtBackend *)b->impl;
-  if (m == nil || m.blurPipeline == nil || m.quadPipeline == nil) return 0;
-  if (!isfinite(sigmaX) || !isfinite(sigmaY)) return 0;
-  if (sigmaX < 0.0) sigmaX = 0.0;
-  if (sigmaY < 0.0) sigmaY = 0.0;
-  if (sigmaX <= 0.3 && sigmaY <= 0.3) return 1;
-  int fx = 1, fy = 1;
-  while (sigmaX > 0.3 && fx < 16 && mt_blur_reach(sigmaX / (double)fx) > 120) fx *= 2;
-  while (sigmaY > 0.3 && fy < 16 && mt_blur_reach(sigmaY / (double)fy) > 120) fy *= 2;
-  if (mt_blur_reach(sigmaX / (double)fx) > 120 || mt_blur_reach(sigmaY / (double)fy) > 120) return 0;
-  int sw = (w + fx - 1) / fx, sh = (h + fy - 1) / fy;
-  uint32_t usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-  id<MTLTexture> full = mt_make_texture(m, w, h, usage);
-  id<MTLTexture> back = mt_make_texture(m, w, h, usage);
-  if (full == nil || back == nil) return 0;
-  [full replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)w, (NSUInteger)h)
-           mipmapLevel:0
-             withBytes:pixels
-           bytesPerRow:(NSUInteger)stride];
-  id<MTLCommandBuffer> cb = [m.queue commandBuffer];
-  if (cb == nil) return 0;
-  id<MTLTexture> result = nil;
-  if (fx > 1 || fy > 1) {
-    id<MTLTexture> smallA = mt_make_texture(m, sw, sh, usage);
-    id<MTLTexture> smallB = mt_make_texture(m, sw, sh, usage);
-    if (smallA == nil || smallB == nil) return 0;
-    if (!mt_encode_resample(cb, full, smallA, m.quadPipeline) ||
-        !mt_encode_blur(cb, smallA, smallB, m.blurPipeline, 0, sigmaX / (double)fx,
-                        mt_blur_reach(sigmaX / (double)fx)) ||
-        !mt_encode_blur(cb, smallB, smallA, m.blurPipeline, 1, sigmaY / (double)fy,
-                        mt_blur_reach(sigmaY / (double)fy)) ||
-        !mt_encode_resample(cb, smallA, back, m.quadPipeline))
-      return 0;
-    result = back;
-  } else {
-    if (!mt_encode_blur(cb, full, back, m.blurPipeline, 0, sigmaX, mt_blur_reach(sigmaX)) ||
-        !mt_encode_blur(cb, back, full, m.blurPipeline, 1, sigmaY, mt_blur_reach(sigmaY)))
-      return 0;
-    result = full;
-  }
-  [cb commit];
-  [cb waitUntilCompleted];
-  if (cb.status != MTLCommandBufferStatusCompleted) return 0;
-  [result getBytes:pixels
-       bytesPerRow:(NSUInteger)stride
-        fromRegion:MTLRegionMake2D(0, 0, (NSUInteger)w, (NSUInteger)h)
-       mipmapLevel:0];
   return 1;
 }
 

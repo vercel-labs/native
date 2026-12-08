@@ -61,26 +61,19 @@ int mt_tex_blur(CompBackend *backend, id<MTLTexture> src, id<MTLTexture> tmp, id
                 double sigma, int taps);
 
 /**
- * Blurs premultiplied RGBA8 pixels in place for an SVG filter: `w` by `h` at `stride` bytes a
- * row, in the filter's working space (sRGB, or linear when the chain interpolates there). The
- * region is staged into a texture padded by the kernel's reach on every side — the portable
- * kernel counts outside the buffer as transparent — run through the same two separable passes the
- * backdrop filter uses, and read back. The bytes go into the texture untouched and come back in
- * their own order: the blur weights every channel alike, so the RGBA/BGRA swap cancels out.
- * Answers 0 when the backend has no blur pipeline or the blur is outside what it runs, and the
- * caller keeps the portable kernel.
+ * Blurs premultiplied RGBA8 pixels in place for a filter (an SVG filter, or a CSS
+ * `filter: blur()`): `w` by `h` at `stride` bytes a row, in the filter's working space (sRGB, or
+ * linear when the chain interpolates there). The region is staged into a texture padded by the
+ * kernel's reach on every side — the portable kernel counts outside the buffer as transparent —
+ * run through the same two separable passes the backdrop filter uses, and read back. A blur
+ * wider than the shader's tap limit runs on a resampled copy, made by successive halvings so
+ * every source texel contributes. The bytes go into the texture untouched and come back in their
+ * own order: the blur weights every channel alike, so the RGBA/BGRA swap cancels out. Answers 0
+ * when the backend has no blur pipeline or the blur is outside what it runs, and the caller
+ * keeps the portable kernel.
  */
 int mt_blur_rgba(CompBackend *backend, uint8_t *pixels, int w, int h, int stride, double sigmaX,
                  double sigmaY);
-
-/**
- * Blurs premultiplied RGBA8 pixels in place for a CSS `filter: blur()`, with the region's own
- * edges clamped: a tap past an edge repeats the edge texel, which is how the portable box kernel
- * indexes its buffer. A blur wider than the shader's tap limit runs on a resampled copy.
- * Answers 0 when the backend has no blur pipeline or the blur is outside what it runs.
- */
-int mt_blur_rgba_clamp(CompBackend *backend, uint8_t *pixels, int w, int h, int stride,
-                       double sigmaX, double sigmaY);
 
 /** Blurs a region of the pass's target in place and draws it back over the region, with `color`
  *  (the 4x5 CSS filter matrix on straight colour, or NULL) applied, cut by the rounded clips the
