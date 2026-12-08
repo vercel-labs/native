@@ -417,7 +417,10 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
   // with it as the basis. A cell that sets a height of its own gives its content that height
   // instead, however tall the row ends up.
   if (display(el) === P.D_TABLE_CELL) {
-    const own = el.su[P.P_HEIGHT] === P.U_AUTO ? NaN : specH(el, cbW, cbH);
+    // `autoHeight` is the intrinsic remeasure: the cell's own height is left out there too, so a
+    // percentage height inside it resolves as auto (Chrome's intrinsic pass) instead of against
+    // the height the first pass tentatively gave the cell.
+    const own = autoHeight === true || el.su[P.P_HEIGHT] === P.U_AUTO ? NaN : specH(el, cbW, cbH);
     if (!Number.isNaN(own)) innerH = Math.max(0, own - padV(el, cbW));
     else if (Number.isNaN(fixedH)) innerH = NaN;
   }

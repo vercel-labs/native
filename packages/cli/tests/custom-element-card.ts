@@ -47,10 +47,13 @@ function probe(): void {
   let slottedHost = "";
   let hostSaw = "";
   btn.addEventListener("click", (e: Event) => {
-    slottedPath = e.composedPath().map((n: any) => n.localName || n.nodeName).join(">");
+    slottedPath = e.composedPath().map((n: EventTarget) => {
+      const el = n as Element;
+      return el.localName || (n as Node).nodeName;
+    }).join(">");
   });
   card.addEventListener("click", (e: Event) => {
-    hostSaw = (e.target as any).localName + "/" + e.composedPath().length;
+    hostSaw = (e.target as Element).localName + "/" + e.composedPath().length;
   });
   btn.click();
   slottedHost = hostSaw;
