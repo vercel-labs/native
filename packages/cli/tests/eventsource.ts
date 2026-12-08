@@ -1,7 +1,8 @@
 // EventSource over the network, against a local server: a message is a MessageEvent, a named
 // event, lastEventId, a stream that ends reconnecting with Last-Event-ID, a network failure
-// reconnecting, and a 204 or a wrong content type failing the source for good. Also Response and
-// Request bytes().
+// reconnecting, and a 204 or a wrong content type failing the source for good. Also object
+// listeners, one whose handleEvent is assigned after registration and one removed during a
+// dispatch, and Response and Request bytes().
 //   npm test
 
 import { spawn } from "node:child_process";
@@ -56,6 +57,12 @@ const server = http.createServer((req, res) => {
     }
     res.writeHead(200, { "Content-Type": "text/event-stream" });
     res.write("data: back\n\n");
+    return;
+  }
+  if (path === "/sse-two") {
+    res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+    // Both events in one write: the second dispatch follows the first with no timer in between.
+    res.write("data: one\n\ndata: two\n\n");
     return;
   }
   res.writeHead(404);
@@ -117,6 +124,48 @@ async function main(): Promise<void> {
   log("e err " + eErrors);
   e.close();
 
+  // Object listeners: deduplicated by identity, one removed from inside a listener before its
+  // turn in the same dispatch, and one whose handleEvent is replaced after registration.
+  const f = new EventSource(BASE + "/sse-two");
+  const calls: string[] = [];
+  let lateThis = false;
+  let objectThis = false;
+  const late = { handleEvent(e: Event): void { calls.push("stale " + (e as MessageEvent).data); } };
+  const pending = { handleEvent(e: Event): void { calls.push("pending " + (e as MessageEvent).data); } };
+  const remover = {
+    handleEvent(e: Event): void {
+      objectThis = this === remover;
+      calls.push("remover " + (e as MessageEvent).data);
+      f.removeEventListener("message", pending);
+      f.removeEventListener("message", remover);
+    },
+  };
+  f.addEventListener("message", late);
+  f.addEventListener("message", remover);
+  f.addEventListener("message", remover);
+  f.addEventListener("message", pending);
+  f.addEventListener("message", null);
+  late.handleEvent = function (this: any, e: Event): void {
+    lateThis = this === late;
+    calls.push("late " + (e as MessageEvent).data);
+  };
+  const fnData: string[] = [];
+  let fnThis = false;
+  let release: () => void = () => {};
+  const two = new Promise<void>((resolve) => { release = resolve; });
+  function fn(this: any, e: any): void {
+    fnData.push(e.data);
+    fnThis = this === f;
+    if (fnData.length === 2) release();
+  }
+  f.addEventListener("message", fn);
+  await two;
+  log("f calls " + calls.join(","));
+  log("f late " + lateThis);
+  log("f object " + objectThis);
+  log("f fn " + fnData.join(",") + " " + fnThis);
+  f.close();
+
   const note = await fetch("note.txt");
   const bytes = await note.bytes();
   log("bytes " + (bytes instanceof Uint8Array) + " " + bytes.length + " " + new TextDecoder().decode(bytes).trim());
@@ -140,6 +189,10 @@ const EXPECTED = [
   "d two two 2",
   "e back back",
   "e err 1",
+  "f calls late one,remover one,late two",
+  "f late true",
+  "f object true",
+  "f fn one,two true",
   `bytes true ${NOTE.length} hello from the page dir`,
   "reqbytes true 3",
   "done",
@@ -183,6 +236,7 @@ check("a non-stream response isn't retried (content type)", hits["/sse-mime"] ==
 check("a stream that ends reconnects", hits["/sse-end"] === 2, String(hits["/sse-end"]));
 check("the reconnection carries Last-Event-ID", lastEventId === "1", lastEventId);
 check("a network failure reconnects", hits["/sse-fail"] === 2, String(hits["/sse-fail"]));
+check("no uncaught listener errors", stderr === "", stderr);
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);
