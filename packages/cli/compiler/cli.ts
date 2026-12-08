@@ -8,6 +8,7 @@
 
 import { build, color, compileFrontEnd, htmlPathOf } from "./build.ts";
 import { packageLinux } from "./package-linux.ts";
+import { releasePlan } from "./release-target.ts";
 import { spawnSync } from "node:child_process";
 
 function usage(): never {
@@ -45,15 +46,24 @@ if (inspectArg !== undefined) {
 try {
   // A Linux release packages the bundle a build writes: a .deb and an AppImage beside the
   // executable, each with a .desktop entry and the app's icon. macOS release builds are their
-  // own path inside the build, so they aren't packaged here.
-  if (release && process.platform !== "darwin" && (cmd === "build" || cmd === "run")) {
-    const result = await build(input, out);
-    packageLinux(htmlPathOf(input), result);
-    if (cmd === "run") {
-      const r = spawnSync(result.output, [], { stdio: "inherit" });
-      process.exit(r.status ?? 1);
+  // own path inside the build, so they aren't packaged here. A Windows build, or one whose
+  // SCRIPTC_TARGET names another platform, has no packaging path, and says so before anything
+  // compiles rather than handing its executable to the wrong packager.
+  if (release && (cmd === "build" || cmd === "run")) {
+    const plan = releasePlan();
+    if (plan.kind === "refused") {
+      console.error(plan.message);
+      process.exit(2);
     }
-    process.exit(0);
+    if (plan.kind === "linux") {
+      const result = await build(input, out);
+      packageLinux(htmlPathOf(input), result);
+      if (cmd === "run") {
+        const r = spawnSync(result.output, [], { stdio: "inherit" });
+        process.exit(r.status ?? 1);
+      }
+      process.exit(0);
+    }
   }
   if (release && (cmd === "dev" || cmd === "check")) {
     console.error(`native: --release is for build and run, not ${cmd}`);
