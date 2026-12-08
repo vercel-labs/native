@@ -1194,22 +1194,14 @@ function installJsxRuntime(appDir: string, srcOut: string, vendored: Vendored, j
   const functions = (subpath === "jsx-dev-runtime" ? ["jsxDEV"] : ["jsx", "jsxs"]).filter((name) =>
     new RegExp(`\\bfunction\\s+${name}\\b`).test(declared),
   );
-  const typed = functions.flatMap((name) => {
-    const parameters = declaredParameters(declared, name);
-    const params = parameters.map((_, i) => `p${i}`);
-    return [
-      `import { ${name} as _${name} } from ${JSON.stringify(importPath(dir, copy))};`,
-      `import type { ${name} as _${name}Declared } from ${JSON.stringify(typesSpecifier(dir, types))};`,
-      `export function ${name}(`,
-      ...parameters.map(
-        (parameter, i) =>
-          `  ${params[i]}${parameter.optional ? "?" : ""}: Parameters<typeof _${name}Declared>[${i}],`,
-      ),
-      `): ReturnType<typeof _${name}Declared> {`,
-      `  return (_${name} as any)(${params.join(", ")});`,
-      `}`,
-    ];
-  });
+  // The value keeps the declared function's exact type: `Parameters<typeof f>` erases a generic
+  // function's type parameters (preact's `jsx<P>` became `ComponentType<unknown>`), which then
+  // rejected a component with required props.
+  const typed = functions.flatMap((name) => [
+    `import { ${name} as _${name} } from ${JSON.stringify(importPath(dir, copy))};`,
+    `import type { ${name} as _${name}Declared } from ${JSON.stringify(typesSpecifier(dir, types))};`,
+    `export const ${name}: typeof _${name}Declared = _${name} as any;`,
+  ]);
   // A CommonJS runtime assigns `module.exports`, which a build reads as an `export =`, and a
   // module with that export can't be re-exported with `export *`. The JSX functions are exported
   // by name below; Fragment, the one other name the transform imports, is re-exported directly.
@@ -1240,41 +1232,6 @@ function installJsxRuntime(appDir: string, srcOut: string, vendored: Vendored, j
     "",
   ].join("\n"));
   return null;
-}
-
-/** The parameters the declaration's `name` function names, with whether each
- * is optional (`key?:`, or a default value); the wrapper keeps a parameter
- * optional, so a call the contract allows without it still type-checks. */
-function declaredParameters(text: string, name: string): { optional: boolean }[] {
-  const match = new RegExp(`\\bfunction\\s+${name}\\s*\\(`).exec(text);
-  if (match === null) return [];
-  let depth = 1;
-  const parameters: { optional: boolean }[] = [];
-  let current = "";
-  for (let i = match.index + match[0].length; i < text.length && depth > 0; i++) {
-    const ch = text[i]!;
-    if (ch === "(" || ch === "[" || ch === "{" || ch === "<") depth++;
-    else if (ch === ")" || ch === "]" || ch === "}" || ch === ">") depth--;
-    if (depth === 0) break;
-    if (depth !== 1) {
-      current += ch;
-      continue;
-    }
-    if (ch === ",") {
-      // A trailing comma before the closing parenthesis adds no parameter.
-      if (current.trim() !== "") parameters.push({ optional: isOptionalParameter(current) });
-      current = "";
-      continue;
-    }
-    current += ch;
-  }
-  if (current.trim() !== "") parameters.push({ optional: isOptionalParameter(current) });
-  return parameters;
-}
-
-/** Whether one parameter's declaration text makes it optional. */
-function isOptionalParameter(text: string): boolean {
-  return /^\s*\.\.\./.test(text) || text.includes("?") || text.includes("=");
 }
 
 /** The specifier a generated module imports a declaration by. TypeScript drops a `.d.ts`

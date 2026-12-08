@@ -6322,7 +6322,7 @@ export class Element extends Node {
   click(): void {
     // A disabled control takes neither a click event nor its default action, as in a browser.
     if (inDisabledFormControl(this)) return;
-    dispatchClick(this, () => new MouseEvent("click", { bubbles: true, cancelable: true, composed: true }), false, false);
+    dispatchClick(this, () => new MouseEvent("click", { bubbles: true, cancelable: true, composed: true }), false);
   }
 
   /**
@@ -8422,21 +8422,12 @@ function cancelClickActivation(act: ClickActivation): void {
 }
 
 /**
- * Dispatches a click at `target` and runs what it activates. A user's press runs the checkbox or
- * radio's pre-click activation before the event, as Chrome does. `element.click()` runs no
- * pre-click steps: the event sees the old state, and the activation behavior that follows it
- * ticks the box (HTML "fire a synthetic click event", then the element's activation behavior).
+ * Dispatches a click at `target` and runs what it activates: a checkbox or radio is toggled
+ * before the click event (the pre-click activation steps), the event is dispatched, and a
+ * canceled event puts the toggle back. `element.click()` runs the same steps, as WPT's checkbox
+ * tests and Chrome do: a listener sees the new checkedness, and preventDefault() restores it.
  */
-export function dispatchClick(target: Node, makeEvent: () => MouseEvent, user: boolean, preActivate = true): boolean {
-  if (!preActivate) {
-    const accepted = dispatch(makeEvent(), target);
-    if (accepted) {
-      const box = activationBox(target);
-      if (box !== null) activateControl(box);
-      else runClickDefault(target, user);
-    }
-    return accepted;
-  }
+export function dispatchClick(target: Node, makeEvent: () => MouseEvent, user: boolean): boolean {
   const act = preClickActivate(target);
   const accepted = dispatch(makeEvent(), target);
   if (act !== null) {
@@ -8446,25 +8437,6 @@ export function dispatchClick(target: Node, makeEvent: () => MouseEvent, user: b
     runClickDefault(target, user);
   }
   return accepted;
-}
-
-function activateControl(el: HTMLInputElement): void {
-  if (controlDisabled(el)) return;
-  if (controlKind(el.type) === CONTROL_RADIO) {
-    // A radio that is already checked stays checked and sends no event.
-    if (el.checked) return;
-    const group: HTMLInputElement[] = [];
-    radioGroup(el, group);
-    for (const other of group) if (other !== el) other.checked = false;
-    el.checked = true;
-  } else {
-    // A half-checked box goes the rest of the way to checked, as a browser does.
-    const next = el.indeterminate ? true : !el.checked;
-    el.indeterminate = false;
-    el.checked = next;
-  }
-  dispatch(trusted(new Event("input", { bubbles: true })), el);
-  dispatch(trusted(new Event("change", { bubbles: true })), el);
 }
 
 /**

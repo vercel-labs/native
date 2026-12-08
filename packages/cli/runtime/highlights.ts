@@ -7,6 +7,24 @@ import { AbstractRange, Range, Text, document, invalidatePaint, type Node } from
  *  is an AbstractRange, so one element type covers both. */
 export type HighlightRange = AbstractRange;
 
+/** One detached range for every iterator that finishes over an empty highlight. A live Range
+ *  would join the document's live-range list on every iteration and make later edits walk them. */
+let emptyRange: Range | null = null;
+function emptyRangeSentinel(): HighlightRange {
+  if (emptyRange === null) {
+    emptyRange = document.createRange();
+    emptyRange.detach();
+  }
+  return emptyRange;
+}
+
+/** One highlight for every registry iterator that finishes over an empty registry. */
+let emptyHighlight: Highlight | null = null;
+function emptyHighlightSentinel(): Highlight {
+  if (emptyHighlight === null) emptyHighlight = new Highlight();
+  return emptyHighlight;
+}
+
 /** The iterator a highlight hands out. It is an ordinary class with a `next()` record, which is
  *  the iterator protocol's shape: a for-of over a Highlight then drives it as the spec does. */
 export class HighlightIterator {
@@ -21,8 +39,10 @@ export class HighlightIterator {
       this.at++;
       return { value, done: false };
     }
-    // The value beside `done` is never read; a range that exists keeps the slot's type.
-    return { value: this.ranges.length > 0 ? this.ranges[0] : document.createRange(), done: true };
+    // The value beside `done` is never read; a range that exists keeps the slot's type. The
+    // empty case reuses one detached range: creating a live one per iteration would keep every
+    // Range in the document's live-range list and slow every later text edit.
+    return { value: this.ranges.length > 0 ? this.ranges[0] : emptyRangeSentinel(), done: true };
   }
   [Symbol.iterator](): HighlightIterator {
     return this;
@@ -140,7 +160,7 @@ export class HighlightRegistryIterator {
     }
     // The value beside `done` is never read; a highlight that exists keeps the slot's type.
     const last = this.entries.length;
-    return { value: last > 0 ? this.entries[last - 1] : ["", new Highlight()], done: true };
+    return { value: last > 0 ? this.entries[last - 1] : ["", emptyHighlightSentinel()], done: true };
   }
   [Symbol.iterator](): HighlightRegistryIterator {
     return this;

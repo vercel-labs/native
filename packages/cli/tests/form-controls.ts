@@ -142,6 +142,21 @@ log("indeterminate " + cbc2.checked + " " + cbc2.indeterminate);
 none2.click();
 log("none " + none2.checked);
 
+// Chrome's pre-click activation: the listener sees the toggled state, preventDefault restores
+// it, and a listener's own write to checkedness survives when the click isn't canceled.
+const cancel = document.createElement("input");
+cancel.type = "checkbox";
+document.body.appendChild(cancel);
+cancel.addEventListener("click", (e) => { log("cancel sees " + cancel.checked); e.preventDefault(); });
+cancel.click();
+log("cancel restored " + cancel.checked);
+const overwrite = document.createElement("input");
+overwrite.type = "checkbox";
+document.body.appendChild(overwrite);
+overwrite.addEventListener("click", () => { overwrite.checked = false; });
+overwrite.click();
+log("listener override " + overwrite.checked);
+
 rgn.valueAsNumber = 25;
 log("range " + rgn.value + " " + rgn.valueAsNumber);
 rgn.value = "150";
@@ -179,30 +194,33 @@ requestAnimationFrame(() => requestAnimationFrame(() => {
 `;
 
 const EXPECTED_LOG = [
-  "cli click false",
+  "cli click true",
   "cli input true",
   "cli change true",
   "ticked true",
-  "cli click true",
+  "cli click false",
   "cli input false",
   "cli change false",
   "unticked false",
-  "g1 click false",
+  "g1 click true",
   "g1 input true",
   "g1 change true",
   "radio true false",
   "g1 click true",
   "radio again true false",
-  "cli click false",
+  "cli click true",
   "cli input true",
   "cli change true",
   "label true",
   "disabled false",
-  "cbc2 click false",
+  "cbc2 click true",
   "cbc2 input true",
   "cbc2 change true",
   "indeterminate true false",
   "none true",
+  "cancel sees true",
+  "cancel restored false",
+  "listener override false",
   "range 25 25",
   "clamped 100",
   "stepped 40",
