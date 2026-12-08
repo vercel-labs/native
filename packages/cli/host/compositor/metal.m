@@ -784,13 +784,15 @@ int mt_blur_rgba(CompBackend *b, uint8_t *pixels, int w, int h, int stride, doub
   if (ceil(3.0 * sigmaX / (double)fx) > 128.0 || ceil(3.0 * sigmaY / (double)fy) > 128.0) return 0;
   if (fx > 1 && w < 16) return 0;
   if (fy > 1 && h < 16) return 0;
-  // NATIVE_SVG_BLUR_FACTOR overrides the downsample, the A/B for the pixel cost of a wider one;
-  // a factor the taps can't carry is ignored.
+  // NATIVE_SVG_BLUR_FACTOR overrides the downsample, the A/B for the pixel cost of a wider one.
+  // The same value is the factor the sigma is divided by and the shrink the halvings make, so it
+  // is rounded to a power of two: 3..7 mean 4, 8 means 8.
   const char *factor = getenv("NATIVE_SVG_BLUR_FACTOR");
   if (factor != NULL && factor[0] >= '1' && factor[0] <= '8' && factor[1] == 0) {
-    int want = factor[0] - '0';
-    if (ceil(3.0 * sigmaX / (double)want) <= 128.0 && ceil(3.0 * sigmaY / (double)want) <= 128.0) {
-      fx = fy = want;
+    int want = factor[0] - '0', eff = 1;
+    while (eff * 2 <= want) eff *= 2;
+    if (ceil(3.0 * sigmaX / (double)eff) <= 128.0 && ceil(3.0 * sigmaY / (double)eff) <= 128.0) {
+      fx = fy = eff;
     }
   }
   int sx = (int)ceil(3.0 * sigmaX / (double)fx);
@@ -798,9 +800,13 @@ int mt_blur_rgba(CompBackend *b, uint8_t *pixels, int w, int h, int stride, doub
   // The padding is the small pass's reach in full texels: the ring each blur counts as zero is
   // the same width at either scale.
   int pad = (sx > sy ? sx : sy) * (fx > fy ? fx : fy);
-  long long pw = (long long)w + 2LL * (long long)pad;
-  long long ph = (long long)h + 2LL * (long long)pad;
-  if (pw <= 0 || ph <= 0 || pw * ph > 16LL * 1024LL * 1024LL) return 0;
+  // Each dimension is rounded up to a multiple of its factor, so every halving is an exact 2 by 2
+  // average: a last step of less than two would alias the fine content the blur is hiding.
+  long long pw0 = (long long)w + 2LL * (long long)pad;
+  long long ph0 = (long long)h + 2LL * (long long)pad;
+  int pw = (int)(((pw0 + fx - 1) / fx) * fx);
+  int ph = (int)(((ph0 + fy - 1) / fy) * fy);
+  if (pw <= 0 || ph <= 0 || (long long)pw * ph > 16LL * 1024LL * 1024LL) return 0;
   uint32_t usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
   id<MTLTexture> fullA = mt_make_texture(m, (int)pw, (int)ph, usage);
   id<MTLTexture> fullB = mt_make_texture(m, (int)pw, (int)ph, usage);
@@ -808,39 +814,21 @@ int mt_blur_rgba(CompBackend *b, uint8_t *pixels, int w, int h, int stride, doub
   int stats = getenv("NATIVE_SVG_FILTER_STATS") != NULL;
   struct timespec t0, t1, t2, t3;
   if (stats) clock_gettime(CLOCK_MONOTONIC, &t0);
-  // Only the region goes in; the ring is zeroed below, which is the transparent padding the
-  // portable kernel counts outside the buffer.
+  // The whole texture is zeroed first, then the region goes in: everything outside the region is
+  // the transparent padding the portable kernel counts outside the buffer, including the strip
+  // the rounding to a multiple of the factor added at the right and bottom.
+  unsigned char *zeros = (unsigned char *)calloc((size_t)pw * (size_t)ph, 4);
+  if (zeros == NULL) return 0;
+  [fullA replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)pw, (NSUInteger)ph)
+           mipmapLevel:0
+             withBytes:zeros
+           bytesPerRow:(NSUInteger)pw * 4];
+  free(zeros);
   [fullA replaceRegion:MTLRegionMake2D((NSUInteger)pad, (NSUInteger)pad, (NSUInteger)w,
                                        (NSUInteger)h)
            mipmapLevel:0
              withBytes:pixels
            bytesPerRow:(NSUInteger)stride];
-  unsigned char *band = (unsigned char *)calloc((size_t)pw * (size_t)pad, 4);
-  if (band != NULL) {
-    [fullA replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)pw, (NSUInteger)pad)
-             mipmapLevel:0
-               withBytes:band
-             bytesPerRow:(NSUInteger)pw * 4];
-    [fullA replaceRegion:MTLRegionMake2D(0, (NSUInteger)(pad + h), (NSUInteger)pw,
-                                         (NSUInteger)pad)
-             mipmapLevel:0
-               withBytes:band
-             bytesPerRow:(NSUInteger)pw * 4];
-    free(band);
-  }
-  unsigned char *sides = (unsigned char *)calloc((size_t)pad * (size_t)h, 4);
-  if (sides != NULL) {
-    [fullA replaceRegion:MTLRegionMake2D(0, (NSUInteger)pad, (NSUInteger)pad, (NSUInteger)h)
-             mipmapLevel:0
-               withBytes:sides
-             bytesPerRow:(NSUInteger)pad * 4];
-    [fullA replaceRegion:MTLRegionMake2D((NSUInteger)(pad + w), (NSUInteger)pad,
-                                         (NSUInteger)pad, (NSUInteger)h)
-             mipmapLevel:0
-               withBytes:sides
-             bytesPerRow:(NSUInteger)pad * 4];
-    free(sides);
-  }
   if (stats) clock_gettime(CLOCK_MONOTONIC, &t1);
   id<MTLCommandBuffer> cb = [m.queue commandBuffer];
   if (cb == nil) return 0;
