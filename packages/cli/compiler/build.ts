@@ -1464,7 +1464,7 @@ export function writeInfoPlist(bundleDir: string, executableName: string, title:
   const contents = join(bundleDir, "Contents");
   // The bundle's Contents directory is made from the bundle itself, which the build has already
   // checked: a link at it would put the plist, and the bundle's layout, outside the app.
-  makeRealDir(dirChain(contents, bundleDir), contents);
+  makeRealDir(dirChain(contents, dirname(bundleDir)), contents);
   refuseSymlink(join(contents, "Info.plist"), "the app bundle's Info.plist");
   writeFileSync(join(contents, "Info.plist"), lines.join("\n"));
 }
