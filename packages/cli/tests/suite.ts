@@ -57,6 +57,7 @@ export const FAST_TESTS: ReadonlySet<string> = new Set([
   "example-coverage.ts",
   "example-selection.ts",
   "html-parse.ts",
+  "individual-transform-calc.ts",
   "jsx-dev-runtime-types.ts",
   "metallib-target.ts",
   "package-imports.ts",

@@ -1,0 +1,118 @@
+// `translate`, `rotate` and `scale` end a component at whitespace outside a function, or at the `)`
+// that closes one, so a calc() keeps the spaces inside its own sum: Tailwind's
+// `translate: 0 calc(calc(1/2 * 100%) * -1)` centres the search icon and
+// `translate: calc(.25rem*5)0` moves the checked switch's thumb. The same calc() works in rotate
+// and scale, and an unbalanced or invalid value is refused rather than split.
+//   npm test
+
+import { transformProperty } from "../shared/css/properties/transform.ts";
+import { listMatrix4, transformRows } from "../shared/css/transforms.ts";
+import type { Decl } from "../shared/css/types.ts";
+
+let failed = 0;
+function check(name: string, ok: boolean, detail = ""): void {
+  if (!ok) failed++;
+  console.log(`${ok ? "ok  " : "FAIL"} ${name}${ok || detail === "" ? "" : ` — ${detail}`}`);
+}
+const near = (a: number, b: number): boolean => Math.abs(a - b) < 1e-6;
+
+// A 100x100 border box: a 50% translate is 50px and 1rem is the root's 16px.
+const ctx = { w: 100, h: 100, fontSize: 16, lh: 19, rem: 16, ex: 8, ch: 8, viewportW: 800, viewportH: 600, cqw: 0, cqh: 0 };
+
+/** The diagnostic a property reports, and the matrix of the row it registered. */
+function parsed(prop: string, value: string): { err: string | null | undefined; m: number[] | null } {
+  const out: Decl[] = [];
+  const err = transformProperty(prop, value, out);
+  const row = out.length === 0 || out[0].v < 0 ? null : transformRows.row(out[0].v);
+  const m = row === null ? null : listMatrix4(row, ctx);
+  return { err, m: m === null ? null : Array.from(m) };
+}
+/** The translate a value resolves to, as x, y and z. */
+function moved(prop: string, value: string): number[] | null {
+  const { m } = parsed(prop, value);
+  return m === null ? null : [m[12], m[13], m[14]];
+}
+
+const centred = moved("translate", "0 calc(calc(1/2 * 100%) * -1)");
+check("a nested calc() keeps the components apart", centred !== null && near(centred[0], 0) && near(centred[1], -50),
+  JSON.stringify(centred));
+
+const thumb = moved("translate", "calc(0.25rem * 5) 0");
+check("a calc() in the first component moves 20px along x", thumb !== null && near(thumb[0], 20) && near(thumb[1], 0),
+  JSON.stringify(thumb));
+
+const minified = moved("translate", "calc(.25rem*5)0");
+check("a component touching the closing ) splits too", minified !== null && near(minified[0], 20) && near(minified[1], 0),
+  JSON.stringify(minified));
+
+const mixed = moved("translate", "calc(50% - 10px)");
+check("a percentage and a length in one calc() resolve together", mixed !== null && near(mixed[0], 40) && near(mixed[1], 0),
+  JSON.stringify(mixed));
+
+const both = moved("translate", "calc(50% - 10px) calc(2rem + 3px)");
+check("each axis takes its own calc()", both !== null && near(both[0], 40) && near(both[1], 35), JSON.stringify(both));
+
+const spaced = moved("translate", "10px 20px");
+check("components are space-separated", spaced !== null && near(spaced[0], 10) && near(spaced[1], 20), JSON.stringify(spaced));
+
+const commaSpaced = parsed("transform", "translate(10px , 20px)").m;
+check("space before a comma still separates the arguments",
+  commaSpaced !== null && near(commaSpaced[12], 10) && near(commaSpaced[13], 20), JSON.stringify(commaSpaced));
+
+const three = moved("translate", "10px 20px 30px");
+const threeFn = moved("transform", "translate3d(10px, 20px, 30px)");
+check("a third component is the 3d form", three !== null && threeFn !== null &&
+  near(three[0], 10) && near(three[1], 20) && near(three[2], 30) && near(three[2], threeFn[2]), JSON.stringify(three));
+
+const turn = parsed("rotate", "calc(45deg * 2)").m;
+check("rotate: calc(45deg * 2) turns a quarter turn",
+  turn !== null && near(turn[0], 0) && near(turn[1], 1) && near(turn[4], -1), JSON.stringify(turn));
+
+const axis = parsed("rotate", "x calc(45deg * 2)").m;
+const axisLiteral = parsed("rotate", "x 90deg").m;
+check("rotate: x calc(45deg * 2) is rotate: x 90deg",
+  axis !== null && axisLiteral !== null && axis.every((n, k) => near(n, axisLiteral[k])), JSON.stringify(axis));
+
+const vector = parsed("rotate", "1 1 0 calc(45deg * 2)").m;
+check("a vector axis takes the same calc()", vector !== null && near(vector[0], 0.5) && near(vector[2], -Math.SQRT1_2),
+  JSON.stringify(vector));
+
+const vectorLiteral = parsed("rotate", "1 1 0 90deg").m;
+check("a vector axis is space-separated, not comma-separated",
+  vectorLiteral !== null && near(vectorLiteral[0], 0.5) && near(vectorLiteral[2], -Math.SQRT1_2), JSON.stringify(vectorLiteral));
+
+const factor = parsed("scale", "calc(2)").m;
+check("scale: calc(2) scales both axes", factor !== null && near(factor[0], 2) && near(factor[5], 2), JSON.stringify(factor));
+
+const perAxis = parsed("scale", "calc(1.5) calc(2)").m;
+check("each scale axis takes its own calc()", perAxis !== null && near(perAxis[0], 1.5) && near(perAxis[5], 2),
+  JSON.stringify(perAxis));
+
+const depth = parsed("scale", "2 3 4").m;
+check("a third scale component is the 3d form",
+  depth !== null && near(depth[0], 2) && near(depth[5], 3) && near(depth[10], 4), JSON.stringify(depth));
+
+// A value that balances but still carries a separator the property doesn't take, or a second
+// function hidden behind a stray `)`, is refused whole: `translate: 10px) scale(2` must not become
+// a two-function list, and `translate(10px,, 20px)` has no argument between its commas.
+const refused: [string, string[]][] = [
+  ["translate", [
+    "calc(10px", "10px)", "calc(10px + )", "calc() 10px", "10px calc(10px",
+    "10px) scale(2", "10px) translate(20px", "10px, 20px", "0calc(10px)", "10px 20px 30px 40px",
+  ]],
+  ["rotate", ["45deg) scale(2", "x 45deg) scale(2", "1, 0, 0, 90deg", "45deg 90deg"]],
+  ["scale", ["2) rotate(45deg", "2, 3", "calc(10px)", "calc(50%)", "calc(infinity)"]],
+  ["transform", [
+    "translate(10px,, 20px)", "translate(,10px)", "translate(10px,)", "translate(10px,,20px)",
+    "translate(10px , , 20px)", "translate(10px , )",
+  ]],
+];
+for (const [prop, values] of refused) {
+  for (const value of values) {
+    const { err, m } = parsed(prop, value);
+    check(`${prop}: ${value} is refused`, typeof err === "string" && m === null, `${String(err)} ${JSON.stringify(m)}`);
+  }
+}
+
+console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
+process.exit(failed === 0 ? 0 : 1);
