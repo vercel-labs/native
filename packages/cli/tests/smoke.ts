@@ -76,10 +76,12 @@ check("todo: clear completed", todo, "type a | key Enter | type b | key Enter | 
 check("todo: add button refocuses input", todo, "type x | click #add | type y | print #new | print #list", ["y", "x×"]);
 
 const many = Array.from({ length: 12 }, (_, i) => `type item ${i + 1} | key Enter`).join(" | ");
-check("scroll: new items scroll into view", todo, `${many} | scrolltop #list`, ["215"]);
+// examples/todo pins its text to the bundled Noto Sans subset, so these extents are the same on
+// every platform (Chrome gives the same clamp with that face).
+check("scroll: new items scroll into view", todo, `${many} | scrolltop #list`, ["222"]);
 check("scroll: wheel scrolls and clamps", todo, `${many} | wheel #list -100 | scrolltop #list | wheel #list -1000 | scrolltop #list | wheel #list 50 | scrolltop #list`,
-  ["115", "0", "50"]);
-check("scroll: survives restyle and relayout", todo, `${many} | hover .item | click .item | scrolltop #list`, ["215"]);
+  ["122", "0", "50"]);
+check("scroll: survives restyle and relayout", todo, `${many} | hover .item | click .item | scrolltop #list`, ["222"]);
 check("scroll: clicks hit scrolled content", todo, `${many} | wheel #list -1000 | click .remove | print #left`, ["11 items left"]);
 
 const dashboard = build("dashboard");
