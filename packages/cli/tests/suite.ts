@@ -72,6 +72,7 @@ export const FAST_TESTS: ReadonlySet<string> = new Set([
   "svg-filter-core.ts",
   "transform-math.ts",
   "vendored-declaration-pairing.ts",
+  "websocket-receiver.ts",
   "wpt-pin.ts",
   "wpt-select.ts",
 ]);

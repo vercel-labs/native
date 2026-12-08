@@ -16,6 +16,7 @@ import type { ClientRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { Event, MessageEvent } from "./dom.ts";
 import { plainBytes } from "./bytes.ts";
+import { WebSocketReceiver } from "./websocket-receiver.ts";
 
 const CONNECTING = 0;
 const OPEN = 1;
@@ -27,6 +28,9 @@ const GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 /** How long a close handshake waits for the server before the socket is dropped, in ms. */
 const CLOSE_TIMEOUT = 10000;
+
+/** How long a socket this side failed may take to finish the exchange before it is destroyed. */
+const END_GRACE = 250;
 
 /** A URL the page gave the constructor, split into the pieces the request needs. */
 interface Endpoint {
@@ -135,17 +139,6 @@ function encodeFrame(opcode: number, payload: Uint8Array, fin: boolean): Uint8Ar
   return frame;
 }
 
-/** Finishes a fragmented message's payload from its pieces. */
-function concat(parts: Uint8Array[], size: number): Uint8Array {
-  const out = new Uint8Array(size);
-  let at = 0;
-  for (let i = 0; i < parts.length; i++) {
-    const part = parts[i];
-    for (let j = 0; j < part.length; j++) out[at++] = part[j];
-  }
-  return out;
-}
-
 /** The close event a connection dispatches. */
 export class CloseEvent extends Event {
   get [Symbol.toStringTag](): string { return "CloseEvent"; }
@@ -173,26 +166,6 @@ interface SendTask {
 function validCloseCode(code: number): boolean {
   if (code === 1000 || (code >= 3000 && code <= 4999)) return true;
   return false;
-}
-
-/**
- * Whether a close code is one a peer may send on the wire. 1004, 1005, 1006 and 1015 are reserved
- * for the protocol itself and may not appear in a close frame.
- */
-function sendableCloseCode(code: number): boolean {
-  if (code >= 1000 && code <= 1003) return true;
-  if (code >= 1007 && code <= 1014) return true;
-  if (code >= 3000 && code <= 4999) return true;
-  return false;
-}
-
-/** The UTF-8 text of bytes, or null when they aren't valid UTF-8. */
-function decodeText(bytes: Uint8Array): string | null {
-  try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-  } catch (e) {
-    return null;
-  }
 }
 
 export class WebSocket {
@@ -224,13 +197,16 @@ export class WebSocket {
   private endpoint: Endpoint | null;
   private protocols: string[] = [];
   private socket: any = null;
+  /** The handshake request while the connection is still opening. */
+  private req: any = null;
 
-  /** Bytes received that don't yet make a whole frame. */
-  private buffer: Uint8Array = new Uint8Array(0);
-  /** The fragmented message being assembled, and its pieces. */
-  private fragmentOpcode: number = -1;
-  private fragments: Uint8Array[] = [];
-  private fragmentSize: number = 0;
+  /** Reassembles the server's frames into messages, from the socket's bytes and the upgrade's. */
+  private receiver: WebSocketReceiver;
+  /** Whether a frame this side refused has stopped message delivery. */
+  private failing: boolean = false;
+  /** The socket being ended with a close frame, which the fallback timer may destroy. */
+  private ending: any = null;
+  private endTimer: ReturnType<typeof setTimeout> | null = null;
   private closeTimer: ReturnType<typeof setTimeout> | null = null;
   /** Whether the connection has already reported its close. */
   private done: boolean = false;
@@ -268,6 +244,14 @@ export class WebSocket {
         }
       }
     }
+    this.receiver = new WebSocketReceiver({
+      text: (value: string): void => { this.deliverText(value); },
+      binary: (payload: Uint8Array): void => { this.deliverBinary(payload); },
+      ping: (payload: Uint8Array): void => { this.replyPing(payload); },
+      pong: (payload: Uint8Array): void => { void payload; },
+      close: (code: number, reason: string): void => { this.closeFromServer(code, reason); },
+      fail: (code: number): void => { this.receiveFailure(code); },
+    });
     this.connect();
   }
 
@@ -347,7 +331,12 @@ export class WebSocket {
     }
     if (this.readyState === CLOSING || this.readyState === CLOSED) return;
     if (this.readyState === CONNECTING) {
-      // A connection that never opened has no close handshake to run: it fails, as a browser's does.
+      // A connection that never opened has no close handshake to run: its request is dropped and it
+      // fails, as a browser's does.
+      if (this.req !== null) {
+        try { this.req.destroy(); } catch (e) { void e; }
+        this.req = null;
+      }
       this.fail("", 1006);
       return;
     }
@@ -378,8 +367,8 @@ export class WebSocket {
       this.fail("", 1006);
       return;
     }
-    req.on("upgrade", (res: any, socket: any, head: any) => this.upgraded(res, socket, head));
-    req.on("response", (res: any) => {
+    this.req = req;
+    req.on("upgrade", (res: any, socket: any, head: any) => this.upgraded(res, socket, head));    req.on("response", (res: any) => {
       // A server that doesn't switch protocols answers with an ordinary response.
       void res;
       this.fail("", 1006);
@@ -392,7 +381,12 @@ export class WebSocket {
   }
 
   private upgraded(res: any, socket: any, head: any): void {
-    if (this.done) return;
+    this.req = null;
+    if (this.done) {
+      // The connection was closed while the handshake was in flight.
+      try { socket.destroy(); } catch (e) { void e; }
+      return;
+    }
     const headers = res !== null && res.headers !== null && res.headers !== undefined ? res.headers : {};
     const accept = headers["sec-websocket-accept"];
     const expected = createHash("sha1").update(this.key + GUID).digest("base64");
@@ -468,6 +462,9 @@ export class WebSocket {
   private writeFrame(opcode: number, payload: Uint8Array): void {
     const socket = this.socket;
     if (socket === null || this.readyState === CLOSED) return;
+    // Once the close frame has gone out only a control frame is still written: a send queued behind
+    // an asynchronous Blob read must not put a data frame after it.
+    if (this.readyState === CLOSING && opcode !== 0x8 && opcode !== 0xA) return;
     try {
       socket.write(encodeFrame(opcode, payload, true));
     } catch (e) {
@@ -492,162 +489,95 @@ export class WebSocket {
   // Receiving
 
   private received(chunk: Uint8Array): void {
+    if (this.done || this.failing) return;
+    this.receiver.feed(chunk);
+  }
+
+  private deliverText(value: string): void {
+    if (this.done || this.failing || this.readyState !== OPEN) return;
+    this.dispatchEvent(new MessageEvent("message", { data: value, origin: this.endpoint === null ? "" : this.endpoint.origin }));
+  }
+
+  private deliverBinary(payload: Uint8Array): void {
+    if (this.done || this.failing || this.readyState !== OPEN) return;
+    const data = this.binary === "arraybuffer" ? plainArrayBuffer(payload) : new Blob([plainBytes(payload)], { type: "" });
+    this.dispatchEvent(new MessageEvent("message", { data, origin: this.endpoint === null ? "" : this.endpoint.origin }));
+  }
+
+  private replyPing(payload: Uint8Array): void {
+    // A ping is answered until the peer's close frame arrives, as the close handshake expects.
+    if (this.readyState === OPEN || this.readyState === CLOSING) this.writeFrame(0xA, payload);
+  }
+
+  /** A frame the receiver refused: stop reading, tell the server why, and report one close. */
+  private receiveFailure(code: number): void {
     if (this.done) return;
-    const joined = new Uint8Array(this.buffer.length + chunk.length);
-    for (let i = 0; i < this.buffer.length; i++) joined[i] = this.buffer[i];
-    for (let i = 0; i < chunk.length; i++) joined[this.buffer.length + i] = chunk[i];
-    let start = 0;
-    while (true) {
-      const frame = this.parseFrame(joined, start);
-      if (frame === null) break;
-      start = frame.end;
-      if (!this.frame(frame.opcode, frame.payload, frame.fin)) {
-        // The frame failed the connection; nothing after it is read.
-        start = joined.length;
-        break;
-      }
+    this.failing = true;
+    this.receiver.reset();
+    const socket = this.socket;
+    if (socket !== null && this.readyState === OPEN) {
+      this.readyState = CLOSING;
+      this.endWithClose(socket, code);
     }
-    const rest = joined.length - start;
-    this.buffer = new Uint8Array(rest);
-    for (let i = 0; i < rest; i++) this.buffer[i] = joined[start + i];
+    this.abnormal("", 1006);
   }
 
-  /** One frame at `start`, or null when the bytes don't hold a whole one yet. */
-  private parseFrame(bytes: Uint8Array, start: number): { fin: boolean; opcode: number; payload: Uint8Array; end: number } | null {
-    if (bytes.length - start < 2) return null;
-    const b0 = bytes[start];
-    const b1 = bytes[start + 1];
-    const fin = (b0 & 0x80) !== 0;
-    const rsv = b0 & 0x70;
-    const opcode = b0 & 0x0f;
-    const masked = (b1 & 0x80) !== 0;
-    let len = b1 & 0x7f;
-    let at = start + 2;
-    if (len === 126) {
-      if (bytes.length - at < 2) return null;
-      len = (bytes[at] << 8) | bytes[at + 1];
-      at += 2;
-    } else if (len === 127) {
-      if (bytes.length - at < 8) return null;
-      // A length above 2^53 can't be buffered here, and no server sends one.
-      let big = 0;
-      for (let i = 0; i < 8; i++) big = big * 256 + bytes[at + i];
-      if (big > 9007199254740991) {
-        this.fail("", 1009);
-        return null;
-      }
-      len = big;
-      at += 8;
+  /**
+   * Ends a socket this side failed: the masked close frame goes out with the FIN, and a bounded
+   * timer, cleared when the socket closes, destroys it if the peer never finishes the exchange.
+   */
+  private endWithClose(socket: any, code: number): void {
+    // A negative code ends the socket with no close frame; 1005 is the empty close a peer that sent
+    // no code is answered with.
+    let frame: Uint8Array;
+    if (code < 0) {
+      frame = new Uint8Array(0);
+    } else if (code === 1005) {
+      frame = encodeFrame(0x8, new Uint8Array(0), true);
+    } else {
+      const payload = new Uint8Array(2);
+      payload[0] = (code >>> 8) & 0xff;
+      payload[1] = code & 0xff;
+      frame = encodeFrame(0x8, payload, true);
     }
-    if (masked) {
-      // A server's frames must not be masked.
-      this.fail("", 1002);
-      return null;
-    }
-    if (rsv !== 0) {
-      // No extension was negotiated, so no reserved bit may be set.
-      this.fail("", 1002);
-      return null;
-    }
-    if (opcode >= 0x8) {
-      if (!fin || len > 125) {
-        this.fail("", 1002);
-        return null;
-      }
-    }
-    if (bytes.length - at < len) return null;
-    const payload = new Uint8Array(len);
-    for (let i = 0; i < len; i++) payload[i] = bytes[at + i];
-    return { fin, opcode, payload, end: at + len };
-  }
-
-  /** Handles one frame; false when it failed the connection. */
-  private frame(opcode: number, payload: Uint8Array, fin: boolean): boolean {
-    if (opcode === 0x8) {
-      this.closeFromServer(payload);
-      return false;
-    }
-    if (opcode === 0x9) {
-      if (this.readyState === OPEN) this.writeFrame(0xA, payload);
-      return true;
-    }
-    if (opcode === 0xA) return true;
-    if (opcode === 0x1 || opcode === 0x2) {
-      if (this.fragmentOpcode !== -1) {
-        this.fail("", 1002);
-        return false;
-      }
-      if (fin) {
-        this.message(opcode, payload);
-        return true;
-      }
-      this.fragmentOpcode = opcode;
-      this.fragments = [payload];
-      this.fragmentSize = payload.length;
-      return true;
-    }
-    if (opcode === 0x0) {
-      if (this.fragmentOpcode === -1) {
-        this.fail("", 1002);
-        return false;
-      }
-      this.fragments.push(payload);
-      this.fragmentSize += payload.length;
-      if (!fin) return true;
-      const whole = concat(this.fragments, this.fragmentSize);
-      const kind = this.fragmentOpcode;
-      this.fragmentOpcode = -1;
-      this.fragments = [];
-      this.fragmentSize = 0;
-      this.message(kind, whole);
-      return true;
-    }
-    this.fail("", 1002);
-    return false;
-  }
-
-  /** Delivers a whole message of the given opcode. */
-  private message(opcode: number, bytes: Uint8Array): void {
-    if (opcode === 0x1) {
-      const text = decodeText(bytes);
-      if (text === null) {
-        this.fail("", 1007);
-        return;
-      }
-      this.dispatchEvent(new MessageEvent("message", { data: text, origin: this.endpoint === null ? "" : this.endpoint.origin }));
+    try {
+      socket.end(frame);
+    } catch (e) {
+      void e;
       return;
     }
-    const data = this.binary === "arraybuffer" ? plainArrayBuffer(bytes) : new Blob([plainBytes(bytes)], { type: "" });
-    this.dispatchEvent(new MessageEvent("message", { data, origin: this.endpoint === null ? "" : this.endpoint.origin }));
+    this.ending = socket;
+    const timer = setTimeout(() => {
+      if (this.endTimer === timer) this.endTimer = null;
+      try { socket.destroy(); } catch (e) { void e; }
+    }, END_GRACE);
+    this.endTimer = timer;
+    socket.on("close", () => {
+      if (this.ending === socket) this.ending = null;
+      if (this.endTimer === timer) {
+        clearTimeout(timer);
+        this.endTimer = null;
+      }
+    });
   }
 
   // -------------------------------------------------------------------------
   // Closing
 
-  /** The server sent a close frame: finish the handshake and report it. */
-  private closeFromServer(payload: Uint8Array): void {
-    let code = 1005;
-    let reason = "";
-    if (payload.length === 1) {
-      this.fail("", 1002);
-      return;
-    }
-    if (payload.length >= 2) {
-      code = (payload[0] << 8) | payload[1];
-      const whyText = new Uint8Array(payload.length - 2);
-      for (let i = 2; i < payload.length; i++) whyText[i - 2] = payload[i];
-      const why = decodeText(whyText);
-      if (why === null) {
-        this.fail("", 1007);
-        return;
-      }
-      reason = why;
-      if (!sendableCloseCode(code)) {
-        this.fail("", 1002);
-        return;
+  /** The server sent a close frame, already checked by the receiver: reply in order, then report. */
+  private closeFromServer(code: number, reason: string): void {
+    if (this.done) return;
+    const socket = this.socket;
+    if (socket !== null) {
+      if (this.readyState === OPEN) {
+        // The reply is the close frame this side sends, and the FIN follows it.
+        this.readyState = CLOSING;
+        this.endWithClose(socket, code === 1005 ? 1005 : code);
+      } else if (this.readyState === CLOSING) {
+        // This side's close frame has already gone out: only the FIN is left.
+        this.endWithClose(socket, -1);
       }
     }
-    if (this.readyState !== CLOSING) this.sendCloseFrame(code === 1005 ? 1005 : code, "");
     this.finish(code, reason, true);
   }
 
@@ -660,11 +590,36 @@ export class WebSocket {
     }, CLOSE_TIMEOUT);
   }
 
-  /** Reports an event with no close handshake: an error, then a 1006 close. */
+  /** Commits the terminal state once: no byte stays staged and no send stays queued after it. */
+  private settle(): void {
+    this.done = true;
+    this.readyState = CLOSED;
+    if (this.closeTimer !== null) {
+      clearTimeout(this.closeTimer);
+      this.closeTimer = null;
+    }
+    this.receiver.reset();
+    const socket = this.socket;
+    this.socket = null;
+    // A socket already ended with its close frame flushes on its own; the fallback timer destroys
+    // it if the peer never answers.
+    if (socket !== null && socket !== this.ending) {
+      try { socket.destroy(); } catch (e) { void e; }
+    }
+    this.req = null;
+    this.queued = 0;
+    this.tasks = [];
+  }
+
+  /**
+   * Reports an event with no close handshake. The terminal state is committed before the handlers
+   * run, so a handler that closes the connection again finds it already closed.
+   */
   private abnormal(message: string, code: number): void {
     if (this.done) return;
+    this.settle();
     this.dispatchEvent(new Event("error"));
-    this.finish(code, message, false);
+    this.dispatchEvent(new CloseEvent("close", { code, reason: message, wasClean: false }));
   }
 
   /** Fails the connection now: a close frame naming the protocol problem for the server, then an
@@ -684,19 +639,7 @@ export class WebSocket {
    */
   private finish(code: number, reason: string, wasClean: boolean): void {
     if (this.done) return;
-    this.done = true;
-    this.readyState = CLOSED;
-    if (this.closeTimer !== null) {
-      clearTimeout(this.closeTimer);
-      this.closeTimer = null;
-    }
-    const socket = this.socket;
-    this.socket = null;
-    if (socket !== null) {
-      try { socket.destroy(); } catch (e) { void e; }
-    }
-    this.queued = 0;
-    this.tasks = [];
+    this.settle();
     this.dispatchEvent(new CloseEvent("close", { code, reason, wasClean }));
   }
 }
