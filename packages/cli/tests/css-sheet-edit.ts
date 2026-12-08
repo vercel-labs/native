@@ -14,6 +14,10 @@ const PAGE = `<!doctype html>
 <style>.b { color: rgb(255, 0, 0); }</style>
 <style>.c { color: rgb(255, 0, 0); }</style>
 <style>.d { color: rgb(255, 0, 0); }</style>
+<style>.p1 { margin: 4px !important; margin-top: 1px; }</style>
+<style>.p2 { margin-top: 1px !important; margin-right: 1px !important;
+  margin-bottom: 1px !important; margin-left: 1px !important; }</style>
+<style>.p3 { margin: 4px; margin: bogus !important; }</style>
 </head><body>
 <div id="x" class="a">x</div>
 <div id="y" class="b">y</div>
@@ -43,6 +47,14 @@ window.requestAnimationFrame(function () {
   const z = getComputedStyle(document.getElementById("z") as HTMLElement);
   log("z bg " + z.backgroundColor);
   log("w " + colour("w"));
+  // A rule's shorthand is important only when every longhand it covers is important.
+  const p1 = (document.styleSheets[4].cssRules[0] as CSSRule).style;
+  log("p1 " + JSON.stringify([p1.getPropertyPriority("margin"), p1.getPropertyPriority("margin-top")]));
+  const p2 = (document.styleSheets[5].cssRules[0] as CSSRule).style;
+  log("p2 " + JSON.stringify([p2.getPropertyPriority("margin"), p2.getPropertyPriority("margin-top")]));
+  // A declaration the parser threw away sets nothing, so it holds no priority.
+  const p3 = (document.styleSheets[6].cssRules[0] as CSSRule).style;
+  log("p3 " + JSON.stringify([p3.getPropertyPriority("margin"), p3.getPropertyValue("margin")]));
 });
 `;
 
@@ -56,6 +68,12 @@ const EXPECTED = [
   "z bg rgb(0, 128, 0)",
   // The inserted id rule beats the sheet's class rule.
   "w rgb(0, 0, 255)",
+  // An important shorthand keeps its priority over a later normal longhand it covers.
+  'p1 ["important","important"]',
+  // Every longhand at important makes the shorthand important too.
+  'p2 ["important","important"]',
+  // A declaration that doesn't compile holds no priority.
+  'p3 ["","4px"]',
 ];
 
 let failed = 0;

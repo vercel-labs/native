@@ -1235,7 +1235,10 @@ export class StyleDeclaration {
    * The priority a declaration of `name` carries: "important" or "". A shorthand's declaration
    * answers for the longhands it covers, as it does for the values it sets, and so does one of
    * its longhands' declarations answer for the shorthand: a shorthand written as its longhands
-   * (`place-content: initial`) still carries the priority its declaration was given.
+   * (`place-content: initial`) still carries the priority its declaration was given. A shorthand
+   * itself is "important" only when every longhand it covers is set, and each of them at
+   * "important": one important longhand beside absent or normal ones leaves the shorthand at the
+   * default priority.
    */
   getPropertyPriority(name: string): string {
     if (this.computed) return "";
@@ -1249,18 +1252,50 @@ export class StyleDeclaration {
     // The ids the name covers: a property's own id, and every longhand of the shorthand it names.
     const own = P.propertyId(lower);
     const wanted = longhandIds(lower);
+    // A name that sets several longhands is a shorthand, and answers for all of them, whether or
+    // not it also keeps a slot of its own (`font-synthesis` packs its kinds into one).
+    if (wanted !== null && wanted.length > 1)
+      return this.shorthandPriority(written, lower, wanted) ? "important" : "";
+    // A longhand is important when any declaration covering it is: an important declaration wins
+    // over a normal one wherever it sits in the block.
     for (const d of this.decls) {
+      if (!d.important) continue;
       if (d.prop === undefined) {
-        if (d.p === own || (wanted !== null && wanted.indexOf(d.p) >= 0)) return d.important ? "important" : "";
+        if (d.p === own || (wanted !== null && wanted.indexOf(d.p) >= 0)) return "important";
         continue;
       }
-      if (d.prop === written || d.prop === lower) return d.important ? "important" : "";
+      if (d.prop === written || d.prop === lower) return "important";
       if (wanted === null) continue;
       const covers = longhandIds(d.prop);
       if (covers === null) continue;
-      for (const p of wanted) if (covers.indexOf(p) >= 0) return d.important ? "important" : "";
+      for (const p of wanted) if (covers.indexOf(p) >= 0) return "important";
     }
     return "";
+  }
+
+  /**
+   * Whether every longhand a shorthand covers is set, and each at "important". A declaration of
+   * the shorthand itself (a var() value kept as text) covers all of them at once; an important
+   * declaration wins over a normal one wherever it sits, so a later normal declaration leaves an
+   * important one already covering the longhand in force.
+   */
+  private shorthandPriority(written: string, lower: string, ids: number[]): boolean {
+    const important: boolean[] = ids.map(() => false);
+    const set: boolean[] = ids.map(() => false);
+    for (const d of this.decls) {
+      let covers: number[] | null;
+      if (d.prop === undefined) covers = [d.p];
+      else if (d.prop === written || d.prop === lower) covers = ids;
+      else covers = longhandIds(d.prop);
+      if (covers === null) continue;
+      for (let k = 0; k < ids.length; k++) {
+        if (covers.indexOf(ids[k]) < 0) continue;
+        if (d.important || !important[k]) important[k] = d.important;
+        set[k] = true;
+      }
+    }
+    for (let k = 0; k < ids.length; k++) if (!set[k] || !important[k]) return false;
+    return true;
   }
 
   getPropertyValue(name: string): string {
@@ -1454,7 +1489,13 @@ export class StyleDeclaration {
     // Writing the value a declaration already holds, at the same priority, changes nothing: a
     // virtual list re-applies the same height to every mounted row each frame. The priority is
     // read through the property name, so a shorthand written as its own longhands answers too.
-    if (!this.computed && this.present && this.getPropertyValue(prop) === value &&
+    // A shorthand's longhands can still disagree under that one answer — `margin: 8px` beside an
+    // important `margin-top: 8px` reads back the same value at the same priority — and writing
+    // the shorthand sets every longhand, priority included, so only a longhand takes the shortcut.
+    const ids = longhandIds(prop);
+    const shorthand = ids !== null && ids.length > 1;
+    const textCovered = ids !== null && ids.length === 1 && this.textCoversAfter(ids[0], -1);
+    if (!shorthand && !textCovered && !this.computed && this.present && this.getPropertyValue(prop) === value &&
       this.getPropertyPriority(prop) === (important ? "important" : "")) return;
     // A system colour's value depends on the element's color-scheme, so a value that names one is
     // held as text too, with the keyword spelled the way CSS serializes it — the computed value
@@ -1581,6 +1622,25 @@ export class StyleDeclaration {
       this.putText(prop, value, important, parsed);
       return;
     }
+    // The keyword replaces the shorthand's whole declaration, so a var() value kept as text for
+    // the shorthand itself is dropped: left in the block, it would still win the cascade and read
+    // back over the longhands written here. A parsed block keeps an important one, as it keeps an
+    // important longhand that a later shorthand covers, but an important write replaces it.
+    for (let i = this.decls.length - 1; i >= 0; i--) {
+      const d = this.decls[i];
+      if (d.prop === undefined) continue;
+      let same = d.prop === prop;
+      if (!same) {
+        const other = longhandIds(d.prop);
+        if (other !== null && other.length === ids.length) {
+          same = true;
+          for (let j = 0; j < other.length; j++) {
+            if (ids.indexOf(other[j]) < 0) { same = false; break; }
+          }
+        }
+      }
+      if (same && !(parsed && d.important && !important)) this.decls.splice(i, 1);
+    }
     for (const p of ids) this.putText(P.PROPERTY_NAMES[p], value, important, parsed);
   }
 
@@ -1596,7 +1656,10 @@ export class StyleDeclaration {
       if (d.prop !== undefined) {
         // A text declaration for the same name is replaced; one for a shorthand that covers a
         // longhand of this declaration is left where it is, so the later one still wins.
-        if (d.prop === prop) this.decls.splice(i, 1);
+        if (d.prop === prop) {
+          if (parsed && d.important && !important) return;
+          this.decls.splice(i, 1);
+        }
         continue;
       }
       // A parsed block keeps an !important longhand that a later shorthand covers, and the
