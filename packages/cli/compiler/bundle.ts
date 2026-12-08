@@ -142,7 +142,7 @@ export interface BundleCopy {
 }
 
 /** The directory entry at `path`, without following it, or null when there is none. */
-function lstatIfPresent(path: string): Stats | null {
+export function lstatIfPresent(path: string): Stats | null {
   try {
     return lstatSync(path);
   } catch {
@@ -153,7 +153,7 @@ function lstatIfPresent(path: string): Stats | null {
 /** Removes `path` without ever following a symbolic link: a link is unlinked, a file is removed,
  *  and a directory's entries are removed one at a time so a linked entry is unlinked rather than
  *  recursed through. */
-function removeTree(path: string): void {
+export function removeTree(path: string): void {
   const info = lstatIfPresent(path);
   if (info === null) return;
   if (info.isSymbolicLink() || !info.isDirectory()) {

@@ -4,7 +4,7 @@
 import { declNames, hoistableDecl, identifiersOf, importPath, inPlaceNames, isJs, scriptStatements, splitVar, topLevelDeclarations, windowAliases, withDomImports, windowVarNames, implicitGlobals } from "./scripts.ts";
 import { withoutSdkWarnings } from "./build-output.ts";
 import { readFileSync, writeFileSync, copyFileSync, mkdirSync, mkdtempSync, existsSync, statSync, lstatSync, readdirSync, rmSync, unlinkSync, symlinkSync, readlinkSync, realpathSync, renameSync, linkSync } from "node:fs";
-import { dirname, join, relative, resolve, basename, extname } from "node:path";
+import { dirname, join, relative, resolve, basename, extname, sep } from "node:path";
 import { spawn, spawnSync, type SpawnOptions } from "node:child_process";
 import { availableParallelism, tmpdir, totalmem } from "node:os";
 import { createRequire, registerHooks } from "node:module";
@@ -17,6 +17,7 @@ import { applyHostLink, buildTarget, buildingWindows, hostCommonCompileCommand, 
 import { windowsIconObject } from "./windows-icon.ts";
 import { compileApp, type CompiledApp, type HandlerAttribute, type ScriptFile } from "./compile.ts";
 import { AssetBundle, assertInsideOutput, clearBundleDir, copyBundle, installRuntimeDataFile, publicDirOf, removeStaleRuntimeLinks, type BundleCopy, type BundleFile } from "./bundle.ts";
+import { clearToolOutput, copyIntoBuildDir, ensureBuildSubdir, prepareBuildDir, removeBuildPath, writeBuildFile } from "./build-dir.ts";
 import { workerEntries } from "./worker-entries.ts";
 import { TABLE_FIELDS } from "./fields.ts";
 import { BuildCache, cacheEnabled, fastKey, programIdentity, programKey, programManifest, readBuildRecord, runtimeDataFileNames, writeBuildRecord, writeManifest, type CacheEntry } from "./cache.ts";
@@ -96,6 +97,8 @@ interface Vendored {
   declarations: Map<string, string>;
   /** The app's own script files that were copied, for a dev build's source table. */
   appFiles: string[];
+  /** The build directory the copies are written under. */
+  root: string;
 }
 
 /** App files copied into the build dir. A JSX file is a script like any other, but the build
@@ -509,7 +512,6 @@ function copyDeclaration(decl: string, out: string, srcOut: string, vendored: Ve
   decl = canonicalSource(decl);
   if (!/\.d\.[cm]?ts$/.test(decl)) return null;
   vendored.declarations.set(decl, out); // before rewriting, so a cycle of declarations ends
-  mkdirSync(dirname(out), { recursive: true });
   // A reference names a path relative to the file that holds it, an import a module specifier.
   const rewrite = (reference: boolean) => (whole: string, _quote: string, spec: string): string => {
     // A "#" import is the owning package's `imports` map, which a copy outside the package no
@@ -526,7 +528,7 @@ function copyDeclaration(decl: string, out: string, srcOut: string, vendored: Ve
     return to === null ? whole : whole.replace(spec, to);
   };
   const text = readFileSync(decl, "utf8").replace(SPECIFIER, rewrite(false)).replace(REFERENCE_PATH, rewrite(true));
-  writeFileSync(out, text);
+  writeBuildFile(vendored.root, out, text);
   return out;
 }
 
@@ -581,15 +583,14 @@ function copyDependency(source: string, srcOut: string, vendored: Vendored, spec
   vendored.bySource.set(source, out); // before rewriting, so an import cycle ends
   if (spec !== undefined) vendored.specs.set(out, spec);
   if (extname(source) === ".tsx" || extname(source) === ".jsx") vendored.jsx = true;
-  mkdirSync(dirname(out), { recursive: true });
   if (extname(source) === ".json") {
     // Data names no modules of its own, so a required JSON file is copied as it stands.
-    copyFileSync(source, out);
+    copyIntoBuildDir(vendored.root, source, out);
     return out;
   }
   keepDeclarations(source, out, spec, fromFile, srcOut, vendored);
   const text = rewriteSpecifiers(readFileSync(source, "utf8"), source, out, srcOut, vendored, true);
-  writeFileSync(out, withDomImports(text, out, undefined, isJs(out)));
+  writeBuildFile(vendored.root, out, withDomImports(text, out, undefined, isJs(out)));
   return out;
 }
 
@@ -654,7 +655,7 @@ export function* appSources(appDir: string): Generator<{ path: string; text: str
 
 /** Copies the app's TS/JS sources into the build dir, making the DOM globals importable. */
 function copySources(appDir: string, srcOut: string): Vendored {
-  const vendored: Vendored = { bySource: new Map(), next: 0, specs: new Map(), appDir, jsx: false, declarations: new Map(), appFiles: [] };
+  const vendored: Vendored = { bySource: new Map(), next: 0, specs: new Map(), appDir, jsx: false, declarations: new Map(), appFiles: [], root: dirname(srcOut) };
   const sources = [...appSources(appDir)];
   // The files a `new Worker(...)` names get the worker's globals instead of the page's. They are
   // found before any copy, so a worker that imports another app source is known as it is copied.
@@ -667,7 +668,6 @@ function copySources(appDir: string, srcOut: string): Vendored {
     const ext = extname(p);
     if (ext === ".tsx" || ext === ".jsx") vendored.jsx = true;
     const out = join(srcOut, relative(appDir, p));
-    mkdirSync(dirname(out), { recursive: true });
     rewritten.set(out, rewriteSpecifiers(text, p, out, srcOut, vendored, false));
   }
   const buildRoot = dirname(srcOut);
@@ -687,7 +687,7 @@ function copySources(appDir: string, srcOut: string): Vendored {
   for (const { path: p } of sources) {
     const out = join(srcOut, relative(appDir, p));
     vendored.appFiles.push(p);
-    writeFileSync(out, withDomImports(rewritten.get(out) as string, out, undefined, undefined,
+    writeBuildFile(vendored.root, out, withDomImports(rewritten.get(out) as string, out, undefined, undefined,
       { worker: workers.has(p), appDir, baseFile: out, globalTypes, runtimeDomTypes }));
   }
   return vendored;
@@ -796,7 +796,7 @@ export function jsxSettings(appDir: string, dev: boolean): JsxSettings {
  *  packages copied beside it are dependencies whose shipped JavaScript isn't the app's to check.
  *  `strictNullChecks` matches what the JSX config sets; scriptc's own defaults cover the rest. */
 export function writeProjectTsconfig(buildDir: string, entry: string = "./entry.ts"): void {
-  writeFileSync(join(buildDir, "tsconfig.json"),
+  writeBuildFile(buildDir, join(buildDir, "tsconfig.json"),
     JSON.stringify({ files: [entry], compilerOptions: { strictNullChecks: true } }, null, 2) + "\n");
 }
 
@@ -843,7 +843,7 @@ function writeJsxTsconfig(buildDir: string, srcOut: string, jsx: JsxSettings): v
   // file under the build dir as a root, and a declaration file it is handed that way is one it
   // can't load; the declarations the build copies for a vendored module are read through the
   // import that names them instead.
-  writeFileSync(join(buildDir, "tsconfig.json"), JSON.stringify({ files: ["./entry.ts"], compilerOptions }, null, 2) + "\n");
+  writeBuildFile(buildDir, join(buildDir, "tsconfig.json"), JSON.stringify({ files: ["./entry.ts"], compilerOptions }, null, 2) + "\n");
 }
 
 /** True when the tsconfig the build reads names the browser's DOM library in `lib`, so a build
@@ -1151,10 +1151,9 @@ function installJsxRuntime(appDir: string, srcOut: string, vendored: Vendored, j
   if (jsx.jsx === "react") {
     const types = factoryTypes(appDir, jsx.jsxFactory);
     if (types === null) return null;
-    mkdirSync(dir, { recursive: true });
     const out = join(dir, "globals.ts");
     // Type aliases, not interfaces extending the package's: its ElementClass can be a union.
-    writeFileSync(out, [
+    writeBuildFile(vendored.root, out, [
       "// Generated by native: the classic JSX runtime's types, as the global namespace scriptc's",
       "// transform reads. TypeScript would take them from the module that declares the factory.",
       `import type { JSX as AppJSX } from ${JSON.stringify(importPath(dir, types).replace(/\.d\.ts$/, ""))};`,
@@ -1180,7 +1179,6 @@ function installJsxRuntime(appDir: string, srcOut: string, vendored: Vendored, j
   const types = declarationFor(spec, target, join(appDir, "_.js"));
   if (types === null) die(`${spec} has no type declarations, and JSX needs them to type-check`);
 
-  mkdirSync(dir, { recursive: true });
   // The copy needs no declaration beside it: the JSX namespace is a type no JavaScript value
   // stands for, so the shim below names the runtime's types itself and leaves its functions
   // typed from their own JavaScript, as any module without declarations is.
@@ -1232,7 +1230,7 @@ function installJsxRuntime(appDir: string, srcOut: string, vendored: Vendored, j
           "export const Fragment: any = _Fragment;",
         ]
     : [`export * from ${JSON.stringify(importPath(dir, copy))};`];
-  writeFileSync(join(dir, subpath + ".ts"), [
+  writeBuildFile(vendored.root, join(dir, subpath + ".ts"), [
     "// Generated by native: the app's JSX runtime, as one module instance.",
     ...header,
     ...typed,
@@ -1476,8 +1474,15 @@ export function devDataPath(appDir: string): string {
 }
 
 /** Writes the compiled tables to a file a runtime reads them from, replacing it atomically: a
- *  run that is starting reads either the old tables or the new ones. */
-function writeTables(file: string, app: CompiledApp, root: string = dirname(file)): void {
+ *  run that is starting reads either the old tables or the new ones. `buildDir` says the file is
+ *  the build directory's, written through writeBuildFile; a bundle's tables directory is refused
+ *  when it is a symbolic link instead, since the bundle is shared with the runtime. */
+function writeTables(file: string, app: CompiledApp, root: string = dirname(file),
+  buildDir: string | null = null): void {
+  if (buildDir !== null) {
+    writeBuildFile(buildDir, file, JSON.stringify(app.tables));
+    return;
+  }
   const dir = dirname(file);
   mkdirSync(dir, { recursive: true });
   // A planted link at the tables directory would aim this write outside the build; a planted
@@ -1492,7 +1497,7 @@ function writeTables(file: string, app: CompiledApp, root: string = dirname(file
 
 /** Writes the compiled tables where a dev build's runtime reads them. */
 export function writeDevData(appDir: string, app: CompiledApp): void {
-  writeTables(devDataPath(appDir), app, appDir);
+  writeTables(devDataPath(appDir), app, appDir, prepareBuildDir(appDir));
 }
 
 /** Where a release build's runtime reads the compiled tables: a file in the bundle's own
@@ -1671,7 +1676,7 @@ function writeClassicScripts(srcOut: string, classic: ScriptFile[], handlers: Ha
     if (alias !== "") lines.push(alias);
   }
   lines.push("document.currentScript = null;");
-  writeFileSync(out, withDomImports(lines.join("\n") + "\n", out, true, !(allTs || mixed),
+  writeBuildFile(dirname(srcOut), out, withDomImports(lines.join("\n") + "\n", out, true, !(allTs || mixed),
     { appDir, baseFile: htmlPath }));
   return out;
 }
@@ -2171,7 +2176,7 @@ function reuseBuild(cache: BuildCache, entry: CacheEntry, paths: OutputPaths, de
   const output = paths.executable;
   assertSafeOutput(paths, output);
   ensureOutputDir(output);
-  cache.restore(entry, output, dev ? devDataPath(appDir) : null);
+  cache.restore(entry, output, dev ? devDataPath(appDir) : null, appDir);
   writeManifest(appDir, entry.files);
   const assets = installBundle(paths, output, title, files, info);
   // The entry keeps the page tables a release build reads; writing them into the bundle a build
@@ -2280,9 +2285,14 @@ export async function runScriptc(args: string[], env?: NodeJS.ProcessEnv,
 
 /** Links scriptc's contract types into a build directory, so generated code resolves them from
  *  native's own install. Replaces a link left by an earlier native install or checkout
- *  (existsSync is false for a dangling link). */
-export function linkScriptcTypes(buildDir: string): void {
+ *  (existsSync is false for a dangling link). `root` is the directory every path is checked
+ *  against: the build directory itself, or the cache directory a dev host is built in. */
+export function linkScriptcTypes(buildDir: string, root: string = buildDir): void {
   const typesLink = join(buildDir, "node_modules", "@scriptc", "types");
+  // The directory chain is made real first, before the link is read: a link planted at
+  // node_modules is replaced even when the types link it holds already names the SDK's own
+  // install, so nothing under the build directory keeps pointing outside it.
+  ensureBuildParent(root, typesLink);
   const typesTarget = installedPackage(ROOT, join("@scriptc", "types")) ?? join(ROOT, "node_modules", "@scriptc", "types");
   let current: string | null = null;
   try {
@@ -2295,10 +2305,19 @@ export function linkScriptcTypes(buildDir: string): void {
   const linkType: "dir" | "junction" = process.platform === "win32" ? "junction" : "dir";
   const sameTarget = current !== null && resolve(current) === resolve(typesTarget);
   if (!sameTarget) {
-    rmSync(typesLink, { force: true, recursive: true });
-    mkdirSync(dirname(typesLink), { recursive: true });
+    // The name it takes is cleared of anything already there, a link included, without following
+    // it.
+    removeBuildPath(root, typesLink);
     symlinkSync(typesTarget, typesLink, linkType);
   }
+}
+
+/** Makes the directory `file` goes into under `root`, one component at a time, so nothing the
+ *  build writes below it goes through a symbolic link. */
+function ensureBuildParent(root: string, file: string): void {
+  const rel = relative(resolve(root), resolve(dirname(file)));
+  if (rel === "") return;
+  ensureBuildSubdir(root, rel.split(sep).join("/"));
 }
 
 /** The boot module a dev build compiles: it mounts the page through the generated tables, which
@@ -2376,6 +2395,9 @@ export function buildHostObjects(buildDir: string, extraLibrary: string | null =
   if (!objects.every((obj) => existsSync(obj)) || !existsSync(keyFile) || readFileSync(keyFile, "utf8") !== key) {
     for (let i = 0; i < sources.length; i++) {
       const build = builds[i];
+      // What a link at the object's name would hold is cleared first, so the compiler writes a
+      // file of its own and never through it.
+      clearToolOutput(buildDir, objects[i]);
       // The compiler's own diagnostics are what says why a host didn't build, so they are
       // captured rather than inherited: a runner that loses a child's console still gets them.
       const cc = spawnSync(build.cc, build.args, { encoding: "utf8" });
@@ -2392,7 +2414,7 @@ export function buildHostObjects(buildDir: string, extraLibrary: string | null =
         process.stderr.write(said + "\n");
       }
     }
-    writeFileSync(keyFile, key);
+    writeBuildFile(buildDir, keyFile, key);
   }
   const manifest = JSON.parse(readFileSync(join(HOST, "ffi.json"), "utf8"));
   manifest.libraries = objects;
@@ -2401,7 +2423,7 @@ export function buildHostObjects(buildDir: string, extraLibrary: string | null =
   // own objects; there is no sqlite3 to link the way Linux and macOS link theirs.
   if (buildingWindows()) manifest.libraries.push(windowsSqliteImportLibrary(HOST, buildDir));
   applyHostLink(manifest);
-  writeFileSync(join(buildDir, "ffi.json"), JSON.stringify(manifest, null, 2));
+  writeBuildFile(buildDir, join(buildDir, "ffi.json"), JSON.stringify(manifest, null, 2));
   return objects;
 }
 
@@ -2414,7 +2436,9 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   info: AppInfo | null = null, progress?: BuildProgress, release: boolean = false): Promise<BuildResult> {
   const { appDir, app } = built;
   const t0 = performance.now();
-  const buildDir = join(appDir, ".native");
+  // The build directory is checked before the cache, the compiler or any write can reach it: a
+  // link planted at it would aim every later write at another directory.
+  const buildDir = prepareBuildDir(appDir);
   const srcOut = join(buildDir, "src");
   const wanted = outputPath(appDir, out);
   const paths = outputPaths(wanted, built.bundle !== null);
@@ -2436,18 +2460,20 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
         built.bundle === null ? hit.assets : built.bundle.files, app.title, info, release);
     }
   }
-  rmSync(srcOut, { recursive: true, force: true });
-  mkdirSync(srcOut, { recursive: true });
+  // The vendored sources are this build's own: a link left at the directory is unlinked itself,
+  // never followed, and a real directory is made in its place.
+  removeBuildPath(buildDir, srcOut);
+  ensureBuildSubdir(buildDir, "src");
 
   // The generated modules and the app's copied sources are ES modules whatever package the app
   // sits in; without this, an app inside a CommonJS package would have its build dir read as CommonJS.
-  writeFileSync(join(buildDir, "package.json"), '{ "type": "module" }\n');
+  writeBuildFile(buildDir, join(buildDir, "package.json"), '{ "type": "module" }\n');
   // A dev build's executable carries the tables it first mounts and reloads newer ones from the
   // dev data file. A release build's tables are data in the bundle instead (see
   // runtime/app/page.ts), so the page is not compiled into its executable at all: an edit to the
   // markup or styles rewrites that file and needs nothing compiled.
-  if (dev) writeFileSync(join(buildDir, "gen.ts"), app.genSource);
-  else rmSync(join(buildDir, "gen.ts"), { force: true });
+  if (dev) writeBuildFile(buildDir, join(buildDir, "gen.ts"), app.genSource);
+  else removeBuildPath(buildDir, join(buildDir, "gen.ts"));
   if (dev) writeDevData(appDir, app);
   linkScriptcTypes(buildDir);
   const boot = ["// Generated by native. Builds the DOM before any user module runs."];
@@ -2461,7 +2487,7 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
       "",
     );
   }
-  writeFileSync(join(buildDir, "boot.ts"), boot.join("\n"));
+  writeBuildFile(buildDir, join(buildDir, "boot.ts"), boot.join("\n"));
 
   const copied = copySources(appDir, srcOut);
   let jsxEntry: string | null = null;
@@ -2486,10 +2512,10 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   // dom-globals.ts would; two declarations can't coexist (see declarationsLoadDomLib).
   const writeDomGlobals = !declarationsLoadDomLib(buildDir) && (copied.jsx || !appNamesDomLib(buildDir));
   if (writeDomGlobals) {
-    writeFileSync(join(buildDir, "dom-globals.ts"), domGlobalsFor(buildDir));
+    writeBuildFile(buildDir, join(buildDir, "dom-globals.ts"), domGlobalsFor(buildDir));
   } else {
     // A build of this app may have written it before the app named DOM in its tsconfig.
-    rmSync(join(buildDir, "dom-globals.ts"), { force: true });
+    removeBuildPath(buildDir, join(buildDir, "dom-globals.ts"));
   }
   // A page's classic scripts share one scope, as they share the global object in a browser: they
   // are written into one module in document order, and the page's handler attributes are attached
@@ -2513,7 +2539,7 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
       lines.push(h.code);
       lines.push("});");
     }
-    writeFileSync(out, withDomImports(lines.join("\n") + "\n", out, undefined, undefined,
+    writeBuildFile(buildDir, out, withDomImports(lines.join("\n") + "\n", out, undefined, undefined,
       { appDir, baseFile: built.htmlPath }));
     entryImports.push(`import ${JSON.stringify(importPath(buildDir, out))};`);
   }
@@ -2535,7 +2561,7 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
       continue;
     }
     const outFile = join(srcOut, `.inline-${inlineIndex++}.js`);
-    writeFileSync(outFile, withDomImports(s.text, outFile, false, true,
+    writeBuildFile(buildDir, outFile, withDomImports(s.text, outFile, false, true,
       { appDir, baseFile: built.htmlPath }));
     inlineFiles.push({ file: outFile, line: s.line });
     entryImports.push(`import ${JSON.stringify(importPath(buildDir, outFile))};`);
@@ -2558,7 +2584,7 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
       firstHandlerLine: app.handlers.length > 0 ? app.handlers[0].line : 1,
     });
   }
-  writeFileSync(join(buildDir, "entry.ts"), [
+  writeBuildFile(buildDir, join(buildDir, "entry.ts"), [
     "// Generated by native.",
     // The web Worker members the runtime adds to the worker_threads class, for the page's types.
     `import ${JSON.stringify(importPath(buildDir, join(RUNTIME, "worker-types.ts")))};`,
@@ -2803,6 +2829,9 @@ export async function build(input: string, out: string | null, dev: boolean = fa
   const t0 = performance.now();
   const htmlPath = htmlPathOf(input);
   const appDir = dirname(htmlPath);
+  // Checked before the cache can answer: a link planted at the build directory is refused, never
+  // written through, whatever the build was about to do.
+  prepareBuildDir(appDir);
   const wanted = outputPath(appDir, out);
   const paths = outputPaths(wanted, !dev);
   const info = appInfoFor(htmlPath, !dev);
