@@ -17,8 +17,9 @@ import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, relative, resolve } from "node:path";
-import { publicDirOf, type BundleFile } from "./bundle.ts";
+import { dirname, join, relative, resolve } from "node:path";
+import { dirChain, makeChain, placeFileChecked, publicDirOf, type BundleFile } from "./bundle.ts";
+import { copyIntoBuildDir, prepareBuildDir, writeBuildFile } from "./build-dir.ts";
 import { installedPackage, nodeModulesDirs } from "./installed.ts";
 import { findScriptc, PLACEHOLDER_BYTES } from "./scriptc.ts";
 import { PAGE_TABLES_FILE } from "../shared/page-tables.ts";
@@ -858,9 +859,16 @@ export class BuildCache {
 
   /** Copies an entry's executable to `output` and its tables beside the build directory.
    *  The executable is copied rather than linked: a later scriptc build replaces the output,
-   *  and the cache's copy must not be the file it replaces. */
-  restore(entry: CacheEntry, output: string, devData: string | null): void {
-    mkdirSync(dirname(output), { recursive: true });
+   *  and the cache's copy must not be the file it replaces. `appDir` is the app the dev tables
+   *  belong to; without it the dev data file's own directory names it. */
+  restore(entry: CacheEntry, output: string, devData: string | null,
+    appDir: string | null = null): void {
+    // The directory that holds the restored executable is made from the app directory one name at
+    // a time: a link planted on the way is refused rather than followed.
+    const bad = makeChain(dirChain(dirname(output), appDir));
+    if (bad !== null) {
+      throw new Error(`native: refusing to restore ${output}: ${bad.path} is ${bad.link ? "a symbolic link" : "a file"}, not a directory`);
+    }
     // A copy lands in a fresh directory beside the output and is renamed over it: a dev session
     // may still be running the previous executable, and a planted temporary name must not be
     // followed.
@@ -874,34 +882,22 @@ export class BuildCache {
       rmSync(dir, { recursive: true, force: true });
     }
     if (devData !== null && entry.dev && existsSync(join(entry.dir, "dev.json"))) {
-      mkdirSync(dirname(devData), { recursive: true });
-      const devDir = mkdtempSync(join(dirname(devData), ".native-restore-"));
-      try {
-        const temporary = join(devDir, basename(devData));
-        copyFileSync(join(entry.dir, "dev.json"), temporary);
-        renameSync(temporary, devData);
-      } finally {
-        rmSync(devDir, { recursive: true, force: true });
-      }
+      // The dev tables are the build directory's own files: it is checked first, and the copy
+      // lands through a fresh exclusive name, so a link planted at the destination is replaced
+      // rather than written through.
+      copyIntoBuildDir(prepareBuildDir(appDir ?? dirname(dirname(devData))), join(entry.dir, "dev.json"), devData);
     }
   }
 
-  /** Copies an entry's page tables to `dest`, inside a bundle a build is writing. Returns false
+  /** Copies an entry's page tables to `dest`, inside a bundle a build is writing, through the same
+   *  checked writer a fresh or page-only build takes: the tables directory is made from the bundle
+   *  (`root`) one name at a time, a link on the way is refused, and a run that is starting reads
+   *  either the old tables or the new ones because the copy is renamed into place. Returns false
    *  when the entry carries none, as a dev build's doesn't. */
-  restorePage(entry: CacheEntry, dest: string): boolean {
+  restorePage(entry: CacheEntry, dest: string, root: string): boolean {
     const source = join(entry.dir, PAGE_TABLES_FILE);
     if (!existsSync(source)) return false;
-    mkdirSync(dirname(dest), { recursive: true });
-    // A run that is starting may read the file as it lands, so it is renamed into place from a
-    // fresh directory beside it.
-    const dir = mkdtempSync(join(dirname(dest), ".native-restore-"));
-    try {
-      const temp = join(dir, basename(dest));
-      copyFileSync(source, temp);
-      renameSync(temp, dest);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+    placeFileChecked(source, dest, root);
     return true;
   }
 
@@ -971,8 +967,10 @@ export function readLastManifest(appDir: string): Manifest | null {
 /** Writes the manifest for the next build (or dev session) to read. */
 export function writeManifest(appDir: string, files: Manifest): void {
   try {
-    mkdirSync(join(appDir, ".native"), { recursive: true });
-    writeFileSync(manifestPath(appDir), JSON.stringify({ schema: SCHEMA, files: Object.fromEntries(files) }));
+    // The build directory is checked, not written through: a link at `.native` refuses the write
+    // rather than sending the manifest somewhere else.
+    const buildDir = prepareBuildDir(appDir);
+    writeBuildFile(buildDir, manifestPath(appDir), JSON.stringify({ schema: SCHEMA, files: Object.fromEntries(files) }));
   } catch {
     // The manifest only feeds the change report.
   }
@@ -1044,8 +1042,10 @@ export function writeBuildRecord(appDir: string, output: string, record: BuildRe
   }
   outputs[output] = merged;
   try {
-    mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, JSON.stringify({ schema: SCHEMA, outputs }));
+    // As the manifest is: the build directory is checked first, and the record lands through a
+    // fresh exclusive name rather than through a link planted at its name.
+    const buildDir = prepareBuildDir(appDir);
+    writeBuildFile(buildDir, file, JSON.stringify({ schema: SCHEMA, outputs }));
   } catch {
     // The record only feeds the next build's skip.
   }
