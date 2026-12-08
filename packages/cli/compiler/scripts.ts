@@ -1211,8 +1211,11 @@ export function windowVarAliases(text: string): string {
 
 export function windowAliases(text: string, bound: Set<string>, declared: Set<string>): string {
   let out = "";
-  const re = /\bwindow\.([A-Za-z_$][A-Za-z0-9_$]*)\s*=(?!=)/g;
-  for (let m = re.exec(text); m !== null; m = re.exec(text)) {
+  // A name written on the page's own global object, which the scripts of a page reach as a bare
+  // global; comments and strings are not code, so their `window.x = …` is no write.
+  const re = /\b(?:window|self|globalThis)\.([A-Za-z_$][A-Za-z0-9_$]*)\s*=(?!=)/g;
+  const code = codeOnly(text);
+  for (let m = re.exec(code); m !== null; m = re.exec(code)) {
     const name = m[1];
     if (bound.has(name)) continue;
     bound.add(name);
@@ -1223,6 +1226,77 @@ export function windowAliases(text: string, bound: Set<string>, declared: Set<st
   return out;
 }
 
+/** The index of the first character at or after `at` that is not whitespace. */
+function nextCode(code: string, at: number): number {
+  let i = at;
+  while (i < code.length && /\s/.test(code[i])) i++;
+  return i;
+}
+
+/** The index of the bracket that closes the one at `open`, or -1. The text read here has no
+ *  bracket inside a string or a comment, so counting the one pair is enough. */
+function closingBracket(code: string, open: number, openChar: string, closeChar: string): number {
+  let depth = 0;
+  for (let i = open; i < code.length; i++) {
+    if (code[i] === openChar) depth++;
+    else if (code[i] === closeChar && --depth === 0) return i;
+  }
+  return -1;
+}
+
+/** The operators that assign: the compound forms and a bare `=`. A comparison and an arrow are
+ *  neither, so `x == 1`, `x === 1` and `x => 1` write nothing. */
+const ASSIGN_OPS = [">>>=", "**=", "<<=", ">>=", "&&=", "||=", "??=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="];
+function assignsAt(code: string, at: number): boolean {
+  for (const op of ASSIGN_OPS) if (code.startsWith(op, at)) return true;
+  return code[at] === "=" && code[at + 1] !== "=" && code[at + 1] !== ">";
+}
+
+/** The names a parameter list or a binding target gives to variables: `[a, { b, c: d }, ...e]`
+ *  binds `a`, `b`, `d` and `e`. A key before its `:` and a `: type` annotation name nothing. */
+function bindingNames(text: string): string[] {
+  const names: string[] = [];
+  const parts = splitTopLevelText(text, ",");
+  if (parts === null) return names;
+  for (const part of parts) {
+    let piece = part.trim();
+    if (piece.startsWith("...")) piece = piece.slice(3).trim();
+    const at = assignAt(piece);
+    for (const name of patternNames(at < 0 ? piece : piece.slice(0, at)) ?? []) {
+      if (names.indexOf(name) < 0) names.push(name);
+    }
+  }
+  return names;
+}
+
+/** The words whose own parenthesized head follows them: `if (…) {` holds no params. */
+const NO_PARAMS = /^(?:if|for|while|switch|catch|with|function|return|typeof|new|delete|void|in|of|do|else|case|throw|instanceof|yield|await|super|import|class|extends|this|null|true|false|undefined)$/;
+
+/** The index of the `of` or `in` a `for` head is built on, or -1 for its three-clause form. */
+function forSeparator(code: string, from: number, to: number): number {
+  let depth = 0;
+  for (let i = from; i < to; i++) {
+    const c = code[i];
+    if (c === "(" || c === "[" || c === "{") depth++;
+    else if (c === ")" || c === "]" || c === "}") depth--;
+    // A `;` at the head's own depth starts the second clause: the loop counts, so an `in` after it
+    // is the operator and not the head's.
+    else if (depth === 0 && c === ";") return -1;
+    else if (depth === 0 && /[A-Za-z_$]/.test(c) && (i === from || !/[\w$.]/.test(code[i - 1]))) {
+      const word = /^[A-Za-z_$][\w$]*/.exec(code.slice(i, to));
+      if (word !== null && (word[0] === "of" || word[0] === "in")) return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * A scope the scan keeps open: the names declared in it, whether it is a function body (where a
+ * `var` binds), and whether it is a class body (where an unqualified `count = 0` initializes a
+ * field rather than writing the page).
+ */
+type NameScope = { names: Set<string>; fn: boolean; classBody?: boolean };
+
 /**
  * The names a classic script writes without declaring them — `tests = [...]`, which a browser
  * makes a property of the global object. A browser's classic script runs in sloppy mode, where an
@@ -1232,102 +1306,325 @@ export function windowAliases(text: string, bound: Set<string>, declared: Set<st
  * and copies them back onto the window after each script, so a script that reads one by name or
  * through the window sees what the last one wrote.
  *
- * An assignment to a name that is really a local — a parameter, a catch binding, a `var` inside a
- * function — is harmless: the module binding is shadowed there, and the write goes where it did.
+ * An assignment to a name the script declares is harmless: the declaration is in a scope the write
+ * stands in, so the write reaches it. A parameter of the function the write is in, or a local of
+ * that function, is one of those; a local of another function is not, and the write is the page's.
  */
 export function implicitGlobals(text: string, declared: Set<string>, bound: Set<string>): string[] {
+  // Comments and the inside of strings are not code, so a name written in one is no write. The
+  // code a template literal's `${…}` holds is code, and stays.
+  const code = codeOnly(text);
   const names = new Set<string>();
-  // A name this script declares anywhere is one of its own: the write reaches that binding, not
-  // the window, even where the two sit in different scopes of the same script. A parameter counts
-  // too, since `function f(value) { value = 1 }` writes the parameter.
-  const local = new Set<string>();
-  for (const m of text.matchAll(/\b(?:var|let|const|function|class)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g)) local.add(m[1]);
-  for (const m of text.matchAll(/\(([^()]*)\)\s*=>/g)) for (const id of m[1].matchAll(/[A-Za-z_$][A-Za-z0-9_$]*/g)) local.add(id[0]);
-  for (const m of text.matchAll(/\bfunction\b[^(]*\(([^)]*)\)/g)) for (const id of m[1].matchAll(/[A-Za-z_$][A-Za-z0-9_$]*/g)) local.add(id[0]);
-  let afterDecl = false;
-  // Where the last significant token left the scanner: a `/` after one of these starts a regular
-  // expression rather than dividing, and a regex body must not be read as code (its quotes would
-  // otherwise swallow the rest of the text).
+  // A scope the scan keeps open: the names declared in it, whether it is a function body (where a
+  // `var` binds), and whether it is a class body (where `count = 0` gives a field its value).
+  const scopes: NameScope[] = [{ names: new Set<string>(), fn: true }];
+  // Every write, with the scopes open where it stood. Those sets fill as the scan goes, so a write
+  // ahead of a declaration of its scope is covered, as hoisting covers it.
+  const writes: { name: string; scopes: NameScope[] }[] = [];
+  // The params of the function whose body comes next, and whether the group being read is one.
+  let params: NameScope | null = null;
+  let paramGroup: boolean | null = null;
+  // A `{` right after `class …` opens the body, not a block.
+  let classBody = false;
+  // An arrow's expression body runs in the scope of its params until the expression ends, and a
+  // param list is scanned in a scope of its own until its `)`.
+  const expressions: { scope: NameScope; depth: number }[] = [];
+  const lists: { close: number; scope: NameScope | null }[] = [];
+
+  const declare = (name: string, fnScoped: boolean): void => {
+    if (fnScoped) {
+      for (let at = scopes.length - 1; at >= 0; at--) {
+        if (scopes[at].fn) {
+          scopes[at].names.add(name);
+          return;
+        }
+      }
+    }
+    scopes[scopes.length - 1].names.add(name);
+  };
+  // The names a `var`, `let` or `const` statement binds, from the text after its keyword.
+  const declareNames = (at: number, fnScoped: boolean): void => {
+    for (;;) {
+      const from = nextCode(code, at);
+      let end = from;
+      if (code[from] === "{" || code[from] === "[") {
+        const close = closingBracket(code, from, code[from], code[from] === "{" ? "}" : "]");
+        if (close < 0) return;
+        end = close + 1;
+      } else if (/[A-Za-z_$]/.test(code[from] ?? "")) {
+        while (end < code.length && /[\w$]/.test(code[end])) end++;
+      } else return;
+      for (const name of bindingNames(code.slice(from, end))) declare(name, fnScoped);
+      // The initializer ends at the comma that starts the next declarator, or the statement's end.
+      let depth = 0;
+      for (; end < code.length; end++) {
+        const c = code[end];
+        if (c === "(" || c === "[" || c === "{") depth++;
+        else if (c === ")" || c === "]" || c === "}") {
+          if (depth === 0) return;
+          depth--;
+        } else if (depth === 0 && (c === "," || c === ";")) break;
+      }
+      if (code[end] !== ",") return;
+      at = end + 1;
+    }
+  };
+  const write = (name: string): void => {
+    if (name === "" || name === "$") return;
+    // A field initializer written straight in a class body gives the field its value: it is not a
+    // write of the page's, and the copy-back would make one of it.
+    if (scopes[scopes.length - 1].classBody === true) return;
+    writes.push({ name, scopes: scopes.slice() });
+  };
+  // An arrow's expression body keeps its params in scope until the expression ends.
+  const expression = (names: Set<string>): void => {
+    const scope: NameScope = { names, fn: true };
+    scopes.push(scope);
+    expressions.push({ scope, depth: scopes.length });
+  };
+  const endExpressions = (): void => {
+    while (expressions.length > 0 && expressions[expressions.length - 1].depth >= scopes.length) {
+      const last = expressions.pop();
+      if (last !== undefined && scopes[scopes.length - 1] === last.scope) scopes.pop();
+    }
+  };
+
+  // Where the last significant token leaves the scanner: a `/` after one of these starts a regular
+  // expression rather than dividing, and a regex body must not be read as code.
   let prev = "";
   let prevWord = "";
-  const regexAllowed = (): boolean =>
+  const exprStart = (): boolean =>
     prev === "" || "([{,;:=!&|?+-*%^~<>".indexOf(prev) >= 0 ||
     /^(return|typeof|case|in|of|delete|void|throw|new|do|else|yield|await|instanceof)$/.test(prevWord);
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i];
-    if (c === "/" && text[i + 1] === "/") {
-      const nl = text.indexOf("\n", i);
-      i = nl < 0 ? text.length : nl;
-      continue;
-    }
-    if (c === "/" && text[i + 1] === "*") {
-      const end = text.indexOf("*/", i + 2);
-      i = end < 0 ? text.length : end + 1;
-      continue;
-    }
-    if (c === "/" && regexAllowed()) {
+  // A token that ends a value: `a[b] = 1` writes a member of what came before it, not a pattern.
+  const valueEnd = (): boolean =>
+    prev === ")" || prev === "]" || prev === "}" || prev === "'" || prev === '"' || prev === "`" ||
+    (prev === "w" && !/^(?:var|let|const|return|typeof|case|in|of|delete|void|throw|new|else|do|yield|await|instanceof|default)$/.test(prevWord));
+
+  for (let i = 0; i < code.length; i++) {
+    const c = code[i];
+    if (/\s/.test(c)) continue;
+    if (c === "/" && exprStart()) {
       let j = i + 1;
       let inClass = false;
-      for (; j < text.length; j++) {
-        if (text[j] === "\\") {
+      for (; j < code.length; j++) {
+        if (code[j] === "\\") {
           j++;
           continue;
         }
-        if (text[j] === "[") inClass = true;
-        else if (text[j] === "]") inClass = false;
-        else if (text[j] === "/" && !inClass) break;
-        else if (text[j] === "\n" && !inClass) break;
+        if (code[j] === "[") inClass = true;
+        else if (code[j] === "]") inClass = false;
+        else if (code[j] === "/" && !inClass) break;
+        else if (code[j] === "\n" && !inClass) break;
       }
       i = j;
       prev = "w";
       prevWord = "";
-      afterDecl = false;
       continue;
     }
-    if (c === '"' || c === "'" || c === "`") {
-      let j = i + 1;
-      while (j < text.length && text[j] !== c) j += text[j] === "\\" ? 2 : 1;
-      i = j;
-      prev = "w";
-      prevWord = "";
-      afterDecl = false;
-      continue;
-    }
-    if (!/[A-Za-z_$]/.test(c) || (i > 0 && /[\w$]/.test(text[i - 1]))) {
-      if (c !== " " && c !== "\t" && c !== "\n" && c !== "\r") {
-        prev = c === ")" || c === "]" ? c : c;
-        prevWord = "";
+    if (c === "+" || c === "-") {
+      if (code[i + 1] === c) {
+        // A prefix `++x` or `--x` writes the name after it; the postfix form writes the one before.
+        if (exprStart()) {
+          const from = nextCode(code, i + 2);
+          let end = from;
+          while (end < code.length && /[\w$]/.test(code[end])) end++;
+          if (end > from) write(code.slice(from, end));
+        }
+        i++;
       }
-      afterDecl = false;
+      prev = c;
+      prevWord = "";
       continue;
     }
-    let j = i;
-    while (j < text.length && /[\w$]/.test(text[j])) j++;
-    const name = text.slice(i, j);
-    const qualified = i > 0 && text[i - 1] === ".";
-    i = j - 1;
+    if (c === "{") {
+      const close = closingBracket(code, i, "{", "}");
+      const after = close < 0 ? -1 : nextCode(code, close + 1);
+      // `({ a, b: c } = …)` binds `a` and `c`; an object literal is not followed by an `=`.
+      if (close >= 0 && after >= 0 && code[after] === "=" && code[after + 1] !== "=" &&
+        code[after + 1] !== ">" && (prev === "(" || prev === "[" || prev === "," || prev === "=" || prev === ":")) {
+        for (const name of bindingNames(code.slice(i, close + 1))) write(name);
+      }
+      if (classBody) {
+        // The class body's own scope: a field initializer here gives the field its value.
+        scopes.push({ names: new Set<string>(), fn: false, classBody: true });
+        classBody = false;
+        params = null;
+      } else {
+        scopes.push(params === null ? { names: new Set<string>(), fn: false } : params);
+        params = null;
+      }
+      prev = "{";
+      prevWord = "";
+      continue;
+    }
+    if (c === "}") {
+      if (scopes.length > 1) scopes.pop();
+      params = null;
+      endExpressions();
+      prev = "}";
+      prevWord = "";
+      continue;
+    }
+    if (c === "[") {
+      const close = closingBracket(code, i, "[", "]");
+      const after = close < 0 ? -1 : nextCode(code, close + 1);
+      // `[a, b] = …` binds what the pattern names; `a[b] = …` writes a member.
+      if (close >= 0 && after >= 0 && code[after] === "=" && code[after + 1] !== "=" &&
+        code[after + 1] !== ">" && !valueEnd()) {
+        for (const name of bindingNames(code.slice(i, close + 1))) write(name);
+      }
+      prev = "[";
+      prevWord = "";
+      continue;
+    }
+    if (c === "(") {
+      const close = closingBracket(code, i, "(", ")");
+      const after = close < 0 ? -1 : nextCode(code, close + 1);
+      const arrow = after >= 0 && code[after] === "=" && code[after + 1] === ">";
+      // `m(a) { … }` and `m(a): T { … }` hold a method's params; `if (…)` and a call do not.
+      const method = !arrow && after >= 0 && (code[after] === "{" || code[after] === ":") &&
+        /[\w$]/.test(code[i - 1] ?? "") && !NO_PARAMS.test(prevWord);
+      let isParams = paramGroup !== null;
+      let fnScoped = paramGroup === true;
+      if (paramGroup === null && arrow) {
+        isParams = true;
+        fnScoped = true;
+      } else if (paramGroup === null && method) {
+        isParams = true;
+        fnScoped = true;
+      }
+      if (close >= 0 && isParams) {
+        const names = new Set(bindingNames(code.slice(i + 1, close)));
+        // A default runs with the params in scope: `a = (b = 1)` gives `a` its value and writes `b`
+        // to the page, so the list is scanned here and its scope ends with its `)`.
+        if (!arrow || code[nextCode(code, after + 2)] === "{") {
+          const list: NameScope = { names, fn: false };
+          scopes.push(list);
+          lists.push({ close, scope: list });
+          params = { names, fn: fnScoped };
+        } else {
+          // An expression body keeps its params in scope until the expression ends.
+          lists.push({ close, scope: null });
+          expression(names);
+        }
+      } else {
+        params = null;
+      }
+      paramGroup = null;
+      prev = "(";
+      prevWord = "";
+      continue;
+    }
+    if (!/[A-Za-z_$]/.test(c) || (i > 0 && /[\w$]/.test(code[i - 1]))) {
+      // The `)` of a param list ends its own scope: an expression body of that arrow keeps going,
+      // so the list's `)` ends no expression of its own.
+      let listEnd = false;
+      if (lists.length > 0 && lists[lists.length - 1].close === i) {
+        const list = lists.pop();
+        listEnd = true;
+        if (list !== undefined && list.scope !== null && scopes[scopes.length - 1] === list.scope) scopes.pop();
+      }
+      if (!listEnd && (c === "," || c === ";" || c === ")" || c === "]" || c === "}")) endExpressions();
+      if (c === ";") params = null;
+      prev = c;
+      prevWord = "";
+      continue;
+    }
+    let end = i;
+    while (end < code.length && /[\w$]/.test(code[end])) end++;
+    const name = code.slice(i, end);
+    // A member write is one however the dot is spaced: `obj\n  .prop = 1` writes `prop` of `obj`.
+    const qualified = (i > 0 && code[i - 1] === ".") || prev === ".";
+    const afterColon = prev === ":";
+    i = end - 1;
+    const at = nextCode(code, end);
     prev = "w";
     prevWord = name;
-    if (afterDecl || qualified) {
-      afterDecl = false;
+    if (name === "var") {
+      declareNames(end, true);
       continue;
     }
-    let k = j;
-    while (k < text.length && (text[k] === " " || text[k] === "\t")) k++;
-    const eq = text[k] === "=" && text[k + 1] !== "=" && text[k + 1] !== ">";
-    const compound = /^[-+*/%]$/.test(text[k]) && text[k + 1] === "=";
-    const inc = (text[k] === "+" || text[k] === "-") && text[k + 1] === text[k];
-    if (!eq && !compound && !inc) {
-      afterDecl = name === "var" || name === "let" || name === "const" || name === "function" || name === "class";
+    if (name === "let" || name === "const") {
+      declareNames(end, false);
       continue;
     }
-    // A window event handler property is the window's own even when WINDOW_OWNED doesn't list
-    // it: classicGlobals rewrites the script's `onload = …` to `window.onload = …`, so a module
+    if (name === "function") {
+      let k = at;
+      if (code[k] === "*") k = nextCode(code, k + 1);
+      if (/[A-Za-z_$]/.test(code[k] ?? "")) {
+        let e = k;
+        while (e < code.length && /[\w$]/.test(code[e])) e++;
+        declare(code.slice(k, e), false);
+      }
+      paramGroup = true;
+      continue;
+    }
+    if (name === "catch") {
+      paramGroup = false;
+      continue;
+    }
+    if (name === "class") {
+      if (/[A-Za-z_$]/.test(code[at] ?? "") && !/^extends\b/.test(code.slice(at, at + 20))) {
+        let e = at;
+        while (e < code.length && /[\w$]/.test(code[e])) e++;
+        declare(code.slice(at, e), false);
+      }
+      classBody = true;
+      continue;
+    }
+    if (name === "for") {
+      const close = code[at] === "(" ? closingBracket(code, at, "(", ")") : -1;
+      const sep = close < 0 ? -1 : forSeparator(code, at + 1, close);
+      if (sep >= 0) {
+        // `for (x of …)` and `for (x in …)` write the name they stand on. With a declaration the
+        // loop binds it, and the head holds no other assignment.
+        const decl = /^\s*(var|let|const)\s+/.exec(code.slice(at + 1, close));
+        const from = decl === null ? at + 1 : at + 1 + decl[0].length;
+        for (const one of bindingNames(code.slice(from, sep))) {
+          if (decl === null) write(one);
+          else declare(one, decl[1] === "var");
+        }
+        i = close;
+        prev = ")";
+        prevWord = "";
+      }
+      continue;
+    }
+    // A one-identifier arrow binds its identifier: `x => { x = 1 }` writes the param.
+    if (code[at] === "=" && code[at + 1] === ">") {
+      const names = new Set([name]);
+      if (code[nextCode(code, at + 2)] === "{") params = { names, fn: true };
+      else expression(names);
+      continue;
+    }
+    if (qualified) continue;
+    // A `: type` inside a param list names a type: `a: number = 1` writes `a` alone.
+    if (afterColon && lists.length > 0) continue;
+    if (assignsAt(code, at)) write(name);
+    else if ((code[at] === "+" || code[at] === "-") && code[at + 1] === code[at]) write(name);
+  }
+
+  const skip = new Set<string>();
+  for (const w of writes) {
+    const name = w.name;
+    if (names.has(name) || skip.has(name)) continue;
+    // A window event handler property is the window's own even when WINDOW_OWNED doesn't list it:
+    // classicGlobals rewrites the script's `onload = …` to `window.onload = …`, so a module
     // binding for the name would stay undefined and the copy-back would wipe the handler.
-    if (!RESERVED.has(name) && !WINDOW_OWNED.has(name) && WINDOW_HANDLERS.indexOf(name) < 0 &&
-      !declared.has(name) && !local.has(name) && !bound.has(name)) {
-      if (!GLOBALS.some((g) => g.values.indexOf(name) >= 0)) names.add(name);
+    if (RESERVED.has(name) || WINDOW_OWNED.has(name) || WINDOW_HANDLERS.indexOf(name) >= 0 ||
+      declared.has(name) || bound.has(name) || GLOBALS.some((g) => g.values.indexOf(name) >= 0)) {
+      skip.add(name);
+      continue;
     }
+    let covered = false;
+    for (const scope of w.scopes) {
+      if (scope.names.has(name)) {
+        covered = true;
+        break;
+      }
+    }
+    if (!covered) names.add(name);
   }
   return [...names];
 }

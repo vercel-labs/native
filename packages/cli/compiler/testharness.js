@@ -81,10 +81,22 @@ function __hRun(t, fn, args) {
   __hCurrent = t;
   // A test's function runs with the test as `this`, so `this.add_cleanup(...)` works, as in the
   // real harness. A step function registered as a listener gets the listener's own arguments (the
-  // event); a test function gets the test.
+  // event); a test function gets the test. A step registered with no function at all runs nothing
+  // and still finishes its test, as `onload = t.step_func_done()` asks. A callable without
+  // Function.prototype.call, as scriptc can compile one, runs as a plain call.
   try {
-    if (args === undefined) fn.call(t, t);
-    else fn.apply(t, args);
+    if (fn === undefined || fn === null) {
+      // Nothing to run.
+    } else if (typeof fn.call === "function") {
+      if (args === undefined) fn.call(t, t);
+      else fn.apply(t, args);
+    } else if (args === undefined) {
+      fn(t);
+    } else if (typeof fn.apply === "function") {
+      fn.apply(t, args);
+    } else {
+      fn(t);
+    }
   } catch (e) { t._fail(e); }
   __hCurrent = prev;
 }
@@ -397,11 +409,16 @@ function test_timeout() { return 10000; }
 function test_set_timeout(ms) { void ms; }
 function step_timeout(fn, ms) { setTimeout(fn, ms === undefined ? 0 : ms); return 0; }
 
+// The listener a page or a WPT utility registers on an object for one event, in the bubbling phase.
+function on_event(object, event, callback) {
+  object.addEventListener(event, callback, false);
+}
+
 // A completion function a page may hand to an event listener or a timer: run, then finish the test.
 function step_func(fn) {
   return function () {
     if (__hCurrent !== null) __hRun(__hCurrent, fn, arguments);
-    else fn.apply(this, arguments);
+    else if (fn !== undefined && fn !== null) fn.apply(this, arguments);
   };
 }
 function step_func_done(fn) {
@@ -424,14 +441,22 @@ function test(fn, name) {
   return t;
 }
 
-function async_test(fn, name) {
-  // WPT's form also allows async_test("name") when the test is driven by a listener it
-  // registers later, so a string first argument is the name and there is no test function.
-  if (typeof fn !== "function" && fn !== undefined && fn !== null) {
-    name = fn;
+function async_test(fn, name, properties) {
+  // WPT's forms: async_test(test_fn, "name", {timeout}) when a function starts the test,
+  // async_test("name") and async_test("name", {timeout}) when a listener the test registers later
+  // drives it, and async_test(undefined, "name") for the same with the function slot left empty.
+  if (typeof fn !== "function") {
+    if (typeof name === "object" && name !== null) {
+      properties = name;
+      name = fn;
+    } else if (fn !== undefined && fn !== null) {
+      properties = name;
+      name = fn;
+    }
     fn = undefined;
   }
-  var t = __hTest(name === undefined ? ((fn !== undefined && fn !== null && fn.name) || "async_test") : String(name), false);
+  var optional = properties !== undefined && properties !== null && properties.optional === true;
+  var t = __hTest(name === undefined ? ((fn !== undefined && fn !== null && fn.name) || "async_test") : String(name), optional);
   __hPending++;
   if (fn !== undefined && fn !== null) __hRun(t, fn);
   return t;
@@ -547,6 +572,60 @@ function assert_array_equals(a, b, message) {
   if (ok) for (var i = 0; i < a.length; i++) if (!__hSame(a[i], b[i])) { ok = false; break; }
   if (!ok) __hFail("assert_array_equals", a, b, message);
 }
+function assert_array_approx_equals(actual, expected, epsilon, message) {
+  if (actual === null || actual === undefined || expected === null || expected === undefined ||
+    actual.length !== expected.length) {
+    __hFail("assert_array_approx_equals", actual, expected, message);
+    return;
+  }
+  for (var i = 0; i < actual.length; i++) {
+    // A missing element, or one that isn't a number, is not within any epsilon of its pair.
+    if (typeof actual[i] !== "number" || !(Math.abs(actual[i] - expected[i]) <= epsilon)) {
+      __hFail("assert_array_approx_equals", actual[i], expected[i], message);
+      return;
+    }
+  }
+}
+// The value has to match one of the expected ones: an assertion that fails its trial marks nothing,
+// so a later trial still passes the test. WPT's version reads the same way, through a throw. The
+// arguments after the expected ones go to each trial, as `assert_any(assert_approx_equals, v, [a],
+// epsilon, message)` passes them.
+function assert_any(assert_func, actual, expected_array) {
+  var extra = [];
+  for (var k = 3; k < arguments.length; k++) extra.push(arguments[k]);
+  // Outside a step the assertion still belongs to the page's single test, as WPT's harness has it.
+  var t = __hCurrent !== null ? __hCurrent : __hImplicitTest;
+  var real = t === null ? null : t._fail;
+  var failed = false;
+  var passed = false;
+  if (t !== null) t._fail = function () { failed = true; };
+  try {
+    for (var i = 0; i < expected_array.length; i++) {
+      failed = false;
+      try {
+        assert_func.apply(null, [actual, expected_array[i]].concat(extra));
+      } catch (e) {
+        failed = true;
+      }
+      if (!failed) {
+        passed = true;
+        break;
+      }
+    }
+  } finally {
+    if (t !== null) t._fail = real;
+  }
+  if (!passed) {
+    var message;
+    for (var j = extra.length - 1; j >= 0; j--) {
+      if (typeof extra[j] === "string") {
+        message = extra[j];
+        break;
+      }
+    }
+    __hFail("assert_any", actual, expected_array, message);
+  }
+}
 function assert_object_equals(a, b, message) {
   if (format_value(a) !== format_value(b)) __hFail("assert_object_equals", a, b, message);
 }
@@ -589,6 +668,19 @@ function assert_does_not_throw(fn, message) {
   try { fn(); } catch (e) { __hFail("assert_does_not_throw", String(e), "no exception", message); }
 }
 function assert_idl_attribute(obj, name, message) { if (!(name in obj)) __hFail("assert_idl_attribute", name, "a member", message); }
+// The property has to come from the prototype chain, not from the object itself.
+function assert_inherits(object, property_name, message) {
+  // A primitive has no prototype chain to look through, and `"x" in 42` throws where this asserts.
+  if ((typeof object !== "object" || object === null) && typeof object !== "function") {
+    __hFail("assert_inherits", object, "an object", message);
+    return;
+  }
+  if (Object.prototype.hasOwnProperty.call(object, property_name)) {
+    __hFail("assert_inherits", property_name, "a property of the prototype chain", message);
+    return;
+  }
+  if (!(property_name in object)) __hFail("assert_inherits", property_name, "an inherited property", message);
+}
 function assert_own_property(obj, name, message) {
   if (!Object.prototype.hasOwnProperty.call(obj, name)) __hFail("assert_own_property", name, "an own property", message);
 }
@@ -639,6 +731,15 @@ function generate_tests(make_test, tests) {
     var args = row.slice(1);
     test(function () { make_test.apply(null, args); }, String(row[0]));
   }
+}
+// WPT's subset utility: a query string can select the tests that carry one key. A page here runs
+// every test, so the key names the subset and the call runs the test it was given.
+function subsetTestByKey(key, testFunc) {
+  void key;
+  if (typeof testFunc !== "function") return null;
+  var args = [];
+  for (var i = 2; i < arguments.length; i++) args.push(arguments[i]);
+  return testFunc.apply(null, args);
 }
 function garbageCollect() { }
 
