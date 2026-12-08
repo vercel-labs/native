@@ -21,6 +21,8 @@ import { absolutePosition } from "./layout/geometry.ts";
 import { hostDamageReference, hostFrameListWhole, hostPresent, hostPresentRegion, hostUpdateOpacity, hostUpdateTransform, hostVerifyDamage } from "./host.ts";
 import { damageVerify } from "./paint-damage.ts";
 import { LAYER_TRANSFORM, willChangeBits } from "./layers.ts";
+import { clearAutoLayers, forgetAutoLayers, isAutoLayer, noteAutoLayer } from "./auto-layers.ts";
+import { autoLayerDetach } from "./auto-layer-detach.ts";
 
 /** Bit flags for what the last paint recorded for an element. */
 const RECORDED_TRANSFORM = 1;
@@ -94,46 +96,39 @@ class Recorded {
   w: number = 0;
   h: number = 0;
   m: number[] | null = null;
+  /** Whether the paint gave this box a backdrop filter, whose kept filtered backdrop must be
+   *  filtered again when the box's alpha changes (a composite can't fade the pixels behind it). */
+  backdrop: boolean = false;
+  /** The alpha the paint recorded for that backdrop group. */
+  backdropAlpha: number = 1;
 }
 const recorded = new Map<Node, Recorded>();
-
-/**
- * Elements promoted to a layer because their transform is written from script, without
- * `will-change`. The paint gives them a layer wrapper and an identity transform command, so the
- * frames after the promotion edit that command and composite the layer instead of painting the
- * page. A filtered box keeps its rasterized result with it (the blur is rastered once), and a
- * transform-only frame moves that picture, as a composited layer does in Chrome.
- *
- * Promotion happens on the write that finds the box already transformed — the box has moved at
- * least once, so it is a repeated change, not a one-off style write. The promotion paint is full:
- * the page's display list gains a layer, which a damage-limited paint can't describe. `isAutoLayer`
- * is what the paint reads when it decides whether a box paints through a layer.
- */
-const autoLayers = new Set<Node>();
-
-export function isAutoLayer(el: Node): boolean {
-  return autoLayers.has(el);
-}
-
-/** Forgets the promoted layers (a new page's nodes are gone). */
-export function clearAutoLayers(): void {
-  autoLayers.clear();
-}
 
 /**
  * Promotes `el` to a composited layer for its scripted transform. Answers true when it promoted
  * it now; the caller then lets the frame paint, which records the layer. Inline boxes have no
  * layer of their own, and `will-change: transform` boxes are layered by the paint already.
+ *
+ * The promotion is remembered by identity in auto-layers.ts, which drops it when the element's
+ * subtree leaves the document; the paint reads `isAutoLayer` when it decides whether a box paints
+ * through a layer, and a filtered box keeps its rasterized result with it, so a transform-only
+ * frame moves that picture as a composited layer does in Chrome.
  */
 export function promoteTransformLayer(el: Node): boolean {
-  if (autoLayers.has(el)) return false;
+  if (isAutoLayer(el)) return false;
   if (!(el instanceof Element) || !recorded.has(el)) return false;
   if (display(el) === P.D_INLINE) return false;
   if ((willChangeBits(el) & LAYER_TRANSFORM) !== 0) return false;
-  autoLayers.add(el);
+  noteAutoLayer(el);
   markFullPaint("promote-transform");
   return true;
 }
+
+// A subtree that leaves the document takes its promoted layers with it.
+autoLayerDetach.fn = (removed) => forgetAutoLayers(removed);
+
+export { clearAutoLayers, isAutoLayer };
+
 /** Elements whose compositor properties moved since the last painted frame, in frame order. */
 const pendingList: Node[] = [];
 const pendingSet = new Map<Node, boolean>();
@@ -359,6 +354,14 @@ export function noteTransform(el: Node, index: number, x: number, y: number, m: 
   r.m = [m[0], m[1], m[2], m[3], m[4], m[5]];
 }
 
+/** The paint recorded a backdrop-filter group's alpha for the element: an alpha change then
+ *  paints the box (the kept filtered backdrop can't be faded with the box's own content). */
+export function noteBackdropAlpha(el: Node, alpha: number): void {
+  const r = recordFor(el);
+  r.backdrop = true;
+  r.backdropAlpha = alpha;
+}
+
 /** The paint pass recorded the element's opacity group, as the command at `index`. */
 export function noteOpacity(el: Node, index: number): void {
   const r = recordFor(el);
@@ -454,6 +457,9 @@ export function compositeFrame(): boolean {
     if (group !== ((bits & RECORDED_OPACITY) !== 0)) return fallback();
     if (group) {
       const alpha = el.sv[P.P_OPACITY];
+      // A backdrop filter's kept result is the page behind the box, and fading the box's own
+      // contents can't fade that: an alpha change paints the box again.
+      if (rec.backdrop && alpha !== rec.backdropAlpha) return fallback();
       if (!hasT) compositeDamage.rects.push([rec.x, rec.y, rec.w, rec.h]);
       for (let k = 0; k < rec.opacities.length; k++) {
         if (hostUpdateOpacity(rec.opacities[k], alpha) === 0) return fallback();
