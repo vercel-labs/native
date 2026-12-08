@@ -4701,6 +4701,13 @@ function fireFullscreenChange(): void {
   dispatch(ev, document);
 }
 
+/** Fires fullscreenerror at an element whose request the window refused, as a browser does: the
+ *  event bubbles to the document, cannot be cancelled, and crosses shadow boundaries. */
+function fireFullscreenError(el: Element): void {
+  const ev = trusted(new Event("fullscreenerror", { bubbles: true, cancelable: false, composed: true }));
+  dispatch(ev, el);
+}
+
 /** Leaves fullscreen, as Escape or the menu's role does; the window goes back to its frame. */
 export function exitFullscreenDocument(): Promise<void> {
   if (fullscreenEl === null) return Promise.resolve();
@@ -4822,6 +4829,14 @@ export class Element extends Node {
    */
   requestFullscreen(): Promise<void> {
     if (fullscreenEl === this) return Promise.resolve();
+    // A browser grants fullscreen only during a user gesture, and only to an element in the
+    // document: anything else is refused with a TypeError and a fullscreenerror at the element.
+    if (!hasTransientActivation() || !this.isConnected) {
+      fireFullscreenError(this);
+      return Promise.reject(new TypeError("Failed to execute 'requestFullscreen' on 'Element': Fullscreen request denied."));
+    }
+    // The gesture the call used is spent, as a browser's transient activation is.
+    consumeUserActivation();
     fullscreenEl = this;
     hostWindowFullscreen(1);
     fireFullscreenChange();
@@ -8479,7 +8494,7 @@ export function runClickDefault(target: Node, user: boolean = false): void {
   let link: Node | null = target;
   while (link !== null && !(link instanceof HTMLAnchorElement)) link = link.parentNode;
   if (link !== null && link.hasAttribute("href")) {
-    followLinkHook(link.getAttribute("href") ?? "", link.getAttribute("target"));
+    followLinkHook(link.getAttribute("href") ?? "", link.getAttribute("target"), link.getAttribute("rel"));
     return;
   }
   // A menuitem's command is its click's default action, as an invoker's: the command event goes

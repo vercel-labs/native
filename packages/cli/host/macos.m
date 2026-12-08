@@ -9434,9 +9434,10 @@ void host_open(double width, double height, const uint8_t *title, size_t title_l
     g_opener_id = opener_env != NULL && opener_env[0] != '\0' ? (int32_t)atoi(opener_env) : 0;
     const char *win_name = getenv("NATIVE_WINDOW_NAME");
     g_win_name = win_name != NULL ? [NSString stringWithUTF8String:win_name] : @"";
-    if (g_opener_id != 0) {
-      [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-      // The opener hands this window a pipe each way on fds 3 and 4 (see spawn_window).
+    if (g_opener_id != 0) [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    // A window the app opened is handed a pipe each way on fds 3 and 4 (see spawn_window); it
+    // starts whether or not it has an opener, so its end of file says when the opener is gone.
+    if (id_env != NULL && id_env[0] != '\0') {
       if (fcntl(3, F_GETFD) != -1) {
         g_parent_read = 3;
         fcntl(3, F_SETFL, fcntl(3, F_GETFL) | O_NONBLOCK);
@@ -10692,20 +10693,26 @@ static void handle_message_line(char *line) {
   route_message(to, from, json);
 }
 
-/** Reads what a pipe holds, hands over its complete lines, and keeps the rest for next time. */
-static void read_pipe(int fd, char **buf, size_t *len, size_t *cap) {
-  if (fd < 0) return;
+/** Reads what a pipe holds, hands over its complete lines, and keeps the rest for next time.
+ *  Returns 1 at end of file: no process holds the writing end any more. */
+static int read_pipe(int fd, char **buf, size_t *len, size_t *cap) {
+  if (fd < 0) return 0;
+  int eof = 0;
   char chunk[4096];
   for (;;) {
     ssize_t n = read(fd, chunk, sizeof(chunk));
-    if (n <= 0) break;
+    if (n == 0) {
+      eof = 1;
+      break;
+    }
+    if (n < 0) break;
     while (*len + (size_t)n > *cap) {
       size_t next = *cap == 0 ? 8192 : *cap * 2;
       char *grown = (char *)realloc(*buf, next);
       if (grown == NULL) {
         *len = 0;
         *cap = 0;
-        return;
+        return 0;
       }
       *buf = grown;
       *cap = next;
@@ -10725,10 +10732,16 @@ static void read_pipe(int fd, char **buf, size_t *len, size_t *cap) {
     memmove(*buf, *buf + start, *len - start);
     *len -= start;
   }
+  return eof;
 }
 
 static void pump_messages(void) {
-  read_pipe(g_parent_read, &g_parent_buf, &g_parent_len, &g_parent_cap);
+  if (read_pipe(g_parent_read, &g_parent_buf, &g_parent_len, &g_parent_cap)) {
+    // The window that opened this one is gone, so this one ends with it: the process must not
+    // outlive its opener and hold its parent's output open.
+    g_parent_read = -1;
+    g_quit = 1;
+  }
   for (int i = 0; i < g_child_count; i++) {
     if (g_children[i].open) read_pipe(g_children[i].read_fd, &g_children[i].buf, &g_children[i].buf_len, &g_children[i].buf_cap);
   }
@@ -10783,6 +10796,26 @@ static NSString *feature_value(NSString *features, NSString *name) {
   return nil;
 }
 
+/** Whether a window-features string turns `feature` on, as HTML parses a boolean feature: the
+ *  name alone, an empty value, "yes" or "true", or a number that is not zero. */
+static BOOL feature_on(NSString *features, NSString *feature) {
+  NSCharacterSet *separators = [NSCharacterSet characterSetWithCharactersInString:@", \t\n\r\f"];
+  NSString *want = feature.lowercaseString;
+  for (NSString *part in [features componentsSeparatedByCharactersInSet:separators]) {
+    NSString *token = part.lowercaseString;
+    if ([token isEqualToString:want]) return YES;
+    NSString *prefix = [want stringByAppendingString:@"="];
+    if (![token hasPrefix:prefix]) continue;
+    NSString *value = [token substringFromIndex:prefix.length];
+    if ([value isEqualToString:@""] || [value isEqualToString:@"yes"] || [value isEqualToString:@"true"]) return YES;
+    NSScanner *scanner = [NSScanner scannerWithString:value];
+    double number = 0;
+    if ([scanner scanDouble:&number] && scanner.isAtEnd) return number != 0;
+    return NO;
+  }
+  return NO;
+}
+
 /** Opens a window: the same executable, at its own address, talking to this one over pipes. */
 static int32_t spawn_window(NSString *route, NSString *name, NSString *features) {
   char exe[PATH_MAX];
@@ -10829,6 +10862,7 @@ static int32_t spawn_window(NSString *route, NSString *name, NSString *features)
     if ([pair hasPrefix:@"NATIVE_STEPS="] || [pair hasPrefix:@"NATIVE_SNAPSHOT="] ||
         [pair hasPrefix:@"NATIVE_WINDOW_URL="] || [pair hasPrefix:@"NATIVE_WINDOW_NAME="] ||
         [pair hasPrefix:@"NATIVE_WINDOW_ID="] || [pair hasPrefix:@"NATIVE_WINDOW_OPENER="] ||
+        [pair hasPrefix:@"NATIVE_WINDOW_OPENER_NAME="] ||
         [pair hasPrefix:@"NATIVE_WINDOW_OPTIONS="] || [pair hasPrefix:@"NATIVE_WINDOW_WIDTH="] ||
         [pair hasPrefix:@"NATIVE_WINDOW_HEIGHT="]) {
       continue;
@@ -10854,7 +10888,15 @@ static int32_t spawn_window(NSString *route, NSString *name, NSString *features)
     [options appendFormat:@"y=%@", top];
   }
   [env addObject:[NSString stringWithFormat:@"NATIVE_WINDOW_ID=%d", child_id]];
-  [env addObject:[NSString stringWithFormat:@"NATIVE_WINDOW_OPENER=%d", g_win_id]];
+  // A window opened with noopener (noreferrer implies it) has no opener to reach.
+  BOOL withOpener = !feature_on(features, @"noopener") && !feature_on(features, @"noreferrer");
+  if (withOpener) {
+    [env addObject:[NSString stringWithFormat:@"NATIVE_WINDOW_OPENER=%d", g_win_id]];
+    const char *openerName = getenv("NATIVE_WINDOW_NAME");
+    if (openerName != NULL && openerName[0] != '\0') {
+      [env addObject:[NSString stringWithFormat:@"NATIVE_WINDOW_OPENER_NAME=%s", openerName]];
+    }
+  }
   [env addObject:[NSString stringWithFormat:@"NATIVE_WINDOW_URL=%@", route]];
   [env addObject:[NSString stringWithFormat:@"NATIVE_WINDOW_NAME=%@", name]];
   [env addObject:[NSString stringWithFormat:@"NATIVE_WINDOW_OPTIONS=%@", options]];
@@ -10890,7 +10932,8 @@ static int32_t spawn_window(NSString *route, NSString *name, NSString *features)
   w->write_fd = to_child[1];
   w->read_fd = from_child[0];
   w->open = 1;
-  snprintf(w->name, sizeof(w->name), "%s", name.UTF8String == NULL ? "" : name.UTF8String);
+  // A noopener window keeps its name for its own page, but this page can't reach it by name.
+  snprintf(w->name, sizeof(w->name), "%s", withOpener && name.UTF8String != NULL ? name.UTF8String : "");
   return child_id;
 }
 
@@ -10916,7 +10959,9 @@ int32_t host_window_open(const uint8_t *url, size_t n, const uint8_t *name, size
     NSString *route = str_from(url, n);
     NSString *wanted = str_from(name, name_len);
     NSString *featureText = str_from(features, features_len);
-    if (wanted.length > 0) {
+    // noopener always opens a fresh context, even under a name it is given.
+    BOOL fresh = feature_on(featureText, @"noopener") || feature_on(featureText, @"noreferrer");
+    if (!fresh && wanted.length > 0) {
       for (int i = 0; i < g_child_count; i++) {
         if (g_children[i].open && strcmp(g_children[i].name, wanted.UTF8String == NULL ? "" : wanted.UTF8String) == 0) {
           NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:g_children[i].pid];

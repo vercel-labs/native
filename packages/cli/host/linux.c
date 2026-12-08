@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <setjmp.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -21,7 +22,10 @@
 #include <strings.h>
 #include "svg-filter.h"
 #include "premultiply.h"
+#include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/select.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1740,6 +1744,16 @@ static int ax_take_action(void);
 /** Publishes the application on the accessibility bus, with no page under it until one is asked for. */
 static void ax_connect(void);
 
+/** Joins the pipe to the window that opened this one, when this run is an opened window. */
+static void connect_parent(void);
+/** Drains the messages from the opener and the windows this one opened into the event queue. */
+static void pump_messages(void);
+static int take_message(void);
+/** Reports a window this one opened that has exited, as EV_WINDOWCLOSED. */
+static int check_children(void);
+/** Waits for something to arrive on the message pipes, or for `timeout` to pass. */
+static void wait_for_messages(double timeout);
+
 static double g_view_w = 0, g_view_h = 0;
 /** The window's own size, which its frame reports; the view fills it here. */
 static double g_win_w = 0, g_win_h = 0;
@@ -1773,11 +1787,20 @@ static void ax_set_title(const uint8_t *title, size_t title_len) {
 }
 
 void host_open(double width, double height, const uint8_t *title, size_t title_len) {
+  // A window this one opened is gone: writing to its message pipe must not end this process.
+  signal(SIGPIPE, SIG_IGN);
   if (title_len >= sizeof(g_title)) title_len = sizeof(g_title) - 1;
   memcpy(g_title, title, title_len);
   g_title[title_len] = '\0';
   const char *id = getenv("NATIVE_WINDOW_ID");
   if (id != NULL) g_win_id = (int32_t)strtol(id, NULL, 10);
+  if (id != NULL && id[0] != '\0') {
+    // This process is a window another one opened: it ends when that window ends, even if the
+    // window had no chance to end it itself.
+    prctl(PR_SET_PDEATHSIG, SIGTERM);
+    if (getppid() == 1) _exit(0);
+  }
+  connect_parent();
   g_view_w = g_win_w = clamp_content(width, g_min_w, g_max_w);
   g_view_h = g_win_h = clamp_content(height, g_min_h, g_max_h);
   ax_set_title(title, title_len);
@@ -1823,18 +1846,32 @@ int32_t host_gl_window(void) { return 0; }
  *  this runs inside a modal loop, where pumping would take input the loop still needs. */
 int32_t host_next_event(void) {
   if (ax_take_action()) return EV_AXACTION;
+  pump_messages();
+  if (take_message()) return EV_MESSAGE;
+  if (check_children()) return EV_WINDOWCLOSED;
   return take_event();
 }
 
 int32_t host_poll(double timeout, void (*tick)(void)) {
-  (void)timeout;
   // A headless host has no window and so no modal loop to run frames from: it never ticks.
   (void)tick;
   // Whatever assistive clients asked for arrives on the bus: an event, or an action on a node.
   if (g_ax_bus != NULL) dbus_connection_read_write_dispatch(g_ax_bus, 0);
   // A client's action goes to the runtime first, one per poll, in the order it came.
   if (ax_take_action()) return EV_AXACTION;
-  return take_event();
+  pump_messages();
+  if (take_message()) return EV_MESSAGE;
+  if (check_children()) return EV_WINDOWCLOSED;
+  int32_t ev = take_event();
+  if (ev != EV_NONE) return ev;
+  if (timeout > 0) {
+    wait_for_messages(timeout);
+    pump_messages();
+    if (take_message()) return EV_MESSAGE;
+    if (check_children()) return EV_WINDOWCLOSED;
+    return take_event();
+  }
+  return EV_NONE;
 }
 double host_view_width(void) { return g_view_w; }
 double host_view_height(void) { return g_view_h; }
@@ -1955,29 +1992,287 @@ static double g_win_x = 0, g_win_y = 0;
 static int32_t g_fullscreen = 0;
 static int32_t g_hidden = 0;
 
-/** The windows this one opened, by the name a link's target or window.open gave them. */
+/** A window this one opened: the same executable, at its own address, in its own process. The
+ *  pipes carry messages both ways, so a page reaches its opener and the windows it opened. */
+#define MAX_CHILDREN 16
+
 typedef struct {
   int32_t id;
-  char name[128];
+  pid_t pid;
+  int write_fd; // this process to the child
+  int read_fd;  // the child to this process
   int open;
-} OpenedWindow;
-static OpenedWindow g_opened[32];
-static int g_opened_count = 0;
+  char name[128];
+  char *buf;
+  size_t buf_len, buf_cap;
+} ChildWindow;
+
+static ChildWindow g_children[MAX_CHILDREN];
+static int g_child_count = 0;
+/** The next id a window this one opens gets. The first window is 1, so the first opened one is 2. */
 static int32_t g_next_window = 2;
 static int32_t g_closed_window = 0;
 
-/** The message waiting for the page, with the window it came from. */
+/** The pipes to the window that opened this one: fd 3 carries its messages in, fd 4 ours out. */
+static int g_parent_write = -1, g_parent_read = -1;
+static char *g_parent_buf = NULL;
+static size_t g_parent_len = 0, g_parent_cap = 0;
+/** The window that opened this one, from NATIVE_WINDOW_OPENER: 0 for the app's first window. */
+static int32_t g_opener_id = 0;
+
+/** Messages waiting for the page: the window each came from and its JSON body. */
+#define MAX_MESSAGES 16
+typedef struct {
+  int32_t from;
+  char *data;
+} HostMessage;
+static HostMessage g_messages[MAX_MESSAGES];
+static int g_msg_head = 0, g_msg_tail = 0;
 static int32_t g_message_from = 0;
 static char *g_message_data = NULL;
 
 static void queue_message(int32_t from, const char *data, size_t len) {
+  int next = (g_msg_tail + 1) % MAX_MESSAGES;
+  if (next == g_msg_head) return; // full: the newest message is dropped
+  char *copy = (char *)malloc(len + 1);
+  if (copy == NULL) return;
+  memcpy(copy, data, len);
+  copy[len] = '\0';
+  g_messages[g_msg_tail].from = from;
+  g_messages[g_msg_tail].data = copy;
+  g_msg_tail = next;
+  // host_poll hands a message out itself (see take_message), so nothing is queued here.
+}
+
+/** Joins the pipe the opener handed this process on fds 3 and 4, when there is one. */
+static void connect_parent(void) {
+  const char *opener = getenv("NATIVE_WINDOW_OPENER");
+  g_opener_id = opener != NULL && opener[0] != '\0' ? (int32_t)strtol(opener, NULL, 10) : 0;
+  // A window beyond the app's first numbers the ones it opens in its own range, so an id still
+  // names one window along the whole chain an opener hands messages down.
+  if (g_win_id != 1) g_next_window = g_win_id * 1000 + 2;
+  // Every window starts with the pipe a window that opened it handed over, whether or not it has
+  // an opener: the pipe's end of file says that window is gone, and this one ends with it.
+  if (fcntl(3, F_GETFD) != -1) {
+    g_parent_read = 3;
+    fcntl(3, F_SETFL, fcntl(3, F_GETFL) | O_NONBLOCK);
+  }
+  if (fcntl(4, F_GETFD) != -1) g_parent_write = 4;
+}
+
+/** One line of the wire: the window it is for, the window it is from, and the JSON body. */
+static void write_line(int fd, int32_t to, int32_t from, const char *json) {
+  if (fd < 0) return;
+  size_t need = strlen(json) + 64;
+  char *line = (char *)malloc(need);
+  if (line == NULL) return;
+  int n = snprintf(line, need, "%d\t%d\t%s\n", to, from, json);
+  if (n > 0) {
+    size_t off = 0;
+    while (off < (size_t)n) {
+      ssize_t written = write(fd, line + off, (size_t)n - off);
+      if (written <= 0) break;
+      off += (size_t)written;
+    }
+  }
+  free(line);
+}
+
+/** Hands a message to the window `to`: one this process opened, or one further along the chain
+ *  (the window that opened this one, or a window it can reach). */
+static void route_message(int32_t to, int32_t from, const char *json) {
+  for (int i = 0; i < g_child_count; i++) {
+    if (g_children[i].open && g_children[i].id == to) {
+      write_line(g_children[i].write_fd, to, from, json);
+      return;
+    }
+  }
+  write_line(g_parent_write, to, from, json);
+}
+
+static void handle_message_line(char *line) {
+  char *t1 = strchr(line, '\t');
+  if (t1 == NULL) return;
+  char *t2 = strchr(t1 + 1, '\t');
+  if (t2 == NULL) return;
+  int32_t to = (int32_t)strtol(line, NULL, 10);
+  int32_t from = (int32_t)strtol(t1 + 1, NULL, 10);
+  char *json = t2 + 1;
+  if (to == g_win_id) {
+    queue_message(from, json, strlen(json));
+    return;
+  }
+  route_message(to, from, json);
+}
+
+/** Reads what a pipe holds, hands over its complete lines, and keeps the rest for next time.
+ *  Returns 1 at end of file: no process holds the writing end any more. */
+static int read_pipe(int fd, char **buf, size_t *len, size_t *cap) {
+  if (fd < 0) return 0;
+  int eof = 0;
+  char chunk[4096];
+  for (;;) {
+    ssize_t n = read(fd, chunk, sizeof(chunk));
+    if (n == 0) {
+      eof = 1;
+      break;
+    }
+    if (n < 0) break;
+    while (*len + (size_t)n > *cap) {
+      size_t next = *cap == 0 ? 8192 : *cap * 2;
+      char *grown = (char *)realloc(*buf, next);
+      if (grown == NULL) {
+        *len = 0;
+        *cap = 0;
+        return 0;
+      }
+      *buf = grown;
+      *cap = next;
+    }
+    memcpy(*buf + *len, chunk, (size_t)n);
+    *len += (size_t)n;
+  }
+  size_t start = 0;
+  for (size_t i = 0; i < *len; i++) {
+    if ((*buf)[i] == '\n') {
+      (*buf)[i] = '\0';
+      handle_message_line(*buf + start);
+      start = i + 1;
+    }
+  }
+  if (start > 0) {
+    memmove(*buf, *buf + start, *len - start);
+    *len -= start;
+  }
+  return eof;
+}
+
+static void pump_messages(void) {
+  if (read_pipe(g_parent_read, &g_parent_buf, &g_parent_len, &g_parent_cap)) {
+    // The window that opened this one is gone, so this one ends with it, as the last window of
+    // an app does: the process must not outlive its opener and hold the test's output open.
+    g_parent_read = -1;
+    queue_event(EV_QUIT);
+  }
+  for (int i = 0; i < g_child_count; i++) {
+    if (g_children[i].open) {
+      read_pipe(g_children[i].read_fd, &g_children[i].buf, &g_children[i].buf_len, &g_children[i].buf_cap);
+    }
+  }
+}
+
+/** Takes the next message the page should hear; false when none is waiting. */
+static int take_message(void) {
+  if (g_msg_head == g_msg_tail) return 0;
   free(g_message_data);
-  g_message_data = (char *)malloc(len + 1);
-  if (g_message_data == NULL) return;
-  memcpy(g_message_data, data, len);
-  g_message_data[len] = '\0';
-  g_message_from = from;
-  queue_event(EV_MESSAGE);
+  g_message_data = g_messages[g_msg_head].data;
+  g_message_from = g_messages[g_msg_head].from;
+  g_msg_head = (g_msg_head + 1) % MAX_MESSAGES;
+  return 1;
+}
+
+/** Finds a window this one opened that has exited, and reports it. */
+static int check_children(void) {
+  for (int i = 0; i < g_child_count; i++) {
+    if (!g_children[i].open) continue;
+    int status = 0;
+    pid_t exited = waitpid(g_children[i].pid, &status, WNOHANG);
+    if (exited != g_children[i].pid) continue;
+    g_children[i].open = 0;
+    if (g_children[i].write_fd >= 0) close(g_children[i].write_fd);
+    if (g_children[i].read_fd >= 0) close(g_children[i].read_fd);
+    g_children[i].write_fd = g_children[i].read_fd = -1;
+    g_closed_window = g_children[i].id;
+    return 1;
+  }
+  return 0;
+}
+
+/** Ends the windows this one opened, which are its processes to end. */
+static void close_children(void) {
+  for (int i = 0; i < g_child_count; i++) {
+    if (!g_children[i].open) continue;
+    kill(g_children[i].pid, SIGTERM);
+    g_children[i].open = 0;
+  }
+}
+
+/** Waits for something to arrive on the message pipes, or for `timeout` to pass. */
+static void wait_for_messages(double timeout) {
+  fd_set set;
+  FD_ZERO(&set);
+  int maxfd = -1;
+  if (g_parent_read >= 0) {
+    FD_SET(g_parent_read, &set);
+    if (g_parent_read > maxfd) maxfd = g_parent_read;
+  }
+  for (int i = 0; i < g_child_count; i++) {
+    if (g_children[i].open && g_children[i].read_fd >= 0) {
+      FD_SET(g_children[i].read_fd, &set);
+      if (g_children[i].read_fd > maxfd) maxfd = g_children[i].read_fd;
+    }
+  }
+  struct timeval tv;
+  tv.tv_sec = (time_t)timeout;
+  tv.tv_usec = (suseconds_t)((timeout - (double)tv.tv_sec) * 1e6);
+  if (maxfd < 0) {
+    // No other window to hear from: still let time pass rather than spin this process.
+    select(0, NULL, NULL, NULL, &tv);
+    return;
+  }
+  select(maxfd + 1, &set, NULL, NULL, &tv);
+}
+
+/** The value of `feature` in a window-features string, as HTML tokenizes one: `,` and ASCII
+ *  whitespace separate, a bare name has an empty value, and quotes around a value are dropped.
+ *  Returns 1 when the string names the feature (with `value` filled in), 0 when it does not. */
+static int feature_value(const char *features, size_t len, const char *feature, char *value, size_t cap) {
+  size_t at = 0, key_len = strlen(feature);
+  while (at < len) {
+    while (at < len && (features[at] == ',' || features[at] == '=' || isspace((unsigned char)features[at]))) at++;
+    size_t name_start = at;
+    while (at < len && features[at] != ',' && features[at] != '=' && !isspace((unsigned char)features[at])) at++;
+    size_t name_end = at;
+    while (at < len && isspace((unsigned char)features[at])) at++;
+    size_t n = 0;
+    if (at < len && features[at] == '=') {
+      at++;
+      while (at < len && isspace((unsigned char)features[at])) at++;
+      if (at < len && (features[at] == '"' || features[at] == '\'')) {
+        char quote = features[at++];
+        while (at < len && features[at] != quote && n + 1 < cap) value[n++] = features[at++];
+        if (at < len && features[at] == quote) at++;
+      } else {
+        while (at < len && features[at] != ',' && !isspace((unsigned char)features[at]) && n + 1 < cap) {
+          value[n++] = features[at++];
+        }
+      }
+    }
+    value[n] = '\0';
+    if (name_end - name_start == key_len && strncasecmp(features + name_start, feature, key_len) == 0) return 1;
+    while (at < len && features[at] != ',') at++;
+  }
+  return 0;
+}
+
+/** Whether a window-features string turns `feature` on, the way HTML parses a boolean feature: an
+ *  empty value, "yes" or "true" is on, and so is any value that parses as a nonzero number. */
+static int feature_enabled(const char *features, size_t len, const char *feature) {
+  char value[64];
+  if (!feature_value(features, len, feature, value, sizeof(value))) return 0;
+  if (value[0] == '\0' || strcasecmp(value, "yes") == 0 || strcasecmp(value, "true") == 0) return 1;
+  char *end = NULL;
+  double number = strtod(value, &end);
+  return end != NULL && *end == '\0' && number != 0;
+}
+
+/** One numeric window feature ("width=420"): the value, or -1 when the string doesn't name it. */
+static double feature_number(const char *features, size_t len, const char *feature) {
+  char value[64];
+  if (!feature_value(features, len, feature, value, sizeof(value)) || value[0] == '\0') return -1;
+  char *end = NULL;
+  double number = strtod(value, &end);
+  return end != NULL && *end == '\0' ? number : -1;
 }
 
 /** The menu spec the host built or showed last, for a run's `menu` step. */
@@ -2041,31 +2336,201 @@ int32_t host_open_external(const uint8_t *url, size_t n) {
   return rc == 0 ? 1 : 0;
 }
 
-/** A window this one opens is recorded rather than started: there is no process to run here, so
- *  the handle reports what a browser's would (its name, that it is open) and messages to it go
- *  nowhere. A name that is already open is focused and answered with its id, as a browser reuses
- *  a named window. */
-int32_t host_window_open(const uint8_t *url, size_t n, const uint8_t *name, size_t name_len,
-                         const uint8_t *features, size_t features_len) {
-  (void)url;
-  (void)n;
-  (void)features;
-  (void)features_len;
-  char wanted[128];
-  copy_name(wanted, sizeof(wanted), name, name_len);
-  if (wanted[0] != '\0') {
-    for (int i = 0; i < g_opened_count; i++) {
-      if (g_opened[i].open && strcmp(g_opened[i].name, wanted) == 0) return g_opened[i].id;
+/** Whether an environment variable belongs to this run and must not reach a window it opens. */
+static int env_private(const char *entry) {
+  static const char *const skip[] = {
+    "NATIVE_STEPS=", "NATIVE_SNAPSHOT=", "NATIVE_SNAPSHOT_COMPOSITED=",
+    "NATIVE_WINDOW_URL=", "NATIVE_WINDOW_NAME=", "NATIVE_WINDOW_ID=", "NATIVE_WINDOW_OPENER=",
+    "NATIVE_WINDOW_OPENER_NAME=", "NATIVE_WINDOW_OPTIONS=", "NATIVE_WINDOW_WIDTH=",
+    "NATIVE_WINDOW_HEIGHT=", "NATIVE_WINDOW_TITLE=", NULL,
+  };
+  for (int i = 0; skip[i] != NULL; i++) {
+    if (strncmp(entry, skip[i], strlen(skip[i])) == 0) return 1;
+  }
+  return 0;
+}
+
+/** Opens a window: the same executable, at its own address, in its own process, talking to this
+ *  one over pipes on fds 3 and 4. The child mounts the page at `route` with the name and opener
+ *  the call gave it, as a browser's new window does. */
+static int32_t spawn_window(const uint8_t *route_raw, size_t route_len, const char *name,
+                            const uint8_t *features, size_t features_len) {
+  char exe[4096];
+  ssize_t got = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+  if (got <= 0) return -1;
+  exe[got] = '\0';
+  int to_child[2], from_child[2];
+  if (pipe(to_child) != 0) return -1;
+  if (pipe(from_child) != 0) {
+    close(to_child[0]);
+    close(to_child[1]);
+    return -1;
+  }
+  // Close-on-exec, so a window this one opens later doesn't inherit these pipes: only the child
+  // reading fd 3 and writing fd 4 keeps them, through the dup2 below.
+  int pipes[4] = { to_child[0], to_child[1], from_child[0], from_child[1] };
+  for (int i = 0; i < 4; i++) {
+    int flags = fcntl(pipes[i], F_GETFD);
+    if (flags >= 0) fcntl(pipes[i], F_SETFD, flags | FD_CLOEXEC);
+  }
+  int32_t child_id = g_next_window++;
+  posix_spawn_file_actions_t actions;
+  posix_spawn_file_actions_init(&actions);
+  // The child reads its messages on fd 3 and writes on fd 4. The pipes' own ends may already be
+  // those numbers, so nothing is closed until both are in place, and a pair that has them
+  // swapped goes through a spare fd. An end already numbered 3 or 4 keeps its close-on-exec bit
+  // (dup2 to the same number is a no-op), so that bit is cleared around the spawn instead.
+  int clear_in = -1, clear_out = -1;
+  if (to_child[0] == 4 && from_child[1] == 3) {
+    posix_spawn_file_actions_adddup2(&actions, from_child[1], 8);
+    posix_spawn_file_actions_adddup2(&actions, to_child[0], 3);
+    posix_spawn_file_actions_adddup2(&actions, 8, 4);
+    posix_spawn_file_actions_addclose(&actions, 8);
+  } else {
+    if (to_child[0] != 3) posix_spawn_file_actions_adddup2(&actions, to_child[0], 3);
+    else {
+      int flags = fcntl(3, F_GETFD);
+      if (flags >= 0) fcntl(3, F_SETFD, flags & ~FD_CLOEXEC);
+      clear_in = 3;
+    }
+    if (from_child[1] != 4) posix_spawn_file_actions_adddup2(&actions, from_child[1], 4);
+    else {
+      int flags = fcntl(4, F_GETFD);
+      if (flags >= 0) fcntl(4, F_SETFD, flags & ~FD_CLOEXEC);
+      clear_out = 4;
     }
   }
-  int32_t id = g_next_window++;
-  if (g_opened_count < (int)(sizeof(g_opened) / sizeof(g_opened[0]))) {
-    g_opened[g_opened_count].id = id;
-    copy_name(g_opened[g_opened_count].name, sizeof(g_opened[0].name), name, name_len);
-    g_opened[g_opened_count].open = 1;
-    g_opened_count++;
+  if (to_child[0] != 3 && to_child[0] != 4) posix_spawn_file_actions_addclose(&actions, to_child[0]);
+  if (to_child[1] != 3 && to_child[1] != 4) posix_spawn_file_actions_addclose(&actions, to_child[1]);
+  if (from_child[0] != 3 && from_child[0] != 4) posix_spawn_file_actions_addclose(&actions, from_child[0]);
+  if (from_child[1] != 3 && from_child[1] != 4) posix_spawn_file_actions_addclose(&actions, from_child[1]);
+
+  char route[4096];
+  size_t rl = route_len < sizeof(route) - 1 ? route_len : sizeof(route) - 1;
+  memcpy(route, route_raw, rl);
+  route[rl] = '\0';
+
+  // The window's own size and position, from the features string, reach the child the way a
+  // windowed run's markup does: width/height as its page size, left/top as its frame origin.
+  char options[256] = "";
+  double width = feature_number((const char *)features, features_len, "width");
+  double height = feature_number((const char *)features, features_len, "height");
+  double left = feature_number((const char *)features, features_len, "left");
+  double top = feature_number((const char *)features, features_len, "top");
+  if (width >= 0) snprintf(options + strlen(options), sizeof(options) - strlen(options), "%swidth=%.0f", options[0] ? ";" : "", width);
+  if (height >= 0) snprintf(options + strlen(options), sizeof(options) - strlen(options), "%sheight=%.0f", options[0] ? ";" : "", height);
+  if (left >= 0) snprintf(options + strlen(options), sizeof(options) - strlen(options), "%sx=%.0f", options[0] ? ";" : "", left);
+  if (top >= 0) snprintf(options + strlen(options), sizeof(options) - strlen(options), "%sy=%.0f", options[0] ? ";" : "", top);
+
+  extern char **environ;
+  size_t count = 0;
+  while (environ != NULL && environ[count] != NULL) count++;
+  char **envp = (char **)calloc(count + 8, sizeof(char *));
+  if (envp == NULL) {
+    posix_spawn_file_actions_destroy(&actions);
+    close(to_child[0]); close(to_child[1]); close(from_child[0]); close(from_child[1]);
+    return -1;
   }
-  return id;
+  size_t at = 0;
+  for (char **e = environ; e != NULL && *e != NULL; e++) {
+    if (env_private(*e)) continue;
+    envp[at++] = strdup(*e);
+  }
+  char buffer[512];
+  snprintf(buffer, sizeof(buffer), "NATIVE_WINDOW_ID=%d", child_id);
+  envp[at++] = strdup(buffer);
+  // A window opened with noopener (noreferrer implies it) has no opener to reach.
+  int opener = !feature_enabled((const char *)features, features_len, "noopener") &&
+               !feature_enabled((const char *)features, features_len, "noreferrer");
+  if (opener) {
+    snprintf(buffer, sizeof(buffer), "NATIVE_WINDOW_OPENER=%d", g_win_id);
+    envp[at++] = strdup(buffer);
+    const char *parent_name = getenv("NATIVE_WINDOW_NAME");
+    if (parent_name != NULL && parent_name[0] != '\0') {
+      char opener_name[256];
+      snprintf(opener_name, sizeof(opener_name), "NATIVE_WINDOW_OPENER_NAME=%s", parent_name);
+      envp[at++] = strdup(opener_name);
+    }
+  }
+  char url_env[4096 + 32];
+  snprintf(url_env, sizeof(url_env), "NATIVE_WINDOW_URL=%s", route);
+  envp[at++] = strdup(url_env);
+  char name_env[128 + 32];
+  snprintf(name_env, sizeof(name_env), "NATIVE_WINDOW_NAME=%s", name);
+  envp[at++] = strdup(name_env);
+  if (options[0] != '\0') {
+    char options_env[256 + 32];
+    snprintf(options_env, sizeof(options_env), "NATIVE_WINDOW_OPTIONS=%s", options);
+    envp[at++] = strdup(options_env);
+  }
+  if (width >= 0) {
+    snprintf(buffer, sizeof(buffer), "NATIVE_WINDOW_WIDTH=%.0f", width);
+    envp[at++] = strdup(buffer);
+  }
+  if (height >= 0) {
+    snprintf(buffer, sizeof(buffer), "NATIVE_WINDOW_HEIGHT=%.0f", height);
+    envp[at++] = strdup(buffer);
+  }
+  envp[at] = NULL;
+
+  char *argv[2];
+  argv[0] = exe;
+  argv[1] = NULL;
+  pid_t pid = 0;
+  int rc = posix_spawn(&pid, exe, &actions, NULL, argv, envp);
+  for (size_t i = 0; i < at; i++) free(envp[i]);
+  free(envp);
+  posix_spawn_file_actions_destroy(&actions);
+  // The child has its copies of the pipe now; this process's own ends close on exec again, so a
+  // window opened later doesn't inherit them.
+  for (int fd = 0; fd < 2; fd++) {
+    int which = fd == 0 ? clear_in : clear_out;
+    if (which < 0) continue;
+    int flags = fcntl(which, F_GETFD);
+    if (flags >= 0) fcntl(which, F_SETFD, flags | FD_CLOEXEC);
+  }
+  close(to_child[0]);
+  close(from_child[1]);
+  if (rc != 0) {
+    close(to_child[1]);
+    close(from_child[0]);
+    return -1;
+  }
+  signal(SIGPIPE, SIG_IGN);
+  static int registered = 0;
+  if (!registered) {
+    registered = 1;
+    atexit(close_children);
+  }
+  fcntl(from_child[0], F_SETFL, fcntl(from_child[0], F_GETFL) | O_NONBLOCK);
+  int slot = g_child_count < MAX_CHILDREN ? g_child_count++ : MAX_CHILDREN - 1;
+  ChildWindow *w = &g_children[slot];
+  memset(w, 0, sizeof(*w));
+  w->id = child_id;
+  w->pid = pid;
+  w->write_fd = to_child[1];
+  w->read_fd = from_child[0];
+  w->open = 1;
+  // A noopener window keeps its name for its own page, but this page can't reach it by name.
+  snprintf(w->name, sizeof(w->name), "%s", opener ? name : "");
+  return child_id;
+}
+
+/** Opens `url` in a new window, or focuses the one already open under `name` and answers with its
+ *  id. No window here but the processes themselves: each opened window is another run of the app. */
+int32_t host_window_open(const uint8_t *url, size_t n, const uint8_t *name, size_t name_len,
+                         const uint8_t *features, size_t features_len) {
+  char wanted[128];
+  copy_name(wanted, sizeof(wanted), name, name_len);
+  // noopener always opens a fresh context, even under a name it is given.
+  int fresh = feature_enabled((const char *)features, features_len, "noopener") ||
+              feature_enabled((const char *)features, features_len, "noreferrer");
+  if (!fresh && wanted[0] != '\0') {
+    for (int i = 0; i < g_child_count; i++) {
+      if (g_children[i].open && strcmp(g_children[i].name, wanted) == 0) return g_children[i].id;
+    }
+  }
+  return spawn_window(url, n, wanted, features, features_len);
 }
 
 int32_t host_window_id(void) { return g_win_id; }
@@ -2076,11 +2541,10 @@ void host_window_close(int32_t id) {
     queue_event(EV_QUIT);
     return;
   }
-  for (int i = 0; i < g_opened_count; i++) {
-    if (g_opened[i].id == id && g_opened[i].open) {
-      g_opened[i].open = 0;
-      g_closed_window = id;
-      queue_event(EV_WINDOWCLOSED);
+  for (int i = 0; i < g_child_count; i++) {
+    if (g_children[i].open && g_children[i].id == id) {
+      // The child ends as the red button would end it; its exit arrives as EV_WINDOWCLOSED.
+      kill(g_children[i].pid, SIGTERM);
       return;
     }
   }
@@ -2149,10 +2613,16 @@ void host_window_zoom(void) {}
 
 void host_title(window_text_cb cb) { cb((const uint8_t *)g_title, strlen(g_title)); }
 
-/** A message to a window this one opened has no receiver here; one to the opener arrives when a
- *  run names it. A headless run delivers a window's message with a `message` step. */
+/** Sends `data` to the window `target`: one this one opened, or the window that opened it (and
+ *  through it, any window that one can reach). A message to this window is delivered at once. */
 void host_post_message(int32_t target, const uint8_t *data, size_t n) {
-  if (target == g_win_id) queue_message(g_win_id, (const char *)data, n);
+  char *json = (char *)malloc(n + 1);
+  if (json == NULL) return;
+  memcpy(json, data, n);
+  json[n] = '\0';
+  if (target == g_win_id) queue_message(g_win_id, json, n);
+  else route_message(target, g_win_id, json);
+  free(json);
 }
 
 int32_t host_message_source(void) { return g_message_from; }

@@ -21,9 +21,16 @@ const PAGE = `<!doctype html>
 <input id="f" value="hello">
 <a id="named" href="#/settings" target="settings">settings</a>
 <a id="blanklink" href="#/about" target="_blank">about</a>
+<a id="relnoopener" href="#/hello" target="rel" rel="noopener">quiet link</a>
 <a id="plain" href="#/doc">doc</a>
 <button id="open">open</button>
 <button id="openblank">blank</button>
+<button id="openhello">hello</button>
+<button id="openquiet">quiet</button>
+<button id="postchild">post</button>
+<button id="closechild">close child</button>
+<button id="openself">self close</button>
+<button id="checkchild">child closed?</button>
 <button id="frame">frame</button>
 <button id="fs">fullscreen</button>
 <button id="tryclose">try close</button>
@@ -35,10 +42,19 @@ const lines: string[] = [];
 function note(s: string): void { lines.push(s); log.textContent = lines.join("|"); }
 let allowLeave = false;
 let opened: WindowProxy | null = null;
+// Every window runs this page: a window another one opened has an opener, and that is the only
+// path back to the window that started it.
+const isOpenedWindow = window.opener !== null;
 
 window.addEventListener("message", (event) => {
   if (!(event instanceof MessageEvent)) return;
   note("message " + JSON.stringify(event.data) + " from " + (event.source === null ? "none" : String(event.source.id)));
+  // An opened window answers the window that opened it, so a test can watch a message cross
+  // both ways between the two documents.
+  const data = event.data as any;
+  if (isOpenedWindow && window.opener !== null && data !== null && data.toChild === true) {
+    window.opener.postMessage({ echo: data.body, name: window.name, href: location.hash }, "*");
+  }
 });
 window.addEventListener("focus", () => note("focus"));
 window.addEventListener("blur", () => note("blur"));
@@ -68,6 +84,30 @@ document.getElementById("openblank")!.addEventListener("click", () => {
   const w = window.open("#/x", "_blank");
   note(w === null ? "null" : "blank [" + w.name + "] " + String(w.id));
 });
+document.getElementById("openhello")!.addEventListener("click", () => {
+  opened = window.open("#/hello", "settings", "width=320,height=240");
+  note(opened === null ? "null" : "hello " + opened.name + " " + String(opened.id));
+});
+document.getElementById("openquiet")!.addEventListener("click", () => {
+  // noopener opens a window with no opener to reach, and answers no handle.
+  const w = window.open("#/hello", "quiet", "noopener");
+  note("quiet " + (w === null ? "null" : "handle"));
+});
+document.getElementById("postchild")!.addEventListener("click", () => {
+  opened?.postMessage({ toChild: true, body: "ping" }, "*");
+  note("posted");
+});
+document.getElementById("closechild")!.addEventListener("click", () => {
+  opened?.close();
+  note("closing");
+});
+document.getElementById("checkchild")!.addEventListener("click", () => {
+  note("childclosed " + String(opened === null ? false : opened.closed));
+});
+document.getElementById("openself")!.addEventListener("click", () => {
+  opened = window.open("#/selfclose", "selfclose");
+  note(opened === null ? "null" : "self " + String(opened.id));
+});
 document.getElementById("frame")!.addEventListener("click", () => {
   window.resizeTo(500, 400);
   window.moveTo(30, 40);
@@ -76,12 +116,29 @@ document.getElementById("fs")!.addEventListener("click", () => document.document
 document.getElementById("tryclose")!.addEventListener("click", () => window.close());
 document.getElementById("doclose")!.addEventListener("click", () => { allowLeave = true; window.close(); });
 document.getElementById("named")!.addEventListener("click", () => note("link"));
+document.getElementById("relnoopener")!.addEventListener("click", () => note("rel link"));
 document.getElementById("plain")!.addEventListener("click", () => note("plain link"));
 
 window.addEventListener("load", () => {
   note("load name=[" + window.name + "] href=" + location.href + " opener=" + (window.opener === null ? "none" : String(window.opener.id)));
   window.postMessage({ self: true }, "*");
   document.title = "Window Test";
+  // A window the page opened reports what it loaded, and which window started it: the second
+  // document's own answer is what a headless multi-window run can be checked against.
+  if (isOpenedWindow && window.opener !== null) {
+    window.opener.postMessage({ loaded: location.hash, name: window.name, opener: window.opener.id, openerName: window.opener.name }, "*");
+  }
+  // A fullscreen request outside a user gesture is refused, as Chrome refuses one: a
+  // fullscreenerror at the element and a rejected promise.
+  if (location.hash === "#/fsreject") {
+    document.addEventListener("fullscreenerror", () => note("fserror"));
+    document.documentElement.requestFullscreen().then(() => note("fs ok"), () => note("fs rejected"));
+  }
+  // A window closed by its own page ends as a browser's does: pagehide, then the window goes.
+  if (location.hash === "#/selfclose") {
+    allowLeave = true;
+    window.close();
+  }
 });
 `;
 
@@ -149,6 +206,41 @@ ok("closing the window runs pagehide and ends the app",
 const child = run("wait 10 | print #log", { NATIVE_WINDOW_NAME: "settings", NATIVE_WINDOW_OPENER: "17", NATIVE_WINDOW_URL: "#/two" });
 ok("a window is told its name, its route and the window that opened it",
   child[0].startsWith("load name=[settings] href=file:///index.html#/two opener=17"), child.join("|"));
+
+// The opened window is a real second document in its own process, so what it loaded is checked
+// through the messages it sends the window that opened it (the Windows host has no process to
+// start a window in yet).
+const spawnsWindows = process.platform !== "win32";
+const loadedChild = log("click #openhello | wait 1000 | print #log");
+ok("window.open()'s second document loads the URL, with the name and opener it was given",
+  spawnsWindows
+    ? loadedChild.includes("message {\"loaded\":\"#/hello\",\"name\":\"settings\",\"opener\":1,\"openerName\":\"\"} from 2")
+    : true,
+  loadedChild);
+
+const roundTrip = log("click #openhello | wait 800 | click #postchild | wait 800 | print #log");
+ok("a message reaches the opened window and its answer reaches the opener",
+  spawnsWindows && roundTrip.includes("message {\"echo\":\"ping\",\"name\":\"settings\",\"href\":\"#/hello\"} from 2"), roundTrip);
+
+const closedChild = log("click #openhello | wait 800 | click #closechild | wait 1200 | click #checkchild | print #log");
+ok("closing an opened window through its handle kills that window, and the handle reports closed",
+  spawnsWindows && closedChild.includes("childclosed true"), closedChild);
+
+const selfClosed = log("click #openself | wait 1500 | click #checkchild | print #log");
+ok("window.close() inside the opened window runs pagehide and ends it",
+  spawnsWindows && selfClosed.includes("self 2") && selfClosed.includes("childclosed true"), selfClosed);
+
+const quiet = log("click #openquiet | wait 800 | print #log");
+ok("window.open(..., \"noopener\") answers null and opens a window with no opener",
+  spawnsWindows ? quiet.includes("quiet null") && !quiet.includes("\"loaded\"") : true, quiet);
+
+const relQuiet = log("click #relnoopener | wait 800 | print #log");
+ok("a link with rel=noopener opens a window that cannot reach its opener",
+  spawnsWindows ? relQuiet.includes("rel link") && !relQuiet.includes("\"loaded\"") : true, relQuiet);
+
+const fsRefused = run("wait 50 | print #log", { NATIVE_WINDOW_URL: "#/fsreject" }).join("||");
+ok("requestFullscreen() without a user gesture is refused, as Chrome refuses it",
+  fsRefused.includes("fserror") && fsRefused.includes("fs rejected") && !fsRefused.includes("fs ok"), fsRefused);
 
 if (failed > 0) {
   console.error(`\n${failed} check(s) failed`);

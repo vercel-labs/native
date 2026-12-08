@@ -382,6 +382,9 @@ async function waitFrames(ms: number): Promise<void> {
     }
     await flushMicrotasks();
     frame();
+    // A window's message or close can arrive while time passes, as it does in a browser's event
+    // loop: another window runs in a process of its own, so waiting is when its news arrives.
+    drainHostEvents();
   }
   const rest = ms - frames * WAIT_FRAME_MS;
   if (rest > 0) await new Promise<void>((resolve) => setTimeout(() => resolve(), rest));
@@ -408,6 +411,10 @@ async function runSteps(): Promise<void> {
       frame();
       continue;
     }
+    // Lay out and paint what the page and the steps before this one changed, so a step that
+    // clicks an element finds the box it is at: the first step runs before any frame has drawn
+    // the page's own markup.
+    frame();
     // A script that throws in the step is reported like one that throws in a window's event,
     // and the run goes on to the next step.
     try {

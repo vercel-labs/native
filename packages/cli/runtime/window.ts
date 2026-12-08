@@ -520,6 +520,8 @@ export function setStartAddress(route: string): void {
 
 /** The id of the window that opened this one, or 0 for the app's first window. */
 let openerWindowId = 0;
+/** That window's browsing context name, which its handle reports as `opener.name`. */
+let openerWindowName = "";
 
 /** Reads what this window was opened with, before the page's scripts run: its route, the
  *  browsing context's name and the window that opened it. */
@@ -529,7 +531,11 @@ export function applyWindowEnvironment(): void {
   const name = process.env.NATIVE_WINDOW_NAME;
   if (name !== undefined) window.name = name;
   const opener = process.env.NATIVE_WINDOW_OPENER;
-  if (opener !== undefined && opener !== "") openerWindowId = Number(opener);
+  if (opener !== undefined && opener !== "") {
+    openerWindowId = Number(opener);
+    const openerName = process.env.NATIVE_WINDOW_OPENER_NAME;
+    if (openerName !== undefined) openerWindowName = openerName;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -594,7 +600,10 @@ function featureEnabled(features: string, name: string): boolean {
     if (pair.name !== name) continue;
     const value = pair.value.toLowerCase();
     if (value === "" || value === "yes" || value === "true") return true;
-    return /^[+-]?\d+$/.test(value) && Number(value) !== 0;
+    // HTML reads any other value as a number: "1", "1.5" and "-1" turn the feature on, and an
+    // unparsable value or zero leaves it off.
+    const number = Number(value);
+    return value !== "" && !Number.isNaN(number) && number !== 0;
   }
   return false;
 }
@@ -928,7 +937,7 @@ export class Window extends EventTarget {
 
   /** The window that opened this one, or null for the app's first window. */
   get opener(): WindowProxy | null {
-    return openerWindowId <= 0 ? null : proxyFor(openerWindowId, "");
+    return openerWindowId <= 0 ? null : proxyFor(openerWindowId, openerWindowName);
   }
 
   /**
@@ -961,9 +970,12 @@ export class Window extends EventTarget {
       if (href !== "") this.location.href = href;
       return proxyFor(hostWindowId(), this.name);
     }
+    // noopener (and noreferrer, which implies it) opens a fresh context: a name it is given is
+    // treated like _blank when choosing the context to reuse, and the call has no handle to answer.
+    const noOpener = featureEnabled(featureText, "noopener") || featureEnabled(featureText, "noreferrer");
     // A window this page already has open under that name is focused and handed back: reusing a
     // named context is not a popup, so it needs no gesture, as in a browser.
-    if (target !== "" && target !== "_blank") {
+    if (!noOpener && target !== "" && target !== "_blank") {
       const existing = namedWindows.get(target);
       if (existing !== undefined) {
         const proxy = proxies.get(existing);
@@ -983,8 +995,11 @@ export class Window extends EventTarget {
     // one popup.
     consumeUserActivation();
     const openedName = target === "_blank" ? "" : target;
-    if (openedName !== "") namedWindows.set(openedName, id);
-    return proxyFor(id, openedName);
+    // A noopener window sits outside this page's browsing context group: a later open by that
+    // name starts a new window instead of reusing it, as Chrome's does.
+    if (openedName !== "" && !noOpener) namedWindows.set(openedName, id);
+    const proxy = proxyFor(id, openedName);
+    return noOpener ? null : proxy;
   }
 
   /**
@@ -1623,15 +1638,22 @@ setDefaultView(window);
 // this page's address, which for an app is its fragment or query. An absolute address is another
 // site, which the system's browser opens, as a link to one leaves the page; a scheme the browser
 // refuses is refused here too.
-setFollowLinkHook((href: string, target: string | null) => {
+setFollowLinkHook((href: string, target: string | null, rel: string | null) => {
+  // A link's rel turns off the opener it would have: rel=noopener, and rel=noreferrer which
+  // implies it. A `_blank` target has the same effect unless the link asks for rel=opener, as
+  // HTML's implicit noopener has it.
+  const tokens = rel === null ? [] : rel.toLowerCase().split(/\s+/).filter((token) => token !== "");
+  const noOpener = tokens.includes("noopener") || tokens.includes("noreferrer") ||
+    (target === "_blank" && !tokens.includes("opener"));
+  const features = noOpener ? "noopener" : "";
   const address = absoluteAddress(href);
   if (address !== null) {
-    if (EXTERNAL_SCHEMES.has(address.scheme)) window.open(address.href, target === null ? "" : target);
+    if (EXTERNAL_SCHEMES.has(address.scheme)) window.open(address.href, target === null ? "" : target, features);
     return;
   }
   if (URL_SCHEME.test(href.trim())) return;
   if (target !== null && target !== "" && target !== "_self" && target !== "_parent" && target !== "_top") {
-    window.open(href, target);
+    window.open(href, target, features);
     return;
   }
   window.location.href = href;
