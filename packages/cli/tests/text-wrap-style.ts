@@ -76,7 +76,7 @@ function words(n: number): string {
 }
 
 const PAGE = `<!doctype html>
-<html><head><meta name="native-window" content="width=600, height=1700"><style>
+<html><head><meta name="native-window" content="width=600, height=2000"><style>
 body { margin: 0; font-size: 16px; font-family: Helvetica; line-height: 20px; color: black; }
 .row { width: 200px; }
 .big { font-size: 40px; line-height: 50px; width: 60px; height: 100px; }
@@ -89,6 +89,10 @@ body { margin: 0; font-size: 16px; font-family: Helvetica; line-height: 20px; co
 <div class="row" id="b6" style="text-wrap: balance">${words(33)}</div>
 <div class="row" id="w7">${words(37)}</div>
 <div class="row" id="b7" style="text-wrap: balance">${words(37)}</div>
+<div class="row" id="wbr">${words(8)}<br>${words(8)}</div>
+<div class="row" id="bbr" style="text-wrap: balance">${words(8)}<br>${words(8)}</div>
+<div class="row" id="wnl" style="white-space: pre-wrap">${words(8)}\n${words(8)}</div>
+<div class="row" id="bnl" style="white-space: pre-wrap; text-wrap: balance">${words(8)}\n${words(8)}</div>
 <div class="row" id="w3">${words(7)}</div>
 <div class="row" id="p3" style="text-wrap: pretty">${words(7)}</div>
 <div class="row" id="w4">${words(8)}</div>
@@ -133,7 +137,8 @@ function stats(id: string): Stats[] {
 requestAnimationFrame(() => {
   requestAnimationFrame(() => {
     const out: string[] = [];
-    for (const id of ["w1", "b1", "w2", "b2", "w6", "b6", "w7", "b7", "w3", "p3", "w4", "p4",
+    for (const id of ["w1", "b1", "w2", "b2", "w6", "b6", "w7", "b7", "wbr", "bbr", "wnl", "bnl",
+      "w3", "p3", "w4", "p4",
       "n1", "n2", "n3", "n4", "h1", "h2", "h3", "h4", "h5", "h6", "h7"]) {
       const st = stats(id);
       const parts: string[] = [];
@@ -253,6 +258,24 @@ check("a block of six lines is balanced",
 check("a block of more than six lines is left as it wrapped",
   same(lines("b7"), lines("w7")) && lines("b7").length === 7,
   `${lines("b7").map((l) => l.width.toFixed(0)).join("/")} against ${lines("w7").map((l) => l.width.toFixed(0)).join("/")}`);
+
+// A forced break ends the balance pass: Chrome balances the lines before the first break and
+// leaves the groups after it as they wrapped. The `<br>` element also has a rect of its own on
+// the line it ends, so the first group is checked by its widths, the second by its words.
+check("a <br> leaves the lines before it balanced, as Chrome does",
+  lines("bbr").length === lines("wbr").length &&
+  lines("bbr")[0].words === 4 && lines("bbr")[0].width < lines("wbr")[0].width - 30 &&
+  lines("bbr")[1].width > 100,
+  `balanced ${lines("bbr").map((l) => l.words + ":" + l.width.toFixed(0)).join("/")}, wrapped ${lines("wbr").map((l) => l.words + ":" + l.width.toFixed(0)).join("/")}`);
+check("and the segment after the forced break keeps the lines it wrapped to",
+  same(lines("bbr").slice(2), lines("wbr").slice(2)),
+  `${lines("bbr").slice(2).map((l) => l.words).join("/")} against ${lines("wbr").slice(2).map((l) => l.words).join("/")}`);
+check("a preserved newline balances the segment before it too",
+  lines("bnl").length === lines("wnl").length && lines("bnl")[0].words === 4 && lines("bnl")[1].words === 4,
+  `${lines("bnl").map((l) => l.words).join("/")} against ${lines("wnl").map((l) => l.words).join("/")}`);
+check("the lines after a preserved newline keep their wrap",
+  same(lines("bnl").slice(2), lines("wnl").slice(2)),
+  `${lines("bnl").slice(2).map((l) => l.words).join("/")} against ${lines("wnl").slice(2).map((l) => l.words).join("/")}`);
 
 check("pretty moves the word before a lone last word down",
   lines("p3").length === lines("w3").length && lines("p3")[lines("p3").length - 1].words === 2 &&

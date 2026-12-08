@@ -31,6 +31,9 @@ const SETTLE_MS = 80;
 /** How long a script reload waits for the host to say the new bundle ran. The host acknowledges
  *  after re-mounting the page and running the bundle, which on a loaded machine can pass 2 s. */
 const ACK_MS = 5000;
+/** The first bundle a newly started host runs boots the island before it answers: a reload's own
+ *  deadline is too short for that, so the first one gets longer. */
+const START_ACK_MS = 30_000;
 
 function say(msg: string): void {
   console.error(`native: ${msg}`);
@@ -292,8 +295,8 @@ async function devIsland(input: string, out: string | null, inspectPort: number 
   }
 
   /** Waits for the host to acknowledge `token`, or gives up: the window keeps running either way. */
-  const waitForAck = async (token: string): Promise<boolean> => {
-    const deadline = performance.now() + ACK_MS;
+  const waitForAck = async (token: string, ms = ACK_MS): Promise<boolean> => {
+    const deadline = performance.now() + ms;
     while (performance.now() < deadline) {
       if (existsSync(ackFile) && readFileSync(ackFile, "utf8") === token) return true;
       await new Promise<void>((resolve) => setTimeout(resolve, 10));
@@ -332,16 +335,18 @@ async function devIsland(input: string, out: string | null, inspectPort: number 
       writeDevData(built.appDir, built.app);
       ensureDevSources(built);
       scripts = signature;
-      if (!started) {
+      const firstStart = !started;
+      if (firstStart) {
         start();
         started = true;
       }
       const token = String(Date.now());
       writeFileSync(scriptsFile, token);
-      const acknowledged = await waitForAck(token);
+      const ackMs = firstStart ? START_ACK_MS : ACK_MS;
+      const acknowledged = await waitForAck(token, ackMs);
       if (acknowledged) say(`reloaded scripts in ${Math.round(performance.now() - t0)}ms`);
       // The host keeps running either way; a reload no one confirmed is not reported as done.
-      else say(`script reload failed: the host did not acknowledge the new bundle within ${ACK_MS / 1000}s`);
+      else say(`script reload failed: the host did not acknowledge the new bundle within ${ackMs / 1000}s`);
       // In the background: the window has the new scripts, and the report arrives when it does.
       void coveragePass();
       return;

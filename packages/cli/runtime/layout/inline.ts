@@ -1121,23 +1121,23 @@ export function breakLines(pieces: Piece[], avail: number, avails?: number[], fi
  * text-wrap: balance. The block keeps the number of lines it wraps to, and its words are handed
  * out so that every line is about as wide as the others: the line that starts with the last word
  * of the text is the one that grows, instead of a long first line and a short last one. A browser
- * balances only a short block, and never one with a forced break in it.
+ * balances only a short block, and stops at a forced break.
  */
 export function balanceLines(pieces: Piece[], avail: number, lines: Line[], indent: number): Line[] {
-  // A forced break starts a new group of lines, and each group is balanced on its own: the
-  // lines either side of it are not each other's business, and the six-line limit is each
-  // group's own.
-  const out: Line[] = [];
-  let start = 0;
-  let ind = indent;
+  // A forced break ends the balancing: Chrome balances the lines up to the first break and
+  // leaves the groups after it as they wrapped. (css-text-4 says the groups are processed
+  // separately, but Chrome 158 does not balance a group that follows a break; Native follows
+  // Chrome here.)
+  let end = pieces.length;
   for (let i = 0; i < pieces.length; i++) {
     if (pieces[i].kind !== K_BREAK) continue;
-    out.push(...balanceSegment(pieces.slice(start, i + 1), avail, ind));
-    start = i + 1;
-    ind = 0;
+    end = i + 1;
+    break;
   }
-  if (start < pieces.length) out.push(...balanceSegment(pieces.slice(start), avail, ind));
-  return out.length === lines.length ? out : lines;
+  const balanced = balanceSegment(pieces.slice(0, end), avail, indent);
+  if (balanced.length === 0 || balanced.length > lines.length) return lines;
+  if (balanced.length === lines.length) return balanced;
+  return [...balanced, ...lines.slice(balanced.length)];
 }
 
 /**
@@ -1148,29 +1148,35 @@ export function balanceLines(pieces: Piece[], avail: number, lines: Line[], inde
 function balanceSegment(seg: Piece[], avail: number, indent: number): Line[] {
   const natural = breakLines(seg, avail, undefined, indent);
   if (natural.length < 2 || natural.length > 6) return natural;
-  if (seg.some((p) => p.kind === K_BREAK)) return natural;
+  // A group passed in here ends at its forced break, where the segment has one: the break is
+  // not a word, so the words before it are what balancing moves.
+  const trailing = seg.length > 0 && seg[seg.length - 1].kind === K_BREAK ? seg[seg.length - 1] : null;
+  const body = trailing === null ? seg : seg.slice(0, -1);
+  if (body.length === 0 || body.some((p) => p.kind === K_BREAK)) return natural;
+  const naturalBody = breakLines(body, avail, undefined, indent);
+  const n = naturalBody.length;
+  if (n < 2 || n > 6) return natural;
   // Where a line may start: after a space or a soft hyphen, or before a piece the text marked as
   // a break opportunity. This is a partition problem, not a width search: an even split of a
   // 16-word block is 6/5/5, which no greedy layout at one width can produce (it makes 6/6/4 at
   // every width that keeps three lines).
   const starts: number[] = [0];
-  for (let i = 1; i < seg.length; i++) {
-    const prev = seg[i - 1], cur = seg[i];
+  for (let i = 1; i < body.length; i++) {
+    const prev = body[i - 1], cur = body[i];
     if (prev.kind === K_SPACE || prev.kind === K_PSPACE || prev.kind === K_BSPACE ||
       prev.kind === K_SHY || cur.brk) starts.push(i);
   }
-  starts.push(seg.length);
-  if (starts.length < natural.length + 1) return natural;
+  starts.push(body.length);
+  if (starts.length < n + 1) return natural;
   const width = (a: number, b: number): number => {
     let lo = a, hi = b;
-    while (lo < hi && seg[lo].kind === K_SPACE) lo++;
-    while (hi > lo && seg[hi - 1].kind === K_SPACE) hi--;
+    while (lo < hi && body[lo].kind === K_SPACE) lo++;
+    while (hi > lo && body[hi - 1].kind === K_SPACE) hi--;
     let w = 0;
-    for (let i = lo; i < hi; i++) w += seg[i].w;
+    for (let i = lo; i < hi; i++) w += body[i].w;
     return w;
   };
-  const n = natural.length;
-  const total = width(0, seg.length);
+  const total = width(0, body.length);
   const target = total / n;
   const m = starts.length;
   const cost: number[][] = [];
@@ -1210,9 +1216,9 @@ function balanceSegment(seg: Piece[], avail: number, indent: number): Line[] {
     const a = starts[cuts[k]], b = starts[cuts[k + 1]];
     // A soft hyphen at the break is the mark the taken break shows: breakLines places it only
     // when a following piece pushes the line over, and here the slice ends at the break.
-    const last = seg[b - 1];
+    const last = body[b - 1];
     const shy = b > a && last.kind === K_SHY ? last : null;
-    const slice = seg.slice(a, shy === null ? b : b - 1);
+    const slice = body.slice(a, shy === null ? b : b - 1);
     const built = breakLines(slice, avail, undefined, k === 0 ? indent : 0);
     if (built.length !== 1) return natural;
     if (shy !== null) {
@@ -1227,6 +1233,18 @@ function balanceSegment(seg: Piece[], avail: number, indent: number): Line[] {
       }
     }
     out.push(built[0]);
+  }
+  if (out.length !== n) return natural;
+  if (trailing !== null) {
+    // The forced break ended the group's last line; one that clears floats opens the line the
+    // next group starts on.
+    out[out.length - 1].forced = true;
+    const clear = trailing.style.sv[P.P_CLEAR];
+    if (clear !== P.CL_NONE) {
+      const next = new Line();
+      next.clear = clear;
+      out.push(next);
+    }
   }
   return out.length === natural.length ? out : natural;
 }

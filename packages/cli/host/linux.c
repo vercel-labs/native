@@ -2250,7 +2250,8 @@ static int feature_value(const char *features, size_t len, const char *feature, 
     }
     value[n] = '\0';
     if (name_end - name_start == key_len && strncasecmp(features + name_start, feature, key_len) == 0) return 1;
-    while (at < len && features[at] != ',') at++;
+    // A comma and ASCII whitespace both separate features ("width=420 noopener"), so the next
+    // one starts where this one ended, not after the next comma.
   }
   return 0;
 }

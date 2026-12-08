@@ -449,6 +449,9 @@ export function onScripts(loader: { run(file: string): string; reset(): void }):
   if (bundle !== "" && !existsSync(bundle)) process.stderr.write(`native: no script bundle was written, so the page's scripts are not running\n`);
   else report(loader.run(bundle));
   if (files.scriptsFile === "") return;
+  // A token written before the host started names the bundle it just ran: acknowledge it now,
+  // since no change will follow for watchFiles to see.
+  if (files.scripts !== "") writeFileSync(files.scriptsFile + ".ack", files.scripts);
   scriptsHandler = () => {
     const token = files.scripts;
     try {

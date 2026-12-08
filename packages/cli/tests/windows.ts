@@ -27,6 +27,8 @@ const PAGE = `<!doctype html>
 <button id="openblank">blank</button>
 <button id="openhello">hello</button>
 <button id="openquiet">quiet</button>
+<button id="openquiet2">quiet2</button>
+<button id="openquiet3">quiet3</button>
 <button id="postchild">post</button>
 <button id="closechild">close child</button>
 <button id="openself">self close</button>
@@ -92,6 +94,16 @@ document.getElementById("openquiet")!.addEventListener("click", () => {
   // noopener opens a window with no opener to reach, and answers no handle.
   const w = window.open("#/hello", "quiet", "noopener");
   note("quiet " + (w === null ? "null" : "handle"));
+});
+// ASCII whitespace separates features as a comma does, so noopener or noreferrer still holds
+// when another feature comes first.
+document.getElementById("openquiet2")!.addEventListener("click", () => {
+  const w = window.open("#/hello", "quiet2", "width=320 noopener");
+  note("quiet2 " + (w === null ? "null" : "handle"));
+});
+document.getElementById("openquiet3")!.addEventListener("click", () => {
+  const w = window.open("#/hello", "quiet3", "left=0 noreferrer");
+  note("quiet3 " + (w === null ? "null" : "handle"));
 });
 document.getElementById("postchild")!.addEventListener("click", () => {
   opened?.postMessage({ toChild: true, body: "ping" }, "*");
@@ -233,6 +245,14 @@ ok("window.close() inside the opened window runs pagehide and ends it",
 const quiet = log("click #openquiet | wait 800 | print #log");
 ok("window.open(..., \"noopener\") answers null and opens a window with no opener",
   spawnsWindows ? quiet.includes("quiet null") && !quiet.includes("\"loaded\"") : true, quiet);
+
+const quietSpaced = log("click #openquiet2 | wait 800 | print #log");
+ok("noopener after another feature, separated by a space, still opens with no opener",
+  spawnsWindows ? quietSpaced.includes("quiet2 null") && !quietSpaced.includes("\"loaded\"") : true, quietSpaced);
+
+const quietRef = log("click #openquiet3 | wait 800 | print #log");
+ok("noreferrer after another feature, separated by a space, still opens with no opener",
+  spawnsWindows ? quietRef.includes("quiet3 null") && !quietRef.includes("\"loaded\"") : true, quietRef);
 
 const relQuiet = log("click #relnoopener | wait 800 | print #log");
 ok("a link with rel=noopener opens a window that cannot reach its opener",
