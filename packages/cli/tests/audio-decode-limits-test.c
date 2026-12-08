@@ -126,20 +126,56 @@ int main(void) {
   check("infinity is rejected", !audio_rate_valid(INFINITY));
   check("a negative rate is rejected", !audio_rate_valid(-1.0));
 
-  // Resampling: the target count is rounded once, in double, and capped.
+  // Resampling: the target count is rounded once, in double, and capped. The widest expansion the
+  // rate policy allows is 3 kHz to 768 kHz, a factor of 256, so a source at a 256th of the cap
+  // already fills it.
   size_t n = 0;
   check("44.1 kHz to 48 kHz rounds to nearest", audio_resampled_frames(1000, 44100.0, 48000.0, AUDIO_MAX_FRAMES, &n) == 0 && n == 1088);
   check("a resample never drops the last frame", audio_resampled_frames(1, 44100.0, 8000.0, AUDIO_MAX_FRAMES, &n) == 0 && n == 1);
-  check("3000 to 768000 at 65536 frames fits the cap", audio_resampled_frames(65536, 3000.0, 768000.0, AUDIO_MAX_FRAMES, &n) == 0 && n == AUDIO_MAX_FRAMES);
-  check("3000 to 768000 at 65537 frames is over the cap", audio_resampled_frames(65537, 3000.0, 768000.0, AUDIO_MAX_FRAMES, &n) != 0);
+  check("3000 to 768000 at 781250 frames fits the cap", audio_resampled_frames(781250, 3000.0, 768000.0, AUDIO_MAX_FRAMES, &n) == 0 && n == AUDIO_MAX_FRAMES);
+  check("3000 to 768000 at 781251 frames is over the cap", audio_resampled_frames(781251, 3000.0, 768000.0, AUDIO_MAX_FRAMES, &n) != 0);
   check("an empty source is rejected", audio_resampled_frames(0, 44100.0, 48000.0, AUDIO_MAX_FRAMES, &n) != 0);
   check("a source over the cap is rejected", audio_resampled_frames(AUDIO_MAX_FRAMES + 1, 44100.0, 48000.0, AUDIO_MAX_FRAMES, &n) != 0);
   check("an out-of-range source rate is rejected", audio_resampled_frames(1000, 100.0, 48000.0, AUDIO_MAX_FRAMES, &n) != 0);
   check("an out-of-range target rate is rejected", audio_resampled_frames(1000, 44100.0, 1.0, AUDIO_MAX_FRAMES, &n) != 0);
   check("a custom budget caps the target", audio_resampled_frames(100, 48000.0, 48000.0, 50, &n) != 0);
+  check("a SIZE_MAX budget is rejected", audio_resampled_frames(1000, 48000.0, 48000.0, SIZE_MAX, &n) != 0);
   check("a fractional rate is inside the policy", audio_rate_valid(44100.4));
   check("a near-equal rate still plans a resample", audio_resampled_frames(1000, 44100.4, 44100.0, AUDIO_MAX_FRAMES, &n) == 0 && n == 1000);
   check("a near-equal rate still shifts the frame count", audio_resampled_frames(100000, 44100.4, 44100.0, AUDIO_MAX_FRAMES, &n) == 0 && n == 99999);
+
+  // The decoded byte cap covers an hour of stereo float32, and the counts it refuses are refused
+  // by division, so a count near the cap can't overflow the product it would have been compared to.
+  check("an hour of 48 kHz stereo fits the byte cap", audio_decoded_bytes_ok(172800000, 2));
+  check("an hour of 48 kHz mono fits the byte cap", audio_decoded_bytes_ok(172800000, 1));
+  check("no channels is not a decoded size", !audio_decoded_bytes_ok(1000, 0));
+  check("three channels are not a decoded size", !audio_decoded_bytes_ok(1000, 3));
+  check("a count past the byte cap is rejected", !audio_decoded_bytes_ok(AUDIO_MAX_DECODED_BYTES / sizeof(float) + 1, 1));
+  check("a SIZE_MAX count is rejected", !audio_decoded_bytes_ok(SIZE_MAX, 2));
+  check("the encoded cap holds an hour of 32-bit stereo PCM", AUDIO_MAX_ENCODED_BYTES >= (size_t)172800000u * 8u);
+
+  // The whole plan, for the durations a browser decodes without complaint: ten minutes and an hour
+  // of 44.1 kHz and 48 kHz stereo audio, at their own rate and resampled to the other.
+  size_t planned = 0;
+  check("ten minutes of 44.1 kHz stereo plans", audio_decode_plan(26460000, 2, 44100.0, 44100.0, AUDIO_MAX_FRAMES, &planned) == 0 && planned == 26460000);
+  check("ten minutes of 44.1 kHz stereo resamples to 48 kHz", audio_decode_plan(26460000, 2, 44100.0, 48000.0, AUDIO_MAX_FRAMES, &planned) == 0 && planned == 28800000);
+  check("an hour of 44.1 kHz stereo plans", audio_decode_plan(158760000, 2, 44100.0, 44100.0, AUDIO_MAX_FRAMES, &planned) == 0 && planned == 158760000);
+  check("an hour of 44.1 kHz stereo resamples to 48 kHz", audio_decode_plan(158760000, 2, 44100.0, 48000.0, AUDIO_MAX_FRAMES, &planned) == 0 && planned == 172800000);
+  check("an hour of 48 kHz stereo plans", audio_decode_plan(172800000, 2, 48000.0, 48000.0, AUDIO_MAX_FRAMES, &planned) == 0 && planned == 172800000);
+  check("an hour of 48 kHz stereo resamples to 44.1 kHz", audio_decode_plan(172800000, 2, 48000.0, 44100.0, AUDIO_MAX_FRAMES, &planned) == 0 && planned == 158760000);
+
+  // The plans that stay refused: an hour of low-rate audio expanded 256x, counts past the frame
+  // cap, an empty or wrongly channelled source, and a caller's own smaller budget.
+  check("an hour of 3 kHz audio can't resample to 768 kHz", audio_decode_plan(10800000, 2, 3000.0, 768000.0, AUDIO_MAX_FRAMES, &planned) != 0);
+  check("a plan over the frame cap fails", audio_decode_plan(AUDIO_MAX_FRAMES + 1, 2, 48000.0, 48000.0, AUDIO_MAX_FRAMES, &planned) != 0);
+  check("a plan whose resample leaves the frame cap fails", audio_decode_plan(AUDIO_MAX_FRAMES, 2, 44100.0, 48000.0, AUDIO_MAX_FRAMES, &planned) != 0);
+  check("a plan with no channels fails", audio_decode_plan(1000, 0, 48000.0, 48000.0, AUDIO_MAX_FRAMES, &planned) != 0);
+  check("a plan with three channels fails", audio_decode_plan(1000, 3, 48000.0, 48000.0, AUDIO_MAX_FRAMES, &planned) != 0);
+  check("a plan with SIZE_MAX frames fails", audio_decode_plan(SIZE_MAX, 2, 48000.0, 48000.0, AUDIO_MAX_FRAMES, &planned) != 0);
+  check("an empty source fails", audio_decode_plan(0, 2, 48000.0, 48000.0, AUDIO_MAX_FRAMES, &planned) != 0);
+  check("a plan under a smaller budget fails", audio_decode_plan(1000, 2, 48000.0, 48000.0, 500, &planned) != 0);
+  check("a plan with an out-of-range source rate fails", audio_decode_plan(1000, 2, 100.0, 48000.0, AUDIO_MAX_FRAMES, &planned) != 0);
+  check("a plan with a SIZE_MAX budget fails", audio_decode_plan(1000, 2, 44100.0, 48000.0, SIZE_MAX, &planned) != 0);
 
   // Checked growth: doubling, never past the cap, never wrapping.
   size_t cap = 0;

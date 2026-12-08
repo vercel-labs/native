@@ -18,10 +18,17 @@
 #define AUDIO_MIN_RATE 3000.0
 #define AUDIO_MAX_RATE 768000.0
 
-// The most encoded bytes one decode call reads, and the most frames it keeps per channel. A frame
-// is float32 on each of two channels, so the frame cap is also a 128 MiB cap per stage.
-#define AUDIO_MAX_ENCODED_BYTES ((size_t)256u * 1024u * 1024u)
-#define AUDIO_MAX_FRAMES ((size_t)16777216u)
+// The caps a decode plans within: the encoded bytes one call reads, the frames it keeps per
+// channel, and the bytes one stage's planar float32 buffers take across up to two channels. They
+// follow what a browser decodes: an hour of 44.1 kHz or 48 kHz stereo audio is 158,760,000 or
+// 172,800,000 frames and at most 1.38 GB of file as 32-bit PCM. The frame cap holds that hour
+// with room past it, the encoded cap is the frame cap at the 8 bytes a 32-bit stereo frame takes
+// (PCM16, PCM24, PCM32 and float32 all fit inside it for the hour), and the byte cap bounds the
+// buffers of one decode stage, both channels together, at 2 GiB. A size from the file is checked
+// with subtraction or division, so it can't overflow the count a buffer is sized from.
+#define AUDIO_MAX_FRAMES ((size_t)200000000u)
+#define AUDIO_MAX_ENCODED_BYTES (AUDIO_MAX_FRAMES * (size_t)8u)
+#define AUDIO_MAX_DECODED_BYTES ((size_t)2u * 1024u * 1024u * 1024u)
 
 /** Whether a sample rate is one the engine accepts. */
 static inline int audio_rate_valid(double rate) {
@@ -29,17 +36,54 @@ static inline int audio_rate_valid(double rate) {
 }
 
 /**
+ * Whether `frames` of `channels` float32 samples fit the decoded byte cap. Dividing the cap keeps
+ * the check from computing a product that could overflow before it is compared.
+ */
+static inline int audio_decoded_bytes_ok(size_t frames, unsigned channels) {
+  if (channels < 1 || channels > 2) return 0;
+  return frames <= AUDIO_MAX_DECODED_BYTES / sizeof(float) / (size_t)channels;
+}
+
+/**
  * The frames a resample from `from` to `to` produces, rounded to nearest and at least one. Fails
- * when either rate is out of range, the source is empty, or the result would pass `max_frames`.
+ * when either rate is out of range, the source is empty, the budget is above `AUDIO_MAX_FRAMES`,
+ * or the result would pass `max_frames`.
  */
 static inline int audio_resampled_frames(size_t frames, double from, double to, size_t max_frames,
                                          size_t *out_frames) {
   if (out_frames == NULL) return -1;
   if (!audio_rate_valid(from) || !audio_rate_valid(to)) return -1;
+  // A budget inside the module cap is exact as a double and in range as a size_t. A larger one,
+  // SIZE_MAX in particular, can round up past the largest size_t and leave the cast undefined.
+  if (max_frames > AUDIO_MAX_FRAMES) return -1;
   if (frames == 0 || frames > max_frames) return -1;
   double scaled = floor((double)frames * to / from + 0.5);
   if (!isfinite(scaled) || scaled < 0.0 || scaled > (double)max_frames) return -1;
   *out_frames = scaled < 1.0 ? (size_t)1 : (size_t)scaled;
+  return 0;
+}
+
+/**
+ * The frames a decode keeps at the target rate: the budget and the source count and its bytes
+ * checked against the caps, then the resampled count and its bytes checked the same way. A plan is
+ * either a size both stages allow or a failure, so an expansion past the caps never reaches an
+ * allocation.
+ */
+static inline int audio_decode_plan(size_t frames, unsigned channels, double from, double to,
+                                    size_t max_frames, size_t *out_frames) {
+  if (out_frames == NULL) return -1;
+  if (!audio_rate_valid(from) || !audio_rate_valid(to)) return -1;
+  if (max_frames > AUDIO_MAX_FRAMES) return -1;
+  if (frames == 0 || frames > max_frames) return -1;
+  if (!audio_decoded_bytes_ok(frames, channels)) return -1;
+  if (from == to) {
+    *out_frames = frames;
+    return 0;
+  }
+  size_t resampled = 0;
+  if (audio_resampled_frames(frames, from, to, max_frames, &resampled) != 0) return -1;
+  if (!audio_decoded_bytes_ok(resampled, channels)) return -1;
+  *out_frames = resampled;
   return 0;
 }
 

@@ -33,6 +33,10 @@ double audio_context_rate(AudioContext *c);
 /** Allocates a silent buffer with room for `frames` frames on each channel. */
 int32_t audio_buffer_new(AudioContext *c, int channels, int frames, double rate);
 
+/** Stores a buffer whose channel data the caller filled, taking ownership of both pointers. */
+int32_t audio_buffer_adopt(AudioContext *c, int channels, int frames, double rate, float *left,
+                           float *right);
+
 /** The buffer with this id, or NULL. */
 AudioBufferData *audio_buffer_get(AudioContext *c, int32_t id);
 

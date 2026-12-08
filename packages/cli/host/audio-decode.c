@@ -50,6 +50,8 @@ static void decoded_free(Decoded *d) {
 static int decode_wav(const uint8_t *data, size_t len, Decoded *out) {
   AudioWavHeader h;
   if (audio_parse_wav_header(data, len, AUDIO_MAX_FRAMES, &h) != 0) return -1;
+  // The header bounds the count; the byte cap confirms the two buffers below are within budget.
+  if (!audio_decoded_bytes_ok(h.frames, h.channels)) return -1;
   size_t frames = h.frames;
   size_t bytes = (size_t)(h.bits / 8);
   float *l = (float *)malloc(frames * sizeof(float));
@@ -482,35 +484,32 @@ int32_t host_audio_decode(int32_t context_id, const uint8_t *data, size_t len) {
     free(right);
     right = NULL;
   }
-  // A rate that differs at all is resampled: a near-equal one still shifts the frame count.
+  // The plan holds the source count, the resampled count and both byte sizes to the caps. A rate
+  // that differs at all is resampled: a near-equal one still shifts the frame count.
+  size_t planned = 0;
+  if (audio_decode_plan(frames, (unsigned)channels, decoded.rate, target, AUDIO_MAX_FRAMES, &planned) != 0) goto fail;
   if (decoded.rate != target) {
-    size_t n = 0;
-    if (audio_resampled_frames(frames, decoded.rate, target, AUDIO_MAX_FRAMES, &n) != 0) goto fail;
+    size_t n = planned;
+    // One channel at a time, so the source a channel came from is freed before the next resample
+    // allocates.
     float *rl = resample_linear(left, frames, decoded.rate, target, n);
-    float *rr = channels > 1 ? resample_linear(right, frames, decoded.rate, target, n) : NULL;
-    if (rl == NULL || (channels > 1 && rr == NULL)) {
-      free(rl);
-      free(rr);
-      goto fail;
-    }
+    if (rl == NULL) goto fail;
     free(left);
-    free(right);
     left = rl;
-    right = rr;
+    if (channels > 1) {
+      float *rr = resample_linear(right, frames, decoded.rate, target, n);
+      if (rr == NULL) goto fail;
+      free(right);
+      right = rr;
+    }
     frames = n;
   }
   if (frames == 0 || frames > (size_t)INT_MAX) goto fail;
-  {
-    int32_t id = audio_buffer_new(c, channels, (int)frames, target);
-    if (id < 0) goto fail;
-    AudioBufferData *b = audio_buffer_get(c, id);
-    if (b == NULL) goto fail;
-    memcpy(b->data[0], left, frames * sizeof(float));
-    if (channels > 1) memcpy(b->data[1], right, frames * sizeof(float));
-    free(left);
-    free(right);
-    return id;
-  }
+  // The plan sized these buffers, so the context takes them as they are: no second copy of the
+  // decoded PCM, and no silent allocation to copy into.
+  int32_t id = audio_buffer_adopt(c, channels, (int)frames, target, left, right);
+  if (id < 0) goto fail;
+  return id;
 fail:
   free(left);
   free(right);

@@ -2061,27 +2061,55 @@ void host_audio_biquad_type(int32_t id, int32_t node, int32_t type) {
   cmd_push(c, &cmd);
 }
 
-int32_t audio_buffer_new(AudioContext *c, int channels, int frames, double rate) {
-  if (c == NULL || channels < 1 || channels > 2 || frames < 0) return -1;
-  int id = -1;
+static int buffer_find_slot(const AudioContext *c) {
   for (int i = 1; i < AUDIO_MAX_BUFFERS; i++) {
-    if (c->buffers[i] == NULL) { id = i; break; }
+    if (c->buffers[i] == NULL) return i;
   }
+  return -1;
+}
+
+/** Stores a buffer at a free slot, taking ownership of the channel data it is given on success. */
+static int32_t buffer_store(AudioContext *c, int channels, int frames, double rate, float *left,
+                            float *right) {
+  int id = buffer_find_slot(c);
   if (id < 0) return -1;
   AudioBufferData *b = (AudioBufferData *)calloc(1, sizeof(AudioBufferData));
   if (b == NULL) return -1;
   b->channels = channels;
   b->frames = frames;
   b->rate = rate > 0 ? rate : c->rate;
+  b->data[0] = left;
+  b->data[1] = right;
+  c->buffers[id] = b;
+  return id;
+}
+
+int32_t audio_buffer_new(AudioContext *c, int channels, int frames, double rate) {
+  if (c == NULL || channels < 1 || channels > 2 || frames < 0) return -1;
+  if (buffer_find_slot(c) < 0) return -1;
+  float *data[2] = {NULL, NULL};
   for (int ch = 0; ch < channels; ch++) {
-    b->data[ch] = (float *)calloc((size_t)frames, sizeof(float));
-    if (b->data[ch] == NULL) {
-      audio_buffer_free(b);
+    data[ch] = (float *)calloc((size_t)frames, sizeof(float));
+    if (data[ch] == NULL) {
+      free(data[0]);
+      free(data[1]);
       return -1;
     }
   }
-  c->buffers[id] = b;
+  int32_t id = buffer_store(c, channels, frames, rate, data[0], data[1]);
+  if (id < 0) {
+    free(data[0]);
+    free(data[1]);
+  }
   return id;
+}
+
+int32_t audio_buffer_adopt(AudioContext *c, int channels, int frames, double rate, float *left,
+                           float *right) {
+  if (c == NULL || channels < 1 || channels > 2 || frames < 0 || left == NULL) return -1;
+  if (channels == 1 && right != NULL) return -1;
+  if (channels == 2 && (right == NULL || right == left)) return -1;
+  return buffer_store(c, channels, frames, rate, left, right);
 }
 
 AudioBufferData *audio_buffer_get(AudioContext *c, int32_t id) {
