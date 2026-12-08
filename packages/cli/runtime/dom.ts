@@ -2196,6 +2196,14 @@ function appendChecked(parent: Node, node: Node): void {
   // What a detached tree holds has no box to style yet: the insertion that puts it in the
   // document styles the subtree then.
   if (!parent.isConnected) return;
+  // A sheet that joins the document changes the cascade for every element — a new <style>, or a
+  // compiled one coming back — so the next pass rebuilds the document's sheet list.
+  if (holdsSheetElement(node)) {
+    noteStructureChange(parent);
+    noteDetailsInserted(node);
+    invalidateStyle();
+    return;
+  }
   if (styleInsertedText(parent, node) || styleAppendedBox(parent, node)) return;
   noteStructureChange(parent);
   noteDetailsInserted(node);
@@ -3037,12 +3045,20 @@ export class Node extends EventTarget {
     refreshSheet(this);
     if (!this.isConnected) return;
     let textOnly = true;
-    for (const c of removed) if (!c.isTextNode) { textOnly = false; break; }
+    let styleLeft = false;
+    for (const c of removed) {
+      if (!c.isTextNode) textOnly = false;
+      if (holdsSheetElement(c)) styleLeft = true;
+    }
     // Only text changed, which no selector can see (a text run is no child to :has() or :nth-*):
     // the new run takes its style against this element here, and the frame lays out and paints.
     if (!textOnly || textDataMovesStyle(this)) {
       noteStructureChange(this);
-      invalidateStyleOf(this);
+      // A sheet whose <style> a text write drops changes the cascade for every element, as a
+      // removal does, so the next pass rebuilds the document's sheet list instead of restyling
+      // one subtree.
+      if (styleLeft) invalidateStyle();
+      else invalidateStyleOf(this);
       return;
     }
     if (fresh !== null) {
@@ -3276,7 +3292,10 @@ export class Node extends EventTarget {
     if (!this.isConnected) return node;
     if (styleInsertedText(this, node)) return node;
     noteStructureChange(this);
-    invalidateStyleOf(this);
+    // A sheet that joins the document changes the cascade for every element, as one that leaves
+    // does, so the next pass rebuilds the document's sheet list rather than restyling a subtree.
+    if (holdsSheetElement(node)) invalidateStyle();
+    else invalidateStyleOf(this);
     return node;
   }
   removeChild(child?: any): Node {
@@ -3319,7 +3338,10 @@ export class Node extends EventTarget {
     // A transition doesn't survive the element leaving the document: it is canceled there.
     if (wasConnected) cancelTransitionOnDetach(child);
     noteStructureChange(this);
-    invalidateStyleOf(this);
+    // A sheet whose <style> leaves the document changes the cascade for every element, so the
+    // next pass rebuilds the document's sheet list instead of restyling one subtree.
+    if (wasConnected && holdsSheetElement(child)) invalidateStyle();
+    else invalidateStyleOf(this);
     return child;
   }
   replaceChild(next?: any, old?: any): Node {
@@ -3442,7 +3464,13 @@ export class Node extends EventTarget {
     if (added.length > 0 || removed.length > 0) noteChildList(this, added, removed);
     refreshSheet(this);
     if (added.length > 0 || removed.length > 0) noteStructureChange(this);
-    if (this.isConnected) invalidateStyleOf(this);
+    // A sheet that joins or leaves the document changes the cascade for every element, so the
+    // next pass rebuilds the document's sheet list instead of restyling one subtree.
+    let sheetMoved = false;
+    for (const c of removed) if (holdsSheetElement(c)) sheetMoved = true;
+    for (const c of added) if (holdsSheetElement(c)) sheetMoved = true;
+    if (this.isConnected && sheetMoved) invalidateStyle();
+    else if (this.isConnected) invalidateStyleOf(this);
   }
   replaceWith(...nodes: (Node | string | number | null | undefined)[]): void {
     const parent = this.parentNode;
@@ -16942,6 +16970,22 @@ function refreshAdded(node: Node): void {
     refreshSubtree(node);
     if (CUSTOM_DEFS > 0) connectedSubtree(node);
   } else if (node.nodeType === 3) refreshTextOwner(node);
+}
+
+/**
+ * Whether a subtree holds an element that carries a style sheet — a <style>, or a <link> that
+ * loads one — whose joining or leaving the document changes the cascade for every element.
+ */
+function holdsSheetElement(node: Node): boolean {
+  if (node.nodeType === 1) {
+    if (node.localName === "style") return true;
+    if (node.localName === "link") {
+      const rel = (node as Element).getAttribute("rel");
+      if (rel !== null && rel.toLowerCase().split(/[ \t\n\r\f]+/).indexOf("stylesheet") >= 0) return true;
+    }
+  }
+  for (const c of node.kids) if (c.pseudoKind === P.PE_NONE && holdsSheetElement(c)) return true;
+  return false;
 }
 
 /** The sheets behind the document's <style> elements, in document order. */

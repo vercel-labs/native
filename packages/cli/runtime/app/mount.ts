@@ -5,7 +5,7 @@ import { DocumentType, HTMLElement, adoptImageSource, adoptMediaSource, HTMLInpu
 import { setDocumentMode } from "../quirk.ts";
 import { setPageCharset } from "../dom.ts";
 import { clearPaintDamage, layoutEpoch, stateUsage, takeStyleRoots, paintMarkTrace } from "../invalidation.ts";
-import { computeStyles, restyleSubtree, containerStale, disableCompiledSheet, resetCompiledText, setCompiledSheetOff, resetCounterStyles, resetDeviceMetrics, resetDisabledSheets, resetAppendedSubtreeCheck, refreshTextRunDependence, setFontFeatures, setFontPalettes, setFontVariations, tables, takeStartingDirty } from "../style.ts";
+import { computeStyles, restyleSubtree, containerStale, disableCompiledSheet, resetCompiledText, setCompiledNodeLookup, setCompiledSheetOff, resetCounterStyles, resetDeviceMetrics, resetDisabledSheets, resetAppendedSubtreeCheck, refreshTextRunDependence, setFontFeatures, setFontPalettes, setFontVariations, tables, takeStartingDirty } from "../style.ts";
 import { absolutePosition, layoutRoot, viewport, scrollIntoView, snapAfterLayout } from "../layout.ts";
 import { resetMeasureCache } from "../layout/box-model.ts";
 import { resetBreakCache } from "../layout/inline.ts";
@@ -699,6 +699,9 @@ export function mount(t: AppTables): void {
     const at = pageNodes.indexOf(owner);
     if (at >= 0) disableCompiledSheet(at);
   });
+  // The same node table lets a compiled sheet tell whether its <style> or <link> is still in the
+  // document: a sheet whose element has left the tree applies nothing (see style.ts).
+  setCompiledNodeLookup((i: number) => (i >= 0 && i < pageNodes.length ? pageNodes[i] : null));
   document.titleText = t.title;
   invalidateStyle();
   // The fragment the app was opened with names a stretch of text to paint as the target.

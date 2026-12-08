@@ -2391,7 +2391,9 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
       queriedContainers.length = 0;
     }
     // A pass starts at the document's root: the runtime sheets in document order, then the
-    // adopted ones, which a style sheet's rules cascade against.
+    // adopted ones, which a style sheet's rules cascade against. The compiled sheets whose
+    // elements have left the tree stand down before any rule is tested.
+    refreshSheetAttachment();
     resetMediaPass();
     activeSheets = [];
     collectSheets(document.documentElement, activeSheets, null);
@@ -3711,6 +3713,48 @@ function isLogicalSide(p: number): boolean {
 }
 
 /**
+ * The four-sided family a declaration belongs to, whether it spells its side physically or
+ * logically: the margins, the paddings, the insets, the border widths, styles and colours, the
+ * sizes, the corner radii, and the scroll insets. -1 for a property whose used value never
+ * depends on the writing mode.
+ */
+export function sideFamilyOf(p: number): number {
+  const slot = sideSlot(p);
+  if (slot >= 0) {
+    // The physical slots come in fours per family; the sizes, corners and scroll insets follow.
+    if (slot < 24) return slot >> 2;
+    if (slot < 30) return 6;
+    if (slot < 34) return 7;
+    if (slot < 38) return 8;
+    return 9;
+  }
+  if (p >= P.P_MARGIN_BLOCK_START && p <= P.P_MARGIN_INLINE_END) return 0;
+  if (p >= P.P_PADDING_BLOCK_START && p <= P.P_PADDING_INLINE_END) return 1;
+  if (p >= P.P_INSET_BLOCK_START && p <= P.P_INSET_INLINE_END) return 2;
+  if (p >= P.P_BORDER_BLOCK_START_WIDTH && p <= P.P_BORDER_INLINE_END_WIDTH) return 3;
+  if (p >= P.P_BORDER_BLOCK_START_STYLE && p <= P.P_BORDER_INLINE_END_STYLE) return 4;
+  if (p >= P.P_BORDER_BLOCK_START_COLOR && p <= P.P_BORDER_INLINE_END_COLOR) return 5;
+  if (p >= P.P_INLINE_SIZE && p <= P.P_MAX_BLOCK_SIZE) return 6;
+  if (p >= P.P_BORDER_START_START_RADIUS && p <= P.P_BORDER_END_END_RADIUS_Y) return 7;
+  if (p >= P.P_SCROLL_MARGIN_BLOCK_START && p <= P.P_SCROLL_MARGIN_INLINE_END) return 8;
+  if (p >= P.P_SCROLL_PADDING_BLOCK_START && p <= P.P_SCROLL_PADDING_INLINE_END) return 9;
+  return -1;
+}
+
+/**
+ * Whether two declarations can settle onto the same used side, so the cascade order between them
+ * decides which one wins: a physical spelling and a logical one of one side, or two logical ones
+ * that name the same slot under some writing mode. Two physical spellings of a family name
+ * different sides (or sizes), and never compete.
+ */
+export function sideCompetes(a: number, b: number): boolean {
+  if (a === b) return false;
+  const family = sideFamilyOf(a);
+  if (family < 0 || family !== sideFamilyOf(b)) return false;
+  return sideSlot(a) < 0 || sideSlot(b) < 0;
+}
+
+/**
  * The physical property a logical side property settles onto on `el`'s own axes, or -1 when `p`
  * is physical. A logical property shares its computed value with the physical side it names
  * (CSS Logical 1 §4), so a computed-style read answers from that side's slot.
@@ -3767,9 +3811,43 @@ const RULE_DISABLED = 1;
 const RULE_TAKEN_OVER = 2;
 let ruleState: number[] = [];
 
+/**
+ * The compiled sheets whose element is not in the document. A sheet's rules apply only while the
+ * <style> or <link> they came from is in the tree, as a browser's do; the flags are worked out
+ * again at the start of each pass rather than tracked through every way a node can leave the
+ * tree (a removal, a text write that drops it, `innerHTML`, a move).
+ */
+const detachedSheets = new Set<number>();
+
+/** The app's node table, so a compiled sheet can ask whether its element is still in the document. */
+let compiledNodeAt: ((nodeIndex: number) => Node | null) | null = null;
+
+export function setCompiledNodeLookup(fn: (nodeIndex: number) => Node | null): void {
+  compiledNodeAt = fn;
+}
+
+/** Notes which compiled sheets' elements are no longer in the document. */
+function refreshSheetAttachment(): void {
+  if (compiledNodeAt === null) return;
+  ensureRuleState();
+  detachedSheets.clear();
+  for (let i = 0; i < tables.nodeSheet.length; i++) {
+    const sheet = tables.nodeSheet[i];
+    if (sheet < 0) continue;
+    const node = compiledNodeAt(i);
+    if (node === null || !node.isConnected) detachedSheets.add(sheet);
+  }
+}
+
 /** Whether a compiled rule stands down. Rule ids outside the current table set never do. */
 function ruleStandsDown(r: number): boolean {
-  return r < ruleState.length && ruleState[r] !== RULE_APPLIES;
+  if (r >= ruleState.length) return false;
+  if (ruleState[r] !== RULE_APPLIES) return true;
+  // Only a rule a compiled sheet carries leaves the cascade with that sheet's element. A rule
+  // with no sheet is not one of a sheet's: an SVG presentation-attribute slot, which the runtime
+  // fills from the element's own attributes, stays in force.
+  const sheet = tables.ruleSheet[r];
+  return sheet >= 0 && detachedSheets.has(sheet);
 }
 
 /** Makes the per-rule state array match the table set the style engine is using. */

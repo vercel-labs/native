@@ -1773,9 +1773,12 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
 
   // A node's unconditional declarations merge into as few baked rules as the cascade allows, but
   // a merged run belongs to one sheet (see below), which costs a rule per sheet per node. Only a
-  // page with a script can reach a sheet through the CSSOM at all, so a build that compiles no
-  // script keeps the compact one-rule-per-node form.
-  const sheetRuns = !options.ignoreScripts && sheets.length > 1 &&
+  // page with a script can reach a sheet through the CSSOM or drop its element at runtime, so a
+  // build that compiles no script keeps the compact one-rule-per-node form. A mutable build keeps
+  // the sheet a merged run came from even when the page has a single sheet: without it every rule
+  // without a sheet — an SVG presentation-attribute slot among them — would look like that
+  // sheet's, and its element leaving the tree would take the slot down too.
+  const sheetRuns = !options.ignoreScripts && sheets.length > 0 &&
     (scripts.length > 0 || handlers.length > 0 || scriptText.length > 0);
   nodes.forEach((node, i) => {
     if (node.tag === "#text") return;

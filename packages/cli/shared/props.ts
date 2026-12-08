@@ -2018,17 +2018,26 @@ export const CONTENT_NONE = -1;
 /** The CSS name each id serializes as, by id. */
 export const PROPERTY_NAMES: string[] = PROPS.map((p) => p[1]);
 
+/**
+ * The spellings the property table answers for under another name: the prefixed form of a
+ * property this build knows by its unprefixed name, and the old grid names for gap, which are
+ * aliases of the box-alignment ones. A declaration's view enumerates them beside the property
+ * names, so one shared list keeps a readable spelling and an own key together.
+ */
+export const PROPERTY_ALIASES: ReadonlyMap<string, number> = new Map([
+  ["-webkit-line-clamp", P_LINE_CLAMP],
+  ["grid-row-gap", P_ROW_GAP],
+  ["grid-column-gap", P_COLUMN_GAP],
+  ["-webkit-appearance", P_APPEARANCE],
+  ["-webkit-app-region", P_APP_REGION],
+  ["-webkit-user-select", P_USER_SELECT],
+  ["-webkit-mask-image", P_MASK_IMAGE],
+]);
+
 /** The property id for a CSS property name, or -1 when it isn't one native supports. */
 export function propertyId(name: string): number {
-  // The prefixed spelling of a property this build knows by its unprefixed name, and the old
-  // grid names for gap, which are aliases of the box-alignment ones.
-  if (name === "-webkit-line-clamp") return P_LINE_CLAMP;
-  if (name === "grid-row-gap") return P_ROW_GAP;
-  if (name === "grid-column-gap") return P_COLUMN_GAP;
-  if (name === "-webkit-appearance") return P_APPEARANCE;
-  if (name === "-webkit-app-region") return P_APP_REGION;
-  if (name === "-webkit-user-select") return P_USER_SELECT;
-  if (name === "-webkit-mask-image") return P_MASK_IMAGE;
+  const alias = PROPERTY_ALIASES.get(name);
+  if (alias !== undefined) return alias;
   return PROPERTY_NAMES.indexOf(name);
 }
 
