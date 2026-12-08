@@ -593,7 +593,7 @@ export async function ensureDevHost(log: (message: string) => void, options: Ens
     log("building the dev host (once per SDK version)…");
     mkdirSync(join(dir, "node_modules", "@scriptc"), { recursive: true });
     writeFileSync(join(dir, "package.json"), '{ "type": "module" }\n');
-    linkScriptcTypes(dir);
+    linkScriptcTypes(dir, dir);
     // The island's package: the same install the app's build would resolve.
     const node = installedPackage(ROOT, "@scriptc/node");
     if (node === null) throw new Error("native: @scriptc/node is not installed beside the CLI");

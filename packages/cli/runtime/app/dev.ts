@@ -460,6 +460,17 @@ export function mountDev(compiled: AppTables): void {
 /** The island's bundle reload, installed by onScripts once the host has a loader. */
 let scriptsHandler: (() => void) | null = null;
 
+/** Tells the dev command this process ran the bundle for `token`: it waits for this file to name
+ *  the token it wrote, and reports the reload as done when it does. */
+function acknowledgeScripts(token: string): void {
+  if (files.scriptsFile === "" || token === "") return;
+  try {
+    writeFileSync(files.scriptsFile + ".ack", token);
+  } catch {
+    // The window runs the bundle either way; only the dev command's report is lost.
+  }
+}
+
 /**
  * The island side of `native dev`: runs the app's first bundle, then every bundle the dev
  * command writes, in the page that is already open. A page reload is a markup reload plus a
@@ -474,8 +485,16 @@ export function onScripts(loader: { run(file: string): string; reset(): void }):
   };
   // A bundle that was never written comes from a first build that failed: the dev command
   // printed why, and reading the missing file would only add an ENOENT stack to it.
-  if (bundle !== "" && !existsSync(bundle)) process.stderr.write(`native: no script bundle was written, so the page's scripts are not running\n`);
-  else report(loader.run(bundle));
+  if (bundle !== "" && !existsSync(bundle)) {
+    process.stderr.write(`native: no script bundle was written, so the page's scripts are not running\n`);
+  } else {
+    report(loader.run(bundle));
+    // A token already on disk when this process starts belongs to the bundle it has just run: the
+    // dev command writes one for the save that opened the window, and a host that read the file
+    // before writing its first poll would take that token for its own starting point and never
+    // report the reload. The window ran the bundle, so the reload happened — and only then.
+    if (files.scriptsFile !== "") acknowledgeScripts(files.scripts);
+  }
   if (files.scriptsFile === "") return;
   scriptsHandler = () => {
     const token = files.scripts;
@@ -494,7 +513,7 @@ export function onScripts(loader: { run(file: string): string; reset(): void }):
     } finally {
       // Whatever the reload did, the hand-over is not left behind for a later process.
       removeDevState(stateFile);
-      writeFileSync(files.scriptsFile + ".ack", token);
+      acknowledgeScripts(token);
     }
   };
 }

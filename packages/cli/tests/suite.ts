@@ -38,6 +38,7 @@ export const FAST_TESTS: ReadonlySet<string> = new Set([
   "app-info.ts",
   "audio-decode-limits.ts",
   "build-cache.ts",
+  "build-dir-links.ts",
   "canvas-premultiply.ts",
   "ci-fast-tier.ts",
   "ci-flake-log.ts",
