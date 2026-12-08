@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 const dir = mkdtempSync(join(tmpdir(), "native-audio-decode-limits-"));
 const exe = join(dir, "audio-decode-limits-test");
 const cc = spawnSync("cc", ["-O1", "-g", "-Wall", "-Wextra", "-fsanitize=address,undefined",
-  "-fno-sanitize-recover=all", "-I", "host", "tests/audio-decode-limits-test.c", "-o", exe], { stdio: "inherit" });
+  "-fno-sanitize-recover=all", "-I", "host", "tests/audio-decode-limits-test.c", "-lm", "-o", exe], { stdio: "inherit" });
 if (cc.status !== 0) {
   console.error("native: could not build the audio decode limits test");
   process.exit(1);
