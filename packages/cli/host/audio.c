@@ -32,6 +32,7 @@
 #endif
 
 #include "audio.h"
+#include "audio-decode-plan.h"
 
 // ---------------------------------------------------------------------------
 // Sizes
@@ -1674,6 +1675,13 @@ static AudioContext *context_new(int offline, double rate) {
 }
 
 int32_t host_audio_context_create(double rate, int32_t offline) {
+  // A real-time context may name no rate, leaving the device to pick one; every other context and
+  // rate has to be one the engine actually runs at.
+  if (rate == 0.0) {
+    if (offline) return -1;
+  } else if (!audio_rate_valid(rate)) {
+    return -1;
+  }
   AudioContext *c = context_new(offline, rate);
   if (c == NULL) return -1;
   if (!offline) {

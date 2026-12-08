@@ -236,6 +236,24 @@ async function main(): Promise<void> {
   const played = (await decodeContext.startRendering()).getChannelData(0);
   ok("decode plays", near(played[1], 0.25, 1e-5), "v=" + n(played[1]));
 
+  // A file whose rate is outside Web Audio's range is refused before anything is decoded, and the
+  // context still decodes the next file.
+  const slowWav = wavBytes();
+  slowWav[24] = 1;
+  slowWav[25] = 0;
+  slowWav[26] = 0;
+  slowWav[27] = 0;
+  let refused = false;
+  try {
+    await decodeContext.decodeAudioData(slowWav.buffer as ArrayBuffer);
+  } catch (error) {
+    refused = error instanceof Error && /EncodingError/.test(error.message);
+  }
+  ok("decode rejects an out-of-range sample rate", refused, String(refused));
+  const afterRefusal = await decodeContext.decodeAudioData(wavBytes().buffer as ArrayBuffer);
+  ok("decode still works after a refusal", afterRefusal.length === 4 && afterRefusal.sampleRate === 8000,
+    afterRefusal.length + "/" + afterRefusal.sampleRate);
+
   // The compressed decoders, through fetch so the app's bundled file reaches decodeAudioData.
   const fileContext = new OfflineAudioContext(1, 1, 44100);
   const mp3 = await fileContext.decodeAudioData(await (await fetch("tone.mp3")).arrayBuffer());

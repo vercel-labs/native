@@ -12,7 +12,8 @@ import { AudioBufferSourceNode, ConstantSourceNode, OscillatorNode } from "./sou
 import { MediaElementAudioSourceNode } from "./media-source.ts";
 import { setAudioFrameHook } from "../audio-hook.ts";
 import {
-  hostAudioBufferChannels, hostAudioBufferFrames, hostAudioBufferRate, hostAudioContextClose,
+  hostAudioBufferChannels, hostAudioBufferFrames, hostAudioBufferRate, hostAudioBufferRelease,
+  hostAudioContextClose,
   hostAudioContextCollect, hostAudioContextCreate, hostAudioContextRate, hostAudioContextRendered,
   hostAudioContextResume, hostAudioContextSuspend, hostAudioDecode, hostAudioEvents,
   hostAudioOfflineRender,
@@ -35,6 +36,11 @@ export interface OfflineAudioContextOptions {
 // offline reports them from startRendering itself, and a real-time one from the frame hook.
 const CONTEXTS: BaseAudioContext[] = [];
 let hookInstalled = false;
+
+/** The engine's sample-rate policy, which a context and its decode target are both held to. */
+function validSampleRate(rate: number): boolean {
+  return Number.isFinite(rate) && rate >= 3000 && rate <= 768000;
+}
 
 function installHook(): void {
   if (hookInstalled) return;
@@ -203,10 +209,17 @@ export class BaseAudioContext extends AudioEventTarget {
       const bytes = new Uint8Array(audioData);
       const id = hostAudioDecode(this._native, bytes);
       if (id < 0) throw new Error("EncodingError: the audio data could not be decoded");
-      const buffer = AudioBuffer._fromNative(this, id);
-      if (buffer.length === 0 || hostAudioBufferChannels(this._native, id) === 0 ||
-          hostAudioBufferFrames(this._native, id) === 0 || !(hostAudioBufferRate(this._native, id) > 0)) {
-        throw new Error("EncodingError: the audio data decoded to nothing");
+      let buffer: AudioBuffer;
+      try {
+        buffer = AudioBuffer._fromNative(this, id);
+        if (buffer.length === 0 || hostAudioBufferChannels(this._native, id) === 0 ||
+            hostAudioBufferFrames(this._native, id) === 0 || !(hostAudioBufferRate(this._native, id) > 0)) {
+          throw new Error("EncodingError: the audio data decoded to nothing");
+        }
+      } catch (error) {
+        // Nothing keeps the native buffer when the wrapper or the check refuses it.
+        hostAudioBufferRelease(this._native, id);
+        throw error;
       }
       if (successCallback !== undefined) successCallback(buffer);
       return buffer;
@@ -235,10 +248,15 @@ export class BaseAudioContext extends AudioEventTarget {
 /** The real-time context. It starts running, so an app that never asks is still heard. */
 export class AudioContext extends BaseAudioContext {
   constructor(options: AudioContextOptions = {}) {
+    // Read once: an accessor must not answer differently to the check and to the engine.
+    const sampleRate = options.sampleRate;
     if (options.latencyHint !== undefined && typeof options.latencyHint === "number" && !(options.latencyHint >= 0)) {
       throw new TypeError("latencyHint must not be negative");
     }
-    super(false, options.sampleRate !== undefined ? options.sampleRate : 0);
+    if (sampleRate !== undefined && !validSampleRate(sampleRate)) {
+      throw new Error(`NotSupportedError: sampleRate must be between 3000 and 768000, not ${sampleRate}`);
+    }
+    super(false, sampleRate !== undefined ? sampleRate : 0);
     hostAudioContextResume(this._native);
     this.setState("running");
   }
@@ -285,11 +303,16 @@ export class OfflineAudioContext extends BaseAudioContext {
       ? { numberOfChannels: optionsOrChannels, length: length === undefined ? 0 : length, sampleRate: sampleRate === undefined ? 0 : sampleRate }
       : optionsOrChannels;
     const channels = settings.numberOfChannels === undefined ? 1 : settings.numberOfChannels;
+    // Read once: an accessor must not answer differently to the check and to the engine.
+    const rate = settings.sampleRate;
     if (channels < 1 || channels > 2) {
       throw new Error(`NotSupportedError: an OfflineAudioContext renders 1 or 2 channels here, not ${channels}`);
     }
     if (!(settings.length > 0)) throw new Error("NotSupportedError: length must be positive");
-    super(true, settings.sampleRate);
+    if (!validSampleRate(rate)) {
+      throw new Error(`NotSupportedError: sampleRate must be between 3000 and 768000, not ${rate}`);
+    }
+    super(true, rate);
     this.numberOfChannels = channels;
     this.length = Math.floor(settings.length);
   }
