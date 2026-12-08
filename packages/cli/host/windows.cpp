@@ -5927,7 +5927,27 @@ void host_event_text(str_cb receive) {
   receive((const uint8_t *)g_event.text, strlen(g_event.text));
 }
 
-void host_target_text(str_cb receive) { receive((const uint8_t *)"", 0); }
+/**
+ * The text fragment the app was opened with, from NATIVE_TARGET_TEXT: the value a URL's
+ * #:~:text= directive carries, which ::target-text paints. An app opened without one says so by
+ * answering nothing.
+ */
+void host_target_text(str_cb receive) {
+  DWORD n = GetEnvironmentVariableW(L"NATIVE_TARGET_TEXT", NULL, 0);
+  if (n <= 1) return;
+  wchar_t *wide = (wchar_t *)malloc((size_t)n * sizeof(wchar_t));
+  if (!wide) return;
+  DWORD got = GetEnvironmentVariableW(L"NATIVE_TARGET_TEXT", wide, n);
+  if (got > 0 && got < n) {
+    size_t utf8_len = 0;
+    char *utf8 = utf16_to_utf8(wide, (size_t)got, &utf8_len);
+    if (utf8) {
+      receive((const uint8_t *)utf8, utf8_len);
+      free(utf8);
+    }
+  }
+  free(wide);
+}
 
 /** The phase of the input method's composition that the EV_COMPOSE being handled reports. */
 int32_t host_composition_phase(void) { return g_compose_phase; }
