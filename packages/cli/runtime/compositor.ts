@@ -14,12 +14,13 @@ import * as P from "../shared/props.ts";
 import type { Node } from "./dom.ts";
 import { Element } from "./dom.ts";
 import { display } from "./layout/box-model.ts";
-import { dirty, markPaintDirty, setCompositorStyleInvalidation } from "./invalidation.ts";
+import { dirty, markFullPaint, markPaintDirty, setCompositorStyleInvalidation } from "./invalidation.ts";
 import { hasTransform, pageMatrix } from "./transform.ts";
 import { viewport } from "./layout.ts";
 import { absolutePosition } from "./layout/geometry.ts";
 import { hostDamageReference, hostFrameListWhole, hostPresent, hostPresentRegion, hostUpdateOpacity, hostUpdateTransform, hostVerifyDamage } from "./host.ts";
 import { damageVerify } from "./paint-damage.ts";
+import { LAYER_TRANSFORM, willChangeBits } from "./layers.ts";
 
 /** Bit flags for what the last paint recorded for an element. */
 const RECORDED_TRANSFORM = 1;
@@ -95,6 +96,44 @@ class Recorded {
   m: number[] | null = null;
 }
 const recorded = new Map<Node, Recorded>();
+
+/**
+ * Elements promoted to a layer because their transform is written from script, without
+ * `will-change`. The paint gives them a layer wrapper and an identity transform command, so the
+ * frames after the promotion edit that command and composite the layer instead of painting the
+ * page. A filtered box keeps its rasterized result with it (the blur is rastered once), and a
+ * transform-only frame moves that picture, as a composited layer does in Chrome.
+ *
+ * Promotion happens on the write that finds the box already transformed — the box has moved at
+ * least once, so it is a repeated change, not a one-off style write. The promotion paint is full:
+ * the page's display list gains a layer, which a damage-limited paint can't describe. `isAutoLayer`
+ * is what the paint reads when it decides whether a box paints through a layer.
+ */
+const autoLayers = new Set<Node>();
+
+export function isAutoLayer(el: Node): boolean {
+  return autoLayers.has(el);
+}
+
+/** Forgets the promoted layers (a new page's nodes are gone). */
+export function clearAutoLayers(): void {
+  autoLayers.clear();
+}
+
+/**
+ * Promotes `el` to a composited layer for its scripted transform. Answers true when it promoted
+ * it now; the caller then lets the frame paint, which records the layer. Inline boxes have no
+ * layer of their own, and `will-change: transform` boxes are layered by the paint already.
+ */
+export function promoteTransformLayer(el: Node): boolean {
+  if (autoLayers.has(el)) return false;
+  if (!(el instanceof Element) || !recorded.has(el)) return false;
+  if (display(el) === P.D_INLINE) return false;
+  if ((willChangeBits(el) & LAYER_TRANSFORM) !== 0) return false;
+  autoLayers.add(el);
+  markFullPaint("promote-transform");
+  return true;
+}
 /** Elements whose compositor properties moved since the last painted frame, in frame order. */
 const pendingList: Node[] = [];
 const pendingSet = new Map<Node, boolean>();

@@ -21,7 +21,7 @@ import { axDirty, axGeometryDirty, flushAx, resetAx } from "../ax-tree.ts";
 import { deliverIntersectionObservers } from "../intersection.ts";
 import { hostBundleDir, hostRegisterFont, hostRegisterFontLocal, hostRegisterFontNamed, hostResetFonts } from "../host.ts";
 import { firstFramePainted } from "./frame-ready.ts";
-import { compositeDamage, compositeFrame, pendingDamageRects, pendingElements, resetCompositeDamage } from "../compositor.ts";
+import { clearAutoLayers, compositeDamage, compositeFrame, pendingDamageRects, pendingElements, resetCompositeDamage } from "../compositor.ts";
 import { addBackdropDamage, addDamageRects, markDamageFull } from "../paint-damage.ts";
 import { bg, resetRuntimeRows } from "../background.ts";
 import { setBorderImageRows } from "../border-image.ts";
@@ -814,6 +814,7 @@ export function resetPage(): void {
   clearSmoothScrolls();
   nextPage();
   resetAnimations();
+  clearAutoLayers();
   // A browser gives each page its own event loop and window: the last page's timers, frames and
   // listeners die with it, and the document it listened on starts over.
   clearAllTimers();
@@ -867,8 +868,9 @@ export function frame(): void {
         paintRootReference(root);
         hostDamageReference(viewport.w, viewport.h);
       }
-      paintRootDamage(root, damage.rects);
-      hostSetListPartial(1);
+      // The host answers true when it couldn't patch its retained picture and painted the page
+      // whole; the list then holds the frame, and a transform-only frame can composite it.
+      hostSetListPartial(paintRootDamage(root, damage.rects) ? 0 : 1);
     }
     if (frameTimes.on) {
       frameTimes.paint += performance.now() - painted;
@@ -915,8 +917,7 @@ export function frame(): void {
       damage.limited = true;
       damage.reason = "composite";
       damage.rects = moved;
-      paintRootDamage(root, moved);
-      hostSetListPartial(1);
+      hostSetListPartial(paintRootDamage(root, moved) ? 0 : 1);
       endDamageFrame();
       dirty.paint = false;
       clearPaintDamage();

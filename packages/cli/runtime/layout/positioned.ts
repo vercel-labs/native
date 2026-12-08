@@ -7,6 +7,7 @@ import { aspectRatio, aspectW, borderBottom, borderLeft, borderRight, borderTop,
 import { contentMinWidth, maxContentWidth } from "./text.ts";
 import { isRtl, isVerticalText, lineHeightPx, usedWritingMode } from "../style.ts";
 import { hasTransform, pageMatrix } from "../transform.ts";
+import { LAYER_FILTER, LAYER_TRANSFORM, willChangeBits } from "../layers.ts";
 import { mul } from "../../shared/css/transforms.ts";
 import type { Matrix } from "../../shared/css/transforms.ts";
 import { hasFilterContext } from "../filters.ts";
@@ -27,6 +28,18 @@ import { hasMask } from "../mask.ts";
  * clipped to a shape or masked (CSS Masking: clip-path and mask-image both make the box a
  * containing block for its out-of-flow descendants).
  */
+/**
+ * Whether a will-change of a containing-block property makes the box one now, before the property
+ * has a value (CSS Will Change 1, 2). The root element never becomes one this way, and transform
+ * only does on a box a transform applies to: a non-replaced inline box is not one.
+ */
+function willChangeContainingBlock(el: Node): boolean {
+  const bits = willChangeBits(el);
+  if (el === document.documentElement) return false;
+  if ((bits & LAYER_FILTER) !== 0) return true;
+  return (bits & LAYER_TRANSFORM) !== 0 && (display(el) !== P.D_INLINE || isReplaced(el));
+}
+
 export function containingBlock(el: Node): Node | null {
   // An element in the top layer sits in the viewport whatever its ancestors are: a transformed,
   // filtered, clipped or masked ancestor does not place it, as in a browser.
@@ -35,6 +48,7 @@ export function containingBlock(el: Node): Node | null {
   let a = el.parentElement;
   while (a !== null) {
     if (hasTransform(a) || hasFilterContext(a) || hasClipPath(a) || hasMask(a) ||
+      willChangeContainingBlock(a) ||
       a.sv[P.P_PERSPECTIVE] >= 0 || a.sv[P.P_BACKFACE_VISIBILITY] === P.BFV_HIDDEN ||
       (a.sv[P.P_CONTAIN] & P.CONTAIN_LAYOUT) !== 0) return a;
     if (!fixed && a.sv[P.P_POSITION] !== P.POS_STATIC) return a;

@@ -1,4 +1,4 @@
-import { boxKids } from "../dom.ts";
+import { boxKids, document } from "../dom.ts";
 // Grid layout: the explicit and implicit tracks, auto-placement, the track sizing algorithm and
 // the placement of the items.
 //
@@ -15,6 +15,7 @@ import { naturalBaseline, naturalLastBaseline } from "./flex.ts";
 import { alignEdge, alignOffset, blockEndBorder, blockStartBorder, inlineEndBorder, inlineMirrored, inlineStartBorder, aspectRatio, aspectW, boundedRatioH, clampH, clampW, contentEdge, display, isOutOfFlow, isReplaced, len, marginH, marginV, padH, padV, place, sizeUnit, scriptScrollsX, scriptScrollsY, specH, specW, visibleChildren, zeroIfNaN } from "./box-model.ts";
 import { intrinsicMaxWidth, intrinsicMinWidth } from "./text.ts";
 import { hasTransform } from "../transform.ts";
+import { LAYER_FILTER, LAYER_TRANSFORM, willChangeBits } from "../layers.ts";
 import { areaList, placementRow, trackList, trackNameGroups, trackPx } from "../grid.ts";
 import type { AreaName, Track } from "../grid.ts";
 
@@ -981,14 +982,23 @@ function mapCollapsedLine(line: number, map: number[]): number {
   return map[i] + 1;
 }
 
+/** Whether a will-change of a containing-block property makes the box one now, before the
+ *  property has a value (CSS Will Change 1, 2). */
+function willChangeContainingBlock(el: Node): boolean {
+  const bits = willChangeBits(el);
+  if (el === document.documentElement) return false;
+  if ((bits & LAYER_FILTER) !== 0) return true;
+  return (bits & LAYER_TRANSFORM) !== 0 && (display(el) !== P.D_INLINE || isReplaced(el));
+}
+
 /** True when `el` is the containing block of `c`, which must be a descendant of it. */
 function isContainingBlockFor(el: Node, c: Node): boolean {
   const fixed = c.sv[P.P_POSITION] === P.POS_FIXED;
   for (let a = c.parentElement; a !== null && a !== el; a = a.parentElement) {
-    if (hasTransform(a) || a.sv[P.P_PERSPECTIVE] >= 0 || a.sv[P.P_BACKFACE_VISIBILITY] === P.BFV_HIDDEN) return false;
+    if (hasTransform(a) || willChangeContainingBlock(a) || a.sv[P.P_PERSPECTIVE] >= 0 || a.sv[P.P_BACKFACE_VISIBILITY] === P.BFV_HIDDEN) return false;
     if (!fixed && a.sv[P.P_POSITION] !== P.POS_STATIC) return false;
   }
-  return fixed ? hasTransform(el) || el.sv[P.P_PERSPECTIVE] >= 0 || el.sv[P.P_BACKFACE_VISIBILITY] === P.BFV_HIDDEN : el.sv[P.P_POSITION] !== P.POS_STATIC;
+  return fixed ? hasTransform(el) || willChangeContainingBlock(el) || el.sv[P.P_PERSPECTIVE] >= 0 || el.sv[P.P_BACKFACE_VISIBILITY] === P.BFV_HIDDEN : el.sv[P.P_POSITION] !== P.POS_STATIC;
 }
 
 /**
@@ -1026,7 +1036,7 @@ function placeOutOfFlow(el: Node, innerW: number, boxH: number, pl: number, pt: 
     // its containing block; one that is not leaves the child in the content box, aligned there by
     // its own justify-self/align-self.
     const fixed = c.sv[P.P_POSITION] === P.POS_FIXED;
-    const isCb = fixed ? hasTransform(el) : el.sv[P.P_POSITION] !== P.POS_STATIC;
+    const isCb = fixed ? hasTransform(el) || willChangeContainingBlock(el) : el.sv[P.P_POSITION] !== P.POS_STATIC;
     const ar = isCb ? areaOf(c) : { x: pl, y: pt, w: innerW, h: boxH };
     const cw = ar.w;
     const ch = ar.h;

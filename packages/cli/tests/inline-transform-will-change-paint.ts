@@ -21,16 +21,26 @@ html, body { margin: 0; background: #ffffff; }
 #move { position: absolute; left: 10px; top: 10px; width: 100px; height: 60px; background: #3366cc;
   will-change: transform; }
 #child { position: absolute; left: 20px; top: 10px; width: 10px; height: 10px; background: #ff0000; }
+#blob { position: absolute; left: 40px; top: 90px; width: 120px; height: 80px;
+  background: linear-gradient(120deg, #2a5bd7, #0f8f7a); filter: blur(6px); opacity: 0.4; }
 </style></head><body>
 <div id="move"><div id="child"></div></div>
+<div id="blob"></div>
 <script type="module">
 const move = document.querySelector("#move");
+const blob = document.querySelector("#blob");
 let x = 0;
 function frame() {
   x += 10;
   move.style.transform = "translate3d(" + x + "px, 0, 0)";
-  // After the last write of the run: the transform the box computes.
-  if (x === 40) console.log("move-transform " + getComputedStyle(move).transform);
+  // A box with no will-change, moved from script: the second write promotes it to a layer, so
+  // the frames after that one composite it (its filter raster is kept) instead of painting.
+  blob.style.transform = "translate3d(" + x + "px, 0, 0)";
+  // After the last write of the run: the transforms the boxes compute.
+  if (x === 40) {
+    console.log("move-transform " + getComputedStyle(move).transform);
+    console.log("blob-transform " + getComputedStyle(blob).transform);
+  }
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
@@ -46,7 +56,7 @@ if (built.status !== 0) {
 }
 const run = spawnSync(exe, [], {
   encoding: "utf8",
-  env: { ...process.env, NATIVE_FRAME_TIMES: "1", NATIVE_STEPS: "frame 0 | frame 16 | frame 32 | frame 48" },
+  env: { ...process.env, NATIVE_FRAME_TIMES: "1", NATIVE_STEPS: "frame 0 | frame 16 | frame 32 | frame 48 | frame 64 | frame 80" },
 });
 if (run.status !== 0) {
   console.error(run.stdout + run.stderr);
@@ -62,6 +72,8 @@ const painted = frames.map((l) => Number(/painted=(\d+)/.exec(l)?.[1] ?? "-1"));
 const laidOut = frames.map((l) => Number(/laidOut=(\d+)/.exec(l)?.[1] ?? "-1"));
 ok("the box took the scripted transform", out["move-transform"] === "matrix(1, 0, 0, 1, 40, 0)",
    out["move-transform"]);
+ok("the box without will-change took its transform too",
+   out["blob-transform"] === "matrix(1, 0, 0, 1, 40, 0)", out["blob-transform"]);
 // The first frame paints; every frame after it is the compositor moving the recorded layer.
 const last = frames.length - 1;
 ok("the frame after the write does no paint walk", last >= 1 && painted[last] === 0, `painted=${painted}`);

@@ -12411,6 +12411,38 @@ static int own_space_clips(const CompWalkChunk *c, double scale, CompWalkChunk *
   return 1;
 }
 
+/** Whether a chunk is a wrapper around layers only — effect and clip commands and one or more
+ *  layer refs, with nothing that draws in its own space. Such a chunk can be rastered in the
+ *  element's own space and drawn under its transform: a filtered box that moves then keeps its
+ *  filtered raster instead of filtering again at each position. */
+static int chunk_wrapper_only(const CompWalkChunk *c) {
+  CmdList *l = c->list_id < 0 ? &g_root
+                              : (c->list_id < g_layer_count ? &g_layers[c->list_id].list : NULL);
+  if (l == NULL) return 0;
+  int refs = 0;
+  for (int i = 0; i < c->count; i++) {
+    size_t at = (size_t)(c->first + i);
+    if (at >= l->count) return 0;
+    switch (l->cmds[at].kind) {
+      case CMD_LAYER_REF:
+        refs++;
+        break;
+      case CMD_EFFECT_PUSH:
+      case CMD_EFFECT_POP:
+      case CMD_CLIP:
+      case CMD_UNCLIP:
+      case CMD_CLIP_ROUND:
+      case CMD_CLIP_ELLIPSE:
+      case CMD_CLIP_POLY:
+      case CMD_CLIP_SHAPE:
+        break;
+      default:
+        return 0;
+    }
+  }
+  return refs > 0;
+}
+
 /** Whether a chunk's commands paint a layer of their own: such a chunk can't be kept, since the
  *  inner layer moves on its own. */
 static int chunk_has_layer_ref(const CompWalkChunk *c) {
@@ -13861,8 +13893,13 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
           continue;
         }
       }
-      int own = c->list_id >= 0 && c->list_id < MAX_LAYERS && g_layer_own[c->list_id] &&
-                clips && c->count > 0 && !c->full && !chunk_has_layer_ref(c);
+      int wrapper = chunk_wrapper_only(c);
+      CompRect wrapper_visible;
+      int wrapper_ok = wrapper && win_visible_tiles(c, pw, ph, scale, &wrapper_visible) >= 0;
+      int own = clips && c->count > 0 && !c->full &&
+                ((c->list_id >= 0 && c->list_id < MAX_LAYERS && g_layer_own[c->list_id] &&
+                  (wrapper_ok || !chunk_has_layer_ref(c))) ||
+                 (c->list_id < 0 && wrapper_ok));
       CompMatrix raster_m = own ? device : c->m;
       // A chunk in its own space is rastered with the clips own_space_clips baked; any other with
       // its clips as they are, in device pixels.
