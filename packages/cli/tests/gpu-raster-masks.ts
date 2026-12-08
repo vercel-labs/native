@@ -69,7 +69,7 @@ function diff(replay: Image, gpu: Image, ramp = 8) {
   return { size: true, offEdge, mean: total / (3 * w * h) };
 }
 
-const W = 360, H = 300;
+const W = 360, H = 480;
 const dir = mkdtempSync(join(tmpdir(), "native-gpu-raster-masks-"));
 
 const PAGE_A = `<!doctype html><html><head><meta charset="utf-8">
@@ -92,10 +92,36 @@ html, body { margin: 0; width: ${W}px; height: ${H}px; background: #f7f8fa; }
 #outer div { position: absolute; left: 0; top: 0; width: 220px; height: 140px;
   -webkit-mask-image: linear-gradient(90deg, #000, #000); mask-image: linear-gradient(90deg, #000, #000);
   background-image: linear-gradient(#059669, #065f46); }
+/* A mask inside an ancestor with one rounded corner: the ancestor clip keeps its per-corner
+   radii, so the square corners stay square. */
+#corners3 { position: absolute; left: 200px; top: 150px; width: 140px; height: 100px;
+  border-radius: 24px 0 0 0; overflow: hidden; background: #ffffff; }
+#corners3 div { position: absolute; left: -10px; top: 0; width: 200px; height: 140px;
+  -webkit-mask-image: linear-gradient(90deg, #000, #000); mask-image: linear-gradient(90deg, #000, #000);
+  background-image: linear-gradient(#b45309, #78350f); }
+/* An opacity group inside a mask whose child overflows the border box and casts a shadow: the
+   group's layer is sized to its ink, not the box. */
+#ink { position: absolute; left: 20px; top: 280px; width: 140px; height: 100px;
+  -webkit-mask-image: linear-gradient(90deg, #000, #000); mask-image: linear-gradient(90deg, #000, #000); }
+#ink div { position: absolute; left: 10px; top: 10px; width: 70px; height: 50px; opacity: 0.6;
+  background: #7c3aed; box-shadow: 0 0 14px 6px #7c3aed; }
+#ink span { position: absolute; left: 40px; top: 30px; width: 90px; height: 60px; opacity: 0.6;
+  background: #f59e0b; }
+/* An opacity group inside a clipped descendant of a mask: the descendant's clip applies inside
+   the group's layer too. */
+#clipchild { position: absolute; left: 200px; top: 280px; width: 140px; height: 100px;
+  -webkit-mask-image: linear-gradient(90deg, #000, #000); mask-image: linear-gradient(90deg, #000, #000); }
+#clipchild div { position: absolute; left: 10px; top: 10px; width: 80px; height: 60px;
+  overflow: hidden; }
+#clipchild span { position: absolute; left: -20px; top: 10px; width: 140px; height: 30px;
+  opacity: 0.55; background: #0891b2; }
 </style></head><body>
 <div id="shift"><div></div></div>
 <div id="faded"><div></div></div>
 <div id="outer"><div></div></div>
+<div id="corners3"><div></div></div>
+<div id="ink"><div></div><span></span></div>
+<div id="clipchild"><div><span></span></div></div>
 </body></html>`;
 
 const PAGE_B = `<!doctype html><html><head><meta charset="utf-8">
@@ -112,9 +138,16 @@ html, body { margin: 0; width: ${W}px; height: ${H}px; background: #f7f8fa; }
 #rclip div { position: absolute; left: 20px; top: 20px; width: 90px; height: 90px;
   transform: rotate(20deg); overflow: hidden; background: #224466; }
 #rclip div span { position: absolute; left: -10px; top: 20px; width: 160px; height: 40px; background: #cc6633; }
+/* A scaled gradient inside a mask: the gradient lowering bakes axis-aligned geometry, so a
+   transformed gradient keeps the replay. */
+#sgrad { position: absolute; left: 40px; top: 190px; width: 140px; height: 100px;
+  -webkit-mask-image: linear-gradient(90deg, #000, #000); mask-image: linear-gradient(90deg, #000, #000); }
+#sgrad div { position: absolute; left: 20px; top: 10px; width: 80px; height: 60px;
+  transform: scale(1.4) rotate(12deg); background-image: linear-gradient(90deg, #1d4ed8, #dc2626); }
 </style></head><body>
 <div id="rimg"><img src="pic.png" alt=""></div>
 <div id="rclip"><div><span></span></div></div>
+<div id="sgrad"><div></div></div>
 </body></html>`;
 
 function build(name: string, html: string): string {

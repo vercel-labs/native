@@ -689,13 +689,10 @@ static int scene_chunk_affine_exact(CmdList *list, size_t first, size_t count) {
       case CMD_FILL:
         if (cmd->radius > 0) return 0;
         break;
-      // Media draws snap to an axis-aligned box, so a rotated map would stretch them: only the
-      // box and point primitives are exact under any affine.
+      // Media draws and gradients bake axis-aligned, frame-scale geometry in their lowering, so a
+      // transformed one would be wrong: only box and point primitives are exact under any affine.
       case CMD_LINE:
       case CMD_POLY:
-      case CMD_GRADIENT_LINEAR:
-      case CMD_GRADIENT_RADIAL:
-      case CMD_GRADIENT_CONIC:
         break;
       default:
         return 0;
@@ -1035,17 +1032,54 @@ static int scene_effect_alpha(GpuScene *s, GpuMetal *gpu, CmdList *list, int lis
     }
   }
   if (pop == 0) return 0;
-  double xs[2] = {push->x, push->x + push->w}, ys[2] = {push->y, push->y + push->h};
-  double minx = 0, miny = 0, maxx = 0, maxy = 0;
-  for (int k = 0; k < 4; k++) {
-    double px, py;
-    scene_point(&st->t, xs[k & 1], ys[k >> 1], &px, &py);
-    if (k == 0) { minx = maxx = px; miny = maxy = py; }
-    else {
+  // The layer must hold the group's ink, not just its border box: an overflowing child, an
+  // outline or a shadow would otherwise be cut at the box.
+  double minx = 1e18, miny = 1e18, maxx = -1e18, maxy = -1e18;
+  for (size_t q = at + 1; q < pop; q++) {
+    const Cmd *cmd = &list->cmds[q];
+    // A transform inside the group would move its children's ink; that needs the state replay,
+    // so this group keeps the replay rather than under-sizing its layer.
+    if (cmd->kind == CMD_TRANSFORM) return 0;
+    if (cmd->kind == CMD_CLIP || cmd->kind == CMD_UNCLIP || cmd->kind == CMD_CLIP_ROUND) continue;
+    if (cmd->kind == CMD_MASK_PUSH || cmd->kind == CMD_MASK_POP) continue;
+    if (cmd->kind == CMD_EFFECT_PUSH || cmd->kind == CMD_EFFECT_POP) continue;
+    double pad = 0.0;
+    if (cmd->kind == CMD_SHADOW || cmd->kind == CMD_SHADOW_INSET || cmd->kind == CMD_TEXT_SHADOW) {
+      pad += fabs(cmd->dx) + fabs(cmd->dy) + 2 * fabs(cmd->blur) + fabs(cmd->line_width);
+    }
+    if (cmd->emphasis != 0) pad += 12;
+    double x0 = cmd->x - pad, y0 = cmd->y - pad;
+    double x1 = cmd->x + cmd->w + pad, y1 = cmd->y + cmd->h + pad;
+    double xs[4] = {x0, x1, x1, x0}, ys[4] = {y0, y0, y1, y1};
+    for (int k = 0; k < 4; k++) {
+      double px, py;
+      scene_point(&st->t, xs[k], ys[k], &px, &py);
       if (px < minx) minx = px; if (px > maxx) maxx = px;
       if (py < miny) miny = py; if (py > maxy) maxy = py;
     }
   }
+  if (!(maxx > minx && maxy > miny)) {
+    double xs[2] = {push->x, push->x + push->w}, ys[2] = {push->y, push->y + push->h};
+    minx = miny = 1e18; maxx = maxy = -1e18;
+    for (int k = 0; k < 4; k++) {
+      double px, py;
+      scene_point(&st->t, xs[k & 1], ys[k >> 1], &px, &py);
+      if (px < minx) minx = px; if (px > maxx) maxx = px;
+      if (py < miny) miny = py; if (py > maxy) maxy = py;
+    }
+  }
+  // The layer is clipped to the surrounding state's clip: where the clip cuts, the box stops, so
+  // the texture is no larger than what can paint.
+  double cx0 = minx, cy0 = miny, cx1 = maxx, cy1 = maxy;
+  for (int k = 0; k < st->clip_count; k++) {
+    const CompWalkClip *cl = &st->clips[k];
+    if (cl->x > cx0) cx0 = cl->x;
+    if (cl->y > cy0) cy0 = cl->y;
+    if (cl->x + cl->w < cx1) cx1 = cl->x + cl->w;
+    if (cl->y + cl->h < cy1) cy1 = cl->y + cl->h;
+  }
+  if (cx1 <= cx0 || cy1 <= cy0) { *after = pop; return 1; }
+  minx = cx0; miny = cy0; maxx = cx1; maxy = cy1;
   int bx = (int)floor(minx), by = (int)floor(miny);
   int bw = (int)ceil(maxx) - bx, bh = (int)ceil(maxy) - by;
   if (bw <= 0 || bh <= 0) { *after = pop; return 1; }
@@ -1057,8 +1091,28 @@ static int scene_effect_alpha(GpuScene *s, GpuMetal *gpu, CmdList *list, int lis
   MaskState sub = *st;
   sub.t.tx -= bx;
   sub.t.ty -= by;
-  sub.clip_count = 1;
-  sub.clips[0] = (CompWalkClip){0, 0, bw, bh, 0, {0}, transforms};
+  // The descendant's own clip travels into the layer's space, with its per-corner radii.
+  sub.clip_count = 0;
+  double rx0 = cx0 - bx, ry0 = cy0 - by;
+  double rx1 = cx1 - bx, ry1 = cy1 - by;
+  if (rx0 < 0) rx0 = 0;
+  if (ry0 < 0) ry0 = 0;
+  if (rx1 > bw) rx1 = bw;
+  if (ry1 > bh) ry1 = bh;
+  if (rx1 <= rx0 || ry1 <= ry0) { *after = pop; return 1; }
+  CompWalkClip *rcl = &sub.clips[sub.clip_count++];
+  memset(rcl, 0, sizeof(*rcl));
+  rcl->x = rx0; rcl->y = ry0; rcl->w = rx1 - rx0; rcl->h = ry1 - ry0;
+  rcl->transforms = transforms;
+  for (int k = st->clip_count - 1; k >= 0 && sub.clip_count < COMP_WALK_CLIPS; k--) {
+    const CompWalkClip *cl = &st->clips[k];
+    if (cl->r <= 0) continue;
+    CompWalkClip *cc = &sub.clips[sub.clip_count++];
+    *cc = *cl;
+    cc->x -= bx;
+    cc->y -= by;
+    cc->transforms = transforms;
+  }
   if (!scene_mask_range(es, gpu, list, list_id, at + 1, pop, sub, bw, bh, 0)) return 0;
   GpuEffect *e;
   GpuDraw *d;
@@ -1167,7 +1221,7 @@ static int scene_mask_group(GpuScene *s, GpuMetal *gpu, CmdList *list, size_t at
     SceneClipCurve *q = &around.c[around.n++];
     memset(q, 0, sizeof(*q));
     q->x = cl->x; q->y = cl->y; q->w = cl->w; q->h = cl->h;
-    for (int i = 0; i < 8; i++) q->radii[i] = cl->radii[i] > 0.0f ? cl->radii[i] : (float)cl->r;
+    for (int i = 0; i < 8; i++) q->radii[i] = cl->radii[i];
   }
   int around_clip = gpu_scene_clip_curves(s, cx0, cy0, cx1, cy1, &around);
   if (around_clip < 0) return 0;
