@@ -88,6 +88,8 @@ typedef struct {
   // frame and composited as one quad. The arrays are filled by gpu_render_scene_masks.
   NSMutableArray *maskContentTex;
   NSMutableArray *maskMaskTex;
+  // Opacity groups: content rendered offscreen and composited at its alpha.
+  NSMutableArray *effectTex;
   id<MTLRenderPipelineState> maskPipeline;
   id<MTLTexture> stageTexture;
   int lastWidth, lastHeight;
@@ -312,6 +314,7 @@ GpuMetal *gpu_metal_create(CompBackend *backend, void *layer) {
   m->maskPipeline = mt_backend_pipeline(backend, "ui_mask");
   m->maskContentTex = [NSMutableArray array];
   m->maskMaskTex = [NSMutableArray array];
+  m->effectTex = [NSMutableArray array];
   m->erfLut = gpu_make_erf_lut(m->device);
   if (m->device == nil || m->queue == nil || m->quadPipeline == nil ||
       m->polyPipeline == nil || m->imagePipeline == nil || m->gradientPipeline == nil ||
@@ -560,9 +563,31 @@ static int gpu_encode_draws(GpuMetal *m, const GpuScene *scene, id<MTLCommandBuf
                             id<MTLBuffer> tableBuf, NSUInteger xformOff, NSUInteger clipOff,
                             NSUInteger stopOff, float view[2], id<MTLRenderCommandEncoder> enc);
 static int gpu_render_scene_masks(GpuMetal *m, id<MTLCommandBuffer> cb, const GpuScene *scene);
+static int gpu_render_scene_effects(GpuMetal *m, id<MTLCommandBuffer> cb, const GpuScene *scene);
+static int gpu_render_subscene(GpuMetal *m, id<MTLCommandBuffer> cb, const GpuScene *sub,
+                               id<MTLTexture> tex, int w, int h);
 
 /** A render-target texture of the mask's device box (shader-readable), or nil. */
 static id<MTLTexture> gpu_mask_texture(GpuMetal *m, int w, int h);
+
+/** Renders every opacity group a scene holds into a texture of its box, composited back at its
+ *  alpha by the frame's draw list. */
+static int gpu_render_scene_effects(GpuMetal *m, id<MTLCommandBuffer> cb, const GpuScene *scene) {
+  if (scene == NULL || scene->effect_count <= 0) return 1;
+  NSUInteger base = m->effectTex.count;
+  ((GpuScene *)scene)->effect_slot = (int)base;
+  for (int i = 0; i < scene->effect_count; i++) [m->effectTex addObject:[NSNull null]];
+  for (int i = 0; i < scene->effect_count; i++) {
+    const GpuEffect *e = &scene->effects[i];
+    int bw = (int)ceil(e->box[2]), bh = (int)ceil(e->box[3]);
+    const GpuScene *es = (int)e->scene < scene->sub_count ? scene->subs[e->scene] : NULL;
+    id<MTLTexture> tex = gpu_mask_texture(m, bw, bh);
+    if (tex == nil || es == NULL) return 0;
+    if (!gpu_render_subscene(m, cb, es, tex, bw, bh)) return 0;
+    [m->effectTex replaceObjectAtIndex:base + (NSUInteger)i withObject:tex];
+  }
+  return 1;
+}
 
 /** Renders every mask group a scene holds, recursively, into its two textures: the mask image and
  *  the masked content are scenes of their own. */
@@ -608,6 +633,27 @@ static int gpu_render_scene_masks(GpuMetal *m, id<MTLCommandBuffer> cb, const Gp
   return 1;
 }
 
+static int gpu_render_subscene(GpuMetal *m, id<MTLCommandBuffer> cb, const GpuScene *sub,
+                               id<MTLTexture> tex, int w, int h) {
+  if (sub == NULL || tex == nil) return 0;
+  if (!gpu_render_scene_effects(m, cb, sub)) return 0;
+  if (!gpu_render_scene_masks(m, cb, sub)) return 0;
+  NSUInteger xformOff = 0, clipOff = 0, stopOff = 0;
+  id<MTLBuffer> tb = gpu_tables(m, sub, &xformOff, &clipOff, &stopOff);
+  if (tb == nil) return 0;
+  MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+  rp.colorAttachments[0].texture = tex;
+  rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+  rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+  rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+  id<MTLRenderCommandEncoder> ren = [cb renderCommandEncoderWithDescriptor:rp];
+  [ren setViewport:(MTLViewport){0.0, 0.0, (double)w, (double)h, 0.0, 1.0}];
+  float v[2] = {(float)w, (float)h};
+  int n = gpu_encode_draws(m, sub, cb, tb, xformOff, clipOff, stopOff, v, ren);
+  [ren endEncoding];
+  return n >= 0;
+}
+
 static id<MTLTexture> gpu_mask_texture(GpuMetal *m, int w, int h) {
   if (m == nil || w <= 0 || h <= 0) return nil;
   MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
@@ -636,7 +682,8 @@ static int gpu_encode_draws(GpuMetal *m, const GpuScene *scene, id<MTLCommandBuf
     if (draw->kind != GPU_BATCH_QUAD && draw->kind != GPU_BATCH_GRADIENT &&
         draw->kind != GPU_BATCH_POLY && draw->kind != GPU_BATCH_IMAGE &&
         draw->kind != GPU_BATCH_SHADOW && draw->kind != GPU_BATCH_GLYPH_MONO &&
-        draw->kind != GPU_BATCH_GLYPH_COLOR && draw->kind != GPU_BATCH_MASK) {
+        draw->kind != GPU_BATCH_GLYPH_COLOR && draw->kind != GPU_BATCH_MASK &&
+        draw->kind != GPU_BATCH_EFFECT_BLUR) {
       return -1;
     }
     if (draw->kind == GPU_BATCH_QUAD) {
@@ -691,6 +738,40 @@ static int gpu_encode_draws(GpuMetal *m, const GpuScene *scene, id<MTLCommandBuf
       continue;
     }
 
+    if (draw->kind == GPU_BATCH_EFFECT_BLUR) {
+      if ((size_t)draw->index >= (size_t)scene->effect_count) return -1;
+      const GpuEffect *ef = &scene->effects[draw->index];
+      NSUInteger ti = (NSUInteger)scene->effect_slot + (NSUInteger)draw->index;
+      id src = ti < m->effectTex.count ? m->effectTex[ti] : nil;
+      if (src != nil && src != [NSNull null]) {
+        ringBuf = gpu_ring_alloc(m, sizeof(GpuImage), &ringOff);
+        if (ringBuf == nil) return -1;
+        GpuImage im;
+        memset(&im, 0, sizeof(im));
+        im.dst_box[0] = (float)(ef->box[0] / scene->scale);
+        im.dst_box[1] = (float)(ef->box[1] / scene->scale);
+        im.dst_box[2] = (float)(ef->box[2] / scene->scale);
+        im.dst_box[3] = (float)(ef->box[3] / scene->scale);
+        im.src_uv[0] = 0.0f; im.src_uv[1] = 0.0f; im.src_uv[2] = 1.0f; im.src_uv[3] = 1.0f;
+        im.uv_clamp[0] = 0.0f; im.uv_clamp[1] = 0.0f; im.uv_clamp[2] = 1.0f; im.uv_clamp[3] = 1.0f;
+        im.tint[0] = im.tint[1] = im.tint[2] = im.tint[3] = ef->alpha;
+        im.flags = 0;
+        memcpy((unsigned char *)ringBuf.contents + ringOff, &im, sizeof(im));
+        tableBuf = m->ring[(NSUInteger)m->ringSlot];
+        [enc setRenderPipelineState:m->imagePipeline];
+        [enc setVertexBuffer:ringBuf offset:ringOff atIndex:0];
+        [enc setVertexBuffer:tableBuf offset:xformOff atIndex:1];
+        [enc setVertexBuffer:tableBuf offset:clipOff atIndex:2];
+        [enc setFragmentBuffer:tableBuf offset:clipOff atIndex:2];
+        [enc setVertexBytes:view length:viewBytes atIndex:3];
+        [enc setFragmentTexture:src atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        instances++;
+        m->lastStatsDraws++;
+      }
+      i++;
+      continue;
+    }
     if (draw->kind == GPU_BATCH_MASK) {
       if ((size_t)draw->index >= (size_t)scene->mask_count) return -1;
       const GpuMask *mk = &scene->masks[draw->index];
@@ -970,6 +1051,8 @@ int gpu_metal_draw_scene(GpuMetal *m, const GpuScene *scene, int target, int pw,
   id<MTLCommandBuffer> cb = [m->queue commandBuffer];
   [m->maskContentTex removeAllObjects];
   [m->maskMaskTex removeAllObjects];
+  [m->effectTex removeAllObjects];
+  if (!gpu_render_scene_effects(m, cb, scene)) { return 0; }
   if (!gpu_render_scene_masks(m, cb, scene)) { return 0; }
 
   // Shadow masks: intern every cacheable shadow's mask, render the new ones with the analytic

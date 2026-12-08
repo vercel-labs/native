@@ -66,6 +66,11 @@ typedef struct {
   GpuMask *masks;
   int mask_count;
   int mask_cap;
+  GpuEffect *effects;
+  int effect_count;
+  int effect_cap;
+  /** Where this scene's group textures start in the backend's per-frame arrays. */
+  int effect_slot;
   /** Where this scene's mask group textures start in the backend's per-frame arrays. */
   int mask_slot;
   GpuGradient *gradients;
