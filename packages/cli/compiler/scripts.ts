@@ -70,8 +70,67 @@ function codeOnly(text: string): string {
   // after it starts a regex: `if (ok) /re/.test(s)`. The word a `.` qualifies (`obj.of`) is a
   // property name, not the keyword `of`, so it allows no regex after it either.
   const heads: boolean[] = [];
+  // A `{` opens a statement block (after a control head, `else`, `do`, `try`, `finally`, at the
+  // start of a statement, or after a `case`/label colon) or an expression's own braces (an object
+  // literal, a function's or class's body). Only a statement block's `}` completes a statement, so
+  // a `/` right after it starts a regular expression; after an expression's `}` the slash divides.
+  const blockBraces: boolean[] = [];
+  // The nesting each waiting `?` stood at, and whether the last `:` belonged to an expression — a
+  // ternary's alternate or an object literal's key — rather than to a `case` or a label.
+  const ternaries: number[] = [];
+  let colonExpr = false;
+  let nest = 0;
+  // A function or class declaration's body `}` completes a statement, so a regex may follow it,
+  // while an expression's body `}` ends a value and a `/` there divides. `pendingFn` is the
+  // `function` keyword just read, waiting for the `(` that opens its params; `fnParams` tracks
+  // those groups, `fnBodies` and `classBodies` the depth each declaration's body opens at.
+  let pendingFn: boolean | null = null;
+  const fnParams: { depth: number; declares: boolean }[] = [];
+  const fnBodies: { depth: number; declares: boolean }[] = [];
+  const classBodies: { depth: number; declares: boolean }[] = [];
+  // The token before a same-line `async`, so the token before the modifier decides whether the
+  // `function` after it declares or is an expression. `broke` is whether a line terminator stood
+  // before that token, which ends a `return` ahead of it.
+  let asyncBefore: { before: string; beforeWord: string; end: number; broke: boolean } | null = null;
+  /** Whether a `function`/`class` keyword here begins a statement, whose body `}` completes it,
+   *  rather than an expression, whose body `}` ends a value. */
+  const declaresHere = (before: string, beforeWord: string): boolean =>
+    before === ":" ? !colonExpr :
+      before === "" || ("([,?=!&|+-*/%^~<>".indexOf(before) < 0 &&
+        !/^(?:return|typeof|in|of|case|delete|void|throw|new|yield|await|instanceof)$/.test(beforeWord));
+  // A `return`, `yield` or `throw` ends its statement at a line terminator (a restricted
+  // production), so the `function` or `class` on the line below begins a statement and declares
+  // its name. Without that break `return function () {}` is the keyword's operand instead.
+  const ASI_WORDS = /^(?:return|throw|yield)$/;
+  const declaresToken = (before: string, beforeWord: string, broke: boolean): boolean =>
+    declaresHere(before, beforeWord) || (broke && ASI_WORDS.test(beforeWord));
+  /** Whether only whitespace and comments stand between `from` and `to`, so a same-line `async`
+   *  still modifies the `function` after it. A line terminator in that span — inside a comment
+   *  too — ends the modifier's reach: `async\nfunction () {}` is no async function. */
+  const onlyTrivia = (from: number, to: number): boolean => {
+    let k = from;
+    while (k < to) {
+      const c = text[k];
+      if (LINE_TERMINATOR.test(c)) return false;
+      if (/\s/.test(c)) {
+        k++;
+        continue;
+      }
+      if (c === "/" && text[k + 1] === "/") return false;
+      if (c === "/" && text[k + 1] === "*") {
+        const close = text.indexOf("*/", k + 2);
+        if (close < 0 || close + 2 > to || LINE_TERMINATOR.test(text.slice(k, close + 2))) return false;
+        k = close + 2;
+        continue;
+      }
+      return false;
+    }
+    return true;
+  };
+  let broke = false;
   const exprStart = (): boolean =>
-    prev === "" || prev === "=>" || prev === "head)" || "([{,;:=!&|?+-*%^~<>".indexOf(prev) >= 0 ||
+    prev === "" || prev === "=>" || prev === "head)" || prev === "block}" ||
+    "([{,;:=!&|?+-*%^~<>".indexOf(prev) >= 0 ||
     /^(return|typeof|case|in|of|delete|void|throw|new|do|else|yield|await|instanceof)$/.test(prevWord);
   let i = 0;
   while (i < n) {
@@ -90,6 +149,7 @@ function codeOnly(text: string): string {
         braces.push(0);
         prev = "{";
         prevWord = "";
+        nest++;
         i += 2;
       } else {
         blank(i, i + 1, false);
@@ -99,6 +159,7 @@ function codeOnly(text: string): string {
     }
     // Whitespace leaves the last token in place: a `/` on the next line still follows it.
     if (/\s/.test(c)) {
+      if (LINE_TERMINATOR.test(c)) broke = true;
       i++;
       continue;
     }
@@ -108,6 +169,7 @@ function codeOnly(text: string): string {
       let end = i;
       while (end < n && !LINE_TERMINATOR.test(text[end])) end++;
       blank(i, end);
+      broke = true;
       i = end;
       continue;
     }
@@ -115,9 +177,14 @@ function codeOnly(text: string): string {
       const close = text.indexOf("*/", i + 2);
       const end = close < 0 ? n : close + 2;
       blank(i, end);
+      if (LINE_TERMINATOR.test(text.slice(i, end))) broke = true;
       i = end;
       continue;
     }
+    // A token begins here: the break recorded since the previous one is what a restricted
+    // production after `return` or `yield` sees.
+    const lineStart = broke;
+    broke = false;
     if (c === "/" && exprStart()) {
       let j = i + 1;
       let inClass = false;
@@ -185,6 +252,13 @@ function codeOnly(text: string): string {
     }
     if (c === "(") {
       heads.push(/^(?:if|while|for|with|switch|catch)$/.test(prevWord));
+      // The `(` that follows a `function` keyword opens its params; the `)` that closes them is
+      // where its body, and whether that body's `}` completes a statement, is known.
+      if (pendingFn !== null) {
+        fnParams.push({ depth: nest + 1, declares: pendingFn });
+        pendingFn = null;
+      }
+      nest++;
       prev = "(";
       prevWord = "";
       i++;
@@ -192,6 +266,11 @@ function codeOnly(text: string): string {
     }
     if (c === ")") {
       const head = heads.length > 0 && heads.pop() === true;
+      if (fnParams.length > 0 && fnParams[fnParams.length - 1].depth === nest) {
+        const group = fnParams.pop();
+        if (group !== undefined) fnBodies.push({ depth: nest - 1, declares: group.declares });
+      }
+      if (nest > 0) nest--;
       prev = head ? "head)" : ")";
       prevWord = "";
       i++;
@@ -199,6 +278,24 @@ function codeOnly(text: string): string {
     }
     if (c === "{") {
       if (braces.length > 0) braces[braces.length - 1]++;
+      // A declaration's body is the `{` at the depth its params named; a heritage expression's
+      // object literal or a type's braces is not the body. Everything else follows the statement's
+      // own structure: after a control head, `else`, `do`, `try` or `finally`, at the start of a
+      // statement, or after a `case`/label colon a block begins; otherwise these are an
+      // expression's braces.
+      let block: boolean;
+      if (fnBodies.length > 0 && fnBodies[fnBodies.length - 1].depth === nest) {
+        block = fnBodies.pop()?.declares === true;
+      } else if (classBodies.length > 0 && classBodies[classBodies.length - 1].depth === nest &&
+        prevWord !== "extends" && "([,:?=!&|+-*/%^~<>".indexOf(prev) < 0) {
+        block = classBodies.pop()?.declares === true;
+      } else {
+        block = prev === "head)" || prev === "" || prev === ";" || prev === "{" ||
+          prev === "}" || prev === "block}" || (prev === ":" && !colonExpr) ||
+          /^(?:else|do|try|catch|finally)$/.test(prevWord);
+      }
+      blockBraces.push(block);
+      nest++;
       prev = "{";
       prevWord = "";
       i++;
@@ -207,8 +304,10 @@ function codeOnly(text: string): string {
     if (c === "}") {
       if (braces.length > 0) {
         if (braces[braces.length - 1] === 0) {
+          // This `}` closes a template literal's `${…}`: its braces were never a block of code.
           braces.pop();
           stack.pop();
+          if (nest > 0) nest--;
           prev = "}";
           prevWord = "";
           i++;
@@ -216,7 +315,9 @@ function codeOnly(text: string): string {
         }
         braces[braces.length - 1]--;
       }
-      prev = "}";
+      const block = blockBraces.pop() === true;
+      if (nest > 0) nest--;
+      prev = block ? "block}" : "}";
       prevWord = "";
       i++;
       continue;
@@ -227,8 +328,29 @@ function codeOnly(text: string): string {
       // A property name after a `.` is not the keyword it spells (`obj.of`). The last token
       // survives whitespace and comments, so `obj. /* c */ of` counts as a property too.
       const qualified = prev === ".";
+      const before = prev;
+      const beforeWord = prevWord;
+      const word = text.slice(i, k);
       prev = "w";
-      prevWord = qualified ? "" : text.slice(i, k);
+      prevWord = qualified ? "" : word;
+      if (!qualified) {
+        if (word === "async") asyncBefore = { before, beforeWord, end: k, broke: lineStart };
+        else if (word === "class") {
+          classBodies.push({ depth: nest, declares: declaresToken(before, beforeWord, lineStart) });
+        } else if (word === "function") {
+          // A same-line `async` modifies the function that follows, and the token before the
+          // modifier is the one that decides: `const f = async function () {}` is a value.
+          let declaresBefore = before;
+          let declaresWord = beforeWord;
+          let declaresBroke = lineStart;
+          if (beforeWord === "async" && asyncBefore !== null && onlyTrivia(asyncBefore.end, i)) {
+            declaresBefore = asyncBefore.before;
+            declaresWord = asyncBefore.beforeWord;
+            declaresBroke = asyncBefore.broke;
+          }
+          pendingFn = declaresToken(declaresBefore, declaresWord, declaresBroke);
+        }
+      }
       i = k;
       continue;
     }
@@ -255,6 +377,22 @@ function codeOnly(text: string): string {
       i += 2;
       continue;
     }
+    // A `[` opens a nested expression and a `]` closes it, so a `?` and its `:` are matched at the
+    // nesting they stood at: `a[b ? c : d]` holds both inside the brackets.
+    if (c === "[") nest++;
+    else if (c === "]" && nest > 0) nest--;
+    // A `?` waits for the `:` that ends its consequent; the `:` of an expression is a ternary's
+    // alternate or an object literal's key, while one that begins a statement is a `case` or label.
+    if (c === "?" && text[i + 1] !== "?" && text[i + 1] !== "." && (i === 0 || text[i - 1] !== "?")) {
+      ternaries.push(nest);
+    } else if (c === ":") {
+      const ternary = ternaries.length > 0 && ternaries[ternaries.length - 1] === nest;
+      if (ternary) ternaries.pop();
+      colonExpr = ternary || (blockBraces.length > 0 && blockBraces[blockBraces.length - 1] === false);
+    } else colonExpr = false;
+    // Only a `*` and a name may stand between a `function` keyword and its params `(`; any other
+    // token there means the keyword spelled a property name and no declaration follows it.
+    if (pendingFn !== null && c !== "*") pendingFn = null;
     prev = c;
     prevWord = "";
     i++;
@@ -273,6 +411,83 @@ function stringEnd(code: string, quote: number): number {
     if (code[k] === q) return k;
   }
   return -1;
+}
+
+/** True when the directive prologue that begins at `at` holds a `"use strict"` directive: the
+ *  leading string-literal statements, with the comments and blank lines allowed before and
+ *  between them. A function body or a whole script that has one is strict, so an undeclared
+ *  assignment in it throws instead of writing the page's global object. */
+function useStrictAt(text: string, at: number): boolean {
+  // The first index at or after `from` that holds no whitespace or comment, and whether a line
+  // terminator stood among them; `at` is -1 when a block comment never closes. A line comment
+  // ends at the line terminator it runs to, so one always leaves a break behind.
+  const skipTrivia = (from: number): { at: number; broke: boolean } => {
+    let i = from;
+    let broke = false;
+    for (;;) {
+      const c = text[i];
+      if (c === undefined) return { at: i, broke };
+      if (/\s/.test(c)) {
+        if (LINE_TERMINATOR.test(c)) broke = true;
+        i++;
+        continue;
+      }
+      if (c === "/" && text[i + 1] === "/") {
+        let end = i;
+        while (end < text.length && !LINE_TERMINATOR.test(text[end])) end++;
+        broke = true;
+        i = end;
+        continue;
+      }
+      if (c === "/" && text[i + 1] === "*") {
+        const end = text.indexOf("*/", i + 2);
+        if (end < 0) return { at: -1, broke };
+        if (LINE_TERMINATOR.test(text.slice(i, end))) broke = true;
+        i = end + 2;
+        continue;
+      }
+      return { at: i, broke };
+    }
+  };
+  // A token that continues the expression a string literal opened: an operator, a call's or an
+  // index's bracket, a tagged template, a member, a ternary, or an `in`/`instanceof`. A line break
+  // before any other token lets ASI end the statement, and the string is then a directive of its own.
+  // A `++`/`--` cannot continue it: a postfix update cannot follow a string literal or a line
+  // terminator, so the pair is a prefix update that begins a new statement.
+  const continues = (at: number): boolean => {
+    const c = text[at];
+    if (c === undefined) return false;
+    if ("([`+-*/%&|^<>=?:,.".indexOf(c) >= 0) return !((c === "+" || c === "-") && text[at + 1] === c);
+    if (c === "i" || c === "o") {
+      let end = at;
+      while (end < text.length && /[\w$]/.test(text[end])) end++;
+      const word = text.slice(at, end);
+      return word === "in" || word === "instanceof";
+    }
+    return false;
+  };
+  let i = at;
+  for (;;) {
+    const start = skipTrivia(i);
+    if (start.at < 0) return false;
+    i = start.at;
+    const quote = text[i];
+    if (quote !== "'" && quote !== '"') return false;
+    const close = stringEnd(text, i);
+    if (close < 0) return false;
+    const directive = text.slice(i + 1, close) === "use strict";
+    const after = skipTrivia(close + 1);
+    if (after.at < 0) return false;
+    const next = text[after.at];
+    // The string stands as a directive only when its statement ends after it: at a `;`, at the
+    // block's `}` or the end of the text, or at a line break whose next token cannot continue the
+    // expression. `"use strict" + 1` and `"use strict"\n+ 1` are one expression, not a directive.
+    const ends = next === undefined || next === ";" || next === "}" || (after.broke && !continues(after.at));
+    if (!ends) return false;
+    if (directive) return true;
+    if (next === undefined || next === "}") return false;
+    i = next === ";" ? after.at + 1 : after.at;
+  }
 }
 
 /** The bindings of the import declaration that starts after `import` at `at`, and where the
@@ -1502,7 +1717,7 @@ function forSeparator(code: string, from: number, to: number): number {
  * `var` binds), and whether it is a class body (where an unqualified `count = 0` initializes a
  * field rather than writing the page).
  */
-type NameScope = { names: Set<string>; fn: boolean; classBody?: boolean };
+type NameScope = { names: Set<string>; fn: boolean; classBody?: boolean; strict?: boolean };
 
 /**
  * The names a classic script writes without declaring them — `tests = [...]`, which a browser
@@ -1524,13 +1739,22 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
   const names = new Set<string>();
   // A scope the scan keeps open: the names declared in it, whether it is a function body (where a
   // `var` binds), and whether it is a class body (where `count = 0` gives a field its value).
-  const scopes: NameScope[] = [{ names: new Set<string>(), fn: true }];
+  // A script whose directive prologue says `"use strict"` is strict as a whole: no undeclared
+  // assignment in it makes a page global, and a block function declares in its block alone.
+  const scopes: NameScope[] = [{ names: new Set<string>(), fn: true, strict: useStrictAt(text, 0) }];
   // Every write, with the scopes open where it stood. Those sets fill as the scan goes, so a write
   // ahead of a declaration of its scope is covered, as hoisting covers it.
   const writes: { name: string; scopes: NameScope[] }[] = [];
   // The params of the function whose body comes next, and whether the group being read is one.
   let params: NameScope | null = null;
   let paramGroup: boolean | null = null;
+  // Whether the `function` whose params follow declares a name where it stands (so its body's `}`
+  // completes a statement), and whether the body scope waiting in `params` is such a body's.
+  let pendingFnDecl = false;
+  let paramsDecl = false;
+  // Whether the body scope waiting in `params` belongs to a function (or method or arrow) rather
+  // than to a `catch` clause, whose block is no function body and takes no directive prologue.
+  let paramsFn = false;
   // The name of a named function expression, which binds in the parameter list and body that follow
   // and not where the expression stands: `(function f() {})` leaves no `f` outside itself.
   let fnName: string | null = null;
@@ -1541,7 +1765,7 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
   // A class whose body has not opened yet. Its name, when it has one, binds in that body alone, and
   // an `extends` heritage may hold calls, object literals and classes of its own, so each entry
   // remembers the nesting its `class` keyword stood at and matches the `{` that opens its body.
-  const classes: { name: string | null; nest: number }[] = [];
+  const classes: { name: string | null; nest: number; declares: boolean }[] = [];
   // The `var`/`let`/`const` of a `for` head this scan already bound.
   let headDeclAt = -1;
   // How many `{` blocks are open: a single-statement loop body ends at a `;` at its own depth,
@@ -1557,7 +1781,10 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
   // body ends at a `,`, a `;` or a bracket closing at its own nesting, so the comma of a call or an
   // array inside it is not the end: `nest` counts the brackets open around the body.
   const expressions: { scope: NameScope; nest: number }[] = [];
-  const lists: { close: number; nest: number; scope: NameScope | null; body: NameScope | null }[] = [];
+  const lists: {
+    close: number; nest: number; scope: NameScope | null; body: NameScope | null;
+    declares: boolean; fnBody: boolean;
+  }[] = [];
   /** Whether the scan stands at a parameter list's own level — the level a `: type` stands at — as
    *  opposed to somewhere nested in a default. A colon there names a type, not a statement label:
    *  `function f(a: number)` does, while a `case` colon inside a body nested in a default does not. */
@@ -1574,6 +1801,10 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
   // expression's own braces (an object literal, a function body). Only a statement block's `}`
   // can end a single-statement loop body; an expression's `}` ends an operand, not the statement.
   const braceKinds: ("block" | "expr")[] = [];
+  // Whether a `/` after each open `{`'s `}` starts a regex rather than dividing: a statement
+  // block's `}` completes a statement, and so does a function or class declaration's body `}`,
+  // while an object literal's or expression's `}` ends a value.
+  const regexBrace: boolean[] = [];
   // A `do` statement whose `while (…)` has not come yet: its body's `}` or `;` does not end the
   // statement that holds it, so a loop body's scope stays open through the `while`. `kept` is the
   // loop scopes the `do` was the body of, which stay open until the condition ends. `directChild` is
@@ -1586,6 +1817,15 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
   // Whether the last `:` stood where an expression runs — an object literal's key, a ternary's
   // alternate, a type annotation — rather than where a statement begins, as a `case` label does.
   let colonExpr = false;
+  // Whether the last `:` matched a ternary's `?`: inside a parameter default it begins the
+  // alternate expression, never a `: type` annotation, so it names no type.
+  let colonTernary = false;
+  // Whether the scan stands inside a parameter's type annotation, and the nesting the annotation
+  // owns. A `?` there belongs to a conditional type (`a: 1 extends 2 ? 3 : number`), not to a
+  // runtime ternary, so it opens no alternate expression. The type ends at the parameter's default
+  // `=`, its `,`, or the `)` that closes the list. `angles` counts the type argument lists the
+  // annotation has open, where an `=` is a type default rather than the parameter's.
+  let typeContext: { level: number; angles: number } | null = null;
   const dropScope = (scope: NameScope): void => {
     const at = scopes.lastIndexOf(scope);
     if (at > 0) scopes.splice(at, 1);
@@ -1602,6 +1842,29 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
     }
     scopes[scopes.length - 1].names.add(name);
   };
+  // Whether a token at `at` continues the expression that ends before it, so a line break there is
+  // not ASI. A `.`, a call's or an index's bracket, a tagged template, a binary or assignment
+  // operator, a `?:` or a `,` continues the expression; a prefix `++`/`--` begins a new statement.
+  const continuesExpression = (at: number): boolean => {
+    const c = code[at];
+    if (c === "(" || c === "[" || c === "`" || c === ".") return true;
+    if ("+-*/%&|^<>=?:,".indexOf(c) >= 0) return !((c === "+" || c === "-") && code[at + 1] === c);
+    if (c === "i" || c === "o") {
+      let end = at;
+      while (end < code.length && /[\w$]/.test(code[end])) end++;
+      const word = code.slice(at, end);
+      return word === "in" || word === "instanceof";
+    }
+    return false;
+  };
+  // Whether a token ends an operand, so a line break after it may be ASI: a name, a literal or a
+  // closer does, while an operator or an opening bracket waits for what follows it.
+  const endsOperand = (c: string): boolean =>
+    c === ")" || c === "]" || c === "}" || c === "'" || c === '"' || c === "`" || /[\w$]/.test(c);
+  // A keyword that is an operator and not a value: a line break after it leaves its operand still
+  // to come, so the initializer runs on. A property name that spells one (`obj.typeof`) is a value.
+  // `yield` is left out: its operand is a restricted production, so a line break ends it.
+  const OPERAND_WORDS = /^(?:typeof|new|delete|void|in|instanceof|await)$/;
   // The names a `var`, `let` or `const` statement binds, from the text after its keyword.
   const declareNames = (at: number, fnScoped: boolean): void => {
     for (;;) {
@@ -1616,24 +1879,111 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
       } else return;
       for (const name of bindingNames(code.slice(from, end))) declare(name, fnScoped);
       // The initializer ends at the comma that starts the next declarator, or the statement's end.
+      // A line break where the next token cannot continue the declarator or its initializer is ASI:
+      // the declaration ends there, so the comma of a following statement's comma expression
+      // (`a = 1, b = 2`) never reads as another declarator of this one.
       let depth = 0;
+      let initializer = false;
+      // Whether the token just read ends an operand: ASI applies only at a line break that follows
+      // one. `var a =` leaves an operator waiting for its operand, so the break there continues
+      // the declaration, while a completed `var a = 1` lets the next statement's `!0, b = 2` begin.
+      let operand = true;
+      let lineBreak = false;
       for (; end < code.length; end++) {
         const c = code[end];
-        if (c === "(" || c === "[" || c === "{") depth++;
-        else if (c === ")" || c === "]" || c === "}") {
+        if (LINE_TERMINATOR.test(c)) {
+          if (depth === 0) lineBreak = true;
+          continue;
+        }
+        if (/\s/.test(c)) continue;
+        if (depth === 0 && lineBreak) {
+          lineBreak = false;
+          // A declarator that has no initializer yet continues only at its `=`; an initializer
+          // continues where it cannot end, or where this token continues the expression.
+          const continues = initializer ? !operand || continuesExpression(end) : c === "=";
+          if (!continues) break;
+        }
+        if (c === "(" || c === "[" || c === "{") {
+          depth++;
+          operand = false;
+        } else if (c === ")" || c === "]" || c === "}") {
           if (depth === 0) return;
           depth--;
+          operand = true;
         } else if (depth === 0 && (c === "," || c === ";")) break;
+        else if (depth === 0 && c === "=" && code[end + 1] !== "=" && code[end + 1] !== ">") {
+          initializer = true;
+          operand = false;
+        } else if (/[A-Za-z_$0-9]/.test(c)) {
+          // A name is a whole token: an operator keyword such as `typeof` or `new` waits for its
+          // operand, so a line break after one continues the initializer, while a plain name, a
+          // number or a property name ends an operand.
+          let word = end;
+          while (word < code.length && /[\w$]/.test(code[word])) word++;
+          let before = end - 1;
+          while (before >= 0 && /\s/.test(code[before])) before--;
+          const property = before >= 0 && code[before] === ".";
+          operand = property || !OPERAND_WORDS.test(code.slice(end, word));
+          end = word - 1;
+        } else if (c === "/" && !operand) {
+          // A slash where an operand belongs opens a regular expression, whose closing slash ends
+          // a value: `var a = /x/\n!0, b = 2` ends the declaration at the break. A regex body may
+          // hold quotes, so it is skipped rather than read as tokens.
+          let close = end + 1;
+          let inClass = false;
+          for (; close < code.length; close++) {
+            const d = code[close];
+            if (d === "\\") {
+              close++;
+              continue;
+            }
+            if (LINE_TERMINATOR.test(d)) break;
+            if (d === "[") inClass = true;
+            else if (d === "]") inClass = false;
+            else if (d === "/" && !inClass) break;
+          }
+          if (close < code.length && code[close] === "/") {
+            close++;
+            while (close < code.length && /[a-z]/i.test(code[close])) close++;
+            operand = true;
+            end = close - 1;
+          } else operand = false;
+        } else if (!((c === "+" || c === "-") && code[end + 1] === c)) operand = endsOperand(c);
       }
       if (code[end] !== ",") return;
       at = end + 1;
     }
   };
+  // Annex B.3.3: in sloppy code a `function` declared in a block also creates a var-scoped binding
+  // in the enclosing function, so a write to its name after the block reaches that binding rather
+  // than the page. The binding is not created when a lexical declaration of the name stands in an
+  // intermediate block, inside strict code, or at a script's top level (where the declaration is
+  // the page's own, not a function's).
+  // A lexical declaration of the name may stand later in an intermediate block, so the hoist is
+  // recorded with the scopes that stand between the declaration and its function, and applied once
+  // the whole script has been read and every block's names are known.
+  const annexBPending: { name: string; target: NameScope; between: NameScope[] }[] = [];
+  const annexBHoist = (name: string): void => {
+    if (scopes[scopes.length - 1].fn) return;
+    let fnAt = -1;
+    for (let k = scopes.length - 1; k >= 1; k--) {
+      if (scopes[k].strict === true) return;
+      if (scopes[k].fn) {
+        fnAt = k;
+        break;
+      }
+    }
+    if (fnAt < 1) return;
+    annexBPending.push({ name, target: scopes[fnAt], between: scopes.slice(fnAt + 1, scopes.length - 1) });
+  };
   const write = (name: string): void => {
     if (name === "" || name === "$") return;
     // A field initializer written straight in a class body gives the field its value: it is not a
-    // write of the page's, and the copy-back would make one of it.
+    // write of the page's, and the copy-back would make one of it. A class body is strict, and a
+    // strict scope anywhere around the write throws on an undeclared assignment instead of making
+    // a page global, so no binding is needed for it.
     if (scopes[scopes.length - 1].classBody === true) return;
+    if (scopes.some((scope) => scope.strict === true)) return;
     writes.push({ name, scopes: scopes.slice() });
   };
   // An arrow's expression body keeps its params in scope until the expression ends.
@@ -1697,14 +2047,16 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
   let prevWord = "";
   const heads: boolean[] = [];
   const exprStart = (): boolean =>
-    prev === "" || prev === "head)" || "([{,;:=!&|?+-*%^~<>".indexOf(prev) >= 0 ||
+    prev === "" || prev === "head)" || prev === "block}" ||
+    "([{,;:=!&|?+-*%^~<>".indexOf(prev) >= 0 ||
     /^(return|typeof|case|in|of|delete|void|throw|new|do|else|yield|await|instanceof)$/.test(prevWord);
   // A token that ends a value: `a[b] = 1` writes a member of what came before it, not a pattern.
   const AFTER_KEYWORD = /^(?:var|let|const|return|typeof|case|in|of|delete|void|throw|new|else|do|yield|await|instanceof|default)$/;
-  /** Whether a token, and the word it spells, ends a value. */
+  /** Whether a token, and the word it spells, ends a value. A `}` that closes a statement block
+   *  also allows a regex after it, but it still completes the statement, so it ends a value. */
   const endsValue = (token: string, word: string): boolean =>
-    token === ")" || token === "head)" || token === "]" || token === "}" || token === "'" || token === '"' ||
-    token === "`" || (token === "w" && !AFTER_KEYWORD.test(word));
+    token === ")" || token === "head)" || token === "]" || token === "}" || token === "block}" ||
+    token === "'" || token === '"' || token === "`" || (token === "w" && !AFTER_KEYWORD.test(word));
   const valueEnd = (): boolean => endsValue(prev, prevWord);
   // Whether a `(` here is the call of what came before it. A name, a `)` or a `]` is a callee; a
   // statement keyword is not, so the `(` of `else (x) = 1` and `do (x) = 1` begins a target.
@@ -1823,36 +2175,54 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
       // start of a statement, or after a `case`/label colon; anything else — an object literal, a
       // function or class body — is an expression's own braces.
       const statementBlock = prev === "head)" || prev === "" || prev === ";" || prev === "{" ||
-        prev === "}" || (prev === ":" && !colonExpr) || /^(?:else|do|try|catch|finally)$/.test(prevWord);
+        prev === "}" || prev === "block}" || (prev === ":" && !colonExpr) ||
+        /^(?:else|do|try|catch|finally)$/.test(prevWord);
       braceKinds.push(statementBlock ? "block" : "expr");
+      // A function or class declaration's body `}` completes a statement too, so a regex may follow
+      // it, while an expression's body ends a value and a `/` after it divides.
+      const bodyDeclares = params !== null && paramsDecl;
+      regexBrace.push(statementBlock || bodyDeclares);
       const close = closingBracket(code, i, "{", "}");
       const after = close < 0 ? -1 : nextCode(code, close + 1);
-      // `({ a, b: c } = …)` binds `a` and `c`; an object literal is not followed by an `=`.
-      if (close >= 0 && after >= 0 && code[after] === "=" && code[after + 1] !== "=" &&
+      // `({ a, b: c } = …)` binds `a` and `c`; an object literal is not followed by an `=`, and an
+      // object type inside a parameter annotation binds nothing.
+      if (typeContext === null && close >= 0 && after >= 0 && code[after] === "=" && code[after + 1] !== "=" &&
         code[after + 1] !== ">" && (prev === "(" || prev === "[" || prev === "," || prev === "=" || prev === ":")) {
         for (const name of bindingNames(code.slice(i, close + 1), true)) write(name);
       }
       // A `{` at the nesting its `class` keyword stood at opens that class's body, not a heritage
       // expression's object literal, and the class entries of a nested heritage stay untouched.
-      const pending: { name: string | null; nest: number } | null = classes.length > 0 &&
+      const pending: { name: string | null; nest: number; declares: boolean } | null = classes.length > 0 &&
         classes[classes.length - 1].nest === nest - 1 && prevWord !== "extends" &&
         "([,:?=!&|+-*/%^~<>".indexOf(prev) < 0 ? classes.pop() ?? null : null;
       if (pending !== null) {
-        // The class body's own scope: a field initializer here gives the field its value. A class
-        // expression's name is bound here, inside the body and nowhere else.
+        // The class body's own scope: a field initializer here gives the field its value, and a
+        // class body is strict, so an undeclared assignment anywhere inside it throws rather than
+        // writing the page. A class expression's name is bound here, inside the body and nowhere else.
         scopes.push({
           names: pending.name === null ? new Set<string>() : new Set([pending.name]),
           fn: false,
           classBody: true,
+          strict: true,
         });
+        regexBrace[regexBrace.length - 1] = pending.declares;
         params = null;
       } else if (prevWord === "static" && scopes[scopes.length - 1].classBody === true) {
         // A class static block is a var scope of its own: a `var` written there is the block's
         // alone, so a write to that name after the class is the page's, not the block's variable.
         scopes.push({ names: new Set<string>(), fn: true });
       } else {
-        scopes.push(params === null ? { names: new Set<string>(), fn: false } : params);
+        const body = params;
         params = null;
+        if (body === null) {
+          scopes.push({ names: new Set<string>(), fn: false });
+        } else {
+          // A directive prologue makes the function body strict, as it does a whole script. A
+          // `catch` clause's block is not a function body and takes no directive.
+          if (paramsFn && useStrictAt(text, i + 1)) body.strict = true;
+          scopes.push(body);
+          paramsFn = false;
+        }
       }
       prev = "{";
       prevWord = "";
@@ -1862,6 +2232,7 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
       if (braceDepth > 0) braceDepth--;
       nest--;
       const blockKind = braceKinds.pop();
+      const regexAfter = regexBrace.pop() === true;
       if (scopes.length > 1) scopes.pop();
       // A `let`/`const` loop's scope ends with its body's closing brace.
       for (let k = loopEnds.length - 1; k >= 0; k--) {
@@ -1889,15 +2260,16 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
       // The braces this `}` closes opened inside every body still open at this nesting, so an
       // object or function operand's `}` ends that operand and not the arrow body that holds it.
       endExpressions(nest + 1);
-      prev = "}";
+      prev = regexAfter ? "block}" : "}";
       prevWord = "";
       continue;
     }
     if (c === "[") {
       const close = closingBracket(code, i, "[", "]");
       const after = close < 0 ? -1 : nextCode(code, close + 1);
-      // `[a, b] = …` binds what the pattern names; `a[b] = …` writes a member.
-      if (close >= 0 && after >= 0 && code[after] === "=" && code[after + 1] !== "=" &&
+      // `[a, b] = …` binds what the pattern names; `a[b] = …` writes a member, and a tuple type in
+      // a parameter annotation binds nothing.
+      if (typeContext === null && close >= 0 && after >= 0 && code[after] === "=" && code[after + 1] !== "=" &&
         code[after + 1] !== ">" && !valueEnd()) {
         for (const name of bindingNames(code.slice(i, close + 1), true)) write(name);
       }
@@ -1913,7 +2285,7 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
       // entry that is a member (`(a.b) = 1`) writes nothing. A `(` that follows a value continues a
       // call, which no assignment can target, while one after a statement keyword starts a
       // statement's own target: `else (x) = 1`, `do (x) = 1`.
-      if (close >= 0 && after >= 0 && assignsAt(code, after) && !callBefore()) {
+      if (typeContext === null && close >= 0 && after >= 0 && assignsAt(code, after) && !callBefore()) {
         for (const name of bindingNames(code.slice(i + 1, close), true)) write(name);
       } else if (close >= 0 && after >= 0 && (code[after] === "+" || code[after] === "-") &&
         code[after + 1] === code[after] && !callBefore() && !LINE_TERMINATOR.test(code.slice(close + 1, after))) {
@@ -1942,18 +2314,33 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
         // that name, not the page's.
         if (fnName !== null) names.add(fnName);
         fnName = null;
+        // A `function` in statement position declares its name, so its body's `}` completes a
+        // statement; the body scope remembers that for the regex a following `/` may start.
+        const declares = paramGroup === true && pendingFnDecl;
+        pendingFnDecl = false;
+        // A function's, method's or arrow's body may open a directive prologue; a `catch` clause's
+        // block may not, so its scope takes no strictness from a string that leads it.
+        const fnBody = paramGroup === true || arrow || method;
+        // A `"use strict"` prologue makes the whole function strict, its parameter defaults too,
+        // so the list's scope carries it while the defaults are scanned.
+        const bodyAt = arrow ? nextCode(code, after + 2) : after;
+        const strictBody = fnBody && code[bodyAt] === "{" && useStrictAt(text, bodyAt + 1);
         // A default runs with the params in scope: `a = (b = 1)` gives `a` its value and writes `b`
         // to the page, so the list is scanned here and its scope ends with its `)`.
         if (!arrow || code[nextCode(code, after + 2)] === "{") {
-          const list: NameScope = { names, fn: false };
+          const list: NameScope = { names, fn: false, strict: strictBody };
           scopes.push(list);
           // The body's scope is handed over at the list's `)`, so a destructuring pattern or a
           // call before it cannot take the body's scope for its own. Its names are a copy: a `var`
           // in the body must not hide a write that stood in a default.
-          lists.push({ close, nest, scope: list, body: { names: new Set(names), fn: fnScoped } });
+          lists.push({
+            close, nest, scope: list,
+            body: { names: new Set(names), fn: fnScoped, strict: strictBody },
+            declares, fnBody,
+          });
         } else {
           // An expression body keeps its params in scope until the expression ends.
-          lists.push({ close, nest, scope: null, body: null });
+          lists.push({ close, nest, scope: null, body: null, declares: false, fnBody: false });
           expression(names);
         }
       } else {
@@ -1981,12 +2368,17 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
       // at before the close. A `,` or a `;` ends the bodies open at its own depth.
       if (c === ")" || c === "]") {
         nest--;
+        // A `)` or `]` inside a type closes a group the type opened; only a closer that takes the
+        // nesting below the annotation's own ends it, as the list's own `)` does.
+        if (typeContext !== null && nest < typeContext.level) typeContext = null;
         while (ternaries.length > 0 && ternaries[ternaries.length - 1].nest > nest) ternaries.pop();
       }
       // A ternary's `:` ends the bodies its `?` opened in the consequent, so an arrow in the
       // consequent — `flag ? x => x : alt` — does not run on into the alternate.
       if (c === "?") {
-        if (code[i + 1] !== "?" && code[i + 1] !== "." && (i === 0 || code[i - 1] !== "?")) {
+        // A `?` in a parameter's type is a conditional type's, not a runtime ternary:
+        // `function f(a: 1 extends 2 ? 3 : number = 1)` declares its parameter and writes nothing.
+        if (typeContext === null && code[i + 1] !== "?" && code[i + 1] !== "." && (i === 0 || code[i - 1] !== "?")) {
           ternaries.push({ nest, at: expressions.length });
         }
       } else if (c === ":") {
@@ -1998,10 +2390,27 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
         const paramLevel = lists.some((list) => nest <= list.nest + 1);
         colonExpr = ternary || paramLevel ||
           (braceKinds.length > 0 && braceKinds[braceKinds.length - 1] === "expr");
+        // A `:` that matches a ternary's `?` begins the alternate expression even inside a
+        // parameter default, where the same `:` elsewhere is a `: type` annotation.
+        colonTernary = ternary;
+        // A `:` at a parameter list's own level begins that parameter's type, which lasts until the
+        // default's `=`, the next `,` or the list's `)`. A function type's own parameter list keeps
+        // the annotation it stands in: `a: (x: 1) => T` is one type, and its `)` ends no annotation.
+        if (!ternary && atParamListLevel() && typeContext === null) typeContext = { level: nest, angles: 0 };
         if (ternary) {
           const open = ternaries.pop();
           if (open !== undefined) endExpressionsAbove(open.at, open.nest);
         }
+      }
+      // A default value's `=` ends the type before it; a `,` at the list's own level ends the
+      // parameter, and so the type too. A `=>` inside a function type keeps the type open, and so
+      // does an `=` or a `,` inside a type argument list (`Foo<T = A, U>`): those belong to the
+      // type, and the `>` that closes the list clears the way for the parameter's own `=`.
+      if (typeContext !== null && nest === typeContext.level && typeContext.angles === 0) {
+        if ((c === "=" && code[i + 1] !== ">") || c === ",") typeContext = null;
+      } else if (typeContext !== null) {
+        if (c === "<") typeContext.angles++;
+        else if (c === ">" && typeContext.angles > 0 && code[i - 1] !== "=") typeContext.angles--;
       }
       // The `)` of a param list ends its own scope: the list's `)` is where the function body that
       // follows begins. An expression body the list holds ends here; an arrow's body that begins
@@ -2013,7 +2422,11 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
           endExpressions(list.nest + 1);
           if (list.scope !== null) dropScope(list.scope);
           // The list is over, so the `{` that follows is its function's body.
-          if (list.body !== null) params = list.body;
+          if (list.body !== null) {
+            params = list.body;
+            paramsDecl = list.declares;
+            paramsFn = list.fnBody;
+          }
         }
       } else if (c === "," || c === ";") {
         endExpressions(nest);
@@ -2100,29 +2513,56 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
       declareNames(end, false);
       continue;
     }
+    // A TypeScript type alias, interface or enum declares the name it writes after its keyword, in
+    // the scope it stands in, so the write an annotation of that name makes reaches the declaration
+    // rather than the page. The keyword begins a statement, and a name on the same line followed by
+    // the declaration's own syntax is what tells it from an identifier that spells the word.
+    if ((name === "type" || name === "interface" || name === "enum") && !qualified &&
+      (before === "" || before === ";" || before === "{" || before === "}" || beforeWord === "export")) {
+      const from = nextCode(code, end);
+      let e = from;
+      while (e < code.length && /[\w$]/.test(code[e])) e++;
+      const next = nextCode(code, e);
+      const extendsName = code.startsWith("extends", next) && !/[\w$]/.test(code[next + 7] ?? "");
+      if (/[A-Za-z_$]/.test(code[from] ?? "") && !LINE_TERMINATOR.test(code.slice(end, from)) &&
+        (code[next] === "=" || code[next] === "{" || code[next] === "<" || extendsName)) {
+        declare(code.slice(from, e), false);
+      }
+    }
     if (name === "function") {
       let k = at;
-      if (code[k] === "*") k = nextCode(code, k + 1);
+      // A generator's `*` stands between the keyword and the name.
+      const generator = code[k] === "*";
+      if (generator) k = nextCode(code, k + 1);
       // A same-line `async` before `function` is a modifier, and the token before it is the one that
       // decides: `const f = async function f() {}` puts an expression here, not a declaration.
       let declareBefore = before;
       let declareWord = beforeWord;
       let declareBroke = broke;
+      let asyncFn = false;
       if (beforeWord === "async" && asyncBefore !== null &&
-        /^[ \t]*$/.test(code.slice(asyncBefore.end, end - name.length))) {
+        /^[^\S\n\r\u2028\u2029]*$/.test(code.slice(asyncBefore.end, end - name.length))) {
+        asyncFn = true;
         declareBefore = asyncBefore.before;
         declareWord = asyncBefore.beforeWord;
         declareBroke = asyncBefore.broke;
       }
+      // A declaration's name binds where the statement stands; an expression's binds only inside
+      // its own body, so a write to the name elsewhere is the page's global. A line terminator
+      // after a `return` ends that statement, so a `function` on the next line declares.
+      const declares = declaresHere(declareBefore, declareWord) ||
+        (declareBroke && ASI_WORDS.test(declareWord));
+      // The body scope the following params list hands over remembers this for its `}`.
+      pendingFnDecl = declares;
       if (/[A-Za-z_$]/.test(code[k] ?? "")) {
         let e = k;
         while (e < code.length && /[\w$]/.test(code[e])) e++;
         const given = code.slice(k, e);
-        // A declaration's name binds where the statement stands; an expression's binds only inside
-        // its own body, so a write to the name elsewhere is the page's global. A line terminator
-        // after a `return` ends that statement, so a `function` on the next line declares.
-        if (declaresHere(declareBefore, declareWord) || (declareBroke && ASI_WORDS.test(declareWord))) {
+        if (declares) {
           declare(given, false);
+          // Annex B.3.3 gives the extra var binding to an ordinary function declaration alone: a
+          // generator or an async function in a block leaves the name to its block.
+          if (!generator && !asyncFn) annexBHoist(given);
         } else fnName = given;
       }
       paramGroup = true;
@@ -2134,6 +2574,7 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
     }
     if (name === "class") {
       let bodyName: string | null = null;
+      let declares = false;
       if (/[A-Za-z_$]/.test(code[at] ?? "") && !/^extends\b/.test(code.slice(at, at + 20))) {
         let e = at;
         while (e < code.length && /[\w$]/.test(code[e])) e++;
@@ -2141,12 +2582,14 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
         // As for a function: a class declaration's name binds where it stands, while a class
         // expression's is bound in its body alone. A line terminator after a `return` ends that
         // statement, so a `class` on the next line declares.
-        if (declaresHere(before, beforeWord) || (broke && ASI_WORDS.test(beforeWord))) declare(given, false);
+        declares = declaresHere(before, beforeWord) || (broke && ASI_WORDS.test(beforeWord));
+        if (declares) declare(given, false);
         else bodyName = given;
       }
       // The body that a `{` at this nesting opens carries the name; a heritage expression's calls,
-      // brackets and classes are read before it and leave this entry in place.
-      classes.push({ name: bodyName, nest });
+      // brackets and classes are read before it and leave this entry in place. Whether the class
+      // declares decides whether a `/` after its body's `}` starts a regex.
+      classes.push({ name: bodyName, nest, declares });
       continue;
     }
     // A `do` statement's body ends before its `while`. Until that `while` comes, the statement the
@@ -2221,23 +2664,38 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
       }
       continue;
     }
-    // A one-identifier arrow binds its identifier: `x => { x = 1 }` writes the param.
+    // A one-identifier arrow binds its identifier: `x => { x = 1 }` writes the param. A braced
+    // body is a function body like any other, so it takes a directive prologue and default.
     if (code[at] === "=" && code[at + 1] === ">") {
       const names = new Set([name]);
-      if (code[nextCode(code, at + 2)] === "{") params = { names, fn: true };
-      else expression(names);
+      if (code[nextCode(code, at + 2)] === "{") {
+        params = { names, fn: true };
+        paramsDecl = false;
+        paramsFn = true;
+      } else expression(names);
       continue;
     }
     if (qualified) continue;
     // A `: type` at a parameter list's own level names a type: `a: number = 1` writes `a` alone. A
     // statement colon nested in a default — a `case` label inside a function body — is not at that
-    // level, so a bare write after it is the page's.
-    if (afterColon && atParamListLevel()) continue;
+    // level, so a bare write after it is the page's. A `:` that matches a ternary's `?` begins the
+    // alternate expression, never a type, so the name after it is code and its write counts:
+    // `function f(a = false ? 1 : zzA = 1) {}` writes `zzA`.
+    if (afterColon && atParamListLevel() && !colonTernary) continue;
+    // A name inside a type annotation is a type, not a value: `a: Foo<T = number>` names no global.
+    if (typeContext !== null) continue;
     if (assignsAt(code, at)) write(name);
     // A postfix `++`/`--` cannot follow a line terminator, so the name before one is only read: the
     // operator is a prefix update of the name after it. `readOnly\u2028++written` writes `written`.
     else if ((code[at] === "+" || code[at] === "-") && code[at + 1] === code[at] &&
       !LINE_TERMINATOR.test(code.slice(end, at))) write(name);
+  }
+
+  // The scan has read every block, so a lexical declaration that stands anywhere between a block
+  // function and its enclosing function now stops the Annex B var binding.
+  for (const hoist of annexBPending) {
+    if (hoist.between.some((scope) => scope.names.has(hoist.name))) continue;
+    hoist.target.names.add(hoist.name);
   }
 
   const skip = new Set<string>();

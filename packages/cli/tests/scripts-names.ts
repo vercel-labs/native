@@ -103,10 +103,10 @@ hoists("an array destructuring assignment writes the names it binds", "[a, b] = 
 hoists("an object destructuring assignment writes the names it binds", "({ c, d: e } = obj);", ["c", "e"]);
 hoists("an array literal that assigns nothing writes nothing", "var pair = [a, b];", []);
 
-// A class field initializer gives the field its value in the class body; a write in a method body
-// is the page's own.
+// A class field initializer gives the field its value in the class body. A class body is strict,
+// so a write in a method body is a ReferenceError there and no page global: no binding is needed.
 hoists("a class field initializer writes nothing", "class C { count = 0; }", []);
-hoists("a write in a method body is the page's global", "class C { m() { written = 1; } }", ["written"]);
+hoists("a write in a method body is strict and writes no page global", "class C { m() { written = 1; } }", []);
 
 // An arrow binds its identifier, in a braced body and in an expression body.
 hoists("a one-identifier arrow binds its param", "x => { x = 1; };", []);
@@ -163,8 +163,10 @@ hoists("a class static block's var does not cover a write after the class",
   "class Block { static { var blockScoped = 1; } } blockScoped = 3;", ["blockScoped"]);
 hoists("a write to a class static block's var inside the block writes the block's name",
   "class Block { static { var blockScoped = 1; blockScoped = 2; } }", []);
-hoists("a write in a class static block to a name the block does not declare is the page's",
-  "class Block { static { openedInBlock = 1; } }", ["openedInBlock"]);
+// A static block is strict like the rest of its class body, so the write throws rather than
+// making a page global.
+hoists("a write in a class static block to a name it does not declare writes no page global",
+  "class Block { static { openedInBlock = 1; } }", []);
 
 // A named function or class expression binds its name in its own body, not where the expression
 // stands: a write to the name outside is the page's global.
@@ -452,6 +454,241 @@ const commentedDivision = windowAliases("obj. /* comment */ of / (window.sharedA
   new Set<string>(), new Set<string>());
 check("windowAliases reads a division by a property with a comment after the dot",
   commentedDivision === "var sharedAlias = window.sharedAlias;\n", JSON.stringify(commentedDivision));
+
+// A semicolon-free declaration ends where automatic semicolon insertion ends it: the comma of the
+// next statement's comma expression is that statement's, not another declarator of the declaration
+// above it, so the names that statement writes stay the page's.
+hoists("an ASI-ended var declaration leaves the next statement's comma expression alone",
+  "var zzA = 1\nzzB = 2, zzC = 3;", ["zzB", "zzC"]);
+hoists("an ASI-ended let declaration leaves the next statement's comma expression alone",
+  "let zzA = 1\nzzB = 2, zzC = 3;", ["zzB", "zzC"]);
+hoists("an ASI-ended const declaration leaves the next statement's comma expression alone",
+  "const zzA = 1\nzzB = 2, zzC = 3;", ["zzB", "zzC"]);
+hoists("an ASI-ended declaration without an initializer leaves the next comma expression alone",
+  "var zzA\nzzB = 2, zzC = 3;", ["zzB", "zzC"]);
+hoists("a declaration continues across a line break before its comma",
+  "var zzA = 1\n, zzB = 2; zzC = 3;", ["zzC"]);
+hoists("a declaration continues across a line break before an operator",
+  "var zzA = 1\n+ 2; zzB = 3;", ["zzB"]);
+hoists("a declaration continues across a line break before a call",
+  "var zzA = f\n(zzB = 2), zzC = 3;", ["zzB"]);
+hoists("a declaration without an initializer continues across a line break before its equals",
+  "var zzA\n= 1; zzB = 2;", ["zzB"]);
+hoists("a multi-line initializer's own commas still start declarators",
+  "var zzA = f(\n1,\n2), zzB = 3; zzC = 4;", ["zzC"]);
+// Whether a line break ends a declaration depends on the token before it: an operator waiting for
+// its operand continues the initializer, while a completed value lets the next statement begin.
+hoists("an initializer whose line breaks right after its equals continues the declaration",
+  "var zzA =\n1, zzB = 2;", []);
+hoists("an initializer whose line breaks on a binary operator continues the declaration",
+  "var zzA = 1 +\n2; zzB = 3;", ["zzB"]);
+hoists("an initializer that a completed value ends keeps the next comma expression out",
+  "var zzA = 1\n!0, zzB = 2;", ["zzB"]);
+// A token that waits for its operand continues the declaration however it is spelled: an operator
+// keyword is a whole word, not its last character, and a regex literal ends an operand where its
+// closing slash would divide.
+hoists("an initializer that breaks after typeof continues the declaration",
+  "function f() { var zzA = typeof\n1, zzB = 2; } f()", []);
+hoists("an initializer that breaks after new continues the declaration",
+  "function f() { var zzA = new\nObject(), zzB = 2; } f()", []);
+hoists("an initializer that breaks after delete continues the declaration",
+  "function f() { var zzA = delete\n({}).k, zzB = 2; } f()", []);
+hoists("an initializer that breaks after in continues the declaration",
+  "function f() { var zzA = 'k' in\n({}), zzB = 2; } f()", []);
+hoists("an initializer that breaks after a regex literal ends the declaration",
+  "var zzA = /x/\n!0, zzB = 2;", ["zzB"]);
+hoists("an initializer that breaks after a regex holding a quote ends the declaration",
+  "var zzA = /['\"]/\n!0, zzB = 2;", ["zzB"]);
+hoists("a property that spells typeof ends an operand",
+  "var zzA = ({}).typeof\n0, zzB = 2;", ["zzB"]);
+
+// A regex after a statement block's `}` is a regex literal: its body is not code, and a quote in
+// it opens no string that would hide the writes after it. A `/` after an expression's `}` divides.
+hoists("a regex after an if block's closing brace is not code",
+  "if (true) {} /zzA = 1/.test(s);", []);
+hoists("a quote inside a regex after a block hides no write",
+  "if (true) {} /'/.test(s); zzB = 1;", ["zzB"]);
+hoists("a bare block's closing brace ends before a regex",
+  "{ } /zzA = 1/.test(s);", []);
+hoists("a regex after an else block's closing brace is not code",
+  "if (zzC) {} else {} /zzA = 1/.test(s);", []);
+hoists("a regex after a loop block's closing brace is not code",
+  "for (; false;) {} /zzA = 1/.test(s);", []);
+hoists("a regex after a switch block's closing brace is not code",
+  "switch (zzC) {} /zzA = 1/.test(s);", []);
+hoists("a regex after a try/catch block's closing brace hides no write",
+  "try {} catch {} /'/.test(s); zzB = 1;", ["zzB"]);
+hoists("a regex after a function declaration's body hides no write",
+  "function zzF() {} /zzA = 1/.test(s);", []);
+hoists("a regex after a class declaration's body hides no write",
+  "class ZzC {} /zzA = 1/.test(s);", []);
+hoists("a quote in a regex after a function declaration's body hides no write",
+  "function zzF() {} /don't/.test(s); zzB = 1;", ["zzB"]);
+hoists("a quote in a regex after a class declaration's body hides no write",
+  "class ZzC {} /don't/.test(s); zzB = 1;", ["zzB"]);
+hoists("an async function declaration's body ends before a regex",
+  "async function zzF() {} /don't/.test(s); zzB = 1;", ["zzB"]);
+hoists("a slash after a function expression's body divides without parens",
+  "const f = function () {} / 2; zzB = 1;", ["zzB"]);
+hoists("a slash after a class expression's body divides without parens",
+  "const C = class {} / 2; zzB = 1;", ["zzB"]);
+// A `function` keyword's position decides whether its body completes a statement, and a comment
+// between a same-line `async` and `function` changes nothing: the function is still an expression
+// there, so the slash after its body divides. A line break after `return` ends that statement, so
+// the function below declares and the slash after its body starts a regex.
+hoists("a comment between async and function keeps the function an expression",
+  "const f = async/**/function () {} / (zzB = 2) / 2;", ["zzB"]);
+hoists("a function declared on the line after a return ends before a regex",
+  "function f(){return\nfunction g() {} /'/;} f(); zzB = 2;", ["zzB"]);
+hoists("a line break between async and function makes the function a declaration",
+  "const f = async\nfunction zzG() {} zzB = 1;", ["zzB"]);
+hoists("a slash after a parenthesized arrow body divides",
+  "const f = (() => {}) / 2; zzB = 1;", ["zzB"]);
+hoists("a slash after an object literal's closing brace divides",
+  "({ valueOf() { return 6 } }) / 2; zzB = 1;", ["zzB"]);
+hoists("a slash after a function expression's closing brace divides",
+  "(function () {}) / 2; zzB = 1;", ["zzB"]);
+hoists("a slash after a class expression's closing brace divides",
+  "(class {}) / 2; zzB = 1;", ["zzB"]);
+
+// A class body is strict throughout: a method, getter, setter, constructor, static block, or field
+// initializer — and every function nested in one of them — inherits it, so an undeclared assignment
+// there throws and writes no page global, while code after the class is sloppy again.
+hoists("a write in a class method is strict and writes no page global",
+  "class C { m() { zzA = 1; } }", []);
+hoists("a write in a class getter is strict and writes no page global",
+  "class C { get p() { zzA = 1; return 0; } }", []);
+hoists("a write in a class setter is strict and writes no page global",
+  "class C { set p(v) { zzA = 1; } }", []);
+hoists("a write in a class constructor is strict and writes no page global",
+  "class C { constructor() { zzA = 1; } }", []);
+hoists("a write in a class static block is strict and writes no page global",
+  "class C { static { zzA = 1; } }", []);
+hoists("a write in a class field initializer is strict and writes no page global",
+  "class C { x = (zzA = 1); }", []);
+hoists("a write in an arrow field initializer is strict and writes no page global",
+  "class C { x = () => { zzA = 1; }; }", []);
+hoists("a write in a function nested in a method is strict and writes no page global",
+  "class C { m() { function g() { zzA = 1; } g(); } }", []);
+hoists("a write in a class expression's method is strict and writes no page global",
+  "const C = class { m() { zzA = 1; } };", []);
+hoists("a write after a class declaration is sloppy again",
+  "class C { m() {} } zzA = 1;", ["zzA"]);
+
+// Annex B.3.3: in sloppy code a block-level function also creates a var-scoped binding in its
+// enclosing function, so a write after the block reaches that binding, not the page's global.
+hoists("a block function's name is var-scoped in the enclosing function",
+  "function f() { { function zzA() {} } zzA = 1; }", []);
+hoists("a nested block function's name is var-scoped in the enclosing function",
+  "function f() { { { function zzA() {} } } zzA = 1; }", []);
+hoists("a block function's name covers a write before its block",
+  "function f() { zzA = 1; { function zzA() {} } }", []);
+hoists("a var of the same name already covers the block function",
+  "function f() { var zzA; { function zzA() {} } zzA = 1; }", []);
+hoists("a block function covers a write inside its own block",
+  "function f() { { function zzA() {} zzA = 1; } }", []);
+hoists("a lexical binding in an intermediate block defeats the Annex B var binding",
+  "function f() { { let zzA; { function zzA() {} } } zzA = 1; }", ["zzA"]);
+hoists("a lexical binding later in an intermediate block defeats the Annex B var binding",
+  "function f() { { { function zzA() {} } let zzA; } zzA = 1; }", ["zzA"]);
+hoists("a generator declared in a block makes no Annex B var binding",
+  "function f() { { function* zzA() {} } zzA = 1; }", ["zzA"]);
+hoists("an async function declared in a block makes no Annex B var binding",
+  "function f() { { async function zzA() {} } zzA = 1; }", ["zzA"]);
+// The space between an `async` modifier and its `function` may be any whitespace on the same line,
+// so a no-break space keeps the function async and its block binding out of the function's scope.
+hoists("a no-break space between async and function keeps the block function async",
+  "function f() { { async\u00a0function zzA() {} } zzA = 1; }", ["zzA"]);
+hoists("a no-break space between async and function still declares the name",
+  "async\u00a0function zzA() {} zzB = 1;", ["zzB"]);
+hoists("a strict function's block function writes no page global",
+  "function f() { \"use strict\"; { function zzA() {} } zzA = 1; }", []);
+hoists("a class method's block function is strict and writes no page global",
+  "class C { m() { { function zzA() {} } zzA = 1; } }", []);
+hoists("a sloppy function expression's block function is var-scoped like a declaration's",
+  "const f = function () { { function zzA() {} } zzA = 1; };", []);
+
+// Inside a parameter default, a `:` that matches a ternary's `?` begins the alternate expression,
+// never a `: type` annotation, so a write there is the page's global.
+hoists("a ternary alternate in a parameter default writes the page's global",
+  "function f(a = false ? 1 : zzA = 1) {}", ["zzA"]);
+hoists("a nested ternary alternate in a parameter default writes the page's global",
+  "function f(a = false ? 1 : zzB ? 2 : zzA = 1) {}", ["zzA"]);
+hoists("an arrow parameter default's ternary alternate writes the page's global",
+  "const f = (a = false ? 1 : zzA = 1) => {};", ["zzA"]);
+hoists("a destructured parameter default's ternary alternate writes the page's global",
+  "function f({ a = false ? 1 : zzA = 1 }) {}", ["zzA"]);
+hoists("a typed parameter's ternary default writes the page's global",
+  "function f(a: number = false ? 1 : zzA = 1) {}", ["zzA"]);
+hoists("a write in the body after a ternary default still counts",
+  "function f(a = false ? 1 : 2) { zzA = 1; }", ["zzA"]);
+hoists("a ternary alternate in a method's parameter default is strict and writes no page global",
+  "class C { m(a = false ? 1 : zzA = 1) {} }", []);
+hoists("a parameter type annotation still names no page global",
+  "function f(a: number = 1) {}", []);
+// A conditional type's `?` is part of the annotation, not a runtime ternary, so the name after its
+// `:` is still a type; a real ternary in the default that follows writes the page's global.
+hoists("a conditional type in a parameter annotation names no page global",
+  "function f(a: 1 extends 2 ? 3 : number = 1) {}", []);
+hoists("a conditional type before a parameter default keeps the default's write",
+  "function f(a: 1 extends 2 ? 3 : number = zzA = 1) {}", ["zzA"]);
+// A parenthesized or generic type is still one annotation: the `)` that closes a group inside it,
+// and an `=` inside a type argument list, end neither the type nor its `?`/`:` pairing.
+hoists("a parenthesized conditional type names no page global",
+  "function f(a: (1) extends 2 ? 3 : zzType = 1) {}", []);
+hoists("a generic conditional type names no page global",
+  "function f(a: Foo<(1) extends 2 ? 3 : zzType> = 1) {}", []);
+hoists("a type argument default names no page global",
+  "function f(a: Foo<T = zzType> = 1) {}", []);
+hoists("a function type's arrow does not end the annotation",
+  "function f(a: (x: 1) => (1) extends 2 ? 3 : zzType = 1) {}", []);
+hoists("a conditional type inside a parenthesized type still lets the default write",
+  "function f(a: (1) extends 2 ? 3 : T = false ? 1 : zzA = 1) {}", ["zzA"]);
+// A TypeScript type alias, interface or enum binds its name where it stands, so an annotation that
+// spells it reaches that declaration and writes no page global.
+hoists("a type alias's name is not a page global",
+  "type zzType = number; zzA = 1;", ["zzA"]);
+hoists("an interface's name is not a page global",
+  "interface zzType { x: number } zzA = 1;", ["zzA"]);
+hoists("a type alias with a conditional type annotation names no page global",
+  "type zzType = number; function f(a: (1) extends 2 ? 3 : zzType = 1) {} f()", []);
+hoists("a ternary default after a simple type annotation writes the page's global",
+  "function f(a: T = false ? 1 : zzA = 1) {}", ["zzA"]);
+
+// A `"use strict"` directive makes a script or function body strict, but only as a statement of
+// its own: a string an expression continues is no directive, and a bare block takes no directive,
+// so only a real one suppresses the page global an undeclared write would otherwise make.
+hoists("a top-level use strict directive makes an undeclared write throw",
+  "\"use strict\"; zzA = 1;", []);
+hoists("a strict function body writes no page global",
+  "function f(a) { \"use strict\"; zzA = 1; }", []);
+hoists("a string an expression continues is no use strict directive",
+  "function f() { \"use strict\" + 1; zzA = 1; }", ["zzA"]);
+hoists("a parenthesized use strict string is no directive",
+  "function f() { (\"use strict\"); zzA = 1; }", ["zzA"]);
+hoists("a bare block takes no use strict directive",
+  "{ \"use strict\"; zzA = 1; }", ["zzA"]);
+hoists("a catch block takes no use strict directive",
+  "try { throw 1; } catch (e) { \"use strict\"; zzA = 1; }", ["zzA"]);
+hoists("a comment before a use strict directive's semicolon keeps it a directive",
+  "\"use strict\" /* comment */; zzA = 1;", []);
+hoists("a use strict string an operator continues on the next line is no directive",
+  "\"use strict\"\n+ 1; zzA = 1;", ["zzA"]);
+hoists("a use strict string a call continues on the next line is no directive",
+  "\"use strict\"\n(function () {})(); zzA = 1;", ["zzA"]);
+hoists("a single-parameter arrow body takes a use strict directive",
+  "x => { \"use strict\"; zzA = 1; };", []);
+// A prefix `++`/`--` after a line terminator begins a new statement, since a postfix update cannot
+// follow one, so the string the line before it holds is still a directive — even when the break
+// stood inside a comment.
+hoists("a prefix increment after a directive's line break keeps the directive",
+  "\"use strict\"\n++zzV; var zzV; try { zzA = 1; } catch {}", []);
+hoists("a prefix decrement after a directive's line break keeps the directive",
+  "\"use strict\"\n--zzV; var zzV; try { zzA = 1; } catch {}", []);
+hoists("a line break inside a block comment still separates a prefix update",
+  "\"use strict\"/*\n*/++zzV; var zzV; try { zzA = 1; } catch {}", []);
+hoists("a line comment before a prefix update keeps the directive",
+  "\"use strict\"// comment\n++zzV; var zzV; try { zzA = 1; } catch {}", []);
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);
