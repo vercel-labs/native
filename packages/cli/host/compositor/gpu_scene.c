@@ -907,6 +907,43 @@ static int scene_install_rasters(GpuScene *s, GpuMetal *gpu);
 static int scene_effect_alpha(GpuScene *s, GpuMetal *gpu, CmdList *list, int list_id, size_t at,
                               size_t end, int transforms, const MaskState *st, size_t *after);
 
+/** The ink of a command range in device pixels: every box through `t`, padded for shadows,
+ *  outlines and emphasis, with layer references followed into their own lists. Answers 0 when the
+ *  range cannot be bounded exactly (a nested transform, a cycle, an unknown layer). */
+static int scene_ink_range(CmdList *list, size_t first, size_t last, const SceneAffine *t,
+                           double *minx, double *miny, double *maxx, double *maxy, int depth) {
+  if (depth > 6) return 0;
+  for (size_t q = first; q < last; q++) {
+    const Cmd *cmd = &list->cmds[q];
+    if (cmd->kind == CMD_TRANSFORM) return 0;
+    if (cmd->kind == CMD_LAYER_REF) {
+      int layer = cmd->layer;
+      if (layer < 0 || layer >= g_layer_count) return 0;
+      CmdList *inner = &g_layers[layer].list;
+      if (!scene_ink_range(inner, 0, inner->count, t, minx, miny, maxx, maxy, depth + 1)) return 0;
+      continue;
+    }
+    if (cmd->kind == CMD_CLIP || cmd->kind == CMD_UNCLIP || cmd->kind == CMD_CLIP_ROUND) continue;
+    if (cmd->kind == CMD_MASK_PUSH || cmd->kind == CMD_MASK_POP) continue;
+    if (cmd->kind == CMD_EFFECT_PUSH || cmd->kind == CMD_EFFECT_POP) continue;
+    double pad = 0.0;
+    if (cmd->kind == CMD_SHADOW || cmd->kind == CMD_SHADOW_INSET || cmd->kind == CMD_TEXT_SHADOW) {
+      pad += fabs(cmd->dx) + fabs(cmd->dy) + 2 * fabs(cmd->blur) + fabs(cmd->line_width);
+    }
+    if (cmd->emphasis != 0) pad += 12;
+    double x0 = cmd->x - pad, y0 = cmd->y - pad;
+    double x1 = cmd->x + cmd->w + pad, y1 = cmd->y + cmd->h + pad;
+    double xs[4] = {x0, x1, x1, x0}, ys[4] = {y0, y0, y1, y1};
+    for (int k = 0; k < 4; k++) {
+      double px, py;
+      scene_point(t, xs[k], ys[k], &px, &py);
+      if (px < *minx) *minx = px; if (px > *maxx) *maxx = px;
+      if (py < *miny) *miny = py; if (py > *maxy) *maxy = py;
+    }
+  }
+  return 1;
+}
+
 /** Replays a mask group's commands with the display list's clip/transform stack: every state push
  *  flushes the primitives before it, so each run is lowered under the state it was painted in. A
  *  rounded clip or a nested mask inside the range keeps the group on the replay rather than
@@ -956,6 +993,9 @@ static int scene_mask_range(GpuScene *s, GpuMetal *gpu, CmdList *list, int list_
         st.t.d = cur.b * c + cur.d * d;
         st.t.tx = cur.a * tx + cur.c * ty + cur.tx;
         st.t.ty = cur.b * tx + cur.d * ty + cur.ty;
+        // A mirror moves clip arcs and media to the other side; the mask group keeps the replay
+        // rather than lowering a mirrored descendant.
+        if (st.t.a < 0 || st.t.d < 0) return 0;
       }
       run = i + 1;
     } else if (kind == CMD_UNCLIP) {
@@ -982,6 +1022,9 @@ static int scene_mask_range(GpuScene *s, GpuMetal *gpu, CmdList *list, int list_
       cl->r = 1.0; // rounded: the flush's clip lowering reads the per-corner radii
       double sx = fabs(st.t.a), sy = fabs(st.t.d);
       for (int k = 0; k < 8; k++) cl->radii[k] = cmd->r[k] > 0 ? (float)(cmd->r[k] * (k & 1 ? sy : sx)) : 0.0f;
+      // A mirrored map would move the corner arcs to the other side; that needs the mirrored
+      // radii proven per corner, so it keeps the group on the replay rather than guessing.
+      if (st.t.a < 0 || st.t.d < 0) return 0;
       run = i + 1;
     } else if (kind == CMD_LAYER_REF) {
       if (!scene_mask_flush(s, gpu, list, list_id, run, i, &st, pw, ph)) return 0;
@@ -1033,31 +1076,9 @@ static int scene_effect_alpha(GpuScene *s, GpuMetal *gpu, CmdList *list, int lis
   }
   if (pop == 0) return 0;
   // The layer must hold the group's ink, not just its border box: an overflowing child, an
-  // outline or a shadow would otherwise be cut at the box.
+  // outline, a shadow or a retained layer child would otherwise be cut at the box.
   double minx = 1e18, miny = 1e18, maxx = -1e18, maxy = -1e18;
-  for (size_t q = at + 1; q < pop; q++) {
-    const Cmd *cmd = &list->cmds[q];
-    // A transform inside the group would move its children's ink; that needs the state replay,
-    // so this group keeps the replay rather than under-sizing its layer.
-    if (cmd->kind == CMD_TRANSFORM) return 0;
-    if (cmd->kind == CMD_CLIP || cmd->kind == CMD_UNCLIP || cmd->kind == CMD_CLIP_ROUND) continue;
-    if (cmd->kind == CMD_MASK_PUSH || cmd->kind == CMD_MASK_POP) continue;
-    if (cmd->kind == CMD_EFFECT_PUSH || cmd->kind == CMD_EFFECT_POP) continue;
-    double pad = 0.0;
-    if (cmd->kind == CMD_SHADOW || cmd->kind == CMD_SHADOW_INSET || cmd->kind == CMD_TEXT_SHADOW) {
-      pad += fabs(cmd->dx) + fabs(cmd->dy) + 2 * fabs(cmd->blur) + fabs(cmd->line_width);
-    }
-    if (cmd->emphasis != 0) pad += 12;
-    double x0 = cmd->x - pad, y0 = cmd->y - pad;
-    double x1 = cmd->x + cmd->w + pad, y1 = cmd->y + cmd->h + pad;
-    double xs[4] = {x0, x1, x1, x0}, ys[4] = {y0, y0, y1, y1};
-    for (int k = 0; k < 4; k++) {
-      double px, py;
-      scene_point(&st->t, xs[k], ys[k], &px, &py);
-      if (px < minx) minx = px; if (px > maxx) maxx = px;
-      if (py < miny) miny = py; if (py > maxy) maxy = py;
-    }
-  }
+  if (!scene_ink_range(list, at + 1, pop, &st->t, &minx, &miny, &maxx, &maxy, 0)) return 0;
   if (!(maxx > minx && maxy > miny)) {
     double xs[2] = {push->x, push->x + push->w}, ys[2] = {push->y, push->y + push->h};
     minx = miny = 1e18; maxx = maxy = -1e18;
@@ -1270,6 +1291,9 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
     const CompWalkClip *cl = &c->clips[k];
     if (cl->r <= 0) continue;
     if (rounds.n >= 2) return 0;
+    // A rotated map turns the corner arcs with it, and a mirror moves them to the other corners;
+    // both keep the chunk on the replay rather than guessing which corner rounds.
+    if (fabs(t.b) > 1e-9 || fabs(t.c) > 1e-9 || t.a < 0 || t.d < 0) return 0;
     SceneClipCurve *q = &rounds.c[rounds.n++];
     memset(q, 0, sizeof(*q));
     q->x = cl->x; q->y = cl->y; q->w = cl->w; q->h = cl->h;
