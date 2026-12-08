@@ -162,6 +162,55 @@ console.log("second " + (d-- / e));
 console.log("later script runs");
 </script></body></html>`;
 
+// A classic script's undeclared writes are the page's globals, and a name a scope of its own holds
+// is not one: a named function expression's name, a parenthesized target, the target of a
+// parenthesized assignment or update after `else`/`do`, a loop binding an `if`/`else` body keeps,
+// and the params of an expression-bodied arrow. Each write below has to reach the window, and no
+// name below may be created on it by the copy-back.
+const IMPLICIT_PAGE = `<!doctype html>
+<html><head><meta name="native-window" content="width=300, height=200"></head>
+<body>
+<script>
+(function namedExpression() {});
+namedExpression = 1;
+</script>
+<script>
+(parenTarget) = 1;
+[(nestedTarget)] = [2];
+</script>
+<script>
+if (window.missingFlag) {} else (parenElse) = 1;
+do (parenDo) = 1; while (false);
+(parenPlus) = 1;
+(parenPlus) += 2;
+(parenPrefix) = 1;
+++(parenPrefix);
+</script>
+<script>
+window.holder = { count: 41 };
+</script>
+<script>
+++holder.count;
+--holder.count;
+</script>
+<script>
+const arrowBody = (x) => (x + 0, x = 1);
+window.arrowResult = arrowBody(5);
+</script>
+<script>
+for (let item of [1]) if (item) item = 1; else { item = 2; }
+</script>
+<script>
+console.log("named expression " + window.namedExpression);
+console.log("parenthesized " + window.parenTarget + " " + window.nestedTarget);
+console.log("parenthesized statements " + window.parenElse + " " + window.parenDo + " " +
+  window.parenPlus + " " + window.parenPrefix);
+console.log("prefix member " + window.holder.count);
+console.log("unbraced else " + ("item" in window));
+console.log("arrow body " + window.arrowResult + " " + ("x" in window));
+</script>
+</body></html>`;
+
 let failed = 0;
 function check(name: string, ok: boolean, detail = ""): void {
   if (!ok) failed++;
@@ -221,6 +270,15 @@ run("division-escape", { "index.html": DIVISION_ESCAPE_PAGE }, [
   "error event",
   "later script runs",
 ], "division escape");
+
+run("implicit-globals", { "index.html": IMPLICIT_PAGE }, [
+  "named expression 1",
+  "parenthesized 1 2",
+  "parenthesized statements 1 1 3 2",
+  "prefix member 41",
+  "unbraced else false",
+  "arrow body 1 false",
+]);
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

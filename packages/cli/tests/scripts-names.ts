@@ -157,6 +157,286 @@ hoists("a regex after a control head keeps the code after it",
 hoists("a member write after a line break writes nothing", "obj\n  .prop = 1;", []);
 hoists("an in inside a three-clause for head writes nothing", "for (let i = 0; 'k' in obj && (j = 1); i++) {}", ["j"]);
 
+// A class static block is a `var` scope of its own: the name it declares is the block's, so a
+// write to that name after the class is the page's global.
+hoists("a class static block's var does not cover a write after the class",
+  "class Block { static { var blockScoped = 1; } } blockScoped = 3;", ["blockScoped"]);
+hoists("a write to a class static block's var inside the block writes the block's name",
+  "class Block { static { var blockScoped = 1; blockScoped = 2; } }", []);
+hoists("a write in a class static block to a name the block does not declare is the page's",
+  "class Block { static { openedInBlock = 1; } }", ["openedInBlock"]);
+
+// A named function or class expression binds its name in its own body, not where the expression
+// stands: a write to the name outside is the page's global.
+hoists("a named function expression's name does not cover a write after it",
+  "(function zzAlpha() {}); zzAlpha = 1;", ["zzAlpha"]);
+hoists("a write to a named function expression's own name is the body's",
+  "(function zzAlpha() { zzAlpha = 1; });", []);
+hoists("a named class expression's name does not cover a write after it",
+  "(class ZzBeta {}); ZzBeta = 1;", ["ZzBeta"]);
+hoists("a write to a named class expression's own name is the body's",
+  "(class ZzBeta { m() { ZzBeta = 1; } });", []);
+hoists("a function declaration still binds its name where it stands",
+  "function zzAlpha() {} zzAlpha = 1;", []);
+
+// A parenthesized target writes the names it holds, as the target without its parens would.
+hoists("a parenthesized assignment target writes its name", "(zzAlpha) = 1;", ["zzAlpha"]);
+hoists("a nested parenthesized assignment target writes its name", "((zzAlpha)) = 1;", ["zzAlpha"]);
+hoists("a parenthesized entry in an array pattern writes its name", "[(zzAlpha), zzBeta] = [1, 2];", ["zzAlpha", "zzBeta"]);
+hoists("a parenthesized for-of target writes its name", "for ((zzAlpha) of rows) {}", ["zzAlpha"]);
+hoists("a parenthesized for-in target writes its name", "for ((zzAlpha) in rows) {}", ["zzAlpha"]);
+hoists("a parenthesized member target writes nothing", "(zzAlpha.count) = 1;", []);
+hoists("a parenthesized target after a control head writes its name", "if (ok) (zzAlpha) = 1;", ["zzAlpha"]);
+
+// A prefix update of a member writes the member, not a global of the name before the dot.
+hoists("a prefix increment of a member writes nothing", "++holder.count;", []);
+hoists("a prefix decrement of a computed member writes nothing", "--holder[key];", []);
+hoists("a prefix increment of a name writes it", "++holder;", ["holder"]);
+
+// A single-statement loop body that is an `if` keeps its binding through the `else` arm.
+hoists("a loop binding covers the else arm of an unbraced if",
+  "for (let item of items) if (ok) item = 1; else { item = 2; }", []);
+hoists("a loop binding covers the else arm of an unbraced if/else chain",
+  "for (let item of items) if (ok) item = 1; else if (other) item = 2; else item = 3;", []);
+hoists("a loop binding still ends after the whole if/else statement",
+  "for (let item of items) if (ok) item = 1; else item = 2; item = 3;", ["item"]);
+
+// A comma or a bracket inside a call or an array an expression-bodied arrow holds is part of the
+// body, so the params stay in scope across it.
+hoists("a comma inside a call in an arrow body keeps the params",
+  "(x) => (log(x), x = 1);", []);
+hoists("a comma inside an array in an arrow body keeps the params",
+  "(x) => [x, x = 1];", []);
+hoists("a comma inside a nested call in an arrow body keeps the params",
+  "(x) => f(g(1), x = 1);", []);
+hoists("an object an arrow body returns keeps the params",
+  "(x) => ({ kept: x, written: x = 1 });", []);
+hoists("an arrow body still ends at the comma that follows it",
+  "call((x) => (log(x), x = 1), 2);", []);
+hoists("an arrow body still ends at the statement's semicolon",
+  "(x) => (x = 1); afterArrow = 1;", ["afterArrow"]);
+
+// A closer belongs to the expression it closes: the `)` of a call or the `]` of a member in an
+// arrow's expression body shuts that operand and not the body that holds it.
+hoists("a call operand closing before a local write keeps the params",
+  "(zzParam) => f(1) + (zzParam = 2);", []);
+hoists("a member operand closing before a local write keeps the params",
+  "(zzParam) => [1][0] + (zzParam = 2);", []);
+hoists("an array operand closing before a local write keeps the params",
+  "(x) => [x, 1].length + (x = 2);", []);
+hoists("a write to the same param after the arrow is the page's",
+  "(zzParam) => f(1) + (zzParam = 2); zzParam = 3;", ["zzParam"]);
+hoists("a write to the same param after the arrow's body is the page's",
+  "(zzParam) => f(1) + 1; zzParam = 3;", ["zzParam"]);
+
+// A ternary's `:` ends the bodies its `?` opened in the consequent, and no body that stood before.
+hoists("a ternary alternate ends an inner arrow",
+  "(outer) => flag ? zzInner => zzInner : (zzInner = 2);", ["zzInner"]);
+hoists("a ternary alternate keeps the outer arrow's params",
+  "(outer) => flag ? (x) => x : (outer = 2);", []);
+hoists("a ternary consequent writes the outer arrow's param",
+  "(outer) => flag ? (outer = 1) : 0;", []);
+
+// A class expression's name waits for its own body, through a heritage expression's calls and
+// through a class nested in that heritage.
+hoists("a class heritage call leaves the class name to its body",
+  "const C = class ZzName extends mixin(Base) { m() { ZzName = 1; } };", []);
+hoists("a class heritage call leaves the class name out of the page",
+  "const C = class ZzName extends mixin(Base) { m() {} }; ZzName = 1;", ["ZzName"]);
+hoists("a class nested in a heritage keeps both names in their bodies",
+  "const C = class ZzOuter extends (class ZzInner { m() { ZzInner = 1; } }) { n() { ZzOuter = 2; } };", []);
+
+// A same-line `async` modifies the `function` that follows, and the token before the modifier is
+// the one that says whether that function declares.
+hoists("an async function expression's name is not a declaration",
+  "const f = async function zzName() {}; zzName = 1;", ["zzName"]);
+hoists("a starred async function expression's name is not a declaration",
+  "const f = async function* zzName() {}; zzName = 1;", ["zzName"]);
+hoists("an async function declaration still binds its name", "async function zzName() {} zzName = 1;", []);
+
+// A statement keyword before a parenthesized target does not make it a call's argument.
+hoists("a parenthesized target after else writes its name", "if (ok) {} else (zzTarget) = 1;", ["zzTarget"]);
+hoists("a parenthesized target after do writes its name", "do (zzTarget) = 1; while (false);", ["zzTarget"]);
+hoists("a parenthesized compound assignment writes its name", "(zzTarget) += 1;", ["zzTarget"]);
+hoists("a parenthesized logical assignment writes its name", "(zzTarget) ??= 1;", ["zzTarget"]);
+hoists("a parenthesized prefix update writes its name", "++(zzTarget);", ["zzTarget"]);
+hoists("a parenthesized postfix update writes its name", "(zzTarget)--;", ["zzTarget"]);
+hoists("a parenthesized argument of a call is not a target", "obj(zzTarget) = 1;", []);
+
+// The paren peel matches the enclosing pairs in one pass, whatever their depth.
+hoists("a deeply parenthesized target writes its name", "(((((zzAlpha))))) = 1;", ["zzAlpha"]);
+hoists("a deeply parenthesized entry writes its name", "[[[[(zzAlpha)]]]] = [[[[1]]]];", ["zzAlpha"]);
+hoists("a deeply parenthesized group that closes early names nothing", "((((a)) + b)) = 1;", []);
+hoists("a parenthesized entry with a default inside writes its name", "[((zzAlpha) = 1)] = [];", ["zzAlpha"]);
+
+// A prefix update of a call's member writes the member, not the name it calls.
+hoists("a prefix increment of a call's member writes nothing", "++zzHolder().value;", []);
+
+// A block inside an unbraced loop body is not the body's end.
+hoists("an unbraced if arm holding a function expression keeps the loop binding",
+  "for (let item of items) if (ok) f(function () {}); else { item = 2; }", []);
+hoists("an unbraced if arm assigning a function expression keeps the loop binding",
+  "for (let item of items) if (ok) item = function () {}; else { item = 2; }", []);
+hoists("an unbraced if arm assigning an object literal keeps the loop binding",
+  "for (let item of items) if (ok) item = { a: 1 }; else { item = 2; }", []);
+// A `while` after the loop body is a statement of its own, not the `while` of a `do`: the binding
+// ends with the body, and the `while` condition is the page's.
+hoists("an independent while after an unbraced if/else body writes the page's global",
+  "for (let item of [1]) if (true) item = 1; else { item = 2; } while (item = 0) {}", ["item"]);
+hoists("an independent while after a function expression arm writes the page's global",
+  "for (let item of [1]) if (true) item = function () {}; else { item = 2; } while (item = 0) {}", ["item"]);
+// A do-while's `while` continues the statement the loop body holds, so the binding stays open.
+hoists("a do-while statement body keeps the loop binding through its while",
+  "for (let item of [1]) do item = 1; while (item = 0);", []);
+hoists("a do-while block body keeps the loop binding through its while",
+  "for (let item of [1]) do { item = 1; } while (item = 0);", []);
+hoists("a do-while body still ends the loop binding after its while",
+  "for (let item of [1]) do item = 1; while (other); item = 2;", ["item"]);
+
+// A parenthesized update rejects a call suffix: the group is a callee, and the member written
+// belongs to the call's result.
+hoists("a parenthesized prefix update of a call's member writes nothing", "++(zzHolder)().value;", []);
+hoists("a parenthesized prefix update of a member writes nothing", "++(zzHolder).value;", []);
+// A postfix `++` cannot cross a line terminator, so the one after the break is a prefix update.
+hoists("a prefix update after a line break writes the name after it", "f(zzArg)\n++zzTarget;", ["zzTarget"]);
+hoists("a postfix update of a call's result writes nothing", "f(zzArg)++;", []);
+
+// An object or function operand's `}` ends that operand, not the expression-bodied arrow holding
+// it, so the params stay in scope through the rest of the body.
+hoists("an object operand closing before a local write keeps the arrow's params",
+  "(x) => typeof { a: 1 } + (x = 1);", []);
+hoists("a function operand closing before a local write keeps the arrow's params",
+  "(x) => typeof function () {} + (x = 1);", []);
+// A `case` colon begins a statement: a function or class written there declares its name in the
+// switch block, so a write to it there reaches that declaration.
+hoists("a function declared under a case colon binds in the switch block",
+  "switch (0) { case 0: function zzCase() {} zzCase = 1; }", []);
+hoists("a class declared under a case colon binds in the switch block",
+  "switch (0) { case 0: class ZzCase {} ZzCase = 1; }", []);
+
+// A `do…while` need not end with a `;`: the statement ends at its condition's `)`, so a `while`
+// that follows is a statement of its own and its condition is the page's global.
+hoists("a do-while without a trailing semicolon ends before an independent while",
+  "for (let item of [1]) do item = 1; while (false) while (item = 0) {}", ["item"]);
+hoists("a do-while without a trailing semicolon still reads its own condition in the binding",
+  "for (let item of [1]) do item = 1; while (item = 0) item = 2;", ["item"]);
+// The `while` of a `do` continues the loop the `do` is the body of, not a loop begun inside it.
+hoists("a do-while whose body is a loop keeps only the outer loop's binding open",
+  "for (let item of [1]) do for (let inner of [2]) inner = 1; while (inner = 0);", ["inner"]);
+hoists("a do whose body is a loop keeps that loop's own binding until its while",
+  "do for (let item of [1]) item = 1; while (item = 0);", ["item"]);
+// A nested `do` whose inner body ends by ASI before the first `while` still closes: the outer `do`'s
+// condition closes the loop binding, and the write after it is the page's.
+hoists("a nested do whose body ends by ASI closes the outer loop binding after its while",
+  "for (let item of [1]) do do item = 1\nwhile (false) while (item = 0); item = 2;", ["item"]);
+hoists("a do body ended by ASI keeps the loop binding through its while condition",
+  "for (let item of [1]) do item = 1\nwhile (item = 0);", []);
+hoists("a do body ended by ASI ends the loop binding after its while",
+  "for (let item of [1]) do item = 1\nwhile (item = 0); item = 2;", ["item"]);
+hoists("a do-while as an if arm keeps the loop binding through the else arm",
+  "for (let item of [1]) if (ok) do item = 1; while (item = 0); else { item = 2; }", []);
+// A `)` closing a control head is not a completed value: in `do if (ok)\nwhile (…)` the `while`
+// begins the `if` body, so the `do` body ends later and the loop binding stays open through the
+// outer condition.
+hoists("a while after a control head begins the if body, not the do condition",
+  "for (let item of [1]) do do if (true)\nwhile (false) item = 1\nwhile (false) while (item = 0);", []);
+// The ASI before a `do`'s `while` ends an unbraced loop body the `do` body holds as well, so the
+// inner `for` binding does not cover the write in the condition.
+hoists("ASI before a do while ends an unbraced inner for binding",
+  "for (let item of [1]) do do for (let inner of [2]) inner = 1\nwhile (inner = 0) while (item = 0);",
+  ["inner"]);
+
+// U+2028 and U+2029 are line terminators: a postfix update cannot cross one, so the next `++` is
+// a prefix update of the name after it.
+hoists("a prefix update after U+2028 writes the name after it", "f(zzArg)\u2028++zzTarget;", ["zzTarget"]);
+hoists("a prefix update after U+2029 writes the name after it", "f(zzArg)\u2029++zzTarget;", ["zzTarget"]);
+hoists("a parenthesized postfix update cannot cross U+2028", "(zzTarget)\u2028++zzOther;", ["zzOther"]);
+hoists("a parenthesized postfix update cannot cross U+2029", "(zzTarget)\u2029++zzOther;", ["zzOther"]);
+// A raw U+2028 or U+2029 inside a quoted string is literal content, not a statement break: the
+// code after the string is still code, so the write it holds is the page's.
+hoists("a U+2028 inside a quoted string is literal content",
+  "const f = (param) => 'a\u2028b' && (written = 1);", ["written"]);
+hoists("a U+2029 inside a quoted string is literal content",
+  "const f = (param) => 'a\u2029b' && (written = 1);", ["written"]);
+
+// A `case` colon nested inside a parameter default's function body is still a statement colon:
+// a function or class declared there binds in the switch block, so the name is not the page's.
+hoists("a function under a case colon in a parameter default binds in the switch block",
+  "function g(arg = function () { switch (0) { case 0: function zzCase() {} zzCase = 1; } }) {}", []);
+hoists("a class under a case colon in a parameter default binds in the switch block",
+  "function g(arg = function () { switch (0) { case 0: class ZzCase {} ZzCase = 1; } }) {}", []);
+// A `: type` annotation at the parameter list's own level stays expression context.
+hoists("a function type after a parameter colon is not a declaration",
+  "function g(cb: function zzType() {}) { zzType = 1; }", ["zzType"]);
+
+// A nested `do do … while … while` keeps the outer loop's binding open until the outer condition:
+// the inner `do` is the outer `do`'s body, not the loop's, so it must not claim the binding early.
+hoists("a nested do-while keeps the outer loop binding through the outer while",
+  "for (let item of [1]) do do item = 1; while (false) while (item = 0);", []);
+hoists("a nested do-while with a semicolon keeps the outer loop binding",
+  "for (let item of [1]) do do item = 1; while (false); while (item = 0);", []);
+hoists("a nested do-while ends the outer loop binding after its outer while",
+  "for (let item of [1]) do do item = 1; while (false) while (item = 0); item = 2;", ["item"]);
+
+// A postfix `++`/`--` cannot follow a line terminator, so the name before it is only read: the
+// update is a prefix of the name after it, for a bare name and through both comment forms.
+hoists("a bare postfix update cannot cross U+2028", "readOnly\u2028++written;", ["written"]);
+hoists("a bare postfix update cannot cross U+2029", "readOnly\u2029++written;", ["written"]);
+hoists("a bare postfix update cannot cross a CR", "readOnly\r++written;", ["written"]);
+hoists("a block comment holding U+2028 separates a postfix update", "(readOnly)/*\u2028*/++written;", ["written"]);
+hoists("a block comment holding U+2029 separates a postfix update", "(readOnly)/*\u2029*/++written;", ["written"]);
+hoists("a line comment ended by U+2028 leaves the update as code", "f(arg)//comment\u2028++written;", ["written"]);
+hoists("a line comment ended by U+2029 leaves the update as code", "f(arg)//comment\u2029++written;", ["written"]);
+
+// A bare write or update immediately after a statement colon nested in a parameter default's
+// function body is the page's; only a `: type` at the parameter list's own level names a type.
+hoists("a bare write after a case colon in a parameter default is the page's",
+  "function g(arg = function () { switch (0) { case 0: written = 1; } }) {}", ["written"]);
+hoists("a postfix update after a case colon in a parameter default is the page's",
+  "function g(arg = function () { switch (0) { case 0: written++; } }) {}", ["written"]);
+hoists("a compound write after a case colon in a parameter default is the page's",
+  "function g(arg = function () { switch (0) { case 0: written += 1; } }) {}", ["written"]);
+
+// Automatic semicolon insertion ends a `return` at a line break, so a `function` or `class` on the
+// next line declares where it stands and covers a later write; a same-line one stays an expression.
+hoists("a function after a return line break declares", "function g() { return\nfunction local() {} local = 1; }", []);
+hoists("a class after a return line break declares", "function g() { return\nclass Local {} Local = 1; }", []);
+hoists("an async function after a return line break declares",
+  "function g() { return\nasync function local() {} local = 1; }", []);
+hoists("a function on the return's own line stays an expression",
+  "function g() { return function local() {}; } local = 1;", ["local"]);
+// ASI also ends an expression-bodied arrow at a line break the value cannot cross, so the params do
+// not cover a same-named write on the next line.
+hoists("an expression-bodied arrow ends at a line break before a new statement",
+  "const f = (param) => (param = 1)\nparam = 2;", ["param"]);
+hoists("a bare expression-bodied arrow ends at a line break before a new statement",
+  "const f = (param) => param\nconst q = (param = 2);", ["param"]);
+// A `{` after a completed value cannot continue its expression either, so a line break there ends
+// the arrow body and the brace begins a statement block of its own.
+hoists("an expression-bodied arrow ends at a line break before a statement block",
+  "const f = (param) => 0\n{ param = 2; }", ["param"]);
+hoists("a function body brace on the next line keeps an expression-bodied arrow open",
+  "const f = (param) => function ()\n{ param = 2; };", []);
+hoists("a class body brace on the next line keeps an expression-bodied arrow open",
+  "const f = (param) => class extends Object\n{ m() { param = 2; } };", []);
+// A prefix `++`/`--` after a line break cannot update the value above it, so it begins a new
+// statement and the arrow's params do not cover its write; `in` and `instanceof` are binary
+// operators, so the body runs on through them and its params stay in scope.
+hoists("an expression-bodied arrow ends at a line break before a prefix update",
+  "const f = (param) => 0\n++param;", ["param"]);
+hoists("an expression-bodied arrow ends at a line break before a prefix decrement",
+  "const f = (param) => 0\n--param;", ["param"]);
+hoists("an in operator continues an expression-bodied arrow",
+  "const f = (param) => param\nin Object && (param = 1);", []);
+hoists("an instanceof operator continues an expression-bodied arrow",
+  "const f = (param) => param\ninstanceof Object && (param = 1);", []);
+// A `\`-newline inside a quoted string is a line continuation, and a newline in a template literal is
+// its content: neither ends the statement above, so an arrow body keeps its params across them.
+hoists("a backslash-newline in a string operand keeps an expression-bodied arrow open",
+  "const f = (param) => 'a\\\nb' && (param = 1);", []);
+hoists("a newline in a template operand keeps an expression-bodied arrow open",
+  "const f = (param) => `a\n${param = 1}`;", []);
+
 // The page's own global object carries a name the next script reaches as a bare global.
 const globalAliases = windowAliases("self.subsetTestByKey = fn; globalThis.helper = 1;", new Set<string>(), new Set<string>());
 check("windowAliases reads self and globalThis",
