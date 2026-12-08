@@ -1832,10 +1832,9 @@ function updateElement(el: Element, st: AnimState, propagate: boolean): boolean 
     changed = true;
     if (!isCompositorProperty(p)) {
       compositorOnly = false;
-      // A filter makes the box a containing block for fixed and absolute descendants, so a
-      // filter that comes or goes moves them and the percentage sizes they took from it: it is
-      // paint-only for the box's own pixels, never for the layout below it.
-      if (!paintOnlyProp(p) || p === P.P_FILTER || p === P.P_BACKDROP_FILTER) movesLayout = true;
+      // The paint-only table leaves out what descendants read from the box: a filter is a
+      // containing block, so it moves them and the percentage sizes they took from it.
+      if (!paintOnlyProp(p)) movesLayout = true;
     }
     if (P.INHERITED.indexOf(p) >= 0) inherited = true;
   };
