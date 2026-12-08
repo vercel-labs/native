@@ -193,6 +193,47 @@ function fail(receiver: WebSocketReceiver, code: number, log: Reported[], name: 
   b.feed(header64(0x82, MAX_MESSAGE_BYTES + 1));
   check("a header one byte over the message cap fails with 1009",
     overMessage.length === 1 && overMessage[0].kind === "fail" && overMessage[0].size === 1009, JSON.stringify(overMessage));
+
+  // The cap is inclusive: a length of exactly the cap is read, whatever comes past it does not.
+  const atCap: Reported[] = [];
+  const c = new WebSocketReceiver(sinkFor(atCap));
+  c.feed(header64(0x82, MAX_MESSAGE_BYTES));
+  check("a header of exactly the message cap is accepted",
+    atCap.length === 0 && c.bytesCopied === 10, JSON.stringify(atCap) + " " + c.bytesCopied);
+}
+
+// A 20 MiB message, the size a browser's WebSocket carries, passes the default caps intact.
+{
+  const size = 20 * 1024 * 1024;
+  const payload = new Uint8Array(size);
+  for (let i = 0; i < size; i++) payload[i] = i & 0xff;
+
+  const log: Reported[] = [];
+  const r = new WebSocketReceiver(sinkFor(log));
+  const wire = frame(0x2, payload);
+  for (let at = 0; at < wire.length; at += 1 << 20) r.feed(wire.subarray(at, Math.min(at + (1 << 20), wire.length)));
+  check("a 20 MiB message passes the default caps whole",
+    log.length === 1 && log[0].kind === "binary" && log[0].size === size && same(log[0].bytes, payload),
+    JSON.stringify(log.map((e) => e.kind + ":" + e.size)));
+  check("the 20 MiB message's copying stays linear", r.bytesCopied <= 4 * wire.length, r.bytesCopied + " for " + wire.length);
+}
+
+// The same 20 MiB message in two fragments, fed in pieces that split its headers as well.
+{
+  const size = 20 * 1024 * 1024;
+  const payload = new Uint8Array(size);
+  for (let i = 0; i < size; i++) payload[i] = (i * 7) & 0xff;
+  const half = size / 2;
+
+  const log: Reported[] = [];
+  const r = new WebSocketReceiver(sinkFor(log));
+  const wire = concat(frame(0x2, payload.subarray(0, half), false), frame(0x0, payload.subarray(half), true));
+  for (let at = 0; at < wire.length; at += 65521) r.feed(wire.subarray(at, Math.min(at + 65521, wire.length)));
+  check("a fragmented 20 MiB message passes the default caps whole",
+    log.length === 1 && log[0].kind === "binary" && log[0].size === size && same(log[0].bytes, payload),
+    JSON.stringify(log.map((e) => e.kind + ":" + e.size)));
+  check("the fragmented 20 MiB message's copying stays linear", r.bytesCopied <= 4 * wire.length,
+    r.bytesCopied + " for " + wire.length);
 }
 
 // Malformed lengths, reserved bits, masks and opcodes.

@@ -11,6 +11,7 @@ import http from "node:http";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type { Socket } from "node:net";
+import { MAX_FRAME_BYTES } from "../runtime/websocket-receiver.ts";
 
 const PAGE = `<!doctype html>
 <html><head><style>body { margin: 0; }</style></head><body>
@@ -155,7 +156,7 @@ server.on("upgrade", (req, socket: Socket) => {
     const head = Buffer.alloc(10);
     head[0] = 0x82;
     head[1] = 127;
-    head.writeBigUInt64BE(BigInt(8 * 1024 * 1024 + 1), 2);
+    head.writeBigUInt64BE(BigInt(MAX_FRAME_BYTES + 1), 2);
     socket.write(head);
   }
 });
