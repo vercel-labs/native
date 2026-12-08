@@ -8,7 +8,7 @@ import { dirname, join, relative, resolve, basename, extname } from "node:path";
 import { spawn, spawnSync, type SpawnOptions } from "node:child_process";
 import { availableParallelism, tmpdir, totalmem } from "node:os";
 import { createRequire, registerHooks } from "node:module";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { installedPackage, nodeModulesDirs } from "./installed.ts";
 import { Diagnostics } from "./diagnostics.ts";
@@ -16,10 +16,10 @@ import { domGlobalsModule, nodeDeclaredGlobals } from "./dom-globals.ts";
 import { applyHostLink, buildTarget, buildingWindows, hostCommonCompileCommand, hostCompileCommand, hostCompositorCompileCommand, hostSources, hostSourceDigest, isCompositorBackend, prepareMetalShaders, windowsSqliteImportLibrary, MACOS } from "./native-host.ts";
 import { windowsIconObject } from "./windows-icon.ts";
 import { compileApp, type CompiledApp, type HandlerAttribute, type ScriptFile } from "./compile.ts";
-import { AssetBundle, clearBundleDir, copyBundle, publicDirOf, type BundleCopy, type BundleFile } from "./bundle.ts";
+import { AssetBundle, assertInsideOutput, clearBundleDir, copyBundle, installRuntimeDataFile, publicDirOf, removeStaleRuntimeLinks, type BundleCopy, type BundleFile } from "./bundle.ts";
 import { workerEntries } from "./worker-entries.ts";
 import { TABLE_FIELDS } from "./fields.ts";
-import { BuildCache, cacheEnabled, fastKey, programIdentity, programKey, programManifest, readBuildRecord, writeBuildRecord, writeManifest, type CacheEntry } from "./cache.ts";
+import { BuildCache, cacheEnabled, fastKey, programIdentity, programKey, programManifest, readBuildRecord, runtimeDataFileNames, writeBuildRecord, writeManifest, type CacheEntry } from "./cache.ts";
 import { findScriptc } from "./scriptc.ts";
 export { findScriptc } from "./scriptc.ts";
 import { PAGE_TABLES_DIR, PAGE_TABLES_FILE } from "../shared/page-tables.ts";
@@ -1477,16 +1477,22 @@ export function devDataPath(appDir: string): string {
 
 /** Writes the compiled tables to a file a runtime reads them from, replacing it atomically: a
  *  run that is starting reads either the old tables or the new ones. */
-function writeTables(file: string, app: CompiledApp): void {
-  mkdirSync(dirname(file), { recursive: true });
-  const tmp = file + ".tmp";
-  writeFileSync(tmp, JSON.stringify(app.tables));
+function writeTables(file: string, app: CompiledApp, root: string = dirname(file)): void {
+  const dir = dirname(file);
+  mkdirSync(dir, { recursive: true });
+  // A planted link at the tables directory would aim this write outside the build; a planted
+  // link at the temporary name would be rewritten through. The directory is refused when it is
+  // a link, the write must land inside the output root, and the temporary name is fresh.
+  refuseSymlink(dir, "the compiled tables directory");
+  assertInsideOutput(dir, root);
+  const tmp = join(dir, `.tables-${randomUUID()}.tmp`);
+  writeFileSync(tmp, JSON.stringify(app.tables), { flag: "wx" });
   renameSync(tmp, file);
 }
 
 /** Writes the compiled tables where a dev build's runtime reads them. */
 export function writeDevData(appDir: string, app: CompiledApp): void {
-  writeTables(devDataPath(appDir), app);
+  writeTables(devDataPath(appDir), app, appDir);
 }
 
 /** Where a release build's runtime reads the compiled tables: a file in the bundle's own
@@ -1496,8 +1502,8 @@ export function pageDataPath(resources: string): string {
 }
 
 /** Writes the compiled tables into a build's bundle, where the next launch reads them. */
-export function writePageData(resources: string, app: CompiledApp): void {
-  writeTables(pageDataPath(resources), app);
+export function writePageData(resources: string, app: CompiledApp, root: string = resources): void {
+  writeTables(pageDataPath(resources), app, root);
 }
 
 /** A page's scripts as one string: the dev command rebuilds when this changes, since a script
@@ -1888,38 +1894,21 @@ function installStagedBuild(staged: string, output: string): string | null {
   return held;
 }
 
-/** Moves a runtime data file into its place. The holding directory is under TMPDIR, which can be
- *  a different filesystem from the output (a bundle on another volume), and a rename across the
- *  two fails with EXDEV; copying through a temporary file beside the destination works either
- *  way and lands the file in one step. */
-function moveRuntimeData(from: string, to: string): void {
-  const existing = lstatIfPresent(to);
-  if (existing !== undefined) {
-    if (existing.isSymbolicLink()) die(`refusing to replace ${relative(process.cwd(), to)}: it is a symbolic link`);
-    if (!existing.isFile()) die(`refusing to replace ${relative(process.cwd(), to)}: it is not a regular file`);
-  }
-  const temp = `${to}.native-${process.pid}`;
-  copyFileSync(from, temp);
-  if (existing !== undefined) rmSync(to, { force: true });
-  renameSync(temp, to);
-  rmSync(from, { force: true });
-}
-
 /** Installs the runtime's data files (ICU's icudt78l.dat) where the runtime reads them. On
  *  Linux and Windows that is beside the executable. A macOS bundle may hold only its executable
  *  in Contents/MacOS — codesign refuses a bundle with a data file there ("In subcomponent") — so
  *  there the file is a resource in Contents/Resources and a relative symbolic link beside the
  *  executable keeps the path the runtime opens. */
 function installRuntimeData(held: string, paths: OutputPaths): void {
+  const root = paths.bundle ?? dirname(paths.executable);
   for (const name of readdirSync(held)) {
     const from = join(held, name);
     if (paths.bundle === null) {
-      moveRuntimeData(from, join(dirname(paths.executable), name));
+      installRuntimeDataFile(from, join(dirname(paths.executable), name), root);
       continue;
     }
     const to = join(paths.resources, name);
-    mkdirSync(paths.resources, { recursive: true });
-    moveRuntimeData(from, to);
+    installRuntimeDataFile(from, to, root);
     const link = join(dirname(paths.executable), name);
     const existing = lstatIfPresent(link);
     if (existing !== undefined && existing.isSymbolicLink()) continue;
@@ -1928,18 +1917,22 @@ function installRuntimeData(held: string, paths: OutputPaths): void {
   }
 }
 
-/** The names in the bundle's resources that a symbolic link beside the executable points at:
- *  the runtime's data files an earlier build installed. */
-function installedRuntimeData(paths: OutputPaths): string[] {
-  if (paths.bundle === null) return [];
-  const beside = dirname(paths.executable);
-  const names: string[] = [];
-  for (const name of readdirSync(beside)) {
-    const link = join(beside, name);
-    const held = lstatIfPresent(link);
-    if (held !== undefined && held.isSymbolicLink() && existsSync(join(paths.resources, name))) names.push(name);
+/**
+ * The runtime data files a bundle cleanup keeps: the names the compiler's own runtime pack
+ * installs, and only in a bundle that holds them. A macOS bundle keeps ICU's data in
+ * Contents/Resources; on Linux and Windows the data sits beside the executable, so nothing in
+ * the resources directory is runtime data and nothing there is kept. A name is kept only while
+ * it is a regular file: a directory or a symbolic link a project planted must never survive the
+ * clean, whatever a build record says.
+ */
+function preservedRuntimeData(paths: OutputPaths): string[] {
+  if (paths.bundle === null || paths.resources === "") return [];
+  const keep: string[] = [];
+  for (const name of runtimeDataFileNames()) {
+    const held = lstatIfPresent(join(paths.resources, name));
+    if (held !== undefined && held.isFile() && !held.isSymbolicLink()) keep.push(name);
   }
-  return names;
+  return keep;
 }
 
 /** Creates the output's directory and checks that it is a real directory, not a symbolic link:
@@ -2061,18 +2054,13 @@ function writeAppMetadata(resources: string, info: AppInfo): string | null {
 }
 
 /** Removes the files an earlier build put in the bundle's resources, keeping the runtime's data
- *  files: each one is named by a symbolic link beside the executable (installRuntimeData), and a
- *  page-only build does not run the compiler to install it again. A link whose file is gone is
- *  removed with it. */
+ *  files: on macOS such a file is a resource in Contents/Resources, and a page-only build does
+ *  not run the compiler to install it again. A link whose file is gone is removed with it. */
 function removeBundleFiles(paths: OutputPaths): void {
-  clearBundleDir(paths.resources, installedRuntimeData(paths), paths.bundle ?? dirname(paths.executable));
-  // A link beside the executable whose data file is gone is removed with it.
-  const beside = dirname(paths.executable);
-  for (const name of readdirSync(beside)) {
-    const link = join(beside, name);
-    const held = lstatIfPresent(link);
-    if (held !== undefined && held.isSymbolicLink() && !existsSync(link)) rmSync(link, { force: true });
-  }
+  clearBundleDir(paths.resources, preservedRuntimeData(paths),
+    paths.bundle ?? dirname(paths.executable));
+  // A link beside the executable that pointed at a data file in the bundle is removed with it.
+  removeStaleRuntimeLinks(dirname(paths.executable), paths.resources);
 }
 
 /** Puts the app's own files in place: the bundle beside the executable, the macOS wrapper
@@ -2089,7 +2077,7 @@ function installBundle(paths: OutputPaths, output: string, title: string, files:
   if (paths.resources === "") return { count: 0, bytes: 0 };
   let copy: BundleCopy = { count: 0, bytes: 0 };
   if (files.length > 0) {
-    copy = copyBundle(files, paths.resources, installedRuntimeData(paths),
+    copy = copyBundle(files, paths.resources, preservedRuntimeData(paths),
       paths.bundle ?? dirname(paths.executable));
   }
   else {
@@ -2122,10 +2110,56 @@ function installBundle(paths: OutputPaths, output: string, title: string, files:
   return copy;
 }
 
-/** Signs and packages a release build's .app on macOS. A plain build, a dev build and a build on
- *  another platform have nothing to do here. */
+/** Replaces the linker's ad-hoc signature on a plain macOS build with one codesign writes.
+ *  The compiler's linker hashes 4 KiB pages on every target; an arm64 Mac's pages are 16 KiB,
+ *  so the signature it leaves carries four times the hashes the loader checks (about 380 KB on
+ *  a 68 MB app). codesign uses the platform's page size. A release build is signed again, with
+ *  the hardened runtime, after its resources are in place. */
+function signPlainMacBuild(paths: OutputPaths): void {
+  // codesign reads the bundle an executable path sits in, and a data file the compiler installs
+  // into Contents/MacOS (ICU's icudt78l.dat) is not a code item there, so signing in place fails
+  // with "In subcomponent". Sign a copy outside the bundle and write the signed bytes back over
+  // the executable; the file keeps its inode, so the output path's hard link is still the same one.
+  const dir = mkdtempSync(join(tmpdir(), "native-sign-"));
+  const staged = join(dir, basename(paths.executable));
+  try {
+    copyFileSync(paths.executable, staged);
+    const sign = spawnSync("codesign", ["--force", "--sign", "-", staged], { encoding: "utf8" });
+    if (sign.status !== 0) {
+      const why = (sign.stderr ?? "").trim().split("\n")[0];
+      console.error(`native: could not re-sign ${basename(paths.executable)}${why === "" ? "" : ` (${why})`}`);
+      return;
+    }
+    copyFileSync(staged, paths.executable);
+    // A copy that had to replace the file rather than write through it would leave the output
+    // path's hard link on the unsigned inode; point it at the signed file again.
+    if (paths.alias !== paths.bundle) {
+      const signed = statSync(paths.executable);
+      const alias = existsSync(paths.alias) ? statSync(paths.alias) : null;
+      if (alias === null || alias.ino !== signed.ino || alias.dev !== signed.dev) {
+        rmSync(paths.alias, { force: true });
+        try {
+          linkSync(paths.executable, paths.alias);
+        } catch {
+          copyFileSync(paths.executable, paths.alias);
+        }
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** Signs a build's .app on macOS: a plain build gets the compact signature above, a release
+ *  build is signed and packaged by packageMacApp. A dev build and a build on another platform
+ *  have nothing to do here. */
 function packageRelease(paths: OutputPaths, info: AppInfo | null, release: boolean): void {
-  if (!release || info === null || !MACOS || paths.bundle === null) return;
+  if (!MACOS || paths.bundle === null) return;
+  if (!release) {
+    signPlainMacBuild(paths);
+    return;
+  }
+  if (info === null) return;
   packageMacApp({ bundle: paths.bundle, executable: paths.executable, alias: paths.alias }, info);
 }
 
@@ -2571,12 +2605,17 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
         record.size === existing.size && record.mtimeMs === existing.mtimeMs) {
       progress?.phase("packaging");
       const assets = installBundle(paths, output, app.title, built.bundle === null ? [] : built.bundle.files, info);
-      writePageData(paths.resources, app);
+      writePageData(paths.resources, app, paths.bundle ?? dirname(output));
       packageRelease(paths, info, release);
       writeManifest(appDir, files);
+      // Signing a macOS build is part of publishing it and changes the executable's mtime. The
+      // record names the file the next build looks for, so it is written again here: a stale one
+      // sends every later page edit through a full compile. The compile time it carries stays.
+      const published = statSync(output);
+      writeBuildRecord(appDir, output, { program: identity, size: published.size, mtimeMs: published.mtimeMs });
       const nativeMs = built.frontEndMs + (performance.now() - t0);
       progress?.finish();
-      report(paths.bundle ?? output, existing.size, summaryOf(app), nativeMs, "skipped", assets);
+      report(paths.bundle ?? output, published.size, summaryOf(app), nativeMs, "skipped", assets);
       return { output, resources: paths.resources, assets, nativeMs, scriptcMs: 0, cached: false, app };
     }
   }
@@ -2708,7 +2747,7 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   // The app's own files, the page's tables, and the macOS wrapper that makes them a Finder app.
   progress?.phase("packaging");
   const assets = installBundle(paths, output, app.title, built.bundle === null ? [] : built.bundle.files, info);
-  if (paths.resources !== "") writePageData(paths.resources, app);
+  if (paths.resources !== "") writePageData(paths.resources, app, paths.bundle ?? dirname(output));
   if (runtimeData !== null) {
     try {
       installRuntimeData(runtimeData, paths);
@@ -2728,7 +2767,7 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   const scriptcMs = t2 - t1;
   // Remember the program this executable compiles, so an edit to the page alone can keep it, and
   // how long scriptc took, so the next build's progress can estimate where it is.
-  if (!dev) writeBuildRecord(appDir, output, { program: identity, size, mtimeMs: written.mtimeMs, scriptcMs });
+  if (!dev) writeBuildRecord(appDir, output, { program: identity, size, mtimeMs: written.mtimeMs, scriptcMs, data: runtimeDataNames });
   // Store the executable, its tables and everything needed to answer the same build without
   // scriptc, keyed by every module that went into it.
   if (cache !== null) {

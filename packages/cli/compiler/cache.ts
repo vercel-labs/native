@@ -537,20 +537,21 @@ function packFromManifest(executable: string): string | null {
   }
 }
 
-function runtimePackIdentity(): string {
-  const executable = findScriptc();
+function runtimePackDir(): string | null {
   const named = process.env["SCRIPTC_RUNTIME_PACK"];
-  let dir: string | null = named !== undefined && named !== "" ? named : null;
-  if (dir === null) {
-    // As above: the manifest and its entries live beside the compiler's real file. A wrapper has
-    // no manifest of its own; the compiler it runs does, and that compiler's pack is the one a
-    // build links against.
-    dir = packFromManifest(executable);
-    if (dir === null) {
-      const wrapped = wrappedCompiler(executable);
-      if (wrapped !== null) dir = packFromManifest(wrapped);
-    }
-  }
+  if (named !== undefined && named !== "") return named;
+  // As above: the manifest and its entries live beside the compiler's real file. A wrapper has
+  // no manifest of its own; the compiler it runs does, and that compiler's pack is the one a
+  // build links against.
+  const executable = findScriptc();
+  const fromManifest = packFromManifest(executable);
+  if (fromManifest !== null) return fromManifest;
+  const wrapped = wrappedCompiler(executable);
+  return wrapped === null ? null : packFromManifest(wrapped);
+}
+
+function runtimePackIdentity(): string {
+  const dir = runtimePackDir();
   if (dir === null) return "none";
   let real = dir;
   try {
@@ -573,11 +574,57 @@ function runtimePackIdentity(): string {
   return identity;
 }
 
+/** The runtime data files the pack's own manifest lists (`data[].path`), by pack directory. */
+const runtimeDataNames = new Map<string, string[]>();
+
+/**
+ * The names of the runtime data files the runtime pack a build links against installs beside an
+ * executable (ICU's icudt78l.dat today). These are the compiler's own names: a bundle cleanup
+ * keeps a file only while it is one of them, so a project's build record or a planted link can
+ * never name what survives. A name is the file installed beside the executable, which is the
+ * last path component the pack lists.
+ */
+export function runtimeDataFileNames(): string[] {
+  const dir = runtimePackDir();
+  if (dir === null) return [];
+  let real = dir;
+  try {
+    real = realpathSync(dir);
+  } catch {
+    // The name identifies a pack that is not there; it lists no data.
+  }
+  const remembered = runtimeDataNames.get(real);
+  if (remembered !== undefined) return remembered;
+  let names: string[] = [];
+  for (const file of ["runtime-pack.json", "manifest.json"]) {
+    try {
+      const parsed = JSON.parse(readFileSync(join(real, file), "utf8")) as { data?: unknown };
+      if (!Array.isArray(parsed.data)) continue;
+      const found: string[] = [];
+      for (const entry of parsed.data) {
+        if (entry === null || typeof entry !== "object") continue;
+        const path = (entry as { path?: unknown }).path;
+        if (typeof path !== "string") continue;
+        const parts = path.split(/[\\/]/);
+        if (parts.some((part) => part === "" || part === "." || part === "..")) continue;
+        found.push(parts[parts.length - 1]!);
+      }
+      names = found;
+      break;
+    } catch {
+      // Try the next stamp name.
+    }
+  }
+  runtimeDataNames.set(real, names);
+  return names;
+}
+
 /** Forgets the identities this process remembers: a test that patches a compiler or a pack in
  *  place asks again. A build starts a new process, so it asks anyway. */
 export function forgetCacheIdentities(): void {
   compilerIdentities.clear();
   runtimePackIdentities.clear();
+  runtimeDataNames.clear();
   wrappedCompilers.clear();
   compilerVersions.clear();
 }
@@ -826,17 +873,28 @@ export class BuildCache {
    *  and the cache's copy must not be the file it replaces. */
   restore(entry: CacheEntry, output: string, devData: string | null): void {
     mkdirSync(dirname(output), { recursive: true });
-    // A copy lands under a temporary name and is renamed over the output: a dev session may
-    // still be running the previous executable, and writing into a running file fails on Linux.
-    const temp = `${output}.native-${process.pid}`;
-    copyFileSync(join(entry.dir, "bin"), temp);
-    chmodSync(temp, 0o755);
-    renameSync(temp, output);
+    // A copy lands in a fresh directory beside the output and is renamed over it: a dev session
+    // may still be running the previous executable, and a planted temporary name must not be
+    // followed.
+    const dir = mkdtempSync(join(dirname(output), ".native-restore-"));
+    try {
+      const temp = join(dir, "bin");
+      copyFileSync(join(entry.dir, "bin"), temp);
+      chmodSync(temp, 0o755);
+      renameSync(temp, output);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
     if (devData !== null && entry.dev && existsSync(join(entry.dir, "dev.json"))) {
       mkdirSync(dirname(devData), { recursive: true });
-      const temporary = `${devData}.tmp-${process.pid}`;
-      copyFileSync(join(entry.dir, "dev.json"), temporary);
-      renameSync(temporary, devData);
+      const devDir = mkdtempSync(join(dirname(devData), ".native-restore-"));
+      try {
+        const temporary = join(devDir, basename(devData));
+        copyFileSync(join(entry.dir, "dev.json"), temporary);
+        renameSync(temporary, devData);
+      } finally {
+        rmSync(devDir, { recursive: true, force: true });
+      }
     }
   }
 
@@ -856,10 +914,16 @@ export class BuildCache {
     const source = join(entry.dir, PAGE_TABLES_FILE);
     if (!existsSync(source)) return false;
     mkdirSync(dirname(dest), { recursive: true });
-    // A run that is starting may read the file as it lands, so it is renamed into place.
-    const temp = `${dest}.tmp-${process.pid}`;
-    copyFileSync(source, temp);
-    renameSync(temp, dest);
+    // A run that is starting may read the file as it lands, so it is renamed into place from a
+    // fresh directory beside it.
+    const dir = mkdtempSync(join(dirname(dest), ".native-restore-"));
+    try {
+      const temp = join(dir, basename(dest));
+      copyFileSync(source, temp);
+      renameSync(temp, dest);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
     return true;
   }
 
@@ -947,6 +1011,10 @@ export interface BuildRecord {
   /** How long the compile that wrote it took, in milliseconds: the next build's progress
    *  estimate. Absent on records written before it was kept. */
   scriptcMs?: number;
+  /** The runtime data files the build installed (ICU's icudt78l.dat), as a record of what the
+   *  build did. The bundle cleanup does not take names from here — a project can write this file
+   *  — but from the runtime pack (see runtimeDataFileNames). */
+  data?: string[];
 }
 
 function buildRecordsPath(appDir: string): string {
@@ -965,6 +1033,9 @@ export function readBuildRecord(appDir: string, output: string): BuildRecord | n
       size: hit.size,
       mtimeMs: hit.mtimeMs,
       ...(typeof hit.scriptcMs === "number" ? { scriptcMs: hit.scriptcMs } : {}),
+      ...(Array.isArray(hit.data) && hit.data.every((name) => typeof name === "string")
+        ? { data: hit.data as string[] }
+        : {}),
     };
   } catch {
     return null;
@@ -983,11 +1054,17 @@ export function writeBuildRecord(appDir: string, output: string, record: BuildRe
     // No record yet, or one this compiler can't read: this build starts it.
   }
   // A cache hit rewrites the record without a compile; the compile that last took time still
-  // times the next build's progress estimate.
+  // times the next build's progress estimate, and the runtime data files the last compile
+  // installed are still what a page-only build may keep.
   const previous = outputs[output];
-  outputs[output] = record.scriptcMs === undefined && previous !== undefined && typeof previous.scriptcMs === "number"
-    ? { ...record, scriptcMs: previous.scriptcMs }
-    : record;
+  const merged: BuildRecord = { ...record };
+  if (record.scriptcMs === undefined && previous !== undefined && typeof previous.scriptcMs === "number") {
+    merged.scriptcMs = previous.scriptcMs;
+  }
+  if (record.data === undefined && previous !== undefined && Array.isArray(previous.data)) {
+    merged.data = previous.data;
+  }
+  outputs[output] = merged;
   try {
     mkdirSync(dirname(file), { recursive: true });
     writeFileSync(file, JSON.stringify({ schema: SCHEMA, outputs }));
