@@ -2,9 +2,11 @@
 // HTML/CSS tables to the live DOM as they change. A release build never imports this module,
 // so none of it is linked into, or run by, a release executable.
 
-import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, renameSync, writeFileSync } from "node:fs";
 import { HTMLElement, HTMLInputElement, HTMLSelectElement, HTMLTextAreaElement, Node, document, invalidateStyle, setFocus } from "../dom.ts";
 import * as P from "../../shared/props.ts";
+import { removeDevState, takeDevState, writeDevState } from "../../shared/dev-state.ts";
+import type { DevState } from "../../shared/dev-state.ts";
 import type { AppTables } from "./mount.ts";
 import { applyTables, createNode, devKeep, initNode, keepCompiledNodes, mount, fontFace, registerFontFace, resetPage } from "./mount.ts";
 import type { DevFiles } from "./dev-watch.ts";
@@ -28,20 +30,10 @@ const files: DevFiles = {
   dataFile: "", data: "", ctlFile: "", ctl: "", scriptsFile: "", scripts: "", findingsFile: "", findings: "",
 };
 
-const EMPTY_STATE = '{"inputs":[],"scroll":[],"focus":"","caret":""}';
-
 /** Form values, scroll offsets and focus to carry across a relaunch, as flat [id, value, checked]
  *  and [id, top, left] lists plus the focused element and its caret. Only elements with an id can
  *  be found again in the new process. */
-interface SavedState {
-  inputs: string[];
-  scroll: string[];
-  focus: string;
-  caret: string;
-}
-
-function saveState(): void {
-  if (stateFile === "") return;
+export function collectDevState(): DevState {
   const inputs: string[] = [];
   const scroll: string[] = [];
   let focus = "";
@@ -49,6 +41,9 @@ function saveState(): void {
   for (const node of nodes) {
     if (!(node instanceof HTMLElement) || node.id === "") continue;
     if (node instanceof HTMLInputElement) {
+      // A password value is never part of the hand-over: the state is a plain file, so a value
+      // the page masks on screen must not be written to disk in the clear.
+      if (isSecretInput(node)) continue;
       inputs.push(node.id, node.value, node.checked ? "1" : "0");
     } else if (node instanceof HTMLTextAreaElement || node instanceof HTMLSelectElement) {
       inputs.push(node.id, node.value, "0");
@@ -60,46 +55,79 @@ function saveState(): void {
   const active = document.activeElement;
   if (active instanceof HTMLElement && active.id !== "") {
     focus = active.id;
-    if (active instanceof HTMLInputElement) caret = active.selectionStart + "," + active.selectionEnd;
+    // A caret in a password field would give away how long its value is.
+    if (active instanceof HTMLInputElement && !isSecretInput(active)) caret = active.selectionStart + "," + active.selectionEnd;
   }
-  writeFileSync(stateFile, JSON.stringify({ inputs: inputs, scroll: scroll, focus: focus, caret: caret }));
+  return { inputs: inputs, scroll: scroll, focus: focus, caret: caret };
+}
+
+/** Whether a field's value is one the page masks: a password field (its type is ASCII
+ *  case-insensitive, so `type="PASSWORD"` counts) or a field whose `autocomplete` tokens name a
+ *  password purpose. */
+function isSecretInput(el: HTMLInputElement): boolean {
+  if (el.type.toLowerCase() === "password") return true;
+  return passwordPurpose(el.getAttribute("autocomplete") ?? "");
+}
+
+/** Whether an `autocomplete` attribute names a password purpose. The attribute is a token list,
+ *  so `section-signin current-password` names the same purpose as `current-password` alone;
+ *  tokens are split on ASCII whitespace, as the attribute grammar says, and are ASCII
+ *  case-insensitive. */
+export function passwordPurpose(autocomplete: string): boolean {
+  for (const token of autocomplete.toLowerCase().split(/[\t\n\f\r ]+/)) {
+    if (token === "current-password" || token === "new-password") return true;
+  }
+  return false;
+}
+
+function saveState(): void {
+  if (stateFile === "") return;
+  writeDevState(stateFile, collectDevState());
 }
 
 function restoreState(): void {
-  if (stateFile === "" || !existsSync(stateFile)) return;
-  const state = JSON.parse(readFileSync(stateFile, "utf8")) as SavedState;
-  for (let i = 0; i + 2 < state.inputs.length; i += 3) {
-    const el = document.getElementById(state.inputs[i]);
-    if (el instanceof HTMLInputElement) {
-      el.value = state.inputs[i + 1];
-      el.checked = state.inputs[i + 2] === "1";
-    } else if (el instanceof HTMLTextAreaElement) {
-      el.value = state.inputs[i + 1];
-    } else if (el instanceof HTMLSelectElement) {
-      el.value = state.inputs[i + 1];
-    }
-  }
-  for (let i = 0; i + 2 < state.scroll.length; i += 3) {
-    const el = document.getElementById(state.scroll[i]);
-    if (el !== null) {
-      // Restoring the page's state puts the box back at once, whatever its scroll-behavior says.
-      el.scrollInstant(Number(state.scroll[i + 2]), Number(state.scroll[i + 1]));
-    }
-  }
-  const focus = state.focus ?? "";
-  if (focus !== "") {
-    const el = document.getElementById(focus);
-    if (el !== null) {
-      setFocus(el);
-      const caret = state.caret ?? "";
-      if (el instanceof HTMLInputElement && caret !== "") {
-        const at = caret.split(",");
-        el.setSelectionRange(Number(at[0]), Number(at[1]));
+  if (stateFile === "") return;
+  const state = takeDevState(stateFile);
+  if (state === null) return;
+  try {
+    for (let i = 0; i + 2 < state.inputs.length; i += 3) {
+      const el = document.getElementById(state.inputs[i]);
+      if (el instanceof HTMLInputElement) {
+        // A state file written by another version could still name a password field; its value
+        // is not applied, whatever the file says.
+        if (isSecretInput(el)) continue;
+        el.value = state.inputs[i + 1];
+        el.checked = state.inputs[i + 2] === "1";
+      } else if (el instanceof HTMLTextAreaElement) {
+        el.value = state.inputs[i + 1];
+      } else if (el instanceof HTMLSelectElement) {
+        el.value = state.inputs[i + 1];
       }
     }
+    for (let i = 0; i + 2 < state.scroll.length; i += 3) {
+      const el = document.getElementById(state.scroll[i]);
+      if (el !== null) {
+        // Restoring the page's state puts the box back at once, whatever its scroll-behavior says.
+        el.scrollInstant(Number(state.scroll[i + 2]), Number(state.scroll[i + 1]));
+      }
+    }
+    const focus = state.focus ?? "";
+    if (focus !== "") {
+      const el = document.getElementById(focus);
+      if (el !== null) {
+        setFocus(el);
+        const caret = state.caret ?? "";
+        if (el instanceof HTMLInputElement && caret !== "" && !isSecretInput(el)) {
+          const at = caret.split(",");
+          el.setSelectionRange(Number(at[0]), Number(at[1]));
+        }
+      }
+    }
+  } finally {
+    // The state belongs to the relaunch that asked for it, and is gone even if restoring it
+    // failed partway through.
+    removeDevState(stateFile);
   }
-  // The state belongs to the relaunch that asked for it.
-  writeFileSync(stateFile, EMPTY_STATE);
 }
 
 // ---------------------------------------------------------------------------
@@ -464,6 +492,8 @@ export function onScripts(loader: { run(file: string): string; reset(): void }):
       report(loader.run(bundle));
       restoreState();
     } finally {
+      // Whatever the reload did, the hand-over is not left behind for a later process.
+      removeDevState(stateFile);
       writeFileSync(files.scriptsFile + ".ack", token);
     }
   };
