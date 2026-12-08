@@ -774,6 +774,7 @@ typedef struct {
 // buffer with the same text still hits through the content table.
 typedef struct {
   uint32_t len;
+  uint32_t tag;
   int resolved;      // built with the resolved CTFont (measurement) rather than the NSFont
   double size;
   double weight;
@@ -781,20 +782,17 @@ typedef struct {
   double word;
   char *text;
   CTLineRef line;
+  uint64_t stamp;
 } LineEntry;
-#define LINE_SLOTS 512
+#define LINE_SLOTS 2048
+#define LINE_PROBE 16
 
 typedef struct {
   const void *ptr;
   uint32_t len;
-  int resolved;
-  double size;
-  double weight;
-  double letter;
-  double word;
   LineEntry *entry;
 } PtrEntry;
-#define PTR_SLOTS 256
+#define PTR_SLOTS 1024
 
 @interface HTextCache : NSObject {
 @public
@@ -803,6 +801,7 @@ typedef struct {
   TextMetric metrics[TEXT_METRIC_SLOTS];
   LineEntry lines[LINE_SLOTS];
   PtrEntry ptrs[PTR_SLOTS];
+  uint64_t line_tick, line_ptr_hits, line_hits, line_misses, line_evictions;
 }
 @property (nonatomic, strong) NSMapTable<NSFont *, id> *fonts;
 @end
@@ -1625,17 +1624,18 @@ static CTFontRef font_ref(NSFont *f) {
   if (hit != nil) return (__bridge CTFontRef)hit;
   CTFontRef ct = CTFontCreateWithFontDescriptor((__bridge CTFontDescriptorRef)f.fontDescriptor,
                                                 f.pointSize, NULL);
-  if (ct != NULL) {
-    [cache.fonts setObject:(__bridge id)ct forKey:f];
-    if (cache.fonts.count > FONT_CACHE_MAX) [cache.fonts removeAllObjects];
-  }
+  if (ct == NULL) return NULL;
+  // The table owns the font; the caller borrows it. Clear first, so the font just inserted cannot
+  // be the one the bound drops.
+  if (cache.fonts.count >= FONT_CACHE_MAX) [cache.fonts removeAllObjects];
+  [cache.fonts setObject:(__bridge_transfer id)ct forKey:f];
   return ct;
 }
 
 static void clear_text_caches(void) { atomic_fetch_add(&g_text_generation, 1); }
 
-static unsigned line_hash(const char *s, uint32_t len, int resolved, double size, double weight,
-                           double letter, double word) {
+static uint64_t line_hash(const char *s, uint32_t len, int resolved, double size, double weight,
+                          double letter, double word) {
   uint64_t h = 1469598103934665603ull ^ len ^ (uint64_t)(resolved ? 1 : 0);
   for (uint32_t i = 0; i < len; i++) { h ^= (unsigned char)s[i]; h *= 1099511628211ull; }
   uint64_t bits = 0;
@@ -1643,7 +1643,7 @@ static unsigned line_hash(const char *s, uint32_t len, int resolved, double size
   memcpy(&bits, &weight, sizeof(bits)); h = h * 1099511628211ull ^ bits;
   memcpy(&bits, &letter, sizeof(bits)); h = h * 1099511628211ull ^ bits;
   memcpy(&bits, &word, sizeof(bits)); h = h * 1099511628211ull ^ bits;
-  return (unsigned)(h & (LINE_SLOTS - 1));
+  return h;
 }
 
 static int line_matches(const LineEntry *entry, const char *s, uint32_t len, int resolved,
@@ -1656,26 +1656,20 @@ static int line_matches(const LineEntry *entry, const char *s, uint32_t len, int
 static int ptr_matches(const PtrEntry *entry, const char *s, uint32_t len, int resolved,
                        double size, double weight, double letter, double word) {
   return entry->entry != NULL && entry->ptr == (const void *)s && entry->len == len &&
-    entry->resolved == resolved && entry->size == size && entry->weight == weight &&
-    entry->letter == letter && entry->word == word && memcmp(entry->entry->text, s, len) == 0;
+    line_matches(entry->entry, s, len, resolved, size, weight, letter, word);
 }
 
-static void ptr_remember(HTextCache *cache, const char *s, uint32_t len, int resolved, double size,
-                         double weight, double letter, double word, LineEntry *entry) {
+static void ptr_remember(HTextCache *cache, const char *s, uint32_t len, LineEntry *entry) {
   PtrEntry *slot = &cache->ptrs[(((uintptr_t)s >> 4) ^ len) & (PTR_SLOTS - 1)];
   slot->ptr = s;
   slot->len = len;
-  slot->resolved = resolved;
-  slot->size = size;
-  slot->weight = weight;
-  slot->letter = letter;
-  slot->word = word;
   slot->entry = entry;
 }
 
 /** A line for this text, font and spacing, shaped once per thread and kept. The caller owns a
  *  reference. A run the runtime hands back at the same address hits the pointer cache; text in a
- *  new buffer hits the content table. */
+ *  new buffer hits the content table. A used slot keeps a line the caller may still hold: the
+ *  table's reference is dropped and the caller's survives. */
 static CTLineRef line_for_text(const char *s, size_t n, double size, double weight,
                                double letter, double word, BOOL resolved) {
   HTextCache *cache = thread_text_cache();
@@ -1683,49 +1677,74 @@ static CTLineRef line_for_text(const char *s, size_t n, double size, double weig
   int use_ct = resolved ? 1 : 0;
   PtrEntry *fast = &cache->ptrs[(((uintptr_t)s >> 4) ^ len) & (PTR_SLOTS - 1)];
   if (ptr_matches(fast, s, len, use_ct, size, weight, letter, word)) {
+    cache->line_ptr_hits++;
+    // A line repainted every frame goes through the pointer path; refreshing its stamp keeps it
+    // from being the first entry its probe window evicts.
+    fast->entry->stamp = ++cache->line_tick;
     return (CTLineRef)CFRetain(fast->entry->line);
   }
-  unsigned at = line_hash(s, len, use_ct, size, weight, letter, word);
-  for (int probe = 0; probe < 32; probe++, at = (at + 1) & (LINE_SLOTS - 1)) {
+  uint64_t h = line_hash(s, len, use_ct, size, weight, letter, word);
+  uint32_t tag = (uint32_t)(h >> 32);
+  uint32_t at = (uint32_t)(h & (LINE_SLOTS - 1));
+  LineEntry *victim = NULL;
+  for (int probe = 0; probe < LINE_PROBE; probe++, at = (at + 1) & (LINE_SLOTS - 1)) {
     LineEntry *entry = &cache->lines[at];
-    if (entry->line == NULL) break;
-    if (line_matches(entry, s, len, use_ct, size, weight, letter, word)) {
-      ptr_remember(cache, s, len, use_ct, size, weight, letter, word, entry);
+    if (entry->line == NULL) {
+      victim = entry;
+      break;
+    }
+    if (entry->tag == tag && line_matches(entry, s, len, use_ct, size, weight, letter, word)) {
+      entry->stamp = ++cache->line_tick;
+      cache->line_hits++;
+      ptr_remember(cache, s, len, entry);
       return (CTLineRef)CFRetain(entry->line);
     }
+    if (victim == NULL || entry->stamp < victim->stamp) victim = entry;
   }
+  int gen = cache->generation;
   CTLineRef line = make_line_with_fonts(s, n, size, weight, letter, word, resolved);
   if (line == NULL) return NULL;
+  cache->line_misses++;
   char *text = (char *)malloc(len ? len : 1);
+  // Without a copy the line cannot be cached: hand the caller the one it owns, leave every slot
+  // alone, and let the next frame try again.
   if (text == NULL) return line;
   memcpy(text, s, len);
-  at = line_hash(s, len, use_ct, size, weight, letter, word);
-  int slot = -1;
-  for (int probe = 0; probe < 32; probe++, at = (at + 1) & (LINE_SLOTS - 1)) {
-    if (cache->lines[at].line == NULL) { slot = (int)at; break; }
+  if (cache->generation != gen) {
+    // Shaping resolves fonts through thread_text_cache, which clears this thread's lines when it
+    // sees a generation bump. The victim picked above may now be a different slot, so find it
+    // again in the current table.
+    at = (uint32_t)(h & (LINE_SLOTS - 1));
+    victim = NULL;
+    for (int probe = 0; probe < LINE_PROBE; probe++, at = (at + 1) & (LINE_SLOTS - 1)) {
+      LineEntry *entry = &cache->lines[at];
+      if (entry->line == NULL) {
+        victim = entry;
+        break;
+      }
+      if (victim == NULL || entry->stamp < victim->stamp) victim = entry;
+    }
   }
-  if (slot < 0) {
-    // The table filled: drop it and take the entry's own slot.
-    clear_thread_lines(cache);
-    free(text);
-    text = (char *)malloc(len ? len : 1);
-    if (text == NULL) return line;
-    memcpy(text, s, len);
-    slot = (int)line_hash(s, len, use_ct, size, weight, letter, word);
-    fast = &cache->ptrs[(((uintptr_t)s >> 4) ^ len) & (PTR_SLOTS - 1)];
+  if (victim->line != NULL) {
+    CFRelease(victim->line);
+    free(victim->text);
+    victim->line = NULL;
+    victim->text = NULL;
+    cache->line_evictions++;
   }
-  LineEntry *entry = &cache->lines[slot];
-  entry->len = len;
-  entry->resolved = use_ct;
-  entry->size = size;
-  entry->weight = weight;
-  entry->letter = letter;
-  entry->word = word;
-  entry->text = text;
-  entry->line = line;
+  victim->tag = tag;
+  victim->len = len;
+  victim->resolved = use_ct;
+  victim->size = size;
+  victim->weight = weight;
+  victim->letter = letter;
+  victim->word = word;
+  victim->text = text;
+  victim->line = line;
+  victim->stamp = ++cache->line_tick;
   // The table keeps a reference of its own: the caller owns the one the line was created with.
   CFRetain(line);
-  ptr_remember(cache, s, len, use_ct, size, weight, letter, word, entry);
+  ptr_remember(cache, s, len, victim);
   return line;
 }
 

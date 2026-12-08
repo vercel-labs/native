@@ -10,6 +10,8 @@
 #include <string.h>
 
 #define GPU_TEXT_MAX_FACES 256
+#define GPU_TEXT_FONT_SLOTS 128
+#define GPU_TEXT_FONT_PROBE 8
 
 // The glyph instance the shader reads is a scalar-array layout; a float4 on either side would move
 // every field after pos_size. The atlas's hit and the emitter both fill these offsets.
@@ -32,7 +34,16 @@ typedef struct {
   CTFontRef scaled;   // the face at scaled_size, kept for the next glyph at that size
   double scaled_size;
   uint64_t used;
+  int8_t color_state; // -1 unknown, bit0 colour traits, bit1 has a COLR table
 } GpuTextFace;
+
+typedef struct {
+  CTFontRef font;
+  uint32_t face_id;
+  uint16_t face_idx;
+  uint8_t color_bits;
+  uint64_t used;
+} GpuTextFontSlot;
 
 struct GpuTextFonts {
   GpuTextFace faces[GPU_TEXT_MAX_FACES];
@@ -40,6 +51,10 @@ struct GpuTextFonts {
   uint32_t next_id;
   uint64_t tick;
   uint64_t evictions;
+  GpuTextFontSlot font_slots[GPU_TEXT_FONT_SLOTS];
+  uint64_t font_tick, font_hits, font_misses, key_builds, colr_queries;
+  CGColorSpaceRef gray_space, srgb_space;
+  int force_copies;   // test hook, see gpu_text_force_copies
 };
 
 // --- Face keys ---------------------------------------------------------------
@@ -86,8 +101,11 @@ static char *gpu_text_face_key(CTFontRef font) {
         CFDictionaryGetKeysAndValues(variations, (const void **)keys, (const void **)values);
         int32_t *tags = (int32_t *)calloc((size_t)n, sizeof(int32_t));
         if (tags != NULL) {
-          for (CFIndex i = 0; i < n; i++) tags[i] = (int32_t)CFNumberGetValue((CFNumberRef)keys[i],
-                                                                            kCFNumberSInt32Type, &tags[i]);
+          for (CFIndex i = 0; i < n; i++) {
+            tags[i] = 0;
+            if (CFGetTypeID(keys[i]) != CFNumberGetTypeID()) continue;
+            CFNumberGetValue((CFNumberRef)keys[i], kCFNumberSInt32Type, &tags[i]);
+          }
           // The sort orders the axes, so the same settings name the same face.
           int32_t *order = (int32_t *)calloc((size_t)n, sizeof(int32_t));
           if (order != NULL) {
@@ -96,6 +114,7 @@ static char *gpu_text_face_key(CTFontRef font) {
             for (CFIndex i = 0; i < n; i++) {
               for (CFIndex j = 0; j < n; j++) {
                 if (tags[j] != order[i]) continue;
+                if (CFGetTypeID(values[j]) != CFNumberGetTypeID()) continue;
                 double v = 0;
                 CFNumberGetValue((CFNumberRef)values[j], kCFNumberDoubleType, &v);
                 // Wide-range axes move in quarters; the narrow ones in hundredths.
@@ -147,6 +166,16 @@ static char *gpu_text_face_key(CTFontRef font) {
 }
 
 static void gpu_text_face_drop(GpuTextFonts *fonts, GpuTextFace *face) {
+  // A dropped face leaves holes in the probe window, so clear every slot that named it: a stale
+  // face id would measure and rasterize as an unknown face and silently drop the glyphs.
+  if (face->id != 0) {
+    for (int i = 0; i < GPU_TEXT_FONT_SLOTS; i++) {
+      GpuTextFontSlot *slot = &fonts->font_slots[i];
+      if (slot->face_id != face->id || slot->font == NULL) continue;
+      CFRelease(slot->font);
+      memset(slot, 0, sizeof(*slot));
+    }
+  }
   if (face->key != NULL) free(face->key);
   if (face->desc != NULL) CFRelease(face->desc);
   if (face->scaled != NULL) CFRelease(face->scaled);
@@ -163,6 +192,14 @@ GpuTextFonts *gpu_text_fonts_create(void) {
 
 void gpu_text_fonts_destroy(GpuTextFonts *fonts) {
   if (fonts == NULL) return;
+  for (int i = 0; i < GPU_TEXT_FONT_SLOTS; i++) {
+    if (fonts->font_slots[i].font != NULL) CFRelease(fonts->font_slots[i].font);
+    memset(&fonts->font_slots[i], 0, sizeof(fonts->font_slots[i]));
+  }
+  if (fonts->gray_space != NULL) CFRelease(fonts->gray_space);
+  if (fonts->srgb_space != NULL) CFRelease(fonts->srgb_space);
+  fonts->gray_space = NULL;
+  fonts->srgb_space = NULL;
   for (int i = 0; i < fonts->count; i++) gpu_text_face_drop(fonts, &fonts->faces[i]);
   free(fonts);
 }
@@ -170,8 +207,25 @@ void gpu_text_fonts_destroy(GpuTextFonts *fonts) {
 int gpu_text_face_count(GpuTextFonts *fonts) { return fonts == NULL ? 0 : fonts->count; }
 uint64_t gpu_text_face_evictions(GpuTextFonts *fonts) { return fonts == NULL ? 0 : fonts->evictions; }
 
+void gpu_text_cache_counts(GpuTextFonts *fonts, GpuTextCacheCounts *out) {
+  if (out == NULL) return;
+  if (fonts == NULL) {
+    memset(out, 0, sizeof(*out));
+    return;
+  }
+  out->font_hits = fonts->font_hits;
+  out->font_misses = fonts->font_misses;
+  out->key_builds = fonts->key_builds;
+  out->colr_queries = fonts->colr_queries;
+}
+
+void gpu_text_force_copies(GpuTextFonts *fonts, int on) {
+  if (fonts != NULL) fonts->force_copies = on != 0;
+}
+
 uint32_t gpu_text_face_id(GpuTextFonts *fonts, CTFontRef font) {
   if (fonts == NULL || font == NULL) return 0;
+  fonts->key_builds++;
   char *key = gpu_text_face_key(font);
   if (key == NULL) return 0;
   for (int i = 0; i < fonts->count; i++) {
@@ -204,6 +258,7 @@ uint32_t gpu_text_face_id(GpuTextFonts *fonts, CTFontRef font) {
   slot->id = fonts->next_id++;
   slot->desc = CTFontCopyFontDescriptor(font);
   slot->used = ++fonts->tick;
+  slot->color_state = -1;
   return slot->id;
 }
 
@@ -222,6 +277,73 @@ static CTFontRef gpu_text_font_at(GpuTextFonts *fonts, uint32_t id, double size)
     return face->scaled;
   }
   return NULL;
+}
+
+// --- Font identity -----------------------------------------------------------
+
+/** The face id and colour bits for a resolved font. The probe covers the whole window even when it
+ *  holds an empty slot, because dropping a face leaves holes a later probe can sit behind. */
+static uint32_t gpu_text_font_lookup(GpuTextFonts *f, CTFontRef font, uint8_t *color_bits) {
+  if (color_bits != NULL) *color_bits = 0;
+  if (f == NULL || font == NULL) return 0;
+  uint32_t home = (uint32_t)((((uintptr_t)font >> 4) * 0x9E3779B97F4A7C15ull) >> 57);
+  home &= GPU_TEXT_FONT_SLOTS - 1;
+  for (int i = 0; i < GPU_TEXT_FONT_PROBE; i++) {
+    GpuTextFontSlot *slot = &f->font_slots[(home + (uint32_t)i) & (GPU_TEXT_FONT_SLOTS - 1)];
+    if (slot->font != font) continue;
+    slot->used = ++f->font_tick;
+    if (slot->face_idx < (uint16_t)f->count && f->faces[slot->face_idx].id == slot->face_id) {
+      f->faces[slot->face_idx].used = ++f->tick;
+    }
+    f->font_hits++;
+    if (color_bits != NULL) *color_bits = slot->color_bits;
+    return slot->face_id;
+  }
+  f->font_misses++;
+  uint32_t face_id = gpu_text_face_id(f, font);
+  if (face_id == 0) return 0;
+  GpuTextFace *face = NULL;
+  int face_idx = -1;
+  for (int i = 0; i < f->count; i++) {
+    if (f->faces[i].id == face_id) {
+      face = &f->faces[i];
+      face_idx = i;
+      break;
+    }
+  }
+  if (face == NULL || face_idx < 0) return 0;
+  if (face->color_state < 0) {
+    int traits = (CTFontGetSymbolicTraits(font) & kCTFontTraitColorGlyphs) != 0;
+    int colr = 0;
+    // Only a face that advertises colour glyphs can own a COLR table worth probing.
+    if (traits) {
+      CFDataRef table = CTFontCopyTable(font, kCTFontTableCOLR, 0);
+      f->colr_queries++;
+      if (table != NULL) {
+        colr = 1;
+        CFRelease(table);
+      }
+    }
+    face->color_state = (int8_t)((traits ? 1 : 0) | (colr ? 2 : 0));
+  }
+  GpuTextFontSlot *victim = NULL;
+  for (int i = 0; i < GPU_TEXT_FONT_PROBE; i++) {
+    GpuTextFontSlot *slot = &f->font_slots[(home + (uint32_t)i) & (GPU_TEXT_FONT_SLOTS - 1)];
+    if (slot->font == NULL) {
+      victim = slot;
+      break;
+    }
+    if (victim == NULL || slot->used < victim->used) victim = slot;
+  }
+  if (victim == NULL) victim = &f->font_slots[home];
+  if (victim->font != NULL) CFRelease(victim->font);
+  victim->font = (CTFontRef)CFRetain(font);
+  victim->face_id = face_id;
+  victim->face_idx = (uint16_t)face_idx;
+  victim->color_bits = (uint8_t)(face->color_state & 3);
+  victim->used = ++f->font_tick;
+  if (color_bits != NULL) *color_bits = victim->color_bits;
+  return face_id;
 }
 
 // --- Measuring and rasterizing ----------------------------------------------
@@ -263,6 +385,18 @@ static int gpu_text_measure(void *ctx, const GpuGlyphKey *key, GpuGlyphBox *box)
   return box->w > 0 && box->h > 0;
 }
 
+/** The spaces the glyph bitmaps draw in, made once per font table. The context retains the space
+ *  for its lifetime, so the per-glyph path neither creates nor releases one. */
+static CGColorSpaceRef gpu_text_color_space(GpuTextFonts *fonts, int color) {
+  if (fonts == NULL) return NULL;
+  if (color) {
+    if (fonts->srgb_space == NULL) fonts->srgb_space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    return fonts->srgb_space;
+  }
+  if (fonts->gray_space == NULL) fonts->gray_space = CGColorSpaceCreateDeviceGray();
+  return fonts->gray_space;
+}
+
 static void gpu_text_rasterize(void *ctx, const GpuGlyphKey *key, const GpuGlyphBox *box,
                                uint8_t *dst, size_t stride) {
   GpuTextFonts *fonts = (GpuTextFonts *)ctx;
@@ -278,8 +412,7 @@ static void gpu_text_rasterize(void *ctx, const GpuGlyphKey *key, const GpuGlyph
   double pen_x = m - box->x0 + key->sub_x * 0.25;
   // y_top is -ceil(max y), so the baseline row that puts the ink's top at row `m` is m - y_top.
   double baseline_row = (double)(m - box->y_top);
-  CGColorSpaceRef cs = color ? CGColorSpaceCreateWithName(kCGColorSpaceSRGB)
-                             : CGColorSpaceCreateDeviceGray();
+  CGColorSpaceRef cs = gpu_text_color_space(fonts, color);
   CGBitmapInfo info = color
       ? (CGBitmapInfo)(kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little)
       : (CGBitmapInfo)kCGImageAlphaNone;
@@ -338,7 +471,6 @@ static void gpu_text_rasterize(void *ctx, const GpuGlyphKey *key, const GpuGlyph
     if (key->flags & GPU_GLYPH_FAKE_ITALIC) CGContextRestoreGState(c);
     CGContextRelease(c);
   }
-  if (cs != NULL) CGColorSpaceRelease(cs);
 }
 
 GpuGlyphRasterizer gpu_text_rasterizer(GpuTextFonts *fonts) {
@@ -395,42 +527,75 @@ int gpu_text_add_line(GpuTextRun *run, CTLineRef line, double x, double baseline
       continue;
     }
     double dev_size = CTFontGetSize(font) * run->scale;
-    uint32_t face_id = gpu_text_face_id(run->fonts, font);
-    int is_color = (CTFontGetSymbolicTraits(font) & kCTFontTraitColorGlyphs) != 0;
-    uint32_t colr_fg = 0;
-    if (is_color) {
-      // Only a COLR face reads currentColor from the fill; an sbix/CBDT bitmap carries its own.
-      CFDataRef colr = CTFontCopyTable(font, kCTFontTableCOLR, 0);
-      if (colr != NULL) {
-        colr_fg = run->color;
-        CFRelease(colr);
-      }
-    }
+    uint8_t color_bits = 0;
+    uint32_t face_id = gpu_text_font_lookup(run->fonts, font, &color_bits);
+    int is_color = (color_bits & 1) != 0;
+    // Only a COLR face reads currentColor from the fill; an sbix/CBDT bitmap carries its own.
+    uint32_t colr_fg = (color_bits & 2) != 0 ? run->color : 0;
+    // The run owns contiguous glyph and position arrays; borrow them when CoreText can hand them
+    // out, and copy only when it cannot. The force flag is the sanitizer test's way to take both
+    // copy paths.
+    int force_copies = run->fonts != NULL && run->fonts->force_copies;
+    const CGGlyph *gp = force_copies ? NULL : CTRunGetGlyphsPtr(ct_run);
+    const CGPoint *pp = force_copies ? NULL : CTRunGetPositionsPtr(ct_run);
     CGGlyph stack_glyphs[256];
     CGPoint stack_positions[256];
-    CGGlyph *glyphs = n <= 256 ? stack_glyphs : (CGGlyph *)malloc((size_t)n * sizeof(CGGlyph));
-    CGPoint *positions = n <= 256 ? stack_positions : (CGPoint *)malloc((size_t)n * sizeof(CGPoint));
-    if (glyphs == NULL || positions == NULL) {
-      free(glyphs);
-      free(positions);
+    CGGlyph *glyphs = (CGGlyph *)gp;
+    CGPoint *positions = (CGPoint *)pp;
+    int own_glyphs = 0, own_positions = 0;
+    if (glyphs == NULL) {
+      if (n <= 256) {
+        glyphs = stack_glyphs;
+      } else {
+        glyphs = (CGGlyph *)malloc((size_t)n * sizeof(CGGlyph));
+        if (glyphs == NULL) {
+          run->fallback = 1;
+          continue;
+        }
+        own_glyphs = 1;
+      }
+      CTRunGetGlyphs(ct_run, CFRangeMake(0, n), glyphs);
+    }
+    if (positions == NULL) {
+      if (n <= 256) {
+        positions = stack_positions;
+      } else {
+        positions = (CGPoint *)malloc((size_t)n * sizeof(CGPoint));
+        if (positions == NULL) {
+          if (own_glyphs) free(glyphs);
+          run->fallback = 1;
+          continue;
+        }
+        own_positions = 1;
+      }
+      CTRunGetPositions(ct_run, CFRangeMake(0, n), positions);
+    }
+    uint16_t size_q = (uint16_t)lrint(dev_size * 4.0);
+    if (size_q == 0) {
       run->fallback = 1;
+      if (own_glyphs) free(glyphs);
+      if (own_positions) free(positions);
       continue;
     }
-    CTRunGetGlyphs(ct_run, CFRangeMake(0, n), glyphs);
-    CTRunGetPositions(ct_run, CFRangeMake(0, n), positions);
+    uint8_t flags = (uint8_t)((run->fake_bold ? GPU_GLYPH_FAKE_BOLD : 0) |
+                              (run->fake_italic ? GPU_GLYPH_FAKE_ITALIC : 0) |
+                              (is_color ? GPU_GLYPH_COLOR : 0));
+    uint32_t premul = gpu_text_premul(run->color, 1.0f);
+    uint32_t out_flags_base = (uint32_t)(is_color ? GPU_GLYPH_IS_COLOR : 0) |
+                              (uint32_t)(is_color ? 0 : GPU_GLYPH_APPLY_GAMMA);
+    int sub = dev_size < 48.0;
+    GpuGlyphKey base;
+    memset(&base, 0, sizeof(base));
+    base.face_id = face_id;
+    base.size_q = size_q;
+    base.flags = flags;
+    base.colr_fg = colr_fg;
     for (CFIndex i = 0; i < n; i++) {
+      GpuGlyphKey key = base;
+      key.glyph_id = (uint16_t)glyphs[i];
       double dev_x = (x + positions[i].x) * run->scale;
       double dev_baseline = round((baseline - positions[i].y) * run->scale);
-      GpuGlyphKey key;
-      memset(&key, 0, sizeof(key));
-      key.face_id = face_id;
-      key.glyph_id = (uint16_t)glyphs[i];
-      key.size_q = (uint16_t)lrint(dev_size * 4.0);
-      key.flags = (uint8_t)((run->fake_bold ? GPU_GLYPH_FAKE_BOLD : 0) |
-                            (run->fake_italic ? GPU_GLYPH_FAKE_ITALIC : 0) |
-                            (is_color ? GPU_GLYPH_COLOR : 0));
-      key.colr_fg = colr_fg;
-      if (dev_size < 48.0) {
+      if (sub) {
         double frac = dev_x - floor(dev_x);
         int phase = (int)(floor(frac * 4.0 + 0.5));
         key.sub_x = (uint8_t)(phase & 3);
@@ -440,16 +605,12 @@ int gpu_text_add_line(GpuTextRun *run, CTLineRef line, double x, double baseline
         key.sub_x = 0;
         dev_x = round(dev_x);
       }
-      if (key.size_q == 0) {
-        run->fallback = 1;
-        continue;
-      }
       GpuAtlasHit hit = gpu_atlas_glyph(run->atlas, &key, run->rasterizer);
       if (hit.status == GPU_ATLAS_EMPTY) continue;
       if (hit.status == GPU_ATLAS_WAIT) {
         run->wait_frame = hit.wait_frame;
-        if (glyphs != stack_glyphs) free(glyphs);
-        if (positions != stack_positions) free(positions);
+        if (own_glyphs) free(glyphs);
+        if (own_positions) free(positions);
         return -1;
       }
       if (hit.status != GPU_ATLAS_OK) {
@@ -469,15 +630,14 @@ int gpu_text_add_line(GpuTextRun *run, CTLineRef line, double x, double baseline
       g->uv_rect[1] = hit.uv[1];
       g->uv_rect[2] = hit.uv[2];
       g->uv_rect[3] = hit.uv[3];
-      g->color_rgba8 = gpu_text_premul(run->color, 1.0f);
+      g->color_rgba8 = premul;
       g->xform_id = 0;
       g->clip_id = 0;
-      g->flags = (uint32_t)hit.page | (is_color ? GPU_GLYPH_IS_COLOR : 0) |
-                 (is_color ? 0 : GPU_GLYPH_APPLY_GAMMA);
+      g->flags = (uint32_t)hit.page | out_flags_base;
       added++;
     }
-    if (glyphs != stack_glyphs) free(glyphs);
-    if (positions != stack_positions) free(positions);
+    if (own_glyphs) free(glyphs);
+    if (own_positions) free(positions);
   }
   return added;
 }
