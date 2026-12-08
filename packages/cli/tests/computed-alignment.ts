@@ -34,10 +34,12 @@ requestAnimationFrame(() => {
       "gridColumn" in s, "webkitFlex" in s, "--x" in s, "madeUpProp" in s]
       .map((v) => (v ? "1" : "0")).join("");
     const desc = Object.getOwnPropertyDescriptor(s, "align-content");
+    const memberDesc = Object.getOwnPropertyDescriptor(s, "item");
     a.style.alignContent = "flex-end";
     const specified = a.style.alignContent;
     const inline = s.alignContent;
-    // place-items hands its second value to justify-items, which takes the webkit "legacy" prefix.
+    // place-items hands its second value to justify-items, which takes the webkit "legacy" prefix;
+    // a bare legacy computes away, so the pair reads "center normal".
     a.style.placeItems = "center legacy";
     const placeItems = getComputedStyle(a).placeItems;
     const placeJustify = getComputedStyle(a).justifyItems;
@@ -54,6 +56,7 @@ requestAnimationFrame(() => {
       "named=" + named,
       "desc=" + (desc === undefined ? "none" : String(desc.value) + " " + String(desc.writable) + " " +
         String(desc.enumerable) + " " + String(desc.configurable)),
+      "memberDesc=" + (memberDesc === undefined ? "none" : "some"),
       "placeItems=" + placeItems,
       "placeJustify=" + placeJustify,
       "legacyLeft=" + legacyLeft,
@@ -91,10 +94,12 @@ check("justify-items: normal stays normal", values.itemsNormal === "normal", val
 check("a specified value keeps the flex spelling", values.specified === "flex-end", values.specified);
 check("the inline value computes to flow-end", values.inline === "flow-end", values.inline);
 check("a property name answers `in`, a custom or made-up one does not", values.named === "1111100", values.named);
-check("a property's own descriptor is readable",
-  values.desc === "flow-start false true true", values.desc);
-check("place-items: center legacy computes to center legacy", values.placeItems === "center legacy", values.placeItems);
-check("place-items' second value keeps `legacy` alone on justify-items", values.placeJustify === "legacy", values.placeJustify);
+check("a property's own descriptor is readable, and writable as Chrome reports it",
+  values.desc === "flow-start true true true", values.desc);
+check("the declaration's own members have no own descriptor", values.memberDesc === "none", values.memberDesc);
+check("place-items: center legacy computes to center normal",
+  values.placeItems === "center normal", values.placeItems);
+check("place-items' bare `legacy` computes to normal on justify-items", values.placeJustify === "normal", values.placeJustify);
 check("justify-items: legacy left keeps both words", values.legacyLeft === "legacy left", values.legacyLeft);
 check("the root's auto margin takes the free space", values.rootLeft === "100", values.rootLeft);
 

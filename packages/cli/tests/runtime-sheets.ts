@@ -62,7 +62,7 @@ const adopted = new CSSStyleSheet();
 adopted.replaceSync("#box { width: 40px; } @media (min-width: 500px) { #box { width: 70px; } }");
 document.adoptedStyleSheets = [adopted];
 log("adopted " + document.adoptedStyleSheets.length + " rules=" + adopted.cssRules.length +
-  " first=" + adopted.cssRules[0].selectorText);
+  " first=" + (adopted.cssRules[0] as CSSRule).selectorText);
 log("width " + value(box, "width"));
 
 // --- insertRule and deleteRule change the sheet, and the style, on the spot
@@ -70,6 +70,16 @@ const at = adopted.insertRule("#box { height: 10px; }", 0);
 log("insert " + at + " rules=" + adopted.cssRules.length + " height=" + value(box, "height"));
 adopted.deleteRule(0);
 log("delete rules=" + adopted.cssRules.length + " height=" + value(box, "height"));
+
+// --- A grid declaration the sheet registers keeps its important priority when read back: the
+// block is parsed with the sheet's own registration contexts, so the track and area lists are
+// valid declarations rather than values the parser threw away.
+const grid = new CSSStyleSheet();
+grid.replaceSync("#box { grid-template-columns: 1fr 2fr !important; grid-template-areas: 'a b' !important; }");
+const gridRule = grid.cssRules[0] as CSSRule;
+log("grid priority " + gridRule.style.getPropertyPriority("grid-template-columns") + " " +
+  gridRule.style.getPropertyPriority("grid-template-areas") + " " +
+  JSON.stringify(gridRule.style.getPropertyValue("grid-template-areas")));
 
 // --- A runtime ::before rule generates its box
 style.textContent = "#box::before { content: 'X'; color: rgb(0, 0, 255); }";
@@ -102,6 +112,7 @@ const EXPECTED_LOG = [
   "width 40px",
   "insert 0 rules=3 height=10px",
   "delete rules=2 height=50px",
+  "grid priority important important \"'a b'\"",
   "pseudo inline rgb(0, 0, 255)",
   "body sheet underline sheets=3",
   "removed none",

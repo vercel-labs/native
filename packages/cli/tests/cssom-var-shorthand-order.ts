@@ -130,6 +130,17 @@ const p = mk();
 p.style.cssText = "margin: var(--m) !important; margin: initial !important";
 log("p " + margins(p) + " " + JSON.stringify(p.style.getPropertyValue("margin")));
 
+// In a parsed block an important declaration beats a normal one that follows it, however the
+// CSS-wide keyword spread it: the keyword's important longhands stay, and a later normal
+// longhand cannot read back over an important one.
+const r = mk();
+r.style.cssText = "margin: initial !important; margin-top: 20px";
+log("r " + margins(r) + " " + JSON.stringify(r.style.marginTop));
+
+const s = mk();
+s.style.cssText = "margin-top: 10px !important; margin: initial";
+log("s " + margins(s) + " " + JSON.stringify(s.style.marginTop));
+
 // font-synthesis keeps a slot of its own, but it is a shorthand: the kinds it writes decide.
 const q = mk();
 q.style.setProperty("font-synthesis", "weight", "important");
@@ -150,13 +161,14 @@ const EXPECTED_LOG = [
   'e 8px 8px ""',
   // An important shorthand write keeps its own priority.
   'f 8px 8px "important"',
-  // A shorthand is important only when every longhand it covers is important.
-  'g ["","important","10px 8px 8px 8px"]',
+  // A shorthand is important only when every longhand it covers is important; with the longhands
+  // at mixed priorities it has no value to serialize.
+  'g ["","important",""]',
   'h ["","important"]',
   'i "important"',
   'j "important"',
   // The keyword replaces the important var() shorthand instead of leaving it to win the cascade.
-  'k 0px 0px "margin-top: initial; margin-right: initial; margin-bottom: initial; margin-left: initial;" "initial"',
+  'k 0px 0px "margin: initial;" "initial"',
   // In a parsed block the important declaration still wins.
   'l 8px 8px "var(--m)"',
   // An important declaration wins over a normal one wherever it sits.
@@ -166,6 +178,9 @@ const EXPECTED_LOG = [
   'o ["","","8px 8px"]',
   // An important keyword replaces an important var() shorthand.
   'p 0px 0px "initial"',
+  // A parsed block keeps the important declaration whichever order the two are written in.
+  'r 0px 0px "initial"',
+  's 10px 0px "10px"',
   // A shorthand with a slot of its own answers from the longhands it writes.
   'q ["",""]',
 ];

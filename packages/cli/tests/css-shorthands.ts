@@ -4,7 +4,7 @@
 //   node tests/css-shorthands.ts
 
 import * as P from "../shared/props.ts";
-import { longhandIds } from "../shared/css/shorthands.ts";
+import { extraPropertyNames, longhandIds, shorthandForLonghands } from "../shared/css/shorthands.ts";
 import { compileValue } from "../shared/css/declarations.ts";
 import type { Decl } from "../shared/css/types.ts";
 
@@ -74,6 +74,30 @@ for (const name of ["nonsense", "made-up-prop", "--custom", "webkit-flex"]) {
 }
 check("-webkit-flex is a flex spelling the old prefix sets", longhandIds("flex")?.length === 3 &&
   longhandIds("-webkit-flex")?.length === 3);
+
+// --- The registry a declaration's view enumerates beside the property table: every name it holds
+// is one a declaration answers for, so a name `in` the view is one of the view's own keys.
+for (const name of extraPropertyNames()) {
+  check(`'${name}' is a name a declaration answers`, longhandIds(name) !== null, JSON.stringify(longhandIds(name)));
+}
+check("the registry holds the shorthands that were missing from it",
+  extraPropertyNames().indexOf("transition") >= 0 && extraPropertyNames().indexOf("animation") >= 0 &&
+  extraPropertyNames().indexOf("aspect-ratio") >= 0 && extraPropertyNames().indexOf("border-spacing") >= 0);
+check("the registry holds the spellings of one property",
+  extraPropertyNames().indexOf("word-wrap") >= 0 && extraPropertyNames().indexOf("grid-column-gap") >= 0 &&
+  extraPropertyNames().indexOf("-webkit-flex") >= 0);
+
+// --- A run of a shorthand's longhands spells that shorthand, and the widest set a run covers is
+// found: `border` is not `border-top`, and `grid` is not `grid-template`.
+for (const name of ["transition", "animation", "aspect-ratio", "border-spacing", "border", "border-block",
+  "border-inline", "border-radius", "background", "grid", "place-content", "text-decoration"]) {
+  const ids = longhandIds(name);
+  check(`'${name}' is found by the longhands it covers`, ids !== null && shorthandForLonghands(ids) === name,
+    ids === null ? "no longhands" : String(shorthandForLonghands(ids)));
+}
+// A spelling of one property is no run of a shorthand: `word-wrap` must not rename `overflow-wrap`.
+check("a one-property spelling is no shorthand run",
+  shorthandForLonghands([P.P_OVERFLOW_WRAP]) === null && shorthandForLonghands([P.P_OVERFLOW]) === null);
 
 /** One declaration's compiled values, or the message the parser gave for it. */
 function compiled(prop: string, value: string): Decl[] | string {
