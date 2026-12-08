@@ -10,6 +10,7 @@
 import { plainBytes } from "./bytes.ts";
 import { fetch, Headers, Response } from "./fetch.ts";
 import { Event, MessageEvent } from "./dom.ts";
+import type { EventListener, EventListenerObject, EventListenerOrEventListenerObject } from "./dom.ts";
 
 const CONNECTING = 0;
 const OPEN = 1;
@@ -39,7 +40,7 @@ export class EventSource {
   onmessage: ((event: any) => void) | null = null;
   onerror: ((event: any) => void) | null = null;
 
-  private listeners: { type: string; fn: (event: any) => void }[] = [];
+  private listeners: { type: string; fn: EventListener | null; object: EventListenerObject | null; removed: boolean }[] = [];
   private controller: AbortController | null = null;
   private closed: boolean = false;
   private retry: number = 3000;
@@ -53,15 +54,32 @@ export class EventSource {
     this.connect();
   }
 
-  addEventListener(type: string, listener: any): void {
-    if (listener === null || listener === undefined) return;
-    if (typeof listener === "function") this.listeners.push({ type, fn: listener });
-    else if (typeof listener.handleEvent === "function") this.listeners.push({ type, fn: (e: any) => listener.handleEvent(e) });
+  addEventListener(type: string, listener: EventListenerOrEventListenerObject | null): void {
+    if (listener === null) return;
+    let fn: EventListener | null = null;
+    let object: EventListenerObject | null = null;
+    if (typeof listener === "function") fn = listener;
+    else object = listener;
+    // The same listener twice on a type is kept once, as the DOM has it.
+    for (const entry of this.listeners) {
+      if (entry.type === type && entry.fn === fn && entry.object === object) return;
+    }
+    this.listeners.push({ type, fn, object, removed: false });
   }
 
-  removeEventListener(type: string, listener: any): void {
-    for (let i = this.listeners.length - 1; i >= 0; i--) {
-      if (this.listeners[i].type === type && this.listeners[i].fn === listener) this.listeners.splice(i, 1);
+  removeEventListener(type: string, listener: EventListenerOrEventListenerObject | null): void {
+    if (listener === null) return;
+    for (let i = 0; i < this.listeners.length; i++) {
+      const entry = this.listeners[i];
+      if (entry.type !== type) continue;
+      const same = entry.fn !== null ? entry.fn === listener : entry.object === listener;
+      if (same) {
+        // The flag is what a dispatch already under way reads: a listener removed before its
+        // turn in that dispatch still does not run.
+        entry.removed = true;
+        this.listeners.splice(i, 1);
+        return;
+      }
     }
   }
 
@@ -71,8 +89,15 @@ export class EventSource {
       try { handler.call(this, event); } catch (e) { console.error("Uncaught " + String(e)); }
     }
     for (const l of this.listeners.slice()) {
-      if (l.type !== event.type) continue;
-      try { l.fn.call(this, event); } catch (e) { console.error("Uncaught " + String(e)); }
+      if (l.removed || l.type !== event.type) continue;
+      try {
+        if (l.fn !== null) l.fn.call(this, event);
+        else if (l.object !== null) {
+          // At dispatch, as the DOM has it: a handleEvent added after registration still runs.
+          const handle = l.object.handleEvent;
+          if (typeof handle === "function") handle.call(l.object, event);
+        }
+      } catch (e) { console.error("Uncaught " + String(e)); }
     }
     return true;
   }
