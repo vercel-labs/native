@@ -6322,7 +6322,7 @@ export class Element extends Node {
   click(): void {
     // A disabled control takes neither a click event nor its default action, as in a browser.
     if (inDisabledFormControl(this)) return;
-    dispatchClick(this, () => new MouseEvent("click", { bubbles: true, cancelable: true, composed: true }), false);
+    dispatchClick(this, () => new MouseEvent("click", { bubbles: true, cancelable: true, composed: true }), false, false);
   }
 
   /**
@@ -8360,44 +8360,49 @@ interface ClickActivation {
   changed: boolean;
 }
 
-/** The state a click activates on a checkbox or radio, applied before the click event runs. */
-function preClickActivate(target: Node): ClickActivation | null {
+/** The checkbox or radio a click at `target` activates, or null when it activates none. */
+function activationBox(target: Node): HTMLInputElement | null {
   let n: Node | null = target;
   while (n !== null) {
     if (n instanceof HTMLInputElement) {
       const kind = controlKind(n.type);
-      if (kind === CONTROL_CHECKBOX || kind === CONTROL_RADIO) {
-        const act: ClickActivation = { el: n, checked: n.checked, indeterminate: n.indeterminate, groupPrev: null, changed: false };
-        if (kind === CONTROL_RADIO) {
-          if (!n.checked) {
-            // A radio's click takes the group's checkedness: the one that had it is unchecked
-            // now, so only this radio is left checked.
-            const group: HTMLInputElement[] = [];
-            radioGroup(n, group);
-            for (const o of group) {
-              if (o === n || !o.checked) continue;
-              act.groupPrev = o;
-              o.checked = false;
-            }
-            n.checked = true;
-            act.changed = true;
-          }
-        } else {
-          // A half-checked box goes the rest of the way to checked, and clearing the half state
-          // is a change of its own.
-          const next = n.indeterminate ? true : !n.checked;
-          act.changed = next !== n.checked || n.indeterminate;
-          n.indeterminate = false;
-          n.checked = next;
-        }
-        return act;
-      }
-      return null;
+      return kind === CONTROL_CHECKBOX || kind === CONTROL_RADIO ? n : null;
     }
     if (n instanceof HTMLButtonElement) return null;
     n = n.parentNode;
   }
   return null;
+}
+
+/** The state a click activates on a checkbox or radio, applied before the click event runs. */
+function preClickActivate(target: Node): ClickActivation | null {
+  const box = activationBox(target);
+  if (box === null) return null;
+  const act: ClickActivation = { el: box, checked: box.checked, indeterminate: box.indeterminate, groupPrev: null, changed: false };
+  const kind = controlKind(box.type);
+  if (kind === CONTROL_RADIO) {
+    if (!box.checked) {
+      // A radio's click takes the group's checkedness: the one that had it is unchecked now, so
+      // only this radio is left checked.
+      const group: HTMLInputElement[] = [];
+      radioGroup(box, group);
+      for (const o of group) {
+        if (o === box || !o.checked) continue;
+        act.groupPrev = o;
+        o.checked = false;
+      }
+      box.checked = true;
+      act.changed = true;
+    }
+  } else {
+    // A half-checked box goes the rest of the way to checked, and clearing the half state is a
+    // change of its own.
+    const next = box.indeterminate ? true : !box.checked;
+    act.changed = next !== box.checked || box.indeterminate;
+    box.indeterminate = false;
+    box.checked = next;
+  }
+  return act;
 }
 
 /** The input and change events a completed click activation sends. */
@@ -8417,10 +8422,21 @@ function cancelClickActivation(act: ClickActivation): void {
 }
 
 /**
- * Dispatches a click at `target` and runs what it activates: a checkbox or radio is toggled
- * before the click event, the event is dispatched, and a canceled event puts the toggle back.
+ * Dispatches a click at `target` and runs what it activates. A user's press runs the checkbox or
+ * radio's pre-click activation before the event, as Chrome does. `element.click()` runs no
+ * pre-click steps: the event sees the old state, and the activation behavior that follows it
+ * ticks the box (HTML "fire a synthetic click event", then the element's activation behavior).
  */
-export function dispatchClick(target: Node, makeEvent: () => MouseEvent, user: boolean): boolean {
+export function dispatchClick(target: Node, makeEvent: () => MouseEvent, user: boolean, preActivate = true): boolean {
+  if (!preActivate) {
+    const accepted = dispatch(makeEvent(), target);
+    if (accepted) {
+      const box = activationBox(target);
+      if (box !== null) activateControl(box);
+      else runClickDefault(target, user);
+    }
+    return accepted;
+  }
   const act = preClickActivate(target);
   const accepted = dispatch(makeEvent(), target);
   if (act !== null) {
@@ -14396,7 +14412,9 @@ export class HTMLCanvasElement extends HTMLElement {
     if (this.context2d !== null) this.context2d.resize(this.pixelWidth, this.pixelHeight);
     if (this.contextGL !== null) this.contextGL.resize(this.pixelWidth, this.pixelHeight);
     this.lOwnChanged = true;
-    invalidateLayout(this);
+    // A canvas outside the document has no box in the page to lay out: its size is its bitmap's,
+    // and a page that samples one isn't repainting anything of its own for it.
+    if (this.isConnected) invalidateLayout(this);
   }
 
   setAttribute(name: string, value: string | number | boolean): void {
@@ -14975,6 +14993,11 @@ export class AbstractRange {
   /** The tree the range lives in: the document, a shadow root, or the control's root. */
   get rangeRoot(): Node {
     return document;
+  }
+  /** The text the range covers. The base answers none; a Range overrides this with its text,
+   *  and naming it here keeps the type callable for code that iterates ranges. */
+  toString(): string {
+    return "";
   }
 }
 

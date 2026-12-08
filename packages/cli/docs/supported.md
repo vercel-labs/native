@@ -1007,7 +1007,7 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   `navigator.serviceWorker` is the app's update check when its web app manifest names `update_url`: `getRegistration()`,
   `ready`, `registration.update()` and the browser's `updatefound`/`installing`/`waiting` shape (see [updates.md](updates.md)).
   The window's titlebar can be hidden, inset or transparent (`<meta name="native-window" content="titlebar=…">`,
-  with `min-width`, `min-height` and `resizable=no`); `env(titlebar-area-x/-y/-width/-height)` and `env(safe-area-inset-top)`
+  with `min-width`, `min-height`, `max-width`, `max-height` and `resizable=no`); `env(titlebar-area-x/-y/-width/-height)` and `env(safe-area-inset-top)`
   give the area beside the traffic lights, `navigator.windowControlsOverlay` reports it as `visible` and
   `getTitlebarAreaRect()` with `geometrychange` on a resize, and `app-region: drag`/`no-drag` (also `-webkit-app-region`) marks what drags the window;
   `env()` of any other name takes its fallback.
@@ -1026,9 +1026,13 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   `width`, `height`, `left` and `top`. `window.open()` returns a `WindowProxy` — `closed`, `name`,
   `close()`, `focus()`, `blur()`, `postMessage()` — and `window.opener` and a message's `source` are
   the same kind of handle; a handle reaches the windows the page opened and the window that opened
-  it, and nothing of another window's document. `postMessage` carries JSON data to the window, whose
-  `message` listener gets a `MessageEvent` with `data`, `source` and the app's opaque `"null"`
-  origin. A window has `name`, `close()`, `closed`, `focus()`, `blur()`, `resizeTo()`, `moveTo()`,
+  it, and nothing of another window's document. An `http`, `https` or `mailto` address is another
+  site, which the system's browser or mail client opens from a link or `window.open()` during a
+  user gesture (outside one the call is blocked, and any other scheme is refused); `window.open()`
+  answers a handle, or null under `noopener`/`noreferrer`. `postMessage` carries JSON data to the
+  window, whose `message` listener gets a `MessageEvent` with `data`, `source` and the app's opaque
+  `"null"` origin. A window has `name`, `close()`, `closed`, `focus()`, `blur()`, `resizeTo()`,
+  `moveTo()`, `resizable`, `minWidth`/`minHeight`/`maxWidth`/`maxHeight`,
   `screenX`/`screenY`, `outerWidth`/`outerHeight`, and the Fullscreen API's
   `requestFullscreen()`/`exitFullscreen()` with `document.fullscreenElement` and
   `fullscreenchange`. Its lifecycle events are `focus`, `blur`, `resize`, `move`, `beforeunload`

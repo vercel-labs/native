@@ -22,6 +22,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <string.h>
 #include <math.h>
 #include <fcntl.h>
@@ -204,6 +205,8 @@ static unsigned long g_raster_epoch = 1;
 
 static NSWindow *g_window = nil;
 static NSView *g_view = nil;
+/** A headless run's page size: the frame there is no window to report, defined with the window. */
+static double g_headless_w, g_headless_h;
 /// Whether the window's frames go through the compositor; defined with the window compositing.
 static int window_compositing(void);
 /** Whether a headless run composites every frame into a texture; defined with the compositor. */
@@ -226,6 +229,18 @@ static int g_app_quit = 0;
 static int g_close_approved = 0;
 /** This window's identity: its id, the name it was opened with, and the window that opened it. */
 static int32_t g_win_id = 0, g_opener_id = 0;
+/** Whether the user can resize the window, and its content size limits in CSS px (0 = none).
+ *  A page sets them at run time through window.resizable and window.minWidth & co. */
+static int32_t g_resizable = 1;
+static double g_min_w = 0, g_min_h = 0, g_max_w = 0, g_max_h = 0;
+
+/** A content dimension within the window's limits: a min of 0 is unset, and so is a max of 0. */
+static double clamp_content(double value, double min, double max) {
+  if (min > 0 && value < min) value = min;
+  if (max > 0 && value > max) value = max;
+  return value;
+}
+
 static NSString *g_win_name = @"";
 static NSString *g_win_title = @"";
 /** The pipes to the window that opened this one: fd 3 carries its messages in, fd 4 ours out. */
@@ -9441,13 +9456,19 @@ void host_open(double width, double height, const uint8_t *title, size_t title_l
 
     NSString *opts = str_from(options, options_len);
     NSString *tbStyle = window_option(opts, @"titlebar") ?: @"default";
+    // The resizability and size limits are the state the runtime set while the page mounted
+    // (window.resizable and friends), so a script that changed them before the window opened is
+    // not overridden by the markup it started from.
     NSWindowStyleMask mask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable;
-    if (![window_option(opts, @"resizable") isEqualToString:@"no"]) mask |= NSWindowStyleMaskResizable;
+    if (g_resizable) mask |= NSWindowStyleMaskResizable;
     // Every style but the default draws the page under the titlebar, with the traffic lights over it.
     g_tb_overlay = ![tbStyle isEqualToString:@"default"];
     if (g_tb_overlay) mask |= NSWindowStyleMaskFullSizeContentView;
+    // The opening size stays within the limits the page set, as a later resize would.
+    const double open_w = clamp_content(width, g_min_w, g_max_w);
+    const double open_h = clamp_content(height, g_min_h, g_max_h);
     g_window = [[NativeWindow alloc]
-        initWithContentRect:NSMakeRect(0, 0, width, height)
+        initWithContentRect:NSMakeRect(0, 0, open_w, open_h)
                   styleMask:mask
                     backing:NSBackingStoreBuffered
                       defer:NO];
@@ -9465,9 +9486,12 @@ void host_open(double width, double height, const uint8_t *title, size_t title_l
         g_window.toolbarStyle = NSWindowToolbarStyleUnified;
       }
     }
-    NSString *minW = window_option(opts, @"min-width"), *minH = window_option(opts, @"min-height");
-    if (minW || minH) g_window.contentMinSize = NSMakeSize(minW ? minW.doubleValue : 0, minH ? minH.doubleValue : 0);
-    g_view = [[NativeView alloc] initWithFrame:NSMakeRect(0, 0, width, height)];
+    if (g_min_w > 0 || g_min_h > 0) g_window.contentMinSize = NSMakeSize(g_min_w, g_min_h);
+    if (g_max_w > 0 || g_max_h > 0) {
+      g_window.contentMaxSize = NSMakeSize(g_max_w > 0 ? g_max_w : CGFLOAT_MAX,
+                                           g_max_h > 0 ? g_max_h : CGFLOAT_MAX);
+    }
+    g_view = [[NativeView alloc] initWithFrame:NSMakeRect(0, 0, open_w, open_h)];
     if (window_compositing()) {
       // The view hosts a CAMetalLayer: the compositor draws each frame into its drawable, and
       // AppKit has no backing store of its own to draw a second copy into.
@@ -9717,8 +9741,8 @@ void host_ax_tree(const uint8_t *json, size_t n) {
   }
 }
 
-double host_view_width(void) { return g_view ? g_view.bounds.size.width : 0; }
-double host_view_height(void) { return g_view ? g_view.bounds.size.height : 0; }
+double host_view_width(void) { return g_view ? g_view.bounds.size.width : g_headless_w; }
+double host_view_height(void) { return g_view ? g_view.bounds.size.height : g_headless_h; }
 double host_event_x(void) { return g_ex; }
 double host_event_dx(void) { return g_dx; }
 double host_event_dy(void) { return g_dy; }
@@ -10870,6 +10894,22 @@ static int32_t spawn_window(NSString *route, NSString *name, NSString *features)
   return child_id;
 }
 
+/**
+ * Opens `url` in the user's default application for it: the browser for an address a page opens,
+ * the mail client for a mailto: one. Only a page that asked during a user gesture gets here, and
+ * the runtime refuses every scheme but http, https and mailto before the call. 1 when the system
+ * took the URL, 0 when it did not.
+ */
+int32_t host_open_external(const uint8_t *url, size_t n) {
+  // A run with no window (a headless one: a snapshot, or the WPT runner) has no desktop to open
+  // anything on, and never reaches this call with a gesture of its own.
+  if (g_window == nil) return 0;
+  @autoreleasepool {
+    NSURL *target = [NSURL URLWithString:str_from(url, n)];
+    return target != nil && [[NSWorkspace sharedWorkspace] openURL:target] ? 1 : 0;
+  }
+}
+
 int32_t host_window_open(const uint8_t *url, size_t n, const uint8_t *name, size_t name_len,
                          const uint8_t *features, size_t features_len) {
   @autoreleasepool {
@@ -10892,7 +10932,7 @@ int32_t host_window_open(const uint8_t *url, size_t n, const uint8_t *name, size
 int32_t host_window_id(void) { return g_win_id; }
 
 void host_window_close(int32_t id) {
-  if (id <= 0) {
+  if (id == 0) {
     if (g_window != nil) {
       g_close_approved = 1;
       [g_window close];
@@ -10908,7 +10948,7 @@ void host_window_close(int32_t id) {
 }
 
 void host_window_focus(int32_t id) {
-  if (id <= 0) {
+  if (id == 0) {
     [NSApp activateIgnoringOtherApps:YES];
     if (g_window != nil) [g_window makeKeyAndOrderFront:nil];
     return;
@@ -10926,20 +10966,24 @@ void host_window_blur(void) { [NSApp deactivate]; }
 
 int32_t host_window_closed(void) { return g_closed_child; }
 
-/** A headless run's page size, from the frame the runtime gives the window it doesn't open. */
-static double g_headless_w = 0, g_headless_h = 0;
 
 void host_window_set_frame(double x, double y, double w, double h) {
   if (g_window == nil) {
-    if (w >= 0) g_headless_w = w;
-    if (h >= 0) g_headless_h = h;
+    // A headless run has no window to resize, but it has a frame: the page's size, kept here.
+    // A change to it is the resize event a window would send, so `resizeTo` under NATIVE_STEPS
+    // behaves as it does in a window.
+    const int first = g_headless_w == 0 && g_headless_h == 0;
+    int resized = 0;
+    if (w >= 0) { const double v = clamp_content(w, g_min_w, g_max_w); if (v != g_headless_w) { g_headless_w = v; resized = 1; } }
+    if (h >= 0) { const double v = clamp_content(h, g_min_h, g_max_h); if (v != g_headless_h) { g_headless_h = v; resized = 1; } }
+    if (resized && !first) g_resized = 1;
     return;
   }
   NSRect frame = g_window.frame;
   if (w >= 0 || h >= 0) {
     NSSize content = g_window.contentLayoutRect.size;
-    if (w >= 0) content.width = w;
-    if (h >= 0) content.height = h;
+    if (w >= 0) content.width = clamp_content(w, g_min_w, g_max_w);
+    if (h >= 0) content.height = clamp_content(h, g_min_h, g_max_h);
     frame = [g_window frameRectForContentRect:NSMakeRect(0, 0, content.width, content.height)];
     frame.origin = g_window.frame.origin;
   }
@@ -10958,13 +11002,51 @@ void host_window_set_frame(double x, double y, double w, double h) {
 }
 
 double host_window_frame(int32_t which) {
-  if (g_window == nil) return 0;
+  if (g_window == nil) {
+    if (which == 2) return g_headless_w;
+    if (which == 3) return g_headless_h;
+    return 0;
+  }
   NSRect frame = g_window.frame;
   NSRect visible = g_window.screen != nil ? g_window.screen.visibleFrame : [NSScreen mainScreen].visibleFrame;
   if (which == 0) return frame.origin.x - visible.origin.x;
   if (which == 1) return (visible.origin.y + visible.size.height) - NSMaxY(frame);
   if (which == 2) return frame.size.width;
   return frame.size.height;
+}
+
+int32_t host_window_resizable(void) {
+  if (g_window != nil) return (g_window.styleMask & NSWindowStyleMaskResizable) != 0 ? 1 : 0;
+  return g_resizable;
+}
+
+void host_window_set_resizable(int32_t on) {
+  g_resizable = on != 0;
+  if (g_window == nil) return;
+  // The resizable style is what gives the edge its drag and lights the zoom control; taking it
+  // off leaves resizeTo() free to set any size the page asks for.
+  NSWindowStyleMask mask = g_window.styleMask;
+  if (g_resizable) mask |= NSWindowStyleMaskResizable;
+  else mask &= ~NSWindowStyleMaskResizable;
+  if (mask != g_window.styleMask) g_window.styleMask = mask;
+}
+
+void host_window_set_size_limits(double minW, double minH, double maxW, double maxH) {
+  g_min_w = minW > 0 ? minW : 0;
+  g_min_h = minH > 0 ? minH : 0;
+  g_max_w = maxW > 0 ? maxW : 0;
+  g_max_h = maxH > 0 ? maxH : 0;
+  if (g_window == nil) return;
+  g_window.contentMinSize = NSMakeSize(g_min_w, g_min_h);
+  g_window.contentMaxSize = NSMakeSize(g_max_w > 0 ? g_max_w : CGFLOAT_MAX,
+                                       g_max_h > 0 ? g_max_h : CGFLOAT_MAX);
+}
+
+double host_window_size_limit(int32_t which) {
+  if (which == 0) return g_min_w;
+  if (which == 1) return g_min_h;
+  if (which == 2) return g_max_w;
+  return g_max_h;
 }
 
 void host_window_fullscreen(int32_t on) {
@@ -11266,8 +11348,19 @@ static void headless_live_composite(void);
 /** Whether an unsplittable page may fall back to the grouped chunk walk. */
 static int compositor_grouped_fallback(void);
 
+/** The picture a headless run keeps of its last full frame (see the damage section below). */
+static unsigned char *g_head_pic;
+static int g_head_pic_w, g_head_pic_h;
+static int g_head_pic_damaged;
+static int head_pic_ready(void);
+static void head_pic_capture(double width, double height);
+static void head_pic_patch(double width, double height);
+
 void host_present(double width, double height) {
   if (!g_view) {
+    // The frame just painted is the picture a later damaged frame patches over — unless the run
+    // composites as a window does, in which case the compositor keeps the picture.
+    if (!(headless_live() && window_compositing())) head_pic_capture(width, height);
     headless_live_composite();
     return;
   }
@@ -11321,6 +11414,15 @@ static int backdrop_cache_ready(void) {
  *  the rectangles the frame moved are marked for display. */
 void host_present_region(const uint8_t *rects, size_t n, double width, double height) {
   if (!g_view) {
+    // A frame that moves transforms or opacities presents without damage rects, so the picture a
+    // later damaged frame patches has to be refreshed from this frame's list.
+    if (!(headless_live() && window_compositing())) {
+      if (verify_enabled()) verify_capture_full(width, height);
+      // After a damaged frame the list holds only that damage: composing it over the picture
+      // keeps the rest of the frame, while replacing the picture with it would blank it.
+      if (g_head_pic_damaged) head_pic_patch(width, height);
+      else head_pic_capture(width, height);
+    }
     // A headless run composites its frame the way the window would, whole list and all.
     headless_live_composite();
     return;
@@ -11363,7 +11465,10 @@ void host_present_region(const uint8_t *rects, size_t n, double width, double he
 
 /** Presents only the damaged rectangles: the view keeps the rest of its backing. */
 void host_present_damage(const uint8_t *rects, size_t n, double width, double height) {
-  if (!g_view) return;
+  if (!g_view) {
+    head_pic_patch(width, height);
+    return;
+  }
   present_mark("page-present");
   parse_damage_rects(rects, n);
   // A compositing window patches its chunk list instead of drawing the view's backing.
@@ -11402,6 +11507,68 @@ static void verify_capture_full(double width, double height) {
   g_mac_prev_px = rgba;
   g_mac_prev_w = pw;
   g_mac_prev_h = ph;
+}
+
+// A headless run keeps the picture its last full frame left, so a damaged frame patches it and
+// the snapshot that follows shows the composed frame rather than the damaged regions alone.
+static unsigned char *g_head_pic = NULL;
+static int g_head_pic_w = 0, g_head_pic_h = 0;
+static int g_head_pic_damaged = 0;
+/** Device pixels per CSS px the retained picture is kept at: a headless snapshot's scale. */
+static const double HEAD_PIC_SCALE = 2.0;
+
+static int head_pic_ready(void) { return g_head_pic != NULL; }
+
+static void head_pic_capture(double width, double height) {
+  int pw = (int)ceil(width * HEAD_PIC_SCALE), ph = (int)ceil(height * HEAD_PIC_SCALE);
+  if (pw <= 0 || ph <= 0) return;
+  unsigned char *rgba = NULL;
+  if (!raster_flat_rgba(HEAD_PIC_SCALE, pw, ph, &rgba)) return;
+  free(g_head_pic);
+  g_head_pic = rgba;
+  g_head_pic_w = pw;
+  g_head_pic_h = ph;
+  g_head_pic_damaged = 0;
+}
+
+/** Replays the damaged list over the picture the last full frame left. */
+static void head_pic_patch(double width, double height) {
+  int pw = (int)ceil(width * HEAD_PIC_SCALE), ph = (int)ceil(height * HEAD_PIC_SCALE);
+  if (g_head_pic == NULL || g_head_pic_w != pw || g_head_pic_h != ph) return;
+  CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+  CGContextRef ctx = CGBitmapContextCreate(NULL, (size_t)pw, (size_t)ph, 8, 0, cs,
+                                           (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+  CGColorSpaceRelease(cs);
+  if (ctx == NULL) return;
+  unsigned char *data = CGBitmapContextGetData(ctx);
+  size_t stride = CGBitmapContextGetBytesPerRow(ctx);
+  if (data != NULL) {
+    for (int y = 0; y < ph; y++) {
+      memcpy(data + (size_t)y * stride, g_head_pic + (size_t)y * (size_t)pw * 4u, (size_t)pw * 4u);
+    }
+  }
+  CGContextTranslateCTM(ctx, 0, ph);
+  CGContextScaleCTM(ctx, HEAD_PIC_SCALE, -HEAD_PIC_SCALE);
+  int saved = g_layer_images_on;
+  int saved_region = g_present_region;
+  g_layer_images_on = 0;
+  g_present_region = 1;
+  replay(ctx, width, height);
+  g_present_region = saved_region;
+  g_layer_images_on = saved;
+  CGContextFlush(ctx);
+  if (data != NULL) {
+    unsigned char *next = (unsigned char *)malloc((size_t)pw * 4u * (size_t)ph);
+    if (next != NULL) {
+      for (int y = 0; y < ph; y++) {
+        memcpy(next + (size_t)y * (size_t)pw * 4u, data + (size_t)y * stride, (size_t)pw * 4u);
+      }
+      free(g_head_pic);
+      g_head_pic = next;
+      g_head_pic_damaged = 1;
+    }
+  }
+  CGContextRelease(ctx);
 }
 
 void host_damage_reference(double width, double height) {
@@ -11767,7 +11934,9 @@ static int raster_chunk_rgba(const CompWalkChunk *c, const CompMatrix *m, int cl
   g_replay_limit = (size_t)(c->first + c->count);
   ReplayState st;
   st.depth = 0;
-  st.transforms = c->transforms;
+  // The replay counts a scroll translation out of its snapping (see CMD_TRANSFORM), so the
+  // chunk's own count starts from the transforms that are not scrolls.
+  st.transforms = c->transforms - c->scroll_transforms;
   replay_range(bctx, (size_t)c->first, &st);
   g_replay_limit = saved_limit;
   g_list = saved;
@@ -11965,6 +12134,12 @@ static void win_check_tile_counter(void) {
 int32_t host_damage_can_merge(const uint8_t *serials, size_t n, const uint8_t *rects, size_t m) {
   (void)serials; // the boxes are named; the picture is patched over their rectangles
   (void)rects;
+  // A headless run with no compositor has no window context to patch: it keeps the picture its
+  // last full frame left. A headless run that composites presents through the compositor, as a
+  // window does, and follows the window's rules below.
+  if (g_view == nil && !(headless_live() && window_compositing())) {
+    return head_pic_ready() ? 1 : 0;
+  }
   if (!window_compositing() || n == 0 || m == 0) return 0;
   // The picture holds the last frame at the size it was drawn: a window that changed size has
   // none of this frame's size to patch, and a damaged list painted as a whole frame would show
@@ -11981,6 +12156,14 @@ int32_t host_damage_can_merge(const uint8_t *serials, size_t n, const uint8_t *r
     return mt_stage_picture_ready(g_window_backend, pw, ph);
   }
   if (g_pic_cur < 0 || g_pic_w != pw || g_pic_h != ph) return 0;
+  return 1;
+}
+
+/** Whether the host's display list holds the whole frame: a headless run with no compositor
+ *  patches the picture its last full frame left, and a damaged frame's list holds only its
+ *  regions, so a transform-only frame can't be composited from it. */
+int32_t host_frame_list_whole(void) {
+  if (g_view == nil && !(headless_live() && window_compositing())) return g_head_pic_damaged ? 0 : 1;
   return 1;
 }
 
@@ -12658,6 +12841,13 @@ typedef struct {
 } RasterJob;
 
 #define RASTER_MAX_WORKERS 6
+/** How many rasters run at once by default. Each worker carries its own copy of the runtime's
+ *  thread-local state, so the pool stays small; a second worker takes most of the pool's speedup.
+ *  `NATIVE_RASTER_WORKERS` overrides the count, and 0 keeps every raster on the caller. */
+#define RASTER_POOL_WORKERS 2
+/** How long a worker waits for another batch before it exits: leaving frees the thread-local state
+ *  it caused, and the next batch starts the pool again. */
+#define RASTER_IDLE_MS 2000
 
 static RasterJob g_jobs[COMP_MAX_LAYERS];
 static int g_job_count = 0;
@@ -12681,9 +12871,9 @@ static void win_check_fill_pending(void) {
 static int g_job_next = 0;
 static int g_job_done = 0;
 static int g_job_active = 0;
-static int g_pool_state = 0; // 0 not started, 1 started
-static int g_pool_threads = 0;
-static pthread_t g_pool_threads_handle[RASTER_MAX_WORKERS];
+static int g_job_on_pool = 0;  // the batch in progress is being done by the pool's threads
+static int g_pool_live = 0;    // worker threads that have not exited (guarded by g_job_lock)
+static int g_pool_target = -1; // workers to keep, or -1 before the first batch
 static pthread_mutex_t g_job_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_job_wake = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t g_job_all_done = PTHREAD_COND_INITIALIZER;
@@ -12700,7 +12890,25 @@ static void *raster_worker(void *unused) {
   (void)unused;
   for (;;) {
     pthread_mutex_lock(&g_job_lock);
-    while (g_job_active == 0) pthread_cond_wait(&g_job_wake, &g_job_lock);
+    while (g_job_active == 0) {
+      // No batch is being done: wait for one, and leave once the wait runs out. A thread that
+      // exits takes the runtime state it instantiated on first touch with it.
+      struct timespec until;
+      clock_gettime(CLOCK_REALTIME, &until);
+      until.tv_sec += RASTER_IDLE_MS / 1000;
+      until.tv_nsec += (long)(RASTER_IDLE_MS % 1000) * 1000000L;
+      if (until.tv_nsec >= 1000000000L) {
+        until.tv_sec++;
+        until.tv_nsec -= 1000000000L;
+      }
+      int waited = pthread_cond_timedwait(&g_job_wake, &g_job_lock, &until);
+      if (waited == ETIMEDOUT && g_job_active == 0) {
+        g_pool_live--;
+        if (g_win_stats) fprintf(stderr, "native: raster pool exit live=%d\n", g_pool_live);
+        pthread_mutex_unlock(&g_job_lock);
+        return NULL;
+      }
+    }
     while (g_job_next < g_job_count) {
       int j = g_job_next++;
       pthread_mutex_unlock(&g_job_lock);
@@ -12714,51 +12922,56 @@ static void *raster_worker(void *unused) {
   return NULL;
 }
 
-/** Starts the pool on first use; `NATIVE_RASTER_WORKERS=0` keeps every raster on the main thread. */
-static void start_raster_pool(void) {
-  if (g_pool_state != 0) return;
-  g_pool_state = 1;
+/** How many raster threads to keep, read once from `NATIVE_RASTER_WORKERS`. */
+static int raster_pool_target(void) {
+  if (g_pool_target >= 0) return g_pool_target;
+  int n = RASTER_POOL_WORKERS;
   const char *env = getenv("NATIVE_RASTER_WORKERS");
-  if (env != NULL && strcmp(env, "0") == 0) return;
-  long cores = sysconf(_SC_NPROCESSORS_ONLN);
-  int n = cores > 1 ? (int)cores : 0;
+  if (env != NULL && env[0] != 0) n = atoi(env);
   if (n > RASTER_MAX_WORKERS) n = RASTER_MAX_WORKERS;
-  int started = 0;
-  for (int i = 0; i < n; i++) {
-    if (pthread_create(&g_pool_threads_handle[i], NULL, raster_worker, NULL) != 0) break;
-    started++;
-  }
-  g_pool_threads = started;
+  if (n < 0) n = 0;
+  g_pool_target = n;
+  return n;
 }
 
-/** Rasters a frame's batch of jobs, on the pool when it has threads and inline otherwise, and
- *  returns once every job is done: a frame never goes out with a chunk whose pixels are still
- *  being made. */
-/** Gives the batch to the pool; with no pool threads the jobs run here, since there is nowhere
- *  else for them to run. */
+/** Rasters a frame's batch of jobs, on the pool when it has threads and inline otherwise: the
+ *  frame never goes out with a chunk whose pixels are still being made. */
 static void start_raster_jobs(void) {
-  start_raster_pool();
   if (g_job_count == 0) return;
-  if (g_pool_threads == 0) {
+  g_job_on_pool = 0;
+  int target = raster_pool_target();
+  if (target > 0) {
+    pthread_mutex_lock(&g_job_lock);
+    // Threads that left while idle are started again for this batch.
+    while (g_pool_live < target) {
+      pthread_t thread;
+      if (pthread_create(&thread, NULL, raster_worker, NULL) != 0) break;
+      pthread_detach(thread);
+      g_pool_live++;
+    }
+    if (g_pool_live > 0) {
+      g_job_next = 0;
+      g_job_done = 0;
+      g_job_active = 1;
+      g_job_on_pool = 1;
+      pthread_cond_broadcast(&g_job_wake);
+    }
+    pthread_mutex_unlock(&g_job_lock);
+  }
+  if (!g_job_on_pool) {
     for (int j = 0; j < g_job_count; j++) raster_job(&g_jobs[j]);
     g_job_done = g_job_count;
-    return;
   }
-  pthread_mutex_lock(&g_job_lock);
-  g_job_next = 0;
-  g_job_done = 0;
-  g_job_active = 1;
-  pthread_cond_broadcast(&g_job_wake);
-  pthread_mutex_unlock(&g_job_lock);
 }
 
 /** Waits for the batch to be done, so its pixels can be installed. */
 static void wait_raster_jobs(void) {
-  if (g_job_count == 0 || g_pool_threads == 0) return;
+  if (g_job_count == 0 || !g_job_on_pool) return;
   pthread_mutex_lock(&g_job_lock);
   while (g_job_done < g_job_count) pthread_cond_wait(&g_job_all_done, &g_job_lock);
   // The workers go back to waiting for the next batch instead of polling for this one's end.
   g_job_active = 0;
+  g_job_on_pool = 0;
   pthread_mutex_unlock(&g_job_lock);
 }
 
@@ -13905,7 +14118,7 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
             external,
             raster_ms, chunked ? 0 : 1, chunked ? 0 : comp_walk_failure(),
             chunked ? -1 : comp_walk_failure_at(), chunked ? -1 : comp_walk_failure_kind(),
-            full_chunks, flat_ms, chunked ? 0.0 : g_flat_replay_ms, g_pool_threads,
+            full_chunks, flat_ms, chunked ? 0.0 : g_flat_replay_ms, g_pool_live,
             g_win_empty_tiles);
     if (mask_groups > 0) {
       fprintf(stderr, "native: composite masks=%d groups=%d\n", mask_groups, g_mask_group_count);
@@ -14075,7 +14288,35 @@ static int32_t snapshot_to(const uint8_t *path, size_t path_len, double width, d
       }
       // No Metal device, or a frame the walk can't express: the cached rasters below.
     }
-    replay(ctx, width, height);
+    int drew_picture = 0;
+    if (!cached && g_head_pic_damaged && g_head_pic != NULL &&
+        g_head_pic_w == (int)(width * HEAD_PIC_SCALE) &&
+        g_head_pic_h == (int)(height * HEAD_PIC_SCALE)) {
+      // The last frame was damage-limited: the host's kept picture is the frame, not the list.
+      CGColorSpaceRef cs2 = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+      CGDataProviderRef prov = CGDataProviderCreateWithData(NULL, g_head_pic,
+                                                           (size_t)g_head_pic_w * 4u * (size_t)g_head_pic_h,
+                                                           NULL);
+      CGImageRef img = prov != NULL
+          ? CGImageCreate((size_t)g_head_pic_w, (size_t)g_head_pic_h, 8, 32,
+                          (size_t)g_head_pic_w * 4u, cs2, kCGImageAlphaPremultipliedLast, prov,
+                          NULL, false, kCGRenderingIntentDefault)
+          : NULL;
+      CGColorSpaceRelease(cs2);
+      if (img != NULL) {
+        CGContextSaveGState(ctx);
+        // A y-down context draws an image upside down unless it is flipped about its own rect.
+        CGContextTranslateCTM(ctx, 0, height);
+        CGContextScaleCTM(ctx, 1, -1);
+        CGContextSetBlendMode(ctx, kCGBlendModeCopy);
+        CGContextDrawImage(ctx, CGRectMake(0, 0, width, height), img);
+        CGContextRestoreGState(ctx);
+        drew_picture = 1;
+        CGImageRelease(img);
+      }
+      if (prov != NULL) CGDataProviderRelease(prov);
+    }
+    if (!drew_picture) replay(ctx, width, height);
     g_layer_images_on = saved_cached;
     NSString *pathStr = str_from(path, path_len);
     if ([pathStr hasSuffix:@".rgba"]) {

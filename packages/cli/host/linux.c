@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <setjmp.h>
+#include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1746,6 +1747,17 @@ static double g_win_w = 0, g_win_h = 0;
 static char g_title[512] = "";
 /** This window's id: a headless run starts the first one, or the id its env names. */
 static int32_t g_win_id = 1;
+/** Whether the user could resize the window, and its content size limits in CSS px (0 = none).
+ *  There is no window here, so these are the state a page sets and reads back. */
+static int32_t g_resizable = 1;
+static double g_min_w = 0, g_min_h = 0, g_max_w = 0, g_max_h = 0;
+
+/** A content dimension within the window's limits: a min of 0 is unset, and so is a max of 0. */
+static double clamp_content(double value, double min, double max) {
+  if (min > 0 && value < min) value = min;
+  if (max > 0 && value > max) value = max;
+  return value;
+}
 
 /** The page's title, which is what the accessibility tree calls the application. */
 static char g_ax_title[256] = "native";
@@ -1766,8 +1778,8 @@ void host_open(double width, double height, const uint8_t *title, size_t title_l
   g_title[title_len] = '\0';
   const char *id = getenv("NATIVE_WINDOW_ID");
   if (id != NULL) g_win_id = (int32_t)strtol(id, NULL, 10);
-  g_view_w = g_win_w = width;
-  g_view_h = g_win_h = height;
+  g_view_w = g_win_w = clamp_content(width, g_min_w, g_max_w);
+  g_view_h = g_win_h = clamp_content(height, g_min_h, g_max_h);
   ax_set_title(title, title_len);
   // The application joins the accessibility bus now, so a client can find it before the page is
   // built; its one child, the document, arrives when a client first asks for the tree.
@@ -1842,7 +1854,16 @@ void host_event_text(void *receive) { (void)receive; }
 int32_t host_composition_phase(void) { return -1; }
 void host_composition_text(void *receive) { (void)receive; }
 void host_composition_rect(double x, double y, double w, double h) { (void)x; (void)y; (void)w; (void)h; }
-void host_target_text(void *receive) { (void)receive; }
+/**
+ * The text fragment the app was opened with, from NATIVE_TARGET_TEXT: the value a URL's
+ * #:~:text= directive carries, which ::target-text paints. An app opened without one says so by
+ * answering nothing.
+ */
+void host_target_text(str_cb cb) {
+  const char *t = getenv("NATIVE_TARGET_TEXT");
+  if (t == NULL || t[0] == '\0') return;
+  cb((const uint8_t *)t, strlen(t));
+}
 void host_set_cursor(int32_t cursor) { (void)cursor; }
 
 static void clear_glyph_paths(void);
@@ -1998,6 +2019,28 @@ void host_menu_spec(window_text_cb cb) {
   cb((const uint8_t *)spec, strlen(spec));
 }
 
+/**
+ * Opens `url` with the desktop's handler, as a page opening another site in the browser does. This
+ * host has no display of its own: without one, and in a headless run that never gets here, the
+ * caller records the call instead. 1 when `xdg-open` started, 0 when it could not.
+ */
+int32_t host_open_external(const uint8_t *url, size_t n) {
+  if (getenv("DISPLAY") == NULL && getenv("WAYLAND_DISPLAY") == NULL) return 0;
+  char *target = (char *)malloc(n + 1);
+  if (target == NULL) return 0;
+  memcpy(target, url, n);
+  target[n] = '\0';
+  extern char **environ;
+  char *argv[3];
+  argv[0] = (char *)"xdg-open";
+  argv[1] = target;
+  argv[2] = NULL;
+  pid_t pid = 0;
+  int rc = posix_spawnp(&pid, "xdg-open", NULL, NULL, argv, environ);
+  free(target);
+  return rc == 0 ? 1 : 0;
+}
+
 /** A window this one opens is recorded rather than started: there is no process to run here, so
  *  the handle reports what a browser's would (its name, that it is open) and messages to it go
  *  nowhere. A name that is already open is focused and answered with its id, as a browser reuses
@@ -2028,7 +2071,7 @@ int32_t host_window_open(const uint8_t *url, size_t n, const uint8_t *name, size
 int32_t host_window_id(void) { return g_win_id; }
 
 void host_window_close(int32_t id) {
-  if (id <= 0) {
+  if (id == 0) {
     // Closing this window ends the app when it is the only one, as on the desktop.
     queue_event(EV_QUIT);
     return;
@@ -2054,8 +2097,14 @@ void host_window_set_frame(double x, double y, double w, double h) {
   int moved = 0, resized = 0;
   if (x >= 0 && x != g_win_x) { g_win_x = x; moved = 1; }
   if (y >= 0 && y != g_win_y) { g_win_y = y; moved = 1; }
-  if (w >= 0 && w != g_win_w) { g_view_w = g_win_w = w; resized = 1; }
-  if (h >= 0 && h != g_win_h) { g_view_h = g_win_h = h; resized = 1; }
+  if (w >= 0) {
+    double wanted = clamp_content(w, g_min_w, g_max_w);
+    if (wanted != g_win_w) { g_view_w = g_win_w = wanted; resized = 1; }
+  }
+  if (h >= 0) {
+    double wanted = clamp_content(h, g_min_h, g_max_h);
+    if (wanted != g_win_h) { g_view_h = g_win_h = wanted; resized = 1; }
+  }
   if (first) return;
   if (moved) queue_event(EV_WINDOWMOVE);
   if (resized) queue_event(EV_RESIZE);
@@ -2063,6 +2112,21 @@ void host_window_set_frame(double x, double y, double w, double h) {
 
 double host_window_frame(int32_t which) {
   return which == 0 ? g_win_x : which == 1 ? g_win_y : which == 2 ? g_win_w : g_win_h;
+}
+
+int32_t host_window_resizable(void) { return g_resizable; }
+
+void host_window_set_resizable(int32_t on) { g_resizable = on != 0; }
+
+void host_window_set_size_limits(double minW, double minH, double maxW, double maxH) {
+  g_min_w = minW > 0 ? minW : 0;
+  g_min_h = minH > 0 ? minH : 0;
+  g_max_w = maxW > 0 ? maxW : 0;
+  g_max_h = maxH > 0 ? maxH : 0;
+}
+
+double host_window_size_limit(int32_t which) {
+  return which == 0 ? g_min_w : which == 1 ? g_min_h : which == 2 ? g_max_w : g_max_h;
 }
 
 void host_window_fullscreen(int32_t on) {
@@ -3098,30 +3162,45 @@ void host_damage_begin(uint32_t background, const uint8_t *rects, size_t n) {
 
 static void verify_capture_full(double width, double height);
 static int verify_enabled(void);
+/** The picture the last full frame left, for a damaged frame to patch (see the damage section). */
+static cairo_surface_t *g_pic;
+static int g_pic_damaged;
+/** Device pixels per CSS px the retained picture is kept at: a headless snapshot's scale. */
+static const double PICTURE_SCALE = 2.0;
+static void picture_keep_full(double width, double height);
+static void picture_patch_damaged(double width, double height);
+static int picture_ready(void);
 
-/** The headless host has no window: presenting only keeps the verification's previous frame. */
+/** The headless host has no window: presenting keeps the verification's previous frame and the
+ *  picture a later damaged frame patches over. */
 void host_present(double width, double height) {
   if (verify_enabled()) verify_capture_full(width, height);
+  picture_keep_full(width, height);
 }
 
-/** The headless host has no compositor, so damage-limited frames reach it as flat lists. */
+/** The headless host has no compositor, but it keeps the picture of its last full frame, so a
+ *  damage-limited frame still patches instead of painting the page again. */
 int32_t host_compositor_on(void) { return 0; }
 
-/** The headless host has no retained window: a composite frame's display list is only replayed
- *  into a snapshot, which replays the whole list anyway. */
+/** A frame that moves transforms or opacities presents without damage rects, so the picture a
+ *  later damaged frame patches is refreshed from this frame's list. */
 void host_present_region(const uint8_t *rects, size_t n, double width, double height) {
   (void)rects;
   (void)n;
-  (void)width;
-  (void)height;
+  if (verify_enabled()) verify_capture_full(width, height);
+  // A frame that follows a damaged one holds only that damage's commands: replacing the picture
+  // with them would blank everything outside the damage. Composing them over the picture keeps
+  // it whole, and carries the edits the frame made to those commands.
+  if (g_pic_damaged) picture_patch_damaged(width, height);
+  else picture_keep_full(width, height);
 }
 
-/** The headless host has no window: the damaged list is only ever replayed into a snapshot. */
+/** Composes a damaged list over the picture the last full frame left, so the next snapshot shows
+ *  the whole frame rather than the damaged regions alone. */
 void host_present_damage(const uint8_t *rects, size_t n, double width, double height) {
   (void)rects;
   (void)n;
-  (void)width;
-  (void)height;
+  picture_patch_damaged(width, height);
 }
 
 /** The number of layers the last frame recorded. */
@@ -4818,6 +4897,8 @@ typedef struct {
   int saved[1024];
   int depth;
   int transforms;
+  /** CMD_CLIP_* states open (the root scroll transform is not a clip). */
+  int clips;
 } Replay;
 
 static size_t replay_effect(Replay *r, size_t i);
@@ -5748,6 +5829,58 @@ static void set_fill_alpha(cairo_t *cr, uint32_t c, double alpha) {
 static void canvas_paint(cairo_t *cr, const Cmd *c);
 
 /**
+ * Composites a square translucent fill itself instead of leaving it to Cairo. Cairo turns the
+ * source into 8-bit premultiplied before blending, so 125 at alpha 38 becomes floor(18.63)=18 and
+ * over white lands on 235 where Chrome rounds 125*38/255 + 255*217/255 to 236. Blend the target's
+ * bytes with that one rounding. Only a whole-pixel, unclipped, unrotated rectangle on the context's
+ * own opaque target qualifies; opaque fills, clips, groups, masks, rounded corners and fractional
+ * edges keep Cairo's path. The target is premultiplied BGRA, so the usual over formula is the
+ * premultiplied one and stays correct if the target is a transparent layer.
+ */
+static int blend_translucent_rect(Replay *r, Box b, uint32_t color) {
+  if (r->cr == NULL || r->surface == NULL || b.w <= 0 || b.h <= 0) return 0;
+  if (cairo_get_group_target(r->cr) != r->surface) return 0;
+  if (cairo_image_surface_get_format(r->surface) != CAIRO_FORMAT_ARGB32) return 0;
+  cairo_matrix_t m;
+  cairo_get_matrix(r->cr, &m);
+  if (!axis_aligned(&m)) return 0;
+  double x0 = b.x, y0 = b.y, x1 = b.x + b.w, y1 = b.y + b.h;
+  cairo_user_to_device(r->cr, &x0, &y0);
+  cairo_user_to_device(r->cr, &x1, &y1);
+  if (x1 < x0) { double t = x0; x0 = x1; x1 = t; }
+  if (y1 < y0) { double t = y0; y0 = y1; y1 = t; }
+  if (fabs(x0 - round(x0)) > 1e-6 || fabs(y0 - round(y0)) > 1e-6 ||
+      fabs(x1 - round(x1)) > 1e-6 || fabs(y1 - round(y1)) > 1e-6) return 0;
+  int left = (int)round(x0), top = (int)round(y0);
+  int right = (int)round(x1), bottom = (int)round(y1);
+  if (left < 0) left = 0;
+  if (top < 0) top = 0;
+  if (right > cairo_image_surface_get_width(r->surface)) right = cairo_image_surface_get_width(r->surface);
+  if (bottom > cairo_image_surface_get_height(r->surface)) bottom = cairo_image_surface_get_height(r->surface);
+  if (right <= left || bottom <= top) return 1;
+  ensure_channels();
+  cairo_surface_flush(r->surface);
+  unsigned char *data = cairo_image_surface_get_data(r->surface);
+  if (data == NULL) return 0;
+  const size_t stride = (size_t)cairo_image_surface_get_stride(r->surface);
+  const unsigned a = color & 255u, ia = 255u - a;
+  const unsigned sr = (color >> 24) & 255u, sg = (color >> 16) & 255u, sb = (color >> 8) & 255u;
+  const int R = g_ch_r, G = g_ch_g, B = g_ch_b, A = g_ch_a;
+  for (int y = top; y < bottom; y++) {
+    unsigned char *row = data + (size_t)y * stride;
+    for (int x = left; x < right; x++) {
+      unsigned char *px = row + (size_t)x * 4;
+      px[R] = (unsigned char)((sr * a + px[R] * ia + 127u) / 255u);
+      px[G] = (unsigned char)((sg * a + px[G] * ia + 127u) / 255u);
+      px[B] = (unsigned char)((sb * a + px[B] * ia + 127u) / 255u);
+      px[A] = (unsigned char)((a * 255u + px[A] * ia + 127u) / 255u);
+    }
+  }
+  cairo_surface_mark_dirty_rectangle(r->surface, left, top, right - left, bottom - top);
+  return 1;
+}
+
+/**
  * Replays the list from `i` into the replay's target, stopping at the command that closes the
  * layer this range belongs to. Returns the index of that command, or the end of the list.
  */
@@ -5788,6 +5921,11 @@ static size_t replay_range(Replay *r, size_t i) {
       continue;
     }
     if (c->kind == CMD_FILL) {
+      const uint32_t alpha = c->color & 255u;
+      if (c->radius <= 0 && alpha > 0 && alpha < 255 && r->clips == 0) {
+        Box b = snapped_for_ctm(cr, c->x, c->y, c->w, c->h, r->transforms > 0);
+        if (blend_translucent_rect(r, b, c->color)) continue;
+      }
       set_fill(cr, c->color);
       if (c->radius > 0) {
         Box b = snapped_for_ctm(cr, c->x, c->y, c->w, c->h, r->transforms > 0);
@@ -5818,7 +5956,7 @@ static size_t replay_range(Replay *r, size_t i) {
       paint_inset_shadow(r, c);
     } else if (c->kind == CMD_CLIP_ELLIPSE) {
       cairo_save(cr);
-      if (r->depth < 1024) r->saved[r->depth++] = 0;
+      if (r->depth < 1024) { r->saved[r->depth++] = 2; r->clips++; }
       cairo_new_path(cr);
       if (c->p2 > 0 && c->p3 > 0) {
         cairo_save(cr);
@@ -5834,7 +5972,7 @@ static size_t replay_range(Replay *r, size_t i) {
       }
     } else if (c->kind == CMD_CLIP_SHAPE) {
       cairo_save(cr);
-      if (r->depth < 1024) r->saved[r->depth++] = 0;
+      if (r->depth < 1024) { r->saved[r->depth++] = 2; r->clips++; }
       cairo_new_path(cr);
       poly_path(cr, c->text, 0, 0);
       cairo_set_fill_rule(cr, c->p0 != 0 ? CAIRO_FILL_RULE_EVEN_ODD : CAIRO_FILL_RULE_WINDING);
@@ -5842,7 +5980,7 @@ static size_t replay_range(Replay *r, size_t i) {
       cairo_set_fill_rule(cr, CAIRO_FILL_RULE_WINDING);
     } else if (c->kind == CMD_CLIP_ROUND) {
       cairo_save(cr);
-      if (r->depth < 1024) r->saved[r->depth++] = 0;
+      if (r->depth < 1024) { r->saved[r->depth++] = 2; r->clips++; }
       cairo_new_path(cr);
       round_path(cr, c->x, c->y, c->w, c->h, c->r);
       cairo_clip(cr);
@@ -5919,13 +6057,13 @@ static size_t replay_range(Replay *r, size_t i) {
       cairo_fill(cr);
     } else if (c->kind == CMD_CLIP_POLY) {
       cairo_save(cr);
-      if (r->depth < 1024) r->saved[r->depth++] = 0;
+      if (r->depth < 1024) { r->saved[r->depth++] = 2; r->clips++; }
       cairo_new_path(cr);
       poly_path(cr, c->text, r->transforms > 0, 1);
       cairo_clip(cr);
     } else if (c->kind == CMD_CLIP) {
       cairo_save(cr);
-      if (r->depth < 1024) r->saved[r->depth++] = 0;
+      if (r->depth < 1024) { r->saved[r->depth++] = 2; r->clips++; }
       // Clips without a radius are snapped along with the fills they contain: a clip edge that
       // falls mid-pixel would otherwise let the antialiased remainder of a rounded fill through.
       Box clip = c->radius > 0 ? (Box){c->x, c->y, c->w, c->h}
@@ -5960,7 +6098,11 @@ static size_t replay_range(Replay *r, size_t i) {
         cairo_clip(cr);
       }
     } else if (c->kind == CMD_UNCLIP) {
-      if (r->depth > 0 && r->saved[--r->depth]) r->transforms--;
+      if (r->depth > 0) {
+        const int state = r->saved[--r->depth];
+        if (state == 1) r->transforms--;
+        else if (state == 2) r->clips--;
+      }
       cairo_restore(cr);
     } else if (c->kind == CMD_IMAGE) {
       cairo_surface_t *surf = image_surface(c->image);
@@ -6053,6 +6195,7 @@ static void replay(Replay *r, cairo_t *cr, cairo_surface_t *surface, double widt
   r->surface = surface;
   cairo_get_matrix(cr, &r->base);
   const int region = g_present_region && g_damage_count > 0;
+  r->clips = region;
   if (region) {
     cairo_save(cr);
     cairo_new_path(cr);
@@ -6126,6 +6269,80 @@ static cairo_surface_t *damage_raster(double width, double height) {
   return surface;
 }
 
+// ---------------------------------------------------------------------------
+// The retained picture
+//
+// A host without a compositor still presents a frame: the picture the last full frame left is
+// kept when a damaged frame asks for it, the damaged list is replayed over a copy of it, and a
+// snapshot that follows shows that composed frame rather than the damaged regions alone.
+
+static int picture_ready(void) { return g_pic != NULL; }
+
+static void picture_keep_full(double width, double height) {
+  int pw = (int)ceil(width * PICTURE_SCALE), ph = (int)ceil(height * PICTURE_SCALE);
+  if (pw <= 0 || ph <= 0 || pw > 16384 || ph > 16384) return;
+  // Replay into the picture already kept when it is the right size: the frame paints the page
+  // background over every pixel, so the old picture is fully replaced, and a second window-sized
+  // surface for one frame would double the host's peak (30 MB for an 800x2400 page at 2x).
+  cairo_surface_t *surface = g_pic;
+  if (surface == NULL || cairo_image_surface_get_width(surface) != pw ||
+      cairo_image_surface_get_height(surface) != ph) {
+    surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, pw, ph);
+    if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
+      cairo_surface_destroy(surface);
+      return;
+    }
+    if (g_pic != NULL) cairo_surface_destroy(g_pic);
+    g_pic = surface;
+  }
+  cairo_t *cr = cairo_create(surface);
+  if (cairo_status(cr) != CAIRO_STATUS_SUCCESS) {
+    cairo_destroy(cr);
+    return;
+  }
+  // The same replay a snapshot takes, so the picture is the frame the paint recorded.
+  double saved = g_scale;
+  cairo_scale(cr, PICTURE_SCALE, PICTURE_SCALE);
+  g_scale = PICTURE_SCALE;
+  Replay r;
+  replay(&r, cr, surface, width, height);
+  g_scale = saved;
+  cairo_destroy(cr);
+  cairo_surface_flush(surface);
+  g_pic = surface;
+  g_pic_damaged = 0;
+}
+
+static void picture_patch_damaged(double width, double height) {
+  int want_w = (int)ceil(width * PICTURE_SCALE), want_h = (int)ceil(height * PICTURE_SCALE);
+  if (g_pic == NULL) return;
+  if (cairo_image_surface_get_width(g_pic) != want_w ||
+      cairo_image_surface_get_height(g_pic) != want_h) return;
+  // The damage is replayed straight over the picture kept from the last frame, in place: the
+  // damaged list holds only the damaged commands, under their clip and with no background fill,
+  // so every pixel it does not draw keeps the previous frame's value. A copy of the whole
+  // picture would double the host's peak.
+  cairo_surface_t *next = g_pic;
+  cairo_t *cr = cairo_create(next);
+  if (cairo_status(cr) != CAIRO_STATUS_SUCCESS) {
+    cairo_destroy(cr);
+    return;
+  }
+  double saved = g_scale;
+  LayerRaster *saved_rasters = g_rasters;
+  g_rasters = NULL;
+  cairo_scale(cr, PICTURE_SCALE, PICTURE_SCALE);
+  g_scale = PICTURE_SCALE;
+  Replay r;
+  replay(&r, cr, next, width, height);
+  g_scale = saved;
+  g_rasters = saved_rasters;
+  cairo_destroy(cr);
+  cairo_surface_flush(next);
+  g_pic = next;
+  g_pic_damaged = 1;
+}
+
 /** Keeps a full frame's pixels as the base a later damaged frame is replayed over. */
 static void verify_capture_full(double width, double height) {
   cairo_surface_t *surface = damage_raster(width, height);
@@ -6158,11 +6375,16 @@ void host_damage_reference(double width, double height) {
   cairo_surface_destroy(surface);
 }
 
-/** No chunked compositor on this host: a damaged frame paints fully instead of patching. */
+/** A damaged frame patches the picture the last full frame left; the first one after a full
+ *  frame asks for that picture to be kept, and the full paint it gets takes it. */
 int32_t host_damage_can_merge(const uint8_t *serials, size_t n, const uint8_t *rects, size_t m) {
   (void)serials; (void)n; (void)rects; (void)m;
-  return 0;
+  return picture_ready() ? 1 : 0;
 }
+
+/** A damaged frame's list holds only its regions: a transform-only frame can't be composited
+ *  from it, and paints what it moved over the picture instead. */
+int32_t host_frame_list_whole(void) { return g_pic_damaged ? 0 : 1; }
 
 int32_t host_verify_damage(const uint8_t *rects, size_t n, double width, double height) {
   parse_damage_rects(rects, n);
@@ -8130,7 +8352,8 @@ static int render_walk(CompWalk *w, double scale, int pw, int ph, cairo_surface_
       r.cr = cr;
       r.surface = full;
       r.base = cm;
-      r.transforms = c->transforms;
+      // The replay counts a scroll translation out of its snapping (see CMD_TRANSFORM).
+      r.transforms = c->transforms - c->scroll_transforms;
       ensure_channels();
       replay_range(&r, (size_t)c->first);
       g_replay_limit = saved_limit;
@@ -8267,6 +8490,34 @@ int32_t host_snapshot_composited(const uint8_t *path, size_t path_len, double wi
   if (fw > 16384 || fh > 16384) return 0;
   int pw = (int)fw, ph = (int)fh;
   if (pw <= 0 || ph <= 0) return 0;
+  // The last frame was damage-limited: the host's kept picture is the whole frame, and the list
+  // holds only the damaged commands, so a chunked or flat replay of it would lose the rest.
+  if (g_pic_damaged && g_pic != NULL &&
+      cairo_image_surface_get_width(g_pic) == (int)ceil(width * PICTURE_SCALE) &&
+      cairo_image_surface_get_height(g_pic) == (int)ceil(height * PICTURE_SCALE)) {
+    cairo_surface_t *surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, pw, ph);
+    if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
+      cairo_surface_destroy(surface);
+      return 0;
+    }
+    cairo_t *cr = cairo_create(surface);
+    if (cairo_status(cr) == CAIRO_STATUS_SUCCESS) {
+      // The picture is the frame at the snapshot scale, so drawing it one to one is exact.
+      cairo_scale(cr, scale / PICTURE_SCALE, scale / PICTURE_SCALE);
+      cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+      cairo_set_source_surface(cr, g_pic, 0, 0);
+      cairo_paint(cr);
+    }
+    cairo_destroy(cr);
+    cairo_surface_flush(surface);
+    char name[4096];
+    memcpy(name, path, path_len);
+    name[path_len] = '\0';
+    int ok = path_len >= 5 && memcmp(name + path_len - 5, ".rgba", 5) == 0
+        ? snapshot_write_rgba(name, surface) : snapshot_write_png(name, surface);
+    cairo_surface_destroy(surface);
+    return ok ? 1 : 0;
+  }
   cairo_surface_t *surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, pw, ph);
   if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
     cairo_surface_destroy(surface);
@@ -8331,7 +8582,21 @@ int32_t host_snapshot(const uint8_t *path, size_t path_len, double width, double
     return 0;
   }
   cairo_t *cr = cairo_create(surface);
-  if (cairo_status(cr) == CAIRO_STATUS_SUCCESS) {
+  int drew_picture = 0;
+  if (g_pic_damaged && g_pic != NULL &&
+      cairo_image_surface_get_width(g_pic) == (int)ceil(width * PICTURE_SCALE) &&
+      cairo_image_surface_get_height(g_pic) == (int)ceil(height * PICTURE_SCALE)) {
+    // The last frame was damage-limited: the host's kept picture is the frame, not the list.
+    cairo_save(cr);
+    cairo_identity_matrix(cr);
+    cairo_scale(cr, scale / PICTURE_SCALE, scale / PICTURE_SCALE);
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+    cairo_set_source_surface(cr, g_pic, 0, 0);
+    cairo_paint(cr);
+    cairo_restore(cr);
+    drew_picture = 1;
+  }
+  if (!drew_picture && cairo_status(cr) == CAIRO_STATUS_SUCCESS) {
     cairo_scale(cr, scale, scale);
     // The replay rounds text baselines and raster tiles to the bitmap's pixels, so it needs the
     // scale the bitmap is drawn at.

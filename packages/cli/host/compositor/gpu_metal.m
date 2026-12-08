@@ -606,9 +606,9 @@ int gpu_metal_draw_scene(GpuMetal *m, const GpuScene *scene, int target, int pw,
     // the scene's arrays means the scene is inconsistent: encode nothing, and the frame takes the
     // existing replay, rather than reading a draw the builder never filled in.
     if (draw->kind != GPU_BATCH_QUAD && draw->kind != GPU_BATCH_GRADIENT &&
-        draw->kind != GPU_BATCH_POLY && draw->kind != GPU_BATCH_SHADOW &&
-        draw->kind != GPU_BATCH_GLYPH_MONO && draw->kind != GPU_BATCH_GLYPH_COLOR &&
-        draw->kind != GPU_BATCH_IMAGE) {
+        draw->kind != GPU_BATCH_POLY && draw->kind != GPU_BATCH_IMAGE &&
+        draw->kind != GPU_BATCH_SHADOW && draw->kind != GPU_BATCH_GLYPH_MONO &&
+        draw->kind != GPU_BATCH_GLYPH_COLOR) {
       [enc endEncoding];
       return 0;
     }
@@ -915,8 +915,7 @@ int gpu_metal_end_frame(GpuMetal *m) {
     }
     fprintf(stderr, "native: gpu_raster: draws=%d instances=%d fallbacks=%d tracked=%d atlas_pages=%d cpu_ms=%.2f gpu_ms=%.2f\n",
             m->lastStatsDraws, m->lastStatsInstances, m->lastStatsFallbacks, m->lastStatsTracked,
-            m->atlasPages,
-            m->lastCpuMs, gpuMs);
+            m->atlasPages, m->lastCpuMs, gpuMs);
   }
   return 1;
 }
@@ -928,10 +927,34 @@ void gpu_metal_wait_texture(GpuMetal *m, int tex) {
   [m->readers removeObjectForKey:@(tex)];
 }
 
+/** Drops the fallback-cache entries this frame inserted or reused, then evicts the cold ones.
+ *  A cancelled frame submits no command buffer, and begin_frame waited for every earlier frame's
+ *  command buffer, so no GPU work samples any of these textures. Without this, a page whose scene
+ *  keeps cancelling (a keyless canvas or video chunk late in the build) inserts new textures on
+ *  every frame and never reaches end_frame — the only eviction — so the cache grows without
+ *  bound and can exhaust the shared texture slots. */
+void gpu_metal_fallback_cancel_frame(GpuMetal *m) {
+  if (m == NULL) return;
+  for (NSUInteger i = 0; i < m->fbUsed.count;) {
+    if (m->fbUsed[i].unsignedLongLongValue == m->frameSeq) {
+      gpu_fallback_remove(m, i);
+      continue;
+    }
+    i++;
+  }
+  gpu_metal_fallback_end_frame(m);
+}
+
+void gpu_metal_fallback_stats(GpuMetal *m, int *entries, size_t *bytes) {
+  if (entries != NULL) *entries = m == NULL ? 0 : (int)m->fbKey.count;
+  if (bytes != NULL) *bytes = m == NULL ? 0 : m->fbBytes;
+}
+
 void gpu_metal_cancel_frame(GpuMetal *m) {
   if (m == NULL || !m->frameOpen) return;
   m->frameOpen = NO;
   m->lastCommandBuffer = nil;
+  gpu_metal_fallback_cancel_frame(m);
   dispatch_semaphore_signal(m->inFlight);
 }
 

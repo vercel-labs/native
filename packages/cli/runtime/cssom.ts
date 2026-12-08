@@ -1264,7 +1264,7 @@ export class StyleDeclaration {
     }
     // The old webkit flex spellings read back the standard property's value.
     const lower = written.toLowerCase();
-    const prop = P.WEBKIT_FLEX_ALIASES.has(lower) ? lower.slice("-webkit-".length) : lower;
+    const prop = P.WEBKIT_ALIASES.has(lower) ? lower.slice("-webkit-".length) : lower;
     const ids = shorthandIds(prop);
     if (ids !== null) return this.shorthand(prop, ids);
     const logicalCorner = LOGICAL_CORNER_NAMES.indexOf(prop);
@@ -1356,7 +1356,7 @@ export class StyleDeclaration {
     // A custom property name is case-sensitive and may be written with escapes; every other
     // property name isn't.
     let prop = written.startsWith("--") ? customPropertyName(written) ?? "" : written.toLowerCase();
-    if (P.WEBKIT_FLEX_ALIASES.has(prop)) prop = prop.slice("-webkit-".length);
+    if (P.WEBKIT_ALIASES.has(prop)) prop = prop.slice("-webkit-".length);
     if (prop === "") return;
     const raw = value === null ? "" : String(value);
     const text = raw.trim();
@@ -1374,7 +1374,7 @@ export class StyleDeclaration {
     if (this.computed) return "";
     const written = name.trim();
     let prop = written.startsWith("--") ? customPropertyName(written) ?? "" : written.toLowerCase();
-    if (P.WEBKIT_FLEX_ALIASES.has(prop)) prop = prop.slice("-webkit-".length);
+    if (P.WEBKIT_ALIASES.has(prop)) prop = prop.slice("-webkit-".length);
     if (prop === "") return "";
     const old = this.getPropertyValue(prop);
     if (prop.startsWith("--")) {
@@ -3019,7 +3019,10 @@ function namedProperty(key: string): string | null {
   if (key === "cssFloat") name = "float";
   else if (key.startsWith("--")) name = key;
   else {
-    const dashed = /[A-Z]/.test(key) ? key.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase()) : key;
+    let dashed = /[A-Z]/.test(key) ? key.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase()) : key;
+    // A camelCase spelling of a prefixed property drops the leading dash: `webkitUserSelect` is
+    // `-webkit-user-select`, as the IDL names it.
+    if (!dashed.startsWith("-") && longhandIds("-" + dashed) !== null) dashed = "-" + dashed;
     name = longhandIds(dashed) !== null ? dashed : null;
   }
   NAMED_KEYS.set(key, name === null ? "" : name);

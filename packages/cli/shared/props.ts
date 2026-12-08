@@ -1603,6 +1603,10 @@ export const WEBKIT_FLEX_ALIASES = new Set([
   "-webkit-align-content", "-webkit-align-items", "-webkit-align-self", "-webkit-justify-content",
 ]);
 
+/** Every prefixed spelling CSSOM reads and writes as its standard longhand: the flex aliases and
+ *  the old `-webkit-user-select`, which is `user-select` (CSS UI 4 §3). */
+export const WEBKIT_ALIASES: ReadonlySet<string> = new Set([...WEBKIT_FLEX_ALIASES, "-webkit-user-select"]);
+
 // text-align: which edge a line's content starts from. `justify` spreads a line's spaces to both
 // edges (text-justify says how), leaving the last line to text-align-last.
 export const T_LEFT = 0;

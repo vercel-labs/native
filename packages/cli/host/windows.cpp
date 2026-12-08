@@ -43,9 +43,11 @@
 #include <shellapi.h>
 #include <uiautomation.h>
 #include <uiautomationcoreapi.h>
+#include <limits.h>
 #include "windows_gl.h"
 #include "svg-filter.h"
 #include "premultiply.h"
+#include "clipboard-html.h"
 // SQLite: the Windows host calls the system's winsqlite3.dll, the SQLite Windows 10 and later
 // ship, through the import library a build makes from vendor/winsqlite3.def. The API is declared
 // here rather than included, since winsqlite3 brings no header and the host uses only these calls.
@@ -233,6 +235,26 @@ static wchar_t *utf8_to_utf16(const uint8_t *s, size_t n, size_t *out_len) {
   return out;
 }
 
+/** A run of UTF-16 as UTF-8, each surrogate pair kept together: a character outside the BMP (an
+ *  emoji, a CJK Extension B ideograph) comes out as one code point, and the buffer is the size the
+ *  conversion asks for, its terminator included. */
+static char *utf16_to_utf8(const wchar_t *s, size_t len, size_t *out_len) {
+  if (len >= (size_t)INT_MAX) return NULL;
+  // WideCharToMultiByte answers 0 for a failed conversion and for an empty source alike; an empty
+  // run still gets its empty string, so the caller's callback runs either way.
+  int n = len == 0 ? 0 : WideCharToMultiByte(CP_UTF8, 0, s, (int)len, NULL, 0, NULL, NULL);
+  if (n == 0 && len > 0) return NULL;
+  char *out = (char *)malloc((size_t)n + 1);
+  if (!out) return NULL;
+  if (n > 0 && WideCharToMultiByte(CP_UTF8, 0, s, (int)len, out, n, NULL, NULL) != n) {
+    free(out);
+    return NULL;
+  }
+  out[n] = '\0';
+  if (out_len) *out_len = (size_t)n;
+  return out;
+}
+
 /** Copies a C string into a buffer, refusing rather than cutting a name short. */
 static int copy_name_bytes(char *out, size_t cap, const uint8_t *s, size_t n) {
   if (n >= cap) return 0;
@@ -308,6 +330,15 @@ static double g_scale = 1;         // device pixels per CSS pixel
 static double g_view_w = 0, g_view_h = 0;  // the view in CSS px
 static double g_win_w = 0, g_win_h = 0;
 static int g_window_shown = 0;
+/** Whether the user can resize the window, and its content size limits in CSS px (0 = none).
+ *  A page sets them at run time through window.resizable and window.minWidth & co. */
+static int g_resizable = 1;
+static double g_min_w = 0, g_min_h = 0, g_max_w = 0, g_max_h = 0;
+static double clamp_content(double value, double min, double max) {
+  if (min > 0 && value < min) value = min;
+  if (max > 0 && value > max) value = max;
+  return value;
+}
 
 static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
 static void paint_frame(void);
@@ -734,12 +765,8 @@ static void clear_drops(void) {
 
 static void add_drop(wchar_t *path) {
   if (g_drop_count >= MAX_DROPS) return;
-  size_t len = wcslen(path);
-  char *utf8 = (char *)malloc(len * 4 + 1);
+  char *utf8 = utf16_to_utf8(path, wcslen(path), NULL);
   if (!utf8) return;
-  size_t at = 0;
-  for (size_t i = 0; i < len; i++) at += utf8_put((uint32_t)path[i], utf8 + at);
-  utf8[at] = '\0';
   g_drop_paths[g_drop_count++] = utf8;
 }
 
@@ -850,6 +877,24 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
     return 0;
   }
   switch (msg) {
+    case WM_GETMINMAXINFO: {
+      // The content limits a page set, in CSS px, as the frame sizes a drag may reach.
+      MINMAXINFO *mm = (MINMAXINFO *)lparam;
+      RECT min = {0, 0, (LONG)ceil(g_min_w * g_scale), (LONG)ceil(g_min_h * g_scale)};
+      RECT max = {0, 0, (LONG)ceil(g_max_w * g_scale), (LONG)ceil(g_max_h * g_scale)};
+      if (g_min_w > 0 || g_min_h > 0) {
+        AdjustWindowRectEx(&min, (DWORD)GetWindowLongW(hwnd, GWL_STYLE), GetMenu(hwnd) != NULL, 0);
+        mm->ptMinTrackSize.x = min.right - min.left;
+        mm->ptMinTrackSize.y = min.bottom - min.top;
+      }
+      if (g_max_w > 0 || g_max_h > 0) {
+        AdjustWindowRectEx(&max, (DWORD)GetWindowLongW(hwnd, GWL_STYLE), GetMenu(hwnd) != NULL, 0);
+        const LONG max_x = max.right - max.left, max_y = max.bottom - max.top;
+        if (g_max_w > 0) mm->ptMaxTrackSize.x = max_x > mm->ptMinTrackSize.x ? max_x : mm->ptMinTrackSize.x;
+        if (g_max_h > 0) mm->ptMaxTrackSize.y = max_y > mm->ptMinTrackSize.y ? max_y : mm->ptMinTrackSize.y;
+      }
+      return 0;
+    }
     case WM_GETOBJECT:
       if ((LONG)lparam == (LONG)UiaRootObjectId && g_ax_root) {
         // A UI Automation client asked for the window's tree: from the next frame on, it is built.
@@ -4754,11 +4799,21 @@ void host_open(double width, double height, const uint8_t *title, size_t title_l
   DragAcceptFiles(g_hwnd, TRUE);
   ax_ensure();
   g_scale = window_scale(g_hwnd);
+  // The resizability a page set before the window opened: the frame's drag edge and the
+  // maximize box go with it, while SetWindowPos (what resizeTo uses) still honours any size.
+  if (!g_resizable) {
+    LONG style = GetWindowLongW(g_hwnd, GWL_STYLE);
+    SetWindowLongW(g_hwnd, GWL_STYLE, style & ~(WS_THICKFRAME | WS_MAXIMIZEBOX));
+  }
   // The client area is the page's own size, whatever the frame around it costs.
-  RECT want = {0, 0, (LONG)ceil(width * g_scale), (LONG)ceil(height * g_scale)};
-  AdjustWindowRectEx(&want, WS_OVERLAPPEDWINDOW, g_menu_bar != NULL, 0);
+  double open_w = clamp_content(width, g_min_w, g_max_w);
+  double open_h = clamp_content(height, g_min_h, g_max_h);
+  RECT want = {0, 0, (LONG)ceil(open_w * g_scale), (LONG)ceil(open_h * g_scale)};
+  // The frame around the client area is the one this window has: a non-resizable window has no
+  // thick frame or maximize box, so its non-client metrics (and so its content size) differ.
+  AdjustWindowRectEx(&want, (DWORD)GetWindowLongW(g_hwnd, GWL_STYLE), g_menu_bar != NULL, 0);
   SetWindowPos(g_hwnd, NULL, 0, 0, want.right - want.left, want.bottom - want.top,
-               SWP_NOMOVE | SWP_NOZORDER);
+               SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED);
   update_view_size();
   ensure_window_target();
   ShowWindow(g_hwnd, SW_SHOW);
@@ -4847,6 +4902,9 @@ void host_damage_reference(double width, double height) {
   (void)width;
   (void)height;
 }
+
+/** The window keeps the whole frame: a transform-only frame can be composited from the list. */
+int32_t host_frame_list_whole(void) { return 1; }
 
 /** No chunked compositor on this host: a damaged frame paints fully instead of patching. */
 int32_t host_damage_can_merge(const uint8_t *serials, size_t n, const uint8_t *rects, size_t m) {
@@ -5891,7 +5949,12 @@ void host_event_text(str_cb receive) {
   receive((const uint8_t *)g_event.text, strlen(g_event.text));
 }
 
-void host_target_text(str_cb receive) { receive((const uint8_t *)"", 0); }
+/** NATIVE_TARGET_TEXT is the fragment a URL's #:~:text= directive gives the app, if any. */
+void host_target_text(str_cb receive) {
+  const char *t = getenv("NATIVE_TARGET_TEXT");
+  if (t == NULL || t[0] == '\0') return;
+  receive((const uint8_t *)t, strlen(t));
+}
 
 /** The phase of the input method's composition that the EV_COMPOSE being handled reports. */
 int32_t host_composition_phase(void) { return g_compose_phase; }
@@ -5975,11 +6038,11 @@ void host_window_set_frame(double x, double y, double w, double h) {
   double old_w = g_view_w, old_h = g_view_h;
   if (x >= 0) g_win_x = x;
   if (y >= 0) g_win_y = y;
-  if (w >= 0) g_win_w = w;
-  if (h >= 0) g_win_h = h;
+  if (w >= 0) g_win_w = clamp_content(w, g_min_w, g_max_w);
+  if (h >= 0) g_win_h = clamp_content(h, g_min_h, g_max_h);
   if (g_hwnd && !first) {
     RECT want = {0, 0, (LONG)ceil(g_win_w * g_scale), (LONG)ceil(g_win_h * g_scale)};
-    AdjustWindowRectEx(&want, WS_OVERLAPPEDWINDOW, g_menu_bar != NULL, 0);
+    AdjustWindowRectEx(&want, (DWORD)GetWindowLongW(g_hwnd, GWL_STYLE), g_menu_bar != NULL, 0);
     SetWindowPos(g_hwnd, NULL, (int)g_win_x, (int)g_win_y, want.right - want.left,
                  want.bottom - want.top, SWP_NOZORDER | SWP_NOACTIVATE);
     update_view_size();
@@ -6005,6 +6068,39 @@ double host_window_frame(int32_t which) {
   return which == 0 ? g_win_x : which == 1 ? g_win_y : which == 2 ? g_win_w : g_win_h;
 }
 
+int32_t host_window_resizable(void) {
+  if (g_hwnd) return (GetWindowLongW(g_hwnd, GWL_STYLE) & WS_THICKFRAME) != 0 ? 1 : 0;
+  return g_resizable;
+}
+
+void host_window_set_resizable(int32_t on) {
+  g_resizable = on != 0;
+  if (!g_hwnd) return;
+  LONG style = GetWindowLongW(g_hwnd, GWL_STYLE);
+  style = g_resizable ? (style | WS_THICKFRAME | WS_MAXIMIZEBOX)
+                      : (style & ~(WS_THICKFRAME | WS_MAXIMIZEBOX));
+  SetWindowLongW(g_hwnd, GWL_STYLE, style);
+  // The frame is redrawn for the new edge; the window keeps its place and size.
+  SetWindowPos(g_hwnd, NULL, 0, 0, 0, 0,
+               SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void host_window_set_size_limits(double minW, double minH, double maxW, double maxH) {
+  g_min_w = minW > 0 ? minW : 0;
+  g_min_h = minH > 0 ? minH : 0;
+  g_max_w = maxW > 0 ? maxW : 0;
+  g_max_h = maxH > 0 ? maxH : 0;
+  if (g_hwnd) {
+    // WM_GETMINMAXINFO reads the limits when the user next drags the frame.
+    SetWindowPos(g_hwnd, NULL, 0, 0, 0, 0,
+                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+  }
+}
+
+double host_window_size_limit(int32_t which) {
+  return which == 0 ? g_min_w : which == 1 ? g_min_h : which == 2 ? g_max_w : g_max_h;
+}
+
 void host_window_fullscreen(int32_t on) {
   if ((on != 0) == (g_fullscreen != 0)) return;
   g_fullscreen = on != 0;
@@ -6020,7 +6116,11 @@ void host_window_fullscreen(int32_t on) {
                      info.rcMonitor.right - info.rcMonitor.left,
                      info.rcMonitor.bottom - info.rcMonitor.top, SWP_FRAMECHANGED);
     } else {
-      SetWindowLongW(g_hwnd, GWL_STYLE, WS_OVERLAPPEDWINDOW | WS_VISIBLE);
+      // Leaving fullscreen restores the frame the page set: a window that was non-resizable
+      // before it went fullscreen stays non-resizable after it comes back.
+      LONG restore = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
+      if (!g_resizable) restore &= ~(WS_THICKFRAME | WS_MAXIMIZEBOX);
+      SetWindowLongW(g_hwnd, GWL_STYLE, restore);
       SetWindowPos(g_hwnd, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
     }
     release_target();
@@ -6055,6 +6155,22 @@ void host_window_zoom(void) {
 }
 
 void host_title(window_text_cb cb) { cb((const uint8_t *)g_title, strlen(g_title)); }
+
+/**
+ * Opens `url` with the application Windows has registered for it: the browser for a page's
+ * address, the mail client for a mailto: one. The runtime refuses every other scheme and every
+ * call outside a user gesture before this. 1 when the shell took it, 0 when it did not.
+ */
+int32_t host_open_external(const uint8_t *url, size_t n) {
+  // A run with no window (a headless one: a snapshot, or the WPT runner) has no desktop to open
+  // anything on, and never reaches this call with a gesture of its own.
+  if (!g_hwnd) return 0;
+  wchar_t *target = utf8_to_utf16(url, n, NULL);
+  if (!target) return 0;
+  HINSTANCE result = ShellExecuteW(NULL, L"open", target, NULL, NULL, SW_SHOWNORMAL);
+  free(target);
+  return (INT_PTR)result > 32 ? 1 : 0;
+}
 
 /** A window this one opened is recorded rather than started: what reports it is its handle. */
 typedef struct {
@@ -6091,7 +6207,7 @@ int32_t host_window_open(const uint8_t *url, size_t n, const uint8_t *name, size
 }
 
 void host_window_close(int32_t id) {
-  if (id <= 0) {
+  if (id == 0) {
     queue_kind(EV_QUIT);
     if (g_hwnd) PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
     return;
@@ -6825,42 +6941,32 @@ void host_clipboard_write(const uint8_t *text, size_t text_len, const uint8_t *h
   if (wide) {
     HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, (wide_len + 1) * sizeof(wchar_t));
     if (mem) {
-      void *dst = GlobalLock(mem);
-      memcpy(dst, wide, (wide_len + 1) * sizeof(wchar_t));
-      GlobalUnlock(mem);
-      SetClipboardData(CF_UNICODETEXT, mem);
+      wchar_t *dst = (wchar_t *)GlobalLock(mem);
+      if (dst) {
+        memcpy(dst, wide, (wide_len + 1) * sizeof(wchar_t));
+        GlobalUnlock(mem);
+        // The system owns the block once SetClipboardData takes it; a failure leaves it ours.
+        if (!SetClipboardData(CF_UNICODETEXT, mem)) GlobalFree(mem);
+      } else {
+        GlobalFree(mem);
+      }
     }
     free(wide);
   }
   if (html_len > 0) {
-    // CF_HTML carries a header with byte offsets into the same buffer, as browsers write it.
-    char header[128];
-    // The header is a fixed width (every offset is ten digits), so its own length is the offset
-    // the fragment starts at: StartHTML and StartFragment both name it.
-    int header_len = snprintf(header, sizeof(header),
-                              "Version:0.9\r\nStartHTML:0000000000\r\nEndHTML:0000000000\r\n"
-                              "StartFragment:0000000000\r\nEndFragment:0000000000\r\n");
-    size_t total = (size_t)header_len + html_len;
-    snprintf(header, sizeof(header),
-             "Version:0.9\r\nStartHTML:%010zu\r\nEndHTML:%010zu\r\nStartFragment:%010zu\r\n"
-             "EndFragment:%010zu\r\n",
-             (size_t)header_len, total, (size_t)header_len, total);
-    header_len = (int)strlen(header);
-    // The fixed header length matters: the offsets above are written in it.
-    char buf[4096];
-    if (html_len < sizeof(buf) / 2) {
-      int at = snprintf(buf, sizeof(buf), "%s", header);
-      memcpy(buf + at, html, html_len);
-      HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, (size_t)at + html_len + 1);
-      if (mem) {
-        void *dst = GlobalLock(mem);
-        memcpy(dst, buf, (size_t)at + html_len);
-        ((char *)dst)[at + html_len] = 0;
-        GlobalUnlock(mem);
-        UINT format = RegisterClipboardFormatA(CLIP_HTML);
-        if (format) SetClipboardData(format, mem);
-        else GlobalFree(mem);
-      }
+    // CF_HTML carries a header with byte offsets into the same buffer, as browsers write it. The
+    // payload is sized from the markup, so a long document isn't dropped; the system owns the block
+    // once SetClipboardData takes it, and every other path frees it.
+    UINT format = RegisterClipboardFormatA(CLIP_HTML);
+    size_t size = format ? cf_html_size(html_len) : 0;
+    HGLOBAL mem = size > 0 ? GlobalAlloc(GMEM_MOVEABLE, size) : NULL;
+    char *dst = mem ? (char *)GlobalLock(mem) : NULL;
+    if (dst && cf_html_write(dst, size, html, html_len)) {
+      GlobalUnlock(mem);
+      if (!SetClipboardData(format, mem)) GlobalFree(mem);
+    } else if (mem) {
+      if (dst) GlobalUnlock(mem);
+      GlobalFree(mem);
     }
   }
   CloseClipboard();
@@ -6880,15 +6986,16 @@ void host_clipboard_read(const uint8_t *format, size_t n, str_cb cb) {
     UINT html_format = RegisterClipboardFormatA(CLIP_HTML);
     HANDLE handle = html_format ? GetClipboardData(html_format) : NULL;
     if (handle) {
-      char *data = (char *)GlobalLock(handle);
-      if (data) {
-        const char *start = strstr(data, "StartFragment:");
-        size_t offset = 0;
-        if (start) offset = (size_t)strtoul(start + 14, NULL, 10);
-        if (offset > 0 && offset < GlobalSize(handle)) {
-          const char *fragment = data + offset;
-          const char *end = strstr(data, "<!--EndFragment-->");
-          size_t len = end && (const char *)end > fragment ? (size_t)(end - fragment) : strlen(fragment);
+      // Another app wrote this block, so it is read within the size the clipboard reports and the
+      // offsets its header names are checked against that size: a header that points outside the
+      // block, or names its end before its start, reads as empty instead of running off the end.
+      size_t raw_cap = GlobalSize(handle);
+      const char *raw = raw_cap > 0 ? (const char *)GlobalLock(handle) : NULL;
+      if (raw) {
+        size_t raw_len = strnlen(raw, raw_cap);
+        size_t len = 0;
+        const char *fragment = cf_html_fragment(raw, raw_len, &len);
+        if (fragment) {
           cb((const uint8_t *)fragment, len);
           GlobalUnlock(handle);
           CloseClipboard();
@@ -6903,14 +7010,14 @@ void host_clipboard_read(const uint8_t *format, size_t n, str_cb cb) {
   }
   HANDLE handle = GetClipboardData(CF_UNICODETEXT);
   if (handle) {
-    wchar_t *wide = (wchar_t *)GlobalLock(handle);
+    // The text is another app's block too: its size bounds the length read, terminator or not.
+    size_t max_wchars = GlobalSize(handle) / sizeof(wchar_t);
+    wchar_t *wide = max_wchars > 0 ? (wchar_t *)GlobalLock(handle) : NULL;
     if (wide) {
-      size_t len = wcslen(wide);
-      char *utf8 = (char *)malloc(len * 4 + 1);
+      size_t wlen = wcsnlen(wide, max_wchars);
+      size_t at = 0;
+      char *utf8 = utf16_to_utf8(wide, wlen, &at);
       if (utf8) {
-        size_t at = 0;
-        for (size_t i = 0; i < len; i++) at += utf8_put((uint32_t)wide[i], utf8 + at);
-        utf8[at] = '\0';
         cb((const uint8_t *)utf8, at);
         free(utf8);
       }
@@ -7178,12 +7285,9 @@ void host_bundle_dir(dir_cb cb) {
   const wchar_t *dir = exe;
   DWORD attrs = GetFileAttributesW(candidate);
   if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) dir = candidate;
-  size_t wide_len = wcslen(dir);
-  char *utf8 = (char *)malloc(wide_len * 4 + 1);
-  if (!utf8) return;
   size_t at = 0;
-  for (size_t i = 0; i < wide_len; i++) at += utf8_put((uint32_t)dir[i], utf8 + at);
-  utf8[at] = '\0';
+  char *utf8 = utf16_to_utf8(dir, wcslen(dir), &at);
+  if (!utf8) return;
   cb((const uint8_t *)utf8, at);
   free(utf8);
 }

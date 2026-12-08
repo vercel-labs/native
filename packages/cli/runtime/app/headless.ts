@@ -6,7 +6,7 @@ import { setIncrementalLayout } from "../layout/incremental.ts";
 import { viewport, absolutePosition } from "../layout.ts";
 import { hostOpen, hostViewWidth, hostViewHeight, hostSnapshot, hostSnapshotComposited, hostTitle, hostMenuSpec, hostWindowSetHidden, hostWindowSetFrame, hostPoll, hostImagesSettled, EV_NONE, KEY_TEXT, KEY_BACKSPACE, KEY_ENTER, KEY_LEFT, KEY_RIGHT, KEY_UP, KEY_DOWN, KEY_HOME, KEY_END, KEY_ESCAPE, KEY_TAB, KEY_DELETE, KEY_SELECT_ALL, KEY_COPY, KEY_CUT, KEY_PASTE, MOD_META, MOD_SHIFT, MOD_ALT, MOD_CTRL } from "../host.ts";
 import { imagesDecoding, pumpImages } from "../images.ts";
-import { dispatchLoad, messageDelivered, reportUncaughtError, requestQuit, runFrameCallbacks, windowBlurred, windowFocused, windowResized } from "../window.ts";
+import { dispatchLoad, messageDelivered, recordedExternalOpens, reportUncaughtError, requestQuit, runFrameCallbacks, windowBlurred, windowFocused, windowResized } from "../window.ts";
 import { now, setClock } from "../animation.ts";
 import { keyDown, keyUp } from "./keyboard.ts";
 import { compositionCancel, compositionEnd, compositionUpdate } from "../composition.ts";
@@ -272,6 +272,11 @@ function runStep(step: string): void {
       spec = text;
     });
     console.log(spec === "" ? "<none>" : spec);
+  } else if (verb === "external") {
+    // external: the addresses the page handed to the system browser, one per line, in the order
+    // it did. A headless run records them instead of opening anything.
+    const urls = recordedExternalOpens();
+    console.log(urls.length === 0 ? "<none>" : urls.join("\n"));
   } else if (verb === "menuclick") {
     // menuclick <path>: chooses an item of the menu bar by its path ("Edit/--copy" is the label,
     // so a path walks through the submenu titles, then the item's label).
@@ -339,7 +344,7 @@ function runStep(step: string): void {
     const el = document.querySelector(arg);
     console.log(el instanceof HTMLInputElement ? el.value : el !== null ? el.textContent : "<none>");
   } else if (verb !== "") {
-    console.error(`native: unknown step '${step}' (use click, hover, contextmenu, drag, dropfiles, type, key, keydown, keyrepeat, keyup, compose, commit, cancelcompose, wheel, print, scrolltop, scrollleft, frame, resize, layout, menu, menuclick, focus, blur, hide, show, title, message, quit, wait, stub, processes, snapshotnow, snapshotcomposited, paintstats)`);
+    console.error(`native: unknown step '${step}' (use click, hover, contextmenu, drag, dropfiles, type, key, keydown, keyrepeat, keyup, compose, commit, cancelcompose, wheel, print, scrolltop, scrollleft, frame, resize, layout, menu, menuclick, external, focus, blur, hide, show, title, message, quit, wait, stub, processes, snapshotnow, snapshotcomposited, paintstats)`);
     process.exit(1);
   }
   frame();
@@ -468,6 +473,10 @@ export function run(): void {
     publishTitlebarArea(config.windowOptions, config.width, false);
     // The run has no window to open: its frame is the page's size, at the screen's corner.
     hostWindowSetFrame(0, 0, config.width, config.height);
+    // A size limit can clamp the frame the host was just asked for. The page lays out at the
+    // frame it actually got, as a windowed run does at hostViewWidth/hostViewHeight.
+    viewport.w = hostViewWidth();
+    viewport.h = hostViewHeight();
   }
   if (wantsSnapshot) {
     // Let module-level user code and its timers settle first.

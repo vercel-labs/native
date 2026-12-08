@@ -225,13 +225,17 @@ export function rewriteWorkerConstructions(text: string, file: string, appDir: s
     const c = constructions[i];
     const args = argumentsOf(text.slice(text.indexOf("(", c.start) + 1, c.end - 1));
     let url = args.length > 0 ? args[0] : "";
-    // scriptc compiles a worker entry named by a URL or an absolute path, not a relative string
-    // (Node resolves that against the process's cwd). The web resolves it against the page, so
-    // the build resolves it here and writes the absolute path the compiler can follow.
-    if (literal(url) !== null && !isAbsolute(literal(url) as string) && c.file !== null) {
-      url = JSON.stringify(c.file);
-    }
-    out = out.slice(0, c.start) + `${alias}(new Worker(${url}))` + out.slice(c.end);
+    // scriptc compiles a worker entry named by a statically foldable URL or an absolute path. A
+    // relative string would resolve against the process's cwd (Node) rather than the page, and an
+    // expression such as `new URL("./worker.ts", import.meta.url)` stops folding once the page's
+    // DOM imports shadow `URL` with the runtime's class. The build has already resolved the file,
+    // so hand the compiler the absolute path for every construction it could resolve.
+    if (c.file !== null) url = JSON.stringify(c.file);
+    // The SDK's runtime links roughly 10 MB of static thread-local storage (one block per runtime
+    // unit), and a thread's stack must cover its static TLS: glibc refuses the 4 MB default Worker
+    // stack for these binaries. Ask for 16 MB, which clears the TLS and stays virtual memory.
+    const options = '{ resourceLimits: { stackSizeMb: 16 } }';
+    out = out.slice(0, c.start) + `${alias}(new Worker(${url}, ${options}))` + out.slice(c.end);
   }
   return { text: out, changed: true, imports: `import { createWorker as ${alias} } from ${JSON.stringify(modulePath)}; ` };
 }

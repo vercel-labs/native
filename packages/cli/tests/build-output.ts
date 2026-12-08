@@ -44,6 +44,16 @@ ok("the app's slow function is kept, at its own path", got.includes("mk (app.ts:
 const sdkOnly = withoutSdkWarnings(sample.split("\n").filter((l) => !l.includes("app.ts")).join("\n"), sdk, ["/", "/sdk/examples/x"]);
 ok("nothing but SDK warnings prints nothing", !sdkOnly.includes("warning") && !sdkOnly.includes("The program compiled"));
 
+// A newer compiler prints the hint as one summary line without the function list. No aggregate
+// can be attributed to the app rather than the SDK's own runtime, so a build leaves it out.
+const oneLine = [
+  "warning SC6101: 75 functions that likely run often use untyped values, which runs slower than typed code.",
+  "  hint: add types to compile these statically; see scriptc coverage --explain-dynamic",
+  "",
+  "The program compiled. Adding types to these functions lets scriptc compile them to faster code.",
+].join("\n");
+ok("an unattributable one-line hint prints nothing", withoutSdkWarnings(oneLine, sdk, ["/"]).trim() === "");
+
 // scriptc shows only so many warnings and counts the rest in a summary line. When every one of
 // them was the SDK's, the summary is all that is left of them, and the build should print nothing.
 const hidden = [
@@ -58,20 +68,19 @@ ok("a summary of the warnings it hid prints nothing either", hiddenOut.trim() ==
 const mixed = `${hidden}\n/app/src/app.ts:4:2 - warning SC6014: the app's own`;
 ok("but it stays beside a warning of the app's", withoutSdkWarnings(mixed, sdk, ["/"]).includes("more warnings not shown"));
 
-// scriptc prints the statements it defers to run time as a block of its own, with no `- warning`
-// header to hang the path check on. An SDK-only block goes whole; one naming the app keeps it.
+// scriptc also reports statements it defers to run time, as a header and one indented
+// `file:line:col: SC…` per statement. An SDK-only block is ours, not the app author's.
 const deferred = [
   "These 2 statements defer to run time: each throws where it runs, and a program that never reaches it runs as it does under Node.",
-  "  /sdk/runtime/canvas.ts:347:20: SC1090: a runtime-provided class value ('Error') as an untyped value is not supported yet",
+  "  /sdk/runtime/canvas.ts:523:20: SC1090: a runtime-provided class value ('Error') as an untyped value is not supported yet",
   "  /sdk/runtime/invalidation.ts:106:18: SC1090: a runtime-provided class value ('Error') as an untyped value is not supported yet",
+  "",
 ].join("\n");
-const deferredOut = withoutSdkWarnings(deferred, sdk, ["/"]);
-ok("a deferred-statement block about the SDK goes",
-  !deferredOut.includes("defer to run time") && !deferredOut.includes("SC1090"));
-const deferredMixed = deferred.replace("/sdk/runtime/invalidation.ts", "/app/src/app.ts");
-const deferredKept = withoutSdkWarnings(deferredMixed, sdk, ["/"]);
-ok("a deferred-statement block naming the app stays",
-  deferredKept.includes("defer to run time") && deferredKept.includes("/app/src/app.ts"));
+ok("the SDK's deferred statements print nothing", withoutSdkWarnings(deferred, sdk, ["/"]).trim() === "");
+const mixedDeferred = deferred.replace("  /sdk/runtime/invalidation.ts:106:18: SC1090: a runtime-provided class value ('Error') as an untyped value is not supported yet", "  /app/src/app.ts:7:2: SC1090: the app's own deferred statement");
+const mixedDeferredOut = withoutSdkWarnings(mixedDeferred, sdk, ["/"]);
+ok("an app's deferred statement stays and the SDK's goes",
+  mixedDeferredOut.includes("/app/src/app.ts:7:2") && !mixedDeferredOut.includes("/sdk/runtime/"));
 
 const dir = mkdtempSync(join(tmpdir(), "native-build-output-"));
 writeFileSync(join(dir, "index.html"), '<html><body><p id="o">-</p><script type="module" src="app.ts"></script></body></html>');

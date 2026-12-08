@@ -824,8 +824,10 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
     if (el.tag === "title") title = textOf(el).trim() || title;
     if (el.tag === "meta" && el.attrs.get("name") === "native-window") {
       const content = el.attrs.get("content") ?? "";
-      const w = /width\s*=\s*(\d+)/.exec(content);
-      const h = /height\s*=\s*(\d+)/.exec(content);
+      // `width` alone, not `min-width` or `max-width`: the size keys start after a comma or the
+      // content's start.
+      const w = /(?:^|[,\s])width\s*=\s*(\d+)/.exec(content);
+      const h = /(?:^|[,\s])height\s*=\s*(\d+)/.exec(content);
       if (w) width = parseInt(w[1], 10);
       if (h) height = parseInt(h[1], 10);
       windowOptions = parseWindowOptions(content, (msg) => diags.warn(htmlFile, el.line, el.col, msg));
@@ -2263,8 +2265,8 @@ function collapse(s: string): string {
 }
 
 /** The window's look from `<meta name="native-window">`, as `key=value` pairs joined by `;` for
- *  the host: titlebar=default|hidden|hidden-inset|transparent, min-width, min-height and
- *  resizable=yes|no. Width and height are read separately. */
+ *  the host: titlebar=default|hidden|hidden-inset|transparent, min-width, min-height, max-width,
+ *  max-height and resizable=yes|no. Width and height are read separately. */
 export function parseWindowOptions(content: string, warn: (msg: string) => void): string {
   const out: string[] = [];
   for (const part of content.split(",")) {
@@ -2276,14 +2278,14 @@ export function parseWindowOptions(content: string, warn: (msg: string) => void)
     if (key === "titlebar") {
       if (["default", "hidden", "hidden-inset", "transparent"].includes(value)) out.push(`titlebar=${value}`);
       else warn(`native-window: unknown titlebar '${value}' (supported: default, hidden, hidden-inset, transparent)`);
-    } else if (key === "min-width" || key === "min-height") {
+    } else if (key === "min-width" || key === "min-height" || key === "max-width" || key === "max-height") {
       if (/^\d+$/.test(value)) out.push(`${key}=${value}`);
       else warn(`native-window: ${key} takes a number of CSS pixels, not '${value}'`);
     } else if (key === "resizable") {
       if (value === "yes" || value === "no") out.push(`resizable=${value}`);
       else warn(`native-window: resizable takes yes or no, not '${value}'`);
     } else {
-      warn(`native-window: unknown option '${key}' (supported: width, height, titlebar, min-width, min-height, resizable)`);
+      warn(`native-window: unknown option '${key}' (supported: width, height, titlebar, min-width, min-height, max-width, max-height, resizable)`);
     }
   }
   return out.join(";");

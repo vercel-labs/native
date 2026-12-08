@@ -1430,15 +1430,33 @@ static void render_device_frames(AudioContext *c, float *out, int frames) {
 }
 
 // A context without an output device still needs its clock: a silent thread renders at the
-// device rate so currentTime advances, events fire, and source commands are drained.
+// device rate so currentTime advances, events fire, and source commands are drained. The clock
+// follows the monotonic time the context has been running, not the number of times this thread
+// was scheduled: a loaded host may leave it asleep for longer than a quantum, and an audio clock
+// that fell behind there would report a playhead the page already passed.
 static void *null_audio_thread(void *arg) {
   AudioContext *c = (AudioContext *)arg;
   const int chunk = 512;
   float buffer[512 * 2];
   double rate = c->device_rate > 0 ? c->device_rate : c->rate;
   double seconds = (double)chunk / rate;
+  // At most this much time is caught up in one pass, so a long suspension does not render a
+  // burst of silence when it resumes.
+  const double owedCap = 8.0 * chunk;
+  struct timespec last;
+  clock_gettime(CLOCK_MONOTONIC, &last);
+  double owed = 0;
   while (!atomic_load_explicit(&c->thread_stop, memory_order_acquire)) {
-    render_device_frames(c, buffer, chunk);
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    double elapsed = (double)(now.tv_sec - last.tv_sec) + (double)(now.tv_nsec - last.tv_nsec) / 1e9;
+    last = now;
+    if (atomic_load_explicit(&c->running, memory_order_acquire)) owed += elapsed * rate;
+    if (owed > owedCap) owed = owedCap;
+    while (owed >= chunk) {
+      render_device_frames(c, buffer, chunk);
+      owed -= chunk;
+    }
     sleep_seconds(seconds);
   }
   return NULL;

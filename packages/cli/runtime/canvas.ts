@@ -573,10 +573,12 @@ export class CanvasRenderingContext2D {
     this.hostId = hostCanvasCreate(width, height);
   }
 
-  /** A draw changed what the canvas shows: its own box needs painting again, not the page. */
+  /** A draw changed what the canvas shows: its own box needs painting again, not the page. A
+   *  canvas that isn't in the document has no pixels on screen — a page that samples one, or
+   *  paints a picture into one to draw later, isn't repainting anything of its own. */
   private touched(): void {
-    if (this.canvasEl !== null) markPaintDirty(this.canvasEl);
-    else invalidatePaint();
+    if (this.canvasEl === null) invalidatePaint();
+    else if (this.canvasEl.isConnected) markPaintDirty(this.canvasEl);
   }
 
   /** Setting width or height resets the canvas to a blank slate, as on the web. */
