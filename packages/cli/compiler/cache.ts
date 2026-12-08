@@ -17,8 +17,8 @@ import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, relative, resolve } from "node:path";
-import { publicDirOf, type BundleFile } from "./bundle.ts";
+import { dirname, join, relative, resolve } from "node:path";
+import { dirChain, makeChain, placeFileChecked, publicDirOf, type BundleFile } from "./bundle.ts";
 import { copyIntoBuildDir, prepareBuildDir, writeBuildFile } from "./build-dir.ts";
 import { installedPackage, nodeModulesDirs } from "./installed.ts";
 import { findScriptc, PLACEHOLDER_BYTES } from "./scriptc.ts";
@@ -863,7 +863,12 @@ export class BuildCache {
    *  belong to; without it the dev data file's own directory names it. */
   restore(entry: CacheEntry, output: string, devData: string | null,
     appDir: string | null = null): void {
-    mkdirSync(dirname(output), { recursive: true });
+    // The directory that holds the restored executable is made from the app directory one name at
+    // a time: a link planted on the way is refused rather than followed.
+    const bad = makeChain(dirChain(dirname(output), appDir));
+    if (bad !== null) {
+      throw new Error(`native: refusing to restore ${output}: ${bad.path} is ${bad.link ? "a symbolic link" : "a file"}, not a directory`);
+    }
     // A copy lands in a fresh directory beside the output and is renamed over it: a dev session
     // may still be running the previous executable, and a planted temporary name must not be
     // followed.
@@ -884,22 +889,15 @@ export class BuildCache {
     }
   }
 
-  /** Copies an entry's page tables to `dest`, inside a bundle a build is writing. Returns false
+  /** Copies an entry's page tables to `dest`, inside a bundle a build is writing, through the same
+   *  checked writer a fresh or page-only build takes: the tables directory is made from the bundle
+   *  (`root`) one name at a time, a link on the way is refused, and a run that is starting reads
+   *  either the old tables or the new ones because the copy is renamed into place. Returns false
    *  when the entry carries none, as a dev build's doesn't. */
-  restorePage(entry: CacheEntry, dest: string): boolean {
+  restorePage(entry: CacheEntry, dest: string, root: string): boolean {
     const source = join(entry.dir, PAGE_TABLES_FILE);
     if (!existsSync(source)) return false;
-    mkdirSync(dirname(dest), { recursive: true });
-    // A run that is starting may read the file as it lands, so it is renamed into place from a
-    // fresh directory beside it.
-    const dir = mkdtempSync(join(dirname(dest), ".native-restore-"));
-    try {
-      const temp = join(dir, basename(dest));
-      copyFileSync(source, temp);
-      renameSync(temp, dest);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+    placeFileChecked(source, dest, root);
     return true;
   }
 

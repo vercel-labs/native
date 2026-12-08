@@ -4,13 +4,15 @@
 // predictable, and an app reached through a link above it (macOS `/tmp`, `/var`) still builds.
 //   node tests/build-dir-links.ts
 
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, symlinkSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { clearToolOutput, copyIntoBuildDir, ensureBuildSubdir, prepareBuildDir, removeBuildPath, writeBuildFile } from "../compiler/build-dir.ts";
-import { build, hostBuildKey, linkScriptcTypes, vendorSources, writeDevData, writeProjectTsconfig } from "../compiler/build.ts";
-import { readBuildRecord, readLastManifest, writeBuildRecord, writeManifest } from "../compiler/cache.ts";
+import { hostSources } from "../compiler/native-host.ts";
+import { build, ensureOutputDir, hostBuildKey, installBundle, linkScriptcTypes, outputPaths, revalidateOutput, scriptcScratchDir, vendorSources, writeDevData, writeProjectTsconfig } from "../compiler/build.ts";
+import { BuildCache, fastKey, programKey, readBuildRecord, readLastManifest, writeBuildRecord, writeManifest, type CacheEntry } from "../compiler/cache.ts";
+import { dirChain, linkedComponent, makeChain } from "../compiler/bundle.ts";
 import { installedPackage } from "../compiler/installed.ts";
 import { writeDevSources } from "../compiler/source-map.ts";
 import { writeCoverageProject } from "../compiler/dev-coverage.ts";
@@ -364,6 +366,202 @@ ok("a rooted subdirectory path is refused",
   /not a path inside the build directory/.test(refuses(() => ensureBuildSubdir(guardRoot, join(work, "escape")))?.message ?? ""));
 ok("nothing outside was written", !existsSync(outsideFile));
 
+// ---------------------------------------------------------------------------
+// An output path's ancestors: the directories between the app's own and the output belong to the
+// project too. A link planted at one of them — `dist` when the build is told to write
+// `dist/bin/hello` — must be refused before the build makes a directory, compiles, or publishes
+// anything through it.
+
+const linkTarget = join(work, "ancestor-outside");
+mkdirSync(linkTarget, { recursive: true });
+writeFileSync(join(linkTarget, "keep.txt"), "keep");
+
+/** The error building `app` to `out` raised, or null when it built. */
+async function buildError(app: string, out: string, dev: boolean): Promise<Error | null> {
+  try {
+    await build(app, out, dev);
+    return null;
+  } catch (error) {
+    return error as Error;
+  }
+}
+
+const chainApp = appDir("chain");
+symlinkSync(linkTarget, join(chainApp, "dist"), "dir");
+const chain = dirChain(join(chainApp, "dist", "bin"), chainApp);
+const canonicalApp = realpathSync(chainApp);
+ok("an output chain starts at the app's canonical directory", chain.root === canonicalApp);
+ok("the link above the output is the component reported",
+  linkedComponent(chain)?.path === join(canonicalApp, "dist") && linkedComponent(chain)?.link === true);
+ok("making the chain refuses the link", makeChain(chain)?.path === join(canonicalApp, "dist"));
+ok("nothing is created through the link", readdirSync(linkTarget).length === 1);
+
+// Outside the app directory the walk starts at the volume's root and follows nothing but a system
+// alias: a link at any component of the output's own path is reported, wherever it sits, so an
+// existing directory above it cannot hide a link.
+const outsideParent = join(work, "ancestor-parent");
+mkdirSync(outsideParent, { recursive: true });
+const outsideLink = join(work, "ancestor-link");
+symlinkSync(outsideParent, outsideLink, "dir");
+const outsideChain = dirChain(join(outsideLink, "nested"), null);
+const outsideRoot = realpathSync(work);
+ok("an external chain stops at the first link",
+  outsideChain.root === outsideRoot && outsideChain.segments.join("/") === "ancestor-link/nested");
+ok("the link on an external chain is the component reported",
+  linkedComponent(outsideChain)?.path === join(outsideRoot, "ancestor-link") && linkedComponent(outsideChain)?.link === true);
+ok("making the external chain refuses the link", makeChain(outsideChain)?.path === join(outsideRoot, "ancestor-link"));
+ok("nothing is created through the external link", readdirSync(outsideParent).length === 0);
+
+// A link whose target is a trusted directory is still an ordinary link: the walk follows a link
+// only when its own spelling is a recognized alias, so a target that merely sits under the app,
+// the working directory, home, or the temporary directory cannot authorize one.
+const trustedTargetLink = join(work, "trusted-target-link");
+symlinkSync(tmpdir(), trustedTargetLink, "dir");
+const trustedTargetChain = dirChain(join(trustedTargetLink, "nested"), null);
+ok("a link to a trusted directory is reported as a link",
+  linkedComponent(trustedTargetChain)?.path === join(outsideRoot, "trusted-target-link") &&
+  linkedComponent(trustedTargetChain)?.link === true,
+  JSON.stringify(trustedTargetChain));
+
+// A link that resolves nowhere, or to itself, is a link the walk reports: reading the path never
+// throws the link error a followed `stat` would.
+const danglingLink = join(work, "dangling-link");
+symlinkSync(join(work, "missing-target"), danglingLink, "dir");
+const danglingChain = dirChain(join(danglingLink, "out"), null);
+ok("a dangling external link is reported as a link",
+  linkedComponent(danglingChain)?.path === join(outsideRoot, "dangling-link") && linkedComponent(danglingChain)?.link === true);
+const loopA = join(work, "loop-a");
+const loopB = join(work, "loop-b");
+symlinkSync(loopB, loopA, "dir");
+symlinkSync(loopA, loopB, "dir");
+const loopingChain = dirChain(join(loopA, "out"), null);
+ok("a looping external link is reported as a link",
+  linkedComponent(loopingChain)?.path === join(outsideRoot, "loop-a") && linkedComponent(loopingChain)?.link === true);
+
+// A fresh dev build refuses the link, whether the directory below it exists or the build would
+// create it.
+const freshApp = appDir("fresh-linked-ancestor");
+mkdirSync(join(linkTarget, "bin"), { recursive: true });
+writeFileSync(join(linkTarget, "bin", "keep.txt"), "keep");
+symlinkSync(linkTarget, join(freshApp, "dist"), "dir");
+const freshError = await buildError(freshApp, join(freshApp, "dist", "bin", "hello"), true);
+ok("a dev build refuses a linked ancestor directory",
+  freshError !== null && /symbolic link, not a directory/.test(freshError.message), freshError?.message);
+ok("it writes nothing through the link",
+  !existsSync(join(linkTarget, "bin", "hello")) && readFileSync(join(linkTarget, "bin", "keep.txt"), "utf8") === "keep");
+
+const missingApp = appDir("linked-ancestor-missing");
+symlinkSync(linkTarget, join(missingApp, "dist"), "dir");
+const missingError = await buildError(missingApp, join(missingApp, "dist", "created", "hello"), true);
+ok("creating the output's directories refuses a linked ancestor",
+  missingError !== null && /symbolic link, not a directory/.test(missingError.message), missingError?.message);
+ok("no directory was created through the link", !existsSync(join(linkTarget, "created")));
+
+// A link at the output's own directory, with a real directory above it, is refused the same way.
+const parentApp = appDir("linked-output-parent");
+mkdirSync(join(parentApp, "dist"));
+symlinkSync(linkTarget, join(parentApp, "dist", "bin"), "dir");
+const parentError = await buildError(parentApp, join(parentApp, "dist", "bin", "hello"), true);
+ok("a link at the output's own directory is refused",
+  parentError !== null && /symbolic link, not a directory/.test(parentError.message), parentError?.message);
+ok("its target keeps its files",
+  readFileSync(join(linkTarget, "keep.txt"), "utf8") === "keep" && !existsSync(join(linkTarget, "hello")));
+
+// An `-o` path outside the app directory goes through the same walk: a link on that path is
+// refused before the compiler runs, and nothing is written through it.
+const externalApp = appDir("external-linked-output");
+const externalVictim = join(work, "external-victim");
+mkdirSync(externalVictim, { recursive: true });
+writeFileSync(join(externalVictim, "keep.txt"), "keep");
+const externalOut = join(work, "external-out-link");
+symlinkSync(externalVictim, externalOut, "dir");
+const externalError = await buildError(externalApp, join(externalOut, "bin", "hello"), true);
+ok("a dev build to an external linked ancestor is refused",
+  externalError !== null && /symbolic link, not a directory/.test(externalError.message), externalError?.message);
+ok("the external build writes nothing through the link",
+  readdirSync(externalVictim).sort().join(",") === "keep.txt");
+const externalReleaseError = await buildError(externalApp, join(externalOut, "bin", "hello"), false);
+ok("a release build to an external linked ancestor is refused",
+  externalReleaseError !== null && /symbolic link, not a directory/.test(externalReleaseError.message), externalReleaseError?.message);
+ok("the external release build writes nothing through the link",
+  readdirSync(externalVictim).sort().join(",") === "keep.txt");
+
+// An `-o` path that spells a link to the app's own directory: the target is a trusted directory,
+// but the link's spelling is not a recognized alias, so the walk refuses it before anything is
+// written through it.
+const aliasApp = appDir("alias-target-output");
+const aliasLink = join(work, "alias-to-app");
+symlinkSync(aliasApp, aliasLink, "dir");
+const aliasError = await buildError(aliasApp, join(aliasLink, "bin", "hello"), true);
+ok("a dev build to a link naming a trusted directory is refused",
+  aliasError !== null && /symbolic link, not a directory/.test(aliasError.message), aliasError?.message);
+ok("it writes nothing into the app through the link", !existsSync(join(aliasApp, "bin")));
+
+// A release build checks the same chain — the executable's directory, and the resources directory
+// beside it — before anything is compiled or packaged.
+const releaseApp = appDir("release-linked-ancestor");
+symlinkSync(linkTarget, join(releaseApp, "dist"), "dir");
+const releaseError = await buildError(releaseApp, join(releaseApp, "dist", "bin", "hello"), false);
+ok("a release build refuses a linked ancestor before it compiles",
+  releaseError !== null && /symbolic link, not a directory/.test(releaseError.message), releaseError?.message);
+ok("the release build wrote nothing through it",
+  !existsSync(join(linkTarget, "hello")) && !existsSync(join(linkTarget, "bin", "hello")) &&
+  readdirSync(linkTarget).sort().join(",") === "bin,keep.txt" &&
+  readFileSync(join(linkTarget, "keep.txt"), "utf8") === "keep");
+
+// A build answered from the cache checks the chain too: the reuse path installs the stored
+// executable and its bundle, so it must refuse the link before writing either.
+const savedCacheDir = process.env["NATIVE_CACHE_DIR"];
+const savedNoCache = process.env["NATIVE_NO_CACHE"];
+process.env["NATIVE_CACHE_DIR"] = mkdtempSync(join(work, "cache-"));
+delete process.env["NATIVE_NO_CACHE"];
+try {
+  const cachedApp = appDir("cached-linked-ancestor");
+  const cachedOut = join(cachedApp, "dist", "bin", "hello");
+  const cachedKey = fastKey({ appDir: cachedApp, out: cachedOut, dev: true, packaged: false, root: ROOT, input: join(cachedApp, "index.html") });
+  const cachedBin = join(work, "cached-bin");
+  writeFileSync(cachedBin, "#!/bin/sh\ntrue\n");
+  chmodSync(cachedBin, 0o755);
+  const cache = BuildCache.open();
+  cache!.save({ key: programKey(cachedKey, new Map()), fast: cachedKey, out: cachedOut, dev: true,
+    bin: cachedBin, summary: "", stderr: "", diagnostics: "", files: new Map() });
+  ok("the cached build has an entry to answer from", cache!.lookupFast(cachedKey) !== null);
+  symlinkSync(linkTarget, join(cachedApp, "dist"), "dir");
+  const cachedError = await buildError(cachedApp, cachedOut, true);
+  ok("a cached build refuses a linked ancestor",
+    cachedError !== null && /symbolic link, not a directory/.test(cachedError.message), cachedError?.message);
+  ok("the cached build restores nothing through it",
+    !existsSync(join(linkTarget, "bin", "hello")) && readFileSync(join(linkTarget, "keep.txt"), "utf8") === "keep");
+} finally {
+  if (savedCacheDir === undefined) delete process.env["NATIVE_CACHE_DIR"];
+  else process.env["NATIVE_CACHE_DIR"] = savedCacheDir;
+  if (savedNoCache !== undefined) process.env["NATIVE_NO_CACHE"] = savedNoCache;
+}
+
+// A cached release build writes its page tables through the same checked writer a fresh build
+// uses: the tables directory is made one name at a time, and a link planted at it is refused
+// rather than followed into the directory it names.
+const pageWork = join(work, "page-tables");
+const pageEntry = join(pageWork, "entry");
+mkdirSync(pageEntry, { recursive: true });
+writeFileSync(join(pageEntry, "page.json"), '{"page":1}\n');
+const pageBundle = join(pageWork, "page.app");
+const pageTables = join(pageBundle, "Contents", "Resources", ".native");
+mkdirSync(pageTables, { recursive: true });
+const pageCache = new BuildCache(join(pageWork, "cache"));
+const pageSource = { dir: pageEntry } as CacheEntry;
+ok("cached page tables are written into the bundle",
+  pageCache.restorePage(pageSource, join(pageTables, "page.json"), pageBundle) &&
+  readFileSync(join(pageTables, "page.json"), "utf8") === '{"page":1}\n');
+const pageOutside = join(pageWork, "page-outside");
+mkdirSync(pageOutside);
+rmSync(pageTables, { recursive: true, force: true });
+symlinkSync(pageOutside, pageTables, "dir");
+const pageError = refuses(() => pageCache.restorePage(pageSource, join(pageTables, "page.json"), pageBundle));
+ok("cached page tables refuse a linked tables directory",
+  pageError !== null && /symbolic link, not a directory/.test(pageError.message), pageError?.message);
+ok("cached page tables write nothing through the link", readdirSync(pageOutside).length === 0);
+
 // A real dev build through the build directory: the page's build writes its generated modules
 // through the same paths, with a link planted at each of their names and at src.
 const buildApp = appDir("build");
@@ -389,6 +587,13 @@ try {
   await build(buildApp, null, true);
 } catch {
   // The stub compiler refuses; what the build wrote before it is what this reads.
+}
+try {
+  // A nested output with no link on the way is built as any other: the build makes its
+  // directories, one real component at a time, and refuses none of them.
+  await build(buildApp, join(buildApp, "dist", "bin", "hello"), true);
+} catch {
+  // The stub compiler refuses this build too.
 } finally {
   if (previousScriptc === undefined) delete process.env["NATIVE_SCRIPTC"];
   else process.env["NATIVE_SCRIPTC"] = previousScriptc;
@@ -403,6 +608,165 @@ for (const [name, target] of buildTargets) {
 }
 ok("entry.ts names boot.ts", readFileSync(join(buildRoot, "entry.ts"), "utf8").includes(`"./boot.ts"`));
 ok("package.json is the ES module marker", readFileSync(join(buildRoot, "package.json"), "utf8") === '{ "type": "module" }\n');
+
+// The nested output's directories were made by the build before the compiler was asked to run.
+ok("a nested output's directories are created",
+  statSync(join(buildApp, "dist", "bin")).isDirectory() && !isLink(join(buildApp, "dist")) && !isLink(join(buildApp, "dist", "bin")));
+
+// A staging directory is this build's own only while the output's directory and the scratch both
+// still carry the identities recorded before the compiler ran. A directory that replaced either
+// one, or a link to the recorded scratch, is neither published from nor removed by a cleanup.
+const stagingApp = appDir("staging-identity");
+// The host objects are seeded from the build's own plan, keyed as the build keys them: these
+// builds must reach the compiler stub, and compiling a host is not what they test.
+const stagingBuildDir = prepareBuildDir(stagingApp);
+const stagingHostObjects = hostSources(join(ROOT, "host"))
+  .map((source) => join(stagingBuildDir, basename(source).replace(/\.(m|c|cpp)$/, ".o")));
+for (const object of stagingHostObjects) writeFileSync(object, "");
+writeFileSync(stagingHostObjects[0] + ".key", hostBuildKey(stagingBuildDir));
+
+const stagingOut = (name: string): { out: string; exe: string; scratch: string } => {
+  const out = join(stagingApp, "staging", name, "hello");
+  const exe = outputPaths(out, false).executable;
+  return { out, exe, scratch: scriptcScratchDir(exe) };
+};
+
+/** A stub compiler: a shell script that runs `body` where the real scriptc would run, with the
+ *  output path it was asked for in `out`, and then exits with `status`. */
+function stubCompiler(name: string, body: string, status = 0): string {
+  const file = join(work, name);
+  writeFileSync(file, [
+    "#!/bin/sh",
+    'out=""',
+    'while [ $# -gt 0 ]; do',
+    '  if [ "$1" = "-o" ]; then out="$2"; fi',
+    "  shift",
+    "done",
+    "# Only ever act on the absolute output path a build hands the compiler.",
+    'case "$out" in /*) ;; *) exit 1;; esac',
+    body,
+    `exit ${status}`,
+    "",
+  ].join("\n"));
+  chmodSync(file, 0o755);
+  return file;
+}
+
+/** The error a build with `compiler` raises, or null when it builds; the cache is off, so the
+ *  build always reaches the compiler. */
+async function buildWith(compiler: string, app: string, out: string): Promise<Error | null> {
+  const previousScriptc = process.env["NATIVE_SCRIPTC"];
+  const previousNoCache = process.env["NATIVE_NO_CACHE"];
+  process.env["NATIVE_SCRIPTC"] = compiler;
+  process.env["NATIVE_NO_CACHE"] = "1";
+  try {
+    return await buildError(app, out, true);
+  } finally {
+    if (previousScriptc === undefined) delete process.env["NATIVE_SCRIPTC"];
+    else process.env["NATIVE_SCRIPTC"] = previousScriptc;
+    if (previousNoCache === undefined) delete process.env["NATIVE_NO_CACHE"];
+    else process.env["NATIVE_NO_CACHE"] = previousNoCache;
+  }
+}
+
+// A compiler that replaces its staging directory before it exits: publishing from the replacement
+// is refused, and the replacement survives the cleanup that runs after the refusal.
+const replaced = stagingOut("replaced");
+const replacedStub = stubCompiler("stub-replaced-staging", [
+  'dir=$(dirname "$out")',
+  'mv "$dir" "$dir-moved"',
+  'mkdir -p "$dir"',
+  'printf "sentinel" > "$dir/keep.txt"',
+].join("\n"));
+const replacedError = await buildWith(replacedStub, stagingApp, replaced.out);
+ok("a build refuses a staging directory replaced while the compiler ran",
+  replacedError !== null && /staging directory changed while the build ran/.test(replacedError.message), replacedError?.message);
+ok("the replaced staging directory survives the build", existsSync(join(replaced.scratch, "keep.txt")));
+ok("nothing is published from the replacement", !existsSync(replaced.exe));
+
+// The same replacement when the compiler itself fails: the failure cleanup must not remove it.
+const failedStaging = stagingOut("failed");
+const failedStub = stubCompiler("stub-failed-staging", [
+  'dir=$(dirname "$out")',
+  'mv "$dir" "$dir-moved"',
+  'mkdir -p "$dir"',
+  'printf "sentinel" > "$dir/keep.txt"',
+].join("\n"), 1);
+const failedStagingError = await buildWith(failedStub, stagingApp, failedStaging.out);
+ok("a failed compile leaves a staging directory that replaced its own alone",
+  failedStagingError !== null && /scriptc build failed/.test(failedStagingError.message) &&
+  existsSync(join(failedStaging.scratch, "keep.txt")),
+  failedStagingError?.message);
+
+// A link at the staging name that resolves to the directory the build recorded: `lstat` refuses
+// the link before the identity comparison, so the compiler's output is not published through it.
+const linkedStaging = stagingOut("linked");
+const linkedStub = stubCompiler("stub-linked-staging", [
+  'dir=$(dirname "$out")',
+  'name=$(basename "$out")',
+  'mv "$dir" "$dir-moved"',
+  'ln -s "$dir-moved" "$dir"',
+  'printf "sentinel" > "$dir-moved/keep.txt"',
+  'printf "#!/bin/sh\\ntrue\\n" > "$dir-moved/$name"',
+  'chmod +x "$dir-moved/$name"',
+].join("\n"));
+const linkedStagingError = await buildWith(linkedStub, stagingApp, linkedStaging.out);
+ok("a link at the staging directory is refused",
+  linkedStagingError !== null && /staging directory changed while the build ran/.test(linkedStagingError.message), linkedStagingError?.message);
+ok("the directory the link names keeps its files", existsSync(join(`${linkedStaging.scratch}-moved`, "keep.txt")));
+ok("the executable behind the link is not published", !existsSync(linkedStaging.exe));
+
+// A directory that replaced the output's own directory, holding a directory at the scratch name:
+// the output-parent identity is required too, so the cleanup leaves it alone.
+const replacedParent = stagingOut("parent");
+const replacedParentStub = stubCompiler("stub-replaced-parent", [
+  'dir=$(dirname "$out")',
+  'name=$(basename "$dir")',
+  'up=$(dirname "$dir")',
+  'mv "$up" "$up-build"',
+  'mkdir -p "$up/$name"',
+  'printf "sentinel" > "$up/$name/keep.txt"',
+].join("\n"), 1);
+const replacedParentError = await buildWith(replacedParentStub, stagingApp, replacedParent.out);
+ok("a failed compile leaves a directory that replaced the output's directory alone",
+  replacedParentError !== null && /scriptc build failed/.test(replacedParentError.message) &&
+  existsSync(join(dirname(replacedParent.scratch), basename(replacedParent.scratch), "keep.txt")),
+  replacedParentError?.message);
+
+// Packaging never sweeps a scratch directory. The pre-compile, cache and page-only paths remove a
+// stale scratch explicitly before publishing; a fresh build's cleanup is identity-gated, so a
+// directory that check deliberately left alone (an unowned replacement) must survive installBundle.
+const packageApp = appDir("packaging-no-sweep");
+const packageOut = join(packageApp, "bin", "hello");
+mkdirSync(dirname(packageOut), { recursive: true });
+const packagePaths = outputPaths(packageOut, false);
+const packageScratch = scriptcScratchDir(packagePaths.executable);
+mkdirSync(packageScratch, { recursive: true });
+writeFileSync(join(packageScratch, "keep.txt"), "keep");
+installBundle(packagePaths, packagePaths.executable, "hello", [], null, packageApp);
+ok("packaging leaves a scratch directory it did not make",
+  existsSync(join(packageScratch, "keep.txt")), readdirSync(dirname(packageOut)).join(","));
+
+// The identity pair a build checks is the one it recorded, not a value a later observation of the
+// same path overwrites: an overlapping emit for one output cannot lend a check the directory it
+// saw, which may be a replacement the first build never checked.
+const ownershipApp = appDir("ownership-per-invocation");
+const ownershipOut = join(ownershipApp, "bin", "hello");
+const ownershipPaths = outputPaths(ownershipOut, false);
+const firstOwnership = ensureOutputDir(ownershipApp, ownershipOut);
+ok("the output's directory is recorded", firstOwnership !== null);
+const ownershipParent = dirname(ownershipOut);
+renameSync(ownershipParent, `${ownershipParent}-moved`);
+mkdirSync(ownershipParent, { recursive: true });
+const secondOwnership = ensureOutputDir(ownershipApp, ownershipOut);
+ok("a second observation sees the replacement directory",
+  firstOwnership !== null && secondOwnership !== null &&
+  (firstOwnership.dev !== secondOwnership.dev || firstOwnership.ino !== secondOwnership.ino),
+  JSON.stringify({ firstOwnership, secondOwnership }));
+ok("a check uses its own observation, not a later one for the same path",
+  /directory changed/.test(refuses(() => revalidateOutput(ownershipPaths, ownershipOut, ownershipApp, firstOwnership))?.message ?? ""));
+ok("a check against the directory it just observed passes",
+  refuses(() => revalidateOutput(ownershipPaths, ownershipOut, ownershipApp, secondOwnership)) === null);
 
 if (failed > 0) {
   console.error(`\n${failed} check${failed === 1 ? "" : "s"} failed`);

@@ -7,8 +7,9 @@
 // script that sets an Image's src, or fetches a URL the build couldn't see, resolves it against
 // the bundle just as it resolved against the app's directory before.
 
-import { type Stats, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
-import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { type Stats, chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, extname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { createHash } from "node:crypto";
 
 /** One file the bundle holds: where it comes from and where it goes, relative to the bundle. */
@@ -185,6 +186,181 @@ export function removeStaleRuntimeLinks(beside: string, resources: string): void
   }
 }
 
+/** A directory a build writes into, seen from a trusted root: `root` is a directory the build may
+ *  rely on, and `segments` are the names below it, outermost first. */
+export interface DirChain {
+  root: string;
+  segments: string[];
+}
+
+/** `lstat` a name without following it, treating a missing name (or a parent that is not a
+ *  directory) as absent and preserving every other error: a failure the walk did not expect is
+ *  the caller's to report, never a name to call a file. */
+function lstatStrict(path: string): Stats | null {
+  try {
+    return lstatSync(path);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return null;
+    throw error;
+  }
+}
+
+/** The canonical path of a directory the build may rely on, or null when it cannot be resolved. */
+function canonicalDir(path: string): string | null {
+  try {
+    return realpathSync(path);
+  } catch {
+    return null;
+  }
+}
+
+/** Whether `path` is `dir` itself or a name below it, judged from the paths' text alone. */
+function inside(dir: string, path: string): boolean {
+  const rel = relative(dir, path);
+  return rel === "" || (!rel.startsWith(".." + sep) && rel !== ".." && !isAbsolute(rel));
+}
+
+/** Platform aliases that are still the system's even when the output is nowhere near a trusted
+ *  directory: macOS's root-level links into `/private`. */
+const SYSTEM_ALIASES: readonly string[] = process.platform === "darwin" ? ["/tmp", "/var", "/etc"] : [];
+
+/** The link spellings the walk may follow: the platform's own aliases (macOS's root-level links
+ *  into `/private`), and every name on the way to the app, the working directory, home and the
+ *  temporary directory that is itself a symbolic link (a home or temporary directory reached
+ *  through a mounted path). A link is followed only when its own spelling is one of these; a
+ *  target that merely sits under a trusted directory is not enough, or an ordinary link on an
+ *  output path to one of them would pass the walk. */
+function aliasSpellings(appDir: string | null): string[] {
+  const spellings: string[] = [];
+  const add = (path: string): void => {
+    if (!spellings.includes(path)) spellings.push(path);
+  };
+  for (const alias of SYSTEM_ALIASES) add(alias);
+  for (const dir of [appDir, process.cwd(), homedir(), tmpdir()]) {
+    if (dir === null) continue;
+    for (let at = resolve(dir); ; at = dirname(at)) {
+      if (lstatIfPresent(at)?.isSymbolicLink() === true) add(at);
+      const up = dirname(at);
+      if (up === at) break;
+    }
+  }
+  return spellings;
+}
+
+/** The directory a symbolic link at `link` may be followed to: its canonical target, when the
+ *  link's own spelling is a recognized alias (see aliasSpellings). A dangling or looping link
+ *  resolves to null without throwing, so the walk reports it as a link rather than failing to
+ *  read it. */
+function aliasTarget(link: string, aliases: readonly string[]): string | null {
+  if (!aliases.includes(link)) return null;
+  return canonicalDir(link);
+}
+
+/**
+ * The chain for a directory outside the app's own: every name from the volume's root down is
+ * inspected without following it, and only a recognized alias spelling is followed. The anchor is
+ * the deepest component verified to be a real directory, so the names below it are exactly the
+ * ones the build creates or writes through, and `makeChain` checks them again as it makes them.
+ * Nothing in the output's own path is passed to `realpathSync` before it is inspected, so a link
+ * planted at the destination — or at an ordinary directory above it — is reported instead of
+ * trusted.
+ */
+function externalChain(target: string, aliases: readonly string[]): DirChain {
+  const volume = parse(target).root;
+  const rest = relative(volume, target);
+  const parts = rest === "" ? [] : rest.split(sep);
+  let root = volume;
+  let at = 0;
+  while (at < parts.length) {
+    const next = join(root, parts[at]);
+    const held = lstatStrict(next);
+    if (held === null) break;
+    if (held.isSymbolicLink()) {
+      const real = aliasTarget(next, aliases);
+      if (real === null) break;
+      root = real;
+      at++;
+      continue;
+    }
+    if (!held.isDirectory()) break;
+    root = next;
+    at++;
+  }
+  return { root, segments: parts.slice(at) };
+}
+
+/**
+ * The chain of names from a trusted root down to `dir`.
+ *
+ * Inside `appDir` the root is the app directory's canonical path, so every component below it is
+ * the project's and is checked one at a time, while a link above it (macOS's `/tmp` ->
+ * `/private/tmp`, `/var` -> `/private/var`) belongs to the system and is followed. An output may
+ * name the app either way — through the path the caller typed or through its canonical spelling —
+ * so both are recognized before an output is called external.
+ *
+ * Outside it — an `-o` path pointing anywhere else — the walk starts at the volume's root and
+ * follows nothing but a recognized alias spelling (see aliasSpellings), so links at any of the
+ * output's own components are found.
+ */
+export function dirChain(dir: string, appDir: string | null = null): DirChain {
+  const target = resolve(dir);
+  if (appDir !== null) {
+    const lexical = resolve(appDir);
+    const canonical = canonicalDir(lexical);
+    for (const root of canonical === null || canonical === lexical ? [lexical] : [lexical, canonical]) {
+      if (!inside(root, target)) continue;
+      const rel = relative(root, target);
+      const segments = rel === "" ? [] : rel.split(sep);
+      return { root: canonical !== null ? canonical : root, segments };
+    }
+  }
+  return externalChain(target, aliasSpellings(appDir));
+}
+
+/** The first directory in `chain` that exists and is a symbolic link or not a directory, with whether
+ *  it is a link, or null when every directory that exists in it is a real one. A name that does not
+ *  exist yet ends the walk: the build is about to create it, and the ones below it. */
+export function linkedComponent(chain: DirChain): { path: string; link: boolean } | null {
+  let current = chain.root;
+  for (const segment of chain.segments) {
+    current = join(current, segment);
+    const held = lstatStrict(current);
+    if (held === null) return null;
+    if (held.isSymbolicLink()) return { path: current, link: true };
+    if (!held.isDirectory()) return { path: current, link: false };
+  }
+  return null;
+}
+
+/** Creates every name in `chain` that is missing, one at a time from the trusted root, and checks
+ *  each one it finds or makes: a symbolic link or a file where a directory must go is answered
+ *  rather than carried through, so no directory below it is created somewhere else. A name made
+ *  between the check and the call is read back and answered the same way; any other failure
+ *  (permission, storage) is preserved for the caller instead of being reported as a file. */
+export function makeChain(chain: DirChain): { path: string; link: boolean } | null {
+  let current = chain.root;
+  for (const segment of chain.segments) {
+    current = join(current, segment);
+    let held = lstatStrict(current);
+    if (held === null) {
+      try {
+        mkdirSync(current);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== "EEXIST" && code !== "ENOENT" && code !== "ENOTDIR") throw error;
+        held = lstatStrict(current);
+        if (held === null) throw error;
+      }
+      if (held === null) held = lstatStrict(current);
+    }
+    if (held === null) return { path: current, link: false };
+    if (held.isSymbolicLink()) return { path: current, link: true };
+    if (!held.isDirectory()) return { path: current, link: false };
+  }
+  return null;
+}
+
 /** Refuses a write whose destination directory does not resolve inside the build's output root:
  *  a symbolic link planted in the output could otherwise aim a copy at another directory. */
 export function assertInsideOutput(path: string, root: string): void {
@@ -192,6 +368,34 @@ export function assertInsideOutput(path: string, root: string): void {
   const realRoot = realpathSync(root);
   if (real !== realRoot && !real.startsWith(realRoot + sep)) {
     throw new Error(`native: refusing to write ${path}: its directory resolves to ${real}, outside ${realRoot}`);
+  }
+}
+
+/** Puts a copy of `from` at `to` through the same checked path a fresh build's output takes: the
+ *  directory that holds the name is made one name at a time from `root`, so a link planted at one
+ *  of them is refused rather than followed, and the copy lands under a fresh exclusive name in a
+ *  directory of its own and is renamed into place, so a link planted at the final name is replaced
+ *  rather than written through. */
+export function placeFileChecked(from: string, to: string, root: string,
+  options: { mode?: number; replaceExisting?: boolean } = {}): void {
+  const parent = dirname(to);
+  const bad = makeChain(dirChain(parent, root));
+  if (bad !== null) {
+    throw new Error(`native: refusing to write ${to}: ${bad.path} is ${bad.link ? "a symbolic link" : "a file"}, not a directory`);
+  }
+  assertInsideOutput(parent, root);
+  const tempDir = mkdtempSync(join(parent, ".native-write-"));
+  try {
+    const temp = join(tempDir, basename(to));
+    copyFileSync(from, temp);
+    if (options.mode !== undefined) chmodSync(temp, options.mode);
+    if (options.replaceExisting === true) {
+      const held = lstatIfPresent(to);
+      if (held !== null && !held.isFile()) rmSync(to, { force: true });
+    }
+    renameSync(temp, to);
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
   }
 }
 
@@ -205,18 +409,7 @@ export function installRuntimeDataFile(from: string, to: string, root: string): 
     if (existing.isSymbolicLink()) throw new Error(`native: refusing to replace ${to}: it is a symbolic link`);
     if (!existing.isFile()) throw new Error(`native: refusing to replace ${to}: it is not a regular file`);
   }
-  const parent = dirname(to);
-  mkdirSync(parent, { recursive: true });
-  assertInsideOutput(parent, root);
-  const tempDir = mkdtempSync(join(parent, ".native-data-"));
-  try {
-    const temp = join(tempDir, basename(to));
-    copyFileSync(from, temp);
-    if (existing !== null) rmSync(to, { force: true });
-    renameSync(temp, to);
-  } finally {
-    rmSync(tempDir, { recursive: true, force: true });
-  }
+  placeFileChecked(from, to, root, { replaceExisting: true });
   rmSync(from, { force: true });
 }
 
@@ -270,7 +463,12 @@ export function copyBundle(files: readonly BundleFile[], dir: string, keep: read
     }
     const dest = join(dir, ...file.dest.split("/"));
     const parent = dirname(dest);
-    mkdirSync(parent, { recursive: true });
+    // Every directory between the bundle's own and the file is made one name at a time: a link
+    // planted at one of them would otherwise carry this copy outside the bundle.
+    const bad = makeChain(dirChain(parent, dir));
+    if (bad !== null) {
+      throw new Error(`native: refusing to write ${dest}: ${bad.path} is ${bad.link ? "a symbolic link" : "a file"}, not a directory`);
+    }
     assertInsideOutput(parent, root);
     const existing = lstatIfPresent(dest);
     if (existing !== null && existing.isSymbolicLink()) {
