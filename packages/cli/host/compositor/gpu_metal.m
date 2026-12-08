@@ -608,25 +608,10 @@ static int gpu_render_scene_masks(GpuMetal *m, id<MTLCommandBuffer> cb, const Gp
     id<MTLTexture> mtex = gpu_mask_texture(m, gw, gh);
     id<MTLTexture> ctex = gpu_mask_texture(m, gw, gh);
     if (mtex == nil || ctex == nil || ms == NULL || cs == NULL) return 0;
-    NSUInteger xformOff = 0, clipOff = 0, stopOff = 0;
-    for (int pass = 0; pass < 2; pass++) {
-      const GpuScene *sub = pass == 0 ? ms : cs;
-      id<MTLTexture> tex = pass == 0 ? mtex : ctex;
-      if (!gpu_render_scene_masks(m, cb, sub)) return 0;
-      id<MTLBuffer> tb = gpu_tables(m, sub, &xformOff, &clipOff, &stopOff);
-      if (tb == nil) return 0;
-      MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-      rp.colorAttachments[0].texture = tex;
-      rp.colorAttachments[0].loadAction = MTLLoadActionClear;
-      rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-      rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
-      id<MTLRenderCommandEncoder> ren = [cb renderCommandEncoderWithDescriptor:rp];
-      [ren setViewport:(MTLViewport){0.0, 0.0, (double)gw, (double)gh, 0.0, 1.0}];
-      float v[2] = {(float)gw, (float)gh};
-      int n = gpu_encode_draws(m, sub, cb, tb, xformOff, clipOff, stopOff, v, ren);
-      [ren endEncoding];
-      if (n < 0) return 0;
-    }
+    // Each side renders its own opacity groups and masks first (gpu_render_subscene), so a
+    // group inside the mask composites its texture instead of drawing nothing.
+    if (!gpu_render_subscene(m, cb, ms, mtex, gw, gh)) return 0;
+    if (!gpu_render_subscene(m, cb, cs, ctex, gw, gh)) return 0;
     [m->maskMaskTex replaceObjectAtIndex:base + (NSUInteger)i withObject:mtex];
     [m->maskContentTex replaceObjectAtIndex:base + (NSUInteger)i withObject:ctex];
   }
@@ -790,6 +775,7 @@ static int gpu_encode_draws(GpuMetal *m, const GpuScene *scene, id<MTLCommandBuf
         im.src_uv[0] = 0.0f; im.src_uv[1] = 0.0f; im.src_uv[2] = 1.0f; im.src_uv[3] = 1.0f;
         im.uv_clamp[0] = 0.0f; im.uv_clamp[1] = 0.0f; im.uv_clamp[2] = 1.0f; im.uv_clamp[3] = 1.0f;
         im.tint[0] = im.tint[1] = im.tint[2] = im.tint[3] = mk->alpha;
+        im.clip_id = mk->clip_id;
         im.flags = 0;
         memcpy((unsigned char *)ringBuf.contents + ringOff, &im, sizeof(im));
         [enc setRenderPipelineState:m->maskPipeline];

@@ -223,7 +223,8 @@ typedef GPU_STRUCT(GpuMask) {
   gpu_u32 mask_scene;    // sub-scene for the mask image
   gpu_u32 content_scene; // sub-scene for the content
   float radius[4]; // the rounded corners the group sits inside, in device pixels
-  float _pad[2];
+  gpu_u32 clip_id; // the clip the group composites inside
+  float _pad;
 } GpuMask;
 
 /** Primitive 5: linear, radial and conic gradients. */

@@ -679,14 +679,6 @@ static int scene_chunk_gradient(GpuScene *s, const CompWalkChunk *c, const Scene
 
 /** Whether the chunk's map is the uniform device scale plus a translation: the Stage A subset.
  *  Rotated, scaled or skewed chunks take the fallback span. */
-/** Whether the map is a rotation with a uniform scale: the shader's distance fields keep their
- *  shape there, so rounded fills, rings, text and shadows stay exact. */
-static int scene_conformal(const SceneAffine *t) {
-  const double eps = 1e-6;
-  return fabs(t->a - t->d) < eps && fabs(t->b + t->c) < eps &&
-         (t->a * t->d - t->b * t->c) > 0.0;
-}
-
 /** Whether a chunk's commands are exact under any affine: a general matrix maps their boxes,
  *  points and local-space gradients, as opposed to shapes whose distance field needs a uniform
  *  scale. */
@@ -697,11 +689,10 @@ static int scene_chunk_affine_exact(CmdList *list, size_t first, size_t count) {
       case CMD_FILL:
         if (cmd->radius > 0) return 0;
         break;
+      // Media draws snap to an axis-aligned box, so a rotated map would stretch them: only the
+      // box and point primitives are exact under any affine.
       case CMD_LINE:
       case CMD_POLY:
-      case CMD_IMAGE:
-      case CMD_CANVAS:
-      case CMD_VIDEO:
       case CMD_GRADIENT_LINEAR:
       case CMD_GRADIENT_RADIAL:
       case CMD_GRADIENT_CONIC:
@@ -935,12 +926,20 @@ static int scene_mask_range(GpuScene *s, GpuMetal *gpu, CmdList *list, int list_
       if (depth_used >= 32) return 0;
       stack[depth_used++] = st;
       if (kind == CMD_CLIP) {
+        // A rectangular clip under a rotation is not a device rectangle; keep it on the replay.
+        if (fabs(st.t.b) > 1e-9 || fabs(st.t.c) > 1e-9) return 0;
         const Cmd *cmd = &list->cmds[i];
-        double dx0, dy0, dx1, dy1;
-        scene_point(&st.t, cmd->x, cmd->y, &dx0, &dy0);
-        scene_point(&st.t, cmd->x + cmd->w, cmd->y + cmd->h, &dx1, &dy1);
-        double x0 = dx0 < dx1 ? dx0 : dx1, y0 = dy0 < dy1 ? dy0 : dy1;
-        double x1 = dx0 < dx1 ? dx1 : dx0, y1 = dy0 < dy1 ? dy1 : dy0;
+        double xs[2] = {cmd->x, cmd->x + cmd->w}, ys[2] = {cmd->y, cmd->y + cmd->h};
+        double x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+        for (int k = 0; k < 4; k++) {
+          double px, py;
+          scene_point(&st.t, xs[k & 1], ys[k >> 1], &px, &py);
+          if (k == 0) { x0 = x1 = px; y0 = y1 = py; }
+          else {
+            if (px < x0) x0 = px; if (px > x1) x1 = px;
+            if (py < y0) y0 = py; if (py > y1) y1 = py;
+          }
+        }
         if (st.clip_count >= COMP_WALK_CLIPS) return 0;
         CompWalkClip *cl = &st.clips[st.clip_count++];
         memset(cl, 0, sizeof(*cl));
@@ -952,12 +951,14 @@ static int scene_mask_range(GpuScene *s, GpuMetal *gpu, CmdList *list, int list_
         double a = cmd->p0, b = cmd->p1, c = cmd->p2, d = cmd->p3;
         double tx = cmd->r[0], ty = cmd->r[1];
         SceneAffine cur = st.t;
-        st.t.a = a * cur.a + c * cur.b;
-        st.t.b = b * cur.a + d * cur.b;
-        st.t.c = a * cur.c + c * cur.d;
-        st.t.d = b * cur.c + d * cur.d;
-        st.t.tx = a * cur.tx + c * cur.ty + tx;
-        st.t.ty = b * cur.tx + d * cur.ty + ty;
+        // The display list's transform applies first, then the state around it: the new map is
+        // the current one composed with the command's, not the other way round.
+        st.t.a = cur.a * a + cur.c * b;
+        st.t.b = cur.b * a + cur.d * b;
+        st.t.c = cur.a * c + cur.c * d;
+        st.t.d = cur.b * c + cur.d * d;
+        st.t.tx = cur.a * tx + cur.c * ty + cur.tx;
+        st.t.ty = cur.b * tx + cur.d * ty + cur.ty;
       }
       run = i + 1;
     } else if (kind == CMD_UNCLIP) {
@@ -1145,6 +1146,32 @@ static int scene_mask_group(GpuScene *s, GpuMetal *gpu, CmdList *list, size_t at
   m->alpha = 1.0f;
   m->mask_scene = (gpu_u32)mask_scene;
   m->content_scene = (gpu_u32)content_scene;
+  // The group composites inside the clip it sits in, so content cannot escape an ancestor's
+  // overflow or rounded clip.
+  double cx0 = 0, cy0 = 0, cx1 = (double)s->pw, cy1 = (double)s->ph;
+  SceneClipCurves around;
+  memset(&around, 0, sizeof(around));
+  for (int k = 0; k < c->clip_count; k++) {
+    const CompWalkClip *cl = &c->clips[k];
+    double x0 = cl->x > cx0 ? cl->x : cx0;
+    double y0 = cl->y > cy0 ? cl->y : cy0;
+    double x1 = cl->x + cl->w < cx1 ? cl->x + cl->w : cx1;
+    double y1 = cl->y + cl->h < cy1 ? cl->y + cl->h : cy1;
+    cx0 = x0; cy0 = y0; cx1 = x1; cy1 = y1;
+    if (cx1 <= cx0 || cy1 <= cy0) break;
+  }
+  for (int k = c->clip_count - 1; k >= 0; k--) {
+    const CompWalkClip *cl = &c->clips[k];
+    if (cl->r <= 0) continue;
+    if (around.n >= 2) return 0;
+    SceneClipCurve *q = &around.c[around.n++];
+    memset(q, 0, sizeof(*q));
+    q->x = cl->x; q->y = cl->y; q->w = cl->w; q->h = cl->h;
+    for (int i = 0; i < 8; i++) q->radii[i] = cl->radii[i] > 0.0f ? cl->radii[i] : (float)cl->r;
+  }
+  int around_clip = gpu_scene_clip_curves(s, cx0, cy0, cx1, cy1, &around);
+  if (around_clip < 0) return 0;
+  m->clip_id = (gpu_u32)around_clip;
   d->kind = GPU_BATCH_MASK;
   d->index = (gpu_u32)(s->mask_count - 1);
   *after = pop;
@@ -1161,8 +1188,10 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
   size_t first = (size_t)c->first, end = first + (size_t)c->count;
   if (end > list->count) return 0;
   SceneAffine t = {c->m.m[0], c->m.m[1], c->m.m[4], c->m.m[5], c->m.m[12], c->m.m[13]};
-  if (!scene_uniform_scale(&t, s->scale) && !scene_conformal(&t) &&
-      !scene_chunk_affine_exact(list, first, end - first)) {
+  // A rotated or sheared map is exact only for the box and point primitives (fills, lines,
+  // polys, gradients); media draws snap to an axis-aligned box and SDF shapes, text and shadows
+  // need a uniform scale, so anything else keeps the uniform-scale requirement.
+  if (!scene_uniform_scale(&t, s->scale) && !scene_chunk_affine_exact(list, first, end - first)) {
     return 0;
   }
   if (!(t.a * t.d - t.b * t.c > 1e-12) && !(t.a * t.d - t.b * t.c < -1e-12)) {
