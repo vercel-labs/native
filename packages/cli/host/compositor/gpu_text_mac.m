@@ -40,6 +40,7 @@ typedef struct {
 typedef struct {
   CTFontRef font;
   uint32_t face_id;
+  uint16_t face_idx;
   uint8_t color_bits;
   uint64_t used;
 } GpuTextFontSlot;
@@ -291,6 +292,9 @@ static uint32_t gpu_text_font_lookup(GpuTextFonts *f, CTFontRef font, uint8_t *c
     GpuTextFontSlot *slot = &f->font_slots[(home + (uint32_t)i) & (GPU_TEXT_FONT_SLOTS - 1)];
     if (slot->font != font) continue;
     slot->used = ++f->font_tick;
+    if (slot->face_idx < (uint16_t)f->count && f->faces[slot->face_idx].id == slot->face_id) {
+      f->faces[slot->face_idx].used = ++f->tick;
+    }
     f->font_hits++;
     if (color_bits != NULL) *color_bits = slot->color_bits;
     return slot->face_id;
@@ -299,13 +303,15 @@ static uint32_t gpu_text_font_lookup(GpuTextFonts *f, CTFontRef font, uint8_t *c
   uint32_t face_id = gpu_text_face_id(f, font);
   if (face_id == 0) return 0;
   GpuTextFace *face = NULL;
+  int face_idx = -1;
   for (int i = 0; i < f->count; i++) {
     if (f->faces[i].id == face_id) {
       face = &f->faces[i];
+      face_idx = i;
       break;
     }
   }
-  if (face == NULL) return 0;
+  if (face == NULL || face_idx < 0) return 0;
   if (face->color_state < 0) {
     int traits = (CTFontGetSymbolicTraits(font) & kCTFontTraitColorGlyphs) != 0;
     int colr = 0;
@@ -333,6 +339,7 @@ static uint32_t gpu_text_font_lookup(GpuTextFonts *f, CTFontRef font, uint8_t *c
   if (victim->font != NULL) CFRelease(victim->font);
   victim->font = (CTFontRef)CFRetain(font);
   victim->face_id = face_id;
+  victim->face_idx = (uint16_t)face_idx;
   victim->color_bits = (uint8_t)(face->color_state & 3);
   victim->used = ++f->font_tick;
   if (color_bits != NULL) *color_bits = victim->color_bits;
