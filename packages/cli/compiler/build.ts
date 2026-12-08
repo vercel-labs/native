@@ -8,7 +8,7 @@ import { dirname, join, relative, resolve, basename, extname } from "node:path";
 import { spawn, spawnSync, type SpawnOptions } from "node:child_process";
 import { availableParallelism, tmpdir, totalmem } from "node:os";
 import { createRequire, registerHooks } from "node:module";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { installedPackage, nodeModulesDirs } from "./installed.ts";
 import { Diagnostics } from "./diagnostics.ts";
@@ -16,10 +16,10 @@ import { domGlobalsModule, nodeDeclaredGlobals } from "./dom-globals.ts";
 import { applyHostLink, buildTarget, buildingWindows, hostCommonCompileCommand, hostCompileCommand, hostCompositorCompileCommand, hostSources, hostSourceDigest, isCompositorBackend, prepareMetalShaders, windowsSqliteImportLibrary, MACOS } from "./native-host.ts";
 import { windowsIconObject } from "./windows-icon.ts";
 import { compileApp, type CompiledApp, type HandlerAttribute, type ScriptFile } from "./compile.ts";
-import { AssetBundle, copyBundle, publicDirOf, type BundleCopy, type BundleFile } from "./bundle.ts";
+import { AssetBundle, assertInsideOutput, clearBundleDir, copyBundle, installRuntimeDataFile, publicDirOf, removeStaleRuntimeLinks, type BundleCopy, type BundleFile } from "./bundle.ts";
 import { workerEntries } from "./worker-entries.ts";
 import { TABLE_FIELDS } from "./fields.ts";
-import { BuildCache, cacheEnabled, fastKey, programIdentity, programKey, programManifest, readBuildRecord, writeBuildRecord, writeManifest, type CacheEntry } from "./cache.ts";
+import { BuildCache, cacheEnabled, fastKey, programIdentity, programKey, programManifest, readBuildRecord, runtimeDataFileNames, writeBuildRecord, writeManifest, type CacheEntry } from "./cache.ts";
 import { findScriptc } from "./scriptc.ts";
 export { findScriptc } from "./scriptc.ts";
 import { PAGE_TABLES_DIR, PAGE_TABLES_FILE } from "../shared/page-tables.ts";
@@ -1477,16 +1477,22 @@ export function devDataPath(appDir: string): string {
 
 /** Writes the compiled tables to a file a runtime reads them from, replacing it atomically: a
  *  run that is starting reads either the old tables or the new ones. */
-function writeTables(file: string, app: CompiledApp): void {
-  mkdirSync(dirname(file), { recursive: true });
-  const tmp = file + ".tmp";
-  writeFileSync(tmp, JSON.stringify(app.tables));
+function writeTables(file: string, app: CompiledApp, root: string = dirname(file)): void {
+  const dir = dirname(file);
+  mkdirSync(dir, { recursive: true });
+  // A planted link at the tables directory would aim this write outside the build; a planted
+  // link at the temporary name would be rewritten through. The directory is refused when it is
+  // a link, the write must land inside the output root, and the temporary name is fresh.
+  refuseSymlink(dir, "the compiled tables directory");
+  assertInsideOutput(dir, root);
+  const tmp = join(dir, `.tables-${randomUUID()}.tmp`);
+  writeFileSync(tmp, JSON.stringify(app.tables), { flag: "wx" });
   renameSync(tmp, file);
 }
 
 /** Writes the compiled tables where a dev build's runtime reads them. */
 export function writeDevData(appDir: string, app: CompiledApp): void {
-  writeTables(devDataPath(appDir), app);
+  writeTables(devDataPath(appDir), app, appDir);
 }
 
 /** Where a release build's runtime reads the compiled tables: a file in the bundle's own
@@ -1496,8 +1502,8 @@ export function pageDataPath(resources: string): string {
 }
 
 /** Writes the compiled tables into a build's bundle, where the next launch reads them. */
-export function writePageData(resources: string, app: CompiledApp): void {
-  writeTables(pageDataPath(resources), app);
+export function writePageData(resources: string, app: CompiledApp, root: string = resources): void {
+  writeTables(pageDataPath(resources), app, root);
 }
 
 /** A page's scripts as one string: the dev command rebuilds when this changes, since a script
@@ -1858,13 +1864,16 @@ function removeOwnedDebugSymbols(output: string): void {
 }
 
 /** Publishes a finished build from its private scratch directory: the executable takes the
- *  requested path, the runtime data files sit beside it, and a debug-symbol bundle takes the
- *  executable's name. Nothing else in the directory is published; the scratch is removed. */
-function installStagedBuild(staged: string, output: string): void {
+ *  requested path, a debug-symbol bundle takes the executable's name, and the runtime data files
+ *  go to a holding directory the caller installs once the bundle exists. Nothing else in the
+ *  directory is published; the scratch is removed. */
+function installStagedBuild(staged: string, output: string): string | null {
   const dir = dirname(staged);
   const name = basename(staged);
   replaceFile(staged, output);
   let publishedSymbols = false;
+  // Runtime data (ICU's icudt78l.dat) waits here until the bundle's resources exist.
+  let held: string | null = null;
   for (const entry of readdirSync(dir)) {
     // Only the executable, its debug symbols and the runtime's data files are published; an
     // interrupted or older compiler's IR stays in the scratch and is removed with it.
@@ -1873,11 +1882,57 @@ function installStagedBuild(staged: string, output: string): void {
     if (entry === `${name}.dSYM`) {
       publishDebugSymbols(from, `${output}.dSYM`, output);
       publishedSymbols = true;
-    } else replaceFile(from, join(dirname(output), entry));
+      continue;
+    }
+    if (held === null) held = mkdtempSync(join(tmpdir(), "native-data-"));
+    copyFileSync(from, join(held, entry));
+    rmSync(from, { force: true });
   }
   // A release build has no symbols; do not leave an earlier dev build's bundle behind.
   if (!publishedSymbols) removeOwnedDebugSymbols(output);
   rmSync(dir, { recursive: true, force: true });
+  return held;
+}
+
+/** Installs the runtime's data files (ICU's icudt78l.dat) where the runtime reads them. On
+ *  Linux and Windows that is beside the executable. A macOS bundle may hold only its executable
+ *  in Contents/MacOS — codesign refuses a bundle with a data file there ("In subcomponent") — so
+ *  there the file is a resource in Contents/Resources and a relative symbolic link beside the
+ *  executable keeps the path the runtime opens. */
+function installRuntimeData(held: string, paths: OutputPaths): void {
+  const root = paths.bundle ?? dirname(paths.executable);
+  for (const name of readdirSync(held)) {
+    const from = join(held, name);
+    if (paths.bundle === null) {
+      installRuntimeDataFile(from, join(dirname(paths.executable), name), root);
+      continue;
+    }
+    const to = join(paths.resources, name);
+    installRuntimeDataFile(from, to, root);
+    const link = join(dirname(paths.executable), name);
+    const existing = lstatIfPresent(link);
+    if (existing !== undefined && existing.isSymbolicLink()) continue;
+    if (existing !== undefined) rmSync(link, { force: true });
+    symlinkSync(relative(dirname(paths.executable), to), link);
+  }
+}
+
+/**
+ * The runtime data files a bundle cleanup keeps: the names the compiler's own runtime pack
+ * installs, and only in a bundle that holds them. A macOS bundle keeps ICU's data in
+ * Contents/Resources; on Linux and Windows the data sits beside the executable, so nothing in
+ * the resources directory is runtime data and nothing there is kept. A name is kept only while
+ * it is a regular file: a directory or a symbolic link a project planted must never survive the
+ * clean, whatever a build record says.
+ */
+function preservedRuntimeData(paths: OutputPaths): string[] {
+  if (paths.bundle === null || paths.resources === "") return [];
+  const keep: string[] = [];
+  for (const name of runtimeDataFileNames()) {
+    const held = lstatIfPresent(join(paths.resources, name));
+    if (held !== undefined && held.isFile() && !held.isSymbolicLink()) keep.push(name);
+  }
+  return keep;
 }
 
 /** Creates the output's directory and checks that it is a real directory, not a symbolic link:
@@ -1998,6 +2053,16 @@ function writeAppMetadata(resources: string, info: AppInfo): string | null {
   return writeIcns(png, join(resources, "AppIcon.icns")) ? "AppIcon" : null;
 }
 
+/** Removes the files an earlier build put in the bundle's resources, keeping the runtime's data
+ *  files: on macOS such a file is a resource in Contents/Resources, and a page-only build does
+ *  not run the compiler to install it again. A link whose file is gone is removed with it. */
+function removeBundleFiles(paths: OutputPaths): void {
+  clearBundleDir(paths.resources, preservedRuntimeData(paths),
+    paths.bundle ?? dirname(paths.executable));
+  // A link beside the executable that pointed at a data file in the bundle is removed with it.
+  removeStaleRuntimeLinks(dirname(paths.executable), paths.resources);
+}
+
 /** Puts the app's own files in place: the bundle beside the executable, the macOS wrapper
  *  that makes it a Finder app, and the requested path as a way to run it. A bundled build also
  *  writes the app's identity and icon. */
@@ -2011,12 +2076,15 @@ function installBundle(paths: OutputPaths, output: string, title: string, files:
   removeOwnScratch(output);
   if (paths.resources === "") return { count: 0, bytes: 0 };
   let copy: BundleCopy = { count: 0, bytes: 0 };
-  if (files.length > 0) copy = copyBundle(files, paths.resources);
+  if (files.length > 0) {
+    copy = copyBundle(files, paths.resources, preservedRuntimeData(paths),
+      paths.bundle ?? dirname(paths.executable));
+  }
   else {
     // An app bundle always has a Resources directory; one whose app has no files leaves it
     // empty, and an earlier build's files don't stay. A Linux build with nothing to bundle has
     // no resources directory at all, unless a release build writes its app facts there.
-    rmSync(paths.resources, { recursive: true, force: true });
+    removeBundleFiles(paths);
     if (info !== null) mkdirSync(paths.resources, { recursive: true });
   }
   const icon = info === null ? null : writeAppMetadata(paths.resources, info);
@@ -2527,7 +2595,7 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
         record.size === existing.size && record.mtimeMs === existing.mtimeMs) {
       progress?.phase("packaging");
       const assets = installBundle(paths, output, app.title, built.bundle === null ? [] : built.bundle.files, info);
-      writePageData(paths.resources, app);
+      writePageData(paths.resources, app, paths.bundle ?? dirname(output));
       packageRelease(paths, info, release);
       writeManifest(appDir, files);
       // Signing a macOS build is part of publishing it and changes the executable's mtime. The
@@ -2656,17 +2724,27 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   }
 
   // The compiler wrote the executable (and any runtime data file) into this output's scratch
-  // directory. Publish exactly those, then drop the scratch; nothing of another build is touched.
+  // directory. Publish the executable and keep the data files until the bundle exists, then
+  // drop the scratch; nothing of another build is touched.
+  let runtimeData: string | null = null;
   try {
-    installStagedBuild(stagedOutput, output);
+    runtimeData = installStagedBuild(stagedOutput, output);
   } finally {
     removeOwnScratch(output);
   }
+  const runtimeDataNames = runtimeData === null ? [] : readdirSync(runtimeData);
 
   // The app's own files, the page's tables, and the macOS wrapper that makes them a Finder app.
   progress?.phase("packaging");
   const assets = installBundle(paths, output, app.title, built.bundle === null ? [] : built.bundle.files, info);
-  if (paths.resources !== "") writePageData(paths.resources, app);
+  if (paths.resources !== "") writePageData(paths.resources, app, paths.bundle ?? dirname(output));
+  if (runtimeData !== null) {
+    try {
+      installRuntimeData(runtimeData, paths);
+    } finally {
+      rmSync(runtimeData, { recursive: true, force: true });
+    }
+  }
   // A release build is signed after everything the bundle holds is in place.
   packageRelease(paths, info, release);
 
@@ -2679,7 +2757,7 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   const scriptcMs = t2 - t1;
   // Remember the program this executable compiles, so an edit to the page alone can keep it, and
   // how long scriptc took, so the next build's progress can estimate where it is.
-  if (!dev) writeBuildRecord(appDir, output, { program: identity, size, mtimeMs: written.mtimeMs, scriptcMs });
+  if (!dev) writeBuildRecord(appDir, output, { program: identity, size, mtimeMs: written.mtimeMs, scriptcMs, data: runtimeDataNames });
   // Store the executable, its tables and everything needed to answer the same build without
   // scriptc, keyed by every module that went into it.
   if (cache !== null) {
