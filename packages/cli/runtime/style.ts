@@ -1374,11 +1374,11 @@ function applyText(el: Element, prop: string, value: string, parent: Node | null
   const decls = text === null ? null : compiledText(prop, text);
   if (decls === null) {
     // `all` applies its keyword to every property, at the place the declaration has in the
-    // cascade. `direction` is the one property it leaves alone.
+    // cascade. `direction` and `unicode-bidi` are the properties it leaves alone (CSS Cascade 4).
     if (prop === "all") {
       if (keyword === "") return;
       for (const name of P.PROPERTY_NAMES) {
-        if (name === "direction") continue;
+        if (name === "direction" || name === "unicode-bidi") continue;
         applyText(el, name, keyword, parent, important, author);
       }
       return;

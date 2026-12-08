@@ -297,6 +297,10 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   the box's start edge), `direction` (`ltr` or `rtl`, inherited, and set by the `dir`
   attribute: it moves `start` and `end`, and an rtl line takes its `text-indent` off the right edge;
   bidi reordering isn't done, so a run of another script stays in the order the document gives it),
+  `unicode-bidi` (`normal`, `embed`, `isolate`, `bidi-override`, `isolate-override`, `plaintext`;
+  not inherited, so an undeclared child starts at `normal`, and a `<bdi>` gets `isolate` from the
+  UA sheet. The value is parsed and computed for every element and kept for the API; with no bidi
+  reordering the text it would reorder is still drawn in document order),
   `writing-mode` (`horizontal-tb`, and `vertical-rl`/`vertical-lr`: the lines run down the page and stack across it, right
   to left or left to right, each line turned a quarter clockwise. The box's content is laid out in that frame, so an element
   child's width is the frame's block size and its height the frame's inline size, its margins, borders and padding swap and

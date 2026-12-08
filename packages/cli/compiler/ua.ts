@@ -13,6 +13,9 @@ body { display: block; margin: 8px; }
    dir="auto" isn't taken: it needs the first strong character of the text to decide. */
 [dir="rtl"] { direction: rtl; }
 [dir="ltr"] { direction: ltr; }
+/* A <bdi> isolates its content from the bidi context around it, as HTML's rendering section has
+   it: the element's own direction applies to its text and not to its neighbours'. */
+bdi { unicode-bidi: isolate; }
 head, style, script, link, meta, title, template, noscript, base, basefont, bgsound, area,
 datalist, noembed, noframes, param, rp, frame { display: none; }
 /* The hidden attribute hides an element whose sheet doesn't say otherwise, as HTML's rendering

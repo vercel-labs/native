@@ -644,6 +644,7 @@ export function valueText(p: number, v: number, u: number, currentColor: number,
     case P.P_TEXT_ALIGN: return keyword(TEXT_ALIGN_NAMES, v);
     case P.P_TEXT_JUSTIFY: return keyword(TEXT_JUSTIFY_NAMES, v);
     case P.P_DIRECTION: return keyword(DIRECTION_NAMES, v);
+    case P.P_UNICODE_BIDI: return keyword(P.UNICODE_BIDI_NAMES, v);
     case P.P_TEXT_ORIENTATION: return keyword(TEXT_ORIENTATION_NAMES, v);
     case P.P_TEXT_ALIGN_LAST: return v === 0 ? "auto" : keyword(TEXT_ALIGN_NAMES, v - 1);
     case P.P_FONT_PALETTE:
@@ -2112,6 +2113,9 @@ export class StyleDeclaration {
 
   get writingMode(): string { return this.getPropertyValue('writing-mode'); }
   set writingMode(value: string) { this.setProperty('writing-mode', value); }
+
+  get unicodeBidi(): string { return this.getPropertyValue('unicode-bidi'); }
+  set unicodeBidi(value: string) { this.setProperty('unicode-bidi', value); }
 
   get textTransform(): string { return this.getPropertyValue('text-transform'); }
   set textTransform(value: string) { this.setProperty('text-transform', value); }

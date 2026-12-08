@@ -74,6 +74,7 @@ export const FAST_TESTS: ReadonlySet<string> = new Set([
   "selectors-has-meta.ts",
   "svg-filter-core.ts",
   "transform-math.ts",
+  "unicode-bidi.ts",
   "vendored-declaration-pairing.ts",
   "wpt-pin.ts",
   "wpt-select.ts",
