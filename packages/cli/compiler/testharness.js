@@ -87,15 +87,13 @@ function __hRun(t, fn, args) {
   try {
     if (fn === undefined || fn === null) {
       // Nothing to run.
-    } else if (typeof fn.call === "function") {
-      if (args === undefined) fn.call(t, t);
-      else fn.apply(t, args);
-    } else if (args === undefined) {
-      fn(t);
-    } else if (typeof fn.apply === "function") {
-      fn.apply(t, args);
     } else {
-      fn(t);
+      // The listener's arguments when there are any, else the test itself, which is what a test
+      // function gets. A callable compiled without Function.prototype.apply still takes them, as a
+      // plain call through the real apply does.
+      var runArgs = args === undefined ? [t] : args;
+      if (typeof fn.apply === "function") fn.apply(t, runArgs);
+      else Function.prototype.apply.call(fn, t, runArgs);
     }
   } catch (e) { t._fail(e); }
   __hCurrent = prev;

@@ -49,6 +49,18 @@ function codeOnly(text: string): string {
   // 0 = code, 1 = template literal content. `braces` counts the open braces of the `${…}` on top.
   const stack: number[] = [0];
   const braces: number[] = [];
+  // Where the last significant token leaves the scanner: a `/` after one of these starts a regular
+  // expression rather than dividing. A regex body may hold a quote, and read as a string it would
+  // blank the code after it, so the body is read here and blanked whole.
+  let prev = "";
+  let prevWord = "";
+  // A `)` that closes an `if`/`while`/`for`/`with`/`switch`/`catch` head ends a value, but a `/`
+  // after it starts a regex: `if (ok) /re/.test(s)`. The word a `.` qualifies (`obj.of`) is a
+  // property name, not the keyword `of`, so it allows no regex after it either.
+  const heads: boolean[] = [];
+  const exprStart = (): boolean =>
+    prev === "" || prev === "=>" || prev === "head)" || "([{,;:=!&|?+-*%^~<>".indexOf(prev) >= 0 ||
+    /^(return|typeof|case|in|of|delete|void|throw|new|do|else|yield|await|instanceof)$/.test(prevWord);
   let i = 0;
   while (i < n) {
     const c = text[i];
@@ -58,15 +70,24 @@ function codeOnly(text: string): string {
         i += 2;
       } else if (c === "`") {
         stack.pop();
+        prev = "`";
+        prevWord = "";
         i++;
       } else if (c === "$" && text[i + 1] === "{") {
         stack.push(0);
         braces.push(0);
+        prev = "{";
+        prevWord = "";
         i += 2;
       } else {
         blank(i, i + 1);
         i++;
       }
+      continue;
+    }
+    // Whitespace leaves the last token in place: a `/` on the next line still follows it.
+    if (/\s/.test(c)) {
+      i++;
       continue;
     }
     if (c === "/" && text[i + 1] === "/") {
@@ -81,6 +102,38 @@ function codeOnly(text: string): string {
       const end = close < 0 ? n : close + 2;
       blank(i, end);
       i = end;
+      continue;
+    }
+    if (c === "/" && exprStart()) {
+      let j = i + 1;
+      let inClass = false;
+      let closed = false;
+      for (; j < n; j++) {
+        const d = text[j];
+        if (d === "\n") break;
+        if (d === "\\") {
+          j++;
+          continue;
+        }
+        if (d === "[") inClass = true;
+        else if (d === "]") inClass = false;
+        else if (d === "/" && !inClass) {
+          closed = true;
+          break;
+        }
+      }
+      if (!closed) {
+        // A lone slash divides; the body was never a regex.
+        prev = "/";
+        prevWord = "";
+        i++;
+        continue;
+      }
+      // Keep the slashes and blank the body: a quote or a brace in it is not code.
+      blank(i + 1, j);
+      i = j + 1;
+      prev = "w";
+      prevWord = "";
       continue;
     }
     if (c === "'" || c === '"') {
@@ -102,15 +155,35 @@ function codeOnly(text: string): string {
       // Step past the closing quote: left on it, it would open a second string and blank the
       // code between the two quotes, a brace included.
       i = closed ? k + 1 : k;
+      prev = c;
+      prevWord = "";
       continue;
     }
     if (c === "`") {
       stack.push(1);
+      prev = "`";
+      prevWord = "";
+      i++;
+      continue;
+    }
+    if (c === "(") {
+      heads.push(/^(?:if|while|for|with|switch|catch)$/.test(prevWord));
+      prev = "(";
+      prevWord = "";
+      i++;
+      continue;
+    }
+    if (c === ")") {
+      const head = heads.length > 0 && heads.pop() === true;
+      prev = head ? "head)" : ")";
+      prevWord = "";
       i++;
       continue;
     }
     if (c === "{") {
       if (braces.length > 0) braces[braces.length - 1]++;
+      prev = "{";
+      prevWord = "";
       i++;
       continue;
     }
@@ -119,14 +192,54 @@ function codeOnly(text: string): string {
         if (braces[braces.length - 1] === 0) {
           braces.pop();
           stack.pop();
+          prev = "}";
+          prevWord = "";
           i++;
           continue;
         }
         braces[braces.length - 1]--;
       }
+      prev = "}";
+      prevWord = "";
       i++;
       continue;
     }
+    if (/[A-Za-z_$]/.test(c) && (i === 0 || !/[\w$]/.test(text[i - 1]))) {
+      let k = i + 1;
+      while (k < n && /[\w$]/.test(text[k])) k++;
+      // A property name after a `.` is not the keyword it spells (`obj.of`). The last token
+      // survives whitespace and comments, so `obj. /* c */ of` counts as a property too.
+      const qualified = prev === ".";
+      prev = "w";
+      prevWord = qualified ? "" : text.slice(i, k);
+      i = k;
+      continue;
+    }
+    if (/[0-9]/.test(c) || (c === "." && /[0-9]/.test(text[i + 1] ?? ""))) {
+      let k = i + 1;
+      while (k < n && /[\w$.]/.test(text[k])) k++;
+      prev = "w";
+      prevWord = "";
+      i = k;
+      continue;
+    }
+    // A postfix `++`/`--` ends a value, so the next slash divides; a prefix one starts an
+    // expression, and the name after it is read next.
+    if ((c === "+" || c === "-") && text[i + 1] === c) {
+      prev = "w";
+      prevWord = "";
+      i += 2;
+      continue;
+    }
+    // An arrow's `>` starts the expression body; a comparison's `>` ends a value.
+    if (c === "=" && text[i + 1] === ">") {
+      prev = "=>";
+      prevWord = "";
+      i += 2;
+      continue;
+    }
+    prev = c;
+    prevWord = "";
     i++;
   }
   return out.join("");
@@ -857,12 +970,19 @@ function withoutDefault(text: string): string {
   return at < 0 ? text : text.slice(0, at);
 }
 
+/** Whether an assignment target is a member (`a.b`, `a[b]`, `a.b[c]`) rather than a name. */
+function memberTarget(text: string): boolean {
+  return /^[A-Za-z_$][\w$]*\s*(?:\.|\[)/.test(text.trim());
+}
+
 /**
  * The names a binding target gives to variables: an identifier, an object pattern
  * (`{a, b: c, d = 1, ...rest}`), or an array pattern (`[x, , ...rest]`). A `: type` annotation is
- * dropped. Null when the target isn't one of those.
+ * dropped. Null when the target isn't one of those, so a declaration with one bad element is not
+ * read as a binding of the others. An assignment target may write a member (`[a.b, c] = …`), and
+ * `allowMembers` lets that entry name nothing while the bound ones still count.
  */
-function patternNames(target: string): string[] | null {
+function patternNames(target: string, allowMembers = false): string[] | null {
   const colon = topLevelIndex(target, ":");
   const text = (colon < 0 ? target : target.slice(0, colon)).trim();
   if (text === "") return null;
@@ -877,7 +997,10 @@ function patternNames(target: string): string[] | null {
       if (e === "") continue;
       if (e.startsWith("...")) {
         const rest = e.slice(3).trim();
-        if (!/^[A-Za-z_$][\w$]*$/.test(rest)) return null;
+        if (!/^[A-Za-z_$][\w$]*$/.test(rest)) {
+          if (allowMembers && memberTarget(rest)) continue;
+          return null;
+        }
         out.push(rest);
         continue;
       }
@@ -886,9 +1009,10 @@ function patternNames(target: string): string[] | null {
       const c = topLevelIndex(e, ":");
       const eq = assignAt(e);
       if (c >= 0 && (eq < 0 || c < eq)) {
-        const ns = patternNames(withoutDefault(e.slice(c + 1)));
-        if (ns === null) return null;
-        for (const n of ns) out.push(n);
+        const value = withoutDefault(e.slice(c + 1));
+        const ns = patternNames(value, allowMembers);
+        if (ns !== null) for (const n of ns) out.push(n);
+        else if (!allowMembers || !memberTarget(value)) return null;
         continue;
       }
       const name = withoutDefault(e).trim();
@@ -907,13 +1031,17 @@ function patternNames(target: string): string[] | null {
       if (e === "") continue;
       if (e.startsWith("...")) {
         const rest = e.slice(3).trim();
-        if (!/^[A-Za-z_$][\w$]*$/.test(rest)) return null;
+        if (!/^[A-Za-z_$][\w$]*$/.test(rest)) {
+          if (allowMembers && memberTarget(rest)) continue;
+          return null;
+        }
         out.push(rest);
         continue;
       }
-      const ns = patternNames(withoutDefault(e));
-      if (ns === null) return null;
-      for (const n of ns) out.push(n);
+      const value = withoutDefault(e);
+      const ns = patternNames(value, allowMembers);
+      if (ns !== null) for (const n of ns) out.push(n);
+      else if (!allowMembers || !memberTarget(value)) return null;
     }
     return out;
   }
@@ -1253,8 +1381,10 @@ function assignsAt(code: string, at: number): boolean {
 }
 
 /** The names a parameter list or a binding target gives to variables: `[a, { b, c: d }, ...e]`
- *  binds `a`, `b`, `d` and `e`. A key before its `:` and a `: type` annotation name nothing. */
-function bindingNames(text: string): string[] {
+ *  binds `a`, `b`, `d` and `e`. A key before its `:` and a `: type` annotation name nothing. An
+ *  assignment target may write a member (`[a.b, c] = …`); with `allowMembers` that entry names
+ *  nothing while the bound ones still do. */
+function bindingNames(text: string, allowMembers = false): string[] {
   const names: string[] = [];
   const parts = splitTopLevelText(text, ",");
   if (parts === null) return names;
@@ -1262,7 +1392,9 @@ function bindingNames(text: string): string[] {
     let piece = part.trim();
     if (piece.startsWith("...")) piece = piece.slice(3).trim();
     const at = assignAt(piece);
-    for (const name of patternNames(at < 0 ? piece : piece.slice(0, at)) ?? []) {
+    const target = at < 0 ? piece : piece.slice(0, at);
+    if (allowMembers && memberTarget(target)) continue;
+    for (const name of patternNames(target, allowMembers) ?? []) {
       if (names.indexOf(name) < 0) names.push(name);
     }
   }
@@ -1274,6 +1406,11 @@ const NO_PARAMS = /^(?:if|for|while|switch|catch|with|function|return|typeof|new
 
 /** The index of the `of` or `in` a `for` head is built on, or -1 for its three-clause form. */
 function forSeparator(code: string, from: number, to: number): number {
+  // The first token of the target is the separator's left side, even when it spells `of` or `in`;
+  // a declaration in front of it is not the target, so `for (let of of rows)` binds `of`.
+  let first = nextCode(code, from);
+  const decl = /^(?:var|let|const)\b/.exec(code.slice(first, to));
+  if (decl !== null) first = nextCode(code, first + decl[0].length);
   let depth = 0;
   for (let i = from; i < to; i++) {
     const c = code[i];
@@ -1284,7 +1421,7 @@ function forSeparator(code: string, from: number, to: number): number {
     else if (depth === 0 && c === ";") return -1;
     else if (depth === 0 && /[A-Za-z_$]/.test(c) && (i === from || !/[\w$.]/.test(code[i - 1]))) {
       const word = /^[A-Za-z_$][\w$]*/.exec(code.slice(i, to));
-      if (word !== null && (word[0] === "of" || word[0] === "in")) return i;
+      if (word !== null && i > first && (word[0] === "of" || word[0] === "in")) return i;
     }
   }
   return -1;
@@ -1326,10 +1463,25 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
   let paramGroup: boolean | null = null;
   // A `{` right after `class …` opens the body, not a block.
   let classBody = false;
+  // The `var`/`let`/`const` of a `for` head this scan already bound.
+  let headDeclAt = -1;
+  // How many `{` blocks are open: a single-statement loop body ends at a `;` at its own depth,
+  // not at one inside an `if` block the statement holds.
+  let braceDepth = 0;
   // An arrow's expression body runs in the scope of its params until the expression ends, and a
-  // param list is scanned in a scope of its own until its `)`.
+  // param list is scanned in a scope of its own until its `)`. A braced body's scope waits in the
+  // list's entry for the `)`: a destructuring `{` or a call's `(` inside the list, as in
+  // `function f({ a }, b = g()) { … }`, is not the body and must not take its scope.
   const expressions: { scope: NameScope; depth: number }[] = [];
-  const lists: { close: number; scope: NameScope | null }[] = [];
+  const lists: { close: number; at: number; scope: NameScope | null; body: NameScope | null }[] = [];
+  // A `let`/`const` loop binding lives in a scope of its own, which ends with the loop's body.
+  const loopHeads: { close: number; scope: NameScope }[] = [];
+  const loopEnds: { at: number; scope: NameScope }[] = [];
+  const loopSemis: { after: number; depth: number; scope: NameScope }[] = [];
+  const dropScope = (scope: NameScope): void => {
+    const at = scopes.lastIndexOf(scope);
+    if (at > 0) scopes.splice(at, 1);
+  };
 
   const declare = (name: string, fnScoped: boolean): void => {
     if (fnScoped) {
@@ -1388,17 +1540,28 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
       if (last !== undefined && scopes[scopes.length - 1] === last.scope) scopes.pop();
     }
   };
+  // An expression-bodied arrow inside a param list ends with the list's `)`: `a = x => x` covers
+  // the default only, and the function body that follows is not the arrow's.
+  const endExpressionsAbove = (index: number): void => {
+    while (expressions.length > 0 && expressions[expressions.length - 1].depth > index + 1) {
+      const last = expressions.pop();
+      if (last !== undefined && scopes[scopes.length - 1] === last.scope) scopes.pop();
+    }
+  };
 
   // Where the last significant token leaves the scanner: a `/` after one of these starts a regular
-  // expression rather than dividing, and a regex body must not be read as code.
+  // expression rather than dividing, and a regex body must not be read as code. A `)` that closes
+  // an `if`/`while`/`for`/`with`/`switch`/`catch` head allows one, as `if (ok) /re/.test(s)` asks.
+  // The heads stack makes that `)` distinct.
   let prev = "";
   let prevWord = "";
+  const heads: boolean[] = [];
   const exprStart = (): boolean =>
-    prev === "" || "([{,;:=!&|?+-*%^~<>".indexOf(prev) >= 0 ||
+    prev === "" || prev === "head)" || "([{,;:=!&|?+-*%^~<>".indexOf(prev) >= 0 ||
     /^(return|typeof|case|in|of|delete|void|throw|new|do|else|yield|await|instanceof)$/.test(prevWord);
   // A token that ends a value: `a[b] = 1` writes a member of what came before it, not a pattern.
   const valueEnd = (): boolean =>
-    prev === ")" || prev === "]" || prev === "}" || prev === "'" || prev === '"' || prev === "`" ||
+    prev === ")" || prev === "head)" || prev === "]" || prev === "}" || prev === "'" || prev === '"' || prev === "`" ||
     (prev === "w" && !/^(?:var|let|const|return|typeof|case|in|of|delete|void|throw|new|else|do|yield|await|instanceof|default)$/.test(prevWord));
 
   for (let i = 0; i < code.length; i++) {
@@ -1431,19 +1594,24 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
           while (end < code.length && /[\w$]/.test(code[end])) end++;
           if (end > from) write(code.slice(from, end));
         }
+        // Both forms end a value: a `/` after `counter++` divides.
+        prev = "w";
+        prevWord = "";
         i++;
+        continue;
       }
       prev = c;
       prevWord = "";
       continue;
     }
     if (c === "{") {
+      braceDepth++;
       const close = closingBracket(code, i, "{", "}");
       const after = close < 0 ? -1 : nextCode(code, close + 1);
       // `({ a, b: c } = …)` binds `a` and `c`; an object literal is not followed by an `=`.
       if (close >= 0 && after >= 0 && code[after] === "=" && code[after + 1] !== "=" &&
         code[after + 1] !== ">" && (prev === "(" || prev === "[" || prev === "," || prev === "=" || prev === ":")) {
-        for (const name of bindingNames(code.slice(i, close + 1))) write(name);
+        for (const name of bindingNames(code.slice(i, close + 1), true)) write(name);
       }
       if (classBody) {
         // The class body's own scope: a field initializer here gives the field its value.
@@ -1459,7 +1627,29 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
       continue;
     }
     if (c === "}") {
+      if (braceDepth > 0) braceDepth--;
       if (scopes.length > 1) scopes.pop();
+      // A `let`/`const` loop's scope ends with its body's closing brace.
+      for (let k = loopEnds.length - 1; k >= 0; k--) {
+        if (loopEnds[k].at !== i) continue;
+        const end = loopEnds[k];
+        loopEnds.splice(k, 1);
+        dropScope(end.scope);
+      }
+      // A single-statement body that ends with a block — `for (…) if (…) { … }` — ends here too,
+      // unless the block continues the statement (`else`, `catch`, `finally`, a do-while's `while`).
+      if (loopSemis.length > 0) {
+        const next = nextCode(code, i + 1);
+        const word = /^[A-Za-z_$][\w$]*/.exec(code.slice(next));
+        if (word === null || !/^(?:else|catch|finally|while)$/.test(word[0])) {
+          for (let k = loopSemis.length - 1; k >= 0; k--) {
+            if (loopSemis[k].after >= i || loopSemis[k].depth !== braceDepth) continue;
+            const end = loopSemis[k];
+            loopSemis.splice(k, 1);
+            dropScope(end.scope);
+          }
+        }
+      }
       params = null;
       endExpressions();
       prev = "}";
@@ -1472,7 +1662,7 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
       // `[a, b] = …` binds what the pattern names; `a[b] = …` writes a member.
       if (close >= 0 && after >= 0 && code[after] === "=" && code[after + 1] !== "=" &&
         code[after + 1] !== ">" && !valueEnd()) {
-        for (const name of bindingNames(code.slice(i, close + 1))) write(name);
+        for (const name of bindingNames(code.slice(i, close + 1), true)) write(name);
       }
       prev = "[";
       prevWord = "";
@@ -1481,6 +1671,8 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
     if (c === "(") {
       const close = closingBracket(code, i, "(", ")");
       const after = close < 0 ? -1 : nextCode(code, close + 1);
+      // An `if`/`while`/`for`/`with`/`switch`/`catch` head: its `)` is where the condition ends.
+      heads.push(/^(?:if|while|for|with|switch|catch)$/.test(prevWord));
       const arrow = after >= 0 && code[after] === "=" && code[after + 1] === ">";
       // `m(a) { … }` and `m(a): T { … }` hold a method's params; `if (…)` and a call do not.
       const method = !arrow && after >= 0 && (code[after] === "{" || code[after] === ":") &&
@@ -1500,12 +1692,15 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
         // to the page, so the list is scanned here and its scope ends with its `)`.
         if (!arrow || code[nextCode(code, after + 2)] === "{") {
           const list: NameScope = { names, fn: false };
+          const at = scopes.length;
           scopes.push(list);
-          lists.push({ close, scope: list });
-          params = { names, fn: fnScoped };
+          // The body's scope is handed over at the list's `)`, so a destructuring pattern or a
+          // call before it cannot take the body's scope for its own. Its names are a copy: a `var`
+          // in the body must not hide a write that stood in a default.
+          lists.push({ close, at, scope: list, body: { names: new Set(names), fn: fnScoped } });
         } else {
           // An expression body keeps its params in scope until the expression ends.
-          lists.push({ close, scope: null });
+          lists.push({ close, at: scopes.length, scope: null, body: null });
           expression(names);
         }
       } else {
@@ -1523,11 +1718,44 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
       if (lists.length > 0 && lists[lists.length - 1].close === i) {
         const list = lists.pop();
         listEnd = true;
-        if (list !== undefined && list.scope !== null && scopes[scopes.length - 1] === list.scope) scopes.pop();
+        if (list !== undefined) {
+          // An expression-bodied arrow inside the list covers the default only, not the body.
+          endExpressionsAbove(list.at);
+          if (list.scope !== null && scopes[scopes.length - 1] === list.scope) scopes.pop();
+          // The list is over, so the `{` that follows is its function's body.
+          if (list.body !== null) params = list.body;
+        }
       }
       if (!listEnd && (c === "," || c === ";" || c === ")" || c === "]" || c === "}")) endExpressions();
-      if (c === ";") params = null;
-      prev = c;
+      if (c === ";") {
+        params = null;
+        // A single-statement loop body ends at its `;`, and its binding's scope with it.
+        for (let k = loopSemis.length - 1; k >= 0; k--) {
+          // A `;` inside an `if` block the body holds is not the body's own end.
+          if (loopSemis[k].after >= i || loopSemis[k].depth !== braceDepth) continue;
+          const end = loopSemis[k];
+          loopSemis.splice(k, 1);
+          dropScope(end.scope);
+        }
+      }
+      let head = false;
+      if (c === ")") {
+        head = heads.length > 0 && heads.pop() === true;
+        // The `)` of a `let`/`const` loop head opens the loop's scope over its body.
+        for (let k = loopHeads.length - 1; k >= 0; k--) {
+          if (loopHeads[k].close !== i) continue;
+          const loop = loopHeads[k];
+          loopHeads.splice(k, 1);
+          const body = nextCode(code, i + 1);
+          if (code[body] === "{") {
+            const end = closingBracket(code, body, "{", "}");
+            if (end >= 0) loopEnds.push({ at: end, scope: loop.scope });
+          } else if (code[body] !== undefined) {
+            loopSemis.push({ after: i, depth: braceDepth, scope: loop.scope });
+          }
+        }
+      }
+      prev = c === ")" && head ? "head)" : c;
       prevWord = "";
       continue;
     }
@@ -1540,12 +1768,21 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
     i = end - 1;
     const at = nextCode(code, end);
     prev = "w";
-    prevWord = name;
+    // A property name after a `.` is not the keyword it spells (`obj.of`).
+    prevWord = qualified ? "" : name;
     if (name === "var") {
+      if (end - name.length === headDeclAt) {
+        headDeclAt = -1;
+        continue;
+      }
       declareNames(end, true);
       continue;
     }
     if (name === "let" || name === "const") {
+      if (end - name.length === headDeclAt) {
+        headDeclAt = -1;
+        continue;
+      }
       declareNames(end, false);
       continue;
     }
@@ -1577,17 +1814,28 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
       const close = code[at] === "(" ? closingBracket(code, at, "(", ")") : -1;
       const sep = close < 0 ? -1 : forSeparator(code, at + 1, close);
       if (sep >= 0) {
-        // `for (x of …)` and `for (x in …)` write the name they stand on. With a declaration the
-        // loop binds it, and the head holds no other assignment.
-        const decl = /^\s*(var|let|const)\s+/.exec(code.slice(at + 1, close));
+        // `for (x of …)` and `for (x in …)` write the name they stand on. With `let` or `const`
+        // the loop binds it in a scope of its own, which ends with the loop's body; `var` binds
+        // where it stood.
+        const decl = /^\s*(var|let|const)\b/.exec(code.slice(at + 1, close));
         const from = decl === null ? at + 1 : at + 1 + decl[0].length;
-        for (const one of bindingNames(code.slice(from, sep))) {
-          if (decl === null) write(one);
-          else declare(one, decl[1] === "var");
+        // Without a declaration the head is an assignment target, which may write a member.
+        const bound = bindingNames(code.slice(from, sep), decl === null);
+        if (decl !== null && decl[1] !== "var") {
+          scopes.push({ names: new Set(bound), fn: false });
+          loopHeads.push({ close, scope: scopes[scopes.length - 1] });
+        } else {
+          for (const one of bound) {
+            if (decl === null) write(one);
+            else declare(one, true);
+          }
         }
-        i = close;
-        prev = ")";
-        prevWord = "";
+        // The head's declaration is bound already: its initializer scan must not cross the `in`/
+        // `of` separator and take the source's commas for declarator commas.
+        if (decl !== null) headDeclAt = at + 1 + decl[0].length - decl[0].trimStart().length;
+        // The head still runs where it stands: a binding default and the `in`/`of` source can
+        // assign, as `for (const k of (list = make()))` writes `list`. Scan the head from its `(`.
+        i = at - 1;
       }
       continue;
     }

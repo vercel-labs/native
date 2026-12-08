@@ -86,7 +86,7 @@ const noCallNoApply: any = (arg: unknown) => { argument = arg; };
 noCallNoApply.call = undefined;
 noCallNoApply.apply = undefined;
 harness.__hRun(make("callable without call or apply"), noCallNoApply, ["event"]);
-check("a callable without call or apply still runs", argument !== null);
+check("a callable without call or apply gets the listener's arguments", argument === "event", String(argument));
 const listenerTest = make("step function arguments");
 const listener = listenerTest.step_func(function (this: any, event: any) { seen = event; });
 harness.__hRun(listenerTest, listener, ["the event"]);
