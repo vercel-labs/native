@@ -89,12 +89,18 @@ hoists("a loop declaration needs no space before its pattern", "for (const[k] of
 hoists("a member entry in a loop pattern leaves the bare target written",
   "for ([sink.value, bareTarget] of rows) {}", ["bareTarget"]);
 
-// The operators that assign: the prefix increments and every compound form.
+// The operators that assign: the prefix increments and the compound arithmetic and bitwise forms.
 hoists("a prefix increment writes its name", "++count;", ["count"]);
 hoists("a prefix decrement writes its name", "--count;", ["count"]);
 hoists("a postfix increment writes its name", "count++;", ["count"]);
-hoists("compound assignments write their names", "mask |= 1; pow **= 2; val ??= 3; shift <<= 1; both &&= true;",
-  ["mask", "pow", "val", "shift", "both"]);
+hoists("compound assignments write their names", "mask |= 1; pow **= 2; shift <<= 1; sum += 1;",
+  ["mask", "pow", "shift", "sum"]);
+// A logical assignment reads its target before it writes, and writes only on the path that does not
+// short-circuit, so V8 throws a ReferenceError for an undeclared name instead of creating the
+// page's global: the scan counts no write for `&&=`, `||=` or `??=`.
+hoists("a logical or assignment declares nothing", "unset ||= 1;", []);
+hoists("a logical and assignment declares nothing", "unset &&= 1;", []);
+hoists("a nullish assignment declares nothing", "unset ??= 1;", []);
 hoists("an assignment after a line break writes its name", "value\r\n  = 1;", ["value"]);
 
 // A destructuring assignment binds the names in its pattern: a shorthand entry and the value after
@@ -102,6 +108,35 @@ hoists("an assignment after a line break writes its name", "value\r\n  = 1;", ["
 hoists("an array destructuring assignment writes the names it binds", "[a, b] = [1, 2];", ["a", "b"]);
 hoists("an object destructuring assignment writes the names it binds", "({ c, d: e } = obj);", ["c", "e"]);
 hoists("an array literal that assigns nothing writes nothing", "var pair = [a, b];", []);
+// An array pattern in expression position is a destructuring assignment too, so the names it binds
+// are the page's; a member bracket after a completed value is not.
+hoists("an array pattern in an assignment's value writes its names", "zzA = [zzB] = zzList;", ["zzA", "zzB"]);
+hoists("an array pattern after a return writes its names", "function f() { return [zzB] = zzList; }", ["zzB"]);
+hoists("an array pattern as a call argument writes its names", "noop([zzB] = zzList);", ["zzB"]);
+hoists("a member index in an assignment's value writes nothing", "zzA = zzList[0] = 1;", ["zzA"]);
+
+// A `[` where a statement may begin begins an array destructuring assignment, so a braceless control
+// body or a bracket after a block still writes the names its pattern binds; a bracket that follows a
+// completed value indexes a member and writes nothing.
+hoists("an array pattern as an if body writes its names", "if (true) [zzA] = [1];", ["zzA"]);
+hoists("an array pattern after an if body writes its names", "if (zzB) {} [zzA] = [1];", ["zzA"]);
+hoists("an array pattern as a while body writes its names", "while (zzB) [zzA] = [1];", ["zzA"]);
+hoists("an array pattern as a for body writes its names",
+  "for (let i = 0; i < 1; i++) [zzA] = [1];", ["zzA"]);
+hoists("an array pattern as a with body writes its names", "with (zzB) [zzA] = [1];", ["zzA"]);
+hoists("an array pattern after a bare block writes its names", "{ noop(); } [zzA] = [1];", ["zzA"]);
+hoists("an array pattern in an else arm writes its names", "if (zzB) {} else [zzA] = [1];", ["zzA"]);
+hoists("an array pattern as a do body writes its names", "do [zzA] = [1]; while (false);", ["zzA"]);
+hoists("an array pattern under a label writes its names", "zzLabel: [zzA] = [1];", ["zzA"]);
+hoists("an array pattern after a semicolon writes its names", "noop(); [zzA] = [1];", ["zzA"]);
+hoists("an object pattern as a parenthesized if body writes its names", "if (zzB) ({ zzA } = zzObj);", ["zzA"]);
+hoists("an object pattern in a parenthesized else arm writes its names",
+  "if (zzB) {} else ({ zzA } = zzObj);", ["zzA"]);
+hoists("a member index after a name writes nothing", "zzArr[0] = 1;", []);
+hoists("a member index after a call writes nothing", "getList()[0] = 1;", []);
+hoists("a member index after a parenthesized object writes nothing", "({ zzKey: 1 })[0] = 2;", []);
+hoists("a member index after an object literal's brace writes nothing", "noop({}[0] = 1);", []);
+hoists("a member index after an array element writes nothing", "zzArr[0][1] = 1;", []);
 
 // A class field initializer gives the field its value in the class body. A class body is strict,
 // so a write in a method body is a ReferenceError there and no page global: no binding is needed.
@@ -260,7 +295,7 @@ hoists("an async function declaration still binds its name", "async function zzN
 hoists("a parenthesized target after else writes its name", "if (ok) {} else (zzTarget) = 1;", ["zzTarget"]);
 hoists("a parenthesized target after do writes its name", "do (zzTarget) = 1; while (false);", ["zzTarget"]);
 hoists("a parenthesized compound assignment writes its name", "(zzTarget) += 1;", ["zzTarget"]);
-hoists("a parenthesized logical assignment writes its name", "(zzTarget) ??= 1;", ["zzTarget"]);
+hoists("a parenthesized logical assignment declares nothing", "(zzTarget) ??= 1;", []);
 hoists("a parenthesized prefix update writes its name", "++(zzTarget);", ["zzTarget"]);
 hoists("a parenthesized postfix update writes its name", "(zzTarget)--;", ["zzTarget"]);
 hoists("a parenthesized argument of a call is not a target", "obj(zzTarget) = 1;", []);

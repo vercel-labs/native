@@ -1658,8 +1658,10 @@ function closingBracket(code: string, open: number, openChar: string, closeChar:
 }
 
 /** The operators that assign: the compound forms and a bare `=`. A comparison and an arrow are
- *  neither, so `x == 1`, `x === 1` and `x => 1` write nothing. */
-const ASSIGN_OPS = [">>>=", "**=", "<<=", ">>=", "&&=", "||=", "??=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="];
+ *  neither, so `x == 1`, `x === 1` and `x => 1` write nothing. The logical forms `&&=`, `||=` and
+ *  `??=` are left out: each reads the target before it writes and writes on one path only, so for an
+ *  undeclared name V8 throws a `ReferenceError` rather than creating the page's global. */
+const ASSIGN_OPS = [">>>=", "**=", "<<=", ">>=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="];
 function assignsAt(code: string, at: number): boolean {
   for (const op of ASSIGN_OPS) if (code.startsWith(op, at)) return true;
   return code[at] === "=" && code[at + 1] !== "=" && code[at + 1] !== ">";
@@ -2050,6 +2052,14 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
     prev === "" || prev === "head)" || prev === "block}" ||
     "([{,;:=!&|?+-*%^~<>".indexOf(prev) >= 0 ||
     /^(return|typeof|case|in|of|delete|void|throw|new|do|else|yield|await|instanceof)$/.test(prevWord);
+  // Whether a statement may begin where the scan stands: at the start of the code, after a control
+  // head, a `;`, a `{`, a statement block's `}`, a label's `:`, or `else`/`do`/`try`/`finally`. A `[`
+  // there begins a statement, so `[a] = b` is an array destructuring assignment; after a completed
+  // value — a name, a call's `)`, an object literal's or function expression's `}` — it indexes a
+  // member instead, and `obj[a] = b` writes no bare name.
+  const startsStatement = (): boolean =>
+    prev === "" || prev === ";" || prev === "{" || prev === "block}" || prev === "head)" ||
+    (prev === ":" && !colonExpr) || /^(?:else|do|try|finally)$/.test(prevWord);
   // A token that ends a value: `a[b] = 1` writes a member of what came before it, not a pattern.
   const AFTER_KEYWORD = /^(?:var|let|const|return|typeof|case|in|of|delete|void|throw|new|else|do|yield|await|instanceof|default)$/;
   /** Whether a token, and the word it spells, ends a value. A `}` that closes a statement block
@@ -2172,11 +2182,16 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
       braceDepth++;
       nest++;
       // A statement block begins after a control head, `else`, `do`, `try` or `finally`, at the
-      // start of a statement, or after a `case`/label colon; anything else — an object literal, a
-      // function or class body — is an expression's own braces.
+      // start of a statement, after a `case`/label colon, or after an ASI line break following a
+      // completed value (when not opening a function/arrow/class body); anything else — an object
+      // literal, a function or class body — is an expression's own braces.
+      const pendingClass = classes.length > 0 && classes[classes.length - 1].nest === nest - 1 &&
+        prevWord !== "extends" && "([,:?=!&|+-*/%^~<>".indexOf(prev) < 0;
+      const valueEnd = prev === "w" || prev === ")" || prev === "]";
       const statementBlock = prev === "head)" || prev === "" || prev === ";" || prev === "{" ||
         prev === "}" || prev === "block}" || (prev === ":" && !colonExpr) ||
-        /^(?:else|do|try|catch|finally)$/.test(prevWord);
+        /^(?:else|do|try|catch|finally)$/.test(prevWord) ||
+        (broke && valueEnd && params === null && !pendingClass);
       braceKinds.push(statementBlock ? "block" : "expr");
       // A function or class declaration's body `}` completes a statement too, so a regex may follow
       // it, while an expression's body ends a value and a `/` after it divides.
@@ -2268,9 +2283,13 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
       const close = closingBracket(code, i, "[", "]");
       const after = close < 0 ? -1 : nextCode(code, close + 1);
       // `[a, b] = …` binds what the pattern names; `a[b] = …` writes a member, and a tuple type in
-      // a parameter annotation binds nothing.
+      // a parameter annotation binds nothing. Which of the two the bracket is turns on where it
+      // stands: where a statement may begin — a braceless control body, a block's `}` — or where an
+      // expression is expected, it begins an array destructuring assignment (`if (c) [a] = b`,
+      // `{} [a] = b`, `x = [a] = b`), while after a completed value it indexes a member
+      // (`obj[a] = b`, `({a: 1})[b] = c`).
       if (typeContext === null && close >= 0 && after >= 0 && code[after] === "=" && code[after + 1] !== "=" &&
-        code[after + 1] !== ">" && !valueEnd()) {
+        code[after + 1] !== ">" && (!valueEnd() || startsStatement())) {
         for (const name of bindingNames(code.slice(i, close + 1), true)) write(name);
       }
       nest++;
