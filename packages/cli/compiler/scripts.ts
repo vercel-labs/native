@@ -2497,7 +2497,7 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
     // A same-line `async` may modify the `function` that follows, and the token before it is the one
     // that decides whether that function declares: `const f = async function f() {}` is a value.
     if (name === "async" && !qualified) asyncBefore = { before, beforeWord, end, broke };
-    if (name === "var") {
+    if (name === "var" && !qualified && code[at] !== ":") {
       if (end - name.length === headDeclAt) {
         headDeclAt = -1;
         continue;
@@ -2505,7 +2505,7 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
       declareNames(end, true);
       continue;
     }
-    if (name === "let" || name === "const") {
+    if ((name === "let" || name === "const") && !qualified && code[at] !== ":") {
       if (end - name.length === headDeclAt) {
         headDeclAt = -1;
         continue;
@@ -2529,7 +2529,7 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
         declare(code.slice(from, e), false);
       }
     }
-    if (name === "function") {
+    if (name === "function" && !qualified && code[at] !== ":") {
       let k = at;
       // A generator's `*` stands between the keyword and the name.
       const generator = code[k] === "*";
@@ -2568,11 +2568,11 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
       paramGroup = true;
       continue;
     }
-    if (name === "catch") {
+    if (name === "catch" && !qualified && code[at] !== ":") {
       paramGroup = false;
       continue;
     }
-    if (name === "class") {
+    if (name === "class" && !qualified && code[at] !== ":") {
       let bodyName: string | null = null;
       let declares = false;
       if (/[A-Za-z_$]/.test(code[at] ?? "") && !/^extends\b/.test(code.slice(at, at + 20))) {
