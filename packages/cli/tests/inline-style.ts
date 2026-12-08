@@ -198,6 +198,33 @@ q.style.borderTop = "2px dashed rgb(2, 2, 2)";
 q.style.borderStartStartRadius = "9px";
 console.log("q shorthands=" + [q.style.margin, q.style.padding, q.style.inset, borderBefore, q.style.borderTop,
   q.style.borderStartStartRadius].join("|"));
+
+// A CSS-wide keyword on a shorthand reaches each longhand it sets, so a later read of one of
+// them reports the keyword; the shorthand reads back only while they all agree.
+const w = document.createElement("div");
+w.style.placeContent = "initial";
+console.log("w wide=" + [w.style.alignContent, w.style["justify-content"], w.style.placeContent].join("|"));
+w.style.alignContent = "center";
+console.log("w split=" + JSON.stringify(w.style.placeContent) + "|" + w.style.alignContent);
+
+// The whole block from cssText (and a style attribute) expands a shorthand's CSS-wide keyword too.
+const x = document.createElement("div");
+x.style.cssText = "place-content: initial";
+console.log("x block=" + [x.style.alignContent, x.style["justify-content"], x.style.cssText].join("|"));
+
+// A shorthand keeps its CSS-wide value only while its longhands agree on priority: writing it
+// again at the default priority clears the one it had, and a longhand written at another
+// priority leaves nothing for the shorthand to spell.
+const y = document.createElement("div");
+y.style.setProperty("place-content", "initial", "important");
+console.log("y important=" + [y.style.getPropertyPriority("align-content"), y.style.placeContent].join("|"));
+y.style.setProperty("place-content", "initial");
+console.log("y cleared=" + [JSON.stringify(y.style.getPropertyPriority("align-content")), y.style.placeContent].join("|"));
+const z = document.createElement("div");
+z.style.placeContent = "initial";
+z.style.setProperty("align-content", "initial", "important");
+console.log("z mismatch=" + [JSON.stringify(z.style.placeContent), z.style.alignContent,
+  z.style.getPropertyPriority("align-content")].join("|"));
 `;
 
 // Expected background of each div, in document order (the created one goes last).
@@ -242,6 +269,18 @@ const EXPECTED_LOG: [string, string][] = [
     "n align=safe center|right|self-start|safe center end|safe center|end|normal"],
   ["q: margin, padding, inset and border read back from their longhands",
     "q shorthands=1px 2px 3px 4px|5px|6px 7px|1px solid rgb(1, 1, 1)|2px dashed rgb(2, 2, 2)|9px"],
+  ["w: a CSS-wide shorthand keyword reaches its longhands",
+    "w wide=initial|initial|initial"],
+  ["w: a longhand written after it leaves the shorthand with no single value",
+    "w split=\"\"|center"],
+  ["x: cssText expands a shorthand's CSS-wide keyword",
+    "x block=initial|initial|align-content: initial; justify-content: initial;"],
+  ["y: an important shorthand keyword reads back",
+    "y important=important|initial"],
+  ["y: rewriting it at the default priority clears the important",
+    "y cleared=\"\"|initial"],
+  ["z: a longhand at another priority leaves the shorthand with no value",
+    "z mismatch=\"\"|initial|important"],
 ];
 
 function buildAndRun(): { img: Image; out: string } {

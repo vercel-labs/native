@@ -60,48 +60,62 @@ export const CONTENT_INVALID: readonly string[] = ["auto", "left", "right"];
  */
 export function alignValue(prop: string, value: string, words: Record<string, number>,
   positions: Record<string, number>, invalid: readonly string[], p: number, out: Decl[], allowLegacy: boolean = false): string | null {
+  const invalidValue = `invalid value '${value}' for '${prop}'`;
   const parts = value.trim().split(/\s+/);
   let u = P.U_NONE;
   let at = 0;
-  // justify-items also takes the webkit `legacy` prefix (CSS Align 4). Its inheritance rules
-  // aren't modeled, but the position it carries is the same one, and `legacy` alone behaves as
-  // `normal`, which is what a browser reports for it too.
+  let legacy = false;
+  // justify-items also takes the webkit `legacy` keyword (CSS Align 3), before or after the
+  // position it carries (`legacy left`, `left legacy`). It is kept in the value's unit so the
+  // computed value reports the keyword; `legacy` alone behaves as `normal`, which is the position
+  // it records.
   if (allowLegacy && parts[0] === "legacy") {
+    legacy = true;
+    u = P.U_LEGACY;
+    at = 1;
     if (parts.length === 1) {
-      out.push({ p, v: P.A_NORMAL, u: P.U_NONE });
+      out.push({ p, v: P.A_NORMAL, u: P.U_LEGACY });
       return null;
     }
-    at = 1;
   }
-  if (parts[0] === "safe") {
+  if (parts[at] === "safe" && u === P.U_NONE) {
     u = P.U_SAFE;
-    at = 1;
-  } else if (parts[0] === "unsafe") {
+    at++;
+  } else if (parts[at] === "unsafe" && u === P.U_NONE) {
     u = P.U_UNSAFE;
-    at = 1;
+    at++;
   }
   // What is left is one keyword, or the two words of a `first baseline` / `last baseline`.
-  const rest = parts.slice(at);
-  if (rest.length === 0 || rest.length > 2) return `invalid value '${value}' for '${prop}'`;
+  let rest = parts.slice(at);
+  // A trailing `legacy` is the same keyword written after the position it belongs to.
+  if (allowLegacy && !legacy && u === P.U_NONE && rest.length === 2 && rest[1] === "legacy") {
+    legacy = true;
+    u = P.U_LEGACY;
+    rest = [rest[0]];
+  }
+  if (rest.length === 0 || rest.length > 2) return invalidValue;
   if (rest.length === 2 && !(rest[1] === "baseline" && (rest[0] === "first" || rest[0] === "last"))) {
-    return `invalid value '${value}' for '${prop}'`;
+    return invalidValue;
   }
   const word = rest.join(" ");
   // A keyword the property doesn't take is invalid, not a feature native lacks, so it is dropped
   // the way a browser drops it — including an overflow position with no position after it, and a
   // keyword that belongs to a neighbouring property in the family.
-  if (word === "safe" || word === "unsafe" || invalid.includes(word)) {
-    return `invalid value '${value}' for '${prop}'`;
+  if (word === "safe" || word === "unsafe" || word === "legacy" || invalid.includes(word)) {
+    return invalidValue;
   }
   // The baseline positions are two words. The hyphenated spelling some style sheets carry is
   // invalid CSS, not a feature this build lacks, so the declaration is dropped as a browser
   // drops it.
   if (word === "first-baseline" || word === "last-baseline") {
-    return `invalid value '${value}' for '${prop}'`;
+    return invalidValue;
   }
+  // `legacy` carries only the physical edges it is written beside (CSS Align 3, `legacy &&
+  // [left | right | center]`), so `legacy start` and `legacy flex-start` are invalid.
+  if (legacy && word !== "left" && word !== "right" && word !== "center") return invalidValue;
   const v = words[word];
   if (v === undefined) return `unsupported value '${value}' for '${prop}'`;
-  if (u !== P.U_NONE && positions[word] === undefined) return `invalid value '${value}' for '${prop}'`;
+  if (u !== P.U_NONE && positions[word] === undefined) return invalidValue;
   out.push({ p, v, u });
   return null;
 }
@@ -113,21 +127,41 @@ export function alignValue(prop: string, value: string, words: Record<string, nu
  */
 export function placeValues(text: string): [string, string] | null {
   const parts = splitValue(text.trim());
-  const one = valueAt(parts, 0);
+  const one = valueAt(parts, 0, false);
   if (one === null) return null;
   if (one.at === parts.length) return [one.value, one.value];
-  const two = valueAt(parts, one.at);
+  const two = valueAt(parts, one.at, true);
   if (two === null || two.at !== parts.length) return null;
   return [one.value, two.value];
 }
 
-/** One alignment value of a `place-*` shorthand: an optional overflow position, then a position
- *  keyword — where `first baseline` and `last baseline` make a value of two words. */
-function valueAt(parts: string[], at: number): { value: string; at: number } | null {
+/** The positions justify-items' `legacy` may carry (CSS Align 3, `legacy && [left | right |
+ *  center]`). */
+const LEGACY_POSITIONS: readonly string[] = ["left", "right", "center"];
+
+function isLegacyPosition(word: string | undefined): boolean {
+  return word !== undefined && LEGACY_POSITIONS.indexOf(word) >= 0;
+}
+
+/**
+ * One alignment value of a `place-*` shorthand: an optional overflow position, then a position
+ * keyword — where `first baseline` and `last baseline` make a value of two words. Only the
+ * inline-axis value may carry `legacy`, where it groups with the position beside it (`legacy
+ * left`, `left legacy`).
+ */
+function valueAt(parts: string[], at: number, inline: boolean): { value: string; at: number } | null {
   let value = "";
   if (parts[at] === "safe" || parts[at] === "unsafe") {
     value = parts[at] + " ";
     at++;
+  }
+  if (inline) {
+    if (parts[at] === "legacy" && isLegacyPosition(parts[at + 1])) {
+      return { value: value + "legacy " + parts[at + 1], at: at + 2 };
+    }
+    if (isLegacyPosition(parts[at]) && parts[at + 1] === "legacy") {
+      return { value: value + parts[at] + " legacy", at: at + 2 };
+    }
   }
   if ((parts[at] === "first" || parts[at] === "last") && parts[at + 1] === "baseline") {
     return { value: value + parts[at] + " baseline", at: at + 2 };

@@ -39,6 +39,11 @@ export function longhandIds(prop: string): number[] | null {
   // A name that stands for two ids isn't found by propertyId(), which stops at the first.
   if (prop === "border-spacing") return [P.P_BORDER_SPACING_H, P.P_BORDER_SPACING_V];
   if (prop === "aspect-ratio") return [P.P_ASPECT_RATIO, P.P_ASPECT_RATIO_AUTO];
+  // font-synthesis has an id of its own (the bits its kinds pack into), so it answers before the
+  // plain id lookup: it sets the three kind longhands, and the bits form beside them.
+  if (prop === "font-synthesis") {
+    return [P.P_FONT_SYNTHESIS_WEIGHT, P.P_FONT_SYNTHESIS_STYLE, P.P_FONT_SYNTHESIS_SMALL_CAPS];
+  }
   // Spellings the value compiler accepts that don't name an id of their own.
   if (prop === "word-wrap") return [P.P_OVERFLOW_WRAP];
   const one = P.propertyId(prop);
@@ -108,6 +113,11 @@ export function longhandIds(prop: string): number[] | null {
   if (prop === "place-content") return [P.P_ALIGN_CONTENT, P.P_JUSTIFY_CONTENT];
   if (prop === "place-items") return [P.P_ALIGN_ITEMS, P.P_JUSTIFY_ITEMS];
   if (prop === "place-self") return [P.P_ALIGN_SELF, P.P_JUSTIFY_SELF];
+  if (prop === "grid-column") return [P.P_GRID_COLUMN_START, P.P_GRID_COLUMN_END];
+  if (prop === "grid-row") return [P.P_GRID_ROW_START, P.P_GRID_ROW_END];
+  if (prop === "grid-area") {
+    return [P.P_GRID_ROW_START, P.P_GRID_COLUMN_START, P.P_GRID_ROW_END, P.P_GRID_COLUMN_END];
+  }
   if (prop === "grid") {
     return [P.P_GRID_TEMPLATE_ROWS, P.P_GRID_TEMPLATE_COLUMNS, P.P_GRID_TEMPLATE_AREAS,
       P.P_GRID_AUTO_ROWS, P.P_GRID_AUTO_COLUMNS, P.P_GRID_AUTO_FLOW];
@@ -128,6 +138,16 @@ export function longhandIds(prop: string): number[] | null {
   if (prop === "font-variant") {
     return [P.P_FONT_VARIANT_CAPS, P.P_FONT_VARIANT_LIGATURES, P.P_FONT_VARIANT_NUMERIC,
       P.P_FONT_VARIANT_EAST_ASIAN, P.P_FONT_VARIANT_POSITION, P.P_FONT_VARIANT_ALTERNATES];
+  }
+  // columns sets the width, the count, and Multicol 2's column height and wrap.
+  if (prop === "columns") return [P.P_COLUMN_WIDTH, P.P_COLUMN_COUNT, P.P_COLUMN_HEIGHT, P.P_COLUMN_WRAP];
+  if (prop === "column-rule") return [P.P_COLUMN_RULE_WIDTH, P.P_COLUMN_RULE_STYLE, P.P_COLUMN_RULE_COLOR];
+  if (prop === "border-image") {
+    return [P.P_BORDER_IMAGE_SOURCE, P.P_BORDER_IMAGE_SLICE, P.P_BORDER_IMAGE_WIDTH,
+      P.P_BORDER_IMAGE_OUTSET, P.P_BORDER_IMAGE_REPEAT];
+  }
+  if (prop === "mask") {
+    return [P.P_MASK_IMAGE, P.P_MASK_REPEAT, P.P_MASK_POSITION, P.P_MASK_SIZE, P.P_MASK_ORIGIN, P.P_MASK_CLIP];
   }
   return null;
 }

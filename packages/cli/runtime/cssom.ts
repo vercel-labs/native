@@ -14,7 +14,7 @@ import { canonicalSystemColors, hasDeferredCurrentColor, hasLightDark, hasModern
 import { longhandIds } from "../shared/css/shorthands.ts";
 import { clipPathText } from "../shared/css/clip-path.ts";
 import { parseCounterStyle } from "../shared/css/counter-styles.ts";
-import { customPropertyName, hasVar, validDeclarationValue } from "../shared/css/vars.ts";
+import { customPropertyName, hasVar, validDeclarationValue, wideKeyword } from "../shared/css/vars.ts";
 import { registerCustomProperty, registeredProperty } from "./registered.ts";
 import { GENERIC_FAMILIES } from "../shared/css/types.ts";
 import type { Decl, FontContext } from "../shared/css/types.ts";
@@ -522,9 +522,13 @@ export function valueText(p: number, v: number, u: number, currentColor: number,
   }
   if (u === P.U_FROM_FONT) return "from-font";
   if (u === P.U_STRETCH) return "stretch";
-  // An overflow position keeps its keyword in front of the position it modifies.
+  // An overflow position keeps its keyword in front of the position it modifies, and so does
+  // justify-items' `legacy`, which stands alone when it carries no position.
   if (u === P.U_SAFE) return "safe " + valueText(p, v, P.U_NONE, currentColor, computed);
   if (u === P.U_UNSAFE) return "unsafe " + valueText(p, v, P.U_NONE, currentColor, computed);
+  if (u === P.U_LEGACY) {
+    return v === P.A_NORMAL ? "legacy" : "legacy " + valueText(p, v, P.U_NONE, currentColor, computed);
+  }
   const anim = animValueText(p, v, u);
   if (anim !== null) return anim;
   switch (p) {
@@ -1182,6 +1186,10 @@ export class StyleDeclaration {
   get length(): number {
     return this.computed ? P.PROP_COUNT : this.decls.length;
   }
+  /** Whether the declaration is a computed style, which script can't write. */
+  get isComputed(): boolean {
+    return this.computed;
+  }
   /** The property name at `index`, for iterating a declaration block. */
   item(index: number): string {
     if (this.computed) return index >= 0 && index < P.PROP_COUNT ? P.PROPERTY_NAMES[index] : "";
@@ -1225,23 +1233,32 @@ export class StyleDeclaration {
 
   /**
    * The priority a declaration of `name` carries: "important" or "". A shorthand's declaration
-   * answers for the longhands it covers, as it does for the values it sets.
+   * answers for the longhands it covers, as it does for the values it sets, and so does one of
+   * its longhands' declarations answer for the shorthand: a shorthand written as its longhands
+   * (`place-content: initial`) still carries the priority its declaration was given.
    */
   getPropertyPriority(name: string): string {
     if (this.computed) return "";
     const written = name.trim();
+    // A custom property name is case-sensitive, and only its own declaration answers.
+    if (written.startsWith("--")) {
+      for (const d of this.decls) if (d.prop === written) return d.important ? "important" : "";
+      return "";
+    }
     const lower = written.toLowerCase();
-    const id = written.startsWith("--") ? -1 : P.propertyId(lower);
+    // The ids the name covers: a property's own id, and every longhand of the shorthand it names.
+    const own = P.propertyId(lower);
+    const wanted = longhandIds(lower);
     for (const d of this.decls) {
-      if (d.prop !== undefined) {
-        if (d.prop === written) return d.important ? "important" : "";
-        if (id >= 0) {
-          const ids = longhandIds(d.prop);
-          if (ids !== null && ids.indexOf(id) >= 0) return d.important ? "important" : "";
-        }
+      if (d.prop === undefined) {
+        if (d.p === own || (wanted !== null && wanted.indexOf(d.p) >= 0)) return d.important ? "important" : "";
         continue;
       }
-      if (id >= 0 && d.p === id) return d.important ? "important" : "";
+      if (d.prop === written || d.prop === lower) return d.important ? "important" : "";
+      if (wanted === null) continue;
+      const covers = longhandIds(d.prop);
+      if (covers === null) continue;
+      for (const p of wanted) if (covers.indexOf(p) >= 0) return d.important ? "important" : "";
     }
     return "";
   }
@@ -1417,7 +1434,7 @@ export class StyleDeclaration {
     this.present = true;
     for (const d of parseDeclarationBlock(text, fonts, undefined, getSheetContent())) {
       for (const c of d.decls) {
-        if (c.prop !== undefined) this.putText(c.prop, c.value === undefined ? "" : c.value, d.important, true);
+        if (c.prop !== undefined) this.putExpanded(c.prop, c.value === undefined ? "" : c.value, d.important, true);
         else this.put(c.p, c.v, c.u, d.important);
       }
     }
@@ -1435,19 +1452,10 @@ export class StyleDeclaration {
 
   private setDeclaration(prop: string, value: string, important: boolean): void {
     // Writing the value a declaration already holds, at the same priority, changes nothing: a
-    // virtual list re-applies the same height to every mounted row each frame.
-    if (!this.computed && this.present && this.getPropertyValue(prop) === value) {
-      const id = prop.startsWith("--") ? -1 : P.propertyId(prop);
-      let prior = "";
-      for (let i = this.decls.length - 1; i >= 0; i--) {
-        const d = this.decls[i];
-        if (d.prop === prop || (id >= 0 && d.prop === undefined && d.p === id)) {
-          if (d.important) prior = "important";
-          break;
-        }
-      }
-      if (prior === (important ? "important" : "")) return;
-    }
+    // virtual list re-applies the same height to every mounted row each frame. The priority is
+    // read through the property name, so a shorthand written as its own longhands answers too.
+    if (!this.computed && this.present && this.getPropertyValue(prop) === value &&
+      this.getPropertyPriority(prop) === (important ? "important" : "")) return;
     // A system colour's value depends on the element's color-scheme, so a value that names one is
     // held as text too, with the keyword spelled the way CSS serializes it — the computed value
     // resolves the colour, while style.color and cssText show the name.
@@ -1474,10 +1482,13 @@ export class StyleDeclaration {
     // shorthand) moved it in the cascade and invalidates.
     const before = out.length > 0 ? this.declBlockText() : null;
     for (const d of out) {
+      if (d.prop === undefined) {
+        this.put(d.p, d.v, d.u, important);
+        continue;
+      }
       // A CSS-wide keyword compiles to a declaration kept as text, which the style pass resolves
       // against the parent and the initial value once it has the property's longhands in hand.
-      if (d.prop !== undefined) this.putText(d.prop, d.value === undefined ? "" : d.value, important);
-      else this.put(d.p, d.v, d.u, important);
+      this.putExpanded(d.prop, d.value === undefined ? "" : d.value, important);
     }
     if (out.length === 0) return;
     if (before !== null && before === this.declBlockText()) return;
@@ -1559,6 +1570,21 @@ export class StyleDeclaration {
   }
 
   /**
+   * Sets a declaration, spreading a CSS-wide keyword across the longhands of a shorthand: the
+   * keyword is resolved once the property's longhands are in hand, so a read of one of them
+   * reports it (`place-content: initial` leaves `align-content: initial`). Any other value is
+   * set as it is.
+   */
+  private putExpanded(prop: string, value: string, important: boolean, parsed: boolean = false): void {
+    const ids = wideKeyword(value) !== "" ? longhandIds(prop) : null;
+    if (ids === null) {
+      this.putText(prop, value, important, parsed);
+      return;
+    }
+    for (const p of ids) this.putText(P.PROPERTY_NAMES[p], value, important, parsed);
+  }
+
+  /**
    * Sets a declaration kept as text. It replaces a numeric declaration of the same property, and
    * a shorthand replaces every longhand it covers, as a shorthand declaration does.
    */
@@ -1619,6 +1645,10 @@ export class StyleDeclaration {
         const d = this.decls[i];
         if (d.prop === name) return d.value === undefined ? "" : d.value;
       }
+      // A CSS-wide keyword is the shorthand's value only when every longhand carries the same
+      // one; one longhand overridden since the shorthand wrote it leaves no value to spell.
+      const wide = this.wideShorthand(ids);
+      if (wide !== null) return wide;
     }
     if (name === "border-radius") return this.radiusText();
     // `transition` and `animation` write their lists layer by layer, cycling the shorter ones.
@@ -1733,6 +1763,35 @@ export class StyleDeclaration {
       return parts.join(" ");
     }
     return texts[0];
+  }
+
+  /**
+   * The CSS-wide keyword every longhand carries: null when none of them carries one, and "" when
+   * only some do, or when the longhands disagree on priority — a keyword beside a value, or two
+   * priorities, is no value a shorthand can spell.
+   */
+  private wideShorthand(ids: number[]): string | null {
+    let wide = "";
+    let values = false;
+    for (const p of ids) {
+      const t = this.longhand(p);
+      if (t === "") return null;
+      const keyword = wideKeyword(t);
+      if (keyword === "") {
+        values = true;
+        continue;
+      }
+      if (wide !== "" && wide !== keyword) return "";
+      wide = keyword;
+    }
+    if (wide === "") return null;
+    if (values) return "";
+    // The keyword is the shorthand's value only when each longhand carries it at one priority.
+    const priority = this.getPropertyPriority(P.PROPERTY_NAMES[ids[0]]);
+    for (let k = 1; k < ids.length; k++) {
+      if (this.getPropertyPriority(P.PROPERTY_NAMES[ids[k]]) !== priority) return "";
+    }
+    return wide;
   }
 
   /** The raw items of a list property set on this object; empty when it isn't set. */
@@ -2985,9 +3044,12 @@ function namedProperty(key: string): string | null {
   let name: string | null;
   // The DOM's alias for `float`, since `float` was a reserved word when it was chosen.
   if (key === "cssFloat") name = "float";
-  else if (key.startsWith("--")) name = key;
   else {
-    const dashed = /[A-Z]/.test(key) ? key.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase()) : key;
+    let dashed = /[A-Z]/.test(key) ? key.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase()) : key;
+    // A camelCase spelling of a prefixed property drops the prefix's dash: webkitFlex is
+    // -webkit-flex. A custom property is no IDL member of the declaration, so it answers null
+    // here; getPropertyValue and setProperty still name it.
+    if (/^webkit[A-Z]/.test(key)) dashed = "-" + dashed;
     name = longhandIds(dashed) !== null ? dashed : null;
   }
   NAMED_KEYS.set(key, name === null ? "" : name);
@@ -2995,11 +3057,45 @@ function namedProperty(key: string): string | null {
 }
 
 /**
+ * Whether the view answers `key`: a property name it knows, or one of the declaration's own
+ * members. A custom property isn't an IDL member of the declaration, so `in` doesn't see it; its
+ * value still reads through getPropertyValue and writes through setProperty.
+ */
+function viewHas(key: string): boolean {
+  if (typeof key !== "string") return false;
+  if (namedProperty(key) !== null) return true;
+  return key === "cssText" || key === "length" || key === "item" ||
+    key === "getPropertyValue" || key === "setProperty" || key === "removeProperty" ||
+    key === "getPropertyPriority" || key === "toString";
+}
+
+/**
+ * What the view answers for `key`: a property's value, a custom property's value as written, or
+ * the declaration's own member acting on the declaration the view was made for. `undefined` for
+ * a name that is no property at all.
+ */
+function viewMember(decl: StyleDeclaration, key: string): any {
+  const named = typeof key === "string" ? namedProperty(key) : null;
+  if (named !== null) return decl.getPropertyValue(named);
+  if (typeof key === "string" && key.startsWith("--")) return decl.getPropertyValue(key);
+  if (key === "cssText") return decl.cssText;
+  if (key === "length") return decl.length;
+  if (key === "item") return (index: number) => decl.item(index);
+  if (key === "getPropertyValue") return (name: string) => decl.getPropertyValue(name);
+  if (key === "setProperty") return (name: string, value: any, priority?: any) => decl.setProperty(name, value, priority);
+  if (key === "removeProperty") return (name: string) => decl.removeProperty(name);
+  if (key === "getPropertyPriority") return (name: string) => decl.getPropertyPriority(name);
+  if (key === "toString") return () => decl.cssText;
+  return undefined;
+}
+
+/**
  * The named-property view of a declaration, the way a browser's CSSStyleDeclaration answers to a
  * property name a script computes: `style["margin-left"]`, `style.marginLeft`, `style.cssFloat`,
  * `getComputedStyle(el)[prop]`. The declaration's own members (`cssText`, `length`, the methods)
- * answer as they are; every other name is looked up as the property it spells. One view is made
- * per declaration and kept on it, so a read costs a field and a trap.
+ * answer as they are; every other name is looked up as the property it spells. A name `in` the
+ * view is one of those two kinds, and its own descriptor carries the value a read would give.
+ * One view is made per declaration and kept on it, so a read costs a field and a trap.
  */
 export function styleView(decl: StyleDeclaration): CSSStyleDeclaration {
   const made = decl.view;
@@ -3008,22 +3104,15 @@ export function styleView(decl: StyleDeclaration): CSSStyleDeclaration {
   // capture the declaration and answer for it (scriptc has no Proxy over a class instance).
   const view: any = new Proxy({} as any, {
     get(_t: any, key: string): any {
-      const named = typeof key === "string" ? namedProperty(key) : null;
-      if (named !== null) return decl.getPropertyValue(named);
-      // The declaration's own members, each acting on the declaration the view was made for.
-      if (key === "cssText") return decl.cssText;
-      if (key === "length") return decl.length;
-      if (key === "item") return (index: number) => decl.item(index);
-      if (key === "getPropertyValue") return (name: string) => decl.getPropertyValue(name);
-      if (key === "setProperty") return (name: string, value: any, priority?: any) => decl.setProperty(name, value, priority);
-      if (key === "removeProperty") return (name: string) => decl.removeProperty(name);
-      if (key === "getPropertyPriority") return (name: string) => decl.getPropertyPriority(name);
-      if (key === "toString") return () => decl.cssText;
-      return undefined;
+      return viewMember(decl, key);
     },
     set(_t: any, key: string, value: any): any {
       if (key === "cssText") {
         decl.setBlock(value === null || value === undefined ? "" : String(value));
+        return true;
+      }
+      if (typeof key === "string" && key.startsWith("--")) {
+        decl.setProperty(key, value);
         return true;
       }
       const named = typeof key === "string" ? namedProperty(key) : null;
@@ -3031,14 +3120,30 @@ export function styleView(decl: StyleDeclaration): CSSStyleDeclaration {
       return true;
     },
     has(_t: any, key: string): any {
-      if (typeof key === "string" && namedProperty(key) !== null) return true;
-      return key === "cssText" || key === "length" || key === "item" ||
-        key === "getPropertyValue" || key === "setProperty" || key === "removeProperty";
+      return viewHas(key);
     },
     deleteProperty(_t: any, key: string): any {
-      const named = typeof key === "string" ? namedProperty(key) : null;
-      if (named !== null) decl.removeProperty(named);
+      if (typeof key === "string" && key.startsWith("--")) decl.removeProperty(key);
+      else {
+        const named = typeof key === "string" ? namedProperty(key) : null;
+        if (named !== null) decl.removeProperty(named);
+      }
       return true;
+    },
+    // A computation that walks the object's own properties sees the declarations an inline style
+    // holds; a computed style answers every property by name and keeps none of its own.
+    ownKeys(): any {
+      const out: string[] = [];
+      if (decl.isComputed) return out;
+      for (let i = 0; i < decl.length; i++) {
+        const name = decl.item(i);
+        if (name !== "" && out.indexOf(name) < 0) out.push(name);
+      }
+      return out;
+    },
+    getOwnPropertyDescriptor(_t: any, key: string): any {
+      if (!viewHas(key)) return undefined;
+      return { value: viewMember(decl, key), writable: !decl.isComputed, enumerable: true, configurable: true };
     },
   });
   decl.view = view;

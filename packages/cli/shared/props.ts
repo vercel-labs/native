@@ -1341,6 +1341,7 @@ const UNITS: readonly string[] = [
   "rem",
   "wide",
   "stretch",
+  "legacy",
 ];
 
 /** Each unit key's id. Ids are positions, so a new unit inserts a line here. */
@@ -1397,6 +1398,9 @@ export const U_NAME = unit("name"); // a grid placement naming a line: v indexes
 // start edge, `unsafe` lets it overflow both edges. v is the keyword it modifies.
 export const U_SAFE = unit("safe");
 export const U_UNSAFE = unit("unsafe");
+// justify-items' webkit `legacy` keyword, which may front a position (`legacy left`). v is the
+// position it carries, A_NORMAL when it stands alone.
+export const U_LEGACY = unit("legacy");
 // An angle in a math function's row, in degrees: a rad, grad or turn argument converts to it.
 export const U_DEG = unit("deg");
 // Font-relative lengths measured from the element's font: `ex` is its x-height and `ch` the

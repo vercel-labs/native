@@ -25,15 +25,38 @@ requestAnimationFrame(() => {
   requestAnimationFrame(() => {
     const s = getComputedStyle(a);
     const content = s.alignContent;
+    const items = s.alignItems;
+    const self = s.alignSelf;
+    const justify = s.justifyContent;
+    const itemsNormal = s.justifyItems;
+    // The named-property half: a property name answers "in", a custom one and a made-up one don't.
+    const named = ["align-content" in s, "alignContent" in s, "place-content" in s,
+      "gridColumn" in s, "webkitFlex" in s, "--x" in s, "madeUpProp" in s]
+      .map((v) => (v ? "1" : "0")).join("");
+    const desc = Object.getOwnPropertyDescriptor(s, "align-content");
     a.style.alignContent = "flex-end";
+    const specified = a.style.alignContent;
+    const inline = s.alignContent;
+    // place-items hands its second value to justify-items, which takes the webkit "legacy" prefix.
+    a.style.placeItems = "center legacy";
+    const placeItems = getComputedStyle(a).placeItems;
+    const placeJustify = getComputedStyle(a).justifyItems;
+    a.style.justifyItems = "legacy left";
+    const legacyLeft = getComputedStyle(a).justifyItems;
     console.log([
       "content=" + content,
-      "items=" + s.alignItems,
-      "self=" + s.alignSelf,
-      "justify=" + s.justifyContent,
-      "itemsNormal=" + s.justifyItems,
-      "specified=" + a.style.alignContent,
-      "inline=" + s.alignContent,
+      "items=" + items,
+      "self=" + self,
+      "justify=" + justify,
+      "itemsNormal=" + itemsNormal,
+      "specified=" + specified,
+      "inline=" + inline,
+      "named=" + named,
+      "desc=" + (desc === undefined ? "none" : String(desc.value) + " " + String(desc.writable) + " " +
+        String(desc.enumerable) + " " + String(desc.configurable)),
+      "placeItems=" + placeItems,
+      "placeJustify=" + placeJustify,
+      "legacyLeft=" + legacyLeft,
       "rootLeft=" + document.documentElement.offsetLeft,
     ].join("\\n"));
   });
@@ -67,6 +90,12 @@ check("justify-content keeps the overflow position", values.justify === "safe fl
 check("justify-items: normal stays normal", values.itemsNormal === "normal", values.itemsNormal);
 check("a specified value keeps the flex spelling", values.specified === "flex-end", values.specified);
 check("the inline value computes to flow-end", values.inline === "flow-end", values.inline);
+check("a property name answers `in`, a custom or made-up one does not", values.named === "1111100", values.named);
+check("a property's own descriptor is readable",
+  values.desc === "flow-start false true true", values.desc);
+check("place-items: center legacy computes to center legacy", values.placeItems === "center legacy", values.placeItems);
+check("place-items' second value keeps `legacy` alone on justify-items", values.placeJustify === "legacy", values.placeJustify);
+check("justify-items: legacy left keeps both words", values.legacyLeft === "legacy left", values.legacyLeft);
 check("the root's auto margin takes the free space", values.rootLeft === "100", values.rootLeft);
 
 if (failed > 0) {
