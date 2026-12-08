@@ -80,8 +80,8 @@ function probe(): void {
   const inner2 = root2.querySelector("#inner2")!;
   let closedDoc = "";
   let closedRoot = "";
-  document.addEventListener("cl2", (e: Event) => { closedDoc = (e.target as any).localName + "/" + e.composedPath().length; });
-  root2.addEventListener("cl2", (e: Event) => { closedRoot = (e.target as any).localName + "/" + e.composedPath().length; });
+  document.addEventListener("cl2", (e: Event) => { closedDoc = (e.target as Element).localName + "/" + e.composedPath().length; });
+  root2.addEventListener("cl2", (e: Event) => { closedRoot = (e.target as Element).localName + "/" + e.composedPath().length; });
   const cc = new Event("cl2", { bubbles: true, composed: true });
   inner2.dispatchEvent(cc);
   log.push("closed-doc " + closedDoc + " closed-root " + closedRoot
@@ -104,15 +104,16 @@ if (r.status !== 0) throw new Error(`render failed\n${r.stderr}`);
 const line = (r.stdout + r.stderr).split("\n").find((l) => l.startsWith("OUT ")) ?? "";
 const got = line.replace(/^OUT /, "").trim();
 // A composed event from the shadow tree: the inside listener sees the inner target and the whole
-// path; the host and document see the host as the target (open trees stay visible).
-const composed = "inner t=inner p=6 | root t=inner p=6 | host t=host p=6 | doc t=host p=6";
+// path; the host and document see the host as the target (open trees stay visible). The window is
+// the last item of the path, as in Chrome.
+const composed = "inner t=inner p=7 | root t=inner p=7 | host t=host p=7 | doc t=host p=7";
 // An uncomposed one stops at the shadow root.
 const uncomposed = "inner t=inner p=2 | root t=inner p=2";
 // A slotted node's event travels through the slot it was given to; the node is in the page's
 // tree, so it is its own target everywhere.
-const slotted = "slot t=light p=7 | root t=light p=7 | host t=light p=7 | doc t=light p=7";
+const slotted = "slot t=light p=8 | root t=light p=8 | host t=light p=8 | doc t=light p=8";
 // The ord event is not composed, so the document never hears it; the target captures first.
-const want = `${composed} | -- | ${uncomposed} | -- | ${slotted} | -- | nop-host t=host | -- | postPath=0 | postTarget=null | composedPostTarget=host | order=capture,bubble | -- | related root=inner>inner doc= | -- | closed-doc div/4 closed-root p/6 closedPostTarget=host2`;
+const want = `${composed} | -- | ${uncomposed} | -- | ${slotted} | -- | nop-host t=host | -- | postPath=0 | postTarget=null | composedPostTarget=host | order=capture,bubble | -- | related root=inner>inner doc= | -- | closed-doc div/5 closed-root p/7 closedPostTarget=host2`;
 check("retargeting and composedPath across a shadow boundary", got === want, `got ${JSON.stringify(got)}`);
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

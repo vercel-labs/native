@@ -351,9 +351,16 @@ export function pushText(style: Node, owner: Node, text: string, out: Piece[]): 
   const isSpace = (ch: string) => ch === " " || ch === "\t";
   // `text-transform` changes the rendered text, not the DOM's.
   text = transformText(style, text);
+  // `hyphens: none` takes the soft hyphens out before the system line breaker sees them: a break
+  // the breaker offers at one is a break this run may not take.
+  if (style.sv[P.P_HYPHENS] === P.HY_NONE) text = text.replace(/\u00ad/g, "");
   // Where the system's line breaker lets a line break inside a word, for the language and
-  // `line-break` value the run has.
-  const lineBreaks = wrap ? lineBreakOffsets(style, text) : null;
+  // `line-break` value the run has. A break at a soft hyphen is left to pushWord: it must make a
+  // K_SHY piece so the mark shows when the break is taken.
+  const breaksAt = wrap ? lineBreakOffsets(style, text) : null;
+  const lineBreaks = breaksAt === null
+    ? null
+    : breaksAt.filter((o) => text[o - 1] !== "\u00ad" && text[o] !== "\u00ad");
   // A preserved tab advances to the next tab stop, which `tab-size` spaces wide; the column it
   // starts from is counted in characters on the line so far.
   const tabSize = style.sv[P.P_TAB_SIZE];
@@ -1141,15 +1148,87 @@ export function balanceLines(pieces: Piece[], avail: number, lines: Line[], inde
 function balanceSegment(seg: Piece[], avail: number, indent: number): Line[] {
   const natural = breakLines(seg, avail, undefined, indent);
   if (natural.length < 2 || natural.length > 6) return natural;
-  let lo = 1;
-  let hi = avail;
-  for (let i = 0; i < 14 && hi - lo > 0.25; i++) {
-    const mid = (lo + hi) / 2;
-    if (breakLines(seg, mid, undefined, indent).length <= natural.length) hi = mid;
-    else lo = mid;
+  if (seg.some((p) => p.kind === K_BREAK)) return natural;
+  // Where a line may start: after a space or a soft hyphen, or before a piece the text marked as
+  // a break opportunity. This is a partition problem, not a width search: an even split of a
+  // 16-word block is 6/5/5, which no greedy layout at one width can produce (it makes 6/6/4 at
+  // every width that keeps three lines).
+  const starts: number[] = [0];
+  for (let i = 1; i < seg.length; i++) {
+    const prev = seg[i - 1], cur = seg[i];
+    if (prev.kind === K_SPACE || prev.kind === K_PSPACE || prev.kind === K_BSPACE ||
+      prev.kind === K_SHY || cur.brk) starts.push(i);
   }
-  const best = breakLines(seg, hi, undefined, indent);
-  return best.length === natural.length ? best : natural;
+  starts.push(seg.length);
+  if (starts.length < natural.length + 1) return natural;
+  const width = (a: number, b: number): number => {
+    let lo = a, hi = b;
+    while (lo < hi && seg[lo].kind === K_SPACE) lo++;
+    while (hi > lo && seg[hi - 1].kind === K_SPACE) hi--;
+    let w = 0;
+    for (let i = lo; i < hi; i++) w += seg[i].w;
+    return w;
+  };
+  const n = natural.length;
+  const total = width(0, seg.length);
+  const target = total / n;
+  const m = starts.length;
+  const cost: number[][] = [];
+  const from: number[][] = [];
+  for (let k = 0; k <= n; k++) {
+    cost.push(new Array(m).fill(Infinity));
+    from.push(new Array(m).fill(-1));
+  }
+  cost[0][0] = 0;
+  for (let k = 1; k <= n; k++) {
+    for (let i = 1; i < m; i++) {
+      for (let j = k - 1; j < i; j++) {
+        const prev = cost[k - 1][j];
+        if (prev === Infinity) continue;
+        const w = width(starts[j], starts[i]);
+        if (w > (j === 0 ? avail - indent : avail) + 0.5) continue;
+        const c = prev + (w - target) * (w - target);
+        if (c < cost[k][i]) {
+          cost[k][i] = c;
+          from[k][i] = j;
+        }
+      }
+    }
+  }
+  if (cost[n][m - 1] === Infinity) return natural;
+  const cuts: number[] = [];
+  for (let k = n, i = m - 1; k > 0; k--) {
+    const j = from[k][i];
+    if (j < 0) return natural;
+    cuts.push(i);
+    i = j;
+  }
+  cuts.push(0);
+  cuts.reverse();
+  const out: Line[] = [];
+  for (let k = 0; k < n; k++) {
+    const a = starts[cuts[k]], b = starts[cuts[k + 1]];
+    // A soft hyphen at the break is the mark the taken break shows: breakLines places it only
+    // when a following piece pushes the line over, and here the slice ends at the break.
+    const last = seg[b - 1];
+    const shy = b > a && last.kind === K_SHY ? last : null;
+    const slice = seg.slice(a, shy === null ? b : b - 1);
+    const built = breakLines(slice, avail, undefined, k === 0 ? indent : 0);
+    if (built.length !== 1) return natural;
+    if (shy !== null) {
+      const line = built[0];
+      const tail = line.items.length > 0 ? line.items[line.items.length - 1] : null;
+      if (tail !== null && tail.kind === K_TEXT && tail.style === shy.style) {
+        tail.text += "-";
+        tail.w = textWidth(tail.style, tail.text);
+      } else {
+        const item = new Placed(K_TEXT, shy.style, shy.owner, "-", 0, shy.w, shy.w);
+        line.items.push(item);
+      }
+    }
+    out.push(built[0]);
+  }
+  return out.length === natural.length ? out : natural;
 }
 
 /**

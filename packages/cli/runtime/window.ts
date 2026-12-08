@@ -3,7 +3,7 @@
 // can share them; the DOM reaches the window object through document.defaultView.
 
 import type { Element, EventListener, EventListenerOrEventListenerObject, ListenerOptions, ScrollToOptions, Selection, WindowEventMap } from "./dom.ts";
-import { BeforeUnloadEvent, Event, MediaQueryListEvent, MutationObserver, ResizeObserver, currentEvent, customElements, dispatch, document, dirty, getComputedStyle, hasTransientActivation, hasEverActivated, consumeUserActivation, setCurrentEvent, setDefaultView, setWindowEventHost, trusted } from "./dom.ts";
+import { BeforeUnloadEvent, Event, EventTarget, MediaQueryListEvent, MutationObserver, ResizeObserver, currentEvent, customElements, dispatch, document, dirty, getComputedStyle, hasTransientActivation, hasEverActivated, consumeUserActivation, setCurrentEvent, setDefaultView, setWindowEventHost, trusted } from "./dom.ts";
 import { CSS } from "./cssom.ts";
 import { rasterScale } from "./device.ts";
 import { URL } from "./url.ts";
@@ -641,7 +641,10 @@ export interface WindowListenerEntry {
   passive: boolean;
 }
 
-export class Window {
+/** The page's window. It is an EventTarget in the web's shape (composedPath() ends at it), while its
+ *  own listeners live in the host's registry below, so the base class's addEventListener stays
+ *  overridden. */
+export class Window extends EventTarget {
   get [Symbol.toStringTag](): string { return "Window"; }
   /** The event being dispatched, as the legacy global `window.event` reports it. */
   get event(): any {
@@ -849,7 +852,7 @@ export class Window {
   readonly indexedDB = idbIface.indexedDB;
   readonly IDBKeyRange = idbIface.IDBKeyRange;
   queries: MediaQueryList[] = [];
-  listeners: Map<string, WindowListenerEntry[]> = new Map();
+  windowListeners: Map<string, WindowListenerEntry[]> = new Map();
 
   get innerWidth(): number {
     return viewport.w;
@@ -1159,10 +1162,10 @@ export class Window {
     const passive = typeof options === "object" && options !== null && options.passive !== undefined
       ? options.passive === true
       : type === "touchstart" || type === "touchmove" || type === "wheel" || type === "mousewheel";
-    let list = this.listeners.get(type);
+    let list = this.windowListeners.get(type);
     if (list === undefined) {
       list = [];
-      this.listeners.set(type, list);
+      this.windowListeners.set(type, list);
     }
     // The same listener twice with the same capture flag is kept once, as the DOM has it.
     for (const entry of list) {
@@ -1178,7 +1181,7 @@ export class Window {
     options?: ListenerOptions | boolean): void;
   removeEventListener(type: string, listener: EventListenerOrEventListenerObject | null,
     options?: ListenerOptions | boolean): void {
-    const list = this.listeners.get(type);
+    const list = this.windowListeners.get(type);
     if (list === undefined || listener === null) return;
     const capture = typeof options === "boolean" ? options : options !== undefined && options.capture === true;
     for (let i = 0; i < list.length; i++) {
@@ -1197,7 +1200,7 @@ export class Window {
    * the listener's currentTarget while it runs.
    */
   invokeWindowListeners(type: string, event: Event, capture: boolean): void {
-    const list = this.listeners.get(type);
+    const list = this.windowListeners.get(type);
     if (list === undefined) return;
     event.eventPhase = capture ? Event.CAPTURING_PHASE : Event.BUBBLING_PHASE;
     const snapshot = list.slice();
@@ -1278,7 +1281,7 @@ export class Window {
 
   /** Forgets every listener and handler property: the next page gets a window of its own. */
   reset(): void {
-    this.listeners.clear();
+    this.windowListeners.clear();
     this.propertyHandlers = null;
     this.queries.length = 0;
     // The next page hasn't loaded yet, and it starts at the app's own address: a page that set a
@@ -1662,7 +1665,7 @@ function announceScroll(beforeX: number, before: number): void {
 
 /** Sends an event to the window's listeners, after it has bubbled through the document. */
 export function dispatchWindow(event: Event): void {
-  const list = window.listeners.get(event.type);
+  const list = window.windowListeners.get(event.type);
   // Through .call, as the DOM's own dispatch does: a listener typed for the narrower event
   // class its type name maps to is called with the event as it is, not converted.
   if (list !== undefined) {

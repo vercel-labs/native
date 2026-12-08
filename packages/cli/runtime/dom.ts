@@ -12773,6 +12773,7 @@ export function dispatch(event: Event, target: Node): boolean {
   event.windowCaptureRan = false;
   event.windowBubbleRan = false;
   event.pathItems = [];
+  event.pathWindow = null;
   event.target = null;
   const related = event.relatedSource;
   const relatedAtTarget = related === null ? null : retarget(related, target);
@@ -12840,6 +12841,7 @@ export function dispatch(event: Event, target: Node): boolean {
   const reachesWindow = host !== null && (root === document ||
     (event.composed && root instanceof ShadowRoot && root.host.isConnected));
   if (reachesWindow) {
+    event.pathWindow = host!.windowObject();
     event.windowCaptureRan = true;
     // The window sits above the document in the path, so its listeners see the target and the
     // related target the outermost path item shows, as a browser's do.
