@@ -3,7 +3,7 @@
 // can share them; the DOM reaches the window object through document.defaultView.
 
 import type { Element, EventListener, EventListenerOrEventListenerObject, ListenerOptions, ScrollToOptions, Selection, WindowEventMap } from "./dom.ts";
-import { Event, MediaQueryListEvent, MutationObserver, ResizeObserver, currentEvent, customElements, dispatch, document, dirty, getComputedStyle, hasTransientActivation, hasEverActivated, consumeUserActivation, setCurrentEvent, setDefaultView, setWindowEventHost, trusted } from "./dom.ts";
+import { BeforeUnloadEvent, Event, EventTarget, MediaQueryListEvent, MutationObserver, ResizeObserver, currentEvent, customElements, dispatch, document, dirty, getComputedStyle, hasTransientActivation, hasEverActivated, consumeUserActivation, setCurrentEvent, setDefaultView, setWindowEventHost, trusted } from "./dom.ts";
 import { CSS } from "./cssom.ts";
 import { rasterScale } from "./device.ts";
 import { URL } from "./url.ts";
@@ -520,6 +520,8 @@ export function setStartAddress(route: string): void {
 
 /** The id of the window that opened this one, or 0 for the app's first window. */
 let openerWindowId = 0;
+/** That window's browsing context name, which its handle reports as `opener.name`. */
+let openerWindowName = "";
 
 /** Reads what this window was opened with, before the page's scripts run: its route, the
  *  browsing context's name and the window that opened it. */
@@ -529,7 +531,11 @@ export function applyWindowEnvironment(): void {
   const name = process.env.NATIVE_WINDOW_NAME;
   if (name !== undefined) window.name = name;
   const opener = process.env.NATIVE_WINDOW_OPENER;
-  if (opener !== undefined && opener !== "") openerWindowId = Number(opener);
+  if (opener !== undefined && opener !== "") {
+    openerWindowId = Number(opener);
+    const openerName = process.env.NATIVE_WINDOW_OPENER_NAME;
+    if (openerName !== undefined) openerWindowName = openerName;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -594,7 +600,10 @@ function featureEnabled(features: string, name: string): boolean {
     if (pair.name !== name) continue;
     const value = pair.value.toLowerCase();
     if (value === "" || value === "yes" || value === "true") return true;
-    return /^[+-]?\d+$/.test(value) && Number(value) !== 0;
+    // HTML reads any other value as a number: "1", "1.5" and "-1" turn the feature on, and an
+    // unparsable value or zero leaves it off.
+    const number = Number(value);
+    return value !== "" && !Number.isNaN(number) && number !== 0;
   }
   return false;
 }
@@ -641,7 +650,10 @@ export interface WindowListenerEntry {
   passive: boolean;
 }
 
-export class Window {
+/** The page's window. It is an EventTarget in the web's shape (composedPath() ends at it), while its
+ *  own listeners live in the host's registry below, so the base class's addEventListener stays
+ *  overridden. */
+export class Window extends EventTarget {
   get [Symbol.toStringTag](): string { return "Window"; }
   /** The event being dispatched, as the legacy global `window.event` reports it. */
   get event(): any {
@@ -849,7 +861,7 @@ export class Window {
   readonly indexedDB = idbIface.indexedDB;
   readonly IDBKeyRange = idbIface.IDBKeyRange;
   queries: MediaQueryList[] = [];
-  listeners: Map<string, WindowListenerEntry[]> = new Map();
+  windowListeners: Map<string, WindowListenerEntry[]> = new Map();
 
   get innerWidth(): number {
     return viewport.w;
@@ -925,7 +937,7 @@ export class Window {
 
   /** The window that opened this one, or null for the app's first window. */
   get opener(): WindowProxy | null {
-    return openerWindowId <= 0 ? null : proxyFor(openerWindowId, "");
+    return openerWindowId <= 0 ? null : proxyFor(openerWindowId, openerWindowName);
   }
 
   /**
@@ -958,9 +970,12 @@ export class Window {
       if (href !== "") this.location.href = href;
       return proxyFor(hostWindowId(), this.name);
     }
+    // noopener (and noreferrer, which implies it) opens a fresh context: a name it is given is
+    // treated like _blank when choosing the context to reuse, and the call has no handle to answer.
+    const noOpener = featureEnabled(featureText, "noopener") || featureEnabled(featureText, "noreferrer");
     // A window this page already has open under that name is focused and handed back: reusing a
     // named context is not a popup, so it needs no gesture, as in a browser.
-    if (target !== "" && target !== "_blank") {
+    if (!noOpener && target !== "" && target !== "_blank") {
       const existing = namedWindows.get(target);
       if (existing !== undefined) {
         const proxy = proxies.get(existing);
@@ -980,8 +995,11 @@ export class Window {
     // one popup.
     consumeUserActivation();
     const openedName = target === "_blank" ? "" : target;
-    if (openedName !== "") namedWindows.set(openedName, id);
-    return proxyFor(id, openedName);
+    // A noopener window sits outside this page's browsing context group: a later open by that
+    // name starts a new window instead of reusing it, as Chrome's does.
+    if (openedName !== "" && !noOpener) namedWindows.set(openedName, id);
+    const proxy = proxyFor(id, openedName);
+    return noOpener ? null : proxy;
   }
 
   /**
@@ -1159,10 +1177,10 @@ export class Window {
     const passive = typeof options === "object" && options !== null && options.passive !== undefined
       ? options.passive === true
       : type === "touchstart" || type === "touchmove" || type === "wheel" || type === "mousewheel";
-    let list = this.listeners.get(type);
+    let list = this.windowListeners.get(type);
     if (list === undefined) {
       list = [];
-      this.listeners.set(type, list);
+      this.windowListeners.set(type, list);
     }
     // The same listener twice with the same capture flag is kept once, as the DOM has it.
     for (const entry of list) {
@@ -1178,7 +1196,7 @@ export class Window {
     options?: ListenerOptions | boolean): void;
   removeEventListener(type: string, listener: EventListenerOrEventListenerObject | null,
     options?: ListenerOptions | boolean): void {
-    const list = this.listeners.get(type);
+    const list = this.windowListeners.get(type);
     if (list === undefined || listener === null) return;
     const capture = typeof options === "boolean" ? options : options !== undefined && options.capture === true;
     for (let i = 0; i < list.length; i++) {
@@ -1197,7 +1215,7 @@ export class Window {
    * the listener's currentTarget while it runs.
    */
   invokeWindowListeners(type: string, event: Event, capture: boolean): void {
-    const list = this.listeners.get(type);
+    const list = this.windowListeners.get(type);
     if (list === undefined) return;
     event.eventPhase = capture ? Event.CAPTURING_PHASE : Event.BUBBLING_PHASE;
     const snapshot = list.slice();
@@ -1278,7 +1296,7 @@ export class Window {
 
   /** Forgets every listener and handler property: the next page gets a window of its own. */
   reset(): void {
-    this.listeners.clear();
+    this.windowListeners.clear();
     this.propertyHandlers = null;
     this.queries.length = 0;
     // The next page hasn't loaded yet, and it starts at the app's own address: a page that set a
@@ -1522,7 +1540,9 @@ function requestCloseWindow(): void {
 
 /** Runs the page's `beforeunload` listeners: false when one of them cancelled the close. */
 function requestClose(): boolean {
-  const ev = trusted(new Event("beforeunload", { cancelable: true }));
+  // The event a page's beforeunload listener is typed for (WindowEventMap): a plain Event is
+  // refused at the listener's boundary, so a close would throw instead of asking the page.
+  const ev = trusted(new BeforeUnloadEvent("beforeunload", { cancelable: true }));
   dispatchWindow(ev);
   return !ev.defaultPrevented;
 }
@@ -1618,15 +1638,22 @@ setDefaultView(window);
 // this page's address, which for an app is its fragment or query. An absolute address is another
 // site, which the system's browser opens, as a link to one leaves the page; a scheme the browser
 // refuses is refused here too.
-setFollowLinkHook((href: string, target: string | null) => {
+setFollowLinkHook((href: string, target: string | null, rel: string | null) => {
+  // A link's rel turns off the opener it would have: rel=noopener, and rel=noreferrer which
+  // implies it. A `_blank` target has the same effect unless the link asks for rel=opener, as
+  // HTML's implicit noopener has it.
+  const tokens = rel === null ? [] : rel.toLowerCase().split(/\s+/).filter((token) => token !== "");
+  const noOpener = tokens.includes("noopener") || tokens.includes("noreferrer") ||
+    (target === "_blank" && !tokens.includes("opener"));
+  const features = noOpener ? "noopener" : "";
   const address = absoluteAddress(href);
   if (address !== null) {
-    if (EXTERNAL_SCHEMES.has(address.scheme)) window.open(address.href, target === null ? "" : target);
+    if (EXTERNAL_SCHEMES.has(address.scheme)) window.open(address.href, target === null ? "" : target, features);
     return;
   }
   if (URL_SCHEME.test(href.trim())) return;
   if (target !== null && target !== "" && target !== "_self" && target !== "_parent" && target !== "_top") {
-    window.open(href, target);
+    window.open(href, target, features);
     return;
   }
   window.location.href = href;
@@ -1660,7 +1687,7 @@ function announceScroll(beforeX: number, before: number): void {
 
 /** Sends an event to the window's listeners, after it has bubbled through the document. */
 export function dispatchWindow(event: Event): void {
-  const list = window.listeners.get(event.type);
+  const list = window.windowListeners.get(event.type);
   // Through .call, as the DOM's own dispatch does: a listener typed for the narrower event
   // class its type name maps to is called with the event as it is, not converted.
   if (list !== undefined) {

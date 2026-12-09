@@ -578,8 +578,8 @@ export class DragEvent extends MouseEvent {
 /** The event a page gets when it asks whether the window may unload. */
 export class BeforeUnloadEvent extends Event {
   get [Symbol.toStringTag](): string { return "BeforeUnloadEvent"; }
-  constructor(type: string) {
-    super(type, {});
+  constructor(type: string, init: EventInit = {}) {
+    super(type, init);
   }
 }
 
@@ -1735,6 +1735,53 @@ function holdsPositioned(n: Node): boolean {
   for (const c of n.kids) if (holdsPositioned(c)) return true;
   return false;
 }
+/** Whether a subtree holds an element whose rules join or leave the page's cascade with it: a
+ *  <style> element or a stylesheet <link>. */
+function styleCarriersIn(node: Node, out: Element[]): void {
+  if (node instanceof Element && node.pseudoKind === P.PE_NONE) {
+    if (node.localName === "style") out.push(node);
+    else if (node.localName === "link" &&
+      (node.getAttribute("rel") ?? "").toLowerCase().split(/\s+/).includes("stylesheet")) out.push(node);
+  }
+  for (const c of node.kids) if (c.pseudoKind === P.PE_NONE) styleCarriersIn(c, out);
+  // A host carries its shadow root's sheets in and out with it.
+  const shadow = node.shadowTree();
+  if (shadow !== null) styleCarriersIn(shadow, out);
+}
+
+/** Whether a sheet element's own flag keeps it out of the cascade: a <style>'s sheet flag, or a
+ *  <link>'s disabled attribute (its rules are only in the build's tables). */
+function sheetElementDisabled(el: Element): boolean {
+  if (el instanceof HTMLStyleElement) {
+    if (el.sheet === null) refreshSheet(el);
+    return el.sheet !== null && el.sheet.disabledFlag;
+  }
+  return el.getAttribute("disabled") !== null;
+}
+
+/** The style elements and stylesheet links a subtree holds. */
+function styleCarriers(nodes: readonly Node[]): Element[] {
+  const out: Element[] = [];
+  for (const n of nodes) styleCarriersIn(n, out);
+  return out;
+}
+
+/**
+ * A subtree joined (`connected`) or left the document: every sheet element it holds takes its
+ * rules with it. A compiled sheet's rows stand down while its element is out and come back with
+ * it, keeping the sheet's own disabled flag (a <link>'s disabled attribute); a runtime sheet joins
+ * or leaves the next pass's sheet list, which only a pass from the root rebuilds. Answers whether
+ * any sheet element was found — a page pass has then already been asked for.
+ */
+function noteSheetsConnected(nodes: readonly Node[], connected: boolean): boolean {
+  const sheets = styleCarriers(nodes);
+  if (sheets.length === 0) return false;
+  for (const el of sheets) {
+    if (el.sheetIndex >= 0) setCompiledSheetOffByIndex(el.sheetIndex, !connected || sheetElementDisabled(el));
+  }
+  invalidateStyle();
+  return true;
+}
 function noteAttribute(target: Element, name: string, oldValue: string | null): void {
   // An attribute can move a used value an element kind depends on (an input's type, a picture's
   // source), so what display() remembered for this element is dropped.
@@ -2093,6 +2140,30 @@ export function requireNode(value: any, method: string): Node {
   throw new TypeError("Failed to execute '" + method + "': parameter is not of type 'Node'.");
 }
 
+/** The filter a walker takes: any object, a function included, or null. WebIDL's conversion of a
+ *  callback interface refuses a primitive, and does not look at acceptNode: the operation is read
+ *  when a node is tested, so a getter runs once per test and an object without one is refused at
+ *  that test, not when the walker is made (DOM Standard, TreeWalker / NodeIterator). */
+function requireNodeFilter(filter: any, method: string): any {
+  if (filter === null || typeof filter === "function" || typeof filter === "object") return filter;
+  throw new TypeError("Failed to execute '" + method + "': The provided value is not of type 'NodeFilter'.");
+}
+
+/**
+ * Asks a filter about a node the way WebIDL invokes a callback interface: a function filter is
+ * the callback itself; any other object's acceptNode is read now (a getter runs on every test)
+ * and called with the filter as its `this`. A value that is not callable throws the TypeError a
+ * browser throws at the same point, and nothing before the first test does.
+ */
+function filterAnswer(filter: any, node: Node): number {
+  if (typeof filter === "function") return filter(node);
+  const accept = (filter as any).acceptNode;
+  if (typeof accept !== "function") {
+    throw new TypeError("Failed to execute 'acceptNode' on 'NodeFilter': The provided callback is not callable.");
+  }
+  return accept.call(filter, node);
+}
+
 /** The element child of a document, when it has one. */
 function documentElementChild(doc: Node): Element | null {
   for (const k of doc.kids) if (k.isElementNode && k.pseudoKind === P.PE_NONE) return k as Element;
@@ -2197,6 +2268,9 @@ function appendChecked(parent: Node, node: Node): void {
   // What a detached tree holds has no box to style yet: the insertion that puts it in the
   // document styles the subtree then.
   if (!parent.isConnected) return;
+  // A sheet element joining the page changes the cascade for everything its rules reach, and the
+  // pass rebuilds the sheet list from the root; ask for that pass instead of this subtree's.
+  if (noteSheetsConnected([node], true)) return;
   if (styleInsertedText(parent, node) || styleAppendedBox(parent, node)) return;
   noteStructureChange(parent);
   noteDetailsInserted(node);
@@ -3036,6 +3110,8 @@ export class Node extends EventTarget {
     }
     // A <style>'s text is its sheet's source.
     refreshSheet(this);
+    // A sheet element among the cleared children takes its rules with it.
+    if (this.isConnected && removed.length > 0) noteSheetsConnected(removed, false);
     if (!this.isConnected) return;
     let textOnly = true;
     for (const c of removed) if (!c.isTextNode) { textOnly = false; break; }
@@ -3275,6 +3351,9 @@ export class Node extends EventTarget {
     noteChildList(this, [node], [], node.previousSibling, before);
     refreshAdded(node);
     if (!this.isConnected) return node;
+    // A sheet element joining the page changes the cascade for everything its rules reach; a pass
+    // from the root rebuilds the sheet list.
+    if (noteSheetsConnected([node], true)) return node;
     if (styleInsertedText(this, node)) return node;
     noteStructureChange(this);
     invalidateStyleOf(this);
@@ -3321,7 +3400,14 @@ export class Node extends EventTarget {
     // A transition doesn't survive the element leaving the document: it is canceled there.
     if (wasConnected) cancelTransitionOnDetach(child);
     noteStructureChange(this);
-    invalidateStyleOf(this);
+    // A sheet that leaves the document takes its rules with it: a compiled sheet's rows stand
+    // down, and a runtime sheet leaves the pass's sheet list, which only a pass from the root
+    // rebuilds — a restyle of this subtree would keep the rules the sheet had.
+    if (!atomicMove && wasConnected && noteSheetsConnected([child], false)) {
+      // The sheet pass has already restyled the page.
+    } else {
+      invalidateStyleOf(this);
+    }
     return child;
   }
   replaceChild(next?: any, old?: any): Node {
@@ -3445,6 +3531,10 @@ export class Node extends EventTarget {
     if (added.length > 0 || removed.length > 0) noteChildList(this, added, removed);
     refreshSheet(this);
     if (added.length > 0 || removed.length > 0) noteStructureChange(this);
+    // A sheet element among the children that left or arrived takes its rules with it, whatever
+    // path removed it: replaceChildren also answers innerHTML and setHTMLUnsafe.
+    if (wasConnected && removed.length > 0) noteSheetsConnected(removed, false);
+    if (this.isConnected && added.length > 0) noteSheetsConnected(added, true);
     if (this.isConnected) invalidateStyleOf(this);
   }
   replaceWith(...nodes: (Node | string | number | null | undefined)[]): void {
@@ -4614,6 +4704,13 @@ function fireFullscreenChange(): void {
   dispatch(ev, document);
 }
 
+/** Fires fullscreenerror at an element whose request the window refused, as a browser does: the
+ *  event bubbles to the document, cannot be cancelled, and crosses shadow boundaries. */
+function fireFullscreenError(el: Element): void {
+  const ev = trusted(new Event("fullscreenerror", { bubbles: true, cancelable: false, composed: true }));
+  dispatch(ev, el);
+}
+
 /** Leaves fullscreen, as Escape or the menu's role does; the window goes back to its frame. */
 export function exitFullscreenDocument(): Promise<void> {
   if (fullscreenEl === null) return Promise.resolve();
@@ -4735,6 +4832,14 @@ export class Element extends Node {
    */
   requestFullscreen(): Promise<void> {
     if (fullscreenEl === this) return Promise.resolve();
+    // A browser grants fullscreen only during a user gesture, and only to an element in the
+    // document: anything else is refused with a TypeError and a fullscreenerror at the element.
+    if (!hasTransientActivation() || !this.isConnected) {
+      fireFullscreenError(this);
+      return Promise.reject(new TypeError("Failed to execute 'requestFullscreen' on 'Element': Fullscreen request denied."));
+    }
+    // The gesture the call used is spent, as a browser's transient activation is.
+    consumeUserActivation();
     fullscreenEl = this;
     hostWindowFullscreen(1);
     fireFullscreenChange();
@@ -6032,6 +6137,10 @@ export class Element extends Node {
    * the style pass walks it with the rest of the children.
    */
   setCarrierRules(kind: number, rules: readonly number[]): void {
+    // A scroll marker's box belongs to its scroll container's ::scroll-marker-group, not beside
+    // the element its rule matches, so the style pass makes it (see syncScrollMarkers in
+    // style.ts) and it is never a carrier child.
+    if (kind === P.PE_SCROLL_MARKER || kind === P.PE_SCROLL_MARKER_GROUP) return;
     if (rules.length === 0) return;
     let box: Element | null =
       kind === P.PE_FIRST_LINE ? this.firstLinePseudo
@@ -6082,6 +6191,9 @@ export class Element extends Node {
    */
   ensurePseudoBox(kind: number): Element | null {
     if (kind === P.PE_MARKER) return this.ensureMarker();
+    // A scroll marker's box lives in its scroll container's marker group, never beside the
+    // element its rule matches; the style sync makes it (see syncScrollMarkers in style.ts).
+    if (kind === P.PE_SCROLL_MARKER || kind === P.PE_SCROLL_MARKER_GROUP) return null;
     if (kind === P.PE_PLACEHOLDER) {
       if (this.placeholderPseudo === null && (this.localName === "input" || this.localName === "textarea")) this.addPseudoChild(kind, []);
       return this.placeholderPseudo;
@@ -8273,44 +8385,49 @@ interface ClickActivation {
   changed: boolean;
 }
 
-/** The state a click activates on a checkbox or radio, applied before the click event runs. */
-function preClickActivate(target: Node): ClickActivation | null {
+/** The checkbox or radio a click at `target` activates, or null when it activates none. */
+function activationBox(target: Node): HTMLInputElement | null {
   let n: Node | null = target;
   while (n !== null) {
     if (n instanceof HTMLInputElement) {
       const kind = controlKind(n.type);
-      if (kind === CONTROL_CHECKBOX || kind === CONTROL_RADIO) {
-        const act: ClickActivation = { el: n, checked: n.checked, indeterminate: n.indeterminate, groupPrev: null, changed: false };
-        if (kind === CONTROL_RADIO) {
-          if (!n.checked) {
-            // A radio's click takes the group's checkedness: the one that had it is unchecked
-            // now, so only this radio is left checked.
-            const group: HTMLInputElement[] = [];
-            radioGroup(n, group);
-            for (const o of group) {
-              if (o === n || !o.checked) continue;
-              act.groupPrev = o;
-              o.checked = false;
-            }
-            n.checked = true;
-            act.changed = true;
-          }
-        } else {
-          // A half-checked box goes the rest of the way to checked, and clearing the half state
-          // is a change of its own.
-          const next = n.indeterminate ? true : !n.checked;
-          act.changed = next !== n.checked || n.indeterminate;
-          n.indeterminate = false;
-          n.checked = next;
-        }
-        return act;
-      }
-      return null;
+      return kind === CONTROL_CHECKBOX || kind === CONTROL_RADIO ? n : null;
     }
     if (n instanceof HTMLButtonElement) return null;
     n = n.parentNode;
   }
   return null;
+}
+
+/** The state a click activates on a checkbox or radio, applied before the click event runs. */
+function preClickActivate(target: Node): ClickActivation | null {
+  const box = activationBox(target);
+  if (box === null) return null;
+  const act: ClickActivation = { el: box, checked: box.checked, indeterminate: box.indeterminate, groupPrev: null, changed: false };
+  const kind = controlKind(box.type);
+  if (kind === CONTROL_RADIO) {
+    if (!box.checked) {
+      // A radio's click takes the group's checkedness: the one that had it is unchecked now, so
+      // only this radio is left checked.
+      const group: HTMLInputElement[] = [];
+      radioGroup(box, group);
+      for (const o of group) {
+        if (o === box || !o.checked) continue;
+        act.groupPrev = o;
+        o.checked = false;
+      }
+      box.checked = true;
+      act.changed = true;
+    }
+  } else {
+    // A half-checked box goes the rest of the way to checked, and clearing the half state is a
+    // change of its own.
+    const next = box.indeterminate ? true : !box.checked;
+    act.changed = next !== box.checked || box.indeterminate;
+    box.indeterminate = false;
+    box.checked = next;
+  }
+  return act;
 }
 
 /** The input and change events a completed click activation sends. */
@@ -8331,7 +8448,9 @@ function cancelClickActivation(act: ClickActivation): void {
 
 /**
  * Dispatches a click at `target` and runs what it activates: a checkbox or radio is toggled
- * before the click event, the event is dispatched, and a canceled event puts the toggle back.
+ * before the click event (the pre-click activation steps), the event is dispatched, and a
+ * canceled event puts the toggle back. `element.click()` runs the same steps, as WPT's checkbox
+ * tests and Chrome do: a listener sees the new checkedness, and preventDefault() restores it.
  */
 export function dispatchClick(target: Node, makeEvent: () => MouseEvent, user: boolean): boolean {
   const act = preClickActivate(target);
@@ -8343,25 +8462,6 @@ export function dispatchClick(target: Node, makeEvent: () => MouseEvent, user: b
     runClickDefault(target, user);
   }
   return accepted;
-}
-
-function activateControl(el: HTMLInputElement): void {
-  if (controlDisabled(el)) return;
-  if (controlKind(el.type) === CONTROL_RADIO) {
-    // A radio that is already checked stays checked and sends no event.
-    if (el.checked) return;
-    const group: HTMLInputElement[] = [];
-    radioGroup(el, group);
-    for (const other of group) if (other !== el) other.checked = false;
-    el.checked = true;
-  } else {
-    // A half-checked box goes the rest of the way to checked, as a browser does.
-    const next = el.indeterminate ? true : !el.checked;
-    el.indeterminate = false;
-    el.checked = next;
-  }
-  dispatch(trusted(new Event("input", { bubbles: true })), el);
-  dispatch(trusted(new Event("change", { bubbles: true })), el);
 }
 
 /**
@@ -8404,7 +8504,7 @@ export function runClickDefault(target: Node, user: boolean = false): void {
   let link: Node | null = target;
   while (link !== null && !(link instanceof HTMLAnchorElement)) link = link.parentNode;
   if (link !== null && link.hasAttribute("href")) {
-    followLinkHook(link.getAttribute("href") ?? "", link.getAttribute("target"));
+    followLinkHook(link.getAttribute("href") ?? "", link.getAttribute("target"), link.getAttribute("rel"));
     return;
   }
   // A menuitem's command is its click's default action, as an invoker's: the command event goes
@@ -10145,7 +10245,9 @@ function noteSheetAttr(el: Element, name: string, value: string | null): void {
       setCompiledSheetMediaByIndex(el.sheetIndex, value === null ? "" : value);
     }
   } else if (name === "disabled" && el.localName === "link" && el instanceof HTMLLinkElement) {
-    setCompiledSheetOffByIndex(el.sheetIndex, value !== null);
+    // A link out of the document keeps its rules stood down whatever the attribute says; the
+    // insertion that brings it back reads the attribute again.
+    setCompiledSheetOffByIndex(el.sheetIndex, value !== null || !el.isConnected);
   }
 }
 
@@ -12194,22 +12296,26 @@ export class TreeWalker {
   get [Symbol.toStringTag](): string { return "TreeWalker"; }
   readonly root: Node;
   readonly whatToShow: number;
-  readonly filter: NodeFilterLike | NodeFilterObject | null;
+  // The filter is kept as the page gave it (`any` on purpose): WebIDL reads acceptNode when a
+  // node is tested, so a typed field here would have the build check or copy it at construction.
+  readonly filter: any;
   private current: Node;
   /** Where the walk is; assigning a non-Node throws, as the DOM's currentNode does. */
   get currentNode(): Node {
     return this.current;
   }
-  set currentNode(value: Node) {
+  // `any` on purpose: a page's JavaScript may pass anything, and the WebIDL conversion below —
+  // not the compiler's argument guard — decides the error, so a non-Node is a TypeError.
+  set currentNode(value: any) {
     this.current = requireNode(value, "TreeWalker.currentNode");
   }
 
-  constructor(root: Node, whatToShow: number = NodeFilter.SHOW_ALL,
-    filter: NodeFilterLike | NodeFilterObject | null = null) {
+  constructor(root: any, whatToShow: any = NodeFilter.SHOW_ALL,
+    filter: any = null) {
     this.root = requireNode(root, "TreeWalker");
     // A null whatToShow is WebIDL's 0, not the default: it asks for no node type at all.
     this.whatToShow = whatToShow === null ? 0 : whatToShow;
-    this.filter = filter === undefined ? null : filter;
+    this.filter = filter === undefined ? null : requireNodeFilter(filter, "createTreeWalker");
     this.current = this.root;
   }
 
@@ -12220,8 +12326,7 @@ export class TreeWalker {
     if ((this.whatToShow & bit) === 0) return NodeFilter.FILTER_SKIP;
     const filter = this.filter;
     if (filter === null) return NodeFilter.FILTER_ACCEPT;
-    if (typeof filter === "function") return filter(node);
-    return filter.acceptNode(node);
+    return filterAnswer(filter, node);
   }
 
   /**
@@ -12417,7 +12522,8 @@ export class NodeIterator {
   get [Symbol.toStringTag](): string { return "NodeIterator"; }
   readonly root: Node;
   readonly whatToShow: number;
-  readonly filter: NodeFilterLike | NodeFilterObject | null;
+  // Kept as the page gave it, as the walker's is above.
+  readonly filter: any;
   private refNode: Node;
   private refBefore: boolean;
   /** The candidate reference while a traversal runs; a filter that removes nodes adjusts it. */
@@ -12431,12 +12537,12 @@ export class NodeIterator {
     return this.refBefore;
   }
 
-  constructor(root: Node, whatToShow: number = NodeFilter.SHOW_ALL,
-    filter: NodeFilterLike | NodeFilterObject | null = null) {
+  constructor(root: any, whatToShow: any = NodeFilter.SHOW_ALL,
+    filter: any = null) {
     this.root = requireNode(root, "NodeIterator");
     // A null whatToShow is WebIDL's 0: it asks for no node type at all.
     this.whatToShow = whatToShow === null ? 0 : whatToShow;
-    this.filter = filter === undefined ? null : filter;
+    this.filter = filter === undefined ? null : requireNodeFilter(filter, "createNodeIterator");
     this.refNode = this.root;
     this.refBefore = true;
     liveIterators.push(this);
@@ -12453,8 +12559,7 @@ export class NodeIterator {
     if ((this.whatToShow & bit) === 0) return NodeFilter.FILTER_SKIP;
     const filter = this.filter;
     if (filter === null) return NodeFilter.FILTER_ACCEPT;
-    if (typeof filter === "function") return filter(node);
-    return filter.acceptNode(node);
+    return filterAnswer(filter, node);
   }
 
   /** The node after `node` in tree order, staying inside the root's subtree. */
@@ -12693,6 +12798,7 @@ export function dispatch(event: Event, target: Node): boolean {
   event.windowCaptureRan = false;
   event.windowBubbleRan = false;
   event.pathItems = [];
+  event.pathWindow = null;
   event.target = null;
   const related = event.relatedSource;
   const relatedAtTarget = related === null ? null : retarget(related, target);
@@ -12760,6 +12866,7 @@ export function dispatch(event: Event, target: Node): boolean {
   const reachesWindow = host !== null && (root === document ||
     (event.composed && root instanceof ShadowRoot && root.host.isConnected));
   if (reachesWindow) {
+    event.pathWindow = host!.windowObject();
     event.windowCaptureRan = true;
     // The window sits above the document in the path, so its listeners see the target and the
     // related target the outermost path item shows, as a browser's do.
@@ -12984,7 +13091,8 @@ export function setFocus(el: Element | null, visible?: boolean): void {
         el.state = ring ? el.state | P.S_FOCUS_VISIBLE : el.state & ~P.S_FOCUS_VISIBLE;
         if (el.state !== was) restyleForState(el, P.S_FOCUS_VISIBLE);
       }
-      invalidatePaint();
+      // Only the ring's own box changed, so the repaint stays inside the focused element.
+      markPaintDirty(el);
     }
     return;
   }
@@ -13009,7 +13117,8 @@ export function setFocus(el: Element | null, visible?: boolean): void {
   // A blur handler may have focused something else; a browser keeps that focus, and the call
   // that lost it in passing does not take it back.
   if (prev !== null && focusState.el !== null) {
-    invalidatePaint();
+    markPaintDirty(prev);
+    if (focusState.el !== prev) markPaintDirty(focusState.el);
     return;
   }
   // A focusout handler may have taken the element out of the page: a browser leaves the document
@@ -13017,7 +13126,7 @@ export function setFocus(el: Element | null, visible?: boolean): void {
   if (el !== null && !el.isConnected) {
     focusState.el = null;
     if (focusChangedHook !== null) focusChangedHook();
-    invalidatePaint();
+    if (prev !== null) markPaintDirty(prev);
     return;
   }
   if (el !== null) {
@@ -13039,7 +13148,9 @@ export function setFocus(el: Element | null, visible?: boolean): void {
     dispatch(trusted(new FocusEvent("focusin", { bubbles: true, composed: true, relatedTarget: prev })), el);
   }
   if (focusChangedHook !== null) focusChangedHook();
-  invalidatePaint();
+  // A focus move repaints the two rings, not the page: each element's own box carries its ring.
+  if (prev !== null) markPaintDirty(prev);
+  if (el !== null) markPaintDirty(el);
 }
 
 // ---------------------------------------------------------------------------
@@ -14882,6 +14993,11 @@ export class AbstractRange {
   get rangeRoot(): Node {
     return document;
   }
+  /** The text the range covers. The base answers none; a Range overrides this with its text,
+   *  and naming it here keeps the type callable for code that iterates ranges. */
+  toString(): string {
+    return "";
+  }
 }
 
 /** A boundary point moved past an edit, as replace data moves a live range's. */
@@ -16521,6 +16637,12 @@ export class Document extends Node {
 
   // The tags whose own class the runtime builds (and whose own APIs they carry) name it in the
   // return type, as lib.dom's overloads do; every other tag is a plain HTMLElement.
+  // The order is lib.dom's: the generic overload first, so a call whose tag is an `any` (a
+  // JavaScript helper's parameter, say) answers the union of every tag's class instead of the
+  // first literal overload's class, then any string, then the literal tags (deprecated in
+  // lib.dom) that keep `createElement("a")` typed as HTMLAnchorElement.
+  createElement<K extends keyof HTMLElementTagNameMap>(tag: K): HTMLElementTagNameMap[K];
+  createElement(tag: string): HTMLElement;
   createElement(tag: "a"): HTMLAnchorElement;
   createElement(tag: "area"): HTMLAreaElement;
   createElement(tag: "base"): HTMLBaseElement;
@@ -16599,7 +16721,6 @@ export class Document extends Node {
   createElement(tag: "blockquote"): HTMLQuoteElement;
   createElement(tag: "source"): HTMLSourceElement;
   createElement(tag: "track"): HTMLTrackElement;
-  createElement(tag: string): HTMLElement;
   // The implementation names the element type its callers get from the overloads above. Typed
   // rather than untyped so a value crossing to a Node island carries the element's own class
   // (exact-class selection), rather than an untyped dynamic value keyed as HTMLElement.
@@ -16822,13 +16943,13 @@ export class Document extends Node {
   }
   /** A walker over `root`'s subtree, taking only the node types `whatToShow` names and what
    *  `filter` accepts. Every document makes walkers the same way, as a browser's does. */
-  createTreeWalker(root: Node, whatToShow: number = NodeFilter.SHOW_ALL,
-    filter: NodeFilterLike | NodeFilterObject | null = null): TreeWalker {
+  createTreeWalker(root: any, whatToShow: any = NodeFilter.SHOW_ALL,
+    filter: any = null): TreeWalker {
     return new TreeWalker(root, whatToShow, filter);
   }
   /** A cursor over `root`'s subtree in document order, taking the types and filter a walker does. */
-  createNodeIterator(root: Node, whatToShow: number = NodeFilter.SHOW_ALL,
-    filter: NodeFilterLike | NodeFilterObject | null = null): NodeIterator {
+  createNodeIterator(root: any, whatToShow: any = NodeFilter.SHOW_ALL,
+    filter: any = null): NodeIterator {
     return new NodeIterator(root, whatToShow, filter);
   }
   /** A query from the document searches the whole tree, root element included, and its :scope
