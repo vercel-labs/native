@@ -44,7 +44,7 @@ import { ROW_GROUP, ROW_OPTION, closeSelectPopup, openSelectPopup, selectPopupSe
 import type { SelectPopupRow } from "./select-popup.ts";
 import { isQuirks } from "./quirk.ts";
 import { decodedImageNow, imageId, imageSizeById, resolveImageSource, whenImageReady } from "./images.ts";
-import { borderBottom, borderTop, display, isReplaced, len, measure, scriptScrollsX, scriptScrollsY, zeroIfNaN, padV } from "./layout/box-model.ts";
+import { borderBottom, borderTop, display, isReplaced, len, scriptScrollsX, scriptScrollsY, zeroIfNaN, padV } from "./layout/box-model.ts";
 import { appendedSubtreeStylesAlone, restyleForState, fontBoxHeight, fontBoxLeading, computeStyles, fontKey, lineAlign, lineHeightPx, selectorMatches, usedWritingMode } from "./style.ts";
 import { letterSpacingPx, spacingPx, textWidth, wordSpacingPx } from "./layout/text.ts";
 import { dirty, invalidateStyle, invalidateStyleOf, invalidateLayout, invalidatePaint, markFullPaint, markPaintDirty, markPaintRects, stateUsage, textVersion, LAYOUT_SELF, boxChanges, markLayoutDirty, noteBoxKindChanged, noteClassChange, noteOtherIdentityChange, noteStructureChange } from "./invalidation.ts";
@@ -15759,8 +15759,6 @@ function fragmentRects(holder: Node, node: Node, from: number, to: number): DOMR
   // own text is its text in this model, so a text node is matched through its parent.
   const owner: Node = node.isTextNode && node.parentElement !== null ? node.parentElement : node;
   const origin = viewportOrigin(holder);
-  const size = node.sv[P.P_FONT_SIZE];
-  const weight = node.sv[P.P_FONT_WEIGHT];
   const out: DOMRect[] = [];
   let at = 0;
   let line = -1;
@@ -15783,11 +15781,13 @@ function fragmentRects(holder: Node, node: Node, from: number, to: number): DOMR
       line = holder.fragLine[i];
       top = holder.fragTop[i] + fontBoxLeading(node);
     }
-    // The part of this fragment the range holds, measured from its start.
+    // The part of this fragment the range holds, measured from its start in the face the piece
+    // was laid out in: its style carries the family, weight and spacing the layout used.
     const a = Math.max(from, start) - start;
     const b = Math.min(to, at) - start;
-    const x0 = holder.fragX[i] + (a > 0 ? measure(text.slice(0, a), size, weight) : 0);
-    const x1 = holder.fragX[i] + (b < text.length ? measure(text.slice(0, b), size, weight) : holder.fragW[i]);
+    const style = holder.fragStyle[i];
+    const x0 = holder.fragX[i] + (a > 0 ? textWidth(style, text.slice(0, a)) : 0);
+    const x1 = holder.fragX[i] + (b < text.length ? textWidth(style, text.slice(0, b)) : holder.fragW[i]);
     if (x0 < left) left = x0;
     if (x1 > right) right = x1;
   }
@@ -15807,8 +15807,6 @@ function ownTextRects(parent: Node, node: Node, from: number, to: number): DOMRe
   if (holder === null) return [];
   const origin = viewportOrigin(holder);
   const lh = lineHeightPx(holder);
-  const size = holder.sv[P.P_FONT_SIZE];
-  const weight = holder.sv[P.P_FONT_WEIGHT];
   const text = node.ownText;
   const vturn = holder.vtext !== 0;
   const m = usedWritingMode(holder);
@@ -15836,8 +15834,10 @@ function ownTextRects(parent: Node, node: Node, from: number, to: number): DOMRe
     let tx = ind;
     if (align === P.T_CENTER) tx = ind + (availW - holder.lineWidths[i]) / 2;
     else if (align === P.T_RIGHT) tx = ind + availW - holder.lineWidths[i];
-    const x0 = tx + measure(line.slice(0, s), size, weight);
-    const x1 = tx + measure(line.slice(0, e), size, weight);
+    // The run is measured in the box's own face, the one its lines were laid out in; measuring it
+    // in some default face would move every offset inside the line while leaving its total right.
+    const x0 = tx + textWidth(node, line.slice(0, s));
+    const x1 = tx + textWidth(node, line.slice(0, e));
     if (vturn) {
       // The font box sits inside the line box by the upper leading, on the block-start side here,
       // and the block offset is measured from that side whichever way the frame's block axis runs.
