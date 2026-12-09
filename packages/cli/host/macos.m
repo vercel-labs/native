@@ -774,6 +774,7 @@ typedef struct {
 // buffer with the same text still hits through the content table.
 typedef struct {
   uint32_t len;
+  uint32_t tag;
   int resolved;      // built with the resolved CTFont (measurement) rather than the NSFont
   double size;
   double weight;
@@ -781,20 +782,17 @@ typedef struct {
   double word;
   char *text;
   CTLineRef line;
+  uint64_t stamp;
 } LineEntry;
-#define LINE_SLOTS 512
+#define LINE_SLOTS 2048
+#define LINE_PROBE 16
 
 typedef struct {
   const void *ptr;
   uint32_t len;
-  int resolved;
-  double size;
-  double weight;
-  double letter;
-  double word;
   LineEntry *entry;
 } PtrEntry;
-#define PTR_SLOTS 256
+#define PTR_SLOTS 1024
 
 @interface HTextCache : NSObject {
 @public
@@ -803,6 +801,7 @@ typedef struct {
   TextMetric metrics[TEXT_METRIC_SLOTS];
   LineEntry lines[LINE_SLOTS];
   PtrEntry ptrs[PTR_SLOTS];
+  uint64_t line_tick, line_ptr_hits, line_hits, line_misses, line_evictions;
 }
 @property (nonatomic, strong) NSMapTable<NSFont *, id> *fonts;
 @end
@@ -1625,17 +1624,18 @@ static CTFontRef font_ref(NSFont *f) {
   if (hit != nil) return (__bridge CTFontRef)hit;
   CTFontRef ct = CTFontCreateWithFontDescriptor((__bridge CTFontDescriptorRef)f.fontDescriptor,
                                                 f.pointSize, NULL);
-  if (ct != NULL) {
-    [cache.fonts setObject:(__bridge id)ct forKey:f];
-    if (cache.fonts.count > FONT_CACHE_MAX) [cache.fonts removeAllObjects];
-  }
+  if (ct == NULL) return NULL;
+  // The table owns the font; the caller borrows it. Clear first, so the font just inserted cannot
+  // be the one the bound drops.
+  if (cache.fonts.count >= FONT_CACHE_MAX) [cache.fonts removeAllObjects];
+  [cache.fonts setObject:(__bridge_transfer id)ct forKey:f];
   return ct;
 }
 
 static void clear_text_caches(void) { atomic_fetch_add(&g_text_generation, 1); }
 
-static unsigned line_hash(const char *s, uint32_t len, int resolved, double size, double weight,
-                           double letter, double word) {
+static uint64_t line_hash(const char *s, uint32_t len, int resolved, double size, double weight,
+                          double letter, double word) {
   uint64_t h = 1469598103934665603ull ^ len ^ (uint64_t)(resolved ? 1 : 0);
   for (uint32_t i = 0; i < len; i++) { h ^= (unsigned char)s[i]; h *= 1099511628211ull; }
   uint64_t bits = 0;
@@ -1643,7 +1643,7 @@ static unsigned line_hash(const char *s, uint32_t len, int resolved, double size
   memcpy(&bits, &weight, sizeof(bits)); h = h * 1099511628211ull ^ bits;
   memcpy(&bits, &letter, sizeof(bits)); h = h * 1099511628211ull ^ bits;
   memcpy(&bits, &word, sizeof(bits)); h = h * 1099511628211ull ^ bits;
-  return (unsigned)(h & (LINE_SLOTS - 1));
+  return h;
 }
 
 static int line_matches(const LineEntry *entry, const char *s, uint32_t len, int resolved,
@@ -1656,26 +1656,20 @@ static int line_matches(const LineEntry *entry, const char *s, uint32_t len, int
 static int ptr_matches(const PtrEntry *entry, const char *s, uint32_t len, int resolved,
                        double size, double weight, double letter, double word) {
   return entry->entry != NULL && entry->ptr == (const void *)s && entry->len == len &&
-    entry->resolved == resolved && entry->size == size && entry->weight == weight &&
-    entry->letter == letter && entry->word == word && memcmp(entry->entry->text, s, len) == 0;
+    line_matches(entry->entry, s, len, resolved, size, weight, letter, word);
 }
 
-static void ptr_remember(HTextCache *cache, const char *s, uint32_t len, int resolved, double size,
-                         double weight, double letter, double word, LineEntry *entry) {
+static void ptr_remember(HTextCache *cache, const char *s, uint32_t len, LineEntry *entry) {
   PtrEntry *slot = &cache->ptrs[(((uintptr_t)s >> 4) ^ len) & (PTR_SLOTS - 1)];
   slot->ptr = s;
   slot->len = len;
-  slot->resolved = resolved;
-  slot->size = size;
-  slot->weight = weight;
-  slot->letter = letter;
-  slot->word = word;
   slot->entry = entry;
 }
 
 /** A line for this text, font and spacing, shaped once per thread and kept. The caller owns a
  *  reference. A run the runtime hands back at the same address hits the pointer cache; text in a
- *  new buffer hits the content table. */
+ *  new buffer hits the content table. A used slot keeps a line the caller may still hold: the
+ *  table's reference is dropped and the caller's survives. */
 static CTLineRef line_for_text(const char *s, size_t n, double size, double weight,
                                double letter, double word, BOOL resolved) {
   HTextCache *cache = thread_text_cache();
@@ -1683,49 +1677,74 @@ static CTLineRef line_for_text(const char *s, size_t n, double size, double weig
   int use_ct = resolved ? 1 : 0;
   PtrEntry *fast = &cache->ptrs[(((uintptr_t)s >> 4) ^ len) & (PTR_SLOTS - 1)];
   if (ptr_matches(fast, s, len, use_ct, size, weight, letter, word)) {
+    cache->line_ptr_hits++;
+    // A line repainted every frame goes through the pointer path; refreshing its stamp keeps it
+    // from being the first entry its probe window evicts.
+    fast->entry->stamp = ++cache->line_tick;
     return (CTLineRef)CFRetain(fast->entry->line);
   }
-  unsigned at = line_hash(s, len, use_ct, size, weight, letter, word);
-  for (int probe = 0; probe < 32; probe++, at = (at + 1) & (LINE_SLOTS - 1)) {
+  uint64_t h = line_hash(s, len, use_ct, size, weight, letter, word);
+  uint32_t tag = (uint32_t)(h >> 32);
+  uint32_t at = (uint32_t)(h & (LINE_SLOTS - 1));
+  LineEntry *victim = NULL;
+  for (int probe = 0; probe < LINE_PROBE; probe++, at = (at + 1) & (LINE_SLOTS - 1)) {
     LineEntry *entry = &cache->lines[at];
-    if (entry->line == NULL) break;
-    if (line_matches(entry, s, len, use_ct, size, weight, letter, word)) {
-      ptr_remember(cache, s, len, use_ct, size, weight, letter, word, entry);
+    if (entry->line == NULL) {
+      victim = entry;
+      break;
+    }
+    if (entry->tag == tag && line_matches(entry, s, len, use_ct, size, weight, letter, word)) {
+      entry->stamp = ++cache->line_tick;
+      cache->line_hits++;
+      ptr_remember(cache, s, len, entry);
       return (CTLineRef)CFRetain(entry->line);
     }
+    if (victim == NULL || entry->stamp < victim->stamp) victim = entry;
   }
+  int gen = cache->generation;
   CTLineRef line = make_line_with_fonts(s, n, size, weight, letter, word, resolved);
   if (line == NULL) return NULL;
+  cache->line_misses++;
   char *text = (char *)malloc(len ? len : 1);
+  // Without a copy the line cannot be cached: hand the caller the one it owns, leave every slot
+  // alone, and let the next frame try again.
   if (text == NULL) return line;
   memcpy(text, s, len);
-  at = line_hash(s, len, use_ct, size, weight, letter, word);
-  int slot = -1;
-  for (int probe = 0; probe < 32; probe++, at = (at + 1) & (LINE_SLOTS - 1)) {
-    if (cache->lines[at].line == NULL) { slot = (int)at; break; }
+  if (cache->generation != gen) {
+    // Shaping resolves fonts through thread_text_cache, which clears this thread's lines when it
+    // sees a generation bump. The victim picked above may now be a different slot, so find it
+    // again in the current table.
+    at = (uint32_t)(h & (LINE_SLOTS - 1));
+    victim = NULL;
+    for (int probe = 0; probe < LINE_PROBE; probe++, at = (at + 1) & (LINE_SLOTS - 1)) {
+      LineEntry *entry = &cache->lines[at];
+      if (entry->line == NULL) {
+        victim = entry;
+        break;
+      }
+      if (victim == NULL || entry->stamp < victim->stamp) victim = entry;
+    }
   }
-  if (slot < 0) {
-    // The table filled: drop it and take the entry's own slot.
-    clear_thread_lines(cache);
-    free(text);
-    text = (char *)malloc(len ? len : 1);
-    if (text == NULL) return line;
-    memcpy(text, s, len);
-    slot = (int)line_hash(s, len, use_ct, size, weight, letter, word);
-    fast = &cache->ptrs[(((uintptr_t)s >> 4) ^ len) & (PTR_SLOTS - 1)];
+  if (victim->line != NULL) {
+    CFRelease(victim->line);
+    free(victim->text);
+    victim->line = NULL;
+    victim->text = NULL;
+    cache->line_evictions++;
   }
-  LineEntry *entry = &cache->lines[slot];
-  entry->len = len;
-  entry->resolved = use_ct;
-  entry->size = size;
-  entry->weight = weight;
-  entry->letter = letter;
-  entry->word = word;
-  entry->text = text;
-  entry->line = line;
+  victim->tag = tag;
+  victim->len = len;
+  victim->resolved = use_ct;
+  victim->size = size;
+  victim->weight = weight;
+  victim->letter = letter;
+  victim->word = word;
+  victim->text = text;
+  victim->line = line;
+  victim->stamp = ++cache->line_tick;
   // The table keeps a reference of its own: the caller owns the one the line was created with.
   CFRetain(line);
-  ptr_remember(cache, s, len, use_ct, size, weight, letter, word, entry);
+  ptr_remember(cache, s, len, victim);
   return line;
 }
 
@@ -1756,6 +1775,28 @@ static TextMetric text_metric(double size, double weight) {
   m.gap_dev = round(m.gap * scale);
   cache->metrics[cache->metric_count++] = m;
   return m;
+}
+
+/** The font's average character width at this size, from its OS/2 xAvgCharWidth, or 0 when the
+ *  table has no usable value (a text field sizes its columns in it, as a browser does). */
+double host_font_avg_char_width(double size, double weight) {
+  NSFont *f = font_for(size, weight);
+  if (f == nil) return 0;
+  CTFontRef ct = font_ref(f);
+  if (ct == NULL) return 0;
+  CFDataRef table = CTFontCopyTable(ct, kCTFontTableOS2, 0);
+  if (table == NULL) return 0;
+  const uint8_t *p = CFDataGetBytePtr(table);
+  CFIndex n = CFDataGetLength(table);
+  double out = 0;
+  if (p != NULL && n >= 4) {
+    uint16_t version = (uint16_t)((p[0] << 8) | p[1]);
+    int16_t avg = (int16_t)((p[2] << 8) | p[3]);
+    double upem = CTFontGetUnitsPerEm(ct);
+    if (version != 0xFFFF && avg > 0 && upem > 0) out = (double)avg * size / upem;
+  }
+  CFRelease(table);
+  return out;
 }
 
 double host_font_ascent(double size, double weight) { return text_metric(size, weight).ascent; }
@@ -9412,9 +9453,10 @@ void host_open(double width, double height, const uint8_t *title, size_t title_l
     g_opener_id = opener_env != NULL && opener_env[0] != '\0' ? (int32_t)atoi(opener_env) : 0;
     const char *win_name = getenv("NATIVE_WINDOW_NAME");
     g_win_name = win_name != NULL ? [NSString stringWithUTF8String:win_name] : @"";
-    if (g_opener_id != 0) {
-      [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-      // The opener hands this window a pipe each way on fds 3 and 4 (see spawn_window).
+    if (g_opener_id != 0) [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    // A window the app opened is handed a pipe each way on fds 3 and 4 (see spawn_window); it
+    // starts whether or not it has an opener, so its end of file says when the opener is gone.
+    if (id_env != NULL && id_env[0] != '\0') {
       if (fcntl(3, F_GETFD) != -1) {
         g_parent_read = 3;
         fcntl(3, F_SETFL, fcntl(3, F_GETFL) | O_NONBLOCK);
@@ -10670,20 +10712,26 @@ static void handle_message_line(char *line) {
   route_message(to, from, json);
 }
 
-/** Reads what a pipe holds, hands over its complete lines, and keeps the rest for next time. */
-static void read_pipe(int fd, char **buf, size_t *len, size_t *cap) {
-  if (fd < 0) return;
+/** Reads what a pipe holds, hands over its complete lines, and keeps the rest for next time.
+ *  Returns 1 at end of file: no process holds the writing end any more. */
+static int read_pipe(int fd, char **buf, size_t *len, size_t *cap) {
+  if (fd < 0) return 0;
+  int eof = 0;
   char chunk[4096];
   for (;;) {
     ssize_t n = read(fd, chunk, sizeof(chunk));
-    if (n <= 0) break;
+    if (n == 0) {
+      eof = 1;
+      break;
+    }
+    if (n < 0) break;
     while (*len + (size_t)n > *cap) {
       size_t next = *cap == 0 ? 8192 : *cap * 2;
       char *grown = (char *)realloc(*buf, next);
       if (grown == NULL) {
         *len = 0;
         *cap = 0;
-        return;
+        return 0;
       }
       *buf = grown;
       *cap = next;
@@ -10703,10 +10751,16 @@ static void read_pipe(int fd, char **buf, size_t *len, size_t *cap) {
     memmove(*buf, *buf + start, *len - start);
     *len -= start;
   }
+  return eof;
 }
 
 static void pump_messages(void) {
-  read_pipe(g_parent_read, &g_parent_buf, &g_parent_len, &g_parent_cap);
+  if (read_pipe(g_parent_read, &g_parent_buf, &g_parent_len, &g_parent_cap)) {
+    // The window that opened this one is gone, so this one ends with it: the process must not
+    // outlive its opener and hold its parent's output open.
+    g_parent_read = -1;
+    g_quit = 1;
+  }
   for (int i = 0; i < g_child_count; i++) {
     if (g_children[i].open) read_pipe(g_children[i].read_fd, &g_children[i].buf, &g_children[i].buf_len, &g_children[i].buf_cap);
   }
@@ -10761,6 +10815,26 @@ static NSString *feature_value(NSString *features, NSString *name) {
   return nil;
 }
 
+/** Whether a window-features string turns `feature` on, as HTML parses a boolean feature: the
+ *  name alone, an empty value, "yes" or "true", or a number that is not zero. */
+static BOOL feature_on(NSString *features, NSString *feature) {
+  NSCharacterSet *separators = [NSCharacterSet characterSetWithCharactersInString:@", \t\n\r\f"];
+  NSString *want = feature.lowercaseString;
+  for (NSString *part in [features componentsSeparatedByCharactersInSet:separators]) {
+    NSString *token = part.lowercaseString;
+    if ([token isEqualToString:want]) return YES;
+    NSString *prefix = [want stringByAppendingString:@"="];
+    if (![token hasPrefix:prefix]) continue;
+    NSString *value = [token substringFromIndex:prefix.length];
+    if ([value isEqualToString:@""] || [value isEqualToString:@"yes"] || [value isEqualToString:@"true"]) return YES;
+    NSScanner *scanner = [NSScanner scannerWithString:value];
+    double number = 0;
+    if ([scanner scanDouble:&number] && scanner.isAtEnd) return number != 0;
+    return NO;
+  }
+  return NO;
+}
+
 /** Opens a window: the same executable, at its own address, talking to this one over pipes. */
 static int32_t spawn_window(NSString *route, NSString *name, NSString *features) {
   char exe[PATH_MAX];
@@ -10807,6 +10881,7 @@ static int32_t spawn_window(NSString *route, NSString *name, NSString *features)
     if ([pair hasPrefix:@"NATIVE_STEPS="] || [pair hasPrefix:@"NATIVE_SNAPSHOT="] ||
         [pair hasPrefix:@"NATIVE_WINDOW_URL="] || [pair hasPrefix:@"NATIVE_WINDOW_NAME="] ||
         [pair hasPrefix:@"NATIVE_WINDOW_ID="] || [pair hasPrefix:@"NATIVE_WINDOW_OPENER="] ||
+        [pair hasPrefix:@"NATIVE_WINDOW_OPENER_NAME="] ||
         [pair hasPrefix:@"NATIVE_WINDOW_OPTIONS="] || [pair hasPrefix:@"NATIVE_WINDOW_WIDTH="] ||
         [pair hasPrefix:@"NATIVE_WINDOW_HEIGHT="]) {
       continue;
@@ -10832,7 +10907,15 @@ static int32_t spawn_window(NSString *route, NSString *name, NSString *features)
     [options appendFormat:@"y=%@", top];
   }
   [env addObject:[NSString stringWithFormat:@"NATIVE_WINDOW_ID=%d", child_id]];
-  [env addObject:[NSString stringWithFormat:@"NATIVE_WINDOW_OPENER=%d", g_win_id]];
+  // A window opened with noopener (noreferrer implies it) has no opener to reach.
+  BOOL withOpener = !feature_on(features, @"noopener") && !feature_on(features, @"noreferrer");
+  if (withOpener) {
+    [env addObject:[NSString stringWithFormat:@"NATIVE_WINDOW_OPENER=%d", g_win_id]];
+    const char *openerName = getenv("NATIVE_WINDOW_NAME");
+    if (openerName != NULL && openerName[0] != '\0') {
+      [env addObject:[NSString stringWithFormat:@"NATIVE_WINDOW_OPENER_NAME=%s", openerName]];
+    }
+  }
   [env addObject:[NSString stringWithFormat:@"NATIVE_WINDOW_URL=%@", route]];
   [env addObject:[NSString stringWithFormat:@"NATIVE_WINDOW_NAME=%@", name]];
   [env addObject:[NSString stringWithFormat:@"NATIVE_WINDOW_OPTIONS=%@", options]];
@@ -10868,7 +10951,8 @@ static int32_t spawn_window(NSString *route, NSString *name, NSString *features)
   w->write_fd = to_child[1];
   w->read_fd = from_child[0];
   w->open = 1;
-  snprintf(w->name, sizeof(w->name), "%s", name.UTF8String == NULL ? "" : name.UTF8String);
+  // A noopener window keeps its name for its own page, but this page can't reach it by name.
+  snprintf(w->name, sizeof(w->name), "%s", withOpener && name.UTF8String != NULL ? name.UTF8String : "");
   return child_id;
 }
 
@@ -10894,7 +10978,9 @@ int32_t host_window_open(const uint8_t *url, size_t n, const uint8_t *name, size
     NSString *route = str_from(url, n);
     NSString *wanted = str_from(name, name_len);
     NSString *featureText = str_from(features, features_len);
-    if (wanted.length > 0) {
+    // noopener always opens a fresh context, even under a name it is given.
+    BOOL fresh = feature_on(featureText, @"noopener") || feature_on(featureText, @"noreferrer");
+    if (!fresh && wanted.length > 0) {
       for (int i = 0; i < g_child_count; i++) {
         if (g_children[i].open && strcmp(g_children[i].name, wanted.UTF8String == NULL ? "" : wanted.UTF8String) == 0) {
           NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:g_children[i].pid];

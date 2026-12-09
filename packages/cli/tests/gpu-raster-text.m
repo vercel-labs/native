@@ -551,6 +551,300 @@ static void atlas_stress(void) {
   gpu_atlas_free(&atlas);
 }
 
+// --- Glyph cache -------------------------------------------------------------
+
+/** Force CoreText's borrowed run arrays off, so one short line takes the stack copy and one long
+ *  line takes the heap copy. Run under the sanitizer, this catches a copy path that frees an array
+ *  it never allocated. */
+static void copy_paths(void) {
+  GpuTextFonts *fonts = gpu_text_fonts_create();
+  GpuAtlas atlas;
+  gpu_atlas_init(&atlas);
+  GpuGlyphRasterizer rasterizer = gpu_text_rasterizer(fonts);
+  CTFontRef font = font_named("Helvetica", 12);
+  CTLineRef short_line = make_line(font, "Hamburgefonstiv");
+  char long_text[321];
+  memset(long_text, 'H', 320);
+  long_text[320] = '\0';
+  CTLineRef long_line = make_line(font, long_text);
+  if (short_line == NULL || long_line == NULL || font == NULL) {
+    ok("copy path: both copied runs pack", 0, "a line did not shape");
+  } else {
+    CFIndex short_n = CTLineGetGlyphCount(short_line);
+    CFIndex long_n = CTLineGetGlyphCount(long_line);
+    gpu_text_force_copies(fonts, 1);
+    GpuGlyph glyphs[512];
+    GpuTextRun run;
+    gpu_atlas_begin_frame(&atlas, 1);
+    gpu_text_run_init(&run, fonts, &atlas, &rasterizer, 2.0, 0x000000ffu, 0, 0, glyphs, 512);
+    int short_added = gpu_text_add_line(&run, short_line, 10, 20);
+    int short_fallback = run.fallback;
+    gpu_atlas_begin_frame(&atlas, 2);
+    gpu_text_run_init(&run, fonts, &atlas, &rasterizer, 2.0, 0x000000ffu, 0, 0, glyphs, 512);
+    int long_added = gpu_text_add_line(&run, long_line, 10, 20);
+    int long_fallback = run.fallback;
+    char detail[160];
+    snprintf(detail, sizeof(detail), "short %d/%ld fallback %d, long %d/%ld fallback %d",
+             short_added, (long)short_n, short_fallback, long_added, (long)long_n, long_fallback);
+    ok("copy path: both copied runs pack",
+       short_n > 0 && short_n <= 256 && long_n > 256 && short_added == short_n &&
+       long_added == long_n && short_fallback == 0 && long_fallback == 0, detail);
+  }
+  if (short_line != NULL) CFRelease(short_line);
+  if (long_line != NULL) CFRelease(long_line);
+  if (font != NULL) CFRelease(font);
+  gpu_text_fonts_destroy(fonts);
+  gpu_atlas_free(&atlas);
+}
+
+static GpuTextCacheCounts cache_counts(GpuTextFonts *fonts) {
+  GpuTextCacheCounts c;
+  gpu_text_cache_counts(fonts, &c);
+  return c;
+}
+
+/** Distinct variable-font instances, one quarter of a weight apart: the face key quantizes wght
+ *  that way, so every instance names a new face. */
+static void font_sweep(GpuTextFonts *fonts, CTFontRef geist, int n) {
+  for (int i = 0; i < n; i++) {
+    CTFontRef vf = font_with_weight(geist, 100.0 + i * 0.25);
+    if (vf == NULL) continue;
+    gpu_text_face_id(fonts, vf);
+    CFRelease(vf);
+  }
+}
+
+/** A system font with at least two variation axes, for the axis-key cases. */
+static CTFontRef multi_axis_base(void) {
+  const char *names[] = {"PingFang SC", "Skia", "PingFang HK"};
+  for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+    CTFontRef f = font_named(names[i], 20);
+    if (f == NULL) continue;
+    CFArrayRef axes = CTFontCopyVariationAxes(f);
+    int enough = axes != NULL && CFArrayGetCount(axes) >= 2;
+    if (axes != NULL) CFRelease(axes);
+    if (enough) return f;
+    CFRelease(f);
+  }
+  return NULL;
+}
+
+/** The font at the given axis settings, read from the font's own fvar axes. `last` sets the last
+ *  axis to that fraction of its range; the others sit at a quarter. Reversing the dictionary's
+ *  insertion order must not change the face the font names. */
+static CTFontRef font_with_axes(CTFontRef base, double last, int reverse) {
+  CFArrayRef axes = CTFontCopyVariationAxes(base);
+  if (axes == NULL) return NULL;
+  CFIndex n = CFArrayGetCount(axes);
+  if (n < 2) {
+    CFRelease(axes);
+    return NULL;
+  }
+  NSMutableDictionary *var = [NSMutableDictionary dictionary];
+  for (CFIndex i = 0; i < n; i++) {
+    CFDictionaryRef d = (CFDictionaryRef)CFArrayGetValueAtIndex(axes, i);
+    CFNumberRef tag = (CFNumberRef)CFDictionaryGetValue(d, kCTFontVariationAxisIdentifierKey);
+    CFNumberRef lo = (CFNumberRef)CFDictionaryGetValue(d, kCTFontVariationAxisMinimumValueKey);
+    CFNumberRef hi = (CFNumberRef)CFDictionaryGetValue(d, kCTFontVariationAxisMaximumValueKey);
+    if (tag == NULL || lo == NULL || hi == NULL) continue;
+    int32_t t = 0;
+    double a = 0, b = 0;
+    CFNumberGetValue(tag, kCFNumberSInt32Type, &t);
+    CFNumberGetValue(lo, kCFNumberDoubleType, &a);
+    CFNumberGetValue(hi, kCFNumberDoubleType, &b);
+    var[@(t)] = @(a + (b - a) * (i == n - 1 ? last : 0.25));
+  }
+  CFRelease(axes);
+  NSArray *keys = var.allKeys;
+  if (reverse) keys = [[keys reverseObjectEnumerator] allObjects];
+  NSMutableDictionary *ordered = [NSMutableDictionary dictionary];
+  for (NSNumber *k in keys) ordered[k] = var[k];
+  NSDictionary *attrs = @{(__bridge id)kCTFontVariationAttribute : ordered};
+  CTFontDescriptorRef bd = CTFontCopyFontDescriptor(base);
+  CTFontDescriptorRef d =
+      CTFontDescriptorCreateCopyWithAttributes(bd, (__bridge CFDictionaryRef)attrs);
+  CTFontRef font = CTFontCreateWithFontDescriptor(d, CTFontGetSize(base), NULL);
+  CFRelease(d);
+  CFRelease(bd);
+  return font;
+}
+
+static void glyph_cache_checks(CTFontRef geist) {
+  // A line repeated for many frames resolves its font once: one miss, one key, every other frame
+  // a probe hit.
+  {
+    GpuTextFonts *fonts = gpu_text_fonts_create();
+    GpuAtlas atlas;
+    gpu_atlas_init(&atlas);
+    GpuGlyphRasterizer rasterizer = gpu_text_rasterizer(fonts);
+    CTFontRef font = font_named("Helvetica", 20);
+    CTLineRef line = make_line(font, "Hamburgefonstiv");
+    GpuTextCacheCounts before = cache_counts(fonts);
+    GpuGlyph glyphs[64];
+    int frames = 0;
+    for (int i = 0; i < 200; i++) {
+      gpu_atlas_begin_frame(&atlas, (uint64_t)i + 1);
+      GpuTextRun run;
+      gpu_text_run_init(&run, fonts, &atlas, &rasterizer, 2.0, 0x000000ffu, 0, 0, glyphs, 64);
+      if (gpu_text_add_line(&run, line, 11.3, 20) > 0 && run.fallback == 0) frames++;
+    }
+    GpuTextCacheCounts after = cache_counts(fonts);
+    uint64_t misses = after.font_misses - before.font_misses;
+    uint64_t keys = after.key_builds - before.key_builds;
+    uint64_t hits = after.font_hits - before.font_hits;
+    char detail[160];
+    snprintf(detail, sizeof(detail), "hits %llu, misses %llu, keys %llu, frames %d",
+             (unsigned long long)hits, (unsigned long long)misses,
+             (unsigned long long)keys, frames);
+    ok("cache: 200 frames of one line resolve the font once", misses == 1 && keys == misses &&
+       hits >= 199 && frames == 200, detail);
+    CFRelease(line);
+    CFRelease(font);
+    gpu_text_fonts_destroy(fonts);
+    gpu_atlas_free(&atlas);
+  }
+
+  // A colour face asks the COLR question once, however many frames repaint the emoji.
+  {
+    CTFontRef emoji = font_named("Apple Color Emoji", 40);
+    if (emoji != NULL) {
+      GpuTextFonts *fonts = gpu_text_fonts_create();
+      GpuAtlas atlas;
+      gpu_atlas_init(&atlas);
+      GpuGlyphRasterizer rasterizer = gpu_text_rasterizer(fonts);
+      CTLineRef line = make_line(emoji, "\xF0\x9F\x98\x80");
+      GpuTextCacheCounts before = cache_counts(fonts);
+      GpuGlyph glyphs[8];
+      int frames = 0;
+      for (int i = 0; i < 200; i++) {
+        gpu_atlas_begin_frame(&atlas, (uint64_t)i + 1);
+        GpuTextRun run;
+        gpu_text_run_init(&run, fonts, &atlas, &rasterizer, 2.0, 0x000000ffu, 0, 0, glyphs, 8);
+        if (gpu_text_add_line(&run, line, 11.3, 40) > 0 && run.fallback == 0) frames++;
+      }
+      GpuTextCacheCounts after = cache_counts(fonts);
+      char detail[128];
+      snprintf(detail, sizeof(detail), "queries %llu, frames %d",
+               (unsigned long long)(after.colr_queries - before.colr_queries), frames);
+      ok("cache: 200 emoji frames probe the COLR table once",
+         after.colr_queries - before.colr_queries == 1 && frames == 200, detail);
+      CFRelease(line);
+      CFRelease(emoji);
+      gpu_text_fonts_destroy(fonts);
+      gpu_atlas_free(&atlas);
+    } else {
+      ok("cache: Apple Color Emoji is installed", 0, NULL);
+    }
+  }
+
+  // Dropping a face invalidates the font slots that named it: the next frame must find a live
+  // face again instead of rasterizing against a stale id and dropping every glyph.
+  if (geist != NULL) {
+    GpuTextFonts *fonts = gpu_text_fonts_create();
+    GpuAtlas atlas;
+    gpu_atlas_init(&atlas);
+    GpuGlyphRasterizer rasterizer = gpu_text_rasterizer(fonts);
+    CTFontRef font = font_named("Helvetica", 20);
+    CTLineRef line = make_line(font, "H");
+    GpuGlyph glyphs[8];
+    GpuTextRun run;
+    gpu_atlas_begin_frame(&atlas, 1);
+    gpu_text_run_init(&run, fonts, &atlas, &rasterizer, 2.0, 0x000000ffu, 0, 0, glyphs, 8);
+    int first = gpu_text_add_line(&run, line, 10, 20);
+    font_sweep(fonts, geist, 300);
+    gpu_atlas_begin_frame(&atlas, 2);
+    gpu_text_run_init(&run, fonts, &atlas, &rasterizer, 2.0, 0x000000ffu, 0, 0, glyphs, 8);
+    int second = gpu_text_add_line(&run, line, 10, 20);
+    char detail[128];
+    snprintf(detail, sizeof(detail), "first %d, after eviction %d, fallback %d", first, second,
+             run.fallback);
+    ok("cache: a face eviction does not strand the font slot",
+       first > 0 && second > 0 && run.fallback == 0, detail);
+    CFRelease(line);
+    CFRelease(font);
+    gpu_text_fonts_destroy(fonts);
+    gpu_atlas_free(&atlas);
+  } else {
+    ok("cache: a face eviction does not strand the font slot", 1, "no Geist fixture");
+  }
+
+  // The font table owns one reference per live slot, and gives it back on eviction and destroy.
+  if (geist != NULL) {
+    CTFontRef held = font_named("Helvetica", 19);
+    GpuTextFonts *fonts = gpu_text_fonts_create();
+    GpuAtlas atlas;
+    gpu_atlas_init(&atlas);
+    GpuGlyphRasterizer rasterizer = gpu_text_rasterizer(fonts);
+    CTLineRef line = make_line(held, "H");
+    CTRunRef first_run = (CTRunRef)CFArrayGetValueAtIndex(CTLineGetGlyphRuns(line), 0);
+    CTFontRef run_font = (CTFontRef)CFDictionaryGetValue(CTRunGetAttributes(first_run),
+                                                         kCTFontAttributeName);
+    CFIndex before = CFGetRetainCount(run_font);
+    GpuGlyph glyphs[8];
+    GpuTextRun run;
+    gpu_atlas_begin_frame(&atlas, 1);
+    gpu_text_run_init(&run, fonts, &atlas, &rasterizer, 2.0, 0x000000ffu, 0, 0, glyphs, 8);
+    gpu_text_add_line(&run, line, 10, 20);
+    CFIndex cached = CFGetRetainCount(run_font);
+    font_sweep(fonts, geist, 300);
+    CFIndex evicted = CFGetRetainCount(run_font);
+    gpu_atlas_begin_frame(&atlas, 2);
+    gpu_text_run_init(&run, fonts, &atlas, &rasterizer, 2.0, 0x000000ffu, 0, 0, glyphs, 8);
+    gpu_text_add_line(&run, line, 10, 20);
+    CFIndex recached = CFGetRetainCount(run_font);
+    CFRelease(line);
+    CFIndex after_line = CFGetRetainCount(run_font);
+    gpu_text_fonts_destroy(fonts);
+    gpu_atlas_free(&atlas);
+    CFIndex after = CFGetRetainCount(run_font);
+    CFRelease(held);
+    char detail[200];
+    snprintf(detail, sizeof(detail),
+             "before %ld, cached %ld, evicted %ld, recached %ld, after-line %ld, after %ld",
+             (long)before, (long)cached, (long)evicted, (long)recached, (long)after_line,
+             (long)after);
+    ok("cache: the font slots keep the retain count balanced",
+       cached == before + 1 && evicted == before && recached == before + 1 &&
+       after == after_line - 1, detail);
+  } else {
+    ok("cache: the font slots keep the retain count balanced", 1, "no Geist fixture");
+  }
+
+  // Two axis settings that differ only on the second axis must name two faces, and the order the
+  // dictionary happens to hold its keys in must not change the face.
+  {
+    CTFontRef base = multi_axis_base();
+    CTFontRef a = base != NULL ? font_with_axes(base, 0.25, 0) : NULL;
+    CTFontRef b = base != NULL ? font_with_axes(base, 0.75, 0) : NULL;
+    CTFontRef c = base != NULL ? font_with_axes(base, 0.75, 1) : NULL;
+    CFDictionaryRef va = a != NULL ? CTFontCopyVariation(a) : NULL;
+    int multi = va != NULL && CFDictionaryGetCount(va) >= 2;
+    if (va != NULL) CFRelease(va);
+    if (multi) {
+      GpuTextFonts *fonts = gpu_text_fonts_create();
+      uint32_t ida = gpu_text_face_id(fonts, a);
+      uint32_t idb = gpu_text_face_id(fonts, b);
+      uint32_t idc = gpu_text_face_id(fonts, c);
+      char detail[160];
+      snprintf(detail, sizeof(detail), "faces %u %u %u, count %d", ida, idb, idc,
+               gpu_text_face_count(fonts));
+      ok("cache: a second axis selects a different face", ida != 0 && idb != 0 && ida != idb,
+         detail);
+      ok("cache: face keys do not depend on dictionary order", idb != 0 && idb == idc, detail);
+      ok("cache: distinct axis settings add distinct faces", gpu_text_face_count(fonts) == 2,
+         detail);
+      gpu_text_fonts_destroy(fonts);
+    } else {
+      printf("# cache: no multi-axis system font, axis cases skipped\n");
+      ok("cache: a multi-axis system font is installed", 1, NULL);
+    }
+    if (a != NULL) CFRelease(a);
+    if (b != NULL) CFRelease(b);
+    if (c != NULL) CFRelease(c);
+    if (base != NULL) CFRelease(base);
+  }
+}
+
 // --- Cases -------------------------------------------------------------------
 
 static CTFontRef load_geist(double size) {
@@ -642,6 +936,7 @@ int main(int argc, char **argv) {
       run_text_case(&cases[i], &atlas, fonts, &rasterizer, frame++, gamma_dark, gamma_light);
     }
     CFRelease(system);
+    copy_paths();
 
     CTFontRef geist = load_geist(23);
     if (geist != NULL) {
@@ -709,9 +1004,11 @@ int main(int argc, char **argv) {
         ok("halo soak: the face table stays bounded", gpu_text_face_count(fonts) <= 256, detail);
         ok("halo soak: pages were reclaimed under the fence", atlas.evictions > 0, detail);
       }
+      glyph_cache_checks(geist);
       CFRelease(geist);
     } else {
       ok("var-font: the Geist fixture loads", 0, "CTFontCreateWithName failed");
+      glyph_cache_checks(NULL);
     }
 
     CTFontRef emoji = font_named("Apple Color Emoji", 40);
