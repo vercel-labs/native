@@ -11,6 +11,7 @@
 //   wpt_full         true when the label asks for the broad smoke set
 //   run_examples     true when the change can reach an example
 //   example_matrix   JSON array of { shard, examples }
+//   run_windows_gpu  true when the change reaches the Windows D3D12 backend or its build
 //
 //   node scripts/ci/select-pr.mjs --changed changed.txt --github-output "$GITHUB_OUTPUT"
 //   node scripts/ci/select-pr.mjs --changed changed.txt --label ci:full --json
@@ -35,6 +36,8 @@ const OTHER_HOST = [
   /^ime\.ts$/,
   /^uia(-patterns)?\.ts$/,
   /^windows.*\.ts$/,
+  // The D3D12 device smoke test compiles for Windows and runs there; the Windows GPU lane owns it.
+  /^gpu-d3d12-smoke\.ts$/,
 ];
 
 /** Stems a changed file's tests can also be named after. */
@@ -57,6 +60,21 @@ const CI_ONLY = [
   /^\.github\/workflows\//,
   /^scripts\/ci\//,
   /^packages\/cli\/tests\/(ci-|suite\.ts$|flaky-quarantine\.json$)/,
+];
+/** The Windows GPU backend and the build wiring it compiles through. A change to any of these
+ *  runs the Windows host's cross-compile and the D3D12 WARP smoke lanes; nothing else does. */
+const WINDOWS_GPU = [
+  /^packages\/cli\/host\/windows\.cpp$/,
+  /^packages\/cli\/host\/compositor\/gpu_d3d12\.(cpp|h)$/,
+  /^packages\/cli\/host\/compositor\/gpu_types\.h$/,
+  /^packages\/cli\/host\/compositor\/d3d11\.(cpp|h)$/,
+  /^packages\/cli\/host\/compositor\/d3d11_backend\.h$/,
+  /^packages\/cli\/host\/compositor\/gpu_text_win\.(cpp|h)$/,
+  /^packages\/cli\/host\/compositor\/shader_manifest_d3d12\.h$/,
+  /^packages\/cli\/compiler\/native-host\.ts$/,
+  /^packages\/cli\/tests\/gpu-d3d12-smoke\.(cpp|ts)$/,
+  /^\.github\/workflows\/ci-pr\.yml$/,
+  /^scripts\/ci\/select-pr\.mjs$/,
 ];
 /** A four-core hosted runner completes about seven batches (70 pages) in the 30-minute WPT lane. */
 const PR_PAGE_CAP = 400;
@@ -174,6 +192,7 @@ function main() {
   let wptSmoke = "";
   let exampleMatrix = [];
   let runExamples = false;
+  let runWindowsGpu = false;
   if (mode === "pr" || mode === "full") {
     const tests = testsInTree();
     const direct = changed
@@ -254,6 +273,9 @@ function main() {
     }
 
     runExamples = broad || changed.some((path) => EXAMPLES.some((pattern) => pattern.test(path)));
+    // A Windows GPU change compiles the Win32 host for x86_64-windows-gnu on Linux and runs the
+    // D3D12 device/smoke lane on Windows. The full run takes every lane; nothing else does.
+    runWindowsGpu = broad || changed.some((path) => WINDOWS_GPU.some((pattern) => pattern.test(path)));
     if (runExamples) {
       exampleMatrix = exampleShards(changedFile, broad)
         .map((examples, at) => ({ shard: at + 1, examples: examples.join(" ") }))
@@ -275,6 +297,7 @@ function main() {
     wpt_full: String(broad),
     run_examples: String(runExamples),
     example_matrix: JSON.stringify(exampleMatrix),
+    run_windows_gpu: String(runWindowsGpu),
   };
 
   const outputFile = value("--github-output");

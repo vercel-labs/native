@@ -1,6 +1,7 @@
 # The pull-request tier: the checks every change runs, the unit tests and WPT directories its diff
-# reaches, and the examples it can affect. It uses Linux runners only and is the required check
-# `ci-pr` on the protected branches.
+# reaches, and the examples it can affect. It uses Linux runners, plus one Windows runner when the
+# change reaches the Windows GPU backend, and is the required check `ci-pr` on the protected
+# branches.
 #
 # The plan job reads its selectors from the base branch, so a pull request cannot widen its own
 # exemptions. A stacked pull request whose base is another feature branch runs `checks` only until
@@ -37,6 +38,7 @@ jobs:
       unit_any: ${{ steps.lanes.outputs.unit }}
       wpt_any: ${{ steps.lanes.outputs.wpt }}
       examples_any: ${{ steps.lanes.outputs.examples }}
+      run_windows_gpu: ${{ steps.plan.outputs.run_windows_gpu }}
       merge_base: ${{ steps.diff.outputs.merge_base }}
     steps:
       - uses: actions/checkout@v4
@@ -295,6 +297,64 @@ jobs:
           node ../../scripts/ci/wpt-gate.mjs --results "$RUNNER_TEMP/wpt-${{ matrix.shard }}.json" \
             "${baseline[@]}" --summary "$GITHUB_STEP_SUMMARY"
 
+  # The Windows GPU backend: a Zig cross-compile of the Win32 host and every compositor source on
+  # Linux, and the D3D12 device/swap-chain smoke test on a Windows runner, where the device falls
+  # back to Microsoft WARP. The plan turns both on only for a change that reaches the backend or
+  # its build, so ordinary changes pay nothing for them.
+  windows-gpu-cross:
+    needs: plan
+    if: needs.plan.outputs.run_windows_gpu == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - name: Install Zig 0.17.1
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/zig.tar.xz" https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
+          echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+      - name: Cross-compile the Windows host and its compositor backends
+        working-directory: packages/cli
+        run: node scripts/check-windows-host.ts
+
+  windows-gpu-warp:
+    needs: plan
+    if: needs.plan.outputs.run_windows_gpu == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      # The hosted runner has no GPU: ask for WARP explicitly so the lane tests the same device
+      # the design's headless CI uses, whatever adapters the runner enumerates.
+      NATIVE_GPU_WARP: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - name: Install Zig 0.17.1
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $zip = Join-Path $env:RUNNER_TEMP "zig.zip"
+          curl.exe -fsSLo $zip https://ziglang.org/download/0.17.1/zig-x86_64-windows-0.17.1.zip
+          $hash = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne "b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e") {
+            throw "zig archive sha256 mismatch: $hash"
+          }
+          Expand-Archive -Path $zip -DestinationPath $env:RUNNER_TEMP
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $env:RUNNER_TEMP "zig-x86_64-windows-0.17.1")
+      - name: Run the D3D12 device and swap-chain smoke test
+        working-directory: packages/cli
+        run: node tests/gpu-d3d12-smoke.ts
+
   pr-examples-smoke:
     needs: plan
     if: needs.plan.outputs.examples_any == 'true'
@@ -364,7 +424,7 @@ jobs:
 
   ci-pr:
     name: ci-pr
-    needs: [plan, checks, unit-compiled, wpt-focused, pr-examples-smoke]
+    needs: [plan, checks, unit-compiled, wpt-focused, pr-examples-smoke, windows-gpu-cross, windows-gpu-warp]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -377,6 +437,8 @@ jobs:
           UNIT: ${{ needs.unit-compiled.result }}
           WPT: ${{ needs.wpt-focused.result }}
           EXAMPLES: ${{ needs.pr-examples-smoke.result }}
+          WINDOWS_GPU_CROSS: ${{ needs.windows-gpu-cross.result }}
+          WINDOWS_GPU_WARP: ${{ needs.windows-gpu-warp.result }}
         run: |
           if [ "$PLAN" != success ]; then echo "plan $PLAN"; exit 1; fi
           if [ "$MODE" = skip ]; then
@@ -388,7 +450,7 @@ jobs:
             exit 1
           fi
           [ "$CHECKS" = success ] || { echo "checks $CHECKS"; exit 1; }
-          for lane in "$UNIT" "$WPT" "$EXAMPLES"; do
+          for lane in "$UNIT" "$WPT" "$EXAMPLES" "$WINDOWS_GPU_CROSS" "$WINDOWS_GPU_WARP"; do
             case "$lane" in success|skipped) ;; *) echo "lane $lane"; exit 1 ;; esac
           done
-          echo "ci-pr: mode $MODE, checks $CHECKS, unit $UNIT, wpt $WPT, examples $EXAMPLES"
+          echo "ci-pr: mode $MODE, checks $CHECKS, unit $UNIT, wpt $WPT, examples $EXAMPLES, windows-gpu $WINDOWS_GPU_CROSS/$WINDOWS_GPU_WARP"
