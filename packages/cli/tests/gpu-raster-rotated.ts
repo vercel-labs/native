@@ -75,7 +75,7 @@ const ay0 = Math.floor(cy - half * scale) - 2, ay1 = Math.ceil(cy + half * scale
 // allowed only near a boundary in the replay: the page around the slab, the slab's outline, the
 // border's inner side, the child box's edges. Everything inside those bands is flat, and must be
 // identical: the two rasterisers only disagree about the edge pixels.
-const bound = (img: { rgba: Uint8Array }, x: number, y: number, nx: number, ny: number): number => {
+const bound = (img: { rgba: Uint8Array; w: number; h: number }, x: number, y: number, nx: number, ny: number): number => {
   const o = (y * img.w + x) * 4, n = (ny * img.w + nx) * 4;
   return Math.max(Math.abs(img.rgba[o] - img.rgba[n]), Math.abs(img.rgba[o + 1] - img.rgba[n + 1]),
     Math.abs(img.rgba[o + 2] - img.rgba[n + 2]));

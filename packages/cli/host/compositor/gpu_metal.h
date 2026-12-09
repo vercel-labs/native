@@ -9,6 +9,7 @@
 #ifndef NATIVE_GPU_METAL_H
 #define NATIVE_GPU_METAL_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include "backend.h"
@@ -71,9 +72,20 @@ int gpu_metal_fallback_texture(GpuMetal *m, uint64_t key, const unsigned char *r
                                int x, int y);
 /** Waits until no in-flight frame samples `tex`, so the host can destroy or rewrite it. */
 void gpu_metal_wait_texture(GpuMetal *m, int tex);
+/** How many canvas readers the frame has registered and not yet waited on. A frame that is
+ *  cancelled must leave none that its command buffer never committed. (For the reader-table
+ *  harness: tests/gpu-raster-reader-cancel.m.) */
+int gpu_metal_reader_count(GpuMetal *m);
+/** Total bytes the group texture pool holds, bounded by GPU_GROUP_BUDGET_BYTES. (For the pool
+ *  harness: tests/gpu-raster-group-pool.m.) */
+size_t gpu_metal_group_pool_bytes(GpuMetal *m);
 /** Marks the start/end of a frame's fallback cache use, for the LRU. */
 void gpu_metal_fallback_begin_frame(GpuMetal *m);
 void gpu_metal_fallback_end_frame(GpuMetal *m);
+/** Rolls back the textures a cancelled frame inserted or used, then evicts cold entries. */
+void gpu_metal_fallback_cancel_frame(GpuMetal *m);
+/** The fallback cache's entry count and byte size, for the stats line and its tests. */
+void gpu_metal_fallback_stats(GpuMetal *m, int *entries, size_t *bytes);
 
 #ifdef __cplusplus
 }

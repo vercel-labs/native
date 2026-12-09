@@ -26,6 +26,9 @@
 
 /** How much fallback span texture memory the cache may hold. */
 #define GPU_FALLBACK_BUDGET_BYTES (64u * 1024u * 1024u)
+/** How much group render-target memory the pool may hold in total, and how much one frame's
+ *  groups may take (new textures and reused ones alike). */
+#define GPU_GROUP_BUDGET_BYTES (64u * 1024u * 1024u)
 
 /** The shape a shadow mask is rendered from: everything that decides its coverage plus the
  *  subpixel phase of its device placement. Position and colour are not part of the key. */
@@ -119,6 +122,9 @@ typedef struct {
   // before committing (an uncommitted reader would make a later canvas reuse wait forever).
   id<MTLCommandBuffer> frameCb;
   size_t groupBytesFrame;
+  // Total bytes of the textures in groupTexPool: the pool is bounded by memory, not entries, so
+  // a page of many group sizes cannot keep a gigabyte of shared textures across frames.
+  size_t groupPoolBytes;
 
   // The fallback cache: backend texture ids keyed by the span's content hash.
   NSMutableArray<NSNumber *> *fbKey;
@@ -422,6 +428,7 @@ int gpu_metal_begin_frame(GpuMetal *m) {
   m->lastStatsInstances = 0;
   m->lastStatsFallbacks = 0;
   m->lastStatsGroups = 0;
+  m->groupBytesFrame = 0;
   m->lastCommandBuffer = nil;
   m->lastOffscreen = NO;
   m->lastCpuMs = 0;
@@ -548,6 +555,8 @@ void gpu_metal_set_stage_texture(GpuMetal *m, void *texture) {
   m->stageTexture = (__bridge id<MTLTexture>)texture;
 }
 
+
+
 /** Packs a scene's transforms, clips and gradient stops into the current ring slot. */
 static id<MTLBuffer> gpu_tables(GpuMetal *m, const GpuScene *scene, NSUInteger *xformOff,
                                 NSUInteger *clipOff, NSUInteger *stopOff) {
@@ -572,10 +581,12 @@ static id<MTLBuffer> gpu_tables(GpuMetal *m, const GpuScene *scene, NSUInteger *
   return buf;
 }
 
+
 static int gpu_encode_runs(GpuMetal *m, const GpuScene *scene, id<MTLCommandBuffer> cb,
                            id<MTLRenderCommandEncoder> enc, id<MTLBuffer> tableBuf,
                            NSUInteger xformOff, NSUInteger clipOff, NSUInteger stopOff,
                            float view[2]);
+
 
 static int gpu_encode_runs(GpuMetal *m, const GpuScene *scene, id<MTLCommandBuffer> cb,
                            id<MTLRenderCommandEncoder> enc, id<MTLBuffer> tableBuf,
@@ -938,16 +949,19 @@ static int gpu_render_scene_effects(GpuMetal *m, id<MTLCommandBuffer> cb, const 
     const GpuEffect *e = &scene->effects[i];
     int bw = (int)ceil(e->box[2]), bh = (int)ceil(e->box[3]);
     const GpuScene *es = (int)e->scene < scene->sub_count ? scene->subs[e->scene] : NULL;
-    id<MTLTexture> a = gpu_pool_texture(m, bw, bh);
-    id<MTLTexture> b = gpu_pool_texture(m, bw, bh);
-    if (a == nil || b == nil || es == NULL) return 0;
-    if (!gpu_render_subscene(m, cb, es, a, bw, bh)) return 0;
     double sigma = (double)e->sigma;
     int reach = (int)ceil(3.0 * sigma);
     if (reach > 128) return 0;
+    // A blur needs a scratch texture; an opacity group (sigma 0) does not, and half the frame's
+    // group budget would otherwise be spent on a texture nothing samples.
+    id<MTLTexture> a = gpu_pool_texture(m, bw, bh);
+    id<MTLTexture> b = reach > 0 ? gpu_pool_texture(m, bw, bh) : nil;
+    if (a == nil || (reach > 0 && b == nil) || es == NULL) return 0;
+    if (!gpu_render_subscene(m, cb, es, a, bw, bh)) return 0;
     if (reach > 0 && !mt_tex_blur_cb(m->backend, cb, a, b, a, sigma, reach)) return 0;
     [m->effectTex replaceObjectAtIndex:base + (NSUInteger)i * 2u withObject:a];
-    [m->effectTex replaceObjectAtIndex:base + (NSUInteger)i * 2u + 1u withObject:b];
+    [m->effectTex replaceObjectAtIndex:base + (NSUInteger)i * 2u + 1u
+                             withObject:(b != nil ? (id)b : (id)[NSNull null])];
   }
   return 1;
 }
@@ -1014,41 +1028,64 @@ static id<MTLTexture> gpu_group_texture(GpuMetal *m, int w, int h) {
   return [m->device newTextureWithDescriptor:td];
 }
 
+/** Size of a pooled group texture in bytes. */
+static size_t gpu_group_tex_bytes(int w, int h) { return (size_t)w * (size_t)h * 4u; }
+
+/** Makes room for `need` more bytes in the pool, dropping the least recently used textures no
+ *  frame is using. A texture the frame at or after `frameSeq - GPU_RING_SLOTS` used is left
+ *  alone: the ring guarantees only older frames have completed on the GPU. Answers 0 when
+ *  everything left is too recent to drop, so the group falls back this frame instead of growing
+ *  the pool past the cap. */
+static int gpu_pool_make_room(GpuMetal *m, size_t need) {
+  while (m->groupPoolBytes + need > GPU_GROUP_BUDGET_BYTES) {
+    NSUInteger drop = NSNotFound;
+    uint64_t oldest = UINT64_MAX;
+    for (NSUInteger i = 0; i < m->groupTexPool.count; i++) {
+      GpuGroupTex *c = m->groupTexPool[i];
+      if (c.lastFrame == m->frameSeq) continue; // this frame's group layers
+      if (c.lastFrame + GPU_RING_SLOTS > m->frameSeq) continue; // a frame may still sample it
+      if (c.lastFrame < oldest) { oldest = c.lastFrame; drop = i; }
+    }
+    if (drop == NSNotFound) return 0;
+    GpuGroupTex *c = m->groupTexPool[drop];
+    m->groupPoolBytes -= gpu_group_tex_bytes(c.w, c.h);
+    c.tex = nil;
+    [m->groupTexPool removeObjectAtIndex:drop];
+  }
+  return 1;
+}
+
 /** A group's render target for this frame: a pooled texture of the same size that no other group
  *  has taken this frame, so a column of equal lyric boxes does not make textures every frame. */
 static id<MTLTexture> gpu_pool_texture(GpuMetal *m, int w, int h) {
   if (m == nil || w <= 0 || h <= 0) return nil;
-  // A frame's group layers are capped as a whole: a page of many translucent elements must not
-  // pin a gigabyte of shared textures for the frame.
-  if (m->groupBytesFrame + (size_t)w * (size_t)h * 4u > 64u * 1024u * 1024u) return nil;
-  m->groupBytesFrame += (size_t)w * (size_t)h * 4u;
+  size_t bytes = gpu_group_tex_bytes(w, h);
   for (NSUInteger i = 0; i < m->groupTexPool.count; i++) {
     GpuGroupTex *e = m->groupTexPool[i];
     if (e.w == w && e.h == h && e.lastFrame != m->frameSeq) {
+      // A reused layer is one of this frame's group layers too: it is charged to the frame's
+      // budget and marked current, so the pool cannot chain another frame's worth of textures
+      // past the cap by handing old ones back uncharged.
+      if (m->groupBytesFrame + bytes > GPU_GROUP_BUDGET_BYTES) return nil;
       e.lastFrame = m->frameSeq;
+      m->groupBytesFrame += bytes;
       return e.tex;
     }
   }
+  // A new texture has to fit both the frame's groups and the pool as a whole; the pool drops
+  // textures no frame uses before it grows.
+  if (m->groupBytesFrame + bytes > GPU_GROUP_BUDGET_BYTES) return nil;
+  if (!gpu_pool_make_room(m, bytes)) return nil;
   id<MTLTexture> tex = gpu_group_texture(m, w, h);
   if (tex == nil) return nil;
+  m->groupBytesFrame += bytes;
+  m->groupPoolBytes += bytes;
   GpuGroupTex *e = [[GpuGroupTex alloc] init];
   e.tex = tex;
   e.w = w;
   e.h = h;
   e.lastFrame = m->frameSeq;
   [m->groupTexPool addObject:e];
-  // Bound the pool: drop the least recently used textures not in this frame once it grows.
-  while (m->groupTexPool.count > 48) {
-    NSUInteger drop = NSNotFound;
-    uint64_t oldest = UINT64_MAX;
-    for (NSUInteger i = 0; i < m->groupTexPool.count; i++) {
-      GpuGroupTex *c = m->groupTexPool[i];
-      if (c.lastFrame == m->frameSeq) continue;
-      if (c.lastFrame < oldest) { oldest = c.lastFrame; drop = i; }
-    }
-    if (drop == NSNotFound) break;
-    [m->groupTexPool removeObjectAtIndex:drop];
-  }
   return tex;
 }
 
@@ -1174,12 +1211,17 @@ int gpu_metal_end_frame(GpuMetal *m) {
     if (cb != nil && cb.GPUStartTime > 0 && cb.GPUEndTime >= cb.GPUStartTime) {
       gpuMs = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
     }
-    fprintf(stderr, "native: gpu_raster: draws=%d instances=%d fallbacks=%d tracked=%d atlas_pages=%d cpu_ms=%.2f gpu_ms=%.2f groups=%d\n",
+    fprintf(stderr, "native: gpu_raster: draws=%d instances=%d fallbacks=%d tracked=%d atlas_pages=%d cpu_ms=%.2f gpu_ms=%.2f groups=%d groups_kb=%zu fb_kb=%zu pool_kb=%zu\n",
             m->lastStatsDraws, m->lastStatsInstances, m->lastStatsFallbacks, m->lastStatsTracked,
-            m->atlasPages, m->lastCpuMs, gpuMs, m->lastStatsGroups);
+            m->atlasPages, m->lastCpuMs, gpuMs, m->lastStatsGroups, m->groupBytesFrame / 1024u,
+            m->fbBytes / 1024u, m->groupPoolBytes / 1024u);
   }
   return 1;
 }
+
+int gpu_metal_reader_count(GpuMetal *m) { return m == NULL ? 0 : (int)m->readers.count; }
+
+size_t gpu_metal_group_pool_bytes(GpuMetal *m) { return m == NULL ? 0 : m->groupPoolBytes; }
 
 void gpu_metal_wait_texture(GpuMetal *m, int tex) {
   if (m == NULL) return;
@@ -1188,11 +1230,56 @@ void gpu_metal_wait_texture(GpuMetal *m, int tex) {
   [m->readers removeObjectForKey:@(tex)];
 }
 
+/** Drops the fallback-cache entries this frame inserted or reused, then evicts the cold ones.
+ *  A cancelled frame submits no command buffer, and begin_frame waited for every earlier frame's
+ *  command buffer, so no GPU work samples any of these textures. Without this, a page whose scene
+ *  keeps cancelling (a keyless canvas or video chunk late in the build) inserts new textures on
+ *  every frame and never reaches end_frame — the only eviction — so the cache grows without
+ *  bound and can exhaust the shared texture slots. */
+void gpu_metal_fallback_cancel_frame(GpuMetal *m) {
+  if (m == NULL) return;
+  for (NSUInteger i = 0; i < m->fbUsed.count;) {
+    if (m->fbUsed[i].unsignedLongLongValue == m->frameSeq) {
+      gpu_fallback_remove(m, i);
+      continue;
+    }
+    i++;
+  }
+  gpu_metal_fallback_end_frame(m);
+}
+
+void gpu_metal_fallback_stats(GpuMetal *m, int *entries, size_t *bytes) {
+  if (entries != NULL) *entries = m == NULL ? 0 : (int)m->fbKey.count;
+  if (bytes != NULL) *bytes = m == NULL ? 0 : m->fbBytes;
+}
+
 void gpu_metal_cancel_frame(GpuMetal *m) {
   if (m == NULL || !m->frameOpen) return;
+
+  // Readers registered by a command buffer that never committed must not survive the cancel: a
+  // later canvas reuse would wait for a frame that will never run. (A command buffer submitted
+  // but not yet complete stays registered, so reuse still waits for it.)
+  NSMutableArray *drop = [NSMutableArray array];
+  for (NSNumber *key in m->readers) {
+    id<MTLCommandBuffer> cb = m->readers[key];
+    if (cb == nil || cb.status < MTLCommandBufferStatusCommitted) [drop addObject:key];
+  }
+  for (NSNumber *key in drop) [m->readers removeObjectForKey:key];
+  // The failed draw may have added fallback textures this frame marked as in use; clear that
+  // mark so the cache can evict them, or animated content would grow it without bound.
+  for (NSUInteger i = 0; i < m->fbUsed.count; i++) {
+    if (m->fbUsed[i].unsignedLongLongValue == m->frameSeq) {
+      m->fbUsed[i] = @(m->frameSeq > 0 ? m->frameSeq - 1 : 0);
+    }
+  }
+  if (getenv("NATIVE_GPU_RASTER_STATS") != NULL) {
+    fprintf(stderr, "native: gpu_raster_cancel: readers=%lu\n", (unsigned long)m->readers.count);
+  }
+
   m->stageTexture = nil;
   m->frameOpen = NO;
   m->lastCommandBuffer = nil;
+  gpu_metal_fallback_cancel_frame(m);
   dispatch_semaphore_signal(m->inFlight);
 }
 
