@@ -26,7 +26,7 @@ html, body { margin: 0; width: 320px; height: 220px; background: #f7f6f3; overfl
 /* A transformed backdrop box: the paint gives it a transform and a layer. */
 #glass { position: absolute; left: 40px; top: 40px; width: 200px; height: 120px;
   background: rgba(255, 255, 255, 0.5); backdrop-filter: blur(14px);
-  transform: translateX(0px); }
+  filter: saturate(0.6); isolation: isolate; transform: translateX(0px); }
 </style></head><body>
 <div id="under"></div>
 <div id="glass"></div>

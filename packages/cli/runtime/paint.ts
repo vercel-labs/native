@@ -2882,8 +2882,10 @@ function paintBox(el: Node, x: number, y: number, parentOpacity: number, skipBg:
         // compositor needs the command for a group whose box may also move, not only for an
         // opacity-only group.
         if (effect === 5 || el.sv[P.P_OPACITY] < 1) noteOpacity(el, effectHandle);
-        // A backdrop filter's kept result is the page behind the box; an alpha change paints.
-        if (effect === 4) noteBackdropAlpha(el, el.sv[P.P_OPACITY]);
+        // A backdrop filter's kept result is the page behind the box; an alpha change paints. The
+        // backdrop chain can ride any effect kind (a filter or isolation in front of it), so ask
+        // for the chain itself.
+        if (effect === 4 || backdrop.length > 0) noteBackdropAlpha(el, el.sv[P.P_OPACITY]);
       }
       if (layered) hostLayerPush(el.serial, (layerBits & LAYER_TRANSFORM) !== 0 ? P.PK_TRANSFORM : P.PK_EFFECT);
       // Everything this transform paints moves with it: a later frame edits the command instead

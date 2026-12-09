@@ -35,6 +35,15 @@ ok("its descendants are forgotten too", !isAutoLayer(grandchild));
 ok("a box outside the subtree is kept", isAutoLayer(other));
 ok("the removed subtree's root is forgotten", !isAutoLayer(child));
 
+// A shadow host keeps its tree off `kids`: forgetting the host clears the promoted box inside it.
+const host = fake();
+const inShadow = fake();
+(host as unknown as { shadowRoot: Node }).shadowRoot = inShadow;
+(inShadow.kids as Node[]).push(fake());
+noteAutoLayer(inShadow);
+forgetAutoLayers(host);
+ok("a removed shadow host's box is forgotten", !isAutoLayer(inShadow));
+
 forgetAutoLayers(root);
 ok("forgetting the root clears its whole subtree", !isAutoLayer(root) && !isAutoLayer(child));
 ok("another box is still kept", isAutoLayer(other));
