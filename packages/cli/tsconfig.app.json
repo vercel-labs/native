@@ -6,7 +6,7 @@
     "moduleResolution": "NodeNext",
     "lib": ["ES2023", "DOM", "DOM.Iterable"],
     "types": ["@native-sdk/cli/types"],
-    "customConditions": ["native"],
+    "customConditions": ["native", "browser"],
     "strict": true,
     "noEmit": true,
     "skipLibCheck": true,

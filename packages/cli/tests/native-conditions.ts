@@ -56,6 +56,23 @@ packageWith("browser-first", { browser: "./browser.js", native: "./native.js", d
 // No `native` condition: both fall through to node's build, which precedes the browser one.
 packageWith("node-only", { node: "./node.js", browser: "./browser.js", default: "./default.js" });
 
+// A CommonJS package with a native build beside its require one, reached through a require() in a
+// vendored package: the build reads the exports map with the require conditions, so it and the
+// dev bundle pick the same file.
+const dual = join(appDir, "node_modules", "dual-req");
+mkdirSync(dual, { recursive: true });
+writeFileSync(join(dual, "package.json"), JSON.stringify({ name: "dual-req", exports: {
+  native: "./native.cjs", require: "./require.cjs", default: "./default.cjs",
+} }));
+for (const pick of ["native", "require", "default"]) {
+  writeFileSync(join(dual, `${pick}.cjs`), `module.exports = { pick: ${JSON.stringify(pick)} };\n`);
+}
+const requirer = join(appDir, "node_modules", "requirer");
+mkdirSync(requirer, { recursive: true });
+writeFileSync(join(requirer, "package.json"), JSON.stringify({ name: "requirer", main: "./index.cjs" }));
+writeFileSync(join(requirer, "index.cjs"), `const dual = require("dual-req");\nmodule.exports = { pick: dual.pick };\n`);
+writeFileSync(join(appDir, "require-app.ts"), `import { pick } from "requirer";\nconsole.log(pick);\n`);
+
 writeFileSync(join(appDir, "index.html"), `<!doctype html><html><head><meta charset="utf-8"><title>Conditions</title></head><body><script type="module" src="app.ts"></script></body></html>`);
 writeFileSync(join(appDir, "app.ts"),
   `import { pick as a } from "native-first";\n` +
@@ -84,6 +101,7 @@ check("a build follows the package's key order when browser comes first",
   vendoredPick("browser-first").includes('"browser"'), vendoredPick("browser-first"));
 check("a build without a native condition takes the node build",
   vendoredPick("node-only").includes('"node"'), vendoredPick("node-only"));
+check("a require takes the package's native build", vendoredPick("dual-req").includes('"native"'), vendoredPick("dual-req"));
 
 // --- The dev bundle: esbuild with exactly the options `native dev` uses.
 async function devOutput(entry: string): Promise<string> {
@@ -101,6 +119,8 @@ const devPick = async (pkg: string): Promise<string> => {
 check("dev takes the package's native build", (await devPick("native-first")) === "native");
 check("dev follows the package's key order when browser comes first", (await devPick("browser-first")) === "browser");
 check("dev without a native condition takes the node build", (await devPick("node-only")) === "node");
+const requiredInDev = await devOutput(join(appDir, "require-app.ts"));
+check("dev takes the native build through a require()", /"native"/.test(requiredInDev), requiredInDev.slice(0, 500));
 
 // A bare builtin is a runtime load the island's Node require answers, not a bundle-time error.
 writeFileSync(join(appDir, "bare.ts"), `import { readFile } from "fs/promises";\nconsole.log(readFile);\n`);

@@ -10,8 +10,11 @@
 // declarations instead, so `node:*` imports type-check and the page keeps the browser library's
 // globals.
 //
-// The reference paths reach `@types/node`, a dependency of this package, through the installed
-// `node_modules`. Every `@types/*` package that ships Node references does the same.
+// The reference paths reach `@types/node`, a dependency of this package, wherever the package
+// manager put it: hoisted beside the app (`node_modules/@types/node`) or installed beneath this
+// package (`@native-sdk/cli/node_modules/@types/node`). Each file is named from both places; the
+// one that isn't there is skipped with the rest of the library check (the preset sets
+// `skipLibCheck`). Every `@types/*` package that ships Node references does the same.
 //
 // http, http2, https and worker_threads are left out: their declarations import `undici-types`,
 // and undici-types' files begin with `/// <reference types="node" />`, which loads the whole of
@@ -23,58 +26,110 @@
 /// <reference path="./web-apis.d.ts" />
 
 /// <reference path="../../../@types/node/compatibility/index.d.ts" />
+/// <reference path="../node_modules/@types/node/compatibility/index.d.ts" />
 /// <reference path="../../../@types/node/globals.typedarray.d.ts" />
+/// <reference path="../node_modules/@types/node/globals.typedarray.d.ts" />
 /// <reference path="../../../@types/node/buffer.buffer.d.ts" />
+/// <reference path="../node_modules/@types/node/buffer.buffer.d.ts" />
 /// <reference path="../../../@types/node/globals.d.ts" />
+/// <reference path="../node_modules/@types/node/globals.d.ts" />
 
 /// <reference path="../../../@types/node/assert.d.ts" />
+/// <reference path="../node_modules/@types/node/assert.d.ts" />
 /// <reference path="../../../@types/node/assert/strict.d.ts" />
+/// <reference path="../node_modules/@types/node/assert/strict.d.ts" />
 /// <reference path="../../../@types/node/async_hooks.d.ts" />
+/// <reference path="../node_modules/@types/node/async_hooks.d.ts" />
 /// <reference path="../../../@types/node/buffer.d.ts" />
+/// <reference path="../node_modules/@types/node/buffer.d.ts" />
 /// <reference path="../../../@types/node/child_process.d.ts" />
+/// <reference path="../node_modules/@types/node/child_process.d.ts" />
 /// <reference path="../../../@types/node/cluster.d.ts" />
+/// <reference path="../node_modules/@types/node/cluster.d.ts" />
 /// <reference path="../../../@types/node/console.d.ts" />
+/// <reference path="../node_modules/@types/node/console.d.ts" />
 /// <reference path="../../../@types/node/constants.d.ts" />
+/// <reference path="../node_modules/@types/node/constants.d.ts" />
 /// <reference path="../../../@types/node/crypto.d.ts" />
+/// <reference path="../node_modules/@types/node/crypto.d.ts" />
 /// <reference path="../../../@types/node/dgram.d.ts" />
+/// <reference path="../node_modules/@types/node/dgram.d.ts" />
 /// <reference path="../../../@types/node/diagnostics_channel.d.ts" />
+/// <reference path="../node_modules/@types/node/diagnostics_channel.d.ts" />
 /// <reference path="../../../@types/node/dns.d.ts" />
+/// <reference path="../node_modules/@types/node/dns.d.ts" />
 /// <reference path="../../../@types/node/dns/promises.d.ts" />
+/// <reference path="../node_modules/@types/node/dns/promises.d.ts" />
 /// <reference path="../../../@types/node/domain.d.ts" />
+/// <reference path="../node_modules/@types/node/domain.d.ts" />
 /// <reference path="../../../@types/node/events.d.ts" />
+/// <reference path="../node_modules/@types/node/events.d.ts" />
 /// <reference path="../../../@types/node/fs.d.ts" />
+/// <reference path="../node_modules/@types/node/fs.d.ts" />
 /// <reference path="../../../@types/node/fs/promises.d.ts" />
+/// <reference path="../node_modules/@types/node/fs/promises.d.ts" />
 /// <reference path="../../../@types/node/inspector.d.ts" />
+/// <reference path="../node_modules/@types/node/inspector.d.ts" />
 /// <reference path="../../../@types/node/inspector.generated.d.ts" />
+/// <reference path="../node_modules/@types/node/inspector.generated.d.ts" />
 /// <reference path="../../../@types/node/module.d.ts" />
+/// <reference path="../node_modules/@types/node/module.d.ts" />
 /// <reference path="../../../@types/node/net.d.ts" />
+/// <reference path="../node_modules/@types/node/net.d.ts" />
 /// <reference path="../../../@types/node/os.d.ts" />
+/// <reference path="../node_modules/@types/node/os.d.ts" />
 /// <reference path="../../../@types/node/path.d.ts" />
+/// <reference path="../node_modules/@types/node/path.d.ts" />
 /// <reference path="../../../@types/node/perf_hooks.d.ts" />
+/// <reference path="../node_modules/@types/node/perf_hooks.d.ts" />
 /// <reference path="../../../@types/node/process.d.ts" />
+/// <reference path="../node_modules/@types/node/process.d.ts" />
 /// <reference path="../../../@types/node/punycode.d.ts" />
+/// <reference path="../node_modules/@types/node/punycode.d.ts" />
 /// <reference path="../../../@types/node/querystring.d.ts" />
+/// <reference path="../node_modules/@types/node/querystring.d.ts" />
 /// <reference path="../../../@types/node/readline.d.ts" />
+/// <reference path="../node_modules/@types/node/readline.d.ts" />
 /// <reference path="../../../@types/node/readline/promises.d.ts" />
+/// <reference path="../node_modules/@types/node/readline/promises.d.ts" />
 /// <reference path="../../../@types/node/repl.d.ts" />
+/// <reference path="../node_modules/@types/node/repl.d.ts" />
 /// <reference path="../../../@types/node/sea.d.ts" />
+/// <reference path="../node_modules/@types/node/sea.d.ts" />
 /// <reference path="../../../@types/node/sqlite.d.ts" />
+/// <reference path="../node_modules/@types/node/sqlite.d.ts" />
 /// <reference path="../../../@types/node/stream.d.ts" />
+/// <reference path="../node_modules/@types/node/stream.d.ts" />
 /// <reference path="../../../@types/node/stream/consumers.d.ts" />
+/// <reference path="../node_modules/@types/node/stream/consumers.d.ts" />
 /// <reference path="../../../@types/node/stream/promises.d.ts" />
+/// <reference path="../node_modules/@types/node/stream/promises.d.ts" />
 /// <reference path="../../../@types/node/stream/web.d.ts" />
+/// <reference path="../node_modules/@types/node/stream/web.d.ts" />
 /// <reference path="../../../@types/node/string_decoder.d.ts" />
+/// <reference path="../node_modules/@types/node/string_decoder.d.ts" />
 /// <reference path="../../../@types/node/test.d.ts" />
+/// <reference path="../node_modules/@types/node/test.d.ts" />
 /// <reference path="../../../@types/node/timers/promises.d.ts" />
+/// <reference path="../node_modules/@types/node/timers/promises.d.ts" />
 /// <reference path="../../../@types/node/tls.d.ts" />
+/// <reference path="../node_modules/@types/node/tls.d.ts" />
 /// <reference path="../../../@types/node/trace_events.d.ts" />
+/// <reference path="../node_modules/@types/node/trace_events.d.ts" />
 /// <reference path="../../../@types/node/tty.d.ts" />
+/// <reference path="../node_modules/@types/node/tty.d.ts" />
 /// <reference path="../../../@types/node/url.d.ts" />
+/// <reference path="../node_modules/@types/node/url.d.ts" />
 /// <reference path="../../../@types/node/util.d.ts" />
+/// <reference path="../node_modules/@types/node/util.d.ts" />
 /// <reference path="../../../@types/node/v8.d.ts" />
+/// <reference path="../node_modules/@types/node/v8.d.ts" />
 /// <reference path="../../../@types/node/vm.d.ts" />
+/// <reference path="../node_modules/@types/node/vm.d.ts" />
 /// <reference path="../../../@types/node/wasi.d.ts" />
+/// <reference path="../node_modules/@types/node/wasi.d.ts" />
 /// <reference path="../../../@types/node/zlib.d.ts" />
+/// <reference path="../node_modules/@types/node/zlib.d.ts" />
 
 // Native SDK's timers return numbers, as a browser's do: `runtime/window.ts` returns the frame
 // loop's id, a number, from setTimeout/setInterval. Node's module declares the same functions and

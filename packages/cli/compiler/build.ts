@@ -199,6 +199,15 @@ function resolveSpecifier(spec: string, fromFile: string, appDir: string): strin
  *  through the extensions and index files require tries. A path Node won't resolve, but a bundler
  *  would have (an extensionless import of a .ts source), is tried as a source file. */
 function resolveRequired(spec: string, fromFile: string, appDir: string): string | null {
+  // A bare require resolves through the package's own exports map first, with the conditions a
+  // require takes here (native, then require/node/browser/default): Node's createRequire can't be
+  // given the runtime's condition, and the dev bundle's esbuild can, so a package that ships a
+  // native CommonJS build beside its plain one must be read the same way by both.
+  const bareSpec = !spec.startsWith(".") && !spec.startsWith("/") && !/^[a-z][a-z0-9+.-]*:/i.test(spec);
+  if (bareSpec) {
+    const mapped = requiredExportsFile(spec, fromFile, appDir);
+    if (mapped !== null) return mapped;
+  }
   const from = (parent: string): string | null => {
     const dir = dirname(parent);
     try {
@@ -211,8 +220,38 @@ function resolveRequired(spec: string, fromFile: string, appDir: string): string
   };
   const hit = from(fromFile);
   if (hit !== null) return hit;
-  const bare = !spec.startsWith(".") && !spec.startsWith("/") && !/^[a-z][a-z0-9+.-]*:/i.test(spec);
-  return bare ? from(join(appDir, "_.js")) : null;
+  return bareSpec ? from(join(appDir, "_.js")) : null;
+}
+
+/** The JavaScript a package's exports map names for a require of `spec`, with the conditions a
+ *  require accepts (REQUIRE_CONDITIONS). The `types` condition names a declaration, not the code
+ *  a copy runs, so it is skipped. Null when the package has no exports map for the subpath, and
+ *  the caller falls back to Node's own resolution. */
+function requiredExportsFile(spec: string, fromFile: string, appDir: string): string | null {
+  const pkg = packageNameOf(spec);
+  const parts = spec.split("/");
+  const subpath = spec.startsWith("@") ? parts.slice(2).join("/") : parts.slice(1).join("/");
+  const found = resolvePackageDir(pkg, fromFile) ?? resolvePackageDir(pkg, join(appDir, "_.js"));
+  if (found === null) return null;
+  const map = found.data.exports;
+  if (map !== null && typeof map === "object" && !Array.isArray(map)) {
+    // The map may key subpaths ("./x") or conditions for the root (native/require/default): an
+    // object with no subpath key is the root entry's condition object.
+    const keys = Object.keys(map);
+    const bySubpath = keys.some((key) => key === "." || key.startsWith("./"));
+    const entry = bySubpath
+      ? exportsEntry(map, subpath === "" ? "." : "./" + subpath)
+      : subpath === "" ? { value: map, match: "" } : null;
+    if (entry === null) return null;
+    const file = exportsRuntimeFile(entry.value, found.dir, entry.match, REQUIRE_CONDITIONS);
+    if (file === null) return null;
+    return copyableFile(sourceFileFor(file) ?? "");
+  }
+  // A package without an exports map names its require entry with `main`.
+  if (subpath === "" && typeof found.data.main === "string") {
+    return copyableFile(sourceFileFor(join(found.dir, found.data.main)) ?? "");
+  }
+  return null;
 }
 
 /** The file itself when this build can copy it, null when it holds nothing to copy ("" included,
@@ -1050,6 +1089,26 @@ function exportsFile(value: any, dir: string, match: string, conditions: readonl
   for (const key of Object.keys(value)) {
     if (!acceptedCondition(key, conditions)) continue;
     const hit = exportsFile(value[key], dir, match, conditions);
+    if (hit !== null) return hit;
+  }
+  return null;
+}
+
+/** The JavaScript file an exports-map value names, following its conditions: `types` names a
+ *  declaration rather than code, so it never answers here. */
+function exportsRuntimeFile(value: any, dir: string, match: string, conditions: readonly string[]): string | null {
+  if (typeof value === "string") return join(dir, value.replace(/\*/g, match));
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const hit = exportsRuntimeFile(item, dir, match, conditions);
+      if (hit !== null) return hit;
+    }
+    return null;
+  }
+  if (value === null || typeof value !== "object") return null;
+  for (const key of Object.keys(value)) {
+    if (key === "types" || !acceptedCondition(key, conditions)) continue;
+    const hit = exportsRuntimeFile(value[key], dir, match, conditions);
     if (hit !== null) return hit;
   }
   return null;
