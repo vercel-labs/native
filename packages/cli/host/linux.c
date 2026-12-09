@@ -22,6 +22,7 @@
 #include <strings.h>
 #include "svg-filter.h"
 #include "premultiply.h"
+#include "linux_window.h"
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/select.h>
@@ -1865,6 +1866,83 @@ static void ax_set_title(const uint8_t *title, size_t title_len) {
   g_ax_title[len] = '\0';
 }
 
+// ---------------------------------------------------------------------------
+// The native window, when the run has a display. The layer owns the Wayland surface and input;
+// these callbacks put its events into the host's own queue and state, the same ones a headless
+// step drives.
+
+static void queue_event(int32_t ev);
+
+static LinuxWindow *g_linux_window = NULL;
+static int32_t g_key = 13; // KEY_OTHER
+static int32_t g_repeat = 0;
+static char g_key_text[256];
+static int32_t g_compose_phase = -1;
+static char g_compose_text[512];
+
+static void linux_window_event_cb(void *ctx, int32_t ev) {
+  (void)ctx;
+  queue_event(ev);
+}
+
+static void linux_window_pointer_cb(void *ctx, double x, double y, double dx, double dy,
+                                    int clicks, int mods) {
+  (void)ctx;
+  g_ex = x;
+  g_ey = y;
+  g_dx = dx;
+  g_dy = dy;
+  g_clicks = clicks;
+  g_mods = mods;
+}
+
+static void linux_window_key_cb(void *ctx, int32_t key, int mods, int repeat, const char *utf8) {
+  (void)ctx;
+  g_key = key;
+  g_mods = mods;
+  g_repeat = repeat;
+  snprintf(g_key_text, sizeof(g_key_text), "%s", utf8 != NULL ? utf8 : "");
+}
+
+static void linux_window_composition_cb(void *ctx, int phase, const char *utf8) {
+  (void)ctx;
+  g_compose_phase = phase;
+  snprintf(g_compose_text, sizeof(g_compose_text), "%s", utf8 != NULL ? utf8 : "");
+}
+
+static void linux_window_focus_cb(void *ctx, int focused) {
+  (void)ctx;
+  (void)focused;
+}
+
+static int32_t g_fullscreen;          // the state the compositor last confirmed
+static int32_t g_fullscreen_requested; // the state the app last asked for
+static void linux_window_fullscreen_cb(void *ctx, int fullscreen) {
+  (void)ctx;
+  // A configure both reports the state and settles any pending request.
+  g_fullscreen = fullscreen != 0;
+  g_fullscreen_requested = g_fullscreen;
+  queue_event(LINUX_EV_FULLSCREEN);
+}
+
+static void linux_window_resize_cb(void *ctx, double width, double height) {
+  (void)ctx;
+  g_view_w = width;
+  g_view_h = height;
+  g_win_w = width;
+  g_win_h = height;
+  queue_event(LINUX_EV_RESIZE);
+}
+
+/** A window opens only when the run has a display and is not a headless step/snapshot run. */
+static int linux_window_should_open(void) {
+  if (getenv("NATIVE_STEPS") != NULL || getenv("NATIVE_SNAPSHOT") != NULL ||
+      getenv("NATIVE_HEADLESS") != NULL) {
+    return 0;
+  }
+  return linux_window_kind(0, getenv("WAYLAND_DISPLAY"), getenv("DISPLAY")) == LINUX_WINDOW_WAYLAND;
+}
+
 void host_open(double width, double height, const uint8_t *title, size_t title_len) {
   // A window this one opened is gone: writing to its message pipe must not end this process.
   signal(SIGPIPE, SIG_IGN);
@@ -1882,6 +1960,19 @@ void host_open(double width, double height, const uint8_t *title, size_t title_l
   connect_parent();
   g_view_w = g_win_w = clamp_content(width, g_min_w, g_max_w);
   g_view_h = g_win_h = clamp_content(height, g_min_h, g_max_h);
+  if (linux_window_should_open()) {
+    LinuxWindowHost host = {
+      NULL, linux_window_event_cb, linux_window_pointer_cb, linux_window_key_cb,
+      linux_window_composition_cb, linux_window_focus_cb, linux_window_resize_cb,
+      linux_window_fullscreen_cb,
+    };
+    g_linux_window = linux_window_wayland_open(g_view_w, g_view_h, title, title_len, &host);
+    if (g_linux_window != NULL) {
+      // The compositor's first configure is the window's real logical size.
+      g_view_w = g_win_w = linux_window_width(g_linux_window);
+      g_view_h = g_win_h = linux_window_height(g_linux_window);
+    }
+  }
   ax_set_title(title, title_len);
   // The application joins the accessibility bus now, so a client can find it before the page is
   // built; its one child, the document, arrives when a client first asks for the tree.
@@ -1893,6 +1984,7 @@ void host_set_title(const uint8_t *title, size_t title_len) {
   memcpy(g_title, title, title_len);
   g_title[title_len] = '\0';
   ax_set_title(title, title_len);
+  if (g_linux_window != NULL) linux_window_set_title(g_linux_window, title, title_len);
 }
 
 /** The events a host delivers, numbered as runtime/host.ts numbers them. */
@@ -1913,10 +2005,14 @@ static int32_t take_event(void);
 
 /** The display's refresh period in milliseconds. A headless host has no display link to ask, so
  *  it answers the rate a display would: sixty frames a second. */
-double host_refresh_interval(void) { return 1000.0 / 60.0; }
+double host_refresh_interval(void) {
+  return g_linux_window != NULL ? linux_window_refresh_interval(g_linux_window) : 1000.0 / 60.0;
+}
 
 /** How long until the display's next refresh in milliseconds; 0 when nothing displays. */
-double host_until_refresh(void) { return 0; }
+double host_until_refresh(void) {
+  return g_linux_window != NULL ? linux_window_until_refresh(g_linux_window) : 0;
+}
 
 /** No display link here: the runtime's timer paces frames. */
 int32_t host_gl_window(void) { return 0; }
@@ -1932,8 +2028,11 @@ int32_t host_next_event(void) {
 }
 
 int32_t host_poll(double timeout, void (*tick)(void)) {
-  // A headless host has no window and so no modal loop to run frames from: it never ticks.
-  (void)tick;
+  // With a window, its display fd is what the host waits on; the tick runs while waiting so a
+  // frame can be drawn without the page's input arriving first. A headless host has no window
+  // and so no modal loop: it never ticks.
+  if (g_linux_window != NULL) linux_window_poll(g_linux_window, timeout, tick);
+  else (void)tick;
   // Whatever assistive clients asked for arrives on the bus: an event, or an action on a node.
   if (g_ax_bus != NULL) dbus_connection_read_write_dispatch(g_ax_bus, 0);
   // A client's action goes to the runtime first, one per poll, in the order it came.
@@ -1960,15 +2059,23 @@ double host_event_dx(void) { return g_dx; }
 double host_event_dy(void) { return g_dy; }
 int32_t host_event_phase(void) { return 0; }
 int32_t host_event_clicks(void) { return g_clicks; }
-int32_t host_event_key(void) { return 13; }
+int32_t host_event_key(void) { return g_key; }
 int32_t host_event_mods(void) { return g_mods; }
-/** No key here repeats: the host has no keyboard, and a headless step says repeat itself. */
-int32_t host_event_repeat(void) { return 0; }
-void host_event_text(void *receive) { (void)receive; }
-/* There is no window and no input method here, so a composition never starts: a headless run
- * drives one with its compose, commit and cancelcompose steps instead. */
-int32_t host_composition_phase(void) { return -1; }
-void host_composition_text(void *receive) { (void)receive; }
+/** The window's keyboard reports repeats; a headless step says repeat itself. */
+int32_t host_event_repeat(void) { return g_repeat; }
+void host_event_text(void *receive) {
+  if (receive == NULL) return;
+  void (*cb)(const uint8_t *, size_t) = (void (*)(const uint8_t *, size_t))receive;
+  cb((const uint8_t *)g_key_text, strlen(g_key_text));
+}
+/* A window's input method reports compositions; a headless run drives one with its compose,
+ * commit and cancelcompose steps instead. */
+int32_t host_composition_phase(void) { return g_compose_phase; }
+void host_composition_text(void *receive) {
+  if (receive == NULL) return;
+  void (*cb)(const uint8_t *, size_t) = (void (*)(const uint8_t *, size_t))receive;
+  cb((const uint8_t *)g_compose_text, strlen(g_compose_text));
+}
 void host_composition_rect(double x, double y, double w, double h) { (void)x; (void)y; (void)w; (void)h; }
 /**
  * The text fragment the app was opened with, from NATIVE_TARGET_TEXT: the value a URL's
@@ -2038,7 +2145,9 @@ int32_t host_media_type(void) {
 
 /** This host has no window, so nothing of it is titlebar. */
 double host_titlebar_area(int32_t which) { (void)which; return 0; }
-void host_window_drag(void) {}
+void host_window_drag(void) {
+  if (g_linux_window != NULL) linux_window_start_drag(g_linux_window);
+}
 
 // ---------------------------------------------------------------------------
 // Menus, windows and the app's lifecycle. There is no menu bar and no desktop here, so the calls
@@ -2048,21 +2157,42 @@ void host_window_drag(void) {}
 
 // The events are numbered with the accessibility ones above, as runtime/host.ts numbers them.
 
-static int32_t g_events[64];
-static int g_event_head = 0, g_event_tail = 0;
+/** The queue keeps each event's payload with its type; see LinuxHostEventQueue. */
+static LinuxHostEventQueue g_events;
 
 static void queue_event(int32_t ev) {
-  int next = (g_event_tail + 1) % 64;
-  if (next == g_event_head) return; // full: the newest event is dropped
-  g_events[g_event_tail] = ev;
-  g_event_tail = next;
+  LinuxHostEvent queued;
+  memset(&queued, 0, sizeof(queued));
+  queued.ev = ev;
+  queued.x = g_ex;
+  queued.y = g_ey;
+  queued.dx = g_dx;
+  queued.dy = g_dy;
+  queued.clicks = g_clicks;
+  queued.mods = g_mods;
+  queued.key = g_key;
+  queued.repeat = g_repeat;
+  queued.compose_phase = g_compose_phase;
+  snprintf(queued.text, sizeof(queued.text), "%s", g_key_text);
+  snprintf(queued.compose_text, sizeof(queued.compose_text), "%s", g_compose_text);
+  linux_host_event_queue_push(&g_events, &queued);
 }
 
 static int32_t take_event(void) {
-  if (g_event_head == g_event_tail) return EV_NONE;
-  int32_t ev = g_events[g_event_head];
-  g_event_head = (g_event_head + 1) % 64;
-  return ev;
+  LinuxHostEvent queued;
+  if (!linux_host_event_queue_pop(&g_events, &queued)) return EV_NONE;
+  g_ex = queued.x;
+  g_ey = queued.y;
+  g_dx = queued.dx;
+  g_dy = queued.dy;
+  g_clicks = queued.clicks;
+  g_mods = queued.mods;
+  g_key = queued.key;
+  g_repeat = queued.repeat;
+  g_compose_phase = queued.compose_phase;
+  snprintf(g_key_text, sizeof(g_key_text), "%s", queued.text);
+  snprintf(g_compose_text, sizeof(g_compose_text), "%s", queued.compose_text);
+  return queued.ev;
 }
 
 /** The window's frame on the screen and whether it is fullscreen or hidden. Headless, a move or a
@@ -2616,6 +2746,12 @@ int32_t host_window_open(const uint8_t *url, size_t n, const uint8_t *name, size
 int32_t host_window_id(void) { return g_win_id; }
 
 void host_window_close(int32_t id) {
+  if (id == 0 || id == g_win_id) {
+    if (g_linux_window != NULL) {
+      linux_window_destroy(g_linux_window);
+      g_linux_window = NULL;
+    }
+  }
   if (id == 0) {
     // Closing this window ends the app when it is the only one, as on the desktop.
     queue_event(EV_QUIT);
@@ -2630,8 +2766,13 @@ void host_window_close(int32_t id) {
   }
 }
 
-void host_window_focus(int32_t id) { (void)id; }
-void host_window_blur(void) {}
+void host_window_focus(int32_t id) {
+  (void)id;
+  if (g_linux_window != NULL) linux_window_focus(g_linux_window, 1);
+}
+void host_window_blur(void) {
+  if (g_linux_window != NULL) linux_window_focus(g_linux_window, 0);
+}
 
 int32_t host_window_closed(void) { return g_closed_window; }
 
@@ -2650,6 +2791,7 @@ void host_window_set_frame(double x, double y, double w, double h) {
     if (wanted != g_win_h) { g_view_h = g_win_h = wanted; resized = 1; }
   }
   if (first) return;
+  if (g_linux_window != NULL && resized) linux_window_set_size(g_linux_window, g_win_w, g_win_h);
   if (moved) queue_event(EV_WINDOWMOVE);
   if (resized) queue_event(EV_RESIZE);
 }
@@ -2660,13 +2802,19 @@ double host_window_frame(int32_t which) {
 
 int32_t host_window_resizable(void) { return g_resizable; }
 
-void host_window_set_resizable(int32_t on) { g_resizable = on != 0; }
+void host_window_set_resizable(int32_t on) {
+  g_resizable = on != 0;
+  if (g_linux_window != NULL) linux_window_set_resizable(g_linux_window, on);
+}
 
 void host_window_set_size_limits(double minW, double minH, double maxW, double maxH) {
   g_min_w = minW > 0 ? minW : 0;
   g_min_h = minH > 0 ? minH : 0;
   g_max_w = maxW > 0 ? maxW : 0;
   g_max_h = maxH > 0 ? maxH : 0;
+  if (g_linux_window != NULL) {
+    linux_window_set_size_limits(g_linux_window, g_min_w, g_min_h, g_max_w, g_max_h);
+  }
 }
 
 double host_window_size_limit(int32_t which) {
@@ -2674,7 +2822,13 @@ double host_window_size_limit(int32_t which) {
 }
 
 void host_window_fullscreen(int32_t on) {
-  if ((on != 0) == (g_fullscreen != 0)) return;
+  // The guard is the pending request, not the confirmed state: leaving fullscreen before the
+  // enter request's configure arrives must still reach the compositor.
+  if (!linux_window_fullscreen_request(&g_fullscreen_requested, on)) return;
+  if (g_linux_window != NULL) {
+    linux_window_set_fullscreen(g_linux_window, on);
+    return;
+  }
   g_fullscreen = on != 0;
   queue_event(EV_FULLSCREEN);
 }
@@ -2685,11 +2839,16 @@ int32_t host_window_hidden(void) { return g_hidden; }
 void host_window_set_hidden(int32_t hidden) {
   if ((hidden != 0) == (g_hidden != 0)) return;
   g_hidden = hidden != 0;
-  queue_event(EV_VISIBILITY);
+  if (g_linux_window != NULL) linux_window_set_hidden(g_linux_window, hidden);
+  else queue_event(EV_VISIBILITY);
 }
 
-void host_window_minimize(void) {}
-void host_window_zoom(void) {}
+void host_window_minimize(void) {
+  if (g_linux_window != NULL) linux_window_minimize(g_linux_window);
+}
+void host_window_zoom(void) {
+  if (g_linux_window != NULL) linux_window_zoom(g_linux_window);
+}
 
 void host_title(window_text_cb cb) { cb((const uint8_t *)g_title, strlen(g_title)); }
 
@@ -3267,9 +3426,26 @@ static void clipboard_store(const uint8_t *text, size_t text_len, const uint8_t 
 // A copy replaces the clipboard's contents, as putting a string on the pasteboard does.
 void host_clipboard_write(const uint8_t *text, size_t text_len, const uint8_t *html, size_t html_len) {
   clipboard_store(text, text_len, html, html_len);
+  if (g_linux_window != NULL) {
+    // The desktop's own selection, too: another app pastes what this window copied.
+    char *plain = (char *)malloc(text_len + 1);
+    if (plain != NULL) {
+      memcpy(plain, text, text_len);
+      plain[text_len] = '\0';
+      linux_window_clipboard_write(g_linux_window, plain);
+      free(plain);
+    }
+  }
 }
 
-void host_clipboard_read(const uint8_t *format, size_t n, str_cb cb) {
+// The selection's text arrives through the window's event loop: a paste's read is a pipe whose
+// owner may be another program, so the host never waits on it inline. The runtime starts a read,
+// polls its state every frame and takes the value when it lands (host_clipboard_read_*); the
+// synchronous host_clipboard_read below drives the same state machine for callers that need the
+// value inside their call, such as the text/html format the paste event carries.
+
+/** Reads the format from the file clipboard, or answers "" when it holds none. */
+static void clipboard_read_file(const uint8_t *format, size_t n, str_cb cb) {
   char path[4200];
   if (clipboard_path_for((const char *)format, n, path, sizeof(path)) == NULL) { cb((const uint8_t *)"", 0); return; }
   size_t len = 0;
@@ -3277,6 +3453,65 @@ void host_clipboard_read(const uint8_t *format, size_t n, str_cb cb) {
   if (data == NULL) { cb((const uint8_t *)"", 0); return; }
   cb(data, len);
   free(data);
+}
+
+/** Whether a window selection can serve this format. Only text is offered on Wayland. */
+static int clipboard_window_serves(const uint8_t *format, size_t n) {
+  return g_linux_window != NULL && n == 10 && memcmp(format, "text/plain", 10) == 0;
+}
+
+/** Starts a deferred read of the window's selection. Answers 1 when the read is in flight (its
+ *  state is then polled with host_clipboard_read_status), 0 when there is no selection to read
+ *  and the caller should read the file clipboard. Never blocks on the owner. */
+int32_t host_clipboard_read_start(const uint8_t *format, size_t n) {
+  if (!clipboard_window_serves(format, n)) return 0;
+  return linux_window_clipboard_read_begin(g_linux_window) ? 1 : 0;
+}
+
+/** LINUX_CLIPBOARD_*: IDLE, PENDING, READY or FAILED. */
+int32_t host_clipboard_read_status(void) {
+  return g_linux_window != NULL ? linux_window_clipboard_read_status(g_linux_window)
+                                : LINUX_CLIPBOARD_IDLE;
+}
+
+/** Hands over the ready value ("" when the read failed) and leaves the read idle. */
+void host_clipboard_read_value(str_cb cb) {
+  size_t len = 0;
+  char *text = g_linux_window != NULL ? linux_window_clipboard_read_take(g_linux_window, &len) : NULL;
+  if (text != NULL) {
+    cb((const uint8_t *)text, len);
+    free(text);
+    return;
+  }
+  cb((const uint8_t *)"", 0);
+}
+
+void host_clipboard_read_cancel(void) {
+  if (g_linux_window != NULL) linux_window_clipboard_read_cancel(g_linux_window);
+}
+
+void host_clipboard_read(const uint8_t *format, size_t n, str_cb cb) {
+  if (clipboard_window_serves(format, n) && linux_window_clipboard_read_begin(g_linux_window)) {
+    // Drive the window's event loop until the read lands; its own deadline bounds the wait, so an
+    // owner that never answers cannot hold the caller past that.
+    for (int i = 0; i < 400; i++) {
+      if (linux_window_clipboard_read_status(g_linux_window) != LINUX_CLIPBOARD_PENDING) break;
+      if (linux_window_poll(g_linux_window, 5, NULL) < 0) break;
+    }
+    if (linux_window_clipboard_read_status(g_linux_window) == LINUX_CLIPBOARD_READY) {
+      size_t len = 0;
+      char *text = linux_window_clipboard_read_take(g_linux_window, &len);
+      if (text != NULL) {
+        cb((const uint8_t *)text, len);
+        free(text);
+      } else {
+        cb((const uint8_t *)"", 0);
+      }
+      return;
+    }
+    linux_window_clipboard_read_cancel(g_linux_window);
+  }
+  clipboard_read_file(format, n, cb);
 }
 
 int32_t host_drop_file_count(void) { return 0; }
@@ -3509,7 +3744,9 @@ void host_bundle_dir(dir_cb cb) {
   cb((const uint8_t *)dir, strlen(dir));
 }
 
-double host_backing_scale(void) { return 1; }
+double host_backing_scale(void) {
+  return g_linux_window != NULL ? linux_window_backing_scale(g_linux_window) : 1;
+}
 
 /** The Linux host draws at one device pixel per CSS px, with or without a window. */
 double host_display_scale(void) { return 1; }

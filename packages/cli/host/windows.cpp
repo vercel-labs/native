@@ -7036,6 +7036,17 @@ void host_clipboard_read(const uint8_t *format, size_t n, str_cb cb) {
   cb((const uint8_t *)"", 0);
 }
 
+/** The clipboard answers inside the call (the data is a handle, not a pipe another program
+ *  writes), so there is no deferred read to start: hostClipboardRead answers the value. */
+int32_t host_clipboard_read_start(const uint8_t *format, size_t n) {
+  (void)format;
+  (void)n;
+  return 0;
+}
+int32_t host_clipboard_read_status(void) { return 0; }
+void host_clipboard_read_value(str_cb cb) { cb((const uint8_t *)"", 0); }
+void host_clipboard_read_cancel(void) {}
+
 /** The app's own files: fetch() resolves a page-relative URL against the bundle and reads these. */
 int32_t host_file_size(const uint8_t *path, size_t n) {
   char name[4000];
