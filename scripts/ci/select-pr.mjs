@@ -202,9 +202,14 @@ function main() {
       const budget = 1800;
       const maxShards = 6;
       const ordered = [...selected].sort((a, b) => seconds(b) - seconds(a));
+      // A test longer than the whole budget fills a shard alone whatever the count: give it one
+      // of its own and pack only the rest, so it neither stretches a shard nor makes the planner
+      // add shards that cannot help.
+      const alone = ordered.filter((test) => seconds(test) > budget);
+      const within = ordered.filter((test) => seconds(test) <= budget);
       const assign = (count) => {
         const shards = Array.from({ length: count }, () => ({ tests: [], load: 0 }));
-        for (const test of ordered) {
+        for (const test of within) {
           let least = 0;
           for (let at = 1; at < shards.length; at++) if (shards[at].load < shards[least].load) least = at;
           shards[least].tests.push(test);
@@ -212,13 +217,17 @@ function main() {
         }
         return shards;
       };
-      let count = Math.max(1, Math.min(maxShards, Math.ceil(selected.length / 12)));
+      let count = Math.max(1, Math.min(maxShards, Math.ceil(within.length / 12)));
       let shards = assign(count);
-      while (count < maxShards && count < selected.length && Math.max(...shards.map((s) => s.load)) > budget) {
+      while (count < maxShards && count < within.length && Math.max(...shards.map((s) => s.load)) > budget) {
         count++;
         shards = assign(count);
       }
-      unitMatrix = shards.map((forShard, at) => ({ shard: at + 1, tests: forShard.tests.sort().join(" ") }));
+      const groups = [
+        ...alone.map((test) => [test]),
+        ...shards.filter((forShard) => forShard.tests.length > 0).map((forShard) => forShard.tests),
+      ];
+      unitMatrix = groups.map((tests, at) => ({ shard: at + 1, tests: [...tests].sort().join(" ") }));
     }
 
     wptDirs = broad ? [...new Set([...CORE_DIRS, ...selectWptDirs(changed)])].sort() : selectWptDirs(changed);
