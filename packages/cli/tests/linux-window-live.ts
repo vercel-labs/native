@@ -38,7 +38,7 @@ try {
   for (let i = 0; i < 100 && !existsSync(join(runtime, socket)); i++) Atomics.wait(wait, 0, 0, 30);
   ok("weston starts with a seat", existsSync(join(runtime, socket)));
   if (existsSync(join(runtime, socket))) {
-    const build = spawnSync("cc", ["-O2", "-Wall", "-Wextra", "-std=gnu11", "-DNATIVE_WINDOW_TEST", "-I", host,
+    const build = spawnSync("cc", ["-O1", "-g", "-fsanitize=address", "-fno-omit-frame-pointer", "-Wall", "-Wextra", "-std=gnu11", "-DNATIVE_WINDOW_TEST", "-I", host,
       join(import.meta.dirname, "linux-window-live.c"), join(host, "linux_window.c"),
       join(host, "linux_wayland.c"), join(host, "clipboard_transfer.c"), join(host, "vendor", "wayland", "wayland_dyn.c"),
       ...["wayland-client-protocol", "xdg-shell-client-protocol",
@@ -46,13 +46,14 @@ try {
         "viewporter-client-protocol", "presentation-time-client-protocol",
         "text-input-unstable-v3-client-protocol", "cursor-shape-v1-client-protocol",
         "tablet-v2-client-protocol"].map((name) => join(host, "vendor", "wayland", `${name}.c`)),
-      "-o", bin, "-ldl", "-lm"], { encoding: "utf8" });
+      "-o", bin, "-ldl", "-lm", "-fsanitize=address"], { encoding: "utf8" });
     ok("the live harness builds", build.status === 0, build.stderr.trim().slice(-800));
     if (build.status === 0) {
       const run = spawnSync(bin, [], {
         encoding: "utf8",
-        env: { ...process.env, XDG_RUNTIME_DIR: runtime, WAYLAND_DISPLAY: socket },
-        timeout: 15000,
+        env: { ...process.env, XDG_RUNTIME_DIR: runtime, WAYLAND_DISPLAY: socket,
+               ASAN_OPTIONS: "detect_leaks=0:abort_on_error=1" },
+        timeout: 40000,
       });
       ok("the window opens and configures on a live compositor", run.status === 0,
          (run.stderr + run.stdout).trim().slice(-800));
@@ -63,8 +64,9 @@ try {
       const older = spawnSync(bin, [], {
         encoding: "utf8",
         env: { ...process.env, XDG_RUNTIME_DIR: runtime, WAYLAND_DISPLAY: socket,
-               NATIVE_WAYLAND_NO_GET_INTERFACE: "1" },
-        timeout: 15000,
+               NATIVE_WAYLAND_NO_GET_INTERFACE: "1",
+               ASAN_OPTIONS: "detect_leaks=0:abort_on_error=1" },
+        timeout: 40000,
       });
       ok("the fallback for an older libwayland still opens the window", older.status === 0,
          (older.stderr + older.stdout).trim().slice(-800));

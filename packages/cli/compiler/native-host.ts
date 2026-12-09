@@ -446,15 +446,25 @@ export function prepareMetalShaders(hostDir: string, buildDir: string,
   };
 }
 
+/** Extra flags a test build adds to every host compile or link, from NATIVE_HOST_CFLAGS and
+ *  NATIVE_HOST_LDFLAGS (space separated). A sanitizer test sets them; a normal build leaves them
+ *  unset, so the shipped host is compiled exactly as before. */
+function hostExtraFlags(name: string): string[] {
+  const raw = process.env[name];
+  if (raw === undefined) return [];
+  return raw.trim().split(/\s+/).filter(Boolean);
+}
+
 /** The compiler and flags that build the host source. `includeDirs` are searched before the
  *  source's own directory, which is how the generated shader header reaches the macOS host. */
 export function hostCompileCommand(hostSrc: string, outObj: string, platform: NodeJS.Platform = process.platform,
                                    target = buildTarget(), includeDirs: string[] = []): { cc: string; args: string[] } {
   if (buildingWindows(platform, target)) return windowsHostCommand(hostSrc, outObj, target);
   if (platform === "darwin") {
-    return { cc: "clang", args: ["-c", "-O2", "-fobjc-arc", "-Wall", ...includeDirs.map((dir) => "-I" + dir), hostSrc, "-o", outObj] };
+    return { cc: "clang", args: ["-c", "-O2", "-fobjc-arc", "-Wall", ...hostExtraFlags("NATIVE_HOST_CFLAGS"),
+                                 ...includeDirs.map((dir) => "-I" + dir), hostSrc, "-o", outObj] };
   }
-  const flags: string[] = ["-c", "-O2", "-Wall"];
+  const flags: string[] = ["-c", "-O2", "-Wall", ...hostExtraFlags("NATIVE_HOST_CFLAGS")];
   // The video backend needs the FFmpeg headers from host/ffmpeg/prefix, which build.sh makes; a
   // tree without them still builds, with a video element that has no backend.
   const ffmpeg = join(dirname(hostSrc), "ffmpeg", "prefix");
@@ -480,7 +490,7 @@ export function hostCommonCompileCommand(hostSrc: string, outObj: string, hostDi
   }
   return {
     cc: MACOS ? "clang" : "cc",
-    args: ["-c", "-O2", "-Wall", "-std=gnu11", "-I", hostDir, hostSrc, "-o", outObj],
+    args: ["-c", "-O2", "-Wall", "-std=gnu11", ...hostExtraFlags("NATIVE_HOST_CFLAGS"), "-I", hostDir, hostSrc, "-o", outObj],
   };
 }
 
@@ -514,5 +524,5 @@ export function applyHostLink(manifest: { system_libraries?: string[]; framework
   }
   if (platform === "darwin") return;
   manifest.frameworks = [];
-  manifest.system_libraries = [...LINUX_HOST_LIBRARIES];
+  manifest.system_libraries = [...LINUX_HOST_LIBRARIES, ...hostExtraFlags("NATIVE_HOST_LDFLAGS")];
 }

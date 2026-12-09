@@ -121,6 +121,15 @@ int main(void) {
     return 1;
   }
   linux_window_clipboard_write(w, "replacement");
+  // Closing with a transfer still in flight: the window cancels it as it goes away, and nothing
+  // reaches the freed window afterwards (this harness runs under AddressSanitizer).
+  if (!linux_window_wayland_test_clipboard_send_stalled(w) ||
+      linux_window_wayland_test_clipboard_pending(w) == 0) {
+    printf("FAIL a send pending at close was not queued\n");
+    linux_window_destroy(w);
+    return 1;
+  }
+  printf("ok   a transfer was pending at close\n");
 #endif
   linux_window_set_hidden(w, 1);
   linux_window_set_hidden(w, 0);
