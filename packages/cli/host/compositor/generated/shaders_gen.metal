@@ -145,15 +145,20 @@ struct KernelContext_0
 #line 74
     }
 
-#line 74
-    float4 s_0;
+#line 80
+    uint f_0 = uint(_S6);
+
+    thread float4 c_0;
 
 #line 82
-    if((uint(_S6) & 4U) != 0U)
+    float4 _S12;
+
+#line 82
+    if((f_0 & 4U) != 0U)
     {
 
 #line 82
-        s_0 = (((&kernelContext_0)->tex0_0).sample(((&kernelContext_0)->samp_linear_0), (_S1.uv_0)));
+        _S12 = (((&kernelContext_0)->tex0_0).sample(((&kernelContext_0)->samp_linear_0), (_S1.uv_0)));
 
 #line 82
     }
@@ -161,19 +166,35 @@ struct KernelContext_0
     {
 
 #line 82
-        s_0 = (((&kernelContext_0)->tex0_0).sample(((&kernelContext_0)->samp_nearest_0), (_S1.uv_0)));
+        _S12 = (((&kernelContext_0)->tex0_0).sample(((&kernelContext_0)->samp_nearest_0), (_S1.uv_0)));
 
 #line 82
     }
 
+#line 82
+    c_0 = _S12;
 
-    float c_0 = s_0.x;
+
+    if((f_0 & 2U) != 0U)
+    {
 
 #line 85
-    pixelOutput_0 _S12 = { float4(c_0 * _S7, c_0 * _S8, c_0 * _S9, _S10) * float4(_S2)  };
+        c_0.w = 1.0f;
 
-#line 91
-    return _S12;
+#line 85
+    }
+    if((f_0 & 1U) != 0U)
+    {
+
+#line 86
+        c_0.xyz = c_0.xyz * float3(c_0.w) ;
+
+#line 86
+    }
+
+#line 86
+    pixelOutput_0 _S13 = { float4(c_0.xyz * float3(_S7, _S8, _S9), c_0.w * _S10) * float4(_S2)  };
+    return _S13;
 }
 
 
@@ -193,57 +214,57 @@ struct GpuQuad_s_0
 };
 
 
-#line 254 "shaders.slang"
+#line 250 "shaders.slang"
 bool ui_has_radii_0(const GpuQuad_s_0 thread* q_1)
 {
 
-#line 254
+#line 250
     int i_0 = int(0);
     for(;;)
     {
 
-#line 255
+#line 251
         if(i_0 < int(4))
         {
         }
         else
         {
 
-#line 255
+#line 251
             break;
         }
 
-#line 255
-        bool _S13;
+#line 251
+        bool _S14;
         if((q_1->radii0_0[i_0]) != 0.0f)
         {
 
-#line 256
-            _S13 = true;
+#line 252
+            _S14 = true;
 
-#line 256
+#line 252
         }
         else
         {
 
-#line 256
-            _S13 = (q_1->radii1_0[i_0]) != 0.0f;
+#line 252
+            _S14 = (q_1->radii1_0[i_0]) != 0.0f;
 
-#line 256
+#line 252
         }
 
-#line 256
-        if(_S13)
+#line 252
+        if(_S14)
         {
 
-#line 256
+#line 252
             return true;
         }
 
-#line 255
+#line 251
         i_0 = i_0 + int(1);
 
-#line 255
+#line 251
     }
 
 
@@ -251,27 +272,27 @@ bool ui_has_radii_0(const GpuQuad_s_0 thread* q_1)
 }
 
 
-#line 104
+#line 100
 float ui_axis_coverage_0(float lo_0, float hi_0, float centre_0)
 {
 
-#line 105
+#line 101
     return clamp(min(centre_0 + 0.5f, hi_0) - max(centre_0 - 0.5f, lo_0), 0.0f, 1.0f);
 }
 
 
-#line 263
+#line 259
 float rect_pixel_coverage_0(float2 centre_1, float2 a_0, float2 b_0, float2 c_1, float2 d_0)
 {
 
-#line 263
+#line 259
     int m_1;
     float2 o_0 = centre_1 - float2(0.5f, 0.5f);
-    array<float2, int(4)> _S14 = { { a_0 - o_0, b_0 - o_0, c_1 - o_0, d_0 - o_0 } };
+    array<float2, int(4)> _S15 = { { a_0 - o_0, b_0 - o_0, c_1 - o_0, d_0 - o_0 } };
 
     thread array<float2, int(8)> out_0;
 
-#line 266
+#line 262
     thread array<float2, int(8)> poly_0;
 
     poly_0[int(0)] = float2(0.0f, 0.0f);
@@ -279,349 +300,349 @@ float rect_pixel_coverage_0(float2 centre_1, float2 a_0, float2 b_0, float2 c_1,
     poly_0[int(2)] = float2(1.0f, 1.0f);
     poly_0[int(3)] = float2(0.0f, 1.0f);
 
-#line 271
+#line 267
     int i_1 = int(0);
 
-#line 271
+#line 267
     float area2_0 = 0.0f;
 
     for(;;)
     {
 
-#line 273
+#line 269
         if(i_1 < int(4))
         {
         }
         else
         {
 
-#line 273
+#line 269
             break;
         }
-        int _S15 = i_1 + int(1);
+        int _S16 = i_1 + int(1);
 
-#line 275
-        int _S16 = _S15 & int(3);
-        float area2_1 = area2_0 + (_S14[i_1].x * _S14[_S16].y - _S14[_S16].x * _S14[i_1].y);
+#line 271
+        int _S17 = _S16 & int(3);
+        float area2_1 = area2_0 + (_S15[i_1].x * _S15[_S17].y - _S15[_S17].x * _S15[i_1].y);
 
-#line 273
-        i_1 = _S15;
+#line 269
+        i_1 = _S16;
 
-#line 273
+#line 269
         area2_0 = area2_1;
 
-#line 273
+#line 269
     }
 
-#line 278
+#line 274
     if(area2_0 < 0.0f)
     {
 
-#line 278
+#line 274
         area2_0 = -1.0f;
 
-#line 278
+#line 274
     }
     else
     {
 
-#line 278
+#line 274
         area2_0 = 1.0f;
 
-#line 278
+#line 274
     }
 
-#line 278
+#line 274
     int n_0 = int(4);
 
-#line 278
+#line 274
     int e_0 = int(0);
 
     for(;;)
     {
 
-#line 280
-        bool _S17;
+#line 276
+        bool _S18;
 
-#line 280
+#line 276
         if(e_0 < int(4))
         {
 
-#line 280
-            _S17 = n_0 > int(0);
+#line 276
+            _S18 = n_0 > int(0);
 
-#line 280
+#line 276
         }
         else
         {
 
-#line 280
-            _S17 = false;
+#line 276
+            _S18 = false;
 
-#line 280
+#line 276
         }
 
-#line 280
-        if(_S17)
+#line 276
+        if(_S18)
         {
         }
         else
         {
 
-#line 280
+#line 276
             break;
         }
 
+#line 276
+        int _S19 = e_0;
+
+        int _S20 = e_0 + int(1);
+        float2 dir_0 = _S15[_S20 & int(3)] - _S15[e_0];
+        float2 _S21 = float2(- dir_0.y, dir_0.x) * float2(area2_0) ;
+
 #line 280
-        int _S18 = e_0;
-
-        int _S19 = e_0 + int(1);
-        float2 dir_0 = _S14[_S19 & int(3)] - _S14[e_0];
-        float2 _S20 = float2(- dir_0.y, dir_0.x) * float2(area2_0) ;
-
-#line 284
         i_1 = int(0);
 
-#line 284
+#line 280
         int m_2 = int(0);
 
         for(;;)
         {
 
-#line 286
+#line 282
             if(i_1 < n_0)
             {
             }
             else
             {
 
-#line 286
+#line 282
                 break;
             }
 
-#line 287
+#line 283
             float2 cur_0 = poly_0[i_1];
-            int _S21 = i_1 + int(1);
+            int _S22 = i_1 + int(1);
 
-#line 288
-            int _S22 = _S21 % n_0;
+#line 284
+            int _S23 = _S22 % n_0;
 
-#line 288
-            float2 nxt_0 = poly_0[_S22];
-            float dc_0 = dot(_S20, cur_0 - _S14[_S18]);
-            float dn_0 = dot(_S20, poly_0[_S22] - _S14[_S18]);
-            bool _S23 = dc_0 >= 0.0f;
+#line 284
+            float2 nxt_0 = poly_0[_S23];
+            float dc_0 = dot(_S21, cur_0 - _S15[_S19]);
+            float dn_0 = dot(_S21, poly_0[_S23] - _S15[_S19]);
+            bool _S24 = dc_0 >= 0.0f;
 
-#line 291
-            if(_S23)
+#line 287
+            if(_S24)
             {
 
-#line 291
-                int _S24 = m_2 + int(1);
+#line 287
+                int _S25 = m_2 + int(1);
 
-#line 291
+#line 287
                 out_0[m_2] = cur_0;
 
-#line 291
-                m_1 = _S24;
+#line 287
+                m_1 = _S25;
 
-#line 291
+#line 287
             }
             else
             {
 
-#line 291
+#line 287
                 m_1 = m_2;
 
-#line 291
+#line 287
             }
-            if(_S23 != (dn_0 >= 0.0f))
+            if(_S24 != (dn_0 >= 0.0f))
             {
 
-#line 292
-                int _S25 = m_1 + int(1);
+#line 288
+                int _S26 = m_1 + int(1);
 
-#line 292
+#line 288
                 out_0[m_1] = cur_0 + (nxt_0 - cur_0) * float2((dc_0 / (dc_0 - dn_0))) ;
 
-#line 292
-                m_2 = _S25;
+#line 288
+                m_2 = _S26;
 
-#line 292
+#line 288
             }
             else
             {
 
-#line 292
+#line 288
                 m_2 = m_1;
 
-#line 292
+#line 288
             }
 
-#line 286
-            i_1 = _S21;
+#line 282
+            i_1 = _S22;
 
-#line 286
+#line 282
         }
 
-#line 286
+#line 282
         m_1 = int(0);
 
-#line 294
+#line 290
         for(;;)
         {
 
-#line 294
+#line 290
             if(m_1 < m_2)
             {
             }
             else
             {
 
-#line 294
+#line 290
                 break;
             }
 
-#line 294
+#line 290
             poly_0[m_1] = out_0[m_1];
 
-#line 294
+#line 290
             m_1 = m_1 + int(1);
 
-#line 294
+#line 290
         }
 
-#line 280
+#line 276
         n_0 = m_2;
 
-#line 280
-        e_0 = _S19;
+#line 276
+        e_0 = _S20;
 
-#line 280
+#line 276
     }
 
-#line 280
+#line 276
     i_1 = int(0);
 
-#line 280
+#line 276
     float area_0 = 0.0f;
 
-#line 298
+#line 294
     for(;;)
     {
 
-#line 298
+#line 294
         if(i_1 < n_0)
         {
         }
         else
         {
 
-#line 298
+#line 294
             break;
         }
 
-#line 299
+#line 295
         float2 p0_0 = poly_0[i_1];
-        int _S26 = i_1 + int(1);
+        int _S27 = i_1 + int(1);
 
-#line 300
-        int _S27 = _S26 % n_0;
-        float area_1 = area_0 + (p0_0.x * poly_0[_S27].y - poly_0[_S27].x * p0_0.y);
+#line 296
+        int _S28 = _S27 % n_0;
+        float area_1 = area_0 + (p0_0.x * poly_0[_S28].y - poly_0[_S28].x * p0_0.y);
 
-#line 298
-        i_1 = _S26;
+#line 294
+        i_1 = _S27;
 
-#line 298
+#line 294
         area_0 = area_1;
 
-#line 298
+#line 294
     }
 
-#line 303
+#line 299
     return clamp(fabs(area_0) * 0.5f, 0.0f, 1.0f);
 }
 
 
-#line 122
+#line 118
 float ui_square_distance_0(float2 e_1, float gx_0, float gy_0)
 {
 
-#line 123
-    float _S28 = e_1.x;
+#line 119
+    float _S29 = e_1.x;
 
-#line 123
-    float dx_0 = _S28 / gx_0;
-    float _S29 = e_1.y;
+#line 119
+    float dx_0 = _S29 / gx_0;
+    float _S30 = e_1.y;
 
-#line 124
-    float dy_0 = _S29 / gy_0;
-    bool _S30 = _S28 > 0.0f;
+#line 120
+    float dy_0 = _S30 / gy_0;
+    bool _S31 = _S29 > 0.0f;
 
-#line 125
-    bool _S31;
+#line 121
+    bool _S32;
 
-#line 125
-    if(_S30)
+#line 121
+    if(_S31)
     {
 
-#line 125
-        _S31 = _S29 > 0.0f;
+#line 121
+        _S32 = _S30 > 0.0f;
 
-#line 125
+#line 121
     }
     else
     {
 
-#line 125
-        _S31 = false;
+#line 121
+        _S32 = false;
 
-#line 125
+#line 121
     }
 
-#line 125
-    if(_S31)
+#line 121
+    if(_S32)
     {
 
-#line 125
+#line 121
         return length(float2(dx_0, dy_0));
     }
 
-#line 126
-    if(_S30)
+#line 122
+    if(_S31)
     {
 
-#line 126
+#line 122
         return dx_0;
     }
 
-#line 127
-    if(_S29 > 0.0f)
+#line 123
+    if(_S30 > 0.0f)
     {
 
-#line 127
+#line 123
         return dy_0;
     }
 
-#line 128
+#line 124
     return max(dx_0, dy_0);
 }
 
 float2 ui_bezier_0(float2 a_1, float2 b_1, float2 c_2, float2 d_1, float t_1)
 {
 
-#line 132
+#line 128
     float u_0 = 1.0f - t_1;
-    float _S32 = 3.0f * u_0;
+    float _S33 = 3.0f * u_0;
 
-#line 133
-    return float2((u_0 * u_0 * u_0))  * a_1 + float2((_S32 * u_0 * t_1))  * b_1 + float2((_S32 * t_1 * t_1))  * c_2 + float2((t_1 * t_1 * t_1))  * d_1;
+#line 129
+    return float2((u_0 * u_0 * u_0))  * a_1 + float2((_S33 * u_0 * t_1))  * b_1 + float2((_S33 * t_1 * t_1))  * c_2 + float2((t_1 * t_1 * t_1))  * d_1;
 }
 
 float2 ui_bezier_deriv_0(float2 a_2, float2 b_2, float2 c_3, float2 d_2, float t_2)
 {
 
-#line 137
+#line 133
     float u_1 = 1.0f - t_2;
     return float2((3.0f * u_1 * u_1))  * (b_2 - a_2) + float2((6.0f * u_1 * t_2))  * (c_3 - b_2) + float2((3.0f * t_2 * t_2))  * (d_2 - c_3);
 }
@@ -629,141 +650,141 @@ float2 ui_bezier_deriv_0(float2 a_2, float2 b_2, float2 c_3, float2 d_2, float t
 float2 ui_bezier_second_0(float2 a_3, float2 b_3, float2 c_4, float2 d_3, float t_3)
 {
 
-#line 141
-    float2 _S33 = float2(2.0f) ;
-    return float2((6.0f * (1.0f - t_3)))  * (c_4 - _S33 * b_3 + a_3) + float2((6.0f * t_3))  * (d_3 - _S33 * c_4 + b_3);
+#line 137
+    float2 _S34 = float2(2.0f) ;
+    return float2((6.0f * (1.0f - t_3)))  * (c_4 - _S34 * b_3 + a_3) + float2((6.0f * t_3))  * (d_3 - _S34 * c_4 + b_3);
 }
 
 
-#line 149
-float ui_corner_distance_0(float2 p_0, float2 s_1, float2 k1_0, float2 k2_0, float2 e_2)
+#line 145
+float ui_corner_distance_0(float2 p_0, float2 s_0, float2 k1_0, float2 k2_0, float2 e_2)
 {
 
-#line 149
+#line 145
     float best_0 = 3.00000000549775576e+38f;
 
-#line 149
+#line 145
     float t_4 = 0.0f;
 
-#line 149
+#line 145
     int i_2 = int(0);
 
 
     for(;;)
     {
 
-#line 152
+#line 148
         if(i_2 <= int(8))
         {
         }
         else
         {
 
-#line 152
+#line 148
             break;
         }
 
-#line 153
+#line 149
         float u_2 = float(i_2) / 8.0f;
-        float d_4 = length(p_0 - ui_bezier_0(s_1, k1_0, k2_0, e_2, u_2));
+        float d_4 = length(p_0 - ui_bezier_0(s_0, k1_0, k2_0, e_2, u_2));
         if(d_4 < best_0)
         {
 
-#line 155
+#line 151
             best_0 = d_4;
 
-#line 155
+#line 151
             t_4 = u_2;
 
-#line 155
+#line 151
         }
 
-#line 152
+#line 148
         i_2 = i_2 + int(1);
 
-#line 152
+#line 148
     }
 
-#line 152
+#line 148
     i_2 = int(0);
 
-#line 160
+#line 156
     for(;;)
     {
 
-#line 160
+#line 156
         if(i_2 < int(4))
         {
         }
         else
         {
 
-#line 160
+#line 156
             break;
         }
-        float2 b1_0 = ui_bezier_deriv_0(s_1, k1_0, k2_0, e_2, t_4);
+        float2 b1_0 = ui_bezier_deriv_0(s_0, k1_0, k2_0, e_2, t_4);
 
-        float2 _S34 = ui_bezier_0(s_1, k1_0, k2_0, e_2, t_4) - p_0;
+        float2 _S35 = ui_bezier_0(s_0, k1_0, k2_0, e_2, t_4) - p_0;
 
-#line 164
-        float f_0 = dot(_S34, b1_0);
-        float fp_0 = dot(b1_0, b1_0) + dot(_S34, ui_bezier_second_0(s_1, k1_0, k2_0, e_2, t_4));
+#line 160
+        float f_1 = dot(_S35, b1_0);
+        float fp_0 = dot(b1_0, b1_0) + dot(_S35, ui_bezier_second_0(s_0, k1_0, k2_0, e_2, t_4));
         if((fabs(fp_0)) < 9.99999971718068537e-10f)
         {
 
-#line 166
+#line 162
             break;
         }
 
-#line 167
-        float next_0 = clamp(t_4 - f_0 / fp_0, 0.0f, 1.0f);
+#line 163
+        float next_0 = clamp(t_4 - f_1 / fp_0, 0.0f, 1.0f);
         if((fabs(next_0 - t_4)) < 9.99999997475242708e-07f)
         {
 
-#line 168
+#line 164
             t_4 = next_0;
 
             break;
         }
 
-#line 160
-        int _S35 = i_2 + int(1);
+#line 156
+        int _S36 = i_2 + int(1);
 
-#line 160
+#line 156
         t_4 = next_0;
 
-#line 160
-        i_2 = _S35;
+#line 156
+        i_2 = _S36;
 
-#line 160
+#line 156
     }
 
-#line 174
-    return length(p_0 - ui_bezier_0(s_1, k1_0, k2_0, e_2, t_4));
+#line 170
+    return length(p_0 - ui_bezier_0(s_0, k1_0, k2_0, e_2, t_4));
 }
 
 
-#line 108
+#line 104
 float ui_rect_coverage_0(float4 rect_1, float2 p_1)
 {
 
-#line 109
-    float _S36 = rect_1.x;
-    float _S37 = rect_1.y;
+#line 105
+    float _S37 = rect_1.x;
+    float _S38 = rect_1.y;
 
-#line 109
-    return ui_axis_coverage_0(_S36, _S36 + rect_1.z, p_1.x) * ui_axis_coverage_0(_S37, _S37 + rect_1.w, p_1.y);
+#line 105
+    return ui_axis_coverage_0(_S37, _S37 + rect_1.z, p_1.x) * ui_axis_coverage_0(_S38, _S38 + rect_1.w, p_1.y);
 }
 
 
-#line 109
+#line 105
 struct pixelOutput_1
 {
     float4 output_1 [[color(0)]];
 };
 
 
-#line 109
+#line 105
 struct pixelInput_1
 {
     float2 local_0 [[user(TEXCOORD)]];
@@ -772,844 +793,844 @@ struct pixelInput_1
 };
 
 
-#line 109
-float ui_corner_sd_0(uint _S38, float2 _S39, float2 _S40, float2 _S41, float _S42, float _S43, int _S44, KernelContext_0 thread* kernelContext_1)
+#line 105
+float ui_corner_sd_0(uint _S39, float2 _S40, float2 _S41, float2 _S42, float _S43, float _S44, int _S45, KernelContext_0 thread* kernelContext_1)
 {
 
-#line 109
-    const GpuTransform_s_0 device* _S45 = kernelContext_1->xforms_0+_S38;
+#line 105
+    const GpuTransform_s_0 device* _S46 = kernelContext_1->xforms_0+_S39;
 
-#line 109
+#line 105
     bool inX_0;
 
-#line 182
-    if(_S42 <= 9.99999997475242708e-07f)
+#line 178
+    if(_S43 <= 9.99999997475242708e-07f)
     {
 
-#line 182
+#line 178
         inX_0 = true;
 
-#line 182
+#line 178
     }
     else
     {
 
-#line 182
-        inX_0 = _S43 <= 9.99999997475242708e-07f;
+#line 178
+        inX_0 = _S44 <= 9.99999997475242708e-07f;
 
-#line 182
+#line 178
     }
 
-#line 182
+#line 178
     if(inX_0)
     {
 
-#line 182
+#line 178
         return -3.00000000549775576e+38f;
     }
-    bool _S46 = _S44 == int(0);
+    bool _S47 = _S45 == int(0);
 
-#line 184
+#line 180
     float2 cc_0;
 
-#line 184
-    float2 s_2;
+#line 180
+    float2 s_1;
 
-#line 184
+#line 180
     float2 k1_1;
 
-#line 184
+#line 180
     float2 k2_1;
 
-#line 184
+#line 180
     float2 end_0;
 
-#line 184
-    if(_S46)
+#line 180
+    if(_S47)
     {
 
-#line 185
-        float _S47 = _S40.x;
+#line 181
+        float _S48 = _S41.x;
 
-#line 185
-        float _S48 = _S40.y;
+#line 181
+        float _S49 = _S41.y;
 
-#line 185
-        float _S49 = _S48 + _S43;
+#line 181
+        float _S50 = _S49 + _S44;
 
-#line 185
-        float2 s_3 = float2(_S47, _S49);
-        float _S50 = _S47 + _S42;
+#line 181
+        float2 s_2 = float2(_S48, _S50);
+        float _S51 = _S48 + _S43;
 
-#line 186
-        float2 end_1 = float2(_S50, _S48);
-        float2 _S51 = s_3 + float2(0.0f, -0.55228477716445923f * _S43);
-        float2 _S52 = end_1 + float2(-0.55228477716445923f * _S42, 0.0f);
-
-#line 188
-        cc_0 = float2(_S50, _S49);
-
-#line 188
-        s_2 = s_3;
-
-#line 188
-        k1_1 = _S51;
-
-#line 188
-        k2_1 = _S52;
-
-#line 188
-        end_0 = end_1;
+#line 182
+        float2 end_1 = float2(_S51, _S49);
+        float2 _S52 = s_2 + float2(0.0f, -0.55228477716445923f * _S44);
+        float2 _S53 = end_1 + float2(-0.55228477716445923f * _S43, 0.0f);
 
 #line 184
+        cc_0 = float2(_S51, _S50);
+
+#line 184
+        s_1 = s_2;
+
+#line 184
+        k1_1 = _S52;
+
+#line 184
+        k2_1 = _S53;
+
+#line 184
+        end_0 = end_1;
+
+#line 180
     }
     else
     {
 
 
 
-        if(_S44 == int(1))
+        if(_S45 == int(1))
         {
 
-#line 191
-            float _S53 = _S41.x;
+#line 187
+            float _S54 = _S42.x;
 
-#line 191
-            float _S54 = _S53 - _S42;
+#line 187
+            float _S55 = _S54 - _S43;
 
-#line 191
-            float _S55 = _S40.y;
+#line 187
+            float _S56 = _S41.y;
 
-#line 191
-            float2 s_4 = float2(_S54, _S55);
-            float _S56 = _S55 + _S43;
+#line 187
+            float2 s_3 = float2(_S55, _S56);
+            float _S57 = _S56 + _S44;
 
-#line 192
-            float2 end_2 = float2(_S53, _S56);
-            float2 _S57 = s_4 + float2(0.55228477716445923f * _S42, 0.0f);
-            float2 _S58 = end_2 + float2(0.0f, -0.55228477716445923f * _S43);
-
-#line 194
-            cc_0 = float2(_S54, _S56);
-
-#line 194
-            s_2 = s_4;
-
-#line 194
-            k1_1 = _S57;
-
-#line 194
-            k2_1 = _S58;
-
-#line 194
-            end_0 = end_2;
+#line 188
+            float2 end_2 = float2(_S54, _S57);
+            float2 _S58 = s_3 + float2(0.55228477716445923f * _S43, 0.0f);
+            float2 _S59 = end_2 + float2(0.0f, -0.55228477716445923f * _S44);
 
 #line 190
+            cc_0 = float2(_S55, _S57);
+
+#line 190
+            s_1 = s_3;
+
+#line 190
+            k1_1 = _S58;
+
+#line 190
+            k2_1 = _S59;
+
+#line 190
+            end_0 = end_2;
+
+#line 186
         }
         else
         {
 
 
 
-            if(_S44 == int(2))
+            if(_S45 == int(2))
             {
 
-#line 197
-                float _S59 = _S41.x;
+#line 193
+                float _S60 = _S42.x;
 
-#line 197
-                float _S60 = _S41.y;
+#line 193
+                float _S61 = _S42.y;
 
-#line 197
-                float _S61 = _S60 - _S43;
+#line 193
+                float _S62 = _S61 - _S44;
 
-#line 197
-                float2 s_5 = float2(_S59, _S61);
-                float _S62 = _S59 - _S42;
+#line 193
+                float2 s_4 = float2(_S60, _S62);
+                float _S63 = _S60 - _S43;
 
-#line 198
-                float2 end_3 = float2(_S62, _S60);
-                float2 _S63 = s_5 + float2(0.0f, 0.55228477716445923f * _S43);
-                float2 _S64 = end_3 + float2(0.55228477716445923f * _S42, 0.0f);
-
-#line 200
-                cc_0 = float2(_S62, _S61);
-
-#line 200
-                s_2 = s_5;
-
-#line 200
-                k1_1 = _S63;
-
-#line 200
-                k2_1 = _S64;
-
-#line 200
-                end_0 = end_3;
+#line 194
+                float2 end_3 = float2(_S63, _S61);
+                float2 _S64 = s_4 + float2(0.0f, 0.55228477716445923f * _S44);
+                float2 _S65 = end_3 + float2(0.55228477716445923f * _S43, 0.0f);
 
 #line 196
+                cc_0 = float2(_S63, _S62);
+
+#line 196
+                s_1 = s_4;
+
+#line 196
+                k1_1 = _S64;
+
+#line 196
+                k2_1 = _S65;
+
+#line 196
+                end_0 = end_3;
+
+#line 192
             }
             else
             {
 
-#line 203
-                float _S65 = _S40.x;
+#line 199
+                float _S66 = _S41.x;
 
-#line 203
-                float _S66 = _S65 + _S42;
+#line 199
+                float _S67 = _S66 + _S43;
 
-#line 203
-                float _S67 = _S41.y;
+#line 199
+                float _S68 = _S42.y;
 
-#line 203
-                float2 s_6 = float2(_S66, _S67);
-                float _S68 = _S67 - _S43;
+#line 199
+                float2 s_5 = float2(_S67, _S68);
+                float _S69 = _S68 - _S44;
 
-#line 204
-                float2 end_4 = float2(_S65, _S68);
-                float2 _S69 = s_6 + float2(-0.55228477716445923f * _S42, 0.0f);
-                float2 _S70 = end_4 + float2(0.0f, 0.55228477716445923f * _S43);
+#line 200
+                float2 end_4 = float2(_S66, _S69);
+                float2 _S70 = s_5 + float2(-0.55228477716445923f * _S43, 0.0f);
+                float2 _S71 = end_4 + float2(0.0f, 0.55228477716445923f * _S44);
 
-#line 206
-                cc_0 = float2(_S66, _S68);
+#line 202
+                cc_0 = float2(_S67, _S69);
 
-#line 206
-                s_2 = s_6;
+#line 202
+                s_1 = s_5;
 
-#line 206
-                k1_1 = _S69;
+#line 202
+                k1_1 = _S70;
 
-#line 206
-                k2_1 = _S70;
+#line 202
+                k2_1 = _S71;
 
-#line 206
+#line 202
                 end_0 = end_4;
 
-#line 196
+#line 192
             }
 
-#line 190
+#line 186
         }
 
-#line 184
+#line 180
     }
 
-#line 209
-    float2 l_0 = _S39 - cc_0;
-    if(_S46)
+#line 205
+    float2 l_0 = _S40 - cc_0;
+    if(_S47)
     {
 
-#line 210
+#line 206
         inX_0 = true;
 
-#line 210
+#line 206
     }
     else
     {
 
-#line 210
-        inX_0 = _S44 == int(3);
+#line 206
+        inX_0 = _S45 == int(3);
 
-#line 210
+#line 206
     }
 
-#line 210
+#line 206
     if(inX_0)
     {
 
-#line 210
+#line 206
         inX_0 = (l_0.x) <= 0.0f;
 
-#line 210
+#line 206
     }
     else
     {
 
-#line 210
+#line 206
         inX_0 = (l_0.x) >= 0.0f;
 
-#line 210
+#line 206
     }
 
-#line 210
+#line 206
     bool inY_0;
-    if(_S46)
+    if(_S47)
     {
 
-#line 211
+#line 207
         inY_0 = true;
 
-#line 211
+#line 207
     }
     else
     {
 
-#line 211
-        inY_0 = _S44 == int(1);
+#line 207
+        inY_0 = _S45 == int(1);
 
-#line 211
+#line 207
     }
 
-#line 211
+#line 207
     if(inY_0)
     {
 
-#line 211
+#line 207
         inY_0 = (l_0.y) <= 0.0f;
 
-#line 211
+#line 207
     }
     else
     {
 
-#line 211
+#line 207
         inY_0 = (l_0.y) >= 0.0f;
 
-#line 211
+#line 207
     }
     if(!inX_0)
     {
 
-#line 212
+#line 208
         inX_0 = true;
 
-#line 212
+#line 208
     }
     else
     {
 
-#line 212
+#line 208
         inX_0 = !inY_0;
 
-#line 212
+#line 208
     }
 
-#line 212
+#line 208
     if(inX_0)
     {
 
-#line 212
+#line 208
         return -3.00000000549775576e+38f;
     }
 
 
-    float2 u_3 = l_0 / float2(_S42, _S43);
-    float dl_0 = ui_corner_distance_0(_S39, s_2, k1_1, k2_1, end_0);
+    float2 u_3 = l_0 / float2(_S43, _S44);
+    float dl_0 = ui_corner_distance_0(_S40, s_1, k1_1, k2_1, end_0);
 
-#line 217
-    float _S71;
+#line 213
+    float _S72;
     if((dot(u_3, u_3)) > 1.0f)
     {
 
-#line 218
-        _S71 = 1.0f;
+#line 214
+        _S72 = 1.0f;
 
-#line 218
+#line 214
     }
     else
     {
 
-#line 218
-        _S71 = -1.0f;
+#line 214
+        _S72 = -1.0f;
 
-#line 218
+#line 214
     }
 
-#line 218
-    return _S71 * dl_0 * _S45->scale_0;
+#line 214
+    return _S72 * dl_0 * _S46->scale_0;
 }
 
 
-#line 218
-float ui_rounded_coverage_0(uint _S72, float2 _S73, float4 _S74, float4 _S75, float4 _S76, KernelContext_0 thread* kernelContext_2)
+#line 214
+float ui_rounded_coverage_0(uint _S73, float2 _S74, float4 _S75, float4 _S76, float4 _S77, KernelContext_0 thread* kernelContext_2)
 {
 
-#line 218
-    const GpuTransform_s_0 device* _S77 = kernelContext_2->xforms_0+_S72;
+#line 214
+    const GpuTransform_s_0 device* _S78 = kernelContext_2->xforms_0+_S73;
 
-#line 223
-    float2 _S78 = _S74.zw;
+#line 219
+    float2 _S79 = _S75.zw;
 
-#line 223
-    float2 _S79 = float2(0.5f)  * _S78;
+#line 219
+    float2 _S80 = float2(0.5f)  * _S79;
 
-#line 223
-    thread float2 hsize_0 = _S79;
-    if((_S79.x) < 0.0f)
+#line 219
+    thread float2 hsize_0 = _S80;
+    if((_S80.x) < 0.0f)
     {
 
-#line 224
+#line 220
         hsize_0.x = 0.0f;
 
-#line 224
+#line 220
     }
     if((hsize_0.y) < 0.0f)
     {
 
-#line 225
+#line 221
         hsize_0.y = 0.0f;
 
-#line 225
+#line 221
     }
 
 
-    float _S80 = max(0.0f, _S75.x);
+    float _S81 = max(0.0f, _S76.x);
 
-#line 228
-    float _S81 = max(0.0f, _S75.y);
-    float _S82 = max(0.0f, _S75.z);
+#line 224
+    float _S82 = max(0.0f, _S76.y);
+    float _S83 = max(0.0f, _S76.z);
+
+#line 225
+    float _S84 = max(0.0f, _S76.w);
+    float _S85 = max(0.0f, _S77.x);
+
+#line 226
+    float _S86 = max(0.0f, _S77.y);
+    float _S87 = max(0.0f, _S77.z);
+
+#line 227
+    float _S88 = max(0.0f, _S77.w);
+
+    float _S89 = _S75.z;
 
 #line 229
-    float _S83 = max(0.0f, _S75.w);
-    float _S84 = max(0.0f, _S76.x);
+    bool _S90 = _S89 > 0.0f;
 
-#line 230
-    float _S85 = max(0.0f, _S76.y);
-    float _S86 = max(0.0f, _S76.z);
+#line 229
+    float f_2;
 
-#line 231
-    float _S87 = max(0.0f, _S76.w);
-
-    float _S88 = _S74.z;
-
-#line 233
-    bool _S89 = _S88 > 0.0f;
-
-#line 233
-    float f_1;
-
-#line 233
-    if(_S89)
+#line 229
+    if(_S90)
     {
 
-#line 233
-        f_1 = min(1.0f, _S88 / max(_S80 + _S82, 9.99999997475242708e-07f));
+#line 229
+        f_2 = min(1.0f, _S89 / max(_S81 + _S83, 9.99999997475242708e-07f));
 
-#line 233
+#line 229
     }
     else
     {
 
-#line 233
-        f_1 = 1.0f;
+#line 229
+        f_2 = 1.0f;
 
-#line 233
+#line 229
     }
-    if(_S89)
+    if(_S90)
     {
 
-#line 234
-        f_1 = min(f_1, _S88 / max(_S86 + _S84, 9.99999997475242708e-07f));
+#line 230
+        f_2 = min(f_2, _S89 / max(_S87 + _S85, 9.99999997475242708e-07f));
 
-#line 234
+#line 230
     }
-    float _S90 = _S74.w;
+    float _S91 = _S75.w;
 
-#line 235
-    bool _S91 = _S90 > 0.0f;
+#line 231
+    bool _S92 = _S91 > 0.0f;
 
-#line 235
-    if(_S91)
+#line 231
+    if(_S92)
     {
 
-#line 235
-        f_1 = min(f_1, _S90 / max(_S81 + _S87, 9.99999997475242708e-07f));
+#line 231
+        f_2 = min(f_2, _S91 / max(_S82 + _S88, 9.99999997475242708e-07f));
 
-#line 235
+#line 231
     }
-    if(_S91)
+    if(_S92)
     {
 
-#line 236
-        f_1 = min(f_1, _S90 / max(_S83 + _S85, 9.99999997475242708e-07f));
+#line 232
+        f_2 = min(f_2, _S91 / max(_S84 + _S86, 9.99999997475242708e-07f));
 
-#line 236
+#line 232
     }
-    float2 _S92 = _S74.xy;
+    float2 _S93 = _S75.xy;
+
+#line 238
+    float d_5 = ui_square_distance_0(abs(_S74 - (_S93 + hsize_0)) - hsize_0, length(float2(_S78->inv_0[int(0)], _S78->inv_0[int(1)])), length(float2(_S78->inv_0[int(2)], _S78->inv_0[int(3)])));
+
+
+
+    float2 hi_1 = _S93 + _S79;
 
 #line 242
-    float d_5 = ui_square_distance_0(abs(_S73 - (_S92 + hsize_0)) - hsize_0, length(float2(_S77->inv_0[int(0)], _S77->inv_0[int(1)])), length(float2(_S77->inv_0[int(2)], _S77->inv_0[int(3)])));
+    float _S94 = ui_corner_sd_0(_S73, _S74, _S93, hi_1, _S81 * f_2, _S82 * f_2, int(0), kernelContext_2);
+    float _S95 = max(d_5, _S94);
 
+#line 243
+    float _S96 = ui_corner_sd_0(_S73, _S74, _S93, hi_1, _S83 * f_2, _S84 * f_2, int(1), kernelContext_2);
+    float _S97 = max(_S95, _S96);
 
+#line 244
+    float _S98 = ui_corner_sd_0(_S73, _S74, _S93, hi_1, _S85 * f_2, _S86 * f_2, int(2), kernelContext_2);
+    float _S99 = max(_S97, _S98);
 
-    float2 hi_1 = _S92 + _S78;
+#line 245
+    float _S100 = ui_corner_sd_0(_S73, _S74, _S93, hi_1, _S87 * f_2, _S88 * f_2, int(3), kernelContext_2);
 
-#line 246
-    float _S93 = ui_corner_sd_0(_S72, _S73, _S92, hi_1, _S80 * f_1, _S81 * f_1, int(0), kernelContext_2);
-    float _S94 = max(d_5, _S93);
-
-#line 247
-    float _S95 = ui_corner_sd_0(_S72, _S73, _S92, hi_1, _S82 * f_1, _S83 * f_1, int(1), kernelContext_2);
-    float _S96 = max(_S94, _S95);
-
-#line 248
-    float _S97 = ui_corner_sd_0(_S72, _S73, _S92, hi_1, _S84 * f_1, _S85 * f_1, int(2), kernelContext_2);
-    float _S98 = max(_S96, _S97);
-
-#line 249
-    float _S99 = ui_corner_sd_0(_S72, _S73, _S92, hi_1, _S86 * f_1, _S87 * f_1, int(3), kernelContext_2);
-
-    return clamp(0.5f - max(_S98, _S99), 0.0f, 1.0f);
+    return clamp(0.5f - max(_S99, _S100), 0.0f, 1.0f);
 }
 
 
-#line 251
-float ui_quad_coverage_0(uint _S100, const GpuQuad_s_0 thread* _S101, float2 _S102, float2 _S103, KernelContext_0 thread* kernelContext_3)
+#line 247
+float ui_quad_coverage_0(uint _S101, const GpuQuad_s_0 thread* _S102, float2 _S103, float2 _S104, KernelContext_0 thread* kernelContext_3)
 {
 
-#line 251
-    const GpuTransform_s_0 device* _S104 = kernelContext_3->xforms_0+_S100;
+#line 247
+    const GpuTransform_s_0 device* _S105 = kernelContext_3->xforms_0+_S101;
 
-#line 307
-    int _S105 = int(_S101->flags_1);
+#line 303
+    int _S106 = int(_S102->flags_1);
 
-#line 307
-    bool ring_0 = uint(_S105 & int(1)) != 0U;
+#line 303
+    bool ring_0 = uint(_S106 & int(1)) != 0U;
 
-#line 307
-    bool _S106;
-    if(uint(_S105 & int(8)) != 0U)
+#line 303
+    bool _S107;
+    if(uint(_S106 & int(8)) != 0U)
     {
 
-#line 308
-        bool _S107 = ui_has_radii_0(_S101);
+#line 304
+        bool _S108 = ui_has_radii_0(_S102);
 
-#line 308
-        _S106 = !_S107;
+#line 304
+        _S107 = !_S108;
 
-#line 308
+#line 304
     }
     else
     {
 
-#line 308
-        _S106 = false;
+#line 304
+        _S107 = false;
 
-#line 308
+#line 304
     }
 
-#line 308
-    if(_S106)
+#line 304
+    if(_S107)
     {
-        float x0_0 = _S104->m_0[int(0)] * _S101->box_0[int(0)] + _S104->t_0[int(0)];
-        float x1_0 = _S104->m_0[int(0)] * (_S101->box_0[int(0)] + _S101->box_0[int(2)]) + _S104->t_0[int(0)];
-        float y0_0 = _S104->m_0[int(3)] * _S101->box_0[int(1)] + _S104->t_0[int(1)];
-        float y1_0 = _S104->m_0[int(3)] * (_S101->box_0[int(1)] + _S101->box_0[int(3)]) + _S104->t_0[int(1)];
-        return ui_axis_coverage_0(min(x0_0, x1_0), max(x0_0, x1_0), _S103.x) * ui_axis_coverage_0(min(y0_0, y1_0), max(y0_0, y1_0), _S103.y);
+        float x0_0 = _S105->m_0[int(0)] * _S102->box_0[int(0)] + _S105->t_0[int(0)];
+        float x1_0 = _S105->m_0[int(0)] * (_S102->box_0[int(0)] + _S102->box_0[int(2)]) + _S105->t_0[int(0)];
+        float y0_0 = _S105->m_0[int(3)] * _S102->box_0[int(1)] + _S105->t_0[int(1)];
+        float y1_0 = _S105->m_0[int(3)] * (_S102->box_0[int(1)] + _S102->box_0[int(3)]) + _S105->t_0[int(1)];
+        return ui_axis_coverage_0(min(x0_0, x1_0), max(x0_0, x1_0), _S104.x) * ui_axis_coverage_0(min(y0_0, y1_0), max(y0_0, y1_0), _S104.y);
     }
 
-#line 314
-    bool _S108 = ui_has_radii_0(_S101);
+#line 310
+    bool _S109 = ui_has_radii_0(_S102);
 
 
-    if(!_S108)
+    if(!_S109)
     {
 
-#line 317
-        _S106 = !ring_0;
+#line 313
+        _S107 = !ring_0;
 
-#line 317
+#line 313
     }
     else
     {
 
-#line 317
-        _S106 = false;
+#line 313
+        _S107 = false;
 
-#line 317
+#line 313
     }
 
-#line 317
-    if(_S106)
+#line 313
+    if(_S107)
     {
-        float2 ex_0 = float2(_S104->m_0[int(0)], _S104->m_0[int(1)]);
-        float2 ey_0 = float2(_S104->m_0[int(2)], _S104->m_0[int(3)]);
-        float2 o_1 = float2(_S104->t_0[int(0)], _S104->t_0[int(1)]) + ex_0 * float2(_S101->box_0[int(0)])  + ey_0 * float2(_S101->box_0[int(1)]) ;
+        float2 ex_0 = float2(_S105->m_0[int(0)], _S105->m_0[int(1)]);
+        float2 ey_0 = float2(_S105->m_0[int(2)], _S105->m_0[int(3)]);
+        float2 o_1 = float2(_S105->t_0[int(0)], _S105->t_0[int(1)]) + ex_0 * float2(_S102->box_0[int(0)])  + ey_0 * float2(_S102->box_0[int(1)]) ;
 
-        float2 c1_0 = o_1 + ex_0 * float2(_S101->box_0[int(2)]) ;
-        float2 _S109 = ey_0 * float2(_S101->box_0[int(3)]) ;
+        float2 c1_0 = o_1 + ex_0 * float2(_S102->box_0[int(2)]) ;
+        float2 _S110 = ey_0 * float2(_S102->box_0[int(3)]) ;
 
-        float _S110 = rect_pixel_coverage_0(_S103, o_1, c1_0, c1_0 + _S109, o_1 + _S109);
+        float _S111 = rect_pixel_coverage_0(_S104, o_1, c1_0, c1_0 + _S110, o_1 + _S110);
 
-#line 326
-        return _S110;
+#line 322
+        return _S111;
     }
 
-#line 326
-    float _S111 = _S101->box_0[int(0)];
+#line 322
+    float _S112 = _S102->box_0[int(0)];
 
-#line 326
-    float _S112 = _S101->box_0[int(1)];
+#line 322
+    float _S113 = _S102->box_0[int(1)];
 
-#line 326
-    float _S113 = _S101->box_0[int(2)];
+#line 322
+    float _S114 = _S102->box_0[int(2)];
 
-#line 326
-    float _S114 = _S101->box_0[int(3)];
+#line 322
+    float _S115 = _S102->box_0[int(3)];
 
-#line 326
-    float _S115 = _S101->radii0_0[int(0)];
+#line 322
+    float _S116 = _S102->radii0_0[int(0)];
 
-#line 326
-    float _S116 = _S101->radii0_0[int(1)];
+#line 322
+    float _S117 = _S102->radii0_0[int(1)];
 
-#line 326
-    float _S117 = _S101->radii0_0[int(2)];
+#line 322
+    float _S118 = _S102->radii0_0[int(2)];
 
-#line 326
-    float _S118 = _S101->radii0_0[int(3)];
+#line 322
+    float _S119 = _S102->radii0_0[int(3)];
 
-#line 326
-    float _S119 = _S101->radii1_0[int(0)];
+#line 322
+    float _S120 = _S102->radii1_0[int(0)];
 
-#line 326
-    float _S120 = _S101->radii1_0[int(1)];
+#line 322
+    float _S121 = _S102->radii1_0[int(1)];
 
-#line 326
-    float _S121 = _S101->radii1_0[int(2)];
+#line 322
+    float _S122 = _S102->radii1_0[int(2)];
 
-#line 326
-    float _S122 = _S101->radii1_0[int(3)];
+#line 322
+    float _S123 = _S102->radii1_0[int(3)];
 
-#line 326
-    float _S123 = ui_rounded_coverage_0(_S100, _S102, float4(_S101->box_0[int(0)], _S101->box_0[int(1)], _S101->box_0[int(2)], _S101->box_0[int(3)]), float4(_S101->radii0_0[int(0)], _S101->radii0_0[int(1)], _S101->radii0_0[int(2)], _S101->radii0_0[int(3)]), float4(_S101->radii1_0[int(0)], _S101->radii1_0[int(1)], _S101->radii1_0[int(2)], _S101->radii1_0[int(3)]), kernelContext_3);
+#line 322
+    float _S124 = ui_rounded_coverage_0(_S101, _S103, float4(_S102->box_0[int(0)], _S102->box_0[int(1)], _S102->box_0[int(2)], _S102->box_0[int(3)]), float4(_S102->radii0_0[int(0)], _S102->radii0_0[int(1)], _S102->radii0_0[int(2)], _S102->radii0_0[int(3)]), float4(_S102->radii1_0[int(0)], _S102->radii1_0[int(1)], _S102->radii1_0[int(2)], _S102->radii1_0[int(3)]), kernelContext_3);
 
-#line 326
+#line 322
     float inner_0;
 
-#line 332
+#line 328
     if(ring_0)
     {
 
-#line 332
-        float _S124 = _S101->border_w_0[int(0)];
+#line 328
+        float _S125 = _S102->border_w_0[int(0)];
 
-#line 332
-        float _S125 = _S101->border_w_0[int(1)];
+#line 328
+        float _S126 = _S102->border_w_0[int(1)];
 
-#line 332
-        float _S126 = _S101->border_w_0[int(2)];
+#line 328
+        float _S127 = _S102->border_w_0[int(2)];
 
-#line 332
-        float _S127 = _S101->border_w_0[int(3)];
+#line 328
+        float _S128 = _S102->border_w_0[int(3)];
 
-        float iw_0 = _S113 - _S101->border_w_0[int(3)] - _S101->border_w_0[int(1)];
+        float iw_0 = _S114 - _S102->border_w_0[int(3)] - _S102->border_w_0[int(1)];
 
-#line 334
-        float ih_0 = _S114 - _S101->border_w_0[int(0)] - _S101->border_w_0[int(2)];
+#line 330
+        float ih_0 = _S115 - _S102->border_w_0[int(0)] - _S102->border_w_0[int(2)];
         if(iw_0 > 0.0f)
         {
 
-#line 335
-            _S106 = ih_0 > 0.0f;
+#line 331
+            _S107 = ih_0 > 0.0f;
 
-#line 335
+#line 331
         }
         else
         {
 
-#line 335
-            _S106 = false;
+#line 331
+            _S107 = false;
 
-#line 335
+#line 331
         }
 
-#line 335
-        if(_S106)
+#line 331
+        if(_S107)
         {
 
-#line 335
-            float _S128 = ui_rounded_coverage_0(_S100, _S102, float4(_S111 + _S127, _S112 + _S124, iw_0, ih_0), float4(max(0.0f, _S115 - _S127), max(0.0f, _S116 - _S124), max(0.0f, _S117 - _S125), max(0.0f, _S118 - _S124)), float4(max(0.0f, _S119 - _S125), max(0.0f, _S120 - _S126), max(0.0f, _S121 - _S127), max(0.0f, _S122 - _S126)), kernelContext_3);
+#line 331
+            float _S129 = ui_rounded_coverage_0(_S101, _S103, float4(_S112 + _S128, _S113 + _S125, iw_0, ih_0), float4(max(0.0f, _S116 - _S128), max(0.0f, _S117 - _S125), max(0.0f, _S118 - _S126), max(0.0f, _S119 - _S125)), float4(max(0.0f, _S120 - _S126), max(0.0f, _S121 - _S127), max(0.0f, _S122 - _S128), max(0.0f, _S123 - _S127)), kernelContext_3);
 
-#line 335
-            inner_0 = _S128;
+#line 331
+            inner_0 = _S129;
 
-#line 335
+#line 331
         }
         else
         {
 
-#line 335
+#line 331
             inner_0 = 0.0f;
 
-#line 335
+#line 331
         }
 
-#line 332
+#line 328
     }
     else
     {
 
-#line 332
+#line 328
         inner_0 = 0.0f;
 
-#line 332
+#line 328
     }
 
-#line 344
-    return clamp(_S123 - inner_0, 0.0f, 1.0f);
+#line 340
+    return clamp(_S124 - inner_0, 0.0f, 1.0f);
 }
 
 
-#line 380
-[[fragment]] pixelOutput_1 ui_quad_fragment(pixelInput_1 _S129 [[stage_in]], float4 pos_1 [[position]], const uint32_t device* instances_2 [[buffer(0)]], texture2d<float, access::sample> tex0_2 [[texture(0)]], sampler samp_linear_2 [[sampler(1)]], sampler samp_nearest_2 [[sampler(0)]], const GpuTransform_s_0 device* xforms_2 [[buffer(1)]], ViewPush_0 constant* u_view_2 [[buffer(3)]], const GpuClip_s_0 device* clips_2 [[buffer(2)]])
+#line 376
+[[fragment]] pixelOutput_1 ui_quad_fragment(pixelInput_1 _S130 [[stage_in]], float4 pos_1 [[position]], const uint32_t device* instances_2 [[buffer(0)]], texture2d<float, access::sample> tex0_2 [[texture(0)]], sampler samp_linear_2 [[sampler(1)]], sampler samp_nearest_2 [[sampler(0)]], const GpuTransform_s_0 device* xforms_2 [[buffer(1)]], ViewPush_0 constant* u_view_2 [[buffer(3)]], const GpuClip_s_0 device* clips_2 [[buffer(2)]])
 {
 
-#line 380
+#line 376
     thread KernelContext_0 kernelContext_4;
 
-#line 380
+#line 376
     (&kernelContext_4)->instances_0 = instances_2;
 
-#line 380
+#line 376
     (&kernelContext_4)->tex0_0 = tex0_2;
 
-#line 380
+#line 376
     (&kernelContext_4)->samp_linear_0 = samp_linear_2;
 
-#line 380
+#line 376
     (&kernelContext_4)->samp_nearest_0 = samp_nearest_2;
 
-#line 380
+#line 376
     (&kernelContext_4)->xforms_0 = xforms_2;
 
-#line 380
+#line 376
     (&kernelContext_4)->u_view_0 = u_view_2;
 
-#line 380
+#line 376
     (&kernelContext_4)->clips_0 = clips_2;
-    uint _S130 = _S129.iid_0 * 112U;
+    uint _S131 = _S130.iid_0 * 112U;
+
+#line 377
+    array<float, int(4)> _S132 = { { as_type<float>(instances_2[(_S131)>>2]), as_type<float>(instances_2[(_S131 + 4U)>>2]), as_type<float>(instances_2[(_S131 + 8U)>>2]), as_type<float>(instances_2[(_S131 + 12U)>>2]) } };
+
+#line 377
+    array<float, int(4)> _S133 = { { as_type<float>(instances_2[(_S131 + 16U)>>2]), as_type<float>(instances_2[(_S131 + 20U)>>2]), as_type<float>(instances_2[(_S131 + 24U)>>2]), as_type<float>(instances_2[(_S131 + 28U)>>2]) } };
+
+#line 377
+    array<float, int(4)> _S134 = { { as_type<float>(instances_2[(_S131 + 32U)>>2]), as_type<float>(instances_2[(_S131 + 36U)>>2]), as_type<float>(instances_2[(_S131 + 40U)>>2]), as_type<float>(instances_2[(_S131 + 44U)>>2]) } };
+
+#line 377
+    float _S135 = as_type<float>(instances_2[(_S131 + 48U)>>2]);
+
+#line 377
+    float _S136 = as_type<float>(instances_2[(_S131 + 52U)>>2]);
+
+#line 377
+    float _S137 = as_type<float>(instances_2[(_S131 + 56U)>>2]);
+
+#line 377
+    float _S138 = as_type<float>(instances_2[(_S131 + 60U)>>2]);
+
+#line 377
+    array<float, int(4)> _S139 = { { _S135, _S136, _S137, _S138 } };
+
+#line 377
+    float _S140 = as_type<float>(instances_2[(_S131 + 64U)>>2]);
+
+#line 377
+    float _S141 = as_type<float>(instances_2[(_S131 + 68U)>>2]);
+
+#line 377
+    float _S142 = as_type<float>(instances_2[(_S131 + 72U)>>2]);
+
+#line 377
+    float _S143 = as_type<float>(instances_2[(_S131 + 76U)>>2]);
+
+#line 377
+    array<float, int(4)> _S144 = { { _S140, _S141, _S142, _S143 } };
+
+#line 377
+    array<float, int(4)> _S145 = { { as_type<float>(instances_2[(_S131 + 80U)>>2]), as_type<float>(instances_2[(_S131 + 84U)>>2]), as_type<float>(instances_2[(_S131 + 88U)>>2]), as_type<float>(instances_2[(_S131 + 92U)>>2]) } };
+
+#line 377
+    uint _S146 = as_type<uint>(instances_2[(_S131 + 96U)>>2]);
+
+#line 377
+    uint _S147 = as_type<uint>(instances_2[(_S131 + 100U)>>2]);
+
+#line 377
+    uint _S148 = as_type<uint>(instances_2[(_S131 + 104U)>>2]);
+
+#line 377
+    float _S149 = as_type<float>(instances_2[(_S131 + 108U)>>2]);
+
+    float2 _S150 = pos_1.xy;
+
+#line 379
+    thread GpuQuad_s_0 _S151;
+
+#line 379
+    (&_S151)->box_0 = _S132;
+
+#line 379
+    (&_S151)->radii0_0 = _S133;
+
+#line 379
+    (&_S151)->radii1_0 = _S134;
+
+#line 379
+    (&_S151)->fill_color_0 = _S139;
+
+#line 379
+    (&_S151)->border_color_0 = _S144;
+
+#line 379
+    (&_S151)->border_w_0 = _S145;
+
+#line 379
+    (&_S151)->xform_id_0 = _S146;
+
+#line 379
+    (&_S151)->clip_id_0 = _S147;
+
+#line 379
+    (&_S151)->flags_1 = _S148;
+
+#line 379
+    (&_S151)->_pad_3 = _S149;
+
+#line 379
+    float _S152 = ui_quad_coverage_0(_S146, &_S151, _S130.local_0, _S150, &kernelContext_4);
+
+    float cov_0 = _S152 * ui_rect_coverage_0(float4(((&kernelContext_4)->clips_0+_S130.clip_id_1)->rect_0[int(0)], ((&kernelContext_4)->clips_0+_S130.clip_id_1)->rect_0[int(1)], ((&kernelContext_4)->clips_0+_S130.clip_id_1)->rect_0[int(2)] - ((&kernelContext_4)->clips_0+_S130.clip_id_1)->rect_0[int(0)], ((&kernelContext_4)->clips_0+_S130.clip_id_1)->rect_0[int(3)] - ((&kernelContext_4)->clips_0+_S130.clip_id_1)->rect_0[int(1)]), _S150);
 
 #line 381
-    array<float, int(4)> _S131 = { { as_type<float>(instances_2[(_S130)>>2]), as_type<float>(instances_2[(_S130 + 4U)>>2]), as_type<float>(instances_2[(_S130 + 8U)>>2]), as_type<float>(instances_2[(_S130 + 12U)>>2]) } };
-
-#line 381
-    array<float, int(4)> _S132 = { { as_type<float>(instances_2[(_S130 + 16U)>>2]), as_type<float>(instances_2[(_S130 + 20U)>>2]), as_type<float>(instances_2[(_S130 + 24U)>>2]), as_type<float>(instances_2[(_S130 + 28U)>>2]) } };
-
-#line 381
-    array<float, int(4)> _S133 = { { as_type<float>(instances_2[(_S130 + 32U)>>2]), as_type<float>(instances_2[(_S130 + 36U)>>2]), as_type<float>(instances_2[(_S130 + 40U)>>2]), as_type<float>(instances_2[(_S130 + 44U)>>2]) } };
-
-#line 381
-    float _S134 = as_type<float>(instances_2[(_S130 + 48U)>>2]);
-
-#line 381
-    float _S135 = as_type<float>(instances_2[(_S130 + 52U)>>2]);
-
-#line 381
-    float _S136 = as_type<float>(instances_2[(_S130 + 56U)>>2]);
-
-#line 381
-    float _S137 = as_type<float>(instances_2[(_S130 + 60U)>>2]);
-
-#line 381
-    array<float, int(4)> _S138 = { { _S134, _S135, _S136, _S137 } };
-
-#line 381
-    float _S139 = as_type<float>(instances_2[(_S130 + 64U)>>2]);
-
-#line 381
-    float _S140 = as_type<float>(instances_2[(_S130 + 68U)>>2]);
-
-#line 381
-    float _S141 = as_type<float>(instances_2[(_S130 + 72U)>>2]);
-
-#line 381
-    float _S142 = as_type<float>(instances_2[(_S130 + 76U)>>2]);
-
-#line 381
-    array<float, int(4)> _S143 = { { _S139, _S140, _S141, _S142 } };
-
-#line 381
-    array<float, int(4)> _S144 = { { as_type<float>(instances_2[(_S130 + 80U)>>2]), as_type<float>(instances_2[(_S130 + 84U)>>2]), as_type<float>(instances_2[(_S130 + 88U)>>2]), as_type<float>(instances_2[(_S130 + 92U)>>2]) } };
-
-#line 381
-    uint _S145 = as_type<uint>(instances_2[(_S130 + 96U)>>2]);
-
-#line 381
-    uint _S146 = as_type<uint>(instances_2[(_S130 + 100U)>>2]);
-
-#line 381
-    uint _S147 = as_type<uint>(instances_2[(_S130 + 104U)>>2]);
-
-#line 381
-    float _S148 = as_type<float>(instances_2[(_S130 + 108U)>>2]);
-
-    float2 _S149 = pos_1.xy;
-
-#line 383
-    thread GpuQuad_s_0 _S150;
-
-#line 383
-    (&_S150)->box_0 = _S131;
-
-#line 383
-    (&_S150)->radii0_0 = _S132;
-
-#line 383
-    (&_S150)->radii1_0 = _S133;
-
-#line 383
-    (&_S150)->fill_color_0 = _S138;
-
-#line 383
-    (&_S150)->border_color_0 = _S143;
-
-#line 383
-    (&_S150)->border_w_0 = _S144;
-
-#line 383
-    (&_S150)->xform_id_0 = _S145;
-
-#line 383
-    (&_S150)->clip_id_0 = _S146;
-
-#line 383
-    (&_S150)->flags_1 = _S147;
-
-#line 383
-    (&_S150)->_pad_3 = _S148;
-
-#line 383
-    float _S151 = ui_quad_coverage_0(_S145, &_S150, _S129.local_0, _S149, &kernelContext_4);
-
-    float cov_0 = _S151 * ui_rect_coverage_0(float4(((&kernelContext_4)->clips_0+_S129.clip_id_1)->rect_0[int(0)], ((&kernelContext_4)->clips_0+_S129.clip_id_1)->rect_0[int(1)], ((&kernelContext_4)->clips_0+_S129.clip_id_1)->rect_0[int(2)] - ((&kernelContext_4)->clips_0+_S129.clip_id_1)->rect_0[int(0)], ((&kernelContext_4)->clips_0+_S129.clip_id_1)->rect_0[int(3)] - ((&kernelContext_4)->clips_0+_S129.clip_id_1)->rect_0[int(1)]), _S149);
-
-#line 385
     float4 c_5;
 
 
-    if(uint(int(_S147) & int(1)) != 0U)
+    if(uint(int(_S148) & int(1)) != 0U)
     {
 
-#line 388
-        c_5 = float4(_S139, _S140, _S141, _S142);
+#line 384
+        c_5 = float4(_S140, _S141, _S142, _S143);
 
-#line 388
+#line 384
     }
     else
     {
 
-#line 388
-        c_5 = float4(_S134, _S135, _S136, _S137);
+#line 384
+        c_5 = float4(_S135, _S136, _S137, _S138);
 
-#line 388
+#line 384
     }
 
-#line 388
-    pixelOutput_1 _S152 = { float4(c_5.xyz * float3(cov_0) , c_5.w * cov_0) };
+#line 384
+    pixelOutput_1 _S153 = { float4(c_5.xyz * float3(cov_0) , c_5.w * cov_0) };
 
-    return _S152;
+    return _S153;
 }
 
 
-#line 390
+#line 386
 struct pixelOutput_2
 {
     float4 output_2 [[color(0)]];
 };
 
 
-#line 390
+#line 386
 struct pixelInput_2
 {
     float2 local_1 [[user(TEXCOORD)]];
@@ -1623,222 +1644,222 @@ struct pixelInput_2
 };
 
 
-#line 443
-[[fragment]] pixelOutput_2 ui_image_fragment(pixelInput_2 _S153 [[stage_in]], float4 pos_2 [[position]], const uint32_t device* instances_3 [[buffer(0)]], texture2d<float, access::sample> tex0_3 [[texture(0)]], sampler samp_linear_3 [[sampler(1)]], sampler samp_nearest_3 [[sampler(0)]], const GpuTransform_s_0 device* xforms_3 [[buffer(1)]], ViewPush_0 constant* u_view_3 [[buffer(3)]], const GpuClip_s_0 device* clips_3 [[buffer(2)]])
+#line 439
+[[fragment]] pixelOutput_2 ui_image_fragment(pixelInput_2 _S154 [[stage_in]], float4 pos_2 [[position]], const uint32_t device* instances_3 [[buffer(0)]], texture2d<float, access::sample> tex0_3 [[texture(0)]], sampler samp_linear_3 [[sampler(1)]], sampler samp_nearest_3 [[sampler(0)]], const GpuTransform_s_0 device* xforms_3 [[buffer(1)]], ViewPush_0 constant* u_view_3 [[buffer(3)]], const GpuClip_s_0 device* clips_3 [[buffer(2)]])
 {
 
-#line 443
+#line 439
     thread KernelContext_0 kernelContext_5;
 
-#line 443
+#line 439
     (&kernelContext_5)->instances_0 = instances_3;
 
-#line 443
+#line 439
     (&kernelContext_5)->tex0_0 = tex0_3;
 
-#line 443
+#line 439
     (&kernelContext_5)->samp_linear_0 = samp_linear_3;
 
-#line 443
+#line 439
     (&kernelContext_5)->samp_nearest_0 = samp_nearest_3;
 
-#line 443
+#line 439
     (&kernelContext_5)->xforms_0 = xforms_3;
 
-#line 443
+#line 439
     (&kernelContext_5)->u_view_0 = u_view_3;
 
-#line 443
+#line 439
     (&kernelContext_5)->clips_0 = clips_3;
 
-#line 443
-    const GpuClip_s_0 device* _S154 = clips_3+_S153.clip_id_2;
+#line 439
+    const GpuClip_s_0 device* _S155 = clips_3+_S154.clip_id_2;
 
-    float2 _S155 = float2(9.99999997475242708e-07f, 9.99999997475242708e-07f);
-    float2 _S156 = _S153.src_uv_0.xy;
+    float2 _S156 = float2(9.99999997475242708e-07f, 9.99999997475242708e-07f);
+    float2 _S157 = _S154.src_uv_0.xy;
 
-#line 446
-    float2 _S157 = _S153.src_uv_0.zw - _S156;
+#line 442
+    float2 _S158 = _S154.src_uv_0.zw - _S157;
 
-#line 446
-    thread float2 uv_1 = _S156 + (_S153.local_1 - _S153.box_1.xy) / max(_S153.box_1.zw, _S155) * _S157;
+#line 442
+    thread float2 uv_1 = _S157 + (_S154.local_1 - _S154.box_1.xy) / max(_S154.box_1.zw, _S156) * _S158;
     thread float4 c_6;
-    int _S158 = int(_S153.flags_2);
+    int _S159 = int(_S154.flags_2);
 
-#line 448
-    if(uint(_S158 & int(64)) != 0U)
+#line 444
+    if(uint(_S159 & int(64)) != 0U)
     {
 
-#line 448
-        texture2d<float, access::sample> _S159 = (&kernelContext_5)->tex0_0;
+#line 444
+        texture2d<float, access::sample> _S160 = (&kernelContext_5)->tex0_0;
 
 
         thread uint tw_0;
 
-#line 451
+#line 447
         thread uint th_0;
-        (*((&tw_0)) = (_S159).get_width(0)),(*((&th_0)) = (_S159).get_height(0));
-        float _S160 = float(th_0);
+        (*((&tw_0)) = (_S160).get_width(0)),(*((&th_0)) = (_S160).get_height(0));
+        float _S161 = float(th_0);
 
-#line 453
-        float2 tsize_0 = float2(float(tw_0), _S160);
+#line 449
+        float2 tsize_0 = float2(float(tw_0), _S161);
 
-        thread float2 coord_0 = (pos_2.xy - _S153.rect_dev_0.xy) / max(_S153.rect_dev_0.zw, _S155) * _S157 * tsize_0 + _S156 * tsize_0;
-        if(uint(_S158 & int(16)) != 0U)
+        thread float2 coord_0 = (pos_2.xy - _S154.rect_dev_0.xy) / max(_S154.rect_dev_0.zw, _S156) * _S158 * tsize_0 + _S157 * tsize_0;
+        if(uint(_S159 & int(16)) != 0U)
         {
 
-#line 456
-            coord_0.y = _S160 - coord_0.y;
+#line 452
+            coord_0.y = _S161 - coord_0.y;
 
-#line 456
+#line 452
         }
-        float2 _S161 = clamp(coord_0, _S153.uv_clamp_0.xy * tsize_0, _S153.uv_clamp_0.zw * tsize_0);
+        float2 _S162 = clamp(coord_0, _S154.uv_clamp_0.xy * tsize_0, _S154.uv_clamp_0.zw * tsize_0);
 
-#line 457
-        coord_0 = _S161;
+#line 453
+        coord_0 = _S162;
 
-        int3 _S162 = int3(int2(clamp(floor(_S161), float2(0.0f, 0.0f), tsize_0 - float2(1.0f, 1.0f))), int(0));
+        int3 _S163 = int3(int2(clamp(floor(_S162), float2(0.0f, 0.0f), tsize_0 - float2(1.0f, 1.0f))), int(0));
 
-#line 459
-        c_6 = (((&kernelContext_5)->tex0_0).read(vec<uint,2>(((_S162)).xy), uint(((_S162)).z)));
+#line 455
+        c_6 = (((&kernelContext_5)->tex0_0).read(vec<uint,2>(((_S163)).xy), uint(((_S163)).z)));
 
-#line 448
+#line 444
     }
     else
     {
 
-#line 461
-        if(uint(_S158 & int(16)) != 0U)
+#line 457
+        if(uint(_S159 & int(16)) != 0U)
         {
 
-#line 461
+#line 457
             uv_1.y = 1.0f - uv_1.y;
 
-#line 461
+#line 457
         }
-        uv_1 = clamp(uv_1, _S153.uv_clamp_0.xy, _S153.uv_clamp_0.zw);
+        uv_1 = clamp(uv_1, _S154.uv_clamp_0.xy, _S154.uv_clamp_0.zw);
 
-#line 462
-        float4 _S163;
-        if(uint(_S158 & int(4)) != 0U)
+#line 458
+        float4 _S164;
+        if(uint(_S159 & int(4)) != 0U)
         {
 
-#line 463
-            _S163 = (((&kernelContext_5)->tex0_0).sample(((&kernelContext_5)->samp_linear_0), (uv_1)));
+#line 459
+            _S164 = (((&kernelContext_5)->tex0_0).sample(((&kernelContext_5)->samp_linear_0), (uv_1)));
 
-#line 463
+#line 459
         }
         else
         {
 
-#line 463
-            _S163 = (((&kernelContext_5)->tex0_0).sample(((&kernelContext_5)->samp_nearest_0), (uv_1)));
+#line 459
+            _S164 = (((&kernelContext_5)->tex0_0).sample(((&kernelContext_5)->samp_nearest_0), (uv_1)));
 
-#line 463
+#line 459
         }
 
-#line 463
-        c_6 = _S163;
+#line 459
+        c_6 = _S164;
 
-#line 448
+#line 444
     }
 
-#line 467
-    if(uint(_S158 & int(2)) != 0U)
+#line 463
+    if(uint(_S159 & int(2)) != 0U)
     {
 
-#line 467
+#line 463
         c_6.w = 1.0f;
 
-#line 467
+#line 463
     }
-    if(uint(_S158 & int(1)) != 0U)
+    if(uint(_S159 & int(1)) != 0U)
     {
 
-#line 468
+#line 464
         c_6.xyz = c_6.xyz * float3(c_6.w) ;
 
-#line 468
+#line 464
     }
-    if(uint(_S158 & int(32)) != 0U)
+    if(uint(_S159 & int(32)) != 0U)
     {
 
-#line 469
+#line 465
         c_6.xyz = c_6.zyx;
 
-#line 469
+#line 465
     }
-    float2 _S164 = pos_2.xy;
+    float2 _S165 = pos_2.xy;
 
-#line 470
-    pixelOutput_2 _S165 = { c_6 * _S153.tint_0 * float4((ui_rect_coverage_0(_S153.rect_dev_0, _S164) * ui_rect_coverage_0(float4(_S154->rect_0[int(0)], _S154->rect_0[int(1)], _S154->rect_0[int(2)] - _S154->rect_0[int(0)], _S154->rect_0[int(3)] - _S154->rect_0[int(1)]), _S164)))  };
+#line 466
+    pixelOutput_2 _S166 = { c_6 * _S154.tint_0 * float4((ui_rect_coverage_0(_S154.rect_dev_0, _S165) * ui_rect_coverage_0(float4(_S155->rect_0[int(0)], _S155->rect_0[int(1)], _S155->rect_0[int(2)] - _S155->rect_0[int(0)], _S155->rect_0[int(3)] - _S155->rect_0[int(1)]), _S165)))  };
 
 
-    return _S165;
+    return _S166;
 }
 
 
-#line 473
-float2 ui_xform_point_0(uint _S166, float2 _S167, KernelContext_0 thread* kernelContext_6)
+#line 469
+float2 ui_xform_point_0(uint _S167, float2 _S168, KernelContext_0 thread* kernelContext_6)
 {
 
-#line 473
-    const GpuTransform_s_0 device* _S168 = kernelContext_6->xforms_0+_S166;
+#line 469
+    const GpuTransform_s_0 device* _S169 = kernelContext_6->xforms_0+_S167;
 
-#line 100
-    float _S169 = _S167.x;
+#line 96
+    float _S170 = _S168.x;
 
-#line 100
-    float _S170 = _S167.y;
+#line 96
+    float _S171 = _S168.y;
 
-#line 100
-    return float2(_S168->m_0[int(0)] * _S169 + _S168->m_0[int(2)] * _S170 + _S168->t_0[int(0)], _S168->m_0[int(1)] * _S169 + _S168->m_0[int(3)] * _S170 + _S168->t_0[int(1)]);
+#line 96
+    return float2(_S169->m_0[int(0)] * _S170 + _S169->m_0[int(2)] * _S171 + _S169->t_0[int(0)], _S169->m_0[int(1)] * _S170 + _S169->m_0[int(3)] * _S171 + _S169->t_0[int(1)]);
 }
 
 
-#line 100
-float2 ui_xform_inverse_0(uint _S171, float2 _S172, KernelContext_0 thread* kernelContext_7)
+#line 96
+float2 ui_xform_inverse_0(uint _S172, float2 _S173, KernelContext_0 thread* kernelContext_7)
 {
 
-#line 100
-    const GpuTransform_s_0 device* _S173 = kernelContext_7->xforms_0+_S171;
+#line 96
+    const GpuTransform_s_0 device* _S174 = kernelContext_7->xforms_0+_S172;
 
-#line 100
-    array<float, int(4)> _S174 = _S173->m_0;
+#line 96
+    array<float, int(4)> _S175 = _S174->m_0;
 
-#line 114
-    float det_0 = _S173->m_0[int(0)] * _S173->m_0[int(3)] - _S173->m_0[int(1)] * _S173->m_0[int(2)];
+#line 110
+    float det_0 = _S174->m_0[int(0)] * _S174->m_0[int(3)] - _S174->m_0[int(1)] * _S174->m_0[int(2)];
 
-#line 114
+#line 110
     float det_1;
     if((fabs(det_0)) < 9.99999968265522539e-21f)
     {
 
-#line 115
+#line 111
         det_1 = 9.99999968265522539e-21f;
 
-#line 115
+#line 111
     }
     else
     {
 
-#line 115
+#line 111
         det_1 = det_0;
 
-#line 115
+#line 111
     }
-    float2 q_2 = _S172 - float2(_S173->t_0[int(0)], _S173->t_0[int(1)]);
-    float _S175 = q_2.x;
+    float2 q_2 = _S173 - float2(_S174->t_0[int(0)], _S174->t_0[int(1)]);
+    float _S176 = q_2.x;
 
-#line 117
-    float _S176 = q_2.y;
+#line 113
+    float _S177 = q_2.y;
 
-#line 117
-    return float2((_S174[int(3)] * _S175 - _S174[int(2)] * _S176) / det_1, (- _S174[int(1)] * _S175 + _S174[int(0)] * _S176) / det_1);
+#line 113
+    return float2((_S175[int(3)] * _S176 - _S175[int(2)] * _S177) / det_1, (- _S175[int(1)] * _S176 + _S175[int(0)] * _S177) / det_1);
 }
 
 
-#line 117
+#line 113
 struct quad_vertex_Result_0
 {
     float4 pos_3 [[position]];
@@ -1883,61 +1904,40 @@ struct QuadOut_0
     (&kernelContext_8)->clips_0 = clips_4;
 
 #line 53
-    float _S177 = as_type<float>(instances_4[(0U)>>2]);
+    float _S178 = as_type<float>(instances_4[(0U)>>2]);
 
 #line 53
-    float _S178 = as_type<float>(instances_4[(4U)>>2]);
+    float _S179 = as_type<float>(instances_4[(4U)>>2]);
 
 #line 53
-    float _S179 = as_type<float>(instances_4[(16U)>>2]);
+    float _S180 = as_type<float>(instances_4[(16U)>>2]);
 
 #line 53
-    float _S180 = as_type<float>(instances_4[(20U)>>2]);
+    float _S181 = as_type<float>(instances_4[(20U)>>2]);
 
 #line 53
-    float _S181 = as_type<float>(instances_4[(48U)>>2]);
+    float _S182 = as_type<float>(instances_4[(48U)>>2]);
 
 #line 53
-    float _S182 = as_type<float>(instances_4[(52U)>>2]);
+    float _S183 = as_type<float>(instances_4[(52U)>>2]);
 
 #line 53
-    float _S183 = as_type<float>(instances_4[(68U)>>2]);
+    float _S184 = as_type<float>(instances_4[(68U)>>2]);
 
 #line 53
-    float _S184 = as_type<float>(instances_4[(72U)>>2]);
+    float _S185 = as_type<float>(instances_4[(72U)>>2]);
 
 #line 53
-    float _S185 = as_type<float>(instances_4[(80U)>>2]);
+    float _S186 = as_type<float>(instances_4[(80U)>>2]);
 
 #line 53
-    float _S186 = as_type<float>(instances_4[(84U)>>2]);
+    float _S187 = as_type<float>(instances_4[(84U)>>2]);
 
 #line 53
-    float _S187;
-
-#line 61
-    if((vid_0 & 1U) != 0U)
-    {
-
-#line 61
-        _S187 = 1.0f;
-
-#line 61
-    }
-    else
-    {
-
-#line 61
-        _S187 = 0.0f;
-
-#line 61
-    }
-
-#line 61
     float _S188;
 
 #line 61
-    if((vid_0 & 2U) != 0U)
+    if((vid_0 & 1U) != 0U)
     {
 
 #line 61
@@ -1955,29 +1955,50 @@ struct QuadOut_0
     }
 
 #line 61
-    float2 c_7 = float2(_S187, _S188);
-    float _S189 = _S187 * _S183;
+    float _S189;
+
+#line 61
+    if((vid_0 & 2U) != 0U)
+    {
+
+#line 61
+        _S189 = 1.0f;
+
+#line 61
+    }
+    else
+    {
+
+#line 61
+        _S189 = 0.0f;
+
+#line 61
+    }
+
+#line 61
+    float2 c_7 = float2(_S188, _S189);
+    float _S190 = _S188 * _S184;
 
 #line 62
-    float _S190 = _S188 * _S184;
+    float _S191 = _S189 * _S185;
 
 
     thread QuadOut_0 o_2;
-    (&o_2)->pos_4 = float4((_S177 * _S189 + _S179 * _S190 + _S181) / _S185 * 2.0f - 1.0f, 1.0f - (_S178 * _S189 + _S180 * _S190 + _S182) / _S186 * 2.0f, 0.0f, 1.0f);
+    (&o_2)->pos_4 = float4((_S178 * _S190 + _S180 * _S191 + _S182) / _S186 * 2.0f - 1.0f, 1.0f - (_S179 * _S190 + _S181 * _S191 + _S183) / _S187 * 2.0f, 0.0f, 1.0f);
     (&o_2)->uv_3 = c_7;
-    QuadOut_0 _S191 = o_2;
+    QuadOut_0 _S192 = o_2;
 
 #line 68
-    thread quad_vertex_Result_0 _S192;
+    thread quad_vertex_Result_0 _S193;
 
 #line 68
-    (&_S192)->pos_3 = _S191.pos_4;
+    (&_S193)->pos_3 = _S192.pos_4;
 
 #line 68
-    (&_S192)->uv_2 = _S191.uv_3;
+    (&_S193)->uv_2 = _S192.uv_3;
 
 #line 68
-    return _S192;
+    return _S193;
 }
 
 
@@ -1991,7 +2012,7 @@ struct ui_quad_vertex_Result_0
 };
 
 
-#line 347
+#line 343
 struct UiQuadOut_0
 {
     float4 pos_6;
@@ -2001,179 +2022,179 @@ struct UiQuadOut_0
 };
 
 
-#line 347
+#line 343
 [[vertex]] ui_quad_vertex_Result_0 ui_quad_vertex(uint vid_1 [[vertex_id]], uint iid_3 [[instance_id]], uint base_instance_0 [[base_instance]], const uint32_t device* instances_5 [[buffer(0)]], texture2d<float, access::sample> tex0_5 [[texture(0)]], sampler samp_linear_5 [[sampler(1)]], sampler samp_nearest_5 [[sampler(0)]], const GpuTransform_s_0 device* xforms_5 [[buffer(1)]], ViewPush_0 constant* u_view_5 [[buffer(3)]], const GpuClip_s_0 device* clips_5 [[buffer(2)]])
 {
 
-#line 347
+#line 343
     thread KernelContext_0 kernelContext_9;
 
-#line 347
+#line 343
     (&kernelContext_9)->instances_0 = instances_5;
 
-#line 347
+#line 343
     (&kernelContext_9)->tex0_0 = tex0_5;
 
-#line 347
+#line 343
     (&kernelContext_9)->samp_linear_0 = samp_linear_5;
 
-#line 347
+#line 343
     (&kernelContext_9)->samp_nearest_0 = samp_nearest_5;
 
-#line 347
+#line 343
     (&kernelContext_9)->xforms_0 = xforms_5;
 
-#line 347
+#line 343
     (&kernelContext_9)->u_view_0 = u_view_5;
 
-#line 347
+#line 343
     (&kernelContext_9)->clips_0 = clips_5;
 
-#line 347
-    uint _S193 = iid_3 - base_instance_0;
+#line 343
+    uint _S194 = iid_3 - base_instance_0;
 
-#line 356
-    uint _S194 = _S193 * 112U;
+#line 352
+    uint _S195 = _S194 * 112U;
 
-#line 356
-    float _S195 = as_type<float>(instances_5[(_S194 + 8U)>>2]);
+#line 352
+    float _S196 = as_type<float>(instances_5[(_S195 + 8U)>>2]);
 
-#line 356
-    float _S196 = as_type<float>(instances_5[(_S194 + 12U)>>2]);
+#line 352
+    float _S197 = as_type<float>(instances_5[(_S195 + 12U)>>2]);
 
-#line 356
-    uint _S197 = as_type<uint>(instances_5[(_S194 + 96U)>>2]);
+#line 352
+    uint _S198 = as_type<uint>(instances_5[(_S195 + 96U)>>2]);
 
-#line 356
-    uint _S198 = as_type<uint>(instances_5[(_S194 + 100U)>>2]);
+#line 352
+    uint _S199 = as_type<uint>(instances_5[(_S195 + 100U)>>2]);
 
-    float2 origin_0 = float2(as_type<float>(instances_5[(_S194)>>2]), as_type<float>(instances_5[(_S194 + 4U)>>2]));
-    float2 size_1 = float2(_S195, _S196);
+    float2 origin_0 = float2(as_type<float>(instances_5[(_S195)>>2]), as_type<float>(instances_5[(_S195 + 4U)>>2]));
+    float2 size_1 = float2(_S196, _S197);
 
-#line 359
-    float2 _S199 = ui_xform_point_0(_S197, origin_0, &kernelContext_9);
+#line 355
+    float2 _S200 = ui_xform_point_0(_S198, origin_0, &kernelContext_9);
 
-#line 359
-    float2 _S200 = ui_xform_point_0(_S197, origin_0 + float2(_S195, 0.0f), &kernelContext_9);
+#line 355
+    float2 _S201 = ui_xform_point_0(_S198, origin_0 + float2(_S196, 0.0f), &kernelContext_9);
 
-#line 359
-    float2 _S201 = ui_xform_point_0(_S197, origin_0 + float2(0.0f, _S196), &kernelContext_9);
+#line 355
+    float2 _S202 = ui_xform_point_0(_S198, origin_0 + float2(0.0f, _S197), &kernelContext_9);
 
-#line 359
-    float2 _S202 = ui_xform_point_0(_S197, origin_0 + size_1, &kernelContext_9);
+#line 355
+    float2 _S203 = ui_xform_point_0(_S198, origin_0 + size_1, &kernelContext_9);
 
-#line 364
-    float2 _S203 = min(min(_S199, _S200), min(_S201, _S202));
-    float2 _S204 = max(max(_S199, _S200), max(_S201, _S202));
+#line 360
+    float2 _S204 = min(min(_S200, _S201), min(_S202, _S203));
+    float2 _S205 = max(max(_S200, _S201), max(_S202, _S203));
 
-#line 365
-    float _S205;
+#line 361
+    float _S206;
 
 
     if((vid_1 & 1U) != 0U)
     {
 
-#line 368
-        _S205 = 1.0f;
+#line 364
+        _S206 = 1.0f;
 
-#line 368
+#line 364
     }
     else
     {
 
-#line 368
-        _S205 = 0.0f;
+#line 364
+        _S206 = 0.0f;
 
-#line 368
+#line 364
     }
 
-#line 368
-    float _S206;
+#line 364
+    float _S207;
 
-#line 368
+#line 364
     if((vid_1 & 2U) != 0U)
     {
 
-#line 368
-        _S206 = 1.0f;
+#line 364
+        _S207 = 1.0f;
 
-#line 368
+#line 364
     }
     else
     {
 
-#line 368
-        _S206 = 0.0f;
+#line 364
+        _S207 = 0.0f;
 
-#line 368
-    }
-    if(_S205 > 0.5f)
-    {
-
-#line 369
-        _S205 = _S204.x + 1.5f;
-
-#line 369
-    }
-    else
-    {
-
-#line 369
-        _S205 = _S203.x - 1.5f;
-
-#line 369
+#line 364
     }
     if(_S206 > 0.5f)
     {
 
-#line 370
-        _S206 = _S204.y + 1.5f;
+#line 365
+        _S206 = _S205.x + 1.5f;
 
-#line 370
+#line 365
     }
     else
     {
 
-#line 370
-        _S206 = _S203.y - 1.5f;
+#line 365
+        _S206 = _S204.x - 1.5f;
 
-#line 370
+#line 365
+    }
+    if(_S207 > 0.5f)
+    {
+
+#line 366
+        _S207 = _S205.y + 1.5f;
+
+#line 366
+    }
+    else
+    {
+
+#line 366
+        _S207 = _S204.y - 1.5f;
+
+#line 366
     }
 
-#line 369
-    float2 p_2 = float2(_S205, _S206);
+#line 365
+    float2 p_2 = float2(_S206, _S207);
 
     thread UiQuadOut_0 o_3;
-    (&o_3)->pos_6 = float4(_S205 / (&kernelContext_9)->u_view_0->view_0.x * 2.0f - 1.0f, 1.0f - _S206 / (&kernelContext_9)->u_view_0->view_0.y * 2.0f, 0.0f, 1.0f);
+    (&o_3)->pos_6 = float4(_S206 / (&kernelContext_9)->u_view_0->view_0.x * 2.0f - 1.0f, 1.0f - _S207 / (&kernelContext_9)->u_view_0->view_0.y * 2.0f, 0.0f, 1.0f);
+
+#line 368
+    float2 _S208 = ui_xform_inverse_0(_S198, p_2, &kernelContext_9);
+    (&o_3)->local_3 = _S208;
+    (&o_3)->iid_2 = _S194;
+    (&o_3)->clip_id_4 = _S199;
+    UiQuadOut_0 _S209 = o_3;
 
 #line 372
-    float2 _S207 = ui_xform_inverse_0(_S197, p_2, &kernelContext_9);
-    (&o_3)->local_3 = _S207;
-    (&o_3)->iid_2 = _S193;
-    (&o_3)->clip_id_4 = _S198;
-    UiQuadOut_0 _S208 = o_3;
+    thread ui_quad_vertex_Result_0 _S210;
 
-#line 376
-    thread ui_quad_vertex_Result_0 _S209;
+#line 372
+    (&_S210)->pos_5 = _S209.pos_6;
 
-#line 376
-    (&_S209)->pos_5 = _S208.pos_6;
+#line 372
+    (&_S210)->local_2 = _S209.local_3;
 
-#line 376
-    (&_S209)->local_2 = _S208.local_3;
+#line 372
+    (&_S210)->iid_1 = _S209.iid_2;
 
-#line 376
-    (&_S209)->iid_1 = _S208.iid_2;
+#line 372
+    (&_S210)->clip_id_3 = _S209.clip_id_4;
 
-#line 376
-    (&_S209)->clip_id_3 = _S208.clip_id_4;
-
-#line 376
-    return _S209;
+#line 372
+    return _S210;
 }
 
 
-#line 376
+#line 372
 struct ui_image_vertex_Result_0
 {
     float4 pos_7 [[position]];
@@ -2188,7 +2209,7 @@ struct ui_image_vertex_Result_0
 };
 
 
-#line 396
+#line 392
 struct UiImageOut_0
 {
     float4 pos_8;
@@ -2203,246 +2224,246 @@ struct UiImageOut_0
 };
 
 
-#line 396
+#line 392
 [[vertex]] ui_image_vertex_Result_0 ui_image_vertex(uint vid_2 [[vertex_id]], uint iid_4 [[instance_id]], uint base_instance_1 [[base_instance]], const uint32_t device* instances_6 [[buffer(0)]], texture2d<float, access::sample> tex0_6 [[texture(0)]], sampler samp_linear_6 [[sampler(1)]], sampler samp_nearest_6 [[sampler(0)]], const GpuTransform_s_0 device* xforms_6 [[buffer(1)]], ViewPush_0 constant* u_view_6 [[buffer(3)]], const GpuClip_s_0 device* clips_6 [[buffer(2)]])
 {
 
-#line 396
+#line 392
     thread KernelContext_0 kernelContext_10;
 
-#line 396
+#line 392
     (&kernelContext_10)->instances_0 = instances_6;
 
-#line 396
+#line 392
     (&kernelContext_10)->tex0_0 = tex0_6;
 
-#line 396
+#line 392
     (&kernelContext_10)->samp_linear_0 = samp_linear_6;
 
-#line 396
+#line 392
     (&kernelContext_10)->samp_nearest_0 = samp_nearest_6;
 
-#line 396
+#line 392
     (&kernelContext_10)->xforms_0 = xforms_6;
 
-#line 396
+#line 392
     (&kernelContext_10)->u_view_0 = u_view_6;
 
-#line 396
+#line 392
     (&kernelContext_10)->clips_0 = clips_6;
 
-#line 410
-    uint _S210 = (iid_4 - base_instance_1) * 80U;
+#line 406
+    uint _S211 = (iid_4 - base_instance_1) * 80U;
 
-#line 410
-    float _S211 = as_type<float>(instances_6[(_S210)>>2]);
+#line 406
+    float _S212 = as_type<float>(instances_6[(_S211)>>2]);
 
-#line 410
-    float _S212 = as_type<float>(instances_6[(_S210 + 4U)>>2]);
+#line 406
+    float _S213 = as_type<float>(instances_6[(_S211 + 4U)>>2]);
 
-#line 410
-    float _S213 = as_type<float>(instances_6[(_S210 + 8U)>>2]);
+#line 406
+    float _S214 = as_type<float>(instances_6[(_S211 + 8U)>>2]);
 
-#line 410
-    float _S214 = as_type<float>(instances_6[(_S210 + 12U)>>2]);
+#line 406
+    float _S215 = as_type<float>(instances_6[(_S211 + 12U)>>2]);
 
-#line 410
-    float _S215 = as_type<float>(instances_6[(_S210 + 16U)>>2]);
+#line 406
+    float _S216 = as_type<float>(instances_6[(_S211 + 16U)>>2]);
 
-#line 410
-    float _S216 = as_type<float>(instances_6[(_S210 + 20U)>>2]);
+#line 406
+    float _S217 = as_type<float>(instances_6[(_S211 + 20U)>>2]);
 
-#line 410
-    float _S217 = as_type<float>(instances_6[(_S210 + 24U)>>2]);
+#line 406
+    float _S218 = as_type<float>(instances_6[(_S211 + 24U)>>2]);
 
-#line 410
-    float _S218 = as_type<float>(instances_6[(_S210 + 28U)>>2]);
+#line 406
+    float _S219 = as_type<float>(instances_6[(_S211 + 28U)>>2]);
 
-#line 410
-    float _S219 = as_type<float>(instances_6[(_S210 + 32U)>>2]);
+#line 406
+    float _S220 = as_type<float>(instances_6[(_S211 + 32U)>>2]);
 
-#line 410
-    float _S220 = as_type<float>(instances_6[(_S210 + 36U)>>2]);
+#line 406
+    float _S221 = as_type<float>(instances_6[(_S211 + 36U)>>2]);
 
-#line 410
-    float _S221 = as_type<float>(instances_6[(_S210 + 40U)>>2]);
+#line 406
+    float _S222 = as_type<float>(instances_6[(_S211 + 40U)>>2]);
 
-#line 410
-    float _S222 = as_type<float>(instances_6[(_S210 + 44U)>>2]);
+#line 406
+    float _S223 = as_type<float>(instances_6[(_S211 + 44U)>>2]);
 
-#line 410
-    float _S223 = as_type<float>(instances_6[(_S210 + 48U)>>2]);
+#line 406
+    float _S224 = as_type<float>(instances_6[(_S211 + 48U)>>2]);
 
-#line 410
-    float _S224 = as_type<float>(instances_6[(_S210 + 52U)>>2]);
+#line 406
+    float _S225 = as_type<float>(instances_6[(_S211 + 52U)>>2]);
 
-#line 410
-    float _S225 = as_type<float>(instances_6[(_S210 + 56U)>>2]);
+#line 406
+    float _S226 = as_type<float>(instances_6[(_S211 + 56U)>>2]);
 
-#line 410
-    float _S226 = as_type<float>(instances_6[(_S210 + 60U)>>2]);
+#line 406
+    float _S227 = as_type<float>(instances_6[(_S211 + 60U)>>2]);
 
-#line 410
-    uint _S227 = as_type<uint>(instances_6[(_S210 + 68U)>>2]);
+#line 406
+    uint _S228 = as_type<uint>(instances_6[(_S211 + 68U)>>2]);
 
-#line 410
-    uint _S228 = as_type<uint>(instances_6[(_S210 + 72U)>>2]);
+#line 406
+    uint _S229 = as_type<uint>(instances_6[(_S211 + 72U)>>2]);
 
-#line 410
-    uint _S229 = as_type<uint>(instances_6[(_S210 + 76U)>>2]);
+#line 406
+    uint _S230 = as_type<uint>(instances_6[(_S211 + 76U)>>2]);
 
-#line 410
-    const GpuTransform_s_0 device* _S230 = xforms_6+_S227;
+#line 406
+    const GpuTransform_s_0 device* _S231 = xforms_6+_S228;
 
-    float2 origin_1 = float2(_S211, _S212);
-    float2 size_2 = float2(_S213, _S214);
+    float2 origin_1 = float2(_S212, _S213);
+    float2 size_2 = float2(_S214, _S215);
 
-#line 413
-    float2 _S231 = ui_xform_point_0(_S227, origin_1, &kernelContext_10);
+#line 409
+    float2 _S232 = ui_xform_point_0(_S228, origin_1, &kernelContext_10);
 
-#line 413
-    float2 _S232 = ui_xform_point_0(_S227, origin_1 + float2(_S213, 0.0f), &kernelContext_10);
+#line 409
+    float2 _S233 = ui_xform_point_0(_S228, origin_1 + float2(_S214, 0.0f), &kernelContext_10);
 
-#line 413
-    float2 _S233 = ui_xform_point_0(_S227, origin_1 + float2(0.0f, _S214), &kernelContext_10);
+#line 409
+    float2 _S234 = ui_xform_point_0(_S228, origin_1 + float2(0.0f, _S215), &kernelContext_10);
 
-#line 413
-    float2 _S234 = ui_xform_point_0(_S227, origin_1 + size_2, &kernelContext_10);
+#line 409
+    float2 _S235 = ui_xform_point_0(_S228, origin_1 + size_2, &kernelContext_10);
 
-#line 418
-    float2 _S235 = min(min(_S231, _S232), min(_S233, _S234));
-    float2 _S236 = max(max(_S231, _S232), max(_S233, _S234));
+#line 414
+    float2 _S236 = min(min(_S232, _S233), min(_S234, _S235));
+    float2 _S237 = max(max(_S232, _S233), max(_S234, _S235));
 
-#line 419
-    float _S237;
+#line 415
+    float _S238;
 
 
     if((vid_2 & 1U) != 0U)
     {
 
-#line 422
-        _S237 = 1.0f;
+#line 418
+        _S238 = 1.0f;
 
-#line 422
+#line 418
     }
     else
     {
 
-#line 422
-        _S237 = 0.0f;
+#line 418
+        _S238 = 0.0f;
 
-#line 422
+#line 418
     }
 
-#line 422
-    float _S238;
+#line 418
+    float _S239;
 
-#line 422
+#line 418
     if((vid_2 & 2U) != 0U)
     {
 
-#line 422
-        _S238 = 1.0f;
+#line 418
+        _S239 = 1.0f;
 
-#line 422
+#line 418
     }
     else
     {
 
-#line 422
-        _S238 = 0.0f;
+#line 418
+        _S239 = 0.0f;
 
-#line 422
-    }
-    if(_S237 > 0.5f)
-    {
-
-#line 423
-        _S237 = _S236.x + 1.5f;
-
-#line 423
-    }
-    else
-    {
-
-#line 423
-        _S237 = _S235.x - 1.5f;
-
-#line 423
+#line 418
     }
     if(_S238 > 0.5f)
     {
 
-#line 424
-        _S238 = _S236.y + 1.5f;
+#line 419
+        _S238 = _S237.x + 1.5f;
 
-#line 424
+#line 419
     }
     else
     {
 
-#line 424
-        _S238 = _S235.y - 1.5f;
+#line 419
+        _S238 = _S236.x - 1.5f;
 
-#line 424
+#line 419
+    }
+    if(_S239 > 0.5f)
+    {
+
+#line 420
+        _S239 = _S237.y + 1.5f;
+
+#line 420
+    }
+    else
+    {
+
+#line 420
+        _S239 = _S236.y - 1.5f;
+
+#line 420
     }
 
-#line 423
-    float2 d_6 = float2(_S237, _S238);
+#line 419
+    float2 d_6 = float2(_S238, _S239);
 
     thread UiImageOut_0 o_4;
-    (&o_4)->pos_8 = float4(_S237 / (&kernelContext_10)->u_view_0->view_0.x * 2.0f - 1.0f, 1.0f - _S238 / (&kernelContext_10)->u_view_0->view_0.y * 2.0f, 0.0f, 1.0f);
+    (&o_4)->pos_8 = float4(_S238 / (&kernelContext_10)->u_view_0->view_0.x * 2.0f - 1.0f, 1.0f - _S239 / (&kernelContext_10)->u_view_0->view_0.y * 2.0f, 0.0f, 1.0f);
 
 
-    float det_2 = _S230->m_0[int(0)] * _S230->m_0[int(3)] - _S230->m_0[int(1)] * _S230->m_0[int(2)];
-    float2 q_3 = d_6 - float2(_S230->t_0[int(0)], _S230->t_0[int(1)]);
-    float _S239 = q_3.x;
+    float det_2 = _S231->m_0[int(0)] * _S231->m_0[int(3)] - _S231->m_0[int(1)] * _S231->m_0[int(2)];
+    float2 q_3 = d_6 - float2(_S231->t_0[int(0)], _S231->t_0[int(1)]);
+    float _S240 = q_3.x;
 
-#line 431
-    float _S240 = q_3.y;
+#line 427
+    float _S241 = q_3.y;
 
-#line 431
-    (&o_4)->local_5 = float2((_S230->m_0[int(3)] * _S239 - _S230->m_0[int(2)] * _S240) / det_2, (- _S230->m_0[int(1)] * _S239 + _S230->m_0[int(0)] * _S240) / det_2);
-    (&o_4)->rect_dev_2 = float4(_S235, _S236 - _S235);
-    (&o_4)->box_3 = float4(_S211, _S212, _S213, _S214);
-    (&o_4)->src_uv_2 = float4(_S215, _S216, _S217, _S218);
-    (&o_4)->uv_clamp_2 = float4(_S219, _S220, _S221, _S222);
-    (&o_4)->tint_2 = float4(_S223, _S224, _S225, _S226);
-    (&o_4)->clip_id_6 = _S228;
-    (&o_4)->flags_4 = _S229;
-    UiImageOut_0 _S241 = o_4;
+#line 427
+    (&o_4)->local_5 = float2((_S231->m_0[int(3)] * _S240 - _S231->m_0[int(2)] * _S241) / det_2, (- _S231->m_0[int(1)] * _S240 + _S231->m_0[int(0)] * _S241) / det_2);
+    (&o_4)->rect_dev_2 = float4(_S236, _S237 - _S236);
+    (&o_4)->box_3 = float4(_S212, _S213, _S214, _S215);
+    (&o_4)->src_uv_2 = float4(_S216, _S217, _S218, _S219);
+    (&o_4)->uv_clamp_2 = float4(_S220, _S221, _S222, _S223);
+    (&o_4)->tint_2 = float4(_S224, _S225, _S226, _S227);
+    (&o_4)->clip_id_6 = _S229;
+    (&o_4)->flags_4 = _S230;
+    UiImageOut_0 _S242 = o_4;
 
-#line 439
-    thread ui_image_vertex_Result_0 _S242;
+#line 435
+    thread ui_image_vertex_Result_0 _S243;
 
-#line 439
-    (&_S242)->pos_7 = _S241.pos_8;
+#line 435
+    (&_S243)->pos_7 = _S242.pos_8;
 
-#line 439
-    (&_S242)->local_4 = _S241.local_5;
+#line 435
+    (&_S243)->local_4 = _S242.local_5;
 
-#line 439
-    (&_S242)->rect_dev_1 = _S241.rect_dev_2;
+#line 435
+    (&_S243)->rect_dev_1 = _S242.rect_dev_2;
 
-#line 439
-    (&_S242)->box_2 = _S241.box_3;
+#line 435
+    (&_S243)->box_2 = _S242.box_3;
 
-#line 439
-    (&_S242)->src_uv_1 = _S241.src_uv_2;
+#line 435
+    (&_S243)->src_uv_1 = _S242.src_uv_2;
 
-#line 439
-    (&_S242)->uv_clamp_1 = _S241.uv_clamp_2;
+#line 435
+    (&_S243)->uv_clamp_1 = _S242.uv_clamp_2;
 
-#line 439
-    (&_S242)->tint_1 = _S241.tint_2;
+#line 435
+    (&_S243)->tint_1 = _S242.tint_2;
 
-#line 439
-    (&_S242)->clip_id_5 = _S241.clip_id_6;
+#line 435
+    (&_S243)->clip_id_5 = _S242.clip_id_6;
 
-#line 439
-    (&_S242)->flags_3 = _S241.flags_4;
+#line 435
+    (&_S243)->flags_3 = _S242.flags_4;
 
-#line 439
-    return _S242;
+#line 435
+    return _S243;
 }
 

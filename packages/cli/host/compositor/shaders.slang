@@ -79,16 +79,12 @@ float4 quad_fragment(QuadOut in) : SV_Target {
   }
   uint f = (uint)u.flags.x;
   // A quad that scales or turns its texels filters between them (MT_SAMPLE_LINEAR).
-  float4 s = (f & 4u) != 0u ? tex0.Sample(samp_linear, in.uv) : tex0.Sample(samp_nearest, in.uv);
-  // A single-channel texture (a mask or a coverage page) samples as its red channel, as the old
-  // texture2d<float> did on Metal.
-  float c = s.r;
-  float a = 1.0f;
+  float4 c = (f & 4u) != 0u ? tex0.Sample(samp_linear, in.uv) : tex0.Sample(samp_nearest, in.uv);
   // A WebGL buffer holds straight colour (MT_SAMPLE_PREMULTIPLY), and one without `alpha` is
   // opaque whatever its alpha channel says (MT_SAMPLE_OPAQUE).
-  if ((f & 2u) != 0u) a = 1.0f;
-  if ((f & 1u) != 0u) c *= a;
-  return float4(c * u.tint.r, c * u.tint.g, c * u.tint.b, a * u.tint.a) * u.params.x;
+  if ((f & 2u) != 0u) c.a = 1.0f;
+  if ((f & 1u) != 0u) c.rgb *= c.a;
+  return float4(c.rgb * u.tint.rgb, c.a * u.tint.a) * u.params.x;
 }
 
 // ---------------------------------------------------------------------------
