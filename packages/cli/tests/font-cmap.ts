@@ -133,6 +133,10 @@ check("a subtable length before its groups still renders the font", widths.short
 // glyph rather than as whichever glyphs the bad offsets would name.
 check("a group count past the table names no glyphs", Math.abs(widths.groups - missing) < 0.05,
   `groups ${widths.groups}, missing glyph ${missing.toFixed(2)}`);
+// The sanitizer trusts neither the group count nor a length that stops before the groups, so a
+// subtable short of its own array draws the missing glyph as well.
+check("a subtable length before its groups names no glyphs", Math.abs(widths.short - missing) < 0.05,
+  `short ${widths.short}, missing glyph ${missing.toFixed(2)}`);
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);
