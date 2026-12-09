@@ -3606,7 +3606,10 @@ function paintOutline(el: Node, x: number, y: number, opacity: number): void {
   const c = el.sv[P.P_OUTLINE_COLOR];
   const color = withOpacity(c < 0 ? el.sv[P.P_COLOR] : c, opacity);
   if (style === P.OLS_AUTO) {
-    hostFillRing(X - 1, Y - 1, W + 2, H + 2, 6, t + 2, withOpacity(systemFocusRingColor(), opacity));
+    // `outline-style: auto` takes the platform's wider halo shape, but its colour is the author's
+    // `outline-color` when the page gives one; the focus ring's own colour is only the default.
+    const ring = c < 0 ? systemFocusRingColor() : c;
+    hostFillRing(X - 1, Y - 1, W + 2, H + 2, 6, t + 2, withOpacity(ring, opacity));
     return;
   }
   const drawn = style + 1;
