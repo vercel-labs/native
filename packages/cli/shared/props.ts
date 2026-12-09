@@ -1342,6 +1342,8 @@ const UNITS: readonly string[] = [
   "wide",
   "stretch",
   "legacy",
+  "thin",
+  "thick",
 ];
 
 /** Each unit key's id. Ids are positions, so a new unit inserts a line here. */
@@ -1380,6 +1382,8 @@ export const U_MAX_CONTENT = unit("max-content");
 export const U_FIT_CONTENT = unit("fit-content"); // max-content squeezed into the space available
 export const U_STRETCH = unit("stretch"); // the fill-available sizing keyword (and -webkit-fill-available)
 export const U_MEDIUM = unit("medium"); // font-size: medium, whose px size depends on the font family
+export const U_THIN = unit("thin"); // column-rule-width: thin, the 1px width keyword
+export const U_THICK = unit("thick"); // column-rule-width: thick, the 5px width keyword
 export const U_FROM_FONT = unit("from-font"); // text-decoration-thickness: from-font, the font's own thickness
 export const U_LH = unit("lh"); // the lh unit, the element's used line height (the parent's on line-height)
 export const U_BOLDER = unit("bolder"); // font-weight: bolder, relative to the parent's weight

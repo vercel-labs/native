@@ -20,6 +20,7 @@ import { evalExpr } from "../shared/css/length-exprs.ts";
 import { rootFontSize } from "./root-size.ts";
 import { axisText } from "../shared/css/position.ts";
 import { gradientCss } from "../shared/css/gradients.ts";
+import { lengthText as sharedLengthText } from "../shared/css/transforms.ts";
 
 export class BackgroundTables {
   images: number[][] = [];
@@ -105,15 +106,35 @@ export function gradientTextOf(value: number): string {
   return bg.extraGradientTexts[id - bg.gradientTexts.length] ?? "";
 }
 
-/** The row an element's list-valued property points at, or null for the initial value. */
-export function rowOf(el: Node, p: number, rows: number[][], kind: number): readonly number[] | null {
-  if (el.su[p] !== P.U_LIST) return null;
-  const id = el.sv[p];
+/** The row table a background kind's layers live in. */
+function tableFor(kind: number): number[][] {
+  return kind === P.BG_IMAGE ? bg.images
+    : kind === P.BG_REPEAT ? bg.repeats
+      : kind === P.BG_POSITION ? bg.positions
+        : kind === P.BG_SIZE ? bg.sizes
+          : kind === P.BG_ORIGIN ? bg.origins
+            : kind === P.BG_CLIP ? bg.clips : bg.attachments;
+}
+
+/** The row a registered background kind id names, or null for one this page never registered. */
+export function rowOfId(kind: number, id: number): readonly number[] | null {
   if (id >= RUNTIME_BASE) {
     const row = extraOf(kind).get(id);
     return row === undefined ? null : row;
   }
-  return id >= 0 && id < rows.length ? rows[id] : null;
+  const table = tableFor(kind);
+  return id >= 0 && id < table.length ? table[id] : null;
+}
+
+/** The row an element's list-valued property points at, or null for the initial value. */
+export function rowOf(el: Node, p: number, rows: number[][], kind: number): readonly number[] | null {
+  if (el.su[p] !== P.U_LIST) return null;
+  return rowOfId(kind, el.sv[p]);
+}
+
+/** The row an element's computed background-kind property points at, or null for the initial value. */
+export function rowOfElement(el: Node, p: number, kind: number): readonly number[] | null {
+  return rowOf(el, p, tableFor(kind), kind);
 }
 
 /**
@@ -554,8 +575,9 @@ function layerText(kind: number, row: readonly number[], layer: number): string 
         if (u === P.U_AUTO) return "auto";
         if (u === P.U_COVER) return "cover";
         if (u === P.U_CONTAIN) return "contain";
-        if (u !== P.U_PX && u !== P.U_PCT) return null;
-        return String(Math.round(v * 1000) / 1000) + (u === P.U_PX ? "px" : "%");
+        // A size keeps the unit the declaration wrote, like `1em 2em` in a mask or background.
+        if (u === P.U_EXPR) return null;
+        return sharedLengthText(v, u);
       };
       const w = sizeText(f(0, 4), f(1, 4));
       const h = sizeText(f(2, 4), f(3, 4));
@@ -574,6 +596,100 @@ function layerText(kind: number, row: readonly number[], layer: number): string 
       return ATTACHMENT_TEXT[f(0, 1)] ?? null;
   }
   return null;
+}
+
+/** The mask longhands, as the background tables' kinds that hold their rows. */
+const MASK_LONGHANDS: readonly [number, number, number][] = [
+  [P.P_MASK_IMAGE, P.BG_IMAGE, 1],
+  [P.P_MASK_REPEAT, P.BG_REPEAT, 2],
+  [P.P_MASK_POSITION, P.BG_POSITION, 6],
+  [P.P_MASK_SIZE, P.BG_SIZE, 4],
+  [P.P_MASK_ORIGIN, P.BG_ORIGIN, 1],
+  [P.P_MASK_CLIP, P.BG_CLIP, 1],
+];
+
+/**
+ * The `mask` shorthand from the longhands an element set, as Chrome serializes it: the image, the
+ * position (and the size after a slash), the repeat, and the two boxes when they aren't the
+ * initial border box. Every layer is written in that order and the layers are comma-separated.
+ * "" when a longhand is unset or a layer can't be rebuilt.
+ */
+export function maskShorthandText(rowFor: (p: number, kind: number) => readonly number[] | null): string {
+  const rows: (readonly number[])[] = [];
+  const counts: number[] = [];
+  for (const [p, kind, stride] of MASK_LONGHANDS) {
+    const row = rowFor(p, kind);
+    if (row === null) return "";
+    rows.push(row);
+    counts.push(Math.max(1, Math.floor(row.length / stride)));
+  }
+  const layers = Math.max(...counts);
+  // The initial text of a layer list's entry, for the layers past the end of a shorter list.
+  const initialText = (kind: number): string => kind === P.BG_IMAGE ? "none"
+    : kind === P.BG_REPEAT ? "repeat"
+      : kind === P.BG_POSITION ? "center center"
+        : kind === P.BG_SIZE ? "auto" : "border-box";
+  // A non-image list shorter than the layers the image list sets keeps cycling its own entries
+  // across those layers, while the shorthand writes the initial value for the layers past its end.
+  // When the two differ the shorthand would repaint a later layer differently when the block is
+  // parsed back — `mask: url(x), url(y); mask-repeat: no-repeat` would read back as
+  // `no-repeat, repeat` — so no single shorthand stands for the longhands and they stay apart.
+  for (let k = 1; k < MASK_LONGHANDS.length; k++) {
+    if (counts[k] >= layers) continue;
+    const kind = MASK_LONGHANDS[k][1];
+    for (let l = counts[k]; l < layers; l++) {
+      const cyclic = layerText(kind, rows[k], l % counts[k]);
+      if (cyclic === null || cyclic !== initialText(kind)) return "";
+    }
+  }
+  const parts: string[] = [];
+  for (let l = 0; l < layers; l++) {
+    const texts: string[] = [];
+    for (let k = 0; k < MASK_LONGHANDS.length; k++) {
+      const kind = MASK_LONGHANDS[k][1];
+      // A list shorter than the image list writes only the entries it holds for the layers past
+      // its end, which the check above proved equal to what the longhand cycles to.
+      const text = l < counts[k] ? layerText(kind, rows[k], l) : initialText(kind);
+      if (text === null) return "";
+      texts.push(text);
+    }
+    const [image, repeat, position, size, origin, clip] = texts;
+    const layer: string[] = [];
+    // A position list longer than the image list leaves the extra layers without an image: Chrome
+    // writes `mask: url(x); mask-position: 10% 20%, 30% 40%` as `url("x") 10% 20%, 30% 40%`,
+    // not with the URL repeated for the second layer.
+    if (image !== "none" && l < counts[0]) layer.push(image);
+    // A position the shorthand itself left at its center default is left out, while one the
+    // declaration spelled as `center` is written; the parser marks the implied one (edge 2). A
+    // layer past the end of a shorter position list takes that same implied center.
+    const pi = l < counts[2] ? l : -1;
+    const impliedCenter = pi < 0 || (field(rows[2], pi, 2, 6) === 2 && field(rows[2], pi, 5, 6) === 2);
+    if (size !== "auto") layer.push(position + " / " + size);
+    else if (!impliedCenter) layer.push(position);
+    if (repeat !== "repeat") layer.push(repeat);
+    if (origin === clip) {
+      if (origin !== "border-box") layer.push(origin);
+    } else {
+      layer.push(origin, clip);
+    }
+    parts.push(layer.length === 0 ? "none" : layer.join(" "));
+  }
+  return parts.join(", ");
+}
+
+/** One mask longhand as CSS writes it from its row, or "" for a row that can't be rebuilt. */
+export function maskLonghandText(p: number, row: readonly number[]): string {
+  const entry = MASK_LONGHANDS.find(([id]) => id === p);
+  if (entry === undefined) return "";
+  const kind = entry[1], stride = entry[2];
+  const layers = Math.max(1, Math.floor(row.length / stride));
+  const parts: string[] = [];
+  for (let i = 0; i < layers; i++) {
+    const text = layerText(kind, row, i);
+    if (text === null) return "";
+    parts.push(text);
+  }
+  return parts.join(", ");
 }
 
 /** The computed text of a background longhand an element set, or null for an unset one (CSSOM
