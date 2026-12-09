@@ -58,11 +58,22 @@ check("ci:full marks the broad WPT run", full.wpt_full === "true");
 
 const ciOnly = plan([".github/workflows/ci-pr.yml", "scripts/ci/wpt-baseline.mjs"]);
 check("a CI-only change uses the WPT smoke sample", ciOnly.wpt_smoke === "0.2", JSON.stringify(ciOnly));
-const ciOnlyBudget = Math.ceil(Math.ceil(Number(ciOnly.wpt_pages) * 1.5) * Number(ciOnly.wpt_smoke));
+const wptDurations = JSON.parse(readFileSync(join(ROOT, "scripts", "ci", "wpt-durations.json"), "utf8")) as {
+  setupSeconds: number;
+  secondsPerPage: number;
+  laneSeconds: number;
+  safety: number;
+};
+const wptPerShard = Math.max(1, Math.floor(
+  ((wptDurations.laneSeconds - wptDurations.setupSeconds) / wptDurations.secondsPerPage) * wptDurations.safety));
+const wptShardCount = (plan: Record<string, string>): number => JSON.parse(plan.wpt_matrix as string).length;
+const purePages = (plan: Record<string, string>): number =>
+  Math.ceil(Math.ceil(Number(plan.wpt_pages) * 1.5) * (plan.wpt_smoke === "" ? 1 : Number(plan.wpt_smoke)));
 check(
-  "a CI-only change runs five shards of about sixty pages",
-  JSON.parse(ciOnly.wpt_matrix).length === 5 && Math.ceil(ciOnlyBudget / 5) <= 60,
-  `${ciOnlyBudget} ${ciOnly.wpt_matrix}`,
+  "a CI-only change shards its sample within the lane budget",
+  wptShardCount(ciOnly) >= 1 && wptShardCount(ciOnly) <= 12 &&
+  Math.ceil(purePages(ciOnly) / wptShardCount(ciOnly)) <= wptPerShard,
+  `${purePages(ciOnly)} pages in ${wptShardCount(ciOnly)} shards of at most ${wptPerShard}`,
 );
 
 const many = plan(["packages/cli/runtime/layout/flex.ts", "packages/cli/runtime/layout/text.ts"]);
@@ -72,9 +83,10 @@ check("the smoke sample is a fraction", Number(many.wpt_smoke) > 0 && Number(man
 // the cap is applied to the larger estimate.
 const manyPages = Math.ceil(Number(many.wpt_pages) * 1.5) * Number(many.wpt_smoke);
 check(
-  "a large sample runs six shards of about seventy pages",
-  manyPages <= 402 && JSON.parse(many.wpt_matrix).length === 6 && Math.ceil(manyPages / 6) <= 67,
-  `${manyPages} ${many.wpt_matrix}`,
+  "a large sample shards its pages within the lane budget",
+  manyPages <= 402 && wptShardCount(many) >= 1 && wptShardCount(many) <= 12 &&
+  Math.ceil(manyPages / wptShardCount(many)) <= wptPerShard,
+  `${manyPages} pages in ${wptShardCount(many)} shards of at most ${wptPerShard}`,
 );
 
 const empty = plan([]);

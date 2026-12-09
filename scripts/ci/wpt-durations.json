@@ -1,0 +1,7 @@
+{
+  "_note": "Measured on an ubuntu-24.04 runner from the wpt-focused logs of run 48222051526 (2026-12-09): after about 7 minutes of setup, a 10-page batch took about 3.3 minutes, roughly 19.6 s a page; the lane times out at 45 minutes. Six shards ran 158 pages each, and the selector's sampled-page estimate for that directory set was about 600, so the checkout holds up to ~1.6x the estimate; shards are sized at half the measured throughput to cover that and page-cost variance.",
+  "setupSeconds": 433,
+  "secondsPerPage": 19.6,
+  "laneSeconds": 2700,
+  "safety": 0.5
+}
