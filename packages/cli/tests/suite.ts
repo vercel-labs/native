@@ -36,7 +36,9 @@ const NOT_TESTS = new Set([
  */
 export const FAST_TESTS: ReadonlySet<string> = new Set([
   "app-info.ts",
+  "audio-decode-limits.ts",
   "build-cache.ts",
+  "build-dir-links.ts",
   "canvas-premultiply.ts",
   "ci-fast-tier.ts",
   "ci-flake-log.ts",
@@ -50,6 +52,7 @@ export const FAST_TESTS: ReadonlySet<string> = new Set([
   "ci-wpt-cli.ts",
   "ci-wpt-gate.ts",
   "cjs-vendoring.ts",
+  "clipboard-html.ts",
   "compositor-core.ts",
   "css-shorthands.ts",
   "device-scale.ts",
@@ -65,6 +68,7 @@ export const FAST_TESTS: ReadonlySet<string> = new Set([
   "png-decode.ts",
   "props.ts",
   "refresh-schedule.ts",
+  "release-target.ts",
   "rendered-rules.ts",
   "scripts-names.ts",
   "selector-parse-depth.ts",
