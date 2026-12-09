@@ -130,6 +130,7 @@ static int g_frame_target = -1;
 static int g_frame_w = 0;
 static int g_frame_h = 0;
 static D3D12_CPU_DESCRIPTOR_HANDLE g_frame_rtv;
+static int g_frame_swap_index = -1;
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -157,8 +158,10 @@ static int wait_for_fence(uint64_t value) {
   return waited == WAIT_OBJECT_0;
 }
 
-/** Waits for every submitted frame and for the last readback's copy. */
+/** Waits for every submitted frame and for the last readback's copy. A removed device's fences
+ *  never complete: there is nothing left to wait for, and the caller is about to rebuild. */
 static void wait_idle(void) {
+  if (g_device != NULL && g_device->GetDeviceRemovedReason() != S_OK) return;
   for (int i = 0; i < D3D12_FRAME_SLOTS; i++) wait_for_fence(g_slots[i].fence_value);
   wait_for_fence(g_copy_fence_value);
 }
@@ -618,12 +621,32 @@ void gpu_d3d12_offscreen_destroy(int id) {
 // ---------------------------------------------------------------------------
 // Frames
 
-static int frame_target_rtv(int target, D3D12_CPU_DESCRIPTOR_HANDLE *rtv) {
+/** One back-buffer state transition. A swap chain hands its buffers back in PRESENT after every
+ *  Present, so a frame has to move the one it draws into to RENDER_TARGET and back before the next
+ *  Present; D3D12 rejects rendering into a buffer left in the wrong state. */
+static void swap_barrier(ID3D12GraphicsCommandList *list, int index, D3D12_RESOURCE_STATES before,
+                         D3D12_RESOURCE_STATES after) {
+  if (list == NULL || index < 0 || index >= D3D12_SWAP_BUFFERS || g_swap_buffers[index] == NULL) {
+    return;
+  }
+  D3D12_RESOURCE_BARRIER barrier;
+  memset(&barrier, 0, sizeof(barrier));
+  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+  barrier.Transition.pResource = g_swap_buffers[index];
+  barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+  barrier.Transition.StateBefore = before;
+  barrier.Transition.StateAfter = after;
+  list->ResourceBarrier(1, &barrier);
+}
+
+static int frame_target_rtv(int target, D3D12_CPU_DESCRIPTOR_HANDLE *rtv, int *swap_index) {
+  *swap_index = -1;
   if (target < 0) {
     if (g_swap == NULL) return 0;
     UINT index = g_swap->GetCurrentBackBufferIndex();
     if (index >= D3D12_SWAP_BUFFERS) return 0;
     *rtv = g_swap_rtvs[index];
+    *swap_index = (int)index;
     return 1;
   }
   GpuOffscreen *offscreen = offscreen_get(target);
@@ -638,7 +661,8 @@ int gpu_d3d12_begin(int target, int w, int h) {
   if (gpu_d3d12_device_lost()) return 0;
 
   D3D12_CPU_DESCRIPTOR_HANDLE rtv;
-  if (!frame_target_rtv(target, &rtv)) return 0;
+  int swap_index = -1;
+  if (!frame_target_rtv(target, &rtv, &swap_index)) return 0;
 
   // The window's chain has two frames of latency; waiting for it keeps the CPU from running a
   // frame the display is not ready for. A hidden window or a remote session can leave it
@@ -671,6 +695,10 @@ int gpu_d3d12_begin(int target, int w, int h) {
   D3D12_RECT scissor = {0, 0, w, h};
   slot->list->RSSetViewports(1, &viewport);
   slot->list->RSSetScissorRects(1, &scissor);
+  // The back buffer comes back from Present in PRESENT; it may only be bound and cleared as a
+  // render target once it has been transitioned, and end() moves it back before Present.
+  swap_barrier(slot->list, swap_index, D3D12_RESOURCE_STATE_PRESENT,
+               D3D12_RESOURCE_STATE_RENDER_TARGET);
   slot->list->OMSetRenderTargets(1, &rtv, FALSE, NULL);
 
   g_frame_slot = index;
@@ -678,6 +706,7 @@ int gpu_d3d12_begin(int target, int w, int h) {
   g_frame_w = w;
   g_frame_h = h;
   g_frame_rtv = rtv;
+  g_frame_swap_index = swap_index;
   g_in_frame = 1;
   return 1;
 }
@@ -710,6 +739,12 @@ int gpu_d3d12_end(int present) {
   int index = g_frame_slot;
   GpuFrameSlot *slot = &g_slots[index];
   int target = g_frame_target;
+  // The drawable goes back to PRESENT before the command list closes, which is the only state
+  // Present accepts.
+  if (target < 0) {
+    swap_barrier(slot->list, g_frame_swap_index, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                 D3D12_RESOURCE_STATE_PRESENT);
+  }
   HRESULT hr = slot->list->Close();
   if (FAILED(hr)) {
     // A list that cannot be closed leaves the slot's work in an unknown state; stop drawing
@@ -735,6 +770,7 @@ int gpu_d3d12_end(int present) {
   g_next_slot = (index + 1) % D3D12_FRAME_SLOTS;
   g_in_frame = 0;
   g_frame_slot = -1;
+  g_frame_swap_index = -1;
   if (present && target < 0) present_swap();
   return gpu_d3d12_device_lost() ? 0 : 1;
 }
@@ -906,6 +942,9 @@ int gpu_d3d12_serialize_root_signature(const void *desc, int version, void **blo
 // Lifecycle
 
 static void release_everything(void) {
+  // Work submitted by the last frame may still be reading the swap chain's buffers or a frame
+  // slot's allocator. A shutdown right after a present must wait for the whole ring first.
+  wait_idle();
   release_swap();
   for (int i = 0; i < GPU_D3D12_OFFSCREENS; i++) {
     if (g_offscreens[i].used) gpu_d3d12_offscreen_destroy(i);
