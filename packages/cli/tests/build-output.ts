@@ -44,6 +44,16 @@ ok("the app's slow function is kept, at its own path", got.includes("mk (app.ts:
 const sdkOnly = withoutSdkWarnings(sample.split("\n").filter((l) => !l.includes("app.ts")).join("\n"), sdk, ["/", "/sdk/examples/x"]);
 ok("nothing but SDK warnings prints nothing", !sdkOnly.includes("warning") && !sdkOnly.includes("The program compiled"));
 
+// A newer compiler prints the hint as one summary line without the function list. No aggregate
+// can be attributed to the app rather than the SDK's own runtime, so a build leaves it out.
+const oneLine = [
+  "warning SC6101: 75 functions that likely run often use untyped values, which runs slower than typed code.",
+  "  hint: add types to compile these statically; see scriptc coverage --explain-dynamic",
+  "",
+  "The program compiled. Adding types to these functions lets scriptc compile them to faster code.",
+].join("\n");
+ok("an unattributable one-line hint prints nothing", withoutSdkWarnings(oneLine, sdk, ["/"]).trim() === "");
+
 // scriptc shows only so many warnings and counts the rest in a summary line. When every one of
 // them was the SDK's, the summary is all that is left of them, and the build should print nothing.
 const hidden = [
