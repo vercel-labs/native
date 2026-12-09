@@ -36,7 +36,7 @@ import { WebGL2RenderingContext, createWebGL2Context } from "./webgl.ts";
 import type { WebGLContextAttributes } from "./webgl.ts";
 import { StyleDeclaration, styleView } from "./cssom.ts";
 import type { CSSStyleDeclaration } from "./cssom.ts";
-import { hostFileRead, hostSetTitle, hostVideoCanPlay, hostWindowFullscreen, hostWindowFullscreenState } from "./host.ts";
+import { hostCompositorOn, hostFileRead, hostSetTitle, hostVideoCanPlay, hostWindowFullscreen, hostWindowFullscreenState } from "./host.ts";
 import { queryEditCommandState, runEditCommand, supportsEditCommand } from "./editing.ts";
 import { followLinkHook } from "./link-hook.ts";
 import { runCommandHook } from "./command-hook.ts";
@@ -5869,9 +5869,16 @@ export class Element extends Node {
     const composited = updateScroll(this, this.scrollX, this.scrollY, this.clientWidth,
       this.clientHeight, this.scrollWidth, this.scrollHeight);
     if (faded || !composited) {
-      // A scroll repaints the scrollport and nothing else: the page around it keeps its pixels.
-      const box = this.getBoundingClientRect();
-      markPaintRects([[box.left, box.top, box.width, box.height]]);
+      if (hostCompositorOn() === 0) {
+        // A host without a compositor cannot move the scrollport's layer, and a damage-limited
+        // paint of it would replay the layer where the last paint left it: the scrolled rows
+        // would not be there. Paint the frame instead.
+        markFullPaint("scroll");
+      } else {
+        // A scroll repaints the scrollport and nothing else: the page around it keeps its pixels.
+        const box = this.getBoundingClientRect();
+        markPaintRects([[box.left, box.top, box.width, box.height]]);
+      }
     }
   }
 

@@ -18,7 +18,7 @@ import { dirty, markPaintDirty, setCompositorStyleInvalidation } from "./invalid
 import { hasTransform, pageMatrix } from "./transform.ts";
 import { viewport } from "./layout.ts";
 import { absolutePosition } from "./layout/geometry.ts";
-import { hostDamageReference, hostFrameListWhole, hostPresent, hostPresentRegion, hostUpdateOpacity, hostUpdateTransform, hostVerifyDamage } from "./host.ts";
+import { hostCompositorOn, hostDamageReference, hostFrameListWhole, hostPresent, hostPresentRegion, hostUpdateOpacity, hostUpdateTransform, hostVerifyDamage } from "./host.ts";
 import { damageVerify } from "./paint-damage.ts";
 
 /** Bit flags for what the last paint recorded for an element. */
@@ -383,6 +383,10 @@ export function compositeFrame(): boolean {
   // A host that presents by patching a kept picture holds only the last damage in its list after
   // a damage-limited frame: compositing that list would blank everything outside the damage. The
   // frame paints the regions it moved instead.
+  // A host without a compositor has no place to put a transform-only frame: it presents by
+  // patching a kept picture, which a composited frame never updated. Paint instead, as a host
+  // without a compositor always has.
+  if (hostCompositorOn() === 0) return fallback();
   if (hostFrameListWhole() === 0) return fallback();
   for (let i = 0; i < pendingList.length; i++) {
     const el = pendingList[i];
