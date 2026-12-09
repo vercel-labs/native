@@ -50,6 +50,14 @@ int mt_draw_quad_masked(CompBackend *backend, int content, int mask, CompRect sr
 id<MTLDevice> mt_backend_device(CompBackend *b);
 id<MTLCommandQueue> mt_backend_queue(CompBackend *b);
 id<MTLTexture> mt_backend_texture(CompBackend *b, int tex);
+
+/** Takes the presenter stage the next full frame will draw into and answers its texture, so a
+ *  backend can render straight into the picture the window shows (and a damaged frame patches).
+ *  NULL when the presenter is off or every stage is busy. Call mt_stage_frame_end to hand it to
+ *  the presenter, or mt_stage_frame_release to give it back undrawn. */
+id<MTLTexture> mt_stage_frame_begin(CompBackend *b, int w, int h);
+void mt_stage_frame_end(CompBackend *b);
+void mt_stage_frame_release(CompBackend *b);
 id<MTLRenderPipelineState> mt_backend_pipeline(CompBackend *b, const char *name);
 
 /**
@@ -61,14 +69,16 @@ int mt_tex_blur(CompBackend *backend, id<MTLTexture> src, id<MTLTexture> tmp, id
                 double sigma, int taps);
 
 /**
- * Blurs premultiplied RGBA8 pixels in place for an SVG filter: `w` by `h` at `stride` bytes a
- * row, in the filter's working space (sRGB, or linear when the chain interpolates there). The
- * region is staged into a texture padded by the kernel's reach on every side — the portable
- * kernel counts outside the buffer as transparent — run through the same two separable passes the
- * backdrop filter uses, and read back. The bytes go into the texture untouched and come back in
- * their own order: the blur weights every channel alike, so the RGBA/BGRA swap cancels out.
- * Answers 0 when the backend has no blur pipeline or the blur is outside what it runs, and the
- * caller keeps the portable kernel.
+ * Blurs premultiplied RGBA8 pixels in place for a filter (an SVG filter, or a CSS
+ * `filter: blur()`): `w` by `h` at `stride` bytes a row, in the filter's working space (sRGB, or
+ * linear when the chain interpolates there). The region is staged into a texture padded by the
+ * kernel's reach on every side — the portable kernel counts outside the buffer as transparent —
+ * run through the same two separable passes the backdrop filter uses, and read back. A blur
+ * wider than the shader's tap limit runs on a resampled copy, made by successive halvings so
+ * every source texel contributes. The bytes go into the texture untouched and come back in their
+ * own order: the blur weights every channel alike, so the RGBA/BGRA swap cancels out. Answers 0
+ * when the backend has no blur pipeline or the blur is outside what it runs, and the caller
+ * keeps the portable kernel.
  */
 int mt_blur_rgba(CompBackend *backend, uint8_t *pixels, int w, int h, int stride, double sigmaX,
                  double sigmaY);

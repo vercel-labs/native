@@ -4906,6 +4906,10 @@ void host_damage_reference(double width, double height) {
 /** The window keeps the whole frame: a transform-only frame can be composited from the list. */
 int32_t host_frame_list_whole(void) { return 1; }
 
+/** The damage-limited-list flag the runtime sets is the macOS compositor's alone (see
+ *  host_frame_list_whole there); this host always holds the whole frame's list. */
+void host_set_list_partial(int32_t partial) { (void)partial; }
+
 /** No chunked compositor on this host: a damaged frame paints fully instead of patching. */
 int32_t host_damage_can_merge(const uint8_t *serials, size_t n, const uint8_t *rects, size_t m) {
   (void)serials; (void)n; (void)rects; (void)m;
@@ -5082,6 +5086,7 @@ static int comp_cmd_view(void *ctx, int list_id, int index, CompCmdView *out) {
       out->w = c->w;
       out->h = c->h;
       out->radius = c->radius > 0 ? c->radius : 0;
+      for (int k = 0; k < 8; k++) out->radii[k] = c->radius > 0 ? c->radius : 0;
       return 1;
     case CMD_CLIP_ROUND: {
       out->kind = COMP_CMD_CLIP_ROUND;
@@ -5092,6 +5097,7 @@ static int comp_cmd_view(void *ctx, int list_id, int index, CompCmdView *out) {
       double r = 0;
       for (int k = 0; k < 8; k++) if (c->r[k] > r) r = c->r[k];
       out->radius = r;
+      for (int k = 0; k < 8; k++) out->radii[k] = c->r[k] > 0 ? c->r[k] : 0;
       return 1;
     }
     case CMD_CLIP_POLY:
