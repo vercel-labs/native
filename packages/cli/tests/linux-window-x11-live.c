@@ -110,6 +110,40 @@ int main(void) {
     return 1;
   }
 
+  // Real XKB StateNotify: hold Shift, release it inside the window, and require the state to
+  // clear. xdotool drives the X server exactly as a keyboard would; without it the synthetic
+  // apply-mods path below still covers the state transition.
+  int have_xdotool = system("command -v xdotool >/dev/null 2>&1") == 0;
+  if (have_xdotool) {
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd), "xdotool windowfocus %u >/dev/null 2>&1", win);
+    int discarded = system(cmd);
+    (void)discarded;
+    discarded = system("xdotool keydown Shift_L >/dev/null 2>&1");
+    (void)discarded;
+    int saw = 0, cleared = 0;
+    for (int i = 0; i < 100 && !saw; i++) {
+      linux_window_poll(w, 5, NULL);
+      if ((linux_window_x11_test_mods(w) & LINUX_MOD_SHIFT) != 0) saw = 1;
+    }
+    discarded = system("xdotool keyup Shift_L >/dev/null 2>&1");
+    (void)discarded;
+    for (int i = 0; i < 100 && saw && !cleared; i++) {
+      linux_window_poll(w, 5, NULL);
+      if ((linux_window_x11_test_mods(w) & LINUX_MOD_SHIFT) == 0) cleared = 1;
+    }
+    if (!saw || !cleared) {
+      printf("FAIL real StateNotify shift saw=%d cleared=%d\n", saw, cleared);
+      return 1;
+    }
+    last_text[0] = '\0';
+    send_key(conn, win, XCB_KEY_PRESS, 38);
+    for (int i = 0; i < 5; i++) linux_window_poll(w, 5, NULL);
+    if (strcmp(last_text, "a") != 0) { printf("FAIL real release text=%s\n", last_text); return 1; }
+    send_key(conn, win, XCB_KEY_RELEASE, 38);
+    printf("ok   real StateNotify shift press/release\n");
+  }
+
   // Shift then "a" must produce an uppercase text and the shift modifier.
   last_text[0] = '\0';
   send_key(conn, win, XCB_KEY_PRESS, 50);  // Shift_L

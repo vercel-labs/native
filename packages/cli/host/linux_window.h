@@ -186,6 +186,8 @@ void linux_window_clipboard_write(LinuxWindow *window, const char *text);
 #ifdef NATIVE_WINDOW_TEST
 /** The X11 window id, so a live test can send it input and read its properties. */
 uint32_t linux_window_x11_test_window(LinuxWindow *window);
+/** The modifier bits the X11 backend currently holds. */
+int linux_window_x11_test_mods(LinuxWindow *window);
 /** Applies an XKB base/latched/locked modifier mask as the FocusIn resync does. */
 void linux_window_x11_test_apply_mods(LinuxWindow *window, uint32_t base, uint32_t latched,
                                       uint32_t locked);

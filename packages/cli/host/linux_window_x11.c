@@ -348,8 +348,11 @@ LinuxWindow *linux_window_x11_open(double width, double height, const uint8_t *t
   if (w->xkb_state != NULL && w->xkb_device >= 0) {
     xcb_xkb_select_events_details_t details;
     memset(&details, 0, sizeof(details));
+    // affectWhich names the classes this request changes; selectAll is the class to select.
+    // Passing zero for selectAll selected nothing, so no StateNotify ever arrived.
     xcb_xkb_select_events(w->conn, (xcb_xkb_device_spec_t)w->xkb_device,
-                          XCB_XKB_EVENT_TYPE_STATE_NOTIFY, 0, 0, 0, 0, &details);
+                          XCB_XKB_EVENT_TYPE_STATE_NOTIFY, 0, XCB_XKB_EVENT_TYPE_STATE_NOTIFY,
+                          0, 0, &details);
     xcb_flush(w->conn);
   }
   read_refresh(w);
@@ -680,6 +683,8 @@ uint32_t linux_window_x11_test_window(LinuxWindow *w) { return w != NULL ? w->wi
 #endif
 
 #ifdef NATIVE_WINDOW_TEST
+/** Test hook: the modifier bits the host would report for the next event. */
+int linux_window_x11_test_mods(LinuxWindow *w) { return w != NULL ? w->mods : 0; }
 /** Test hook: applies a modifier mask as the FocusIn resync would. */
 void linux_window_x11_test_apply_mods(LinuxWindow *w, uint32_t base, uint32_t latched, uint32_t locked) {
   apply_xkb_state(w, base, latched, locked, 0, 0, 0);
