@@ -8,9 +8,24 @@ import { len, measure, viewport, display, zeroIfNaN } from "./box-model.ts";
 import { isScrollContainer } from "./flex.ts";
 import { stickyShift } from "./sticky.ts";
 
-/** The nearest positioned ancestor, or null when offsets are measured from the initial containing block. */
+/** Whether the box is generated at all: a box with no display of its own, or inside one, isn't. */
+function unrendered(el: Node): boolean {
+  for (let e: Node | null = el; e !== null; e = e.parentElement) {
+    if (display(e) === P.D_NONE) return true;
+  }
+  return false;
+}
+
+/** The nearest positioned ancestor, the body of a static in-flow box, or null. */
 export function offsetParent(el: Node): Node | null {
+  // A fixed box's offsets are measured from the initial containing block, and a box that isn't
+  // generated has no offset parent at all (CSSOM View, 7.1).
   if (el.sv[P.P_POSITION] === P.POS_FIXED) return null;
+  if (unrendered(el)) return null;
+  const body = document.body as Node | null;
+  // The body is where the walk ends: the body itself has no offset parent, and a static in-flow
+  // box under it is measured from the body's frame rather than running on to the root.
+  if (body === null || el === body) return null;
   let a = el.parentElement;
   while (a !== null) {
     if (a.sv[P.P_POSITION] !== P.POS_STATIC) return a;
@@ -18,6 +33,7 @@ export function offsetParent(el: Node): Node | null {
     // own, so content inside a cell is measured from the cell.
     const d = display(a);
     if (d === P.D_TABLE || d === P.D_INLINE_TABLE || d === P.D_TABLE_CELL) return a;
+    if (a === body) return a;
     a = a.parentElement;
   }
   return null;
@@ -26,13 +42,21 @@ export function offsetParent(el: Node): Node | null {
 /** offsetLeft/offsetTop: the border-box edge relative to the offsetParent's padding edge. */
 function offsetFrom(el: Node, horizontal: boolean): number {
   const op = offsetParent(el);
+  const body = document.body as Node | null;
+  // A static body is the offset parent of a static in-flow box, but offsets are measured from the
+  // initial containing block origin, so a body margin shows up in offsetTop and offsetLeft. A
+  // positioned body is measured from its own border box instead (Chrome's behavior), so the walk
+  // ends there rather than running on to the root and adding the body's page offset.
+  const positionedBody = body !== null && op === body && body.sv[P.P_POSITION] !== P.POS_STATIC;
+  const stop = op !== null && op === body ? null : op;
   let v = 0;
   let e: Node | null = el;
-  while (e !== null && e !== op) {
+  while (e !== null && e !== stop) {
+    if (positionedBody && e === body) break;
     v += horizontal ? e.x + stickyShift(e, true) : e.y + stickyShift(e, false);
     e = e.parentElement;
   }
-  return op instanceof Element ? v - op.borderWidth : v;
+  return stop instanceof Element ? v - stop.borderWidth : v;
 }
 
 export function offsetLeft(el: Node): number {

@@ -63,9 +63,10 @@ async function reloads(name: string): Promise<{ ok: boolean; detail: string }> {
   const modules = join(source, "node_modules");
   if (existsSync(modules)) symlinkSync(modules, join(appDir, "node_modules"), "dir");
 
-  const scriptFile = join(appDir, "app.ts");
-  // The script lives in index.html when the page carries it inline, as canvas does.
-  const target = existsSync(scriptFile) ? scriptFile : join(appDir, "index.html");
+  // The page's script is app.ts or app.tsx; the canvas example keeps its script inline, so its
+  // page is what gets the edit.
+  const scriptFile = ["app.ts", "app.tsx"].map((file) => join(appDir, file)).find((file) => existsSync(file));
+  const target = scriptFile ?? join(appDir, "index.html");
   const original = readFileSync(target, "utf8");
   const marker = `native dev reloaded ${name}`;
 

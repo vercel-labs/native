@@ -1,10 +1,14 @@
 // font-feature-settings: an OpenType feature the text asks for changes both its measures and its
-// drawing, through the system font's own tables. Every box holds the same digits, so the widths
+// drawing, through the font's own tables. The page carries EB Garamond (tests/fonts) because a
+// system font is not guaranteed to have tnum or smcp: Linux's default DejaVu Sans has neither,
+// and its figures are already tabular, so the system font cannot show a feature's effect.
+// Literata (OFL, Literata-OFL.txt) is cut to the digits and letters here; its
+// proportional default figures plus tnum and smcp give the features something to change. Every box holds the same digits, so the widths
 // and the painted runs show which features reached the text.
 //   npm test
 
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { inflateSync } from "node:zlib";
@@ -70,7 +74,8 @@ function decodePng(path: string): Image {
 // g  two features at once      h  a declaration with no quotes, which is not a feature list
 const PAGE = `<!doctype html>
 <html><head><meta name="native-window" content="width=400, height=620"><style>
-body { margin: 0; font-size: 40px; color: black; }
+@font-face { font-family: FeatureTest; src: url(Literata-Subset.ttf); }
+body { margin: 0; font-family: FeatureTest; font-size: 40px; color: black; }
 div { width: 400px; height: 80px; line-height: 50px; }
 #a { }
 #b { font-feature-settings: "tnum" 1; }
@@ -95,8 +100,9 @@ div { width: 400px; height: 80px; line-height: 50px; }
 const SCRIPT = `
 const box = (id: string) => document.getElementById(id)!;
 const style = (id: string) => getComputedStyle(box(id));
-requestAnimationFrame(() => {
+const measure = (): void => {
   requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
     const out: string[] = [];
     for (const id of ["a", "b", "c", "d", "e", "f", "g", "h"]) {
       out.push(id + "=" + box(id).getBoundingClientRect().top.toFixed(1));
@@ -110,9 +116,13 @@ requestAnimationFrame(() => {
     out.push("fc=" + style("c").fontFeatureSettings);
     out.push("fg=" + style("g").fontFeatureSettings);
     out.push("fh=" + style("h").fontFeatureSettings);
-    console.log(out.join("\\n"));
+      console.log(out.join("\\n"));
+    });
   });
-});
+};
+// The face is registered by the build; ready resolves at once today and still drains any
+// earlier load if the runtime starts loading faces asynchronously.
+document.fonts.ready.then(measure);
 `;
 
 let failed = 0;
@@ -124,6 +134,7 @@ function check(name: string, ok: boolean, detail = ""): void {
 const dir = mkdtempSync(join(tmpdir(), "native-features-"));
 writeFileSync(join(dir, "index.html"), PAGE);
 writeFileSync(join(dir, "app.ts"), SCRIPT);
+copyFileSync(join(import.meta.dirname, "fonts", "Literata-Subset.ttf"), join(dir, "Literata-Subset.ttf"));
 const exe = join(dir, "app");
 const b = spawnSync("node", ["compiler/cli.ts", "build", dir, "-o", exe], { encoding: "utf8" });
 if (b.status !== 0) throw new Error(`build failed\n${b.stderr}`);
