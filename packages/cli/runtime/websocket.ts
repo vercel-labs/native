@@ -14,7 +14,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { request as httpRequest } from "node:http";
 import type { ClientRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
-import { Event, MessageEvent } from "./dom.ts";
+import { Blob, Event, MessageEvent } from "./dom.ts";
 import { plainBytes } from "./bytes.ts";
 import { WebSocketReceiver } from "./websocket-receiver.ts";
 
@@ -500,7 +500,14 @@ export class WebSocket {
 
   private deliverBinary(payload: Uint8Array): void {
     if (this.done || this.failing || this.readyState !== OPEN) return;
-    const data = this.binary === "arraybuffer" ? plainArrayBuffer(payload) : new Blob([plainBytes(payload)], { type: "" });
+    // Each arm keeps its own concrete type: a union of an ArrayBuffer and a Blob would hold the
+    // value as a checked-dynamic local.
+    if (this.binary === "arraybuffer") {
+      const data = plainArrayBuffer(payload);
+      this.dispatchEvent(new MessageEvent("message", { data, origin: this.endpoint === null ? "" : this.endpoint.origin }));
+      return;
+    }
+    const data = new Blob([plainBytes(payload)], { type: "" });
     this.dispatchEvent(new MessageEvent("message", { data, origin: this.endpoint === null ? "" : this.endpoint.origin }));
   }
 

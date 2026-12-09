@@ -1029,7 +1029,8 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   it, and nothing of another window's document. An `http`, `https` or `mailto` address is another
   site, which the system's browser or mail client opens from a link or `window.open()` during a
   user gesture (outside one the call is blocked, and any other scheme is refused); `window.open()`
-  answers a handle, or null under `noopener`/`noreferrer`. `postMessage` carries JSON data to the
+  answers a handle, or null under `noopener`/`noreferrer` (which a link's `rel` can ask for too, and
+  a `_blank` link has unless it says `rel=opener`). `postMessage` carries JSON data to the
   window, whose `message` listener gets a `MessageEvent` with `data`, `source` and the app's opaque
   `"null"` origin. A window has `name`, `close()`, `closed`, `focus()`, `blur()`, `resizeTo()`,
   `moveTo()`, `resizable`, `minWidth`/`minHeight`/`maxWidth`/`maxHeight`,

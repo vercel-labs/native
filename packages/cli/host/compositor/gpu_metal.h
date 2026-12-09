@@ -71,6 +71,10 @@ void gpu_metal_wait_texture(GpuMetal *m, int tex);
 /** Marks the start/end of a frame's fallback cache use, for the LRU. */
 void gpu_metal_fallback_begin_frame(GpuMetal *m);
 void gpu_metal_fallback_end_frame(GpuMetal *m);
+/** Rolls back the textures a cancelled frame inserted or used, then evicts cold entries. */
+void gpu_metal_fallback_cancel_frame(GpuMetal *m);
+/** The fallback cache's entry count and byte size, for the stats line and its tests. */
+void gpu_metal_fallback_stats(GpuMetal *m, int *entries, size_t *bytes);
 
 #ifdef __cplusplus
 }

@@ -82,8 +82,11 @@ function hostPid(): number {
   return hostPidOf(dev.pid);
 }
 
-// The first run on a machine builds the dev host, which compiles the whole SDK runtime.
-const started = await waitFor("app started", 600_000);
+// The first run on a machine builds the dev host, which compiles the whole SDK runtime: the
+// cache the unit lane restores is keyed by the runtime's sources, so a pull request that changes
+// any of them builds it from scratch here. Fifteen minutes leaves room for a cold four-core
+// runner; a warm host starts the app in seconds.
+const started = await waitFor("app started", 900_000);
 check("the app's scripts ran in the host", started, lines.slice(-6).join(" | "));
 check("the click reached the page", await waitFor("out clicked true true", 5000));
 const pid = hostPid();
@@ -154,10 +157,13 @@ check("the finding reaches the page's report", await (async () => {
   return false;
 })());
 
-// A clean edit clears the panel: the report is rewritten with no findings.
+// A clean edit clears the panel: the report is rewritten with no findings. A clean program is the
+// whole one the page reaches — the SDK runtime included — so this pass runs for as long as the
+// analysis allows on a slower machine; an error stops the same analysis in seconds, which is why
+// the check above is quick.
 writeFileSync(appFile, original);
 check("a fixed edit clears the coverage report", await (async () => {
-  for (let i = 0; i < 600; i++) {
+  for (let i = 0; i < 2000; i++) {
     try {
       if (readFileSync(findingsFile, "utf8").includes('"findings":[]')) return true;
     } catch {
