@@ -4335,7 +4335,31 @@ static void draw_surface_part(cairo_t *cr, cairo_surface_t *surf, double x, doub
   Box r = snapped_rect(x, y, w, h);
   if (!(r.w > 0) || !(r.h > 0) || !(sw > 0) || !(sh > 0)) return;
   double rx = r.w / sw, ry = r.h / sh;
-  cairo_pattern_t *pat = cairo_pattern_create_for_surface(surf);
+  // A source rect inside the image is cut out first, as macOS's CGImageCreateWithImageInRect and
+  // a browser do: a scaled-up slice (a border image's edge, a sprite) then pads its own edge
+  // texels instead of filtering in the pixels beside it. The cut is the rect rounded out to whole
+  // pixels, so a fractional rect keeps every texel it touches.
+  cairo_surface_t *part = NULL;
+  if (cairo_surface_get_type(surf) == CAIRO_SURFACE_TYPE_IMAGE) {
+    int iw = cairo_image_surface_get_width(surf), ih = cairo_image_surface_get_height(surf);
+    double x0 = floor(sx), y0 = floor(sy), x1 = ceil(sx + sw), y1 = ceil(sy + sh);
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > iw) x1 = iw;
+    if (y1 > ih) y1 = ih;
+    if (x1 > x0 && y1 > y0 && (x0 > 0 || y0 > 0 || x1 < iw || y1 < ih)) {
+      part = cairo_surface_create_for_rectangle(surf, x0, y0, x1 - x0, y1 - y0);
+      if (cairo_surface_status(part) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(part);
+        part = NULL;
+      } else {
+        sx -= x0;
+        sy -= y0;
+      }
+    }
+  }
+  cairo_pattern_t *pat = cairo_pattern_create_for_surface(part ? part : surf);
+  if (part) cairo_surface_destroy(part);
   cairo_matrix_t m;
   m.xx = 1 / rx; m.yy = 1 / ry; m.xy = 0; m.yx = 0;
   m.x0 = sx - r.x / rx;
