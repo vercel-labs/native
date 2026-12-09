@@ -339,8 +339,8 @@ static void attach_info_queue(void) {
   if (FAILED(g_device->QueryInterface(IID_PPV_ARGS(&g_info_queue))) || g_info_queue == NULL) return;
   // A debug-layer error stops a developer where it happens. The automated gate sets
   // NATIVE_D3D12_BREAK=0, which must turn off every break, and reads the stored messages after
-  // its run instead; otherwise a break would end the process (exit 2173) and lose its buffered
-  // output before the error could be reported.
+  // its run instead; otherwise a break ends the process (exit 2173) and loses its buffered output
+  // before the error can be reported.
   const char *break_env = getenv("NATIVE_D3D12_BREAK");
   int break_on_error = break_env == NULL || (break_env[0] != 0 && strcmp(break_env, "0") != 0);
   if (break_on_error) {

@@ -21,6 +21,7 @@ import { focusAxNode, selectAxRange } from "../ax-tree.ts";
 import { performAxAction } from "./ax-actions.ts";
 import { setDocumentVisibility, windowFullscreenChanged } from "../dom.ts";
 import { applicationMenuItemChosen } from "../menus.ts";
+import { clipboardPump } from "../clipboard.ts";
 
 // ---------------------------------------------------------------------------
 // Event loop
@@ -188,6 +189,9 @@ function tickOnce(): void {
     }
     if (performance.now() >= nextFrameAt) break;
   }
+  // A paste whose text the host is still collecting completes here, on the frame it lands: its
+  // continuation fires the paste event before this frame paints.
+  clipboardPump();
   // Where this frame began against the display's next refresh: a frame that starts late has that
   // much less of the period left to finish in. The same reading, taken here rather than after the
   // frame's work, is the one the next frame's target is measured from.

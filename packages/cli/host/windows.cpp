@@ -5086,6 +5086,7 @@ static int comp_cmd_view(void *ctx, int list_id, int index, CompCmdView *out) {
       out->w = c->w;
       out->h = c->h;
       out->radius = c->radius > 0 ? c->radius : 0;
+      for (int k = 0; k < 8; k++) out->radii[k] = c->radius > 0 ? c->radius : 0;
       return 1;
     case CMD_CLIP_ROUND: {
       out->kind = COMP_CMD_CLIP_ROUND;
@@ -5096,6 +5097,7 @@ static int comp_cmd_view(void *ctx, int list_id, int index, CompCmdView *out) {
       double r = 0;
       for (int k = 0; k < 8; k++) if (c->r[k] > r) r = c->r[k];
       out->radius = r;
+      for (int k = 0; k < 8; k++) out->radii[k] = c->r[k] > 0 ? c->r[k] : 0;
       return 1;
     }
     case CMD_CLIP_POLY:
@@ -7033,6 +7035,17 @@ void host_clipboard_read(const uint8_t *format, size_t n, str_cb cb) {
   CloseClipboard();
   cb((const uint8_t *)"", 0);
 }
+
+/** The clipboard answers inside the call (the data is a handle, not a pipe another program
+ *  writes), so there is no deferred read to start: hostClipboardRead answers the value. */
+int32_t host_clipboard_read_start(const uint8_t *format, size_t n) {
+  (void)format;
+  (void)n;
+  return 0;
+}
+int32_t host_clipboard_read_status(void) { return 0; }
+void host_clipboard_read_value(str_cb cb) { cb((const uint8_t *)"", 0); }
+void host_clipboard_read_cancel(void) {}
 
 /** The app's own files: fetch() resolves a page-relative URL against the bundle and reads these. */
 int32_t host_file_size(const uint8_t *path, size_t n) {
