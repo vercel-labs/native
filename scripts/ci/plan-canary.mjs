@@ -48,6 +48,9 @@ const SMOKE_PAGES = 400;
 const RESULTS_TO_RUNNABLE = 1.5;
 /** Smoke keeps at least fifteen pages of every directory, as the runner's own sampling does. */
 const MIN_PER_DIR = 15;
+/** GitHub starts at most 256 jobs from one matrix, so the full run's last shards take more
+ *  pages rather than the run growing past the limit. */
+const MAX_WPT_SHARDS = 256;
 
 function testsInTree() {
   if (!existsSync(TESTS)) return [];
@@ -84,6 +87,11 @@ function unitShards() {
   return shards.map((shard, at) => ({ shard: at + 1, tests: shard.tests.sort().join(" "), seconds: Math.round(shard.load) }));
 }
 
+/** Every directory the post-merge run covers. The selector's rules name the directories a change
+ *  can reach; the html suites are named here because a run without a directory list only covers
+ *  the runner's default set, which leaves them out. */
+const WPT_DIRS = [...new Set([...KNOWN_WPT_DIRS, "html/semantics", "html/webappapis"])].sort();
+
 /** Runnable pages per WPT directory, from the committed results. */
 function pagesByDir() {
   const counts = new Map();
@@ -92,7 +100,7 @@ function pagesByDir() {
   for (const test of result.results ?? []) {
     if (test.status === "skip") continue;
     const path = String(test.path ?? "");
-    const dir = [...KNOWN_WPT_DIRS]
+    const dir = [...WPT_DIRS]
       .filter((candidate) => path === candidate || path.startsWith(`${candidate}/`))
       .sort((a, b) => b.length - a.length)[0];
     if (dir !== undefined) counts.set(dir, (counts.get(dir) ?? 0) + 1);
@@ -103,16 +111,17 @@ function pagesByDir() {
 /** The WPT plan: the sample fraction, the pages it covers and the shard count. */
 function wptPlan(full) {
   const counts = pagesByDir();
-  const runnable = [...KNOWN_WPT_DIRS].reduce((sum, dir) => sum + Math.ceil((counts.get(dir) ?? 0) * RESULTS_TO_RUNNABLE), 0);
+  const runnable = [...WPT_DIRS].reduce((sum, dir) => sum + Math.ceil((counts.get(dir) ?? 0) * RESULTS_TO_RUNNABLE), 0);
   const smoke = full || runnable === 0
     ? ""
     : String(Math.min(0.2, Math.floor((SMOKE_PAGES / runnable) * 1000) / 1000));
   let pages = 0;
-  for (const dir of KNOWN_WPT_DIRS) {
+  for (const dir of WPT_DIRS) {
     const run = Math.ceil((counts.get(dir) ?? 0) * RESULTS_TO_RUNNABLE);
     pages += smoke === "" ? run : Math.min(run, Math.max(MIN_PER_DIR, Math.ceil(run * Number(smoke))));
   }
-  const perShard = Math.max(1, Math.floor((WPT_SHARD_SECONDS - WPT_SETUP_SECONDS) / WPT_PAGE_SECONDS));
+  const target = Math.max(1, Math.floor((WPT_SHARD_SECONDS - WPT_SETUP_SECONDS) / WPT_PAGE_SECONDS));
+  const perShard = Math.max(target, Math.ceil(pages / MAX_WPT_SHARDS));
   const shards = Math.max(1, Math.ceil(pages / perShard));
   return { smoke, pages, shards, perShard, matrix: Array.from({ length: shards }, (_, at) => ({ shard: at + 1 })) };
 }
@@ -133,6 +142,9 @@ function main() {
     wpt_shards: String(wpt.shards),
     wpt_matrix: JSON.stringify(wpt.matrix),
     wpt_pages: String(wpt.pages),
+    // Every directory the run covers: without the list the runner's compiled-in default set
+    // leaves the html suites out, even in the full run.
+    wpt_dirs: WPT_DIRS.join(" "),
   };
   const output = value("--github-output");
   if (output !== undefined) {

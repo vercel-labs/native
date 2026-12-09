@@ -92,6 +92,7 @@ jobs:
       wpt_smoke: ${{ steps.plan.outputs.wpt_smoke }}
       wpt_shards: ${{ steps.plan.outputs.wpt_shards }}
       wpt_matrix: ${{ steps.plan.outputs.wpt_matrix }}
+      wpt_dirs: ${{ steps.plan.outputs.wpt_dirs }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -263,11 +264,11 @@ jobs:
           SCRIPTC_LANES: "4"
           SHARD: ${{ matrix.shard.shard }}/${{ needs.plan.outputs.wpt_shards }}
           SMOKE: ${{ needs.plan.outputs.wpt_smoke }}
+          WPT_DIRS: ${{ needs.plan.outputs.wpt_dirs }}
         run: |
-          sample=()
-          [ -n "$SMOKE" ] && sample=(--smoke "$SMOKE")
-          node compiler/cli.ts wpt run "${sample[@]}" --shard "$SHARD" \
-            --batch 10 --jobs 2 --out "$RUNNER_TEMP/wpt-${{ matrix.shard.shard }}.json"
+          args=($WPT_DIRS --shard "$SHARD" --batch 10 --jobs 2)
+          [ -n "$SMOKE" ] && args+=(--smoke "$SMOKE")
+          node compiler/cli.ts wpt run "${args[@]}" --out "$RUNNER_TEMP/wpt-${{ matrix.shard.shard }}.json"
       - name: Check the WPT result
         working-directory: packages/cli
         env:

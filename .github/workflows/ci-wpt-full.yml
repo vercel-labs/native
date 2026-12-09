@@ -29,6 +29,7 @@ jobs:
       wpt_matrix: ${{ steps.plan.outputs.wpt_matrix }}
       wpt_shards: ${{ steps.plan.outputs.wpt_shards }}
       wpt_pages: ${{ steps.plan.outputs.wpt_pages }}
+      wpt_dirs: ${{ steps.plan.outputs.wpt_dirs }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -111,9 +112,10 @@ jobs:
           SCRIPTC_CACHE_DIR: ${{ runner.temp }}/scriptc-cache
           SCRIPTC_LANES: "4"
           SHARD: ${{ matrix.shard.shard }}/${{ needs.plan.outputs.wpt_shards }}
+          WPT_DIRS: ${{ needs.plan.outputs.wpt_dirs }}
         run: |
-          node compiler/cli.ts wpt run --shard "$SHARD" \
-            --batch 10 --jobs 2 --out "$RUNNER_TEMP/wpt-${{ matrix.shard.shard }}.json"
+          args=($WPT_DIRS --shard "$SHARD" --batch 10 --jobs 2)
+          node compiler/cli.ts wpt run "${args[@]}" --out "$RUNNER_TEMP/wpt-${{ matrix.shard.shard }}.json"
       - name: Check the WPT result
         working-directory: packages/cli
         env:

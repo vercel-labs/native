@@ -35,6 +35,7 @@ interface Plan {
   wpt_shards: string;
   wpt_matrix: string;
   wpt_pages: string;
+  wpt_dirs: string;
   unit: UnitShard[];
   wpt: WptPlan;
 }
@@ -67,13 +68,23 @@ check("the smoke shards are sized from its pages",
   smoke.wpt.shards === Math.ceil(smoke.wpt.pages / smoke.wpt.perShard),
   `${smoke.wpt.pages} pages, ${smoke.wpt.shards} shards of ${smoke.wpt.perShard}`);
 check("the smoke matrix has one entry a shard", JSON.parse(smoke.wpt_matrix).length === Number(smoke.wpt_shards));
+// The runner only covers its compiled-in default set without a directory list; the html suites
+// are not in it, so a run with no list would leave them untested.
+const dirs = smoke.wpt_dirs.split(" ");
+check("the run names every directory, the html suites included",
+  ["html/semantics", "html/syntax", "html/rendering", "html/webappapis"].every((dir) => dirs.includes(dir)),
+  `${dirs.length} directories`);
 
 const full = plan(["--full"]);
 check("the nightly takes the whole set", full.wpt.smoke === "" && full.wpt.pages > smoke.wpt.pages,
   `${full.wpt.pages} pages against ${smoke.wpt.pages}`);
-check("the nightly shards hold the same pages a shard", full.wpt.perShard === smoke.wpt.perShard,
-  `${full.wpt.perShard}`);
-check("the nightly matrix has one entry a shard", JSON.parse(full.wpt_matrix).length === Number(full.wpt_shards));
+// The full run's last shards take more pages rather than the matrix growing past its limit.
+check("the full run's shards cover its pages",
+  full.wpt.perShard >= smoke.wpt.perShard && full.wpt.perShard * full.wpt.shards >= full.wpt.pages,
+  `${full.wpt.pages} pages in ${full.wpt.shards} shards of ${full.wpt.perShard}`);
+check("the full matrix has one entry a shard", JSON.parse(full.wpt_matrix).length === Number(full.wpt_shards));
+// GitHub starts at most 256 jobs from one matrix; the last shards take more pages instead.
+check("the full run stays inside the matrix limit", Number(full.wpt_shards) <= 256, full.wpt_shards);
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);
