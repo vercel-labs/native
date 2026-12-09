@@ -194,9 +194,15 @@ export function inputIndexAt(input: HTMLInputElement, viewportX: number): number
 }
 
 /** Clamps scroll offsets once final sizes are known (intermediate flex passes would reset them). */
-export function clampScroll(el: Node): void {
-  clampScrollOf(el);
-  for (const c of boxKids(el)) clampScroll(c);
+export function clampScroll(root: Node): void {
+  // An explicit stack: a deeply nested page clamps its boxes walk by walk, not call by call.
+  const stack: Node[] = [root];
+  while (stack.length > 0) {
+    const el = stack.pop() as Node;
+    clampScrollOf(el);
+    const kids = boxKids(el);
+    for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+  }
 }
 
 /** Clamps one box's scroll offsets to what its layout lets it scroll (see clampScroll). */

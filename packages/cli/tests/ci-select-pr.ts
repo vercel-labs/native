@@ -33,6 +33,7 @@ check("docs-only builds docs", docs.run_docs_build === "true");
 check("docs-only skips WPT", docs.wpt_matrix === "[]");
 check("docs-only skips unit tests", docs.unit_matrix === "[]");
 check("docs-only skips examples", docs.example_matrix === "[]" && docs.run_examples === "false");
+check("docs-only skips the Windows GPU lanes", docs.run_windows_gpu === "false");
 
 const deferred = plan(["packages/cli/runtime/layout/table.ts"], ["--deferred-stack"]);
 check("deferred-stack mode", deferred.mode === "deferred-stack", deferred.mode);
@@ -45,6 +46,20 @@ check("a table change selects both table suites", tableDirs.includes("css/css-ta
 check("a table change selects table tests", tableUnits.some((shard) => shard.tests.includes("table-layout.ts")));
 check("the WPT shards are sized from the pages", JSON.parse(table.wpt_matrix).length >= 1);
 check("a table change does not run examples", table.run_examples === "false");
+check("a table change leaves the Windows GPU lanes off", table.run_windows_gpu === "false");
+
+const winGpu = plan(["packages/cli/host/compositor/gpu_d3d12.cpp"]);
+check("a Windows GPU source runs the Windows GPU lanes", winGpu.run_windows_gpu === "true", winGpu.run_windows_gpu);
+check("a Windows GPU source is not a Linux unit-test shard", winGpu.unit_matrix === "[]", winGpu.unit_matrix);
+const winHost = plan(["packages/cli/host/windows.cpp"]);
+check("a Windows host change runs the Windows GPU lanes", winHost.run_windows_gpu === "true", winHost.run_windows_gpu);
+const winCompositor = plan(["packages/cli/host/compositor/chunks.c"]);
+check("a shared compositor source runs the Windows GPU lanes", winCompositor.run_windows_gpu === "true", winCompositor.run_windows_gpu);
+const winCompositorHeader = plan(["packages/cli/host/compositor/backend.h"]);
+check("a shared compositor header runs the Windows GPU lanes", winCompositorHeader.run_windows_gpu === "true", winCompositorHeader.run_windows_gpu);
+const winSmoke = plan(["packages/cli/tests/gpu-d3d12-smoke.ts"]);
+check("the device smoke test runs on the Windows GPU lanes, not a Linux shard",
+      winSmoke.run_windows_gpu === "true" && winSmoke.unit_matrix === "[]", JSON.stringify(winSmoke));
 
 const shared = plan(["packages/cli/compiler/build.ts"]);
 check("shared ground selects the core six", shared.wpt_dirs.split(" ").length === 6, shared.wpt_dirs);
@@ -55,14 +70,26 @@ const full = plan(["README.md"], ["--label", "ci:full"]);
 check("ci:full mode", full.mode === "full", full.mode);
 check("ci:full runs examples", full.run_examples === "true");
 check("ci:full marks the broad WPT run", full.wpt_full === "true");
+check("ci:full runs the Windows GPU lanes", full.run_windows_gpu === "true");
 
 const ciOnly = plan([".github/workflows/ci-pr.yml", "scripts/ci/wpt-baseline.mjs"]);
 check("a CI-only change uses the WPT smoke sample", ciOnly.wpt_smoke === "0.2", JSON.stringify(ciOnly));
-const ciOnlyBudget = Math.ceil(Math.ceil(Number(ciOnly.wpt_pages) * 1.5) * Number(ciOnly.wpt_smoke));
+const wptDurations = JSON.parse(readFileSync(join(ROOT, "scripts", "ci", "wpt-durations.json"), "utf8")) as {
+  setupSeconds: number;
+  secondsPerPage: number;
+  laneSeconds: number;
+  safety: number;
+};
+const wptPerShard = Math.max(1, Math.floor(
+  ((wptDurations.laneSeconds - wptDurations.setupSeconds) / wptDurations.secondsPerPage) * wptDurations.safety));
+const wptShardCount = (plan: Record<string, string>): number => JSON.parse(plan.wpt_matrix as string).length;
+const purePages = (plan: Record<string, string>): number =>
+  Math.ceil(Math.ceil(Number(plan.wpt_pages) * 1.5) * (plan.wpt_smoke === "" ? 1 : Number(plan.wpt_smoke)));
 check(
-  "a CI-only change runs five shards of about sixty pages",
-  JSON.parse(ciOnly.wpt_matrix).length === 5 && Math.ceil(ciOnlyBudget / 5) <= 60,
-  `${ciOnlyBudget} ${ciOnly.wpt_matrix}`,
+  "a CI-only change shards its sample within the lane budget",
+  wptShardCount(ciOnly) >= 1 && wptShardCount(ciOnly) <= 12 &&
+  Math.ceil(purePages(ciOnly) / wptShardCount(ciOnly)) <= wptPerShard,
+  `${purePages(ciOnly)} pages in ${wptShardCount(ciOnly)} shards of at most ${wptPerShard}`,
 );
 
 const many = plan(["packages/cli/runtime/layout/flex.ts", "packages/cli/runtime/layout/text.ts"]);
@@ -72,13 +99,15 @@ check("the smoke sample is a fraction", Number(many.wpt_smoke) > 0 && Number(man
 // the cap is applied to the larger estimate.
 const manyPages = Math.ceil(Number(many.wpt_pages) * 1.5) * Number(many.wpt_smoke);
 check(
-  "a large sample runs six shards of about seventy pages",
-  manyPages <= 402 && JSON.parse(many.wpt_matrix).length === 6 && Math.ceil(manyPages / 6) <= 67,
-  `${manyPages} ${many.wpt_matrix}`,
+  "a large sample shards its pages within the lane budget",
+  manyPages <= 402 && wptShardCount(many) >= 1 && wptShardCount(many) <= 12 &&
+  Math.ceil(manyPages / wptShardCount(many)) <= wptPerShard,
+  `${manyPages} pages in ${wptShardCount(many)} shards of at most ${wptPerShard}`,
 );
 
 const empty = plan([]);
 check("an empty change fails closed as a full run", empty.mode === "full" && empty.wpt_dirs.split(" ").length === 6 && empty.run_examples === "true", JSON.stringify(empty));
+check("an empty change runs the Windows GPU lanes", empty.run_windows_gpu === "true");
 
 const a11y = plan(["packages/cli/runtime/a11y.ts"]);
 check("a directory with no result rows still gets a WPT shard", a11y.wpt_dirs.split(" ").length === 3 && JSON.parse(a11y.wpt_matrix).length >= 1, `${a11y.wpt_dirs} ${a11y.wpt_matrix}`);
@@ -163,6 +192,16 @@ check("every shard without the over-budget test fits the budget",
     .every((shard) => shard.tests.split(" ").reduce((sum, test) => sum + seconds(test), 0) <= unitBudget),
   heavyPlan.unit_matrix);
 
+// tests/examples.ts builds and runs every example: it is the examples lane's, not a compiled unit
+// test that one 35-minute job can finish.
+const examplesTest = plan(["packages/cli/tests/examples.ts"]);
+const examplesUnits = JSON.parse(examplesTest.unit_matrix) as { shard: number; tests: string }[];
+check("a change to tests/examples.ts runs the example shards, not itself as a unit test",
+  examplesTest.run_examples === "true" &&
+  !examplesUnits.some((shard) => shard.tests.split(" ").includes("examples.ts")) &&
+  JSON.parse(examplesTest.example_matrix).length >= 1,
+  JSON.stringify(examplesTest));
+
 const direct = plan(["packages/cli/tests/var-blowup.ts"]);
 const directUnits = JSON.parse(direct.unit_matrix) as { shard: number; tests: string }[];
 check("a changed test runs itself", directUnits.some((shard) => shard.tests.includes("var-blowup.ts")));
@@ -174,7 +213,7 @@ writeFileSync(changedOutput, "README.md\n");
 const run = spawnSync(process.execPath, [SCRIPT, "--changed", changedOutput, "--github-output", changedFile], { encoding: "utf8" });
 check("github-output mode exits 0", run.status === 0, run.stderr);
 const output = readFileSync(changedFile, "utf8");
-check("github-output names every key", ["mode", "run_docs_build", "unit_matrix", "wpt_dirs", "wpt_matrix", "wpt_pages", "wpt_smoke", "wpt_full", "run_examples", "example_matrix"].every((key) => output.includes(`${key}<<`)));
+check("github-output names every key", ["mode", "run_docs_build", "unit_matrix", "wpt_dirs", "wpt_matrix", "wpt_pages", "wpt_smoke", "wpt_full", "run_examples", "example_matrix", "run_windows_gpu"].every((key) => output.includes(`${key}<<`)));
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

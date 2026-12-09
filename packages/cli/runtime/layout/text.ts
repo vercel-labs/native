@@ -4,7 +4,7 @@ import * as P from "../../shared/props.ts";
 import { rootFontSize } from "../root-size.ts";
 import { Node, Element, HTMLInputElement, HTMLOptionElement, HTMLSelectElement, HTMLTextAreaElement, controlKind, CONTROL_CHECKBOX, CONTROL_RADIO, CONTROL_RANGE, buttonInputType, boxKids } from "../dom.ts";
 import { exprLength, isFlexContainer, isGridContainer, isLanesContainer, isRowDirection, isVerticalText, lineHeightPx, fontKey, fontDeviceMetrics, lineAlign, lastLineAlign } from "../style.ts";
-import { hostBackingScale, hostFontXHeight, hostMeasureText } from "../host.ts";
+import { hostBackingScale, hostFontAvgCharWidth, hostFontXHeight, hostMeasureText } from "../host.ts";
 import { isQuirks, quirkHeight } from "../quirk.ts";
 import { evalExpr } from "../../shared/css/length-exprs.ts";
 import { capitalizeText } from "../../shared/css/case.ts";
@@ -389,8 +389,12 @@ function contentMaxWidthInner(el: Node, cbW: number, cbH: number = NaN, ownH: nu
     // A select is as wide as the widest label it holds, since the label it shows is one of them.
     content = selectMaxContent(el);
   } else if (el instanceof HTMLTextAreaElement) {
-    // cols is the field's width in characters, and a column is the advance of "0" in its font.
-    content = columns(el) * textWidth(el, "0");
+    // A textarea's cols are sized in the font's average character width, rounded up, and the box
+    // keeps room for its scrollbar. Chrome 158, on a static face with an OS/2 average (DejaVu
+    // Sans 8.109 px at 16 px), reads `ceil(cols x avg) + 4 padding + 2 border + 15 scrollbar`;
+    // `overflow: hidden` drops the scrollbar.
+    const gutter = el.sv[P.P_OVERFLOW_Y] === P.OV_HIDDEN ? 0 : 15;
+    content = Math.ceil(columns(el) * averageCharWidth(el)) + gutter;
   } else if (hasOwnText(el)) {
     content = ownTextWidth(el);
   } else if (isTableDisplay(display(el))) {
@@ -876,14 +880,21 @@ function ownTextWidth(el: Node): number {
 }
 
 /** Min-content width of an element's own text: its widest unbreakable run. */
-/** The width of a select's widest label: its options', drawn in the select's own font. */
+/** The width of a select's widest label, its options' drawn in the select's own font, plus the
+ *  arrow area Chrome reserves: a 16 px icon, whatever the font size (Chrome 158 measures a
+ *  125 px label at 16 px in a 143 px field with 1 px borders). */
+const SELECT_ARROW_WIDTH = 16;
 function selectMaxContent(el: Node): number {
   let max = 0;
   for (const option of optionsOf(el)) {
     const label = option.label === "" ? option.text : option.label;
     max = Math.max(max, textWidth(el, label));
   }
-  return max;
+  // A list box shows its options instead of a field, and Chrome gives it no arrow area. A
+  // single-select stays a dropdown at size 1 (and when size is unset, which reads 0), arrow and
+  // all; only a size past 1 lists its options.
+  const select = el as HTMLSelectElement;
+  return max + (select.multiple || select.size > 1 ? 0 : SELECT_ARROW_WIDTH);
 }
 
 /** The options a select holds, in document order, option groups included. */
@@ -897,6 +908,17 @@ function optionsOf(el: Node): HTMLOptionElement[] {
   };
   walk(el);
   return out;
+}
+
+/** The average advance of a character in the element's font, the unit a text field's cols are
+ *  measured in. The font's OS/2 xAvgCharWidth is the answer when the face reports a usable one;
+ *  a face that does not falls back to the advance of "x", and a font without that letter to the
+ *  advance of "0". */
+function averageCharWidth(el: Node): number {
+  const fromTable = hostFontAvgCharWidth(el.sv[P.P_FONT_SIZE], fontKey(el));
+  if (fromTable > 0) return fromTable;
+  const x = textWidth(el, "x");
+  return x > 0 ? x : textWidth(el, "0");
 }
 
 /** The number of columns a textarea's box is wide, from its cols attribute (20 by default). */

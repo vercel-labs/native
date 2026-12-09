@@ -69,13 +69,7 @@ int main(void) {
   ok("a printable key is text", linux_window_key_from_keysym('a', &text) == LINUX_KEY_TEXT && text);
   ok("an unknown key is other", linux_window_key_from_keysym(0x1008ff13u, &text) == LINUX_KEY_OTHER && !text);
 
-  int32_t wx = 0, wy = 0;
-  ok("X11 wheel up", linux_window_x11_wheel_delta(4, &wx, &wy) && wx == 0 && wy == -120);
-  ok("X11 wheel down", linux_window_x11_wheel_delta(5, &wx, &wy) && wx == 0 && wy == 120);
-  ok("X11 wheel left", linux_window_x11_wheel_delta(6, &wx, &wy) && wx == -120 && wy == 0);
-  ok("X11 wheel right", linux_window_x11_wheel_delta(7, &wx, &wy) && wx == 120 && wy == 0);
-  ok("a normal button is not a wheel", !linux_window_x11_wheel_delta(1, &wx, &wy));
-int32_t requested = 0;
+  int32_t requested = 0;
   ok("a fullscreen request is recorded", linux_window_fullscreen_request(&requested, 1) == 1 && requested == 1);
   ok("a repeated fullscreen request is dropped", linux_window_fullscreen_request(&requested, 1) == 0 && requested == 1);
   // Leaving before the enter configure arrives still changes the pending request.

@@ -678,11 +678,23 @@ void linux_window_x11_start_drag(LinuxWindow *w) {
                       (uint32_t)(w->pointer_y * w->scale), 8, 1, 1);
 }
 
-char *linux_window_x11_clipboard_read(LinuxWindow *w, size_t *len) {
+int linux_window_x11_clipboard_read_begin(LinuxWindow *w) {
+  (void)w;
+  return 0; // no X selection is read yet; the host's file clipboard is the fallback
+}
+
+int linux_window_x11_clipboard_read_status(LinuxWindow *w) {
+  (void)w;
+  return LINUX_CLIPBOARD_IDLE;
+}
+
+char *linux_window_x11_clipboard_read_take(LinuxWindow *w, size_t *len) {
   (void)w;
   if (len != NULL) *len = 0;
-  return NULL; // the host's file clipboard is the fallback
+  return NULL;
 }
+
+void linux_window_x11_clipboard_read_cancel(LinuxWindow *w) { (void)w; }
 
 void linux_window_x11_clipboard_write(LinuxWindow *w, const char *text) {
   (void)w;

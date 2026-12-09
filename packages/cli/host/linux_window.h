@@ -63,6 +63,14 @@ typedef struct {
 
 typedef struct LinuxWindow LinuxWindow;
 
+/** A selection read's state, as the event loop advances it. */
+enum {
+  LINUX_CLIPBOARD_IDLE = 0,
+  LINUX_CLIPBOARD_PENDING = 1,
+  LINUX_CLIPBOARD_READY = 2,
+  LINUX_CLIPBOARD_FAILED = 3,
+};
+
 // ---------------------------------------------------------------------------
 // Pure selection and translation helpers, unit-tested without a compositor.
 
@@ -150,7 +158,10 @@ void linux_window_wayland_minimize(LinuxWindow *window);
 void linux_window_wayland_zoom(LinuxWindow *window);
 void linux_window_wayland_focus(LinuxWindow *window, int focused);
 void linux_window_wayland_start_drag(LinuxWindow *window);
-char *linux_window_wayland_clipboard_read(LinuxWindow *window, size_t *len);
+int linux_window_wayland_clipboard_read_begin(LinuxWindow *window);
+int linux_window_wayland_clipboard_read_status(LinuxWindow *window);
+char *linux_window_wayland_clipboard_read_take(LinuxWindow *window, size_t *len);
+void linux_window_wayland_clipboard_read_cancel(LinuxWindow *window);
 void linux_window_wayland_clipboard_write(LinuxWindow *window, const char *text);
 
 /** Whether libxcb.so.1, libxcb-randr.so.0 and libxkbcommon-x11.so.0 can be loaded. */
@@ -178,7 +189,10 @@ void linux_window_x11_minimize(LinuxWindow *window);
 void linux_window_x11_zoom(LinuxWindow *window);
 void linux_window_x11_focus(LinuxWindow *window, int focused);
 void linux_window_x11_start_drag(LinuxWindow *window);
-char *linux_window_x11_clipboard_read(LinuxWindow *window, size_t *len);
+int linux_window_x11_clipboard_read_begin(LinuxWindow *window);
+int linux_window_x11_clipboard_read_status(LinuxWindow *window);
+char *linux_window_x11_clipboard_read_take(LinuxWindow *window, size_t *len);
+void linux_window_x11_clipboard_read_cancel(LinuxWindow *window);
 void linux_window_x11_clipboard_write(LinuxWindow *window, const char *text);
 
 // ---------------------------------------------------------------------------
@@ -208,7 +222,16 @@ void linux_window_minimize(LinuxWindow *window);
 void linux_window_zoom(LinuxWindow *window);
 void linux_window_focus(LinuxWindow *window, int focused);
 void linux_window_start_drag(LinuxWindow *window);
-char *linux_window_clipboard_read(LinuxWindow *window, size_t *len);
+/** Starts reading the selection's text without blocking: answers 1 when the read began and the
+ *  state below is polled, 0 when there is no selection to read and the caller should use its own
+ *  clipboard. */
+int linux_window_clipboard_read_begin(LinuxWindow *window);
+/** The read's state: LINUX_CLIPBOARD_*; IDLE when none started. */
+int linux_window_clipboard_read_status(LinuxWindow *window);
+/** Takes the ready text (malloc'd, `len` set), leaving the read idle. NULL for an empty value. */
+char *linux_window_clipboard_read_take(LinuxWindow *window, size_t *len);
+/** Abandons the read: its pipe is closed and any taken value dropped. */
+void linux_window_clipboard_read_cancel(LinuxWindow *window);
 void linux_window_clipboard_write(LinuxWindow *window, const char *text);
 
 #ifdef NATIVE_WINDOW_TEST
@@ -228,6 +251,10 @@ void linux_window_wayland_test_flood_offers(int count);
 size_t linux_window_wayland_test_external_count(void);
 /** Runs the clipboard data source's send callback and answers the text it wrote. */
 int linux_window_wayland_test_clipboard_send(LinuxWindow *window, char *out, size_t cap);
+/** Hands the data source a pipe whose reader never drains: the send must queue and time out. */
+int linux_window_wayland_test_clipboard_send_stalled(LinuxWindow *window);
+/** The clipboard writes still in flight after the event loop has run. */
+size_t linux_window_wayland_test_clipboard_pending(LinuxWindow *window);
 /** Delivers source_cancelled; answers 1 when the window no longer holds the source. */
 int linux_window_wayland_test_clipboard_cancel(LinuxWindow *window);
 #endif

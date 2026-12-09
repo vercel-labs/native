@@ -38,21 +38,30 @@ try {
   for (let i = 0; i < 100 && !existsSync(join(runtime, socket)); i++) Atomics.wait(wait, 0, 0, 30);
   ok("weston starts with a seat", existsSync(join(runtime, socket)));
   if (existsSync(join(runtime, socket))) {
-    const build = spawnSync("cc", ["-O2", "-Wall", "-Wextra", "-std=gnu11", "-DNATIVE_WINDOW_TEST", "-I", host,
+    // The live harness runs under AddressSanitizer where the machine has it, and plainly where it
+    // does not (the checks are the same; the sanitizer only adds the memory-error gate).
+    const sanitize = spawnSync("cc", ["-print-file-name=libasan.so"], { encoding: "utf8" }).stdout.trim().startsWith("/");
+    const sanitizerFlags = sanitize ? ["-fsanitize=address", "-fno-omit-frame-pointer"] : [];
+    if (!sanitize) console.log("note AddressSanitizer is not installed; running the live checks without it");
+    const build = spawnSync("cc", ["-O1", "-g", ...sanitizerFlags, "-Wall", "-Wextra", "-std=gnu11", "-DNATIVE_WINDOW_TEST", "-I", host,
+      "-I", join(host, "vendor", "xcb"), "-I", join(host, "vendor", "xkbcommon"),
       join(import.meta.dirname, "linux-window-live.c"), join(host, "linux_window.c"),
-      join(host, "linux_wayland.c"), join(host, "vendor", "wayland", "wayland_dyn.c"),
+      join(host, "linux_window_backend.c"), join(host, "linux_window_x11.c"),
+      join(host, "linux_wayland.c"), join(host, "clipboard_transfer.c"),
+      join(host, "vendor", "xcb", "xcb_dyn.c"), join(host, "vendor", "wayland", "wayland_dyn.c"),
       ...["wayland-client-protocol", "xdg-shell-client-protocol",
         "xdg-decoration-unstable-v1-client-protocol", "fractional-scale-v1-client-protocol",
         "viewporter-client-protocol", "presentation-time-client-protocol",
         "text-input-unstable-v3-client-protocol", "cursor-shape-v1-client-protocol",
         "tablet-v2-client-protocol"].map((name) => join(host, "vendor", "wayland", `${name}.c`)),
-      "-o", bin, "-ldl", "-lm"], { encoding: "utf8" });
+      "-o", bin, "-ldl", "-lm", ...(sanitize ? ["-fsanitize=address"] : [])], { encoding: "utf8" });
     ok("the live harness builds", build.status === 0, build.stderr.trim().slice(-800));
     if (build.status === 0) {
       const run = spawnSync(bin, [], {
         encoding: "utf8",
-        env: { ...process.env, XDG_RUNTIME_DIR: runtime, WAYLAND_DISPLAY: socket },
-        timeout: 15000,
+        env: { ...process.env, XDG_RUNTIME_DIR: runtime, WAYLAND_DISPLAY: socket,
+               ...(sanitize ? { ASAN_OPTIONS: "detect_leaks=0:abort_on_error=1" } : {}) },
+        timeout: 40000,
       });
       ok("the window opens and configures on a live compositor", run.status === 0,
          (run.stderr + run.stdout).trim().slice(-800));
@@ -63,8 +72,9 @@ try {
       const older = spawnSync(bin, [], {
         encoding: "utf8",
         env: { ...process.env, XDG_RUNTIME_DIR: runtime, WAYLAND_DISPLAY: socket,
-               NATIVE_WAYLAND_NO_GET_INTERFACE: "1" },
-        timeout: 15000,
+               NATIVE_WAYLAND_NO_GET_INTERFACE: "1",
+               ...(sanitize ? { ASAN_OPTIONS: "detect_leaks=0:abort_on_error=1" } : {}) },
+        timeout: 40000,
       });
       ok("the fallback for an older libwayland still opens the window", older.status === 0,
          (older.stderr + older.stdout).trim().slice(-800));

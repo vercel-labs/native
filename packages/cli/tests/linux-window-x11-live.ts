@@ -35,6 +35,7 @@ try {
       join(import.meta.dirname, "linux-window-x11-live.c"),
       join(host, "linux_window.c"), join(host, "linux_window_backend.c"),
       join(host, "linux_window_x11.c"), join(host, "linux_wayland.c"),
+      join(host, "clipboard_transfer.c"),
       join(host, "vendor", "xcb", "xcb_dyn.c"), join(host, "vendor", "wayland", "wayland_dyn.c"),
       ...["wayland-client-protocol", "xdg-shell-client-protocol",
         "xdg-decoration-unstable-v1-client-protocol", "fractional-scale-v1-client-protocol",

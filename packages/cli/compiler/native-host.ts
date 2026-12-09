@@ -43,9 +43,9 @@ export function hostSource(hostDir: string, platform: NodeJS.Platform = process.
 export const HOST_COMMON_SOURCES = ["audio.c", "audio-decode.c", "stb_vorbis_impl.c", "svg-filter.c"];
 
 /**
- * The compositor's shared core and the D3D11 backend, for a Windows target. macOS and Linux
- * include the core into their own host source; Windows compiles it into objects of its own, since
- * its host is C++ and the core is C.
+ * The compositor's shared core and its C++ backends (D3D11 today, D3D12 as the GPU rasterizer
+ * lands), for a Windows target. macOS and Linux include the core into their own host source;
+ * Windows compiles it into objects of its own, since its host is C++ and the core is C.
  */
 export const WINDOWS_COMPOSITOR_SOURCES = [
   "compositor/compositor.c",
@@ -62,6 +62,7 @@ export const LINUX_WINDOW_SOURCES = [
   "linux_window_backend.c",
   "linux_window_x11.c",
   "linux_wayland.c",
+  "clipboard_transfer.c",
   "vendor/xcb/xcb_dyn.c",
   "vendor/wayland/wayland_dyn.c",
   "vendor/wayland/wayland-client-protocol.c",
@@ -131,9 +132,9 @@ export function windowsSqliteImportLibrary(hostDir: string, buildDir: string): s
   return lib;
 }
 
-/** Whether a host source is the compositor's C++ backend, which needs the C++ toolchain. */
+/** Whether a host source is one of the compositor's C++ backends, which need the C++ toolchain. */
 export function isCompositorBackend(hostSrc: string): boolean {
-  return /compositor[\\/]d3d11\.cpp$/.test(hostSrc);
+  return /compositor[\\/][^\\/]+\.cpp$/.test(hostSrc);
 }
 
 /** The compiler and flags for the compositor's C++ backend: the same toolchain the Windows host
@@ -448,15 +449,25 @@ export function prepareMetalShaders(hostDir: string, buildDir: string,
   };
 }
 
+/** Extra flags a test build adds to every host compile or link, from NATIVE_HOST_CFLAGS and
+ *  NATIVE_HOST_LDFLAGS (space separated). A sanitizer test sets them; a normal build leaves them
+ *  unset, so the shipped host is compiled exactly as before. */
+function hostExtraFlags(name: string): string[] {
+  const raw = process.env[name];
+  if (raw === undefined) return [];
+  return raw.trim().split(/\s+/).filter(Boolean);
+}
+
 /** The compiler and flags that build the host source. `includeDirs` are searched before the
  *  source's own directory, which is how the generated shader header reaches the macOS host. */
 export function hostCompileCommand(hostSrc: string, outObj: string, platform: NodeJS.Platform = process.platform,
                                    target = buildTarget(), includeDirs: string[] = []): { cc: string; args: string[] } {
   if (buildingWindows(platform, target)) return windowsHostCommand(hostSrc, outObj, target);
   if (platform === "darwin") {
-    return { cc: "clang", args: ["-c", "-O2", "-fobjc-arc", "-Wall", ...includeDirs.map((dir) => "-I" + dir), hostSrc, "-o", outObj] };
+    return { cc: "clang", args: ["-c", "-O2", "-fobjc-arc", "-Wall", ...hostExtraFlags("NATIVE_HOST_CFLAGS"),
+                                 ...includeDirs.map((dir) => "-I" + dir), hostSrc, "-o", outObj] };
   }
-  const flags: string[] = ["-c", "-O2", "-Wall"];
+  const flags: string[] = ["-c", "-O2", "-Wall", ...hostExtraFlags("NATIVE_HOST_CFLAGS")];
   // The video backend needs the FFmpeg headers from host/ffmpeg/prefix, which build.sh makes; a
   // tree without them still builds, with a video element that has no backend.
   const ffmpeg = join(dirname(hostSrc), "ffmpeg", "prefix");
@@ -485,7 +496,7 @@ export function hostCommonCompileCommand(hostSrc: string, outObj: string, hostDi
     : ["-I", join(hostDir, "vendor", "xcb"), "-I", join(hostDir, "vendor", "xkbcommon")];
   return {
     cc: MACOS ? "clang" : "cc",
-    args: ["-c", "-O2", "-Wall", "-std=gnu11", "-I", hostDir, ...vendorIncludes, hostSrc, "-o", outObj],
+    args: ["-c", "-O2", "-Wall", "-std=gnu11", ...hostExtraFlags("NATIVE_HOST_CFLAGS"), "-I", hostDir, ...vendorIncludes, hostSrc, "-o", outObj],
   };
 }
 
@@ -501,7 +512,11 @@ function windowsHostCommand(hostSrc: string, outObj: string, target: string | nu
   }
   const gnu = target === null || /-gnu$/.test(target);
   const triple = gnu ? "x86_64-windows-gnu" : "x86_64-windows-msvc";
-  return { cc: "zig", args: ["c++", "-target", triple, "-c", "-O2", "-Wall", "-fno-exceptions", "-fno-rtti", hostSrc, "-o", outObj] };
+  // MinGW-w64's d3d12.h must describe MSVC's hidden-pointer return for the COM methods that
+  // return a descriptor handle by value; every C++ host source is built with this so a compositor
+  // backend that includes the header never disagrees with the device's ABI.
+  return { cc: "zig", args: ["c++", "-target", triple, "-c", "-O2", "-Wall", "-fno-exceptions",
+                             "-fno-rtti", "-DWIDL_EXPLICIT_AGGREGATE_RETURNS", hostSrc, "-o", outObj] };
 }
 
 /** Points a manifest at the platform's libraries and frameworks. */
@@ -515,5 +530,5 @@ export function applyHostLink(manifest: { system_libraries?: string[]; framework
   }
   if (platform === "darwin") return;
   manifest.frameworks = [];
-  manifest.system_libraries = [...LINUX_HOST_LIBRARIES];
+  manifest.system_libraries = [...LINUX_HOST_LIBRARIES, ...hostExtraFlags("NATIVE_HOST_LDFLAGS")];
 }

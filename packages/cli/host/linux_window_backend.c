@@ -141,11 +141,28 @@ void linux_window_start_drag(LinuxWindow *window) {
   else if (using_x11()) linux_window_x11_start_drag(window);
 }
 
-char *linux_window_clipboard_read(LinuxWindow *window, size_t *len) {
-  if (using_wayland()) return linux_window_wayland_clipboard_read(window, len);
-  if (using_x11()) return linux_window_x11_clipboard_read(window, len);
+int linux_window_clipboard_read_begin(LinuxWindow *window) {
+  if (using_wayland()) return linux_window_wayland_clipboard_read_begin(window);
+  if (using_x11()) return linux_window_x11_clipboard_read_begin(window);
+  return 0;
+}
+
+int linux_window_clipboard_read_status(LinuxWindow *window) {
+  if (using_wayland()) return linux_window_wayland_clipboard_read_status(window);
+  if (using_x11()) return linux_window_x11_clipboard_read_status(window);
+  return LINUX_CLIPBOARD_IDLE;
+}
+
+char *linux_window_clipboard_read_take(LinuxWindow *window, size_t *len) {
+  if (using_wayland()) return linux_window_wayland_clipboard_read_take(window, len);
+  if (using_x11()) return linux_window_x11_clipboard_read_take(window, len);
   if (len != NULL) *len = 0;
   return NULL;
+}
+
+void linux_window_clipboard_read_cancel(LinuxWindow *window) {
+  if (using_wayland()) linux_window_wayland_clipboard_read_cancel(window);
+  else if (using_x11()) linux_window_x11_clipboard_read_cancel(window);
 }
 
 void linux_window_clipboard_write(LinuxWindow *window, const char *text) {
