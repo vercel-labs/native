@@ -748,9 +748,17 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   `grid-template-rows` may be `subgrid`: the item then adopts the tracks it spans in its parent for that axis — their
   sizes and the parent's gutter, with the subgrid's own `gap` where it sets one — and its items' line numbers count from
   the subgrid's first line. A subgrid's items contribute their content to the parent's auto track sizing through the
-  subgrid (as a spanning item's contribution), and a subgrid's own margin, padding and border are not yet applied as the
-  extra layer of margin the spec puts on its edge items. Line names written after `subgrid` are read and accepted but
-  don't name lines yet. Not yet: an out-of-flow child placed by auto-placement taking the container's padding box as its
+  subgrid (as a spanning item's contribution), and a subgrid's own margin, border and padding in each axis it subgrids are
+  the extra layer of margin the spec puts on its edge items: the start side's go on the first track it spans and the end
+  side's on the last (both on a single track, the first track being the right-hand one in a right-to-left grid), nested
+  subgrids add theirs to their parent subgrid's, a subgrid with no items still asks for them on its edge tracks, and its
+  items sit inside its content box on what is left of those tracks. A subgrid with items that leaves an edge track empty
+  asks for them through a placeholder spanning from that edge to the items in its nearest occupied track. Its own width
+  is no contribution in an axis it subgrids, even when it spans a single track, and a percentage margin or padding asks
+  the tracks for nothing while they are sized, then resolves against the inline size of its area. A subgrid whose
+  `direction` runs against its parent's adopts the tracks it spans in reverse, its first track being the parent's last. This holds in horizontal writing modes when the
+  parent's tracks are `auto`, `min-content`, `max-content` or flexible, and when the parent's own width is intrinsic, as
+  an `inline-grid`'s is. Line names written after `subgrid` are read and accepted but don't name lines yet. Not yet: an out-of-flow child placed by auto-placement taking the container's padding box as its
   containing block (it takes the content box).
 
 - **Intrinsic sizing:** min-content and max-content widths treat a percentage width as `auto`, as CSS Sizing does,
