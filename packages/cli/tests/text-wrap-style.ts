@@ -76,7 +76,7 @@ function words(n: number): string {
 }
 
 const PAGE = `<!doctype html>
-<html><head><meta name="native-window" content="width=600, height=2000"><style>
+<html><head><meta name="native-window" content="width=600, height=2100"><style>
 body { margin: 0; font-size: 16px; font-family: Helvetica; line-height: 20px; color: black; }
 .row { width: 200px; }
 .big { font-size: 40px; line-height: 50px; width: 60px; height: 100px; }
@@ -93,6 +93,8 @@ body { margin: 0; font-size: 16px; font-family: Helvetica; line-height: 20px; co
 <div class="row" id="bbr" style="text-wrap: balance">${words(8)}<br>${words(8)}</div>
 <div class="row" id="wnl" style="white-space: pre-wrap">${words(8)}\n${words(8)}</div>
 <div class="row" id="bnl" style="white-space: pre-wrap; text-wrap: balance">${words(8)}\n${words(8)}</div>
+<div class="row" id="wcl">${words(8)}<br style="clear: both">${words(8)}</div>
+<div class="row" id="bcl" style="text-wrap: balance">${words(8)}<br style="clear: both">${words(8)}</div>
 <div class="row" id="w3">${words(7)}</div>
 <div class="row" id="p3" style="text-wrap: pretty">${words(7)}</div>
 <div class="row" id="w4">${words(8)}</div>
@@ -138,6 +140,7 @@ requestAnimationFrame(() => {
   requestAnimationFrame(() => {
     const out: string[] = [];
     for (const id of ["w1", "b1", "w2", "b2", "w6", "b6", "w7", "b7", "wbr", "bbr", "wnl", "bnl",
+      "wcl", "bcl",
       "w3", "p3", "w4", "p4",
       "n1", "n2", "n3", "n4", "h1", "h2", "h3", "h4", "h5", "h6", "h7"]) {
       const st = stats(id);
@@ -276,6 +279,12 @@ check("a preserved newline balances the segment before it too",
 check("the lines after a preserved newline keep their wrap",
   same(lines("bnl").slice(2), lines("wnl").slice(2)),
   `${lines("bnl").slice(2).map((l) => l.words).join("/")} against ${lines("wnl").slice(2).map((l) => l.words).join("/")}`);
+
+check("a clear break keeps the content after it",
+  lines("bcl").length === lines("wcl").length &&
+  lines("bcl")[0].words === 4 && lines("bcl")[2].words === lines("wcl")[2].words &&
+  lines("bcl")[3].words === lines("wcl")[3].words,
+  `balanced ${lines("bcl").map((l) => l.words).join("/")} against wrapped ${lines("wcl").map((l) => l.words).join("/")}`);
 
 check("pretty moves the word before a lone last word down",
   lines("p3").length === lines("w3").length && lines("p3")[lines("p3").length - 1].words === 2 &&

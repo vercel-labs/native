@@ -1236,17 +1236,12 @@ function balanceSegment(seg: Piece[], avail: number, indent: number): Line[] {
   }
   if (out.length !== n) return natural;
   if (trailing !== null) {
-    // The forced break ended the group's last line; one that clears floats opens the line the
-    // next group starts on.
+    // The forced break ended the group's last line. A break that clears floats opens the line
+    // the next group starts on: that line is not this group's to build, and an empty one here
+    // would take the first line of the content after the break when the groups are joined.
     out[out.length - 1].forced = true;
-    const clear = trailing.style.sv[P.P_CLEAR];
-    if (clear !== P.CL_NONE) {
-      const next = new Line();
-      next.clear = clear;
-      out.push(next);
-    }
   }
-  return out.length === natural.length ? out : natural;
+  return out;
 }
 
 /**
