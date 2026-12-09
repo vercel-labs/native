@@ -31,6 +31,19 @@ int main(void) {
     return 1;
   }
   for (int i = 0; i < 12; i++) linux_window_poll(w, 10, NULL);
+  // A clipboard flood must not evict the window's proxy metadata: resize after thousands of
+  // event-created offers, then keep dispatching (which acks the configure with the real serial).
+#ifdef NATIVE_WINDOW_TEST
+  linux_window_wayland_test_flood_offers(5000);
+  if (linux_window_wayland_test_external_count() != 256) { printf("FAIL offer pool cap\n"); linux_window_destroy(w); return 1; }
+#endif
+  linux_window_set_size(w, 400, 300);
+  for (int i = 0; i < 50; i++) linux_window_poll(w, 10, NULL);
+  if (linux_window_width(w) < 399 || linux_window_width(w) > 400) {
+    printf("FAIL resize after offer flood width=%.0f\n", linux_window_width(w));
+    linux_window_destroy(w);
+    return 1;
+  }
   linux_window_set_title(w, (const uint8_t *)"native window 2", 15);
   linux_window_set_resizable(w, 0);
   linux_window_set_size_limits(w, 100, 100, 800, 600);

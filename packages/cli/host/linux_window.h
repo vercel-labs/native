@@ -168,6 +168,10 @@ char *linux_window_clipboard_read(LinuxWindow *window, size_t *len);
 void linux_window_clipboard_write(LinuxWindow *window, const char *text);
 
 #ifdef NATIVE_WINDOW_TEST
+/** Registers `count` synthetic event-created offers, as a clipboard flood would. */
+void linux_window_wayland_test_flood_offers(int count);
+/** The number of registered event-created (offer) entries. */
+size_t linux_window_wayland_test_external_count(void);
 /** Runs the clipboard data source's send callback and answers the text it wrote. */
 int linux_window_wayland_test_clipboard_send(LinuxWindow *window, char *out, size_t cap);
 /** Delivers source_cancelled; answers 1 when the window no longer holds the source. */

@@ -33,6 +33,10 @@
 
 /** libwayland created this proxy from an event; register its interface for request marshalling. */
 void linux_wayland_remember_proxy(void *proxy, const struct wl_interface *interface);
+#ifdef NATIVE_WINDOW_TEST
+void linux_wayland_test_remember_external(void *proxy, const struct wl_interface *interface);
+size_t linux_wayland_test_external_count(void);
+#endif
 
 // Linux input-event-codes.h's button numbers, kept local so the build needs no kernel headers.
 #define WAYLAND_BTN_LEFT 0x110u
@@ -672,6 +676,9 @@ static const struct wl_data_offer_listener OFFER_LISTENER = { offer_mime, NULL, 
 static void device_data_offer(void *data, struct wl_data_device *device, struct wl_data_offer *offer) {
   (void)device;
   LinuxWindow *w = (LinuxWindow *)data;
+  // A new offer replaces the selection's previous one; destroy the old proxy so the shim's
+  // external-entry count follows the live offers rather than every offer ever seen.
+  if (w->offer != NULL && w->offer != offer) wl_data_offer_destroy(w->offer);
   w->offer = offer;
   w->offer_text = 0;
   // The offer is an event-created proxy; its requests (receive/destroy) need its interface when
@@ -698,8 +705,9 @@ static void device_drop(void *data, struct wl_data_device *device) { (void)data;
 static void device_selection(void *data, struct wl_data_device *device, struct wl_data_offer *offer) {
   (void)device;
   LinuxWindow *w = (LinuxWindow *)data;
-  if (offer == NULL) {
-    w->offer = NULL;
+  if (w->offer != offer) {
+    if (w->offer != NULL) wl_data_offer_destroy(w->offer);
+    w->offer = offer;
     w->offer_text = 0;
   }
 }
@@ -1025,6 +1033,17 @@ static void source_release(LinuxWindow *w) {
 }
 
 #ifdef NATIVE_WINDOW_TEST
+/** Test hook: fills the external pool as a clipboard flood would, without a compositor. */
+void linux_window_wayland_test_flood_offers(int count) {
+  for (int i = 0; i < count; i++) {
+    void *fake = (void *)(uintptr_t)(0x10000000u + (unsigned)i * 32u);
+    linux_wayland_test_remember_external(fake, &wl_data_offer_interface);
+  }
+}
+
+/** Test hook: the number of registered external (offer) entries. */
+size_t linux_window_wayland_test_external_count(void) { return linux_wayland_test_external_count(); }
+
 /** Test hook: runs the data source's send callback for `text/plain` into a pipe and returns the
  *  bytes, so a test exercises the listener's real user data without a focused compositor. */
 int linux_window_wayland_test_clipboard_send(LinuxWindow *w, char *out, size_t cap) {

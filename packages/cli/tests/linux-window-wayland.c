@@ -11,6 +11,8 @@
 void linux_wayland_test_remember(void *proxy, const struct wl_interface *interface);
 void linux_wayland_test_forget(void *proxy);
 const struct wl_interface *linux_wayland_test_interface(void *proxy);
+void linux_wayland_test_remember_external(void *proxy, const struct wl_interface *interface);
+size_t linux_wayland_test_external_count(void);
 #endif
 
 static int failed;
@@ -115,6 +117,17 @@ int main(void) {
   linux_wayland_test_forget(proxy);
   linux_wayland_test_remember(proxy, &wl_data_offer_interface);
   ok("a newer generation after forget wins", linux_wayland_test_interface(proxy) == &wl_data_offer_interface);
+  linux_wayland_test_forget(proxy);
+
+  // A flood of event-created offers is capped and never evicts a core proxy.
+  struct wl_proxy *window_proxy = (struct wl_proxy *)(uintptr_t)0x2000;
+  linux_wayland_test_remember(window_proxy, &wl_surface_interface);
+  for (int i = 0; i < 5000; i++) {
+    linux_wayland_test_remember_external((void *)(uintptr_t)(0x300000 + i * 32), &wl_data_offer_interface);
+  }
+  ok("a flood of offers keeps the core entry", linux_wayland_test_interface(window_proxy) == &wl_surface_interface);
+  ok("the external pool is capped", linux_wayland_test_external_count() == 256);
+  linux_wayland_test_forget(window_proxy);
 #endif
   for (int i = 0; i < 200; i++) {
     LinuxHostEvent e;
