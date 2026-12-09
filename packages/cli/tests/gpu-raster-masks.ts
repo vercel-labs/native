@@ -115,6 +115,12 @@ html, body { margin: 0; width: ${W}px; height: ${H}px; background: #f7f8fa; }
   overflow: hidden; }
 #clipchild span { position: absolute; left: -20px; top: 10px; width: 140px; height: 30px;
   opacity: 0.55; background: #0891b2; }
+/* An opacity group inside a mask whose text run and underlined decoration line overflow the
+   group's box: the layer is sized to the ink the commands cannot bound, so the run is not cut. */
+#inktext { position: absolute; left: 20px; top: 470px; width: 120px; height: 40px;
+  -webkit-mask-image: linear-gradient(90deg, #000, #000); mask-image: linear-gradient(90deg, #000, #000); }
+#inktext div { position: absolute; left: 4px; top: 6px; opacity: 0.6; white-space: nowrap;
+  font: 14px/1.2 sans-serif; color: #1f2937; text-decoration: underline; }
 </style></head><body>
 <div id="shift"><div></div></div>
 <div id="faded"><div></div></div>
@@ -122,6 +128,7 @@ html, body { margin: 0; width: ${W}px; height: ${H}px; background: #f7f8fa; }
 <div id="corners3"><div></div></div>
 <div id="ink"><div></div><span></span></div>
 <div id="clipchild"><div><span></span></div></div>
+<div id="inktext"><div>An overflowing run of text inside the group</div></div>
 </body></html>`;
 
 const PAGE_B = `<!doctype html><html><head><meta charset="utf-8">

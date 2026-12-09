@@ -926,7 +926,13 @@ static int scene_ink_range(CmdList *list, size_t first, size_t last, const Scene
     if (cmd->kind == CMD_CLIP || cmd->kind == CMD_UNCLIP || cmd->kind == CMD_CLIP_ROUND) continue;
     if (cmd->kind == CMD_MASK_PUSH || cmd->kind == CMD_MASK_POP) continue;
     if (cmd->kind == CMD_EFFECT_PUSH || cmd->kind == CMD_EFFECT_POP) continue;
+    // A text run's width is known only after shaping, and the command carries no box for it: the
+    // range cannot be bounded from the commands alone.
+    if ((cmd->kind == CMD_TEXT || cmd->kind == CMD_TEXT_SHADOW) && (cmd->w <= 0.0 || cmd->h <= 0.0)) {
+      return 0;
+    }
     double pad = 0.0;
+    if (cmd->kind == CMD_LINE) pad += cmd->line_width * 0.5;
     if (cmd->kind == CMD_SHADOW || cmd->kind == CMD_SHADOW_INSET || cmd->kind == CMD_TEXT_SHADOW) {
       pad += fabs(cmd->dx) + fabs(cmd->dy) + 2 * fabs(cmd->blur) + fabs(cmd->line_width);
     }
@@ -1075,10 +1081,24 @@ static int scene_effect_alpha(GpuScene *s, GpuMetal *gpu, CmdList *list, int lis
     }
   }
   if (pop == 0) return 0;
+  // The layer is clipped to the surrounding state's clip: where the clip cuts, the box stops, so
+  // the texture is no larger than what can paint.
+  double cx0 = 0.0, cy0 = 0.0, cx1 = (double)s->pw, cy1 = (double)s->ph;
+  for (int k = 0; k < st->clip_count; k++) {
+    const CompWalkClip *cl = &st->clips[k];
+    if (cl->x > cx0) cx0 = cl->x;
+    if (cl->y > cy0) cy0 = cl->y;
+    if (cl->x + cl->w < cx1) cx1 = cl->x + cl->w;
+    if (cl->y + cl->h < cy1) cy1 = cl->y + cl->h;
+  }
+  if (cx1 <= cx0 || cy1 <= cy0) { *after = pop; return 1; }
   // The layer must hold the group's ink, not just its border box: an overflowing child, an
-  // outline, a shadow or a retained layer child would otherwise be cut at the box.
+  // outline, a shadow or a retained layer child would otherwise be cut at the box. A range the
+  // commands cannot bound (a shaped text run) uses the clip, which is exact and never crops.
   double minx = 1e18, miny = 1e18, maxx = -1e18, maxy = -1e18;
-  if (!scene_ink_range(list, at + 1, pop, &st->t, &minx, &miny, &maxx, &maxy, 0)) return 0;
+  if (!scene_ink_range(list, at + 1, pop, &st->t, &minx, &miny, &maxx, &maxy, 0)) {
+    minx = cx0; miny = cy0; maxx = cx1; maxy = cy1;
+  }
   if (!(maxx > minx && maxy > miny)) {
     double xs[2] = {push->x, push->x + push->w}, ys[2] = {push->y, push->y + push->h};
     minx = miny = 1e18; maxx = maxy = -1e18;
@@ -1089,18 +1109,12 @@ static int scene_effect_alpha(GpuScene *s, GpuMetal *gpu, CmdList *list, int lis
       if (py < miny) miny = py; if (py > maxy) maxy = py;
     }
   }
-  // The layer is clipped to the surrounding state's clip: where the clip cuts, the box stops, so
-  // the texture is no larger than what can paint.
-  double cx0 = minx, cy0 = miny, cx1 = maxx, cy1 = maxy;
-  for (int k = 0; k < st->clip_count; k++) {
-    const CompWalkClip *cl = &st->clips[k];
-    if (cl->x > cx0) cx0 = cl->x;
-    if (cl->y > cy0) cy0 = cl->y;
-    if (cl->x + cl->w < cx1) cx1 = cl->x + cl->w;
-    if (cl->y + cl->h < cy1) cy1 = cl->y + cl->h;
-  }
+  // The ink is held to the clip computed above.
+  if (minx < cx0) minx = cx0;
+  if (miny < cy0) miny = cy0;
+  if (maxx > cx1) maxx = cx1;
+  if (maxy > cy1) maxy = cy1;
   if (cx1 <= cx0 || cy1 <= cy0) { *after = pop; return 1; }
-  minx = cx0; miny = cy0; maxx = cx1; maxy = cy1;
   int bx = (int)floor(minx), by = (int)floor(miny);
   int bw = (int)ceil(maxx) - bx, bh = (int)ceil(maxy) - by;
   if (bw <= 0 || bh <= 0) { *after = pop; return 1; }
