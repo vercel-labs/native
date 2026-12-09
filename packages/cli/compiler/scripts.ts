@@ -40,6 +40,57 @@ export function mentions(text: string, name: string): boolean {
  *  are terminators as much as CR and LF are. */
 const LINE_TERMINATOR = /[\n\r\u2028\u2029]/;
 
+// One-character tests the scanners run at every character, read from the character code rather
+// than through a regular expression. Each answers as the expression it stands for would, a missing
+// character included: `/[\w$]/.test(undefined)` reads the string "undefined", so it is true.
+
+/** `/\s/.test(c)`: whitespace or a line terminator. */
+function isSpace(c: string | undefined): boolean {
+  return c !== undefined && isSpaceCode(c.charCodeAt(0));
+}
+
+/** `isSpace`, from a character code. */
+function isSpaceCode(n: number): boolean {
+  return n === 32 || (n >= 9 && n <= 13) || (n >= 160 && (n === 160 || n === 5760 || (n >= 8192 && n <= 8202) ||
+    n === 8232 || n === 8233 || n === 8239 || n === 8287 || n === 12288 || n === 65279));
+}
+
+/** `isNameChar`, from a character code. */
+function isNameCode(n: number): boolean {
+  return (n >= 97 && n <= 122) || (n >= 65 && n <= 90) || (n >= 48 && n <= 57) || n === 95 || n === 36;
+}
+
+/** `LINE_TERMINATOR.test(c)`. */
+function isLineTerminator(c: string | undefined): boolean {
+  if (c === undefined) return false;
+  const n = c.charCodeAt(0);
+  return n === 10 || n === 13 || n === 8232 || n === 8233;
+}
+
+/** `/[A-Za-z_$]/.test(c)`: a character an identifier may start with. */
+function isNameStart(c: string | undefined): boolean {
+  if (c === undefined) return true;
+  const n = c.charCodeAt(0);
+  return (n >= 97 && n <= 122) || (n >= 65 && n <= 90) || n === 95 || n === 36;
+}
+
+/** `/[0-9]/.test(c)`. */
+function isDigit(c: string | undefined): boolean {
+  if (c === undefined) return false;
+  const n = c.charCodeAt(0);
+  return n >= 48 && n <= 57;
+}
+
+/** `/[\w$]/.test(c)`: a character an identifier may hold. */
+function isNameChar(c: string | undefined): boolean {
+  return isNameStart(c) || isDigit(c);
+}
+
+/** `/[\w$.]/.test(c)`: a name's character or a dot. */
+function isNameCharOrDot(c: string | undefined): boolean {
+  return isNameChar(c) || c === ".";
+}
+
 /**
  * The program text with comments blanked and the inside of string literals blanked, keeping the
  * quotes and the code a template literal's `${…}` holds, so a scan for statements sees only code.
@@ -49,14 +100,17 @@ const LINE_TERMINATOR = /[\n\r\u2028\u2029]/;
  * a string is not an import.
  */
 function codeOnly(text: string): string {
-  const out = text.split("");
   const n = text.length;
+  // How each character is blanked: 0 keeps it, 1 blanks it unless it is a line terminator, 2
+  // blanks it whatever it is. The text is copied once at the end, with its marks applied.
+  const blanked = new Uint8Array(n);
   // `keepLines` holds the line terminators a comment leaves in place, since a `;` a line break
   // inserts depends on them. A string or template literal's content has none: a `\`-newline there
   // is a line continuation, and a newline in a template is text, so both blank whole and the scan
   // sees no statement break.
   const blank = (from: number, to: number, keepLines = true): void => {
-    for (let k = from; k < to && k < n; k++) if (!keepLines || !LINE_TERMINATOR.test(out[k])) out[k] = " ";
+    const kind = keepLines ? 1 : 2;
+    for (let k = from; k < to && k < n; k++) if (blanked[k] < kind) blanked[k] = kind;
   };
   // 0 = code, 1 = template literal content. `braces` counts the open braces of the `${…}` on top.
   const stack: number[] = [0];
@@ -111,8 +165,8 @@ function codeOnly(text: string): string {
     let k = from;
     while (k < to) {
       const c = text[k];
-      if (LINE_TERMINATOR.test(c)) return false;
-      if (/\s/.test(c)) {
+      if (isLineTerminator(c)) return false;
+      if (isSpace(c)) {
         k++;
         continue;
       }
@@ -158,16 +212,17 @@ function codeOnly(text: string): string {
       continue;
     }
     // Whitespace leaves the last token in place: a `/` on the next line still follows it.
-    if (/\s/.test(c)) {
-      if (LINE_TERMINATOR.test(c)) broke = true;
-      i++;
+    if (isSpace(c)) {
+      const run = spaceRun(text, i);
+      if (run % 2 === 1) broke = true;
+      i = Math.floor(run / 2);
       continue;
     }
     if (c === "/" && text[i + 1] === "/") {
       // A line comment ends at any line terminator, not only at `\n`: U+2028 and U+2029 end one
       // too, and a `\r` alone does as well.
       let end = i;
-      while (end < n && !LINE_TERMINATOR.test(text[end])) end++;
+      while (end < n && !isLineTerminator(text[end])) end++;
       blank(i, end);
       broke = true;
       i = end;
@@ -322,9 +377,9 @@ function codeOnly(text: string): string {
       i++;
       continue;
     }
-    if (/[A-Za-z_$]/.test(c) && (i === 0 || !/[\w$]/.test(text[i - 1]))) {
+    if (isNameStart(c) && (i === 0 || !isNameChar(text[i - 1]))) {
       let k = i + 1;
-      while (k < n && /[\w$]/.test(text[k])) k++;
+      while (k < n && isNameChar(text[k])) k++;
       // A property name after a `.` is not the keyword it spells (`obj.of`). The last token
       // survives whitespace and comments, so `obj. /* c */ of` counts as a property too.
       const qualified = prev === ".";
@@ -354,9 +409,9 @@ function codeOnly(text: string): string {
       i = k;
       continue;
     }
-    if (/[0-9]/.test(c) || (c === "." && /[0-9]/.test(text[i + 1] ?? ""))) {
+    if (isDigit(c) || (c === "." && isDigit(text[i + 1] ?? ""))) {
       let k = i + 1;
-      while (k < n && /[\w$.]/.test(text[k])) k++;
+      while (k < n && isNameCharOrDot(text[k])) k++;
       prev = "w";
       prevWord = "";
       i = k;
@@ -397,7 +452,34 @@ function codeOnly(text: string): string {
     prevWord = "";
     i++;
   }
-  return out.join("");
+  return blankedText(text, blanked);
+}
+
+const SURROGATE = /[\uD800-\uDFFF]/;
+// A Uint16Array holds its codes in the platform's byte order, so the decoder reads that order; it keeps
+// a leading U+FEFF, so the text stays as long as the one it was made from.
+const UTF16 = new TextDecoder(new Uint8Array(new Uint16Array([1]).buffer)[0] === 1 ? "utf-16le" : "utf-16be", { ignoreBOM: true });
+
+/** `text` with the characters `blanked` marks turned to spaces: a 1 keeps a line terminator where
+ *  it stands, a 2 blanks it too. The characters are copied as codes and turned back into one
+ *  string, so no string is made per character. */
+function blankedText(text: string, blanked: Uint8Array): string {
+  const n = text.length;
+  const codes = new Uint16Array(n);
+  for (let k = 0; k < n; k++) {
+    const c = text.charCodeAt(k);
+    const kind = blanked[k];
+    codes[k] = kind === 0 || (kind === 1 && (c === 10 || c === 13 || c === 8232 || c === 8233)) ? c : 32;
+  }
+  // A decoder turns a lone surrogate into U+FFFD, so a text that holds a surrogate at all is
+  // turned back a chunk of codes at a time instead, which keeps every code as it was.
+  if (!SURROGATE.test(text)) return UTF16.decode(codes);
+  const parts: string[] = [];
+  const CHUNK = 8192;
+  for (let k = 0; k < n; k += CHUNK) {
+    parts.push(String.fromCharCode.apply(null, codes.subarray(k, Math.min(n, k + CHUNK)) as unknown as number[]));
+  }
+  return parts.join("");
 }
 
 /** The index of the quote that closes the string starting at `quote`, or -1. */
@@ -427,14 +509,14 @@ function useStrictAt(text: string, at: number): boolean {
     for (;;) {
       const c = text[i];
       if (c === undefined) return { at: i, broke };
-      if (/\s/.test(c)) {
-        if (LINE_TERMINATOR.test(c)) broke = true;
+      if (isSpace(c)) {
+        if (isLineTerminator(c)) broke = true;
         i++;
         continue;
       }
       if (c === "/" && text[i + 1] === "/") {
         let end = i;
-        while (end < text.length && !LINE_TERMINATOR.test(text[end])) end++;
+        while (end < text.length && !isLineTerminator(text[end])) end++;
         broke = true;
         i = end;
         continue;
@@ -460,7 +542,7 @@ function useStrictAt(text: string, at: number): boolean {
     if ("([`+-*/%&|^<>=?:,.".indexOf(c) >= 0) return !((c === "+" || c === "-") && text[at + 1] === c);
     if (c === "i" || c === "o") {
       let end = at;
-      while (end < text.length && /[\w$]/.test(text[end])) end++;
+      while (end < text.length && isNameChar(text[end])) end++;
       const word = text.slice(at, end);
       return word === "in" || word === "instanceof";
     }
@@ -570,13 +652,13 @@ export function importBindings(text: string): Set<string> {
       i++;
       continue;
     }
-    if (depth === 0 && lineStart && code.startsWith("import", i) && !/[\w$.]/.test(code[i + 6] ?? "")) {
+    if (depth === 0 && lineStart && code.startsWith("import", i) && !isNameCharOrDot(code[i + 6] ?? "")) {
       // `import(` is a dynamic import and `import.meta` is the module record: expressions, not
       // declarations, so neither binds a name however the statement ends.
       // A newline or a comment may sit between `import` and its argument, as in a token stream:
       // skip all whitespace (the comments are already spaces) before asking what follows.
       let k = i + 6;
-      while (k < n && /\s/.test(code[k])) k++;
+      while (k < n && isSpace(code[k])) k++;
       if (code[k] !== "(" && code[k] !== ".") {
         const parsed = readImport(code, i + 6);
         if (parsed !== null) {
@@ -690,7 +772,7 @@ export interface ScriptStatement {
 /** The next word after `i`, for the tokens that continue a statement past its closing brace. */
 function nextWord(text: string, i: number): string {
   let j = i;
-  while (j < text.length && /\s/.test(text[j])) j++;
+  while (j < text.length && isSpace(text[j])) j++;
   const m = /^[A-Za-z]+/.exec(text.slice(j, j + 10));
   return m === null ? "" : m[0];
 }
@@ -699,7 +781,7 @@ function nextWord(text: string, i: number): string {
 function nextSignificant(text: string, i: number): string {
   let j = i;
   for (;;) {
-    while (j < text.length && /\s/.test(text[j])) j++;
+    while (j < text.length && isSpace(text[j])) j++;
     if (text[j] === "/" && text[j + 1] === "/") {
       const nl = text.indexOf("\n", j);
       j = nl < 0 ? text.length : nl + 1;
@@ -882,7 +964,7 @@ export function scriptStatements(text: string): ScriptStatement[] {
       literal();
       continue;
     }
-    if (start < 0 && !/\s/.test(c)) start = i;
+    if (start < 0 && !isSpace(c)) start = i;
     if ((c === "+" && text[i + 1] === "+") || (c === "-" && text[i + 1] === "-")) {
       // An increment or decrement leaves a value where a value can stand, so a `/` after it
       // divides (`a++ / b / c`) instead of opening a pattern, as it does after any other value.
@@ -923,12 +1005,12 @@ export function scriptStatements(text: string): ScriptStatement[] {
       }
       continue;
     }
-    if (!/\s/.test(c)) {
-      prev = /[A-Za-z_$]/.test(c) ? "w" : c;
+    if (!isSpace(c)) {
+      prev = isNameStart(c) ? "w" : c;
       prevWord = "";
-      if (/[A-Za-z_$]/.test(c)) {
+      if (isNameStart(c)) {
         let j = i;
-        while (j < text.length && /[\w$]/.test(text[j])) j++;
+        while (j < text.length && isNameChar(text[j])) j++;
         prevWord = text.slice(i, j);
         i = j - 1;
       }
@@ -1028,9 +1110,9 @@ export function identifiersOf(text: string): string[] {
       i = j;
       continue;
     }
-    if (!/[A-Za-z_$]/.test(c) || (i > 0 && /[\w$]/.test(text[i - 1]))) continue;
+    if (!isNameStart(c) || (i > 0 && isNameChar(text[i - 1]))) continue;
     let j = i + 1;
-    while (j < text.length && /[\w$]/.test(text[j])) j++;
+    while (j < text.length && isNameChar(text[j])) j++;
     const id = text.slice(i, j);
     if (!seen.has(id)) {
       seen.add(id);
@@ -1249,8 +1331,8 @@ function patternNames(target: string, allowMembers = false): string[] | null {
     let start = 0;
     let end = text.length;
     for (;;) {
-      while (start < end && /\s/.test(text[start])) start++;
-      while (end > start && /\s/.test(text[end - 1])) end--;
+      while (start < end && isSpace(text[start])) start++;
+      while (end > start && isSpace(text[end - 1])) end--;
       if (start >= end || text[start] !== "(" || pairs.get(start) !== end - 1) break;
       start += 1;
       end -= 1;
@@ -1425,14 +1507,14 @@ function freeNames(text: string): string[] {
       brace--;
       continue;
     }
-    if (!/[A-Za-z_$]/.test(c) || (i > 0 && /[\w$]/.test(text[i - 1]))) continue;
+    if (!isNameStart(c) || (i > 0 && isNameChar(text[i - 1]))) continue;
     let j = i + 1;
-    while (j < text.length && /[\w$]/.test(text[j])) j++;
+    while (j < text.length && isNameChar(text[j])) j++;
     const id = text.slice(i, j);
     let before = i - 1;
-    while (before >= 0 && /\s/.test(text[before])) before--;
+    while (before >= 0 && isSpace(text[before])) before--;
     let after = j;
-    while (after < text.length && /\s/.test(text[after])) after++;
+    while (after < text.length && isSpace(text[after])) after++;
     i = j - 1;
     // `a.b` reads `a`; `{ b: 1 }` names a key. A bare `{ b }` reads `b`.
     if (before >= 0 && text[before] === ".") continue;
@@ -1504,10 +1586,10 @@ export function topLevelDeclarations(text: string): Set<string> {
       depth--;
       continue;
     }
-    if (depth !== 0 || !/[A-Za-z_$]/.test(c) || (i > 0 && /[\w$]/.test(text[i - 1]))) continue;
+    if (depth !== 0 || !isNameStart(c) || (i > 0 && isNameChar(text[i - 1]))) continue;
     DECL_AT_SITE.lastIndex = i;
     const m = DECL_AT_SITE.exec(text);
-    if (m !== null && (i === 0 || !/[\w$.]/.test(text[i - 1]))) {
+    if (m !== null && (i === 0 || !isNameCharOrDot(text[i - 1]))) {
       names.add(m[2]);
       i += m[0].length - 1;
     }
@@ -1563,10 +1645,10 @@ export function windowVarNames(text: string): string[] {
       depth--;
       continue;
     }
-    if (depth !== 0 || !/[A-Za-z_$]/.test(c) || (i > 0 && /[\w$]/.test(text[i - 1]))) continue;
+    if (depth !== 0 || !isNameStart(c) || (i > 0 && isNameChar(text[i - 1]))) continue;
     VAR_FUNCTION_AT_SITE.lastIndex = i;
     const m = VAR_FUNCTION_AT_SITE.exec(text);
-    if (m === null || (i > 0 && /[\w$.]/.test(text[i - 1]))) continue;
+    if (m === null || (i > 0 && isNameCharOrDot(text[i - 1]))) continue;
     add(m[2]);
     let j = i + m[0].length;
     if (m[1] === "var") {
@@ -1635,26 +1717,84 @@ export function windowAliases(text: string, bound: Set<string>, declared: Set<st
 /** The index of the first character at or after `at` that is not whitespace. */
 function nextCode(code: string, at: number): number {
   let i = at;
-  while (i < code.length && /\s/.test(code[i])) i++;
+  while (i < code.length && isSpaceCode(code.charCodeAt(i))) i++;
+  return i;
+}
+
+// The scans below step over a name, a number or a run of whitespace through these helpers rather
+// than with a loop of their own: a short loop inside a long scan's loop gets compiled on its own
+// and thrown away at each exit, which costs more than the step it takes.
+
+/** The index just past the name characters that start at `at`. */
+function nameEnd(code: string, at: number): number {
+  let i = at;
+  while (i < code.length && isNameCode(code.charCodeAt(i))) i++;
+  return i;
+}
+
+/** The index just past the name characters and dots that start at `at`. */
+function nameOrDotEnd(code: string, at: number): number {
+  let i = at;
+  while (i < code.length && isNameCharOrDot(code[i])) i++;
+  return i;
+}
+
+/** The run of whitespace that starts at `at`: twice the index just past it, plus one when the run
+ *  holds a line terminator. */
+function spaceRun(code: string, at: number): number {
+  let i = at;
+  let broke = 0;
+  for (; i < code.length; i++) {
+    const c = code.charCodeAt(i);
+    if (!isSpaceCode(c)) break;
+    if (c === 10 || c === 13 || c === 8232 || c === 8233) broke = 1;
+  }
+  return i * 2 + broke;
+}
+
+/** The index of the last character at or before `at` that is not whitespace, or -1. */
+function prevCode(code: string, at: number): number {
+  let i = at;
+  while (i >= 0 && isSpaceCode(code.charCodeAt(i))) i--;
   return i;
 }
 
 /** The identifier that follows `at`, or "" when the next token is not one. */
 function nextWordAfter(code: string, at: number): string {
   const from = nextCode(code, at);
-  const word = /^[A-Za-z_$][\w$]*/.exec(code.slice(from, from + 64));
-  return word === null ? "" : word[0];
+  if (from >= code.length || !isNameStart(code[from])) return "";
+  return code.slice(from, nameEnd(code, from));
+}
+
+/** Pairs every `(`, `[` and `{` of `code` with its close in one pass: the index of the close each
+ *  open bracket's index pairs with, or -1 for none (and for an index that holds no open bracket).
+ *  Each pair is matched on its own, as counting that pair alone would: a `(` closes at the first
+ *  `)` that brings its own count back to zero, whatever `[` or `{` stand between. */
+function matchBrackets(code: string): Int32Array {
+  const close = new Int32Array(code.length).fill(-1);
+  const parens: number[] = [];
+  const squares: number[] = [];
+  const braces: number[] = [];
+  for (let i = 0; i < code.length; i++) {
+    const c = code.charCodeAt(i);
+    if (c === 40) parens.push(i);
+    else if (c === 91) squares.push(i);
+    else if (c === 123) braces.push(i);
+    else if (c === 41) { const open = parens.pop(); if (open !== undefined) close[open] = i; }
+    else if (c === 93) { const open = squares.pop(); if (open !== undefined) close[open] = i; }
+    else if (c === 125) { const open = braces.pop(); if (open !== undefined) close[open] = i; }
+  }
+  return close;
 }
 
 /** The index of the bracket that closes the one at `open`, or -1. The text read here has no
- *  bracket inside a string or a comment, so counting the one pair is enough. */
-function closingBracket(code: string, open: number, openChar: string, closeChar: string): number {
-  let depth = 0;
-  for (let i = open; i < code.length; i++) {
-    if (code[i] === openChar) depth++;
-    else if (code[i] === closeChar && --depth === 0) return i;
-  }
-  return -1;
+ *  bracket inside a string or a comment, so counting the one pair is enough. `closes` is the
+ *  text's `matchBrackets`, matched once for the whole scan, so a lookup at every bracket keeps the
+ *  scan linear in the text's length. */
+function closingBracket(code: string, closes: Int32Array, open: number, openChar: string, closeChar: string): number {
+  if (code[open] !== openChar) return -1;
+  const close = closes[open];
+  return close >= 0 && code[close] === closeChar ? close : -1;
 }
 
 /** Whether a plain `=` assignment stands at `at`. Only it makes an undeclared name the page's
@@ -1705,7 +1845,7 @@ function forSeparator(code: string, from: number, to: number): number {
     // A `;` at the head's own depth starts the second clause: the loop counts, so an `in` after it
     // is the operator and not the head's.
     else if (depth === 0 && c === ";") return -1;
-    else if (depth === 0 && /[A-Za-z_$]/.test(c) && (i === from || !/[\w$.]/.test(code[i - 1]))) {
+    else if (depth === 0 && isNameStart(c) && (i === from || !isNameCharOrDot(code[i - 1]))) {
       const word = /^[A-Za-z_$][\w$]*/.exec(code.slice(i, to));
       if (word !== null && i > first && (word[0] === "of" || word[0] === "in")) return i;
     }
@@ -1737,6 +1877,7 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
   // Comments and the inside of strings are not code, so a name written in one is no write. The
   // code a template literal's `${…}` holds is code, and stays.
   const code = codeOnly(text);
+  const closes = matchBrackets(code);
   const names = new Set<string>();
   // A scope the scan keeps open: the names declared in it, whether it is a function body (where a
   // `var` binds), and whether it is a class body (where `count = 0` gives a field its value).
@@ -1859,7 +2000,7 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
     if ("+-*/%&|^<>=?:,".indexOf(c) >= 0) return !((c === "+" || c === "-") && code[at + 1] === c);
     if (c === "i" || c === "o") {
       let end = at;
-      while (end < code.length && /[\w$]/.test(code[end])) end++;
+      end = nameEnd(code, end);
       const word = code.slice(at, end);
       return word === "in" || word === "instanceof";
     }
@@ -1868,7 +2009,7 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
   // Whether a token ends an operand, so a line break after it may be ASI: a name, a literal or a
   // closer does, while an operator or an opening bracket waits for what follows it.
   const endsOperand = (c: string): boolean =>
-    c === ")" || c === "]" || c === "}" || c === "'" || c === '"' || c === "`" || /[\w$]/.test(c);
+    c === ")" || c === "]" || c === "}" || c === "'" || c === '"' || c === "`" || isNameChar(c);
   // A keyword that is an operator and not a value: a line break after it leaves its operand still
   // to come, so the initializer runs on. A property name that spells one (`obj.typeof`) is a value.
   // `yield` is left out: its operand is a restricted production, so a line break ends it.
@@ -1879,11 +2020,11 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
       const from = nextCode(code, at);
       let end = from;
       if (code[from] === "{" || code[from] === "[") {
-        const close = closingBracket(code, from, code[from], code[from] === "{" ? "}" : "]");
+        const close = closingBracket(code, closes, from, code[from], code[from] === "{" ? "}" : "]");
         if (close < 0) return;
         end = close + 1;
-      } else if (/[A-Za-z_$]/.test(code[from] ?? "")) {
-        while (end < code.length && /[\w$]/.test(code[end])) end++;
+      } else if (isNameStart(code[from] ?? "")) {
+        end = nameEnd(code, end);
       } else return;
       for (const name of bindingNames(code.slice(from, end))) declare(name, fnScoped);
       // The initializer ends at the comma that starts the next declarator, or the statement's end.
@@ -1899,11 +2040,11 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
       let lineBreak = false;
       for (; end < code.length; end++) {
         const c = code[end];
-        if (LINE_TERMINATOR.test(c)) {
+        if (isLineTerminator(c)) {
           if (depth === 0) lineBreak = true;
           continue;
         }
-        if (/\s/.test(c)) continue;
+        if (isSpace(c)) continue;
         if (depth === 0 && lineBreak) {
           lineBreak = false;
           // A declarator that has no initializer yet continues only at its `=`; an initializer
@@ -1912,6 +2053,14 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
           if (!continues) break;
         }
         if (c === "(" || c === "[" || c === "{") {
+          // Nothing inside a bracket ends the declarator, so the scan steps to the matching close,
+          // which ends an operand, rather than reading the bracket's whole content a second time.
+          const close = depth === 0 ? closes[end] : -1;
+          if (close >= 0) {
+            end = close;
+            operand = true;
+            continue;
+          }
           depth++;
           operand = false;
         } else if (c === ")" || c === "]" || c === "}") {
@@ -1927,9 +2076,9 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
           // operand, so a line break after one continues the initializer, while a plain name, a
           // number or a property name ends an operand.
           let word = end;
-          while (word < code.length && /[\w$]/.test(code[word])) word++;
+          word = nameEnd(code, word);
           let before = end - 1;
-          while (before >= 0 && /\s/.test(code[before])) before--;
+          before = prevCode(code, before);
           const property = before >= 0 && code[before] === ".";
           operand = property || !OPERAND_WORDS.test(code.slice(end, word));
           end = word - 1;
@@ -1945,7 +2094,7 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
               close++;
               continue;
             }
-            if (LINE_TERMINATOR.test(d)) break;
+            if (isLineTerminator(d)) break;
             if (d === "[") inClass = true;
             else if (d === "]") inClass = false;
             else if (d === "/" && !inClass) break;
@@ -2105,10 +2254,16 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
   // Whether a line terminator stands between the last token and this one: a `return`, `throw` or
   // `yield` ends its statement there, and a value completed on the line above does too.
   let lineBreak = false;
-  for (let i = 0; i < code.length; i++) {
+  // The index is declared outside the loop: a closure in its body would otherwise give every
+  // iteration a binding of its own, and the copying that takes slows the whole scan.
+  let i = 0;
+  for (; i < code.length; i++) {
     const c = code[i];
-    if (/\s/.test(c)) {
-      if (LINE_TERMINATOR.test(c)) lineBreak = true;
+    if (isSpace(c)) {
+      // A run of whitespace is stepped over whole; it holds a line break if any of it is one.
+      const run = spaceRun(code, i);
+      if (run % 2 === 1) lineBreak = true;
+      i = Math.floor(run / 2) - 1;
       continue;
     }
     const broke = lineBreak;
@@ -2122,9 +2277,9 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
     if (broke && valueEnd()) {
       const prefixUpdate = (c === "+" || c === "-") && code[i + 1] === c;
       let continuesExpression = false;
-      if (/[A-Za-z_$]/.test(c)) {
+      if (isNameStart(c)) {
         let end = i;
-        while (end < code.length && /[\w$]/.test(code[end])) end++;
+        end = nameEnd(code, end);
         const word = code.slice(i, end);
         continuesExpression = word === "in" || word === "instanceof";
       }
@@ -2191,7 +2346,7 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
       regexBrace.push(statementBlock || bodyDeclares);
       arrowBraces.push(params !== null && paramsArrow);
       paramsArrow = false;
-      const close = closingBracket(code, i, "{", "}");
+      const close = closingBracket(code, closes, i, "{", "}");
       const after = close < 0 ? -1 : nextCode(code, close + 1);
       // `({ a, b: c } = …)` binds `a` and `c`; an object literal is not followed by an `=`, and an
       // object type inside a parameter annotation binds nothing.
@@ -2242,6 +2397,11 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
       const blockKind = braceKinds.pop();
       const regexAfter = regexBrace.pop() === true;
       if (arrowBraces.pop() === true) arrowCloseAt = i;
+      // An expression-bodied arrow that began inside these braces ends at their `}` even with no
+      // `;` before it (`m() { return x => x }`), so its scope is dropped first and the pop below
+      // takes the block's own scope, not the arrow's. A body still open at this nesting holds the
+      // braces, so an object or function operand's `}` ends that operand and not the arrow.
+      endExpressions(nest + 1);
       if (scopes.length > 1) scopes.pop();
       // A `let`/`const` loop's scope ends with its body's closing brace.
       for (let k = loopEnds.length - 1; k >= 0; k--) {
@@ -2266,15 +2426,12 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
       if (blockKind === "block" && !elseContinuation) endSingleStatementLoops(i);
       params = null;
       while (ternaries.length > 0 && ternaries[ternaries.length - 1].nest > nest) ternaries.pop();
-      // The braces this `}` closes opened inside every body still open at this nesting, so an
-      // object or function operand's `}` ends that operand and not the arrow body that holds it.
-      endExpressions(nest + 1);
       prev = regexAfter ? "block}" : "}";
       prevWord = "";
       continue;
     }
     if (c === "[") {
-      const close = closingBracket(code, i, "[", "]");
+      const close = closingBracket(code, closes, i, "[", "]");
       const after = close < 0 ? -1 : nextCode(code, close + 1);
       // `[a, b] = …` binds what the pattern names; `a[b] = …` writes a member, and a tuple type in
       // a parameter annotation binds nothing. Which of the two the bracket is turns on where it
@@ -2284,7 +2441,7 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
       // (`obj[a] = b`, `({a: 1})[b] = c`).
       // An arrow's block body is never indexed, so a `[` right after its `}` starts a statement.
       let before = i - 1;
-      while (before >= 0 && /\s/.test(code[before])) before--;
+      before = prevCode(code, before);
       const afterArrowBody = before >= 0 && before === arrowCloseAt;
       // That `[` ends the whole expression statement the arrow stood in, so the concise arrows
       // around it end too: in `x => () => {}\n[x] = [1]` the outer arrow's `x` no longer covers it.
@@ -2299,7 +2456,7 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
       continue;
     }
     if (c === "(") {
-      const close = closingBracket(code, i, "(", ")");
+      const close = closingBracket(code, closes, i, "(", ")");
       const after = close < 0 ? -1 : nextCode(code, close + 1);
       // A parenthesized assignment target writes the names it holds: `(x) = 1`, `(x) += 1`. An
       // entry that is a member (`(a.b) = 1`) writes nothing. A `(` that follows a value continues a
@@ -2316,7 +2473,7 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
       // after it opens the class body. No class keyword takes a `(`, so `class(a) {` is a method.
       const inHeritage = classes.length > 0 && classes[classes.length - 1].nest === nest;
       const method = !arrow && !inHeritage && after >= 0 && (code[after] === "{" || code[after] === ":") &&
-        /[\w$]/.test(code[i - 1] ?? "") && (!NO_PARAMS.test(prevWord) || prevWord === "class");
+        isNameChar(code[i - 1] ?? "") && (!NO_PARAMS.test(prevWord) || prevWord === "class");
       let isParams = paramGroup !== null;
       let fnScoped = paramGroup === true;
       if (paramGroup === null && arrow) {
@@ -2372,15 +2529,15 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
     }
     // A numeric literal ends a value the way a name does: a line break after `0` lets ASI end the
     // statement above, and a `++` on the next line is then a prefix update of its own name.
-    if (/[0-9]/.test(c) || (c === "." && /[0-9]/.test(code[i + 1] ?? ""))) {
+    if (isDigit(c) || (c === "." && isDigit(code[i + 1] ?? ""))) {
       let end = i + 1;
-      while (end < code.length && /[\w$.]/.test(code[end])) end++;
+      end = nameOrDotEnd(code, end);
       i = end - 1;
       prev = "w";
       prevWord = "";
       continue;
     }
-    if (!/[A-Za-z_$]/.test(c) || (i > 0 && /[\w$]/.test(code[i - 1]))) {
+    if (!isNameStart(c) || (i > 0 && isNameChar(code[i - 1]))) {
       // A closer ends only the bodies it closed over: the `)` of `f(1)` in `(x) => f(1) + (x = 2)`
       // shuts the call, not the arrow body that holds it, so it is compared at the depth it stood
       // at before the close. A `,` or a `;` ends the bodies open at its own depth.
@@ -2476,7 +2633,7 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
           loopHeads.splice(k, 1);
           const body = nextCode(code, i + 1);
           if (code[body] === "{") {
-            const end = closingBracket(code, body, "{", "}");
+            const end = closingBracket(code, closes, body, "{", "}");
             if (end >= 0) loopEnds.push({ at: end, scope: loop.scope });
           } else if (code[body] !== undefined) {
             loopSemis.push({ after: i, depth: braceDepth, nest, scope: loop.scope });
@@ -2501,7 +2658,7 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
       continue;
     }
     let end = i;
-    while (end < code.length && /[\w$]/.test(code[end])) end++;
+    end = nameEnd(code, end);
     const name = code.slice(i, end);
     // A member write is one however the dot is spaced: `obj\n  .prop = 1` writes `prop` of `obj`.
     const qualified = (i > 0 && code[i - 1] === ".") || prev === ".";
@@ -2542,10 +2699,10 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
       (before === "" || before === ";" || before === "{" || before === "}" || beforeWord === "export")) {
       const from = nextCode(code, end);
       let e = from;
-      while (e < code.length && /[\w$]/.test(code[e])) e++;
+      e = nameEnd(code, e);
       const next = nextCode(code, e);
-      const extendsName = code.startsWith("extends", next) && !/[\w$]/.test(code[next + 7] ?? "");
-      if (/[A-Za-z_$]/.test(code[from] ?? "") && !LINE_TERMINATOR.test(code.slice(end, from)) &&
+      const extendsName = code.startsWith("extends", next) && !isNameChar(code[next + 7] ?? "");
+      if (isNameStart(code[from] ?? "") && !LINE_TERMINATOR.test(code.slice(end, from)) &&
         (code[next] === "=" || code[next] === "{" || code[next] === "<" || extendsName)) {
         declare(code.slice(from, e), false);
       }
@@ -2575,9 +2732,9 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
         (declareBroke && ASI_WORDS.test(declareWord));
       // The body scope the following params list hands over remembers this for its `}`.
       pendingFnDecl = declares;
-      if (/[A-Za-z_$]/.test(code[k] ?? "")) {
+      if (isNameStart(code[k] ?? "")) {
         let e = k;
-        while (e < code.length && /[\w$]/.test(code[e])) e++;
+        e = nameEnd(code, e);
         const given = code.slice(k, e);
         if (declares) {
           declare(given, false);
@@ -2598,9 +2755,9 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
     if (name === "class" && !qualified && /[A-Za-z_${\\\u0080-\uffff]/.test(code[at] ?? "")) {
       let bodyName: string | null = null;
       let declares = false;
-      if (/[A-Za-z_$]/.test(code[at] ?? "") && !/^extends\b/.test(code.slice(at, at + 20))) {
+      if (isNameStart(code[at] ?? "") && !/^extends\b/.test(code.slice(at, at + 20))) {
         let e = at;
-        while (e < code.length && /[\w$]/.test(code[e])) e++;
+        e = nameEnd(code, e);
         const given = code.slice(at, e);
         // As for a function: a class declaration's name binds where it stands, while a class
         // expression's is bound in its body alone. A line terminator after a `return` ends that
@@ -2648,7 +2805,7 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
         dos.pop();
         // The condition's `)` ends the statement even without a following `;`, so the scopes the
         // `do` kept open are scheduled to close there.
-        const close = code[at] === "(" ? closingBracket(code, at, "(", ")") : -1;
+        const close = code[at] === "(" ? closingBracket(code, closes, at, "(", ")") : -1;
         if (close >= 0) doEnds.push({ close, scopes: top.kept });
         // When this `do` was the body of the enclosing `do`, that body ended with the condition's
         // `)`, so the enclosing `do`'s own `while` may follow (through an optional `;`): mark it.
@@ -2659,7 +2816,7 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
       }
     }
     if (name === "for") {
-      const close = code[at] === "(" ? closingBracket(code, at, "(", ")") : -1;
+      const close = code[at] === "(" ? closingBracket(code, closes, at, "(", ")") : -1;
       const sep = close < 0 ? -1 : forSeparator(code, at + 1, close);
       if (sep >= 0) {
         // `for (x of …)` and `for (x in …)` write the name they stand on. With `let` or `const`
@@ -2718,17 +2875,23 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
     hoist.target.names.add(hoist.name);
   }
 
+  // Whether a name is one the page already owns turns on the name alone, so each name is looked up
+  // once: `skip` holds the names that are, `unowned` the ones that are not.
   const skip = new Set<string>();
+  const unowned = new Set<string>();
   for (const w of writes) {
     const name = w.name;
     if (names.has(name) || skip.has(name)) continue;
     // A window event handler property is the window's own even when WINDOW_OWNED doesn't list it:
     // classicGlobals rewrites the script's `onload = …` to `window.onload = …`, so a module
     // binding for the name would stay undefined and the copy-back would wipe the handler.
-    if (RESERVED.has(name) || WINDOW_OWNED.has(name) || WINDOW_HANDLERS.indexOf(name) >= 0 ||
-      declared.has(name) || bound.has(name) || GLOBALS.some((g) => g.values.indexOf(name) >= 0)) {
-      skip.add(name);
-      continue;
+    if (!unowned.has(name)) {
+      if (RESERVED.has(name) || WINDOW_OWNED.has(name) || WINDOW_HANDLERS.indexOf(name) >= 0 ||
+        declared.has(name) || bound.has(name) || GLOBALS.some((g) => g.values.indexOf(name) >= 0)) {
+        skip.add(name);
+        continue;
+      }
+      unowned.add(name);
     }
     let covered = false;
     for (const scope of w.scopes) {
@@ -2760,7 +2923,7 @@ function afterDirectives(text: string): { end: number; semicolon: boolean } {
     for (;;) {
       const c = text[j];
       if (c === undefined) return { end, semicolon };
-      if (/\s/.test(c)) {
+      if (isSpace(c)) {
         j++;
         continue;
       }
@@ -2803,7 +2966,7 @@ function afterDirectives(text: string): { end: number; semicolon: boolean } {
     // Without a semicolon the statement ends at a line break or the end of the file, unless the
     // next token continues the expression or brings its own statement with it.
     let n = m;
-    while (n < text.length && /\s/.test(text[n])) n++;
+    while (n < text.length && isSpace(text[n])) n++;
     if (n < text.length) {
       const c = text[n];
       const comment = c === "/" && (text[n + 1] === "/" || text[n + 1] === "*");

@@ -790,5 +790,47 @@ hoists("an arrow in a class heritage does not open the class body",
 hoists("a call in a class heritage does not read as a method",
   "class C extends mix(base) { bad() { strict = 1; } } after = 1;", ["after"]);
 
+// An expression-bodied arrow ends at the `}` of the block it stands in, even with no `;` before
+// it, so that `}` closes the block's own scope: the class's strict body does not outlive the class.
+hoists("a class method returning an expression-bodied arrow ends the class body",
+  "class C { m() { return x => x } } after = 1;", ["after"]);
+hoists("a function returning an expression-bodied arrow keeps the arrow's params inside",
+  "function f() { return x => x = 1 } x = 2;", ["x"]);
+hoists("nested expression-bodied arrows end at the block's brace",
+  "class C { m() { return a => b => a + b } } zzA = 1;", ["zzA"]);
+hoists("an expression-bodied arrow in a static block ends at its brace",
+  "class C { static { f = y => y } } zzB = 1;", ["zzB"]);
+
+// A script that starts with a byte order mark keeps it through blanking, so the offsets the scan
+// reads stay lined up with the text: the strict function body still ends at its own brace.
+hoists("a leading byte order mark does not shift the scan",
+  "\uFEFFfunction f() { \"use strict\"; strictOnly = 1; } after = 1;", ["after"]);
+
+// Every bracket is matched once, so a script scans in time linear in its length. Brackets nested
+// as deep as the script is long make a rescan from each bracket quadratic: four times the text
+// would take sixteen times as long, where one pass takes about four.
+{
+  const nested = (depth: number): string =>
+    `deep = ${"[(".repeat(depth)}0${")]".repeat(depth)};\nafter = 1;\n`;
+  const time = (text: string): number => {
+    let best = Infinity;
+    for (let run = 0; run < 3; run++) {
+      const start = performance.now();
+      implicitGlobals(text, new Set<string>(), new Set<string>());
+      best = Math.min(best, performance.now() - start);
+    }
+    return best;
+  };
+  const small = nested(5000);
+  const large = nested(20000);
+  time(small);
+  const smallMs = time(small);
+  const largeMs = time(large);
+  check("a deeply nested script's writes are found",
+    JSON.stringify(globalsOf(large)) === '["after","deep"]', JSON.stringify(globalsOf(large)));
+  check("the scan grows linearly with deeply nested brackets", largeMs < Math.max(smallMs, 1) * 8,
+    `${smallMs.toFixed(1)} ms for ${small.length} bytes, ${largeMs.toFixed(1)} ms for ${large.length} bytes`);
+}
+
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);
