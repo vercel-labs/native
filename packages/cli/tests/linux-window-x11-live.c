@@ -123,6 +123,25 @@ int main(void) {
   send_key(conn, win, XCB_KEY_RELEASE, 38);
   send_key(conn, win, XCB_KEY_RELEASE, 50);
 
+  // A modifier change while unfocused is not seen as a key event; the FocusIn resync applies the
+  // server's state. Clear the mask, then apply Shift (xkb modifier index 0) and type without a
+  // Shift key event.
+  linux_window_x11_test_apply_mods(w, 0, 0, 0);
+  last_text[0] = '\0';
+  send_key(conn, win, XCB_KEY_PRESS, 38);
+  for (int i = 0; i < 5; i++) linux_window_poll(w, 5, NULL);
+  if (strcmp(last_text, "a") != 0) { printf("FAIL resync clear text=%s\n", last_text); return 1; }
+  send_key(conn, win, XCB_KEY_RELEASE, 38);
+  linux_window_x11_test_apply_mods(w, 1, 0, 0);
+  last_text[0] = '\0';
+  send_key(conn, win, XCB_KEY_PRESS, 38);
+  for (int i = 0; i < 5; i++) linux_window_poll(w, 5, NULL);
+  if (strcmp(last_text, "A") != 0 || (last_mods & LINUX_MOD_SHIFT) == 0) {
+    printf("FAIL resync shift text=%s mods=%d\n", last_text, last_mods);
+    return 1;
+  }
+  send_key(conn, win, XCB_KEY_RELEASE, 38);
+
   // Fullscreen requests update the backend state in both directions.
   linux_window_set_fullscreen(w, 1);
   if (!linux_window_fullscreen(w)) { printf("FAIL fullscreen on\n"); return 1; }

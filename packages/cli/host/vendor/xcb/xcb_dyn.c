@@ -4,6 +4,7 @@
 // dependency and a headless or Wayland-only machine never loads libxcb.
 #include <xcb/xcb.h>
 #include <xcb/randr.h>
+#include <xcb/xkb.h>
 
 #include <dlfcn.h>
 #include <stdlib.h>
@@ -11,6 +12,7 @@
 
 static void *g_xcb;
 static void *g_randr;
+static void *g_xkb;
 static int g_state;
 
 #define XCB_FN(name) static __typeof__(&name) p_##name
@@ -40,6 +42,8 @@ XCB_FN(xcb_request_check);
 XCB_FN(xcb_discard_reply);
 XCB_FN(xcb_randr_get_screen_info);
 XCB_FN(xcb_randr_get_screen_info_reply);
+XCB_FN(xcb_xkb_get_state);
+XCB_FN(xcb_xkb_get_state_reply);
 XCB_FN(xcb_setup_roots_iterator);
 XCB_FN(xcb_get_property_value);
 XCB_FN(xcb_get_property_value_length);
@@ -50,6 +54,7 @@ int linux_xcb_loaded(void) {
   g_state = -1;
   g_xcb = dlopen("libxcb.so.1", RTLD_NOW | RTLD_LOCAL);
   g_randr = dlopen("libxcb-randr.so.0", RTLD_NOW | RTLD_LOCAL);
+  g_xkb = dlopen("libxcb-xkb.so.1", RTLD_NOW | RTLD_LOCAL);
   if (g_xcb == NULL) return 0;
 #define LOAD(name) *(void **)(&p_##name) = dlsym(g_xcb, #name)
   LOAD(xcb_connect);
@@ -83,6 +88,10 @@ int linux_xcb_loaded(void) {
   if (g_randr != NULL) {
     *(void **)(&p_xcb_randr_get_screen_info) = dlsym(g_randr, "xcb_randr_get_screen_info");
     *(void **)(&p_xcb_randr_get_screen_info_reply) = dlsym(g_randr, "xcb_randr_get_screen_info_reply");
+  }
+  if (g_xkb != NULL) {
+    *(void **)(&p_xcb_xkb_get_state) = dlsym(g_xkb, "xcb_xkb_get_state");
+    *(void **)(&p_xcb_xkb_get_state_reply) = dlsym(g_xkb, "xcb_xkb_get_state_reply");
   }
   if (p_xcb_connect == NULL || p_xcb_disconnect == NULL || p_xcb_create_window == NULL ||
       p_xcb_poll_for_event == NULL || p_xcb_flush == NULL) {
@@ -221,4 +230,16 @@ void *xcb_get_property_value(const xcb_get_property_reply_t *R) {
 }
 int xcb_get_property_value_length(const xcb_get_property_reply_t *R) {
   return linux_xcb_loaded() ? p_xcb_get_property_value_length(R) : 0;
+}
+
+xcb_xkb_get_state_cookie_t xcb_xkb_get_state(xcb_connection_t *c, xcb_xkb_device_spec_t deviceSpec) {
+  xcb_xkb_get_state_cookie_t cookie = {0};
+  return linux_xcb_loaded() && p_xcb_xkb_get_state != NULL ? p_xcb_xkb_get_state(c, deviceSpec) : cookie;
+}
+xcb_xkb_get_state_reply_t *xcb_xkb_get_state_reply(xcb_connection_t *c,
+                                                   xcb_xkb_get_state_cookie_t cookie,
+                                                   xcb_generic_error_t **e) {
+  return linux_xcb_loaded() && p_xcb_xkb_get_state_reply != NULL
+             ? p_xcb_xkb_get_state_reply(c, cookie, e)
+             : NULL;
 }

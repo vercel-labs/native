@@ -13,6 +13,7 @@
 #include <xcb/xcb.h>
 #include <xcb/xproto.h>
 #include <xcb/randr.h>
+#include <xcb/xkb.h>
 #include <xkbcommon/xkbcommon.h>
 #include <xkbcommon/xkbcommon-x11.h>
 
@@ -119,6 +120,16 @@ static int load_xkb(void) {
   }
   g_xkb_state = 1;
   return 1;
+}
+
+static void update_mods(LinuxWindow *w);
+
+/** Applies an authoritative XKB modifier/layout state (from a state query or notify). */
+static void apply_xkb_state(LinuxWindow *w, uint32_t base, uint32_t latched, uint32_t locked,
+                            uint32_t base_group, uint32_t latched_group, uint32_t locked_group) {
+  if (w->xkb_state == NULL || g_xkb.state_update_mask == NULL) return;
+  g_xkb.state_update_mask(w->xkb_state, base, latched, locked, base_group, latched_group, locked_group);
+  update_mods(w);
 }
 
 static void update_mods(LinuxWindow *w) {
@@ -465,11 +476,25 @@ static void handle_event(LinuxWindow *w, xcb_generic_event_t *event) {
     case XCB_LEAVE_NOTIFY:
       deliver(w, LINUX_EV_LEAVE);
       break;
-    case XCB_FOCUS_IN:
+    case XCB_FOCUS_IN: {
       w->focused = 1;
+      // Keys pressed while another window had focus are not delivered here, so ask the server for
+      // the device's current modifier/layout state instead of trusting our last key event.
+      if (w->xkb_state != NULL && w->xkb_device >= 0) {
+        xcb_xkb_get_state_cookie_t cookie = xcb_xkb_get_state(w->conn, (xcb_xkb_device_spec_t)w->xkb_device);
+        xcb_xkb_get_state_reply_t *state = xcb_xkb_get_state_reply(w->conn, cookie, NULL);
+        if (state != NULL) {
+          apply_xkb_state(w, state->baseMods, state->latchedMods, state->lockedMods,
+                          (uint32_t)(state->baseGroup < 0 ? 0 : state->baseGroup),
+                          (uint32_t)(state->latchedGroup < 0 ? 0 : state->latchedGroup),
+                          state->lockedGroup);
+          free(state);
+        }
+      }
       if (w->host.focus != NULL) w->host.focus(w->host.ctx, 1);
       deliver(w, LINUX_EV_FOCUS);
       break;
+    }
     case XCB_FOCUS_OUT:
       w->focused = 0;
       if (w->host.focus != NULL) w->host.focus(w->host.ctx, 0);
@@ -633,4 +658,11 @@ void linux_window_x11_clipboard_write(LinuxWindow *w, const char *text) {
 
 #ifdef NATIVE_WINDOW_TEST
 uint32_t linux_window_x11_test_window(LinuxWindow *w) { return w != NULL ? w->win : 0; }
+#endif
+
+#ifdef NATIVE_WINDOW_TEST
+/** Test hook: applies a modifier mask as the FocusIn resync would. */
+void linux_window_x11_test_apply_mods(LinuxWindow *w, uint32_t base, uint32_t latched, uint32_t locked) {
+  apply_xkb_state(w, base, latched, locked, 0, 0, 0);
+}
 #endif
