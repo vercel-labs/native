@@ -73,6 +73,17 @@ int main(void) {
   const unsigned char *empty = out + (30 * 32 + 30) * 4;
   ok("the untouched target is transparent black", empty[0] == 0 && empty[1] == 0 && empty[2] == 0 && empty[3] == 0, "");
 
+  // The internal offscreen target resized: its new image starts in UNDEFINED, so the pass must
+  // transition from there, not from the previous pass's SHADER_READ_ONLY layout.
+  b->vt->pass_begin(b, -1, 48, 48, 0x00ffffffu);
+  b->vt->fill_rect(b, (CompRect){4, 4, 8, 8}, 0x0000ffffu);
+  b->vt->present(b);
+  unsigned char resized[48 * 48 * 4];
+  ok("the resized target reads back", b->vt->readback(b, -1, (CompRect){0, 0, 48, 48}, resized, 48 * 4) == 1, "");
+  const unsigned char *resized_pixel = resized + (5 * 48 + 5) * 4;
+  ok("the resized pass drew", resized_pixel[0] == 0 && resized_pixel[1] == 0 && resized_pixel[2] == 255 && resized_pixel[3] == 255,
+     "expected 0,0,255,255");
+
   // A pass into a texture target, then a readback of that texture.
   int target = b->vt->tex_create(b, 16, 16);
   ok("a second texture is created", target >= 0, "");

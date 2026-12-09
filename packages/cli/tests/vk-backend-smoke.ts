@@ -54,9 +54,12 @@ try {
       encoding: "utf8",
       env: { ...process.env, NATIVE_GPU_RASTER: "1", NATIVE_VK_VALIDATE: "1", VK_ICD_FILENAMES: icd },
     });
-    const validation = /VUID-|Validation Error|Validation Warning/.test(run.stderr);
+    // The validation layer may write to stdout or stderr depending on the loader build: check
+    // both so a message cannot slip past the gate.
+    const output = run.stdout + run.stderr;
+    const validation = /VUID-|Validation Error|Validation Warning/.test(output);
     ok("the backend draws and reads back on lavapipe", run.status === 0, run.stderr.trim().slice(-800));
-    ok("the validation layer reports no error or warning", !validation, run.stderr.trim().slice(-800));
+    ok("the validation layer reports no error or warning", !validation, output.slice(-800));
     ok("the harness reports every pixel check", run.stdout.includes("all passed"), run.stdout.trim().slice(-500));
 
     // The designed default: a CPU device is not admitted without NATIVE_GPU_RASTER.

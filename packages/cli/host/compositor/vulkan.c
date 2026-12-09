@@ -72,6 +72,7 @@ typedef struct {
   PFN_vkGetPhysicalDeviceProperties GetPhysicalDeviceProperties;
   PFN_vkGetPhysicalDeviceQueueFamilyProperties GetPhysicalDeviceQueueFamilyProperties;
   PFN_vkGetPhysicalDeviceMemoryProperties GetPhysicalDeviceMemoryProperties;
+  PFN_vkGetPhysicalDeviceFeatures2 GetPhysicalDeviceFeatures2;
   PFN_vkCreateDevice CreateDevice;
   PFN_vkGetDeviceProcAddr GetDeviceProcAddr;
 
@@ -178,6 +179,7 @@ typedef struct {
   VkDeviceMemory target_mem;
   size_t target_off;
   int target_w, target_h;
+  VkImageLayout target_layout;
   VkFramebuffer fb;
   int pass_open;
   int pass_target;
@@ -341,9 +343,26 @@ static int create_device(VkBackend *b) {
   qi.queueFamilyIndex = b->queue_family;
   qi.queueCount = 1;
   qi.pQueuePriorities = &priority;
+  // The shared SPIR-V module declares OpCapability DrawParameters (the rasterizer's vertex
+  // stages index instances), so the device must enable the Vulkan 1.1 shaderDrawParameters
+  // feature or the module is invalid. Refuse a device that does not offer it.
+  VkPhysicalDeviceShaderDrawParametersFeatures draw = {0};
+  draw.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES;
+  draw.shaderDrawParameters = VK_TRUE;
+  if (b->GetPhysicalDeviceFeatures2 != NULL) {
+    VkPhysicalDeviceFeatures2 queried = {0};
+    queried.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    queried.pNext = &draw;
+    b->GetPhysicalDeviceFeatures2(b->phys, &queried);
+    if (draw.shaderDrawParameters == VK_FALSE) {
+      vk_set_why(b, "the device does not support shaderDrawParameters");
+      return 0;
+    }
+  }
   VkPhysicalDeviceFeatures features = {0};
   VkDeviceCreateInfo ci = {0};
   ci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+  ci.pNext = &draw;
   ci.queueCreateInfoCount = 1;
   ci.pQueueCreateInfos = &qi;
   ci.pEnabledFeatures = &features;
@@ -773,6 +792,7 @@ static int ensure_target(VkBackend *b, int w, int h) {
     b->DestroyImage(b->dev, b->target_image, NULL);
     b->target_image = VK_NULL_HANDLE;
     b->target_view = VK_NULL_HANDLE;
+    b->target_layout = VK_IMAGE_LAYOUT_UNDEFINED;
   }
   VkImageLayout layout;
   int ok = create_image(b, w, h, &b->target_image, &b->target_view, &b->target_mem, &b->target_off, &layout);
@@ -782,6 +802,7 @@ static int ensure_target(VkBackend *b, int w, int h) {
   }
   b->target_w = w;
   b->target_h = h;
+  b->target_layout = layout;
   return 1;
 }
 
@@ -794,7 +815,7 @@ static void vk_pass_begin(CompBackend *backend, int target, int w, int h, uint32
   if (target >= 0 && i < 0) return;
   VkImage image = target >= 0 ? b->tex[i].image : b->target_image;
   VkImageView view = target >= 0 ? b->tex[i].view : b->target_view;
-  VkImageLayout from = target >= 0 ? b->tex[i].layout : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  VkImageLayout from = target >= 0 ? b->tex[i].layout : b->target_layout;
   if (!ensure_pipeline(b)) return;
   b->ResetDescriptorPool(b->dev, b->desc_pool, 0);
   b->frame_used = 0;
@@ -958,6 +979,7 @@ static void vk_present(CompBackend *backend) {
   b->WaitForFences(b->dev, 1, &b->fence, VK_TRUE, UINT64_MAX);
   b->ResetFences(b->dev, 1, &b->fence);
   if (b->pass_target >= 0) tex_set_layout(b, b->pass_target, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  else b->target_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
   b->pass_target = -2;
 }
 
@@ -971,7 +993,7 @@ static int vk_readback(CompBackend *backend, int target, CompRect rect, unsigned
   int w = 0, h = 0;
   if (target < 0) {
     image = b->target_image;
-    layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    layout = b->target_layout;
     w = b->target_w;
     h = b->target_h;
   } else {
@@ -1038,6 +1060,7 @@ static int vk_readback(CompBackend *backend, int target, CompRect rect, unsigned
     }
   }
   if (target >= 0) tex_set_layout(b, target, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  else b->target_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
   b->UnmapMemory(b->dev, mem);
   b->FreeMemory(b->dev, mem, NULL);
   b->DestroyBuffer(b->dev, buf, NULL);
@@ -1362,6 +1385,9 @@ CompBackend *comp_vulkan_backend(int width, int height, char *why, size_t why_le
   LOAD_INSTANCE(GetPhysicalDeviceProperties);
   LOAD_INSTANCE(GetPhysicalDeviceQueueFamilyProperties);
   LOAD_INSTANCE(GetPhysicalDeviceMemoryProperties);
+  // Optional: Vulkan 1.1 has it, but a loader that omits it still lets the device be created.
+  b->GetPhysicalDeviceFeatures2 =
+      (PFN_vkGetPhysicalDeviceFeatures2)b->GetInstanceProcAddr(b->instance, "vkGetPhysicalDeviceFeatures2");
   LOAD_INSTANCE(CreateDevice);
   if (!pick_device(b)) goto fail;
   if (!create_device(b)) goto fail;
