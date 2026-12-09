@@ -63,6 +63,14 @@ typedef struct {
 
 typedef struct LinuxWindow LinuxWindow;
 
+/** A selection read's state, as the event loop advances it. */
+enum {
+  LINUX_CLIPBOARD_IDLE = 0,
+  LINUX_CLIPBOARD_PENDING = 1,
+  LINUX_CLIPBOARD_READY = 2,
+  LINUX_CLIPBOARD_FAILED = 3,
+};
+
 // ---------------------------------------------------------------------------
 // Pure selection and translation helpers, unit-tested without a compositor.
 
@@ -93,6 +101,10 @@ int linux_window_mods(int shift, int ctrl, int alt, int logo);
 /** The KEY_* code for an xkbcommon keysym, or KEY_OTHER. Text comes from xkb_state_key_get_utf8. */
 int32_t linux_window_key_from_keysym(uint32_t keysym, int *is_text);
 
+/** X11 reports a wheel notch as buttons 4..7 (up, down, left, right). Answers 1 and the wheel's
+ *  120ths when `button` is one of them, 0 otherwise; 120ths follow the runtime's deltaY sign. */
+int linux_window_x11_wheel_delta(uint32_t button, int32_t *dx, int32_t *dy);
+
 /** Records a fullscreen request. Answers 1 when it differs from the pending request, 0 when it is
  *  a repeat (which the host drops); `requested` becomes `on`. */
 int linux_window_fullscreen_request(int32_t *requested, int32_t on);
@@ -120,32 +132,83 @@ void linux_host_event_queue_push(LinuxHostEventQueue *queue, const LinuxHostEven
 int linux_host_event_queue_pop(LinuxHostEventQueue *queue, LinuxHostEvent *event);
 
 // ---------------------------------------------------------------------------
-// The Wayland window.
+// The window backends. These are internal to linux_window_backend.c, which picks one for the run.
 
-/** Whether libwayland-client.so.0 and libxkbcommon.so.0 can be loaded. */
 int linux_window_wayland_available(void);
-
-/** Opens a Wayland toplevel of `width` by `height` logical pixels. Answers NULL when the display
- *  cannot be reached or a required global is missing; the host then keeps its headless path. */
 LinuxWindow *linux_window_wayland_open(double width, double height, const uint8_t *title,
                                        size_t title_len, const LinuxWindowHost *host);
+void linux_window_wayland_destroy(LinuxWindow *window);
+int linux_window_wayland_fd(LinuxWindow *window);
+int linux_window_wayland_poll(LinuxWindow *window, double timeout_ms, void (*tick)(void));
+double linux_window_wayland_backing_scale(LinuxWindow *window);
+double linux_window_wayland_refresh_interval(LinuxWindow *window);
+double linux_window_wayland_until_refresh(LinuxWindow *window);
+double linux_window_wayland_width(LinuxWindow *window);
+double linux_window_wayland_height(LinuxWindow *window);
+void linux_window_wayland_set_title(LinuxWindow *window, const uint8_t *title, size_t title_len);
+void linux_window_wayland_set_size(LinuxWindow *window, double width, double height);
+void linux_window_wayland_set_resizable(LinuxWindow *window, int resizable);
+int linux_window_wayland_resizable(LinuxWindow *window);
+void linux_window_wayland_set_size_limits(LinuxWindow *window, double min_w, double min_h,
+                                           double max_w, double max_h);
+void linux_window_wayland_set_fullscreen(LinuxWindow *window, int fullscreen);
+int linux_window_wayland_fullscreen(LinuxWindow *window);
+void linux_window_wayland_set_hidden(LinuxWindow *window, int hidden);
+void linux_window_wayland_minimize(LinuxWindow *window);
+void linux_window_wayland_zoom(LinuxWindow *window);
+void linux_window_wayland_focus(LinuxWindow *window, int focused);
+void linux_window_wayland_start_drag(LinuxWindow *window);
+int linux_window_wayland_clipboard_read_begin(LinuxWindow *window);
+int linux_window_wayland_clipboard_read_status(LinuxWindow *window);
+char *linux_window_wayland_clipboard_read_take(LinuxWindow *window, size_t *len);
+void linux_window_wayland_clipboard_read_cancel(LinuxWindow *window);
+void linux_window_wayland_clipboard_write(LinuxWindow *window, const char *text);
 
-/** Destroys the window and disconnects the display. */
+/** Whether libxcb.so.1, libxcb-randr.so.0 and libxkbcommon-x11.so.0 can be loaded. */
+int linux_window_x11_available(void);
+LinuxWindow *linux_window_x11_open(double width, double height, const uint8_t *title,
+                                   size_t title_len, const LinuxWindowHost *host);
+void linux_window_x11_destroy(LinuxWindow *window);
+int linux_window_x11_fd(LinuxWindow *window);
+int linux_window_x11_poll(LinuxWindow *window, double timeout_ms, void (*tick)(void));
+double linux_window_x11_backing_scale(LinuxWindow *window);
+double linux_window_x11_refresh_interval(LinuxWindow *window);
+double linux_window_x11_until_refresh(LinuxWindow *window);
+double linux_window_x11_width(LinuxWindow *window);
+double linux_window_x11_height(LinuxWindow *window);
+void linux_window_x11_set_title(LinuxWindow *window, const uint8_t *title, size_t title_len);
+void linux_window_x11_set_size(LinuxWindow *window, double width, double height);
+void linux_window_x11_set_resizable(LinuxWindow *window, int resizable);
+int linux_window_x11_resizable(LinuxWindow *window);
+void linux_window_x11_set_size_limits(LinuxWindow *window, double min_w, double min_h,
+                                      double max_w, double max_h);
+void linux_window_x11_set_fullscreen(LinuxWindow *window, int fullscreen);
+int linux_window_x11_fullscreen(LinuxWindow *window);
+void linux_window_x11_set_hidden(LinuxWindow *window, int hidden);
+void linux_window_x11_minimize(LinuxWindow *window);
+void linux_window_x11_zoom(LinuxWindow *window);
+void linux_window_x11_focus(LinuxWindow *window, int focused);
+void linux_window_x11_start_drag(LinuxWindow *window);
+int linux_window_x11_clipboard_read_begin(LinuxWindow *window);
+int linux_window_x11_clipboard_read_status(LinuxWindow *window);
+char *linux_window_x11_clipboard_read_take(LinuxWindow *window, size_t *len);
+void linux_window_x11_clipboard_read_cancel(LinuxWindow *window);
+void linux_window_x11_clipboard_write(LinuxWindow *window, const char *text);
+
+// ---------------------------------------------------------------------------
+// The window the host uses: either backend above, chosen from the environment.
+
+/** Opens a window on the server linux_window_kind() picked. NULL keeps the headless path. */
+LinuxWindow *linux_window_open(double width, double height, const uint8_t *title, size_t title_len,
+                               const LinuxWindowHost *host);
 void linux_window_destroy(LinuxWindow *window);
-
-/** The display's file descriptor, for the host's poll(). */
 int linux_window_fd(LinuxWindow *window);
-
-/** Dispatches what arrived and runs `tick` while waiting, up to `timeout_ms`. Answers the number
- *  of events delivered; a closed display answers -1. */
 int linux_window_poll(LinuxWindow *window, double timeout_ms, void (*tick)(void));
-
 double linux_window_backing_scale(LinuxWindow *window);
 double linux_window_refresh_interval(LinuxWindow *window);
 double linux_window_until_refresh(LinuxWindow *window);
 double linux_window_width(LinuxWindow *window);
 double linux_window_height(LinuxWindow *window);
-
 void linux_window_set_title(LinuxWindow *window, const uint8_t *title, size_t title_len);
 void linux_window_set_size(LinuxWindow *window, double width, double height);
 void linux_window_set_resizable(LinuxWindow *window, int resizable);
@@ -159,18 +222,8 @@ void linux_window_minimize(LinuxWindow *window);
 void linux_window_zoom(LinuxWindow *window);
 void linux_window_focus(LinuxWindow *window, int focused);
 void linux_window_start_drag(LinuxWindow *window);
-
-/** A selection read's state, as the event loop advances it. */
-enum {
-  LINUX_CLIPBOARD_IDLE = 0,
-  LINUX_CLIPBOARD_PENDING = 1,
-  LINUX_CLIPBOARD_READY = 2,
-  LINUX_CLIPBOARD_FAILED = 3,
-};
-
-/** Starts reading the selection's text, without blocking: the event loop collects it and the
- *  caller polls the state. Answers 1 when a read began (a paste of the window's own selection is
- *  ready at once), 0 when there is no selection to read and the caller should use its own
+/** Starts reading the selection's text without blocking: answers 1 when the read began and the
+ *  state below is polled, 0 when there is no selection to read and the caller should use its own
  *  clipboard. */
 int linux_window_clipboard_read_begin(LinuxWindow *window);
 /** The read's state: LINUX_CLIPBOARD_*; IDLE when none started. */
@@ -179,11 +232,19 @@ int linux_window_clipboard_read_status(LinuxWindow *window);
 char *linux_window_clipboard_read_take(LinuxWindow *window, size_t *len);
 /** Abandons the read: its pipe is closed and any taken value dropped. */
 void linux_window_clipboard_read_cancel(LinuxWindow *window);
-
-/** Puts `text` on the Wayland selection as text/plain; NULL or an empty string clears it. */
 void linux_window_clipboard_write(LinuxWindow *window, const char *text);
 
 #ifdef NATIVE_WINDOW_TEST
+/** The X11 window id, so a live test can send it input and read its properties. */
+uint32_t linux_window_x11_test_window(LinuxWindow *window);
+/** The modifier bits the X11 backend currently holds. */
+int linux_window_x11_test_mods(LinuxWindow *window);
+/** How many XKB StateNotify events the X11 decoder has handled. */
+int linux_window_x11_test_state_notifies(LinuxWindow *window);
+/** Applies an XKB base/latched/locked modifier mask as the FocusIn resync does. */
+void linux_window_x11_test_apply_mods(LinuxWindow *window, uint32_t base, uint32_t latched,
+                                      uint32_t locked);
+
 /** Registers `count` synthetic event-created offers, as a clipboard flood would. */
 void linux_window_wayland_test_flood_offers(int count);
 /** The number of registered event-created (offer) entries. */

@@ -19,7 +19,7 @@ static void on_resize(void *ctx, double w, double h) {
 
 int main(void) {
   LinuxWindowHost host = { NULL, on_event, NULL, NULL, NULL, NULL, on_resize };
-  LinuxWindow *w = linux_window_wayland_open(320, 240, (const uint8_t *)"native window", 13, &host);
+  LinuxWindow *w = linux_window_open(320, 240, (const uint8_t *)"native window", 13, &host);
   if (w == NULL) {
     printf("FAIL open\n");
     return 1;
