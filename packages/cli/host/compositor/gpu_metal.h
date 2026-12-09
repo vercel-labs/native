@@ -33,6 +33,9 @@ void gpu_metal_destroy(GpuMetal *m);
 int gpu_metal_begin_frame(GpuMetal *m);
 /** Draws a built scene into `target` (a backend texture id, or -1 for the layer's drawable). */
 int gpu_metal_draw_scene(GpuMetal *m, const GpuScene *scene, int target, int pw, int ph);
+/** Draw the next scene into this presenter stage texture (a void * to an id<MTLTexture>) instead
+ *  of a drawable or a backend texture id: the picture the window presents without a copy. */
+void gpu_metal_set_stage_texture(GpuMetal *m, void *texture);
 /** Commits the frame; for a drawable target this presents it. */
 int gpu_metal_end_frame(GpuMetal *m);
 /** Releases the frame's ring slot after a draw that never committed (a failed allocation). */

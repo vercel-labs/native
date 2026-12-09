@@ -14,6 +14,7 @@ import type { AppBuild } from "./build.ts";
 import { changedModules, moduleName, readLastManifest, summarizeModules } from "./cache.ts";
 import { createScriptBundler } from "./dev-bundle.ts";
 import type { ScriptBundler } from "./dev-bundle.ts";
+import { reloadStallWatchdog, reloadTracer } from "./dev-trace.ts";
 import { ensureDevHost, libnodePack } from "./dev-host.ts";
 import { findingKey, runCoverage, writeCoverageProject } from "./dev-coverage.ts";
 import type { CoverageFinding } from "./dev-coverage.ts";
@@ -37,6 +38,15 @@ const ACK_MS = 5000;
 /** The first bundle a newly started host runs boots the island before it answers: a reload's own
  *  deadline is too short for that, so the first one gets longer. */
 const START_ACK_MS = 30_000;
+
+/** One burst of edits on its way through the reload queue. */
+interface Reload {
+  changed: string[];
+  /** When the first edit of the burst was seen: the trace and the stall line time from it. */
+  queuedAt: number;
+  /** Says so when the reload has not finished after RELOAD_STALL_MS. */
+  watchdog: ReturnType<typeof setTimeout>;
+}
 
 function say(msg: string): void {
   console.error(`native: ${msg}`);
@@ -189,6 +199,8 @@ async function devIsland(input: string, out: string | null, inspectPort: number 
   const fail = (err: unknown): void => {
     console.error(err instanceof Error ? err.message : String(err));
   };
+  /** One line per reload stage under NATIVE_DEV_TRACE, timed from the edit that queued it. */
+  const trace = reloadTracer(process.env, say);
 
   /** Whether the island is running: the first bundle that builds opens the window. */
   let started = false;
@@ -323,9 +335,11 @@ async function devIsland(input: string, out: string | null, inspectPort: number 
     return false;
   };
 
-  const flush = async (changed: string[]): Promise<void> => {
+  const flush = async (reload: Reload): Promise<void> => {
+    const { changed, queuedAt } = reload;
     if (changed.length === 0) return;
     const t0 = performance.now();
+    trace("flush-start", queuedAt);
     let built: AppBuild;
     try {
       // A broken edit keeps the last good page on screen; the next save tries again.
@@ -334,6 +348,7 @@ async function devIsland(input: string, out: string | null, inspectPort: number 
       fail(err);
       return;
     }
+    trace("openApp", queuedAt);
     let scriptChanged = false;
     let markupChanged = false;
     for (const file of changed) {
@@ -345,6 +360,7 @@ async function devIsland(input: string, out: string | null, inspectPort: number 
       const signature = scriptSignature(built.app.scripts);
       if (bundler === null) bundler = await createScriptBundler(built);
       const result = await bundler.rebuild(built);
+      trace("bundle", queuedAt);
       if (result.errors !== "") {
         // esbuild's message, named as the failed reload it is: the window stays up on the last
         // bundle that ran, and a caller watching for a reload sees why none came.
@@ -361,8 +377,10 @@ async function devIsland(input: string, out: string | null, inspectPort: number 
       }
       const token = String(Date.now());
       writeBuildFile(buildDir, scriptsFile, token);
+      trace("token-written", queuedAt);
       const ackMs = firstStart ? START_ACK_MS : ACK_MS;
       const acknowledged = await waitForAck(token, ackMs);
+      trace(acknowledged ? "ack" : "ack-timeout", queuedAt);
       if (acknowledged) say(`reloaded scripts in ${Math.round(performance.now() - t0)}ms`);
       // The host keeps running either way; a reload no one confirmed is not reported as done.
       else say(`script reload failed: the host did not acknowledge the new bundle within ${ackMs / 1000}s`);
@@ -379,16 +397,22 @@ async function devIsland(input: string, out: string | null, inspectPort: number 
   // Changes are handled one at a time, in the order they were seen: a reload reads the page's
   // files, and two at once would race over the same files.
   let chain: Promise<void> = Promise.resolve();
-  const pending: string[] = [];
+  let batch: Reload | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
   const queue = (file: string): void => {
-    pending.push(file);
+    if (batch === null) {
+      const queuedAt = performance.now();
+      trace("queued", queuedAt);
+      batch = { changed: [], queuedAt, watchdog: reloadStallWatchdog(queuedAt, say) };
+    }
+    batch.changed.push(file);
     if (timer !== null) clearTimeout(timer);
     timer = setTimeout(() => {
       timer = null;
-      const changed = pending.slice();
-      pending.length = 0;
-      chain = chain.then(() => flush(changed));
+      const next = batch;
+      batch = null;
+      if (next === null) return;
+      chain = chain.then(() => flush(next)).finally(() => clearTimeout(next.watchdog));
     }, SETTLE_MS);
   };
 

@@ -334,9 +334,23 @@ static NSFontWeight weight_for(double w) {
 // The face's own font-feature-settings, and the font-stretch percentage it covers.
 @property (nonatomic, strong) NSString *features;
 @property (nonatomic) double stretch;
+// Whether the file has variation axes: a variable face is one font with many instances, so CSS's
+// font-weight, font-size and font-stretch select an instance of it.
+@property (nonatomic) int variable;
 @end
 @implementation HFontFace
 @end
+
+/** Whether the font a descriptor names has variation axes. Probed once, when the face is
+ *  registered: the answer belongs to the file, not to a size. */
+static int descriptor_has_axes(NSFontDescriptor *desc) {
+  NSFont *probe = desc != nil ? [NSFont fontWithDescriptor:desc size:12] : nil;
+  if (probe == nil) return 0;
+  CFArrayRef axes = CTFontCopyVariationAxes((__bridge CTFontRef)probe);
+  int has = axes != NULL && CFArrayGetCount(axes) > 0;
+  if (axes != NULL) CFRelease(axes);
+  return has;
+}
 
 static NSMutableArray<HFontFace *> *g_faces = nil;
 
@@ -370,6 +384,7 @@ void host_register_font(const uint8_t *path, size_t path_len, double family, dou
     face.ranges = ranges_len > 0 ? str_from(ranges, ranges_len) : @"";
     face.features = features_len > 0 ? str_from(features, features_len) : @"";
     face.stretch = stretch;
+    face.variable = descriptor_has_axes(face.desc);
     [g_faces addObject:face];
   }
 }
@@ -420,6 +435,7 @@ int32_t host_register_font_local(const uint8_t *name, size_t name_len, double fa
     face.ranges = ranges_len > 0 ? str_from(ranges, ranges_len) : @"";
     face.features = features_len > 0 ? str_from(features, features_len) : @"";
     face.stretch = stretch;
+    face.variable = descriptor_has_axes(face.desc);
     [g_faces addObject:face];
     return 1;
   }
@@ -1314,14 +1330,18 @@ static NSFont *font_for_locked(double size, double weight) {
     // font's palette 0. A font with no run keeps its descriptor untouched.
     NSArray *features = merged_feature_list(matched ? matched.features : @"", info ? info.features : @[]);
     BOOL hasLang = info != nil && info.lang.length > 0;
-    // A face that covers a weight range is a variable one: font-weight sets its wght axis,
-    // font-size its opsz axis and a font-stretch its wdth axis, as a browser does. The run's own
-    // font-variation-settings override each of them, and a static face has no axis to set.
+    // A variable face is one file with the weight, optical size and stretch as instances of it:
+    // CSS's font-weight, font-size and font-stretch select the instance even when the @font-face
+    // rule declares one weight instead of a range, which otherwise used the file's own default
+    // instance. A weight outside the face's range uses the nearest instance in it, the way font
+    // matching does. The run's own font-variation-settings override each axis, and a static face
+    // has no axis to set. An installed family's faces keep the range test: the system's own bold
+    // face already is the instance the rule names.
     NSMutableDictionary *axes = info != nil && info.variations.count > 0 ? [info.variations mutableCopy] : nil;
-    if (matched != nil && matched.hi > matched.lo) {
+    if (matched != nil && (matched.variable || matched.hi > matched.lo)) {
       if (axes == nil) axes = [NSMutableDictionary dictionary];
-      if (axes[@(axis_code(@"wght"))] == nil && w >= matched.lo && w <= matched.hi)
-        axes[@(axis_code(@"wght"))] = @(w);
+      double face_w = w < matched.lo ? matched.lo : (w > matched.hi ? matched.hi : w);
+      if (axes[@(axis_code(@"wght"))] == nil) axes[@(axis_code(@"wght"))] = @(face_w);
       if (axes[@(axis_code(@"opsz"))] == nil) axes[@(axis_code(@"opsz"))] = @((double)size);
       if (axes[@(axis_code(@"wdth"))] == nil && g_stretch_request != 100)
         axes[@(axis_code(@"wdth"))] = @(g_stretch_request);
@@ -3244,6 +3264,10 @@ static CompBackend *svg_blur_backend(void) {
 static int svg_filter_blur_gpu(void *ctx, uint8_t *px, int w, int h, double sx, double sy) {
   (void)ctx;
   if (px == NULL || w <= 0 || h <= 0) return 0;
+  // The portable kernel caps every box pass at radius 128, so a deviation past that is its capped
+  // result, not the Gaussian the GPU computes; keep those on the portable kernel so the GPU pass
+  // changes no existing output.
+  if (sx > 128.0 || sy > 128.0) return 0;
   CompBackend *b = svg_blur_backend();
   int stats = getenv("NATIVE_SVG_FILTER_STATS") != NULL;
   double started = stats ? now_ms() : 0;
@@ -3251,6 +3275,33 @@ static int svg_filter_blur_gpu(void *ctx, uint8_t *px, int w, int h, double sx, 
   if (stats) {
     fprintf(stderr, "native: svg filter blur %s %dx%d sigma %.2f %.2f %.3f ms\n",
             ok ? "gpu" : "cpu", w, h, sx, sy, now_ms() - started);
+  }
+  return ok;
+}
+
+/** A CSS `filter: blur()` wider than a few texels runs on the same system Metal device: the
+ *  region is padded with the transparent texels the portable kernel counts outside the bitmap, so
+ *  the edge falloff matches it. Small blurs keep the portable kernel, whose box passes are what
+ *  the small-radius reference images hold; `NATIVE_CPU_BLUR=1` keeps every blur there, the A/B
+ *  switch the Windows host uses too. Answers 0 to run the kernel. */
+static int css_filter_blur_gpu(unsigned char *px, size_t w, size_t h, size_t stride,
+                               double sigma) {
+  static int off = -1;
+  if (off < 0) {
+    const char *env = getenv("NATIVE_CPU_BLUR");
+    off = env != NULL && env[0] == '1' && env[1] == 0;
+  }
+  // A narrow blur is cheaper on the CPU than a command buffer and a readback, and its box
+  // approximation is what the small-radius reference images hold.
+  if (off || sigma < 12.0) return 0;
+  CompBackend *b = svg_blur_backend();
+  if (b == NULL) return 0;
+  int stats = getenv("NATIVE_CSS_BLUR_STATS") != NULL;
+  double started = stats ? now_ms() : 0;
+  int ok = mt_blur_rgba(b, px, (int)w, (int)h, (int)stride, sigma, sigma);
+  if (stats) {
+    fprintf(stderr, "native: css filter blur %s %zux%zu sigma %.2f %.3f ms\n",
+            ok ? "gpu" : "cpu", w, h, sigma, now_ms() - started);
   }
   return ok;
 }
@@ -7505,7 +7556,9 @@ static void apply_filters(LayerBitmap *b, const FilterOp *ops, int count, double
     const FilterOp *op = &ops[i];
     double m[20];
     if (op->kind == FK_BLUR) {
-      gauss_blur(b->px, b->w, b->h, b->stride, op->a * scale);
+      double sigma = op->a * scale;
+      if (!css_filter_blur_gpu(b->px, b->w, b->h, b->stride, sigma))
+        gauss_blur(b->px, b->w, b->h, b->stride, sigma);
     } else if (op->kind == FK_DROP_SHADOW) {
       drop_shadow(b->px, b->w, b->h, b->stride, op, scale);
     } else if (filter_matrix(op, m)) {
@@ -12620,6 +12673,19 @@ static int window_composite(void) {
   // picture it kept, reusing its chunks. Full frames draw through the GPU scene into the same
   // picture texture, so a later damage patch has the picture the window shows.
   if (!g_damage_frame && !g_gpu_skip_frame && gpu_raster_on()) {
+    // With the presenter, draw straight into the stage the window shows: that stage is the picture
+    // a damaged frame patches next, so there is no picture texture of ours and no full-surface
+    // copy back to the drawable (and no synchronous wait for the GPU at the end of the frame).
+    if (mt_presenter_active(g_window_backend)) {
+      id<MTLTexture> stage = mt_stage_frame_begin(g_window_backend, pw, ph);
+      if (stage != nil) {
+        if (gpu_raster_frame_stage((__bridge void *)stage, scale, pw, ph)) {
+          mt_stage_frame_end(g_window_backend);
+          return 1;
+        }
+        mt_stage_frame_release(g_window_backend);
+      }
+    }
     int pic = win_pic_ensure(g_window_backend, pw, ph) ? (g_pic_cur == 0 ? 1 : 0) : -1;
     if (pic >= 0 && gpu_raster_frame(g_pic_tex[pic], scale, pw, ph)) {
       win_pic_show(g_window_backend, -1, g_pic_tex[pic], pw, ph);
@@ -13355,6 +13421,10 @@ static void canvas_gpu_flush(Canvas *c) {
   // (or which a texture made from this batch's target starts from).
   int clear = c->gpu_cleared;
   int src = (!clear && c->gpu_unsynced && c->tex_cur >= 0) ? c->tex_cur : -1;
+  // A frame still sampling this texture waits first: with the presenter a frame can be in
+  // flight after the one that queued this batch, so the texture is not the backend's to reuse
+  // just because its own work finished.
+  gpu_raster_wait_texture(c->tex[k]);
   mt_tex_wait_idle(b, c->tex[k]);
   if (!clear && src < 0 && c->ctx != NULL) {
     const unsigned char *data = CGBitmapContextGetData(c->ctx);
