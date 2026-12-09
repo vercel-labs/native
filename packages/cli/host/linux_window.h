@@ -57,6 +57,8 @@ typedef struct {
   void (*composition)(void *ctx, int phase, const char *utf8);
   void (*focus)(void *ctx, int focused);
   void (*resize)(void *ctx, double width, double height);
+  /** The compositor confirmed a fullscreen state change (or made one itself). */
+  void (*fullscreen)(void *ctx, int fullscreen);
 } LinuxWindowHost;
 
 typedef struct LinuxWindow LinuxWindow;

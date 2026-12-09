@@ -1807,6 +1807,13 @@ static void linux_window_focus_cb(void *ctx, int focused) {
   (void)focused;
 }
 
+static int32_t g_fullscreen;
+static void linux_window_fullscreen_cb(void *ctx, int fullscreen) {
+  (void)ctx;
+  g_fullscreen = fullscreen != 0;
+  queue_event(LINUX_EV_FULLSCREEN);
+}
+
 static void linux_window_resize_cb(void *ctx, double width, double height) {
   (void)ctx;
   g_view_w = width;
@@ -1837,6 +1844,7 @@ void host_open(double width, double height, const uint8_t *title, size_t title_l
     LinuxWindowHost host = {
       NULL, linux_window_event_cb, linux_window_pointer_cb, linux_window_key_cb,
       linux_window_composition_cb, linux_window_focus_cb, linux_window_resize_cb,
+      linux_window_fullscreen_cb,
     };
     g_linux_window = linux_window_wayland_open(g_view_w, g_view_h, title, title_len, &host);
     if (g_linux_window != NULL) {
@@ -2241,13 +2249,13 @@ double host_window_size_limit(int32_t which) {
 
 void host_window_fullscreen(int32_t on) {
   if ((on != 0) == (g_fullscreen != 0)) return;
-  // Record the request before it reaches the backend: the next toggle compares against this, so
-  // leaving fullscreen is not dropped while the compositor's configure is still in flight.
-  g_fullscreen = on != 0;
   if (g_linux_window != NULL) {
+    // The backend reports the confirmed state from the compositor's configure, so a request the
+    // compositor ignores never looks applied and a compositor-initiated change is still seen.
     linux_window_set_fullscreen(g_linux_window, on);
     return;
   }
+  g_fullscreen = on != 0;
   queue_event(EV_FULLSCREEN);
 }
 

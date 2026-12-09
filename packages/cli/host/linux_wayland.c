@@ -31,6 +31,9 @@
 #include <time.h>
 #include <unistd.h>
 
+/** libwayland created this proxy from an event; register its interface for request marshalling. */
+void linux_wayland_remember_proxy(void *proxy, const struct wl_interface *interface);
+
 // Linux input-event-codes.h's button numbers, kept local so the build needs no kernel headers.
 #define WAYLAND_BTN_LEFT 0x110u
 #define WAYLAND_BTN_RIGHT 0x111u
@@ -160,6 +163,15 @@ static void deliver_resize(LinuxWindow *w) {
   if (w->host.resize != NULL) w->host.resize(w->host.ctx, w->width, w->height);
 }
 
+/** Reports a confirmed fullscreen change once: the host's state follows the compositor, so a
+ *  configure the compositor sends itself is visible and a request is not reported early. */
+static void notify_fullscreen(LinuxWindow *w, int fullscreen) {
+  if (w->fullscreen == fullscreen) return;
+  w->fullscreen = fullscreen;
+  if (w->host.fullscreen != NULL) w->host.fullscreen(w->host.ctx, fullscreen);
+  else deliver(w, LINUX_EV_FULLSCREEN);
+}
+
 static void update_mods(LinuxWindow *w) {
   if (w->xkb_state == NULL) return;
   int shift = w->xkb.state_mod_name_is_active(w->xkb_state, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE);
@@ -264,10 +276,7 @@ static void toplevel_configure(void *data, struct xdg_toplevel *toplevel, int32_
   wl_array_for_each(state, states) {
     if (*state == XDG_TOPLEVEL_STATE_FULLSCREEN) fullscreen = 1;
   }
-  if (fullscreen != w->fullscreen) {
-    w->fullscreen = fullscreen;
-    deliver(w, LINUX_EV_FULLSCREEN);
-  }
+  notify_fullscreen(w, fullscreen);
   if (width > 0) w->width = (double)width;
   if (height > 0) w->height = (double)height;
 }
@@ -665,6 +674,9 @@ static void device_data_offer(void *data, struct wl_data_device *device, struct 
   LinuxWindow *w = (LinuxWindow *)data;
   w->offer = offer;
   w->offer_text = 0;
+  // The offer is an event-created proxy; its requests (receive/destroy) need its interface when
+  // the loaded libwayland has no wl_proxy_get_interface.
+  linux_wayland_remember_proxy(offer, &wl_data_offer_interface);
   wl_data_offer_add_listener(offer, &OFFER_LISTENER, w);
 }
 
@@ -927,7 +939,8 @@ void linux_window_set_fullscreen(LinuxWindow *w, int fullscreen) {
   if (w == NULL || w->toplevel == NULL) return;
   if (fullscreen) xdg_toplevel_set_fullscreen(w->toplevel, NULL);
   else xdg_toplevel_unset_fullscreen(w->toplevel);
-  w->fullscreen = fullscreen != 0;
+  // The configure event is what records the state; a request the compositor ignores must not
+  // look like a change.
 }
 
 int linux_window_fullscreen(LinuxWindow *w) { return w != NULL && w->fullscreen; }
@@ -962,6 +975,16 @@ void linux_window_start_drag(LinuxWindow *w) {
 
 char *linux_window_clipboard_read(LinuxWindow *w, size_t *len) {
   if (len != NULL) *len = 0;
+  // A paste inside the window that copied is served from its own source: waiting on the pipe
+  // would deadlock, because this client cannot dispatch the send event while it blocks.
+  if (w != NULL && w->source != NULL) {
+    ClipboardSource *s = (ClipboardSource *)wl_proxy_get_user_data((struct wl_proxy *)w->source);
+    if (s != NULL && s->text != NULL) {
+      char *copy = strdup(s->text);
+      if (copy != NULL && len != NULL) *len = strlen(copy);
+      return copy;
+    }
+  }
   if (w == NULL || w->offer == NULL || !w->offer_text) return NULL;
   int fds[2];
   if (pipe(fds) != 0) return NULL;

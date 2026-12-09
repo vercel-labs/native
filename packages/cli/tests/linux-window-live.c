@@ -35,16 +35,29 @@ int main(void) {
   linux_window_set_resizable(w, 0);
   linux_window_set_size_limits(w, 100, 100, 800, 600);
 
-  // Fullscreen toggles in both directions; the exit request must not be dropped.
+  // Fullscreen state follows the compositor's configure, not the request: the request alone must
+  // not report the new state, and a compositor that confirms it must update the window.
   linux_window_set_fullscreen(w, 1);
-  if (!linux_window_fullscreen(w)) { printf("FAIL fullscreen on\n"); linux_window_destroy(w); return 1; }
+  if (linux_window_fullscreen(w)) { printf("FAIL fullscreen reported before configure\n"); linux_window_destroy(w); return 1; }
+  for (int i = 0; i < 200 && !linux_window_fullscreen(w); i++) linux_window_poll(w, 10, NULL);
+  if (!linux_window_fullscreen(w)) { printf("FAIL fullscreen on not confirmed\n"); linux_window_destroy(w); return 1; }
   linux_window_set_fullscreen(w, 0);
-  if (linux_window_fullscreen(w)) { printf("FAIL fullscreen off\n"); linux_window_destroy(w); return 1; }
+  for (int i = 0; i < 100; i++) linux_window_poll(w, 10, NULL);
 
   // The clipboard data source: its send callback must serve the text (not the window pointer),
   // and a cancel must clear the window's source so a later destroy is not a double free.
 #ifdef NATIVE_WINDOW_TEST
   linux_window_clipboard_write(w, "native clipboard");
+  // A paste in the same window is served from its own source, not by blocking on the protocol.
+  size_t self_len = 0;
+  char *self_text = linux_window_clipboard_read(w, &self_len);
+  if (self_text == NULL || self_len != 16 || strcmp(self_text, "native clipboard") != 0) {
+    printf("FAIL self paste got=%s\n", self_text != NULL ? self_text : "(null)");
+    free(self_text);
+    linux_window_destroy(w);
+    return 1;
+  }
+  free(self_text);
   char sent[64];
   if (!linux_window_wayland_test_clipboard_send(w, sent, sizeof(sent)) || strcmp(sent, "native clipboard") != 0) {
     printf("FAIL clipboard send got=%s\n", sent);

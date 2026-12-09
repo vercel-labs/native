@@ -6,6 +6,13 @@
 
 #include "linux_window.h"
 
+#ifdef NATIVE_WINDOW_TEST
+#include <wayland-client-protocol.h>
+void linux_wayland_test_remember(void *proxy, const struct wl_interface *interface);
+void linux_wayland_test_forget(void *proxy);
+const struct wl_interface *linux_wayland_test_interface(void *proxy);
+#endif
+
 static int failed;
 static void ok(const char *name, int cond) {
   if (!cond) failed++;
@@ -85,6 +92,24 @@ int main(void) {
      linux_host_event_queue_pop(&queue, &out2) == 1 && out2.ev == LINUX_EV_KEY &&
      out2.key == LINUX_KEY_ENTER && out2.repeat == 1 && strcmp(out2.text, "hello") == 0);
   ok("an empty queue answers no event", linux_host_event_queue_pop(&queue, &empty) == 0);
+
+#ifdef NATIVE_WINDOW_TEST
+  // The proxy cache is keyed by address plus generation: a reused address must answer the newest
+  // interface, and a destroy must clear every generation of it.
+  struct wl_proxy *proxy = (struct wl_proxy *)(uintptr_t)0x1234;
+  linux_wayland_test_remember(proxy, &wl_data_source_interface);
+  ok("a remembered proxy keeps its interface",
+     linux_wayland_test_interface(proxy) == &wl_data_source_interface);
+  linux_wayland_test_remember(proxy, &wl_data_offer_interface);
+  ok("a reused address answers the newest interface",
+     linux_wayland_test_interface(proxy) == &wl_data_offer_interface);
+  linux_wayland_test_forget(proxy);
+  ok("forget clears the entry", linux_wayland_test_interface(proxy) == NULL);
+  linux_wayland_test_remember(proxy, &wl_data_source_interface);
+  linux_wayland_test_forget(proxy);
+  linux_wayland_test_remember(proxy, &wl_data_offer_interface);
+  ok("a newer generation after forget wins", linux_wayland_test_interface(proxy) == &wl_data_offer_interface);
+#endif
   for (int i = 0; i < 200; i++) {
     LinuxHostEvent e;
     memset(&e, 0, sizeof(e));
