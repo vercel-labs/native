@@ -3,6 +3,8 @@
 // the window controls. It proves the dlopen loader, vendored protocol glue and registry/xdg-shell
 // path against a real compositor, not only the pure helpers.
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "linux_window.h"
 
@@ -32,6 +34,30 @@ int main(void) {
   linux_window_set_title(w, (const uint8_t *)"native window 2", 15);
   linux_window_set_resizable(w, 0);
   linux_window_set_size_limits(w, 100, 100, 800, 600);
+
+  // Fullscreen toggles in both directions; the exit request must not be dropped.
+  linux_window_set_fullscreen(w, 1);
+  if (!linux_window_fullscreen(w)) { printf("FAIL fullscreen on\n"); linux_window_destroy(w); return 1; }
+  linux_window_set_fullscreen(w, 0);
+  if (linux_window_fullscreen(w)) { printf("FAIL fullscreen off\n"); linux_window_destroy(w); return 1; }
+
+  // The clipboard data source: its send callback must serve the text (not the window pointer),
+  // and a cancel must clear the window's source so a later destroy is not a double free.
+#ifdef NATIVE_WINDOW_TEST
+  linux_window_clipboard_write(w, "native clipboard");
+  char sent[64];
+  if (!linux_window_wayland_test_clipboard_send(w, sent, sizeof(sent)) || strcmp(sent, "native clipboard") != 0) {
+    printf("FAIL clipboard send got=%s\n", sent);
+    linux_window_destroy(w);
+    return 1;
+  }
+  if (!linux_window_wayland_test_clipboard_cancel(w)) {
+    printf("FAIL clipboard cancel left the source\n");
+    linux_window_destroy(w);
+    return 1;
+  }
+  linux_window_clipboard_write(w, "replacement");
+#endif
   linux_window_set_hidden(w, 1);
   linux_window_set_hidden(w, 0);
   linux_window_destroy(w);

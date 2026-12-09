@@ -2003,21 +2003,42 @@ void host_window_drag(void) {
 
 // The events are numbered with the accessibility ones above, as runtime/host.ts numbers them.
 
-static int32_t g_events[64];
-static int g_event_head = 0, g_event_tail = 0;
+/** The queue keeps each event's payload with its type; see LinuxHostEventQueue. */
+static LinuxHostEventQueue g_events;
 
 static void queue_event(int32_t ev) {
-  int next = (g_event_tail + 1) % 64;
-  if (next == g_event_head) return; // full: the newest event is dropped
-  g_events[g_event_tail] = ev;
-  g_event_tail = next;
+  LinuxHostEvent queued;
+  memset(&queued, 0, sizeof(queued));
+  queued.ev = ev;
+  queued.x = g_ex;
+  queued.y = g_ey;
+  queued.dx = g_dx;
+  queued.dy = g_dy;
+  queued.clicks = g_clicks;
+  queued.mods = g_mods;
+  queued.key = g_key;
+  queued.repeat = g_repeat;
+  queued.compose_phase = g_compose_phase;
+  snprintf(queued.text, sizeof(queued.text), "%s", g_key_text);
+  snprintf(queued.compose_text, sizeof(queued.compose_text), "%s", g_compose_text);
+  linux_host_event_queue_push(&g_events, &queued);
 }
 
 static int32_t take_event(void) {
-  if (g_event_head == g_event_tail) return EV_NONE;
-  int32_t ev = g_events[g_event_head];
-  g_event_head = (g_event_head + 1) % 64;
-  return ev;
+  LinuxHostEvent queued;
+  if (!linux_host_event_queue_pop(&g_events, &queued)) return EV_NONE;
+  g_ex = queued.x;
+  g_ey = queued.y;
+  g_dx = queued.dx;
+  g_dy = queued.dy;
+  g_clicks = queued.clicks;
+  g_mods = queued.mods;
+  g_key = queued.key;
+  g_repeat = queued.repeat;
+  g_compose_phase = queued.compose_phase;
+  snprintf(g_key_text, sizeof(g_key_text), "%s", queued.text);
+  snprintf(g_compose_text, sizeof(g_compose_text), "%s", queued.compose_text);
+  return queued.ev;
 }
 
 /** The window's frame on the screen and whether it is fullscreen or hidden. Headless, a move or a
@@ -2220,12 +2241,13 @@ double host_window_size_limit(int32_t which) {
 
 void host_window_fullscreen(int32_t on) {
   if ((on != 0) == (g_fullscreen != 0)) return;
+  // Record the request before it reaches the backend: the next toggle compares against this, so
+  // leaving fullscreen is not dropped while the compositor's configure is still in flight.
+  g_fullscreen = on != 0;
   if (g_linux_window != NULL) {
-    // The compositor's configure reports the new state, which queues the event.
     linux_window_set_fullscreen(g_linux_window, on);
     return;
   }
-  g_fullscreen = on != 0;
   queue_event(EV_FULLSCREEN);
 }
 

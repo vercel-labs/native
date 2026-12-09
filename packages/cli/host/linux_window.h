@@ -91,6 +91,28 @@ int linux_window_mods(int shift, int ctrl, int alt, int logo);
 /** The KEY_* code for an xkbcommon keysym, or KEY_OTHER. Text comes from xkb_state_key_get_utf8. */
 int32_t linux_window_key_from_keysym(uint32_t keysym, int *is_text);
 
+/** One host event with the payload it arrived with. A window dispatch can deliver several input
+ *  events in a row, so the queue keeps the payload beside the type rather than in globals the next
+ *  event overwrites. */
+typedef struct {
+  int32_t ev;
+  double x, y, dx, dy;
+  int clicks, mods, key, repeat;
+  int32_t compose_phase;
+  char text[256];
+  char compose_text[512];
+} LinuxHostEvent;
+
+/** A fixed ring of host events, oldest first; a full ring drops the newest. */
+typedef struct {
+  LinuxHostEvent items[64];
+  int head, tail;
+} LinuxHostEventQueue;
+
+void linux_host_event_queue_push(LinuxHostEventQueue *queue, const LinuxHostEvent *event);
+/** Pops the oldest event into `event`; answers 0 when the queue is empty. */
+int linux_host_event_queue_pop(LinuxHostEventQueue *queue, LinuxHostEvent *event);
+
 // ---------------------------------------------------------------------------
 // The Wayland window.
 
@@ -138,6 +160,13 @@ char *linux_window_clipboard_read(LinuxWindow *window, size_t *len);
 
 /** Puts `text` on the Wayland selection as text/plain; NULL or an empty string clears it. */
 void linux_window_clipboard_write(LinuxWindow *window, const char *text);
+
+#ifdef NATIVE_WINDOW_TEST
+/** Runs the clipboard data source's send callback and answers the text it wrote. */
+int linux_window_wayland_test_clipboard_send(LinuxWindow *window, char *out, size_t cap);
+/** Delivers source_cancelled; answers 1 when the window no longer holds the source. */
+int linux_window_wayland_test_clipboard_cancel(LinuxWindow *window);
+#endif
 
 #ifdef __cplusplus
 }

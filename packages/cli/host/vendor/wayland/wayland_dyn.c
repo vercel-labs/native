@@ -110,6 +110,39 @@ static int load(void) {
 
 int linux_wayland_loaded(void) { return load(); }
 
+// The interface of each proxy this shim created, so request marshalling can find its message
+// signature even with a libwayland too old for wl_proxy_get_interface. Proxies are created by
+// constructors, which pass their interface; wl_proxy_destroy clears the entry.
+#define WAYLAND_KNOWN_PROXIES 1024
+static struct {
+  struct wl_proxy *proxy;
+  const struct wl_interface *interface;
+} g_known[WAYLAND_KNOWN_PROXIES];
+static unsigned g_known_at;
+
+static void remember_proxy(struct wl_proxy *proxy, const struct wl_interface *interface) {
+  if (proxy == NULL || interface == NULL) return;
+  unsigned slot = g_known_at++ % WAYLAND_KNOWN_PROXIES;
+  g_known[slot].proxy = proxy;
+  g_known[slot].interface = interface;
+}
+
+static const struct wl_interface *known_proxy_interface(struct wl_proxy *proxy) {
+  for (unsigned i = 0; i < WAYLAND_KNOWN_PROXIES; i++) {
+    if (g_known[i].proxy == proxy) return g_known[i].interface;
+  }
+  return NULL;
+}
+
+static void forget_proxy(struct wl_proxy *proxy) {
+  for (unsigned i = 0; i < WAYLAND_KNOWN_PROXIES; i++) {
+    if (g_known[i].proxy == proxy) {
+      g_known[i].proxy = NULL;
+      g_known[i].interface = NULL;
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Variadic request marshalling.
 
@@ -121,7 +154,16 @@ struct wl_proxy *wl_proxy_marshal_flags(struct wl_proxy *proxy, uint32_t opcode,
   memset(args, 0, sizeof(args));
   // The message's signature belongs to the proxy's own interface. `interface` names the type of a
   // new object a constructor creates, and its method table is unrelated to this request.
-  const struct wl_interface *owner = proxy != NULL ? p_proxy_get_interface(proxy) : interface;
+  const struct wl_interface *owner = NULL;
+  if (proxy != NULL) {
+    owner = known_proxy_interface(proxy);
+    // NATIVE_WAYLAND_NO_GET_INTERFACE exercises the older-libwayland path: the recall table
+    // alone must find every proxy this shim created.
+    if (owner == NULL && p_proxy_get_interface != NULL && getenv("NATIVE_WAYLAND_NO_GET_INTERFACE") == NULL) {
+      owner = p_proxy_get_interface(proxy);
+    }
+  }
+  if (owner == NULL) owner = interface;
   const char *signature = owner != NULL && owner->methods != NULL ? owner->methods[opcode].signature : NULL;
   va_list ap;
   va_start(ap, flags);
@@ -147,18 +189,24 @@ struct wl_proxy *wl_proxy_marshal_flags(struct wl_proxy *proxy, uint32_t opcode,
     s++;
   }
   va_end(ap);
-  return p_proxy_marshal_array_flags(proxy, opcode, interface, version, flags, args);
+  struct wl_proxy *created = p_proxy_marshal_array_flags(proxy, opcode, interface, version, flags, args);
+  if (created != NULL && interface != NULL) remember_proxy(created, interface);
+  return created;
 }
 
 struct wl_proxy *wl_proxy_marshal_array_flags(struct wl_proxy *proxy, uint32_t opcode,
                                               const struct wl_interface *interface, uint32_t version,
                                               uint32_t flags, union wl_argument *args) {
   if (!load()) return NULL;
-  return p_proxy_marshal_array_flags(proxy, opcode, interface, version, flags, args);
+  struct wl_proxy *created = p_proxy_marshal_array_flags(proxy, opcode, interface, version, flags, args);
+  if (created != NULL && interface != NULL) remember_proxy(created, interface);
+  return created;
 }
 
 void wl_proxy_destroy(struct wl_proxy *proxy) {
-  if (load()) p_proxy_destroy(proxy);
+  if (!load()) return;
+  forget_proxy(proxy);
+  p_proxy_destroy(proxy);
 }
 
 int wl_proxy_add_listener(struct wl_proxy *proxy, void (**implementation)(void), void *data) {

@@ -60,6 +60,46 @@ int main(void) {
   ok("a printable key is text", linux_window_key_from_keysym('a', &text) == LINUX_KEY_TEXT && text);
   ok("an unknown key is other", linux_window_key_from_keysym(0x1008ff13u, &text) == LINUX_KEY_OTHER && !text);
 
+  // A dispatch that delivers several input events: each keeps its own payload.
+  LinuxHostEventQueue queue;
+  memset(&queue, 0, sizeof(queue));
+  LinuxHostEvent first;
+  memset(&first, 0, sizeof(first));
+  first.ev = LINUX_EV_MOVE;
+  first.x = 11.5;
+  first.y = 22.5;
+  first.mods = LINUX_MOD_SHIFT;
+  LinuxHostEvent second;
+  memset(&second, 0, sizeof(second));
+  second.ev = LINUX_EV_KEY;
+  second.key = LINUX_KEY_ENTER;
+  second.repeat = 1;
+  snprintf(second.text, sizeof(second.text), "hello");
+  linux_host_event_queue_push(&queue, &first);
+  linux_host_event_queue_push(&queue, &second);
+  LinuxHostEvent out1, out2, empty;
+  ok("the event queue keeps order", linux_host_event_queue_pop(&queue, &out1) == 1 && out1.ev == LINUX_EV_MOVE);
+  ok("the first event keeps its pointer payload",
+     out1.x == 11.5 && out1.y == 22.5 && out1.mods == LINUX_MOD_SHIFT);
+  ok("the second event keeps its key payload",
+     linux_host_event_queue_pop(&queue, &out2) == 1 && out2.ev == LINUX_EV_KEY &&
+     out2.key == LINUX_KEY_ENTER && out2.repeat == 1 && strcmp(out2.text, "hello") == 0);
+  ok("an empty queue answers no event", linux_host_event_queue_pop(&queue, &empty) == 0);
+  for (int i = 0; i < 200; i++) {
+    LinuxHostEvent e;
+    memset(&e, 0, sizeof(e));
+    e.ev = i;
+    e.x = i;
+    linux_host_event_queue_push(&queue, &e);
+  }
+  int count = 0, first_ev = -1, last_ev = -1;
+  while (linux_host_event_queue_pop(&queue, &out1)) {
+    if (count == 0) first_ev = out1.ev;
+    last_ev = out1.ev;
+    count++;
+  }
+  ok("the queue wraps without losing order", count == 63 && first_ev == 0 && last_ev == 62);
+
   printf(failed == 0 ? "\nall passed\n" : "\n%d failed\n", failed);
   return failed == 0 ? 0 : 1;
 }

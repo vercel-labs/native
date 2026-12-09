@@ -14,8 +14,9 @@ function ok(name: string, cond: boolean, detail = ""): void {
 }
 
 const probe = spawnSync("weston", ["--version"], { encoding: "utf8" });
-if (probe.error !== undefined || probe.status !== 0) {
-  ok("skipped: weston is not installed", true);
+const xprobe = spawnSync("Xvfb", ["-help"], { encoding: "utf8" });
+if (probe.error !== undefined || probe.status !== 0 || xprobe.error !== undefined) {
+  ok("skipped: weston and Xvfb are not both installed", true);
   console.log("\nall passed");
   process.exit(0);
 }
@@ -26,14 +27,18 @@ const socket = "native-test";
 const runtime = join(dir, "runtime");
 mkdirSync(runtime, { mode: 0o700 });
 const bin = join(dir, "linux-window-live");
-const weston = spawn("weston", ["--backend=headless", `--socket=${socket}`, "--idle-time=0"],
-  { env: { ...process.env, XDG_RUNTIME_DIR: runtime }, stdio: "ignore" });
+const display = `:${90 + (process.pid % 100)}`;
+const xvfb = spawn("Xvfb", [display, "-screen", "0", "1024x768x24"], { stdio: "ignore" });
+const wait = new Int32Array(new SharedArrayBuffer(4));
+for (let i = 0; i < 100 && !existsSync(join("/tmp/.X11-unix", "X" + display.slice(1))); i++) Atomics.wait(wait, 0, 0, 30);
+// The X11 backend gives weston a seat with input devices, which a headless backend has not.
+const weston = spawn("weston", ["--backend=x11", `--socket=${socket}`, "--width=800", "--height=600",
+  "--idle-time=0"], { env: { ...process.env, XDG_RUNTIME_DIR: runtime, DISPLAY: display }, stdio: "ignore" });
 try {
-  const wait = new Int32Array(new SharedArrayBuffer(4));
   for (let i = 0; i < 100 && !existsSync(join(runtime, socket)); i++) Atomics.wait(wait, 0, 0, 30);
-  ok("headless weston starts", existsSync(join(runtime, socket)));
+  ok("weston starts with a seat", existsSync(join(runtime, socket)));
   if (existsSync(join(runtime, socket))) {
-    const build = spawnSync("cc", ["-O2", "-Wall", "-Wextra", "-std=gnu11", "-I", host,
+    const build = spawnSync("cc", ["-O2", "-Wall", "-Wextra", "-std=gnu11", "-DNATIVE_WINDOW_TEST", "-I", host,
       join(import.meta.dirname, "linux-window-live.c"), join(host, "linux_window.c"),
       join(host, "linux_wayland.c"), join(host, "vendor", "wayland", "wayland_dyn.c"),
       ...["wayland-client-protocol", "xdg-shell-client-protocol",
@@ -52,10 +57,22 @@ try {
       ok("the window opens and configures on a live compositor", run.status === 0,
          (run.stderr + run.stdout).trim().slice(-800));
       ok("the live harness reports every check", run.stdout.includes("all passed"), run.stdout.trim().slice(-400));
+
+      // An older libwayland has no wl_proxy_get_interface; the shim's recall table must carry the
+      // same protocol path without it.
+      const older = spawnSync(bin, [], {
+        encoding: "utf8",
+        env: { ...process.env, XDG_RUNTIME_DIR: runtime, WAYLAND_DISPLAY: socket,
+               NATIVE_WAYLAND_NO_GET_INTERFACE: "1" },
+        timeout: 15000,
+      });
+      ok("the fallback for an older libwayland still opens the window", older.status === 0,
+         (older.stderr + older.stdout).trim().slice(-800));
     }
   }
 } finally {
   weston.kill("SIGTERM");
+  xvfb.kill("SIGTERM");
   rmSync(dir, { recursive: true, force: true });
 }
 

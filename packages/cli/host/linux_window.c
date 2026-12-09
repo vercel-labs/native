@@ -78,3 +78,17 @@ int32_t linux_window_key_from_keysym(uint32_t keysym, int *is_text) {
   }
 }
 
+
+void linux_host_event_queue_push(LinuxHostEventQueue *queue, const LinuxHostEvent *event) {
+  int next = (queue->tail + 1) % (int)(sizeof(queue->items) / sizeof(queue->items[0]));
+  if (next == queue->head) return; // full: the newest event is dropped
+  queue->items[queue->tail] = *event;
+  queue->tail = next;
+}
+
+int linux_host_event_queue_pop(LinuxHostEventQueue *queue, LinuxHostEvent *event) {
+  if (queue->head == queue->tail) return 0;
+  *event = queue->items[queue->head];
+  queue->head = (queue->head + 1) % (int)(sizeof(queue->items) / sizeof(queue->items[0]));
+  return 1;
+}
