@@ -111,8 +111,34 @@ const names = readdirSync(join(ROOT, "packages", "cli", "tests"))
   .map((file) => `packages/cli/tests/${file}`);
 const manyTests = plan(names);
 const manyShards = JSON.parse(manyTests.unit_matrix) as { shard: number; tests: string }[];
-check("24 compiled tests use two shards", manyShards.length === 2, manyTests.unit_matrix);
+const durations = JSON.parse(readFileSync(join(ROOT, "scripts", "ci", "unit-durations.json"), "utf8")) as {
+  _default: number;
+  tests: Record<string, number>;
+};
+const seconds = (test: string): number => Number(durations.tests[test] ?? durations._default ?? 180);
+const unitBudget = 1800;
+check("24 compiled tests are sharded by their recorded duration",
+  manyShards.length >= 2 && manyShards.every((shard) => {
+    const tests = shard.tests.split(" ");
+    const load = tests.reduce((sum, test) => sum + seconds(test), 0);
+    // A test longer than the budget cannot be split; it may sit alone over budget, and the
+    // selector is what keeps every other shard under it.
+    return load <= unitBudget || Math.max(...tests.map(seconds)) > unitBudget;
+  }),
+  manyTests.unit_matrix);
+const unitTests = manyShards.flatMap((shard) => shard.tests.split(" "));
+check("every selected test runs in exactly one shard",
+  new Set(unitTests).size === unitTests.length && unitTests.length >= 12 &&
+  unitTests.every((test) => names.some((path) => path.endsWith(`/${test}`))),
+  manyTests.unit_matrix);
 check("no shard carries more than twelve tests", manyShards.every((shard) => shard.tests.split(" ").length <= 12), manyTests.unit_matrix);
+check("a shard never pairs smoke with more than its budget in other tests", (() => {
+  const smokePlan = plan(["packages/cli/tests/smoke.ts", ...names.filter((path) => !path.endsWith("/smoke.ts")).slice(0, 8)]);
+  const shards = JSON.parse(smokePlan.unit_matrix) as { shard: number; tests: string }[];
+  const withSmoke = shards.find((shard) => shard.tests.split(" ").includes("smoke.ts"));
+  if (withSmoke === undefined) return false;
+  return withSmoke.tests.split(" ").reduce((sum, test) => sum + seconds(test), 0) <= unitBudget;
+})(), manyTests.unit_matrix);
 
 const direct = plan(["packages/cli/tests/var-blowup.ts"]);
 const directUnits = JSON.parse(direct.unit_matrix) as { shard: number; tests: string }[];

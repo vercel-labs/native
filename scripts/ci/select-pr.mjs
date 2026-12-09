@@ -188,13 +188,37 @@ function main() {
       for (const test of subsystemTests(path, tests)) if (!matched.includes(test)) matched.push(test);
     }
     // Direct changes come first, so a new test is never dropped by the cap in favour of a
-    // subsystem match. At most twelve tests run in a shard, and at most two shards.
+    // subsystem match. At most twelve tests run in a shard.
     const selected = [...new Set([...direct, ...matched])].slice(0, 24).sort();
     if (selected.length > 0) {
-      const count = Math.min(2, Math.max(1, Math.ceil(selected.length / 12)));
-      const shards = Array.from({ length: count }, () => []);
-      selected.forEach((test, at) => shards[at % count].push(test));
-      unitMatrix = shards.map((forShard, at) => ({ shard: at + 1, tests: forShard.join(" ") }));
+      // Shards are sized by how long their tests take, not by how many there are: a shard has a
+      // job timeout, and smoke alone runs for over twenty minutes. A test's recorded duration
+      // (unit-durations.json) sets its cost; the least-loaded shard takes each next test, the
+      // longest first, and the shard count grows until every shard fits the test-time budget
+      // (the 35-minute job less its setup). A large pull request therefore gets an extra shard
+      // instead of a shard that runs out of time.
+      const durations = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), "unit-durations.json"), "utf8"));
+      const seconds = (test) => Number(durations.tests[test] ?? durations._default ?? 180);
+      const budget = 1800;
+      const maxShards = 6;
+      const ordered = [...selected].sort((a, b) => seconds(b) - seconds(a));
+      const assign = (count) => {
+        const shards = Array.from({ length: count }, () => ({ tests: [], load: 0 }));
+        for (const test of ordered) {
+          let least = 0;
+          for (let at = 1; at < shards.length; at++) if (shards[at].load < shards[least].load) least = at;
+          shards[least].tests.push(test);
+          shards[least].load += seconds(test);
+        }
+        return shards;
+      };
+      let count = Math.max(1, Math.min(maxShards, Math.ceil(selected.length / 12)));
+      let shards = assign(count);
+      while (count < maxShards && count < selected.length && Math.max(...shards.map((s) => s.load)) > budget) {
+        count++;
+        shards = assign(count);
+      }
+      unitMatrix = shards.map((forShard, at) => ({ shard: at + 1, tests: forShard.tests.sort().join(" ") }));
     }
 
     wptDirs = broad ? [...new Set([...CORE_DIRS, ...selectWptDirs(changed)])].sort() : selectWptDirs(changed);
