@@ -2744,13 +2744,36 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
     "",
   ].join("\n"));
 
+  // The picker scan in compileApp sees the page's own scripts; a file input or picker can also
+  // live in a module the page imports. Scan the whole module graph here, failing closed: a module
+  // that can't be read as text counts as using the picker. Without this, an app whose helper
+  // module opens a picker misses the host object and the FFI declarations and fails to link.
+  const scanUsesPickers = (): boolean => {
+    const picker = /(\bfile\b|FileList|webkitdirectory|showPicker|pickFiles|pickSave|pickDirectory|showOpenFilePicker|showSaveFilePicker|showDirectoryPicker|FileSystem(File|Directory|WritableFile)?Handle|getAsFileSystemHandle|createWritable|\bdownload\b)/;
+    const reads = (file: string): boolean => {
+      try {
+        const text = readFileSync(file, "utf8");
+        // A module with a NUL isn't source this compiler could have read: treat it as a match
+        // rather than skipping it.
+        if (text.indexOf("\u0000") >= 0) return true;
+        return picker.test(text);
+      } catch {
+        return true;
+      }
+    };
+    for (const source of copied.bySource.keys()) if (reads(source)) return true;
+    for (const file of copied.appFiles) if (reads(file)) return true;
+    return false;
+  };
+  const needsPickers = app.usesPickers || scanUsesPickers();
+
   // Native host: the objects cached per build directory, and the ffi manifest beside them. A
   // Windows app's icon is a resource of the executable, so it is compiled into an object first
   // and linked with the host's objects.
   progress?.phase("host");
   const iconObject = buildingWindows() && info !== null && info.icon !== null && info.icon.type === "image/png"
     ? windowsIconObject(buildDir, info.icon.source) : null;
-  buildHostObjects(buildDir, iconObject, app.usesPickers);
+  buildHostObjects(buildDir, iconObject, needsPickers);
 
   // The program is written; only the page's tables are missing from it, since a release build
   // carries them as data. A build whose program is byte for byte the one the executable at this

@@ -75,7 +75,11 @@ show(pickDirectory());`;
 
 const dir = mkdtempSync(join(tmpdir(), "native-file-picker-"));
 writeFileSync(join(dir, "index.html"), PAGE);
-writeFileSync(join(dir, "app.ts"), APP);
+// The page's own script only imports the helper that opens the pickers: the picker use lives in
+// an imported module, so the build's scan of the whole module graph (not just the entry script)
+// is what must find it.
+writeFileSync(join(dir, "app.ts"), 'import "./pick.ts";\n');
+writeFileSync(join(dir, "pick.ts"), APP);
 const exe = join(dir, "app");
 const build = spawnSync("node", ["compiler/cli.ts", "build", dir, "-o", exe], { encoding: "utf8" });
 if (build.status !== 0) throw new Error(`build failed\n${build.stderr}`);

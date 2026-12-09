@@ -244,7 +244,7 @@ static bool picker_com(bool *uninit) {
   return true;
 }
 
-int32_t host_pick_open(const uint8_t *title, size_t title_len, const uint8_t *extensions,
+extern "C" int32_t host_pick_open(const uint8_t *title, size_t title_len, const uint8_t *extensions,
                        size_t extensions_len, const uint8_t *start_in, size_t start_in_len,
                        int32_t flags, str_cb cb) {
   int32_t status = 0;
@@ -307,7 +307,7 @@ int32_t host_pick_open(const uint8_t *title, size_t title_len, const uint8_t *ex
   return answer;
 }
 
-int32_t host_pick_save(const uint8_t *title, size_t title_len, const uint8_t *name, size_t name_len,
+extern "C" int32_t host_pick_save(const uint8_t *title, size_t title_len, const uint8_t *name, size_t name_len,
                        const uint8_t *extensions, size_t extensions_len, const uint8_t *start_in,
                        size_t start_in_len, str_cb cb) {
   int32_t status = 0;
@@ -378,7 +378,7 @@ int32_t host_pick_save(const uint8_t *title, size_t title_len, const uint8_t *na
   return answer;
 }
 
-int32_t host_pick_dir(const uint8_t *title, size_t title_len, const uint8_t *start_in,
+extern "C" int32_t host_pick_dir(const uint8_t *title, size_t title_len, const uint8_t *start_in,
                       size_t start_in_len, str_cb cb) {
   return host_pick_open(title, title_len, NULL, 0, start_in, start_in_len, PICK_DIRECTORY, cb);
 }
