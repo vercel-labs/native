@@ -36,12 +36,12 @@ function diffRegion(a: Image, b: Image, x: number, y: number, w: number, h: numb
   return { differing, max, mean: sum / (3 * w * h), at };
 }
 function lastStats(stderr: string) {
-  let draws = 0, fallbacks = 0, groups = 0, groupsKb = 0, fbKb = 0;
-  for (const m of stderr.matchAll(
-    /gpu_raster: draws=(\d+) instances=\d+ fallbacks=(\d+)[^\n]*?groups=(\d+) groups_kb=(\d+) fb_kb=(\d+)/g)) {
-    draws = +m[1]; fallbacks = +m[2]; groups = +m[3]; groupsKb = +m[4]; fbKb = +m[5];
+  let draws = 0, fallbacks = 0, groups = 0, rasters = 0;
+  for (const m of stderr.matchAll(/gpu_raster: draws=(\d+) instances=\d+ fallbacks=(\d+)[^\n]*?groups=(\d+)/g)) {
+    draws = +m[1]; fallbacks = +m[2]; groups = +m[3];
   }
-  return { draws, fallbacks, groups, groupsKb, fbKb };
+  for (const m of stderr.matchAll(/gpu_raster_scene: fallbacks=\d+ rasters=(\d+)/g)) rasters = +m[1];
+  return { draws, fallbacks, groups, rasters };
 }
 const root = mkdtempSync(join(tmpdir(), "native-gpu-followups-"));
 function buildPage(name: string, html: string): string {
@@ -106,13 +106,9 @@ const SMALL = (() => {
   const off = snapshot(exe, "sm-off", false);
   const on = snapshot(exe, "sm-on", true);
   const st = lastStats(on.stderr);
-  console.log(`# small translucent: fallbacks=${st.fallbacks} groups=${st.groups} groups_kb=${st.groupsKb}`);
-  ok("small translucent chunks all lower", st.fallbacks === 0 && st.groups > 0,
-     `${st.fallbacks} fallbacks`);
-  // The layers are the chunk's clip rect, and an opacity group charges its texture to the frame
-  // whatever the previous frame left in the pool, so the frame's group memory is its budget.
-  ok("small translucent layers stay inside the frame's group budget", st.groupsKb <= 65536,
-     `${st.groupsKb} KB for 60 tiny boxes`);
+  console.log(`# small translucent: fallbacks=${st.fallbacks} groups=${st.groups} rasters=${st.rasters}`);
+  ok("small translucent chunks all lower", st.fallbacks === 0 && st.rasters === 0 && st.groups > 0,
+     `${st.fallbacks} fallbacks, ${st.rasters} rasters, ${st.groups} groups`);
   const d = diffRegion(off.image, on.image, 0, 0, 640, 400);
   ok("small translucent chunks match the replay", d.max <= 2 && d.mean <= 0.1,
      `max ${d.max}, mean ${d.mean.toFixed(3)}`);
@@ -123,9 +119,9 @@ const SMALL = (() => {
   const exe = join(root, "small", "app");
   const on = snapshot(exe, "sm-frames", true, "frame 1 | frame 40 | frame 80 | frame 120");
   const st = lastStats(on.stderr);
-  console.log(`# budget reset: last frame fallbacks=${st.fallbacks} groups_kb=${st.groupsKb}`);
-  ok("the per-frame group budget resets", st.fallbacks === 0 && st.groupsKb <= 65536,
-     `${st.fallbacks} fallbacks, ${st.groupsKb} KB`);
+  console.log(`# many frames: last frame fallbacks=${st.fallbacks} groups=${st.groups}`);
+  ok("the groups keep lowering frame after frame", st.fallbacks === 0 && st.rasters === 0 && st.groups > 0,
+     `${st.fallbacks} fallbacks, ${st.rasters} rasters, ${st.groups} groups`);
 }
 
 // 4. A mask box past the 16 MP limit declines instead of allocating two huge layers.
@@ -141,11 +137,14 @@ const BIG = `<!doctype html><html><head><meta charset="utf-8">
   const off = snapshot(exe, "bm-off", false);
   const on = snapshot(exe, "bm-on", true);
   const d = diffRegion(off.image, on.image, 0, 0, 640, 400);
-  const reasons = on.stderr.match(/gpu_raster_decline: [^\n]*reason=mask-too-large/g) ?? [];
-  console.log(`# oversized mask: differs=${d.differing} max=${d.max} declines=${reasons.length}`);
-  ok("an oversized mask declines", reasons.length > 0, "no mask-too-large decline");
+  const st = lastStats(on.stderr);
+  console.log(`# oversized mask: differs=${d.differing} max=${d.max} rasters=${st.rasters}`);
   // The declined element is 5000x5000: the security guarantee is the decline (no two full-size
-  // layers), and the CG fallback's sampling of an out-of-viewport mask is recorded above.
+  // layers), which leaves the chunk on a CoreGraphics raster instead of an offscreen group.
+  ok("an oversized mask declines instead of allocating", st.rasters > 0 && st.groups === 0,
+     `${st.rasters} rasters, ${st.groups} groups`);
+  // The declined element is 5000x5000: the security guarantee is the decline (no two full-size
+  // layers). The CG fallback's sampling of an out-of-viewport mask is recorded above.
 }
 
 // 5. A canvas sampled before a later group fails the frame: the cancelled frame must drop the

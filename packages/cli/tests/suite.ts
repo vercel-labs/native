@@ -62,6 +62,7 @@ export const FAST_TESTS: ReadonlySet<string> = new Set([
   "example-coverage.ts",
   "example-selection.ts",
   "html-parse.ts",
+  "individual-transform-calc.ts",
   "jsx-dev-runtime-types.ts",
   "metallib-target.ts",
   "package-imports.ts",
@@ -79,6 +80,7 @@ export const FAST_TESTS: ReadonlySet<string> = new Set([
   "svg-filter-core.ts",
   "transform-math.ts",
   "vendored-declaration-pairing.ts",
+  "vk-backend-smoke.ts",
   "wpt-pin.ts",
   "wpt-select.ts",
 ]);

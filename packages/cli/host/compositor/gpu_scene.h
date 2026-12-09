@@ -50,7 +50,7 @@ typedef struct {
   uint32_t index; // index into quads, shadows, images, glyphs or gradients by kind
 } GpuDraw;
 
-typedef struct GpuScene {
+typedef struct {
   GpuQuad *quads;
   int quad_count;
   int quad_cap;
@@ -69,8 +69,7 @@ typedef struct GpuScene {
   GpuEffect *effects;
   int effect_count;
   int effect_cap;
-  /** Where this scene's blurred group textures start in the backend's per-frame array; the
-   *  renderer sets it when it renders the groups (gpu_metal.m). */
+  /** Where this scene's group textures start in the backend's per-frame arrays. */
   int effect_slot;
   /** Where this scene's mask group textures start in the backend's per-frame arrays. */
   int mask_slot;
@@ -100,7 +99,8 @@ typedef struct GpuScene {
   int fallback_count;
   int fallback_cap;
 
-  /** Effect-group scenes: sub-scenes rendered offscreen and composited back into this one. */
+  /** Mask-group sub-scenes: the mask image and the content, rendered offscreen and composited
+   *  back into this scene. */
   struct GpuScene **subs;
   int sub_count;   // sub-scenes this frame
   int sub_alloc;   // sub-scenes ever allocated, kept for reuse

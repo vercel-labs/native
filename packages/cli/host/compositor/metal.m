@@ -643,7 +643,8 @@ int mt_tex_blur(CompBackend *backend, id<MTLTexture> src, id<MTLTexture> tmp, id
   id<MTLRenderPipelineState> pipeline = mt_pipeline_named(m, "blur");
   if (pipeline == nil) return 0;
   id<MTLCommandBuffer> cb = [m.queue commandBuffer];
-  if (cb == nil) return 0;  for (int pass = 0; pass < 2; pass++) {
+  if (cb == nil) return 0;
+  for (int pass = 0; pass < 2; pass++) {
     id<MTLTexture> from = pass == 0 ? src : tmp;
     id<MTLTexture> to = pass == 0 ? tmp : dst;
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -680,19 +681,18 @@ int mt_tex_blur(CompBackend *backend, id<MTLTexture> src, id<MTLTexture> tmp, id
 }
 
 /**
- * The same separable Gaussian on a command buffer the caller already has open, sampling past the
- * layer as transparent: a filtered group's layer is blurred in the frame that renders it, and its
- * edge fades the way the CG filter bitmap's does. Answers 0 when the pipeline or a texture is
- * missing, or the reach is past the shader's kernel.
+ * The same two passes on the caller's command buffer, so a filter group's layer is blurred inside
+ * the frame that renders it (mt_tex_blur commits its own buffer, which would let the composite
+ * draw run before the blur). The kernel is the blur pipeline's own, built on first use.
  */
 int mt_tex_blur_cb(CompBackend *backend, id<MTLCommandBuffer> cb, id<MTLTexture> src,
                    id<MTLTexture> tmp, id<MTLTexture> dst, double sigma, int taps) {
   if (backend == NULL || cb == nil) return 0;
   MtBackend *m = (__bridge MtBackend *)backend->impl;
-  id<MTLRenderPipelineState> pipeline = mt_backend_pipeline(backend, "ui_blur_group");
-  if (m == nil || pipeline == nil || src == nil || tmp == nil || dst == nil) return 0;
-  int reach = mt_blur_reach(sigma);
-  if (reach > 128) return 0;
+  if (m == nil || src == nil || tmp == nil || dst == nil) return 0;
+  id<MTLRenderPipelineState> pipeline = mt_pipeline_named(m, "blur");
+  if (pipeline == nil) return 0;
+  if (mt_blur_reach(sigma) > 128) return 0;
   if (taps < 0) taps = 0;
   if (taps > 128) taps = 128;
   for (int pass = 0; pass < 2; pass++) {
@@ -1241,7 +1241,8 @@ int mt_backdrop_blur(CompBackend *b, CompRect rect, const CompRect *clip,
                                (NSUInteger)(cy1 - cy0)};
   }
   [m.encoder setScissorRect:scissor];
-  [m.encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];  return 1;
+  [m.encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+  return 1;
 }
 
 static int mt_present_stage(MtBackend *m, MtStage *s) {
