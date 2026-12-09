@@ -44,6 +44,7 @@ XCB_FN(xcb_randr_get_screen_info);
 XCB_FN(xcb_randr_get_screen_info_reply);
 XCB_FN(xcb_xkb_get_state);
 XCB_FN(xcb_xkb_get_state_reply);
+XCB_FN(xcb_xkb_select_events);
 XCB_FN(xcb_setup_roots_iterator);
 XCB_FN(xcb_get_property_value);
 XCB_FN(xcb_get_property_value_length);
@@ -92,6 +93,7 @@ int linux_xcb_loaded(void) {
   if (g_xkb != NULL) {
     *(void **)(&p_xcb_xkb_get_state) = dlsym(g_xkb, "xcb_xkb_get_state");
     *(void **)(&p_xcb_xkb_get_state_reply) = dlsym(g_xkb, "xcb_xkb_get_state_reply");
+    *(void **)(&p_xcb_xkb_select_events) = dlsym(g_xkb, "xcb_xkb_select_events");
   }
   if (p_xcb_connect == NULL || p_xcb_disconnect == NULL || p_xcb_create_window == NULL ||
       p_xcb_poll_for_event == NULL || p_xcb_flush == NULL) {
@@ -242,4 +244,13 @@ xcb_xkb_get_state_reply_t *xcb_xkb_get_state_reply(xcb_connection_t *c,
   return linux_xcb_loaded() && p_xcb_xkb_get_state_reply != NULL
              ? p_xcb_xkb_get_state_reply(c, cookie, e)
              : NULL;
+}
+
+xcb_void_cookie_t xcb_xkb_select_events(xcb_connection_t *c, xcb_xkb_device_spec_t deviceSpec,
+                                        uint16_t affectWhich, uint16_t clear, uint16_t selectAll,
+                                        uint16_t affectMap, uint16_t map, const void *details) {
+  xcb_void_cookie_t cookie = {0};
+  return linux_xcb_loaded() && p_xcb_xkb_select_events != NULL
+             ? p_xcb_xkb_select_events(c, deviceSpec, affectWhich, clear, selectAll, affectMap, map, details)
+             : cookie;
 }

@@ -141,6 +141,16 @@ int main(void) {
     return 1;
   }
   send_key(conn, win, XCB_KEY_RELEASE, 38);
+  // A StateNotify carrying the released mask must clear the logical Shift.
+  linux_window_x11_test_apply_mods(w, 0, 0, 0);
+  last_text[0] = '\0';
+  send_key(conn, win, XCB_KEY_PRESS, 38);
+  for (int i = 0; i < 5; i++) linux_window_poll(w, 5, NULL);
+  if (strcmp(last_text, "a") != 0 || (last_mods & LINUX_MOD_SHIFT) != 0) {
+    printf("FAIL release resync text=%s mods=%d\n", last_text, last_mods);
+    return 1;
+  }
+  send_key(conn, win, XCB_KEY_RELEASE, 38);
 
   // Fullscreen requests update the backend state in both directions.
   linux_window_set_fullscreen(w, 1);

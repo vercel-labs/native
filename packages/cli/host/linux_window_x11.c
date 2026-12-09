@@ -68,6 +68,7 @@ struct LinuxWindow {
   struct xkb_keymap *xkb_keymap;
   struct xkb_state *xkb_state;
   int xkb_device;
+  uint8_t xkb_event_base;
 
   double width, height;   // logical pixels
   double scale;           // device pixels per logical pixel
@@ -331,6 +332,7 @@ LinuxWindow *linux_window_x11_open(double width, double height, const uint8_t *t
     if (g_xkb.x11_setup(w->conn, XKB_X11_MIN_MAJOR_XKB_VERSION, XKB_X11_MIN_MINOR_XKB_VERSION, 0,
                         &major, &minor, &base, &errors)) {
       w->xkb_device = g_xkb.x11_device != NULL ? (int)g_xkb.x11_device(w->conn) : -1;
+      w->xkb_event_base = base;
       w->xkb_context = g_xkb.context_new(XKB_CONTEXT_NO_FLAGS);
       if (w->xkb_context != NULL) {
         w->xkb_keymap = g_xkb.x11_keymap(w->xkb_context, w->conn, w->xkb_device,
@@ -340,6 +342,15 @@ LinuxWindow *linux_window_x11_open(double width, double height, const uint8_t *t
         }
       }
     }
+  }
+  // StateNotify is authoritative: a modifier release while this client is unfocused still
+  // arrives, so the state cannot stay logically pressed after the key is up.
+  if (w->xkb_state != NULL && w->xkb_device >= 0) {
+    xcb_xkb_select_events_details_t details;
+    memset(&details, 0, sizeof(details));
+    xcb_xkb_select_events(w->conn, (xcb_xkb_device_spec_t)w->xkb_device,
+                          XCB_XKB_EVENT_TYPE_STATE_NOTIFY, 0, 0, 0, 0, &details);
+    xcb_flush(w->conn);
   }
   read_refresh(w);
   xcb_map_window(w->conn, w->win);
@@ -368,6 +379,14 @@ int linux_window_x11_fd(LinuxWindow *w) {
 
 static void handle_event(LinuxWindow *w, xcb_generic_event_t *event) {
   int kind = event->response_type & 0x7f;
+  if (w->xkb_event_base != 0 && kind == (int)w->xkb_event_base + XCB_XKB_STATE_NOTIFY) {
+    xcb_xkb_state_notify_event_t *state = (xcb_xkb_state_notify_event_t *)event;
+    apply_xkb_state(w, state->baseMods, state->latchedMods, state->lockedMods,
+                    (uint32_t)(state->baseGroup < 0 ? 0 : state->baseGroup),
+                    (uint32_t)(state->latchedGroup < 0 ? 0 : state->latchedGroup),
+                    state->lockedGroup);
+    return;
+  }
   switch (kind) {
     case XCB_CONFIGURE_NOTIFY: {
       xcb_configure_notify_event_t *e = (xcb_configure_notify_event_t *)event;
