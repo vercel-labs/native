@@ -202,7 +202,11 @@ function toWoff2(sfnt: Buffer): Buffer {
   header.writeUInt16BE(entries.length, 12);
   header.writeUInt32BE(totalSfnt, 16);
   header.writeUInt32BE(packed.length, 20);
-  const file = Buffer.concat([header, ...directory, packed]);
+  // FreeType reads the file in whole words: a WOFF2 whose size is not a multiple of four is
+  // rejected, so the container is padded and its length covers the padding.
+  let file = Buffer.concat([header, ...directory, packed]);
+  const pad = (4 - (file.length % 4)) % 4;
+  if (pad > 0) file = Buffer.concat([file, Buffer.alloc(pad)]);
   file.writeUInt32BE(file.length, 8);
   return file;
 }
