@@ -352,9 +352,18 @@ static void load_face_via_ft(Face *f) {
     f->x_height = FT_Load_Sfnt_Table(ft, FT_MAKE_TAG('O', 'S', '/', '2'), 0, os2, &os2_len) == 0 &&
       os2_len >= 88 && be16(os2) >= 2 ? be16s(os2 + 86) : f->ascent * 0.55;
     if (f->upem != 0 && f->num_hmetrics != 0) f->loaded = 1;
-    uint32_t cmap_len = 0;
-    const uint8_t *cmap = find_table(f, "cmap", &cmap_len);
-    if (cmap != NULL && !cmap_trusted(cmap, cmap_len)) f->cmap_untrusted = 1;
+    // The container's tables are compressed: FreeType hands back the original cmap it
+    // decompressed, and that is the table a sanitizer reads.
+    FT_ULong cmap_len = 0;
+    if (FT_Load_Sfnt_Table(ft, FT_MAKE_TAG('c', 'm', 'a', 'p'), 0, NULL, &cmap_len) == 0 &&
+        cmap_len > 0 && cmap_len <= (1u << 24)) {
+      uint8_t *cmap = (uint8_t *)malloc((size_t)cmap_len);
+      if (cmap != NULL) {
+        if (FT_Load_Sfnt_Table(ft, FT_MAKE_TAG('c', 'm', 'a', 'p'), 0, cmap, &cmap_len) == 0 &&
+            !cmap_trusted(cmap, (uint32_t)cmap_len)) f->cmap_untrusted = 1;
+        free(cmap);
+      }
+    }
   }
   FT_Done_Face(ft);
 }
@@ -1032,7 +1041,15 @@ static double shape_untrusted(const uint8_t *s, size_t n, double size, Face *fac
   FT_Face ft = face_ft(face);
   if (!ft) return -1;
   double upem = (double)(face->upem ? face->upem : 1000);
-  double advance = (face->hmtx_len >= 2 ? be16(face->data + face->hmtx_off) : 0.6 * upem) * size / upem;
+  // Glyph 0's advance, which every face has and a container's compressed hmtx can still give:
+  // FreeType reads it in font units.
+  double advance = 0.6 * upem;
+  if (FT_Load_Glyph(ft, 0, FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING) == 0 && ft->glyph != NULL) {
+    advance = (double)ft->glyph->metrics.horiAdvance;
+  } else if (face->hmtx_len >= 2) {
+    advance = (double)be16(face->data + face->hmtx_off);
+  }
+  advance = advance * size / upem;
   double pen = origin;
   size_t i = 0;
   while (i < n) {
