@@ -50,7 +50,7 @@ typedef struct {
   uint32_t index; // index into quads, shadows, images, glyphs or gradients by kind
 } GpuDraw;
 
-typedef struct {
+typedef struct GpuScene {
   GpuQuad *quads;
   int quad_count;
   int quad_cap;

@@ -911,8 +911,16 @@ static int scene_effect_group(GpuScene *s, GpuMetal *gpu, CmdList *list, int lis
  *  outlines and emphasis, with layer references followed into their own lists. Answers 0 when the
  *  range cannot be bounded exactly (a nested transform, a cycle, an unknown layer). */
 static int scene_ink_range(CmdList *list, size_t first, size_t last, const SceneAffine *t,
-                           double *minx, double *miny, double *maxx, double *maxy, int depth) {
+                           double *minx, double *miny, double *maxx, double *maxy, int depth,
+                           double extra) {
   if (depth > 6) return 0;
+  // A descendant filter reaches past the box it filters: a blurred child inside an opacity group
+  // paints its blur tail outside its own border box, so the group's layer must hold it. The stack
+  // tracks the reaches of the effect groups open at each point, in the commands' page units (the
+  // padding below is applied before `t`).
+  double stack[32];
+  int opens = 0;
+  double reach = extra;
   for (size_t q = first; q < last; q++) {
     const Cmd *cmd = &list->cmds[q];
     if (cmd->kind == CMD_TRANSFORM) return 0;
@@ -920,12 +928,34 @@ static int scene_ink_range(CmdList *list, size_t first, size_t last, const Scene
       int layer = cmd->layer;
       if (layer < 0 || layer >= g_layer_count) return 0;
       CmdList *inner = &g_layers[layer].list;
-      if (!scene_ink_range(inner, 0, inner->count, t, minx, miny, maxx, maxy, depth + 1)) return 0;
+      if (!scene_ink_range(inner, 0, inner->count, t, minx, miny, maxx, maxy, depth + 1, reach)) {
+        return 0;
+      }
       continue;
     }
     if (cmd->kind == CMD_CLIP || cmd->kind == CMD_UNCLIP || cmd->kind == CMD_CLIP_ROUND) continue;
     if (cmd->kind == CMD_MASK_PUSH || cmd->kind == CMD_MASK_POP) continue;
-    if (cmd->kind == CMD_EFFECT_PUSH || cmd->kind == CMD_EFFECT_POP) continue;
+    if (cmd->kind == CMD_EFFECT_PUSH) {
+      double grow = 0.0;
+      if (cmd->text != NULL) {
+        EffectSpec spec;
+        effect_spec_parse(&spec, cmd->text);
+        double sigma = 0.0;
+        for (int k = 0; k < spec.count; k++) {
+          if (spec.ops[k].kind != FK_BLUR) continue;
+          double b = spec.ops[k].a > 0.0 ? spec.ops[k].a : 0.0;
+          sigma = sqrt(sigma * sigma + b * b);
+        }
+        grow = ceil(3.0 * sigma);
+      }
+      if (opens < 32) stack[opens++] = reach;
+      reach += grow;
+      continue;
+    }
+    if (cmd->kind == CMD_EFFECT_POP) {
+      if (opens > 0) reach = stack[--opens];
+      continue;
+    }
     // A text run's width is known only after shaping, and the command carries no box for it: the
     // range cannot be bounded from the commands alone.
     if ((cmd->kind == CMD_TEXT || cmd->kind == CMD_TEXT_SHADOW) && (cmd->w <= 0.0 || cmd->h <= 0.0)) {
@@ -937,6 +967,7 @@ static int scene_ink_range(CmdList *list, size_t first, size_t last, const Scene
       pad += fabs(cmd->dx) + fabs(cmd->dy) + 2 * fabs(cmd->blur) + fabs(cmd->line_width);
     }
     if (cmd->emphasis != 0) pad += 12;
+    pad += reach;
     double x0 = cmd->x - pad, y0 = cmd->y - pad;
     double x1 = cmd->x + cmd->w + pad, y1 = cmd->y + cmd->h + pad;
     double xs[4] = {x0, x1, x1, x0}, ys[4] = {y0, y0, y1, y1};
@@ -1173,7 +1204,7 @@ static int scene_effect_group(GpuScene *s, GpuMetal *gpu, CmdList *list, int lis
       if (py < miny) miny = py; if (py > maxy) maxy = py;
     }
     double ix0 = 1e18, iy0 = 1e18, ix1 = -1e18, iy1 = -1e18;
-    if (scene_ink_range(list, at + 1, pop, &st->t, &ix0, &iy0, &ix1, &iy1, 0) &&
+    if (scene_ink_range(list, at + 1, pop, &st->t, &ix0, &iy0, &ix1, &iy1, 0, 0.0) &&
         scene_box_measurable(ix0, iy0, ix1, iy1)) {
       if (ix0 - reach > minx) minx = ix0 - reach;
       if (iy0 - reach > miny) miny = iy0 - reach;
@@ -1185,7 +1216,7 @@ static int scene_effect_group(GpuScene *s, GpuMetal *gpu, CmdList *list, int lis
     if (cx1 + reach < maxx) maxx = cx1 + reach;
     if (cy1 + reach < maxy) maxy = cy1 + reach;
     if (!(maxx > minx && maxy > miny)) { *after = pop; return 1; }
-  } else if (!scene_ink_range(list, at + 1, pop, &st->t, &minx, &miny, &maxx, &maxy, 0)) {
+  } else if (!scene_ink_range(list, at + 1, pop, &st->t, &minx, &miny, &maxx, &maxy, 0, 0.0)) {
     minx = cx0; miny = cy0; maxx = cx1; maxy = cy1;
   }
   if (!(maxx > minx && maxy > miny)) {
@@ -1330,7 +1361,7 @@ static int scene_chunk_alpha_group(GpuScene *s, GpuMetal *gpu, const CompWalkChu
   if (cx1 <= cx0 || cy1 <= cy0) return 1;
   // The layer must hold the chunk's ink: an overflowing child would otherwise be cut at its box.
   double minx = 1e18, miny = 1e18, maxx = -1e18, maxy = -1e18;
-  if (!scene_ink_range(list, first, end, &st.t, &minx, &miny, &maxx, &maxy, 0)) {
+  if (!scene_ink_range(list, first, end, &st.t, &minx, &miny, &maxx, &maxy, 0, 0.0)) {
     minx = cx0; miny = cy0; maxx = cx1; maxy = cy1;
   }
   if (minx < cx0) minx = cx0;
