@@ -21,7 +21,7 @@ import { axDirty, axGeometryDirty, flushAx, resetAx } from "../ax-tree.ts";
 import { deliverIntersectionObservers } from "../intersection.ts";
 import { hostBundleDir, hostRegisterFont, hostRegisterFontLocal, hostRegisterFontNamed, hostResetFonts } from "../host.ts";
 import { firstFramePainted } from "./frame-ready.ts";
-import { compositeDamage, compositeFrame, pendingDamageRects, pendingElements, resetCompositeDamage } from "../compositor.ts";
+import { compositeDamage, compositeFrame, fallbackDamageRects, pendingDamageRects, pendingElements, resetCompositeDamage } from "../compositor.ts";
 import { addBackdropDamage, addDamageRects, markDamageFull } from "../paint-damage.ts";
 import { bg, resetRuntimeRows } from "../background.ts";
 import { setBorderImageRows } from "../border-image.ts";
@@ -895,8 +895,8 @@ export function frame(): void {
     } else if (dirty.composite) {
       // Only transforms and opacities moved: update the layers the host already holds. A layer the
       // last paint didn't record (a transform that just appeared, an opacity group that started or
-      // ended) can't be answered that way — and neither can any of them when the host has no
-      // compositor — so the regions those boxes cover are painted instead of the whole page.
+      // ended) can't be answered that way, so the regions those boxes cover are painted instead
+      // of the whole page.
       const painted = frameClock();
       // A backdrop filter's box has to repaint where the animation inside it changed: the moving
       // elements name what is inside, and compositeFrame clears the list.
@@ -912,37 +912,44 @@ export function frame(): void {
           frameTimes.damageArea = compositeDamage.usedRegion ? rectsArea(compositeDamage.rects) : viewport.w * viewport.h;
           frameTimes.damageReason = "composite";
         }
-      } else if (moved !== null) {
-        beginDamageFrame();
-        // A change inside a backdrop filter's box repaints the filter's region around it.
-        addBackdropDamage(moved, moving, []);
-        damage.full = false;
-        damage.limited = true;
-        damage.reason = "composite";
-        damage.rects = moved;
-        paintRootDamage(root, moved);
-        endDamageFrame();
-        dirty.paint = false;
-        clearPaintDamage();
-        axGeometryDirty();
-        if (frameTimes.on) {
-          frameTimes.paint += performance.now() - painted;
-          frameTimes.layers = hostLayerCount();
-          frameTimes.damaged = true;
-          frameTimes.damageRects = moved.length;
-          frameTimes.damageArea = rectsArea(moved);
-          frameTimes.damageReason = "composite";
-        }
       } else {
-        paintRoot(root);
-        axGeometryDirty();
-        if (frameTimes.on) {
-          frameTimes.paint += performance.now() - painted;
-          frameTimes.layers = hostLayerCount();
-          frameTimes.damaged = false;
-          frameTimes.damageRects = 0;
-          frameTimes.damageArea = viewport.w * viewport.h;
-          frameTimes.damageReason = "composite-full";
+        // A scroll moves content inside its scrollport without touching a pending element, so
+        // its damage is in compositeDamage. The frame that has to paint instead of compositing
+        // repaints those regions too, or the rows a scroll moved to stay where the last paint
+        // left the scroller's layer — and an empty set would leave nothing to paint at all.
+        const rects = moved === null ? null : fallbackDamageRects(moved);
+        if (rects === null || rects.length === 0) {
+          paintRoot(root);
+          axGeometryDirty();
+          if (frameTimes.on) {
+            frameTimes.paint += performance.now() - painted;
+            frameTimes.layers = hostLayerCount();
+            frameTimes.damaged = false;
+            frameTimes.damageRects = 0;
+            frameTimes.damageArea = viewport.w * viewport.h;
+            frameTimes.damageReason = "composite-full";
+          }
+        } else {
+          beginDamageFrame();
+          // A change inside a backdrop filter's box repaints the filter's region around it.
+          addBackdropDamage(rects, moving, []);
+          damage.full = false;
+          damage.limited = true;
+          damage.reason = "composite";
+          damage.rects = rects;
+          paintRootDamage(root, rects);
+          endDamageFrame();
+          dirty.paint = false;
+          clearPaintDamage();
+          axGeometryDirty();
+          if (frameTimes.on) {
+            frameTimes.paint += performance.now() - painted;
+            frameTimes.layers = hostLayerCount();
+            frameTimes.damaged = true;
+            frameTimes.damageRects = rects.length;
+            frameTimes.damageArea = rectsArea(rects);
+            frameTimes.damageReason = "composite";
+          }
         }
       }
     }

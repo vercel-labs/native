@@ -18,7 +18,7 @@ import { dirty, markPaintDirty, setCompositorStyleInvalidation } from "./invalid
 import { hasTransform, pageMatrix } from "./transform.ts";
 import { viewport } from "./layout.ts";
 import { absolutePosition } from "./layout/geometry.ts";
-import { hostCompositorOn, hostDamageReference, hostFrameListWhole, hostPresent, hostPresentRegion, hostUpdateOpacity, hostUpdateTransform, hostVerifyDamage } from "./host.ts";
+import { hostDamageReference, hostFrameListWhole, hostPresent, hostPresentRegion, hostUpdateOpacity, hostUpdateTransform, hostVerifyDamage } from "./host.ts";
 import { damageVerify } from "./paint-damage.ts";
 
 /** Bit flags for what the last paint recorded for an element. */
@@ -63,6 +63,17 @@ export function pendingDamageRects(): number[][] | null {
     }
   }
   return out;
+}
+
+/**
+ * The damage a frame that cannot composite has to paint: the boxes its pending elements moved,
+ * and the scrollports a scroll moved, which have no pending element of their own — a scroll notes
+ * its scrollport in compositeDamage for the frame that presents it. Null when the composite
+ * damage can't be answered for, which asks for a full paint.
+ */
+export function fallbackDamageRects(pending: number[][]): number[][] | null {
+  if (!compositeDamage.valid) return null;
+  return compositeDamage.rects.length > 0 ? pending.concat(compositeDamage.rects) : pending;
 }
 
 /** The elements this frame's animation moved through the compositor, in frame order. */
@@ -383,10 +394,6 @@ export function compositeFrame(): boolean {
   // A host that presents by patching a kept picture holds only the last damage in its list after
   // a damage-limited frame: compositing that list would blank everything outside the damage. The
   // frame paints the regions it moved instead.
-  // A host without a compositor has no place to put a transform-only frame: it presents by
-  // patching a kept picture, which a composited frame never updated. Paint instead, as a host
-  // without a compositor always has.
-  if (hostCompositorOn() === 0) return fallback();
   if (hostFrameListWhole() === 0) return fallback();
   for (let i = 0; i < pendingList.length; i++) {
     const el = pendingList[i];
