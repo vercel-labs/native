@@ -349,23 +349,28 @@ function ratioOnBorderBox(el: Node): boolean {
 /**
  * The border-box height a box with a preferred aspect ratio takes when its border-box width is
  * `w`: the ratio relates the box the sizing properties size, so a content-box box takes its
- * padding and border on top of the ratio's height.
+ * padding and border on top of the ratio's height. `padBasis` is the size the box's `%` padding
+ * measures, which is the containing block's width unless the caller hands it the inline size of a
+ * turned frame (see ratioContentWidth).
  */
-export function aspectH(el: Node, w: number, cbW: number): number {
+export function aspectH(el: Node, w: number, cbW: number, padBasis: number = cbW): number {
   const r = aspectRatio(el);
   // A turned box's inline size is its height and its block size its width, so the ratio runs the
   // other way round there: the block size is the ratio times the inline one.
-  if (turned(el)) return ratioOnBorderBox(el) ? w * r : (w - padH(el, cbW)) * r + padV(el, cbW);
+  if (turned(el)) return ratioOnBorderBox(el) ? w * r : (w - padH(el, padBasis)) * r + padV(el, padBasis);
   if (ratioOnBorderBox(el)) return w / r;
-  return (w - padH(el, cbW)) / r + padV(el, cbW);
+  return (w - padH(el, padBasis)) / r + padV(el, padBasis);
 }
 
-/** The border-box width a box with a preferred aspect ratio takes when its border-box height is `h`. */
-export function aspectW(el: Node, h: number, cbW: number): number {
+/**
+ * The border-box width a box with a preferred aspect ratio takes when its border-box height is `h`,
+ * on the `%` padding basis the caller gives it.
+ */
+export function aspectW(el: Node, h: number, cbW: number, padBasis: number = cbW): number {
   const r = aspectRatio(el);
-  if (turned(el)) return ratioOnBorderBox(el) ? h / r : (h - padV(el, cbW)) / r + padH(el, cbW);
+  if (turned(el)) return ratioOnBorderBox(el) ? h / r : (h - padV(el, padBasis)) / r + padH(el, padBasis);
   if (ratioOnBorderBox(el)) return h * r;
-  return (h - padV(el, cbW)) * r + padH(el, cbW);
+  return (h - padV(el, padBasis)) * r + padH(el, padBasis);
 }
 
 /**
@@ -386,17 +391,20 @@ export function boundedRatioH(el: Node, cbW: number, cbH: number): number {
 /**
  * The border-box width an intrinsic keyword asks for: `min-content` measures the content with no
  * room to spare, `max-content` without wrapping, and `fit-content` clamps max-content to the space
- * available but never below min-content.
+ * available but never below min-content. `ortho` measures a box in a turned frame that states its
+ * width across the page: its `%` padding measures the containing block's inline size, `cbH`, and the
+ * box's own min/max width leave the content alone, since a keyword used as one of those limits is
+ * measured before either limit applies.
  */
-export function intrinsicBoxW(el: Node, u: number, cbW: number, cbH: number = NaN, ownH: number = NaN): number {
+export function intrinsicBoxW(el: Node, u: number, cbW: number, cbH: number = NaN, ownH: number = NaN, ortho = false): number {
   // A table measures its own width through the same clamping that asks this question, so a
   // second visit to the same box means that came back round: it asks for nothing.
   if (el.measuringW) return NaN;
   el.measuringW = true;
-  const max = contentMaxWidth(el, cbW, cbH, ownH);
+  const max = contentMaxWidth(el, cbW, cbH, ownH, true, false, ortho);
   let out = max;
   if (u !== P.U_MAX_CONTENT) {
-    const min = contentMinWidth(el, cbW, true, cbH, ownH);
+    const min = contentMinWidth(el, cbW, true, cbH, ownH, true, false, ortho);
     out = u === P.U_MIN_CONTENT ? min : Math.min(max, Math.max(min, cbW - marginH(el, cbW)));
   }
   el.measuringW = false;
@@ -502,9 +510,11 @@ export function clampH(el: Node, h: number, cbW: number, cbH: number): number {
 /**
  * The fill-available size a `stretch` value asks for: what is left of `avail` once the box's own
  * margins are taken out, with an auto margin counting as zero (CSS Sizing 4 §5). NaN when the
- * space is indefinite, which leaves `stretch` behaving as auto.
+ * space is indefinite, which leaves `stretch` behaving as auto. `mBasis` is the size those margins
+ * measure, which is `avail` unless the caller states the size on a different axis — a box in a
+ * turned frame fills across the page but takes its `%` margins from the inline size, down it.
  */
-function stretchFill(el: Node, horizontal: boolean, avail: number): number {
+export function stretchFill(el: Node, horizontal: boolean, avail: number, mBasis: number = avail): number {
   if (Number.isNaN(avail)) return NaN;
   // The block-axis margins of a stretched box count as zero: they may collapse out of the box,
   // so the fill size doesn't reserve room for them (CSS Sizing 4 §5, and the css-sizing/stretch
@@ -516,15 +526,15 @@ function stretchFill(el: Node, horizontal: boolean, avail: number): number {
     // CSS Sizing 4 §5, and the css-sizing/stretch block-height tests).
     const parent = el.parentElement;
     if (parent === null) return Math.max(0, avail);
-    const m = (p: number): number => (sizeUnit(el, p) === P.U_AUTO ? 0 : zeroIfNaN(len(el, p, avail)));
+    const m = (p: number): number => (sizeUnit(el, p) === P.U_AUTO ? 0 : zeroIfNaN(len(el, p, mBasis)));
     const keepTop = isBfcRoot(parent) || borderTop(parent) !== 0 || zeroIfNaN(len(parent, P.P_PADDING_TOP, avail)) > 0;
     const keepBottom = isBfcRoot(parent) || borderBottom(parent) !== 0 || zeroIfNaN(len(parent, P.P_PADDING_BOTTOM, avail)) > 0;
     return Math.max(0, avail - (keepTop ? m(P.P_MARGIN_TOP) : 0) - (keepBottom ? m(P.P_MARGIN_BOTTOM) : 0));
   }
   const a = horizontal ? P.P_MARGIN_LEFT : P.P_MARGIN_TOP;
   const b = horizontal ? P.P_MARGIN_RIGHT : P.P_MARGIN_BOTTOM;
-  const m1 = sizeUnit(el, a) === P.U_AUTO ? 0 : zeroIfNaN(len(el, a, avail));
-  const m2 = sizeUnit(el, b) === P.U_AUTO ? 0 : zeroIfNaN(len(el, b, avail));
+  const m1 = sizeUnit(el, a) === P.U_AUTO ? 0 : zeroIfNaN(len(el, a, mBasis));
+  const m2 = sizeUnit(el, b) === P.U_AUTO ? 0 : zeroIfNaN(len(el, b, mBasis));
   return Math.max(0, avail - m1 - m2);
 }
 

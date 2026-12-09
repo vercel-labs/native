@@ -157,8 +157,8 @@ const SZ_IMAX_W = 3;
 const SZ_IMIN_W = 4;
 const SZ_MIN_W = 5;
 const SZ_CMIN_W = 6;
-function sizeFlags(a: boolean, b: boolean, c: boolean, d: boolean): number {
-  return (a ? 8 : 0) | (b ? 16 : 0) | (c ? 32 : 0) | (d ? 64 : 0);
+function sizeFlags(a: boolean, b: boolean, c: boolean, d: boolean, e = false): number {
+  return (a ? 8 : 0) | (b ? 16 : 0) | (c ? 32 : 0) | (d ? 64 : 0) | (e ? 128 : 0);
 }
 function sameSize(a: number, b: number): boolean {
   return a === b || (a !== a && b !== b);
@@ -213,12 +213,13 @@ export function sizeAgain(el: Node, key: number, w: number, h: number, own: numb
   const b = (key & 16) !== 0;
   const c = (key & 32) !== 0;
   const d = (key & 64) !== 0;
+  const e = (key & 128) !== 0;
   if (kind === SZ_MAX_W) return maxContentWidth(el, w, h, own, a, b, c);
-  if (kind === SZ_CMAX_W) return contentMaxWidth(el, w, h, own, a, c);
+  if (kind === SZ_CMAX_W) return contentMaxWidth(el, w, h, own, a, c, e);
   if (kind === SZ_IMAX_W) return intrinsicMaxWidth(el, w, h);
   if (kind === SZ_IMIN_W) return intrinsicMinWidth(el, w, h);
   if (kind === SZ_MIN_W) return minContentWidth(el, w, h, own, a, b, c);
-  return contentMinWidth(el, w, d, h, own, a, c);
+  return contentMinWidth(el, w, d, h, own, a, c, e);
 }
 
 /** The current generation of a box's intrinsic size entries. */
@@ -257,17 +258,18 @@ function maxContentWidthInner(el: Node, cbW: number, cbH: number = NaN, ownH: nu
 /**
  * A min-height or max-height as a border-box height, or NaN when it leaves the height alone. An
  * intrinsic keyword on a replaced box names the block size the box takes at its inline size: the
- * natural size, given the box's own proportions.
+ * natural size, given the box's own proportions. `padBasis` is the size the box's `%` padding
+ * measures: the containing block's width, or its inline size for a box in a turned frame.
  */
-function sizedHeight(el: Node, p: number, cbW: number, cbH: number): number {
-  const adjV = el.sv[P.P_BOX_SIZING] === P.BS_BORDER ? 0 : padV(el, cbW);
+function sizedHeight(el: Node, p: number, cbW: number, cbH: number, padBasis: number = cbW): number {
+  const adjV = el.sv[P.P_BOX_SIZING] === P.BS_BORDER ? 0 : padV(el, padBasis);
   const u = el.su[p];
   if (isIntrinsicSize(u)) {
     if (!isReplaced(el)) return NaN;
-    if (!(aspectRatio(el) > 0)) return intrinsicSize(el)[1] + padV(el, cbW);
+    if (!(aspectRatio(el) > 0)) return intrinsicSize(el)[1] + padV(el, padBasis);
     const spec = specW(el, cbW);
-    const w = Number.isNaN(spec) ? intrinsicSize(el)[0] + padH(el, cbW) : clampW(el, spec, cbW);
-    return aspectH(el, w, cbW);
+    const w = Number.isNaN(spec) ? intrinsicSize(el)[0] + padH(el, padBasis) : clampW(el, spec, cbW);
+    return aspectH(el, w, cbW, padBasis);
   }
   const v = len(el, p, cbH);
   return Number.isNaN(v) ? NaN : v + adjV;
@@ -277,44 +279,49 @@ function sizedHeight(el: Node, p: number, cbW: number, cbH: number): number {
  * The content width a definite block size transfers through the box's preferred aspect ratio, or
  * NaN when the box has no ratio or no definite height to transfer (CSS Sizing 4 §5.1). A box whose
  * min-width is `auto` has an automatic minimum that the transferred width can't undercut, so its
- * content's own min-content width floors it.
+ * content's own min-content width floors it. `ortho` measures the padding the ratio leaves the
+ * content on the containing block's inline size, `cbH`: a box in a turned frame that states its
+ * width across the page takes every `%` padding from that size (CSS Writing Modes 3 §§7.2-7.3).
  */
-function ratioContentWidth(el: Node, cbW: number, cbH: number): number {
+function ratioContentWidth(el: Node, cbW: number, cbH: number, ortho = false): number {
   if (!(aspectRatio(el) > 0)) return NaN;
-  const adjV = el.sv[P.P_BOX_SIZING] === P.BS_BORDER ? 0 : padV(el, cbW);
-  let h = specH(el, cbW, cbH);
+  const padBasis = ortho ? cbH : cbW;
+  const adjV = el.sv[P.P_BOX_SIZING] === P.BS_BORDER ? 0 : padV(el, padBasis);
+  let h = specH(el, padBasis, cbH);
   if (Number.isNaN(h)) return NaN;
-  const min = sizedHeight(el, P.P_MIN_HEIGHT, cbW, cbH);
+  const min = sizedHeight(el, P.P_MIN_HEIGHT, cbW, cbH, padBasis);
   if (!Number.isNaN(min) && h < min) h = min;
-  const max = sizedHeight(el, P.P_MAX_HEIGHT, cbW, cbH);
+  const max = sizedHeight(el, P.P_MAX_HEIGHT, cbW, cbH, padBasis);
   if (!Number.isNaN(max) && h > max) h = max;
-  const w = aspectW(el, h, cbW);
+  const w = aspectW(el, h, cbW, padBasis);
   if (!isReplaced(el) && el.su[P.P_MIN_WIDTH] === P.U_AUTO) {
     // The automatic minimum is the content's own min-content width, measured with the box's
     // definite height still standing as the basis its content's percentage heights resolve against.
-    return Math.max(w, contentMinWidth(el, cbW, false, cbH));
+    return Math.max(w, contentMinWidth(el, cbW, false, cbH, NaN, true, false, ortho));
   }
   return w;
 }
 
 /**
  * Clamps an intrinsic width by the min/max block sizes the ratio transfers to the inline axis: a
- * max-height caps the width the ratio would give it, and a min-height floors it.
+ * max-height caps the width the ratio would give it, and a min-height floors it. `ortho` measures
+ * that width's padding on the containing block's inline size, as ratioContentWidth does.
  */
-function transferRatioWidth(el: Node, w: number, cbW: number, cbH: number = NaN): number {
+function transferRatioWidth(el: Node, w: number, cbW: number, cbH: number = NaN, ortho = false): number {
   if (!(aspectRatio(el) > 0)) return w;
-  const adjV = el.sv[P.P_BOX_SIZING] === P.BS_BORDER ? 0 : padV(el, cbW);
-  const max = sizedHeight(el, P.P_MAX_HEIGHT, cbW, cbH);
+  const padBasis = ortho ? cbH : cbW;
+  const adjV = el.sv[P.P_BOX_SIZING] === P.BS_BORDER ? 0 : padV(el, padBasis);
+  const max = sizedHeight(el, P.P_MAX_HEIGHT, cbW, cbH, padBasis);
   if (!Number.isNaN(max)) {
-    const t = aspectW(el, max, cbW);
+    const t = aspectW(el, max, cbW, padBasis);
     if (w > t) w = t;
   }
-  const min = sizedHeight(el, P.P_MIN_HEIGHT, cbW, cbH);
+  const min = sizedHeight(el, P.P_MIN_HEIGHT, cbW, cbH, padBasis);
   if (!Number.isNaN(min)) {
-    let t = aspectW(el, min, cbW);
+    let t = aspectW(el, min, cbW, padBasis);
     // The transferred minimum is capped by a definite max-width, which the box can't exceed
     // (CSS Sizing 4 §4.4). An indefinite one leaves it alone.
-    const cap = len(el, P.P_MAX_WIDTH, cbW) + (el.sv[P.P_BOX_SIZING] === P.BS_BORDER ? 0 : padH(el, cbW));
+    const cap = len(el, P.P_MAX_WIDTH, cbW) + (el.sv[P.P_BOX_SIZING] === P.BS_BORDER ? 0 : padH(el, padBasis));
     if (!Number.isNaN(cap) && t > cap) t = cap;
     if (w < t) w = t;
   }
@@ -343,29 +350,43 @@ function rowItemWidth(el: Node, c: Node, cbW: number, basis: number, min: boolea
 }
 
 /**
+ * The border-box width a measured content box takes: the content plus its padding measured on
+ * `padBasis`, held within the box's own min/max width. A box in a turned frame that states its width
+ * across the page measures that padding on the containing block's inline size instead, and an
+ * intrinsic keyword of its own is the limit being resolved, so the limits leave the measurement
+ * alone and the caller applies them once (see clampOrthoWidth).
+ */
+function boxedWidthW(el: Node, content: number, cbW: number, padBasis: number, ortho: boolean): number {
+  const w = content + padH(el, padBasis);
+  return ortho ? w : clampW(el, w, cbW);
+}
+
+/**
  * The max-content content width of an element, whatever its own specified width, plus its
  * padding and border: a flex item's flex base size, which ignores its own min/max-width.
  */
-export function contentMaxWidth(el: Node, cbW: number, cbH: number = NaN, ownH: number = NaN, transfer = true, along = false): number {
-  const key = SZ_CMAX_W | sizeFlags(transfer, false, along, false);
+export function contentMaxWidth(el: Node, cbW: number, cbH: number = NaN, ownH: number = NaN, transfer = true, along = false, ortho = false): number {
+  const key = SZ_CMAX_W | sizeFlags(transfer, false, along, false, ortho);
   const at = sizeAt(el, key, cbW, cbH, ownH);
   if (at >= 0) return el.szK[at];
-  return sizeKeep(el, key, cbW, cbH, ownH, contentMaxWidthInner(el, cbW, cbH, ownH, transfer, along));
+  return sizeKeep(el, key, cbW, cbH, ownH, contentMaxWidthInner(el, cbW, cbH, ownH, transfer, along, ortho));
 }
 
-function contentMaxWidthInner(el: Node, cbW: number, cbH: number = NaN, ownH: number = NaN, transfer = true, along = false): number {
-  const ratio = ratioContentWidth(el, cbW, cbH);
+function contentMaxWidthInner(el: Node, cbW: number, cbH: number = NaN, ownH: number = NaN, transfer = true, along = false, ortho = false): number {
+  const ratio = ratioContentWidth(el, cbW, cbH, ortho);
   if (!Number.isNaN(ratio)) return ratio;
+  // The padding of a box in a turned frame measures the containing block's inline size.
+  const padBasis = ortho ? cbH : cbW;
   // Inline-size containment: the content adds nothing to the box's inline size.
   if (containsInline(el) && !isReplaced(el) && !isTableDisplay(display(el))) {
-    const held = clampW(el, padH(el, cbW), cbW);
-    return transfer ? transferRatioWidth(el, held, cbW, cbH) : held;
+    const held = boxedWidthW(el, 0, cbW, padBasis, ortho);
+    return transfer ? transferRatioWidth(el, held, cbW, cbH, ortho) : held;
   }
   // A vertical box's width is its block size, measured by laying the content out at the inline
   // size the box has (see verticalContentWidth).
   if (!along && isVerticalText(el) && !isReplaced(el)) {
     const vw = verticalContentWidth(el, cbW, cbH, ownH);
-    if (!Number.isNaN(vw)) return transfer ? transferRatioWidth(el, vw, cbW, cbH) : vw;
+    if (!Number.isNaN(vw)) return transfer ? transferRatioWidth(el, vw, cbW, cbH, ortho) : vw;
   }
   // The box's own height is what its content's percentage heights resolve against, given here
   // when the caller knows it better than the box's own properties do.
@@ -377,8 +398,8 @@ function contentMaxWidthInner(el: Node, cbW: number, cbH: number = NaN, ownH: nu
     if (!Number.isNaN(held)) content = held;
   } else if (isGridContainer(el) || isLanesContainer(el)) {
     // A grid's (or a lanes container's) widths come from its tracks, not from its children as a block.
-    const w = clampW(el, gridIntrinsicWidth(el, cbW, basis, false, cbH) + padH(el, cbW), cbW);
-    return transfer ? transferRatioWidth(el, w, cbW, cbH) : w;
+    const w = boxedWidthW(el, gridIntrinsicWidth(el, cbW, basis, false, cbH), cbW, padBasis, ortho);
+    return transfer ? transferRatioWidth(el, w, cbW, cbH, ortho) : w;
   } else if (el instanceof HTMLInputElement) {
     // A checkbox and a radio are their own small box, a range its own width, a button input the
     // width of its label, and an empty text field the width of ~20 characters.
@@ -396,7 +417,7 @@ function contentMaxWidthInner(el: Node, cbW: number, cbH: number = NaN, ownH: nu
   } else if (isTableDisplay(display(el))) {
     // A table's preferred width is the sum of its columns, not the widest of its parts.
     const table = tableMaxContentWidth(el, cbW);
-    return transfer ? transferRatioWidth(el, table, cbW, cbH) : table;
+    return transfer ? transferRatioWidth(el, table, cbW, cbH, ortho) : table;
   } else if (hasTableInternalChild(el)) {
     // Table parts outside a table form anonymous tables, which sum their columns too.
     content = tableRunsWidth(el, cbW, false);
@@ -493,8 +514,8 @@ function contentMaxWidthInner(el: Node, cbW: number, cbH: number = NaN, ownH: nu
     }
     content += Math.max(widestRow, floatRow);
   }
-  const w = content + padH(el, cbW);
-  return transfer ? transferRatioWidth(el, w, cbW, cbH) : w;
+  const w = content + padH(el, padBasis);
+  return transfer ? transferRatioWidth(el, w, cbW, cbH, ortho) : w;
 }
 
 /**
@@ -556,26 +577,28 @@ function minContentWidthInner(el: Node, cbW: number, cbH: number = NaN, ownH: nu
  * `allowRatio` lets a preferred aspect ratio transfer a definite height into that width; the box's
  * automatic minimum is the content's own, with no transfer.
  */
-export function contentMinWidth(el: Node, cbW: number, allowRatio = true, cbH: number = NaN, ownH: number = NaN, transfer = true, along = false): number {
-  const key = SZ_CMIN_W | sizeFlags(transfer, false, along, allowRatio);
+export function contentMinWidth(el: Node, cbW: number, allowRatio = true, cbH: number = NaN, ownH: number = NaN, transfer = true, along = false, ortho = false): number {
+  const key = SZ_CMIN_W | sizeFlags(transfer, false, along, allowRatio, ortho);
   const at = sizeAt(el, key, cbW, cbH, ownH);
   if (at >= 0) return el.szK[at];
-  return sizeKeep(el, key, cbW, cbH, ownH, contentMinWidthInner(el, cbW, allowRatio, cbH, ownH, transfer, along));
+  return sizeKeep(el, key, cbW, cbH, ownH, contentMinWidthInner(el, cbW, allowRatio, cbH, ownH, transfer, along, ortho));
 }
 
-function contentMinWidthInner(el: Node, cbW: number, allowRatio = true, cbH: number = NaN, ownH: number = NaN, transfer = true, along = false): number {
-  const ratio = allowRatio ? ratioContentWidth(el, cbW, cbH) : NaN;
+function contentMinWidthInner(el: Node, cbW: number, allowRatio = true, cbH: number = NaN, ownH: number = NaN, transfer = true, along = false, ortho = false): number {
+  const ratio = allowRatio ? ratioContentWidth(el, cbW, cbH, ortho) : NaN;
   if (!Number.isNaN(ratio)) return ratio;
+  // The padding of a box in a turned frame measures the containing block's inline size.
+  const padBasis = ortho ? cbH : cbW;
   // Inline-size containment: the content adds nothing to the box's inline size.
   if (containsInline(el) && !isReplaced(el) && !isTableDisplay(display(el))) {
-    const held = clampW(el, padH(el, cbW), cbW);
-    return allowRatio && transfer ? transferRatioWidth(el, held, cbW, cbH) : held;
+    const held = boxedWidthW(el, 0, cbW, padBasis, ortho);
+    return allowRatio && transfer ? transferRatioWidth(el, held, cbW, cbH, ortho) : held;
   }
   // A vertical box's width is its block size, measured by laying the content out at the inline
   // size the box has (see verticalContentWidth).
   if (isVerticalText(el) && !isReplaced(el)) {
     const vw = verticalContentWidth(el, cbW, cbH, ownH);
-    if (!Number.isNaN(vw)) return allowRatio && transfer ? transferRatioWidth(el, vw, cbW, cbH) : vw;
+    if (!Number.isNaN(vw)) return allowRatio && transfer ? transferRatioWidth(el, vw, cbW, cbH, ortho) : vw;
   }
   const basis = Number.isNaN(ownH) ? heightBasis(el, cbW, cbH) : ownH;
   let content = 0;
@@ -591,8 +614,8 @@ function contentMinWidthInner(el: Node, cbW: number, allowRatio = true, cbH: num
     }
   } else if (isGridContainer(el) || isLanesContainer(el)) {
     // A grid's widths come from its tracks, not from its children as a block.
-    const w = clampW(el, gridIntrinsicWidth(el, cbW, basis, true, cbH) + padH(el, cbW), cbW);
-    return allowRatio && transfer ? transferRatioWidth(el, w, cbW, cbH) : w;
+    const w = boxedWidthW(el, gridIntrinsicWidth(el, cbW, basis, true, cbH), cbW, padBasis, ortho);
+    return allowRatio && transfer ? transferRatioWidth(el, w, cbW, cbH, ortho) : w;
   } else if (el instanceof HTMLInputElement) {
     content = buttonInputType(el.type) ? textWidth(el, el.displayText) : 150;
   } else if (el instanceof HTMLSelectElement) {
@@ -604,7 +627,7 @@ function contentMinWidthInner(el: Node, cbW: number, allowRatio = true, cbH: num
   } else if (isTableDisplay(display(el))) {
     // A table can't shrink below the sum of its columns' minimum widths.
     const table = tableRunContentWidth(el, visibleChildren(el), cbW, true);
-    return allowRatio && transfer ? transferRatioWidth(el, table, cbW, cbH) : table;
+    return allowRatio && transfer ? transferRatioWidth(el, table, cbW, cbH, ortho) : table;
   } else if (hasTableInternalChild(el)) {
     content = tableRunsWidth(el, cbW, true);
   } else if (!isFlexContainer(el) && hasInlineContent(el)) {
@@ -631,8 +654,8 @@ function contentMinWidthInner(el: Node, cbW: number, allowRatio = true, cbH: num
       } else content = Math.max(content, outer);
     }
   }
-  const w = clampW(el, content + padH(el, cbW), cbW);
-  return allowRatio && transfer ? transferRatioWidth(el, w, cbW, cbH) : w;
+  const w = boxedWidthW(el, content, cbW, padBasis, ortho);
+  return allowRatio && transfer ? transferRatioWidth(el, w, cbW, cbH, ortho) : w;
 }
 
 /**
