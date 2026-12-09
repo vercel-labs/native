@@ -41,8 +41,10 @@ function describe(stage: string): string {
   }
   const sel = document.getSelection();
   const af = sel === null ? "-" : String(sel.anchorOffset) + "/" + String(sel.focusOffset);
+  const nodes = sel === null || sel.anchorNode === null || sel.focusNode === null ? "-" :
+    String(sel.anchorNode.nodeName) + "/" + String(sel.focusNode.nodeName);
   return "diag " + stage + " font=" + cs.fontSize + " family=" + cs.fontFamily + " lh=" + cs.lineHeight +
-    " host=" + rect(host) + " h=" + rect(head) + " range=" + range + " af=" + af;
+    " host=" + rect(host) + " h=" + rect(head) + " range=" + range + " af=" + af + " nodes=" + nodes;
 }
 diag.textContent = describe("start");
 let count = 0;
