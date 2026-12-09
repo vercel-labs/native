@@ -69,6 +69,7 @@ export const LINUX_WINDOW_SOURCES = [
   "vendor/wayland/presentation-time-client-protocol.c",
   "vendor/wayland/text-input-unstable-v3-client-protocol.c",
   "vendor/wayland/cursor-shape-v1-client-protocol.c",
+  "vendor/wayland/tablet-v2-client-protocol.c",
 ];
 
 /** Every source a build compiles into the host, the platform's own first. */

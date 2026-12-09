@@ -744,12 +744,13 @@ LinuxWindow *linux_window_wayland_open(double width, double height, const uint8_
     linux_window_destroy(w);
     return NULL;
   }
-  if (w->compositor == NULL || w->wm_base == NULL || w->seat == NULL) {
+  if (w->compositor == NULL || w->wm_base == NULL) {
     linux_window_destroy(w);
     return NULL;
   }
   xdg_wm_base_add_listener(w->wm_base, &WM_BASE_LISTENER, w);
-  wl_seat_add_listener(w->seat, &SEAT_LISTENER, w);
+  // Headless compositors may expose no seat; the window still opens and draws without input.
+  if (w->seat != NULL) wl_seat_add_listener(w->seat, &SEAT_LISTENER, w);
 
   w->surface = wl_compositor_create_surface(w->compositor);
   if (w->surface == NULL) { linux_window_destroy(w); return NULL; }
@@ -768,11 +769,11 @@ LinuxWindow *linux_window_wayland_open(double width, double height, const uint8_
   if (w->decoration_manager != NULL) {
     w->decoration = zxdg_decoration_manager_v1_get_toplevel_decoration(w->decoration_manager, w->toplevel);
   }
-  if (w->text_input_manager != NULL) {
+  if (w->text_input_manager != NULL && w->seat != NULL) {
     w->text_input = zwp_text_input_manager_v3_get_text_input(w->text_input_manager, w->seat);
     zwp_text_input_v3_add_listener(w->text_input, &TEXT_INPUT_LISTENER, w);
   }
-  if (w->data_manager != NULL) {
+  if (w->data_manager != NULL && w->seat != NULL) {
     w->data_device = wl_data_device_manager_get_data_device(w->data_manager, w->seat);
     wl_data_device_add_listener(w->data_device, &DATA_DEVICE_LISTENER, w);
   }

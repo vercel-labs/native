@@ -119,8 +119,10 @@ struct wl_proxy *wl_proxy_marshal_flags(struct wl_proxy *proxy, uint32_t opcode,
   if (!load()) return NULL;
   union wl_argument args[32];
   memset(args, 0, sizeof(args));
-  const struct wl_interface *iface = interface != NULL ? interface : p_proxy_get_interface(proxy);
-  const char *signature = iface != NULL && iface->methods != NULL ? iface->methods[opcode].signature : NULL;
+  // The message's signature belongs to the proxy's own interface. `interface` names the type of a
+  // new object a constructor creates, and its method table is unrelated to this request.
+  const struct wl_interface *owner = proxy != NULL ? p_proxy_get_interface(proxy) : interface;
+  const char *signature = owner != NULL && owner->methods != NULL ? owner->methods[opcode].signature : NULL;
   va_list ap;
   va_start(ap, flags);
   int at = 0;
