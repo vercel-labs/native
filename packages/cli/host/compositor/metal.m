@@ -349,6 +349,41 @@ int mt_pass_open(CompBackend *b) {
   return m != nil && m.encoder != nil;
 }
 
+id<MTLTexture> mt_stage_frame_begin(CompBackend *b, int w, int h) {
+  MtBackend *m = impl_of(b);
+  if (m == nil || m.layer == nil || !m.presenterOn || w <= 0 || h <= 0) return nil;
+  mt_end_frame(m);
+  m.width = w;
+  m.height = h;
+  MtStage *s = mt_stage_take(m, w, h);
+  if (s == nil) return nil;
+  m.drawing = s;
+  m.ownsTarget = 0;
+  return s.texture;
+}
+
+void mt_stage_frame_end(CompBackend *b) {
+  MtBackend *m = impl_of(b);
+  if (m == nil) return;
+  mt_end_frame(m);
+}
+
+void mt_stage_frame_release(CompBackend *b) {
+  MtBackend *m = impl_of(b);
+  if (m == nil) return;
+  if (m.drawing != nil) {
+    MtStage *s = m.drawing;
+    m.drawing = nil;
+    m.target = nil;
+    m.ownsTarget = 0;
+    [m.stageLock lock];
+    s.state = 0;
+    s.retained = NO;
+    [m.stageLock broadcast];
+    [m.stageLock unlock];
+  }
+}
+
 /** Whether the picture the last frame drew is still held, at this size, for a damaged frame to
  *  draw over and patch. */
 int mt_stage_picture_ready(CompBackend *b, int w, int h) {
