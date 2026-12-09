@@ -65,12 +65,14 @@ const CI_ONLY = [
  *  runs the Windows host's cross-compile and the D3D12 WARP smoke lanes; nothing else does. */
 const WINDOWS_GPU = [
   /^packages\/cli\/host\/windows\.cpp$/,
-  /^packages\/cli\/host\/compositor\/gpu_d3d12\.(cpp|h)$/,
-  /^packages\/cli\/host\/compositor\/gpu_types\.h$/,
-  /^packages\/cli\/host\/compositor\/d3d11\.(cpp|h)$/,
-  /^packages\/cli\/host\/compositor\/d3d11_backend\.h$/,
-  /^packages\/cli\/host\/compositor\/gpu_text_win\.(cpp|h)$/,
-  /^packages\/cli\/host\/compositor\/shader_manifest_d3d12\.h$/,
+  // Every compositor source and header: the shared core (compositor.c, layers.c, tiles.c,
+  // chunks.c and their headers), the D3D11 and D3D12 backends, the layouts and manifests. A
+  // change to any of them is compiled into the Windows host, so it needs both lanes even when
+  // the file is shared with macOS or Linux.
+  /^packages\/cli\/host\/compositor\/[^/]+\.(c|cpp|h)$/,
+  // The other headers windows.cpp includes, and the SVG filter the Windows host compiles.
+  /^packages\/cli\/host\/(windows_gl|premultiply|clipboard-html)\.h$/,
+  /^packages\/cli\/host\/svg-filter\.(c|h)$/,
   /^packages\/cli\/compiler\/native-host\.ts$/,
   /^packages\/cli\/tests\/gpu-d3d12-smoke\.(cpp|ts)$/,
   /^\.github\/workflows\/ci-pr\.yml$/,

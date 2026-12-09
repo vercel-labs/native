@@ -53,6 +53,10 @@ check("a Windows GPU source runs the Windows GPU lanes", winGpu.run_windows_gpu 
 check("a Windows GPU source is not a Linux unit-test shard", winGpu.unit_matrix === "[]", winGpu.unit_matrix);
 const winHost = plan(["packages/cli/host/windows.cpp"]);
 check("a Windows host change runs the Windows GPU lanes", winHost.run_windows_gpu === "true", winHost.run_windows_gpu);
+const winCompositor = plan(["packages/cli/host/compositor/chunks.c"]);
+check("a shared compositor source runs the Windows GPU lanes", winCompositor.run_windows_gpu === "true", winCompositor.run_windows_gpu);
+const winCompositorHeader = plan(["packages/cli/host/compositor/backend.h"]);
+check("a shared compositor header runs the Windows GPU lanes", winCompositorHeader.run_windows_gpu === "true", winCompositorHeader.run_windows_gpu);
 const winSmoke = plan(["packages/cli/tests/gpu-d3d12-smoke.ts"]);
 check("the device smoke test runs on the Windows GPU lanes, not a Linux shard",
       winSmoke.run_windows_gpu === "true" && winSmoke.unit_matrix === "[]", JSON.stringify(winSmoke));
