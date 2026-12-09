@@ -7331,6 +7331,7 @@ void host_drop_file_path(int32_t index, str_cb cb) {
   cb((const uint8_t *)g_drop_paths[index], strlen(g_drop_paths[index]));
 }
 
+
 /** The page's cursors: the system's own arrow, hand, text beam and the rest. */
 void host_set_cursor(int32_t cursor) {
   if (!g_hwnd) return;

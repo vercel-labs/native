@@ -277,15 +277,6 @@ function runStep(step: string): void {
     // it did. A headless run records them instead of opening anything.
     const urls = recordedExternalOpens();
     console.log(urls.length === 0 ? "<none>" : urls.join("\n"));
-  } else if (verb === "menuclick") {
-    // menuclick <path>: chooses an item of the menu bar by its path ("Edit/--copy" is the label,
-    // so a path walks through the submenu titles, then the item's label).
-    const index = applicationMenuItemIndex(arg);
-    if (index < 0) {
-      console.error(`native: no menu item at '${arg}'`);
-      process.exit(1);
-    }
-    chooseApplicationMenuItem(index);
   } else if (verb === "focus") {
     // focus: the window became the key window, as clicking it does.
     windowFocused();
