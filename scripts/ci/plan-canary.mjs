@@ -16,7 +16,7 @@
 import { appendFileSync, existsSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { KNOWN_WPT_DIRS } from "./select-wpt-dirs.mjs";
+import { DEFAULT_DIRS, EXTENDED_DIRS } from "../../packages/cli/compiler/wpt-dirs.ts";
 
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const TESTS = join(ROOT, "packages", "cli", "tests");
@@ -87,10 +87,10 @@ function unitShards() {
   return shards.map((shard, at) => ({ shard: at + 1, tests: shard.tests.sort().join(" "), seconds: Math.round(shard.load) }));
 }
 
-/** Every directory the post-merge run covers. The selector's rules name the directories a change
- *  can reach; the html suites are named here because a run without a directory list only covers
- *  the runner's default set, which leaves them out. */
-const WPT_DIRS = [...new Set([...KNOWN_WPT_DIRS, "html/semantics", "html/webappapis"])].sort();
+/** Every directory the post-merge run covers, from the runner's own list: the default set plus
+ *  the extended html areas, the same list `--set extended` runs. One source for the runner and
+ *  the plan means the pages a shard is sized for are the pages it executes. */
+const WPT_DIRS = [...new Set([...DEFAULT_DIRS, ...EXTENDED_DIRS])].sort();
 
 /** Runnable pages per WPT directory, from the committed results. */
 function pagesByDir() {

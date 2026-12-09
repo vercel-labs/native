@@ -6,6 +6,7 @@
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
+import { DEFAULT_DIRS, EXTENDED_DIRS } from "../compiler/wpt-dirs.ts";
 
 const ROOT = fileURLToPath(new URL("../../..", import.meta.url));
 const SCRIPT = join(ROOT, "scripts", "ci", "plan-canary.mjs");
@@ -68,12 +69,14 @@ check("the smoke shards are sized from its pages",
   smoke.wpt.shards === Math.ceil(smoke.wpt.pages / smoke.wpt.perShard),
   `${smoke.wpt.pages} pages, ${smoke.wpt.shards} shards of ${smoke.wpt.perShard}`);
 check("the smoke matrix has one entry a shard", JSON.parse(smoke.wpt_matrix).length === Number(smoke.wpt_shards));
-// The runner only covers its compiled-in default set without a directory list; the html suites
-// are not in it, so a run with no list would leave them untested.
+// The planner's list has to be the runner's: its default directories and the extended set a
+// full run adds, so a directory the runner knows is never dropped from either lane.
 const dirs = smoke.wpt_dirs.split(" ");
-check("the run names every directory, the html suites included",
-  ["html/semantics", "html/syntax", "html/rendering", "html/webappapis"].every((dir) => dirs.includes(dir)),
+const runnerDirs = [...new Set([...DEFAULT_DIRS, ...EXTENDED_DIRS])].sort();
+check("the run names every directory the runner covers", dirs.join(" ") === runnerDirs.join(" "),
   `${dirs.length} directories`);
+check("the html suites are in it",
+  ["html/semantics", "html/syntax", "html/rendering", "html/webappapis"].every((dir) => dirs.includes(dir)));
 
 const full = plan(["--full"]);
 check("the nightly takes the whole set", full.wpt.smoke === "" && full.wpt.pages > smoke.wpt.pages,
