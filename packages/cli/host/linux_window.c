@@ -92,3 +92,10 @@ int linux_host_event_queue_pop(LinuxHostEventQueue *queue, LinuxHostEvent *event
   queue->head = (queue->head + 1) % (int)(sizeof(queue->items) / sizeof(queue->items[0]));
   return 1;
 }
+
+int linux_window_fullscreen_request(int32_t *requested, int32_t on) {
+  if (requested == NULL) return 0;
+  if ((on != 0) == (*requested != 0)) return 0;
+  *requested = on != 0;
+  return 1;
+}

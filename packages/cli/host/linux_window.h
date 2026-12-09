@@ -93,6 +93,10 @@ int linux_window_mods(int shift, int ctrl, int alt, int logo);
 /** The KEY_* code for an xkbcommon keysym, or KEY_OTHER. Text comes from xkb_state_key_get_utf8. */
 int32_t linux_window_key_from_keysym(uint32_t keysym, int *is_text);
 
+/** Records a fullscreen request. Answers 1 when it differs from the pending request, 0 when it is
+ *  a repeat (which the host drops); `requested` becomes `on`. */
+int linux_window_fullscreen_request(int32_t *requested, int32_t on);
+
 /** One host event with the payload it arrived with. A window dispatch can deliver several input
  *  events in a row, so the queue keeps the payload beside the type rather than in globals the next
  *  event overwrites. */

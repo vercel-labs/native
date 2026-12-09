@@ -1807,10 +1807,13 @@ static void linux_window_focus_cb(void *ctx, int focused) {
   (void)focused;
 }
 
-static int32_t g_fullscreen;
+static int32_t g_fullscreen;          // the state the compositor last confirmed
+static int32_t g_fullscreen_requested; // the state the app last asked for
 static void linux_window_fullscreen_cb(void *ctx, int fullscreen) {
   (void)ctx;
+  // A configure both reports the state and settles any pending request.
   g_fullscreen = fullscreen != 0;
+  g_fullscreen_requested = g_fullscreen;
   queue_event(LINUX_EV_FULLSCREEN);
 }
 
@@ -2248,10 +2251,10 @@ double host_window_size_limit(int32_t which) {
 }
 
 void host_window_fullscreen(int32_t on) {
-  if ((on != 0) == (g_fullscreen != 0)) return;
+  // The guard is the pending request, not the confirmed state: leaving fullscreen before the
+  // enter request's configure arrives must still reach the compositor.
+  if (!linux_window_fullscreen_request(&g_fullscreen_requested, on)) return;
   if (g_linux_window != NULL) {
-    // The backend reports the confirmed state from the compositor's configure, so a request the
-    // compositor ignores never looks applied and a compositor-initiated change is still seen.
     linux_window_set_fullscreen(g_linux_window, on);
     return;
   }

@@ -67,6 +67,12 @@ int main(void) {
   ok("a printable key is text", linux_window_key_from_keysym('a', &text) == LINUX_KEY_TEXT && text);
   ok("an unknown key is other", linux_window_key_from_keysym(0x1008ff13u, &text) == LINUX_KEY_OTHER && !text);
 
+  int32_t requested = 0;
+  ok("a fullscreen request is recorded", linux_window_fullscreen_request(&requested, 1) == 1 && requested == 1);
+  ok("a repeated fullscreen request is dropped", linux_window_fullscreen_request(&requested, 1) == 0 && requested == 1);
+  // Leaving before the enter configure arrives still changes the pending request.
+  ok("leaving before confirmation is not dropped", linux_window_fullscreen_request(&requested, 0) == 1 && requested == 0);
+
   // A dispatch that delivers several input events: each keeps its own payload.
   LinuxHostEventQueue queue;
   memset(&queue, 0, sizeof(queue));
