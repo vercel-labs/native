@@ -5,7 +5,7 @@ import { DocumentType, HTMLElement, adoptImageSource, adoptMediaSource, HTMLInpu
 import { setDocumentMode } from "../quirk.ts";
 import { setPageCharset } from "../dom.ts";
 import { clearPaintDamage, layoutEpoch, stateUsage, takeStyleRoots, paintMarkTrace } from "../invalidation.ts";
-import { computeStyles, restyleSubtree, containerStale, disableCompiledSheet, resetCompiledText, setCompiledSheetOff, resetCounterStyles, resetDeviceMetrics, resetDisabledSheets, resetAppendedSubtreeCheck, refreshTextRunDependence, setFontFeatures, setFontPalettes, setFontVariations, tables, takeStartingDirty } from "../style.ts";
+import { computeStyles, restyleSubtree, containerStale, disableCompiledSheet, resetCompiledText, setCompiledSheetOff, resetCounterStyles, resetDeviceMetrics, resetDisabledSheets, resetAppendedSubtreeCheck, refreshTextRunDependence, setFontFeatures, setFontPalettes, setFontVariations, resetFontRuns, tables, takeStartingDirty } from "../style.ts";
 import { absolutePosition, layoutRoot, viewport, scrollIntoView, snapAfterLayout } from "../layout.ts";
 import { resetMeasureCache } from "../layout/box-model.ts";
 import { resetBreakCache } from "../layout/inline.ts";
@@ -397,6 +397,8 @@ export function applyTables(t: AppTables): void {
   tables.counterStyleNames = t.counterStyleNames;
   tables.fontFamilies = t.fontFamilies;
   tables.fontInstalledFamilies = t.fontInstalledFamilies;
+  // A script-set font's run names these families by id, so the runs from the old tables go.
+  resetFontRuns();
   tables.fontFamilyLists = t.fontFamilyLists;
   tables.fontFaceRanges = t.fontFaceRanges;
   tables.fontFaceFeatures = t.fontFaceFeatures;
