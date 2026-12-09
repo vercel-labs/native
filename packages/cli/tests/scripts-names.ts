@@ -89,12 +89,18 @@ hoists("a loop declaration needs no space before its pattern", "for (const[k] of
 hoists("a member entry in a loop pattern leaves the bare target written",
   "for ([sink.value, bareTarget] of rows) {}", ["bareTarget"]);
 
-// The operators that assign: the prefix increments and the compound arithmetic and bitwise forms.
-hoists("a prefix increment writes its name", "++count;", ["count"]);
-hoists("a prefix decrement writes its name", "--count;", ["count"]);
-hoists("a postfix increment writes its name", "count++;", ["count"]);
-hoists("compound assignments write their names", "mask |= 1; pow **= 2; shift <<= 1; sum += 1;",
-  ["mask", "pow", "shift", "sum"]);
+// Only a plain `=` makes an undeclared name the page's global. An update (`++`/`--`) and a compound
+// assignment (`+=`, `*=`, `<<=`, …) read the target before writing it, so a browser throws a
+// ReferenceError for an undeclared name; declaring it would turn that error into a silent write.
+hoists("a prefix increment declares nothing", "++count;", []);
+hoists("a prefix decrement declares nothing", "--count;", []);
+hoists("a postfix increment declares nothing", "count++;", []);
+hoists("a postfix decrement declares nothing", "count--;", []);
+hoists("an addition assignment declares nothing", "x += 1;", []);
+hoists("compound assignments declare nothing",
+  "mask |= 1; pow **= 2; shift <<= 1; sum += 1; prod *= 2; quot /= 2; rem %= 2; bits &= 1; flip ^= 1; " +
+  "right >>= 1; zero >>>= 1; diff -= 1;", []);
+hoists("an update of a name a plain write creates declares it once", "count = 0; count++; count += 1;", ["count"]);
 // A logical assignment reads its target before it writes, and writes only on the path that does not
 // short-circuit, so V8 throws a ReferenceError for an undeclared name instead of creating the
 // page's global: the scan counts no write for `&&=`, `||=` or `??=`.
@@ -180,7 +186,7 @@ hoists("a division after a property named of is not a regex",
 hoists("a comment between a dot and a property name still divides",
   "obj. /* comment */ of / (divided = 2) / 3;", ["divided"]);
 hoists("a division after a postfix increment leaves the rest of the line code",
-  "counter++ / 2; afterPostfix = 1;", ["afterPostfix", "counter"]);
+  "counter++ / 2; afterPostfix = 1;", ["afterPostfix"]);
 // A regex after a comparison or a control head is a regex: its quotes open no string.
 hoists("a regex after a comparison keeps the code after it",
   "n > /'/.source.length; afterCompare = 1;", ["afterCompare"]);
@@ -228,7 +234,7 @@ hoists("a parenthesized target after a control head writes its name", "if (ok) (
 // A prefix update of a member writes the member, not a global of the name before the dot.
 hoists("a prefix increment of a member writes nothing", "++holder.count;", []);
 hoists("a prefix decrement of a computed member writes nothing", "--holder[key];", []);
-hoists("a prefix increment of a name writes it", "++holder;", ["holder"]);
+hoists("a prefix increment of a name declares nothing", "++holder;", []);
 
 // A single-statement loop body that is an `if` keeps its binding through the `else` arm.
 hoists("a loop binding covers the else arm of an unbraced if",
@@ -294,10 +300,10 @@ hoists("an async function declaration still binds its name", "async function zzN
 // A statement keyword before a parenthesized target does not make it a call's argument.
 hoists("a parenthesized target after else writes its name", "if (ok) {} else (zzTarget) = 1;", ["zzTarget"]);
 hoists("a parenthesized target after do writes its name", "do (zzTarget) = 1; while (false);", ["zzTarget"]);
-hoists("a parenthesized compound assignment writes its name", "(zzTarget) += 1;", ["zzTarget"]);
+hoists("a parenthesized compound assignment declares nothing", "(zzTarget) += 1;", []);
 hoists("a parenthesized logical assignment declares nothing", "(zzTarget) ??= 1;", []);
-hoists("a parenthesized prefix update writes its name", "++(zzTarget);", ["zzTarget"]);
-hoists("a parenthesized postfix update writes its name", "(zzTarget)--;", ["zzTarget"]);
+hoists("a parenthesized prefix update declares nothing", "++(zzTarget);", []);
+hoists("a parenthesized postfix update declares nothing", "(zzTarget)--;", []);
 hoists("a parenthesized argument of a call is not a target", "obj(zzTarget) = 1;", []);
 
 // The paren peel matches the enclosing pairs in one pass, whatever their depth.
@@ -334,8 +340,9 @@ hoists("a do-while body still ends the loop binding after its while",
 // belongs to the call's result.
 hoists("a parenthesized prefix update of a call's member writes nothing", "++(zzHolder)().value;", []);
 hoists("a parenthesized prefix update of a member writes nothing", "++(zzHolder).value;", []);
-// A postfix `++` cannot cross a line terminator, so the one after the break is a prefix update.
-hoists("a prefix update after a line break writes the name after it", "f(zzArg)\n++zzTarget;", ["zzTarget"]);
+// A postfix `++` cannot cross a line terminator, so the one after the break is a prefix update,
+// which declares nothing either.
+hoists("a prefix update after a line break declares nothing", "f(zzArg)\n++zzTarget;", []);
 hoists("a postfix update of a call's result writes nothing", "f(zzArg)++;", []);
 
 // An object or function operand's `}` ends that operand, not the expression-bodied arrow holding
@@ -384,11 +391,11 @@ hoists("ASI before a do while ends an unbraced inner for binding",
   ["inner"]);
 
 // U+2028 and U+2029 are line terminators: a postfix update cannot cross one, so the next `++` is
-// a prefix update of the name after it.
-hoists("a prefix update after U+2028 writes the name after it", "f(zzArg)\u2028++zzTarget;", ["zzTarget"]);
-hoists("a prefix update after U+2029 writes the name after it", "f(zzArg)\u2029++zzTarget;", ["zzTarget"]);
-hoists("a parenthesized postfix update cannot cross U+2028", "(zzTarget)\u2028++zzOther;", ["zzOther"]);
-hoists("a parenthesized postfix update cannot cross U+2029", "(zzTarget)\u2029++zzOther;", ["zzOther"]);
+// a prefix update of the name after it, and neither update declares a name.
+hoists("a prefix update after U+2028 declares nothing", "f(zzArg)\u2028++zzTarget;", []);
+hoists("a prefix update after U+2029 declares nothing", "f(zzArg)\u2029++zzTarget;", []);
+hoists("a parenthesized update across U+2028 declares nothing", "(zzTarget)\u2028++zzOther;", []);
+hoists("a parenthesized update across U+2029 declares nothing", "(zzTarget)\u2029++zzOther;", []);
 // A raw U+2028 or U+2029 inside a quoted string is literal content, not a statement break: the
 // code after the string is still code, so the write it holds is the page's.
 hoists("a U+2028 inside a quoted string is literal content",
@@ -415,24 +422,25 @@ hoists("a nested do-while with a semicolon keeps the outer loop binding",
 hoists("a nested do-while ends the outer loop binding after its outer while",
   "for (let item of [1]) do do item = 1; while (false) while (item = 0); item = 2;", ["item"]);
 
-// A postfix `++`/`--` cannot follow a line terminator, so the name before it is only read: the
-// update is a prefix of the name after it, for a bare name and through both comment forms.
-hoists("a bare postfix update cannot cross U+2028", "readOnly\u2028++written;", ["written"]);
-hoists("a bare postfix update cannot cross U+2029", "readOnly\u2029++written;", ["written"]);
-hoists("a bare postfix update cannot cross a CR", "readOnly\r++written;", ["written"]);
-hoists("a block comment holding U+2028 separates a postfix update", "(readOnly)/*\u2028*/++written;", ["written"]);
-hoists("a block comment holding U+2029 separates a postfix update", "(readOnly)/*\u2029*/++written;", ["written"]);
-hoists("a line comment ended by U+2028 leaves the update as code", "f(arg)//comment\u2028++written;", ["written"]);
-hoists("a line comment ended by U+2029 leaves the update as code", "f(arg)//comment\u2029++written;", ["written"]);
+// A postfix `++`/`--` cannot follow a line terminator, so the name before it is only read and the
+// update is a prefix of the name after it; through both comment forms the update still declares
+// nothing, while a plain write after it is code and the page's.
+hoists("a prefix update after U+2028 leaves the write after it", "readOnly\u2028++updated; written = 1;", ["written"]);
+hoists("a prefix update after U+2029 leaves the write after it", "readOnly\u2029++updated; written = 1;", ["written"]);
+hoists("a prefix update after a CR leaves the write after it", "readOnly\r++updated; written = 1;", ["written"]);
+hoists("a block comment holding U+2028 leaves the update as code", "(readOnly)/*\u2028*/++updated; written = 1;", ["written"]);
+hoists("a block comment holding U+2029 leaves the update as code", "(readOnly)/*\u2029*/++updated; written = 1;", ["written"]);
+hoists("a line comment ended by U+2028 leaves the update as code", "f(arg)//comment\u2028++updated; written = 1;", ["written"]);
+hoists("a line comment ended by U+2029 leaves the update as code", "f(arg)//comment\u2029++updated; written = 1;", ["written"]);
 
 // A bare write or update immediately after a statement colon nested in a parameter default's
 // function body is the page's; only a `: type` at the parameter list's own level names a type.
 hoists("a bare write after a case colon in a parameter default is the page's",
   "function g(arg = function () { switch (0) { case 0: written = 1; } }) {}", ["written"]);
-hoists("a postfix update after a case colon in a parameter default is the page's",
-  "function g(arg = function () { switch (0) { case 0: written++; } }) {}", ["written"]);
-hoists("a compound write after a case colon in a parameter default is the page's",
-  "function g(arg = function () { switch (0) { case 0: written += 1; } }) {}", ["written"]);
+hoists("a postfix update after a case colon in a parameter default declares nothing",
+  "function g(arg = function () { switch (0) { case 0: written++; } }) {}", []);
+hoists("a compound write after a case colon in a parameter default declares nothing",
+  "function g(arg = function () { switch (0) { case 0: written += 1; } }) {}", []);
 
 // Automatic semicolon insertion ends a `return` at a line break, so a `function` or `class` on the
 // next line declares where it stands and covers a later write; a same-line one stays an expression.
@@ -460,9 +468,9 @@ hoists("a class body brace on the next line keeps an expression-bodied arrow ope
 // statement and the arrow's params do not cover its write; `in` and `instanceof` are binary
 // operators, so the body runs on through them and its params stay in scope.
 hoists("an expression-bodied arrow ends at a line break before a prefix update",
-  "const f = (param) => 0\n++param;", ["param"]);
+  "const f = (param) => 0\n++param + (param = 1);", ["param"]);
 hoists("an expression-bodied arrow ends at a line break before a prefix decrement",
-  "const f = (param) => 0\n--param;", ["param"]);
+  "const f = (param) => 0\n--param + (param = 1);", ["param"]);
 hoists("an in operator continues an expression-bodied arrow",
   "const f = (param) => param\nin Object && (param = 1);", []);
 hoists("an instanceof operator continues an expression-bodied arrow",
@@ -724,6 +732,63 @@ hoists("a line break inside a block comment still separates a prefix update",
   "\"use strict\"/*\n*/++zzV; var zzV; try { zzA = 1; } catch {}", []);
 hoists("a line comment before a prefix update keeps the directive",
   "\"use strict\"// comment\n++zzV; var zzV; try { zzA = 1; } catch {}", []);
+
+// A `$` or `_` is an identifier like any other: a classic script's `$ = …` sets `window.$`, so the
+// name needs its binding.
+hoists("a dollar-sign name is the page's global", "$ = 1;", ["$"]);
+hoists("a dollar-sign helper is the page's global", "$ = sel => document.querySelector(sel);", ["$"]);
+hoists("an underscore name is the page's global", "_ = 1;", ["_"]);
+hoists("names with a dollar sign are the page's globals", "$el = 1; a$b = 2; _$ = 3;", ["$el", "_$", "a$b"]);
+hoists("a dollar-sign destructuring target is the page's global", "[$, _] = [1, 2];", ["$", "_"]);
+
+// An arrow is a whole assignment expression, so nothing indexes its block body: a `[` after the
+// body's `}` begins the next statement, and the pattern there is a destructuring assignment.
+hoists("an array pattern after a block-bodied arrow writes its names", "() => {}\n[zzA] = [1];", ["zzA"]);
+hoists("an array pattern after a declared block-bodied arrow writes its names",
+  "const f = () => {}\n[zzA] = [1];", ["zzA"]);
+hoists("an array pattern after a one-parameter block-bodied arrow writes its names",
+  "const f = a => { a = 1; }\n[zzA, zzB] = [1, 2];", ["zzA", "zzB"]);
+hoists("an array pattern after an async block-bodied arrow writes its names",
+  "const f = async (a) => {}\n[zzA] = [1];", ["zzA"]);
+hoists("a bracket after a function expression's body still indexes it",
+  "const f = function () {}\n[zzA] = [1];", []);
+hoists("a bracket after a parenthesized arrow body still indexes it",
+  "const f = () => ({})\n[zzA] = 1;", []);
+
+// A class's heritage is strict code like its body, so an undeclared write there throws instead of
+// creating the page's global; the class still ends where its body does.
+hoists("a write in a class heritage declares nothing", "class C extends (mixin = Object) {}", []);
+hoists("a write in a class expression's heritage declares nothing",
+  "zzA = class extends (mixin = Object) {}; zzB = 1;", ["zzA", "zzB"]);
+hoists("a write in a function inside a class heritage declares nothing",
+  "class C extends mix(function () { inner = 1; }) {} outer = 1;", ["outer"]);
+hoists("a write after a class with a heritage is the page's",
+  "class C extends (mixin = Object) {} after = 1;", ["after"]);
+hoists("a write after a generic class is the page's", "class A<T> { m() { return 1; } } zzA = 1;", ["zzA"]);
+hoists("a write after a class with generic heritage is the page's", "class A<T> extends B<T> {} zzA = 1;", ["zzA"]);
+
+// A `[` after an arrow's block body ends the statement, so the concise arrows around that arrow
+// end with it: the outer `x` no longer covers the destructuring on the next line.
+hoists("an array pattern after a nested block-bodied arrow ends the outer arrow's params",
+  "const f = x => () => {}\n[x] = [1];", ["x"]);
+
+// A `class` keyword opens a class only when a name, `extends` or a body follows it: an object
+// literal's `class` method or property and a member named `class` hide no write.
+hoists("an object literal method named class opens no class",
+  "const o = { class(x = (outside = 1)) {} }; o.class();", ["outside"]);
+hoists("an object literal method named class keeps its params",
+  "const o = { class(x) { x = 1; inner = 2; } };", ["inner"]);
+hoists("an object literal property named class opens no class",
+  "const o = { class: (zzA = 1) }; zzB = 2;", ["zzA", "zzB"]);
+
+// A function, arrow or call in a class heritage is read before the class body: its own `{` does
+// not open the body, which is strict, and the write after the class is the page's.
+hoists("a function expression in a class heritage does not open the class body",
+  "class C extends function () {} { bad() { strict = 1; } } after = 1;", ["after"]);
+hoists("an arrow in a class heritage does not open the class body",
+  "class C extends (() => {}) { bad() { strict = 1; } } after = 1;", ["after"]);
+hoists("a call in a class heritage does not read as a method",
+  "class C extends mix(base) { bad() { strict = 1; } } after = 1;", ["after"]);
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

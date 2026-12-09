@@ -1657,13 +1657,12 @@ function closingBracket(code: string, open: number, openChar: string, closeChar:
   return -1;
 }
 
-/** The operators that assign: the compound forms and a bare `=`. A comparison and an arrow are
- *  neither, so `x == 1`, `x === 1` and `x => 1` write nothing. The logical forms `&&=`, `||=` and
- *  `??=` are left out: each reads the target before it writes and writes on one path only, so for an
- *  undeclared name V8 throws a `ReferenceError` rather than creating the page's global. */
-const ASSIGN_OPS = [">>>=", "**=", "<<=", ">>=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="];
+/** Whether a plain `=` assignment stands at `at`. Only it makes an undeclared name the page's
+ *  global: a compound form (`+=`, `<<=`, `**=`, …) and a logical one (`&&=`, `||=`, `??=`) read the
+ *  target before writing it, as `++`/`--` do, so for an undeclared name V8 throws a `ReferenceError`
+ *  instead, and declaring the name would turn that error into a silent write. A comparison and an
+ *  arrow assign nothing, so `x == 1`, `x === 1` and `x => 1` write nothing either. */
 function assignsAt(code: string, at: number): boolean {
-  for (const op of ASSIGN_OPS) if (code.startsWith(op, at)) return true;
   return code[at] === "=" && code[at + 1] !== "=" && code[at + 1] !== ">";
 }
 
@@ -1757,6 +1756,13 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
   // Whether the body scope waiting in `params` belongs to a function (or method or arrow) rather
   // than to a `catch` clause, whose block is no function body and takes no directive prologue.
   let paramsFn = false;
+  // Whether the body scope waiting in `params` is an arrow's. An arrow is a whole assignment
+  // expression, so nothing can index or call its block body: a `[` after that `}` begins the next
+  // statement (by ASI across a line break), and `() => {}\n[x] = [1]` destructures into `x`.
+  let paramsArrow = false;
+  // Whether each open `{` is an arrow's body, and where the last such body closed.
+  const arrowBraces: boolean[] = [];
+  let arrowCloseAt = -1;
   // The name of a named function expression, which binds in the parameter list and body that follow
   // and not where the expression stands: `(function f() {})` leaves no `f` outside itself.
   let fnName: string | null = null;
@@ -1785,7 +1791,7 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
   const expressions: { scope: NameScope; nest: number }[] = [];
   const lists: {
     close: number; nest: number; scope: NameScope | null; body: NameScope | null;
-    declares: boolean; fnBody: boolean;
+    declares: boolean; fnBody: boolean; arrow: boolean;
   }[] = [];
   /** Whether the scan stands at a parameter list's own level — the level a `: type` stands at — as
    *  opposed to somewhere nested in a default. A colon there names a type, not a statement label:
@@ -1979,7 +1985,10 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
     annexBPending.push({ name, target: scopes[fnAt], between: scopes.slice(fnAt + 1, scopes.length - 1) });
   };
   const write = (name: string): void => {
-    if (name === "" || name === "$") return;
+    if (name === "") return;
+    // A class's heritage (`class C extends (mixin = Object) {}`) is strict code like its body, so an
+    // undeclared assignment there throws: a class whose body has not opened yet is pending here.
+    if (classes.length > 0) return;
     // A field initializer written straight in a class body gives the field its value: it is not a
     // write of the page's, and the copy-back would make one of it. A class body is strict, and a
     // strict scope anywhere around the write throws on an undeclared assignment instead of making
@@ -2048,6 +2057,15 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
   let prev = "";
   let prevWord = "";
   const heads: boolean[] = [];
+  // Whether a `{` after this token, at a pending class's nesting, opens the class body. After an
+  // operator it begins an object literal in the heritage instead; a `>` there closes the type
+  // parameters or arguments of `class A<T> {` and `class A extends B<T> {`, so the body follows.
+  const CLASS_BODY_AFTER = (token: string): boolean => "([,:?=!&|+-*/%^~<".indexOf(token) < 0;
+  // A class's heritage cannot hold a `;` or close the brackets around its `class` keyword, so a
+  // class still pending there never opened a body the scan saw, and its heritage is over.
+  const dropStaleClasses = (from: number): void => {
+    while (classes.length > 0 && classes[classes.length - 1].nest >= from) classes.pop();
+  };
   const exprStart = (): boolean =>
     prev === "" || prev === "head)" || prev === "block}" ||
     "([{,;:=!&|?+-*%^~<>".indexOf(prev) >= 0 ||
@@ -2137,37 +2155,9 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
     }
     if (c === "+" || c === "-") {
       if (code[i + 1] === c) {
-        // A prefix `++x` or `--x` writes the name after it; the postfix form writes the one before.
-        // A line break between the operand and the operator ends the operand, since a postfix `++`
-        // cannot follow one: `f(x)\n++y` is a prefix update of `y`, not a postfix of the call.
-        let back = i - 1;
-        let newline = false;
-        while (back >= 0 && /\s/.test(code[back])) {
-          if (LINE_TERMINATOR.test(code[back])) newline = true;
-          back--;
-        }
-        if (exprStart() || newline) {
-          const from = nextCode(code, i + 2);
-          // `++(x)` writes the target its parens hold, as `++x` writes `x`.
-          const paren = code[from] === "(" ? closingBracket(code, from, "(", ")") : -1;
-          if (paren >= 0) {
-            const rest = nextCode(code, paren + 1);
-            // A call continues the parenthesized group into a callee: `++(holder)().value` writes a
-            // member of the call's result, not the name the group holds.
-            if (code[rest] !== "." && code[rest] !== "[" && code[rest] !== "(") {
-              for (const name of bindingNames(code.slice(from + 1, paren), true)) write(name);
-            }
-          } else {
-            let end = from;
-            while (end < code.length && /[\w$]/.test(code[end])) end++;
-            // `++holder.count`, `--holder[k]` and `++holder().count` write a member of a name the
-            // script reads, not a global of the page's own.
-            const rest = nextCode(code, end);
-            if (end > from && code[rest] !== "." && code[rest] !== "[" && code[rest] !== "(") {
-              write(code.slice(from, end));
-            }
-          }
-        }
+        // A prefix `++x` or a postfix `x++` reads its target before writing it, so an undeclared
+        // target throws a `ReferenceError` in a browser rather than making the page's global: the
+        // update records no write.
         // Both forms end a value: a `/` after `counter++` divides.
         prev = "w";
         prevWord = "";
@@ -2185,8 +2175,10 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
       // start of a statement, after a `case`/label colon, or after an ASI line break following a
       // completed value (when not opening a function/arrow/class body); anything else — an object
       // literal, a function or class body — is an expression's own braces.
-      const pendingClass = classes.length > 0 && classes[classes.length - 1].nest === nest - 1 &&
-        prevWord !== "extends" && "([,:?=!&|+-*/%^~<>".indexOf(prev) < 0;
+      // A function or arrow body waiting in `params` takes this `{` even at a pending class's
+      // nesting: in `class C extends function () {} {` the first `{` is the heritage function's.
+      const pendingClass = params === null && classes.length > 0 && classes[classes.length - 1].nest === nest - 1 &&
+        prevWord !== "extends" && CLASS_BODY_AFTER(prev);
       const valueEnd = prev === "w" || prev === ")" || prev === "]";
       const statementBlock = prev === "head)" || prev === "" || prev === ";" || prev === "{" ||
         prev === "}" || prev === "block}" || (prev === ":" && !colonExpr) ||
@@ -2197,6 +2189,8 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
       // it, while an expression's body ends a value and a `/` after it divides.
       const bodyDeclares = params !== null && paramsDecl;
       regexBrace.push(statementBlock || bodyDeclares);
+      arrowBraces.push(params !== null && paramsArrow);
+      paramsArrow = false;
       const close = closingBracket(code, i, "{", "}");
       const after = close < 0 ? -1 : nextCode(code, close + 1);
       // `({ a, b: c } = …)` binds `a` and `c`; an object literal is not followed by an `=`, and an
@@ -2207,9 +2201,8 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
       }
       // A `{` at the nesting its `class` keyword stood at opens that class's body, not a heritage
       // expression's object literal, and the class entries of a nested heritage stay untouched.
-      const pending: { name: string | null; nest: number; declares: boolean } | null = classes.length > 0 &&
-        classes[classes.length - 1].nest === nest - 1 && prevWord !== "extends" &&
-        "([,:?=!&|+-*/%^~<>".indexOf(prev) < 0 ? classes.pop() ?? null : null;
+      const pending: { name: string | null; nest: number; declares: boolean } | null =
+        pendingClass ? classes.pop() ?? null : null;
       if (pending !== null) {
         // The class body's own scope: a field initializer here gives the field its value, and a
         // class body is strict, so an undeclared assignment anywhere inside it throws rather than
@@ -2221,7 +2214,6 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
           strict: true,
         });
         regexBrace[regexBrace.length - 1] = pending.declares;
-        params = null;
       } else if (prevWord === "static" && scopes[scopes.length - 1].classBody === true) {
         // A class static block is a var scope of its own: a `var` written there is the block's
         // alone, so a write to that name after the class is the page's, not the block's variable.
@@ -2246,8 +2238,10 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
     if (c === "}") {
       if (braceDepth > 0) braceDepth--;
       nest--;
+      dropStaleClasses(nest + 1);
       const blockKind = braceKinds.pop();
       const regexAfter = regexBrace.pop() === true;
+      if (arrowBraces.pop() === true) arrowCloseAt = i;
       if (scopes.length > 1) scopes.pop();
       // A `let`/`const` loop's scope ends with its body's closing brace.
       for (let k = loopEnds.length - 1; k >= 0; k--) {
@@ -2288,8 +2282,15 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
       // expression is expected, it begins an array destructuring assignment (`if (c) [a] = b`,
       // `{} [a] = b`, `x = [a] = b`), while after a completed value it indexes a member
       // (`obj[a] = b`, `({a: 1})[b] = c`).
+      // An arrow's block body is never indexed, so a `[` right after its `}` starts a statement.
+      let before = i - 1;
+      while (before >= 0 && /\s/.test(code[before])) before--;
+      const afterArrowBody = before >= 0 && before === arrowCloseAt;
+      // That `[` ends the whole expression statement the arrow stood in, so the concise arrows
+      // around it end too: in `x => () => {}\n[x] = [1]` the outer arrow's `x` no longer covers it.
+      if (afterArrowBody) endExpressions(nest);
       if (typeContext === null && close >= 0 && after >= 0 && code[after] === "=" && code[after + 1] !== "=" &&
-        code[after + 1] !== ">" && (!valueEnd() || startsStatement())) {
+        code[after + 1] !== ">" && (!valueEnd() || startsStatement() || afterArrowBody)) {
         for (const name of bindingNames(code.slice(i, close + 1), true)) write(name);
       }
       nest++;
@@ -2306,18 +2307,16 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
       // statement's own target: `else (x) = 1`, `do (x) = 1`.
       if (typeContext === null && close >= 0 && after >= 0 && assignsAt(code, after) && !callBefore()) {
         for (const name of bindingNames(code.slice(i + 1, close), true)) write(name);
-      } else if (close >= 0 && after >= 0 && (code[after] === "+" || code[after] === "-") &&
-        code[after + 1] === code[after] && !callBefore() && !LINE_TERMINATOR.test(code.slice(close + 1, after))) {
-        // A postfix update of a parenthesized target writes it: `(x)++`. A call's `(` has no
-        // target, and a postfix `++` cannot follow a line terminator, so `f(x)\n++y` writes `y`.
-        for (const name of bindingNames(code.slice(i + 1, close), true)) write(name);
       }
       // An `if`/`while`/`for`/`with`/`switch`/`catch` head: its `)` is where the condition ends.
       heads.push(/^(?:if|while|for|with|switch|catch)$/.test(prevWord));
       const arrow = after >= 0 && code[after] === "=" && code[after + 1] === ">";
       // `m(a) { … }` and `m(a): T { … }` hold a method's params; `if (…)` and a call do not.
-      const method = !arrow && after >= 0 && (code[after] === "{" || code[after] === ":") &&
-        /[\w$]/.test(code[i - 1] ?? "") && !NO_PARAMS.test(prevWord);
+      // A class's heritage holds no method: at its own nesting `mix(a) {` is a call, and the `{`
+      // after it opens the class body. No class keyword takes a `(`, so `class(a) {` is a method.
+      const inHeritage = classes.length > 0 && classes[classes.length - 1].nest === nest;
+      const method = !arrow && !inHeritage && after >= 0 && (code[after] === "{" || code[after] === ":") &&
+        /[\w$]/.test(code[i - 1] ?? "") && (!NO_PARAMS.test(prevWord) || prevWord === "class");
       let isParams = paramGroup !== null;
       let fnScoped = paramGroup === true;
       if (paramGroup === null && arrow) {
@@ -2355,11 +2354,11 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
           lists.push({
             close, nest, scope: list,
             body: { names: new Set(names), fn: fnScoped, strict: strictBody },
-            declares, fnBody,
+            declares, fnBody, arrow,
           });
         } else {
           // An expression body keeps its params in scope until the expression ends.
-          lists.push({ close, nest, scope: null, body: null, declares: false, fnBody: false });
+          lists.push({ close, nest, scope: null, body: null, declares: false, fnBody: false, arrow: false });
           expression(names);
         }
       } else {
@@ -2387,6 +2386,7 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
       // at before the close. A `,` or a `;` ends the bodies open at its own depth.
       if (c === ")" || c === "]") {
         nest--;
+        dropStaleClasses(nest + 1);
         // A `)` or `]` inside a type closes a group the type opened; only a closer that takes the
         // nesting below the annotation's own ends it, as the list's own `)` does.
         if (typeContext !== null && nest < typeContext.level) typeContext = null;
@@ -2445,6 +2445,7 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
             params = list.body;
             paramsDecl = list.declares;
             paramsFn = list.fnBody;
+            paramsArrow = list.arrow;
           }
         }
       } else if (c === "," || c === ";") {
@@ -2454,6 +2455,7 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
       }
       if (c === ";") {
         params = null;
+        dropStaleClasses(nest);
         // A single-statement loop body ends at its `;`, and its binding's scope with it — unless
         // the statement is an `if` that goes on into its `else` arm, which is the body's too, or a
         // `do` whose `while` follows, which has not ended either.
@@ -2591,7 +2593,9 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
       paramGroup = false;
       continue;
     }
-    if (name === "class" && !qualified && code[at] !== ":") {
+    // Only a name, `extends` or the body's `{` follows a genuine `class` keyword: an object literal's
+    // `class(…) {}` method or `class: …` property, and a member such as `o.class`, open no class.
+    if (name === "class" && !qualified && /[A-Za-z_${\\\u0080-\uffff]/.test(code[at] ?? "")) {
       let bodyName: string | null = null;
       let declares = false;
       if (/[A-Za-z_$]/.test(code[at] ?? "") && !/^extends\b/.test(code.slice(at, at + 20))) {
@@ -2691,6 +2695,7 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
         params = { names, fn: true };
         paramsDecl = false;
         paramsFn = true;
+        paramsArrow = true;
       } else expression(names);
       continue;
     }
@@ -2704,10 +2709,6 @@ export function implicitGlobals(text: string, declared: Set<string>, bound: Set<
     // A name inside a type annotation is a type, not a value: `a: Foo<T = number>` names no global.
     if (typeContext !== null) continue;
     if (assignsAt(code, at)) write(name);
-    // A postfix `++`/`--` cannot follow a line terminator, so the name before one is only read: the
-    // operator is a prefix update of the name after it. `readOnly\u2028++written` writes `written`.
-    else if ((code[at] === "+" || code[at] === "-") && code[at + 1] === code[at] &&
-      !LINE_TERMINATOR.test(code.slice(end, at))) write(name);
   }
 
   // The scan has read every block, so a lexical declaration that stands anywhere between a block
