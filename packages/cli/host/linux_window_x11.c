@@ -38,6 +38,7 @@ typedef struct {
   struct xkb_state *(*state_new)(struct xkb_keymap *);
   void (*state_unref)(struct xkb_state *);
   int (*state_update_mask)(struct xkb_state *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+  int (*state_update_key)(struct xkb_state *, uint32_t, int);
   uint32_t (*state_key_get_one_sym)(struct xkb_state *, uint32_t);
   int (*state_key_get_utf8)(struct xkb_state *, uint32_t, char *, size_t);
   int (*state_mod_name_is_active)(struct xkb_state *, const char *, int);
@@ -98,6 +99,7 @@ static int load_xkb(void) {
   L(g_xkb.xkb, state_new);
   L(g_xkb.xkb, state_unref);
   L(g_xkb.xkb, state_update_mask);
+  L(g_xkb.xkb, state_update_key);
   L(g_xkb.xkb, state_key_get_one_sym);
   L(g_xkb.xkb, state_key_get_utf8);
   L(g_xkb.xkb, state_mod_name_is_active);
@@ -180,15 +182,17 @@ static void write_size_hints(LinuxWindow *w) {
   uint32_t hints[18];
   memset(hints, 0, sizeof(hints));
   uint32_t flags = 0;
+  // X11 sizes are device pixels; the limits the page asks for are logical pixels.
+  double scale = w->scale > 0 ? w->scale : 1.0;
   if (!w->resizable) {
-    hints[5] = hints[7] = (uint32_t)(w->width + 0.5);
-    hints[6] = hints[8] = (uint32_t)(w->height + 0.5);
+    hints[5] = hints[7] = (uint32_t)(w->width * scale + 0.5);
+    hints[6] = hints[8] = (uint32_t)(w->height * scale + 0.5);
     flags |= 16u | 32u; // PMinSize | PMaxSize
   } else if (w->min_w > 0 || w->min_h > 0 || w->max_w > 0 || w->max_h > 0) {
-    hints[5] = (uint32_t)(w->min_w > 0 ? w->min_w + 0.5 : 1);
-    hints[6] = (uint32_t)(w->min_h > 0 ? w->min_h + 0.5 : 1);
-    hints[7] = (uint32_t)(w->max_w > 0 ? w->max_w + 0.5 : 32767);
-    hints[8] = (uint32_t)(w->max_h > 0 ? w->max_h + 0.5 : 32767);
+    hints[5] = (uint32_t)(w->min_w > 0 ? w->min_w * scale + 0.5 : 1);
+    hints[6] = (uint32_t)(w->min_h > 0 ? w->min_h * scale + 0.5 : 1);
+    hints[7] = (uint32_t)(w->max_w > 0 ? w->max_w * scale + 0.5 : 32767);
+    hints[8] = (uint32_t)(w->max_h > 0 ? w->max_h * scale + 0.5 : 32767);
     flags |= 16u | 32u;
   }
   hints[0] = flags;
@@ -264,8 +268,6 @@ LinuxWindow *linux_window_x11_open(double width, double height, const uint8_t *t
   }
   w->screen = xcb_setup_roots_iterator(xcb_get_setup(w->conn)).data;
   if (w->screen == NULL) { linux_window_x11_destroy(w); return NULL; }
-  w->scale = read_scale(w);
-  if (w->scale <= 0) w->scale = 1.0;
 
   w->wm_protocols = intern(w, "WM_PROTOCOLS");
   w->wm_delete = intern(w, "WM_DELETE_WINDOW");
@@ -282,6 +284,9 @@ LinuxWindow *linux_window_x11_open(double width, double height, const uint8_t *t
   w->wm_size_hints = intern(w, "WM_SIZE_HINTS");
   w->resource_manager = intern(w, "RESOURCE_MANAGER");
   w->string = intern(w, "STRING");
+  // The DPI query reads the root RESOURCE_MANAGER property, so it runs after those atoms exist.
+  w->scale = read_scale(w);
+  if (w->scale <= 0) w->scale = 1.0;
 
   w->win = xcb_generate_id(w->conn);
   uint32_t mask = XCB_CW_EVENT_MASK;
@@ -389,6 +394,11 @@ static void handle_event(LinuxWindow *w, xcb_generic_event_t *event) {
       uint32_t keysym = 0;
       int is_text = 0;
       if (w->xkb_state != NULL) {
+        // xkbcommon-x11 delivers core key events, so the state must be told about each key to
+        // keep Shift/Ctrl/Alt and the text lookup current.
+        if (g_xkb.state_update_key != NULL) {
+          g_xkb.state_update_key(w->xkb_state, e->detail, pressed ? 1 : 0);
+        }
         g_xkb.state_key_get_utf8(w->xkb_state, e->detail, utf8, sizeof(utf8));
         if (g_xkb.state_key_get_one_sym != NULL) keysym = g_xkb.state_key_get_one_sym(w->xkb_state, e->detail);
       }
@@ -414,9 +424,20 @@ static void handle_event(LinuxWindow *w, xcb_generic_event_t *event) {
       w->last_time = e->time;
       w->pointer_x = (double)e->event_x / (w->scale > 0 ? w->scale : 1.0);
       w->pointer_y = (double)e->event_y / (w->scale > 0 ? w->scale : 1.0);
+      uint32_t button = e->detail;
+      int32_t wheel_dx = 0, wheel_dy = 0;
+      if (linux_window_x11_wheel_delta(button, &wheel_dx, &wheel_dy)) {
+        // X11's wheel is buttons 4..7; a press is a notch, a release is nothing.
+        if (!pressed) break;
+        w->clicks = 0;
+        w->pointer_dx = wheel_dx;
+        w->pointer_dy = wheel_dy;
+        deliver_pointer(w);
+        deliver(w, LINUX_EV_WHEEL);
+        break;
+      }
       w->clicks = pressed ? 1 : 0;
       deliver_pointer(w);
-      uint32_t button = e->detail;
       int32_t ev = button >= 1 && button <= 3 ? (pressed ? LINUX_EV_DOWN : LINUX_EV_UP) : LINUX_EV_OTHER;
       deliver(w, ev);
       break;
@@ -609,3 +630,7 @@ void linux_window_x11_clipboard_write(LinuxWindow *w, const char *text) {
   (void)w;
   (void)text;
 }
+
+#ifdef NATIVE_WINDOW_TEST
+uint32_t linux_window_x11_test_window(LinuxWindow *w) { return w != NULL ? w->win : 0; }
+#endif

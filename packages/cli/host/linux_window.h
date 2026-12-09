@@ -91,6 +91,10 @@ int linux_window_mods(int shift, int ctrl, int alt, int logo);
 /** The KEY_* code for an xkbcommon keysym, or KEY_OTHER. Text comes from xkb_state_key_get_utf8. */
 int32_t linux_window_key_from_keysym(uint32_t keysym, int *is_text);
 
+/** X11 reports a wheel notch as buttons 4..7 (up, down, left, right). Answers 1 and the wheel's
+ *  120ths when `button` is one of them, 0 otherwise; 120ths follow the runtime's deltaY sign. */
+int linux_window_x11_wheel_delta(uint32_t button, int32_t *dx, int32_t *dy);
+
 // ---------------------------------------------------------------------------
 // The window backends. These are internal to linux_window_backend.c, which picks one for the run.
 
@@ -178,6 +182,11 @@ void linux_window_focus(LinuxWindow *window, int focused);
 void linux_window_start_drag(LinuxWindow *window);
 char *linux_window_clipboard_read(LinuxWindow *window, size_t *len);
 void linux_window_clipboard_write(LinuxWindow *window, const char *text);
+
+#ifdef NATIVE_WINDOW_TEST
+/** The X11 window id, so a live test can send it input and read its properties. */
+uint32_t linux_window_x11_test_window(LinuxWindow *window);
+#endif
 
 #ifdef __cplusplus
 }

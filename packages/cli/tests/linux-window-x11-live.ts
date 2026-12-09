@@ -42,7 +42,7 @@ try {
         "text-input-unstable-v3-client-protocol", "cursor-shape-v1-client-protocol",
         "tablet-v2-client-protocol"].map((name) => join(host, "vendor", "wayland", `${name}.c`)),
     ];
-    const build = spawnSync("cc", ["-O2", "-Wall", "-Wextra", "-std=gnu11", "-I", host,
+    const build = spawnSync("cc", ["-O2", "-Wall", "-Wextra", "-std=gnu11", "-DNATIVE_WINDOW_TEST", "-I", host,
       "-I", join(host, "vendor", "xcb"), "-I", join(host, "vendor", "xkbcommon"),
       ...sources, "-o", bin, "-ldl", "-lm"], { encoding: "utf8" });
     ok("the X11 live harness builds", build.status === 0, build.stderr.trim().slice(-800));
