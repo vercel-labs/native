@@ -1265,13 +1265,6 @@ void gpu_metal_cancel_frame(GpuMetal *m) {
     if (cb == nil || cb.status < MTLCommandBufferStatusCommitted) [drop addObject:key];
   }
   for (NSNumber *key in drop) [m->readers removeObjectForKey:key];
-  // The failed draw may have added fallback textures this frame marked as in use; clear that
-  // mark so the cache can evict them, or animated content would grow it without bound.
-  for (NSUInteger i = 0; i < m->fbUsed.count; i++) {
-    if (m->fbUsed[i].unsignedLongLongValue == m->frameSeq) {
-      m->fbUsed[i] = @(m->frameSeq > 0 ? m->frameSeq - 1 : 0);
-    }
-  }
   if (getenv("NATIVE_GPU_RASTER_STATS") != NULL) {
     fprintf(stderr, "native: gpu_raster_cancel: readers=%lu\n", (unsigned long)m->readers.count);
   }
