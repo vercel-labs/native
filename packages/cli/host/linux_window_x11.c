@@ -69,6 +69,7 @@ struct LinuxWindow {
   struct xkb_state *xkb_state;
   int xkb_device;
   uint8_t xkb_event_base;
+  int xkb_state_notifies;
 
   double width, height;   // logical pixels
   double scale;           // device pixels per logical pixel
@@ -382,13 +383,18 @@ int linux_window_x11_fd(LinuxWindow *w) {
 
 static void handle_event(LinuxWindow *w, xcb_generic_event_t *event) {
   int kind = event->response_type & 0x7f;
-  if (w->xkb_event_base != 0 && kind == (int)w->xkb_event_base + XCB_XKB_STATE_NOTIFY) {
+  // The XKB extension uses one X event code (base_event_out) and puts the actual event kind in
+  // the event's xkbType byte; StateNotify is base + xkbType 2, not base + 2.
+  if (w->xkb_event_base != 0 && kind == (int)w->xkb_event_base) {
     xcb_xkb_state_notify_event_t *state = (xcb_xkb_state_notify_event_t *)event;
-    apply_xkb_state(w, state->baseMods, state->latchedMods, state->lockedMods,
-                    (uint32_t)(state->baseGroup < 0 ? 0 : state->baseGroup),
-                    (uint32_t)(state->latchedGroup < 0 ? 0 : state->latchedGroup),
-                    state->lockedGroup);
-    return;
+    if (state->xkbType == XCB_XKB_STATE_NOTIFY) {
+      w->xkb_state_notifies++;
+      apply_xkb_state(w, state->baseMods, state->latchedMods, state->lockedMods,
+                      (uint32_t)(state->baseGroup < 0 ? 0 : state->baseGroup),
+                      (uint32_t)(state->latchedGroup < 0 ? 0 : state->latchedGroup),
+                      state->lockedGroup);
+      return;
+    }
   }
   switch (kind) {
     case XCB_CONFIGURE_NOTIFY: {
@@ -683,6 +689,8 @@ uint32_t linux_window_x11_test_window(LinuxWindow *w) { return w != NULL ? w->wi
 #endif
 
 #ifdef NATIVE_WINDOW_TEST
+/** Test hook: how many XKB StateNotify events the decoder has handled. */
+int linux_window_x11_test_state_notifies(LinuxWindow *w) { return w != NULL ? w->xkb_state_notifies : 0; }
 /** Test hook: the modifier bits the host would report for the next event. */
 int linux_window_x11_test_mods(LinuxWindow *w) { return w != NULL ? w->mods : 0; }
 /** Test hook: applies a modifier mask as the FocusIn resync would. */

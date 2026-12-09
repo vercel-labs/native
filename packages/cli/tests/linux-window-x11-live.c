@@ -132,8 +132,9 @@ int main(void) {
       linux_window_poll(w, 5, NULL);
       if ((linux_window_x11_test_mods(w) & LINUX_MOD_SHIFT) == 0) cleared = 1;
     }
-    if (!saw || !cleared) {
-      printf("FAIL real StateNotify shift saw=%d cleared=%d\n", saw, cleared);
+    if (!saw || !cleared || linux_window_x11_test_state_notifies(w) == 0) {
+      printf("FAIL real StateNotify shift saw=%d cleared=%d notifies=%d\n", saw, cleared,
+             linux_window_x11_test_state_notifies(w));
       return 1;
     }
     last_text[0] = '\0';
@@ -141,7 +142,7 @@ int main(void) {
     for (int i = 0; i < 5; i++) linux_window_poll(w, 5, NULL);
     if (strcmp(last_text, "a") != 0) { printf("FAIL real release text=%s\n", last_text); return 1; }
     send_key(conn, win, XCB_KEY_RELEASE, 38);
-    printf("ok   real StateNotify shift press/release\n");
+    printf("ok   real StateNotify shift press/release (%d notifies)\n", linux_window_x11_test_state_notifies(w));
   }
 
   // Shift then "a" must produce an uppercase text and the shift modifier.
