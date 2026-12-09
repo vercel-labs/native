@@ -133,18 +133,26 @@ function sourceAt(el: Element, offset: number): TextPosition {
     // text as its own gets the #text child a browser has: Range and Selection read an element's
     // offset as a child index, so a point made against the element's characters would mean
     // something else the moment any code materializes the element (firstChild, textContent).
-    if (node.ownText !== "" && node.pseudoKind === P.PE_NONE) materializeText(node);
-    const ownNode: Node | null = node.ownTextNode;
-    const own = ownNode !== null && node.ownText === "" ? ownNode.ownText : node.ownText;
+    if (node.ownText !== "" && node.pseudoKind === P.PE_NONE) {
+      materializeText(node);
+      // A node materialize makes has no layout text until the next style pass; the point made
+      // in this frame still needs the characters. Resolve the child now, and only when the
+      // element still parents it: ownTextNode is the node a materialize made once, and
+      // textContent replaces that child with a detached former node.
+      for (const kid of node.kids) {
+        if (kid.isTextNode && kid.parentNode === node && kid.layoutText !== kid.ownText) kid.layoutText = kid.ownText;
+      }
+    }
+    const own = node.ownText;
     if (own !== "") {
-      if (ownNode !== null && ownNode.layoutText !== own) ownNode.layoutText = own;
-      if (rest < own.length) return { el: ownNode ?? node, offset: rest };
-      end = { el: ownNode ?? node, offset: own.length };
+      if (rest < own.length) return { el: node, offset: rest };
+      end = { el: node, offset: own.length };
       rest -= own.length;
     }
     for (const kid of node.kids) {
-      if (kid === ownNode) continue;
       if (kid.isTextNode) {
+        // A child textContent detached is not text this element holds now.
+        if (kid.parentNode !== node) continue;
         const text = kid.layoutText;
         if (rest < text.length) return { el: kid, offset: rest };
         end = { el: kid, offset: text.length };
