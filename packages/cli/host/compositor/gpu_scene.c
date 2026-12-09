@@ -1318,6 +1318,10 @@ int gpu_scene_build(GpuScene *s, GpuMetal *gpu, double scale, int pw, int ph, ui
     return 0;
   }
   if (!scene_install_rasters(s, gpu)) return 0;
+  // A test hook for the cancellation paths: a frame that fails after its fallback rasters landed
+  // (an atlas upload or the draw can do that). The textures are cached before the cancel, which
+  // must give them back.
+  if (gpu != NULL && getenv("NATIVE_GPU_RASTER_FAIL_AFTER_INSTALL") != NULL) return 0;
   if (gpu != NULL) {
     for (int kind = 0; kind < 2; kind++) {
       int px = gpu_atlas_pixel_size(kind);
@@ -1353,6 +1357,15 @@ int gpu_scene_build(GpuScene *s, GpuMetal *gpu, double scale, int pw, int ph, ui
   return 1;
 }
 
+/** The fallback cache's size after a frame that cancelled, for the cancel path's tests. */
+static void print_gpu_cache_stats(const char *why) {
+  int entries = 0;
+  size_t bytes = 0;
+  gpu_metal_fallback_stats(g_gpu_metal, &entries, &bytes);
+  fprintf(stderr, "native: gpu_raster_%s: rasters=%lu fallback_entries=%d fallback_bytes=%zu\n",
+          why, g_gpu_scene_rasters, entries, bytes);
+}
+
 int gpu_raster_frame(int target, double scale, int pw, int ph) {
   if (!gpu_raster_on() || pw <= 0 || ph <= 0) return 0;
   CompBackend *b = window_backend();
@@ -1369,17 +1382,22 @@ int gpu_raster_frame(int target, double scale, int pw, int ph) {
   gpu_metal_fallback_begin_frame(g_gpu_metal);
   if (!gpu_scene_build(&g_gpu_scene, g_gpu_metal, scale, pw, ph, g_background)) {
     gpu_metal_cancel_frame(g_gpu_metal);
+    if (gpu_raster_stats()) print_gpu_cache_stats("cancel");
     return 0;
   }
   if (!gpu_metal_draw_scene(g_gpu_metal, &g_gpu_scene, target, pw, ph)) {
     gpu_metal_cancel_frame(g_gpu_metal);
+    if (gpu_raster_stats()) print_gpu_cache_stats("cancel");
     return 0;
   }
   gpu_metal_end_frame(g_gpu_metal);
   gpu_metal_fallback_end_frame(g_gpu_metal);
   if (gpu_raster_stats()) {
-    fprintf(stderr, "native: gpu_raster_scene: fallbacks=%d rasters=%lu\n",
-            g_gpu_scene.fallback_count, g_gpu_scene_rasters);
+    int entries = 0;
+    size_t bytes = 0;
+    gpu_metal_fallback_stats(g_gpu_metal, &entries, &bytes);
+    fprintf(stderr, "native: gpu_raster_scene: fallbacks=%d rasters=%lu fallback_entries=%d fallback_bytes=%zu\n",
+            g_gpu_scene.fallback_count, g_gpu_scene_rasters, entries, bytes);
   }
   return 1;
 }

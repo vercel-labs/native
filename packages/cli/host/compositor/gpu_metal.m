@@ -927,10 +927,34 @@ void gpu_metal_wait_texture(GpuMetal *m, int tex) {
   [m->readers removeObjectForKey:@(tex)];
 }
 
+/** Drops the fallback-cache entries this frame inserted or reused, then evicts the cold ones.
+ *  A cancelled frame submits no command buffer, and begin_frame waited for every earlier frame's
+ *  command buffer, so no GPU work samples any of these textures. Without this, a page whose scene
+ *  keeps cancelling (a keyless canvas or video chunk late in the build) inserts new textures on
+ *  every frame and never reaches end_frame — the only eviction — so the cache grows without
+ *  bound and can exhaust the shared texture slots. */
+void gpu_metal_fallback_cancel_frame(GpuMetal *m) {
+  if (m == NULL) return;
+  for (NSUInteger i = 0; i < m->fbUsed.count;) {
+    if (m->fbUsed[i].unsignedLongLongValue == m->frameSeq) {
+      gpu_fallback_remove(m, i);
+      continue;
+    }
+    i++;
+  }
+  gpu_metal_fallback_end_frame(m);
+}
+
+void gpu_metal_fallback_stats(GpuMetal *m, int *entries, size_t *bytes) {
+  if (entries != NULL) *entries = m == NULL ? 0 : (int)m->fbKey.count;
+  if (bytes != NULL) *bytes = m == NULL ? 0 : m->fbBytes;
+}
+
 void gpu_metal_cancel_frame(GpuMetal *m) {
   if (m == NULL || !m->frameOpen) return;
   m->frameOpen = NO;
   m->lastCommandBuffer = nil;
+  gpu_metal_fallback_cancel_frame(m);
   dispatch_semaphore_signal(m->inFlight);
 }
 

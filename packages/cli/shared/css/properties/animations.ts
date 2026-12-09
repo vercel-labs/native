@@ -166,7 +166,9 @@ function transitionShorthand(value: string, out: Decl[]): string | null {
   for (const layer of splitLayers(value)) {
     let prop = -1; // all
     let dur = 0;
-    let tf = P.TF_EASE;
+    // A layer that names no timing function takes ease as a curve row, not the bare TF_EASE kind:
+    // a bare kind is read back as row id 1, which is whatever curve the page registered first.
+    let tf = animRows.register([P.TF_EASE]);
     let delay = 0;
     let beh = P.TB_NORMAL;
     let times = 0;
@@ -235,7 +237,9 @@ function animationShorthand(value: string, out: Decl[]): string | null {
   for (const layer of splitLayers(value)) {
     let name = -1; // none
     let dur = 0;
-    let tf = P.TF_EASE;
+    // A layer that names no timing function takes ease as a curve row, not the bare TF_EASE kind:
+    // a bare kind is read back as row id 1, which is whatever curve the page registered first.
+    let tf = animRows.register([P.TF_EASE]);
     let delay = 0;
     let iter = 1;
     let dir = P.AD_NORMAL;

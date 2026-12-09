@@ -8,9 +8,10 @@
 // the host is built with zig as well, for the target that link names.
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, statSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
+import { clearToolOutput, ensureBuildRoot, writeBuildFile } from "./build-dir.ts";
 
 export const MACOS = process.platform === "darwin";
 export const WINDOWS = process.platform === "win32";
@@ -91,7 +92,15 @@ export function hostSourceDigest(source: string): string {
 export function windowsSqliteImportLibrary(hostDir: string, buildDir: string): string {
   const def = join(hostDir, "vendor", "winsqlite3.def");
   const lib = join(buildDir, "winsqlite3.a");
-  if (existsSync(lib) && statSync(lib).mtimeMs >= statSync(def).mtimeMs) return lib;
+  // Only a regular file of this build's own is reused: a link planted at the name is removed
+  // itself below, so dlltool writes a file rather than through it.
+  try {
+    const held = lstatSync(lib);
+    if (held.isFile() && held.mtimeMs >= statSync(def).mtimeMs) return lib;
+  } catch {
+    // Nothing usable is there yet; the import library is made below.
+  }
+  clearToolOutput(buildDir, lib);
   const made = spawnSync("zig", ["dlltool", "-d", def, "-l", lib]);
   if (made.error !== undefined || made.status !== 0 || !existsSync(lib)) {
     const why = made.error !== undefined ? made.error.message : `zig dlltool exited ${made.status}`;
@@ -310,6 +319,9 @@ function inlineLocalIncludes(source: string, dir: string): string {
 export function prepareMetalShaders(hostDir: string, buildDir: string,
                                     platform: NodeJS.Platform = process.platform): MetalShaders | null {
   if (platform !== "darwin") return null;
+  // The objects directory is a cache's own and a fresh cache has none: it is made here, and a
+  // link planted at its name is refused rather than written through.
+  ensureBuildRoot(buildDir);
   const shaderPath = join(hostDir, "compositor", "shaders.metal");
   const source = inlineLocalIncludes(readFileSync(shaderPath, "utf8"), join(hostDir, "compositor"));
   const helperPath = join(hostDir, "compositor", "capture-shaders.m");
@@ -339,24 +351,28 @@ export function prepareMetalShaders(hostDir: string, buildDir: string,
       note: precompiled ? "" : "no Metal toolchain was available, so the compositor's shaders were not precompiled",
     };
   }
-  mkdirSync(buildDir, { recursive: true });
   // Both compilers get this file: its includes are already inlined, so a header the build did not
   // precompile still compiles at launch from the source string the header carries.
   const compiledShaderPath = join(buildDir, "shaders-inlined.metal");
-  writeFileSync(compiledShaderPath, source);
+  writeBuildFile(buildDir, compiledShaderPath, source);
   let bytes: Buffer | null = null;
   let note = "";
   if (tools) {
     const air = join(buildDir, "native-metal-shaders.air");
+    // The toolchain writes each output: a link or a directory planted at its name is removed
+    // first, so it writes a file of its own.
+    clearToolOutput(buildDir, air);
     const compiled = spawnSync("xcrun", ["--sdk", "macosx", "metal", ...METAL_TOOLCHAIN_FLAGS, "-c", compiledShaderPath, "-o", air],
                                 { encoding: "utf8" });
     // `metallib` links the AIR the compile step wrote and takes no deployment-target flag: the
     // target is recorded in the AIR by `metal -mmacosx-version-min=14.0` above. The clang-style
     // flag is not a metallib option, and passing it makes the link fail (which would drop this
     // build to the capture path and lose the macOS 14-targeted library).
-    const linked = compiled.status === 0 && !compiled.error
-      ? spawnSync("xcrun", ["--sdk", "macosx", "metallib", air, "-o", metallibPath], { encoding: "utf8" })
-      : compiled;
+    let linked = compiled;
+    if (compiled.status === 0 && !compiled.error) {
+      clearToolOutput(buildDir, metallibPath);
+      linked = spawnSync("xcrun", ["--sdk", "macosx", "metallib", air, "-o", metallibPath], { encoding: "utf8" });
+    }
     if (compiled.status === 0 && linked.status === 0 && !linked.error && existsSync(metallibPath)) {
       const built = readFileSync(metallibPath);
       if (metallibTooNew(built)) {
@@ -374,9 +390,11 @@ export function prepareMetalShaders(hostDir: string, buildDir: string,
     // The Metal compiler is part of every Mac even where its command line tools are not. A small
     // helper compiles the source with it and takes the AIR metallib it writes.
     const helperBin = join(buildDir, "capture-shaders");
+    clearToolOutput(buildDir, helperBin);
     const helper = spawnSync("clang", ["-fobjc-arc", "-O2", "-Wall", "-framework", "Metal", "-framework", "Foundation",
                                        helperPath, "-o", helperBin], { encoding: "utf8" });
     if (helper.status === 0 && !helper.error) {
+      clearToolOutput(buildDir, metallibPath);
       const captured = spawnSync(helperBin, [compiledShaderPath, metallibPath], { encoding: "utf8" });
       if (captured.status === 0 && !captured.error && existsSync(metallibPath)) {
         const capturedBytes = readFileSync(metallibPath);
@@ -398,8 +416,8 @@ export function prepareMetalShaders(hostDir: string, buildDir: string,
     }
   }
   const header = shaderHeader(bytes, source);
-  writeFileSync(headerPath, header);
-  writeFileSync(keyPath, key);
+  writeBuildFile(buildDir, headerPath, header);
+  writeBuildFile(buildDir, keyPath, key);
   return {
     header,
     key: createHash("sha256").update(key).update(header).digest("hex"),
