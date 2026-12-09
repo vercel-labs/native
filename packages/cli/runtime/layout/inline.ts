@@ -440,7 +440,9 @@ function pushWord(style: Node, owner: Node, word: string, out: Piece[], brk = fa
     return;
   }
   if (style.sv[P.P_HYPHENS] === P.HY_NONE) {
-    out.push(new Piece(K_TEXT, style, owner, word.replace(/\u00ad/g, "")));
+    // A word of soft hyphens alone leaves no text: an empty piece would hide the character before it.
+    const text = word.replace(/\u00ad/g, "");
+    if (text !== "") out.push(new Piece(K_TEXT, style, owner, text));
     return;
   }
   // A soft hyphen at either edge of the word has no line to break: the edge is one already.
@@ -1149,8 +1151,12 @@ function balanceSegment(seg: Piece[], avail: number, indent: number): Line[] {
   const natural = breakLines(seg, avail, undefined, indent);
   if (natural.length < 2 || natural.length > 6) return natural;
   // The search reads the same pieces the line breaker wraps: a space `collapseSpaces` drops
-  // across an inline box edge is no break candidate, whatever style the dropped space carries.
-  const even = evenLines(collapseSpaces(seg), avail, indent, natural.length);
+  // across an inline box edge is no break candidate, whatever style the dropped space carries,
+  // and a run that may break inside a word (`word-break: break-all`, `line-break: anywhere`) is
+  // split into its characters, each a place a line may start, as `breakLines` splits it.
+  const pieces = splitWords(collapseSpaces(seg), avail, indent);
+  markRunBoundaryBreaks(pieces);
+  const even = evenLines(pieces, avail, indent, natural.length);
   // Balancing never leaves a block more ragged than it wrapped: a word too wide for a line of
   // its own, or a break the pieces don't offer, keeps the lines as they came.
   return even === null || spread(even) >= spread(natural) ? natural : even;
@@ -1167,6 +1173,21 @@ function spread(lines: Line[]): number {
     if (w > hi) hi = w;
   }
   return hi - lo;
+}
+
+/**
+ * Whether the piece at `i` is an atomic inline a line may start at because the text just before
+ * it, past any inline box edges, lets the line break there.
+ */
+function atomicAfterText(seg: Piece[], i: number): boolean {
+  const p = seg[i];
+  if (p.kind !== K_ATOMIC && p.kind !== K_ATABLE) return false;
+  for (let j = i - 1; j >= 0; j--) {
+    const q = seg[j];
+    if (q.kind === K_OPEN || q.kind === K_CLOSE || q.kind === K_ABS) continue;
+    return q.kind === K_TEXT && q.text !== "" && atomicBoundary(lastCodePoint(q.text));
+  }
+  return false;
 }
 
 /** Whether a piece is a run of spaces, which a line breaks around rather than at. */
@@ -1205,6 +1226,15 @@ function evenLines(seg: Piece[], avail: number, indent: number, count: number): 
     // line breaker places as it breaks the word: those starts are left to the wrapped lines.
     if (prev.kind === K_SHY) continue;
     const space = isSpacePiece(prev.kind) ? prev : null;
+    // A line may also start at an atomic inline that directly follows text: CSS gives that break
+    // as it gives the one after the box, unless the text before the box glues to it, as a word
+    // joiner does. The inline box edges between the two stay with the text, as the line breaker
+    // queues them with it.
+    if (space === null && !seg[i].brk && atomicAfterText(seg, i)) {
+      if (noWrapStyle(seg[i].style)) continue;
+      starts.push(i);
+      continue;
+    }
     if (!seg[i].brk && space === null && prev.kind !== K_ATOMIC && prev.kind !== K_ATABLE) continue;
     // Beside an atomic inline CSS gives the break itself, past UAX #14's own answer — except
     // where the text that starts the line glues to the box, as a word joiner does. The line

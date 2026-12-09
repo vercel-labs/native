@@ -1,5 +1,6 @@
 // unicode-bidi computes to the keyword it was given, does not inherit, and is read and written
-// through the CSSOM; a <bdi> takes `isolate` from the UA sheet, an explicit `inherit` copies the
+// through the CSSOM; the UA sheet isolates a <bdi>, a block element, an <output> and an element
+// with a dir attribute, and gives a <bdo> `isolate-override`, as Chrome's does; an explicit `inherit` copies the
 // parent's value while `unset` returns `normal`, an invalid value is ignored, and `all` leaves the
 // property alone on both an authored declaration and a CSSOM write.
 //   npm test
@@ -11,13 +12,21 @@ import { tmpdir } from "node:os";
 
 const PAGE = `<!doctype html>
 <html><head><title>unicode-bidi</title></head><body>
-<div id="plain">x</div>
+<span id="plain">x</span>
 <bdi id="bdi">x</bdi>
+<div id="block">x</div>
+<p id="para">x</p>
+<span id="dirRtl" dir="rtl">x</span>
+<span id="dirLtr" dir="ltr">x</span>
+<output id="output">x</output>
+<bdo id="bdo">x</bdo>
+<bdo id="bdoDir" dir="rtl">x</bdo>
+<div id="blockAuthored" style="unicode-bidi: normal">x</div>
 <div id="override" style="unicode-bidi: bidi-override">x</div>
 <div id="parent" style="unicode-bidi: plaintext"><span id="child">x</span></div>
 <div id="inheritParent" style="unicode-bidi: plaintext"><span id="inherit" style="unicode-bidi: inherit">x</span></div>
 <div id="unsetParent" style="unicode-bidi: plaintext"><span id="unset" style="unicode-bidi: unset">x</span></div>
-<div id="bad" style="unicode-bidi: sideways">x</div>
+<span id="bad" style="unicode-bidi: sideways">x</span>
 <div id="scripted" style="unicode-bidi: embed">x</div>
 <div id="allAuthored" style="text-transform: uppercase; unicode-bidi: embed; all: initial">x</div>
 <div id="allScripted">x</div>
@@ -29,6 +38,9 @@ const log = (s: string): void => { console.log(s); };
 const value = (id: string): string => getComputedStyle(document.getElementById(id)!).unicodeBidi;
 log("plain " + value("plain"));
 log("bdi " + value("bdi"));
+for (const id of ["block", "para", "dirRtl", "dirLtr", "output", "bdo", "bdoDir", "blockAuthored"]) {
+  log(id + " " + value(id));
+}
 log("override " + value("override"));
 log("child " + value("child"));
 log("inherit " + value("inherit"));
@@ -51,6 +63,16 @@ log("allScripted " + value("allScripted") + " " + getComputedStyle(allScripted).
 const EXPECTED_LOG = [
   "plain normal",
   "bdi isolate",
+  // Chrome's UA sheet isolates a block element, an element with a dir attribute and an <output>
+  // too, and a <bdo> is isolate-override whether or not it carries a dir; an author value wins.
+  "block isolate",
+  "para isolate",
+  "dirRtl isolate",
+  "dirLtr isolate",
+  "output isolate",
+  "bdo isolate-override",
+  "bdoDir isolate-override",
+  "blockAuthored normal",
   "override bidi-override",
   // unicode-bidi is not inherited: a child that doesn't set its own value starts at normal, not
   // at the parent's plaintext.

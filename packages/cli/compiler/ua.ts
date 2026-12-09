@@ -16,6 +16,14 @@ body { display: block; margin: 8px; }
 /* A <bdi> isolates its content from the bidi context around it, as HTML's rendering section has
    it: the element's own direction applies to its text and not to its neighbours'. */
 bdi { unicode-bidi: isolate; }
+/* HTML's rendering section, and Chrome's sheet with it, isolates the flow, grouping and table
+   elements, an <output>, and an element with a dir attribute in the same way; a <bdo> overrides
+   the bidi order of its text inside the isolate, whatever its dir says. */
+address, blockquote, center, div, figure, figcaption, footer, form, header, hr, legend, listing,
+main, p, plaintext, pre, summary, xmp, article, aside, h1, h2, h3, h4, h5, h6, hgroup, nav,
+section, search, table, caption, colgroup, col, thead, tbody, tfoot, tr, td, th, dir, dd, dl, dt,
+menu, ol, ul, li, output, [dir="ltr"], [dir="rtl"], [dir="auto"] { unicode-bidi: isolate; }
+bdo, bdo[dir] { unicode-bidi: isolate-override; }
 head, style, script, link, meta, title, template, noscript, base, basefont, bgsound, area,
 datalist, noembed, noframes, param, rp, frame { display: none; }
 /* The hidden attribute hides an element whose sheet doesn't say otherwise, as HTML's rendering

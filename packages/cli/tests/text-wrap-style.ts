@@ -4,10 +4,13 @@
 //   npm test
 
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { copyFileSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
 import { inflateSync } from "node:zlib";
+
+const FIXTURES = join(dirname(fileURLToPath(import.meta.url)), "fixtures");
 
 interface Image {
   w: number;
@@ -76,9 +79,14 @@ function words(n: number): string {
 }
 
 const PAGE = `<!doctype html>
-<html><head><meta name="native-window" content="width=600, height=1700"><style>
+<html><head><meta name="native-window" content="width=600, height=1950"><style>
 body { margin: 0; font-size: 16px; font-family: Helvetica; line-height: 20px; color: black; }
 .row { width: 200px; }
+/* The rows that measure text against a box use the bundled Inter fixture, so their widths are the
+   same on every platform. */
+@font-face { font-family: "Fixture"; src: url("inter-regular.ttf"); }
+.fx { font-family: Fixture; width: 100px; }
+.ib { display: inline-block; width: 20px; height: 10px; }
 .big { font-size: 40px; line-height: 50px; width: 60px; height: 100px; }
 </style></head><body>
 <div class="row" id="w1">${words(9)}</div>
@@ -101,6 +109,12 @@ body { margin: 0; font-size: 16px; font-family: Helvetica; line-height: 20px; co
 <div class="row" id="m2" style="text-wrap: balance; width: 120px"><span style="white-space: nowrap">aaaa <span style="white-space: normal"> bbbbbb</span></span> <span>ccc</span></div>
 <div class="row" id="m3" style="text-wrap: balance; width: 120px"><span style="text-wrap: nowrap">aaaa <span style="text-wrap: wrap"> bbbbbb</span></span> <span>ccc</span></div>
 <div class="row" id="j1" style="text-wrap: balance; width: 120px"><span>aaaa</span> <span style="display: inline-block; width: 45px; height: 10px"></span>\u2060<span>bbbbbb</span> <span>i</span></div>
+<div class="row fx" id="ba0" style="word-break: break-all"><span>nnnnnnnnnnnnnn</span></div>
+<div class="row fx" id="ba1" style="word-break: break-all; text-wrap: balance"><span>nnnnnnnnnnnnnn</span></div>
+<div class="row fx" id="ai0"><span>nnnnnnn</span><span class="ib"></span><span>nnnnn</span></div>
+<div class="row fx" id="ai1" style="text-wrap: balance"><span>nnnnnnn</span><span class="ib"></span><span>nnnnn</span></div>
+<div class="row fx" id="ai2" style="text-wrap: balance"><span>nnnnnnn</span><span style="hyphens:none">&shy;</span><span class="ib"></span><span>nnnnn</span></div>
+<div class="fx"><span id="qa" style="white-space: nowrap">nnnnnnn</span> <span id="qb" style="white-space: nowrap">nnnnn</span></div>
 <div class="big" id="h1" style="hyphens: manual">hy&#173;phen</div>
 <div class="big" id="h2" style="hyphens: none">hy&#173;phen</div>
 <div class="big" id="h3" style="hyphens: auto">hy&#173;phen</div>
@@ -151,6 +165,34 @@ requestAnimationFrame(() => {
       const cs = getComputedStyle(box(id));
       out.push("t" + id + "=" + cs.textWrap + "|" + cs.hyphens + "|" + cs.whiteSpace);
     }
+    // The measured rows group their children's rects by the 20px line box their middle falls in,
+    // since an inline-block and the text beside it don't share a top.
+    for (const id of ["ba0", "ba1", "ai0", "ai1", "ai2"]) {
+      const el = box(id);
+      const top = el.getBoundingClientRect().top;
+      const spans: number[][] = [];
+      for (let i = 0; i < el.children.length; i++) {
+        for (const r of el.children[i].getClientRects()) {
+          if (r.width < 0.01) continue;
+          const k = Math.floor((r.top + r.height / 2 - top) / 20);
+          while (spans.length <= k) spans.push([]);
+          spans[k].push(r.left, r.right);
+        }
+      }
+      const parts: string[] = [];
+      for (const sp of spans) {
+        if (sp.length === 0) continue;
+        let lo = sp[0];
+        let hi = sp[0];
+        for (const v of sp) {
+          if (v < lo) lo = v;
+          if (v > hi) hi = v;
+        }
+        parts.push((sp.length / 2) + ":" + (hi - lo).toFixed(1));
+      }
+      out.push(id + "=" + parts.join(","));
+    }
+    for (const id of ["qa", "qb"]) out.push(id + "=" + box(id).getBoundingClientRect().width.toFixed(1));
     // A word joiner adds no width, so a box and the text it joins sit side by side only when the
     // line break was not taken there: one non-empty rect per child, as left/right/top.
     for (const id of ["j1"]) {
@@ -180,6 +222,7 @@ function check(name: string, ok: boolean, detail = ""): void {
 const dir = mkdtempSync(join(tmpdir(), "native-wrap-"));
 writeFileSync(join(dir, "index.html"), PAGE);
 writeFileSync(join(dir, "app.ts"), SCRIPT);
+copyFileSync(join(FIXTURES, "inter-regular.ttf"), join(dir, "inter-regular.ttf"));
 const exe = join(dir, "app");
 const b = spawnSync("node", ["compiler/cli.ts", "build", dir, "-o", exe], { encoding: "utf8" });
 if (b.status !== 0) throw new Error(`build failed\n${b.stderr}`);
@@ -322,6 +365,32 @@ const j1Rects = childRects("j1");
 check("balance does not break at a word joiner beside an atomic inline",
   j1Rects.length === 4 && j1Rects[1][0] < 0.5 && Math.abs(j1Rects[2][0] - j1Rects[1][1]) < 0.5,
   j1Rects.map((r) => r.map((v) => v.toFixed(0)).join(":")).join(" | "));
+
+// `word-break: break-all` lets a line start at any character, so a balanced block of one long
+// word is cut where the two lines come out even, not where the first line runs out.
+check("balance evens out a word broken by word-break: break-all",
+  lines("ba1").length === 2 && lines("ba0").length === 2 &&
+  spread(lines("ba1")) < spread(lines("ba0")) / 2 && spread(lines("ba1")) < 20,
+  `balanced ${lines("ba1").map((l) => l.width.toFixed(0)).join("/")}, wrapped ${lines("ba0").map((l) => l.width.toFixed(0)).join("/")}`);
+// A line may break before an atomic inline that directly follows text: the 20px box moves down
+// to the word after it when that evens the lines out, so a block that wraps as text + box / text
+// (80/50 or so in its 100px) balances to text / box + text (60/70 or so).
+const qa = Number(logged["qa"] ?? "0");
+const qb = Number(logged["qb"] ?? "0");
+check("a wrapped block keeps the box beside the text before it",
+  lines("ai0").length === 2 && Math.abs(lines("ai0")[0].width - (qa + 20)) < 1 &&
+  Math.abs(lines("ai0")[1].width - qb) < 1,
+  `${lines("ai0").map((l) => l.width.toFixed(1)).join("/")} for text ${qa}px, box 20px, text ${qb}px`);
+check("balance breaks before an atomic inline that directly follows text",
+  lines("ai1").length === 2 && Math.abs(lines("ai1")[0].width - qa) < 1 &&
+  Math.abs(lines("ai1")[1].width - (20 + qb)) < 1,
+  `${lines("ai1").map((l) => l.width.toFixed(1)).join("/")} for text ${qa}px, box 20px, text ${qb}px`);
+// A soft hyphen that `hyphens: none` takes out leaves no text behind, so the break before the box
+// stands as it does without it.
+check("balance breaks before an atomic inline after a soft hyphen hyphens: none takes out",
+  lines("ai2").length === 2 && Math.abs(lines("ai2")[0].width - qa) < 1 &&
+  Math.abs(lines("ai2")[1].width - (20 + qb)) < 1,
+  `${lines("ai2").map((l) => l.width.toFixed(1)).join("/")} for text ${qa}px, box 20px, text ${qb}px`);
 
 check("a soft hyphen breaks the word when the line runs out",
   secondLine("h1"), "no second line");
