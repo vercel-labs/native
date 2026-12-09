@@ -159,7 +159,7 @@ input[type=hidden] { display: none !important; }
 /* A select shows its chosen option's label in a field of its own, sized to its widest option; the
    options themselves are only drawn in the menulist it opens, so the tree's boxes are out of the way. */
 select {
-  display: inline-block; box-sizing: border-box; padding: 1px 3px; border: 1px solid #767676;
+  display: inline-block; box-sizing: border-box; padding: 1px 0; border: 1px solid #767676;
   background: #fff; font-family: Arial; font-size: 13.33px; color: #000; overflow: clip;
 }
 select:is([multiple], [size]) { overflow: auto; padding: 0; }

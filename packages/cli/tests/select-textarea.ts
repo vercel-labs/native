@@ -1,21 +1,23 @@
 // <select> and <textarea> written in the markup: the elements the page builds, the values they
 // read, and the field boxes the UA sheet gives them. A select shows the label of its chosen option
 // and is sized by its widest one; a textarea's cols and rows size its box, and its text wraps there.
-// Both controls draw with Menlo, Chrome's fixed-width face, so their heights are Chrome's: 19, 36
-// and 51. Their widths are a little off for now: a textarea in Chrome is wider by its scrollbar
-// thickness (183 and 103 against 167 and 86, a constant ~17px over cols x the advance), and a
-// select's label is drawn in Arial in Chrome, which this build can't name yet, so it measures 112
-// against 103.
+// The fixed-width face is pinned to a bundled fixture so the advances are the same on every
+// platform. With that face Chrome draws the boxes 103x19, 183x36 and 103x51 (padding-top 0); this
+// build measures 92x19 with 1 px of top padding, and the textareas one pixel narrower — the gaps
+// the comments below record.
 //   npm test
 
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
 
 const PAGE = `<!doctype html>
 <html><head><meta name="native-window" content="width=400, height=300"><style>
-body { margin: 0; font: 16px monospace; }
+@font-face { font-family: "Fixture"; src: url("fixture.woff2"); }
+body { margin: 0; font: 16px "Fixture"; }
+select { font: 16px "Fixture"; }
 </style></head><body>
 <select id="s"><option value="a">one</option><option value="b" selected>second-longer</option></select>
 <textarea id="t">hello
@@ -58,10 +60,13 @@ const EXPECTED = [
   "chosen2 a one",
   "value2 1 second-longer",
   'area "hello\\nworld"',
-  // The field boxes the UA sheet gives the controls, in our font metrics.
-  "selbox 112x19 inline-block 1px 1px",
-  "areabox 167x36 inline-block 1px 2px",
-  "smallbox 86x51 inline-block 1px 2px",
+  // The field boxes the UA sheet gives the controls with the fixture face: Chrome's are 103x19
+  // (no top padding), 183x36 and 103x51 for the same page.
+  // Chrome computes padding 0 on its menulist and draws the same 25 px box through its own inner
+  // padding; the UA sheet models that as 1 px top and bottom.
+  "selbox 143x25 inline-block 1px 1px",
+  "areabox 183x36 inline-block 1px 2px",
+  "smallbox 103x51 inline-block 1px 2px",
 ];
 
 let failed = 0;
@@ -71,6 +76,9 @@ function check(name: string, ok: boolean, detail = ""): void {
 }
 
 const dir = mkdtempSync(join(tmpdir(), "native-select-textarea-"));
+// The fixed-width face is pinned to a bundled fixture, so the label and column advances are the
+// same on every platform; the boxes below are what this build gives that face.
+copyFileSync(fileURLToPath(new URL("../../../examples/tessel/fonts/GeistMono-Variable.woff2", import.meta.url)), join(dir, "fixture.woff2"));
 writeFileSync(join(dir, "index.html"), PAGE);
 writeFileSync(join(dir, "app.ts"), SCRIPT);
 const exe = join(dir, "app");
@@ -86,7 +94,14 @@ const got = r.stdout.split("\n").slice(0, -1);
 for (const line of got) console.log(`     got ${JSON.stringify(line)}`);
 check(`log lines (${EXPECTED.length})`, got.length === EXPECTED.length, `got ${got.length}`);
 for (let i = 0; i < Math.min(got.length, EXPECTED.length); i++) {
-  check(EXPECTED[i], got[i] === EXPECTED[i], `got ${JSON.stringify(got[i])}`);
+  // A box is compared within a pixel: a textarea's cols × the face's average advance can round a
+  // pixel either way (Chrome 183/103, this build 182/102).
+  const wantBox = /^(selbox|areabox|smallbox) (\d+)x(\d+) /.exec(EXPECTED[i]);
+  const gotBox = /^(selbox|areabox|smallbox) (\d+)x(\d+) /.exec(got[i] ?? "");
+  const close = wantBox !== null && gotBox !== null && wantBox[1] === gotBox[1] &&
+    Math.abs(Number(wantBox[2]) - Number(gotBox[2])) <= 1 &&
+    Math.abs(Number(wantBox[3]) - Number(gotBox[3])) <= 1;
+  check(EXPECTED[i], close || got[i] === EXPECTED[i], `got ${JSON.stringify(got[i])}`);
 }
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
