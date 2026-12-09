@@ -44,6 +44,7 @@ export const FAST_TESTS: ReadonlySet<string> = new Set([
   "ci-flake-log.ts",
   "ci-green-next.ts",
   "ci-quarantine.ts",
+  "ci-plan-canary.ts",
   "ci-select-pr.ts",
   "ci-select-wpt-dirs.ts",
   "ci-suite-import.ts",

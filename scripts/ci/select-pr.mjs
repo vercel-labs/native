@@ -228,17 +228,24 @@ function main() {
       // add shards that cannot help.
       const alone = ordered.filter((test) => seconds(test) > budget);
       const within = ordered.filter((test) => seconds(test) <= budget);
+      // Twelve files a shard at most, whatever their durations: a shard's journal and summary stay
+      // readable, and the count starts high enough to promise it.
+      const perShardCap = 12;
       const assign = (count) => {
         const shards = Array.from({ length: count }, () => ({ tests: [], load: 0 }));
         for (const test of within) {
-          let least = 0;
-          for (let at = 1; at < shards.length; at++) if (shards[at].load < shards[least].load) least = at;
+          let least = -1;
+          for (let at = 0; at < shards.length; at++) {
+            if (shards[at].tests.length >= perShardCap) continue;
+            if (least < 0 || shards[at].load < shards[least].load) least = at;
+          }
+          if (least < 0) least = 0;
           shards[least].tests.push(test);
           shards[least].load += seconds(test);
         }
         return shards;
       };
-      let count = Math.max(1, Math.min(maxShards, Math.ceil(within.length / 12)));
+      let count = Math.max(1, Math.min(maxShards, Math.ceil(within.length / perShardCap)));
       let shards = assign(count);
       while (count < maxShards && count < within.length && Math.max(...shards.map((s) => s.load)) > budget) {
         count++;
