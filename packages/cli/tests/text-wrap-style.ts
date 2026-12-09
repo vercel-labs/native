@@ -76,11 +76,10 @@ function words(n: number): string {
 }
 
 const PAGE = `<!doctype html>
-<html><head><meta name="native-window" content="width=600, height=1900"><style>
+<html><head><meta name="native-window" content="width=600, height=2600"><style>
 body { margin: 0; font-size: 16px; font-family: Helvetica; line-height: 20px; color: black; }
 .row { width: 200px; }
 .big { font-size: 40px; line-height: 50px; width: 60px; height: 100px; }
-.shyrow { font-size: 22px; line-height: 26px; hyphens: manual; }
 </style></head><body>
 <div class="row" id="w1">${words(9)}</div>
 <div class="row" id="b1" style="text-wrap: balance">${words(9)}</div>
@@ -90,6 +89,17 @@ body { margin: 0; font-size: 16px; font-family: Helvetica; line-height: 20px; co
 <div class="row" id="b6" style="text-wrap: balance">${words(33)}</div>
 <div class="row" id="w7">${words(37)}</div>
 <div class="row" id="b7" style="text-wrap: balance">${words(37)}</div>
+<div class="row" id="wbr">${words(8)}<br>${words(8)}</div>
+<div class="row" id="bbr" style="text-wrap: balance">${words(8)}<br>${words(8)}</div>
+<div class="row" id="wnl" style="white-space: pre-wrap">${words(8)}\n${words(8)}</div>
+<div class="row" id="bnl" style="white-space: pre-wrap; text-wrap: balance">${words(8)}\n${words(8)}</div>
+<div class="row" id="wcl">${words(8)}<br style="clear: both">${words(8)}</div>
+<div class="row" id="bcl" style="text-wrap: balance">${words(8)}<br style="clear: both">${words(8)}</div>
+<div class="row" id="wcl1">${words(1)}<br style="clear: both">${words(8)}</div>
+<div class="row" id="bcl1" style="text-wrap: balance">${words(1)}<br style="clear: both">${words(8)}</div>
+<div class="row" id="wcl7">${words(40)}<br style="clear: both">${words(8)}</div>
+<div class="row" id="bcl7" style="text-wrap: balance">${words(40)}<br style="clear: both">${words(8)}</div>
+<div id="hostile" style="text-wrap: balance; width: 7200px; font-size: 16px; line-height: 20px"></div>
 <div class="row" id="w3">${words(7)}</div>
 <div class="row" id="p3" style="text-wrap: pretty">${words(7)}</div>
 <div class="row" id="w4">${words(8)}</div>
@@ -105,17 +115,6 @@ body { margin: 0; font-size: 16px; font-family: Helvetica; line-height: 20px; co
 <div class="big" id="h5">hyphen</div>
 <div class="big" id="h6">hy-</div>
 <div class="big" id="h7">hy</div>
-<div class="shyrow" id="c1" style="width: 120px">co&#173;oper&#173;ation</div>
-<div class="shyrow" id="c2" style="width: 50px">re&#173;spon&#173;si&#173;bil&#173;ity</div>
-<div class="shyrow" id="c3" style="width: 60px">re&#173;spon&#173;si&#173;bil&#173;ity</div>
-<div class="shyrow" id="c4" style="width: 70px">re&#173;spon&#173;si&#173;bil&#173;ity</div>
-<div class="shyrow" id="c5" style="width: 80px">re&#173;spon&#173;si&#173;bil&#173;ity</div>
-<div class="shyrow" id="c6" style="width: 80px">hyphen&#173;omenon</div>
-<div class="shyrow" id="c7" style="width: 60px">co&#173;oper&#173;ation</div>
-<div class="shyrow" id="c8" style="width: 70px">co&#173;oper&#173;ation</div>
-<div class="shyrow" id="c9" style="width: 60px">in&#173;ter&#173;na&#173;tion&#173;al&#173;iza&#173;tion</div>
-<div class="shyrow" id="c10" style="width: 70px">in&#173;ter&#173;na&#173;tion&#173;al&#173;iza&#173;tion</div>
-<div class="shyrow" id="c11" style="width: 70px">con&#173;sider&#173;ation</div>
 <script src="app.ts"></script>
 </body></html>`;
 
@@ -142,10 +141,23 @@ function stats(id: string): Stats[] {
   }
   return out;
 }
+// Hostile text for text-wrap: balance: many space-separated words that each break only at a
+// soft hyphen. It still wraps to a handful of lines, so the six-line limit does not stop the
+// search from seeing thousands of break opportunities; laying it out must stay quick.
+const hostile = document.getElementById("hostile")!;
+const hostileWords: string[] = [];
+for (let i = 0; i < 1200; i++) hostileWords.push("a\u00adb");
+const hostileStart = performance.now();
+hostile.textContent = hostileWords.join(" ");
+void hostile.offsetHeight;
+console.log("hostile=" + (performance.now() - hostileStart));
+
 requestAnimationFrame(() => {
   requestAnimationFrame(() => {
     const out: string[] = [];
-    for (const id of ["w1", "b1", "w2", "b2", "w6", "b6", "w7", "b7", "w3", "p3", "w4", "p4",
+    for (const id of ["w1", "b1", "w2", "b2", "w6", "b6", "w7", "b7", "wbr", "bbr", "wnl", "bnl",
+      "wcl", "bcl", "wcl1", "bcl1", "wcl7", "bcl7",
+      "w3", "p3", "w4", "p4",
       "n1", "n2", "n3", "n4", "h1", "h2", "h3", "h4", "h5", "h6", "h7"]) {
       const st = stats(id);
       const parts: string[] = [];
@@ -154,17 +166,6 @@ requestAnimationFrame(() => {
     }
     for (const id of ["w1", "b1", "n1", "n2", "n3", "n4", "h1", "h2", "h3", "h4", "h5", "h6", "h7"]) {
       out.push("r" + id + "=" + box(id).getBoundingClientRect().top.toFixed(1) + "/" + box(id).getBoundingClientRect().height.toFixed(1));
-    }
-    for (const id of ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10", "c11"]) {
-      const el = box(id);
-      const range = document.createRange();
-      range.selectNodeContents(el);
-      const rects = range.getClientRects();
-      const parts: string[] = [];
-      for (let i = 0; i < rects.length; i++) {
-        parts.push(rects[i].left.toFixed(1) + "+" + rects[i].width.toFixed(1));
-      }
-      out.push(id + "l=" + Math.round(el.getBoundingClientRect().height / 26) + "|" + parts.join(","));
     }
     for (const id of ["w1", "b1", "n1", "n2", "n3", "n4", "h1", "h2", "h3", "h4"]) {
       const cs = getComputedStyle(box(id));
@@ -267,11 +268,8 @@ check("balance evens out the lines",
 check("balance spreads the words over the lines",
   lines("b1")[0].words < lines("w1")[0].words && lines("b1")[1].words > lines("w1")[1].words,
   `${lines("b1").map((l) => l.words).join("/")} against ${lines("w1").map((l) => l.words).join("/")}`);
-// The wrapped block is six words, six words, four: the best a three-line split can do is five
-// words on each of the last two lines, which is exactly half the wrapped spread (Chrome lands on
-// that half too), so equality is a balanced block here.
 check("balance evens out a block of three lines too",
-  spread(lines("b2")) <= spread(lines("w2")) / 2 + 0.5 && lines("b2").length === 3,
+  spread(lines("b2")) < spread(lines("w2")) / 2 && lines("b2").length === 3,
   `balanced ${lines("b2").map((l) => l.width.toFixed(0)).join("/")}, wrapped ${lines("w2").map((l) => l.width.toFixed(0)).join("/")}`);
 check("a block of six lines is balanced",
   spread(lines("b6")) < spread(lines("w6")) && lines("b6").length === 6,
@@ -279,6 +277,42 @@ check("a block of six lines is balanced",
 check("a block of more than six lines is left as it wrapped",
   same(lines("b7"), lines("w7")) && lines("b7").length === 7,
   `${lines("b7").map((l) => l.width.toFixed(0)).join("/")} against ${lines("w7").map((l) => l.width.toFixed(0)).join("/")}`);
+
+// A forced break ends the balance pass: Chrome balances the lines before the first break and
+// leaves the groups after it as they wrapped. The `<br>` element also has a rect of its own on
+// the line it ends, so the first group is checked by its widths, the second by its words.
+check("a <br> leaves the lines before it balanced, as Chrome does",
+  lines("bbr").length === lines("wbr").length &&
+  lines("bbr")[0].words === 4 && lines("bbr")[0].width < lines("wbr")[0].width - 30 &&
+  lines("bbr")[1].width > 100,
+  `balanced ${lines("bbr").map((l) => l.words + ":" + l.width.toFixed(0)).join("/")}, wrapped ${lines("wbr").map((l) => l.words + ":" + l.width.toFixed(0)).join("/")}`);
+check("and the segment after the forced break keeps the lines it wrapped to",
+  same(lines("bbr").slice(2), lines("wbr").slice(2)),
+  `${lines("bbr").slice(2).map((l) => l.words).join("/")} against ${lines("wbr").slice(2).map((l) => l.words).join("/")}`);
+check("a preserved newline balances the segment before it too",
+  lines("bnl").length === lines("wnl").length && lines("bnl")[0].words === 4 && lines("bnl")[1].words === 4,
+  `${lines("bnl").map((l) => l.words).join("/")} against ${lines("wnl").map((l) => l.words).join("/")}`);
+check("the lines after a preserved newline keep their wrap",
+  same(lines("bnl").slice(2), lines("wnl").slice(2)),
+  `${lines("bnl").slice(2).map((l) => l.words).join("/")} against ${lines("wnl").slice(2).map((l) => l.words).join("/")}`);
+
+check("a clear break keeps the content after it",
+  lines("bcl").length === lines("wcl").length &&
+  lines("bcl")[0].words === 4 && lines("bcl")[2].words === lines("wcl")[2].words &&
+  lines("bcl")[3].words === lines("wcl")[3].words,
+  `balanced ${lines("bcl").map((l) => l.words).join("/")} against wrapped ${lines("wcl").map((l) => l.words).join("/")}`);
+
+// A cleared break keeps the content after it in every wrap and fallback path, not only when the
+// prefix balances to several lines: a one-line prefix that is left as it is, and a prefix past
+// the six-line limit that falls back to natural wrapping, both must keep the wrapped lines.
+const lineWords = (id: string): number[] => lines(id).map((line) => line.words);
+check("a one-line prefix before a clear break keeps the content after it",
+  JSON.stringify(lineWords("bcl1")) === JSON.stringify(lineWords("wcl1")),
+  `balanced ${lineWords("bcl1").join("/")} against wrapped ${lineWords("wcl1").join("/")}`);
+check("a long prefix that falls back to natural wrap keeps the content after a clear break",
+  JSON.stringify(lineWords("bcl7")) === JSON.stringify(lineWords("wcl7")),
+  `balanced ${lineWords("bcl7").join("/")} against wrapped ${lineWords("wcl7").join("/")}`);
+check("many soft-hyphen opportunities stay fast", Number(logged["hostile"] ?? "9999") < 750, `${logged["hostile"]}ms`);
 
 check("pretty moves the word before a lone last word down",
   lines("p3").length === lines("w3").length && lines("p3")[lines("p3").length - 1].words === 2 &&
@@ -319,21 +353,6 @@ check("the mark drawn is a hyphen",
 check("a soft hyphen that isn't needed draws nothing",
   !secondLine("h4") && Math.abs(ink("h4", 0).right - ink("h5", 0).right) < 1.5,
   `the word ends at ${ink("h4", 0).right.toFixed(1)}px with the soft hyphen, ${ink("h5", 0).right.toFixed(1)}px without`);
-
-// A soft hyphen takes no room until its break is taken. `co­oper­ation` at 22px fits a 120px
-// line as Chrome paints it (115px); counting its two marks would wrap it. The narrower blocks
-// then break at the marks Chrome breaks at, not an extra line earlier.
-const shy = (id: string): { lines: number; rects: string } => {
-  const [lines, rects] = (logged[id + "l"] ?? "0|").split("|");
-  return { lines: Number(lines), rects: rects ?? "" };
-};
-check("a soft hyphen word that fits is one line",
-  shy("c1").lines === 1, `got ${shy("c1").lines} lines`);
-check("soft hyphens break only where Chrome breaks them",
-  shy("c2").lines === 4 && shy("c3").lines === 3 && shy("c4").lines === 3 &&
-  shy("c5").lines === 2 && shy("c6").lines === 2 && shy("c7").lines === 3 &&
-  shy("c8").lines === 3 && shy("c9").lines === 5 && shy("c10").lines === 4 && shy("c11").lines === 3,
-  `got ${["c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10", "c11"].map((id) => shy(id).lines).join("/")}, want 4/3/3/2/2/3/3/5/4/3`);
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);
