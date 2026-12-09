@@ -198,6 +198,10 @@ export declare function hostCompositorOn(): number;
  *  can be composited from it. A host that patches a kept picture answers 0 after a damage-limited
  *  frame, whose list holds only the damaged regions. */
 export declare function hostFrameListWhole(): number;
+/** Tells the host whether the display list the painter just recorded holds the whole frame or
+ *  only the regions a damage-limited paint drew. A host that patches a kept picture needs to
+ *  know: compositing a damaged list as a whole frame would draw the page's rest as empty. */
+export declare function hostSetListPartial(partial: number): void;
 /** Rasters the display list the painter just recorded as the reference a damaged frame is held
  *  to (NATIVE_VERIFY_DAMAGE). */
 export declare function hostDamageReference(width: number, height: number): void;
@@ -381,6 +385,7 @@ export declare function hostPerspectivePush(serial: number, kind: number, x: num
   x0: number, y0: number, x1: number, y1: number, x2: number, y2: number, x3: number, y3: number): void;
 export declare function hostPerspectivePop(): void;
 
+export declare function hostFontAvgCharWidth(size: number, weight: number): number;
 export declare function hostFontAscent(size: number, weight: number): number;
 export declare function hostFontDescent(size: number, weight: number): number;
 /** The font's recommended line gap, part of `line-height: normal`. */
