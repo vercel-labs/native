@@ -119,6 +119,9 @@ int gpu_scene_build(GpuScene *scene, GPU_METAL_PTR gpu, double scale, int pw, in
  *  or -1 for the window's drawable. Answers 1 when the GPU drew the frame, 0 when the frame must
  *  take the existing replay (a walk failure, a keyless fallback, or no Metal backend). */
 int gpu_raster_frame(int target, double scale, int pw, int ph);
+/** The same frame, drawn straight into a presenter stage texture (void * to an id<MTLTexture>):
+ *  the picture the window shows and a damaged frame patches, with no full-surface copy. */
+int gpu_raster_frame_stage(void *texture, double scale, int pw, int ph);
 /** Reads the last GPU frame drawn into `target` back as straight RGBA8, rows top down. */
 int gpu_raster_readback(int target, unsigned char *out, int stride);
 /** Releases the rasterizer's Metal state and scene buffers (window close, process exit). */

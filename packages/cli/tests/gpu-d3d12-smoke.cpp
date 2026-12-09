@@ -228,9 +228,25 @@ int main(int argc, char **argv) {
   }
 
   gpu_d3d12_offscreen_destroy(target);
-  if (hwnd != NULL) DestroyWindow(hwnd);
+
+  // Shut down immediately after a submitted frame. The offscreen destroy above waited the ring,
+  // so this frame is still in flight when shutdown begins: the device must wait for it rather
+  // than release the swap chain's buffers or a frame slot's allocator the GPU is still reading.
+  if (hwnd != NULL) {
+    RECT client;
+    GetClientRect(hwnd, &client);
+    const int w = client.right - client.left;
+    const int h = client.bottom - client.top;
+    int submitted = 0;
+    if (gpu_d3d12_begin(-1, w, h)) {
+      gpu_d3d12_clear(0x336699ffu);
+      submitted = gpu_d3d12_end(1);
+    }
+    check("a frame is submitted immediately before shutdown", submitted);
+  }
   gpu_d3d12_shutdown();
   check("shutdown releases the device", !gpu_d3d12_ready());
+  if (hwnd != NULL) DestroyWindow(hwnd);
 
   if (g_failures == 0) std::printf("\nall passed\n");
   else std::printf("\n%d failed\n", g_failures);

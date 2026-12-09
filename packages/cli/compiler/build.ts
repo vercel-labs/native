@@ -1192,12 +1192,22 @@ function installJsxRuntime(appDir: string, srcOut: string, vendored: Vendored, j
   const functions = (subpath === "jsx-dev-runtime" ? ["jsxDEV"] : ["jsx", "jsxs"]).filter((name) =>
     new RegExp(`\\bfunction\\s+${name}\\b`).test(declared),
   );
+  // A declared function with type parameters keeps its declared type as a value: forwarding its
+  // generics through a wrapper isn't expressible without copying them, and `Parameters<typeof f>`
+  // erases them (preact's `jsx<P>` became `ComponentType<unknown>`). A non-generic one is wrapped
+  // with the declared parameters, so a call the contract allows still type-checks.
   const typed = functions.flatMap((name) => {
+    const imports = [
+      `import { ${name} as _${name} } from ${JSON.stringify(importPath(dir, copy))};`,
+      `import type { ${name} as _${name}Declared } from ${JSON.stringify(typesSpecifier(dir, types))};`,
+    ];
+    if (new RegExp(`\\bfunction\\s+${name}\\s*<`).test(declared)) {
+      return [...imports, `export const ${name}: typeof _${name}Declared = _${name} as any;`];
+    }
     const parameters = declaredParameters(declared, name);
     const params = parameters.map((_, i) => `p${i}`);
     return [
-      `import { ${name} as _${name} } from ${JSON.stringify(importPath(dir, copy))};`,
-      `import type { ${name} as _${name}Declared } from ${JSON.stringify(typesSpecifier(dir, types))};`,
+      ...imports,
       `export function ${name}(`,
       ...parameters.map(
         (parameter, i) =>
@@ -2794,6 +2804,12 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   // false whatever the build is, so every app ships the development build — larger, and slower to
   // start — and React's development build fails at run time on scriptc 0.4.15.
   scArgs.push("--define", nodeEnvDefine(dev));
+  // Every app program carries the SDK runtime, whose API boundaries take untyped values by design
+  // (a sequence<>, an attribute of any type, an event's init dictionary). scriptc's advisory that
+  // likely-hot functions use untyped values therefore names the runtime in every app build, which
+  // the app's author cannot act on; `scriptc coverage --explain-dynamic` still lists those
+  // functions for us.
+  scArgs.push("--no-dynamic-tier-warning");
   // A dev build compiles at -O0 with scriptc's cached object shards: faster to rebuild, and it
   // leaves breakpoints in the executable. A release build ships without the symbol and debug
   // tables the linker keeps by default, which no app needs at run time: they are a tenth of a

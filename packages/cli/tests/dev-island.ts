@@ -33,6 +33,7 @@ const original = readFileSync(appFile, "utf8");
 
 const lines: string[] = [];
 const dev: ChildProcess = spawn(process.execPath, [CLI, "dev", appDir], {
+  env: { ...process.env, NATIVE_DEV_TRACE: "1" },
   stdio: ["ignore", "pipe", "pipe"],
 });
 for (const stream of [dev.stdout, dev.stderr]) {
@@ -82,8 +83,11 @@ function hostPid(): number {
   return hostPidOf(dev.pid);
 }
 
-// The first run on a machine builds the dev host, which compiles the whole SDK runtime.
-const started = await waitFor("app started", 600_000);
+// The first run on a machine builds the dev host, which compiles the whole SDK runtime: the
+// cache the unit lane restores is keyed by the runtime's sources, so a pull request that changes
+// any of them builds it from scratch here. Fifteen minutes leaves room for a cold four-core
+// runner; a warm host starts the app in seconds.
+const started = await waitFor("app started", 900_000);
 check("the app's scripts ran in the host", started, lines.slice(-6).join(" | "));
 check("the click reached the page", await waitFor("out clicked true true", 5000));
 const pid = hostPid();
@@ -101,6 +105,17 @@ const timed = await waitFor("reloaded scripts in", 500, before);
 const reload = lines.filter((line) => line.includes("reloaded scripts in")).at(-1) ?? "";
 check("the dev command timed the reload", timed && /reloaded scripts in \d+ms/.test(reload), reload);
 check("the host was not relaunched", hostPid() === pid);
+
+// NATIVE_DEV_TRACE: every stage of the reload prints, timed from the edit, in the order it ran.
+const traced = lines.slice(before).filter((line) => line.includes("dev trace:"));
+const stages = ["queued", "flush-start", "openApp", "bundle", "token-written", "ack"];
+const positions = stages.map((stage) => traced.findIndex((line) => line.includes(`dev trace: ${stage} `)));
+check("each reload stage prints", positions.every((position) => position >= 0), traced.join(" | "));
+check("the reload stages print in order",
+  positions.every((position, i) => i === 0 || position > (positions[i - 1] ?? -1)), traced.join(" | "));
+check("the host says when it applied the reload",
+  traced.some((line) => line.includes("dev trace: reload-start ")) &&
+  traced.some((line) => line.includes("dev trace: reload-done ")), traced.join(" | "));
 
 // The interval the last bundle started is cleared: the new page counts from one, once.
 const tickStart = lines.length;

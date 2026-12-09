@@ -23,6 +23,8 @@ const PAGE = `<!doctype html>
 #h2:has(input:checked) { color: rgb(8, 8, 8); }
 #e1:has(:empty) { color: rgb(7, 7, 7); }
 #e2 div:empty { color: rgb(6, 6, 6); }
+#n1 span:nth-child(1 of :empty) { color: rgb(0, 128, 0); }
+#n3 span:nth-child(1 of :has(:empty)) { color: rgb(0, 128, 0); }
 </style></head><body>
 <div id="l1">
   <p>a</p><p class="x">b</p><p class="x">c</p><p class="x">d</p>
@@ -41,6 +43,8 @@ const PAGE = `<!doctype html>
 <div id="h2"><input id="cb" type="checkbox"></div>
 <div id="e1"><span id="ec"></span></div>
 <div id="e2"><div id="ed"></div></div>
+<div id="n1"><span id="n1a"></span><span id="n1b"></span><span id="n1c">x</span></div>
+<div id="n3"><span id="n3a"><i id="n3d"></i></span><span id="n3b"><i></i></span></div>
 <script>
 function color(id: string): string {
   return getComputedStyle(document.getElementById(id)!).color;
@@ -61,6 +65,22 @@ function l1marks(): string {
   }
   return out;
 }
+function n1marks(): string {
+  let out = "";
+  for (const id of ["n1a", "n1b"]) {
+    const c = getComputedStyle(document.getElementById(id)!).color;
+    out += c === "rgb(0, 128, 0)" ? "G" : "-";
+  }
+  return out;
+}
+function n3marks(): string {
+  let out = "";
+  for (const id of ["n3a", "n3b"]) {
+    const c = getComputedStyle(document.getElementById(id)!).color;
+    out += c === "rgb(0, 128, 0)" ? "G" : "-";
+  }
+  return out;
+}
 const l2ids = ["s1", "s2", "s3", "s4", "s5"];
 const l3ids = ["q1", "q2", "q3", "q4", "q5", "q6"];
 console.log("l1 initial=" + l1marks());
@@ -69,6 +89,7 @@ console.log("l3 initial=" + marks(l3ids));
 console.log("h1 static=" + getComputedStyle(document.getElementById("h1")!).color);
 console.log("h2 checked=" + getComputedStyle(document.getElementById("h2")!).color);
 console.log("empty initial=" + color("e1") + " " + color("ed"));
+console.log("nth-empty initial=" + n1marks());
 document.documentElement.offsetTop;
 document.getElementById("t1")!.classList.toggle("x");
 document.getElementById("t2")!.classList.toggle("y");
@@ -82,6 +103,23 @@ console.log("l2 changed=" + marks(l2ids));
 console.log("l3 changed=" + marks(l3ids));
 console.log("h2 after=" + getComputedStyle(document.getElementById("h2")!).color);
 console.log("empty after=" + color("e1") + " " + color("ed"));
+// A text edit changes whether a sibling matches the "of :empty" filter, so the first empty
+// sibling moves even though no class or attribute changed.
+(document.getElementById("n1a") as HTMLElement).textContent = "filled";
+void document.documentElement.offsetTop;
+console.log("nth-empty filled=" + n1marks());
+(document.getElementById("n1a") as HTMLElement).textContent = "";
+void document.documentElement.offsetTop;
+console.log("nth-empty cleared=" + n1marks());
+// A :has() inside the filter looks below the sibling: a text edit inside its descendant moves
+// which sibling holds the first empty descendant.
+console.log("nth-has initial=" + n3marks());
+(document.getElementById("n3d") as HTMLElement).textContent = "x";
+void document.documentElement.offsetTop;
+console.log("nth-has filled=" + n3marks());
+(document.getElementById("n3d") as HTMLElement).textContent = "";
+void document.documentElement.offsetTop;
+console.log("nth-has cleared=" + n3marks());
 </script>
 </body></html>`;
 
@@ -91,7 +129,7 @@ const exe = join(dir, "app");
 const b = spawnSync("node", ["compiler/cli.ts", "build", dir, "-o", exe], { encoding: "utf8" });
 if (b.status !== 0) throw new Error(`build failed\n${b.stderr}`);
 const log = `${b.stdout}${b.stderr}`;
-for (const value of ["nth-last-child(even of .x)", "nth-child(odd of .y)", ":not(:nth-child(even of .z))", ":has(+ .a + .b)", ":has(input:checked)"]) {
+for (const value of ["nth-last-child(even of .x)", "nth-child(odd of .y)", ":not(:nth-child(even of .z))", ":has(+ .a + .b)", ":has(input:checked)", "nth-child(1 of :empty)", "nth-child(1 of :has(:empty))"]) {
   const line = log.split("\n").find((l) => l.includes(`'${value}'`));
   check(`the build accepts '${value}'`, line === undefined, line ?? "");
 }
@@ -100,7 +138,7 @@ const run = spawnSync(exe, [], { encoding: "utf8", env: { ...process.env, NATIVE
 if (run.status !== 0) throw new Error(`run failed\n${run.stderr}`);
 const got = new Map<string, string>();
 for (const line of run.stdout.split("\n")) {
-  const m = /^(\w+) ([\w-]+)=(.*)$/.exec(line);
+  const m = /^([\w-]+) ([\w-]+)=(.*)$/.exec(line);
   if (m !== null) got.set(`${m[1]} ${m[2]}`, m[3]);
 }
 
@@ -121,6 +159,13 @@ const want: [string, string][] = [
   // An :empty condition, and a :has(:empty) argument, follow the text a script writes.
   ["empty initial", "rgb(7, 7, 7) rgb(6, 6, 6)"],
   ["empty after", "rgb(0, 0, 0) rgb(0, 0, 0)"],
+  // An `of :empty` filter moves to the next sibling when the first empty one takes text.
+  ["nth-empty initial", "G-"],
+  ["nth-empty filled", "-G"],
+  ["nth-empty cleared", "G-"],
+  ["nth-has initial", "G-"],
+  ["nth-has filled", "-G"],
+  ["nth-has cleared", "G-"],
 ];
 for (const [key, value] of want) {
   const have = got.get(key);

@@ -2153,6 +2153,28 @@ double host_font_x_height(double size, double weight) {
   return size * 0.5;
 }
 
+/** The font's average character width at this size, from its OS/2 xAvgCharWidth, or 0 when the
+ *  table has no usable value (a text field sizes its columns in it, as a browser does). */
+double host_font_avg_char_width(double size, double weight) {
+  FontPick pick = pick_font(weight);
+  if (!pick.face) return 0;
+  const void *data = NULL;
+  UINT32 len = 0;
+  void *context = NULL;
+  BOOL exists = FALSE;
+  HRESULT hr = pick.face->TryGetFontTable(DWRITE_MAKE_OPENTYPE_TAG('O', 'S', '/', '2'),
+                                          &data, &len, &context, &exists);
+  double out = 0;
+  if (SUCCEEDED(hr) && exists && data != NULL && len >= 4) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint16_t version = (uint16_t)((p[0] << 8) | p[1]);
+    int16_t avg = (int16_t)((p[2] << 8) | p[3]);
+    if (version != 0xFFFF && avg > 0) out = (double)avg * size / em_of(&pick.metrics);
+  }
+  if (context != NULL) pick.face->ReleaseFontTable(context);
+  return out;
+}
+
 double host_font_ascent_device(double size, double weight) { return round(host_font_ascent(size, weight)); }
 double host_font_descent_device(double size, double weight) { return round(host_font_descent(size, weight)); }
 double host_font_line_gap_device(double size, double weight) { return round(host_font_line_gap(size, weight)); }
@@ -4884,6 +4906,10 @@ void host_damage_reference(double width, double height) {
 /** The window keeps the whole frame: a transform-only frame can be composited from the list. */
 int32_t host_frame_list_whole(void) { return 1; }
 
+/** The damage-limited-list flag the runtime sets is the macOS compositor's alone (see
+ *  host_frame_list_whole there); this host always holds the whole frame's list. */
+void host_set_list_partial(int32_t partial) { (void)partial; }
+
 /** No chunked compositor on this host: a damaged frame paints fully instead of patching. */
 int32_t host_damage_can_merge(const uint8_t *serials, size_t n, const uint8_t *rects, size_t m) {
   (void)serials; (void)n; (void)rects; (void)m;
@@ -5927,7 +5953,12 @@ void host_event_text(str_cb receive) {
   receive((const uint8_t *)g_event.text, strlen(g_event.text));
 }
 
-void host_target_text(str_cb receive) { receive((const uint8_t *)"", 0); }
+/** NATIVE_TARGET_TEXT is the fragment a URL's #:~:text= directive gives the app, if any. */
+void host_target_text(str_cb receive) {
+  const char *t = getenv("NATIVE_TARGET_TEXT");
+  if (t == NULL || t[0] == '\0') return;
+  receive((const uint8_t *)t, strlen(t));
+}
 
 /** The phase of the input method's composition that the EV_COMPOSE being handled reports. */
 int32_t host_composition_phase(void) { return g_compose_phase; }
