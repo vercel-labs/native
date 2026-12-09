@@ -349,6 +349,29 @@ int main(int argc, char **argv) {
   }
   check("texture descriptors are reused after destroy", churn_ok, churn_ok ? "" : "creation failed");
 
+  // Fill the texture table: 256 textures plus the white pair must fit the 257-pair heap, the
+  // next texture is refused, and a destroyed slot is reused. gpu_d3d12.cpp's GPU_D3D12_TEXTURES.
+  const int kTextureSlots = 256;
+  int ids[256];
+  int made = 0;
+  for (int i = 0; i < kTextureSlots; i++) {
+    ids[i] = gpu_d3d12_texture_create(1, 1, texels, 8);
+    if (ids[i] < 0) break;
+    made++;
+  }
+  char fill_detail[64];
+  std::snprintf(fill_detail, sizeof(fill_detail), "made=%d/%d", made, kTextureSlots);
+  check("the texture table fills every slot", made == kTextureSlots, fill_detail);
+  check("a texture beyond the table is refused", gpu_d3d12_texture_create(1, 1, texels, 8) < 0);
+  int reused_slot = -1;
+  if (made > 0) {
+    gpu_d3d12_texture_destroy(ids[0]);
+    reused_slot = gpu_d3d12_texture_create(1, 1, texels, 8);
+  }
+  check("a freed texture slot is reused", reused_slot >= 0);
+  if (reused_slot >= 0) gpu_d3d12_texture_destroy(reused_slot);
+  for (int i = 1; i < made; i++) gpu_d3d12_texture_destroy(ids[i]);
+
   // A real HWND's flip-model chain: attach, clear three frames, present, resize, retarget.
   WNDCLASSEXW window_class;
   std::memset(&window_class, 0, sizeof(window_class));

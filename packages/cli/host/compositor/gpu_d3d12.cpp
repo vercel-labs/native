@@ -84,6 +84,8 @@ typedef struct {
 } GpuTexture;
 
 #define GPU_D3D12_TEXTURES 256
+/** Two descriptors per texture, plus pair 0 for the white texel. */
+#define GPU_D3D12_TEXTURE_PAIRS (GPU_D3D12_TEXTURES + 1)
 
 /** An offscreen colour target, and the readback staging buffer of the last size it needed. */
 typedef struct {
@@ -143,7 +145,7 @@ static D3D12_GPU_DESCRIPTOR_HANDLE g_srv_gpu_start;
 static UINT g_srv_size = 0;
 /** Pairs allocated; pair 0 is the white pair. A destroyed texture returns its pair here. */
 static UINT g_pair_used = 0;
-static UINT g_pair_free[GPU_D3D12_TEXTURES];
+static UINT g_pair_free[GPU_D3D12_TEXTURE_PAIRS];
 static UINT g_pair_free_count = 0;
 static ID3D12PipelineState *g_pipelines[NATIVE_D3D12_PIPELINE_COUNT];
 static GpuTexture g_textures[GPU_D3D12_TEXTURES];
@@ -1379,7 +1381,7 @@ static int ensure_pipeline_state(void) {
   heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
   // Two descriptors per texture, and the heap is shader-visible: the views are created into it
   // directly, so it is never the source of a descriptor copy.
-  heap.NumDescriptors = GPU_D3D12_TEXTURES * 2;
+  heap.NumDescriptors = GPU_D3D12_TEXTURE_PAIRS * 2;
   heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
   if (FAILED(g_device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&g_srv_heap)))) {
     g_pipeline_state_failed = 1;
@@ -1415,13 +1417,13 @@ int gpu_d3d12_texture_create(int w, int h, const unsigned char *pixels, int stri
   int pair = -1;
   if (g_pair_free_count > 0) {
     pair = (int)g_pair_free[--g_pair_free_count];
-  } else if (g_pair_used < GPU_D3D12_TEXTURES) {
+  } else if (g_pair_used < GPU_D3D12_TEXTURE_PAIRS) {
     pair = (int)g_pair_used++;
   }
   if (pair < 0) return -1;
   ID3D12Resource *texture = upload_texture_resource(w, h, pixels, stride);
   if (texture == NULL) {
-    if (g_pair_free_count < GPU_D3D12_TEXTURES) g_pair_free[g_pair_free_count++] = (UINT)pair;
+    if (g_pair_free_count < GPU_D3D12_TEXTURE_PAIRS) g_pair_free[g_pair_free_count++] = (UINT)pair;
     return -1;
   }
   D3D12_SHADER_RESOURCE_VIEW_DESC srv;
@@ -1447,7 +1449,7 @@ void gpu_d3d12_texture_destroy(int id) {
   if (!slot->used) return;
   wait_idle();
   slot->texture->Release();
-  if (slot->table_pair > 0 && g_pair_free_count < GPU_D3D12_TEXTURES) {
+  if (slot->table_pair > 0 && g_pair_free_count < GPU_D3D12_TEXTURE_PAIRS) {
     g_pair_free[g_pair_free_count++] = (UINT)slot->table_pair;
   }
   memset(slot, 0, sizeof(*slot));
