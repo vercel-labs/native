@@ -17,7 +17,7 @@ Use `node:fs/promises`. The runtime has Node's file system API, so directories, 
 and `stat` behave as they do in Node:
 
 ```ts
-import { readFile, writeFile, mkdir } from "node:fs/promises";
+import { readFile, writeFile, rename, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { homedir } from "node:os";
 
@@ -59,8 +59,7 @@ here:
 | Let the user choose a file or folder | A native picker (`<input type="file">`, `showOpenFilePicker`) | A hard-coded `fs` path | The OS picker's UX, and macOS grants access through the user's choice instead of a permission prompt. Until the file dialogs land (see [Not yet supported](/reference/not-yet-supported)), take the path from the user some other way and write it with `node:fs`. |
 
 `fetch()` with a page-relative, `/` or `file:` URL reads the app's bundle; `http(s)` goes to the
-network. `localStorage`, `sessionStorage` and `IndexedDB` live in the app's own data directory,
-keyed by its bundle identifier.
+network. `localStorage`, `sessionStorage` and `IndexedDB` live in the app's own data directory.
 
 ## macOS permissions
 
@@ -78,16 +77,34 @@ declarations together:
 
 ```json
 {
-  "extends": "@native-sdk/cli/tsconfig.json",
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "types": ["@native-sdk/cli/types"],
+    "customConditions": ["native", "browser"],
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true,
+    "erasableSyntaxOnly": true
+  },
   "files": ["app.ts"]
 }
 ```
 
-The preset sets `"types": ["@native-sdk/cli/types"]` and `"customConditions": ["native"]`. Without
-it, `"types": ["node"]` loads `@types/node`'s `timers.d.ts`, whose global `setTimeout` returns
-`NodeJS.Timeout`, even though the runtime returns a number as a browser does; the shipped types
-load Node's module declarations without that global. Install `@types/node` beside it when you
-import `node:` modules.
+`@native-sdk/cli` ships the same settings as a preset, so a shorter `tsconfig.json` is
+`{ "extends": "@native-sdk/cli/tsconfig.json", "files": ["app.ts"] }`.
+
+`"types": ["@native-sdk/cli/types"]` loads Node's module declarations beside the browser's DOM
+library. Without it, `"types": ["node"]` loads `@types/node`'s `timers.d.ts`, whose global
+`setTimeout` returns `NodeJS.Timeout`, even though the runtime returns a number as a browser does;
+the shipped types load the module declarations without that global. Install `@types/node` beside
+it when you import `node:` modules. `"customConditions"` carries both conditions the compiler
+accepts, so a package that ships a `native` or `browser` build resolves to the same file in the
+editor as in the app.
 
 Import Node modules with the `node:` prefix (`node:fs/promises`, not `fs/promises`) so a tool that
 isn't the native build can tell a built-in from a package. When a Node call returns a `Buffer`,
