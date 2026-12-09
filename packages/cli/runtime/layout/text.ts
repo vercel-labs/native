@@ -880,14 +880,21 @@ function ownTextWidth(el: Node): number {
 }
 
 /** Min-content width of an element's own text: its widest unbreakable run. */
-/** The width of a select's widest label: its options', drawn in the select's own font. */
+/** The width of a select's widest label, its options' drawn in the select's own font, plus the
+ *  arrow area Chrome reserves: a 16 px icon, whatever the font size (Chrome 158 measures a
+ *  125 px label at 16 px in a 143 px field with 1 px borders). */
+const SELECT_ARROW_WIDTH = 16;
 function selectMaxContent(el: Node): number {
   let max = 0;
   for (const option of optionsOf(el)) {
     const label = option.label === "" ? option.text : option.label;
     max = Math.max(max, textWidth(el, label));
   }
-  return max;
+  // A list box shows its options instead of a field, and Chrome gives it no arrow area. A
+  // single-select stays a dropdown at size 1 (and when size is unset, which reads 0), arrow and
+  // all; only a size past 1 lists its options.
+  const select = el as HTMLSelectElement;
+  return max + (select.multiple || select.size > 1 ? 0 : SELECT_ARROW_WIDTH);
 }
 
 /** The options a select holds, in document order, option groups included. */
