@@ -890,9 +890,11 @@ function selectMaxContent(el: Node): number {
     const label = option.label === "" ? option.text : option.label;
     max = Math.max(max, textWidth(el, label));
   }
-  // A list box shows its options instead of a field, and Chrome gives it no arrow area.
+  // A list box shows its options instead of a field, and Chrome gives it no arrow area. A
+  // single-select stays a dropdown at size 1 (and when size is unset, which reads 0), arrow and
+  // all; only a size past 1 lists its options.
   const select = el as HTMLSelectElement;
-  return max + (select.multiple || select.size > 0 ? 0 : SELECT_ARROW_WIDTH);
+  return max + (select.multiple || select.size > 1 ? 0 : SELECT_ARROW_WIDTH);
 }
 
 /** The options a select holds, in document order, option groups included. */

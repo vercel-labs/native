@@ -162,7 +162,9 @@ select {
   display: inline-block; box-sizing: border-box; padding: 1px 0; border: 1px solid #767676;
   background: #fff; font-family: Arial; font-size: 13.33px; color: #000; overflow: clip;
 }
-select:is([multiple], [size]) { overflow: auto; padding: 0; }
+/* A size of 1 (or 0, which reads as 1) is still a dropdown in Chrome; only a size past 1 lists
+   the options, and size reflects to the attribute, so the selector can tell them apart. */
+select:is([multiple], [size]:not([size="0"]):not([size="1"])) { overflow: auto; padding: 0; }
 /* A list box shows its options as rows; a closed field draws only the chosen label. */
 option, optgroup { display: none; }
 select:is([multiple], [size]) option { display: block; }

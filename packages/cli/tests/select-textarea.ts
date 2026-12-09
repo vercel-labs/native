@@ -20,6 +20,7 @@ body { margin: 0; font: 16px "Fixture"; }
 select { font: 16px "Fixture"; }
 </style></head><body>
 <select id="s"><option value="a">one</option><option value="b" selected>second-longer</option></select>
+<select id="s1" size="1"><option value="a">one</option><option value="b" selected>second-longer</option></select>
 <textarea id="t">hello
 world</textarea>
 <textarea id="t2" cols="10" rows="3"></textarea>
@@ -50,6 +51,7 @@ requestAnimationFrame(() => {
       + cs.borderTopWidth + " " + cs.paddingTop;
   };
   log("selbox " + box("s"));
+  log("s1box " + box("s1"));
   log("areabox " + box("t"));
   log("smallbox " + box("t2"));
 });
@@ -65,6 +67,8 @@ const EXPECTED = [
   // Chrome computes padding 0 on its menulist and draws the same 25 px box through its own inner
   // padding; the UA sheet models that as 1 px top and bottom.
   "selbox 143x25 inline-block 1px 1px",
+  // size="1" is still a dropdown, and Chrome gives it the same arrow area as one without it.
+  "s1box 143x25 inline-block 1px 1px",
   "areabox 183x36 inline-block 1px 2px",
   "smallbox 103x51 inline-block 1px 2px",
 ];
