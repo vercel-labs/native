@@ -995,8 +995,10 @@ static void source_release(LinuxWindow *w) {
   if (w == NULL || w->source == NULL) return;
   struct wl_data_source *source = w->source;
   w->source = NULL;
-  wl_data_source_destroy(source);
+  // Release the listener data before the proxy is freed: asking a destroyed proxy for its user
+  // data is a use-after-free.
   source_data_free(source);
+  wl_data_source_destroy(source);
 }
 
 #ifdef NATIVE_WINDOW_TEST
