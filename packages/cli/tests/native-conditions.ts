@@ -85,6 +85,21 @@ for (const pick of ["native", "require", "default"]) {
 writeFileSync(join(internal, "index.cjs"), `module.exports = require("#pick");\n`);
 writeFileSync(join(appDir, "internal-app.ts"), `import { pick } from "internal-user";\nconsole.log(pick);\n`);
 
+// A `#` import whose target names another package, with a native package beside the plain one.
+const bareUser = join(appDir, "node_modules", "bare-user");
+mkdirSync(bareUser, { recursive: true });
+writeFileSync(join(bareUser, "package.json"), JSON.stringify({ name: "bare-user", main: "./index.cjs", imports: {
+  "#impl": { native: "impl-native", require: "impl-plain", default: "impl-plain" },
+} }));
+writeFileSync(join(bareUser, "index.cjs"), `module.exports = require("#impl");\n`);
+for (const [name, pick] of [["impl-native", "native-bare"], ["impl-plain", "plain-bare"]] as const) {
+  const pkg = join(appDir, "node_modules", name);
+  mkdirSync(pkg, { recursive: true });
+  writeFileSync(join(pkg, "package.json"), JSON.stringify({ name, main: "./index.cjs" }));
+  writeFileSync(join(pkg, "index.cjs"), `module.exports = { pick: ${JSON.stringify(pick)} };\n`);
+}
+writeFileSync(join(appDir, "bare-app.ts"), `import { pick } from "bare-user";\nconsole.log(pick);\n`);
+
 // `exports` as one string, with an older `main` that names a different file.
 const stringExports = join(appDir, "node_modules", "string-exports");
 mkdirSync(stringExports, { recursive: true });
@@ -138,6 +153,8 @@ check("a build without a native condition takes the node build",
   vendoredPick("node-only").includes('"node"'), vendoredPick("node-only"));
 check("a require takes the package's native build", vendoredPick("dual-req").includes('"native"'), vendoredPick("dual-req"));
 check("a require of a package's # import takes its native build", vendoredPick("internal-user").includes("native.cjs"), vendoredPick("internal-user"));
+check("a # import naming another package takes that package's native build",
+  vendoredPick("impl-native").includes('"native-bare"'), vendoredPick("impl-native"));
 check("a string exports entry wins over a package's main", vendoredPick("string-exports").includes('"entry"'), vendoredPick("string-exports"));
 check("a builtin name isn't vendored from a userland package",
   vendoredPick("events") === "" && vendoredPick("builtin-user").includes('require("events")'), vendoredPick("builtin-user"));
@@ -162,6 +179,8 @@ const requiredInDev = await devOutput(join(appDir, "require-app.ts"));
 check("dev takes the native build through a require()", /"native"/.test(requiredInDev), requiredInDev.slice(0, 500));
 const internalInDev = await devOutput(join(appDir, "internal-app.ts"));
 check("dev takes a package's native # import", /"native"/.test(internalInDev), internalInDev.slice(0, 500));
+const bareInDev = await devOutput(join(appDir, "bare-app.ts"));
+check("dev takes the native package a # import names", /"native-bare"/.test(bareInDev), bareInDev.slice(0, 500));
 const stringInDev = await devOutput(join(appDir, "string-app.ts"));
 check("dev takes the string exports entry", /"entry"/.test(stringInDev), stringInDev.slice(0, 500));
 const builtinInDev = await devOutput(join(appDir, "builtin-app.ts"));

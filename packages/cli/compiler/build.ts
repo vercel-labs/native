@@ -205,7 +205,7 @@ function resolveRequired(spec: string, fromFile: string, appDir: string): string
   // native CommonJS build beside its plain one must be read the same way by both.
   const bareSpec = !spec.startsWith(".") && !spec.startsWith("/") && !/^[a-z][a-z0-9+.-]*:/i.test(spec);
   if (spec.startsWith("#")) {
-    const mappedImport = requiredImportsFile(spec, fromFile);
+    const mappedImport = requiredImportsFile(spec, fromFile, appDir);
     if (mappedImport !== null) return mappedImport;
   } else if (bareSpec) {
     const mapped = requiredExportsFile(spec, fromFile, appDir);
@@ -269,13 +269,19 @@ function requiredExportsFile(spec: string, fromFile: string, appDir: string): st
 /** The file a package's own `imports` map (`#internal`) names for a require, with the conditions a
  *  require accepts. Node's createRequire can't be given the runtime's condition, so the map is
  *  read here, and the bundle's esbuild resolves the same entry from its own conditions. */
-function requiredImportsFile(spec: string, fromFile: string): string | null {
+function requiredImportsFile(spec: string, fromFile: string, appDir: string): string | null {
   const scope = packageScope(fromFile);
   if (scope === null) return null;
   const value = importsValue(scope.data.imports, spec);
   if (value === undefined) return null;
-  const file = exportsRuntimeFile(value, scope.dir, "", REQUIRE_CONDITIONS);
-  return file === null ? null : copyableFile(sourceFileFor(file) ?? "");
+  // The chosen target is a relative path inside the package, or a bare package specifier: a bare
+  // one resolves through that package's exports map with the same conditions, as esbuild does.
+  const target = runtimeTarget(value, REQUIRE_CONDITIONS);
+  if (target === null) return null;
+  if (target.startsWith("./") || target.startsWith("../") || target.startsWith("/")) {
+    return copyableFile(sourceFileFor(join(scope.dir, target)) ?? "");
+  }
+  return requiredExportsFile(target, join(scope.dir, "_.js"), appDir);
 }
 
 /** The file itself when this build can copy it, null when it holds nothing to copy ("" included,
@@ -1121,10 +1127,18 @@ function exportsFile(value: any, dir: string, match: string, conditions: readonl
 /** The JavaScript file an exports-map value names, following its conditions: `types` names a
  *  declaration rather than code, so it never answers here. */
 function exportsRuntimeFile(value: any, dir: string, match: string, conditions: readonly string[]): string | null {
-  if (typeof value === "string") return join(dir, value.replace(/\*/g, match));
+  const target = runtimeTarget(value, conditions, match);
+  return target === null ? null : join(dir, target);
+}
+
+/** The target string an exports/imports map value names under these conditions, with a `*` match
+ *  substituted. The target may be relative to the package or a bare specifier; the caller decides
+ *  how to resolve it. */
+function runtimeTarget(value: any, conditions: readonly string[], match: string = ""): string | null {
+  if (typeof value === "string") return value.replace(/\*/g, match);
   if (Array.isArray(value)) {
     for (const item of value) {
-      const hit = exportsRuntimeFile(item, dir, match, conditions);
+      const hit = runtimeTarget(item, conditions, match);
       if (hit !== null) return hit;
     }
     return null;
@@ -1132,7 +1146,7 @@ function exportsRuntimeFile(value: any, dir: string, match: string, conditions: 
   if (value === null || typeof value !== "object") return null;
   for (const key of Object.keys(value)) {
     if (key === "types" || !acceptedCondition(key, conditions)) continue;
-    const hit = exportsRuntimeFile(value[key], dir, match, conditions);
+    const hit = runtimeTarget(value[key], conditions, match);
     if (hit !== null) return hit;
   }
   return null;
