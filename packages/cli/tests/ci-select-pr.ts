@@ -111,8 +111,57 @@ const names = readdirSync(join(ROOT, "packages", "cli", "tests"))
   .map((file) => `packages/cli/tests/${file}`);
 const manyTests = plan(names);
 const manyShards = JSON.parse(manyTests.unit_matrix) as { shard: number; tests: string }[];
-check("24 compiled tests use two shards", manyShards.length === 2, manyTests.unit_matrix);
+const durations = JSON.parse(readFileSync(join(ROOT, "scripts", "ci", "unit-durations.json"), "utf8")) as {
+  _default: number;
+  tests: Record<string, number>;
+};
+const seconds = (test: string): number => Number(durations.tests[test] ?? durations._default ?? 180);
+const unitBudget = 1800;
+check("24 compiled tests are sharded by their recorded duration",
+  manyShards.length >= 2 && manyShards.every((shard) => {
+    const tests = shard.tests.split(" ");
+    const load = tests.reduce((sum, test) => sum + seconds(test), 0);
+    // A test longer than the budget cannot be split; it may sit alone over budget, and the
+    // selector is what keeps every other shard under it.
+    return load <= unitBudget || Math.max(...tests.map(seconds)) > unitBudget;
+  }),
+  manyTests.unit_matrix);
+const unitTests = manyShards.flatMap((shard) => shard.tests.split(" "));
+check("every selected test runs in exactly one shard",
+  new Set(unitTests).size === unitTests.length && unitTests.length >= 12 &&
+  unitTests.every((test) => names.some((path) => path.endsWith(`/${test}`))),
+  manyTests.unit_matrix);
 check("no shard carries more than twelve tests", manyShards.every((shard) => shard.tests.split(" ").length <= 12), manyTests.unit_matrix);
+check("a shard never pairs smoke with more than its budget in other tests", (() => {
+  const smokePlan = plan(["packages/cli/tests/smoke.ts", ...names.filter((path) => !path.endsWith("/smoke.ts")).slice(0, 8)]);
+  const shards = JSON.parse(smokePlan.unit_matrix) as { shard: number; tests: string }[];
+  const withSmoke = shards.find((shard) => shard.tests.split(" ").includes("smoke.ts"));
+  if (withSmoke === undefined) return false;
+  return withSmoke.tests.split(" ").reduce((sum, test) => sum + seconds(test), 0) <= unitBudget;
+})(), manyTests.unit_matrix);
+
+// A test whose own duration is past the whole budget fills a shard by itself: it gets one of its
+// own and is left out of the packing, so the plan adds exactly one shard for it rather than
+// growing the others pointlessly.
+const heavyNames = ["classic-scripts.ts", "smoke.ts", "dev-examples.ts", "animation.ts", "border-image.ts",
+  "color-input.ts", "damage-height.ts", "font-variants.ts", "form-controls.ts", "highlight.ts",
+  "inline-rects.ts", "runtime-sheets.ts"];
+const heavyPlan = plan(heavyNames.map((name) => `packages/cli/tests/${name}`));
+const heavyShards = JSON.parse(heavyPlan.unit_matrix) as { shard: number; tests: string }[];
+const lightPlan = plan(heavyNames.slice(1).map((name) => `packages/cli/tests/${name}`));
+const lightShards = JSON.parse(lightPlan.unit_matrix) as { shard: number; tests: string }[];
+const heavyShard = heavyShards.find((shard) => shard.tests.includes("classic-scripts.ts"));
+check("a test longer than the budget gets a shard of its own",
+  heavyShard !== undefined && heavyShard.tests === "classic-scripts.ts",
+  heavyPlan.unit_matrix);
+check("and it adds exactly one shard, without growing the others",
+  heavyShards.length === lightShards.length + 1,
+  `${heavyShards.length} shards against ${lightShards.length} without it`);
+check("every shard without the over-budget test fits the budget",
+  heavyShards
+    .filter((shard) => shard !== heavyShard)
+    .every((shard) => shard.tests.split(" ").reduce((sum, test) => sum + seconds(test), 0) <= unitBudget),
+  heavyPlan.unit_matrix);
 
 const direct = plan(["packages/cli/tests/var-blowup.ts"]);
 const directUnits = JSON.parse(direct.unit_matrix) as { shard: number; tests: string }[];

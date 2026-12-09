@@ -156,7 +156,9 @@ jobs:
     runs-on: ubuntu-24.04
     # The slowest shards compile twelve test files. Across the last 16 pull request runs the
     # shards that finished took 1.0-21.1 minutes, and shards cut at the twenty-five-minute cap
-    # were still compiling. Thirty-five minutes is half again the 21.1-minute shard.
+    # were still compiling. Thirty-five minutes is half again the 21.1-minute shard. The plan
+    # shards by recorded duration (scripts/ci/unit-durations.json) so a shard with a long test
+    # gets fewer of them, and a large pull request gets an extra shard before a shard overruns.
     timeout-minutes: 35
     strategy:
       fail-fast: false
