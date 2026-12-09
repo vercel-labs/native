@@ -125,6 +125,34 @@ jobs:
             libpng-dev libjpeg-dev libgif-dev libdbus-1-dev libasound2-dev \
             libegl-dev libgl-dev libgl1-mesa-dri libsqlite3-dev fonts-dejavu-core
           sudo apt-get clean
+      - name: Check the committed shader headers
+        # The compositor's one Slang source is compiled offline into the committed MSL, SPIR-V and
+        # DXIL headers. This recompiles it with the pinned tools, validates the SPIR-V
+        # (spirv-val + std430 offsets against gpu_types.h) and the committed DXIL (dxv), and fails
+        # when a source edit was not regenerated. The tools are build-time only: no user ships them.
+        run: |
+          set -euo pipefail
+          # SPIR-V Tools is pinned rather than taken from the runner's apt: spirv-opt's output
+          # must match the committed module byte for byte, and the distro package differs.
+          curl -L -sS -o "$RUNNER_TEMP/spirv-tools.deb" \
+            http://archive.ubuntu.com/ubuntu/pool/universe/s/spirv-tools/spirv-tools_2026.1-1_amd64.deb
+          echo "24e972ed4f2e92ada6f64b32ff40550fda02038385656736af871ca3dcb2b867  $RUNNER_TEMP/spirv-tools.deb" | sha256sum -c -
+          dpkg-deb -x "$RUNNER_TEMP/spirv-tools.deb" "$RUNNER_TEMP/spirv"
+          curl -L -sS -o "$RUNNER_TEMP/slang.tar.gz" \
+            https://github.com/shader-slang/slang/releases/download/v2026.23.1/slang-2026.23.1-linux-x86_64-glibc-2.28.tar.gz
+          echo "1027518f8cb6930142f5dd6323bb22151c6cf0faa24dd0cd83c80f3ee8522f42  $RUNNER_TEMP/slang.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/slang.tar.gz" -C "$RUNNER_TEMP"
+          curl -L -sS -o "$RUNNER_TEMP/dxc.tar.gz" \
+            https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/linux_dxc_2026_11_25.x86_x64.tar.gz
+          echo "71ee050836a94a9086dd8dfae37c7aa82e7bec55743f4601c3c38d6fb648f005  $RUNNER_TEMP/dxc.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/dxc"
+          tar -xzf "$RUNNER_TEMP/dxc.tar.gz" -C "$RUNNER_TEMP/dxc"
+          node scripts/compile-shaders.ts --check \
+            --slangc "$RUNNER_TEMP/bin/slangc" \
+            --spirv-opt "$RUNNER_TEMP/spirv/usr/bin/spirv-opt" \
+            --spirv-val "$RUNNER_TEMP/spirv/usr/bin/spirv-val" \
+            --dxc-path "$RUNNER_TEMP/dxc/lib" \
+            --dxv "$RUNNER_TEMP/dxc/bin/dxv"
       - run: pnpm install --frozen-lockfile
       - name: Check example coverage
         working-directory: packages/cli
@@ -156,7 +184,9 @@ jobs:
     runs-on: ubuntu-24.04
     # The slowest shards compile twelve test files. Across the last 16 pull request runs the
     # shards that finished took 1.0-21.1 minutes, and shards cut at the twenty-five-minute cap
-    # were still compiling. Thirty-five minutes is half again the 21.1-minute shard.
+    # were still compiling. Thirty-five minutes is half again the 21.1-minute shard. The plan
+    # shards by recorded duration (scripts/ci/unit-durations.json) so a shard with a long test
+    # gets fewer of them, and a large pull request gets an extra shard before a shard overruns.
     timeout-minutes: 35
     strategy:
       fail-fast: false
@@ -188,7 +218,7 @@ jobs:
           path: ${{ runner.temp }}/scriptc-cache
           key: scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}
           restore-keys: |
-            scriptc-${{ runner.os }}-
+            scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}-
       - name: Run this shard's compiled tests
         working-directory: packages/cli
         env:
@@ -246,7 +276,7 @@ jobs:
           path: ${{ runner.temp }}/scriptc-cache
           key: scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}
           restore-keys: |
-            scriptc-${{ runner.os }}-
+            scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}-
       # The gate and its helpers come from the base branch, as the plan's selection does: a pull
       # request that edits scripts/ci cannot change what checks it. A file the pull request adds
       # under scripts/ci is left in place, so a helper it needs still runs. Workflow edits are not
@@ -350,7 +380,7 @@ jobs:
           path: ${{ runner.temp }}/scriptc-cache
           key: scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}
           restore-keys: |
-            scriptc-${{ runner.os }}-
+            scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}-
       - name: Build and run this shard's examples
         working-directory: packages/cli
         env:

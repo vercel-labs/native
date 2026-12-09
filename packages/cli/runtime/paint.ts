@@ -6,7 +6,7 @@ import { autoInsetPx } from "../shared/css/anim.ts";
 import { Element, HTMLElement, HTMLCanvasElement, HTMLDialogElement, HTMLVideoElement, HTMLInputElement, HTMLMeterElement, HTMLOptionElement, HTMLProgressElement, HTMLSelectElement, HTMLTextAreaElement, ShadowRoot, EMPTY_LINE, DOMRect, document, focusState, controlKind, CONTROL_NONE, buttonInputType, isInTopLayer, topLayerElements, rangeStreamSpan, langOf, boxKids, dateKind, dateFieldView, editingHostFor } from "./dom.ts";
 import type { Node, Text, ValueRangeGeometry } from "./dom.ts";
 import { lineHeightPx, fontKey, isFlexContainer, isGridContainer, lastLineAlign, lineAlign, isRtl, isLanesContainer, usedWritingMode } from "./style.ts";
-import { hostBegin, hostCompositorOn, hostDamageBegin, hostDamageCanMerge, hostPresentDamage, hostVerifyDamage, hostClipPushShape, hostFillRect, hostVideoDraw, hostFillLine, hostFillRing, hostFillPoly, hostClipPushPoly, hostFillRoundRect, hostFillRoundRing, hostText, hostTextShadow, hostPresent, hostClipPush, hostClipPushRound, hostClipPop, hostCanvasDraw, hostShadowOuter, hostShadowInset, hostTransformPush, hostTransformPushIndexed, hostStatePop, hostEffectPush, hostEffectPushIndexed, hostEffectPop, hostMaskPop, hostPerspectivePush, hostPerspectivePop, hostLayerPush, hostLayerPop } from "./host.ts";
+import { hostBegin, hostDamageBegin, hostDamageCanMerge, hostPresentDamage, hostVerifyDamage, hostClipPushShape, hostFillRect, hostVideoDraw, hostFillLine, hostFillRing, hostFillPoly, hostClipPushPoly, hostFillRoundRect, hostFillRoundRing, hostText, hostTextShadow, hostPresent, hostClipPush, hostClipPushRound, hostClipPop, hostCanvasDraw, hostShadowOuter, hostShadowInset, hostTransformPush, hostTransformPushIndexed, hostStatePop, hostEffectPush, hostEffectPushIndexed, hostEffectPop, hostMaskPop, hostPerspectivePush, hostPerspectivePop, hostLayerPush, hostLayerPop } from "./host.ts";
 import { drawImagePath, orientedImage } from "./images.ts";
 import { viewport, measure, isOutOfFlow, baselineOffset, fontMetrics, textWidth, inputAlignShift, letterSpacingPx, wordSpacingPx, FRAG_TEXT, absolutePosition, containingBlock } from "./layout.ts";
 import { itemTextSpacing, trailingSeparators } from "./layout/inline.ts";
@@ -3606,7 +3606,10 @@ function paintOutline(el: Node, x: number, y: number, opacity: number): void {
   const c = el.sv[P.P_OUTLINE_COLOR];
   const color = withOpacity(c < 0 ? el.sv[P.P_COLOR] : c, opacity);
   if (style === P.OLS_AUTO) {
-    hostFillRing(X - 1, Y - 1, W + 2, H + 2, 6, t + 2, withOpacity(systemFocusRingColor(), opacity));
+    // `outline-style: auto` takes the platform's wider halo shape, but its colour is the author's
+    // `outline-color` when the page gives one; the focus ring's own colour is only the default.
+    const ring = c < 0 ? systemFocusRingColor() : c;
+    hostFillRing(X - 1, Y - 1, W + 2, H + 2, 6, t + 2, withOpacity(ring, opacity));
     return;
   }
   const drawn = style + 1;
@@ -3742,12 +3745,10 @@ export function paintRootDamage(root: Node, rects: number[][]): void {
   positionedClips.length = 0;
   const background = canvasColor(root);
   const spec = rectsText(rects);
-  // On a compositing window a damaged frame is patched over the picture the last frame presented:
-  // when the host has no picture to patch, or can't place the damaged boxes in it, it answers no
-  // and the frame paints the whole page instead.
-  // A host with no compositor has no picture to patch, so a damaged frame is painted whole:
-  // ask the host whether it can merge even when it reports no compositor.
-  if (hostCompositorOn() === 0 || hostDamageCanMerge(damageSerialsText(), spec) === 0) {
+  // A damaged frame is patched over the picture the last frame presented: the host keeps that
+  // picture whether or not it has a compositor, and answers no when it can't place the damaged
+  // boxes in it — then the frame paints the whole page instead.
+  if (hostDamageCanMerge(damageSerialsText(), spec) === 0) {
     paintRoot(root);
     return;
   }

@@ -79,14 +79,16 @@ int mt_tex_blur_cb(CompBackend *b, id<MTLCommandBuffer> cb, id<MTLTexture> src, 
                    id<MTLTexture> dst, double sigma, int taps);
 
 /**
- * Blurs premultiplied RGBA8 pixels in place for an SVG filter: `w` by `h` at `stride` bytes a
- * row, in the filter's working space (sRGB, or linear when the chain interpolates there). The
- * region is staged into a texture padded by the kernel's reach on every side — the portable
- * kernel counts outside the buffer as transparent — run through the same two separable passes the
- * backdrop filter uses, and read back. The bytes go into the texture untouched and come back in
- * their own order: the blur weights every channel alike, so the RGBA/BGRA swap cancels out.
- * Answers 0 when the backend has no blur pipeline or the blur is outside what it runs, and the
- * caller keeps the portable kernel.
+ * Blurs premultiplied RGBA8 pixels in place for a filter (an SVG filter, or a CSS
+ * `filter: blur()`): `w` by `h` at `stride` bytes a row, in the filter's working space (sRGB, or
+ * linear when the chain interpolates there). The region is staged into a texture padded by the
+ * kernel's reach on every side — the portable kernel counts outside the buffer as transparent —
+ * run through the same two separable passes the backdrop filter uses, and read back. A blur
+ * wider than the shader's tap limit runs on a resampled copy, made by successive halvings so
+ * every source texel contributes. The bytes go into the texture untouched and come back in their
+ * own order: the blur weights every channel alike, so the RGBA/BGRA swap cancels out. Answers 0
+ * when the backend has no blur pipeline or the blur is outside what it runs, and the caller
+ * keeps the portable kernel.
  */
 int mt_blur_rgba(CompBackend *backend, uint8_t *pixels, int w, int h, int stride, double sigmaX,
                  double sigmaY);

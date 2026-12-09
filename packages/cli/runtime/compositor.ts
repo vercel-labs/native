@@ -18,7 +18,7 @@ import { dirty, markPaintDirty, setCompositorStyleInvalidation } from "./invalid
 import { hasTransform, pageMatrix } from "./transform.ts";
 import { viewport } from "./layout.ts";
 import { absolutePosition } from "./layout/geometry.ts";
-import { hostDamageReference, hostPresent, hostPresentRegion, hostUpdateOpacity, hostUpdateTransform, hostVerifyDamage } from "./host.ts";
+import { hostDamageReference, hostFrameListWhole, hostPresent, hostPresentRegion, hostUpdateOpacity, hostUpdateTransform, hostVerifyDamage } from "./host.ts";
 import { damageVerify } from "./paint-damage.ts";
 
 /** Bit flags for what the last paint recorded for an element. */
@@ -380,6 +380,10 @@ export function clearPending(): void {
  */
 export function compositeFrame(): boolean {
   compositorStats.frames++;
+  // A host that presents by patching a kept picture holds only the last damage in its list after
+  // a damage-limited frame: compositing that list would blank everything outside the damage. The
+  // frame paints the regions it moved instead.
+  if (hostFrameListWhole() === 0) return fallback();
   for (let i = 0; i < pendingList.length; i++) {
     const el = pendingList[i];
     const rec = recorded.get(el);
