@@ -73,6 +73,7 @@ export const FAST_TESTS: ReadonlySet<string> = new Set([
   "selector-parse-depth.ts",
   "selector-scan-depth.ts",
   "selectors-has-meta.ts",
+  "shaders-slang.ts",
   "svg-filter-core.ts",
   "transform-math.ts",
   "vendored-declaration-pairing.ts",
