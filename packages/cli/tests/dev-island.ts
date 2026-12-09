@@ -82,8 +82,11 @@ function hostPid(): number {
   return hostPidOf(dev.pid);
 }
 
-// The first run on a machine builds the dev host, which compiles the whole SDK runtime.
-const started = await waitFor("app started", 600_000);
+// The first run on a machine builds the dev host, which compiles the whole SDK runtime: the
+// cache the unit lane restores is keyed by the runtime's sources, so a pull request that changes
+// any of them builds it from scratch here. Fifteen minutes leaves room for a cold four-core
+// runner; a warm host starts the app in seconds.
+const started = await waitFor("app started", 900_000);
 check("the app's scripts ran in the host", started, lines.slice(-6).join(" | "));
 check("the click reached the page", await waitFor("out clicked true true", 5000));
 const pid = hostPid();
