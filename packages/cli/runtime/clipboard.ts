@@ -3,7 +3,10 @@
 // copy made here is visible to the rest of the system, and the other way round.
 
 import { Blob, DataTransfer } from "./dom.ts";
-import { hostClipboardRead, hostClipboardReadAsync, hostClipboardWrite } from "./host.ts";
+import {
+  hostClipboardRead, hostClipboardReadCancel, hostClipboardReadStart, hostClipboardReadStatus,
+  hostClipboardReadValue, hostClipboardWrite,
+} from "./host.ts";
 
 /** What one format of a ClipboardItem holds: text, or a Blob with its bytes. */
 export type ClipboardItemValue = string | Blob;
@@ -17,19 +20,52 @@ export function clipboardFormat(format: string): string {
   return out;
 }
 
+/** A deferred read's continuation, answered by clipboardPump once the value lands. The host holds
+ *  one selection read at a time, so a newer request supersedes the older one (which gets ""). */
+let pendingClipboard: ((value: string) => void) | null = null;
+
 /**
- * One format on the clipboard, taking the host's asynchronous path when it has one: a native
- * selection can be a pipe owned by another program, so the host may answer after this returns.
- * Answers true when `receive` will be called later on the event loop; false when the value was
- * already delivered, synchronously, as the pasteboard hosts always do.
+ * Advances a deferred clipboard read. The app loop calls it every frame: a native selection is a
+ * pipe another program owns, so the value lands on the host's event loop rather than inside the
+ * call that asked for it.
+ */
+export function clipboardPump(): void {
+  if (pendingClipboard === null) return;
+  const state = hostClipboardReadStatus();
+  if (state === 1) return;
+  const continueWith = pendingClipboard;
+  pendingClipboard = null;
+  if (state === 2) {
+    let value = "";
+    hostClipboardReadValue((text) => {
+      value = text;
+    });
+    continueWith(value);
+  } else {
+    hostClipboardReadCancel();
+    continueWith("");
+  }
+}
+
+/**
+ * One format on the clipboard, deferring when the host streams it: answers true when `receive`
+ * will be called on a later frame (through clipboardPump), false when the value was delivered
+ * before this returned — which is what the pasteboard hosts and the file clipboard do.
  */
 export function clipboardFormatDeferred(format: string, receive: (value: string) => void): boolean {
-  let answered = false;
-  const pending = hostClipboardReadAsync(format, (value) => {
-    answered = true;
-    receive(value);
-  });
-  return pending !== 0 && !answered;
+  if (format === "text/plain") {
+    if (pendingClipboard !== null) {
+      const superseded = pendingClipboard;
+      pendingClipboard = null;
+      superseded("");
+    }
+    if (hostClipboardReadStart(format) !== 0) {
+      pendingClipboard = receive;
+      return true;
+    }
+  }
+  receive(clipboardFormat(format));
+  return false;
 }
 
 /**

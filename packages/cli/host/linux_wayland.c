@@ -108,8 +108,10 @@ struct LinuxWindow {
   // recipients are taking (see clipboard_transfer.h). Neither ever blocks this thread.
   ClipRead clip_read;
   ClipSends clip_sends;
-  linux_window_text_cb clip_cb;
-  void *clip_ctx;
+  char *clip_ready;      // the delivered text, owned here until take
+  size_t clip_ready_len;
+  int clip_have;         // a value is ready (which may be empty)
+  int clip_failed;       // the read failed; stays until cancel or a new start
 
   struct wl_surface *surface;
   struct xdg_surface *xdg_surface;
@@ -624,27 +626,19 @@ static uint64_t wayland_now_ms(void) {
   return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000);
 }
 
-/** Ends the pending read: answers its callback with the delivered text, or with nothing when the
- *  owner never sent it. The callback runs once and only here. */
-static void clipboard_read_finish(LinuxWindow *w, int delivered) {
-  linux_window_text_cb cb = w->clip_cb;
-  void *ctx = w->clip_ctx;
-  w->clip_cb = NULL;
-  w->clip_ctx = NULL;
-  char *text = NULL;
-  size_t len = 0;
-  if (delivered) text = clip_read_take(&w->clip_read, &len);
-  else clip_read_drop(&w->clip_read);
-  if (cb != NULL) cb(ctx, text, text != NULL ? len : 0);
-  free(text);
-}
-
 /** Moves the clipboard's transfers along: reads what the owner sent, writes what a recipient is
- *  taking, and finishes the reads whose deadline passed. Every step is bounded; none blocks. */
+ *  taking, and finishes the reads whose deadline passed. Every step is bounded; none blocks, and
+ *  a finished read only changes the state the host polls. */
 static void clipboard_progress(LinuxWindow *w, uint64_t now_ms) {
   if (w->clip_read.active) {
     ClipStatus st = clip_read_poll(&w->clip_read, now_ms);
-    if (st != CLIP_PENDING) clipboard_read_finish(w, st == CLIP_DONE);
+    if (st == CLIP_DONE) {
+      free(w->clip_ready);
+      w->clip_ready = clip_read_take(&w->clip_read, &w->clip_ready_len);
+      w->clip_have = 1;
+    } else if (st == CLIP_FAILED) {
+      w->clip_failed = 1;
+    }
   }
   clip_sends_poll(&w->clip_sends, now_ms);
 }
@@ -902,6 +896,10 @@ static void source_release(LinuxWindow *w);
 
 void linux_window_destroy(LinuxWindow *w) {
   if (w == NULL) return;
+  // A paste read or a copy write still in flight has its pipe closed here; the window is going
+  // away, so a pending paste is abandoned rather than delivered into a torn-down host.
+  linux_window_clipboard_read_cancel(w);
+  clip_sends_drop(&w->clip_sends);
   source_release(w);
   if (w->offer != NULL) wl_data_offer_destroy(w->offer);
   if (w->data_device != NULL) wl_data_device_destroy(w->data_device);
@@ -1064,17 +1062,19 @@ void linux_window_start_drag(LinuxWindow *w) {
   xdg_toplevel_move(w->toplevel, w->seat, w->serial);
 }
 
-int linux_window_clipboard_read(LinuxWindow *w, linux_window_text_cb cb, void *ctx) {
-  if (w == NULL || cb == NULL) return 0;
-  // A second paste supersedes the first: answer the earlier one with nothing rather than leave
-  // its caller waiting for a read that will never be delivered.
-  if (w->clip_cb != NULL || w->clip_read.active) clipboard_read_finish(w, 0);
+int linux_window_clipboard_read_begin(LinuxWindow *w) {
+  if (w == NULL) return 0;
+  // A second paste supersedes the first; its state is abandoned, not delivered.
+  linux_window_clipboard_read_cancel(w);
   // A paste inside the window that copied is served from its own selection, not from the pipe:
   // waiting on the compositor for our own source would stall this client's event loop.
   if (w->source != NULL) {
     ClipboardSource *s = (ClipboardSource *)wl_proxy_get_user_data((struct wl_proxy *)w->source);
     if (s != NULL && s->text != NULL) {
-      cb(ctx, s->text, strlen(s->text));
+      w->clip_ready = strdup(s->text);
+      if (w->clip_ready == NULL) return 0;
+      w->clip_ready_len = strlen(w->clip_ready);
+      w->clip_have = 1;
       return 1;
     }
   }
@@ -1092,16 +1092,43 @@ int linux_window_clipboard_read(LinuxWindow *w, linux_window_text_cb cb, void *c
     close(fds[0]);
     return 0;
   }
-  w->clip_cb = cb;
-  w->clip_ctx = ctx;
   return 1;
+}
+
+int linux_window_clipboard_read_status(LinuxWindow *w) {
+  if (w == NULL) return LINUX_CLIPBOARD_IDLE;
+  if (w->clip_failed) return LINUX_CLIPBOARD_FAILED;
+  if (w->clip_have) return LINUX_CLIPBOARD_READY;
+  if (w->clip_read.active) return LINUX_CLIPBOARD_PENDING;
+  return LINUX_CLIPBOARD_IDLE;
+}
+
+char *linux_window_clipboard_read_take(LinuxWindow *w, size_t *len) {
+  if (len != NULL) *len = 0;
+  if (w == NULL || !w->clip_have) return NULL;
+  char *out = w->clip_ready;
+  size_t used = w->clip_ready_len;
+  w->clip_ready = NULL;
+  w->clip_ready_len = 0;
+  w->clip_have = 0;
+  w->clip_failed = 0;
+  if (out == NULL) return NULL;
+  if (used == 0) {
+    free(out);
+    return NULL;
+  }
+  if (len != NULL) *len = used;
+  return out;
 }
 
 void linux_window_clipboard_read_cancel(LinuxWindow *w) {
   if (w == NULL) return;
-  w->clip_cb = NULL;
-  w->clip_ctx = NULL;
   clip_read_drop(&w->clip_read);
+  free(w->clip_ready);
+  w->clip_ready = NULL;
+  w->clip_ready_len = 0;
+  w->clip_have = 0;
+  w->clip_failed = 0;
 }
 
 /** Destroys the window's current data source and releases its text. */

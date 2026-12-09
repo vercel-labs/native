@@ -17,24 +17,6 @@ static void on_resize(void *ctx, double w, double h) {
   if (w > 0) configured = 1;
 }
 
-/** The text a clipboard read delivered, and how many times its callback ran. */
-typedef struct {
-  char *buf;
-  size_t cap;
-  size_t len;
-  int called;
-} ClipText;
-
-static void clip_text_cb(void *ctx, const char *text, size_t len) {
-  ClipText *t = (ClipText *)ctx;
-  t->called++;
-  if (text == NULL) return;
-  size_t n = len < t->cap - 1 ? len : t->cap - 1;
-  memcpy(t->buf, text, n);
-  t->buf[n] = '\0';
-  t->len = n;
-}
-
 int main(void) {
   LinuxWindowHost host = { NULL, on_event, NULL, NULL, NULL, NULL, on_resize };
   LinuxWindow *w = linux_window_wayland_open(320, 240, (const uint8_t *)"native window", 13, &host);
@@ -80,16 +62,21 @@ int main(void) {
   // and a cancel must clear the window's source so a later destroy is not a double free.
 #ifdef NATIVE_WINDOW_TEST
   linux_window_clipboard_write(w, "native clipboard");
-  // A paste in the same window is served from its own selection, through the read's callback and
-  // without waiting on the protocol.
-  char self_buf[64];
-  ClipText self = { self_buf, sizeof(self_buf), 0, 0 };
-  if (!linux_window_clipboard_read(w, clip_text_cb, &self) || !self.called ||
-      self.len != 16 || strcmp(self_buf, "native clipboard") != 0) {
-    printf("FAIL self paste got=%s\n", self.called ? self_buf : "(not called)");
+  // A paste in the same window is served from its own selection, ready at once and without
+  // waiting on the protocol.
+  size_t self_len = 0;
+  char *self_text = NULL;
+  if (linux_window_clipboard_read_begin(w) &&
+      linux_window_clipboard_read_status(w) == LINUX_CLIPBOARD_READY) {
+    self_text = linux_window_clipboard_read_take(w, &self_len);
+  }
+  if (self_text == NULL || self_len != 16 || strcmp(self_text, "native clipboard") != 0) {
+    printf("FAIL self paste got=%s\n", self_text != NULL ? self_text : "(null)");
+    free(self_text);
     linux_window_destroy(w);
     return 1;
   }
+  free(self_text);
   char sent[64];
   if (!linux_window_wayland_test_clipboard_send(w, sent, sizeof(sent)) || strcmp(sent, "native clipboard") != 0) {
     printf("FAIL clipboard send got=%s\n", sent);

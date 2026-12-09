@@ -63,12 +63,6 @@ typedef struct {
 
 typedef struct LinuxWindow LinuxWindow;
 
-/** Delivers a selection's text to the host: the text (which may be NULL when the selection's
- *  owner never delivered, or the value was too large), its length, and the caller's context. The
- *  callback runs on the window's event loop thread, possibly a frame or more after the read began;
- *  it is called exactly once for every read that started. */
-typedef void (*linux_window_text_cb)(void *ctx, const char *text, size_t len);
-
 // ---------------------------------------------------------------------------
 // Pure selection and translation helpers, unit-tested without a compositor.
 
@@ -166,11 +160,24 @@ void linux_window_zoom(LinuxWindow *window);
 void linux_window_focus(LinuxWindow *window, int focused);
 void linux_window_start_drag(LinuxWindow *window);
 
-/** Starts reading the selection's text without blocking. Answers 1 when the read began and `cb`
- *  will be called on the event loop (with NULL when the owner never delivers), or 0 when this
- *  window has no selection to read and the caller should use its own clipboard. */
-int linux_window_clipboard_read(LinuxWindow *window, linux_window_text_cb cb, void *ctx);
-/** Abandons a read that started: its callback is not called and its pipe is closed. */
+/** A selection read's state, as the event loop advances it. */
+enum {
+  LINUX_CLIPBOARD_IDLE = 0,
+  LINUX_CLIPBOARD_PENDING = 1,
+  LINUX_CLIPBOARD_READY = 2,
+  LINUX_CLIPBOARD_FAILED = 3,
+};
+
+/** Starts reading the selection's text, without blocking: the event loop collects it and the
+ *  caller polls the state. Answers 1 when a read began (a paste of the window's own selection is
+ *  ready at once), 0 when there is no selection to read and the caller should use its own
+ *  clipboard. */
+int linux_window_clipboard_read_begin(LinuxWindow *window);
+/** The read's state: LINUX_CLIPBOARD_*; IDLE when none started. */
+int linux_window_clipboard_read_status(LinuxWindow *window);
+/** Takes the ready text (malloc'd, `len` set), leaving the read idle. NULL for an empty value. */
+char *linux_window_clipboard_read_take(LinuxWindow *window, size_t *len);
+/** Abandons the read: its pipe is closed and any taken value dropped. */
 void linux_window_clipboard_read_cancel(LinuxWindow *window);
 
 /** Puts `text` on the Wayland selection as text/plain; NULL or an empty string clears it. */

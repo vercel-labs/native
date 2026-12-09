@@ -339,11 +339,17 @@ export declare function hostCompositionRect(x: number, y: number, w: number, h: 
  */
 export declare function hostClipboardRead(format: string, receive: (value: string) => void): void;
 /**
- * One format the clipboard holds, for a paste: the host may have to wait on the selection's owner
- * (a pipe another program writes), so it answers 1 when `receive` is called later, on the event
- * loop, and 0 when `receive` was already called before this returns.
+ * Starts a deferred clipboard read: a native selection can be a pipe another program owns, so the
+ * host collects it on its event loop instead of inside a call. Answers 1 when a read began (see
+ * hostClipboardReadStatus), 0 when there is no selection and hostClipboardRead reads its own store.
  */
-export declare function hostClipboardReadAsync(format: string, receive: (value: string) => void): number;
+export declare function hostClipboardReadStart(format: string): number;
+/** The deferred read's state: 0 idle, 1 in flight, 2 ready to take, 3 failed. */
+export declare function hostClipboardReadStatus(): number;
+/** Hands over the ready value inside the call; "" when the read failed. */
+export declare function hostClipboardReadValue(receive: (value: string) => void): void;
+/** Abandons the deferred read. */
+export declare function hostClipboardReadCancel(): void;
 /**
  * Replaces the clipboard's contents: `text` as text/plain, and `html` as text/html when it isn't
  * empty. An empty `text` with no `html` clears it.
