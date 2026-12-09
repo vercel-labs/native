@@ -60,7 +60,6 @@ const CI_ONLY = [
 ];
 /** A four-core hosted runner completes about seven batches (70 pages) in the 30-minute WPT lane. */
 const PR_PAGE_CAP = 400;
-const PAGES_PER_SHARD = 70;
 /**
  * The committed results count fewer pages than the pinned checkout runs: in run 46591762790 the
  * six core directories held 981 result rows but 1,484 runnable pages (371 per shard). Size the
@@ -245,11 +244,25 @@ function main() {
       const capSmoke = Math.min(0.2, Math.floor((PR_PAGE_CAP / runnablePages) * 1000) / 1000);
       wptSmoke = wptSmoke === "" ? String(capSmoke) : String(Math.min(Number(wptSmoke), capSmoke));
     }
-    const budgetPages = Math.ceil(runnablePages * (wptSmoke === "" ? 1 : Number(wptSmoke)));
+    // The pages the runner will actually take: --smoke keeps at least fifteen pages of every
+    // selected directory (a suite is never sampled away), and it samples before it shards, so
+    // this is the total the shards divide.
+    const dirPages = pagesByDir();
+    const sampledPages = wptDirs.reduce((sum, dir) => {
+      const run = Math.ceil((dirPages.get(dir) ?? 0) * RESULTS_TO_RUNNABLE);
+      if (wptSmoke === "") return sum + run;
+      return sum + Math.min(run, Math.max(15, Math.ceil(run * Number(wptSmoke))));
+    }, 0);
     // A selected directory with no rows in the committed results (the accessibility suites are
-    // one) still needs a job: the shard count is a budget, not a reason to run nothing.
+    // one) still needs a job: the shard count is a budget, not a reason to run nothing. The lane
+    // has a 45-minute budget, and after the measured setup a page takes about 19.6 s, so a shard
+    // gets the pages that fit with a margin; a large directory set grows the shard count (up to
+    // twelve) rather than overrunning the cap.
     if (wptDirs.length > 0) {
-      const count = Math.min(6, Math.max(1, Math.ceil(Math.max(1, budgetPages) / PAGES_PER_SHARD)));
+      const durations = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), "wpt-durations.json"), "utf8"));
+      const perShard = Math.max(1, Math.floor(((Number(durations.laneSeconds) - Number(durations.setupSeconds)) /
+        Number(durations.secondsPerPage)) * Number(durations.safety)));
+      const count = Math.min(12, Math.max(1, Math.ceil(Math.max(1, sampledPages) / perShard)));
       wptMatrix = Array.from({ length: count }, (_, at) => ({ shard: at + 1 }));
     }
 
