@@ -1,17 +1,26 @@
 // Regression tests for getBoundingClientRect and getClientRects on inline boxes: an inline box
 // reports one rect per run of content per line (a line break and a nested inline box split it),
 // each the box's font box plus its vertical padding and border, with its margins left out, and
-// the bounding rect is the union of those. Every expected line was taken from Chrome.
+// the bounding rect is the union of those. Every expected line was taken from Chrome with the
+// bundled fixture font.
 //   npm test
 
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { copyFileSync, mkdtempSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
+
+// The font is pinned to the bundled tests/fixtures/inter-regular.ttf, so the advances and the
+// font box are the page's own face on every platform; the expected numbers below are Chrome's
+// for it. A system stack resolves to a different face on macOS and on Linux, and the rects then
+// differ by a pixel or so for reasons that have nothing to do with the layout under test.
+const FIXTURES = join(dirname(fileURLToPath(import.meta.url)), "fixtures");
 
 const PAGE = `<!doctype html>
 <html><head><meta name="native-window" content="width=400, height=900"><style>
-body { margin: 0; width: 200px; font-family: system-ui; font-size: 16px; }
+@font-face { font-family: "Fixture"; src: url("inter-regular.ttf"); }
+body { margin: 0; width: 200px; font-family: "Fixture"; font-size: 16px; }
 </style></head><body>
 <div style="line-height:normal"><span id="a">x</span></div>
 <div style="line-height:30px"><span id="b">x</span></div>
@@ -56,36 +65,38 @@ requestAnimationFrame(() => {
 });
 `;
 
-// The lines Chrome prints for the same page and script.
+// The lines Chrome prints for the same page and script, with the fixture font: measured at
+// deviceScaleFactor 1 with --font-render-hinting=none, whose unhinted advances the hosts draw.
 const EXPECTED_LOG: [string, string][] = [
-  ["an inline box's rect is its font box, not its line height", "a bcr=0,0,8.08,18 rects=0,0,8.08,18"],
-  ["a taller line box leaves the rect where it is", "b bcr=0,24,8.08,18 rects=0,24,8.08,18"],
-  ["a shorter line box doesn't clip the rect", "c bcr=0,44,8.08,18 rects=0,44,8.08,18"],
-  ["a larger font makes a taller rect", "d bcr=0,58,14.45,35 rects=0,58,14.45,35"],
-  ["padding and border grow the rect, margins stay out", "e bcr=2,89,16.08,26 rects=2,89,16.08,26"],
+  ["an inline box's rect is its font box, not its line height", "a bcr=0,0,8.73,20 rects=0,0,8.73,20"],
+  ["a taller line box leaves the rect where it is", "b bcr=0,25,8.73,20 rects=0,25,8.73,20"],
+  ["a shorter line box doesn't clip the rect", "c bcr=0,45,8.73,20 rects=0,45,8.73,20"],
+  ["a larger font makes a taller rect", "d bcr=0,60,16.39,36 rects=0,60,16.39,36"],
+  ["padding and border grow the rect, margins stay out", "e bcr=2,92,16.73,28 rects=2,92,16.73,28"],
   ["an empty inline box reports one empty rect at the top of its line",
-    "f bcr=0,111,0,0 rects=0,111,0,0"],
-  ["an inline box beside another starts at its own text", "g bcr=0,111,27,18 rects=0,111,27,18"],
-  ["a space before it belongs to neither", "h bcr=31.19,111,26.41,18 rects=31.19,111,26.41,18"],
+    "f bcr=0,116,0,0 rects=0,116,0,0"],
+  ["an inline box beside another starts at its own text", "g bcr=0,116,28.38,20 rects=0,116,28.38,20"],
+  ["a space before it belongs to neither", "h bcr=32.88,116,27.88,20 rects=32.88,116,27.88,20"],
   ["a nested inline box splits the outer box into runs",
-    "i bcr=0,129,50.5,18 rects=0,129,18.03,18 | 18.03,129,18.16,18 | 36.19,129,14.31,18"],
-  ["the nested box reports its own run", "j bcr=18.03,129,18.16,18 rects=18.03,129,18.16,18"],
-  ["a space inside the box is part of its rect", "k bcr=0,147,20.64,18 rects=0,147,20.64,18"],
+    "i bcr=0,136,52.97,20 rects=0,136,18.78,20 | 18.78,136,18.94,20 | 37.72,136,15.25,20"],
+  ["the nested box reports its own run", "j bcr=18.78,136,18.94,20 rects=18.78,136,18.94,20"],
+  ["a space inside the box is part of its rect", "k bcr=0,156,22.23,20 rects=0,156,22.23,20"],
   ["a display:none inline box has no rects", "n bcr=0,0,0,0 rects="],
-  ["a margin moves the rect but not its width", "m1 bcr=5,165,13.61,18 rects=5,165,13.61,18"],
-  ["an inline-block inside the box doesn't split its rect", "p1 bcr=0,184,44.03,18 rects=0,184,44.03,18"],
-  ["the inline-block reports its own border box", "ib bcr=11.52,186,20,10 rects=11.52,186,20,10"],
+  ["a margin moves the rect but not its width", "m1 bcr=5,176,14.02,20 rects=5,176,14.02,20"],
+  ["an inline-block inside the box doesn't split its rect", "p1 bcr=0,196,44.78,20 rects=0,196,44.78,20"],
+  ["the inline-block reports its own border box", "ib bcr=11.98,199,20,10 rects=11.98,199,20,10"],
   ["a wrapped inline box reports one rect per line",
-    "w1 bcr=0,202,47.81,72 rects=0,202,37.89,18 | 0,220,35.06,18 | 0,238,47.81,18 | 0,256,33.3,18"],
+    "w1 bcr=0,216,50.38,80 rects=0,216,39.86,20 | 0,236,36.84,20 | 0,256,50.38,20 | 0,276,34.98,20"],
   // The empty inline box in this box records a fragment, but it is on no line, so it must not
   // stop the child's margin collapsing through the box's own negative top margin.
   ["an inline box around a block leaves the box's margins collapsing through",
-    "col bcr=0,324,100,20 rects=0,324,100,20"],
+    "col bcr=0,346,100,20 rects=0,346,100,20"],
   ["a detached element has no rects", "detached=0 0"],
 ];
 
 function buildAndRun(): string {
   const dir = mkdtempSync(join(tmpdir(), "native-inline-rects-"));
+  copyFileSync(join(FIXTURES, "inter-regular.ttf"), join(dir, "inter-regular.ttf"));
   writeFileSync(join(dir, "index.html"), PAGE);
   writeFileSync(join(dir, "app.ts"), SCRIPT);
   const exe = join(dir, "app");
