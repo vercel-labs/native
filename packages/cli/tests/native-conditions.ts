@@ -1,0 +1,132 @@
+// A package that ships more than one build picks the same file for `native build` and for
+// `native dev`: both resolve package.json exports/imports with the same condition set, the
+// runtime's own "native" first, and the package's key order decides among the rest. A bare Node
+// builtin ("fs/promises", not only "node:fs/promises") is left to the dev host, which installs
+// Node's require before the island runs.
+//   npm test
+
+import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { build } from "esbuild";
+import { vendorSources } from "../compiler/build.ts";
+import { devBundleOptions } from "../compiler/dev-bundle.ts";
+import { jsxSettings } from "../compiler/build.ts";
+import { IMPORT_CONDITIONS, REQUIRE_CONDITIONS, DEV_CONDITIONS, DEV_EXTERNALS, NATIVE_CONDITION } from "../compiler/conditions.ts";
+
+let failed = 0;
+function check(name: string, ok: boolean, detail = ""): void {
+  if (!ok) failed++;
+  console.log(`${ok ? "ok  " : "FAIL"} ${name}${ok || detail === "" ? "" : ` — ${detail}`}`);
+}
+
+// --- The condition set is the design's, for build and dev alike.
+check("the runtime's condition is named \"native\"", NATIVE_CONDITION === "native", NATIVE_CONDITION);
+check("an import accepts native, import, node, browser and default",
+  JSON.stringify(IMPORT_CONDITIONS) === JSON.stringify(["native", "import", "node", "browser", "default"]),
+  JSON.stringify(IMPORT_CONDITIONS));
+check("a require takes native, require, node, browser and default",
+  JSON.stringify(REQUIRE_CONDITIONS) === JSON.stringify(["native", "require", "node", "browser", "default"]),
+  JSON.stringify(REQUIRE_CONDITIONS));
+check("the dev bundle adds native and node to the browser platform's conditions",
+  JSON.stringify(DEV_CONDITIONS) === JSON.stringify(["native", "node"]), JSON.stringify(DEV_CONDITIONS));
+check("the dev bundle leaves node: specifiers to the host", DEV_EXTERNALS.includes("node:*"));
+check("the dev bundle leaves a bare builtin to the host", DEV_EXTERNALS.includes("fs/promises"));
+check("the dev bundle leaves native addons to the host", DEV_EXTERNALS.includes("*.node"));
+
+// --- One package, four builds, keyed by condition.
+const dir = mkdtempSync(join(tmpdir(), "native-conditions-"));
+const appDir = join(dir, "app");
+mkdirSync(appDir, { recursive: true });
+
+function packageWith(name: string, exportsMap: object): void {
+  const pkg = join(appDir, "node_modules", name);
+  mkdirSync(pkg, { recursive: true });
+  writeFileSync(join(pkg, "package.json"), JSON.stringify({ name, type: "module", exports: { ".": exportsMap } }));
+  for (const pick of ["native", "node", "browser", "default"]) {
+    writeFileSync(join(pkg, `${pick}.js`), `export const pick = ${JSON.stringify(pick)};\n`);
+  }
+}
+
+// `native` first: both resolvers take it.
+packageWith("native-first", { native: "./native.js", node: "./node.js", browser: "./browser.js", default: "./default.js" });
+// `browser` first but `native` present: both accept browser and native, so the package's own key
+// order decides and both resolvers agree on the browser build.
+packageWith("browser-first", { browser: "./browser.js", native: "./native.js", default: "./default.js" });
+// No `native` condition: both fall through to node's build, which precedes the browser one.
+packageWith("node-only", { node: "./node.js", browser: "./browser.js", default: "./default.js" });
+
+writeFileSync(join(appDir, "index.html"), `<!doctype html><html><head><meta charset="utf-8"><title>Conditions</title></head><body><script type="module" src="app.ts"></script></body></html>`);
+writeFileSync(join(appDir, "app.ts"),
+  `import { pick as a } from "native-first";\n` +
+  `import { pick as b } from "browser-first";\n` +
+  `import { pick as c } from "node-only";\n` +
+  `console.log(a, b, c);\n`);
+for (const pkg of ["native-first", "browser-first", "node-only"]) {
+  writeFileSync(join(appDir, `${pkg}.ts`), `import { pick } from "${pkg}";\nconsole.log(pick);\n`);
+}
+
+// --- The build: the vendored sources a build compiles.
+mkdirSync(join(dir, "build"), { recursive: true });
+const srcOut = join(dir, "build", "src");
+const vendored = vendorSources(appDir, srcOut);
+function vendoredPick(pkg: string): string {
+  for (const [source, out] of vendored) {
+    if (source.includes(`${pkg}${"/"}`) || source.includes(`${pkg}\\`)) {
+      return readFileSync(out, "utf8");
+    }
+  }
+  return "";
+}
+check("a build takes the package's native build", vendoredPick("native-first").includes('"native"'),
+  vendoredPick("native-first"));
+check("a build follows the package's key order when browser comes first",
+  vendoredPick("browser-first").includes('"browser"'), vendoredPick("browser-first"));
+check("a build without a native condition takes the node build",
+  vendoredPick("node-only").includes('"node"'), vendoredPick("node-only"));
+
+// --- The dev bundle: esbuild with exactly the options `native dev` uses.
+async function devOutput(entry: string): Promise<string> {
+  const options = devBundleOptions(entry, join(dir, "build", "dev-bundle.js"), appDir, jsxSettings(appDir, true));
+  const result = await build({ ...options, write: false });
+  return result.outputFiles?.map((file) => file.text).join("\n") ?? "";
+}
+
+const dev = await devOutput(join(appDir, "app.ts"));
+check("dev bundles all three packages", dev.includes("native-first") && dev.includes("browser-first") && dev.includes("node-only"));
+const devPick = async (pkg: string): Promise<string> => {
+  const text = await devOutput(join(appDir, `${pkg}.ts`));
+  return /pick = "(\w+)"/.exec(text)?.[1] ?? "";
+};
+check("dev takes the package's native build", (await devPick("native-first")) === "native");
+check("dev follows the package's key order when browser comes first", (await devPick("browser-first")) === "browser");
+check("dev without a native condition takes the node build", (await devPick("node-only")) === "node");
+
+// A bare builtin is a runtime load the island's Node require answers, not a bundle-time error.
+writeFileSync(join(appDir, "bare.ts"), `import { readFile } from "fs/promises";\nconsole.log(readFile);\n`);
+let bareError = "";
+let bare = "";
+try {
+  bare = await devOutput(join(appDir, "bare.ts"));
+} catch (error) {
+  bareError = (error as Error).message;
+}
+check("dev bundles an unprefixed Node builtin", bareError === "" && bare.includes('__require("fs/promises")'), bareError);
+writeFileSync(join(appDir, "prefixed.ts"), `import { readFile } from "node:fs/promises";\nconsole.log(readFile);\n`);
+let prefixed = "";
+try {
+  prefixed = await devOutput(join(appDir, "prefixed.ts"));
+} catch (error) {
+  prefixed = `error: ${(error as Error).message}`;
+}
+check("dev bundles a node:-prefixed builtin", prefixed.includes('__require("node:fs/promises")'), prefixed.slice(0, 300));
+
+// --- The two resolvers agree, package by package: the file each picks is the same.
+for (const pkg of ["native-first", "browser-first", "node-only"]) {
+  const buildPick = /pick = "(\w+)"/.exec(vendoredPick(pkg))?.[1];
+  const fromDev = await devPick(pkg);
+  check(`build and dev agree on ${pkg}`, buildPick !== undefined && buildPick === fromDev, `${buildPick} vs ${fromDev}`);
+}
+
+console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
+process.exit(failed === 0 ? 0 : 1);

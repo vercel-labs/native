@@ -23,6 +23,8 @@ import { TABLE_FIELDS } from "./fields.ts";
 import { BuildCache, cacheEnabled, fastKey, programIdentity, programKey, programManifest, readBuildRecord, runtimeDataFileNames, writeBuildRecord, writeManifest, type CacheEntry } from "./cache.ts";
 import { findScriptc } from "./scriptc.ts";
 export { findScriptc } from "./scriptc.ts";
+import { IMPORT_CONDITIONS, REQUIRE_CONDITIONS, NATIVE_CONDITION } from "./conditions.ts";
+export { IMPORT_CONDITIONS, REQUIRE_CONDITIONS } from "./conditions.ts";
 import { PAGE_TABLES_DIR, PAGE_TABLES_FILE } from "../shared/page-tables.ts";
 import { writeUpdateConfig } from "./updates.ts";
 import { BuildProgress, parseTimingLine, type TimingEvent } from "./progress.ts";
@@ -135,16 +137,31 @@ const esmResolve = typeof registerHooks === "function";
 // A package's "import" condition names the ESM build, which is the one an app's `import` runs;
 // require() would find its CommonJS build instead, whose requires scriptc can't compile.
 // import.meta.resolve only ever resolves from native's own file, so a resolve hook hands the
-// loader the app file to resolve from.
+// loader the app file to resolve from. The runtime's own condition goes with Node's, so a package
+// that ships a `native` build resolves to it here exactly as it does in the dev bundle.
 if (esmResolve) {
   registerHooks({
     resolve(specifier, context, nextResolve) {
       if (probeParent !== null && specifier.startsWith(PROBE)) {
-        return nextResolve(specifier.slice(PROBE.length), { ...context, parentURL: probeParent });
+        return nextResolve(specifier.slice(PROBE.length), {
+          ...context,
+          parentURL: probeParent,
+          conditions: probeConditions(context.conditions),
+        });
       }
       return nextResolve(specifier, context);
     },
   });
+}
+
+/** Node's resolve conditions with the runtime's and the browser's added in front, once each: the
+ *  set an exports object is read with is the one IMPORT_CONDITIONS names, plus whatever else the
+ *  running Node accepts (its `module-sync`, for one). Node keeps the process's conditions; a
+ *  package that ships a `native`, `browser` or `node` build resolves by its own key order, the
+ *  same way the dev bundle's esbuild resolves it. */
+function probeConditions(conditions: readonly string[] | undefined): string[] {
+  const merged = [NATIVE_CONDITION, "browser", ...(conditions ?? [])];
+  return merged.filter((condition, index) => merged.indexOf(condition) === index);
 }
 
 /** The file a specifier names, resolved as Node's ESM loader would from the importing file, so
@@ -328,9 +345,10 @@ function importsDeclarationTarget(value: any, dir: string): string | null {
   }
   if (value !== null && typeof value === "object") {
     // `types` names the declaration; the other conditions name the JavaScript that runs, whose
-    // sibling declares it. Node's object order decides between them, as it does for exports.
+    // sibling declares it. Node's object order decides between them, as it does for exports, and
+    // the runtime's own condition is one of the ones a declaration accepts.
     for (const key of Object.keys(value)) {
-      if (key !== "types" && key !== "node" && key !== "import" && key !== "default" && key !== "browser") continue;
+      if (!acceptedCondition(key, IMPORT_CONDITIONS)) continue;
       const hit = importsDeclarationTarget(value[key], dir);
       if (hit !== null) return hit;
     }
@@ -961,14 +979,13 @@ function packageManifest(pkg: string, file: string): { dir: string; data: any } 
 /** The type declarations an exports-map entry names. Only a `types` condition names one: the
  *  other conditions name the JavaScript that runs, which a copy must not be checked against. The
  *  condition's own value may be an object, as DefinitelyTyped writes it. */
-/** The conditions a bare import resolves with: a CommonJS declaration takes the package's
- *  `require` build, an ES module declaration its `import` build. A dual package names different
- *  types for the two, and picking the wrong one hands the program the other module's types.
- *  `node` is a condition of the runtime scriptc produces and `default` is the catch-all; the
- *  map's own key order decides among the conditions the importing declaration accepts, as Node
- *  and TypeScript resolve an exports object, so these lists name what is accepted, not an order. */
-export const IMPORT_CONDITIONS = ["import", "node", "browser", "default"] as const;
-export const REQUIRE_CONDITIONS = ["require", "node", "browser", "default"] as const;
+/** The conditions a bare import resolves with (see conditions.ts): a CommonJS declaration takes
+ *  the package's `require` build, an ES module declaration its `import` build, and both take the
+ *  runtime's `native` build ahead of them. A dual package names different types for the two, and
+ *  picking the wrong one hands the program the other module's types. `node` is a condition of the
+ *  runtime scriptc produces and `default` is the catch-all; the map's own key order decides among
+ *  the conditions the importing declaration accepts, as Node and TypeScript resolve an exports
+ *  object, so these lists name what is accepted, not an order. */
 
 /** Whether an exports or imports map key is a condition this resolution accepts: `types` names a
  *  declaration outright, `default` is the fallback, and the rest are the importing module's. */

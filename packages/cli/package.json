@@ -15,9 +15,19 @@
     "runtime",
     "shared",
     "host",
+    "types",
+    "tsconfig.app.json",
     "README.md",
     "LICENSE"
   ],
+  "exports": {
+    ".": "./dist/native.js",
+    "./types": {
+      "types": "./types/index.d.ts"
+    },
+    "./tsconfig.json": "./tsconfig.app.json",
+    "./package.json": "./package.json"
+  },
   "scriptc": {
     "source": true
   },
@@ -34,6 +44,7 @@
     "@scriptc/experimental": "^0.5.1",
     "@scriptc/node": "^0.5.1",
     "@scriptc/types": "^0.5.1",
+    "@types/node": "^22.15.21",
     "esbuild": "^0.27.7",
     "scriptc": "^0.5.1"
   },
@@ -50,7 +61,6 @@
     "@scriptc/libnode-linux-x64-gnu": "^0.5.1"
   },
   "devDependencies": {
-    "@types/node": "^22.15.21",
     "typescript": "^5.8.3"
   },
   "repository": {

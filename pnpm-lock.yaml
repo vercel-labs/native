@@ -691,6 +691,9 @@ importers:
       '@scriptc/types':
         specifier: ^0.5.1
         version: 0.5.1
+      '@types/node':
+        specifier: ^22.15.21
+        version: 22.20.5
       esbuild:
         specifier: ^0.27.7
         version: 0.27.7
@@ -698,9 +701,6 @@ importers:
         specifier: ^0.5.1
         version: 0.5.1
     devDependencies:
-      '@types/node':
-        specifier: ^22.15.21
-        version: 22.20.5
       typescript:
         specifier: ^5.8.3
         version: 5.9.3
