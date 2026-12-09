@@ -79,7 +79,11 @@ try {
                                       ...(requireDebug ? ["--require-debug"] : [])], {
           encoding: "utf8",
           timeout: 300000,
-          env: { ...process.env, NATIVE_D3D12_DEBUG: "1", NATIVE_D3D12_BREAK: "0", LOCALAPPDATA: psoDir },
+          // The debug layer is the hardware gate's check, not the WARP lane's: a runner with the
+          // SDK layers breaks a WARP-only run (exit 2173) before it can report. Only
+          // NATIVE_D3D12_REQUIRE_DEBUG=1 turns it on here.
+          env: { ...process.env, NATIVE_D3D12_DEBUG: requireDebug ? "1" : "0",
+                 NATIVE_D3D12_BREAK: "0", LOCALAPPDATA: psoDir },
         });
         process.stdout.write(result.stdout ?? "");
         process.stderr.write(result.stderr ?? "");

@@ -337,11 +337,14 @@ static void enable_debug_layer(void) {
 static void attach_info_queue(void) {
   if (!g_debug_enabled || g_device == NULL) return;
   if (FAILED(g_device->QueryInterface(IID_PPV_ARGS(&g_info_queue))) || g_info_queue == NULL) return;
-  g_info_queue->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_CORRUPTION, TRUE);
-  // A debug-layer error stops a developer where it happens. The automated gate sets this to 0
-  // and reads the stored messages after its run instead, so it reports the error rather than a
-  // break in the test process.
-  if (env_is_set("NATIVE_D3D12_BREAK") || getenv("NATIVE_D3D12_BREAK") == NULL) {
+  // A debug-layer error stops a developer where it happens. The automated gate sets
+  // NATIVE_D3D12_BREAK=0, which must turn off every break, and reads the stored messages after
+  // its run instead; otherwise a break would end the process (exit 2173) and lose its buffered
+  // output before the error could be reported.
+  const char *break_env = getenv("NATIVE_D3D12_BREAK");
+  int break_on_error = break_env == NULL || (break_env[0] != 0 && strcmp(break_env, "0") != 0);
+  if (break_on_error) {
+    g_info_queue->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_CORRUPTION, TRUE);
     g_info_queue->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_ERROR, TRUE);
   }
 }
@@ -1764,6 +1767,22 @@ int gpu_d3d12_debug_error_count(void) {
     free(message);
   }
   return errors;
+}
+
+void gpu_d3d12_debug_print_messages(void) {
+  if (g_info_queue == NULL) return;
+  UINT64 count = g_info_queue->GetNumStoredMessages();
+  for (UINT64 i = 0; i < count; i++) {
+    SIZE_T length = 0;
+    if (g_info_queue->GetMessage(i, NULL, &length) != S_OK || length == 0) continue;
+    D3D12_MESSAGE *message = (D3D12_MESSAGE *)malloc(length);
+    if (message == NULL) continue;
+    if (g_info_queue->GetMessage(i, message, &length) == S_OK) {
+      fprintf(stderr, "native: d3d12 debug severity=%d id=%d %s\n", (int)message->Severity,
+              (int)message->ID, message->pDescription != NULL ? message->pDescription : "");
+    }
+    free(message);
+  }
 }
 
 int gpu_d3d12_recover(void) {

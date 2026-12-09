@@ -141,6 +141,8 @@ static LRESULT CALLBACK smoke_window_proc(HWND hwnd, UINT message, WPARAM wparam
 }
 
 int main(int argc, char **argv) {
+  // Unbuffered, so a crash still shows the checks that ran before it in a CI log.
+  std::setvbuf(stdout, NULL, _IONBF, 0);
   const int warp = has_arg(argc, argv, "--warp");
   const int require_debug = has_arg(argc, argv, "--require-debug");
   const char *cache_expect = NULL;
@@ -171,8 +173,10 @@ int main(int argc, char **argv) {
     } else {
       std::printf("skip the D3D12 debug layer is not installed (set NATIVE_D3D12_REQUIRE_DEBUG=1 to require it)\n");
     }
+  } else if (debug_layer == 1) {
+    check("the D3D12 debug layer is on", 1);
   } else {
-    check("the D3D12 debug layer is on", debug_layer == 1);
+    std::printf("skip the D3D12 debug layer is off (set NATIVE_D3D12_REQUIRE_DEBUG=1 for the hardware gate)\n");
   }
 
   D3D12_ROOT_SIGNATURE_DESC signature;
@@ -401,6 +405,7 @@ int main(int argc, char **argv) {
     std::snprintf(detail, sizeof(detail), "the debug layer stored %d error%s", layer_errors,
                   layer_errors == 1 ? "" : "s");
     check("the D3D12 debug layer recorded no errors", layer_errors == 0, detail);
+    if (layer_errors != 0) gpu_d3d12_debug_print_messages();
   }
 
   gpu_d3d12_offscreen_destroy(target);

@@ -36,6 +36,8 @@ const char *gpu_d3d12_adapter_name(void);
 int gpu_d3d12_debug_layer(void);
 /** How many ERROR or CORRUPTION messages the debug layer's info queue holds, 0 without it. */
 int gpu_d3d12_debug_error_count(void);
+/** Writes every stored debug-layer message (severity, id, description) to stderr. */
+void gpu_d3d12_debug_print_messages(void);
 
 /**
  * Creates the window's flip-model swap chain (`IDXGISwapChain3`, three BGRA8 buffers, flip
