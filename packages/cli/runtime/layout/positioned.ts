@@ -3,7 +3,7 @@
 import * as P from "../../shared/props.ts";
 import { Node, document, boxKids, isInTopLayer } from "../dom.ts";
 import { fitHeight, layoutBox } from "./box.ts";
-import { aspectRatio, aspectW, borderBottom, borderLeft, borderRight, borderTop, boundedRatioH, clampH, clampW, clipsX, clipsY, display, inlineMirrored, intrinsicBoxW, isIntrinsicSize, isOutOfFlow, isReplaced, len, lenPhys, padH, padV, place, sizeUnit, specH, specW, stretchFill, viewport, zeroIfNaN, allChildren } from "./box-model.ts";
+import { aspectRatio, aspectW, borderBottom, borderLeft, borderRight, borderTop, boundedRatioH, clampH, clampOrthoWidth, clampW, clipsX, clipsY, display, inlineMirrored, intrinsicBoxW, isIntrinsicSize, isOutOfFlow, isReplaced, len, lenPhys, padH, padV, place, sizeUnit, specH, specW, stretchFill, viewport, zeroIfNaN, allChildren } from "./box-model.ts";
 import { contentMaxWidth, contentMinWidth, maxContentWidth } from "./text.ts";
 import { isVerticalText, lineHeightPx, usedWritingMode } from "../style.ts";
 import { hasTransform, pageMatrix } from "../transform.ts";
@@ -106,43 +106,6 @@ function chainOffset(el: Node, stop: Node | null, horizontal: boolean): number {
     a = a.parentElement;
   }
   return s;
-}
-
-/**
- * The clamp a width takes when its `%` padding measures a different basis than its `%` width and
- * min/max width: a horizontal box in a turned frame states its width across the page against the
- * containing block's block axis, while its padding measures the inline one, which runs down the
- * page (CSS Writing Modes 3 §§7.2-7.3). So the width basis is the containing block's width and the
- * padding basis its height, where the shared clamp would use the width for both.
- */
-function clampOrthoWidth(el: Node, w: number, cbW: number, cbH: number): number {
-  const pad = padH(el, cbH);
-  const border = el.sv[P.P_BOX_SIZING] === P.BS_BORDER;
-  const adj = border ? 0 : pad;
-  // Resolve `min-width` and `max-width` independently rather than handing a keyword to the shared
-  // clamp: that one reads `%` padding off the width basis for both limits and the padding floor,
-  // but here the padding measures the containing block's height. Each limit resolves to the value
-  // the box sizing compares — a content-box length, or the border-box width a keyword names,
-  // measured from the content alone on that same padding basis — and the two apply here, once,
-  // in the order CSS Sizing 3 §5.2 has them: a maximum, then a minimum that may lift it again.
-  const limit = (p: number): number => {
-    const u = sizeUnit(el, p);
-    if (u === P.U_STRETCH) {
-      // The fill is across the page, but the `%` margins it nets out measure the inline size.
-      const fill = stretchFill(el, true, cbW, cbH);
-      return Number.isNaN(fill) ? NaN : border ? fill : fill - pad;
-    }
-    if (isIntrinsicSize(u)) {
-      const box = intrinsicBoxW(el, u, cbW, cbH, NaN, true);
-      return border ? box : box - pad;
-    }
-    return len(el, p, cbW);
-  };
-  const max = limit(P.P_MAX_WIDTH);
-  const min = limit(P.P_MIN_WIDTH);
-  if (!Number.isNaN(max) && w > max + adj) w = max + adj;
-  if (!Number.isNaN(min) && w < min + adj) w = min + adj;
-  return Math.max(w, pad);
 }
 
 /**
@@ -332,8 +295,12 @@ export function placeOutOfFlow(el: Node): void {
     // hands it the inline size first, and a horizontal box in a turned frame the inline size as
     // well, since the padding it resolves measures that size. The second basis is the frame's
     // block axis, which is the containing block's width for a turned box and its height for a
-    // horizontal one.
-    layoutBox(el, cbH, vEl ? cbW : cbH, vEl ? inline : block, vEl ? block : inline, false);
+    // horizontal one. A replaced box states its `%` width and min/max width across the page, on
+    // that block axis, rather than on the inline size its padding still measures, so it is handed
+    // that width basis explicitly (see layoutReplaced): the two sizes can be equal, in a square
+    // containing block, and the box is still orthogonal.
+    layoutBox(el, cbH, vEl ? cbW : cbH, vEl ? inline : block, vEl ? block : inline, false, undefined, undefined,
+      !vEl && replaced ? cbW : undefined);
     // The box is back in the page's axes, so an auto block size is the width to clamp.
     if (Number.isNaN(block)) el.w = vEl ? clampH(el, el.w, cbH, cbW) : clampOrthoWidth(el, el.w, cbW, cbH);
     el.fixedViewport = el.sv[P.P_POSITION] === P.POS_FIXED && cb === null;

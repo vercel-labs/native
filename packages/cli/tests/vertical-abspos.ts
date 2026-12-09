@@ -15,6 +15,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { encodePng } from "./png.ts";
 
 let failed = 0;
 function check(name: string, ok: boolean, detail = ""): void {
@@ -130,6 +131,34 @@ html, body { margin: 0; }
   </div>
 </div>
 
+<!-- fit-content leaves room for the % margins the box is placed by, which measure the containing
+     block's inline size: 10% of the 200px height on each side, so the content fits the 60px the
+     100px block axis leaves rather than the 80px a 10% of that axis would leave -->
+<div class="cb vrl" id="cbVrlFitMargins" style="width:100px; height:200px">
+  <div class="abs htb" id="vrlOrthoFitMargins" style="width:fit-content; margin-left:10%; margin-right:10%; height:20px; left:0; top:0">
+    <span style="display:inline-block; width:60px; height:10px"></span> <span style="display:inline-block; width:60px; height:10px"></span>
+  </div>
+</div>
+
+<!-- a replaced box in a turned frame states its % width across the page: 50% of the 100px block
+     axis is a 50px image, and its own 2:1 ratio makes it 25px tall -->
+<div class="cb vrl" id="cbVrlReplaced" style="width:100px; height:200px">
+  <img class="abs htb" id="vrlOrthoReplacedPct" src="dot.png" style="width:50%; left:0; top:0">
+</div>
+
+<!-- the same basis for its % max-width, which its aspect-ratio then squares: 40% of the 100px
+     block axis caps the 160px image at 40px, and the ratio makes it 40px tall -->
+<div class="cb vrl" id="cbVrlReplacedRatio" style="width:100px; height:200px">
+  <img class="abs htb" id="vrlOrthoReplacedRatio" src="dot.png" style="aspect-ratio:1/1; max-width:40%; left:0; top:0">
+</div>
+
+<!-- a square containing block makes both bases the same size, and the box is still orthogonal:
+     90% of the 200px block axis is 180px, 50% of the 200px height is 100px, and the max-content
+     limit the 100px height names through the 2:1 ratio, 200px, leaves the 180px width alone -->
+<div class="cb vrl" id="cbVrlReplacedSquare" style="width:200px; height:200px">
+  <img class="abs htb" id="vrlOrthoReplacedSquare" src="dot.png" style="width:90%; height:50%; max-width:max-content; left:0; top:0">
+</div>
+
 <!-- a horizontal box in a turned frame measures percentage padding against the containing block's inline size -->
 <div class="cb vrl" id="cbVrlPct" style="width:100px; height:200px">
   <div class="abs htb" id="vrlOrthoPctPad" style="width:20px; height:20px; padding-left:10%; left:0; top:0"></div>
@@ -196,7 +225,8 @@ for (const id of ["vrlAuto", "vrlAutoRtl", "vrlBlockOver", "vrlInlineOver", "vrl
   "vrlBlockAutoMargins", "vrlInlineAutoMargins", "vrlInlineOverAutoMargins", "vrlInlineOverAutoMarginsRtl",
   "vrlPadRtlAuto", "vrlPadPctRtlAuto", "vrlOrthogonal", "vlrAuto", "vlrBlockOver", "srlAuto",
   "sllInlineOver", "sllInlineOverRtl", "vrlOrthoClampPct", "vrlOrthoClampKeyword", "vrlOrthoPctPad",
-  "vrlOrthoLimitOrder", "vrlOrthoLimitReverse", "vrlOrthoFitContent", "vrlOrthoAutoFit",
+  "vrlOrthoLimitOrder", "vrlOrthoLimitReverse", "vrlOrthoFitContent", "vrlOrthoFitMargins",
+  "vrlOrthoReplacedPct", "vrlOrthoReplacedRatio", "vrlOrthoReplacedSquare", "vrlOrthoAutoFit",
   "vrlOrthoRatioPct", "vrlOrthoRatioPx", "vrlOrthoStretchPct", "vrlOrthoStretchPx",
   "vrlOrthoMaxStretchPct", "vrlOrthoMaxStretchPx",
   "vrlStretchBorder", "vrlStretchContentPad", "vrlStretchInsets", "vrlStretchBorderInsets", "vrlStretchPctInsets", "htbVertical", "fx", "fy"]) {
@@ -207,6 +237,8 @@ for (const id of ["vrlAuto", "vrlAutoRtl", "vrlBlockOver", "vrlInlineOver", "vrl
 const dir = mkdtempSync(join(tmpdir(), "native-vertical-abspos-"));
 writeFileSync(join(dir, "index.html"), PAGE);
 writeFileSync(join(dir, "app.ts"), SCRIPT);
+// The replaced box's own size: 160x80, a 2:1 ratio.
+writeFileSync(join(dir, "dot.png"), encodePng(160, 80, () => [255, 255, 255]));
 const exe = join(dir, "app");
 const b = spawnSync("node", ["compiler/cli.ts", "build", dir, "-o", exe], { encoding: "utf8" });
 if (b.status !== 0) throw new Error(`build failed\n${b.stderr}`);
@@ -276,6 +308,21 @@ check("horizontal box in vertical cb, intrinsic limit over max-width", at("vrlOr
 check("horizontal box in vertical cb, min-width over keyword max-width", at("vrlOrthoLimitReverse") === "0,0,40,20", at("vrlOrthoLimitReverse"));
 // fit-content fits the content at the inline padding basis, and its own max-width measures the same.
 check("horizontal box in vertical cb, fit-content with keyword max-width", at("vrlOrthoFitContent") === "0,0,80,20", at("vrlOrthoFitContent"));
+// The fit also leaves room for the margins the box is placed by, which measure the inline size:
+// 10% of the 200px height on each side, so the box takes the 60px the block axis leaves between
+// them and starts at its 20px start margin, rather than taking the 80px a fit measured on the
+// 100px block axis would leave and overflowing its end margin.
+check("horizontal box in vertical cb, fit-content with % margins", at("vrlOrthoFitMargins") === "20,0,60,20", at("vrlOrthoFitMargins"));
+// A replaced box states `%` width across the page as well: 50% of the 100px block axis, and the
+// image's own 2:1 ratio gives it the 25px height.
+check("horizontal replaced box in vertical cb, % width", at("vrlOrthoReplacedPct") === "0,0,50,25", at("vrlOrthoReplacedPct"));
+// Its `%` max-width takes the same basis — 40% of the 100px block axis caps the 160px image at
+// 40px — and the ratio it states squares that.
+check("horizontal replaced box in vertical cb, % max-width with aspect-ratio", at("vrlOrthoReplacedRatio") === "0,0,40,40", at("vrlOrthoReplacedRatio"));
+// A square containing block gives both bases the same 200px, and the box still sizes orthogonally:
+// 90% width and 50% height make 180x100, and the max-content limit the height names through the
+// 2:1 ratio is 200px, where the natural 160px width would cap it at 160.
+check("horizontal replaced box in square vertical cb, max-content max-width", at("vrlOrthoReplacedSquare") === "0,0,180,100", at("vrlOrthoReplacedSquare"));
 // An auto width shrinks to fit on the inline padding basis as well: the 60px child and 10% of the
 // 200px inline size make an 80px border box, where 10% of the 100px block axis would leave 70px.
 check("horizontal box in vertical cb, auto width shrink-to-fit", at("vrlOrthoAutoFit") === "0,0,80,20", at("vrlOrthoAutoFit"));

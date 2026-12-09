@@ -405,7 +405,11 @@ export function intrinsicBoxW(el: Node, u: number, cbW: number, cbH: number = Na
   let out = max;
   if (u !== P.U_MAX_CONTENT) {
     const min = contentMinWidth(el, cbW, true, cbH, ownH, true, false, ortho);
-    out = u === P.U_MIN_CONTENT ? min : Math.min(max, Math.max(min, cbW - marginH(el, cbW)));
+    // The space a fit leaves is the block axis, `cbW`, net of the margins the box is placed by.
+    // Those measure the containing block's inline size, which is `cbH` for a box in a turned frame
+    // (CSS Writing Modes 3 §§7.2-7.3), the same basis its placement uses.
+    const avail = cbW - marginH(el, ortho ? cbH : cbW);
+    out = u === P.U_MIN_CONTENT ? min : Math.min(max, Math.max(min, avail));
   }
   el.measuringW = false;
   return out;
@@ -434,6 +438,43 @@ export function clampW(el: Node, w: number, cbW: number): number {
   if (!Number.isNaN(max) && w > max + adj) w = max + adj;
   if (!Number.isNaN(min) && w < min + adj) w = min + adj;
   return Math.max(w, padH(el, cbW));
+}
+
+/**
+ * The clamp a width takes when its `%` padding measures a different basis than its `%` width and
+ * min/max width: a horizontal box in a turned frame states its width across the page against the
+ * containing block's block axis, while its padding measures the inline one, which runs down the
+ * page (CSS Writing Modes 3 §§7.2-7.3). So the width basis is the containing block's width and the
+ * padding basis its height, where the shared clamp would use the width for both.
+ */
+export function clampOrthoWidth(el: Node, w: number, cbW: number, cbH: number): number {
+  const pad = padH(el, cbH);
+  const border = el.sv[P.P_BOX_SIZING] === P.BS_BORDER;
+  const adj = border ? 0 : pad;
+  // Resolve `min-width` and `max-width` independently rather than handing a keyword to the shared
+  // clamp: that one reads `%` padding off the width basis for both limits and the padding floor,
+  // but here the padding measures the containing block's height. Each limit resolves to the value
+  // the box sizing compares — a content-box length, or the border-box width a keyword names,
+  // measured from the content alone on that same padding basis — and the two apply here, once,
+  // in the order CSS Sizing 3 §5.2 has them: a maximum, then a minimum that may lift it again.
+  const limit = (p: number): number => {
+    const u = sizeUnit(el, p);
+    if (u === P.U_STRETCH) {
+      // The fill is across the page, but the `%` margins it nets out measure the inline size.
+      const fill = stretchFill(el, true, cbW, cbH);
+      return Number.isNaN(fill) ? NaN : border ? fill : fill - pad;
+    }
+    if (isIntrinsicSize(u)) {
+      const box = intrinsicBoxW(el, u, cbW, cbH, NaN, true);
+      return border ? box : box - pad;
+    }
+    return len(el, p, cbW);
+  };
+  const max = limit(P.P_MAX_WIDTH);
+  const min = limit(P.P_MIN_WIDTH);
+  if (!Number.isNaN(max) && w > max + adj) w = max + adj;
+  if (!Number.isNaN(min) && w < min + adj) w = min + adj;
+  return Math.max(w, pad);
 }
 
 /**
