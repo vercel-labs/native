@@ -69,21 +69,37 @@ try {
     console.log(`# gpu-d3d12-smoke: cross-compiled for x86_64-windows-gnu; the run needs Windows`);
   } else {
     const requireDebug = process.env.NATIVE_D3D12_REQUIRE_DEBUG === "1";
-    const runs: { label: string; args: string[] }[] = [
-      { label: "hardware", args: [] },
-      { label: "WARP", args: ["--warp"] },
-    ];
-    for (const run of runs) {
-      const result = spawnSync(exe, [...run.args, ...(requireDebug ? ["--require-debug"] : [])], {
-        encoding: "utf8",
-        timeout: 300000,
-        env: { ...process.env, NATIVE_D3D12_DEBUG: "1", NATIVE_D3D12_BREAK: "0" },
-      });
-      process.stdout.write(result.stdout ?? "");
-      process.stderr.write(result.stderr ?? "");
-      check(`the D3D12 smoke test passes on ${run.label}`,
-            result.status === 0,
-            result.error !== undefined ? result.error.message : `exit ${result.status}`);
+    // A fresh LOCALAPPDATA keeps the first run's pipeline cache out of the user's own: the
+    // second hardware run must read the blobs the first one wrote, and a WARP-only CI run loads
+    // the cache the run before it wrote because WARP is the only adapter it ever sees.
+    const psoDir = mkdtempSync(join(tmpdir(), "native-pso-cache-"));
+    try {
+      const warpForced = process.env.NATIVE_GPU_WARP === "1";
+      const firstLabel = warpForced ? "WARP (forced)" : "hardware";
+      const runs: { label: string; args: string[]; cache: string }[] = [
+        { label: firstLabel, args: [], cache: "create" },
+        { label: `${firstLabel}, warm pipeline cache`, args: [], cache: "load" },
+        { label: "WARP", args: ["--warp"], cache: warpForced ? "load" : "create" },
+      ];
+      for (const run of runs) {
+        const result = spawnSync(exe, [...run.args, `--pso-cache=${run.cache}`,
+                                     ...(requireDebug ? ["--require-debug"] : [])], {
+          encoding: "utf8",
+          timeout: 300000,
+          env: { ...process.env, NATIVE_D3D12_DEBUG: "1", NATIVE_D3D12_BREAK: "0", LOCALAPPDATA: psoDir },
+        });
+        process.stdout.write(result.stdout ?? "");
+        process.stderr.write(result.stderr ?? "");
+        check(`the D3D12 smoke test passes on ${run.label}`,
+              result.status === 0,
+              result.error !== undefined ? result.error.message : `exit ${result.status}`);
+      }
+    } finally {
+      try {
+        rmSync(psoDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
+      } catch {
+        // A file still open is harmless in the temp directory.
+      }
     }
   }
 } finally {

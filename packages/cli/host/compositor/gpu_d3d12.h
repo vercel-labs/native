@@ -13,6 +13,8 @@
 
 #include <stdint.h>
 
+#include "gpu_types.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -76,6 +78,44 @@ int gpu_d3d12_end(int present);
 /** Reads the whole of an offscreen target back as straight RGBA8, rows top down, `stride` bytes
  *  apart. The device must not be inside a frame. Answers 1 on success. */
 int gpu_d3d12_readback(int target, unsigned char *out, int stride);
+
+/** One entry in a scene's paint-ordered draw list: a primitive kind (GpuBatchKind) and its index
+ *  in the matching array. */
+typedef struct {
+  uint32_t kind;
+  uint32_t index;
+} GpuD3D12Draw;
+
+/** The primitives one frame draws, in paint order, in the layouts gpu_types.h defines. The device
+ *  packs the arrays into the frame's upload ring and binds them to the shared 13-DWORD root
+ *  signature; nothing in this structure is retained after the call. */
+typedef struct {
+  const GpuQuad *quads;
+  int quad_count;
+  const GpuImage *images;
+  int image_count;
+  const GpuTransform *xforms;
+  int xform_count;
+  const GpuClip *clips;
+  int clip_count;
+  const GpuD3D12Draw *draws;
+  int draw_count;
+} GpuD3D12Scene;
+
+/** Creates a BGRA8 sampled texture from premultiplied RGBA8 pixels, rows `stride` bytes apart,
+ *  and returns its id (>= 0), or -1. Not inside a frame. */
+int gpu_d3d12_texture_create(int w, int h, const unsigned char *pixels, int stride);
+/** Releases a texture made by gpu_d3d12_texture_create. */
+void gpu_d3d12_texture_destroy(int id);
+
+/** Encodes the scene into the frame gpu_d3d12_begin started, with the ui_quad and ui_image
+ *  pipelines. Call once per frame, after begin and before end. Answers 1 when every draw was
+ *  encoded. */
+int gpu_d3d12_draw_scene(const GpuD3D12Scene *scene);
+
+/** How many pipeline state objects the process created, and how many of them were created with
+ *  a driver PSO blob cached by a previous process. Read after a draw; the counters never reset. */
+void gpu_d3d12_pso_counters(int *created, int *cached);
 
 /**
  * Makes the `ID3D11On12Device` and its immediate context on first use, for the rare fallback span
