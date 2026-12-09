@@ -557,8 +557,10 @@ void mt_surface_end(CompBackend *backend) {
 
 int mt_mask_composite_available(CompBackend *backend) {
   if (backend == NULL) return 0;
-  MtBackend *m = (__bridge MtBackend *)backend->impl;
-  return mt_pipeline_named(m, "mask") != nil;
+  // A capability answer, not a build: the mask pipeline is compiled by the first mask that
+  // actually draws (mt_draw_quad_masked), so a page without masks does not pay for it on its
+  // first frame. Every frame asks this question on the full-compositor path.
+  return native_shader_pipeline_index("mask") >= 0;
 }
 
 /**
@@ -1784,6 +1786,9 @@ static id<MTLRenderPipelineState> mt_pipeline_at(MtBackend *m, int at) {
               error == nil ? "unknown error" : [[error description] UTF8String]);
     }
     m.pipelines[(NSUInteger)at] = state != nil ? state : [NSNull null];
+    if (state != nil && mt_debug()) {
+      fprintf(stderr, "native: metal pipeline %s built\n", kNativeShaderPipelines[at].name);
+    }
     return state;
   }
 }
