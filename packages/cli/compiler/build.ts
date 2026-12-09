@@ -7,7 +7,7 @@ import { readFileSync, writeFileSync, copyFileSync, mkdirSync, mkdtempSync, exis
 import { dirname, join, relative, resolve, basename, extname, sep } from "node:path";
 import { spawn, spawnSync, type SpawnOptions } from "node:child_process";
 import { availableParallelism, tmpdir, totalmem } from "node:os";
-import { createRequire, registerHooks } from "node:module";
+import { builtinModules, createRequire, registerHooks } from "node:module";
 import { createHash, randomUUID } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { installedPackage, nodeModulesDirs } from "./installed.ts";
@@ -204,7 +204,10 @@ function resolveRequired(spec: string, fromFile: string, appDir: string): string
   // given the runtime's condition, and the dev bundle's esbuild can, so a package that ships a
   // native CommonJS build beside its plain one must be read the same way by both.
   const bareSpec = !spec.startsWith(".") && !spec.startsWith("/") && !/^[a-z][a-z0-9+.-]*:/i.test(spec);
-  if (bareSpec) {
+  if (spec.startsWith("#")) {
+    const mappedImport = requiredImportsFile(spec, fromFile);
+    if (mappedImport !== null) return mappedImport;
+  } else if (bareSpec) {
     const mapped = requiredExportsFile(spec, fromFile, appDir);
     if (mapped !== null) return mapped;
   }
@@ -228,30 +231,51 @@ function resolveRequired(spec: string, fromFile: string, appDir: string): string
  *  a copy runs, so it is skipped. Null when the package has no exports map for the subpath, and
  *  the caller falls back to Node's own resolution. */
 function requiredExportsFile(spec: string, fromFile: string, appDir: string): string | null {
+  // A builtin is the host's, never a package of the same name: the dev bundle leaves "events" (and
+  // every other builtin) to the island's Node require, and a build that vendored a userland
+  // package called "events" would run different code.
+  if (builtinModules.indexOf(spec) >= 0) return null;
   const pkg = packageNameOf(spec);
   const parts = spec.split("/");
   const subpath = spec.startsWith("@") ? parts.slice(2).join("/") : parts.slice(1).join("/");
   const found = resolvePackageDir(pkg, fromFile) ?? resolvePackageDir(pkg, join(appDir, "_.js"));
   if (found === null) return null;
   const map = found.data.exports;
-  if (map !== null && typeof map === "object" && !Array.isArray(map)) {
-    // The map may key subpaths ("./x") or conditions for the root (native/require/default): an
-    // object with no subpath key is the root entry's condition object.
-    const keys = Object.keys(map);
-    const bySubpath = keys.some((key) => key === "." || key.startsWith("./"));
-    const entry = bySubpath
-      ? exportsEntry(map, subpath === "" ? "." : "./" + subpath)
-      : subpath === "" ? { value: map, match: "" } : null;
+  // `exports` may be one string or an array for the root, or the subpath/condition object. Any
+  // form it takes decides the entry; `main` is only for a package with no `exports` at all.
+  if (map !== undefined && map !== null) {
+    let entry: { value: any; match: string } | null = null;
+    if (typeof map === "string" || Array.isArray(map)) {
+      if (subpath === "") entry = { value: map, match: "" };
+    } else if (typeof map === "object") {
+      // The map may key subpaths ("./x") or conditions for the root (native/require/default): an
+      // object with no subpath key is the root entry's condition object.
+      const keys = Object.keys(map);
+      const bySubpath = keys.some((key) => key === "." || key.startsWith("./"));
+      entry = bySubpath
+        ? exportsEntry(map, subpath === "" ? "." : "./" + subpath)
+        : subpath === "" ? { value: map, match: "" } : null;
+    }
     if (entry === null) return null;
     const file = exportsRuntimeFile(entry.value, found.dir, entry.match, REQUIRE_CONDITIONS);
-    if (file === null) return null;
-    return copyableFile(sourceFileFor(file) ?? "");
+    return file === null ? null : copyableFile(sourceFileFor(file) ?? "");
   }
-  // A package without an exports map names its require entry with `main`.
   if (subpath === "" && typeof found.data.main === "string") {
     return copyableFile(sourceFileFor(join(found.dir, found.data.main)) ?? "");
   }
   return null;
+}
+
+/** The file a package's own `imports` map (`#internal`) names for a require, with the conditions a
+ *  require accepts. Node's createRequire can't be given the runtime's condition, so the map is
+ *  read here, and the bundle's esbuild resolves the same entry from its own conditions. */
+function requiredImportsFile(spec: string, fromFile: string): string | null {
+  const scope = packageScope(fromFile);
+  if (scope === null) return null;
+  const value = importsValue(scope.data.imports, spec);
+  if (value === undefined) return null;
+  const file = exportsRuntimeFile(value, scope.dir, "", REQUIRE_CONDITIONS);
+  return file === null ? null : copyableFile(sourceFileFor(file) ?? "");
 }
 
 /** The file itself when this build can copy it, null when it holds nothing to copy ("" included,

@@ -73,6 +73,41 @@ writeFileSync(join(requirer, "package.json"), JSON.stringify({ name: "requirer",
 writeFileSync(join(requirer, "index.cjs"), `const dual = require("dual-req");\nmodule.exports = { pick: dual.pick };\n`);
 writeFileSync(join(appDir, "require-app.ts"), `import { pick } from "requirer";\nconsole.log(pick);\n`);
 
+// A `#` import inside a package, with a native build beside its require one.
+const internal = join(appDir, "node_modules", "internal-user");
+mkdirSync(internal, { recursive: true });
+writeFileSync(join(internal, "package.json"), JSON.stringify({ name: "internal-user", main: "./index.cjs", imports: {
+  "#pick": { native: "./native.cjs", require: "./require.cjs", default: "./default.cjs" },
+} }));
+for (const pick of ["native", "require", "default"]) {
+  writeFileSync(join(internal, `${pick}.cjs`), `module.exports = { pick: ${JSON.stringify(pick)} };\n`);
+}
+writeFileSync(join(internal, "index.cjs"), `module.exports = require("#pick");\n`);
+writeFileSync(join(appDir, "internal-app.ts"), `import { pick } from "internal-user";\nconsole.log(pick);\n`);
+
+// `exports` as one string, with an older `main` that names a different file.
+const stringExports = join(appDir, "node_modules", "string-exports");
+mkdirSync(stringExports, { recursive: true });
+writeFileSync(join(stringExports, "package.json"), JSON.stringify({ name: "string-exports", main: "./legacy.cjs", exports: "./entry.cjs" }));
+writeFileSync(join(stringExports, "entry.cjs"), `module.exports = { pick: "entry" };\n`);
+writeFileSync(join(stringExports, "legacy.cjs"), `module.exports = { pick: "legacy" };\n`);
+const stringUser = join(appDir, "node_modules", "string-user");
+mkdirSync(stringUser, { recursive: true });
+writeFileSync(join(stringUser, "package.json"), JSON.stringify({ name: "string-user", main: "./index.cjs" }));
+writeFileSync(join(stringUser, "index.cjs"), `module.exports = require("string-exports");\n`);
+writeFileSync(join(appDir, "string-app.ts"), `import { pick } from "string-user";\nconsole.log(pick);\n`);
+
+// A userland package named like a builtin: a require of it stays the builtin, as in dev.
+const eventsPkg = join(appDir, "node_modules", "events");
+mkdirSync(eventsPkg, { recursive: true });
+writeFileSync(join(eventsPkg, "package.json"), JSON.stringify({ name: "events", main: "./index.cjs" }));
+writeFileSync(join(eventsPkg, "index.cjs"), `module.exports = { pick: "USERLAND-EVENTS" };\n`);
+const builtinUser = join(appDir, "node_modules", "builtin-user");
+mkdirSync(builtinUser, { recursive: true });
+writeFileSync(join(builtinUser, "package.json"), JSON.stringify({ name: "builtin-user", main: "./index.cjs" }));
+writeFileSync(join(builtinUser, "index.cjs"), `module.exports = require("events");\n`);
+writeFileSync(join(appDir, "builtin-app.ts"), `import events from "builtin-user";\nconsole.log(events);\n`);
+
 writeFileSync(join(appDir, "index.html"), `<!doctype html><html><head><meta charset="utf-8"><title>Conditions</title></head><body><script type="module" src="app.ts"></script></body></html>`);
 writeFileSync(join(appDir, "app.ts"),
   `import { pick as a } from "native-first";\n` +
@@ -102,6 +137,10 @@ check("a build follows the package's key order when browser comes first",
 check("a build without a native condition takes the node build",
   vendoredPick("node-only").includes('"node"'), vendoredPick("node-only"));
 check("a require takes the package's native build", vendoredPick("dual-req").includes('"native"'), vendoredPick("dual-req"));
+check("a require of a package's # import takes its native build", vendoredPick("internal-user").includes("native.cjs"), vendoredPick("internal-user"));
+check("a string exports entry wins over a package's main", vendoredPick("string-exports").includes('"entry"'), vendoredPick("string-exports"));
+check("a builtin name isn't vendored from a userland package",
+  vendoredPick("events") === "" && vendoredPick("builtin-user").includes('require("events")'), vendoredPick("builtin-user"));
 
 // --- The dev bundle: esbuild with exactly the options `native dev` uses.
 async function devOutput(entry: string): Promise<string> {
@@ -121,6 +160,12 @@ check("dev follows the package's key order when browser comes first", (await dev
 check("dev without a native condition takes the node build", (await devPick("node-only")) === "node");
 const requiredInDev = await devOutput(join(appDir, "require-app.ts"));
 check("dev takes the native build through a require()", /"native"/.test(requiredInDev), requiredInDev.slice(0, 500));
+const internalInDev = await devOutput(join(appDir, "internal-app.ts"));
+check("dev takes a package's native # import", /"native"/.test(internalInDev), internalInDev.slice(0, 500));
+const stringInDev = await devOutput(join(appDir, "string-app.ts"));
+check("dev takes the string exports entry", /"entry"/.test(stringInDev), stringInDev.slice(0, 500));
+const builtinInDev = await devOutput(join(appDir, "builtin-app.ts"));
+check("dev leaves a builtin name to Node", builtinInDev.includes('__require("events")') && !builtinInDev.includes("USERLAND-EVENTS"), builtinInDev.slice(0, 500));
 
 // A bare builtin is a runtime load the island's Node require answers, not a bundle-time error.
 writeFileSync(join(appDir, "bare.ts"), `import { readFile } from "fs/promises";\nconsole.log(readFile);\n`);
