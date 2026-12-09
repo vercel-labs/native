@@ -43,6 +43,16 @@ writeFileSync(join(dir, "app.ts"), SCRIPT);
 writeFileSync(board, "PASTED");
 const exe = join(dir, "app");
 
+// A runner without the sanitizer runtime skips rather than claiming the check: the compiler says
+// where libasan is, and a bare name means it has none to preload.
+const libasan = spawnSync("cc", ["-print-file-name=libasan.so"], { encoding: "utf8" }).stdout.trim();
+if (!libasan.startsWith("/")) {
+  console.log("ok   AddressSanitizer is not installed on this machine (skipped)");
+  console.log("\nall passed");
+  rmSync(dir, { recursive: true, force: true });
+  process.exit(0);
+}
+
 const flags = { ...process.env, NATIVE_HOST_CFLAGS: "-fsanitize=address -fno-omit-frame-pointer",
                 NATIVE_HOST_LDFLAGS: "asan" };
 const build = spawnSync("node", ["compiler/cli.ts", "build", dir, "-o", exe],
@@ -52,7 +62,6 @@ check("the sanitizer-built app builds", build.status === 0, (build.stderr ?? "")
 if (build.status === 0) {
   // The runtime has to load first; scriptc's link puts the host's objects before libasan, so the
   // library is preloaded from the same compiler that built it.
-  const libasan = spawnSync("cc", ["-print-file-name=libasan.so"], { encoding: "utf8" }).stdout.trim();
   const run = spawnSync(exe, [], { encoding: "utf8", env: {
     ...process.env,
     NATIVE_STEPS: "click #f | type ab | key Meta+Paste | wait 30",
