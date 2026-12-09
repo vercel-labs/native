@@ -3244,6 +3244,10 @@ static CompBackend *svg_blur_backend(void) {
 static int svg_filter_blur_gpu(void *ctx, uint8_t *px, int w, int h, double sx, double sy) {
   (void)ctx;
   if (px == NULL || w <= 0 || h <= 0) return 0;
+  // The portable kernel caps every box pass at radius 128, so a deviation past that is its capped
+  // result, not the Gaussian the GPU computes; keep those on the portable kernel so the GPU pass
+  // changes no existing output.
+  if (sx > 128.0 || sy > 128.0) return 0;
   CompBackend *b = svg_blur_backend();
   int stats = getenv("NATIVE_SVG_FILTER_STATS") != NULL;
   double started = stats ? now_ms() : 0;
@@ -3251,6 +3255,33 @@ static int svg_filter_blur_gpu(void *ctx, uint8_t *px, int w, int h, double sx, 
   if (stats) {
     fprintf(stderr, "native: svg filter blur %s %dx%d sigma %.2f %.2f %.3f ms\n",
             ok ? "gpu" : "cpu", w, h, sx, sy, now_ms() - started);
+  }
+  return ok;
+}
+
+/** A CSS `filter: blur()` wider than a few texels runs on the same system Metal device: the
+ *  region is padded with the transparent texels the portable kernel counts outside the bitmap, so
+ *  the edge falloff matches it. Small blurs keep the portable kernel, whose box passes are what
+ *  the small-radius reference images hold; `NATIVE_CPU_BLUR=1` keeps every blur there, the A/B
+ *  switch the Windows host uses too. Answers 0 to run the kernel. */
+static int css_filter_blur_gpu(unsigned char *px, size_t w, size_t h, size_t stride,
+                               double sigma) {
+  static int off = -1;
+  if (off < 0) {
+    const char *env = getenv("NATIVE_CPU_BLUR");
+    off = env != NULL && env[0] == '1' && env[1] == 0;
+  }
+  // A narrow blur is cheaper on the CPU than a command buffer and a readback, and its box
+  // approximation is what the small-radius reference images hold.
+  if (off || sigma < 12.0) return 0;
+  CompBackend *b = svg_blur_backend();
+  if (b == NULL) return 0;
+  int stats = getenv("NATIVE_CSS_BLUR_STATS") != NULL;
+  double started = stats ? now_ms() : 0;
+  int ok = mt_blur_rgba(b, px, (int)w, (int)h, (int)stride, sigma, sigma);
+  if (stats) {
+    fprintf(stderr, "native: css filter blur %s %zux%zu sigma %.2f %.3f ms\n",
+            ok ? "gpu" : "cpu", w, h, sigma, now_ms() - started);
   }
   return ok;
 }
@@ -7505,7 +7536,9 @@ static void apply_filters(LayerBitmap *b, const FilterOp *ops, int count, double
     const FilterOp *op = &ops[i];
     double m[20];
     if (op->kind == FK_BLUR) {
-      gauss_blur(b->px, b->w, b->h, b->stride, op->a * scale);
+      double sigma = op->a * scale;
+      if (!css_filter_blur_gpu(b->px, b->w, b->h, b->stride, sigma))
+        gauss_blur(b->px, b->w, b->h, b->stride, sigma);
     } else if (op->kind == FK_DROP_SHADOW) {
       drop_shadow(b->px, b->w, b->h, b->stride, op, scale);
     } else if (filter_matrix(op, m)) {
