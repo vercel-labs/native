@@ -74,10 +74,13 @@ try {
       { label: "WARP", args: ["--warp"] },
     ];
     for (const run of runs) {
+      // The debug layer is the hardware gate's check, not the WARP lane's: a runner that has
+      // the SDK layers installed breaks a WARP-only run (process exit 2173) before it can report.
+      // Only NATIVE_D3D12_REQUIRE_DEBUG=1 turns the layer on here.
       const result = spawnSync(exe, [...run.args, ...(requireDebug ? ["--require-debug"] : [])], {
         encoding: "utf8",
         timeout: 300000,
-        env: { ...process.env, NATIVE_D3D12_DEBUG: "1", NATIVE_D3D12_BREAK: "0" },
+        env: { ...process.env, NATIVE_D3D12_DEBUG: requireDebug ? "1" : "0", NATIVE_D3D12_BREAK: "0" },
       });
       process.stdout.write(result.stdout ?? "");
       process.stderr.write(result.stderr ?? "");

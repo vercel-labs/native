@@ -44,6 +44,7 @@ export const FAST_TESTS: ReadonlySet<string> = new Set([
   "ci-flake-log.ts",
   "ci-green-next.ts",
   "ci-quarantine.ts",
+  "ci-plan-canary.ts",
   "ci-select-pr.ts",
   "ci-select-wpt-dirs.ts",
   "ci-suite-import.ts",
@@ -62,6 +63,7 @@ export const FAST_TESTS: ReadonlySet<string> = new Set([
   "example-coverage.ts",
   "example-selection.ts",
   "html-parse.ts",
+  "individual-transform-calc.ts",
   "jsx-dev-runtime-types.ts",
   "linux-window-live.ts",
   "linux-window.ts",
@@ -81,6 +83,7 @@ export const FAST_TESTS: ReadonlySet<string> = new Set([
   "svg-filter-core.ts",
   "transform-math.ts",
   "vendored-declaration-pairing.ts",
+  "vk-backend-smoke.ts",
   "wpt-pin.ts",
   "wpt-select.ts",
 ]);

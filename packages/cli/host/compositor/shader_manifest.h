@@ -57,6 +57,9 @@ static const NativeShaderPipeline kNativeShaderPipelines[] = {
   // The GPU rasterizer's solid quads (Stage A: axis-aligned fills and decoration lines).
   { "ui_quad", "ui_quad_vertex", "ui_quad_fragment", MTLPixelFormatBGRA8Unorm, MTLPixelFormatInvalid,
     1, NativeShaderBlendPremultiplied },
+  // A mask group drawn by the GPU rasterizer: content through the mask image's alpha.
+  { "ui_mask", "ui_image_vertex", "ui_mask_fragment", MTLPixelFormatBGRA8Unorm,
+    MTLPixelFormatInvalid, 1, NativeShaderBlendPremultiplied },
   // The GPU rasterizer's images, including CoreGraphics fallback spans and offscreen targets.
   { "ui_image", "ui_image_vertex", "ui_image_fragment", MTLPixelFormatBGRA8Unorm,
     MTLPixelFormatInvalid, 1, NativeShaderBlendPremultiplied },
