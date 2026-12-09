@@ -332,6 +332,19 @@ int main(int argc, char **argv) {
   }
   gpu_d3d12_texture_destroy(texture);
 
+  // 260 create/destroy rounds outlast the 255 texture descriptors a full heap holds; a destroyed
+  // texture must give its descriptor back, or uploads start failing before device teardown.
+  int churn_ok = 1;
+  for (int i = 0; i < 260; i++) {
+    int churn = gpu_d3d12_texture_create(1, 1, texels, 8);
+    if (churn < 0) {
+      churn_ok = 0;
+      break;
+    }
+    gpu_d3d12_texture_destroy(churn);
+  }
+  check("texture descriptors are reused after destroy", churn_ok, churn_ok ? "" : "creation failed");
+
   // A real HWND's flip-model chain: attach, clear three frames, present, resize, retarget.
   WNDCLASSEXW window_class;
   std::memset(&window_class, 0, sizeof(window_class));

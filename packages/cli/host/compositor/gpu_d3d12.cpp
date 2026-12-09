@@ -70,23 +70,20 @@ typedef struct {
   size_t ring_size;
   size_t ring_used;
   D3D12_GPU_VIRTUAL_ADDRESS ring_gpu;
-  /** This frame's next descriptor in the draw table heap, and whether it has been frozen by a
-   *  draw (a ring grow after that would invalidate addresses already in the command list). */
-  UINT srv_cursor;
+  /** Whether a draw has packed an address into the ring; a grow after that would invalidate it. */
   int ring_frozen;
 } GpuFrameSlot;
 
 /** A BGRA8 sampled texture and the shader-visible descriptor that names it. */
 typedef struct {
   ID3D12Resource *texture;
-  int srv_index;
+  /** The index of the two descriptors (the texture and the white texel) it owns. */
+  int table_pair;
   int w, h;
   int used;
 } GpuTexture;
 
 #define GPU_D3D12_TEXTURES 256
-/** Descriptor tables per frame slot. Two descriptors are needed for each run of draws. */
-#define GPU_D3D12_DRAW_TABLES 1024
 
 /** An offscreen colour target, and the readback staging buffer of the last size it needed. */
 typedef struct {
@@ -137,14 +134,17 @@ static GpuOffscreen g_offscreens[GPU_D3D12_OFFSCREENS];
 // The render pipelines and the views they bind. Everything here is made on the first draw, so a
 // device used only for its swap chain pays nothing for it.
 static ID3D12RootSignature *g_root_signature = NULL;
+// The shader-visible heap holds one two-descriptor table per texture: the texture at tex0 and
+// the white texel at tex1. A draw points the root table straight at its texture's pair; nothing
+// is copied, so no CopyDescriptorsSimple source-heap restriction applies.
 static ID3D12DescriptorHeap *g_srv_heap = NULL;
 static D3D12_CPU_DESCRIPTOR_HANDLE g_srv_start;
+static D3D12_GPU_DESCRIPTOR_HANDLE g_srv_gpu_start;
 static UINT g_srv_size = 0;
-static UINT g_srv_used = 0;
-static ID3D12DescriptorHeap *g_draw_heap = NULL;
-static D3D12_CPU_DESCRIPTOR_HANDLE g_draw_cpu_start;
-static D3D12_GPU_DESCRIPTOR_HANDLE g_draw_gpu_start;
-static UINT g_draw_size = 0;
+/** Pairs allocated; pair 0 is the white pair. A destroyed texture returns its pair here. */
+static UINT g_pair_used = 0;
+static UINT g_pair_free[GPU_D3D12_TEXTURES];
+static UINT g_pair_free_count = 0;
 static ID3D12PipelineState *g_pipelines[NATIVE_D3D12_PIPELINE_COUNT];
 static GpuTexture g_textures[GPU_D3D12_TEXTURES];
 static ID3D12Resource *g_white_texture = NULL;
@@ -794,7 +794,6 @@ int gpu_d3d12_begin(int target, int w, int h) {
   slot->list->OMSetRenderTargets(1, &rtv, FALSE, NULL);
 
   slot->ring_used = 0;
-  slot->srv_cursor = 0;
   slot->ring_frozen = 0;
   g_frame_slot = index;
   g_frame_target = target;
@@ -1002,9 +1001,8 @@ static void pipeline_state_release(void) {
   g_root_signature = NULL;
   if (g_srv_heap != NULL) g_srv_heap->Release();
   g_srv_heap = NULL;
-  if (g_draw_heap != NULL) g_draw_heap->Release();
-  g_draw_heap = NULL;
-  g_srv_used = 0;
+  g_pair_used = 0;
+  g_pair_free_count = 0;
   g_pipeline_state_failed = 0;
 }
 
@@ -1195,9 +1193,15 @@ static ID3D12Resource *upload_texture_resource(int w, int h, const unsigned char
   return texture;
 }
 
-static D3D12_CPU_DESCRIPTOR_HANDLE texture_srv_handle(int index) {
+static D3D12_CPU_DESCRIPTOR_HANDLE descriptor_cpu(UINT index) {
   D3D12_CPU_DESCRIPTOR_HANDLE handle = g_srv_start;
   handle.ptr += (SIZE_T)index * (SIZE_T)g_srv_size;
+  return handle;
+}
+
+static D3D12_GPU_DESCRIPTOR_HANDLE descriptor_gpu(UINT index) {
+  D3D12_GPU_DESCRIPTOR_HANDLE handle = g_srv_gpu_start;
+  handle.ptr += (UINT64)index * (UINT64)g_srv_size;
   return handle;
 }
 
@@ -1211,8 +1215,10 @@ static int make_white_texture(void) {
   srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
   srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
   srv.Texture2D.MipLevels = 1;
-  g_device->CreateShaderResourceView(g_white_texture, &srv, texture_srv_handle(0));
-  g_srv_used = 1;
+  // Pair 0 is white in both slots, for quads and for a texture that has no valid id.
+  g_device->CreateShaderResourceView(g_white_texture, &srv, descriptor_cpu(0));
+  g_device->CreateShaderResourceView(g_white_texture, &srv, descriptor_cpu(1));
+  g_pair_used = 1;
   return 1;
 }
 
@@ -1368,22 +1374,17 @@ static int ensure_pipeline_state(void) {
   D3D12_DESCRIPTOR_HEAP_DESC heap;
   memset(&heap, 0, sizeof(heap));
   heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-  heap.NumDescriptors = GPU_D3D12_TEXTURES;
+  // Two descriptors per texture, and the heap is shader-visible: the views are created into it
+  // directly, so it is never the source of a descriptor copy.
+  heap.NumDescriptors = GPU_D3D12_TEXTURES * 2;
   heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
   if (FAILED(g_device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&g_srv_heap)))) {
     g_pipeline_state_failed = 1;
     return 0;
   }
   g_srv_start = g_srv_heap->GetCPUDescriptorHandleForHeapStart();
+  g_srv_gpu_start = g_srv_heap->GetGPUDescriptorHandleForHeapStart();
   g_srv_size = g_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-  heap.NumDescriptors = D3D12_FRAME_SLOTS * GPU_D3D12_DRAW_TABLES;
-  if (FAILED(g_device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&g_draw_heap)))) {
-    g_pipeline_state_failed = 1;
-    return 0;
-  }
-  g_draw_cpu_start = g_draw_heap->GetCPUDescriptorHandleForHeapStart();
-  g_draw_gpu_start = g_draw_heap->GetGPUDescriptorHandleForHeapStart();
-  g_draw_size = g_srv_size;
   if (!make_root_signature()) {
     g_pipeline_state_failed = 1;
     return 0;
@@ -1398,7 +1399,7 @@ static int ensure_pipeline_state(void) {
 int gpu_d3d12_texture_create(int w, int h, const unsigned char *pixels, int stride) {
   if (w <= 0 || h <= 0 || pixels == NULL || stride < w * 4) return -1;
   if (!gpu_d3d12_init() || g_in_frame) return -1;
-  if (!ensure_pipeline_state() || g_srv_used >= GPU_D3D12_TEXTURES) return -1;
+  if (!ensure_pipeline_state()) return -1;
   int id = -1;
   for (int i = 0; i < GPU_D3D12_TEXTURES; i++) {
     if (!g_textures[i].used) {
@@ -1407,19 +1408,30 @@ int gpu_d3d12_texture_create(int w, int h, const unsigned char *pixels, int stri
     }
   }
   if (id < 0) return -1;
+  // A destroyed texture's descriptor pair is reused before the heap grows; pair 0 is white.
+  int pair = -1;
+  if (g_pair_free_count > 0) {
+    pair = (int)g_pair_free[--g_pair_free_count];
+  } else if (g_pair_used < GPU_D3D12_TEXTURES) {
+    pair = (int)g_pair_used++;
+  }
+  if (pair < 0) return -1;
   ID3D12Resource *texture = upload_texture_resource(w, h, pixels, stride);
-  if (texture == NULL) return -1;
-  int srv_index = (int)g_srv_used++;
+  if (texture == NULL) {
+    if (g_pair_free_count < GPU_D3D12_TEXTURES) g_pair_free[g_pair_free_count++] = (UINT)pair;
+    return -1;
+  }
   D3D12_SHADER_RESOURCE_VIEW_DESC srv;
   memset(&srv, 0, sizeof(srv));
   srv.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
   srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
   srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
   srv.Texture2D.MipLevels = 1;
-  g_device->CreateShaderResourceView(texture, &srv, texture_srv_handle(srv_index));
+  g_device->CreateShaderResourceView(texture, &srv, descriptor_cpu((UINT)pair * 2));
+  g_device->CreateShaderResourceView(g_white_texture, &srv, descriptor_cpu((UINT)pair * 2 + 1));
   GpuTexture *slot = &g_textures[id];
   slot->texture = texture;
-  slot->srv_index = srv_index;
+  slot->table_pair = pair;
   slot->w = w;
   slot->h = h;
   slot->used = 1;
@@ -1432,6 +1444,9 @@ void gpu_d3d12_texture_destroy(int id) {
   if (!slot->used) return;
   wait_idle();
   slot->texture->Release();
+  if (slot->table_pair > 0 && g_pair_free_count < GPU_D3D12_TEXTURES) {
+    g_pair_free[g_pair_free_count++] = (UINT)slot->table_pair;
+  }
   memset(slot, 0, sizeof(*slot));
 }
 
@@ -1519,7 +1534,7 @@ int gpu_d3d12_draw_scene(const GpuD3D12Scene *scene) {
   float push[4] = {(float)g_frame_w, (float)g_frame_h, 0.0f, 0.0f};
   ID3D12GraphicsCommandList *list = slot->list;
   list->SetGraphicsRootSignature(g_root_signature);
-  ID3D12DescriptorHeap *heaps[1] = {g_draw_heap};
+  ID3D12DescriptorHeap *heaps[1] = {g_srv_heap};
   list->SetDescriptorHeaps(1, heaps);
   list->SetGraphicsRoot32BitConstants(0, 4, push, 0);
   list->SetGraphicsRootShaderResourceView(2, xforms_gpu);
@@ -1559,7 +1574,7 @@ int gpu_d3d12_draw_scene(const GpuD3D12Scene *scene) {
         if (env_is_set("NATIVE_D3D12_DEBUG")) fprintf(stderr, "native: draw_scene ring run\n");
         return 0;
       }
-      int tex_srv = 0;
+      UINT table_pair = 0;
       if (kind == GPU_BATCH_QUAD) {
         GpuQuad *out = (GpuQuad *)instances;
         for (int i = 0; i < this_batch; i++) {
@@ -1582,27 +1597,13 @@ int gpu_d3d12_draw_scene(const GpuD3D12Scene *scene) {
         }
         int texture = out[0].texture_id;
         if (texture >= 0 && texture < GPU_D3D12_TEXTURES && g_textures[texture].used) {
-          tex_srv = g_textures[texture].srv_index;
+          table_pair = (UINT)g_textures[texture].table_pair;
         }
       }
 
-      if (slot->srv_cursor + 2 > GPU_D3D12_DRAW_TABLES) return 0;
-      UINT table_index = (UINT)g_frame_slot * GPU_D3D12_DRAW_TABLES + slot->srv_cursor;
-      D3D12_CPU_DESCRIPTOR_HANDLE table_cpu = g_draw_cpu_start;
-      table_cpu.ptr += (SIZE_T)table_index * (SIZE_T)g_draw_size;
-      D3D12_GPU_DESCRIPTOR_HANDLE table_gpu = g_draw_gpu_start;
-      table_gpu.ptr += (UINT64)table_index * (UINT64)g_draw_size;
-      g_device->CopyDescriptorsSimple(1, table_cpu, texture_srv_handle(tex_srv),
-                                      D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-      D3D12_CPU_DESCRIPTOR_HANDLE second = table_cpu;
-      second.ptr += (SIZE_T)g_draw_size;
-      g_device->CopyDescriptorsSimple(1, second, texture_srv_handle(0),
-                                      D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-      slot->srv_cursor += 2;
-
       list->SetPipelineState(g_pipelines[pipeline_index]);
       list->SetGraphicsRootShaderResourceView(1, instances_gpu);
-      list->SetGraphicsRootDescriptorTable(5, table_gpu);
+      list->SetGraphicsRootDescriptorTable(5, descriptor_gpu(table_pair * 2));
       list->DrawInstanced(4, (UINT)this_batch, 0, 0);
     }
     at = end;
