@@ -39,8 +39,30 @@ jobs:
             build-essential clang lld pkg-config \
             libcairo2-dev libfreetype-dev libfontconfig-dev libharfbuzz-dev \
             libpng-dev libjpeg-dev libgif-dev libdbus-1-dev libasound2-dev \
-            libegl-dev libgl-dev libgl1-mesa-dri libsqlite3-dev fonts-dejavu-core
+            libegl-dev libgl-dev libgl1-mesa-dri libsqlite3-dev fonts-dejavu-core \
+            spirv-tools
           sudo apt-get clean
+      - name: Check the committed shader headers
+        # The compositor's one Slang source is compiled offline into the committed MSL, SPIR-V and
+        # DXIL headers. This recompiles it with the pinned tools, validates the SPIR-V
+        # (spirv-val + std430 offsets against gpu_types.h) and the committed DXIL (dxv), and fails
+        # when a source edit was not regenerated. The tools are build-time only: no user ships them.
+        run: |
+          set -euo pipefail
+          curl -L -sS -o "$RUNNER_TEMP/slang.tar.gz" \
+            https://github.com/shader-slang/slang/releases/download/v2026.23.1/slang-2026.23.1-linux-x86_64-glibc-2.28.tar.gz
+          echo "1027518f8cb6930142f5dd6323bb22151c6cf0faa24dd0cd83c80f3ee8522f42  $RUNNER_TEMP/slang.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/slang.tar.gz" -C "$RUNNER_TEMP"
+          curl -L -sS -o "$RUNNER_TEMP/dxc.tar.gz" \
+            https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/linux_dxc_2026_11_25.x86_x64.tar.gz
+          echo "71ee050836a94a9086dd8dfae37c7aa82e7bec55743f4601c3c38d6fb648f005  $RUNNER_TEMP/dxc.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/dxc"
+          tar -xzf "$RUNNER_TEMP/dxc.tar.gz" -C "$RUNNER_TEMP/dxc"
+          node scripts/compile-shaders.ts --check \
+            --slangc "$RUNNER_TEMP/bin/slangc" \
+            --spirv-opt spirv-opt --spirv-val spirv-val \
+            --dxc-path "$RUNNER_TEMP/dxc/lib" \
+            --dxv "$RUNNER_TEMP/dxc/bin/dxv"
       - run: pnpm install --frozen-lockfile
       - run: node packages/cli/scripts/example-coverage.ts
       - run: pnpm turbo run typecheck

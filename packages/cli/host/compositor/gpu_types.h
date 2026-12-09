@@ -17,7 +17,14 @@
 #ifndef NATIVE_GPU_TYPES_H
 #define NATIVE_GPU_TYPES_H
 
-#ifdef __METAL_VERSION__
+#ifdef __SLANG__
+// Slang has no C typedefs and spells a struct declaration through a typedef as a conflict, so the
+// shared layouts reach it as `struct name_s` behind a typealias. Its static_assert has no sizeof,
+// and the C offsets below are checked by the compiler's own static asserts.
+typealias gpu_u32 = uint;
+typealias gpu_u8 = uint8_t;
+#define GPU_STATIC_ASSERT(cond, msg)
+#elif defined(__METAL_VERSION__)
 #include <metal_stdlib>
 using namespace metal;
 typedef unsigned int gpu_u32;
@@ -31,7 +38,9 @@ typedef uint8_t gpu_u8;
 #define GPU_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
 #endif
 
-#if defined(_MSC_VER)
+#ifdef __SLANG__
+#define GPU_STRUCT(name) struct name##_s
+#elif defined(_MSC_VER)
 #define GPU_STRUCT(name) __declspec(align(16)) struct name
 #elif defined(__cplusplus)
 #define GPU_STRUCT(name) struct alignas(16) name
@@ -263,7 +272,7 @@ GPU_STATIC_ASSERT(sizeof(GpuPathVertex) == 32, "GpuPathVertex must be 32 bytes")
 GPU_STATIC_ASSERT(sizeof(GpuPoly) == 96, "GpuPoly must be 96 bytes");
 GPU_STATIC_ASSERT(sizeof(GpuBatch) == 48, "GpuBatch must be 48 bytes");
 
-#ifndef __METAL_VERSION__
+#if !defined(__METAL_VERSION__) && !defined(__SLANG__)
 // The one struct whose scalar-array layout a float4 would break.
 GPU_STATIC_ASSERT(offsetof(struct GpuTransform, m) == 0, "GpuTransform.m must start at 0");
 GPU_STATIC_ASSERT(offsetof(struct GpuTransform, t) == 16, "GpuTransform.t must start at 16");
