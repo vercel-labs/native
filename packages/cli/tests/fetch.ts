@@ -332,7 +332,7 @@ const EXPECTED = [
   "net request via request used true",
   "net clone true true",
   "net blob type text/plain size 14",
-  "net setcookie 1 a=1; Path=/",
+  "net setcookie 0 null",
   "integrity ok [hello network] 200",
   "integrity strong [hello network]",
   "integrity request [hello network]",

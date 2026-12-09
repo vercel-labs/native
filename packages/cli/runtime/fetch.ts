@@ -20,6 +20,7 @@ import { registerNetwork } from "./net-registry.ts";
 import { hostFileRead, hostFileSize } from "./host.ts";
 import { Blob, File, FormData, dictBool, dictUnsignedLong, eventInitArg, eventTypeArg } from "./dom.ts";
 import { objectUrlBlob } from "./url.ts";
+import { fetchFor } from "./network-bridge.ts";
 
 import { fetchAppDir, fetchSiteDir, setFetchBase } from "./fetch-base.ts";
 
@@ -1125,9 +1126,11 @@ async function networkFetch(request: Request): Promise<Response> {
     signal: signal === null ? undefined : signal,
     body: body === null ? undefined : body,
   };
+  // The jar's fetch stands in for the host's when one is installed, carrying and storing cookies;
+  // otherwise the host's own is used. It also takes the credentials mode the jar reads.
   let native: any;
   try {
-    native = await globalThis.fetch(request.url.trim(), init);
+    native = await fetchFor(request.credentials)(request.url.trim(), init);
   } catch (e) {
     const name = e === null || e === undefined ? "" : (e as { name?: string }).name;
     if (name === "AbortError") throw abortError();

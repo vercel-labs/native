@@ -1,0 +1,119 @@
+// The cookie rules on their own: URL matching, the Set-Cookie grammar, the Domain/Path/Secure/
+// SameSite/prefix rules, and the Public Suffix List check that keeps a server off a suffix it
+// doesn't own. The rules are pure, so this runs without a compiler or a host.
+//   npm test
+
+import {
+  MAX_COOKIE_BYTES,
+  cookieAllowedFor,
+  defaultPath,
+  domainMatches,
+  isPublicSuffix,
+  parseCookieDate,
+  parseCookieUrl,
+  parseSetCookie,
+} from "../runtime/cookie-rules.ts";
+import { PSL_COUNTS } from "../runtime/psl-data.ts";
+
+let failed = 0;
+function check(name: string, ok: boolean, detail = ""): void {
+  if (!ok) failed++;
+  console.log(`${ok ? "ok  " : "FAIL"} ${name}${ok || detail === "" ? "" : ` — ${detail}`}`);
+}
+
+const URL_ = parseCookieUrl("https://api.example.com:8443/a/b?q=1")!;
+check("a URL splits into host, path, site and scheme", URL_.host === "api.example.com" && URL_.path === "/a/b"
+  && URL_.site === "https://api.example.com" && URL_.secure, JSON.stringify(URL_));
+check("a trailing dot on the host is dropped", parseCookieUrl("http://Example.COM./x")?.host === "example.com");
+check("a ws URL is a cookie URL", parseCookieUrl("wss://example.com/socket") !== null);
+check("a file URL is not", parseCookieUrl("file:///x") === null);
+
+// --- The Public Suffix List.
+check("the list has rules", PSL_COUNTS[0] > 8000 && PSL_COUNTS[1] > 100, JSON.stringify(PSL_COUNTS));
+check("a top-level label is a public suffix", isPublicSuffix("com") && isPublicSuffix("uk"));
+check("a two-label rule is a public suffix", isPublicSuffix("co.uk"));
+check("a registrable domain under it is not", !isPublicSuffix("example.co.uk"));
+check("a private suffix is a public suffix", isPublicSuffix("github.io"));
+check("a registrable domain under a private suffix is not", !isPublicSuffix("user.github.io"));
+check("a multi-label private suffix is one", isPublicSuffix("s3.amazonaws.com"));
+check("a wildcard rule makes one label under it a suffix", isPublicSuffix("foo.ck") && !isPublicSuffix("bar.foo.ck"));
+check("an exception rule is not a suffix", !isPublicSuffix("www.ck"));
+check("a reversed name can't fake a rule", !isPublicSuffix("com.example"));
+
+// --- Domain matching.
+check("a host matches itself", domainMatches("a.example.com", "a.example.com"));
+check("a host matches its parent", domainMatches("a.example.com", "example.com"));
+check("a suffix that isn't a label boundary doesn't match", !domainMatches("notexample.com", "example.com"));
+check("an IP doesn't match a suffix of itself", !domainMatches("127.0.0.1", "0.0.1"));
+
+// --- Paths.
+check("the default path is the request's directory", defaultPath("/a/b/c") === "/a/b" && defaultPath("/x") === "/" && defaultPath("/") === "/");
+check("a cookie path matches itself and below it", cookieAllowedFor(
+  { name: "a", value: "1", domain: "e.com", hostOnly: true, path: "/deep", secure: false, httpOnly: false, sameSite: "lax", expires: 0, created: 0 },
+  parseCookieUrl("http://e.com/deep/x")!, false, "GET", 1));
+check("a cookie path doesn't match a sibling whose name shares its prefix", !cookieAllowedFor(
+  { name: "a", value: "1", domain: "e.com", hostOnly: true, path: "/deep", secure: false, httpOnly: false, sameSite: "lax", expires: 0, created: 0 },
+  parseCookieUrl("http://e.com/deeper")!, false, "GET", 1));
+
+// --- The Set-Cookie grammar and the security rules.
+const NOW = Date.UTC(2026, 0, 1);
+const set = (url: string, header: string) => parseSetCookie(parseCookieUrl(url)!, header, NOW);
+check("a plain cookie takes the request host and directory",
+  set("https://a.example.com/x/y", "n=v")?.domain === "a.example.com" && set("https://a.example.com/x/y", "n=v")?.path === "/x"
+  && set("https://a.example.com/", "n=v")?.hostOnly === true);
+check("Domain a server doesn't own is refused",
+  set("https://a.example.com/", "n=v; Domain=example.net") === null);
+check("Domain on a public suffix the host doesn't own is refused",
+  set("https://foo.co.uk/", "n=v; Domain=co.uk") === null);
+check("Domain on a public suffix the host *is* is host-only",
+  set("https://co.uk/", "n=v; Domain=co.uk")?.hostOnly === true);
+check("a private suffix is refused the same way",
+  set("https://user.github.io/", "n=v; Domain=github.io") === null);
+check("a registrable Domain is accepted and not host-only",
+  set("https://a.example.com/", "n=v; Domain=example.com")?.hostOnly === false);
+check("an IP's suffix can't be named", set("http://127.0.0.1/", "n=v; Domain=0.0.1") === null);
+
+check("Secure is refused over plain http", set("http://example.com/", "n=v; Secure") === null);
+check("Secure is taken on localhost over http", set("http://localhost/", "n=v; Secure") !== null);
+check("__Secure- needs Secure", set("https://example.com/", "__Secure-a=1") === null && set("https://example.com/", "__Secure-a=1; Secure") !== null);
+check("__Host- needs Secure and no Domain", set("https://example.com/", "__Host-a=1; Secure; Path=/") !== null
+  && set("https://example.com/", "__Host-a=1; Path=/; Secure; Domain=example.com") === null);
+check("__Host- needs Path=/", set("https://example.com/", "__Host-a=1; Secure; Path=/x") === null);
+check("SameSite=None needs Secure", set("http://example.com/", "n=v; SameSite=None") === null
+  && set("https://example.com/", "n=v; SameSite=None; Secure") !== null);
+check("an empty name is refused", set("https://example.com/", "=v") === null);
+check("a control character is refused", set("https://example.com/", "a=b\u0001") === null);
+check("an over-long cookie is refused", set("https://example.com/", "a=" + "x".repeat(MAX_COOKIE_BYTES)) === null);
+
+check("Max-Age wins over Expires", (() => {
+  const cookie = set("https://example.com/", "n=v; Max-Age=60; Expires=Wed, 21 Oct 2015 07:28:00 GMT");
+  return cookie !== null && cookie.expires === NOW + 60000;
+})());
+check("a past Max-Age is an expiry in the past", (() => {
+  const cookie = set("https://example.com/", "n=v; Max-Age=0");
+  return cookie !== null && cookie.expires === NOW;
+})());
+check("an RFC 1123 date parses", parseCookieDate("Wed, 21 Oct 2015 07:28:00 GMT") === Date.UTC(2015, 9, 21, 7, 28, 0));
+check("a date without its weekday parses", parseCookieDate("21 Oct 2015 07:28:00 GMT") === Date.UTC(2015, 9, 21, 7, 28, 0));
+check("SameSite defaults to lax and is read case-insensitively",
+  set("https://example.com/", "n=v")?.sameSite === "lax"
+  && set("https://example.com/", "n=v; SameSite=STRICT")?.sameSite === "strict");
+
+// --- Sending.
+const cookie = (path: string, sameSite: string, secure = false) => ({
+  name: "n", value: "v", domain: "site.example", hostOnly: false, path: path,
+  secure: secure, httpOnly: false, sameSite: sameSite, expires: 0, created: 1,
+});
+const at = parseCookieUrl("https://sub.site.example/x")!;
+check("a first-party request sends every SameSite", ["strict", "lax", "none"].every((mode) => cookieAllowedFor(cookie("/", mode), at, false, "POST", 2)));
+check("a cross-site GET sends Lax and None, not Strict",
+  !cookieAllowedFor(cookie("/", "strict"), at, true, "GET", 2)
+  && cookieAllowedFor(cookie("/", "lax"), at, true, "GET", 2)
+  && cookieAllowedFor(cookie("/", "none"), at, true, "GET", 2));
+check("a cross-site POST holds Lax back too",
+  !cookieAllowedFor(cookie("/", "lax"), at, true, "POST", 2) && cookieAllowedFor(cookie("/", "none"), at, true, "POST", 2));
+check("a Secure cookie isn't sent over http", !cookieAllowedFor(cookie("/", "lax", true), parseCookieUrl("http://site.example/")!, false, "GET", 2));
+check("an expired cookie isn't sent", !cookieAllowedFor({ ...cookie("/", "lax"), expires: 10 }, at, false, "GET", 20));
+
+console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
+process.exit(failed === 0 ? 0 : 1);

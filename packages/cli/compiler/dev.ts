@@ -180,6 +180,9 @@ async function devIsland(input: string, out: string | null, inspectPort: number 
     ...process.env,
     ...(pack === null ? {} : { SCRIPTC_LIBNODE: pack.dir }),
     NATIVE_DEV_TABLES: dataFile,
+    // The app's own identity, for the directory its storage and cookies live in: a dev build has
+    // no bundle whose app.json would name it.
+    NATIVE_APP_DIR: appDir,
     NATIVE_DEV_STATE: stateFile,
     NATIVE_DEV_CTL: ctlFile,
     NATIVE_INSPECT_DIR: inspector === null ? "" : join(buildDir, ".inspect"),

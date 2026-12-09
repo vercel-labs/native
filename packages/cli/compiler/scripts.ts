@@ -3030,6 +3030,14 @@ export interface InjectOptions {
  *  their values only. Classic scripts are JavaScript, so a page's scripts are written that way.
  *  A worker entry gets the worker's globals instead, and every `new Worker(...)` in the app's
  *  scripts is wrapped in the web API helper. */
+/** The global names that mean the app makes network requests: naming one links the cookie jar's
+ *  installer (runtime/net-install.ts), which is also the bridge the WebSocket handshake reads. */
+const NETWORK_GLOBALS = ["fetch", "XMLHttpRequest", "EventSource", "WebSocket"];
+
+/** The global names that mean the app stores something: naming one opens the app's data
+ *  directory under its bundle identifier before the first use. */
+const STORAGE_GLOBALS = ["localStorage", "sessionStorage", "indexedDB"];
+
 export function withDomImports(text: string, out: string, classic?: boolean, js?: boolean, opts?: InjectOptions): string {
   const isClassic = classic ?? !isModuleText(text);
   if (opts?.worker) text = workerGlobals(text);
@@ -3076,6 +3084,20 @@ export function withDomImports(text: string, out: string, classic?: boolean, js?
     imports += commonjs
       ? `const { ${names.join(", ")} } = require(${mod}); `
       : `import { ${names.join(", ")} } from ${mod}; `;
+  }
+  // An app that names one of the network APIs links the cookie jar's installer: it makes the
+  // runtime's fetch carry and store cookies, gives the WebSocket handshake the jar, and makes
+  // document.cookie cookie-averse. These modules are linked only into an app that names one, so an
+  // app that makes no request carries none of the jar.
+  if (NETWORK_GLOBALS.some((name) => mentions(text, name))) {
+    const mod = JSON.stringify(importPath(dir, join(RUNTIME, "net-install.ts")));
+    imports += commonjs ? `require(${mod}); ` : `import ${mod}; `;
+  }
+  // A page that stores something opens the app's data directory under its bundle identifier
+  // before its first use, so localStorage and IndexedDB land where the cookie jar does.
+  if (!opts?.worker && STORAGE_GLOBALS.some((name) => mentions(text, name))) {
+    const mod = JSON.stringify(importPath(dir, join(RUNTIME, "storage-install.ts")));
+    imports += commonjs ? `require(${mod}); ` : `import ${mod}; `;
   }
   // The rewritten construction's `new Worker(...)` is scriptc's worker_threads constructor: it
   // is the one lowering that both starts the thread and compiles the entry module it names.
