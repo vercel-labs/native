@@ -16634,6 +16634,12 @@ export class Document extends Node {
 
   // The tags whose own class the runtime builds (and whose own APIs they carry) name it in the
   // return type, as lib.dom's overloads do; every other tag is a plain HTMLElement.
+  // The order is lib.dom's: the generic overload first, so a call whose tag is an `any` (a
+  // JavaScript helper's parameter, say) answers the union of every tag's class instead of the
+  // first literal overload's class, then any string, then the literal tags (deprecated in
+  // lib.dom) that keep `createElement("a")` typed as HTMLAnchorElement.
+  createElement<K extends keyof HTMLElementTagNameMap>(tag: K): HTMLElementTagNameMap[K];
+  createElement(tag: string): HTMLElement;
   createElement(tag: "a"): HTMLAnchorElement;
   createElement(tag: "area"): HTMLAreaElement;
   createElement(tag: "base"): HTMLBaseElement;
@@ -16712,7 +16718,6 @@ export class Document extends Node {
   createElement(tag: "blockquote"): HTMLQuoteElement;
   createElement(tag: "source"): HTMLSourceElement;
   createElement(tag: "track"): HTMLTrackElement;
-  createElement(tag: string): HTMLElement;
   // The implementation names the element type its callers get from the overloads above. Typed
   // rather than untyped so a value crossing to a Node island carries the element's own class
   // (exact-class selection), rather than an untyped dynamic value keyed as HTMLElement.
