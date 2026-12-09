@@ -99,9 +99,10 @@ if (b.status !== 0) throw new Error(`build failed\n${b.stderr}`);
 const r = spawnSync(exe, [], { encoding: "utf8", env: { ...process.env, NATIVE_STEPS: "frame | frame" } });
 if (r.status !== 0) throw new Error(`run failed\n${r.stderr}`);
 const out = `${r.stdout}\n${r.stderr}`;
-// The default sans's expected widths are DejaVu Sans's. Another system font is a different run
-// of the same checks, so the sans checks only run where fontconfig resolves that family.
-const fan = spawnSync("fc-match", ["--format=%{family}", "sans-serif"], { encoding: "utf8" });
+// The default sans's expected widths are DejaVu Sans's. The host asks fontconfig for the "Arial"
+// family the standard faces stand for, so that is the family these checks measure; where it
+// resolves to another font they are a different run of the same checks and only run on DejaVu.
+const fan = spawnSync("fc-match", ["--format=%{family}", "Arial"], { encoding: "utf8" });
 const hasDejaVuSans = fan.status === 0 && fan.stdout.includes("DejaVu Sans");
 
 let failed = 0;
@@ -118,7 +119,7 @@ for (const [id, , text, want] of RUNS) {
 }
 for (const [id, , text, want] of SANS_RUNS) {
   if (!hasDejaVuSans) {
-    console.log(`ok   ${id} "${text}" is skipped (sans-serif is not DejaVu Sans here)`);
+    console.log(`ok   ${id} "${text}" is skipped (the default sans is not DejaVu Sans here)`);
     continue;
   }
   const match = out.match(new RegExp(`^${id}=([0-9.]+)$`, "m"));
