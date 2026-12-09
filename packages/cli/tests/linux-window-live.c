@@ -21,20 +21,20 @@ int main(void) {
     printf("FAIL open\n");
     return 1;
   }
-  printf("ok   open %.0fx%.0f scale %.3f refresh %.3f\n", linux_window_width(w),
-         linux_window_height(w), linux_window_backing_scale(w), linux_window_refresh_interval(w));
-  if (!configured || linux_window_width(w) <= 0 || linux_window_backing_scale(w) <= 0) {
+  printf("ok   open %.0fx%.0f scale %.3f refresh %.3f\n", linux_window_wayland_width(w),
+         linux_window_wayland_height(w), linux_window_wayland_backing_scale(w), linux_window_wayland_refresh_interval(w));
+  if (!configured || linux_window_wayland_width(w) <= 0 || linux_window_wayland_backing_scale(w) <= 0) {
     printf("FAIL configure\n");
-    linux_window_destroy(w);
+    linux_window_wayland_destroy(w);
     return 1;
   }
-  for (int i = 0; i < 12; i++) linux_window_poll(w, 10, NULL);
-  linux_window_set_title(w, (const uint8_t *)"native window 2", 15);
-  linux_window_set_resizable(w, 0);
-  linux_window_set_size_limits(w, 100, 100, 800, 600);
-  linux_window_set_hidden(w, 1);
-  linux_window_set_hidden(w, 0);
-  linux_window_destroy(w);
+  for (int i = 0; i < 12; i++) linux_window_wayland_poll(w, 10, NULL);
+  linux_window_wayland_set_title(w, (const uint8_t *)"native window 2", 15);
+  linux_window_wayland_set_resizable(w, 0);
+  linux_window_wayland_set_size_limits(w, 100, 100, 800, 600);
+  linux_window_wayland_set_hidden(w, 1);
+  linux_window_wayland_set_hidden(w, 0);
+  linux_window_wayland_destroy(w);
   printf("ok   controls (events %d)\n", events);
   printf("\nall passed\n");
   return 0;

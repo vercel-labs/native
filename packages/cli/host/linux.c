@@ -1822,7 +1822,7 @@ static int linux_window_should_open(void) {
       getenv("NATIVE_HEADLESS") != NULL) {
     return 0;
   }
-  return linux_window_kind(0, getenv("WAYLAND_DISPLAY"), getenv("DISPLAY")) == LINUX_WINDOW_WAYLAND;
+  return linux_window_kind(0, getenv("WAYLAND_DISPLAY"), getenv("DISPLAY")) != LINUX_WINDOW_NONE;
 }
 
 void host_open(double width, double height, const uint8_t *title, size_t title_len) {
@@ -1838,7 +1838,7 @@ void host_open(double width, double height, const uint8_t *title, size_t title_l
       NULL, linux_window_event_cb, linux_window_pointer_cb, linux_window_key_cb,
       linux_window_composition_cb, linux_window_focus_cb, linux_window_resize_cb,
     };
-    g_linux_window = linux_window_wayland_open(g_view_w, g_view_h, title, title_len, &host);
+    g_linux_window = linux_window_open(g_view_w, g_view_h, title, title_len, &host);
     if (g_linux_window != NULL) {
       // The compositor's first configure is the window's real logical size.
       g_view_w = g_win_w = linux_window_width(g_linux_window);

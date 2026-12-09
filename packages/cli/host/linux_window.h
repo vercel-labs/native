@@ -92,32 +92,77 @@ int linux_window_mods(int shift, int ctrl, int alt, int logo);
 int32_t linux_window_key_from_keysym(uint32_t keysym, int *is_text);
 
 // ---------------------------------------------------------------------------
-// The Wayland window.
+// The window backends. These are internal to linux_window_backend.c, which picks one for the run.
 
-/** Whether libwayland-client.so.0 and libxkbcommon.so.0 can be loaded. */
 int linux_window_wayland_available(void);
-
-/** Opens a Wayland toplevel of `width` by `height` logical pixels. Answers NULL when the display
- *  cannot be reached or a required global is missing; the host then keeps its headless path. */
 LinuxWindow *linux_window_wayland_open(double width, double height, const uint8_t *title,
                                        size_t title_len, const LinuxWindowHost *host);
+void linux_window_wayland_destroy(LinuxWindow *window);
+int linux_window_wayland_fd(LinuxWindow *window);
+int linux_window_wayland_poll(LinuxWindow *window, double timeout_ms, void (*tick)(void));
+double linux_window_wayland_backing_scale(LinuxWindow *window);
+double linux_window_wayland_refresh_interval(LinuxWindow *window);
+double linux_window_wayland_until_refresh(LinuxWindow *window);
+double linux_window_wayland_width(LinuxWindow *window);
+double linux_window_wayland_height(LinuxWindow *window);
+void linux_window_wayland_set_title(LinuxWindow *window, const uint8_t *title, size_t title_len);
+void linux_window_wayland_set_size(LinuxWindow *window, double width, double height);
+void linux_window_wayland_set_resizable(LinuxWindow *window, int resizable);
+int linux_window_wayland_resizable(LinuxWindow *window);
+void linux_window_wayland_set_size_limits(LinuxWindow *window, double min_w, double min_h,
+                                           double max_w, double max_h);
+void linux_window_wayland_set_fullscreen(LinuxWindow *window, int fullscreen);
+int linux_window_wayland_fullscreen(LinuxWindow *window);
+void linux_window_wayland_set_hidden(LinuxWindow *window, int hidden);
+void linux_window_wayland_minimize(LinuxWindow *window);
+void linux_window_wayland_zoom(LinuxWindow *window);
+void linux_window_wayland_focus(LinuxWindow *window, int focused);
+void linux_window_wayland_start_drag(LinuxWindow *window);
+char *linux_window_wayland_clipboard_read(LinuxWindow *window, size_t *len);
+void linux_window_wayland_clipboard_write(LinuxWindow *window, const char *text);
 
-/** Destroys the window and disconnects the display. */
+/** Whether libxcb.so.1, libxcb-randr.so.0 and libxkbcommon-x11.so.0 can be loaded. */
+int linux_window_x11_available(void);
+LinuxWindow *linux_window_x11_open(double width, double height, const uint8_t *title,
+                                   size_t title_len, const LinuxWindowHost *host);
+void linux_window_x11_destroy(LinuxWindow *window);
+int linux_window_x11_fd(LinuxWindow *window);
+int linux_window_x11_poll(LinuxWindow *window, double timeout_ms, void (*tick)(void));
+double linux_window_x11_backing_scale(LinuxWindow *window);
+double linux_window_x11_refresh_interval(LinuxWindow *window);
+double linux_window_x11_until_refresh(LinuxWindow *window);
+double linux_window_x11_width(LinuxWindow *window);
+double linux_window_x11_height(LinuxWindow *window);
+void linux_window_x11_set_title(LinuxWindow *window, const uint8_t *title, size_t title_len);
+void linux_window_x11_set_size(LinuxWindow *window, double width, double height);
+void linux_window_x11_set_resizable(LinuxWindow *window, int resizable);
+int linux_window_x11_resizable(LinuxWindow *window);
+void linux_window_x11_set_size_limits(LinuxWindow *window, double min_w, double min_h,
+                                      double max_w, double max_h);
+void linux_window_x11_set_fullscreen(LinuxWindow *window, int fullscreen);
+int linux_window_x11_fullscreen(LinuxWindow *window);
+void linux_window_x11_set_hidden(LinuxWindow *window, int hidden);
+void linux_window_x11_minimize(LinuxWindow *window);
+void linux_window_x11_zoom(LinuxWindow *window);
+void linux_window_x11_focus(LinuxWindow *window, int focused);
+void linux_window_x11_start_drag(LinuxWindow *window);
+char *linux_window_x11_clipboard_read(LinuxWindow *window, size_t *len);
+void linux_window_x11_clipboard_write(LinuxWindow *window, const char *text);
+
+// ---------------------------------------------------------------------------
+// The window the host uses: either backend above, chosen from the environment.
+
+/** Opens a window on the server linux_window_kind() picked. NULL keeps the headless path. */
+LinuxWindow *linux_window_open(double width, double height, const uint8_t *title, size_t title_len,
+                               const LinuxWindowHost *host);
 void linux_window_destroy(LinuxWindow *window);
-
-/** The display's file descriptor, for the host's poll(). */
 int linux_window_fd(LinuxWindow *window);
-
-/** Dispatches what arrived and runs `tick` while waiting, up to `timeout_ms`. Answers the number
- *  of events delivered; a closed display answers -1. */
 int linux_window_poll(LinuxWindow *window, double timeout_ms, void (*tick)(void));
-
 double linux_window_backing_scale(LinuxWindow *window);
 double linux_window_refresh_interval(LinuxWindow *window);
 double linux_window_until_refresh(LinuxWindow *window);
 double linux_window_width(LinuxWindow *window);
 double linux_window_height(LinuxWindow *window);
-
 void linux_window_set_title(LinuxWindow *window, const uint8_t *title, size_t title_len);
 void linux_window_set_size(LinuxWindow *window, double width, double height);
 void linux_window_set_resizable(LinuxWindow *window, int resizable);
@@ -131,12 +176,7 @@ void linux_window_minimize(LinuxWindow *window);
 void linux_window_zoom(LinuxWindow *window);
 void linux_window_focus(LinuxWindow *window, int focused);
 void linux_window_start_drag(LinuxWindow *window);
-
-/** The clipboard's text, malloc'd for the caller, or NULL when no Wayland selection is offered.
- *  Answers the length in `len`. */
 char *linux_window_clipboard_read(LinuxWindow *window, size_t *len);
-
-/** Puts `text` on the Wayland selection as text/plain; NULL or an empty string clears it. */
 void linux_window_clipboard_write(LinuxWindow *window, const char *text);
 
 #ifdef __cplusplus

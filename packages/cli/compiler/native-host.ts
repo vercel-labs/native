@@ -59,7 +59,10 @@ export const WINDOWS_COMPOSITOR_SOURCES = [
  *  separate translation unit so a headless or X11 build never pulls the Wayland code in. */
 export const LINUX_WINDOW_SOURCES = [
   "linux_window.c",
+  "linux_window_backend.c",
+  "linux_window_x11.c",
   "linux_wayland.c",
+  "vendor/xcb/xcb_dyn.c",
   "vendor/wayland/wayland_dyn.c",
   "vendor/wayland/wayland-client-protocol.c",
   "vendor/wayland/xdg-shell-client-protocol.c",
@@ -477,9 +480,12 @@ export function hostCommonCompileCommand(hostSrc: string, outObj: string, hostDi
     const triple = gnu ? "x86_64-windows-gnu" : "x86_64-windows-msvc";
     return { cc: "zig", args: ["cc", "-target", triple, "-c", "-O2", "-Wall", "-std=gnu11", "-I", hostDir, hostSrc, "-o", outObj] };
   }
+  const vendorIncludes = MACOS || buildingWindows(platform, target)
+    ? []
+    : ["-I", join(hostDir, "vendor", "xcb"), "-I", join(hostDir, "vendor", "xkbcommon")];
   return {
     cc: MACOS ? "clang" : "cc",
-    args: ["-c", "-O2", "-Wall", "-std=gnu11", "-I", hostDir, hostSrc, "-o", outObj],
+    args: ["-c", "-O2", "-Wall", "-std=gnu11", "-I", hostDir, ...vendorIncludes, hostSrc, "-o", outObj],
   };
 }
 
