@@ -39,8 +39,7 @@ jobs:
             build-essential clang lld pkg-config \
             libcairo2-dev libfreetype-dev libfontconfig-dev libharfbuzz-dev \
             libpng-dev libjpeg-dev libgif-dev libdbus-1-dev libasound2-dev \
-            libegl-dev libgl-dev libgl1-mesa-dri libsqlite3-dev fonts-dejavu-core \
-            spirv-tools
+            libegl-dev libgl-dev libgl1-mesa-dri libsqlite3-dev fonts-dejavu-core
           sudo apt-get clean
       - name: Check the committed shader headers
         # The compositor's one Slang source is compiled offline into the committed MSL, SPIR-V and
@@ -49,6 +48,12 @@ jobs:
         # when a source edit was not regenerated. The tools are build-time only: no user ships them.
         run: |
           set -euo pipefail
+          # SPIR-V Tools is pinned rather than taken from the runner's apt: spirv-opt's output
+          # must match the committed module byte for byte, and the distro package differs.
+          curl -L -sS -o "$RUNNER_TEMP/spirv-tools.deb" \
+            http://archive.ubuntu.com/ubuntu/pool/universe/s/spirv-tools/spirv-tools_2026.1-1_amd64.deb
+          echo "24e972ed4f2e92ada6f64b32ff40550fda02038385656736af871ca3dcb2b867  $RUNNER_TEMP/spirv-tools.deb" | sha256sum -c -
+          dpkg-deb -x "$RUNNER_TEMP/spirv-tools.deb" "$RUNNER_TEMP/spirv"
           curl -L -sS -o "$RUNNER_TEMP/slang.tar.gz" \
             https://github.com/shader-slang/slang/releases/download/v2026.23.1/slang-2026.23.1-linux-x86_64-glibc-2.28.tar.gz
           echo "1027518f8cb6930142f5dd6323bb22151c6cf0faa24dd0cd83c80f3ee8522f42  $RUNNER_TEMP/slang.tar.gz" | sha256sum -c -
@@ -60,7 +65,8 @@ jobs:
           tar -xzf "$RUNNER_TEMP/dxc.tar.gz" -C "$RUNNER_TEMP/dxc"
           node scripts/compile-shaders.ts --check \
             --slangc "$RUNNER_TEMP/bin/slangc" \
-            --spirv-opt spirv-opt --spirv-val spirv-val \
+            --spirv-opt "$RUNNER_TEMP/spirv/usr/bin/spirv-opt" \
+            --spirv-val "$RUNNER_TEMP/spirv/usr/bin/spirv-val" \
             --dxc-path "$RUNNER_TEMP/dxc/lib" \
             --dxv "$RUNNER_TEMP/dxc/bin/dxv"
       - run: pnpm install --frozen-lockfile

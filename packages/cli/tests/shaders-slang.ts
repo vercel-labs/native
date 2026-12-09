@@ -44,6 +44,16 @@ ok("shaders_spv.h carries a module", spv.includes("native_shaders_spv[]") && spv
 ok("shaders_spv.h is a C header", spv.includes("#ifndef NATIVE_SHADERS_SPV_H"));
 
 const dxil = readFileSync(join(generated, "shaders_dxil.h"), "utf8");
+
+// Each header records the same source+layout digest, so a stale one is caught even where it
+// cannot be regenerated (the signed DXIL header is only rebuilt on Windows).
+const hashes = [metal, spv, dxil].map((text) =>
+  /(?:^\/\/ source-hash: |#define NATIVE_SHADERS_SOURCE_HASH ")([0-9a-f]{64})/m.exec(text)?.[1]);
+ok("every generated header records a source digest", hashes.every((h) => h !== undefined),
+   hashes.map((h) => h ?? "missing").join(", "));
+ok("the generated headers share one source digest", hashes[0] !== undefined && hashes.every((h) => h === hashes[0]),
+   hashes.map((h) => h ?? "missing").join(", "));
+
 for (const { name, stage } of declared) {
   ok(`shaders_dxil.h carries the signed ${stage} ${name}`,
      dxil.includes(`{ "${name}", "${stage}",`) && dxil.includes(`native_dxil_${name}[]`));

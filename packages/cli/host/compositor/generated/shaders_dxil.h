@@ -3,6 +3,10 @@
 #ifndef NATIVE_SHADERS_DXIL_H
 #define NATIVE_SHADERS_DXIL_H
 
+// The source and shared-layout digest this header was generated from. compile-shaders.ts --check
+// fails when it does not match the working tree.
+#define NATIVE_SHADERS_SOURCE_HASH "292bc6ddc2d8ab2fc24a7c0bbbe5b48f756e3915c18b3caacec4016c4e935ba7"
+
 #include <stddef.h>
 
 typedef struct {
