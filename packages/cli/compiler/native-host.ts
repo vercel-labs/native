@@ -55,12 +55,30 @@ export const WINDOWS_COMPOSITOR_SOURCES = [
   "compositor/d3d11.cpp",
 ];
 
+/** The Wayland window layer and its checked-in protocol glue, for a Linux target. It is a
+ *  separate translation unit so a headless or X11 build never pulls the Wayland code in. */
+export const LINUX_WINDOW_SOURCES = [
+  "linux_window.c",
+  "linux_wayland.c",
+  "vendor/wayland/wayland_dyn.c",
+  "vendor/wayland/wayland-client-protocol.c",
+  "vendor/wayland/xdg-shell-client-protocol.c",
+  "vendor/wayland/xdg-decoration-unstable-v1-client-protocol.c",
+  "vendor/wayland/fractional-scale-v1-client-protocol.c",
+  "vendor/wayland/viewporter-client-protocol.c",
+  "vendor/wayland/presentation-time-client-protocol.c",
+  "vendor/wayland/text-input-unstable-v3-client-protocol.c",
+  "vendor/wayland/cursor-shape-v1-client-protocol.c",
+];
+
 /** Every source a build compiles into the host, the platform's own first. */
 export function hostSources(hostDir: string, platform: NodeJS.Platform = process.platform,
                              target = buildTarget()): string[] {
   const sources = [hostSource(hostDir, platform, target), ...HOST_COMMON_SOURCES.map((name) => join(hostDir, name))];
   if (buildingWindows(platform, target)) {
     for (const name of WINDOWS_COMPOSITOR_SOURCES) sources.push(join(hostDir, name));
+  } else if (platform !== "darwin") {
+    for (const name of LINUX_WINDOW_SOURCES) sources.push(join(hostDir, name));
   }
   return sources;
 }
