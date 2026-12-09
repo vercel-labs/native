@@ -12276,12 +12276,18 @@ int32_t host_damage_can_merge(const uint8_t *serials, size_t n, const uint8_t *r
   return 1;
 }
 
+/** Whether the display list the painter last recorded is a damage-limited one: it holds only the
+ *  regions that frame painted, not the page, so it can't be composited as a whole frame. */
+static int g_list_partial = 0;
+
+void host_set_list_partial(int32_t partial) { g_list_partial = partial != 0; }
+
 /** Whether the host's display list holds the whole frame: a headless run with no compositor
  *  patches the picture its last full frame left, and a damaged frame's list holds only its
  *  regions, so a transform-only frame can't be composited from it. */
 int32_t host_frame_list_whole(void) {
   if (g_view == nil && !(headless_live() && window_compositing())) return g_head_pic_damaged ? 0 : 1;
-  return 1;
+  return g_list_partial ? 0 : 1;
 }
 
 /** Whether a headless run composites every frame it presents the way the window does, into a
@@ -12544,6 +12550,38 @@ static int own_space_clips(const CompWalkChunk *c, double scale, CompWalkChunk *
   return 1;
 }
 
+/** Whether a chunk is a wrapper around layers only — effect and clip commands and one or more
+ *  layer refs, with nothing that draws in its own space. Such a chunk can be rastered in the
+ *  element's own space and drawn under its transform: a filtered box that moves then keeps its
+ *  filtered raster instead of filtering again at each position. */
+static int chunk_wrapper_only(const CompWalkChunk *c) {
+  CmdList *l = c->list_id < 0 ? &g_root
+                              : (c->list_id < g_layer_count ? &g_layers[c->list_id].list : NULL);
+  if (l == NULL) return 0;
+  int refs = 0;
+  for (int i = 0; i < c->count; i++) {
+    size_t at = (size_t)(c->first + i);
+    if (at >= l->count) return 0;
+    switch (l->cmds[at].kind) {
+      case CMD_LAYER_REF:
+        refs++;
+        break;
+      case CMD_EFFECT_PUSH:
+      case CMD_EFFECT_POP:
+      case CMD_CLIP:
+      case CMD_UNCLIP:
+      case CMD_CLIP_ROUND:
+      case CMD_CLIP_ELLIPSE:
+      case CMD_CLIP_POLY:
+      case CMD_CLIP_SHAPE:
+        break;
+      default:
+        return 0;
+    }
+  }
+  return refs > 0;
+}
+
 /** Whether a chunk's commands paint a layer of their own: such a chunk can't be kept, since the
  *  inner layer moves on its own. */
 static int chunk_has_layer_ref(const CompWalkChunk *c) {
@@ -12722,6 +12760,35 @@ static CompRect chunk_region(const CompWalkChunk *c, const CompMatrix *m, int pw
   if (y0 < 0) y0 = 0;
   if (x1 > pw) x1 = pw;
   if (y1 > ph) y1 = ph;
+  if (x1 <= x0 || y1 <= y0) return (CompRect){0, 0, 0, 0};
+  return (CompRect){x0, y0, x1 - x0, y1 - y0};
+}
+
+/** The chunk's whole box in device space, not cut to the frame. An own-space layer rastered over
+ *  its whole box has every cell a later transform can move into view, so a move needs no fill. */
+static CompRect chunk_region_full(const CompWalkChunk *c, const CompMatrix *m, int *clipped) {
+  if (c->full || c->bw <= 0 || c->bh <= 0) return (CompRect){0, 0, 0, 0};
+  double bx = c->bx, by = c->by, ex = c->bx + c->bw, ey = c->by + c->bh;
+  const double px[4] = {bx, ex, ex, bx}, py[4] = {by, by, ey, ey};
+  double minx = 0, miny = 0, maxx = 0, maxy = 0;
+  for (int i = 0; i < 4; i++) {
+    double x = m->m[0] * px[i] + m->m[4] * py[i] + m->m[12];
+    double y = m->m[1] * px[i] + m->m[5] * py[i] + m->m[13];
+    if (i == 0) { minx = maxx = x; miny = maxy = y; }
+    else {
+      if (x < minx) minx = x;
+      if (x > maxx) maxx = x;
+      if (y < miny) miny = y;
+      if (y > maxy) maxy = y;
+    }
+  }
+  int x0 = (int)floor(minx) - 1, y0 = (int)floor(miny) - 1;
+  int x1 = (int)ceil(maxx) + 1, y1 = (int)ceil(maxy) + 1;
+  *clipped = 0;
+  if (x0 < -8192) { x0 = -8192; *clipped = 1; }
+  if (y0 < -8192) { y0 = -8192; *clipped = 1; }
+  if (x1 > 8192) { x1 = 8192; *clipped = 1; }
+  if (y1 > 8192) { y1 = 8192; *clipped = 1; }
   if (x1 <= x0 || y1 <= y0) return (CompRect){0, 0, 0, 0};
   return (CompRect){x0, y0, x1 - x0, y1 - y0};
 }
@@ -14011,8 +14078,13 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
           continue;
         }
       }
-      int own = c->list_id >= 0 && c->list_id < MAX_LAYERS && g_layer_own[c->list_id] &&
-                clips && c->count > 0 && !c->full && !chunk_has_layer_ref(c);
+      int wrapper = chunk_wrapper_only(c);
+      CompRect wrapper_visible;
+      int wrapper_ok = wrapper && win_visible_tiles(c, pw, ph, scale, &wrapper_visible) >= 0;
+      int own = clips && c->count > 0 && !c->full &&
+                ((c->list_id >= 0 && c->list_id < MAX_LAYERS && g_layer_own[c->list_id] &&
+                  (wrapper_ok || !chunk_has_layer_ref(c))) ||
+                 (c->list_id < 0 && wrapper_ok));
       CompMatrix raster_m = own ? device : c->m;
       // A chunk in its own space is rastered with the clips own_space_clips baked; any other with
       // its clips as they are, in device pixels.
@@ -14077,7 +14149,19 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
       // already has the scroll or transform in it.
       CompRect visible;
       int vis = own ? win_visible_tiles(c, pw, ph, scale, &visible) : 0;
-      if (vis > 0) {
+      // An own-space chunk is rastered over its whole box when that fits the tile budget, not just
+      // the part the frame shows: a transform that moves part of the box into view then finds
+      // every cell already made, so no frame waits for a fill.
+      int whole_clipped = 0;
+      CompRect whole = own ? tile_aligned(chunk_region_full(c, &job->m, &whole_clipped))
+                           : (CompRect){0, 0, 0, 0};
+      // A box past the coordinates a raster region can name is not the whole box: raster the band
+      // the frame shows now, and let the fill path make what a later scroll exposes.
+      int whole_ok = own && vis >= 0 && !whole_clipped && whole.w > 0 && whole.h > 0 &&
+                     comp_tile_count(whole) <= win_tile_budget();
+      if (whole_ok) {
+        job->region = whole;
+      } else if (vis > 0) {
         job->region = visible;
       } else {
         if (own && vis == 0) {
