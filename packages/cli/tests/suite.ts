@@ -65,6 +65,7 @@ export const FAST_TESTS: ReadonlySet<string> = new Set([
   "html-parse.ts",
   "individual-transform-calc.ts",
   "jsx-dev-runtime-types.ts",
+  "linux-host-open.ts",
   "linux-window-live.ts",
   "linux-window-x11-live.ts",
   "linux-window.ts",

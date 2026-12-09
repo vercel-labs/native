@@ -70,6 +70,12 @@ static void send_key(xcb_connection_t *conn, xcb_window_t win, uint8_t type, uin
 }
 
 int main(void) {
+  // The backend needs libxcb, libxcb-randr and libxkbcommon-x11 at run time; a machine without
+  // them cannot test it (CI installs them), so that is a skip, not a failure.
+  if (!linux_window_x11_available()) {
+    printf("PASS (skipped: the X11 libraries are not installed)\n");
+    return 0;
+  }
   xcb_connection_t *dpi = set_dpi("Xft.dpi:\t192\n");
   LinuxWindowHost host = { NULL, on_event, on_pointer, on_key, NULL, NULL, on_resize };
   LinuxWindow *w = linux_window_open(320, 240, (const uint8_t *)"native x11", 10, &host);
