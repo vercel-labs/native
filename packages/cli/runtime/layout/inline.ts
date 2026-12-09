@@ -1146,16 +1146,19 @@ export function balanceLines(pieces: Piece[], avail: number, lines: Line[], inde
  * in, or one outside the six lines balancing covers, keeps the lines it came with.
  */
 function balanceSegment(seg: Piece[], avail: number, indent: number): Line[] {
-  const natural = breakLines(seg, avail, undefined, indent);
-  if (natural.length < 2 || natural.length > 6) return natural;
-  // A group passed in here ends at its forced break, where the segment has one: the break is
-  // not a word, so the words before it are what balancing moves.
+  // A group ends at its forced break, when it has one: the break is not a word and the line it
+  // opens belongs to the content after it, so only the pieces before it are balanced here.
   const trailing = seg.length > 0 && seg[seg.length - 1].kind === K_BREAK ? seg[seg.length - 1] : null;
   const body = trailing === null ? seg : seg.slice(0, -1);
-  if (body.length === 0 || body.some((p) => p.kind === K_BREAK)) return natural;
-  const naturalBody = breakLines(body, avail, undefined, indent);
-  const n = naturalBody.length;
-  if (n < 2 || n > 6) return natural;
+  const natural = breakLines(body, avail, undefined, indent);
+  const finish = (lines: Line[]): Line[] => {
+    // The break ends the group's last line; one that clears floats opens the line the next
+    // group starts on, and that line is the natural one after this group.
+    if (trailing !== null && lines.length > 0) lines[lines.length - 1].forced = true;
+    return lines;
+  };
+  if (natural.length < 2 || natural.length > 6) return finish(natural);
+  if (body.length === 0 || body.some((p) => p.kind === K_BREAK)) return finish(natural);
   // Where a line may start: after a space or a soft hyphen, or before a piece the text marked as
   // a break opportunity. This is a partition problem, not a width search: an even split of a
   // 16-word block is 6/5/5, which no greedy layout at one width can produce (it makes 6/6/4 at
@@ -1167,15 +1170,32 @@ function balanceSegment(seg: Piece[], avail: number, indent: number): Line[] {
       prev.kind === K_SHY || cur.brk) starts.push(i);
   }
   starts.push(body.length);
-  if (starts.length < n + 1) return natural;
+  if (starts.length < natural.length + 1) return finish(natural);
+  // The search below is quadratic in the number of opportunities, and hostile text (thousands
+  // of tiny soft-hyphen-only words that still wrap to six lines) can offer very many. Past a
+  // generous cap the block keeps its natural wrap, so balancing stays bounded.
+  const MAX_STARTS = 512;
+  if (starts.length > MAX_STARTS) return finish(natural);
+  // A range's width, with the spaces at either edge left out, from prefix sums and the nearest
+  // non-space on each side: each range is O(1), so the six-line search is bounded by the cap.
+  const prefix: number[] = [0];
+  for (let i = 0; i < body.length; i++) prefix.push(prefix[i] + body[i].w);
+  const nextNonSpace: number[] = new Array(body.length + 1);
+  nextNonSpace[body.length] = body.length;
+  for (let i = body.length - 1; i >= 0; i--) nextNonSpace[i] = body[i].kind === K_SPACE ? nextNonSpace[i + 1] : i;
+  const prevNonSpace: number[] = new Array(body.length);
+  let nonSpace = -1;
+  for (let i = 0; i < body.length; i++) {
+    if (body[i].kind !== K_SPACE) nonSpace = i;
+    prevNonSpace[i] = nonSpace;
+  }
   const width = (a: number, b: number): number => {
-    let lo = a, hi = b;
-    while (lo < hi && body[lo].kind === K_SPACE) lo++;
-    while (hi > lo && body[hi - 1].kind === K_SPACE) hi--;
-    let w = 0;
-    for (let i = lo; i < hi; i++) w += body[i].w;
-    return w;
+    const lo = nextNonSpace[a];
+    if (lo >= b) return 0;
+    const hi = prevNonSpace[b - 1];
+    return hi < lo ? 0 : prefix[hi + 1] - prefix[lo];
   };
+  const n = natural.length;
   const total = width(0, body.length);
   const target = total / n;
   const m = starts.length;
@@ -1201,11 +1221,11 @@ function balanceSegment(seg: Piece[], avail: number, indent: number): Line[] {
       }
     }
   }
-  if (cost[n][m - 1] === Infinity) return natural;
+  if (cost[n][m - 1] === Infinity) return finish(natural);
   const cuts: number[] = [];
   for (let k = n, i = m - 1; k > 0; k--) {
     const j = from[k][i];
-    if (j < 0) return natural;
+    if (j < 0) return finish(natural);
     cuts.push(i);
     i = j;
   }
@@ -1220,7 +1240,7 @@ function balanceSegment(seg: Piece[], avail: number, indent: number): Line[] {
     const shy = b > a && last.kind === K_SHY ? last : null;
     const slice = body.slice(a, shy === null ? b : b - 1);
     const built = breakLines(slice, avail, undefined, k === 0 ? indent : 0);
-    if (built.length !== 1) return natural;
+    if (built.length !== 1) return finish(natural);
     if (shy !== null) {
       const line = built[0];
       const tail = line.items.length > 0 ? line.items[line.items.length - 1] : null;
@@ -1234,14 +1254,7 @@ function balanceSegment(seg: Piece[], avail: number, indent: number): Line[] {
     }
     out.push(built[0]);
   }
-  if (out.length !== n) return natural;
-  if (trailing !== null) {
-    // The forced break ended the group's last line. A break that clears floats opens the line
-    // the next group starts on: that line is not this group's to build, and an empty one here
-    // would take the first line of the content after the break when the groups are joined.
-    out[out.length - 1].forced = true;
-  }
-  return out;
+  return out.length === n ? finish(out) : finish(natural);
 }
 
 /**

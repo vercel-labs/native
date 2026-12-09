@@ -76,7 +76,7 @@ function words(n: number): string {
 }
 
 const PAGE = `<!doctype html>
-<html><head><meta name="native-window" content="width=600, height=2100"><style>
+<html><head><meta name="native-window" content="width=600, height=2600"><style>
 body { margin: 0; font-size: 16px; font-family: Helvetica; line-height: 20px; color: black; }
 .row { width: 200px; }
 .big { font-size: 40px; line-height: 50px; width: 60px; height: 100px; }
@@ -95,6 +95,11 @@ body { margin: 0; font-size: 16px; font-family: Helvetica; line-height: 20px; co
 <div class="row" id="bnl" style="white-space: pre-wrap; text-wrap: balance">${words(8)}\n${words(8)}</div>
 <div class="row" id="wcl">${words(8)}<br style="clear: both">${words(8)}</div>
 <div class="row" id="bcl" style="text-wrap: balance">${words(8)}<br style="clear: both">${words(8)}</div>
+<div class="row" id="wcl1">${words(1)}<br style="clear: both">${words(8)}</div>
+<div class="row" id="bcl1" style="text-wrap: balance">${words(1)}<br style="clear: both">${words(8)}</div>
+<div class="row" id="wcl7">${words(40)}<br style="clear: both">${words(8)}</div>
+<div class="row" id="bcl7" style="text-wrap: balance">${words(40)}<br style="clear: both">${words(8)}</div>
+<div id="hostile" style="text-wrap: balance; width: 7200px; font-size: 16px; line-height: 20px"></div>
 <div class="row" id="w3">${words(7)}</div>
 <div class="row" id="p3" style="text-wrap: pretty">${words(7)}</div>
 <div class="row" id="w4">${words(8)}</div>
@@ -136,11 +141,22 @@ function stats(id: string): Stats[] {
   }
   return out;
 }
+// Hostile text for text-wrap: balance: many space-separated words that each break only at a
+// soft hyphen. It still wraps to a handful of lines, so the six-line limit does not stop the
+// search from seeing thousands of break opportunities; laying it out must stay quick.
+const hostile = document.getElementById("hostile")!;
+const hostileWords: string[] = [];
+for (let i = 0; i < 1200; i++) hostileWords.push("a\u00adb");
+const hostileStart = performance.now();
+hostile.textContent = hostileWords.join(" ");
+void hostile.offsetHeight;
+console.log("hostile=" + (performance.now() - hostileStart));
+
 requestAnimationFrame(() => {
   requestAnimationFrame(() => {
     const out: string[] = [];
     for (const id of ["w1", "b1", "w2", "b2", "w6", "b6", "w7", "b7", "wbr", "bbr", "wnl", "bnl",
-      "wcl", "bcl",
+      "wcl", "bcl", "wcl1", "bcl1", "wcl7", "bcl7",
       "w3", "p3", "w4", "p4",
       "n1", "n2", "n3", "n4", "h1", "h2", "h3", "h4", "h5", "h6", "h7"]) {
       const st = stats(id);
@@ -285,6 +301,18 @@ check("a clear break keeps the content after it",
   lines("bcl")[0].words === 4 && lines("bcl")[2].words === lines("wcl")[2].words &&
   lines("bcl")[3].words === lines("wcl")[3].words,
   `balanced ${lines("bcl").map((l) => l.words).join("/")} against wrapped ${lines("wcl").map((l) => l.words).join("/")}`);
+
+// A cleared break keeps the content after it in every wrap and fallback path, not only when the
+// prefix balances to several lines: a one-line prefix that is left as it is, and a prefix past
+// the six-line limit that falls back to natural wrapping, both must keep the wrapped lines.
+const lineWords = (id: string): number[] => lines(id).map((line) => line.words);
+check("a one-line prefix before a clear break keeps the content after it",
+  JSON.stringify(lineWords("bcl1")) === JSON.stringify(lineWords("wcl1")),
+  `balanced ${lineWords("bcl1").join("/")} against wrapped ${lineWords("wcl1").join("/")}`);
+check("a long prefix that falls back to natural wrap keeps the content after a clear break",
+  JSON.stringify(lineWords("bcl7")) === JSON.stringify(lineWords("wcl7")),
+  `balanced ${lineWords("bcl7").join("/")} against wrapped ${lineWords("wcl7").join("/")}`);
+check("many soft-hyphen opportunities stay fast", Number(logged["hostile"] ?? "9999") < 750, `${logged["hostile"]}ms`);
 
 check("pretty moves the word before a lone last word down",
   lines("p3").length === lines("w3").length && lines("p3")[lines("p3").length - 1].words === 2 &&
