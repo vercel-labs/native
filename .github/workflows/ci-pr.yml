@@ -124,7 +124,7 @@ jobs:
             libcairo2-dev libfreetype-dev libfontconfig-dev libharfbuzz-dev \
             libpng-dev libjpeg-dev libgif-dev libdbus-1-dev libasound2-dev \
             libegl-dev libgl-dev libgl1-mesa-dri libsqlite3-dev fonts-dejavu-core \
-            spirv-tools
+            spirv-tools libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers
           sudo apt-get clean
       - name: Check the committed shader headers
         # The compositor's one Slang source is compiled offline into the committed MSL, SPIR-V and
