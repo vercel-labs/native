@@ -3203,6 +3203,10 @@ static CompBackend *svg_blur_backend(void) {
 static int svg_filter_blur_gpu(void *ctx, uint8_t *px, int w, int h, double sx, double sy) {
   (void)ctx;
   if (px == NULL || w <= 0 || h <= 0) return 0;
+  // The portable kernel caps every box pass at radius 128, so a deviation past that is its capped
+  // result, not the Gaussian the GPU computes; keep those on the portable kernel so the GPU pass
+  // changes no existing output.
+  if (sx > 128.0 || sy > 128.0) return 0;
   CompBackend *b = svg_blur_backend();
   int stats = getenv("NATIVE_SVG_FILTER_STATS") != NULL;
   double started = stats ? now_ms() : 0;

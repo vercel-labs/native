@@ -18,9 +18,9 @@ function ok(name: string, cond: boolean, detail = ""): void {
 
 const dir = mkdtempSync(join(tmpdir(), "native-gpu-blur-padding-"));
 writeFileSync(join(dir, "index.html"), `<!doctype html>
-<html><head><meta charset="utf-8"><meta name="native-window" content="width=731, height=361">
+<html><head><meta charset="utf-8"><meta name="native-window" content="width=731, height=421">
 <style>
-html, body { margin: 0; width: 731px; height: 361px; background: #ffffff; overflow: hidden; }
+html, body { margin: 0; width: 731px; height: 421px; background: #ffffff; overflow: hidden; }
 #stripes { position: absolute; left: 13px; top: 11px; width: 701px; height: 300px;
   background: repeating-linear-gradient(90deg, #101010 0 2px, #f0f0f0 2px 4px);
   filter: blur(24px); }
@@ -32,8 +32,10 @@ html, body { margin: 0; width: 731px; height: 361px; background: #ffffff; overfl
       <rect width="4" height="4" fill="#f0f0f0"/><rect width="2" height="4" fill="#101010"/>
     </pattern>
     <filter id="f"><feGaussianBlur stdDeviation="12"/></filter>
+    <filter id="big"><feGaussianBlur stdDeviation="200"/></filter>
   </defs>
   <rect width="731" height="61" fill="url(#p)" filter="url(#f)"/>
+  <rect y="61" width="731" height="41" fill="url(#p)" filter="url(#big)"/>
 </svg>
 </body></html>`);
 
