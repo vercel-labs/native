@@ -31,6 +31,13 @@
 #include <time.h>
 #include <unistd.h>
 
+/** libwayland created this proxy from an event; register its interface for request marshalling. */
+void linux_wayland_remember_proxy(void *proxy, const struct wl_interface *interface);
+#ifdef NATIVE_WINDOW_TEST
+void linux_wayland_test_remember_external(void *proxy, const struct wl_interface *interface);
+size_t linux_wayland_test_external_count(void);
+#endif
+
 // Linux input-event-codes.h's button numbers, kept local so the build needs no kernel headers.
 #define WAYLAND_BTN_LEFT 0x110u
 #define WAYLAND_BTN_RIGHT 0x111u
@@ -121,6 +128,14 @@ struct LinuxWindow {
   char title[256];
 };
 
+/** The text a composition's data source offers. The listener's user data is this object, never
+ *  the window: wl_proxy_add_listener stores its data pointer as the proxy's user data, so a window
+ *  pointer here would make a paste send window memory. */
+typedef struct {
+  struct LinuxWindow *w;
+  char *text;
+} ClipboardSource;
+
 // ---------------------------------------------------------------------------
 // Pure helpers (unit-tested without a display).
 
@@ -150,6 +165,15 @@ static void deliver_pointer(LinuxWindow *w) {
 
 static void deliver_resize(LinuxWindow *w) {
   if (w->host.resize != NULL) w->host.resize(w->host.ctx, w->width, w->height);
+}
+
+/** Reports a confirmed fullscreen change once: the host's state follows the compositor, so a
+ *  configure the compositor sends itself is visible and a request is not reported early. */
+static void notify_fullscreen(LinuxWindow *w, int fullscreen) {
+  if (w->fullscreen == fullscreen) return;
+  w->fullscreen = fullscreen;
+  if (w->host.fullscreen != NULL) w->host.fullscreen(w->host.ctx, fullscreen);
+  else deliver(w, LINUX_EV_FULLSCREEN);
 }
 
 static void update_mods(LinuxWindow *w) {
@@ -256,10 +280,7 @@ static void toplevel_configure(void *data, struct xdg_toplevel *toplevel, int32_
   wl_array_for_each(state, states) {
     if (*state == XDG_TOPLEVEL_STATE_FULLSCREEN) fullscreen = 1;
   }
-  if (fullscreen != w->fullscreen) {
-    w->fullscreen = fullscreen;
-    deliver(w, LINUX_EV_FULLSCREEN);
-  }
+  notify_fullscreen(w, fullscreen);
   if (width > 0) w->width = (double)width;
   if (height > 0) w->height = (double)height;
 }
@@ -268,7 +289,7 @@ static void toplevel_close(void *data, struct xdg_toplevel *toplevel) {
   (void)toplevel;
   LinuxWindow *w = (LinuxWindow *)data;
   w->closed = 1;
-  deliver(w, LINUX_EV_WINDOWCLOSED);
+  deliver(w, LINUX_EV_QUIT);
 }
 
 static void toplevel_configure_bounds(void *data, struct xdg_toplevel *toplevel, int32_t w,
@@ -289,6 +310,9 @@ static const struct wp_presentation_feedback_listener PRESENTATION_FEEDBACK_LIST
 
 static void xdg_surface_configure(void *data, struct xdg_surface *surface, uint32_t serial) {
   LinuxWindow *w = (LinuxWindow *)data;
+  // The configure serial is a valid client serial, so a window that has not received input yet can
+  // still own the clipboard selection.
+  w->serial = serial;
   xdg_surface_ack_configure(surface, serial);
   w->configured = 1;
   if (w->viewport != NULL) {
@@ -652,8 +676,14 @@ static const struct wl_data_offer_listener OFFER_LISTENER = { offer_mime, NULL, 
 static void device_data_offer(void *data, struct wl_data_device *device, struct wl_data_offer *offer) {
   (void)device;
   LinuxWindow *w = (LinuxWindow *)data;
+  // A new offer replaces the selection's previous one; destroy the old proxy so the shim's
+  // external-entry count follows the live offers rather than every offer ever seen.
+  if (w->offer != NULL && w->offer != offer) wl_data_offer_destroy(w->offer);
   w->offer = offer;
   w->offer_text = 0;
+  // The offer is an event-created proxy; its requests (receive/destroy) need its interface when
+  // the loaded libwayland has no wl_proxy_get_interface.
+  linux_wayland_remember_proxy(offer, &wl_data_offer_interface);
   wl_data_offer_add_listener(offer, &OFFER_LISTENER, w);
 }
 
@@ -675,8 +705,9 @@ static void device_drop(void *data, struct wl_data_device *device) { (void)data;
 static void device_selection(void *data, struct wl_data_device *device, struct wl_data_offer *offer) {
   (void)device;
   LinuxWindow *w = (LinuxWindow *)data;
-  if (offer == NULL) {
-    w->offer = NULL;
+  if (w->offer != offer) {
+    if (w->offer != NULL) wl_data_offer_destroy(w->offer);
+    w->offer = offer;
     w->offer_text = 0;
   }
 }
@@ -690,24 +721,47 @@ static void source_target(void *data, struct wl_data_source *source, const char 
 }
 
 static void source_send(void *data, struct wl_data_source *source, const char *mime, int32_t fd) {
-  LinuxWindow *w = (LinuxWindow *)data;
+  ClipboardSource *s = (ClipboardSource *)data;
   (void)source; (void)mime;
-  const char *text = w->source != NULL ? (const char *)wl_proxy_get_user_data((struct wl_proxy *)source) : "";
-  if (text != NULL && fd >= 0) {
-    size_t len = strlen(text);
-    ssize_t written = write(fd, text, len);
+  if (s != NULL && s->text != NULL && fd >= 0) {
+    size_t len = strlen(s->text);
+    ssize_t written = write(fd, s->text, len);
     (void)written;
   }
   close(fd);
 }
 
+/** Releases the source's text and listener data, and clears the window's pointer when it is the
+ *  same source. Does not destroy the proxy; the caller decides whether it is still live. */
+static void source_data_free(struct wl_data_source *source) {
+  if (source == NULL) return;
+  ClipboardSource *s = (ClipboardSource *)wl_proxy_get_user_data((struct wl_proxy *)source);
+  if (s != NULL) {
+    free(s->text);
+    free(s);
+  }
+}
+
 static void source_cancelled(void *data, struct wl_data_source *source) {
-  (void)data;
+  ClipboardSource *s = (ClipboardSource *)data;
+  if (s != NULL && s->w->source == source) s->w->source = NULL;
   wl_data_source_destroy(source);
+  if (s != NULL) {
+    free(s->text);
+    free(s);
+  }
 }
 
 static void source_drop_performed(void *data, struct wl_data_source *source) { (void)data; (void)source; }
-static void source_finished(void *data, struct wl_data_source *source) { (void)data; (void)source; }
+static void source_finished(void *data, struct wl_data_source *source) {
+  ClipboardSource *s = (ClipboardSource *)data;
+  if (s != NULL && s->w->source == source) s->w->source = NULL;
+  wl_data_source_destroy(source);
+  if (s != NULL) {
+    free(s->text);
+    free(s);
+  }
+}
 static void source_action(void *data, struct wl_data_source *source, uint32_t action) {
   (void)data; (void)source; (void)action;
 }
@@ -740,7 +794,10 @@ LinuxWindow *linux_window_wayland_open(double width, double height, const uint8_
   if (w->display == NULL) { free(w); return NULL; }
   w->registry = wl_display_get_registry(w->display);
   wl_registry_add_listener(w->registry, &REGISTRY_LISTENER, w);
-  if (wl_display_roundtrip(w->display) < 0 || wl_display_roundtrip(w->display) < 0) {
+  // The first roundtrip collects the globals. Install the seat and wm-base listeners before the
+  // second: that roundtrip delivers the seat's initial capabilities and any wm-base ping, and a
+  // capability that arrives before the listener is installed leaves the window without input.
+  if (wl_display_roundtrip(w->display) < 0) {
     linux_window_wayland_destroy(w);
     return NULL;
   }
@@ -751,6 +808,10 @@ LinuxWindow *linux_window_wayland_open(double width, double height, const uint8_
   xdg_wm_base_add_listener(w->wm_base, &WM_BASE_LISTENER, w);
   // Headless compositors may expose no seat; the window still opens and draws without input.
   if (w->seat != NULL) wl_seat_add_listener(w->seat, &SEAT_LISTENER, w);
+  if (wl_display_roundtrip(w->display) < 0) {
+    linux_window_wayland_destroy(w);
+    return NULL;
+  }
 
   w->surface = wl_compositor_create_surface(w->compositor);
   if (w->surface == NULL) { linux_window_wayland_destroy(w); return NULL; }
@@ -786,9 +847,11 @@ LinuxWindow *linux_window_wayland_open(double width, double height, const uint8_
   return w;
 }
 
+static void source_release(LinuxWindow *w);
+
 void linux_window_wayland_destroy(LinuxWindow *w) {
   if (w == NULL) return;
-  if (w->source != NULL) wl_data_source_destroy(w->source);
+  source_release(w);
   if (w->offer != NULL) wl_data_offer_destroy(w->offer);
   if (w->data_device != NULL) wl_data_device_destroy(w->data_device);
   if (w->text_input != NULL) zwp_text_input_v3_destroy(w->text_input);
@@ -884,7 +947,8 @@ void linux_window_wayland_set_fullscreen(LinuxWindow *w, int fullscreen) {
   if (w == NULL || w->toplevel == NULL) return;
   if (fullscreen) xdg_toplevel_set_fullscreen(w->toplevel, NULL);
   else xdg_toplevel_unset_fullscreen(w->toplevel);
-  w->fullscreen = fullscreen != 0;
+  // The configure event is what records the state; a request the compositor ignores must not
+  // look like a change.
 }
 
 int linux_window_wayland_fullscreen(LinuxWindow *w) { return w != NULL && w->fullscreen; }
@@ -919,6 +983,16 @@ void linux_window_wayland_start_drag(LinuxWindow *w) {
 
 char *linux_window_wayland_clipboard_read(LinuxWindow *w, size_t *len) {
   if (len != NULL) *len = 0;
+  // A paste inside the window that copied is served from its own source: waiting on the pipe
+  // would deadlock, because this client cannot dispatch the send event while it blocks.
+  if (w != NULL && w->source != NULL) {
+    ClipboardSource *s = (ClipboardSource *)wl_proxy_get_user_data((struct wl_proxy *)w->source);
+    if (s != NULL && s->text != NULL) {
+      char *copy = strdup(s->text);
+      if (copy != NULL && len != NULL) *len = strlen(copy);
+      return copy;
+    }
+  }
   if (w == NULL || w->offer == NULL || !w->offer_text) return NULL;
   int fds[2];
   if (pipe(fds) != 0) return NULL;
@@ -947,22 +1021,75 @@ char *linux_window_wayland_clipboard_read(LinuxWindow *w, size_t *len) {
   return out;
 }
 
+/** Destroys the window's current data source and releases its text. */
+static void source_release(LinuxWindow *w) {
+  if (w == NULL || w->source == NULL) return;
+  struct wl_data_source *source = w->source;
+  w->source = NULL;
+  // Release the listener data before the proxy is freed: asking a destroyed proxy for its user
+  // data is a use-after-free.
+  source_data_free(source);
+  wl_data_source_destroy(source);
+}
+
+#ifdef NATIVE_WINDOW_TEST
+/** Test hook: fills the external pool as a clipboard flood would, without a compositor. */
+void linux_window_wayland_test_flood_offers(int count) {
+  for (int i = 0; i < count; i++) {
+    void *fake = (void *)(uintptr_t)(0x10000000u + (unsigned)i * 32u);
+    linux_wayland_test_remember_external(fake, &wl_data_offer_interface);
+  }
+}
+
+/** Test hook: the number of registered external (offer) entries. */
+size_t linux_window_wayland_test_external_count(void) { return linux_wayland_test_external_count(); }
+
+/** Test hook: runs the data source's send callback for `text/plain` into a pipe and returns the
+ *  bytes, so a test exercises the listener's real user data without a focused compositor. */
+int linux_window_wayland_test_clipboard_send(LinuxWindow *w, char *out, size_t cap) {
+  if (w == NULL || w->source == NULL || out == NULL || cap == 0) return 0;
+  int fds[2];
+  if (pipe(fds) != 0) return 0;
+  ClipboardSource *s = (ClipboardSource *)wl_proxy_get_user_data((struct wl_proxy *)w->source);
+  source_send(s, w->source, "text/plain;charset=utf-8", fds[1]);
+  size_t used = 0;
+  while (used + 1 < cap) {
+    ssize_t n = read(fds[0], out + used, cap - used - 1);
+    if (n > 0) { used += (size_t)n; continue; }
+    if (n < 0 && errno == EINTR) continue;
+    break;
+  }
+  close(fds[0]);
+  out[used] = '\0';
+  return used > 0;
+}
+
+/** Test hook: delivers source_cancelled, then answers whether the window forgot the source. */
+int linux_window_wayland_test_clipboard_cancel(LinuxWindow *w) {
+  if (w == NULL) return 1;
+  if (w->source == NULL) return 1;
+  struct wl_data_source *source = w->source;
+  ClipboardSource *s = (ClipboardSource *)wl_proxy_get_user_data((struct wl_proxy *)source);
+  source_cancelled(s, source);
+  return w->source == NULL;
+}
+#endif
+
 void linux_window_wayland_clipboard_write(LinuxWindow *w, const char *text) {
   if (w == NULL || w->data_device == NULL) return;
-  if (w->source != NULL) {
-    wl_data_source_destroy(w->source);
-    w->source = NULL;
-  }
+  source_release(w);
   if (text == NULL || text[0] == '\0') {
     wl_data_device_set_selection(w->data_device, NULL, w->serial);
     return;
   }
-  char *copy = strdup(text);
-  if (copy == NULL) return;
+  ClipboardSource *s = (ClipboardSource *)calloc(1, sizeof(*s));
+  if (s == NULL) return;
+  s->w = w;
+  s->text = strdup(text);
+  if (s->text == NULL) { free(s); return; }
   w->source = wl_data_device_manager_create_data_source(w->data_manager);
-  if (w->source == NULL) { free(copy); return; }
-  wl_proxy_set_user_data((struct wl_proxy *)w->source, copy);
-  wl_data_source_add_listener(w->source, &SOURCE_LISTENER, w);
+  if (w->source == NULL) { free(s->text); free(s); return; }
+  wl_data_source_add_listener(w->source, &SOURCE_LISTENER, s);
   wl_data_source_offer(w->source, "text/plain;charset=utf-8");
   wl_data_source_offer(w->source, "text/plain");
   wl_data_device_set_selection(w->data_device, w->source, w->serial);

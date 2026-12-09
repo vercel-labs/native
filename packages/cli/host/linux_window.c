@@ -91,3 +91,24 @@ int linux_window_x11_wheel_delta(uint32_t button, int32_t *dx, int32_t *dy) {
     default: return 0;
   }
 }
+
+void linux_host_event_queue_push(LinuxHostEventQueue *queue, const LinuxHostEvent *event) {
+  int next = (queue->tail + 1) % (int)(sizeof(queue->items) / sizeof(queue->items[0]));
+  if (next == queue->head) return; // full: the newest event is dropped
+  queue->items[queue->tail] = *event;
+  queue->tail = next;
+}
+
+int linux_host_event_queue_pop(LinuxHostEventQueue *queue, LinuxHostEvent *event) {
+  if (queue->head == queue->tail) return 0;
+  *event = queue->items[queue->head];
+  queue->head = (queue->head + 1) % (int)(sizeof(queue->items) / sizeof(queue->items[0]));
+  return 1;
+}
+
+int linux_window_fullscreen_request(int32_t *requested, int32_t on) {
+  if (requested == NULL) return 0;
+  if ((on != 0) == (*requested != 0)) return 0;
+  *requested = on != 0;
+  return 1;
+}

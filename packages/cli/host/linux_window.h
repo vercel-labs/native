@@ -57,6 +57,8 @@ typedef struct {
   void (*composition)(void *ctx, int phase, const char *utf8);
   void (*focus)(void *ctx, int focused);
   void (*resize)(void *ctx, double width, double height);
+  /** The compositor confirmed a fullscreen state change (or made one itself). */
+  void (*fullscreen)(void *ctx, int fullscreen);
 } LinuxWindowHost;
 
 typedef struct LinuxWindow LinuxWindow;
@@ -94,6 +96,32 @@ int32_t linux_window_key_from_keysym(uint32_t keysym, int *is_text);
 /** X11 reports a wheel notch as buttons 4..7 (up, down, left, right). Answers 1 and the wheel's
  *  120ths when `button` is one of them, 0 otherwise; 120ths follow the runtime's deltaY sign. */
 int linux_window_x11_wheel_delta(uint32_t button, int32_t *dx, int32_t *dy);
+
+/** Records a fullscreen request. Answers 1 when it differs from the pending request, 0 when it is
+ *  a repeat (which the host drops); `requested` becomes `on`. */
+int linux_window_fullscreen_request(int32_t *requested, int32_t on);
+
+/** One host event with the payload it arrived with. A window dispatch can deliver several input
+ *  events in a row, so the queue keeps the payload beside the type rather than in globals the next
+ *  event overwrites. */
+typedef struct {
+  int32_t ev;
+  double x, y, dx, dy;
+  int clicks, mods, key, repeat;
+  int32_t compose_phase;
+  char text[256];
+  char compose_text[512];
+} LinuxHostEvent;
+
+/** A fixed ring of host events, oldest first; a full ring drops the newest. */
+typedef struct {
+  LinuxHostEvent items[64];
+  int head, tail;
+} LinuxHostEventQueue;
+
+void linux_host_event_queue_push(LinuxHostEventQueue *queue, const LinuxHostEvent *event);
+/** Pops the oldest event into `event`; answers 0 when the queue is empty. */
+int linux_host_event_queue_pop(LinuxHostEventQueue *queue, LinuxHostEvent *event);
 
 // ---------------------------------------------------------------------------
 // The window backends. These are internal to linux_window_backend.c, which picks one for the run.
@@ -193,6 +221,15 @@ int linux_window_x11_test_state_notifies(LinuxWindow *window);
 /** Applies an XKB base/latched/locked modifier mask as the FocusIn resync does. */
 void linux_window_x11_test_apply_mods(LinuxWindow *window, uint32_t base, uint32_t latched,
                                       uint32_t locked);
+
+/** Registers `count` synthetic event-created offers, as a clipboard flood would. */
+void linux_window_wayland_test_flood_offers(int count);
+/** The number of registered event-created (offer) entries. */
+size_t linux_window_wayland_test_external_count(void);
+/** Runs the clipboard data source's send callback and answers the text it wrote. */
+int linux_window_wayland_test_clipboard_send(LinuxWindow *window, char *out, size_t cap);
+/** Delivers source_cancelled; answers 1 when the window no longer holds the source. */
+int linux_window_wayland_test_clipboard_cancel(LinuxWindow *window);
 #endif
 
 #ifdef __cplusplus

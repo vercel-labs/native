@@ -1807,6 +1807,16 @@ static void linux_window_focus_cb(void *ctx, int focused) {
   (void)focused;
 }
 
+static int32_t g_fullscreen;          // the state the compositor last confirmed
+static int32_t g_fullscreen_requested; // the state the app last asked for
+static void linux_window_fullscreen_cb(void *ctx, int fullscreen) {
+  (void)ctx;
+  // A configure both reports the state and settles any pending request.
+  g_fullscreen = fullscreen != 0;
+  g_fullscreen_requested = g_fullscreen;
+  queue_event(LINUX_EV_FULLSCREEN);
+}
+
 static void linux_window_resize_cb(void *ctx, double width, double height) {
   (void)ctx;
   g_view_w = width;
@@ -1837,6 +1847,7 @@ void host_open(double width, double height, const uint8_t *title, size_t title_l
     LinuxWindowHost host = {
       NULL, linux_window_event_cb, linux_window_pointer_cb, linux_window_key_cb,
       linux_window_composition_cb, linux_window_focus_cb, linux_window_resize_cb,
+      linux_window_fullscreen_cb,
     };
     g_linux_window = linux_window_open(g_view_w, g_view_h, title, title_len, &host);
     if (g_linux_window != NULL) {
@@ -2003,21 +2014,42 @@ void host_window_drag(void) {
 
 // The events are numbered with the accessibility ones above, as runtime/host.ts numbers them.
 
-static int32_t g_events[64];
-static int g_event_head = 0, g_event_tail = 0;
+/** The queue keeps each event's payload with its type; see LinuxHostEventQueue. */
+static LinuxHostEventQueue g_events;
 
 static void queue_event(int32_t ev) {
-  int next = (g_event_tail + 1) % 64;
-  if (next == g_event_head) return; // full: the newest event is dropped
-  g_events[g_event_tail] = ev;
-  g_event_tail = next;
+  LinuxHostEvent queued;
+  memset(&queued, 0, sizeof(queued));
+  queued.ev = ev;
+  queued.x = g_ex;
+  queued.y = g_ey;
+  queued.dx = g_dx;
+  queued.dy = g_dy;
+  queued.clicks = g_clicks;
+  queued.mods = g_mods;
+  queued.key = g_key;
+  queued.repeat = g_repeat;
+  queued.compose_phase = g_compose_phase;
+  snprintf(queued.text, sizeof(queued.text), "%s", g_key_text);
+  snprintf(queued.compose_text, sizeof(queued.compose_text), "%s", g_compose_text);
+  linux_host_event_queue_push(&g_events, &queued);
 }
 
 static int32_t take_event(void) {
-  if (g_event_head == g_event_tail) return EV_NONE;
-  int32_t ev = g_events[g_event_head];
-  g_event_head = (g_event_head + 1) % 64;
-  return ev;
+  LinuxHostEvent queued;
+  if (!linux_host_event_queue_pop(&g_events, &queued)) return EV_NONE;
+  g_ex = queued.x;
+  g_ey = queued.y;
+  g_dx = queued.dx;
+  g_dy = queued.dy;
+  g_clicks = queued.clicks;
+  g_mods = queued.mods;
+  g_key = queued.key;
+  g_repeat = queued.repeat;
+  g_compose_phase = queued.compose_phase;
+  snprintf(g_key_text, sizeof(g_key_text), "%s", queued.text);
+  snprintf(g_compose_text, sizeof(g_compose_text), "%s", queued.compose_text);
+  return queued.ev;
 }
 
 /** The window's frame on the screen and whether it is fullscreen or hidden. Headless, a move or a
@@ -2219,9 +2251,10 @@ double host_window_size_limit(int32_t which) {
 }
 
 void host_window_fullscreen(int32_t on) {
-  if ((on != 0) == (g_fullscreen != 0)) return;
+  // The guard is the pending request, not the confirmed state: leaving fullscreen before the
+  // enter request's configure arrives must still reach the compositor.
+  if (!linux_window_fullscreen_request(&g_fullscreen_requested, on)) return;
   if (g_linux_window != NULL) {
-    // The compositor's configure reports the new state, which queues the event.
     linux_window_set_fullscreen(g_linux_window, on);
     return;
   }

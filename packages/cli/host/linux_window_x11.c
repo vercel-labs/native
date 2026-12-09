@@ -154,6 +154,13 @@ static void deliver_pointer(LinuxWindow *w) {
   }
 }
 
+static void notify_fullscreen(LinuxWindow *w, int fullscreen) {
+  if (w->fullscreen == fullscreen) return;
+  w->fullscreen = fullscreen;
+  if (w->host.fullscreen != NULL) w->host.fullscreen(w->host.ctx, fullscreen);
+  else deliver(w, LINUX_EV_FULLSCREEN);
+}
+
 static void deliver_resize(LinuxWindow *w) {
   if (w->host.resize != NULL) w->host.resize(w->host.ctx, w->width, w->height);
 }
@@ -418,8 +425,7 @@ static void handle_event(LinuxWindow *w, xcb_generic_event_t *event) {
         int on = e->data.data32[0] == 1;
         if (e->data.data32[1] == w->net_wm_state_fullscreen ||
             e->data.data32[2] == w->net_wm_state_fullscreen) {
-          w->fullscreen = on;
-          deliver(w, LINUX_EV_FULLSCREEN);
+          notify_fullscreen(w, on);
         }
       }
       break;
@@ -552,10 +558,7 @@ static void handle_event(LinuxWindow *w, xcb_generic_event_t *event) {
           for (int i = 0; i < count; i++) {
             if (atoms[i] == w->net_wm_state_fullscreen) on = 1;
           }
-          if (on != w->fullscreen) {
-            w->fullscreen = on;
-            deliver(w, LINUX_EV_FULLSCREEN);
-          }
+          notify_fullscreen(w, on);
           free(reply);
         }
       }
@@ -633,7 +636,9 @@ void linux_window_x11_set_size_limits(LinuxWindow *w, double min_w, double min_h
 void linux_window_x11_set_fullscreen(LinuxWindow *w, int fullscreen) {
   if (w == NULL) return;
   send_client_message(w, w->net_wm_state, fullscreen ? 1 : 0, w->net_wm_state_fullscreen, 0, 1, 0);
-  w->fullscreen = fullscreen != 0;
+  // X11 has no configure to wait for (the WM may not answer at all), so the request settles the
+  // backend/host state here; a WM's property change later re-settles it through notify_fullscreen.
+  notify_fullscreen(w, fullscreen != 0);
 }
 
 int linux_window_x11_fullscreen(LinuxWindow *w) { return w != NULL && w->fullscreen; }

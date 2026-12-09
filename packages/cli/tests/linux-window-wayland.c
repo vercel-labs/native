@@ -6,6 +6,15 @@
 
 #include "linux_window.h"
 
+#ifdef NATIVE_WINDOW_TEST
+#include <wayland-client-protocol.h>
+void linux_wayland_test_remember(void *proxy, const struct wl_interface *interface);
+void linux_wayland_test_forget(void *proxy);
+const struct wl_interface *linux_wayland_test_interface(void *proxy);
+void linux_wayland_test_remember_external(void *proxy, const struct wl_interface *interface);
+size_t linux_wayland_test_external_count(void);
+#endif
+
 static int failed;
 static void ok(const char *name, int cond) {
   if (!cond) failed++;
@@ -66,6 +75,80 @@ int main(void) {
   ok("X11 wheel left", linux_window_x11_wheel_delta(6, &wx, &wy) && wx == -120 && wy == 0);
   ok("X11 wheel right", linux_window_x11_wheel_delta(7, &wx, &wy) && wx == 120 && wy == 0);
   ok("a normal button is not a wheel", !linux_window_x11_wheel_delta(1, &wx, &wy));
+int32_t requested = 0;
+  ok("a fullscreen request is recorded", linux_window_fullscreen_request(&requested, 1) == 1 && requested == 1);
+  ok("a repeated fullscreen request is dropped", linux_window_fullscreen_request(&requested, 1) == 0 && requested == 1);
+  // Leaving before the enter configure arrives still changes the pending request.
+  ok("leaving before confirmation is not dropped", linux_window_fullscreen_request(&requested, 0) == 1 && requested == 0);
+
+  // A dispatch that delivers several input events: each keeps its own payload.
+  LinuxHostEventQueue queue;
+  memset(&queue, 0, sizeof(queue));
+  LinuxHostEvent first;
+  memset(&first, 0, sizeof(first));
+  first.ev = LINUX_EV_MOVE;
+  first.x = 11.5;
+  first.y = 22.5;
+  first.mods = LINUX_MOD_SHIFT;
+  LinuxHostEvent second;
+  memset(&second, 0, sizeof(second));
+  second.ev = LINUX_EV_KEY;
+  second.key = LINUX_KEY_ENTER;
+  second.repeat = 1;
+  snprintf(second.text, sizeof(second.text), "hello");
+  linux_host_event_queue_push(&queue, &first);
+  linux_host_event_queue_push(&queue, &second);
+  LinuxHostEvent out1, out2, empty;
+  ok("the event queue keeps order", linux_host_event_queue_pop(&queue, &out1) == 1 && out1.ev == LINUX_EV_MOVE);
+  ok("the first event keeps its pointer payload",
+     out1.x == 11.5 && out1.y == 22.5 && out1.mods == LINUX_MOD_SHIFT);
+  ok("the second event keeps its key payload",
+     linux_host_event_queue_pop(&queue, &out2) == 1 && out2.ev == LINUX_EV_KEY &&
+     out2.key == LINUX_KEY_ENTER && out2.repeat == 1 && strcmp(out2.text, "hello") == 0);
+  ok("an empty queue answers no event", linux_host_event_queue_pop(&queue, &empty) == 0);
+
+#ifdef NATIVE_WINDOW_TEST
+  // The proxy cache is keyed by address plus generation: a reused address must answer the newest
+  // interface, and a destroy must clear every generation of it.
+  struct wl_proxy *proxy = (struct wl_proxy *)(uintptr_t)0x1234;
+  linux_wayland_test_remember(proxy, &wl_data_source_interface);
+  ok("a remembered proxy keeps its interface",
+     linux_wayland_test_interface(proxy) == &wl_data_source_interface);
+  linux_wayland_test_remember(proxy, &wl_data_offer_interface);
+  ok("a reused address answers the newest interface",
+     linux_wayland_test_interface(proxy) == &wl_data_offer_interface);
+  linux_wayland_test_forget(proxy);
+  ok("forget clears the entry", linux_wayland_test_interface(proxy) == NULL);
+  linux_wayland_test_remember(proxy, &wl_data_source_interface);
+  linux_wayland_test_forget(proxy);
+  linux_wayland_test_remember(proxy, &wl_data_offer_interface);
+  ok("a newer generation after forget wins", linux_wayland_test_interface(proxy) == &wl_data_offer_interface);
+  linux_wayland_test_forget(proxy);
+
+  // A flood of event-created offers is capped and never evicts a core proxy.
+  struct wl_proxy *window_proxy = (struct wl_proxy *)(uintptr_t)0x2000;
+  linux_wayland_test_remember(window_proxy, &wl_surface_interface);
+  for (int i = 0; i < 5000; i++) {
+    linux_wayland_test_remember_external((void *)(uintptr_t)(0x300000 + i * 32), &wl_data_offer_interface);
+  }
+  ok("a flood of offers keeps the core entry", linux_wayland_test_interface(window_proxy) == &wl_surface_interface);
+  ok("the external pool is capped", linux_wayland_test_external_count() == 256);
+  linux_wayland_test_forget(window_proxy);
+#endif
+  for (int i = 0; i < 200; i++) {
+    LinuxHostEvent e;
+    memset(&e, 0, sizeof(e));
+    e.ev = i;
+    e.x = i;
+    linux_host_event_queue_push(&queue, &e);
+  }
+  int count = 0, first_ev = -1, last_ev = -1;
+  while (linux_host_event_queue_pop(&queue, &out1)) {
+    if (count == 0) first_ev = out1.ev;
+    last_ev = out1.ev;
+    count++;
+  }
+  ok("the queue wraps without losing order", count == 63 && first_ev == 0 && last_ev == 62);
 
   printf(failed == 0 ? "\nall passed\n" : "\n%d failed\n", failed);
   return failed == 0 ? 0 : 1;

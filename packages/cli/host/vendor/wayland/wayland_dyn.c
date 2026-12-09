@@ -9,6 +9,7 @@
 // library's own variadic entry point performs.
 
 #include "wayland-client-core.h"
+#include "wayland-client-protocol.h"
 
 #include <dlfcn.h>
 #include <stdarg.h>
@@ -110,6 +111,110 @@ static int load(void) {
 
 int linux_wayland_loaded(void) { return load(); }
 
+// The interface of each proxy this shim knows, so request marshalling can find its message
+// signature even with a libwayland too old for wl_proxy_get_interface.
+//
+// The table grows and never evicts. Proxies this client creates through constructors are `core`
+// entries (the display, registry, surfaces, seats, window objects); they stay until wl_proxy_destroy
+// forgets them. Event-created proxies (data offers, registered by the host layer) are `external`:
+// a local clipboard producer can create them in a flood, so they are capped separately and can
+// never displace a core entry. A request on an entry that is missing is dropped instead of being
+// marshalled with a signature we do not know (which would send a zeroed argument, like a
+// configure ack with serial 0, and disconnect the app).
+typedef struct {
+  struct wl_proxy *proxy;
+  const struct wl_interface *interface;
+  unsigned generation;
+  int external;
+} KnownProxy;
+
+#define WAYLAND_EXTERNAL_LIMIT 256
+static KnownProxy *g_known;
+static size_t g_known_len;
+static size_t g_known_capacity;
+static size_t g_external_count;
+static unsigned g_known_generation;
+
+static int known_grow(void) {
+  if (g_known_len < g_known_capacity) return 1;
+  size_t next = g_known_capacity == 0 ? 64 : g_known_capacity * 2;
+  KnownProxy *grown = (KnownProxy *)realloc(g_known, next * sizeof(*grown));
+  if (grown == NULL) return 0;
+  g_known = grown;
+  g_known_capacity = next;
+  return 1;
+}
+
+static void forget_proxy(struct wl_proxy *proxy) {
+  if (proxy == NULL) return;
+  for (size_t i = 0; i < g_known_len; i++) {
+    if (g_known[i].proxy != proxy) continue;
+    if (g_known[i].external && g_external_count > 0) g_external_count--;
+    g_known[i] = g_known[g_known_len - 1];
+    g_known_len--;
+    return;
+  }
+}
+
+static void remember_proxy(struct wl_proxy *proxy, const struct wl_interface *interface, int external) {
+  if (proxy == NULL || interface == NULL) return;
+  for (size_t i = 0; i < g_known_len; i++) {
+    if (g_known[i].proxy != proxy) continue;
+    // A new proxy can reuse a destroyed one's address: replace the entry with a newer generation.
+    if (g_known[i].external && !external && g_external_count > 0) g_external_count--;
+    if (!g_known[i].external && external) g_external_count++;
+    g_known[i].interface = interface;
+    g_known[i].generation = ++g_known_generation;
+    g_known[i].external = external;
+    return;
+  }
+  // A flood of external offers must not evict the window's own proxies; beyond the cap they are
+  // simply not registered, and requests on them take the safe missing-entry path.
+  if (external && g_external_count >= WAYLAND_EXTERNAL_LIMIT) return;
+  if (!known_grow()) return;
+  KnownProxy *entry = &g_known[g_known_len++];
+  entry->proxy = proxy;
+  entry->interface = interface;
+  entry->generation = ++g_known_generation;
+  entry->external = external;
+  if (external) g_external_count++;
+}
+
+static const struct wl_interface *known_proxy_interface(struct wl_proxy *proxy) {
+  const struct wl_interface *found = NULL;
+  unsigned newest = 0;
+  for (size_t i = 0; i < g_known_len; i++) {
+    if (g_known[i].proxy == proxy && g_known[i].generation >= newest) {
+      newest = g_known[i].generation;
+      found = g_known[i].interface;
+    }
+  }
+  return found;
+}
+
+/** Lets the host layer register a proxy libwayland created from an event (a data offer), whose
+ *  interface it knows but the shim never saw a constructor for. */
+void linux_wayland_remember_proxy(void *proxy, const struct wl_interface *interface) {
+  remember_proxy((struct wl_proxy *)proxy, interface, 1);
+}
+
+#ifdef NATIVE_WINDOW_TEST
+// The cache's identity rules are testable without a compositor: an address reused by a newer
+// proxy must answer the newer interface, forget must clear it, and a flood of external entries
+// must not displace a core entry.
+void linux_wayland_test_remember(void *proxy, const struct wl_interface *interface) {
+  remember_proxy((struct wl_proxy *)proxy, interface, 0);
+}
+void linux_wayland_test_remember_external(void *proxy, const struct wl_interface *interface) {
+  remember_proxy((struct wl_proxy *)proxy, interface, 1);
+}
+void linux_wayland_test_forget(void *proxy) { forget_proxy((struct wl_proxy *)proxy); }
+const struct wl_interface *linux_wayland_test_interface(void *proxy) {
+  return known_proxy_interface((struct wl_proxy *)proxy);
+}
+size_t linux_wayland_test_external_count(void) { return g_external_count; }
+#endif
+
 // ---------------------------------------------------------------------------
 // Variadic request marshalling.
 
@@ -121,8 +226,22 @@ struct wl_proxy *wl_proxy_marshal_flags(struct wl_proxy *proxy, uint32_t opcode,
   memset(args, 0, sizeof(args));
   // The message's signature belongs to the proxy's own interface. `interface` names the type of a
   // new object a constructor creates, and its method table is unrelated to this request.
-  const struct wl_interface *owner = proxy != NULL ? p_proxy_get_interface(proxy) : interface;
-  const char *signature = owner != NULL && owner->methods != NULL ? owner->methods[opcode].signature : NULL;
+  const struct wl_interface *owner = NULL;
+  if (proxy != NULL) {
+    owner = known_proxy_interface(proxy);
+    // NATIVE_WAYLAND_NO_GET_INTERFACE exercises the older-libwayland path: the recall table
+    // alone must find every proxy this shim created.
+    if (owner == NULL && p_proxy_get_interface != NULL && getenv("NATIVE_WAYLAND_NO_GET_INTERFACE") == NULL) {
+      owner = p_proxy_get_interface(proxy);
+    }
+  }
+  if (owner == NULL && proxy == NULL) owner = interface;
+  if (owner == NULL) {
+    // No signature is known for this proxy. Marshalling it would send a zeroed argument (for
+    // example a serial-0 configure ack) and disconnect the app, so drop the request instead.
+    return NULL;
+  }
+  const char *signature = owner->methods != NULL ? owner->methods[opcode].signature : NULL;
   va_list ap;
   va_start(ap, flags);
   int at = 0;
@@ -147,18 +266,28 @@ struct wl_proxy *wl_proxy_marshal_flags(struct wl_proxy *proxy, uint32_t opcode,
     s++;
   }
   va_end(ap);
-  return p_proxy_marshal_array_flags(proxy, opcode, interface, version, flags, args);
+  struct wl_proxy *created = p_proxy_marshal_array_flags(proxy, opcode, interface, version, flags, args);
+  if (created != NULL && interface != NULL) remember_proxy(created, interface, 0);
+  // WL_MARSHAL_FLAG_DESTROY frees `proxy` inside libwayland; wl_proxy_destroy is never called, so
+  // the cache entry must be dropped here or a later proxy at the same address inherits it.
+  if ((flags & WL_MARSHAL_FLAG_DESTROY) != 0) forget_proxy(proxy);
+  return created;
 }
 
 struct wl_proxy *wl_proxy_marshal_array_flags(struct wl_proxy *proxy, uint32_t opcode,
                                               const struct wl_interface *interface, uint32_t version,
                                               uint32_t flags, union wl_argument *args) {
   if (!load()) return NULL;
-  return p_proxy_marshal_array_flags(proxy, opcode, interface, version, flags, args);
+  struct wl_proxy *created = p_proxy_marshal_array_flags(proxy, opcode, interface, version, flags, args);
+  if (created != NULL && interface != NULL) remember_proxy(created, interface, 0);
+  if ((flags & WL_MARSHAL_FLAG_DESTROY) != 0) forget_proxy(proxy);
+  return created;
 }
 
 void wl_proxy_destroy(struct wl_proxy *proxy) {
-  if (load()) p_proxy_destroy(proxy);
+  if (!load()) return;
+  forget_proxy(proxy);
+  p_proxy_destroy(proxy);
 }
 
 int wl_proxy_add_listener(struct wl_proxy *proxy, void (**implementation)(void), void *data) {
@@ -198,15 +327,25 @@ void wl_event_queue_destroy(struct wl_event_queue *queue) {
 // Display entry points.
 
 struct wl_display *wl_display_connect(const char *name) {
-  return load() ? p_display_connect(name) : NULL;
+  if (!load()) return NULL;
+  struct wl_display *display = p_display_connect(name);
+  // The display proxy is untracked by any constructor. Remember it so a request like
+  // wl_display_get_registry finds the display's signature even without wl_proxy_get_interface.
+  remember_proxy((struct wl_proxy *)display, &wl_display_interface, 0);
+  return display;
 }
 
 struct wl_display *wl_display_connect_to_fd(int fd) {
-  return load() ? p_display_connect_to_fd(fd) : NULL;
+  if (!load()) return NULL;
+  struct wl_display *display = p_display_connect_to_fd(fd);
+  remember_proxy((struct wl_proxy *)display, &wl_display_interface, 0);
+  return display;
 }
 
 void wl_display_disconnect(struct wl_display *display) {
-  if (load()) p_display_disconnect(display);
+  if (!load()) return;
+  forget_proxy((struct wl_proxy *)display);
+  p_display_disconnect(display);
 }
 
 int wl_display_get_fd(struct wl_display *display) {

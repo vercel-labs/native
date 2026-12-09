@@ -19,8 +19,11 @@ const host = join(cli, "host");
 const dir = mkdtempSync(join(tmpdir(), "native-linux-window-"));
 const bin = join(dir, "linux-window");
 try {
-  const build = spawnSync("cc", ["-O2", "-Wall", "-Wextra", "-std=gnu11", "-I", host,
-    join(import.meta.dirname, "linux-window-wayland.c"), join(host, "linux_window.c"), "-o", bin],
+  const build = spawnSync("cc", ["-O2", "-Wall", "-Wextra", "-std=gnu11", "-DNATIVE_WINDOW_TEST",
+    "-I", host, "-I", join(host, "vendor", "wayland"),
+    join(import.meta.dirname, "linux-window-wayland.c"), join(host, "linux_window.c"),
+    join(host, "vendor", "wayland", "wayland_dyn.c"),
+    join(host, "vendor", "wayland", "wayland-client-protocol.c"), "-o", bin, "-ldl"],
     { encoding: "utf8" });
   ok("the window helper harness builds", build.status === 0, build.stderr.trim().slice(-800));
   if (build.status === 0) {
