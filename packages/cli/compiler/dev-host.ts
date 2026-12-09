@@ -5,6 +5,7 @@
 // the machine, so a new app's first `native dev` only formats its own tables.
 
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { basename, dirname, join, resolve } from "node:path";
@@ -536,6 +537,56 @@ export interface EnsureHostOptions {
   prebuilt?: boolean;
 }
 
+/** How long a dev host's warm-up may take before it is abandoned. A first launch on a loaded
+ *  machine takes a dozen seconds; anything near this is a hung executable, not the OS's check. */
+const WARM_HOST_TIMEOUT_MS = 120_000;
+
+/** Runs a new host once, headless, so the OS's first-launch check of the executable happens
+ *  while the host is being built instead of on the developer's first `native dev`. NATIVE_STEPS
+ *  makes the host drive the page and exit; no window opens. A failure is ignored, since a
+ *  warm-up is only a courtesy and the host runs for real afterwards. Answers the elapsed ms, or
+ *  0 on a platform that has no first-launch check to get out of the way. */
+export function warmHost(executable: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): number {
+  if (platform !== "darwin") return 0;
+  const started = performance.now();
+  spawnSync(executable, [], {
+    env: { ...env, NATIVE_STEPS: "frame 0" },
+    stdio: "ignore",
+    timeout: WARM_HOST_TIMEOUT_MS,
+  });
+  return performance.now() - started;
+}
+
+/** The marker that records a prebuilt host's one warm-up: its name covers the executable's path,
+ *  size and modification time, so a replaced copy warms once more while every later session
+ *  reads the marker instead. */
+export function warmedHostMarker(executable: string): string {
+  const stat = statSync(executable);
+  const identity = createHash("sha256").update(`${executable}\0${stat.size}\0${stat.mtimeMs}`).digest("hex");
+  return join(cacheRoot(), "dev-host", `warmed-${identity}`);
+}
+
+/** Warms a prebuilt host the first time this machine launches it, so the OS's first-launch check
+ *  is explained rather than met with a silent wait. Answers the elapsed ms, or 0 when the marker
+ *  was already there or the platform has no check. */
+export function warmPrebuiltHost(executable: string, env: NodeJS.ProcessEnv, log: (message: string) => void,
+                                 platform: NodeJS.Platform = process.platform): number {
+  if (platform !== "darwin") return 0;
+  let marker: string;
+  try {
+    marker = warmedHostMarker(executable);
+  } catch {
+    // Gone since the manifest was read: the launch itself will say what happened.
+    return 0;
+  }
+  if (existsSync(marker)) return 0;
+  log("first launch of the dev host: macOS checks a new executable once (about 10 s)");
+  const took = warmHost(executable, env, platform);
+  mkdirSync(dirname(marker), { recursive: true });
+  writeFileSync(marker, "");
+  return took;
+}
+
 /** The file name an acknowledgement of `token` is written to, beside the scripts token. */
 export function ackPath(scriptsTokenFile: string, token: string): string {
   return `${scriptsTokenFile}.${token}.ack`;
@@ -550,6 +601,13 @@ export async function ensureDevHost(log: (message: string) => void, options: Ens
   if (!options.force && options.prebuilt !== false) {
     const shipped = prebuiltDevHost();
     if (shipped !== null) {
+      // The OS checks a new executable the first time it runs. A prebuilt host is new on this
+      // machine, so the check waits for the developer unless it is done here first, with a line
+      // that says why the launch is slow.
+      const warmPack = options.pack ?? libnodePack();
+      const warmEnv = warmPack === null ? process.env : { ...process.env, SCRIPTC_LIBNODE: warmPack.dir };
+      const warmed = warmPrebuiltHost(shipped.executable, warmEnv, log);
+      if (warmed > 1000) log(`warmed the dev host in ${(warmed / 1000).toFixed(1)}s`);
       log(`using the prebuilt dev host from ${shipped.packageName}@${shipped.version}`);
       return { executable: shipped.executable, built: false, prebuilt: true };
     }
@@ -652,6 +710,11 @@ export async function ensureDevHost(log: (message: string) => void, options: Ens
     // the SDK's own runtime: ours to fix, not the app author's. A build leaves those out too
     // (see withoutSdkWarnings); NATIVE_SDK_WARNINGS=1 shows them.
     if (said !== "" && process.env.NATIVE_SDK_WARNINGS === "1") process.stderr.write(said + "\n");
+    // macOS checks a new executable the first time it runs, and the check is a dozen seconds on
+    // a large host. Run it here, headless, so it lands inside the build instead of on the first
+    // `native dev` after it. A failure is not the build's: the host runs for real next.
+    const warmed = warmHost(executable, { ...process.env, SCRIPTC_LIBNODE: pack.dir });
+    if (warmed > 1000) log(`warmed the dev host in ${(warmed / 1000).toFixed(1)}s`);
     writeFileSync(join(dir, "ok"), key);
     log(`built the dev host in ${((performance.now() - started) / 1000).toFixed(1)}s`);
     return { executable, built: true, prebuilt: false };
