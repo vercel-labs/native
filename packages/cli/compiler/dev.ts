@@ -2,11 +2,12 @@
 // in the host's island, in the page that is already open; `--compiled` rebuilds and relaunches
 // the executable instead, as every build did before the island existed.
 
-import { existsSync, mkdirSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, watch } from "node:fs";
 import type { FSWatcher } from "node:fs";
 import { extname, join, relative, sep } from "node:path";
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
+import { prepareBuildDir, removeBuildPath, writeBuildFile } from "./build-dir.ts";
 import { appDirOf, appSources, emitApp, openApp, scriptSignature, writeDevData } from "./build.ts";
 import type { AppBuild } from "./build.ts";
 import { changedModules, moduleName, readLastManifest, summarizeModules } from "./cache.ts";
@@ -130,8 +131,7 @@ function startExecutable(executable: string, cwd: string, env: NodeJS.ProcessEnv
  *  is a rebundle and a rerun, not a recompile and a relaunch. */
 async function devIsland(input: string, out: string | null, inspectPort: number | null): Promise<void> {
   const appDir = appDirOf(input);
-  const buildDir = join(appDir, ".native");
-  mkdirSync(buildDir, { recursive: true });
+  const buildDir = prepareBuildDir(appDir);
   const dataFile = join(buildDir, "dev.json");
   const stateFile = join(buildDir, "dev-state.json");
   const ctlFile = join(buildDir, "dev.ctl");
@@ -140,11 +140,11 @@ async function devIsland(input: string, out: string | null, inspectPort: number 
   const findingsFile = join(buildDir, "dev-findings.json");
   const ackFile = `${scriptsFile}.ack`;
   // State and tokens an earlier session left aren't this page's.
-  rmSync(stateFile, { force: true });
-  rmSync(ctlFile, { force: true });
-  rmSync(scriptsFile, { force: true });
-  rmSync(ackFile, { force: true });
-  rmSync(findingsFile, { force: true });
+  removeBuildPath(buildDir, stateFile);
+  removeBuildPath(buildDir, ctlFile);
+  removeBuildPath(buildDir, scriptsFile);
+  removeBuildPath(buildDir, ackFile);
+  removeBuildPath(buildDir, findingsFile);
 
   const inspector = await openInspector(appDir, buildDir, inspectPort);
   const host = await ensureDevHost(say);
@@ -212,7 +212,7 @@ async function devIsland(input: string, out: string | null, inspectPort: number 
   let findingsToken = 0;
   const writeFindings = (summary: string, findings: CoverageFinding[]): void => {
     findingsToken += 1;
-    writeFileSync(findingsFile, JSON.stringify({ token: findingsToken, summary, findings }) + "\n");
+    writeBuildFile(buildDir, findingsFile, JSON.stringify({ token: findingsToken, summary, findings }) + "\n");
   };
   const coveragePass = async (): Promise<void> => {
     if (coverageRunning) {
@@ -341,7 +341,7 @@ async function devIsland(input: string, out: string | null, inspectPort: number 
         started = true;
       }
       const token = String(Date.now());
-      writeFileSync(scriptsFile, token);
+      writeBuildFile(buildDir, scriptsFile, token);
       const ackMs = firstStart ? START_ACK_MS : ACK_MS;
       const acknowledged = await waitForAck(token, ackMs);
       if (acknowledged) say(`reloaded scripts in ${Math.round(performance.now() - t0)}ms`);
@@ -404,16 +404,15 @@ async function devIsland(input: string, out: string | null, inspectPort: number 
 /** The compiled path: every script edit rebuilds the executable and relaunches it. */
 async function devCompiled(input: string, out: string | null, inspectPort: number | null): Promise<void> {
   const appDir = appDirOf(input);
-  const buildDir = join(appDir, ".native");
+  const buildDir = prepareBuildDir(appDir);
   const dataFile = join(buildDir, "dev.json");
   const stateFile = join(buildDir, "dev-state.json");
   const ctlFile = join(buildDir, "dev.ctl");
   const readyFile = join(buildDir, "dev-ready");
-  mkdirSync(buildDir, { recursive: true });
   // A state file left by an earlier session isn't this page's.
-  rmSync(stateFile, { force: true });
-  rmSync(ctlFile, { force: true });
-  rmSync(readyFile, { force: true });
+  removeBuildPath(buildDir, stateFile);
+  removeBuildPath(buildDir, ctlFile);
+  removeBuildPath(buildDir, readyFile);
 
   const inspector = await openInspector(appDir, buildDir, inspectPort);
 
@@ -475,7 +474,7 @@ async function devCompiled(input: string, out: string | null, inspectPort: numbe
     };
     old.once("exit", finish);
     // The running build watches this file; a token it hasn't seen means "save and exit".
-    writeFileSync(ctlFile, String(Date.now()));
+    writeBuildFile(buildDir, ctlFile, String(Date.now()));
     setTimeout(() => {
       if (!done) old.kill("SIGTERM");
     }, 2000);

@@ -154,12 +154,13 @@ check("the finding reaches the page's report", await (async () => {
   return false;
 })());
 
-// A clean edit clears the panel: the report is rewritten with no findings. A clean analysis
-// typechecks the whole runtime, so it is allowed the analysis's own bound (dev-coverage.ts kills
-// a pass at 180s), unlike the error pass above, which stops at the first finding.
+// A clean edit clears the panel: the report is rewritten with no findings. A clean program is the
+// whole one the page reaches — the SDK runtime included — so this pass runs for as long as the
+// analysis allows on a slower machine; an error stops the same analysis in seconds, which is why
+// the check above is quick.
 writeFileSync(appFile, original);
 check("a fixed edit clears the coverage report", await (async () => {
-  for (let i = 0; i < 2200; i++) {
+  for (let i = 0; i < 2000; i++) {
     try {
       if (readFileSync(findingsFile, "utf8").includes('"findings":[]')) return true;
     } catch {
