@@ -175,6 +175,16 @@ check("every shard without the over-budget test fits the budget",
     .every((shard) => shard.tests.split(" ").reduce((sum, test) => sum + seconds(test), 0) <= unitBudget),
   heavyPlan.unit_matrix);
 
+// tests/examples.ts builds and runs every example: it is the examples lane's, not a compiled unit
+// test that one 35-minute job can finish.
+const examplesTest = plan(["packages/cli/tests/examples.ts"]);
+const examplesUnits = JSON.parse(examplesTest.unit_matrix) as { shard: number; tests: string }[];
+check("a change to tests/examples.ts runs the example shards, not itself as a unit test",
+  examplesTest.run_examples === "true" &&
+  !examplesUnits.some((shard) => shard.tests.split(" ").includes("examples.ts")) &&
+  JSON.parse(examplesTest.example_matrix).length >= 1,
+  JSON.stringify(examplesTest));
+
 const direct = plan(["packages/cli/tests/var-blowup.ts"]);
 const directUnits = JSON.parse(direct.unit_matrix) as { shard: number; tests: string }[];
 check("a changed test runs itself", directUnits.some((shard) => shard.tests.includes("var-blowup.ts")));

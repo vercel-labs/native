@@ -27,7 +27,7 @@ const TESTS = join(ROOT, "packages", "cli", "tests");
 const RESULTS = join(ROOT, "packages", "cli", "wpt", "results.json");
 
 /** Tests in tests/ that are helpers, local-only checks or another host's. */
-const NOT_TESTS = new Set(["suite.ts", "scratch.ts", "png.ts", "wpt-regressions.ts", "lorenz.ts"]);
+const NOT_TESTS = new Set(["suite.ts", "scratch.ts", "png.ts", "wpt-regressions.ts", "lorenz.ts", "examples.ts"]);
 const OTHER_HOST = [
   /^accessibility-ax\.ts$/,
   /^compositor-metal\.ts$/,
@@ -68,6 +68,7 @@ const PR_PAGE_CAP = 400;
 const RESULTS_TO_RUNNABLE = 1.5;
 const EXAMPLES = [
   /^examples\//,
+  /^packages\/cli\/tests\/examples\.ts$/,
   /^packages\/cli\/compiler\//,
   /^packages\/cli\/host\//,
   /^packages\/cli\/runtime\/(canvas|webgl|paint|compositor|animation|app)(\/|\.ts$)/,
