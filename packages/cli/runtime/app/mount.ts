@@ -40,7 +40,7 @@ import { animKeyframes, animNames, animRows } from "../../shared/css/anim.ts";
 import { animationTick, flushAnimationEvents, resetAnimations, resetKeyframes, setKeyframeTexts } from "../animation.ts";
 import { nextPage } from "./page-clock.ts";
 import { setImageBase, setImageFiles, setInlineImages, setSvgImages } from "../images.ts";
-import { setFetchBase } from "../fetch.ts";
+import { setFetchBase } from "../fetch-base.ts";
 import { setStoreAppName } from "../sqlite.ts";
 import { assetPath, assetRoot, setAssetRoot } from "../assets.ts";
 import { setPaintUrls } from "../svg-paint.ts";
