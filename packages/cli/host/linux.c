@@ -223,6 +223,10 @@ typedef struct {
   uint16_t num_glyphs, num_hmetrics;
   uint32_t hmtx_off, hmtx_len;
   uint32_t cmap_off, cmap_len;
+  /** The cmap cannot be trusted: a format 12/13 subtable's group count runs past the table (or
+   *  its own declared length), so the face maps nothing rather than reading past it, as OTS
+   *  makes Chrome reject such a font's cmap. */
+  int cmap_untrusted;
   int family;          // the family id minus FF_CUSTOM (3)
   double weight_lo, weight_hi;
   int italic;
@@ -303,6 +307,26 @@ static const uint8_t *find_table(const Face *f, const char tag[4], uint32_t *out
   return NULL;
 }
 
+/** Whether a cmap's format 12/13 subtables can be trusted: each one's group array has to fit
+ *  inside the subtable's own length and the cmap table. A count that overflows either is what a
+ *  sanitizer rejects, and Chrome draws those characters as the missing glyph. */
+static int cmap_trusted(const uint8_t *cmap, uint32_t len) {
+  if (len < 4) return 0;
+  uint32_t count = be16(cmap + 2);
+  for (uint32_t i = 0; i < count; i++) {
+    if (4 + (uint64_t)i * 8 + 8 > len) return 0;
+    uint32_t off = be32(cmap + 4 + i * 8 + 4);
+    if ((uint64_t)off + 16 > len) continue;
+    uint16_t fmt = be16(cmap + off);
+    if (fmt != 12 && fmt != 13) continue;
+    uint32_t sub_len = be32(cmap + off + 4);
+    uint32_t groups = be32(cmap + off + 12);
+    uint64_t need = 16 + (uint64_t)groups * 12;
+    if (sub_len < need || (uint64_t)off + need > len) return 0;
+  }
+  return 1;
+}
+
 /** Reads a face's metric tables through FreeType. A WOFF or WOFF2 file keeps its tables in a
  *  compressed container this walk can't see into, and FreeType hands the same tables back from
  *  it, so a face the page names from one is measured and drawn like a plain font file's. */
@@ -328,6 +352,9 @@ static void load_face_via_ft(Face *f) {
     f->x_height = FT_Load_Sfnt_Table(ft, FT_MAKE_TAG('O', 'S', '/', '2'), 0, os2, &os2_len) == 0 &&
       os2_len >= 88 && be16(os2) >= 2 ? be16s(os2 + 86) : f->ascent * 0.55;
     if (f->upem != 0 && f->num_hmetrics != 0) f->loaded = 1;
+    uint32_t cmap_len = 0;
+    const uint8_t *cmap = find_table(f, "cmap", &cmap_len);
+    if (cmap != NULL && !cmap_trusted(cmap, cmap_len)) f->cmap_untrusted = 1;
   }
   FT_Done_Face(ft);
 }
@@ -359,7 +386,10 @@ static void load_face(Face *f, const uint8_t *path, size_t n) {
   f->x_height = os2 && os2_len >= 88 && be16(os2) >= 2 ? be16s(os2 + 86) : f->ascent * 0.55;
   if (!f->upem || !f->num_hmetrics) return;
   const uint8_t *cmap = find_table(f, "cmap", &f->cmap_len);
-  if (cmap) f->cmap_off = (uint32_t)(cmap - f->data);
+  if (cmap) {
+    f->cmap_off = (uint32_t)(cmap - f->data);
+    if (!cmap_trusted(cmap, f->cmap_len)) f->cmap_untrusted = 1;
+  }
   f->loaded = 1;
 }
 
@@ -994,6 +1024,27 @@ static ShapedRun *shaped_run_store(const uint8_t *text, size_t n, double size, d
   return NULL;
 }
 
+/** Shapes a run whose face's cmap cannot be trusted: every character is the missing glyph, with
+ *  the advance the face gives glyph 0, as Chrome draws a font whose cmap its sanitizer rejected.
+ *  Letter and word spacing are added after each character, as shape_text adds them. */
+static double shape_untrusted(const uint8_t *s, size_t n, double size, Face *face, double letter,
+                              double word, double origin, shape_cb cb, void *ctx) {
+  FT_Face ft = face_ft(face);
+  if (!ft) return -1;
+  double upem = (double)(face->upem ? face->upem : 1000);
+  double advance = (face->hmtx_len >= 2 ? be16(face->data + face->hmtx_off) : 0.6 * upem) * size / upem;
+  double pen = origin;
+  size_t i = 0;
+  while (i < n) {
+    uint32_t cp;
+    if (!utf8_next(s, n, &i, &cp)) break;
+    if (cb) cb(ctx, face, ft, 0, pen, 0, advance);
+    pen += advance + letter;
+    if (cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\f') pen += word;
+  }
+  return pen - origin;
+}
+
 /**
  * Shapes a run with HarfBuzz and walks its glyphs in logical order, calling `cb` for each at the
  * pen position it draws at, with the distance its baseline sits above the run's own. The kerning
@@ -1003,6 +1054,10 @@ static ShapedRun *shaped_run_store(const uint8_t *text, size_t n, double size, d
  */
 static double shape_text(const uint8_t *s, size_t n, double size, double weight, double letter,
                          double word, double origin, shape_cb cb, void *ctx) {
+  Face *untrusted = resolve_face(weight);
+  if (untrusted != NULL && untrusted->cmap_untrusted) {
+    return shape_untrusted(s, n, size, untrusted, letter, word, origin, cb, ctx);
+  }
   uint64_t hash = shaped_hash(s, n, size, weight, letter, word);
   ShapedRun *cached = shaped_run_find(s, n, size, weight, letter, word, hash);
   if (cached) {
