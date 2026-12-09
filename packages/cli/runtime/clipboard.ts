@@ -3,7 +3,7 @@
 // copy made here is visible to the rest of the system, and the other way round.
 
 import { Blob, DataTransfer } from "./dom.ts";
-import { hostClipboardRead, hostClipboardWrite } from "./host.ts";
+import { hostClipboardRead, hostClipboardReadAsync, hostClipboardWrite } from "./host.ts";
 
 /** What one format of a ClipboardItem holds: text, or a Blob with its bytes. */
 export type ClipboardItemValue = string | Blob;
@@ -15,6 +15,21 @@ export function clipboardFormat(format: string): string {
     out = value;
   });
   return out;
+}
+
+/**
+ * One format on the clipboard, taking the host's asynchronous path when it has one: a native
+ * selection can be a pipe owned by another program, so the host may answer after this returns.
+ * Answers true when `receive` will be called later on the event loop; false when the value was
+ * already delivered, synchronously, as the pasteboard hosts always do.
+ */
+export function clipboardFormatDeferred(format: string, receive: (value: string) => void): boolean {
+  let answered = false;
+  const pending = hostClipboardReadAsync(format, (value) => {
+    answered = true;
+    receive(value);
+  });
+  return pending !== 0 && !answered;
 }
 
 /**
@@ -94,7 +109,9 @@ export class Clipboard {
   get [Symbol.toStringTag](): string { return "Clipboard"; }
   /** The clipboard's text, or "" when it holds none. */
   async readText(): Promise<string> {
-    return clipboardFormat("text/plain");
+    return new Promise<string>((resolve) => {
+      clipboardFormatDeferred("text/plain", resolve);
+    });
   }
 
   /** Replaces the clipboard with one string of text. */
@@ -104,10 +121,12 @@ export class Clipboard {
 
   /** The clipboard's contents as one item: the formats it holds. Nothing on it gives no items. */
   async read(): Promise<ClipboardItem[]> {
-    const payload = clipboardData();
-    if (payload.types.length === 0) return [];
+    const text = await this.readText();
+    const html = clipboardFormat("text/html");
+    if (text === "" && html === "") return [];
     const items: Record<string, Blob> = {};
-    for (const type of payload.types) items[type] = new Blob([payload.getData(type)], { type });
+    if (text !== "") items["text/plain"] = new Blob([text], { type: "text/plain" });
+    if (html !== "") items["text/html"] = new Blob([html], { type: "text/html" });
     return [new ClipboardItem(items)];
   }
 

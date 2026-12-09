@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "linux_window.h"
 
@@ -14,6 +15,24 @@ static void on_event(void *ctx, int32_t ev) { (void)ctx; (void)ev; events++; }
 static void on_resize(void *ctx, double w, double h) {
   (void)ctx; (void)h;
   if (w > 0) configured = 1;
+}
+
+/** The text a clipboard read delivered, and how many times its callback ran. */
+typedef struct {
+  char *buf;
+  size_t cap;
+  size_t len;
+  int called;
+} ClipText;
+
+static void clip_text_cb(void *ctx, const char *text, size_t len) {
+  ClipText *t = (ClipText *)ctx;
+  t->called++;
+  if (text == NULL) return;
+  size_t n = len < t->cap - 1 ? len : t->cap - 1;
+  memcpy(t->buf, text, n);
+  t->buf[n] = '\0';
+  t->len = n;
 }
 
 int main(void) {
@@ -61,19 +80,51 @@ int main(void) {
   // and a cancel must clear the window's source so a later destroy is not a double free.
 #ifdef NATIVE_WINDOW_TEST
   linux_window_clipboard_write(w, "native clipboard");
-  // A paste in the same window is served from its own source, not by blocking on the protocol.
-  size_t self_len = 0;
-  char *self_text = linux_window_clipboard_read(w, &self_len);
-  if (self_text == NULL || self_len != 16 || strcmp(self_text, "native clipboard") != 0) {
-    printf("FAIL self paste got=%s\n", self_text != NULL ? self_text : "(null)");
-    free(self_text);
+  // A paste in the same window is served from its own selection, through the read's callback and
+  // without waiting on the protocol.
+  char self_buf[64];
+  ClipText self = { self_buf, sizeof(self_buf), 0, 0 };
+  if (!linux_window_clipboard_read(w, clip_text_cb, &self) || !self.called ||
+      self.len != 16 || strcmp(self_buf, "native clipboard") != 0) {
+    printf("FAIL self paste got=%s\n", self.called ? self_buf : "(not called)");
     linux_window_destroy(w);
     return 1;
   }
-  free(self_text);
   char sent[64];
   if (!linux_window_wayland_test_clipboard_send(w, sent, sizeof(sent)) || strcmp(sent, "native clipboard") != 0) {
     printf("FAIL clipboard send got=%s\n", sent);
+    linux_window_destroy(w);
+    return 1;
+  }
+  // A recipient that never drains its pipe must not hold the event loop: the write waits on the
+  // loop, frames keep ticking, and the transfer is dropped at its deadline.
+  linux_window_clipboard_write(w, "stalled copy");
+  if (!linux_window_wayland_test_clipboard_send_stalled(w)) {
+    printf("FAIL a stalled send was not queued\n");
+    linux_window_destroy(w);
+    return 1;
+  }
+  struct timespec started, ended;
+  clock_gettime(CLOCK_MONOTONIC, &started);
+  int ticked = 0;
+  size_t pending = linux_window_wayland_test_clipboard_pending(w);
+  double worst_ms = 0;
+  while (pending > 0 && ticked < 400) {
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    linux_window_poll(w, 5, NULL);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    double ms = (double)(b.tv_sec - a.tv_sec) * 1000.0 + (double)(b.tv_nsec - a.tv_nsec) / 1e6;
+    if (ms > worst_ms) worst_ms = ms;
+    ticked++;
+    pending = linux_window_wayland_test_clipboard_pending(w);
+  }
+  clock_gettime(CLOCK_MONOTONIC, &ended);
+  double waited = (double)(ended.tv_sec - started.tv_sec) * 1000.0 +
+                  (double)(ended.tv_nsec - started.tv_nsec) / 1e6;
+  if (pending != 0 || ticked < 10 || waited < 1000.0 || worst_ms > 100.0) {
+    printf("FAIL stalled send pending=%zu ticks=%d waited=%.0fms worst=%.1fms\n", pending, ticked,
+           waited, worst_ms);
     linux_window_destroy(w);
     return 1;
   }

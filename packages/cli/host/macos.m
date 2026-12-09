@@ -9950,6 +9950,13 @@ void host_clipboard_read(const uint8_t *format, size_t n, text_cb cb) {
   }
 }
 
+/** The pasteboard answers inside the call, so a paste is never waiting on another program: the
+ *  asynchronous entry reads and answers at once, and says so. */
+int32_t host_clipboard_read_async(const uint8_t *format, size_t n, text_cb cb) {
+  host_clipboard_read(format, n, cb);
+  return 0;
+}
+
 /**
  * Replaces the clipboard's contents: the text as text/plain, and the markup as text/html when it
  * isn't empty. A headless run writes the two files its pasteboard lives in instead.

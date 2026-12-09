@@ -3366,16 +3366,35 @@ void host_clipboard_write(const uint8_t *text, size_t text_len, const uint8_t *h
   }
 }
 
-void host_clipboard_read(const uint8_t *format, size_t n, str_cb cb) {
-  if (g_linux_window != NULL && n == 10 && memcmp(format, "text/plain", 10) == 0) {
-    size_t len = 0;
-    char *text = linux_window_clipboard_read(g_linux_window, &len);
-    if (text != NULL) {
-      cb((const uint8_t *)text, len);
-      free(text);
-      return;
-    }
-  }
+// The selection's text arrives through the window's event loop: a paste's read is a pipe whose
+// owner may be another program, so the host never waits on it inline. Both the asynchronous entry
+// the runtime uses and the synchronous one below go through these two callbacks.
+
+typedef struct {
+  str_cb cb;
+  int done;
+} ClipboardReadSync;
+
+static void clipboard_delivered_sync(void *ctx, const char *text, size_t len) {
+  ClipboardReadSync *r = (ClipboardReadSync *)ctx;
+  if (text != NULL) r->cb((const uint8_t *)text, len);
+  else r->cb((const uint8_t *)"", 0);
+  r->done = 1;
+}
+
+typedef struct {
+  str_cb cb;
+} ClipboardReadAsync;
+
+static void clipboard_delivered_async(void *ctx, const char *text, size_t len) {
+  ClipboardReadAsync *r = (ClipboardReadAsync *)ctx;
+  if (text != NULL) r->cb((const uint8_t *)text, len);
+  else r->cb((const uint8_t *)"", 0);
+  free(r);
+}
+
+/** Reads the format from the file clipboard, or answers "" when it holds none. */
+static void clipboard_read_file(const uint8_t *format, size_t n, str_cb cb) {
   char path[4200];
   if (clipboard_path_for((const char *)format, n, path, sizeof(path)) == NULL) { cb((const uint8_t *)"", 0); return; }
   size_t len = 0;
@@ -3383,6 +3402,47 @@ void host_clipboard_read(const uint8_t *format, size_t n, str_cb cb) {
   if (data == NULL) { cb((const uint8_t *)"", 0); return; }
   cb(data, len);
   free(data);
+}
+
+/** Whether a window selection can serve this format. Only text is offered on Wayland. */
+static int clipboard_window_serves(const uint8_t *format, size_t n) {
+  return g_linux_window != NULL && n == 10 && memcmp(format, "text/plain", 10) == 0;
+}
+
+/** Starts an asynchronous read of the window's selection. Answers 1 when the window took the
+ *  read and `cb` will be called on a later event-loop turn (the window answers a self-paste
+ *  immediately, still through the same callback), and 0 when the caller should read the file
+ *  clipboard instead. */
+int32_t host_clipboard_read_async(const uint8_t *format, size_t n, str_cb cb) {
+  if (clipboard_window_serves(format, n)) {
+    ClipboardReadAsync *r = (ClipboardReadAsync *)malloc(sizeof(*r));
+    if (r != NULL) {
+      r->cb = cb;
+      if (linux_window_clipboard_read(g_linux_window, clipboard_delivered_async, r)) return 1;
+      free(r);
+    }
+  }
+  // Answered now, not later: the file clipboard (or a headless run) has the value at hand.
+  clipboard_read_file(format, n, cb);
+  return 0;
+}
+
+void host_clipboard_read(const uint8_t *format, size_t n, str_cb cb) {
+  if (clipboard_window_serves(format, n)) {
+    ClipboardReadSync r = { cb, 0 };
+    if (linux_window_clipboard_read(g_linux_window, clipboard_delivered_sync, &r)) {
+      // Drive the window's event loop until the read finishes; the window's own deadline bounds
+      // this, so an owner that never answers cannot hold the caller past that.
+      for (int i = 0; i < 400 && !r.done; i++) {
+        if (linux_window_poll(g_linux_window, 5, NULL) < 0) break;
+      }
+      if (r.done) return;
+      // The window went away without answering: abandon its read, then fall through to the file
+      // clipboard (the read must not keep the callback, which lives on this stack).
+      linux_window_clipboard_read_cancel(g_linux_window);
+    }
+  }
+  clipboard_read_file(format, n, cb);
 }
 
 int32_t host_drop_file_count(void) { return 0; }

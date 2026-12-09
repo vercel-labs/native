@@ -40,7 +40,7 @@ try {
   if (existsSync(join(runtime, socket))) {
     const build = spawnSync("cc", ["-O2", "-Wall", "-Wextra", "-std=gnu11", "-DNATIVE_WINDOW_TEST", "-I", host,
       join(import.meta.dirname, "linux-window-live.c"), join(host, "linux_window.c"),
-      join(host, "linux_wayland.c"), join(host, "vendor", "wayland", "wayland_dyn.c"),
+      join(host, "linux_wayland.c"), join(host, "clipboard_transfer.c"), join(host, "vendor", "wayland", "wayland_dyn.c"),
       ...["wayland-client-protocol", "xdg-shell-client-protocol",
         "xdg-decoration-unstable-v1-client-protocol", "fractional-scale-v1-client-protocol",
         "viewporter-client-protocol", "presentation-time-client-protocol",

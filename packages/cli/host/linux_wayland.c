@@ -7,6 +7,7 @@
 // hands the host a surface to attach a Vulkan swapchain to; the swapchain and the frame loop over
 // it are the next Linux packet (L4.3). A headless run never enters this file.
 #include "linux_window.h"
+#include "clipboard_transfer.h"
 
 #include "vendor/wayland/wayland-util.h"
 #include "vendor/wayland/wayland-client-core.h"
@@ -103,6 +104,12 @@ struct LinuxWindow {
   struct wl_data_offer *offer;
   struct wl_data_source *source;
   int offer_text;
+  // The selection's pipes, driven by the event loop: a paste's read and the writes a copy's
+  // recipients are taking (see clipboard_transfer.h). Neither ever blocks this thread.
+  ClipRead clip_read;
+  ClipSends clip_sends;
+  linux_window_text_cb clip_cb;
+  void *clip_ctx;
 
   struct wl_surface *surface;
   struct xdg_surface *xdg_surface;
@@ -610,6 +617,46 @@ static const struct wl_seat_listener SEAT_LISTENER = { seat_capabilities, seat_n
 // ---------------------------------------------------------------------------
 // Text input and clipboard.
 
+/** The clock the clipboard deadlines run on. */
+static uint64_t wayland_now_ms(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000);
+}
+
+/** Ends the pending read: answers its callback with the delivered text, or with nothing when the
+ *  owner never sent it. The callback runs once and only here. */
+static void clipboard_read_finish(LinuxWindow *w, int delivered) {
+  linux_window_text_cb cb = w->clip_cb;
+  void *ctx = w->clip_ctx;
+  w->clip_cb = NULL;
+  w->clip_ctx = NULL;
+  char *text = NULL;
+  size_t len = 0;
+  if (delivered) text = clip_read_take(&w->clip_read, &len);
+  else clip_read_drop(&w->clip_read);
+  if (cb != NULL) cb(ctx, text, text != NULL ? len : 0);
+  free(text);
+}
+
+/** Moves the clipboard's transfers along: reads what the owner sent, writes what a recipient is
+ *  taking, and finishes the reads whose deadline passed. Every step is bounded; none blocks. */
+static void clipboard_progress(LinuxWindow *w, uint64_t now_ms) {
+  if (w->clip_read.active) {
+    ClipStatus st = clip_read_poll(&w->clip_read, now_ms);
+    if (st != CLIP_PENDING) clipboard_read_finish(w, st == CLIP_DONE);
+  }
+  clip_sends_poll(&w->clip_sends, now_ms);
+}
+
+/** The soonest clipboard deadline, or 0 when nothing is in flight. */
+static uint64_t clipboard_deadline(const LinuxWindow *w) {
+  uint64_t earliest = w->clip_read.active ? w->clip_read.deadline_ms : 0;
+  uint64_t sends = clip_sends_deadline(&w->clip_sends);
+  if (sends != 0 && (earliest == 0 || sends < earliest)) earliest = sends;
+  return earliest;
+}
+
 static void text_input_enter(void *data, struct zwp_text_input_v3 *text_input,
                              struct wl_surface *surface) {
   (void)surface;
@@ -723,12 +770,14 @@ static void source_target(void *data, struct wl_data_source *source, const char 
 static void source_send(void *data, struct wl_data_source *source, const char *mime, int32_t fd) {
   ClipboardSource *s = (ClipboardSource *)data;
   (void)source; (void)mime;
-  if (s != NULL && s->text != NULL && fd >= 0) {
-    size_t len = strlen(s->text);
-    ssize_t written = write(fd, s->text, len);
-    (void)written;
+  if (s == NULL || s->w == NULL || s->text == NULL || fd < 0) {
+    if (fd >= 0) close(fd);
+    return;
   }
-  close(fd);
+  // The recipient may be a program that never reads: hand the fd to the event loop, which writes
+  // as it becomes writable and drops the transfer at its deadline. A copy is queued per recipient
+  // because the selection may be replaced while this transfer is still running.
+  clip_send_add(&s->w->clip_sends, fd, s->text, strlen(s->text), wayland_now_ms());
 }
 
 /** Releases the source's text and listener data, and clears the window's pointer when it is the
@@ -781,6 +830,8 @@ LinuxWindow *linux_window_wayland_open(double width, double height, const uint8_
   if (w == NULL) return NULL;
   w->scale = 1.0;
   w->refresh_ms = 1000.0 / 60.0;
+  clip_read_init(&w->clip_read);
+  clip_sends_init(&w->clip_sends);
   w->until_refresh_ms = 0;
   w->width = width > 0 ? width : 800;
   w->height = height > 0 ? height : 600;
@@ -878,21 +929,53 @@ int linux_window_fd(LinuxWindow *w) { return w != NULL && w->display != NULL ? w
 
 int linux_window_poll(LinuxWindow *w, double timeout_ms, void (*tick)(void)) {
   if (w == NULL || w->display == NULL) return 0;
-  int events = 0;
-  if (wl_display_prepare_read(w->display) == 0) {
-    struct pollfd p = { wl_display_get_fd(w->display), POLLIN, 0 };
-    int timeout = timeout_ms > 0 ? (int)timeout_ms : 0;
-    int ready = poll(&p, 1, timeout);
-    if (ready > 0 && (p.revents & POLLIN) != 0) {
+  uint64_t now = wayland_now_ms();
+  clipboard_progress(w, now);
+  // The display and the clipboard's pipes wait together: a peer that never answers costs one
+  // wakeup at its deadline, never a blocked render thread.
+  struct pollfd pfds[2 + CLIP_MAX_SENDS];
+  int n = 0;
+  int display_at = -1;
+  int prepared = wl_display_prepare_read(w->display) == 0;
+  if (prepared) {
+    pfds[n].fd = wl_display_get_fd(w->display);
+    pfds[n].events = POLLIN;
+    pfds[n].revents = 0;
+    display_at = n++;
+  }
+  if (w->clip_read.active) {
+    pfds[n].fd = w->clip_read.fd;
+    pfds[n].events = POLLIN;
+    pfds[n].revents = 0;
+    n++;
+  }
+  for (int i = 0; i < w->clip_sends.count; i++) {
+    pfds[n].fd = w->clip_sends.jobs[i].fd;
+    pfds[n].events = POLLOUT;
+    pfds[n].revents = 0;
+    n++;
+  }
+  int timeout = timeout_ms > 0 ? (int)timeout_ms : 0;
+  uint64_t deadline = clipboard_deadline(w);
+  if (timeout > 0 && deadline != 0) {
+    uint64_t left = deadline > now ? deadline - now : 0;
+    if (left < (uint64_t)timeout) timeout = (int)left;
+  }
+  int ready = n > 0 ? poll(pfds, (nfds_t)n, timeout) : 0;
+  if (prepared) {
+    if (ready > 0 && display_at >= 0 &&
+        (pfds[display_at].revents & (POLLIN | POLLERR | POLLHUP)) != 0) {
       if (wl_display_read_events(w->display) < 0) return -1;
     } else {
       wl_display_cancel_read(w->display);
     }
   }
   if (wl_display_dispatch_pending(w->display) < 0) return -1;
+  // What the display just delivered may have queued a send, and the pipes may have moved while
+  // the display's events were dispatched.
+  clipboard_progress(w, wayland_now_ms());
   if (wl_display_flush(w->display) < 0) return -1;
   if (tick != NULL) tick();
-  (void)events;
   return 0;
 }
 
@@ -981,44 +1064,44 @@ void linux_window_start_drag(LinuxWindow *w) {
   xdg_toplevel_move(w->toplevel, w->seat, w->serial);
 }
 
-char *linux_window_clipboard_read(LinuxWindow *w, size_t *len) {
-  if (len != NULL) *len = 0;
-  // A paste inside the window that copied is served from its own source: waiting on the pipe
-  // would deadlock, because this client cannot dispatch the send event while it blocks.
-  if (w != NULL && w->source != NULL) {
+int linux_window_clipboard_read(LinuxWindow *w, linux_window_text_cb cb, void *ctx) {
+  if (w == NULL || cb == NULL) return 0;
+  // A second paste supersedes the first: answer the earlier one with nothing rather than leave
+  // its caller waiting for a read that will never be delivered.
+  if (w->clip_cb != NULL || w->clip_read.active) clipboard_read_finish(w, 0);
+  // A paste inside the window that copied is served from its own selection, not from the pipe:
+  // waiting on the compositor for our own source would stall this client's event loop.
+  if (w->source != NULL) {
     ClipboardSource *s = (ClipboardSource *)wl_proxy_get_user_data((struct wl_proxy *)w->source);
     if (s != NULL && s->text != NULL) {
-      char *copy = strdup(s->text);
-      if (copy != NULL && len != NULL) *len = strlen(copy);
-      return copy;
+      cb(ctx, s->text, strlen(s->text));
+      return 1;
     }
   }
-  if (w == NULL || w->offer == NULL || !w->offer_text) return NULL;
+  if (w->display == NULL || w->offer == NULL || !w->offer_text) return 0;
   int fds[2];
-  if (pipe(fds) != 0) return NULL;
+  if (pipe(fds) != 0) return 0;
+  // Neither end may leak into a program the host starts (a decoder, a helper): the read end is
+  // about to be handed to the event loop, and the write end goes to the compositor alone.
+  fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+  fcntl(fds[1], F_SETFD, FD_CLOEXEC);
   wl_data_offer_receive(w->offer, "text/plain;charset=utf-8", fds[1]);
   close(fds[1]);
   wl_display_flush(w->display);
-  size_t cap = 1024, used = 0;
-  char *out = (char *)malloc(cap);
-  if (out == NULL) { close(fds[0]); return NULL; }
-  for (;;) {
-    if (used + 1 >= cap) {
-      char *grown = (char *)realloc(out, cap * 2);
-      if (grown == NULL) { free(out); close(fds[0]); return NULL; }
-      out = grown;
-      cap *= 2;
-    }
-    ssize_t n = read(fds[0], out + used, cap - used - 1);
-    if (n > 0) { used += (size_t)n; continue; }
-    if (n == 0) break;
-    if (errno == EINTR) continue;
-    break;
+  if (!clip_read_begin(&w->clip_read, fds[0], wayland_now_ms())) {
+    close(fds[0]);
+    return 0;
   }
-  close(fds[0]);
-  out[used] = '\0';
-  if (len != NULL) *len = used;
-  return out;
+  w->clip_cb = cb;
+  w->clip_ctx = ctx;
+  return 1;
+}
+
+void linux_window_clipboard_read_cancel(LinuxWindow *w) {
+  if (w == NULL) return;
+  w->clip_cb = NULL;
+  w->clip_ctx = NULL;
+  clip_read_drop(&w->clip_read);
 }
 
 /** Destroys the window's current data source and releases its text. */
@@ -1052,6 +1135,9 @@ int linux_window_wayland_test_clipboard_send(LinuxWindow *w, char *out, size_t c
   if (pipe(fds) != 0) return 0;
   ClipboardSource *s = (ClipboardSource *)wl_proxy_get_user_data((struct wl_proxy *)w->source);
   source_send(s, w->source, "text/plain;charset=utf-8", fds[1]);
+  // The send callback only queues the transfer now; the event loop writes it. Run the write step
+  // here so the test sees the bytes without a compositor.
+  clip_sends_poll(&w->clip_sends, wayland_now_ms());
   size_t used = 0;
   while (used + 1 < cap) {
     ssize_t n = read(fds[0], out + used, cap - used - 1);
@@ -1062,6 +1148,40 @@ int linux_window_wayland_test_clipboard_send(LinuxWindow *w, char *out, size_t c
   close(fds[0]);
   out[used] = '\0';
   return used > 0;
+}
+
+/** The reader a stalled send test keeps open: the recipient that never drains. */
+static int g_test_stalled_reader = -1;
+
+/** Test hook: serves the source to a pipe whose reader never drains, so the transfer has to wait
+ *  on the event loop (or its deadline) instead of blocking the caller. */
+int linux_window_wayland_test_clipboard_send_stalled(LinuxWindow *w) {
+  if (w == NULL || w->source == NULL) return 0;
+  int fds[2];
+  if (pipe(fds) != 0) return 0;
+  int flags = fcntl(fds[1], F_GETFL, 0);
+  fcntl(fds[1], F_SETFL, flags | O_NONBLOCK);
+  static char chunk[4096];
+  memset(chunk, '-', sizeof(chunk));
+  // Fill the pipe: the reader stays open and never reads, so the next write must wait.
+  while (write(fds[1], chunk, sizeof(chunk)) > 0) {}
+  int wfd = dup(fds[1]);
+  close(fds[1]);
+  if (wfd < 0) { close(fds[0]); return 0; }
+  if (g_test_stalled_reader >= 0) close(g_test_stalled_reader);
+  g_test_stalled_reader = fds[0];
+  ClipboardSource *s = (ClipboardSource *)wl_proxy_get_user_data((struct wl_proxy *)w->source);
+  source_send(s, w->source, "text/plain;charset=utf-8", wfd);
+  return 1;
+}
+
+size_t linux_window_wayland_test_clipboard_pending(LinuxWindow *w) {
+  if (w == NULL) return 0;
+  if (w->clip_sends.count == 0 && g_test_stalled_reader >= 0) {
+    close(g_test_stalled_reader);
+    g_test_stalled_reader = -1;
+  }
+  return (size_t)w->clip_sends.count;
 }
 
 /** Test hook: delivers source_cancelled, then answers whether the window forgot the source. */

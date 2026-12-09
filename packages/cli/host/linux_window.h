@@ -63,6 +63,12 @@ typedef struct {
 
 typedef struct LinuxWindow LinuxWindow;
 
+/** Delivers a selection's text to the host: the text (which may be NULL when the selection's
+ *  owner never delivered, or the value was too large), its length, and the caller's context. The
+ *  callback runs on the window's event loop thread, possibly a frame or more after the read began;
+ *  it is called exactly once for every read that started. */
+typedef void (*linux_window_text_cb)(void *ctx, const char *text, size_t len);
+
 // ---------------------------------------------------------------------------
 // Pure selection and translation helpers, unit-tested without a compositor.
 
@@ -160,9 +166,12 @@ void linux_window_zoom(LinuxWindow *window);
 void linux_window_focus(LinuxWindow *window, int focused);
 void linux_window_start_drag(LinuxWindow *window);
 
-/** The clipboard's text, malloc'd for the caller, or NULL when no Wayland selection is offered.
- *  Answers the length in `len`. */
-char *linux_window_clipboard_read(LinuxWindow *window, size_t *len);
+/** Starts reading the selection's text without blocking. Answers 1 when the read began and `cb`
+ *  will be called on the event loop (with NULL when the owner never delivers), or 0 when this
+ *  window has no selection to read and the caller should use its own clipboard. */
+int linux_window_clipboard_read(LinuxWindow *window, linux_window_text_cb cb, void *ctx);
+/** Abandons a read that started: its callback is not called and its pipe is closed. */
+void linux_window_clipboard_read_cancel(LinuxWindow *window);
 
 /** Puts `text` on the Wayland selection as text/plain; NULL or an empty string clears it. */
 void linux_window_clipboard_write(LinuxWindow *window, const char *text);
@@ -174,6 +183,10 @@ void linux_window_wayland_test_flood_offers(int count);
 size_t linux_window_wayland_test_external_count(void);
 /** Runs the clipboard data source's send callback and answers the text it wrote. */
 int linux_window_wayland_test_clipboard_send(LinuxWindow *window, char *out, size_t cap);
+/** Hands the data source a pipe whose reader never drains: the send must queue and time out. */
+int linux_window_wayland_test_clipboard_send_stalled(LinuxWindow *window);
+/** The clipboard writes still in flight after the event loop has run. */
+size_t linux_window_wayland_test_clipboard_pending(LinuxWindow *window);
 /** Delivers source_cancelled; answers 1 when the window no longer holds the source. */
 int linux_window_wayland_test_clipboard_cancel(LinuxWindow *window);
 #endif

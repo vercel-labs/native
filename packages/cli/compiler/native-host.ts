@@ -60,6 +60,7 @@ export const WINDOWS_COMPOSITOR_SOURCES = [
 export const LINUX_WINDOW_SOURCES = [
   "linux_window.c",
   "linux_wayland.c",
+  "clipboard_transfer.c",
   "vendor/wayland/wayland_dyn.c",
   "vendor/wayland/wayland-client-protocol.c",
   "vendor/wayland/xdg-shell-client-protocol.c",
