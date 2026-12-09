@@ -26,7 +26,8 @@
 import { readFileSync } from "node:fs";
 import type { Diagnostics } from "./diagnostics.ts";
 import { parseHtml, type HElement } from "./html.ts";
-import { compileDeclarations, type Decl } from "./css.ts";
+import { compileDeclarations } from "./css/declarations.ts";
+import type { Decl } from "./css/types.ts";
 import * as P from "../shared/props.ts";
 import { mul, invert, transformOps, parseTransform, parseViewBox, parseAspectRatio, shapePath, viewMatrix,
   localName, numList, svgLengths, type AttrGet } from "../shared/svg.ts";

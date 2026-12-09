@@ -827,7 +827,11 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   `lineWidth`, `lineCap`, `lineJoin`, `setLineDash`/`getLineDash` and `lineDashOffset` (an odd pattern is
   repeated so it has no seam, a list with a negative or non-finite length leaves the pattern as it was, an
   all-zero pattern strokes solid, a value that can't be a sequence is a `TypeError`, and the dash is part of
-  `save()`/`restore()`), `fillText`/`strokeText` with `font`, `textAlign` and `textBaseline`,
+  `save()`/`restore()`), `fillText`/`strokeText` with `font` (the CSS shorthand:
+  style, weight, size and a family list, the face coming from the same `@font-face` and system
+  families DOM text uses, and the first family the page or system has drawing the text; `ctx.font`
+  reads back the serialized shorthand, without the line height a canvas font doesn't have, and a
+  value it can't parse leaves the font as it was), `textAlign` and `textBaseline`,
   and `measureText` (the advance, the ink box `actualBoundingBox*`, the font box `fontBoundingBox*` and the
   hanging/alphabetic/ideographic baselines). `createImageData`, `getImageData` and `putImageData` move the bitmap's
   pixels in and out as straight RGBA (`putImageData` writes where it is told and ignores the transform, the clip and
@@ -921,7 +925,8 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   `x`/`y`/`dx`/`dy`, `font-family`, `font-size`, `font-weight`, `font-style`, `fill`, `stroke` and the rest of the paint properties,
   so one text can mix sizes and colours. `text-anchor` (`start`, `middle`, `end`) moves a run of text to its anchor point. The glyphs
   follow the element's `transform` and are clipped by its `clip-path` like a shape.
-- **SVG images:** a local `.svg` file named by an `<img src>` or a CSS `url()` (in a stylesheet or a `style=""` attribute) is compiled at build
+- **SVG images:** a local `.svg` file or a `data:image/svg+xml` URL (base64, or URL-encoded as in
+  `data:image/svg+xml,%3Csvg…` and `data:image/svg+xml;utf8,<svg…>`) named by an `<img src>` or a CSS `url()` (in a stylesheet or a `style=""` attribute) is compiled at build
   time into a draw program — the same geometry and paint the inline `<svg>` painter draws, so the shapes, groups, transforms, the path grammar,
   `viewBox` with `preserveAspectRatio`, `fill`/`stroke`/their opacities/`stroke-width`/`stroke-linecap`/`stroke-linejoin`/`stroke-dasharray`/`stroke-dashoffset`/`fill-rule`/`opacity`
   the gradients those paints name (`url(#id)`), `<use>`/`<symbol>` references, `clip-path`/`<clipPath>` clipping and `<text>` with its
@@ -1148,7 +1153,10 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   `.app`'s Resources on macOS, a `<executable>.resources` directory beside the executable elsewhere. Each keeps the
   place it had in the app, so a page-relative URL still names it; two files with the same name in different
   directories stay apart, a query or fragment in a URL is not part of the file's name, and a `data:` image gets a
-  file of its own. A `public` directory beside the page is the site root, as it is in the web's build tools: every
+  file of its own — decoded while the build runs (base64 or percent-encoded), or when a script assigns one to
+  an `<img>` or a background, a border image, a mask or a cursor at run time. The build and the runtime accept the
+  same URLs: a payload of up to 16 MiB, base64 whose padding (when present) completes its last quantum, and for
+  an SVG a document whose root element is `<svg>`; anything else leaves the image unloaded. A `public` directory beside the page is the site root, as it is in the web's build tools: every
   file in it is copied to the bundle's root as it is, so a URL a script builds at run time (`cover.src =
   "/covers/" + name`) names one. A dev build keeps the source paths and copies nothing; its `/` URLs resolve
   against `public/`. `srcset` selection isn't implemented yet,

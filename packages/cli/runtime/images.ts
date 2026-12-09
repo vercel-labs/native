@@ -7,6 +7,8 @@ import { assetPath } from "./assets.ts";
 import { invalidatePaint } from "./invalidation.ts";
 import { hostImageDraw, hostImageDrawPart, hostImageFailed, hostImageLoad, hostImageReady, hostImageWidth, hostImageHeight } from "./host.ts";
 import { drawSvgPart, drawSvgProgram, drawSvgWindow, parseSvgProgram, type SvgProgram } from "./svg-image.ts";
+import { dataImagePath } from "./data-image-url.ts";
+import { compileRuntimeSvg } from "./svg-data-url.ts";
 import type { Node } from "./dom.ts";
 
 /** Whether the element applies its images' EXIF orientation (image-orientation: from-image). */
@@ -37,6 +39,11 @@ const fileHostIds: Map<string, number> = new Map();
 // resolved to at build time. The tables are short, so a lookup is a linear scan.
 let inlineUrls: string[] = [];
 let inlineUrlFiles: number[] = [];
+
+// A data: URL a script sets is written out and added to the image file table, since the build
+// never saw it; these remember the file and table entry each URL got.
+const runtimeDataFiles: Map<string, number> = new Map();
+const runtimeDataPaths: Map<string, string> = new Map();
 
 // SVG files the build compiled into draw programs (SVG_IMAGE_FILES and SVG_IMAGE_PROGRAMS, same
 // order): an entry names its IMAGE_FILES index. The programs are parsed on first use.
@@ -77,6 +84,9 @@ export function resolveImageSource(url: string): string {
     const file = inlineUrlFiles[at];
     if (file >= 0 && file < files.length) return files[file];
   }
+  // A data: URL a script sets carries its own bytes: they are written out and read as a file. It
+  // is decoded before any query or fragment is taken off, since a payload may contain either.
+  if (/^data:/i.test(raw)) return runtimeDataFile(raw);
   let clean = raw;
   const query = clean.indexOf("?");
   if (query >= 0) clean = clean.slice(0, query);
@@ -346,6 +356,8 @@ export function drawImagePath(path: string, oriented: boolean, x: number, y: num
 export function setImageFiles(list: string[]): void {
   files = list;
   fileHostIds.clear();
+  runtimeDataFiles.clear();
+  runtimeDataPaths.clear();
 }
 
 /** Records the URLs style="" attributes name, which the runtime resolves at mount. */
@@ -354,10 +366,42 @@ export function setInlineImages(urls: string[], urlFiles: number[]): void {
   inlineUrlFiles = urlFiles;
 }
 
-/** IMAGE_FILES index for an image URL a style="" attribute names, or -1 if it has none. */
+/**
+ * Writes out a data: URL a script set and makes it an IMAGE_FILES entry, so both an element's src
+ * and a background or border image resolve it like a build-time file. An SVG is compiled into a
+ * draw program here, since the host has no SVG decoder; the program joins SVG_IMAGE_FILES.
+ * Answers the file path, "" when the URL can't be decoded.
+ */
+function runtimeDataFile(url: string): string {
+  const known = runtimeDataPaths.get(url);
+  if (known !== undefined) return known;
+  const path = dataImagePath(url);
+  if (path === "") return "";
+  runtimeDataPaths.set(url, path);
+  const index = files.length;
+  files.push(path);
+  runtimeDataFiles.set(url, index);
+  if (/\.svg$/i.test(path)) {
+    const program = compileRuntimeSvg(path);
+    if (program !== null) {
+      svgFileIndices.push(index);
+      svgPrograms.push(program);
+    }
+  }
+  return path;
+}
+
+/** IMAGE_FILES index for an image URL a style="" attribute names, or -1 if it has none. A data:
+ *  URL a script built is written out here and added to the table, so a background a script sets
+ *  paints like one the build resolved. */
 export function inlineImageId(url: string): number {
   for (let i = 0; i < inlineUrls.length; i++) if (inlineUrls[i] === url) return inlineUrlFiles[i];
-  return -1;
+  const known = runtimeDataFiles.get(url);
+  if (known !== undefined) return known;
+  if (!/^data:/i.test(url)) return -1;
+  const path = runtimeDataFile(url);
+  if (path === "") return -1;
+  return runtimeDataFiles.get(url)!;
 }
 
 /** The host's id for IMAGE_FILES[index], or -1 if that file can't be decoded. */

@@ -37,6 +37,7 @@ import { longhandIds } from "../shared/css/shorthands.ts";
 import { shadowRows } from "../shared/css/shadows.ts";
 import type { AppTables } from "../runtime/app/mount.ts";
 import { compileSvgImage } from "./svg-image.ts";
+import { decodeDataImageUrl, isReplaceableRenameError } from "./data-url-image.ts";
 import type { AssetBundle } from "./bundle.ts";
 
 /**
@@ -328,20 +329,6 @@ export interface CompileOptions {
   bundle?: AssetBundle;
 }
 
-/** The file extension each image MIME type a data: URL can carry is written with. */
-const DATA_IMAGE_EXTENSIONS: Record<string, string> = {
-  "image/png": ".png",
-  "image/jpeg": ".jpg",
-  "image/jpg": ".jpg",
-  "image/gif": ".gif",
-  "image/webp": ".webp",
-  "image/svg+xml": ".svg",
-  "image/avif": ".avif",
-  "image/bmp": ".bmp",
-  "image/x-icon": ".ico",
-  "image/vnd.microsoft.icon": ".ico",
-};
-
 /** The file extension each font MIME type a data: URL can carry is written with. */
 const DATA_FONT_EXTENSIONS: Record<string, string> = {
   "font/woff2": ".woff2",
@@ -432,6 +419,8 @@ let stagedPayloads = 0;
 
 /** The write a payload goes through: node:fs's `writeSync`, unless a test supplies its own. */
 export type WriteBytes = (fd: number, buffer: Uint8Array, offset: number, length: number) => number;
+/** Renames `from` to `to`, as renameSync does; a test stands in a failing one. */
+export type RenameFile = (from: string, to: string) => void;
 
 /** Writes `bytes` to `fd` until every one of them is written. A write that makes no progress is a
  *  named error: a cache entry holding part of a payload would otherwise be published as if it
@@ -450,9 +439,13 @@ function writeAll(fd: number, bytes: Uint8Array, target: string, write: WriteByt
 /** Writes a decoded `data:` payload into the private directory at the name its URL derives, and
  *  answers that path. The bytes land in a fresh file opened with O_NOFOLLOW and are renamed into
  *  place, so whatever sits at the name — a file a previous run wrote, or a symlink planted there
- *  — is replaced, never followed: the file a build embeds is always the one decoded here. */
+ *  — is replaced, never followed: the file a build embeds is always the one decoded here. Only on
+ *  Windows, whose rename does not replace a file, and only when the rename failed because
+ *  something is already there (EEXIST, EPERM or EACCES, the same check the runtime makes), is the
+ *  existing target removed and the rename tried again; any other rename error leaves it alone.
+ *  `rename` and `platform` are parameters so a test can exercise the Windows path anywhere. */
 export function writePrivateBytes(kind: string, url: string, ext: string, bytes: Uint8Array,
-  write: WriteBytes = writeSync): string {
+  write: WriteBytes = writeSync, rename: RenameFile = renameSync, platform: string = process.platform): string {
   const dir = privateTempDir(kind);
   const target = join(dir, createHash("sha1").update(url).digest("hex").slice(0, 20) + ext);
   const staged = join(dir, `.${process.pid}-${stagedPayloads++}${ext}`);
@@ -467,13 +460,23 @@ export function writePrivateBytes(kind: string, url: string, ext: string, bytes:
     throw error;
   }
   closeSync(fd);
+  // From here the staging file is one this call created (the open above is exclusive), so it is
+  // the only file removed on failure; the target is removed only on Windows, whose rename does not
+  // replace an existing file, and only for the errors that rename answers when one is there.
   try {
-    renameSync(staged, target);
+    rename(staged, target);
   } catch (error) {
-    // Windows does not replace an existing file with rename.
-    if (process.platform !== "win32") throw error;
-    rmSync(target, { force: true });
-    renameSync(staged, target);
+    if (platform !== "win32" || !isReplaceableRenameError(error)) {
+      rmSync(staged, { force: true });
+      throw error;
+    }
+    try {
+      rmSync(target, { force: true });
+      rename(staged, target);
+    } catch (retry) {
+      rmSync(staged, { force: true });
+      throw retry;
+    }
   }
   return target;
 }
@@ -515,20 +518,11 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
   animNames.load([]);
 
   const dataImagePath = (url: string): string | null => {
-    const m = /^data:([^,]*),(.*)$/is.exec(url);
-    if (m === null) return null;
-    const params = m[1].split(";").map((p) => p.trim().toLowerCase());
-    if (params.indexOf("base64") < 0) return null;
-    const ext = DATA_IMAGE_EXTENSIONS[params[0]];
-    if (ext === undefined) return null;
-    let bytes: Buffer;
-    try {
-      bytes = Buffer.from(m[2], "base64");
-    } catch {
-      return null;
-    }
-    if (bytes.length === 0) return null;
-    return writePrivateBytes("native-images", url, ext, bytes);
+    // The decoding lives in data-url-image.ts: base64 or percent-encoded, any image type the table
+    // there names, within its byte limit; a JPEG, an SVG or an icon all become a file here.
+    const image = decodeDataImageUrl(url);
+    if (image === null) return null;
+    return writePrivateBytes("native-images", url, image.ext, image.bytes);
   };
 
   const dataFontPath = (url: string): string | null => {
@@ -576,7 +570,7 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
     // see a path like they do for every other image.
     const inline = /^data:/i.test(raw) ? dataImagePath(raw) : null;
     if (/^data:/i.test(raw) && inline === null) {
-      diags.warn(file, line, col, "data: image URL isn't a base64 image this build can decode");
+      diags.warn(file, line, col, "data: image URL isn't an image this build can decode");
       return -1;
     }
     if (/^https?:/i.test(raw) || raw.startsWith("//")) {
@@ -595,7 +589,7 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
     // The runtime reads the file from the bundle when there is one; a data: image's temporary
     // file gets a stable name there.
     const stored = options.bundle === undefined ? target
-      : options.bundle.add(target, inline === null ? undefined : "_data/" + target.slice(target.lastIndexOf("/") + 1));
+      : options.bundle.add(target, inline === null ? undefined : "_data/" + basename(target));
     images.push(stored);
     imageIds.set(target, id);
     recordInlineUrl(raw, id);
