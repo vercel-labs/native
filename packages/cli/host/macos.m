@@ -12614,7 +12614,7 @@ static CompRect chunk_region(const CompWalkChunk *c, const CompMatrix *m, int pw
 
 /** The chunk's whole box in device space, not cut to the frame. An own-space layer rastered over
  *  its whole box has every cell a later transform can move into view, so a move needs no fill. */
-static CompRect chunk_region_full(const CompWalkChunk *c, const CompMatrix *m) {
+static CompRect chunk_region_full(const CompWalkChunk *c, const CompMatrix *m, int *clipped) {
   if (c->full || c->bw <= 0 || c->bh <= 0) return (CompRect){0, 0, 0, 0};
   double bx = c->bx, by = c->by, ex = c->bx + c->bw, ey = c->by + c->bh;
   const double px[4] = {bx, ex, ex, bx}, py[4] = {by, by, ey, ey};
@@ -12632,10 +12632,11 @@ static CompRect chunk_region_full(const CompWalkChunk *c, const CompMatrix *m) {
   }
   int x0 = (int)floor(minx) - 1, y0 = (int)floor(miny) - 1;
   int x1 = (int)ceil(maxx) + 1, y1 = (int)ceil(maxy) + 1;
-  if (x0 < -8192) x0 = -8192;
-  if (y0 < -8192) y0 = -8192;
-  if (x1 > 8192) x1 = 8192;
-  if (y1 > 8192) y1 = 8192;
+  *clipped = 0;
+  if (x0 < -8192) { x0 = -8192; *clipped = 1; }
+  if (y0 < -8192) { y0 = -8192; *clipped = 1; }
+  if (x1 > 8192) { x1 = 8192; *clipped = 1; }
+  if (y1 > 8192) { y1 = 8192; *clipped = 1; }
   if (x1 <= x0 || y1 <= y0) return (CompRect){0, 0, 0, 0};
   return (CompRect){x0, y0, x1 - x0, y1 - y0};
 }
@@ -13995,8 +13996,12 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
       // An own-space chunk is rastered over its whole box when that fits the tile budget, not just
       // the part the frame shows: a transform that moves part of the box into view then finds
       // every cell already made, so no frame waits for a fill.
-      CompRect whole = own ? tile_aligned(chunk_region_full(c, &job->m)) : (CompRect){0, 0, 0, 0};
-      int whole_ok = own && vis >= 0 && whole.w > 0 && whole.h > 0 &&
+      int whole_clipped = 0;
+      CompRect whole = own ? tile_aligned(chunk_region_full(c, &job->m, &whole_clipped))
+                           : (CompRect){0, 0, 0, 0};
+      // A box past the coordinates a raster region can name is not the whole box: raster the band
+      // the frame shows now, and let the fill path make what a later scroll exposes.
+      int whole_ok = own && vis >= 0 && !whole_clipped && whole.w > 0 && whole.h > 0 &&
                      comp_tile_count(whole) <= win_tile_budget();
       if (whole_ok) {
         job->region = whole;
