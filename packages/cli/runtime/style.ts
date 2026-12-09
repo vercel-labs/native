@@ -2607,6 +2607,12 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
   // Every other em is relative to this element's font size.
   const size = sv[P.P_FONT_SIZE];
   for (let p = 0; p < P.PROP_COUNT; p++) {
+    if (p === P.P_COLUMN_RULE_WIDTH && (su[p] === P.U_THIN || su[p] === P.U_MEDIUM || su[p] === P.U_THICK)) {
+      // The thin/medium/thick keywords are the border width keywords, 1/3/5px; the value is
+      // already stored in px, so only the unit changes.
+      su[p] = P.U_PX;
+      continue;
+    }
     if (su[p] === P.U_EM) {
       sv[p] = sv[p] * size;
       su[p] = P.U_PX;
