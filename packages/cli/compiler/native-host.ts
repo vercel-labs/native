@@ -43,9 +43,9 @@ export function hostSource(hostDir: string, platform: NodeJS.Platform = process.
 export const HOST_COMMON_SOURCES = ["audio.c", "audio-decode.c", "stb_vorbis_impl.c", "svg-filter.c"];
 
 /**
- * The compositor's shared core and the D3D11 backend, for a Windows target. macOS and Linux
- * include the core into their own host source; Windows compiles it into objects of its own, since
- * its host is C++ and the core is C.
+ * The compositor's shared core and its C++ backends (D3D11 today, D3D12 as the GPU rasterizer
+ * lands), for a Windows target. macOS and Linux include the core into their own host source;
+ * Windows compiles it into objects of its own, since its host is C++ and the core is C.
  */
 export const WINDOWS_COMPOSITOR_SOURCES = [
   "compositor/compositor.c",
@@ -109,9 +109,9 @@ export function windowsSqliteImportLibrary(hostDir: string, buildDir: string): s
   return lib;
 }
 
-/** Whether a host source is the compositor's C++ backend, which needs the C++ toolchain. */
+/** Whether a host source is one of the compositor's C++ backends, which need the C++ toolchain. */
 export function isCompositorBackend(hostSrc: string): boolean {
-  return /compositor[\\/]d3d11\.cpp$/.test(hostSrc);
+  return /compositor[\\/][^\\/]+\.cpp$/.test(hostSrc);
 }
 
 /** The compiler and flags for the compositor's C++ backend: the same toolchain the Windows host
@@ -476,7 +476,11 @@ function windowsHostCommand(hostSrc: string, outObj: string, target: string | nu
   }
   const gnu = target === null || /-gnu$/.test(target);
   const triple = gnu ? "x86_64-windows-gnu" : "x86_64-windows-msvc";
-  return { cc: "zig", args: ["c++", "-target", triple, "-c", "-O2", "-Wall", "-fno-exceptions", "-fno-rtti", hostSrc, "-o", outObj] };
+  // MinGW-w64's d3d12.h must describe MSVC's hidden-pointer return for the COM methods that
+  // return a descriptor handle by value; every C++ host source is built with this so a compositor
+  // backend that includes the header never disagrees with the device's ABI.
+  return { cc: "zig", args: ["c++", "-target", triple, "-c", "-O2", "-Wall", "-fno-exceptions",
+                             "-fno-rtti", "-DWIDL_EXPLICIT_AGGREGATE_RETURNS", hostSrc, "-o", outObj] };
 }
 
 /** Points a manifest at the platform's libraries and frameworks. */
