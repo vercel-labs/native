@@ -12612,6 +12612,34 @@ static CompRect chunk_region(const CompWalkChunk *c, const CompMatrix *m, int pw
   return (CompRect){x0, y0, x1 - x0, y1 - y0};
 }
 
+/** The chunk's whole box in device space, not cut to the frame. An own-space layer rastered over
+ *  its whole box has every cell a later transform can move into view, so a move needs no fill. */
+static CompRect chunk_region_full(const CompWalkChunk *c, const CompMatrix *m) {
+  if (c->full || c->bw <= 0 || c->bh <= 0) return (CompRect){0, 0, 0, 0};
+  double bx = c->bx, by = c->by, ex = c->bx + c->bw, ey = c->by + c->bh;
+  const double px[4] = {bx, ex, ex, bx}, py[4] = {by, by, ey, ey};
+  double minx = 0, miny = 0, maxx = 0, maxy = 0;
+  for (int i = 0; i < 4; i++) {
+    double x = m->m[0] * px[i] + m->m[4] * py[i] + m->m[12];
+    double y = m->m[1] * px[i] + m->m[5] * py[i] + m->m[13];
+    if (i == 0) { minx = maxx = x; miny = maxy = y; }
+    else {
+      if (x < minx) minx = x;
+      if (x > maxx) maxx = x;
+      if (y < miny) miny = y;
+      if (y > maxy) maxy = y;
+    }
+  }
+  int x0 = (int)floor(minx) - 1, y0 = (int)floor(miny) - 1;
+  int x1 = (int)ceil(maxx) + 1, y1 = (int)ceil(maxy) + 1;
+  if (x0 < -8192) x0 = -8192;
+  if (y0 < -8192) y0 = -8192;
+  if (x1 > 8192) x1 = 8192;
+  if (y1 > 8192) y1 = 8192;
+  if (x1 <= x0 || y1 <= y0) return (CompRect){0, 0, 0, 0};
+  return (CompRect){x0, y0, x1 - x0, y1 - y0};
+}
+
 /** out = b * a, for the 4x5 colour matrices color_matrix takes (straight colour, alpha row). */
 static void color_matrix_mul(double *out, const double *b, const double *a) {
   for (int row = 0; row < 4; row++) {
@@ -13964,7 +13992,15 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
       // already has the scroll or transform in it.
       CompRect visible;
       int vis = own ? win_visible_tiles(c, pw, ph, scale, &visible) : 0;
-      if (vis > 0) {
+      // An own-space chunk is rastered over its whole box when that fits the tile budget, not just
+      // the part the frame shows: a transform that moves part of the box into view then finds
+      // every cell already made, so no frame waits for a fill.
+      CompRect whole = own ? tile_aligned(chunk_region_full(c, &job->m)) : (CompRect){0, 0, 0, 0};
+      int whole_ok = own && vis >= 0 && whole.w > 0 && whole.h > 0 &&
+                     comp_tile_count(whole) <= win_tile_budget();
+      if (whole_ok) {
+        job->region = whole;
+      } else if (vis > 0) {
         job->region = visible;
       } else {
         if (own && vis == 0) {
