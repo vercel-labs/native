@@ -23,6 +23,8 @@ import { borderRadii, insetRadii, rounded } from "./radius.ts";
 import type { Radii } from "./radius.ts";
 import { clipRect, hasClipPath, pushClipPath, pushClipRect } from "./clip.ts";
 import { hasMask, pushMask } from "./mask.ts";
+import { canvasColourClipsText, paintBackgroundClipText, paintCanvasBackgroundClipText,
+  paintInlineBackgroundClipText } from "./background-clip-text.ts";
 import { hostFocusRingColor } from "./host.ts";
 import { systemColorValue } from "./system-colors.ts";
 import { registeredHighlights } from "./highlights.ts";
@@ -41,7 +43,7 @@ import type { FilterOp } from "./filters.ts";
 import { paintSelectPopup } from "./select-popup.ts";
 import { willChangeRows } from "../shared/css/willchange.ts";
 import { scrollbarNow } from "./app/scrollbar.ts";
-import { BAR_DRAWN, BAR_FADED, BAR_NONE, clearPending, clearRecorded, isAutoLayer, noteBackdropAlpha, noteOpacity, noteOutsideScrollTransform, noteScroll, noteScrollBar, noteScrollBarState, noteScrollCulled, noteScrollFloat, noteScrollText, noteTransform, scrollContentPainted, scrollContentRecorded } from "./compositor.ts";
+import { BAR_DRAWN, BAR_FADED, BAR_NONE, clearPending, clearRecorded, noteOpacity, noteOutsideScrollTransform, noteScroll, noteScrollBar, noteScrollBarState, noteScrollCulled, noteScrollFloat, noteScrollText, noteTransform, scrollContentPainted, scrollContentRecorded } from "./compositor.ts";
 import { frameTimes } from "./frame-times.ts";
 
 setPaintBoundsHook(paintBoundsOf);
@@ -1266,7 +1268,7 @@ export function canvasColor(root: Node): number {
   // scheme does, unless its own background covers it.
   const base = (root.state & P.S_SCHEME_DARK) !== 0 ? 0x121212ff : 0xffffffff;
   const el = canvasSource(root);
-  if (el === null) return base;
+  if (el === null || canvasColourClipsText(el)) return base;
   const c = el.sv[P.P_BACKGROUND_COLOR];
   // The canvas sits on the page's white backdrop, so a translucent propagated colour shows the
   // two mixed rather than a see-through canvas.
@@ -1615,8 +1617,11 @@ function paintInlineBox(el: Node, e: Node, left: number, right: number, line: nu
     paintShadows(e, false, bx, by, w, h, r, bx + bl, by + bt, w - bl - br, h - bt - bb,
       insetRadii(r, bl, bt, br, bb), opacity);
   }
-  if (alpha(bg) > 0) fillRoundRect(bx, by, w, h, r, withOpacity(bg, opacity));
-  paintBackgroundImages(e, bx, by, w, h, r, opacity);
+  // A background clipped to this piece's text paints inside its glyphs on this line alone.
+  if (!paintInlineBackgroundClipText(el, e, line, x, y, bsign, bx, by, w, h, r, opacity)) {
+    if (alpha(bg) > 0) fillRoundRect(bx, by, w, h, r, withOpacity(bg, opacity));
+    paintBackgroundImages(e, bx, by, w, h, r, opacity);
+  }
   if (shadowed) {
     paintShadows(e, true, bx, by, w, h, r, bx + bl, by + bt, w - bl - br, h - bt - bb,
       insetRadii(r, bl, bt, br, bb), opacity);
@@ -2374,6 +2379,9 @@ function flushBarsReady(from: number, above: Node[], next: number): void {
 /** Paints a box's own background: the colour, then the images painted over it. */
 function paintBoxBackground(el: Node, x: number, y: number, w: number, h: number, radii: Radii,
   opacity: number, skipBg: boolean): void {
+  // A layer clipped to the text paints inside the element's glyphs; that path paints every layer
+  // of the box, so there is nothing left here to paint.
+  if (!skipBg && paintBackgroundClipText(el, x, y, w, h, radii, opacity)) return;
   const bg = el.sv[P.P_BACKGROUND_COLOR];
   if (!skipBg && alpha(bg) > 0) {
     // The colour is clipped to the last layer's painting area, which is the border box by default.
@@ -2826,10 +2834,7 @@ function paintBox(el: Node, x: number, y: number, parentOpacity: number, skipBg:
       // A layer holds the box's own content, inside the transform, clip, mask and effect pushes:
       // its raster is untransformed and unfaded, and those stay properties of the parent list.
       // The floats-only pass paints the same content a second time, so it gets no layer of its own.
-      // A promoted layer (a scripted transform on a box with no will-change) paints through a
-      // layer too, so the frames after the promotion can move its raster (compositor.ts).
-      const layerBits = (el instanceof Element ? compositableBits(el) : 0) | willChange |
-        (isAutoLayer(el) ? LAYER_TRANSFORM : 0);
+      const layerBits = (el instanceof Element ? compositableBits(el) : 0) | willChange;
       const layered = layerBits !== 0 && mode !== 2;
       if (quad !== null) {
         hostPerspectivePush(el.serial, P.PK_PERSPECTIVE, x, y, el.w, el.h, quad[0], quad[1], quad[2], quad[3], quad[4], quad[5], quad[6], quad[7]);
@@ -2877,15 +2882,11 @@ function paintBox(el: Node, x: number, y: number, parentOpacity: number, skipBg:
         const spec = filterSpec(el, elementFilter(el), backdrop, damage.limited && backdropReuses(el));
         // An opacity group alone can fade in place; filters, blend modes and backdrops are part
         // of the recorded spec and need the page painted for a new value.
-        const effectHandle = hostEffectPushIndexed(el.serial, P.PK_EFFECT, x, y + top, bw, bh, spec);
-        // The group's alpha is the spec's first number, and a filter group carries it too: the
-        // compositor needs the command for a group whose box may also move, not only for an
-        // opacity-only group.
-        if (effect === 5 || el.sv[P.P_OPACITY] < 1) noteOpacity(el, effectHandle);
-        // A backdrop filter's kept result is the page behind the box; an alpha change paints. The
-        // backdrop chain can ride any effect kind (a filter or isolation in front of it), so ask
-        // for the chain itself.
-        if (effect === 4 || backdrop.length > 0) noteBackdropAlpha(el, el.sv[P.P_OPACITY]);
+        if (effect === 5) {
+          noteOpacity(el, hostEffectPushIndexed(el.serial, P.PK_EFFECT, x, y + top, bw, bh, spec));
+        } else {
+          hostEffectPush(el.serial, P.PK_EFFECT, x, y + top, bw, bh, spec);
+        }
       }
       if (layered) hostLayerPush(el.serial, (layerBits & LAYER_TRANSFORM) !== 0 ? P.PK_TRANSFORM : P.PK_EFFECT);
       // Everything this transform paints moves with it: a later frame edits the command instead
@@ -2987,7 +2988,9 @@ function paintBox(el: Node, x: number, y: number, parentOpacity: number, skipBg:
   // between them belongs to the table, so the background is painted once per segment and clipped
   // to it (see layout/table.ts). Anything else paints across its whole box. A table part's
   // background box can differ from its own box: a row group's starts at its first row.
-  if (draw && !canvasNode && !voidPart && frags.length > 0) {
+  if (draw && canvasNode && !voidPart) {
+    paintCanvasBackgroundClipText(el, x, boxY, el.w, boxH, radii, opacity);
+  } else if (draw && !canvasNode && !voidPart && frags.length > 0) {
     paintFragmentBoxes(el, frags, x, boxY, opacity, skipBg);
   } else if (draw && !canvasNode && !voidPart) {
     const bb = el.bgbox;
@@ -3738,10 +3741,8 @@ function paintViewportScrollbar(root: Element): void {
 }
 
 /** A display list of only the damaged regions: the page is walked once with a clip made of every
- *  damaged rectangle, so the commands recorded are the ones the retained backing has to repaint.
- *  Answers true when the host couldn't patch its retained picture and the whole page was painted,
- *  so the list holds the frame; false when it holds only the damaged regions. */
-export function paintRootDamage(root: Node, rects: number[][]): boolean {
+ *  damaged rectangle, so the commands recorded are the ones the retained backing has to repaint. */
+export function paintRootDamage(root: Node, rects: number[][]): void {
   clearRecorded();
   clearPending();
   wrappedScrollers.length = 0;
@@ -3759,7 +3760,7 @@ export function paintRootDamage(root: Node, rects: number[][]): boolean {
   // boxes in it — then the frame paints the whole page instead.
   if (hostDamageCanMerge(damageSerialsText(), spec) === 0) {
     paintRoot(root);
-    return true;
+    return;
   }
   // The list from here holds only the damaged regions, so a scroll of what it paints can't be
   // composited from it: noteScroll records that for the scroll containers it walks.
@@ -3787,7 +3788,6 @@ export function paintRootDamage(root: Node, rects: number[][]): boolean {
   if (damageVerify.on) hostVerifyDamage(spec, viewport.w, viewport.h);
   hostPresentDamage(spec, widthOf(root), heightOf(root));
   endSelectionPaint();
-  return false;
 }
 
 /** The damage rectangles as the host reads them: "x,y,w,h" for each, joined by ";". */

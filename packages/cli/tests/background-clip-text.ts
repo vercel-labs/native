@@ -1,0 +1,582 @@
+// background-clip: text, and its -webkit- spelling: the box's background is painted inside the
+// element's own glyphs, so `color: transparent` leaves a gradient, an image or a solid colour
+// showing through the text and nothing at all beside it.
+//
+// The page paints the same words several ways: once with a gradient clipped to the text, once with
+// a solid colour clipped to it, once with only the -webkit- spelling, and once as plain black text
+// that is the reference stencil. The reference says where the glyphs are, so each clipped box is
+// held to it pixel for pixel: nothing may be inked where the reference has no glyph, and nearly
+// every glyph pixel must still be inked. The parsed and serialized value is read back through
+// getComputedStyle and the inline style, and the multi-layer list and the `background` shorthand
+// have their own boxes, and the camelCase webkitBackgroundClip is assigned and read back. Layers
+// clipped to the text and to a box paint in their true bottom-to-top order, inline spans after a
+// line's first run or on a later line clip to their own glyphs, and the body's text-clipped colour
+// never becomes the canvas's. A second page paints the whole document with `background-clip: text` and a
+// filter, the shape of the css/compositing crash reftest, and must render without failing, its
+// canvas staying white. A scrolled box's text-clipped colour follows its scrolled glyphs, both in
+// a full paint and in the frame a wheel scroll presents. A third page propagates the body's
+// `padding-box, text` layers: the box-clipped one stays the canvas's, under a `z-index: -1` child,
+// and the text-clipped one paints the body's glyphs. A rounded scroller with a transparent border
+// cuts its text-clipped colour at its padding box's inner curve, as its ordinary text is cut.
+//   node tests/background-clip-text.ts
+
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { decodePng } from "./png.ts";
+import type { Image } from "./png.ts";
+
+let failed = 0;
+function check(name: string, ok: boolean, detail = ""): void {
+  if (!ok) failed++;
+  console.log(`${ok ? "ok  " : "FAIL"} ${name}${ok || detail === "" ? "" : ` — ${detail}`}`);
+}
+
+const W = 320;
+const H = 1270;
+
+/** Each text box: 260 wide and 60 tall, at a column the reference shares. */
+const BOX = { x: 20, w: 260, h: 60 };
+const TOP = { gradient: 20, reference: 100, solid: 180, alias: 260, wrap: 340, textOver: 460, boxOver: 540,
+  inlineRef: 620, inline: 700, lineRef: 780, line: 870, body: 960,
+  scroller: 1010, rounded: 1090, roundedRef: 1180 };
+/** The rounded scrollers' border box, border width and outer corner radius. */
+const ROUND = { w: 280, h: 80, border: 10, radius: 30 };
+/** The boxes whose inline spans clip to their own text: the second line's box is narrower. */
+const INLINE = { w: 260, h: 60 };
+const LINE = { w: 140, h: 80 };
+
+const PAGE = `<!doctype html>
+<html><head><meta charset="utf-8"><meta name="native-window" content="width=${W}, height=${H}">
+<style>
+  html, body { margin: 0; }
+  /* The body's background becomes the canvas's, and it is clipped to the body's own text (the
+     last line of the page): its colour must show only through those glyphs, never as the canvas. */
+  body { font: 400 32px/40px sans-serif; padding-top: ${TOP.body}px; color: transparent;
+    background-color: rgb(0, 0, 200); background-clip: text; }
+  .box { position: absolute; left: ${BOX.x}px; width: ${BOX.w}px; height: ${BOX.h}px; }
+  /* The Tailwind pattern: a gradient, bg-clip-text and text-transparent, with the -webkit- alias
+     beside the standard property, as the utility emits both. */
+  #gradient { top: ${TOP.gradient}px; color: transparent;
+    background-image: linear-gradient(to right, rgb(220, 20, 20), rgb(20, 20, 220));
+    background-clip: text; -webkit-background-clip: text; }
+  /* The same words in an opaque colour: this is where the glyphs are. */
+  #reference { top: ${TOP.reference}px; color: rgb(0, 0, 0); }
+  /* A solid colour clipped to the text, with the colour transparent. */
+  #solid { top: ${TOP.solid}px; color: transparent;
+    background-color: rgb(0, 140, 0); background-clip: text; }
+  /* Only the prefixed spelling. */
+  #alias { top: ${TOP.alias}px; color: transparent;
+    background-image: linear-gradient(to right, rgb(220, 20, 20), rgb(20, 20, 220));
+    -webkit-background-clip: text; }
+  /* Text long enough to wrap, clipped to a solid colour. */
+  #wrap { top: ${TOP.wrap}px; width: 120px; height: 70px; color: transparent;
+    background-color: rgb(0, 0, 0); background-clip: text; }
+  /* No text at all: a text-clipped background has nothing to paint inside. */
+  #empty { position: absolute; left: 180px; top: 340px; width: 120px; height: 40px;
+    background-color: rgb(200, 0, 0); background-clip: text; }
+  /* An ordinary background still fills its own box. */
+  #plain { position: absolute; left: 180px; top: 400px; width: 120px; height: 40px;
+    background-color: rgb(200, 200, 200); background-clip: padding-box; }
+  /* A text-clipped layer above a box-clipped one: the glyphs show the upper layer's blue over
+     the lower layer's green, which fills the rest of the box. */
+  #textOver { top: ${TOP.textOver}px; color: transparent;
+    background-image: linear-gradient(rgb(0, 0, 220), rgb(0, 0, 220)), linear-gradient(rgb(0, 200, 0), rgb(0, 200, 0));
+    background-clip: text, padding-box; }
+  /* The other way round: the green layer covers the blue glyphs below it, so the box is all green. */
+  #boxOver { top: ${TOP.boxOver}px; color: transparent;
+    background-image: linear-gradient(rgb(0, 200, 0), rgb(0, 200, 0)), linear-gradient(rgb(0, 0, 220), rgb(0, 0, 220));
+    background-clip: padding-box, text; }
+  /* Inline spans that are not the first run of their line, or start on a later line: a span's
+     text-clipped background lands exactly on the glyphs the reference draws in black. */
+  .inl { position: absolute; left: ${BOX.x}px; width: ${INLINE.w}px; height: ${INLINE.h}px; color: rgb(0, 0, 0); }
+  .ln { position: absolute; left: ${BOX.x}px; width: ${LINE.w}px; height: ${LINE.h}px; color: rgb(0, 0, 0);
+    font: 400 20px/24px sans-serif; }
+  #inlineRef { top: ${TOP.inlineRef}px; }
+  #inline { top: ${TOP.inline}px; }
+  #lineRef { top: ${TOP.lineRef}px; }
+  #line { top: ${TOP.line}px; }
+  /* A scroll container with a text-clipped colour: its one line of text sits on the second line
+     box, half shown until the box is scrolled. No bar is drawn, and the scroll composites. */
+  #scroller { top: ${TOP.scroller}px; overflow: auto; scrollbar-width: none; color: transparent;
+    background-color: rgb(0, 140, 0); background-clip: text; }
+  /* A rounded scroller with a wide transparent border, its glyphs packed into the corners of its
+     padding box: the text-clipped colour must be cut at the padding box's inner curve, exactly
+     where the reference's ordinary text in the same colour is. */
+  .round { position: absolute; left: ${BOX.x}px; width: ${ROUND.w - 2 * ROUND.border}px;
+    height: ${ROUND.h - 2 * ROUND.border}px; border: ${ROUND.border}px solid transparent;
+    border-radius: ${ROUND.radius}px; overflow: auto; scrollbar-width: none; white-space: nowrap;
+    font: 700 40px/30px sans-serif; }
+  #rounded { top: ${TOP.rounded}px; color: transparent; background-color: rgb(0, 140, 0); background-clip: text; }
+  #roundedRef { top: ${TOP.roundedRef}px; color: rgb(0, 140, 0); }
+  .clip { color: transparent; background-color: rgb(0, 0, 0); background-clip: text; }
+  #computed, #multi, #shorthand, #webkit { display: none; }
+  #multi { background-clip: padding-box, text; }
+  #shorthand { background: linear-gradient(to right, rgb(1, 2, 3), rgb(4, 5, 6)) text; }
+</style></head><body>
+<div class="box" id="gradient">Hamburgefonstiv</div>
+<div class="box" id="reference">Hamburgefonstiv</div>
+<div class="box" id="solid">Hamburgefonstiv</div>
+<div class="box" id="alias">Hamburgefonstiv</div>
+<div class="box" id="wrap">one two three four five six</div>
+<div id="empty"></div>
+<div id="plain"></div>
+<div class="box" id="textOver">Hamburgefonstiv</div>
+<div class="box" id="boxOver">Hamburgefonstiv</div>
+<div class="inl" id="inlineRef">Ham<span>burgefons</span>tiv</div>
+<div class="inl" id="inline">Ham<span class="clip">burgefons</span>tiv</div>
+<div class="ln" id="lineRef">one two <span>three four five</span> six</div>
+<div class="ln" id="line">one two <span class="clip">three four five</span> six</div>
+<div class="box" id="scroller"><br>Hamburgefonstiv<br><br></div>
+<div class="round" id="rounded">MMMMMMMMMM<br>MMMMMMMMMM<br>M</div>
+<div class="round" id="roundedRef">MMMMMMMMMM<br>MMMMMMMMMM<br>M</div>
+<div id="computed"></div><div id="multi"></div><div id="shorthand"></div><div id="webkit"></div>
+Hamburgefonstiv
+<script src="app.ts"></script>
+</body></html>`;
+
+const SCRIPT = `
+const computed = document.getElementById("computed")!;
+console.log("initial=" + getComputedStyle(computed).backgroundClip);
+computed.style.backgroundClip = "text";
+console.log("set=" + getComputedStyle(computed).backgroundClip);
+computed.style.setProperty("-webkit-background-clip", "text");
+console.log("aliasRead=" + computed.style.getPropertyValue("-webkit-background-clip"));
+console.log("aliasComputed=" + getComputedStyle(computed).backgroundClip);
+/* The camelCase property a script assigns: the lower-case webkit spelling. */
+const webkit = document.getElementById("webkit")!;
+(webkit.style as any).webkitBackgroundClip = "text";
+console.log("webkitRead=" + (webkit.style as any).webkitBackgroundClip);
+console.log("webkitStandard=" + webkit.style.getPropertyValue("background-clip"));
+console.log("webkitComputed=" + getComputedStyle(webkit).backgroundClip);
+console.log("webkitComputedAlias=" + (getComputedStyle(webkit) as any).webkitBackgroundClip);
+const multi = document.getElementById("multi")!;
+console.log("multi=" + getComputedStyle(multi).backgroundClip);
+const shorthand = document.getElementById("shorthand")!;
+console.log("shorthand=" + getComputedStyle(shorthand).backgroundClip);
+console.log("gradient=" + getComputedStyle(document.getElementById("gradient")!).backgroundClip);
+console.log("solid=" + getComputedStyle(document.getElementById("solid")!).backgroundClip);
+`;
+
+const CRASH = `<!doctype html>
+<html><head><meta charset="utf-8"><meta name="native-window" content="width=200, height=120">
+<style>
+  /* The css/compositing root-element crash reftest: every box, the root included, filters and
+     clips its background to text, and an <object> is given a document to load. Painting them all
+     through a glyph stencil must not fail. */
+  * { filter: sepia(1); background-color: rgb(179, 31, 172); background-clip: text; }
+</style></head><body>
+<object id="a"></object>
+<script src="app.ts"></script>
+</body></html>`;
+
+const CRASH_SCRIPT = `
+// The reftest gives the <object> a document to load, which is an attribute here: the crash it
+// guards against is in painting the filtered, text-clipped page once the box has one.
+const a = document.getElementById("a");
+document.addEventListener("DOMContentLoaded", () => { if (a !== null) a.setAttribute("data", "#"); });
+`;
+
+const CANVAS = `<!doctype html>
+<html><head><meta charset="utf-8"><meta name="native-window" content="width=200, height=120">
+<style>
+  html { margin: 0; }
+  /* The body's background is the canvas's: a green layer clipped to the padding box above a blue
+     one clipped to the text. A negative z-index child is painted over the canvas. */
+  body { margin: 0; font: 400 32px/40px sans-serif; color: transparent;
+    background-image: linear-gradient(rgb(0, 200, 0), rgb(0, 200, 0)), linear-gradient(rgb(0, 0, 220), rgb(0, 0, 220));
+    background-clip: padding-box, text; }
+  #under { position: absolute; z-index: -1; left: 100px; top: 60px; width: 60px; height: 40px;
+    background-color: rgb(220, 0, 0); }
+</style></head><body>Ham<div id="under"></div>
+<script src="app.ts"></script>
+</body></html>`;
+
+function build(dir: string, page: string, script: string, exe: string): void {
+  writeFileSync(join(dir, "index.html"), page);
+  writeFileSync(join(dir, "app.ts"), script);
+  const b = spawnSync("node", ["compiler/cli.ts", "build", dir, "-o", exe], { encoding: "utf8" });
+  if (b.status !== 0) throw new Error(`build failed\n${b.stderr}`);
+}
+
+function buildAndRun(): { img: Image; out: string; exe: string } {
+  const dir = mkdtempSync(join(tmpdir(), "native-background-clip-text-"));
+  const exe = join(dir, "app");
+  build(dir, PAGE, SCRIPT, exe);
+  const png = join(dir, "out.png");
+  const r = spawnSync(exe, [], { encoding: "utf8", env: { ...process.env, NATIVE_SNAPSHOT: png } });
+  if (r.status !== 0) throw new Error(`render failed\n${r.stderr}`);
+  return { img: decodePng(png), out: `${r.stdout}${r.stderr}`, exe };
+}
+
+const { img, out, exe } = buildAndRun();
+const values = new Map<string, string>();
+for (const line of out.split("\n")) {
+  const m = /^(\w+)=(.*)$/.exec(line.trim());
+  if (m !== null) values.set(m[1], m[2]);
+}
+const got = (key: string): string => values.get(key) ?? "<missing>";
+
+// The snapshot is the window at the display scale, which is read from the picture.
+check("the snapshot covers the window", img.w % W === 0 && img.h % H === 0, `${img.w}x${img.h}`);
+const scale = img.w / W;
+
+/** One device pixel as [r, g, b]. */
+function at(dx: number, dy: number): number[] {
+  const o = (dy * img.w + dx) * 4;
+  return [img.rgba[o], img.rgba[o + 1], img.rgba[o + 2]];
+}
+
+/** Whether a pixel is darker than the white page by more than an antialiased edge would be. */
+function ink(dx: number, dy: number): boolean {
+  const p = at(dx, dy);
+  return 255 - p[0] > 24 || 255 - p[1] > 24 || 255 - p[2] > 24;
+}
+
+/**
+ * The reference box's glyph stencil, and how the box `top` compares against it: pixels the box inks
+ * where the reference has no glyph are leaks (the background escaped the text), and reference
+ * glyphs the box leaves blank are misses.
+ */
+function compare(top: number, refTop: number, box: { w: number; h: number } = BOX):
+  { refInk: number; ink: number; leaks: number; misses: number } {
+  const x0 = Math.round(BOX.x * scale);
+  const x1 = Math.round((BOX.x + box.w) * scale);
+  const y0 = Math.round(top * scale);
+  const y1 = Math.round((top + box.h) * scale);
+  const ry0 = Math.round(refTop * scale);
+  let refInk = 0, inked = 0, leaks = 0, misses = 0;
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      const ref = ink(x, ry0 + (y - y0));
+      if (ref) refInk++;
+      const now = ink(x, y);
+      if (now) inked++;
+      if (now && !ref) leaks++;
+      if (ref && !now) misses++;
+    }
+  }
+  return { refInk, ink: inked, leaks, misses };
+}
+
+/** Whether any pixel of the box has a channel above `hi` and another below `lo`. */
+function hasColour(top: number, hi: number, lo: number, channel: number, other: number): boolean {
+  const x0 = Math.round(BOX.x * scale);
+  const x1 = Math.round((BOX.x + BOX.w) * scale);
+  const y0 = Math.round(top * scale);
+  const y1 = Math.round((top + BOX.h) * scale);
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      const p = at(x, y);
+      if (p[channel] > hi && p[other] < lo) return true;
+    }
+  }
+  return false;
+}
+
+// --- the parsed and serialized value ----------------------------------------
+check("an unset background-clip reads back as border-box", got("initial") === "border-box", got("initial"));
+check("background-clip: text is computed as written", got("set") === "text", got("set"));
+check("the -webkit- spelling reads back inline", got("aliasRead") === "text", got("aliasRead"));
+check("the -webkit- spelling computes the same box", got("aliasComputed") === "text", got("aliasComputed"));
+check("a multi-layer list keeps text in its own layer", got("multi") === "padding-box, text", got("multi"));
+check("the background shorthand takes a text clip", got("shorthand") === "text", got("shorthand"));
+check("a text clip declared in a rule computes as text", got("gradient") === "text", got("gradient"));
+check("a text clip beside background-color computes as text", got("solid") === "text", got("solid"));
+
+// --- painting ---------------------------------------------------------------
+const gradient = compare(TOP.gradient, TOP.reference);
+check("the reference paints glyphs", gradient.refInk > 200, `${gradient.refInk} ink pixels`);
+check("the gradient is inked inside the glyphs", gradient.ink > gradient.refInk * 0.6,
+  `${gradient.ink} of ${gradient.refInk} glyph pixels`);
+check("the gradient is inked nowhere else", gradient.leaks <= Math.max(2, gradient.refInk * 0.01),
+  `${gradient.leaks} pixels outside the glyphs`);
+check("the gradient keeps its left end red", hasColour(TOP.gradient, 150, 80, 0, 2));
+check("the gradient keeps its right end blue", hasColour(TOP.gradient, 150, 80, 2, 0));
+
+const solid = compare(TOP.solid, TOP.reference);
+check("a solid background is inked inside the glyphs", solid.ink > solid.refInk * 0.6,
+  `${solid.ink} of ${solid.refInk} glyph pixels`);
+check("a solid background is inked nowhere else", solid.leaks <= Math.max(2, solid.refInk * 0.01),
+  `${solid.leaks} pixels outside the glyphs`);
+check("a solid background keeps its colour", hasColour(TOP.solid, 80, 80, 1, 0) && hasColour(TOP.solid, 80, 80, 1, 2));
+
+const alias = compare(TOP.alias, TOP.reference);
+check("the -webkit- alias inks the glyphs", alias.ink > alias.refInk * 0.6,
+  `${alias.ink} of ${alias.refInk} glyph pixels`);
+check("the -webkit- alias inks nowhere else", alias.leaks <= Math.max(2, alias.refInk * 0.01),
+  `${alias.leaks} pixels outside the glyphs`);
+
+// A box with no text has no glyph to stencil, so its colour never reaches the page.
+let emptyLeaks = 0;
+for (let y = Math.round(340 * scale); y < Math.round(380 * scale); y++) {
+  for (let x = Math.round(180 * scale); x < Math.round(300 * scale); x++) {
+    if (ink(x, y)) emptyLeaks++;
+  }
+}
+check("a text-clipped background with no text paints nothing", emptyLeaks === 0, `${emptyLeaks} inked pixels`);
+
+// An ordinary background still fills its own box.
+const plain = at(Math.round(240 * scale), Math.round(420 * scale));
+check("an ordinary background still fills its box",
+  Math.abs(plain[0] - 200) <= 8 && Math.abs(plain[1] - 200) <= 8 && Math.abs(plain[2] - 200) <= 8,
+  plain.join(","));
+
+// Wrapped text inks more than one line, with an empty band of page between the lines.
+const wrapX0 = Math.round(BOX.x * scale);
+const wrapX1 = Math.round((BOX.x + 120) * scale);
+const bands: number[] = [];
+let inBand = false;
+for (let y = Math.round(TOP.wrap * scale); y < Math.round((TOP.wrap + 70) * scale); y++) {
+  let rowInk = 0;
+  for (let x = wrapX0; x < wrapX1; x++) if (ink(x, y)) rowInk++;
+  if (rowInk > 0 && !inBand) { bands.push(y); inBand = true; }
+  else if (rowInk === 0) inBand = false;
+}
+check("wrapped text is stencilled line by line", bands.length >= 2, `${bands.length} lines`);
+
+// --- layer order -----------------------------------------------------------
+/**
+ * Inside the box at `top`, the reference's solid glyph pixels and the pixels well clear of any
+ * glyph, counted with how many of each are blue and green.
+ */
+function layerSplit(top: number): { glyph: number; glyphBlue: number; glyphGreen: number; clear: number; clearGreen: number; blue: number } {
+  const blue = (p: number[]): boolean => p[2] > 150 && p[1] < 100 && p[0] < 100;
+  const green = (p: number[]): boolean => p[1] > 150 && p[2] < 100 && p[0] < 100;
+  const x0 = Math.round(BOX.x * scale), x1 = Math.round((BOX.x + BOX.w) * scale);
+  const y0 = Math.round(top * scale), y1 = Math.round((top + BOX.h) * scale);
+  const ry0 = Math.round(TOP.reference * scale);
+  let glyph = 0, glyphBlue = 0, glyphGreen = 0, clear = 0, clearGreen = 0, blues = 0;
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      const ref = at(x, ry0 + (y - y0));
+      const p = at(x, y);
+      if (blue(p)) blues++;
+      if (ref[0] < 60 && ref[1] < 60 && ref[2] < 60) {
+        glyph++;
+        if (blue(p)) glyphBlue++;
+        if (green(p)) glyphGreen++;
+      } else if (!ink(x, ry0 + (y - y0))) {
+        clear++;
+        if (green(p)) clearGreen++;
+      }
+    }
+  }
+  return { glyph, glyphBlue, glyphGreen, clear, clearGreen, blue: blues };
+}
+
+const textOver = layerSplit(TOP.textOver);
+check("a text-clipped upper layer shows through the glyphs", textOver.glyph > 100 && textOver.glyphBlue > textOver.glyph * 0.9,
+  `${textOver.glyphBlue} of ${textOver.glyph} glyph pixels blue`);
+check("a box-clipped lower layer fills the rest of the box", textOver.clearGreen > textOver.clear * 0.98,
+  `${textOver.clearGreen} of ${textOver.clear} pixels green`);
+const boxOver = layerSplit(TOP.boxOver);
+check("a box-clipped upper layer covers the text-clipped one below it", boxOver.blue === 0,
+  `${boxOver.blue} blue pixels`);
+check("a box-clipped upper layer fills the whole box", boxOver.glyphGreen > boxOver.glyph * 0.98 && boxOver.clearGreen > boxOver.clear * 0.98,
+  `${boxOver.glyphGreen} of ${boxOver.glyph} glyph and ${boxOver.clearGreen} of ${boxOver.clear} clear pixels green`);
+
+// --- inline spans -----------------------------------------------------------
+// The span after the line's first run, and the span that carries on onto a later line, clip to
+// the glyphs the reference draws: drawn in black, they match it.
+const inline = compare(TOP.inline, TOP.inlineRef, INLINE);
+check("an inline span's reference paints glyphs", inline.refInk > 200, `${inline.refInk} ink pixels`);
+check("a span after the line's first run inks its own glyphs", inline.misses <= Math.max(4, inline.refInk * 0.03),
+  `${inline.misses} of ${inline.refInk} glyph pixels left blank`);
+check("a span after the line's first run inks nowhere else", inline.leaks <= Math.max(4, inline.refInk * 0.03),
+  `${inline.leaks} pixels outside the glyphs`);
+const line = compare(TOP.line, TOP.lineRef, LINE);
+check("a wrapped span's reference paints glyphs", line.refInk > 200, `${line.refInk} ink pixels`);
+check("a span on a later line inks its own glyphs", line.misses <= Math.max(4, line.refInk * 0.03),
+  `${line.misses} of ${line.refInk} glyph pixels left blank`);
+check("a span on a later line inks nowhere else", line.leaks <= Math.max(4, line.refInk * 0.03),
+  `${line.leaks} pixels outside the glyphs`);
+
+// --- the body's background, propagated to the canvas ---------------------------
+{
+  const corner = at(img.w - 2, 2);
+  check("a text-clipped body colour is not the canvas colour", corner.every((c) => c > 240), corner.join(","));
+  let bodyBlue = 0, beside = 0;
+  for (let y = Math.round(TOP.body * scale); y < Math.round((TOP.body + 40) * scale); y++) {
+    for (let x = 0; x < img.w; x++) {
+      const p = at(x, y);
+      if (p[2] > 150 && p[0] < 100 && p[1] < 100) bodyBlue++;
+      if (x >= Math.round(290 * scale) && ink(x, y)) beside++;
+    }
+  }
+  check("a text-clipped body colour paints the body's glyphs", bodyBlue > 200, `${bodyBlue} blue pixels`);
+  check("a text-clipped body colour paints nothing past its text", beside === 0, `${beside} inked pixels`);
+}
+
+// --- the camelCase webkit spelling ------------------------------------------
+check("style.webkitBackgroundClip reads back what was assigned", got("webkitRead") === "text", got("webkitRead"));
+check("style.webkitBackgroundClip sets background-clip", got("webkitStandard") === "text", got("webkitStandard"));
+check("style.webkitBackgroundClip computes as text", got("webkitComputed") === "text", got("webkitComputed"));
+check("getComputedStyle answers webkitBackgroundClip", got("webkitComputedAlias") === "text", got("webkitComputedAlias"));
+
+// --- the root-element crash page -------------------------------------------
+{
+  const dir = mkdtempSync(join(tmpdir(), "native-background-clip-text-crash-"));
+  const exe = join(dir, "app");
+  build(dir, CRASH, CRASH_SCRIPT, exe);
+  const png = join(dir, "out.png");
+  const r = spawnSync(exe, [], { encoding: "utf8", env: { ...process.env, NATIVE_SNAPSHOT: png } });
+  check("a filtered root with a text-clipped background paints without failing", r.status === 0,
+    `exit ${r.status}: ${r.stderr.slice(0, 200)}`);
+  // The root's colour is clipped to its text, of which it has none: the canvas stays white rather
+  // than taking the colour as its clear colour.
+  if (r.status === 0) {
+    const page = decodePng(png);
+    const o = ((page.h - 2) * page.w + (page.w - 2)) * 4;
+    const p = [page.rgba[o], page.rgba[o + 1], page.rgba[o + 2]];
+    check("a text-clipped root colour is not the canvas colour", p.every((c) => c > 240), p.join(","));
+  }
+}
+
+// --- a scrolled box's text-clipped background ----------------------------------
+// The scroller's text is on its second line box, 40px down; a wheel scroll of 20px moves it up to
+// 20px. Its glyphs are the reference's, shifted by that much and cut to the box, and the colour
+// must land on them both before and after the scroll, in a full paint and in the frame the scroll
+// presents (the display list as it left it, with no full paint first).
+const SCROLL = 20;
+/** How the scroller's glyphs in `image` compare to the reference's line, `offset` px below its top. */
+function scrolledCompare(image: Image, offset: number): { refInk: number; leaks: number; misses: number; green: number } {
+  const k = image.w / W;
+  const x0 = Math.round(BOX.x * k), x1 = Math.round((BOX.x + BOX.w) * k);
+  const y0 = Math.round(TOP.scroller * k), y1 = Math.round((TOP.scroller + BOX.h) * k);
+  const r0 = Math.round(TOP.reference * k), r1 = Math.round((TOP.reference + 40) * k);
+  const shift = Math.round(offset * k);
+  const inked = (x: number, y: number): boolean => {
+    const o = (y * image.w + x) * 4;
+    return 255 - image.rgba[o] > 24 || 255 - image.rgba[o + 1] > 24 || 255 - image.rgba[o + 2] > 24;
+  };
+  let refInk = 0, leaks = 0, misses = 0, green = 0;
+  for (let y = y0; y < y1; y++) {
+    const ry = r0 + (y - y0) - shift;
+    for (let x = x0; x < x1; x++) {
+      const ref = ry >= r0 && ry < r1 && inked(x, ry);
+      const now = inked(x, y);
+      if (ref) refInk++;
+      if (now && !ref) leaks++;
+      if (ref && !now) misses++;
+      const o = (y * image.w + x) * 4;
+      if (image.rgba[o + 1] > 100 && image.rgba[o] < 80 && image.rgba[o + 2] < 80) green++;
+    }
+  }
+  return { refInk, leaks, misses, green };
+}
+function scrolledChecks(when: string, image: Image, offset: number): void {
+  const c = scrolledCompare(image, offset);
+  check(`${when}: the scroller's reference rows hold glyphs`, c.refInk > 100, `${c.refInk} ink pixels`);
+  check(`${when}: the text-clipped colour inks the scrolled glyphs`, c.misses <= Math.max(4, c.refInk * 0.03) && c.green > c.refInk * 0.5,
+    `${c.misses} of ${c.refInk} glyph pixels missed, ${c.green} green`);
+  check(`${when}: the text-clipped colour inks nowhere else`, c.leaks <= Math.max(4, c.refInk * 0.03),
+    `${c.leaks} pixels outside the glyphs`);
+}
+scrolledChecks("before the scroll", img, 40);
+{
+  const dir = mkdtempSync(join(tmpdir(), "native-background-clip-text-scroll-"));
+  const steps = `frame 0 | wheel #scroller ${SCROLL} | scrolltop #scroller | frame 16`;
+  const fullPng = join(dir, "full.png");
+  const full = spawnSync(exe, [], { encoding: "utf8", env: { ...process.env, NATIVE_STEPS: steps, NATIVE_SNAPSHOT: fullPng } });
+  check("the scroller scrolls by the wheel's amount", full.status === 0 && full.stdout.split("\n").includes(String(SCROLL)),
+    `exit ${full.status}: ${full.stdout.slice(-200)}`);
+  if (full.status === 0) scrolledChecks("after the scroll, painted in full", decodePng(fullPng), 40 - SCROLL);
+  const nowPng = join(dir, "now.png");
+  const now = spawnSync(exe, [], { encoding: "utf8", env: { ...process.env, NATIVE_STEPS: `${steps} | snapshotnow ${nowPng}` } });
+  check("the scrolled frame snapshots", now.status === 0, `exit ${now.status}: ${now.stderr.slice(0, 200)}`);
+  if (now.status === 0) scrolledChecks("after the scroll, as the frame presented it", decodePng(nowPng), 40 - SCROLL);
+}
+
+// --- a rounded, bordered scroller's text-clipped background --------------------
+// The glyphs fill the padding box up to its corners, so a clip cut to the padding box's rectangle
+// would let them ink the corners the border's inner curve takes away. The text-clipped box must
+// ink nothing there, and must match the reference's ordinary text, which normal text painting
+// clips to that rounded edge, pixel for pixel.
+{
+  const inner = ROUND.radius - ROUND.border;
+  const pad = { x: BOX.x + ROUND.border, w: ROUND.w - 2 * ROUND.border, h: ROUND.h - 2 * ROUND.border };
+  /** Whether a CSS point inside the padding box is clearly outside its rounded corners. */
+  const outsideCurve = (x: number, y: number): boolean => {
+    const cx = x < pad.x + inner ? pad.x + inner : x > pad.x + pad.w - inner ? pad.x + pad.w - inner : x;
+    const cy = y < inner ? inner : y > pad.h - inner ? pad.h - inner : y;
+    if (cx === x || cy === y) return false;
+    return Math.hypot(x - cx, y - cy) > inner + 1.5;
+  };
+  const x0 = Math.round(BOX.x * scale), x1 = Math.round((BOX.x + ROUND.w) * scale);
+  const h = Math.round(ROUND.h * scale);
+  const y0 = Math.round(TOP.rounded * scale), r0 = Math.round(TOP.roundedRef * scale);
+  let corner = 0, refCorner = 0, refInk = 0, leaks = 0, misses = 0, green = 0, cornerArea = 0;
+  for (let dy = 0; dy < h; dy++) {
+    for (let x = x0; x < x1; x++) {
+      const cssX = (x + 0.5) / scale, cssY = (dy + 0.5) / scale - ROUND.border;
+      const inPad = cssX > pad.x && cssX < pad.x + pad.w && cssY > 0 && cssY < pad.h;
+      const now = ink(x, y0 + dy), ref = ink(x, r0 + dy);
+      if (ref) refInk++;
+      if (now && !ref) leaks++;
+      if (ref && !now) misses++;
+      const p = at(x, y0 + dy);
+      if (p[1] > 100 && p[0] < 80 && p[2] < 80) green++;
+      if (inPad && outsideCurve(cssX, cssY)) {
+        cornerArea++;
+        if (now) corner++;
+        if (ref) refCorner++;
+      }
+    }
+  }
+  check("the rounded scroller's reference holds glyphs", refInk > 1000 && cornerArea > 0, `${refInk} ink pixels, ${cornerArea} corner pixels`);
+  check("the rounded scroller's reference text is cut at the padding box's curve", refCorner <= 2, `${refCorner} inked corner pixels`);
+  check("a text-clipped colour is cut at a bordered scroller's rounded padding box", corner <= 2,
+    `${corner} of ${cornerArea} corner pixels inked`);
+  check("a text-clipped colour in a rounded scroller inks its glyphs", misses <= Math.max(4, refInk * 0.03) && green > refInk * 0.5,
+    `${misses} of ${refInk} glyph pixels missed, ${green} green`);
+  check("a text-clipped colour in a rounded scroller inks nowhere else", leaks <= Math.max(4, refInk * 0.03),
+    `${leaks} pixels outside the reference's glyphs`);
+}
+
+// --- the body's mixed layers, propagated to the canvas --------------------------
+// The body's top layer is clipped to its padding box and so becomes the canvas's, painted below
+// the root stacking context; its text-clipped layer paints in the body's glyphs. A `z-index: -1`
+// child paints above the canvas, so the green layer must not cover it.
+{
+  const dir = mkdtempSync(join(tmpdir(), "native-background-clip-text-canvas-"));
+  const exe2 = join(dir, "app");
+  build(dir, CANVAS, "", exe2);
+  const png = join(dir, "out.png");
+  const r = spawnSync(exe2, [], { encoding: "utf8", env: { ...process.env, NATIVE_SNAPSHOT: png } });
+  check("the propagated mixed-clip page paints", r.status === 0, `exit ${r.status}: ${r.stderr.slice(0, 200)}`);
+  if (r.status === 0) {
+    const page = decodePng(png);
+    const k = page.w / 200;
+    const px = (x: number, y: number): number[] => {
+      const o = (Math.round(y * k) * page.w + Math.round(x * k)) * 4;
+      return [page.rgba[o], page.rgba[o + 1], page.rgba[o + 2]];
+    };
+    const child = px(130, 80);
+    check("a z-index: -1 child shows over the canvas's box-clipped layer",
+      child[0] > 200 && child[1] < 60 && child[2] < 60, child.join(","));
+    const canvas = px(20, 100);
+    check("the box-clipped layer still fills the canvas",
+      canvas[1] > 150 && canvas[0] < 60 && canvas[2] < 60, canvas.join(","));
+    const corner = px(198, 2);
+    check("the canvas's box-clipped layer reaches the window's corner",
+      corner[1] > 150 && corner[0] < 60 && corner[2] < 60, corner.join(","));
+    // The text-clipped layer is the body's own, painted in its glyphs above the canvas: "Ham" on
+    // the first line shows blue, and only the glyphs do.
+    let blue = 0;
+    for (let y = 0; y < Math.round(40 * k); y++) {
+      for (let x = 0; x < Math.round(90 * k); x++) {
+        const o = (y * page.w + x) * 4;
+        if (page.rgba[o + 2] > 150 && page.rgba[o] < 60 && page.rgba[o + 1] < 100) blue++;
+      }
+    }
+    check("the text-clipped layer paints the body's glyphs blue", blue > 100 * k * k, `${blue} blue pixels`);
+  }
+}
+
+if (failed > 0) {
+  console.error(`\n${failed} check(s) failed`);
+  process.exit(1);
+}
+console.log("\nall passed");

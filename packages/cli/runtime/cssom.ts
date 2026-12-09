@@ -43,8 +43,6 @@ import { paintUrlIndex } from "../shared/svg-paint.ts";
 import { filterList, registerFilter } from "./filters.ts";
 import { listCss, lengthText as sharedLengthText, originRows, transformRows } from "../shared/css/transforms.ts";
 import { hasTransform, individualCss, originCss, transformCss } from "./transform.ts";
-import { LAYER_TRANSFORM, willChangeBits } from "./layers.ts";
-import { promoteTransformLayer } from "./compositor.ts";
 import { getSheetContent, setSheetFonts } from "./sheets.ts";
 import { setHintFonts } from "./hints.ts";
 import { ANIMATION_LONGHANDS, TRANSITION_LONGHANDS, animRows, animValueText, itemText, valueList } from "../shared/css/anim.ts";
@@ -501,9 +499,9 @@ function familyText(id: number): string {
  */
 /** The runtime's reader of a background layer list's text, registered by the mount that brings the
  *  painter and this module together (they can't import each other: style.ts closes the cycle). */
-let bgTextHook: ((el: Node, p: number) => string | null) | null = null;
+let bgTextHook: ((el: Node, p: number, v?: number, u?: number) => string | null) | null = null;
 
-export function setBgTextHook(fn: (el: Node, p: number) => string | null): void {
+export function setBgTextHook(fn: (el: Node, p: number, v?: number, u?: number) => string | null): void {
   bgTextHook = fn;
 }
 
@@ -1489,25 +1487,7 @@ export class StyleDeclaration {
     }
     if (out.length === 0) return;
     if (before !== null && before === this.declBlockText()) return;
-    const compositesOnly = this.compositesOnly(out);
-    // A box that already has a transform and no layer of its own moves on the frames after this
-    // one: promote it, so those frames composite the layer instead of painting the page (see
-    // compositor.ts, promoteTransformLayer).
-    if (compositesOnly && this.hasTransformWrite(out) && promoteTransformLayer(this.el)) {
-      invalidateStyleOf(this.el);
-      return;
-    }
-    invalidateStyleOf(this.el, true, compositesOnly);
-  }
-
-  /** Whether this write includes one of the transform-like properties. */
-  private hasTransformWrite(out: Decl[]): boolean {
-    for (const d of out) {
-      if (d.prop !== undefined) continue;
-      if (d.p === P.P_TRANSFORM || d.p === P.P_TRANSLATE || d.p === P.P_ROTATE || d.p === P.P_SCALE)
-        return true;
-    }
-    return false;
+    invalidateStyleOf(this.el, true, this.compositesOnly(out));
   }
 
   /**
@@ -1517,11 +1497,6 @@ export class StyleDeclaration {
    * positioned descendants when it gained one, which is a layout. A frame that changes only these
    * updates the recorded layer instead of repainting the page, the way an animation of the same
    * properties does.
-   *
-   * A `will-change: transform` layer already makes that containing block, and the last paint
-   * recorded the identity transform the compositor moves, so its first transform is a compositor
-   * change too: repainting it would replace the whole page's display list for a value the layer
-   * can take on its own.
    */
   private compositesOnly(out: Decl[]): boolean {
     for (const d of out) {
@@ -1529,7 +1504,7 @@ export class StyleDeclaration {
       if (d.p === P.P_OPACITY) continue;
       if (d.p !== P.P_TRANSFORM && d.p !== P.P_TRANSLATE && d.p !== P.P_ROTATE && d.p !== P.P_SCALE)
         return false;
-      if (!hasTransform(this.el) && (willChangeBits(this.el) & LAYER_TRANSFORM) === 0) return false;
+      if (!hasTransform(this.el)) return false;
     }
     return true;
   }
@@ -1957,7 +1932,14 @@ export class StyleDeclaration {
         if (P.propertyId(d.prop) === p) return d.value === undefined ? "" : d.value;
         continue;
       }
-      if (d.p === p) return valueText(p, d.v, d.u, -1);
+      if (d.p === p) {
+        // A background layer list reads back from its row, as the computed value does.
+        if (d.u === P.U_LIST && bgTextHook !== null) {
+          const bgText = bgTextHook(this.el, p, d.v, d.u);
+          if (bgText !== null) return bgText;
+        }
+        return valueText(p, d.v, d.u, -1);
+      }
     }
     return "";
   }
@@ -2509,6 +2491,9 @@ export class StyleDeclaration {
 
   get backgroundClip(): string { return this.getPropertyValue('background-clip'); }
   set backgroundClip(value: string) { this.setProperty('background-clip', value); }
+
+  get webkitBackgroundClip(): string { return this.getPropertyValue('-webkit-background-clip'); }
+  set webkitBackgroundClip(value: string) { this.setProperty('-webkit-background-clip', value); }
 
   get objectFit(): string { return this.getPropertyValue('object-fit'); }
   set objectFit(value: string) { this.setProperty('object-fit', value); }

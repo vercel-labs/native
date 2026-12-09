@@ -200,7 +200,9 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   or stretch them so a whole number of them fills the positioning area), `background-position`
   (keywords, percentages, lengths, and the four-value `right 10px bottom 20%` form),
   `background-size` (`auto`, lengths, percentages, `cover`, `contain`), `background-origin` and `background-clip` (`border-box`,
-  `padding-box`, `content-box`, with the inner curve of a rounded corner following the outer one), `background-attachment` (`scroll`,
+  `padding-box`, `content-box`, with the inner curve of a rounded corner following the outer one, and `text`, which paints a layer
+  inside the element's own glyphs — a gradient or a colour showing only through the letters, with `color: transparent` letting it
+  through; the `-webkit-background-clip` spelling sets the same property), `background-attachment` (`scroll`,
   `fixed` to position and size the layer against the viewport and hold it there while the page scrolls,
   though it is still only visible inside the element's own box, or `local` to position it against the element's contents, so the layer
   rides along as the element scrolls), the `background` shorthand for colours and images (`background: #0f0 url(x.png) no-repeat right 10px / 20px 30px padding-box`;
@@ -827,11 +829,7 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   `lineWidth`, `lineCap`, `lineJoin`, `setLineDash`/`getLineDash` and `lineDashOffset` (an odd pattern is
   repeated so it has no seam, a list with a negative or non-finite length leaves the pattern as it was, an
   all-zero pattern strokes solid, a value that can't be a sequence is a `TypeError`, and the dash is part of
-  `save()`/`restore()`), `fillText`/`strokeText` with `font` (the CSS shorthand:
-  style, weight, size and a family list, the face coming from the same `@font-face` and system
-  families DOM text uses, and the first family the page or system has drawing the text; `ctx.font`
-  reads back the serialized shorthand, without the line height a canvas font doesn't have, and a
-  value it can't parse leaves the font as it was), `textAlign` and `textBaseline`,
+  `save()`/`restore()`), `fillText`/`strokeText` with `font`, `textAlign` and `textBaseline`,
   and `measureText` (the advance, the ink box `actualBoundingBox*`, the font box `fontBoundingBox*` and the
   hanging/alphabetic/ideographic baselines). `createImageData`, `getImageData` and `putImageData` move the bitmap's
   pixels in and out as straight RGBA (`putImageData` writes where it is told and ignores the transform, the clip and
@@ -1189,10 +1187,10 @@ and in an `<svg>`, inline or an image: masking, markers, `textPath` and glyph po
 `letter-spacing`), the filter primitives other than the list above, and the reference elements besides `<use>` and `<clipPath>`,
 a gradient's `spreadMethod` other than the default `pad` and a focal circle outside its end circle,
 `list-style-image`, a reference filter (`filter: url(#id)`) on an HTML box (it renders on an element inside an inline `<svg>`), a counter style's `speak-as` descriptor and the
-`additive-symbols`/`symbols` forms of the scripts beyond the predefined sets above, background clipping to text (`background-clip: text`), remote `@font-face` fonts (a family that isn't available falls back to the system font;
+`additive-symbols`/`symbols` forms of the scripts beyond the predefined sets above, remote `@font-face` fonts (a family that isn't available falls back to the system font;
 `@font-face` files are copied into the app's bundle), `local()` in an `@font-face` `src`,
 and its children fade one by one rather than as a group), `list-style-image`, a reference filter (`filter: url(#id)`) on an HTML box (it renders on an element inside an inline `<svg>`), `counter-reset`/`counter-increment` and the `reversed` attribute of `<ol>`,
-background clipping to text (`background-clip: text`), remote `@font-face` fonts (a family that isn't available falls back to the system font;
+remote `@font-face` fonts (a family that isn't available falls back to the system font;
 `@font-face` files are copied into the app's bundle),
 `palette-mix()` for `font-palette`, and the light/dark choice `font-palette: normal` would make under a
 non-normal `color-scheme` (`normal` always uses the font's palette 0),
