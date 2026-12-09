@@ -21,7 +21,7 @@ import { axDirty, axGeometryDirty, flushAx, resetAx } from "../ax-tree.ts";
 import { deliverIntersectionObservers } from "../intersection.ts";
 import { hostBundleDir, hostRegisterFont, hostRegisterFontLocal, hostRegisterFontNamed, hostResetFonts } from "../host.ts";
 import { firstFramePainted } from "./frame-ready.ts";
-import { compositeDamage, compositeFrame, pendingDamageRects, pendingElements, resetCompositeDamage } from "../compositor.ts";
+import { clearAutoLayers, compositeDamage, compositeFrame, pendingDamageRects, pendingElements, resetCompositeDamage } from "../compositor.ts";
 import { addBackdropDamage, addDamageRects, markDamageFull } from "../paint-damage.ts";
 import { bg, resetRuntimeRows } from "../background.ts";
 import { setBorderImageRows } from "../border-image.ts";
@@ -56,7 +56,7 @@ import { clearRegistrations, registerCustomProperty } from "../registered.ts";
 import { setFlushLayoutHook } from "../layout-flush-hook.ts";
 import { audioFrameHook } from "../audio-hook.ts";
 import { endFrame, frameClock, frameTimes } from "../frame-times.ts";
-import { hostDamageReference, hostLayerCount } from "../host.ts";
+import { hostDamageReference, hostLayerCount, hostSetListPartial } from "../host.ts";
 import { beginDamageFrame, computeDamage, damage, damageVerify, endDamageFrame } from "../paint-damage.ts";
 
 // The offset queries read layout through the dom module, so they are wired in once every module
@@ -728,6 +728,7 @@ export function paintPage(): void {
   // A snapshot paints the page as it stands, so a subtree a change restyled is styled first.
   styleSubtrees(takeStyleRoots());
   paintRoot(document.documentElement);
+  hostSetListPartial(0);
   dirty.paint = false;
   clearPaintDamage();
 }
@@ -815,6 +816,7 @@ export function resetPage(): void {
   clearSmoothScrolls();
   nextPage();
   resetAnimations();
+  clearAutoLayers();
   // A browser gives each page its own event loop and window: the last page's timers, frames and
   // listeners die with it, and the document it listened on starts over.
   clearAllTimers();
@@ -868,12 +870,15 @@ export function frame(): void {
       }
       if (damage.full) {
         paintRoot(root);
+        hostSetListPartial(0);
       } else {
         if (damageVerify.on) {
           paintRootReference(root);
           hostDamageReference(viewport.w, viewport.h);
         }
-        paintRootDamage(root, damage.rects);
+        // The host answers true when it couldn't patch its retained picture and painted the page
+        // whole; the list then holds the frame, and a transform-only frame can composite it.
+        hostSetListPartial(paintRootDamage(root, damage.rects) ? 0 : 1);
       }
       if (frameTimes.on) {
         frameTimes.paint += performance.now() - painted;
@@ -920,7 +925,7 @@ export function frame(): void {
         damage.limited = true;
         damage.reason = "composite";
         damage.rects = moved;
-        paintRootDamage(root, moved);
+        hostSetListPartial(paintRootDamage(root, moved) ? 0 : 1);
         endDamageFrame();
         dirty.paint = false;
         clearPaintDamage();
@@ -935,6 +940,7 @@ export function frame(): void {
         }
       } else {
         paintRoot(root);
+        hostSetListPartial(0);
         axGeometryDirty();
         if (frameTimes.on) {
           frameTimes.paint += performance.now() - painted;
