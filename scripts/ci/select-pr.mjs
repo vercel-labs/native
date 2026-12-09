@@ -60,7 +60,6 @@ const CI_ONLY = [
 ];
 /** A four-core hosted runner completes about seven batches (70 pages) in the 30-minute WPT lane. */
 const PR_PAGE_CAP = 400;
-const PAGES_PER_SHARD = 70;
 /**
  * The committed results count fewer pages than the pinned checkout runs: in run 46591762790 the
  * six core directories held 981 result rows but 1,484 runnable pages (371 per shard). Size the
@@ -188,13 +187,46 @@ function main() {
       for (const test of subsystemTests(path, tests)) if (!matched.includes(test)) matched.push(test);
     }
     // Direct changes come first, so a new test is never dropped by the cap in favour of a
-    // subsystem match. At most twelve tests run in a shard, and at most two shards.
+    // subsystem match. At most twelve tests run in a shard.
     const selected = [...new Set([...direct, ...matched])].slice(0, 24).sort();
     if (selected.length > 0) {
-      const count = Math.min(2, Math.max(1, Math.ceil(selected.length / 12)));
-      const shards = Array.from({ length: count }, () => []);
-      selected.forEach((test, at) => shards[at % count].push(test));
-      unitMatrix = shards.map((forShard, at) => ({ shard: at + 1, tests: forShard.join(" ") }));
+      // Shards are sized by how long their tests take, not by how many there are: a shard has a
+      // job timeout, and smoke alone runs for over twenty minutes. A test's recorded duration
+      // (unit-durations.json) sets its cost; the least-loaded shard takes each next test, the
+      // longest first, and the shard count grows until every shard fits the test-time budget
+      // (the 35-minute job less its setup). A large pull request therefore gets an extra shard
+      // instead of a shard that runs out of time.
+      const durations = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), "unit-durations.json"), "utf8"));
+      const seconds = (test) => Number(durations.tests[test] ?? durations._default ?? 180);
+      const budget = 1800;
+      const maxShards = 6;
+      const ordered = [...selected].sort((a, b) => seconds(b) - seconds(a));
+      // A test longer than the whole budget fills a shard alone whatever the count: give it one
+      // of its own and pack only the rest, so it neither stretches a shard nor makes the planner
+      // add shards that cannot help.
+      const alone = ordered.filter((test) => seconds(test) > budget);
+      const within = ordered.filter((test) => seconds(test) <= budget);
+      const assign = (count) => {
+        const shards = Array.from({ length: count }, () => ({ tests: [], load: 0 }));
+        for (const test of within) {
+          let least = 0;
+          for (let at = 1; at < shards.length; at++) if (shards[at].load < shards[least].load) least = at;
+          shards[least].tests.push(test);
+          shards[least].load += seconds(test);
+        }
+        return shards;
+      };
+      let count = Math.max(1, Math.min(maxShards, Math.ceil(within.length / 12)));
+      let shards = assign(count);
+      while (count < maxShards && count < within.length && Math.max(...shards.map((s) => s.load)) > budget) {
+        count++;
+        shards = assign(count);
+      }
+      const groups = [
+        ...alone.map((test) => [test]),
+        ...shards.filter((forShard) => forShard.tests.length > 0).map((forShard) => forShard.tests),
+      ];
+      unitMatrix = groups.map((tests, at) => ({ shard: at + 1, tests: [...tests].sort().join(" ") }));
     }
 
     wptDirs = broad ? [...new Set([...CORE_DIRS, ...selectWptDirs(changed)])].sort() : selectWptDirs(changed);
@@ -212,11 +244,25 @@ function main() {
       const capSmoke = Math.min(0.2, Math.floor((PR_PAGE_CAP / runnablePages) * 1000) / 1000);
       wptSmoke = wptSmoke === "" ? String(capSmoke) : String(Math.min(Number(wptSmoke), capSmoke));
     }
-    const budgetPages = Math.ceil(runnablePages * (wptSmoke === "" ? 1 : Number(wptSmoke)));
+    // The pages the runner will actually take: --smoke keeps at least fifteen pages of every
+    // selected directory (a suite is never sampled away), and it samples before it shards, so
+    // this is the total the shards divide.
+    const dirPages = pagesByDir();
+    const sampledPages = wptDirs.reduce((sum, dir) => {
+      const run = Math.ceil((dirPages.get(dir) ?? 0) * RESULTS_TO_RUNNABLE);
+      if (wptSmoke === "") return sum + run;
+      return sum + Math.min(run, Math.max(15, Math.ceil(run * Number(wptSmoke))));
+    }, 0);
     // A selected directory with no rows in the committed results (the accessibility suites are
-    // one) still needs a job: the shard count is a budget, not a reason to run nothing.
+    // one) still needs a job: the shard count is a budget, not a reason to run nothing. The lane
+    // has a 45-minute budget, and after the measured setup a page takes about 19.6 s, so a shard
+    // gets the pages that fit with a margin; a large directory set grows the shard count (up to
+    // twelve) rather than overrunning the cap.
     if (wptDirs.length > 0) {
-      const count = Math.min(6, Math.max(1, Math.ceil(Math.max(1, budgetPages) / PAGES_PER_SHARD)));
+      const durations = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), "wpt-durations.json"), "utf8"));
+      const perShard = Math.max(1, Math.floor(((Number(durations.laneSeconds) - Number(durations.setupSeconds)) /
+        Number(durations.secondsPerPage)) * Number(durations.safety)));
+      const count = Math.min(12, Math.max(1, Math.ceil(Math.max(1, sampledPages) / perShard)));
       wptMatrix = Array.from({ length: count }, (_, at) => ({ shard: at + 1 }));
     }
 

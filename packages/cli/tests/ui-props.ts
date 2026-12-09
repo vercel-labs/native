@@ -89,9 +89,11 @@ check("caret-shape parses underscore", at(7) === "underscore underscore", at(7))
 check("caret-shape parses block", at(8) === "block block", at(8));
 check("an inert button takes no focus", at(9) === "inert focus false", at(9));
 check("a plain button takes focus", at(10) === "plain focus true", at(10));
-// The drag pressed at the grip and moved 40 across and 30 down, so the box grew by that much.
+// The drag pressed at the grip and moved 40 across and 30 down, so the 160x80 content box grew
+// to 200x110. A textarea is content-box in Chrome, as the UA sheet has it, so the rect the test
+// reads carries its 1px border and 2px padding on each side: 206x116.
 const size = /^size (\d+) (\d+)$/.exec(at(11));
-check("the grip drag sized the box", size !== null && size[1] === "200" && size[2] === "110", at(11));
+check("the grip drag sized the box", size !== null && size[1] === "206" && size[2] === "116", at(11));
 
 // The caret in the input is drawn in the rule's red, not the text's black.
 const img = decodePng(png);
