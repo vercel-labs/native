@@ -120,11 +120,34 @@ if (pid === 0) {
   console.log("\nall passed");
   process.exit(0);
 }
-sleep(1500);
+// Wait for the page's own report rather than for a fixed time: a loaded runner can take seconds
+// to show the window and draw the four frames, and a fixed 1.5 s read an empty log then (the
+// examples lane has shown opens of twenty seconds on the same machine). The four lines are
+// printed together at the fourth frame, so the last one is the signal; the wait stays bounded and
+// stops early if the app is gone.
+const read = (): string => {
+  try {
+    return readFileSync(log, "utf8");
+  } catch {
+    return "";
+  }
+};
+const reported = (text: string): boolean =>
+  ["load", "later", "canvas", "inner"].every((key) => new RegExp(`^${key}=`, "m").test(text));
+const alive = (processId: number): boolean => {
+  try {
+    process.kill(processId, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+const deadline = Date.now() + 30_000;
+while (!reported(read()) && alive(pid) && Date.now() < deadline) sleep(100);
 spawnSync("kill", [String(pid)]);
 sleep(200);
 
-const text = readFileSync(log, "utf8");
+const text = read();
 const pick = (k: string): string | null => {
   const m = new RegExp(`^${k}=(.+)$`, "m").exec(text);
   return m ? m[1] : null;

@@ -18,7 +18,7 @@ import { windowsIconObject } from "./windows-icon.ts";
 import { compileApp, type CompiledApp, type HandlerAttribute, type ScriptFile } from "./compile.ts";
 import { AssetBundle, assertInsideOutput, clearBundleDir, copyBundle, dirChain, installRuntimeDataFile, linkedComponent, makeChain, publicDirOf, removeStaleRuntimeLinks, type BundleCopy, type BundleFile, type DirChain } from "./bundle.ts";
 import { clearToolOutput, copyIntoBuildDir, ensureBuildSubdir, prepareBuildDir, removeBuildPath, writeBuildFile } from "./build-dir.ts";
-import { elementSetFor, writeElementSet, type ElementSet } from "./element-set.ts";
+import { elementSetFor, scanElementSet, writeElementSet, type ElementSet } from "./element-set.ts";
 import { workerEntries } from "./worker-entries.ts";
 import { TABLE_FIELDS } from "./fields.ts";
 import { BuildCache, cacheEnabled, fastKey, programIdentity, programKey, programManifest, readBuildRecord, runtimeDataFileNames, writeBuildRecord, writeManifest, type CacheEntry } from "./cache.ts";
@@ -1649,7 +1649,13 @@ export function canvasFeatureSources(
     }
   };
   walk(sources);
-  return { html, code: parts.join("\n"), complete };
+  const code = parts.join("\n");
+  // A page can make its canvas through any element-creating API, not only a literal
+  // `createElement("canvas")`: `createElement(tag)`, `innerHTML`, `insertAdjacentHTML` and friends
+  // can make one at run time. The element-set scan (#1090) is complete only when every such API
+  // names its tag literally; when it can't, keep both context kinds rather than drop the one the
+  // page will ask for. A false "incomplete" only costs bytes; a false "complete" changes behavior.
+  return { html, code, complete: complete && scanElementSet(code).complete };
 }
 
 /** A page's scripts as one string: the dev command rebuilds when this changes, since a script

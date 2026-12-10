@@ -49,6 +49,26 @@ check("an incomplete scan keeps both", incomplete.two && incomplete.webgl);
 const handler = canvasFeatureSources("/nonexistent/index.html", join(dir, "src"), [{ code: "canvas.getContext('webgl2')" }], []);
 check("inline handlers are scanned", canvasFeatureUse("<canvas></canvas>", handler.code).webgl);
 
+// A source that can make any element at run time can make a canvas. The element-set scan (#1090)
+// says when an element-creating API doesn't name its tag, and the canvas decision keeps both
+// context kinds then, so a page that makes its canvas through a computed createElement or an HTML
+// assignment never finds `getContext` returning null.
+const noGraph = join(dir, "empty");
+mkdirSync(noGraph);
+writeFileSync(join(dir, "blank.html"), "");
+const computed = canvasFeatureSources(join(dir, "blank.html"), noGraph, [],
+  [{ text: "const el = document.createElement(name);", path: null }]);
+const computedUse = canvasFeatureUse(computed.html, computed.code, computed.complete);
+check("a computed createElement keeps both context kinds", computedUse.two && computedUse.webgl, JSON.stringify(computedUse));
+const markup = canvasFeatureSources(join(dir, "blank.html"), noGraph, [],
+  [{ text: "el.innerHTML = hostMarkup;", path: null }]);
+const markupUse = canvasFeatureUse(markup.html, markup.code, markup.complete);
+check("an HTML assignment keeps both context kinds", markupUse.two && markupUse.webgl, JSON.stringify(markupUse));
+const plain = canvasFeatureSources(join(dir, "blank.html"), noGraph, [],
+  [{ text: 'document.createElement("div");', path: null }]);
+const plainUse = canvasFeatureUse(plain.html, plain.code, plain.complete);
+check("a literal non-canvas creation keeps neither", !plainUse.two && !plainUse.webgl, JSON.stringify(plainUse));
+
 // An app whose drawing code lives in an imported module: the scan must run
 // over the copied module graph, not just the page's own script list.
 const imported = mkdtempSync(join(tmpdir(), "native-canvas-imported-"));
