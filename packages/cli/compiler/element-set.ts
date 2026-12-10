@@ -163,7 +163,12 @@ function skipBraces(text: string, i: number): number {
 
 /** Whether an expression (and so a regular-expression literal) can start after a keyword. */
 const EXPRESSION_KEYWORDS = new Set(["return", "typeof", "instanceof", "in", "of", "new", "delete",
-  "void", "throw", "case", "do", "else", "yield", "await"]);
+  "void", "throw", "case", "do", "else"]);
+
+/** Keywords that are an operator only inside an async function or a generator, and an identifier
+ *  anywhere else: whether a slash after them is a regex depends on the enclosing function, which
+ *  this scan does not track, so it leaves the decision to the fail-closed state. */
+const CONTEXT_KEYWORDS = new Set(["yield", "await"]);
 
 /** Keywords whose parenthesised part is a condition: a statement follows its `)`, so a slash
  *  there starts a regex literal (`if (a) /re/.test(s)`), unlike a call's `)` where it divides. */
@@ -220,6 +225,8 @@ class SlashContext {
   private lastParen: "condition" | "params" | "expr" | null = null;
   /** The last token was the dot of a member access: the next identifier is a property name. */
   private member = false;
+  /** The previous word was a property name, so a following `(` is a call, not a condition. */
+  private property = false;
 
   /** A value literal: an expression ends here. */
   value(): void {
@@ -228,16 +235,20 @@ class SlashContext {
     this.prev = "value";
     this.lastParen = null;
     this.member = false;
+    this.property = false;
   }
 
   /** An identifier or keyword. */
   word(word: string): void {
     // After a dot an identifier is a property name, even when it is spelled like a keyword
     // (`x.return`, `obj.typeof`): it ends an expression like any value.
-    this.state = this.member ? "value" : EXPRESSION_KEYWORDS.has(word) || CONDITION_KEYWORDS.has(word) ? "expr" : "value";
+    this.state = this.member ? "value"
+      : CONTEXT_KEYWORDS.has(word) ? "unknown"
+      : EXPRESSION_KEYWORDS.has(word) || CONDITION_KEYWORDS.has(word) ? "expr" : "value";
     this.prevPrev = this.prev;
     this.prev = word;
     this.lastParen = null;
+    this.property = this.member;
     this.member = false;
   }
 
@@ -247,7 +258,7 @@ class SlashContext {
       case "(":
         this.parens.push(this.prev === "function" || this.prevPrev === "function" && /^[A-Za-z_$]/.test(this.prev)
           ? "params"
-          : CONDITION_KEYWORDS.has(this.prev) || this.prev === "await" && this.prevPrev === "for" ? "condition" : "expr");
+          : !this.property && (CONDITION_KEYWORDS.has(this.prev) || this.prev === "await" && this.prevPrev === "for") ? "condition" : "expr");
         this.state = "expr";
         break;
       case ")": {
@@ -295,6 +306,7 @@ class SlashContext {
     }
     if (token !== "{") this.lastParen = token === ")" ? this.lastParen : null;
     this.member = token === ".";
+    this.property = false;
     this.prevPrev = this.prev;
     this.prev = token;
     if (token === "{" && this.braces[this.braces.length - 1] === "function") this.prev = "function-body";
@@ -309,9 +321,10 @@ class SlashContext {
 /** A source with comments and string contents blanked, each literal's decoded value by its
  *  opening quote's offset, and whether a template can name a creating API (its substitutions run
  *  code this scan does not follow, so such a template makes the set incomplete). */
-function blankSource(text: string): { code: string; literals: Map<number, Literal>; dynamicTemplate: boolean; incomplete: boolean } {
+function blankSource(text: string): { code: string; literals: Map<number, Literal>; dynamicTemplate: boolean; incomplete: boolean; decisions: Map<number, "regex" | "division"> } {
   const out = text.split("");
   const literals = new Map<number, Literal>();
+  const decisions = new Map<number, "regex" | "division">();
   const n = text.length;
   let dynamicTemplate = false;
   let incomplete = false;
@@ -351,6 +364,7 @@ function blankSource(text: string): { code: string; literals: Map<number, Litera
         break;
       }
       if (kind === "regex") {
+        decisions.set(i, "regex");
         const end = regexEnd(text, i);
         if (end < 0) {
           // A regex this scan cannot close may hide code after it: keep the full set.
@@ -363,6 +377,7 @@ function blankSource(text: string): { code: string; literals: Map<number, Litera
         continue;
       }
       // A division: the operand after it is an expression.
+      decisions.set(i, "division");
       ctx.punct("/");
       i++;
       continue;
@@ -420,7 +435,14 @@ function blankSource(text: string): { code: string; literals: Map<number, Litera
     ctx.punct(token === "?." ? "." : token);
     i += token.length;
   }
-  return { code: out.join(""), literals, dynamicTemplate, incomplete };
+  return { code: out.join(""), literals, dynamicTemplate, incomplete, decisions };
+}
+
+/** What the scan decides a slash at `at` is: a regex, a division, or unknown when it could not
+ *  decide (the set is then incomplete). Exposed for the property test that compares the decision
+ *  with the TypeScript parser's. */
+export function slashDecisionAt(text: string, at: number): "regex" | "division" | "unknown" {
+  return blankSource(text).decisions.get(at) ?? "unknown";
 }
 
 /** The string literal that begins at `pos` (after whitespace), or null. */

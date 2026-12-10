@@ -6,7 +6,8 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ELEMENT_SET_FILE, elementSetFor, scanElementSet, writeElementSet } from "../compiler/element-set.ts";
+import ts from "typescript";
+import { ELEMENT_SET_FILE, elementSetFor, scanElementSet, slashDecisionAt, writeElementSet } from "../compiler/element-set.ts";
 
 let failed = 0;
 function ok(name: string, cond: boolean): void {
@@ -94,10 +95,75 @@ ok("a keyword property after a dot ends an expression", tags(`x.return / 2; docu
 ok("a keyword property after a dot divides", tags(`a.if / b; document.createElement("section"); const re = /y/;`) === "section");
 ok("a typeof property after a dot divides", tags(`obj.typeof / 2; document.createElement("p"); const re = /z/;`) === "p");
 ok("a keyword property after optional chaining divides", tags(`x?.return / 2; document.createElement("span"); const re = /q/;`) === "span");
+ok("a method named like a condition keyword is a call, so a slash divides",
+  tags(`x.if() / 2; document.createElement("dialog"); const re = /x/;`) === "dialog");
+ok("a while-named method divides", tags(`obj.while() / 2; document.createElement("section"); const re = /y/;`) === "section");
+ok("a for-named method with an argument divides", tags(`a.for(1) / b; document.createElement("p"); const re = /z/;`) === "p");
+ok("a return-named method divides", tags(`x.return() / 2; document.createElement("span"); const re = /q/;`) === "span");
+ok("a delete-named method with an argument divides", tags(`a.delete(k) / b; document.createElement("dialog"); const re = /x/;`) === "dialog");
+// yield and await are operators only inside a generator or an async function; whether a slash
+// after them is a regex depends on that enclosing function, which the scan does not track, so it
+// keeps the full set instead of guessing.
+ok("a slash right after yield keeps the full set", !complete(`yield /re/; document.createElement("div");`));
+ok("a slash right after await keeps the full set", !complete(`await /re/; document.createElement("div");`));
 ok("a for await header is a condition, so a slash after it is a regex",
   tags(`for await (const x of y) /['"]/.test(s); document.createElement("div");`) === "div" &&
   complete(`for await (const x of y) /['"]/.test(s); document.createElement("div");`));
 ok("an unterminated regex makes the set incomplete", !complete("const re = /abc\n document.createElement(\"div\");"));
+
+// The classifier must agree with the TypeScript parser wherever it commits: a regex read as a
+// division (or the reverse) can hide element creation. The parser is the oracle; an "unknown"
+// decision is allowed (it keeps the full set) and is counted, not failed.
+function parserSaysRegex(source: string, at: number): boolean {
+  const sf = ts.createSourceFile("probe.ts", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  let regex = false;
+  const walk = (node: ts.Node): void => {
+    if (ts.isRegularExpressionLiteral(node) && node.getStart(sf) <= at && node.getEnd() > at) regex = true;
+    ts.forEachChild(node, walk);
+  };
+  walk(sf);
+  return regex;
+}
+
+const fragments = ["x", "x.y", "x.if", "x.if()", "obj.while()", "a.for(1)", "if (x)", "if (a; b)",
+  "while (x)", "for (;;)", "for await (const x of y)", "a ? b :", "a +", "a /", "return", "typeof",
+  "void", "delete x.y", "new X", "x in y", "x as number", "x as const", "x satisfies T", "f<T>(x)",
+  "x?.y", "x?.if()", "(a, b)", "a = b", "a =>", "a,", "!x", "x!", "x++", "++x", "{ a: 1 }",
+  "[1, 2]", "`t`", "'s'", "1e3", "0x1f", "case 1:", "do", "else", "yield", "await x", "<T>x",
+  "class A {}", "function g() {}", "x = function () {}"];
+const joins = [" ", " ", " ", "\n", " // c\n", " /* c */ "];
+const tails = ["/re/", "/['\"]/", "/x/g", "/[a/]/"];
+let seed = 0x5eed;
+const rnd = (n: number): number => {
+  seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+  return seed % n;
+};
+let disagreements = 0, unknowns = 0, sawRegex = false, sawDivision = false;
+let first = "";
+for (let i = 0; i < 2000; i++) {
+  const count = 1 + rnd(3);
+  let prefix = "";
+  for (let k = 0; k < count; k++) prefix += fragments[rnd(fragments.length)]! + joins[rnd(joins.length)]!;
+  const tail = tails[rnd(tails.length)]!;
+  const head = `function __f() { ${prefix}`;
+  const source = head + tail + `; document.createElement("div"); }`;
+  const at = head.length;
+  const ours = slashDecisionAt(source, at);
+  const oracle = parserSaysRegex(source, at);
+  if (ours === "unknown") {
+    unknowns++;
+    continue;
+  }
+  if (ours === "regex") sawRegex = true;
+  else sawDivision = true;
+  if ((ours === "regex") !== oracle) {
+    disagreements++;
+    if (first === "") first = `${JSON.stringify(prefix)} ${tail}: ours ${ours}, parser ${oracle ? "regex" : "division"}`;
+  }
+}
+if (disagreements > 0) console.log(`  ${disagreements} disagreement(s), ${unknowns} unknown; first: ${first}`);
+ok("the slash classifier agrees with the TypeScript parser on random prefixes", disagreements === 0);
+ok("the property test saw both regex and division decisions", sawRegex && sawDivision);
 
 const work = mkdtempSync(join(tmpdir(), "native-element-set-"));
 mkdirSync(join(work, "src", "deps"), { recursive: true });
