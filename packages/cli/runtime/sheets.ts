@@ -13,7 +13,9 @@ import { animKeyframes, animNames, wideCode } from "../shared/css/anim.ts";
 import { longhandIds } from "../shared/css/shorthands.ts";
 import type { ContentContext, Decl, FontContext, Selector } from "../shared/css/types.ts";
 import { invalidateStyle, stateUsage } from "./invalidation.ts";
-import { decodeCounterStyle, encodeCounterStyle, parseCounterStyle } from "../shared/css/counter-styles.ts";
+import {
+  decodeCounterStyle, encodeCounterStyle, parseCounterStyle, setCounterDescriptor,
+} from "../shared/css/counter-styles.ts";
 import type { CounterStyleSpec } from "../shared/css/counter-styles.ts";
 
 /** One style rule of a runtime sheet: its selectors, declarations and @media condition. */
@@ -450,15 +452,10 @@ export class CSSCounterStyleRule {
   }
 
   private put(prop: string, value: string): void {
-    const text = String(value).trim();
-    const next = this.rule.descriptors.filter((d) => d.prop !== prop);
-    if (text !== "") next.push({ prop, text });
-    const body = next.map((d) => d.prop + ": " + d.text).join("; ");
-    const seen: { prop: string; text: string }[] = [];
-    const style = parseCounterStyle(this.rule.name, body, undefined, seen);
     // An invalid value leaves the descriptor as it was, as a browser's setters do.
-    if (typeof style === "string") return;
-    this.rule.descriptors = seen;
+    const next = setCounterDescriptor(this.rule.name, this.rule.descriptors, prop, value);
+    if (next === null) return;
+    this.rule.descriptors = next;
     this.changed();
   }
 
