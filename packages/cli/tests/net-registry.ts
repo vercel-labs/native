@@ -181,74 +181,36 @@ check("a computed access still finds XMLHttpRequest", dynamicOut.includes("reque
 check("a cast alias still finds XMLHttpRequest", dynamicOut.includes("alias cast function"), dynamicOut.join(" | "));
 check("a parenthesized alias still finds fetch", dynamicOut.includes("alias parens function"), dynamicOut.join(" | "));
 
-// --- Reflection and enumeration of window are escapes too: an app that names no API but asks
-// the runtime for window's keys still gets the whole network stack.
-const reflection = app("reflection", `
+// --- Reflection and enumeration of window, and a computed destructure of a Record-typed alias,
+// are escapes too: an app that names no API but hands the global to reflection still gets the
+// whole network stack. One build carries all five shapes — the scan cases above prove each one
+// on its own, and a binary per shape made this file outrun the CI shard's time.
+const escapes = app("escapes", `
 const log = (s: string): void => { console.log(s); };
-const keys = Reflect.ownKeys(window);
-log("reflection " + (keys.length > 0 ? "yes" : "no"));
-`);
-const reflectionOut = run(reflection);
-check("Reflect.ownKeys(window) runs", reflectionOut.includes("reflection yes"), reflectionOut.join(" | "));
-check("Reflect.ownKeys(window) links the fetch module", hasFetch(reflection));
-
-const entries = app("entries", `
-const log = (s: string): void => { console.log(s); };
-const pairs = Object.entries(window);
-log("entries " + (pairs.length > 0 ? "yes" : "no"));
-`);
-const entriesOut = run(entries);
-check("Object.entries(window) runs", entriesOut.includes("entries yes"), entriesOut.join(" | "));
-check("Object.entries(window) links the fetch module", hasFetch(entries));
-
-// --- Reading one property by reflection, its descriptor, or a computed destructure of a
-// Record-typed alias are escapes too.
-const reflectGet = app("reflect-get", `
-const log = (s: string): void => { console.log(s); };
-let grabbed = "error";
+let got = "error";
+try { got = typeof Reflect.get(window, "fe" + "tch"); } catch (e) { got = "error"; }
+let keys = "error";
+try { keys = Reflect.ownKeys(window).length > 0 ? "yes" : "no"; } catch (e) { keys = "error"; }
+let pairs = "error";
+try { pairs = Object.entries(window).length > 0 ? "yes" : "no"; } catch (e) { pairs = "error"; }
+// The runtime reports no descriptor for window.fetch yet (a Chrome-fidelity gap reported
+// separately); this line only records what the call answered.
+let descriptor = "error";
+try { descriptor = Object.getOwnPropertyDescriptor(window, "fe" + "tch") === undefined ? "missing" : "object"; } catch (e) { descriptor = "error"; }
+let destructured = "error";
 try {
-  grabbed = typeof Reflect.get(window, "fe" + "tch");
-} catch (e) {
-  grabbed = "error";
-}
-log("reflect get " + grabbed);
-`);
-const reflectGetOut = run(reflectGet);
-check("Reflect.get(window) finds fetch", reflectGetOut.includes("reflect get function"), reflectGetOut.join(" | "));
-check("Reflect.get(window) links the fetch module", hasFetch(reflectGet));
-
-const descriptor = app("descriptor", `
-const log = (s: string): void => { console.log(s); };
-let found = "error";
-try {
-  found = Object.getOwnPropertyDescriptor(window, "fe" + "tch") === undefined ? "missing" : "object";
-} catch (e) {
-  found = "error";
-}
-log("descriptor " + found);
-`);
-const descriptorOut = run(descriptor);
-// The linkage is what this shape proves. The runtime reports no descriptor for window.fetch yet
-// (a Chrome-fidelity gap reported separately), so the app only records that the call ran.
-check("getOwnPropertyDescriptor(window) runs", descriptorOut.some((line) => line.startsWith("descriptor ")), descriptorOut.join(" | "));
-check("getOwnPropertyDescriptor(window) links the fetch module", hasFetch(descriptor));
-
-const destructured = app("destructure", `
-const log = (s: string): void => { console.log(s); };
-const root: Record<string, any> = window as any;
-const key = "fe" + "tch";
-let grabbed = "error";
-try {
+  const root: Record<string, any> = window as any;
+  const key = "fe" + "tch";
   const { [key]: value } = root;
-  grabbed = typeof value;
-} catch (e) {
-  grabbed = "error";
-}
-log("destructure " + grabbed);
+  destructured = typeof value;
+} catch (e) { destructured = "error"; }
+log("escapes " + got + " " + keys + " " + pairs + " " + descriptor + " " + destructured);
 `);
-const destructuredOut = run(destructured);
-check("a computed destructure of an alias finds fetch", destructuredOut.includes("destructure function"), destructuredOut.join(" | "));
-check("a computed destructure of an alias links the fetch module", hasFetch(destructured));
+const escapesOut = run(escapes);
+const escapesLine = escapesOut.find((line) => line.startsWith("escapes ")) ?? "";
+check("reflection finds fetch in a compiled app", escapesOut.some((line) => line.startsWith("escapes function yes yes")), escapesOut.join(" | "));
+check("a computed destructure of an alias finds fetch", escapesLine.endsWith("function"), escapesOut.join(" | "));
+check("a compiled app that only reflects the global links the fetch module", hasFetch(escapes));
 
 // --- A dependency's `typeof fetch` links fetch for the app.
 const dep = app("dependency", `
