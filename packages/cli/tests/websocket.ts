@@ -11,6 +11,7 @@ import http from "node:http";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type { Socket } from "node:net";
+import { MAX_FRAME_BYTES } from "../runtime/websocket-receiver.ts";
 
 const PAGE = `<!doctype html>
 <html><head><style>body { margin: 0; }</style></head><body>
@@ -73,6 +74,15 @@ const server = http.createServer((req, res) => {
   res.end();
 });
 
+/** The close code the peer on /huge read from the client, or -1 if it read none. */
+let hugeCloseCode = -1;
+
+/** The frames the peer on /queue read from the client, in the order they arrived. */
+const queueFrames: string[] = [];
+
+/** The frames the peer on /peerclose read from the client, in the order they arrived. */
+const peerCloseFrames: string[] = [];
+
 server.on("upgrade", (req, socket: Socket) => {
   const path = (req.url ?? "/").split("?")[0];
   const key = String(req.headers["sec-websocket-key"] ?? "");
@@ -93,7 +103,12 @@ server.on("upgrade", (req, socket: Socket) => {
     const pick = path === "/proto" ? "other" : asked.split(",").map((s) => s.trim()).includes("chat") ? "chat" : "";
     if (pick !== "") lines.push("Sec-WebSocket-Protocol: " + pick);
   }
-  socket.write(lines.join("\r\n") + "\r\n\r\n");
+  // /peerclose sends its close frame with the 101, so the client reads it right after open fires.
+  if (path === "/peerclose") {
+    socket.write(Buffer.concat([Buffer.from(lines.join("\r\n") + "\r\n\r\n"), frame(0x8, Buffer.from([0x0f, 0xa0]))]));
+  } else {
+    socket.write(lines.join("\r\n") + "\r\n\r\n");
+  }
 
   let buffer = Buffer.alloc(0);
   let sentPing = false;
@@ -106,7 +121,16 @@ server.on("upgrade", (req, socket: Socket) => {
       const f = readFrame(buffer, start);
       if (f === null) break;
       start = f.end;
+      // The frames the client wrote to /queue, recorded as the peer read them.
+      if (path === "/queue") queueFrames.push(f.opcode + ":" + f.payload.length);
+      if (path === "/peerclose") {
+        // This peer has already sent its close frame: it records the reply and only ends.
+        peerCloseFrames.push(f.opcode + ":" + f.payload.length);
+        if (f.opcode === 0x8) socket.end();
+        continue;
+      }
       if (f.opcode === 0x8) {
+        if (path === "/huge") hugeCloseCode = f.payload.length >= 2 ? (f.payload[0] << 8) | f.payload[1] : -1;
         socket.write(frame(0x8, f.payload));
         socket.end();
       } else if (f.opcode === 0x9) {
@@ -145,6 +169,14 @@ server.on("upgrade", (req, socket: Socket) => {
     socket.write(Buffer.concat([Buffer.from([0x81, 0x80 | payload.length]), mask, payload]));
   } else if (path === "/big") {
     send(0x1, Buffer.from("x".repeat(200)));
+  } else if (path === "/huge") {
+    // A header advertising one byte more than the client's frame cap, with no body behind it: the
+    // client fails the connection from the header alone.
+    const head = Buffer.alloc(10);
+    head[0] = 0x82;
+    head[1] = 127;
+    head.writeBigUInt64BE(BigInt(MAX_FRAME_BYTES + 1), 2);
+    socket.write(head);
   }
 });
 
@@ -262,6 +294,35 @@ async function main(): Promise<void> {
   k.close();
   log("k5 " + (await kp).code);
 
+  // A frame header that advertises more than the client's frame cap: the connection fails from the
+  // header alone, with no body behind it, and the peer reads the close code back.
+  const l = new WebSocket(BASE + "/huge");
+  let lErrors = 0;
+  let lMessages = 0;
+  l.addEventListener("error", () => { lErrors++; });
+  l.addEventListener("message", () => { lMessages++; });
+  const lc = await once(l, "close");
+  log("l1 " + lErrors + " " + lMessages + " " + lc.code + " " + lc.wasClean);
+
+  // A Blob send accepted before close() reaches the peer before the close frame, so the peer reads
+  // the binary frame and then opcode 8.
+  const q = new WebSocket(BASE + "/queue");
+  await once(q, "open");
+  q.send(new Blob(["queued"]));
+  q.close(1000);
+  const qc = await once(q, "close");
+  log("q1 " + qc.code + " " + qc.wasClean);
+
+  // The peer's close frame arrives while close() still has its close frame queued behind a Blob
+  // read: the peer is answered with a close frame, not only a FIN.
+  const r = new WebSocket(BASE + "/peerclose");
+  r.addEventListener("open", () => {
+    r.send(new Blob(["queued"]));
+    r.close(1000);
+  });
+  const rc = await once(r, "close");
+  log("r1 " + rc.code + " " + rc.wasClean);
+
   log("done");
 }
 main();
@@ -293,6 +354,9 @@ const EXPECTED = [
   "k3 true",
   "k4 true",
   "k5 1006",
+  "l1 1 0 1006 false",
+  "q1 1000 true",
+  "r1 4000 true",
   "done",
 ];
 
@@ -319,12 +383,19 @@ child.stdout.on("data", (d: Buffer) => { stdout += d.toString(); });
 child.stderr.on("data", (d: Buffer) => { stderr += d.toString(); });
 const status = await new Promise<number | null>((resolve) => child.on("close", (code) => resolve(code)));
 server.close();
+// The peer's read of the client's close frame can land just after the app exits.
+for (let i = 0; i < 50 && hugeCloseCode === -1; i++) await new Promise((r) => setTimeout(r, 20));
 if (status !== 0) throw new Error(`render failed (exit ${status})\n${stderr}`);
 
 const got = stdout.split("\n").slice(0, -1);
 check(`log lines (${EXPECTED.length})`, got.length === EXPECTED.length, `got ${got.length}: ${JSON.stringify(got.slice(EXPECTED.length))}`);
 const n = Math.min(got.length, EXPECTED.length);
 for (let i = 0; i < n; i++) check(EXPECTED[i], got[i] === EXPECTED[i], `got ${JSON.stringify(got[i])}`);
+check("the peer read the close code the failure names", hugeCloseCode === 1009, "got " + hugeCloseCode);
+check("the peer read the queued Blob frame before the close frame", queueFrames.join(" ") === "2:6 8:2",
+  queueFrames.join(" ") === "" ? "no frames" : queueFrames.join(" "));
+check("the peer that closed first read a close frame in reply", peerCloseFrames.join(" ") === "8:2",
+  peerCloseFrames.join(" ") === "" ? "no frames" : peerCloseFrames.join(" "));
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);
