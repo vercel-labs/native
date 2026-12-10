@@ -1702,10 +1702,11 @@ static int scene_chunk_gpu(GpuScene *s, const CompWalkChunk *c, int pw, int ph) 
         if (!gpu_scene_shadow(s, cmd, &t, transformed, clip, (uint32_t)xf, ph)) goto fail;
         break;
       case CMD_IMAGE: {
+        // A host that does not provide images has to paint this chunk itself: the image exists,
+        // so unlike an undecoded one it must not be skipped.
+        if (g_hooks == NULL || g_hooks->image_texture == NULL) goto fail;
         int tw = 0, th = 0;
-        int tex = g_hooks != NULL && g_hooks->image_texture != NULL
-                      ? g_hooks->image_texture(g_hooks->ctx, cmd->image, &tw, &th)
-                      : -1;
+        int tex = g_hooks->image_texture(g_hooks->ctx, cmd->image, &tw, &th);
         if (tex < 0) continue; // not decoded yet, as the CG path paints nothing
         SceneSlice slice = scene_slice(tw, th, cmd->sx, cmd->sy, cmd->sw, cmd->sh);
         if (!(slice.uv[2] > slice.uv[0]) || !(slice.uv[3] > slice.uv[1])) continue;
@@ -1754,10 +1755,11 @@ static int scene_chunk_gpu(GpuScene *s, const CompWalkChunk *c, int pw, int ph) 
         break;
       }
       case CMD_VIDEO: {
+        // A host with no video textures paints the video in its own raster; only a host that has
+        // them and reports no frame yet may skip it, because then the replay paints nothing.
+        if (g_hooks == NULL || g_hooks->video_texture == NULL) goto fail;
         int tw = 0, th = 0;
-        int tex = g_hooks != NULL && g_hooks->video_texture != NULL
-                      ? g_hooks->video_texture(g_hooks->ctx, g_device, cmd, &tw, &th)
-                      : -1;
+        int tex = g_hooks->video_texture(g_hooks->ctx, g_device, cmd, &tw, &th);
         if (tex < 0) continue; // no frame yet, as the CG path paints nothing
         SceneSlice slice = scene_slice(tw, th, 0, 0, 0, 0);
         double dx, dy, dw, dh;
@@ -1897,10 +1899,11 @@ int gpu_scene_chunk_media(GpuScene *s, const CompWalkChunk *c, int pw, int ph) {
     scene_media_image(s, tex, dx0, dy0, dx1 - dx0, dy1 - dy0, &slice, gflags, alpha, clip);
     return 1;
   }
+  // A host with no video textures cannot lower a video chunk: decline it so its own raster
+  // draws the current frame instead of this path answering "handled" with nothing painted.
+  if (g_hooks == NULL || g_hooks->video_texture == NULL) return 0;
   int tw = 0, th = 0;
-  int tex = g_hooks != NULL && g_hooks->video_texture != NULL
-                ? g_hooks->video_texture(g_hooks->ctx, g_device, cmd, &tw, &th)
-                : -1;
+  int tex = g_hooks->video_texture(g_hooks->ctx, g_device, cmd, &tw, &th);
   if (tex < 0) return 1;
   SceneSlice slice = scene_slice(tw, th, 0, 0, 0, 0);
   double dx, dy, dw, dh;
@@ -1989,12 +1992,14 @@ int gpu_scene_build(GpuScene *s, GpuRasterDevice *dev, const GpuHostHooks *hooks
                                 ? hooks->chunk_source(hooks->ctx)
                                 : NULL;
   if (src == NULL) return 0;
-  int nested_walk = comp_walk_nested(&src->walk, NULL, scale, &walk);
+  // The source's context belongs to its walk callbacks as well as to its command callbacks: a
+  // host that reads its display list through it gets NULL here if it is not passed on.
+  int nested_walk = comp_walk_nested(&src->walk, src->ctx, scale, &walk);
   if (!nested_walk && gpu_raster_stats()) {
     fprintf(stderr, "native: gpu_raster_decline: walk=grouped\n");
   }
   if (!nested_walk && !(compositor_grouped_fallback() &&
-                        comp_walk_grouped(&src->walk, NULL, scale, &walk))) return 0;
+                        comp_walk_grouped(&src->walk, src->ctx, scale, &walk))) return 0;
   int ok = 1;
   for (int i = 0; i < walk.count; i++) {
     const CompWalkChunk *c = &walk.chunks[i];
