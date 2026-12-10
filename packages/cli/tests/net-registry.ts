@@ -64,7 +64,15 @@ const mediaCases: [string, string, boolean][] = [
   ["createElement(video)", `document.createElement("video");\n`, true],
   ["createElement(`audio`)", "document.createElement(`audio`);\n", true],
   ["new Audio()", `new Audio();\n`, true],
+  ["a bare Audio()", `Audio("clip.wav");\n`, true],
+  ["new window.Audio()", `new window.Audio("clip.wav");\n`, true],
+  ["self.Audio()", `new self.Audio("clip.wav");\n`, true],
+  ["globalThis.Audio()", `new globalThis.Audio("clip.wav");\n`, true],
+  ["an Audio alias", `const A = Audio;\nconst a = new A("clip.wav");\n`, true],
+  ["an alias of window.Audio", `const A = window.Audio;\nconst a = A("clip.wav");\n`, true],
+  ["a window alias's Audio", `const root = window;\nconst a = new root.Audio("clip.wav");\n`, true],
   ["createElement(div)", `document.createElement("div");\n`, false],
+  ["HTMLAudioElement", `const a = new HTMLAudioElement();\n`, false],
 ];
 for (const [name, body, expected] of mediaCases) {
   const dir = join(scan, `media-${name.replace(/[^a-z]+/gi, "-")}`);
@@ -217,6 +225,22 @@ const identity = createdOut.includes("audio identity true");
 console.log(`${identity ? "ok  " : "pend"} Audio.prototype === HTMLAudioElement.prototype${identity ? "" : " — pending scriptc function prototype assignment"}`);
 const hasFetchEarly = (path: string): boolean => readFileSync(path).includes(Buffer.from("Failed to fetch"));
 check("a page that creates media links the fetch module", hasFetchEarly(createdMedia));
+
+// --- An app that only names Audio, in each form, still links the file loader: a bare call, a
+// member of the window, and a name an alias holds it in. No video element links it here.
+const audioOnly = app("audio-only", `
+const log = (s: string): void => { console.log(s); };
+const a = Audio("a.wav");
+const b = new window.Audio("b.wav");
+const Alias = Audio;
+const c = new Alias("c.wav");
+const root = window;
+const d = new root.Audio("d.wav");
+log("audio only " + (a instanceof HTMLAudioElement) + (b instanceof HTMLAudioElement) + (c instanceof HTMLAudioElement) + (d instanceof HTMLAudioElement));
+`);
+const audioOnlyOut = run(audioOnly);
+check("every Audio form makes an element", audioOnlyOut.includes("audio only truetruetruetrue"), audioOnlyOut.join(" | "));
+check("an app that only names Audio links the fetch module", hasFetchEarly(audioOnly));
 
 // --- Inline scripts, handler attributes and a script-created media element all count: this page
 // names no network API in any external script, yet its inline read of fetch must find it, and its
