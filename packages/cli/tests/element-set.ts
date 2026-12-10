@@ -3,7 +3,7 @@
 // build-directory scan: page tags plus the sources' tags, incomplete if any source is.
 //   npm test
 
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ELEMENT_SET_FILE, elementSetFor, scanElementSet, writeElementSet } from "../compiler/element-set.ts";
@@ -67,7 +67,19 @@ ok("a quote inside a character-class regex is skipped",
 ok("a regex with escaped slashes is skipped",
   tags('const re = /a\\/\\/b/; el.innerHTML = "<p>x</p>";') === "p");
 ok("a division is not taken for a regex", complete('const ratio = a / b; document.createElement("div");'));
-ok("a division followed by a quote stays incomplete", !complete(`if (ok) /['"]/.test(s); document.createElement("div");`));
+ok("a regex after an if condition is a regex",
+  tags(`if (ok) /x/.test(s); document.createElement("dialog");`) === "dialog" &&
+  complete(`if (ok) /x/.test(s); document.createElement("dialog");`));
+ok("a regex after a for header is a regex, quotes included",
+  tags(`for (;;) /['"]/.test(s); el.innerHTML = "<p>x</p>";`) === "p" &&
+  complete(`for (;;) /['"]/.test(s); el.innerHTML = "<p>x</p>";`));
+ok("a semicolon inside a condition does not change the regex decision",
+  tags(`if (a; b) /x/.test(s); document.createElement("section");`) === "section" &&
+  complete(`if (a; b) /x/.test(s); document.createElement("section");`));
+ok("a slash after a call divides", tags(`f() / 2; document.createElement("div");`) === "div");
+ok("a slash after an object literal divides", tags(`x = {} / 2; document.createElement("span");`) === "span");
+ok("a regex after a ternary question mark is a regex", tags(`x ? /x/.test(s) : y; document.createElement("div");`) === "div");
+ok("a slash after a class body is undecidable and stays incomplete", !complete(`class A {} /x/.test(s); document.createElement("div");`));
 ok("an unterminated regex makes the set incomplete", !complete("const re = /abc\n document.createElement(\"div\");"));
 
 const work = mkdtempSync(join(tmpdir(), "native-element-set-"));
@@ -83,9 +95,37 @@ writeFileSync(join(work, "src", "cache", "mod.js"), `document.createElement("sec
 const withCacheDir = elementSetFor(work, ["p"]);
 ok("an app directory named cache is scanned", withCacheDir.tags.includes("section") && withCacheDir.complete);
 // A cached build writes the fact into a workspace whose build directory does not exist yet.
+mkdirSync(join(work, "fresh"), { recursive: true });
 const fresh = join(work, "fresh", ".native");
 writeElementSet(fresh, { tags: ["p"], complete: true });
 ok("writing the fact creates the build directory", JSON.parse(readFileSync(join(fresh, ELEMENT_SET_FILE), "utf8")).tags.join(",") === "p");
+
+// A project cannot aim the fact write outside its build directory: a linked fact or a linked
+// build directory is refused, and the outside file is untouched.
+if (process.platform !== "win32") {
+  const outside = join(work, "outside-fact.txt");
+  writeFileSync(outside, "outside");
+  const linked = join(work, "linked-fact");
+  mkdirSync(linked, { recursive: true });
+  symlinkSync(outside, join(linked, ELEMENT_SET_FILE), "file");
+  let refusedFact = false;
+  try {
+    writeElementSet(linked, { tags: ["p"], complete: true });
+  } catch {
+    refusedFact = true;
+  }
+  ok("a linked element-set fact is refused", refusedFact && readFileSync(outside, "utf8") === "outside");
+  const linkedDirApp = join(work, "linked-dir");
+  mkdirSync(linkedDirApp, { recursive: true });
+  symlinkSync(linked, join(linkedDirApp, ".native"), "dir");
+  let refusedDir = false;
+  try {
+    writeElementSet(join(linkedDirApp, ".native"), { tags: ["p"], complete: true });
+  } catch {
+    refusedDir = true;
+  }
+  ok("a linked build directory is refused", refusedDir && readFileSync(outside, "utf8") === "outside");
+}
 writeFileSync(join(work, "src", "deps", "lib.js"), `export const el = document.createElement(name);\n`);
 const dynamic = elementSetFor(work, ["p"]);
 ok("one dynamic source makes the build scan incomplete", !dynamic.complete && dynamic.tags.join(",") === "dialog,p,section");

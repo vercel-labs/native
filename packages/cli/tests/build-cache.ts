@@ -4,7 +4,7 @@
 //   npm test
 
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -508,6 +508,23 @@ const devResult = await build(appDir, output, true);
 ok("a cached dev build is answered from the cache", devResult.cached);
 ok("a cached dev build writes the element-set fact",
   JSON.parse(readFileSync(factPath, "utf8")).tags.join(",") === "dialog");
+// A project cannot aim the cached build's fact write outside the build directory: a linked
+// fact refuses the build, and the outside file it points at is untouched.
+if (process.platform !== "win32") {
+  const outsideFact = join(work, "outside-element-set.txt");
+  writeFileSync(outsideFact, "outside");
+  rmSync(factPath, { force: true });
+  symlinkSync(outsideFact, factPath, "file");
+  let refusedFact = false;
+  try {
+    await build(appDir, output, true);
+  } catch {
+    refusedFact = true;
+  }
+  ok("a linked element-set fact refuses the build",
+    refusedFact && readFileSync(outsideFact, "utf8") === "outside");
+  rmSync(factPath, { force: true });
+}
 if (plantedResources !== null) {
   ok("a record's data names cannot keep a planted link",
     lstatSync(join(plantedResources, ".native", "update.json.tmp"), { throwIfNoEntry: false }) === undefined &&

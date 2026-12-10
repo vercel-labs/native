@@ -829,10 +829,12 @@ export class BuildCache {
   /** Stores a build's executable, tables, warnings and manifest. */
   save(entry: { key: string; fast: string; out: string; dev: boolean; bin: string; devData?: string | null; pageData?: string | null; program?: string; summary: string; stderr: string; diagnostics: string; files: Manifest; assets?: readonly BundleFile[]; title?: string; elementSet?: ElementSet }): void {
     const dir = this.entryPath(entry.key);
-    const temp = dir + ".tmp-" + process.pid;
+    // A fresh directory of its own: a name a process could predict cannot be planted as a link
+    // that the entry's files (the executable, the tables, the runtime data) are written through.
+    let temp = "";
     try {
-      rmSync(temp, { recursive: true, force: true });
-      mkdirSync(temp, { recursive: true });
+      mkdirSync(dirname(dir), { recursive: true });
+      temp = mkdtempSync(dir + ".tmp-");
       copyFileSync(entry.bin, join(temp, "bin"));
       if (entry.dev && entry.devData !== undefined && entry.devData !== null) copyFileSync(entry.devData, join(temp, "dev.json"));
       // A release build's page tables are data in the bundle, so the entry keeps them too: an
@@ -859,12 +861,13 @@ export class BuildCache {
       rmSync(dir, { recursive: true, force: true });
       mkdirSync(dirname(dir), { recursive: true });
       renameSync(temp, dir);
+      temp = "";
       // The pointer goes last, so a reader never finds a fast key whose entry isn't there.
       writeFileSync(join(this.fastDir, entry.fast + ".json"), JSON.stringify({ key: entry.key }));
       this.prune();
     } catch {
       // A failed write only means the next build compiles again.
-      rmSync(temp, { recursive: true, force: true });
+      if (temp !== "") rmSync(temp, { recursive: true, force: true });
     }
   }
 

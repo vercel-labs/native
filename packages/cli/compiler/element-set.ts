@@ -5,8 +5,10 @@
 // time — a computed createElement, a computed innerHTML, a createElement held as a value — keeps
 // the full set. A false "complete" would change behavior; a false "incomplete" only costs bytes.
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { placeFileChecked } from "./bundle.ts";
 
 export interface ElementSet {
   /** Lower-case HTML tag names the program can construct, sorted. */
@@ -159,25 +161,20 @@ function skipBraces(text: string, i: number): number {
   return i;
 }
 
-/** The words after which a slash starts a regular-expression literal, not a division. */
-const REGEX_WORDS = new Set(["return", "typeof", "instanceof", "in", "of", "new", "delete", "void",
-  "throw", "case", "do", "else", "yield", "await"]);
+/** Whether an expression (and so a regular-expression literal) can start after a keyword. */
+const EXPRESSION_KEYWORDS = new Set(["return", "typeof", "instanceof", "in", "of", "new", "delete",
+  "void", "throw", "case", "do", "else", "yield", "await"]);
 
-/** Whether the slash at `i` starts a regular-expression literal. A regex can follow an operator,
- *  a separator, an opening bracket or one of the keywords above; a division follows a value. */
-function isRegexStart(text: string, i: number): boolean {
-  let k = i - 1;
-  while (k >= 0 && /\s/.test(text[k]!)) k--;
-  if (k < 0) return true;
-  const c = text[k]!;
-  if ("(,=:[!&|?{};+-*%<>~^".includes(c)) return true;
-  if (/[A-Za-z_$]/.test(c)) {
-    let w = k;
-    while (w >= 0 && /[A-Za-z0-9_$]/.test(text[w]!)) w--;
-    return REGEX_WORDS.has(text.slice(w + 1, k + 1));
-  }
-  return false;
-}
+/** Keywords whose parenthesised part is a condition: a statement follows its `)`, so a slash
+ *  there starts a regex literal (`if (a) /re/.test(s)`), unlike a call's `)` where it divides. */
+const CONDITION_KEYWORDS = new Set(["if", "for", "while", "with", "switch", "catch"]);
+
+/** Keywords that are a value on their own. */
+const VALUE_KEYWORDS = new Set(["this", "super", "true", "false", "null"]);
+
+/** The context a slash is read in, the way a JavaScript lexer decides regex against division.
+ *  `unknown` is a context this scan cannot decide, and a slash there keeps the full set. */
+type ExprState = "expr" | "value" | "unknown";
 
 /** The offset after the regular-expression literal at `i`, or -1 when it does not close on its
  *  line (a regex literal cannot span lines). */
@@ -203,15 +200,96 @@ function regexEnd(text: string, i: number): number {
   return -1;
 }
 
-/** Whether the rest of the statement after a division slash holds a quote: the slash may be a
- *  regex the heuristic missed, so the scan cannot vouch for what follows. */
-function divisionHidesQuote(text: string, i: number): boolean {
-  for (let k = i + 1; k < text.length; k++) {
-    const c = text[k];
-    if (c === "\n" || c === ";") return false;
-    if (c === "\"" || c === "'" || c === "`") return true;
+/** Whether the brace opened after `prev` is a block (a statement follows its `}`) or an object
+ *  literal (a value ends there). Unknown when the token before it does not settle it. */
+function braceKind(prev: string): "block" | "object" | "unknown" {
+  if (prev === "" || prev === ";" || prev === "{" || prev === "}" || prev === ")" || prev === "else"
+    || prev === "do" || prev === "try" || prev === "finally" || prev === "=>") return "block";
+  if (prev === "=" || prev === "(" || prev === "[" || prev === "," || prev === "return") return "object";
+  return "unknown";
+}
+
+/** The lexer context for the slash decision: it consumes the tokens blankSource passes it
+ *  (words, numbers, punctuation, literals) and answers what a slash there is. */
+class SlashContext {
+  state: ExprState = "expr";
+  private readonly parens: ("condition" | "params" | "expr")[] = [];
+  private readonly braces: ("block" | "object" | "function" | "unknown")[] = [];
+  private prev = "";
+  private prevPrev = "";
+  private lastParen: "condition" | "params" | "expr" | null = null;
+
+  /** A value literal: an expression ends here. */
+  value(): void {
+    this.state = "value";
+    this.prevPrev = this.prev;
+    this.prev = "value";
+    this.lastParen = null;
   }
-  return false;
+
+  /** An identifier or keyword. */
+  word(word: string): void {
+    this.state = EXPRESSION_KEYWORDS.has(word) || CONDITION_KEYWORDS.has(word) ? "expr" : "value";
+    this.prevPrev = this.prev;
+    this.prev = word;
+    this.lastParen = null;
+  }
+
+  /** One punctuation token, as its text (`=>`, `++`, `(`, ...). */
+  punct(token: string): void {
+    switch (token) {
+      case "(":
+        this.parens.push(this.prev === "function" || this.prevPrev === "function" && /^[A-Za-z_$]/.test(this.prev)
+          ? "params"
+          : CONDITION_KEYWORDS.has(this.prev) ? "condition" : "expr");
+        this.state = "expr";
+        break;
+      case ")": {
+        const kind = this.parens.pop() ?? "expr";
+        this.lastParen = kind;
+        this.state = kind === "condition" || kind === "params" ? "expr" : "value";
+        break;
+      }
+      case "[":
+        this.state = "expr";
+        break;
+      case "]":
+        this.state = "value";
+        break;
+      case "{":
+        this.braces.push(this.lastParen === "params" || this.prev === "=>" ? "function" : braceKind(this.prev));
+        this.state = "expr";
+        break;
+      case "}": {
+        const kind = this.braces.pop();
+        this.state = kind === "block" ? "expr" : kind === "object" ? "value" : "unknown";
+        break;
+      }
+      case ".":
+      case "++":
+      case "--":
+        this.state = "value";
+        break;
+      case ":": case "?": case "+": case "-": case "*": case "%": case "/": case "=": case "/=":
+      case "+=": case "-=": case "*=": case "%=": case "&=": case "|=": case "^=": case "=>":
+      case "==": case "===": case "!=": case "!==": case "<": case ">": case "<=": case ">=":
+      case "&": case "|": case "^": case "!": case "~": case ",": case ";":
+        this.state = "expr";
+        break;
+      default:
+        this.state = "unknown";
+        break;
+    }
+    if (token !== "{") this.lastParen = token === ")" ? this.lastParen : null;
+    this.prevPrev = this.prev;
+    this.prev = token;
+    if (token === "{" && this.braces[this.braces.length - 1] === "function") this.prev = "function-body";
+  }
+
+  /** What the slash at this point starts. */
+  slash(): "regex" | "division" | "unknown" {
+    return this.state === "expr" ? "regex" : this.state === "value" ? "division" : "unknown";
+  }
 }
 
 /** A source with comments and string contents blanked, each literal's decoded value by its
@@ -226,9 +304,16 @@ function blankSource(text: string): { code: string; literals: Map<number, Litera
   const blank = (from: number, to: number): void => {
     for (let k = from; k < to && k < n; k++) if (out[k] !== "\n") out[k] = " ";
   };
+  const ctx = new SlashContext();
+  const punctuation = ["===", "!==", ">>>", "**=", "...", "=>", "==", "!=", "<=", ">=", "++", "--",
+    "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "&&", "||", "??", "?.", "**", "<<", ">>"];
   let i = 0;
   while (i < n) {
-    const c = text[i];
+    const c = text[i]!;
+    if (/\s/.test(c)) {
+      i++;
+      continue;
+    }
     if (c === "/" && text[i + 1] === "/") {
       const nl = text.indexOf("\n", i);
       const end = nl < 0 ? n : nl;
@@ -243,21 +328,30 @@ function blankSource(text: string): { code: string; literals: Map<number, Litera
       i = end;
       continue;
     }
-    if (c === "/" && isRegexStart(text, i)) {
-      const end = regexEnd(text, i);
-      if (end < 0) {
-        // A regex this scan cannot close may hide code after it: keep the full set.
+    if (c === "/") {
+      const kind = ctx.slash();
+      if (kind === "unknown") {
+        // The lexer cannot say whether this is a regex or a division, so it cannot vouch for
+        // what follows: keep the full set.
         incomplete = true;
         break;
       }
-      blank(i, end);
-      i = end;
+      if (kind === "regex") {
+        const end = regexEnd(text, i);
+        if (end < 0) {
+          // A regex this scan cannot close may hide code after it: keep the full set.
+          incomplete = true;
+          break;
+        }
+        blank(i, end);
+        i = end;
+        ctx.value();
+        continue;
+      }
+      // A division: the operand after it is an expression.
+      ctx.punct("/");
+      i++;
       continue;
-    }
-    if (c === "/" && divisionHidesQuote(text, i)) {
-      // A signal the slash may be a regex the heuristic took for a division.
-      incomplete = true;
-      break;
     }
     if (c === "`") {
       const end = skipTemplate(text, i);
@@ -270,6 +364,7 @@ function blankSource(text: string): { code: string; literals: Map<number, Litera
       if (!body.includes("${")) literals.set(i, { value: decodeLiteral(body.slice(1, -1)), end });
       blank(i + 1, Math.max(i + 1, end - 1));
       i = end;
+      ctx.value();
       continue;
     }
     if (c === '"' || c === "'") {
@@ -282,9 +377,34 @@ function blankSource(text: string): { code: string; literals: Map<number, Litera
         blank(i + 1, end);
       }
       i = end;
+      ctx.value();
       continue;
     }
-    i++;
+    if (/[A-Za-z_$]/.test(c)) {
+      let k = i + 1;
+      while (k < n && /[A-Za-z0-9_$]/.test(text[k]!)) k++;
+      ctx.word(text.slice(i, k));
+      i = k;
+      continue;
+    }
+    if (/[0-9]/.test(c)) {
+      let k = i + 1;
+      while (k < n && /[0-9A-Za-z_.]/.test(text[k]!)) k++;
+      ctx.value();
+      i = k;
+      continue;
+    }
+    if (c === "#" && /[A-Za-z_$]/.test(text[i + 1] ?? "")) {
+      // A private member name: the member access around it is a value.
+      let k = i + 2;
+      while (k < n && /[A-Za-z0-9_$]/.test(text[k]!)) k++;
+      ctx.value();
+      i = k;
+      continue;
+    }
+    const token = punctuation.find((p) => text.startsWith(p, i)) ?? c;
+    ctx.punct(token === "?." ? "." : token);
+    i += token.length;
   }
   return { code: out.join(""), literals, dynamicTemplate, incomplete };
 }
@@ -470,7 +590,30 @@ export function elementSetFor(buildDir: string, pageTags: readonly string[]): El
  *  manifest does not take it as a program input. */
 export const ELEMENT_SET_FILE = ".element-set.json";
 
+/**
+ * Writes the fact through the same checked path a build's output takes: the build directory is
+ * made one name at a time from the app directory, so a link planted at it is refused rather than
+ * followed; a linked fact at the destination is refused; and the text lands under a fresh
+ * exclusive name in a directory of its own and is renamed into place, so a link planted at the
+ * final name between the check and the write is replaced, never written through.
+ */
 export function writeElementSet(buildDir: string, set: ElementSet): void {
-  mkdirSync(buildDir, { recursive: true });
-  writeFileSync(join(buildDir, ELEMENT_SET_FILE), JSON.stringify(set) + "\n");
+  const file = join(buildDir, ELEMENT_SET_FILE);
+  let held: ReturnType<typeof lstatSync> | undefined;
+  try {
+    held = lstatSync(file);
+  } catch {
+    held = undefined;
+  }
+  if (held !== undefined && (held.isSymbolicLink() || !held.isFile())) {
+    throw new Error(`native: refusing to write ${file}: it is ${held.isSymbolicLink() ? "a symbolic link" : "not a regular file"}`);
+  }
+  const tempDir = mkdtempSync(join(tmpdir(), "native-element-set-"));
+  try {
+    const temp = join(tempDir, ELEMENT_SET_FILE);
+    writeFileSync(temp, JSON.stringify(set) + "\n");
+    placeFileChecked(temp, file, dirname(buildDir));
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
 }
