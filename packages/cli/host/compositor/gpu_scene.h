@@ -63,6 +63,16 @@ typedef struct {
   GpuPoly *polys;
   int poly_count;
   int poly_cap;
+  GpuMask *masks;
+  int mask_count;
+  int mask_cap;
+  GpuEffect *effects;
+  int effect_count;
+  int effect_cap;
+  /** Where this scene's group textures start in the backend's per-frame arrays. */
+  int effect_slot;
+  /** Where this scene's mask group textures start in the backend's per-frame arrays. */
+  int mask_slot;
   GpuGradient *gradients;
   int gradient_count;
   int gradient_cap;
@@ -88,6 +98,14 @@ typedef struct {
   GpuFallbackSpan *fallbacks;
   int fallback_count;
   int fallback_cap;
+
+  /** Mask-group sub-scenes: the mask image and the content, rendered offscreen and composited
+   *  back into this scene. */
+  struct GpuScene **subs;
+  int sub_count;   // sub-scenes this frame
+  int sub_alloc;   // sub-scenes ever allocated, kept for reuse
+  /** Device-space offset subtracted when drawing a sub-scene into its own texture. */
+  double off_x, off_y;
 
   /** The frame's clear colour, straight 0xRRGGBBAA. */
   uint32_t background;
@@ -119,6 +137,9 @@ int gpu_scene_build(GpuScene *scene, GPU_METAL_PTR gpu, double scale, int pw, in
  *  or -1 for the window's drawable. Answers 1 when the GPU drew the frame, 0 when the frame must
  *  take the existing replay (a walk failure, a keyless fallback, or no Metal backend). */
 int gpu_raster_frame(int target, double scale, int pw, int ph);
+/** The same frame, drawn straight into a presenter stage texture (void * to an id<MTLTexture>):
+ *  the picture the window shows and a damaged frame patches, with no full-surface copy. */
+int gpu_raster_frame_stage(void *texture, double scale, int pw, int ph);
 /** Reads the last GPU frame drawn into `target` back as straight RGBA8, rows top down. */
 int gpu_raster_readback(int target, unsigned char *out, int stride);
 /** Releases the rasterizer's Metal state and scene buffers (window close, process exit). */

@@ -198,6 +198,10 @@ export declare function hostCompositorOn(): number;
  *  can be composited from it. A host that patches a kept picture answers 0 after a damage-limited
  *  frame, whose list holds only the damaged regions. */
 export declare function hostFrameListWhole(): number;
+/** Tells the host whether the display list the painter just recorded holds the whole frame or
+ *  only the regions a damage-limited paint drew. A host that patches a kept picture needs to
+ *  know: compositing a damaged list as a whole frame would draw the page's rest as empty. */
+export declare function hostSetListPartial(partial: number): void;
 /** Rasters the display list the painter just recorded as the reference a damaged frame is held
  *  to (NATIVE_VERIFY_DAMAGE). */
 export declare function hostDamageReference(width: number, height: number): void;
@@ -334,6 +338,18 @@ export declare function hostCompositionRect(x: number, y: number, w: number, h: 
  * A format it doesn't hold answers "", so a caller reads text/html first and falls back.
  */
 export declare function hostClipboardRead(format: string, receive: (value: string) => void): void;
+/**
+ * Starts a deferred clipboard read: a native selection can be a pipe another program owns, so the
+ * host collects it on its event loop instead of inside a call. Answers 1 when a read began (see
+ * hostClipboardReadStatus), 0 when there is no selection and hostClipboardRead reads its own store.
+ */
+export declare function hostClipboardReadStart(format: string): number;
+/** The deferred read's state: 0 idle, 1 in flight, 2 ready to take, 3 failed. */
+export declare function hostClipboardReadStatus(): number;
+/** Hands over the ready value inside the call; "" when the read failed. */
+export declare function hostClipboardReadValue(receive: (value: string) => void): void;
+/** Abandons the deferred read. */
+export declare function hostClipboardReadCancel(): void;
 /**
  * Replaces the clipboard's contents: `text` as text/plain, and `html` as text/html when it isn't
  * empty. An empty `text` with no `html` clears it.
