@@ -184,15 +184,12 @@ static int g_reference_paint = 0;
 static int g_skip_background = 0;
 /** A compositor frame presents an already-recorded list but repaints only its moving layers. */
 static int g_present_region = 0;
-/** Whether the last full frame the window's compositor drew was chunked: the compositor draws
- *  the frames after it too, and a damaged frame can patch the picture it left. */
-static int g_pic_chunked = 0;
-// The frame as it was presented, in device pixels, so a damaged frame paints the damaged region
-// over the last picture instead of drawing the whole page again. Two textures alternate: the
-// last picture is read while this frame's is drawn.
-static int g_pic_tex[2] = {-1, -1};
-static int g_pic_cur = -1; // the picture the last presented frame made; -1 when there is none
-static int g_pic_w = 0, g_pic_h = 0;
+// Whether the window's frames are drawn into the compositor's retained picture, so a damaged
+// frame can patch the frame the window shows: on while damaged frames keep arriving (and for the
+// frame after one the picture couldn't take), and off once two full frames have gone by without
+// one. A window that never damages draws straight into the drawable and keeps no picture.
+static int g_retain_frames = 0;
+static int g_retain_idle = 0;
 static int g_patch_tex = -1, g_patch_w = 0, g_patch_h = 0; // a damaged frame's region raster
 static int32_t g_damage_count = 0;
 static double g_damage_rects[16][4];
@@ -8947,10 +8944,6 @@ int32_t host_gl_window(void) {
       break;
     }
   }
-  // A compositing window hands a finished frame to the presenter thread, and that thread is where
-  // the wait for the display happens: the frame loop has no present to block on here, so it can
-  // start each frame on the display's refresh as a window without GL does.
-  if (gl && g_window_backend != NULL && mt_presenter_active(g_window_backend)) return 0;
   return gl;
 }
 
@@ -11574,7 +11567,7 @@ void host_present_region(const uint8_t *rects, size_t n, double width, double he
     return;
   }
   // The frame is drawn by the view instead, so the picture no longer matches what it shows.
-  g_pic_cur = -1;
+  mt_layer_picture_drop(g_window_backend);
   parse_damage_rects(rects, n);
   g_present_region = 1;
   // Only compositor properties moved, so nothing behind a backdrop filter changed: its kept
@@ -12272,28 +12265,32 @@ int32_t host_damage_can_merge(const uint8_t *serials, size_t n, const uint8_t *r
   (void)serials; // the boxes are named; the picture is patched over their rectangles
   (void)rects;
   // A headless run with no compositor has no window context to patch: it keeps the picture its
-  // last full frame left. A headless run that composites presents through the compositor, as a
-  // window does, and follows the window's rules below.
-  if (g_view == nil && !(headless_live() && window_compositing())) {
-    return head_pic_ready() ? 1 : 0;
-  }
+  // last full frame left. A headless run that composites draws each frame whole into the texture
+  // a composited snapshot reads, so it has no picture to patch either.
+  if (g_view == nil) return headless_live() ? 0 : (head_pic_ready() ? 1 : 0);
   if (!window_compositing() || n == 0 || m == 0) return 0;
   // The picture holds the last frame at the size it was drawn: a window that changed size has
   // none of this frame's size to patch, and a damaged list painted as a whole frame would show
   // the rest of the page empty. The frame paints the page whole instead.
-  double scale = g_view != nil && g_view.window != nil ? (double)g_view.window.backingScaleFactor
-                                                       : host_backing_scale();
+  double scale = g_view.window != nil ? (double)g_view.window.backingScaleFactor
+                                      : host_backing_scale();
   int pw = (int)lround(host_view_width() * scale);
   int ph = (int)lround(host_view_height() * scale);
   if (pw <= 0 || ph <= 0) return 0;
-  // A frame the presenter takes is drawn into a stage of its own, and that stage is the picture:
-  // it is held until the next frame draws over it. Without the presenter the picture is one of
-  // the host's own textures.
-  if (g_window_backend != NULL && mt_presenter_active(g_window_backend)) {
-    return mt_stage_picture_ready(g_window_backend, pw, ph);
+  if (g_window_backend == NULL) {
+    // The window draws through its own view, not the compositor: there is no picture of ours.
+    return 0;
   }
-  if (g_pic_cur < 0 || g_pic_w != pw || g_pic_h != ph) return 0;
-  return 1;
+  if (mt_layer_picture_ready(g_window_backend, pw, ph)) {
+    if (g_win_stats > 0) fprintf(stderr, "native: damage merge=patched picture=valid\n");
+    return 1;
+  }
+  // The frame the damaged list would patch isn't held: the frame paints the page whole, and that
+  // whole frame draws into the retained picture so the next damaged one can patch it.
+  if (g_win_stats > 0) fprintf(stderr, "native: damage merge=refused\n");
+  g_retain_frames = 1;
+  g_retain_idle = 0;
+  return 0;
 }
 
 /** Whether the display list the painter last recorded is a damage-limited one: it holds only the
@@ -12351,19 +12348,13 @@ static void win_drop_tiles(WinChunk *e) {
   e->transient = 0;
 }
 
-/** Drops the pictures a damaged frame would patch, for a new scale or a new frame the cache can't
+/** Drops the picture a damaged frame would patch, for a new scale or a new frame the cache can't
  *  describe. */
 static void win_pic_drop(CompBackend *b) {
-  mt_drop_stage_picture(b);
-  for (int i = 0; i < 2; i++) {
-    if (g_pic_tex[i] >= 0 && b != NULL) b->vt->tex_destroy(b, g_pic_tex[i]);
-    g_pic_tex[i] = -1;
-  }
+  mt_layer_picture_drop(b);
   if (g_patch_tex >= 0 && b != NULL) b->vt->tex_destroy(b, g_patch_tex);
   g_patch_tex = -1;
   g_patch_w = g_patch_h = 0;
-  g_pic_cur = -1;
-  g_pic_w = g_pic_h = 0;
 }
 
 /** Drops every tile, for a new scale or a new frame the cache can't describe. */
@@ -12374,31 +12365,6 @@ static void win_drop_all(void) {
   g_win_tiles = 0;
   g_win_scale = 0;
   win_pic_drop(g_window_backend);
-}
-
-/** Makes sure there are two picture textures of the frame's size; answers 0 when there aren't. */
-static int win_pic_ensure(CompBackend *b, int pw, int ph) {
-  if (g_pic_w == pw && g_pic_h == ph && g_pic_tex[0] >= 0 && g_pic_tex[1] >= 0) return 1;
-  win_pic_drop(b);
-  g_pic_tex[0] = mt_tex_create_private(b, pw, ph);
-  g_pic_tex[1] = mt_tex_create_private(b, pw, ph);
-  if (g_pic_tex[0] < 0 || g_pic_tex[1] < 0) {
-    win_pic_drop(b);
-    return 0;
-  }
-  g_pic_w = pw;
-  g_pic_h = ph;
-  return 1;
-}
-
-/** Draws a frame's picture into `target` as it is: its pixels are premultiplied and already hold
- *  the page's background, so the copy is the picture itself. `tex` is the backend texture the
- *  picture was drawn into, as `g_pic_tex[pic]` holds it: a picture's slot is not its texture id. */
-static void win_pic_show(CompBackend *b, int target, int tex, int pw, int ph) {
-  b->vt->pass_begin(b, target, pw, ph, 0);
-  CompMatrix M = comp_matrix_identity();
-  b->vt->draw_quad(b, tex, (CompRect){0, 0, pw, ph}, &M, 1.0f, NULL, 0.0f);
-  b->vt->present(b);
 }
 
 /** Makes room for `add` more tiles on a chunk. */
@@ -12705,6 +12671,33 @@ static void window_stats_init(void) {
   g_win_stats = s != NULL && s[0] != 0 && strcmp(s, "0") != 0;
 }
 
+/** Keeps or lets go the retained picture after a frame: a damaged frame (or the whole frame that
+ *  follows one the picture couldn't take) keeps it, and two full frames without a damaged one let
+ *  it go, so a window that stops damaging draws straight into its drawable again. */
+static void win_retain_settle(CompBackend *b, int presented, int damage, int keep) {
+  if (!presented || mt_present_stats_on()) return;
+  if (damage) {
+    g_retain_frames = 1;
+    g_retain_idle = 0;
+    return;
+  }
+  if (keep) {
+    // This frame needed the picture for its own pixels (a backdrop pass): it stays for the next.
+    g_retain_idle = 0;
+    return;
+  }
+  if (!g_retain_frames) {
+    // This frame drew straight into the drawable, so a picture left from an earlier one (a backdrop
+    // frame, say) no longer holds what the window shows: let it go rather than patch it later.
+    mt_layer_picture_drop(b);
+    return;
+  }
+  if (++g_retain_idle < 2) return;
+  g_retain_frames = 0;
+  g_retain_idle = 0;
+  mt_layer_picture_drop(b);
+}
+
 /** Draws this frame on the window's Metal layer. Answers 1 when the layer took the frame. */
 static int window_composite(void) {
   if (g_window_comp < 0) g_window_comp = window_compositing() ? 1 : 0;
@@ -12715,9 +12708,17 @@ static int window_composite(void) {
   // whole and draws it as one picture. The view's layer has no backing store of its own, so a
   // frame turned away here would leave the window blank.
   if (g_metal_layer == nil || g_view == nil) return 0;
-  if (window_backend() == NULL) {
+  CompBackend *b = window_backend();
+  if (b == NULL) {
     g_window_comp = 0;
     return 0;
+  }
+  if (g_window != nil && g_window.isMiniaturized) {
+    // A minimized window's drawables aren't returned until it comes back: asking for one would
+    // wait a second per frame on the thread that runs the page. The picture it comes back to is
+    // dropped, and the page's next frame paints it whole.
+    win_pic_drop(b);
+    return 1;
   }
   NSRect bounds = g_view.bounds;
   double scale = g_view.window != nil ? (double)g_view.window.backingScaleFactor : 1.0;
@@ -12728,31 +12729,42 @@ static int window_composite(void) {
   if ((int)g_metal_layer.drawableSize.width != pw || (int)g_metal_layer.drawableSize.height != ph) {
     g_metal_layer.drawableSize = CGSizeMake(pw, ph);
   }
-  // A damage-limited frame is a partial display list: the existing compositor patches it into the
-  // picture it kept, reusing its chunks. Full frames draw through the GPU scene into the same
-  // picture texture, so a later damage patch has the picture the window shows.
-  if (!g_damage_frame && !g_gpu_skip_frame && gpu_raster_on()) {
-    // With the presenter, draw straight into the stage the window shows: that stage is the picture
-    // a damaged frame patches next, so there is no picture texture of ours and no full-surface
-    // copy back to the drawable (and no synchronous wait for the GPU at the end of the frame).
-    if (mt_presenter_active(g_window_backend)) {
-      id<MTLTexture> stage = mt_stage_frame_begin(g_window_backend, pw, ph);
-      if (stage != nil) {
-        if (gpu_raster_frame_stage((__bridge void *)stage, scale, pw, ph)) {
-          mt_stage_frame_end(g_window_backend);
-          return 1;
-        }
-        mt_stage_frame_release(g_window_backend);
+  int damage = g_damage_frame;
+  mt_layer_set_retained(b, g_retain_frames || damage);
+  int retain = mt_layer_retained(b);
+  int keep = 0;
+  // A damage-limited frame is a partial display list: the compositor patches it into the picture
+  // it kept, reusing its chunks. Full frames draw through the GPU scene, straight into the
+  // drawable when no damaged frame is expected, so the frame pays no full-screen copy at all.
+  if (!damage && !g_gpu_skip_frame && gpu_raster_on()) {
+    if (retain) {
+      id<MTLTexture> picture = mt_layer_picture_begin(b, pw, ph);
+      if (picture != nil && gpu_raster_frame_stage((__bridge void *)picture, scale, pw, ph)) {
+        mt_layer_picture_present(b);
+        win_retain_settle(b, 1, damage, keep);
+        return 1;
       }
-    }
-    int pic = win_pic_ensure(g_window_backend, pw, ph) ? (g_pic_cur == 0 ? 1 : 0) : -1;
-    if (pic >= 0 && gpu_raster_frame(g_pic_tex[pic], scale, pw, ph)) {
-      win_pic_show(g_window_backend, -1, g_pic_tex[pic], pw, ph);
-      g_pic_cur = pic;
+    } else if (gpu_raster_frame(-1, scale, pw, ph)) {
+      // The GPU scene drew the drawable itself: the picture is now the frame before this one.
+      mt_layer_picture_invalidate(b);
+      win_retain_settle(b, 1, damage, keep);
       return 1;
     }
   }
-  return composite_frame_into(g_window_backend, -1, scale, pw, ph);
+  if (g_needs_backdrop) {
+    // The compositor's backdrop pass reads the frame's own pixels, which a drawable can't hand it:
+    // the frame is drawn into the picture, and the present copies it.
+    mt_layer_set_retained(b, 1);
+    keep = 1;
+  }
+  if (g_win_stats > 0) {
+    fprintf(stderr, "native: window frame damage=%d keep=%d retain=%d backdrop=%d picture=%s\n",
+            damage, keep, retain, g_needs_backdrop,
+            mt_layer_picture_ready(b, pw, ph) ? "valid" : "none");
+  }
+  int presented = composite_frame_into(b, -1, scale, pw, ph);
+  win_retain_settle(b, presented, damage, keep);
+  return presented;
 }
 
 /** The device-space region a chunk's raster covers: its commands' box through `m`, cut to the
@@ -13960,16 +13972,11 @@ static int compositor_grouped_fallback(void) {
 }
 
 static int composite_frame_into(CompBackend *b, int target, double scale, int pw, int ph) {
-  // A windowed frame the presenter takes is drawn straight into the stage the presenter shows it
-  // from: that stage is the picture a damaged frame patches, so no second texture copies it.
-  int staged = target < 0 && mt_presenter_active(b);
   // A damaged frame paints the damaged region over the picture the last frame presented, instead
-  // of drawing the page again; with no picture to patch, it is painted whole below.
+  // of drawing the page again; with no picture to patch, it is painted whole by the caller.
   if (g_damage_frame) {
     g_damage_frame = 0;
-    int picture = staged ? mt_stage_picture_ready(b, pw, ph)
-                         : (g_pic_cur >= 0 && g_pic_w == pw && g_pic_h == ph);
-    if (picture) {
+    if (target < 0 && mt_layer_picture_ready(b, pw, ph)) {
       return composite_damaged_into(b, target, scale, pw, ph);
     }
     // A damaged list is only part of the page: drawing it as a whole frame would show the rest
@@ -13980,10 +13987,10 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
     win_drop_all(); // the tiles were rastered for another scale
     g_win_scale = scale;
   }
-  // The frame is drawn into a picture of its own first, which the window shows and a damaged
-  // frame patches next time. With the presenter it is the stage the frame is presented from.
-  int pic = staged ? -1 : (win_pic_ensure(b, pw, ph) ? (g_pic_cur == 0 ? 1 : 0) : -1);
-  int into = staged ? -1 : (pic >= 0 ? g_pic_tex[pic] : target);
+  // A windowed frame is drawn into the retained picture while damaged frames keep arriving, which
+  // the present copies to a drawable; otherwise it is drawn straight into the drawable (or, for a
+  // snapshot, into its target), so it pays no full-screen copy at all.
+  int into = target;
   CompWalk *walk = (CompWalk *)malloc(sizeof(CompWalk));
   // A mask is split into its image and its content only when this backend can composite them.
   comp_walk_set_mask_split(mask_split_wanted(b));
@@ -14028,7 +14035,6 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
       }
     }
   }
-  g_pic_chunked = chunked && pic >= 0;
   unsigned char *flat = NULL;
   double flat_ms = 0;
   if (!chunked) {
@@ -14325,16 +14331,12 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
     }
   }
   free(flat);
-  if (staged && !mt_pass_open(b)) {
-    // Every stage is with the presenter: this frame drew nothing, and the next damaged frame is
-    // painted whole rather than patched over a picture that missed it.
-    mt_drop_stage_picture(b);
+  if (!mt_pass_open(b)) {
+    // The frame's target could not be had (a drawable the layer refused): it drew nothing, and the
+    // next damaged frame is painted whole rather than patched over a picture that missed it.
+    mt_layer_picture_drop(b);
   }
   b->vt->present(b);
-  if (!staged && pic >= 0) {
-    win_pic_show(b, target, g_pic_tex[pic], pw, ph);
-    g_pic_cur = pic;
-  }
   // A chunk that outgrew the budget was drawn from textures of its own: release them now, after
   // the frame that reads them is on the GPU's queue.
   for (int i = 0; chunked && i < g_win_count; i++) {
@@ -14398,39 +14400,19 @@ static int composite_damaged_into(CompBackend *b, int target, double scale, int 
     if (by > ph) by = ph;
     if (bx > ax && by > ay) region = (CompRect){ax, ay, bx - ax, by - ay};
   }
-  // A damaged list is the page clipped to the damaged rects: drawing it as a whole frame would
-  // leave everything outside them empty. Even when the region covers most of the frame, the
-  // patch is the only correct draw — the rest of the picture is what stays.
+  // The base is the picture the last presented frame was drawn into: the patch is drawn over it in
+  // place, and the present copies the picture to a drawable. A frame whose target is a texture of
+  // its own (a snapshot) has no such picture, and a damaged list can't be drawn as a whole frame.
+  if (target >= 0 || !mt_layer_picture_ready(b, pw, ph) ||
+      !mt_layer_picture_patch_begin(b, pw, ph)) {
+    return 0; // the frame is dropped, and the next one is painted whole
+  }
   double raster_started = now_ms();
   unsigned char *rgba = NULL;
   if (region.w > 0 && region.h > 0) {
     raster_region_rgba(scale, region, (double)pw / scale, (double)ph / scale, &rgba);
   }
   double raster_ms = now_ms() - raster_started;
-  // With the presenter the base is the stage the last frame was drawn into, and the patch is drawn
-  // into the stage this frame will be presented from; without it the two are the host's pictures.
-  int staged = target < 0 && mt_presenter_active(b);
-  int cur = -1, next = -1;
-  if (staged) {
-    if (!mt_stage_picture_ready(b, pw, ph)) {
-      free(rgba); // the frame is dropped: the region's pixels go with it
-      return 0;
-    }
-    b->vt->pass_begin(b, -1, pw, ph, 0);
-    if (!mt_draw_stage_picture(b)) {
-      // Every stage is with the presenter: no picture was made this frame, so the next one is
-      // painted whole rather than patched over a picture that missed this change.
-      mt_drop_stage_picture(b);
-      free(rgba); // the frame is dropped: the region's pixels go with it
-      return 0;
-    }
-  } else {
-    cur = g_pic_cur;
-    next = cur == 0 ? 1 : 0;
-    b->vt->pass_begin(b, g_pic_tex[next], pw, ph, 0);
-    CompMatrix identity = comp_matrix_identity();
-    b->vt->draw_quad(b, g_pic_tex[cur], (CompRect){0, 0, pw, ph}, &identity, 1.0f, NULL, 0.0f);
-  }
   if (rgba != NULL) {
     if (g_patch_tex < 0 || g_patch_w != region.w || g_patch_h != region.h) {
       if (g_patch_tex >= 0) b->vt->tex_destroy(b, g_patch_tex);
@@ -14446,10 +14428,6 @@ static int composite_damaged_into(CompBackend *b, int target, double scale, int 
     free(rgba);
   }
   b->vt->present(b);
-  if (!staged) {
-    win_pic_show(b, target, g_pic_tex[next], pw, ph);
-    g_pic_cur = next;
-  }
   if (g_win_stats) {
     fprintf(stderr, "native: composite damage region=%d,%d %dx%d rasterms=%g rects=%d\n",
             region.x, region.y, region.w, region.h, raster_ms, g_damage_count);

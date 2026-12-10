@@ -515,6 +515,8 @@ export function devHostSource(dir: string): string {
     // identity are here for every page, so a fetch in the island carries cookies like a build.
     `import ${JSON.stringify(join(RUNTIME, "net-all.ts").split("\\").join("/"))};`,
     `import ${JSON.stringify(join(RUNTIME, "storage-install.ts").split("\\").join("/"))};`,
+    // Dev reflects like a build that can reflect: the window carries its own properties.
+    `import ${JSON.stringify(join(RUNTIME, "window-own.ts").split("\\").join("/"))};`,
     'const loader = requireModule("./island-loader.mjs");',
     "loader.installGlobals();",
     "onScripts(loader);",

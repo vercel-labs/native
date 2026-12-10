@@ -1560,6 +1560,18 @@ const VAR_FUNCTION_AT_SITE = /(var|function)(?:\s*\*)?\s+([A-Za-z_$][\w$]*)/y;
 export function topLevelDeclarations(text: string): Set<string> {
   const names = new Set<string>();
   let depth = 0;
+  // Where the last significant token left the scan, so a `/` opens a pattern only where a value
+  // can begin: a grammar's regex may hold `{`, `}` or `;`, which would otherwise move the depth
+  // and hide every declaration after it (webidl2's parser does).
+  let prev = "";
+  let prevWord = "";
+  const regexAllowed = (): boolean =>
+    prev === "" || "([{,;:=!&|?+-*%^~<>".includes(prev) ||
+    /^(return|typeof|case|in|of|delete|void|throw|new|do|else|yield|await|instanceof)$/.test(prevWord);
+  const literal = (): void => {
+    prev = "w";
+    prevWord = "";
+  };
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
     if (c === "/" && text[i + 1] === "/") {
@@ -1572,26 +1584,57 @@ export function topLevelDeclarations(text: string): Set<string> {
       i = end < 0 ? text.length : end + 1;
       continue;
     }
+    if (c === "/" && regexAllowed()) {
+      i = regexLiteralEnd(text, i);
+      literal();
+      continue;
+    }
     if (c === '"' || c === "'" || c === "`") {
       let j = i + 1;
       while (j < text.length && text[j] !== c) j += text[j] === "\\" ? 2 : 1;
       i = j;
+      literal();
+      continue;
+    }
+    if ((c === "+" && text[i + 1] === "+") || (c === "-" && text[i + 1] === "-")) {
+      // An increment or decrement leaves a value where a value can stand, so a `/` after it
+      // divides (`a++ / b`) instead of opening a pattern that would swallow what follows.
+      i++;
+      literal();
       continue;
     }
     if (c === "{" || c === "(" || c === "[") {
       depth++;
+      prev = c;
+      prevWord = "";
       continue;
     }
     if (c === "}" || c === ")" || c === "]") {
       depth--;
+      prev = c;
+      prevWord = "";
       continue;
     }
-    if (depth !== 0 || !isNameStart(c) || (i > 0 && isNameChar(text[i - 1]))) continue;
-    DECL_AT_SITE.lastIndex = i;
-    const m = DECL_AT_SITE.exec(text);
-    if (m !== null && (i === 0 || !isNameCharOrDot(text[i - 1]))) {
-      names.add(m[2]);
-      i += m[0].length - 1;
+    if (depth === 0 && isNameStart(c) && (i === 0 || !isNameChar(text[i - 1]))) {
+      DECL_AT_SITE.lastIndex = i;
+      const m = DECL_AT_SITE.exec(text);
+      if (m !== null && (i === 0 || !isNameCharOrDot(text[i - 1]))) {
+        names.add(m[2]);
+        i += m[0].length - 1;
+        literal();
+        continue;
+      }
+      // The word still decides whether a regex may follow it (`return /x/`).
+      let j = i + 1;
+      while (j < text.length && isNameChar(text[j])) j++;
+      prevWord = text.slice(i, j);
+      prev = "w";
+      i = j - 1;
+      continue;
+    }
+    if (!/\s/.test(c)) {
+      prev = c;
+      if (!isNameChar(c)) prevWord = "";
     }
   }
   return names;
