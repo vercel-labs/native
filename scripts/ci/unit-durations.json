@@ -350,6 +350,7 @@
     "woff-face.ts": 131,
     "worker.ts": 143,
     "wpt-actions.ts": 272,
+    "wpt-canvas.ts": 220,
     "wpt-compile-failure.ts": 185,
     "wpt-settle.ts": 228,
     "wpt-startup-crash.ts": 220,
