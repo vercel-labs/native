@@ -1294,6 +1294,8 @@ function typesSpecifier(fromDir: string, types: string): string {
 
 /** A URL a script hands fetch() as a string literal, whose file the build can find. */
 const FETCH_LITERAL = /\bfetch\s*\(\s*(["'])([^"'\n]+)\1/g;
+/** A source a script hands the Audio constructor, which loads it the way a fetch would. */
+const AUDIO_LITERAL = /(?<![.\w$])(?:new\s+)?(?:(?:window|self|globalThis)\s*\.\s*)?Audio\s*\(\s*(["'])([^"'\n]+)\1/g;
 
 /** The path a page-relative URL names, with "." and ".." resolved and ".." stopping at the
  *  page's directory, as the runtime resolves a fetch URL (see runtime/fetch.ts). */
@@ -1318,20 +1320,22 @@ function decodeUrlPath(path: string): string {
 
 /**
  * Collects the files the app's scripts load and the build can see: a literal URL passed to
- * fetch(), and an import of a file that isn't a module (a JSON table, a binary). The runtime
- * resolves a fetch URL against the page's directory, so the build does too, whatever directory
- * the script sits in. A URL that names nothing is left alone: it fails at runtime as it did
- * before, which is how a page that expects a failed fetch keeps working.
+ * fetch() or to the Audio constructor, and an import of a file that isn't a module (a JSON table,
+ * a binary). The runtime resolves a fetch URL against the page's directory, so the build does
+ * too, whatever directory the script sits in. A URL that names nothing is left alone: it fails at
+ * runtime as it did before, which is how a page that expects a failed fetch keeps working.
  */
-function collectScriptAssets(appDir: string, bundle: AssetBundle,
+export function collectScriptAssets(appDir: string, bundle: AssetBundle,
   sources: Iterable<{ path: string; text: string }> = appSources(appDir)): void {
   for (const { path, text } of sources) {
-    for (const m of text.matchAll(FETCH_LITERAL)) {
-      const url = m[2];
-      const clean = url.split(/[?#]/)[0];
-      if (clean === "" || clean.startsWith("//") || /^[a-z][a-z0-9+.-]*:/i.test(clean)) continue;
-      const target = join(appDir, normalizeUrlPath(decodeUrlPath(clean)));
-      if (existsSync(target) && statSync(target).isFile()) bundle.add(target);
+    for (const pattern of [FETCH_LITERAL, AUDIO_LITERAL]) {
+      for (const m of text.matchAll(pattern)) {
+        const url = m[2];
+        const clean = url.split(/[?#]/)[0];
+        if (clean === "" || clean.startsWith("//") || /^[a-z][a-z0-9+.-]*:/i.test(clean)) continue;
+        const target = join(appDir, normalizeUrlPath(decodeUrlPath(clean)));
+        if (existsSync(target) && statSync(target).isFile()) bundle.add(target);
+      }
     }
     for (const m of text.matchAll(SPECIFIER)) {
       if (inComment(text, m.index ?? 0)) continue;
@@ -3111,6 +3115,10 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
     // element needs the file reader or the program could reach a global the name scan can't see.
     // Registering first is what keeps such a program seeing the APIs a browser would give it.
     ...(allNetwork ? [`import ${JSON.stringify(importPath(buildDir, join(RUNTIME, "net-all.ts")))};`] : []),
+    // The page's window has Audio when a media element is there or the program could reach a
+    // global by name the scan can't see. A script's own `new Audio(...)` links this module by
+    // naming it, so the plain app that does neither links nothing here.
+    ...(allNetwork ? [`import ${JSON.stringify(importPath(buildDir, join(RUNTIME, "audio-ctor.ts")))};`] : []),
     `import "./boot.ts";`,
     ...entryImports,
     `import { document } from ${JSON.stringify(importPath(buildDir, join(RUNTIME, "dom.ts")))};`,

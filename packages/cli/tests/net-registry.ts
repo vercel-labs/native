@@ -175,21 +175,46 @@ video.onerror = () => log("video rejected");
 video.onloadeddata = () => log("video loaded");
 video.src = "concat:http://127.0.0.1/x";
 document.body.appendChild(video);
-let audioType = "missing";
-try {
-  const audio = new Audio();
-  audioType = typeof audio;
-} catch (e) {
-  audioType = "missing";
-}
-log("audio " + audioType);
+const audio = new Audio();
+log("audio " + (audio instanceof HTMLAudioElement) + " " + audio.preload + " " + audio.isConnected + " " + (audio.src === ""));
+log("audio proto " + (Object.getPrototypeOf(audio) === (HTMLAudioElement as any).prototype));
+const withUrl = new Audio("tone.wav");
+log("audio src " + withUrl.src + " " + withUrl.isConnected);
+const ctor = Audio as any;
+const Alias = Audio;
+const aliased = new Alias("alias.wav");
+log("audio alias " + (aliased instanceof HTMLAudioElement) + " " + aliased.src);
+const reflected = Reflect.construct(Audio, ["reflect.wav"]);
+log("audio reflect " + (reflected instanceof HTMLAudioElement) + " " + reflected.src);
+const called = Audio("call.wav");
+log("audio call " + (called instanceof HTMLAudioElement) + " " + called.src);
+const fromWindow = new window.Audio("window.wav");
+log("audio window new " + (fromWindow instanceof HTMLAudioElement) + " " + fromWindow.src);
+const iface = HTMLAudioElement as any;
+const desc = Object.getOwnPropertyDescriptor(window, "Audio");
+const ctorDesc: any = Object.getOwnPropertyDescriptor(ctor, "prototype");
+const ifaceDesc: any = Object.getOwnPropertyDescriptor(iface, "prototype");
+log("audio global " + typeof Audio + " " + ctor.length + " " + ctor.name);
+log("audio window " + (window.Audio === Audio) + " " + (desc !== undefined && !desc.enumerable));
+log("audio identity " + (ctorDesc !== undefined && ifaceDesc !== undefined && ctorDesc.value === ifaceDesc.value));
+document.body.appendChild(audio);
+log("audio attached " + audio.isConnected);
 `);
 const createdOut = run(createdMedia);
 check("a script-created video rejects a non-file source", createdOut.includes("video rejected") && !createdOut.includes("video loaded"), createdOut.join(" | "));
-// The audio line is asserted now: the bare Audio constructor is not provided by the runtime yet,
-// so the app records "missing" instead of crashing (reported separately).
-const audioLine = createdOut.find((line) => line.startsWith("audio ")) ?? "";
-check("the created-media app reaches its audio line", audioLine !== "", createdOut.join(" | "));
+check("new Audio() is a detached, playable element", createdOut.includes("audio true auto false true"), createdOut.join(" | "));
+check("a new Audio() carries HTMLAudioElement's prototype", createdOut.includes("audio proto true"), createdOut.join(" | "));
+check("new Audio(url) sets the source and stays detached", createdOut.includes("audio src tone.wav false"), createdOut.join(" | "));
+check("an alias and Reflect.construct make elements", createdOut.includes("audio alias true alias.wav") && createdOut.includes("audio reflect true reflect.wav"), createdOut.join(" | "));
+check("Audio is callable without new", createdOut.includes("audio call true call.wav"), createdOut.join(" | "));
+check("new window.Audio(url) makes an element", createdOut.includes("audio window new true window.wav"), createdOut.join(" | "));
+check("the element attaches like any node", createdOut.includes("audio attached true"), createdOut.join(" | "));
+check("Audio has Chrome's constructor shape", createdOut.includes("audio global function 0 Audio"), createdOut.join(" | "));
+check("window.Audio is the same non-enumerable constructor", createdOut.includes("audio window true true"), createdOut.join(" | "));
+// Pending: assigning an ordinary function's prototype needs a scriptc change, and until it lands
+// Audio.prototype is the function's own object rather than HTMLAudioElement.prototype.
+const identity = createdOut.includes("audio identity true");
+console.log(`${identity ? "ok  " : "pend"} Audio.prototype === HTMLAudioElement.prototype${identity ? "" : " — pending scriptc function prototype assignment"}`);
 const hasFetchEarly = (path: string): boolean => readFileSync(path).includes(Buffer.from("Failed to fetch"));
 check("a page that creates media links the fetch module", hasFetchEarly(createdMedia));
 
