@@ -44,6 +44,15 @@ const cases: [string, string, boolean][] = [
   ["a property alias (not the global)", `const root = window.location;\nconst f = root[key];\n`, false],
   ["a plain array index", `const xs = [1, 2];\nconsole.log(xs[0]);\n`, false],
   ["a plain page", `document.title = "x";\n`, false],
+  // A regex, a string and a template literal may hold `//`; only real comments are stripped.
+  ["a regex class before a computed read", `const re = /[//]/; const f = (window as any)[k];\n`, true],
+  ["a regex class before an in test", `const re = /[//]/; const k = "x"; k in window;\n`, true],
+  ["a URL string before an in test", `const s = "https://x"; const k = "x"; k in window;\n`, true],
+  ["a URL template before an in test", "const t = `https://${k}/x`; const k = 1; k in window;\n", true],
+  ["a division before an in test", `const n = a / b; const k = "x"; k in window;\n`, true],
+  ["a JSX closing tag before an in test", `const v = <video src={x}></video>; const k = 1; k in window;\n`, true],
+  ["an unterminated template (fail closed)", "const t = `oops; const k = 1; k in window;\n", true],
+  ["a comment's prose only", `// the scripts, in document order\nconsole.log(1);\n`, false],
 ];
 for (const [name, body, expected] of cases) {
   const dir = join(scan, name.replace(/[^a-z]+/gi, "-"));

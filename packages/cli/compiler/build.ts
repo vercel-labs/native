@@ -2348,46 +2348,166 @@ export function openApp(input: string, bundled = false): AppBuild {
 }
 
 
-/** A script's text without its comments. The scans look for code, and a comment that says a
- *  classic bundle holds the scripts "in document order" is not a feature test. String literals are
- *  kept as they are. */
+/** The end of a string literal that starts at `i`: the index after its closing quote. Throws on a
+ *  literal that never closes, which makes the caller keep the whole text (fail closed). */
+function stringLiteralEnd(text: string, i: number): number {
+  const quote = text.charAt(i);
+  let j = i + 1;
+  while (j < text.length) {
+    const ch = text.charAt(j);
+    if (ch === "\\") { j += 2; continue; }
+    if (ch === quote) return j + 1;
+    if (ch === "\n" && quote !== "`") break;
+    j++;
+  }
+  throw new Error("unterminated string");
+}
+
+/** The end of a template literal that starts at `i`, with `${…}` expressions and nested
+ *  templates skipped. Throws when it never closes. */
+function templateLiteralEnd(text: string, i: number): number {
+  let j = i + 1;
+  while (j < text.length) {
+    const ch = text.charAt(j);
+    if (ch === "\\") { j += 2; continue; }
+    if (ch === "`") return j + 1;
+    if (ch === "$" && text.charAt(j + 1) === "{") { j = templateExpressionEnd(text, j + 2); continue; }
+    j++;
+  }
+  throw new Error("unterminated template");
+}
+
+/** The index after the `}` that closes a template's `${` expression. */
+function templateExpressionEnd(text: string, j: number): number {
+  let depth = 1;
+  while (j < text.length) {
+    const ch = text.charAt(j);
+    if (ch === "'" || ch === '"') { j = stringLiteralEnd(text, j); continue; }
+    if (ch === "`") { j = templateLiteralEnd(text, j); continue; }
+    if (ch === "/" && text.charAt(j + 1) === "/") { while (j < text.length && text.charAt(j) !== "\n") j++; continue; }
+    if (ch === "/" && text.charAt(j + 1) === "*") {
+      j += 2;
+      while (j < text.length && !(text.charAt(j) === "*" && text.charAt(j + 1) === "/")) j++;
+      if (j >= text.length) throw new Error("unterminated comment");
+      j += 2;
+      continue;
+    }
+    if (ch === "{") { depth++; j++; continue; }
+    if (ch === "}") { depth--; j++; if (depth === 0) return j; continue; }
+    j++;
+  }
+  throw new Error("unterminated template expression");
+}
+
+/** The end of a regular expression literal that starts at `i`, or null when the slashes are a
+ *  division instead. Character classes are followed, so a `/` inside `[…]` doesn't close it. */
+function regexLiteralEnd(text: string, i: number): number | null {
+  let j = i + 1;
+  let inClass = false;
+  while (j < text.length) {
+    const ch = text.charAt(j);
+    if (ch === "\\") { j += 2; continue; }
+    if (ch === "\n") return null;
+    if (ch === "[") { inClass = true; j++; continue; }
+    if (ch === "]") { inClass = false; j++; continue; }
+    if (ch === "/" && !inClass) {
+      j++;
+      while (j < text.length && /[a-z]/i.test(text.charAt(j))) j++;
+      return j;
+    }
+    j++;
+  }
+  return null;
+}
+
+/** Keywords after which an expression — and so a regular expression literal — may start. */
+const EXPRESSION_KEYWORDS = new Set(["await", "case", "delete", "do", "else", "in", "instanceof", "new", "of", "return", "throw", "typeof", "void", "yield"]);
+
+/** The text without its comments: a small tokenizer, not a regex. String, template and regular
+ *  expression literals are copied whole, so a `//` inside one is not a comment (a URL in a string,
+ *  `/[//]/`, a `https://` template). When the text can't be tokenized — an unterminated literal or
+ *  block comment — the original text is returned, so the scan sees more rather than less: it fails
+ *  closed. */
 function withoutComments(text: string): string {
   let out = "";
   let i = 0;
-  while (i < text.length) {
-    const ch = text.charAt(i);
-    if (ch === '"' || ch === "'" || ch === "`") {
-      const quote = ch;
+  let expectExpression = true;
+  const braces: boolean[] = [];
+  try {
+    while (i < text.length) {
+      const ch = text.charAt(i);
+      if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") { out += ch; i++; continue; }
+      if (ch === "/" && text.charAt(i + 1) === "/") { while (i < text.length && text.charAt(i) !== "\n") i++; continue; }
+      if (ch === "/" && text.charAt(i + 1) === "*") {
+        i += 2;
+        while (i < text.length && !(text.charAt(i) === "*" && text.charAt(i + 1) === "/")) i++;
+        if (i >= text.length) throw new Error("unterminated comment");
+        i += 2;
+        continue;
+      }
+      // A regex literal where an expression may start; `</` (a JSX closing tag) is not one.
+      if (ch === "/" && expectExpression && text.charAt(i - 1) !== "<") {
+        const end = regexLiteralEnd(text, i);
+        if (end !== null) { out += text.slice(i, end); i = end; expectExpression = false; continue; }
+      }
+      if (ch === "'" || ch === '"') {
+        const end = stringLiteralEnd(text, i);
+        out += text.slice(i, end);
+        i = end;
+        expectExpression = false;
+        continue;
+      }
+      if (ch === "`") {
+        const end = templateLiteralEnd(text, i);
+        out += text.slice(i, end);
+        i = end;
+        expectExpression = false;
+        continue;
+      }
+      if (/[A-Za-z_$]/.test(ch)) {
+        const word = /^[A-Za-z_$][\w$]*/.exec(text.slice(i)) as RegExpExecArray;
+        out += word[0];
+        i += word[0].length;
+        expectExpression = EXPRESSION_KEYWORDS.has(word[0]);
+        continue;
+      }
+      if (/[0-9]/.test(ch)) {
+        const number = /^[0-9][\w.]*/.exec(text.slice(i)) as RegExpExecArray;
+        out += number[0];
+        i += number[0].length;
+        expectExpression = false;
+        continue;
+      }
+      if (ch === "{") { braces.push(!expectExpression); out += ch; i++; expectExpression = true; continue; }
+      if (ch === "}") {
+        const block = braces.length === 0 ? true : braces.pop() === true;
+        out += ch;
+        i++;
+        expectExpression = block;
+        continue;
+      }
+      if (ch === ")" || ch === "]" || ch === ".") { out += ch; i++; expectExpression = false; continue; }
+      if ((ch === "+" || ch === "-") && text.charAt(i + 1) === ch) {
+        out += ch + ch;
+        i += 2;
+        expectExpression = false;
+        continue;
+      }
       out += ch;
       i++;
-      while (i < text.length) {
-        const c = text.charAt(i);
-        out += c;
-        i++;
-        if (c === "\\") { if (i < text.length) { out += text.charAt(i); i++; } continue; }
-        if (c === quote) break;
-      }
-      continue;
+      expectExpression = true;
     }
-    if (ch === "/" && text.charAt(i + 1) === "/") {
-      while (i < text.length && text.charAt(i) !== "\n") i++;
-      continue;
-    }
-    if (ch === "/" && text.charAt(i + 1) === "*") {
-      i += 2;
-      while (i < text.length && !(text.charAt(i) === "*" && text.charAt(i + 1) === "/")) i++;
-      i += 2;
-      continue;
-    }
-    out += ch;
-    i++;
+  } catch (e) {
+    return text;
   }
   return out;
 }
 
 /** The scripts of the build: the app's copies, a package's copies, the page's classic bundle, its
  *  inline scripts and its generated handler file. All of them run and can reach a global, so all
- *  of them are scanned; declarations are skipped (they describe no runtime access). */
+ *  of them are scanned; declarations are skipped (they describe no runtime access). The text is
+ *  raw here: computed reads are looked for in the code as written, comments included, so a
+ *  tokenizer mistake can only add links, never hide one. */
 function programTexts(srcDir: string, out: string[] = []): string[] {
   let entries;
   try {
@@ -2404,7 +2524,7 @@ function programTexts(srcDir: string, out: string[] = []): string[] {
     if (/\.d\.[cm]?ts$/.test(entry.name) || entry.name === "package.json") continue;
     if (!/\.(?:[cm]?[jt]sx?|json)$/.test(entry.name)) continue;
     try {
-      out.push(withoutComments(readFileSync(path, "utf8")));
+      out.push(readFileSync(path, "utf8"));
     } catch {
       // A file that vanished contributes nothing.
     }
@@ -2565,9 +2685,13 @@ export function programReachesGlobalsDynamically(srcDir: string): boolean {
   const names = [...GLOBAL_OBJECTS, ...globalAliasNames(texts)];
   const escaped = names.map((name) => name.replace(/[$]/g, "\\$&")).join("|");
   const generated = /\b(?:eval|Function)\s*\(/;
-  const inTest = new RegExp(`\\bin\\s+(?:${escaped})\\b`);
+  // A quoted name is the feature-detection form; the broad form (any identifier) is matched only
+  // in comment-free text, so a comment's prose ("in document order") is not a test. A computed
+  // read is looked for in the raw text: comment stripping can never hide one.
+  const quotedInTest = new RegExp(`["'][^"'\\n]*["']\\s+in\\s+(?:${escaped})\\b`);
+  const broadInTest = new RegExp(`\\bin\\s+(?:${escaped})\\b`);
   for (const text of texts) {
-    if (generated.test(text) || inTest.test(text)) return true;
+    if (generated.test(text) || quotedInTest.test(text) || broadInTest.test(withoutComments(text))) return true;
     for (const name of names) if (readsComputed(text, name)) return true;
   }
   return false;
