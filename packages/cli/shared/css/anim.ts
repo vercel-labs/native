@@ -531,6 +531,12 @@ export function valueList(p: number, v: number, u: number): number[] {
     const row = animRows.row(v);
     if (row !== null && row.length > 0) return copyOf(row);
   }
+  // A timing function is a row in the timing-function table, and its initial value is a curve
+  // like any other, so the initial list carries the row id of the ease row: a bare TF_EASE kind
+  // here would be read as row 1, which is whatever curve the page registered first.
+  if (p === P.P_TRANSITION_TIMING_FUNCTION || p === P.P_ANIMATION_TIMING_FUNCTION) {
+    return [animRows.register([P.TF_EASE])];
+  }
   const one: number[] = [initialItem(p)];
   return one;
 }

@@ -8,9 +8,10 @@
 // the host is built with zig as well, for the target that link names.
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, statSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
+import { clearToolOutput, ensureBuildRoot, writeBuildFile } from "./build-dir.ts";
 
 export const MACOS = process.platform === "darwin";
 export const WINDOWS = process.platform === "win32";
@@ -42,9 +43,9 @@ export function hostSource(hostDir: string, platform: NodeJS.Platform = process.
 export const HOST_COMMON_SOURCES = ["audio.c", "audio-decode.c", "stb_vorbis_impl.c", "svg-filter.c"];
 
 /**
- * The compositor's shared core and the D3D11 backend, for a Windows target. macOS and Linux
- * include the core into their own host source; Windows compiles it into objects of its own, since
- * its host is C++ and the core is C.
+ * The compositor's shared core and its C++ backends (D3D11 today, D3D12 as the GPU rasterizer
+ * lands), for a Windows target. macOS and Linux include the core into their own host source;
+ * Windows compiles it into objects of its own, since its host is C++ and the core is C.
  */
 export const WINDOWS_COMPOSITOR_SOURCES = [
   "compositor/compositor.c",
@@ -54,12 +55,35 @@ export const WINDOWS_COMPOSITOR_SOURCES = [
   "compositor/d3d11.cpp",
 ];
 
+/** The Wayland window layer and its checked-in protocol glue, for a Linux target. It is a
+ *  separate translation unit so a headless or X11 build never pulls the Wayland code in. */
+export const LINUX_WINDOW_SOURCES = [
+  "linux_window.c",
+  "linux_window_backend.c",
+  "linux_window_x11.c",
+  "linux_wayland.c",
+  "clipboard_transfer.c",
+  "vendor/xcb/xcb_dyn.c",
+  "vendor/wayland/wayland_dyn.c",
+  "vendor/wayland/wayland-client-protocol.c",
+  "vendor/wayland/xdg-shell-client-protocol.c",
+  "vendor/wayland/xdg-decoration-unstable-v1-client-protocol.c",
+  "vendor/wayland/fractional-scale-v1-client-protocol.c",
+  "vendor/wayland/viewporter-client-protocol.c",
+  "vendor/wayland/presentation-time-client-protocol.c",
+  "vendor/wayland/text-input-unstable-v3-client-protocol.c",
+  "vendor/wayland/cursor-shape-v1-client-protocol.c",
+  "vendor/wayland/tablet-v2-client-protocol.c",
+];
+
 /** Every source a build compiles into the host, the platform's own first. */
 export function hostSources(hostDir: string, platform: NodeJS.Platform = process.platform,
                              target = buildTarget()): string[] {
   const sources = [hostSource(hostDir, platform, target), ...HOST_COMMON_SOURCES.map((name) => join(hostDir, name))];
   if (buildingWindows(platform, target)) {
     for (const name of WINDOWS_COMPOSITOR_SOURCES) sources.push(join(hostDir, name));
+  } else if (platform !== "darwin") {
+    for (const name of LINUX_WINDOW_SOURCES) sources.push(join(hostDir, name));
   }
   return sources;
 }
@@ -91,7 +115,15 @@ export function hostSourceDigest(source: string): string {
 export function windowsSqliteImportLibrary(hostDir: string, buildDir: string): string {
   const def = join(hostDir, "vendor", "winsqlite3.def");
   const lib = join(buildDir, "winsqlite3.a");
-  if (existsSync(lib) && statSync(lib).mtimeMs >= statSync(def).mtimeMs) return lib;
+  // Only a regular file of this build's own is reused: a link planted at the name is removed
+  // itself below, so dlltool writes a file rather than through it.
+  try {
+    const held = lstatSync(lib);
+    if (held.isFile() && held.mtimeMs >= statSync(def).mtimeMs) return lib;
+  } catch {
+    // Nothing usable is there yet; the import library is made below.
+  }
+  clearToolOutput(buildDir, lib);
   const made = spawnSync("zig", ["dlltool", "-d", def, "-l", lib]);
   if (made.error !== undefined || made.status !== 0 || !existsSync(lib)) {
     const why = made.error !== undefined ? made.error.message : `zig dlltool exited ${made.status}`;
@@ -100,9 +132,9 @@ export function windowsSqliteImportLibrary(hostDir: string, buildDir: string): s
   return lib;
 }
 
-/** Whether a host source is the compositor's C++ backend, which needs the C++ toolchain. */
+/** Whether a host source is one of the compositor's C++ backends, which need the C++ toolchain. */
 export function isCompositorBackend(hostSrc: string): boolean {
-  return /compositor[\\/]d3d11\.cpp$/.test(hostSrc);
+  return /compositor[\\/][^\\/]+\.cpp$/.test(hostSrc);
 }
 
 /** The compiler and flags for the compositor's C++ backend: the same toolchain the Windows host
@@ -310,6 +342,9 @@ function inlineLocalIncludes(source: string, dir: string): string {
 export function prepareMetalShaders(hostDir: string, buildDir: string,
                                     platform: NodeJS.Platform = process.platform): MetalShaders | null {
   if (platform !== "darwin") return null;
+  // The objects directory is a cache's own and a fresh cache has none: it is made here, and a
+  // link planted at its name is refused rather than written through.
+  ensureBuildRoot(buildDir);
   const shaderPath = join(hostDir, "compositor", "shaders.metal");
   const source = inlineLocalIncludes(readFileSync(shaderPath, "utf8"), join(hostDir, "compositor"));
   const helperPath = join(hostDir, "compositor", "capture-shaders.m");
@@ -339,24 +374,28 @@ export function prepareMetalShaders(hostDir: string, buildDir: string,
       note: precompiled ? "" : "no Metal toolchain was available, so the compositor's shaders were not precompiled",
     };
   }
-  mkdirSync(buildDir, { recursive: true });
   // Both compilers get this file: its includes are already inlined, so a header the build did not
   // precompile still compiles at launch from the source string the header carries.
   const compiledShaderPath = join(buildDir, "shaders-inlined.metal");
-  writeFileSync(compiledShaderPath, source);
+  writeBuildFile(buildDir, compiledShaderPath, source);
   let bytes: Buffer | null = null;
   let note = "";
   if (tools) {
     const air = join(buildDir, "native-metal-shaders.air");
+    // The toolchain writes each output: a link or a directory planted at its name is removed
+    // first, so it writes a file of its own.
+    clearToolOutput(buildDir, air);
     const compiled = spawnSync("xcrun", ["--sdk", "macosx", "metal", ...METAL_TOOLCHAIN_FLAGS, "-c", compiledShaderPath, "-o", air],
                                 { encoding: "utf8" });
     // `metallib` links the AIR the compile step wrote and takes no deployment-target flag: the
     // target is recorded in the AIR by `metal -mmacosx-version-min=14.0` above. The clang-style
     // flag is not a metallib option, and passing it makes the link fail (which would drop this
     // build to the capture path and lose the macOS 14-targeted library).
-    const linked = compiled.status === 0 && !compiled.error
-      ? spawnSync("xcrun", ["--sdk", "macosx", "metallib", air, "-o", metallibPath], { encoding: "utf8" })
-      : compiled;
+    let linked = compiled;
+    if (compiled.status === 0 && !compiled.error) {
+      clearToolOutput(buildDir, metallibPath);
+      linked = spawnSync("xcrun", ["--sdk", "macosx", "metallib", air, "-o", metallibPath], { encoding: "utf8" });
+    }
     if (compiled.status === 0 && linked.status === 0 && !linked.error && existsSync(metallibPath)) {
       const built = readFileSync(metallibPath);
       if (metallibTooNew(built)) {
@@ -374,9 +413,11 @@ export function prepareMetalShaders(hostDir: string, buildDir: string,
     // The Metal compiler is part of every Mac even where its command line tools are not. A small
     // helper compiles the source with it and takes the AIR metallib it writes.
     const helperBin = join(buildDir, "capture-shaders");
+    clearToolOutput(buildDir, helperBin);
     const helper = spawnSync("clang", ["-fobjc-arc", "-O2", "-Wall", "-framework", "Metal", "-framework", "Foundation",
                                        helperPath, "-o", helperBin], { encoding: "utf8" });
     if (helper.status === 0 && !helper.error) {
+      clearToolOutput(buildDir, metallibPath);
       const captured = spawnSync(helperBin, [compiledShaderPath, metallibPath], { encoding: "utf8" });
       if (captured.status === 0 && !captured.error && existsSync(metallibPath)) {
         const capturedBytes = readFileSync(metallibPath);
@@ -398,8 +439,8 @@ export function prepareMetalShaders(hostDir: string, buildDir: string,
     }
   }
   const header = shaderHeader(bytes, source);
-  writeFileSync(headerPath, header);
-  writeFileSync(keyPath, key);
+  writeBuildFile(buildDir, headerPath, header);
+  writeBuildFile(buildDir, keyPath, key);
   return {
     header,
     key: createHash("sha256").update(key).update(header).digest("hex"),
@@ -408,15 +449,25 @@ export function prepareMetalShaders(hostDir: string, buildDir: string,
   };
 }
 
+/** Extra flags a test build adds to every host compile or link, from NATIVE_HOST_CFLAGS and
+ *  NATIVE_HOST_LDFLAGS (space separated). A sanitizer test sets them; a normal build leaves them
+ *  unset, so the shipped host is compiled exactly as before. */
+function hostExtraFlags(name: string): string[] {
+  const raw = process.env[name];
+  if (raw === undefined) return [];
+  return raw.trim().split(/\s+/).filter(Boolean);
+}
+
 /** The compiler and flags that build the host source. `includeDirs` are searched before the
  *  source's own directory, which is how the generated shader header reaches the macOS host. */
 export function hostCompileCommand(hostSrc: string, outObj: string, platform: NodeJS.Platform = process.platform,
                                    target = buildTarget(), includeDirs: string[] = []): { cc: string; args: string[] } {
   if (buildingWindows(platform, target)) return windowsHostCommand(hostSrc, outObj, target);
   if (platform === "darwin") {
-    return { cc: "clang", args: ["-c", "-O2", "-fobjc-arc", "-Wall", ...includeDirs.map((dir) => "-I" + dir), hostSrc, "-o", outObj] };
+    return { cc: "clang", args: ["-c", "-O2", "-fobjc-arc", "-Wall", ...hostExtraFlags("NATIVE_HOST_CFLAGS"),
+                                 ...includeDirs.map((dir) => "-I" + dir), hostSrc, "-o", outObj] };
   }
-  const flags: string[] = ["-c", "-O2", "-Wall"];
+  const flags: string[] = ["-c", "-O2", "-Wall", ...hostExtraFlags("NATIVE_HOST_CFLAGS")];
   // The video backend needs the FFmpeg headers from host/ffmpeg/prefix, which build.sh makes; a
   // tree without them still builds, with a video element that has no backend.
   const ffmpeg = join(dirname(hostSrc), "ffmpeg", "prefix");
@@ -440,9 +491,12 @@ export function hostCommonCompileCommand(hostSrc: string, outObj: string, hostDi
     const triple = gnu ? "x86_64-windows-gnu" : "x86_64-windows-msvc";
     return { cc: "zig", args: ["cc", "-target", triple, "-c", "-O2", "-Wall", "-std=gnu11", "-I", hostDir, hostSrc, "-o", outObj] };
   }
+  const vendorIncludes = MACOS || buildingWindows(platform, target)
+    ? []
+    : ["-I", join(hostDir, "vendor", "xcb"), "-I", join(hostDir, "vendor", "xkbcommon")];
   return {
     cc: MACOS ? "clang" : "cc",
-    args: ["-c", "-O2", "-Wall", "-std=gnu11", "-I", hostDir, hostSrc, "-o", outObj],
+    args: ["-c", "-O2", "-Wall", "-std=gnu11", ...hostExtraFlags("NATIVE_HOST_CFLAGS"), "-I", hostDir, ...vendorIncludes, hostSrc, "-o", outObj],
   };
 }
 
@@ -458,7 +512,11 @@ function windowsHostCommand(hostSrc: string, outObj: string, target: string | nu
   }
   const gnu = target === null || /-gnu$/.test(target);
   const triple = gnu ? "x86_64-windows-gnu" : "x86_64-windows-msvc";
-  return { cc: "zig", args: ["c++", "-target", triple, "-c", "-O2", "-Wall", "-fno-exceptions", "-fno-rtti", hostSrc, "-o", outObj] };
+  // MinGW-w64's d3d12.h must describe MSVC's hidden-pointer return for the COM methods that
+  // return a descriptor handle by value; every C++ host source is built with this so a compositor
+  // backend that includes the header never disagrees with the device's ABI.
+  return { cc: "zig", args: ["c++", "-target", triple, "-c", "-O2", "-Wall", "-fno-exceptions",
+                             "-fno-rtti", "-DWIDL_EXPLICIT_AGGREGATE_RETURNS", hostSrc, "-o", outObj] };
 }
 
 /** Points a manifest at the platform's libraries and frameworks. */
@@ -472,5 +530,5 @@ export function applyHostLink(manifest: { system_libraries?: string[]; framework
   }
   if (platform === "darwin") return;
   manifest.frameworks = [];
-  manifest.system_libraries = [...LINUX_HOST_LIBRARIES];
+  manifest.system_libraries = [...LINUX_HOST_LIBRARIES, ...hostExtraFlags("NATIVE_HOST_LDFLAGS")];
 }

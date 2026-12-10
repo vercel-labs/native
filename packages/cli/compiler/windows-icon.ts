@@ -6,8 +6,8 @@
 // apps with zig, and zig carries the resource compiler next to the linker.
 
 import { spawnSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { clearToolOutput, writeBuildFile } from "./build-dir.ts";
 import { readPng, resizePng, writePng, type Raster } from "./png.ts";
 
 /** The sizes a Windows app's .ico carries: the shell's small and large icons, and the large tile. */
@@ -51,9 +51,12 @@ export function windowsIconObject(buildDir: string, png: string): string | null 
     process.stderr.write(`native: the app icon '${png}' isn't a PNG this build can read; the executable has no icon\n`);
     return null;
   }
-  writeFileSync(join(buildDir, "app.ico"), icoOf(raster));
-  writeFileSync(join(buildDir, "app.rc"), `${APP_ICON_ID} ICON "app.ico"\n`);
   const object = join(buildDir, "app-icon.obj");
+  writeBuildFile(buildDir, join(buildDir, "app.ico"), icoOf(raster));
+  writeBuildFile(buildDir, join(buildDir, "app.rc"), `${APP_ICON_ID} ICON "app.ico"\n`);
+  // What a link at the object's name would hold is cleared first, so the resource compiler
+  // writes a file of its own.
+  clearToolOutput(buildDir, object);
   const r = spawnSync("zig", ["rc", "/:output-format", "coff", "/:target", "x64", "/fo", object, "app.rc"], {
     cwd: buildDir,
     encoding: "utf8",

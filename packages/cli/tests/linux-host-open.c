@@ -1,0 +1,47 @@
+// The app host's own window path, driven directly: host_open() must open the window through the
+// window layer's backend dispatcher. Run in an X11-only session it takes the X11 backend (its
+// NATIVE_SCALE reaches host_backing_scale); run in a Wayland-only session it takes the Wayland
+// backend (host_view_width is the compositor's configure). A host that opens one backend directly,
+// or only opens when Wayland is present, fails one of the two.
+//
+// Built by tests/linux-host-open.ts with the same host sources and libraries an app links, but
+// without the app runtime: this is the host's own entry point, not a page.
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+void host_open(double width, double height, const uint8_t *title, size_t title_len);
+int32_t host_poll(double timeout, void (*tick)(void));
+double host_view_width(void);
+double host_view_height(void);
+double host_backing_scale(void);
+void host_window_close(int32_t id);
+int linux_window_x11_available(void);
+
+int main(int argc, char **argv) {
+  const char *mode = argc > 1 ? argv[1] : "";
+  if (strcmp(mode, "x11") == 0 && !linux_window_x11_available()) {
+    printf("SKIP host-open x11 (the X11 libraries are not installed)\n");
+    return 0;
+  }
+  host_open(400, 300, (const uint8_t *)"host open", 9);
+  // A few short turns of the host loop: enough for the backend to deliver its configure. The
+  // timeout is in seconds, as the runtime's hostPoll takes it.
+  for (int i = 0; i < 20; i++) host_poll(0.01, NULL);
+  double width = host_view_width(), height = host_view_height();
+  double scale = host_backing_scale();
+  int ok;
+  if (strcmp(mode, "x11") == 0) {
+    // The X11 backend's scale comes from NATIVE_SCALE; without a window the host answers 1.
+    ok = scale > 2.4 && scale < 2.6;
+  } else {
+    // The Wayland compositor's configure is the window's size; a dispatcher that did not open
+    // the window leaves it at zero.
+    ok = width >= 399.0 && height >= 299.0;
+  }
+  printf("%s host-open %s size=%.0fx%.0f scale=%.3f\n", ok ? "PASS" : "FAIL", mode, width, height,
+         scale);
+  host_window_close(0);
+  return ok ? 0 : 1;
+}

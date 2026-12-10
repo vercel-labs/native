@@ -7,6 +7,7 @@ import { aspectRatio, aspectW, borderBottom, borderLeft, borderRight, borderTop,
 import { contentMinWidth, maxContentWidth } from "./text.ts";
 import { isRtl, isVerticalText, lineHeightPx, usedWritingMode } from "../style.ts";
 import { hasTransform, pageMatrix } from "../transform.ts";
+import { LAYER_FILTER, LAYER_TRANSFORM, willChangeBits } from "../layers.ts";
 import { mul } from "../../shared/css/transforms.ts";
 import type { Matrix } from "../../shared/css/transforms.ts";
 import { hasFilterContext } from "../filters.ts";
@@ -27,6 +28,18 @@ import { hasMask } from "../mask.ts";
  * clipped to a shape or masked (CSS Masking: clip-path and mask-image both make the box a
  * containing block for its out-of-flow descendants).
  */
+/**
+ * Whether a will-change of a containing-block property makes the box one now, before the property
+ * has a value (CSS Will Change 1, 2). The root element never becomes one this way, and transform
+ * only does on a box a transform applies to: a non-replaced inline box is not one.
+ */
+function willChangeContainingBlock(el: Node): boolean {
+  const bits = willChangeBits(el);
+  if (el === document.documentElement) return false;
+  if ((bits & LAYER_FILTER) !== 0) return true;
+  return (bits & LAYER_TRANSFORM) !== 0 && (display(el) !== P.D_INLINE || isReplaced(el));
+}
+
 export function containingBlock(el: Node): Node | null {
   // An element in the top layer sits in the viewport whatever its ancestors are: a transformed,
   // filtered, clipped or masked ancestor does not place it, as in a browser.
@@ -35,6 +48,7 @@ export function containingBlock(el: Node): Node | null {
   let a = el.parentElement;
   while (a !== null) {
     if (hasTransform(a) || hasFilterContext(a) || hasClipPath(a) || hasMask(a) ||
+      willChangeContainingBlock(a) ||
       a.sv[P.P_PERSPECTIVE] >= 0 || a.sv[P.P_BACKFACE_VISIBILITY] === P.BFV_HIDDEN ||
       (a.sv[P.P_CONTAIN] & P.CONTAIN_LAYOUT) !== 0) return a;
     if (!fixed && a.sv[P.P_POSITION] !== P.POS_STATIC) return a;
@@ -408,35 +422,34 @@ export function growTransformedOverflow(page: Node): void {
   // paints at, each through the transforms above it (exact: every box is transformed on its own),
   // and the bounding box of the subtree in the parent's coordinates, for the parent's own scroll
   // extents when the parent carries a transform of its own.
-  const walk = (el: Node, m: Matrix | null, ex: number, ey: number): number[] => {
-    let pageX = -Infinity;
-    let pageY = -Infinity;
-    const box = [Infinity, Infinity, -Infinity, -Infinity];
-    for (const c of allChildren(el)) {
-      if (display(c) === P.D_NONE) continue;
-      const cx = ex + c.x;
-      const cy = ey + c.y;
-      const own = hasTransform(c) ? pageMatrix(c, cx, cy) : null;
-      // The ancestors' transforms carry the box too: a translation inside a translated box
-      // paints at the sum of the two, so the reach is the composed matrix, outermost last.
-      const total = own === null ? m : m === null ? own : mul(own, m);
-      const under = walk(c, total, cx, cy);
-      if (under[0] === -Infinity && under[1] === -Infinity && under[4] === -Infinity) continue;
-      // A fixed box anchored to the viewport scrolls with nothing: nothing it paints reaches a
-      // box outside it. A transform, filter or container above it anchors it instead, and then
-      // it moves with the page and does pass its reach on.
-      if (isOutOfFlow(c) && c.sv[P.P_POSITION] === P.POS_FIXED && containingBlock(c) === null) continue;
-      // An out-of-flow box belongs to its containing block's scroll extents, not to the boxes
-      // between the two.
-      const cb = isOutOfFlow(c) ? containingBlock(c) : el;
-      if (cb !== el) {
-        route(cb, under);
-        continue;
-      }
-      if (under[0] > pageX) pageX = under[0];
-      if (under[1] > pageY) pageY = under[1];
-      unionInto(box, under);
-    }
+  // One frame of the walk, with what its box hands its parent and where in its children it is.
+  interface WalkFrame {
+    el: Node;
+    m: Matrix | null;
+    ex: number;
+    ey: number;
+    kids: Node[];
+    at: number;
+    pageX: number;
+    pageY: number;
+    box: number[];
+    // The child being walked: its origin, and the matrix it paints through.
+    cx: number;
+    cy: number;
+    total: Matrix | null;
+  }
+  // The walk is an explicit stack rather than a recursion, so a page that nests boxes deeply (a
+  // chain of a thousand translated boxes is a page anyone can write) lays out without growing
+  // the thread's own stack past its limit.
+  const stack: WalkFrame[] = [];
+  const begin = (el: Node, m: Matrix | null, ex: number, ey: number): WalkFrame => ({
+    el, m, ex, ey, kids: allChildren(el), at: 0, pageX: -Infinity, pageY: -Infinity,
+    box: [Infinity, Infinity, -Infinity, -Infinity], cx: 0, cy: 0, total: null,
+  });
+  const finish = (f: WalkFrame): number[] => {
+    const { el, m, ex, ey, box } = f;
+    let pageX = f.pageX;
+    let pageY = f.pageY;
     const arrived = pending.get(el);
     if (arrived !== undefined) {
       pending.delete(el);
@@ -482,7 +495,45 @@ export function growTransformedOverflow(page: Node): void {
     const out = own === null ? box : transformBox(own, box[0], box[1], box[2], box[3]);
     return [pageX, pageY, out[0], out[1], out[2], out[3]];
   };
-  walk(page, null, page.x, page.y);
+  stack.push(begin(page, null, page.x, page.y));
+  while (stack.length > 0) {
+    const f = stack[stack.length - 1];
+    if (f.at < f.kids.length) {
+      const c = f.kids[f.at++];
+      if (display(c) === P.D_NONE) continue;
+      const cx = f.ex + c.x;
+      const cy = f.ey + c.y;
+      const own = hasTransform(c) ? pageMatrix(c, cx, cy) : null;
+      // The ancestors' transforms carry the box too: a translation inside a translated box
+      // paints at the sum of the two, so the reach is the composed matrix, outermost last.
+      const total = own === null ? f.m : f.m === null ? own : mul(own, f.m);
+      f.cx = cx;
+      f.cy = cy;
+      f.total = total;
+      stack.push(begin(c, total, cx, cy));
+      continue;
+    }
+    const under = finish(f);
+    stack.pop();
+    const parent = stack.length > 0 ? stack[stack.length - 1] : null;
+    if (parent === null) continue;
+    const c = f.el;
+    if (under[0] === -Infinity && under[1] === -Infinity && under[4] === -Infinity) continue;
+    // A fixed box anchored to the viewport scrolls with nothing: nothing it paints reaches a
+    // box outside it. A transform, filter or container above it anchors it instead, and then
+    // it moves with the page and does pass its reach on.
+    if (isOutOfFlow(c) && c.sv[P.P_POSITION] === P.POS_FIXED && containingBlock(c) === null) continue;
+    // An out-of-flow box belongs to its containing block's scroll extents, not to the boxes
+    // between the two.
+    const cb = isOutOfFlow(c) ? containingBlock(c) : parent.el;
+    if (cb !== parent.el) {
+      route(cb, under);
+      continue;
+    }
+    if (under[0] > parent.pageX) parent.pageX = under[0];
+    if (under[1] > parent.pageY) parent.pageY = under[1];
+    unionInto(parent.box, under);
+  }
 }
 
 /** Adds the box in `r`'s last four entries (or a child's `box`) to `into`. */
@@ -514,16 +565,23 @@ function transformBox(m: Matrix, x0: number, y0: number, x1: number, y1: number)
  * Undoes what the last pass added to the scroll extents. A box whose layout was reused still
  * carries it, and a translation that shrank since must not leave the larger extent behind.
  */
-function takeBackTransformGrowth(el: Node): void {
-  if (el.tW !== 0) {
-    el.naturalW -= el.tW;
-    el.tW = 0;
+function takeBackTransformGrowth(root: Node): void {
+  // An explicit stack, as the reach walk uses: a deeply nested page must not grow the thread's
+  // own stack to the depth of its boxes (see growTransformedOverflow).
+  const stack: Node[] = [root];
+  while (stack.length > 0) {
+    const el = stack.pop() as Node;
+    if (el.tW !== 0) {
+      el.naturalW -= el.tW;
+      el.tW = 0;
+    }
+    if (el.tH !== 0) {
+      el.naturalH -= el.tH;
+      el.tH = 0;
+    }
+    const kids = allChildren(el);
+    for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
   }
-  if (el.tH !== 0) {
-    el.naturalH -= el.tH;
-    el.tH = 0;
-  }
-  for (const c of allChildren(el)) takeBackTransformGrowth(c);
 }
 
 /**
@@ -629,10 +687,18 @@ function placeInFrame(el: Node, cbW: number, cbH: number, rl: boolean, rtlLine: 
 }
 
 /** Positions the out-of-flow boxes inside a subtree that has already been laid out. */
-export function placeNestedOutOfFlow(el: Node): void {
-  for (const c of boxKids(el)) {
-    if (display(c) === P.D_NONE) continue;
-    if (isOutOfFlow(c)) placeOutOfFlow(c);
-    else placeNestedOutOfFlow(c);
+export function placeNestedOutOfFlow(root: Node): void {
+  // Deep pages place their boxes walk by walk, not call by call: the children go on an explicit
+  // stack, in order.
+  const stack: Node[] = [root];
+  while (stack.length > 0) {
+    const el = stack.pop() as Node;
+    const kids = boxKids(el);
+    for (let i = kids.length - 1; i >= 0; i--) {
+      const c = kids[i];
+      if (display(c) === P.D_NONE) continue;
+      if (isOutOfFlow(c)) placeOutOfFlow(c);
+      else stack.push(c);
+    }
   }
 }

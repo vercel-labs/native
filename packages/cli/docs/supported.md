@@ -827,7 +827,11 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   `lineWidth`, `lineCap`, `lineJoin`, `setLineDash`/`getLineDash` and `lineDashOffset` (an odd pattern is
   repeated so it has no seam, a list with a negative or non-finite length leaves the pattern as it was, an
   all-zero pattern strokes solid, a value that can't be a sequence is a `TypeError`, and the dash is part of
-  `save()`/`restore()`), `fillText`/`strokeText` with `font`, `textAlign` and `textBaseline`,
+  `save()`/`restore()`), `fillText`/`strokeText` with `font` (the CSS shorthand:
+  style, weight, size and a family list, the face coming from the same `@font-face` and system
+  families DOM text uses, and the first family the page or system has drawing the text; `ctx.font`
+  reads back the serialized shorthand, without the line height a canvas font doesn't have, and a
+  value it can't parse leaves the font as it was), `textAlign` and `textBaseline`,
   and `measureText` (the advance, the ink box `actualBoundingBox*`, the font box `fontBoundingBox*` and the
   hanging/alphabetic/ideographic baselines). `createImageData`, `getImageData` and `putImageData` move the bitmap's
   pixels in and out as straight RGBA (`putImageData` writes where it is told and ignores the transform, the clip and
@@ -1026,10 +1030,14 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   `width`, `height`, `left` and `top`. `window.open()` returns a `WindowProxy` — `closed`, `name`,
   `close()`, `focus()`, `blur()`, `postMessage()` — and `window.opener` and a message's `source` are
   the same kind of handle; a handle reaches the windows the page opened and the window that opened
-  it, and nothing of another window's document. `postMessage` carries JSON data to the window, whose
-  `message` listener gets a `MessageEvent` with `data`, `source` and the app's opaque `"null"`
-  origin. A window has `name`, `close()`, `closed`, `focus()`, `blur()`, `resizeTo()`, `moveTo()`, `resizable`,
-  `minWidth`/`minHeight`/`maxWidth`/`maxHeight`,
+  it, and nothing of another window's document. An `http`, `https` or `mailto` address is another
+  site, which the system's browser or mail client opens from a link or `window.open()` during a
+  user gesture (outside one the call is blocked, and any other scheme is refused); `window.open()`
+  answers a handle, or null under `noopener`/`noreferrer` (which a link's `rel` can ask for too, and
+  a `_blank` link has unless it says `rel=opener`). `postMessage` carries JSON data to the
+  window, whose `message` listener gets a `MessageEvent` with `data`, `source` and the app's opaque
+  `"null"` origin. A window has `name`, `close()`, `closed`, `focus()`, `blur()`, `resizeTo()`,
+  `moveTo()`, `resizable`, `minWidth`/`minHeight`/`maxWidth`/`maxHeight`,
   `screenX`/`screenY`, `outerWidth`/`outerHeight`, and the Fullscreen API's
   `requestFullscreen()`/`exitFullscreen()` with `document.fullscreenElement` and
   `fullscreenchange`. Its lifecycle events are `focus`, `blur`, `resize`, `move`, `beforeunload`

@@ -6,11 +6,11 @@ import { setIncrementalLayout } from "../layout/incremental.ts";
 import { viewport, absolutePosition } from "../layout.ts";
 import { hostOpen, hostViewWidth, hostViewHeight, hostSnapshot, hostSnapshotComposited, hostTitle, hostMenuSpec, hostWindowSetHidden, hostWindowSetFrame, hostPoll, hostImagesSettled, EV_NONE, KEY_TEXT, KEY_BACKSPACE, KEY_ENTER, KEY_LEFT, KEY_RIGHT, KEY_UP, KEY_DOWN, KEY_HOME, KEY_END, KEY_ESCAPE, KEY_TAB, KEY_DELETE, KEY_SELECT_ALL, KEY_COPY, KEY_CUT, KEY_PASTE, MOD_META, MOD_SHIFT, MOD_ALT, MOD_CTRL } from "../host.ts";
 import { imagesDecoding, pumpImages } from "../images.ts";
-import { dispatchLoad, messageDelivered, reportUncaughtError, requestQuit, runFrameCallbacks, windowBlurred, windowFocused, windowResized } from "../window.ts";
+import { dispatchLoad, messageDelivered, recordedExternalOpens, reportUncaughtError, requestQuit, runFrameCallbacks, windowBlurred, windowFocused, windowResized } from "../window.ts";
 import { now, setClock } from "../animation.ts";
 import { keyDown, keyUp } from "./keyboard.ts";
 import { compositionCancel, compositionEnd, compositionUpdate } from "../composition.ts";
-import { handleHostEvent, hostFrameTick, tick } from "./loop.ts";
+import { handleHostEvent, hostFrameTick, setStepping, tick } from "./loop.ts";
 import { config, frame, paintPage } from "./mount.ts";
 import { windowControlsOverlay } from "../window-controls.ts";
 import { applicationMenuItemIndex, chooseApplicationMenuItem, installApplicationMenu } from "../menus.ts";
@@ -272,6 +272,11 @@ function runStep(step: string): void {
       spec = text;
     });
     console.log(spec === "" ? "<none>" : spec);
+  } else if (verb === "external") {
+    // external: the addresses the page handed to the system browser, one per line, in the order
+    // it did. A headless run records them instead of opening anything.
+    const urls = recordedExternalOpens();
+    console.log(urls.length === 0 ? "<none>" : urls.join("\n"));
   } else if (verb === "menuclick") {
     // menuclick <path>: chooses an item of the menu bar by its path ("Edit/--copy" is the label,
     // so a path walks through the submenu titles, then the item's label).
@@ -339,7 +344,7 @@ function runStep(step: string): void {
     const el = document.querySelector(arg);
     console.log(el instanceof HTMLInputElement ? el.value : el !== null ? el.textContent : "<none>");
   } else if (verb !== "") {
-    console.error(`native: unknown step '${step}' (use click, hover, contextmenu, drag, dropfiles, type, key, keydown, keyrepeat, keyup, compose, commit, cancelcompose, wheel, print, scrolltop, scrollleft, frame, resize, layout, menu, menuclick, focus, blur, hide, show, title, message, quit, wait, stub, processes, snapshotnow, snapshotcomposited, paintstats)`);
+    console.error(`native: unknown step '${step}' (use click, hover, contextmenu, drag, dropfiles, type, key, keydown, keyrepeat, keyup, compose, commit, cancelcompose, wheel, print, scrolltop, scrollleft, frame, resize, layout, menu, menuclick, external, focus, blur, hide, show, title, message, quit, wait, stub, processes, snapshotnow, snapshotcomposited, paintstats)`);
     process.exit(1);
   }
   frame();
@@ -377,6 +382,9 @@ async function waitFrames(ms: number): Promise<void> {
     }
     await flushMicrotasks();
     frame();
+    // A window's message or close can arrive while time passes, as it does in a browser's event
+    // loop: another window runs in a process of its own, so waiting is when its news arrives.
+    drainHostEvents();
   }
   const rest = ms - frames * WAIT_FRAME_MS;
   if (rest > 0) await new Promise<void>((resolve) => setTimeout(() => resolve(), rest));
@@ -389,6 +397,9 @@ async function runSteps(): Promise<void> {
   dispatchLoad();
   const steps = process.env.NATIVE_STEPS;
   if (steps === undefined) return;
+  // The steps own the frame clock from here: a host display frame that arrives while one runs
+  // delivers its events but does not draw a frame at the wall clock.
+  setStepping(true);
   for (const s of steps.split("|")) {
     const step = s.trim();
     // `wait <ms>` lets the run's own timers, network requests and promise work finish before the
@@ -403,6 +414,10 @@ async function runSteps(): Promise<void> {
       frame();
       continue;
     }
+    // Lay out and paint what the page and the steps before this one changed, so a step that
+    // clicks an element finds the box it is at: the first step runs before any frame has drawn
+    // the page's own markup.
+    frame();
     // A script that throws in the step is reported like one that throws in a window's event,
     // and the run goes on to the next step.
     try {

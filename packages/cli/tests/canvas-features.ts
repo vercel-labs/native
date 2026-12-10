@@ -70,7 +70,7 @@ check("an imported drawing module builds", built.status === 0, built.stderr.slic
 check(
   "an imported drawing module keeps canvas",
   built.status === 0 &&
-    readFileSync(join(imported, ".native", "features.ts"), "utf8").includes(
+    readFileSync(join(imported, ".native", "canvas-features.ts"), "utf8").includes(
       'import * as canvas from',
     ),
 );
