@@ -1,6 +1,6 @@
-# The post-merge tier for canary: every check, all unit tests, a smoke sample of every WPT
-# directory, and every example on Linux and macOS. A passing run moves the green-canary tag, which
-# is the only promotion source for next.
+# The post-merge tier for canary: every check, all unit tests, a smoke sample of every default WPT
+# directory (the extended html areas are the weekly full run's), and every example on Linux and
+# macOS. A passing run moves the green-canary tag, which is the only promotion source for next.
 #
 # It runs only on the canary branch. Until that branch exists the workflow is inert; a manual run
 # on any other ref skips every job.
@@ -175,8 +175,8 @@ jobs:
     if: github.ref == 'refs/heads/canary'
     needs: plan
     runs-on: ubuntu-24.04
-    # The smoke sample covers every directory in about nine shards of ~45 minutes; the nightly
-    # run takes the full set with the same sharding.
+    # The smoke sample covers every default directory in about nine shards of ~45 minutes; the
+    # nightly run adds the extended html areas and takes the full set with the same sharding.
     timeout-minutes: 120
     permissions:
       contents: read
