@@ -106,6 +106,12 @@ typedef struct GpuScene {
   int sub_alloc;   // sub-scenes ever allocated, kept for reuse
   /** Device-space offset subtracted when drawing a sub-scene into its own texture. */
   double off_x, off_y;
+  /** How many group layers deep this scene sits: the root is 0, a group's content 1, and so on.
+   *  The encoder keys its scratch textures and the builder its budget by it. */
+  int depth;
+  /** Opacity groups this scene lowered in place by folding their alpha into their primitives
+   *  instead of rendering them offscreen. */
+  int passthrough_count;
 
   /** The frame's clear colour, straight 0xRRGGBBAA. */
   uint32_t background;

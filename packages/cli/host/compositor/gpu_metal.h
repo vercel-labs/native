@@ -58,6 +58,10 @@ int gpu_metal_atlas_upload(GpuMetal *m, int color, int page, int x, int y, int w
 /** How many glyph atlas pages have been allocated, for the stats line. */
 int gpu_metal_atlas_pages(GpuMetal *m);
 
+/** The bytes of group scratch textures the pool holds (its layer and blur textures, one pair per
+ *  nesting depth), for the stats line and its tests. */
+size_t gpu_metal_group_pool_bytes(GpuMetal *m);
+
 /** Looks up the fallback texture for `key`, marking it used by this frame. Answers a backend
  *  texture id, or -1 on a miss; on a hit the span's device rect is written through the pointers. */
 int gpu_metal_fallback_lookup(GpuMetal *m, uint64_t key, int *x, int *y, int *w, int *h);

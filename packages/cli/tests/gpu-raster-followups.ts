@@ -36,12 +36,14 @@ function diffRegion(a: Image, b: Image, x: number, y: number, w: number, h: numb
   return { differing, max, mean: sum / (3 * w * h), at };
 }
 function lastStats(stderr: string) {
-  let draws = 0, fallbacks = 0, groups = 0, rasters = 0;
+  let draws = 0, fallbacks = 0, groups = 0, rasters = 0, pass = 0;
   for (const m of stderr.matchAll(/gpu_raster: draws=(\d+) instances=\d+ fallbacks=(\d+)[^\n]*?groups=(\d+)/g)) {
     draws = +m[1]; fallbacks = +m[2]; groups = +m[3];
   }
-  for (const m of stderr.matchAll(/gpu_raster_scene: fallbacks=\d+ rasters=(\d+)/g)) rasters = +m[1];
-  return { draws, fallbacks, groups, rasters };
+  for (const m of stderr.matchAll(/gpu_raster_scene: fallbacks=\d+ rasters=(\d+)[^\n]*?pass=(\d+)/g)) {
+    rasters = +m[1]; pass = +m[2];
+  }
+  return { draws, fallbacks, groups, rasters, pass };
 }
 const root = mkdtempSync(join(tmpdir(), "native-gpu-followups-"));
 function buildPage(name: string, html: string): string {
@@ -106,9 +108,13 @@ const SMALL = (() => {
   const off = snapshot(exe, "sm-off", false);
   const on = snapshot(exe, "sm-on", true);
   const st = lastStats(on.stderr);
-  console.log(`# small translucent: fallbacks=${st.fallbacks} groups=${st.groups} rasters=${st.rasters}`);
-  ok("small translucent chunks all lower", st.fallbacks === 0 && st.rasters === 0 && st.groups > 0,
-     `${st.fallbacks} fallbacks, ${st.rasters} rasters, ${st.groups} groups`);
+  console.log(`# small translucent: fallbacks=${st.fallbacks} groups=${st.groups} ` +
+              `pass=${st.pass} rasters=${st.rasters}`);
+  // Each element is its own non-overlapping paint, so its alpha folds into the primitive and no
+  // group texture is made at all.
+  ok("small translucent chunks all lower", st.fallbacks === 0 && st.rasters === 0 &&
+     st.pass >= 60 && st.groups === 0,
+     `${st.fallbacks} fallbacks, ${st.rasters} rasters, ${st.pass} passed through, ${st.groups} groups`);
   const d = diffRegion(off.image, on.image, 0, 0, 640, 400);
   ok("small translucent chunks match the replay", d.max <= 2 && d.mean <= 0.1,
      `max ${d.max}, mean ${d.mean.toFixed(3)}`);
@@ -119,9 +125,10 @@ const SMALL = (() => {
   const exe = join(root, "small", "app");
   const on = snapshot(exe, "sm-frames", true, "frame 1 | frame 40 | frame 80 | frame 120");
   const st = lastStats(on.stderr);
-  console.log(`# many frames: last frame fallbacks=${st.fallbacks} groups=${st.groups}`);
-  ok("the groups keep lowering frame after frame", st.fallbacks === 0 && st.rasters === 0 && st.groups > 0,
-     `${st.fallbacks} fallbacks, ${st.rasters} rasters, ${st.groups} groups`);
+  console.log(`# many frames: last frame fallbacks=${st.fallbacks} pass=${st.pass} groups=${st.groups}`);
+  ok("the groups keep lowering frame after frame", st.fallbacks === 0 && st.rasters === 0 &&
+     st.pass + st.groups > 0,
+     `${st.fallbacks} fallbacks, ${st.rasters} rasters, ${st.pass} passed through, ${st.groups} groups`);
 }
 
 // 4. A mask box past the 16 MP limit declines instead of allocating two huge layers.
