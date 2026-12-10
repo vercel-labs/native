@@ -1,7 +1,7 @@
 // The build pipeline behind native: HTML/CSS/TS app -> native executable, plus the data a dev
 // build reloads. Kept apart from cli.ts so the dev command uses the same steps as build.
 
-import { declNames, hoistableDecl, identifiersOf, importPath, inPlaceNames, isJs, scriptStatements, splitVar, topLevelDeclarations, windowAliases, withDomImports, windowVarNames, implicitGlobals } from "./scripts.ts";
+import { declNames, hoistableDecl, identifiersOf, importPath, inPlaceNames, isJs, scriptStatements, splitVar, topLevelDeclarations, windowAliases, setFeatureGlobalsFile, withDomImports, windowVarNames, implicitGlobals } from "./scripts.ts";
 import { withoutSdkWarnings } from "./build-output.ts";
 import { readFileSync, writeFileSync, copyFileSync, mkdirSync, mkdtempSync, existsSync, statSync, lstatSync, readdirSync, rmSync, unlinkSync, symlinkSync, readlinkSync, realpathSync, renameSync, linkSync } from "node:fs";
 import { dirname, join, relative, resolve, basename, extname, sep } from "node:path";
@@ -1545,6 +1545,113 @@ export function writePageData(resources: string, app: CompiledApp, root: string 
   writeTables(pageDataPath(resources), app, root);
 }
 
+/** The canvas-family class names a page may name without ever building a
+ * canvas: their modules still have to be linked, or the class is an empty
+ * stub and the page's pixel buffers break. */
+const CANVAS_CLASSES =
+  /\b(?:CanvasRenderingContext2D|CanvasGradient|CanvasPattern|ImageData|Path2D|OffscreenCanvas|ImageBitmap|ImageBitmapRenderingContext|DOMMatrix|DOMMatrixReadOnly|DOMPoint|DOMRect|TextMetrics)\b/;
+
+/** The getContext calls in `code`, by their literal kind. A call whose kind is
+ * a template literal or any other expression is dynamic: the build cannot
+ * prove which kind it is, so both stay. */
+function contextKinds(code: string): { two: boolean; webgl: boolean; dynamic: boolean; any: boolean } {
+  let two = false;
+  let webgl = false;
+  let dynamic = false;
+  let any = false;
+  const re = /\bgetContext\s*\(/g;
+  for (let m = re.exec(code); m !== null; m = re.exec(code)) {
+    any = true;
+    let i = m.index + m[0].length;
+    while (i < code.length && /\s/.test(code[i]!)) i++;
+    const quote = code[i];
+    if (quote === '"' || quote === "'") {
+      let value = "";
+      for (i++; i < code.length && code[i] !== quote; i++) {
+        if (code[i] === "\\" && i + 1 < code.length) i++;
+        value += code[i];
+      }
+      if (value === "2d") two = true;
+      else if (value === "webgl" || value === "webgl2" || value === "experimental-webgl") webgl = true;
+      else dynamic = true;
+    } else {
+      // A template literal, an identifier, a member expression: the kind is
+      // not a plain string here, so both context kinds stay available.
+      dynamic = true;
+    }
+  }
+  return { two, webgl, dynamic, any };
+}
+
+/** What the page's sources can reach of the canvas surface. `code` is every
+ * module in the app's import graph plus its inline handlers; `complete` is
+ * false when a source could not be read, in which case both kinds stay. */
+export function canvasFeatureUse(html: string, code: string, complete = true): { two: boolean; webgl: boolean } {
+  if (!complete) return { two: true, webgl: true };
+  const classes = CANVAS_CLASSES.test(code);
+  const webglClasses = /\bWebGL2RenderingContext\b/.test(code);
+  const kinds = contextKinds(code);
+  const canBuildCanvas =
+    /<canvas[\s>]/i.test(html) || /createElement\s*\(\s*["']canvas["']\s*\)/.test(code);
+  if (!canBuildCanvas && !classes && !webglClasses && !kinds.any) return { two: false, webgl: false };
+  // A named canvas-family class keeps the 2D module even with no canvas tag.
+  const two = classes || kinds.two || kinds.dynamic || (kinds.any && !kinds.webgl) || (!kinds.any && !webglClasses);
+  const webgl = webglClasses || kinds.webgl || kinds.dynamic;
+  return { two, webgl };
+}
+
+/** Reads the page and every module the build copied into `sources`, plus the
+ * page's inline handlers. `complete` is false when any source could not be
+ * read: the caller then keeps both context kinds rather than guess. */
+export function canvasFeatureSources(
+  htmlPath: string,
+  sources: string,
+  handlers: readonly { code: string }[],
+  scripts: readonly { text: string; path: string | null }[],
+): { html: string; code: string; complete: boolean } {
+  let html = "";
+  let complete = true;
+  try {
+    html = readFileSync(htmlPath, "utf8");
+  } catch {
+    complete = false;
+  }
+  // Every page script: inline text as parsed, and an external file's own
+  // bytes. The module graph below adds the modules the page imports.
+  const parts: string[] = handlers.map((h) => h.code);
+  for (const script of scripts) {
+    parts.push(script.text);
+    if (script.path === null) continue;
+    try {
+      parts.push(readFileSync(script.path, "utf8"));
+    } catch {
+      complete = false;
+    }
+  }
+  const walk = (dir: string): void => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      complete = false;
+      return;
+    }
+    for (const entry of entries) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else if (/\.(?:ts|tsx|js|jsx|mjs|cjs)$/.test(entry.name)) {
+        try {
+          parts.push(readFileSync(path, "utf8"));
+        } catch {
+          complete = false;
+        }
+      }
+    }
+  };
+  walk(sources);
+  return { html, code: parts.join("\n"), complete };
+}
+
 /** A page's scripts as one string: the dev command rebuilds when this changes, since a script
  *  cannot be applied to a running process. */
 export function scriptSignature(scripts: { path: string | null; text: string }[]): string {
@@ -2605,6 +2712,23 @@ export function buildHostObjects(buildDir: string, extraLibrary: string | null =
   return objects;
 }
 
+/** Writes the generated canvas-features module the way `.element-set.json` is written (#1090): a
+ *  symbolic link or anything that isn't a regular file planted at the name is refused rather than
+ *  written through, and the text lands in a fresh temporary directory and is renamed into place,
+ *  so a hard link at the name is replaced instead of written through. A project can plant such an
+ *  entry at `.native/canvas-features.ts` before a cache-miss build; the build directory itself is
+ *  a real directory, so directory preparation leaves the entry alone. */
+function writeCanvasFeatures(buildDir: string, text: string): void {
+  const scratch = mkdtempSync(join(tmpdir(), "native-canvas-features-"));
+  try {
+    const temp = join(scratch, "canvas-features.ts");
+    writeFileSync(temp, text);
+    installRuntimeDataFile(temp, join(buildDir, "canvas-features.ts"), buildDir);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
 /** Writes the build directory and runs scriptc. In a dev build the executable mounts the page
  *  through runtime/app/dev.ts, which reloads tables from the dev data file as they change; a
  *  release build writes the tables into its bundle and its executable reads them there, so a
@@ -2667,7 +2791,56 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   }
   writeBuildFile(buildDir, join(buildDir, "boot.ts"), boot.join("\n"));
 
+  // The copied scripts are rewritten with DOM imports as they are copied,
+  // before the feature scan below has seen the module graph. Point them at a
+  // bootstrap features module that re-exports the real classes, so a script
+  // naming a canvas or WebGL class never imports one from dom.ts (which no
+  // longer re-exports them); the scan then rewrites this file in place.
+  writeCanvasFeatures(buildDir, [
+    "// Generated by native: replaced after the feature scan.",
+    `export { CanvasRenderingContext2D, ImageData } from ${JSON.stringify(importPath(buildDir, join(RUNTIME, "canvas.ts")))};`,
+    `export { WebGL2RenderingContext } from ${JSON.stringify(importPath(buildDir, join(RUNTIME, "webgl.ts")))};`,
+    "",
+  ].join("\n"));
+  setFeatureGlobalsFile(join(buildDir, "canvas-features.ts"));
+
   const copied = copySources(appDir, srcOut);
+
+  // A build that cannot reach a canvas compiles neither context
+  // implementation: the generated feature surface installs only the ones the
+  // page can use, and dom.ts never imports the modules directly.
+  const canvasSources = canvasFeatureSources(built.htmlPath, srcOut, app.handlers, app.scripts);
+  const canvasUse = canvasFeatureUse(canvasSources.html, canvasSources.code, canvasSources.complete);
+  writeCanvasFeatures(buildDir, [
+    "// Generated by native: the runtime features this build compiled in.",
+    `import { installCanvasFeatures } from ${JSON.stringify(importPath(buildDir, join(RUNTIME, "features.ts")))};`,
+    ...(canvasUse.two
+      ? [`import * as canvas from ${JSON.stringify(importPath(buildDir, join(RUNTIME, "canvas.ts")))};`]
+      : []),
+    ...(canvasUse.webgl
+      ? [`import * as webgl from ${JSON.stringify(importPath(buildDir, join(RUNTIME, "webgl.ts")))};`]
+      : []),
+    "installCanvasFeatures(",
+    canvasUse.two
+      ? "  { CanvasRenderingContext2D: canvas.CanvasRenderingContext2D, ImageData: canvas.ImageData, createContext: canvas.createContext },"
+      : "  null,",
+    canvasUse.webgl
+      ? "  { WebGL2RenderingContext: webgl.WebGL2RenderingContext, createWebGL2Context: webgl.createWebGL2Context },"
+      : "  null,",
+    ");",
+    // The page's scripts import these optional class globals from here. A
+    // re-export keeps the class as both a value and a type; a build that left
+    // the feature out declares a placeholder class so a script's type
+    // annotation still checks (such a script would have selected the feature).
+    canvasUse.two
+      ? `export { CanvasRenderingContext2D, ImageData } from ${JSON.stringify(importPath(buildDir, join(RUNTIME, "canvas.ts")))};`
+      : "export class CanvasRenderingContext2D {}\nexport class ImageData {}",
+    canvasUse.webgl
+      ? `export { WebGL2RenderingContext } from ${JSON.stringify(importPath(buildDir, join(RUNTIME, "webgl.ts")))};`
+      : "export class WebGL2RenderingContext {}",
+    "",
+  ].join("\n"));
+  setFeatureGlobalsFile(join(buildDir, "canvas-features.ts"));
   let jsxEntry: string | null = null;
   if (copied.jsx) {
     const jsx = jsxSettings(appDir, dev);
@@ -2766,6 +2939,7 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
     "// Generated by native.",
     // The web Worker members the runtime adds to the worker_threads class, for the page's types.
     `import ${JSON.stringify(importPath(buildDir, join(RUNTIME, "worker-types.ts")))};`,
+    `import "./canvas-features.ts";`,
     `import "./boot.ts";`,
     ...entryImports,
     `import { document } from ${JSON.stringify(importPath(buildDir, join(RUNTIME, "dom.ts")))};`,
