@@ -2375,52 +2375,163 @@ function programTexts(srcDir: string, out: string[] = []): string[] {
   return out;
 }
 
-/** An identifier a script uses where a global object could appear: a variable assigned
- *  `window`/`globalThis`/`self`/`document`, or one of those aliases. */
-function globalAliases(texts: readonly string[]): string[] {
-  const names = new Set<string>();
-  const direct = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=\s*(?:window|globalThis|self|document)\b/g;
-  for (const text of texts) {
-    for (const match of text.matchAll(direct)) names.add(match[1]);
+const GLOBAL_OBJECTS = ["window", "globalThis", "self", "document"] as const;
+
+/** A character a JavaScript identifier can hold. */
+function isWordChar(ch: string): boolean {
+  return /[\w$]/.test(ch);
+}
+
+function skipSpace(text: string, i: number): number {
+  while (i < text.length && (text.charAt(i) === " " || text.charAt(i) === "\t" || text.charAt(i) === "\n" || text.charAt(i) === "\r")) i++;
+  return i;
+}
+
+/** Whether `text` at `i` starts `word` as its own token. */
+function atWord(text: string, i: number, word: string): boolean {
+  if (!text.startsWith(word, i)) return false;
+  if (i > 0 && isWordChar(text.charAt(i - 1))) return false;
+  return !isWordChar(text.charAt(i + word.length));
+}
+
+/** Where a type expression starting at `i` ends: the first delimiter at bracket depth 0. */
+function skipType(text: string, i: number): number {
+  let angle = 0, square = 0, paren = 0;
+  while (i < text.length) {
+    const ch = text.charAt(i);
+    if (ch === "<") angle++;
+    else if (ch === ">" && angle > 0) angle--;
+    else if (ch === "[") square++;
+    else if (ch === "]") { if (square === 0) return i; square--; }
+    else if (ch === "(") paren++;
+    else if (ch === ")") { if (paren === 0) return i; paren--; }
+    else if (angle === 0 && square === 0 && paren === 0 && "?,;:=\n{}".indexOf(ch) >= 0) return i;
+    i++;
   }
-  // An alias of an alias is an alias too: `const r = root` after `const root = window`.
+  return i;
+}
+
+/** After an expression atom ends at `i`: the next significant character, with trailing type
+ *  assertions (`as T`, `satisfies T`) and parentheses skipped. This is how an alias, a cast and
+ *  parentheses are followed to whatever they were applied to. */
+function skipCasts(text: string, i: number): number {
+  for (;;) {
+    i = skipSpace(text, i);
+    if (text.charAt(i) === ")") { i++; continue; }
+    if (atWord(text, i, "as")) { i = skipType(text, skipSpace(text, i + 2)); continue; }
+    if (atWord(text, i, "satisfies")) { i = skipType(text, skipSpace(text, i + 9)); continue; }
+    return i;
+  }
+}
+
+/** Where the expression that starts at `i` ends: `;`, a newline or a comma at depth 0. */
+function expressionEnd(text: string, i: number): number {
+  let paren = 0, square = 0, brace = 0;
+  while (i < text.length) {
+    const ch = text.charAt(i);
+    if (ch === "(") paren++;
+    else if (ch === ")") { if (paren === 0) return i; paren--; }
+    else if (ch === "[") square++;
+    else if (ch === "]") { if (square === 0) return i; square--; }
+    else if (ch === "{") brace++;
+    else if (ch === "}") { if (brace === 0) return i; brace--; }
+    else if (paren === 0 && square === 0 && brace === 0 && (ch === ";" || ch === "\n" || ch === "\r" || ch === ",")) return i;
+    i++;
+  }
+  return i;
+}
+
+/** True when the text reads `name` as a computed property — `name[`, `name?.[` — with casts and
+ *  parentheses allowed around the name. */
+function readsComputed(text: string, name: string): boolean {
+  let from = 0;
+  for (;;) {
+    const at = text.indexOf(name, from);
+    if (at < 0) return false;
+    from = at + name.length;
+    if (at > 0 && isWordChar(text.charAt(at - 1))) continue;
+    if (isWordChar(text.charAt(at + name.length))) continue;
+    let i = skipCasts(text, at + name.length);
+    if (text.charAt(i) === "?" && text.charAt(i + 1) === ".") i = skipSpace(text, i + 2);
+    if (text.charAt(i) === "[") return true;
+  }
+}
+
+/** True when the initializer that starts at `i` can hold a global object: the object itself
+ *  through parentheses and casts, an alias, or — fail-closed — a bare use of one anywhere in the
+ *  expression (`cond ? window : other`, `maybe(window)`). A property read (`window.location`) is
+ *  a value of some other type, so it isn't followed. */
+function initializerHoldsGlobal(text: string, i: number, names: Set<string>): boolean {
+  let j = skipSpace(text, i);
+  while (text.charAt(j) === "(") j = skipSpace(text, j + 1);
+  const head = /^[A-Za-z_$][\w$]*/.exec(text.slice(j));
+  if (head !== null && names.has(head[0])) {
+    const after = skipCasts(text, j + head[0].length);
+    const ch = text.charAt(after);
+    if (ch === "" || ch === ";" || ch === "," || ch === "\n" || ch === "\r" || ch === ")" || ch === "}") return true;
+  }
+  const end = expressionEnd(text, i);
+  const expression = text.slice(i, end);
+  for (const global of GLOBAL_OBJECTS) {
+    const re = new RegExp(`(?<![.\\w$])${global}(?![\\w$])`, "g");
+    let hit = re.exec(expression);
+    while (hit !== null) {
+      const after = skipSpace(expression, hit.index + global.length);
+      const ch = expression.charAt(after);
+      // A bare use of the global object: not `window.location` or `window[...]`.
+      if (ch !== "." && ch !== "[") return true;
+      hit = re.exec(expression);
+    }
+  }
+  return false;
+}
+
+/** Every identifier that can hold a global object: one assigned the object itself through
+ *  parentheses and casts, an alias of an alias, or — fail-closed — an identifier whose
+ *  initializer uses a global object in a way the scan can't resolve. */
+function globalAliasNames(texts: readonly string[]): string[] {
+  const names = new Set<string>(GLOBAL_OBJECTS);
   let grew = true;
   while (grew) {
     grew = false;
-    const list = [...names].join("|");
-    if (list === "") break;
-    const indirect = new RegExp(`\\b([A-Za-z_$][\\w$]*)\\s*=\\s*(?:${list})\\b`, "g");
     for (const text of texts) {
-      for (const match of text.matchAll(indirect)) {
-        if (!names.has(match[1])) {
+      const declaration = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=\s*/g;
+      for (const match of text.matchAll(declaration)) {
+        if (names.has(match[1])) continue;
+        if (initializerHoldsGlobal(text, match.index + match[0].length, names)) {
+          names.add(match[1]);
+          grew = true;
+        }
+      }
+      // A bare assignment (`root = window`) can put the object in a variable too.
+      const assignment = /(?<![.\w$:<>])([A-Za-z_$][\w$]*)\s*=(?![=>])\s*/g;
+      for (const match of text.matchAll(assignment)) {
+        if (names.has(match[1])) continue;
+        if (initializerHoldsGlobal(text, match.index + match[0].length, names)) {
           names.add(match[1]);
           grew = true;
         }
       }
     }
   }
-  return [...names].filter((name) => !["window", "globalThis", "self", "document"].includes(name));
+  return [...names].filter((name) => !(GLOBAL_OBJECTS as readonly string[]).includes(name));
 }
 
 /** Whether the program could reach a global in a way a name scan can't see: a computed property
- *  access on a global object — through optional chaining, parentheses, a type assertion, or a
- *  variable holding one (`const root = window`) — a feature test with `in`, or generated code
- *  (`eval`, `Function`). Such a program links every network API, so code that works in Chrome —
- *  where they are always present — never sees `undefined`. Exported for the test that builds one
- *  program of each shape. */
+ *  access on a global object — followed through aliases, casts and parentheses (`(root as
+ *  any)[k]`, `(root)[k]`, `const root = (window as any)`) — a feature test with `in`, or generated
+ *  code (`eval`, `Function`). A program it can't tell about links every network API, so code that
+ *  works in Chrome — where the APIs are always present — never sees `undefined`. Exported for the
+ *  test that builds one program of each shape. */
 export function programReachesGlobalsDynamically(srcDir: string): boolean {
   const texts = programTexts(srcDir);
-  const aliases = globalAliases(texts);
-  const globals = /(?:window|globalThis|self|document)\s*(?:as\s+[^)\]\n]+)?\s*\)?\s*(?:\?\.)?\s*\[/;
-  const aliasAccess = aliases.length === 0 ? null
-    : new RegExp(`(?:^|[^.\\w$])(?:${aliases.map((name) => name.replace(/[$]/g, "\\$&")).join("|")})\\s*(?:\\?\\.)?\\s*\\[`);
+  const names = [...GLOBAL_OBJECTS, ...globalAliasNames(texts)];
+  const escaped = names.map((name) => name.replace(/[$]/g, "\\$&")).join("|");
   const generated = /\b(?:eval|Function)\s*\(/;
-  const inTest = aliases.length === 0
-    ? /\bin\s+(?:window|globalThis|self|document)\b/
-    : new RegExp(`\\bin\\s+(?:window|globalThis|self|document|${aliases.join("|")})\\b`);
+  const inTest = new RegExp(`\\bin\\s+(?:${escaped})\\b`);
   for (const text of texts) {
-    if (globals.test(text) || generated.test(text) || inTest.test(text)) return true;
-    if (aliasAccess !== null && aliasAccess.test(text)) return true;
+    if (generated.test(text) || inTest.test(text)) return true;
+    for (const name of names) if (readsComputed(text, name)) return true;
   }
   return false;
 }

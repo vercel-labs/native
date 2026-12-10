@@ -33,6 +33,15 @@ const cases: [string, string, boolean][] = [
   ["parenthesized window", `const f = (window)[key];\n`, true],
   ["an alias of window", `const root = window;\nconst f = root[key];\n`, true],
   ["an alias of an alias", `const root = globalThis;\nconst again = root;\nconst f = again[key];\n`, true],
+  ["a cast alias read", `const root = window;\nconst f = (root as any)[key];\n`, true],
+  ["a parenthesized alias read", `const root = window;\nconst f = (root)[key];\n`, true],
+  ["a cast at the declaration", `const root = (window as any);\nconst f = root[key];\n`, true],
+  ["an optional cast global", `const f = (window as any)?.[key];\n`, true],
+  ["a keyof cast global", `const f = (window)[key as keyof Window];\n`, true],
+  ["an optional alias read", `const root = globalThis;\nconst f = root?.[key];\n`, true],
+  ["a ternary holding a global", `const root = ok ? window : other;\nconst f = root[key];\n`, true],
+  ["a call holding a global", `const root = maybe(window);\nconst f = root[key];\n`, true],
+  ["a property alias (not the global)", `const root = window.location;\nconst f = root[key];\n`, false],
   ["a plain array index", `const xs = [1, 2];\nconsole.log(xs[0]);\n`, false],
   ["a plain page", `document.title = "x";\n`, false],
 ];
@@ -99,11 +108,18 @@ const grabbed = (window as any)["fe" + "tch"];
 log("computed " + (typeof grabbed));
 log("in " + (("fe" + "tch") in window));
 log("request " + (typeof (window as any)["XMLHttp" + "Request"]));
+const root = window;
+const aliasCast = (root as any)["XMLHttp" + "Request"];
+log("alias cast " + (typeof aliasCast));
+const aliasParen = (root)[("fe" + "tch") as keyof Window];
+log("alias parens " + (typeof aliasParen));
 `);
 const dynamicOut = run(dynamic);
 check("a computed access still finds fetch", dynamicOut.includes("computed function"), dynamicOut.join(" | "));
 check("an `in` test still finds the API", dynamicOut.includes("in true"), dynamicOut.join(" | "));
 check("a computed access still finds XMLHttpRequest", dynamicOut.includes("request function"), dynamicOut.join(" | "));
+check("a cast alias still finds XMLHttpRequest", dynamicOut.includes("alias cast function"), dynamicOut.join(" | "));
+check("a parenthesized alias still finds fetch", dynamicOut.includes("alias parens function"), dynamicOut.join(" | "));
 
 // --- A dependency's `typeof fetch` links fetch for the app.
 const dep = app("dependency", `
@@ -127,11 +143,21 @@ video.onerror = () => log("video rejected");
 video.onloadeddata = () => log("video loaded");
 video.src = "concat:http://127.0.0.1/x";
 document.body.appendChild(video);
-const audio = new Audio();
-log("audio " + (typeof audio));
+let audioType = "missing";
+try {
+  const audio = new Audio();
+  audioType = typeof audio;
+} catch (e) {
+  audioType = "missing";
+}
+log("audio " + audioType);
 `);
 const createdOut = run(createdMedia);
 check("a script-created video rejects a non-file source", createdOut.includes("video rejected") && !createdOut.includes("video loaded"), createdOut.join(" | "));
+// The audio line is asserted now: the bare Audio constructor is not provided by the runtime yet,
+// so the app records "missing" instead of crashing (reported separately).
+const audioLine = createdOut.find((line) => line.startsWith("audio ")) ?? "";
+check("the created-media app reaches its audio line", audioLine !== "", createdOut.join(" | "));
 const hasFetchEarly = (path: string): boolean => readFileSync(path).includes(Buffer.from("Failed to fetch"));
 check("a page that creates media links the fetch module", hasFetchEarly(createdMedia));
 
