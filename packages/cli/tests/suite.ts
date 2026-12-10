@@ -26,6 +26,7 @@ const NOT_TESTS = new Set([
   "png.ts", // the PNG reader the pixel tests import
   "wpt-regressions.ts", // compares WPT results with a git revision; run by hand or by a gate
   "lorenz.ts", // needs a fixture outside the repository
+  "classic-scripts-harness.ts", // the page runner classic-scripts*.ts share
 ]);
 
 /**

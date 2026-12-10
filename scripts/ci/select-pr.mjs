@@ -28,7 +28,12 @@ const TESTS = join(ROOT, "packages", "cli", "tests");
 const RESULTS = join(ROOT, "packages", "cli", "wpt", "results.json");
 
 /** Tests in tests/ that are helpers, local-only checks or another host's. */
-const NOT_TESTS = new Set(["suite.ts", "scratch.ts", "png.ts", "wpt-regressions.ts", "lorenz.ts", "examples.ts"]);
+const NOT_TESTS = new Set(["suite.ts", "scratch.ts", "png.ts", "wpt-regressions.ts", "lorenz.ts", "examples.ts", "classic-scripts-harness.ts"]);
+
+/** The recorded unit durations. A test points NATIVE_UNIT_DURATIONS at a synthetic file to pin a
+ *  rule the real tree no longer exercises: every recorded test now fits the unit budget. */
+const UNIT_DURATIONS = process.env.NATIVE_UNIT_DURATIONS ||
+  join(dirname(fileURLToPath(import.meta.url)), "unit-durations.json");
 const OTHER_HOST = [
   /^accessibility-ax\.ts$/,
   /^compositor-metal\.ts$/,
@@ -218,7 +223,7 @@ function main() {
       // longest first, and the shard count grows until every shard fits the test-time budget
       // (the 35-minute job less its setup). A large pull request therefore gets an extra shard
       // instead of a shard that runs out of time.
-      const durations = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), "unit-durations.json"), "utf8"));
+      const durations = JSON.parse(readFileSync(UNIT_DURATIONS, "utf8"));
       const seconds = (test) => Number(durations.tests[test] ?? durations._default ?? 180);
       const budget = 1800;
       const maxShards = 6;

@@ -19,10 +19,10 @@ function check(name: string, ok: boolean, detail = ""): void {
   console.log(`${ok ? "ok  " : "FAIL"} ${name}${ok || detail === "" ? "" : ` — ${detail}`}`);
 }
 
-function plan(paths: string[], flags: string[] = []): Record<string, string> {
+function plan(paths: string[], flags: string[] = [], env: NodeJS.ProcessEnv = process.env): Record<string, string> {
   const changed = join(dir, `changed-${Math.random().toString(16).slice(2)}.txt`);
   writeFileSync(changed, paths.join("\n"));
-  const run = spawnSync(process.execPath, [SCRIPT, "--changed", changed, "--json", ...flags], { encoding: "utf8" });
+  const run = spawnSync(process.execPath, [SCRIPT, "--changed", changed, "--json", ...flags], { encoding: "utf8", env });
   if (run.status !== 0) throw new Error(`${run.stdout}${run.stderr}`);
   return JSON.parse(run.stdout) as Record<string, string>;
 }
@@ -169,28 +169,27 @@ check("a shard never pairs smoke with more than its budget in other tests", (() 
   return withSmoke.tests.split(" ").reduce((sum, test) => sum + seconds(test), 0) <= unitBudget;
 })(), manyTests.unit_matrix);
 
-// A test whose own duration is past the whole budget fills a shard by itself: it gets one of its
-// own and is left out of the packing, so the plan adds exactly one shard for it rather than
-// growing the others pointlessly.
-const heavyNames = ["classic-scripts.ts", "smoke.ts", "dev-examples.ts", "animation.ts", "border-image.ts",
-  "color-input.ts", "damage-height.ts", "font-variants.ts", "form-controls.ts", "highlight.ts",
-  "inline-rects.ts", "runtime-sheets.ts"];
-const heavyPlan = plan(heavyNames.map((name) => `packages/cli/tests/${name}`));
-const heavyShards = JSON.parse(heavyPlan.unit_matrix) as { shard: number; tests: string }[];
-const lightPlan = plan(heavyNames.slice(1).map((name) => `packages/cli/tests/${name}`));
-const lightShards = JSON.parse(lightPlan.unit_matrix) as { shard: number; tests: string }[];
-const heavyShard = heavyShards.find((shard) => shard.tests.includes("classic-scripts.ts"));
+// No recorded test is longer than the whole budget (classic-scripts.ts was split into three
+// files, each about 660 s, for exactly that reason); a later file that grows past it would put a
+// shard back over its job cap.
+check("no recorded test is longer than the unit budget",
+  Object.values(durations.tests).every((recorded) => Number(recorded) <= unitBudget),
+  `${Math.max(...Object.values(durations.tests).map(Number))} s`);
+
+// The over-budget rule still holds: a test whose own duration is past the whole budget fills a
+// shard by itself and is left out of the packing. The real tree has no such test, so a synthetic
+// durations file names one.
+const overDurations = join(dir, "over-durations.json");
+writeFileSync(overDurations, JSON.stringify({ _default: durations._default, tests: { ...durations.tests, "smoke.ts": 2400 } }));
+const overPlan = plan(["packages/cli/tests/smoke.ts", "packages/cli/tests/var-blowup.ts"], [], { ...process.env, NATIVE_UNIT_DURATIONS: overDurations });
+const overShards = JSON.parse(overPlan.unit_matrix) as { shard: number; tests: string }[];
+const overShard = overShards.find((shard) => shard.tests.includes("smoke.ts"));
 check("a test longer than the budget gets a shard of its own",
-  heavyShard !== undefined && heavyShard.tests === "classic-scripts.ts",
-  heavyPlan.unit_matrix);
-check("and it adds exactly one shard, without growing the others",
-  heavyShards.length === lightShards.length + 1,
-  `${heavyShards.length} shards against ${lightShards.length} without it`);
-check("every shard without the over-budget test fits the budget",
-  heavyShards
-    .filter((shard) => shard !== heavyShard)
-    .every((shard) => shard.tests.split(" ").reduce((sum, test) => sum + seconds(test), 0) <= unitBudget),
-  heavyPlan.unit_matrix);
+  overShard !== undefined && overShard.tests === "smoke.ts", overPlan.unit_matrix);
+check("and the packing still holds the rest",
+  overShards.length === 2 &&
+  overShards.filter((shard) => shard !== overShard).map((shard) => shard.tests).join(",") === "var-blowup.ts",
+  overPlan.unit_matrix);
 
 // tests/examples.ts builds and runs every example: it is the examples lane's, not a compiled unit
 // test that one 35-minute job can finish.
