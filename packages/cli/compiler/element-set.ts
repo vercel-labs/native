@@ -256,7 +256,7 @@ class SlashContext {
   punct(token: string): void {
     switch (token) {
       case "(":
-        this.parens.push(this.prev === "function" || this.prevPrev === "function" && /^[A-Za-z_$]/.test(this.prev)
+        this.parens.push(!this.property && (this.prev === "function" || this.prevPrev === "function" && /^[A-Za-z_$]/.test(this.prev))
           ? "params"
           : !this.property && (CONDITION_KEYWORDS.has(this.prev) || this.prev === "await" && this.prevPrev === "for") ? "condition" : "expr");
         this.state = "expr";

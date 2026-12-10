@@ -101,6 +101,9 @@ ok("a while-named method divides", tags(`obj.while() / 2; document.createElement
 ok("a for-named method with an argument divides", tags(`a.for(1) / b; document.createElement("p"); const re = /z/;`) === "p");
 ok("a return-named method divides", tags(`x.return() / 2; document.createElement("span"); const re = /q/;`) === "span");
 ok("a delete-named method with an argument divides", tags(`a.delete(k) / b; document.createElement("dialog"); const re = /x/;`) === "dialog");
+ok("a function-named method is a call, not a parameter list", tags(`x.function() / 2; document.createElement("div"); const re = /x/;`) === "div");
+ok("a function property divides", tags(`x.function / 2; document.createElement("span"); const re = /y/;`) === "span");
+ok("keyword-named methods divide", tags(`x.class() / 2; x.new() / 2; x.get() / 2; x.static() / 2; document.createElement("p"); const re = /z/;`) === "p");
 // yield and await are operators only inside a generator or an async function; whether a slash
 // after them is a regex depends on that enclosing function, which the scan does not track, so it
 // keeps the full set instead of guessing.
@@ -125,12 +128,24 @@ function parserSaysRegex(source: string, at: number): boolean {
   return regex;
 }
 
+const keywords = ["function", "class", "new", "delete", "typeof", "void", "in", "of", "instanceof",
+  "yield", "await", "async", "get", "set", "static", "if", "else", "for", "while", "do", "switch",
+  "case", "default", "break", "continue", "return", "throw", "try", "catch", "finally", "var", "let",
+  "const", "enum", "import", "export", "extends", "super", "this", "true", "false", "null",
+  "undefined", "arguments", "eval", "with", "debugger", "implements", "interface", "package",
+  "private", "protected", "public", "abstract", "declare", "type", "namespace", "module", "as",
+  "satisfies", "is", "keyof", "infer", "unique", "readonly", "global", "from", "require"];
 const fragments = ["x", "x.y", "x.if", "x.if()", "obj.while()", "a.for(1)", "if (x)", "if (a; b)",
   "while (x)", "for (;;)", "for await (const x of y)", "a ? b :", "a +", "a /", "return", "typeof",
   "void", "delete x.y", "new X", "x in y", "x as number", "x as const", "x satisfies T", "f<T>(x)",
   "x?.y", "x?.if()", "(a, b)", "a = b", "a =>", "a,", "!x", "x!", "x++", "++x", "{ a: 1 }",
   "[1, 2]", "`t`", "'s'", "1e3", "0x1f", "case 1:", "do", "else", "yield", "await x", "<T>x",
-  "class A {}", "function g() {}", "x = function () {}"];
+  "class A {}", "function g() {}", "x = function () {}",
+  // Every reserved and contextual word in the property, method-call, optional-call and
+  // computed/string-key positions.
+  ...keywords.flatMap((word) => [`x.${word}`, `x.${word}()`, `x.${word}(a)`, `x?.${word}`,
+    `x?.${word}()`, `({ ${word}: 1 })`, `x["${word}"]`, `x?.["${word}"]`]),
+  "x[k]", "x?.[k]", "x[0]", "x?.[0]", "x?.(a)", "x?.[\"k\"]"];
 const joins = [" ", " ", " ", "\n", " // c\n", " /* c */ "];
 const tails = ["/re/", "/['\"]/", "/x/g", "/[a/]/"];
 let seed = 0x5eed;
@@ -140,7 +155,7 @@ const rnd = (n: number): number => {
 };
 let disagreements = 0, unknowns = 0, sawRegex = false, sawDivision = false;
 let first = "";
-for (let i = 0; i < 2000; i++) {
+for (let i = 0; i < 5000; i++) {
   const count = 1 + rnd(3);
   let prefix = "";
   for (let k = 0; k < count; k++) prefix += fragments[rnd(fragments.length)]! + joins[rnd(joins.length)]!;
