@@ -28,7 +28,11 @@ typedef struct {
 
 /** A face table: stable ids for resolved fonts (descriptor, variation axes, palette), plus one
  *  cached font at the last device size each was rasterized at. Bounded, because an animated
- *  font-variation-settings would otherwise allocate a CoreText font per frame forever. */
+ *  font-variation-settings would otherwise allocate a CoreText font per frame forever.
+ *
+ *  Single owner: one thread at a time mutates a GpuTextFonts (the compositor serializes glyph
+ *  emission per atlas). The table holds no mutable file statics, so two atlases on two threads
+ *  each own their own instance. */
 typedef struct GpuTextFonts GpuTextFonts;
 
 GpuTextFonts *gpu_text_fonts_create(void);
@@ -40,6 +44,17 @@ uint32_t gpu_text_face_id(GpuTextFonts *fonts, CTFontRef font);
 /** How many faces the table holds, and how many it has dropped, for tests and stats. */
 int gpu_text_face_count(GpuTextFonts *fonts);
 uint64_t gpu_text_face_evictions(GpuTextFonts *fonts);
+
+/** Glyph-cache counters: resolved-font probe hits and misses, face keys built, and COLR table
+ *  probes. For tests and stats; the struct is plain data the caller owns. */
+typedef struct {
+  uint64_t font_hits, font_misses, key_builds, colr_queries;
+} GpuTextCacheCounts;
+void gpu_text_cache_counts(GpuTextFonts *fonts, GpuTextCacheCounts *out);
+
+/** Test hook: make gpu_text_add_line copy the run's glyphs and positions even when CoreText
+ *  offers its own arrays, so the stack and heap copy paths can run under a sanitizer. */
+void gpu_text_force_copies(GpuTextFonts *fonts, int on);
 
 /** Where a command's glyphs go. `color` is straight 0xRRGGBBAA; `scale` the device scale. */
 typedef struct {

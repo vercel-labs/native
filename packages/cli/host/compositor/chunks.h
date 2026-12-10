@@ -35,6 +35,9 @@ typedef struct {
   // for a drawing command, which carries none.
   int32_t serial;
   double x, y, w, h, radius; // a clip's or a draw's geometry, in page pixels
+  // A rounded clip's per-corner radii in page pixels, tl.x,tl.y,tr.x,tr.y,br.x,br.y,bl.x,bl.y:
+  // the GPU evaluates them per fragment, so the walk must keep every corner, not just the largest.
+  double radii[8];
   CompMatrix matrix;         // the page-space matrix a transform opens
   int scroll;                // the transform is a scroll container's translation, not a CSS one
   float alpha;               // an effect group's alpha
@@ -81,6 +84,9 @@ typedef enum {
 /** A clip a chunk sits inside: a device-space rect, rounded when `r` is above zero. */
 typedef struct {
   double x, y, w, h, r;
+  // The rounded corners in device pixels (same order as CompCmdView.radii); zero when the clip is
+  // a plain rect, or when a radius was negative for that corner.
+  float radii[8];
   int transforms; // how many transforms were open when the clip was pushed
 } CompWalkClip;
 

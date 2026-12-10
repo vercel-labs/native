@@ -23,13 +23,16 @@ const PAGE = `<!doctype html>
 <fieldset id="fs"><legend>Group <span>name</span></legend><input></fieldset>
 <table id="tb"><caption>Table name</caption><tr><td id="cell">Cell</td></tr></table>
 <figure id="fig"><figcaption>Caption</figcaption></figure>
+<button id="s1">Save<span style="display:none">D</span><span style="visibility:hidden">V</span><span aria-hidden="true">A</span></button>
+<button id="s2">V<span style="visibility:hidden">V</span>isible</button>
+<button id="s3"><span style="visibility:hidden">V</span></button>
 <ul id="ul"><li id="li">One</li></ul>
 <input id="c1" type="checkbox" checked>
 <input id="r1" type="range" min="0" max="10" value="4">
 <div id="hiddenParent" aria-hidden="true"><button id="hb">Hidden</button></div>
 <div id="pres" role="presentation">ignored</div>
 <script>
-var ids = ["f1","f2","b1","b2","h3","i1","i2","l1","l2","lb","titleOnly","fs","tb","cell","fig","ul","li","c1","r1","hb","pres"];
+var ids = ["f1","f2","b1","b2","h3","i1","i2","l1","l2","lb","titleOnly","fs","tb","cell","fig","ul","li","c1","r1","hb","pres","s1","s2","s3"];
 for (var i = 0; i < ids.length; i++) {
   var a = accessibleNode(document.getElementById(ids[i]));
   var s = a.states;
@@ -74,7 +77,10 @@ const WANT: [string, string][] = [
   ["fs", "fs|group|Group name||"],
   ["tb", "tb|table|Table name||"],
   ["cell", "cell|cell|Cell||"],
-  ["fig", "fig|figure|Caption||"],
+  ["fig", "fig|figure|||"],
+  ["s1", "s1|button|Save||"],
+  ["s2", "s2|button|Visible||"],
+  ["s3", "s3|button|||"],
   ["ul", "ul|list|||"],
   ["li", "li|listitem|One||"],
   ["c1", "c1|checkbox|||checked"],

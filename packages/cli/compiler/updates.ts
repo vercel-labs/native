@@ -11,9 +11,10 @@
 // an update_url, so the check is opt-in.
 
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { assertInsideOutput } from "./bundle.ts";
+import { assertInsideOutput, dirChain, makeChain } from "./bundle.ts";
+import { removeBuildPath } from "./build-dir.ts";
 import { Diagnostics } from "./diagnostics.ts";
 import { findAll, parseHtml } from "./html.ts";
 import { PAGE_TABLES_DIR } from "../shared/page-tables.ts";
@@ -108,7 +109,12 @@ export function updateConfigOf(resources: string, htmlPath: string): UpdateConfi
  */
 function writeExclusive(file: string, text: string, root: string): void {
   const dir = dirname(file);
-  mkdirSync(dir, { recursive: true });
+  // The directory is made one name at a time from the bundle: a link planted at one of the names
+  // between them would aim this write outside it.
+  const bad = makeChain(dirChain(dir, root));
+  if (bad !== null) {
+    throw new Error(`native: refusing to write ${file}: ${bad.path} is ${bad.link ? "a symbolic link" : "a file"}, not a directory`);
+  }
   const held = lstatSync(dir);
   if (held.isSymbolicLink() || !held.isDirectory()) {
     throw new Error(`native: refusing to write ${file}: ${dir} is not a real directory`);
@@ -136,7 +142,9 @@ export function writeUpdateConfig(resources: string, htmlPath: string): UpdateCo
   const file = join(resources, PAGE_TABLES_DIR, UPDATE_CONFIG_FILE);
   const config = updateConfigOf(resources, htmlPath);
   if (config === null) {
-    rmSync(file, { force: true });
+    // A link on the way to the file is unlinked itself rather than followed into the directory it
+    // names, and the file this bundle wrote is removed.
+    removeBuildPath(resources, file);
     return null;
   }
   writeExclusive(file, JSON.stringify(config, null, 2) + "\n", resources);
