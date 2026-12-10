@@ -9950,6 +9950,17 @@ void host_clipboard_read(const uint8_t *format, size_t n, text_cb cb) {
   }
 }
 
+/** The pasteboard is read inside the call: it is never a pipe another program owns, so there is
+ *  no deferred read to start. hostClipboardRead answers the value. */
+int32_t host_clipboard_read_start(const uint8_t *format, size_t n) {
+  (void)format;
+  (void)n;
+  return 0;
+}
+int32_t host_clipboard_read_status(void) { return 0; }
+void host_clipboard_read_value(text_cb cb) { cb((const uint8_t *)"", 0); }
+void host_clipboard_read_cancel(void) {}
+
 /**
  * Replaces the clipboard's contents: the text as text/plain, and the markup as text/html when it
  * isn't empty. A headless run writes the two files its pasteboard lives in instead.
@@ -11879,6 +11890,7 @@ static int metal_cmd_view(void *ctx, int list_id, int index, CompCmdView *out) {
       out->kind = c->radius > 0 ? COMP_CMD_CLIP_ROUND : COMP_CMD_CLIP;
       out->x = c->x; out->y = c->y; out->w = c->w; out->h = c->h;
       out->radius = c->radius;
+      for (int k = 0; k < 8; k++) out->radii[k] = c->radius > 0 ? c->radius : 0;
       return 1;
     case CMD_CLIP_ROUND: {
       out->kind = COMP_CMD_CLIP_ROUND;
@@ -11886,6 +11898,7 @@ static int metal_cmd_view(void *ctx, int list_id, int index, CompCmdView *out) {
       double r = 0;
       for (int k = 0; k < 8; k++) if (c->r[k] > r) r = c->r[k];
       out->radius = r;
+      for (int k = 0; k < 8; k++) out->radii[k] = c->r[k] > 0 ? c->r[k] : 0;
       return 1;
     }
     case CMD_CLIP_POLY:
@@ -12031,9 +12044,16 @@ static int raster_chunk_rgba(const CompWalkChunk *c, const CompMatrix *m, int cl
   for (int k = 0; clips && k < c->clip_count; k++) {
     const CompWalkClip *cl = &c->clips[k];
     CGRect rect = CGRectMake(cl->x, cl->y, cl->w, cl->h);
-    CGPathRef path = cl->r > 0
-        ? CGPathCreateWithRoundedRect(rect, cl->r, cl->r, NULL)
-        : CGPathCreateWithRect(rect, NULL);
+    CGPathRef path = NULL;
+    double rr[8];
+    int corners = 0;
+    for (int i = 0; i < 8; i++) {
+      rr[i] = cl->radii[i];
+      if (rr[i] > 0.0) corners = 1;
+    }
+    if (corners) path = round_path(cl->x, cl->y, cl->w, cl->h, rr);
+    else if (cl->r > 0) path = CGPathCreateWithRoundedRect(rect, cl->r, cl->r, NULL);
+    else path = CGPathCreateWithRect(rect, NULL);
     if (path != NULL) {
       CGContextAddPath(bctx, path);
       CGContextClip(bctx);
@@ -12546,6 +12566,7 @@ static int own_space_clips(const CompWalkChunk *c, double scale, CompWalkChunk *
     o->w = cl->w / sx;
     o->h = cl->h / sy;
     o->r = cl->r / sx;
+    for (int i = 0; i < 8; i++) o->radii[i] = (float)(cl->radii[i] / (i & 1 ? sy : sx));
   }
   return 1;
 }
@@ -13413,6 +13434,7 @@ static uint64_t chunk_key(const CompWalkChunk *c, int own, const CompMatrix *ras
       h = key_double(h, c->clips[k].w);
       h = key_double(h, c->clips[k].h);
       h = key_double(h, c->clips[k].r);
+      for (int i = 0; i < 8; i++) h = key_double(h, c->clips[k].radii[i]);
     }
   }
   if (!key_range(&h, l, (size_t)c->first, (size_t)c->count, 0)) return 0;
