@@ -7247,7 +7247,9 @@ export class File extends Blob {
   readonly lastModified: number;
 
   constructor(parts: any[], name: string, options?: { type?: string; lastModified?: number }) {
-    super(parts, { type: options === undefined ? undefined : options.type });
+    // Passing undefined for an optional property is not the same as leaving it out under
+    // exactOptionalPropertyTypes, so the options object is made only when there is a type.
+    super(parts, options?.type === undefined ? undefined : { type: options.type });
     this.name = String(name);
     this.lastModified = options === undefined || options.lastModified === undefined
       ? Date.now() : Number(options.lastModified);
