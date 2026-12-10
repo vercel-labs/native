@@ -223,6 +223,7 @@
     "move-focus.ts": 130,
     "multicol.ts": 144,
     "nesting.ts": 183,
+    "net-registry.ts": 1400,
     "node-env.ts": 191,
     "outline.ts": 127,
     "overflow-axes.ts": 131,

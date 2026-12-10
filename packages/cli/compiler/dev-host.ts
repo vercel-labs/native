@@ -511,6 +511,9 @@ export function devHostSource(dir: string): string {
     'import { requireModule } from "@scriptc/node";',
     `import { run } from ${JSON.stringify(join(RUNTIME, "app.ts").split("\\").join("/"))};`,
     `import { onScripts } from ${JSON.stringify(join(RUNTIME, "app/dev.ts").split("\\").join("/"))};`,
+    // Dev runs have no build-time feature scan: the network installer and the app's storage
+    // identity are here for every page, so a fetch in the island carries cookies like a build.
+    `import ${JSON.stringify(join(RUNTIME, "net-all.ts").split("\\").join("/"))};`,
     'const loader = requireModule("./island-loader.mjs");',
     "loader.installGlobals();",
     "onScripts(loader);",
