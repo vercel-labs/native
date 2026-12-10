@@ -490,6 +490,25 @@ check("windowAliases reads self and globalThis",
 const commentAlias = windowAliases("// window.commented = 1;\n/* window.quoted = 1; */", new Set<string>(), new Set<string>());
 check("windowAliases skips a name a comment writes", commentAlias === "", JSON.stringify(commentAlias));
 // A `/` after a property named `of` divides, so the operand is still code.
+const arrowBare = windowAliases("(function(root){ const f = root => { root.hidden = 1; }; root.real = 1; })(window);", new Set<string>(), new Set<string>());
+check("windowAliases ignores an unparenthesized arrow's shadowing parameter",
+  !arrowBare.includes("hidden") && arrowBare.includes("var real = window.real;"), JSON.stringify(arrowBare));
+const arrowParens = windowAliases("(function(root){ const f = (root) => { root.hidden = 1; }; root.real = 1; })(window);", new Set<string>(), new Set<string>());
+check("windowAliases ignores a parenthesized arrow's shadowing parameter",
+  !arrowParens.includes("hidden") && arrowParens.includes("var real = window.real;"), JSON.stringify(arrowParens));
+const destructured = windowAliases("(function(root){ function inner({root}) { root.hidden = 1; } root.real = 1; })(window);", new Set<string>(), new Set<string>());
+check("windowAliases ignores a destructured shadowing parameter",
+  !destructured.includes("hidden") && destructured.includes("var real = window.real;"), JSON.stringify(destructured));
+const caught = windowAliases("(function(root){ try { throw {}; } catch (root) { root.hidden = 1; } root.real = 1; })(window);", new Set<string>(), new Set<string>());
+check("windowAliases ignores a catch clause's shadowing parameter",
+  !caught.includes("hidden") && caught.includes("var real = window.real;"), JSON.stringify(caught));
+const outerArrow = windowAliases("((root) => { root.helper = 1; })(window);", new Set<string>(), new Set<string>());
+check("windowAliases reads a write through an arrow IIFE's window parameter",
+  outerArrow.includes("var helper = window.helper;"), JSON.stringify(outerArrow));
+const outerArrowBare = windowAliases("(root => { root.helper = 1; })(window);", new Set<string>(), new Set<string>());
+check("windowAliases reads a write through an unparenthesized arrow IIFE",
+  outerArrowBare.includes("var helper = window.helper;"), JSON.stringify(outerArrowBare));
+
 const adjacentFunction = windowAliases("(function(root){ function inner(root){root.hidden = 1;} root.real = 1; })(window);", new Set<string>(), new Set<string>());
 check("windowAliases ignores a shadowing write that starts right after the brace",
   !adjacentFunction.includes("hidden") && adjacentFunction.includes("var real = window.real;"), JSON.stringify(adjacentFunction));

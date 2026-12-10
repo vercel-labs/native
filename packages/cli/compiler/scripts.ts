@@ -1697,6 +1697,41 @@ export function windowVarAliases(text: string): string {
   return out;
 }
 
+/** Whether a declaration list (the text after let/const/var, up to its terminator) binds `name`:
+ *  the binding part of each top-level declarator, before its initializer. `const f = root => …`
+ *  binds `f`, not `root`; `{a: root}` and `[root]` do bind `root`. */
+function declarationBinds(list: string, name: string): boolean {
+  const re = new RegExp(`(?:^|[^A-Za-z0-9_$])${name}(?:[^A-Za-z0-9_$]|$)`);
+  let depth = 0;
+  let start = 0;
+  const parts: string[] = [];
+  for (let i = 0; i < list.length; i++) {
+    const c = list[i];
+    if (c === "{" || c === "[" || c === "(") depth++;
+    else if (c === "}" || c === "]" || c === ")") depth--;
+    else if (c === "," && depth === 0) {
+      parts.push(list.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(list.slice(start));
+  for (const part of parts) {
+    let d = 0;
+    let eq = -1;
+    for (let i = 0; i < part.length; i++) {
+      const c = part[i];
+      if (c === "{" || c === "[" || c === "(") d++;
+      else if (c === "}" || c === "]" || c === ")") d--;
+      else if (c === "=" && d === 0) {
+        eq = i;
+        break;
+      }
+    }
+    if (re.test(eq < 0 ? part : part.slice(0, eq))) return true;
+  }
+  return false;
+}
+
 export function windowAliases(text: string, bound: Set<string>, declared: Set<string>): string {
   let out = "";
   const code = codeOnly(text);
@@ -1715,7 +1750,7 @@ export function windowAliases(text: string, bound: Set<string>, declared: Set<st
   // page's global through its parameter, which a browser resolves as a bare `x` in a later script
   // just the same. The parameter is the window only where the call passes one, so the closing
   // brace's call is what decides it.
-  const iife = /function\s*(?:[A-Za-z_$][A-Za-z0-9_$]*\s*)?\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\)\s*\{/g;
+  const iife = /function\s*(?:[A-Za-z_$][A-Za-z0-9_$]*\s*)?\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\)\s*\{|(?:^|[^A-Za-z0-9_$.])\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\)\s*=>\s*\{|(?:^|[^A-Za-z0-9_$.])([A-Za-z_$][A-Za-z0-9_$]*)\s*=>\s*\{/g;
   for (let f = iife.exec(code); f !== null; f = iife.exec(code)) {
     const bodyStart = f.index + f[0].length;
     let depth = 1;
@@ -1728,7 +1763,7 @@ export function windowAliases(text: string, bound: Set<string>, declared: Set<st
     if (depth !== 0) continue;
     const call = /^\s*\)?\s*\(\s*(?:window|self|globalThis)\s*\)/.exec(code.slice(at));
     if (call === null) continue;
-    const paramName = f[1];
+    const paramName = f[1] ?? f[2] ?? f[3];
     const param = paramName.replace(/\$/g, "\\$");
     const body = code.slice(bodyStart, at - 1);
     // A nested scope that declares the same name binds the write to itself, not to the
@@ -1742,7 +1777,7 @@ export function windowAliases(text: string, bound: Set<string>, declared: Set<st
         if (start !== undefined) braces.push({ open: start, close: i });
       }
     }
-    const fnRe = /function\s*[A-Za-z_$][A-Za-z0-9_$]*\s*\(([^)]*)\)\s*\{|function\s*\(([^)]*)\)\s*\{|\(([^)]*)\)\s*=>\s*\{/g;
+    const fnRe = /function\s*[A-Za-z_$][A-Za-z0-9_$]*\s*\(([^)]*)\)\s*\{|function\s*\(([^)]*)\)\s*\{|\(([^)]*)\)\s*=>\s*\{|\(?([A-Za-z_$][A-Za-z0-9_$]*)\s*=>\s*\{/g;
     const declares = (params: string): boolean =>
       new RegExp(`(?:^|[^A-Za-z0-9_$])${param}(?:[^A-Za-z0-9_$]|$)`).test(params);
     const fnBodies: [number, number][] = [];
@@ -1751,23 +1786,42 @@ export function windowAliases(text: string, bound: Set<string>, declared: Set<st
       const brace = braces.find((b) => b.open === body.indexOf("{", m.index + m[0].length - 1));
       if (brace === undefined) continue;
       fnBodies.push([brace.open, brace.close]);
-      if (declares(m[1] ?? m[2] ?? m[3] ?? "")) shadowed.push([brace.open, brace.close]);
+      if (declares(m[1] ?? m[2] ?? m[3] ?? m[4] ?? "")) shadowed.push([brace.open, brace.close]);
     }
     const innermost = (from: number): { open: number; close: number } | null => {
       let best: { open: number; close: number } | null = null;
       for (const b of braces) if (b.open < from && from < b.close && (best === null || b.close - b.open < best.close - best.open)) best = b;
       return best;
     };
-    const blockDecl = new RegExp(`\\b(?:let|const)\\s+[^;]*?\\b${param}\\b|\\bcatch\\s*\\(\\s*${param}\\s*\\)`, "g");
-    for (let m = blockDecl.exec(body); m !== null; m = blockDecl.exec(body)) {
-      const block = innermost(m.index);
-      shadowed.push(block === null ? [0, body.length] : [block.open, block.close]);
+    // A declaration binds the name only in its declarator's binding part: `const f = root => …`
+    // mentions the name in an initializer and binds only `f`.
+    const keyword = /\b(let|const|var)\s+/g;
+    for (let m = keyword.exec(body); m !== null; m = keyword.exec(body)) {
+      let depth = 0;
+      let end = m.index + m[0].length;
+      for (; end < body.length; end++) {
+        const c = body[end];
+        if (c === "{" || c === "[" || c === "(") depth++;
+        else if (c === "}" || c === "]" || c === ")") { if (depth === 0) break; depth--; }
+        else if ((c === ";" || c === "\n") && depth === 0) break;
+      }
+      if (!declarationBinds(body.slice(m.index + m[0].length, end), paramName)) continue;
+      if (m[1] === "var") {
+        let best: [number, number] | null = null;
+        for (const b of fnBodies) if (b[0] < m.index && m.index < b[1] && (best === null || b[1] - b[0] < best[1] - best[0])) best = b;
+        shadowed.push(best ?? [0, body.length]);
+      } else {
+        const block = innermost(m.index);
+        shadowed.push(block === null ? [0, body.length] : [block.open, block.close]);
+      }
     }
-    const varDecl = new RegExp(`\\bvar\\s+[^;]*?\\b${param}\\b`, "g");
-    for (let m = varDecl.exec(body); m !== null; m = varDecl.exec(body)) {
-      let best: [number, number] | null = null;
-      for (const b of fnBodies) if (b[0] < m.index && m.index < b[1] && (best === null || b[1] - b[0] < best[1] - best[0])) best = b;
-      shadowed.push(best ?? [0, body.length]);
+    const catchParam = new RegExp(`\\bcatch\\s*\\(\\s*${param}\\s*\\)`, "g");
+    for (let m = catchParam.exec(body); m !== null; m = catchParam.exec(body)) {
+      // The binding covers the catch block that follows the parameter list, not the block the
+      // `catch` keyword stands in.
+      const open = body.indexOf("{", m.index + m[0].length);
+      const block = braces.find((b) => b.open === open);
+      shadowed.push(block === undefined ? [0, body.length] : [block.open, block.close]);
     }
     // The write's own offset, not the match's: the match carries the character before the
     // parameter, which is the opening brace itself for a write that starts a scope's body.
