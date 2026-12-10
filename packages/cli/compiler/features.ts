@@ -512,13 +512,96 @@ interface JsxFacts {
  *  not the file type. Anything else can produce a file type on its own and keeps the feature. */
 function propType(expr: string): boolean {
   const src = stripParens(expr);
-  if (src.replace(/\s+/g, "") === "props.type") return true;
+  if (isPropsType(src)) return true;
   const at = topLevelIndex(src, "??");
-  if (at < 0) return false;
-  const left = stripParens(src.slice(0, at));
-  if (left.replace(/\s+/g, "") !== "props.type") return false;
-  const fallback = constantString(src.slice(at + 2));
-  return fallback !== null && fallback.toLowerCase() !== "file";
+  if (at >= 0) {
+    if (!isPropsType(stripParens(src.slice(0, at)))) return false;
+    return nonFileConstant(src.slice(at + 2));
+  }
+  const ternary = conditionalParts(src);
+  if (ternary === null) return false;
+  const missing = missingTest(ternary.condition);
+  if (missing === "missing-true") return isPropsType(ternary.whenFalse) && nonFileConstant(ternary.whenTrue);
+  if (missing === "missing-false") return isPropsType(ternary.whenTrue) && nonFileConstant(ternary.whenFalse);
+  return false;
+}
+
+/** Whether an expression is exactly the props' input type. */
+function isPropsType(expr: string): boolean {
+  return stripParens(expr).replace(/\s+/g, "") === "props.type";
+}
+
+/** Whether an expression evaluates to a fixed string that is not the file type. */
+function nonFileConstant(expr: string): boolean {
+  const value = constantString(expr);
+  return value !== null && value.toLowerCase() !== "file";
+}
+
+/** A ternary's condition and two branches, when the expression is one at the top level. */
+function conditionalParts(expr: string): { condition: string; whenTrue: string; whenFalse: string } | null {
+  let i = 0;
+  let question = -1;
+  while (i < expr.length) {
+    const c = expr[i];
+    if (c === "\\") { i += 2; continue; }
+    if (c === "'" || c === '"') { i = skipQuoted(expr, i, c); continue; }
+    if (c === "`") { i = skipTemplate(expr, i); continue; }
+    if (c === "(" || c === "[" || c === "{") { i = skipBalanced(expr, i); continue; }
+    if (c === "?") {
+      if (expr[i + 1] === "?" || expr[i + 1] === ".") { i += 2; continue; }
+      question = i;
+      break;
+    }
+    i++;
+  }
+  if (question < 0) return null;
+  let depth = 0;
+  let j = question + 1;
+  let nested = 0;
+  for (; j < expr.length; j++) {
+    const c = expr[j];
+    if (c === "\\") { j++; continue; }
+    if (c === "'" || c === '"') { j = skipQuoted(expr, j, c) - 1; continue; }
+    if (c === "`") { j = skipTemplate(expr, j) - 1; continue; }
+    if (c === "(" || c === "[" || c === "{") { j = skipBalanced(expr, j) - 1; continue; }
+    if (c === "?") {
+      if (expr[j + 1] !== "?" && expr[j + 1] !== ".") nested++;
+      continue;
+    }
+    if (c === ":") {
+      if (nested === 0) {
+        return {
+          condition: expr.slice(0, question).trim(),
+          whenTrue: expr.slice(question + 1, j).trim(),
+          whenFalse: expr.slice(j + 1).trim(),
+        };
+      }
+      nested--;
+    }
+  }
+  return null;
+}
+
+/** Whether a condition tests the props' input type for being missing: true when the type is
+ *  absent, or true when it is present. */
+function missingTest(condition: string): "missing-true" | "missing-false" | null {
+  const c = stripParens(condition).replace(/\s+/g, " ").replace(/\s*\.\s*/g, ".").trim();
+  const tests: [RegExp, "missing-true" | "missing-false"][] = [
+    [/^props\.type === undefined$/, "missing-true"],
+    [/^undefined === props\.type$/, "missing-true"],
+    [/^props\.type == null$/, "missing-true"],
+    [/^null == props\.type$/, "missing-true"],
+    [/^props\.type !== undefined$/, "missing-false"],
+    [/^undefined !== props\.type$/, "missing-false"],
+    [/^props\.type != null$/, "missing-false"],
+    [/^null != props\.type$/, "missing-false"],
+    [/^typeof props\.type === (["'])undefined\1$/, "missing-true"],
+    [/^(["'])undefined\1 === typeof props\.type$/, "missing-true"],
+    [/^typeof props\.type !== (["'])undefined\1$/, "missing-false"],
+    [/^(["'])undefined\1 !== typeof props\.type$/, "missing-false"],
+  ];
+  for (const [pattern, kind] of tests) if (pattern.test(c)) return kind;
+  return null;
 }
 
 /** The offset just after the bracket group that starts at `i` (`(`, `[` or `{`), or the end of
@@ -765,6 +848,106 @@ function escapes(code: string, decl: Decl, excluded: ReadonlySet<number>): boole
   return false;
 }
 
+/** The block starts (`{`) that contain `pos`, innermost first. */
+function blocksAt(code: string, pos: number): number[] {
+  const stack: number[] = [];
+  let i = 0;
+  while (i < pos && i < code.length) {
+    const c = code[i];
+    if (c === "\\") { i += 2; continue; }
+    if (c === "'" || c === '"') { i = skipQuoted(code, i, c); continue; }
+    if (c === "`") { i = skipTemplate(code, i); continue; }
+    if (c === "{") stack.push(i);
+    else if (c === "}") stack.pop();
+    i++;
+  }
+  return stack.reverse();
+}
+
+/** The name of the named function whose body directly holds `pos`, or null when the enclosing
+ *  function is anonymous or the body belongs to a construct this scan does not follow. */
+function enclosingFunctionName(code: string, pos: number): string | null {
+  for (const start of blocksAt(code, pos)) {
+    const prefix = code.slice(Math.max(0, start - 160), start).trimEnd();
+    if (prefix.endsWith("=>")) {
+      const named = /(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>$/.exec(prefix);
+      return named === null ? null : named[1]!;
+    }
+    const func = /\bfunction\s+([A-Za-z_$][\w$]*)\s*\([^)]*\)$/.exec(prefix);
+    if (func !== null) return func[1]!;
+    if (/\bfunction\s*\([^)]*\)$/.test(prefix)) return null;
+    if (/^(?:async\s+)?[A-Za-z_$][\w$]*\s*\([^)]*\)$/.test(prefix.trim()) &&
+      !/^(?:if|for|while|switch|catch|with|function)$/.test(prefix.trim().split(/\s|\(/)[0]!)) {
+      // A method body: its call sites are reached through an object this scan does not follow.
+      return null;
+    }
+  }
+  return null;
+}
+
+/** Whether a use of a parsed document only reads from it: a query, an attribute map or text. */
+function documentReadOnly(code: string, at: number, name: string): boolean {
+  let i = at + name.length;
+  let safe = false;
+  while (i < code.length) {
+    let j = i;
+    while (j < code.length && /\s/.test(code[j]!)) j++;
+    if (code[j] === "[") {
+      i = skipBalanced(code, j);
+      safe = true;
+      continue;
+    }
+    if (code[j] !== ".") break;
+    const member = /^\.\s*([A-Za-z_$][\w$]*)/.exec(code.slice(j));
+    if (member === null) return false;
+    const prop = member[1]!;
+    j += member[0].length;
+    if (["querySelector", "querySelectorAll", "getElementsByTagName", "getElementsByClassName", "getElementById"].includes(prop)) {
+      let k = j;
+      while (k < code.length && /\s/.test(code[k]!)) k++;
+      if (code[k] !== "(") return false;
+      i = skipBalanced(code, k);
+      safe = true;
+      continue;
+    }
+    if (!["attributes", "textContent", "innerText", "title", "nodeType", "nodeName", "childElementCount"].includes(prop)) return false;
+    safe = true;
+    i = j;
+  }
+  return safe;
+}
+
+/** Whether any node-adopting call is handed the named value. */
+function adoptsIdentifier(code: string, name: string): boolean {
+  const pattern = /\b(?:importNode|adoptNode|appendChild|append|prepend|replaceChildren|insertBefore|replaceWith|after|before)\s*\(/g;
+  const word = new RegExp(`\\b${escapeRegExp(name)}\\b`);
+  for (const match of code.matchAll(pattern)) {
+    const open = (match.index ?? 0) + match[0].length - 1;
+    const args = code.slice(open + 1, skipBalanced(code, open) - 1);
+    if (word.test(args)) return true;
+  }
+  return false;
+}
+
+/** Whether every call site of a named function only reads the returned parsed document. */
+function callersReadOnly(code: string, name: string): boolean {
+  const pattern = new RegExp(`(?:^|[^.\\w$])${escapeRegExp(name)}\\s*\\(`, "g");
+  let found = 0;
+  for (const match of code.matchAll(pattern)) {
+    const at = (match.index ?? 0) + match[0].indexOf(name);
+    if (/function\s+$/.test(code.slice(Math.max(0, at - 20), at))) continue;
+    found++;
+    const binding = assignmentBinding(code, at);
+    if (binding === null || binding.exported) return false;
+    if (adoptsIdentifier(code, binding.name)) return false;
+    for (const use of identifierAt(code, binding.name)) {
+      if (use === binding.at) continue;
+      if (!documentReadOnly(code, use, binding.name)) return false;
+    }
+  }
+  return found > 0;
+}
+
 /** The name of the component whose body holds `pos`: the nearest preceding function or
  *  capitalized arrow-function declaration. */
 function enclosingComponent(code: string, pos: number): string | null {
@@ -927,8 +1110,12 @@ function scanSource(text: string, templateIds: ReadonlySet<string> = new Set()):
       // Run-time markup in an inert document: its nodes count only if the value escapes.
       const binding = assignmentBinding(code, match.index ?? 0);
       if (binding === null) {
-        facts.fileInput = true;
-        facts.dynamicTag = true;
+        // A returned document may still be inert if every caller only reads from it.
+        const fn = enclosingFunctionName(code, match.index ?? 0);
+        if (fn === null || !callersReadOnly(code, fn)) {
+          facts.fileInput = true;
+          facts.dynamicTag = true;
+        }
       } else {
         parsed.push(binding);
       }

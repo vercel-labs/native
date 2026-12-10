@@ -104,8 +104,29 @@ ok("a wrapper whose fallback is a run-time value keeps the feature",
   scan({ app: appTsx(`function T(props: { type?: string }) { return <input type={props.type ?? fallback()} />; }\n<T type="text" />`) }).fileInput);
 ok("a wrapper called with a concatenated file type keeps the feature",
   scan({ app: appTsx(wrapper('<TextInput type={"fi" + "le"} />')) }).fileInput);
-ok("a wrapper with a conditional type keeps the feature",
-  scan({ app: appTsx(`function T(props: { type?: string }) { return <input type={props.type === undefined ? "text" : props.type} />; }\n<T type="password" />`) }).fileInput);
+const conditional = (expr: string, calls = '<T type="password" />') =>
+  `function T(props: { type?: string }) { return <input type={${expr}} />; }\n${calls}`;
+for (const expr of [
+  'props.type === undefined ? "text" : props.type',
+  'props.type !== undefined ? props.type : "text"',
+  'props.type == null ? "text" : props.type',
+  'props.type != null ? props.type : "text"',
+  'typeof props.type === "undefined" ? "text" : props.type',
+  'typeof props.type !== "undefined" ? props.type : "text"',
+  'undefined === props.type ? "text" : props.type',
+  'null == props.type ? "text" : props.type',
+  '"undefined" === typeof props.type ? "text" : props.type',
+]) {
+  ok(`a wrapper conditional is a passthrough: ${expr}`, !scan({ app: appTsx(conditional(expr)) }).fileInput);
+}
+ok("a wrapper conditional whose fallback is file keeps the feature",
+  scan({ app: appTsx(conditional('props.type === undefined ? "file" : props.type')) }).fileInput);
+ok("a wrapper's truthiness check keeps the feature",
+  scan({ app: appTsx(conditional('props.type ? props.type : "text"')) }).fileInput);
+ok("a wrapper conditional that does not pass the prop through keeps the feature",
+  scan({ app: appTsx(conditional('props.type === undefined ? "text" : "password"')) }).fileInput);
+ok("a wrapper conditional call with a file type keeps the feature",
+  scan({ app: appTsx(conditional('props.type === undefined ? "text" : props.type', '<T type="file" />')) }).fileInput);
 
 // The direct API names.
 ok("showPicker keeps the feature", scan({ app: app("el.showPicker();") }).fileInput);
@@ -188,6 +209,23 @@ ok("another object's parseFromString is not inert",
   scan({ app: app('const doc = thing.parseFromString(markup, "text/html");') }).fileInput);
 ok("an XML parse does not keep the feature for HTML markup",
   !scan({ app: app('new DOMParser().parseFromString(\'<input type="file"/>\', "image/svg+xml");') }).fileInput);
+
+// A parsed document returned from a named function can be followed to its callers.
+const parseDoc = 'function parseDoc(markup: string) { return new DOMParser().parseFromString(markup, "text/html"); }';
+ok("a returned parsed document read only through querySelector stays inert",
+  !scan({ app: app(`${parseDoc}\nconst doc = parseDoc(x); const t = doc.querySelector("p").textContent;`) }).fileInput);
+ok("a returned parsed document read only through getElementsByTagName stays inert",
+  !scan({ app: app(`${parseDoc}\nconst doc = parseDoc(x); const a = doc.getElementsByTagName("p")[0].attributes;`) }).fileInput);
+ok("a returned parsed document whose caller adopts a node keeps the feature",
+  scan({ app: app(`${parseDoc}\nconst doc = parseDoc(x); live.appendChild(doc.body.firstChild);`) }).fileInput);
+ok("a returned parsed document whose caller adopts a query result keeps the feature",
+  scan({ app: app(`${parseDoc}\nconst doc = parseDoc(x); live.append(doc.querySelector("p"));`) }).fileInput);
+ok("a returned parsed document passed on by its caller keeps the feature",
+  scan({ app: app(`${parseDoc}\nconst doc = parseDoc(x); handle(doc);`) }).fileInput);
+ok("a returned parsed document with no call site keeps the feature",
+  scan({ app: app(parseDoc) }).fileInput);
+ok("a parsed document returned from an anonymous callback keeps the feature",
+  scan({ app: app('fetch(u).then(text => { return new DOMParser().parseFromString(text, "text/html"); });') }).fileInput);
 
 // A template's content is inert until adopted or appended.
 const template = (body: string, rest = "") => `const tpl = document.createElement("template");\n${body}\n${rest}`;
