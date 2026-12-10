@@ -2348,8 +2348,46 @@ export function openApp(input: string, bundled = false): AppBuild {
 }
 
 
-/** The source files of the build: the app's copies, a package's copies, and the generated handler
- *  and inline scripts. Declarations are skipped: they describe no runtime access. */
+/** A script's text without its comments. The scans look for code, and a comment that says a
+ *  classic bundle holds the scripts "in document order" is not a feature test. String literals are
+ *  kept as they are. */
+function withoutComments(text: string): string {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    const ch = text.charAt(i);
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const quote = ch;
+      out += ch;
+      i++;
+      while (i < text.length) {
+        const c = text.charAt(i);
+        out += c;
+        i++;
+        if (c === "\\") { if (i < text.length) { out += text.charAt(i); i++; } continue; }
+        if (c === quote) break;
+      }
+      continue;
+    }
+    if (ch === "/" && text.charAt(i + 1) === "/") {
+      while (i < text.length && text.charAt(i) !== "\n") i++;
+      continue;
+    }
+    if (ch === "/" && text.charAt(i + 1) === "*") {
+      i += 2;
+      while (i < text.length && !(text.charAt(i) === "*" && text.charAt(i + 1) === "/")) i++;
+      i += 2;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+/** The scripts of the build: the app's copies, a package's copies, the page's classic bundle, its
+ *  inline scripts and its generated handler file. All of them run and can reach a global, so all
+ *  of them are scanned; declarations are skipped (they describe no runtime access). */
 function programTexts(srcDir: string, out: string[] = []): string[] {
   let entries;
   try {
@@ -2363,11 +2401,10 @@ function programTexts(srcDir: string, out: string[] = []): string[] {
       programTexts(path, out);
       continue;
     }
-    if (entry.name.startsWith(".")) continue; // generated metadata, not a script
     if (/\.d\.[cm]?ts$/.test(entry.name) || entry.name === "package.json") continue;
     if (!/\.(?:[cm]?[jt]sx?|json)$/.test(entry.name)) continue;
     try {
-      out.push(readFileSync(path, "utf8"));
+      out.push(withoutComments(readFileSync(path, "utf8")));
     } catch {
       // A file that vanished contributes nothing.
     }
@@ -2539,9 +2576,20 @@ export function programReachesGlobalsDynamically(srcDir: string): boolean {
 /** Whether a script creates an audio or video element, which loads its source through fetch (a
  *  bundled clip has no other reader) and so links the network APIs even when it names none. */
 export function programCreatesMedia(srcDir: string): boolean {
-  const creates = /\.createElement(?:NS)?\s*\([^)]*?["'`](?:audio|video)["'`]|\bnew\s+Audio\s*\(/;
+  const createsPatterns = [
+    // A literal tag: document.createElement("video"), React.createElement("video").
+    /\.createElement(?:NS)?\s*\([^)]*?["'`](?:audio|video)["'`]/,
+    // A tag in a variable or computed expression: fail closed, it may name a media element.
+    /\.createElement(?:NS)?\s*\(\s*(?!["'`])/,
+    // The JSX element itself, before the build's transform lowers it.
+    /<(?:audio|video)(?=[\s/>])/,
+    // A framework's own element call: jsx("video", …), h("audio", …), createElement("video", …).
+    /\b(?:jsx|jsxs|jsxDEV|h|createElement)\s*\(\s*["'`](?:audio|video)["'`]/,
+    // The page's audio constructor.
+    /\bnew\s+Audio\s*\(/,
+  ];
   for (const text of programTexts(srcDir)) {
-    if (creates.test(text)) return true;
+    for (const creates of createsPatterns) if (creates.test(text)) return true;
   }
   return false;
 }

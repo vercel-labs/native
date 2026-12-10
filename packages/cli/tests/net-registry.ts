@@ -63,6 +63,26 @@ for (const [name, body, expected] of mediaCases) {
   writeFileSync(join(dir, "app.ts"), body);
   check(`the scan sees ${name} as ${expected ? "creating media" : "not creating media"}`, programCreatesMedia(dir) === expected);
 }
+// The page's generated scripts are scanned too: its classic bundle, its inline scripts and its
+// handler file all run. A comment is not code.
+const extraScan: [string, string, string, "dynamic" | "media", boolean][] = [
+  ["an inline script's computed access", ".inline-0.js", `const f = (window as any)["fe" + "tch"];`, "dynamic", true],
+  ["a handler's computed access", ".handlers.js", `__nativeAttachHandler(0, "click", function () { return (window as any)["XMLHttp" + "Request"]; });`, "dynamic", true],
+  ["a classic bundle's comment", ".scripts.ts", `// the page's classic scripts, in document order\nconsole.log(1);`, "dynamic", false],
+  ["a handler's variable tag", ".handlers.js", `document.createElement(tag);`, "media", true],
+  ["a JSX video element", "app.tsx", `const v = <video src={x} />;`, "media", true],
+  ["a JSX audio element", "app.tsx", `const a = <audio controls />;`, "media", true],
+  ["a framework jsx() video", "app.js", `const v = jsx("video", {});`, "media", true],
+  ["a framework h() audio", "app.js", `const a = h("audio", {});`, "media", true],
+  ["a variable tag", "app.ts", `const tag = "vi" + "deo"; document.createElement(tag);`, "media", true],
+];
+for (const [name, file, body, kind, expected] of extraScan) {
+  const folder = join(scan, `extra-${name.replace(/[^a-z]+/gi, "-")}`);
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(join(folder, file), body);
+  const got = kind === "dynamic" ? programReachesGlobalsDynamically(folder) : programCreatesMedia(folder);
+  check(`the scan sees ${name} as ${expected ? (kind === "dynamic" ? "dynamic" : "creating media") : "static"}`, got === expected);
+}
 check("a local media source is a file", isLocalMediaSource("clip.mp4") && isLocalMediaSource("/media/x.mp4")
   && isLocalMediaSource("file:///tmp/x.mp4") && isLocalMediaSource("C:\\clips\\x.mp4"));
 check("every other scheme is refused", !isLocalMediaSource("data:video/mp4;base64,AA")
@@ -70,11 +90,11 @@ check("every other scheme is refused", !isLocalMediaSource("data:video/mp4;base6
   && !isLocalMediaSource("concat:http://127.0.0.1/x") && !isLocalMediaSource("rtmp://x/y") && !isLocalMediaSource(""));
 const dir = mkdtempSync(join(tmpdir(), "native-net-registry-"));
 let builds = 0;
-function app(name: string, script: string, extra?: (root: string) => void): string {
+function app(name: string, script: string, extra?: (root: string) => void, page: string = PAGE): string {
   const root = join(dir, name);
   mkdirSync(root, { recursive: true });
-  writeFileSync(join(root, "index.html"), PAGE);
-  writeFileSync(join(root, "app.ts"), script);
+  writeFileSync(join(root, "index.html"), page);
+  if (script !== "") writeFileSync(join(root, "app.ts"), script);
   extra?.(root);
   const exe = join(root, "app");
   const b = spawnSync("node", ["compiler/cli.ts", "build", root, "-o", exe], { encoding: "utf8" });
@@ -82,6 +102,9 @@ function app(name: string, script: string, extra?: (root: string) => void): stri
   if (b.status !== 0) throw new Error(`${name} build failed\n${b.stderr.slice(-1200)}`);
   return exe;
 }
+/** The binaries are large: read the bytes and search for the fetch module's message. */
+const hasFetch = (path: string): boolean => readFileSync(path).includes(Buffer.from("Failed to fetch"));
+
 function run(exe: string): string[] {
   const r = spawnSync(exe, [], { encoding: "utf8", env: { ...process.env, NATIVE_STEPS: "wait 600" } });
   if (r.status !== 0) throw new Error(`run failed (exit ${r.status}) ${r.stderr.slice(-600)}`);
@@ -161,10 +184,29 @@ check("the created-media app reaches its audio line", audioLine !== "", createdO
 const hasFetchEarly = (path: string): boolean => readFileSync(path).includes(Buffer.from("Failed to fetch"));
 check("a page that creates media links the fetch module", hasFetchEarly(createdMedia));
 
+// --- Inline scripts, handler attributes and a script-created media element all count: this page
+// names no network API in any external script, yet its inline read of fetch must find it, and its
+// handler's read must link too.
+const INLINE_PAGE = `<!doctype html>
+<html><head><title>Inline</title></head><body>
+<script>
+  const grabbed = (window as any)["fe" + "tch"];
+  console.log("inline " + (typeof grabbed));
+  const tag = "vi" + "deo";
+  const made = document.createElement(tag);
+  console.log("video " + (typeof made));
+</script>
+<button id="b" onclick="console.log('handler ' + (typeof (window as any)['XMLHttp' + 'Request']))">b</button>
+</body></html>`;
+const inlineApp = app("inline-page", "", undefined, INLINE_PAGE);
+const inlineOut = run(inlineApp);
+check("an inline script's computed access finds fetch", inlineOut.includes("inline function"), inlineOut.join(" | "));
+check("a variable tag creates a media element at run time", inlineOut.includes("video object"), inlineOut.join(" | "));
+check("an inline/handler page links the fetch module", hasFetch(inlineApp));
+
 // --- An app that names nothing drops the network stack: no fetch module in its binary.
 const plain = app("plain", `document.title = "plain";\n`);
-/** The binaries are large: read the bytes and search for the fetch module's message. */
-const hasFetch = (path: string): boolean => readFileSync(path).includes(Buffer.from("Failed to fetch"));
+
 check("an app that names the APIs has the fetch module", hasFetch(shape));
 check("an app that names nothing drops the fetch module", !hasFetch(plain));
 check("an app that reaches it dynamically links the fetch module", hasFetch(dynamic));
