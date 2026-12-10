@@ -168,6 +168,17 @@ function validCloseCode(code: number): boolean {
   return false;
 }
 
+/** A close frame's payload: the code, then the reason; empty for 1005, which carries no code. */
+function closePayload(code: number, reason: string): Uint8Array {
+  if (code === 1005) return new Uint8Array(0);
+  const why = utf8(reason);
+  const payload = new Uint8Array(2 + why.length);
+  payload[0] = (code >>> 8) & 0xff;
+  payload[1] = code & 0xff;
+  for (let i = 0; i < why.length; i++) payload[2 + i] = why[i];
+  return payload;
+}
+
 export class WebSocket {
   get [Symbol.toStringTag](): string { return "WebSocket"; }
   static readonly CONNECTING = CONNECTING;
@@ -213,6 +224,8 @@ export class WebSocket {
   /** Sends waiting for their turn, so a Blob read doesn't reorder the frames after it. */
   private tasks: SendTask[] = [];
   private flushing: boolean = false;
+  /** Whether this side's close frame has been written: no data frame may follow it. */
+  private closeSent: boolean = false;
   /** Payload bytes queued but not yet written. */
   private queued: number = 0;
   private binary: string = "blob";
@@ -340,8 +353,10 @@ export class WebSocket {
       this.fail("", 1006);
       return;
     }
-    this.sendCloseFrame(code === undefined ? 1005 : code, why);
+    // CLOSING refuses a send from here on, while the close frame queues behind the sends already
+    // accepted: a frame whose Blob is still being read is written before it, not dropped after it.
     this.readyState = CLOSING;
+    this.enqueueClose(code === undefined ? 1005 : code, why);
     this.armCloseTimer();
   }
 
@@ -429,12 +444,23 @@ export class WebSocket {
     this.flush();
   }
 
+  /** Queues this side's close frame behind the sends already accepted, so they drain before it. */
+  private enqueueClose(code: number, reason: string): void {
+    this.tasks.push({ bytes: closePayload(code, reason), blob: null, size: 0, opcode: 0x8 });
+    this.flush();
+  }
+
   private flush(): void {
     if (this.flushing) return;
     this.flushing = true;
     while (this.tasks.length > 0) {
       const task = this.tasks[0];
       if (task.bytes === null) {
+        // Its Blob's read is already in flight: the callback below resumes the queue.
+        if (task.blob === null) {
+          this.flushing = false;
+          return;
+        }
         // A Blob is read first, and the frames behind it wait so the order is the page's.
         const blob = task.blob;
         task.blob = null;
@@ -464,7 +490,8 @@ export class WebSocket {
     if (socket === null || this.readyState === CLOSED) return;
     // Once the close frame has gone out only a control frame is still written: a send queued behind
     // an asynchronous Blob read must not put a data frame after it.
-    if (this.readyState === CLOSING && opcode !== 0x8 && opcode !== 0xA) return;
+    if (this.closeSent && opcode !== 0x8 && opcode !== 0xA) return;
+    if (opcode === 0x8) this.closeSent = true;
     try {
       socket.write(encodeFrame(opcode, payload, true));
     } catch (e) {
@@ -473,16 +500,7 @@ export class WebSocket {
   }
 
   private sendCloseFrame(code: number, reason: string): void {
-    if (code === 1005) {
-      this.writeFrame(0x8, new Uint8Array(0));
-      return;
-    }
-    const why = utf8(reason);
-    const payload = new Uint8Array(2 + why.length);
-    payload[0] = (code >>> 8) & 0xff;
-    payload[1] = code & 0xff;
-    for (let i = 0; i < why.length; i++) payload[2 + i] = why[i];
-    this.writeFrame(0x8, payload);
+    this.writeFrame(0x8, closePayload(code, reason));
   }
 
   // -------------------------------------------------------------------------
@@ -553,6 +571,7 @@ export class WebSocket {
       void e;
       return;
     }
+    this.closeSent = true;
     this.ending = socket;
     const timer = setTimeout(() => {
       if (this.endTimer === timer) this.endTimer = null;
@@ -575,15 +594,11 @@ export class WebSocket {
   private closeFromServer(code: number, reason: string): void {
     if (this.done) return;
     const socket = this.socket;
-    if (socket !== null) {
-      if (this.readyState === OPEN) {
-        // The reply is the close frame this side sends, and the FIN follows it.
-        this.readyState = CLOSING;
-        this.endWithClose(socket, code === 1005 ? 1005 : code);
-      } else if (this.readyState === CLOSING) {
-        // This side's close frame has already gone out: only the FIN is left.
-        this.endWithClose(socket, -1);
-      }
+    if (socket !== null && (this.readyState === OPEN || this.readyState === CLOSING)) {
+      this.readyState = CLOSING;
+      // A close frame this side only queued, behind a Blob still being read, has not gone out: the
+      // reply is a close frame, and the FIN follows it. Once one has gone out, only the FIN is left.
+      this.endWithClose(socket, this.closeSent ? -1 : code);
     }
     this.finish(code, reason, true);
   }

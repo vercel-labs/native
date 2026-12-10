@@ -236,6 +236,40 @@ function fail(receiver: WebSocketReceiver, code: number, log: Reported[], name: 
     r.bytesCopied + " for " + wire.length);
 }
 
+// A 100 MiB message, the size Chrome delivers intact, passes the default caps. The receiver's caps
+// were 64 MiB, which closed such a message with 1009.
+{
+  const size = 100 * 1024 * 1024;
+  const step = 1 << 20;
+  // Every chunk's bytes carry its ordinal, so a chunk read twice, substituted or out of order lands
+  // wrong in the assembled payload.
+  const byteAt = (pos: number): number => (pos + Math.floor(pos / step)) & 0xff;
+  const chunk = new Uint8Array(step);
+  const chunkAt = (at: number, len: number): Uint8Array => {
+    for (let i = 0; i < len; i++) chunk[i] = byteAt(at + i);
+    return chunk.subarray(0, len);
+  };
+
+  const log: Reported[] = [];
+  const r = new WebSocketReceiver(sinkFor(log));
+  r.feed(header64(0x82, size));
+  for (let at = 0; at < size; at += step) r.feed(chunkAt(at, Math.min(step, size - at)));
+  const got = log.length === 1 && log[0].kind === "binary" ? log[0].bytes : null;
+  let whole = got !== null && got.length === size;
+  for (let at = 0; whole && at < size; at += step) {
+    for (let i = 0; i < step && at + i < size; i++) {
+      if (got![at + i] !== byteAt(at + i)) {
+        whole = false;
+        break;
+      }
+    }
+  }
+  check("a 100 MiB message passes the default caps whole", whole,
+    JSON.stringify(log.map((e) => e.kind + ":" + e.size)));
+  check("the 100 MiB message's copying stays linear", r.bytesCopied <= 4 * (size + 10),
+    r.bytesCopied + " for " + (size + 10));
+}
+
 // Malformed lengths, reserved bits, masks and opcodes.
 {
   const log: Reported[] = [];
