@@ -218,6 +218,8 @@ class SlashContext {
   private prev = "";
   private prevPrev = "";
   private lastParen: "condition" | "params" | "expr" | null = null;
+  /** The last token was the dot of a member access: the next identifier is a property name. */
+  private member = false;
 
   /** A value literal: an expression ends here. */
   value(): void {
@@ -225,14 +227,18 @@ class SlashContext {
     this.prevPrev = this.prev;
     this.prev = "value";
     this.lastParen = null;
+    this.member = false;
   }
 
   /** An identifier or keyword. */
   word(word: string): void {
-    this.state = EXPRESSION_KEYWORDS.has(word) || CONDITION_KEYWORDS.has(word) ? "expr" : "value";
+    // After a dot an identifier is a property name, even when it is spelled like a keyword
+    // (`x.return`, `obj.typeof`): it ends an expression like any value.
+    this.state = this.member ? "value" : EXPRESSION_KEYWORDS.has(word) || CONDITION_KEYWORDS.has(word) ? "expr" : "value";
     this.prevPrev = this.prev;
     this.prev = word;
     this.lastParen = null;
+    this.member = false;
   }
 
   /** One punctuation token, as its text (`=>`, `++`, `(`, ...). */
@@ -241,7 +247,7 @@ class SlashContext {
       case "(":
         this.parens.push(this.prev === "function" || this.prevPrev === "function" && /^[A-Za-z_$]/.test(this.prev)
           ? "params"
-          : CONDITION_KEYWORDS.has(this.prev) ? "condition" : "expr");
+          : CONDITION_KEYWORDS.has(this.prev) || this.prev === "await" && this.prevPrev === "for" ? "condition" : "expr");
         this.state = "expr";
         break;
       case ")": {
@@ -288,6 +294,7 @@ class SlashContext {
         break;
     }
     if (token !== "{") this.lastParen = token === ")" ? this.lastParen : null;
+    this.member = token === ".";
     this.prevPrev = this.prev;
     this.prev = token;
     if (token === "{" && this.braces[this.braces.length - 1] === "function") this.prev = "function-body";

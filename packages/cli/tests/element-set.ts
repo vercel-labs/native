@@ -90,6 +90,13 @@ ok("a slash after a generic call divides", tags(`f<T>(x) / 2; document.createEle
 ok("a slash after optional chaining divides", tags(`x?.y / 2; document.createElement("div");`) === "div");
 ok("a slash after a type-assertion cast divides", tags(`const y = <number>x / 2; document.createElement("div");`) === "div");
 ok("a decorator does not hide a later creation", tags(`@dec class A {}; document.createElement("div");`) === "div");
+ok("a keyword property after a dot ends an expression", tags(`x.return / 2; document.createElement("dialog"); const re = /x/;`) === "dialog");
+ok("a keyword property after a dot divides", tags(`a.if / b; document.createElement("section"); const re = /y/;`) === "section");
+ok("a typeof property after a dot divides", tags(`obj.typeof / 2; document.createElement("p"); const re = /z/;`) === "p");
+ok("a keyword property after optional chaining divides", tags(`x?.return / 2; document.createElement("span"); const re = /q/;`) === "span");
+ok("a for await header is a condition, so a slash after it is a regex",
+  tags(`for await (const x of y) /['"]/.test(s); document.createElement("div");`) === "div" &&
+  complete(`for await (const x of y) /['"]/.test(s); document.createElement("div");`));
 ok("an unterminated regex makes the set incomplete", !complete("const re = /abc\n document.createElement(\"div\");"));
 
 const work = mkdtempSync(join(tmpdir(), "native-element-set-"));
