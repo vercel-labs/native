@@ -16,19 +16,14 @@ static int run_case(const char *name, size_t n) {
   GpuScene s;
   memset(&s, 0, sizeof(s));
   s.scale = 2.0;
-  // The atlas is initialised the way the frame entry point initialises it.
+  // The atlas is initialised the way the frame entry point initialises it, and the scene's text
+  // pass gets the app's host: without one there is no line shaped for it to emit.
   if (!g_gpu_atlas_ready) {
     gpu_atlas_init(&g_gpu_atlas);
-    g_gpu_text_fonts = gpu_text_fonts_create();
-    if (g_gpu_text_fonts != NULL) {
-      g_gpu_text_raster = gpu_text_rasterizer(g_gpu_text_fonts);
-      g_gpu_atlas_ready = 1;
-    }
+    g_gpu_atlas_ready = 1;
   }
-  if (!g_gpu_atlas_ready) {
-    fprintf(stderr, "%s: the atlas did not initialise\n", name);
-    return 1;
-  }
+  g_hooks = &g_mac_gpu_hooks;
+  g_device = NULL;
   char *text = (char *)malloc(n);
   if (text == NULL) return 1;
   memset(text, 'H', n);
