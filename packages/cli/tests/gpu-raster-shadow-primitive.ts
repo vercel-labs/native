@@ -16,6 +16,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { spawnClang } from "./mac-compiler.ts";
 
 if (process.platform !== "darwin") {
   console.log("ok   skipped: the box-shadow primitive parity test is macOS only");
@@ -25,7 +26,7 @@ if (process.platform !== "darwin") {
 
 const dir = mkdtempSync(join(tmpdir(), "native-gpu-raster-shadow-primitive-"));
 const exe = join(dir, "gpu-raster-shadows");
-const build = spawnSync("clang", [
+const build = spawnClang([
   "-fobjc-arc", "-O2", "-Wall",
   "-I", "host/compositor",
   "-o", exe,

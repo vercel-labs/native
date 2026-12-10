@@ -11,6 +11,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { spawnClang } from "./mac-compiler.ts";
 
 let failed = 0;
 function ok(name: string, cond: boolean, detail = ""): void {
@@ -41,7 +42,7 @@ int main(void) {
   return 0;
 }
 `);
-  const built = spawnSync("clang", ["-fobjc-arc", "-O1", "-o", probe, src, "-framework", "Cocoa"],
+  const built = spawnClang(["-fobjc-arc", "-O1", "-o", probe, src, "-framework", "Cocoa"],
                           { encoding: "utf8" });
   if (built.status !== 0) return null;
   const ran = spawnSync(probe, [], { encoding: "utf8" });

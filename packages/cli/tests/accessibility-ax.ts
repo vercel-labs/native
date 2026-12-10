@@ -12,6 +12,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { spawnClang } from "./mac-compiler.ts";
 
 if (process.platform !== "darwin") {
   console.log(`ok   skipped: AXUIElement is macOS's accessibility API (this is ${process.platform})`);
@@ -246,7 +247,7 @@ const dir = mkdtempSync(join(tmpdir(), "native-ax-"));
 const probeSrc = join(dir, "axprobe.c");
 const probe = join(dir, "axprobe");
 writeFileSync(probeSrc, PROBE);
-const cc = spawnSync("clang", [probeSrc, "-framework", "ApplicationServices", "-o", probe], { encoding: "utf8" });
+const cc = spawnClang([probeSrc, "-framework", "ApplicationServices", "-o", probe], { encoding: "utf8" });
 if (cc.status !== 0) throw new Error(`probe build failed\n${cc.stderr}`);
 
 const trust = spawnSync(probe, ["trust"], { encoding: "utf8" }).stdout.trim();

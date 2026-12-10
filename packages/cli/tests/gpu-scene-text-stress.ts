@@ -9,6 +9,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { spawnClang } from "./mac-compiler.ts";
 
 let failed = 0;
 function ok(name: string, cond: boolean, detail = ""): void {
@@ -39,7 +40,7 @@ const frameworks = ["AppKit", "CoreText", "CoreGraphics", "ImageIO", "Foundation
 const flags = ["-O1", "-g", "-Wall", "-fsanitize=address", "-fno-sanitize-recover=all",
   "-I", "host", "-I", stub];
 const objs: string[] = [];
-const host = spawnSync("clang", ["-c", "-fobjc-arc", ...flags, "tests/gpu-scene-text-stress.m",
+const host = spawnClang(["-c", "-fobjc-arc", ...flags, "tests/gpu-scene-text-stress.m",
   "-o", join(dir, "stress.o")], { encoding: "utf8" });
 ok("the host translation unit compiles", host.status === 0, (host.stderr ?? "").slice(-1600));
 if (host.status !== 0) {
@@ -59,7 +60,7 @@ for (const source of ["audio.c", "audio-decode.c", "stb_vorbis_impl.c", "svg-fil
   objs.push(obj);
 }
 const exe = join(dir, "stress");
-const link = spawnSync("clang", ["-fsanitize=address", ...objs, ...frameworks, "-lsqlite3",
+const link = spawnClang(["-fsanitize=address", ...objs, ...frameworks, "-lsqlite3",
   "-o", exe], { encoding: "utf8" });
 ok("the harness links", link.status === 0, (link.stderr ?? "").slice(-1600));
 if (link.status === 0) {

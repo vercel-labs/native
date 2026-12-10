@@ -10,6 +10,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { spawnClang } from "./mac-compiler.ts";
 
 if (process.platform !== "darwin") {
   console.log("ok   the host font-cache race test is macOS only (skipped)");
@@ -45,7 +46,7 @@ function runSanitizer(name: string, sanitize: string): boolean {
     "-I", "host", "-I", stub];
   const objs: string[] = [];
   // The host translation unit and its test are Objective-C; the portable host sources are C.
-  const host = spawnSync("clang", ["-c", "-fobjc-arc", ...flags, "tests/font-cache-race.m",
+  const host = spawnClang(["-c", "-fobjc-arc", ...flags, "tests/font-cache-race.m",
     "-o", join(work, "race.o")], { encoding: "utf8" });
   ok(`${name}: the host translation unit compiles`, host.status === 0, (host.stderr ?? "").slice(-1200));
   if (host.status !== 0) return false;
@@ -62,7 +63,7 @@ function runSanitizer(name: string, sanitize: string): boolean {
     objs.push(obj);
   }
   const exe = join(work, "race");
-  const link = spawnSync("clang", [`-fsanitize=${sanitize}`, ...objs, ...frameworks, "-lsqlite3",
+  const link = spawnClang([`-fsanitize=${sanitize}`, ...objs, ...frameworks, "-lsqlite3",
     "-o", exe], { encoding: "utf8" });
   if (link.status !== 0 && sanitize === "thread" &&
       /sanitizer|tsan/i.test(`${link.stderr ?? ""}`)) {
