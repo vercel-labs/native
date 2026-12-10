@@ -1150,6 +1150,16 @@ static int scene_group_charge(int depth, size_t bytes) {
   return 1;
 }
 
+/** Charges a group texture that is not pooled: a mask group makes its own pair every frame, so
+ *  every allocation counts against the budget rather than sharing its depth's charge. Answers 0
+ *  when the frame cannot hold it. */
+static int scene_group_charge_alloc(size_t bytes) {
+  if (bytes > GPU_GROUP_BUDGET_BYTES) return 0;
+  if (g_group_bytes > GPU_GROUP_BUDGET_BYTES - bytes) return 0;
+  g_group_bytes += bytes;
+  return 1;
+}
+
 /** Whether a device box's edges are finite and fit an int. A page can place a box far outside
  *  any display (or at a non-finite coordinate); casting such an edge is undefined, so a group
  *  whose box is not measurable keeps the replay. */
@@ -1177,7 +1187,8 @@ static int scene_cmd_device_box(const Cmd *cmd, const SceneAffine *t, double *ox
     case CMD_RING:
     case CMD_RING_ROUND:
     case CMD_LINE:
-    case CMD_POLY:
+    // CMD_POLY carries its points in `text`, not a rectangle: its command box is empty, so the
+    // overlap test cannot see it. A group holding one keeps its layer.
     case CMD_IMAGE:
     case CMD_SHADOW:
     case CMD_SHADOW_INSET:
@@ -1671,7 +1682,9 @@ static int scene_mask_group(GpuScene *s, GpuMetal *gpu, CmdList *list, size_t at
   int bw = (int)ceil(maxx) - bx, bh = (int)ceil(maxy) - by;
   if (bw <= 0 || bh <= 0) { *after = pop; return 1; }
   if (bw > 8192 || bh > 8192 || (double)bw * bh > 16.0 * 1024.0 * 1024.0) return 0;
-  if (!scene_group_charge(s->depth + 1, (size_t)8u * (size_t)bw * (size_t)bh)) return 0;
+  // A mask's two textures are made for it alone, so the pair is charged whole: depth accounting
+  // would let a page of sibling masks share one charge while each keeps its own textures.
+  if (!scene_group_charge_alloc((size_t)8u * (size_t)bw * (size_t)bh)) return 0;
   if (!scene_subs_reserve(s, s->sub_count + 2)) return 0;
   int mask_scene = s->sub_count;
   GpuScene *ms = scene_sub_scene(s);

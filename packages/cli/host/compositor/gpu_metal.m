@@ -27,6 +27,8 @@
  *  keep across frames. Deeper nesting keeps the replay rather than growing the pool. */
 #define GPU_SCRATCH_MAX_DEPTH 24
 #define GPU_SCRATCH_BUDGET_BYTES (64u * 1024u * 1024u)
+/** How many replaced scratch textures may wait for their frame's command buffer to complete. */
+#define GPU_SCRATCH_RETIRED 64
 #include "metal.h"
 
 /** How much fallback span texture memory the cache may hold. */
@@ -105,6 +107,11 @@ typedef struct {
   int scratchH[GPU_SCRATCH_MAX_DEPTH][2];
   uint64_t scratchFrame[GPU_SCRATCH_MAX_DEPTH][2];
   size_t scratchBytes;
+  // Textures replaced while the frame that last sampled them may still be in flight: Metal keeps
+  // the old allocation alive until that command buffer completes, so its bytes stay in
+  // scratchBytes until the frame's ring slot has completed (finding 97).
+  struct { size_t bytes; uint64_t frame; } scratchRetired[GPU_SCRATCH_RETIRED];
+  int scratchRetiredCount;
 
   id<MTLTexture> stageTexture;
   int lastWidth, lastHeight;
@@ -131,6 +138,7 @@ typedef struct {
 @end
 
 static size_t gpu_align16(size_t n) { return (n + 15u) & ~(size_t)15u; }
+static void gpu_scratch_sweep(GpuMetal *m);
 
 /** erf(x) over [-4, 4] in a one-row float texture, so a shadow fragment pays a filtered fetch
  *  instead of a divide and an exp. The ends hold +-1; |erf(error)| < 4.7e-8 beyond them. */
@@ -412,6 +420,7 @@ int gpu_metal_begin_frame(GpuMetal *m) {
   // submitted, so the next frame cannot reuse a buffer an in-flight frame still reads.
   m->ringSlot = m->ringNext;
   m->ringCursor = 0;
+  gpu_scratch_sweep(m);
   m->frameOpen = YES;
   m->lastStatsDraws = 0;
   m->lastStatsInstances = 0;
@@ -631,6 +640,19 @@ static void scene_pass_close(ScenePass *p) {
   p->enc = nil;
 }
 
+/** Refunds the scratch textures whose frame's command buffer has completed. */
+static void gpu_scratch_sweep(GpuMetal *m) {
+  int w = 0;
+  for (int i = 0; i < m->scratchRetiredCount; i++) {
+    if (m->scratchRetired[i].frame + GPU_RING_SLOTS <= m->frameSeq) {
+      m->scratchBytes -= m->scratchRetired[i].bytes;
+      continue;
+    }
+    m->scratchRetired[w++] = m->scratchRetired[i];
+  }
+  m->scratchRetiredCount = w;
+}
+
 /** The scratch layer for a group at `depth` (slot 0) or its blur temp (slot 1): the pooled
  *  texture when it is large enough and no in-flight frame may still sample it, otherwise a
  *  texture grown to the larger of the two sizes. Answers nil when the pool's byte budget is
@@ -652,11 +674,23 @@ static id<MTLTexture> gpu_scratch(GpuMetal *m, int depth, int slot, int w, int h
   int nw = cw > w ? cw : w, nh = ch > h ? ch : h;
   size_t oldBytes = (size_t)cw * (size_t)ch * 4u;
   size_t need = (size_t)nw * (size_t)nh * 4u;
-  size_t held = m->scratchBytes > oldBytes ? m->scratchBytes - oldBytes : 0;
+  gpu_scratch_sweep(m);
+  // A texture whose command buffer may still sample it keeps its bytes charged until that frame
+  // has completed: Metal holds the old allocation either way, and a page of growing sibling
+  // layers would otherwise hide its own memory behind the refund.
+  int keepOld = cur != nil && oldBytes > 0 && used + GPU_RING_SLOTS > m->frameSeq;
+  size_t held = keepOld ? m->scratchBytes : (m->scratchBytes > oldBytes ? m->scratchBytes - oldBytes : 0);
   if (held + need > GPU_SCRATCH_BUDGET_BYTES) return nil;
+  if (keepOld && m->scratchRetiredCount >= GPU_SCRATCH_RETIRED) return nil;
   id<MTLTexture> tex = gpu_mask_texture(m, nw, nh);
   if (tex == nil) return nil;
-  m->scratchBytes = held + need;
+  if (cur != nil && !keepOld) m->scratchBytes -= oldBytes;
+  if (keepOld) {
+    m->scratchRetired[m->scratchRetiredCount].bytes = oldBytes;
+    m->scratchRetired[m->scratchRetiredCount].frame = used;
+    m->scratchRetiredCount++;
+  }
+  m->scratchBytes += need;
   m->scratchTex[depth][slot] = tex;
   m->scratchW[depth][slot] = nw;
   m->scratchH[depth][slot] = nh;
