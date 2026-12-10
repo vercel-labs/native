@@ -293,8 +293,8 @@ jobs:
             echo "wpt baseline: ci-next artifact $NATIVE_BASELINE"
             baseline+=(--native-baseline "$NATIVE_BASELINE")
           else
-            echo "wpt baseline: committed packages/cli/wpt/results.json (no ci-next artifact on next)"
-            baseline+=(--native-baseline packages/cli/wpt/results.json)
+            echo "wpt baseline: committed $GITHUB_WORKSPACE/packages/cli/wpt/results.json (no ci-next artifact on next)"
+            baseline+=(--native-baseline "$GITHUB_WORKSPACE/packages/cli/wpt/results.json")
           fi
           CHROME_BASELINE=$(ls "$RUNNER_TEMP"/wpt-baseline/wpt-chrome-baseline*.json 2>/dev/null | head -1 || true)
           [ -n "$CHROME_BASELINE" ] && baseline+=(--chrome-baseline "$CHROME_BASELINE")
