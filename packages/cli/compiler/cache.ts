@@ -20,6 +20,7 @@ import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { dirChain, makeChain, placeFileChecked, publicDirOf, type BundleFile } from "./bundle.ts";
 import { copyIntoBuildDir, prepareBuildDir, writeBuildFile } from "./build-dir.ts";
+import type { ElementSet } from "./element-set.ts";
 import { installedPackage, nodeModulesDirs } from "./installed.ts";
 import { findScriptc, PLACEHOLDER_BYTES } from "./scriptc.ts";
 import { PAGE_TABLES_FILE } from "../shared/page-tables.ts";
@@ -59,6 +60,12 @@ export interface CacheOptions {
   input: string;
 }
 
+function isElementSet(value: unknown): value is ElementSet {
+  if (typeof value !== "object" || value === null) return false;
+  const set = value as { tags?: unknown; complete?: unknown };
+  return Array.isArray(set.tags) && set.tags.every((tag) => typeof tag === "string") && typeof set.complete === "boolean";
+}
+
 export interface CacheEntry {
   /** The program key. */
   key: string;
@@ -85,6 +92,8 @@ export interface CacheEntry {
   assets: BundleFile[];
   /** The page's title, for the app bundle's Info.plist. */
   title: string;
+  /** The element interfaces the build can construct, so a cache hit writes the build's fact. */
+  elementSet?: ElementSet;
   /** The entry's directory. */
   dir: string;
 }
@@ -809,6 +818,7 @@ export class BuildCache {
         pageTables: existsSync(join(dir, PAGE_TABLES_FILE)),
         assets,
         title: typeof meta.title === "string" ? meta.title : "",
+        ...(isElementSet(meta.elementSet) ? { elementSet: meta.elementSet } : {}),
         dir,
       };
     } catch {
@@ -817,12 +827,14 @@ export class BuildCache {
   }
 
   /** Stores a build's executable, tables, warnings and manifest. */
-  save(entry: { key: string; fast: string; out: string; dev: boolean; bin: string; devData?: string | null; pageData?: string | null; program?: string; summary: string; stderr: string; diagnostics: string; files: Manifest; assets?: readonly BundleFile[]; title?: string }): void {
+  save(entry: { key: string; fast: string; out: string; dev: boolean; bin: string; devData?: string | null; pageData?: string | null; program?: string; summary: string; stderr: string; diagnostics: string; files: Manifest; assets?: readonly BundleFile[]; title?: string; elementSet?: ElementSet }): void {
     const dir = this.entryPath(entry.key);
-    const temp = dir + ".tmp-" + process.pid;
+    // A fresh directory of its own: a name a process could predict cannot be planted as a link
+    // that the entry's files (the executable, the tables, the runtime data) are written through.
+    let temp = "";
     try {
-      rmSync(temp, { recursive: true, force: true });
-      mkdirSync(temp, { recursive: true });
+      mkdirSync(dirname(dir), { recursive: true });
+      temp = mkdtempSync(dir + ".tmp-");
       copyFileSync(entry.bin, join(temp, "bin"));
       if (entry.dev && entry.devData !== undefined && entry.devData !== null) copyFileSync(entry.devData, join(temp, "dev.json"));
       // A release build's page tables are data in the bundle, so the entry keeps them too: an
@@ -842,18 +854,20 @@ export class BuildCache {
         files: Object.fromEntries(entry.files),
         assets: entry.assets === undefined ? [] : entry.assets,
         title: entry.title === undefined ? "" : entry.title,
+        elementSet: entry.elementSet,
         createdAt: Date.now(),
       };
       writeFileSync(join(temp, "meta.json"), JSON.stringify(meta));
       rmSync(dir, { recursive: true, force: true });
       mkdirSync(dirname(dir), { recursive: true });
       renameSync(temp, dir);
+      temp = "";
       // The pointer goes last, so a reader never finds a fast key whose entry isn't there.
       writeFileSync(join(this.fastDir, entry.fast + ".json"), JSON.stringify({ key: entry.key }));
       this.prune();
     } catch {
       // A failed write only means the next build compiles again.
-      rmSync(temp, { recursive: true, force: true });
+      if (temp !== "") rmSync(temp, { recursive: true, force: true });
     }
   }
 
