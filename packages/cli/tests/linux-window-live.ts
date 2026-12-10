@@ -44,8 +44,11 @@ try {
     const sanitizerFlags = sanitize ? ["-fsanitize=address", "-fno-omit-frame-pointer"] : [];
     if (!sanitize) console.log("note AddressSanitizer is not installed; running the live checks without it");
     const build = spawnSync("cc", ["-O1", "-g", ...sanitizerFlags, "-Wall", "-Wextra", "-std=gnu11", "-DNATIVE_WINDOW_TEST", "-I", host,
+      "-I", join(host, "vendor", "xcb"), "-I", join(host, "vendor", "xkbcommon"),
       join(import.meta.dirname, "linux-window-live.c"), join(host, "linux_window.c"),
-      join(host, "linux_wayland.c"), join(host, "clipboard_transfer.c"), join(host, "vendor", "wayland", "wayland_dyn.c"),
+      join(host, "linux_window_backend.c"), join(host, "linux_window_x11.c"),
+      join(host, "linux_wayland.c"), join(host, "clipboard_transfer.c"),
+      join(host, "vendor", "xcb", "xcb_dyn.c"), join(host, "vendor", "wayland", "wayland_dyn.c"),
       ...["wayland-client-protocol", "xdg-shell-client-protocol",
         "xdg-decoration-unstable-v1-client-protocol", "fractional-scale-v1-client-protocol",
         "viewporter-client-protocol", "presentation-time-client-protocol",

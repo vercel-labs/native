@@ -913,8 +913,16 @@ static int scene_mask_group(GpuScene *s, GpuMetal *gpu, CmdList *list, size_t at
  *  outlines and emphasis, with layer references followed into their own lists. Answers 0 when the
  *  range cannot be bounded exactly (a nested transform, a cycle, an unknown layer). */
 static int scene_ink_range(CmdList *list, size_t first, size_t last, const SceneAffine *t,
-                           double *minx, double *miny, double *maxx, double *maxy, int depth) {
+                           double *minx, double *miny, double *maxx, double *maxy, int depth,
+                           double extra) {
   if (depth > 6) return 0;
+  // A descendant filter reaches past the box it filters: a blurred child inside an opacity group
+  // paints its blur tail outside its own border box, so the group's layer must hold it. The stack
+  // tracks the reaches of the effect groups open at each point, in the commands' page units (the
+  // padding below is applied before `t`).
+  double stack[32];
+  int opens = 0;
+  double reach = extra;
   for (size_t q = first; q < last; q++) {
     const Cmd *cmd = &list->cmds[q];
     if (cmd->kind == CMD_TRANSFORM) return 0;
@@ -922,12 +930,34 @@ static int scene_ink_range(CmdList *list, size_t first, size_t last, const Scene
       int layer = cmd->layer;
       if (layer < 0 || layer >= g_layer_count) return 0;
       CmdList *inner = &g_layers[layer].list;
-      if (!scene_ink_range(inner, 0, inner->count, t, minx, miny, maxx, maxy, depth + 1)) return 0;
+      if (!scene_ink_range(inner, 0, inner->count, t, minx, miny, maxx, maxy, depth + 1, reach)) {
+        return 0;
+      }
       continue;
     }
     if (cmd->kind == CMD_CLIP || cmd->kind == CMD_UNCLIP || cmd->kind == CMD_CLIP_ROUND) continue;
     if (cmd->kind == CMD_MASK_PUSH || cmd->kind == CMD_MASK_POP) continue;
-    if (cmd->kind == CMD_EFFECT_PUSH || cmd->kind == CMD_EFFECT_POP) continue;
+    if (cmd->kind == CMD_EFFECT_PUSH) {
+      double grow = 0.0;
+      if (cmd->text != NULL) {
+        EffectSpec spec;
+        effect_spec_parse(&spec, cmd->text);
+        double sigma = 0.0;
+        for (int k = 0; k < spec.count; k++) {
+          if (spec.ops[k].kind != FK_BLUR) continue;
+          double b = spec.ops[k].a > 0.0 ? spec.ops[k].a : 0.0;
+          sigma = sqrt(sigma * sigma + b * b);
+        }
+        grow = ceil(3.0 * sigma);
+      }
+      if (opens < 32) stack[opens++] = reach;
+      reach += grow;
+      continue;
+    }
+    if (cmd->kind == CMD_EFFECT_POP) {
+      if (opens > 0) reach = stack[--opens];
+      continue;
+    }
     // A text run's width is known only after shaping, and the command carries no box for it: the
     // range cannot be bounded from the commands alone.
     if ((cmd->kind == CMD_TEXT || cmd->kind == CMD_TEXT_SHADOW) && (cmd->w <= 0.0 || cmd->h <= 0.0)) {
@@ -939,6 +969,7 @@ static int scene_ink_range(CmdList *list, size_t first, size_t last, const Scene
       pad += fabs(cmd->dx) + fabs(cmd->dy) + 2 * fabs(cmd->blur) + fabs(cmd->line_width);
     }
     if (cmd->emphasis != 0) pad += 12;
+    pad += reach;
     double x0 = cmd->x - pad, y0 = cmd->y - pad;
     double x1 = cmd->x + cmd->w + pad, y1 = cmd->y + cmd->h + pad;
     double xs[4] = {x0, x1, x1, x0}, ys[4] = {y0, y0, y1, y1};
@@ -1080,6 +1111,30 @@ static int scene_mask_range(GpuScene *s, GpuMetal *gpu, CmdList *list, int list_
   return scene_mask_flush(s, gpu, list, list_id, run, last, &st, pw, ph);
 }
 
+/** The bytes of offscreen group textures one frame may hold. A page of many overlapping blur or
+ *  mask groups would otherwise pin a texture per group, which untrusted styled markup can grow
+ *  without bound; a group that does not fit keeps the replay, which paints the same picture
+ *  through the CoreGraphics raster. */
+#define GPU_GROUP_BUDGET_BYTES (64u * 1024u * 1024u)
+static size_t g_group_bytes;
+
+/** Charges a group's textures to the frame's budget. Answers 0 when it would not fit. */
+static int scene_group_charge(size_t bytes) {
+  if (bytes > GPU_GROUP_BUDGET_BYTES) return 0;
+  if (g_group_bytes > GPU_GROUP_BUDGET_BYTES - bytes) return 0;
+  g_group_bytes += bytes;
+  return 1;
+}
+
+/** Whether a device box's edges are finite and fit an int. A page can place a box far outside
+ *  any display (or at a non-finite coordinate); casting such an edge is undefined, so a group
+ *  whose box is not measurable keeps the replay. */
+static int scene_box_measurable(double minx, double miny, double maxx, double maxy) {
+  const double lim = 16777216.0;
+  return isfinite(minx) && isfinite(miny) && isfinite(maxx) && isfinite(maxy) &&
+         minx > -lim && miny > -lim && maxx < lim && maxy < lim;
+}
+
 /** Lowers an opacity or blur-filter group pushed at `at` into an offscreen layer: the content's
  *  commands render into a texture of the group's box, the way the CG path composites the group's
  *  bitmap, a blur filter runs over that texture as a separable Gaussian, and the result
@@ -1128,6 +1183,20 @@ static int scene_effect_group(GpuScene *s, GpuMetal *gpu, CmdList *list, int lis
   }
   if (pop == 0) return 0;
   if (!(alpha > 0.0)) { *after = pop; return 1; } // fully transparent: nothing to paint
+  // The filter's sigma is in the element's CSS units; a CSS scale on the group changes the device
+  // scale the blur runs at, so use the transform's uniform scale, not the display's. A 90-degree
+  // rotation has a == 0 and a 180-degree one a negative a, so take the linear part's magnitude
+  // (a non-uniform scale uses its geometric mean).
+  double sigma = 0.0;
+  int reach = 0;
+  if (saw_blur) {
+    double mscale = sqrt(fabs(st->t.a * st->t.d - st->t.b * st->t.c));
+    if (!(mscale > 0.0)) mscale = 1.0;
+    sigma = sigma_css * mscale;
+    if (!isfinite(sigma) || sigma < 0.0) return 0;
+    reach = (int)ceil(3.0 * sigma);
+    if (reach > 128) return 0; // past the kernel the GPU blur carries
+  }
   // The layer is clipped to the surrounding state's clip: where the clip cuts, the box stops, so
   // the texture is no larger than what can paint.
   double cx0 = 0.0, cy0 = 0.0, cx1 = (double)s->pw, cy1 = (double)s->ph;
@@ -1145,8 +1214,10 @@ static int scene_effect_group(GpuScene *s, GpuMetal *gpu, CmdList *list, int lis
   double minx = 1e18, miny = 1e18, maxx = -1e18, maxy = -1e18;
   if (saw_blur) {
     // A filter's input is the CG filter bitmap's region: the border box grown 10% on every side,
-    // so content that reaches past the box still feeds the blur and the edge samples see
-    // transparency, not the surrounding clip.
+    // so content that reaches past the box still feeds the blur. The layer is cropped to what can
+    // change a visible pixel: the content's ink and the surrounding clip, each grown by the
+    // kernel's reach. A sparse blur group (a small picture in a large box) then owns a small
+    // texture instead of the whole region, as the CPU filter's ink-cropped bitmap does.
     double ex = push->w * 0.1, ey = push->h * 0.1;
     double xs[4] = {push->x - ex, push->x + push->w + ex, push->x + push->w + ex, push->x - ex};
     double ys[4] = {push->y - ey, push->y - ey, push->y + push->h + ey, push->y + push->h + ey};
@@ -1156,7 +1227,20 @@ static int scene_effect_group(GpuScene *s, GpuMetal *gpu, CmdList *list, int lis
       if (px < minx) minx = px; if (px > maxx) maxx = px;
       if (py < miny) miny = py; if (py > maxy) maxy = py;
     }
-  } else if (!scene_ink_range(list, at + 1, pop, &st->t, &minx, &miny, &maxx, &maxy, 0)) {
+    double ix0 = 1e18, iy0 = 1e18, ix1 = -1e18, iy1 = -1e18;
+    if (scene_ink_range(list, at + 1, pop, &st->t, &ix0, &iy0, &ix1, &iy1, 0, 0.0) &&
+        scene_box_measurable(ix0, iy0, ix1, iy1)) {
+      if (ix0 - reach > minx) minx = ix0 - reach;
+      if (iy0 - reach > miny) miny = iy0 - reach;
+      if (ix1 + reach < maxx) maxx = ix1 + reach;
+      if (iy1 + reach < maxy) maxy = iy1 + reach;
+    }
+    if (cx0 - reach > minx) minx = cx0 - reach;
+    if (cy0 - reach > miny) miny = cy0 - reach;
+    if (cx1 + reach < maxx) maxx = cx1 + reach;
+    if (cy1 + reach < maxy) maxy = cy1 + reach;
+    if (!(maxx > minx && maxy > miny)) { *after = pop; return 1; }
+  } else if (!scene_ink_range(list, at + 1, pop, &st->t, &minx, &miny, &maxx, &maxy, 0, 0.0)) {
     minx = cx0; miny = cy0; maxx = cx1; maxy = cy1;
   }
   if (!(maxx > minx && maxy > miny)) {
@@ -1178,6 +1262,7 @@ static int scene_effect_group(GpuScene *s, GpuMetal *gpu, CmdList *list, int lis
     if (maxy > cy1) maxy = cy1;
   }
   if (cx1 <= cx0 || cy1 <= cy0) { *after = pop; return 1; }
+  if (!scene_box_measurable(minx, miny, maxx, maxy)) return 0;
   int bx = (int)floor(minx), by = (int)floor(miny);
   int bw = (int)ceil(maxx) - bx, bh = (int)ceil(maxy) - by;
   if (bw <= 0 || bh <= 0) { *after = pop; return 1; }
@@ -1202,19 +1287,6 @@ static int scene_effect_group(GpuScene *s, GpuMetal *gpu, CmdList *list, int lis
     clip = gpu_scene_clip_curves(s, cx0, cy0, cx1, cy1, &rounds);
     if (clip < 0) return 0;
   }
-  // The filter's sigma is in the element's CSS units; a CSS scale on the group changes the device
-  // scale the blur runs at, so use the transform's uniform scale, not the display's. A 90-degree
-  // rotation has a == 0 and a 180-degree one a negative a, so take the linear part's magnitude
-  // (a non-uniform scale uses its geometric mean).
-  double sigma = 0.0;
-  int reach = 0;
-  if (saw_blur) {
-    double mscale = sqrt(fabs(st->t.a * st->t.d - st->t.b * st->t.c));
-    if (!(mscale > 0.0)) mscale = 1.0;
-    sigma = sigma_css * mscale;
-    reach = (int)ceil(3.0 * sigma);
-    if (reach > 128) return 0; // past the kernel the GPU blur carries
-  }
   if (!scene_subs_reserve(s, s->sub_count + 1)) return 0;
   int scene_index = s->sub_count;
   GpuScene *es = scene_sub_scene(s);
@@ -1222,6 +1294,11 @@ static int scene_effect_group(GpuScene *s, GpuMetal *gpu, CmdList *list, int lis
   // read transparent texels instead of repeating the edge; the content is offset by the same
   // reach and cut at the layer box, as the CG filter bitmap is.
   int pw2 = bw + 2 * reach, ph2 = bh + 2 * reach;
+  // The padding is a texture too: a layer near the box limit would otherwise allocate well past
+  // the group budget.
+  if (pw2 > 8192 || ph2 > 8192 || (double)pw2 * ph2 > 16.0 * 1024.0 * 1024.0) return 0;
+  size_t tex_bytes = (size_t)4u * (size_t)pw2 * (size_t)ph2;
+  if (!scene_group_charge(tex_bytes * (reach > 0 ? 2u : 1u))) return 0;
   if (es == NULL || !scene_sub_init(es, s->scale, pw2, ph2)) return 0;
   MaskState sub = *st;
   sub.t.tx += reach - bx;
@@ -1308,17 +1385,19 @@ static int scene_chunk_alpha_group(GpuScene *s, GpuMetal *gpu, const CompWalkChu
   if (cx1 <= cx0 || cy1 <= cy0) return 1;
   // The layer must hold the chunk's ink: an overflowing child would otherwise be cut at its box.
   double minx = 1e18, miny = 1e18, maxx = -1e18, maxy = -1e18;
-  if (!scene_ink_range(list, first, end, &st.t, &minx, &miny, &maxx, &maxy, 0)) {
+  if (!scene_ink_range(list, first, end, &st.t, &minx, &miny, &maxx, &maxy, 0, 0.0)) {
     minx = cx0; miny = cy0; maxx = cx1; maxy = cy1;
   }
   if (minx < cx0) minx = cx0;
   if (miny < cy0) miny = cy0;
   if (maxx > cx1) maxx = cx1;
   if (maxy > cy1) maxy = cy1;
+  if (!scene_box_measurable(minx, miny, maxx, maxy)) return 0;
   int bx = (int)floor(minx), by = (int)floor(miny);
   int bw = (int)ceil(maxx) - bx, bh = (int)ceil(maxy) - by;
   if (bw <= 0 || bh <= 0) return 1;
   if (bw > 8192 || bh > 8192 || (double)bw * bh > 16.0 * 1024.0 * 1024.0) return 0;
+  if (!scene_group_charge((size_t)4u * (size_t)bw * (size_t)bh)) return 0;
   if (!scene_subs_reserve(s, s->sub_count + 1)) return 0;
   int scene_index = s->sub_count;
   GpuScene *es = scene_sub_scene(s);
@@ -1401,6 +1480,7 @@ static int scene_mask_group(GpuScene *s, GpuMetal *gpu, CmdList *list, size_t at
   int bw = (int)ceil(maxx) - bx, bh = (int)ceil(maxy) - by;
   if (bw <= 0 || bh <= 0) { *after = pop; return 1; }
   if (bw > 8192 || bh > 8192 || (double)bw * bh > 16.0 * 1024.0 * 1024.0) return 0;
+  if (!scene_group_charge((size_t)8u * (size_t)bw * (size_t)bh)) return 0;
   if (!scene_subs_reserve(s, s->sub_count + 2)) return 0;
   int mask_scene = s->sub_count;
   GpuScene *ms = scene_sub_scene(s);
@@ -2034,6 +2114,7 @@ static int scene_chunk_fallback(GpuScene *s, GpuMetal *gpu, const CompWalkChunk 
 }
 
 int gpu_scene_build(GpuScene *s, GpuMetal *gpu, double scale, int pw, int ph, uint32_t background) {
+  g_group_bytes = 0;
   g_scene_seq++;
   gpu_scene_reset(s);
   // A backdrop filter needs the scene behind it; until Stage F, the whole frame replays.
@@ -2183,8 +2264,9 @@ int gpu_raster_frame(int target, double scale, int pw, int ph) {
     int entries = 0;
     size_t bytes = 0;
     gpu_metal_fallback_stats(g_gpu_metal, &entries, &bytes);
-    fprintf(stderr, "native: gpu_raster_scene: fallbacks=%d rasters=%lu fallback_entries=%d fallback_bytes=%zu\n",
-            g_gpu_scene.fallback_count, g_gpu_scene_rasters, entries, bytes);
+    fprintf(stderr, "native: gpu_raster_scene: fallbacks=%d rasters=%lu fallback_entries=%d fallback_bytes=%zu group_kb=%zu\n",
+            g_gpu_scene.fallback_count, g_gpu_scene_rasters, entries, bytes,
+            (g_group_bytes + 1023u) / 1024u);
   }
   return 1;
 }

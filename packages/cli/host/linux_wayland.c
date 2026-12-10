@@ -843,23 +843,23 @@ LinuxWindow *linux_window_wayland_open(double width, double height, const uint8_
   // second: that roundtrip delivers the seat's initial capabilities and any wm-base ping, and a
   // capability that arrives before the listener is installed leaves the window without input.
   if (wl_display_roundtrip(w->display) < 0) {
-    linux_window_destroy(w);
+    linux_window_wayland_destroy(w);
     return NULL;
   }
   if (w->compositor == NULL || w->wm_base == NULL) {
-    linux_window_destroy(w);
+    linux_window_wayland_destroy(w);
     return NULL;
   }
   xdg_wm_base_add_listener(w->wm_base, &WM_BASE_LISTENER, w);
   // Headless compositors may expose no seat; the window still opens and draws without input.
   if (w->seat != NULL) wl_seat_add_listener(w->seat, &SEAT_LISTENER, w);
   if (wl_display_roundtrip(w->display) < 0) {
-    linux_window_destroy(w);
+    linux_window_wayland_destroy(w);
     return NULL;
   }
 
   w->surface = wl_compositor_create_surface(w->compositor);
-  if (w->surface == NULL) { linux_window_destroy(w); return NULL; }
+  if (w->surface == NULL) { linux_window_wayland_destroy(w); return NULL; }
   if (w->fractional_manager != NULL) {
     w->fractional = wp_fractional_scale_manager_v1_get_fractional_scale(w->fractional_manager, w->surface);
     wp_fractional_scale_v1_add_listener(w->fractional, &FRACTIONAL_LISTENER, w);
@@ -894,11 +894,11 @@ LinuxWindow *linux_window_wayland_open(double width, double height, const uint8_
 
 static void source_release(LinuxWindow *w);
 
-void linux_window_destroy(LinuxWindow *w) {
+void linux_window_wayland_destroy(LinuxWindow *w) {
   if (w == NULL) return;
   // A paste read or a copy write still in flight has its pipe closed here; the window is going
   // away, so a pending paste is abandoned rather than delivered into a torn-down host.
-  linux_window_clipboard_read_cancel(w);
+  linux_window_wayland_clipboard_read_cancel(w);
   clip_sends_drop(&w->clip_sends);
   source_release(w);
   if (w->offer != NULL) wl_data_offer_destroy(w->offer);
@@ -923,9 +923,9 @@ void linux_window_destroy(LinuxWindow *w) {
   free(w);
 }
 
-int linux_window_fd(LinuxWindow *w) { return w != NULL && w->display != NULL ? wl_display_get_fd(w->display) : -1; }
+int linux_window_wayland_fd(LinuxWindow *w) { return w != NULL && w->display != NULL ? wl_display_get_fd(w->display) : -1; }
 
-int linux_window_poll(LinuxWindow *w, double timeout_ms, void (*tick)(void)) {
+int linux_window_wayland_poll(LinuxWindow *w, double timeout_ms, void (*tick)(void)) {
   if (w == NULL || w->display == NULL) return 0;
   uint64_t now = wayland_now_ms();
   clipboard_progress(w, now);
@@ -977,13 +977,13 @@ int linux_window_poll(LinuxWindow *w, double timeout_ms, void (*tick)(void)) {
   return 0;
 }
 
-double linux_window_backing_scale(LinuxWindow *w) { return w != NULL && w->scale > 0 ? w->scale : 1.0; }
-double linux_window_refresh_interval(LinuxWindow *w) { return w != NULL ? w->refresh_ms : 1000.0 / 60.0; }
-double linux_window_until_refresh(LinuxWindow *w) { return w != NULL ? w->until_refresh_ms : 0; }
-double linux_window_width(LinuxWindow *w) { return w != NULL ? w->width : 0; }
-double linux_window_height(LinuxWindow *w) { return w != NULL ? w->height : 0; }
+double linux_window_wayland_backing_scale(LinuxWindow *w) { return w != NULL && w->scale > 0 ? w->scale : 1.0; }
+double linux_window_wayland_refresh_interval(LinuxWindow *w) { return w != NULL ? w->refresh_ms : 1000.0 / 60.0; }
+double linux_window_wayland_until_refresh(LinuxWindow *w) { return w != NULL ? w->until_refresh_ms : 0; }
+double linux_window_wayland_width(LinuxWindow *w) { return w != NULL ? w->width : 0; }
+double linux_window_wayland_height(LinuxWindow *w) { return w != NULL ? w->height : 0; }
 
-void linux_window_set_title(LinuxWindow *w, const uint8_t *title, size_t title_len) {
+void linux_window_wayland_set_title(LinuxWindow *w, const uint8_t *title, size_t title_len) {
   if (w == NULL || w->toplevel == NULL) return;
   size_t n = title_len < sizeof(w->title) - 1 ? title_len : sizeof(w->title) - 1;
   if (title != NULL && n > 0) memcpy(w->title, title, n);
@@ -991,7 +991,7 @@ void linux_window_set_title(LinuxWindow *w, const uint8_t *title, size_t title_l
   xdg_toplevel_set_title(w->toplevel, w->title);
 }
 
-void linux_window_set_size(LinuxWindow *w, double width, double height) {
+void linux_window_wayland_set_size(LinuxWindow *w, double width, double height) {
   if (w == NULL) return;
   w->width = width;
   w->height = height;
@@ -1001,7 +1001,7 @@ void linux_window_set_size(LinuxWindow *w, double width, double height) {
   deliver_resize(w);
 }
 
-void linux_window_set_resizable(LinuxWindow *w, int resizable) {
+void linux_window_wayland_set_resizable(LinuxWindow *w, int resizable) {
   if (w == NULL) return;
   w->resizable = resizable != 0;
   if (w->toplevel == NULL) return;
@@ -1014,9 +1014,9 @@ void linux_window_set_resizable(LinuxWindow *w, int resizable) {
   }
 }
 
-int linux_window_resizable(LinuxWindow *w) { return w != NULL && w->resizable; }
+int linux_window_wayland_resizable(LinuxWindow *w) { return w != NULL && w->resizable; }
 
-void linux_window_set_size_limits(LinuxWindow *w, double min_w, double min_h, double max_w, double max_h) {
+void linux_window_wayland_set_size_limits(LinuxWindow *w, double min_w, double min_h, double max_w, double max_h) {
   if (w == NULL) return;
   w->min_w = min_w; w->min_h = min_h; w->max_w = max_w; w->max_h = max_h;
   if (w->toplevel == NULL) return;
@@ -1024,7 +1024,7 @@ void linux_window_set_size_limits(LinuxWindow *w, double min_w, double min_h, do
   xdg_toplevel_set_max_size(w->toplevel, (int32_t)max_w, (int32_t)max_h);
 }
 
-void linux_window_set_fullscreen(LinuxWindow *w, int fullscreen) {
+void linux_window_wayland_set_fullscreen(LinuxWindow *w, int fullscreen) {
   if (w == NULL || w->toplevel == NULL) return;
   if (fullscreen) xdg_toplevel_set_fullscreen(w->toplevel, NULL);
   else xdg_toplevel_unset_fullscreen(w->toplevel);
@@ -1032,40 +1032,40 @@ void linux_window_set_fullscreen(LinuxWindow *w, int fullscreen) {
   // look like a change.
 }
 
-int linux_window_fullscreen(LinuxWindow *w) { return w != NULL && w->fullscreen; }
+int linux_window_wayland_fullscreen(LinuxWindow *w) { return w != NULL && w->fullscreen; }
 
-void linux_window_set_hidden(LinuxWindow *w, int hidden) {
+void linux_window_wayland_set_hidden(LinuxWindow *w, int hidden) {
   if (w == NULL || w->surface == NULL) return;
   w->hidden = hidden != 0;
   if (hidden) wl_surface_attach(w->surface, NULL, 0, 0);
   deliver(w, LINUX_EV_VISIBILITY);
 }
 
-void linux_window_minimize(LinuxWindow *w) {
+void linux_window_wayland_minimize(LinuxWindow *w) {
   if (w != NULL && w->toplevel != NULL) xdg_toplevel_set_minimized(w->toplevel);
 }
 
-void linux_window_zoom(LinuxWindow *w) {
+void linux_window_wayland_zoom(LinuxWindow *w) {
   if (w == NULL || w->toplevel == NULL) return;
   if (w->fullscreen) xdg_toplevel_unset_fullscreen(w->toplevel);
   else xdg_toplevel_set_maximized(w->toplevel);
 }
 
-void linux_window_focus(LinuxWindow *w, int focused) {
+void linux_window_wayland_focus(LinuxWindow *w, int focused) {
   if (w == NULL) return;
   w->focused = focused != 0;
   deliver(w, focused ? LINUX_EV_FOCUS : LINUX_EV_BLUR);
 }
 
-void linux_window_start_drag(LinuxWindow *w) {
+void linux_window_wayland_start_drag(LinuxWindow *w) {
   if (w == NULL || w->toplevel == NULL) return;
   xdg_toplevel_move(w->toplevel, w->seat, w->serial);
 }
 
-int linux_window_clipboard_read_begin(LinuxWindow *w) {
+int linux_window_wayland_clipboard_read_begin(LinuxWindow *w) {
   if (w == NULL) return 0;
   // A second paste supersedes the first; its state is abandoned, not delivered.
-  linux_window_clipboard_read_cancel(w);
+  linux_window_wayland_clipboard_read_cancel(w);
   // A paste inside the window that copied is served from its own selection, not from the pipe:
   // waiting on the compositor for our own source would stall this client's event loop.
   if (w->source != NULL) {
@@ -1095,7 +1095,7 @@ int linux_window_clipboard_read_begin(LinuxWindow *w) {
   return 1;
 }
 
-int linux_window_clipboard_read_status(LinuxWindow *w) {
+int linux_window_wayland_clipboard_read_status(LinuxWindow *w) {
   if (w == NULL) return LINUX_CLIPBOARD_IDLE;
   if (w->clip_failed) return LINUX_CLIPBOARD_FAILED;
   if (w->clip_have) return LINUX_CLIPBOARD_READY;
@@ -1103,7 +1103,7 @@ int linux_window_clipboard_read_status(LinuxWindow *w) {
   return LINUX_CLIPBOARD_IDLE;
 }
 
-char *linux_window_clipboard_read_take(LinuxWindow *w, size_t *len) {
+char *linux_window_wayland_clipboard_read_take(LinuxWindow *w, size_t *len) {
   if (len != NULL) *len = 0;
   if (w == NULL || !w->clip_have) return NULL;
   char *out = w->clip_ready;
@@ -1121,7 +1121,7 @@ char *linux_window_clipboard_read_take(LinuxWindow *w, size_t *len) {
   return out;
 }
 
-void linux_window_clipboard_read_cancel(LinuxWindow *w) {
+void linux_window_wayland_clipboard_read_cancel(LinuxWindow *w) {
   if (w == NULL) return;
   clip_read_drop(&w->clip_read);
   free(w->clip_ready);
@@ -1222,7 +1222,7 @@ int linux_window_wayland_test_clipboard_cancel(LinuxWindow *w) {
 }
 #endif
 
-void linux_window_clipboard_write(LinuxWindow *w, const char *text) {
+void linux_window_wayland_clipboard_write(LinuxWindow *w, const char *text) {
   if (w == NULL || w->data_device == NULL) return;
   source_release(w);
   if (text == NULL || text[0] == '\0') {
