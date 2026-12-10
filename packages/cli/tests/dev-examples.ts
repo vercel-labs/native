@@ -63,9 +63,14 @@ async function reloads(name: string): Promise<{ ok: boolean; detail: string }> {
   const modules = join(source, "node_modules");
   if (existsSync(modules)) symlinkSync(modules, join(appDir, "node_modules"), "dir");
 
-  // The page's script is app.ts or app.tsx; the canvas example keeps its script inline, so its
-  // page is what gets the edit.
-  const scriptFile = ["app.ts", "app.tsx"].map((file) => join(appDir, file)).find((file) => existsSync(file));
+  // The page's own script file: examples name it app.ts or app.tsx, and a few carry it inline
+  // (canvas does). The page's external source wins; the conventional names answer for a page
+  // that names its script some other way; otherwise the page's inline script is the target.
+  const page = readFileSync(join(appDir, "index.html"), "utf8");
+  const external = /<script[^>]*\bsrc\s*=\s*["']([^"']+\.(?:[cm]?[jt]sx?))["']/.exec(page)?.[1];
+  const scriptFile = [external === undefined ? undefined : join(appDir, external),
+    join(appDir, "app.ts"), join(appDir, "app.tsx")]
+    .find((file) => file !== undefined && existsSync(file));
   const target = scriptFile ?? join(appDir, "index.html");
   const original = readFileSync(target, "utf8");
   const marker = `native dev reloaded ${name}`;
