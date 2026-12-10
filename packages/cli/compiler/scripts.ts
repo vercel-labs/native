@@ -1697,19 +1697,268 @@ export function windowVarAliases(text: string): string {
   return out;
 }
 
+/** A top-level index of `ch` in `text`, outside brackets, or -1. */
+function scopeIndex(text: string, ch: string): number {
+  let depth = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === "(" || c === "{" || c === "[") depth++;
+    else if (c === ")" || c === "}" || c === "]") depth--;
+    else if (depth === 0 && c === ch) return i;
+  }
+  return -1;
+}
+
+/** The names a binding pattern binds: `a`, `{b, c: d, e = 1, ...f}`, `[g, , h]`. */
+function scopeBindingNames(pattern: string): string[] {
+  const text = pattern.trim();
+  if (text === "") return [];
+  if (text.startsWith("...")) return scopeBindingNames(text.slice(3));
+  if ((text.startsWith("{") && text.endsWith("}")) || (text.startsWith("[") && text.endsWith("]"))) {
+    const out: string[] = [];
+    const open = text[0];
+    for (const part of splitTopLevelText(text.slice(1, -1), ",") ?? []) {
+      const piece = part.trim();
+      if (piece === "") continue;
+      const eq = scopeIndex(piece, "=");
+      const binding = (eq < 0 ? piece : piece.slice(0, eq)).trim();
+      const colon = open === "{" ? scopeIndex(binding, ":") : -1;
+      out.push(...(colon < 0 ? scopeBindingNames(binding) : scopeBindingNames(binding.slice(colon + 1))));
+    }
+    return out;
+  }
+  return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(text) ? [text] : [];
+}
+
+/** Whether a parameter list binds `name`, destructuring and defaults included. */
+function paramsBind(params: string, name: string): boolean {
+  for (const part of splitTopLevelText(params, ",") ?? []) {
+    const piece = part.trim();
+    if (piece === "") continue;
+    const eq = scopeIndex(piece, "=");
+    if (scopeBindingNames((eq < 0 ? piece : piece.slice(0, eq)).trim()).includes(name)) return true;
+  }
+  return false;
+}
+
+/** The keywords whose parenthesised head is not a parameter list. */
+const SCOPE_KEYWORDS = new Set(["if", "for", "while", "switch", "catch", "with", "function", "return",
+  "typeof", "delete", "void", "new", "in", "instanceof", "do", "else", "yield", "await", "case", "throw"]);
+
+/** Every span of `body` in which `name` is a binding of its own scope: a function's, arrow's,
+ *  method's, getter's, setter's or constructor's parameters (block or expression body), a catch
+ *  clause, a for-in/of head's declaration, and let/const/var at the block or function they stand
+ *  in. One scan over the text, so a form this misses is a gap in the scanner rather than in a
+ *  pattern for one form. */
+function shadowingSpans(body: string, name: string): [number, number][] {
+  const spans: [number, number][] = [];
+  const braces: { open: number; close: number }[] = [];
+  const opening: number[] = [];
+  for (let i = 0; i < body.length; i++) {
+    if (body[i] === "{") opening.push(i);
+    else if (body[i] === "}") {
+      const start = opening.pop();
+      if (start !== undefined) braces.push({ open: start, close: i });
+    }
+  }
+  const blockAt = (at: number): { open: number; close: number } | undefined => braces.find((b) => b.open === at);
+  const containing = (at: number): { open: number; close: number } | null => {
+    let best: { open: number; close: number } | null = null;
+    for (const b of braces) if (b.open < at && at < b.close && (best === null || b.close - b.open < best.close - best.open)) best = b;
+    return best;
+  };
+  const expressionEnd = (from: number): number => {
+    let depth = 0;
+    for (let i = from; i < body.length; i++) {
+      const c = body[i];
+      if (c === "(" || c === "[" || c === "{") depth++;
+      else if (c === ")" || c === "]" || c === "}") {
+        if (depth === 0) return i;
+        depth--;
+      } else if ((c === ";" || c === ",") && depth === 0) return i;
+    }
+    return body.length;
+  };
+  const fnBodies: [number, number][] = [];
+  const addBlockBody = (params: string, from: number): void => {
+    const at = body.indexOf("{", from);
+    if (at < 0) return;
+    const block = blockAt(at);
+    if (block === undefined) return;
+    fnBodies.push([block.open, block.close]);
+    if (paramsBind(params, name)) spans.push([block.open, block.close]);
+  };
+  const addArrowBody = (params: string, from: number): void => {
+    const arrow = body.indexOf("=>", from);
+    if (arrow < 0) return;
+    let at = arrow + 2;
+    while (at < body.length && /\s/.test(body[at])) at++;
+    if (body[at] === "{") return addBlockBody(params, at);
+    const end = expressionEnd(at);
+    fnBodies.push([at, end]);
+    if (paramsBind(params, name)) spans.push([at, end]);
+  };
+  // Functions and methods: a parameter list followed by a block body (return types may sit
+  // between them, so the block is the next `{`).
+  const fn = /function\s*(?:[A-Za-z_$][A-Za-z0-9_$]*\s*)?\(([^()]*)\)/g;
+  for (let m = fn.exec(body); m !== null; m = fn.exec(body)) addBlockBody(m[1], m.index + m[0].length);
+  const method = /(?:^|[{,;}])\s*(?:(?:static|async|get|set|public|private|protected|readonly)\s+)*\*?\s*#?([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^()]*)\)/g;
+  for (let m = method.exec(body); m !== null; m = method.exec(body)) {
+    if (SCOPE_KEYWORDS.has(m[1])) continue;
+    addBlockBody(m[2], m.index + m[0].length);
+  }
+  // Arrows, parenthesised and bare, block-bodied and expression-bodied.
+  const arrowParen = /(?:^|[^A-Za-z0-9_$.])\(([^()]*)\)\s*=>/g;
+  for (let m = arrowParen.exec(body); m !== null; m = arrowParen.exec(body)) addArrowBody(m[1], m.index + m[0].length - 2);
+  const arrowBare = /(?:^|[^A-Za-z0-9_$.])([A-Za-z_$][A-Za-z0-9_$]*)\s*=>/g;
+  for (let m = arrowBare.exec(body); m !== null; m = arrowBare.exec(body)) {
+    if (SCOPE_KEYWORDS.has(m[1])) continue;
+    addArrowBody(m[1], m.index + m[0].length - 2);
+  }
+  // catch, over the block after its parameter list.
+  const caught = /\bcatch\s*\(([^()]*)\)/g;
+  for (let m = caught.exec(body); m !== null; m = caught.exec(body)) addBlockBody(m[1], m.index + m[0].length);
+  // A for-in/of head that declares its binding.
+  const loop = /\bfor\s*\(/g;
+  for (let m = loop.exec(body); m !== null; m = loop.exec(body)) {
+    let depth = 1;
+    let end = m.index + m[0].length;
+    for (; end < body.length; end++) {
+      const c = body[end];
+      if (c === "(") depth++;
+      else if (c === ")") { depth--; if (depth === 0) break; }
+    }
+    const head = body.slice(m.index + m[0].length, end);
+    const decl = /^\s*(?:let|const)\s+([\s\S]*?)\s+(?:of|in)\b/.exec(head);
+    if (decl === null || !declarationBinds(decl[1], name)) continue;
+    let at = end + 1;
+    while (at < body.length && /\s/.test(body[at])) at++;
+    if (body[at] === "{") {
+      const block = blockAt(at);
+      if (block !== undefined) spans.push([block.open, block.close]);
+    } else {
+      let depth2 = 0;
+      let stop = at;
+      for (; stop < body.length; stop++) {
+        const c = body[stop];
+        if (c === "(" || c === "[" || c === "{") depth2++;
+        else if (c === ")" || c === "]" || c === "}") depth2--;
+        else if (c === ";" && depth2 === 0) break;
+      }
+      spans.push([at, stop]);
+    }
+  }
+  // let/const/var: the binding part of each declarator, in the block or function it binds to.
+  const keyword = /\b(let|const|var)\s+/g;
+  for (let m = keyword.exec(body); m !== null; m = keyword.exec(body)) {
+    let depth = 0;
+    let end = m.index + m[0].length;
+    for (; end < body.length; end++) {
+      const c = body[end];
+      if (c === "{" || c === "[" || c === "(") depth++;
+      else if (c === "}" || c === "]" || c === ")") {
+        if (depth === 0) break;
+        depth--;
+      } else if ((c === ";" || c === "\n") && depth === 0) break;
+    }
+    // A declaration the for-head carries is the loop's; the for-in/of scan above handles it.
+    if (body[end] === ")") continue;
+    if (!declarationBinds(body.slice(m.index + m[0].length, end), name)) continue;
+    if (m[1] === "var") {
+      let best: [number, number] | null = null;
+      for (const b of fnBodies) if (b[0] < m.index && m.index < b[1] && (best === null || b[1] - b[0] < best[1] - best[0])) best = b;
+      spans.push(best ?? [0, body.length]);
+    } else {
+      const block = containing(m.index);
+      // A let/const in the body's own block binds from its declaration on, not the whole body.
+      spans.push(block === null ? [m.index, body.length] : [block.open, block.close]);
+    }
+  }
+  return spans;
+}
+
+/** Whether a declaration list (the text after let/const/var, up to its terminator) binds `name`:
+ *  the binding part of each top-level declarator, before its initializer. `const f = root => …`
+ *  binds `f`, not `root`; `{a: root}` and `[root]` do bind `root`. */
+function declarationBinds(list: string, name: string): boolean {
+  const re = new RegExp(`(?:^|[^A-Za-z0-9_$])${name}(?:[^A-Za-z0-9_$]|$)`);
+  let depth = 0;
+  let start = 0;
+  const parts: string[] = [];
+  for (let i = 0; i < list.length; i++) {
+    const c = list[i];
+    if (c === "{" || c === "[" || c === "(") depth++;
+    else if (c === "}" || c === "]" || c === ")") depth--;
+    else if (c === "," && depth === 0) {
+      parts.push(list.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(list.slice(start));
+  for (const part of parts) {
+    let d = 0;
+    let eq = -1;
+    for (let i = 0; i < part.length; i++) {
+      const c = part[i];
+      if (c === "{" || c === "[" || c === "(") d++;
+      else if (c === "}" || c === "]" || c === ")") d--;
+      else if (c === "=" && d === 0) {
+        eq = i;
+        break;
+      }
+    }
+    if (re.test(eq < 0 ? part : part.slice(0, eq))) return true;
+  }
+  return false;
+}
+
 export function windowAliases(text: string, bound: Set<string>, declared: Set<string>): string {
   let out = "";
+  const code = codeOnly(text);
+  const add = (name: string): void => {
+    if (bound.has(name)) return;
+    bound.add(name);
+    if (RESERVED.has(name) || WINDOW_OWNED.has(name) || declared.has(name)) return;
+    if (GLOBALS.some((g) => g.values.indexOf(name) >= 0 || g.types.indexOf(name) >= 0)) return;
+    out += `var ${name} = window.${name};\n`;
+  };
   // A name written on the page's own global object, which the scripts of a page reach as a bare
   // global; comments and strings are not code, so their `window.x = …` is no write.
   const re = /\b(?:window|self|globalThis)\.([A-Za-z_$][A-Za-z0-9_$]*)\s*=(?!=)/g;
-  const code = codeOnly(text);
-  for (let m = re.exec(code); m !== null; m = re.exec(code)) {
-    const name = m[1];
-    if (bound.has(name)) continue;
-    bound.add(name);
-    if (RESERVED.has(name) || WINDOW_OWNED.has(name) || declared.has(name)) continue;
-    if (GLOBALS.some((g) => g.values.indexOf(name) >= 0 || g.types.indexOf(name) >= 0)) continue;
-    out += `var ${name} = window.${name};\n`;
+  for (let m = re.exec(code); m !== null; m = re.exec(code)) add(m[1]);
+  // A support script that wraps itself — `(function (root) { … root.x = … })(window)` — writes the
+  // page's global through its parameter, which a browser resolves as a bare `x` in a later script
+  // just the same. The parameter is the window only where the call passes one, so the closing
+  // brace's call is what decides it.
+  const iife = /function\s*(?:[A-Za-z_$][A-Za-z0-9_$]*\s*)?\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\)\s*\{|(?:^|[^A-Za-z0-9_$.])\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\)\s*=>\s*\{|(?:^|[^A-Za-z0-9_$.])([A-Za-z_$][A-Za-z0-9_$]*)\s*=>\s*\{/g;
+  for (let f = iife.exec(code); f !== null; f = iife.exec(code)) {
+    const bodyStart = f.index + f[0].length;
+    let depth = 1;
+    let at = bodyStart;
+    for (; at < code.length && depth > 0; at++) {
+      const c = code[at];
+      if (c === "{") depth++;
+      else if (c === "}") depth--;
+    }
+    if (depth !== 0) continue;
+    const call = /^\s*\)?\s*\(\s*(?:window|self|globalThis)\s*\)/.exec(code.slice(at));
+    if (call === null) continue;
+    const paramName = f[1] ?? f[2] ?? f[3];
+    const param = paramName.replace(/\$/g, "\\$");
+    const body = code.slice(bodyStart, at - 1);
+    // A scope of its own that binds the same name takes the write; only a write that binds to
+    // the parameter is the page's window write.
+    const shadowed = shadowingSpans(body, paramName);
+    // The write's own offset, not the match's: the match carries the character before the
+    // parameter, which is the opening brace itself for a write that starts a scope's body.
+    const write = new RegExp(`(^|[^A-Za-z0-9_$.])${param}\\.([A-Za-z_$][A-Za-z0-9_$]*)\\s*=(?!=)`, "g");
+    for (let m = write.exec(body); m !== null; m = write.exec(body)) {
+      const at = m.index + m[1].length;
+      // A span's start is inclusive: an expression-bodied arrow's body starts at its first token,
+      // which can be the write itself.
+      if (shadowed.some(([from, to]) => from <= at && at < to)) continue;
+      add(m[2]);
+    }
   }
   return out;
 }
@@ -3030,6 +3279,23 @@ export interface InjectOptions {
  *  their values only. Classic scripts are JavaScript, so a page's scripts are written that way.
  *  A worker entry gets the worker's globals instead, and every `new Worker(...)` in the app's
  *  scripts is wrapped in the web API helper. */
+/** The names whose implementation module is optional: a generated features
+ * module re-exports them (undefined when the build left the feature out),
+ * and the page's scripts import them from there instead of canvas.ts or
+ * dom.ts. */
+const FEATURE_GLOBALS: ReadonlySet<string> = new Set([
+  "WebGL2RenderingContext",
+  "CanvasRenderingContext2D",
+  "ImageData",
+]);
+
+let featureGlobalsFile: string | null = null;
+
+/** The build's generated features module, which re-exports the optional
+ * class globals; null keeps the runtime modules' own bindings. */
+export function setFeatureGlobalsFile(file: string | null): void {
+  featureGlobalsFile = file;
+}
 /** The global names that mean the app makes network requests: naming one links the cookie jar's
  *  installer (runtime/net-install.ts), which is also the bridge the WebSocket handshake reads. */
 const NETWORK_GLOBALS = ["fetch", "XMLHttpRequest", "EventSource", "WebSocket"];
@@ -3080,10 +3346,20 @@ export function withDomImports(text: string, out: string, classic?: boolean, js?
       if (mentions(text, t) && !shadowed.has(t)) names.push(`type ${t}`);
     }
     if (names.length === 0) continue;
-    const mod = JSON.stringify(importPath(dir, join(RUNTIME, g.file)));
-    imports += commonjs
-      ? `const { ${names.join(", ")} } = require(${mod}); `
-      : `import { ${names.join(", ")} } from ${mod}; `;
+    const fromFeatures = featureGlobalsFile === null ? [] : names.filter((n) => FEATURE_GLOBALS.has(n));
+    const local = fromFeatures.length === 0 ? names : names.filter((n) => !FEATURE_GLOBALS.has(n));
+    if (local.length > 0) {
+      const mod = JSON.stringify(importPath(dir, join(RUNTIME, g.file)));
+      imports += commonjs
+        ? `const { ${local.join(", ")} } = require(${mod}); `
+        : `import { ${local.join(", ")} } from ${mod}; `;
+    }
+    if (fromFeatures.length > 0) {
+      const mod = JSON.stringify(importPath(dir, featureGlobalsFile!));
+      imports += commonjs
+        ? `const { ${fromFeatures.join(", ")} } = require(${mod}); `
+        : `import { ${fromFeatures.join(", ")} } from ${mod}; `;
+    }
   }
   // An app that names one of the network APIs links the cookie jar's installer: it makes the
   // runtime's fetch carry and store cookies, gives the WebSocket handshake the jar, and makes
