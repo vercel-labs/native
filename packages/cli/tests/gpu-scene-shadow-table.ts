@@ -8,6 +8,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { spawnClang } from "./mac/clang.ts";
 
 let failed = 0;
 function ok(name: string, cond: boolean, detail = ""): void {
@@ -37,7 +38,7 @@ const frameworks = ["AppKit", "CoreText", "CoreGraphics", "ImageIO", "Foundation
 const flags = ["-O1", "-g", "-Wall", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
   "-I", "host", "-I", stub];
 const objs: string[] = [];
-const host = spawnSync("clang", ["-c", "-fobjc-arc", ...flags, "tests/gpu-scene-shadow-table.m",
+const host = spawnClang(["-c", "-fobjc-arc", ...flags, "tests/gpu-scene-shadow-table.m",
   "-o", join(dir, "shadow.o")], { encoding: "utf8" });
 ok("the host translation unit compiles", host.status === 0, (host.stderr ?? "").slice(-1600));
 if (host.status !== 0) {
@@ -47,7 +48,7 @@ if (host.status !== 0) {
 objs.push(join(dir, "shadow.o"));
 for (const source of ["audio.c", "audio-decode.c", "stb_vorbis_impl.c", "svg-filter.c"]) {
   const obj = join(dir, `${source}.o`);
-  const made = spawnSync("cc", ["-c", "-O1", "-g", "-Wall", "-std=gnu11", "-fsanitize=address,undefined",
+  const made = spawnClang(["-c", "-O1", "-g", "-Wall", "-std=gnu11", "-fsanitize=address,undefined",
     "-fno-sanitize-recover=all", "-I", "host", join("host", source), "-o", obj], { encoding: "utf8" });
   if (made.status !== 0) {
     ok(`${source} compiles`, false, (made.stderr ?? "").slice(-800));
@@ -57,7 +58,7 @@ for (const source of ["audio.c", "audio-decode.c", "stb_vorbis_impl.c", "svg-fil
   objs.push(obj);
 }
 const exe = join(dir, "shadow");
-const link = spawnSync("clang", ["-fsanitize=address,undefined", ...objs, ...frameworks, "-lsqlite3",
+const link = spawnClang(["-fsanitize=address,undefined", ...objs, ...frameworks, "-lsqlite3",
   "-o", exe], { encoding: "utf8" });
 ok("the harness links", link.status === 0, (link.stderr ?? "").slice(-1600));
 if (link.status === 0) {

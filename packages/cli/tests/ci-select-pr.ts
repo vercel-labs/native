@@ -4,7 +4,7 @@
 //   npm test
 
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -208,6 +208,14 @@ const helperRun = spawnSync(process.execPath, [join(ROOT, "packages/cli/tests/su
 check("a helper a selector names is skipped by the suite",
   helperRun.status === 0 && /skipping png\.ts: not a test/.test(`${helperRun.stdout}${helperRun.stderr}`),
   `exit ${helperRun.status}: ${(helperRun.stdout || "").slice(-200)}${(helperRun.stderr || "").slice(-200)}`);
+
+// A helper the harnesses share must live below tests/'s top level: a selector names a changed
+// tests/*.ts by its basename and only runs it when tests/<basename> exists, and the base branch's
+// selector does not know this tree's helper names. mac-compiler.ts sat at the top level and the
+// base selector put it in a shard, which failed with "no such test".
+check("the macOS compiler helper is not a top-level tests/*.ts a selector would run",
+  !existsSync(join(ROOT, "packages/cli/tests/mac-compiler.ts")) && existsSync(join(ROOT, "packages/cli/tests/mac/clang.ts")),
+  "packages/cli/tests/mac/clang.ts");
 
 const direct = plan(["packages/cli/tests/var-blowup.ts"]);
 const directUnits = JSON.parse(direct.unit_matrix) as { shard: number; tests: string }[];

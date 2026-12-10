@@ -628,6 +628,12 @@ static int scene_chunk_gradient(GpuScene *s, const CompWalkChunk *c, const Scene
                                 const Cmd *cmd, int clip, double ph) {
   gpu_u32 off = 0, count = 0;
   if (!scene_pack_stops(s, cmd->text, &off, &count)) return 1;
+  // The stops this draw names must be in the table the frame uploads: a cached offset left
+  // behind by a rolled-back range would otherwise read past the packed stops.
+  if (gpu_raster_stats() && (size_t)off + (size_t)count > (size_t)s->stop_count) {
+    fprintf(stderr, "native: gpu_stops_out_of_bounds: off=%u count=%u stop_count=%d\n",
+            off, count, s->stop_count);
+  }
   double bx, by, bw, bh;
   // The conic path clips to a plain snapped rect in user space even inside a transform.
   scene_snap_rect(t, cmd->kind == CMD_GRADIENT_CONIC ? 0 :
@@ -906,6 +912,8 @@ static int scene_mask_range(GpuScene *s, GpuMetal *gpu, CmdList *list, int list_
 static int scene_install_rasters(GpuScene *s, GpuMetal *gpu);
 static int scene_effect_group(GpuScene *s, GpuMetal *gpu, CmdList *list, int list_id, size_t at,
                               size_t end, int transforms, const MaskState *st, size_t *after);
+static int scene_mask_group(GpuScene *s, GpuMetal *gpu, CmdList *list, size_t at, size_t end,
+                            const CompWalkChunk *c, size_t *after);
 
 /** The ink of a command range in device pixels: every box through `t`, padded for shadows,
  *  outlines and emphasis, with layer references followed into their own lists. Answers 0 when the
@@ -1076,8 +1084,30 @@ static int scene_mask_range(GpuScene *s, GpuMetal *gpu, CmdList *list, int list_
       if (!scene_effect_group(s, gpu, list, list_id, i, last, st.transforms, &st, &after)) return 0;
       i = after;
       run = i + 1;
+    } else if (kind == CMD_MASK_PUSH) {
+      // A mask inside a group's content is a group of its own: its mask image and content render
+      // offscreen under the state this range is in, exactly as one outside the group does.
+      if (!scene_mask_flush(s, gpu, list, list_id, run, i, &st, pw, ph)) return 0;
+      if (depth >= 6) return 0;
+      CompWalkChunk chunk;
+      memset(&chunk, 0, sizeof(chunk));
+      chunk.list_id = list_id;
+      chunk.first = (int)i;
+      chunk.count = 1;
+      chunk.alpha = 1.0f;
+      chunk.transforms = st.transforms;
+      chunk.scroll_transforms = st.transforms;
+      chunk.clip_count = st.clip_count;
+      memcpy(chunk.clips, st.clips, sizeof(CompWalkClip) * (size_t)st.clip_count);
+      chunk.m.m[0] = st.t.a; chunk.m.m[1] = st.t.b;
+      chunk.m.m[4] = st.t.c; chunk.m.m[5] = st.t.d;
+      chunk.m.m[12] = st.t.tx; chunk.m.m[13] = st.t.ty;
+      size_t after = i;
+      if (!scene_mask_group(s, gpu, list, i, last, &chunk, &after)) return 0;
+      i = after;
+      run = i + 1;
     } else if (kind == CMD_CLIP_POLY || kind == CMD_CLIP_ELLIPSE ||
-               kind == CMD_CLIP_SHAPE || kind == CMD_MASK_PUSH || kind == CMD_MASK_SPLIT ||
+               kind == CMD_CLIP_SHAPE || kind == CMD_MASK_SPLIT ||
                kind == CMD_MASK_POP || kind == CMD_EFFECT_POP) {
       // Never approximate: a rounded clip or a nested group inside the range keeps it on the CG
       // replay until that state is lowered too.
@@ -1522,13 +1552,77 @@ static int scene_mask_group(GpuScene *s, GpuMetal *gpu, CmdList *list, size_t at
   return 1;
 }
 
+/** The scene's append-only counts. A range that lowers some of a chunk's groups and then meets
+ *  an unsupported one is rolled back to these, so the chunk's single CoreGraphics raster is the
+ *  only paint: without that, a group lowered before the failure would be drawn and then covered
+ *  by the raster, compositing a translucent prefix twice. */
+typedef struct {
+  int quads, polys, draws, shadows, images, glyphs, gradients, stops, transforms, clips;
+  int effects, masks, subs;
+  int stop_keys;
+} SceneMarks;
+
+static SceneMarks scene_marks(const GpuScene *s) {
+  SceneMarks m;
+  m.quads = s->quad_count;
+  m.polys = s->poly_count;
+  m.draws = s->draw_count;
+  m.shadows = s->shadow_count;
+  m.images = s->image_count;
+  m.glyphs = s->glyph_count;
+  m.gradients = s->gradient_count;
+  m.stops = s->stop_count;
+  m.transforms = s->transform_count;
+  m.clips = s->clip_count;
+  m.effects = s->effect_count;
+  m.masks = s->mask_count;
+  m.subs = s->sub_count;
+  m.stop_keys = s->stop_key_count;
+  return m;
+}
+
+static void scene_rollback(GpuScene *s, const SceneMarks *m) {
+  // The gradient stop cache is keyed into the stop array: drop the entries this range added,
+  // because their offsets name stop entries the restore is about to discard. Left behind, a
+  // later identical gradient would reuse the offset without the stops being packed again, and
+  // the frame would read whatever the discarded range left in the buffer.
+  if (s->stop_key_count > m->stop_keys) {
+    SceneStopKey *keys = (SceneStopKey *)s->stop_keys;
+    for (int i = m->stop_keys; i < s->stop_key_count; i++) free(keys[i].text);
+    s->stop_key_count = m->stop_keys;
+  }
+  s->quad_count = m->quads;
+  s->poly_count = m->polys;
+  s->draw_count = m->draws;
+  s->shadow_count = m->shadows;
+  s->image_count = m->images;
+  s->glyph_count = m->glyphs;
+  s->gradient_count = m->gradients;
+  s->stop_count = m->stops;
+  s->transform_count = m->transforms;
+  s->clip_count = m->clips;
+  s->effect_count = m->effects;
+  s->mask_count = m->masks;
+  s->sub_count = m->subs;
+}
+
 static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, int pw, int ph) {
   CmdList *list = c->list_id < 0 ? &g_root
                                 : (c->list_id < g_layer_count ? &g_layers[c->list_id].list : NULL);
   if (list == NULL || c->count <= 0) return 0;
+  if (c->count > list->count) return 0;
+  // Everything this chunk appends (and every cache entry keyed into it) is a transaction: a
+  // failure anywhere below restores the scene to this mark before the chunk falls back.
+  SceneMarks marks = scene_marks(s);
   // An opacity group's alpha multiplies the whole group, not each draw: such a chunk renders
   // into its own layer at that alpha.
-  if (c->alpha < 1.0f) return scene_chunk_alpha_group(s, gpu, c, pw, ph);
+  if (c->alpha < 1.0f) {
+    if (!scene_chunk_alpha_group(s, gpu, c, pw, ph)) {
+      scene_rollback(s, &marks);
+      return 0;
+    }
+    return 1;
+  }
   size_t first = (size_t)c->first, end = first + (size_t)c->count;
   if (end > list->count) return 0;
   SceneAffine t = {c->m.m[0], c->m.m[1], c->m.m[4], c->m.m[5], c->m.m[12], c->m.m[13]};
@@ -1580,14 +1674,9 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
 
   // A chunk that holds an effect group (a CSS blur filter or an opacity group) is replayed by
   // the group-aware range walker: it lowers the group into an offscreen layer and flushes the
-  // primitives around it under the same state this loop would use.
-  // A chunk that holds a mask goes through the flat loop: it lowers the mask and any effect
-  // groups inside it through the same range walker.
-  int has_mask = 0;
+  // primitives around it under the same state this loop would use. That walker lowers a mask
+  // inside the group too, so a chunk that holds both still takes this path.
   for (size_t i = first; i < end; i++) {
-    if (list->cmds[i].kind == CMD_MASK_PUSH) { has_mask = 1; break; }
-  }
-  for (size_t i = first; !has_mask && i < end; i++) {
     if (list->cmds[i].kind != CMD_EFFECT_PUSH) continue;
     MaskState st;
     memset(&st, 0, sizeof(st));
@@ -1595,13 +1684,15 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
     st.transforms = c->transforms;
     st.clip_count = c->clip_count;
     memcpy(st.clips, c->clips, sizeof(CompWalkClip) * (size_t)c->clip_count);
-    return scene_mask_range(s, gpu, list, c->list_id, first, end, st, pw, ph, 0);
+    if (!scene_mask_range(s, gpu, list, c->list_id, first, end, st, pw, ph, 0)) {
+      scene_rollback(s, &marks);
+      return 0;
+    }
+    return 1;
   }
 
   static GpuQuad scratch_quads[GPU_SHAPE_QUAD_SCRATCH];
   static GpuPoly scratch_polys[GPU_SHAPE_POLY_SCRATCH];
-  int quad0 = s->quad_count, poly0 = s->poly_count, draw0 = s->draw_count;
-  int shadow0 = s->shadow_count;
   for (size_t i = first; i < end; i++) {
     const Cmd *cmd = &list->cmds[i];
     int n = 0, nq = 0, np = 0;
@@ -1738,11 +1829,8 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
     }
     if (n < 0) {
       // One command the lowering cannot express sends the whole chunk to the fallback span, so
-      // the primitives already appended are dropped and paint order stays exact.
-      s->quad_count = quad0;
-      s->poly_count = poly0;
-      s->draw_count = draw0;
-      s->shadow_count = shadow0;
+      // everything it appended (and its cache entries) is rolled back and paint order stays exact.
+      scene_rollback(s, &marks);
       return 0;
     }
     for (int k = 0; k < nq; k++) {
@@ -1752,12 +1840,22 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
       if (!gpu_scene_add_poly(s, &scratch_polys[k])) goto fail;
     }
   }
+  // A test seam for the transaction: the first chunk that packed gradient stops is failed after
+  // lowering, so the rollback runs over real draws and cache entries. (The test then draws the
+  // same gradient again and checks the stop table.)
+  static int stop_fail_fired = 0;
+  if (!stop_fail_fired && getenv("NATIVE_GPU_RASTER_FAIL_RANGE") != NULL) {
+    int has_gradient = 0;
+    for (size_t q = first; q < end && !has_gradient; q++) {
+      int k = list->cmds[q].kind;
+      has_gradient = k == CMD_GRADIENT_LINEAR || k == CMD_GRADIENT_RADIAL ||
+                     k == CMD_GRADIENT_CONIC;
+    }
+    if (has_gradient) { stop_fail_fired = 1; goto fail; }
+  }
   return 1;
 fail:
-  s->quad_count = quad0;
-  s->poly_count = poly0;
-  s->draw_count = draw0;
-  s->shadow_count = shadow0;
+  scene_rollback(s, &marks);
   return 0;
 }
 

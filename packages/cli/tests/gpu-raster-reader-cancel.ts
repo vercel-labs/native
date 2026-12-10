@@ -9,6 +9,7 @@ import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { prepareMetalShaders } from "../compiler/native-host.ts";
+import { spawnClang } from "./mac/clang.ts";
 
 if (process.platform !== "darwin") {
   console.log("ok   the reader-table harness runs the macOS host (skipped)");
@@ -33,7 +34,7 @@ const frameworks = ["AppKit", "CoreText", "CoreGraphics", "ImageIO", "Foundation
 // The host translation unit includes the compositor, and its CoreGraphics canvas path calls the
 // SVG filter and audio helpers, so those compile alongside it.
 const objs = [join(dir, "reader-cancel.o")];
-const build = spawnSync("clang", [
+const build = spawnClang([
   "-fobjc-arc", "-O2", "-Wall", "-c",
   "-I", "host", "-I", dir,
   "tests/gpu-raster-reader-cancel.m", "-o", objs[0],
@@ -45,7 +46,7 @@ if (build.status !== 0) {
 }
 for (const source of ["audio.c", "audio-decode.c", "stb_vorbis_impl.c", "svg-filter.c"]) {
   const obj = join(dir, `${source}.o`);
-  const made = spawnSync("cc", ["-c", "-O2", "-Wall", "-std=gnu11", "-I", "host",
+  const made = spawnClang(["-c", "-O2", "-Wall", "-std=gnu11", "-I", "host",
     join("host", source), "-o", obj], { encoding: "utf8" });
   if (made.status !== 0) {
     console.error(`native: could not build ${source}`);
@@ -55,7 +56,7 @@ for (const source of ["audio.c", "audio-decode.c", "stb_vorbis_impl.c", "svg-fil
   objs.push(obj);
 }
 const exe = join(dir, "gpu-raster-reader-cancel");
-const link = spawnSync("clang", [...objs, ...frameworks, "-lsqlite3", "-o", exe], { encoding: "utf8" });
+const link = spawnClang([...objs, ...frameworks, "-lsqlite3", "-o", exe], { encoding: "utf8" });
 if (link.status !== 0) {
   console.error("native: could not link the reader-table harness");
   console.error((link.stderr ?? "").slice(-4000));

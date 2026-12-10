@@ -286,7 +286,16 @@ jobs:
           NATIVE_BASELINE: ${{ runner.temp }}/wpt-baseline/wpt-results-linux.json
         run: |
           baseline=()
-          [ -f "$NATIVE_BASELINE" ] && baseline+=(--native-baseline "$NATIVE_BASELINE")
+          # `next` has no ci-next run until it is promoted from a green canary, so the artifact can
+          # be missing. The results the repository carries at this commit are the baseline then, so
+          # an error the baseline already knows stays known instead of failing the shard as new.
+          if [ -f "$NATIVE_BASELINE" ]; then
+            echo "wpt baseline: ci-next artifact $NATIVE_BASELINE"
+            baseline+=(--native-baseline "$NATIVE_BASELINE")
+          else
+            echo "wpt baseline: committed $GITHUB_WORKSPACE/packages/cli/wpt/results.json (no ci-next artifact on next)"
+            baseline+=(--native-baseline "$GITHUB_WORKSPACE/packages/cli/wpt/results.json")
+          fi
           CHROME_BASELINE=$(ls "$RUNNER_TEMP"/wpt-baseline/wpt-chrome-baseline*.json 2>/dev/null | head -1 || true)
           [ -n "$CHROME_BASELINE" ] && baseline+=(--chrome-baseline "$CHROME_BASELINE")
           node ../../scripts/ci/wpt-gate.mjs --results "$RUNNER_TEMP/wpt-${{ matrix.shard.shard }}.json" \

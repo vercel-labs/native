@@ -168,6 +168,26 @@ check("a base without results fails closed", missingFallback.status === 1, missi
 const buildFallback = gate([write("build-known-run", [error("known.html", "ERROR scriptc build failed")])], undefined, undefined, [], { cwd: knownBase, baseRef: "canary" });
 check("a build failure still fails with the fallback", buildFallback.status === 1, buildFallback.text);
 
+// The no-artifact fallback in each workflow has to name a file the shard can open from its own
+// working directory (packages/cli): "packages/cli/wpt/results.json" resolves to nothing there.
+function fallbackBaseline(workflow: string): string | null {
+  const m = /baseline\+=\(--native-baseline ([^)]*results\.json"?)\)/.exec(readFileSync(join(ROOT, workflow), "utf8"));
+  return m === null ? null : m[1].replace(/^"|"$/g, "");
+}
+for (const workflow of [".github/workflows/ci-canary.yml", ".github/workflows/ci-wpt-full.yml"]) {
+  const baseline = fallbackBaseline(workflow);
+  check(`${workflow}: the fallback names the committed results from the repository root`,
+    baseline !== null && baseline.includes("$GITHUB_WORKSPACE"), String(baseline));
+  // End to end, from the shard's working directory: the path has to open there, and the page the
+  // committed results record as an error has to count as known.
+  const knownError = write(`fallback-${workflow.split("/").pop()}`, [
+    error("css/css-images/empty-background-image.html", "compiler crash: EISDIR: illegal operation on a directory, read"),
+  ]);
+  const resolved = (baseline ?? "").replace("$GITHUB_WORKSPACE", ROOT);
+  const fromShard = gate([knownError], resolved, undefined, [], { cwd: join(ROOT, "packages/cli") });
+  check(`${workflow}: the committed baseline opens from the shard's directory`, fromShard.status === 0, fromShard.text);
+}
+
 const merged = join(dir, "merged.json");
 const run = spawnSync(process.execPath, [SCRIPT, "--results", write("s1", [pass("a.html")]), write("s2", [pass("b.html")]), "--out", merged], { encoding: "utf8" });
 check("shards merge", run.status === 0 && JSON.parse(readFileSync(merged, "utf8")).results.length === 2);
