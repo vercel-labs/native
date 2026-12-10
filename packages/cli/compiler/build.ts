@@ -18,6 +18,7 @@ import { windowsIconObject } from "./windows-icon.ts";
 import { compileApp, type CompiledApp, type HandlerAttribute, type ScriptFile } from "./compile.ts";
 import { AssetBundle, assertInsideOutput, clearBundleDir, copyBundle, dirChain, installRuntimeDataFile, linkedComponent, makeChain, publicDirOf, removeStaleRuntimeLinks, type BundleCopy, type BundleFile, type DirChain } from "./bundle.ts";
 import { clearToolOutput, copyIntoBuildDir, ensureBuildSubdir, prepareBuildDir, removeBuildPath, writeBuildFile } from "./build-dir.ts";
+import { elementSetFor, writeElementSet, type ElementSet } from "./element-set.ts";
 import { workerEntries } from "./worker-entries.ts";
 import { TABLE_FIELDS } from "./fields.ts";
 import { BuildCache, cacheEnabled, fastKey, programIdentity, programKey, programManifest, readBuildRecord, runtimeDataFileNames, writeBuildRecord, writeManifest, type CacheEntry } from "./cache.ts";
@@ -1486,6 +1487,27 @@ export function devDataPath(appDir: string): string {
   return join(appDir, ".native", DEV_DATA);
 }
 
+/** Computes and writes the build's element-set fact; returns it for the cache entry. */
+function recordElementSet(buildDir: string, pageTags: readonly string[]): ElementSet {
+  const set = elementSetFor(buildDir, pageTags);
+  writeElementSet(buildDir, set);
+  if (process.env["NATIVE_ELEMENT_SET"] === "1") {
+    console.error(`native: element set ${set.tags.length} tags ` +
+      `(${set.complete ? "complete" : "incomplete"}): ${set.tags.join(" ")}`);
+  }
+  return set;
+}
+
+/** The page's tag list from a written page-tables file, or [] when it has none. */
+function readPageTags(file: string): string[] {
+  try {
+    const data = JSON.parse(readFileSync(file, "utf8")) as { tags?: unknown };
+    return Array.isArray(data.tags) ? data.tags.filter((tag): tag is string => typeof tag === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
 /** Writes the compiled tables to a file a runtime reads them from, replacing it atomically: a
  *  run that is starting reads either the old tables or the new ones. `buildDir` says the file is
  *  the build directory's, written through writeBuildFile; a bundle's tables directory is refused
@@ -2323,12 +2345,26 @@ function reuseBuild(cache: BuildCache, entry: CacheEntry, paths: OutputPaths, de
   const assets = installBundle(paths, output, title, files, info, appDir);
   // The entry keeps the page tables a release build reads; writing them into the bundle a build
   // has just made is all a markup edit needs, and this build didn't even parse the page.
+  let pageTags: string[] = [];
   if (!dev && paths.resources !== "") {
     cache.restorePage(entry, pageDataPath(paths.resources), paths.bundle ?? dirname(paths.executable));
+    pageTags = readPageTags(pageDataPath(paths.resources));
     packageRelease(paths, info, release);
     if (entry.program !== "") {
       const built = statSync(output);
       writeBuildRecord(appDir, output, { program: entry.program, size: built.size, mtimeMs: built.mtimeMs });
+    }
+  }
+  // A cache hit writes the build's element-set fact too, a dev one included: the entry carries
+  // it. An entry stored before the fact existed has no sources this build can vouch for
+  // (`.native/src` may be another program's), so it writes no tags as incomplete — that only
+  // costs the runtime's full interface set, never a missing one.
+  {
+    const set = entry.elementSet ?? { tags: pageTags, complete: false };
+    writeElementSet(join(appDir, ".native"), set);
+    if (process.env["NATIVE_ELEMENT_SET"] === "1") {
+      console.error(`native: element set ${set.tags.length} tags ` +
+        `(${set.complete ? "complete" : "incomplete"}): ${set.tags.join(" ")}`);
     }
   }
   if (printDiagnostics && entry.diagnostics !== "") process.stderr.write(entry.diagnostics);
@@ -2752,6 +2788,9 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   // path was built from has nothing for scriptc to do: it writes the new tables and the app's
   // files beside the executable it already has.
   const files = programManifest(buildDir);
+  // The element interfaces this program can construct: the page's tags plus every tag its
+  // sources name, complete only when no source can name one at run time (element-set.ts).
+  const elementSet = recordElementSet(buildDir, app.tables.tags);
   const identity = programIdentity({ appDir, out: wanted, dev, packaged: info !== null, root: ROOT, input: built.htmlPath }, files);
   // NATIVE_NO_CACHE turns off the whole cache: the build cache above, and the record a release
   // build keeps of the program its executable compiles. With the cache off, an unchanged program
@@ -2768,6 +2807,8 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
       removeStaleScratch(output, appDir);
       const assets = installBundle(paths, output, app.title, built.bundle === null ? [] : built.bundle.files, info, appDir);
       writePageData(paths.resources, app, paths.bundle ?? dirname(output));
+      // A page-only build writes the fact too, so it never describes the previous compile.
+      recordElementSet(buildDir, app.tables.tags);
       packageRelease(paths, info, release);
       writeManifest(appDir, files);
       // Signing a macOS build is part of publishing it and changes the executable's mtime. The
@@ -2963,6 +3004,7 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
       files,
       assets: built.bundle === null ? [] : built.bundle.files,
       title: app.title,
+      elementSet,
     });
     writeManifest(appDir, files);
   }
