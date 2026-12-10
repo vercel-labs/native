@@ -4,7 +4,7 @@
 import { declNames, hoistableDecl, identifiersOf, importPath, inPlaceNames, isJs, scriptStatements, splitVar, topLevelDeclarations, windowAliases, withDomImports, windowVarNames, implicitGlobals } from "./scripts.ts";
 import { withoutSdkWarnings } from "./build-output.ts";
 import { readFileSync, writeFileSync, copyFileSync, mkdirSync, mkdtempSync, existsSync, statSync, lstatSync, readdirSync, rmSync, unlinkSync, symlinkSync, readlinkSync, realpathSync, renameSync, linkSync } from "node:fs";
-import { dirname, join, relative, resolve, basename, extname, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, basename, extname, sep } from "node:path";
 import { spawn, spawnSync, type SpawnOptions } from "node:child_process";
 import { availableParallelism, tmpdir, totalmem } from "node:os";
 import { createRequire, registerHooks } from "node:module";
@@ -1294,9 +1294,6 @@ function typesSpecifier(fromDir: string, types: string): string {
 
 /** A URL a script hands fetch() as a string literal, whose file the build can find. */
 const FETCH_LITERAL = /\bfetch\s*\(\s*(["'])([^"'\n]+)\1/g;
-/** A literal first argument of any call: the fail-closed fallback for a program whose callee the
- *  scan can't follow, such as `window["Aud" + "io"]("clip.wav")`. */
-const ANY_CALL_LITERAL = /(?<=[)\]\w$])\s*\(\s*(["'])([^"'\n]+)\1/g;
 
 /** A literal source handed to the Audio constructor, or to a name an alias holds it in, through
  *  any reference: a bare call, `new`, or a member of the window or of a global's alias. */
@@ -1327,13 +1324,39 @@ function decodeUrlPath(path: string): string {
 }
 
 /**
+ * The file a URL names for the bundle, or null when it may not travel with the app: an empty or
+ * absolute URL, a path outside the page's directory, a dotfile, or a symlink that leaves the
+ * page. Only a file inside the app's own directory is bundled, as other asset references are.
+ */
+function bundleAssetTarget(appDir: string, url: string): string | null {
+  const clean = url.split(/[?#]/)[0];
+  if (clean === "" || clean.startsWith("//") || /^[a-z][a-z0-9+.-]*:/i.test(clean)) return null;
+  const path = normalizeUrlPath(decodeUrlPath(clean));
+  if (path === "" || path.split("/").some((part) => part.startsWith("."))) return null;
+  const target = join(appDir, path);
+  const rel = relative(appDir, target);
+  if (rel === "" || rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel)) return null;
+  let real: string;
+  let root: string;
+  try {
+    real = realpathSync(target);
+    root = realpathSync(appDir);
+  } catch {
+    return null;
+  }
+  if (real !== root && !real.startsWith(root + sep)) return null;
+  return existsSync(target) && statSync(target).isFile() ? target : null;
+}
+
+/**
  * Collects the files the app's scripts load and the build can see: a literal URL passed to
- * fetch() or to the Audio constructor, and an import of a file that isn't a module (a JSON table,
- * a binary). The runtime resolves a fetch URL against the page's directory, so the build does
- * too, whatever directory the script sits in. A program whose callee the scan can't follow (a
- * computed name, generated code) has every call's literal argument collected, so a source it
- * means is there at run time. A URL that names nothing is left alone: it fails at runtime as it
- * did before, which is how a page that expects a failed fetch keeps working.
+ * fetch() or to a recognised Audio construction, and an import of a file that isn't a module (a
+ * JSON table, a binary). The runtime resolves a fetch URL against the page's directory, so the
+ * build does too, whatever directory the script sits in. A program whose callee the scan can't
+ * follow still links the loader through the dynamic-global scan, but only a recognised source
+ * argument is a file: another call's literal (a selector, say) is not copied. A URL that names
+ * nothing is left alone: it fails at runtime as it did before, which is how a page that expects a
+ * failed fetch keeps working.
  */
 export function collectScriptAssets(appDir: string, bundle: AssetBundle,
   sources: Iterable<{ path: string; text: string }> = appSources(appDir)): void {
@@ -1342,19 +1365,11 @@ export function collectScriptAssets(appDir: string, bundle: AssetBundle,
   // call hands in on its own, so every app source contributes to the names.
   const texts = [...list.map((s) => s.text), ...[...appSources(appDir)].map((s) => s.text)];
   const audioLiteral = audioLiteralPattern(audioAliasNames(texts));
-  // A program whose callee the scan can't follow bundles its calls' literal arguments too, so an
-  // audio source it names is not missing at run time.
-  const literals = textsReachGlobalsDynamically(texts)
-    ? [FETCH_LITERAL, audioLiteral, ANY_CALL_LITERAL]
-    : [FETCH_LITERAL, audioLiteral];
   for (const { path, text } of list) {
-    for (const pattern of literals) {
+    for (const pattern of [FETCH_LITERAL, audioLiteral]) {
       for (const m of text.matchAll(pattern)) {
-        const url = m[2];
-        const clean = url.split(/[?#]/)[0];
-        if (clean === "" || clean.startsWith("//") || /^[a-z][a-z0-9+.-]*:/i.test(clean)) continue;
-        const target = join(appDir, normalizeUrlPath(decodeUrlPath(clean)));
-        if (existsSync(target) && statSync(target).isFile()) bundle.add(target);
+        const target = bundleAssetTarget(appDir, m[2]);
+        if (target !== null) bundle.add(target);
       }
     }
     for (const m of text.matchAll(SPECIFIER)) {
