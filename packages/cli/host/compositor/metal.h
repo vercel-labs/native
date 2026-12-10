@@ -71,6 +71,9 @@ int mt_present_stats_on(void);
 /** Whether the retained picture holds the last frame presented at this size, so a damaged frame
  *  can be patched over it. */
 int mt_layer_picture_ready(CompBackend *b, int w, int h);
+/** Marks the picture as no longer holding the frame the window shows, for a renderer that draws a
+ *  frame straight into the drawable itself: a damaged frame must not patch what is left behind. */
+void mt_layer_picture_invalidate(CompBackend *b);
 /** The picture the next whole frame draws into at this size (made on first use), for a renderer
  *  that draws the frame itself; nil when the backend has no layer. */
 id<MTLTexture> mt_layer_picture_begin(CompBackend *b, int w, int h);

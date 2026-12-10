@@ -12281,9 +12281,13 @@ int32_t host_damage_can_merge(const uint8_t *serials, size_t n, const uint8_t *r
     // The window draws through its own view, not the compositor: there is no picture of ours.
     return 0;
   }
-  if (mt_layer_picture_ready(g_window_backend, pw, ph)) return 1;
+  if (mt_layer_picture_ready(g_window_backend, pw, ph)) {
+    if (g_win_stats > 0) fprintf(stderr, "native: damage merge=patched picture=valid\n");
+    return 1;
+  }
   // The frame the damaged list would patch isn't held: the frame paints the page whole, and that
   // whole frame draws into the retained picture so the next damaged one can patch it.
+  if (g_win_stats > 0) fprintf(stderr, "native: damage merge=refused\n");
   g_retain_frames = 1;
   g_retain_idle = 0;
   return 0;
@@ -12682,7 +12686,12 @@ static void win_retain_settle(CompBackend *b, int presented, int damage, int kee
     g_retain_idle = 0;
     return;
   }
-  if (!g_retain_frames) return;
+  if (!g_retain_frames) {
+    // This frame drew straight into the drawable, so a picture left from an earlier one (a backdrop
+    // frame, say) no longer holds what the window shows: let it go rather than patch it later.
+    mt_layer_picture_drop(b);
+    return;
+  }
   if (++g_retain_idle < 2) return;
   g_retain_frames = 0;
   g_retain_idle = 0;
@@ -12736,6 +12745,8 @@ static int window_composite(void) {
         return 1;
       }
     } else if (gpu_raster_frame(-1, scale, pw, ph)) {
+      // The GPU scene drew the drawable itself: the picture is now the frame before this one.
+      mt_layer_picture_invalidate(b);
       win_retain_settle(b, 1, damage, keep);
       return 1;
     }
@@ -12745,6 +12756,11 @@ static int window_composite(void) {
     // the frame is drawn into the picture, and the present copies it.
     mt_layer_set_retained(b, 1);
     keep = 1;
+  }
+  if (g_win_stats > 0) {
+    fprintf(stderr, "native: window frame damage=%d keep=%d retain=%d backdrop=%d picture=%s\n",
+            damage, keep, retain, g_needs_backdrop,
+            mt_layer_picture_ready(b, pw, ph) ? "valid" : "none");
   }
   int presented = composite_frame_into(b, -1, scale, pw, ph);
   win_retain_settle(b, presented, damage, keep);

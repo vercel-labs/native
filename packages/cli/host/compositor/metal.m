@@ -315,6 +315,15 @@ int mt_layer_picture_ready(CompBackend *b, int w, int h) {
   return m.pictureValid && m.pictureWidth == w && m.pictureHeight == h;
 }
 
+/** Marks the retained picture as no longer holding the frame the window shows: a frame drawn
+ *  straight into a drawable leaves it behind, and no damaged frame may patch it afterwards. */
+void mt_layer_picture_invalidate(CompBackend *b) {
+  if (b == NULL) return;
+  MtBackend *m = impl_of(b);
+  if (m == nil) return;
+  m.pictureValid = NO;
+}
+
 void mt_layer_set_retained(CompBackend *b, int on) {
   if (b == NULL) return;
   MtBackend *m = impl_of(b);
@@ -1247,17 +1256,28 @@ static int mt_present_picture(MtBackend *m) {
   if (mt_frame_times()) {
     fprintf(stderr, "native: frame %d draw ca=%.3f\n", m.frameSeq, CACurrentMediaTime() * 1000.0);
   }
-  [cb presentDrawable:d];
   if (mt_present_stats()) {
-    // Read the frame back once the GPU has drawn it; a frame with more than the sample table
-    // holds stops counting instead of reading a texture being drawn into.
-    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-      if (done.status == MTLCommandBufferStatusCompleted) {
-        fprintf(stderr, "native: present %dx%d colours=%d\n", (int)tex.width, (int)tex.height,
-                mt_texture_colours(tex));
-      }
-    }];
+    // The handler runs on the CPU while the next frame may already be drawing into the picture, so
+    // it must not read the picture: this command buffer copies the frame into a texture of its own,
+    // the handler keeps that texture alive, and the count is this frame's pixels alone.
+    id<MTLTexture> frame = mt_make_texture_mode(m, (int)tex.width, (int)tex.height,
+                                                MTLTextureUsageShaderRead, MTLStorageModeShared);
+    id<MTLBlitCommandEncoder> blit = frame != nil ? [cb blitCommandEncoder] : nil;
+    if (blit != nil) {
+      [blit copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                sourceSize:MTLSizeMake(tex.width, tex.height, 1)
+                 toTexture:frame destinationSlice:0 destinationLevel:0
+          destinationOrigin:MTLOriginMake(0, 0, 0)];
+      [blit endEncoding];
+      [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        if (done.status == MTLCommandBufferStatusCompleted) {
+          fprintf(stderr, "native: present %dx%d colours=%d\n", (int)frame.width,
+                  (int)frame.height, mt_texture_colours(frame));
+        }
+      }];
+    }
   }
+  [cb presentDrawable:d];
   [cb commit];
   m.lastCommandBuffer = cb;
   if (mt_frame_times()) {
@@ -1408,6 +1428,8 @@ static void mt_pass_begin(CompBackend *b, int target, int w, int h, uint32_t bac
     }
     tex = m.drawable.texture;
     m.ownsTarget = 0;
+    // This frame is not in the picture: a damaged frame after it has nothing to patch.
+    m.pictureValid = NO;
   } else {
     tex = mt_make_texture(m, w, h, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
     m.ownsTarget = 1;
