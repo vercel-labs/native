@@ -490,6 +490,10 @@ check("windowAliases reads self and globalThis",
 const commentAlias = windowAliases("// window.commented = 1;\n/* window.quoted = 1; */", new Set<string>(), new Set<string>());
 check("windowAliases skips a name a comment writes", commentAlias === "", JSON.stringify(commentAlias));
 // A `/` after a property named `of` divides, so the operand is still code.
+const adjacentFunction = windowAliases("(function(root){ function inner(root){root.hidden = 1;} root.real = 1; })(window);", new Set<string>(), new Set<string>());
+check("windowAliases ignores a shadowing write that starts right after the brace",
+  !adjacentFunction.includes("hidden") && adjacentFunction.includes("var real = window.real;"), JSON.stringify(adjacentFunction));
+
 const shadowedFunction = windowAliases("(function(root){ function inner(root){ root.hidden = 1; } root.real = 1; })(window);", new Set<string>(), new Set<string>());
 check("windowAliases ignores a write to a shadowing function parameter",
   !shadowedFunction.includes("hidden") && shadowedFunction.includes("var real = window.real;"), JSON.stringify(shadowedFunction));

@@ -1769,10 +1769,13 @@ export function windowAliases(text: string, bound: Set<string>, declared: Set<st
       for (const b of fnBodies) if (b[0] < m.index && m.index < b[1] && (best === null || b[1] - b[0] < best[1] - best[0])) best = b;
       shadowed.push(best ?? [0, body.length]);
     }
-    const write = new RegExp(`(?:^|[^A-Za-z0-9_$.])${param}\\.([A-Za-z_$][A-Za-z0-9_$]*)\\s*=(?!=)`, "g");
+    // The write's own offset, not the match's: the match carries the character before the
+    // parameter, which is the opening brace itself for a write that starts a scope's body.
+    const write = new RegExp(`(^|[^A-Za-z0-9_$.])${param}\\.([A-Za-z_$][A-Za-z0-9_$]*)\\s*=(?!=)`, "g");
     for (let m = write.exec(body); m !== null; m = write.exec(body)) {
-      if (shadowed.some(([from, to]) => from < m.index && m.index < to)) continue;
-      add(m[1]);
+      const at = m.index + m[1].length;
+      if (shadowed.some(([from, to]) => from < at && at < to)) continue;
+      add(m[2]);
     }
   }
   return out;
