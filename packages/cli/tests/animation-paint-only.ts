@@ -226,3 +226,9 @@ const gone = shoot(200, "gone");
 const lit = redCount(big);
 check("the shadow paints first", lit > 1000, `${lit} red pixels in the first frame`);
 check("the frame that shrank it repaints where it was", redCount(gone) === 0, `${redCount(gone)} red pixels left`);
+
+if (failed > 0) {
+  console.log(`\n${failed} failed`);
+  process.exit(1);
+}
+console.log("\nall passed");
