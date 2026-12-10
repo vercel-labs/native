@@ -1731,20 +1731,27 @@ function isCompositorProperty(p: number): boolean {
 }
 
 /** The properties that can make the box a containing block for its out-of-flow descendants (see
- *  layout/positioned.ts). A value that comes or goes moves those boxes; a value that changes while
- *  it stays set leaves the containing block where it was. */
+ *  layout/positioned.ts). What matters is the effect of the value, not whether it is set: see
+ *  containmentEffect below. */
 const CONTAINING_BLOCK_PROPS: number[] = [
   P.P_FILTER, P.P_BACKDROP_FILTER, P.P_CLIP_PATH, P.P_MASK_IMAGE, P.P_PERSPECTIVE,
   P.P_BACKFACE_VISIBILITY, P.P_CONTAIN, P.P_WILL_CHANGE,
 ];
 
-/** Whether one of those properties is set to anything but its initial value. */
-function containingBlockSet(p: number, v: Float64Array, u: Float64Array): boolean {
-  return v[p] !== INITIAL_V[p] || u[p] !== INITIAL_U[p];
+/**
+ * What layout reads from one of those values: `contain` carries its own bits, so moving between two
+ * set values can still add or drop containment (size changes the box's intrinsic size, layout and
+ * paint make it a containing block); `will-change` promises a list, and a different promise is a
+ * different effect; the rest are on or off.
+ */
+function containmentEffect(p: number, v: number, u: number): number {
+  if (p === P.P_CONTAIN) return v & (P.CONTAIN_SIZE | P.CONTAIN_LAYOUT | P.CONTAIN_PAINT);
+  if (p === P.P_WILL_CHANGE) return v;
+  return v !== INITIAL_V[p] || u !== INITIAL_U[p] ? 1 : 0;
 }
 
-/** The family's state before this update wrote anything, so the flip can be seen afterwards. */
-const cbBefore = new Uint8Array(CONTAINING_BLOCK_PROPS.length);
+/** The family's effect before this update wrote anything, so the change can be seen afterwards. */
+const cbBefore = new Int32Array(CONTAINING_BLOCK_PROPS.length);
 
 /**
  * Advances one element's transitions and animations and writes the values they show over the
@@ -1754,7 +1761,7 @@ const cbBefore = new Uint8Array(CONTAINING_BLOCK_PROPS.length);
 function updateElement(el: Element, st: AnimState, propagate: boolean): boolean {
   outBegin();
   for (let i = 0; i < CONTAINING_BLOCK_PROPS.length; i++) {
-    cbBefore[i] = containingBlockSet(CONTAINING_BLOCK_PROPS[i], el.sv, el.su) ? 1 : 0;
+    cbBefore[i] = containmentEffect(CONTAINING_BLOCK_PROPS[i], el.sv[CONTAINING_BLOCK_PROPS[i]], el.su[CONTAINING_BLOCK_PROPS[i]]);
   }
   for (const t of st.trans) {
     const local = clock - t.start - t.delay;
@@ -1851,7 +1858,8 @@ function updateElement(el: Element, st: AnimState, propagate: boolean): boolean 
     if (!isCompositorProperty(p)) {
       compositorOnly = false;
       // The paint-only table leaves out what descendants read from the box; the containing-block
-      // family among those is decided by its flip below, so a filter that stays set is free.
+      // family among those is decided by the effect comparison below, so a filter that stays set
+      // is free.
       if (!paintOnlyProp(p) && CONTAINING_BLOCK_PROPS.indexOf(p) < 0) movesLayout = true;
     }
     if (P.INHERITED.indexOf(p) >= 0) inherited = true;
@@ -1880,7 +1888,7 @@ function updateElement(el: Element, st: AnimState, propagate: boolean): boolean 
   if (changed) {
     for (let i = 0; i < CONTAINING_BLOCK_PROPS.length; i++) {
       const p = CONTAINING_BLOCK_PROPS[i];
-      if ((containingBlockSet(p, el.sv, el.su) ? 1 : 0) !== cbBefore[i]) {
+      if (containmentEffect(p, el.sv[p], el.su[p]) !== cbBefore[i]) {
         movesLayout = true;
         compositorOnly = false;
         break;

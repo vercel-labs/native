@@ -87,10 +87,19 @@ body { margin: 0; }
 #mbox { position: static; width: 200px; height: 100px; margin: 40px; }
 #mkid { position: absolute; left: 50%; top: 0; width: 10px; height: 10px; }
 #mbox.move { mask-image: linear-gradient(#000, #000); }
+#sbox { width: 200px; }
+#sbox.sz { contain: size; }
+#sbox.ly { contain: layout; }
+#wbox { position: static; width: 200px; height: 60px; margin: 20px 0; }
+#wkid { position: absolute; left: 50%; top: 0; width: 10px; height: 10px; }
+#wbox.op { will-change: opacity; }
+#wbox.tr { will-change: transform; }
 </style></head><body>
 <div id="box"><div id="kid"></div></div>
 <div id="cbox"><div id="ckid"></div></div>
 <div id="mbox"><div id="mkid"></div></div>
+<div id="sbox"><span>Hello</span></div>
+<div id="wbox"><div id="wkid"></div></div>
 <script>
 const box = document.getElementById("box")!;
 const kid = document.getElementById("kid")!;
@@ -98,6 +107,9 @@ const cbox = document.getElementById("cbox")!;
 const ckid = document.getElementById("ckid")!;
 const mbox = document.getElementById("mbox")!;
 const mkid = document.getElementById("mkid")!;
+const sbox = document.getElementById("sbox")!;
+const wbox = document.getElementById("wbox")!;
+const wkid = document.getElementById("wkid")!;
 const span = (b: Element, k: Element) =>
   Math.round(k.getBoundingClientRect().left) + "+" + Math.round(k.getBoundingClientRect().left - b.getBoundingClientRect().left);
 console.log("static " + span(box, kid));
@@ -110,6 +122,20 @@ void document.documentElement.offsetTop;
 console.log("filtered " + span(box, kid));
 console.log("clipped " + span(cbox, ckid));
 console.log("masked " + span(mbox, mkid));
+// Neither property interpolates in this engine, so the effect is proved through a write: what
+// matters is that a containment change lays the box out again.
+sbox.classList.add("sz");
+wbox.classList.add("op");
+void document.documentElement.offsetTop;
+console.log("contain static " + Math.round(sbox.getBoundingClientRect().height));
+console.log("willchange static " + span(wbox, wkid));
+sbox.classList.remove("sz");
+sbox.classList.add("ly");
+wbox.classList.remove("op");
+wbox.classList.add("tr");
+void document.documentElement.offsetTop;
+console.log("contain moved " + Math.round(sbox.getBoundingClientRect().height));
+console.log("willchange moved " + span(wbox, wkid));
 </script>
 </body></html>`;
 
@@ -122,7 +148,7 @@ const rA = spawnSync(exeA, [], { encoding: "utf8", env: { ...process.env, NATIVE
 if (rA.status !== 0) throw new Error(`run failed\n${rA.stderr}`);
 const spans: Record<string, string> = {};
 for (const line of rA.stdout.split("\n")) {
-  const m = /^([a-z ]+?) (\d+\+?-?\d+)$/.exec(line.trim());
+  const m = /^([a-z -]+?) (\d+(?:\+-?\d+)?)$/.exec(line.trim());
   if (m) spans[m[1]] = m[2];
 }
 // Without the filter the kid's containing block is the initial one; with it, the box is, so the
@@ -135,6 +161,16 @@ check("a clipped box is the child's containing block",
   spans.clipped !== undefined && spans.clipped.split("+")[1] === "100", `got ${spans.clipped}`);
 check("a masked box is the child's containing block",
   spans.masked !== undefined && spans.masked.split("+")[1] === "100", `got ${spans.masked}`);
+// Animating between two set `contain` values: size containment gives the box no content height,
+// layout containment lets the text size it, and the change has to be laid out.
+check("size containment leaves no content height",
+  spans["contain static"] !== undefined && Number(spans["contain static"]) === 0, `got ${spans["contain static"]}`);
+check("layout containment lays the content out",
+  spans["contain moved"] !== undefined && Number(spans["contain moved"]) > 10, `got ${spans["contain moved"]}`);
+check("will-change: opacity promises no containing block",
+  spans["willchange static"] !== undefined && spans["willchange static"].split("+")[1] === "400", `got ${spans["willchange static"]}`);
+check("will-change: transform promises one",
+  spans["willchange moved"] !== undefined && spans["willchange moved"].split("+")[1] === "100", `got ${spans["willchange moved"]}`);
 
 // --- a paint-only frame covers the pixels it painted before -----------------
 const SHADOW_PAGE = `<!doctype html>
