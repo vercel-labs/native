@@ -1546,6 +1546,49 @@ static int scene_mask_group(GpuScene *s, GpuMetal *gpu, CmdList *list, size_t at
   return 1;
 }
 
+/** The scene's append-only counts. A range that lowers some of a chunk's groups and then meets
+ *  an unsupported one is rolled back to these, so the chunk's single CoreGraphics raster is the
+ *  only paint: without that, a group lowered before the failure would be drawn and then covered
+ *  by the raster, compositing a translucent prefix twice. */
+typedef struct {
+  int quads, polys, draws, shadows, images, glyphs, gradients, stops, transforms, clips;
+  int effects, masks, subs;
+} SceneMarks;
+
+static SceneMarks scene_marks(const GpuScene *s) {
+  SceneMarks m;
+  m.quads = s->quad_count;
+  m.polys = s->poly_count;
+  m.draws = s->draw_count;
+  m.shadows = s->shadow_count;
+  m.images = s->image_count;
+  m.glyphs = s->glyph_count;
+  m.gradients = s->gradient_count;
+  m.stops = s->stop_count;
+  m.transforms = s->transform_count;
+  m.clips = s->clip_count;
+  m.effects = s->effect_count;
+  m.masks = s->mask_count;
+  m.subs = s->sub_count;
+  return m;
+}
+
+static void scene_rollback(GpuScene *s, const SceneMarks *m) {
+  s->quad_count = m->quads;
+  s->poly_count = m->polys;
+  s->draw_count = m->draws;
+  s->shadow_count = m->shadows;
+  s->image_count = m->images;
+  s->glyph_count = m->glyphs;
+  s->gradient_count = m->gradients;
+  s->stop_count = m->stops;
+  s->transform_count = m->transforms;
+  s->clip_count = m->clips;
+  s->effect_count = m->effects;
+  s->mask_count = m->masks;
+  s->sub_count = m->subs;
+}
+
 static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, int pw, int ph) {
   CmdList *list = c->list_id < 0 ? &g_root
                                 : (c->list_id < g_layer_count ? &g_layers[c->list_id].list : NULL);
@@ -1614,7 +1657,12 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
     st.transforms = c->transforms;
     st.clip_count = c->clip_count;
     memcpy(st.clips, c->clips, sizeof(CompWalkClip) * (size_t)c->clip_count);
-    return scene_mask_range(s, gpu, list, c->list_id, first, end, st, pw, ph, 0);
+    SceneMarks marks = scene_marks(s);
+    if (!scene_mask_range(s, gpu, list, c->list_id, first, end, st, pw, ph, 0)) {
+      scene_rollback(s, &marks);
+      return 0;
+    }
+    return 1;
   }
 
   static GpuQuad scratch_quads[GPU_SHAPE_QUAD_SCRATCH];
