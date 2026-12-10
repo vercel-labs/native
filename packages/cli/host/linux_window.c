@@ -79,6 +79,19 @@ int32_t linux_window_key_from_keysym(uint32_t keysym, int *is_text) {
 }
 
 
+int linux_window_x11_wheel_delta(uint32_t button, int32_t *dx, int32_t *dy) {
+  if (dx == NULL || dy == NULL) return 0;
+  *dx = 0;
+  *dy = 0;
+  switch (button) {
+    case 4: *dy = -120; return 1;
+    case 5: *dy = 120; return 1;
+    case 6: *dx = -120; return 1;
+    case 7: *dx = 120; return 1;
+    default: return 0;
+  }
+}
+
 void linux_host_event_queue_push(LinuxHostEventQueue *queue, const LinuxHostEvent *event) {
   int next = (queue->tail + 1) % (int)(sizeof(queue->items) / sizeof(queue->items[0]));
   if (next == queue->head) return; // full: the newest event is dropped

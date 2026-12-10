@@ -1940,7 +1940,9 @@ static int linux_window_should_open(void) {
       getenv("NATIVE_HEADLESS") != NULL) {
     return 0;
   }
-  return linux_window_kind(0, getenv("WAYLAND_DISPLAY"), getenv("DISPLAY")) == LINUX_WINDOW_WAYLAND;
+  // Either server opens a window: Wayland when its socket is there, X11 when only DISPLAY is.
+  // The window layer's dispatcher picks between them and falls back if the first fails.
+  return linux_window_kind(0, getenv("WAYLAND_DISPLAY"), getenv("DISPLAY")) != LINUX_WINDOW_NONE;
 }
 
 void host_open(double width, double height, const uint8_t *title, size_t title_len) {
@@ -1966,7 +1968,7 @@ void host_open(double width, double height, const uint8_t *title, size_t title_l
       linux_window_composition_cb, linux_window_focus_cb, linux_window_resize_cb,
       linux_window_fullscreen_cb,
     };
-    g_linux_window = linux_window_wayland_open(g_view_w, g_view_h, title, title_len, &host);
+    g_linux_window = linux_window_open(g_view_w, g_view_h, title, title_len, &host);
     if (g_linux_window != NULL) {
       // The compositor's first configure is the window's real logical size.
       g_view_w = g_win_w = linux_window_width(g_linux_window);
