@@ -490,6 +490,25 @@ check("windowAliases reads self and globalThis",
 const commentAlias = windowAliases("// window.commented = 1;\n/* window.quoted = 1; */", new Set<string>(), new Set<string>());
 check("windowAliases skips a name a comment writes", commentAlias === "", JSON.stringify(commentAlias));
 // A `/` after a property named `of` divides, so the operand is still code.
+const arrowExpression = windowAliases("(function(root){ const f = root => root.hidden = 1; root.real = 1; })(window);", new Set<string>(), new Set<string>());
+check("windowAliases ignores an expression-bodied arrow's shadowing parameter",
+  !arrowExpression.includes("hidden") && arrowExpression.includes("var real = window.real;"), JSON.stringify(arrowExpression));
+const objectMethod = windowAliases("(function(root){ const o = { m(root) { root.hidden = 1; } }; root.real = 1; })(window);", new Set<string>(), new Set<string>());
+check("windowAliases ignores an object method's shadowing parameter",
+  !objectMethod.includes("hidden") && objectMethod.includes("var real = window.real;"), JSON.stringify(objectMethod));
+const accessor = windowAliases("(function(root){ const o = { set value(root) { root.hidden = 1; } }; root.real = 1; })(window);", new Set<string>(), new Set<string>());
+check("windowAliases ignores a setter's shadowing parameter",
+  !accessor.includes("hidden") && accessor.includes("var real = window.real;"), JSON.stringify(accessor));
+const classMethod = windowAliases("(function(root){ class C { m(root) { root.hidden = 1; } } root.real = 1; })(window);", new Set<string>(), new Set<string>());
+check("windowAliases ignores a class method's shadowing parameter",
+  !classMethod.includes("hidden") && classMethod.includes("var real = window.real;"), JSON.stringify(classMethod));
+const loopBinding = windowAliases("(function(root){ for (const root of [1]) { root.hidden = 1; } root.real = 1; })(window);", new Set<string>(), new Set<string>());
+check("windowAliases ignores a for-of binding of the parameter's name",
+  !loopBinding.includes("hidden") && loopBinding.includes("var real = window.real;"), JSON.stringify(loopBinding));
+const closureWrite = windowAliases("(function(root){ function inner() { root.fromClosure = 1; } root.real = 1; })(window);", new Set<string>(), new Set<string>());
+check("windowAliases keeps a nested function's write to the IIFE parameter",
+  closureWrite.includes("var fromClosure = window.fromClosure;") && closureWrite.includes("var real = window.real;"), JSON.stringify(closureWrite));
+
 const arrowBare = windowAliases("(function(root){ const f = root => { root.hidden = 1; }; root.real = 1; })(window);", new Set<string>(), new Set<string>());
 check("windowAliases ignores an unparenthesized arrow's shadowing parameter",
   !arrowBare.includes("hidden") && arrowBare.includes("var real = window.real;"), JSON.stringify(arrowBare));
