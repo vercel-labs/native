@@ -55,12 +55,35 @@ export const WINDOWS_COMPOSITOR_SOURCES = [
   "compositor/d3d11.cpp",
 ];
 
+/** The Wayland window layer and its checked-in protocol glue, for a Linux target. It is a
+ *  separate translation unit so a headless or X11 build never pulls the Wayland code in. */
+export const LINUX_WINDOW_SOURCES = [
+  "linux_window.c",
+  "linux_window_backend.c",
+  "linux_window_x11.c",
+  "linux_wayland.c",
+  "clipboard_transfer.c",
+  "vendor/xcb/xcb_dyn.c",
+  "vendor/wayland/wayland_dyn.c",
+  "vendor/wayland/wayland-client-protocol.c",
+  "vendor/wayland/xdg-shell-client-protocol.c",
+  "vendor/wayland/xdg-decoration-unstable-v1-client-protocol.c",
+  "vendor/wayland/fractional-scale-v1-client-protocol.c",
+  "vendor/wayland/viewporter-client-protocol.c",
+  "vendor/wayland/presentation-time-client-protocol.c",
+  "vendor/wayland/text-input-unstable-v3-client-protocol.c",
+  "vendor/wayland/cursor-shape-v1-client-protocol.c",
+  "vendor/wayland/tablet-v2-client-protocol.c",
+];
+
 /** Every source a build compiles into the host, the platform's own first. */
 export function hostSources(hostDir: string, platform: NodeJS.Platform = process.platform,
                              target = buildTarget()): string[] {
   const sources = [hostSource(hostDir, platform, target), ...HOST_COMMON_SOURCES.map((name) => join(hostDir, name))];
   if (buildingWindows(platform, target)) {
     for (const name of WINDOWS_COMPOSITOR_SOURCES) sources.push(join(hostDir, name));
+  } else if (platform !== "darwin") {
+    for (const name of LINUX_WINDOW_SOURCES) sources.push(join(hostDir, name));
   }
   return sources;
 }
@@ -426,15 +449,25 @@ export function prepareMetalShaders(hostDir: string, buildDir: string,
   };
 }
 
+/** Extra flags a test build adds to every host compile or link, from NATIVE_HOST_CFLAGS and
+ *  NATIVE_HOST_LDFLAGS (space separated). A sanitizer test sets them; a normal build leaves them
+ *  unset, so the shipped host is compiled exactly as before. */
+function hostExtraFlags(name: string): string[] {
+  const raw = process.env[name];
+  if (raw === undefined) return [];
+  return raw.trim().split(/\s+/).filter(Boolean);
+}
+
 /** The compiler and flags that build the host source. `includeDirs` are searched before the
  *  source's own directory, which is how the generated shader header reaches the macOS host. */
 export function hostCompileCommand(hostSrc: string, outObj: string, platform: NodeJS.Platform = process.platform,
                                    target = buildTarget(), includeDirs: string[] = []): { cc: string; args: string[] } {
   if (buildingWindows(platform, target)) return windowsHostCommand(hostSrc, outObj, target);
   if (platform === "darwin") {
-    return { cc: "clang", args: ["-c", "-O2", "-fobjc-arc", "-Wall", ...includeDirs.map((dir) => "-I" + dir), hostSrc, "-o", outObj] };
+    return { cc: "clang", args: ["-c", "-O2", "-fobjc-arc", "-Wall", ...hostExtraFlags("NATIVE_HOST_CFLAGS"),
+                                 ...includeDirs.map((dir) => "-I" + dir), hostSrc, "-o", outObj] };
   }
-  const flags: string[] = ["-c", "-O2", "-Wall"];
+  const flags: string[] = ["-c", "-O2", "-Wall", ...hostExtraFlags("NATIVE_HOST_CFLAGS")];
   // The video backend needs the FFmpeg headers from host/ffmpeg/prefix, which build.sh makes; a
   // tree without them still builds, with a video element that has no backend.
   const ffmpeg = join(dirname(hostSrc), "ffmpeg", "prefix");
@@ -458,9 +491,12 @@ export function hostCommonCompileCommand(hostSrc: string, outObj: string, hostDi
     const triple = gnu ? "x86_64-windows-gnu" : "x86_64-windows-msvc";
     return { cc: "zig", args: ["cc", "-target", triple, "-c", "-O2", "-Wall", "-std=gnu11", "-I", hostDir, hostSrc, "-o", outObj] };
   }
+  const vendorIncludes = MACOS || buildingWindows(platform, target)
+    ? []
+    : ["-I", join(hostDir, "vendor", "xcb"), "-I", join(hostDir, "vendor", "xkbcommon")];
   return {
     cc: MACOS ? "clang" : "cc",
-    args: ["-c", "-O2", "-Wall", "-std=gnu11", "-I", hostDir, hostSrc, "-o", outObj],
+    args: ["-c", "-O2", "-Wall", "-std=gnu11", ...hostExtraFlags("NATIVE_HOST_CFLAGS"), "-I", hostDir, ...vendorIncludes, hostSrc, "-o", outObj],
   };
 }
 
@@ -494,5 +530,5 @@ export function applyHostLink(manifest: { system_libraries?: string[]; framework
   }
   if (platform === "darwin") return;
   manifest.frameworks = [];
-  manifest.system_libraries = [...LINUX_HOST_LIBRARIES];
+  manifest.system_libraries = [...LINUX_HOST_LIBRARIES, ...hostExtraFlags("NATIVE_HOST_LDFLAGS")];
 }

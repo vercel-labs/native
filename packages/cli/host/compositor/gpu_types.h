@@ -125,6 +125,10 @@ typedef enum {
   GPU_BATCH_STENCIL_POP = 8,
   GPU_BATCH_BACKDROP_BLUR = 9,
   GPU_BATCH_POLY = 10,
+  /** An opacity group rendered offscreen and composited back at its alpha. */
+  GPU_BATCH_EFFECT_BLUR = 11,
+  /** A mask group: content rendered offscreen and composited through the mask image's alpha. */
+  GPU_BATCH_MASK = 12,
 } GpuBatchKind;
 
 /** Indirection table 0: an active 2D affine map (local -> device) and its inverse. Slot 0 is the
@@ -206,6 +210,31 @@ typedef GPU_STRUCT(GpuImage) {
   gpu_u32 clip_id;
   gpu_u32 flags;    // GPU_IMAGE_*
 } GpuImage;
+
+/** An opacity group: the content is a scene of its own, rendered into a texture of the group's
+ *  box and composited back at `alpha`. */
+typedef GPU_STRUCT(GpuEffect) {
+  float box[4];    // device-space x, y, w, h of the group's box
+  float sigma;     // blur sigma in device pixels (0 for an opacity group)
+  gpu_u32 flags;   // GPU_EFFECT_*
+  gpu_u32 scene;   // index of the group's sub-scene
+  float alpha;     // the alpha the result composites with
+  gpu_u32 clip_id; // the clip the group composites inside
+  float _pad[2];
+} GpuEffect;
+
+/** A masked group: the mask image and the content are scenes of their own, rendered into
+ *  textures of the mask's device box and composited as a single quad. */
+typedef GPU_STRUCT(GpuMask) {
+  float box[4];    // device-space x, y, w, h of the mask's box
+  float alpha;     // the alpha the masked result composites with
+  gpu_u32 flags;   // GPU_MASK_*
+  gpu_u32 mask_scene;    // sub-scene for the mask image
+  gpu_u32 content_scene; // sub-scene for the content
+  float radius[4]; // the rounded corners the group sits inside, in device pixels
+  gpu_u32 clip_id; // the clip the group composites inside
+  float _pad;
+} GpuMask;
 
 /** Primitive 5: linear, radial and conic gradients. */
 typedef GPU_STRUCT(GpuGradient) {

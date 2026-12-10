@@ -30,7 +30,11 @@ const PAGE = `<!doctype html>
 <html><head><meta charset="utf-8"><meta name="native-window" content="width=${W}, height=${H}">
 <style>html, body { margin: 0; width: ${W}px; height: ${H}px; background: #ffffff; }
 #panel { position: absolute; left: 12px; top: 12px; width: 120px; height: 70px;
-  background: #1d4ed8; filter: blur(0.5px); color: #ffffff; font: 14px -apple-system; }</style>
+  background: #1d4ed8; filter: blur(0.5px); color: #ffffff; font: 14px -apple-system;
+  /* A turned text chunk keeps the CoreGraphics raster: the GPU lowering snaps text to an
+     axis-aligned map, so this is the filtered chunk whose cached texture the cancel must give
+     back. */
+  transform: rotate(1deg); }</style>
 </head><body><div id="panel">cancelled frame</div><script src="app.ts"></script></body></html>`;
 
 // Every frame changes the chunk's pixels, so its fallback raster has a new key and a cache that
