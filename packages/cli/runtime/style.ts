@@ -2976,10 +2976,11 @@ function paintOnlyTable(): Uint8Array {
     if (n === "color" || n === "fill" || n === "stroke" || n === "fill-opacity" ||
       n === "stroke-opacity" || n === "opacity" || n.endsWith("-color") ||
       n.startsWith("background") || n === "box-shadow" || n === "text-shadow" ||
-      // A filter makes the box a containing block for fixed and absolute descendants (Filter
-      // Effects 2), so it is not a painted value a restyle can leave layout alone for.
+      // A filter, a clip-path or a mask makes the box a containing block for its fixed and
+      // absolute descendants (Filter Effects 2, CSS Masking), so none of them is a painted value
+      // a restyle can leave layout alone for.
       n === "mix-blend-mode" || n === "isolation" ||
-      n.startsWith("mask") || n.startsWith("clip-path") || n.startsWith("outline") ||
+      n.startsWith("outline") ||
       n.startsWith("text-decoration") || n.startsWith("text-emphasis") ||
       n === "cursor" || n === "pointer-events" || n === "user-select" ||
       // A transform reaches a descendant's corners through layout and not through its style: the

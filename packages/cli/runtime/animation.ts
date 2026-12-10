@@ -1730,6 +1730,22 @@ function isCompositorProperty(p: number): boolean {
   return COMPOSITOR_PROPS.indexOf(p) >= 0;
 }
 
+/** The properties that can make the box a containing block for its out-of-flow descendants (see
+ *  layout/positioned.ts). A value that comes or goes moves those boxes; a value that changes while
+ *  it stays set leaves the containing block where it was. */
+const CONTAINING_BLOCK_PROPS: number[] = [
+  P.P_FILTER, P.P_BACKDROP_FILTER, P.P_CLIP_PATH, P.P_MASK_IMAGE, P.P_PERSPECTIVE,
+  P.P_BACKFACE_VISIBILITY, P.P_CONTAIN, P.P_WILL_CHANGE,
+];
+
+/** Whether one of those properties is set to anything but its initial value. */
+function containingBlockSet(p: number, v: Float64Array, u: Float64Array): boolean {
+  return v[p] !== INITIAL_V[p] || u[p] !== INITIAL_U[p];
+}
+
+/** The family's state before this update wrote anything, so the flip can be seen afterwards. */
+const cbBefore = new Uint8Array(CONTAINING_BLOCK_PROPS.length);
+
 /**
  * Advances one element's transitions and animations and writes the values they show over the
  * cascade. Returns false when nothing is left to update. `propagate` asks for another style pass
@@ -1737,6 +1753,9 @@ function isCompositorProperty(p: number): boolean {
  */
 function updateElement(el: Element, st: AnimState, propagate: boolean): boolean {
   outBegin();
+  for (let i = 0; i < CONTAINING_BLOCK_PROPS.length; i++) {
+    cbBefore[i] = containingBlockSet(CONTAINING_BLOCK_PROPS[i], el.sv, el.su) ? 1 : 0;
+  }
   for (const t of st.trans) {
     const local = clock - t.start - t.delay;
     if (local < 0) {
@@ -1831,9 +1850,9 @@ function updateElement(el: Element, st: AnimState, propagate: boolean): boolean 
     changed = true;
     if (!isCompositorProperty(p)) {
       compositorOnly = false;
-      // The paint-only table leaves out what descendants read from the box: a filter is a
-      // containing block, so it moves them and the percentage sizes they took from it.
-      if (!paintOnlyProp(p)) movesLayout = true;
+      // The paint-only table leaves out what descendants read from the box; the containing-block
+      // family among those is decided by its flip below, so a filter that stays set is free.
+      if (!paintOnlyProp(p) && CONTAINING_BLOCK_PROPS.indexOf(p) < 0) movesLayout = true;
     }
     if (P.INHERITED.indexOf(p) >= 0) inherited = true;
   };
@@ -1859,6 +1878,14 @@ function updateElement(el: Element, st: AnimState, propagate: boolean): boolean 
     st.props.push(p);
   }
   if (changed) {
+    for (let i = 0; i < CONTAINING_BLOCK_PROPS.length; i++) {
+      const p = CONTAINING_BLOCK_PROPS[i];
+      if ((containingBlockSet(p, el.sv, el.su) ? 1 : 0) !== cbBefore[i]) {
+        movesLayout = true;
+        compositorOnly = false;
+        break;
+      }
+    }
     if (compositorOnly) {
       invalidateComposite(el);
     } else if (!movesLayout) {

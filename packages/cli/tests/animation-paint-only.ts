@@ -80,16 +80,36 @@ body { margin: 0; }
 /* The negative delay puts the run in its active phase at t=0, so the first flush shows
      the filtered state, not the from-value. */
 #box.run { animation: veil 1000ms linear both; animation-delay: -500ms; }
+#cbox { position: static; width: 200px; height: 100px; margin: 40px; }
+#ckid { position: absolute; left: 50%; top: 0; width: 10px; height: 10px; }
+@keyframes clip { from { clip-path: none; } to { clip-path: inset(0px); } }
+#cbox.run { animation: clip 1000ms linear both; animation-delay: -500ms; }
+#mbox { position: static; width: 200px; height: 100px; margin: 40px; }
+#mkid { position: absolute; left: 50%; top: 0; width: 10px; height: 10px; }
+#mbox.move { mask-image: linear-gradient(#000, #000); }
 </style></head><body>
 <div id="box"><div id="kid"></div></div>
+<div id="cbox"><div id="ckid"></div></div>
+<div id="mbox"><div id="mkid"></div></div>
 <script>
 const box = document.getElementById("box")!;
 const kid = document.getElementById("kid")!;
-const span = () => Math.round(kid.getBoundingClientRect().left) + "+" + Math.round(kid.getBoundingClientRect().left - box.getBoundingClientRect().left);
-console.log("static " + span());
+const cbox = document.getElementById("cbox")!;
+const ckid = document.getElementById("ckid")!;
+const mbox = document.getElementById("mbox")!;
+const mkid = document.getElementById("mkid")!;
+const span = (b: Element, k: Element) =>
+  Math.round(k.getBoundingClientRect().left) + "+" + Math.round(k.getBoundingClientRect().left - b.getBoundingClientRect().left);
+console.log("static " + span(box, kid));
+console.log("clip static " + span(cbox, ckid));
+console.log("mask static " + span(mbox, mkid));
 box.classList.add("run");
+cbox.classList.add("run");
+mbox.classList.add("move");
 void document.documentElement.offsetTop;
-console.log("filtered " + span());
+console.log("filtered " + span(box, kid));
+console.log("clipped " + span(cbox, ckid));
+console.log("masked " + span(mbox, mkid));
 </script>
 </body></html>`;
 
@@ -102,7 +122,7 @@ const rA = spawnSync(exeA, [], { encoding: "utf8", env: { ...process.env, NATIVE
 if (rA.status !== 0) throw new Error(`run failed\n${rA.stderr}`);
 const spans: Record<string, string> = {};
 for (const line of rA.stdout.split("\n")) {
-  const m = /^(static|filtered) (\d+\+?-?\d+)$/.exec(line.trim());
+  const m = /^([a-z ]+?) (\d+\+?-?\d+)$/.exec(line.trim());
   if (m) spans[m[1]] = m[2];
 }
 // Without the filter the kid's containing block is the initial one; with it, the box is, so the
@@ -111,6 +131,10 @@ check("an absolutely positioned child starts at the page's 50%",
   spans.static !== undefined && spans.static.split("+")[0] === "400", `got ${spans.static}`);
 check("a filtered box is the child's containing block",
   spans.filtered !== undefined && spans.filtered.split("+")[1] === "100", `got ${spans.filtered}`);
+check("a clipped box is the child's containing block",
+  spans.clipped !== undefined && spans.clipped.split("+")[1] === "100", `got ${spans.clipped}`);
+check("a masked box is the child's containing block",
+  spans.masked !== undefined && spans.masked.split("+")[1] === "100", `got ${spans.masked}`);
 
 // --- a paint-only frame covers the pixels it painted before -----------------
 const SHADOW_PAGE = `<!doctype html>
