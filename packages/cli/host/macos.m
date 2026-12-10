@@ -9950,6 +9950,17 @@ void host_clipboard_read(const uint8_t *format, size_t n, text_cb cb) {
   }
 }
 
+/** The pasteboard is read inside the call: it is never a pipe another program owns, so there is
+ *  no deferred read to start. hostClipboardRead answers the value. */
+int32_t host_clipboard_read_start(const uint8_t *format, size_t n) {
+  (void)format;
+  (void)n;
+  return 0;
+}
+int32_t host_clipboard_read_status(void) { return 0; }
+void host_clipboard_read_value(text_cb cb) { cb((const uint8_t *)"", 0); }
+void host_clipboard_read_cancel(void) {}
+
 /**
  * Replaces the clipboard's contents: the text as text/plain, and the markup as text/html when it
  * isn't empty. A headless run writes the two files its pasteboard lives in instead.

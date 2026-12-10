@@ -74,6 +74,15 @@
       "params": ["string", { "callback": { "id": "value", "params": ["string"], "returns": "void", "lifetime": "call" } }],
       "returns": "void"
     },
+    { "name": "hostClipboardReadStart", "symbol": "host_clipboard_read_start", "params": ["string"], "returns": "i32" },
+    { "name": "hostClipboardReadStatus", "symbol": "host_clipboard_read_status", "params": [], "returns": "i32" },
+    {
+      "name": "hostClipboardReadValue",
+      "symbol": "host_clipboard_read_value",
+      "params": [{ "callback": { "id": "value", "params": ["string"], "returns": "void", "lifetime": "call" } }],
+      "returns": "void"
+    },
+    { "name": "hostClipboardReadCancel", "symbol": "host_clipboard_read_cancel", "params": [], "returns": "void" },
     { "name": "hostClipboardWrite", "symbol": "host_clipboard_write", "params": ["string", "string"], "returns": "void" },
     { "name": "hostDropFileCount", "symbol": "host_drop_file_count", "params": [], "returns": "i32" },
     {
