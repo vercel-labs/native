@@ -61,10 +61,19 @@ ok("a JSX input with a run-time type keeps the feature",
   scan({ app: appTsx("const el = <input type={kind} />;") }).fileInput);
 ok("a JSX input with a spread keeps the feature",
   scan({ app: appTsx("const el = <input {...props} />;") }).fileInput);
+ok("an interpolated JSX type keeps the feature",
+  scan({ app: appTsx('const el = <input type={`${kind}`} />;') }).fileInput);
+ok("a JSX template type without a substitution is a literal",
+  !scan({ app: appTsx("const el = <input type={`text`} />;") }).fileInput);
+ok("a spread beside a literal type keeps the feature",
+  scan({ app: appTsx('const el = <input type="text" {...p} />;') }).fileInput);
+ok("a spread before a literal type keeps the feature",
+  scan({ app: appTsx('const el = <input {...p} type="text" />;') }).fileInput);
 
-// A local wrapper: the prop type is decided by the call sites.
+// A local wrapper: the prop type is decided by the call sites. Only a bare `props.type` or a
+// nullish fallback that is not "file" is a passthrough; anything else can produce a file type.
 const wrapper = (calls: string) =>
-  `function TextInput(props: { type?: string }) {\n  return <input type={props.type === undefined ? "text" : props.type} />;\n}\n${calls}`;
+  `function TextInput(props: { type?: string }) {\n  return <input type={props.type ?? "text"} />;\n}\n${calls}`;
 ok("a wrapper called with literal non-file types drops the feature",
   !scan({ app: appTsx(wrapper('<TextInput type="password" />\n<TextInput />')) }).fileInput);
 ok("a wrapper called with a file type keeps the feature",
@@ -73,6 +82,12 @@ ok("a wrapper called with a run-time type keeps the feature",
   scan({ app: appTsx(wrapper("<TextInput type={kind} />")) }).fileInput);
 ok("a wrapper never called keeps the feature",
   scan({ app: appTsx(wrapper("")) }).fileInput);
+ok("a wrapper call with a spread keeps the feature",
+  scan({ app: appTsx(wrapper('<TextInput type="text" {...p} />')) }).fileInput);
+ok("a wrapper whose fallback is a file type keeps the feature",
+  scan({ app: appTsx(`function T(props: { type?: string }) { return <input type={props.type ?? "file"} />; }\n<T type="text" />`) }).fileInput);
+ok("a wrapper with a conditional type keeps the feature",
+  scan({ app: appTsx(`function T(props: { type?: string }) { return <input type={props.type === undefined ? "text" : props.type} />; }\n<T type="password" />`) }).fileInput);
 
 // The direct API names.
 ok("showPicker keeps the feature", scan({ app: app("el.showPicker();") }).fileInput);
@@ -96,6 +111,19 @@ ok("a drop mention in a comment is not a handler", !scan({ app: app("// drag and
 ok("a page drop attribute keeps the drop edge", scan({ html: '<div ondrop="take(event)"></div>' }).dropFiles);
 ok("a DataTransfer files read keeps the drop edge",
   scan({ app: app("const dt = new DataTransfer(); const f = dt.files;") }).dropFiles);
+
+// HTML written from a value this scan cannot read can name a file input and a drop handler.
+for (const [name, code] of [
+  ["innerHTML", "el.innerHTML = markup;"],
+  ["outerHTML", "el.outerHTML = markup;"],
+  ["insertAdjacentHTML", 'el.insertAdjacentHTML("beforeend", markup);'],
+  ["document.write", "document.write(markup);"],
+] as const) {
+  const use = scan({ app: app(code) });
+  ok(`a non-literal ${name} write keeps both edges`, use.fileInput && use.dropFiles);
+}
+const depMarkup = scan({ deps: [{ path: "/deps/a.js", text: "el.innerHTML = markup;" }] });
+ok("a non-literal HTML write in a copied source keeps both edges", depMarkup.fileInput && depMarkup.dropFiles);
 ok("an authored file input does not keep the drop edge", !scan({ html: '<input type="file">' }).dropFiles);
 
 // Dependencies contribute element construction, not the page's API use.

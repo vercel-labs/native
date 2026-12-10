@@ -467,7 +467,8 @@ function parseJsxTag(text: string, code: string, start: number): JsxTag {
         const close = skipBraces(text, i + 1);
         expr = text.slice(i + 1, close - 1).trim();
         const single = /^(["'`])([\s\S]*)\1$/.exec(expr);
-        if (single !== null) {
+        // A template with a substitution is a run-time value, not a literal type.
+        if (single !== null && !(single[1] === "`" && single[2]!.includes("${"))) {
           value = decodeLiteral(single[2]!);
           literal = true;
         } else {
@@ -505,9 +506,16 @@ interface JsxFacts {
   wrappers: Set<string>;
 }
 
-/** Whether an expression reads the input type from the enclosing component's props. */
+/** Whether an expression is exactly the props' input type, so its call sites decide it: a bare
+ *  `props.type`, or `props.type ?? \"literal\"` whose fallback is not the file type. Anything
+ *  else can produce a file type on its own and keeps the feature. */
 function propType(expr: string): boolean {
-  return /\bprops\s*\.\s*type\b/.test(expr) || /(?:^|[^\w$.])type\b/.test(expr);
+  const compact = expr.trim().replace(/\s+/g, " ").replace(/\s*\.\s*/g, ".");
+  if (compact === "props.type") return true;
+  const nullish = /^props\.type \?\? (["'`])([\s\S]*)\1$/.exec(compact);
+  if (nullish === null) return false;
+  if (nullish[1] === "`" && nullish[2]!.includes("${")) return false;
+  return decodeLiteral(nullish[2]!).toLowerCase() !== "file";
 }
 
 /** The name of the component whose body holds `pos`: the nearest preceding function or
@@ -558,11 +566,11 @@ function scanJsx(text: string, code: string, literals: Map<number, Literal>): Js
       if (name.toLowerCase() === "input") {
         facts.input = true;
         if (tag.webkitdirectory) facts.fileInput = true;
-        if (tag.typeLiteral) {
-          if ((tag.type ?? "").toLowerCase() === "file") facts.fileInput = true;
-        } else if (tag.spread) {
+        if (tag.typeLiteral && (tag.type ?? "").toLowerCase() === "file") facts.fileInput = true;
+        // A spread carries its own props, which can override a literal type written beside it.
+        if (tag.spread) {
           facts.dynamicType = true;
-        } else if (tag.type !== null || tag.typeExpr !== null) {
+        } else if (!tag.typeLiteral && (tag.type !== null || tag.typeExpr !== null)) {
           const expr = tag.typeExpr ?? "";
           const component = propType(expr) ? enclosingComponent(code, i) : null;
           if (component !== null) facts.wrappers.add(component);
@@ -572,10 +580,10 @@ function scanJsx(text: string, code: string, literals: Map<number, Literal>): Js
     } else if (after !== "") {
       const list = facts.calls.get(name) ?? [];
       // A call passes `type` only when it names it; a spread may pass anything.
-      if (tag.spread) list.push({ dynamic: true, file: false });
-      else if (tag.typeLiteral) list.push({ dynamic: false, file: (tag.type ?? "").toLowerCase() === "file" });
-      else if (tag.type !== null || tag.typeExpr !== null) list.push({ dynamic: true, file: false });
-      else list.push({ dynamic: false, file: false });
+      list.push({
+        dynamic: tag.spread || (!tag.typeLiteral && (tag.type !== null || tag.typeExpr !== null)),
+        file: tag.typeLiteral && (tag.type ?? "").toLowerCase() === "file",
+      });
       facts.calls.set(name, list);
     }
     i = tag.end - 1;
@@ -710,7 +718,9 @@ function scanSource(text: string): SourceFacts {
   if (/\bnew\s+DataTransfer\b/.test(code) && /\.\s*files\b/.test(code)) facts.dropApi = true;
   if (/\bgetElementById\s*\(\s*["'][^"']*(?:upload|file)/i.test(code)) facts.fileApi = true;
 
-  if (dynamicTemplate) facts.dynamicMarkup = true;
+  // A template's substitution runs code this scan does not follow; it can create an element,
+  // but the text around it is not an HTML source.
+  if (dynamicTemplate) facts.dynamicTag = true;
   if (REFLECTION.test(code)) facts.reflection = true;
 
   // A creating API held as a value (not called where it is named) can name anything.
@@ -770,7 +780,12 @@ export function scanFeatures(input: ScanInput): FeatureScan {
   const collect = (facts: SourceFacts): void => {
     for (const tag of facts.tags) tags.add(tag);
     if (facts.dynamicTag) dynamicTag = true;
-    if (facts.dynamicMarkup) complete = false;
+    if (facts.dynamicMarkup) {
+      // Markup this scan cannot read can name a file input and a drop handler.
+      complete = false;
+      fileInput = true;
+      dropFiles = true;
+    }
     if (facts.input) inputPossible = true;
     if (facts.fileInput) fileInput = true;
     // A drag handler is a drop path whether the app or a component it renders registers it.

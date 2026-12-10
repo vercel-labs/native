@@ -1,7 +1,8 @@
 // The feature scan over every example: none of the shipped apps uses a file input or a drop of
-// files, so every one of them drops both features. The scan runs over the same copied sources a
-// build reads (the page, its scripts and handlers, the app's files and the dependencies they
-// reach), with transparent renderers left out.
+// files, so the page's own code drops both features. The apps listed below keep them: a copied
+// source parses HTML from a run-time value, which the fail-closed scan cannot read as safe. The
+// scan runs over the same copied sources a build reads (the page, its scripts and handlers, the
+// app's files and the dependencies they reach), with transparent renderers left out.
 //   npm test
 //   node tests/feature-examples.ts ui-dashboard todo   (just those examples)
 
@@ -74,8 +75,20 @@ const names = process.argv.slice(2).length > 0
   ? process.argv.slice(2)
   : readdirSync(EXAMPLES, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort();
 
+/** The examples whose app or copied sources write HTML from a run-time value: the page's own
+ *  innerHTML snapshots, three.js parsing a response, and the UI SDK components that write a
+ *  rendered value into innerHTML. A dependency module the page never calls is removed by the
+ *  linker; until the scan can tell, it keeps the features. */
+const MARKUP_FROM_VALUE = new Set([
+  "editor",
+  "three-game", "three-hero", "orbit",
+  "chat", "checkout", "data-table", "gallery", "halyard", "kanban", "notes", "player",
+  "pulse", "quarry", "tessel", "ui-dashboard", "ui-settings",
+]);
+
 let plain = 0;
 let react = 0;
+const off: string[] = [];
 for (const name of names) {
   const dir = join(EXAMPLES, name);
   if (!existsSync(join(dir, "index.html"))) continue;
@@ -89,12 +102,20 @@ for (const name of names) {
   if (isReact) react++;
   else plain++;
   const scan = scanExample(dir);
-  check(`${name}: file input off`, !scan.fileInput);
-  check(`${name}: drop files off`, !scan.dropFiles);
+  if (MARKUP_FROM_VALUE.has(name)) {
+    check(`${name}: keeps the file-input feature for unreadable HTML`, scan.fileInput);
+    check(`${name}: keeps the drop-files feature for unreadable HTML`, scan.dropFiles);
+  } else {
+    off.push(name);
+    check(`${name}: file input off`, !scan.fileInput);
+    check(`${name}: drop files off`, !scan.dropFiles);
+  }
 }
 
 check("the examples are all measured", plain + react === names.filter((name) => existsSync(join(EXAMPLES, name, "index.html"))).length);
 console.log(`\n${plain} plain, ${react} React/UI SDK`);
+console.log(`drops both features (${off.length}): ${off.join(", ")}`);
+console.log(`keeps both features (${MARKUP_FROM_VALUE.size}): ${[...MARKUP_FROM_VALUE].sort().join(", ")}`);
 if (failed > 0) {
   console.error(`\n${failed} failed`);
   process.exit(1);
