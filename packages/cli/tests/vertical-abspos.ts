@@ -203,6 +203,21 @@ html, body { margin: 0; }
   <div class="abs htb" id="vrlStretchInsets" style="width:stretch; left:10px; right:10px; height:20px; top:0"></div>
   <div class="abs htb" id="vrlStretchBorderInsets" style="box-sizing:border-box; width:stretch; padding-left:10%; left:10px; right:10px; height:20px; top:0"></div>
   <div class="abs htb" id="vrlStretchPctInsets" style="box-sizing:border-box; width:stretch; margin-left:10%; left:10px; right:10px; height:20px; top:0"></div>
+  <!-- a vertical box's own stretch width fills the same axis, and its stretch height the inline one,
+       which takes the room the top and bottom insets leave in either box -->
+  <div class="abs" id="vrlStretchWidthV" style="width:stretch; left:10px; right:10px; height:20px; top:0"></div>
+  <div class="abs" id="vrlStretchHeightV" style="height:stretch; top:10px; bottom:10px; width:20px; left:0"></div>
+  <div class="abs htb" id="vrlStretchHeightHtb" style="height:stretch; top:10px; bottom:10px; width:20px; left:0"></div>
+  <!-- crossed insets floor the inset-modified size at zero before a negative margin widens it -->
+  <div class="abs" id="vrlStretchWidthCrossed" style="width:stretch; left:60px; right:50px; margin-left:-20px; height:20px; top:0"></div>
+  <div class="abs" id="vrlStretchHeightCrossed" style="height:stretch; top:110px; bottom:100px; margin-bottom:-20px; width:20px; left:0"></div>
+</div>
+
+<!-- an auto inline start takes the content edge past the start padding, which a right-to-left line
+     reaches past the bottom one: the fill stops there, at 200 - 30, rather than at the padding
+     box's bottom edge, which would leave a 200px box starting 30px above it -->
+<div class="cb vrl rtl" id="cbVrlStretchPadRtl" style="height:170px; padding-bottom:30px">
+  <div class="abs" id="vrlStretchStaticRtl" style="height:stretch; width:20px; left:0"></div>
 </div>
 
 <!-- a horizontal containing block keeps the page's own axes for a vertical box inside it -->
@@ -229,7 +244,8 @@ for (const id of ["vrlAuto", "vrlAutoRtl", "vrlBlockOver", "vrlInlineOver", "vrl
   "vrlOrthoReplacedPct", "vrlOrthoReplacedRatio", "vrlOrthoReplacedSquare", "vrlOrthoAutoFit",
   "vrlOrthoRatioPct", "vrlOrthoRatioPx", "vrlOrthoStretchPct", "vrlOrthoStretchPx",
   "vrlOrthoMaxStretchPct", "vrlOrthoMaxStretchPx",
-  "vrlStretchBorder", "vrlStretchContentPad", "vrlStretchInsets", "vrlStretchBorderInsets", "vrlStretchPctInsets", "htbVertical", "fx", "fy"]) {
+  "vrlStretchBorder", "vrlStretchContentPad", "vrlStretchInsets", "vrlStretchBorderInsets", "vrlStretchPctInsets",
+  "vrlStretchWidthV", "vrlStretchHeightV", "vrlStretchHeightHtb", "vrlStretchWidthCrossed", "vrlStretchHeightCrossed", "vrlStretchStaticRtl", "htbVertical", "fx", "fy"]) {
   console.log("OUT " + id + "=" + r(id));
 }
 `;
@@ -346,6 +362,19 @@ check("horizontal box in vertical cb, stretch content-box keeps padding inside f
 check("horizontal box in vertical cb, stretch with insets", at("vrlStretchInsets") === "10,0,80,20", at("vrlStretchInsets"));
 check("horizontal box in vertical cb, stretch border box with insets", at("vrlStretchBorderInsets") === "10,0,80,20", at("vrlStretchBorderInsets"));
 check("horizontal box in vertical cb, stretch with % margin and insets", at("vrlStretchPctInsets") === "30,0,60,20", at("vrlStretchPctInsets"));
+// A vertical box's stretch width fills the same block axis, and its stretch height the inline one:
+// the top and bottom insets leave 180 of the 200px inline size, in either box.
+check("vertical box in vertical cb, stretch width with insets", at("vrlStretchWidthV") === "10,0,80,20", at("vrlStretchWidthV"));
+check("vertical box in vertical cb, stretch height with insets", at("vrlStretchHeightV") === "0,10,20,180", at("vrlStretchHeightV"));
+// Crossed insets leave an inset-modified size of zero, floored before the margins: a -20px margin
+// then gives a 20px box, which the over-constrained block axis places off the right inset.
+check("vertical box in vertical cb, stretch width with crossed insets", at("vrlStretchWidthCrossed") === "30,0,20,20", at("vrlStretchWidthCrossed"));
+check("vertical box in vertical cb, stretch height with crossed insets", at("vrlStretchHeightCrossed") === "0,110,20,20", at("vrlStretchHeightCrossed"));
+check("horizontal box in vertical cb, stretch height with insets", at("vrlStretchHeightHtb") === "0,10,20,180", at("vrlStretchHeightHtb"));
+// With both inline insets auto the fill starts where the box would have gone: on a right-to-left
+// line that is the content edge past the 30px bottom padding, so the 200px padding box leaves a
+// 170px-tall box at its top edge, not one that overflows 30px past it.
+check("vertical box in rtl vertical cb, stretch height from the static position", at("vrlStretchStaticRtl") === "0,0,20,170", at("vrlStretchStaticRtl"));
 // A vertical box in a horizontal containing block keeps the page's axes for its offsets.
 check("vertical box in horizontal cb", at("htbVertical") === "10,20,40,60", at("htbVertical"));
 // The initial containing block is the viewport: its insets stay physical whatever the root's mode.

@@ -131,11 +131,18 @@ function chainOffset(el: Node, stop: Node | null, horizontal: boolean): number {
  * exactly as the horizontal path below resolves the same value.
  */
 function orthoStretchWidth(el: Node, cbW: number, cbH: number, staticBlock: number): number {
+  return stretchFill(el, true, orthoBlockAvail(el, cbW, staticBlock), cbH);
+}
+
+/**
+ * The width of the inset-modified containing block in a turned frame, floored at zero before any
+ * margin is taken off it (CSS Position 3 §3.5.1), so crossed insets leave negative margins room.
+ */
+function orthoBlockAvail(el: Node, cbW: number, staticBlock: number): number {
   const left = lenPhys(el, P.P_LEFT, cbW);
   const right = lenPhys(el, P.P_RIGHT, cbW);
   const start = !Number.isNaN(left) ? left : !Number.isNaN(right) ? 0 : staticBlock;
-  const fill = stretchFill(el, true, Math.max(0, cbW - start - (Number.isNaN(right) ? 0 : right)), cbH);
-  return fill;
+  return Math.max(0, cbW - start - (Number.isNaN(right) ? 0 : right));
 }
 
 /** Lays out and places one out-of-flow box, then the out-of-flow boxes inside it. */
@@ -242,6 +249,11 @@ export function placeOutOfFlow(el: Node): void {
   el.inVtext = turnedCb && isVerticalText(el) ? 1 : 0;
   if (turnedCb) {
     const vEl = el.inVtext !== 0;
+    // The stretch flags are read off the physical properties themselves: in a turned frame the
+    // inline size down the page is the box's height and the block size across it its width,
+    // whatever the box's own writing mode or the frame a previous placement left it in.
+    const inlineStretch = el.su[P.P_HEIGHT] === P.U_STRETCH;
+    const blockStretch = el.su[P.P_WIDTH] === P.U_STRETCH;
     // Percentages resolve against the containing block's own axes: its inline size for margins
     // (CSS Box 3), its width for `left` and `right`, its height for `top` and `bottom`.
     const pml = zeroIfNaN(lenPhys(el, P.P_MARGIN_LEFT, cbH));
@@ -263,6 +275,18 @@ export function placeOutOfFlow(el: Node): void {
     // Modes 3 §§7.2-7.3), so that is the basis the box model is measured against whether the box
     // turns with the frame or lays its content out across it.
     let inline = vEl ? specW(el, cbH) : specH(el, cbH, cbH);
+    // A stretch inline size is the inset-modified containing block's, as it is in a horizontal
+    // containing block: a definite inset keeps its space, and with both insets auto the fill runs
+    // from the box's static position to the padding edge (CSS Sizing 4 §5, Position 3). A line
+    // running up the page starts at the content edge past the start padding, which is the distance
+    // the placement below uses.
+    if (inlineStretch) {
+      const startInline = hT ? pTop : hB ? 0
+        : inlineTurned ? (el.wasInline ? el.staticFlow : startInlinePad) : staticRelY;
+      // The inset-modified size is floored at zero before the margins come off it (CSS Position 3
+      // §3.5.1), so crossed insets still leave a negative margin its room.
+      inline = Math.max(0, Math.max(0, cbH - startInline - (hB ? pBottom : 0)) - pmt - pmb);
+    }
     if (Number.isNaN(inline) && hT && hB && !replaced) inline = Math.max(0, cbH - pTop - pBottom - pmt - pmb);
     if (vEl && Number.isNaN(inline)) inline = maxContentWidth(el, cbW, cbH);
     if (!Number.isNaN(inline)) inline = vEl ? clampW(el, inline, cbH) : clampH(el, inline, cbH, cbH);
@@ -274,7 +298,12 @@ export function placeOutOfFlow(el: Node): void {
     // the padding it added is moved onto the inline basis here.
     let block: number;
     if (vEl) {
-      block = specH(el, cbH, cbW);
+      // A stretch width fills the inset-modified block axis, net of the `%` margins that fill nets
+      // out, which measure the containing block's inline size down the page (CSS Writing Modes 3
+      // §§7.2-7.3) rather than the width they are taken off.
+      block = blockStretch
+        ? Math.max(0, orthoBlockAvail(el, cbW, staticBlock) - pml - pmr)
+        : specH(el, cbH, cbW);
     } else {
       // An intrinsic width is measured here rather than through specW, which reads the padding off
       // the width basis: on the inline one it is already a border-box size with that padding in it.
