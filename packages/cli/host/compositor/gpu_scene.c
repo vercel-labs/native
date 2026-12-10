@@ -1,19 +1,22 @@
-// The GPU rasterizer's scene builder and the frame entry point macos.m's hooks call.
+// The GPU rasterizer's scene builder: the shared lowering from a display list to GPU primitives.
 //
-// This file is #included by macos.m after the commands, the display list, the nested walk, the
-// chunk rasterer and chunk_key are defined, so it reads the retained list in place. Stage A:
-// a chunk whose commands are all solid axis-aligned fills or solid decoration lines under a
-// uniform scale/translation, and whose clips are rects, becomes GpuQuad instances; every other
-// chunk is rastered with CoreGraphics once per content key and drawn as a cached GpuImage at the
-// same place in paint order.
+// This file is #included by each host after its command list, its chunk walk and its
+// CoreGraphics/CoreText/Direct2D pieces are defined, and reads that list through the host's
+// GpuCmdSource (compositor/gpu_device.h), so nothing here names a platform type: the backend's
+// drawing, the fallback texture cache, the glyph atlas and the pieces only the host has (shaped
+// text, canvases, videos, the CPU raster of a chunk the GPU can't lower) all arrive through the
+// GpuRasterDevice and GpuHostHooks interfaces. Stage A: a chunk whose commands are all solid
+// axis-aligned fills or solid decoration lines under a uniform scale/translation, and whose clips
+// are rects, becomes GpuQuad instances; every other chunk is rastered by the host once per content
+// key and drawn as a cached GpuImage at the same place in paint order.
 
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "gpu_scene.h"
 #include "gpu_shadow.h"
-#include "gpu_text.h"
 
 /** One packed stop list in the frame's stop buffer, deduplicated by its exact text. */
 typedef struct {
@@ -31,19 +34,51 @@ typedef struct {
 
 static uint64_t g_scene_seq;
 
+/** What the current build may ask of the host. Set by gpu_scene_build; a build is one frame on the
+ *  thread that owns the display list, so the pointer is only read while it is set. */
+static const GpuHostHooks *g_hooks;
+/** The backend the current build draws through, or NULL for a build with no device. */
+static GpuRasterDevice *g_device;
+
+/** The frame sequence the build last used, for a host that keys its own per-frame rasters. */
+uint64_t gpu_scene_seq(void) { return g_scene_seq; }
+
+/** Why the last chunk the lowering declined did so, for the stats line under
+ *  NATIVE_GPU_RASTER_STATS. */
+static const char *g_scene_decline_reason;
+static int g_scene_decline_kind;
+
 static void scene_reset_tables(GpuScene *s);
 static int scene_pack_stops(GpuScene *s, const char *text, gpu_u32 *offset, gpu_u32 *count);
 static SceneSlice scene_slice(int tex_w, int tex_h, double sx, double sy, double sw, double sh);
-static int scene_image_texture(CompBackend *b, int id, int *w, int *h);
-static int scene_video_texture(GpuMetal *gpu, CompBackend *b, const Cmd *c, int *w, int *h);
-static int canvas_texture(CompBackend *b, const Cmd *cmd, CompRect *src, int *flags);
+int gpu_scene_chunk_media(GpuScene *s, const CompWalkChunk *c, int pw, int ph);
+
+/** One list of the host's display list, as the replay reads it: the source it comes from and its
+ *  id (-1 for the root). */
+typedef struct {
+  const GpuCmdSource *src;
+  int id;
+  size_t count;
+} SceneList;
+
+/** The list `id` as the current host exposes it. A list the host does not have answers count 0. */
+static SceneList scene_list(int id) {
+  SceneList l;
+  l.src = g_hooks != NULL && g_hooks->chunk_source != NULL ? g_hooks->chunk_source(g_hooks->ctx)
+                                                           : NULL;
+  l.id = id;
+  l.count = l.src != NULL ? l.src->cmd_count(l.src->ctx, id) : 0;
+  return l;
+}
+
+/** The command at `index` of `list`, as the host's own command struct. */
+static const Cmd *scene_cmd(const SceneList *list, size_t index) {
+  if (list->src == NULL) return NULL;
+  return (const Cmd *)list->src->cmd_at(list->src->ctx, list->id, index);
+}
 
 // The Stage B lowering (rounded rects, borders, rings, line spans, convex polygons).
 #include "gpu_shapes.c"
-
-/** The frame entry points, used by the window/snapshot hooks in macos.m. */
-static GpuScene g_gpu_scene;
-static GpuMetal *g_gpu_metal = NULL;
 
 int gpu_raster_on(void) {
   static int on = -1;
@@ -75,10 +110,8 @@ int gpu_raster_stats(void) {
 #define GPU_SCENE_MAX_FALLBACKS 4096
 #define GPU_SCENE_MAX_GLYPHS 131072
 
-/** The glyph atlas and its face table outlive a frame. */
+/** The glyph atlas outlives a frame; the host holds the face table it rasterizes through. */
 static GpuAtlas g_gpu_atlas;
-static GpuTextFonts *g_gpu_text_fonts = NULL;
-static GpuGlyphRasterizer g_gpu_text_raster;
 static int g_gpu_atlas_ready = 0;
 static int g_gpu_text_on = 0;
 static uint64_t g_gpu_atlas_seq = 0;
@@ -367,86 +400,6 @@ static SceneSlice scene_slice(int tex_w, int tex_h, double sx, double sy, double
   return r;
 }
 
-/** The texture for a decoded image slot, made lazily: the CGImage drawn into a premultiplied
- *  sRGB bitmap, top row first, and uploaded into a backend texture. -1 while it is undecoded. */
-static int scene_image_texture(CompBackend *b, int id, int *w, int *h) {
-  if (b == NULL || id < 0 || id >= g_image_count) return -1;
-  ImageSlot *slot = &g_image_slots[id];
-  if (slot->state != 1 || slot->img == NULL || slot->w <= 0 || slot->h <= 0) return -1;
-  if (slot->gpu_tex >= 0) {
-    *w = slot->w;
-    *h = slot->h;
-    return slot->gpu_tex;
-  }
-  int tw = slot->w, th = slot->h;
-  CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-  CGContextRef ctx = CGBitmapContextCreate(NULL, (size_t)tw, (size_t)th, 8, 0, cs,
-                                           kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
-  CGColorSpaceRelease(cs);
-  if (ctx == NULL) return -1;
-  // The bitmap context is y-up: draw directly, so row 0 holds the image's top row. (The CG
-  // replay draws into a y-down context, where the flip is needed; here it would turn the image
-  // upside down.)
-  CGContextDrawImage(ctx, CGRectMake(0, 0, tw, th), slot->img);
-  const unsigned char *data = CGBitmapContextGetData(ctx);
-  int tex = -1;
-  if (data != NULL) {
-    tex = b->vt->tex_create(b, tw, th);
-    if (tex >= 0) {
-      b->vt->tex_upload(b, tex, (CompRect){0, 0, tw, th}, data,
-                        (int)CGBitmapContextGetBytesPerRow(ctx));
-    }
-  }
-  CGContextRelease(ctx);
-  slot->gpu_tex = tex;
-  *w = tw;
-  *h = th;
-  return tex;
-}
-
-/** The backend texture for a video's current frame, wrapped zero-copy from its CVPixelBuffer.
- *  The previous frame's texture is destroyed once no in-flight frame samples it. */
-static int scene_video_texture(GpuMetal *gpu, CompBackend *b, const Cmd *c, int *w, int *h) {
-  static int held[VIDEO_MAX];
-  static int held_w[VIDEO_MAX], held_h[VIDEO_MAX];
-  static uint64_t held_frame[VIDEO_MAX];
-  static int started;
-  if (!started) {
-    for (int i = 0; i < VIDEO_MAX; i++) { held[i] = -1; held_frame[i] = 0; }
-    started = 1;
-  }
-  int vi = video_index(c->image);
-  if (b == NULL || vi < 0 || g_video_player[vi] == nil || g_video_output[vi] == nil) return -1;
-  // A second draw of the same video in one frame samples the texture made for the first: a new
-  // wrap would destroy the one the earlier draw already references.
-  if (held_frame[vi] == g_scene_seq && held[vi] >= 0) {
-    *w = held_w[vi];
-    *h = held_h[vi];
-    return held[vi];
-  }
-  CMTime at = g_video_player[vi].currentTime;
-  CVPixelBufferRef pb = [g_video_output[vi] copyPixelBufferForItemTime:at itemTimeForDisplay:NULL];
-  if (pb == NULL) return -1;
-  int tw = 0, th = 0;
-  int tex = mt_tex_wrap_cv_pixelbuffer(b, pb, &tw, &th);
-  CVPixelBufferRelease(pb);
-  if (tex < 0) return -1;
-  if (held[vi] >= 0) {
-    gpu_metal_wait_texture(gpu, held[vi]);
-    b->vt->tex_destroy(b, held[vi]);
-  }
-  held[vi] = tex;
-  held_w[vi] = tw;
-  held_h[vi] = th;
-  held_frame[vi] = g_scene_seq;
-  *w = tw;
-  *h = th;
-  return tex;
-}
-
-/** Appends one image quad for a command, over a device box (stored in the uniform-scale
- *  transform's local units). Answers 1 when it was added or paints nothing, 0 when
- *  the scene is full; the caller then declines the chunk so its CoreGraphics raster draws it. */
 static int scene_media_image(GpuScene *s, int tex, double devX, double devY, double devW,
                              double devH, const SceneSlice *slice, gpu_u32 flags, double alpha,
                              int clipId) {
@@ -478,7 +431,7 @@ static int scene_media_image(GpuScene *s, int tex, double devX, double devY, dou
 /** Adds a fallback image at this point in paint order. Its texture and box are filled when the
  *  frame's raster batch lands, so the chunk's CoreGraphics work runs beside the other chunks'
  *  instead of one after another on the main thread. Answers the image's index, or -1. */
-static int scene_image_defer(GpuScene *s, double alpha) {
+int gpu_scene_defer_image(GpuScene *s, double alpha) {
   int images = s->image_count, draws = s->draw_count;
   GpuImage *im = (GpuImage *)gpu_scene_next((void **)&s->images, &s->image_count, &s->image_cap,
                                             GPU_SCENE_MAX_IMAGES, sizeof(GpuImage));
@@ -525,25 +478,34 @@ static GpuGlyph *scene_glyph_block(GpuScene *s, int want) {
  *  translation, so the device pen is scale * x_local + tx and the device baseline is the replay's
  *  device_round of the local baseline plus ty. Answers 0 when the line must stay on the fallback. */
 static int scene_text_pass(GpuScene *s, const Cmd *cmd, const SceneAffine *t, int clip,
-                           double x_local, double baseline_local, uint32_t color) {
-  CTLineRef line = line_for_text(cmd->text, cmd->len, cmd->size, cmd->weight, cmd->letter, cmd->word, NO);
-  if (line == NULL) return 0;
+                           double x_local, double y_local, uint32_t color) {
+  if (g_hooks == NULL || g_hooks->text_emit_line == NULL) return 0;
+  // The run is rastered at the uniform scale of the transform the text sits under, and its
+  // positions are baked into device pixels: a scaled chunk or group keeps its glyph size.
+  double scale = t->a;
+  if (!(scale > 0.0)) return 0;
+  GpuTextLine line;
+  memset(&line, 0, sizeof(line));
+  line.scale = scale;
+  line.tx = t->tx;
+  line.ty = t->ty;
+  line.x_local = x_local;
+  line.y_local = y_local;
+  line.color = color;
+  line.atlas = &g_gpu_atlas;
   // The block must cover every glyph the line can add, not just the first: the run writes up to
-  // its capacity into it, and the array only grows to what was asked for.
-  CFIndex want = CTLineGetGlyphCount(line);
-  if (want <= 0) { CFRelease(line); return 1; }
-  GpuGlyph *room = scene_glyph_block(s, (int)want);
-  if (room == NULL) { CFRelease(line); return 0; }
-  double x_css = x_local + t->tx / s->scale;
-  double baseline_css = (round(baseline_local * s->scale) + t->ty) / s->scale;
-  GpuTextRun run;
-  gpu_text_run_init(&run, g_gpu_text_fonts, &g_gpu_atlas, &g_gpu_text_raster, s->scale, color,
-                    font_is_fake_bold(cmd->size, cmd->weight),
-                    font_is_fake_italic(cmd->size, cmd->weight), room, (int)want);
-  int added = gpu_text_add_line(&run, line, x_css, baseline_css);
-  CFRelease(line);
-  if (added < 0 || run.fallback) return 0;
-  for (int i = 0; i < run.count; i++) {
+  // its capacity into it, and the array only grows to what was asked for. The host measures the
+  // line first; -1 means it must stay on the host's own raster.
+  int want = g_hooks->text_emit_line(g_hooks->ctx, &line, cmd);
+  if (want < 0) return 0;
+  if (want == 0) return 1;
+  GpuGlyph *room = scene_glyph_block(s, want);
+  if (room == NULL) return 0;
+  line.glyphs = room;
+  line.cap = want;
+  int added = g_hooks->text_emit_line(g_hooks->ctx, &line, cmd);
+  if (added < 0 || added > want) return 0;
+  for (int i = 0; i < added; i++) {
     GpuGlyph *g = &room[i];
     g->xform_id = 0;
     g->clip_id = (gpu_u32)clip;
@@ -553,25 +515,22 @@ static int scene_text_pass(GpuScene *s, const Cmd *cmd, const SceneAffine *t, in
     d->kind = (g->flags & GPU_GLYPH_IS_COLOR) ? GPU_BATCH_GLYPH_COLOR : GPU_BATCH_GLYPH_MONO;
     d->index = (uint32_t)(s->glyph_count + i);
   }
-  s->glyph_count += run.count;
+  s->glyph_count += added;
   return 1;
 }
 
 /** A CMD_TEXT or a hard CMD_TEXT_SHADOW. Emphasis marks, a blurred shadow and (through the
- *  chunk's clip test) a curved clip keep the chunk on the CoreGraphics span. */
+ *  chunk's clip test) a curved clip keep the chunk on the host's raster. */
 static int scene_text_cmd(GpuScene *s, const Cmd *cmd, const SceneAffine *t, int clip) {
   if (!g_gpu_text_on || cmd->emphasis != 0) return 0;
   int shadow = cmd->kind == CMD_TEXT_SHADOW;
   if (shadow && cmd->blur > 0) return 0;
-  NSFont *font = font_for(cmd->size, cmd->weight);
-  if (font == NULL) return 0;
-  double baseline = text_baseline(font, cmd->y, cmd->line_height);
   if (shadow) {
-    if (!scene_text_pass(s, cmd, t, clip, cmd->x + cmd->dx, baseline + cmd->dy, cmd->shadow_color)) {
+    if (!scene_text_pass(s, cmd, t, clip, cmd->x + cmd->dx, cmd->y + cmd->dy, cmd->shadow_color)) {
       return 0;
     }
   }
-  return scene_text_pass(s, cmd, t, clip, cmd->x, baseline, cmd->color);
+  return scene_text_pass(s, cmd, t, clip, cmd->x, cmd->y, cmd->color);
 }
 
 static void scene_point(const SceneAffine *t, double x, double y, double *ox, double *oy) {
@@ -688,9 +647,9 @@ static int scene_chunk_gradient(GpuScene *s, const CompWalkChunk *c, const Scene
 /** Whether a chunk's commands are exact under any affine: a general matrix maps their boxes,
  *  points and local-space gradients, as opposed to shapes whose distance field needs a uniform
  *  scale. */
-static int scene_chunk_affine_exact(CmdList *list, size_t first, size_t count) {
+static int scene_chunk_affine_exact(SceneList list, size_t first, size_t count) {
   for (size_t i = first; i < first + count; i++) {
-    const Cmd *cmd = &list->cmds[i];
+    const Cmd *cmd = scene_cmd(&list, i);
     switch (cmd->kind) {
       case CMD_FILL:
         if (cmd->radius > 0) return 0;
@@ -712,18 +671,17 @@ static int scene_uniform_scale(const SceneAffine *t, double scale) {
          fabs(t->d - scale) < 1e-6;
 }
 
-/** CoreGraphics rasters the fallback bridge made, counted per frame for the stats line and the
- *  cache test. */
-static unsigned long g_gpu_scene_rasters = 0;
-
 /** Whether any recorded effect is a backdrop filter. A backdrop reads the page painted behind the
  *  box, which a chunk's own cached raster cannot hold, so the frame must take the replay until
  *  Stage F renders backdrops against the live scene. */
 static int gpu_scene_has_backdrop(void) {
-  for (int l = -1; l < g_layer_count; l++) {
-    CmdList *list = l < 0 ? &g_root : &g_layers[l].list;
-    for (size_t i = 0; i < list->count; i++) {
-      const Cmd *cmd = &list->cmds[i];
+  if (g_hooks == NULL || g_hooks->chunk_source == NULL) return 0;
+  const GpuCmdSource *src = g_hooks->chunk_source(g_hooks->ctx);
+  if (src == NULL) return 0;
+  for (int l = -1; l < src->list_count(src->ctx); l++) {
+    SceneList list = scene_list(l);
+    for (size_t i = 0; i < list.count; i++) {
+      const Cmd *cmd = scene_cmd(&list, i);
       if (cmd->kind != CMD_EFFECT_PUSH || cmd->text == NULL) continue;
       EffectSpec spec;
       effect_spec_parse(&spec, cmd->text);
@@ -815,7 +773,7 @@ static int gpu_scene_shadow(GpuScene *s, const Cmd *cmd, const SceneAffine *t, i
 
 /** Lowers a chunk's commands to Stage B primitives. Answers 1 when every command was expressed
  *  (0 = the chunk must fall back to CoreGraphics). */
-static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, int pw, int ph);
+static int scene_chunk_gpu(GpuScene *s, const CompWalkChunk *c, int pw, int ph);
 
 /** The next mask sub-scene of this frame, reused from the last frame when it fits. */
 static GpuScene *scene_sub_scene(GpuScene *s) {
@@ -882,11 +840,10 @@ typedef struct {
   CompWalkClip clips[COMP_WALK_CLIPS];
 } MaskState;
 
-static int scene_chunk_fallback(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, int pw, int ph);
 
 /** Lowers the primitives in [first, last) under `st` by handing them to the flat chunk lowering as
  *  one synthetic chunk. */
-static int scene_mask_flush(GpuScene *s, GpuMetal *gpu, CmdList *list, int list_id, size_t first,
+static int scene_mask_flush(GpuScene *s, SceneList list, int list_id, size_t first,
                             size_t last, const MaskState *st, int pw, int ph) {
   if (last <= first) return 1;
   CompWalkChunk sub;
@@ -903,22 +860,21 @@ static int scene_mask_flush(GpuScene *s, GpuMetal *gpu, CmdList *list, int list_
   sub.m.m[5] = st->t.d;
   sub.m.m[12] = st->t.tx;
   sub.m.m[13] = st->t.ty;
-  if (!scene_chunk_gpu(s, gpu, &sub, pw, ph)) return 0;
+  if (!scene_chunk_gpu(s, &sub, pw, ph)) return 0;
   return 1;
 }
 
-static int scene_mask_range(GpuScene *s, GpuMetal *gpu, CmdList *list, int list_id, size_t first,
+static int scene_mask_range(GpuScene *s, SceneList list, int list_id, size_t first,
                             size_t last, MaskState st, int pw, int ph, int depth);
-static int scene_install_rasters(GpuScene *s, GpuMetal *gpu);
-static int scene_effect_group(GpuScene *s, GpuMetal *gpu, CmdList *list, int list_id, size_t at,
+static int scene_effect_group(GpuScene *s, SceneList list, int list_id, size_t at,
                               size_t end, int transforms, const MaskState *st, size_t *after);
-static int scene_mask_group(GpuScene *s, GpuMetal *gpu, CmdList *list, size_t at, size_t end,
+static int scene_mask_group(GpuScene *s, SceneList list, size_t at, size_t end,
                             const CompWalkChunk *c, size_t *after);
 
 /** The ink of a command range in device pixels: every box through `t`, padded for shadows,
  *  outlines and emphasis, with layer references followed into their own lists. Answers 0 when the
  *  range cannot be bounded exactly (a nested transform, a cycle, an unknown layer). */
-static int scene_ink_range(CmdList *list, size_t first, size_t last, const SceneAffine *t,
+static int scene_ink_range(SceneList list, size_t first, size_t last, const SceneAffine *t,
                            double *minx, double *miny, double *maxx, double *maxy, int depth,
                            double extra) {
   if (depth > 6) return 0;
@@ -930,13 +886,13 @@ static int scene_ink_range(CmdList *list, size_t first, size_t last, const Scene
   int opens = 0;
   double reach = extra;
   for (size_t q = first; q < last; q++) {
-    const Cmd *cmd = &list->cmds[q];
+    const Cmd *cmd = scene_cmd(&list, q);
     if (cmd->kind == CMD_TRANSFORM) return 0;
     if (cmd->kind == CMD_LAYER_REF) {
       int layer = cmd->layer;
-      if (layer < 0 || layer >= g_layer_count) return 0;
-      CmdList *inner = &g_layers[layer].list;
-      if (!scene_ink_range(inner, 0, inner->count, t, minx, miny, maxx, maxy, depth + 1, reach)) {
+      SceneList inner = scene_list(layer);
+      if (layer < 0 || inner.src == NULL) return 0;
+      if (!scene_ink_range(inner, 0, inner.count, t, minx, miny, maxx, maxy, depth + 1, reach)) {
         return 0;
       }
       continue;
@@ -993,21 +949,21 @@ static int scene_ink_range(CmdList *list, size_t first, size_t last, const Scene
  *  flushes the primitives before it, so each run is lowered under the state it was painted in. A
  *  rounded clip or a nested mask inside the range keeps the group on the replay rather than
  *  approximating it. */
-static int scene_mask_range(GpuScene *s, GpuMetal *gpu, CmdList *list, int list_id, size_t first,
+static int scene_mask_range(GpuScene *s, SceneList list, int list_id, size_t first,
                             size_t last, MaskState st, int pw, int ph, int depth) {
   MaskState stack[32];
   int depth_used = 0;
   size_t run = first;
   for (size_t i = first; i < last; i++) {
-    int kind = list->cmds[i].kind;
+    int kind = scene_cmd(&list, i)->kind;
     if (kind == CMD_CLIP || kind == CMD_TRANSFORM) {
-      if (!scene_mask_flush(s, gpu, list, list_id, run, i, &st, pw, ph)) return 0;
+      if (!scene_mask_flush(s, list, list_id, run, i, &st, pw, ph)) return 0;
       if (depth_used >= 32) return 0;
       stack[depth_used++] = st;
       if (kind == CMD_CLIP) {
         // A rectangular clip under a rotation is not a device rectangle; keep it on the replay.
         if (fabs(st.t.b) > 1e-9 || fabs(st.t.c) > 1e-9) return 0;
-        const Cmd *cmd = &list->cmds[i];
+        const Cmd *cmd = scene_cmd(&list, i);
         double xs[2] = {cmd->x, cmd->x + cmd->w}, ys[2] = {cmd->y, cmd->y + cmd->h};
         double x0 = 0, y0 = 0, x1 = 0, y1 = 0;
         for (int k = 0; k < 4; k++) {
@@ -1026,7 +982,7 @@ static int scene_mask_range(GpuScene *s, GpuMetal *gpu, CmdList *list, int list_
       } else {
         // The transform command's matrix concatenates in front of the current one, as the replay
         // does with CGAffineTransformConcat(command, current).
-        const Cmd *cmd = &list->cmds[i];
+        const Cmd *cmd = scene_cmd(&list, i);
         double a = cmd->p0, b = cmd->p1, c = cmd->p2, d = cmd->p3;
         double tx = cmd->r[0], ty = cmd->r[1];
         SceneAffine cur = st.t;
@@ -1044,14 +1000,14 @@ static int scene_mask_range(GpuScene *s, GpuMetal *gpu, CmdList *list, int list_
       }
       run = i + 1;
     } else if (kind == CMD_UNCLIP) {
-      if (!scene_mask_flush(s, gpu, list, list_id, run, i, &st, pw, ph)) return 0;
+      if (!scene_mask_flush(s, list, list_id, run, i, &st, pw, ph)) return 0;
       if (depth_used <= 0) return 0;
       st = stack[--depth_used];
       run = i + 1;
     } else if (kind == CMD_CLIP_ROUND) {
-      if (!scene_mask_flush(s, gpu, list, list_id, run, i, &st, pw, ph)) return 0;
+      if (!scene_mask_flush(s, list, list_id, run, i, &st, pw, ph)) return 0;
       if (depth_used >= 32 || st.clip_count >= COMP_WALK_CLIPS) return 0;
-      const Cmd *cmd = &list->cmds[i];
+      const Cmd *cmd = scene_cmd(&list, i);
       // The shader cuts rounded clips in device space; a rotated map would need the corner arcs
       // rotated with it, so that case keeps the group on the replay rather than approximating.
       if (fabs(st.t.b) > 1e-9 || fabs(st.t.c) > 1e-9) return 0;
@@ -1072,22 +1028,22 @@ static int scene_mask_range(GpuScene *s, GpuMetal *gpu, CmdList *list, int list_
       if (st.t.a < 0 || st.t.d < 0) return 0;
       run = i + 1;
     } else if (kind == CMD_LAYER_REF) {
-      if (!scene_mask_flush(s, gpu, list, list_id, run, i, &st, pw, ph)) return 0;
-      int layer = list->cmds[i].layer;
-      if (layer < 0 || layer >= g_layer_count || depth >= 6) return 0;
-      CmdList *inner = &g_layers[layer].list;
-      if (!scene_mask_range(s, gpu, inner, layer, 0, inner->count, st, pw, ph, depth + 1)) return 0;
+      if (!scene_mask_flush(s, list, list_id, run, i, &st, pw, ph)) return 0;
+      int layer = scene_cmd(&list, i)->layer;
+      SceneList inner = scene_list(layer);
+      if (layer < 0 || inner.src == NULL || depth >= 6) return 0;
+      if (!scene_mask_range(s, inner, layer, 0, inner.count, st, pw, ph, depth + 1)) return 0;
       run = i + 1;
     } else if (kind == CMD_EFFECT_PUSH) {
-      if (!scene_mask_flush(s, gpu, list, list_id, run, i, &st, pw, ph)) return 0;
+      if (!scene_mask_flush(s, list, list_id, run, i, &st, pw, ph)) return 0;
       size_t after = i;
-      if (!scene_effect_group(s, gpu, list, list_id, i, last, st.transforms, &st, &after)) return 0;
+      if (!scene_effect_group(s, list, list_id, i, last, st.transforms, &st, &after)) return 0;
       i = after;
       run = i + 1;
     } else if (kind == CMD_MASK_PUSH) {
       // A mask inside a group's content is a group of its own: its mask image and content render
       // offscreen under the state this range is in, exactly as one outside the group does.
-      if (!scene_mask_flush(s, gpu, list, list_id, run, i, &st, pw, ph)) return 0;
+      if (!scene_mask_flush(s, list, list_id, run, i, &st, pw, ph)) return 0;
       if (depth >= 6) return 0;
       CompWalkChunk chunk;
       memset(&chunk, 0, sizeof(chunk));
@@ -1103,7 +1059,7 @@ static int scene_mask_range(GpuScene *s, GpuMetal *gpu, CmdList *list, int list_
       chunk.m.m[4] = st.t.c; chunk.m.m[5] = st.t.d;
       chunk.m.m[12] = st.t.tx; chunk.m.m[13] = st.t.ty;
       size_t after = i;
-      if (!scene_mask_group(s, gpu, list, i, last, &chunk, &after)) return 0;
+      if (!scene_mask_group(s, list, i, last, &chunk, &after)) return 0;
       i = after;
       run = i + 1;
     } else if (kind == CMD_CLIP_POLY || kind == CMD_CLIP_ELLIPSE ||
@@ -1114,7 +1070,7 @@ static int scene_mask_range(GpuScene *s, GpuMetal *gpu, CmdList *list, int list_
       return 0;
     }
   }
-  return scene_mask_flush(s, gpu, list, list_id, run, last, &st, pw, ph);
+  return scene_mask_flush(s, list, list_id, run, last, &st, pw, ph);
 }
 
 /** The bytes of offscreen group textures one frame may hold. A page of many overlapping blur or
@@ -1132,6 +1088,9 @@ static int scene_group_charge(size_t bytes) {
   return 1;
 }
 
+/** The bytes the last build charged to the frame's group budget, for the stats line. */
+size_t gpu_scene_group_bytes(void) { return g_group_bytes; }
+
 /** Whether a device box's edges are finite and fit an int. A page can place a box far outside
  *  any display (or at a non-finite coordinate); casting such an edge is undefined, so a group
  *  whose box is not measurable keeps the replay. */
@@ -1146,9 +1105,9 @@ static int scene_box_measurable(double minx, double miny, double maxx, double ma
  *  bitmap, a blur filter runs over that texture as a separable Gaussian, and the result
  *  composites back at the group's alpha. Answers 1 and sets `after` to the pop, or 0 to keep it
  *  on the replay. */
-static int scene_effect_group(GpuScene *s, GpuMetal *gpu, CmdList *list, int list_id, size_t at,
+static int scene_effect_group(GpuScene *s, SceneList list, int list_id, size_t at,
                               size_t end, int transforms, const MaskState *st, size_t *after) {
-  const Cmd *push = &list->cmds[at];
+  const Cmd *push = scene_cmd(&list, at);
   if (push->text == NULL) return 0;
   EffectSpec spec;
   effect_spec_parse(&spec, push->text);
@@ -1180,7 +1139,7 @@ static int scene_effect_group(GpuScene *s, GpuMetal *gpu, CmdList *list, int lis
   size_t pop = 0;
   int inner = 0;
   for (size_t j = at + 1; j < end; j++) {
-    int kind = list->cmds[j].kind;
+    int kind = scene_cmd(&list, j)->kind;
     if (kind == CMD_EFFECT_PUSH) inner++;
     else if (kind == CMD_EFFECT_POP) {
       if (inner == 0) { pop = j; break; }
@@ -1340,7 +1299,7 @@ static int scene_effect_group(GpuScene *s, GpuMetal *gpu, CmdList *list, int lis
       cc->transforms = transforms;
     }
   }
-  if (!scene_mask_range(es, gpu, list, list_id, at + 1, pop, sub, pw2, ph2, 0)) return 0;
+  if (!scene_mask_range(es, list, list_id, at + 1, pop, sub, pw2, ph2, 0)) return 0;
   GpuEffect *e;
   GpuDraw *d;
   if (!gpu_scene_pair(s, (void **)&s->effects, &s->effect_count, &s->effect_cap, 256,
@@ -1362,15 +1321,14 @@ static int scene_effect_group(GpuScene *s, GpuMetal *gpu, CmdList *list, int lis
  *  alpha. A layer's opacity group arrives as a chunk alpha (not an effect push), and fading each
  *  draw would darken wherever they overlap; the layer is sized to the chunk's ink the same way an
  *  opacity effect group is. Answers 1 when the chunk was lowered, 0 when it must fall back. */
-static int scene_chunk_alpha_group(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, int pw,
+static int scene_chunk_alpha_group(GpuScene *s, const CompWalkChunk *c, int pw,
                                    int ph) {
-  CmdList *list = c->list_id < 0 ? &g_root
-                                : (c->list_id < g_layer_count ? &g_layers[c->list_id].list : NULL);
-  if (list == NULL || c->count <= 0) return 0;
+  SceneList list = scene_list(c->list_id);
+  if (list.src == NULL || c->count <= 0) return 0;
   double alpha = (double)c->alpha;
   if (!(alpha > 0.0)) return 1; // fully transparent: nothing to paint
   size_t first = (size_t)c->first, end = first + (size_t)c->count;
-  if (end > list->count) return 0;
+  if (end > list.count) return 0;
   MaskState st;
   memset(&st, 0, sizeof(st));
   st.t.a = c->m.m[0]; st.t.b = c->m.m[1];
@@ -1432,7 +1390,7 @@ static int scene_chunk_alpha_group(GpuScene *s, GpuMetal *gpu, const CompWalkChu
     cc->y -= by;
     cc->transforms = st.transforms;
   }
-  if (!scene_mask_range(es, gpu, list, c->list_id, first, end, sub, bw, bh, 0)) return 0;
+  if (!scene_mask_range(es, list, c->list_id, first, end, sub, bw, bh, 0)) return 0;
   GpuEffect *e;
   GpuDraw *d;
   if (!gpu_scene_pair(s, (void **)&s->effects, &s->effect_count, &s->effect_cap, 256,
@@ -1452,15 +1410,15 @@ static int scene_chunk_alpha_group(GpuScene *s, GpuMetal *gpu, const CompWalkChu
 /** Lowers a mask group pushed at `at` in `list` into a GpuMask: the mask image commands render
  *  into one sub-scene texture and the content commands into another. Answers 1 when the group was
  *  lowered and `after` is its pop. */
-static int scene_mask_group(GpuScene *s, GpuMetal *gpu, CmdList *list, size_t at, size_t end,
+static int scene_mask_group(GpuScene *s, SceneList list, size_t at, size_t end,
                             const CompWalkChunk *c, size_t *after) {
   static int depth = 0;
   if (depth >= 8) return 0;
-  const Cmd *push = &list->cmds[at];
+  const Cmd *push = scene_cmd(&list, at);
   size_t split = 0, pop = 0;
   int inner = 0;
   for (size_t j = at + 1; j < end; j++) {
-    int kind = list->cmds[j].kind;
+    int kind = scene_cmd(&list, j)->kind;
     if (kind == CMD_MASK_PUSH) inner++;
     else if (kind == CMD_MASK_POP) {
       if (inner == 0) { pop = j; break; }
@@ -1504,9 +1462,9 @@ static int scene_mask_group(GpuScene *s, GpuMetal *gpu, CmdList *list, size_t at
   mst.transforms = c->transforms;
   mst.clips[0] = (CompWalkClip){0, 0, bw, bh, 0, {0}, c->transforms};
   depth++;
-  int ok = scene_mask_range(ms, gpu, list, c->list_id, at + 1, split, mst, bw, bh, depth);
+  int ok = scene_mask_range(ms, list, c->list_id, at + 1, split, mst, bw, bh, depth);
   if (ok) {
-    ok = scene_mask_range(cs, gpu, list, c->list_id, split + 1, pop, mst, bw, bh, depth);
+    ok = scene_mask_range(cs, list, c->list_id, split + 1, pop, mst, bw, bh, depth);
   }
   depth--;
   if (!ok) return 0;
@@ -1606,25 +1564,26 @@ static void scene_rollback(GpuScene *s, const SceneMarks *m) {
   s->sub_count = m->subs;
 }
 
-static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, int pw, int ph) {
-  CmdList *list = c->list_id < 0 ? &g_root
-                                : (c->list_id < g_layer_count ? &g_layers[c->list_id].list : NULL);
-  if (list == NULL || c->count <= 0) return 0;
-  if (c->count > list->count) return 0;
+static int scene_chunk_gpu(GpuScene *s, const CompWalkChunk *c, int pw, int ph) {
+  g_scene_decline_reason = NULL;
+  g_scene_decline_kind = 0;
+  SceneList list = scene_list(c->list_id);
+  if (list.src == NULL || c->count <= 0) return 0;
+  if ((size_t)c->count > list.count) return 0;
   // Everything this chunk appends (and every cache entry keyed into it) is a transaction: a
   // failure anywhere below restores the scene to this mark before the chunk falls back.
   SceneMarks marks = scene_marks(s);
   // An opacity group's alpha multiplies the whole group, not each draw: such a chunk renders
   // into its own layer at that alpha.
   if (c->alpha < 1.0f) {
-    if (!scene_chunk_alpha_group(s, gpu, c, pw, ph)) {
+    if (!scene_chunk_alpha_group(s, c, pw, ph)) {
       scene_rollback(s, &marks);
       return 0;
     }
     return 1;
   }
   size_t first = (size_t)c->first, end = first + (size_t)c->count;
-  if (end > list->count) return 0;
+  if (end > list.count) return 0;
   SceneAffine t = {c->m.m[0], c->m.m[1], c->m.m[4], c->m.m[5], c->m.m[12], c->m.m[13]};
   // A rotated or sheared map is exact only for the box and point primitives (fills, lines,
   // polys, gradients); media draws snap to an axis-aligned box and SDF shapes, text and shadows
@@ -1670,21 +1629,20 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
   if (xf < 0) return 0;
   // The lowering reads the shared GpuTransform layout, not this file's double-precision affine.
   const GpuTransform *gxf = &s->transforms[xf];
-  CompBackend *b = window_backend();
 
   // A chunk that holds an effect group (a CSS blur filter or an opacity group) is replayed by
   // the group-aware range walker: it lowers the group into an offscreen layer and flushes the
   // primitives around it under the same state this loop would use. That walker lowers a mask
   // inside the group too, so a chunk that holds both still takes this path.
   for (size_t i = first; i < end; i++) {
-    if (list->cmds[i].kind != CMD_EFFECT_PUSH) continue;
+    if (scene_cmd(&list, i)->kind != CMD_EFFECT_PUSH) continue;
     MaskState st;
     memset(&st, 0, sizeof(st));
     st.t = t;
     st.transforms = c->transforms;
     st.clip_count = c->clip_count;
     memcpy(st.clips, c->clips, sizeof(CompWalkClip) * (size_t)c->clip_count);
-    if (!scene_mask_range(s, gpu, list, c->list_id, first, end, st, pw, ph, 0)) {
+    if (!scene_mask_range(s, list, c->list_id, first, end, st, pw, ph, 0)) {
       scene_rollback(s, &marks);
       return 0;
     }
@@ -1694,7 +1652,7 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
   static GpuQuad scratch_quads[GPU_SHAPE_QUAD_SCRATCH];
   static GpuPoly scratch_polys[GPU_SHAPE_POLY_SCRATCH];
   for (size_t i = first; i < end; i++) {
-    const Cmd *cmd = &list->cmds[i];
+    const Cmd *cmd = scene_cmd(&list, i);
     int n = 0, nq = 0, np = 0;
     switch (cmd->kind) {
       case CMD_FILL:
@@ -1744,8 +1702,11 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
         if (!gpu_scene_shadow(s, cmd, &t, transformed, clip, (uint32_t)xf, ph)) goto fail;
         break;
       case CMD_IMAGE: {
+        // A host that does not provide images has to paint this chunk itself: the image exists,
+        // so unlike an undecoded one it must not be skipped.
+        if (g_hooks == NULL || g_hooks->image_texture == NULL) goto fail;
         int tw = 0, th = 0;
-        int tex = scene_image_texture(b, cmd->image, &tw, &th);
+        int tex = g_hooks->image_texture(g_hooks->ctx, cmd->image, &tw, &th);
         if (tex < 0) continue; // not decoded yet, as the CG path paints nothing
         SceneSlice slice = scene_slice(tw, th, cmd->sx, cmd->sy, cmd->sw, cmd->sh);
         if (!(slice.uv[2] > slice.uv[0]) || !(slice.uv[3] > slice.uv[1])) continue;
@@ -1759,7 +1720,9 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
       case CMD_CANVAS: {
         CompRect src;
         int flags = 0;
-        int tex = canvas_texture(b, cmd, &src, &flags);
+        int tex = g_hooks != NULL && g_hooks->canvas_texture != NULL
+                  ? g_hooks->canvas_texture(g_hooks->ctx, cmd, &src, &flags)
+                  : -1;
         if (tex < 0) {
           // No texture to sample (a WebGL canvas without IOSurfaces, NATIVE_GL_SURFACE=0, or a
           // canvas whose texture could not be made): the canvas is not empty, it is only not
@@ -1792,8 +1755,11 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
         break;
       }
       case CMD_VIDEO: {
+        // A host with no video textures paints the video in its own raster; only a host that has
+        // them and reports no frame yet may skip it, because then the replay paints nothing.
+        if (g_hooks == NULL || g_hooks->video_texture == NULL) goto fail;
         int tw = 0, th = 0;
-        int tex = scene_video_texture(gpu, b, cmd, &tw, &th);
+        int tex = g_hooks->video_texture(g_hooks->ctx, g_device, cmd, &tw, &th);
         if (tex < 0) continue; // no frame yet, as the CG path paints nothing
         SceneSlice slice = scene_slice(tw, th, 0, 0, 0, 0);
         double dx, dy, dw, dh;
@@ -1820,7 +1786,7 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
       }
       case CMD_MASK_PUSH: {
         size_t after = i;
-        if (!scene_mask_group(s, gpu, list, i, end, c, &after)) goto fail;
+        if (!scene_mask_group(s, list, i, end, c, &after)) goto fail;
         i = after;
         continue;
       }
@@ -1847,7 +1813,7 @@ static int scene_chunk_gpu(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, i
   if (!stop_fail_fired && getenv("NATIVE_GPU_RASTER_FAIL_RANGE") != NULL) {
     int has_gradient = 0;
     for (size_t q = first; q < end && !has_gradient; q++) {
-      int k = list->cmds[q].kind;
+      int k = scene_cmd(&list, q)->kind;
       has_gradient = k == CMD_GRADIENT_LINEAR || k == CMD_GRADIENT_RADIAL ||
                      k == CMD_GRADIENT_CONIC;
     }
@@ -1866,12 +1832,11 @@ fail:
  *  frame back to the replay. Answers 1 when the chunk was handled (even when the texture is not
  *  ready and it paints nothing), 0 when the chunk is something else or its state has a rotation
  *  or a non-uniform scale the media quad can't express. */
-static int scene_chunk_media(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, int pw, int ph) {
+int gpu_scene_chunk_media(GpuScene *s, const CompWalkChunk *c, int pw, int ph) {
   if (c->count != 1) return 0;
-  CmdList *list = c->list_id < 0 ? &g_root
-                                : (c->list_id < g_layer_count ? &g_layers[c->list_id].list : NULL);
-  if (list == NULL || (size_t)c->first >= list->count) return 0;
-  const Cmd *cmd = &list->cmds[c->first];
+  SceneList list = scene_list(c->list_id);
+  if (list.src == NULL || (size_t)c->first >= list.count) return 0;
+  const Cmd *cmd = scene_cmd(&list, c->first);
   if (cmd->kind != CMD_CANVAS && cmd->kind != CMD_VIDEO) return 0;
   SceneAffine t = {c->m.m[0], c->m.m[1], c->m.m[4], c->m.m[5], c->m.m[12], c->m.m[13]};
   if (!scene_uniform_scale(&t, s->scale)) return 0;
@@ -1899,13 +1864,14 @@ static int scene_chunk_media(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c,
   }
   int clip = gpu_scene_clip_curves(s, cx0, cy0, cx1, cy1, &rounds);
   if (clip < 0) return 0;
-  CompBackend *b = window_backend();
   // The chunk's group alpha multiplies the command's own, as one draw makes it exact.
   double alpha = c->alpha * cmd->size;
   if (cmd->kind == CMD_CANVAS) {
     CompRect src;
     int flags = 0;
-    int tex = canvas_texture(b, cmd, &src, &flags);
+    int tex = g_hooks != NULL && g_hooks->canvas_texture != NULL
+                  ? g_hooks->canvas_texture(g_hooks->ctx, cmd, &src, &flags)
+                  : -1;
     // A canvas without a texture is not empty: it is only not drawable here (a WebGL canvas
     // without IOSurfaces, say), so the chunk declines and its CoreGraphics raster draws it.
     if (tex < 0) return 0;
@@ -1933,8 +1899,11 @@ static int scene_chunk_media(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c,
     scene_media_image(s, tex, dx0, dy0, dx1 - dx0, dy1 - dy0, &slice, gflags, alpha, clip);
     return 1;
   }
+  // A host with no video textures cannot lower a video chunk: decline it so its own raster
+  // draws the current frame instead of this path answering "handled" with nothing painted.
+  if (g_hooks == NULL || g_hooks->video_texture == NULL) return 0;
   int tw = 0, th = 0;
-  int tex = scene_video_texture(gpu, b, cmd, &tw, &th);
+  int tex = g_hooks->video_texture(g_hooks->ctx, g_device, cmd, &tw, &th);
   if (tex < 0) return 1;
   SceneSlice slice = scene_slice(tw, th, 0, 0, 0, 0);
   double dx, dy, dw, dh;
@@ -1946,8 +1915,8 @@ static int scene_chunk_media(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c,
 }
 
 /** Notes the fallback span a span names, for the stats line and the tests. */
-static void scene_fallback_span(GpuScene *s, const CompWalkChunk *c, uint64_t key,
-                                CompRect region) {
+void gpu_scene_note_fallback_span(GpuScene *s, const CompWalkChunk *c, uint64_t key,
+                                  CompRect region) {
   if (s->fallback_count >= GPU_SCENE_MAX_FALLBACKS) return;
   GpuFallbackSpan *span = &s->fallbacks[s->fallback_count++];
   span->list_id = c->list_id;
@@ -1961,238 +1930,16 @@ static void scene_fallback_span(GpuScene *s, const CompWalkChunk *c, uint64_t ke
   span->key = key;
 }
 
-/** The draw a deferred fallback left in the scene, by raster job index. */
-static int g_scene_job_draw[COMP_MAX_LAYERS];
-
-/** Queues a CoreGraphics raster of this chunk for the frame's batch on the compositor's raster
- *  pool, and leaves a fallback image in its place in paint order. The pixels and the box are
- *  installed together once the batch is done (see scene_install_rasters). Answers 1 when the
- *  image and the job were added, 0 when the frame must use the existing replay. */
-static int scene_chunk_raster(GpuScene *s, const CompWalkChunk *c, CompRect region, uint64_t key) {
-  if (g_job_count >= COMP_MAX_LAYERS) return 0;
-  int image = scene_image_defer(s, c->alpha);
-  if (image < 0) return 0;
-  int at = g_job_count++;
-  RasterJob *job = &g_jobs[at];
-  memset(job, 0, sizeof(*job));
-  job->chunk = *c;
-  job->m = c->m;
-  job->clips = 1;
-  job->region = region;
-  job->entry = image; // a GPU scene job: the GpuImage that takes the pixels, not a WinChunk
-  job->key = key;
-  g_scene_job_draw[at] = s->draw_count - 1;
-  g_gpu_scene_rasters++;
-  return 1;
+/** Places a whole texture as an image quad over a device box at this point in paint order. */
+int gpu_scene_place_image(GpuScene *s, double devX, double devY, double devW, double devH,
+                          int tex, double alpha) {
+  return gpu_scene_image(s, devX, devY, devW, devH, tex, alpha);
 }
 
-/** A keyless chunk the scene can't lower command by command: raster it once for this frame and
- *  draw that picture where the compositor would. Nothing is kept across frames, since the pixels
- *  aren't pinned by the commands; a media chunk takes scene_chunk_media's texture path instead. */
-static int scene_chunk_transient(GpuScene *s, const CompWalkChunk *c, int pw, int ph) {
-  CompRect region = chunk_region(c, &c->m, pw, ph);
-  if (region.w <= 0 || region.h <= 0) return 1;
-  // The cache lives across frames, so the key names this frame and this chunk: a fresh raster
-  // every frame, and entries age out instead of being reused for other pixels.
-  uint64_t key = 0x243f6a8885a308d3ull;
-  key = key_mix(key, g_scene_seq);
-  key = key_mix(key, (uint64_t)(uint32_t)c->list_id | ((uint64_t)(uint32_t)c->first << 32));
-  key = key_mix(key, (uint64_t)(uint32_t)c->count);
-  for (int i = 0; i < 16; i++) key = key_double(key, c->m.m[i]);
-  key = key_double(key, c->alpha);
-  for (int k = 0; k < c->clip_count; k++) {
-    key = key_double(key, c->clips[k].x);
-    key = key_double(key, c->clips[k].y);
-    key = key_double(key, c->clips[k].w);
-    key = key_double(key, c->clips[k].h);
-  }
-  if (key == 0) key = 1;
-  return scene_chunk_raster(s, c, region, key);
-}
-
-/** Whether a run of commands has anything to paint. A run of clips, transforms and effects alone
- *  changes the state the next run sits in, but leaves no pixels of its own, so the scene can skip
- *  it instead of rastering an empty picture. */
-static int scene_range_paints(CmdList *l, size_t first, size_t count) {
-  for (size_t i = 0; i < count; i++) {
-    size_t at = first + i;
-    if (at >= l->count) break;
-    switch (l->cmds[at].kind) {
-      case CMD_CLIP:
-      case CMD_UNCLIP:
-      case CMD_CLIP_ROUND:
-      case CMD_CLIP_POLY:
-      case CMD_CLIP_ELLIPSE:
-      case CMD_CLIP_SHAPE:
-      case CMD_TRANSFORM:
-      case CMD_EFFECT_PUSH:
-      case CMD_EFFECT_POP:
-      case CMD_MASK_PUSH:
-      case CMD_MASK_SPLIT:
-      case CMD_MASK_POP:
-      case CMD_PERSPECTIVE_PUSH:
-      case CMD_PERSPECTIVE_POP:
-        break;
-      default:
-        return 1;
-    }
-  }
-  return 0;
-}
-
-/** key_range for a chunk whose unpinnable commands are canvases: each canvas command's hash
- *  carries the canvas's generation, which moves whenever its pixels do, so the chunk's picture
- *  can be kept until the canvas is drawn into again. Answers 0 for a video or an unknown canvas,
- *  whose pixels the commands don't pin down. */
-static int scene_key_range_canvas(uint64_t *out, CmdList *l, size_t first, size_t count,
-                                  int depth) {
-  uint64_t h = *out;
-  for (size_t i = 0; i < count; i++) {
-    const Cmd *cmd = &l->cmds[first + i];
-    if (cmd->kind == CMD_VIDEO) return 0;
-    if (cmd->kind == CMD_CANVAS) {
-      Canvas *cv = canvas_at(cmd->image);
-      if (cv == NULL || cv->ctx == NULL) return 0;
-      h = key_cmd(h, cmd);
-      h = key_mix(h, (uint64_t)cv->gen);
-      continue;
-    }
-    if (cmd->kind == CMD_LAYER_REF) {
-      if (depth >= 6 || cmd->layer < 0 || cmd->layer >= g_layer_count) return 0;
-      CmdList *inner = &g_layers[cmd->layer].list;
-      h = key_mix(h, 0x6c62272e07bb0142ull);
-      if (!scene_key_range_canvas(&h, inner, 0, inner->count, depth + 1)) return 0;
-      continue;
-    }
-    h = key_cmd(h, cmd);
-  }
-  *out = h;
-  return 1;
-}
-
-/** The key of a chunk that holds canvases: the same state chunk_key hashes, with each canvas's
- *  generation standing in for pixels that change without a command. Answers 0 when the chunk
- *  can't be pinned down this way (a video, a canvas with no context). */
-static uint64_t scene_canvas_key(const CompWalkChunk *c, int pw, int ph) {
-  if (c->count <= 0 || c->list_id >= g_layer_count) return 0;
-  CmdList *l = c->list_id < 0 ? &g_root : &g_layers[c->list_id].list;
-  if ((size_t)(c->first + c->count) > l->count) return 0;
-  uint64_t h = 0x243f6a8885a308d3ull;
-  h = key_mix(h, (uint64_t)g_raster_epoch);
-  h = key_mix(h, (uint64_t)(c->list_id < 0) | ((uint64_t)(uint32_t)c->full << 2) |
-                     ((uint64_t)(uint32_t)c->transforms << 8) |
-                     ((uint64_t)(uint32_t)c->mask_role << 24) |
-                     ((uint64_t)(uint32_t)c->mask_id << 32));
-  h = key_mix(h, (uint64_t)(uint32_t)pw | ((uint64_t)(uint32_t)ph << 32));
-  for (int i = 0; i < 16; i++) h = key_double(h, c->m.m[i]);
-  h = key_double(h, c->bx);
-  h = key_double(h, c->by);
-  h = key_double(h, c->bw);
-  h = key_double(h, c->bh);
-  h = key_mix(h, (uint64_t)c->clip_count);
-  for (int k = 0; k < c->clip_count; k++) {
-    h = key_double(h, c->clips[k].x);
-    h = key_double(h, c->clips[k].y);
-    h = key_double(h, c->clips[k].w);
-    h = key_double(h, c->clips[k].h);
-    h = key_double(h, c->clips[k].r);
-  }
-  if (!scene_key_range_canvas(&h, l, (size_t)c->first, (size_t)c->count, 0)) return 0;
-  return h == 0 ? 1 : h;
-}
-
-/** Removes the draw a raster that painted nothing left in paint order; the chunk then draws
- *  nothing, as the replay of it would. `idx` is in increasing order. */
-static void scene_drop_draws(GpuScene *s, const int *idx, int n) {
-  if (n <= 0) return;
-  int w = 0, k = 0;
-  for (int r = 0; r < s->draw_count; r++) {
-    while (k < n && idx[k] < r) k++;
-    if (k < n && idx[k] == r) {
-      k++;
-      continue;
-    }
-    if (w != r) s->draws[w] = s->draws[r];
-    w++;
-  }
-  s->draw_count = w;
-}
-
-/** Runs the frame's fallback rasters together on the compositor's raster pool, then gives each
- *  picture to the image quad that was left for it. A chunk whose raster paints nothing (a clip
- *  that cut everything away, say) loses its draw, as the replay would paint nothing there.
- *  Answers 1 when every picture landed. */
-static int scene_install_rasters(GpuScene *s, GpuMetal *gpu) {
-  if (g_job_count == 0) return 1;
-  start_raster_jobs();
-  wait_raster_jobs();
-  static int drops[COMP_MAX_LAYERS];
-  int ndrops = 0, ok = 1;
-  for (int j = 0; j < g_job_count; j++) {
-    RasterJob *r = &g_jobs[j];
-    unsigned char *rgba = r->rgba;
-    r->rgba = NULL;
-    if (rgba == NULL || r->w <= 0 || r->h <= 0) {
-      free(rgba);
-      drops[ndrops++] = g_scene_job_draw[j];
-      continue;
-    }
-    int tex = gpu_metal_fallback_texture(gpu, r->key, rgba, r->w, r->h, r->x, r->y);
-    free(rgba);
-    if (tex < 0 || r->entry < 0 || r->entry >= s->image_count) {
-      ok = 0;
-      break;
-    }
-    GpuImage *im = &s->images[r->entry];
-    im->texture_id = (gpu_u32)tex;
-    im->dst_box[0] = (float)(r->x / s->scale);
-    im->dst_box[1] = (float)(r->y / s->scale);
-    im->dst_box[2] = (float)(r->w / s->scale);
-    im->dst_box[3] = (float)(r->h / s->scale);
-    scene_fallback_span(s, &r->chunk, r->key, (CompRect){r->x, r->y, r->w, r->h});
-  }
-  for (int k = 0; k < g_job_count; k++) {
-    free(g_jobs[k].rgba);
-    g_jobs[k].rgba = NULL;
-  }
-  g_job_count = 0;
-  scene_drop_draws(s, drops, ndrops);
-  return ok;
-}
-
-/** Rasters a chunk with CoreGraphics and adds it as a cached image quad. Answers 1 when the span
- *  was added (or painted nothing), 0 when the frame must use the existing replay. */
-static int scene_chunk_fallback(GpuScene *s, GpuMetal *gpu, const CompWalkChunk *c, int pw, int ph) {
-  if (gpu == NULL) return 0;
-  CmdList *list = c->list_id < 0 ? &g_root
-                                : (c->list_id < g_layer_count ? &g_layers[c->list_id].list : NULL);
-  if (list == NULL || (size_t)c->first >= list->count) return 0;
-  if (!scene_range_paints(list, (size_t)c->first, (size_t)c->count)) return 1;
-  CompRect region = chunk_region(c, &c->m, pw, ph);
-  if (region.w <= 0 || region.h <= 0) return 1;
-  uint64_t key = chunk_key(c, 0, &c->m, pw, ph);
-  // A chunk whose pixels its commands don't pin down (a canvas, a video): a canvas in an opacity
-  // group or a transform still draws from its own texture; anything else keys on the canvases'
-  // generations, so a still canvas is kept across frames and only a redrawn one rasters again;
-  // a video or an unkeyable run rasters for this frame only. Either way the frame joins the GPU
-  // scene instead of falling back whole.
-  if (key == 0) {
-    if (scene_chunk_media(s, gpu, c, pw, ph)) return 1;
-    key = scene_canvas_key(c, pw, ph);
-    if (key == 0) return scene_chunk_transient(s, c, pw, ph);
-  }
-  int x = 0, y = 0, w = 0, h = 0;
-  int tex = gpu_metal_fallback_lookup(gpu, key, &x, &y, &w, &h);
-  if (tex < 0) {
-    // Only a cache miss pays the CoreGraphics raster; unchanged content draws its kept texture.
-    return scene_chunk_raster(s, c, region, key);
-  }
-  gpu_scene_image(s, x, y, w, h, tex, c->alpha);
-  scene_fallback_span(s, c, key, (CompRect){x, y, w, h});
-  return 1;
-}
-
-int gpu_scene_build(GpuScene *s, GpuMetal *gpu, double scale, int pw, int ph, uint32_t background) {
+int gpu_scene_build(GpuScene *s, GpuRasterDevice *dev, const GpuHostHooks *hooks, double scale,
+                    int pw, int ph, uint32_t background) {
+  g_hooks = hooks;
+  g_device = dev;
   g_group_bytes = 0;
   g_scene_seq++;
   gpu_scene_reset(s);
@@ -2209,18 +1956,14 @@ int gpu_scene_build(GpuScene *s, GpuMetal *gpu, double scale, int pw, int ph, ui
 
   if (!g_gpu_atlas_ready) {
     gpu_atlas_init(&g_gpu_atlas);
-    g_gpu_text_fonts = gpu_text_fonts_create();
-    if (g_gpu_text_fonts != NULL) {
-      g_gpu_text_raster = gpu_text_rasterizer(g_gpu_text_fonts);
-      g_gpu_atlas_ready = 1;
-    }
+    g_gpu_atlas_ready = 1;
   }
   // The triple buffer guarantees the GPU has finished the frames at or below N - 3, so a page
   // that frame last used can be reset.
-  uint64_t seq = gpu != NULL ? gpu_metal_frame_seq(gpu) : ++g_gpu_atlas_seq;
+  uint64_t seq = dev != NULL ? dev->ops->frame_seq(dev->impl) : ++g_gpu_atlas_seq;
   gpu_atlas_begin_frame(&g_gpu_atlas, seq);
   gpu_atlas_completed(&g_gpu_atlas, seq > GPU_RING_SLOTS ? seq - GPU_RING_SLOTS : 0);
-  g_gpu_text_on = g_gpu_atlas_ready && (gpu == NULL || gpu_metal_glyphs_available(gpu));
+  g_gpu_text_on = g_gpu_atlas_ready && (dev == NULL || dev->ops->glyphs_available(dev->impl));
 
   // Slot 0: the uniform device scale. A fallback image stores its device-space box in this slot's
   // local units, so the same scale maps it back to exactly those device pixels.
@@ -2245,31 +1988,50 @@ int gpu_scene_build(GpuScene *s, GpuMetal *gpu, double scale, int pw, int ph, ui
   // A page the nested walk can't split (an opacity group over several chunks, a filter group)
   // still gives a paint-ordered chunk list from the grouped walk; chunks holding state replay
   // through the fallback bridge, and the rest can use GPU primitives.
-  if (!comp_walk_nested(&METAL_CHUNK_SOURCE, NULL, scale, &walk) &&
-      !(compositor_grouped_fallback() &&
-        comp_walk_grouped(&METAL_CHUNK_SOURCE, NULL, scale, &walk))) return 0;
+  const GpuCmdSource *src = hooks != NULL && hooks->chunk_source != NULL
+                                ? hooks->chunk_source(hooks->ctx)
+                                : NULL;
+  if (src == NULL) return 0;
+  // The source's context belongs to its walk callbacks as well as to its command callbacks: a
+  // host that reads its display list through it gets NULL here if it is not passed on.
+  int nested_walk = comp_walk_nested(&src->walk, src->ctx, scale, &walk);
+  if (!nested_walk && gpu_raster_stats()) {
+    fprintf(stderr, "native: gpu_raster_decline: walk=grouped\n");
+  }
+  if (!nested_walk && !(compositor_grouped_fallback() &&
+                        comp_walk_grouped(&src->walk, src->ctx, scale, &walk))) return 0;
   int ok = 1;
   for (int i = 0; i < walk.count; i++) {
     const CompWalkChunk *c = &walk.chunks[i];
     if (c->count <= 0) continue;
-    if (scene_chunk_gpu(s, gpu, c, pw, ph)) continue;
-    if (!scene_chunk_fallback(s, gpu, c, pw, ph)) {
+    if (scene_chunk_gpu(s, c, pw, ph)) continue;
+    if (gpu_raster_stats()) {
+      fprintf(stderr, "native: gpu_raster_decline: list=%d first=%d reason=%s kind=%d\n",
+              c->list_id, c->first, g_scene_decline_reason != NULL ? g_scene_decline_reason : "replay",
+              g_scene_decline_kind);
+    }
+    if (hooks == NULL || hooks->fallback_raster_batch == NULL ||
+        !hooks->fallback_raster_batch(hooks->ctx, s, dev, c, pw, ph)) {
       ok = 0;
       break;
     }
   }
-  // A frame that gave up after queueing rasters discards them, so the compositor's own batch
-  // later in the frame starts from an empty list.
   if (!ok) {
-    g_job_count = 0;
+    if (hooks != NULL && hooks->fallback_cancel != NULL) hooks->fallback_cancel(hooks->ctx, s);
+    g_hooks = NULL;
+    g_device = NULL;
     return 0;
   }
-  if (!scene_install_rasters(s, gpu)) return 0;
+  int flushed = hooks == NULL || hooks->fallback_flush == NULL ||
+                hooks->fallback_flush(hooks->ctx, s, dev);
+  g_hooks = NULL;
+  g_device = NULL;
+  if (!flushed) return 0;
   // A test hook for the cancellation paths: a frame that fails after its fallback rasters landed
   // (an atlas upload or the draw can do that). The textures are cached before the cancel, which
   // must give them back.
-  if (gpu != NULL && getenv("NATIVE_GPU_RASTER_FAIL_AFTER_INSTALL") != NULL) return 0;
-  if (gpu != NULL) {
+  if (dev != NULL && getenv("NATIVE_GPU_RASTER_FAIL_AFTER_INSTALL") != NULL) return 0;
+  if (dev != NULL) {
     for (int kind = 0; kind < 2; kind++) {
       int px = gpu_atlas_pixel_size(kind);
       for (int page = 0; page < 8; page++) {
@@ -2277,115 +2039,13 @@ int gpu_scene_build(GpuScene *s, GpuMetal *gpu, double scale, int pw, int ph, ui
         const uint8_t *pixels = NULL;
         size_t stride = 0;
         if (!gpu_atlas_take_upload(&g_gpu_atlas, kind, page, &rect, &pixels, &stride)) continue;
-        const uint8_t *src = pixels + (size_t)rect.y * stride + (size_t)rect.x * (size_t)px;
-        if (!gpu_metal_atlas_upload(gpu, kind, page, rect.x, rect.y, rect.w, rect.h, src,
-                                    (int)stride)) {
-          return 0;
-        }
-      }
-    }
-  }
-  if (gpu != NULL) {
-    for (int kind = 0; kind < 2; kind++) {
-      int px = gpu_atlas_pixel_size(kind);
-      for (int page = 0; page < 8; page++) {
-        GpuAtlasRect rect;
-        const uint8_t *pixels = NULL;
-        size_t stride = 0;
-        if (!gpu_atlas_take_upload(&g_gpu_atlas, kind, page, &rect, &pixels, &stride)) continue;
-        const uint8_t *src = pixels + (size_t)rect.y * stride + (size_t)rect.x * (size_t)px;
-        if (!gpu_metal_atlas_upload(gpu, kind, page, rect.x, rect.y, rect.w, rect.h, src,
-                                    (int)stride)) {
+        const uint8_t *src_px = pixels + (size_t)rect.y * stride + (size_t)rect.x * (size_t)px;
+        if (!dev->ops->atlas_upload(dev->impl, kind, page, rect.x, rect.y, rect.w, rect.h,
+                                    src_px, (int)stride)) {
           return 0;
         }
       }
     }
   }
   return 1;
-}
-
-/** The fallback cache's size after a frame that cancelled, for the cancel path's tests. */
-static void print_gpu_cache_stats(const char *why) {
-  int entries = 0;
-  size_t bytes = 0;
-  gpu_metal_fallback_stats(g_gpu_metal, &entries, &bytes);
-  fprintf(stderr, "native: gpu_raster_%s: rasters=%lu fallback_entries=%d fallback_bytes=%zu\n",
-          why, g_gpu_scene_rasters, entries, bytes);
-}
-
-int gpu_raster_frame(int target, double scale, int pw, int ph) {
-  if (!gpu_raster_on() || pw <= 0 || ph <= 0) return 0;
-  CompBackend *b = window_backend();
-  if (b == NULL) return 0;
-  if (g_gpu_metal == NULL) {
-    g_gpu_metal = gpu_metal_create(b, (__bridge void *)g_metal_layer);
-    if (g_gpu_metal != NULL) atexit(gpu_raster_shutdown);
-  }
-  if (g_gpu_metal == NULL) return 0;
-  g_gpu_scene_rasters = 0;
-  // Begin the frame first: the scene build touches fallback textures, whose LRU stamps carry the
-  // current frame number.
-  if (!gpu_metal_begin_frame(g_gpu_metal)) return 0;
-  gpu_metal_fallback_begin_frame(g_gpu_metal);
-  if (!gpu_scene_build(&g_gpu_scene, g_gpu_metal, scale, pw, ph, g_background)) {
-    gpu_metal_cancel_frame(g_gpu_metal);
-    if (gpu_raster_stats()) print_gpu_cache_stats("cancel");
-    return 0;
-  }
-  if (!gpu_metal_draw_scene(g_gpu_metal, &g_gpu_scene, target, pw, ph)) {
-    gpu_metal_cancel_frame(g_gpu_metal);
-    if (gpu_raster_stats()) print_gpu_cache_stats("cancel");
-    return 0;
-  }
-  gpu_metal_end_frame(g_gpu_metal);
-  gpu_metal_fallback_end_frame(g_gpu_metal);
-  if (gpu_raster_stats()) {
-    int entries = 0;
-    size_t bytes = 0;
-    gpu_metal_fallback_stats(g_gpu_metal, &entries, &bytes);
-    fprintf(stderr, "native: gpu_raster_scene: fallbacks=%d rasters=%lu fallback_entries=%d fallback_bytes=%zu group_kb=%zu\n",
-            g_gpu_scene.fallback_count, g_gpu_scene_rasters, entries, bytes,
-            (g_group_bytes + 1023u) / 1024u);
-  }
-  return 1;
-}
-
-/** Waits until a GPU raster frame still sampling `tex` has completed, so the host can write that
- *  texture again (a canvas's next present or upload, or a texture it is about to destroy). The
- *  raster frames record their tracked reads in GpuMetal, apart from the compositor backend's
- *  own waits, so the canvas paths call this as well as mt_tex_wait_idle. */
-static void gpu_raster_wait_texture(int tex) {
-  if (g_gpu_metal != NULL && tex >= 0) gpu_metal_wait_texture(g_gpu_metal, tex);
-}
-
-int gpu_raster_frame_stage(void *texture, double scale, int pw, int ph) {
-  if (!gpu_raster_on() || texture == NULL || pw <= 0 || ph <= 0) return 0;
-  CompBackend *b = window_backend();
-  if (b == NULL) return 0;
-  if (g_gpu_metal == NULL) {
-    g_gpu_metal = gpu_metal_create(b, (__bridge void *)g_metal_layer);
-    if (g_gpu_metal != NULL) atexit(gpu_raster_shutdown);
-  }
-  if (g_gpu_metal == NULL) return 0;
-  gpu_metal_set_stage_texture(g_gpu_metal, texture);
-  return gpu_raster_frame(-1, scale, pw, ph);
-}
-
-void gpu_raster_shutdown(void) {
-  if (g_gpu_metal != NULL) {
-    gpu_metal_destroy(g_gpu_metal);
-    g_gpu_metal = NULL;
-  }
-  gpu_scene_destroy(&g_gpu_scene);
-  if (g_gpu_atlas_ready) {
-    gpu_atlas_free(&g_gpu_atlas);
-    if (g_gpu_text_fonts != NULL) gpu_text_fonts_destroy(g_gpu_text_fonts);
-    g_gpu_text_fonts = NULL;
-    g_gpu_atlas_ready = 0;
-  }
-}
-
-int gpu_raster_readback(int target, unsigned char *out, int stride) {
-  if (g_gpu_metal == NULL) return 0;
-  return gpu_metal_readback(g_gpu_metal, target, out, stride);
 }

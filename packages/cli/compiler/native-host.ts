@@ -349,9 +349,10 @@ export function prepareMetalShaders(hostDir: string, buildDir: string,
   const source = inlineLocalIncludes(readFileSync(shaderPath, "utf8"), join(hostDir, "compositor"));
   const helperPath = join(hostDir, "compositor", "capture-shaders.m");
   const helperSource = readFileSync(helperPath, "utf8");
-  // The helper archives the pipelines shader_manifest.h names, so a change to the manifest is a
-  // change to what the build captures.
-  const manifestSource = readFileSync(join(hostDir, "compositor", "shader_manifest.h"), "utf8");
+  // The helper archives the pipelines shader_manifest.h names, so a change to the manifest (or to
+  // the Metal descriptor built from it) is a change to what the build captures.
+  const manifestSource = readFileSync(join(hostDir, "compositor", "shader_manifest.h"), "utf8") +
+    "\0" + readFileSync(join(hostDir, "compositor", "shader_manifest_metal.h"), "utf8");
   const headerPath = join(buildDir, METAL_SHADER_HEADER);
   const metallibPath = join(buildDir, "native-metal-shaders.metallib");
   const keyPath = headerPath + ".key";

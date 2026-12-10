@@ -29,6 +29,10 @@ typedef struct GpuMetal GpuMetal;
 GpuMetal *gpu_metal_create(CompBackend *backend, void *layer);
 void gpu_metal_destroy(GpuMetal *m);
 
+/** The Metal rasterizer as the backend-neutral device the scene builder draws through
+ *  (compositor/gpu_device.h). The device borrows `m`: its lifetime is the caller's. */
+GpuRasterDevice *gpu_metal_device(GpuMetal *m);
+
 /** The frame ring: waits for a slot, resets its bump cursor and makes it current. */
 int gpu_metal_begin_frame(GpuMetal *m);
 /** Draws a built scene into `target` (a backend texture id, or -1 for the layer's drawable). */
