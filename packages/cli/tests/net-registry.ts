@@ -8,7 +8,8 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { programReachesGlobalsDynamically } from "../compiler/build.ts";
+import { programCreatesMedia, programReachesGlobalsDynamically } from "../compiler/build.ts";
+import { isLocalMediaSource } from "../runtime/media-source.ts";
 
 const PAGE = `<!doctype html>
 <html><head><title>Registry</title></head><body><script src="app.ts"></script></body></html>`;
@@ -28,6 +29,11 @@ const cases: [string, string, boolean][] = [
   ["eval", `eval("1");\n`, true],
   ["new Function", `new Function("return 1")();\n`, true],
   ["typeof fetch", `console.log(typeof fetch);\n`, false],
+  ["optional chaining", `const f = (window as any)?.[key];\n`, true],
+  ["parenthesized window", `const f = (window)[key];\n`, true],
+  ["an alias of window", `const root = window;\nconst f = root[key];\n`, true],
+  ["an alias of an alias", `const root = globalThis;\nconst again = root;\nconst f = again[key];\n`, true],
+  ["a plain array index", `const xs = [1, 2];\nconsole.log(xs[0]);\n`, false],
   ["a plain page", `document.title = "x";\n`, false],
 ];
 for (const [name, body, expected] of cases) {
@@ -36,6 +42,23 @@ for (const [name, body, expected] of cases) {
   writeFileSync(join(dir, "app.ts"), body);
   check(`the scan sees ${name} as ${expected ? "dynamic" : "static"}`, programReachesGlobalsDynamically(dir) === expected);
 }
+const mediaCases: [string, string, boolean][] = [
+  ["createElement(video)", `document.createElement("video");\n`, true],
+  ["createElement(`audio`)", "document.createElement(`audio`);\n", true],
+  ["new Audio()", `new Audio();\n`, true],
+  ["createElement(div)", `document.createElement("div");\n`, false],
+];
+for (const [name, body, expected] of mediaCases) {
+  const dir = join(scan, `media-${name.replace(/[^a-z]+/gi, "-")}`);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "app.ts"), body);
+  check(`the scan sees ${name} as ${expected ? "creating media" : "not creating media"}`, programCreatesMedia(dir) === expected);
+}
+check("a local media source is a file", isLocalMediaSource("clip.mp4") && isLocalMediaSource("/media/x.mp4")
+  && isLocalMediaSource("file:///tmp/x.mp4") && isLocalMediaSource("C:\\clips\\x.mp4"));
+check("every other scheme is refused", !isLocalMediaSource("data:video/mp4;base64,AA")
+  && !isLocalMediaSource("http://127.0.0.1/x.mp4") && !isLocalMediaSource("https://x/y.mp4")
+  && !isLocalMediaSource("concat:http://127.0.0.1/x") && !isLocalMediaSource("rtmp://x/y") && !isLocalMediaSource(""));
 const dir = mkdtempSync(join(tmpdir(), "native-net-registry-"));
 let builds = 0;
 function app(name: string, script: string, extra?: (root: string) => void): string {
@@ -94,6 +117,23 @@ log("dep " + has);
   writeFileSync(join(pkg, "index.js"), `export const has = typeof fetch === "function" ? "yes" : "no";\n`);
 });
 check("a dependency's typeof fetch sees it", run(dep).includes("dep yes"));
+
+// --- An app that creates a media element from script links the loader, and a video source
+// outside the app is refused before the platform's media stack can open it.
+const createdMedia = app("created-media", `
+const log = (s: string): void => { console.log(s); };
+const video = document.createElement("video");
+video.onerror = () => log("video rejected");
+video.onloadeddata = () => log("video loaded");
+video.src = "concat:http://127.0.0.1/x";
+document.body.appendChild(video);
+const audio = new Audio();
+log("audio " + (typeof audio));
+`);
+const createdOut = run(createdMedia);
+check("a script-created video rejects a non-file source", createdOut.includes("video rejected") && !createdOut.includes("video loaded"), createdOut.join(" | "));
+const hasFetchEarly = (path: string): boolean => readFileSync(path).includes(Buffer.from("Failed to fetch"));
+check("a page that creates media links the fetch module", hasFetchEarly(createdMedia));
 
 // --- An app that names nothing drops the network stack: no fetch module in its binary.
 const plain = app("plain", `document.title = "plain";\n`);

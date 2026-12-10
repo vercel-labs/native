@@ -12,6 +12,7 @@ import type { AudioBufferSourceNode } from "./audio/sources.ts";
 import type { GainNode } from "./audio/effects.ts";
 import { Event, HTMLMediaElement, HTMLVideoElement, invalidatePaint, setMediaDelegate, setMediaRouteHook } from "./dom.ts";
 import { networkValue } from "./net-registry.ts";
+import { isLocalMediaSource } from "./media-source.ts";
 import {
   hostVideoClose, hostVideoDuration, hostVideoHeight, hostVideoOpen, hostVideoPause, hostVideoPlay,
   hostVideoReady, hostVideoSeek, hostVideoSetMuted, hostVideoSetRate, hostVideoSetVolume, hostVideoTime,
@@ -186,7 +187,9 @@ function loadVideo(el: HTMLVideoElement): void {
   el.networkState = 2;
   fire(el, "loadstart");
   const path = assetPath(src);
-  if (path === "" || /^data:/i.test(src) || /^https?:/i.test(src)) {
+  // A video is opened by the platform's media stack, which can speak network protocols: only a
+  // local file is ever handed to it, whether or not fetch is part of this program.
+  if (path === "" || !isLocalMediaSource(src)) {
     videoError(el, "the video source isn't a file in the app");
     return;
   }

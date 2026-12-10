@@ -2348,37 +2348,91 @@ export function openApp(input: string, bundled = false): AppBuild {
 }
 
 
+/** The source files of the build: the app's copies, a package's copies, and the generated handler
+ *  and inline scripts. Declarations are skipped: they describe no runtime access. */
+function programTexts(srcDir: string, out: string[] = []): string[] {
+  let entries;
+  try {
+    entries = readdirSync(srcDir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const entry of entries) {
+    const path = join(srcDir, entry.name);
+    if (entry.isDirectory()) {
+      programTexts(path, out);
+      continue;
+    }
+    if (entry.name.startsWith(".")) continue; // generated metadata, not a script
+    if (/\.d\.[cm]?ts$/.test(entry.name) || entry.name === "package.json") continue;
+    if (!/\.(?:[cm]?[jt]sx?|json)$/.test(entry.name)) continue;
+    try {
+      out.push(readFileSync(path, "utf8"));
+    } catch {
+      // A file that vanished contributes nothing.
+    }
+  }
+  return out;
+}
+
+/** An identifier a script uses where a global object could appear: a variable assigned
+ *  `window`/`globalThis`/`self`/`document`, or one of those aliases. */
+function globalAliases(texts: readonly string[]): string[] {
+  const names = new Set<string>();
+  const direct = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=\s*(?:window|globalThis|self|document)\b/g;
+  for (const text of texts) {
+    for (const match of text.matchAll(direct)) names.add(match[1]);
+  }
+  // An alias of an alias is an alias too: `const r = root` after `const root = window`.
+  let grew = true;
+  while (grew) {
+    grew = false;
+    const list = [...names].join("|");
+    if (list === "") break;
+    const indirect = new RegExp(`\\b([A-Za-z_$][\\w$]*)\\s*=\\s*(?:${list})\\b`, "g");
+    for (const text of texts) {
+      for (const match of text.matchAll(indirect)) {
+        if (!names.has(match[1])) {
+          names.add(match[1]);
+          grew = true;
+        }
+      }
+    }
+  }
+  return [...names].filter((name) => !["window", "globalThis", "self", "document"].includes(name));
+}
+
 /** Whether the program could reach a global in a way a name scan can't see: a computed property
- *  access on a global object (`window[name]`), a feature test with `in`, or generated code
+ *  access on a global object — through optional chaining, parentheses, a type assertion, or a
+ *  variable holding one (`const root = window`) — a feature test with `in`, or generated code
  *  (`eval`, `Function`). Such a program links every network API, so code that works in Chrome —
  *  where they are always present — never sees `undefined`. Exported for the test that builds one
  *  program of each shape. */
 export function programReachesGlobalsDynamically(srcDir: string): boolean {
-  const dynamic = /(?:window|globalThis|self|document)\s*(?:as\s+[^)\]\n]+\s*\)\s*)?\[|\beval\s*\(|\bFunction\s*\(|\bin\s+(?:window|globalThis|self)\b/;
-  const walk = (dir: string): boolean => {
-    let entries;
-    try {
-      entries = readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return false;
-    }
-    for (const entry of entries) {
-      const path = join(dir, entry.name);
-      if (entry.isDirectory()) {
-        if (walk(path)) return true;
-        continue;
-      }
-      if (/\.d\.[cm]?ts$/.test(entry.name) || entry.name === "package.json") continue;
-      if (!/\.(?:[cm]?[jt]sx?|json)$/.test(entry.name)) continue;
-      try {
-        if (dynamic.test(readFileSync(path, "utf8"))) return true;
-      } catch {
-        // A file that vanished contributes nothing.
-      }
-    }
-    return false;
-  };
-  return walk(srcDir);
+  const texts = programTexts(srcDir);
+  const aliases = globalAliases(texts);
+  const globals = /(?:window|globalThis|self|document)\s*(?:as\s+[^)\]\n]+)?\s*\)?\s*(?:\?\.)?\s*\[/;
+  const aliasAccess = aliases.length === 0 ? null
+    : new RegExp(`(?:^|[^.\\w$])(?:${aliases.map((name) => name.replace(/[$]/g, "\\$&")).join("|")})\\s*(?:\\?\\.)?\\s*\\[`);
+  const generated = /\b(?:eval|Function)\s*\(/;
+  const inTest = aliases.length === 0
+    ? /\bin\s+(?:window|globalThis|self|document)\b/
+    : new RegExp(`\\bin\\s+(?:window|globalThis|self|document|${aliases.join("|")})\\b`);
+  for (const text of texts) {
+    if (globals.test(text) || generated.test(text) || inTest.test(text)) return true;
+    if (aliasAccess !== null && aliasAccess.test(text)) return true;
+  }
+  return false;
+}
+
+/** Whether a script creates an audio or video element, which loads its source through fetch (a
+ *  bundled clip has no other reader) and so links the network APIs even when it names none. */
+export function programCreatesMedia(srcDir: string): boolean {
+  const creates = /\.createElement(?:NS)?\s*\([^)]*?["'`](?:audio|video)["'`]|\bnew\s+Audio\s*\(/;
+  for (const text of programTexts(srcDir)) {
+    if (creates.test(text)) return true;
+  }
+  return false;
 }
 
 /** What a scriptc run printed and how it ended. */
@@ -2763,7 +2817,9 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   // a page links the network APIs even when none of its scripts names one; without fetch there
   // would be no file reader for a bundled clip. A program that could reach the APIs in a way the
   // name scan can't see links them too, so code that works in Chrome never sees `undefined`.
-  const allNetwork = /<(?:audio|video)\b/i.test(readFileSync(built.htmlPath, "utf8")) || programReachesGlobalsDynamically(srcOut);
+  const allNetwork = /<(?:audio|video)\b/i.test(readFileSync(built.htmlPath, "utf8"))
+    || programCreatesMedia(srcOut)
+    || programReachesGlobalsDynamically(srcOut);
   writeBuildFile(buildDir, join(buildDir, "entry.ts"), [
     "// Generated by native.",
     // The web Worker members the runtime adds to the worker_threads class, for the page's types.
