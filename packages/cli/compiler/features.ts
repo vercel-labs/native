@@ -771,23 +771,6 @@ function identifierAt(code: string, name: string): number[] {
   return out;
 }
 
-/** Whether a use of a variable only reads text from it (`.textContent`, `.title`, ...). A node
- *  handed on any other way may be adopted into the live document. */
-function textReadOnly(code: string, at: number, name: string): boolean {
-  let i = at + name.length;
-  let safe = false;
-  for (;;) {
-    let j = i;
-    while (j < code.length && /\s/.test(code[j]!)) j++;
-    if (code[j] !== ".") break;
-    const member = /^\.\s*([A-Za-z_$][\w$]*)/.exec(code.slice(j));
-    if (member === null) return false;
-    safe = ["textContent", "innerText", "title", "nodeType", "nodeName"].includes(member[1]!);
-    i = j + member[0].length;
-  }
-  return safe;
-}
-
 /** One declaration of a variable that holds a value whose flow the scan follows. */
 interface Decl {
   name: string;
@@ -809,7 +792,8 @@ function assignmentBinding(code: string, callIndex: number): Decl | null {
   const decl = /(?:^|[\s;{])(export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=/.exec(prefix);
   if (decl === null) return null;
   const rest = prefix.slice(decl.index + decl[0].length);
-  if (!/^[()\[\]\w$.\s]*$/.test(rest)) return null;
+  // The call must be the whole initializer, apart from the parser expression that reaches it.
+  if (!/^\s*(?:new\s+DOMParser\s*\(\s*\)|[A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)*\s*\.)?$/.test(rest)) return null;
   const name = decl[2]!;
   const keyword = /(?:const|let|var)\s+/.exec(decl[0]);
   const at = start + decl.index + (keyword === null ? 0 : keyword.index + keyword[0].length);
@@ -837,13 +821,130 @@ function declaredTemplates(text: string, code: string, templateIds: ReadonlySet<
   return out;
 }
 
-/** Whether a followed value escapes in a way other than reading text out of it: adopted,
- *  imported, appended, passed on, returned or exported. */
-function escapes(code: string, decl: Decl, excluded: ReadonlySet<number>): boolean {
-  if (decl.exported) return true;
-  for (const at of identifierAt(code, decl.name)) {
-    if (excluded.has(at)) continue;
-    if (!textReadOnly(code, at, decl.name)) return true;
+/** The variable a value at `at` is assigned to, when the value starts its initializer. */
+function aliasTarget(code: string, at: number): Decl | null {
+  let start = at;
+  while (start > 0) {
+    const c = code[start - 1];
+    if (c === ";" || c === "{" || c === "}") break;
+    start--;
+  }
+  const prefix = code.slice(start, at);
+  const decl = /(?:^|[\s;{])(export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*$/.exec(prefix);
+  if (decl !== null) {
+    const keyword = /(?:const|let|var)\s+/.exec(decl[0])!;
+    return { name: decl[2]!, at: start + decl.index + keyword.index + keyword[0].length, exported: decl[1] !== undefined };
+  }
+  const assign = /(?:^|[\s;{])([A-Za-z_$][\w$]*)\s*=\s*$/.exec(prefix);
+  if (assign !== null) return { name: assign[1]!, at: start + assign.index + assign[0].lastIndexOf(assign[1]!), exported: false };
+  return null;
+}
+
+/** What a chain from a value produces: a read string, a node, or a flow this scan cannot
+ *  follow. Only a read chain is inert on its own. */
+interface Chain {
+  kind: "read" | "node" | "escape";
+  end: number;
+  alias: Decl | null;
+}
+
+const QUERY_MEMBERS = new Set(["querySelector", "querySelectorAll", "getElementsByTagName", "getElementsByClassName", "getElementById"]);
+const NODE_MEMBERS = new Set([
+  "body", "documentElement", "head", "firstElementChild", "lastElementChild", "firstChild", "lastChild",
+  "nextSibling", "previousSibling", "parentNode", "parentElement", "children", "childNodes", "content",
+  "ownerDocument", "activeElement", "forms", "elements", "options", "rows", "cells", "tBodies", "tHead", "tFoot",
+]);
+const READ_MEMBERS = new Set([
+  "attributes", "textContent", "innerText", "title", "nodeType", "nodeName", "childElementCount", "length",
+  "tagName", "localName", "namespaceURI", "id", "className", "value", "checked", "selectedIndex", "href", "src", "alt",
+]);
+const READ_CALLS = new Set([
+  "trim", "toLowerCase", "toUpperCase", "slice", "substring", "includes", "startsWith", "endsWith", "indexOf",
+  "charAt", "padStart", "padEnd", "concat", "replace", "replaceAll", "split", "toString", "valueOf", "getAttribute",
+  "hasAttribute", "getAttributeNames",
+]);
+
+/** Walks the member chain that starts at a value, and records the variable it initializes. */
+function chainAt(code: string, at: number, name: string): Chain {
+  const alias = aliasTarget(code, at);
+  let i = at + name.length;
+  let kind: "read" | "node" = "node";
+  for (;;) {
+    let j = i;
+    while (j < code.length && /\s/.test(code[j]!)) j++;
+    if (code[j] === "[") {
+      i = skipBalanced(code, j);
+      kind = "node";
+      continue;
+    }
+    if (code[j] !== ".") break;
+    const member = /^\.\s*([A-Za-z_$][\w$]*)/.exec(code.slice(j));
+    if (member === null) return { kind: "escape", end: i, alias };
+    const prop = member[1]!;
+    j += member[0].length;
+    let p = j;
+    while (p < code.length && /\s/.test(code[p]!)) p++;
+    if (code[p] === "(") {
+      if (QUERY_MEMBERS.has(prop)) {
+        i = skipBalanced(code, p);
+        kind = "node";
+        continue;
+      }
+      if (READ_CALLS.has(prop)) {
+        i = skipBalanced(code, p);
+        kind = "read";
+        continue;
+      }
+      return { kind: "escape", end: i, alias };
+    }
+    if (QUERY_MEMBERS.has(prop)) return { kind: "escape", end: i, alias };
+    if (NODE_MEMBERS.has(prop)) {
+      kind = "node";
+      i = j;
+      continue;
+    }
+    if (READ_MEMBERS.has(prop)) {
+      kind = "read";
+      i = j;
+      continue;
+    }
+    return { kind: "escape", end: i, alias };
+  }
+  return { kind, end: i, alias };
+}
+
+/** Whether a followed value escapes: adopted anywhere, imported, appended, passed on, returned,
+ *  exported, or read in a way this scan cannot follow. A query result is followed like the value
+ *  it came from. */
+function inertEscapes(code: string, initial: Decl, extra: Iterable<number> = []): boolean {
+  const queue: Decl[] = [initial];
+  const excluded = new Set<number>([initial.at, ...extra]);
+  const seen = new Set<string>([initial.name]);
+  while (queue.length > 0) {
+    const decl = queue.pop()!;
+    if (decl.exported) return true;
+    if (adoptsIdentifier(code, decl.name)) return true;
+    for (const at of identifierAt(code, decl.name)) {
+      if (excluded.has(at)) continue;
+      const chain = chainAt(code, at, decl.name);
+      if (chain.kind === "escape") return true;
+      if (chain.kind === "read") continue;
+      if (chain.alias !== null) {
+        excluded.add(at);
+        excluded.add(chain.alias.at);
+        if (chain.alias.exported) return true;
+        if (!seen.has(chain.alias.name)) {
+          seen.add(chain.alias.name);
+          queue.push(chain.alias);
+        }
+        continue;
+      }
+      let j = chain.end;
+      while (j < code.length && /\s/.test(code[j]!)) j++;
+      if (/\breturn\s*$/.test(code.slice(Math.max(0, at - 40), at))) return true;
+      if (code[j] === ";" || code[j] === "}" || j >= code.length) continue;
+      return true;
+    }
   }
   return false;
 }
@@ -885,38 +986,6 @@ function enclosingFunctionName(code: string, pos: number): string | null {
   return null;
 }
 
-/** Whether a use of a parsed document only reads from it: a query, an attribute map or text. */
-function documentReadOnly(code: string, at: number, name: string): boolean {
-  let i = at + name.length;
-  let safe = false;
-  while (i < code.length) {
-    let j = i;
-    while (j < code.length && /\s/.test(code[j]!)) j++;
-    if (code[j] === "[") {
-      i = skipBalanced(code, j);
-      safe = true;
-      continue;
-    }
-    if (code[j] !== ".") break;
-    const member = /^\.\s*([A-Za-z_$][\w$]*)/.exec(code.slice(j));
-    if (member === null) return false;
-    const prop = member[1]!;
-    j += member[0].length;
-    if (["querySelector", "querySelectorAll", "getElementsByTagName", "getElementsByClassName", "getElementById"].includes(prop)) {
-      let k = j;
-      while (k < code.length && /\s/.test(code[k]!)) k++;
-      if (code[k] !== "(") return false;
-      i = skipBalanced(code, k);
-      safe = true;
-      continue;
-    }
-    if (!["attributes", "textContent", "innerText", "title", "nodeType", "nodeName", "childElementCount"].includes(prop)) return false;
-    safe = true;
-    i = j;
-  }
-  return safe;
-}
-
 /** Whether any node-adopting call is handed the named value. */
 function adoptsIdentifier(code: string, name: string): boolean {
   const pattern = /\b(?:importNode|adoptNode|appendChild|append|prepend|replaceChildren|insertBefore|replaceWith|after|before)\s*\(/g;
@@ -939,11 +1008,7 @@ function callersReadOnly(code: string, name: string): boolean {
     found++;
     const binding = assignmentBinding(code, at);
     if (binding === null || binding.exported) return false;
-    if (adoptsIdentifier(code, binding.name)) return false;
-    for (const use of identifierAt(code, binding.name)) {
-      if (use === binding.at) continue;
-      if (!documentReadOnly(code, use, binding.name)) return false;
-    }
+    if (inertEscapes(code, binding)) return false;
   }
   return found > 0;
 }
@@ -1234,14 +1299,14 @@ function scanSource(text: string, templateIds: ReadonlySet<string> = new Set()):
   // this scan cannot follow: adopted, imported, appended or passed on. Reading text from it
   // does not.
   for (const binding of parsed) {
-    if (escapes(code, binding, new Set([binding.at]))) {
+    if (inertEscapes(code, binding)) {
       facts.fileInput = true;
       facts.dynamicTag = true;
     }
   }
   for (const decl of templates) {
     if (!templateDynamic.has(decl.name)) continue;
-    if (escapes(code, decl, templateExcluded.get(decl.name)!)) {
+    if (inertEscapes(code, decl, templateExcluded.get(decl.name)!)) {
       facts.fileInput = true;
       facts.dynamicTag = true;
     }

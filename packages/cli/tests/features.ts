@@ -220,12 +220,38 @@ ok("a returned parsed document whose caller adopts a node keeps the feature",
   scan({ app: app(`${parseDoc}\nconst doc = parseDoc(x); live.appendChild(doc.body.firstChild);`) }).fileInput);
 ok("a returned parsed document whose caller adopts a query result keeps the feature",
   scan({ app: app(`${parseDoc}\nconst doc = parseDoc(x); live.append(doc.querySelector("p"));`) }).fileInput);
+ok("a returned parsed document whose caller aliases a query result and appends it keeps the feature",
+  scan({ app: app(`${parseDoc}\nconst doc = parseDoc(x); const n = doc.querySelector("p"); live.append(n);`) }).fileInput);
+ok("a returned parsed document whose caller aliases a query result and reads it stays inert",
+  !scan({ app: app(`${parseDoc}\nconst doc = parseDoc(x); const n = doc.querySelector("p"); const t = n.textContent;`) }).fileInput);
 ok("a returned parsed document passed on by its caller keeps the feature",
   scan({ app: app(`${parseDoc}\nconst doc = parseDoc(x); handle(doc);`) }).fileInput);
 ok("a returned parsed document with no call site keeps the feature",
   scan({ app: app(parseDoc) }).fileInput);
 ok("a parsed document returned from an anonymous callback keeps the feature",
   scan({ app: app('fetch(u).then(text => { return new DOMParser().parseFromString(text, "text/html"); });') }).fileInput);
+
+// Adoption anywhere in an expression counts, including a variable initializer.
+ok("a parsed node adopted in a variable initializer keeps the feature",
+  scan({ app: app('const doc = new DOMParser().parseFromString(markup, "text/html"); const x = document.body.appendChild(doc.body.firstChild);') }).fileInput);
+ok("a parsed document adopted in a variable initializer keeps the feature",
+  scan({ app: app('const doc = new DOMParser().parseFromString(markup, "text/html"); const x = live.appendChild(doc);') }).fileInput);
+ok("a parse adopted inside its own initializer keeps the feature",
+  scan({ app: app('const x = document.body.appendChild(new DOMParser().parseFromString(markup, "text/html").body);') }).fileInput);
+
+// A query result is followed like the document it came from.
+const parsed = 'const doc = new DOMParser().parseFromString(markup, "text/html");';
+for (const [name, text, want] of [
+  ["query result aliased and appended", `${parsed}\nconst n = doc.querySelector("x"); live.append(n);`, true],
+  ["aliased query result read for text", `${parsed}\nconst n = doc.querySelector("x"); const t = n.textContent;`, false],
+  ["query result read inline", `${parsed}\nconst t = doc.querySelector("x").textContent;`, false],
+  ["query result passed on", `${parsed}\nhandle(doc.querySelector("x"));`, true],
+  ["query result cloned", `${parsed}\nconst c = doc.querySelector("x").cloneNode(true);`, true],
+  ["body alias adopted", `${parsed}\nconst b = doc.body; live.appendChild(b);`, true],
+  ["body alias read for text", `${parsed}\nconst b = doc.body; console.log(b.textContent);`, false],
+] as const) {
+  ok(`a parsed document: ${name}`, scan({ app: app(text) }).fileInput === want);
+}
 
 // A template's content is inert until adopted or appended.
 const template = (body: string, rest = "") => `const tpl = document.createElement("template");\n${body}\n${rest}`;
