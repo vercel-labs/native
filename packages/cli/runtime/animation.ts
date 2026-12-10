@@ -1740,12 +1740,15 @@ const CONTAINING_BLOCK_PROPS: number[] = [
 
 /**
  * What layout reads from one of those values: `contain` carries its own bits, so moving between two
- * set values can still add or drop containment (size changes the box's intrinsic size, layout and
- * paint make it a containing block); `will-change` promises a list, and a different promise is a
- * different effect; the rest are on or off.
+ * set values can still add or drop containment — size and its two axes change the box's intrinsic
+ * size, layout and paint make it a containing block, style scopes counters and quotes; `will-change`
+ * promises a list, and a different promise is a different effect; the rest are on or off.
  */
+const CONTAINMENT_BITS = P.CONTAIN_SIZE | P.CONTAIN_LAYOUT | P.CONTAIN_STYLE | P.CONTAIN_PAINT |
+  P.CONTAIN_INLINE_SIZE | P.CONTAIN_BLOCK_SIZE;
+
 function containmentEffect(p: number, v: number, u: number): number {
-  if (p === P.P_CONTAIN) return v & (P.CONTAIN_SIZE | P.CONTAIN_LAYOUT | P.CONTAIN_PAINT);
+  if (p === P.P_CONTAIN) return v & CONTAINMENT_BITS;
   if (p === P.P_WILL_CHANGE) return v;
   return v !== INITIAL_V[p] || u !== INITIAL_U[p] ? 1 : 0;
 }

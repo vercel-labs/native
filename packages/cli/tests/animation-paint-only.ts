@@ -94,12 +94,16 @@ body { margin: 0; }
 #wkid { position: absolute; left: 50%; top: 0; width: 10px; height: 10px; }
 #wbox.op { will-change: opacity; }
 #wbox.tr { will-change: transform; }
+#ibox { display: inline-block; }
+#ibox.isz { contain: inline-size; }
+#ibox.bsz { contain: block-size; }
 </style></head><body>
 <div id="box"><div id="kid"></div></div>
 <div id="cbox"><div id="ckid"></div></div>
 <div id="mbox"><div id="mkid"></div></div>
 <div id="sbox"><span>Hello</span></div>
 <div id="wbox"><div id="wkid"></div></div>
+<div id="ibox">Hello</div>
 <script>
 const box = document.getElementById("box")!;
 const kid = document.getElementById("kid")!;
@@ -110,6 +114,11 @@ const mkid = document.getElementById("mkid")!;
 const sbox = document.getElementById("sbox")!;
 const wbox = document.getElementById("wbox")!;
 const wkid = document.getElementById("wkid")!;
+const ibox = document.getElementById("ibox")!;
+const size = (e: Element) => {
+  const r = e.getBoundingClientRect();
+  return Math.round(r.width) + "x" + Math.round(r.height);
+};
 const span = (b: Element, k: Element) =>
   Math.round(k.getBoundingClientRect().left) + "+" + Math.round(k.getBoundingClientRect().left - b.getBoundingClientRect().left);
 console.log("static " + span(box, kid));
@@ -136,6 +145,13 @@ wbox.classList.add("tr");
 void document.documentElement.offsetTop;
 console.log("contain moved " + Math.round(sbox.getBoundingClientRect().height));
 console.log("willchange moved " + span(wbox, wkid));
+ibox.classList.add("isz");
+void document.documentElement.offsetTop;
+console.log("inline-size " + size(ibox));
+ibox.classList.remove("isz");
+ibox.classList.add("bsz");
+void document.documentElement.offsetTop;
+console.log("block-size " + size(ibox));
 </script>
 </body></html>`;
 
@@ -148,7 +164,7 @@ const rA = spawnSync(exeA, [], { encoding: "utf8", env: { ...process.env, NATIVE
 if (rA.status !== 0) throw new Error(`run failed\n${rA.stderr}`);
 const spans: Record<string, string> = {};
 for (const line of rA.stdout.split("\n")) {
-  const m = /^([a-z -]+?) (\d+(?:\+-?\d+)?)$/.exec(line.trim());
+  const m = /^([a-z -]+?) (\S+)$/.exec(line.trim());
   if (m) spans[m[1]] = m[2];
 }
 // Without the filter the kid's containing block is the initial one; with it, the box is, so the
@@ -171,6 +187,13 @@ check("will-change: opacity promises no containing block",
   spans["willchange static"] !== undefined && spans["willchange static"].split("+")[1] === "400", `got ${spans["willchange static"]}`);
 check("will-change: transform promises one",
   spans["willchange moved"] !== undefined && spans["willchange moved"].split("+")[1] === "100", `got ${spans["willchange moved"]}`);
+// Two non-initial values that contain different axes: inline-size gives the box no width from its
+// content, block-size gives it no height, and moving between them has to be laid out.
+const dims = (key: string): number[] => (spans[key] ?? "0x0").split("x").map(Number);
+check("inline-size containment gives the box no content width",
+  dims("inline-size")[0] === 0 && dims("inline-size")[1] > 10, `got ${spans["inline-size"]}`);
+check("block-size containment gives the box no content height",
+  dims("block-size")[1] === 0 && dims("block-size")[0] > 10, `got ${spans["block-size"]}`);
 
 // --- a paint-only frame covers the pixels it painted before -----------------
 const SHADOW_PAGE = `<!doctype html>
