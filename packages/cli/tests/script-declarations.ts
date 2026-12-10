@@ -18,6 +18,23 @@ check("a declaration after a regex holding ) is found", topLevelDeclarations("co
 check("a declaration after a regex holding { is found", topLevelDeclarations("const re = /{/;\nfunction later() {}\n").has("later"));
 check("a class after a regex is found", topLevelDeclarations("const re = /[{}]/g;\nclass Later {}\n").has("Later"));
 check("a declaration after division is found", topLevelDeclarations("const x = a / b;\nfunction later() {}\n").has("later"));
+// `/` divides after anything a value ends with: a postfix ++ or --, an identifier, a closing
+// ), ] or }. Read as a pattern, the slash would swallow the statement up to the next slash.
+check("division after a postfix increment is division",
+  topLevelDeclarations("let a = 1, b = 8;\na++ / b; var d = b / 2;\n").has("d"));
+check("division after a postfix decrement is division",
+  topLevelDeclarations("let a = 8, b = 2;\na-- / b; var d = b / 2;\n").has("d"));
+check("division after an identifier is division",
+  topLevelDeclarations("let b = 8;\nvar d = b / 2;\n").has("d"));
+check("division after a closing parenthesis is division",
+  topLevelDeclarations("let b = 8;\nvar d = (b) / 2;\n").has("d"));
+check("division after a closing bracket is division",
+  topLevelDeclarations("var d = [8] / 2;\n").has("d"));
+check("division after a closing brace is division",
+  topLevelDeclarations("var d = { n: 8 } / 2;\n").has("d"));
+// A regex still opens where a value can start, after an operator or a keyword.
+check("a regex after an operator is still a regex",
+  topLevelDeclarations("const re = 1 + /}/;\nfunction later() {}\n").has("later"));
 check("a declaration after a template is found", topLevelDeclarations("const t = `a${ {b: 1}.b }c}`;\nfunction later() {}\n").has("later"));
 check("a declaration after a string holding } is found", topLevelDeclarations("const s = \"}\";\nfunction later() {}\n").has("later"));
 check("a declaration after an IIFE holding a regex is found",

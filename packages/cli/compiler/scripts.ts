@@ -1596,6 +1596,13 @@ export function topLevelDeclarations(text: string): Set<string> {
       literal();
       continue;
     }
+    if ((c === "+" && text[i + 1] === "+") || (c === "-" && text[i + 1] === "-")) {
+      // An increment or decrement leaves a value where a value can stand, so a `/` after it
+      // divides (`a++ / b`) instead of opening a pattern that would swallow what follows.
+      i++;
+      literal();
+      continue;
+    }
     if (c === "{" || c === "(" || c === "[") {
       depth++;
       prev = c;
