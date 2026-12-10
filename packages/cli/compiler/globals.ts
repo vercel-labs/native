@@ -1,8 +1,10 @@
 // Names user code can refer to as globals, as it would in a browser, by the runtime module that
 // exports them: `values` exist at run time, `types` only for the type checker. One name per
-// line, sorted, so two changes that add different names don't touch the same line.
+// line, sorted, so two changes that add different names don't touch the same line. `browser`
+// marks a name the browser's own DOM declarations already give the type world, so the generated
+// module leaves it to them and an app's scripts import only the value.
 
-export const GLOBALS: { file: string; values: string[]; types: string[] }[] = [
+export const GLOBALS: { file: string; values: string[]; types: string[]; browser?: boolean }[] = [
   {
     file: "dom.ts",
     values: [
@@ -231,6 +233,15 @@ export const GLOBALS: { file: string; values: string[]; types: string[] }[] = [
       "WheelEventInit",
       "WindowEventMap",
     ],
+  },
+  {
+    file: "audio-ctor.ts",
+    values: [
+      "Audio",
+    ],
+    types: [
+    ],
+    browser: true,
   },
   {
     file: "audio/index.ts",

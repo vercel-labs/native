@@ -2,7 +2,7 @@
 // window-level events. Kept apart from the DOM so the event loop, layout and the style engine
 // can share them; the DOM reaches the window object through document.defaultView.
 
-import type { Element, EventListener, EventListenerOrEventListenerObject, ListenerOptions, ScrollToOptions, Selection, WindowEventMap } from "./dom.ts";
+import type { Element, EventListener, EventListenerOrEventListenerObject, HTMLAudioElement, ListenerOptions, ScrollToOptions, Selection, WindowEventMap } from "./dom.ts";
 import { BeforeUnloadEvent, Event, EventTarget, MediaQueryListEvent, MutationObserver, ResizeObserver, currentEvent, customElements, dispatch, document, dirty, getComputedStyle, hasTransientActivation, hasEverActivated, consumeUserActivation, setCurrentEvent, setDefaultView, setWindowEventHost, trusted } from "./dom.ts";
 import { CSS } from "./cssom.ts";
 import { rasterScale } from "./device.ts";
@@ -1778,4 +1778,23 @@ export function windowResized(): void {
   const event = trusted(new Event("resize"));
   event.target = document.body;
   dispatchWindow(event);
+}
+
+// Declared last so the interface's lines add none before the code above, which keeps a program
+// that never uses Audio compiling to the same bytes as before the name existed.
+
+/** The global Audio constructor: a value that constructs an <audio> element, and is callable
+ *  without `new` as HTML's legacy factory function is. runtime/audio-ctor.ts registers it on the
+ *  window as it loads; an app that never names it links none of that module. */
+export interface AudioConstructor {
+  new (src?: string): HTMLAudioElement;
+  (src?: string): HTMLAudioElement;
+  readonly prototype: HTMLAudioElement;
+  readonly length: number;
+  readonly name: string;
+}
+
+// The window's own Audio property, whose value comes from that module when the program has it.
+export interface Window {
+  readonly Audio: AudioConstructor;
 }
