@@ -20,7 +20,7 @@ import { hostStorageDir, hostStorageOpen } from "./host.ts";
 import { SqliteDb, SqliteStmt, SQLITE_ROW } from "./sqlite.ts";
 import { appDataName } from "./app-data.ts";
 import {
-  MAX_PER_DOMAIN, cookieAllowedFor, parseCookieUrl, parseSetCookie, type CookieRecord, type CookieUrl,
+  MAX_PER_DOMAIN, cookieAllowedFor, mayReplaceCookie, parseSetCookie, type CookieRecord, type CookieUrl,
 } from "./cookie-rules.ts";
 
 /** The jar's cookies, loaded once; null until the first request that could carry one. */
@@ -177,14 +177,14 @@ function enforcePerDomain(domain: string): void {
 }
 
 /** Stores one Set-Cookie header from a response to `urlText`, as RFC 6265bis §5.6 says. */
-export function storeSetCookie(urlText: string, header: string): void {
-  const url: CookieUrl | null = parseCookieUrl(urlText);
-  if (url === null) return;
+export function storeSetCookie(url: CookieUrl, header: string): void {
   ensureOpen();
   if (cookies === null) return;
   const parsed = parseSetCookie(url, header, Date.now());
   if (parsed === null) return;
   const previous = findStored(parsed.name, parsed.domain, parsed.path);
+  // A plain-http response can neither replace nor expire a cookie that was set Secure.
+  if (!mayReplaceCookie(previous, url)) return;
   if (previous !== null) removeStored(previous);
   if (parsed.expires !== 0 && parsed.expires <= Date.now()) {
     // An expiry in the past deletes: nothing is stored.
@@ -209,17 +209,15 @@ export function storeSetCookie(urlText: string, header: string): void {
 }
 
 /** Stores every Set-Cookie header a response carried. */
-export function storeSetCookies(urlText: string, headers: readonly string[]): void {
-  for (let i = 0; i < headers.length; i++) storeSetCookie(urlText, headers[i]);
+export function storeSetCookies(url: CookieUrl, headers: readonly string[]): void {
+  for (let i = 0; i < headers.length; i++) storeSetCookie(url, headers[i]);
 }
 
 /** The Cookie request header for `urlText`, or "" when no cookie matches. `crossSite` is true for
  *  a request a cross-site redirect made, where SameSite=Strict cookies are withheld and
  *  SameSite=Lax ones only go on a safe method, as Chrome sends them. */
-export function cookieHeader(urlText: string, credentials: string, crossSite: boolean, method: string): string {
+export function cookieHeader(url: CookieUrl, credentials: string, crossSite: boolean, method: string): string {
   if (credentials === "omit") return "";
-  const url: CookieUrl | null = parseCookieUrl(urlText);
-  if (url === null) return "";
   ensureOpen();
   if (cookies === null) return "";
   const now = Date.now();

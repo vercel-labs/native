@@ -14,6 +14,7 @@ import {
   parseSetCookie,
 } from "../runtime/cookie-rules.ts";
 import { PSL_COUNTS } from "../runtime/psl-data.ts";
+import { cookieUrlFromUrl, mayReplaceCookie, originOfUrl } from "../runtime/cookie-rules.ts";
 
 let failed = 0;
 function check(name: string, ok: boolean, detail = ""): void {
@@ -114,6 +115,25 @@ check("a cross-site POST holds Lax back too",
   !cookieAllowedFor(cookie("/", "lax"), at, true, "POST", 2) && cookieAllowedFor(cookie("/", "none"), at, true, "POST", 2));
 check("a Secure cookie isn't sent over http", !cookieAllowedFor(cookie("/", "lax", true), parseCookieUrl("http://site.example/")!, false, "GET", 2));
 check("an expired cookie isn't sent", !cookieAllowedFor({ ...cookie("/", "lax"), expires: 10 }, at, false, "GET", 20));
+
+// --- The parsed URL the client uses is the one the jar reads: IDNA, case, trailing dot, userinfo,
+// backslashes, and ports all agree.
+const idna = cookieUrlFromUrl(new URL("http://user:pw@BÜCHER.Example.:8080/a/b?q=1"));
+check("a parsed URL gives the jar its punycoded host without a trailing dot", idna.host === "xn--bcher-kva.example", idna.host);
+check("its path and site come from the same parse", idna.path === "/a/b" && idna.site === "http://xn--bcher-kva.example", JSON.stringify(idna));
+check("its origin keeps the port, as the client connects", originOfUrl(new URL("http://user:pw@BÜCHER.Example.:8080/a")) === "http://xn--bcher-kva.example.:8080");
+check("a default port is named in the origin", originOfUrl(new URL("https://example.com/")) === "https://example.com:443");
+const backslash = cookieUrlFromUrl(new URL("http://victim.example\\@evil.example/x"));
+check("a backslash is a path separator, as the client parses it", backslash.host === "victim.example" && backslash.path === "/@evil.example/x", JSON.stringify(backslash));
+const upper = cookieUrlFromUrl(new URL("HTTP://EXAMPLE.COM.:8080/A"));
+check("case is normalized the same way for both", upper.host === "example.com" && originOfUrl(new URL("HTTP://EXAMPLE.COM.:8080/A")) === "http://example.com.:8080");
+
+// --- A plain connection can't replace or expire a Secure cookie.
+const secureCookie = { ...cookie("/", "lax"), secure: true };
+check("a Secure cookie survives a plain response", !mayReplaceCookie(secureCookie, parseCookieUrl("http://example.com/")!));
+check("a Secure cookie is replaced over https", mayReplaceCookie(secureCookie, parseCookieUrl("https://example.com/")!));
+check("a non-secure cookie is replaced either way", mayReplaceCookie(cookie("/", "lax"), parseCookieUrl("http://example.com/")!));
+check("a new cookie is always stored", mayReplaceCookie(null, parseCookieUrl("http://example.com/")!));
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

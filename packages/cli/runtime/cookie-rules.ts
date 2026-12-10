@@ -38,7 +38,45 @@ export const MAX_COOKIE_BYTES = 4096;
 /** How many cookies one domain may keep, as Chrome limits them. */
 export const MAX_PER_DOMAIN = 180;
 
-/** Splits an http(s)/ws(s) URL the way the jar matches it. Null for anything else. */
+/** The parts of a parsed URL that cookie matching needs. The runtime parses a request's URL once
+ *  and gives the same object to the cookie rules and to the client, so they can never disagree
+ *  about the host a request connects to (`new URL`). */
+export interface CookieUrlParts {
+  protocol: string;
+  hostname: string;
+  pathname: string;
+  port: string;
+}
+
+/** The cookie URL of a parsed URL: the host lowercase and without a trailing dot, as Chrome
+ *  canonicalizes it, and the site without the port. */
+export function cookieUrlFromUrl(parts: CookieUrlParts): CookieUrl {
+  const protocol = parts.protocol.toLowerCase();
+  let host = parts.hostname.toLowerCase();
+  if (host.endsWith(".")) host = host.slice(0, -1);
+  const secure = protocol === "https:" || protocol === "wss:";
+  return { secure, host, path: parts.pathname === "" ? "/" : parts.pathname, site: protocol + "//" + host };
+}
+
+/** The origin a parsed URL names — scheme, host and port — which Fetch compares before it
+ *  forwards an Authorization header. */
+export function originOfUrl(parts: CookieUrlParts): string {
+  const protocol = parts.protocol.toLowerCase();
+  const host = parts.hostname.toLowerCase();
+  const port = parts.port !== "" ? parts.port : protocol === "https:" || protocol === "wss:" ? "443" : "80";
+  return protocol + "//" + host + ":" + port;
+}
+
+/** RFC 6265bis §5.4: a cookie received over a non-secure connection can't replace a cookie that
+ *  was set Secure, and can't expire one either. */
+export function mayReplaceCookie(previous: CookieRecord | null, url: CookieUrl): boolean {
+  return previous === null || !previous.secure || isSecureForCookies(url);
+}
+
+/** Splits an http(s)/ws(s) URL string the way the jar reads one. The runtime parses a request
+ *  with URL once and builds the jar's URL from that object (`cookieUrlFromUrl`), so the two can't
+ *  disagree; this string form is for callers and tests that only have the text. Null for
+ *  anything else. */
 export function parseCookieUrl(input: string): CookieUrl | null {
   const m = /^([a-z][a-z0-9+.-]*:)\/\/([^/?#]*)([^?#]*)/i.exec(input.trim());
   if (m === null) return null;

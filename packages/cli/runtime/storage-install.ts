@@ -8,5 +8,10 @@
 
 import { hostStorageOpen } from "./host.ts";
 import { appDataName } from "./app-data.ts";
+import { setStorageInstall } from "./storage-boot.ts";
 
-hostStorageOpen(appDataName());
+// Opened when the page mounts — the bundle identifier needs the bundle's path — not when this
+// module loads, which for net-all.ts is before the mount.
+setStorageInstall(() => {
+  hostStorageOpen(appDataName());
+});

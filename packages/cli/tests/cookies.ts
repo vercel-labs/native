@@ -23,7 +23,11 @@ function handler(req: http.IncomingMessage, res: http.ServerResponse): void {
   const path = (req.url ?? "/").split("?")[0];
   const echo = (extra: Record<string, string | string[]> = {}): void => {
     res.writeHead(200, { "Content-Type": "application/json", ...extra });
-    res.end(JSON.stringify({ cookie: req.headers.cookie ?? "" }));
+    res.end(JSON.stringify({
+      cookie: req.headers.cookie ?? "",
+      host: req.headers.host ?? "",
+      authorization: req.headers.authorization ?? "",
+    }));
   };
   switch (path) {
     case "/set": echo({ "Set-Cookie": "sid=abc123; Path=/", "Set-Cookie2": "legacy=1" }); return;
@@ -52,6 +56,8 @@ function handler(req: http.IncomingMessage, res: http.ServerResponse): void {
     }
     case "/echo": echo(); return;
     default:
+      // A URL whose path carries an @ (the backslash test) still reaches the echo.
+      if (path.endsWith("/echo")) { echo(); return; }
       res.writeHead(404, { "Content-Type": "text/plain" });
       res.end("nope");
   }
@@ -118,6 +124,23 @@ async function main(): Promise<void> {
   set.headers.forEach((value: string, name: string) => { void value; if (name === "set-cookie") iterated++; });
   log("iterated " + iterated);
   log("sent [" + (await seen(BASE)) + "]");
+  // The jar and the client parse a URL the same way: a userinfo, a backslash and a mixed-case
+  // URL all reach the same local server and carry the cookie for its host.
+  const tricky = async (url: string, label: string): Promise<void> => {
+    const body = await (await fetch(url)).json();
+    log("tricky " + label + " [" + names(String(body.cookie)) + "] "
+      + (String(body.host).startsWith("127.0.0.1") ? "local" : String(body.host)));
+  };
+  // A URL with credentials is refused by the client before it is sent: the jar never answers for
+  // it, so a userinfo URL cannot carry a victim's cookies anywhere.
+  try {
+    await fetch(BASE.replace("http://", "http://user:pass@") + "/echo");
+    log("tricky userinfo sent");
+  } catch (e) {
+    log("tricky userinfo rejected " + (e instanceof TypeError));
+  }
+  await tricky(BASE + "\\\\@evil.example/echo", "backslash");
+  await tricky("HTTP://" + BASE.slice("http://".length) + "/echo", "case");
   log("omit [" + (await seen(BASE, { credentials: "omit" })) + "]");
   log("include [" + (await seen(BASE, { credentials: "include" })) + "]");
 
@@ -149,6 +172,10 @@ async function main(): Promise<void> {
   // A hop to another site and back: the final request is cross-site, where Strict is withheld
   // and Lax only goes on a safe method.
   log("crosssite [" + (await crossSeen()) + "]");
+  // A port change is a new origin but the same site: Fetch drops Authorization, SameSite still
+  // sees a first-party request.
+  const hopPort = await (await fetch(BASE + "/hop-port", { headers: { authorization: "Bearer secret" } })).json();
+  log("hop-port auth [" + String(hopPort.authorization) + "] cookie [" + names(String(hopPort.cookie)) + "]");
 
   // The WebSocket handshake carries the jar's cookies and stores what the 101 sets.
   const socket = new WebSocket(BASE.replace("http", "ws") + "/ws");
@@ -174,10 +201,18 @@ main();
 
 // The redirect chain: A /hop -> B /hop-back -> A /echo. Server B answers /hop-back with a
 // Location back to A's /echo.
+// The second server, reached by IP on its own port: the same host and site as the first, a
+// different origin.
+const SAMEHOST = `http://127.0.0.1:${portB}`;
 for (const [server, other] of [[serverA, OTHER], [serverB, BASE]] as const) {
   server.removeAllListeners("request");
   server.on("request", (req, res) => {
     const path = (req.url ?? "").split("?")[0];
+    if (path === "/hop-port" && server === serverA) {
+      res.writeHead(302, { Location: `${SAMEHOST}/echo` });
+      res.end();
+      return;
+    }
     if (path === "/hop") {
       res.writeHead(302, { Location: `${other}/hop-back` });
       res.end();
@@ -224,6 +259,9 @@ const EXPECTED = [
   "hidden null 0 false null",
   "iterated 0",
   "sent [sid]",
+  "tricky userinfo rejected true",
+  "tricky backslash [sid] local",
+  "tricky case [sid] local",
   "omit []",
   "include [sid]",
   "persist [p,sid]",
@@ -235,6 +273,7 @@ const EXPECTED = [
   "expired [__Host-ok,p,r]",
   "samesite direct [__Host-ok,lx,n,p,r,st]",
   "crosssite [__Host-ok,lx,n,p,r]",
+  "hop-port auth [] cookie [__Host-ok,lx,n,p,r,st]",
   "ws open true",
   "ws sent [__Host-ok,lx,n,p,r,st]",
   "ws stored [__Host-ok,lx,n,p,r,st,ws]",

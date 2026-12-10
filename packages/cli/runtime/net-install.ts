@@ -10,6 +10,7 @@
 // opens is the bundle identifier's directory.
 
 import { Headers } from "./fetch.ts";
+import { cookieUrlFromUrl, originOfUrl, type CookieUrl, type CookieUrlParts } from "./cookie-rules.ts";
 import { Document } from "./dom.ts";
 import { navigator } from "./window.ts";
 import { WebSocket } from "./websocket.ts";
@@ -21,6 +22,17 @@ import { installNetworkBridge, takeCredentials } from "./network-bridge.ts";
 import { URL } from "./url.ts";
 import { cookieHeader, storeSetCookies } from "./cookies.ts";
 import "./storage-install.ts";
+
+/** The parts of a parsed URL as plain strings. A URL object's accessors are read here, at the
+ *  call site, so a function taking the parts is handed values rather than the class instance. */
+function urlPartsOf(url: any): CookieUrlParts {
+  return {
+    protocol: String(url.protocol),
+    hostname: String(url.hostname),
+    pathname: String(url.pathname),
+    port: String(url.port),
+  };
+}
 
 /** The most redirects a request follows, as the Fetch standard's limit. */
 const MAX_REDIRECTS = 20;
@@ -98,23 +110,6 @@ function headerPairs(init: any): string[][] {
   return pairs;
 }
 
-/** The site (scheme and host, not port) a URL names: what a redirect's cross-site test compares,
- *  as SameSite's does. */
-function siteOf(url: string): string {
-  const m = /^([a-z][a-z0-9+.-]*:)\/\/([^/?#]*)/i.exec(url.trim());
-  if (m === null) return url;
-  let host = m[2];
-  const at = host.lastIndexOf("@");
-  if (at >= 0) host = host.slice(at + 1);
-  if (host.startsWith("[")) {
-    const close = host.indexOf("]");
-    if (close >= 0) host = host.slice(0, close + 1);
-  } else {
-    const colon = host.lastIndexOf(":");
-    if (colon >= 0) host = host.slice(0, colon);
-  }
-  return m[1].toLowerCase() + "//" + host.toLowerCase();
-}
 
 /** The URL a redirect response points at, resolved against the URL that got it; null when the
  *  response isn't a redirect the Fetch standard follows. */
@@ -169,8 +164,15 @@ async function cookieFetch(url: string, init: any): Promise<any> {
   let pairs = headerPairs(init);
   const signal = init === undefined ? undefined : init.signal;
 
-  let current = url;
-  let site = siteOf(current);
+  // One parsed URL, made by the same WHATWG parser the client uses and handed to it as its href:
+  // the jar and the connection can never disagree about the host, path or scheme a request has.
+  let current: any;
+  try {
+    current = new URL(url);
+  } catch (e) {
+    throw new TypeError("Failed to fetch");
+  }
+  let parts: CookieUrl = cookieUrlFromUrl(urlPartsOf(current));
   let crossSite = false;
   let followed = false;
 
@@ -183,10 +185,10 @@ async function cookieFetch(url: string, init: any): Promise<any> {
       if (name === "cookie" || name === "cookie2") continue;
       outgoing.push(pairs[i]);
     }
-    const cookie = cookieHeader(current, credentials, crossSite, method);
+    const cookie = cookieHeader(parts, credentials, crossSite, method);
     if (cookie !== "") outgoing.push(["cookie", cookie]);
 
-    const native = await nativeFetch(current, {
+    const native = await nativeFetch(current.href, {
       method: method,
       headers: outgoing,
       redirect: "manual",
@@ -196,9 +198,9 @@ async function cookieFetch(url: string, init: any): Promise<any> {
 
     // A response's Set-Cookie headers are stored even on a redirect: the app's session must be
     // there for the request the redirect makes next.
-    if (credentials !== "omit") storeSetCookies(current, setCookiesOf(native));
+    if (credentials !== "omit") storeSetCookies(parts, setCookiesOf(native));
 
-    const next = redirectTarget(native, current);
+    const next = redirectTarget(native, current.href);
     if (next === null) return new ClientResponse(native, visibleHeaders(native), followed);
 
     if (mode === "error") throw new TypeError("Failed to fetch");
@@ -206,8 +208,14 @@ async function cookieFetch(url: string, init: any): Promise<any> {
     if (hop === MAX_REDIRECTS) break;
 
     followed = true;
-    const nextSite = siteOf(next);
-    if (nextSite !== site) crossSite = true;
+    let nextUrl: any;
+    try {
+      nextUrl = new URL(next);
+    } catch (e) {
+      break;
+    }
+    const nextParts = cookieUrlFromUrl(urlPartsOf(nextUrl));
+    if (nextParts.site !== parts.site) crossSite = true;
     // 301/302 turn a POST into a GET; 303 turns anything but HEAD into a GET. 307/308 keep the
     // method and body.
     const status = native.status;
@@ -216,9 +224,10 @@ async function cookieFetch(url: string, init: any): Promise<any> {
       body = undefined;
       pairs = withoutBodyHeaders(pairs);
     }
-    if (nextSite !== site) pairs = withoutAuthHeaders(pairs);
-    site = nextSite;
-    current = next;
+    // Fetch drops Authorization when the origin — scheme, host and port — changes.
+    if (originOfUrl(urlPartsOf(nextUrl)) !== originOfUrl(urlPartsOf(current))) pairs = withoutAuthHeaders(pairs);
+    parts = nextParts;
+    current = nextUrl;
   }
   throw new TypeError("Failed to fetch");
 }
@@ -239,6 +248,19 @@ function base64(bytes: Uint8Array): string {
 function connectWithJar(this: any): void {
   const ep = this.endpoint;
   if (ep === null) return;
+  // The URL is parsed once, by the same parser the connection uses, and the jar is given that
+  // parsed object: the Cookie header can never name a different host from the one connected to.
+  let parsed: any;
+  try {
+    parsed = new URL(ep.url);
+  } catch (e) {
+    this.fail("", 1006);
+    return;
+  }
+  const secure = parsed.protocol === "wss:";
+  const port = parsed.port === "" ? (secure ? 443 : 80) : Number(parsed.port);
+  const path = parsed.pathname + parsed.search;
+  const parts = cookieUrlFromUrl(urlPartsOf(parsed));
   this.key = base64(new Uint8Array(randomBytes(16)));
   const headers: { [name: string]: string } = {
     "Connection": "Upgrade",
@@ -247,12 +269,12 @@ function connectWithJar(this: any): void {
     "Sec-WebSocket-Key": this.key,
   };
   if (this.protocols.length > 0) headers["Sec-WebSocket-Protocol"] = this.protocols.join(", ");
-  const cookie = cookieHeader(ep.url, "same-origin", false, "GET");
+  const cookie = cookieHeader(parts, "same-origin", false, "GET");
   if (cookie !== "") headers["Cookie"] = cookie;
-  const options = { host: ep.host, port: ep.port, path: ep.path, headers };
+  const options = { host: parsed.hostname, port: port, path: path, headers };
   let req: ClientRequest;
   try {
-    req = ep.secure ? httpsRequest(options) : httpRequest(options);
+    req = secure ? httpsRequest(options) : httpRequest(options);
   } catch (e) {
     this.fail("", 1006);
     return;
@@ -265,7 +287,7 @@ function connectWithJar(this: any): void {
     } else if (typeof raw === "string") {
       list.push(raw);
     }
-    if (list.length > 0) storeSetCookies(ep.url, list);
+    if (list.length > 0) storeSetCookies(parts, list);
     this.upgraded(res, socket, head);
   });
   req.on("response", (res: any) => {

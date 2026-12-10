@@ -5,11 +5,13 @@
 // that is linked into every app names no jar code of its own.
 
 /** What net-install.ts installs. */
+import type { CookieUrl } from "./cookie-rules.ts";
+
 export interface NetworkBridge {
   /** The host fetch, with the jar's cookies and its own redirect loop. */
   fetch(url: string, init: any): Promise<any>;
-  cookieHeader(url: string, credentials: string, crossSite: boolean, method: string): string;
-  storeSetCookies(url: string, headers: readonly string[]): void;
+  cookieHeader(url: CookieUrl, credentials: string, crossSite: boolean, method: string): string;
+  storeSetCookies(url: CookieUrl, headers: readonly string[]): void;
 }
 
 /** The installed bridge, or null in an app that never loaded the jar. */
