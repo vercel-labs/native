@@ -1728,10 +1728,52 @@ export function windowAliases(text: string, bound: Set<string>, declared: Set<st
     if (depth !== 0) continue;
     const call = /^\s*\)?\s*\(\s*(?:window|self|globalThis)\s*\)/.exec(code.slice(at));
     if (call === null) continue;
-    const param = f[1].replace(/\$/g, "\\$");
-    const write = new RegExp(`(?:^|[^A-Za-z0-9_$.])${param}\\.([A-Za-z_$][A-Za-z0-9_$]*)\\s*=(?!=)`, "g");
+    const paramName = f[1];
+    const param = paramName.replace(/\$/g, "\\$");
     const body = code.slice(bodyStart, at - 1);
-    for (let m = write.exec(body); m !== null; m = write.exec(body)) add(m[1]);
+    // A nested scope that declares the same name binds the write to itself, not to the
+    // parameter: only a write that binds to the parameter is the page's window write.
+    const braces: { open: number; close: number }[] = [];
+    const open: number[] = [];
+    for (let i = 0; i < body.length; i++) {
+      if (body[i] === "{") open.push(i);
+      else if (body[i] === "}") {
+        const start = open.pop();
+        if (start !== undefined) braces.push({ open: start, close: i });
+      }
+    }
+    const fnRe = /function\s*[A-Za-z_$][A-Za-z0-9_$]*\s*\(([^)]*)\)\s*\{|function\s*\(([^)]*)\)\s*\{|\(([^)]*)\)\s*=>\s*\{/g;
+    const declares = (params: string): boolean =>
+      new RegExp(`(?:^|[^A-Za-z0-9_$])${param}(?:[^A-Za-z0-9_$]|$)`).test(params);
+    const fnBodies: [number, number][] = [];
+    const shadowed: [number, number][] = [];
+    for (let m = fnRe.exec(body); m !== null; m = fnRe.exec(body)) {
+      const brace = braces.find((b) => b.open === body.indexOf("{", m.index + m[0].length - 1));
+      if (brace === undefined) continue;
+      fnBodies.push([brace.open, brace.close]);
+      if (declares(m[1] ?? m[2] ?? m[3] ?? "")) shadowed.push([brace.open, brace.close]);
+    }
+    const innermost = (from: number): { open: number; close: number } | null => {
+      let best: { open: number; close: number } | null = null;
+      for (const b of braces) if (b.open < from && from < b.close && (best === null || b.close - b.open < best.close - best.open)) best = b;
+      return best;
+    };
+    const blockDecl = new RegExp(`\\b(?:let|const)\\s+[^;]*?\\b${param}\\b|\\bcatch\\s*\\(\\s*${param}\\s*\\)`, "g");
+    for (let m = blockDecl.exec(body); m !== null; m = blockDecl.exec(body)) {
+      const block = innermost(m.index);
+      shadowed.push(block === null ? [0, body.length] : [block.open, block.close]);
+    }
+    const varDecl = new RegExp(`\\bvar\\s+[^;]*?\\b${param}\\b`, "g");
+    for (let m = varDecl.exec(body); m !== null; m = varDecl.exec(body)) {
+      let best: [number, number] | null = null;
+      for (const b of fnBodies) if (b[0] < m.index && m.index < b[1] && (best === null || b[1] - b[0] < best[1] - best[0])) best = b;
+      shadowed.push(best ?? [0, body.length]);
+    }
+    const write = new RegExp(`(?:^|[^A-Za-z0-9_$.])${param}\\.([A-Za-z_$][A-Za-z0-9_$]*)\\s*=(?!=)`, "g");
+    for (let m = write.exec(body); m !== null; m = write.exec(body)) {
+      if (shadowed.some(([from, to]) => from < m.index && m.index < to)) continue;
+      add(m[1]);
+    }
   }
   return out;
 }

@@ -490,6 +490,13 @@ check("windowAliases reads self and globalThis",
 const commentAlias = windowAliases("// window.commented = 1;\n/* window.quoted = 1; */", new Set<string>(), new Set<string>());
 check("windowAliases skips a name a comment writes", commentAlias === "", JSON.stringify(commentAlias));
 // A `/` after a property named `of` divides, so the operand is still code.
+const shadowedFunction = windowAliases("(function(root){ function inner(root){ root.hidden = 1; } root.real = 1; })(window);", new Set<string>(), new Set<string>());
+check("windowAliases ignores a write to a shadowing function parameter",
+  !shadowedFunction.includes("hidden") && shadowedFunction.includes("var real = window.real;"), JSON.stringify(shadowedFunction));
+const shadowedBlock = windowAliases("(function(root){ { let root = {}; root.hidden = 1; } root.real = 1; })(window);", new Set<string>(), new Set<string>());
+check("windowAliases ignores a write to a block-scoped shadow",
+  !shadowedBlock.includes("hidden") && shadowedBlock.includes("var real = window.real;"), JSON.stringify(shadowedBlock));
+
 const iifeAlias = windowAliases("(function(root){\n  root.harness = async function() {};\n})(window);\n", new Set<string>(), new Set<string>());
 check("windowAliases reads a write through an IIFE's window parameter",
   iifeAlias.includes("var harness = window.harness;"), JSON.stringify(iifeAlias));
