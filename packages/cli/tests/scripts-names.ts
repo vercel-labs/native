@@ -490,6 +490,12 @@ check("windowAliases reads self and globalThis",
 const commentAlias = windowAliases("// window.commented = 1;\n/* window.quoted = 1; */", new Set<string>(), new Set<string>());
 check("windowAliases skips a name a comment writes", commentAlias === "", JSON.stringify(commentAlias));
 // A `/` after a property named `of` divides, so the operand is still code.
+const iifeAlias = windowAliases("(function(root){\n  root.harness = async function() {};\n})(window);\n", new Set<string>(), new Set<string>());
+check("windowAliases reads a write through an IIFE's window parameter",
+  iifeAlias.includes("var harness = window.harness;"), JSON.stringify(iifeAlias));
+const notWindow = windowAliases("(function(root){ root.harness = 1; })(obj);", new Set<string>(), new Set<string>());
+check("windowAliases ignores a parameter called with something else", notWindow === "", JSON.stringify(notWindow));
+
 const memberDivision = windowAliases("obj.of / (window.sharedAlias = 2) / 3", new Set<string>(), new Set<string>());
 check("windowAliases reads a name written after a division by a property named of",
   memberDivision === "var sharedAlias = window.sharedAlias;\n", JSON.stringify(memberDivision));

@@ -1699,17 +1699,39 @@ export function windowVarAliases(text: string): string {
 
 export function windowAliases(text: string, bound: Set<string>, declared: Set<string>): string {
   let out = "";
+  const code = codeOnly(text);
+  const add = (name: string): void => {
+    if (bound.has(name)) return;
+    bound.add(name);
+    if (RESERVED.has(name) || WINDOW_OWNED.has(name) || declared.has(name)) return;
+    if (GLOBALS.some((g) => g.values.indexOf(name) >= 0 || g.types.indexOf(name) >= 0)) return;
+    out += `var ${name} = window.${name};\n`;
+  };
   // A name written on the page's own global object, which the scripts of a page reach as a bare
   // global; comments and strings are not code, so their `window.x = …` is no write.
   const re = /\b(?:window|self|globalThis)\.([A-Za-z_$][A-Za-z0-9_$]*)\s*=(?!=)/g;
-  const code = codeOnly(text);
-  for (let m = re.exec(code); m !== null; m = re.exec(code)) {
-    const name = m[1];
-    if (bound.has(name)) continue;
-    bound.add(name);
-    if (RESERVED.has(name) || WINDOW_OWNED.has(name) || declared.has(name)) continue;
-    if (GLOBALS.some((g) => g.values.indexOf(name) >= 0 || g.types.indexOf(name) >= 0)) continue;
-    out += `var ${name} = window.${name};\n`;
+  for (let m = re.exec(code); m !== null; m = re.exec(code)) add(m[1]);
+  // A support script that wraps itself — `(function (root) { … root.x = … })(window)` — writes the
+  // page's global through its parameter, which a browser resolves as a bare `x` in a later script
+  // just the same. The parameter is the window only where the call passes one, so the closing
+  // brace's call is what decides it.
+  const iife = /function\s*(?:[A-Za-z_$][A-Za-z0-9_$]*\s*)?\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\)\s*\{/g;
+  for (let f = iife.exec(code); f !== null; f = iife.exec(code)) {
+    const bodyStart = f.index + f[0].length;
+    let depth = 1;
+    let at = bodyStart;
+    for (; at < code.length && depth > 0; at++) {
+      const c = code[at];
+      if (c === "{") depth++;
+      else if (c === "}") depth--;
+    }
+    if (depth !== 0) continue;
+    const call = /^\s*\)?\s*\(\s*(?:window|self|globalThis)\s*\)/.exec(code.slice(at));
+    if (call === null) continue;
+    const param = f[1].replace(/\$/g, "\\$");
+    const write = new RegExp(`(?:^|[^A-Za-z0-9_$.])${param}\\.([A-Za-z_$][A-Za-z0-9_$]*)\\s*=(?!=)`, "g");
+    const body = code.slice(bodyStart, at - 1);
+    for (let m = write.exec(body); m !== null; m = write.exec(body)) add(m[1]);
   }
   return out;
 }
