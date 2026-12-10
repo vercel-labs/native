@@ -24,7 +24,10 @@ const DURATIONS = join(dirname(fileURLToPath(import.meta.url)), "unit-durations.
 const RESULTS = join(ROOT, "packages", "cli", "wpt", "results.json");
 
 /** Tests in tests/ that are helpers, local-only checks or another host's. */
-const NOT_TESTS = new Set(["suite.ts", "scratch.ts", "png.ts", "wpt-regressions.ts", "lorenz.ts"]);
+// tests/examples.ts builds and runs every example; the examples lane does that in its own
+// shards, so it is not a unit test the unit matrix may schedule (its real cost is hours, not the
+// 180 s an unrecorded test is assumed to take, which put it in a unit shard in run 100).
+const NOT_TESTS = new Set(["suite.ts", "scratch.ts", "png.ts", "wpt-regressions.ts", "lorenz.ts", "examples.ts"]);
 const OTHER_HOST = [
   /^accessibility-ax\.ts$/,
   /^compositor-metal\.ts$/,

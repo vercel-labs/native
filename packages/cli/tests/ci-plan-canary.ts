@@ -50,6 +50,12 @@ function plan(flags: string[] = []): Plan {
 const smoke = plan();
 const unit = smoke.unit;
 const allTests = unit.flatMap((shard) => shard.tests.split(" "));
+// tests/examples.ts belongs to the examples lane; the unit matrix must never schedule it (its
+// builds take hours, and the planner would budget it as an unrecorded 180 s test).
+check("the unit matrix leaves examples.ts to the examples lane",
+  smoke.unit.every((shard) => !shard.tests.split(" ").includes("examples.ts")),
+  smoke.unit.find((shard) => shard.tests.includes("examples.ts"))?.tests ?? "named");
+
 check("every test runs in exactly one shard", new Set(allTests).size === allTests.length && allTests.length > 100,
   `${allTests.length} files`);
 check("no unit shard runs past its ninety-minute budget",
