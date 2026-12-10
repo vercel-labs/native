@@ -1149,7 +1149,7 @@ function subgridsColumns(c: Node): boolean {
  * one entry per adopted column. Null when the grid has no columns at all.
  */
 function intrinsicColumns(el: Node, cbW: number, cbH: number, cbHeight: number, adopted: Track[] | null,
-  parentGap: number): { tracks: Track[]; gap: number; minC: number[]; maxC: number[]; autoC: number[];
+  parentGap: number, outer: number[] = [0, 0]): { tracks: Track[]; gap: number; minC: number[]; maxC: number[]; autoC: number[];
     edges: number[] } | null {
   const items = orderedItems(el);
   // A gap's percentage takes no part in an intrinsic size: it resolves against zero here, and
@@ -1158,6 +1158,8 @@ function intrinsicColumns(el: Node, cbW: number, cbH: number, cbHeight: number, 
   const colGap = adopted !== null && el.su[P.P_COLUMN_GAP] === P.U_NORMAL
     ? parentGap : zeroIfNaN(len(el, P.P_COLUMN_GAP, 0));
   const rtl = inlineMirrored(el);
+  // Measured for a parent, the room at its edges from its own inset and the subgrids around it.
+  const insets = adopted !== null ? subgridEdgeInsets(el, NaN, rtl, outer) : [0, 0];
   // A max-content grid still may not grow past its max-width, so that is the room an auto-repeat
   // counts its copies against; without one a definite minimum size — its min-width, or the width
   // its preferred aspect ratio transfers from a definite min-height — asks for the fewest copies
@@ -1253,7 +1255,8 @@ function intrinsicColumns(el: Node, cbW: number, cbH: number, cbHeight: number, 
     // outer ones (CSS Grid 2 §9), as the layout does; a nested subgrid's room comes through the
     // subgrid it sits in the same way.
     const sg = subgridsColumns(c)
-      ? subgridColumnRoom(c, a, el, colTracks.slice(a.col, a.col + a.colSpan), colGap, cbW, cbH, rtl)
+      ? subgridColumnRoom(c, a, el, colTracks.slice(a.col, a.col + a.colSpan), colGap, cbW, cbH, rtl,
+        nestedOuter(c, a, ncols, insets, rtl))
       : null;
     if (adopted !== null) {
       const room = sg !== null ? roomTotals(sg, colGap) : [mn, mx, an];
@@ -1261,7 +1264,9 @@ function intrinsicColumns(el: Node, cbW: number, cbH: number, cbHeight: number, 
     }
     if (sg !== null) {
       // Measured for a parent, a subgrid records its nested subgrid's room on every column,
-      // and the parent keeps what its own content-sized tracks take (as the layout does).
+      // and the parent keeps what its own content-sized tracks take (as the layout does). Its own
+      // margin, border and padding at an edge column the parent fixes reach the nested subgrid's
+      // items that span from there (`nestedOuter`), so they are already in that room.
       for (let k = 0; k < a.colSpan; k++) {
         const j = a.col + k;
         if (adopted === null && !Number.isNaN(fixedPx(colTracks[j].max, el, NaN))) continue;
@@ -1275,19 +1280,24 @@ function intrinsicColumns(el: Node, cbW: number, cbH: number, cbHeight: number, 
       autoC[a.col] = Math.max(autoC[a.col], an);
     } else {
       let fixedAndGaps = colGap * (a.colSpan - 1);
+      const fixed: number[] = [];
       const growable: number[] = [];
       for (let k = 0; k < a.colSpan; k++) {
         // The grid's own width is what's being worked out, so a percentage track can't be a fixed
         // share of it: it sizes as auto, and takes its part of a spanning item's size.
         const f = fixedPx(colTracks[a.col + k].max, el, NaN);
+        fixed.push(f);
         if (Number.isNaN(f)) growable.push(a.col + k);
         else fixedAndGaps += f;
       }
       if (growable.length > 0) {
+        // Measuring a column-subgrid for its parent, an item spanning from an edge column the
+        // parent fixes carries the subgrid's inset there, as the layout does.
+        const inset = fixedEdgeInset(a, ncols, fixed, insets);
         for (const k of growable) {
-          minC[k] = Math.max(minC[k], Math.max(0, mn - fixedAndGaps) / growable.length);
-          maxC[k] = Math.max(maxC[k], Math.max(0, mx - fixedAndGaps) / growable.length);
-          autoC[k] = Math.max(autoC[k], Math.max(0, an - fixedAndGaps) / growable.length);
+          minC[k] = Math.max(minC[k], Math.max(0, mn + inset - fixedAndGaps) / growable.length);
+          maxC[k] = Math.max(maxC[k], Math.max(0, mx + inset - fixedAndGaps) / growable.length);
+          autoC[k] = Math.max(autoC[k], Math.max(0, an + inset - fixedAndGaps) / growable.length);
         }
       }
     }
@@ -1321,11 +1331,12 @@ function namedTracks(tracks: Track[], nameRow: number): Track[] {
  * being worked out — the same mapping `columnSubgrid` makes once it has been laid out (see
  * `mapSubgridRoom`). `tracks` are the parent's columns it spans and `parent` the grid they belong
  * to, in whose direction (`rtl`) they run; a subgrid running the other way adopts them reversed.
+ * `outer` is what the subgrids around it put at its edges (`nestedOuter`).
  */
 function subgridColumnRoom(c: Node, a: Area, parent: Node, tracks: Track[], parentGap: number, cbW: number,
-  cbH: number, rtl: boolean): [number[], number[], number[]] | null {
+  cbH: number, rtl: boolean, outer: number[]): [number[], number[], number[]] | null {
   const reversed = reversedColumns(c, rtl);
-  const r = intrinsicColumns(c, cbW, cbH, NaN, reversed ? tracks.slice().reverse() : tracks, parentGap);
+  const r = intrinsicColumns(c, cbW, cbH, NaN, reversed ? tracks.slice().reverse() : tracks, parentGap, outer);
   if (r === null) return null;
   // The subgrid's area is what is being sized, so a percentage inset asks for nothing here.
   const [start, end] = inlineInsets(c, NaN, rtl);
@@ -1341,7 +1352,8 @@ function subgridColumnRoom(c: Node, a: Area, parent: Node, tracks: Track[], pare
  * content-sized rows while the parent is still measuring).
  */
 function adoptTracks(cols: number[], colGap: number, c: Node, a: Area, rows: number[] | null,
-  rowGap: number, parentRtl: boolean, colFixed: number[] | null = null, parentLead = 0): void {
+  rowGap: number, parentRtl: boolean, colFixed: number[] | null = null, parentLead = 0,
+  parentRowLead = 0, parentInsets: number[] = [0, 0]): void {
   // A percentage margin or padding resolves against the inline size of the area the subgrid sits
   // in, in both axes (CSS Box 4).
   let areaW = colGap * Math.max(0, a.colSpan - 1);
@@ -1364,12 +1376,16 @@ function adoptTracks(cols: number[], colGap: number, c: Node, a: Area, rows: num
     c.sgColLead = trimSubgridEdges(c, sizes, areaW, true) + inherited;
     c.sgCols = sizes;
     c.sgColFixed = fixed;
+    c.sgColOuter = nestedOuter(c, a, cols.length, parentInsets, parentRtl);
     c.sgColGap = colGap;
     c.sgColSet = true;
   }
   if (rows !== null && c.su[P.P_GRID_TEMPLATE_ROWS] === P.U_SUBGRID) {
     const sizes = rows.slice(a.row, a.row + a.rowSpan);
-    trimSubgridEdges(c, sizes, areaW, false);
+    // A nested row-subgrid starting on its parent subgrid's first line inherits how far that
+    // one's second line already sits before its first row ends, as in the inline axis.
+    const inherited = a.row === 0 && a.rowSpan > 1 ? parentRowLead : 0;
+    c.sgRowLead = trimSubgridEdges(c, sizes, areaW, false) + inherited;
     c.sgRows = sizes;
     c.sgRowGap = rowGap;
     c.sgRowSet = true;
@@ -1487,8 +1503,8 @@ function edgePlaceholders(items: number[], n: number): number[] {
  * the parent's, shared out half per end column and a whole one in between. An edge track it leaves
  * empty takes its inset through the edge placeholders instead: each asks the columns it covers
  * for its size plus the inset, beyond what they already take or fix (`fixed`, NaN for a column
- * sized from content), and only the empty columns among them that can grow take the rest; when
- * all of those are fixed the occupied ones keep their own size and the inset overflows.
+ * sized from content), and the empty track at that edge grows for the rest; when that one is fixed
+ * too the occupied columns keep their own size and the inset overflows.
  */
 function mapSubgridRoom(own: number[][], edges: number[], n: number, start: number, end: number, per: number,
   parentGap: number, fixed: number[], reversed: boolean): [number[], number[], number[]] {
@@ -1523,19 +1539,17 @@ function mapSubgridRoom(own: number[][], edges: number[], n: number, start: numb
     const side = ph[i];
     const lo = Math.max(0, ph[i + 1]);
     const hi = Math.min(n - 1, ph[i + 2]);
-    const occ = ph[i + 3];
     const inset = side === 0 ? start : end;
     for (let s = 0; s < 3; s++) {
       let have = parentGap * (hi - lo);
       for (let k = lo; k <= hi; k++) have += Number.isNaN(fixed[k]) ? out[s][k] : fixed[k];
       const extra = ph[i + 4 + s] + inset - have;
       if (extra <= 0) continue;
-      // Only the empty edge tracks grow for it: with all of them fixed, the shortfall overflows.
-      const takers: number[] = [];
-      for (let k = lo; k <= hi; k++) {
-        if (Number.isNaN(fixed[k]) && (side === 0 ? k < occ : k > occ)) takers.push(k);
-      }
-      for (const k of takers) out[s][k] += extra / takers.length;
+      // Chrome gives the whole inset to the one empty track at the edge, not a share of it to
+      // each empty track out to the occupied one; when that track is fixed too the shortfall
+      // overflows instead of moving in to the next one.
+      const edgeK = side === 0 ? lo : hi;
+      if (Number.isNaN(fixed[edgeK])) out[s][edgeK] += extra;
     }
   }
   return out;
@@ -1564,6 +1578,43 @@ function inlineInsets(c: Node, basis: number, rtl: boolean): [number, number] {
   const left = box(P.P_MARGIN_LEFT, inlineStartBorder(c), P.P_PADDING_LEFT);
   const right = box(P.P_MARGIN_RIGHT, inlineEndBorder(c), P.P_PADDING_RIGHT);
   return rtl ? [right, left] : [left, right];
+}
+
+/**
+ * The start and end room a column-subgrid's edges carry, in its own order: its own margin, border
+ * and padding plus `outer`, those of the subgrids around it that share the edge (`nestedOuter`).
+ * Signed, so a negative margin takes room back.
+ */
+function subgridEdgeInsets(c: Node, basis: number, rtl: boolean, outer: number[]): number[] {
+  const [start, end] = inlineInsets(c, basis, rtl);
+  return [start + outer[0], end + outer[1]];
+}
+
+/**
+ * What a subgrid's edge room (`insets`, from `subgridEdgeInsets`) hands on to a column-subgrid
+ * `c` nested in it at `a`, one of `cols` columns: the room at each edge the nested one starts or
+ * ends on, in the nested one's own order. Its items that span from there ask for it, so it is
+ * charged once per item rather than once per nested subgrid.
+ */
+function nestedOuter(c: Node, a: Area, cols: number, insets: number[], parentRtl: boolean): number[] {
+  const start = a.col === 0 ? insets[0] : 0;
+  const end = a.col + a.colSpan === cols ? insets[1] : 0;
+  return reversedColumns(c, parentRtl) ? [end, start] : [start, end];
+}
+
+/**
+ * The room a subgrid's margin, border and padding — with those of the subgrids around it at the
+ * same edge (`insets`, from `subgridEdgeInsets`) — add to an item that spans from one of its edge
+ * columns which its parent fixes. A growable edge column takes the inset on itself
+ * (`mapSubgridRoom`); a fixed one keeps its size, so the item's span asks for the inset instead
+ * (CSS Grid 2 §9). `fixed` is the parent's size per column the item spans, NaN for one sized from
+ * content, in the subgrid's own order.
+ */
+function fixedEdgeInset(a: Area, cols: number, fixed: number[], insets: number[]): number {
+  if (a.colSpan < 2) return 0;
+  const atStart = a.col === 0 && !Number.isNaN(fixed[0]) ? insets[0] : 0;
+  const atEnd = a.col + a.colSpan === cols && !Number.isNaN(fixed[a.colSpan - 1]) ? insets[1] : 0;
+  return atStart + atEnd;
 }
 
 /**
@@ -1866,6 +1917,9 @@ export function layoutGrid(el: Node, innerW: number, innerH: number, pl: number,
   // parent fixes (its adopted columns are all px, sized by the parent), which a subgrid nested in
   // it is told in turn.
   const colFixed: number[] = [];
+  // A subgrid's edge room, with that of the subgrids around it, which its spanning items and
+  // the subgrids nested at its edges are handed.
+  const colInsets = subCol ? subgridEdgeInsets(el, NaN, rtl, el.sgColOuter) : [0, 0];
   for (let j = 0; j < cols; j++) {
     colFixed.push(subCol ? el.sgColFixed[j - shifted.colShift] ?? NaN : fixedPx(colTracks[j].max, el, innerW));
   }
@@ -1910,7 +1964,8 @@ export function layoutGrid(el: Node, innerW: number, innerH: number, pl: number,
         for (let k = 0; k < a.colSpan; k++) {
           const j = a.col + k;
           // A subgrid records its nested subgrid's room on every column; its parent keeps what
-          // its own content-sized tracks take.
+          // its own content-sized tracks take. Its edge room at a fixed column is already in that
+          // room, through the nested subgrid's items that span from it (`nestedOuter`).
           if (!subCol && !Number.isNaN(fixed[k])) continue;
           minC[j] = Math.max(minC[j], sg[0][k]);
           maxC[j] = Math.max(maxC[j], sg[1][k]);
@@ -1930,9 +1985,12 @@ export function layoutGrid(el: Node, innerW: number, innerH: number, pl: number,
           else fixedAndGaps += f;
         }
         if (growable.length > 0) {
-          const eachMin = Math.max(0, mn - fixedAndGaps) / growable.length;
-          const eachAuto = Math.max(0, an - fixedAndGaps) / growable.length;
-          const eachMax = Math.max(0, mx - fixedAndGaps) / growable.length;
+          // A subgrid's own margin, border and padding at an edge column its parent fixes is not
+          // on that track, so an item spanning from the edge asks for it here.
+          const inset = fixedEdgeInset(a, cols, fixed, colInsets);
+          const eachMin = Math.max(0, mn + inset - fixedAndGaps) / growable.length;
+          const eachAuto = Math.max(0, an + inset - fixedAndGaps) / growable.length;
+          const eachMax = Math.max(0, mx + inset - fixedAndGaps) / growable.length;
           for (const k of growable) {
             minC[k] = Math.max(minC[k], eachMin);
             maxC[k] = Math.max(maxC[k], eachMax);
@@ -2050,7 +2108,7 @@ export function layoutGrid(el: Node, innerW: number, innerH: number, pl: number,
     const fit = !stretched(c) && sizeUnit(c, P.P_WIDTH) === P.U_AUTO && aspectRatio(c) <= 0;
     // A stretched item takes the area's width, clamped by its own min/max-width — the same size
     // it gets when it is laid out for placement, so the height measured here is the one it takes.
-    adoptTracks(colSizes, colGap, c, a, null, rowGap, rtl, colFixed, colLead);
+    adoptTracks(colSizes, colGap, c, a, null, rowGap, rtl, colFixed, colLead, 0, colInsets);
     layoutBox(c, Math.max(0, w), areaBasisH(a),
       stretched(c) ? clampW(c, Math.max(0, w - marginH(c, w)), w) : NaN, NaN, fit);
     const need = c.h + marginV(c, w);
@@ -2226,14 +2284,15 @@ export function layoutGrid(el: Node, innerW: number, innerH: number, pl: number,
     return w;
   };
   // A packing of align-content moves the row set across the container's height; `stretch`, which
-  // is what `normal` means for a grid, has already grown the auto rows in the sizing step.
+  // is what `normal` means for a grid, has already grown the auto rows in the sizing step. A
+  // subgrid's rows sit on its parent's lines, so align-content has nothing to move there.
   let rowLead = 0;
   let rowExtra = 0;
   {
     let used = rowGap * Math.max(0, rows - 1);
     for (const s of rowSizes) used += s;
     const left = rowBasis - used;
-    if (ac !== P.AC_STRETCH) {
+    if (ac !== P.AC_STRETCH && !subRow) {
       const [lead, extra] = distribute(ac, left, rows, el.su[P.P_ALIGN_CONTENT] === P.U_SAFE);
       rowLead = lead;
       rowExtra = extra;
@@ -2248,13 +2307,16 @@ export function layoutGrid(el: Node, innerW: number, innerH: number, pl: number,
   }
   if (Number.isNaN(innerH) && !subRow) rowGap = zeroIfNaN(len(el, P.P_ROW_GAP, rowBasis));
   const rowY: number[] = [];
+  // A row-subgrid whose start inset reaches past its first row has its later rows that much
+  // earlier (`trimSubgridEdges`), so they stay on its parent's lines.
+  const rowSubLead = subRow && rows > 1 ? el.sgRowLead : 0;
   let y = rowLead;
   for (let i = 0; i < rows; i++) {
-    rowY.push(y);
+    rowY.push(y + (i > 0 ? rowSubLead : 0));
     y += rowSizes[i] + rowGap + rowExtra;
   }
   const spanH = (a: Area): number => {
-    let h = (rowGap + rowExtra) * (a.rowSpan - 1);
+    let h = (rowGap + rowExtra) * (a.rowSpan - 1) + (a.row === 0 && a.rowSpan > 1 ? rowSubLead : 0);
     for (let k = 0; k < a.rowSpan; k++) h += rowSizes[a.row + k];
     return h;
   };
@@ -2281,7 +2343,7 @@ export function layoutGrid(el: Node, innerW: number, innerH: number, pl: number,
     const fixedH = canStretchH ? clampH(c, Math.max(0, h - mv), w, h) : NaN;
     // The area is the item's containing block: a percentage height inside it resolves against
     // the row (or rows) it spans.
-    adoptTracks(colSizes, colGap, c, a, rowSizes, rowGap, rtl, colFixed, colLead);
+    adoptTracks(colSizes, colGap, c, a, rowSizes, rowGap, rtl, colFixed, colLead, rowSubLead, colInsets);
     layoutBox(c, w, h, fixedW, fixedH, fitW);
     const ml = sizeUnit(c, P.P_MARGIN_LEFT) === P.U_AUTO ? 0 : zeroIfNaN(len(c, P.P_MARGIN_LEFT, w));
     const mr = sizeUnit(c, P.P_MARGIN_RIGHT) === P.U_AUTO ? 0 : zeroIfNaN(len(c, P.P_MARGIN_RIGHT, w));

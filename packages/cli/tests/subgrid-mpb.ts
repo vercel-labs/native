@@ -27,6 +27,7 @@ body { margin: 0; }
 .e { height: 5px; }
 .g { display: grid; grid-template: subgrid / subgrid; padding: 11px 3px 9px 7px; }
 .a { width: 50px; } .b { width: 60px; } .c { width: 70px; } .t { width: 10px; }
+.z { width: 0; }
 </style><script src="app.ts"></script></head>
 <body>
 <div><div class="ig" id="h1" style="grid-template-columns: auto auto auto"><div class="sc" style="grid-column: 1 / span 3; margin-left: 4px; border-left: 3px solid; padding: 0 7px 0 13px; border-right: 2px solid; margin-right: 1px"><div class="e a" id="h1a" style="grid-column: 1"></div><div class="e b" id="h1b" style="grid-column: 2"></div><div class="e c" id="h1c" style="grid-column: 3"></div></div><div class="e" id="h1d" style="grid-row: 2; grid-column: 3"></div></div></div>
@@ -55,6 +56,20 @@ body { margin: 0; }
 <div><div class="ig" id="s1" style="grid-template-columns: auto 40px auto"><div class="sc" style="grid-column: 1 / span 3; padding-left: 30px"><div class="e a" id="s1i" style="grid-column: 1 / span 3"></div></div><div class="e" id="s1a" style="grid-row: 2; grid-column: 1"></div><div class="e" id="s1b" style="grid-row: 2; grid-column: 2"></div><div class="e" id="s1c" style="grid-row: 2; grid-column: 3"></div></div></div>
 <div><div class="ig" id="j1" style="grid-template-columns: 20px 40px 50px"><div class="sc" style="grid-column: 1 / span 3; padding-left: 30px; justify-content: end"><div class="e t" id="j1i" style="grid-column: 2"></div></div></div></div>
 <div><div class="ig" id="j2" style="grid-template-columns: 20px 40px 50px"><div class="sc" style="grid-column: 1 / span 3; padding-left: 30px"><div class="sc" style="grid-column: 1 / span 3"><div class="e t" id="j2i" style="grid-column: 2"></div></div></div></div></div>
+<div><div class="ig" id="k1" style="grid-template-columns: 40px auto"><div class="sc" style="grid-column: 1 / span 2; padding-left: 30px"><div class="e a" id="k1i" style="grid-column: 1 / span 2"></div></div><div class="e z" id="k1a" style="grid-row: 2; grid-column: 1"></div><div class="e z" id="k1b" style="grid-row: 2; grid-column: 2"></div></div></div>
+<div><div class="ig" id="k2" style="grid-template-columns: auto 20px"><div class="sc" style="grid-column: 1 / span 2; padding-right: 30px"><div class="e a" id="k2i" style="grid-column: 1 / span 2"></div></div><div class="e z" id="k2a" style="grid-row: 2; grid-column: 1"></div><div class="e z" id="k2b" style="grid-row: 2; grid-column: 2"></div></div></div>
+<div><div class="ig" id="k3" style="grid-template-columns: auto auto auto auto"><div class="sc" style="grid-column: 1 / span 4; padding-left: 12px"><div class="e a" id="k3i" style="grid-column: 3"></div></div><div class="e z" id="k3a" style="grid-row: 2; grid-column: 1"></div><div class="e z" id="k3b" style="grid-row: 2; grid-column: 2"></div><div class="e z" id="k3c" style="grid-row: 2; grid-column: 3"></div><div class="e z" id="k3d" style="grid-row: 2; grid-column: 4"></div></div></div>
+<div><div class="ig" id="k4" style="grid-template-rows: 20px 50px; width: 200px"><div class="sr" style="grid-row: 1 / span 2; padding-top: 30px"><div style="height: 10px"></div><div id="k4i" style="height: 10px"></div></div></div></div>
+<div><div class="ig" id="k5" style="grid-template-rows: 30px 30px; width: 200px"><div class="sr" style="grid-row: 1 / span 2; padding-top: 50px"><div class="sr" style="grid-row: 1 / span 2; padding-top: 5px"><div style="height: 10px"></div><div id="k5i" style="height: 10px"></div></div></div></div></div>
+<div><div class="ig" id="k6" style="grid-template-columns: 40px auto"><div class="sc" style="grid-column: 1 / span 2; padding-left: 30px"><div class="sc" style="grid-column: 1 / span 2"><div class="e a" id="k6i" style="grid-column: 1 / span 2"></div></div></div><div class="e z" id="k6a" style="grid-row: 2; grid-column: 1"></div><div class="e z" id="k6b" style="grid-row: 2; grid-column: 2"></div></div></div>
+<div><div class="ig" id="k7" style="grid-template-rows: 20px 50px; width: 200px"><div class="sr" style="grid-row: 1 / span 2; padding-top: 30px; align-content: end"><div style="height: 10px"></div><div id="k7i" style="height: 10px"></div></div></div></div>
+<div><div class="ig" id="k8" style="grid-template-rows: 20px 50px; width: 200px"><div class="sr" style="grid-row: 1 / span 2; padding-top: 30px; align-content: center"><div style="height: 10px"></div><div id="k8i" style="height: 10px"></div></div></div></div>
+<div><div class="ig" id="k9" style="grid-template-columns: 40px auto"><div class="sc" style="grid-column: 1 / span 2; padding-left: 30px"><div class="sc" style="grid-column: 1 / span 2; grid-row: 1"><div class="e" style="grid-column: 1 / span 2; width: 50px"></div></div><div class="sc" style="grid-column: 1 / span 2; grid-row: 2"><div class="e" style="grid-column: 1 / span 2; width: 50px"></div></div></div><div class="e z" id="k9a" style="grid-row: 2; grid-column: 1"></div><div class="e z" id="k9b" style="grid-row: 2; grid-column: 2"></div></div></div>
+<div><div class="ig" id="k14" style="grid-template-columns: 40px auto"><div class="sc" style="grid-column: 1 / span 2; padding-left: 30px"><div class="sc" style="grid-column: 1 / span 2; grid-row: 1"><div class="e" style="grid-column: 1 / span 2; width: 20px"></div></div><div class="sc" style="grid-column: 1 / span 2; grid-row: 2"><div class="e" style="grid-column: 1 / span 2; width: 80px"></div></div></div><div class="e z" id="k14a" style="grid-row: 2; grid-column: 1"></div><div class="e z" id="k14b" style="grid-row: 2; grid-column: 2"></div></div></div>
+<div><div class="ig" id="k10" style="grid-template-columns: 40px auto"><div class="sc" style="grid-column: 1 / span 2; padding-left: 30px"><div class="sc" style="grid-column: 1 / span 2; grid-row: 1"><div class="e" style="grid-column: 1 / span 2; width: 80px"></div></div><div class="sc" style="grid-column: 1 / span 2; grid-row: 2"><div class="e" style="grid-column: 1 / span 2; width: 20px"></div></div></div><div class="e z" id="k10a" style="grid-row: 2; grid-column: 1"></div><div class="e z" id="k10b" style="grid-row: 2; grid-column: 2"></div></div></div>
+<div><div class="ig" id="k11" style="grid-template-columns: 40px auto"><div class="sc" style="grid-column: 1 / span 2; padding-left: 30px"><div class="sc" style="grid-column: 1 / span 2"><div class="e a" id="k11i" style="grid-column: 2"></div></div></div><div class="e z" id="k11a" style="grid-row: 2; grid-column: 1"></div><div class="e z" id="k11b" style="grid-row: 2; grid-column: 2"></div></div></div>
+<div><div class="ig" id="k12" style="grid-template-columns: 40px auto"><div class="sc" style="grid-column: 1 / span 2; margin-left: -20px"><div class="e a" style="grid-column: 1 / span 2"></div></div><div class="e z" id="k12a" style="grid-row: 2; grid-column: 1"></div><div class="e z" id="k12b" style="grid-row: 2; grid-column: 2"></div></div></div>
+<div><div class="ig" id="k13" style="grid-template-columns: 40px auto"><div class="sc" style="grid-column: 1 / span 2; margin-left: -20px"><div class="sc" style="grid-column: 1 / span 2"><div class="e a" style="grid-column: 1 / span 2"></div></div></div><div class="e z" id="k13a" style="grid-row: 2; grid-column: 1"></div><div class="e z" id="k13b" style="grid-row: 2; grid-column: 2"></div></div></div>
 </body></html>`;
 
 const SCRIPT = `
@@ -92,6 +107,20 @@ window.addEventListener("load", () => {
   console.log("j1 " + w("j1") + " " + x("j1", "j1i"));
   console.log("j2 " + w("j2") + " " + x("j2", "j2i"));
   console.log("s1 " + w("s1") + " " + xw("s1", "s1a", "s1b", "s1c") + " i" + x("s1", "s1i"));
+  console.log("k1 " + w("k1") + " " + xs("k1", "k1a", "k1b") + " i" + x("k1", "k1i"));
+  console.log("k2 " + w("k2") + " " + xs("k2", "k2a", "k2b") + " i" + x("k2", "k2i"));
+  console.log("k3 " + w("k3") + " " + xs("k3", "k3a", "k3b", "k3c", "k3d"));
+  console.log("k4 " + h("k4") + " i" + y("k4", "k4i"));
+  console.log("k5 " + h("k5") + " i" + y("k5", "k5i"));
+  console.log("k6 " + w("k6") + " " + xs("k6", "k6a", "k6b") + " i" + x("k6", "k6i"));
+  console.log("k7 " + h("k7") + " i" + y("k7", "k7i"));
+  console.log("k8 " + h("k8") + " i" + y("k8", "k8i"));
+  console.log("k9 " + w("k9") + " " + xs("k9", "k9a", "k9b"));
+  console.log("k10 " + w("k10") + " " + xs("k10", "k10a", "k10b"));
+  console.log("k11 " + w("k11") + " " + xs("k11", "k11a", "k11b"));
+  console.log("k12 " + w("k12") + " " + xs("k12", "k12a", "k12b"));
+  console.log("k13 " + w("k13") + " " + xs("k13", "k13a", "k13b"));
+  console.log("k14 " + w("k14") + " " + xs("k14", "k14a", "k14b"));
 });
 `;
 
@@ -204,6 +233,52 @@ expect("justify-content on a subgrid whose padding overflows its first column le
 // the outer padding put it, at the grid's line 2.
 expect("a nested subgrid inherits its parent subgrid's lines past a padding that overflows the first column",
   "j2", "110 20");
+// A fixed edge column keeps its size, so an item spanning from it takes the subgrid's padding
+// into the span instead: 50 + 30 - 40 leaves the auto column 40, and the item sits 30 in. The same
+// at the end: over `auto 20px` the 50px item and 30px padding ask the auto column for 60.
+expect("an item spanning from a fixed edge column carries the subgrid's padding there",
+  "k1", "80 0,40 i30");
+expect("and one spanning to a fixed end column carries the subgrid's end padding there",
+  "k2", "80 0,60 i0");
+// Two empty tracks lead to the item, and the whole 12px padding goes on the one at the edge: 12
+// then 0, not 6 and 6.
+expect("a subgrid's padding over two empty edge tracks all goes on the edge one",
+  "k3", "62 0,12,12,62");
+// A 30px start padding over a 20px first row leaves that row nothing, but the second row still
+// starts on the parent's line 2, at 20 rather than after the padding at 30.
+expect("a row-subgrid's start padding wider than its first row keeps its later rows on the parent's lines",
+  "k4", "70 i20");
+expect("and a nested row-subgrid inherits the lines its parent subgrid's padding left it",
+  "k5", "60 i30");
+// A subgrid's rows sit on its parent's lines, so align-content has nothing to pack there: the
+// second row stays on the parent's line 2, at 20, whether the packing is normal, end or center.
+expect("align-content end on a row-subgrid leaves its rows on the parent's lines",
+  "k7", "70 i20");
+expect("and center leaves them there too",
+  "k8", "70 i20");
+// The padding of the subgrid a fixed edge column cannot take reaches the outer tracks through a
+// nested subgrid as it does directly: the auto column still asks for 50 + 30 - 40.
+expect("a nested column-subgrid carries the padding of the subgrid it sits in",
+  "k6", "80 0,40 i30");
+// Nested siblings in separate rows each ask for the padding through their own spanning items, so
+// the auto column takes the largest of their items' size + 30 - 40, in either order, rather than
+// the padding once per sibling: 50 + 30 - 40 for two 50px items, 80 + 30 - 40 for 80px and 20px.
+expect("nested column-subgrid siblings charge their shared outer padding once",
+  "k9", "80 0,40");
+expect("and the larger sibling decides, first",
+  "k10", "110 0,40");
+expect("or second",
+  "k14", "110 0,40");
+// The nested subgrid spans the fixed edge column but its only item does not, so the outer padding
+// stays on the fixed column and the auto column takes the item's 50.
+expect("a nested subgrid whose items do not span from the fixed edge leaves the padding there",
+  "k11", "90 0,40");
+// A negative margin takes room back from an item spanning from the fixed edge: 50 - 20 - 40 asks
+// nothing of the auto column, whether the item sits in the subgrid or in one nested in it.
+expect("a negative subgrid margin at a fixed edge column takes room back from a spanning item",
+  "k12", "40 0,40");
+expect("and the same through a nested subgrid",
+  "k13", "40 0,40");
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed\n${out.trim()}`);
 process.exit(failed === 0 ? 0 : 1);
