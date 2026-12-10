@@ -488,6 +488,15 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
     const under = path.startsWith("/external/wpt/") ? path.slice("/external/wpt/".length) : path;
     return join(options.root, under);
   };
+  /** A script the WPT site serves from another file: /resources/WebIDLParser.js is the webidl2
+   *  bundle in the checkout, the repository itself has no such file, and the idlharness pages
+   *  name it. Only the runner takes this path; an app's missing script keeps its error. */
+  const aliasScript = (src: string): string | null => {
+    if (options.runner !== true || options.root === undefined) return null;
+    if (!/(^|\/)resources\/WebIDLParser\.js$/.test(src.split(/[?#]/)[0])) return null;
+    const file = join(options.root, "resources", "webidl2", "lib", "webidl2.js");
+    return existsSync(file) ? file : null;
+  };
   const inlineScripts: string[] = [];
   /** Counts <script> elements as the document is scanned, for document.currentScript. */
   let scriptOrder = 0;
@@ -917,8 +926,9 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
         diags.error(htmlFile, el.line, el.col, `remote script '${src}' can't be compiled`, "vendor it and import it from your entry file");
         continue;
       }
-      const p = resolveUrl(src);
-      if (!existsSync(p)) {
+      const resolved = resolveUrl(src);
+      const p = existsSync(resolved) ? resolved : aliasScript(src);
+      if (p === null) {
         diags.error(htmlFile, el.line, el.col, `script '${src}' not found`);
         continue;
       }

@@ -293,8 +293,12 @@ jobs:
             echo "wpt baseline: ci-next artifact $NATIVE_BASELINE"
             baseline+=(--native-baseline "$NATIVE_BASELINE")
           else
-            echo "wpt baseline: committed $GITHUB_WORKSPACE/packages/cli/wpt/results.json (no ci-next artifact on next)"
-            baseline+=(--native-baseline "$GITHUB_WORKSPACE/packages/cli/wpt/results.json")
+            # The committed results are the macOS run: their failures are known here, but their
+            # passes are not authoritative for a Linux run, so the gate reads them as the base
+            # branch's known non-pass rows rather than as the native baseline. A page macOS passes
+            # and this run skips is a platform difference, not a lost pass.
+            echo "wpt baseline: committed packages/cli/wpt/results.json on canary (no ci-next artifact on next)"
+            baseline+=(--base-ref canary)
           fi
           CHROME_BASELINE=$(ls "$RUNNER_TEMP"/wpt-baseline/wpt-chrome-baseline*.json 2>/dev/null | head -1 || true)
           [ -n "$CHROME_BASELINE" ] && baseline+=(--chrome-baseline "$CHROME_BASELINE")
