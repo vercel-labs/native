@@ -273,7 +273,14 @@ class SlashContext {
       case ":": case "?": case "+": case "-": case "*": case "%": case "/": case "=": case "/=":
       case "+=": case "-=": case "*=": case "%=": case "&=": case "|=": case "^=": case "=>":
       case "==": case "===": case "!=": case "!==": case "<": case ">": case "<=": case ">=":
-      case "&": case "|": case "^": case "!": case "~": case ",": case ";":
+        this.state = "expr";
+        break;
+      case "!":
+        // After a value `!` is a TypeScript non-null assertion, which ends an expression; before
+        // one it is the prefix not, which opens an expression.
+        this.state = this.state === "value" ? "value" : "expr";
+        break;
+      case "&": case "|": case "^": case "~": case ",": case ";":
         this.state = "expr";
         break;
       default:

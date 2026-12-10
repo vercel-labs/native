@@ -80,6 +80,16 @@ ok("a slash after a call divides", tags(`f() / 2; document.createElement("div");
 ok("a slash after an object literal divides", tags(`x = {} / 2; document.createElement("span");`) === "span");
 ok("a regex after a ternary question mark is a regex", tags(`x ? /x/.test(s) : y; document.createElement("div");`) === "div");
 ok("a slash after a class body is undecidable and stays incomplete", !complete(`class A {} /x/.test(s); document.createElement("div");`));
+ok("a non-null assertion ends an expression, so a slash divides",
+  tags(`const y = x! / 2; document.createElement("dialog"); const re = /x/;`) === "dialog");
+ok("a prefix not opens an expression, so a slash is a regex",
+  tags(`if (!x) /['"]/.test(s); el.innerHTML = "<p>x</p>";`) === "p");
+ok("a slash after an as-cast divides", tags(`const y = x as number / 2; document.createElement("div");`) === "div");
+ok("a slash after an as-const divides", tags(`const y = x as const; document.createElement("span");`) === "span");
+ok("a slash after a generic call divides", tags(`f<T>(x) / 2; document.createElement("div");`) === "div");
+ok("a slash after optional chaining divides", tags(`x?.y / 2; document.createElement("div");`) === "div");
+ok("a slash after a type-assertion cast divides", tags(`const y = <number>x / 2; document.createElement("div");`) === "div");
+ok("a decorator does not hide a later creation", tags(`@dec class A {}; document.createElement("div");`) === "div");
 ok("an unterminated regex makes the set incomplete", !complete("const re = /abc\n document.createElement(\"div\");"));
 
 const work = mkdtempSync(join(tmpdir(), "native-element-set-"));
