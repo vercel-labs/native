@@ -159,14 +159,70 @@ function skipBraces(text: string, i: number): number {
   return i;
 }
 
+/** The words after which a slash starts a regular-expression literal, not a division. */
+const REGEX_WORDS = new Set(["return", "typeof", "instanceof", "in", "of", "new", "delete", "void",
+  "throw", "case", "do", "else", "yield", "await"]);
+
+/** Whether the slash at `i` starts a regular-expression literal. A regex can follow an operator,
+ *  a separator, an opening bracket or one of the keywords above; a division follows a value. */
+function isRegexStart(text: string, i: number): boolean {
+  let k = i - 1;
+  while (k >= 0 && /\s/.test(text[k]!)) k--;
+  if (k < 0) return true;
+  const c = text[k]!;
+  if ("(,=:[!&|?{};+-*%<>~^".includes(c)) return true;
+  if (/[A-Za-z_$]/.test(c)) {
+    let w = k;
+    while (w >= 0 && /[A-Za-z0-9_$]/.test(text[w]!)) w--;
+    return REGEX_WORDS.has(text.slice(w + 1, k + 1));
+  }
+  return false;
+}
+
+/** The offset after the regular-expression literal at `i`, or -1 when it does not close on its
+ *  line (a regex literal cannot span lines). */
+function regexEnd(text: string, i: number): number {
+  let k = i + 1;
+  let inClass = false;
+  while (k < text.length) {
+    const c = text[k];
+    if (c === "\\") {
+      k += 2;
+      continue;
+    }
+    if (c === "\n") return -1;
+    if (c === "[") inClass = true;
+    else if (c === "]") inClass = false;
+    else if (c === "/" && !inClass) {
+      k++;
+      while (k < text.length && /[a-z]/i.test(text[k]!)) k++;
+      return k;
+    }
+    k++;
+  }
+  return -1;
+}
+
+/** Whether the rest of the statement after a division slash holds a quote: the slash may be a
+ *  regex the heuristic missed, so the scan cannot vouch for what follows. */
+function divisionHidesQuote(text: string, i: number): boolean {
+  for (let k = i + 1; k < text.length; k++) {
+    const c = text[k];
+    if (c === "\n" || c === ";") return false;
+    if (c === "\"" || c === "'" || c === "`") return true;
+  }
+  return false;
+}
+
 /** A source with comments and string contents blanked, each literal's decoded value by its
  *  opening quote's offset, and whether a template can name a creating API (its substitutions run
  *  code this scan does not follow, so such a template makes the set incomplete). */
-function blankSource(text: string): { code: string; literals: Map<number, Literal>; dynamicTemplate: boolean } {
+function blankSource(text: string): { code: string; literals: Map<number, Literal>; dynamicTemplate: boolean; incomplete: boolean } {
   const out = text.split("");
   const literals = new Map<number, Literal>();
   const n = text.length;
   let dynamicTemplate = false;
+  let incomplete = false;
   const blank = (from: number, to: number): void => {
     for (let k = from; k < to && k < n; k++) if (out[k] !== "\n") out[k] = " ";
   };
@@ -186,6 +242,22 @@ function blankSource(text: string): { code: string; literals: Map<number, Litera
       blank(i, end);
       i = end;
       continue;
+    }
+    if (c === "/" && isRegexStart(text, i)) {
+      const end = regexEnd(text, i);
+      if (end < 0) {
+        // A regex this scan cannot close may hide code after it: keep the full set.
+        incomplete = true;
+        break;
+      }
+      blank(i, end);
+      i = end;
+      continue;
+    }
+    if (c === "/" && divisionHidesQuote(text, i)) {
+      // A signal the slash may be a regex the heuristic took for a division.
+      incomplete = true;
+      break;
     }
     if (c === "`") {
       const end = skipTemplate(text, i);
@@ -214,7 +286,7 @@ function blankSource(text: string): { code: string; literals: Map<number, Litera
     }
     i++;
   }
-  return { code: out.join(""), literals, dynamicTemplate };
+  return { code: out.join(""), literals, dynamicTemplate, incomplete };
 }
 
 /** The string literal that begins at `pos` (after whitespace), or null. */
@@ -264,10 +336,10 @@ function tagsIn(html: string): string[] {
 /** Scans one source string. `complete` is false when it can name a tag or an HTML source at run
  *  time, including through a value that is not called directly. */
 export function scanElementSet(text: string): { tags: Set<string>; complete: boolean } {
-  const { code, literals, dynamicTemplate } = blankSource(text);
+  const { code, literals, dynamicTemplate, incomplete } = blankSource(text);
   const tags = new Set<string>();
   const handled = new Map<string, number>();
-  let complete = !dynamicTemplate;
+  let complete = !dynamicTemplate && !incomplete;
   const mark = (name: string): void => {
     handled.set(name, (handled.get(name) ?? 0) + 1);
   };

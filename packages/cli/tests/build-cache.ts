@@ -487,6 +487,27 @@ ok("a build record is kept per output", readBuildRecord(appDir, join(work, "else
 const factPath = join(appDir, ".native", ELEMENT_SET_FILE);
 ok("a cached build writes the element-set fact",
   existsSync(factPath) && JSON.parse(readFileSync(factPath, "utf8")).tags.join(",") === "p");
+
+// A dev session answered from the cache writes the fact too: the write is not inside the
+// release-only bundle branch, and the entry carries the fact a dev compile computed.
+const devFast = fastKey({ ...options, dev: true });
+cache!.save({
+  key: programKey(devFast, new Map()),
+  fast: devFast,
+  out: output,
+  dev: true,
+  bin: fakeBin,
+  devData,
+  elementSet: { tags: ["dialog"], complete: true },
+  summary: "",
+  stderr: "",
+  diagnostics: "",
+  files: new Map(),
+});
+const devResult = await build(appDir, output, true);
+ok("a cached dev build is answered from the cache", devResult.cached);
+ok("a cached dev build writes the element-set fact",
+  JSON.parse(readFileSync(factPath, "utf8")).tags.join(",") === "dialog");
 if (plantedResources !== null) {
   ok("a record's data names cannot keep a planted link",
     lstatSync(join(plantedResources, ".native", "update.json.tmp"), { throwIfNoEntry: false }) === undefined &&

@@ -60,6 +60,15 @@ ok("escaped HTML is decoded", tags(`el.innerHTML = "<d\\u0069v>x</d\\u0069v>"`) 
 ok("an escaped MIME type is decoded", tags(`new DOMParser().parseFromString("<p>x</p>", "text/ht\\u006dl")`) === "p");
 ok("a computed creating property makes the set incomplete", !complete(`document["createElement"]("div")`));
 ok("a computed creating property with escapes makes the set incomplete", !complete(`document["cre\\u0061teElement"]("div")`));
+ok("a quote inside a regex literal is not a string delimiter",
+  tags(`const re = /["']/; document.createElement("dialog");`) === "dialog");
+ok("a quote inside a character-class regex is skipped",
+  tags(`const re = /[/']/; document.createElement("section");`) === "section");
+ok("a regex with escaped slashes is skipped",
+  tags('const re = /a\\/\\/b/; el.innerHTML = "<p>x</p>";') === "p");
+ok("a division is not taken for a regex", complete('const ratio = a / b; document.createElement("div");'));
+ok("a division followed by a quote stays incomplete", !complete(`if (ok) /['"]/.test(s); document.createElement("div");`));
+ok("an unterminated regex makes the set incomplete", !complete("const re = /abc\n document.createElement(\"div\");"));
 
 const work = mkdtempSync(join(tmpdir(), "native-element-set-"));
 mkdirSync(join(work, "src", "deps"), { recursive: true });
