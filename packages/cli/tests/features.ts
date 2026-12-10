@@ -336,7 +336,7 @@ ok("a build without an app tsconfig still maps the features module",
 // modules tsc does from the app's own config.
 const pathsWork = mkdtempSync(join(tmpdir(), "native-features-paths-"));
 const moduleText = "export const x = 1;";
-function tscResolution(name: string, parentCfg: unknown, childCfg: unknown, files: { [path: string]: string }) {
+function tscResolution(name: string, parentCfg: unknown, childCfg: unknown, files: { [path: string]: string }, specifiers: string[] = ["@lib/mod"]) {
   const dir = join(pathsWork, name);
   mkdirSync(join(dir, "app", "src"), { recursive: true });
   mkdirSync(join(dir, "shared"), { recursive: true });
@@ -358,10 +358,15 @@ function tscResolution(name: string, parentCfg: unknown, childCfg: unknown, file
   writeBuildTsconfig(buildDir, appDir, join(buildDir, "src"), null);
   const appOptions = ts.getParsedCommandLineOfConfigFile(join(appDir, "tsconfig.json"), {}, host)!.options;
   const buildOptions = ts.getParsedCommandLineOfConfigFile(join(buildDir, "tsconfig.json"), {}, host)!.options;
-  const fromApp = ts.resolveModuleName("@lib/mod", join(appDir, "src", "app.ts"), appOptions, ts.sys).resolvedModule?.resolvedFileName;
-  const fromBuild = ts.resolveModuleName("@lib/mod", join(buildDir, "src", "app.ts"), buildOptions, ts.sys).resolvedModule?.resolvedFileName;
+  const resolveAll = (options: ts.CompilerOptions, containing: string): { [spec: string]: string | undefined } => {
+    const out: { [spec: string]: string | undefined } = {};
+    for (const spec of specifiers) out[spec] = ts.resolveModuleName(spec, containing, options, ts.sys).resolvedModule?.resolvedFileName;
+    return out;
+  };
+  const allApp = resolveAll(appOptions, join(appDir, "src", "app.ts"));
+  const allBuild = resolveAll(buildOptions, join(buildDir, "src", "app.ts"));
   const features = ts.resolveModuleName(FEATURES_SPECIFIER, join(buildDir, "src", "app.ts"), buildOptions, ts.sys).resolvedModule?.resolvedFileName;
-  return { dir, fromApp, fromBuild, features };
+  return { dir, fromApp: allApp["@lib/mod"], fromBuild: allBuild["@lib/mod"], features, allApp, allBuild };
 }
 const both = { "shared/lib/mod.ts": moduleText, "app/lib/mod.ts": moduleText };
 const parentNoBase = tscResolution("parent-no-baseurl",
@@ -389,6 +394,27 @@ ok("the nearest paths map replaces the inherited one", childOverrides.fromApp ==
 for (const result of [parentNoBase, parentBase, mixedChildPaths, mixedParentPaths, childOverrides]) {
   ok("the generated config resolves the features module", result.features !== undefined && basename(result.features) === FEATURES_FILE);
 }
+// Every pattern form keeps its directory separator when rebased: a bare wildcard, a prefix, a
+// suffix and an exact file.
+const patterns = tscResolution("pattern-forms",
+  { compilerOptions: { paths: {
+    "@self/*": ["*"],
+    "@lib/*": ["./lib/*"],
+    "@any/*": ["*/mod.ts"],
+    "@exact": ["./lib/exact.ts"],
+  } } },
+  { extends: "../shared/tsconfig.base.json" },
+  {
+    "shared/foo.ts": moduleText, "app/foo.ts": moduleText,
+    "shared/lib/mod.ts": moduleText, "app/lib/mod.ts": moduleText,
+    "shared/sub/mod.ts": moduleText, "app/sub/mod.ts": moduleText,
+    "shared/lib/exact.ts": moduleText, "app/lib/exact.ts": moduleText,
+  },
+  ["@self/foo", "@lib/mod", "@any/sub", "@exact"]);
+for (const spec of ["@self/foo", "@lib/mod", "@any/sub", "@exact"]) {
+  ok(`a ${spec} pattern resolves like tsc`, patterns.allBuild[spec] === patterns.allApp[spec] && patterns.allApp[spec]?.includes("/shared/") === true);
+}
+
 rmSync(pathsWork, { recursive: true, force: true });
 rmSync(work, { recursive: true, force: true });
 

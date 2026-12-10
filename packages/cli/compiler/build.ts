@@ -873,6 +873,9 @@ function rebasePaths(paths: { [key: string]: unknown }, fromDir: string, toDir: 
     let rel = relative(toDir, resolve(fromDir, base === "" ? "." : base)).split("\\").join("/");
     if (rel === "") rel = ".";
     else if (!rel.startsWith(".")) rel = "./" + rel;
+    // A pattern that starts with the wildcard keeps the matched text directly under the
+    // original base, so the directory separator goes before the whole entry.
+    if (star === 0) return rel === "." ? entry : rel + "/" + entry;
     return rel + (slash ? "/" : "") + tail;
   };
   const out: { [key: string]: unknown } = {};
