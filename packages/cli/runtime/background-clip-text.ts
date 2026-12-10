@@ -17,17 +17,19 @@
 // orientation the element laid them out with.
 
 import * as P from "../shared/props.ts";
-import { Element, FRAG_TEXT, document } from "./dom.ts";
+import { Element, FRAG_TEXT, boxKids, document } from "./dom.ts";
 import type { Node } from "./dom.ts";
 import { backgroundClipBox, backgroundClipRadii, bg, boxRect, field, hasTextClip, paintBackgroundImages,
   rowOf, scrollsWithContents } from "./background.ts";
-import { isScroller } from "./layout/box-model.ts";
+import { clipsX, clipsY, display, flattenContents, isOutOfFlow, isScroller, propagatesBodyOverflow } from "./layout/box-model.ts";
 import { noteScrollRepaints } from "./compositor.ts";
-import { fontKey, isRtl, lastLineAlign, lineAlign, lineHeightPx } from "./style.ts";
+import { fontKey, isRtl, lastLineAlign, lineAlign, lineHeightPx, usedWritingMode } from "./style.ts";
 import { letterSpacingPx, wordSpacingPx, textWidth } from "./layout.ts";
 import { trailingSeparators, itemTextSpacing } from "./layout/inline.ts";
-import { hostClipPop, hostClipPush, hostClipPushRound, hostFillRect, hostFillRoundRect, hostMaskPop, hostMaskPush, hostMaskSplit, hostText } from "./host.ts";
-import { insetRadii, rounded } from "./radius.ts";
+import { hostClipPop, hostClipPush, hostClipPushRound, hostFillRect, hostFillRoundRect, hostMaskPop, hostMaskPush, hostMaskSplit, hostStatePop, hostText, hostTransformPush } from "./host.ts";
+import { contentOverflowClip, hasClipPath } from "./clip.ts";
+import { hasMask } from "./mask.ts";
+import { borderRadii, rounded } from "./radius.ts";
 import type { Radii } from "./radius.ts";
 
 /** The colour the glyph stencil is drawn in: the mask reads only its alpha, so it is opaque. */
@@ -78,15 +80,28 @@ function fillRoundRect(x: number, y: number, w: number, h: number, r: Radii, col
 /**
  * Paints the element's text into the mask that is open, in an opaque colour: the element's own
  * lines, aligned and indented as paint.ts draws them, and then every text run of its inline
- * content, which carries the position and font its own style gave it. Text the box does not draw
- * — a hidden box, a zero font size, a vertical writing mode this pass does not turn — leaves no
- * stencil, so its background stays unpainted, as the glyphs it clips to are.
+ * content, which carries the position and font its own style gave it. A vertical box's content is
+ * drawn through the quarter turn paint.ts paints it in. Text the box does not draw — a hidden box,
+ * a zero font size — leaves no stencil, so its background stays unpainted, as the glyphs it clips
+ * to are.
  */
 function paintGlyphStencil(el: Node, x: number, y: number): void {
   const vturn = el.vtext !== 0;
-  if (!vturn && el.sv[P.P_VISIBILITY] === P.VIS_VISIBLE && el.lines.length > 0 && el.sv[P.P_FONT_SIZE] > 0) {
+  const vmode = vturn ? usedWritingMode(el) : 0;
+  const vlr = vmode === P.WM_VERTICAL_LR || vmode === P.WM_SIDEWAYS_LR;
+  if (vturn) {
+    // The same clockwise quarter turn paint.ts opens for a vertical box, from its content box's
+    // corner: a line then runs down the page and the lines stack across it.
+    const cx = x + el.contentX;
+    const cy = y + el.contentY;
+    hostTransformPush(el.serial, P.PK_TRANSFORM, 0, 1, -1, 0, vlr ? cx : cx + el.contentW, cy);
+  }
+  if (el.sv[P.P_VISIBILITY] === P.VIS_VISIBLE && el.lines.length > 0 && el.sv[P.P_FONT_SIZE] > 0) {
     const lh = lineHeightPx(el);
-    const left = x + el.contentX;
+    // In the turned frame a line's inline axis is the content box's height, and the text starts
+    // at that frame's own origin.
+    const left = vturn ? 0 : x + el.contentX;
+    const innerW = vturn ? el.contentH : el.contentW;
     const align = lineAlign(el);
     const alignLast = lastLineAlign(el);
     const rtl = isRtl(el);
@@ -94,13 +109,13 @@ function paintGlyphStencil(el: Node, x: number, y: number): void {
     const key = fontKey(el);
     const letter = letterSpacingPx(el);
     const word = wordSpacingPx(el);
-    let ty = y + el.contentY;
+    let ty = vturn ? (vlr ? -lh : 0) : y + el.contentY;
     if (el.tagName === "BUTTON") ty += Math.max(0, (el.contentH - el.lines.length * lh) / 2);
     for (let i = 0; i < el.lines.length; i++) {
       const line = el.lines[i];
       const first = i === 0;
       const ind = first ? el.textIndent : 0;
-      const availW = el.contentW - ind;
+      const availW = innerW - ind;
       const base = rtl ? left : left + ind;
       // The separators a wrapped or broken line ends with hang past its edge, so they take no
       // room in the centring or the end alignment.
@@ -131,12 +146,17 @@ function paintGlyphStencil(el: Node, x: number, y: number): void {
       } else {
         hostText(line, tx, ty, lh, size, key, STENCIL, spacing, wordSpacing, 0, 0);
       }
-      ty += lh;
+      // A vertical-rl box stacks its lines from its right edge leftwards, and the turn maps that
+      // stacking onto the frame's own y, so the -lr modes step the other way.
+      ty += vturn && vlr ? -lh : lh;
     }
   }
-  // A vertical box's content is painted through a quarter turn, which this pass does not open:
-  // its glyphs would land in the wrong place, so they are left out rather than misplaced.
-  if (vturn) return;
+  // Fragments are placed from the border box in the frame's axes, and the turn starts inside the
+  // border and padding; a -lr frame's block axis runs the other way, so its offsets are handed
+  // over flipped.
+  const bsign = vturn && vlr ? -1 : 1;
+  const dx = vturn ? -el.contentY : x;
+  const dy = vturn ? (vlr ? el.contentX : -(el.w - el.contentX - el.contentW)) : y;
   for (let i = 0; i < el.fragKind.length; i++) {
     if (el.fragKind[i] !== FRAG_TEXT || el.fragLine[i] < 0) continue;
     const style = el.fragStyle[i];
@@ -149,43 +169,91 @@ function paintGlyphStencil(el: Node, x: number, y: number): void {
     const justifies = style.sv[P.P_TEXT_JUSTIFY] !== P.TJUST_NONE;
     const extraWord = justifies ? el.lineExtraWord[el.fragLine[i]] ?? 0 : 0;
     const extraLetter = justifies ? el.lineExtraLetter[el.fragLine[i]] ?? 0 : 0;
-    hostText(el.fragText[i], x + el.fragX[i], y + el.fragTop[i], lineHeightPx(style), style.sv[P.P_FONT_SIZE],
+    const lh = lineHeightPx(style);
+    const top = bsign > 0 ? dy + el.fragTop[i] : dy - el.fragTop[i] - lh;
+    hostText(el.fragText[i], dx + el.fragX[i], top, lh, style.sv[P.P_FONT_SIZE],
       fontKey(style), STENCIL, letterSpacingPx(style) + extraLetter, wordSpacingPx(style) + extraWord, 0, 0);
+  }
+  if (vturn) hostStatePop();
+  // The boxes below this one paint their text at their own offsets, outside the turn the box's
+  // own content was drawn through.
+  paintDescendantStencil(el, x, y);
+}
+
+/**
+ * Whether a descendant box paints through a space of its own — a clip, a mask, a filter, a
+ * backdrop filter or a blend — inside which this pass cannot place its glyphs: the space changes
+ * which pixels the box's glyphs reach, and the stencil drawn here would ink the ones they miss.
+ * A transform is not one of these: it moves the box's paint, but the mask is drawn in this
+ * element's own space, so the box's glyphs are stencilled where its layout placed them. Nor is
+ * `isolation: isolate`, which groups the box's blending without moving or cutting its glyphs.
+ */
+function paintsInOwnSpace(el: Node): boolean {
+  return hasClipPath(el) || hasMask(el) || el.sv[P.P_FILTER] >= 0 ||
+    el.sv[P.P_BACKDROP_FILTER] >= 0 || el.sv[P.P_MIX_BLEND_MODE] !== P.MB_NORMAL;
+}
+
+function pushContentClipRect(serial: number, clip: [number, number, number, number, Radii]): void {
+  const r = clip[4];
+  if (rounded(r)) {
+    hostClipPushRound(serial, P.PK_CLIP_RECT, clip[0], clip[1], clip[2], clip[3],
+      r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+  } else {
+    hostClipPush(serial, P.PK_CLIP_RECT, clip[0], clip[1], clip[2], clip[3], 0);
   }
 }
 
 /**
- * The glyph stencil of a box whose text may be scrolled. A scroll container paints its content,
- * its own lines included, moved by (-scrollX, -scrollY) and cut to its padding box (see paint.ts's
- * scroll transform), so the stencil is drawn the same way: the text-clipped layers then show
- * through the glyphs where the scrolled text is, while the layers themselves stay put, as a
- * `scroll`-attached background does. (x, y, w, h) is the border box and `radii` its corners. The
- * background is painted outside the scroll transform the compositor moves, so a scroll of such a
- * box paints it again rather than compositing the content alone.
+ * The glyphs of the element's in-flow descendants: a background clipped to the text shows inside
+ * the glyphs of the element's whole subtree, and a descendant keeps its text in its own lines and
+ * runs, so each box is stencilled at the offset the paint gives it. A positioned box, which its
+ * stacking context paints, and a box that opens a space of its own — where this pass cannot say
+ * which pixels its glyphs reach — are left out. A transform moves a box's paint without moving its
+ * layout, and the mask is drawn in this element's own space, so a transformed box is stencilled at
+ * its layout position. An inline box has no text of its own: its runs are the container's
+ * fragments, which the walk above draws. A descendant that clips its own overflow pushes the same
+ * content clip paint.ts uses before applying its scroll offset, so clipped glyphs never ink the
+ * outer box's mask.
  */
-function paintScrolledGlyphStencil(el: Node, x: number, y: number, w: number, h: number, radii: Radii): void {
+function paintDescendantStencil(el: Node, x: number, y: number): void {
+  if (el.sv[P.P_CONTENT_VISIBILITY] === P.CV_HIDDEN) return;
+  // A `display: contents` box has no box of its own: its children take its place in the flow.
+  for (const c of flattenContents(boxKids(el))) {
+    if (!(c instanceof Element) || display(c) === P.D_NONE) continue;
+    if (paintsInOwnSpace(c) || isOutOfFlow(c) || display(c) === P.D_INLINE) continue;
+    const cx = x + c.x;
+    const cy = y + c.y;
+    const clip = contentOverflowClip(c, cx, cy, borderRadii(c, c.w, c.h));
+    if (clip !== null) pushContentClipRect(c.serial, clip);
+    const propagate = propagatesBodyOverflow(c);
+    const sx = clipsX(c) && !propagate ? c.scrollX : 0;
+    const sy = clipsY(c) && !propagate ? c.scrollY : 0;
+    paintGlyphStencil(c, cx - sx, cy - sy);
+    if (clip !== null) hostClipPop();
+  }
+}
+
+/**
+ * The glyph stencil of a box whose text may be clipped or scrolled. A box clips its content to its
+ * normal content overflow clip and moves it by (-scrollX, -scrollY) (see paint.ts), so the
+ * stencil is drawn the same way: the text-clipped layers then show through the glyphs where the
+ * visible text is, while the layers themselves stay put, as a `scroll`-attached background does.
+ * `radii` are the border box's corners. The background is painted outside the scroll transform the
+ * compositor moves, so a scroll of such a box paints it again rather than compositing the content
+ * alone.
+ */
+function paintScrolledGlyphStencil(el: Node, x: number, y: number, radii: Radii): void {
   const root = el instanceof Element && el === document.documentElement;
-  if (!root && !(el instanceof Element && isScroller(el))) {
-    paintGlyphStencil(el, x, y);
-    return;
-  }
-  noteScrollRepaints(el);
-  // The root's scroll moves the whole page, which the viewport clips; any other scroller clips
-  // its content to its padding box, rounded with the border's curve inset by the border widths:
-  // the edge paint.ts clips the scroller's own text to, so a bordered, rounded scroller cuts the
-  // glyph ink at its corners exactly where it cuts the text.
-  const clip = !root;
-  if (clip) {
-    const pad = boxRect(el, x, y, w, h, P.BX_PADDING);
-    const r = insetRadii(radii, pad[0] - x, pad[1] - y, x + w - pad[0] - pad[2], y + h - pad[1] - pad[3]);
-    if (rounded(r)) {
-      hostClipPushRound(el.serial, P.PK_CLIP_RECT, pad[0], pad[1], pad[2], pad[3], r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
-    } else {
-      hostClipPush(el.serial, P.PK_CLIP_RECT, pad[0], pad[1], pad[2], pad[3], 0);
-    }
-  }
-  paintGlyphStencil(el, x - el.scrollX, y - el.scrollY);
-  if (clip) hostClipPop();
+  if (root || (el instanceof Element && isScroller(el))) noteScrollRepaints(el);
+  // The root's scroll moves the whole page, which the viewport clips; any other box clips its
+  // content with the same overflow clip paint.ts uses before applying its scroll offset.
+  const clip = !root && el instanceof Element ? contentOverflowClip(el, x, y, radii) : null;
+  if (clip !== null) pushContentClipRect(el.serial, clip);
+  const propagate = el instanceof Element && propagatesBodyOverflow(el);
+  const sx = root || (el instanceof Element && clipsX(el) && !propagate) ? el.scrollX : 0;
+  const sy = root || (el instanceof Element && clipsY(el) && !propagate) ? el.scrollY : 0;
+  paintGlyphStencil(el, x - sx, y - sy);
+  if (clip !== null) hostClipPop();
 }
 
 /** Whether `fragStyle` draws inside `style`, which is an inline box in `container`'s content. */
@@ -305,7 +373,7 @@ export function paintBackgroundClipText(el: Node, x: number, y: number, w: numbe
   radii: Radii, opacity: number): boolean {
   if (!hasBackgroundClipText(el)) return false;
   const color = el.sv[P.P_BACKGROUND_COLOR];
-  paintLayersInOrder(el, x, y, w, h, radii, opacity, () => paintScrolledGlyphStencil(el, x, y, w, h, radii), () => {
+  paintLayersInOrder(el, x, y, w, h, radii, opacity, () => paintScrolledGlyphStencil(el, x, y, radii), () => {
     const cr = backgroundClipBox(el, x, y, w, h);
     const rr = backgroundClipRadii(el, radii);
     // A colour that scrolls with its element's contents fills a strip that reaches past the
@@ -340,6 +408,6 @@ export function canvasColourClipsText(el: Node): boolean {
 export function paintCanvasBackgroundClipText(el: Node, x: number, y: number, w: number, h: number,
   radii: Radii, opacity: number): boolean {
   if (!hasBackgroundClipText(el)) return false;
-  paintLayersInOrder(el, x, y, w, h, radii, opacity, () => paintScrolledGlyphStencil(el, x, y, w, h, radii), null, null);
+  paintLayersInOrder(el, x, y, w, h, radii, opacity, () => paintScrolledGlyphStencil(el, x, y, radii), null, null);
   return true;
 }

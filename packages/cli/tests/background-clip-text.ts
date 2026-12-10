@@ -19,6 +19,10 @@
 // and the text-clipped one paints the body's glyphs. A rounded scroller with a transparent border
 // cuts its text-clipped colour at its padding box's inner curve, as its ordinary text is cut. A
 // justified block's text-clipped box puts its glyphs where the justified text puts them.
+// A block whose text sits in a descendant <p> clips to that text too, a transformed descendant's
+// glyphs are stencilled at their layout position, an isolated descendant's glyphs are stencilled
+// as a plain one's are, a nested overflow:hidden box clips its descendant glyphs out of the outer
+// mask, and a vertical-rl box's glyphs are stencilled where the quarter turn paints them.
 //   node tests/background-clip-text.ts
 
 import { spawnSync } from "node:child_process";
@@ -35,13 +39,15 @@ function check(name: string, ok: boolean, detail = ""): void {
 }
 
 const W = 320;
-const H = 1450;
+const H = 2490;
 
 /** Each text box: 260 wide and 60 tall, at a column the reference shares. */
 const BOX = { x: 20, w: 260, h: 60 };
 const TOP = { gradient: 20, reference: 100, solid: 180, alias: 260, wrap: 340, textOver: 460, boxOver: 540,
   inlineRef: 620, inline: 700, lineRef: 780, line: 870, body: 960,
-  scroller: 1010, rounded: 1090, roundedRef: 1180, justifyRef: 1280, justify: 1370 };
+  scroller: 1010, rounded: 1090, roundedRef: 1180, justifyRef: 1280, justify: 1370,
+  child: 1450, childRef: 1530, vert: 1610, vertRef: 1830, shift: 2050, shiftRef: 2130, isolated: 2210,
+  nestedClip: 2290, nestedClipRef: 2390 };
 /** The rounded scrollers' border box, border width and outer corner radius. */
 const ROUND = { w: 280, h: 80, border: 10, radius: 30 };
 /** The boxes whose inline spans clip to their own text: the second line's box is narrower. */
@@ -122,6 +128,41 @@ const PAGE = `<!doctype html>
   #computed, #multi, #shorthand, #webkit { display: none; }
   #multi { background-clip: padding-box, text; }
   #shorthand { background: linear-gradient(to right, rgb(1, 2, 3), rgb(4, 5, 6)) text; }
+  /* A text-clipped box whose text sits in a descendant block: the stencil covers the glyphs of
+     the element's whole subtree, so the child's text shows the colour and nothing beside it. */
+  #child, #childRef { position: absolute; left: ${BOX.x}px; width: ${BOX.w}px; height: ${BOX.h}px;
+    font: 400 32px/40px sans-serif; }
+  #child { top: ${TOP.child}px; color: transparent; background-color: rgb(0, 140, 0); background-clip: text; }
+  #childRef { top: ${TOP.childRef}px; color: rgb(0, 140, 0); }
+  #child p, #childRef p { margin: 0; }
+  /* A vertical box paints its text through a quarter turn; the stencil follows it, so the
+     vertical-rl text shows the colour where the reference's ordinary text is drawn. */
+  #vert, #vertRef { position: absolute; left: ${BOX.x}px; width: 60px; height: 200px;
+    writing-mode: vertical-rl; font: 400 32px/40px sans-serif; white-space: nowrap; }
+  #vert { top: ${TOP.vert}px; color: transparent; background-color: rgb(0, 140, 0); background-clip: text; }
+  #vertRef { top: ${TOP.vertRef}px; color: rgb(0, 140, 0); }
+  /* A transformed descendant block: the mask is drawn in the box's own space, so the child's
+     glyphs are stencilled where its layout placed them, not where its transform moves its ink. */
+  #shift, #shiftRef { position: absolute; left: ${BOX.x}px; width: ${BOX.w}px; height: ${BOX.h}px;
+    font: 400 32px/40px sans-serif; }
+  #shift { top: ${TOP.shift}px; color: transparent; background-color: rgb(0, 140, 0); background-clip: text; }
+  #shiftRef { top: ${TOP.shiftRef}px; color: rgb(0, 140, 0); }
+  #shift p { margin: 0; transform: translateX(50px); }
+  #shiftRef p { margin: 0; }
+  /* An isolated descendant block: isolation groups its blending but leaves its glyphs where they
+     are, so they are stencilled as the plain descendant's are. */
+  #isolated { position: absolute; left: ${BOX.x}px; top: ${TOP.isolated}px; width: ${BOX.w}px;
+    height: ${BOX.h}px; font: 400 32px/40px sans-serif; color: transparent;
+    background-color: rgb(0, 140, 0); background-clip: text; }
+  #isolated p { margin: 0; isolation: isolate; }
+  /* A nested overflow:hidden box inside an outer text-clipped box: the outer box reaches down to
+     80px, while the inner box clips at 40px, so the second line must leave no ink below 40px. */
+  #nestedClip, #nestedClipRef { position: absolute; left: ${BOX.x}px; width: ${BOX.w}px; height: 80px;
+    font: 400 32px/40px sans-serif; }
+  #nestedClip { top: ${TOP.nestedClip}px; color: transparent; background-color: rgb(0, 140, 0); background-clip: text; }
+  #nestedClipRef { top: ${TOP.nestedClipRef}px; color: rgb(0, 140, 0); }
+  #nestedClip .inner, #nestedClipRef .inner { height: 40px; overflow: hidden; }
+  #nestedClip p, #nestedClipRef p { margin: 0; }
 </style></head><body>
 <div class="box" id="gradient">Hamburgefonstiv</div>
 <div class="box" id="reference">Hamburgefonstiv</div>
@@ -141,6 +182,15 @@ const PAGE = `<!doctype html>
 <div class="round" id="roundedRef">MMMMMMMMMM<br>MMMMMMMMMM<br>M</div>
 <div id="justifyRef">one two three four five six seven</div>
 <div id="justify">one two three four five six seven</div>
+<div id="child"><p>Hamburgefonstiv</p></div>
+<div id="childRef"><p>Hamburgefonstiv</p></div>
+<div id="vert">Hello</div>
+<div id="vertRef">Hello</div>
+<div id="shift"><p>Hamburgefonstiv</p></div>
+<div id="shiftRef"><p>Hamburgefonstiv</p></div>
+<div id="isolated"><p>Hamburgefonstiv</p></div>
+<div id="nestedClip"><div class="inner"><p>MMMM<br>MMMM</p></div></div>
+<div id="nestedClipRef"><div class="inner"><p>MMMM<br>MMMM</p></div></div>
 <div id="computed"></div><div id="multi"></div><div id="shorthand"></div><div id="webkit"></div>
 Hamburgefonstiv
 <script src="app.ts"></script>
@@ -583,6 +633,76 @@ scrolledChecks("before the scroll", img, 40);
     }
     check("the text-clipped layer paints the body's glyphs blue", blue > 100 * k * k, `${blue} blue pixels`);
   }
+}
+
+// --- a descendant block's text ------------------------------------------------
+// A background clipped to the text covers the glyphs of the element's whole subtree, so the text
+// inside a descendant block is stencilled where the reference's ordinary text is, and the colour
+// reaches nowhere else.
+const child = compare(TOP.child, TOP.childRef);
+check("a descendant block's reference paints glyphs", child.refInk > 200, `${child.refInk} ink pixels`);
+check("a descendant block's text shows the text-clipped colour", child.ink > child.refInk * 0.6,
+  `${child.ink} of ${child.refInk} glyph pixels`);
+check("a descendant block's text inks nowhere else", child.leaks <= Math.max(2, child.refInk * 0.01),
+  `${child.leaks} pixels outside the glyphs`);
+
+// --- a vertical box's text ----------------------------------------------------
+// A vertical box paints its text through a quarter turn, and the stencil is drawn through the
+// same one: the glyphs it clips to are the ones the page draws, not a blank box.
+const vert = compare(TOP.vert, TOP.vertRef, { w: 60, h: 200 });
+check("a vertical reference paints glyphs", vert.refInk > 100, `${vert.refInk} ink pixels`);
+check("vertical text shows the text-clipped colour",
+  vert.ink > vert.refInk * 0.6 && vert.misses <= Math.max(4, vert.refInk * 0.03),
+  `${vert.ink} of ${vert.refInk} glyph pixels, ${vert.misses} missed`);
+check("vertical text inks nowhere else", vert.leaks <= Math.max(4, vert.refInk * 0.03),
+  `${vert.leaks} pixels outside the glyphs`);
+
+// --- a transformed descendant block's text -------------------------------------
+// A transform moves a descendant's paint but not its layout, and the mask belongs to the box's
+// own space, so the child's glyphs are stencilled where the layout placed them: the colour shows
+// on those glyphs and nowhere else, the place the transform moves the ink included.
+const shift = compare(TOP.shift, TOP.shiftRef);
+check("a transformed descendant's reference paints glyphs", shift.refInk > 200, `${shift.refInk} ink pixels`);
+check("a transformed descendant's text shows the text-clipped colour", shift.ink > shift.refInk * 0.6,
+  `${shift.ink} of ${shift.refInk} glyph pixels`);
+check("a transformed descendant's text inks nowhere else", shift.leaks <= Math.max(2, shift.refInk * 0.01),
+  `${shift.leaks} pixels outside the glyphs`);
+
+// --- an isolated descendant block's text --------------------------------------
+// isolation: isolate neither moves nor cuts a descendant's glyphs, so its text shows the colour
+// exactly as the plain descendant's does.
+const isolated = compare(TOP.isolated, TOP.shiftRef);
+check("an isolated descendant's text shows the text-clipped colour", isolated.ink > isolated.refInk * 0.6,
+  `${isolated.ink} of ${isolated.refInk} glyph pixels`);
+check("an isolated descendant's text inks nowhere else", isolated.leaks <= Math.max(2, isolated.refInk * 0.01),
+  `${isolated.leaks} pixels outside the glyphs`);
+
+// --- a nested overflow:hidden descendant's text --------------------------------
+// The outer text-clipped box covers both lines, while its nested overflow:hidden child clips at
+// 40px: the visible first line shows the text-clipped colour and nothing is inked below the inner
+// clip edge.
+{
+  const nested = compare(TOP.nestedClip, TOP.nestedClipRef, { w: BOX.w, h: 80 });
+  check("a nested overflow:hidden reference paints glyphs", nested.refInk > 100, `${nested.refInk} ink pixels`);
+  check("a nested overflow:hidden descendant's visible glyphs show the text-clipped colour",
+    nested.ink > nested.refInk * 0.6,
+    `${nested.ink} of ${nested.refInk} glyph pixels`);
+  check("a nested overflow:hidden descendant inks nowhere else",
+    nested.leaks <= Math.max(2, nested.refInk * 0.01),
+    `${nested.leaks} pixels outside the glyphs`);
+  let clippedInk = 0;
+  let refClippedInk = 0;
+  const x0 = Math.round(BOX.x * scale);
+  const x1 = Math.round((BOX.x + BOX.w) * scale);
+  for (let y = Math.round((TOP.nestedClip + 42) * scale); y < Math.round((TOP.nestedClip + 80) * scale); y++) {
+    for (let x = x0; x < x1; x++) if (ink(x, y)) clippedInk++;
+  }
+  for (let y = Math.round((TOP.nestedClipRef + 42) * scale); y < Math.round((TOP.nestedClipRef + 80) * scale); y++) {
+    for (let x = x0; x < x1; x++) if (ink(x, y)) refClippedInk++;
+  }
+  check("a nested overflow:hidden descendant clips glyphs below its bottom edge",
+    clippedInk === 0 && refClippedInk === 0,
+    `${clippedInk} inked pixels (ref ${refClippedInk})`);
 }
 
 // --- a justified block's stencil ----------------------------------------------
