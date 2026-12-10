@@ -3,7 +3,7 @@
 // reaches getContext through the app's module graph or an inline handler.
 //   npm test
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { canvasFeatureSources, canvasFeatureUse } from "../compiler/build.ts";
@@ -97,6 +97,80 @@ check(
   classBuild.status === 0,
   classBuild.stderr.slice(0, 400),
 );
+
+// A project can plant a link or a FIFO at the generated features file before a cache-miss build:
+// `.native` is a real directory, so directory preparation leaves the entry alone. The write must
+// refuse a symbolic link or a non-regular file, never follow it out of the project or block on it,
+// and must replace a hard link rather than write through it (the bytes land in a fresh file and
+// are renamed into place). The compiler is a stub that refuses, so a build that gets past the
+// generated modules stops there instead of compiling the runtime.
+const plantedStub = join(mkdtempSync(join(tmpdir(), "native-canvas-planted-stub-")), "scriptc");
+writeFileSync(plantedStub, "#!/bin/sh\nexit 1\n");
+chmodSync(plantedStub, 0o755);
+
+function plantedApp(name: string): { app: string; target: string; features: string } {
+  const app = mkdtempSync(join(tmpdir(), `native-canvas-${name}-`));
+  writeFileSync(
+    join(app, "index.html"),
+    '<!doctype html><html><body><script type="module" src="./app.ts"></script></body></html>\n',
+  );
+  writeFileSync(join(app, "app.ts"), 'console.log("plain");\n');
+  mkdirSync(join(app, ".native"));
+  const target = join(app, "outside.txt");
+  writeFileSync(target, "untouched");
+  return { app, target, features: join(app, ".native", "canvas-features.ts") };
+}
+
+function plantedBuild(app: string) {
+  return spawnSync("node", ["compiler/cli.ts", "build", app, "-o", join(app, "app")], {
+    cwd: join(import.meta.dirname, ".."),
+    encoding: "utf8",
+    timeout: 120_000,
+    env: { ...process.env, NATIVE_SCRIPTC: plantedStub, NATIVE_NO_CACHE: "1" },
+  });
+}
+
+const linkApp = plantedApp("planted-symlink");
+symlinkSync(linkApp.target, linkApp.features, "file");
+const linkBuild = plantedBuild(linkApp.app);
+check(
+  "a symbolic link at the features file is refused",
+  linkBuild.status !== 0 && /refusing to replace .*symbolic link/.test(linkBuild.stderr),
+  linkBuild.stderr.slice(0, 400),
+);
+check("its target keeps its contents", readFileSync(linkApp.target, "utf8") === "untouched");
+check("the link is not written through", lstatSync(linkApp.features).isSymbolicLink());
+
+const hardApp = plantedApp("planted-hardlink");
+linkSync(hardApp.target, hardApp.features);
+const hardBuild = plantedBuild(hardApp.app);
+check(
+  "a hard link at the features file is replaced, not written through",
+  !/refusing/.test(hardBuild.stderr) &&
+    readFileSync(hardApp.target, "utf8") === "untouched" &&
+    statSync(hardApp.features).ino !== statSync(hardApp.target).ino,
+  hardBuild.stderr.slice(0, 400),
+);
+check(
+  "the replacement is the generated module",
+  readFileSync(hardApp.features, "utf8").includes("installCanvasFeatures"),
+);
+
+if (process.platform === "win32") {
+  console.log("skip a FIFO at the features file: Windows has no FIFO");
+} else {
+  const fifoApp = plantedApp("planted-fifo");
+  const made = spawnSync("mkfifo", [fifoApp.features]);
+  check("a FIFO can be planted at the features file", made.status === 0, String(made.error ?? made.stderr));
+  const fifoBuild = plantedBuild(fifoApp.app);
+  const timedOut = fifoBuild.error !== undefined && (fifoBuild.error as NodeJS.ErrnoException).code === "ETIMEDOUT";
+  check(
+    "a FIFO at the features file is refused, not blocked on",
+    !timedOut && fifoBuild.status !== 0 && /not a regular file/.test(fifoBuild.stderr),
+    String(fifoBuild.error ?? fifoBuild.stderr.slice(0, 400)),
+  );
+  check("the FIFO is left in place", lstatSync(fifoApp.features).isFIFO());
+}
 
 if (failed > 0) {
   console.error(`\n${failed} failed`);
