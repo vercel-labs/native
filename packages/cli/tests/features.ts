@@ -8,8 +8,9 @@
 
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import * as ts from "typescript";
 import { FEATURES_FILE, FEATURES_SPECIFIER, featuresSource, scanFeatures, transparentRenderer, type ScanInput } from "../compiler/features.ts";
 import { programIdentity } from "../compiler/cache.ts";
 import { writeBuildTsconfig } from "../compiler/build.ts";
@@ -330,6 +331,65 @@ const without = JSON.parse(readFileSync(join(appWithout, ".native", "tsconfig.js
 ok("a build without an app tsconfig extends nothing", without.extends === undefined);
 ok("a build without an app tsconfig still maps the features module",
   without.compilerOptions.paths[FEATURES_SPECIFIER][0] === ".native/" + FEATURES_FILE);
+// A paths map resolves against the config that declares it when there is no baseUrl, including
+// through extends, and the nearest paths map wins. The generated config must resolve the same
+// modules tsc does from the app's own config.
+const pathsWork = mkdtempSync(join(tmpdir(), "native-features-paths-"));
+const moduleText = "export const x = 1;";
+function tscResolution(name: string, parentCfg: unknown, childCfg: unknown, files: { [path: string]: string }) {
+  const dir = join(pathsWork, name);
+  mkdirSync(join(dir, "app", "src"), { recursive: true });
+  mkdirSync(join(dir, "shared"), { recursive: true });
+  for (const [path, text] of Object.entries(files)) {
+    const full = join(dir, path);
+    mkdirSync(dirname(full), { recursive: true });
+    writeFileSync(full, text);
+  }
+  writeFileSync(join(dir, "shared", "tsconfig.base.json"), JSON.stringify(parentCfg));
+  writeFileSync(join(dir, "app", "tsconfig.json"), JSON.stringify(childCfg));
+  writeFileSync(join(dir, "app", "src", "app.ts"), 'import "@lib/mod";');
+  const host = { ...ts.sys, onUnRecoverableConfigFileDiagnostic: () => {} } as unknown as ts.ParseConfigFileHost;
+  const appDir = join(dir, "app");
+  const buildDir = join(appDir, ".native");
+  mkdirSync(join(buildDir, "src"), { recursive: true });
+  writeFileSync(join(buildDir, "entry.ts"), 'import "@lib/mod";');
+  writeFileSync(join(buildDir, "src", "app.ts"), 'import "@lib/mod";');
+  writeFileSync(join(buildDir, FEATURES_FILE), "export const FEATURE_FILE_INPUT = false;");
+  writeBuildTsconfig(buildDir, appDir, join(buildDir, "src"), null);
+  const appOptions = ts.getParsedCommandLineOfConfigFile(join(appDir, "tsconfig.json"), {}, host)!.options;
+  const buildOptions = ts.getParsedCommandLineOfConfigFile(join(buildDir, "tsconfig.json"), {}, host)!.options;
+  const fromApp = ts.resolveModuleName("@lib/mod", join(appDir, "src", "app.ts"), appOptions, ts.sys).resolvedModule?.resolvedFileName;
+  const fromBuild = ts.resolveModuleName("@lib/mod", join(buildDir, "src", "app.ts"), buildOptions, ts.sys).resolvedModule?.resolvedFileName;
+  const features = ts.resolveModuleName(FEATURES_SPECIFIER, join(buildDir, "src", "app.ts"), buildOptions, ts.sys).resolvedModule?.resolvedFileName;
+  return { dir, fromApp, fromBuild, features };
+}
+const both = { "shared/lib/mod.ts": moduleText, "app/lib/mod.ts": moduleText };
+const parentNoBase = tscResolution("parent-no-baseurl",
+  { compilerOptions: { paths: { "@lib/*": ["./lib/*"] } } },
+  { extends: "../shared/tsconfig.base.json" }, both);
+ok("extended paths without baseUrl resolve from the declaring config", parentNoBase.fromApp === parentNoBase.fromBuild && parentNoBase.fromApp?.endsWith("/shared/lib/mod.ts") === true);
+const parentBase = tscResolution("parent-baseurl",
+  { compilerOptions: { baseUrl: ".", paths: { "@lib/*": ["./lib/*"] } } },
+  { extends: "../shared/tsconfig.base.json" }, both);
+ok("extended paths with baseUrl resolve from that baseUrl", parentBase.fromApp === parentBase.fromBuild && parentBase.fromApp?.endsWith("/shared/lib/mod.ts") === true);
+const mixedChildPaths = tscResolution("mixed-child-paths",
+  { compilerOptions: { baseUrl: "." } },
+  { extends: "../shared/tsconfig.base.json", compilerOptions: { paths: { "@lib/*": ["./applib/*"] } } },
+  { "shared/applib/mod.ts": moduleText, "app/applib/mod.ts": moduleText });
+ok("child paths with an inherited baseUrl match tsc", mixedChildPaths.fromApp === mixedChildPaths.fromBuild && mixedChildPaths.fromApp?.endsWith("/shared/applib/mod.ts") === true);
+const mixedParentPaths = tscResolution("mixed-parent-paths",
+  { compilerOptions: { paths: { "@lib/*": ["./lib/*"] } } },
+  { extends: "../shared/tsconfig.base.json", compilerOptions: { baseUrl: "../shared" } }, both);
+ok("an inherited paths map with a child baseUrl matches tsc", mixedParentPaths.fromApp === mixedParentPaths.fromBuild && mixedParentPaths.fromApp?.endsWith("/shared/lib/mod.ts") === true);
+const childOverrides = tscResolution("child-overrides-paths",
+  { compilerOptions: { baseUrl: ".", paths: { "@lib/*": ["./lib/*"] } } },
+  { extends: "../shared/tsconfig.base.json", compilerOptions: { paths: { "@lib/*": ["./applib/*"] } } },
+  { "shared/lib/mod.ts": moduleText, "app/applib/mod.ts": moduleText });
+ok("the nearest paths map replaces the inherited one", childOverrides.fromApp === childOverrides.fromBuild);
+for (const result of [parentNoBase, parentBase, mixedChildPaths, mixedParentPaths, childOverrides]) {
+  ok("the generated config resolves the features module", result.features !== undefined && basename(result.features) === FEATURES_FILE);
+}
+rmSync(pathsWork, { recursive: true, force: true });
 rmSync(work, { recursive: true, force: true });
 
 // The identity hashes the feature decisions: a page edit that changes one is a new program.

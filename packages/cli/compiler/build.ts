@@ -826,9 +826,11 @@ export function declarationsLoadDomLib(buildDir: string): boolean {
 }
 
 /** The `paths` and `baseUrl` a tsconfig names, following its `extends` chain: the settings a
- *  build's generated tsconfig keeps when it extends the app's own. */
-function appPathOptions(appDir: string): { baseUrl: string | null; paths: { [key: string]: unknown } | null } {
-  const read = (file: string, depth: number): { baseUrl: string | null; paths: { [key: string]: unknown } | null } | null => {
+ *  build's generated tsconfig keeps when it extends the app's own. Per TypeScript, the nearest
+ *  `paths` map and the nearest `baseUrl` win independently, and a `paths` map written without a
+ *  `baseUrl` resolves against the directory of the config that declares it. */
+function appPathOptions(appDir: string): { baseUrl: string | null; paths: { [key: string]: unknown } | null; pathsDir: string | null } {
+  const read = (file: string, depth: number): { baseUrl: string | null; paths: { [key: string]: unknown } | null; pathsDir: string | null } | null => {
     if (depth > 8) return null;
     let cfg: any;
     try {
@@ -837,7 +839,7 @@ function appPathOptions(appDir: string): { baseUrl: string | null; paths: { [key
       return null;
     }
     if (cfg === null || typeof cfg !== "object") return null;
-    let inherited: { baseUrl: string | null; paths: { [key: string]: unknown } | null } = { baseUrl: null, paths: null };
+    let inherited: { baseUrl: string | null; paths: { [key: string]: unknown } | null; pathsDir: string | null } = { baseUrl: null, paths: null, pathsDir: null };
     const parents = typeof cfg.extends === "string" ? [cfg.extends] : Array.isArray(cfg.extends) ? cfg.extends.filter((v: any) => typeof v === "string") : [];
     for (const spec of parents) {
       const parent = extendsFile(spec, dirname(file));
@@ -847,17 +849,37 @@ function appPathOptions(appDir: string): { baseUrl: string | null; paths: { [key
     }
     const options = cfg.compilerOptions !== null && typeof cfg.compilerOptions === "object" ? cfg.compilerOptions : {};
     const baseUrl = typeof options.baseUrl === "string" ? resolve(dirname(file), options.baseUrl) : inherited.baseUrl;
-    let paths = inherited.paths;
+    // A config's own `paths` replaces the inherited map; the file that declares it is the base
+    // its entries resolve against when no `baseUrl` applies.
     if (options.paths !== null && typeof options.paths === "object") {
-      // Entries in the config that names them resolve against its own directory (or its baseUrl),
-      // so a child config that keeps them carries the base URL they were written for.
-      paths = { ...(paths ?? {}), ...options.paths };
+      return { baseUrl, paths: options.paths, pathsDir: dirname(file) };
     }
-    return { baseUrl, paths };
+    return { baseUrl, paths: inherited.paths, pathsDir: inherited.pathsDir };
   };
   const file = join(appDir, "tsconfig.json");
-  if (!existsSync(file)) return { baseUrl: null, paths: null };
-  return read(file, 0) ?? { baseUrl: null, paths: null };
+  if (!existsSync(file)) return { baseUrl: null, paths: null, pathsDir: null };
+  return read(file, 0) ?? { baseUrl: null, paths: null, pathsDir: null };
+}
+
+/** A path mapping rewritten from the directory that declared it to another directory, keeping
+ *  any `*` pattern. A value that is not a string is left as written. */
+function rebasePaths(paths: { [key: string]: unknown }, fromDir: string, toDir: string): { [key: string]: unknown } {
+  const rebase = (entry: string): string => {
+    const star = entry.indexOf("*");
+    const head = star < 0 ? entry : entry.slice(0, star);
+    const tail = star < 0 ? "" : entry.slice(star);
+    const slash = head.endsWith("/");
+    const base = slash ? head.slice(0, -1) : head;
+    let rel = relative(toDir, resolve(fromDir, base === "" ? "." : base)).split("\\").join("/");
+    if (rel === "") rel = ".";
+    else if (!rel.startsWith(".")) rel = "./" + rel;
+    return rel + (slash ? "/" : "") + tail;
+  };
+  const out: { [key: string]: unknown } = {};
+  for (const [key, value] of Object.entries(paths)) {
+    out[key] = Array.isArray(value) ? value.map((entry) => (typeof entry === "string" ? rebase(entry) : entry)) : value;
+  }
+  return out;
 }
 
 /** The tsconfig scriptc reads beside the build: the program's entry, the JSX mode the app asked
@@ -882,12 +904,23 @@ export function writeBuildTsconfig(buildDir: string, appDir: string, srcOut: str
   const own = join(appDir, "tsconfig.json");
   const appOptions = appPathOptions(appDir);
   const toBuild = (path: string): string => relative(buildDir, path).split("\\").join("/") || ".";
-  const baseDir = appOptions.baseUrl ?? appDir;
-  compilerOptions.baseUrl = toBuild(baseDir);
-  // Path entries resolve against the base URL, so the features module is named from there.
+  // With a baseUrl, path entries resolve against it. Without one, they resolve against the
+  // directory of the config that declared them, so a build config here rebases each entry to
+  // this directory rather than inventing a baseUrl.
+  let baseDir = buildDir;
+  let paths = appOptions.paths;
+  if (appOptions.baseUrl !== null) {
+    baseDir = appOptions.baseUrl;
+    compilerOptions.baseUrl = toBuild(baseDir);
+  } else if (paths === null) {
+    baseDir = appDir;
+    compilerOptions.baseUrl = toBuild(baseDir);
+  } else {
+    paths = rebasePaths(paths, appOptions.pathsDir ?? appDir, buildDir);
+  }
   const featuresPath = relative(baseDir, join(buildDir, FEATURES_FILE)).split("\\").join("/");
   compilerOptions.paths = {
-    ...(appOptions.paths ?? {}),
+    ...(paths ?? {}),
     [FEATURES_SPECIFIER]: [featuresPath.startsWith(".") ? featuresPath : "./" + featuresPath],
   };
   // The entry and what it imports are the program. Left to itself, the compiler also takes every
