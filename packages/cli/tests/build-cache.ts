@@ -4,7 +4,7 @@
 //   npm test
 
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -13,6 +13,7 @@ import { BuildCache, changedModules, fastKey, forgetCacheIdentities, moduleName,
 import { build, outputPaths, pageDataPath, writePageData } from "../compiler/build.ts";
 import { clearBundleDir, copyBundle, installRuntimeDataFile, removeStaleRuntimeLinks } from "../compiler/bundle.ts";
 import { writeUpdateConfig } from "../compiler/updates.ts";
+import { ELEMENT_SET_FILE } from "../compiler/element-set.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -447,6 +448,7 @@ cache!.save({
   bin: fakeBin,
   pageData: releasePage,
   program,
+  elementSet: { tags: ["p"], complete: true },
   summary: "1 node, 0 rules (0 conditional, 0 dead removed)",
   stderr: "",
   diagnostics: "",
@@ -482,6 +484,47 @@ ok("build() writes the entry's page tables into the bundle", readFileSync(pageDa
 ok("build() returns the executable it wrote", result.output === written);
 ok("build() records the program its executable compiles", readBuildRecord(appDir, written)?.program === program);
 ok("a build record is kept per output", readBuildRecord(appDir, join(work, "elsewhere")) === null);
+const factPath = join(appDir, ".native", ELEMENT_SET_FILE);
+ok("a cached build writes the element-set fact",
+  existsSync(factPath) && JSON.parse(readFileSync(factPath, "utf8")).tags.join(",") === "p");
+
+// A dev session answered from the cache writes the fact too: the write is not inside the
+// release-only bundle branch, and the entry carries the fact a dev compile computed.
+const devFast = fastKey({ ...options, dev: true });
+cache!.save({
+  key: programKey(devFast, new Map()),
+  fast: devFast,
+  out: output,
+  dev: true,
+  bin: fakeBin,
+  devData,
+  elementSet: { tags: ["dialog"], complete: true },
+  summary: "",
+  stderr: "",
+  diagnostics: "",
+  files: new Map(),
+});
+const devResult = await build(appDir, output, true);
+ok("a cached dev build is answered from the cache", devResult.cached);
+ok("a cached dev build writes the element-set fact",
+  JSON.parse(readFileSync(factPath, "utf8")).tags.join(",") === "dialog");
+// A project cannot aim the cached build's fact write outside the build directory: a linked
+// fact refuses the build, and the outside file it points at is untouched.
+if (process.platform !== "win32") {
+  const outsideFact = join(work, "outside-element-set.txt");
+  writeFileSync(outsideFact, "outside");
+  rmSync(factPath, { force: true });
+  symlinkSync(outsideFact, factPath, "file");
+  let refusedFact = false;
+  try {
+    await build(appDir, output, true);
+  } catch {
+    refusedFact = true;
+  }
+  ok("a linked element-set fact refuses the build",
+    refusedFact && readFileSync(outsideFact, "utf8") === "outside");
+  rmSync(factPath, { force: true });
+}
 if (plantedResources !== null) {
   ok("a record's data names cannot keep a planted link",
     lstatSync(join(plantedResources, ".native", "update.json.tmp"), { throwIfNoEntry: false }) === undefined &&
