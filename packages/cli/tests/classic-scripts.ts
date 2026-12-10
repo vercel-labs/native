@@ -6,7 +6,7 @@
 // classic-scripts-globals.ts; the shared page runner is classic-scripts-harness.ts.
 //   npm test
 
-import { finish, run } from "./classic-scripts-harness.ts";
+import { finish, run } from "./classic-scripts/runner.ts";
 
 const PAGE = `<!doctype html>
 <html><head><meta name="native-window" content="width=300, height=200"><style>

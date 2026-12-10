@@ -28,7 +28,7 @@ const TESTS = join(ROOT, "packages", "cli", "tests");
 const RESULTS = join(ROOT, "packages", "cli", "wpt", "results.json");
 
 /** Tests in tests/ that are helpers, local-only checks or another host's. */
-const NOT_TESTS = new Set(["suite.ts", "scratch.ts", "png.ts", "wpt-regressions.ts", "lorenz.ts", "examples.ts", "classic-scripts-harness.ts"]);
+const NOT_TESTS = new Set(["suite.ts", "scratch.ts", "png.ts", "wpt-regressions.ts", "lorenz.ts", "examples.ts"]);
 
 /** The recorded unit durations. A test points NATIVE_UNIT_DURATIONS at a synthetic file to pin a
  *  rule the real tree no longer exercises: every recorded test now fits the unit budget. */

@@ -3,7 +3,7 @@
 // other write reaches the window. Each page is a scriptc compile; see classic-scripts-harness.ts.
 //   npm test
 
-import { finish, run } from "./classic-scripts-harness.ts";
+import { finish, run } from "./classic-scripts/runner.ts";
 
 // A division inside a function body after `a++` used to open a pattern that skipped the function's
 // closing brace, merging the trailing throw into the function declaration; hoisted as a

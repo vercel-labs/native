@@ -201,6 +201,14 @@ check("a change to tests/examples.ts runs the example shards, not itself as a un
   JSON.parse(examplesTest.example_matrix).length >= 1,
   JSON.stringify(examplesTest));
 
+// A pull request that adds a helper under tests/ gets it named by the base branch's selector (its
+// NOT_TESTS list is older than the pull request's tree); the suite must skip the helper, not fail
+// the shard with "no such test".
+const helperRun = spawnSync(process.execPath, [join(ROOT, "packages/cli/tests/suite.ts"), "png.ts"], { encoding: "utf8" });
+check("a helper a selector names is skipped by the suite",
+  helperRun.status === 0 && /skipping png\.ts: not a test/.test(`${helperRun.stdout}${helperRun.stderr}`),
+  `exit ${helperRun.status}: ${(helperRun.stdout || "").slice(-200)}${(helperRun.stderr || "").slice(-200)}`);
+
 const direct = plan(["packages/cli/tests/var-blowup.ts"]);
 const directUnits = JSON.parse(direct.unit_matrix) as { shard: number; tests: string }[];
 check("a changed test runs itself", directUnits.some((shard) => shard.tests.includes("var-blowup.ts")));

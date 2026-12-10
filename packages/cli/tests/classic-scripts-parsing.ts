@@ -3,7 +3,7 @@
 // declaration and an IIFE is kept. Each page is a scriptc compile; see classic-scripts-harness.ts.
 //   npm test
 
-import { finish, run } from "./classic-scripts-harness.ts";
+import { finish, run } from "./classic-scripts/runner.ts";
 
 // A `nomodule` script is the fallback a browser without module support runs; this runtime always
 // has modules, so these never run or compile. The missing external one is skipped before its file
