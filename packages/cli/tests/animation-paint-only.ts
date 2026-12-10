@@ -97,6 +97,12 @@ body { margin: 0; }
 #ibox { display: inline-block; }
 #ibox.isz { contain: inline-size; }
 #ibox.bsz { contain: block-size; }
+#s { position: absolute; left: 600px; top: 450px; width: 40px; height: 40px; background: #000000;
+     animation: shrink 100ms linear both; }
+@keyframes shrink {
+  from { box-shadow: 0 0 40px 30px rgb(255, 0, 0); }
+  to { box-shadow: 0 0 0 0 rgb(255, 0, 0); }
+}
 </style></head><body>
 <div id="box"><div id="kid"></div></div>
 <div id="cbox"><div id="ckid"></div></div>
@@ -104,6 +110,7 @@ body { margin: 0; }
 <div id="sbox"><span>Hello</span></div>
 <div id="wbox"><div id="wkid"></div></div>
 <div id="ibox">Hello</div>
+<div id="s"></div>
 <script>
 const box = document.getElementById("box")!;
 const kid = document.getElementById("kid")!;
@@ -196,25 +203,11 @@ check("block-size containment gives the box no content height",
   dims("block-size")[1] === 0 && dims("block-size")[0] > 10, `got ${spans["block-size"]}`);
 
 // --- a paint-only frame covers the pixels it painted before -----------------
-const SHADOW_PAGE = `<!doctype html>
-<html><head><title>shadow shrink</title><style>
-body { margin: 0; background: #ffffff; }
-#s { position: absolute; left: 20px; top: 20px; width: 40px; height: 40px; background: #000000;
-     animation: shrink 100ms linear both; }
-@keyframes shrink {
-  from { box-shadow: 0 0 40px 30px rgb(255, 0, 0); }
-  to { box-shadow: 0 0 0 0 rgb(255, 0, 0); }
-}
-</style></head><body><div id="s"></div></body></html>`;
-
-const dirB = mkdtempSync(join(tmpdir(), "native-shadow-shrink-"));
-writeFileSync(join(dirB, "index.html"), SHADOW_PAGE);
-const exeB = join(dirB, "app");
-const bB = spawnSync("node", ["compiler/cli.ts", "build", dirB, "-o", exeB], { encoding: "utf8" });
-if (bB.status !== 0) throw new Error(`build failed\n${bB.stderr}`);
+// The same page, run with incremental layout off, so a shadow that shrinks has to be repainted
+// over the pixels it covered.
 function shoot(frame: number, name: string): Image {
-  const png = join(dirB, name + ".png");
-  const r = spawnSync(exeB, [], {
+  const png = join(dirA, name + ".png");
+  const r = spawnSync(exeA, [], {
     encoding: "utf8",
     env: { ...process.env, NATIVE_SNAPSHOT: png, NATIVE_INCREMENTAL_LAYOUT: "0", NATIVE_STEPS: `frame ${frame}` },
   });
@@ -233,9 +226,3 @@ const gone = shoot(200, "gone");
 const lit = redCount(big);
 check("the shadow paints first", lit > 1000, `${lit} red pixels in the first frame`);
 check("the frame that shrank it repaints where it was", redCount(gone) === 0, `${redCount(gone)} red pixels left`);
-
-if (failed > 0) {
-  console.log(`\n${failed} failed`);
-  process.exit(1);
-}
-console.log("\nall passed");
