@@ -107,6 +107,8 @@ typedef struct {
   int scratchH[GPU_SCRATCH_MAX_DEPTH][2];
   uint64_t scratchFrame[GPU_SCRATCH_MAX_DEPTH][2];
   size_t scratchBytes;
+  /** The pool's byte budget: GPU_SCRATCH_BUDGET_BYTES unless a test asked for a smaller one. */
+  size_t scratchBudget;
   // Textures replaced while the frame that last sampled them may still be in flight: Metal keeps
   // the old allocation alive until that command buffer completes, so its bytes stay in
   // scratchBytes until the frame's ring slot has completed (finding 97).
@@ -328,6 +330,12 @@ GpuMetal *gpu_metal_create(CompBackend *backend, void *layer) {
   m->backend = backend;
   m->device = mt_backend_device(backend);
   m->queue = mt_backend_queue(backend);
+  m->scratchBudget = GPU_SCRATCH_BUDGET_BYTES;
+  const char *budget_kb = getenv("NATIVE_GPU_GROUP_BUDGET_KB");
+  if (budget_kb != NULL) {
+    long kb = strtol(budget_kb, NULL, 10);
+    if (kb > 0) m->scratchBudget = (size_t)kb * 1024u;
+  }
   m->quadPipeline = mt_backend_pipeline(backend, "ui_quad");
   m->polyPipeline = mt_backend_pipeline(backend, "ui_poly");
   m->imagePipeline = mt_backend_pipeline(backend, "ui_image");
@@ -657,6 +665,28 @@ static void gpu_scratch_sweep(GpuMetal *m) {
  *  texture when it is large enough and no in-flight frame may still sample it, otherwise a
  *  texture grown to the larger of the two sizes. Answers nil when the pool's byte budget is
  *  full. */
+/** Drops every pooled scratch texture this frame has not used and whose command buffer has
+ *  completed, and answers how many it freed. A page may arrive after one that used much larger
+ *  layers; its own layers would fit the budget, but the cold textures the earlier page left would
+ *  make the pool refuse them. */
+static int gpu_scratch_evict_cold(GpuMetal *m) {
+  int freed = 0;
+  for (int d = 0; d < GPU_SCRATCH_MAX_DEPTH; d++) {
+    for (int s = 0; s < 2; s++) {
+      if (m->scratchTex[d][s] == nil) continue;
+      if (m->scratchFrame[d][s] == m->frameSeq || m->scratchFrame[d][s] + GPU_RING_SLOTS > m->frameSeq) {
+        continue; // in use now, or a frame that may still sample it
+      }
+      m->scratchBytes -= (size_t)m->scratchW[d][s] * (size_t)m->scratchH[d][s] * 4u;
+      m->scratchTex[d][s] = nil;
+      m->scratchW[d][s] = m->scratchH[d][s] = 0;
+      m->scratchFrame[d][s] = 0;
+      freed++;
+    }
+  }
+  return freed;
+}
+
 static id<MTLTexture> gpu_scratch(GpuMetal *m, int depth, int slot, int w, int h) {
   if (m == nil || depth < 0 || depth >= GPU_SCRATCH_MAX_DEPTH || slot < 0 || slot > 1) return nil;
   if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return nil;
@@ -680,8 +710,30 @@ static id<MTLTexture> gpu_scratch(GpuMetal *m, int depth, int slot, int w, int h
   // layers would otherwise hide its own memory behind the refund.
   int keepOld = cur != nil && oldBytes > 0 && used + GPU_RING_SLOTS > m->frameSeq;
   size_t held = keepOld ? m->scratchBytes : (m->scratchBytes > oldBytes ? m->scratchBytes - oldBytes : 0);
-  if (held + need > GPU_SCRATCH_BUDGET_BYTES) return nil;
-  if (keepOld && m->scratchRetiredCount >= GPU_SCRATCH_RETIRED) return nil;
+  if (held + need > m->scratchBudget ||
+      (keepOld && m->scratchRetiredCount >= GPU_SCRATCH_RETIRED)) {
+    // The pool may hold layers an earlier page left behind: drop the ones this frame has not
+    // used and whose frames have completed, then look at this slot again.
+    if (gpu_scratch_evict_cold(m) == 0) return nil;
+    cur = m->scratchTex[depth][slot];
+    cw = m->scratchW[depth][slot];
+    ch = m->scratchH[depth][slot];
+    used = m->scratchFrame[depth][slot];
+    if (cur != nil && cw >= w && ch >= h && (used == m->frameSeq || used + GPU_RING_SLOTS <= m->frameSeq)) {
+      m->scratchFrame[depth][slot] = m->frameSeq;
+      return cur;
+    }
+    nw = cw > w ? cw : w;
+    nh = ch > h ? ch : h;
+    oldBytes = (size_t)cw * (size_t)ch * 4u;
+    need = (size_t)nw * (size_t)nh * 4u;
+    keepOld = cur != nil && oldBytes > 0 && used + GPU_RING_SLOTS > m->frameSeq;
+    held = keepOld ? m->scratchBytes : (m->scratchBytes > oldBytes ? m->scratchBytes - oldBytes : 0);
+    if (held + need > m->scratchBudget ||
+        (keepOld && m->scratchRetiredCount >= GPU_SCRATCH_RETIRED)) {
+      return nil;
+    }
+  }
   id<MTLTexture> tex = gpu_mask_texture(m, nw, nh);
   if (tex == nil) return nil;
   if (cur != nil && !keepOld) m->scratchBytes -= oldBytes;
@@ -1264,18 +1316,7 @@ int gpu_metal_end_frame(GpuMetal *m) {
   m->frameOpen = NO;
   // A page that painted much larger groups than the last one leaves textures the pool no longer
   // needs; drop the ones no in-flight frame can still sample until it fits its budget again.
-  if (m->scratchBytes > GPU_SCRATCH_BUDGET_BYTES) {
-    for (int d = 0; d < GPU_SCRATCH_MAX_DEPTH && m->scratchBytes > GPU_SCRATCH_BUDGET_BYTES; d++) {
-      for (int si = 0; si < 2; si++) {
-        if (m->scratchTex[d][si] == nil) continue;
-        if (m->scratchFrame[d][si] + GPU_RING_SLOTS > m->frameSeq) continue;
-        m->scratchBytes -= (size_t)m->scratchW[d][si] * (size_t)m->scratchH[d][si] * 4u;
-        m->scratchTex[d][si] = nil;
-        m->scratchW[d][si] = m->scratchH[d][si] = 0;
-        m->scratchFrame[d][si] = 0;
-      }
-    }
-  }
+  if (m->scratchBytes > m->scratchBudget) gpu_scratch_evict_cold(m);
   // An offscreen frame (a snapshot or a headless run) is read back right after this, so wait for
   // it here. A drawable frame presents asynchronously and the ring's semaphore paces the next.
   if (m->lastOffscreen && m->lastCommandBuffer != nil && !gpu_timing_mode()) {

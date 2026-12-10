@@ -1131,6 +1131,9 @@ static int scene_mask_range(GpuScene *s, GpuMetal *gpu, CmdList *list, int list_
  *  memory is the largest group at each depth, not the sum of every group, and that is what the
  *  budget charges. */
 #define GPU_GROUP_BUDGET_BYTES (64u * 1024u * 1024u)
+/** The budget a frame uses: GPU_GROUP_BUDGET_BYTES, or NATIVE_GPU_GROUP_BUDGET_KB when a test
+ *  asks for a smaller one. */
+static size_t g_group_budget_bytes = GPU_GROUP_BUDGET_BYTES;
 /** How many nesting depths a frame's groups may occupy (the encoder's scratch array is this
  *  size; deeper nesting keeps the replay). */
 #define GPU_GROUP_MAX_DEPTH 24
@@ -1141,10 +1144,10 @@ static size_t g_group_bytes;
  *  holds is paid for, so siblings reuse their layer instead of adding a texture. Answers 0 when
  *  the frame cannot hold it. */
 static int scene_group_charge(int depth, size_t bytes) {
-  if (bytes > GPU_GROUP_BUDGET_BYTES || depth < 0 || depth >= GPU_GROUP_MAX_DEPTH) return 0;
+  if (bytes > g_group_budget_bytes || depth < 0 || depth >= GPU_GROUP_MAX_DEPTH) return 0;
   size_t held = g_group_depth_bytes[depth];
   size_t grow = bytes > held ? bytes - held : 0;
-  if (g_group_bytes > GPU_GROUP_BUDGET_BYTES - grow) return 0;
+  if (g_group_bytes > g_group_budget_bytes - grow) return 0;
   if (grow > 0) g_group_depth_bytes[depth] = bytes;
   g_group_bytes += grow;
   return 1;
@@ -1154,8 +1157,8 @@ static int scene_group_charge(int depth, size_t bytes) {
  *  every allocation counts against the budget rather than sharing its depth's charge. Answers 0
  *  when the frame cannot hold it. */
 static int scene_group_charge_alloc(size_t bytes) {
-  if (bytes > GPU_GROUP_BUDGET_BYTES) return 0;
-  if (g_group_bytes > GPU_GROUP_BUDGET_BYTES - bytes) return 0;
+  if (bytes > g_group_budget_bytes) return 0;
+  if (g_group_bytes > g_group_budget_bytes - bytes) return 0;
   g_group_bytes += bytes;
   return 1;
 }
@@ -2414,6 +2417,11 @@ static int scene_chunk_fallback(GpuScene *s, GpuMetal *gpu, const CompWalkChunk 
 int gpu_scene_build(GpuScene *s, GpuMetal *gpu, double scale, int pw, int ph, uint32_t background) {
   g_group_bytes = 0;
   memset(g_group_depth_bytes, 0, sizeof(g_group_depth_bytes));
+  const char *budget_kb = getenv("NATIVE_GPU_GROUP_BUDGET_KB");
+  if (budget_kb != NULL) {
+    long kb = strtol(budget_kb, NULL, 10);
+    if (kb > 0) g_group_budget_bytes = (size_t)kb * 1024u;
+  }
   g_scene_seq++;
   gpu_scene_reset(s);
   s->depth = 0;
