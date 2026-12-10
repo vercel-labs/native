@@ -1,0 +1,189 @@
+// The feature scan: a literal file input in the page or its code keeps the file-input feature;
+// a run-time type, a named file-input API, eval or DOM reflection keeps it too, while a page
+// that only writes non-file types drops it. A prop-derived input type is safe only when every
+// call site passes a literal other than "file". The generated tsconfig maps the feature module
+// and keeps the app's paths and baseUrl. Also the drop-of-files flag, the element set, and the
+// program identity's dependence on the feature decisions.
+//   npm test
+
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { FEATURES_FILE, FEATURES_SPECIFIER, featuresSource, scanFeatures, transparentRenderer, type ScanInput } from "../compiler/features.ts";
+import { programIdentity } from "../compiler/cache.ts";
+import { writeBuildTsconfig } from "../compiler/build.ts";
+import * as defaults from "../runtime/features-default.ts";
+
+let failed = 0;
+function ok(name: string, cond: boolean): void {
+  if (!cond) failed++;
+  console.log(`${cond ? "ok  " : "FAIL"} ${name}`);
+}
+
+function scan(input: Partial<ScanInput>): ReturnType<typeof scanFeatures> {
+  return scanFeatures({ html: "", ...input });
+}
+const app = (text: string) => [{ path: "/app.ts", text }];
+const appTsx = (text: string) => [{ path: "/app.tsx", text }];
+
+// The page's own markup, with the tag and attribute names case-insensitive and entities decoded.
+ok("a file input in the page keeps the feature", scan({ html: '<input type="file">' }).fileInput);
+ok("an upper-case file input keeps the feature", scan({ html: '<INPUT TYPE="file">' }).fileInput);
+ok("an unquoted file type keeps the feature", scan({ html: "<input type=file>" }).fileInput);
+ok("an entity-decoded file type keeps the feature", scan({ html: '<input type="&#102;ile">' }).fileInput);
+ok("a text input drops the feature", !scan({ html: '<input type="text" name="q">' }).fileInput);
+ok("a file input in a comment is not a page input", !scan({ html: '<!-- <input type="file"> -->' }).fileInput);
+ok("a file input in a script string is not page markup",
+  !scan({ html: '<script>const s = "<input type=file>";</script>' }).fileInput);
+ok("an authored directory picker keeps the feature", scan({ html: "<input webkitdirectory>" }).fileInput);
+
+// A literal construction in the page's code.
+ok("a literal createElement input with a file type keeps the feature",
+  scan({ app: app('const el = document.createElement("input"); el.type = "file";') }).fileInput);
+ok("a literal JSX file input keeps the feature",
+  scan({ app: appTsx('const el = <input type="file" />;') }).fileInput);
+ok("a literal HTML string with a file input keeps the feature",
+  scan({ app: app('el.innerHTML = "<input type=file>";') }).fileInput);
+ok("a literal parsed document with a file input keeps the feature",
+  scan({ app: app('new DOMParser().parseFromString("<input type=file>", "text/html");') }).fileInput);
+
+// A run-time type on a constructible input.
+ok("a run-time type on an input keeps the feature",
+  scan({ app: app('const el = document.createElement("input"); el.type = kind;') }).fileInput);
+ok("a run-time setAttribute type on an input keeps the feature",
+  scan({ app: app('const el = document.createElement("input"); el.setAttribute("type", kind);') }).fileInput);
+ok("a run-time type where no input can exist drops the feature",
+  !scan({ app: app("renderer.shadowMap.type = PCFShadowMap;") }).fileInput);
+ok("a run-time type on the page where the page has an input keeps the feature",
+  scan({ html: "<input>", app: app("target.type = kind;") }).fileInput);
+ok("a JSX input with a run-time type keeps the feature",
+  scan({ app: appTsx("const el = <input type={kind} />;") }).fileInput);
+ok("a JSX input with a spread keeps the feature",
+  scan({ app: appTsx("const el = <input {...props} />;") }).fileInput);
+
+// A local wrapper: the prop type is decided by the call sites.
+const wrapper = (calls: string) =>
+  `function TextInput(props: { type?: string }) {\n  return <input type={props.type === undefined ? "text" : props.type} />;\n}\n${calls}`;
+ok("a wrapper called with literal non-file types drops the feature",
+  !scan({ app: appTsx(wrapper('<TextInput type="password" />\n<TextInput />')) }).fileInput);
+ok("a wrapper called with a file type keeps the feature",
+  scan({ app: appTsx(wrapper('<TextInput type="file" />')) }).fileInput);
+ok("a wrapper called with a run-time type keeps the feature",
+  scan({ app: appTsx(wrapper("<TextInput type={kind} />")) }).fileInput);
+ok("a wrapper never called keeps the feature",
+  scan({ app: appTsx(wrapper("")) }).fileInput);
+
+// The direct API names.
+ok("showPicker keeps the feature", scan({ app: app("el.showPicker();") }).fileInput);
+ok("FileList keeps the feature", scan({ app: app("let files: FileList | null;") }).fileInput);
+ok("a files read keeps the feature", scan({ app: app("const files = input.files;") }).fileInput);
+ok("webkitRelativePath keeps both edges",
+  scan({ app: app("const path = file.webkitRelativePath;") }).fileInput &&
+  scan({ app: app("const path = file.webkitRelativePath;") }).dropFiles);
+
+// eval, Function and DOM reflection can name anything.
+ok("eval keeps both edges", scan({ app: app("eval(code);") }).fileInput && scan({ app: app("eval(code);") }).dropFiles);
+ok("Function keeps the feature", scan({ app: app("new Function(body);") }).fileInput);
+ok("Object.getPrototypeOf keeps the feature", scan({ app: app("Object.getPrototypeOf(el).value;") }).fileInput);
+ok("a computed document member keeps the feature", scan({ app: app('document["createElement"]("input");') }).fileInput);
+ok("an unreadable source keeps both edges", scan({ unreadable: true }).fileInput && scan({ unreadable: true }).dropFiles);
+
+// The drop-of-files edge is separate and smaller.
+ok("a drop handler keeps the drop edge", scan({ app: app('el.addEventListener("drop", onDrop);') }).dropFiles);
+ok("a JSX drop handler keeps the drop edge", scan({ app: appTsx("const el = <div onDrop={onDrop} />;") }).dropFiles);
+ok("a drop mention in a comment is not a handler", !scan({ app: app("// drag and drop a card\nconst drop = 1;") }).dropFiles);
+ok("a page drop attribute keeps the drop edge", scan({ html: '<div ondrop="take(event)"></div>' }).dropFiles);
+ok("a DataTransfer files read keeps the drop edge",
+  scan({ app: app("const dt = new DataTransfer(); const f = dt.files;") }).dropFiles);
+ok("an authored file input does not keep the drop edge", !scan({ html: '<input type="file">' }).dropFiles);
+
+// Dependencies contribute element construction, not the page's API use.
+ok("a dependency's files read does not keep the feature",
+  !scan({ deps: [{ path: "/deps/a.js", text: "const f = input.files;" }] }).fileInput);
+ok("a dependency that renders a file input keeps the feature",
+  scan({ deps: [{ path: "/deps/a.js", text: 'const el = document.createElement("input"); el.type = "file";' }] }).fileInput);
+ok("a dependency that registers a drop handler keeps the drop edge",
+  scan({ deps: [{ path: "/deps/a.js", text: 'el.addEventListener("drop", onDrop);' }] }).dropFiles);
+
+// Transparent DOM renderers.
+ok("react, react-dom and preact are transparent renderers",
+  transparentRenderer("/app/node_modules/react-dom/cjs/react-dom.js") &&
+  transparentRenderer("/app/node_modules/react/index.js") &&
+  transparentRenderer("/app/node_modules/preact/src/index.js"));
+ok("a component library is not a transparent renderer",
+  !transparentRenderer("/app/node_modules/@ui-sdk/core/renderer.js"));
+
+// The element set.
+const elements = scan({
+  html: '<div><input type="text"></div>',
+  app: [...appTsx('const el = <section><b /></section>;'), ...app('document.createElement("dialog");')],
+});
+ok("the element set holds the page's and the code's tags", elements.tags.join(",") === "b,dialog,div,input,section");
+ok("a literal-only program has a complete element set", elements.complete);
+ok("a run-time createElement leaves the element set incomplete", !scan({ app: app("document.createElement(tag);") }).complete);
+ok("a run-time innerHTML leaves the element set incomplete", !scan({ app: app("el.innerHTML = markup;") }).complete);
+ok("a React.createElement description leaves the element set complete",
+  scan({ app: [{ path: "/a.js", text: "React.createElement(tag, props);" }] }).complete);
+ok("a compiled jsx call names its tag",
+  scan({ app: [{ path: "/a.js", text: 'jsx("div", {});' }] }).tags.includes("div"));
+ok("a compiled jsx input with a literal file type keeps the feature",
+  scan({ app: [{ path: "/a.js", text: 'jsx("input", { type: "file" });' }] }).fileInput);
+ok("a compiled jsx call with a run-time tag leaves the element set incomplete",
+  !scan({ app: [{ path: "/a.js", text: "jsx(tag, {});" }] }).complete);
+
+// The fallback a Node program or a test reads when no generated module is on its path.
+ok("the Node fallback keeps every feature",
+  defaults.FEATURE_FILE_INPUT === true && defaults.FEATURE_DROP_FILES === true);
+
+// The generated module.
+const generated = featuresSource({ fileInput: true, dropFiles: false });
+ok("the generated module exports both decisions",
+  generated.includes("export const FEATURE_FILE_INPUT = true;") &&
+  generated.includes("export const FEATURE_DROP_FILES = false;"));
+
+// The build's tsconfig keeps the app's paths and baseUrl and maps the features module.
+const work = mkdtempSync(join(tmpdir(), "native-features-"));
+const appWithConfig = join(work, "with-config");
+const appWithout = join(work, "without");
+mkdirSync(join(appWithConfig, ".native"), { recursive: true });
+mkdirSync(join(appWithout, ".native"), { recursive: true });
+writeFileSync(join(appWithConfig, "tsconfig.json"), JSON.stringify({
+  compilerOptions: {
+    baseUrl: ".",
+    paths: { "#lib/*": ["./src/lib/*"], "#ui": ["./src/ui/index.ts"] },
+    jsx: "react-jsx",
+  },
+}));
+writeBuildTsconfig(join(appWithConfig, ".native"), appWithConfig, join(appWithConfig, ".native", "src"),
+  { jsx: "react-jsx", jsxImportSource: "/x/jsx", jsxFactory: "h", jsxFragmentFactory: "Fragment" });
+const withConfig = JSON.parse(readFileSync(join(appWithConfig, ".native", "tsconfig.json"), "utf8"));
+ok("the build tsconfig extends the app's", withConfig.extends === "../tsconfig.json");
+ok("the build tsconfig keeps the app's paths",
+  withConfig.compilerOptions.paths["#lib/*"][0] === "./src/lib/*" &&
+  withConfig.compilerOptions.paths["#ui"][0] === "./src/ui/index.ts");
+ok("the build tsconfig maps the feature module",
+  withConfig.compilerOptions.paths[FEATURES_SPECIFIER][0] === ".native/" + FEATURES_FILE);
+ok("the build tsconfig keeps the app-relative baseUrl", withConfig.compilerOptions.baseUrl === "..");
+ok("the build tsconfig keeps the entry as the project", withConfig.files.join(",") === "./entry.ts");
+
+writeBuildTsconfig(join(appWithout, ".native"), appWithout, join(appWithout, ".native", "src"), null);
+const without = JSON.parse(readFileSync(join(appWithout, ".native", "tsconfig.json"), "utf8"));
+ok("a build without an app tsconfig extends nothing", without.extends === undefined);
+ok("a build without an app tsconfig still maps the features module",
+  without.compilerOptions.paths[FEATURES_SPECIFIER][0] === ".native/" + FEATURES_FILE);
+rmSync(work, { recursive: true, force: true });
+
+// The identity hashes the feature decisions: a page edit that changes one is a new program.
+const identityOptions = { appDir: "/app", out: "/app/out", dev: false, root: dirname(fileURLToPath(import.meta.url)), input: "/app/index.html" };
+const files = new Map([["src/app.ts", "a"]]);
+const on = programIdentity({ ...identityOptions, features: "on" }, files);
+const off = programIdentity({ ...identityOptions, features: "off" }, files);
+ok("the feature decisions are part of the program identity", on !== off);
+ok("an identity without feature decisions still computes", programIdentity(identityOptions, files) !== "");
+
+if (failed > 0) {
+  console.error(`\n${failed} failed`);
+  process.exit(1);
+}
+console.log("\nall passed");
