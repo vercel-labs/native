@@ -16,18 +16,11 @@
 
 #include "backend.h"
 #include "chunks.h"
+#include "gpu_device.h"
 #include "gpu_types.h"
 
 #ifdef __cplusplus
 extern "C" {
-#endif
-
-#ifdef __OBJC__
-@class GpuMetal;
-#define GPU_METAL_PTR GpuMetal *
-#else
-struct GpuMetal;
-#define GPU_METAL_PTR struct GpuMetal *
 #endif
 
 /** A contiguous command span the GPU cannot lower yet: it is rastered with CoreGraphics, cached
@@ -125,25 +118,36 @@ void gpu_scene_reset(GpuScene *scene);
 void gpu_scene_destroy(GpuScene *scene);
 
 /**
- * Builds the scene for the display list's current state. `gpu` supplies the fallback texture
- * cache; it may be NULL for a build that can only use GPU primitives (the call then answers 0 on
- * the first fallback span). Answers 1 when the whole frame was expressed, 0 when the frame must
- * take the existing replay (a walk failure, or a fallback span with no cache).
+ * Builds the scene for the display list's current state through `dev`, asking `hooks` for the
+ * host's side. `dev` may be NULL for a build that can only use the scene's own arrays (the call
+ * then answers 0 on the first fallback span). Answers 1 when the whole frame was expressed, 0 when
+ * the frame must take the host's replay (a walk failure, or a fallback span the host declines).
  */
-int gpu_scene_build(GpuScene *scene, GPU_METAL_PTR gpu, double scale, int pw, int ph,
-                    uint32_t background);
+int gpu_scene_build(GpuScene *scene, GpuRasterDevice *dev, const GpuHostHooks *hooks, double scale,
+                    int pw, int ph, uint32_t background);
 
-/** Builds and draws one full frame through the GPU rasterizer. `target` is a backend texture id,
- *  or -1 for the window's drawable. Answers 1 when the GPU drew the frame, 0 when the frame must
- *  take the existing replay (a walk failure, a keyless fallback, or no Metal backend). */
-int gpu_raster_frame(int target, double scale, int pw, int ph);
-/** The same frame, drawn straight into a presenter stage texture (void * to an id<MTLTexture>):
- *  the picture the window shows and a damaged frame patches, with no full-surface copy. */
-int gpu_raster_frame_stage(void *texture, double scale, int pw, int ph);
-/** Reads the last GPU frame drawn into `target` back as straight RGBA8, rows top down. */
-int gpu_raster_readback(int target, unsigned char *out, int stride);
-/** Releases the rasterizer's Metal state and scene buffers (window close, process exit). */
-void gpu_raster_shutdown(void);
+/** The frame sequence the build last used, for a host that keys its own per-frame rasters. */
+uint64_t gpu_scene_seq(void);
+
+/** The bytes the last build charged to the frame's group budget, for the stats line. */
+size_t gpu_scene_group_bytes(void);
+
+// The host's fallback path, for the hooks->fallback_raster_batch implementation: the scene lowers
+// the pieces these helpers name and the host owns the rest.
+
+/** Lowers a chunk that holds nothing but one canvas or video command straight into the scene.
+ *  Called from the host's fallback hook, so it uses that build's device and hooks. Answers 1 when
+ *  the chunk was handled, 0 when it is something else. */
+int gpu_scene_chunk_media(GpuScene *scene, const CompWalkChunk *chunk, int pw, int ph);
+/** Reserves the image quad a chunk's host raster will land in, left with no texture yet. Answers
+ *  its index in scene->images, or -1 when the scene is full. */
+int gpu_scene_defer_image(GpuScene *scene, double alpha);
+/** Places a whole texture as an image quad over a device box at this point in paint order. */
+int gpu_scene_place_image(GpuScene *scene, double devX, double devY, double devW, double devH,
+                          int tex, double alpha);
+/** Notes the fallback span a chunk's raster covers, for the stats line and the tests. */
+void gpu_scene_note_fallback_span(GpuScene *scene, const CompWalkChunk *chunk, uint64_t key,
+                                  CompRect region);
 
 #ifdef __cplusplus
 }

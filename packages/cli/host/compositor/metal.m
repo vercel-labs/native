@@ -15,7 +15,7 @@
 
 #include "backend.h"
 #include "metal.h"
-#include "shader_manifest.h"
+#include "shader_manifest_metal.h"
 
 // A quad's uniform block. It must match the shader's `Uniforms` byte for byte.
 typedef struct {

@@ -1223,3 +1223,91 @@ int gpu_metal_readback(GpuMetal *m, int target, unsigned char *out, int stride) 
   return m->backend->vt->readback(m->backend, target, (CompRect){0, 0, m->lastWidth, m->lastHeight},
                                  out, stride);
 }
+
+// --- The backend-neutral device -----------------------------------------------------------------
+//
+// gpu_scene.c draws through compositor/gpu_device.h; these one-line adapters keep the scene
+// builder from naming Metal. The device borrows the rasterizer, which the host owns.
+
+static int metal_dev_begin_frame(void *impl) { return gpu_metal_begin_frame((__bridge GpuMetal *)impl); }
+
+static int metal_dev_draw_scene(void *impl, const GpuScene *scene, int target, int pw, int ph) {
+  return gpu_metal_draw_scene((__bridge GpuMetal *)impl, scene, target, pw, ph);
+}
+
+static void metal_dev_set_stage_texture(void *impl, void *texture) {
+  gpu_metal_set_stage_texture((__bridge GpuMetal *)impl, texture);
+}
+
+static int metal_dev_end_frame(void *impl) { return gpu_metal_end_frame((__bridge GpuMetal *)impl); }
+
+static void metal_dev_cancel_frame(void *impl) { gpu_metal_cancel_frame((__bridge GpuMetal *)impl); }
+
+static int metal_dev_readback(void *impl, int target, unsigned char *out, int stride) {
+  return gpu_metal_readback((__bridge GpuMetal *)impl, target, out, stride);
+}
+
+static uint64_t metal_dev_frame_seq(void *impl) {
+  return gpu_metal_frame_seq((__bridge GpuMetal *)impl);
+}
+
+static int metal_dev_glyphs_available(void *impl) {
+  return gpu_metal_glyphs_available((__bridge GpuMetal *)impl);
+}
+
+static int metal_dev_atlas_upload(void *impl, int color, int page, int x, int y, int w, int h,
+                                  const void *pixels, int stride) {
+  return gpu_metal_atlas_upload((__bridge GpuMetal *)impl, color, page, x, y, w, h, pixels,
+                                stride);
+}
+
+static int metal_dev_atlas_pages(void *impl) {
+  return gpu_metal_atlas_pages((__bridge GpuMetal *)impl);
+}
+
+static void metal_dev_fallback_begin_frame(void *impl) {
+  gpu_metal_fallback_begin_frame((__bridge GpuMetal *)impl);
+}
+
+static int metal_dev_fallback_lookup(void *impl, uint64_t key, int *x, int *y, int *w, int *h) {
+  return gpu_metal_fallback_lookup((__bridge GpuMetal *)impl, key, x, y, w, h);
+}
+
+static int metal_dev_fallback_texture(void *impl, uint64_t key, const unsigned char *rgba, int w,
+                                      int h, int x, int y) {
+  return gpu_metal_fallback_texture((__bridge GpuMetal *)impl, key, rgba, w, h, x, y);
+}
+
+static void metal_dev_fallback_end_frame(void *impl) {
+  gpu_metal_fallback_end_frame((__bridge GpuMetal *)impl);
+}
+
+static void metal_dev_wait_texture(void *impl, int tex) {
+  gpu_metal_wait_texture((__bridge GpuMetal *)impl, tex);
+}
+
+static const GpuRasterDeviceOps kMetalRasterDeviceOps = {
+  metal_dev_begin_frame,
+  metal_dev_draw_scene,
+  metal_dev_set_stage_texture,
+  metal_dev_end_frame,
+  metal_dev_cancel_frame,
+  metal_dev_readback,
+  metal_dev_frame_seq,
+  metal_dev_glyphs_available,
+  metal_dev_atlas_upload,
+  metal_dev_atlas_pages,
+  metal_dev_fallback_begin_frame,
+  metal_dev_fallback_lookup,
+  metal_dev_fallback_texture,
+  metal_dev_fallback_end_frame,
+  metal_dev_wait_texture,
+};
+
+GpuRasterDevice *gpu_metal_device(GpuMetal *m) {
+  if (m == NULL) return NULL;
+  static GpuRasterDevice device;
+  device.ops = &kMetalRasterDeviceOps;
+  device.impl = (__bridge void *)m;
+  return &device;
+}
