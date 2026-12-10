@@ -9,7 +9,7 @@ import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { prepareMetalShaders } from "../compiler/native-host.ts";
-import { spawnClang } from "./mac-compiler.ts";
+import { spawnClang } from "./mac/clang.ts";
 
 if (process.platform !== "darwin") {
   console.log("ok   the reader-table harness runs the macOS host (skipped)");
@@ -46,7 +46,7 @@ if (build.status !== 0) {
 }
 for (const source of ["audio.c", "audio-decode.c", "stb_vorbis_impl.c", "svg-filter.c"]) {
   const obj = join(dir, `${source}.o`);
-  const made = spawnSync("cc", ["-c", "-O2", "-Wall", "-std=gnu11", "-I", "host",
+  const made = spawnClang(["-c", "-O2", "-Wall", "-std=gnu11", "-I", "host",
     join("host", source), "-o", obj], { encoding: "utf8" });
   if (made.status !== 0) {
     console.error(`native: could not build ${source}`);

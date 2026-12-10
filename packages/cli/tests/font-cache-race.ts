@@ -10,7 +10,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { spawnClang } from "./mac-compiler.ts";
+import { spawnClang } from "./mac/clang.ts";
 
 if (process.platform !== "darwin") {
   console.log("ok   the host font-cache race test is macOS only (skipped)");
@@ -53,7 +53,7 @@ function runSanitizer(name: string, sanitize: string): boolean {
   objs.push(join(work, "race.o"));
   for (const source of ["audio.c", "audio-decode.c", "stb_vorbis_impl.c", "svg-filter.c"]) {
     const obj = join(work, `${source}.o`);
-    const made = spawnSync("cc", ["-c", "-O1", "-g", "-Wall", "-std=gnu11", `-fsanitize=${sanitize}`,
+    const made = spawnClang(["-c", "-O1", "-g", "-Wall", "-std=gnu11", `-fsanitize=${sanitize}`,
       "-fno-sanitize-recover=all", "-I", "host", join("host", source), "-o", obj],
       { encoding: "utf8" });
     if (made.status !== 0) {

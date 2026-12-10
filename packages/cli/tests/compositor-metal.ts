@@ -7,7 +7,7 @@ import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { prepareMetalShaders } from "../compiler/native-host.ts";
-import { spawnClang } from "./mac-compiler.ts";
+import { spawnClang } from "./mac/clang.ts";
 
 if (process.platform !== "darwin") {
   console.log("ok   the Metal backend is macOS's (skipped)");

@@ -16,7 +16,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { spawnClang } from "./mac-compiler.ts";
+import { spawnClang } from "./mac/clang.ts";
 
 if (process.platform !== "darwin") {
   console.log("ok   skipped: the box-shadow primitive parity test is macOS only");

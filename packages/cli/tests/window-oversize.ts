@@ -13,7 +13,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { spawnClang } from "./mac-compiler.ts";
+import { spawnClang } from "./mac/clang.ts";
 
 let failed = 0;
 function ok(name: string, cond: boolean, detail = ""): void {

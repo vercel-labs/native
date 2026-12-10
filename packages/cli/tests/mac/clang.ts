@@ -6,7 +6,7 @@
 //   npm test
 
 import { spawnSync, type SpawnSyncOptions } from "node:child_process";
-import { macosSdkFlags, macosToolchain } from "../compiler/native-host.ts";
+import { macosSdkFlags, macosToolchain } from "../../compiler/native-host.ts";
 
 /** Runs clang with the arguments and options a spawnSync call with the compiler had. */
 export function spawnClang(args: string[], options: SpawnSyncOptions = { encoding: "utf8" }): {

@@ -10,7 +10,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { spawnClang } from "./mac-compiler.ts";
+import { spawnClang } from "./mac/clang.ts";
 
 let failed = 0;
 function ok(name: string, cond: boolean, detail = ""): void {
@@ -51,7 +51,7 @@ if (host.status !== 0) {
 objs.push(join(dir, "line-cache.o"));
 for (const source of ["audio.c", "audio-decode.c", "stb_vorbis_impl.c", "svg-filter.c"]) {
   const obj = join(dir, `${source}.o`);
-  const made = spawnSync("cc", ["-c", "-O1", "-g", "-Wall", "-std=gnu11", "-fsanitize=address",
+  const made = spawnClang(["-c", "-O1", "-g", "-Wall", "-std=gnu11", "-fsanitize=address",
     "-fno-sanitize-recover=all", "-I", "host", join("host", source), "-o", obj], { encoding: "utf8" });
   if (made.status !== 0) {
     ok(`${source} compiles`, false, (made.stderr ?? "").slice(-800));
