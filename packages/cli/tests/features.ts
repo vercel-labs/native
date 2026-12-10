@@ -336,7 +336,7 @@ ok("a build without an app tsconfig still maps the features module",
 // modules tsc does from the app's own config.
 const pathsWork = mkdtempSync(join(tmpdir(), "native-features-paths-"));
 const moduleText = "export const x = 1;";
-function tscResolution(name: string, parentCfg: unknown, childCfg: unknown, files: { [path: string]: string }, specifiers: string[] = ["@lib/mod"]) {
+function tscResolution(name: string, parentCfg: unknown, childCfg: unknown, files: { [path: string]: string }, specifiers: string[] = ["@lib/mod"], parentFiles: { [name: string]: unknown } | null = null) {
   const dir = join(pathsWork, name);
   mkdirSync(join(dir, "app", "src"), { recursive: true });
   mkdirSync(join(dir, "shared"), { recursive: true });
@@ -345,7 +345,13 @@ function tscResolution(name: string, parentCfg: unknown, childCfg: unknown, file
     mkdirSync(dirname(full), { recursive: true });
     writeFileSync(full, text);
   }
-  writeFileSync(join(dir, "shared", "tsconfig.base.json"), JSON.stringify(parentCfg));
+  if (parentFiles !== null) {
+    for (const [parentName, parentConfig] of Object.entries(parentFiles)) {
+      writeFileSync(join(dir, "shared", parentName), JSON.stringify(parentConfig));
+    }
+  } else {
+    writeFileSync(join(dir, "shared", "tsconfig.base.json"), JSON.stringify(parentCfg));
+  }
   writeFileSync(join(dir, "app", "tsconfig.json"), JSON.stringify(childCfg));
   writeFileSync(join(dir, "app", "src", "app.ts"), 'import "@lib/mod";');
   const host = { ...ts.sys, onUnRecoverableConfigFileDiagnostic: () => {} } as unknown as ts.ParseConfigFileHost;
@@ -394,6 +400,35 @@ ok("the nearest paths map replaces the inherited one", childOverrides.fromApp ==
 for (const result of [parentNoBase, parentBase, mixedChildPaths, mixedParentPaths, childOverrides]) {
   ok("the generated config resolves the features module", result.features !== undefined && basename(result.features) === FEATURES_FILE);
 }
+// An array `extends` merges its configs in order: a later config without path options does not
+// throw away an earlier one's aliases, and baseUrl and paths can come from different entries.
+const arrayPaths = tscResolution("array-paths-first",
+  null,
+  { extends: ["../shared/a.json", "../shared/b.json"] },
+  both,
+  ["@lib/mod"],
+  { "a.json": { compilerOptions: { paths: { "@lib/*": ["./lib/*"] } } }, "b.json": { compilerOptions: { strict: true } } });
+ok("array extends keeps paths from an earlier config when a later one sets none",
+  arrayPaths.allApp["@lib/mod"] === arrayPaths.allBuild["@lib/mod"] && arrayPaths.allApp["@lib/mod"]?.endsWith("/shared/lib/mod.ts") === true);
+const arrayGenerated = JSON.parse(readFileSync(join(arrayPaths.dir, "app", ".native", "tsconfig.json"), "utf8"));
+ok("the generated config keeps the earlier array entry's paths", arrayGenerated.compilerOptions.paths["@lib/*"][0] === "../../shared/lib/*");
+const arrayBaseThenPaths = tscResolution("array-baseurl-then-paths",
+  null,
+  { extends: ["../shared/a.json", "../shared/b.json"] },
+  both,
+  ["@lib/mod"],
+  { "a.json": { compilerOptions: { baseUrl: "." } }, "b.json": { compilerOptions: { paths: { "@lib/*": ["./lib/*"] } } } });
+ok("array extends combines a baseUrl from one config with paths from another",
+  arrayBaseThenPaths.allApp["@lib/mod"] === arrayBaseThenPaths.allBuild["@lib/mod"] && arrayBaseThenPaths.allApp["@lib/mod"]?.endsWith("/shared/lib/mod.ts") === true);
+const arrayPathsThenBase = tscResolution("array-paths-then-baseurl",
+  null,
+  { extends: ["../shared/a.json", "../shared/b.json"] },
+  both,
+  ["@lib/mod"],
+  { "a.json": { compilerOptions: { paths: { "@lib/*": ["./lib/*"] } } }, "b.json": { compilerOptions: { baseUrl: "." } } });
+ok("array extends resolves earlier paths against a later baseUrl",
+  arrayPathsThenBase.allApp["@lib/mod"] === arrayPathsThenBase.allBuild["@lib/mod"] && arrayPathsThenBase.allApp["@lib/mod"]?.endsWith("/shared/lib/mod.ts") === true);
+
 // Every pattern form keeps its directory separator when rebased: a bare wildcard, a prefix, a
 // suffix and an exact file.
 const patterns = tscResolution("pattern-forms",

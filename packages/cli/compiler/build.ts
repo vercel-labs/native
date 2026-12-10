@@ -841,11 +841,18 @@ function appPathOptions(appDir: string): { baseUrl: string | null; paths: { [key
     if (cfg === null || typeof cfg !== "object") return null;
     let inherited: { baseUrl: string | null; paths: { [key: string]: unknown } | null; pathsDir: string | null } = { baseUrl: null, paths: null, pathsDir: null };
     const parents = typeof cfg.extends === "string" ? [cfg.extends] : Array.isArray(cfg.extends) ? cfg.extends.filter((v: any) => typeof v === "string") : [];
+    // An array `extends` applies its configs in order; a later one overrides only the options
+    // it sets, so paths and baseUrl from an earlier entry survive.
     for (const spec of parents) {
       const parent = extendsFile(spec, dirname(file));
       if (parent === null) continue;
       const value = read(parent, depth + 1);
-      if (value !== null) inherited = value;
+      if (value === null) continue;
+      if (value.baseUrl !== null) inherited.baseUrl = value.baseUrl;
+      if (value.paths !== null) {
+        inherited.paths = value.paths;
+        inherited.pathsDir = value.pathsDir;
+      }
     }
     const options = cfg.compilerOptions !== null && typeof cfg.compilerOptions === "object" ? cfg.compilerOptions : {};
     const baseUrl = typeof options.baseUrl === "string" ? resolve(dirname(file), options.baseUrl) : inherited.baseUrl;
