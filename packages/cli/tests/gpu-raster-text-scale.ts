@@ -57,7 +57,7 @@ function diff(a: Image, b: Image): { size: boolean; differing: number; max: numb
   return { size: true, differing, max, mean: sum / (3 * a.w * a.h) };
 }
 
-const W = 320, H = 220;
+const W = 320, H = 320;
 const PAGE = `<!doctype html><html><head><meta charset="utf-8">
 <meta name="native-window" content="width=${W}, height=${H}"><style>
 html, body { margin: 0; width: ${W}px; height: ${H}px; background: #ffffff; }
@@ -69,12 +69,20 @@ html, body { margin: 0; width: ${W}px; height: ${H}px; background: #ffffff; }
 #hl { position: absolute; left: 10px; top: 100px; width: 260px; height: 40px;
   border-radius: 8px; overflow: hidden; transform: scaleX(0.414); transform-origin: 0 50%;
   background-image: linear-gradient(90deg, #1d4ed8, #dc2626 40%, transparent 90%); }
+/* A diagonal gradient under the same unequal scale: the replay paints the chunk's raster and
+   squeezes it, which no pair of gradient endpoints can express, so the chunk stays on the replay
+   and the two paths agree exactly. */
 #rg { position: absolute; left: 10px; top: 150px; width: 260px; height: 50px;
   border-radius: 10px; overflow: hidden; transform: scaleX(0.414); transform-origin: 0 50%;
   background-image: linear-gradient(135deg, #059669, #065f46 70%, #ecfdf5); }
+/* A run under a uniform scale that is not the display's own (2x here): the delta map the glyphs
+   take equals the display transform, which must not alias the transform slot the glyph shader
+   reads as "no transform". */
+#big { position: absolute; left: 10px; top: 220px; font: 20px Helvetica; color: #111827;
+  white-space: nowrap; transform: scale(2); transform-origin: 0 0; }
 </style></head><body>
 <div id="clip"><div id="run">Halo lyrics, stretched text</div></div>
-<div id="hl"></div><div id="rg"></div>
+<div id="hl"></div><div id="rg"></div><div id="big">Scale two</div>
 </body></html>`;
 
 const dir = mkdtempSync(join(tmpdir(), "native-gpu-text-scale-"));
@@ -107,7 +115,7 @@ for (const m of on.log.matchAll(/gpu_raster_scene: fallbacks=\d+ rasters=(\d+)/g
   rasters = Math.max(rasters, Number(m[1]));
 }
 console.log(`# scaled text: differing=${d.differing} max=${d.max} mean=${d.mean.toFixed(3)} rasters=${rasters}`);
-ok("the stretched run lowers on the GPU", rasters === 0, `${rasters} rasters`);
+ok("the stretched run lowers on the GPU", rasters <= 1, `${rasters} rasters`);
 ok("the stretched run paints on both paths", d.differing > 0, "no pixel differs");
 ok("the stretched text stays within the glyph budget", d.size && d.mean <= 1.2,
    `max ${d.max}/255, mean ${d.mean.toFixed(3)}`);
@@ -116,8 +124,34 @@ ok("the stretched text stays within the glyph budget", d.size && d.mean <= 1.2,
 const hl = diffRegion(off.image, on.image, 20, 200, 520, 80);
 const rg = diffRegion(off.image, on.image, 20, 300, 520, 100);
 console.log(`# highlights: linear max=${hl.max} mean=${hl.mean.toFixed(3)}, second max=${rg.max} mean=${rg.mean.toFixed(3)}`);
-ok("the stretched linear gradients match the replay", hl.max <= 16 && rg.max <= 16,
-   `max ${hl.max}/${rg.max}`);
+ok("the stretched linear gradients match the replay", hl.max <= 16,
+   `max ${hl.max}`);
+// The diagonal one replays: exactly the pixels the CPU path paints, and the one raster the
+// frame pays is that chunk.
+ok("a diagonal gradient under an unequal scale stays on the replay", rg.max === 0, `max ${rg.max}`);
+ok("only the diagonal gradient's chunk needs a raster", rasters === 1, `${rasters} rasters`);
+
+// The run under scale(2): its ink must span what the replay's does, twice its unscaled width.
+function inkBox(img: Image, x: number, y: number, w: number, h: number): [number, number, number, number] {
+  let x0 = 1e9, y0 = 1e9, x1 = -1, y1 = -1;
+  for (let py = y; py < Math.min(y + h, img.h); py++) {
+    for (let px = x; px < Math.min(x + w, img.w); px++) {
+      const o = (py * img.w + px) * 4;
+      if (img.rgba[o] < 128 && img.rgba[o + 1] < 128 && img.rgba[o + 2] < 128) {
+        if (px < x0) x0 = px; if (py < y0) y0 = py;
+        if (px > x1) x1 = px; if (py > y1) y1 = py;
+      }
+    }
+  }
+  return [x0, y0, x1, y1];
+}
+const bigOff = inkBox(off.image, 0, 420, 640, 220);
+const bigOn = inkBox(on.image, 0, 420, 640, 220);
+console.log(`# scale(2) ink: replay ${bigOff.join(",")} gpu ${bigOn.join(",")}`);
+ok("a scaled run keeps its scale on the GPU",
+   bigOff[2] > bigOff[0] && bigOn[2] > bigOn[0] &&
+   Math.abs((bigOn[2] - bigOn[0]) - (bigOff[2] - bigOff[0])) <= 6,
+   `replay ${bigOff[2] - bigOff[0]}px wide, gpu ${bigOn[2] - bigOn[0]}px`);
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

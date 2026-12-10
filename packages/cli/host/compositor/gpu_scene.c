@@ -736,11 +736,14 @@ static int scene_chunk_text_exact(CmdList *list, size_t first, size_t count) {
         if (cmd->blur > 0) return 0;
         text = 1;
         break;
-      // A linear gradient's geometry and a rounded clip map through an axis-aligned scale
-      // exactly: the lyric highlight under a stretched run is this shape. Radial and conic
-      // gradients evaluate a shape that the replay varies under the scale, so they keep the
-      // uniform-scale requirement.
+      // A linear gradient whose direction is along an axis maps through an axis-aligned scale
+      // exactly: the lyric highlight under a stretched run is this shape. A diagonal one does
+      // not — the replay paints the chunk's own raster, whose ramp runs at the untransformed
+      // rate and is then squeezed, which no pair of endpoints can express — and radial and conic
+      // gradients evaluate a shape the scale varies too, so those keep the replay.
       case CMD_GRADIENT_LINEAR:
+        if (fabs(cmd->p2 - cmd->p0) > 1e-9 && fabs(cmd->p3 - cmd->p1) > 1e-9) return 0;
+        break;
       case CMD_CLIP:
       case CMD_CLIP_ROUND:
       case CMD_UNCLIP:
