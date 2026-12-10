@@ -674,6 +674,97 @@ function constantString(expr: string): string | null {
   return null;
 }
 
+/** Escapes a name for a regular expression. */
+function escapeRegExp(name: string): string {
+  return name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Every offset where `name` is a whole identifier in `code`. */
+function identifierAt(code: string, name: string): number[] {
+  const out: number[] = [];
+  const pattern = new RegExp(`\\b${escapeRegExp(name)}\\b`, "g");
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(code)) !== null) out.push(match.index);
+  return out;
+}
+
+/** Whether a use of a variable only reads text from it (`.textContent`, `.title`, ...). A node
+ *  handed on any other way may be adopted into the live document. */
+function textReadOnly(code: string, at: number, name: string): boolean {
+  let i = at + name.length;
+  let safe = false;
+  for (;;) {
+    let j = i;
+    while (j < code.length && /\s/.test(code[j]!)) j++;
+    if (code[j] !== ".") break;
+    const member = /^\.\s*([A-Za-z_$][\w$]*)/.exec(code.slice(j));
+    if (member === null) return false;
+    safe = ["textContent", "innerText", "title", "nodeType", "nodeName"].includes(member[1]!);
+    i = j + member[0].length;
+  }
+  return safe;
+}
+
+/** One declaration of a variable that holds a value whose flow the scan follows. */
+interface Decl {
+  name: string;
+  /** The offset of the name in its declaration. */
+  at: number;
+  exported: boolean;
+}
+
+/** The variable a call's result is assigned to, when the call's statement is a plain
+ *  declaration or assignment of it; null when the result flows anywhere else. */
+function assignmentBinding(code: string, callIndex: number): Decl | null {
+  let start = callIndex;
+  while (start > 0) {
+    const c = code[start - 1];
+    if (c === ";" || c === "{" || c === "}") break;
+    start--;
+  }
+  const prefix = code.slice(start, callIndex);
+  const decl = /(?:^|[\s;{])(export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=/.exec(prefix);
+  if (decl === null) return null;
+  const rest = prefix.slice(decl.index + decl[0].length);
+  if (!/^[()\[\]\w$.\s]*$/.test(rest)) return null;
+  const name = decl[2]!;
+  const keyword = /(?:const|let|var)\s+/.exec(decl[0]);
+  const at = start + decl.index + (keyword === null ? 0 : keyword.index + keyword[0].length);
+  return { name, at, exported: decl[1] !== undefined };
+}
+
+/** The variables that hold a `<template>` element, from `createElement("template")` or from a
+ *  page `<template>` id. The string arguments are read from the source text, while the match
+ *  itself must be code: a comment or a string literal is not a declaration. */
+function declaredTemplates(text: string, code: string, templateIds: ReadonlySet<string>): Decl[] {
+  const out: Decl[] = [];
+  for (const match of text.matchAll(/(?:^|[\s;{])(export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*document\s*\.\s*createElement\s*\(\s*(["'`])template\3\s*\)/g)) {
+    if (code.slice(match.index, match.index + match[0].length).trim() === "") continue;
+    const name = match[2]!;
+    const keyword = /(?:const|let|var)\s+/.exec(match[0]);
+    out.push({ name, at: (match.index ?? 0) + (keyword === null ? 0 : keyword.index + keyword[0].length), exported: match[1] !== undefined });
+  }
+  for (const match of text.matchAll(/(?:^|[\s;{])(export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:document\s*\.\s*)?(?:getElementById|querySelector)\s*\(\s*(["'`])(?:#)?([^"'`]*)\3\s*\)/g)) {
+    if (!templateIds.has(match[4]!)) continue;
+    if (code.slice(match.index, match.index + match[0].length).trim() === "") continue;
+    const name = match[2]!;
+    const keyword = /(?:const|let|var)\s+/.exec(match[0]);
+    out.push({ name, at: (match.index ?? 0) + (keyword === null ? 0 : keyword.index + keyword[0].length), exported: match[1] !== undefined });
+  }
+  return out;
+}
+
+/** Whether a followed value escapes in a way other than reading text out of it: adopted,
+ *  imported, appended, passed on, returned or exported. */
+function escapes(code: string, decl: Decl, excluded: ReadonlySet<number>): boolean {
+  if (decl.exported) return true;
+  for (const at of identifierAt(code, decl.name)) {
+    if (excluded.has(at)) continue;
+    if (!textReadOnly(code, at, decl.name)) return true;
+  }
+  return false;
+}
+
 /** The name of the component whose body holds `pos`: the nearest preceding function or
  *  capitalized arrow-function declaration. */
 function enclosingComponent(code: string, pos: number): string | null {
@@ -760,7 +851,7 @@ interface SourceFacts extends JsxFacts {
 
 /** The facts one source contributes. Element construction is read from every source; the
  *  file-input and drop surfaces are the app's own use (see scanFeatures). */
-function scanSource(text: string): SourceFacts {
+function scanSource(text: string, templateIds: ReadonlySet<string> = new Set()): SourceFacts {
   const { code, literals, dynamicTemplate } = blankSource(text);
   const facts = scanJsx(text, code, literals) as SourceFacts;
   // A compiled jsx call with a run-time tag can name any element.
@@ -770,6 +861,13 @@ function scanSource(text: string): SourceFacts {
   facts.dropHandler = false;
   facts.dropApi = false;
   facts.reflection = false;
+  // Inert documents: a DOMParser result, and the content of a <template>. Nodes in them are
+  // live only once adopted or appended into the page, so each value's other uses decide.
+  const parsed: Decl[] = [];
+  const templates = declaredTemplates(text, code, templateIds);
+  const templateExcluded = new Map<string, Set<number>>();
+  const templateDynamic = new Set<string>();
+  for (const decl of templates) templateExcluded.set(decl.name, new Set([decl.at]));
 
   const wholeArgument = (pos: number, allowed: readonly string[]): Literal | null => {
     const lit = literalAt(code, literals, pos);
@@ -800,13 +898,46 @@ function scanSource(text: string): SourceFacts {
         facts.tags.add(tag.value.toLowerCase());
         if (tag.value.toLowerCase() === "input") facts.input = true;
       }
+    } else if (name === "parseFromString") {
+      const html = wholeArgument(open + 1, [")", ","]);
+      const type = literalAt(code, literals, argumentStart(code, open, 1));
+      const before = code.slice(Math.max(0, (match.index ?? 0) - 48), match.index ?? 0);
+      const parser = receiver === ""
+        ? /new\s+DOMParser\s*\(\s*\)\s*$/.test(before)
+        : new RegExp(`\\b${escapeRegExp(receiver)}\\s*=\\s*new\\s+DOMParser\\s*\\(\\s*\\)`).test(code);
+      if (!parser) {
+        // Some other parser's method: not known to be inert.
+        if (html === null) facts.dynamicMarkup = true;
+        else {
+          for (const tag of tagsIn(html.value)) facts.tags.add(tag);
+          if (tagsIn(html.value).includes("input")) facts.input = true;
+          if (fileInputInHtml(html.value)) facts.fileInput = true;
+        }
+        continue;
+      }
+      // An XML document cannot hold an HTML input.
+      if (type !== null && type.value.toLowerCase() !== "text/html") continue;
+      if (html !== null) {
+        // Markup this scan can read: it is a file input only when the text names one.
+        for (const tag of tagsIn(html.value)) facts.tags.add(tag);
+        if (tagsIn(html.value).includes("input")) facts.input = true;
+        if (fileInputInHtml(html.value)) facts.fileInput = true;
+        continue;
+      }
+      // Run-time markup in an inert document: its nodes count only if the value escapes.
+      const binding = assignmentBinding(code, match.index ?? 0);
+      if (binding === null) {
+        facts.fileInput = true;
+        facts.dynamicTag = true;
+      } else {
+        parsed.push(binding);
+      }
     } else {
-      // insertAdjacentHTML's source is its second argument; DOMParser's is its first.
-      const at = name === "insertAdjacentHTML" ? argumentStart(code, open, 1) : open + 1;
+      // insertAdjacentHTML's source is its second argument.
+      const at = argumentStart(code, open, 1);
       const html = at < 0 ? null : wholeArgument(at, [")", ","]);
-      const type = name === "parseFromString" ? literalAt(code, literals, argumentStart(code, open, 1)) : null;
-      if (html === null || (name === "parseFromString" && type === null)) facts.dynamicMarkup = true;
-      else if (name !== "parseFromString" || (type !== null && type.value.toLowerCase() === "text/html")) {
+      if (html === null) facts.dynamicMarkup = true;
+      else {
         for (const tag of tagsIn(html.value)) facts.tags.add(tag);
         if (tagsIn(html.value).includes("input")) facts.input = true;
         if (fileInputInHtml(html.value)) facts.fileInput = true;
@@ -816,7 +947,32 @@ function scanSource(text: string): SourceFacts {
 
   // An HTML source written into an element, or into the document.
   for (const match of code.matchAll(/\.(?:inner|outer)HTML\s*(\+?=)(?!=)/g)) {
-    const value = wholeArgument((match.index ?? 0) + match[0].length, [";", "\n", "}", ")", ","]);
+    const at = match.index ?? 0;
+    const value = wholeArgument(at + match[0].length, [";", "\n", "}", ")", ","]);
+    // A write into a <template> builds its inert content, not live nodes.
+    const before = code.slice(0, at);
+    const receiver = /([A-Za-z_$][\w$]*)\s*$/.exec(before);
+    const template = receiver === null ? undefined : templates.find((decl) => decl.name === receiver[1]!);
+    const directTemplate = /document\s*\.\s*(?:getElementById|querySelector)\s*\(\s*(["'`])(?:#)?([^"'`]*)\1\s*\)\s*$/.exec(text.slice(0, at));
+    const inert = template !== undefined ||
+      (directTemplate !== null && templateIds.has(directTemplate[2]!));
+    if (inert) {
+      if (template !== undefined) {
+        templateExcluded.get(template.name)!.add(at - receiver![0].length + receiver![0].lastIndexOf(template.name));
+      }
+      if (value !== null) {
+        for (const tag of tagsIn(value.value)) facts.tags.add(tag);
+        if (tagsIn(value.value).includes("input")) facts.input = true;
+        if (fileInputInHtml(value.value)) facts.fileInput = true;
+      } else if (template !== undefined) {
+        templateDynamic.add(template.name);
+      } else {
+        // An unbound template element's undecided content can be adopted anywhere.
+        facts.fileInput = true;
+        facts.dynamicTag = true;
+      }
+      continue;
+    }
     if (value === null) facts.dynamicMarkup = true;
     else {
       for (const tag of tagsIn(value.value)) facts.tags.add(tag);
@@ -887,6 +1043,23 @@ function scanSource(text: string): SourceFacts {
   }
   if (/\bdocument\s*\[\s*["'`]/.test(code) || /\bwindow\s*\[\s*["'`]/.test(code)) facts.reflection = true;
 
+  // A parsed document, or a template's dynamic content, reaches the page only through a use
+  // this scan cannot follow: adopted, imported, appended or passed on. Reading text from it
+  // does not.
+  for (const binding of parsed) {
+    if (escapes(code, binding, new Set([binding.at]))) {
+      facts.fileInput = true;
+      facts.dynamicTag = true;
+    }
+  }
+  for (const decl of templates) {
+    if (!templateDynamic.has(decl.name)) continue;
+    if (escapes(code, decl, templateExcluded.get(decl.name)!)) {
+      facts.fileInput = true;
+      facts.dynamicTag = true;
+    }
+  }
+
   return facts;
 }
 
@@ -913,10 +1086,16 @@ export function scanFeatures(input: ScanInput): FeatureScan {
   let inputPossible = tags.has("input");
   let dynamicTag = false;
 
+  const templateIds = new Set<string>();
   for (const tag of htmlTags(input.html)) {
     tags.add(tag.name);
     for (const name of tag.attrs.keys()) {
       if (/^on(?:drop|dragover|dragenter|dragleave|dragstart)$/.test(name)) dropFiles = true;
+    }
+    if (tag.name === "template") {
+      const id = tag.attrs.get("id");
+      if (id !== undefined && id !== "") templateIds.add(decodeEntities(id));
+      continue;
     }
     if (tag.name !== "input") continue;
     inputPossible = true;
@@ -955,11 +1134,11 @@ export function scanFeatures(input: ScanInput): FeatureScan {
   };
 
   for (const source of appSources) {
-    const facts = scanSource(source.text);
+    const facts = scanSource(source.text, templateIds);
     factsApp.push(facts);
     collect(facts);
   }
-  for (const source of input.deps ?? []) collect(scanSource(source.text));
+  for (const source of input.deps ?? []) collect(scanSource(source.text, templateIds));
 
   // An input whose type comes from a prop is safe only when every call site passes a literal
   // type that is not "file", or passes none (which leaves the browser's default, "text").

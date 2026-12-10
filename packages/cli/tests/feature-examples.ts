@@ -1,8 +1,9 @@
 // The feature scan over every example: none of the shipped apps uses a file input or a drop of
-// files, so the page's own code drops both features. The apps listed below keep them: a copied
-// source parses HTML from a run-time value, which the fail-closed scan cannot read as safe. The
-// scan runs over the same copied sources a build reads (the page, its scripts and handlers, the
-// app's files and the dependencies they reach), with transparent renderers left out.
+// files, so the page's own code drops both features. The apps listed below keep one: a copied
+// source writes live HTML from a run-time value, or a parsed document escapes the code that read
+// it. The scan runs over the same copied sources a build reads (the page, its scripts and
+// handlers, the app's files and the dependencies they reach), with transparent renderers left
+// out.
 //   npm test
 //   node tests/feature-examples.ts ui-dashboard todo   (just those examples)
 
@@ -75,13 +76,21 @@ const names = process.argv.slice(2).length > 0
   ? process.argv.slice(2)
   : readdirSync(EXAMPLES, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort();
 
-/** The examples whose app or copied sources write HTML from a run-time value: the page's own
- *  innerHTML snapshots, three.js parsing a response, and the UI SDK components that write a
- *  rendered value into innerHTML. A dependency module the page never calls is removed by the
- *  linker; until the scan can tell, it keeps the features. */
-const MARKUP_FROM_VALUE = new Set([
+/** The examples that keep the file-input feature: the page's own innerHTML snapshots, three.js
+ *  returning a parsed document (its nodes can still be adopted by its caller), and the UI SDK
+ *  components that write a rendered value into innerHTML. A dependency module the page never
+ *  calls is removed by the linker; until the scan can tell, it keeps the feature. */
+const FILE_INPUT_ON = new Set([
   "editor",
   "three-game", "three-hero", "orbit",
+  "chat", "checkout", "data-table", "gallery", "halyard", "kanban", "notes", "player",
+  "pulse", "quarry", "tessel", "ui-dashboard", "ui-settings",
+]);
+
+/** The examples that keep the drop-files feature: only a live HTML write from a run-time value.
+ *  A parsed document that escapes code keeps the file-input feature but not this one. */
+const DROP_FILES_ON = new Set([
+  "editor",
   "chat", "checkout", "data-table", "gallery", "halyard", "kanban", "notes", "player",
   "pulse", "quarry", "tessel", "ui-dashboard", "ui-settings",
 ]);
@@ -102,20 +111,24 @@ for (const name of names) {
   if (isReact) react++;
   else plain++;
   const scan = scanExample(dir);
-  if (MARKUP_FROM_VALUE.has(name)) {
+  if (FILE_INPUT_ON.has(name)) {
     check(`${name}: keeps the file-input feature for unreadable HTML`, scan.fileInput);
+  } else {
+    check(`${name}: file input off`, !scan.fileInput);
+  }
+  if (DROP_FILES_ON.has(name)) {
     check(`${name}: keeps the drop-files feature for unreadable HTML`, scan.dropFiles);
   } else {
-    off.push(name);
-    check(`${name}: file input off`, !scan.fileInput);
     check(`${name}: drop files off`, !scan.dropFiles);
   }
+  if (!FILE_INPUT_ON.has(name) && !DROP_FILES_ON.has(name)) off.push(name);
 }
 
 check("the examples are all measured", plain + react === names.filter((name) => existsSync(join(EXAMPLES, name, "index.html"))).length);
 console.log(`\n${plain} plain, ${react} React/UI SDK`);
 console.log(`drops both features (${off.length}): ${off.join(", ")}`);
-console.log(`keeps both features (${MARKUP_FROM_VALUE.size}): ${[...MARKUP_FROM_VALUE].sort().join(", ")}`);
+console.log(`keeps the file-input feature (${FILE_INPUT_ON.size}): ${[...FILE_INPUT_ON].sort().join(", ")}`);
+console.log(`keeps the drop-files feature (${DROP_FILES_ON.size}): ${[...DROP_FILES_ON].sort().join(", ")}`);
 if (failed > 0) {
   console.error(`\n${failed} failed`);
   process.exit(1);

@@ -160,6 +160,54 @@ ok("react, react-dom and preact are transparent renderers",
 ok("a component library is not a transparent renderer",
   !transparentRenderer("/app/node_modules/@ui-sdk/core/renderer.js"));
 
+// A parsed document is inert: its nodes reach the page only when the value escapes the code
+// that read it, or when the markup itself names a file input.
+ok("a literal parsed document with no file input does not keep the feature",
+  !scan({ app: app('new DOMParser().parseFromString("<p>hi</p>", "text/html");') }).fileInput);
+ok("a parsed document with run-time markup and no other use does not keep the feature",
+  !scan({ app: app('const doc = new DOMParser().parseFromString(markup, "text/html");') }).fileInput);
+ok("a parsed document read only for its text does not keep the feature",
+  !scan({ app: app('const doc = new DOMParser().parseFromString(markup, "text/html"); console.log(doc.body.textContent);') }).fileInput);
+ok("a parsed document adopted into the page keeps the feature",
+  scan({ app: app('const doc = new DOMParser().parseFromString(markup, "text/html"); live.appendChild(doc.body.firstChild);') }).fileInput);
+ok("a parsed node imported into the page keeps the feature",
+  scan({ app: app('const doc = new DOMParser().parseFromString(markup, "text/html"); document.importNode(doc.body, true);') }).fileInput);
+ok("a parsed node adopted into the page keeps the feature",
+  scan({ app: app('const doc = new DOMParser().parseFromString(markup, "text/html"); document.adoptNode(doc.body);') }).fileInput);
+ok("parsed nodes replacing a live element's children keep the feature",
+  scan({ app: app('const doc = new DOMParser().parseFromString(markup, "text/html"); live.replaceChildren(doc.body);') }).fileInput);
+ok("a parsed node inserted before a live node keeps the feature",
+  scan({ app: app('const doc = new DOMParser().parseFromString(markup, "text/html"); live.insertBefore(doc.body, live.firstChild);') }).fileInput);
+ok("a parsed document passed on keeps the feature",
+  scan({ app: app('const doc = new DOMParser().parseFromString(markup, "text/html"); handle(doc);') }).fileInput);
+ok("a returned parsed document keeps the feature",
+  scan({ app: app('function f() { return new DOMParser().parseFromString(markup, "text/html"); }') }).fileInput);
+ok("an exported parsed document keeps the feature",
+  scan({ app: app('export const doc = new DOMParser().parseFromString(markup, "text/html");') }).fileInput);
+ok("another object's parseFromString is not inert",
+  scan({ app: app('const doc = thing.parseFromString(markup, "text/html");') }).fileInput);
+ok("an XML parse does not keep the feature for HTML markup",
+  !scan({ app: app('new DOMParser().parseFromString(\'<input type="file"/>\', "image/svg+xml");') }).fileInput);
+
+// A template's content is inert until adopted or appended.
+const template = (body: string, rest = "") => `const tpl = document.createElement("template");\n${body}\n${rest}`;
+ok("a template's run-time content with no other use does not keep the feature",
+  !scan({ app: app(template("tpl.innerHTML = markup;")) }).fileInput);
+ok("a template's run-time content adopted into the page keeps the feature",
+  scan({ app: app(template("tpl.innerHTML = markup;", "live.append(tpl.content);")) }).fileInput);
+ok("a template's literal file input keeps the feature",
+  scan({ app: app(template("tpl.innerHTML = '<input type=\"file\">';")) }).fileInput);
+ok("a template's literal markup with no file input does not keep the feature",
+  !scan({ app: app(template('tpl.innerHTML = "<p>hi</p>";')) }).fileInput);
+ok("a page template written from a value without a binding keeps the feature",
+  scan({ html: '<template id="t"></template>', app: app('document.getElementById("t").innerHTML = markup;') }).fileInput);
+ok("a page template variable whose content stays inert does not keep the feature",
+  !scan({ html: '<template id="t"></template>', app: app('const t = document.getElementById("t"); t.innerHTML = markup;') }).fileInput);
+ok("a page template variable whose content is adopted keeps the feature",
+  scan({ html: '<template id="t"></template>', app: app('const t = document.getElementById("t"); t.innerHTML = markup; live.append(t.content);') }).fileInput);
+ok("a literal file input inside a page template keeps the feature",
+  scan({ html: '<template id="t"><input type="file"></template>' }).fileInput);
+
 // The element set.
 const elements = scan({
   html: '<div><input type="text"></div>',
