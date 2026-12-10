@@ -31,10 +31,10 @@ jobs:
       wpt_pages: ${{ steps.plan.outputs.wpt_pages }}
       wpt_dirs: ${{ steps.plan.outputs.wpt_dirs }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: canary
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
       - name: Plan the full run's shards
@@ -50,11 +50,11 @@ jobs:
       matrix:
         shard: ${{ fromJSON(needs.plan.outputs.wpt_matrix) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: canary
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
           cache: pnpm
@@ -70,7 +70,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Restore the WPT checkout
         id: wpt-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cache/native/wpt
           key: wpt-checkout-${{ hashFiles('packages/cli/compiler/wpt-pin.ts', 'packages/cli/compiler/wpt.ts') }}
@@ -83,7 +83,7 @@ jobs:
         run: echo "version=$(node -p 'require("./node_modules/scriptc/package.json").version')" >> "$GITHUB_OUTPUT"
       - name: Restore the compiler's object cache
         id: scriptc-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/scriptc-cache
           key: scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}
@@ -102,7 +102,7 @@ jobs:
       - name: Save the compiler's object cache
         if: always() && matrix.shard.shard == 1 && steps.scriptc-cache.outputs.cache-hit != 'true'
         continue-on-error: true
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/scriptc-cache
           key: scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}-wpt-${{ github.sha }}
@@ -130,7 +130,7 @@ jobs:
       - name: Save the WPT checkout
         if: matrix.shard.shard == 1 && steps.wpt-cache.outputs.cache-hit != 'true'
         continue-on-error: true
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cache/native/wpt
           key: ${{ steps.wpt-cache.outputs.cache-primary-key }}

@@ -31,17 +31,19 @@ on:
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions:
+  contents: read
 
 jobs:
   checks:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           # A pull request's new examples are compared with those on its base commit.
           fetch-depth: 0
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
           cache: pnpm
@@ -76,11 +78,11 @@ jobs:
     outputs:
       shards: ${{ steps.select.outputs.shards }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           # The changed-file list is the merge base against the base branch.
           fetch-depth: 0
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
       - name: Select the examples this change touches
@@ -129,9 +131,9 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
             /opt/hostedtoolcache/CodeQL /usr/local/.ghcup /usr/share/swift
           df -h /
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
           cache: pnpm
@@ -147,7 +149,7 @@ jobs:
           sudo apt-get clean
       - name: Restore the FFmpeg the Linux host decodes video with
         id: ffmpeg-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: packages/cli/host/ffmpeg/prefix
           # The build's inputs are the script and the release it fetches, so a change to either
@@ -165,7 +167,7 @@ jobs:
           github.event_name != 'pull_request' && matrix.shard == 1 &&
           steps.ffmpeg-cache.outputs.cache-hit != 'true'
         continue-on-error: true
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: packages/cli/host/ffmpeg/prefix
           key: ${{ steps.ffmpeg-cache.outputs.cache-primary-key }}
@@ -183,7 +185,7 @@ jobs:
       # a compile of the whole runtime into a link of objects this run did not change.
       - name: Restore the compiler's object cache
         id: scriptc-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           # scriptc's own default is ~/.cache/scriptc on Linux and ~/Library/Caches/scriptc on
           # macOS, so the workflow names one directory and both hosts read and write the same
@@ -229,7 +231,7 @@ jobs:
           github.event_name != 'pull_request' && matrix.shard == 1 &&
           steps.scriptc-cache.outputs.cache-hit != 'true'
         continue-on-error: true
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/scriptc-cache
           key: ${{ steps.scriptc-cache.outputs.cache-primary-key }}
@@ -274,9 +276,9 @@ jobs:
       # space. scriptc's object cache is the one worth keeping warm.
       NATIVE_NO_CACHE: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
           cache: pnpm
@@ -291,7 +293,7 @@ jobs:
       # ~/Library/Caches on macOS, so the workflow names one directory for both hosts.
       - name: Restore the compiler's object cache
         id: scriptc-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/scriptc-cache
           key: >-
@@ -324,7 +326,7 @@ jobs:
         if: >-
           matrix.shard == 1 && steps.scriptc-cache.outputs.cache-hit != 'true'
         continue-on-error: true
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/scriptc-cache
           key: ${{ steps.scriptc-cache.outputs.cache-primary-key }}
@@ -349,9 +351,9 @@ jobs:
     if: ${{ github.event_name != 'pull_request' }}
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
           cache: pnpm
@@ -422,7 +424,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           # A rerun of an older push needs the newer commits to tell whether the tag already names
           # one.
