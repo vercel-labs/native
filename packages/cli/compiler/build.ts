@@ -2674,12 +2674,271 @@ function globalAliasNames(texts: readonly string[]): string[] {
   return [...names].filter((name) => !(GLOBAL_OBJECTS as readonly string[]).includes(name));
 }
 
+/** A token of the escape scan. Comments are dropped; string, template and regular expression
+ *  literals stay whole, so a `//` inside one is not a comment. */
+type EscapeToken = { kind: "id" | "number" | "string" | "template" | "regex" | "punct"; text: string; start: number; end: number };
+
+/** Where code starts again after JSX text: the next tag or `{` expression. -1 when there is
+ *  none, which means the quote was not JSX text. */
+function jsxBoundary(text: string, i: number): number {
+  for (let j = i; j < text.length; j++) {
+    if (text.charAt(j) === "<" || text.charAt(j) === "{") return j;
+  }
+  return -1;
+}
+
+/** Punctuators the escape scan tells apart, longest first. */
+const ESCAPE_PUNCTUATORS = [
+  ">>>=", "...", "===", "!==", "**=", "&&=", "||=", "??=", "<<=", ">>=", ">>>",
+  "=>", "==", "!=", "<=", ">=", "&&", "||", "??", "++", "--", "**", "+=", "-=",
+  "*=", "/=", "%=", "&=", "|=", "^=", "<<", ">>", "?.",
+];
+
+/** The text as tokens for the escape scan, or null when it can't be tokenized (an unterminated
+ *  literal or comment), in which case the caller links: it fails closed. */
+function scanTokens(text: string): EscapeToken[] | null {
+  const tokens: EscapeToken[] = [];
+  const braces: boolean[] = [];
+  let expectExpression = true;
+  let i = 0;
+  try {
+    while (i < text.length) {
+      const ch = text.charAt(i);
+      if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") { i++; continue; }
+      if (ch === "/" && text.charAt(i + 1) === "/") { while (i < text.length && text.charAt(i) !== "\n") i++; continue; }
+      if (ch === "/" && text.charAt(i + 1) === "*") {
+        i += 2;
+        while (i < text.length && !(text.charAt(i) === "*" && text.charAt(i + 1) === "/")) i++;
+        if (i >= text.length) return null;
+        i += 2;
+        continue;
+      }
+      // A regex literal where an expression may start; `</` (a JSX closing tag) is not one.
+      if (ch === "/" && expectExpression && text.charAt(i - 1) !== "<") {
+        const end = regexLiteralEnd(text, i);
+        if (end !== null) { tokens.push({ kind: "regex", text: text.slice(i, end), start: i, end }); i = end; expectExpression = false; continue; }
+      }
+      if (ch === "'" || ch === '"' || ch === "`") {
+        let end = 0;
+        try {
+          end = ch === "`" ? templateLiteralEnd(text, i) : stringLiteralEnd(text, i);
+        } catch {
+          // JSX text can hold an apostrophe or a quote ("Don't", 'he said "hi"'), which isn't a
+          // string. Skip to the next tag or `{` expression, where code starts again; when there
+          // is none the text isn't a page with JSX text, so it fails closed.
+          const next = jsxBoundary(text, i + 1);
+          if (next < 0) return null;
+          i = next;
+          continue;
+        }
+        tokens.push({ kind: ch === "`" ? "template" : "string", text: text.slice(i, end), start: i, end });
+        i = end;
+        expectExpression = false;
+        continue;
+      }
+      if (/[A-Za-z_$]/.test(ch)) {
+        const word = /^[A-Za-z_$][\w$]*/.exec(text.slice(i)) as RegExpExecArray;
+        tokens.push({ kind: "id", text: word[0], start: i, end: i + word[0].length });
+        i += word[0].length;
+        expectExpression = EXPRESSION_KEYWORDS.has(word[0]);
+        continue;
+      }
+      if (/[0-9]/.test(ch)) {
+        const number = /^[0-9][\w.]*/.exec(text.slice(i)) as RegExpExecArray;
+        tokens.push({ kind: "number", text: number[0], start: i, end: i + number[0].length });
+        i += number[0].length;
+        expectExpression = false;
+        continue;
+      }
+      let punct = ch;
+      for (const candidate of ESCAPE_PUNCTUATORS) {
+        if (text.startsWith(candidate, i)) { punct = candidate; break; }
+      }
+      tokens.push({ kind: "punct", text: punct, start: i, end: i + punct.length });
+      i += punct.length;
+      if (punct === "{") { braces.push(!expectExpression); expectExpression = true; }
+      else if (punct === "}") { expectExpression = braces.length === 0 ? true : braces.pop() === true; }
+      else if (punct === ")" || punct === "]" || punct === "." || punct === "?." || punct === "++" || punct === "--") expectExpression = false;
+      else expectExpression = true;
+    }
+  } catch (e) {
+    return null;
+  }
+  return tokens;
+}
+
+/** Keywords that are followed by an expression rather than called: `if (…)` groups, `return x`
+ *  isn't a call, and `new Foo(…)` is a call to Foo. */
+const CALL_EXCLUDED_KEYWORDS = new Set([
+  "if", "for", "while", "switch", "catch", "with", "return", "throw", "typeof", "void", "delete",
+  "await", "yield", "in", "of", "instanceof", "case", "do", "else", "var", "let", "const",
+  "function", "class", "new",
+]);
+
+/** Callees that take a value only as itself: they never read the object's properties, so passing
+ *  a global object to one of them doesn't let a computed access hide in it. */
+const VALUE_ONLY_CALLEES = new Set([
+  "String", "Boolean", "Number", "parseInt", "parseFloat", "isNaN", "isFinite",
+  "Object.is", "Array.isArray",
+]);
+
+/** A `(` while the escape scan walks the code: whether it opens a call (and the callee's name),
+ *  whether the current argument is an arrow function (whose body isn't a value passed to the
+ *  callee), and the brace depth and enclosing call it was opened in. */
+type EscapeFrame = { call: boolean; callee: string; arrow: boolean; braceDepth: number; owner: EscapeFrame | null; };
+
+/** The innermost call that contains `frame`. */
+function enclosingCall(frame: EscapeFrame | null): EscapeFrame | null {
+  for (let f = frame; f !== null; f = f.owner) if (f.call) return f;
+  return null;
+}
+
+/** True when a destructuring pattern with a computed key is initialized from a global object:
+ *  `const { [key]: v } = root` can read any property, so the object escapes. Casts and
+ *  parentheses around the global, and a type annotation after the pattern, are followed. */
+function computedDestructureEscapes(tokens: readonly EscapeToken[], text: string, names: ReadonlySet<string>): boolean {
+  const isPunct = (t: EscapeToken | undefined, p: string): boolean => t !== undefined && t.kind === "punct" && t.text === p;
+  for (let i = 0; i < tokens.length; i++) {
+    if (!isPunct(tokens[i], "}") && !isPunct(tokens[i], "]")) continue;
+    // The opening bracket of the pattern.
+    let depth = 0;
+    let open = -1;
+    for (let j = i; j >= 0; j--) {
+      const t = tokens[j];
+      if (t.kind !== "punct") continue;
+      if (t.text === "}" || t.text === "]") depth++;
+      else if (t.text === "{" || t.text === "[") { depth--; if (depth === 0) { open = j; break; } }
+    }
+    if (open < 0) continue;
+    let computed = false;
+    for (let j = open + 1; j < i; j++) if (isPunct(tokens[j], "[")) { computed = true; break; }
+    if (!computed) continue;
+    // `=`, or a type annotation then `=`.
+    let k = i + 1;
+    if (isPunct(tokens[k], ":")) {
+      let angle = 0, braces = 0, squares = 0, parens = 0;
+      for (k++; k < tokens.length; k++) {
+        const t = tokens[k];
+        if (t.kind !== "punct") continue;
+        if (t.text === "<") angle++;
+        else if (t.text === ">" && angle > 0) angle--;
+        else if (t.text === "{") braces++;
+        else if (t.text === "}") { if (braces === 0) break; braces--; }
+        else if (t.text === "[") squares++;
+        else if (t.text === "]") { if (squares === 0) break; squares--; }
+        else if (t.text === "(") parens++;
+        else if (t.text === ")") { if (parens === 0) break; parens--; }
+        else if (angle === 0 && braces === 0 && squares === 0 && parens === 0 && t.text === "=") break;
+      }
+    }
+    if (!isPunct(tokens[k], "=")) continue;
+    // The initializer: a global object itself, through parentheses and casts.
+    let m = k + 1;
+    while (isPunct(tokens[m], "(")) m++;
+    const source = tokens[m];
+    if (source === undefined || source.kind !== "id" || !names.has(source.text)) continue;
+    const after = skipCasts(text, source.end);
+    const ch = text.charAt(after);
+    if (ch === "." || ch === "[" || (ch === "?" && text.charAt(after + 1) === ".")) continue;
+    return true;
+  }
+  return false;
+}
+
+/** True when a global object escapes to code the name scan can't follow: it is passed as a call
+ *  argument (other than to a value-only callee), spread, iterated, returned, or destructured with
+ *  a computed key. Any of those can read a computed property, so the caller links every network
+ *  API. Text that can't be tokenized counts as an escape: it fails closed. */
+function globalEscapes(text: string, names: readonly string[]): boolean {
+  const tokens = scanTokens(text);
+  if (tokens === null) return true;
+  const globals = new Set<string>(names);
+  if (computedDestructureEscapes(tokens, text, globals)) return true;
+  const isPunct = (t: EscapeToken | undefined, p: string): boolean => t !== undefined && t.kind === "punct" && t.text === p;
+  let braceDepth = 0;
+  const frames: EscapeFrame[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.kind === "punct") {
+      if (t.text === "{") braceDepth++;
+      else if (t.text === "}") braceDepth = Math.max(0, braceDepth - 1);
+      else if (t.text === "(") {
+        const prev = tokens[i - 1];
+        let call = false;
+        let calleeAt = -1;
+        if (prev !== undefined) {
+          if (prev.kind === "id") {
+            call = !CALL_EXCLUDED_KEYWORDS.has(prev.text);
+            calleeAt = i - 1;
+          } else if (isPunct(prev, ")") || isPunct(prev, "]") || isPunct(prev, "?.")) {
+            call = true;
+          } else if (isPunct(prev, ">") || isPunct(prev, "!")) {
+            // A generic call (`f<T>(…)`) or a non-null assertion (`f!(…)`): the identifier
+            // before the `<` (or the `!`) is the callee.
+            let at = i - 2;
+            if (isPunct(prev, ">")) {
+              // Walk back over balanced angle brackets. A statement delimiter at the outer level
+              // means there is no generic here (`a > (b)` is a comparison, not a call).
+              let angle = 1;
+              for (; at >= 0; at--) {
+                if (isPunct(tokens[at], ">")) angle++;
+                else if (isPunct(tokens[at], "<")) { angle--; if (angle === 0) { at--; break; } }
+                else if (angle === 1 && (isPunct(tokens[at], ";") || isPunct(tokens[at], "{") || isPunct(tokens[at], "}") || isPunct(tokens[at], "="))) { at = -1; break; }
+              }
+            }
+            const name = tokens[at];
+            if (name !== undefined && name.kind === "id" && !CALL_EXCLUDED_KEYWORDS.has(name.text)) {
+              call = true;
+              calleeAt = at;
+            }
+          }
+        }
+        let callee = "";
+        if (call && calleeAt >= 0) {
+          const parts = [tokens[calleeAt].text];
+          let j = calleeAt - 1;
+          while (j >= 1 && (isPunct(tokens[j], ".") || isPunct(tokens[j], "?."))) {
+            const name = tokens[j - 1];
+            if (name === undefined || name.kind !== "id") break;
+            parts.unshift(name.text);
+            j -= 2;
+          }
+          callee = parts.join(".");
+        }
+        frames.push({ call, callee, arrow: false, braceDepth, owner: frames.length === 0 ? null : enclosingCall(frames[frames.length - 1]) });
+      } else if (t.text === ")") frames.pop();
+      else if (t.text === ",") { const top = frames[frames.length - 1]; if (top !== undefined) top.arrow = false; }
+      else if (t.text === "=>") { const top = frames[frames.length - 1]; if (top !== undefined) top.arrow = true; }
+      continue;
+    }
+    if (t.kind !== "id" || !globals.has(t.text)) continue;
+    // A property name after `.` is not the global object.
+    const prev = tokens[i - 1];
+    if (isPunct(prev, ".") || isPunct(prev, "?.")) continue;
+    // Spread, iteration, or a return: the object leaves this expression.
+    let j = i - 1;
+    while (j >= 0 && isPunct(tokens[j], "(")) j--;
+    const before = tokens[j];
+    if (before !== undefined && ((before.kind === "punct" && before.text === "...")
+      || (before.kind === "id" && (before.text === "of" || before.text === "in" || before.text === "return" || before.text === "yield")))) return true;
+    // A derived value is not the object itself.
+    const after = skipCasts(text, t.end);
+    const ch = text.charAt(after);
+    if (ch === "." || ch === "[" || (ch === "?" && text.charAt(after + 1) === ".")) continue;
+    // Passed as a call argument, unless the callee only takes the value as itself.
+    const frame = enclosingCall(frames.length === 0 ? null : frames[frames.length - 1]);
+    if (frame !== null && !frame.arrow && frame.braceDepth === braceDepth && !VALUE_ONLY_CALLEES.has(frame.callee)) return true;
+  }
+  return false;
+}
+
 /** Whether the program could reach a global in a way a name scan can't see: a computed property
  *  access on a global object — followed through aliases, casts and parentheses (`(root as
- *  any)[k]`, `(root)[k]`, `const root = (window as any)`) — a feature test with `in`, or generated
- *  code (`eval`, `Function`). A program it can't tell about links every network API, so code that
- *  works in Chrome — where the APIs are always present — never sees `undefined`. Exported for the
- *  test that builds one program of each shape. */
+ *  any)[k]`, `(root)[k]`, `const root = (window as any)`) — a feature test with `in`, generated
+ *  code (`eval`, `Function`), or the object escaping to code the scan can't follow (passed to a
+ *  function, spread, iterated, returned, destructured with a computed key). A program it can't
+ *  tell about links every network API, so code that works in Chrome — where the APIs are always
+ *  present — never sees `undefined`. Exported for the test that builds one program of each shape. */
 export function programReachesGlobalsDynamically(srcDir: string): boolean {
   const texts = programTexts(srcDir);
   const names = [...GLOBAL_OBJECTS, ...globalAliasNames(texts)];
@@ -2693,6 +2952,7 @@ export function programReachesGlobalsDynamically(srcDir: string): boolean {
   for (const text of texts) {
     if (generated.test(text) || quotedInTest.test(text) || broadInTest.test(withoutComments(text))) return true;
     for (const name of names) if (readsComputed(text, name)) return true;
+    if (globalEscapes(text, names)) return true;
   }
   return false;
 }

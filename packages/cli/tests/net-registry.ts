@@ -53,6 +53,34 @@ const cases: [string, string, boolean][] = [
   ["a JSX closing tag before an in test", `const v = <video src={x}></video>; const k = 1; k in window;\n`, true],
   ["an unterminated template (fail closed)", "const t = `oops; const k = 1; k in window;\n", true],
   ["a comment's prose only", `// the scripts, in document order\nconsole.log(1);\n`, false],
+  // A global that escapes to code the name scan can't follow links every network API.
+  ["Reflect.get(window, key)", `const f = Reflect.get(window, key);\n`, true],
+  ["Reflect.get on a parenthesized window", `const f = Reflect.get((window), key);\n`, true],
+  ["Object.getOwnPropertyDescriptor", `const d = Object.getOwnPropertyDescriptor(window, key);\n`, true],
+  ["Object.getOwnPropertyDescriptors", `const d = Object.getOwnPropertyDescriptors(window);\n`, true],
+  ["Reflect.ownKeys", `const keys = Reflect.ownKeys(window);\n`, true],
+  ["Object.entries", `const entries = Object.entries(window);\n`, true],
+  ["Object.values", `const values = Object.values(window);\n`, true],
+  ["Object.keys", `const keys = Object.keys(window);\n`, true],
+  ["a global passed as an alias", `const root = window;\nconst f = Reflect.get(root, key);\n`, true],
+  ["a computed destructure of window", `const { [key]: value } = window as any;\n`, true],
+  ["a computed destructure of a typed alias", `const root: Record<string, any> = window;\nconst { [key]: value } = root;\n`, true],
+  ["a computed destructure of a cast alias", `const root = window as Record<string, any>;\nconst { [key]: value } = root;\n`, true],
+  ["a computed destructure of an annotated alias", `const root = window;\nconst { [key]: value }: Record<string, any> = root;\n`, true],
+  ["a generic call passing window", `function f<T>(x: T): T { return x; }\nconst v = f<Window>(window);\n`, true],
+  ["a non-null call passing window", `declare const f: (x: any) => void;\nf!(window);\n`, true],
+  // JSX text can hold an apostrophe; it isn't a string, and it doesn't hide what follows.
+  ["an apostrophe in JSX text", `const v = <p>Don't stop</p>;\n`, false],
+  ["an apostrophe before an escape", `const v = <p>Don't stop</p>;\nconst f = Reflect.get(window, k);\n`, true],
+  ["a spread of window", `const copy = { ...window };\n`, true],
+  ["a spread argument", `call(...window);\n`, true],
+  ["an iteration of window", `for (const k of window as any) console.log(k);\n`, true],
+  ["a for-in over window", `for (const k in window) console.log(k);\n`, true],
+  ["returning window", `function root(): Window { return window; }\n`, true],
+  ["a derived value passed (not the global)", `call(window.location);\n`, false],
+  ["an arrow body holding a global", `setTimeout(() => window, 0);\n`, false],
+  ["a non-reading callee", `console.log(String(window));\n`, false],
+  ["a checked property on a global", `if (window) document.title = "x";\n`, false],
 ];
 for (const [name, body, expected] of cases) {
   const dir = join(scan, name.replace(/[^a-z]+/gi, "-"));
@@ -152,6 +180,75 @@ check("an `in` test still finds the API", dynamicOut.includes("in true"), dynami
 check("a computed access still finds XMLHttpRequest", dynamicOut.includes("request function"), dynamicOut.join(" | "));
 check("a cast alias still finds XMLHttpRequest", dynamicOut.includes("alias cast function"), dynamicOut.join(" | "));
 check("a parenthesized alias still finds fetch", dynamicOut.includes("alias parens function"), dynamicOut.join(" | "));
+
+// --- Reflection and enumeration of window are escapes too: an app that names no API but asks
+// the runtime for window's keys still gets the whole network stack.
+const reflection = app("reflection", `
+const log = (s: string): void => { console.log(s); };
+const keys = Reflect.ownKeys(window);
+log("reflection " + (keys.length > 0 ? "yes" : "no"));
+`);
+const reflectionOut = run(reflection);
+check("Reflect.ownKeys(window) runs", reflectionOut.includes("reflection yes"), reflectionOut.join(" | "));
+check("Reflect.ownKeys(window) links the fetch module", hasFetch(reflection));
+
+const entries = app("entries", `
+const log = (s: string): void => { console.log(s); };
+const pairs = Object.entries(window);
+log("entries " + (pairs.length > 0 ? "yes" : "no"));
+`);
+const entriesOut = run(entries);
+check("Object.entries(window) runs", entriesOut.includes("entries yes"), entriesOut.join(" | "));
+check("Object.entries(window) links the fetch module", hasFetch(entries));
+
+// --- Reading one property by reflection, its descriptor, or a computed destructure of a
+// Record-typed alias are escapes too.
+const reflectGet = app("reflect-get", `
+const log = (s: string): void => { console.log(s); };
+let grabbed = "error";
+try {
+  grabbed = typeof Reflect.get(window, "fe" + "tch");
+} catch (e) {
+  grabbed = "error";
+}
+log("reflect get " + grabbed);
+`);
+const reflectGetOut = run(reflectGet);
+check("Reflect.get(window) finds fetch", reflectGetOut.includes("reflect get function"), reflectGetOut.join(" | "));
+check("Reflect.get(window) links the fetch module", hasFetch(reflectGet));
+
+const descriptor = app("descriptor", `
+const log = (s: string): void => { console.log(s); };
+let found = "error";
+try {
+  found = Object.getOwnPropertyDescriptor(window, "fe" + "tch") === undefined ? "missing" : "object";
+} catch (e) {
+  found = "error";
+}
+log("descriptor " + found);
+`);
+const descriptorOut = run(descriptor);
+// The linkage is what this shape proves. The runtime reports no descriptor for window.fetch yet
+// (a Chrome-fidelity gap reported separately), so the app only records that the call ran.
+check("getOwnPropertyDescriptor(window) runs", descriptorOut.some((line) => line.startsWith("descriptor ")), descriptorOut.join(" | "));
+check("getOwnPropertyDescriptor(window) links the fetch module", hasFetch(descriptor));
+
+const destructured = app("destructure", `
+const log = (s: string): void => { console.log(s); };
+const root: Record<string, any> = window as any;
+const key = "fe" + "tch";
+let grabbed = "error";
+try {
+  const { [key]: value } = root;
+  grabbed = typeof value;
+} catch (e) {
+  grabbed = "error";
+}
+log("destructure " + grabbed);
+`);
+const destructuredOut = run(destructured);
+check("a computed destructure of an alias finds fetch", destructuredOut.includes("destructure function"), destructuredOut.join(" | "));
+check("a computed destructure of an alias links the fetch module", hasFetch(destructured));
 
 // --- A dependency's `typeof fetch` links fetch for the app.
 const dep = app("dependency", `
