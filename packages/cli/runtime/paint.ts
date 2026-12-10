@@ -3305,10 +3305,11 @@ function cullingOn(): boolean {
 }
 
 /** Culling may skip a box, but not one inside a scroll container the compositor can move: the
- *  rows outside today's scrollport are the rows a scroll will expose. The viewport's own scroller
- *  is left out, so a page's list still culls against its viewport. */
+ *  rows outside today's scrollport are the rows a scroll will expose, and a damaged paint of the
+ *  scrollport draws the same content displaced by the scroll transform, so the box's layout
+ *  position is not where the clip sees it. The viewport's own scroller is left out, so a page's
+ *  list still culls against its viewport. */
 function cullAllowed(): boolean {
-  if (paintState.partial) return true;
   if (flushingScrollText) return false;
   for (let i = 0; i < scrolledContent.length; i++) {
     if (scrolledContent[i] !== document.documentElement) return false;
