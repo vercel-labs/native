@@ -17,7 +17,8 @@
 // a full paint and in the frame a wheel scroll presents. A third page propagates the body's
 // `padding-box, text` layers: the box-clipped one stays the canvas's, under a `z-index: -1` child,
 // and the text-clipped one paints the body's glyphs. A rounded scroller with a transparent border
-// cuts its text-clipped colour at its padding box's inner curve, as its ordinary text is cut.
+// cuts its text-clipped colour at its padding box's inner curve, as its ordinary text is cut. A
+// justified block's text-clipped box puts its glyphs where the justified text puts them.
 //   node tests/background-clip-text.ts
 
 import { spawnSync } from "node:child_process";
@@ -34,13 +35,13 @@ function check(name: string, ok: boolean, detail = ""): void {
 }
 
 const W = 320;
-const H = 1270;
+const H = 1450;
 
 /** Each text box: 260 wide and 60 tall, at a column the reference shares. */
 const BOX = { x: 20, w: 260, h: 60 };
 const TOP = { gradient: 20, reference: 100, solid: 180, alias: 260, wrap: 340, textOver: 460, boxOver: 540,
   inlineRef: 620, inline: 700, lineRef: 780, line: 870, body: 960,
-  scroller: 1010, rounded: 1090, roundedRef: 1180 };
+  scroller: 1010, rounded: 1090, roundedRef: 1180, justifyRef: 1280, justify: 1370 };
 /** The rounded scrollers' border box, border width and outer corner radius. */
 const ROUND = { w: 280, h: 80, border: 10, radius: 30 };
 /** The boxes whose inline spans clip to their own text: the second line's box is narrower. */
@@ -110,6 +111,13 @@ const PAGE = `<!doctype html>
     font: 700 40px/30px sans-serif; }
   #rounded { top: ${TOP.rounded}px; color: transparent; background-color: rgb(0, 140, 0); background-clip: text; }
   #roundedRef { top: ${TOP.roundedRef}px; color: rgb(0, 140, 0); }
+  /* A justified block, wrapped over several lines: the stencil must place its glyphs where the
+     justified text puts them, spread over each line's full width. */
+  #justifyRef, #justify { position: absolute; left: ${BOX.x}px; width: 160px; height: 80px;
+    font: 400 20px/24px sans-serif; text-align: justify; }
+  #justifyRef { top: ${TOP.justifyRef}px; color: rgb(0, 0, 0); }
+  #justify { top: ${TOP.justify}px; color: transparent;
+    background-color: rgb(0, 0, 0); background-clip: text; }
   .clip { color: transparent; background-color: rgb(0, 0, 0); background-clip: text; }
   #computed, #multi, #shorthand, #webkit { display: none; }
   #multi { background-clip: padding-box, text; }
@@ -131,6 +139,8 @@ const PAGE = `<!doctype html>
 <div class="box" id="scroller"><br>Hamburgefonstiv<br><br></div>
 <div class="round" id="rounded">MMMMMMMMMM<br>MMMMMMMMMM<br>M</div>
 <div class="round" id="roundedRef">MMMMMMMMMM<br>MMMMMMMMMM<br>M</div>
+<div id="justifyRef">one two three four five six seven</div>
+<div id="justify">one two three four five six seven</div>
 <div id="computed"></div><div id="multi"></div><div id="shorthand"></div><div id="webkit"></div>
 Hamburgefonstiv
 <script src="app.ts"></script>
@@ -573,6 +583,19 @@ scrolledChecks("before the scroll", img, 40);
     }
     check("the text-clipped layer paints the body's glyphs blue", blue > 100 * k * k, `${blue} blue pixels`);
   }
+}
+
+// --- a justified block's stencil ----------------------------------------------
+// A justified line spreads its spare room over its words, so the glyph stencil must carry the
+// line's own justification spacing: the text-clipped box then inks the justified glyphs and
+// nothing else, as the reference does.
+{
+  const justified = compare(TOP.justify, TOP.justifyRef, { w: 160, h: 80 });
+  check("the justified reference paints glyphs", justified.refInk > 200, `${justified.refInk} ink pixels`);
+  check("a justified text-clipped background inks its glyphs", justified.ink > justified.refInk * 0.6,
+    `${justified.ink} of ${justified.refInk} glyph pixels`);
+  check("a justified text-clipped background inks nowhere else", justified.leaks <= Math.max(2, justified.refInk * 0.01),
+    `${justified.leaks} pixels outside the glyphs`);
 }
 
 if (failed > 0) {

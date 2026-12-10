@@ -25,7 +25,7 @@ import { isScroller } from "./layout/box-model.ts";
 import { noteScrollRepaints } from "./compositor.ts";
 import { fontKey, isRtl, lastLineAlign, lineAlign, lineHeightPx } from "./style.ts";
 import { letterSpacingPx, wordSpacingPx, textWidth } from "./layout.ts";
-import { trailingSeparators } from "./layout/inline.ts";
+import { trailingSeparators, itemTextSpacing } from "./layout/inline.ts";
 import { hostClipPop, hostClipPush, hostClipPushRound, hostFillRect, hostFillRoundRect, hostMaskPop, hostMaskPush, hostMaskSplit, hostText } from "./host.ts";
 import { insetRadii, rounded } from "./radius.ts";
 import type { Radii } from "./radius.ts";
@@ -114,7 +114,23 @@ function paintGlyphStencil(el: Node, x: number, y: number): void {
       let tx = base;
       if (now === P.T_CENTER) tx = base + (availW - lineW) / 2;
       else if (now === P.T_RIGHT) tx = base + availW - lineW;
-      hostText(line, tx, ty, lh, size, key, STENCIL, letter, word, 0, 0);
+      // A justified line spreads its spare room over its words and letters, and the separators
+      // that end it hang past its edge taking none of that room, the way paint.ts draws it.
+      const extraWord = el.lineExtraWord[i] ?? 0;
+      const extraLetter = el.lineExtraLetter[i] ?? 0;
+      const spacing = letter + extraLetter;
+      const wordSpacing = word + extraWord;
+      const hang = extraWord !== 0 || extraLetter !== 0 ? trailingSeparators(line) : 0;
+      if (hang > 0) {
+        const cut = line.length - hang;
+        const head = line.slice(0, cut);
+        if (cut > 0) hostText(head, tx, ty, lh, size, key, STENCIL, spacing, wordSpacing, 0, 0);
+        const [sep, chars] = itemTextSpacing(head);
+        hostText(line.slice(cut), tx + textWidth(el, head) + sep * extraWord + chars * extraLetter,
+          ty, lh, size, key, STENCIL, spacing, word, 0, 0);
+      } else {
+        hostText(line, tx, ty, lh, size, key, STENCIL, spacing, wordSpacing, 0, 0);
+      }
       ty += lh;
     }
   }
