@@ -69,6 +69,16 @@ ok("a spread beside a literal type keeps the feature",
   scan({ app: appTsx('const el = <input type="text" {...p} />;') }).fileInput);
 ok("a spread before a literal type keeps the feature",
   scan({ app: appTsx('const el = <input {...p} type="text" />;') }).fileInput);
+ok("a concatenated JSX type that is file keeps the feature",
+  scan({ app: appTsx('const el = <input type={"fi" + "le"} />;') }).fileInput);
+ok("a template JSX type that is file keeps the feature",
+  scan({ app: appTsx('const el = <input type={`fi${"le"}`} />;') }).fileInput);
+ok("a concatenated JSX type that is not file is safe",
+  !scan({ app: appTsx('const el = <input type={"te" + "xt"} />;') }).fileInput);
+ok("a concatenated JSX type with a run-time part keeps the feature",
+  scan({ app: appTsx('const el = <input type={"te" + kind} />;') }).fileInput);
+ok("unknown JSX type expressions keep the feature",
+  scan({ app: appTsx("const el = <input type={getType()} />;") }).fileInput);
 
 // A local wrapper: the prop type is decided by the call sites. Only a bare `props.type` or a
 // nullish fallback that is not "file" is a passthrough; anything else can produce a file type.
@@ -86,6 +96,14 @@ ok("a wrapper call with a spread keeps the feature",
   scan({ app: appTsx(wrapper('<TextInput type="text" {...p} />')) }).fileInput);
 ok("a wrapper whose fallback is a file type keeps the feature",
   scan({ app: appTsx(`function T(props: { type?: string }) { return <input type={props.type ?? "file"} />; }\n<T type="text" />`) }).fileInput);
+ok("a wrapper whose computed fallback is file keeps the feature",
+  scan({ app: appTsx(`function T(props: { type?: string }) { return <input type={props.type ?? ("fi" + "le")} />; }\n<T type="text" />`) }).fileInput);
+ok("a wrapper whose computed fallback is not file stays a passthrough",
+  !scan({ app: appTsx(`function T(props: { type?: string }) { return <input type={props.type ?? ("te" + "xt")} />; }\n<T type="password" />`) }).fileInput);
+ok("a wrapper whose fallback is a run-time value keeps the feature",
+  scan({ app: appTsx(`function T(props: { type?: string }) { return <input type={props.type ?? fallback()} />; }\n<T type="text" />`) }).fileInput);
+ok("a wrapper called with a concatenated file type keeps the feature",
+  scan({ app: appTsx(wrapper('<TextInput type={"fi" + "le"} />')) }).fileInput);
 ok("a wrapper with a conditional type keeps the feature",
   scan({ app: appTsx(`function T(props: { type?: string }) { return <input type={props.type === undefined ? "text" : props.type} />; }\n<T type="password" />`) }).fileInput);
 

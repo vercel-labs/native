@@ -466,10 +466,11 @@ function parseJsxTag(text: string, code: string, start: number): JsxTag {
       } else if (quote === "{") {
         const close = skipBraces(text, i + 1);
         expr = text.slice(i + 1, close - 1).trim();
-        const single = /^(["'`])([\s\S]*)\1$/.exec(expr);
-        // A template with a substitution is a run-time value, not a literal type.
-        if (single !== null && !(single[1] === "`" && single[2]!.includes("${"))) {
-          value = decodeLiteral(single[2]!);
+        // Only an expression the scan can evaluate is a literal type; a concatenation or a
+        // template counts when every part is a string it knows.
+        const constant = constantString(expr);
+        if (constant !== null) {
+          value = constant;
           literal = true;
         } else {
           value = null;
@@ -507,15 +508,170 @@ interface JsxFacts {
 }
 
 /** Whether an expression is exactly the props' input type, so its call sites decide it: a bare
- *  `props.type`, or `props.type ?? \"literal\"` whose fallback is not the file type. Anything
- *  else can produce a file type on its own and keeps the feature. */
+ *  `props.type`, or `props.type ?? <fallback>` whose fallback evaluates to a fixed value that is
+ *  not the file type. Anything else can produce a file type on its own and keeps the feature. */
 function propType(expr: string): boolean {
-  const compact = expr.trim().replace(/\s+/g, " ").replace(/\s*\.\s*/g, ".");
-  if (compact === "props.type") return true;
-  const nullish = /^props\.type \?\? (["'`])([\s\S]*)\1$/.exec(compact);
-  if (nullish === null) return false;
-  if (nullish[1] === "`" && nullish[2]!.includes("${")) return false;
-  return decodeLiteral(nullish[2]!).toLowerCase() !== "file";
+  const src = stripParens(expr);
+  if (src.replace(/\s+/g, "") === "props.type") return true;
+  const at = topLevelIndex(src, "??");
+  if (at < 0) return false;
+  const left = stripParens(src.slice(0, at));
+  if (left.replace(/\s+/g, "") !== "props.type") return false;
+  const fallback = constantString(src.slice(at + 2));
+  return fallback !== null && fallback.toLowerCase() !== "file";
+}
+
+/** The offset just after the bracket group that starts at `i` (`(`, `[` or `{`), or the end of
+ *  the text when it is not closed. Strings, templates and comments inside are skipped. */
+function skipBalanced(text: string, i: number): number {
+  const open = text[i];
+  const close = open === "(" ? ")" : open === "[" ? "]" : "}";
+  let depth = 1;
+  i++;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === "\\") { i += 2; continue; }
+    if (c === "'" || c === '"') { i = skipQuoted(text, i, c); continue; }
+    if (c === "`") { i = skipTemplate(text, i); continue; }
+    if (c === "/" && text[i + 1] === "/") {
+      const nl = text.indexOf("\n", i);
+      i = nl < 0 ? text.length : nl;
+      continue;
+    }
+    if (c === "/" && text[i + 1] === "*") {
+      const end = text.indexOf("*/", i + 2);
+      i = end < 0 ? text.length : end + 2;
+      continue;
+    }
+    if (c === open) depth++;
+    else if (c === close) {
+      depth--;
+      if (depth === 0) return i + 1;
+    }
+    i++;
+  }
+  return i;
+}
+
+/** The expression with a matched pair of outer parentheses removed. */
+function stripParens(expr: string): string {
+  let text = expr.trim();
+  while (text.startsWith("(") && text.endsWith(")") && skipBalanced(text, 0) === text.length) {
+    text = text.slice(1, -1).trim();
+  }
+  return text;
+}
+
+/** The index of `needle` outside brackets, strings, templates and comments, or -1. */
+function topLevelIndex(expr: string, needle: string): number {
+  let i = 0;
+  while (i < expr.length) {
+    const c = expr[i];
+    if (c === "\\") { i += 2; continue; }
+    if (c === "'" || c === '"') { i = skipQuoted(expr, i, c); continue; }
+    if (c === "`") { i = skipTemplate(expr, i); continue; }
+    if (c === "(" || c === "[" || c === "{") { i = skipBalanced(expr, i); continue; }
+    if (c === "/" && expr[i + 1] === "/") {
+      const nl = expr.indexOf("\n", i);
+      i = nl < 0 ? expr.length : nl;
+      continue;
+    }
+    if (c === "/" && expr[i + 1] === "*") {
+      const end = expr.indexOf("*/", i + 2);
+      i = end < 0 ? expr.length : end + 2;
+      continue;
+    }
+    if (expr.startsWith(needle, i)) return i;
+    i++;
+  }
+  return -1;
+}
+
+/** The parts of `expr` around its top-level `operator`s. */
+function splitTopLevel(expr: string, operator: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  let i = 0;
+  while (i < expr.length) {
+    const c = expr[i];
+    if (c === "\\") { i += 2; continue; }
+    if (c === "'" || c === '"') { i = skipQuoted(expr, i, c); continue; }
+    if (c === "`") { i = skipTemplate(expr, i); continue; }
+    if (c === "(" || c === "[" || c === "{") { i = skipBalanced(expr, i); continue; }
+    if (c === "/" && expr[i + 1] === "/") {
+      const nl = expr.indexOf("\n", i);
+      i = nl < 0 ? expr.length : nl;
+      continue;
+    }
+    if (c === "/" && expr[i + 1] === "*") {
+      const end = expr.indexOf("*/", i + 2);
+      i = end < 0 ? expr.length : end + 2;
+      continue;
+    }
+    if (expr.startsWith(operator, i)) {
+      parts.push(expr.slice(start, i));
+      i += operator.length;
+      start = i;
+      continue;
+    }
+    i++;
+  }
+  parts.push(expr.slice(start));
+  return parts;
+}
+
+/** The string a template literal evaluates to when every substitution is constant. */
+function templateValue(text: string): string | null {
+  let value = "";
+  let chunk = 1;
+  let i = 1;
+  while (i < text.length - 1) {
+    const c = text[i];
+    if (c === "\\") { i += 2; continue; }
+    if (c === "$" && text[i + 1] === "{") {
+      value += decodeLiteral(text.slice(chunk, i));
+      const close = skipBraces(text, i + 2);
+      const part = constantString(text.slice(i + 2, close - 1));
+      if (part === null) return null;
+      value += part;
+      i = close;
+      chunk = close;
+      continue;
+    }
+    i++;
+  }
+  value += decodeLiteral(text.slice(chunk, text.length - 1));
+  return value;
+}
+
+/** The string an expression evaluates to when every part is a string literal joined with `+`,
+ *  or a template whose substitutions are constant strings; null when any part is a run-time
+ *  value. A value this returns is safe to compare with "file"; null never is. */
+function constantString(expr: string): string | null {
+  const src = stripParens(expr);
+  if (src === "") return null;
+  const terms = splitTopLevel(src, "+");
+  if (terms.length > 1) {
+    let value = "";
+    for (const term of terms) {
+      const part = constantString(term);
+      if (part === null) return null;
+      value += part;
+    }
+    return value;
+  }
+  const quote = src[0];
+  if (quote === "'" || quote === '"') {
+    const end = skipQuoted(src, 0, quote);
+    if (src[end - 1] !== quote || src.slice(end).trim() !== "") return null;
+    return decodeLiteral(src.slice(1, end - 1));
+  }
+  if (quote === "`") {
+    const end = skipTemplate(src, 0);
+    if (src[end - 1] !== "`" || src.slice(end).trim() !== "") return null;
+    return templateValue(src);
+  }
+  return null;
 }
 
 /** The name of the component whose body holds `pos`: the nearest preceding function or
