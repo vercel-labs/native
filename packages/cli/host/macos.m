@@ -334,9 +334,23 @@ static NSFontWeight weight_for(double w) {
 // The face's own font-feature-settings, and the font-stretch percentage it covers.
 @property (nonatomic, strong) NSString *features;
 @property (nonatomic) double stretch;
+// Whether the file has variation axes: a variable face is one font with many instances, so CSS's
+// font-weight, font-size and font-stretch select an instance of it.
+@property (nonatomic) int variable;
 @end
 @implementation HFontFace
 @end
+
+/** Whether the font a descriptor names has variation axes. Probed once, when the face is
+ *  registered: the answer belongs to the file, not to a size. */
+static int descriptor_has_axes(NSFontDescriptor *desc) {
+  NSFont *probe = desc != nil ? [NSFont fontWithDescriptor:desc size:12] : nil;
+  if (probe == nil) return 0;
+  CFArrayRef axes = CTFontCopyVariationAxes((__bridge CTFontRef)probe);
+  int has = axes != NULL && CFArrayGetCount(axes) > 0;
+  if (axes != NULL) CFRelease(axes);
+  return has;
+}
 
 static NSMutableArray<HFontFace *> *g_faces = nil;
 
@@ -370,6 +384,7 @@ void host_register_font(const uint8_t *path, size_t path_len, double family, dou
     face.ranges = ranges_len > 0 ? str_from(ranges, ranges_len) : @"";
     face.features = features_len > 0 ? str_from(features, features_len) : @"";
     face.stretch = stretch;
+    face.variable = descriptor_has_axes(face.desc);
     [g_faces addObject:face];
   }
 }
@@ -420,6 +435,7 @@ int32_t host_register_font_local(const uint8_t *name, size_t name_len, double fa
     face.ranges = ranges_len > 0 ? str_from(ranges, ranges_len) : @"";
     face.features = features_len > 0 ? str_from(features, features_len) : @"";
     face.stretch = stretch;
+    face.variable = descriptor_has_axes(face.desc);
     [g_faces addObject:face];
     return 1;
   }
@@ -774,6 +790,7 @@ typedef struct {
 // buffer with the same text still hits through the content table.
 typedef struct {
   uint32_t len;
+  uint32_t tag;
   int resolved;      // built with the resolved CTFont (measurement) rather than the NSFont
   double size;
   double weight;
@@ -781,20 +798,17 @@ typedef struct {
   double word;
   char *text;
   CTLineRef line;
+  uint64_t stamp;
 } LineEntry;
-#define LINE_SLOTS 512
+#define LINE_SLOTS 2048
+#define LINE_PROBE 16
 
 typedef struct {
   const void *ptr;
   uint32_t len;
-  int resolved;
-  double size;
-  double weight;
-  double letter;
-  double word;
   LineEntry *entry;
 } PtrEntry;
-#define PTR_SLOTS 256
+#define PTR_SLOTS 1024
 
 @interface HTextCache : NSObject {
 @public
@@ -803,6 +817,7 @@ typedef struct {
   TextMetric metrics[TEXT_METRIC_SLOTS];
   LineEntry lines[LINE_SLOTS];
   PtrEntry ptrs[PTR_SLOTS];
+  uint64_t line_tick, line_ptr_hits, line_hits, line_misses, line_evictions;
 }
 @property (nonatomic, strong) NSMapTable<NSFont *, id> *fonts;
 @end
@@ -1315,14 +1330,18 @@ static NSFont *font_for_locked(double size, double weight) {
     // font's palette 0. A font with no run keeps its descriptor untouched.
     NSArray *features = merged_feature_list(matched ? matched.features : @"", info ? info.features : @[]);
     BOOL hasLang = info != nil && info.lang.length > 0;
-    // A face that covers a weight range is a variable one: font-weight sets its wght axis,
-    // font-size its opsz axis and a font-stretch its wdth axis, as a browser does. The run's own
-    // font-variation-settings override each of them, and a static face has no axis to set.
+    // A variable face is one file with the weight, optical size and stretch as instances of it:
+    // CSS's font-weight, font-size and font-stretch select the instance even when the @font-face
+    // rule declares one weight instead of a range, which otherwise used the file's own default
+    // instance. A weight outside the face's range uses the nearest instance in it, the way font
+    // matching does. The run's own font-variation-settings override each axis, and a static face
+    // has no axis to set. An installed family's faces keep the range test: the system's own bold
+    // face already is the instance the rule names.
     NSMutableDictionary *axes = info != nil && info.variations.count > 0 ? [info.variations mutableCopy] : nil;
-    if (matched != nil && matched.hi > matched.lo) {
+    if (matched != nil && (matched.variable || matched.hi > matched.lo)) {
       if (axes == nil) axes = [NSMutableDictionary dictionary];
-      if (axes[@(axis_code(@"wght"))] == nil && w >= matched.lo && w <= matched.hi)
-        axes[@(axis_code(@"wght"))] = @(w);
+      double face_w = w < matched.lo ? matched.lo : (w > matched.hi ? matched.hi : w);
+      if (axes[@(axis_code(@"wght"))] == nil) axes[@(axis_code(@"wght"))] = @(face_w);
       if (axes[@(axis_code(@"opsz"))] == nil) axes[@(axis_code(@"opsz"))] = @((double)size);
       if (axes[@(axis_code(@"wdth"))] == nil && g_stretch_request != 100)
         axes[@(axis_code(@"wdth"))] = @(g_stretch_request);
@@ -1625,17 +1644,18 @@ static CTFontRef font_ref(NSFont *f) {
   if (hit != nil) return (__bridge CTFontRef)hit;
   CTFontRef ct = CTFontCreateWithFontDescriptor((__bridge CTFontDescriptorRef)f.fontDescriptor,
                                                 f.pointSize, NULL);
-  if (ct != NULL) {
-    [cache.fonts setObject:(__bridge id)ct forKey:f];
-    if (cache.fonts.count > FONT_CACHE_MAX) [cache.fonts removeAllObjects];
-  }
+  if (ct == NULL) return NULL;
+  // The table owns the font; the caller borrows it. Clear first, so the font just inserted cannot
+  // be the one the bound drops.
+  if (cache.fonts.count >= FONT_CACHE_MAX) [cache.fonts removeAllObjects];
+  [cache.fonts setObject:(__bridge_transfer id)ct forKey:f];
   return ct;
 }
 
 static void clear_text_caches(void) { atomic_fetch_add(&g_text_generation, 1); }
 
-static unsigned line_hash(const char *s, uint32_t len, int resolved, double size, double weight,
-                           double letter, double word) {
+static uint64_t line_hash(const char *s, uint32_t len, int resolved, double size, double weight,
+                          double letter, double word) {
   uint64_t h = 1469598103934665603ull ^ len ^ (uint64_t)(resolved ? 1 : 0);
   for (uint32_t i = 0; i < len; i++) { h ^= (unsigned char)s[i]; h *= 1099511628211ull; }
   uint64_t bits = 0;
@@ -1643,7 +1663,7 @@ static unsigned line_hash(const char *s, uint32_t len, int resolved, double size
   memcpy(&bits, &weight, sizeof(bits)); h = h * 1099511628211ull ^ bits;
   memcpy(&bits, &letter, sizeof(bits)); h = h * 1099511628211ull ^ bits;
   memcpy(&bits, &word, sizeof(bits)); h = h * 1099511628211ull ^ bits;
-  return (unsigned)(h & (LINE_SLOTS - 1));
+  return h;
 }
 
 static int line_matches(const LineEntry *entry, const char *s, uint32_t len, int resolved,
@@ -1656,26 +1676,20 @@ static int line_matches(const LineEntry *entry, const char *s, uint32_t len, int
 static int ptr_matches(const PtrEntry *entry, const char *s, uint32_t len, int resolved,
                        double size, double weight, double letter, double word) {
   return entry->entry != NULL && entry->ptr == (const void *)s && entry->len == len &&
-    entry->resolved == resolved && entry->size == size && entry->weight == weight &&
-    entry->letter == letter && entry->word == word && memcmp(entry->entry->text, s, len) == 0;
+    line_matches(entry->entry, s, len, resolved, size, weight, letter, word);
 }
 
-static void ptr_remember(HTextCache *cache, const char *s, uint32_t len, int resolved, double size,
-                         double weight, double letter, double word, LineEntry *entry) {
+static void ptr_remember(HTextCache *cache, const char *s, uint32_t len, LineEntry *entry) {
   PtrEntry *slot = &cache->ptrs[(((uintptr_t)s >> 4) ^ len) & (PTR_SLOTS - 1)];
   slot->ptr = s;
   slot->len = len;
-  slot->resolved = resolved;
-  slot->size = size;
-  slot->weight = weight;
-  slot->letter = letter;
-  slot->word = word;
   slot->entry = entry;
 }
 
 /** A line for this text, font and spacing, shaped once per thread and kept. The caller owns a
  *  reference. A run the runtime hands back at the same address hits the pointer cache; text in a
- *  new buffer hits the content table. */
+ *  new buffer hits the content table. A used slot keeps a line the caller may still hold: the
+ *  table's reference is dropped and the caller's survives. */
 static CTLineRef line_for_text(const char *s, size_t n, double size, double weight,
                                double letter, double word, BOOL resolved) {
   HTextCache *cache = thread_text_cache();
@@ -1683,49 +1697,74 @@ static CTLineRef line_for_text(const char *s, size_t n, double size, double weig
   int use_ct = resolved ? 1 : 0;
   PtrEntry *fast = &cache->ptrs[(((uintptr_t)s >> 4) ^ len) & (PTR_SLOTS - 1)];
   if (ptr_matches(fast, s, len, use_ct, size, weight, letter, word)) {
+    cache->line_ptr_hits++;
+    // A line repainted every frame goes through the pointer path; refreshing its stamp keeps it
+    // from being the first entry its probe window evicts.
+    fast->entry->stamp = ++cache->line_tick;
     return (CTLineRef)CFRetain(fast->entry->line);
   }
-  unsigned at = line_hash(s, len, use_ct, size, weight, letter, word);
-  for (int probe = 0; probe < 32; probe++, at = (at + 1) & (LINE_SLOTS - 1)) {
+  uint64_t h = line_hash(s, len, use_ct, size, weight, letter, word);
+  uint32_t tag = (uint32_t)(h >> 32);
+  uint32_t at = (uint32_t)(h & (LINE_SLOTS - 1));
+  LineEntry *victim = NULL;
+  for (int probe = 0; probe < LINE_PROBE; probe++, at = (at + 1) & (LINE_SLOTS - 1)) {
     LineEntry *entry = &cache->lines[at];
-    if (entry->line == NULL) break;
-    if (line_matches(entry, s, len, use_ct, size, weight, letter, word)) {
-      ptr_remember(cache, s, len, use_ct, size, weight, letter, word, entry);
+    if (entry->line == NULL) {
+      victim = entry;
+      break;
+    }
+    if (entry->tag == tag && line_matches(entry, s, len, use_ct, size, weight, letter, word)) {
+      entry->stamp = ++cache->line_tick;
+      cache->line_hits++;
+      ptr_remember(cache, s, len, entry);
       return (CTLineRef)CFRetain(entry->line);
     }
+    if (victim == NULL || entry->stamp < victim->stamp) victim = entry;
   }
+  int gen = cache->generation;
   CTLineRef line = make_line_with_fonts(s, n, size, weight, letter, word, resolved);
   if (line == NULL) return NULL;
+  cache->line_misses++;
   char *text = (char *)malloc(len ? len : 1);
+  // Without a copy the line cannot be cached: hand the caller the one it owns, leave every slot
+  // alone, and let the next frame try again.
   if (text == NULL) return line;
   memcpy(text, s, len);
-  at = line_hash(s, len, use_ct, size, weight, letter, word);
-  int slot = -1;
-  for (int probe = 0; probe < 32; probe++, at = (at + 1) & (LINE_SLOTS - 1)) {
-    if (cache->lines[at].line == NULL) { slot = (int)at; break; }
+  if (cache->generation != gen) {
+    // Shaping resolves fonts through thread_text_cache, which clears this thread's lines when it
+    // sees a generation bump. The victim picked above may now be a different slot, so find it
+    // again in the current table.
+    at = (uint32_t)(h & (LINE_SLOTS - 1));
+    victim = NULL;
+    for (int probe = 0; probe < LINE_PROBE; probe++, at = (at + 1) & (LINE_SLOTS - 1)) {
+      LineEntry *entry = &cache->lines[at];
+      if (entry->line == NULL) {
+        victim = entry;
+        break;
+      }
+      if (victim == NULL || entry->stamp < victim->stamp) victim = entry;
+    }
   }
-  if (slot < 0) {
-    // The table filled: drop it and take the entry's own slot.
-    clear_thread_lines(cache);
-    free(text);
-    text = (char *)malloc(len ? len : 1);
-    if (text == NULL) return line;
-    memcpy(text, s, len);
-    slot = (int)line_hash(s, len, use_ct, size, weight, letter, word);
-    fast = &cache->ptrs[(((uintptr_t)s >> 4) ^ len) & (PTR_SLOTS - 1)];
+  if (victim->line != NULL) {
+    CFRelease(victim->line);
+    free(victim->text);
+    victim->line = NULL;
+    victim->text = NULL;
+    cache->line_evictions++;
   }
-  LineEntry *entry = &cache->lines[slot];
-  entry->len = len;
-  entry->resolved = use_ct;
-  entry->size = size;
-  entry->weight = weight;
-  entry->letter = letter;
-  entry->word = word;
-  entry->text = text;
-  entry->line = line;
+  victim->tag = tag;
+  victim->len = len;
+  victim->resolved = use_ct;
+  victim->size = size;
+  victim->weight = weight;
+  victim->letter = letter;
+  victim->word = word;
+  victim->text = text;
+  victim->line = line;
+  victim->stamp = ++cache->line_tick;
   // The table keeps a reference of its own: the caller owns the one the line was created with.
   CFRetain(line);
-  ptr_remember(cache, s, len, use_ct, size, weight, letter, word, entry);
+  ptr_remember(cache, s, len, victim);
   return line;
 }
 
@@ -1756,6 +1795,28 @@ static TextMetric text_metric(double size, double weight) {
   m.gap_dev = round(m.gap * scale);
   cache->metrics[cache->metric_count++] = m;
   return m;
+}
+
+/** The font's average character width at this size, from its OS/2 xAvgCharWidth, or 0 when the
+ *  table has no usable value (a text field sizes its columns in it, as a browser does). */
+double host_font_avg_char_width(double size, double weight) {
+  NSFont *f = font_for(size, weight);
+  if (f == nil) return 0;
+  CTFontRef ct = font_ref(f);
+  if (ct == NULL) return 0;
+  CFDataRef table = CTFontCopyTable(ct, kCTFontTableOS2, 0);
+  if (table == NULL) return 0;
+  const uint8_t *p = CFDataGetBytePtr(table);
+  CFIndex n = CFDataGetLength(table);
+  double out = 0;
+  if (p != NULL && n >= 4) {
+    uint16_t version = (uint16_t)((p[0] << 8) | p[1]);
+    int16_t avg = (int16_t)((p[2] << 8) | p[3]);
+    double upem = CTFontGetUnitsPerEm(ct);
+    if (version != 0xFFFF && avg > 0 && upem > 0) out = (double)avg * size / upem;
+  }
+  CFRelease(table);
+  return out;
 }
 
 double host_font_ascent(double size, double weight) { return text_metric(size, weight).ascent; }
@@ -3203,6 +3264,10 @@ static CompBackend *svg_blur_backend(void) {
 static int svg_filter_blur_gpu(void *ctx, uint8_t *px, int w, int h, double sx, double sy) {
   (void)ctx;
   if (px == NULL || w <= 0 || h <= 0) return 0;
+  // The portable kernel caps every box pass at radius 128, so a deviation past that is its capped
+  // result, not the Gaussian the GPU computes; keep those on the portable kernel so the GPU pass
+  // changes no existing output.
+  if (sx > 128.0 || sy > 128.0) return 0;
   CompBackend *b = svg_blur_backend();
   int stats = getenv("NATIVE_SVG_FILTER_STATS") != NULL;
   double started = stats ? now_ms() : 0;
@@ -3210,6 +3275,33 @@ static int svg_filter_blur_gpu(void *ctx, uint8_t *px, int w, int h, double sx, 
   if (stats) {
     fprintf(stderr, "native: svg filter blur %s %dx%d sigma %.2f %.2f %.3f ms\n",
             ok ? "gpu" : "cpu", w, h, sx, sy, now_ms() - started);
+  }
+  return ok;
+}
+
+/** A CSS `filter: blur()` wider than a few texels runs on the same system Metal device: the
+ *  region is padded with the transparent texels the portable kernel counts outside the bitmap, so
+ *  the edge falloff matches it. Small blurs keep the portable kernel, whose box passes are what
+ *  the small-radius reference images hold; `NATIVE_CPU_BLUR=1` keeps every blur there, the A/B
+ *  switch the Windows host uses too. Answers 0 to run the kernel. */
+static int css_filter_blur_gpu(unsigned char *px, size_t w, size_t h, size_t stride,
+                               double sigma) {
+  static int off = -1;
+  if (off < 0) {
+    const char *env = getenv("NATIVE_CPU_BLUR");
+    off = env != NULL && env[0] == '1' && env[1] == 0;
+  }
+  // A narrow blur is cheaper on the CPU than a command buffer and a readback, and its box
+  // approximation is what the small-radius reference images hold.
+  if (off || sigma < 12.0) return 0;
+  CompBackend *b = svg_blur_backend();
+  if (b == NULL) return 0;
+  int stats = getenv("NATIVE_CSS_BLUR_STATS") != NULL;
+  double started = stats ? now_ms() : 0;
+  int ok = mt_blur_rgba(b, px, (int)w, (int)h, (int)stride, sigma, sigma);
+  if (stats) {
+    fprintf(stderr, "native: css filter blur %s %zux%zu sigma %.2f %.3f ms\n",
+            ok ? "gpu" : "cpu", w, h, sigma, now_ms() - started);
   }
   return ok;
 }
@@ -7464,7 +7556,9 @@ static void apply_filters(LayerBitmap *b, const FilterOp *ops, int count, double
     const FilterOp *op = &ops[i];
     double m[20];
     if (op->kind == FK_BLUR) {
-      gauss_blur(b->px, b->w, b->h, b->stride, op->a * scale);
+      double sigma = op->a * scale;
+      if (!css_filter_blur_gpu(b->px, b->w, b->h, b->stride, sigma))
+        gauss_blur(b->px, b->w, b->h, b->stride, sigma);
     } else if (op->kind == FK_DROP_SHADOW) {
       drop_shadow(b->px, b->w, b->h, b->stride, op, scale);
     } else if (filter_matrix(op, m)) {
@@ -9412,9 +9506,10 @@ void host_open(double width, double height, const uint8_t *title, size_t title_l
     g_opener_id = opener_env != NULL && opener_env[0] != '\0' ? (int32_t)atoi(opener_env) : 0;
     const char *win_name = getenv("NATIVE_WINDOW_NAME");
     g_win_name = win_name != NULL ? [NSString stringWithUTF8String:win_name] : @"";
-    if (g_opener_id != 0) {
-      [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-      // The opener hands this window a pipe each way on fds 3 and 4 (see spawn_window).
+    if (g_opener_id != 0) [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    // A window the app opened is handed a pipe each way on fds 3 and 4 (see spawn_window); it
+    // starts whether or not it has an opener, so its end of file says when the opener is gone.
+    if (id_env != NULL && id_env[0] != '\0') {
       if (fcntl(3, F_GETFD) != -1) {
         g_parent_read = 3;
         fcntl(3, F_SETFL, fcntl(3, F_GETFL) | O_NONBLOCK);
@@ -9854,6 +9949,17 @@ void host_clipboard_read(const uint8_t *format, size_t n, text_cb cb) {
     cb((const uint8_t *)u, strlen(u));
   }
 }
+
+/** The pasteboard is read inside the call: it is never a pipe another program owns, so there is
+ *  no deferred read to start. hostClipboardRead answers the value. */
+int32_t host_clipboard_read_start(const uint8_t *format, size_t n) {
+  (void)format;
+  (void)n;
+  return 0;
+}
+int32_t host_clipboard_read_status(void) { return 0; }
+void host_clipboard_read_value(text_cb cb) { cb((const uint8_t *)"", 0); }
+void host_clipboard_read_cancel(void) {}
 
 /**
  * Replaces the clipboard's contents: the text as text/plain, and the markup as text/html when it
@@ -10670,20 +10776,26 @@ static void handle_message_line(char *line) {
   route_message(to, from, json);
 }
 
-/** Reads what a pipe holds, hands over its complete lines, and keeps the rest for next time. */
-static void read_pipe(int fd, char **buf, size_t *len, size_t *cap) {
-  if (fd < 0) return;
+/** Reads what a pipe holds, hands over its complete lines, and keeps the rest for next time.
+ *  Returns 1 at end of file: no process holds the writing end any more. */
+static int read_pipe(int fd, char **buf, size_t *len, size_t *cap) {
+  if (fd < 0) return 0;
+  int eof = 0;
   char chunk[4096];
   for (;;) {
     ssize_t n = read(fd, chunk, sizeof(chunk));
-    if (n <= 0) break;
+    if (n == 0) {
+      eof = 1;
+      break;
+    }
+    if (n < 0) break;
     while (*len + (size_t)n > *cap) {
       size_t next = *cap == 0 ? 8192 : *cap * 2;
       char *grown = (char *)realloc(*buf, next);
       if (grown == NULL) {
         *len = 0;
         *cap = 0;
-        return;
+        return 0;
       }
       *buf = grown;
       *cap = next;
@@ -10703,10 +10815,16 @@ static void read_pipe(int fd, char **buf, size_t *len, size_t *cap) {
     memmove(*buf, *buf + start, *len - start);
     *len -= start;
   }
+  return eof;
 }
 
 static void pump_messages(void) {
-  read_pipe(g_parent_read, &g_parent_buf, &g_parent_len, &g_parent_cap);
+  if (read_pipe(g_parent_read, &g_parent_buf, &g_parent_len, &g_parent_cap)) {
+    // The window that opened this one is gone, so this one ends with it: the process must not
+    // outlive its opener and hold its parent's output open.
+    g_parent_read = -1;
+    g_quit = 1;
+  }
   for (int i = 0; i < g_child_count; i++) {
     if (g_children[i].open) read_pipe(g_children[i].read_fd, &g_children[i].buf, &g_children[i].buf_len, &g_children[i].buf_cap);
   }
@@ -10761,6 +10879,26 @@ static NSString *feature_value(NSString *features, NSString *name) {
   return nil;
 }
 
+/** Whether a window-features string turns `feature` on, as HTML parses a boolean feature: the
+ *  name alone, an empty value, "yes" or "true", or a number that is not zero. */
+static BOOL feature_on(NSString *features, NSString *feature) {
+  NSCharacterSet *separators = [NSCharacterSet characterSetWithCharactersInString:@", \t\n\r\f"];
+  NSString *want = feature.lowercaseString;
+  for (NSString *part in [features componentsSeparatedByCharactersInSet:separators]) {
+    NSString *token = part.lowercaseString;
+    if ([token isEqualToString:want]) return YES;
+    NSString *prefix = [want stringByAppendingString:@"="];
+    if (![token hasPrefix:prefix]) continue;
+    NSString *value = [token substringFromIndex:prefix.length];
+    if ([value isEqualToString:@""] || [value isEqualToString:@"yes"] || [value isEqualToString:@"true"]) return YES;
+    NSScanner *scanner = [NSScanner scannerWithString:value];
+    double number = 0;
+    if ([scanner scanDouble:&number] && scanner.isAtEnd) return number != 0;
+    return NO;
+  }
+  return NO;
+}
+
 /** Opens a window: the same executable, at its own address, talking to this one over pipes. */
 static int32_t spawn_window(NSString *route, NSString *name, NSString *features) {
   char exe[PATH_MAX];
@@ -10807,6 +10945,7 @@ static int32_t spawn_window(NSString *route, NSString *name, NSString *features)
     if ([pair hasPrefix:@"NATIVE_STEPS="] || [pair hasPrefix:@"NATIVE_SNAPSHOT="] ||
         [pair hasPrefix:@"NATIVE_WINDOW_URL="] || [pair hasPrefix:@"NATIVE_WINDOW_NAME="] ||
         [pair hasPrefix:@"NATIVE_WINDOW_ID="] || [pair hasPrefix:@"NATIVE_WINDOW_OPENER="] ||
+        [pair hasPrefix:@"NATIVE_WINDOW_OPENER_NAME="] ||
         [pair hasPrefix:@"NATIVE_WINDOW_OPTIONS="] || [pair hasPrefix:@"NATIVE_WINDOW_WIDTH="] ||
         [pair hasPrefix:@"NATIVE_WINDOW_HEIGHT="]) {
       continue;
@@ -10832,7 +10971,15 @@ static int32_t spawn_window(NSString *route, NSString *name, NSString *features)
     [options appendFormat:@"y=%@", top];
   }
   [env addObject:[NSString stringWithFormat:@"NATIVE_WINDOW_ID=%d", child_id]];
-  [env addObject:[NSString stringWithFormat:@"NATIVE_WINDOW_OPENER=%d", g_win_id]];
+  // A window opened with noopener (noreferrer implies it) has no opener to reach.
+  BOOL withOpener = !feature_on(features, @"noopener") && !feature_on(features, @"noreferrer");
+  if (withOpener) {
+    [env addObject:[NSString stringWithFormat:@"NATIVE_WINDOW_OPENER=%d", g_win_id]];
+    const char *openerName = getenv("NATIVE_WINDOW_NAME");
+    if (openerName != NULL && openerName[0] != '\0') {
+      [env addObject:[NSString stringWithFormat:@"NATIVE_WINDOW_OPENER_NAME=%s", openerName]];
+    }
+  }
   [env addObject:[NSString stringWithFormat:@"NATIVE_WINDOW_URL=%@", route]];
   [env addObject:[NSString stringWithFormat:@"NATIVE_WINDOW_NAME=%@", name]];
   [env addObject:[NSString stringWithFormat:@"NATIVE_WINDOW_OPTIONS=%@", options]];
@@ -10868,7 +11015,8 @@ static int32_t spawn_window(NSString *route, NSString *name, NSString *features)
   w->write_fd = to_child[1];
   w->read_fd = from_child[0];
   w->open = 1;
-  snprintf(w->name, sizeof(w->name), "%s", name.UTF8String == NULL ? "" : name.UTF8String);
+  // A noopener window keeps its name for its own page, but this page can't reach it by name.
+  snprintf(w->name, sizeof(w->name), "%s", withOpener && name.UTF8String != NULL ? name.UTF8String : "");
   return child_id;
 }
 
@@ -10894,7 +11042,9 @@ int32_t host_window_open(const uint8_t *url, size_t n, const uint8_t *name, size
     NSString *route = str_from(url, n);
     NSString *wanted = str_from(name, name_len);
     NSString *featureText = str_from(features, features_len);
-    if (wanted.length > 0) {
+    // noopener always opens a fresh context, even under a name it is given.
+    BOOL fresh = feature_on(featureText, @"noopener") || feature_on(featureText, @"noreferrer");
+    if (!fresh && wanted.length > 0) {
       for (int i = 0; i < g_child_count; i++) {
         if (g_children[i].open && strcmp(g_children[i].name, wanted.UTF8String == NULL ? "" : wanted.UTF8String) == 0) {
           NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:g_children[i].pid];
@@ -11740,6 +11890,7 @@ static int metal_cmd_view(void *ctx, int list_id, int index, CompCmdView *out) {
       out->kind = c->radius > 0 ? COMP_CMD_CLIP_ROUND : COMP_CMD_CLIP;
       out->x = c->x; out->y = c->y; out->w = c->w; out->h = c->h;
       out->radius = c->radius;
+      for (int k = 0; k < 8; k++) out->radii[k] = c->radius > 0 ? c->radius : 0;
       return 1;
     case CMD_CLIP_ROUND: {
       out->kind = COMP_CMD_CLIP_ROUND;
@@ -11747,6 +11898,7 @@ static int metal_cmd_view(void *ctx, int list_id, int index, CompCmdView *out) {
       double r = 0;
       for (int k = 0; k < 8; k++) if (c->r[k] > r) r = c->r[k];
       out->radius = r;
+      for (int k = 0; k < 8; k++) out->radii[k] = c->r[k] > 0 ? c->r[k] : 0;
       return 1;
     }
     case CMD_CLIP_POLY:
@@ -11892,9 +12044,16 @@ static int raster_chunk_rgba(const CompWalkChunk *c, const CompMatrix *m, int cl
   for (int k = 0; clips && k < c->clip_count; k++) {
     const CompWalkClip *cl = &c->clips[k];
     CGRect rect = CGRectMake(cl->x, cl->y, cl->w, cl->h);
-    CGPathRef path = cl->r > 0
-        ? CGPathCreateWithRoundedRect(rect, cl->r, cl->r, NULL)
-        : CGPathCreateWithRect(rect, NULL);
+    CGPathRef path = NULL;
+    double rr[8];
+    int corners = 0;
+    for (int i = 0; i < 8; i++) {
+      rr[i] = cl->radii[i];
+      if (rr[i] > 0.0) corners = 1;
+    }
+    if (corners) path = round_path(cl->x, cl->y, cl->w, cl->h, rr);
+    else if (cl->r > 0) path = CGPathCreateWithRoundedRect(rect, cl->r, cl->r, NULL);
+    else path = CGPathCreateWithRect(rect, NULL);
     if (path != NULL) {
       CGContextAddPath(bctx, path);
       CGContextClip(bctx);
@@ -12137,12 +12296,18 @@ int32_t host_damage_can_merge(const uint8_t *serials, size_t n, const uint8_t *r
   return 1;
 }
 
+/** Whether the display list the painter last recorded is a damage-limited one: it holds only the
+ *  regions that frame painted, not the page, so it can't be composited as a whole frame. */
+static int g_list_partial = 0;
+
+void host_set_list_partial(int32_t partial) { g_list_partial = partial != 0; }
+
 /** Whether the host's display list holds the whole frame: a headless run with no compositor
  *  patches the picture its last full frame left, and a damaged frame's list holds only its
  *  regions, so a transform-only frame can't be composited from it. */
 int32_t host_frame_list_whole(void) {
   if (g_view == nil && !(headless_live() && window_compositing())) return g_head_pic_damaged ? 0 : 1;
-  return 1;
+  return g_list_partial ? 0 : 1;
 }
 
 /** Whether a headless run composites every frame it presents the way the window does, into a
@@ -12401,8 +12566,41 @@ static int own_space_clips(const CompWalkChunk *c, double scale, CompWalkChunk *
     o->w = cl->w / sx;
     o->h = cl->h / sy;
     o->r = cl->r / sx;
+    for (int i = 0; i < 8; i++) o->radii[i] = (float)(cl->radii[i] / (i & 1 ? sy : sx));
   }
   return 1;
+}
+
+/** Whether a chunk is a wrapper around layers only — effect and clip commands and one or more
+ *  layer refs, with nothing that draws in its own space. Such a chunk can be rastered in the
+ *  element's own space and drawn under its transform: a filtered box that moves then keeps its
+ *  filtered raster instead of filtering again at each position. */
+static int chunk_wrapper_only(const CompWalkChunk *c) {
+  CmdList *l = c->list_id < 0 ? &g_root
+                              : (c->list_id < g_layer_count ? &g_layers[c->list_id].list : NULL);
+  if (l == NULL) return 0;
+  int refs = 0;
+  for (int i = 0; i < c->count; i++) {
+    size_t at = (size_t)(c->first + i);
+    if (at >= l->count) return 0;
+    switch (l->cmds[at].kind) {
+      case CMD_LAYER_REF:
+        refs++;
+        break;
+      case CMD_EFFECT_PUSH:
+      case CMD_EFFECT_POP:
+      case CMD_CLIP:
+      case CMD_UNCLIP:
+      case CMD_CLIP_ROUND:
+      case CMD_CLIP_ELLIPSE:
+      case CMD_CLIP_POLY:
+      case CMD_CLIP_SHAPE:
+        break;
+      default:
+        return 0;
+    }
+  }
+  return refs > 0;
 }
 
 /** Whether a chunk's commands paint a layer of their own: such a chunk can't be kept, since the
@@ -12534,6 +12732,19 @@ static int window_composite(void) {
   // picture it kept, reusing its chunks. Full frames draw through the GPU scene into the same
   // picture texture, so a later damage patch has the picture the window shows.
   if (!g_damage_frame && !g_gpu_skip_frame && gpu_raster_on()) {
+    // With the presenter, draw straight into the stage the window shows: that stage is the picture
+    // a damaged frame patches next, so there is no picture texture of ours and no full-surface
+    // copy back to the drawable (and no synchronous wait for the GPU at the end of the frame).
+    if (mt_presenter_active(g_window_backend)) {
+      id<MTLTexture> stage = mt_stage_frame_begin(g_window_backend, pw, ph);
+      if (stage != nil) {
+        if (gpu_raster_frame_stage((__bridge void *)stage, scale, pw, ph)) {
+          mt_stage_frame_end(g_window_backend);
+          return 1;
+        }
+        mt_stage_frame_release(g_window_backend);
+      }
+    }
     int pic = win_pic_ensure(g_window_backend, pw, ph) ? (g_pic_cur == 0 ? 1 : 0) : -1;
     if (pic >= 0 && gpu_raster_frame(g_pic_tex[pic], scale, pw, ph)) {
       win_pic_show(g_window_backend, -1, g_pic_tex[pic], pw, ph);
@@ -12570,6 +12781,35 @@ static CompRect chunk_region(const CompWalkChunk *c, const CompMatrix *m, int pw
   if (y0 < 0) y0 = 0;
   if (x1 > pw) x1 = pw;
   if (y1 > ph) y1 = ph;
+  if (x1 <= x0 || y1 <= y0) return (CompRect){0, 0, 0, 0};
+  return (CompRect){x0, y0, x1 - x0, y1 - y0};
+}
+
+/** The chunk's whole box in device space, not cut to the frame. An own-space layer rastered over
+ *  its whole box has every cell a later transform can move into view, so a move needs no fill. */
+static CompRect chunk_region_full(const CompWalkChunk *c, const CompMatrix *m, int *clipped) {
+  if (c->full || c->bw <= 0 || c->bh <= 0) return (CompRect){0, 0, 0, 0};
+  double bx = c->bx, by = c->by, ex = c->bx + c->bw, ey = c->by + c->bh;
+  const double px[4] = {bx, ex, ex, bx}, py[4] = {by, by, ey, ey};
+  double minx = 0, miny = 0, maxx = 0, maxy = 0;
+  for (int i = 0; i < 4; i++) {
+    double x = m->m[0] * px[i] + m->m[4] * py[i] + m->m[12];
+    double y = m->m[1] * px[i] + m->m[5] * py[i] + m->m[13];
+    if (i == 0) { minx = maxx = x; miny = maxy = y; }
+    else {
+      if (x < minx) minx = x;
+      if (x > maxx) maxx = x;
+      if (y < miny) miny = y;
+      if (y > maxy) maxy = y;
+    }
+  }
+  int x0 = (int)floor(minx) - 1, y0 = (int)floor(miny) - 1;
+  int x1 = (int)ceil(maxx) + 1, y1 = (int)ceil(maxy) + 1;
+  *clipped = 0;
+  if (x0 < -8192) { x0 = -8192; *clipped = 1; }
+  if (y0 < -8192) { y0 = -8192; *clipped = 1; }
+  if (x1 > 8192) { x1 = 8192; *clipped = 1; }
+  if (y1 > 8192) { y1 = 8192; *clipped = 1; }
   if (x1 <= x0 || y1 <= y0) return (CompRect){0, 0, 0, 0};
   return (CompRect){x0, y0, x1 - x0, y1 - y0};
 }
@@ -13194,6 +13434,7 @@ static uint64_t chunk_key(const CompWalkChunk *c, int own, const CompMatrix *ras
       h = key_double(h, c->clips[k].w);
       h = key_double(h, c->clips[k].h);
       h = key_double(h, c->clips[k].r);
+      for (int i = 0; i < 8; i++) h = key_double(h, c->clips[k].radii[i]);
     }
   }
   if (!key_range(&h, l, (size_t)c->first, (size_t)c->count, 0)) return 0;
@@ -13269,6 +13510,10 @@ static void canvas_gpu_flush(Canvas *c) {
   // (or which a texture made from this batch's target starts from).
   int clear = c->gpu_cleared;
   int src = (!clear && c->gpu_unsynced && c->tex_cur >= 0) ? c->tex_cur : -1;
+  // A frame still sampling this texture waits first: with the presenter a frame can be in
+  // flight after the one that queued this batch, so the texture is not the backend's to reuse
+  // just because its own work finished.
+  gpu_raster_wait_texture(c->tex[k]);
   mt_tex_wait_idle(b, c->tex[k]);
   if (!clear && src < 0 && c->ctx != NULL) {
     const unsigned char *data = CGBitmapContextGetData(c->ctx);
@@ -13855,8 +14100,13 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
           continue;
         }
       }
-      int own = c->list_id >= 0 && c->list_id < MAX_LAYERS && g_layer_own[c->list_id] &&
-                clips && c->count > 0 && !c->full && !chunk_has_layer_ref(c);
+      int wrapper = chunk_wrapper_only(c);
+      CompRect wrapper_visible;
+      int wrapper_ok = wrapper && win_visible_tiles(c, pw, ph, scale, &wrapper_visible) >= 0;
+      int own = clips && c->count > 0 && !c->full &&
+                ((c->list_id >= 0 && c->list_id < MAX_LAYERS && g_layer_own[c->list_id] &&
+                  (wrapper_ok || !chunk_has_layer_ref(c))) ||
+                 (c->list_id < 0 && wrapper_ok));
       CompMatrix raster_m = own ? device : c->m;
       // A chunk in its own space is rastered with the clips own_space_clips baked; any other with
       // its clips as they are, in device pixels.
@@ -13921,7 +14171,19 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
       // already has the scroll or transform in it.
       CompRect visible;
       int vis = own ? win_visible_tiles(c, pw, ph, scale, &visible) : 0;
-      if (vis > 0) {
+      // An own-space chunk is rastered over its whole box when that fits the tile budget, not just
+      // the part the frame shows: a transform that moves part of the box into view then finds
+      // every cell already made, so no frame waits for a fill.
+      int whole_clipped = 0;
+      CompRect whole = own ? tile_aligned(chunk_region_full(c, &job->m, &whole_clipped))
+                           : (CompRect){0, 0, 0, 0};
+      // A box past the coordinates a raster region can name is not the whole box: raster the band
+      // the frame shows now, and let the fill path make what a later scroll exposes.
+      int whole_ok = own && vis >= 0 && !whole_clipped && whole.w > 0 && whole.h > 0 &&
+                     comp_tile_count(whole) <= win_tile_budget();
+      if (whole_ok) {
+        job->region = whole;
+      } else if (vis > 0) {
         job->region = visible;
       } else {
         if (own && vis == 0) {
