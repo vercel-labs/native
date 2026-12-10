@@ -478,11 +478,12 @@ static GpuGlyph *scene_glyph_block(GpuScene *s, int want) {
  *  translation, so the device pen is scale * x_local + tx and the device baseline is the replay's
  *  device_round of the local baseline plus ty. Answers 0 when the line must stay on the fallback. */
 static int scene_text_pass(GpuScene *s, const Cmd *cmd, const SceneAffine *t, int clip,
-                           double x_local, double y_local, uint32_t color) {
+                           double x_local, double y_local, uint32_t color, int xf, int local_units) {
   if (g_hooks == NULL || g_hooks->text_emit_line == NULL) return 0;
-  // The run is rastered at the uniform scale of the transform the text sits under, and its
-  // positions are baked into device pixels: a scaled chunk or group keeps its glyph size.
-  double scale = t->a;
+  // The run is rastered at the scale the chunk lays its glyphs out at: the chunk's own uniform
+  // scale, or the display scale for a non-uniform axis-aligned chunk, whose layout the delta map
+  // then stretches by each axis (see scene_chunk_gpu).
+  double scale = local_units ? s->scale : t->a;
   if (!(scale > 0.0)) return 0;
   GpuTextLine line;
   memset(&line, 0, sizeof(line));
@@ -507,7 +508,7 @@ static int scene_text_pass(GpuScene *s, const Cmd *cmd, const SceneAffine *t, in
   if (added < 0 || added > want) return 0;
   for (int i = 0; i < added; i++) {
     GpuGlyph *g = &room[i];
-    g->xform_id = 0;
+    g->xform_id = local_units ? (gpu_u32)xf : 0u; // the delta map, for a non-uniform chunk
     g->clip_id = (gpu_u32)clip;
     GpuDraw *d = (GpuDraw *)gpu_scene_next((void **)&s->draws, &s->draw_count, &s->draw_cap,
                                            GPU_SCENE_MAX_DRAWS, sizeof(GpuDraw));
@@ -521,16 +522,18 @@ static int scene_text_pass(GpuScene *s, const Cmd *cmd, const SceneAffine *t, in
 
 /** A CMD_TEXT or a hard CMD_TEXT_SHADOW. Emphasis marks, a blurred shadow and (through the
  *  chunk's clip test) a curved clip keep the chunk on the host's raster. */
-static int scene_text_cmd(GpuScene *s, const Cmd *cmd, const SceneAffine *t, int clip) {
+static int scene_text_cmd(GpuScene *s, const Cmd *cmd, const SceneAffine *t, int clip, int xf,
+                          int local_units) {
   if (!g_gpu_text_on || cmd->emphasis != 0) return 0;
   int shadow = cmd->kind == CMD_TEXT_SHADOW;
   if (shadow && cmd->blur > 0) return 0;
   if (shadow) {
-    if (!scene_text_pass(s, cmd, t, clip, cmd->x + cmd->dx, cmd->y + cmd->dy, cmd->shadow_color)) {
+    if (!scene_text_pass(s, cmd, t, clip, cmd->x + cmd->dx, cmd->y + cmd->dy, cmd->shadow_color,
+                         xf, local_units)) {
       return 0;
     }
   }
-  return scene_text_pass(s, cmd, t, clip, cmd->x, cmd->y, cmd->color);
+  return scene_text_pass(s, cmd, t, clip, cmd->x, cmd->y, cmd->color, xf, local_units);
 }
 
 static void scene_point(const SceneAffine *t, double x, double y, double *ox, double *oy) {
@@ -666,6 +669,46 @@ static int scene_chunk_affine_exact(SceneList list, size_t first, size_t count) 
   return 1;
 }
 
+/** Whether the map is an axis-aligned, positive but non-uniform scale: the case a text run can
+ *  take when its glyphs are laid out at the display scale and stretched through the chunk's
+ *  transform (the layout's font-width emulation runs this way). */
+static int scene_axis_nonuniform(const SceneAffine *t, double scale) {
+  return fabs(t->b) < 1e-9 && fabs(t->c) < 1e-9 && t->a > 0.0 && t->d > 0.0 &&
+         (fabs(t->a - scale) > 1e-6 || fabs(t->d - scale) > 1e-6);
+}
+
+/** Whether the chunk's commands are ones the text lowering can express under a non-uniform
+ *  axis-aligned map: text runs (stretched through the chunk's delta transform), axis-aligned
+ *  linear gradients and the clip state around them. Anything else keeps the uniform-scale
+ *  requirement. */
+static int scene_chunk_text_exact(SceneList list, size_t first, size_t count) {
+  for (size_t i = first; i < first + count; i++) {
+    const Cmd *cmd = scene_cmd(&list, i);
+    switch (cmd->kind) {
+      case CMD_TEXT:
+        break;
+      case CMD_TEXT_SHADOW:
+        if (cmd->blur > 0) return 0;
+        break;
+      // A linear gradient whose direction is along an axis maps through an axis-aligned scale
+      // exactly: the lyric highlight under a stretched run is this shape. A diagonal one does
+      // not — the replay paints the chunk's own raster, whose ramp runs at the untransformed
+      // rate and is then squeezed, which no pair of endpoints can express — and radial and conic
+      // gradients evaluate a shape the scale varies too, so those keep the replay.
+      case CMD_GRADIENT_LINEAR:
+        if (fabs(cmd->p2 - cmd->p0) > 1e-9 && fabs(cmd->p3 - cmd->p1) > 1e-9) return 0;
+        break;
+      case CMD_CLIP:
+      case CMD_CLIP_ROUND:
+      case CMD_UNCLIP:
+        break;
+      default:
+        return 0;
+    }
+  }
+  return 1;
+}
+
 static int scene_uniform_scale(const SceneAffine *t, double scale) {
   return fabs(t->b) < 1e-9 && fabs(t->c) < 1e-9 && fabs(t->a - scale) < 1e-6 &&
          fabs(t->d - scale) < 1e-6;
@@ -692,8 +735,11 @@ static int gpu_scene_has_backdrop(void) {
 }
 
 /** The GpuTransform entry for a chunk's map, deduplicated against the ones already in the scene. */
-static int gpu_scene_transform(GpuScene *s, const SceneAffine *t, int transformed) {
-  for (int i = 0; i < s->transform_count; i++) {
+static int gpu_scene_transform(GpuScene *s, const SceneAffine *t, int transformed, int skip_zero) {
+  // Transform 0 is the display scale, and the glyph shader reads a glyph's id 0 as "no delta":
+  // a delta that happens to equal the display transform (a 2x display with a 2x scale) must get
+  // an entry of its own rather than alias the slot the shader treats as absent.
+  for (int i = skip_zero ? 1 : 0; i < s->transform_count; i++) {
     const GpuTransform *x = &s->transforms[i];
     if (x->m[0] == (float)t->a && x->m[1] == (float)t->b && x->m[2] == (float)t->c &&
         x->m[3] == (float)t->d && x->t[0] == (float)t->tx && x->t[1] == (float)t->ty) {
@@ -1242,6 +1288,17 @@ static int scene_effect_group(GpuScene *s, SceneList list, int list_id, size_t a
     for (int k = st->clip_count - 1; k >= 0; k--) {
       const CompWalkClip *cl = &st->clips[k];
       if (cl->r <= 0) continue;
+    // The same rounded clip can arrive twice (an ancestor clip and the command that opened it):
+    // cutting it twice is idempotent, so it must not take a second curve slot.
+    int dup = 0;
+    for (int q = 0; q < rounds.n && !dup; q++) {
+      const SceneClipCurve *e = &rounds.c[q];
+      if (e->x == cl->x && e->y == cl->y && e->w == cl->w && e->h == cl->h &&
+          memcmp(e->radii, cl->radii, sizeof(cl->radii)) == 0) {
+        dup = 1;
+      }
+    }
+    if (dup) continue;
       if (rounds.n >= 2) return 0;
       if (fabs(st->t.b) > 1e-9 || fabs(st->t.c) > 1e-9 || st->t.a < 0 || st->t.d < 0) return 0;
       SceneClipCurve *q = &rounds.c[rounds.n++];
@@ -1495,6 +1552,17 @@ static int scene_mask_group(GpuScene *s, SceneList list, size_t at, size_t end,
   for (int k = c->clip_count - 1; k >= 0; k--) {
     const CompWalkClip *cl = &c->clips[k];
     if (cl->r <= 0) continue;
+    // The same rounded clip can arrive twice (an ancestor clip and the command that opened it):
+    // cutting it twice is idempotent, so it must not take a second curve slot.
+    int dup = 0;
+    for (int q = 0; q < around.n && !dup; q++) {
+      const SceneClipCurve *e = &around.c[q];
+      if (e->x == cl->x && e->y == cl->y && e->w == cl->w && e->h == cl->h &&
+          memcmp(e->radii, cl->radii, sizeof(cl->radii)) == 0) {
+        dup = 1;
+      }
+    }
+    if (dup) continue;
     if (around.n >= 2) return 0;
     SceneClipCurve *q = &around.c[around.n++];
     memset(q, 0, sizeof(*q));
@@ -1587,8 +1655,12 @@ static int scene_chunk_gpu(GpuScene *s, const CompWalkChunk *c, int pw, int ph) 
   SceneAffine t = {c->m.m[0], c->m.m[1], c->m.m[4], c->m.m[5], c->m.m[12], c->m.m[13]};
   // A rotated or sheared map is exact only for the box and point primitives (fills, lines,
   // polys, gradients); media draws snap to an axis-aligned box and SDF shapes, text and shadows
-  // need a uniform scale, so anything else keeps the uniform-scale requirement.
-  if (!scene_uniform_scale(&t, s->scale) && !scene_chunk_affine_exact(list, first, end - first)) {
+  // need a uniform scale. Text may take an axis-aligned non-uniform scale through the delta map,
+  // and anything else keeps the uniform-scale requirement.
+  int axis_nonuniform = scene_axis_nonuniform(&t, s->scale);
+  if (!scene_uniform_scale(&t, s->scale) &&
+      !(axis_nonuniform && scene_chunk_text_exact(list, first, end - first)) &&
+      !scene_chunk_affine_exact(list, first, end - first)) {
     return 0;
   }
   if (!(t.a * t.d - t.b * t.c > 1e-12) && !(t.a * t.d - t.b * t.c < -1e-12)) {
@@ -1612,6 +1684,17 @@ static int scene_chunk_gpu(GpuScene *s, const CompWalkChunk *c, int pw, int ph) 
   for (int k = c->clip_count - 1; k >= 0; k--) {
     const CompWalkClip *cl = &c->clips[k];
     if (cl->r <= 0) continue;
+    // The same rounded clip can arrive twice (an ancestor clip and the command that opened it):
+    // cutting it twice is idempotent, so it must not take a second curve slot.
+    int dup = 0;
+    for (int q = 0; q < rounds.n && !dup; q++) {
+      const SceneClipCurve *e = &rounds.c[q];
+      if (e->x == cl->x && e->y == cl->y && e->w == cl->w && e->h == cl->h &&
+          memcmp(e->radii, cl->radii, sizeof(cl->radii)) == 0) {
+        dup = 1;
+      }
+    }
+    if (dup) continue;
     if (rounds.n >= 2) return 0;
     // A rotated map turns the corner arcs with it, and a mirror moves them to the other corners;
     // both keep the chunk on the replay rather than guessing which corner rounds.
@@ -1625,17 +1708,34 @@ static int scene_chunk_gpu(GpuScene *s, const CompWalkChunk *c, int pw, int ph) 
   int clip = gpu_scene_clip_curves(s, cx0, cy0, cx1, cy1, &rounds);
   if (clip < 0) return 0;
   int transformed = c->transforms > c->scroll_transforms;
-  int xf = gpu_scene_transform(s, &t, transformed);
+  int xf = gpu_scene_transform(s, &t, transformed, 0);
   if (xf < 0) return 0;
   // The lowering reads the shared GpuTransform layout, not this file's double-precision affine.
   const GpuTransform *gxf = &s->transforms[xf];
+  // A non-uniform axis-aligned chunk lays its glyphs out at the display scale and stretches that
+  // layout by the chunk's scale ratio: the delta map from the laid-out device pixels to the
+  // chunk's own device pixels. Transform 0 is the display transform and the glyph shader reads a
+  // glyph's id 0 as "no delta", so the delta never aliases that slot.
+  int text_delta = -1;
+  if (axis_nonuniform) {
+    double sx = t.a / s->scale, sy = t.d / s->scale;
+    SceneAffine delta = {sx, 0.0, 0.0, sy, t.tx * (1.0 - sx), t.ty * (1.0 - sy)};
+    text_delta = gpu_scene_transform(s, &delta, 0, 1);
+    if (text_delta <= 0) return 0;
+  }
 
   // A chunk that holds an effect group (a CSS blur filter or an opacity group) is replayed by
   // the group-aware range walker: it lowers the group into an offscreen layer and flushes the
   // primitives around it under the same state this loop would use. That walker lowers a mask
   // inside the group too, so a chunk that holds both still takes this path.
   for (size_t i = first; i < end; i++) {
-    if (scene_cmd(&list, i)->kind != CMD_EFFECT_PUSH) continue;
+    int k = scene_cmd(&list, i)->kind;
+    // A chunk with a group, or one carrying its own clip commands, goes through the state-aware
+    // range walker: the flat loop only draws primitives under the chunk's own state.
+    if (k != CMD_EFFECT_PUSH && k != CMD_CLIP && k != CMD_UNCLIP && k != CMD_CLIP_ROUND &&
+        k != CMD_MASK_PUSH) {
+      continue;
+    }
     MaskState st;
     memset(&st, 0, sizeof(st));
     st.t = t;
@@ -1777,7 +1877,7 @@ static int scene_chunk_gpu(GpuScene *s, const CompWalkChunk *c, int pw, int ph) 
       case CMD_TEXT:
       case CMD_TEXT_SHADOW: {
         int before_glyphs = s->glyph_count, before_draws = s->draw_count;
-        if (!scene_text_cmd(s, cmd, &t, clip)) {
+        if (!scene_text_cmd(s, cmd, &t, clip, text_delta, text_delta >= 0)) {
           s->glyph_count = before_glyphs;
           s->draw_count = before_draws;
           goto fail;
@@ -1856,6 +1956,17 @@ int gpu_scene_chunk_media(GpuScene *s, const CompWalkChunk *c, int pw, int ph) {
   for (int k = c->clip_count - 1; k >= 0; k--) {
     const CompWalkClip *cl = &c->clips[k];
     if (cl->r <= 0) continue;
+    // The same rounded clip can arrive twice (an ancestor clip and the command that opened it):
+    // cutting it twice is idempotent, so it must not take a second curve slot.
+    int dup = 0;
+    for (int q = 0; q < rounds.n && !dup; q++) {
+      const SceneClipCurve *e = &rounds.c[q];
+      if (e->x == cl->x && e->y == cl->y && e->w == cl->w && e->h == cl->h &&
+          memcmp(e->radii, cl->radii, sizeof(cl->radii)) == 0) {
+        dup = 1;
+      }
+    }
+    if (dup) continue;
     if (rounds.n >= 2) return 0;
     SceneClipCurve *q = &rounds.c[rounds.n++];
     memset(q, 0, sizeof(*q));

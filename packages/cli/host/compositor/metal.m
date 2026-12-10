@@ -26,7 +26,12 @@ typedef struct {
   float tint[4];   // colour multiplied into the sample, white for a plain quad
   float blur[4];   // the blur pass: 1 along y (0 along x), the tap count, then unused
   float w[129];    // the blur pass's kernel, centre first (see shaders.metal)
+  // The shader's Uniforms opens with a float4x4, so its size rounds up from 644 to 656 bytes;
+  // a buffer that stops at the kernel's last weight fails Metal's validation and lets the
+  // shader read past what the host declared.
+  float tail[3];
 } MTUniforms;
+_Static_assert(sizeof(MTUniforms) == 656, "MTUniforms must match the shader's Uniforms");
 
 // The colour matrix a backdrop filter's draw takes, matching BackdropColor in shaders.metal.
 typedef struct {
