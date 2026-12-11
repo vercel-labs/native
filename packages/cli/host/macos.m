@@ -195,7 +195,11 @@ static int g_present_region = 0;
 // one. A window that never damages draws straight into the drawable and keeps no picture.
 static int g_retain_frames = 0;
 static int g_retain_idle = 0;
-static int g_patch_tex = -1, g_patch_w = 0, g_patch_h = 0; // a damaged frame's region raster
+/** One patch texture per damaged rectangle: a frame that changes two corners of the window
+ *  rasters and uploads those two corners, not the box around them. */
+static int g_patch_tex[16] = { -1, -1, -1, -1, -1, -1, -1, -1,
+                               -1, -1, -1, -1, -1, -1, -1, -1 };
+static int g_patch_w[16] = { 0 }, g_patch_h[16] = { 0 };
 static int32_t g_damage_count = 0;
 static double g_damage_rects[16][4];
 /** A full paint bumps it; a chunk the window's compositor can't key by content keeps its tiles
@@ -362,6 +366,25 @@ static NSMutableArray<HFontFace *> *g_faces = nil;
  * face left behind would answer for the next page's family of that id.
  */
 
+/** The descriptor a @font-face file's face keeps. A variable font's URL yields one descriptor per
+ *  named instance, thinnest first, and a face kept at one of those draws every weight at that
+ *  instance: Geist Mono's first is its Thin face, so every weight came out light. A descriptor
+ *  made from the URL alone is the whole face at the file's default instance with its axes left
+ *  for font_for to set, which is what a browser does with a variable @font-face. A static font
+ *  has one instance and keeps the descriptor the file gave it. */
+static NSFontDescriptor *face_descriptor(NSURL *url, NSArray *descs) {
+  if (descs.count == 0) return nil;
+  CTFontRef probe = CTFontCreateWithFontDescriptor((__bridge CTFontDescriptorRef)descs[0], 12, NULL);
+  NSArray *axes = probe != NULL ? CFBridgingRelease(CTFontCopyVariationAxes(probe)) : nil;
+  if (probe != NULL) CFRelease(probe);
+  if (axes.count == 0) return descs[0];
+  NSFontDescriptor *d = [NSFontDescriptor fontDescriptorWithFontAttributes:
+    @{ (__bridge id)kCTFontURLAttribute: url }];
+  // A URL descriptor CoreText cannot resolve would leave the page without its face at all, so the
+  // file's own descriptor stays the fallback.
+  return d != nil && [NSFont fontWithDescriptor:d size:12] != nil ? d : descs[0];
+}
+
 void host_register_font(const uint8_t *path, size_t path_len, double family, double lo, double hi,
                         double italic, const uint8_t *ranges, size_t ranges_len,
                         const uint8_t *features, size_t features_len, double stretch) {
@@ -374,11 +397,11 @@ void host_register_font(const uint8_t *path, size_t path_len, double family, dou
     CTFontManagerRegisterFontsForURL((__bridge CFURLRef)url, kCTFontManagerScopeProcess, NULL);
     NSArray *descs = CFBridgingRelease(CTFontManagerCreateFontDescriptorsFromURL((__bridge CFURLRef)url));
     HFontFace *face = [HFontFace new];
-    // The file's own descriptor stays as it is: @font-face usually names the family something
-    // else, and fontDescriptorWithFamily: on a descriptor that came from a file makes one
-    // CoreText can't resolve, which would silently fall back to the system font. The family is
-    // only a label anyway: face_for picks the face by the id stored here.
-    face.desc = descs.count > 0 ? descs[0] : [NSFont systemFontOfSize:12].fontDescriptor;
+    // @font-face usually names the family something else than the file does, and
+    // fontDescriptorWithFamily: on a descriptor that came from a file makes one CoreText can't
+    // resolve, which would silently fall back to the system font. The family is only a label
+    // anyway: face_for picks the face by the id stored here.
+    face.desc = face_descriptor(url, descs) ?: [NSFont systemFontOfSize:12].fontDescriptor;
     face.family = (int)family;
     face.lo = lo;
     face.hi = hi;
@@ -1358,7 +1381,7 @@ static NSFont *font_for_locked(double size, double weight) {
         NSArray *cascadeList = language_cascade(f, info.lang);
         if (cascadeList != nil) attrs[(__bridge id)kCTFontCascadeListAttribute] = cascadeList;
       }
-      if (axes != nil && axes.count > 0) attrs[(__bridge id)kCTFontVariationAttribute] = axes;
+      if (axes != nil && axes.count > 0 && !hasLang) attrs[(__bridge id)kCTFontVariationAttribute] = axes;
       if (info.palette >= 0) {
         attrs[(__bridge id)kCTFontPaletteAttribute] = @(info.palette);
         if (info.paletteColors.count > 0) attrs[(__bridge id)kCTFontPaletteColorsAttribute] = info.paletteColors;
@@ -1366,6 +1389,16 @@ static NSFont *font_for_locked(double size, double weight) {
       NSFontDescriptor *d = [NSFontDescriptor fontDescriptorWithFontAttributes:attrs];
       NSFont *withAttrs = [NSFont fontWithDescriptor:d size:size];
       if (withAttrs) f = withAttrs;
+      // A run with a language resolves its face through the system's per-language matching, and
+      // for a face that is not the page's first (Geist Mono beside Geist) that resolution drops
+      // the variation set above. The axes are added to the made font instead, which keeps them
+      // for every face.
+      if (withAttrs != nil && hasLang && axes != nil && axes.count > 0) {
+        NSFontDescriptor *variedDesc = [withAttrs.fontDescriptor fontDescriptorByAddingAttributes:
+          @{ (__bridge id)kCTFontVariationAttribute: axes }];
+        NSFont *varied = variedDesc != nil ? [NSFont fontWithDescriptor:variedDesc size:size] : nil;
+        if (varied != nil) f = varied;
+      }
     }
     // A family with no italic face gets one slanted at drawing time, which leaves the measured
     // advance alone, as a browser's synthetic oblique does.
@@ -1988,7 +2021,73 @@ static void clear_list(CmdList *l) {
   l->count = 0;
 }
 
+// --- Retained display lists -------------------------------------------------
+// The frame's top-level command list is kept after the frame is drawn, so a later frame can
+// append a recorded range of it instead of walking the boxes that made the commands.
+static Cmd *g_prev_cmds = NULL;
+static size_t g_prev_count = 0;
+static int g_prev_valid = 0;
+
+static void prev_list_clear(void) {
+  for (size_t i = 0; i < g_prev_count; i++) free(g_prev_cmds[i].text);
+  free(g_prev_cmds);
+  g_prev_cmds = NULL;
+  g_prev_count = 0;
+  g_prev_valid = 0;
+}
+
+static void prev_list_snapshot(void) {
+  prev_list_clear();
+  if (g_root.count == 0) return;
+  g_prev_cmds = (Cmd *)malloc(g_root.count * sizeof(Cmd));
+  if (g_prev_cmds == NULL) return;
+  memcpy(g_prev_cmds, g_root.cmds, g_root.count * sizeof(Cmd));
+  for (size_t i = 0; i < g_root.count; i++) {
+    Cmd *c = &g_prev_cmds[i];
+    if (c->text == NULL) continue;
+    char *copy = (char *)malloc(c->len + 1);
+    if (copy != NULL) {
+      memcpy(copy, c->text, c->len);
+      copy[c->len] = 0;
+    }
+    c->text = copy;
+  }
+  g_prev_count = g_root.count;
+  g_prev_valid = 1;
+}
+
+/** How many commands the frame's list holds so far: the end of a recorded range. */
+double host_paint_index(void) {
+  return (double)g_list->count;
+}
+
+/** Appends a copy of the previous frame's commands `first .. first+count` to the frame's list,
+ *  so a subtree that recorded them need not be walked again. Answers the count appended, or -1
+ *  when the range is not in the last frame's list. */
+double host_paint_replay(double first_d, double count_d) {
+  int64_t first = (int64_t)first_d, count = (int64_t)count_d;
+  if (!g_prev_valid || first < 0 || count < 0 || (size_t)(first + count) > g_prev_count) return -1;
+  for (int64_t i = 0; i < count; i++) {
+    Cmd *src = &g_prev_cmds[first + i];
+    Cmd *dst = push_cmd();
+    int32_t handle = dst->handle;
+    *dst = *src;
+    dst->handle = handle;
+    if (dst->text != NULL) {
+      char *copy = (char *)malloc(dst->len + 1);
+      if (copy != NULL) {
+        memcpy(copy, dst->text, dst->len);
+        copy[dst->len] = 0;
+      }
+      dst->text = copy;
+    }
+  }
+  return count;
+}
+
 void host_begin(uint32_t background) {
+  // The last full frame's list stays readable until this frame's paint starts; host_present takes
+  // the snapshot, so a damaged frame's partial list never replaces it.
   // A new paint: the window's compositor drops the tiles it rastered for the old one.
   g_paint_serial++;
   g_damage_frame = 0;
@@ -2130,6 +2229,15 @@ void host_fill_rect(double x, double y, double w, double h, double radius, uint3
   Cmd *c = push_cmd();
   c->kind = CMD_FILL;
   c->x = x; c->y = y; c->w = w; c->h = h; c->radius = radius; c->color = color;
+}
+
+/** The same fill, reporting the command's handle so a later frame can change its colour (an
+ *  overlay scrollbar made transparent or shown again without repainting the page). */
+int32_t host_fill_rect_indexed(double x, double y, double w, double h, double radius, uint32_t color) {
+  Cmd *c = push_cmd();
+  c->kind = CMD_FILL;
+  c->x = x; c->y = y; c->w = w; c->h = h; c->radius = radius; c->color = color;
+  return c->handle;
 }
 
 // A text-decoration line from x0 to x1, `thickness` tall, whose top edge is `y`. `style` is a
@@ -4078,6 +4186,14 @@ int32_t host_canvas_fill_tile(int32_t id, int32_t sourceId, double ma, double mb
   if (!c || !c->ctx || !src || !src->ctx) return 0;
   (void)rule;
   if (!(w > 0) || !(h > 0)) return 0;
+  // A clear or a batch of shapes still queued for the GPU lives in the texture, not in the
+  // bitmap: the tile is read from the bitmap, so they are applied before it is taken. Without
+  // this a scratch cell canvas reused for a later pattern hands the previous tile's pixels back.
+  canvas_gpu_sync(src);
+  if (src->image) {
+    CGImageRelease(src->image);
+    src->image = NULL;
+  }
   CGContextFlush(src->ctx);
   CGImageRef img = src->image;
   int created = 0;
@@ -7961,8 +8077,25 @@ static void ink_range(InkBox *box, CmdList *list, size_t first, size_t last, CGA
         // no pop of its own, or the transform the mask sat in would be dropped twice.
         break;
       case CMD_EFFECT_PUSH: {
-        // The filter region: the border box grown by 10% on every side.
+        // The filter region: the border box grown by 10% on every side, and by how far each
+        // filter in the chain spreads past it — the region replay_effect paints into. A blur of
+        // r reaches about 3r and a drop shadow its offset plus its blur, so an ink box cut at
+        // 10% leaves the pixels they paint outside the damage and the cached ink: a child's
+        // blur is clipped by the surrounding opacity group, and a partial repaint leaves the
+        // distant pixels stale.
+        EffectSpec spec;
+        effect_spec_parse(&spec, c->text);
         double gx = c->w * 0.1 + 12, gy = c->h * 0.1 + 12;
+        for (int k = 0; k < spec.count; k++) {
+          const FilterOp *op = &spec.ops[k];
+          if (op->kind == FK_BLUR) {
+            gx += op->a * 3;
+            gy += op->a * 3;
+          } else if (op->kind == FK_DROP_SHADOW) {
+            gx += fabs(op->dx) + op->blur * 3;
+            gy += fabs(op->dy) + op->blur * 3;
+          }
+        }
         double x, y, w, h;
         ink_map(&m, c->x - gx, c->y - gy, c->w + 2 * gx, c->h + 2 * gy, &x, &y, &w, &h);
         ink_add(box, x, y, w, h);
@@ -8079,10 +8212,22 @@ static size_t replay_effect(CGContextRef ctx, size_t i) {
     CGContextRestoreGState(ctx);
     return pop;
   }
-  // The filter region is the border box grown by 10% on every side (CSS Filter Effects), mapped
-  // through the page's transform into the device pixels the layer is cut from.
+  // The filter region is the border box grown by 10% on every side (CSS Filter Effects), and by
+  // how far each filter in the chain spreads past the box: a blur of r reaches about 3r, which is
+  // further than 10% of a small box, and a region cut at 10% leaves a hard edge where the blur is
+  // still fading. A drop shadow reaches its offset plus its own blur.
   CGAffineTransform m = CGContextGetCTM(ctx);
   double ex = c->w * 0.1, ey = c->h * 0.1;
+  for (int k = 0; k < spec.count; k++) {
+    const FilterOp *op = &spec.ops[k];
+    if (op->kind == FK_BLUR) {
+      ex += op->a * 3;
+      ey += op->a * 3;
+    } else if (op->kind == FK_DROP_SHADOW) {
+      ex += fabs(op->dx) + op->blur * 3;
+      ey += fabs(op->dy) + op->blur * 3;
+    }
+  }
   double minx = 0, miny = 0, maxx = 0, maxy = 0;
   for (int k = 0; k < 4; k++) {
     double ux = k == 0 || k == 3 ? c->x - ex : c->x + c->w + ex;
@@ -8386,6 +8531,15 @@ int32_t host_update_transform(int32_t handle, double a, double b, double cc, dou
   c->p0 = a; c->p1 = b; c->p2 = cc; c->p3 = d;
   c->r[0] = e;
   c->r[1] = f;
+  return 1;
+}
+
+/** Repaints a recorded fill in a new colour: an overlay scrollbar's thumb is faded out and back
+ *  by taking its alpha away and restoring it, with no page paint. */
+int32_t host_update_color(int32_t handle, uint32_t color) {
+  Cmd *c = find_command(handle);
+  if (c == NULL || c->kind != CMD_FILL) return 0;
+  c->color = color;
   return 1;
 }
 
@@ -11483,6 +11637,9 @@ static void head_pic_capture(double width, double height);
 static void head_pic_patch(double width, double height);
 
 void host_present(double width, double height) {
+  // The frame's list is complete here, whole, and about to be the picture the window keeps: it is
+  // what a later frame replays the ranges recorded in it from.
+  prev_list_snapshot();
   if (!g_view) {
     // The frame just painted is the picture a later damaged frame patches over — unless the run
     // composites as a window does, in which case the compositor keeps the picture.
@@ -12357,9 +12514,11 @@ static void win_drop_tiles(WinChunk *e) {
  *  describe. */
 static void win_pic_drop(CompBackend *b) {
   mt_layer_picture_drop(b);
-  if (g_patch_tex >= 0 && b != NULL) b->vt->tex_destroy(b, g_patch_tex);
-  g_patch_tex = -1;
-  g_patch_w = g_patch_h = 0;
+  for (int i = 0; i < 16; i++) {
+    if (g_patch_tex[i] >= 0 && b != NULL) b->vt->tex_destroy(b, g_patch_tex[i]);
+    g_patch_tex[i] = -1;
+    g_patch_w[i] = g_patch_h[i] = 0;
+  }
 }
 
 /** Drops every tile, for a new scale or a new frame the cache can't describe. */
@@ -14921,58 +15080,63 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
  * the picture it already showed, so a frame that changes one box costs one small raster.
  */
 static int composite_damaged_into(CompBackend *b, int target, double scale, int pw, int ph) {
-  // The damaged rectangles are CSS pixels; the region they cover is device pixels, padded so a
-  // box's antialiased edge lands inside it.
-  CompRect region = {0, 0, 0, 0};
-  if (g_damage_count > 0) {
-    double x0 = g_damage_rects[0][0], y0 = g_damage_rects[0][1];
-    double x1 = x0 + g_damage_rects[0][2], y1 = y0 + g_damage_rects[0][3];
-    for (int i = 1; i < g_damage_count; i++) {
-      const double *r = g_damage_rects[i];
-      if (r[0] < x0) x0 = r[0];
-      if (r[1] < y0) y0 = r[1];
-      if (r[0] + r[2] > x1) x1 = r[0] + r[2];
-      if (r[1] + r[3] > y1) y1 = r[1] + r[3];
-    }
-    int ax = (int)floor(x0 * scale) - 1, ay = (int)floor(y0 * scale) - 1;
-    int bx = (int)ceil(x1 * scale) + 1, by = (int)ceil(y1 * scale) + 1;
-    if (ax < 0) ax = 0;
-    if (ay < 0) ay = 0;
-    if (bx > pw) bx = pw;
-    if (by > ph) by = ph;
-    if (bx > ax && by > ay) region = (CompRect){ax, ay, bx - ax, by - ay};
-  }
-  // The base is the picture the last presented frame was drawn into: the patch is drawn over it in
-  // place, and the present copies the picture to a drawable. A frame whose target is a texture of
-  // its own (a snapshot) has no such picture, and a damaged list can't be drawn as a whole frame.
+  // The damaged rectangles are CSS pixels; each region is device pixels, padded so a box's
+  // antialiased edge lands inside it.
+  // The base is the picture the last presented frame was drawn into: the patches are drawn over it
+  // in place, and the present copies the picture to a drawable. A frame whose target is a texture
+  // of its own (a snapshot) has no such picture, and a damaged list can't be drawn as a whole
+  // frame.
   if (target >= 0 || !mt_layer_picture_ready(b, pw, ph) ||
       !mt_layer_picture_patch_begin(b, pw, ph)) {
     return 0; // the frame is dropped, and the next one is painted whole
   }
+  // Each rectangle is rastered and patched on its own: the damaged list holds only the damaged
+  // commands and no background fill, so replaying it cut to one rectangle paints just that
+  // rectangle. A frame that changes two boxes at opposite corners costs its two corners; taking
+  // the box around every rectangle would raster the whole window for them.
   double raster_started = now_ms();
-  unsigned char *rgba = NULL;
-  if (region.w > 0 && region.h > 0) {
-    raster_region_rgba(scale, region, (double)pw / scale, (double)ph / scale, &rgba);
+  for (int i = 0; i < g_damage_count && i < 16; i++) {
+    const double *r = g_damage_rects[i];
+    int ax = (int)floor(r[0] * scale) - 1, ay = (int)floor(r[1] * scale) - 1;
+    int bx = (int)ceil((r[0] + r[2]) * scale) + 1, by = (int)ceil((r[1] + r[3]) * scale) + 1;
+    if (ax < 0) ax = 0;
+    if (ay < 0) ay = 0;
+    if (bx > pw) bx = pw;
+    if (by > ph) by = ph;
+    CompRect region = {ax, ay, bx - ax, by - ay};
+    if (region.w <= 0 || region.h <= 0) continue;
+    double rect_started = now_ms();
+    unsigned char *rgba = NULL;
+    if (!raster_region_rgba(scale, region, (double)pw / scale, (double)ph / scale, &rgba)) {
+      free(rgba);
+      continue;
+    }
+    double rect_ms = now_ms() - rect_started;
+    if (rgba != NULL) {
+      if (g_patch_tex[i] < 0 || g_patch_w[i] != region.w || g_patch_h[i] != region.h) {
+        if (g_patch_tex[i] >= 0) b->vt->tex_destroy(b, g_patch_tex[i]);
+        g_patch_tex[i] = mt_tex_create_upload(b, region.w, region.h);
+        g_patch_w[i] = region.w;
+        g_patch_h[i] = region.h;
+      }
+      if (g_patch_tex[i] >= 0) {
+        b->vt->tex_upload(b, g_patch_tex[i], (CompRect){0, 0, region.w, region.h}, rgba,
+                          region.w * 4);
+        CompMatrix M = comp_matrix_translate((float)region.x, (float)region.y);
+        b->vt->draw_quad(b, g_patch_tex[i], (CompRect){0, 0, region.w, region.h}, &M, 1.0f, NULL,
+                         0.0f);
+      }
+      free(rgba);
+    }
+    if (g_win_stats) {
+      fprintf(stderr, "native: composite damage region=%d,%d %dx%d rasterms=%g rects=%d/%d\n",
+              region.x, region.y, region.w, region.h, rect_ms, i + 1, g_damage_count);
+    }
   }
   double raster_ms = now_ms() - raster_started;
-  if (rgba != NULL) {
-    if (g_patch_tex < 0 || g_patch_w != region.w || g_patch_h != region.h) {
-      if (g_patch_tex >= 0) b->vt->tex_destroy(b, g_patch_tex);
-      g_patch_tex = mt_tex_create_upload(b, region.w, region.h);
-      g_patch_w = region.w;
-      g_patch_h = region.h;
-    }
-    if (g_patch_tex >= 0) {
-      b->vt->tex_upload(b, g_patch_tex, (CompRect){0, 0, region.w, region.h}, rgba, region.w * 4);
-      CompMatrix M = comp_matrix_translate((float)region.x, (float)region.y);
-      b->vt->draw_quad(b, g_patch_tex, (CompRect){0, 0, region.w, region.h}, &M, 1.0f, NULL, 0.0f);
-    }
-    free(rgba);
-  }
   b->vt->present(b);
-  if (g_win_stats) {
-    fprintf(stderr, "native: composite damage region=%d,%d %dx%d rasterms=%g rects=%d\n",
-            region.x, region.y, region.w, region.h, raster_ms, g_damage_count);
+  if (g_win_stats && g_damage_count == 0) {
+    fprintf(stderr, "native: composite damage region=none rasterms=%g rects=0\n", raster_ms);
   }
   return 1;
 }
