@@ -59,18 +59,18 @@ source.addEventListener("error", () => {
 });
 
 source.addEventListener("phase", (event: Event) => {
-  const message = event as MessageEvent;
-  const phase = JSON.parse(String(message.data)) as Phase;
-  eventOut.textContent = "event " + message.lastEventId;
+  if (!(event instanceof MessageEvent)) return;
+  const phase = JSON.parse(String(event.data)) as Phase;
+  eventOut.textContent = "event " + event.lastEventId;
   progressOut.textContent = phase.index + " / " + phase.total + " steps";
   bar.style.width = Math.round((phase.index * 100) / phase.total) + "%";
   add("> " + phase.name, "phase");
 });
 
 source.addEventListener("log", (event: Event) => {
-  const message = event as MessageEvent;
-  const line = JSON.parse(String(message.data)) as Line;
-  eventOut.textContent = "event " + message.lastEventId;
+  if (!(event instanceof MessageEvent)) return;
+  const line = JSON.parse(String(event.data)) as Line;
+  eventOut.textContent = "event " + event.lastEventId;
   lines++;
   if (line.level === "warn") warnings++;
   linesOut.textContent = lines === 1 ? "1 line" : lines + " lines";
@@ -79,9 +79,9 @@ source.addEventListener("log", (event: Event) => {
 });
 
 source.addEventListener("done", (event: Event) => {
-  const message = event as MessageEvent;
-  const done = JSON.parse(String(message.data)) as Done;
-  eventOut.textContent = "event " + message.lastEventId;
+  if (!(event instanceof MessageEvent)) return;
+  const done = JSON.parse(String(event.data)) as Done;
+  eventOut.textContent = "event " + event.lastEventId;
   status.textContent = done.ok ? "Deployed" : "Failed";
   status.className = done.ok ? "chip ok" : "chip fail";
   add("Deploy finished in " + done.seconds + "s", "done");
