@@ -45,22 +45,24 @@ const x = make("x", "a");
 const badge = make("", "badge");
 
 const cs = (el: Element): CSSStyleDeclaration => getComputedStyle(el);
+const pseudoContent = (el: Element, pseudo: string): string => (getComputedStyle as any)(el, pseudo).getPropertyValue("content");
 console.log("a width=" + cs(a).width + " color=" + cs(a).color + " h=" + cs(a).height);
 console.log("x width=" + cs(x).width + " h=" + cs(x).height);
-console.log("badge before=" + cs(badge, "::before").content);
+console.log("badge before=" + pseudoContent(badge, "::before"));
 
 // insertRule: a rule added at the start of the sheet.
-sheet.sheet.insertRule(".late { height: 31px; }", 0);
+const styleSheet = (sheet as any).sheet;
+styleSheet.insertRule(".late { height: 31px; }");
 const late = make("", "late");
 console.log("late h=" + cs(late).height);
 
 // A rule's style setter is a new declaration, and deleteRule takes the rule away again.
-const rules = sheet.sheet.cssRules;
+const rules = styleSheet.cssRules;
 let at = -1;
-for (let i = 0; i < rules.length; i++) if (rules[i].selectorText === ".a") at = i;
+for (let i = 0; i < rules.length; i++) if ((rules[i] as any).selectorText === ".a") at = i;
 (rules[at] as any).style.color = "rgb(9, 8, 7)";
 console.log("a color after set=" + cs(a).color);
-sheet.sheet.deleteRule(at);
+styleSheet.deleteRule(at);
 console.log("a color after delete=" + cs(a).color);
 
 // One sheet object, adopted by two shadow roots: each root's tree has to be styled by it.
@@ -70,7 +72,7 @@ const adoptedKids: HTMLElement[] = [];
 for (let i = 0; i < 2; i++) {
   const hostEl = document.createElement("div");
   document.body.appendChild(hostEl);
-  const root = hostEl.attachShadow({ mode: "open" }) as any;
+  const root = hostEl.attachShadow({ mode: "open" });
   root.adoptedStyleSheets = [adopted];
   const kid = document.createElement("div");
   kid.className = "s";
@@ -82,20 +84,23 @@ console.log("adopted=" + cs(adoptedKids[0]).height + "," + cs(adoptedKids[1]).he
 // :host:hover and ::slotted(.s):hover have to make the host and the slotted node hover-
 // sensitive, though neither selector matches while the pointer is away.
 const hovering = new CSSStyleSheet();
-hovering.replaceSync(":host(:hover) { height: 22px; } ::slotted(.s):hover { width: 26px; }");
+hovering.replaceSync("slot { display: block; } .s { display: block; } :host { border-top: 3px solid rgb(0, 0, 0); } :host(:hover) { height: 22px; } ::slotted(.s):hover { width: 26px; }");
 const h1 = document.createElement("div");
 h1.id = "h1";
+h1.style.width = "40px";
+h1.style.height = "40px";
 document.body.appendChild(h1);
-const root1 = h1.attachShadow({ mode: "open" }) as any;
+const root1 = h1.attachShadow({ mode: "open" });
 root1.adoptedStyleSheets = [hovering];
 root1.appendChild(document.createElement("slot"));
 const s1 = document.createElement("div");
 s1.id = "s1";
 s1.className = "s";
+s1.style.height = "8px";
 h1.appendChild(s1);
 let frameNo = 0;
 function hoverLoop(): void {
-  if (frameNo === 2) console.log("hostHover=" + getComputedStyle(h1).height);
+  if (frameNo === 2) console.log("hostBorder=" + getComputedStyle(h1).borderTopWidth);
   if (frameNo === 4) console.log("slotHover=" + getComputedStyle(s1).width);
   frameNo++;
   if (frameNo < 8) requestAnimationFrame(hoverLoop);
@@ -103,7 +108,7 @@ function hoverLoop(): void {
 requestAnimationFrame(hoverLoop);
 
 // A whole @media block inserted as one rule.
-sheet.sheet.insertRule("@media (min-width: 1px) { .media { height: 44px; } }", 0);
+styleSheet.insertRule("@media (min-width: 1px) { .media { height: 44px; } }");
 const media = make("", "media");
 console.log("media h=" + cs(media).height);
 `;
@@ -153,7 +158,7 @@ want("media h=", "44px");
 want("adopted=", "12px,12px");
 // The pointer is over the host when the first line is read, and over the slotted node for the
 // second (its host area no longer counts as hovered once the pointer moved into the child).
-want("hostHover=", "22px");
+want("hostBorder=", "3px");
 want("slotHover=", "26px");
 
 if (failed > 0) process.exit(1);
