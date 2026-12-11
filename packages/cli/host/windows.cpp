@@ -43,8 +43,11 @@
 #include <shellapi.h>
 #include <uiautomation.h>
 #include <uiautomationcoreapi.h>
+#include <limits.h>
 #include "windows_gl.h"
 #include "svg-filter.h"
+#include "premultiply.h"
+#include "clipboard-html.h"
 // SQLite: the Windows host calls the system's winsqlite3.dll, the SQLite Windows 10 and later
 // ship, through the import library a build makes from vendor/winsqlite3.def. The API is declared
 // here rather than included, since winsqlite3 brings no header and the host uses only these calls.
@@ -232,6 +235,26 @@ static wchar_t *utf8_to_utf16(const uint8_t *s, size_t n, size_t *out_len) {
   return out;
 }
 
+/** A run of UTF-16 as UTF-8, each surrogate pair kept together: a character outside the BMP (an
+ *  emoji, a CJK Extension B ideograph) comes out as one code point, and the buffer is the size the
+ *  conversion asks for, its terminator included. */
+static char *utf16_to_utf8(const wchar_t *s, size_t len, size_t *out_len) {
+  if (len >= (size_t)INT_MAX) return NULL;
+  // WideCharToMultiByte answers 0 for a failed conversion and for an empty source alike; an empty
+  // run still gets its empty string, so the caller's callback runs either way.
+  int n = len == 0 ? 0 : WideCharToMultiByte(CP_UTF8, 0, s, (int)len, NULL, 0, NULL, NULL);
+  if (n == 0 && len > 0) return NULL;
+  char *out = (char *)malloc((size_t)n + 1);
+  if (!out) return NULL;
+  if (n > 0 && WideCharToMultiByte(CP_UTF8, 0, s, (int)len, out, n, NULL, NULL) != n) {
+    free(out);
+    return NULL;
+  }
+  out[n] = '\0';
+  if (out_len) *out_len = (size_t)n;
+  return out;
+}
+
 /** Copies a C string into a buffer, refusing rather than cutting a name short. */
 static int copy_name_bytes(char *out, size_t cap, const uint8_t *s, size_t n) {
   if (n >= cap) return 0;
@@ -307,15 +330,46 @@ static double g_scale = 1;         // device pixels per CSS pixel
 static double g_view_w = 0, g_view_h = 0;  // the view in CSS px
 static double g_win_w = 0, g_win_h = 0;
 static int g_window_shown = 0;
+/** Whether the user can resize the window, and its content size limits in CSS px (0 = none).
+ *  A page sets them at run time through window.resizable and window.minWidth & co. */
+static int g_resizable = 1;
+static double g_min_w = 0, g_min_h = 0, g_max_w = 0, g_max_h = 0;
+static double clamp_content(double value, double min, double max) {
+  if (min > 0 && value < min) value = min;
+  if (max > 0 && value > max) value = max;
+  return value;
+}
 
 static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
 static void paint_frame(void);
 extern "C" {
 static void present_now(void);
+double host_refresh_interval(void);
 }
 
 /** The window timer the compositor settles a page that stopped moving on (see composite_into). */
 #define COMP_SETTLE_TIMER 0x4e43
+
+/** The window timer that runs the runtime's frames while the system's modal size/move loop has the
+ *  thread (see WM_ENTERSIZEMOVE). */
+#define LIVE_RESIZE_TIMER 0x4e44
+
+/** The system timer's 1 ms resolution, held only for a drag's length: the default 15.6 ms tick
+ *  would pace the drag's timer near 30 Hz. winmm's, so no header's macros are needed. */
+extern "C" __declspec(dllimport) UINT WINAPI timeBeginPeriod(UINT period);
+extern "C" __declspec(dllimport) UINT WINAPI timeEndPeriod(UINT period);
+
+/** The runtime's frame, passed to each host_poll call and valid only for the length of that call.
+ *  A Windows live size or move runs in DefWindowProc's modal loop, which never returns to the
+ *  runtime's loop; this is the frame the host runs from that loop instead. NULL when the runtime
+ *  passed none or no host_poll call is in progress. */
+static void (*g_frame_tick)(void) = NULL;
+/** 1 while a frame tick is inside the runtime, so a message it dispatches cannot nest another. */
+static int g_in_frame_tick = 0;
+/** 1 from WM_ENTERSIZEMOVE until WM_EXITSIZEMOVE. */
+static int g_live_resize = 0;
+/** The host clock reading (ms) the next frame of the drag is due at; 0 when none is. */
+static double g_next_tick_ms = 0;
 
 /** Composites a recorded frame on the window's D3D11 backend; defined with the compositor below. */
 static int window_composite(void);
@@ -711,12 +765,8 @@ static void clear_drops(void) {
 
 static void add_drop(wchar_t *path) {
   if (g_drop_count >= MAX_DROPS) return;
-  size_t len = wcslen(path);
-  char *utf8 = (char *)malloc(len * 4 + 1);
+  char *utf8 = utf16_to_utf8(path, wcslen(path), NULL);
   if (!utf8) return;
-  size_t at = 0;
-  for (size_t i = 0; i < len; i++) at += utf8_put((uint32_t)path[i], utf8 + at);
-  utf8[at] = '\0';
   g_drop_paths[g_drop_count++] = utf8;
 }
 
@@ -800,6 +850,26 @@ static int32_t key_code(WPARAM vk) {
   }
 }
 
+/**
+ * Runs the runtime's frame while the modal size/move loop holds the thread, if one is due. The
+ * drag's WM_SIZE messages arrive far faster than the display refreshes, so the timer alone is not
+ * the frame clock: a size change that lands before the next frame is due folds into that frame
+ * instead of painting one of its own, and a slow drag is carried by the timer between them.
+ */
+static void live_resize_tick(void) {
+  if (g_frame_tick == NULL || g_in_frame_tick) return;
+  double period = host_refresh_interval();
+  if (!(period >= 1.0)) period = 1000.0 / 60.0;
+  double now = now_ms();
+  // A timer fire can land a fraction of a millisecond before the deadline it was armed for; that
+  // is the same frame, not a reason to wait for the following one.
+  if (g_next_tick_ms != 0 && now + 0.5 < g_next_tick_ms) return;
+  g_next_tick_ms = now + period;
+  g_in_frame_tick = 1;
+  g_frame_tick();
+  g_in_frame_tick = 0;
+}
+
 static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
   if (msg == ime_test_message() && getenv("NATIVE_IME_TEST") != NULL) {
     // A test drives the composition itself, one step per message, so the run has no timing in it.
@@ -807,6 +877,24 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
     return 0;
   }
   switch (msg) {
+    case WM_GETMINMAXINFO: {
+      // The content limits a page set, in CSS px, as the frame sizes a drag may reach.
+      MINMAXINFO *mm = (MINMAXINFO *)lparam;
+      RECT min = {0, 0, (LONG)ceil(g_min_w * g_scale), (LONG)ceil(g_min_h * g_scale)};
+      RECT max = {0, 0, (LONG)ceil(g_max_w * g_scale), (LONG)ceil(g_max_h * g_scale)};
+      if (g_min_w > 0 || g_min_h > 0) {
+        AdjustWindowRectEx(&min, (DWORD)GetWindowLongW(hwnd, GWL_STYLE), GetMenu(hwnd) != NULL, 0);
+        mm->ptMinTrackSize.x = min.right - min.left;
+        mm->ptMinTrackSize.y = min.bottom - min.top;
+      }
+      if (g_max_w > 0 || g_max_h > 0) {
+        AdjustWindowRectEx(&max, (DWORD)GetWindowLongW(hwnd, GWL_STYLE), GetMenu(hwnd) != NULL, 0);
+        const LONG max_x = max.right - max.left, max_y = max.bottom - max.top;
+        if (g_max_w > 0) mm->ptMaxTrackSize.x = max_x > mm->ptMinTrackSize.x ? max_x : mm->ptMinTrackSize.x;
+        if (g_max_h > 0) mm->ptMaxTrackSize.y = max_y > mm->ptMinTrackSize.y ? max_y : mm->ptMinTrackSize.y;
+      }
+      return 0;
+    }
     case WM_GETOBJECT:
       if ((LONG)lparam == (LONG)UiaRootObjectId && g_ax_root) {
         // A UI Automation client asked for the window's tree: from the next frame on, it is built.
@@ -844,6 +932,13 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
       DestroyWindow(hwnd);
       return 0;
     case WM_DESTROY:
+      if (g_live_resize) {
+        // The window went away inside the drag it was resizing: give back the resolution the
+        // drag took.
+        g_live_resize = 0;
+        KillTimer(hwnd, LIVE_RESIZE_TIMER);
+        timeEndPeriod(1);
+      }
       g_hwnd = NULL;
       if (g_ax_root) {
         g_ax_root->Release();
@@ -861,7 +956,9 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
       PAINTSTRUCT ps;
       BeginPaint(hwnd, &ps);
       EndPaint(hwnd, &ps);
-      present_now();
+      // Mid-drag the timer's frame is the one to show: re-presenting the retained list here
+      // would put the frame before it on the screen at every mouse step instead.
+      if (!g_live_resize || g_frame_tick == NULL) present_now();
       return 0;
     }
     case WM_ERASEBKGND:
@@ -873,12 +970,53 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
         present_now();
         return 0;
       }
+      if (wparam == LIVE_RESIZE_TIMER) {
+        // The drag's frame clock: a move whose size never changes has no WM_SIZE to carry it.
+        if (g_live_resize) live_resize_tick();
+        return 0;
+      }
       break;
+    case WM_ENTERSIZEMOVE:
+      // The system runs the whole drag in a modal loop inside DefWindowProc: this dispatch does
+      // not return until the mouse is up, so the runtime's own loop cannot tick and the window
+      // would show the frame it started with, stretched, for the length of the drag. A timer
+      // here, and the WM_SIZE messages the loop delivers, hand the runtime its frames through
+      // the tick host_poll passed.
+      g_live_resize = 1;
+      g_next_tick_ms = 0;
+      timeBeginPeriod(1);
+      {
+        double interval = host_refresh_interval();
+        if (!(interval >= 1.0)) interval = 1000.0 / 60.0;
+        // A timer shorter than the frame period fires before the next frame is due, and the due
+        // check then skips it: on a 75 Hz display a rounded 13 ms timer against a 13.33 ms period
+        // would run every other fire, halving the drag's frames. Round up instead, so every fire
+        // lands after the deadline it was armed for.
+        UINT period = (UINT)interval;
+        if ((double)period < interval) period++;
+        if (period < 1) period = 1;
+        SetTimer(hwnd, LIVE_RESIZE_TIMER, period, NULL);
+      }
+      return 0;
+    case WM_EXITSIZEMOVE:
+      if (g_live_resize) {
+        g_live_resize = 0;
+        KillTimer(hwnd, LIVE_RESIZE_TIMER);
+        timeEndPeriod(1);
+        // The drag's last size is the one the window keeps: paint it before this loop returns,
+        // so the settled frame is on the glass rather than the one from the last timer.
+        g_next_tick_ms = 0;
+        live_resize_tick();
+      }
+      return 0;
     case WM_SIZE: {
       if (wparam != SIZE_MINIMIZED) {
         update_view_size();
         resize_window_target();
         queue_kind(EV_RESIZE);
+        // Between timer ticks a size change is what the next frame is for: run it now if the
+        // frame grid says one is due, so the page is laid out at the size the window became.
+        if (g_live_resize) live_resize_tick();
       }
       return 0;
     }
@@ -2015,6 +2153,28 @@ double host_font_x_height(double size, double weight) {
   return size * 0.5;
 }
 
+/** The font's average character width at this size, from its OS/2 xAvgCharWidth, or 0 when the
+ *  table has no usable value (a text field sizes its columns in it, as a browser does). */
+double host_font_avg_char_width(double size, double weight) {
+  FontPick pick = pick_font(weight);
+  if (!pick.face) return 0;
+  const void *data = NULL;
+  UINT32 len = 0;
+  void *context = NULL;
+  BOOL exists = FALSE;
+  HRESULT hr = pick.face->TryGetFontTable(DWRITE_MAKE_OPENTYPE_TAG('O', 'S', '/', '2'),
+                                          &data, &len, &context, &exists);
+  double out = 0;
+  if (SUCCEEDED(hr) && exists && data != NULL && len >= 4) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint16_t version = (uint16_t)((p[0] << 8) | p[1]);
+    int16_t avg = (int16_t)((p[2] << 8) | p[3]);
+    if (version != 0xFFFF && avg > 0) out = (double)avg * size / em_of(&pick.metrics);
+  }
+  if (context != NULL) pick.face->ReleaseFontTable(context);
+  return out;
+}
+
 double host_font_ascent_device(double size, double weight) { return round(host_font_ascent(size, weight)); }
 double host_font_descent_device(double size, double weight) { return round(host_font_descent(size, weight)); }
 double host_font_line_gap_device(double size, double weight) { return round(host_font_line_gap(size, weight)); }
@@ -2899,8 +3059,11 @@ static int tiff_orientation(const uint8_t *tiff, size_t len) {
   else if (tiff[0] == 'M' && tiff[1] == 'M') big = 1;
   else return 1;
   if (tiff16(tiff + 2, big) != 42) return 1;
-  uint32_t ifd = tiff32(tiff + 4, big);
-  if (ifd + 2 > len) return 1;
+  // The IFD offset comes from the file. Check it by subtraction: an offset near the top of its
+  // 32-bit range would wrap an addition and pass a check on the sum, and the read would land
+  // outside the segment (the JPEG APP1 slice or the TIFF file's head).
+  size_t ifd = (size_t)tiff32(tiff + 4, big);
+  if (ifd > len || len - ifd < 2) return 1;
   uint16_t count = tiff16(tiff + ifd, big);
   for (uint16_t i = 0; i < count; i++) {
     size_t at = (size_t)ifd + 2 + (size_t)i * 12;
@@ -4636,11 +4799,21 @@ void host_open(double width, double height, const uint8_t *title, size_t title_l
   DragAcceptFiles(g_hwnd, TRUE);
   ax_ensure();
   g_scale = window_scale(g_hwnd);
+  // The resizability a page set before the window opened: the frame's drag edge and the
+  // maximize box go with it, while SetWindowPos (what resizeTo uses) still honours any size.
+  if (!g_resizable) {
+    LONG style = GetWindowLongW(g_hwnd, GWL_STYLE);
+    SetWindowLongW(g_hwnd, GWL_STYLE, style & ~(WS_THICKFRAME | WS_MAXIMIZEBOX));
+  }
   // The client area is the page's own size, whatever the frame around it costs.
-  RECT want = {0, 0, (LONG)ceil(width * g_scale), (LONG)ceil(height * g_scale)};
-  AdjustWindowRectEx(&want, WS_OVERLAPPEDWINDOW, g_menu_bar != NULL, 0);
+  double open_w = clamp_content(width, g_min_w, g_max_w);
+  double open_h = clamp_content(height, g_min_h, g_max_h);
+  RECT want = {0, 0, (LONG)ceil(open_w * g_scale), (LONG)ceil(open_h * g_scale)};
+  // The frame around the client area is the one this window has: a non-resizable window has no
+  // thick frame or maximize box, so its non-client metrics (and so its content size) differ.
+  AdjustWindowRectEx(&want, (DWORD)GetWindowLongW(g_hwnd, GWL_STYLE), g_menu_bar != NULL, 0);
   SetWindowPos(g_hwnd, NULL, 0, 0, want.right - want.left, want.bottom - want.top,
-               SWP_NOMOVE | SWP_NOZORDER);
+               SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED);
   update_view_size();
   ensure_window_target();
   ShowWindow(g_hwnd, SW_SHOW);
@@ -4729,6 +4902,13 @@ void host_damage_reference(double width, double height) {
   (void)width;
   (void)height;
 }
+
+/** The window keeps the whole frame: a transform-only frame can be composited from the list. */
+int32_t host_frame_list_whole(void) { return 1; }
+
+/** The damage-limited-list flag the runtime sets is the macOS compositor's alone (see
+ *  host_frame_list_whole there); this host always holds the whole frame's list. */
+void host_set_list_partial(int32_t partial) { (void)partial; }
 
 /** No chunked compositor on this host: a damaged frame paints fully instead of patching. */
 int32_t host_damage_can_merge(const uint8_t *serials, size_t n, const uint8_t *rects, size_t m) {
@@ -4906,6 +5086,7 @@ static int comp_cmd_view(void *ctx, int list_id, int index, CompCmdView *out) {
       out->w = c->w;
       out->h = c->h;
       out->radius = c->radius > 0 ? c->radius : 0;
+      for (int k = 0; k < 8; k++) out->radii[k] = c->radius > 0 ? c->radius : 0;
       return 1;
     case CMD_CLIP_ROUND: {
       out->kind = COMP_CMD_CLIP_ROUND;
@@ -4916,6 +5097,7 @@ static int comp_cmd_view(void *ctx, int list_id, int index, CompCmdView *out) {
       double r = 0;
       for (int k = 0; k < 8; k++) if (c->r[k] > r) r = c->r[k];
       out->radius = r;
+      for (int k = 0; k < 8; k++) out->radii[k] = c->r[k] > 0 ? c->r[k] : 0;
       return 1;
     }
     case CMD_CLIP_POLY:
@@ -5718,25 +5900,43 @@ static void wait_for_message(double ms) {
   MsgWaitForMultipleObjectsEx(0, NULL, (DWORD)ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
 }
 
-/** Drains the window's messages into the event queue, waiting up to `timeout` seconds for one. */
-int32_t host_poll(double timeout) {
+/** The next event the window has already queued, without pumping its messages. The frame tick
+ *  runs inside DefWindowProc's modal size/move loop, and a nested PeekMessage there would take the
+ *  mouse movement and Escape the loop still needs before it dispatches them; the tick drains the
+ *  queue through this instead of through host_poll. */
+int32_t host_next_event(void) {
+  // A client's accessibility action goes to the runtime first, one per poll, in the order it came.
+  if (ax_take_action()) return EV_AXACTION;
+  return take_event();
+}
+
+/** Drains the window's messages into the event queue, waiting up to `timeout` seconds for one.
+ *  `tick` is the runtime's frame and lasts as long as this call: a modal drag inside a
+ *  DispatchMessage below runs frames through it (see live_resize_tick). */
+int32_t host_poll(double timeout, void (*tick)(void)) {
   // A client's accessibility action goes to the runtime first, one per poll, in the order it came.
   if (ax_take_action()) return EV_AXACTION;
   int32_t queued = take_event();
   if (queued != EV_NONE) return queued;
+  int32_t taken = EV_NONE;
   if (g_hwnd) {
     double ms = timeout > 0 ? timeout * 1000.0 : 0;
     if (ms > 50) ms = 50;
     wait_for_message(ms);
+    // A tick a frame dispatches keeps its own host_poll call's callback: restore the outer one
+    // when this call returns.
+    void (*prev_tick)(void) = g_frame_tick;
+    g_frame_tick = tick;
     MSG msg;
     while (PeekMessageW(&msg, g_hwnd, 0, 0, PM_REMOVE)) {
       TranslateMessage(&msg);
       DispatchMessageW(&msg);
-      int32_t ev = take_event();
-      if (ev != EV_NONE) return ev;
+      taken = take_event();
+      if (taken != EV_NONE) break;
     }
+    g_frame_tick = prev_tick;
   }
-  return take_event();
+  return taken != EV_NONE ? taken : take_event();
 }
 
 double host_view_width(void) { return g_view_w; }
@@ -5755,7 +5955,12 @@ void host_event_text(str_cb receive) {
   receive((const uint8_t *)g_event.text, strlen(g_event.text));
 }
 
-void host_target_text(str_cb receive) { receive((const uint8_t *)"", 0); }
+/** NATIVE_TARGET_TEXT is the fragment a URL's #:~:text= directive gives the app, if any. */
+void host_target_text(str_cb receive) {
+  const char *t = getenv("NATIVE_TARGET_TEXT");
+  if (t == NULL || t[0] == '\0') return;
+  receive((const uint8_t *)t, strlen(t));
+}
 
 /** The phase of the input method's composition that the EV_COMPOSE being handled reports. */
 int32_t host_composition_phase(void) { return g_compose_phase; }
@@ -5839,11 +6044,11 @@ void host_window_set_frame(double x, double y, double w, double h) {
   double old_w = g_view_w, old_h = g_view_h;
   if (x >= 0) g_win_x = x;
   if (y >= 0) g_win_y = y;
-  if (w >= 0) g_win_w = w;
-  if (h >= 0) g_win_h = h;
+  if (w >= 0) g_win_w = clamp_content(w, g_min_w, g_max_w);
+  if (h >= 0) g_win_h = clamp_content(h, g_min_h, g_max_h);
   if (g_hwnd && !first) {
     RECT want = {0, 0, (LONG)ceil(g_win_w * g_scale), (LONG)ceil(g_win_h * g_scale)};
-    AdjustWindowRectEx(&want, WS_OVERLAPPEDWINDOW, g_menu_bar != NULL, 0);
+    AdjustWindowRectEx(&want, (DWORD)GetWindowLongW(g_hwnd, GWL_STYLE), g_menu_bar != NULL, 0);
     SetWindowPos(g_hwnd, NULL, (int)g_win_x, (int)g_win_y, want.right - want.left,
                  want.bottom - want.top, SWP_NOZORDER | SWP_NOACTIVATE);
     update_view_size();
@@ -5869,6 +6074,39 @@ double host_window_frame(int32_t which) {
   return which == 0 ? g_win_x : which == 1 ? g_win_y : which == 2 ? g_win_w : g_win_h;
 }
 
+int32_t host_window_resizable(void) {
+  if (g_hwnd) return (GetWindowLongW(g_hwnd, GWL_STYLE) & WS_THICKFRAME) != 0 ? 1 : 0;
+  return g_resizable;
+}
+
+void host_window_set_resizable(int32_t on) {
+  g_resizable = on != 0;
+  if (!g_hwnd) return;
+  LONG style = GetWindowLongW(g_hwnd, GWL_STYLE);
+  style = g_resizable ? (style | WS_THICKFRAME | WS_MAXIMIZEBOX)
+                      : (style & ~(WS_THICKFRAME | WS_MAXIMIZEBOX));
+  SetWindowLongW(g_hwnd, GWL_STYLE, style);
+  // The frame is redrawn for the new edge; the window keeps its place and size.
+  SetWindowPos(g_hwnd, NULL, 0, 0, 0, 0,
+               SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void host_window_set_size_limits(double minW, double minH, double maxW, double maxH) {
+  g_min_w = minW > 0 ? minW : 0;
+  g_min_h = minH > 0 ? minH : 0;
+  g_max_w = maxW > 0 ? maxW : 0;
+  g_max_h = maxH > 0 ? maxH : 0;
+  if (g_hwnd) {
+    // WM_GETMINMAXINFO reads the limits when the user next drags the frame.
+    SetWindowPos(g_hwnd, NULL, 0, 0, 0, 0,
+                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+  }
+}
+
+double host_window_size_limit(int32_t which) {
+  return which == 0 ? g_min_w : which == 1 ? g_min_h : which == 2 ? g_max_w : g_max_h;
+}
+
 void host_window_fullscreen(int32_t on) {
   if ((on != 0) == (g_fullscreen != 0)) return;
   g_fullscreen = on != 0;
@@ -5884,7 +6122,11 @@ void host_window_fullscreen(int32_t on) {
                      info.rcMonitor.right - info.rcMonitor.left,
                      info.rcMonitor.bottom - info.rcMonitor.top, SWP_FRAMECHANGED);
     } else {
-      SetWindowLongW(g_hwnd, GWL_STYLE, WS_OVERLAPPEDWINDOW | WS_VISIBLE);
+      // Leaving fullscreen restores the frame the page set: a window that was non-resizable
+      // before it went fullscreen stays non-resizable after it comes back.
+      LONG restore = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
+      if (!g_resizable) restore &= ~(WS_THICKFRAME | WS_MAXIMIZEBOX);
+      SetWindowLongW(g_hwnd, GWL_STYLE, restore);
       SetWindowPos(g_hwnd, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
     }
     release_target();
@@ -5919,6 +6161,22 @@ void host_window_zoom(void) {
 }
 
 void host_title(window_text_cb cb) { cb((const uint8_t *)g_title, strlen(g_title)); }
+
+/**
+ * Opens `url` with the application Windows has registered for it: the browser for a page's
+ * address, the mail client for a mailto: one. The runtime refuses every other scheme and every
+ * call outside a user gesture before this. 1 when the shell took it, 0 when it did not.
+ */
+int32_t host_open_external(const uint8_t *url, size_t n) {
+  // A run with no window (a headless one: a snapshot, or the WPT runner) has no desktop to open
+  // anything on, and never reaches this call with a gesture of its own.
+  if (!g_hwnd) return 0;
+  wchar_t *target = utf8_to_utf16(url, n, NULL);
+  if (!target) return 0;
+  HINSTANCE result = ShellExecuteW(NULL, L"open", target, NULL, NULL, SW_SHOWNORMAL);
+  free(target);
+  return (INT_PTR)result > 32 ? 1 : 0;
+}
 
 /** A window this one opened is recorded rather than started: what reports it is its handle. */
 typedef struct {
@@ -5955,7 +6213,7 @@ int32_t host_window_open(const uint8_t *url, size_t n, const uint8_t *name, size
 }
 
 void host_window_close(int32_t id) {
-  if (id <= 0) {
+  if (id == 0) {
     queue_kind(EV_QUIT);
     if (g_hwnd) PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
     return;
@@ -6105,9 +6363,9 @@ static void straight_rgba(const uint8_t *bgra, uint8_t *rgba, int w, int h, int 
       if (a == 0) {
         dst[x * 4 + 0] = dst[x * 4 + 1] = dst[x * 4 + 2] = dst[x * 4 + 3] = 0;
       } else {
-        dst[x * 4 + 0] = (uint8_t)(src[x * 4 + 2] * 255 / a);
-        dst[x * 4 + 1] = (uint8_t)(src[x * 4 + 1] * 255 / a);
-        dst[x * 4 + 2] = (uint8_t)(src[x * 4 + 0] * 255 / a);
+        dst[x * 4 + 0] = unpremul_round(src[x * 4 + 2], (uint8_t)a);
+        dst[x * 4 + 1] = unpremul_round(src[x * 4 + 1], (uint8_t)a);
+        dst[x * 4 + 2] = unpremul_round(src[x * 4 + 0], (uint8_t)a);
         dst[x * 4 + 3] = (uint8_t)a;
       }
     }
@@ -6689,42 +6947,32 @@ void host_clipboard_write(const uint8_t *text, size_t text_len, const uint8_t *h
   if (wide) {
     HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, (wide_len + 1) * sizeof(wchar_t));
     if (mem) {
-      void *dst = GlobalLock(mem);
-      memcpy(dst, wide, (wide_len + 1) * sizeof(wchar_t));
-      GlobalUnlock(mem);
-      SetClipboardData(CF_UNICODETEXT, mem);
+      wchar_t *dst = (wchar_t *)GlobalLock(mem);
+      if (dst) {
+        memcpy(dst, wide, (wide_len + 1) * sizeof(wchar_t));
+        GlobalUnlock(mem);
+        // The system owns the block once SetClipboardData takes it; a failure leaves it ours.
+        if (!SetClipboardData(CF_UNICODETEXT, mem)) GlobalFree(mem);
+      } else {
+        GlobalFree(mem);
+      }
     }
     free(wide);
   }
   if (html_len > 0) {
-    // CF_HTML carries a header with byte offsets into the same buffer, as browsers write it.
-    char header[128];
-    // The header is a fixed width (every offset is ten digits), so its own length is the offset
-    // the fragment starts at: StartHTML and StartFragment both name it.
-    int header_len = snprintf(header, sizeof(header),
-                              "Version:0.9\r\nStartHTML:0000000000\r\nEndHTML:0000000000\r\n"
-                              "StartFragment:0000000000\r\nEndFragment:0000000000\r\n");
-    size_t total = (size_t)header_len + html_len;
-    snprintf(header, sizeof(header),
-             "Version:0.9\r\nStartHTML:%010zu\r\nEndHTML:%010zu\r\nStartFragment:%010zu\r\n"
-             "EndFragment:%010zu\r\n",
-             (size_t)header_len, total, (size_t)header_len, total);
-    header_len = (int)strlen(header);
-    // The fixed header length matters: the offsets above are written in it.
-    char buf[4096];
-    if (html_len < sizeof(buf) / 2) {
-      int at = snprintf(buf, sizeof(buf), "%s", header);
-      memcpy(buf + at, html, html_len);
-      HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, (size_t)at + html_len + 1);
-      if (mem) {
-        void *dst = GlobalLock(mem);
-        memcpy(dst, buf, (size_t)at + html_len);
-        ((char *)dst)[at + html_len] = 0;
-        GlobalUnlock(mem);
-        UINT format = RegisterClipboardFormatA(CLIP_HTML);
-        if (format) SetClipboardData(format, mem);
-        else GlobalFree(mem);
-      }
+    // CF_HTML carries a header with byte offsets into the same buffer, as browsers write it. The
+    // payload is sized from the markup, so a long document isn't dropped; the system owns the block
+    // once SetClipboardData takes it, and every other path frees it.
+    UINT format = RegisterClipboardFormatA(CLIP_HTML);
+    size_t size = format ? cf_html_size(html_len) : 0;
+    HGLOBAL mem = size > 0 ? GlobalAlloc(GMEM_MOVEABLE, size) : NULL;
+    char *dst = mem ? (char *)GlobalLock(mem) : NULL;
+    if (dst && cf_html_write(dst, size, html, html_len)) {
+      GlobalUnlock(mem);
+      if (!SetClipboardData(format, mem)) GlobalFree(mem);
+    } else if (mem) {
+      if (dst) GlobalUnlock(mem);
+      GlobalFree(mem);
     }
   }
   CloseClipboard();
@@ -6744,15 +6992,16 @@ void host_clipboard_read(const uint8_t *format, size_t n, str_cb cb) {
     UINT html_format = RegisterClipboardFormatA(CLIP_HTML);
     HANDLE handle = html_format ? GetClipboardData(html_format) : NULL;
     if (handle) {
-      char *data = (char *)GlobalLock(handle);
-      if (data) {
-        const char *start = strstr(data, "StartFragment:");
-        size_t offset = 0;
-        if (start) offset = (size_t)strtoul(start + 14, NULL, 10);
-        if (offset > 0 && offset < GlobalSize(handle)) {
-          const char *fragment = data + offset;
-          const char *end = strstr(data, "<!--EndFragment-->");
-          size_t len = end && (const char *)end > fragment ? (size_t)(end - fragment) : strlen(fragment);
+      // Another app wrote this block, so it is read within the size the clipboard reports and the
+      // offsets its header names are checked against that size: a header that points outside the
+      // block, or names its end before its start, reads as empty instead of running off the end.
+      size_t raw_cap = GlobalSize(handle);
+      const char *raw = raw_cap > 0 ? (const char *)GlobalLock(handle) : NULL;
+      if (raw) {
+        size_t raw_len = strnlen(raw, raw_cap);
+        size_t len = 0;
+        const char *fragment = cf_html_fragment(raw, raw_len, &len);
+        if (fragment) {
           cb((const uint8_t *)fragment, len);
           GlobalUnlock(handle);
           CloseClipboard();
@@ -6767,14 +7016,14 @@ void host_clipboard_read(const uint8_t *format, size_t n, str_cb cb) {
   }
   HANDLE handle = GetClipboardData(CF_UNICODETEXT);
   if (handle) {
-    wchar_t *wide = (wchar_t *)GlobalLock(handle);
+    // The text is another app's block too: its size bounds the length read, terminator or not.
+    size_t max_wchars = GlobalSize(handle) / sizeof(wchar_t);
+    wchar_t *wide = max_wchars > 0 ? (wchar_t *)GlobalLock(handle) : NULL;
     if (wide) {
-      size_t len = wcslen(wide);
-      char *utf8 = (char *)malloc(len * 4 + 1);
+      size_t wlen = wcsnlen(wide, max_wchars);
+      size_t at = 0;
+      char *utf8 = utf16_to_utf8(wide, wlen, &at);
       if (utf8) {
-        size_t at = 0;
-        for (size_t i = 0; i < len; i++) at += utf8_put((uint32_t)wide[i], utf8 + at);
-        utf8[at] = '\0';
         cb((const uint8_t *)utf8, at);
         free(utf8);
       }
@@ -6786,6 +7035,17 @@ void host_clipboard_read(const uint8_t *format, size_t n, str_cb cb) {
   CloseClipboard();
   cb((const uint8_t *)"", 0);
 }
+
+/** The clipboard answers inside the call (the data is a handle, not a pipe another program
+ *  writes), so there is no deferred read to start: hostClipboardRead answers the value. */
+int32_t host_clipboard_read_start(const uint8_t *format, size_t n) {
+  (void)format;
+  (void)n;
+  return 0;
+}
+int32_t host_clipboard_read_status(void) { return 0; }
+void host_clipboard_read_value(str_cb cb) { cb((const uint8_t *)"", 0); }
+void host_clipboard_read_cancel(void) {}
 
 /** The app's own files: fetch() resolves a page-relative URL against the bundle and reads these. */
 int32_t host_file_size(const uint8_t *path, size_t n) {
@@ -7042,12 +7302,9 @@ void host_bundle_dir(dir_cb cb) {
   const wchar_t *dir = exe;
   DWORD attrs = GetFileAttributesW(candidate);
   if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) dir = candidate;
-  size_t wide_len = wcslen(dir);
-  char *utf8 = (char *)malloc(wide_len * 4 + 1);
-  if (!utf8) return;
   size_t at = 0;
-  for (size_t i = 0; i < wide_len; i++) at += utf8_put((uint32_t)dir[i], utf8 + at);
-  utf8[at] = '\0';
+  char *utf8 = utf16_to_utf8(dir, wcslen(dir), &at);
+  if (!utf8) return;
   cb((const uint8_t *)utf8, at);
   free(utf8);
 }
@@ -7073,6 +7330,7 @@ void host_drop_file_path(int32_t index, str_cb cb) {
   }
   cb((const uint8_t *)g_drop_paths[index], strlen(g_drop_paths[index]));
 }
+
 
 /** The page's cursors: the system's own arrow, hand, text beam and the rest. */
 void host_set_cursor(int32_t cursor) {
@@ -7560,7 +7818,30 @@ static ID2D1StrokeStyle *canvas_stroke_style(Canvas *c) {
                          : c->join == 2 ? D2D1_LINE_JOIN_BEVEL
                                         : D2D1_LINE_JOIN_MITER;
   D2D1_DASH_STYLE dash = c->dash_count > 0 ? D2D1_DASH_STYLE_CUSTOM : D2D1_DASH_STYLE_SOLID;
-  D2D1_STROKE_STYLE_PROPERTIES props = D2D1::StrokeStyleProperties(cap, cap, cap, join, 10.0f, dash, 0.0f);
+  // Direct2D states a custom dash's lengths and its offset as multiples of the stroke width, while
+  // canvas states both in CSS px: divide them by the pen's width so a dash keeps its length at any
+  // `lineWidth`. The phase folds into one period, and a negative offset lands where the positive
+  // one a period further on does, which is where canvas's own phase would put it.
+  double width = c->line_width > 0 ? c->line_width : 1.0;
+  FLOAT dashes[CANVAS_MAX_DASH];
+  FLOAT dash_offset = 0.0f;
+  if (c->dash_count > 0) {
+    double period = 0;
+    for (int i = 0; i < c->dash_count; i++) {
+      dashes[i] = (FLOAT)(c->dashes[i] / width);
+      period += c->dashes[i];
+    }
+    double off = c->dash_offset;
+    if (period > 0) {
+      off = fmod(off, period);
+      if (off < 0) off += period;
+    }
+    dash_offset = (FLOAT)(off / width);
+  } else {
+    dashes[0] = 0;
+  }
+  D2D1_STROKE_STYLE_PROPERTIES props =
+    D2D1::StrokeStyleProperties(cap, cap, cap, join, 10.0f, dash, dash_offset);
   // An undashed pen is one of nine, made once each: it belongs to the factory, not a context.
   static ID2D1StrokeStyle *plain[3][3];
   if (c->dash_count == 0 && c->cap >= 0 && c->cap < 3 && c->join >= 0 && c->join < 3) {
@@ -7570,7 +7851,7 @@ static ID2D1StrokeStyle *canvas_stroke_style(Canvas *c) {
     return *kept;
   }
   ID2D1StrokeStyle *style = NULL;
-  g_d2d_factory->CreateStrokeStyle(props, c->dash_count > 0 ? c->dashes : NULL, (UINT32)c->dash_count, &style);
+  g_d2d_factory->CreateStrokeStyle(props, c->dash_count > 0 ? dashes : NULL, (UINT32)c->dash_count, &style);
   return style;
 }
 
@@ -7885,12 +8166,16 @@ void host_canvas_set_line_dash(int32_t id, const uint8_t *dashes, size_t n) {
   c->dash_offset = strtod(p, &end);
   p = end;
   c->dash_count = 0;
+  int positive = 0;
   while (*p && c->dash_count < CANVAS_MAX_DASH) {
     double v = strtod(p, &end);
     if (end == p) break;
+    if (v > 0) positive = 1;
     c->dashes[c->dash_count++] = (FLOAT)v;
     p = end;
   }
+  // An all-zero pattern has no gaps to draw, so the pen stays solid, as on the other hosts.
+  if (!positive) c->dash_count = 0;
 }
 
 void host_canvas_set_font(int32_t id, double size, double weight) {
@@ -8123,74 +8408,48 @@ void host_canvas_draw_part(int32_t id, double x, double y, double w, double h, d
 }
 
 /** The canvas's own pixels, straight RGBA, as getImageData hands them over. */
-void host_canvas_get_image_data(int32_t id, double sx, double sy, double sw, double sh, cb_t cb) {
+void host_canvas_get_image_data(int32_t id, double sx, double sy, double sw, double sh,
+                                uint8_t *out, size_t n) {
+  int iw = (int)sw, ih = (int)sh;
+  if (iw < 0) iw = 0;
+  if (ih < 0) ih = 0;
+  size_t want = (size_t)iw * (size_t)ih * 4;
+  if (out == NULL || want > n) return;
+  memset(out, 0, want);
   Canvas *c = canvas_at(id);
-  if (!c || !c->bitmap || !(sw > 0) || !(sh > 0)) {
-    cb(NULL, 0);
-    return;
-  }
+  if (!c || !c->bitmap || !want) return;
   canvas_flush(c);
-  int x0 = (int)floor(sx), y0 = (int)floor(sy);
-  int w = (int)ceil(sw), h = (int)ceil(sh);
-  if (x0 < 0) {
-    w += x0;
-    x0 = 0;
-  }
-  if (y0 < 0) {
-    h += y0;
-    y0 = 0;
-  }
-  if (x0 + w > (int)c->w) w = (int)c->w - x0;
-  if (y0 + h > (int)c->h) h = (int)c->h - y0;
-  if (w <= 0 || h <= 0) {
-    cb(NULL, 0);
-    return;
-  }
+  long long x0 = (long long)floor(sx), y0 = (long long)floor(sy);
+  // Only the part of the rect the bitmap covers is copied out; the rest stays transparent black.
+  long long vx0 = x0 < 0 ? 0 : x0, vy0 = y0 < 0 ? 0 : y0;
+  long long vx1 = x0 + iw > (long long)c->w ? (long long)c->w : x0 + iw;
+  long long vy1 = y0 + ih > (long long)c->h ? (long long)c->h : y0 + ih;
+  if (vx1 <= vx0 || vy1 <= vy0) return;
+  int vw = (int)(vx1 - vx0), vh = (int)(vy1 - vy0);
   D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
       (D2D1_BITMAP_OPTIONS)(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW),
       D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
   ID2D1Bitmap1 *cpu = NULL;
-  if (FAILED(c->dc->CreateBitmap(D2D1::SizeU((UINT32)c->w, (UINT32)c->h), NULL, 0, &props, &cpu)) || !cpu) {
-    cb(NULL, 0);
-    return;
-  }
-  D2D1_RECT_U region = {(UINT32)x0, (UINT32)y0, (UINT32)(x0 + w), (UINT32)(y0 + h)};
+  if (FAILED(c->dc->CreateBitmap(D2D1::SizeU((UINT32)vw, (UINT32)vh), NULL, 0, &props, &cpu)) || !cpu) return;
+  D2D1_RECT_U region = {(UINT32)vx0, (UINT32)vy0, (UINT32)vx1, (UINT32)vy1};
   D2D1_MAPPED_RECT mapped = {0};
-  uint8_t *rgba = NULL;
   if (SUCCEEDED(cpu->CopyFromBitmap(NULL, c->bitmap, &region)) &&
       SUCCEEDED(cpu->Map(D2D1_MAP_OPTIONS_READ, &mapped))) {
-    rgba = (uint8_t *)malloc((size_t)w * (size_t)h * 4);
-    if (rgba) {
-      for (int y = 0; y < h; y++) {
-        const uint8_t *src = mapped.bits + (size_t)y * (size_t)mapped.pitch;
-        uint8_t *dst = rgba + (size_t)y * (size_t)w * 4;
-        for (int x = 0; x < w; x++) {
-          unsigned a = src[x * 4 + 3];
-          dst[x * 4 + 0] = a ? (uint8_t)(src[x * 4 + 2] * 255 / a) : 0;
-          dst[x * 4 + 1] = a ? (uint8_t)(src[x * 4 + 1] * 255 / a) : 0;
-          dst[x * 4 + 2] = a ? (uint8_t)(src[x * 4 + 0] * 255 / a) : 0;
-          dst[x * 4 + 3] = (uint8_t)a;
-        }
+    for (int y = 0; y < vh; y++) {
+      const uint8_t *src = mapped.bits + (size_t)y * (size_t)mapped.pitch;
+      uint8_t *dst = out + (((size_t)(vy0 - y0 + y) * (size_t)iw) + (size_t)(vx0 - x0)) * 4;
+      for (int x = 0; x < vw; x++, dst += 4) {
+        unsigned a = src[x * 4 + 3];
+        if (a == 0) continue; // the memset above left transparent black
+        dst[0] = unpremul_round(src[x * 4 + 2], (uint8_t)a);
+        dst[1] = unpremul_round(src[x * 4 + 1], (uint8_t)a);
+        dst[2] = unpremul_round(src[x * 4 + 0], (uint8_t)a);
+        dst[3] = (uint8_t)a;
       }
     }
     cpu->Unmap();
   }
   cpu->Release();
-  if (!rgba) {
-    cb(NULL, 0);
-    return;
-  }
-  cb(rgba, (size_t)w * (size_t)h * 4);
-  free(rgba);
-}
-
-static int base64_value(int ch) {
-  if (ch >= 'A' && ch <= 'Z') return ch - 'A';
-  if (ch >= 'a' && ch <= 'z') return ch - 'a' + 26;
-  if (ch >= '0' && ch <= '9') return ch - '0' + 52;
-  if (ch == '+') return 62;
-  if (ch == '/') return 63;
-  return -1;
 }
 
 /** Draws a decoded image into a canvas bitmap: the source rect (image pixels) into the dest rect,
@@ -8253,62 +8512,35 @@ void host_canvas_draw_canvas(int32_t id, int32_t sourceId, double dx, double dy,
 }
 
 /** Straight RGBA pixels written at a canvas offset, with every channel as given. */
-void host_canvas_put_image_data(int32_t id, double dx, double dy, double w, double h,
-                                const uint8_t *pixels, size_t n) {
+void host_canvas_put_image_data(int32_t id, double dx, double dy, double srcWidth,
+                                double x0, double y0, double w, double h, const uint8_t *pixels, size_t n) {
   Canvas *c = canvas_at(id);
-  if (!c || !c->bitmap || !(w > 0) || !(h > 0)) return;
-  int pw = (int)w, ph = (int)h;
-  // The bytes arrive base64'd, because an FFI call carries text.
-  size_t bytes = (n / 4) * 3;
-  uint8_t *raw = (uint8_t *)malloc(bytes ? bytes : 1);
-  if (!raw) return;
-  size_t at = 0;
-  uint32_t acc = 0;
-  int bits = 0;
-  for (size_t i = 0; i < n && at < bytes; i++) {
-    int v = base64_value(pixels[i]);
-    if (v < 0) continue;
-    acc = (acc << 6) | (uint32_t)v;
-    bits += 6;
-    if (bits >= 8) {
-      bits -= 8;
-      raw[at++] = (uint8_t)((acc >> bits) & 0xff);
-    }
-  }
-  if (at < (size_t)pw * (size_t)ph * 4) {
-    free(raw);
-    return;
-  }
+  int iw = (int)w, ih = (int)h;
+  int stride = (int)srcWidth;
+  int sx = (int)x0, sy = (int)y0;
+  if (!c || !c->bitmap || iw <= 0 || ih <= 0 || stride <= 0) return;
+  if (sx < 0 || sy < 0 || (uint64_t)(sx + iw) > (uint64_t)stride) return;
+  if ((uint64_t)(sy + ih) * (uint64_t)stride * 4u > (uint64_t)n) return;
   // Direct2D takes premultiplied BGRA; canvas pixels are straight RGBA.
-  uint8_t *bgra = (uint8_t *)malloc((size_t)pw * (size_t)ph * 4);
-  if (!bgra) {
-    free(raw);
-    return;
+  uint8_t *bgra = (uint8_t *)malloc((size_t)iw * (size_t)ih * 4);
+  if (!bgra) return;
+  for (int y = 0; y < ih; y++) {
+    const uint8_t *from = pixels + ((size_t)(sy + y) * (size_t)stride + (size_t)sx) * 4;
+    premul_row(bgra + (size_t)y * (size_t)iw * 4, from, iw, 1);
   }
-  for (int y = 0; y < ph; y++) {
-    for (int x = 0; x < pw; x++) {
-      const uint8_t *p = raw + ((size_t)y * (size_t)pw + (size_t)x) * 4;
-      uint8_t *o = bgra + ((size_t)y * (size_t)pw + (size_t)x) * 4;
-      unsigned a = p[3];
-      o[0] = (uint8_t)(p[2] * a / 255);
-      o[1] = (uint8_t)(p[1] * a / 255);
-      o[2] = (uint8_t)(p[0] * a / 255);
-      o[3] = (uint8_t)a;
-    }
-  }
-  free(raw);
   D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
       D2D1_BITMAP_OPTIONS_NONE,
       D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
   ID2D1Bitmap1 *src = NULL;
   ID2D1DeviceContext *dc = canvas_begin(c);
   if (dc &&
-      SUCCEEDED(dc->CreateBitmap(D2D1::SizeU((UINT32)pw, (UINT32)ph), bgra, (UINT32)pw * 4, &props, &src)) &&
+      SUCCEEDED(dc->CreateBitmap(D2D1::SizeU((UINT32)iw, (UINT32)ih), bgra, (UINT32)iw * 4, &props, &src)) &&
       src) {
     dc->SetTransform(D2D1::IdentityMatrix());
     dc->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
     // putImageData is unaffected by the transform, alpha or composite in effect.
-    D2D1_RECT_F dest = D2D1::RectF((FLOAT)dx, (FLOAT)dy, (FLOAT)(dx + pw), (FLOAT)(dy + ph));
+    FLOAT left = (FLOAT)(dx + sx), top = (FLOAT)(dy + sy);
+    D2D1_RECT_F dest = D2D1::RectF(left, top, left + (FLOAT)iw, top + (FLOAT)ih);
     dc->DrawBitmap(src, &dest, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, NULL);
     dc->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
     src->Release();
@@ -8435,6 +8667,8 @@ typedef struct {
   double x, y, w, h;
   int focusable, focused, disabled, checked, level;
   int expanded, selected, pressed, mixed, required, readonly, multiline, actions;
+  /** A password field: UIA's IsPassword, with the value masked by the runtime. */
+  int protected_field;
   double value_now, value_min, value_max;
   int has_now, has_min, has_max;
   int sel_start, sel_end;
@@ -8611,6 +8845,7 @@ static AxNode *ax_parse(const char *text, int *out_count) {
         else if (strcmp(key, "required") == 0) node.required = truth;
         else if (strcmp(key, "readonly") == 0) node.readonly = truth;
         else if (strcmp(key, "multiline") == 0) node.multiline = truth;
+        else if (strcmp(key, "protected") == 0) node.protected_field = truth;
         p += truth ? 4 : 5;
       } else {
         double number = 0;
@@ -9331,6 +9566,12 @@ class AxProvider : public IRawElementProviderSimple,
         out->vt = VT_I4;
         out->lVal = (LONG)ax_control_type(n);
         break;
+      case UIA_IsPasswordPropertyId:
+        // A password field is UIA's password: clients know not to speak or copy its value, which
+        // the runtime hands over masked.
+        out->vt = VT_BOOL;
+        out->boolVal = n->protected_field ? VARIANT_TRUE : VARIANT_FALSE;
+        break;
       case UIA_LocalizedControlTypePropertyId:
         if (c.role_description[0]) {
           out->vt = VT_BSTR;
@@ -9991,8 +10232,9 @@ static void ax_dump(void) {
       strncat(pats, pats[0] ? "," : " patterns=", sizeof pats - strlen(pats) - 1);
       strncat(pats, patterns[k].name, sizeof pats - strlen(pats) - 1);
     }
-    fprintf(stdout, "%*s%s %.0f,%.0f %.0fx%.0f label=[%s] value=[%s]%s%s%s%s\n", depth * 2, "", n->role,
+    fprintf(stdout, "%*s%s %.0f,%.0f %.0fx%.0f label=[%s] value=[%s]%s%s%s%s%s\n", depth * 2, "", n->role,
             n->x, n->y, n->w, n->h, n->label ? n->label : "", n->value ? n->value : "",
+            n->protected_field ? " password" : "",
             n->dom_id ? " id=" : "", n->dom_id ? n->dom_id : "", pats, n->focused ? " focused" : "");
   }
   ax_unlock();

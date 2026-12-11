@@ -48,6 +48,20 @@ function wavBytes(): Uint8Array {
   return bytes;
 }
 
+function longWavBytes(minutes: number): Uint8Array {
+  const rate = 44100, channels = 2, frames = minutes * 60 * rate;
+  const block = channels * 2;
+  const bytes = new Uint8Array(44 + frames * block);
+  const put16 = (o: number, v: number) => { bytes[o] = v & 255; bytes[o + 1] = (v >> 8) & 255; };
+  const put32 = (o: number, v: number) => { put16(o, v & 65535); put16(o + 2, v >> 16); };
+  const text = (o: number, s: string) => { for (let i = 0; i < s.length; i++) bytes[o + i] = s.charCodeAt(i); };
+  text(0, "RIFF"); put32(4, 36 + frames * block); text(8, "WAVE");
+  text(12, "fmt "); put32(16, 16); put16(20, 1); put16(22, channels); put32(24, rate);
+  put32(28, rate * block); put16(32, block); put16(34, 16);
+  text(36, "data"); put32(40, frames * block);
+  return bytes;
+}
+
 async function main(): Promise<void> {
   // A sine through a gain, against the same sine computed here.
   const context = new OfflineAudioContext(2, 4800, 48000);
@@ -160,6 +174,66 @@ async function main(): Promise<void> {
   for (let i = 0; i < wave.length; i++) if (wave[i] !== 0) nonzero = true;
   ok("analyser time", nonzero, "nonzero=" + nonzero);
 
+  // The analyser matches Chrome's transform: a Blackman window, then the block length as the
+  // divisor — no gain or one-sided correction — so a full-scale sine at a bin reads
+  // 20*log10(0.42/2) = -13.5556 dBFS. Chrome's own OfflineAudioContext values follow.
+  const levelRender = async (sampleRate: number, amplitude: number, smoothing: number) => {
+    const n = 2048;
+    const ctx = new OfflineAudioContext(1, n * 4, sampleRate);
+    const osc = ctx.createOscillator();
+    osc.frequency.value = 64 * sampleRate / n;
+    const g = ctx.createGain();
+    g.gain.value = amplitude;
+    const a = ctx.createAnalyser();
+    a.fftSize = n;
+    a.smoothingTimeConstant = smoothing;
+    a.minDecibels = -60;
+    a.maxDecibels = -10;
+    osc.connect(g);
+    g.connect(a);
+    a.connect(ctx.destination);
+    osc.start(0);
+    await ctx.startRendering();
+    return a;
+  };
+  const full = await levelRender(44100, 1, 0);
+  const fullBins = new Float32Array(full.frequencyBinCount);
+  full.getFloatFrequencyData(fullBins);
+  ok("analyser full-scale dBFS", near(fullBins[64], -13.5556, 0.01), n(fullBins[64]));
+  const fullAgain = new Float32Array(full.frequencyBinCount);
+  full.getFloatFrequencyData(fullAgain);
+  ok("analyser read twice answers the same block", near(fullAgain[64], fullBins[64], 1e-6), n(fullAgain[64]));
+  const fullBytes = new Uint8Array(full.frequencyBinCount);
+  full.getByteFrequencyData(fullBytes);
+  ok("analyser byte at -60..-10", fullBytes[64] === 236, String(fullBytes[64]));
+
+  const half = await levelRender(48000, 0.5, 0);
+  const halfBins = new Float32Array(half.frequencyBinCount);
+  half.getFloatFrequencyData(halfBins);
+  ok("analyser half-scale dBFS at 48k", near(halfBins[64], -19.5762, 0.01), n(halfBins[64]));
+  const halfBytes = new Uint8Array(half.frequencyBinCount);
+  half.getByteFrequencyData(halfBytes);
+  ok("analyser half-scale byte", halfBytes[64] === 206, String(halfBytes[64]));
+
+  const smoothed = await levelRender(44100, 1, 0.8);
+  const smoothedBins = new Float32Array(smoothed.frequencyBinCount);
+  smoothed.getFloatFrequencyData(smoothedBins);
+  ok("analyser smoothing 0.8 first block", near(smoothedBins[64], -27.5350, 0.01), n(smoothedBins[64]));
+  const smoothedHalf = await levelRender(44100, 1, 0.5);
+  const smoothedHalfBins = new Float32Array(smoothedHalf.frequencyBinCount);
+  smoothedHalf.getFloatFrequencyData(smoothedHalfBins);
+  ok("analyser smoothing 0.5 first block", near(smoothedHalfBins[64], -19.5762, 0.01), n(smoothedHalfBins[64]));
+  const frozen = await levelRender(44100, 1, 1);
+  const frozenBins = new Float32Array(frozen.frequencyBinCount);
+  frozen.getFloatFrequencyData(frozenBins);
+  ok("analyser smoothing 1 reads silence", frozenBins[64] === -Infinity, String(frozenBins[64]));
+
+  const levelWave = new Float32Array(2048);
+  full.getFloatTimeDomainData(levelWave);
+  let levelPeak = 0;
+  for (let i = 0; i < levelWave.length; i++) if (Math.abs(levelWave[i]) > levelPeak) levelPeak = Math.abs(levelWave[i]);
+  ok("analyser time domain is unscaled", near(levelPeak, 1, 1e-3), n(levelPeak));
+
   // A WAV decode, and the samples it decoded played back.
   const decodeContext = new OfflineAudioContext(1, 8, 8000);
   const wav = wavBytes();
@@ -175,6 +249,30 @@ async function main(): Promise<void> {
   decodedSource.start(0);
   const played = (await decodeContext.startRendering()).getChannelData(0);
   ok("decode plays", near(played[1], 0.25, 1e-5), "v=" + n(played[1]));
+
+  // A file whose rate is outside Web Audio's range is refused before anything is decoded, and the
+  // context still decodes the next file.
+  const slowWav = wavBytes();
+  slowWav[24] = 1;
+  slowWav[25] = 0;
+  slowWav[26] = 0;
+  slowWav[27] = 0;
+  let refused = false;
+  try {
+    await decodeContext.decodeAudioData(slowWav.buffer as ArrayBuffer);
+  } catch (error) {
+    refused = error instanceof Error && /EncodingError/.test(error.message);
+  }
+  ok("decode rejects an out-of-range sample rate", refused, String(refused));
+  const afterRefusal = await decodeContext.decodeAudioData(wavBytes().buffer as ArrayBuffer);
+  ok("decode still works after a refusal", afterRefusal.length === 4 && afterRefusal.sampleRate === 8000,
+    afterRefusal.length + "/" + afterRefusal.sampleRate);
+
+  // A ten-minute 44.1 kHz stereo WAV decodes in full, the length a browser decodes without complaint.
+  const longContext = new OfflineAudioContext(1, 1, 44100);
+  const long = await longContext.decodeAudioData(longWavBytes(10).buffer as ArrayBuffer);
+  ok("decode ten minutes", long.length === 10 * 60 * 44100 && long.sampleRate === 44100 && long.numberOfChannels === 2,
+    long.length + "/" + long.sampleRate + "/" + long.numberOfChannels);
 
   // The compressed decoders, through fetch so the app's bundled file reaches decodeAudioData.
   const fileContext = new OfflineAudioContext(1, 1, 44100);
@@ -312,6 +410,15 @@ async function main(): Promise<void> {
     n(echoed[0]) + "," + n(echoed[1]) + "," + n(echoed[2]));
 
   // The real-time context's clock runs, freezes on suspend, and stops for good on close.
+  // A second context checks that frequency data moves with each render quantum inside one
+  // fftSize block. Chrome 158, fftSize 32768 at 48 kHz, smoothing 0, reads -76.5 dBFS after
+  // 2048 frames and -37.9 dBFS after 8192 frames; both reads are block 0. A cache keyed by
+  // fftSize returns the first of those for the whole block.
+  let pending = 2;
+  const finish = (): void => {
+    pending--;
+    if (pending === 0) console.log("done");
+  };
   const live = new AudioContext();
   const liveOsc = live.createOscillator();
   liveOsc.connect(live.destination);
@@ -327,11 +434,78 @@ async function main(): Promise<void> {
           n(held) + " -> " + n(live.currentTime));
         live.close().then(() => {
           ok("closed", live.state === "closed", live.state);
-          console.log("done");
+          finish();
         });
       }, 60);
     });
   }, 120);
+
+  const quantumContext = new AudioContext();
+  const quantumRate = quantumContext.sampleRate;
+  const quantumFft = 32768;
+  const quantumOsc = quantumContext.createOscillator();
+  quantumOsc.frequency.value = 64 * quantumRate / quantumFft;
+  const quantumAnalyser = quantumContext.createAnalyser();
+  quantumAnalyser.fftSize = quantumFft;
+  quantumAnalyser.smoothingTimeConstant = 0;
+  quantumOsc.connect(quantumAnalyser);
+  quantumAnalyser.connect(quantumContext.destination);
+  quantumOsc.start(0);
+  const maxDb = (bins: Float32Array): number => {
+    let m = -Infinity;
+    for (let i = 0; i < bins.length; i++) if (bins[i] > m) m = bins[i];
+    return m;
+  };
+  let quantumTries = 0;
+  const quantumPoll = (): void => {
+    quantumTries++;
+    const frames = Math.round(quantumContext.currentTime * quantumRate);
+    if (frames < 256) {
+      if (quantumTries > 200) {
+        ok("analyser updates inside an fftSize block", false, "clock never started frames=" + frames);
+        quantumContext.close().then(() => finish());
+        return;
+      }
+      setTimeout(quantumPoll, 10);
+      return;
+    }
+    quantumContext.suspend().then(() => {
+      const earlyFrames = Math.round(quantumContext.currentTime * quantumRate);
+      const earlyBins = new Float32Array(quantumAnalyser.frequencyBinCount);
+      quantumAnalyser.getFloatFrequencyData(earlyBins);
+      const earlyAgain = new Float32Array(quantumAnalyser.frequencyBinCount);
+      quantumAnalyser.getFloatFrequencyData(earlyAgain);
+      const earlyDb = maxDb(earlyBins);
+      quantumContext.resume().then(() => {
+        let lateTries = 0;
+        const latePoll = (): void => {
+          lateTries++;
+          const now = Math.round(quantumContext.currentTime * quantumRate);
+          if (now < earlyFrames + 4096 && now < quantumFft && lateTries < 200) {
+            setTimeout(latePoll, 10);
+            return;
+          }
+          quantumContext.suspend().then(() => {
+            const lateFrames = Math.round(quantumContext.currentTime * quantumRate);
+            const lateBins = new Float32Array(quantumAnalyser.frequencyBinCount);
+            quantumAnalyser.getFloatFrequencyData(lateBins);
+            const lateDb = maxDb(lateBins);
+            const sameBlock = Math.floor(earlyFrames / quantumFft) === Math.floor(lateFrames / quantumFft);
+            const newQuantum = Math.floor(lateFrames / 128) > Math.floor(earlyFrames / 128);
+            let sameRead = true;
+            for (let i = 0; i < earlyBins.length; i++) if (earlyBins[i] !== earlyAgain[i]) sameRead = false;
+            ok("analyser updates inside an fftSize block",
+              sameRead && sameBlock && newQuantum && lateDb > earlyDb + 6,
+              "early=" + n(earlyDb) + "@" + earlyFrames + " late=" + n(lateDb) + "@" + lateFrames +
+              " sameRead=" + sameRead);
+            quantumContext.close().then(() => finish());
+          });
+        };
+        latePoll();
+      });
+    });
+  };
+  setTimeout(quantumPoll, 10);
 }
 
 main().catch((error) => { console.log("FAIL threw " + String(error)); });
@@ -350,7 +524,7 @@ if (build.status !== 0) {
 
 const run = spawnSync(exe, [], {
   encoding: "utf8",
-  env: { ...process.env, NATIVE_STEPS: "wait 500" },
+  env: { ...process.env, NATIVE_STEPS: "wait 2000" },
 });
 if (run.status !== 0) {
   console.error(run.stdout);
