@@ -24,6 +24,7 @@
     "images": "Image decoding, scaling and painting",
     "networking": "fetch, XHR, WebSocket, EventSource and streams",
     "websocket": "WebSocket connections and live shared state",
+    "server-sent-events": "EventSource streams, reconnection and resume",
     "dialogs": "Dialogs, menus and popovers",
     "links": "Links and navigation",
     "scroll-linked": "Page scroll driving scene or layout state"
@@ -211,6 +212,12 @@
       "dialogs",
       "storage",
       "framework"
+    ],
+    "rollout": [
+      "server-sent-events",
+      "networking",
+      "events",
+      "layout"
     ],
     "editor": [
       "editing",

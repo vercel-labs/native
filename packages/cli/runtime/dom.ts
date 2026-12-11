@@ -2642,6 +2642,8 @@ export class Node extends EventTarget {
   gridCbY = 0;
   gridCbW = 0;
   gridCbH = 0;
+  /** The inline size of the grid area this item was placed in, or -1 while it is not a grid item. */
+  gridAreaW = -1;
   /** Out of flow and inline-level before it was blockified: its static position is inline. */
   wasInline = false;
   /** Which of `lines` a forced break ended (1) rather than the wrap (0), for text-align-last. */
@@ -13197,6 +13199,34 @@ export function isInTopLayer(el: Node): boolean {
   return el instanceof Element && el.pseudoKind === P.PE_NONE && topLayer.indexOf(el) >= 0;
 }
 
+/**
+ * A close request: Escape asks the topmost thing that closes on it, one per press. A modal
+ * dialog takes it as a cancelable cancel event first and, unless a listener cancels, closes with
+ * the close steps and an empty return value, as a close a person asks for does. An open auto
+ * popover takes it as its light dismiss. A manual popover and the rest of the top layer take no
+ * part, so the request reaches the newest popover or modal dialog under them. Returns whether
+ * one took the request.
+ */
+export function requestClose(): boolean {
+  for (let i = topLayer.length - 1; i >= 0; i--) {
+    const el = topLayer[i];
+    // A dialog element can carry the popover attribute too: what the top layer holds is then its
+    // popover, whose close request is the light dismiss, not the dialog's close steps.
+    if ((el.state & P.S_POPOVER_OPEN) !== 0 && el.popover === "auto") {
+      hidePopoverNow(el);
+      return true;
+    }
+    if (el instanceof HTMLDialogElement) {
+      if (!el.open || MODAL_DIALOGS.get(el) !== true) continue;
+      // A listener that cancels the cancel event keeps the dialog open, and the request is spent.
+      if (!dispatch(trusted(new Event("cancel", { cancelable: true })), el)) return true;
+      el.close("");
+      return true;
+    }
+  }
+  return false;
+}
+
 // ---------------------------------------------------------------------------
 // Popovers
 
@@ -13267,17 +13297,6 @@ export function lightDismissPopovers(target: Node | null): void {
     if (insideNode(el, target) || isInvokerFor(el, target)) continue;
     hidePopoverNow(el);
   }
-}
-
-/** Escape closes the newest open auto popover, one per press. Returns whether one closed. */
-export function dismissPopover(): boolean {
-  for (let i = openPopovers.length - 1; i >= 0; i--) {
-    if (openPopovers[i].popover === "auto") {
-      hidePopoverNow(openPopovers[i]);
-      return true;
-    }
-  }
-  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -13993,7 +14012,9 @@ export class HTMLInputElement extends HTMLElement {
   }
   set placeholder(v: string) {
     this.setAttribute("placeholder", v);
-    invalidatePaint();
+    // The field draws its own placeholder (or not): its box repaints, not the page — and a field
+    // that isn't in the document paints nothing at all.
+    if (this.isConnected) markPaintDirty(this);
   }
   get type(): string {
     // type is an ASCII case-insensitive enumerated attribute: type="PASSWORD" is the password
@@ -14003,7 +14024,9 @@ export class HTMLInputElement extends HTMLElement {
   }
   set type(v: string) {
     this.setAttribute("type", v);
-    invalidatePaint();
+    // The field's own box changes what it draws (a checkbox, bullets, date segments), so its box
+    // repaints rather than the page, and a field not in the document paints nothing.
+    if (this.isConnected) markPaintDirty(this);
   }
   get name(): string {
     const v = this.getAttribute("name");
