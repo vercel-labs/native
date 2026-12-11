@@ -97,6 +97,12 @@ __declspec(dllimport) sqlite3_int64 sqlite3_last_insert_rowid(sqlite3 *db);
 #include "compositor/backend.h"
 #include "compositor/chunks.h"
 #include "compositor/d3d11_backend.h"
+// The backend-neutral GPU scene: the shared builder compiles as compositor/gpu_scene_win.c, and
+// this file supplies its display list and D3D12 device. See the NATIVE_GPU_RASTER hook below.
+#include "compositor/gpu_device.h"
+#include "compositor/gpu_d3d12.h"
+#include "compositor/gpu_scene.h"
+#include "compositor/gpu_scene_win.h"
 
 #include <cmath>
 #include <cstdint>
@@ -342,6 +348,8 @@ static double clamp_content(double value, double min, double max) {
 
 static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
 static void paint_frame(void);
+/** Releases the window's D3D12 swap chain when NATIVE_GPU_RASTER=1 made one. */
+static void win_gpu_detach(void);
 extern "C" {
 static void present_now(void);
 double host_refresh_interval(void);
@@ -550,8 +558,13 @@ static int ensure_device(void) {
   return 1;
 }
 
-/** Makes the swap chain's back buffer the frame's target, at the window's scale. */
+static int win_gpu_wants_window(void);
+
+/** Makes the swap chain's back buffer the frame's target, at the window's scale. Under
+ *  NATIVE_GPU_RASTER=1 the window belongs to the D3D12 swap chain until the scene hands it back,
+ *  so no D3D11 chain (and no D2D device) is made for it. */
 static int ensure_window_target(void) {
+  if (win_gpu_wants_window()) return 1;
   if (!ensure_device() || !g_hwnd) return 0;
   if (g_swap && g_target) return 1;
   if (!g_dxgi_factory) return 0;
@@ -939,6 +952,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
         KillTimer(hwnd, LIVE_RESIZE_TIMER);
         timeEndPeriod(1);
       }
+      win_gpu_detach();
       g_hwnd = NULL;
       if (g_ax_root) {
         g_ax_root->Release();
@@ -1034,6 +1048,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
       SetWindowPos(hwnd, NULL, suggested->left, suggested->top, suggested->right - suggested->left,
                    suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
       g_scale = window_scale(hwnd);
+      win_gpu_detach();
       release_target();
       if (g_swap) {
         g_swap->Release();
@@ -1295,37 +1310,8 @@ static double g_prof_replay = 0, g_prof_enddraw = 0, g_prof_present = 0, g_prof_
 // are the ones runtime/paint.ts writes: the page's user space is top-left origin, y down, and the
 // only transform between it and the target's device pixels is the backing scale.
 
-enum {
-  CMD_FILL = 0, CMD_TEXT, CMD_CLIP, CMD_UNCLIP, CMD_RING, CMD_IMAGE,
-  CMD_FILL_ROUND, CMD_RING_ROUND, CMD_CLIP_ROUND,
-  CMD_GRADIENT_LINEAR, CMD_GRADIENT_RADIAL, CMD_CANVAS,
-  CMD_SHADOW, CMD_SHADOW_INSET, CMD_TEXT_SHADOW, CMD_TRANSFORM,
-  CMD_GRADIENT_CONIC, CMD_POLY, CMD_CLIP_POLY, CMD_LINE,
-  CMD_EFFECT_PUSH, CMD_EFFECT_POP, CMD_CLIP_ELLIPSE, CMD_CLIP_SHAPE,
-  CMD_MASK_PUSH, CMD_MASK_SPLIT, CMD_MASK_POP,
-  CMD_PERSPECTIVE_PUSH, CMD_PERSPECTIVE_POP,
-  CMD_VIDEO,
-};
-
-typedef struct {
-  int kind;
-  int32_t image;
-  double x, y, w, h, radius, line_width, line_height, size, weight;
-  double sx, sy, sw, sh;
-  double r[8];
-  double q[8];
-  double p0, p1, p2, p3;
-  double dx, dy, blur, letter, word;
-  int smooth;
-  uint32_t color, shadow_color, emphasis, emphasis_color;
-  char *text;
-  size_t len;
-  /** The handle an update by index answers to: this command's place in the list, plus one. */
-  int32_t handle;
-  /** A new opacity for an effect group, set after it was recorded: 0 keeps the spec's own. */
-  int alpha_override;
-  double alpha;
-} Cmd;
+// Cmd and its CMD_* kinds live in compositor/gpu_scene_win.h, which the scene builder's C
+// translation unit includes too: one layout for the recorder and the GPU rasterizer.
 
 static Cmd *g_cmds = NULL;
 static size_t g_count = 0, g_cap = 0;
@@ -2537,25 +2523,8 @@ static void geo_points(Geo *g, const char *s, size_t n) {
 // invert, opacity, saturate and sepia. A backdrop chain filters what is painted behind the box,
 // which this host does not do: the box's own layer draws unfiltered backdrop.
 
-enum {
-  FK_BLUR = 0, FK_BRIGHTNESS = 1, FK_CONTRAST = 2, FK_DROP_SHADOW = 3, FK_GRAYSCALE = 4,
-  FK_HUE_ROTATE = 5, FK_INVERT = 6, FK_OPACITY = 7, FK_SATURATE = 8, FK_SEPIA = 9,
-};
-
-typedef struct {
-  int kind;
-  double a, dx, dy, blur;
-  uint32_t color;
-} FilterOp;
-
-typedef struct {
-  double alpha;
-  int blend;
-  int count;
-  FilterOp ops[64];
-  int bcount;
-  FilterOp bops[64];
-} EffectSpec;
+// FK_*, FilterOp and EffectSpec live in compositor/gpu_scene_win.h, which the scene builder
+// includes as well; the parser stays here and the scene calls it through scene_effect_parse.
 
 static int read_filter_ops(FilterOp *ops, const char *q, char **end) {
   int count = (int)strtol(q, end, 10);
@@ -2596,6 +2565,9 @@ static void effect_spec_parse(EffectSpec *s, const char *text) {
   q = end;
   s->bcount = read_filter_ops(s->bops, q, &end);
 }
+
+/** The same parser for the scene builder's C translation unit (compositor/gpu_scene_win.c). */
+extern "C" void scene_effect_parse(EffectSpec *s, const char *text) { effect_spec_parse(s, text); }
 
 /** One pixel of a filter layer: premultiplied, in floating point, 0..1. */
 typedef struct {
@@ -3051,6 +3023,8 @@ typedef struct {
   uint8_t *px;
   int stride;
   int w, h;
+  /** The D3D12 texture made from `px` for the GPU scene, or -1 until the first GPU frame. */
+  int gpu_tex;
 } Image;
 
 #define MAX_IMAGES 512
@@ -3264,8 +3238,17 @@ int32_t host_image_load(const uint8_t *path, size_t path_len, int32_t oriented) 
   g_images[id].bitmap = bitmap;
   g_images[id].px = px;
   g_images[id].stride = stride;
+  // A picture the host cannot hand to the GPU: the test seam frees the retained pixels so the
+  // raster span path has to draw it instead.
+  if (px != NULL && getenv("NATIVE_GPU_DROP_IMAGE_PIXELS") != NULL &&
+      strcmp(getenv("NATIVE_GPU_DROP_IMAGE_PIXELS"), "0") != 0) {
+    free(g_images[id].px);
+    g_images[id].px = NULL;
+    g_images[id].stride = 0;
+  }
   g_images[id].w = (int)w;
   g_images[id].h = (int)h;
+  g_images[id].gpu_tex = -1;
   return id;
 }
 
@@ -4849,15 +4832,23 @@ void host_open(double width, double height, const uint8_t *title, size_t title_l
   UpdateWindow(g_hwnd);
 }
 
+static int win_gpu_present(void);
+
 /** Paints the recorded frame into the window and shows it. */
 static void present_now(void) {
   if (!g_hwnd) return;
+  double started = frame_times() ? now_ms() : 0;
+  // With NATIVE_GPU_RASTER=1 the shared scene builder draws the window through D3D12; a frame it
+  // cannot express leaves the window on the Direct2D replay below.
+  if (win_gpu_present()) {
+    frame_time("present", started);
+    return;
+  }
   // A window dragged to another display presents through that display's output.
   retarget_window_monitor();
   double prof_target = now_ms();
   if (!ensure_window_target()) return;
   g_prof_target += now_ms() - prof_target;
-  double started = frame_times() ? now_ms() : 0;
   // The window's compositor draws the frame from the chunk textures it keeps, presenting on the
   // swap chain at the display's pace; a frame its walk can't express is the replay's below.
   if (window_composite()) {
@@ -5208,6 +5199,179 @@ static int comp_cmd_view(void *ctx, int list_id, int index, CompCmdView *out) {
 }
 
 static const CompCmdSource WIN_CHUNK_SOURCE = {comp_cmd_count, comp_cmd_view};
+
+// --- The GPU scene on Direct3D 12 -------------------------------------------------------------
+//
+// NATIVE_GPU_RASTER=1 hands the window's paint to the shared scene builder drawn by the D3D12
+// rasterizer. The frame comes from the same display list the Direct2D replay paints; a frame the
+// builder cannot express (text, images, canvases and the group kinds the D3D12 pipelines do not
+// draw yet) switches the window back to the host's replay for the rest of the session, which is
+// exact because that replay is the reference the scene is held to. With the flag off none of
+// this runs: no device, no allocation, one branch per frame.
+
+static GpuScene g_win_scene;
+static int g_win_scene_ready;
+static int g_win_gpu_off;
+static int g_win_gpu_w;
+static int g_win_gpu_h;
+/** A decoded image this frame could not get a D3D12 texture: the scene would skip it, so the
+ *  frame declines and the host's own raster draws the image instead. */
+static int g_win_gpu_texture_failed;
+
+static void win_gpu_detach(void) {
+  if (g_win_gpu_w != 0) gpu_d3d12_detach_hwnd();
+  g_win_gpu_w = g_win_gpu_h = 0;
+}
+
+/** Whether the window target belongs to the D3D12 path: the flag is on and the frame has not
+ *  fallen back to the host's replay. */
+static int win_gpu_wants_window(void) { return gpu_raster_on() && !g_win_gpu_off; }
+
+static size_t win_scene_cmd_count(void *ctx, int list_id) {
+  (void)ctx;
+  return list_id < 0 ? g_count : 0;
+}
+
+static const void *win_scene_cmd_at(void *ctx, int list_id, size_t index) {
+  (void)ctx;
+  if (list_id >= 0 || index >= g_count) return NULL;
+  return &g_cmds[index];
+}
+
+static int win_scene_list_count(void *ctx) {
+  (void)ctx;
+  return 0;  // one flat list
+}
+
+static const GpuCmdSource *win_scene_chunk_source(void *ctx) {
+  (void)ctx;
+  static GpuCmdSource source;
+  source.walk = WIN_CHUNK_SOURCE;
+  source.list_count = win_scene_list_count;
+  source.cmd_at = win_scene_cmd_at;
+  source.cmd_count = win_scene_cmd_count;
+  source.ctx = NULL;
+  return &source;
+}
+
+/** The D3D12 texture for a decoded image, made on its first GPU frame from the WIC PBGRA pixels
+ *  (uploaded straight into a BGRA8 texture, so no CPU swizzle). */
+static int win_gpu_image_texture(void *ctx, int image_id, int *w, int *h) {
+  (void)ctx;
+  if (image_id < 0 || image_id >= g_image_count) return -1; // no such image: nothing paints
+  Image *img = &g_images[image_id];
+  if (img->px == NULL || img->w <= 0 || img->h <= 0 || img->stride < img->w * 4) {
+    // The image is decoded (it has a host bitmap) but its pixels were not kept, so only the
+    // host's raster can draw it. The scene answers -1 and would skip it; decline the frame.
+    g_win_gpu_texture_failed = 1;
+    return -1;
+  }
+  if (img->gpu_tex < 0) {
+    img->gpu_tex = gpu_d3d12_texture_create_pbgra(img->w, img->h, img->px, img->stride);
+    if (img->gpu_tex < 0) {
+      // The image is decoded, so only the host's raster can draw it: the scene answers -1 and
+      // would skip it, which would silently drop the picture. Decline the frame instead.
+      g_win_gpu_texture_failed = 1;
+      return -1;
+    }
+  }
+  if (w != NULL) *w = img->w;
+  if (h != NULL) *h = img->h;
+  return img->gpu_tex;
+}
+
+static GpuHostHooks g_win_gpu_hooks = {
+  NULL,
+  NULL, // the compositor backend, when a frame starts
+  win_scene_chunk_source,
+  NULL, // text_emit_line: the D3D12 glyph stage arrives later, so text keeps the host raster
+  win_gpu_image_texture,
+  NULL, // canvas_texture
+  NULL, // video_texture
+  NULL, // ink_box
+  NULL, // fallback_raster_batch: a chunk the scene cannot lower keeps the host's replay
+  NULL, // fallback_flush
+  NULL, // fallback_cancel
+};
+
+/** Builds and draws one frame through the D3D12 rasterizer. `target` is -1 for the window's swap
+ *  chain or an offscreen target id. Answers 1 when every draw was on the GPU. */
+static int win_gpu_raster_frame(int target, double scale, int pw, int ph) {
+  GpuRasterDevice *dev = gpu_d3d12_raster_device();
+  if (dev == NULL || dev->ops == NULL) return 0;
+  if (!g_win_scene_ready) {
+    gpu_scene_init(&g_win_scene);
+    g_win_scene_ready = 1;
+  }
+  if (!dev->ops->begin_frame(dev->impl)) return 0;
+  dev->ops->fallback_begin_frame(dev->impl);
+  g_win_gpu_hooks.backend = NULL;
+  g_win_gpu_texture_failed = 0;
+  int ok = gpu_scene_build(&g_win_scene, dev, &g_win_gpu_hooks, scale, pw, ph, g_background);
+  if (ok && g_win_gpu_texture_failed) {
+    // The build dropped a picture it could not texture; the host's replay is the only path that
+    // still draws it.
+    if (gpu_raster_stats()) fprintf(stderr, "native: gpu_raster: an image texture failed, replaying the frame\n");
+    ok = 0;
+  }
+  if (!ok && gpu_raster_stats()) fprintf(stderr, "native: gpu_raster: the scene build declined\n");
+  if (ok) ok = dev->ops->draw_scene(dev->impl, &g_win_scene, target, pw, ph);
+  if (!ok) {
+    dev->ops->cancel_frame(dev->impl);
+    dev->ops->fallback_end_frame(dev->impl);
+    return 0;
+  }
+  ok = dev->ops->end_frame(dev->impl);
+  dev->ops->fallback_end_frame(dev->impl);
+  return ok;
+}
+
+/** The window's frame through D3D12: the swap chain for the client area, the scene drawn into its
+ *  back buffer and presented. Answers 0 when the frame is not on the GPU, and leaves the window
+ *  on the host's replay from then on. */
+static void win_gpu_fallback_off(const char *why) {
+  if (!g_win_gpu_off && gpu_raster_stats()) fprintf(stderr, "native: gpu_raster: window fallback: %s\n", why);
+  g_win_gpu_off = 1;
+}
+
+static int win_gpu_present(void) {
+  if (g_win_gpu_off || !gpu_raster_on() || g_hwnd == NULL) return 0;
+  RECT rc;
+  GetClientRect(g_hwnd, &rc);
+  int w = rc.right - rc.left, h = rc.bottom - rc.top;
+  if (w <= 0 || h <= 0) return 0;
+  if (!gpu_d3d12_init() || !gpu_d3d12_ready()) {
+    win_gpu_fallback_off("no device");
+    return 0;
+  }
+  if (g_win_gpu_w == 0) {
+    if (!gpu_d3d12_attach_hwnd(g_hwnd, w, h)) {
+      win_gpu_fallback_off("no swap chain");
+      return 0;
+    }
+    g_win_gpu_w = w;
+    g_win_gpu_h = h;
+  } else if (g_win_gpu_w != w || g_win_gpu_h != h) {
+    if (!gpu_d3d12_resize(w, h)) {
+      gpu_d3d12_detach_hwnd();
+      win_gpu_fallback_off("resize failed");
+      return 0;
+    }
+    g_win_gpu_w = w;
+    g_win_gpu_h = h;
+  }
+  if (!gpu_d3d12_retarget() || !win_gpu_raster_frame(-1, g_scale, w, h)) {
+    gpu_d3d12_detach_hwnd();
+    g_win_gpu_w = g_win_gpu_h = 0;
+    win_gpu_fallback_off("the frame is not on the GPU");
+    return 0;
+  }
+  if (gpu_raster_stats()) {
+    fprintf(stderr, "native: gpu_raster: draws=%d instances=%d fallbacks=%d\n",
+            g_win_scene.draw_count, g_win_scene.draw_count, g_win_scene.fallback_count);
+  }
+  return 1;
+}
 
 static inline uint64_t comp_mix(uint64_t h, uint64_t v) {
   h ^= v * 0x9e3779b97f4a7c15ull;
@@ -6158,6 +6322,7 @@ void host_window_fullscreen(int32_t on) {
       SetWindowLongW(g_hwnd, GWL_STYLE, restore);
       SetWindowPos(g_hwnd, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
     }
+    win_gpu_detach();
     release_target();
     if (g_swap) {
       g_swap->Release();
@@ -6534,6 +6699,49 @@ int32_t host_snapshot(const uint8_t *path, size_t path_len, double width, double
   return ok ? 1 : 0;
 }
 
+/** The composited snapshot with NATIVE_GPU_RASTER=1: the scene is built from the display list
+ *  and drawn into an offscreen D3D12 target, then read back as straight RGBA8. Answers 0 when the
+ *  frame is not entirely on the GPU, and the caller takes the Direct2D snapshot instead. */
+static int win_gpu_snapshot(const char *name, int pw, int ph, double scale) {
+  if (!gpu_raster_on() || g_win_gpu_off) return 0;
+  if (!gpu_d3d12_init() || !gpu_d3d12_ready()) return 0;
+  int target = gpu_d3d12_offscreen_create(pw, ph);
+  if (target < 0) return 0;
+  int ok = win_gpu_raster_frame(target, scale, pw, ph);
+  if (gpu_raster_stats() && ok) {
+    fprintf(stderr, "native: gpu_raster: draws=%d instances=%d fallbacks=%d\n",
+            g_win_scene.draw_count, g_win_scene.draw_count, g_win_scene.fallback_count);
+  }
+  uint8_t *rgba = NULL;
+  if (ok) {
+    size_t pitch = (size_t)pw * 4u;
+    rgba = (uint8_t *)malloc(pitch * (size_t)ph);
+    if (rgba == NULL || !gpu_d3d12_readback(target, rgba, (int)pitch)) ok = 0;
+  }
+  gpu_d3d12_offscreen_destroy(target);
+  if (!ok) {
+    free(rgba);
+    return 0;
+  }
+  size_t n = strlen(name);
+  int raw = n >= 5 && memcmp(name + n - 5, ".rgba", 5) == 0;
+  if (raw) {
+    size_t bytes = (size_t)pw * 4u * (size_t)ph;
+    // Raw snapshots keep premultiplied alpha, the way the other hosts write them.
+    for (size_t k = 0; k < bytes; k += 4) {
+      unsigned a = rgba[k + 3];
+      for (int c = 0; c < 3; c++) rgba[k + c] = (uint8_t)((unsigned)rgba[k + c] * a / 255u);
+    }
+    FILE *f = fopen(name, "wb");
+    ok = f != NULL && fwrite(rgba, 1, bytes, f) == bytes;
+    if (f != NULL && fclose(f) != 0) ok = 0;
+  } else {
+    ok = write_png(name, rgba, pw, ph);
+  }
+  free(rgba);
+  return ok;
+}
+
 /**
  * The composited snapshot: the frame is composited from its chunks into an offscreen texture of
  * the backend's and read back, which is the picture the window draws with the compositor on.
@@ -6542,10 +6750,17 @@ int32_t host_snapshot(const uint8_t *path, size_t path_len, double width, double
 int32_t host_snapshot_composited(const uint8_t *path, size_t path_len, double width, double height,
                                  double scale) {
   if (path_len == 0 || path_len >= 4000) return 0;
-  if (!ensure_device()) return host_snapshot(path, path_len, width, height, scale);
+  if (!(width > 0) || !(height > 0)) return 0;
   if (!(scale > 0)) scale = 1;
-  COMP_LOG("native: comp snapshot %gx%g at %g\n", width, height, scale);
   int pw = (int)(width * scale), ph = (int)(height * scale);
+  if (pw > 0 && ph > 0 && width * scale <= 16384 && height * scale <= 16384) {
+    char name[4000];
+    memcpy(name, path, path_len);
+    name[path_len] = '\0';
+    if (win_gpu_snapshot(name, pw, ph, scale)) return 1;
+  }
+  if (!ensure_device()) return host_snapshot(path, path_len, width, height, scale);
+  COMP_LOG("native: comp snapshot %gx%g at %g\n", width, height, scale);
   if (pw <= 0 || ph <= 0 || width * scale > 16384 || height * scale > 16384)
     return host_snapshot(path, path_len, width, height, scale);
   if (g_comp == NULL) g_comp = comp_d3d11_backend(g_d3d);
