@@ -641,7 +641,10 @@ function App() {
     const draw = (now: number) => {
       if (!live) return;
       if (origin < 0) origin = now;
-      const time = now - origin;
+      // A scripted frame (or a timer that fires before the first animation frame) can arrive
+      // earlier than the frame that set the origin: the feed must not run backwards, so the
+      // clock holds at zero until the frame clock passes the origin again.
+      const time = now > origin ? now - origin : 0;
 
       const nextTick = Math.floor(time / TICK);
       if (nextTick !== shownTick) {
