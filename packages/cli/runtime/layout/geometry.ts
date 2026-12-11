@@ -3,13 +3,29 @@
 import * as P from "../../shared/props.ts";
 import { Node, Element, HTMLInputElement, document, geometry, boxKids, rtlScrollsX, rtlScrollsY } from "../dom.ts";
 import { fontKey } from "../style.ts";
+import { inputAlignShift } from "./text.ts";
 import { len, measure, viewport, display, zeroIfNaN } from "./box-model.ts";
 import { isScrollContainer } from "./flex.ts";
 import { stickyShift } from "./sticky.ts";
 
-/** The nearest positioned ancestor, or null when offsets are measured from the initial containing block. */
+/** Whether the box is generated at all: a box with no display of its own, or inside one, isn't. */
+function unrendered(el: Node): boolean {
+  for (let e: Node | null = el; e !== null; e = e.parentElement) {
+    if (display(e) === P.D_NONE) return true;
+  }
+  return false;
+}
+
+/** The nearest positioned ancestor, the body of a static in-flow box, or null. */
 export function offsetParent(el: Node): Node | null {
+  // A fixed box's offsets are measured from the initial containing block, and a box that isn't
+  // generated has no offset parent at all (CSSOM View, 7.1).
   if (el.sv[P.P_POSITION] === P.POS_FIXED) return null;
+  if (unrendered(el)) return null;
+  const body = document.body as Node | null;
+  // The body is where the walk ends: the body itself has no offset parent, and a static in-flow
+  // box under it is measured from the body's frame rather than running on to the root.
+  if (body === null || el === body) return null;
   let a = el.parentElement;
   while (a !== null) {
     if (a.sv[P.P_POSITION] !== P.POS_STATIC) return a;
@@ -17,6 +33,7 @@ export function offsetParent(el: Node): Node | null {
     // own, so content inside a cell is measured from the cell.
     const d = display(a);
     if (d === P.D_TABLE || d === P.D_INLINE_TABLE || d === P.D_TABLE_CELL) return a;
+    if (a === body) return a;
     a = a.parentElement;
   }
   return null;
@@ -25,13 +42,23 @@ export function offsetParent(el: Node): Node | null {
 /** offsetLeft/offsetTop: the border-box edge relative to the offsetParent's padding edge. */
 function offsetFrom(el: Node, horizontal: boolean): number {
   const op = offsetParent(el);
+  const body = document.body as Node | null;
+  // A static body is the offset parent of a static in-flow box, but offsets are measured from the
+  // initial containing block origin, so a body margin shows up in offsetTop and offsetLeft. A
+  // positioned body is measured from its own border box instead (Chrome's behavior), so the walk
+  // ends there rather than running on to the root and adding the body's page offset.
+  const positionedBody = body !== null && op === body && body.sv[P.P_POSITION] !== P.POS_STATIC;
+  const stop = op !== null && op === body ? null : op;
   let v = 0;
   let e: Node | null = el;
-  while (e !== null && e !== op) {
+  while (e !== null && e !== stop) {
+    if (positionedBody && e === body) break;
     v += horizontal ? e.x + stickyShift(e, true) : e.y + stickyShift(e, false);
     e = e.parentElement;
   }
-  return op instanceof Element ? v - op.borderWidth : v;
+  // Each axis leaves out the offsetParent's own border on that axis, so offsetLeft subtracts the
+  // left border and offsetTop the top one (as clientLeft/clientTop do for an LTR box).
+  return stop instanceof Element ? v - (horizontal ? stop.borderLeftWidth : stop.borderTopWidth) : v;
 }
 
 export function offsetLeft(el: Node): number {
@@ -151,8 +178,9 @@ function alignTarget(edge: string, start: number, size: number, view: number, cu
 
 /** The caret index in an input nearest to viewport x. */
 export function inputIndexAt(input: HTMLInputElement, viewportX: number): number {
-  const local = viewportX - absolutePosition(input)[0] - input.contentX + input.scrollX;
   const text = input.displayText;
+  const local = viewportX - absolutePosition(input)[0] - input.contentX - inputAlignShift(input, text) +
+    input.scrollX;
   const size = input.sv[P.P_FONT_SIZE];
   const weight = fontKey(input);
   let best = 0;
@@ -168,9 +196,15 @@ export function inputIndexAt(input: HTMLInputElement, viewportX: number): number
 }
 
 /** Clamps scroll offsets once final sizes are known (intermediate flex passes would reset them). */
-export function clampScroll(el: Node): void {
-  clampScrollOf(el);
-  for (const c of boxKids(el)) clampScroll(c);
+export function clampScroll(root: Node): void {
+  // An explicit stack: a deeply nested page clamps its boxes walk by walk, not call by call.
+  const stack: Node[] = [root];
+  while (stack.length > 0) {
+    const el = stack.pop() as Node;
+    clampScrollOf(el);
+    const kids = boxKids(el);
+    for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+  }
 }
 
 /** Clamps one box's scroll offsets to what its layout lets it scroll (see clampScroll). */

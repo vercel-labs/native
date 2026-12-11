@@ -53,7 +53,8 @@ log("elements " + String(form.elements.length) + " " + String(form.length));
 // --- labels
 log("label control " + String(nameLabel.control === name) + " " + String(wrapLabel.control === agree) +
   " " + nameLabel.htmlFor);
-log("labels " + String(name.labels.length) + " " + String(name.labels[0] === nameLabel));
+const labels = name.labels!;
+log("labels " + String(labels.length) + " " + String(labels[0] === nameLabel));
 
 // --- values and defaults
 log("value " + name.value + " " + name.defaultValue + " " + name.textLength);
@@ -116,7 +117,7 @@ log("made " + String(div instanceof HTMLDivElement) +
   " " + String(document.createElement("ul") instanceof HTMLUListElement) +
   " " + String(document.createElement("td") instanceof HTMLTableCellElement) +
   " " + String(document.createElement("td") instanceof HTMLTableElement));
-const file = new File("resume.txt", 12, "text/plain");
+const file = new File(["123456789012"], "resume.txt", { type: "text/plain" });
 const picker = document.createElement("input") as HTMLInputElement;
 picker.type = "file";
 picker.files = [file];

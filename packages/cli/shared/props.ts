@@ -1603,6 +1603,10 @@ export const WEBKIT_FLEX_ALIASES = new Set([
   "-webkit-align-content", "-webkit-align-items", "-webkit-align-self", "-webkit-justify-content",
 ]);
 
+/** Every prefixed spelling CSSOM reads and writes as its standard longhand: the flex aliases and
+ *  the old `-webkit-user-select`, which is `user-select` (CSS UI 4 §3). */
+export const WEBKIT_ALIASES: ReadonlySet<string> = new Set([...WEBKIT_FLEX_ALIASES, "-webkit-user-select"]);
+
 // text-align: which edge a line's content starts from. `justify` spreads a line's spaces to both
 // edges (text-justify says how), leaving the last line to text-align-last.
 export const T_LEFT = 0;
@@ -1811,6 +1815,8 @@ export const FK_INVERT = 6;
 export const FK_OPACITY = 7;
 export const FK_SATURATE = 8;
 export const FK_SEPIA = 9;
+/** A reference filter: `url(#id)`, naming a <filter> in the document (its paint URL index is in a). */
+export const FK_URL = 10;
 
 // mix-blend-mode keywords, in the order MIX_BLEND_NAMES lists them in runtime/cssom.ts. The
 // order is also the host's CGBlendMode order (see host/macos.m), so a value passes straight

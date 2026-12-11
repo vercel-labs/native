@@ -4,14 +4,14 @@ import * as P from "../../shared/props.ts";
 import { Node, Element, HTMLInputElement, HTMLSelectElement, HTMLTextAreaElement, hasLineFragment, controlKind, CONTROL_CHECKBOX, CONTROL_RADIO, CONTROL_RANGE, boxKids } from "../dom.ts";
 import { isFlexContainer, isGridContainer, isLanesContainer, isRowDirection, isRtl, isVerticalText, lineHeightPx, usedWritingMode } from "../style.ts";
 import { layoutBlock } from "./block.ts";
-import { aspectH, aspectRatio, aspectW, blockStartBorder, borderLeft, borderTop, boundedRatioH, clampH, clampW, clipsX, clipsY, containsBlock, display, hasNaturalSize, hasOwnText, inlineStartBorder, intrinsicBoxW, intrinsicSize, isBfcRoot, isScroller, isFloat, isIntrinsicSize, isOutOfFlow, isReplaced, len, marginH, marginV, padH, padV, place, propagatesBodyOverflow, relativeOffset, sizeUnit, specH, specW, viewport, zeroIfNaN } from "./box-model.ts";
+import { aspectH, aspectRatio, aspectW, blockStartBorder, borderLeft, borderTop, boundedRatioH, clampH, clampOrthoWidth, clampW, clipsX, clipsY, containsBlock, display, hasNaturalSize, hasOwnText, inlineStartBorder, intrinsicBoxW, intrinsicSize, isBfcRoot, isScroller, isFloat, isIntrinsicSize, isOutOfFlow, isReplaced, len, marginH, marginV, padH, padV, place, propagatesBodyOverflow, relativeOffset, sizeUnit, specH, specW, stretchFill, viewport, zeroIfNaN } from "./box-model.ts";
 import { isScrollContainer, layoutFlexColumn, layoutFlexRow } from "./flex.ts";
 import { gridIntrinsicWidth, gridLanesShrinkWidth, gridShrinkWidth, layoutGrid, layoutGridLanes } from "./grid.ts";
 import { isMulticol, layoutMulticol } from "./multicol.ts";
 import { FloatCtx, Flow } from "./floats.ts";
 import { elideOverflowText, hasInlineContent, layoutOwnText } from "./inline.ts";
 import { clampScroll, clampScrollOf } from "./geometry.ts";
-import { placeNestedOutOfFlow, placeOutOfFlow } from "./positioned.ts";
+import { placeNestedOutOfFlow, placeOutOfFlow, growTransformedOverflow } from "./positioned.ts";
 import { isQuirks } from "../quirk.ts";
 import { contentMaxWidth, contentMinWidth, maxContentWidth, minContentWidth, wrapText, bumpSizeCache } from "./text.ts";
 import { boxChanges, incremental, layoutEpoch, unsupportedLayout } from "../invalidation.ts";
@@ -233,16 +233,19 @@ function clearCollapsedBorders(el: Node): void {
 }
 
 /**
- * Lays out `el`. cbW/cbH are the containing block's content size (cbH may be NaN).
- * fixedW/fixedH force the border-box size (NaN = compute). `shrink` selects shrink-to-fit width,
- * and `autoHeight` sizes the box from its content however its own height is specified, which is
- * how a flex item's min-content height is measured. `flow` is the float context the box's content
- * lives in, when it continues the one around it; a box that establishes a block formatting
- * context gets its own.
+ * Lays out `el`. cbW/cbH are the containing block's content size in the frame the box is laid out
+ * in: its inline size and its block size (cbH may be NaN). fixedW/fixedH force the border-box size
+ * (NaN = compute). `shrink` selects shrink-to-fit width, and `autoHeight` sizes the box from its
+ * content however its own height is specified, which is how a flex item's min-content height is
+ * measured. `flow` is the float context the box's content lives in, when it continues the one
+ * around it; a box that establishes a block formatting context gets its own. A replaced box that
+ * states its width across the page, in a turned frame, is also handed `orthoWidthBasis`, the size
+ * its `%` width and min/max width measure (CSS Writing Modes 3 §§7.2-7.3). Its presence, not its
+ * value, marks the box as orthogonal: in a square containing block it equals `cbW`.
  */
 export function layoutBox(el: Node, cbW: number, cbH: number, fixedW: number, fixedH: number, shrink: boolean,
-  autoHeight?: boolean, flow?: Flow): void {
-  if (incremental.on) {
+  autoHeight?: boolean, flow?: Flow, orthoWidthBasis?: number): void {
+  if (incremental.on && orthoWidthBasis === undefined) {
     // A box in a float context its parent shares depends on the floats in it, and adds its own:
     // its layout is only reused while there are none either way. The margin collapsed above it
     // is then the one part of the context it reads.
@@ -250,18 +253,22 @@ export function layoutBox(el: Node, cbW: number, cbH: number, fixedW: number, fi
     const before = inFlow ? flow.ctx.boxes.length : 0;
     const mgP = inFlow ? flow.mgP : 0;
     const mgN = inFlow ? flow.mgN : 0;
-    if (before === 0 && reuseLayout(el, cbW, cbH, fixedW, fixedH, shrink, autoHeight, inFlow, mgP, mgN)) return;
+    const trimStart = inFlow ? flow.trimStart : false;
+    const trimEnd = inFlow ? flow.trimEnd : false;
+    if (before === 0 && reuseLayout(el, cbW, cbH, fixedW, fixedH, shrink, autoHeight, inFlow, trimStart, trimEnd, mgP, mgN)) return;
     keepOlderLayout(el);
     layoutBoxFull(el, cbW, cbH, fixedW, fixedH, shrink, autoHeight, flow);
     const floatFree = before === 0 && (!inFlow || flow.ctx.boxes.length === 0);
-    recordLayout(el, cbW, cbH, fixedW, fixedH, shrink, autoHeight, inFlow, mgP, mgN, floatFree);
+    recordLayout(el, cbW, cbH, fixedW, fixedH, shrink, autoHeight, inFlow, trimStart, trimEnd, mgP, mgN, floatFree);
     return;
   }
-  layoutBoxFull(el, cbW, cbH, fixedW, fixedH, shrink, autoHeight, flow);
+  // A replaced box sized on a width basis of its own keeps no layout to reuse: the recorded inputs
+  // carry the containing block's frame sizes, not that basis.
+  layoutBoxFull(el, cbW, cbH, fixedW, fixedH, shrink, autoHeight, flow, orthoWidthBasis);
 }
 
 function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixedH: number, shrink: boolean,
-  autoHeight?: boolean, flow?: Flow): void {
+  autoHeight?: boolean, flow?: Flow, orthoWidthBasis?: number): void {
   // A table cell moves its content down for vertical-align by adding to its children's y
   // (table.ts shiftCellContent). An inline box or a display: contents element has no position
   // its own layout sets, so it starts from nothing here, or the shift would pile up on every layout.
@@ -303,7 +310,7 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
     clearCollapsedBorders(el);
   }
   if (isReplaced(el)) {
-    layoutReplaced(el, cbW, cbH, fixedW, fixedH);
+    layoutReplaced(el, cbW, cbH, fixedW, fixedH, orthoWidthBasis);
     // An out-of-flow box in a frame was sized in that frame, like any other box there.
     if (isOutOfFlow(el) && el.inVtext !== 0) {
       const m = el.sv[P.P_WRITING_MODE];
@@ -415,7 +422,10 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
   // with it as the basis. A cell that sets a height of its own gives its content that height
   // instead, however tall the row ends up.
   if (display(el) === P.D_TABLE_CELL) {
-    const own = el.su[P.P_HEIGHT] === P.U_AUTO ? NaN : specH(el, cbW, cbH);
+    // `autoHeight` is the intrinsic remeasure: the cell's own height is left out there too, so a
+    // percentage height inside it resolves as auto (Chrome's intrinsic pass) instead of against
+    // the height the first pass tentatively gave the cell.
+    const own = autoHeight === true || el.su[P.P_HEIGHT] === P.U_AUTO ? NaN : specH(el, cbW, cbH);
     if (!Number.isNaN(own)) innerH = Math.max(0, own - padV(el, cbW));
     else if (Number.isNaN(fixedH)) innerH = NaN;
   }
@@ -727,6 +737,8 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
   // The box's own width is not overflow: padding swallows the room up to the padding edge, so the
   // scrollable reach stays the content box's right edge until something goes past it.
   el.naturalW = extentW;
+  el.tW = 0;
+  el.tH = 0;
 
   // A button centers its content vertically, as browsers do. Block flow starts the anonymous
   // content box at the content edge, so when the button is taller than what it holds, the content
@@ -750,6 +762,8 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
       const nw = el.naturalW;
       el.naturalW = el.naturalH;
       el.naturalH = nw;
+      el.tW = 0;
+      el.tH = 0;
     } else unturnBox(el, rl);
   }
 }
@@ -799,6 +813,8 @@ function unturnBox(el: Node, rl: boolean): void {
   const nw = el.naturalW;
   el.naturalW = el.naturalH;
   el.naturalH = nw;
+  el.tW = 0;
+  el.tH = 0;
   // A table part draws its row bands in its own box's axes, which were the frame's.
   if (el.bgbox.length === 4) {
     const bx = el.bgbox[0];
@@ -847,9 +863,13 @@ function shiftPlacedBox(c: Node, dy: number): void {
 /**
  * Sizes a replaced box (<img>) from its intrinsic size and the used width/height. When one
  * dimension is auto it follows the intrinsic ratio; min/max constraints transfer through the
- * ratio too, as CSS does for replaced elements.
+ * ratio too, as CSS does for replaced elements. `orthoWidthBasis` is given only for a horizontal
+ * box in a turned frame, which states its width across the page (CSS Writing Modes 3 §§7.2-7.3):
+ * it is the containing block's block size, which the box's `%` width and min/max width resolve
+ * against, while its `%` padding keeps measuring the inline size, `cbW`. Every other box measures
+ * both on `cbW`.
  */
-function layoutReplaced(el: Node, cbW: number, cbH: number, fixedW: number, fixedH: number): void {
+function layoutReplaced(el: Node, cbW: number, cbH: number, fixedW: number, fixedH: number, orthoWidthBasis?: number): void {
   el.clearFragments();
   el.lines = [];
   const size = intrinsicSize(el);
@@ -862,10 +882,13 @@ function layoutReplaced(el: Node, cbW: number, cbH: number, fixedW: number, fixe
   const ratio = aspectRatio(el);
   const padsW = padH(el, cbW);
   const padsV = padV(el, cbW);
+  const ortho = orthoWidthBasis !== undefined;
+  const widthBasis = orthoWidthBasis ?? cbW;
+  const clamp = (v: number): number => ortho ? clampOrthoWidth(el, v, widthBasis, cbW) : clampW(el, v, cbW);
   let bw = fixedW;
   // A percentage height resolves against a definite containing block height, and through the
   // box's ratio it decides what an intrinsic-keyword width names.
-  if (Number.isNaN(bw)) bw = specW(el, cbW, cbH);
+  if (Number.isNaN(bw)) bw = ortho ? orthoReplacedSpecW(el, cbW, cbH, widthBasis) : specW(el, cbW, cbH);
   let bh = fixedH;
   if (Number.isNaN(bh)) bh = specH(el, cbW, cbH);
   const knownW = !Number.isNaN(bw);
@@ -887,15 +910,16 @@ function layoutReplaced(el: Node, cbW: number, cbH: number, fixedW: number, fixe
   } else {
     // An image with a ratio but no size of its own fills the inline space it is given, and the
     // ratio gives the block size; otherwise the natural inline size is where an auto size starts
-    // and the ratio gives the block size (CSS Sizing 4 §5.2.2).
-    w = !hasNaturalSize(el) && hasRatio ? Math.max(0, cbW - marginH(el, cbW)) : iw + padsW;
+    // and the ratio gives the block size (CSS Sizing 4 §5.2.2). A box that states its width
+    // across the page fills that axis, net of the margins it is placed by.
+    w = !hasNaturalSize(el) && hasRatio ? Math.max(0, widthBasis - marginH(el, cbW)) : iw + padsW;
     h = hasRatio ? aspectH(el, w, cbW) : ih + padsV;
   }
   // min/max sizes transfer through the ratio: a width the clamp changed changes the height too.
-  const wClamped = clampW(el, w, cbW);
+  const wClamped = clamp(w);
   if (hasRatio && !knownH && wClamped !== w) h = aspectH(el, wClamped, cbW);
   const hClamped = fitHeight(el, h, cbW, cbH);
-  if (hasRatio && !knownW && hClamped !== h) w = clampW(el, aspectW(el, hClamped, cbW), cbW);
+  if (hasRatio && !knownW && hClamped !== h) w = clamp(aspectW(el, hClamped, cbW));
   else w = wClamped;
   h = fitHeight(el, h, cbW, cbH);
   el.w = w;
@@ -906,9 +930,27 @@ function layoutReplaced(el: Node, cbW: number, cbH: number, fixedW: number, fixe
   el.contentH = Math.max(0, h - padsV);
   el.naturalH = h;
   el.naturalW = w;
-  const rel = relativeOffset(el, cbW, cbH);
+  el.tW = 0;
+  el.tH = 0;
+  const rel = relativeOffset(el, widthBasis, cbH);
   el.relX = rel[0];
   el.relY = rel[1];
+}
+
+/**
+ * The specified border-box width of a replaced box that states its width across the page in a
+ * turned frame: `%` width resolves against `widthBasis` while the `%` padding `specW` would add to
+ * a content-box width measures the containing block's inline size, `cbW` (see layoutReplaced).
+ */
+function orthoReplacedSpecW(el: Node, cbW: number, cbH: number, widthBasis: number): number {
+  const u = sizeUnit(el, P.P_WIDTH);
+  // A stretch fill leaves room for the `%` margins it nets out, which measure the inline size.
+  if (u === P.U_STRETCH) return stretchFill(el, true, widthBasis, cbW);
+  // A keyword names a border-box width itself, measured with the padding on the inline size.
+  if (isIntrinsicSize(u)) return intrinsicBoxW(el, u, widthBasis, cbH, NaN, true);
+  const w = len(el, P.P_WIDTH, widthBasis);
+  if (Number.isNaN(w)) return NaN;
+  return el.sv[P.P_BOX_SIZING] === P.BS_BORDER ? w : w + padH(el, cbW);
 }
 
 /** How many layout passes laid the whole page out, and how many only redid dirty boxes: a full
@@ -981,10 +1023,12 @@ let laidOutViewH = -1;
 
 /** How incremental.ts lays a box out again with the arguments one of its layouts kept. */
 function relayout(el: Node, cbW: number, cbH: number, fixedW: number, fixedH: number, shrink: boolean,
-  autoHeight: boolean | undefined, inFlow: boolean, mgP: number, mgN: number): void {
+  autoHeight: boolean | undefined, inFlow: boolean, trimStart: boolean, trimEnd: boolean,
+  mgP: number, mgN: number): void {
   // A layout made in its parent's float context had no floats there, so a context of its own
   // with the same collapsed margin above it stands in for that one.
-  layoutBox(el, cbW, cbH, fixedW, fixedH, shrink, autoHeight, inFlow ? new Flow(new FloatCtx(), 0, 0, mgP, mgN) : undefined);
+  layoutBox(el, cbW, cbH, fixedW, fixedH, shrink, autoHeight,
+    inFlow ? new Flow(new FloatCtx(), 0, 0, mgP, mgN, trimStart, trimEnd) : undefined);
 }
 
 /**
@@ -1113,6 +1157,7 @@ function placeAndClamp(root: Node): void {
     boxChanges.placement.length = 0;
     resetNaturalSizes(root);
     regrowAll(root);
+    growTransformedOverflow(root);
     clampScrollOf(root);
     for (const el of scrollerSet) if (rendered(el, root)) clampScrollOf(el);
     return;
@@ -1131,6 +1176,7 @@ function placeAndClamp(root: Node): void {
     }
   }
   if (place || settleLayouts()) regrowAll(root);
+  growTransformedOverflow(root);
   clampScrollOf(root);
   for (const el of scrollerSet) if (rendered(el, root)) clampScrollOf(el);
 }
@@ -1210,5 +1256,9 @@ function layoutRootPass(root: Node): void {
   // ancestors' scroll extents, which a reused layout still holds from the last time.
   if (incremental.on) placeAfterReuse(root);
   else placeNestedOutOfFlow(root);
+  // A transform's reach grows the ancestors' scroll extents, and the scroll offsets are clamped
+  // against those extents: grow them first, or a scroll into a translated child snaps back to the
+  // untransformed content on the next layout.
+  growTransformedOverflow(root);
   clampScroll(root);
 }

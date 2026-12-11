@@ -292,7 +292,9 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   `text-align` (`start` and `end` line up with the side the direction says the text starts on, and
   `left`, `center` and `right` stay as written; `justify` spreads a line's spare room across its word spaces,
   or between its characters with `text-justify: inter-character`, leaving the last line of the block — and each
-  line a forced break ends — to `text-align-last`, which starts it by default), `direction` (`ltr` or `rtl`, inherited, and set by the `dir`
+  line a forced break ends — to `text-align-last`, which starts it by default; an input's value and
+  placeholder take the input's `text-align` too, placed in its content box, while a value wider than the box starts at
+  the box's start edge), `direction` (`ltr` or `rtl`, inherited, and set by the `dir`
   attribute: it moves `start` and `end`, and an rtl line takes its `text-indent` off the right edge;
   bidi reordering isn't done, so a run of another script stays in the order the document gives it),
   `writing-mode` (`horizontal-tb`, and `vertical-rl`/`vertical-lr`: the lines run down the page and stack across it, right
@@ -822,12 +824,21 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   `filter` (the CSS filter functions `blur`, `brightness`, `contrast`, `saturate`, `grayscale`, `sepia`, `hue-rotate`,
   `invert` and `opacity`, alone or in a chain, applied to each drawing operation as the page draws it; `drop-shadow()`
   and `url()` references are not supported),
-  `lineWidth`, `lineCap`, `lineJoin`, `fillText`/`strokeText` with `font`, `textAlign` and `textBaseline`,
+  `lineWidth`, `lineCap`, `lineJoin`, `setLineDash`/`getLineDash` and `lineDashOffset` (an odd pattern is
+  repeated so it has no seam, a list with a negative or non-finite length leaves the pattern as it was, an
+  all-zero pattern strokes solid, a value that can't be a sequence is a `TypeError`, and the dash is part of
+  `save()`/`restore()`), `fillText`/`strokeText` with `font` (the CSS shorthand:
+  style, weight, size and a family list, the face coming from the same `@font-face` and system
+  families DOM text uses, and the first family the page or system has drawing the text; `ctx.font`
+  reads back the serialized shorthand, without the line height a canvas font doesn't have, and a
+  value it can't parse leaves the font as it was), `textAlign` and `textBaseline`,
   and `measureText` (the advance, the ink box `actualBoundingBox*`, the font box `fontBoundingBox*` and the
   hanging/alphabetic/ideographic baselines). `createImageData`, `getImageData` and `putImageData` move the bitmap's
   pixels in and out as straight RGBA (`putImageData` writes where it is told and ignores the transform, the clip and
   `globalAlpha`, as a browser's does; the bitmap is premultiplied inside, so a translucent colour reads back within a
-  step). The bitmap is backed by a CoreGraphics bitmap context in the host and drawn into the page as an image,
+  step). The `ImageDataSettings` color space (`srgb`, `srgb-linear`, `display-p3` or `display-p3-linear`) is converted
+  to and from the canvas's sRGB, a negative dirty or read size turns the rect around its origin, non-finite arguments
+  are a `TypeError`, and an unknown color space or pixel format is one too (`rgba-float16` ImageData is not supported). The bitmap is backed by a CoreGraphics bitmap context in the host and drawn into the page as an image,
   so a canvas scales and clips like any replaced element, and a snapshot is pixel-exact.
 - **WebGL 2:** `canvas.getContext("webgl2", attributes)` returns a typed `WebGL2RenderingContext` backed by a desktop OpenGL core context of its own (CGL on macOS, EGL surfaceless on Linux);
   calls execute as they are made, and each paint resolves the drawing buffer into the canvas bitmap the page draws,
@@ -902,7 +913,14 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   the path's `clip-rule` (`nonzero` or `evenodd`) honoured, the clip resolved in the element's own user space so it moves with its
   `transform`, and nested clips intersecting. A basic shape on an SVG element (`inset()`, `circle()`, `ellipse()`, `polygon()` or
   `path()`, with `evenodd`) resolves against the box it names: `fill-box`, `padding-box`, `content-box` and `margin-box` are the
-  object's own bounds, `border-box` and `stroke-box` those grown by half its stroke, and `view-box` the viewport. A `<text>` is drawn with the host's line layout along its baseline: `x` and `y` place the
+  object's own bounds, `border-box` and `stroke-box` those grown by half its stroke, and `view-box` the viewport. A `filter` of
+  `url(#id)` (the presentation attribute, a `style=""`, or a rule; on an SVG element)
+  names a `<filter>` in the same `<svg>`, whose
+  primitives run over the element's finished picture in device pixels: `feGaussianBlur`, `feOffset`, `feColorMatrix` (all four
+  types), `feBlend`, `feMerge`, `feFlood`, `feComposite` and `feDropShadow`, wired by `in`/`in2`/`result`, clipped by the filter
+  region (`filterUnits`, `x`/`y`/`width`/`height`) and each primitive's subregion, with `primitiveUnits` and
+  `color-interpolation-filters` (`sRGB`, or the default `auto` which interpolates in linear RGB as Chrome does). The other filter
+  primitives pass their input through unchanged. A `<text>` is drawn with the host's line layout along its baseline: `x` and `y` place the
   baseline's start, `dx`/`dy` shift it, whitespace collapses as a browser collapses it, and `<tspan>` and `<a>` inside take their own
   `x`/`y`/`dx`/`dy`, `font-family`, `font-size`, `font-weight`, `font-style`, `fill`, `stroke` and the rest of the paint properties,
   so one text can mix sizes and colours. `text-anchor` (`start`, `middle`, `end`) moves a run of text to its anchor point. The glyphs
@@ -961,7 +979,12 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   take the event with `preventDefault()`. A cut clears the field's selection, and a paste puts the clipboard's text and
   markup in the payload and then inserts its text at a field's caret unless the handler took the event (an input takes
   it on one line, a textarea keeps its newlines). `document.execCommand("copy" | "cut" | "paste" | "selectAll" | "insertText")`
-  runs those commands, and `queryCommandSupported()` answers for them. The clipboard is the system's: the macOS host
+  runs those commands, and `queryCommandSupported()` answers for them. In a contenteditable host
+  it also runs `bold`, `italic`, `underline`, `formatBlock`, `createLink`, `removeFormat`, `undo`
+  and `redo`; `queryCommandState()` reports whether the caret is bold, italic, underlined, in a
+  link or in a list, and `queryCommandEnabled()` answers for a command. `undo` and `redo` walk
+  snapshots of the host's markup taken before each editing command and keystroke, not a browser's
+  own undo stack. The clipboard is the system's: the macOS host
   reads and writes NSPasteboard, and the headless Linux host keeps it in files, `NATIVE_PASTEBOARD` naming the text one.
 - **IndexedDB:** `indexedDB.open(name, version)`, `deleteDatabase(name)` and `databases()`, with `upgradeneeded` (and `blocked`) when a version is newer, `versionchange` on the open connections, and error/success requests. A database holds object stores with an inline or out-of-line key path and an optional key generator; `add`, `put`, `get`, `getKey`, `getAll`, `getAllKeys`, `count`, `delete` and `clear` run in a transaction (`readonly`, `readwrite`, or the upgrade's `versionchange`), which reports `complete`, `abort` or `error` and rolls its writes back when it aborts. `IDBKeyRange` bounds the multi-record reads, and keys of every kind — numbers, dates, strings, buffers and arrays — compare in the standard's order. Values are structured-cloned, dates, buffers and Blobs included. Each database is a SQLite file in the app's own data directory, beside its localStorage file. Indexes (`createIndex`, `index`, `deleteIndex`, `indexNames`) read a store's records by a second key in index-key order, and a cursor (`openCursor`, `openKeyCursor`) over a store or an index walks them in `next`, `nextunique`, `prev` or `prevunique` order through `continue()`, `continue(key)`, `advance()` and, on a value cursor, `update()` and `delete()`.
 - **Drag and drop:** a press that moves on an element that drags — `draggable="true"`, or a link or an image with no
@@ -988,8 +1011,9 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   `navigator.serviceWorker` is the app's update check when its web app manifest names `update_url`: `getRegistration()`,
   `ready`, `registration.update()` and the browser's `updatefound`/`installing`/`waiting` shape (see [updates.md](updates.md)).
   The window's titlebar can be hidden, inset or transparent (`<meta name="native-window" content="titlebar=…">`,
-  with `min-width`, `min-height` and `resizable=no`); `env(titlebar-area-x/-y/-width/-height)` and `env(safe-area-inset-top)`
-  give the area beside the traffic lights, and `app-region: drag`/`no-drag` (also `-webkit-app-region`) marks what drags the window;
+  with `min-width`, `min-height`, `max-width`, `max-height` and `resizable=no`); `env(titlebar-area-x/-y/-width/-height)` and `env(safe-area-inset-top)`
+  give the area beside the traffic lights, `navigator.windowControlsOverlay` reports it as `visible` and
+  `getTitlebarAreaRect()` with `geometrychange` on a resize, and `app-region: drag`/`no-drag` (also `-webkit-app-region`) marks what drags the window;
   `env()` of any other name takes its fallback.
 - **Workers:** `new Worker(url, { type: "module" })`, where the URL is a source-relative
   `new URL("./worker.ts", import.meta.url)` or a page-relative path to a compiled module, starts a
@@ -1006,9 +1030,14 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   `width`, `height`, `left` and `top`. `window.open()` returns a `WindowProxy` — `closed`, `name`,
   `close()`, `focus()`, `blur()`, `postMessage()` — and `window.opener` and a message's `source` are
   the same kind of handle; a handle reaches the windows the page opened and the window that opened
-  it, and nothing of another window's document. `postMessage` carries JSON data to the window, whose
-  `message` listener gets a `MessageEvent` with `data`, `source` and the app's opaque `"null"`
-  origin. A window has `name`, `close()`, `closed`, `focus()`, `blur()`, `resizeTo()`, `moveTo()`,
+  it, and nothing of another window's document. An `http`, `https` or `mailto` address is another
+  site, which the system's browser or mail client opens from a link or `window.open()` during a
+  user gesture (outside one the call is blocked, and any other scheme is refused); `window.open()`
+  answers a handle, or null under `noopener`/`noreferrer` (which a link's `rel` can ask for too, and
+  a `_blank` link has unless it says `rel=opener`). `postMessage` carries JSON data to the
+  window, whose `message` listener gets a `MessageEvent` with `data`, `source` and the app's opaque
+  `"null"` origin. A window has `name`, `close()`, `closed`, `focus()`, `blur()`, `resizeTo()`,
+  `moveTo()`, `resizable`, `minWidth`/`minHeight`/`maxWidth`/`maxHeight`,
   `screenX`/`screenY`, `outerWidth`/`outerHeight`, and the Fullscreen API's
   `requestFullscreen()`/`exitFullscreen()` with `document.fullscreenElement` and
   `fullscreenchange`. Its lifecycle events are `focus`, `blur`, `resize`, `move`, `beforeunload`
@@ -1156,14 +1185,13 @@ or a remote URL), drawing an image's `alt` text when it can't be loaded,
 `toDataURL`, `createPattern`, and canvas shadows, `drop-shadow()` filters and
 `isPointInPath`, a `<style>` element inside an SVG file (its presentation attributes and `style=""` attributes apply;
 a stylesheet in the file doesn't),
-and in an `<svg>`, inline or an image: patterns, masking, filters, markers, `textPath` and glyph positioning (`textLength`,
-`letter-spacing`), and the reference elements besides `<use>` and `<clipPath>`,
-a gradient's `spreadMethod` other than the default `pad` and a focal circle outside its end circle, an element's or a group's
-`opacity` composited as one layer (it multiplies into each drawing below it instead, so a translucent box's background
-and its children fade one by one rather than as a group), `list-style-image`, a counter style's `speak-as` descriptor and the
+and in an `<svg>`, inline or an image: masking, markers, `textPath` and glyph positioning (`textLength`,
+`letter-spacing`), the filter primitives other than the list above, and the reference elements besides `<use>` and `<clipPath>`,
+a gradient's `spreadMethod` other than the default `pad` and a focal circle outside its end circle,
+`list-style-image`, a reference filter (`filter: url(#id)`) on an HTML box (it renders on an element inside an inline `<svg>`), a counter style's `speak-as` descriptor and the
 `additive-symbols`/`symbols` forms of the scripts beyond the predefined sets above, background clipping to text (`background-clip: text`), remote `@font-face` fonts (a family that isn't available falls back to the system font;
 `@font-face` files are copied into the app's bundle), `local()` in an `@font-face` `src`,
-and its children fade one by one rather than as a group), `list-style-image`, `counter-reset`/`counter-increment` and the `reversed` attribute of `<ol>`,
+and its children fade one by one rather than as a group), `list-style-image`, a reference filter (`filter: url(#id)`) on an HTML box (it renders on an element inside an inline `<svg>`), `counter-reset`/`counter-increment` and the `reversed` attribute of `<ol>`,
 background clipping to text (`background-clip: text`), remote `@font-face` fonts (a family that isn't available falls back to the system font;
 `@font-face` files are copied into the app's bundle),
 `palette-mix()` for `font-palette`, and the light/dark choice `font-palette: normal` would make under a

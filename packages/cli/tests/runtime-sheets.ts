@@ -62,7 +62,9 @@ const adopted = new CSSStyleSheet();
 adopted.replaceSync("#box { width: 40px; } @media (min-width: 500px) { #box { width: 70px; } }");
 document.adoptedStyleSheets = [adopted];
 log("adopted " + document.adoptedStyleSheets.length + " rules=" + adopted.cssRules.length +
-  " first=" + adopted.cssRules[0].selectorText);
+  // A style rule carries selectorText; the sheet's rule list is a union with the media and
+  // counter-style facades, which don't.
+  " first=" + (adopted.cssRules[0] as CSSRule).selectorText);
 log("width " + value(box, "width"));
 
 // --- insertRule and deleteRule change the sheet, and the style, on the spot

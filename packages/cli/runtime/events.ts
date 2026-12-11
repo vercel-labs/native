@@ -46,8 +46,9 @@ export class Event {
   /** Whether the host generated the event: real input is trusted, script-made events are not. */
   isTrusted = false;
   readonly timeStamp: number;
-  /** The node the event is being dispatched to; null before dispatch. */
-  target: Node | EventTarget | null = null;
+  /** The node, window or plain event target the event is being dispatched to; null before
+   *  dispatch. */
+  target: Node | Window | EventTarget | null = null;
   /** The node, window or plain event target whose listeners are running; null outside one. */
   currentTarget: Node | Window | EventTarget | null = null;
   /** The legacy `srcElement`: the target, null before dispatch. */
@@ -66,6 +67,9 @@ export class Event {
   relatedNow: Node | null = null;
   /** True once the event has been dispatched: initEvent() refuses from then on. */
   dispatchFlag = false;
+  /** False for an event document.createEvent() made until initEvent() initializes it; a
+   *  constructed event starts initialized. Dispatching an uninitialized event is an error. */
+  initialized = true;
   /** Whether dispatch() has already run the window's capture listeners for this dispatch. A
    *  caller that sends the event on to the window afterwards must not run them a second time. */
   windowCaptureRan = false;
@@ -73,6 +77,9 @@ export class Event {
   windowBubbleRan = false;
   /** The related target a mouse or focus event was made with, before any retargeting. */
   relatedSource: Node | null = null;
+  /** The window dispatch() put at the end of the path, when the event travels through the page's
+   *  document tree; composedPath() reports it as the outermost item, as a browser's does. */
+  pathWindow: any = null;
 
   constructor(...args: any[]) {
     this.type = eventTypeArg(args);
@@ -80,7 +87,10 @@ export class Event {
     this.bubbles = dictBool(init, "bubbles", false);
     this.cancelable = dictBool(init, "cancelable", false);
     this.composed = dictBool(init, "composed", false);
-    this.timeStamp = Date.now();
+    // A DOMHighResTimeStamp on the same clock as performance.now(), as browsers report it.
+    // An event timestamp is a clock a page can read, so it is coarsened as Chrome coarsens it:
+    // WPTs Event-timestamp-safe-resolution requires a resolution no better than 5 microseconds.
+    this.timeStamp = Math.floor(performance.now() * 200) / 200;
   }
   stopPropagation(): void {
     this.propagationStopped = true;
@@ -103,6 +113,7 @@ export class Event {
     this.type = String(type);
     this.bubbles = bubbles === true;
     this.cancelable = cancelable === true;
+    this.initialized = true;
     this.defaultPrevented = false;
     this.propagationStopped = false;
     this.immediateStopped = false;
@@ -131,22 +142,26 @@ export class Event {
     this.target = null;
     this.relatedSource = null;
   }
-  composedPath(): (Node | EventTarget)[] {
+  composedPath(): any[] {
     // The DOM's algorithm: walk the path for the listener's own item, counting the closed subtrees
     // it passes, then take the items above and below it that are no deeper in a closed tree.
     const path = this.pathItems;
     const current = this.currentTarget;
     if (path.length === 0 || current === null) return [];
-    let currentIndex = 0;
+    const win = this.pathWindow;
+    // The window sits above every item, so a listener on it sees the whole path.
+    let currentIndex = win !== null && current === win ? path.length : 0;
     let level = 0;
-    for (let i = path.length - 1; i >= 0; i--) {
-      const item = path[i];
-      if (item.rootClosed) level++;
-      if (item.target === current) {
-        currentIndex = i;
-        break;
+    if (currentIndex === 0) {
+      for (let i = path.length - 1; i >= 0; i--) {
+        const item = path[i];
+        if (item.rootClosed) level++;
+        if (item.target === current) {
+          currentIndex = i;
+          break;
+        }
+        if (item.slotClosed) level--;
       }
-      if (item.slotClosed) level--;
     }
     const before: Node[] = [];
     let hidden = level;
@@ -160,7 +175,7 @@ export class Event {
         if (hidden < max) max = hidden;
       }
     }
-    const out: (Node | EventTarget)[] = [];
+    const out: any[] = [];
     for (let i = before.length - 1; i >= 0; i--) out.push(before[i]);
     out.push(current as any);
     hidden = level;
@@ -174,6 +189,7 @@ export class Event {
         if (hidden < max) max = hidden;
       }
     }
+    if (win !== null && current !== win) out.push(win);
     return out;
   }
 }

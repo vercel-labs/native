@@ -4,7 +4,7 @@
 
 import * as P from "../shared/props.ts";
 import { parseColor } from "../shared/css/colors.ts";
-import { HTMLInputElement, controlKind, inDisabledFormControl, rangeSpec, snapRange, CONTROL_NONE, CONTROL_COLOR, CONTROL_RADIO, CONTROL_RANGE } from "./dom.ts";
+import { HTMLInputElement, HTMLMeterElement, HTMLProgressElement, controlKind, inDisabledFormControl, rangeSpec, snapRange, CONTROL_NONE, CONTROL_COLOR, CONTROL_RADIO, CONTROL_RANGE } from "./dom.ts";
 import { hostFillPoly, hostFillRect, hostFillRing } from "./host.ts";
 import { absolutePosition } from "./layout/geometry.ts";
 
@@ -16,6 +16,10 @@ const TRACK = 0xefefefff;
 const TRACK_EDGE = 0xb2b2b2ff;
 const WHITE = 0xffffffff;
 const DISABLED = 0x999999ff;
+// A meter's bar, in the colours Chrome gives its good, suboptimal and even-less-good zones.
+const METER_GOOD = 0x0a8a0aff;
+const METER_SUBOPTIMAL = 0xd9a400ff;
+const METER_BAD = 0xcf3a2fff;
 
 /** The colour a control's lit parts take: its accent colour, or the UA's own. */
 function accentOf(el: HTMLInputElement): number {
@@ -41,10 +45,14 @@ function ring(cx: number, cy: number, r: number, width: number, color: number): 
   hostFillRing(cx - r, cy - r, r * 2, r * 2, r, width, color);
 }
 
-/** The tick inside a checkbox, as the vertices of its thick stroke, in CSS px. */
+/**
+ * The tick inside a checkbox, as the outline of the 2px stroke Chrome draws through the middle
+ * of a 13px box: (2,7) -> (5,10) -> (11,4), with a mitered joint and flat caps. The vertices are
+ * that union (the inner joint is where the two arms' inner edges cross), scaled to `size`.
+ */
 function checkPoints(cx: number, cy: number, size: number): string {
   const s = size / 13;
-  const p = [2.54, 7.38, 4.94, 9.68, 10.62, 4.62, 9.18, 3.38, 6.26, 8.32, 3.86, 6.02];
+  const p = [1.29, 7.71, 4.29, 10.71, 5.71, 10.71, 11.71, 4.71, 10.29, 3.29, 5.0, 8.58, 2.71, 6.29];
   let out = "";
   for (let i = 0; i < p.length; i += 2) {
     if (i > 0) out += " ";
@@ -137,6 +145,74 @@ export function paintControl(el: HTMLInputElement, x: number, y: number, opacity
     if (!el.faceDeclared) paintSwatch(el, cx, cy, opacity);
   } else if (kind === CONTROL_RANGE) paintRange(el, cx, cy, opacity);
   else paintTick(el, kind, cx, cy, opacity);
+}
+
+/** The box and bar a meter draws while its appearance is the UA's. */
+export function paintMeter(el: HTMLMeterElement, x: number, y: number, opacity: number): void {
+  if (el.sv[P.P_APPEARANCE] === P.AP_NONE) return;
+  const w = el.contentW;
+  const h = el.contentH;
+  if (w <= 0 || h <= 0) return;
+  const cx = x + el.contentX;
+  const cy = y + el.contentY;
+  const r = Math.min(3, h / 2);
+  hostFillRect(cx, cy, w, h, r, dim(TRACK, opacity));
+  hostFillRing(cx, cy, w, h, r, 1, dim(TRACK_EDGE, opacity));
+  const min = el.min;
+  const max = el.max;
+  const span = max > min ? max - min : 0;
+  const frac = span > 0 ? Math.min(1, Math.max(0, (el.value - min) / span)) : 0;
+  const innerW = Math.max(0, w - 4);
+  const innerH = Math.max(0, h - 4);
+  if (frac > 0 && innerW > 0 && innerH > 0) {
+    hostFillRect(cx + 2, cy + 2, innerW * frac, innerH, Math.max(0, Math.min(2, innerH / 2)), dim(meterBarColor(el), opacity));
+  }
+}
+
+/** The bar colour for a meter's value: green in the optimum's zone, red in the worst one. */
+function meterBarColor(el: HTMLMeterElement): number {
+  const low = el.low;
+  const high = el.high;
+  const optimum = el.optimum;
+  const value = el.value;
+  // A meter's zones are the spec's three ranges, and the boundary between two of them belongs to
+  // the one the optimum is in: with the optimum below low the low range runs through low, with it
+  // above high the high range starts at high, and with it in the band the band includes both low
+  // and high. So a meter whose value sits on the optimum's edge draws its optimum green.
+  const belowLow = optimum < low;
+  const aboveHigh = optimum > high;
+  const zone = (v: number): number => {
+    if (belowLow) return v <= low ? 0 : v <= high ? 1 : 2;
+    if (aboveHigh) return v < low ? 0 : v < high ? 1 : 2;
+    return v < low ? 0 : v <= high ? 1 : 2;
+  };
+  const good = zone(optimum);
+  const at = zone(value);
+  if (at === good) return METER_GOOD;
+  // The middle zone is suboptimal; the far side from the optimum is the worst.
+  if (at === 1 || Math.abs(at - good) === 1) return METER_SUBOPTIMAL;
+  return METER_BAD;
+}
+
+/** The box and bar a progress element draws while its appearance is the UA's. */
+export function paintProgress(el: HTMLProgressElement, x: number, y: number, opacity: number): void {
+  if (el.sv[P.P_APPEARANCE] === P.AP_NONE) return;
+  const w = el.contentW;
+  const h = el.contentH;
+  if (w <= 0 || h <= 0) return;
+  const cx = x + el.contentX;
+  const cy = y + el.contentY;
+  const r = Math.min(3, h / 2);
+  hostFillRect(cx, cy, w, h, r, dim(TRACK, opacity));
+  hostFillRing(cx, cy, w, h, r, 1, dim(TRACK_EDGE, opacity));
+  const p = el.position;
+  if (p < 0) return;
+  const innerW = Math.max(0, w - 4);
+  const innerH = Math.max(0, h - 4);
+  if (p <= 0 || innerW <= 0 || innerH <= 0) return;
+  const declared = el.sv[P.P_ACCENT_COLOR];
+  const accent = declared < 0 ? ACCENT : declared;
+  hostFillRect(cx + 2, cy + 2, innerW * Math.min(1, p), innerH, Math.max(0, Math.min(2, innerH / 2)), dim(accent, opacity));
 }
 
 /** The radius of a range's thumb: as tall as the field allows, up to 8px. */

@@ -3,6 +3,7 @@
 // (shared/css/), so a script-set declaration and a style attribute compile alike.
 
 import { document, Element, Node, ShadowRoot } from "./dom.ts";
+import { parseSelector, setStrictListArguments, splitTopLevel } from "../shared/css/selectors.ts";
 import { highlights } from "./highlights.ts";
 import * as P from "../shared/props.ts";
 import { WC_LIST_AUTO, WC_LIST_CONTENTS, WC_LIST_SCROLL_POSITION, willChangeRows } from "../shared/css/willchange.ts";
@@ -37,13 +38,16 @@ import { registerShadow, shadowList } from "./shadows.ts";
 import { areaList, lineNamesText, nameText, placementRow, registerAreaList, registerPlacement, registerTrackList, registerTrackName, trackList } from "./grid.ts";
 import type { TrackSize } from "./grid.ts";
 import { registerBorderImageRow } from "./border-image.ts";
-import { registerPaintUrl } from "./svg-paint.ts";
+import { paintUrlAt, registerPaintUrl } from "./svg-paint.ts";
+import { paintUrlIndex } from "../shared/svg-paint.ts";
 import { filterList, registerFilter } from "./filters.ts";
 import { listCss, lengthText as sharedLengthText, originRows, transformRows } from "../shared/css/transforms.ts";
 import { hasTransform, individualCss, originCss, transformCss } from "./transform.ts";
+import { LAYER_TRANSFORM, willChangeBits } from "./layers.ts";
+import { promoteTransformLayer } from "./compositor.ts";
 import { getSheetContent, setSheetFonts } from "./sheets.ts";
 import { setHintFonts } from "./hints.ts";
-import { ANIMATION_LONGHANDS, TRANSITION_LONGHANDS, animValueText, itemText, valueList } from "../shared/css/anim.ts";
+import { ANIMATION_LONGHANDS, TRANSITION_LONGHANDS, animRows, animValueText, itemText, valueList } from "../shared/css/anim.ts";
 
 /** One declaration held by el.style: the property it sets, and its value and unit. */
 export interface InlineDecl {
@@ -552,6 +556,9 @@ export function valueText(p: number, v: number, u: number, currentColor: number,
     case P.P_PAGE: return v < 0 || v >= tables.containerNames.length ? "auto" : tables.containerNames[v];
     case P.P_FLEX_DIRECTION: return keyword(FLEX_DIRECTION_NAMES, v);
     case P.P_FLEX_WRAP: return keyword(FLEX_WRAP_NAMES, v);
+    case P.P_COLOR_SCHEME:
+      // `color-scheme` keeps its keywords in a bit set; the computed value is the words again.
+      return v === P.CS_LIGHT ? "light" : v === P.CS_DARK ? "dark" : v === 0 ? "normal" : "light dark";
     case P.P_ALIGN_CONTENT: return alignKeyword(ALIGN_CONTENT_NAMES, v, P.J_FLEX_START, P.J_FLEX_END, computed);
     case P.P_JUSTIFY_CONTENT: return alignKeyword(JUSTIFY_NAMES, v, P.J_FLEX_START, P.J_FLEX_END, computed);
     case P.P_ALIGN_ITEMS: return alignKeyword(ALIGN_NAMES, v, P.A_FLEX_START, P.A_FLEX_END, computed);
@@ -853,10 +860,17 @@ export function valueText(p: number, v: number, u: number, currentColor: number,
     case P.P_STROKE_DASHARRAY: return u === P.U_LIST ? dashText(v) : "none";
     case P.P_STROKE_DASHOFFSET: return lengthText(v, u);
     case P.P_FILL:
-    case P.P_STROKE:
+    case P.P_STROKE: {
       if (v === P.PAINT_NONE) return "none";
       if (v === P.PAINT_CURRENT) return "currentColor";
+      // A paint server keeps its url(#id) text: a script reading the computed value back gets the
+      // reference it wrote, as a browser answers, rather than the colour that url happens to use.
+      if (v <= P.PAINT_URL) {
+        const id = paintUrlAt(paintUrlIndex(v));
+        return id === null ? "none" : 'url("#' + id + '")';
+      }
       return v < 0 ? colorText(currentColor < 0 ? 0 : currentColor) : colorText(v);
+    }
     // A background longhand with no layer list keeps its initial value, which CSS names in words;
     // a list's own text isn't rebuilt here yet.
     case P.P_BACKGROUND_IMAGE:
@@ -993,6 +1007,9 @@ function filterText(el: Node, id: number): string {
           lengthText(op.dy, P.U_PX) + " " + lengthText(op.blur, P.U_PX) + ")";
         break;
       }
+      case P.FK_URL:
+        s += "url(#" + (paintUrlAt(op.a) ?? "") + ")";
+        break;
       default:
         break;
     }
@@ -1022,6 +1039,7 @@ function shorthandIds(name: string): number[] | null {
   if (name === "margin") return [P.P_MARGIN_TOP, P.P_MARGIN_RIGHT, P.P_MARGIN_BOTTOM, P.P_MARGIN_LEFT];
   if (name === "padding") return [P.P_PADDING_TOP, P.P_PADDING_RIGHT, P.P_PADDING_BOTTOM, P.P_PADDING_LEFT];
   if (name === "inset") return [P.P_TOP, P.P_RIGHT, P.P_BOTTOM, P.P_LEFT];
+  if (name === "border-spacing") return [P.P_BORDER_SPACING_H, P.P_BORDER_SPACING_V];
   if (name === "animation") {
     return [P.P_ANIMATION_DURATION, P.P_ANIMATION_TIMING_FUNCTION, P.P_ANIMATION_DELAY,
       P.P_ANIMATION_ITERATION_COUNT, P.P_ANIMATION_DIRECTION, P.P_ANIMATION_FILL_MODE,
@@ -1146,6 +1164,12 @@ export interface CSSStyleDeclaration {
   removeProperty(name: string): string;
 }
 
+/** Whether a stored timing function (a row id) is the ease curve the transition shorthand omits. */
+function timingRowIsEase(item: number): boolean {
+  const row = animRows.row(item);
+  return row === null || (row.length > 0 ? row[0] : P.TF_EASE) === P.TF_EASE;
+}
+
 export class StyleDeclaration {
   get [Symbol.toStringTag](): string { return "StyleDeclaration"; }
   private el: Element;
@@ -1207,6 +1231,29 @@ export class StyleDeclaration {
     this.setBlock(text);
   }
 
+  /**
+   * The priority a declaration of `name` carries: "important" or "". A shorthand's declaration
+   * answers for the longhands it covers, as it does for the values it sets.
+   */
+  getPropertyPriority(name: string): string {
+    if (this.computed) return "";
+    const written = name.trim();
+    const lower = written.toLowerCase();
+    const id = written.startsWith("--") ? -1 : P.propertyId(lower);
+    for (const d of this.decls) {
+      if (d.prop !== undefined) {
+        if (d.prop === written) return d.important ? "important" : "";
+        if (id >= 0) {
+          const ids = longhandIds(d.prop);
+          if (ids !== null && ids.indexOf(id) >= 0) return d.important ? "important" : "";
+        }
+        continue;
+      }
+      if (id >= 0 && d.p === id) return d.important ? "important" : "";
+    }
+    return "";
+  }
+
   getPropertyValue(name: string): string {
     // A computed style is a live view: a read settles the pending style work and brings the
     // transitions and animations to the current time, as a browser's read does.
@@ -1219,7 +1266,7 @@ export class StyleDeclaration {
     }
     // The old webkit flex spellings read back the standard property's value.
     const lower = written.toLowerCase();
-    const prop = P.WEBKIT_FLEX_ALIASES.has(lower) ? lower.slice("-webkit-".length) : lower;
+    const prop = P.WEBKIT_ALIASES.has(lower) ? lower.slice("-webkit-".length) : lower;
     const ids = shorthandIds(prop);
     if (ids !== null) return this.shorthand(prop, ids);
     const logicalCorner = LOGICAL_CORNER_NAMES.indexOf(prop);
@@ -1282,15 +1329,20 @@ export class StyleDeclaration {
 
   /** A custom property's value: computed, or as set inline. */
   private customValue(prop: string): string {
+    // An existing empty custom property serializes as one space, so a script can tell it from a
+    // property that isn't there at all (CSS Variables 1, serializing custom properties).
     if (this.computed) {
       const cprops = this.el.cprops;
       if (cprops === null) return "";
       const v = cprops.get(prop);
-      return v === undefined ? "" : v;
+      if (v === undefined) return "";
+      return v === "" ? " " : v;
     }
     for (let i = this.decls.length - 1; i >= 0; i--) {
       const d = this.decls[i];
-      if (d.prop === prop) return d.value === undefined ? "" : d.value;
+      if (d.prop !== prop) continue;
+      if (d.value === undefined || d.value === "") return " ";
+      return d.value;
     }
     return "";
   }
@@ -1306,10 +1358,13 @@ export class StyleDeclaration {
     // A custom property name is case-sensitive and may be written with escapes; every other
     // property name isn't.
     let prop = written.startsWith("--") ? customPropertyName(written) ?? "" : written.toLowerCase();
-    if (P.WEBKIT_FLEX_ALIASES.has(prop)) prop = prop.slice("-webkit-".length);
+    if (P.WEBKIT_ALIASES.has(prop)) prop = prop.slice("-webkit-".length);
     if (prop === "") return;
-    const text = (value === null ? "" : String(value)).trim();
-    if (text === "") {
+    const raw = value === null ? "" : String(value);
+    const text = raw.trim();
+    // An empty string removes the property, but a whitespace-only value is a custom property's
+    // empty value and stays as a declaration, as it does in Chrome.
+    if (text === "" && (!prop.startsWith("--") || raw === "")) {
       this.removeProperty(prop);
       return;
     }
@@ -1321,7 +1376,7 @@ export class StyleDeclaration {
     if (this.computed) return "";
     const written = name.trim();
     let prop = written.startsWith("--") ? customPropertyName(written) ?? "" : written.toLowerCase();
-    if (P.WEBKIT_FLEX_ALIASES.has(prop)) prop = prop.slice("-webkit-".length);
+    if (P.WEBKIT_ALIASES.has(prop)) prop = prop.slice("-webkit-".length);
     if (prop === "") return "";
     const old = this.getPropertyValue(prop);
     if (prop.startsWith("--")) {
@@ -1370,7 +1425,7 @@ export class StyleDeclaration {
     this.present = true;
     for (const d of parseDeclarationBlock(text, fonts, undefined, getSheetContent())) {
       for (const c of d.decls) {
-        if (c.prop !== undefined) this.putText(c.prop, c.value === undefined ? "" : c.value, d.important);
+        if (c.prop !== undefined) this.putText(c.prop, c.value === undefined ? "" : c.value, d.important, true);
         else this.put(c.p, c.v, c.u, d.important);
       }
     }
@@ -1420,13 +1475,39 @@ export class StyleDeclaration {
     const err = compileValue(prop, value, out, fonts, undefined, getSheetContent());
     // An invalid value leaves the property as it was, as in a browser.
     if (err !== null) return;
+    // The value written may spell the declaration the object already holds another way — a
+    // settled `scale(1.0000)` against `scale(1)` — so the block the write leaves decides, in its
+    // order: it is applied, then compared with the block before it. A write that leaves the block
+    // as it was changed nothing; one that puts a declaration back after a later one (`all`, a
+    // shorthand) moved it in the cascade and invalidates.
+    const before = out.length > 0 ? this.declBlockText() : null;
     for (const d of out) {
       // A CSS-wide keyword compiles to a declaration kept as text, which the style pass resolves
       // against the parent and the initial value once it has the property's longhands in hand.
       if (d.prop !== undefined) this.putText(d.prop, d.value === undefined ? "" : d.value, important);
       else this.put(d.p, d.v, d.u, important);
     }
-    if (out.length > 0) invalidateStyleOf(this.el, true, this.compositesOnly(out));
+    if (out.length === 0) return;
+    if (before !== null && before === this.declBlockText()) return;
+    const compositesOnly = this.compositesOnly(out);
+    // A box that already has a transform and no layer of its own moves on the frames after this
+    // one: promote it, so those frames composite the layer instead of painting the page (see
+    // compositor.ts, promoteTransformLayer).
+    if (compositesOnly && this.hasTransformWrite(out) && promoteTransformLayer(this.el)) {
+      invalidateStyleOf(this.el);
+      return;
+    }
+    invalidateStyleOf(this.el, true, compositesOnly);
+  }
+
+  /** Whether this write includes one of the transform-like properties. */
+  private hasTransformWrite(out: Decl[]): boolean {
+    for (const d of out) {
+      if (d.prop !== undefined) continue;
+      if (d.p === P.P_TRANSFORM || d.p === P.P_TRANSLATE || d.p === P.P_ROTATE || d.p === P.P_SCALE)
+        return true;
+    }
+    return false;
   }
 
   /**
@@ -1436,6 +1517,11 @@ export class StyleDeclaration {
    * positioned descendants when it gained one, which is a layout. A frame that changes only these
    * updates the recorded layer instead of repainting the page, the way an animation of the same
    * properties does.
+   *
+   * A `will-change: transform` layer already makes that containing block, and the last paint
+   * recorded the identity transform the compositor moves, so its first transform is a compositor
+   * change too: repainting it would replace the whole page's display list for a value the layer
+   * can take on its own.
    */
   private compositesOnly(out: Decl[]): boolean {
     for (const d of out) {
@@ -1443,9 +1529,23 @@ export class StyleDeclaration {
       if (d.p === P.P_OPACITY) continue;
       if (d.p !== P.P_TRANSFORM && d.p !== P.P_TRANSLATE && d.p !== P.P_ROTATE && d.p !== P.P_SCALE)
         return false;
-      if (!hasTransform(this.el)) return false;
+      if (!hasTransform(this.el) && (willChangeBits(this.el) & LAYER_TRANSFORM) === 0) return false;
     }
     return true;
+  }
+
+  /**
+   * The whole declaration block as text, in order: what a write that leaves it unchanged writes
+   * back is this same string, and any re-ordering, removal or new declaration makes it differ.
+   */
+  private declBlockText(): string {
+    let out = "";
+    for (const d of this.decls) {
+      if (d.prop !== undefined) out += d.prop + ":" + (d.value === undefined ? "" : d.value);
+      else out += "#" + d.p + "=" + d.v + "/" + d.u;
+      out += d.important === true ? "!" : ";";
+    }
+    return out;
   }
 
   private put(p: number, v: number, u: number, important: boolean): void {
@@ -1457,22 +1557,43 @@ export class StyleDeclaration {
       const d = this.decls[i];
       if (d.prop !== undefined && d.prop === name) this.decls.splice(i, 1);
     }
-    for (const d of this.decls) {
-      if (d.p === p) {
-        d.v = v;
-        d.u = u;
-        d.important = important;
-        return;
-      }
+    let at = -1;
+    for (let i = 0; i < this.decls.length; i++) {
+      if (this.decls[i].p === p) { at = i; break; }
+    }
+    // A write that lands before a shorthand covering it would be put back by the shorthand's
+    // expansion, so it is written after that shorthand instead: "margin: var(--m)" then
+    // "margin-top: 20px" keeps the 20px.
+    if (at >= 0 && this.textCoversAfter(p, at)) {
+      this.decls.splice(at, 1);
+      at = -1;
+    }
+    if (at >= 0) {
+      const d = this.decls[at];
+      d.v = v;
+      d.u = u;
+      d.important = important;
+      return;
     }
     this.decls.push({ p, v, u, important });
+  }
+
+  /** Whether a text shorthand after `at` covers the longhand `p`. */
+  private textCoversAfter(p: number, at: number): boolean {
+    for (let i = at + 1; i < this.decls.length; i++) {
+      const d = this.decls[i];
+      if (d.prop === undefined) continue;
+      const ids = longhandIds(d.prop);
+      if (ids !== null && ids.indexOf(p) >= 0) return true;
+    }
+    return false;
   }
 
   /**
    * Sets a declaration kept as text. It replaces a numeric declaration of the same property, and
    * a shorthand replaces every longhand it covers, as a shorthand declaration does.
    */
-  private putText(prop: string, value: string, important: boolean): void {
+  private putText(prop: string, value: string, important: boolean, parsed: boolean = false): void {
     this.present = true;
     const ids = longhandIds(prop);
     for (let i = this.decls.length - 1; i >= 0; i--) {
@@ -1483,7 +1604,11 @@ export class StyleDeclaration {
         if (d.prop === prop) this.decls.splice(i, 1);
         continue;
       }
-      if (ids !== null && ids.indexOf(d.p) >= 0) this.decls.splice(i, 1);
+      // A parsed block keeps an !important longhand that a later shorthand covers, and the
+      // cascade decides: "margin-top: 10px !important; margin: var(--m)" keeps 10px. A scripted
+      // write of the shorthand replaces the longhands it covers, priority included, as Chrome
+      // does: setting "margin" over an important "margin-top" leaves one normal shorthand.
+      if (ids !== null && ids.indexOf(d.p) >= 0 && !(parsed && d.important)) this.decls.splice(i, 1);
     }
     this.decls.push({ p: -1, v: 0, u: 0, important, prop, value });
   }
@@ -1624,6 +1749,8 @@ export class StyleDeclaration {
       if (texts[1] === "auto") return texts[0];
       return texts[0] === "nowrap" ? texts[0] + " " + texts[1] : texts[1];
     }
+    // border-spacing writes its vertical value only when it differs from the horizontal one.
+    if (name === "border-spacing") return texts[0] === texts[1] ? texts[0] : texts[0] + " " + texts[1];
     // Outlines serialize in CSS's order: color, style, width.
     if (name === "outline") return texts[2] + " " + texts[0] + " " + texts[1];
     // A decoration writes its line, then the thickness, style and colour that aren't initial, in
@@ -1656,13 +1783,39 @@ export class StyleDeclaration {
       lists.push(items);
       if (items.length > layers) layers = items.length;
     }
+    // The transition shorthand leaves out, layer by layer, a longhand whose value is its initial
+    // one (`ease`, `0s` and `normal`): the omitted value re-parses to the same, and Chrome 158
+    // serializes it that way. The duration stays: it is the shorthand's first time, so a layer
+    // always writes it.
+    const isTransition = ids.indexOf(P.P_TRANSITION_BEHAVIOR) >= 0;
+    const durationAt = ids.indexOf(P.P_TRANSITION_DURATION);
+    const timingAt = ids.indexOf(P.P_TRANSITION_TIMING_FUNCTION);
+    const delayAt = ids.indexOf(P.P_TRANSITION_DELAY);
+    const behaviorAt = ids.indexOf(P.P_TRANSITION_BEHAVIOR);
     let out = "";
     for (let i = 0; i < layers; i++) {
       if (i > 0) out += ", ";
+      let written = 0;
       for (let k = 0; k < ids.length; k++) {
-        if (k > 0) out += " ";
         const items = lists[k];
-        out += itemText(ids[k], items[i % items.length]);
+        const item = items[i % items.length];
+        if (isTransition) {
+          // A zero duration goes too, unless the layer has a delay: the shorthand's first time
+          // is always the duration, so `opacity 0s 1s` needs the `0s` to parse.
+          if (k === durationAt && item === 0) {
+            const delayItems = lists[delayAt];
+            if (delayItems[i % delayItems.length] === 0) continue;
+          }
+          // A timing function is a row id, not a kind: compare the row's own kind with ease, so
+          // a cubic-bezier, steps() or linear curve that happens to sit in the row ease uses is
+          // still written. A layer whose function is omitted re-parses as ease.
+          if (k === timingAt && timingRowIsEase(item)) continue;
+          if (k === delayAt && item === 0) continue;
+          if (k === behaviorAt && item === P.TB_NORMAL) continue;
+        }
+        if (written > 0) out += " ";
+        written++;
+        out += itemText(ids[k], item);
       }
     }
     return out;
@@ -2891,7 +3044,10 @@ function namedProperty(key: string): string | null {
   if (key === "cssFloat") name = "float";
   else if (key.startsWith("--")) name = key;
   else {
-    const dashed = /[A-Z]/.test(key) ? key.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase()) : key;
+    let dashed = /[A-Z]/.test(key) ? key.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase()) : key;
+    // A camelCase spelling of a prefixed property drops the leading dash: `webkitUserSelect` is
+    // `-webkit-user-select`, as the IDL names it.
+    if (!dashed.startsWith("-") && longhandIds("-" + dashed) !== null) dashed = "-" + dashed;
     name = longhandIds(dashed) !== null ? dashed : null;
   }
   NAMED_KEYS.set(key, name === null ? "" : name);
@@ -2921,7 +3077,7 @@ export function styleView(decl: StyleDeclaration): CSSStyleDeclaration {
       if (key === "getPropertyValue") return (name: string) => decl.getPropertyValue(name);
       if (key === "setProperty") return (name: string, value: any, priority?: any) => decl.setProperty(name, value, priority);
       if (key === "removeProperty") return (name: string) => decl.removeProperty(name);
-      if (key === "getPropertyPriority") return () => "";
+      if (key === "getPropertyPriority") return (name: string) => decl.getPropertyPriority(name);
       if (key === "toString") return () => decl.cssText;
       return undefined;
     },
@@ -3049,6 +3205,21 @@ function splitCondition(text: string, word: string): string[] {
   return out;
 }
 
+/** The index of the first colon outside parentheses and strings, or -1. */
+function colonOutsideParens(text: string): number {
+  let depth = 0;
+  let quote = "";
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote !== "") { if (ch === quote) quote = ""; continue; }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === "(") depth++;
+    else if (ch === ")") depth = Math.max(0, depth - 1);
+    else if (ch === ":" && depth === 0) return i;
+  }
+  return -1;
+}
+
 /** Whether a condition text holds: a declaration in parentheses, with and/or/not around it. */
 function supportsCondition(text: string): boolean {
   const t = text.trim();
@@ -3064,18 +3235,39 @@ function supportsCondition(text: string): boolean {
     for (const p of all) if (!supportsCondition(p)) return false;
     return true;
   }
-  if (t.startsWith("(") && t.endsWith(")")) {
-    const inner = t.slice(1, t.length - 1).trim();
-    const colon = inner.indexOf(":");
-    if (colon < 0) return supportsCondition(inner);
-    return supportsDeclaration(inner.slice(0, colon), inner.slice(colon + 1));
+  // A declaration sits in parentheses, and a colon outside any inner parentheses makes the text
+  // one: the value after it is read as written, so a font family like "Rock and Roll" keeps its
+  // word "and" as text rather than a condition. Without such a colon the text is a condition.
+  if (t.startsWith("(")) {
+    const inner = (t.endsWith(")") ? t.slice(1, t.length - 1) : t.slice(1)).trim();
+    const at = colonOutsideParens(inner);
+    if (at > 0) return supportsDeclaration(inner.slice(0, at), inner.slice(at + 1));
+    return supportsCondition(inner);
+  }
+  // `selector(<complex-selector>)` asks whether a selector parses here: a page detects
+  // :focus-visible and friends with it. The argument holds colons of its own, so this comes
+  // before the lone-declaration case below reads one as a property/value split. A comma at the
+  // top level of the argument makes it a list, which this function does not take (Chrome
+  // answers false for "selector(.a, #b)"), while a comma inside a functional pseudo-class
+  // such as :is() or :not() is part of that one selector.
+  const selFn = /^selector\s*\(/i.exec(t);
+  if (selFn !== null && t.endsWith(")")) {
+    const inner = t.slice(selFn[0].length, -1).trim();
+    if (inner === "") return false;
+    if (splitTopLevel(inner, ",").length > 1) return false;
+    // One selector, parsed without the forgiving item-dropping a style sheet does inside
+    // :is()/:where(): Chrome answers false for "selector(:is(:madeup-pseudo))".
+    setStrictListArguments(true);
+    try {
+      return parseSelector(inner) !== null;
+    } finally {
+      setStrictListArguments(false);
+    }
   }
   // A lone declaration needs no parentheses: CSS.supports("display: flex") asks the same
   // question as the two-argument form, as browsers answer it.
   const colon = t.indexOf(":");
   if (colon >= 0) return supportsDeclaration(t.slice(0, colon), t.slice(colon + 1));
-  // selector() asks whether a selector parses; the build-time parser isn't here, and no
-  // supported condition needs it.
   return false;
 }
 
