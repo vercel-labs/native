@@ -78,6 +78,9 @@ typedef struct {
 // filters regions of more than one size every frame must not re-make them every call.
 @property(nonatomic, strong) NSMutableArray *blurSets;
 @property(nonatomic, strong) id<MTLTexture> white;
+// A 1 by 1 transparent texture: the blur pipeline replaces the pixels it draws, so a quad of this
+// over a viewport clears just that region of a larger pool texture (mt_tex_clear_region_cb).
+@property(nonatomic, strong) id<MTLTexture> clearTex;
 // Untyped: a destroyed texture's slot holds NSNull, which a generic array would reject.
 @property(nonatomic, strong) NSMutableArray *textures;
 // The slots a destroyed texture freed, so a long-running window reuses them instead of growing
@@ -633,6 +636,8 @@ int mt_tex_blur(CompBackend *backend, id<MTLTexture> src, id<MTLTexture> tmp, id
     u.tint[0] = u.tint[1] = u.tint[2] = u.tint[3] = 1.0f;
     u.blur[0] = pass == 0 ? 0.0f : 1.0f;
     u.blur[1] = (float)taps;
+    u.blur[2] = (float)from.width;
+    u.blur[3] = (float)from.height;
     mt_blur_kernel(&u, sigma, taps);
     [enc setRenderPipelineState:pipeline];
     [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
@@ -651,7 +656,8 @@ int mt_tex_blur(CompBackend *backend, id<MTLTexture> src, id<MTLTexture> tmp, id
  * draw run before the blur). The kernel is the blur pipeline's own, built on first use.
  */
 int mt_tex_blur_cb(CompBackend *backend, id<MTLCommandBuffer> cb, id<MTLTexture> src,
-                   id<MTLTexture> tmp, id<MTLTexture> dst, double sigma, int taps) {
+                   id<MTLTexture> tmp, id<MTLTexture> dst, double sigma, int taps, int w,
+                   int h) {
   if (backend == NULL || cb == nil) return 0;
   MtBackend *m = (__bridge MtBackend *)backend->impl;
   if (m == nil || src == nil || tmp == nil || dst == nil) return 0;
@@ -660,16 +666,29 @@ int mt_tex_blur_cb(CompBackend *backend, id<MTLCommandBuffer> cb, id<MTLTexture>
   if (mt_blur_reach(sigma) > 128) return 0;
   if (taps < 0) taps = 0;
   if (taps > 128) taps = 128;
+  // A pooled texture may be larger than the group: the passes cover only its top-left w by h
+  // texels, so the work is the group's own extent, never the allocation's.
+  int vw = w > 0 ? w : (int)src.width, vh = h > 0 ? h : (int)src.height;
+  // The region must fit every texture the two passes touch.
+  int maxW = (int)src.width, maxH = (int)src.height;
+  if ((int)tmp.width < maxW) maxW = (int)tmp.width;
+  if ((int)tmp.height < maxH) maxH = (int)tmp.height;
+  if ((int)dst.width < maxW) maxW = (int)dst.width;
+  if ((int)dst.height < maxH) maxH = (int)dst.height;
+  if (vw > maxW) vw = maxW;
+  if (vh > maxH) vh = maxH;
+  if (vw <= 0 || vh <= 0) return 0;
   for (int pass = 0; pass < 2; pass++) {
     id<MTLTexture> from = pass == 0 ? src : tmp;
     id<MTLTexture> to = pass == 0 ? tmp : dst;
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
     rp.colorAttachments[0].texture = to;
-    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    // The quad covers the whole region, so the pass replaces it without a clear of the rest.
+    rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-    rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
     if (enc == nil) return 0;
+    [enc setViewport:(MTLViewport){0.0, 0.0, (double)vw, (double)vh, 0.0, 1.0}];
     MTUniforms u;
     memset(&u, 0, sizeof(u));
     u.m[0] = 1.0f;
@@ -677,14 +696,16 @@ int mt_tex_blur_cb(CompBackend *backend, id<MTLCommandBuffer> cb, id<MTLTexture>
     u.m[10] = 1.0f;
     u.m[15] = 1.0f;
     u.params[0] = 1.0f;
-    u.params[1] = (float)from.width;
-    u.params[2] = (float)from.height;
+    u.params[1] = (float)vw;
+    u.params[2] = (float)vh;
     u.params[3] = (float)sigma;
-    u.view[0] = (float)to.width;
-    u.view[1] = (float)to.height;
+    u.view[0] = (float)vw;
+    u.view[1] = (float)vh;
     u.tint[0] = u.tint[1] = u.tint[2] = u.tint[3] = 1.0f;
     u.blur[0] = pass == 0 ? 0.0f : 1.0f;
     u.blur[1] = (float)taps;
+    u.blur[2] = (float)from.width;
+    u.blur[3] = (float)from.height;
     mt_blur_kernel(&u, sigma, taps);
     [enc setRenderPipelineState:pipeline];
     [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
@@ -693,6 +714,64 @@ int mt_tex_blur_cb(CompBackend *backend, id<MTLCommandBuffer> cb, id<MTLTexture>
     [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
     [enc endEncoding];
   }
+  return 1;
+}
+
+int mt_tex_clear_region_cb(CompBackend *backend, id<MTLCommandBuffer> cb, id<MTLTexture> tex,
+                           int w, int h) {
+  if (backend == NULL || cb == nil || tex == nil) return 0;
+  MtBackend *m = (__bridge MtBackend *)backend->impl;
+  if (m == nil) return 0;
+  id<MTLRenderPipelineState> pipeline = mt_pipeline_named(m, "blur");
+  if (pipeline == nil) return 0;
+  if (w <= 0 || h <= 0) return 0;
+  if (w > (int)tex.width) w = (int)tex.width;
+  if (h > (int)tex.height) h = (int)tex.height;
+  if (m.clearTex == nil) {
+    MTLTextureDescriptor *td =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                           width:1
+                                                          height:1
+                                                       mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead;
+    td.storageMode = MTLStorageModeShared;
+    m.clearTex = [m.device newTextureWithDescriptor:td];
+    if (m.clearTex == nil) return 0;
+    const uint32_t zero = 0;
+    [m.clearTex replaceRegion:MTLRegionMake2D(0, 0, 1, 1)
+                  mipmapLevel:0
+                    withBytes:&zero
+                  bytesPerRow:4];
+  }
+  MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+  rp.colorAttachments[0].texture = tex;
+  rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+  rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+  id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+  if (enc == nil) return 0;
+  [enc setViewport:(MTLViewport){0.0, 0.0, (double)w, (double)h, 0.0, 1.0}];
+  MTUniforms u;
+  memset(&u, 0, sizeof(u));
+  u.m[0] = 1.0f;
+  u.m[5] = 1.0f;
+  u.m[10] = 1.0f;
+  u.m[15] = 1.0f;
+  u.params[0] = 1.0f;
+  u.params[1] = (float)w;
+  u.params[2] = (float)h;
+  u.view[0] = (float)w;
+  u.view[1] = (float)h;
+  u.tint[0] = u.tint[1] = u.tint[2] = u.tint[3] = 1.0f;
+  u.blur[0] = 0.0f;
+  u.blur[1] = 0.0f; // no taps: the pass returns its sample, and the source is transparent
+  u.blur[2] = (float)w;
+  u.blur[3] = (float)h;
+  [enc setRenderPipelineState:pipeline];
+  [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
+  [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+  [enc setFragmentTexture:m.clearTex atIndex:0];
+  [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+  [enc endEncoding];
   return 1;
 }
 
@@ -809,6 +888,8 @@ static int mt_encode_blur(id<MTLCommandBuffer> cb, id<MTLTexture> from, id<MTLTe
   u.tint[0] = u.tint[1] = u.tint[2] = u.tint[3] = 1.0f;
   u.blur[0] = vertical ? 1.0f : 0.0f;
   u.blur[1] = (float)taps; // zero for an axis with no blur: the pass copies its input
+  u.blur[2] = (float)from.width; // the whole staged texture is the pass's region
+  u.blur[3] = (float)from.height;
   mt_blur_kernel(&u, sigma, taps);
   [enc setRenderPipelineState:pipeline];
   [enc setVertexBytes:&u length:sizeof(u) atIndex:0];

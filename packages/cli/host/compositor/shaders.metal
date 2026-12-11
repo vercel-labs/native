@@ -68,17 +68,22 @@ fragment float4 quad_mask_fragment(VOut in [[stage_in]], texture2d<float> conten
 fragment float4 blur_fragment(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]],
                               constant Uniforms &u [[buffer(0)]]) {
   constexpr sampler lin(coord::normalized, filter::linear, address::clamp_to_edge);
-  float2 texel = float2(1.0f / max(u.params.y, 1.0f), 1.0f / max(u.params.z, 1.0f));
+  // `params.y/z` is the region the quad covers and `blur.z/w` the texture it samples: a pass over
+  // a pooled scratch texture larger than the group covers only the group's top-left extent, so
+  // its uv is that extent over the texture's own size. Both are equal for a whole-texture pass.
+  float2 srcSize = float2(max(u.blur.z, 1.0f), max(u.blur.w, 1.0f));
+  float2 uv = in.uv * float2(u.params.y / srcSize.x, u.params.z / srcSize.y);
+  float2 texel = float2(1.0f / srcSize.x, 1.0f / srcSize.y);
   float2 dir = float2(1.0f - u.blur.x, u.blur.x);
   int taps = (int)u.blur.y;
-  if (taps < 1) return tex.sample(lin, in.uv);
+  if (taps < 1) return tex.sample(lin, uv);
   // The kernel is symmetric and comes from the host: one fetch per tap either side, weighted.
-  float4 sum = tex.sample(lin, in.uv) * u.w[0];
+  float4 sum = tex.sample(lin, uv) * u.w[0];
   float wsum = u.w[0];
   for (int i = 1; i <= taps; i++) {
     float w = u.w[i];
-    sum += tex.sample(lin, in.uv + dir * texel * float(i)) * w;
-    sum += tex.sample(lin, in.uv - dir * texel * float(i)) * w;
+    sum += tex.sample(lin, uv + dir * texel * float(i)) * w;
+    sum += tex.sample(lin, uv - dir * texel * float(i)) * w;
     wsum += 2.0f * w;
   }
   return sum / wsum;

@@ -119,6 +119,10 @@ typedef struct {
   int lastWidth, lastHeight;
   int lastStatsDraws, lastStatsInstances, lastStatsFallbacks, lastStatsTracked;
   int lastStatsGroups;
+  // Pixels the frame's scratch passes covered: each group layer's clear and content, and both
+  // blur passes, counted at the group's own extent (not the pooled texture's allocation). A test
+  // reads it to prove a small group beside a large one does small work.
+  uint64_t lastStatsPassPixels;
   double lastCpuMs;
   BOOL frameOpen;
   BOOL lastOffscreen;
@@ -435,6 +439,7 @@ int gpu_metal_begin_frame(GpuMetal *m) {
   m->lastStatsFallbacks = 0;
   m->lastStatsTracked = 0;
   m->lastStatsGroups = 0;
+  m->lastStatsPassPixels = 0;
   m->lastCommandBuffer = nil;
   m->lastOffscreen = NO;
   m->lastCpuMs = 0;
@@ -611,7 +616,7 @@ static int gpu_encode_draws(ScenePass *p, const GpuScene *scene, id<MTLBuffer> t
                             NSUInteger xformOff, NSUInteger clipOff, NSUInteger stopOff);
 static int gpu_encode_scene(GpuMetal *m, id<MTLCommandBuffer> cb, const GpuScene *scene,
                             id<MTLTexture> tex, int w, int h, int viewW, int viewH, int depth,
-                            MTLClearColor clear);
+                            MTLClearColor clear, int clearFirst);
 static int gpu_render_scene_masks(GpuMetal *m, id<MTLCommandBuffer> cb, const GpuScene *scene,
                                   int depth);
 
@@ -769,10 +774,21 @@ static id<MTLTexture> gpu_render_effect(GpuMetal *m, id<MTLCommandBuffer> cb, co
   if (lw > 8192 || lh > 8192) return nil;
   id<MTLTexture> a = gpu_scratch(m, depth, 0, lw, lh);
   if (a == nil) return nil;
+  // The pooled texture can be larger than this group (a smaller sibling reuses the large one a
+  // previous group left). Every pass then covers only the group's own lw by lh extent: the clear,
+  // the content and both blur passes. Clearing the allocation instead would let modest markup
+  // drive work proportional to the pooled size for every sibling, inside the memory budget.
+  int pooled = (int)a.width > lw || (int)a.height > lh;
+  m->lastStatsPassPixels += (uint64_t)lw * (uint64_t)lh;
+  if (pooled) {
+    m->lastStatsPassPixels += (uint64_t)lw * (uint64_t)lh;
+    if (!mt_tex_clear_region_cb(m->backend, cb, a, lw, lh)) return nil;
+  }
   // The group's content is laid out for this layer's size (the builder scaled it by 1/k), with
-  // the padding at its origin; only the group's box is sampled back.
-  if (!gpu_encode_scene(m, cb, es, a, lw, lh, lw, lh, depth + 1,
-                        MTLClearColorMake(0.0, 0.0, 0.0, 0.0))) {
+  // the padding at its origin; only the group's box is sampled back. A pooled texture was just
+  // cleared over the group's extent, so the pass loads instead of clearing the allocation.
+  if (!gpu_encode_scene(m, cb, es, a, lw, lh, lw, lh, depth + 1, MTLClearColorMake(0.0, 0.0, 0.0, 0.0),
+                        pooled ? 0 : 1)) {
     return nil;
   }
   if (reach > 0) {
@@ -781,8 +797,12 @@ static id<MTLTexture> gpu_render_effect(GpuMetal *m, id<MTLCommandBuffer> cb, co
     double blurSigma = sigma / (double)k;
     int taps = (int)ceil(3.0 * blurSigma);
     if (taps > 128) taps = 128;
-    if (!mt_tex_blur_cb(m->backend, cb, a, tmp, a, blurSigma, taps)) return nil;
+    m->lastStatsPassPixels += 2u * (uint64_t)lw * (uint64_t)lh;
+    if (!mt_tex_blur_cb(m->backend, cb, a, tmp, a, blurSigma, taps, lw, lh)) return nil;
   }
+  // The composite samples normalized coordinates over the allocation: the group's box sits at
+  // texels reach..reach+cw of the top-left lw by lh extent, so the extent the UVs divide by is
+  // the texture's own size, not the group's.
   *outW = (int)a.width;
   *outH = (int)a.height;
   *outReach = (double)reach / (double)k;
@@ -814,11 +834,11 @@ static int gpu_render_scene_masks(GpuMetal *m, id<MTLCommandBuffer> cb, const Gp
     // Each side renders its own groups and masks first, so a group inside the mask composites its
     // texture instead of drawing nothing.
     if (!gpu_encode_scene(m, cb, ms, mtex, gw, gh, gw, gh, depth + 1,
-                          MTLClearColorMake(0.0, 0.0, 0.0, 0.0))) {
+                          MTLClearColorMake(0.0, 0.0, 0.0, 0.0), 1)) {
       return 0;
     }
     if (!gpu_encode_scene(m, cb, cs, ctex, gw, gh, gw, gh, depth + 1,
-                          MTLClearColorMake(0.0, 0.0, 0.0, 0.0))) {
+                          MTLClearColorMake(0.0, 0.0, 0.0, 0.0), 1)) {
       return 0;
     }
     [m->maskMaskTex replaceObjectAtIndex:base + (NSUInteger)i withObject:mtex];
@@ -831,7 +851,7 @@ static int gpu_render_scene_masks(GpuMetal *m, id<MTLCommandBuffer> cb, const Gp
  *  layer has to be rendered in between) of its draw list. */
 static int gpu_encode_scene(GpuMetal *m, id<MTLCommandBuffer> cb, const GpuScene *scene,
                             id<MTLTexture> tex, int w, int h, int viewW, int viewH, int depth,
-                            MTLClearColor clear) {
+                            MTLClearColor clear, int clearFirst) {
   if (m == NULL || cb == nil || scene == NULL || tex == nil) return 0;
   if (!gpu_render_scene_masks(m, cb, scene, depth)) return 0;
   NSUInteger xformOff = 0, clipOff = 0, stopOff = 0;
@@ -848,7 +868,8 @@ static int gpu_encode_scene(GpuMetal *m, id<MTLCommandBuffer> cb, const GpuScene
   p.clear = clear;
   p.depth = depth;
   p.enc = nil;
-  if (!scene_pass_open(&p, 1)) return 0;
+  // A pooled texture the caller already cleared over its active extent loads instead.
+  if (!scene_pass_open(&p, clearFirst)) return 0;
   int n = gpu_encode_draws(&p, scene, tb, xformOff, clipOff, stopOff);
   scene_pass_close(&p);
   if (n >= 0) m->lastStatsInstances = n;
@@ -1284,7 +1305,7 @@ int gpu_metal_draw_scene(GpuMetal *m, const GpuScene *scene, int target, int pw,
     if (gpu_mask_render(m, cb, mask, sh, x)) m->lastStatsDraws++;
   }
 
-  if (!gpu_encode_scene(m, cb, scene, tex, pw, ph, pw, ph, 0, clear)) return 0;
+  if (!gpu_encode_scene(m, cb, scene, tex, pw, ph, pw, ph, 0, clear, 1)) return 0;
   __block dispatch_semaphore_t sem = m->inFlight;
   [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
     (void)done;
@@ -1329,9 +1350,10 @@ int gpu_metal_end_frame(GpuMetal *m) {
     if (cb != nil && cb.GPUStartTime > 0 && cb.GPUEndTime >= cb.GPUStartTime) {
       gpuMs = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
     }
-    fprintf(stderr, "native: gpu_raster: draws=%d instances=%d fallbacks=%d tracked=%d atlas_pages=%d groups=%d cpu_ms=%.2f gpu_ms=%.2f pool_kb=%zu\n",
+    fprintf(stderr, "native: gpu_raster: draws=%d instances=%d fallbacks=%d tracked=%d atlas_pages=%d groups=%d cpu_ms=%.2f gpu_ms=%.2f pool_kb=%zu scratch_px=%llu\n",
             m->lastStatsDraws, m->lastStatsInstances, m->lastStatsFallbacks, m->lastStatsTracked,
-            m->atlasPages, m->lastStatsGroups, m->lastCpuMs, gpuMs, m->scratchBytes / 1024u);
+            m->atlasPages, m->lastStatsGroups, m->lastCpuMs, gpuMs, m->scratchBytes / 1024u,
+            (unsigned long long)m->lastStatsPassPixels);
   }
   return 1;
 }
