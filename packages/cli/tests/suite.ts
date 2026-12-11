@@ -81,6 +81,7 @@ export const FAST_TESTS: ReadonlySet<string> = new Set([
   "refresh-schedule.ts",
   "release-target.ts",
   "rendered-rules.ts",
+  "rollout-server.ts",
   "scripts-names.ts",
   "selector-parse-depth.ts",
   "selector-scan-depth.ts",
