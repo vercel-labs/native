@@ -4894,6 +4894,8 @@ function prepareRuntimeBoxes(el: Element): RuntimeMatch[] {
       if (sel.pseudo !== P.PE_NONE) continue;
       if (!sheetSubjectFits(el, sel, root)) continue;
       states |= compoundStates(sel);
+      // :host(...) keeps the argument's conditions (and its states) in hostArg.
+      if (sel.hostArg !== undefined) states |= compoundStates(sel.hostArg);
       for (const link of sel.chain) states |= compoundStates(link);
     }
   }
