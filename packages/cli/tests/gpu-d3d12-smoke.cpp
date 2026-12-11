@@ -372,6 +372,33 @@ int main(int argc, char **argv) {
   if (reused_slot >= 0) gpu_d3d12_texture_destroy(reused_slot);
   for (int i = 1; i < made; i++) gpu_d3d12_texture_destroy(ids[i]);
 
+  // The fallback span cache: two spans that cannot share the budget, and the first one is in use
+  // by this frame. It must not be evicted to make room for the second: the frame would sample a
+  // texture that now holds another span's picture, so the second upload is refused instead.
+  _putenv_s("NATIVE_GPU_FALLBACK_BUDGET", "200000");
+  {
+    GpuRasterDevice *dev = gpu_d3d12_raster_device();
+    check("the D3D12 raster device exists", dev != NULL && dev->ops != NULL);
+    if (dev != NULL && dev->ops != NULL) {
+      unsigned char *span = (unsigned char *)std::malloc(200 * 200 * 4);
+      if (span != NULL) std::memset(span, 255, 200 * 200 * 4);
+      int began = span != NULL ? dev->ops->begin_frame(dev->impl) : 0;
+      int first = -1, second = -1, kept = -1;
+      if (began) {
+        first = dev->ops->fallback_texture(dev->impl, 0x1111u, span, 200, 200, 0, 0);
+        second = dev->ops->fallback_texture(dev->impl, 0x2222u, span, 200, 200, 0, 0);
+        int x = 0, y = 0, w = 0, h = 0;
+        kept = dev->ops->fallback_lookup(dev->impl, 0x1111u, &x, &y, &w, &h);
+        dev->ops->fallback_end_frame(dev->impl);
+        dev->ops->cancel_frame(dev->impl);
+      }
+      check("a span this frame uses survives a later span that does not fit",
+            began && first >= 0 && second < 0 && kept == first);
+      std::free(span);
+    }
+  }
+  _putenv_s("NATIVE_GPU_FALLBACK_BUDGET", "");
+
   // A real HWND's flip-model chain: attach, clear three frames, present, resize, retarget.
   WNDCLASSEXW window_class;
   std::memset(&window_class, 0, sizeof(window_class));

@@ -5251,6 +5251,9 @@ static int win_gpu_image_texture(void *ctx, int image_id, int *w, int *h) {
   return img->gpu_tex;
 }
 
+static int win_gpu_fallback_raster(void *ctx, GpuScene *s, GpuRasterDevice *dev,
+                                   const CompWalkChunk *c, int pw, int ph);
+
 static GpuHostHooks g_win_gpu_hooks = {
   NULL,
   NULL, // the compositor backend, when a frame starts
@@ -5260,8 +5263,8 @@ static GpuHostHooks g_win_gpu_hooks = {
   NULL, // canvas_texture
   NULL, // video_texture
   NULL, // ink_box
-  NULL, // fallback_raster_batch: a chunk the scene cannot lower keeps the host's replay
-  NULL, // fallback_flush
+  win_gpu_fallback_raster,
+  NULL, // fallback_flush: the span is rastered and uploaded in place
   NULL, // fallback_cancel
 };
 
@@ -5338,8 +5341,9 @@ static int win_gpu_present(void) {
     return 0;
   }
   if (gpu_raster_stats()) {
-    fprintf(stderr, "native: gpu_raster: draws=%d instances=%d fallbacks=%d\n",
-            g_win_scene.draw_count, g_win_scene.draw_count, g_win_scene.fallback_count);
+    fprintf(stderr, "native: gpu_raster: draws=%d instances=%d fallbacks=%d fallback_uploads=%lu\n",
+            g_win_scene.draw_count, g_win_scene.draw_count, g_win_scene.fallback_count,
+            gpu_d3d12_fallback_uploads());
   }
   return 1;
 }
@@ -5724,6 +5728,98 @@ static void comp_tex_give(int tex, int w, int h) {
   g_comp_spare[g_comp_spares].w = w;
   g_comp_spare[g_comp_spares].h = h;
   g_comp_spares++;
+}
+
+/** Makes sure the host's Direct2D compositor pieces exist, for a fallback span's raster. The GPU
+ *  window path never creates them for the window itself. */
+static int win_comp_ready(void) {
+  if (!ensure_device() || g_d2d == NULL) return 0;
+  if (g_comp == NULL) g_comp = comp_d3d11_backend(g_d3d);
+  if (g_comp == NULL || g_d2d_device == NULL) return 0;
+  if (g_comp_dc == NULL) {
+    if (FAILED(g_d2d_device->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &g_comp_dc)) ||
+        g_comp_dc == NULL)
+      return 0;
+  }
+  return 1;
+}
+
+/** Copies a compositor texture's premultiplied BGRA pixels to memory, rows packed. */
+static unsigned char *win_comp_read_span(int tex, int w, int h, int *stride_out) {
+  ID2D1Bitmap1 *bitmap = comp_bitmap_for(tex);
+  if (bitmap == NULL) return NULL;
+  D2D1_BITMAP_PROPERTIES1 cpu_props = D2D1::BitmapProperties1(
+      (D2D1_BITMAP_OPTIONS)(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW),
+      D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
+  ID2D1Bitmap1 *cpu = NULL;
+  unsigned char *out = NULL;
+  if (SUCCEEDED(g_d2d->CreateBitmap(D2D1::SizeU((UINT32)w, (UINT32)h), NULL, 0, &cpu_props, &cpu)) &&
+      cpu != NULL) {
+    D2D1_MAPPED_RECT mapped = {0};
+    if (SUCCEEDED(cpu->CopyFromBitmap(NULL, bitmap, NULL)) &&
+        SUCCEEDED(cpu->Map(D2D1_MAP_OPTIONS_READ, &mapped))) {
+      size_t pitch = (size_t)w * 4u;
+      out = (unsigned char *)malloc(pitch * (size_t)h);
+      if (out != NULL) {
+        for (int y = 0; y < h; y++) memcpy(out + (size_t)y * pitch, mapped.bits + (size_t)y * mapped.pitch, pitch);
+        *stride_out = (int)pitch;
+      }
+      cpu->Unmap();
+    }
+    cpu->Release();
+  }
+  bitmap->Release();
+  return out;
+}
+
+/** A chunk the scene could not lower: raster its commands with the host's own paint into a
+ *  texture the cache keeps, then place it as an image quad where the chunk paints. The pixels
+ *  carry the chunk's transform and clips, so the quad applies only the chunk's alpha. */
+static int win_gpu_fallback_raster(void *ctx, GpuScene *s, GpuRasterDevice *dev,
+                                   const CompWalkChunk *c, int pw, int ph) {
+  (void)ctx;
+  if (s == NULL || dev == NULL || c == NULL) return 0;
+  CompRect region = chunk_region(c, pw, ph);
+  if (region.w <= 0 || region.h <= 0) return 1; // the chunk paints nothing
+  uint64_t key = chunk_key(c, 0, region, NULL, 0);
+  if (key == 0) return 0;
+  // The raster bakes the chunk's translation. A span clamped to the frame keeps the same region
+  // while it scrolls, and chunk_key only sees that translation's fraction, so mix the whole
+  // translation in: an integer scroll changes the pixels and must change the key.
+  key = comp_mix(key, (uint64_t)(int64_t)llround(c->m.m[12]));
+  key = comp_mix(key, (uint64_t)(int64_t)llround(c->m.m[13]));
+  int x = 0, y = 0, w = 0, h = 0;
+  int tex = dev->ops->fallback_lookup(dev->impl, key, &x, &y, &w, &h);
+  if (tex < 0) {
+    if (!win_comp_ready()) return 0;
+    int tmp = comp_tex_take(region.w, region.h);
+    if (tmp < 0) return 0;
+    if (!comp_raster_chunk(c, region, tmp, 0)) {
+      comp_tex_give(tmp, region.w, region.h);
+      return 0;
+    }
+    int stride = 0;
+    unsigned char *pixels = win_comp_read_span(tmp, region.w, region.h, &stride);
+    comp_tex_give(tmp, region.w, region.h);
+    if (pixels == NULL) return 0;
+    // Direct2D's premultiplied BGRA to the premultiplied RGBA the upload takes.
+    for (size_t k = 0; k + 3 < (size_t)stride * (size_t)region.h; k += 4) {
+      unsigned char b = pixels[k];
+      pixels[k] = pixels[k + 2];
+      pixels[k + 2] = b;
+    }
+    tex = dev->ops->fallback_texture(dev->impl, key, pixels, region.w, region.h, region.x,
+                                     region.y);
+    free(pixels);
+    if (tex < 0) return 0;
+    x = region.x;
+    y = region.y;
+    w = region.w;
+    h = region.h;
+  }
+  if (!gpu_scene_place_image(s, x, y, w, h, tex, c->alpha)) return 0;
+  gpu_scene_note_fallback_span(s, c, key, region);
+  return 1;
 }
 
 /** Drops every retained chunk texture. */
@@ -6678,10 +6774,19 @@ static int win_gpu_snapshot(const char *name, int pw, int ph, double scale) {
   if (!gpu_d3d12_init() || !gpu_d3d12_ready()) return 0;
   int target = gpu_d3d12_offscreen_create(pw, ph);
   if (target < 0) return 0;
+  // Fallback spans raster through the compositor's paint, which reads the view at this scale.
+  double saved_scale = g_scale, saved_w = g_view_w, saved_h = g_view_h;
+  g_scale = scale;
+  g_view_w = (double)pw / scale;
+  g_view_h = (double)ph / scale;
   int ok = win_gpu_raster_frame(target, scale, pw, ph);
+  g_scale = saved_scale;
+  g_view_w = saved_w;
+  g_view_h = saved_h;
   if (gpu_raster_stats() && ok) {
-    fprintf(stderr, "native: gpu_raster: draws=%d instances=%d fallbacks=%d\n",
-            g_win_scene.draw_count, g_win_scene.draw_count, g_win_scene.fallback_count);
+    fprintf(stderr, "native: gpu_raster: draws=%d instances=%d fallbacks=%d fallback_uploads=%lu\n",
+            g_win_scene.draw_count, g_win_scene.draw_count, g_win_scene.fallback_count,
+            gpu_d3d12_fallback_uploads());
   }
   uint8_t *rgba = NULL;
   if (ok) {
