@@ -40,6 +40,10 @@ int gpu_metal_draw_scene(GpuMetal *m, const GpuScene *scene, int target, int pw,
 /** Draw the next scene into this presenter stage texture (a void * to an id<MTLTexture>) instead
  *  of a drawable or a backend texture id: the picture the window presents without a copy. */
 void gpu_metal_set_stage_texture(GpuMetal *m, void *texture);
+/** Draws a built scene into the stage texture, keeping its picture and drawing only inside each
+ *  device-space rectangle: the patch of a damaged frame, without a CPU raster. */
+int gpu_metal_draw_scene_damaged(GpuMetal *m, const GpuScene *scene, const int *rects, int count,
+                                 int pw, int ph);
 /** Commits the frame; for a drawable target this presents it. */
 int gpu_metal_end_frame(GpuMetal *m);
 /** Releases the frame's ring slot after a draw that never committed (a failed allocation). */
