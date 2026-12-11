@@ -41,7 +41,7 @@ import { hostFileRead, hostSetTitle, hostVideoCanPlay, hostWindowFullscreen, hos
 import { queryEditCommandState, runEditCommand, supportsEditCommand } from "./editing.ts";
 import { followLinkHook } from "./link-hook.ts";
 import { dataTransferItemsFactory, downloadHandler, fileInputHooks } from "./feature-hooks.ts";
-import { FEATURE_DROP_FILES, FEATURE_FILE_INPUT } from "@native/features";
+import { FEATURE_DOWNLOAD, FEATURE_DROP_FILES, FEATURE_FILE_INPUT } from "@native/features";
 import type { FileList } from "./file-list.ts";
 import { runCommandHook } from "./command-hook.ts";
 import { ROW_GROUP, ROW_OPTION, closeSelectPopup, openSelectPopup, selectPopupSerial } from "./select-popup.ts";
@@ -8563,8 +8563,9 @@ export function runClickDefault(target: Node, user: boolean = false): void {
   if (link !== null && link.hasAttribute("href")) {
     // A link with a download attribute saves its target instead of navigating: the Save dialog
     // opens with the name the attribute gives (or the server's, or the URL's own). The handler is
-    // installed only when the page can use it (runtime/install-file-input.ts).
-    if (FEATURE_FILE_INPUT) {
+    // installed only when the page can use it (runtime/install-file-input.ts); a build without
+    // it has no handler and follows the link, while a download-only app still saves.
+    if (FEATURE_DOWNLOAD) {
       const download = downloadHandler();
       if (download !== null && link.hasAttribute("download")) {
         download(link);

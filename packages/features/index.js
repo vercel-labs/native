@@ -4,3 +4,4 @@
 // packages/cli/compiler/features.ts), where the decisions come from the page and its sources.
 export const FEATURE_FILE_INPUT = true;
 export const FEATURE_DROP_FILES = true;
+export const FEATURE_DOWNLOAD = true;
