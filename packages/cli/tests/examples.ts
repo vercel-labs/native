@@ -362,6 +362,13 @@ const EXAMPLES: { [name: string]: Example } = {
     steps: "frame 0 | frame 16 | print #sorted | frame 1000 | frame 1900 | frame 1920 | print #sorted | print #progress",
     want: ["29 sorted", "30 sorted", "30 / 38"],
   },
+  strike: {
+    open: "frame 0 | frame 16",
+    // The feed runs on the frame clock once the canvas font has loaded: the clock in the title bar
+    // ticks and the last price follows the large buy 900 ms in.
+    steps: "frame 0 | wait 100 | frame 16 | print #clock | frame 900 | frame 1300 | frame 1316 | print #clock | print #last",
+    want: ["14:32:47", "14:32:48", "3,483.01"],
+  },
 };
 
 const APP = "../../examples";

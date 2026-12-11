@@ -29,7 +29,8 @@
     "dialogs": "Dialogs, menus and popovers",
     "links": "Links and navigation",
     "scroll-linked": "Page scroll driving scene or layout state",
-    "fonts": "Bundled @font-face fonts and variable font weights"
+    "fonts": "Bundled @font-face fonts and variable font weights",
+    "realtime": "A live feed that updates the DOM and several canvases every frame"
   },
   "examples": {
     "article": [
@@ -245,6 +246,14 @@
       "animation",
       "compositing",
       "svg",
+      "components",
+      "framework"
+    ],
+    "strike": [
+      "realtime",
+      "canvas2d",
+      "animation",
+      "text",
       "components",
       "framework"
     ]
