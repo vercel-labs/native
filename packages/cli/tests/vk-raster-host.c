@@ -14,15 +14,23 @@ void host_fill_rect(double x, double y, double w, double h, double radius, uint3
 void host_text(const uint8_t *s, size_t n, double x, double y, double line_height, double size,
                double weight, uint32_t color, double letter, double word, uint32_t emphasis,
                uint32_t emphasis_color);
-int32_t host_snapshot_composited(const uint8_t *path, size_t path_len, double width, double height,
-                                 double scale);
-
+void host_fill_round_rect(double x, double y, double w, double h, double tlx, double tly,
+                          double trx, double try_, double brx, double bry, double blx, double bly,
+                          uint32_t color);
+void host_fill_round_ring(double x, double y, double w, double h, double tlx, double tly,
+                          double trx, double try_, double brx, double bry, double blx, double bly,
+                          double line_width, uint32_t color);
+void host_shadow_outer(double x, double y, double w, double h, double tlx, double tly, double trx,
+                       double try_, double brx, double bry, double blx, double bly, double dx,
+                       double dy, double blur, double spread, uint32_t color);
 void host_clip_push(int32_t serial, int32_t pkind, double x, double y, double w, double h,
                     double radius);
 void host_clip_pop(void);
+int32_t host_snapshot_composited(const uint8_t *path, size_t path_len, double width, double height,
+                                 double scale);
 
 int main(int argc, char **argv) {
-  if (argc < 4) return 2;
+  if (argc < 6) return 2;
   const uint8_t title[] = "vk raster";
   host_open(32, 24, title, sizeof(title) - 1);
 
@@ -47,14 +55,33 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  // Frame three: text inside an inherited overflow clip. The text is a fallback raster, and that
+  // Frame three: shapes — a rounded rect and a rounded border ring.
+  host_begin(0x203040ffu);
+  host_fill_round_rect(4, 4, 14, 12, 6, 6, 6, 6, 6, 6, 6, 6, 0x3b82f6ffu);
+  host_fill_round_ring(6, 4, 20, 15, 5, 5, 5, 5, 5, 5, 5, 5, 2.0, 0xef4444ffu);
+  if (!host_snapshot_composited((const uint8_t *)argv[3], strlen(argv[3]), 32, 24, 1.0)) {
+    fprintf(stderr, "shapes snapshot failed\n");
+    return 1;
+  }
+
+  // Frame four: box shadows — a hard one and a blurred one.
+  host_begin(0x203040ffu);
+  host_fill_rect(6, 6, 10, 8, 0, 0xffffffffu);
+  host_shadow_outer(6, 6, 10, 8, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 0, 0, 0x00000080u);
+  host_shadow_outer(18, 6, 10, 8, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 4, 0, 0x00000060u);
+  if (!host_snapshot_composited((const uint8_t *)argv[4], strlen(argv[4]), 32, 24, 1.0)) {
+    fprintf(stderr, "shadow snapshot failed\n");
+    return 1;
+  }
+
+  // Frame five: text inside an inherited overflow clip. The text is a fallback raster, and that
   // raster must be cut by the clip: the line starts at x=4 but the clip begins at x=12.
   host_begin(0x203040ffu);
   host_clip_push(1, 0, 12, 2, 14, 12, 0);
   const uint8_t clipped[] = "Cl";
   host_text(clipped, sizeof(clipped) - 1, 4, 2, 12, 10, 400, 0xffffffffu, 0, 0, 0, 0);
   host_clip_pop();
-  if (!host_snapshot_composited((const uint8_t *)argv[3], strlen(argv[3]), 32, 24, 1.0)) {
+  if (!host_snapshot_composited((const uint8_t *)argv[5], strlen(argv[5]), 32, 24, 1.0)) {
     fprintf(stderr, "clip snapshot failed\n");
     return 1;
   }

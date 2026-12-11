@@ -68,6 +68,7 @@ function run(label: string, gpu: boolean): { status: number | null; stdout: stri
     env.VK_ICD_FILENAMES = icd;
   }
   return spawnSync(bin, [join(dir, `${label}-fills.rgba`), join(dir, `${label}-text.rgba`),
+                         join(dir, `${label}-shapes.rgba`), join(dir, `${label}-shadows.rgba`),
                          join(dir, `${label}-clip.rgba`)],
                    { encoding: "utf8", env, timeout: 60000 });
 }
@@ -86,20 +87,62 @@ if (build.status === 0) {
   for (const m of gpu.stderr.matchAll(/gpu_raster: draws=(\d+) instances=(\d+) fallbacks=(\d+)/g)) {
     frames.push([m[1], m[2], m[3]]);
   }
-  ok("the GPU run reports every frame", frames.length === 3, `${frames.length} counter lines`);
-  if (frames.length === 3) {
-    ok("the fills frame is drawn as quads with no fallback",
-       Number(frames[0][0]) > 0 && Number(frames[0][2]) === 0, frames[0].join("/"));
-    ok("the text frame draws from the fallback cache",
-       Number(frames[1][0]) > 0 && Number(frames[1][2]) === 1, frames[1].join("/"));
-    ok("the clipped text frame draws from the fallback cache",
-       Number(frames[2][0]) > 0 && Number(frames[2][2]) === 1, frames[2].join("/"));
+  ok("the GPU run reports every frame", frames.length === 5, `${frames.length} counter lines`);
+  if (frames.length === 5) {
+    const want = [["the fills frame is drawn as quads with no fallback", 0, 0],
+                  ["the text frame draws from the fallback cache", 0, 1],
+                  ["the shapes frame is drawn as quads with no fallback", 0, 0],
+                  ["the shadows frame is drawn as shadow instances with no fallback", 0, 0],
+                  ["the clipped text frame draws from the fallback cache", 0, 1]];
+    want.forEach(([name, drawn, fallbacks], i) => {
+      ok(name as string, Number(frames[i][0]) > 0 && Number(frames[i][2]) === Number(fallbacks),
+         frames[i].join("/"));
+    });
   }
-  for (const name of ["fills", "text", "clip"]) {
+  for (const name of ["fills", "text", "shapes", "shadows", "clip"]) {
     const a = join(dir, `cairo-${name}.rgba`);
     const b = join(dir, `gpu-${name}.rgba`);
     const same = existsSync(a) && existsSync(b) && readFileSync(a).equals(readFileSync(b));
-    ok(`the GPU ${name} picture matches the Cairo replay byte for byte`, same, `${a} / ${b}`);
+    let delta = 0;
+    let differing = 0;
+    const x = existsSync(a) ? readFileSync(a) : Buffer.alloc(0);
+    const y = existsSync(b) ? readFileSync(b) : Buffer.alloc(0);
+    for (let i = 0; i < Math.min(x.length, y.length); i += 4) {
+      let px = 0;
+      for (let c = 0; c < 4; c++) {
+        const d = Math.abs(x[i + c] - y[i + c]);
+        px = Math.max(px, d);
+        delta = Math.max(delta, d);
+      }
+      if (px > 0) differing++;
+    }
+    const total = Math.min(x.length, y.length) / 4;
+    const fraction = total > 0 ? differing / total : 1;
+    // A rounded corner is where the two rasterisers' coverage models differ (the shader measures
+    // distance to the arc, the Cairo replay flattens it), and a blurred shadow is a Gaussian both
+    // sides approximate; away from those every frame is exact.
+    if (name === "fills" || name === "text" || name === "clip") {
+      ok(`the GPU ${name} picture matches the Cairo replay byte for byte`, same,
+         `max channel delta ${delta}`);
+    } else if (name === "shapes") {
+      let sum = 0;
+      let n = 0;
+      for (let i = 0; i < Math.min(x.length, y.length); i += 4) {
+        let px = 0;
+        for (let c = 0; c < 4; c++) px = Math.max(px, Math.abs(x[i + c] - y[i + c]));
+        sum += px;
+        n++;
+      }
+      const mean = n > 0 ? sum / n : 255;
+      // A rounded corner is where the coverage models differ: the shader measures distance to the
+      // arc, the Cairo replay flattens it. Everywhere else the frame is exact.
+      ok("the GPU shapes picture matches the Cairo replay (corner AA within 16/255, mean under 1.5)",
+         delta <= 16 && mean < 1.5,
+         `max channel delta ${delta}, mean ${mean.toFixed(2)}, differing ${(fraction * 100).toFixed(1)}%`);
+    } else {
+      ok("the GPU shadows picture matches the Cairo replay within two steps", delta <= 2,
+         `max channel delta ${delta}`);
+    }
   }
 }
 
