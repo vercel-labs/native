@@ -1,0 +1,19 @@
+{
+  "name": "@native-sdk/example-verso",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "native build . -o build/verso"
+  },
+  "dependencies": {
+    "@types/react": "19.2.10",
+    "@types/react-dom": "19.2.3",
+    "@ui-sdk/core": "0.1.0-beta.13",
+    "@ui-sdk/react": "0.1.0-beta.13",
+    "react": "19.2.0",
+    "react-dom": "19.2.0"
+  },
+  "devDependencies": {
+    "@native-sdk/cli": "workspace:*"
+  }
+}
