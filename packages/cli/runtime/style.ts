@@ -2645,6 +2645,14 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
     based = false;
   }
   su[P.P_FONT_SIZE] = keyword ? P.U_MEDIUM : P.U_PX;
+  // A size that rests on the family's medium is resolved against the family it inherited and
+  // against the parent's size: a descendant that keeps this size while either moves would show
+  // the old family's default (13px monospace against 16px proportional), so it depends on both.
+  if (el instanceof Element && based) {
+    noteDependency(el, P.P_FONT_FAMILY);
+    noteDependency(el, P.P_FONT_FAMILY_LIST);
+    noteDependency(el, P.P_FONT_SIZE);
+  }
   sv[P.P_MEDIUM_BASED] = based ? 1 : 0;
   su[P.P_MEDIUM_BASED] = P.U_NONE;
   // An animation moving the font size decides what the other ems resolve against, not the size
@@ -2728,14 +2736,22 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
     const parentLh = parent !== null ? lineHeightPx(parent) : normalLineHeight(sv[P.P_FONT_SIZE], fontKey(el));
     sv[P.P_LINE_HEIGHT] = sv[P.P_LINE_HEIGHT] * parentLh;
     su[P.P_LINE_HEIGHT] = P.U_PX;
-    if (el instanceof Element) noteDependency(el, P.P_LINE_HEIGHT);
+    // The used line height is the parent's, which an inherited font size moves when it is
+    // unitless or normal, so both values are the length's dependencies.
+    if (el instanceof Element) {
+      noteDependency(el, P.P_LINE_HEIGHT);
+      noteDependency(el, P.P_FONT_SIZE);
+    }
   }
   const lhPx = lineHeightPx(el);
   for (let p = 0; p < P.PROP_COUNT; p++) {
     if (su[p] === P.U_LH) {
       sv[p] = sv[p] * lhPx;
       su[p] = P.U_PX;
-      if (el instanceof Element) noteDependency(el, P.P_LINE_HEIGHT);
+      if (el instanceof Element) {
+        noteDependency(el, P.P_LINE_HEIGHT);
+        noteDependency(el, P.P_FONT_SIZE);
+      }
     }
   }
   // A border with no style, or a hidden one, has no used width: it isn't drawn and takes no
@@ -2999,6 +3015,52 @@ function paintOnlyTable(): Uint8Array {
   return paint;
 }
 
+/**
+ * The inherited properties the fast path may hand to a descendant without computing it: a
+ * descendant reads one of these as a value it uses itself (layout and shaping read it, and
+ * noteLayoutInputs marks the box when it moves), or reads it through a dependency the pass
+ * records (an em or `lh` length, currentColor, bolder, and the medium-based font size whose
+ * family the value names). An inherited property NOT on this list changes how descendants'
+ * own values resolve, so a change to it restyles the subtree in full instead:
+ *   - `color-scheme`: every descendant resolves `light-dark()` colours, system colours and its
+ *     native control palette against its own scheme, so each one has to compute again;
+ *   - `direction` and `writing-mode`: descendants' logical properties (margins, padding, sizes,
+ *     insets) are mapped to physical sides while they compute, and the mapping is the value.
+ * A newly inherited property defaults to the full pass until it is classified here.
+ */
+const copySafeInherited = new Set<string>([
+  "accent-color", "border-collapse", "border-spacing", "caption-side", "caret-color", "color",
+  "color-interpolation-filters", "cursor", "dominant-baseline", "empty-cells", "fill",
+  "fill-opacity", "fill-rule", "flood-color", "flood-opacity", "font-family",
+  "font-family-list", "font-feature-settings", "font-kerning", "font-language-override",
+  "font-optical-sizing", "font-palette", "font-size", "font-size-adjust", "font-stretch",
+  "font-style", "font-synthesis", "font-synthesis-small-caps", "font-synthesis-style",
+  "font-synthesis-weight", "font-variant-alternates", "font-variant-caps",
+  "font-variant-east-asian", "font-variant-emoji", "font-variant-ligatures",
+  "font-variant-numeric", "font-variant-position", "font-variation-settings", "font-weight",
+  "hyphens", "image-orientation", "letter-spacing", "lighting-color", "line-break",
+  "line-height", "list-style-image", "list-style-position", "list-style-type", "orphans",
+  "overflow-wrap", "pointer-events", "print-color-adjust", "scroll-behavior",
+  "shape-image-threshold", "stroke", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap",
+  "stroke-linejoin", "stroke-opacity", "stroke-width", "tab-size", "text-align",
+  "text-align-last", "text-box-trim", "text-decoration-inset", "text-decoration-skip-ink",
+  "text-emphasis-color", "text-emphasis-position", "text-emphasis-style", "text-indent",
+  "text-justify", "text-orientation", "text-shadow", "text-transform",
+  "text-underline-offset", "text-underline-position", "text-wrap-mode", "text-wrap-style",
+  "user-select", "visibility", "white-space", "white-space-collapse", "widows", "word-break",
+  "word-spacing",
+]);
+
+/** Whether an inherited property may be copied to a descendant (see copySafeInherited). */
+function copySafeByProperty(): Uint8Array {
+  const table = new Uint8Array(P.PROP_COUNT);
+  for (let p = 0; p < P.PROP_COUNT; p++) {
+    if (INHERITS[p] && copySafeInherited.has(P.PROPERTY_NAMES[p])) table[p] = 1;
+  }
+  return table;
+}
+let copySafeCache: Uint8Array | null = null;
+
 /** The properties a pass changed on `el`, or null when one of them reaches a descendant through
  *  something other than inheritance. A painted value never reaches one at all; an inherited value
  *  only through the inherited values it gives its children (copyInherited), and the children
@@ -3008,6 +3070,8 @@ function paintOnlyTable(): Uint8Array {
  *  layout moves is laid out by that layout, so they keep the full pass until they are measured. */
 function changedLocally(el: Node, oldV: Float64Array, oldU: Float64Array): { mask: Uint32Array; list: number[] } | null {
   const paint = paintOnlyTable();
+  if (copySafeCache === null) copySafeCache = copySafeByProperty();
+  const copySafe = copySafeCache;
   const mask = new Uint32Array(PROP_WORDS);
   const list: number[] = [];
   let local = true;
@@ -3015,7 +3079,7 @@ function changedLocally(el: Node, oldV: Float64Array, oldU: Float64Array): { mas
     if (el.sv[p] === oldV[p] && el.su[p] === oldU[p]) continue;
     list.push(p);
     setPropBit(mask, p);
-    if (paint[p] === 0 && !INHERITS[p]) local = false;
+    if (paint[p] === 0 && copySafe[p] === 0) local = false;
   }
   return local ? { mask, list } : null;
 }
