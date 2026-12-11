@@ -179,6 +179,14 @@ function fail(receiver: WebSocketReceiver, code: number, log: Reported[], name: 
     String(d.bytesCopied - beforeSecond));
 }
 
+// The documented limits: the frame and message caps the receiver ships with are 128 MiB each, so a
+// change to either constant shows up here instead of only in the documentation.
+{
+  const cap = 128 * 1024 * 1024;
+  check("the frame cap is the documented 128 MiB", MAX_FRAME_BYTES === cap, String(MAX_FRAME_BYTES));
+  check("the message cap is the documented 128 MiB", MAX_MESSAGE_BYTES === cap, String(MAX_MESSAGE_BYTES));
+}
+
 // The default caps answer from the header, with no body behind it.
 {
   const overFrame: Reported[] = [];

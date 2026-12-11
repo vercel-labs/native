@@ -8,14 +8,15 @@
 // an allocation: a declared length is checked against the caps here, at the header, before a payload
 // byte is copied, and an over-cap frame fails with 1009 there.
 //
-// The caps are the largest frame and the largest whole message this runtime carries, 2 GiB each:
-// the payload sizes Chrome's WebSocket accepts and delivers to the page (a 100 MiB message among
-// them) while a header that advertises more than that, or a saturated 64-bit length, still fails
-// from the header alone, so a connection can never commit unbounded memory to a message it never
-// finishes.
+// The caps are the largest frame and the largest whole message this runtime carries, 128 MiB each:
+// room for the large payloads a browser's WebSocket delivers (a 100 MiB message among them), while
+// one peer's staging stays within a few hundred MiB rather than growing to gigabytes. A header that
+// advertises more than the caps, or a saturated 64-bit length, still fails from the header alone,
+// before anything is allocated; staging for an unfinished message grows only with the bytes that
+// actually arrived and never past the caps.
 
-export const MAX_FRAME_BYTES = 2 * 1024 * 1024 * 1024;
-export const MAX_MESSAGE_BYTES = 2 * 1024 * 1024 * 1024;
+export const MAX_FRAME_BYTES = 128 * 1024 * 1024;
+export const MAX_MESSAGE_BYTES = 128 * 1024 * 1024;
 
 const OP_CONTINUATION = 0x0;
 const OP_TEXT = 0x1;
