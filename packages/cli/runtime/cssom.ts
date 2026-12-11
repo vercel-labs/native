@@ -544,7 +544,11 @@ function containingInlineSize(el: Node): number {
     const cb = containingBlock(el);
     return cb instanceof Element ? cb.clientWidth : viewport.w;
   }
-  const parent = el.parentElement;
+  // A `display: contents` ancestor generates no box: its children are the items of the nearest
+  // ancestor above it that does, so that box — not the contents wrapper — is their containing
+  // block.
+  let parent = el.parentElement;
+  while (parent !== null && parent.sv[P.P_DISPLAY] === P.D_CONTENTS) parent = parent.parentElement;
   if (parent !== null) {
     const d = parent.sv[P.P_DISPLAY];
     // A grid item's containing block is the grid area it was placed in, not the container's
