@@ -195,7 +195,11 @@ static int g_present_region = 0;
 // one. A window that never damages draws straight into the drawable and keeps no picture.
 static int g_retain_frames = 0;
 static int g_retain_idle = 0;
-static int g_patch_tex = -1, g_patch_w = 0, g_patch_h = 0; // a damaged frame's region raster
+/** One patch texture per damaged rectangle: a frame that changes two corners of the window
+ *  rasters and uploads those two corners, not the box around them. */
+static int g_patch_tex[16] = { -1, -1, -1, -1, -1, -1, -1, -1,
+                               -1, -1, -1, -1, -1, -1, -1, -1 };
+static int g_patch_w[16] = { 0 }, g_patch_h[16] = { 0 };
 static int32_t g_damage_count = 0;
 static double g_damage_rects[16][4];
 /** A full paint bumps it; a chunk the window's compositor can't key by content keeps its tiles
@@ -12441,9 +12445,11 @@ static void win_drop_tiles(WinChunk *e) {
  *  describe. */
 static void win_pic_drop(CompBackend *b) {
   mt_layer_picture_drop(b);
-  if (g_patch_tex >= 0 && b != NULL) b->vt->tex_destroy(b, g_patch_tex);
-  g_patch_tex = -1;
-  g_patch_w = g_patch_h = 0;
+  for (int i = 0; i < 16; i++) {
+    if (g_patch_tex[i] >= 0 && b != NULL) b->vt->tex_destroy(b, g_patch_tex[i]);
+    g_patch_tex[i] = -1;
+    g_patch_w[i] = g_patch_h[i] = 0;
+  }
 }
 
 /** Drops every tile, for a new scale or a new frame the cache can't describe. */
@@ -15005,58 +15011,63 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
  * the picture it already showed, so a frame that changes one box costs one small raster.
  */
 static int composite_damaged_into(CompBackend *b, int target, double scale, int pw, int ph) {
-  // The damaged rectangles are CSS pixels; the region they cover is device pixels, padded so a
-  // box's antialiased edge lands inside it.
-  CompRect region = {0, 0, 0, 0};
-  if (g_damage_count > 0) {
-    double x0 = g_damage_rects[0][0], y0 = g_damage_rects[0][1];
-    double x1 = x0 + g_damage_rects[0][2], y1 = y0 + g_damage_rects[0][3];
-    for (int i = 1; i < g_damage_count; i++) {
-      const double *r = g_damage_rects[i];
-      if (r[0] < x0) x0 = r[0];
-      if (r[1] < y0) y0 = r[1];
-      if (r[0] + r[2] > x1) x1 = r[0] + r[2];
-      if (r[1] + r[3] > y1) y1 = r[1] + r[3];
-    }
-    int ax = (int)floor(x0 * scale) - 1, ay = (int)floor(y0 * scale) - 1;
-    int bx = (int)ceil(x1 * scale) + 1, by = (int)ceil(y1 * scale) + 1;
-    if (ax < 0) ax = 0;
-    if (ay < 0) ay = 0;
-    if (bx > pw) bx = pw;
-    if (by > ph) by = ph;
-    if (bx > ax && by > ay) region = (CompRect){ax, ay, bx - ax, by - ay};
-  }
-  // The base is the picture the last presented frame was drawn into: the patch is drawn over it in
-  // place, and the present copies the picture to a drawable. A frame whose target is a texture of
-  // its own (a snapshot) has no such picture, and a damaged list can't be drawn as a whole frame.
+  // The damaged rectangles are CSS pixels; each region is device pixels, padded so a box's
+  // antialiased edge lands inside it.
+  // The base is the picture the last presented frame was drawn into: the patches are drawn over it
+  // in place, and the present copies the picture to a drawable. A frame whose target is a texture
+  // of its own (a snapshot) has no such picture, and a damaged list can't be drawn as a whole
+  // frame.
   if (target >= 0 || !mt_layer_picture_ready(b, pw, ph) ||
       !mt_layer_picture_patch_begin(b, pw, ph)) {
     return 0; // the frame is dropped, and the next one is painted whole
   }
+  // Each rectangle is rastered and patched on its own: the damaged list holds only the damaged
+  // commands and no background fill, so replaying it cut to one rectangle paints just that
+  // rectangle. A frame that changes two boxes at opposite corners costs its two corners; taking
+  // the box around every rectangle would raster the whole window for them.
   double raster_started = now_ms();
-  unsigned char *rgba = NULL;
-  if (region.w > 0 && region.h > 0) {
-    raster_region_rgba(scale, region, (double)pw / scale, (double)ph / scale, &rgba);
+  for (int i = 0; i < g_damage_count && i < 16; i++) {
+    const double *r = g_damage_rects[i];
+    int ax = (int)floor(r[0] * scale) - 1, ay = (int)floor(r[1] * scale) - 1;
+    int bx = (int)ceil((r[0] + r[2]) * scale) + 1, by = (int)ceil((r[1] + r[3]) * scale) + 1;
+    if (ax < 0) ax = 0;
+    if (ay < 0) ay = 0;
+    if (bx > pw) bx = pw;
+    if (by > ph) by = ph;
+    CompRect region = {ax, ay, bx - ax, by - ay};
+    if (region.w <= 0 || region.h <= 0) continue;
+    double rect_started = now_ms();
+    unsigned char *rgba = NULL;
+    if (!raster_region_rgba(scale, region, (double)pw / scale, (double)ph / scale, &rgba)) {
+      free(rgba);
+      continue;
+    }
+    double rect_ms = now_ms() - rect_started;
+    if (rgba != NULL) {
+      if (g_patch_tex[i] < 0 || g_patch_w[i] != region.w || g_patch_h[i] != region.h) {
+        if (g_patch_tex[i] >= 0) b->vt->tex_destroy(b, g_patch_tex[i]);
+        g_patch_tex[i] = mt_tex_create_upload(b, region.w, region.h);
+        g_patch_w[i] = region.w;
+        g_patch_h[i] = region.h;
+      }
+      if (g_patch_tex[i] >= 0) {
+        b->vt->tex_upload(b, g_patch_tex[i], (CompRect){0, 0, region.w, region.h}, rgba,
+                          region.w * 4);
+        CompMatrix M = comp_matrix_translate((float)region.x, (float)region.y);
+        b->vt->draw_quad(b, g_patch_tex[i], (CompRect){0, 0, region.w, region.h}, &M, 1.0f, NULL,
+                         0.0f);
+      }
+      free(rgba);
+    }
+    if (g_win_stats) {
+      fprintf(stderr, "native: composite damage region=%d,%d %dx%d rasterms=%g rects=%d/%d\n",
+              region.x, region.y, region.w, region.h, rect_ms, i + 1, g_damage_count);
+    }
   }
   double raster_ms = now_ms() - raster_started;
-  if (rgba != NULL) {
-    if (g_patch_tex < 0 || g_patch_w != region.w || g_patch_h != region.h) {
-      if (g_patch_tex >= 0) b->vt->tex_destroy(b, g_patch_tex);
-      g_patch_tex = mt_tex_create_upload(b, region.w, region.h);
-      g_patch_w = region.w;
-      g_patch_h = region.h;
-    }
-    if (g_patch_tex >= 0) {
-      b->vt->tex_upload(b, g_patch_tex, (CompRect){0, 0, region.w, region.h}, rgba, region.w * 4);
-      CompMatrix M = comp_matrix_translate((float)region.x, (float)region.y);
-      b->vt->draw_quad(b, g_patch_tex, (CompRect){0, 0, region.w, region.h}, &M, 1.0f, NULL, 0.0f);
-    }
-    free(rgba);
-  }
   b->vt->present(b);
-  if (g_win_stats) {
-    fprintf(stderr, "native: composite damage region=%d,%d %dx%d rasterms=%g rects=%d\n",
-            region.x, region.y, region.w, region.h, raster_ms, g_damage_count);
+  if (g_win_stats && g_damage_count == 0) {
+    fprintf(stderr, "native: composite damage region=none rasterms=%g rects=0\n", raster_ms);
   }
   return 1;
 }
