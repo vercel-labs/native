@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include <stdlib.h>
+#include <stdio.h>
 
 #include "chunks.h"
 #include "layers.h"
@@ -32,12 +33,32 @@ typedef struct {
   int clip_count;
   float alpha;
   int transforms;
+  int scrolls;
   int chunks_at;
   int at; // the command that opened this state
   // A plain clip inside a plain clip is folded into it: the clip it replaced, for the pop.
   int merged;
   CompWalkClip replaced;
 } WalkState;
+
+/** The state a list's commands are read in: what the commands before it in the paint opened. */
+typedef struct {
+  CompMatrix m;
+  CompWalkClip clips[COMP_WALK_CLIPS];
+  int clip_count;
+  float alpha;
+  int transforms;
+  int scrolls;
+  int32_t element; // the element whose state the commands being read sit under
+  int effects;     // the opacity groups open around the list, which one chunk has to fill
+  // The range of the list this call walks, so a mask's image and content are walked without
+  // stepping outside the push, the split and the pop.
+  int first, last;
+  // The mask the commands being read sit in, when the walk split one, and its device box.
+  int mask_role;
+  int mask_id;
+  CompRect mask_box;
+} WalkCtx;
 
 /** Grows a chunk's box with one command's. */
 static void grow_box(CompWalkChunk *c, const CompCmdView *v) {
@@ -62,7 +83,7 @@ static void grow_box(CompWalkChunk *c, const CompCmdView *v) {
 
 static void add_chunk(CompWalk *w, int list_id, int first, int count, int32_t serial,
                       const CompMatrix *m, const CompWalkClip *clips, int clip_count, float alpha,
-                      int transforms) {
+                      int transforms, int scroll_transforms) {
   if (w->count >= COMP_MAX_LAYERS) return;
   CompWalkChunk *c = &w->chunks[w->count++];
   c->list_id = list_id;
@@ -74,9 +95,23 @@ static void add_chunk(CompWalk *w, int list_id, int first, int count, int32_t se
   for (int i = 0; i < clip_count; i++) c->clips[i] = clips[i];
   c->alpha = alpha;
   c->transforms = transforms;
+  c->scroll_transforms = scroll_transforms;
   c->bx = c->by = c->bw = c->bh = 0;
   c->full = 0;
   c->external = 0;
+  c->mask_role = COMP_MASK_NONE;
+  c->mask_id = 0;
+  memset(&c->mask_box, 0, sizeof(c->mask_box));
+  c->backdrop = 0;
+}
+
+/** Stamps a chunk just added with the mask role of the state it was walked in. */
+static void stamp_mask(CompWalk *w, int at, const WalkCtx *s) {
+  if (at < 0 || at >= w->count || s->mask_role == COMP_MASK_NONE) return;
+  CompWalkChunk *c = &w->chunks[at];
+  c->mask_role = s->mask_role;
+  c->mask_id = s->mask_id;
+  c->mask_box = s->mask_box;
 }
 
 /** The box of a run's commands, following the layer refs the run replays (see box_range). */
@@ -102,6 +137,35 @@ static int g_walk_fail_kind = -1;
 int comp_walk_failure(void) { return g_walk_fail; }
 int comp_walk_failure_at(void) { return g_walk_fail_at; }
 int comp_walk_failure_kind(void) { return g_walk_fail_kind; }
+
+/** Whether a nested walk splits masks; see comp_walk_set_mask_split. -1 until it is known. */
+static int g_mask_split = -1;
+static int g_mask_seq = 0; // the mask ids handed out by the walk in progress
+
+void comp_walk_set_mask_split(int on) { g_mask_split = on ? 1 : 0; }
+
+/** How many masks one walk may split; the host's group table is the limit that matters. */
+static int g_mask_max = 8;
+
+void comp_walk_set_mask_max(int n) { g_mask_max = n > 0 ? n : 1; }
+
+int comp_walk_mask_split(void) {
+  if (g_mask_split < 0) {
+    const char *env = getenv("NATIVE_MASK_SPLIT");
+    g_mask_split = env != NULL && env[0] == '1' && env[1] == 0;
+  }
+  return g_mask_split;
+}
+
+/** Whether the walk prints why it did or didn't split a mask: NATIVE_MASK_SPLIT_DEBUG=1. */
+static int mask_split_debug(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *env = getenv("NATIVE_MASK_SPLIT_DEBUG");
+    on = env != NULL && env[0] == '1' && env[1] == 0;
+  }
+  return on;
+}
 
 /** The chunks the failing opacity group had gathered, for a host that reports them. */
 static int g_walk_group_span = 0;
@@ -146,16 +210,82 @@ static int group_end(const CompCmdSource *src, void *ctx, int list_id, int at, i
   return -1;
 }
 
-/** The state a list's commands are read in: what the commands before it in the paint opened. */
-typedef struct {
-  CompMatrix m;
-  CompWalkClip clips[COMP_WALK_CLIPS];
-  int clip_count;
-  float alpha;
-  int transforms;
-  int32_t element; // the element whose state the commands being read sit under
-  int effects;     // the opacity groups open around the list, which one chunk has to fill
-} WalkCtx;
+/** The command that splits the mask whose push is at `at`, or -1 when the list never splits it. */
+static int mask_split_at(const CompCmdSource *src, void *ctx, int list_id, int at, int total) {
+  int depth = 0;
+  for (int i = at + 1; i < total; i++) {
+    CompCmdView v;
+    memset(&v, 0, sizeof(v));
+    if (!src->view(ctx, list_id, i, &v)) continue;
+    if (v.kind == COMP_CMD_MASK && v.op == 1 && depth == 0) return i;
+    if (opens_state(&v)) depth++;
+    else if (closes_state(&v)) {
+      depth--;
+      if (depth < 0) return -1;
+    }
+  }
+  return -1;
+}
+
+/** Whether everything a split mask paints can be drawn as chunks: a backdrop filter shows the
+ *  frame behind it, a canvas changes its pixels without a new command, and a mask or projection
+ *  inside the span orders its own pixels against the content's. */
+static int mask_span_ok_depth(const CompCmdSource *src, void *ctx, int list_id, int first, int last,
+                              int depth) {
+  for (int i = first; i < last; i++) {
+    CompCmdView v;
+    memset(&v, 0, sizeof(v));
+    if (!src->view(ctx, list_id, i, &v)) continue;
+    if (v.kind == COMP_CMD_EFFECT && v.backdrop) return 0;
+    if (v.kind == COMP_CMD_DRAW && v.external) return 0;
+    if ((v.kind == COMP_CMD_MASK || v.kind == COMP_CMD_PERSPECTIVE) && v.op == 0) return 0;
+    // A layer a chunk replay paints can hold a canvas or a video of its own, which the chunks
+    // would freeze at one frame of, so the refs are followed for it.
+    if (v.kind == COMP_CMD_LAYER_REF) {
+      // A ref past the scan's reach could hold anything (a canvas among it), so the mask stays
+      // whole rather than split on a guess.
+      if (depth >= 8) return 0;
+      int n = src->count(ctx, v.layer);
+      if (n < 0 || !mask_span_ok_depth(src, ctx, v.layer, 0, n, depth + 1)) return 0;
+    }
+  }
+  return 1;
+}
+
+/** Whether everything a split mask paints can be drawn as chunks (see mask_span_ok_depth). */
+static int mask_span_ok(const CompCmdSource *src, void *ctx, int list_id, int first, int last) {
+  return mask_span_ok_depth(src, ctx, list_id, first, last, 0);
+}
+
+/** Whether every clip open around a mask is a plain device rect, which a host can scissor by. */
+static int plain_clips_only(const WalkCtx *s) {
+  for (int k = 0; k < s->clip_count; k++) {
+    const CompWalkClip *c = &s->clips[k];
+    if (c->r > 0) return 0;
+    if (c->x != (double)(int)c->x || c->y != (double)(int)c->y ||
+        c->w != (double)(int)c->w || c->h != (double)(int)c->h) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+/** The device box a mask's push covers, out to whole pixels as the flat replay takes it. */
+static CompRect mask_device_box(const CompCmdView *c, const CompMatrix *m) {
+  double minx = 0, miny = 0, maxx = 0, maxy = 0;
+  for (int k = 0; k < 4; k++) {
+    double x = k == 0 || k == 3 ? c->x : c->x + c->w;
+    double y = k < 2 ? c->y : c->y + c->h;
+    tf(m, &x, &y);
+    if (k == 0 || x < minx) minx = x;
+    if (k == 0 || y < miny) miny = y;
+    if (k == 0 || x > maxx) maxx = x;
+    if (k == 0 || y > maxy) maxy = y;
+  }
+  double dx = floor(minx), dy = floor(miny);
+  CompRect r = {(int)dx, (int)dy, (int)(ceil(maxx) - dx), (int)(ceil(maxy) - dy)};
+  return r;
+}
 
 static int walk_list(const CompCmdSource *src, void *ctx, int list_id, double scale, CompWalk *w,
                      WalkCtx *s, int nested, int grouped);
@@ -188,6 +318,8 @@ static void walk_layer_ref(const CompCmdSource *src, void *ctx, const CompCmdVie
     int fail = g_walk_fail, fail_at = g_walk_fail_at, fail_kind = g_walk_fail_kind;
     int span = g_walk_group_span;
     WalkCtx inner = *s;
+    inner.first = 0;
+    inner.last = -1; // the layer's own list, not the range the ref sits in
     if (c->serial != 0) inner.element = c->serial;
     if (walk_list(src, ctx, c->layer, scale, w, &inner, nested, grouped)) return;
     // Back to the one chunk the layer was before the walk tried it.
@@ -198,8 +330,11 @@ static void walk_layer_ref(const CompCmdSource *src, void *ctx, const CompCmdVie
     g_walk_group_span = span;
   }
   int at = w->count;
-  add_chunk(w, c->layer, 0, n, c->serial, &s->m, s->clips, s->clip_count, s->alpha, s->transforms);
-  if (w->count > at) layer_box(src, ctx, c->layer, &w->chunks[at]);
+  add_chunk(w, c->layer, 0, n, c->serial, &s->m, s->clips, s->clip_count, s->alpha, s->transforms, s->scrolls);
+  if (w->count > at) {
+    layer_box(src, ctx, c->layer, &w->chunks[at]);
+    stamp_mask(w, at, s);
+  }
 }
 
 /** Opens a state on the walk's stack, saving what the pop puts back. */
@@ -369,7 +504,11 @@ static int walk_list(const CompCmdSource *src, void *ctx, int list_id, double sc
   int depth = 0;
   int open = -1;
   int total = src->count(ctx, list_id);
-  for (int i = 0; i < total; i++) {
+  // A mask's image and content are walked as the ranges around its split, so the list's ends are
+  // the range's unless the caller asked for the whole list.
+  int first = s->first > 0 ? s->first : 0;
+  int last = s->last >= 0 ? s->last : total;
+  for (int i = first; i < last; i++) {
     CompCmdView c;
     memset(&c, 0, sizeof(c));
     if (!src->view(ctx, list_id, i, &c)) continue;
@@ -390,6 +529,10 @@ static int walk_list(const CompCmdSource *src, void *ctx, int list_id, double sc
         for (int k = 0; k < s->clip_count; k++) run.clips[k] = s->clips[k];
         run.alpha = s->alpha;
         run.transforms = s->transforms;
+        run.scroll_transforms = s->scrolls;
+        run.mask_role = s->mask_role;
+        run.mask_id = s->mask_id;
+        run.mask_box = s->mask_box;
       }
       int end = absorb_state(src, ctx, list_id, i, total, &run);
       if (end >= 0 && (open >= 0 || w->count < COMP_MAX_LAYERS)) {
@@ -404,15 +547,88 @@ static int walk_list(const CompCmdSource *src, void *ctx, int list_id, double sc
         continue;
       }
     }
+    if (!grouped && c.kind == COMP_CMD_MASK && c.op == 0 && comp_walk_mask_split() &&
+        g_mask_seq < g_mask_max) {
+      int plain = plain_clips_only(s);
+      int axis = fabs(s->m.m[1]) < 1e-6 && fabs(s->m.m[4]) < 1e-6;
+      // An opacity group above the mask fades the composed picture, which the chunks' own alphas
+      // would fade before the mask instead: that mask stays whole.
+      int opaque = s->alpha == 1.0f;
+      if (mask_split_debug()) {
+        fprintf(stderr, "native: mask push %d list=%d depth=%d clips=%d plain=%d axis=%d\n", i,
+                list_id, depth, s->clip_count, plain, axis);
+      }
+      if (plain && axis && opaque) {
+        // A mask whose image and content are walked apart: the host composites the content through
+        // the image on surfaces of its own, so the image is rastered once and the content's chunks
+        // are kept and rastered on their own. A span the chunks can't carry, or a range the walk
+        // refuses, leaves the mask whole as before.
+        int end = group_end(src, ctx, list_id, i, total);
+        int split = end > i ? mask_split_at(src, ctx, list_id, i, end) : -1;
+        int span_ok = split > i && mask_span_ok(src, ctx, list_id, i + 1, end);
+        if (mask_split_debug()) {
+          fprintf(stderr, "native: mask push %d end=%d split=%d span=%d\n", i, end, split, span_ok);
+        }
+        if (span_ok) {
+          int at = w->count;
+          int fail = g_walk_fail, fail_at = g_walk_fail_at, fail_kind = g_walk_fail_kind;
+          int span = g_walk_group_span;
+          int id = ++g_mask_seq;
+          WalkCtx alpha = *s;
+          alpha.first = i + 1;
+          alpha.last = split;
+          alpha.mask_role = COMP_MASK_ALPHA;
+          alpha.mask_id = id;
+          alpha.mask_box = mask_device_box(&c, &s->m);
+          int ok = walk_list(src, ctx, list_id, scale, w, &alpha, nested, grouped);
+          if (ok) {
+            WalkCtx content = *s;
+            content.first = split + 1;
+            content.last = end;
+            content.mask_role = COMP_MASK_CONTENT;
+            content.mask_id = id;
+            content.mask_box = alpha.mask_box;
+            ok = walk_list(src, ctx, list_id, scale, w, &content, nested, grouped);
+          }
+          // Every chunk of the group has to know it is one: a chunk the ranged walk kept whole
+          // without being stamped would draw outside the mask, so it falls back with the rest.
+          for (int k = at; ok && k < w->count; k++) {
+            if (w->chunks[k].mask_role == COMP_MASK_NONE) ok = 0;
+          }
+          if (mask_split_debug()) {
+            fprintf(stderr, "native: mask push %d walked ok=%d chunks=%d\n", i, ok, w->count - at);
+          }
+          if (ok) {
+            open = -1;
+            i = end;
+            continue;
+          }
+          w->count = at;
+          g_walk_fail = fail;
+          g_walk_fail_at = fail_at;
+          g_walk_fail_kind = fail_kind;
+          g_walk_group_span = span;
+        }
+      }
+    }
+    // A blend group's colours depend on the page behind it, which its chunk's own raster does
+    // not hold: the frame keeps the flat replay rather than composing a picture of the group.
+    if (c.kind == COMP_CMD_EFFECT && c.blend) WALK_FAIL(10, i, (int)c.kind);
     int boundary = c.kind != COMP_CMD_DRAW;
     if (boundary) open = -1;
-    if ((grouped || c.kind == COMP_CMD_MASK || c.kind == COMP_CMD_PERSPECTIVE) && opens_state(&c)) {
+    if ((grouped || c.kind == COMP_CMD_MASK || c.kind == COMP_CMD_PERSPECTIVE ||
+         (c.kind == COMP_CMD_EFFECT && (c.backdrop || c.effect_chunk))) && opens_state(&c)) {
       // A state the chunks can't carry across their quads: it and all it holds is one chunk,
       // rastered with the state in it, under the state the walk has around it.
       int unsplittable =
           ((c.kind == COMP_CMD_CLIP || c.kind == COMP_CMD_CLIP_ROUND) &&
            (fabs(s->m.m[1]) > 1e-6 || fabs(s->m.m[4]) > 1e-6)) ||
           c.kind == COMP_CMD_CLIP_SHAPED || (c.kind == COMP_CMD_EFFECT && !c.simple) ||
+          // A backdrop filter needs the frame under the box, which only the compositor has: the
+          // group is one chunk, its raster holds the element, and the host filters under it.
+          (c.kind == COMP_CMD_EFFECT && c.backdrop) ||
+          // A filter or opacity group the host can apply to the chunk's own raster.
+          (c.kind == COMP_CMD_EFFECT && c.effect_chunk) ||
           c.kind == COMP_CMD_MASK || c.kind == COMP_CMD_PERSPECTIVE ||
           // Past the walk's budgets the state is the chunk's own to replay, too.
           ((c.kind == COMP_CMD_CLIP || c.kind == COMP_CMD_CLIP_ROUND) &&
@@ -423,8 +639,12 @@ static int walk_list(const CompCmdSource *src, void *ctx, int list_id, double sc
         if (end < 0) WALK_FAIL(9, i, (int)c.kind);
         int at = w->count;
         add_chunk(w, list_id, i, end + 1 - i, c.serial != 0 ? c.serial : s->element, &s->m, s->clips,
-                  s->clip_count, s->alpha, s->transforms);
-        if (w->count > at) group_box(src, ctx, list_id, i, end + 1, &w->chunks[at]);
+                  s->clip_count, s->alpha, s->transforms, s->scrolls);
+        if (w->count > at) {
+          group_box(src, ctx, list_id, i, end + 1, &w->chunks[at]);
+          stamp_mask(w, at, s);
+          if (c.kind == COMP_CMD_EFFECT && c.backdrop) w->chunks[at].backdrop = 1;
+        }
         i = end;
         continue;
       }
@@ -442,6 +662,18 @@ static int walk_list(const CompCmdSource *src, void *ctx, int list_id, double sc
       cl.w = fabs(x1 - x0);
       cl.h = fabs(y1 - y0);
       cl.r = c.kind == COMP_CMD_CLIP_ROUND ? c.radius * scale : 0;
+      // The corners the GPU cuts each fragment by, in device pixels. A host that only filled the
+      // single radius (an older lowering) still rounds all four corners with it.
+      for (int k = 0; k < 8; k++) cl.radii[k] = 0.0f;
+      if (c.kind == COMP_CMD_CLIP_ROUND) {
+        double sx = fabs(s->m.m[0]), sy = fabs(s->m.m[5]);
+        int any = 0;
+        for (int k = 0; k < 8; k++) any |= c.radii[k] > 0.0;
+        for (int k = 0; k < 8; k++) {
+          double r = any ? c.radii[k] : c.radius;
+          cl.radii[k] = (float)(r > 0.0 ? r * (k & 1 ? sy : sx) : 0.0);
+        }
+      }
       cl.transforms = s->transforms; // how many transforms were open when the clip was pushed
       CompWalkClip *top = s->clip_count > 0 ? &s->clips[s->clip_count - 1] : NULL;
       if (nested && cl.r <= 0 && top != NULL && top->r <= 0) {
@@ -468,6 +700,7 @@ static int walk_list(const CompCmdSource *src, void *ctx, int list_id, double sc
       // The page's own transform applies to a point first, then the device scale: m = S . t.
       s->m = comp_matrix_mul(s->m, c.matrix);
       s->transforms++;
+      if (c.scroll) s->scrolls++;
     } else if (c.kind == COMP_CMD_EFFECT) {
       if (!c.simple) WALK_FAIL(5, i, (int)c.kind);
       if (!walk_open(st, &depth, 3, s, w->count, i)) WALK_FAIL(3, i, (int)c.kind);
@@ -483,7 +716,7 @@ static int walk_list(const CompCmdSource *src, void *ctx, int list_id, double sc
         int first = st[depth].at + 1;
         w->count = st[depth].chunks_at;
         add_chunk(w, list_id, first, i - first, s->element, &st[depth].m, s->clips,
-                  st[depth].clip_count, s->alpha, st[depth].transforms);
+                  st[depth].clip_count, s->alpha, st[depth].transforms, st[depth].scrolls);
         if (w->count > st[depth].chunks_at)
           group_box(src, ctx, list_id, first, i, &w->chunks[w->count - 1]);
       } else if (st[depth].kind == 3 && w->count - st[depth].chunks_at > 1) {
@@ -521,18 +754,21 @@ static int walk_list(const CompCmdSource *src, void *ctx, int list_id, double sc
         // of it rastered and kept on their own.
         int at = w->count;
         add_chunk(w, list_id, i, 1, s->element, &s->m, s->clips, s->clip_count, s->alpha,
-                  s->transforms);
+                  s->transforms, s->scrolls);
         if (w->count > at) {
           w->chunks[at].external = 1;
           grow_box(&w->chunks[at], &c);
+          stamp_mask(w, at, s);
         }
         open = -1;
         continue;
       }
       if (open < 0) {
+        int at = w->count;
         add_chunk(w, list_id, i, 0, s->element, &s->m, s->clips, s->clip_count, s->alpha,
-                  s->transforms);
+                  s->transforms, s->scrolls);
         open = w->count - 1;
+        stamp_mask(w, at, s);
       }
       if (open >= 0) {
         w->chunks[open].count++;
@@ -540,13 +776,14 @@ static int walk_list(const CompCmdSource *src, void *ctx, int list_id, double sc
       }
     }
   }
-  if (depth != 0) WALK_FAIL(9, total, -1); // an unclosed state
+  if (depth != 0) WALK_FAIL(9, last, -1); // an unclosed state
   return 1;
 }
 
 static int walk_root(const CompCmdSource *src, void *ctx, double scale, CompWalk *w, int nested,
                      int grouped) {
   w->count = 0;
+  g_mask_seq = 0;
   g_walk_fail = 0;
   g_walk_fail_at = -1;
   g_walk_fail_kind = -1;
@@ -554,6 +791,7 @@ static int walk_root(const CompCmdSource *src, void *ctx, double scale, CompWalk
   memset(&s, 0, sizeof(s));
   s.m = comp_matrix_scale((float)scale, (float)scale);
   s.alpha = 1.0f;
+  s.last = -1; // the whole root list
   return walk_list(src, ctx, -1, scale, w, &s, nested, grouped);
 }
 
@@ -616,3 +854,14 @@ int comp_compose_chunks(CompFrame *f, CompBackend *b, const int *tex) {
   return drawn;
 }
 
+
+/** Whether a page the nested walk can't split falls back to the grouped walk. On by default;
+ *  NATIVE_COMPOSITOR_GROUPED=0 keeps the old flat replay, for measuring the difference. */
+int compositor_grouped_fallback(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *env = getenv("NATIVE_COMPOSITOR_GROUPED");
+    on = !(env != NULL && env[0] == '0' && env[1] == 0);
+  }
+  return on;
+}

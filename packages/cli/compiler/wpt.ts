@@ -4,6 +4,8 @@
 //   native wpt run [dir...] [options]   run tests under the given WPT directories
 //   native wpt show <test>              render one test, its reference and their diff into a PNG
 //       --filter <regex>   only tests whose path matches
+//       --shard i/n        run only this shard of the sorted runnable pages, as 1/4
+//       --smoke <fraction> run a deterministic sample of each directory, as 0.2
 //       --batch <n>        pages per compiled runner binary (default 50)
 //       --jobs <n>         batches built and run in parallel (default: CPU count - 2, at most 8)
 //       --out <file>       results JSON (default wpt/results.json)
@@ -21,7 +23,9 @@ import { homedir, availableParallelism, freemem } from "node:os";
 import { deflateSync } from "node:zlib";
 import { createHash } from "node:crypto";
 import { Diagnostics, type Diagnostic } from "./diagnostics.ts";
-import { applyHostLink, buildTarget, hostCommonCompileCommand, hostCompileCommand, hostCompositorCompileCommand, hostSource, hostSources, hostSourceDigest, isCompositorBackend, prepareMetalShaders, MACOS } from "./native-host.ts";
+import { WPT_REVISION } from "./wpt-pin.ts";
+import { parseShard, parseSmoke, baseSkipPages, keepResult, shardPages, smokePages } from "./wpt-select.ts";
+import { applyHostLink, buildTarget, hostCommonCompileCommand, hostCompileCommand, hostCompositorCompileCommand, hostSource, hostSources, hostSourceDigest, isCompositorBackend, isPlatformSource, prepareMetalShaders, MACOS } from "./native-host.ts";
 import { compileApp, type CompiledApp } from "./compile.ts";
 import { TABLE_FIELDS as FIELDS } from "./fields.ts";
 import { implicitGlobals, namedAccess, topLevelDeclarations, windowAliases, windowVarAliases, withDomImports } from "./scripts.ts";
@@ -37,32 +41,8 @@ const VIEW_H = 600;
 // Both hosts paint: macOS into a window, Linux into an offscreen Cairo surface for headless runs.
 const HOST_SOURCE = hostSource(HOST);
 
-export const DEFAULT_DIRS = [
-  "css/css-flexbox", "css/CSS2/normal-flow", "css/CSS2/box-display", "css/CSS2/margin-padding-clear",
-  "css/CSS2/colors", "css/CSS2/backgrounds", "css/selectors", "css/css-cascade",
-  "css/css-box", "css/css-overflow", "css/css-backgrounds", "css/css-images",
-  "css/CSS2/tables", "css/css-tables", "css/CSS2/floats", "css/CSS2/floats-clear", "css/css-transforms",
-  "css/css-lists",
-  "css/css-sizing", "css/css-position", "css/css-variables", "css/css-grid", "css/mediaqueries",
-  "css/css-conditional/container-queries",
-  "css/css-transitions", "css/css-animations",
-  "css/filter-effects", "css/compositing", "css/css-masking",
-  "css/css-pseudo", "css/css-ui", "css/css-color", "css/css-display",
-  "css/css-contain", "css/css-will-change", "css/css-easing", "css/css-nesting",
-  "css/css-counter-styles", "css/css-shapes", "css/css-scrollbars", "css/css-overscroll-behavior", "css/cssom",
-  "css/css-text", "css/css-fonts", "css/css-text-decor", "css/css-writing-modes", "css/css-inline",
-  "css/css-values",
-  "css/css-align", "css/css-logical", "css/css-multicol", "css/css-break", "css/css-page",
-  "css/css-properties-values-api", "css/cssom-view", "css/css-scroll-snap",
-  "dom", "domparsing", "shadow-dom", "html/dom", "html/webappapis",
-  // The accessibility suites: roles and accessible names, answered by runtime/a11y.ts through
-  // test_driver.get_computed_role and get_computed_label.
-  "accname", "html-aam", "wai-aria",
-];
-
-/** The directories a full (hourly) run adds, selected with `--set extended` or
- *  NATIVE_WPT_EXTENDED=1: the slower html areas. A per-merge gate leaves them out. */
-export const EXTENDED_DIRS = ["html/semantics", "html/syntax", "html/rendering"];
+import { DEFAULT_DIRS, EXTENDED_DIRS } from "./wpt-dirs.ts";
+export { DEFAULT_DIRS, EXTENDED_DIRS };
 
 const SPARSE = [...DEFAULT_DIRS, ...EXTENDED_DIRS, "css/support", "css/reference", "css/CSS2/support",
   "css/CSS2/reference", "resources", "fonts", "common"];
@@ -203,6 +183,19 @@ interface Page {
 
 const pageCache = new Map<string, Page | { reasons: string[] } | { error: string }>();
 
+/** How many compiled pages the cache keeps. A run visits every page in every selected directory
+ *  before it selects the slice it executes, and a compiled document is large: keeping one for
+ *  every page of an extended run holds several gigabytes and runs the process out of memory. The
+ *  run compiles the pages it selects again once it has selected them (see the enumeration in
+ *  `run`), so the cache exists only to spare repeated work on references shared between tests. */
+const PAGE_CACHE_SIZE = 256;
+
+/** A page's key, from everything that identifies its compilation. Stable across compilations, so
+ *  a page compiled during the enumeration and again for the run has one key for its snapshots. */
+function pageKey(cacheKey: string): string {
+  return "p" + createHash("sha256").update(cacheKey).digest("hex").slice(0, 20);
+}
+
 /** Compiles a page: with its scripts for a reftest (they are run, and may hold the snapshot back
  *  with `reftest-wait`), without them for a layout test, whose script is the testharness
  *  plumbing the runner does itself. */
@@ -213,7 +206,7 @@ function compilePage(path: string, withScripts: boolean, testharness: boolean = 
   const diags = new Diagnostics();
   let result: Page | { reasons: string[] } | { error: string };
   try {
-    const app = compileApp(join(WPT, path), diags, { root: WPT, ignoreScripts: !withScripts, testharness });
+    const app = compileApp(join(WPT, path), diags, { root: WPT, ignoreScripts: !withScripts, testharness, runner: withScripts });
     const warnings = diags.list.filter((d) => d.severity !== "note");
     const errors = diags.list.filter((d) => d.severity === "error");
     // A script the sparse checkout doesn't hold is a gap in the checkout, not in the page: the
@@ -226,11 +219,18 @@ function compilePage(path: string, withScripts: boolean, testharness: boolean = 
       reasons.push("script: not in checkout");
       result = { reasons };
     } else if (warnings.length > 0) result = { reasons: [...new Set(warnings.map(featureOf))] };
-    else result = { key: `p${pageCache.size}`, app, dir: dirname(path) };
+    else result = { key: pageKey(cacheKey), app, dir: dirname(path) };
   } catch (e) {
     result = { error: `compiler crash: ${(e as Error).message}` };
   }
   pageCache.set(cacheKey, result);
+  // A Map iterates in insertion order, so the first key is the oldest compile: dropping it keeps
+  // the cache bounded without having to track use. Evicted pages are compiled again when needed.
+  while (pageCache.size > PAGE_CACHE_SIZE) {
+    const oldest = pageCache.keys().next().value;
+    if (oldest === undefined) break;
+    pageCache.delete(oldest);
+  }
   return result;
 }
 
@@ -257,9 +257,79 @@ function scriptProblem(app: CompiledApp, kind: Kind): string | null {
 // ---------------------------------------------------------------------------
 // Batch runner
 
-function findScriptc(): string {
-  const local = join(ROOT, "node_modules", ".bin", "scriptc");
-  return existsSync(local) ? local : "scriptc";
+/** Whether a compiler named on the command line or in `NATIVE_SCRIPTC` can be found: a path when
+ *  the name holds one, else an executable on `PATH`. */
+function scriptcFound(name: string): boolean {
+  if (name.includes("/") || name.includes("\\") || name.includes(":")) return existsSync(name);
+  const exts = process.platform === "win32"
+    ? (process.env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM").split(";")
+    : [""];
+  for (const dir of (process.env.PATH ?? "").split(process.platform === "win32" ? ";" : ":")) {
+    if (dir === "") continue;
+    for (const ext of exts) if (existsSync(join(dir, name + ext))) return true;
+  }
+  return false;
+}
+
+/**
+ * The compiler every batch is built with: `NATIVE_SCRIPTC` when it names one, else this
+ * checkout's own `node_modules/.bin/scriptc`, else one on `PATH`. Null when there is none — a run
+ * whose compiler is missing used to spawn an empty command and report every page as a batch that
+ * failed to build, which reads as a renderer defect rather than a setup mistake. Resolved once,
+ * so a run builds every batch with the same compiler.
+ */
+let cachedScriptc: string | null | undefined;
+function findScriptc(): string | null {
+  if (cachedScriptc !== undefined) return cachedScriptc;
+  const named = process.env.NATIVE_SCRIPTC;
+  if (named !== undefined && named !== "") {
+    cachedScriptc = scriptcFound(named) ? named : null;
+  } else {
+    const local = join(ROOT, "node_modules", ".bin", "scriptc");
+    if (existsSync(local)) cachedScriptc = local;
+    else cachedScriptc = scriptcFound("scriptc") ? "scriptc" : null;
+  }
+  return cachedScriptc;
+}
+
+/** findScriptc, or the exit that says what to install when there is no compiler at all. */
+function requireScriptc(): string {
+  const found = findScriptc();
+  if (found !== null) return found;
+  const named = process.env.NATIVE_SCRIPTC;
+  if (named !== undefined && named !== "") {
+    console.error(`native wpt: NATIVE_SCRIPTC names no compiler: ${named}`);
+  } else {
+    console.error("native wpt: no scriptc compiler found: set NATIVE_SCRIPTC to one, or run pnpm install in packages/cli");
+  }
+  process.exit(1);
+}
+
+/**
+ * What identifies the compiler every runner is built with: the path it resolved to and the version
+ * it reports. The runner cache is shared by every checkout on the machine, so a batch built by one
+ * compiler must not answer for another — naming a different compiler with `NATIVE_SCRIPTC`, or
+ * upgrading the installed one in place, changes the key and the batch is built again instead of
+ * silently reusing a runner the selected compiler did not produce. A compiler that cannot say its
+ * version is identified by its size and modification time, which a replaced binary changes.
+ */
+let compilerIdentity: string | undefined;
+async function scriptcIdentity(): Promise<string> {
+  if (compilerIdentity !== undefined) return compilerIdentity;
+  const compiler = requireScriptc();
+  let version = "";
+  const v = await exec(compiler, ["--version"], 30_000);
+  if (v.status === 0) version = (v.stdout || v.stderr).split("\n").map((l) => l.trim()).find(Boolean) ?? "";
+  if (version === "") {
+    try {
+      const st = statSync(compiler);
+      version = `stat:${st.size}:${Math.floor(st.mtimeMs)}`;
+    } catch {
+      version = "unknown";
+    }
+  }
+  compilerIdentity = `${compiler}\0${version}`;
+  return compilerIdentity;
 }
 
 function importPath(fromDir: string, target: string): string {
@@ -552,9 +622,11 @@ function ensureHost(): string[] {
   const includeDirs = shaders === null ? [] : [WORK];
   const objects = sources.map((source) => join(WORK, basename(source).replace(/\.(m|c|cpp)$/, ".o")));
   const builds = sources.map((source, i) =>
-    i === 0 ? hostCompileCommand(source, objects[i], process.platform, buildTarget(), includeDirs)
-    : isCompositorBackend(source) ? hostCompositorCompileCommand(source, objects[i])
-    : hostCommonCompileCommand(source, objects[i], HOST));
+    isPlatformSource(source, HOST, process.platform, buildTarget())
+      ? hostCompileCommand(source, objects[i], process.platform, buildTarget(), includeDirs)
+      : isCompositorBackend(source)
+        ? hostCompositorCompileCommand(source, objects[i])
+        : hostCommonCompileCommand(source, objects[i], HOST));
   // Keyed by the sources' content and the toolchain, like app builds (see compiler/cli.ts).
   const h = createHash("sha256");
   for (const source of sources) h.update(hostSourceDigest(source));
@@ -576,7 +648,7 @@ function ensureHost(): string[] {
 const MAX_REASON = 160;
 
 /** One scriptc diagnostic line for a page's script module, with its page key and error. */
-const SC_ERROR = /^(?:\S*\/)?s(p\d+)\.(?:ts|js):\d+:\d+ - error (SC\d+): (.*)$/;
+const SC_ERROR = /^(?:\S*\/)?s(p[0-9a-f]{20})\.(?:ts|js):\d+:\d+ - error (SC\d+): (.*)$/;
 
 /** The scriptc errors that belong to a page's scripts, keyed by page key, from a failed build. */
 function scriptErrors(text: string, known: Set<string>): Map<string, string> {
@@ -625,6 +697,30 @@ function isModuleText(text: string): boolean {
 }
 
 /**
+ * The module every page's boot imports first. A WPT page is compiled outside an app build: its
+ * scripts run in the runner, not in the sources an app build copies and scans, so what they can
+ * create at run time cannot be proved from the page alone. Link and install both context
+ * implementations rather than guess, the way an app build keeps both when its feature scan is
+ * incomplete: a canvas page whose creation or context kind the scan could not resolve still gets
+ * the implementation it asks for.
+ */
+function writeFeatureModule(dir: string): string {
+  const file = "features.ts";
+  writeFileSync(join(dir, file), [
+    "// Generated by native wpt: both context implementations are linked in for the pages.",
+    `import { installCanvasFeatures } from ${JSON.stringify(importPath(dir, join(RUNTIME, "features.ts")))};`,
+    `import * as canvas from ${JSON.stringify(importPath(dir, join(RUNTIME, "canvas.ts")))};`,
+    `import * as webgl from ${JSON.stringify(importPath(dir, join(RUNTIME, "webgl.ts")))};`,
+    "installCanvasFeatures(",
+    "  { CanvasRenderingContext2D: canvas.CanvasRenderingContext2D, ImageData: canvas.ImageData, createContext: canvas.createContext },",
+    "  { WebGL2RenderingContext: webgl.WebGL2RenderingContext, createWebGL2Context: webgl.createWebGL2Context },",
+    ");",
+    "",
+  ].join("\n"));
+  return file;
+}
+
+/**
  * Writes the modules one page needs: one that builds its DOM, one holding its classic scripts in
  * document order (when it has any), and one that pulls them in in that order, so that importing
  * the page mounts it and then runs its scripts, with the DOM available.
@@ -638,6 +734,7 @@ function writePageModules(dir: string, job: Job): string[] {
   const boot = `b${key}.ts`;
   writeFileSync(join(dir, boot), [
     "// Generated by native wpt: the page's DOM, before its scripts run.",
+    'import "./features.ts";',
     `import { mount } from ${JSON.stringify(importPath(dir, join(RUNTIME, "app.ts")))};`,
     `import type { AppTables } from ${JSON.stringify(importPath(dir, join(RUNTIME, "app.ts")))};`,
     `import * as G from "./${gen}";`,
@@ -707,6 +804,8 @@ function writePageModules(dir: string, job: Job): string[] {
     loader += `import { wheel } from ${JSON.stringify(importPath(dir, join(RUNTIME, "app/scroll.ts")))}; `;
     // Input hit-tests where the page is now: lay it out first, as a browser has before input.
     loader += `import { frame } from ${JSON.stringify(importPath(dir, join(RUNTIME, "app/mount.ts")))}; `;
+    // test_driver.bless stands for a user's gesture: the activation it grants is the runtime's.
+    loader += `import { noteUserActivation } from ${JSON.stringify(importPath(dir, join(RUNTIME, "dom.ts")))}; `;
     if (handlers.length > 0) {
       loader += `import { attachHandler } from ${JSON.stringify(importPath(dir, join(RUNTIME, "app.ts")))}; `;
       for (const h of handlers) {
@@ -847,12 +946,16 @@ async function runBatchInDir(dir: string, jobs: Job[], outDir: string, hostObjs:
   let active = jobs.slice();
   const exe = join(dir, "runner");
   const write = () => {
-    const files: string[] = [];
+    const files: string[] = [writeFeatureModule(dir)];
     for (const j of active) files.push(...writePageModules(dir, j));
     return { main: writeMain(dir, active.map((j) => j.page.key), active.map((j) => j.layout), active.map((j) => j.test)), files };
   };
+  // The compiler is part of what a cached runner is: the same pages, runtime and flags built by a
+  // different scriptc are a different program, and the cache is shared machine-wide.
+  const compiler = await scriptcIdentity();
   const runnerKey = (main: string, files: string[]) => {
-    const h = createHash("sha256").update(sourceDigest()).update(RUNNER_BUILD_FLAGS.join("\0")).update(readFileSync(main));
+    const h = createHash("sha256").update(sourceDigest()).update(RUNNER_BUILD_FLAGS.join("\0"))
+      .update(compiler).update(readFileSync(main));
     for (const f of files) h.update(readFileSync(join(dir, f)));
     return join(RUNNER_CACHE, h.digest("hex"));
   };
@@ -883,7 +986,7 @@ async function runBatchInDir(dir: string, jobs: Job[], outDir: string, hostObjs:
     if (copyCached()) return true;
     // Type errors first, all of them in one pass: a page whose scripts don't typecheck is a skip
     // with the error as its reason, and the rest of the batch still builds.
-    const cov = await exec(findScriptc(), ["coverage", gen.main]);
+    const cov = await exec(requireScriptc(), ["coverage", gen.main]);
     if (cov.status !== 0 && cov.stdout + cov.stderr !== "") {
       const errs = scriptErrors(cov.stdout + cov.stderr, known);
       if (errs.size > 0) {
@@ -895,7 +998,7 @@ async function runBatchInDir(dir: string, jobs: Job[], outDir: string, hostObjs:
       }
     }
     for (let round = 0; ; round++) {
-      const sc = await exec(findScriptc(), ["build", gen.main, "--ffi", join(dir, "ffi.json"), "-o", exe, ...RUNNER_BUILD_FLAGS], 0, RUNNER_BUILD_ENV());
+      const sc = await exec(requireScriptc(), ["build", gen.main, "--ffi", join(dir, "ffi.json"), "-o", exe, ...RUNNER_BUILD_FLAGS], 0, RUNNER_BUILD_ENV());
       if (sc.status === 0) {
         if (store) {
           mkdirSync(RUNNER_CACHE, { recursive: true });
@@ -909,7 +1012,11 @@ async function runBatchInDir(dir: string, jobs: Job[], outDir: string, hostObjs:
       const errs = scriptErrors(sc.stdout + sc.stderr, known);
       const fresh = [...errs].filter(([k]) => !failures.has(k));
       if (fresh.length === 0 || round >= 8) {
-        const msg = (sc.stderr || sc.stdout).split("\n").find((l) => /error/.test(l)) ?? "scriptc build failed";
+        // The last line that names an error is scriptc's own account of the failure (its first
+        // line is often a warning or a file header); with none, the last line it wrote is still
+        // more use than a bare "build failed".
+        const lines = (sc.stderr || sc.stdout).split("\n").map((l) => l.trim()).filter(Boolean);
+        const msg = [...lines].reverse().find((l) => /error/i.test(l)) ?? lines[lines.length - 1] ?? "scriptc build failed";
         for (const j of active) out.set(j.page.key, `ERROR ${msg.trim()}`.slice(0, 200));
         return false;
       }
@@ -983,7 +1090,7 @@ async function runBatchInDir(dir: string, jobs: Job[], outDir: string, hostObjs:
       if (await prepare(false, true)) await run();
     }
   }
-  return { outputs: out, failures, built, startup };
+  return { outputs: out, failures, built, startup, dirs: [dir] };
 }
 
 /**
@@ -1011,8 +1118,29 @@ async function runBatch(index: number, jobs: Job[], outDir: string, hostObjs: st
   // A build that never succeeded is split, whoever the error was attributed to: the pages that
   // share the module failed with it. A runner that died before its first page began is split the
   // same way, for the same reason: the batch is one program, and smaller programs build and run.
-  const why = first.built === false ? "build failed"
-    : first.startup === true ? "the runner died before its first page" : "";
+  const why = first.built === false ? "build failed" : "";
+  // A program that dies before its first page cannot say which of its pages did it. Halve it and
+  // look again, the way a failed build is split: running every page on its own costs a build per
+  // page — tens of compiles for a batch of ten pages, hours for a larger default — while halving
+  // finds the page that cannot start in a logarithmic number of builds.
+  if (first.startup === true && jobs.length === 1) {
+    for (const j of jobs) first.outputs.set(j.page.key, "CRASH the runner died before its first page started");
+    return first;
+  }
+  if (first.startup === true && jobs.length > 1) {
+    const mid = Math.ceil(jobs.length / 2);
+    process.stderr.write(`\nnative wpt: batch ${index}: the runner died before its first page for ${jobs.length} page(s); splitting in halves\n`);
+    const half = async (part: Job[]): Promise<BatchOutput> =>
+      runBatch(splitIndex++, part, outDir, hostObjs, depth + 1);
+    const a = await half(jobs.slice(0, mid));
+    const b = await half(jobs.slice(mid));
+    const outputs = new Map(first.outputs);
+    const failures = new Map(first.failures);
+    for (const m of [a.outputs, b.outputs]) for (const [k, v] of m) outputs.set(k, v);
+    for (const m of [a.failures, b.failures]) for (const [k, v] of m) failures.set(k, v);
+    const dirs = [...(first.dirs ?? []), ...(a.dirs ?? []), ...(b.dirs ?? [])];
+    return { outputs, failures, built: true, dirs };
+  }
   if (jobs.length <= 1 || why === "") return first;
   if (depth === 0 && first.built === false) {
     // Say once what scriptc said, since no page's own reason carries it at this level.
@@ -1021,22 +1149,6 @@ async function runBatch(index: number, jobs: Job[], outDir: string, hostObjs: st
     }
   }
   if (depth >= MAX_SPLIT_DEPTH) {
-    // One page's tables can keep a whole program from starting, so a batch that still cannot
-    // start at this depth is broken into one-page programs: every page runs on its own, and only
-    // the page whose program cannot start is reported as a crash.
-    if (first.startup === true && jobs.length > 1) {
-      const outputs = new Map(first.outputs);
-      const failures = new Map(first.failures);
-      for (let n = 0; n < jobs.length; n++) {
-        const part = await runBatch(index * 1000 + n + 1, [jobs[n]], outDir, hostObjs, depth + 1);
-        for (const [k, v] of part.outputs) outputs.set(k, v);
-        for (const [k, v] of part.failures) failures.set(k, v);
-      }
-      return { outputs, failures, built: true };
-    }
-    if (first.startup === true) {
-      for (const j of jobs) first.outputs.set(j.page.key, "CRASH the runner died before its first page started");
-    }
     process.stderr.write(`\nnative wpt: batch ${index}: ${why} for ${jobs.length} page(s); reported as build failures\n`);
     return first;
   }
@@ -1082,41 +1194,136 @@ function compareImages(a: string, b: string, fuzzy: Test["fuzzy"], mismatch: boo
 // ---------------------------------------------------------------------------
 // Commands
 
-function fetch(): void {
-  if (!existsSync(WPT)) {
-    mkdirSync(dirname(WPT), { recursive: true });
-    const c = spawnSync("git", ["clone", "--filter=blob:none", "--depth", "1", "--sparse", "https://github.com/web-platform-tests/wpt.git", WPT], { stdio: "inherit" });
-    if (c.status !== 0) process.exit(1);
+/**
+ * The WPT revision the gate's coverage numbers are made at. Inside the repository the answer is
+ * scripts/gate/bars.json, so the two can only move together; a shipped package doesn't carry that
+ * file, and uses the revision constant it was built with (a test keeps it equal to bars.json).
+ */
+function pinnedRevision(): string {
+  const bars = join(ROOT, "..", "..", "scripts", "gate", "bars.json");
+  let rev = WPT_REVISION;
+  if (existsSync(bars)) {
+    try {
+      const parsed = JSON.parse(readFileSync(bars, "utf8")) as { coverage?: { wptRevision?: string } };
+      rev = String(parsed.coverage?.wptRevision ?? "");
+    } catch (e) {
+      console.error(`native wpt: could not read ${bars}: ${String(e)}`);
+      process.exit(1);
+    }
   }
-  // Add to the directories already checked out rather than replacing them: the checkout is shared
-  // by every native checkout on the machine, and an older one must not drop directories a newer
-  // one added.
-  const current = spawnSync("git", ["-C", WPT, "sparse-checkout", "list"], { encoding: "utf8" });
-  const dirs = new Set(SPARSE.map((d) => `/${d}/`));
-  for (const line of (current.stdout ?? "").split("\n")) if (line.trim()) dirs.add(line.trim());
-  const s = spawnSync("git", ["-C", WPT, "sparse-checkout", "set", "--no-cone", ...[...dirs].sort()], { stdio: "inherit" });
-  process.exit(s.status ?? 1);
-}
-
-async function run(args: string[]): Promise<void> {
-  if (!existsSync(WPT)) {
-    console.error(`native wpt: no WPT checkout at ${WPT}; run 'native wpt fetch' first`);
+  if (!/^[0-9a-f]{40}$/.test(rev)) {
+    console.error(`native wpt: no full WPT revision to fetch (expected coverage.wptRevision in ${existsSync(bars) ? bars : "the package's wpt-pin constant"})`);
     process.exit(1);
   }
-  const opt = (name: string) => {
+  return rev;
+}
+
+function fetch(): void {
+  const rev = pinnedRevision();
+  if (!existsSync(WPT)) {
+    mkdirSync(dirname(WPT), { recursive: true });
+    // An empty repository with one shallow, blobless fetch of the pinned commit: one commit and
+    // no file contents until the sparse checkout asks for them, so a first fetch downloads neither
+    // the repository's history nor the files of the directories it doesn't take.
+    const init = spawnSync("git", ["init", "-q", WPT], { stdio: "inherit" });
+    if (init.status !== 0) process.exit(1);
+    const remote = spawnSync("git", ["-C", WPT, "remote", "add", "origin", "https://github.com/web-platform-tests/wpt.git"], { stdio: "inherit" });
+    if (remote.status !== 0) process.exit(1);
+    const first = spawnSync("git", ["-C", WPT, "fetch", "--depth", "1", "--filter=tree:0", "origin", rev], { stdio: "inherit" });
+    if (first.status !== 0) process.exit(1);
+  }
+  // The checkout is the pinned revision, whatever it held before: fetch that one commit by hash
+  // when it isn't here already. A server that refuses a request for a commit it didn't advertise
+  // ("Server does not allow request for unadvertised object") is answered by fetching the whole
+  // history instead — slower, but it gets the commit.
+  const has = spawnSync("git", ["-C", WPT, "cat-file", "-e", `${rev}^{commit}`]);
+  if (has.status !== 0) {
+    const f = spawnSync("git", ["-C", WPT, "fetch", "--depth", "1", "--filter=blob:none", "origin", rev], { stdio: "inherit" });
+    if (f.status !== 0) {
+      console.warn("native wpt: the server refused a fetch of that commit; fetching the full history instead");
+      const deep = spawnSync("git", ["-C", WPT, "fetch", "--unshallow", "origin"], { stdio: "inherit" });
+      if (deep.status !== 0) spawnSync("git", ["-C", WPT, "fetch", "origin"], { stdio: "inherit" });
+      const again = spawnSync("git", ["-C", WPT, "cat-file", "-e", `${rev}^{commit}`]);
+      if (again.status !== 0) {
+        console.error(`native wpt: ${rev} is not in ${WPT} and the server did not offer it`);
+        process.exit(1);
+      }
+    }
+  }
+  // The sparse directories are set before anything is checked out, in cone mode: the checkout
+  // materialises only them, and with the fetch above keeping blobs out, a first fetch neither
+  // downloads nor writes the rest of the tree. The directories already checked out are added to
+  // rather than replaced: the checkout is shared by every native checkout on the machine, and an
+  // older one must not drop directories a newer one added.
+  const current = spawnSync("git", ["-C", WPT, "sparse-checkout", "list"], { encoding: "utf8" });
+  const dirs = new Set(SPARSE);
+  for (const line of (current.stdout ?? "").split("\n")) {
+    const dir = line.trim().replace(/^\/+|\/+$/g, "");
+    if (dir !== "") dirs.add(dir);
+  }
+  const set = spawnSync("git", ["-C", WPT, "sparse-checkout", "set", "--cone", ...[...dirs].sort()], { stdio: "inherit" });
+  if (set.status !== 0) process.exit(1);
+  const co = spawnSync("git", ["-C", WPT, "-c", "advice.detachedHead=false", "checkout", rev], { stdio: "inherit" });
+  if (co.status !== 0) process.exit(1);
+  const head = spawnSync("git", ["-C", WPT, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
+  if (head !== rev) {
+    console.error(`native wpt: ${WPT} is at ${head}, not the pinned ${rev}`);
+    process.exit(1);
+  }
+  process.exit(0);
+}
+
+async function run(rawArgs: string[]): Promise<void> {
+  // `--name=value` is the same option as `--name value`. Expand it first, so a value never ends up
+  // treated as a directory and an option is never silently ignored.
+  const args: string[] = [];
+  for (const arg of rawArgs) {
+    const match = /^(--[^=]+)=(.*)$/.exec(arg);
+    if (match === null) args.push(arg);
+    else args.push(match[1], match[2]);
+  }
+  const usage = (message: string): never => {
+    console.error(`native wpt: ${message}`);
+    process.exit(2);
+  };
+  const opt = (name: string): string | undefined => {
     const i = args.indexOf(name);
     if (i < 0) return undefined;
-    const v = args[i + 1];
+    const value = args[i + 1];
+    if (value === undefined || value.startsWith("--")) usage(`${name} needs a value`);
     args.splice(i, 2);
-    return v;
+    return value;
+  };
+  const flag = (name: string): boolean => {
+    const i = args.indexOf(name);
+    if (i < 0) return false;
+    args.splice(i, 1);
+    return true;
   };
   const filter = opt("--filter");
   const set = opt("--set");
+  const shard = (() => {
+    try {
+      return parseShard(opt("--shard"));
+    } catch (error) {
+      return usage((error as Error).message);
+    }
+  })();
+  const smoke = (() => {
+    try {
+      return parseSmoke(opt("--smoke"));
+    } catch (error) {
+      return usage((error as Error).message);
+    }
+  })();
+  const verbose = flag("--verbose");
   const extended = set === "extended" || process.env.NATIVE_WPT_EXTENDED === "1";
-  // The default batch is fifty pages: a runner holds all of its pages in one program, and a
-  // hundred pages can make a document the program cannot start, which would report every page in
-  // the batch as crashing at startup. Fifty starts.
-  const batchSize = Number(opt("--batch") ?? 50);
+  // The default batch is ten pages. A runner holds all of its pages in one program, and the dev
+  // build of that program holds a few gigabytes per page group; fifty pages makes a compiler of
+  // four to five gigabytes, which a machine with 8 GB cannot finish (the build is killed, and the
+  // batch reports every page as a failed build) and can make a document the program cannot start.
+  // Ten starts on a small machine and splits cleanly on a large one.
+  const batchSize = Number(opt("--batch") ?? 10);
   // A build holds a few gigabytes (scriptc plus its LLVM helper), so the default count of at-once
   // batches is bounded by memory as well as by cores: eight builds on a 16 GB machine would be
   // killed for running the machine out of memory, which the build then reports as a batch that
@@ -1134,7 +1341,16 @@ async function run(args: string[]): Promise<void> {
   // The committed results are the macOS host's. A Linux run writes its own file instead of
   // overwriting them.
   const outFile = resolve(opt("--out") ?? join(ROOT, "wpt", MACOS ? "results.json" : "results-linux.json"));
-  const verbose = args.includes("--verbose");
+  // Everything left must be a directory. A stray option is a mistake, not something to run the
+  // whole suite for: fail closed.
+  for (const arg of args) if (arg.startsWith("--")) usage(`unknown option ${arg}`);
+  if (!existsSync(WPT)) {
+    console.error(`native wpt: no WPT checkout at ${WPT}; run 'native wpt fetch' first`);
+    process.exit(1);
+  }
+  // A run cannot build a single page without its compiler, so it says so before it starts
+  // instead of reporting every page of every batch as a build failure.
+  requireScriptc();
   const dirs = args.filter((a) => !a.startsWith("--"));
   // No directory named: the default set, plus the extended one for a full run.
   if (dirs.length === 0 && extended) dirs.push(...DEFAULT_DIRS, ...EXTENDED_DIRS);
@@ -1153,7 +1369,17 @@ async function run(args: string[]): Promise<void> {
     process.exit(1);
   }
   const results: Result[] = [];
-  const runnable: { test: Test; page: Page; matchRefs: Page[]; mismatchRefs: Page[] }[] = [];
+  // A runnable test as the enumeration finds it: the key of its page and of each reference, with
+  // the reference paths, but not the compiled documents. The run selects a slice of these and
+  // compiles only that slice (below), so enumerating a whole directory set does not keep every
+  // compiled document alive at once.
+  interface Ready {
+    test: Test;
+    key: string;
+    matchRefs: { key: string; path: string }[];
+    mismatchRefs: { key: string; path: string }[];
+  }
+  let runnable: Ready[] = [];
   for (const f of files.sort()) {
     if (filter && !new RegExp(filter).test(relative(WPT, f))) continue;
     const c = classify(f);
@@ -1173,6 +1399,9 @@ async function run(args: string[]): Promise<void> {
     // references, so one of them with unsupported CSS doesn't sink a test whose other is fine.
     const matchRefs: Page[] = [];
     const mismatchRefs: Page[] = [];
+    // The same references as path and key, for the run's second compile of its selected pages.
+    const matchRefPaths: { key: string; path: string }[] = [];
+    const mismatchRefPaths: { key: string; path: string }[] = [];
     const refReasons: string[] = [];
     let refError = "";
     if (c.kind === "reftest") {
@@ -1183,7 +1412,10 @@ async function run(args: string[]): Promise<void> {
           break;
         }
         if ("reasons" in r) refReasons.push(...r.reasons);
-        else matchRefs.push(r);
+        else {
+          matchRefs.push(r);
+          matchRefPaths.push({ key: r.key, path: refPath });
+        }
       }
       if (refError === "") {
         for (const refPath of c.mismatchRefs ?? []) {
@@ -1193,7 +1425,10 @@ async function run(args: string[]): Promise<void> {
             break;
           }
           if ("reasons" in r) refReasons.push(...r.reasons);
-          else mismatchRefs.push(r);
+          else {
+            mismatchRefs.push(r);
+            mismatchRefPaths.push({ key: r.key, path: refPath });
+          }
         }
       }
     }
@@ -1216,20 +1451,63 @@ async function run(args: string[]): Promise<void> {
       results.push({ path: c.path, kind: c.kind, status: "skip", reason: sp });
       continue;
     }
-    runnable.push({ test: c, page: p, matchRefs, mismatchRefs });
+    runnable.push({ test: c, key: p.key, matchRefs: matchRefPaths, mismatchRefs: mismatchRefPaths });
+  }
+  // Every page that could run has its verdict; the documents the enumeration compiled are not
+  // needed again until the run knows which pages it executes. Drop them, so a whole-suite
+  // enumeration holds only paths and verdicts, not one compiled document per page.
+  pageCache.clear();
+
+  // A CI job runs one slice of the suite: a smoke sample of every selected directory, one shard of
+  // the pages, or both. The sample and shards only reorder and cut the runnable list, so the pages
+  // one job runs are the same whichever machine runs it. Results for pages this job did not select
+  // are dropped with them, so a skipped page elsewhere in the suite cannot look like a failure in
+  // this job's report.
+  if (smoke !== null) {
+    // A page the base results skip was never expected to run on this platform; leaving it in a
+    // smoke sample can turn a platform gap into a new error a pull request cannot fix.
+    const skipped = baseSkipPages(process.env.GITHUB_BASE_REF);
+    if (skipped.size > 0) runnable = runnable.filter((r) => !skipped.has(r.test.path));
+    runnable = smokePages(runnable, (r) => r.test.path, dirs.length > 0 ? dirs : DEFAULT_DIRS, smoke);
+  }
+  if (shard.count > 1) runnable = shardPages(runnable, (r) => r.test.path, shard);
+  if (smoke !== null || shard.count > 1) {
+    const selected = new Set(runnable.map((r) => r.test.path));
+    // Runnable pages are the slice; a frontend error or crash is not runnable and must survive
+    // every slice, or a shard would silently drop the compiler failures this run exists to report.
+    for (let at = results.length - 1; at >= 0; at--) {
+      if (!keepResult(results[at].path, results[at].status, selected)) results.splice(at, 1);
+    }
   }
 
-  // Unique pages to render (references are shared between tests).
+  // Unique pages to render (references are shared between tests). Only the selected slice is
+  // compiled here: a shard of a full run is a fraction of the suite, and holding the whole suite's
+  // documents is what ran the enumeration out of memory.
+  const compiled = (path: string, withScripts: boolean, testharness: boolean, key: string): Page => {
+    const page = compilePage(path, withScripts, testharness);
+    // The page compiled and the enumeration saw the same thing, so its verdict still holds.
+    if ("error" in page || "reasons" in page || page.key !== key) {
+      throw new Error(`native wpt: ${path} changed between selection and compile: ${JSON.stringify(page).slice(0, 200)}`);
+    }
+    return page;
+  };
   const jobs = new Map<string, Job>();
   for (const r of runnable) {
-    const prev = jobs.get(r.page.key);
-    jobs.set(r.page.key, {
-      page: r.page,
+    const page = compiled(r.test.path, r.test.kind === "reftest" || r.test.kind === "testharness", r.test.kind === "testharness", r.key);
+    const prev = jobs.get(page.key);
+    jobs.set(page.key, {
+      page,
       layout: r.test.kind === "layout" || (prev?.layout ?? false),
       test: r.test.kind === "testharness" || (prev?.test ?? false),
     });
-    for (const ref of r.matchRefs) if (!jobs.has(ref.key)) jobs.set(ref.key, { page: ref, layout: false, test: false });
-    for (const ref of r.mismatchRefs) if (!jobs.has(ref.key)) jobs.set(ref.key, { page: ref, layout: false, test: false });
+    for (const ref of r.matchRefs) {
+      if (jobs.has(ref.key)) continue;
+      jobs.set(ref.key, { page: compiled(ref.path, true, false, ref.key), layout: false, test: false });
+    }
+    for (const ref of r.mismatchRefs) {
+      if (jobs.has(ref.key)) continue;
+      jobs.set(ref.key, { page: compiled(ref.path, true, false, ref.key), layout: false, test: false });
+    }
   }
   const outDir = join(WORK, "snapshots");
   rmSync(outDir, { recursive: true, force: true });
@@ -1246,12 +1524,12 @@ async function run(args: string[]): Promise<void> {
     // A page whose scripts scriptc refused has a verdict of its own (a skip), so it is ready too:
     // an interrupted run keeps it along with the pages that ran.
     const hasRun = (key: string): boolean => outputs.has(key) || scriptFailures.has(key);
-    const ready = hasRun(r.page.key) &&
+    const ready = hasRun(r.key) &&
       r.matchRefs.every((ref) => hasRun(ref.key)) && r.mismatchRefs.every((ref) => hasRun(ref.key));
     if (!ready && !final) continue;
     // A page whose scripts scriptc refused is a skip with the error; a script that throws while
     // running is an error, since what the page shows then isn't what it means to show.
-    const failed = scriptFailures.get(r.page.key);
+    const failed = scriptFailures.get(r.key);
     let refFailed: string | undefined;
     for (const ref of r.matchRefs) if (refFailed === undefined) refFailed = scriptFailures.get(ref.key);
     for (const ref of r.mismatchRefs) if (refFailed === undefined) refFailed = scriptFailures.get(ref.key);
@@ -1260,8 +1538,23 @@ async function run(args: string[]): Promise<void> {
       target.push({ path: r.test.path, kind: r.test.kind, status: "skip", reason: `${failed === undefined ? "reference script: " : "script: "}${msg}` });
       continue;
     }
-    const out = outputs.get(r.page.key) ?? "ERROR no output";
+    const out = outputs.get(r.key) ?? "ERROR no output";
     const refOuts = [...r.matchRefs, ...r.mismatchRefs].map((ref) => outputs.get(ref.key) ?? "ERROR no output");
+    // A script module scriptc could not compile reports its SC error while the page runs: a
+    // deferred construct throws where it runs, and on a host where the trap aborts the page is a
+    // crash with the same message. Either way it is the compile failure the build-time path above
+    // already turns into a skip, not the page's own failure.
+    const compileGap = (o: string): boolean =>
+      /^(RUNTIME|CRASH)\b/.test(o) && (/scriptc: not compiled/.test(o) || /has no scriptc lowering yet/.test(o));
+    const gap = compileGap(out) ? out : refOuts.find(compileGap);
+    if (gap !== undefined) {
+      const why = gap.replace(/^RUNTIME /, "").replace(/^CRASH /, "").replace(/^script threw: /, "");
+      target.push({
+        path: r.test.path, kind: r.test.kind, status: "skip",
+        reason: (compileGap(out) ? "script: " : "reference script: ") + why.slice(0, 200),
+      });
+      continue;
+    }
     // A page that throws is the test's error; a reference page that throws is the test's error
     // too, since what it draws then isn't the picture the test compares against — but the reason
     // says which page it was, so a reference's own script isn't read as the test's.
@@ -1305,10 +1598,10 @@ async function run(args: string[]): Promise<void> {
     } else {
       // The page passes when it matches any one of its match references and differs from every
       // one of its mismatch references; the closest reference names the difference otherwise.
-      const testRaw = join(outDir, `${r.page.key}.rgba`);
-      const cmpOf = (ref: Page, mismatch: boolean) => compareImages(testRaw, join(outDir, `${ref.key}.rgba`), r.test.fuzzy, mismatch);
-      const matches = r.matchRefs.map((ref) => cmpOf(ref, false));
-      const differs = r.mismatchRefs.map((ref) => cmpOf(ref, true));
+      const testRaw = join(outDir, `${r.key}.rgba`);
+      const cmpOf = (key: string, mismatch: boolean) => compareImages(testRaw, join(outDir, `${key}.rgba`), r.test.fuzzy, mismatch);
+      const matches = r.matchRefs.map((ref) => cmpOf(ref.key, false));
+      const differs = r.mismatchRefs.map((ref) => cmpOf(ref.key, true));
       const ok = (matches.length === 0 || matches.some((c) => c.pass)) && differs.every((c) => c.pass);
       const cmps = matches.concat(differs);
       const nearest = cmps.reduce((a, b) => (b.pixels < a.pixels ? b : a));
@@ -1480,6 +1773,7 @@ function composeShow(test: Buffer, ref: Buffer | null): Buffer {
 }
 
 async function show(args: string[]): Promise<void> {
+  requireScriptc();
   const target = args.find((a) => !a.startsWith("--"));
   if (!target) {
     console.error("usage: native wpt show <test path relative to the WPT root>");
@@ -1570,7 +1864,7 @@ export async function main(args: string[]): Promise<void> {
   else if (sub === "run") await run(args.slice(1));
   else if (sub === "show") await show(args.slice(1));
   else {
-    console.error("usage: native wpt <fetch|run|show> [dir...] [--set extended] [--filter re] [--batch n] [--jobs n] [--out file] [--verbose]");
+    console.error("usage: native wpt <fetch|run|show> [dir...] [--set extended] [--filter re] [--shard i/n] [--smoke fraction] [--batch n] [--jobs n] [--out file] [--verbose]");
     console.error("  --set extended (or NATIVE_WPT_EXTENDED=1) adds the html dirs a full run measures");
     process.exit(2);
   }

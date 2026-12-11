@@ -79,6 +79,31 @@ export function isBlankPieces(pieces: Piece[]): boolean {
 }
 
 /**
+ * True when a run of pieces draws no line box: collapsible white space, inline box edges and
+ * out-of-flow boxes leave no line behind, so the block edges on either side of the run still
+ * adjoin. A forced break (a <br>) or preserved white space (white-space: pre, pre-wrap,
+ * break-spaces) makes a line, so such a run is not blank. A soft hyphen shows only where the
+ * line breaks, so on its own it leaves no line.
+ */
+export function isNoLineBoxRun(pieces: Piece[]): boolean {
+  for (const p of pieces) {
+    if (p.kind === K_OPEN || p.kind === K_CLOSE) {
+      // An empty inline box still makes a line box when its edge shows: padding, a border or a
+      // margin is drawn (or takes space) on the line, so the block edges either side of it do
+      // not adjoin and a nested margin must not be trimmed across it. An edge at a break inside
+      // the box draws nothing (bare).
+      if (!p.bare && edgeShows(p.style)) return false;
+      continue;
+    }
+    if (p.kind === K_ABS || p.kind === K_SPACE) continue;
+    if (p.kind === K_SHY) continue;
+    if (p.kind === K_TEXT && p.style.sv[P.P_WHITE_SPACE] === P.W_NOWRAP && !/[^ \t\f\r\n]/.test(p.text)) continue;
+    return false;
+  }
+  return true;
+}
+
+/**
  * True for a run of pieces that is nothing but collapsible white space. Such a run makes no line
  * box: white space between block-level boxes, or before the first one, leaves no line behind.
  * `nowrap` keeps its spaces as text so they can hang at the end of a line, but they still collapse
@@ -98,11 +123,13 @@ export function isCollapsibleRun(pieces: Piece[]): boolean {
  * Gives the out-of-flow boxes of a run that makes no line box their static position: the block's
  * content edge at the point in the flow the run would have been laid out at.
  */
-export function placeAbsOfBlankRun(pieces: Piece[], pl: number, top: number): void {
+export function placeAbsOfBlankRun(pieces: Piece[], pl: number, top: number,
+  insetOf: (style: Node) => number = () => 0): void {
   for (const p of pieces) {
     if (p.kind !== K_ABS) continue;
-    // The run holds no content, so the box is at its start.
-    p.style.staticX = pl;
+    // The run holds no content, so the box sits where an empty inline box would: the caller says
+    // how far into the line that is (floats and the line's alignment), for an inline-level box.
+    p.style.staticX = pl + (p.style.wasInline ? insetOf(p.style) : 0);
     p.style.staticY = top;
     p.style.staticValid = true;
   }
@@ -349,9 +376,16 @@ export function pushText(style: Node, owner: Node, text: string, out: Piece[]): 
   const isSpace = (ch: string) => ch === " " || ch === "\t";
   // `text-transform` changes the rendered text, not the DOM's.
   text = transformText(style, text);
+  // `hyphens: none` takes the soft hyphens out before the system line breaker sees them: a break
+  // the breaker offers at one is a break this run may not take.
+  if (style.sv[P.P_HYPHENS] === P.HY_NONE) text = text.replace(/\u00ad/g, "");
   // Where the system's line breaker lets a line break inside a word, for the language and
-  // `line-break` value the run has.
-  const lineBreaks = wrap ? lineBreakOffsets(style, text) : null;
+  // `line-break` value the run has. A break at a soft hyphen is left to pushWord: it must make a
+  // K_SHY piece so the mark shows when the break is taken.
+  const breaksAt = wrap ? lineBreakOffsets(style, text) : null;
+  const lineBreaks = breaksAt === null
+    ? null
+    : breaksAt.filter((o) => text[o - 1] !== "\u00ad" && text[o] !== "\u00ad");
   // A preserved tab advances to the next tab stop, which `tab-size` spaces wide; the column it
   // starts from is counted in characters on the line so far.
   const tabSize = style.sv[P.P_TAB_SIZE];
@@ -1112,23 +1146,23 @@ export function breakLines(pieces: Piece[], avail: number, avails?: number[], fi
  * text-wrap: balance. The block keeps the number of lines it wraps to, and its words are handed
  * out so that every line is about as wide as the others: the line that starts with the last word
  * of the text is the one that grows, instead of a long first line and a short last one. A browser
- * balances only a short block, and never one with a forced break in it.
+ * balances only a short block, and stops at a forced break.
  */
 export function balanceLines(pieces: Piece[], avail: number, lines: Line[], indent: number): Line[] {
-  // A forced break starts a new group of lines, and each group is balanced on its own: the
-  // lines either side of it are not each other's business, and the six-line limit is each
-  // group's own.
-  const out: Line[] = [];
-  let start = 0;
-  let ind = indent;
+  // A forced break ends the balancing: Chrome balances the lines up to the first break and
+  // leaves the groups after it as they wrapped. (css-text-4 says the groups are processed
+  // separately, but Chrome 158 does not balance a group that follows a break; Native follows
+  // Chrome here.)
+  let end = pieces.length;
   for (let i = 0; i < pieces.length; i++) {
     if (pieces[i].kind !== K_BREAK) continue;
-    out.push(...balanceSegment(pieces.slice(start, i + 1), avail, ind));
-    start = i + 1;
-    ind = 0;
+    end = i + 1;
+    break;
   }
-  if (start < pieces.length) out.push(...balanceSegment(pieces.slice(start), avail, ind));
-  return out.length === lines.length ? out : lines;
+  const balanced = balanceSegment(pieces.slice(0, end), avail, indent);
+  if (balanced.length === 0 || balanced.length > lines.length) return lines;
+  if (balanced.length === lines.length) return balanced;
+  return [...balanced, ...lines.slice(balanced.length)];
 }
 
 /**
@@ -1137,17 +1171,115 @@ export function balanceLines(pieces: Piece[], avail: number, lines: Line[], inde
  * in, or one outside the six lines balancing covers, keeps the lines it came with.
  */
 function balanceSegment(seg: Piece[], avail: number, indent: number): Line[] {
-  const natural = breakLines(seg, avail, undefined, indent);
-  if (natural.length < 2 || natural.length > 6) return natural;
-  let lo = 1;
-  let hi = avail;
-  for (let i = 0; i < 14 && hi - lo > 0.25; i++) {
-    const mid = (lo + hi) / 2;
-    if (breakLines(seg, mid, undefined, indent).length <= natural.length) hi = mid;
-    else lo = mid;
+  // A group ends at its forced break, when it has one: the break is not a word and the line it
+  // opens belongs to the content after it, so only the pieces before it are balanced here.
+  const trailing = seg.length > 0 && seg[seg.length - 1].kind === K_BREAK ? seg[seg.length - 1] : null;
+  const body = trailing === null ? seg : seg.slice(0, -1);
+  const natural = breakLines(body, avail, undefined, indent);
+  const finish = (lines: Line[]): Line[] => {
+    // The break ends the group's last line; one that clears floats opens the line the next
+    // group starts on, and that line is the natural one after this group.
+    if (trailing !== null && lines.length > 0) lines[lines.length - 1].forced = true;
+    return lines;
+  };
+  if (natural.length < 2 || natural.length > 6) return finish(natural);
+  if (body.length === 0 || body.some((p) => p.kind === K_BREAK)) return finish(natural);
+  // Where a line may start: after a space or a soft hyphen, or before a piece the text marked as
+  // a break opportunity. This is a partition problem, not a width search: an even split of a
+  // 16-word block is 6/5/5, which no greedy layout at one width can produce (it makes 6/6/4 at
+  // every width that keeps three lines).
+  const starts: number[] = [0];
+  for (let i = 1; i < body.length; i++) {
+    const prev = body[i - 1], cur = body[i];
+    if (prev.kind === K_SPACE || prev.kind === K_PSPACE || prev.kind === K_BSPACE ||
+      prev.kind === K_SHY || cur.brk) starts.push(i);
   }
-  const best = breakLines(seg, hi, undefined, indent);
-  return best.length === natural.length ? best : natural;
+  starts.push(body.length);
+  if (starts.length < natural.length + 1) return finish(natural);
+  // The search below is quadratic in the number of opportunities, and hostile text (thousands
+  // of tiny soft-hyphen-only words that still wrap to six lines) can offer very many. Past a
+  // generous cap the block keeps its natural wrap, so balancing stays bounded.
+  const MAX_STARTS = 512;
+  if (starts.length > MAX_STARTS) return finish(natural);
+  // A range's width, with the spaces at either edge left out, from prefix sums and the nearest
+  // non-space on each side: each range is O(1), so the six-line search is bounded by the cap.
+  const prefix: number[] = [0];
+  for (let i = 0; i < body.length; i++) prefix.push(prefix[i] + body[i].w);
+  const nextNonSpace: number[] = new Array(body.length + 1);
+  nextNonSpace[body.length] = body.length;
+  for (let i = body.length - 1; i >= 0; i--) nextNonSpace[i] = body[i].kind === K_SPACE ? nextNonSpace[i + 1] : i;
+  const prevNonSpace: number[] = new Array(body.length);
+  let nonSpace = -1;
+  for (let i = 0; i < body.length; i++) {
+    if (body[i].kind !== K_SPACE) nonSpace = i;
+    prevNonSpace[i] = nonSpace;
+  }
+  const width = (a: number, b: number): number => {
+    const lo = nextNonSpace[a];
+    if (lo >= b) return 0;
+    const hi = prevNonSpace[b - 1];
+    return hi < lo ? 0 : prefix[hi + 1] - prefix[lo];
+  };
+  const n = natural.length;
+  const total = width(0, body.length);
+  const target = total / n;
+  const m = starts.length;
+  const cost: number[][] = [];
+  const from: number[][] = [];
+  for (let k = 0; k <= n; k++) {
+    cost.push(new Array(m).fill(Infinity));
+    from.push(new Array(m).fill(-1));
+  }
+  cost[0][0] = 0;
+  for (let k = 1; k <= n; k++) {
+    for (let i = 1; i < m; i++) {
+      for (let j = k - 1; j < i; j++) {
+        const prev = cost[k - 1][j];
+        if (prev === Infinity) continue;
+        const w = width(starts[j], starts[i]);
+        if (w > (j === 0 ? avail - indent : avail) + 0.5) continue;
+        const c = prev + (w - target) * (w - target);
+        if (c < cost[k][i]) {
+          cost[k][i] = c;
+          from[k][i] = j;
+        }
+      }
+    }
+  }
+  if (cost[n][m - 1] === Infinity) return finish(natural);
+  const cuts: number[] = [];
+  for (let k = n, i = m - 1; k > 0; k--) {
+    const j = from[k][i];
+    if (j < 0) return finish(natural);
+    cuts.push(i);
+    i = j;
+  }
+  cuts.push(0);
+  cuts.reverse();
+  const out: Line[] = [];
+  for (let k = 0; k < n; k++) {
+    const a = starts[cuts[k]], b = starts[cuts[k + 1]];
+    // A soft hyphen at the break is the mark the taken break shows: breakLines places it only
+    // when a following piece pushes the line over, and here the slice ends at the break.
+    const last = body[b - 1];
+    const shy = b > a && last.kind === K_SHY ? last : null;
+    const slice = body.slice(a, shy === null ? b : b - 1);
+    const built = breakLines(slice, avail, undefined, k === 0 ? indent : 0);
+    if (built.length !== 1) return finish(natural);
+    if (shy !== null) {
+      const line = built[0];
+      const tail = line.items.length > 0 ? line.items[line.items.length - 1] : null;
+      if (tail !== null && tail.kind === K_TEXT && tail.style === shy.style) {
+        tail.text += "-";
+        tail.w = textWidth(tail.style, tail.text);
+      } else {
+        const item = new Placed(K_TEXT, shy.style, shy.owner, "-", 0, shy.w, shy.w);
+        line.items.push(item);
+      }
+    }
+    out.push(built[0]);
+  }
+  return out.length === n ? finish(out) : finish(natural);
 }
 
 /**
@@ -1667,7 +1799,9 @@ function placeLines(el: Node, lines: Line[], innerW: number, pl: number, top: nu
         if (item.kind === K_ABS) {
           // An out-of-flow box here still needs its static position (the top of where the line
           // would have been).
-          item.style.staticX = item.style.wasInline ? pl + item.x : pl;
+          // The line's own start, floats and indent included, is where an inline-level box
+          // would have gone (CSS 2.1 9.4.2); a block-level one starts at the content edge.
+          item.style.staticX = item.style.wasInline ? pl + lineOff + item.x : pl;
           item.style.staticY = y;
           item.style.staticValid = true;
           continue;

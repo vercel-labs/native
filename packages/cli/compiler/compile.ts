@@ -9,7 +9,7 @@
 // What's left for runtime: class and :hover/:active checks for conditional rules,
 // inheritance, layout, and paint.
 
-import { readFileSync, existsSync, writeFileSync, mkdirSync } from "node:fs";
+import { readFileSync, existsSync, writeFileSync, mkdirSync, openSync, closeSync, writeSync, lstatSync, chmodSync, rmSync, renameSync, constants as fsConstants } from "node:fs";
 import { basename, dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
@@ -140,6 +140,10 @@ export interface CompiledApp {
   fonts: FontFace[]; // @font-face faces, one per file
   images: string[]; // image files referenced by <img> and backgrounds, in table order
   ids: string[]; // the ids the page's elements carry, in tree order (named access on the window)
+  /** Whether the build should link the file pickers (and the rest of the file features): the page
+   *  has a file input or a download link, or a script can reach one (its text names the file
+   *  APIs, a file field or a picker). A build that doesn't pays nothing for them. */
+  usesPickers: boolean;
   stats: {
     elements: number; rules: number; rulesDropped: number; conditionalRules: number; dynamicSelectors: number;
     staticChains: number; runtimeChains: number;
@@ -316,6 +320,9 @@ export interface CompileOptions {
   /** Give the page the runner's testharness API in place of /resources/testharness.js, and leave
    *  testharnessreport.js out (the runner reads the outcome itself). */
   testharness?: boolean;
+  /** A page the WPT runner renders: a reftest gets the runner's test driver too, in place of the
+   *  WebDriver plumbing that has nothing to talk to here. */
+  runner?: boolean;
   /** Source text of everything the app's scripts import, transitively. Elements a package
    *  builds are invisible to the build otherwise: their tags and class names have to count
    *  as possible, and their DOM calls make the tree dynamic. */
@@ -398,6 +405,86 @@ function jsxElements(src: string): { tags: string[]; any: boolean; unknown: bool
   return { tags, any, unknown };
 }
 
+/** The private directory a build writes a `data:` payload into: one per user under the system
+ *  temp directory, mode 0700 and owned by this process's user. A fixed name in a world-writable
+ *  directory is a name another local user can take first — a directory or file they own there
+ *  decides what a build reads — so the directory is per-user, checked, and tightened when an
+ *  earlier version left it open. Anything else at the path fails the build instead of being
+ *  trusted. */
+function privateTempDir(kind: string): string {
+  const uid = process.getuid?.();
+  const dir = join(tmpdir(), uid === undefined ? kind : `${kind}-${uid}`);
+  try {
+    mkdirSync(dir, { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  }
+  // lstat, so a symlink planted at the name reads as one rather than as what it points at.
+  const st = lstatSync(dir);
+  if (!st.isDirectory()) {
+    throw new Error(`native: ${dir} exists and is not a private directory; remove it and build again`);
+  }
+  if (uid !== undefined && st.uid !== uid) {
+    throw new Error(`native: ${dir} belongs to another user; remove it and build again`);
+  }
+  // An earlier version of the build left it group- and world-readable.
+  if ((st.mode & 0o777) !== 0o700) chmodSync(dir, 0o700);
+  return dir;
+}
+
+/** Encoded payloads staged for the rename below; two payloads in one process never share a name. */
+let stagedPayloads = 0;
+
+/** The write a payload goes through: node:fs's `writeSync`, unless a test supplies its own. */
+export type WriteBytes = (fd: number, buffer: Uint8Array, offset: number, length: number) => number;
+
+/** Writes `bytes` to `fd` until every one of them is written. A write that makes no progress is a
+ *  named error: a cache entry holding part of a payload would otherwise be published as if it
+ *  were the whole image. */
+function writeAll(fd: number, bytes: Uint8Array, target: string, write?: WriteBytes): void {
+  let written = 0;
+  while (written < bytes.length) {
+    // The default writer is called directly: scriptc has no value form of a library function (
+    // the tests pass their own writer to exercise a short or stalled write).
+    const n = write === undefined ? writeSync(fd, bytes, written, bytes.length - written) : write(fd, bytes, written, bytes.length - written);
+    if (!(n > 0)) {
+      throw new Error(`native: wrote ${written} of ${bytes.length} bytes into ${target}; the build stopped rather than cache a partial payload`);
+    }
+    written += n;
+  }
+}
+
+/** Writes a decoded `data:` payload into the private directory at the name its URL derives, and
+ *  answers that path. The bytes land in a fresh file opened with O_NOFOLLOW and are renamed into
+ *  place, so whatever sits at the name — a file a previous run wrote, or a symlink planted there
+ *  — is replaced, never followed: the file a build embeds is always the one decoded here. */
+export function writePrivateBytes(kind: string, url: string, ext: string, bytes: Uint8Array,
+  write?: WriteBytes): string {
+  const dir = privateTempDir(kind);
+  const target = join(dir, createHash("sha1").update(url).digest("hex").slice(0, 20) + ext);
+  const staged = join(dir, `.${process.pid}-${stagedPayloads++}${ext}`);
+  const fd = openSync(staged,
+    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW, 0o600);
+  try {
+    writeAll(fd, bytes, target, write);
+  } catch (error) {
+    // Nothing half-written is left behind, and nothing half-written is published.
+    closeSync(fd);
+    rmSync(staged, { force: true });
+    throw error;
+  }
+  closeSync(fd);
+  try {
+    renameSync(staged, target);
+  } catch (error) {
+    // Windows does not replace an existing file with rename.
+    if (process.platform !== "win32") throw error;
+    rmSync(target, { force: true });
+    renameSync(staged, target);
+  }
+  return target;
+}
+
 export function compileApp(htmlPath: string, diags: Diagnostics, options: CompileOptions = {}): CompiledApp {
   const appDir = dirname(htmlPath);
   const resolveUrl = (href: string) => {
@@ -408,13 +495,29 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
     const under = path.startsWith("/external/wpt/") ? path.slice("/external/wpt/".length) : path;
     return join(options.root, under);
   };
+  /** A script the WPT site serves from another file: /resources/WebIDLParser.js is the webidl2
+   *  bundle in the checkout, the repository itself has no such file, and the idlharness pages
+   *  name it. Only the runner takes this path; an app's missing script keeps its error. */
+  const aliasScript = (src: string): string | null => {
+    if (options.runner !== true || options.root === undefined) return null;
+    if (!/(^|\/)resources\/WebIDLParser\.js$/.test(src.split(/[?#]/)[0])) return null;
+    const file = join(options.root, "resources", "webidl2", "lib", "webidl2.js");
+    return existsSync(file) ? file : null;
+  };
   const inlineScripts: string[] = [];
+  /** Whether the page can open a picker or save a file (see CompiledApp.usesPickers). */
+  let usesPickers = false;
   /** Counts <script> elements as the document is scanned, for document.currentScript. */
   let scriptOrder = 0;
   const scriptSrcs: string[] = [];
   const rel = (p: string) => relative(process.cwd(), p) || p;
   const htmlFile = rel(htmlPath);
   const doc = parseHtml(readFileSync(htmlPath, "utf8"), htmlFile, diags);
+  // A quirks document reads ids and class names case-insensitively when it matches selectors, so
+  // the build screens and builds its tables the same way.
+  const docMode = documentMode(readFileSync(htmlPath, "utf8"));
+  const quirks = docMode === 1;
+  const fold = (name: string): string => (quirks ? name.toLowerCase() : name);
   // Value rows are process-wide tables the parser registers into; each app starts its own.
   exprRows.load([]);
   clipRows.load([]);
@@ -443,13 +546,7 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
       return null;
     }
     if (bytes.length === 0) return null;
-    const dir = join(tmpdir(), "native-images");
-    const target = join(dir, createHash("sha1").update(url).digest("hex").slice(0, 20) + ext);
-    if (!existsSync(target)) {
-      mkdirSync(dir, { recursive: true });
-      writeTempBytes(target, bytes);
-    }
-    return target;
+    return writePrivateBytes("native-images", url, ext, bytes);
   };
 
   const dataFontPath = (url: string): string | null => {
@@ -466,13 +563,7 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
       return null;
     }
     if (bytes.length === 0) return null;
-    const dir = join(tmpdir(), "htmlc-fonts");
-    const target = join(dir, createHash("sha1").update(url).digest("hex").slice(0, 20) + ext);
-    if (!existsSync(target)) {
-      mkdirSync(dir, { recursive: true });
-      writeTempBytes(target, bytes);
-    }
-    return target;
+    return writePrivateBytes("htmlc-fonts", url, ext, bytes);
   };
 
   /** Writes a decoded data-URL payload into one of the shared temporary directories, owned by
@@ -734,6 +825,8 @@ function writeTempBytes(target: string, bytes: Uint8Array): void {
   // which the runtime tests on every style pass; and whether the element starts out disabled.
   const sheets: { text: string; file: string; line: number; col: number; node: HElement | null; media: string; disabled: boolean }[] = [];
   const scripts: ScriptFile[] = [];
+  /** Whether the runner's testharness shim is in this page's scripts already. */
+  let shimInjected = false;
   const handlers: HandlerAttribute[] = [];
   const scriptText: string[] = [];
 
@@ -757,8 +850,10 @@ function writeTempBytes(target: string, bytes: Uint8Array): void {
     if (el.tag === "title") title = textOf(el).trim() || title;
     if (el.tag === "meta" && el.attrs.get("name") === "native-window") {
       const content = el.attrs.get("content") ?? "";
-      const w = /width\s*=\s*(\d+)/.exec(content);
-      const h = /height\s*=\s*(\d+)/.exec(content);
+      // `width` alone, not `min-width` or `max-width`: the size keys start after a comma or the
+      // content's start.
+      const w = /(?:^|[,\s])width\s*=\s*(\d+)/.exec(content);
+      const h = /(?:^|[,\s])height\s*=\s*(\d+)/.exec(content);
       if (w) width = parseInt(w[1], 10);
       if (h) height = parseInt(h[1], 10);
       windowOptions = parseWindowOptions(content, (msg) => diags.warn(htmlFile, el.line, el.col, msg));
@@ -800,6 +895,10 @@ function writeTempBytes(target: string, bytes: Uint8Array): void {
     // A data block (an import map, a template) is not a script: it doesn't run, and its text isn't
     // JavaScript. The order still counts it, since currentScript indexes the page's script tags.
     if (el.tag === "script" && !isScriptCode(el)) continue;
+    // A `nomodule` script is the fallback a browser without module support runs; one with module
+    // support ignores it, and this runtime always has modules. It neither runs nor compiles, but
+    // it keeps its place in the page's script order for currentScript.
+    if (el.tag === "script" && el.attrs.has("nomodule")) continue;
     if (el.tag === "script" && options.ignoreScripts) {
       const src = el.attrs.get("src");
       if (src) scriptSrcs.push(src);
@@ -821,8 +920,18 @@ function writeTempBytes(target: string, bytes: Uint8Array): void {
       }
       if (options.testharness && /(^|\/)testharnessreport\.js$/.test(src)) continue;
       // The test driver's accessibility queries are answered by runtime/a11y.ts (see the shim),
-      // and its WebDriver plumbing has nothing to talk to here.
-      if (options.testharness && /(^|\/)testdriver(-vendor|-actions)?\.js$/.test(src)) continue;
+      // and its WebDriver plumbing has nothing to talk to here: a page the runner renders gets
+      // the runner's own test_driver, as a testharness page does. A reftest that drives the page
+      // with it needs the same shim, injected once however many such scripts it names.
+      if ((options.testharness || options.runner) && /(^|\/)testdriver(-vendor|-actions)?\.js$/.test(src)) {
+        if (!shimInjected) {
+          shimInjected = true;
+          const shim = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "testharness.js"), "utf8");
+          scripts.push({ path: null, text: shim, line: 1, col: 1, order: scriptOrder - 1, module: false });
+          scriptText.push(shim);
+        }
+        continue;
+      }
       if (options.testharness && /(^|\/)testharness\.js$/.test(src)) {
         const shim = readFileSync(NATIVE_BINARY
           // The executable's import.meta.url is the file on the machine that compiled it; a
@@ -831,14 +940,16 @@ function writeTempBytes(target: string, bytes: Uint8Array): void {
           : join(dirname(fileURLToPath(import.meta.url)), "testharness.js"), "utf8");
         scripts.push({ path: null, text: shim, line: 1, col: 1, order: scriptOrder - 1, module: false });
         scriptText.push(shim);
+        shimInjected = true;
         continue;
       }
       if (/^https?:/.test(src)) {
         diags.error(htmlFile, el.line, el.col, `remote script '${src}' can't be compiled`, "vendor it and import it from your entry file");
         continue;
       }
-      const p = resolveUrl(src);
-      if (!existsSync(p)) {
+      const resolved = resolveUrl(src);
+      const p = existsSync(resolved) ? resolved : aliasScript(src);
+      if (p === null) {
         diags.error(htmlFile, el.line, el.col, `script '${src}' not found`);
         continue;
       }
@@ -1087,6 +1198,27 @@ function writeTempBytes(target: string, bytes: Uint8Array): void {
   };
   // A list-style-type or counter() that names an @counter-style rule registers the name here.
   contentContext.counterStyle = (name: string): number => counterStylesContext.name(name);
+  // A custom property or a var() value has no numeric form until style time, when the element's
+  // custom properties are known; it is stored as text instead, behind a negative declaration id:
+  // [-1 - id, 0, 0] where id indexes TEXT_DECL_PROPS / TEXT_DECL_VALUES.
+  const textDeclProps: string[] = [];
+  const textDeclValues: string[] = [];
+  const textDeclIds = new Map<string, number>();
+  const textDecl = (prop: string, value: string): number => {
+    const key = prop + "\u0000" + value;
+    let id = textDeclIds.get(key);
+    if (id === undefined) {
+      // A value held as text may still name an image. The runtime resolves those by URL, so a data:
+      // image among them is registered here, where its bytes can be written out.
+      for (const url of urlsInText(value)) if (/^data:/i.test(url)) styleContext.image(url, 1, 1);
+      id = textDeclProps.length;
+      textDeclProps.push(prop);
+      textDeclValues.push(value);
+      textDeclIds.set(key, id);
+    }
+    return -1 - id;
+  };
+
   // The @keyframes rules, by name: a rule replaces what an earlier one of the same name had,
   // and a block replaces an earlier one at the same offset.
   const keyframeBlocks = new Map<string, Map<number, number[]>>();
@@ -1114,6 +1246,23 @@ function writeTempBytes(target: string, bytes: Uint8Array): void {
       };
       for (const d of decls) {
         if (d.p < 0) {
+          // A custom property in a keyframe is kept as text behind -1, as a rule's custom
+          // declarations are: [.., -1, text id, 0]. The engine animates it discretely, or by a
+          // registered syntax, and writes it over the element's own value.
+          if (d.prop !== undefined && d.prop.startsWith("--")) {
+            const text = textDecl(d.prop, d.value === undefined ? "" : d.value);
+            let replaced = false;
+            for (let k = 0; k + 2 < row.length; k += 3) {
+              if (row[k] === -1 && row[k + 1] === text) { replaced = true; break; }
+            }
+            if (!replaced) {
+              for (let k = 0; k + 2 < row.length; k += 3) {
+                if (row[k] === -1 && textDeclProps[-1 - row[k + 1]] === d.prop) { row.splice(k, 3); break; }
+              }
+              row.push(-1, text, 0);
+            }
+            continue;
+          }
           // A CSS-wide keyword: the frame carries the keyword and resolves it against the
           // element when the animation applies it (see U_WIDE).
           const ids = longhandIds(d.prop === undefined ? "" : d.prop);
@@ -1219,16 +1368,16 @@ function writeTempBytes(target: string, bytes: Uint8Array): void {
    * ends up none, and getComputedStyle() then still reports the pseudo-element's own style.
    */
   const hasPseudoRule = (el: HElement, kind: number, name: string | null = null): boolean => {
-    const id = el.attrs.get("id") ?? "";
-    const classes = (el.attrs.get("class") ?? "").split(/\s+/).filter(Boolean);
+    const id = fold(el.attrs.get("id") ?? "");
+    const classes = (el.attrs.get("class") ?? "").split(/\s+/).filter(Boolean).map(fold);
     const isRoot = el === htmlEl;
     return rules.some((r) => r.selectors.some((s) => s.pseudo === kind &&
       (name === null || s.pseudoName === name) &&
       // The local name counts whatever namespace the selector names (the namespace itself is not
       // screened here), and a class prefix can't be screened at all: the box is made and the
       // rule's conditions decide at runtime whether it draws anything.
-      (s.tag === null || s.tag === el.tag) && (s.id === null || s.id === id) && (!s.root || isRoot) &&
-      ((s.classPrefixes ?? []).length > 0 || s.classes.every((c) => classes.includes(c)))));
+      (s.tag === null || s.tag === el.tag) && (s.id === null || fold(s.id) === id) && (!s.root || isRoot) &&
+      ((s.classPrefixes ?? []).length > 0 || s.classes.every((c) => classes.includes(fold(c))))));
   };
 
   /** A child node for generated content. It carries no attributes: its style is all rules. */
@@ -1354,6 +1503,8 @@ function writeTempBytes(target: string, bytes: Uint8Array): void {
     // values here.
     if (isSvg) hintSlots[idx] = true;
     hints.push(hintDecls);
+    if (el.tag === "input" && (el.attrs.get("type") ?? "").toLowerCase() === "file") usesPickers = true;
+    if (el.attrs.has("download")) usesPickers = true;
     if (el.tag === "input" && !["text", "password", "search", "email", "url", "tel", "number", "checkbox", "radio", "range", "hidden", "button", "submit", "reset", "color", "date", "month", "week", "time", "datetime-local", ""].includes((el.attrs.get("type") ?? "").toLowerCase())) {
       diags.warn(htmlFile, el.line, el.col, `<input type="${el.attrs.get("type")}"> isn't supported yet; it renders as a text field`);
     }
@@ -1494,7 +1645,7 @@ function writeTempBytes(target: string, bytes: Uint8Array): void {
   // (a conservative stand-in for classList.add("x") analysis). Same for tags a script can make,
   // which decide whether runtime selector matching is needed at all and, when it is, which rules
   // it has to be able to match.
-  const possibleClasses = new Set(staticClasses);
+  const possibleClasses = new Set([...staticClasses].map(fold));
   const possibleTags = new Set<string>();
   /** A script makes elements the build never saw, so the runtime selector table is needed. */
   let runtimeElements = false;
@@ -1507,7 +1658,7 @@ function writeTempBytes(target: string, bytes: Uint8Array): void {
     // literal also names the tags it can make.
     for (const m of src.matchAll(/"([^"\n]*)"|'([^'\n]*)'|`([^`]*)`/g)) {
       const text = m[1] ?? m[2] ?? m[3];
-      for (const tok of text.split(/[^\w-]+/)) if (tok) possibleClasses.add(tok);
+      for (const tok of text.split(/[^\w-]+/)) if (tok) possibleClasses.add(fold(tok));
       for (const t of text.matchAll(/<\s*([a-zA-Z][\w-]*)/g)) possibleTags.add(t[1].toLowerCase());
     }
     // createElement("div") names its tag; a call whose tag the build cannot read (a variable, or
@@ -1551,7 +1702,7 @@ function writeTempBytes(target: string, bytes: Uint8Array): void {
   if (unknownTags) possibleTags.add("*");
 
   const compoundMatchesStatic = (c: ChainLink, n: OutNode, idx: number) =>
-    (!c.tag || c.tag === n.tag) && (!c.id || c.id === n.id) && (!c.root || idx === rootIdx);
+    (!c.tag || c.tag === n.tag) && (!c.id || fold(c.id) === fold(n.id)) && (!c.root || idx === rootIdx);
   /** Evaluates an ancestor chain against the static tree (only for tag/#id/:root compounds). */
   const chainMatchesStatic = (chain: ChainLink[], k: number, idx: number): boolean => {
     if (k === chain.length) return true;
@@ -1571,8 +1722,8 @@ function writeTempBytes(target: string, bytes: Uint8Array): void {
   // A class-prefix condition names no class the build can list, so it can never be ruled out
   // here: the rule stays for the runtime to test.
   const plausible = (sel: Selector) => markupMayChange || (sel.classPrefixes ?? []).length > 0 ||
-    (sel.classes.every((c) => possibleClasses.has(c)) &&
-      sel.chain.every((l) => (l.classPrefixes ?? []).length > 0 || l.classes.every((c) => possibleClasses.has(c))));
+    (sel.classes.every((c) => possibleClasses.has(fold(c))) &&
+      sel.chain.every((l) => (l.classPrefixes ?? []).length > 0 || l.classes.every((c) => possibleClasses.has(fold(c)))));
   let staticChains = 0;
   let chainStates = 0;
 
@@ -1607,27 +1758,6 @@ function writeTempBytes(target: string, bytes: Uint8Array): void {
       for (const l of r.chain) chainStates |= compoundStates(l);
     }
     return id;
-  };
-
-  // A custom property or a var() value has no numeric form until style time, when the element's
-  // custom properties are known; it is stored as text instead, behind a negative declaration id:
-  // [-1 - id, 0, 0] where id indexes TEXT_DECL_PROPS / TEXT_DECL_VALUES.
-  const textDeclProps: string[] = [];
-  const textDeclValues: string[] = [];
-  const textDeclIds = new Map<string, number>();
-  const textDecl = (prop: string, value: string): number => {
-    const key = prop + "\u0000" + value;
-    let id = textDeclIds.get(key);
-    if (id === undefined) {
-      // A value held as text may still name an image. The runtime resolves those by URL, so a data:
-      // image among them is registered here, where its bytes can be written out.
-      for (const url of urlsInText(value)) if (/^data:/i.test(url)) styleContext.image(url, 1, 1);
-      id = textDeclProps.length;
-      textDeclProps.push(prop);
-      textDeclValues.push(value);
-      textDeclIds.set(key, id);
-    }
-    return -1 - id;
   };
 
   const flatten = (decls: Decl[]): number[] =>
@@ -1676,9 +1806,10 @@ function writeTempBytes(target: string, bytes: Uint8Array): void {
 
   // A node's unconditional declarations merge into as few baked rules as the cascade allows, but
   // a merged run belongs to one sheet (see below), which costs a rule per sheet per node. Only a
-  // page with a script can reach a sheet through the CSSOM at all, so a build that compiles no
-  // script keeps the compact one-rule-per-node form.
-  const sheetRuns = !options.ignoreScripts && sheets.length > 1 &&
+  // page with a script can reach a sheet at all — through the CSSOM, or by detaching the element
+  // that owns it — so a build that compiles no script keeps the compact one-rule-per-node form.
+  // One sheet is enough to need the index: a script can remove its <style> and put it back.
+  const sheetRuns = !options.ignoreScripts &&
     (scripts.length > 0 || handlers.length > 0 || scriptText.length > 0);
   nodes.forEach((node, i) => {
     if (node.tag === "#text") return;
@@ -1706,14 +1837,16 @@ function writeTempBytes(target: string, bytes: Uint8Array): void {
         // namespace itself is not screened here, so "*|a" still names anchors only.
         if (sel.tag && sel.tag !== origin.tag) continue;
         if (sel.root && at !== rootIdx) continue;
-        if (!markupMayChange && sel.id !== null && sel.id !== origin.id) continue;
+        if (!markupMayChange && sel.id !== null && fold(sel.id) !== fold(origin.id)) continue;
         if (!plausible(sel)) continue;
         let s = sel;
         // The element's id is fixed statically, but a script may change it (or give one to an
         // element that had none), so an id condition becomes a runtime [id] test instead of a
         // build-time decision, and an element whose id doesn't match yet still gets the rule.
         if (markupMayChange && sel.id !== null) {
-          s = { ...sel, id: null, attrs: [...sel.attrs, "id" + ATTR_SEP + "=" + ATTR_SEP + sel.id] };
+          // The "Q" flag says this condition stands for the selector's #id: a quirks document
+          // folds it, while an author's own [id=…] condition stays exact.
+          s = { ...sel, id: null, attrs: [...sel.attrs, "id" + ATTR_SEP + "=Q" + ATTR_SEP + sel.id] };
         }
         if (sel.chain.length > 0 && chainIsStatic(sel.chain)) {
           // Resolved now: the rule either applies to this element unconditionally or not at all.
@@ -1850,7 +1983,7 @@ function writeTempBytes(target: string, bytes: Uint8Array): void {
         const generated = sel.pseudo === P.PE_SCROLL_MARKER || sel.pseudo === P.PE_SCROLL_MARKER_GROUP;
         // A tag neither the tree nor a script can make can never match anything.
         if (!generated && sel.tag && sel.tagNs === undefined && !possibleTags.has(sel.tag) && !possibleTags.has("*")) continue;
-        if (!generated && sel.id && !possibleClasses.has(sel.id) && !markupMayChange) continue;
+        if (!generated && sel.id && !possibleClasses.has(fold(sel.id)) && !markupMayChange) continue;
         if (!plausible(sel)) continue;
         for (const part of parts) {
           dyn.push({
@@ -2137,7 +2270,7 @@ function writeTempBytes(target: string, bytes: Uint8Array): void {
   const tables = { title, width, height, windowOptions, imageBase: options.bundle !== undefined ? "" : appDir,
     siteBase, bundled: options.bundle !== undefined,
     xmlDocument: /\.xht(ml)?$/i.test(htmlPath),
-    quirks: documentMode(readFileSync(htmlPath, "utf8")),
+    quirks: docMode,
     charset: pageCharset(readFileSync(htmlPath, "utf8")) } as AppTables;
   const data = tables as unknown as Record<string, unknown>;
   const scalars = new Set(["TITLE", "WIDTH", "HEIGHT", "WINDOW_OPTIONS", "IMAGE_BASE", "SITE_BASE", "BUNDLED", "XML_DOCUMENT", "QUIRKS", "CHARSET"]);
@@ -2153,8 +2286,15 @@ function writeTempBytes(target: string, bytes: Uint8Array): void {
   }
   emittedTables = null;
 
+  // A script can reach the file features without the markup saying so (a field it makes, a
+  // download it starts, a handle it picks). The build links them only when one might, which
+  // includes a token scan of the scripts: a page that never mentions them pays nothing for them.
+  if (!usesPickers) {
+    const text = scripts.map((s) => s.text).join("\n") + "\n" + handlers.map((h) => h.code).join("\n");
+    usesPickers = /(\bfile\b|FileList|webkitdirectory|showPicker|pickFiles|pickSave|pickDirectory|showOpenFilePicker|showSaveFilePicker|showDirectoryPicker|FileSystem(File|Directory|WritableFile)?Handle|getAsFileSystemHandle|createWritable|\bdownload\b)/.test(text);
+  }
   return {
-    title, width, height, scripts, handlers, genSource, tables, inlineScripts, scriptSrcs, fonts, images,
+    title, width, height, scripts, handlers, genSource, tables, inlineScripts, scriptSrcs, fonts, images, usesPickers,
     ids: nodes.map((n) => n.id).filter((id) => id !== ""),
     stats: {
       elements: nodes.length, rules: outRules.length, rulesDropped, conditionalRules, dynamicSelectors: dynRules.length,
@@ -2168,8 +2308,8 @@ function collapse(s: string): string {
 }
 
 /** The window's look from `<meta name="native-window">`, as `key=value` pairs joined by `;` for
- *  the host: titlebar=default|hidden|hidden-inset|transparent, min-width, min-height and
- *  resizable=yes|no. Width and height are read separately. */
+ *  the host: titlebar=default|hidden|hidden-inset|transparent, min-width, min-height, max-width,
+ *  max-height and resizable=yes|no. Width and height are read separately. */
 export function parseWindowOptions(content: string, warn: (msg: string) => void): string {
   const out: string[] = [];
   for (const part of content.split(",")) {
@@ -2181,14 +2321,14 @@ export function parseWindowOptions(content: string, warn: (msg: string) => void)
     if (key === "titlebar") {
       if (["default", "hidden", "hidden-inset", "transparent"].includes(value)) out.push(`titlebar=${value}`);
       else warn(`native-window: unknown titlebar '${value}' (supported: default, hidden, hidden-inset, transparent)`);
-    } else if (key === "min-width" || key === "min-height") {
+    } else if (key === "min-width" || key === "min-height" || key === "max-width" || key === "max-height") {
       if (/^\d+$/.test(value)) out.push(`${key}=${value}`);
       else warn(`native-window: ${key} takes a number of CSS pixels, not '${value}'`);
     } else if (key === "resizable") {
       if (value === "yes" || value === "no") out.push(`resizable=${value}`);
       else warn(`native-window: resizable takes yes or no, not '${value}'`);
     } else {
-      warn(`native-window: unknown option '${key}' (supported: width, height, titlebar, min-width, min-height, resizable)`);
+      warn(`native-window: unknown option '${key}' (supported: width, height, titlebar, min-width, min-height, max-width, max-height, resizable)`);
     }
   }
   return out.join(";");

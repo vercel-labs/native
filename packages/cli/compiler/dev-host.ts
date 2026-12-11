@@ -5,13 +5,13 @@
 // the machine, so a new app's first `native dev` only formats its own tables.
 
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { basename, dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { cacheRoot, hashFile, sdkDigest } from "./cache.ts";
-import { buildHostObjects, devBootSource, findScriptc, hostBuildKey, linkScriptcTypes, nodeEnvDefine, nodeTypesInstalled, runScriptc, writeProjectTsconfig, type ScriptcResult } from "./build.ts";
-import { domGlobalsModule, runtimeClassNames, runtimeValueNames } from "./dom-globals.ts";
+import { buildHostObjects, devBootSource, domGlobalsFor, findScriptc, hostBuildKey, linkScriptcTypes, nodeEnvDefine, runScriptc, writeProjectTsconfig, type ScriptcResult } from "./build.ts";
+import { runtimeClassNames, runtimeValueNames } from "./dom-globals.ts";
 import { GLOBALS } from "./globals.ts";
 import { compileApp } from "./compile.ts";
 import { Diagnostics } from "./diagnostics.ts";
@@ -19,11 +19,13 @@ import { installedPackage } from "./installed.ts";
 import { importPath } from "./scripts.ts";
 import { BuildProgress } from "./progress.ts";
 
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+import { ROOT } from "./root.ts";
 const RUNTIME = join(ROOT, "runtime");
 
-/** A change to the host's generated sources bumps this: an old host answers nothing new. */
-export const DEV_HOST_VERSION = 7;
+/** The host format version. A change to the key's own shape, or to a host input no digest covers,
+ *  bumps this: an old host answers nothing new. A change to the generators of the host's sources
+ *  does not need a bump — devHostGeneratorDigest covers their code by content. */
+export const DEV_HOST_VERSION = 8;
 
 /** The page the host compiles its placeholder tables from: an empty document. The dev data file
  *  replaces them before the first frame. */
@@ -257,7 +259,7 @@ export function libnodeAbiIdentity(pack: LibnodePack | null = libnodePack()): st
 /** The scriptc executable's identity: its path, size and mtime. A different build of the
  *  compiler must not answer from a host it built. */
 function scriptcIdentity(): string {
-  const path = findScriptc().command;
+  const path = findScriptc();
   try {
     const st = statSync(path);
     return `${path}\0${st.size}\0${st.mtimeMs}`;
@@ -265,6 +267,48 @@ function scriptcIdentity(): string {
     // Not a file on this machine (a name on PATH): its path is all there is to key on.
     return path;
   }
+}
+
+/** The compiler modules that generate the dev host's sources: the host and island module
+ *  writers, the globals module, the placeholder page's tables and the tables' field list. Their
+ *  code decides what the host is compiled from, so it is an input of the host like the runtime
+ *  is; hashing it by content means a generator fix changes the key instead of needing a manual
+ *  version bump. A published CLI ships no compiler sources, so its bundle of them stands in. */
+const DEV_HOST_GENERATORS = [
+  "compiler/dev-host.ts",
+  "compiler/build.ts",
+  "compiler/compile.ts",
+  "compiler/dom-globals.ts",
+  "compiler/globals.ts",
+  "compiler/fields.ts",
+];
+
+/** The content digest of the compiler code that generates the host's sources. Read on every call
+ *  so a checkout that edits a generator changes the key: devHostKey() memoizes the assembled key. */
+export function devHostGeneratorDigest(root: string): string {
+  const hash = createHash("sha256");
+  hash.update("native-dev-host-generators\0");
+  let sources = 0;
+  for (const rel of DEV_HOST_GENERATORS) {
+    let content: string;
+    try {
+      content = hashFile(join(root, rel));
+    } catch {
+      continue;
+    }
+    sources++;
+    hash.update(`${rel}\0${content}\0`);
+  }
+  // A checkout runs compiler/ directly; an installed CLI runs dist/native.js, which carries the
+  // same code bundled. Where the sources don't ship, the bundle is the generator to hash.
+  if (sources === 0) {
+    try {
+      hash.update(`dist/native.js\0${hashFile(join(root, "dist", "native.js"))}\0`);
+    } catch {
+      hash.update("no-generator\0");
+    }
+  }
+  return hash.digest("hex");
 }
 
 /** The key of the dev host this machine would build: every input that changes its code. The
@@ -285,6 +329,9 @@ function computeDevHostKey(): string {
   hash.update(`native-dev-host\0${DEV_HOST_VERSION}\0${process.platform}\0${process.arch}\0`);
   // The whole SDK runtime and host, by content.
   hash.update(sdkDigest(ROOT));
+  hash.update("\0");
+  // The compiler code that writes the host's sources, by content: a generator fix is a new host.
+  hash.update(devHostGeneratorDigest(ROOT));
   hash.update("\0");
   hash.update(scriptcIdentity());
   hash.update("\0");
@@ -337,8 +384,10 @@ export function devGlobalsSource(dir: string): { source: string; names: string[]
     }
   });
   // The page's inline handler attributes call this from island code: a compiled function that
-  // attaches the island's handler to the element the compiled tables' index names.
-  lines.push(`export { attachHandler } from ${JSON.stringify(runtimeModule("app.ts"))};`);
+  // attaches the island's handler to the element the compiled tables' index names. A local const
+  // like every other name: as a re-export, the island would see it as undefined.
+  lines.push(`import { attachHandler as attachHandler$app } from ${JSON.stringify(runtimeModule("app.ts"))};`);
+  lines.push("export const attachHandler = attachHandler$app;");
   return { source: lines.join("\n") + "\n", names };
 }
 
@@ -514,6 +563,11 @@ export function devHostSource(dir: string): string {
     'import { requireModule } from "@scriptc/node";',
     `import { run } from ${JSON.stringify(join(RUNTIME, "app.ts").split("\\").join("/"))};`,
     `import { onScripts } from ${JSON.stringify(join(RUNTIME, "app/dev.ts").split("\\").join("/"))};`,
+    // Dev runs have no build-time feature scan: the network installer and the app's storage
+    // identity are here for every page, so a fetch in the island carries cookies like a build.
+    `import ${JSON.stringify(join(RUNTIME, "net-all.ts").split("\\").join("/"))};`,
+    // Dev reflects like a build that can reflect: the window carries its own properties.
+    `import ${JSON.stringify(join(RUNTIME, "window-own.ts").split("\\").join("/"))};`,
     'const loader = requireModule("./island-loader.mjs");',
     "loader.installGlobals();",
     "onScripts(loader);",
@@ -540,6 +594,56 @@ export interface EnsureHostOptions {
   prebuilt?: boolean;
 }
 
+/** How long a dev host's warm-up may take before it is abandoned. A first launch on a loaded
+ *  machine takes a dozen seconds; anything near this is a hung executable, not the OS's check. */
+const WARM_HOST_TIMEOUT_MS = 120_000;
+
+/** Runs a new host once, headless, so the OS's first-launch check of the executable happens
+ *  while the host is being built instead of on the developer's first `native dev`. NATIVE_STEPS
+ *  makes the host drive the page and exit; no window opens. A failure is ignored, since a
+ *  warm-up is only a courtesy and the host runs for real afterwards. Answers the elapsed ms, or
+ *  0 on a platform that has no first-launch check to get out of the way. */
+export function warmHost(executable: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): number {
+  if (platform !== "darwin") return 0;
+  const started = performance.now();
+  spawnSync(executable, [], {
+    env: { ...env, NATIVE_STEPS: "frame 0" },
+    stdio: "ignore",
+    timeout: WARM_HOST_TIMEOUT_MS,
+  });
+  return performance.now() - started;
+}
+
+/** The marker that records a prebuilt host's one warm-up: its name covers the executable's path,
+ *  size and modification time, so a replaced copy warms once more while every later session
+ *  reads the marker instead. */
+export function warmedHostMarker(executable: string): string {
+  const stat = statSync(executable);
+  const identity = createHash("sha256").update(`${executable}\0${stat.size}\0${stat.mtimeMs}`).digest("hex");
+  return join(cacheRoot(), "dev-host", `warmed-${identity}`);
+}
+
+/** Warms a prebuilt host the first time this machine launches it, so the OS's first-launch check
+ *  is explained rather than met with a silent wait. Answers the elapsed ms, or 0 when the marker
+ *  was already there or the platform has no check. */
+export function warmPrebuiltHost(executable: string, env: NodeJS.ProcessEnv, log: (message: string) => void,
+                                 platform: NodeJS.Platform = process.platform): number {
+  if (platform !== "darwin") return 0;
+  let marker: string;
+  try {
+    marker = warmedHostMarker(executable);
+  } catch {
+    // Gone since the manifest was read: the launch itself will say what happened.
+    return 0;
+  }
+  if (existsSync(marker)) return 0;
+  log("first launch of the dev host: macOS checks a new executable once (about 10 s)");
+  const took = warmHost(executable, env, platform);
+  mkdirSync(dirname(marker), { recursive: true });
+  writeFileSync(marker, "");
+  return took;
+}
+
 /** The file name an acknowledgement of `token` is written to, beside the scripts token. */
 export function ackPath(scriptsTokenFile: string, token: string): string {
   return `${scriptsTokenFile}.${token}.ack`;
@@ -554,6 +658,13 @@ export async function ensureDevHost(log: (message: string) => void, options: Ens
   if (!options.force && options.prebuilt !== false) {
     const shipped = prebuiltDevHost();
     if (shipped !== null) {
+      // The OS checks a new executable the first time it runs. A prebuilt host is new on this
+      // machine, so the check waits for the developer unless it is done here first, with a line
+      // that says why the launch is slow.
+      const warmPack = options.pack ?? libnodePack();
+      const warmEnv = warmPack === null ? process.env : { ...process.env, SCRIPTC_LIBNODE: warmPack.dir };
+      const warmed = warmPrebuiltHost(shipped.executable, warmEnv, log);
+      if (warmed > 1000) log(`warmed the dev host in ${(warmed / 1000).toFixed(1)}s`);
       log(`using the prebuilt dev host from ${shipped.packageName}@${shipped.version}`);
       return { executable: shipped.executable, built: false, prebuilt: true };
     }
@@ -597,7 +708,7 @@ export async function ensureDevHost(log: (message: string) => void, options: Ens
     log("building the dev host (once per SDK version)…");
     mkdirSync(join(dir, "node_modules", "@scriptc"), { recursive: true });
     writeFileSync(join(dir, "package.json"), '{ "type": "module" }\n');
-    linkScriptcTypes(dir);
+    linkScriptcTypes(dir, dir);
     // The island's package: the same install the app's build would resolve.
     const node = installedPackage(ROOT, "@scriptc/node");
     if (node === null) throw new Error("native: @scriptc/node is not installed beside the CLI");
@@ -605,7 +716,7 @@ export async function ensureDevHost(log: (message: string) => void, options: Ens
     rmSync(nodeLink, { force: true, recursive: true });
     symlinkSync(node, nodeLink, process.platform === "win32" ? "junction" : "dir");
     writeProjectTsconfig(dir, "./host.ts");
-    writeFileSync(join(dir, "dom-globals.ts"), domGlobalsModule(RUNTIME, nodeTypesInstalled(dir)));
+    writeFileSync(join(dir, "dom-globals.ts"), domGlobalsFor(dir));
     // The placeholder page's tables, so the host mounts before the dev data file arrives.
     const emptyPage = join(dir, "empty.html");
     writeFileSync(emptyPage, EMPTY_PAGE + "\n");
@@ -656,6 +767,11 @@ export async function ensureDevHost(log: (message: string) => void, options: Ens
     // the SDK's own runtime: ours to fix, not the app author's. A build leaves those out too
     // (see withoutSdkWarnings); NATIVE_SDK_WARNINGS=1 shows them.
     if (said !== "" && process.env.NATIVE_SDK_WARNINGS === "1") process.stderr.write(said + "\n");
+    // macOS checks a new executable the first time it runs, and the check is a dozen seconds on
+    // a large host. Run it here, headless, so it lands inside the build instead of on the first
+    // `native dev` after it. A failure is not the build's: the host runs for real next.
+    const warmed = warmHost(executable, { ...process.env, SCRIPTC_LIBNODE: pack.dir });
+    if (warmed > 1000) log(`warmed the dev host in ${(warmed / 1000).toFixed(1)}s`);
     writeFileSync(join(dir, "ok"), key);
     log(`built the dev host in ${((performance.now() - started) / 1000).toFixed(1)}s`);
     return { executable, built: true, prebuilt: false };
