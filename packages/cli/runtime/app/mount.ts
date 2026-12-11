@@ -53,7 +53,7 @@ import { applyWindowEnvironment, applyWindowOptions, clearAllTimers, resetLoadGa
 import { installProcessStubs } from "../process-stubs.ts";
 import { clearLiveCollections, clearLiveRanges, setValueRangeGeometryHook } from "../dom.ts";
 import { resetAccessibleProperties } from "../a11y.ts";
-import { clearRegistrations, registerCustomProperty } from "../registered.ts";
+import { clearRegistrations, registerCompiledProperty } from "../registered.ts";
 import { setFlushLayoutHook } from "../layout-flush-hook.ts";
 import { audioFrameHook } from "../audio-hook.ts";
 import { endFrame, frameClock, frameTimes } from "../frame-times.ts";
@@ -562,7 +562,7 @@ export function registerFontFaces(t: AppTables): void {
 export function registerProperties(t: AppTables): void {
   for (let i = 0; i < t.propertyNames.length; i++) {
     const initial = t.propertyInitials[i];
-    registerCustomProperty(t.propertyNames[i], t.propertySyntaxes[i], t.propertyInherits[i],
+    registerCompiledProperty(t.propertyNames[i], t.propertySyntaxes[i], t.propertyInherits[i],
       initial === "" ? null : initial);
   }
 }
