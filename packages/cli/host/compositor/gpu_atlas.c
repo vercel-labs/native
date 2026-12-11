@@ -304,6 +304,10 @@ void gpu_atlas_uploaded(GpuAtlas *atlas, int kind, int page) {
   if (page < 0 || page >= page_count(atlas, kind)) return;
   GpuAtlasPage *p = page_at(atlas, kind, page);
   if (p->dirty.w > 0 && p->dirty.h > 0) return; // an upload still pending keeps them
+  // The host does not call this yet: a later upload's dirty rect can span from a new glyph to
+  // another new one across rects that only the texture holds, and the re-made zeroed buffer
+  // would erase those. Dropping the pixels needs each upload to carry only the rects packed
+  // since the last one; until then the page keeps its CPU copy.
   free(p->pixels);
   p->pixels = NULL;
 }

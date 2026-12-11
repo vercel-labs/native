@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "gpu_media_flags.h"
 #include "gpu_scene.h"
 #include "gpu_shadow.h"
 
@@ -2236,12 +2237,11 @@ int gpu_scene_chunk_media(GpuScene *s, const CompWalkChunk *c, int pw, int ph) {
     }
     SceneSlice slice = scene_slice(src.w, src.h, cmd->sx, cmd->sy, cmd->sw, cmd->sh);
     if (!(slice.uv[2] > slice.uv[0]) || !(slice.uv[3] > slice.uv[1])) return 1;
-    if (flip180) {
-      double u = slice.uv[0]; slice.uv[0] = slice.uv[2]; slice.uv[2] = u;
-      double v = slice.uv[1]; slice.uv[1] = slice.uv[3]; slice.uv[3] = v;
-    }
     gpu_u32 gflags = (gpu_u32)(flags & (GPU_IMAGE_PREMULTIPLY | GPU_IMAGE_OPAQUE |
                                         GPU_IMAGE_LINEAR));
+    // A 180-degree turn draws the same box with both source axes reversed. The slice keeps its
+    // ordered UVs (scene_media_image rejects an empty one) and the shader mirrors them.
+    if (flip180) gflags |= GPU_IMAGE_FLIP_X | GPU_IMAGE_FLIP_Y;
     if (cmd->smooth) gflags |= GPU_IMAGE_LINEAR;
     // The canvas writes this texture again on its next present, so the frame that samples it is
     // recorded and waits before the host overwrites the buffer, as the chunk path does.
@@ -2256,14 +2256,11 @@ int gpu_scene_chunk_media(GpuScene *s, const CompWalkChunk *c, int pw, int ph) {
   int tex = g_hooks->video_texture(g_hooks->ctx, g_device, cmd, &tw, &th);
   if (tex < 0) return 1;
   SceneSlice slice = scene_slice(tw, th, 0, 0, 0, 0);
-  if (flip180) {
-    double u = slice.uv[0]; slice.uv[0] = slice.uv[2]; slice.uv[2] = u;
-    double v = slice.uv[1]; slice.uv[1] = slice.uv[3]; slice.uv[3] = v;
-  }
+  gpu_u32 flip = flip180 ? (GPU_IMAGE_FLIP_X | GPU_IMAGE_FLIP_Y) : 0u;
   double dx, dy, dw, dh;
   scene_snap_rect(&t, c->transforms - c->scroll_transforms, ph, cmd->x, cmd->y, cmd->w,
                   cmd->h, &dx, &dy, &dw, &dh);
-  gpu_u32 gflags = GPU_IMAGE_PREMULTIPLY | GPU_IMAGE_LINEAR | GPU_IMAGE_TRACKED;
+  gpu_u32 gflags = GPU_IMAGE_PREMULTIPLY | GPU_IMAGE_LINEAR | GPU_IMAGE_TRACKED | flip;
   scene_media_image(s, tex, dx, dy, dw, dh, &slice, gflags, alpha, clip);
   return 1;
 }
@@ -2411,8 +2408,6 @@ int gpu_scene_build(GpuScene *s, GpuRasterDevice *dev, const GpuHostHooks *hooks
                                     src_px, (int)stride)) {
           return 0;
         }
-        // The page's texture now holds every glyph; the CPU copy is no longer needed.
-        gpu_atlas_uploaded(&g_gpu_atlas, kind, page);
       }
     }
   }

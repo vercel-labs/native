@@ -32,6 +32,11 @@
 #include "metal.h"
 #include "shader_manifest.h"
 
+/** The frame ring's first slot size on this host. The shared GPU_RING_INITIAL_BYTES (2 MB) sizes
+ *  the Windows ring; a page here should not pay six megabytes across its slots before its first
+ *  frame, so this host starts at 256 KB and doubles when a frame outgrows it. */
+#define GPU_METAL_RING_SEED_BYTES (256u * 1024u)
+
 /** How much fallback span texture memory the cache may hold. */
 #define GPU_FALLBACK_BUDGET_BYTES (64u * 1024u * 1024u)
 
@@ -449,7 +454,7 @@ static id<MTLBuffer> gpu_ring_reserve(GpuMetal *m, size_t need) {
   id held = m->ring[(NSUInteger)m->ringSlot];
   id<MTLBuffer> buf = held == [NSNull null] ? nil : (id<MTLBuffer>)held;
   if (buf != nil && m->ringCap[m->ringSlot] >= need) return buf;
-  size_t cap = GPU_RING_INITIAL_BYTES;
+  size_t cap = GPU_METAL_RING_SEED_BYTES;
   while (cap < need) cap *= 2;
   if (cap > GPU_RING_MAX_BYTES) return nil;
   id<MTLBuffer> grown = [m->device newBufferWithLength:(NSUInteger)cap

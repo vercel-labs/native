@@ -50,9 +50,8 @@ typedef uint8_t gpu_u8;
 
 /** Triple-buffered frame ring: one slot may be sampled while the next is encoded. */
 #define GPU_RING_SLOTS 3
-/** A ring slot starts at 256 KB and doubles, up to 32 MB, only when a frame outgrows it: a
- *  small page should not pay for two megabytes a slot before its first frame. */
-#define GPU_RING_INITIAL_BYTES (256u * 1024u)
+/** A ring slot starts at 2 MB and doubles, up to 32 MB, only when a frame outgrows it. */
+#define GPU_RING_INITIAL_BYTES (2u * 1024u * 1024u)
 #define GPU_RING_MAX_BYTES (32u * 1024u * 1024u)
 
 /** GpuTransform.flags */
