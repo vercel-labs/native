@@ -5183,33 +5183,38 @@ static void draw_surface_part(cairo_t *cr, cairo_surface_t *surf, double x, doub
   double rx = r.w / sw, ry = r.h / sh;
   // The pattern is the source rectangle alone, not the whole picture: the filter kernel at the
   // rectangle's edge then clamps to that edge instead of reading the pixels beside it, which for
-  // a border image would be the neighbouring slice. Two cases keep the whole picture instead: a
-  // rectangle that is the whole picture (every edge is then the surface's own), and a rectangle
-  // too thin to be a surface of its own (a 1x1 picture under a 100% slice), whose subsurface has
-  // no extent to sample and would read as nothing.
+  // a border image would be the neighbouring slice, as macOS's CGImageCreateWithImageInRect and
+  // a browser do. The cut is the rectangle rounded out to whole pixels and kept inside the
+  // picture, so a fractional or sub-pixel rectangle (a 1x1 picture under a 100% slice) keeps every
+  // texel it touches and still has an extent to sample. A rectangle that is the whole picture
+  // keeps the picture itself: its edges are already the surface's own.
   cairo_surface_t *part = NULL;
+  double ox = sx, oy = sy;
   if (cairo_surface_get_type(surf) == CAIRO_SURFACE_TYPE_IMAGE) {
     const int iw = cairo_image_surface_get_width(surf);
     const int ih = cairo_image_surface_get_height(surf);
-    // A rectangle that is the whole picture (a 1x1 picture under a 100% slice) has no edge of
-    // its own to clamp to: the surface's own edges already do. A rectangle with no whole pixel
-    // in it cannot be a subsurface and keeps the same path.
-    const int whole = sx <= 0 && sy <= 0 && sw >= iw && sh >= ih;
-    if (!whole && sw >= 1 && sh >= 1) {
-      cairo_surface_t *sub = cairo_surface_create_for_rectangle(surf, sx, sy, sw, sh);
+    double x0 = floor(sx), y0 = floor(sy), x1 = ceil(sx + sw), y1 = ceil(sy + sh);
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > iw) x1 = iw;
+    if (y1 > ih) y1 = ih;
+    if (x1 > x0 && y1 > y0 && (x0 > 0 || y0 > 0 || x1 < iw || y1 < ih)) {
+      cairo_surface_t *sub = cairo_surface_create_for_rectangle(surf, x0, y0, x1 - x0, y1 - y0);
       if (sub != NULL) {
-        if (cairo_surface_status(sub) == CAIRO_STATUS_SUCCESS) part = sub;
-        else cairo_surface_destroy(sub);
+        if (cairo_surface_status(sub) == CAIRO_STATUS_SUCCESS) {
+          part = sub;
+          ox = sx - x0;
+          oy = sy - y0;
+        } else {
+          cairo_surface_destroy(sub);
+        }
       }
     }
   }
-  const int wholePattern = part == NULL;
-  if (wholePattern) {
+  if (part == NULL) {
     part = surf;
     cairo_surface_reference(part);
   }
-  double ox = wholePattern ? sx : 0;
-  double oy = wholePattern ? sy : 0;
   cairo_pattern_t *pat = cairo_pattern_create_for_surface(part);
   cairo_matrix_t m;
   m.xx = 1 / rx; m.yy = 1 / ry; m.xy = 0; m.yx = 0;

@@ -2268,8 +2268,13 @@ function appendChecked(parent: Node, node: Node): void {
   // document styles the subtree then.
   if (!parent.isConnected) return;
   // A sheet element joining the page changes the cascade for everything its rules reach, and the
-  // pass rebuilds the sheet list from the root; ask for that pass instead of this subtree's.
-  if (noteSheetsConnected([node], true)) return;
+  // pass rebuilds the sheet list from the root; ask for that pass instead of this subtree's. The
+  // structure change and a named <details> it carries still need noting.
+  if (noteSheetsConnected([node], true)) {
+    noteStructureChange(parent);
+    noteDetailsInserted(node);
+    return;
+  }
   if (styleInsertedText(parent, node) || styleAppendedBox(parent, node)) return;
   noteStructureChange(parent);
   noteDetailsInserted(node);

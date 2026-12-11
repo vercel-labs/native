@@ -11,9 +11,11 @@ import * as P from "../shared/props.ts";
 import { Node } from "./dom.ts";
 import { hostClipPush, hostClipPop } from "./host.ts";
 import { paintGradientTile } from "./gradient.ts";
-import { gradientOf } from "./background.ts";
+import { gradientOf, gradientTextOf } from "./background.ts";
+import { gradientCss } from "../shared/css/gradients.ts";
+import { lengthText as sharedLengthText } from "../shared/css/transforms.ts";
 import { containerBasis } from "./style.ts";
-import { drawImageFilePart, drawSvgImageSlice, imageFileSize, orientedImage, svgProgramFor } from "./images.ts";
+import { drawImageFilePart, drawSvgImageSlice, imageFilePath, imageFileSize, orientedImage, svgProgramFor } from "./images.ts";
 import { smoothImage } from "./image-fit.ts";
 import { borderBottom, borderLeft, borderPx, borderRight, borderTop } from "./layout/box-model.ts";
 
@@ -49,6 +51,20 @@ function rowOf(el: Node, p: number): readonly number[] | null {
     return row === undefined ? null : row;
   }
   return id >= 0 && id < rows.length ? rows[id] : null;
+}
+
+/** The row a registered border-image longhand id names, or null for one this page never registered. */
+export function borderImageRowOfId(id: number): readonly number[] | null {
+  if (id >= RUNTIME_BASE) {
+    const row = runtimeRows.get(id);
+    return row === undefined ? null : row;
+  }
+  return id >= 0 && id < rows.length ? rows[id] : null;
+}
+
+/** The row an element's computed border-image longhand points at, or null for the initial value. */
+export function borderImageRowOfElement(el: Node, p: number): readonly number[] | null {
+  return rowOf(el, p);
 }
 
 /** Whether an element's border is drawn from an image rather than from its border styles. */
@@ -128,6 +144,102 @@ function outsets(el: Node, bw: number, bh: number): number[] {
 function repeatOf(el: Node): number[] {
   const row = rowOf(el, P.P_BORDER_IMAGE_REPEAT);
   return row === null ? [P.BI_STRETCH, P.BI_STRETCH] : [row[0], row[1]];
+}
+
+const REPEAT_NAMES = ["stretch", "repeat", "round", "space"];
+const NUMBER_TEXT = (v: number): string => String(Math.round(v * 1000) / 1000);
+
+/** A slice, width or outset value as CSS writes it: a percentage, a bare number, or a length. */
+function bivText(v: number, u: number): string {
+  if (u === P.U_PCT) return NUMBER_TEXT(v) + "%";
+  if (u === P.U_AUTO) return "auto";
+  // A bare number counts border widths; anything else keeps the unit it was written with.
+  if (u === P.U_NONE) return NUMBER_TEXT(v);
+  return sharedLengthText(v, u);
+}
+
+/** Four sides written with the shorter lists CSS collapses equal edges into. */
+function bivSides(values: string[]): string {
+  if (values[0] === values[1] && values[0] === values[2] && values[0] === values[3]) return values[0];
+  if (values[0] === values[2] && values[1] === values[3]) return values[0] + " " + values[1];
+  if (values[1] === values[3]) return values[0] + " " + values[1] + " " + values[2];
+  return values.join(" ");
+}
+
+/** The source as CSS writes it: `none`, `url("...")` or the gradient's text. */
+export function borderImageSourceText(id: number): string {
+  if (id === -1) return "none";
+  const gradient = gradientOf(id);
+  if (gradient !== null) {
+    const text = gradientTextOf(id);
+    return text === "" ? "" : gradientCss(text) ?? "";
+  }
+  return "url(" + JSON.stringify(imageFilePath(id)) + ")";
+}
+
+/** One slice, width or outset row as its four sides in CSS's short notation. */
+function bivRowText(row: readonly number[]): string {
+  const sides: string[] = [];
+  for (let i = 0; i < 4; i++) sides.push(bivText(row[i], row[4 + i]));
+  return bivSides(sides);
+}
+
+/** One repeat row as its horizontal and vertical keyword. */
+function repeatRowText(row: readonly number[]): string {
+  const h = REPEAT_NAMES[row[0]] ?? "stretch";
+  const v = REPEAT_NAMES[row[1]] ?? "stretch";
+  return h === v ? h : h + " " + v;
+}
+
+/**
+ * One border-image longhand as CSS writes it from its row, or "" for a row that can't be
+ * rebuilt. The source takes an image id rather than a row, so it isn't handled here.
+ */
+export function borderImageLonghandText(p: number, row: readonly number[]): string {
+  if (p === P.P_BORDER_IMAGE_SLICE) {
+    return bivRowText(row) + (row[8] !== 0 ? " fill" : "");
+  }
+  if (p === P.P_BORDER_IMAGE_WIDTH || p === P.P_BORDER_IMAGE_OUTSET) return bivRowText(row);
+  if (p === P.P_BORDER_IMAGE_REPEAT) return repeatRowText(row);
+  return "";
+}
+
+/**
+ * The `border-image` shorthand from the longhands an element set, as Chrome serializes it: the
+ * source, then the slice (with `fill`), and — when any of them is not its initial value — the
+ * width and outset after slashes, and the repeat. Just the source when every other longhand is
+ * initial. "" when the source or a row can't be rebuilt, and, with `complete`, when one of the
+ * longhands isn't set at all: an inline shorthand serializes only from a full set of longhands.
+ */
+export function borderImageShorthandText(sourceValue: number, rowFor: (p: number) => readonly number[] | null,
+  complete: boolean = false, sourceDeclared: boolean = true): string {
+  // An inline shorthand spells only a full set of longhands, the source included: with only the
+  // slice, width, outset or repeat set, there is no source to write and the shorthand reads back
+  // empty, as Chrome has it. A source declared as `none` still counts.
+  if (complete && !sourceDeclared) return "";
+  const source = borderImageSourceText(sourceValue);
+  if (source === "") return "";
+  const sliceRow = rowFor(P.P_BORDER_IMAGE_SLICE);
+  const widthRow = rowFor(P.P_BORDER_IMAGE_WIDTH);
+  const outsetRow = rowFor(P.P_BORDER_IMAGE_OUTSET);
+  const repeatRow = rowFor(P.P_BORDER_IMAGE_REPEAT);
+  if (complete && (sliceRow === null || widthRow === null || outsetRow === null || repeatRow === null)) return "";
+  const slice: string[] = [];
+  for (let i = 0; i < 4; i++) slice.push(bivText(sliceRow === null ? 100 : sliceRow[i], sliceRow === null ? P.U_PCT : sliceRow[4 + i]));
+  const width: string[] = [];
+  for (let i = 0; i < 4; i++) width.push(bivText(widthRow === null ? 1 : widthRow[i], widthRow === null ? P.U_NONE : widthRow[4 + i]));
+  const outset: string[] = [];
+  for (let i = 0; i < 4; i++) outset.push(bivText(outsetRow === null ? 0 : outsetRow[i], outsetRow === null ? P.U_NONE : outsetRow[4 + i]));
+  const fill = sliceRow !== null && sliceRow[8] !== 0;
+  const repeat = repeatRow === null ? [P.BI_STRETCH, P.BI_STRETCH] : [repeatRow[0], repeatRow[1]];
+  const repeatText = repeat[0] === repeat[1]
+    ? REPEAT_NAMES[repeat[0]] ?? "stretch"
+    : (REPEAT_NAMES[repeat[0]] ?? "stretch") + " " + (REPEAT_NAMES[repeat[1]] ?? "stretch");
+  const initial = slice.every((s) => s === "100%") && !fill &&
+    width.every((s) => s === "1") && outset.every((s) => s === "0") && repeat[0] === P.BI_STRETCH && repeat[1] === P.BI_STRETCH;
+  if (initial) return source;
+  return source + " " + bivSides(slice) + (fill ? " fill" : "") +
+    " / " + bivSides(width) + " / " + bivSides(outset) + " " + repeatText;
 }
 
 /**

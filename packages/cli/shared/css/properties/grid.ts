@@ -614,7 +614,8 @@ export function gridProperty(prop: string, value: string, out: Decl[], fonts?: F
       const decls: Decl[] = [];
       const err = alignValue(prop, pair[0], words, SELF_POSITION, firstInvalid, first, decls);
       if (err !== null) return err;
-      const err2 = alignValue(prop, pair[1], words, SELF_POSITION, secondInvalid, second, decls);
+      // place-items' inline-axis value is justify-items', which takes `legacy` too.
+      const err2 = alignValue(prop, pair[1], words, SELF_POSITION, secondInvalid, second, decls, prop === "place-items");
       if (err2 !== null) return err2;
       for (const d of decls) out.push(d);
       return null;

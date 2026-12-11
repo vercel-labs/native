@@ -11,10 +11,10 @@ import { BORDER_STYLES } from "../shared/css/borders.ts";
 import { contentCss } from "../shared/css/content.ts";
 import { compileValue, parseDeclarationBlock } from "../shared/css/declarations.ts";
 import { canonicalSystemColors, hasDeferredCurrentColor, hasLightDark, hasModernColor, hasTextImage, withSystemColors } from "../shared/css/colors.ts";
-import { longhandIds } from "../shared/css/shorthands.ts";
+import { SHORTHAND_NAMES, cornerAxisIds, extraPropertyNames, longhandIds, shorthandForLonghands } from "../shared/css/shorthands.ts";
 import { clipPathText } from "../shared/css/clip-path.ts";
 import { parseCounterStyle } from "../shared/css/counter-styles.ts";
-import { customPropertyName, hasVar, validDeclarationValue } from "../shared/css/vars.ts";
+import { customPropertyName, hasVar, validDeclarationValue, wideKeyword } from "../shared/css/vars.ts";
 import { registerCustomProperty, registeredProperty } from "./registered.ts";
 import { GENERIC_FAMILIES } from "../shared/css/types.ts";
 import type { Decl, FontContext } from "../shared/css/types.ts";
@@ -23,10 +23,11 @@ import { animationTick } from "./animation.ts";
 import { flushLayoutHook } from "./layout-flush-hook.ts";
 import {
   computeStyles, featureSpec, logicalPhysicalProp, paletteName, registerFeatureSpec, registerPaletteName,
-  registerVariationSpec, tables, variationSpec,
+  registerVariationSpec, sideCompetes, tables, variationSpec,
 } from "./style.ts";
 import { inlineImageId } from "./images.ts";
-import { backgroundAxisText, bg, registerGradient, registerRow, rowOf } from "./background.ts";
+import { backgroundAxisText, maskLonghandText, maskShorthandText, registerGradient, registerRow, rowOfElement, rowOfId } from "./background.ts";
+import { borderImageLonghandText, borderImageRowOfElement, borderImageRowOfId, borderImageShorthandText, borderImageSourceText } from "./border-image.ts";
 import { clipText } from "../shared/css/clip.ts";
 import { positionText } from "../shared/css/position.ts";
 import { dashText } from "../shared/css/dasharray.ts";
@@ -524,9 +525,17 @@ export function valueText(p: number, v: number, u: number, currentColor: number,
   }
   if (u === P.U_FROM_FONT) return "from-font";
   if (u === P.U_STRETCH) return "stretch";
-  // An overflow position keeps its keyword in front of the position it modifies.
+  // An overflow position keeps its keyword in front of the position it modifies, and so does
+  // justify-items' `legacy`, which stands alone when it carries no position.
   if (u === P.U_SAFE) return "safe " + valueText(p, v, P.U_NONE, currentColor, computed);
   if (u === P.U_UNSAFE) return "unsafe " + valueText(p, v, P.U_NONE, currentColor, computed);
+  if (u === P.U_LEGACY) {
+    // `legacy` alone is no computed value: it only switches on the box's legacy alignment, so a
+    // computed justify-items reports `normal`, while a position it carries keeps both words
+    // (`legacy left`), as a browser serializes it.
+    if (v === P.A_NORMAL) return computed ? "normal" : "legacy";
+    return "legacy " + valueText(p, v, P.U_NONE, currentColor, computed);
+  }
   const anim = animValueText(p, v, u);
   if (anim !== null) return anim;
   switch (p) {
@@ -546,6 +555,10 @@ export function valueText(p: number, v: number, u: number, currentColor: number,
     case P.P_COLUMN_SPAN: return v === P.CS_ALL ? "all" : "none";
     case P.P_COLUMN_WRAP: return v === P.CW_WRAP ? "wrap" : v === P.CW_NOWRAP ? "nowrap" : "auto";
     case P.P_COLUMN_RULE_STYLE: return keyword(BORDER_STYLES, v);
+    case P.P_COLUMN_RULE_WIDTH:
+      // A width written as `medium` (the initial), `thin` or `thick` reads back as that keyword
+      // inline; the computed value is px, since the style pass resolves the keyword.
+      return u === P.U_MEDIUM ? "medium" : u === P.U_THIN ? "thin" : u === P.U_THICK ? "thick" : lengthText(v, u);
     case P.P_BREAK_INSIDE: {
       const k = keyword(BREAK_NAMES, v);
       return k.startsWith("avoid") || k === "auto" ? k : "auto";
@@ -1128,10 +1141,34 @@ function shorthandIds(name: string): number[] | null {
   if (name === "grid-column") return [P.P_GRID_COLUMN_START, P.P_GRID_COLUMN_END];
   if (name === "grid-row") return [P.P_GRID_ROW_START, P.P_GRID_ROW_END];
   if (name === "grid-area") return [P.P_GRID_ROW_START, P.P_GRID_COLUMN_START, P.P_GRID_ROW_END, P.P_GRID_COLUMN_END];
+  // Multicol's width/count pair with the column height and wrap; the column rule; border-image;
+  // and mask are shorthands too, so a read of one reports the value its longhands spell.
+  if (name === "columns") return [P.P_COLUMN_WIDTH, P.P_COLUMN_COUNT, P.P_COLUMN_HEIGHT, P.P_COLUMN_WRAP];
+  if (name === "column-rule") return [P.P_COLUMN_RULE_WIDTH, P.P_COLUMN_RULE_STYLE, P.P_COLUMN_RULE_COLOR];
+  if (name === "border-image") {
+    return [P.P_BORDER_IMAGE_SOURCE, P.P_BORDER_IMAGE_SLICE, P.P_BORDER_IMAGE_WIDTH,
+      P.P_BORDER_IMAGE_OUTSET, P.P_BORDER_IMAGE_REPEAT];
+  }
+  if (name === "mask") {
+    return [P.P_MASK_IMAGE, P.P_MASK_REPEAT, P.P_MASK_POSITION, P.P_MASK_SIZE, P.P_MASK_ORIGIN, P.P_MASK_CLIP];
+  }
   if (name === "transition") return TRANSITION_LONGHANDS;
   if (name === "animation") return ANIMATION_LONGHANDS;
   return null;
 }
+
+/** Every shorthand by its longhand ids, widest first, for grouping a run of longhands in cssText. */
+const NUMERIC_SHORTHANDS: { name: string; ids: number[]; own: number }[] = (() => {
+  const out: { name: string; ids: number[]; own: number }[] = [];
+  for (const name of SHORTHAND_NAMES) {
+    const ids = longhandIds(name);
+    if (ids === null || ids.length < 2) continue;
+    out.push({ name, ids, own: P.propertyId(name) });
+  }
+  // A stable sort keeps `gap` before its `grid-gap` spelling when both cover the same pair.
+  out.sort((a, b) => b.ids.length - a.ids.length);
+  return out;
+})();
 
 /** One, two or four values for a box shorthand: equal pairs collapse, as CSS serializes them. */
 function boxText(texts: string[], four: boolean): string {
@@ -1190,6 +1227,10 @@ export class StyleDeclaration {
   get length(): number {
     return this.computed ? P.PROP_COUNT : this.decls.length;
   }
+  /** Whether the declaration is a computed style, which script can't write. */
+  get isComputed(): boolean {
+    return this.computed;
+  }
   /** The property name at `index`, for iterating a declaration block. */
   item(index: number): string {
     if (this.computed) return index >= 0 && index < P.PROP_COUNT ? P.PROPERTY_NAMES[index] : "";
@@ -1201,24 +1242,54 @@ export class StyleDeclaration {
   get cssText(): string {
     if (this.computed) return "";
     let s = "";
-    for (const d of this.decls) {
+    // The longhand ids a shorthand has already written, so a later override of one is left out.
+    const done: number[] = [];
+    for (let i = 0; i < this.decls.length; i++) {
+      const d = this.decls[i];
       if (d.prop !== undefined) {
+        // A CSS-wide keyword spread over a shorthand's longhands serializes as the shorthand
+        // itself when a run of declarations covers every longhand of one at equal priority, as a
+        // browser writes `margin: initial;` for the four margins it set.
+        const run = this.shorthandRun(i);
+        if (run !== null) {
+          if (s !== "") s += " ";
+          s += run.name + ": " + (d.value === undefined ? "" : d.value) + (d.important ? " !important" : "") + ";";
+          i = run.end - 1;
+          continue;
+        }
         // A declaration kept as text serializes as written.
         if (s !== "") s += " ";
         s += d.prop + ": " + (d.value === undefined ? "" : d.value) + (d.important ? " !important" : "") + ";";
         continue;
       }
+      // A run of longhands that exactly spells a shorthand serializes as that shorthand, at the
+      // place its first declaration has, as Chrome writes `margin: 1px 2px;`. The widest shorthand
+      // the run covers wins, so twelve border longhands print as `border`, not four sides.
+      if (done.indexOf(d.p) < 0 && !isRadiusY(d.p) && d.p !== P.P_TEXT_DECORATION_INSET_END) {
+        const run = this.numericShorthandRun(i);
+        if (run !== null) {
+          for (const p of run.ids) if (done.indexOf(p) < 0) done.push(p);
+          const own = P.propertyId(run.name);
+          if (own >= 0 && done.indexOf(own) < 0) done.push(own);
+          if (s !== "") s += " ";
+          s += run.name + ": " + run.text + (d.important ? " !important" : "") + ";";
+          i = run.end - 1;
+          continue;
+        }
+      }
       // A corner's vertical radius is written with its horizontal one.
       // A corner's vertical radius and a decoration inset's end value are written with their
       // partner, not as properties of their own.
       if (isRadiusY(d.p) || d.p === P.P_TEXT_DECORATION_INSET_END) continue;
+      if (done.indexOf(d.p) >= 0) continue;
       if (s !== "") s += " ";
       const corner = cornerOf(d.p);
-      let text = d.p === P.P_BOX_SHADOW ? shadowText(this.el, d.v)
+      const table = this.tableLonghandText(d.p, d.v, d.u);
+      let text = table ?? (d.p === P.P_BOX_SHADOW ? shadowText(this.el, d.v)
         : d.p === P.P_TEXT_SHADOW ? textShadowText(this.el, d.v)
           : d.p === P.P_OVERFLOW_CLIP_MARGIN ? clipMarginCss(this.el, d.v, d.u, false)
             : d.p === P.P_FILTER || d.p === P.P_BACKDROP_FILTER ? filterText(this.el, d.v)
-            : valueText(d.p, d.v, d.u, -1);
+            : valueText(d.p, d.v, d.u, -1));
       if (corner >= 0) {
         const y = this.longhand(RADIUS_CORNERS[corner][1]);
         if (y !== "" && y !== text) text += " " + y;
@@ -1227,31 +1298,281 @@ export class StyleDeclaration {
     }
     return s;
   }
+
+  /**
+   * The shorthand a run of declarations starting at `at` spells: a CSS-wide keyword carried by
+   * every longhand of one, at one priority, as `margin: initial` sets the four margins. The widest
+   * shorthand the run covers wins, so the twelve longhands of `border: inherit` print as `border`
+   * rather than as four side shorthands, and a narrower one covered on the way (`border-top`
+   * inside `border`, `grid-template` inside `grid`) gives way to it. Null when no run from `at`
+   * covers a shorthand, so its declarations serialize as they stand.
+   */
+  private shorthandRun(at: number): { name: string; end: number } | null {
+    const first = this.decls[at];
+    const keyword = first.prop === undefined ? "" : wideKeyword(first.value ?? "");
+    if (keyword === "") return null;
+    const covered: number[] = [];
+    let best: { name: string; end: number } | null = null;
+    let bestSize = 0;
+    for (let j = at; j < this.decls.length; j++) {
+      const d = this.decls[j];
+      if (d.prop === undefined || d.important !== first.important) break;
+      if (wideKeyword(d.value ?? "") !== keyword) break;
+      const ids = longhandIds(d.prop);
+      if (ids === null) break;
+      for (const p of ids) if (covered.indexOf(p) < 0) covered.push(p);
+      const name = shorthandForLonghands(covered);
+      // The same set can name two spellings (`gap` and `grid-gap`); the first, and the shortest
+      // run that reached it, is the one kept.
+      if (name !== null && covered.length > bestSize) {
+        best = { name, end: j + 1 };
+        bestSize = covered.length;
+      }
+    }
+    return best;
+  }
+
+  /**
+   * The shorthand a run of numeric declarations starting at `at` exactly spells, with the text it
+   * serializes to. The run ends where a declaration kept as text, or one at another priority,
+   * begins; the widest shorthand a prefix of it covers is the one kept, so twelve border
+   * declarations print as `border` rather than as four side shorthands. Null when no prefix
+   * covers a shorthand, so the declarations serialize one by one.
+   */
+  private numericShorthandRun(at: number): { name: string; ids: number[]; text: string; end: number } | null {
+    const first = this.decls[at];
+    const covered: number[] = [];
+    let best: { name: string; ids: number[]; text: string; end: number } | null = null;
+    let bestSize = 0;
+    for (let j = at; j < this.decls.length; j++) {
+      const d = this.decls[j];
+      if (d.prop !== undefined || d.important !== first.important) break;
+      if (covered.indexOf(d.p) < 0) covered.push(d.p);
+      for (const group of NUMERIC_SHORTHANDS) {
+        if (group.ids.length <= bestSize) break;
+        if (group.name === "columns") {
+          // `columns` resets column-wrap, but its text has no slot for that value, so a run names
+          // column-wrap only to agree on priority. A non-auto column-wrap keeps its own
+          // `column-wrap: wrap;` declaration: one inside the run ends the run before it, one right
+          // after it joins the run and is written after the shorthand, and one before the run
+          // forbids the shorthand, which would reset it to auto when the block is parsed back.
+          const span = group.ids.filter((id) => id !== P.P_COLUMN_WRAP);
+          let all = true;
+          for (const p of span) if (covered.indexOf(p) < 0) { all = false; break; }
+          const extra = covered.filter((p) => span.indexOf(p) < 0);
+          if (!all || extra.length > 1 || (extra.length === 1 && extra[0] !== P.P_COLUMN_WRAP)) continue;
+          if (this.textCoversAny(span)) continue;
+          // A column-wrap already written earlier in the text stays non-auto only when the
+          // shorthand can't override it: an important one beats a normal shorthand.
+          const prior = this.priorColumnWrap(at);
+          if (prior !== null && !(prior.important && !first.important) &&
+            (prior.prop !== undefined || prior.v !== P.CW_AUTO)) continue;
+          let wrapAt = -1;
+          for (let k = at; k <= j; k++) if (this.decls[k].p === P.P_COLUMN_WRAP) wrapAt = k;
+          // A column-wrap right after the run either joins it (its reset value) or ends it, so the
+          // run keeps going rather than stopping before it.
+          if (wrapAt < 0 && j + 1 < this.decls.length) {
+            const next = this.decls[j + 1];
+            if (next.prop === undefined && next.p === P.P_COLUMN_WRAP && next.important === first.important) continue;
+          }
+          const text = this.shorthand(group.name, wrapAt >= 0 ? group.ids : span);
+          if (text === "") continue;
+          if (wrapAt >= 0 && this.decls[wrapAt].v !== P.CW_AUTO) {
+            if (wrapAt === at) continue;
+            // The run can't span the wrap declaration: only the longhands before it can spell the
+            // shorthand, and they do only when they are all of them.
+            const before: number[] = [];
+            for (let k = at; k < wrapAt; k++) before.push(this.decls[k].p);
+            let complete = true;
+            for (const p of span) if (before.indexOf(p) < 0) { complete = false; break; }
+            if (!complete) return null;
+            best = { name: group.name, ids: span, text, end: wrapAt };
+          } else {
+            best = { name: group.name, ids: span, text, end: j + 1 };
+          }
+          bestSize = group.ids.length;
+          break;
+        }
+        const own = group.own >= 0 && group.ids.indexOf(group.own) < 0 && covered.indexOf(group.own) >= 0 ? 1 : 0;
+        if (covered.length !== group.ids.length + own) continue;
+        let all = true;
+        for (const p of group.ids) if (covered.indexOf(p) < 0) { all = false; break; }
+        if (!all || this.textCoversAny(group.ids)) continue;
+        const text = this.shorthand(group.name, group.ids);
+        if (text === "") continue;
+        best = { name: group.name, ids: group.ids, text, end: j + 1 };
+        bestSize = group.ids.length;
+        break;
+      }
+    }
+    return best;
+  }
+
+  /** The declaration that wins the cascade for column-wrap before `at`: the nearest `column-wrap`
+   *  or `all` declaration at the highest priority, or null when the block has written neither. A
+   *  later declaration only wins among ones of its own priority, so an important `all` written
+   *  before a normal `column-wrap` is the value that stands. */
+  private priorColumnWrap(at: number): InlineDecl | null {
+    let best: InlineDecl | null = null;
+    for (let i = at - 1; i >= 0; i--) {
+      const d = this.decls[i];
+      let affects = false;
+      if (d.prop !== undefined) {
+        const name = d.prop.toLowerCase();
+        // `all` resets column-wrap too, at its place in the cascade. `all: inherit` leaves the
+        // inherited value standing, which the `columns` shorthand — with no slot for column-wrap —
+        // would reset to auto when the block is parsed back, so the shorthand can't be written.
+        affects = name === "column-wrap" || name === "all";
+      } else {
+        affects = d.p === P.P_COLUMN_WRAP;
+      }
+      if (!affects) continue;
+      // Walking back, the first declaration found is the latest at its priority, so a normal one
+      // stands until an important one turns up before it.
+      if (best === null) best = d;
+      if (d.important) {
+        best = d;
+        break;
+      }
+    }
+    return best;
+  }
+
+  /** Whether a declaration kept as text sets one of `ids`. */
+  private textCoversAny(ids: number[]): boolean {
+    for (const d of this.decls) {
+      if (d.prop === undefined) continue;
+      const covers = longhandIds(d.prop);
+      if (covers === null) continue;
+      for (const p of ids) if (covers.indexOf(p) >= 0) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Whether the declaration that decides one of `ids` is kept as text, so its value is still to
+   * be substituted (a var()) and the shorthand can't be serialized from longhands. The walk goes
+   * back from the end, dropping each id a numeric declaration settles, so a text declaration a
+   * later one overrode doesn't count.
+   */
+  private pendingLonghandText(ids: number[]): boolean {
+    const pending = ids.slice();
+    for (let i = this.decls.length - 1; i >= 0 && pending.length > 0; i--) {
+      const d = this.decls[i];
+      if (d.prop === undefined) {
+        const at = pending.indexOf(d.p);
+        if (at >= 0) pending.splice(at, 1);
+        continue;
+      }
+      const covers = longhandIds(d.prop);
+      if (covers === null) continue;
+      for (let k = pending.length - 1; k >= 0; k--) {
+        const p = pending[k];
+        if (covers.indexOf(p) < 0) continue;
+        // Only a substitution is unreadable; a text value with no var() is the longhand's value
+        // and settles it like a compiled one.
+        if (hasVar(d.value ?? "")) return true;
+        pending.splice(k, 1);
+      }
+    }
+    return false;
+  }
+
+  /**
+   * A longhand whose value lives in a painter's table, as CSS writes it from the row it names:
+   * border-image's source and its four row-backed longhands, and the six mask longhands. Null for
+   * any other property, which valueText answers.
+   */
+  private tableLonghandText(p: number, v: number, u: number): string | null {
+    if (p === P.P_BORDER_IMAGE_SOURCE) return u === P.U_NONE ? borderImageSourceText(v) : null;
+    if (p === P.P_BORDER_IMAGE_SLICE || p === P.P_BORDER_IMAGE_WIDTH ||
+      p === P.P_BORDER_IMAGE_OUTSET || p === P.P_BORDER_IMAGE_REPEAT) {
+      if (u !== P.U_LIST) return null;
+      const row = borderImageRowOfId(v);
+      return row === null ? "" : borderImageLonghandText(p, row);
+    }
+    const mask = p === P.P_MASK_IMAGE || p === P.P_MASK_REPEAT || p === P.P_MASK_POSITION ||
+      p === P.P_MASK_SIZE || p === P.P_MASK_ORIGIN || p === P.P_MASK_CLIP;
+    if (!mask) return null;
+    if (p === P.P_MASK_IMAGE && u === P.U_NONE) return "none";
+    if (u !== P.U_LIST) return null;
+    const kind = p === P.P_MASK_IMAGE ? P.BG_IMAGE
+      : p === P.P_MASK_REPEAT ? P.BG_REPEAT
+        : p === P.P_MASK_POSITION ? P.BG_POSITION
+          : p === P.P_MASK_SIZE ? P.BG_SIZE
+            : p === P.P_MASK_ORIGIN ? P.BG_ORIGIN : P.BG_CLIP;
+    const row = rowOfId(kind, v);
+    return row === null ? "" : maskLonghandText(p, row);
+  }
   set cssText(text: string) {
     this.setBlock(text);
   }
 
   /**
    * The priority a declaration of `name` carries: "important" or "". A shorthand's declaration
-   * answers for the longhands it covers, as it does for the values it sets.
+   * answers for the longhands it covers, as it does for the values it sets, and so does one of
+   * its longhands' declarations answer for the shorthand: a shorthand written as its longhands
+   * (`place-content: initial`) still carries the priority its declaration was given. A shorthand
+   * itself is "important" only when every longhand it covers is set, and each of them at
+   * "important": one important longhand beside absent or normal ones leaves the shorthand at the
+   * default priority.
    */
   getPropertyPriority(name: string): string {
     if (this.computed) return "";
     const written = name.trim();
+    // A custom property name is case-sensitive, and only its own declaration answers.
+    if (written.startsWith("--")) {
+      for (const d of this.decls) if (d.prop === written) return d.important ? "important" : "";
+      return "";
+    }
     const lower = written.toLowerCase();
-    const id = written.startsWith("--") ? -1 : P.propertyId(lower);
+    // The ids the name covers: a property's own id, and every longhand of the shorthand it names.
+    const own = P.propertyId(lower);
+    const wanted = longhandIds(lower);
+    // A name that sets several longhands is a shorthand, and answers for all of them, whether or
+    // not it also keeps a slot of its own (`font-synthesis` packs its kinds into one).
+    if (wanted !== null && wanted.length > 1)
+      return this.shorthandPriority(written, lower, wanted) ? "important" : "";
+    // A longhand is important when any declaration covering it is: an important declaration wins
+    // over a normal one wherever it sits in the block.
     for (const d of this.decls) {
-      if (d.prop !== undefined) {
-        if (d.prop === written) return d.important ? "important" : "";
-        if (id >= 0) {
-          const ids = longhandIds(d.prop);
-          if (ids !== null && ids.indexOf(id) >= 0) return d.important ? "important" : "";
-        }
+      if (!d.important) continue;
+      if (d.prop === undefined) {
+        if (d.p === own || (wanted !== null && wanted.indexOf(d.p) >= 0)) return "important";
         continue;
       }
-      if (id >= 0 && d.p === id) return d.important ? "important" : "";
+      if (d.prop === written || d.prop === lower) return "important";
+      if (wanted === null) continue;
+      const covers = longhandIds(d.prop);
+      if (covers === null) continue;
+      for (const p of wanted) if (covers.indexOf(p) >= 0) return "important";
     }
     return "";
+  }
+
+  /**
+   * Whether every longhand a shorthand covers is set, and each at "important". A declaration of
+   * the shorthand itself (a var() value kept as text) covers all of them at once; an important
+   * declaration wins over a normal one wherever it sits, so a later normal declaration leaves an
+   * important one already covering the longhand in force.
+   */
+  private shorthandPriority(written: string, lower: string, ids: number[]): boolean {
+    const important: boolean[] = ids.map(() => false);
+    const set: boolean[] = ids.map(() => false);
+    for (const d of this.decls) {
+      let covers: number[] | null;
+      if (d.prop === undefined) covers = [d.p];
+      else if (d.prop === written || d.prop === lower) covers = ids;
+      else covers = longhandIds(d.prop);
+      if (covers === null) continue;
+      for (let k = 0; k < ids.length; k++) {
+        if (covers.indexOf(ids[k]) < 0) continue;
+        if (d.important || !important[k]) important[k] = d.important;
+        set[k] = true;
+      }
+    }
+    for (let k = 0; k < ids.length; k++) if (!set[k] || !important[k]) return false;
+    return true;
   }
 
   getPropertyValue(name: string): string {
@@ -1425,8 +1746,8 @@ export class StyleDeclaration {
     this.present = true;
     for (const d of parseDeclarationBlock(text, fonts, undefined, getSheetContent())) {
       for (const c of d.decls) {
-        if (c.prop !== undefined) this.putText(c.prop, c.value === undefined ? "" : c.value, d.important, true);
-        else this.put(c.p, c.v, c.u, d.important);
+        if (c.prop !== undefined) this.putExpanded(c.prop, c.value === undefined ? "" : c.value, d.important, true);
+        else this.put(c.p, c.v, c.u, d.important, true);
       }
     }
     invalidateStyleOf(this.el);
@@ -1443,19 +1764,16 @@ export class StyleDeclaration {
 
   private setDeclaration(prop: string, value: string, important: boolean): void {
     // Writing the value a declaration already holds, at the same priority, changes nothing: a
-    // virtual list re-applies the same height to every mounted row each frame.
-    if (!this.computed && this.present && this.getPropertyValue(prop) === value) {
-      const id = prop.startsWith("--") ? -1 : P.propertyId(prop);
-      let prior = "";
-      for (let i = this.decls.length - 1; i >= 0; i--) {
-        const d = this.decls[i];
-        if (d.prop === prop || (id >= 0 && d.prop === undefined && d.p === id)) {
-          if (d.important) prior = "important";
-          break;
-        }
-      }
-      if (prior === (important ? "important" : "")) return;
-    }
+    // virtual list re-applies the same height to every mounted row each frame. The priority is
+    // read through the property name, so a shorthand written as its own longhands answers too.
+    // A shorthand's longhands can still disagree under that one answer — `margin: 8px` beside an
+    // important `margin-top: 8px` reads back the same value at the same priority — and writing
+    // the shorthand sets every longhand, priority included, so only a longhand takes the shortcut.
+    const ids = longhandIds(prop);
+    const shorthand = ids !== null && ids.length > 1;
+    const textCovered = ids !== null && ids.length === 1 && this.textCoversAfter(ids[0], -1);
+    if (!shorthand && !textCovered && !this.computed && this.present && this.getPropertyValue(prop) === value &&
+      this.getPropertyPriority(prop) === (important ? "important" : "")) return;
     // A system colour's value depends on the element's color-scheme, so a value that names one is
     // held as text too, with the keyword spelled the way CSS serializes it — the computed value
     // resolves the colour, while style.color and cssText show the name.
@@ -1482,10 +1800,13 @@ export class StyleDeclaration {
     // shorthand) moved it in the cascade and invalidates.
     const before = out.length > 0 ? this.declBlockText() : null;
     for (const d of out) {
+      if (d.prop === undefined) {
+        this.put(d.p, d.v, d.u, important);
+        continue;
+      }
       // A CSS-wide keyword compiles to a declaration kept as text, which the style pass resolves
       // against the parent and the initial value once it has the property's longhands in hand.
-      if (d.prop !== undefined) this.putText(d.prop, d.value === undefined ? "" : d.value, important);
-      else this.put(d.p, d.v, d.u, important);
+      this.putExpanded(d.prop, d.value === undefined ? "" : d.value, important);
     }
     if (out.length === 0) return;
     if (before !== null && before === this.declBlockText()) return;
@@ -1548,14 +1869,24 @@ export class StyleDeclaration {
     return out;
   }
 
-  private put(p: number, v: number, u: number, important: boolean): void {
+  private put(p: number, v: number, u: number, important: boolean, parsed: boolean = false): void {
     this.present = true;
+    // In a parsed block the declarations cascade among themselves: an important declaration
+    // already setting this property beats a normal one that follows it, so the later declaration
+    // is dropped instead of replacing the important value (or its priority) where it stands. A
+    // scripted write replaces regardless, as setProperty does.
+    if (parsed && !important && this.importantCovers([p])) return;
     // A declaration written for this property name replaces the text one left behind by a
-    // var() value of the same property.
+    // var() value of the same property, in the place that declaration had, as a browser keeps a
+    // property's position when its value is written again.
     const name = P.PROPERTY_NAMES[p];
+    let insertAt = -1;
     for (let i = this.decls.length - 1; i >= 0; i--) {
       const d = this.decls[i];
-      if (d.prop !== undefined && d.prop === name) this.decls.splice(i, 1);
+      if (d.prop !== undefined && d.prop === name) {
+        insertAt = i;
+        this.decls.splice(i, 1);
+      }
     }
     let at = -1;
     for (let i = 0; i < this.decls.length; i++) {
@@ -1564,18 +1895,44 @@ export class StyleDeclaration {
     // A write that lands before a shorthand covering it would be put back by the shorthand's
     // expansion, so it is written after that shorthand instead: "margin: var(--m)" then
     // "margin-top: 20px" keeps the 20px.
-    if (at >= 0 && this.textCoversAfter(p, at)) {
+    if (at >= 0 && (this.textCoversAfter(p, at) || this.allResetsAfter(p, at))) {
       this.decls.splice(at, 1);
       at = -1;
     }
     if (at >= 0) {
-      const d = this.decls[at];
-      d.v = v;
-      d.u = u;
-      d.important = important;
+      this.decls[at] = { p, v, u, important };
+      return;
+    }
+    // The old place is only the right one when nothing after it can settle onto the same used
+    // side or reset the property: a later logical spelling (`margin-block-start` for
+    // `margin-top`) loses to nothing before it, and a later `all` resets every property it
+    // affects at its own place in the cascade, so the write has to land after either one, as it
+    // did before the text declaration's place was reused.
+    if (insertAt >= 0 && !this.textCoversAfter(p, insertAt - 1) && !this.sideWrittenAfter(p, insertAt) &&
+      !this.allResetsAfter(p, insertAt - 1)) {
+      this.decls.splice(insertAt, 0, { p, v, u, important });
       return;
     }
     this.decls.push({ p, v, u, important });
+  }
+
+  /**
+   * Whether a declaration from `at` on can settle onto the same used side as `p`, by the
+   * element's writing mode: a logical spelling of that side, or the physical one `p` is. The
+   * cascade order between them decides which wins, so a write may not move ahead of one.
+   */
+  private sideWrittenAfter(p: number, at: number): boolean {
+    for (let i = at; i < this.decls.length; i++) {
+      const d = this.decls[i];
+      if (d.prop === undefined) {
+        if (sideCompetes(p, d.p)) return true;
+        continue;
+      }
+      const ids = longhandIds(d.prop);
+      if (ids === null) continue;
+      for (const id of ids) if (sideCompetes(p, id)) return true;
+    }
+    return false;
   }
 
   /** Whether a text shorthand after `at` covers the longhand `p`. */
@@ -1590,18 +1947,127 @@ export class StyleDeclaration {
   }
 
   /**
+   * Whether an `all` declaration after `at` resets the property `p`. `all` applies its keyword to
+   * every property at the place the declaration has in the cascade, so a write that lands ahead of
+   * it loses to the reset. `direction` is the one property the keyword leaves alone (custom
+   * properties never reach here, since a write carries a property id).
+   */
+  private allResetsAfter(p: number, at: number): boolean {
+    if (p === P.P_DIRECTION) return false;
+    for (let i = at + 1; i < this.decls.length; i++) {
+      const d = this.decls[i];
+      if (d.prop === "all") return true;
+    }
+    return false;
+  }
+
+  /**
+   * Whether an important declaration in the block sets any of `ids`. An `all` declaration does,
+   * for every property the keyword resets (`direction` is the one it leaves alone), and a text
+   * shorthand does for the longhands it covers.
+   */
+  private importantCovers(ids: number[]): boolean {
+    for (const d of this.decls) {
+      if (!d.important) continue;
+      if (d.prop === undefined) {
+        if (ids.indexOf(d.p) >= 0) return true;
+        continue;
+      }
+      if (d.prop === "all") {
+        if (ids.indexOf(P.P_DIRECTION) < 0) return true;
+        continue;
+      }
+      const covers = longhandIds(d.prop);
+      if (covers === null) continue;
+      for (const p of ids) if (covers.indexOf(p) >= 0) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Sets a declaration, spreading a CSS-wide keyword across the longhands of a shorthand: the
+   * keyword is resolved once the property's longhands are in hand, so a read of one of them
+   * reports it (`place-content: initial` leaves `align-content: initial`) while the block still
+   * serializes the declaration it was written as (`margin: initial;`). Any other value is set as
+   * it is.
+   */
+  private putExpanded(prop: string, value: string, important: boolean, parsed: boolean = false): void {
+    const ids = wideKeyword(value) !== "" ? longhandIds(prop) : null;
+    if (ids === null) {
+      this.putText(prop, value, important, parsed);
+      return;
+    }
+    // The keyword replaces the shorthand's whole declaration, so a var() value kept as text for
+    // the shorthand itself is dropped: left in the block, it would still win the cascade and read
+    // back over the longhands written here. A parsed block keeps an important one, as it keeps an
+    // important longhand that a later shorthand covers, but an important write replaces it.
+    // A shorthand packs some of its value into an id of its own beside its longhands
+    // (`font-synthesis`'s kinds, `border-spacing`'s pair), so a numeric declaration of that id is
+    // replaced too: left in the block, it would serialize as a stale shorthand before the keyword.
+    const own = P.propertyId(prop);
+    for (let i = this.decls.length - 1; i >= 0; i--) {
+      const d = this.decls[i];
+      if (d.prop === undefined) {
+        if ((d.p === own || ids.indexOf(d.p) >= 0) && !(parsed && d.important && !important))
+          this.decls.splice(i, 1);
+        continue;
+      }
+      let same = d.prop === prop;
+      if (!same) {
+        const other = longhandIds(d.prop);
+        if (other !== null) {
+          // A declaration of the shorthand itself (written another way), or of the longhands it
+          // covers, is replaced; anything covering properties outside it is left in place.
+          same = true;
+          for (const p of other) if (ids.indexOf(p) < 0) { same = false; break; }
+        }
+      }
+      if (same && !(parsed && d.important && !important)) this.decls.splice(i, 1);
+    }
+    // A corner radius keeps both its axes under one name, so it is written as one declaration per
+    // corner; every other shorthand writes one declaration per longhand that has a CSS name of
+    // its own. A shorthand whose longhands are all internal (`border-spacing`) is written as the
+    // shorthand itself.
+    if (prop === "border-radius") {
+      for (const name of RADIUS_NAMES) this.putText(name, value, important, parsed);
+      return;
+    }
+    let wrote = false;
+    for (const p of ids) {
+      const name = P.PROPERTY_NAMES[p];
+      if (P.propertyId(name) !== p) continue;
+      this.putText(name, value, important, parsed);
+      wrote = true;
+    }
+    if (!wrote) this.putText(prop, value, important, parsed);
+  }
+
+  /**
    * Sets a declaration kept as text. It replaces a numeric declaration of the same property, and
    * a shorthand replaces every longhand it covers, as a shorthand declaration does.
    */
   private putText(prop: string, value: string, important: boolean, parsed: boolean = false): void {
     this.present = true;
     const ids = longhandIds(prop);
+    // In a parsed block, a normal declaration that sets only longhands already set by important
+    // declarations has nothing left to win: "margin-top: 10px !important; margin: initial" keeps
+    // the 10px, and the keyword's normal margin-top adds no declaration to read back over it. A
+    // declaration that also sets a longhand no important declaration covers is still written, so
+    // the others it sets (a var() shorthand's) resolve as they should.
+    if (parsed && !important && ids !== null) {
+      let beaten = true;
+      for (const p of ids) if (!this.importantCovers([p])) { beaten = false; break; }
+      if (beaten) return;
+    }
     for (let i = this.decls.length - 1; i >= 0; i--) {
       const d = this.decls[i];
       if (d.prop !== undefined) {
         // A text declaration for the same name is replaced; one for a shorthand that covers a
         // longhand of this declaration is left where it is, so the later one still wins.
-        if (d.prop === prop) this.decls.splice(i, 1);
+        if (d.prop === prop) {
+          if (parsed && d.important && !important) return;
+          this.decls.splice(i, 1);
+        }
         continue;
       }
       // A parsed block keeps an !important longhand that a later shorthand covers, and the
@@ -1645,13 +2111,34 @@ export class StyleDeclaration {
   /** A shorthand's value from its longhands, or "" when some of them aren't set. */
   private shorthand(name: string, ids: number[]): string {
     if (!this.computed) {
+      // CSSOM serializes a shorthand only when all its declarations agree on priority; a longhand
+      // written at another priority leaves no single value to spell, so the empty string stands.
+      if (this.mixedPriority(ids)) return "";
       // A var() value of the shorthand itself is reported as written.
       for (let i = this.decls.length - 1; i >= 0; i--) {
         const d = this.decls[i];
         if (d.prop === name) return d.value === undefined ? "" : d.value;
       }
+      // A CSS-wide keyword is the shorthand's value only when every longhand carries the same
+      // one; one longhand overridden since the shorthand wrote it leaves no value to spell.
+      const wide = this.wideShorthand(ids);
+      if (wide !== null) return wide;
+      // A longhand still waiting for its var() has no value the shorthand can be spelled from, so
+      // the shorthand reads back empty and its other longhands serialize on their own.
+      if ((name === "border-image" || name === "mask" || name === "column-rule") && this.pendingLonghandText(ids)) return "";
     }
     if (name === "border-radius") return this.radiusText();
+    // border-image and mask keep their values in the painter's tables rather than in one number
+    // per longhand, so the runtime modules that own those rows serialize them.
+    if (name === "border-image") {
+      // An inline shorthand serializes from a full set of longhands, the source among them: with
+      // only the slice, width, outset or repeat set, Chrome leaves `border-image` empty and writes
+      // those longhands on their own. A source declared as `none` is still a declaration.
+      const source = this.computed || this.declaresLonghand(P.P_BORDER_IMAGE_SOURCE);
+      return borderImageShorthandText(this.lastValue(P.P_BORDER_IMAGE_SOURCE), (p) => this.borderImageRow(p),
+        !this.computed, source);
+    }
+    if (name === "mask") return maskShorthandText((p, kind) => this.maskRow(p, kind));
     // `transition` and `animation` write their lists layer by layer, cycling the shorter ones.
     if (name === "transition" || name === "animation") return this.listShorthand(ids);
     const texts: string[] = [];
@@ -1688,6 +2175,30 @@ export class StyleDeclaration {
       return side;
     }
     if (name === "gap") return boxText(texts, false);
+    // `columns` writes the width then the count, leaving out the ones that are auto, and the
+    // column height after a slash when it isn't auto. The wrap keyword has no place in the value.
+    if (name === "columns") {
+      const width = texts[0] === "auto" ? "" : texts[0];
+      const count = texts[1] === "auto" ? "" : texts[1];
+      let head = (width + " " + count).trim();
+      if (head === "") head = "auto";
+      return texts[2] === "auto" ? head : head + " / " + texts[2];
+    }
+    // `column-rule` leaves out an initial width, style or colour, and spells the all-initial value
+    // as `medium`, as Chrome does.
+    if (name === "column-rule") {
+      const parts: string[] = [];
+      // The initial width is the `medium` keyword: leave it out whether the declaration omitted it
+      // or spelled `medium`, while `thin`, `thick` and an explicit length keep their own text. A
+      // computed width has already resolved the keyword to px, so it is written.
+      if (texts[0] !== "medium") parts.push(texts[0]);
+      if (texts[1] !== "none") parts.push(texts[1]);
+      // The colour sentinel is `currentcolor`, which the inline longhand prints as a transparent
+      // colour; the shorthand leaves it out, as Chrome does.
+      const colorInitial = this.computed ? texts[2].toLowerCase() === "currentcolor" : this.lastValue(P.P_COLUMN_RULE_COLOR) < 0;
+      if (!colorInitial) parts.push(texts[2]);
+      return parts.length === 0 ? "medium" : parts.join(" ");
+    }
     // A logical shorthand writes its start value, and the end one only when they differ.
     if (name === "margin-block" || name === "margin-inline" || name === "padding-block" ||
       name === "padding-inline" || name === "inset-block" || name === "inset-inline") {
@@ -1764,6 +2275,62 @@ export class StyleDeclaration {
       return parts.join(" ");
     }
     return texts[0];
+  }
+
+  /**
+   * The CSS-wide keyword every longhand carries: null when none of them carries one, and "" when
+   * only some do, or when the longhands disagree on priority — a keyword beside a value, or two
+   * priorities, is no value a shorthand can spell.
+   */
+  private wideShorthand(ids: number[]): string | null {
+    let wide = "";
+    let values = false;
+    for (const p of ids) {
+      const t = this.longhand(p);
+      if (t === "") return null;
+      const keyword = wideKeyword(t);
+      if (keyword === "") {
+        values = true;
+        continue;
+      }
+      if (wide !== "" && wide !== keyword) return "";
+      wide = keyword;
+    }
+    if (wide === "") return null;
+    if (values) return "";
+    // The keyword is the shorthand's value only when each longhand carries it at one priority.
+    const priority = this.getPropertyPriority(P.PROPERTY_NAMES[ids[0]]);
+    for (let k = 1; k < ids.length; k++) {
+      if (this.getPropertyPriority(P.PROPERTY_NAMES[ids[k]]) !== priority) return "";
+    }
+    return wide;
+  }
+
+  /**
+   * Whether the declarations a shorthand covers disagree on priority: some longhand's winning
+   * declaration is important and another's is normal. Such a shorthand has no value to serialize,
+   * since CSSOM serializes a shorthand only when every declaration in the list it covers agrees
+   * on the important flag.
+   */
+  private mixedPriority(ids: number[]): boolean {
+    const important: boolean[] = ids.map(() => false);
+    const normal: boolean[] = ids.map(() => false);
+    for (const d of this.decls) {
+      const covers = d.prop === undefined ? [d.p] : longhandIds(d.prop);
+      if (covers === null) continue;
+      for (let k = 0; k < ids.length; k++) {
+        if (covers.indexOf(ids[k]) < 0) continue;
+        if (d.important) important[k] = true;
+        else normal[k] = true;
+      }
+    }
+    let anyImportant = false;
+    let anyNormal = false;
+    for (let k = 0; k < ids.length; k++) {
+      if (important[k]) anyImportant = true;
+      else if (normal[k]) anyNormal = true;
+    }
+    return anyImportant && anyNormal;
   }
 
   /** The raw items of a list property set on this object; empty when it isn't set. */
@@ -1955,11 +2522,62 @@ export class StyleDeclaration {
       const d = this.decls[i];
       if (d.prop !== undefined) {
         if (P.propertyId(d.prop) === p) return d.value === undefined ? "" : d.value;
+        // A corner radius keeps its two axes under one name, so its text answers for either. No
+        // other shorthand does: a value it still has to substitute (`margin: var(--m)`) belongs
+        // to the shorthand, and stays out of the longhands it will resolve to.
+        const axes = cornerAxisIds(d.prop);
+        if (axes !== null && axes.indexOf(p) >= 0) return d.value === undefined ? "" : d.value;
         continue;
       }
-      if (d.p === p) return valueText(p, d.v, d.u, -1);
+      if (d.p === p) return this.tableLonghandText(p, d.v, d.u) ?? valueText(p, d.v, d.u, -1);
     }
     return "";
+  }
+
+  /** Whether the block still holds a declaration for `p`, numeric or kept as text. */
+  private declaresLonghand(p: number): boolean {
+    for (let i = this.decls.length - 1; i >= 0; i--) {
+      const d = this.decls[i];
+      if (d.prop !== undefined) {
+        const ids = longhandIds(d.prop);
+        if (ids !== null && ids.indexOf(p) >= 0) return true;
+        continue;
+      }
+      if (d.p === p) return true;
+    }
+    return false;
+  }
+
+  /** A value the object holds for `p`: the computed one, or the last inline declaration's. */
+  private lastValue(p: number): number {
+    if (this.computed) return this.el.sv[p];
+    for (let i = this.decls.length - 1; i >= 0; i--) {
+      const d = this.decls[i];
+      if (d.prop === undefined && d.p === p) return d.v;
+    }
+    return -1;
+  }
+
+  /** A table-backed longhand's row: computed from the element, or from the inline declaration. */
+  private declaredRow(p: number, byId: (id: number) => readonly number[] | null,
+    fromElement: () => readonly number[] | null): readonly number[] | null {
+    if (this.computed) return fromElement();
+    for (let i = this.decls.length - 1; i >= 0; i--) {
+      const d = this.decls[i];
+      if (d.prop !== undefined || d.p !== p) continue;
+      return d.u === P.U_LIST ? byId(d.v) : null;
+    }
+    return null;
+  }
+
+  /** A mask longhand's layer row, for serializing the shorthand. */
+  private maskRow(p: number, kind: number): readonly number[] | null {
+    return this.declaredRow(p, (id) => rowOfId(kind, id), () => rowOfElement(this.el, p, kind));
+  }
+
+  /** A border-image longhand's row, for serializing the shorthand. */
+  private borderImageRow(p: number): readonly number[] | null {
+    return this.declaredRow(p, borderImageRowOfId, () => borderImageRowOfElement(this.el, p));
   }
 
   /** A value set inline: the last declaration for the property, or -1 when unset. */
@@ -3042,11 +3660,11 @@ function namedProperty(key: string): string | null {
   let name: string | null;
   // The DOM's alias for `float`, since `float` was a reserved word when it was chosen.
   if (key === "cssFloat") name = "float";
-  else if (key.startsWith("--")) name = key;
   else {
     let dashed = /[A-Z]/.test(key) ? key.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase()) : key;
     // A camelCase spelling of a prefixed property drops the leading dash: `webkitUserSelect` is
-    // `-webkit-user-select`, as the IDL names it.
+    // `-webkit-user-select`, as the IDL names it. A custom property is no IDL member of the
+    // declaration, so it answers null here; getPropertyValue and setProperty still name it.
     if (!dashed.startsWith("-") && longhandIds("-" + dashed) !== null) dashed = "-" + dashed;
     name = longhandIds(dashed) !== null ? dashed : null;
   }
@@ -3055,11 +3673,94 @@ function namedProperty(key: string): string | null {
 }
 
 /**
+ * Whether the view answers `key`: a property name it knows, one of the declaration's own members,
+ * or an index into its declarations. A custom property isn't an IDL member of the declaration, so
+ * `in` doesn't see it; its value still reads through getPropertyValue and writes through
+ * setProperty.
+ */
+function viewHas(decl: StyleDeclaration, key: string): boolean {
+  if (typeof key !== "string") return false;
+  if (namedProperty(key) !== null) return true;
+  if (key === "cssText" || key === "length" || key === "item" ||
+    key === "getPropertyValue" || key === "setProperty" || key === "removeProperty" ||
+    key === "getPropertyPriority" || key === "toString") return true;
+  const index = arrayIndex(key);
+  return index >= 0 && index < decl.length;
+}
+
+/** The array index a key is, or -1 when it isn't one (`"0"`, but not `"00"` or `"1.5"`). */
+function arrayIndex(key: string): number {
+  if (key === "") return -1;
+  const n = Number(key);
+  return Number.isInteger(n) && n >= 0 && String(n) === key ? n : -1;
+}
+
+/**
+ * What the view answers for `key`: a property's value, a custom property's value as written, the
+ * property name at an index, or the declaration's own member acting on the declaration the view
+ * was made for. `undefined` for a name that is no property at all.
+ */
+function viewMember(decl: StyleDeclaration, key: string): any {
+  const named = typeof key === "string" ? namedProperty(key) : null;
+  if (named !== null) return decl.getPropertyValue(named);
+  if (typeof key === "string" && key.startsWith("--")) return decl.getPropertyValue(key);
+  if (key === "cssText") return decl.cssText;
+  if (key === "length") return decl.length;
+  if (key === "item") return (index: number) => decl.item(index);
+  if (key === "getPropertyValue") return (name: string) => decl.getPropertyValue(name);
+  if (key === "setProperty") return (name: string, value: any, priority?: any) => decl.setProperty(name, value, priority);
+  if (key === "removeProperty") return (name: string) => decl.removeProperty(name);
+  if (key === "getPropertyPriority") return (name: string) => decl.getPropertyPriority(name);
+  if (key === "toString") return () => decl.cssText;
+  if (typeof key !== "string") return undefined;
+  const index = arrayIndex(key);
+  if (index >= 0) return decl.item(index);
+  return undefined;
+}
+
+/** The camelCase IDL spelling of a hyphenated property name (`margin-top` is `marginTop`). */
+function camelName(name: string): string {
+  const dashed = name.startsWith("-") ? name.slice(1) : name;
+  return dashed.replace(/-([a-z0-9])/g, (_m, c: string) => c.toUpperCase());
+}
+
+/**
+ * Every camelCase name the view answers as a property: the longhands this build has, then the
+ * shorthands and spellings it accepts beyond the property table (`transition`, `animation`, the
+ * prefixed aliases, `gridColumnGap`), and the DOM's own alias for `float`. The list comes from
+ * the shorthands module, so a name the view answers is a name it enumerates. A browser's
+ * declaration enumerates the same way, camelCase only — a hyphenated name is readable but is no
+ * own key.
+ */
+let VIEW_NAMES: string[] | null = null;
+function viewNames(): string[] {
+  if (VIEW_NAMES !== null) return VIEW_NAMES;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (name: string): void => {
+    const cam = camelName(name);
+    if (seen.has(cam)) return;
+    seen.add(cam);
+    out.push(cam);
+  };
+  for (const name of P.PROPERTY_NAMES) add(name);
+  for (const name of extraPropertyNames()) add(name);
+  // `float` was a reserved word when the DOM chose its member name, so the view answers
+  // `cssFloat` for it; a browser enumerates the alias beside the property.
+  add("cssFloat");
+  VIEW_NAMES = out;
+  return out;
+}
+
+/**
  * The named-property view of a declaration, the way a browser's CSSStyleDeclaration answers to a
  * property name a script computes: `style["margin-left"]`, `style.marginLeft`, `style.cssFloat`,
  * `getComputedStyle(el)[prop]`. The declaration's own members (`cssText`, `length`, the methods)
- * answer as they are; every other name is looked up as the property it spells. One view is made
- * per declaration and kept on it, so a read costs a field and a trap.
+ * answer as they are; every other name is looked up as the property it spells. A name `in` the
+ * view is one of those two kinds, and its own descriptor carries the value a read would give. The
+ * view's own keys are the indices of the declarations a style holds and every supported
+ * camelCase property, as a browser enumerates them.
+ * One view is made per declaration and kept on it, so a read costs a field and a trap.
  */
 export function styleView(decl: StyleDeclaration): CSSStyleDeclaration {
   const made = decl.view;
@@ -3068,22 +3769,15 @@ export function styleView(decl: StyleDeclaration): CSSStyleDeclaration {
   // capture the declaration and answer for it (scriptc has no Proxy over a class instance).
   const view: any = new Proxy({} as any, {
     get(_t: any, key: string): any {
-      const named = typeof key === "string" ? namedProperty(key) : null;
-      if (named !== null) return decl.getPropertyValue(named);
-      // The declaration's own members, each acting on the declaration the view was made for.
-      if (key === "cssText") return decl.cssText;
-      if (key === "length") return decl.length;
-      if (key === "item") return (index: number) => decl.item(index);
-      if (key === "getPropertyValue") return (name: string) => decl.getPropertyValue(name);
-      if (key === "setProperty") return (name: string, value: any, priority?: any) => decl.setProperty(name, value, priority);
-      if (key === "removeProperty") return (name: string) => decl.removeProperty(name);
-      if (key === "getPropertyPriority") return (name: string) => decl.getPropertyPriority(name);
-      if (key === "toString") return () => decl.cssText;
-      return undefined;
+      return viewMember(decl, key);
     },
     set(_t: any, key: string, value: any): any {
       if (key === "cssText") {
         decl.setBlock(value === null || value === undefined ? "" : String(value));
+        return true;
+      }
+      if (typeof key === "string" && key.startsWith("--")) {
+        decl.setProperty(key, value);
         return true;
       }
       const named = typeof key === "string" ? namedProperty(key) : null;
@@ -3091,14 +3785,35 @@ export function styleView(decl: StyleDeclaration): CSSStyleDeclaration {
       return true;
     },
     has(_t: any, key: string): any {
-      if (typeof key === "string" && namedProperty(key) !== null) return true;
-      return key === "cssText" || key === "length" || key === "item" ||
-        key === "getPropertyValue" || key === "setProperty" || key === "removeProperty";
+      return viewHas(decl, key);
     },
     deleteProperty(_t: any, key: string): any {
-      const named = typeof key === "string" ? namedProperty(key) : null;
-      if (named !== null) decl.removeProperty(named);
+      if (typeof key === "string" && key.startsWith("--")) decl.removeProperty(key);
+      else {
+        const named = typeof key === "string" ? namedProperty(key) : null;
+        if (named !== null) decl.removeProperty(named);
+      }
       return true;
+    },
+    // A browser enumerates a declaration block as an array-like list of its declarations, then
+    // every supported property in its camelCase spelling.
+    ownKeys(): any {
+      const out: string[] = [];
+      const length = decl.length;
+      for (let i = 0; i < length; i++) out.push(String(i));
+      for (const name of viewNames()) out.push(name);
+      return out;
+    },
+    getOwnPropertyDescriptor(_t: any, key: string): any {
+      // A browser reports a property name — and an index into the block — as an own data
+      // property of the declaration, writable like any other. The declaration's own members
+      // (`cssText`, `length`, the methods) live on the interface's prototype, so they have no own
+      // descriptor, even though `in` sees them.
+      if (typeof key !== "string") return undefined;
+      const index = arrayIndex(key);
+      const own = namedProperty(key) !== null || (index >= 0 && index < decl.length);
+      if (!own) return undefined;
+      return { value: viewMember(decl, key), writable: true, enumerable: true, configurable: true };
     },
   });
   decl.view = view;

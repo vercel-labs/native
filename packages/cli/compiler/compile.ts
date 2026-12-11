@@ -1793,7 +1793,9 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
   // a merged run belongs to one sheet (see below), which costs a rule per sheet per node. Only a
   // page with a script can reach a sheet at all — through the CSSOM, or by detaching the element
   // that owns it — so a build that compiles no script keeps the compact one-rule-per-node form.
-  // One sheet is enough to need the index: a script can remove its <style> and put it back.
+  // One sheet is enough to need the index: a script can remove its <style> and put it back, and
+  // without it every rule without a sheet — an SVG presentation-attribute slot among them — would
+  // look like that sheet's, and its element leaving the tree would take the slot down too.
   const sheetRuns = !options.ignoreScripts &&
     (scripts.length > 0 || handlers.length > 0 || scriptText.length > 0);
   nodes.forEach((node, i) => {

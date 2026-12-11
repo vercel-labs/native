@@ -233,13 +233,32 @@ export class CSSRuleDeclaration {
     return i >= 0 && j > i ? rule.cssText.slice(i + 1, j) : "";
   }
 
-  /** The block's declarations: name, value text, and whether one is important. */
-  private entries(): { name: string; value: string; important: boolean }[] {
-    const out: { name: string; value: string; important: boolean }[] = [];
-    for (const d of parseDeclarationBlock(this.body(), undefined, undefined, undefined)) {
+  /** The block text the entries below were parsed from, and the declarations it parsed to. */
+  private parsedBody: string | null = null;
+  private parsedEntries: { name: string; value: string; important: boolean; live: boolean }[] = [];
+
+  /**
+   * The block's declarations: name, value text, whether one is important, and whether the parser
+   * kept it — a value that doesn't compile (`margin: bogus !important`) sets nothing.
+   *
+   * The parse is kept until the block's text changes. Parsing registers what a declaration
+   * carries — a `content` item list, a grid track or area list — in the sheet's own tables, so a
+   * read that parsed again on every `length`, `item` or value would append the same
+   * registrations over and over. The entries are shared, and no caller writes to them.
+   */
+  private entries(): { name: string; value: string; important: boolean; live: boolean }[] {
+    const body = this.body();
+    if (body === this.parsedBody) return this.parsedEntries;
+    const out: { name: string; value: string; important: boolean; live: boolean }[] = [];
+    // The parser needs the sheet's own registration contexts: a grid track list or an area list
+    // is valid only where the tables it registers into are in hand, so parsing without them
+    // would drop a declaration the sheet really holds.
+    for (const d of parseDeclarationBlock(body, getSheetFonts(), undefined, getSheetContent())) {
       if (d.prop === "") continue;
-      out.push({ name: d.prop, value: d.value, important: d.important });
+      out.push({ name: d.prop, value: d.value, important: d.important, live: d.error === null });
     }
+    this.parsedBody = body;
+    this.parsedEntries = out;
     return out;
   }
 
@@ -257,7 +276,38 @@ export class CSSRuleDeclaration {
   }
   getPropertyPriority(name: string): string {
     const prop = name.trim().toLowerCase();
-    for (const e of this.entries()) if (e.name === prop && e.important) return "important";
+    const entries = this.entries();
+    const ids = longhandIds(prop);
+    // A shorthand carries the priority of every longhand it covers, so it is important only when
+    // each of them is declared and the winning declaration for each is important; a declaration
+    // written as the shorthand itself covers all of them at once. A declaration the parser threw
+    // away (`margin: bogus !important`) sets nothing, so it holds no priority.
+    if (ids !== null && ids.length > 1) {
+      const important: boolean[] = ids.map(() => false);
+      const set: boolean[] = ids.map(() => false);
+      for (const e of entries) {
+        if (!e.live) continue;
+        const covers = e.name === prop ? ids : longhandIds(e.name);
+        if (covers === null) continue;
+        for (let k = 0; k < ids.length; k++) {
+          if (covers.indexOf(ids[k]) < 0) continue;
+          // An important declaration wins over a normal one wherever it sits.
+          if (e.important || !important[k]) important[k] = e.important;
+          set[k] = true;
+        }
+      }
+      for (let k = 0; k < ids.length; k++) if (!set[k] || !important[k]) return "";
+      return "important";
+    }
+    // A longhand answers for itself, and for an important declaration of a shorthand covering it.
+    for (const e of entries) {
+      if (!e.live || !e.important) continue;
+      if (e.name === prop) return "important";
+      if (ids === null) continue;
+      const covers = longhandIds(e.name);
+      if (covers === null) continue;
+      for (const id of ids) if (covers.indexOf(id) >= 0) return "important";
+    }
     return "";
   }
 
