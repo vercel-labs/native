@@ -2577,6 +2577,9 @@ export class Node extends EventTarget {
    */
   identClasses: string[] | null = null;
   identOther = false;
+  /** The inline block was written: its `style` attribute changed, which only a rule testing
+   *  `[style]` can see, so it is kept apart from the other attribute changes above. */
+  identStyle = false;
   identStructure = false;
   /** The element's state bits at its last style pass, so a restyle can tell what state moved. */
   styleState = 0;

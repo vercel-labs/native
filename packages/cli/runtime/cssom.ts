@@ -18,7 +18,7 @@ import { customPropertyName, hasVar, validDeclarationValue } from "../shared/css
 import { registerCustomProperty, registeredProperty } from "./registered.ts";
 import { GENERIC_FAMILIES } from "../shared/css/types.ts";
 import type { Decl, FontContext } from "../shared/css/types.ts";
-import { dirty, invalidateStyle, invalidateStyleOf } from "./invalidation.ts";
+import { dirty, invalidateStyle, invalidateStyleOf, noteStyleAttributeChange } from "./invalidation.ts";
 import { animationTick } from "./animation.ts";
 import { flushLayoutHook } from "./layout-flush-hook.ts";
 import {
@@ -1387,14 +1387,14 @@ export class StyleDeclaration {
           removed = true;
         }
       }
-      if (removed) invalidateStyleOf(this.el);
+      if (removed) this.invalidated();
       return old;
     }
     const ids = shorthandIds(prop);
     if (ids !== null) {
       let removed = this.dropText(prop, ids);
       for (const p of ids) removed = this.removeId(p) || removed;
-      if (removed) invalidateStyleOf(this.el);
+      if (removed) this.invalidated();
       return old;
     }
     const corner = RADIUS_NAMES.indexOf(prop);
@@ -1402,7 +1402,7 @@ export class StyleDeclaration {
       let removed = this.dropText(prop, RADIUS_CORNERS[corner]);
       removed = this.removeId(RADIUS_CORNERS[corner][0]) || removed;
       removed = this.removeId(RADIUS_CORNERS[corner][1]) || removed;
-      if (removed) invalidateStyleOf(this.el);
+      if (removed) this.invalidated();
       return old;
     }
     const p = P.propertyId(prop);
@@ -1412,7 +1412,7 @@ export class StyleDeclaration {
     let any = false;
     for (const id of drop) any = this.removeId(id) || any;
     if (any || removed) {
-      invalidateStyleOf(this.el);
+      this.invalidated();
       return old;
     }
     return "";
@@ -1429,7 +1429,7 @@ export class StyleDeclaration {
         else this.put(c.p, c.v, c.u, d.important);
       }
     }
-    invalidateStyleOf(this.el);
+    this.invalidated();
   }
 
   /** Drops every declaration, for removeAttribute("style"), leaving the attribute absent. */
@@ -1438,7 +1438,7 @@ export class StyleDeclaration {
     if (this.decls.length === 0 && !this.present) return;
     this.decls = [];
     this.present = false;
-    invalidateStyleOf(this.el);
+    this.invalidated();
   }
 
   private setDeclaration(prop: string, value: string, important: boolean): void {
@@ -1467,7 +1467,7 @@ export class StyleDeclaration {
       // A value that isn't a <declaration-value> is a parse error: the declaration is dropped.
       if (validDeclarationValue(canonical)) {
         this.putText(prop, canonical, important);
-        invalidateStyleOf(this.el);
+        this.invalidated();
       }
       return;
     }
@@ -1494,10 +1494,23 @@ export class StyleDeclaration {
     // one: promote it, so those frames composite the layer instead of painting the page (see
     // compositor.ts, promoteTransformLayer).
     if (compositesOnly && this.hasTransformWrite(out) && promoteTransformLayer(this.el)) {
-      invalidateStyleOf(this.el);
+      this.invalidated();
       return;
     }
-    invalidateStyleOf(this.el, true, compositesOnly);
+    this.invalidated(true, compositesOnly);
+  }
+
+  /**
+   * A write to the inline block changed the `style` attribute, so a rule that tests `[style]` —
+   * on the element or on an ancestor chain below it — can match differently, and a restyle root
+   * that contains the element can't leave the element's own cascade alone. A child's write is
+   * that kind of change even when its root is styled through a containing root (mount.ts's
+   * styleSubtrees skips it), so the root's fast walk has to see it (see invalidateStyleOf and
+   * fastWalk).
+   */
+  private invalidated(textMoves: boolean = true, compositorOnly: boolean = false): void {
+    noteStyleAttributeChange(this.el);
+    invalidateStyleOf(this.el, textMoves, compositorOnly);
   }
 
   /** Whether this write includes one of the transform-like properties. */
