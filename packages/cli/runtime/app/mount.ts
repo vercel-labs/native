@@ -1,6 +1,6 @@
 // Compiled app tables, mounting them as a DOM, and the style/layout/paint frame pipeline.
 
-import { beginScrollbarFrame } from "./scrollbar.ts";
+import { beginScrollbarFrame, resetScrollbarFades } from "./scrollbar.ts";
 import { DocumentType, HTMLElement, adoptImageSource, adoptMediaSource, HTMLInputElement, HTMLCanvasElement, HTMLTemplateElement, Node, ProcessingInstruction, Text, adoptDeclarativeIn, document, dirty, elementNamespace, invalidateStyle, newElementFor, setElementNamespace, setFocus, resetInput, dropFocusIfUnrendered, pendingScrollIntoView, deliverResizeObservers, resetSelection, clearTopLayer, flushAutofocus, queueInitialAutofocus, type Listener, type Event } from "../dom.ts";
 import { setDocumentMode } from "../quirk.ts";
 import { setPageCharset } from "../dom.ts";
@@ -14,6 +14,7 @@ import { installGeometryQueries } from "../layout/geometry.ts";
 import { paintRoot, paintRootDamage, paintRootReference, paintState, valueRangeGeometry } from "../paint.ts";
 import { backgroundLonghandText } from "../background.ts";
 import { setBgTextHook } from "../cssom.ts";
+import { nextFrame, walkWholePage } from "../retained.ts";
 import { closeSelectPopup } from "../select-popup.ts";
 import { resetHighlights } from "../highlights.ts";
 import { readTargetText, resetTargetText } from "../target-text.ts";
@@ -48,7 +49,7 @@ import * as P from "../../shared/props.ts";
 import { pointer } from "./pointer.ts";
 import { clearSmoothScrolls } from "./smooth.ts";
 import { clearAdopted, refreshSheet, setSheetLiveSink, resetRuntimeLayers } from "../sheets.ts";
-import { applyWindowEnvironment, applyWindowOptions, clearAllTimers, resetLoadGate, window, reportUnhandledRejection } from "../window.ts";
+import { applyWindowEnvironment, applyWindowOptions, clearAllTimers, resetLoadGate, resetWindowState, window, reportUnhandledRejection } from "../window.ts";
 import { installProcessStubs } from "../process-stubs.ts";
 import { clearLiveCollections, clearLiveRanges, setValueRangeGeometryHook } from "../dom.ts";
 import { resetAccessibleProperties } from "../a11y.ts";
@@ -727,6 +728,8 @@ export function renderFrame(): void {
 export function paintPage(): void {
   // A snapshot paints the page as it stands, so a subtree a change restyled is styled first.
   styleSubtrees(takeStyleRoots());
+  // The caller is about to read the pixels: walk the page rather than trust a recorded range.
+  walkWholePage();
   paintRoot(document.documentElement);
   hostSetListPartial(0);
   dirty.paint = false;
@@ -820,7 +823,13 @@ export function resetPage(): void {
   // A browser gives each page its own event loop and window: the last page's timers, frames and
   // listeners die with it, and the document it listened on starts over.
   clearAllTimers();
-  window.reset();
+  // The bars that were fading belonged to the page that just left; a scroller from it must not
+  // stay in the fade list of the next page in the same process.
+  resetScrollbarFades();
+  // Through the module's own function, not `window.reset()`: a page's top-level `function
+  // reset()` is a property of the window, so it would replace this call for the rest of the
+  // process and run the last page's code against a document that is already gone.
+  resetWindowState(window);
   resetLoadGate();
   document.listeners.clear();
   // The WPT runner reads a testharness page's result off the window. The last page's result must
@@ -828,8 +837,18 @@ export function resetPage(): void {
   (window as unknown as { __nativeTestharness?: string | undefined }).__nativeTestharness = undefined;
 }
 
+/** The frame's damage rectangles as the frame-timing line carries them, for a test that checks
+ *  where a frame painted (the viewer of a scrollbar's fade, a scaled strip). */
+function damageRegionText(rects: number[][]): string {
+  let out = "";
+  for (const r of rects) out += (out === "" ? "" : ";") + r[0] + "," + r[1] + "," + r[2] + "," + r[3];
+  return out;
+}
+
 export function frame(): void {
   const started = frameClock();
+  // The frame's clock moves before style or layout can stamp a change with it.
+  nextFrame();
   inFrame = true;
   try {
     // One wall-clock reading decides every scrollbar this frame draws (scrollbar.ts).
@@ -850,6 +869,11 @@ export function frame(): void {
     deliverIntersectionObservers();
     const root = document.documentElement;
     if (dirty.paint || dirty.layout || dirty.style) {
+      // A composited change may have named rectangles already this frame — a scrollbar fading or
+      // coming back, a scroll's scrollport. A paint that happens anyway replaces the retained list,
+      // so it has to record those rectangles too; otherwise the picture keeps the old pixels there
+      // (a faded bar stays visible until something else repaints it).
+      const composited = compositeDamage.rects.slice();
       const painted = frameClock();
       beginDamageFrame();
       computeDamage();
@@ -863,6 +887,13 @@ export function frame(): void {
           addBackdropDamage(extra, pendingElements(), []);
           if (!addDamageRects(extra)) markDamageFull("composite-overflow");
         }
+      }
+      if (!damage.full && composited.length > 0) {
+        // A backdrop filter samples the pixels behind its box: a composited region that reaches a
+        // filtered panel (a scrollbar fading behind one) changes the filtered result across the
+        // whole panel, so the panel's region joins the damage like any other.
+        addBackdropDamage(composited, [], composited.slice());
+        if (!addDamageRects(composited)) markDamageFull("composite-overflow");
       }
       // For the damage tests: the rectangles a limited frame is about to repaint.
       if (!damage.full && process.env.NATIVE_DAMAGE_STATS !== undefined && process.env.NATIVE_DAMAGE_STATS !== "0") {
@@ -887,6 +918,7 @@ export function frame(): void {
         frameTimes.damageRects = damage.rects.length;
         frameTimes.damageArea = damage.limited ? rectsArea(damage.rects) : viewport.w * viewport.h;
         frameTimes.damageReason = damage.reason;
+        frameTimes.damageRegion = damage.limited ? damageRegionText(damage.rects) : "";
       }
       endDamageFrame();
       dirty.paint = false;
@@ -916,6 +948,7 @@ export function frame(): void {
           frameTimes.damageRects = compositeDamage.rects.length;
           frameTimes.damageArea = compositeDamage.usedRegion ? rectsArea(compositeDamage.rects) : viewport.w * viewport.h;
           frameTimes.damageReason = "composite";
+          frameTimes.damageRegion = compositeDamage.usedRegion ? damageRegionText(compositeDamage.rects) : "";
         }
       } else {
         // A scroll moves content inside its scrollport without touching a pending element, so
@@ -934,6 +967,7 @@ export function frame(): void {
             frameTimes.damageRects = 0;
             frameTimes.damageArea = viewport.w * viewport.h;
             frameTimes.damageReason = "composite-full";
+            frameTimes.damageRegion = "";
           }
         } else {
           beginDamageFrame();
@@ -955,6 +989,7 @@ export function frame(): void {
             frameTimes.damageRects = rects.length;
             frameTimes.damageArea = rectsArea(rects);
             frameTimes.damageReason = "composite";
+            frameTimes.damageRegion = damageRegionText(rects);
           }
         }
       }

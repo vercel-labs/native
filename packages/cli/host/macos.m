@@ -195,7 +195,11 @@ static int g_present_region = 0;
 // one. A window that never damages draws straight into the drawable and keeps no picture.
 static int g_retain_frames = 0;
 static int g_retain_idle = 0;
-static int g_patch_tex = -1, g_patch_w = 0, g_patch_h = 0; // a damaged frame's region raster
+/** One patch texture per damaged rectangle: a frame that changes two corners of the window
+ *  rasters and uploads those two corners, not the box around them. */
+static int g_patch_tex[16] = { -1, -1, -1, -1, -1, -1, -1, -1,
+                               -1, -1, -1, -1, -1, -1, -1, -1 };
+static int g_patch_w[16] = { 0 }, g_patch_h[16] = { 0 };
 static int32_t g_damage_count = 0;
 static double g_damage_rects[16][4];
 /** A full paint bumps it; a chunk the window's compositor can't key by content keeps its tiles
@@ -2017,7 +2021,73 @@ static void clear_list(CmdList *l) {
   l->count = 0;
 }
 
+// --- Retained display lists -------------------------------------------------
+// The frame's top-level command list is kept after the frame is drawn, so a later frame can
+// append a recorded range of it instead of walking the boxes that made the commands.
+static Cmd *g_prev_cmds = NULL;
+static size_t g_prev_count = 0;
+static int g_prev_valid = 0;
+
+static void prev_list_clear(void) {
+  for (size_t i = 0; i < g_prev_count; i++) free(g_prev_cmds[i].text);
+  free(g_prev_cmds);
+  g_prev_cmds = NULL;
+  g_prev_count = 0;
+  g_prev_valid = 0;
+}
+
+static void prev_list_snapshot(void) {
+  prev_list_clear();
+  if (g_root.count == 0) return;
+  g_prev_cmds = (Cmd *)malloc(g_root.count * sizeof(Cmd));
+  if (g_prev_cmds == NULL) return;
+  memcpy(g_prev_cmds, g_root.cmds, g_root.count * sizeof(Cmd));
+  for (size_t i = 0; i < g_root.count; i++) {
+    Cmd *c = &g_prev_cmds[i];
+    if (c->text == NULL) continue;
+    char *copy = (char *)malloc(c->len + 1);
+    if (copy != NULL) {
+      memcpy(copy, c->text, c->len);
+      copy[c->len] = 0;
+    }
+    c->text = copy;
+  }
+  g_prev_count = g_root.count;
+  g_prev_valid = 1;
+}
+
+/** How many commands the frame's list holds so far: the end of a recorded range. */
+double host_paint_index(void) {
+  return (double)g_list->count;
+}
+
+/** Appends a copy of the previous frame's commands `first .. first+count` to the frame's list,
+ *  so a subtree that recorded them need not be walked again. Answers the count appended, or -1
+ *  when the range is not in the last frame's list. */
+double host_paint_replay(double first_d, double count_d) {
+  int64_t first = (int64_t)first_d, count = (int64_t)count_d;
+  if (!g_prev_valid || first < 0 || count < 0 || (size_t)(first + count) > g_prev_count) return -1;
+  for (int64_t i = 0; i < count; i++) {
+    Cmd *src = &g_prev_cmds[first + i];
+    Cmd *dst = push_cmd();
+    int32_t handle = dst->handle;
+    *dst = *src;
+    dst->handle = handle;
+    if (dst->text != NULL) {
+      char *copy = (char *)malloc(dst->len + 1);
+      if (copy != NULL) {
+        memcpy(copy, dst->text, dst->len);
+        copy[dst->len] = 0;
+      }
+      dst->text = copy;
+    }
+  }
+  return count;
+}
+
 void host_begin(uint32_t background) {
+  // The last full frame's list stays readable until this frame's paint starts; host_present takes
+  // the snapshot, so a damaged frame's partial list never replaces it.
   // A new paint: the window's compositor drops the tiles it rastered for the old one.
   g_paint_serial++;
   g_damage_frame = 0;
@@ -2159,6 +2229,15 @@ void host_fill_rect(double x, double y, double w, double h, double radius, uint3
   Cmd *c = push_cmd();
   c->kind = CMD_FILL;
   c->x = x; c->y = y; c->w = w; c->h = h; c->radius = radius; c->color = color;
+}
+
+/** The same fill, reporting the command's handle so a later frame can change its colour (an
+ *  overlay scrollbar made transparent or shown again without repainting the page). */
+int32_t host_fill_rect_indexed(double x, double y, double w, double h, double radius, uint32_t color) {
+  Cmd *c = push_cmd();
+  c->kind = CMD_FILL;
+  c->x = x; c->y = y; c->w = w; c->h = h; c->radius = radius; c->color = color;
+  return c->handle;
 }
 
 // A text-decoration line from x0 to x1, `thickness` tall, whose top edge is `y`. `style` is a
@@ -8455,6 +8534,15 @@ int32_t host_update_transform(int32_t handle, double a, double b, double cc, dou
   return 1;
 }
 
+/** Repaints a recorded fill in a new colour: an overlay scrollbar's thumb is faded out and back
+ *  by taking its alpha away and restoring it, with no page paint. */
+int32_t host_update_color(int32_t handle, uint32_t color) {
+  Cmd *c = find_command(handle);
+  if (c == NULL || c->kind != CMD_FILL) return 0;
+  c->color = color;
+  return 1;
+}
+
 int32_t host_update_opacity(int32_t handle, double alpha) {
   Cmd *c = find_command(handle);
   if (c == NULL || c->kind != CMD_EFFECT_PUSH) return 0;
@@ -11549,6 +11637,9 @@ static void head_pic_capture(double width, double height);
 static void head_pic_patch(double width, double height);
 
 void host_present(double width, double height) {
+  // The frame's list is complete here, whole, and about to be the picture the window keeps: it is
+  // what a later frame replays the ranges recorded in it from.
+  prev_list_snapshot();
   if (!g_view) {
     // The frame just painted is the picture a later damaged frame patches over — unless the run
     // composites as a window does, in which case the compositor keeps the picture.
@@ -12423,9 +12514,11 @@ static void win_drop_tiles(WinChunk *e) {
  *  describe. */
 static void win_pic_drop(CompBackend *b) {
   mt_layer_picture_drop(b);
-  if (g_patch_tex >= 0 && b != NULL) b->vt->tex_destroy(b, g_patch_tex);
-  g_patch_tex = -1;
-  g_patch_w = g_patch_h = 0;
+  for (int i = 0; i < 16; i++) {
+    if (g_patch_tex[i] >= 0 && b != NULL) b->vt->tex_destroy(b, g_patch_tex[i]);
+    g_patch_tex[i] = -1;
+    g_patch_w[i] = g_patch_h[i] = 0;
+  }
 }
 
 /** Drops every tile, for a new scale or a new frame the cache can't describe. */
@@ -14987,58 +15080,63 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
  * the picture it already showed, so a frame that changes one box costs one small raster.
  */
 static int composite_damaged_into(CompBackend *b, int target, double scale, int pw, int ph) {
-  // The damaged rectangles are CSS pixels; the region they cover is device pixels, padded so a
-  // box's antialiased edge lands inside it.
-  CompRect region = {0, 0, 0, 0};
-  if (g_damage_count > 0) {
-    double x0 = g_damage_rects[0][0], y0 = g_damage_rects[0][1];
-    double x1 = x0 + g_damage_rects[0][2], y1 = y0 + g_damage_rects[0][3];
-    for (int i = 1; i < g_damage_count; i++) {
-      const double *r = g_damage_rects[i];
-      if (r[0] < x0) x0 = r[0];
-      if (r[1] < y0) y0 = r[1];
-      if (r[0] + r[2] > x1) x1 = r[0] + r[2];
-      if (r[1] + r[3] > y1) y1 = r[1] + r[3];
-    }
-    int ax = (int)floor(x0 * scale) - 1, ay = (int)floor(y0 * scale) - 1;
-    int bx = (int)ceil(x1 * scale) + 1, by = (int)ceil(y1 * scale) + 1;
-    if (ax < 0) ax = 0;
-    if (ay < 0) ay = 0;
-    if (bx > pw) bx = pw;
-    if (by > ph) by = ph;
-    if (bx > ax && by > ay) region = (CompRect){ax, ay, bx - ax, by - ay};
-  }
-  // The base is the picture the last presented frame was drawn into: the patch is drawn over it in
-  // place, and the present copies the picture to a drawable. A frame whose target is a texture of
-  // its own (a snapshot) has no such picture, and a damaged list can't be drawn as a whole frame.
+  // The damaged rectangles are CSS pixels; each region is device pixels, padded so a box's
+  // antialiased edge lands inside it.
+  // The base is the picture the last presented frame was drawn into: the patches are drawn over it
+  // in place, and the present copies the picture to a drawable. A frame whose target is a texture
+  // of its own (a snapshot) has no such picture, and a damaged list can't be drawn as a whole
+  // frame.
   if (target >= 0 || !mt_layer_picture_ready(b, pw, ph) ||
       !mt_layer_picture_patch_begin(b, pw, ph)) {
     return 0; // the frame is dropped, and the next one is painted whole
   }
+  // Each rectangle is rastered and patched on its own: the damaged list holds only the damaged
+  // commands and no background fill, so replaying it cut to one rectangle paints just that
+  // rectangle. A frame that changes two boxes at opposite corners costs its two corners; taking
+  // the box around every rectangle would raster the whole window for them.
   double raster_started = now_ms();
-  unsigned char *rgba = NULL;
-  if (region.w > 0 && region.h > 0) {
-    raster_region_rgba(scale, region, (double)pw / scale, (double)ph / scale, &rgba);
+  for (int i = 0; i < g_damage_count && i < 16; i++) {
+    const double *r = g_damage_rects[i];
+    int ax = (int)floor(r[0] * scale) - 1, ay = (int)floor(r[1] * scale) - 1;
+    int bx = (int)ceil((r[0] + r[2]) * scale) + 1, by = (int)ceil((r[1] + r[3]) * scale) + 1;
+    if (ax < 0) ax = 0;
+    if (ay < 0) ay = 0;
+    if (bx > pw) bx = pw;
+    if (by > ph) by = ph;
+    CompRect region = {ax, ay, bx - ax, by - ay};
+    if (region.w <= 0 || region.h <= 0) continue;
+    double rect_started = now_ms();
+    unsigned char *rgba = NULL;
+    if (!raster_region_rgba(scale, region, (double)pw / scale, (double)ph / scale, &rgba)) {
+      free(rgba);
+      continue;
+    }
+    double rect_ms = now_ms() - rect_started;
+    if (rgba != NULL) {
+      if (g_patch_tex[i] < 0 || g_patch_w[i] != region.w || g_patch_h[i] != region.h) {
+        if (g_patch_tex[i] >= 0) b->vt->tex_destroy(b, g_patch_tex[i]);
+        g_patch_tex[i] = mt_tex_create_upload(b, region.w, region.h);
+        g_patch_w[i] = region.w;
+        g_patch_h[i] = region.h;
+      }
+      if (g_patch_tex[i] >= 0) {
+        b->vt->tex_upload(b, g_patch_tex[i], (CompRect){0, 0, region.w, region.h}, rgba,
+                          region.w * 4);
+        CompMatrix M = comp_matrix_translate((float)region.x, (float)region.y);
+        b->vt->draw_quad(b, g_patch_tex[i], (CompRect){0, 0, region.w, region.h}, &M, 1.0f, NULL,
+                         0.0f);
+      }
+      free(rgba);
+    }
+    if (g_win_stats) {
+      fprintf(stderr, "native: composite damage region=%d,%d %dx%d rasterms=%g rects=%d/%d\n",
+              region.x, region.y, region.w, region.h, rect_ms, i + 1, g_damage_count);
+    }
   }
   double raster_ms = now_ms() - raster_started;
-  if (rgba != NULL) {
-    if (g_patch_tex < 0 || g_patch_w != region.w || g_patch_h != region.h) {
-      if (g_patch_tex >= 0) b->vt->tex_destroy(b, g_patch_tex);
-      g_patch_tex = mt_tex_create_upload(b, region.w, region.h);
-      g_patch_w = region.w;
-      g_patch_h = region.h;
-    }
-    if (g_patch_tex >= 0) {
-      b->vt->tex_upload(b, g_patch_tex, (CompRect){0, 0, region.w, region.h}, rgba, region.w * 4);
-      CompMatrix M = comp_matrix_translate((float)region.x, (float)region.y);
-      b->vt->draw_quad(b, g_patch_tex, (CompRect){0, 0, region.w, region.h}, &M, 1.0f, NULL, 0.0f);
-    }
-    free(rgba);
-  }
   b->vt->present(b);
-  if (g_win_stats) {
-    fprintf(stderr, "native: composite damage region=%d,%d %dx%d rasterms=%g rects=%d\n",
-            region.x, region.y, region.w, region.h, raster_ms, g_damage_count);
+  if (g_win_stats && g_damage_count == 0) {
+    fprintf(stderr, "native: composite damage region=none rasterms=%g rects=0\n", raster_ms);
   }
   return 1;
 }
