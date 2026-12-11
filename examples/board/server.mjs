@@ -106,6 +106,40 @@ function ownHost(host) {
   return port === String(boundPort) && (name === "127.0.0.1" || name === "localhost");
 }
 
+/** Whether a request target names another authority: a proxy can put the site's own name in an
+ *  absolute-form request line (`GET http://evil.example/`) while the Host header names loopback,
+ *  so the two are checked apart. Every browser request is origin-form (a path), which this allows. */
+function ownTarget(target) {
+  if (typeof target !== "string" || !/^https?:\/\//i.test(target)) return true;
+  try {
+    return ownHost(new URL(target).host);
+  } catch {
+    return false;
+  }
+}
+
+/** Whether a forwarding header names a host other than this server's. A local dev server does
+ *  not sit behind a proxy: a request that claims one names the client the proxy saw, which can be
+ *  another site, and the board does not answer it. */
+function forwardedElsewhere(request) {
+  const named = [];
+  const forwardedHost = request.headers["x-forwarded-host"];
+  if (typeof forwardedHost === "string") for (const value of forwardedHost.split(",")) named.push(value.trim());
+  const forwarded = request.headers["forwarded"];
+  if (typeof forwarded === "string") {
+    for (const element of forwarded.split(",")) {
+      for (const param of element.split(";")) {
+        const eq = param.indexOf("=");
+        if (eq < 0 || param.slice(0, eq).trim().toLowerCase() !== "host") continue;
+        let value = param.slice(eq + 1).trim();
+        if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) value = value.slice(1, -1);
+        named.push(value.trim());
+      }
+    }
+  }
+  return named.some((value) => !ownHost(value));
+}
+
 /** The 403 a request from any other Host gets, with nothing of the board in it. */
 function forbidden(response) {
   response.writeHead(403, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
@@ -116,7 +150,7 @@ const server = http.createServer((request, response) => {
   // The token is in the page this server serves, which only this origin can read: a page at
   // another origin, or one with an opaque origin, cannot fetch it. A DNS-rebinding page reaches
   // loopback under its own name, so its Host is not this server's and it gets no page at all.
-  if (!ownHost(request.headers.host)) {
+  if (!ownHost(request.headers.host) || !ownTarget(request.url) || forwardedElsewhere(request)) {
     forbidden(response);
     return;
   }
@@ -141,7 +175,7 @@ let boundPort = PORT;
 server.on("upgrade", (request, socket) => {
   // A rebound page's upgrade carries its own Host; it is refused before any token is examined,
   // so the token it read from nowhere cannot open the board.
-  if (!ownHost(request.headers.host)) {
+  if (!ownHost(request.headers.host) || !ownTarget(request.url) || forwardedElsewhere(request)) {
     socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
     socket.destroy();
     return;

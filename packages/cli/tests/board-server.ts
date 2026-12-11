@@ -33,11 +33,14 @@ const port = await new Promise<number>((resolvePort, reject) => {
 });
 
 /** One HTTP request on a fresh socket; everything the server wrote back. `host` is the Host
- *  header, which a DNS-rebinding page has set to its own name, not the loopback one. */
-function fetch(path: string, host = "127.0.0.1:" + port): Promise<string> {
+ *  header, which a DNS-rebinding page has set to its own name, not the loopback one, and `extra`
+ *  adds headers a proxy chain might put on the request. */
+function fetch(path: string, host = "127.0.0.1:" + port, extra: Record<string, string> = {}): Promise<string> {
+  const lines = [`GET ${path} HTTP/1.1`, `Host: ${host}`, "Connection: close"];
+  for (const [name, value] of Object.entries(extra)) lines.push(`${name}: ${value}`);
   return new Promise((resolveRequest) => {
     const socket = connect(port, "127.0.0.1", () => {
-      socket.write(`GET ${path} HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`);
+      socket.write(lines.join("\r\n") + "\r\n\r\n");
     });
     let received = "";
     socket.setEncoding("utf8");
@@ -52,7 +55,7 @@ function fetch(path: string, host = "127.0.0.1:" + port): Promise<string> {
 /** A WebSocket upgrade with the Origin a page would send (none when it is undefined), the
  *  path it connects to and the Host header (a rebound page's own name, not the loopback one);
  *  what the server wrote back before the socket closed. */
-function upgrade(origin?: string, path = "/", host = "127.0.0.1:" + port): Promise<string> {
+function upgrade(origin?: string, path = "/", host = "127.0.0.1:" + port, extra: Record<string, string> = {}): Promise<string> {
   const headers = [
     "GET " + path + " HTTP/1.1",
     "Host: " + host,
@@ -62,6 +65,7 @@ function upgrade(origin?: string, path = "/", host = "127.0.0.1:" + port): Promi
     "Sec-WebSocket-Key: " + randomBytes(16).toString("base64"),
   ];
   if (origin !== undefined) headers.push("Origin: " + origin);
+  for (const [name, value] of Object.entries(extra)) headers.push(`${name}: ${value}`);
   return new Promise((resolveRequest) => {
     const socket = connect(port, "127.0.0.1", () => {
       socket.write(headers.join("\r\n") + "\r\n\r\n");
@@ -93,6 +97,24 @@ const reboundUpgrade = await upgrade(undefined, "/", "evil.example:" + port);
 ok("a rebound page's upgrade is refused", reboundUpgrade.startsWith("HTTP/1.1 403"), reboundUpgrade.split("\r\n")[0]);
 const reboundOrigin = await upgrade("http://evil.example:" + port, "/", "evil.example:" + port);
 ok("a rebound page's upgrade with its own Origin is refused", reboundOrigin.startsWith("HTTP/1.1 403"), reboundOrigin.split("\r\n")[0]);
+
+// A proxy-style request can disagree with its Host header: an absolute-form target names the
+// authority in the request line, and a forwarding header names the host the proxy saw. The
+// board's own authority is the only one it serves, so another one gets no page and no token.
+const absolute = await fetch("http://evil.example:" + port + "/", "127.0.0.1:" + port);
+ok("an absolute-form target for another host is refused", absolute.startsWith("HTTP/1.1 403"), absolute.split("\r\n")[0]);
+ok("an absolute-form refusal never carries the token", !/<meta name="board-token"/.test(absolute), absolute.slice(0, 120));
+const absoluteOwn = await fetch("http://127.0.0.1:" + port + "/", "127.0.0.1:" + port);
+ok("an absolute-form target for this server is served", absoluteOwn.startsWith("HTTP/1.1 200") && /<meta name="board-token"/.test(absoluteOwn), absoluteOwn.split("\r\n")[0]);
+const forwardedHost = await fetch("/", "127.0.0.1:" + port, { "X-Forwarded-Host": "evil.example" });
+ok("an X-Forwarded-Host naming another host is refused", forwardedHost.startsWith("HTTP/1.1 403"), forwardedHost.split("\r\n")[0]);
+ok("a forwarded-host refusal never carries the token", !/<meta name="board-token"/.test(forwardedHost), forwardedHost.slice(0, 120));
+const forwarded = await fetch("/", "127.0.0.1:" + port, { "Forwarded": "for=192.0.2.1;host=evil.example" });
+ok("a Forwarded header naming another host is refused", forwarded.startsWith("HTTP/1.1 403"), forwarded.split("\r\n")[0]);
+const forwardedOwn = await fetch("/", "127.0.0.1:" + port, { "X-Forwarded-Host": "127.0.0.1:" + port });
+ok("a forwarding header naming this server is still served", forwardedOwn.startsWith("HTTP/1.1 200"), forwardedOwn.split("\r\n")[0]);
+const forwardedUpgrade = await upgrade(undefined, "/", "127.0.0.1:" + port, { "X-Forwarded-Host": "evil.example" });
+ok("a forwarded-host upgrade is refused", forwardedUpgrade.startsWith("HTTP/1.1 403"), forwardedUpgrade.split("\r\n")[0]);
 
 const refused = await upgrade("http://evil.example");
 ok("a page from another origin is refused", refused.startsWith("HTTP/1.1 403"), refused.split("\r\n")[0]);
