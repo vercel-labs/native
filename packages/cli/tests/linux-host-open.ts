@@ -55,6 +55,24 @@ if (cflags.status === 0 && libs.status === 0) {
     { encoding: "utf8" });
   ok("the host-path harness builds", build.status === 0, (build.stderr ?? "").slice(-1400));
 
+  // A build without Vulkan headers at all: the compositor's Vulkan source is an empty translation
+  // unit and the host keeps its Cairo window path. This is what a machine without libvulkan-dev
+  // builds, and what the CI lanes without the GPU packages exercise.
+  const binNoVk = join(dir, "linux-host-open-novk");
+  const buildNoVk = spawnSync("cc", ["-O1", "-g", "-Wall", "-std=gnu11", "-DNATIVE_NO_FFMPEG",
+    "-DNATIVE_NO_VULKAN", "-DNATIVE_WINDOW_TEST", "-I", host, "-I", join(host, "vendor", "xcb"),
+    "-I", join(host, "vendor", "xkbcommon"), ...cflags.stdout.trim().split(/\s+/),
+    join(import.meta.dirname, "linux-host-open.c"),
+    join(host, "linux.c"), join(host, "audio.c"), join(host, "audio-decode.c"),
+    join(host, "stb_vorbis_impl.c"), join(host, "svg-filter.c"),
+    ...["linux_window.c", "linux_window_backend.c", "linux_window_x11.c", "linux_wayland.c",
+      "clipboard_transfer.c", "compositor/vulkan.c"].map((name) => join(host, name)),
+    join(host, "vendor", "xcb", "xcb_dyn.c"), join(host, "vendor", "wayland", "wayland_dyn.c"),
+    ...wayland, ...libs.stdout.trim().split(/\s+/), "-ldl", "-lpthread", "-lm", "-o", binNoVk],
+    { encoding: "utf8" });
+  ok("the host builds without Vulkan headers", buildNoVk.status === 0,
+     (buildNoVk.stderr ?? "").slice(-1400));
+
   const has = (command: string): boolean =>
     spawnSync("sh", ["-c", `command -v ${command}`], { stdio: "ignore" }).status === 0;
 
@@ -81,7 +99,19 @@ if (cflags.status === 0 && libs.status === 0) {
           env.NATIVE_VK_DEBUG = "1";
           env.VK_ICD_FILENAMES = join(icdDir, icdName);
         }
-        const r = spawnSync(bin, ["x11"], { encoding: "utf8", env, timeout: 20000 });
+        const snap = join(dir, "damage.rgba");
+        const r = spawnSync(bin, ["x11", snap], { encoding: "utf8", env, timeout: 20000 });
+        if (buildNoVk.status === 0) {
+          const envNoVk: NodeJS.ProcessEnv = { ...env };
+          delete envNoVk.NATIVE_GPU_RASTER;
+          delete envNoVk.NATIVE_VK_VALIDATE;
+          delete envNoVk.NATIVE_VK_DEBUG;
+          delete envNoVk.VK_ICD_FILENAMES;
+          const rn = spawnSync(binNoVk, ["x11"], { encoding: "utf8", env: envNoVk, timeout: 20000 });
+          ok("X11-only: a host built without Vulkan opens the window",
+             rn.status === 0 && (rn.stdout ?? "").includes("PASS host-open x11"),
+             ((rn.stdout ?? "") + (rn.stderr ?? "")).trim().slice(-600));
+        }
         const out = `${r.stdout ?? ""}${r.stderr ?? ""}`;
         const passed = (r.stdout ?? "").includes("PASS host-open x11");
         const skipped = (r.stdout ?? "").includes("SKIP host-open x11");

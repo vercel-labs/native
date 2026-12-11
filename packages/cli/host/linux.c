@@ -7178,17 +7178,18 @@ static void picture_patch_damaged(cairo_surface_t **slot, int *damaged, double s
 
 // ---------------------------------------------------------------------------
 // The window's picture and the Vulkan presenter
-//
-// A run with a window draws the same display list a snapshot does, at the compositor's backing
-// scale instead of the snapshot's 2x, into a picture of `g_win_pic`'s own; the presenter uploads
-// that picture and shows it from its own thread. A machine without a usable Vulkan device keeps
-// the picture and shows nothing, exactly as a window did before this layer existed.
-
 /** Device pixels per CSS px for the window. */
 static double window_scale(void) {
   double scale = host_backing_scale();
   return scale > 0 ? scale : 1.0;
 }
+
+#if COMP_VULKAN_BUILD
+//
+// A run with a window draws the same display list a snapshot does, at the compositor's backing
+// scale instead of the snapshot's 2x, into a picture of `g_win_pic`'s own; the presenter uploads
+// that picture and shows it from its own thread. A machine without a usable Vulkan device keeps
+// the picture and shows nothing, exactly as a window did before this layer existed.
 
 static int window_picture_sized(double scale, double width, double height) {
   if (g_win_pic == NULL) return 0;
@@ -7271,6 +7272,17 @@ static void presenter_destroy(void) {
     g_win_pic_damaged = 0;
   }
 }
+
+#else
+// A build without Vulkan headers has no presenter: every window presents through the Cairo path
+// kept above, exactly as it did before the renderer existed.
+static void presenter_open(void) {}
+static void presenter_resize(double width, double height) { (void)width; (void)height; }
+static void presenter_destroy(void) {}
+static void window_present_full(double width, double height) { (void)width; (void)height; }
+static void window_present_region(double width, double height) { (void)width; (void)height; }
+static void window_present_damage(double width, double height) { (void)width; (void)height; }
+#endif
 
 /** Keeps a full frame's pixels as the base a later damaged frame is replayed over. */
 static void verify_capture_full(double width, double height) {
@@ -9795,10 +9807,15 @@ int32_t host_snapshot_composited(const uint8_t *path, size_t path_len, double wi
   int pw = (int)fw, ph = (int)fh;
   if (pw <= 0 || ph <= 0) return 0;
   // The last frame was damage-limited: the host's kept picture is the whole frame, and the list
-  // holds only the damaged commands, so a chunked or flat replay of it would lose the rest.
-  if (g_pic_damaged && g_pic != NULL &&
-      cairo_image_surface_get_width(g_pic) == (int)ceil(width * PICTURE_SCALE) &&
-      cairo_image_surface_get_height(g_pic) == (int)ceil(height * PICTURE_SCALE)) {
+  // holds only the damaged commands, so a chunked or flat replay of it would lose the rest. With
+  // a Vulkan presenter the retained picture is the window's (the headless one is not kept in that
+  // mode), at the compositor's backing scale.
+  cairo_surface_t *kept = g_vk_presenter != NULL ? g_win_pic : g_pic;
+  int kept_damaged = g_vk_presenter != NULL ? g_win_pic_damaged : g_pic_damaged;
+  double kept_scale = g_vk_presenter != NULL ? window_scale() : PICTURE_SCALE;
+  if (kept_damaged && kept != NULL &&
+      cairo_image_surface_get_width(kept) == (int)ceil(width * kept_scale) &&
+      cairo_image_surface_get_height(kept) == (int)ceil(height * kept_scale)) {
     cairo_surface_t *surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, pw, ph);
     if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
       cairo_surface_destroy(surface);
@@ -9806,10 +9823,10 @@ int32_t host_snapshot_composited(const uint8_t *path, size_t path_len, double wi
     }
     cairo_t *cr = cairo_create(surface);
     if (cairo_status(cr) == CAIRO_STATUS_SUCCESS) {
-      // The picture is the frame at the snapshot scale, so drawing it one to one is exact.
-      cairo_scale(cr, scale / PICTURE_SCALE, scale / PICTURE_SCALE);
+      // The picture is the frame at its own scale, so drawing it to the snapshot's scale is exact.
+      cairo_scale(cr, scale / kept_scale, scale / kept_scale);
       cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
-      cairo_set_source_surface(cr, g_pic, 0, 0);
+      cairo_set_source_surface(cr, kept, 0, 0);
       cairo_paint(cr);
     }
     cairo_destroy(cr);
