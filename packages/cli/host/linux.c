@@ -4187,6 +4187,15 @@ void host_fill_rect(double x, double y, double w, double h, double radius, uint3
   c->x = x; c->y = y; c->w = w; c->h = h; c->radius = radius; c->color = color;
 }
 
+/** The same fill, reporting the command's handle so a later frame can change its colour (an
+ *  overlay scrollbar made transparent or shown again without repainting the page). */
+int32_t host_fill_rect_indexed(double x, double y, double w, double h, double radius, uint32_t color) {
+  Cmd *c = push_cmd();
+  c->kind = CMD_FILL;
+  c->x = x; c->y = y; c->w = w; c->h = h; c->radius = radius; c->color = color;
+  return c->handle;
+}
+
 // A text-decoration line from x0 to x1, `thickness` tall, whose top edge is `y`. `style` is a
 // TDS_* value: solid, double, dotted, dashed or wavy.
 void host_fill_line(double x0, double x1, double y, double thickness, uint32_t color, double style) {
@@ -4774,6 +4783,15 @@ int32_t host_update_transform(int32_t handle, double a, double b, double cc, dou
   c->p0 = a; c->p1 = b; c->p2 = cc; c->p3 = d;
   c->r[0] = e;
   c->r[1] = f;
+  return 1;
+}
+
+/** Repaints a recorded fill in a new colour: an overlay scrollbar's thumb is faded out and back
+ *  by taking its alpha away and restoring it, with no page paint. */
+int32_t host_update_color(int32_t handle, uint32_t color) {
+  Cmd *c = find_command(handle);
+  if (c == NULL || c->kind != CMD_FILL) return 0;
+  c->color = color;
   return 1;
 }
 
@@ -6160,13 +6178,18 @@ static size_t replay_effect(Replay *r, size_t i) {
     return pop;
   }
   // The filter region is the border box grown by 10% on every side (CSS Filter Effects), mapped
-  // through the page's transform into the device pixels the layer is cut from.
+  // through the transform that reaches this box into the device pixels the layer is cut from. The
+  // current CTM, not the page's base, carries the box's own transform (and every transform above
+  // it): a box that isolates or filters *and* translates is painted where its transform puts it,
+  // so its layer has to be cut and replayed in that same space.
+  cairo_matrix_t ctm;
+  cairo_get_matrix(r->cr, &ctm);
   double ex = c->w * 0.1, ey = c->h * 0.1;
   double minx = 0, miny = 0, maxx = 0, maxy = 0;
   for (int k = 0; k < 4; k++) {
     double ux = k == 0 || k == 3 ? c->x - ex : c->x + c->w + ex;
     double uy = k < 2 ? c->y - ey : c->y + c->h + ey;
-    cairo_matrix_transform_point(&r->base, &ux, &uy);
+    cairo_matrix_transform_point(&ctm, &ux, &uy);
     if (k == 0 || ux < minx) minx = ux;
     if (k == 0 || uy < miny) miny = uy;
     if (k == 0 || ux > maxx) maxx = ux;
@@ -6174,7 +6197,7 @@ static size_t replay_effect(Replay *r, size_t i) {
   }
   double dx = floor(minx), dy = floor(miny);
   double dw = ceil(maxx) - dx, dh = ceil(maxy) - dy;
-  double scale = sqrt(fabs(r->base.xx * r->base.yy - r->base.xy * r->base.yx));
+  double scale = sqrt(fabs(ctm.xx * ctm.yy - ctm.xy * ctm.yx));
   if (!(scale > 0)) scale = 1;
   if (dw * dh > 16.0 * 1024 * 1024) return skip_layer(i);
   if (!(dw > 0 && dh > 0)) {
@@ -6190,7 +6213,7 @@ static size_t replay_effect(Replay *r, size_t i) {
   cairo_t *lcr = cairo_create(layer);
   cairo_matrix_t shift, sub_base;
   cairo_matrix_init_translate(&shift, -dx, -dy);
-  cairo_matrix_multiply(&sub_base, &r->base, &shift);
+  cairo_matrix_multiply(&sub_base, &ctm, &shift);
   cairo_set_matrix(lcr, &sub_base);
   Replay sub = {lcr, layer, sub_base, {0}, 0, 0};
   size_t pop = replay_range(&sub, i + 1);
@@ -6980,6 +7003,10 @@ static size_t replay_range(Replay *r, size_t i) {
         cairo_matrix_invert(&inv) == CAIRO_STATUS_SUCCESS;
       if (invertible) {
         cairo_transform(cr, &m);
+        // A filter, mask or backdrop region cut further in is the box mapped through this matrix:
+        // the element's own transform has to be in it, or the filtered picture is cut where the
+        // box sat before the transform and the transform inside the group paints it out of frame.
+        cairo_get_matrix(cr, &r->base);
       } else {
         cairo_new_path(cr);
         cairo_rectangle(cr, 0, 0, 0, 0);
@@ -6992,6 +7019,7 @@ static size_t replay_range(Replay *r, size_t i) {
         else if (state == 2) r->clips--;
       }
       cairo_restore(cr);
+      cairo_get_matrix(cr, &r->base); // the matrix the popped state saved is current again
     } else if (c->kind == CMD_IMAGE) {
       cairo_surface_t *surf = image_surface(c->image);
       if (surf && c->image >= 0 && c->image < g_image_count) {

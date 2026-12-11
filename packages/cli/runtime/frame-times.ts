@@ -31,8 +31,8 @@ export interface FrameSample {
   /** The area the frame's damage covered, in CSS px². */
   damageArea: number;
   damageReason: string;
-  /** The damaged rectangles themselves ("x,y,w,h;…"), for diagnosing a large damage. */
-  damageRect: string;
+  /** The damage rectangles as "x,y,w,h" pairs, for tests that check where a frame paints. */
+  damageRegion: string;
 }
 
 /**
@@ -61,7 +61,7 @@ export const frameTimes = {
   damageRects: 0,
   damageArea: 0,
   damageReason: "start",
-  damageRect: "",
+  damageRegion: "",
   /** On a damaged frame, the boxes the walk entered, and how many it culled (their subtree ink
    *  missed every damaged rect), kept because they were on a damaged box's path, or painted
    *  because their own ink reached the damage. */
@@ -124,7 +124,7 @@ export function endFrame(started: number): void {
     damageRects: frameTimes.damageRects,
     damageArea: frameTimes.damageArea,
     damageReason: frameTimes.damageReason,
-    damageRect: frameTimes.damageRect,
+    damageRegion: frameTimes.damageRegion,
   });
   if (frameTimes.history.length > HISTORY) frameTimes.history.shift();
   if (frameTimes.print) {
@@ -139,7 +139,8 @@ export function endFrame(started: number): void {
         (incremental.verify ? ` mismatches=${layoutCounts.mismatches}` : "") : ""));
   }
   if (process.env.NATIVE_DAMAGE_STATS !== undefined && process.env.NATIVE_DAMAGE_STATS !== "0") {
-    console.error(`native: damage limited=${frameTimes.damaged ? 1 : 0} rects=${frameTimes.damageRects} reason=${frameTimes.damageReason} area=${Math.round(frameTimes.damageArea)} at=${frameTimes.damageRect}`);
+    console.error(`native: damage limited=${frameTimes.damaged ? 1 : 0} rects=${frameTimes.damageRects} reason=${frameTimes.damageReason} area=${Math.round(frameTimes.damageArea)}` +
+      (frameTimes.damageRegion === "" ? "" : ` region=${frameTimes.damageRegion}`));
   }
   frameTimes.style = 0;
   frameTimes.startUntil = 0;
@@ -161,7 +162,7 @@ export function endFrame(started: number): void {
   frameTimes.paintInkText = 0;
   frameTimes.paintCommands = 0;
   frameTimes.damageArea = 0;
-  frameTimes.damageRect = "";
+  frameTimes.damageRegion = "";
 }
 
 /** A number of milliseconds to two decimals; scriptc has no toFixed. */

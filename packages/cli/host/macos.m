@@ -362,6 +362,25 @@ static NSMutableArray<HFontFace *> *g_faces = nil;
  * face left behind would answer for the next page's family of that id.
  */
 
+/** The descriptor a @font-face file's face keeps. A variable font's URL yields one descriptor per
+ *  named instance, thinnest first, and a face kept at one of those draws every weight at that
+ *  instance: Geist Mono's first is its Thin face, so every weight came out light. A descriptor
+ *  made from the URL alone is the whole face at the file's default instance with its axes left
+ *  for font_for to set, which is what a browser does with a variable @font-face. A static font
+ *  has one instance and keeps the descriptor the file gave it. */
+static NSFontDescriptor *face_descriptor(NSURL *url, NSArray *descs) {
+  if (descs.count == 0) return nil;
+  CTFontRef probe = CTFontCreateWithFontDescriptor((__bridge CTFontDescriptorRef)descs[0], 12, NULL);
+  NSArray *axes = probe != NULL ? CFBridgingRelease(CTFontCopyVariationAxes(probe)) : nil;
+  if (probe != NULL) CFRelease(probe);
+  if (axes.count == 0) return descs[0];
+  NSFontDescriptor *d = [NSFontDescriptor fontDescriptorWithFontAttributes:
+    @{ (__bridge id)kCTFontURLAttribute: url }];
+  // A URL descriptor CoreText cannot resolve would leave the page without its face at all, so the
+  // file's own descriptor stays the fallback.
+  return d != nil && [NSFont fontWithDescriptor:d size:12] != nil ? d : descs[0];
+}
+
 void host_register_font(const uint8_t *path, size_t path_len, double family, double lo, double hi,
                         double italic, const uint8_t *ranges, size_t ranges_len,
                         const uint8_t *features, size_t features_len, double stretch) {
@@ -374,11 +393,11 @@ void host_register_font(const uint8_t *path, size_t path_len, double family, dou
     CTFontManagerRegisterFontsForURL((__bridge CFURLRef)url, kCTFontManagerScopeProcess, NULL);
     NSArray *descs = CFBridgingRelease(CTFontManagerCreateFontDescriptorsFromURL((__bridge CFURLRef)url));
     HFontFace *face = [HFontFace new];
-    // The file's own descriptor stays as it is: @font-face usually names the family something
-    // else, and fontDescriptorWithFamily: on a descriptor that came from a file makes one
-    // CoreText can't resolve, which would silently fall back to the system font. The family is
-    // only a label anyway: face_for picks the face by the id stored here.
-    face.desc = descs.count > 0 ? descs[0] : [NSFont systemFontOfSize:12].fontDescriptor;
+    // @font-face usually names the family something else than the file does, and
+    // fontDescriptorWithFamily: on a descriptor that came from a file makes one CoreText can't
+    // resolve, which would silently fall back to the system font. The family is only a label
+    // anyway: face_for picks the face by the id stored here.
+    face.desc = face_descriptor(url, descs) ?: [NSFont systemFontOfSize:12].fontDescriptor;
     face.family = (int)family;
     face.lo = lo;
     face.hi = hi;
@@ -1358,7 +1377,7 @@ static NSFont *font_for_locked(double size, double weight) {
         NSArray *cascadeList = language_cascade(f, info.lang);
         if (cascadeList != nil) attrs[(__bridge id)kCTFontCascadeListAttribute] = cascadeList;
       }
-      if (axes != nil && axes.count > 0) attrs[(__bridge id)kCTFontVariationAttribute] = axes;
+      if (axes != nil && axes.count > 0 && !hasLang) attrs[(__bridge id)kCTFontVariationAttribute] = axes;
       if (info.palette >= 0) {
         attrs[(__bridge id)kCTFontPaletteAttribute] = @(info.palette);
         if (info.paletteColors.count > 0) attrs[(__bridge id)kCTFontPaletteColorsAttribute] = info.paletteColors;
@@ -1366,6 +1385,16 @@ static NSFont *font_for_locked(double size, double weight) {
       NSFontDescriptor *d = [NSFontDescriptor fontDescriptorWithFontAttributes:attrs];
       NSFont *withAttrs = [NSFont fontWithDescriptor:d size:size];
       if (withAttrs) f = withAttrs;
+      // A run with a language resolves its face through the system's per-language matching, and
+      // for a face that is not the page's first (Geist Mono beside Geist) that resolution drops
+      // the variation set above. The axes are added to the made font instead, which keeps them
+      // for every face.
+      if (withAttrs != nil && hasLang && axes != nil && axes.count > 0) {
+        NSFontDescriptor *variedDesc = [withAttrs.fontDescriptor fontDescriptorByAddingAttributes:
+          @{ (__bridge id)kCTFontVariationAttribute: axes }];
+        NSFont *varied = variedDesc != nil ? [NSFont fontWithDescriptor:variedDesc size:size] : nil;
+        if (varied != nil) f = varied;
+      }
     }
     // A family with no italic face gets one slanted at drawing time, which leaves the measured
     // advance alone, as a browser's synthetic oblique does.
@@ -2196,6 +2225,15 @@ void host_fill_rect(double x, double y, double w, double h, double radius, uint3
   Cmd *c = push_cmd();
   c->kind = CMD_FILL;
   c->x = x; c->y = y; c->w = w; c->h = h; c->radius = radius; c->color = color;
+}
+
+/** The same fill, reporting the command's handle so a later frame can change its colour (an
+ *  overlay scrollbar made transparent or shown again without repainting the page). */
+int32_t host_fill_rect_indexed(double x, double y, double w, double h, double radius, uint32_t color) {
+  Cmd *c = push_cmd();
+  c->kind = CMD_FILL;
+  c->x = x; c->y = y; c->w = w; c->h = h; c->radius = radius; c->color = color;
+  return c->handle;
 }
 
 // A text-decoration line from x0 to x1, `thickness` tall, whose top edge is `y`. `style` is a
@@ -4144,6 +4182,14 @@ int32_t host_canvas_fill_tile(int32_t id, int32_t sourceId, double ma, double mb
   if (!c || !c->ctx || !src || !src->ctx) return 0;
   (void)rule;
   if (!(w > 0) || !(h > 0)) return 0;
+  // A clear or a batch of shapes still queued for the GPU lives in the texture, not in the
+  // bitmap: the tile is read from the bitmap, so they are applied before it is taken. Without
+  // this a scratch cell canvas reused for a later pattern hands the previous tile's pixels back.
+  canvas_gpu_sync(src);
+  if (src->image) {
+    CGImageRelease(src->image);
+    src->image = NULL;
+  }
   CGContextFlush(src->ctx);
   CGImageRef img = src->image;
   int created = 0;
@@ -8027,8 +8073,25 @@ static void ink_range(InkBox *box, CmdList *list, size_t first, size_t last, CGA
         // no pop of its own, or the transform the mask sat in would be dropped twice.
         break;
       case CMD_EFFECT_PUSH: {
-        // The filter region: the border box grown by 10% on every side.
+        // The filter region: the border box grown by 10% on every side, and by how far each
+        // filter in the chain spreads past it — the region replay_effect paints into. A blur of
+        // r reaches about 3r and a drop shadow its offset plus its blur, so an ink box cut at
+        // 10% leaves the pixels they paint outside the damage and the cached ink: a child's
+        // blur is clipped by the surrounding opacity group, and a partial repaint leaves the
+        // distant pixels stale.
+        EffectSpec spec;
+        effect_spec_parse(&spec, c->text);
         double gx = c->w * 0.1 + 12, gy = c->h * 0.1 + 12;
+        for (int k = 0; k < spec.count; k++) {
+          const FilterOp *op = &spec.ops[k];
+          if (op->kind == FK_BLUR) {
+            gx += op->a * 3;
+            gy += op->a * 3;
+          } else if (op->kind == FK_DROP_SHADOW) {
+            gx += fabs(op->dx) + op->blur * 3;
+            gy += fabs(op->dy) + op->blur * 3;
+          }
+        }
         double x, y, w, h;
         ink_map(&m, c->x - gx, c->y - gy, c->w + 2 * gx, c->h + 2 * gy, &x, &y, &w, &h);
         ink_add(box, x, y, w, h);
@@ -8145,10 +8208,22 @@ static size_t replay_effect(CGContextRef ctx, size_t i) {
     CGContextRestoreGState(ctx);
     return pop;
   }
-  // The filter region is the border box grown by 10% on every side (CSS Filter Effects), mapped
-  // through the page's transform into the device pixels the layer is cut from.
+  // The filter region is the border box grown by 10% on every side (CSS Filter Effects), and by
+  // how far each filter in the chain spreads past the box: a blur of r reaches about 3r, which is
+  // further than 10% of a small box, and a region cut at 10% leaves a hard edge where the blur is
+  // still fading. A drop shadow reaches its offset plus its own blur.
   CGAffineTransform m = CGContextGetCTM(ctx);
   double ex = c->w * 0.1, ey = c->h * 0.1;
+  for (int k = 0; k < spec.count; k++) {
+    const FilterOp *op = &spec.ops[k];
+    if (op->kind == FK_BLUR) {
+      ex += op->a * 3;
+      ey += op->a * 3;
+    } else if (op->kind == FK_DROP_SHADOW) {
+      ex += fabs(op->dx) + op->blur * 3;
+      ey += fabs(op->dy) + op->blur * 3;
+    }
+  }
   double minx = 0, miny = 0, maxx = 0, maxy = 0;
   for (int k = 0; k < 4; k++) {
     double ux = k == 0 || k == 3 ? c->x - ex : c->x + c->w + ex;
@@ -8452,6 +8527,15 @@ int32_t host_update_transform(int32_t handle, double a, double b, double cc, dou
   c->p0 = a; c->p1 = b; c->p2 = cc; c->p3 = d;
   c->r[0] = e;
   c->r[1] = f;
+  return 1;
+}
+
+/** Repaints a recorded fill in a new colour: an overlay scrollbar's thumb is faded out and back
+ *  by taking its alpha away and restoring it, with no page paint. */
+int32_t host_update_color(int32_t handle, uint32_t color) {
+  Cmd *c = find_command(handle);
+  if (c == NULL || c->kind != CMD_FILL) return 0;
+  c->color = color;
   return 1;
 }
 
