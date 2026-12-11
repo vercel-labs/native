@@ -282,6 +282,9 @@ export declare function hostVideoDraw(id: number, x: number, y: number, w: numbe
 // read) and its bytes, handed over once inside the call. A missing file reads as zero bytes.
 export declare function hostFileSize(path: string): number;
 export declare function hostFileRead(path: string, receive: (bytes: Uint8Array) => void): void;
+/** Walks a folder without following links: each file is sent as "f" + its relative path, then
+ *  "s" + its size in bytes, in name order. A folder that is or becomes a link is refused. */
+export declare function hostDirWalk(path: string, receive: (entry: string) => void): void;
 /** The directory an app keeps its own data in: the parent of its localStorage file. */
 export declare function hostStorageDir(receive: (dir: string) => void): void;
 /** Opens a SQLite database file and returns its id (0 when it can't be opened). */

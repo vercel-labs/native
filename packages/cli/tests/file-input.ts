@@ -4,8 +4,8 @@
 // answers from NATIVE_PICKER_FILES, so each run picks the files it names.
 //   npm test
 
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { inflateSync } from "node:zlib";
@@ -301,6 +301,68 @@ if (walked.length === 2) {
   check("folder walk: change follows", walked[1].startsWith("dir change 3 "), walked[1]);
 }
 
+// A folder that became a symbolic link after it was chosen must be refused, not walked through
+// the link: the picker names the folder, and the walk opens that name without following a link.
+{
+  const outside = join(fixtures, "outside-root");
+  mkdirSync(outside);
+  writeFileSync(join(outside, "escaped-root.txt"), "outside");
+  const linked = join(fixtures, "linked-dir");
+  markSymlink(linked, outside);
+  const lines = pickerLines(run("click #dir | wait 400", { NATIVE_PICKER_FILES: linked }));
+  check("a chosen folder that is a link is refused", !lines.some((line) => line.includes("escaped-root.txt")),
+    JSON.stringify(lines));
+}
+
+// A directory swapped for a symbolic link while the walk runs must not put the link's target in
+// the list. The walk opens each directory by name; a path-based walk can stat the real directory
+// and then list the link in the gap.
+{
+  const outside = join(fixtures, "outside");
+  mkdirSync(outside);
+  writeFileSync(join(outside, "escaped.txt"), "outside");
+  const race = join(fixtures, "race");
+  mkdirSync(join(race, "zzz"), { recursive: true });
+  for (let i = 0; i < 200; i++) writeFileSync(join(race, `a${String(i).padStart(3, "0")}.txt`), "x");
+  writeFileSync(join(race, "zzz", "inside.txt"), "inside");
+  const real = join(race, "zzz.real");
+  const link = join(race, "zzz");
+  // The toggler moves the real directory aside and plants a link to `outside` in its place,
+  // then puts the real one back, as fast as the filesystem allows.
+  const toggle = `
+    const fs = require("node:fs");
+    const [real, link, outside] = process.argv.slice(1);
+    for (;;) {
+      try {
+        fs.renameSync(link, real);
+        try { fs.symlinkSync(outside, link, "dir"); } catch {}
+      } catch {}
+      try {
+        fs.unlinkSync(link);
+        try { fs.renameSync(real, link); } catch {}
+      } catch {}
+    }
+  `;
+  const toggler = spawn(process.execPath, ["-e", toggle, real, link, outside], { stdio: "ignore" });
+  let escaped = false;
+  try {
+    for (let i = 0; i < 25 && !escaped; i++) {
+      const lines = pickerLines(run("click #dir | wait 400", { NATIVE_PICKER_FILES: race }));
+      escaped = lines.some((line) => line.includes("escaped.txt"));
+    }
+  } finally {
+    toggler.kill("SIGKILL");
+  }
+  // Put the real directory back so the rest of the suite sees the fixtures it made.
+  try {
+    if (existsSync(real)) {
+      try { unlinkSync(link); } catch {}
+      renameSync(real, link);
+    }
+  } catch {}
+  check("a directory swapped for a link during the walk stays inside", !escaped);
+}
+
 // ---------------------------------------------------------------------------
 // <a download> saves its bytes to the path the Save dialog answers with
 
@@ -314,6 +376,19 @@ const sentinel = join(fixtures, "data.txt");
 run("click #datalink | wait 400", { NATIVE_PICKER_FILES: sentinel });
 check("a data: download decodes", existsSync(sentinel) && readFileSync(sentinel, "utf8") === "from data",
   existsSync(sentinel) ? JSON.stringify(readFileSync(sentinel, "utf8")) : "no file");
+
+// The partial file a download writes first has a name another process can guess. A link planted
+// at that name must not receive the bytes, and the link itself must not become the saved file.
+const victim = join(fixtures, "victim.txt");
+writeFileSync(victim, "keep");
+const hijacked = join(fixtures, "hijacked.txt");
+markSymlink(hijacked + ".native-download", victim);
+run("click #link | wait 400", { NATIVE_PICKER_FILES: hijacked });
+check("a download doesn't write through a planted temporary link",
+  readFileSync(victim, "utf8") === "keep", JSON.stringify(readFileSync(victim, "utf8")));
+check("a download saves a regular file over the planted link",
+  existsSync(hijacked) && !statSync(hijacked).isSymbolicLink() && readFileSync(hijacked, "utf8") === "saved bytes",
+  existsSync(hijacked) ? String(statSync(hijacked).isSymbolicLink()) : "no file");
 
 // ---------------------------------------------------------------------------
 // What the UA draws

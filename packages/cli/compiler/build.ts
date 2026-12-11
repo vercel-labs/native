@@ -3440,7 +3440,7 @@ export function buildHostObjects(buildDir: string, extraLibrary: string | null =
   // A build that can't open a picker doesn't name the dialog functions in its manifest: their
   // host code isn't linked, and nothing in the program calls them.
   if (!withPickers) {
-    manifest.functions = manifest.functions.filter((f: { name: string }) => !/^hostPick(Open|Save|Dir)$/.test(f.name));
+    manifest.functions = manifest.functions.filter((f: { name: string }) => !/^hostPick(Open|Save|Dir)$/.test(f.name) && f.name !== "hostDirWalk");
   }
   manifest.libraries = objects;
   if (extraLibrary !== null) manifest.libraries.push(extraLibrary);
