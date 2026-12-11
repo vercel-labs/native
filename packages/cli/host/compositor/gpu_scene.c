@@ -1420,6 +1420,11 @@ static int scene_effect_group(GpuScene *s, SceneList list, int list_id, size_t a
       if (px < minx) minx = px; if (px > maxx) maxx = px;
       if (py < miny) miny = py; if (py > maxy) maxy = py;
     }
+    // The filter region also holds where the kernel still fades, as the replay's does: the border
+    // box grown 10% plus the blur's reach. A region cut at 10% alone leaves a hard edge where a
+    // blur wider than the margin is still fading, and the two paths then disagree at the box edge
+    // (#1008 grew the replay's region this way).
+    minx -= reach; miny -= reach; maxx += reach; maxy += reach;
     double ix0 = 1e18, iy0 = 1e18, ix1 = -1e18, iy1 = -1e18;
     if (scene_ink_range(list, at + 1, pop, &st->t, &ix0, &iy0, &ix1, &iy1, 0, 0.0) &&
         scene_box_measurable(ix0, iy0, ix1, iy1)) {
