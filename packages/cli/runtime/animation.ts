@@ -1037,19 +1037,62 @@ function copyBase(el: Element, st: AnimState): void {
 }
 
 /**
- * Whether the element's own values can move between style passes: a declared transition or
- * animation list, or one running (a script animation included). A pass that would otherwise leave
- * the element's style alone has to compute it when this holds, since only a compute compares the
- * values a transition or animation starts from.
+ * Whether one of the values `mask` names can start or feed something this element transitions,
+ * animates or has a script animation for. A pass that leaves the element's own cascade alone — the
+ * inherited-only fast path, a descendant of a line whose font moved — only has to compute the
+ * element when a value it moved is one the element transitions or animates; the rest are copied
+ * to it as inherited values, as a browser's inherited-only recalc does. (The state is made by the
+ * element's first style pass, so a box without one has never had a style to compare against: its
+ * first style starts its transitions and animations from scratch.) Note that every element's
+ * animation-name list has one entry, `none`, so only a run that exists moves anything.
  */
-export function elementMoves(el: Element): boolean {
-  // The state is made by the element's first style pass, so a box without one has never had a
-  // style to compare against: its first style starts its transitions and animations from scratch.
-  // (The compiled style array can be pre-sized, so its length says nothing about that.)
+export function elementMovesFor(el: Element, mask: Uint32Array): boolean {
   const st = states.get(el);
-  if (st === undefined) return false;
-  if (st.trans.length > 0 || st.anims.length > 0 || st.script.length > 0) return true;
-  return el.sv[P.P_TRANSITION_PROPERTY] !== -1 || el.sv[P.P_ANIMATION_NAME] !== -1;
+  if (st !== undefined) {
+    for (const t of st.trans) if (t !== null && hasBit(mask, t.p)) return true;
+    for (const a of st.anims) if (a !== null && runMovesMask(a, mask)) return true;
+    for (const a of st.script) if (a !== null && runMovesMask(a, mask)) return true;
+  }
+  // A declaration that would start moving a value the pass changed: a transition that names it
+  // (or `all`) with a duration, or an animation, whose keyframes this can't read from here — one
+  // is a list whose keyframes may name any property.
+  if (el.sv[P.P_ANIMATION_NAME] !== -1) return true;
+  if (el.sv[P.P_TRANSITION_PROPERTY] !== -1) {
+    const props = items(el, P.P_TRANSITION_PROPERTY);
+    const durs = items(el, P.P_TRANSITION_DURATION);
+    for (let p = 0; p < P.PROP_COUNT; p++) {
+      if (!hasBit(mask, p)) continue;
+      const i = transitionIndex(props, p);
+      if (i >= 0 && cycle(durs, i) > 0) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * The inherited-only fast path copied new inherited values to the element without computing it.
+ * A transition compares the value it moves with the cascade's last one (st.base), so the copy is
+ * that new baseline: a later compute must not start a transition for a move the fast path already
+ * made. A mask property this element transitions never reaches here (elementMovesFor says so).
+ */
+export function noteCopiedInherited(el: Element, copied: readonly number[]): void {
+  const st = states.get(el);
+  if (st === undefined) return;
+  for (const p of copied) {
+    st.base[p] = el.sv[p];
+    st.baseU[p] = el.su[p];
+  }
+}
+
+/** Whether one of these properties is set in a bitset. */
+function hasBit(bits: Uint32Array, p: number): boolean {
+  return (bits[p >>> 5] & (1 << (p & 31))) !== 0;
+}
+
+/** Whether a keyframe run moves one of the properties a bitset names. */
+function runMovesMask(run: KeyframeRun, mask: Uint32Array): boolean {
+  for (const p of run.props) if (hasBit(mask, p)) return true;
+  return false;
 }
 
 /**

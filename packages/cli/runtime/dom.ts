@@ -2577,6 +2577,13 @@ export class Node extends EventTarget {
    */
   identClasses: string[] | null = null;
   identOther = false;
+  /** The inline block was written: its `style` attribute changed, which only a rule testing
+   *  `[style]` can see, so it is kept apart from the other attribute changes above. */
+  identStyle = false;
+  /** A write on a box that isn't in the document: nothing in the page moves for it, but its own
+   *  style has to be computed when a script reads it (see invalidateStyleOf and
+   *  flushComputedStyle in cssom.ts). Cleared by every style pass that computes the node. */
+  styleStale = false;
   identStructure = false;
   /** The element's state bits at its last style pass, so a restyle can tell what state moved. */
   styleState = 0;

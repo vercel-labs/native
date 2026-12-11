@@ -167,9 +167,16 @@ export function noteClassChange(el: Node, tokens: readonly string[]): void {
   for (const t of tokens) if (list.indexOf(t) < 0) list.push(t);
 }
 
-/** An id, other attribute or inline style write: a rule may test it on this element. */
+/** An id or other attribute write: a rule may test it on this element. */
 export function noteOtherIdentityChange(el: Node): void {
   el.identOther = true;
+}
+
+/** An inline style write: the element's `style` attribute changed, which only a rule that tests
+ *  `[style]` can see (see styleAttrTested in style.ts), so it is kept apart from the other
+ *  attribute changes. */
+export function noteStyleAttributeChange(el: Node): void {
+  el.identStyle = true;
 }
 
 /** A child list or own-text change, which can move what `:nth-child` and `:empty` match below it. */
@@ -181,6 +188,7 @@ export function noteStructureChange(el: Node): void {
 export interface IdentityChange {
   classes: string[] | null;
   other: boolean;
+  style: boolean;
   structure: boolean;
 }
 
@@ -188,10 +196,12 @@ export function takeIdentityChange(el: Node): IdentityChange {
   const out: IdentityChange = {
     classes: el.identClasses,
     other: el.identOther,
+    style: el.identStyle,
     structure: el.identStructure,
   };
   el.identClasses = null;
   el.identOther = false;
+  el.identStyle = false;
   el.identStructure = false;
   return out;
 }
