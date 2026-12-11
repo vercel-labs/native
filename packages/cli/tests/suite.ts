@@ -56,6 +56,7 @@ export const FAST_TESTS: ReadonlySet<string> = new Set([
   "cjs-vendoring.ts",
   "clipboard-html.ts",
   "compositor-core.ts",
+  "counter-styles.ts",
   "device-scale.ts",
   "dev-host-warm.ts",
   "dev-trace.ts",

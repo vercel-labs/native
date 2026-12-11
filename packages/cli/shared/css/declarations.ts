@@ -33,6 +33,9 @@ export function splitDeclarations(body: string): { text: string; offset: number 
   for (let j = 0; j < body.length; j++) {
     const ch = body[j];
     if (ch === '"' || ch === "'") { j = skipString(body, j) - 1; continue; }
+    // An escape makes the character after it literal (CSS Syntax 3 §4.3.7), so an escaped
+    // parenthesis or semicolon is part of a token, not nesting or a separator.
+    if (ch === "\\" && j + 1 < body.length) { j++; continue; }
     if (ch === "(") paren++;
     else if (ch === ")") paren = Math.max(0, paren - 1);
     else if (ch === "[") bracket++;

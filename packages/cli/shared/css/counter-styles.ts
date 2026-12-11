@@ -1,15 +1,37 @@
 // CSS Counter Styles: an `@counter-style` rule's descriptors, and the counter style they define.
 //
 // A style is stored as one string in the app's COUNTER_STYLES table, its fields separated by
-// FIELD and its lists by ITEM: name, system, the system's argument, the symbols, the additive
-// pairs, the ranges, the pad, the fallback, the prefix, the suffix and the two negative signs.
+// FIELD and the parts of a field by ITEM: name, system, the system's argument, the symbols, the
+// additive pairs, the ranges, the pad, the fallback, the prefix, the suffix and the two negative
+// signs. The additive pairs and the ranges are lists of ITEM-separated parts, so the entries of
+// those two lists are separated by LIST rather than FIELD.
 // The runtime parses it back when a marker or a counter() names it. The ten styles list-style-type
 // has always had are built in, by name, so a style and a keyword share one lookup.
 
 import { readEscape, readIdent, readString } from "./content.ts";
+import { splitDeclarations } from "./declarations.ts";
 
 export const FIELD = "\u0003";
 export const ITEM = "\u0004";
+/** Separates the entries of a list whose own parts are ITEM-separated (`additive`, `ranges`). */
+export const LIST = "\u0005";
+
+/**
+ * Escapes the row delimiters in a string the row carries, so a symbol or a name that itself
+ * contains one (a decoded `"A\5 B"` is `A`, U+0005, `B`) is not split into more fields.
+ * Doubling the backslash first keeps `\` and the escapes apart. Encoding and decoding are
+ * per field, so the separated rows split on the bare delimiters and the fields decode after.
+ */
+function rowEscape(s: string): string {
+  return s.replace(/\\/g, "\\\\").replace(/\u0003/g, "\\3 ").replace(/\u0004/g, "\\4 ")
+    .replace(/\u0005/g, "\\5 ");
+}
+
+/** Reads back one field `rowEscape` wrote; a lone backslash is left as it is. */
+function rowUnescape(s: string): string {
+  if (s.indexOf("\\") < 0) return s;
+  return s.replace(/\\(\\|[345] )/g, (m, e: string) => (e === "\\" ? "\\" : String.fromCharCode(parseInt(e, 16))));
+}
 
 export const CS_CYCLIC = 0;
 export const CS_FIXED = 1;
@@ -90,6 +112,67 @@ function commaParts(s: string): string[] {
   return out;
 }
 
+/** CSS whitespace (CSS Syntax 3 §4.2): space, tab and the newlines, not every Unicode space. */
+function isCssSpace(ch: string): boolean {
+  return ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f";
+}
+
+/**
+ * The tokens of a `range` value: a comma, an integer, or an identifier with its escapes decoded
+ * (so `\69 nfinite` is `infinite`). Tokens must be separated by CSS whitespace or a comma; any
+ * other character (a non-ASCII space, a dimension such as `1px`, a function) makes it null.
+ */
+function rangeTokens(s: string): ({ int: number } | { ident: string } | ",")[] | null {
+  const out: ({ int: number } | { ident: string } | ",")[] = [];
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (isCssSpace(ch)) { i++; continue; }
+    if (ch === ",") { out.push(","); i++; continue; }
+    const num = /^[-+]?\d+/.exec(s.slice(i));
+    if (num !== null) {
+      out.push({ int: parseInt(num[0], 10) });
+      i += num[0].length;
+    } else {
+      const id = readIdent(s, i);
+      if (id === null) return null;
+      out.push({ ident: id[0] });
+      i = id[1];
+    }
+    if (i < s.length && !isCssSpace(s[i]) && s[i] !== ",") return null;
+  }
+  return out;
+}
+
+/**
+ * A `range` value: `auto` as an empty list, or its sorted [low, high] entries, where a bound is a
+ * signed integer or a bare `infinite` at the end it stands for. Null when any entry is reversed,
+ * single-bounded, empty or not those tokens, which makes the whole descriptor invalid.
+ */
+function readRanges(value: string): number[][] | null {
+  const toks = rangeTokens(value);
+  if (toks === null || toks.length === 0) return null;
+  const only = toks[0];
+  if (toks.length === 1 && only !== "," && "ident" in only && only.ident.toLowerCase() === "auto") return [];
+  const bound = (t: { int: number } | { ident: string } | "," | undefined, infinite: number): number | null => {
+    if (t === undefined || t === ",") return null;
+    if ("int" in t) return t.int;
+    return t.ident.toLowerCase() === "infinite" ? infinite : null;
+  };
+  const ranges: number[][] = [];
+  for (let k = 0; k < toks.length; k += 3) {
+    const lo = bound(toks[k], -Infinity);
+    const hi = bound(toks[k + 1], Infinity);
+    if (lo === null || hi === null || lo > hi) return null;
+    const sep = toks[k + 2];
+    if (sep !== undefined && sep !== ",") return null;
+    // A trailing comma leaves an empty entry, which is malformed rather than padding.
+    if (sep === "," && k + 3 >= toks.length) return null;
+    ranges.push([lo, hi]);
+  }
+  return ranges;
+}
+
 const SYSTEMS: Record<string, number> = {
   cyclic: CS_CYCLIC, fixed: CS_FIXED, numeric: CS_NUMERIC, alphabetic: CS_ALPHABETIC,
   symbolic: CS_SYMBOLIC, additive: CS_ADDITIVE, extends: CS_EXTENDS,
@@ -105,13 +188,18 @@ export function parseCounterStyle(name: string, body: string, warn?: (why: strin
     if (warn !== undefined) warn(`in @counter-style ${name}: ${why}; descriptor ignored`);
   };
   const style: CounterStyle = {
-    name, system: CS_NUMERIC, systemArg: "", symbols: [], additive: [], ranges: [],
+    name, system: CS_SYMBOLIC, systemArg: "", symbols: [], additive: [], ranges: [],
     padWidth: 0, padSymbol: "", fallback: "decimal", prefix: "", suffix: ". ", negative: ["-", ""],
     set: 0,
   };
-  let sawSystem = "";
-  let sawSymbols = false;
-  for (const chunk of body.split(";")) {
+  // A later declaration of a descriptor replaces an earlier one, in the recorded list as in the
+  // style, so the CSSOM getters (which read the first match) report the value that formats.
+  const record = (prop: string, text: string): void => {
+    if (seen === undefined) return;
+    for (let k = seen.length - 1; k >= 0; k--) if (seen[k].prop === prop) seen.splice(k, 1);
+    seen.push({ prop, text });
+  };
+  for (const { text: chunk } of splitDeclarations(body)) {
     const colon = chunk.indexOf(":");
     if (colon < 0) continue;
     const prop = chunk.slice(0, colon).trim().toLowerCase();
@@ -135,13 +223,11 @@ export function parseCounterStyle(name: string, body: string, warn?: (why: strin
           style.systemArg = base.systemArg;
           style.set |= SET_SYSTEM;
           if (style.symbols.length === 0) style.symbols = base.symbols.slice();
-          sawSystem = token;
-          seen?.push({ prop, text: value });
+          record(prop, value);
           break;
         }
         style.system = sys;
         style.set |= SET_SYSTEM;
-        sawSystem = parts[0].toLowerCase();
         if (sys === CS_FIXED) {
           style.systemArg = parts[1] !== undefined && /^[-+]?\d+$/.test(parts[1]) ? parts[1] : "1";
         } else if (sys === CS_EXTENDS) {
@@ -152,14 +238,11 @@ export function parseCounterStyle(name: string, body: string, warn?: (why: strin
           }
           style.systemArg = id[0];
         }
-        seen?.push({ prop, text: value });
+        record(prop, value);
         break;
       }
       case "symbols": {
-        if (value.toLowerCase() === "none") {
-          sawSymbols = true;
-          break;
-        }
+        if (value.toLowerCase() === "none") break;
         const syms = readSymbols(value);
         if (typeof syms === "string") {
           note(syms);
@@ -167,8 +250,7 @@ export function parseCounterStyle(name: string, body: string, warn?: (why: strin
         }
         style.symbols = syms;
         style.set |= SET_SYMBOLS;
-        sawSymbols = true;
-        seen?.push({ prop, text: value });
+        record(prop, value);
         break;
       }
       case "additive-symbols": {
@@ -189,25 +271,21 @@ export function parseCounterStyle(name: string, body: string, warn?: (why: strin
         // A browser wants the pairs in descending order of value; the formatter walks them down.
         style.additive.sort((a, b) => b.value - a.value);
         style.set |= SET_ADDITIVE;
-        seen?.push({ prop, text: value });
+        record(prop, value);
         break;
       }
       case "range": {
-        if (value.toLowerCase() === "auto") break;
-        for (const part of commaParts(value)) {
-          const m = /^([-+]?\d+|infinite)\s*(?:to\s*([-+]?\d+|infinite))?$/.exec(part);
-          if (m === null) {
-            note(`unreadable range '${part}'`);
-            continue;
-          }
-          const lo = m[1] === "-infinite" ? -Infinity : m[1] === "infinite" ? Infinity : parseInt(m[1], 10);
-          const hi = m[2] === undefined ? lo : m[2] === "infinite" ? Infinity : m[2] === "-infinite" ? -Infinity : parseInt(m[2], 10);
-          style.ranges.push([lo, hi]);
+        const ranges = readRanges(value);
+        if (ranges === null) {
+          note(`unreadable range '${value}'`);
+          break;
         }
-        if (style.ranges.length > 0) {
-          style.set |= SET_RANGE;
-          seen?.push({ prop, text: value });
-        }
+        // `auto` (an empty list) is the descriptor's initial value, and a later declaration still
+        // wins over an earlier one (or a base style's, through `extends`), so it clears the ranges
+        // it overrides.
+        style.ranges = ranges;
+        style.set |= SET_RANGE;
+        record(prop, value);
         break;
       }
       case "pad": {
@@ -224,7 +302,7 @@ export function parseCounterStyle(name: string, body: string, warn?: (why: strin
         style.padWidth = parseInt(m[1], 10);
         style.padSymbol = sym[0];
         style.set |= SET_PAD;
-        seen?.push({ prop, text: value });
+        record(prop, value);
         break;
       }
       case "fallback": {
@@ -239,7 +317,7 @@ export function parseCounterStyle(name: string, body: string, warn?: (why: strin
         }
         style.fallback = id[0];
         style.set |= SET_FALLBACK;
-        seen?.push({ prop, text: value });
+        record(prop, value);
         break;
       }
       case "prefix":
@@ -252,7 +330,7 @@ export function parseCounterStyle(name: string, body: string, warn?: (why: strin
         if (prop === "prefix") style.prefix = sym[0];
         else style.suffix = sym[0];
         style.set |= prop === "prefix" ? SET_PREFIX : SET_SUFFIX;
-        seen?.push({ prop, text: value });
+        record(prop, value);
         break;
       }
       case "negative": {
@@ -270,7 +348,7 @@ export function parseCounterStyle(name: string, body: string, warn?: (why: strin
         }
         style.negative = [first[0], second];
         style.set |= SET_NEGATIVE;
-        seen?.push({ prop, text: value });
+        record(prop, value);
         break;
       }
       case "speak-as": {
@@ -279,7 +357,7 @@ export function parseCounterStyle(name: string, body: string, warn?: (why: strin
         const id = readIdent(value, 0);
         const rest = id === null ? value : value.slice(id[1]).trim();
         if (id !== null && rest === "" && CSS_WIDE.indexOf(id[0].toLowerCase()) < 0) {
-          seen?.push({ prop, text: value });
+          record(prop, value);
         }
         break;
       }
@@ -287,11 +365,6 @@ export function parseCounterStyle(name: string, body: string, warn?: (why: strin
         note(`unknown descriptor '${prop}'`);
         break;
     }
-  }
-  if (style.system === CS_NUMERIC && style.symbols.length === 0 && sawSystem === "" && !sawSymbols) {
-    // A rule with no system and no symbols is a numeric style with the decimal digits, which is
-    // what `system: numeric` defaults to.
-    style.symbols = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
   }
   if ((style.system === CS_NUMERIC || style.system === CS_ALPHABETIC || style.system === CS_SYMBOLIC ||
     style.system === CS_CYCLIC || style.system === CS_FIXED) && style.symbols.length === 0) {
@@ -307,18 +380,18 @@ export function parseCounterStyle(name: string, body: string, warn?: (why: strin
 export function encodeCounterStyle(style: CounterStyle): string {
   const systems = ["cyclic", "fixed", "numeric", "alphabetic", "symbolic", "additive", "extends"];
   const f: string[] = [];
-  f.push(style.name);
+  f.push(rowEscape(style.name));
   f.push(systems[style.system] ?? "numeric");
-  f.push(style.systemArg);
-  f.push(style.symbols.join(ITEM));
-  f.push(style.additive.map((a) => `${a.value}${ITEM}${a.symbol}`).join(FIELD));
-  f.push(style.ranges.map((r) => `${r[0]}${ITEM}${r[1]}`).join(FIELD));
-  f.push(`${style.padWidth}${ITEM}${style.padSymbol}`);
-  f.push(style.fallback);
-  f.push(style.prefix);
-  f.push(style.suffix);
-  f.push(style.negative[0] ?? "");
-  f.push(style.negative[1] ?? "");
+  f.push(rowEscape(style.systemArg));
+  f.push(style.symbols.map(rowEscape).join(ITEM));
+  f.push(style.additive.map((a) => `${a.value}${ITEM}${rowEscape(a.symbol)}`).join(LIST));
+  f.push(style.ranges.map((r) => `${r[0]}${ITEM}${r[1]}`).join(LIST));
+  f.push(`${style.padWidth}${ITEM}${rowEscape(style.padSymbol)}`);
+  f.push(rowEscape(style.fallback));
+  f.push(rowEscape(style.prefix));
+  f.push(rowEscape(style.suffix));
+  f.push(rowEscape(style.negative[0] ?? ""));
+  f.push(rowEscape(style.negative[1] ?? ""));
   f.push(String(style.set));
   return f.join(FIELD);
 }
@@ -347,24 +420,24 @@ export function decodeCounterStyle(encoded: string): CounterStyleSpec | null {
   if (f.length < 12) return null;
   const pad = f[6].split(ITEM);
   return {
-    name: f[0],
+    name: rowUnescape(f[0]),
     system: f[1],
-    systemArg: f[2],
-    symbols: f[3] === "" ? [] : f[3].split(ITEM),
-    additive: f[4] === "" ? [] : f[4].split(FIELD).map((p) => {
+    systemArg: rowUnescape(f[2]),
+    symbols: f[3] === "" ? [] : f[3].split(ITEM).map((s) => rowUnescape(s)),
+    additive: f[4] === "" ? [] : f[4].split(LIST).map((p) => {
       const it = p.split(ITEM);
-      return { value: parseInt(it[0], 10), symbol: it[1] ?? "" };
+      return { value: parseInt(it[0], 10), symbol: rowUnescape(it[1] ?? "") };
     }),
-    ranges: f[5] === "" ? [] : f[5].split(FIELD).map((p) => {
+    ranges: f[5] === "" ? [] : f[5].split(LIST).map((p) => {
       const it = p.split(ITEM);
       return [Number(it[0]), Number(it[1])];
     }),
     padWidth: parseInt(pad[0] ?? "0", 10),
-    padSymbol: pad[1] ?? "",
-    fallback: f[7],
-    prefix: f[8],
-    suffix: f[9],
-    negative: [f[10], f[11]],
+    padSymbol: rowUnescape(pad[1] ?? ""),
+    fallback: rowUnescape(f[7]),
+    prefix: rowUnescape(f[8]),
+    suffix: rowUnescape(f[9]),
+    negative: [rowUnescape(f[10]), rowUnescape(f[11])],
     set: f[12] === undefined ? ALL_SET : parseInt(f[12], 10),
   };
 }
@@ -631,6 +704,23 @@ for (const [name, base] of [["japanese-informal", "japanese"], ["korean-hangul-f
   ["korean-hanja-informal", "korean-hanja"]]) {
   const spec = BUILTIN_STYLES.find((b) => b.name === base);
   if (spec !== undefined) BUILTIN_STYLES.push({ ...spec, name });
+}
+
+/**
+ * A rule's recorded descriptors with `prop` set to `value`, as a CSSOM setter writes it, or null
+ * when the assignment is ignored: the rule would no longer be a style, or the new value is not
+ * valid for the descriptor (an empty value removes it). A rejected value leaves the previous one.
+ */
+export function setCounterDescriptor(name: string, descriptors: { prop: string; text: string }[],
+  prop: string, value: string): { prop: string; text: string }[] | null {
+  const text = String(value).trim();
+  const next = descriptors.filter((d) => d.prop !== prop);
+  if (text !== "") next.push({ prop, text });
+  const body = next.map((d) => d.prop + ": " + d.text).join("; ");
+  const seen: { prop: string; text: string }[] = [];
+  if (typeof parseCounterStyle(name, body, undefined, seen) === "string") return null;
+  if (text !== "" && !seen.some((d) => d.prop === prop && d.text === text)) return null;
+  return seen;
 }
 
 /** The ten keywords, by id: the styles a `list-style-type` keyword names. */
