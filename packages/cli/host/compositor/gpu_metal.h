@@ -29,6 +29,10 @@ typedef struct GpuMetal GpuMetal;
 GpuMetal *gpu_metal_create(CompBackend *backend, void *layer);
 void gpu_metal_destroy(GpuMetal *m);
 
+/** The Metal rasterizer as the backend-neutral device the scene builder draws through
+ *  (compositor/gpu_device.h). The device borrows `m`: its lifetime is the caller's. */
+GpuRasterDevice *gpu_metal_device(GpuMetal *m);
+
 /** The frame ring: waits for a slot, resets its bump cursor and makes it current. */
 int gpu_metal_begin_frame(GpuMetal *m);
 /** Draws a built scene into `target` (a backend texture id, or -1 for the layer's drawable). */
@@ -58,6 +62,10 @@ int gpu_metal_atlas_upload(GpuMetal *m, int color, int page, int x, int y, int w
 /** How many glyph atlas pages have been allocated, for the stats line. */
 int gpu_metal_atlas_pages(GpuMetal *m);
 
+/** The bytes of group scratch textures the pool holds (its layer and blur textures, one pair per
+ *  nesting depth), for the stats line and its tests. */
+size_t gpu_metal_group_pool_bytes(GpuMetal *m);
+
 /** Looks up the fallback texture for `key`, marking it used by this frame. Answers a backend
  *  texture id, or -1 on a miss; on a hit the span's device rect is written through the pointers. */
 int gpu_metal_fallback_lookup(GpuMetal *m, uint64_t key, int *x, int *y, int *w, int *h);
@@ -71,6 +79,10 @@ int gpu_metal_fallback_texture(GpuMetal *m, uint64_t key, const unsigned char *r
                                int x, int y);
 /** Waits until no in-flight frame samples `tex`, so the host can destroy or rewrite it. */
 void gpu_metal_wait_texture(GpuMetal *m, int tex);
+/** How many canvas readers the frame has registered and not yet waited on. A frame that is
+ *  cancelled must leave none that its command buffer never committed. (For the reader-table
+ *  harness: tests/gpu-raster-reader-cancel.m.) */
+int gpu_metal_reader_count(GpuMetal *m);
 /** Marks the start/end of a frame's fallback cache use, for the LRU. */
 void gpu_metal_fallback_begin_frame(GpuMetal *m);
 void gpu_metal_fallback_end_frame(GpuMetal *m);

@@ -1,4 +1,5 @@
 import { svgDetach } from "./svg-detach.ts";
+import { autoLayerDetach } from "./auto-layer-detach.ts";
 import { textRunDependence } from "./text-runs.ts";
 // The DOM subset native supports. Anything not declared here is a type error at build time,
 // which is how unsupported DOM APIs get reported.
@@ -28,12 +29,12 @@ import { pathPointAtLength, pathTotalLength } from "./svg-geometry.ts";
 import { BAR_FADED, scrollBarState, updateScroll } from "./compositor.ts";
 import { noteScroll } from "./app/scrollbar.ts";
 import type { Decl, Selector } from "../shared/css/types.ts";
-import { CanvasRenderingContext2D, createContext } from "./canvas.ts";
 // TexImageSource names ImageData, and a name is a type here only when it is imported: the compiler
-// that builds a page has no DOM lib to fall back on.
-import type { ImageData } from "./canvas.ts";
-import { WebGL2RenderingContext, createWebGL2Context } from "./webgl.ts";
-import type { WebGLContextAttributes } from "./webgl.ts";
+// that builds a page has no DOM lib to fall back on. The factories and constructors come from the
+// generated feature surface so a build without canvas support links neither module.
+import type { CanvasRenderingContext2D, ImageData } from "./canvas.ts";
+import type { WebGL2RenderingContext, WebGLContextAttributes } from "./webgl.ts";
+import { canvasFeatures, webglFeatures } from "./features.ts";
 import { StyleDeclaration, styleView } from "./cssom.ts";
 import type { CSSStyleDeclaration } from "./cssom.ts";
 import { hostFileRead, hostSetTitle, hostVideoCanPlay, hostWindowFullscreen, hostWindowFullscreenState } from "./host.ts";
@@ -44,7 +45,7 @@ import { ROW_GROUP, ROW_OPTION, closeSelectPopup, openSelectPopup, selectPopupSe
 import type { SelectPopupRow } from "./select-popup.ts";
 import { isQuirks } from "./quirk.ts";
 import { decodedImageNow, imageId, imageSizeById, resolveImageSource, whenImageReady } from "./images.ts";
-import { borderBottom, borderTop, display, isReplaced, len, measure, scriptScrollsX, scriptScrollsY, zeroIfNaN, padV } from "./layout/box-model.ts";
+import { borderBottom, borderTop, display, isReplaced, len, scriptScrollsX, scriptScrollsY, zeroIfNaN, padV } from "./layout/box-model.ts";
 import { appendedSubtreeStylesAlone, restyleForState, fontBoxHeight, fontBoxLeading, computeStyles, fontKey, lineAlign, lineHeightPx, selectorMatches, usedWritingMode } from "./style.ts";
 import { letterSpacingPx, spacingPx, textWidth, wordSpacingPx } from "./layout/text.ts";
 import { dirty, invalidateStyle, invalidateStyleOf, invalidateLayout, invalidatePaint, markFullPaint, markPaintDirty, markPaintRects, stateUsage, textVersion, LAYOUT_SELF, boxChanges, markLayoutDirty, noteBoxKindChanged, noteClassChange, noteOtherIdentityChange, noteStructureChange } from "./invalidation.ts";
@@ -75,7 +76,6 @@ export { CSSRule, CSSCounterStyleRule, CSSMediaRule, CSSStyleSheet, MediaList } 
 export { getComputedStyle } from "./cssom.ts";
 // Canvas types user code names, re-exported for the same reason.
 export type { CanvasGradient, CanvasRenderingContext2D, TextMetrics } from "./canvas.ts";
-export { WebGL2RenderingContext };
 export type { WebGLContextAttributes, WebGLBuffer, WebGLTexture, WebGLFramebuffer,
   WebGLRenderbuffer, WebGLProgram, WebGLShader, WebGLVertexArrayObject, WebGLUniformLocation,
   WebGLActiveInfo, WebGLShaderPrecisionFormat } from "./webgl.ts";
@@ -3402,6 +3402,7 @@ export class Node extends EventTarget {
     if (!atomicMove && wasConnected && topLayer.length > 0) dropTopLayerIn(child);
     if (wasConnected && CUSTOM_DEFS > 0) disconnectedSubtree(child);
     if (wasConnected && svgDetach.fn !== null) svgDetach.fn(child);
+    if (wasConnected && autoLayerDetach.fn !== null) autoLayerDetach.fn(child);
     // A transition doesn't survive the element leaving the document: it is canceled there.
     if (wasConnected) cancelTransitionOnDetach(child);
     noteStructureChange(this);
@@ -3505,6 +3506,7 @@ export class Node extends EventTarget {
     if (wasConnected && topLayer.length > 0) for (const c of removed) dropTopLayerIn(c);
     if (wasConnected && CUSTOM_DEFS > 0) for (const c of removed) disconnectedSubtree(c);
     if (wasConnected && svgDetach.fn !== null) for (const c of removed) svgDetach.fn(c);
+    if (wasConnected && autoLayerDetach.fn !== null) for (const c of removed) autoLayerDetach.fn(c);
     // One childList record carries both sides: replace all is a single mutation, as a browser
     // reports it (removedChildren and addedChildren together), so inserting the new nodes one by
     // one through appendChild would report one record per node instead.
@@ -7251,7 +7253,9 @@ export class File extends Blob {
   readonly lastModified: number;
 
   constructor(parts: any[], name: string, options?: { type?: string; lastModified?: number }) {
-    super(parts, { type: options === undefined ? undefined : options.type });
+    // Passing undefined for an optional property is not the same as leaving it out under
+    // exactOptionalPropertyTypes, so the options object is made only when there is a type.
+    super(parts, options?.type === undefined ? undefined : { type: options.type });
     this.name = String(name);
     this.lastModified = options === undefined || options.lastModified === undefined
       ? Date.now() : Number(options.lastModified);
@@ -14439,8 +14443,10 @@ export class HTMLCanvasElement extends HTMLElement {
   getContext(kind: string, attributes?: WebGLContextAttributes | null): CanvasRenderingContext2D | WebGL2RenderingContext | null {
     if (kind === "2d") {
       if (this.contextGL !== null || this.contextGLFailed) return null;
+      const canvas = canvasFeatures();
+      if (canvas === null) return null;
       if (this.context2d === null) {
-        this.context2d = createContext(this.pixelWidth, this.pixelHeight);
+        this.context2d = canvas.createContext(this.pixelWidth, this.pixelHeight);
         // A draw on it damages the canvas box, not the page (style.ts's damage machinery).
         this.context2d.canvasEl = this;
       }
@@ -14449,9 +14455,11 @@ export class HTMLCanvasElement extends HTMLElement {
     if (kind === "webgl2") {
       // A second request for a different kind of context is null, as on the web.
       if (this.context2d !== null) return null;
+      const gl = webglFeatures();
+      if (gl === null) return null;
       if (this.contextGL === null && !this.contextGLFailed) {
-        this.contextGL = createWebGL2Context(this, this.pixelWidth, this.pixelHeight,
-                                             attributes === undefined ? null : attributes);
+        this.contextGL = gl.createWebGL2Context(this, this.pixelWidth, this.pixelHeight,
+                                                attributes === undefined ? null : attributes);
         if (this.contextGL === null) this.contextGLFailed = true;
       }
       return this.contextGL;
@@ -15766,8 +15774,6 @@ function fragmentRects(holder: Node, node: Node, from: number, to: number): DOMR
   // own text is its text in this model, so a text node is matched through its parent.
   const owner: Node = node.isTextNode && node.parentElement !== null ? node.parentElement : node;
   const origin = viewportOrigin(holder);
-  const size = node.sv[P.P_FONT_SIZE];
-  const weight = node.sv[P.P_FONT_WEIGHT];
   const out: DOMRect[] = [];
   let at = 0;
   let line = -1;
@@ -15790,11 +15796,13 @@ function fragmentRects(holder: Node, node: Node, from: number, to: number): DOMR
       line = holder.fragLine[i];
       top = holder.fragTop[i] + fontBoxLeading(node);
     }
-    // The part of this fragment the range holds, measured from its start.
+    // The part of this fragment the range holds, measured from its start in the face the piece
+    // was laid out in: its style carries the family, weight and spacing the layout used.
     const a = Math.max(from, start) - start;
     const b = Math.min(to, at) - start;
-    const x0 = holder.fragX[i] + (a > 0 ? measure(text.slice(0, a), size, weight) : 0);
-    const x1 = holder.fragX[i] + (b < text.length ? measure(text.slice(0, b), size, weight) : holder.fragW[i]);
+    const style = holder.fragStyle[i];
+    const x0 = holder.fragX[i] + (a > 0 ? textWidth(style, text.slice(0, a)) : 0);
+    const x1 = holder.fragX[i] + (b < text.length ? textWidth(style, text.slice(0, b)) : holder.fragW[i]);
     if (x0 < left) left = x0;
     if (x1 > right) right = x1;
   }
@@ -15814,8 +15822,6 @@ function ownTextRects(parent: Node, node: Node, from: number, to: number): DOMRe
   if (holder === null) return [];
   const origin = viewportOrigin(holder);
   const lh = lineHeightPx(holder);
-  const size = holder.sv[P.P_FONT_SIZE];
-  const weight = holder.sv[P.P_FONT_WEIGHT];
   const text = node.ownText;
   const vturn = holder.vtext !== 0;
   const m = usedWritingMode(holder);
@@ -15843,8 +15849,10 @@ function ownTextRects(parent: Node, node: Node, from: number, to: number): DOMRe
     let tx = ind;
     if (align === P.T_CENTER) tx = ind + (availW - holder.lineWidths[i]) / 2;
     else if (align === P.T_RIGHT) tx = ind + availW - holder.lineWidths[i];
-    const x0 = tx + measure(line.slice(0, s), size, weight);
-    const x1 = tx + measure(line.slice(0, e), size, weight);
+    // The run is measured in the box's own face, the one its lines were laid out in; measuring it
+    // in some default face would move every offset inside the line while leaving its total right.
+    const x0 = tx + textWidth(node, line.slice(0, s));
+    const x1 = tx + textWidth(node, line.slice(0, e));
     if (vturn) {
       // The font box sits inside the line box by the upper leading, on the block-start side here,
       // and the block offset is measured from that side whichever way the frame's block axis runs.

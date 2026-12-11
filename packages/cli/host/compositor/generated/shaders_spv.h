@@ -5,7 +5,7 @@
 
 // The source and shared-layout digest this header was generated from. compile-shaders.ts --check
 // fails when it does not match the working tree.
-#define NATIVE_SHADERS_SOURCE_HASH "292bc6ddc2d8ab2fc24a7c0bbbe5b48f756e3915c18b3caacec4016c4e935ba7"
+#define NATIVE_SHADERS_SOURCE_HASH "29f3c346dfe108b621bc77432526e3bad88536c40d7937b2d04e44d747a508fd"
 
 #include <stddef.h>
 

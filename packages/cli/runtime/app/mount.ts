@@ -21,7 +21,7 @@ import { axDirty, axGeometryDirty, flushAx, resetAx } from "../ax-tree.ts";
 import { deliverIntersectionObservers } from "../intersection.ts";
 import { hostBundleDir, hostRegisterFont, hostRegisterFontLocal, hostRegisterFontNamed, hostResetFonts } from "../host.ts";
 import { firstFramePainted } from "./frame-ready.ts";
-import { compositeDamage, compositeFrame, pendingDamageRects, pendingElements, resetCompositeDamage } from "../compositor.ts";
+import { clearAutoLayers, compositeDamage, compositeFrame, fallbackDamageRects, pendingDamageRects, pendingElements, resetCompositeDamage } from "../compositor.ts";
 import { addBackdropDamage, addDamageRects, markDamageFull } from "../paint-damage.ts";
 import { bg, resetRuntimeRows } from "../background.ts";
 import { setBorderImageRows } from "../border-image.ts";
@@ -40,7 +40,7 @@ import { animKeyframes, animNames, animRows } from "../../shared/css/anim.ts";
 import { animationTick, flushAnimationEvents, resetAnimations, resetKeyframes, setKeyframeTexts } from "../animation.ts";
 import { nextPage } from "./page-clock.ts";
 import { setImageBase, setImageFiles, setInlineImages, setSvgImages } from "../images.ts";
-import { setFetchBase } from "../fetch.ts";
+import { setFetchBase } from "../fetch-base.ts";
 import { setStoreAppName } from "../sqlite.ts";
 import { assetPath, assetRoot, setAssetRoot } from "../assets.ts";
 import { setPaintUrls } from "../svg-paint.ts";
@@ -56,7 +56,7 @@ import { clearRegistrations, registerCustomProperty } from "../registered.ts";
 import { setFlushLayoutHook } from "../layout-flush-hook.ts";
 import { audioFrameHook } from "../audio-hook.ts";
 import { endFrame, frameClock, frameTimes } from "../frame-times.ts";
-import { hostDamageReference, hostLayerCount } from "../host.ts";
+import { hostDamageReference, hostLayerCount, hostSetListPartial } from "../host.ts";
 import { beginDamageFrame, computeDamage, damage, damageVerify, endDamageFrame } from "../paint-damage.ts";
 
 // The offset queries read layout through the dom module, so they are wired in once every module
@@ -728,6 +728,7 @@ export function paintPage(): void {
   // A snapshot paints the page as it stands, so a subtree a change restyled is styled first.
   styleSubtrees(takeStyleRoots());
   paintRoot(document.documentElement);
+  hostSetListPartial(0);
   dirty.paint = false;
   clearPaintDamage();
 }
@@ -815,6 +816,7 @@ export function resetPage(): void {
   clearSmoothScrolls();
   nextPage();
   resetAnimations();
+  clearAutoLayers();
   // A browser gives each page its own event loop and window: the last page's timers, frames and
   // listeners die with it, and the document it listened on starts over.
   clearAllTimers();
@@ -868,12 +870,15 @@ export function frame(): void {
       }
       if (damage.full) {
         paintRoot(root);
+        hostSetListPartial(0);
       } else {
         if (damageVerify.on) {
           paintRootReference(root);
           hostDamageReference(viewport.w, viewport.h);
         }
-        paintRootDamage(root, damage.rects);
+        // The host answers true when it couldn't patch its retained picture and painted the page
+        // whole; the list then holds the frame, and a transform-only frame can composite it.
+        hostSetListPartial(paintRootDamage(root, damage.rects) ? 0 : 1);
       }
       if (frameTimes.on) {
         frameTimes.paint += performance.now() - painted;
@@ -895,8 +900,8 @@ export function frame(): void {
     } else if (dirty.composite) {
       // Only transforms and opacities moved: update the layers the host already holds. A layer the
       // last paint didn't record (a transform that just appeared, an opacity group that started or
-      // ended) can't be answered that way — and neither can any of them when the host has no
-      // compositor — so the regions those boxes cover are painted instead of the whole page.
+      // ended) can't be answered that way, so the regions those boxes cover are painted instead
+      // of the whole page.
       const painted = frameClock();
       // A backdrop filter's box has to repaint where the animation inside it changed: the moving
       // elements name what is inside, and compositeFrame clears the list.
@@ -912,37 +917,45 @@ export function frame(): void {
           frameTimes.damageArea = compositeDamage.usedRegion ? rectsArea(compositeDamage.rects) : viewport.w * viewport.h;
           frameTimes.damageReason = "composite";
         }
-      } else if (moved !== null) {
-        beginDamageFrame();
-        // A change inside a backdrop filter's box repaints the filter's region around it.
-        addBackdropDamage(moved, moving, []);
-        damage.full = false;
-        damage.limited = true;
-        damage.reason = "composite";
-        damage.rects = moved;
-        paintRootDamage(root, moved);
-        endDamageFrame();
-        dirty.paint = false;
-        clearPaintDamage();
-        axGeometryDirty();
-        if (frameTimes.on) {
-          frameTimes.paint += performance.now() - painted;
-          frameTimes.layers = hostLayerCount();
-          frameTimes.damaged = true;
-          frameTimes.damageRects = moved.length;
-          frameTimes.damageArea = rectsArea(moved);
-          frameTimes.damageReason = "composite";
-        }
       } else {
-        paintRoot(root);
-        axGeometryDirty();
-        if (frameTimes.on) {
-          frameTimes.paint += performance.now() - painted;
-          frameTimes.layers = hostLayerCount();
-          frameTimes.damaged = false;
-          frameTimes.damageRects = 0;
-          frameTimes.damageArea = viewport.w * viewport.h;
-          frameTimes.damageReason = "composite-full";
+        // A scroll moves content inside its scrollport without touching a pending element, so
+        // its damage is in compositeDamage. The frame that has to paint instead of compositing
+        // repaints those regions too, or the rows a scroll moved to stay where the last paint
+        // left the scroller's layer — and an empty set would leave nothing to paint at all.
+        const rects = moved === null ? null : fallbackDamageRects(moved);
+        if (rects === null || rects.length === 0) {
+          paintRoot(root);
+          hostSetListPartial(0);
+          axGeometryDirty();
+          if (frameTimes.on) {
+            frameTimes.paint += performance.now() - painted;
+            frameTimes.layers = hostLayerCount();
+            frameTimes.damaged = false;
+            frameTimes.damageRects = 0;
+            frameTimes.damageArea = viewport.w * viewport.h;
+            frameTimes.damageReason = "composite-full";
+          }
+        } else {
+          beginDamageFrame();
+          // A change inside a backdrop filter's box repaints the filter's region around it.
+          addBackdropDamage(rects, moving, []);
+          damage.full = false;
+          damage.limited = true;
+          damage.reason = "composite";
+          damage.rects = rects;
+          hostSetListPartial(paintRootDamage(root, rects) ? 0 : 1);
+          endDamageFrame();
+          dirty.paint = false;
+          clearPaintDamage();
+          axGeometryDirty();
+          if (frameTimes.on) {
+            frameTimes.paint += performance.now() - painted;
+            frameTimes.layers = hostLayerCount();
+            frameTimes.damaged = true;
+            frameTimes.damageRects = rects.length;
+            frameTimes.damageArea = rectsArea(rects);
+            frameTimes.damageReason = "composite";
+          }
         }
       }
     }

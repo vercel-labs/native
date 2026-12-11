@@ -43,6 +43,8 @@ import { paintUrlIndex } from "../shared/svg-paint.ts";
 import { filterList, registerFilter } from "./filters.ts";
 import { listCss, lengthText as sharedLengthText, originRows, transformRows } from "../shared/css/transforms.ts";
 import { hasTransform, individualCss, originCss, transformCss } from "./transform.ts";
+import { LAYER_TRANSFORM, willChangeBits } from "./layers.ts";
+import { promoteTransformLayer } from "./compositor.ts";
 import { getSheetContent, setSheetFonts } from "./sheets.ts";
 import { setHintFonts } from "./hints.ts";
 import { ANIMATION_LONGHANDS, TRANSITION_LONGHANDS, animRows, animValueText, itemText, valueList } from "../shared/css/anim.ts";
@@ -1487,7 +1489,25 @@ export class StyleDeclaration {
     }
     if (out.length === 0) return;
     if (before !== null && before === this.declBlockText()) return;
-    invalidateStyleOf(this.el, true, this.compositesOnly(out));
+    const compositesOnly = this.compositesOnly(out);
+    // A box that already has a transform and no layer of its own moves on the frames after this
+    // one: promote it, so those frames composite the layer instead of painting the page (see
+    // compositor.ts, promoteTransformLayer).
+    if (compositesOnly && this.hasTransformWrite(out) && promoteTransformLayer(this.el)) {
+      invalidateStyleOf(this.el);
+      return;
+    }
+    invalidateStyleOf(this.el, true, compositesOnly);
+  }
+
+  /** Whether this write includes one of the transform-like properties. */
+  private hasTransformWrite(out: Decl[]): boolean {
+    for (const d of out) {
+      if (d.prop !== undefined) continue;
+      if (d.p === P.P_TRANSFORM || d.p === P.P_TRANSLATE || d.p === P.P_ROTATE || d.p === P.P_SCALE)
+        return true;
+    }
+    return false;
   }
 
   /**
@@ -1497,6 +1517,11 @@ export class StyleDeclaration {
    * positioned descendants when it gained one, which is a layout. A frame that changes only these
    * updates the recorded layer instead of repainting the page, the way an animation of the same
    * properties does.
+   *
+   * A `will-change: transform` layer already makes that containing block, and the last paint
+   * recorded the identity transform the compositor moves, so its first transform is a compositor
+   * change too: repainting it would replace the whole page's display list for a value the layer
+   * can take on its own.
    */
   private compositesOnly(out: Decl[]): boolean {
     for (const d of out) {
@@ -1504,7 +1529,7 @@ export class StyleDeclaration {
       if (d.p === P.P_OPACITY) continue;
       if (d.p !== P.P_TRANSFORM && d.p !== P.P_TRANSLATE && d.p !== P.P_ROTATE && d.p !== P.P_SCALE)
         return false;
-      if (!hasTransform(this.el)) return false;
+      if (!hasTransform(this.el) && (willChangeBits(this.el) & LAYER_TRANSFORM) === 0) return false;
     }
     return true;
   }

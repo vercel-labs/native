@@ -11,8 +11,9 @@ const PAGE = `<!doctype html>
 <html><head><meta charset="utf-8"><meta name="native-window" content="width=420, height=200"><style>
 body { margin: 0; }
 #e { position: absolute; left: 10px; top: 10px; width: 380px; min-height: 60px; font: 20px sans-serif; }
-/* Not part of the page a point can hit: the drags below must land in the editor. */
-#log, #diag { display: none; }
+/* The log sits below the editor, and the diagnostic never takes a point the drags aim at. */
+#log { position: fixed; left: 10px; top: 150px; margin: 0; }
+#diag { display: none; }
 </style></head><body>
 <div id="e" contenteditable="true"><h1>Heading</h1><p>Some words to select</p></div>
 <p id="log">count=0 state=-</p>
@@ -92,7 +93,7 @@ if (build.status !== 0) throw new Error(`build failed\n${build.stderr}`);
 
 const run = spawnSync(exe, [], {
   encoding: "utf8",
-  env: { ...process.env, NATIVE_STEPS: "frame 0 | dragat 20 50 130 50 | frame 16 | print #log | print #diag | clickat 60 45 | frame 16 | print #log | clickat 40 22 | frame 16 | key Meta+a | frame 16 | print #log | key r | frame 16 | dragat 20 50 130 50 | frame 16 | print #log | print #diag" },
+  env: { ...process.env, NATIVE_STEPS: "frame 0 | dragat 20 50 130 50 | frame 16 | print #log | print #diag | clickat 60 45 | frame 16 | print #log | clickat 40 60 | frame 16 | key Meta+a | frame 16 | print #log | key r | frame 16 | dragat 20 50 130 50 | frame 16 | print #log | print #diag" },
 });
 if (run.status !== 0) throw new Error(`run failed\n${run.stderr}`);
 const lines = run.stdout.trim().split("\n");

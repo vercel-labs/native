@@ -2,7 +2,7 @@
 // atlas at a quarter-pixel horizontal phase. Included by macos.m; the standalone text test compiles
 // it directly, so it uses no AppKit and no file-static state from the host.
 
-#include "gpu_text.h"
+#include "gpu_text_mac.h"
 
 #import <CoreGraphics/CoreGraphics.h>
 #include <math.h>

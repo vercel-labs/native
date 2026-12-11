@@ -4906,6 +4906,10 @@ void host_damage_reference(double width, double height) {
 /** The window keeps the whole frame: a transform-only frame can be composited from the list. */
 int32_t host_frame_list_whole(void) { return 1; }
 
+/** The damage-limited-list flag the runtime sets is the macOS compositor's alone (see
+ *  host_frame_list_whole there); this host always holds the whole frame's list. */
+void host_set_list_partial(int32_t partial) { (void)partial; }
+
 /** No chunked compositor on this host: a damaged frame paints fully instead of patching. */
 int32_t host_damage_can_merge(const uint8_t *serials, size_t n, const uint8_t *rects, size_t m) {
   (void)serials; (void)n; (void)rects; (void)m;
@@ -5082,6 +5086,7 @@ static int comp_cmd_view(void *ctx, int list_id, int index, CompCmdView *out) {
       out->w = c->w;
       out->h = c->h;
       out->radius = c->radius > 0 ? c->radius : 0;
+      for (int k = 0; k < 8; k++) out->radii[k] = c->radius > 0 ? c->radius : 0;
       return 1;
     case CMD_CLIP_ROUND: {
       out->kind = COMP_CMD_CLIP_ROUND;
@@ -5092,6 +5097,7 @@ static int comp_cmd_view(void *ctx, int list_id, int index, CompCmdView *out) {
       double r = 0;
       for (int k = 0; k < 8; k++) if (c->r[k] > r) r = c->r[k];
       out->radius = r;
+      for (int k = 0; k < 8; k++) out->radii[k] = c->r[k] > 0 ? c->r[k] : 0;
       return 1;
     }
     case CMD_CLIP_POLY:
@@ -7030,6 +7036,17 @@ void host_clipboard_read(const uint8_t *format, size_t n, str_cb cb) {
   cb((const uint8_t *)"", 0);
 }
 
+/** The clipboard answers inside the call (the data is a handle, not a pipe another program
+ *  writes), so there is no deferred read to start: hostClipboardRead answers the value. */
+int32_t host_clipboard_read_start(const uint8_t *format, size_t n) {
+  (void)format;
+  (void)n;
+  return 0;
+}
+int32_t host_clipboard_read_status(void) { return 0; }
+void host_clipboard_read_value(str_cb cb) { cb((const uint8_t *)"", 0); }
+void host_clipboard_read_cancel(void) {}
+
 /** The app's own files: fetch() resolves a page-relative URL against the bundle and reads these. */
 int32_t host_file_size(const uint8_t *path, size_t n) {
   char name[4000];
@@ -7313,6 +7330,7 @@ void host_drop_file_path(int32_t index, str_cb cb) {
   }
   cb((const uint8_t *)g_drop_paths[index], strlen(g_drop_paths[index]));
 }
+
 
 /** The page's cursors: the system's own arrow, hand, text beam and the rest. */
 void host_set_cursor(int32_t cursor) {

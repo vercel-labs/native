@@ -7,6 +7,7 @@
 
 #include "../host/macos.m"
 #include "compositor/gpu_text.h"
+#include "compositor/gpu_text_mac.h"
 
 #include <pthread.h>
 #include <stdio.h>
