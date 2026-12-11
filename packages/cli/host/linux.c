@@ -9532,15 +9532,20 @@ int32_t host_snapshot(const uint8_t *path, size_t path_len, double width, double
   }
   cairo_t *cr = cairo_create(surface);
   int drew_picture = 0;
-  if (g_pic_damaged && g_pic != NULL &&
-      cairo_image_surface_get_width(g_pic) == (int)ceil(width * PICTURE_SCALE) &&
-      cairo_image_surface_get_height(g_pic) == (int)ceil(height * PICTURE_SCALE)) {
+  // With a Vulkan presenter the retained picture is the window's (the headless one is not kept in
+  // that mode); a damage-only list holds just the damaged commands, so the snapshot starts there.
+  cairo_surface_t *kept = g_vk_presenter != NULL ? g_win_pic : g_pic;
+  int kept_damaged = g_vk_presenter != NULL ? g_win_pic_damaged : g_pic_damaged;
+  double kept_scale = g_vk_presenter != NULL ? window_scale() : PICTURE_SCALE;
+  if (kept_damaged && kept != NULL &&
+      cairo_image_surface_get_width(kept) == (int)ceil(width * kept_scale) &&
+      cairo_image_surface_get_height(kept) == (int)ceil(height * kept_scale)) {
     // The last frame was damage-limited: the host's kept picture is the frame, not the list.
     cairo_save(cr);
     cairo_identity_matrix(cr);
-    cairo_scale(cr, scale / PICTURE_SCALE, scale / PICTURE_SCALE);
+    cairo_scale(cr, scale / kept_scale, scale / kept_scale);
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
-    cairo_set_source_surface(cr, g_pic, 0, 0);
+    cairo_set_source_surface(cr, kept, 0, 0);
     cairo_paint(cr);
     cairo_restore(cr);
     drew_picture = 1;

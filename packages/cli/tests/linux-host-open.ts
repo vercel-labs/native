@@ -100,7 +100,8 @@ if (cflags.status === 0 && libs.status === 0) {
           env.VK_ICD_FILENAMES = join(icdDir, icdName);
         }
         const snap = join(dir, "damage.rgba");
-        const r = spawnSync(bin, ["x11", snap], { encoding: "utf8", env, timeout: 20000 });
+        const plain = join(dir, "damage-plain.rgba");
+        const r = spawnSync(bin, ["x11", snap, plain], { encoding: "utf8", env, timeout: 20000 });
         if (buildNoVk.status === 0) {
           const envNoVk: NodeJS.ProcessEnv = { ...env };
           delete envNoVk.NATIVE_GPU_RASTER;

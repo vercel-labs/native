@@ -1885,6 +1885,13 @@ static int swapchain_build(VkBackend *b, VkSwapchainKHR old) {
 /** Recreates the swapchain: the queue is drained first, so the old images and semaphores are free
  *  to drop, and the new chain replaces the old in one step. Presenter thread only. */
 static int swapchain_recreate(VkBackend *b) {
+  // A test hook: the first recreation after the flag is set fails, so the presenter's path for a
+  // frame it cannot present is exercised on a real compositor.
+  const char *fail_once = getenv("NATIVE_VK_RECREATE_FAIL");
+  if (fail_once != NULL && fail_once[0] == '1') {
+    unsetenv("NATIVE_VK_RECREATE_FAIL");
+    return 0;
+  }
   pthread_mutex_lock(&b->qlock);
   b->QueueWaitIdle(b->pqueue);
   pthread_mutex_unlock(&b->qlock);
@@ -1943,11 +1950,15 @@ static int presenter_frame(VkBackend *b, int slot) {
   int dirty = b->swap_dirty;
   b->swap_dirty = 0;
   pthread_mutex_unlock(&b->plock);
+  uint32_t f = (uint32_t)(b->presented % VK_STAGES);
   if (b->swapchain == VK_NULL_HANDLE || dirty || build_w != b->swap_want_w ||
       build_h != b->swap_want_h) {
-    if (!swapchain_recreate(b)) return 0;
+    if (!swapchain_recreate(b)) {
+      // No swapchain means no place for this stage's picture; release it like any other drop.
+      presenter_drop(b, f, s, 0);
+      return 0;
+    }
   }
-  uint32_t f = (uint32_t)(b->presented % VK_STAGES);
   // The frame slot's previous submit must be complete before its acquire semaphore is reused.
   // The fence is NOT reset here: an early return below leaves it signalled, so the next use of
   // this slot still passes this wait instead of blocking forever. It is reset just before the
