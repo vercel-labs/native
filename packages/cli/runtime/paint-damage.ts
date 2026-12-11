@@ -12,7 +12,7 @@
 import * as P from "../shared/props.ts";
 import type { Node } from "./dom.ts";
 import { Element } from "./dom.ts";
-import { paintDamage } from "./invalidation.ts";
+import { paintDamage, setMarginSignatureHook } from "./invalidation.ts";
 import { viewport } from "./layout.ts";
 import { absolutePosition } from "./layout/geometry.ts";
 import { layoutPasses } from "./layout/box.ts";
@@ -22,9 +22,34 @@ import { elementFilter, elementBackdropFilter } from "./filters.ts";
 import { display, isReplaced, borderPx } from "./layout/box-model.ts";
 import { hostCompositorOn } from "./host.ts";
 import { isScrollContainer } from "./layout/flex.ts";
+import { noteUnknown } from "./retained.ts";
 
 /** Room around a box for antialiased edges and small overhangs; shadows and outlines add more. */
 const SLACK = 24;
+
+/** The margins a box's flow depends on: a change to one can move the boxes after it. */
+const MARGIN_PROPS = [
+  P.P_MARGIN_TOP, P.P_MARGIN_RIGHT, P.P_MARGIN_BOTTOM, P.P_MARGIN_LEFT,
+  P.P_MARGIN_BLOCK_START, P.P_MARGIN_BLOCK_END, P.P_MARGIN_INLINE_START, P.P_MARGIN_INLINE_END,
+];
+
+/** A box's margin values as numbers and units, or null for a node that isn't an element. */
+function marginSignature(node: Node): number[] | null {
+  if (!(node instanceof Element)) return null;
+  const out: number[] = [];
+  for (let k = 0; k < MARGIN_PROPS.length; k++) out.push(node.sv[MARGIN_PROPS[k]], node.su[MARGIN_PROPS[k]]);
+  return out;
+}
+setMarginSignatureHook(marginSignature);
+
+/** Whether a marked box's margins changed since it was marked. */
+function marginsMoved(node: Node, before: number[] | null | undefined): boolean {
+  if (before === undefined || before === null) return false;
+  const now = marginSignature(node);
+  if (now === null || now.length !== before.length) return false;
+  for (let k = 0; k < now.length; k++) if (now[k] !== before[k]) return true;
+  return false;
+}
 
 /** How many separate rectangles are worth repainting before the whole page is cheaper. */
 const MAX_RECTS = 8;
@@ -86,10 +111,11 @@ function within(el: Node, box: Node): boolean {
 
 /**
  * Adds what the backdrop filters on screen have to repaint for a frame's damage. A change inside
- * such a box is painted with the filter's sample region around it — the changed rectangle grown by
- * how far the filter spreads, clipped to the box — so an animation inside a blurred panel repaints
- * only what moved. A change that isn't inside the box (one behind it, or damage the DOM couldn't
- * name) can change what the filter shows anywhere in it, so the whole box repaints.
+ * such a box repaints the box's filter-expanded bounds — the box grown by how far its filter
+ * spreads — so the blur always samples the page behind the whole box: a smaller region, rastered
+ * by a compositor patch from the damaged rectangles alone, would leave the blur reading the
+ * region's edge instead. A change that isn't inside the box (one behind it, or damage the DOM
+ * couldn't name) can change what the filter shows anywhere in it, so the whole box repaints.
  */
 export function addBackdropDamage(rects: number[][], changed: Node[], explicit: number[][]): void {
   if (backdropBoxes.length === 0) return;
@@ -108,15 +134,7 @@ export function addBackdropDamage(rects: number[][], changed: Node[], explicit: 
       rects.push(b.box);
       continue;
     }
-    for (let i = 0; i < count; i++) {
-      const r = rects[i];
-      if (!overlaps(r, b.box)) continue;
-      const x0 = Math.max(b.box[0], r[0] - b.pad);
-      const y0 = Math.max(b.box[1], r[1] - b.pad);
-      const x1 = Math.min(b.box[0] + b.box[2], r[0] + r[2] + b.pad);
-      const y1 = Math.min(b.box[1] + b.box[3], r[1] + r[3] + b.pad);
-      if (x1 > x0 && y1 > y0) rects.push([x0, y0, x1 - x0, y1 - y0]);
-    }
+    rects.push([b.box[0] - b.pad, b.box[1] - b.pad, b.box[2] + 2 * b.pad, b.box[3] + 2 * b.pad]);
   }
 }
 
@@ -174,11 +192,28 @@ export function paintBoundsOf(node: Node): number[] | null {
     grow = Math.max(grow, el.sv[P.P_OUTLINE_WIDTH] + Math.abs(el.sv[P.P_OUTLINE_OFFSET]) + SLACK);
   }
   if (elementFilter(el).length > 0 || elementBackdropFilter(el).length > 0) {
-    // The filter region is the border box grown by 10% on every side.
-    const ex = w * 0.1, ey = h * 0.1;
+    const [ex, ey] = filterReach(el, w, h);
     x -= ex; y -= ey; w += 2 * ex; h += 2 * ey;
   }
   return [Math.floor(x - grow), Math.floor(y - grow), Math.ceil(w + 2 * grow), Math.ceil(h + 2 * grow)];
+}
+
+/** How far a box's own filter chain paints past its border box, per axis: the filter region is
+ *  the border box grown by 10% on every side, and by how far each filter in the chain spreads —
+ *  a blur of r reaches about 3r, a drop shadow its offset plus its blur. The host paints exactly
+ *  that region, so the ink and the damage have to cover it too. */
+function filterReach(el: Element, w: number, h: number): [number, number] {
+  let fx = w * 0.1, fy = h * 0.1;
+  for (const op of elementFilter(el)) {
+    if (op.kind === P.FK_BLUR) {
+      fx += op.a * 3;
+      fy += op.a * 3;
+    } else if (op.kind === P.FK_DROP_SHADOW) {
+      fx += Math.abs(op.dx) + op.blur * 3;
+      fy += Math.abs(op.dy) + op.blur * 3;
+    }
+  }
+  return [fx, fy];
 }
 
 function abs(el: Element): number[] {
@@ -230,7 +265,11 @@ export function computeDamage(): void {
     }
     const rect = before === null ? now : union(before, now);
     rects.push(rect);
-    addFollowingSiblingDamage(node, rects);
+    // A box that moved or resized moves the in-flow boxes after it; one whose bounds are the
+    // same paints in place and leaves its siblings where they were — unless its margin box
+    // changed, which moves the boxes after it without moving the box itself.
+    if (before === null || !sameBounds(before, now) ||
+      marginsMoved(node, paintDamage.oldMargins[i])) addFollowingSiblingDamage(node, rects);
     addScrollbarDamage(node, rects);
     // The changed box paints in full, and every ancestor paints its own box, whatever their
     // recorded ink covered: a box that grew past its old bounds still has to draw the new part.
@@ -287,6 +326,11 @@ function addFollowingSiblingDamage(node: Node, rects: number[][]): void {
     child = parent;
     parent = parent.parentElement;
   }
+}
+
+/** Whether two paint bounds are the same rectangle. */
+function sameBounds(a: number[], b: number[]): boolean {
+  return a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3];
 }
 
 /** Whether `parent` lays out anything in flow after `child`. */
@@ -351,6 +395,14 @@ function addScrollbarDamage(node: Node, rects: number[][]): void {
 }
 
 function damageFull(reason: string): void {
+  // A full paint whose changes the frame didn't name is a full repaint for a retained list too:
+  // it can't know which boxes moved. A full mark, a merge that covered too much, a composite
+  // overflow and the damage switch are boxes the DOM did name, or composited boxes whose ranges
+  // are never replayed; those keep their recorded ranges.
+  if (reason === "full-layout" || reason === "no-nodes" || reason === "disconnected" ||
+    reason === "no-bounds" || reason === "unprimed") {
+    noteUnknown();
+  }
   changedSet.clear();
   ancestorPath.clear();
   damage.full = true;
@@ -429,12 +481,11 @@ function mergeRects(input: number[][]): number[][] | null {
   }
   if (out.length === 0) { mergeReason = "empty"; return null; }
   if (out.length > MAX_RECTS) { mergeReason = "too-many:" + out.length; return null; }
-  let area = 0;
-  for (const r of out) area += r[2] * r[3];
-  if (area >= viewport.w * viewport.h * 0.6) {
-    mergeReason = "too-big:" + Math.round((area * 100) / (viewport.w * viewport.h));
-    return null;
-  }
+  // No area cutoff: the damaged list is clipped to these rectangles and walks past the boxes
+  // they miss, so it never records more than a full paint would, and for a document taller than
+  // the window it records far less. A full paint walks and records every offscreen box, which is
+  // what made a window-sized scroll damage — a scrollport, a fading bar — cost a second on a
+  // long list.
   mergeReason = "ok";
   return out;
 }
@@ -477,7 +528,7 @@ function ownInk(el: Node, x: number, y: number, w: number, h: number): number[] 
     grow = Math.max(grow, el.sv[P.P_OUTLINE_WIDTH] + Math.abs(el.sv[P.P_OUTLINE_OFFSET]) + 1);
   }
   if (elementFilter(el).length > 0 || elementBackdropFilter(el).length > 0) {
-    const ex = w * 0.1, ey = h * 0.1;
+    const [ex, ey] = filterReach(el, w, h);
     x -= ex; y -= ey; w += 2 * ex; h += 2 * ey;
   }
   // Text that cannot wrap is painted past its box; wrapped text stays inside it.
