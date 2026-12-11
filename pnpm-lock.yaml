@@ -682,9 +682,6 @@ importers:
 
   packages/cli:
     dependencies:
-      '@native/features':
-        specifier: workspace:*
-        version: link:../features
       '@scriptc/experimental':
         specifier: ^0.5.1
         version: 0.5.1
@@ -701,6 +698,9 @@ importers:
         specifier: ^0.5.1
         version: 0.5.1
     devDependencies:
+      '@native/features':
+        specifier: workspace:*
+        version: link:../features
       '@types/node':
         specifier: ^22.15.21
         version: 22.20.5

@@ -35,8 +35,7 @@
     "@scriptc/node": "^0.5.1",
     "@scriptc/types": "^0.5.1",
     "esbuild": "^0.27.7",
-    "scriptc": "^0.5.1",
-    "@native/features": "workspace:*"
+    "scriptc": "^0.5.1"
   },
   "optionalDependencies": {
     "@native-sdk/angle-win32-x64": "workspace:*",
@@ -52,7 +51,8 @@
   },
   "devDependencies": {
     "@types/node": "^22.15.21",
-    "typescript": "^5.8.3"
+    "typescript": "^5.8.3",
+    "@native/features": "workspace:*"
   },
   "repository": {
     "type": "git",

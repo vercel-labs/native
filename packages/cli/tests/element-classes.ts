@@ -124,8 +124,10 @@ picker.type = "file";
 const carried = new DataTransfer();
 carried.items.add(file);
 picker.files = carried.files;
-log("file " + picker.files.length + " " + picker.files[0].name + " " + picker.files[0].size +
-  " " + picker.files[0].type);
+const picked = picker.files;
+if (picked === null) throw new Error("the file field kept no list");
+log("file " + picked.length + " " + picked[0].name + " " + picked[0].size +
+  " " + picked[0].type);
 const bar = document.createElement("progress") as HTMLProgressElement;
 log("progress " + String(bar.position));
 bar.value = 5;

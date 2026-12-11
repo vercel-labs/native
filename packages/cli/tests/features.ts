@@ -288,18 +288,25 @@ ok("a compiled jsx call names its tag",
   scan({ app: [{ path: "/a.js", text: 'jsx("div", {});' }] }).tags.includes("div"));
 ok("a compiled jsx input with a literal file type keeps the feature",
   scan({ app: [{ path: "/a.js", text: 'jsx("input", { type: "file" });' }] }).fileInput);
+ok("a download attribute keeps its feature",
+  scan({ html: '<a download href="/report">save</a>' }).download);
+ok("a script that sets download keeps its feature",
+  scan({ app: [{ path: "/a.js", text: 'link.download = "report.txt";' }] }).download);
+ok("a page with neither has no download feature",
+  !scan({ html: "<p>plain</p>", app: [{ path: "/a.js", text: "export {};" }] }).download);
 ok("a compiled jsx call with a run-time tag leaves the element set incomplete",
   !scan({ app: [{ path: "/a.js", text: "jsx(tag, {});" }] }).complete);
 
 // The fallback a Node program or a test reads when no generated module is on its path.
 ok("the Node fallback keeps every feature",
-  defaults.FEATURE_FILE_INPUT === true && defaults.FEATURE_DROP_FILES === true);
+  defaults.FEATURE_FILE_INPUT === true && defaults.FEATURE_DROP_FILES === true && defaults.FEATURE_DOWNLOAD === true);
 
 // The generated module.
-const generated = featuresSource({ fileInput: true, dropFiles: false });
+const generated = featuresSource({ fileInput: true, dropFiles: false, download: true });
 ok("the generated module exports both decisions",
   generated.includes("export const FEATURE_FILE_INPUT = true;") &&
-  generated.includes("export const FEATURE_DROP_FILES = false;"));
+  generated.includes("export const FEATURE_DROP_FILES = false;") &&
+  generated.includes("export const FEATURE_DOWNLOAD = true;"));
 
 // The build's tsconfig keeps the app's paths and baseUrl and maps the features module.
 const work = mkdtempSync(join(tmpdir(), "native-features-"));

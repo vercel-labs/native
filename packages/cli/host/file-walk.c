@@ -99,7 +99,9 @@ static void free_entries(WalkEntry *entries, size_t n) {
  *  handle, or INVALID_HANDLE_VALUE for a link, a missing entry or a different object. */
 static HANDLE open_no_reparse(const wchar_t *path, DWORD access, int directory) {
   DWORD flags = FILE_FLAG_OPEN_REPARSE_POINT | (directory ? FILE_FLAG_BACKUP_SEMANTICS : 0);
-  HANDLE h = CreateFileW(path, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+  // No FILE_SHARE_DELETE: while this handle is held another process cannot rename the entry,
+  // so the path cannot be swapped for a junction between the check and the enumeration.
+  HANDLE h = CreateFileW(path, access, FILE_SHARE_READ | FILE_SHARE_WRITE,
     NULL, OPEN_EXISTING, flags, NULL);
   if (h == INVALID_HANDLE_VALUE) return h;
   FILE_ATTRIBUTE_TAG_INFO info;

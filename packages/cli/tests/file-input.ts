@@ -202,6 +202,17 @@ const exe = join(dir, "app");
 const build = spawnSync("node", ["compiler/cli.ts", "build", dir, "-o", exe], { encoding: "utf8" });
 if (build.status !== 0) throw new Error(`build failed\n${build.stderr}`);
 
+// A page can save a download without ever naming a file input. Its link still has to save
+// rather than navigate even though the file-input decision is off for the app.
+const onlyDir = mkdtempSync(join(tmpdir(), "native-download-only-"));
+writeFileSync(join(onlyDir, "index.html"),
+  '<!doctype html><html><body><a id="d" download="only.txt" href="data:text/plain,only%20bytes">save</a>' +
+  '<script type="module" src="./app.ts"></script></body></html>\n');
+writeFileSync(join(onlyDir, "app.ts"), 'export {};\n');
+const onlyExe = join(onlyDir, "app");
+const onlyBuild = spawnSync("node", ["compiler/cli.ts", "build", onlyDir, "-o", onlyExe], { encoding: "utf8" });
+if (onlyBuild.status !== 0) throw new Error(`download-only build failed\n${onlyBuild.stderr}`);
+
 const fixtures = join(dir, "fixtures");
 mkdirSync(fixtures, { recursive: true });
 const alpha = join(fixtures, "alpha.txt");
@@ -223,13 +234,16 @@ function markSymlink(link: string, target: string): void {
   }
 }
 
-function run(steps: string, env: Record<string, string> = {}): string[] {
-  const r = spawnSync(exe, [], {
+function runExe(program: string, steps: string, env: Record<string, string> = {}): string[] {
+  const r = spawnSync(program, [], {
     encoding: "utf8",
     env: { ...process.env, NATIVE_STEPS: steps, ...env },
   });
   if (r.status !== 0) throw new Error(`run failed\n${r.stderr}`);
   return r.stdout.split("\n").slice(0, -1);
+}
+function run(steps: string, env: Record<string, string> = {}): string[] {
+  return runExe(exe, steps, env);
 }
 function pickerLines(lines: string[]): string[] {
   return lines.filter((l) => !l.startsWith("load "));
@@ -376,6 +390,12 @@ const sentinel = join(fixtures, "data.txt");
 run("click #datalink | wait 400", { NATIVE_PICKER_FILES: sentinel });
 check("a data: download decodes", existsSync(sentinel) && readFileSync(sentinel, "utf8") === "from data",
   existsSync(sentinel) ? JSON.stringify(readFileSync(sentinel, "utf8")) : "no file");
+
+const onlySaved = join(fixtures, "download-only.txt");
+runExe(onlyExe, "click #d | wait 400", { NATIVE_PICKER_FILES: onlySaved });
+check("a download-only page saves instead of navigating",
+  existsSync(onlySaved) && readFileSync(onlySaved, "utf8") === "only bytes",
+  existsSync(onlySaved) ? JSON.stringify(readFileSync(onlySaved, "utf8")) : "no file");
 
 // The partial file a download writes first has a name another process can guess. A link planted
 // at that name must not receive the bytes, and the link itself must not become the saved file.

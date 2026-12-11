@@ -25,6 +25,9 @@ await build({
   format: "esm",
   target: "node24",
   packages: "external",
+  // The feature constants the compiler and shared modules read are the all-on defaults in the
+  // CLI's own bundle. An app build maps the same specifier to its generated module instead.
+  alias: { "@native/features": join(root, "runtime", "features-default.ts") },
   logLevel: "warning",
 });
 // The WPT shim compile.ts reads from beside its own file.
