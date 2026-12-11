@@ -15,6 +15,7 @@ import { longhandIds } from "../shared/css/shorthands.ts";
 import { clipPathText } from "../shared/css/clip-path.ts";
 import { parseCounterStyle } from "../shared/css/counter-styles.ts";
 import { customPropertyName, hasVar, validDeclarationValue } from "../shared/css/vars.ts";
+import { hasAttr } from "../shared/css/attr.ts";
 import { registerCustomProperty, registeredProperty } from "./registered.ts";
 import { GENERIC_FAMILIES } from "../shared/css/types.ts";
 import type { Decl, FontContext } from "../shared/css/types.ts";
@@ -1228,9 +1229,9 @@ export interface CSSStyleDeclaration {
   cssText: string;
   readonly length: number;
   item(index: number): string;
-  getPropertyValue(name: string): string;
+  getPropertyValue(name: any): string;
   setProperty(name: string, value: any, priority?: string): void;
-  removeProperty(name: string): string;
+  removeProperty(name: any): string;
 }
 
 /** Whether a stored timing function (a row id) is the ease curve the transition shorthand omits. */
@@ -1304,9 +1305,9 @@ export class StyleDeclaration {
    * The priority a declaration of `name` carries: "important" or "". A shorthand's declaration
    * answers for the longhands it covers, as it does for the values it sets.
    */
-  getPropertyPriority(name: string): string {
+  getPropertyPriority(name: any): string {
     if (this.computed) return "";
-    const written = name.trim();
+    const written = String(name).trim();
     const lower = written.toLowerCase();
     const id = written.startsWith("--") ? -1 : P.propertyId(lower);
     for (const d of this.decls) {
@@ -1323,7 +1324,7 @@ export class StyleDeclaration {
     return "";
   }
 
-  getPropertyValue(name: string): string {
+  getPropertyValue(name: any): string {
     // A computed style is a live view: a read settles the pending style work and brings the
     // transitions and animations to the current time, as a browser's read does.
     if (this.computed) flushComputedStyle(this.el);
@@ -1441,9 +1442,9 @@ export class StyleDeclaration {
     this.setDeclaration(prop, text, prio.trim().toLowerCase() === "important");
   }
 
-  removeProperty(name: string): string {
+  removeProperty(name: any): string {
     if (this.computed) return "";
-    const written = name.trim();
+    const written = String(name).trim();
     let prop = written.startsWith("--") ? customPropertyName(written) ?? "" : written.toLowerCase();
     if (P.WEBKIT_ALIASES.has(prop)) prop = prop.slice("-webkit-".length);
     if (prop === "") return "";
@@ -1532,7 +1533,7 @@ export class StyleDeclaration {
     // A custom property, or a value that uses one: held as text, compiled when the element's
     // custom properties are known.
     const textImage = prop === "background-image" && hasTextImage(value);
-    if (prop.startsWith("--") || hasVar(value) || hasLightDark(value) || hasDeferredCurrentColor(value) || hasModernColor(prop, value) || textImage || canonical !== value) {
+    if (prop.startsWith("--") || hasVar(value) || hasAttr(value) || hasLightDark(value) || hasDeferredCurrentColor(value) || hasModernColor(prop, value) || textImage || canonical !== value) {
       // A value that isn't a <declaration-value> is a parse error: the declaration is dropped.
       if (validDeclarationValue(canonical)) {
         this.putText(prop, canonical, important);
@@ -3151,10 +3152,10 @@ export function styleView(decl: StyleDeclaration): CSSStyleDeclaration {
       if (key === "cssText") return decl.cssText;
       if (key === "length") return decl.length;
       if (key === "item") return (index: number) => decl.item(index);
-      if (key === "getPropertyValue") return (name: string) => decl.getPropertyValue(name);
-      if (key === "setProperty") return (name: string, value: any, priority?: any) => decl.setProperty(name, value, priority);
-      if (key === "removeProperty") return (name: string) => decl.removeProperty(name);
-      if (key === "getPropertyPriority") return (name: string) => decl.getPropertyPriority(name);
+      if (key === "getPropertyValue") return (name: any) => decl.getPropertyValue(String(name));
+      if (key === "setProperty") return (name: any, value: any, priority?: any) => decl.setProperty(String(name), value, priority);
+      if (key === "removeProperty") return (name: any) => decl.removeProperty(String(name));
+      if (key === "getPropertyPriority") return (name: any) => decl.getPropertyPriority(String(name));
       if (key === "toString") return () => decl.cssText;
       return undefined;
     },
@@ -3365,7 +3366,7 @@ function supportsDeclaration(prop: string, value: string): boolean {
   if (lower === "" || text === "") return false;
   // A var() substitutes before the value is parsed, so the declaration is valid for now; a system
   // colour resolves through one at computed-value time, so it is valid the same way.
-  if (hasVar(text) || hasLightDark(text) || hasDeferredCurrentColor(text) || withSystemColors(lower, text) !== text) return true;
+  if (hasVar(text) || hasAttr(text) || hasLightDark(text) || hasDeferredCurrentColor(text) || withSystemColors(lower, text) !== text) return true;
   const out: Decl[] = [];
   return compileValue(lower, text, out) === null && out.length > 0;
 }

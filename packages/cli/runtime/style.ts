@@ -21,6 +21,7 @@ import { colorText, systemColorText } from "./system-colors.ts";
 import { evalExpr, exprHasCq, exprHasPercent } from "../shared/css/length-exprs.ts";
 import { longhandIds } from "../shared/css/shorthands.ts";
 import { hasVar, stripComments, substituteVars, wideKeyword } from "../shared/css/vars.ts";
+import { hasAttr, substituteAttrs } from "../shared/css/attr.ts";
 import { fitsSyntax } from "../shared/css/syntax.ts";
 import { buttonInputType, document, Element, Text, materializeText, newElementFor, refreshFormState, isInTopLayer, langOf, slotAssignedNodes, slotsIn, ShadowRoot } from "./dom.ts";
 import { textRunDependence } from "./text-runs.ts";
@@ -1007,7 +1008,8 @@ function setCustom(out: Map<string, string>, prop: string, value: string,
 }
 
 /** Substitutes var() through the custom properties, invalidating the names a cycle reaches. */
-function resolveCustoms(raw: Map<string, string>, inherited: Map<string, string> | null): Map<string, string> {
+function resolveCustoms(raw: Map<string, string>, inherited: Map<string, string> | null,
+  attrSub?: (text: string) => string | null): Map<string, string> {
   const out = new Map<string, string>();
   if (inherited !== null) for (const [k, v] of inherited) out.set(k, v);
   const done = new Map<string, string>();
@@ -1047,8 +1049,20 @@ function resolveCustoms(raw: Map<string, string>, inherited: Map<string, string>
       invalid.add(name);
       return null;
     }
+    // An attr() is substituted here, on the value var() produced: an attr() in a fallback that was
+    // never used is gone by now, and one that cannot resolve makes the property guaranteed-invalid
+    // for everything that reads it, so their own var() fallbacks apply.
+    let value = substituted;
+    if (attrSub !== undefined && hasAttr(value)) {
+      const withAttrs = attrSub(value);
+      if (withAttrs === null) {
+        invalid.add(name);
+        return null;
+      }
+      value = withAttrs;
+    }
     // A value that comes out as a CSS-wide keyword after substitution behaves as the keyword.
-    const keyword = wideKeyword(substituted);
+    const keyword = wideKeyword(value);
     if (keyword === "inherit" || keyword === "unset") {
       const inheritedValue = inherited === null ? undefined : inherited.get(name);
       if (inheritedValue === undefined) {
@@ -1062,8 +1076,8 @@ function resolveCustoms(raw: Map<string, string>, inherited: Map<string, string>
       invalid.add(name);
       return null;
     }
-    done.set(name, substituted);
-    return substituted;
+    done.set(name, value);
+    return value;
   };
   for (const name of raw.keys()) {
     const value = resolve(name);
@@ -1114,6 +1128,18 @@ function checkRegistered(out: Map<string, string>, parent: Map<string, string> |
  */
 /** The map a subtree with no custom properties of its own shares: nothing writes to it. */
 const EMPTY_CUSTOMS: Map<string, string> = new Map();
+
+/**
+ * The element a generated box reads attributes from: its originating element, which the box records
+ * when it is made, not whatever node holds it for layout.
+ */
+function attrSource(el: Element): Element {
+  if (el.pseudoKind === P.PE_NONE) return el;
+  const box: Element | null = el.pseudoOrigin;
+  if (box !== null) return box;
+  const parent: Element | null = el.parentElement;
+  return parent === null ? el : parent;
+}
 
 function collectCustoms(el: Element, runtime: RuntimeMatch[], parent: Node | null,
   animated: Map<string, string> | null = null): Map<string, string> {
@@ -1178,9 +1204,15 @@ function collectCustoms(el: Element, runtime: RuntimeMatch[], parent: Node | nul
       }
     }
   }
-  // The values a keyframe run shows replace the cascade's own before the dependencies resolve.
+  // The values a keyframe run shows replace the cascade's own before the dependencies resolve, so a
+  // property that reads an animated custom property through var() takes the animated value.
   if (animated !== null) for (const [name, value] of animated) raw.set(name, value);
-  const out = resolveCustoms(raw, inherited);
+  // attr() is substituted while the property resolves, so a property that reads it through var()
+  // sees the failure and takes its own fallback.
+  const origin = attrSource(el);
+  const out = resolveCustoms(raw, inherited, (text: string) =>
+    substituteAttrs(text, (n: string) => (origin === null ? null : origin.getAttribute(n)),
+      (t: string, x: string) => fitsSyntax(t, x)));
   checkRegistered(out, fromParent);
   return out;
 }
@@ -1395,10 +1427,19 @@ function applyText(el: Element, prop: string, value: string, parent: Node | null
   }
   const rewritten = withSystemColors(prop, chosen);
   const substituted = !hasVar(rewritten) ? rewritten : substituteVars(rewritten, lookup);
+  // attr() reads the element's own attributes, once the var() around it is settled: the text is
+  // checked against the type the reference gives, and a missing or mismatched attribute takes the
+  // fallback (CSS Values 5 §7).
+  // A generated box reads the attributes of the element it was made for, not its own.
+  const attrOrigin = attrSource(el);
+  const withAttrs = substituted !== null && hasAttr(substituted)
+    ? substituteAttrs(substituted, (n: string) => (attrOrigin === null ? null : attrOrigin.getAttribute(n)),
+      (t: string, v: string) => fitsSyntax(t, v))
+    : substituted;
   // A value that comes out as a CSS-wide keyword behaves as the keyword, which CSS resolves
   // before the property's own grammar ever sees it.
-  const keyword = substituted === null ? "" : wideKeyword(substituted);
-  const text = substituted === null || keyword !== "" ? null : withSystemColors(prop, substituted);
+  const keyword = withAttrs === null ? "" : wideKeyword(withAttrs);
+  const text = withAttrs === null || keyword !== "" ? null : withSystemColors(prop, withAttrs);
   const decls = text === null ? null : compiledText(prop, text);
   if (decls === null) {
     // `all` applies its keyword to every property, at the place the declaration has in the

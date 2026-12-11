@@ -4767,6 +4767,23 @@ function makeFocusGroupList(el: Element): FocusGroupTokenList {
   return list;
 }
 
+/** Lower-cases the ASCII letters of a name and leaves every other character as it is. */
+function asciiLower(text: string): string {
+  let out = "";
+  let changed = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    const code = text.charCodeAt(i);
+    if (code >= 65 && code <= 90) {
+      out += String.fromCharCode(code + 32);
+      changed = true;
+    } else {
+      out += ch;
+    }
+  }
+  return changed ? out : text;
+}
+
 /** Whether a box is rendered: nothing above it, or on it, says display: none or hides its
  *  contents with content-visibility. A picker can't open for a field the page doesn't draw. */
 function isBeingRendered(el: Element): boolean {
@@ -5419,7 +5436,9 @@ export class Element extends Node {
   private attrKey(name: any): string {
     const text = String(name);
     const ns = this.namespaceURI;
-    return ns === "http://www.w3.org/1999/xhtml" || ns === "http://www.w3.org/2000/svg" ? text.toLowerCase() : text;
+    // HTML and SVG in an HTML document fold ASCII case only: the attribute names are ASCII
+    // case-insensitive, and a non-ASCII letter keeps its case (Ø is not ø).
+    return ns === "http://www.w3.org/1999/xhtml" || ns === "http://www.w3.org/2000/svg" ? asciiLower(text) : text;
   }
 
   getAttribute(name: string): string | null {
