@@ -8,7 +8,7 @@
 // the path it took before the API existed.
 
 import { lstat, mkdir, open, readFile, readdir, rename, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
-import { closeSync, constants as fsConstants, fstatSync, openSync, type Stats } from "node:fs";
+import { closeSync, constants as fsConstants, fstatSync, openSync, readSync, type Stats } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import { Blob, File, consumeUserActivation, hasTransientActivation } from "./dom.ts";
@@ -107,6 +107,34 @@ export class FileSystemHandle {
   }
 }
 
+/** The bytes of a file whose identity was checked at getFile, re-checked on every read: a path
+ *  swapped for a link, FIFO or a different file since then is a NotReadableError. */
+function readValidatedFile(path: string, dev: number, ino: number): Uint8Array {
+  try {
+    const fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK | fsConstants.O_NOFOLLOW);
+    try {
+      const info = fstatSync(fd);
+      if (!info.isFile() || info.dev !== dev || info.ino !== ino) {
+        throw new Error("NotReadableError: The file changed after it was opened.");
+      }
+      const size = info.size < 0 ? 0 : info.size;
+      const out = new Uint8Array(size);
+      let at = 0;
+      while (at < size) {
+        const n = readSync(fd, out, at, size - at, at);
+        if (n <= 0) break;
+        at += n;
+      }
+      return at === size ? out : out.subarray(0, at);
+    } finally {
+      closeSync(fd);
+    }
+  } catch (error) {
+    if (error instanceof Error && error.message.indexOf("NotReadableError") >= 0) throw error;
+    throw new Error("NotReadableError: The file changed after it was opened.");
+  }
+}
+
 /**
  * A file's handle: its File, and a stream that writes it atomically — the bytes go to a sibling
  * file and are renamed over the original when the stream closes, as Chrome's do.
@@ -118,6 +146,8 @@ export class FileSystemFileHandle extends FileSystemHandle {
   async getFile(): Promise<File> {
     let size = 0;
     let modified = 0;
+    let dev = 0;
+    let ino = 0;
     let fd = -1;
     try {
       // Only a regular file is exposed. O_NONBLOCK makes an open on a FIFO return instead of
@@ -130,13 +160,29 @@ export class FileSystemFileHandle extends FileSystemHandle {
       }
       size = info.size < 0 ? 0 : info.size;
       modified = info.mtimeMs;
+      dev = info.dev;
+      ino = info.ino;
     } catch (error) {
       if (error instanceof Error && error.message.indexOf("TypeMismatchError") >= 0) throw error;
       throw namedError(error, "NotFoundError", "Failed to execute 'getFile' on 'FileSystemFileHandle': The file could not be read.");
     } finally {
       if (fd >= 0) { try { closeSync(fd); } catch {} }
     }
-    return File.fromPath(this.name, size, fileTypeNamed(this.name), Math.trunc(modified), this.path);
+    const file = File.fromPath(this.name, size, fileTypeNamed(this.name), Math.trunc(modified), this.path);
+    // The File is backed by the identity checked above, not by the path alone: every read
+    // re-opens the path without following a link and checks device and inode again.
+    const read = (): Uint8Array => readValidatedFile(this.path, dev, ino);
+    (file as any).copyBytes = read;
+    (file as any).arrayBuffer = async (): Promise<ArrayBuffer> => {
+      const bytes = read();
+      const buffer = new ArrayBuffer(bytes.length);
+      const view = new Uint8Array(buffer);
+      for (let i = 0; i < bytes.length; i++) view[i] = bytes[i];
+      return buffer;
+    };
+    (file as any).bytes = async (): Promise<Uint8Array> => read();
+    (file as any).text = async (): Promise<string> => new TextDecoder().decode(read());
+    return file;
   }
 
   /** A stream that writes the file, from nothing or from its current bytes. */
@@ -358,12 +404,17 @@ export class FileSystemWritableFileStream {
     return this.closed || this.aborted;
   }
 
+  /** Runs one operation after the operations submitted before it. */
+  private enqueue(op: () => Promise<void> | void): Promise<void> {
+    const run = this.queue.then(op);
+    this.queue = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
   /** Writes a chunk, or runs a write parameter ({type: "seek"|"truncate"|"write"}). */
   write(chunk: any): Promise<void> {
     if (this.locked) return Promise.reject(new Error("TypeError: Failed to execute 'write' on 'FileSystemWritableFileStream': The stream is locked."));
-    const run = this.queue.then(() => this.writeNow(chunk));
-    this.queue = run.then(() => undefined, () => undefined);
-    return run;
+    return this.enqueue(() => this.writeNow(chunk));
   }
 
   /** Runs one write once the writes before it have finished. */
@@ -377,16 +428,16 @@ export class FileSystemWritableFileStream {
       const params = chunk as any;
       const type = String(params.type);
       if (type === "seek") {
-        this.seek(Number(params.position));
+        this.seekNow(Number(params.position));
         return;
       }
       if (type === "truncate") {
-        this.truncate(Number(params.size));
+        this.truncateNow(Number(params.size));
         return;
       }
       if (type === "write") {
         if (params.position !== undefined && params.position !== null) {
-          this.seek(Number(params.position));
+          this.seekNow(Number(params.position));
         }
         await this.put(await chunkBytes(params.data));
         return;
@@ -396,14 +447,24 @@ export class FileSystemWritableFileStream {
     await this.put(await chunkBytes(chunk));
   }
 
-  /** Moves the write position. */
-  seek(offset: any): void {
+  /** Moves the write position after the writes submitted before it. */
+  seek(offset: any): Promise<void> {
+    if (this.locked) return Promise.reject(new Error("TypeError: Failed to execute 'seek' on 'FileSystemWritableFileStream': The stream is locked."));
+    return this.enqueue(() => { this.seekNow(offset); });
+  }
+
+  private seekNow(offset: any): void {
     const n = Number(offset);
     this.position = n > 0 && isFinite(n) ? Math.trunc(n) : 0;
   }
 
-  /** Cuts the file to `size` bytes, filling it out with zeros when it grows. */
-  truncate(size: any): void {
+  /** Cuts the file to `size` bytes after the writes submitted before it. */
+  truncate(size: any): Promise<void> {
+    if (this.locked) return Promise.reject(new Error("TypeError: Failed to execute 'truncate' on 'FileSystemWritableFileStream': The stream is locked."));
+    return this.enqueue(() => { this.truncateNow(size); });
+  }
+
+  private truncateNow(size: any): void {
     const n = Number(size);
     const length = n > 0 && isFinite(n) ? Math.trunc(n) : 0;
     const next = new Uint8Array(length);
@@ -433,7 +494,6 @@ export class FileSystemWritableFileStream {
     // A write submitted before close may still be waiting to run; closing before it lands would
     // save the bytes as they were, or an empty buffer.
     await this.queue;
-    if (this.settle !== null) this.settle();
     // Keep the file's mode and owner where the platform lets us, and never write through a
     // link: the sibling name is random and created exclusively, owner-only until it is given
     // the target's mode.
@@ -452,10 +512,13 @@ export class FileSystemWritableFileStream {
       await handle.writeFile(this.bytes);
       await handle.close();
       await rename(partial, this.target);
+      if (this.settle !== null) this.settle();
     } catch (error) {
       if (handle !== undefined) { try { await handle.close(); } catch {} }
       try { await unlink(partial); } catch {}
-      throw namedError(error, "NotAllowedError", "Failed to close the writable stream.");
+      const named = namedError(error, "NotAllowedError", "Failed to close the writable stream.");
+      if (this.reject !== null) this.reject(named);
+      throw named;
     }
   }
 

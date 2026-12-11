@@ -4,8 +4,8 @@
 // gives. The pickers answer from NATIVE_PICKER_FILES, as the dialog seam's tests do.
 //   npm test
 
-import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -26,7 +26,8 @@ body { margin: 0; }
 button { position: absolute; left: 10px; width: 100px; height: 24px; }
 #open { top: 10px; } #save { top: 44px; } #dir { top: 78px; }
 #blob { top: 112px; } #pending { top: 112px; left: 220px; }
-#special { top: 180px; } #mode { top: 214px; }
+#special { top: 180px; } #mode { top: 214px; } #swap { top: 248px; }
+#order { top: 180px; left: 220px; } #fail { top: 214px; left: 220px; }
 #drop { position: absolute; left: 10px; top: 130px; width: 200px; height: 60px; background: #eeeeee; }
 </style></head><body>
 <button id="open">open</button>
@@ -36,6 +37,9 @@ button { position: absolute; left: 10px; width: 100px; height: 24px; }
 <button id="pending">pending</button>
 <button id="special">special</button>
 <button id="mode">mode</button>
+<button id="swap">swap</button>
+<button id="order">order</button>
+<button id="fail">fail</button>
 <div id="drop">drop here</div>
 <script src="app.ts"></script>
 </body></html>`;
@@ -81,6 +85,37 @@ document.getElementById("pending")!.addEventListener("click", () => {
       return w.close().then(() => written).then(() => log("pending wrote"));
     });
   }).catch((e: any) => fail("pending err", e));
+});
+
+document.getElementById("order")!.addEventListener("click", () => {
+  showSaveFilePicker({ suggestedName: "order.txt" }).then((handle: any) => {
+    return handle.createWritable().then((w: any) => {
+      const first = w.write("1234");
+      const seek = w.seek(2);
+      const truncate = w.truncate(6);
+      log("order promises " + String(typeof seek.then === "function") + " " + String(typeof truncate.then === "function"));
+      first.then(() => seek).then(() => truncate).then(() => w.write("XY")).then(() => w.close());
+    });
+  }).then(() => log("order wrote")).catch((e: any) => fail("order err", e));
+});
+
+document.getElementById("fail")!.addEventListener("click", () => {
+  showSaveFilePicker({ suggestedName: "fail.txt" }).then((handle: any) => {
+    return handle.createWritable().then((w: any) => {
+      const writer = w.getWriter();
+      const closed = writer.closed.then(() => log("closed resolved"))
+        .catch(() => log("closed rejected"));
+      return w.write("x").then(() => w.close()).catch(() => log("close err")).then(() => closed);
+    });
+  }).catch((e: any) => fail("fail err", e));
+});
+
+document.getElementById("swap")!.addEventListener("click", () => {
+  showOpenFilePicker().then((handles: any[]) => handles[0].getFile()).then((file: any) => {
+    log("swap got");
+    return new Promise<void>((resolve) => setTimeout(resolve, 300)).then(() => file.text());
+  }).then((text: any) => log("swap text " + text))
+    .catch((e: Error) => log("swap err " + e.message.split(":")[0]));
 });
 
 document.getElementById("special")!.addEventListener("click", () => {
@@ -172,6 +207,22 @@ const folder = join(fixtures, "folder");
 mkdirSync(folder, { recursive: true });
 writeFileSync(join(folder, "one.txt"), "one body");
 
+function runWithSwap(program: string, env: Record<string, string>, marker: string, swap: () => void, ms: number): Promise<{ lines: string[]; timedOut: boolean }> {
+  return new Promise((resolve) => {
+    const child = spawn(program, [], { env: { ...process.env, NATIVE_STEPS: "click #swap | wait 1200", ...env } });
+    let out = "", swapped = false, timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, ms);
+    child.stdout.on("data", (d: any) => {
+      out += String(d);
+      if (!swapped && out.indexOf(marker) >= 0) { swapped = true; swap(); }
+    });
+    child.on("close", () => {
+      clearTimeout(timer);
+      resolve({ lines: out.split("\n").slice(0, -1), timedOut });
+    });
+  });
+}
+
 function run(steps: string, env: Record<string, string> = {}): string[] {
   const r = spawnSync(exe, [], { encoding: "utf8", env: { ...process.env, NATIVE_STEPS: steps, ...env } });
   if (r.status !== 0) throw new Error(`run failed\n${r.stderr}`);
@@ -252,6 +303,43 @@ if (linkMade) {
     existsSync(hijack) && readFileSync(hijack, "utf8") === "mode bytes",
     existsSync(hijack) ? JSON.stringify(readFileSync(hijack, "utf8")) : "no file");
 }
+
+// A file swapped for a link between getFile() and a later read is a NotReadableError, not the
+// link's target.
+{
+  const path = join(fixtures, "swap.txt");
+  writeFileSync(path, "before");
+  const secret = join(fixtures, "swap-secret.txt");
+  writeFileSync(secret, "secret");
+  const moved = join(fixtures, "swap-real.txt");
+  const runSwap = await runWithSwap(exe, { NATIVE_PICKER_FILES: path }, "swap got", () => {
+    try { renameSync(path, moved); } catch {}
+    try { symlinkSync(secret, path); } catch {}
+  }, 8000);
+  const joined = runSwap.lines.join("\n");
+  for (const line of runSwap.lines) console.log(`     got ${line}`);
+  check("a file swapped after getFile is NotReadableError",
+    joined.indexOf("swap err NotReadableError") >= 0 && joined.indexOf("secret") < 0, joined);
+  try { unlinkSync(path); } catch {}
+  try { renameSync(moved, path); } catch {}
+}
+
+const orderOut = join(fixtures, "order.txt");
+const orderRun = body(run("click #order | wait 400", { NATIVE_PICKER_FILES: orderOut }));
+for (const line of orderRun) console.log(`     got ${line}`);
+const orderText = orderRun.join("\n");
+check("seek and truncate return promises after queued writes",
+  orderText.indexOf("order promises true true") >= 0 && existsSync(orderOut) &&
+  orderText.indexOf("order wrote") >= 0, orderText);
+check("a queued seek and truncate apply in order",
+  existsSync(orderOut) && readFileSync(orderOut, "latin1") === "12XY\u0000\u0000",
+  existsSync(orderOut) ? JSON.stringify(readFileSync(orderOut, "latin1")) : "no file");
+
+const failOut = join(fixtures, "missing-dir", "fail.txt");
+const failRun = body(run("click #fail | wait 400", { NATIVE_PICKER_FILES: failOut }));
+for (const line of failRun) console.log(`     got ${line}`);
+check("writer.closed rejects when saving fails", failRun.join("\n").indexOf("closed rejected") >= 0,
+  failRun.join("\n"));
 
 const directory = body(run("click #dir | wait 400", { NATIVE_PICKER_FILES: folder }));
 for (const line of directory) console.log(`     got ${line}`);
