@@ -40,7 +40,9 @@ import {
   hostCanvasSetLineJoin, hostCanvasSetLineDash, hostCanvasSave, hostCanvasRestore, hostCanvasClip,
   hostCanvasDraw, hostMeasureText, hostCanvasSetFont, hostCanvasFillText, hostCanvasStrokeText,
   hostCanvasSetAlpha, hostCanvasSetComposite, hostCanvasDrawCanvas, hostCanvasSvgFilter,
+  hostCanvasFillTile,
 } from "./host.ts";
+import { createContext, type CanvasRenderingContext2D as NativeCanvasContext } from "./canvas.ts";
 import { svgDetach } from "./svg-detach.ts";
 import type { Element, Node } from "./dom.ts";
 import {
@@ -392,10 +394,21 @@ function patternFor(el: Element, vw: number, vh: number): SvgPatternTile | null 
   };
 }
 
+// One scratch canvas for pattern cells: a pattern fill renders its tile once at the pattern's
+// device resolution and the host repeats that bitmap. A pattern nested inside another pattern's
+// content falls back to drawing tiles, since the cell canvas is in use.
+let patternCell: { ctx: NativeCanvasContext; w: number; h: number } | null = null;
+let patternCellBusy = false;
+// A cell larger than this (in device pixels) falls back to drawing its tiles: at that size
+// rendering the cell once costs more than the repeats it saves.
+const PATTERN_CELL_MAX = 4 * 1024 * 1024;
+const patternTileOn = (process.env.NATIVE_PATTERN_TILE ?? "") !== "0";
+
 /**
- * Fills the path in `canvas` with a pattern: the tile drawn again at every repeat across the
- * shape, each copy of the content clipped to its tile. `bbox` is the shape's bounding box in user
- * space and `m` the transform from there into the canvas.
+ * Fills the path in `canvas` with a pattern: the tile rendered once and repeated as an image, or,
+ * where the host has no tiled fill, drawn again at every repeat with each copy clipped to its
+ * tile. `bbox` is the shape's bounding box in user space and `m` the transform from there into
+ * the canvas.
  */
 function drawPatternFill(canvas: number, pat: SvgPatternTile, bbox: number[], m: number[],
   alpha: number, rule: number, vw: number, vh: number, depth: number): void {
@@ -423,6 +436,63 @@ function drawPatternFill(canvas: number, pat: SvgPatternTile, bbox: number[], m:
     : pat.viewBox === null ? IDENTITY : viewMatrix(pat.viewBox, pat.w, pat.h, pat.par[0], pat.par[1]);
   const base = mul(m, toUser);
   const tilePath = rectPath(0, 0, pat.w, pat.h, 0, 0);
+  if (patternTileOn && !patternCellBusy) {
+    // The tile in device pixels. The cell is only used when the tile grid is axis aligned and its
+    // device size is a whole number of pixels: then its bitmap maps one pixel to one pixel when
+    // the host repeats it, and the drawing is the same as drawing every tile. A rotated, skewed
+    // or fractional grid keeps the per-tile path, where the content is rasterised in place.
+    const sx = Math.hypot(base[0], base[1]);
+    const sy = Math.hypot(base[2], base[3]);
+    const tileW = pat.w * sx, tileH = pat.h * sy;
+    const axis = Math.abs(base[1]) <= 1e-9 * sx && Math.abs(base[2]) <= 1e-9 * sy;
+    const whole = Math.abs(tileW - Math.round(tileW)) < 1e-6 && Math.abs(tileH - Math.round(tileH)) < 1e-6;
+    const cellW = Math.round(tileW), cellH = Math.round(tileH);
+    if (axis && whole && cellW > 0 && cellH > 0 && cellW * cellH <= PATTERN_CELL_MAX) {
+      patternCellBusy = true;
+      try {
+        let cell = patternCell;
+        if (cell === null) {
+          cell = { ctx: createContext(cellW, cellH), w: cellW, h: cellH };
+          patternCell = cell;
+        } else if (cell.w !== cellW || cell.h !== cellH) {
+          cell.ctx.resize(cellW, cellH);
+          cell.w = cellW;
+          cell.h = cellH;
+        } else {
+          hostCanvasSetTransform(cell.ctx.hostId, 1, 0, 0, 1, 0, 0);
+          hostCanvasClearRect(cell.ctx.hostId, 0, 0, cellW, cellH);
+        }
+        // The content into the cell: the tile's own space, scaled to the cell's pixels. The
+        // tile's corner reaches the pattern space through the fill matrix, not here.
+        const cellM = mul([cellW / pat.w, 0, 0, cellH / pat.h, 0, 0], content);
+        // The cell is the bitmap the content paints into, so a filter inside the cell clamps its
+        // region to the cell's pixels, not to the root SVG's.
+        targetWs.push(cellW);
+        targetHs.push(cellH);
+        try {
+          drawChildren(pat.content, cell.ctx.hostId, cellM, vw, vh, alpha, null, depth + 1, []);
+        } finally {
+          targetWs.pop();
+          targetHs.pop();
+        }
+        const tileM = mul(base, [1, 0, 0, 1, pat.x, pat.y]);
+        // The tiles cover the grid around the shape's bounds, as drawing every tile does; the
+        // fill is clipped to that grid, and the canvas's own clip applies as well.
+        hostCanvasSave(canvas);
+        hostCanvasSetTransform(canvas, tileM[0], tileM[1], tileM[2], tileM[3], tileM[4], tileM[5]);
+        hostCanvasBeginPath(canvas);
+        sinkId = canvas;
+        emitPath(rectPath(i0 * pat.w, j0 * pat.h, (i1 - i0) * pat.w, (j1 - j0) * pat.h, 0, 0), sink);
+        hostCanvasClip(canvas, 0);
+        const filled = hostCanvasFillTile(canvas, cell.ctx.hostId, tileM[0], tileM[1], tileM[2], tileM[3],
+          tileM[4], tileM[5], pat.w, pat.h, rule);
+        hostCanvasRestore(canvas);
+        if (filled !== 0) return;
+      } finally {
+        patternCellBusy = false;
+      }
+    }
+  }
   for (let j = j0; j < j1; j++) {
     for (let i = i0; i < i1; i++) {
       const tile = mul(base, [1, 0, 0, 1, pat.x + i * pat.w, pat.y + j * pat.h]);
@@ -509,6 +579,56 @@ function filterTarget(el: Element): Element | null {
   return ref.startsWith("#") ? filterById(ref) : null;
 }
 
+/** The attributes a shape's path is built from, so a cached path is only reused while they and
+ *  the viewBox stay as they were. */
+const SHAPE_ATTRS: { [name: string]: ReadonlyArray<string> } = {
+  rect: ["x", "y", "width", "height", "rx", "ry"],
+  circle: ["cx", "cy", "r"],
+  ellipse: ["cx", "cy", "rx", "ry"],
+  line: ["x1", "y1", "x2", "y2"],
+  polyline: ["points"],
+  polygon: ["points"],
+  path: ["d"],
+};
+
+interface ShapeEntry {
+  key: string;
+  ops: number[];
+  box: number[] | null;
+}
+
+const shapeCache = new WeakMap<Element, ShapeEntry>();
+
+/** A shape's path, parsed once per set of attributes and viewBox. A shape that is drawn every
+ *  frame would otherwise be parsed on each of the walks that ask for it: its changed box, the
+ *  cull test, the stroke and fill, and each paint server that measures it. */
+function shapeOf(el: Element, name: string, vw: number, vh: number): number[] {
+  const attrs = SHAPE_ATTRS[name];
+  if (attrs === undefined) return [];
+  let key = name;
+  for (const a of attrs) {
+    const v = el.getAttribute(a);
+    // An attribute that is present and empty is not the same as one that is absent: an empty
+    // rx or ry is auto, and the path builder tells the two apart.
+    key += "\u0000" + (v === null ? "\u0001" : v);
+  }
+  key += "\u0000" + vw + "\u0000" + vh;
+  const hit = shapeCache.get(el);
+  if (hit !== undefined && hit.key === key) return hit.ops;
+  const ops = shapePath(name, (attr) => el.getAttribute(attr), vw, vh);
+  shapeCache.set(el, { key, ops, box: null });
+  return ops;
+}
+
+/** A shape's path bounding box, kept beside the path it came from. */
+function boxOf(el: Element, name: string, vw: number, vh: number): number[] {
+  const ops = shapeOf(el, name, vw, vh);
+  const hit = shapeCache.get(el);
+  if (hit === undefined) return bboxOf(ops);
+  if (hit.box === null) hit.box = bboxOf(ops);
+  return hit.box;
+}
+
 /** An element's bounds in its own user space, the box a filter region measures in. */
 function filterBBox(node: Element, name: string, vw: number, vh: number): number[] {
   if (name === "text") return textBBox(node, vw, vh);
@@ -518,7 +638,7 @@ function filterBBox(node: Element, name: string, vw: number, vh: number): number
     // region: the viewport stands in, so the filter paints something rather than nothing.
     return box[2] > 0 && box[3] > 0 ? box : [0, 0, vw, vh];
   }
-  return bboxOf(shapePath(name, (attr) => node.getAttribute(attr), vw, vh));
+  return boxOf(node, name, vw, vh);
 }
 
 /** A user-space rect after a transform, as the box that holds every corner. */
@@ -565,7 +685,7 @@ function contentPaintBBox(el: Node, vw: number, vh: number): number[] {
       add(transformBoxRect(textBBox(e, vw, vh), m2));
       return;
     }
-    const ops = shapePath(name, (attr) => e.getAttribute(attr), vw, vh);
+    const ops = shapeOf(e, name, vw, vh);
     if (ops.length > 0) add(bboxOf(transformOps(ops, m2)));
   };
   for (const kid of el.kids) walk(kid, [1, 0, 0, 1, 0, 0]);
@@ -687,7 +807,7 @@ function transformOriginBox(el: Element, vw: number, vh: number): number[] {
   } else if (name === "g" || name === "a" || name === "svg" || name === "use") {
     box = contentBBox(el, vw, vh);
   } else {
-    box = bboxOf(shapePath(name, (attr) => el.getAttribute(attr), vw, vh));
+    box = boxOf(el, name, vw, vh);
   }
   if (tb === P.TB_STROKE_BOX || tb === P.TB_BORDER_BOX) {
     const w = strokeWidth(el.sv[P.P_STROKE_WIDTH], el.su[P.P_STROKE_WIDTH], vw, vh);
@@ -721,7 +841,7 @@ function resolveClip(target: Element, base: number[], bbox: number[] | null, vw:
       for (const kid of el.kids) walk(kid, m2);
       return;
     }
-    const ops = shapePath(name, (attr) => el.getAttribute(attr), vw, vh);
+    const ops = shapeOf(el, name, vw, vh);
     if (ops.length > 0) parts.push({ m: m2, ops });
   };
   for (const kid of target.kids) walk(kid, root);
@@ -742,7 +862,7 @@ function contentBBox(el: Node, vw: number, vh: number): number[] {
       for (const kid of e.kids) walk(kid, m2);
       return;
     }
-    const ops = shapePath(name, (attr) => e.getAttribute(attr), vw, vh);
+    const ops = shapeOf(e, name, vw, vh);
     if (ops.length === 0) return;
     const box = bboxOf(transformOps(ops, m2));
     if (box[0] < x0) x0 = box[0];
@@ -768,7 +888,7 @@ function withClips(node: Element, m: number[], vw: number, vh: number, clips: Cl
       const name = svgName(node);
       const bbox = name === "g" || name === "a" || name === "svg" || name === "use"
         ? contentBBox(node, vw, vh)
-        : bboxOf(shapePath(name, (attr) => node.getAttribute(attr), vw, vh));
+        : boxOf(node, name, vw, vh);
       list = clips.slice();
       list.push(resolveClip(target, m, bbox, vw, vh));
     }
@@ -924,7 +1044,7 @@ function svgShapeBox(el: Element, ref: number, vw: number, vh: number): number[]
   } else if (name === "g" || name === "a" || name === "svg" || name === "use") {
     box = contentBBox(el, vw, vh);
   } else {
-    box = bboxOf(shapePath(name, (attr) => el.getAttribute(attr), vw, vh));
+    box = boxOf(el, name, vw, vh);
   }
   // An SVG element has no border box: its used value is the stroke box, the object bounding box
   // grown by half the stroke. Every other box a shape names is the object bounding box.
@@ -1281,6 +1401,11 @@ function releaseLayer(): void {
   targetHs.pop();
   const held = layerBytes[at];
   layerActiveBytes -= held === undefined ? 0 : held;
+  // A nested layer is done with the frame once its result is composited, so its bitmap goes back
+  // instead of staying pooled: the peak is one capture rect rather than one per nesting level.
+  // The outermost layer stays pooled, since it is the one a filtered element draws into every
+  // frame and reusing it saves the resize.
+  if (at > 0) releaseLayerCanvas(at);
 }
 
 /**
@@ -1431,7 +1556,7 @@ function drawElement(node: Element, name: string, id: number, m2: number[], vw: 
     drawText(node, id, m2, vw, vh, a, inh, inner);
     return;
   }
-  const ops = shapePath(name, (attr) => node.getAttribute(attr), vw, vh);
+  const ops = shapeOf(node, name, vw, vh);
   if (ops.length === 0) return;
   let fill: number, stroke: number, width: number, rule: number;
   let fillOpacity: number, strokeOpacity: number, cap: number, join: number;
@@ -1481,10 +1606,10 @@ function drawElement(node: Element, name: string, id: number, m2: number[], vw: 
       const target = url === null || ids === null ? undefined : ids.get(url);
       if (target !== undefined && paintLookup.kind(url as string) === 2) {
         const pat = patternFor(target, vw, vh);
-        if (pat !== null) drawPatternFill(id, pat, bboxOf(ops), m2, a * fillOpacity, rule, vw, vh, depth);
+        if (pat !== null) drawPatternFill(id, pat, boxOf(node, name, vw, vh), m2, a * fillOpacity, rule, vw, vh, depth);
       } else {
         const g = resolveGradient(fill, paintLookup, vw, vh);
-        if (g !== null) drawGradient(id, g, bboxOf(ops), m2, a * fillOpacity, false, rule);
+        if (g !== null) drawGradient(id, g, boxOf(node, name, vw, vh), m2, a * fillOpacity, false, rule);
       }
     } else {
       hostCanvasSetFillColor(id, withAlpha(fill, a * fillOpacity));
@@ -1494,7 +1619,7 @@ function drawElement(node: Element, name: string, id: number, m2: number[], vw: 
   if (hasStroke) {
     if (isPaintUrl(stroke)) {
       const g = resolveGradient(stroke, paintLookup, vw, vh);
-      if (g !== null && drawGradient(id, g, bboxOf(ops), m2, a * strokeOpacity, true, rule)) {
+      if (g !== null && drawGradient(id, g, boxOf(node, name, vw, vh), m2, a * strokeOpacity, true, rule)) {
         hostCanvasSetLineWidth(id, width);
         hostCanvasSetLineCap(id, cap);
         hostCanvasSetLineJoin(id, join);

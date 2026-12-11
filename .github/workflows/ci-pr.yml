@@ -1,0 +1,489 @@
+# The pull-request tier: the checks every change runs, the unit tests and WPT directories its diff
+# reaches, and the examples it can affect. It uses Linux runners, plus one Windows runner when the
+# change reaches the Windows GPU backend, and is the required check `ci-pr` on the protected
+# branches.
+#
+# The plan job reads its selectors from the base branch, so a pull request cannot widen its own
+# exemptions. A stacked pull request whose base is another feature branch runs `checks` only until
+# it is retargeted. A docs-only change builds the docs and leaves the code lanes off.
+name: ci-pr
+
+on:
+  pull_request:
+    branches: [canary]
+    types: [opened, synchronize, reopened, labeled]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  # One group per pull request: a newer commit cancels the older run of the same PR only.
+  group: ci-pr-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      run_docs_build: ${{ steps.plan.outputs.run_docs_build }}
+      unit_matrix: ${{ steps.plan.outputs.unit_matrix }}
+      wpt_dirs: ${{ steps.plan.outputs.wpt_dirs }}
+      wpt_matrix: ${{ steps.plan.outputs.wpt_matrix }}
+      wpt_smoke: ${{ steps.plan.outputs.wpt_smoke }}
+      example_matrix: ${{ steps.plan.outputs.example_matrix }}
+      run_examples: ${{ steps.plan.outputs.run_examples }}
+      unit_any: ${{ steps.lanes.outputs.unit }}
+      wpt_any: ${{ steps.lanes.outputs.wpt }}
+      examples_any: ${{ steps.lanes.outputs.examples }}
+      run_windows_gpu: ${{ steps.plan.outputs.run_windows_gpu }}
+      merge_base: ${{ steps.diff.outputs.merge_base }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Work out the change's own files
+        id: diff
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          git fetch --no-tags origin "$BASE_REF"
+          if git rev-parse -q --verify HEAD^2 >/dev/null; then PR_HEAD=HEAD^2; else PR_HEAD=HEAD; fi
+          MERGE_BASE=$(git merge-base "origin/$BASE_REF" "$PR_HEAD")
+          git diff --name-only "$MERGE_BASE" "$PR_HEAD" > "$RUNNER_TEMP/changed.txt"
+          echo "merge_base=$MERGE_BASE" >> "$GITHUB_OUTPUT"
+      # The selectors come from the base branch. A pull request that edits scripts/ci cannot change
+      # what it is allowed to skip; its own checkout stays for the tests it adds.
+      - name: Take the selectors from the base branch
+        id: selectors
+        if: github.event.pull_request.base.ref != 'main'
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          if git checkout "origin/$BASE_REF" -- scripts/ci 2>/dev/null; then
+            echo "source=base" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::the base branch has no scripts/ci; using this pull request's selectors with the full set"
+            echo "source=pr" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Decide what the pull request runs
+        id: plan
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          SELECTORS: ${{ steps.selectors.outputs.source }}
+        run: |
+          if [ "$BASE_REF" = main ]; then
+            echo "mode=skip" >> "$GITHUB_OUTPUT"
+            echo "::notice::this pull request targets main, which the tiered workflows do not cover"
+            exit 0
+          fi
+          if [ "$SELECTORS" = pr ]; then LABELS="$LABELS,ci:full"; fi
+          args=(--changed "$RUNNER_TEMP/changed.txt" --github-output "$GITHUB_OUTPUT" --label "$LABELS")
+          if [ "$BASE_REF" != next ] && [ "$BASE_REF" != canary ] && [ "$HEAD_REPO" = "$GITHUB_REPOSITORY" ]; then
+            args+=(--deferred-stack)
+          fi
+          node scripts/ci/select-pr.mjs "${args[@]}"
+      - name: Note which lanes the plan turned on
+        id: lanes
+        env:
+          UNIT: ${{ steps.plan.outputs.unit_matrix }}
+          WPT: ${{ steps.plan.outputs.wpt_matrix }}
+          EXAMPLES: ${{ steps.plan.outputs.example_matrix }}
+        run: |
+          echo "unit=$(node -p 'JSON.parse(process.env.UNIT || "[]").length > 0')" >> "$GITHUB_OUTPUT"
+          echo "wpt=$(node -p 'JSON.parse(process.env.WPT || "[]").length > 0')" >> "$GITHUB_OUTPUT"
+          echo "examples=$(node -p 'JSON.parse(process.env.EXAMPLES || "[]").length > 0')" >> "$GITHUB_OUTPUT"
+
+  checks:
+    needs: plan
+    if: needs.plan.outputs.mode != 'skip'
+    runs-on: ubuntu-24.04
+    # The pure-Node and C suite is the long step: across the last 16 pull request runs the job
+    # ran 8.1 minutes at its fastest and 12.9 at its longest, and runs cut at the old
+    # ten-minute cap were still working. Twenty minutes is half again the 12.9-minute run.
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full depth fetched every origin branch, history this job never reads: the coverage
+          # check below fetches the two commits it compares. One shallow ref leaves the tests
+          # and builds unchanged.
+          fetch-depth: 1
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install the host's build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang lld pkg-config \
+            libcairo2-dev libfreetype-dev libfontconfig-dev libharfbuzz-dev \
+            libpng-dev libjpeg-dev libgif-dev libdbus-1-dev libasound2-dev \
+            libegl-dev libgl-dev libgl1-mesa-dri libsqlite3-dev fonts-dejavu-core \
+            libxcb1 libxcb-randr0 libxkbcommon-x11-0 \
+            libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers
+          sudo apt-get clean
+      - name: Check the committed shader headers
+        # The compositor's one Slang source is compiled offline into the committed MSL, SPIR-V and
+        # DXIL headers. This recompiles it with the pinned tools, validates the SPIR-V
+        # (spirv-val + std430 offsets against gpu_types.h) and the committed DXIL (dxv), and fails
+        # when a source edit was not regenerated. The tools are build-time only: no user ships them.
+        run: |
+          set -euo pipefail
+          # SPIR-V Tools is pinned rather than taken from the runner's apt: spirv-opt's output
+          # must match the committed module byte for byte, and the distro package differs.
+          curl -L -sS -o "$RUNNER_TEMP/spirv-tools.deb" \
+            http://archive.ubuntu.com/ubuntu/pool/universe/s/spirv-tools/spirv-tools_2026.1-1_amd64.deb
+          echo "24e972ed4f2e92ada6f64b32ff40550fda02038385656736af871ca3dcb2b867  $RUNNER_TEMP/spirv-tools.deb" | sha256sum -c -
+          dpkg-deb -x "$RUNNER_TEMP/spirv-tools.deb" "$RUNNER_TEMP/spirv"
+          curl -L -sS -o "$RUNNER_TEMP/slang.tar.gz" \
+            https://github.com/shader-slang/slang/releases/download/v2026.23.1/slang-2026.23.1-linux-x86_64-glibc-2.28.tar.gz
+          echo "1027518f8cb6930142f5dd6323bb22151c6cf0faa24dd0cd83c80f3ee8522f42  $RUNNER_TEMP/slang.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/slang.tar.gz" -C "$RUNNER_TEMP"
+          curl -L -sS -o "$RUNNER_TEMP/dxc.tar.gz" \
+            https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/linux_dxc_2026_11_25.x86_x64.tar.gz
+          echo "71ee050836a94a9086dd8dfae37c7aa82e7bec55743f4601c3c38d6fb648f005  $RUNNER_TEMP/dxc.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/dxc"
+          tar -xzf "$RUNNER_TEMP/dxc.tar.gz" -C "$RUNNER_TEMP/dxc"
+          node scripts/compile-shaders.ts --check \
+            --slangc "$RUNNER_TEMP/bin/slangc" \
+            --spirv-opt "$RUNNER_TEMP/spirv/usr/bin/spirv-opt" \
+            --spirv-val "$RUNNER_TEMP/spirv/usr/bin/spirv-val" \
+            --dxc-path "$RUNNER_TEMP/dxc/lib" \
+            --dxv "$RUNNER_TEMP/dxc/bin/dxv"
+      - run: pnpm install --frozen-lockfile
+      - name: Check example coverage
+        working-directory: packages/cli
+        env:
+          MERGE_BASE: ${{ needs.plan.outputs.merge_base }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          # The plan computed the merge base against the base branch. Fetch just that commit and
+          # the pull request head, each at depth one: the shallow checkout above has neither the
+          # base branch's history nor the head's, and the check only needs the two trees.
+          git fetch --no-tags --depth=1 origin "$MERGE_BASE"
+          git fetch --no-tags --depth=1 origin "refs/pull/$PR_NUMBER/head:refs/remotes/pull/head"
+          git diff --name-only "$MERGE_BASE" refs/remotes/pull/head > "$RUNNER_TEMP/changed.txt"
+          node scripts/example-coverage.ts --base "$MERGE_BASE" --changed "$RUNNER_TEMP/changed.txt"
+      - run: pnpm turbo run typecheck
+      - run: pnpm turbo run lint
+      - name: Build the CLI
+        run: pnpm turbo run build --filter=@native-sdk/cli
+      - name: Build the docs
+        if: needs.plan.outputs.run_docs_build == 'true'
+        run: pnpm turbo run build --filter=@native-sdk/docs
+      - name: Run the pure-Node and C tests
+        working-directory: packages/cli
+        run: node tests/suite.ts --fast
+
+  unit-compiled:
+    needs: plan
+    if: (needs.plan.outputs.mode == 'pr' || needs.plan.outputs.mode == 'full') && needs.plan.outputs.unit_any == 'true'
+    runs-on: ubuntu-24.04
+    # The slowest shards compile twelve test files. Across the last 16 pull request runs the
+    # shards that finished took 1.0-21.1 minutes, and shards cut at the twenty-five-minute cap
+    # were still compiling. Thirty-five minutes is half again the 21.1-minute shard. The plan
+    # shards by recorded duration (scripts/ci/unit-durations.json) so a shard with a long test
+    # gets fewer of them, and a large pull request gets an extra shard before a shard overruns.
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.unit_matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install the host's build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang lld pkg-config libcairo2-dev libfreetype-dev \
+            libfontconfig-dev libharfbuzz-dev libpng-dev libjpeg-dev libgif-dev \
+            libdbus-1-dev libasound2-dev libegl-dev libgl-dev libgl1-mesa-dri libsqlite3-dev fonts-dejavu-core \
+            libxcb1 libxcb-randr0 libxkbcommon-x11-0
+          sudo apt-get clean
+      - run: pnpm install --frozen-lockfile
+      - name: Read the compiler version
+        id: scriptc
+        working-directory: packages/cli
+        run: echo "version=$(node -p 'require("./node_modules/scriptc/package.json").version')" >> "$GITHUB_OUTPUT"
+      - name: Restore the compiler's object cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/scriptc-cache
+          key: scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}
+          restore-keys: |
+            scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}-
+      - name: Run this shard's compiled tests
+        working-directory: packages/cli
+        env:
+          NATIVE_TEST_DEV: "1"
+          SCRIPTC_CACHE_DIR: ${{ runner.temp }}/scriptc-cache
+          SCRIPTC_LANES: "4"
+          TESTS: ${{ matrix.tests }}
+        run: node tests/scratch.ts node tests/suite.ts $TESTS
+
+  wpt-focused:
+    needs: plan
+    if: (needs.plan.outputs.mode == 'pr' || needs.plan.outputs.mode == 'full') && needs.plan.outputs.wpt_any == 'true'
+    runs-on: ubuntu-24.04
+    # Across the last 16 pull request runs the shards that finished took 15.3-27.0 minutes
+    # (median 21.4, p90 24.1), while shards cut at the thirty-minute cap had not finished.
+    # Forty-five minutes is half again the thirty-minute cap and leaves the slowest observed
+    # shard room. The cap still bounds the lane: a timeout cancels it and fails ci-pr.
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.wpt_matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install the host's build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang lld pkg-config \
+            libcairo2-dev libfreetype-dev libfontconfig-dev libharfbuzz-dev \
+            libpng-dev libjpeg-dev libgif-dev libdbus-1-dev libasound2-dev \
+            libegl-dev libgl-dev libgl1-mesa-dri libsqlite3-dev fonts-dejavu-core \
+            libxcb1 libxcb-randr0 libxkbcommon-x11-0
+          sudo apt-get clean
+      - run: pnpm install --frozen-lockfile
+      - name: Restore the WPT checkout
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/native/wpt
+          key: wpt-checkout-${{ hashFiles('packages/cli/compiler/wpt-pin.ts', 'packages/cli/compiler/wpt.ts') }}
+      - name: Fetch the pinned WPT
+        working-directory: packages/cli
+        run: node compiler/cli.ts wpt fetch
+      - name: Read the compiler version
+        id: scriptc
+        working-directory: packages/cli
+        run: echo "version=$(node -p 'require("./node_modules/scriptc/package.json").version')" >> "$GITHUB_OUTPUT"
+      - name: Restore the compiler's object cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/scriptc-cache
+          key: scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}
+          restore-keys: |
+            scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}-
+      # The gate and its helpers come from the base branch, as the plan's selection does: a pull
+      # request that edits scripts/ci cannot change what checks it. A file the pull request adds
+      # under scripts/ci is left in place, so a helper it needs still runs. Workflow edits are not
+      # covered by this: pull-request workflows run from the merge ref, so .github/workflows stays
+      # protected only by review, CODEOWNERS or fork-workflow approval.
+      - name: Take the gate and its helpers from the base branch
+        if: github.event.pull_request.base.ref != 'main'
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          git fetch --no-tags --depth=1 origin "refs/heads/$BASE_REF:refs/remotes/origin/$BASE_REF"
+          git checkout "origin/$BASE_REF" -- scripts/ci
+      - name: Fetch the latest WPT baselines
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/wpt-baseline"
+          node scripts/ci/wpt-baseline.mjs --repo "$GITHUB_REPOSITORY" --branch next \
+            --workflow ci-next.yml --prefix wpt-results-linux --name wpt-results-linux.json \
+            --out "$RUNNER_TEMP/wpt-baseline"
+          node scripts/ci/wpt-baseline.mjs --repo "$GITHUB_REPOSITORY" --branch next \
+            --workflow ci-next.yml --prefix wpt-chrome-baseline --out "$RUNNER_TEMP/wpt-baseline" --optional
+      - name: Run this shard of WPT
+        working-directory: packages/cli
+        env:
+          WPT_DIRS: ${{ needs.plan.outputs.wpt_dirs }}
+          WPT_SMOKE: ${{ needs.plan.outputs.wpt_smoke }}
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+          SCRIPTC_CACHE_DIR: ${{ runner.temp }}/scriptc-cache
+          SCRIPTC_LANES: "4"
+        run: |
+          args=($WPT_DIRS --shard "$SHARD" --batch 10 --jobs 2 --out "$RUNNER_TEMP/wpt-${{ matrix.shard }}.json")
+          [ -n "$WPT_SMOKE" ] && args+=(--smoke "$WPT_SMOKE")
+          node compiler/cli.ts wpt run "${args[@]}"
+      - name: Check the WPT result
+        working-directory: packages/cli
+        env:
+          NATIVE_BASELINE: ${{ runner.temp }}/wpt-baseline/wpt-results-linux.json
+        run: |
+          baseline=()
+          [ -f "$NATIVE_BASELINE" ] && baseline+=(--native-baseline "$NATIVE_BASELINE")
+          CHROME_BASELINE=$(ls "$RUNNER_TEMP"/wpt-baseline/wpt-chrome-baseline*.json 2>/dev/null | head -1 || true)
+          [ -n "$CHROME_BASELINE" ] && baseline+=(--chrome-baseline "$CHROME_BASELINE")
+          node ../../scripts/ci/wpt-gate.mjs --results "$RUNNER_TEMP/wpt-${{ matrix.shard }}.json" \
+            "${baseline[@]}" --summary "$GITHUB_STEP_SUMMARY"
+
+  # The Windows GPU backend: a Zig cross-compile of the Win32 host and every compositor source on
+  # Linux, and the D3D12 device/swap-chain smoke test on a Windows runner, where the device falls
+  # back to Microsoft WARP. The plan turns both on only for a change that reaches the backend or
+  # its build, so ordinary changes pay nothing for them.
+  windows-gpu-cross:
+    needs: plan
+    if: needs.plan.outputs.run_windows_gpu == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - name: Install Zig 0.17.1
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/zig.tar.xz" https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
+          echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+      - name: Cross-compile the Windows host and its compositor backends
+        working-directory: packages/cli
+        run: node scripts/check-windows-host.ts
+
+  windows-gpu-warp:
+    needs: plan
+    if: needs.plan.outputs.run_windows_gpu == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      # The hosted runner has no GPU: ask for WARP explicitly so the lane tests the same device
+      # the design's headless CI uses, whatever adapters the runner enumerates.
+      NATIVE_GPU_WARP: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - name: Install Zig 0.17.1
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $zip = Join-Path $env:RUNNER_TEMP "zig.zip"
+          curl.exe -fsSLo $zip https://ziglang.org/download/0.17.1/zig-x86_64-windows-0.17.1.zip
+          $hash = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne "b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e") {
+            throw "zig archive sha256 mismatch: $hash"
+          }
+          Expand-Archive -Path $zip -DestinationPath $env:RUNNER_TEMP
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $env:RUNNER_TEMP "zig-x86_64-windows-0.17.1")
+      - name: Run the D3D12 device and swap-chain smoke test
+        working-directory: packages/cli
+        run: node tests/gpu-d3d12-smoke.ts
+
+  pr-examples-smoke:
+    needs: plan
+    if: needs.plan.outputs.examples_any == 'true'
+    runs-on: ubuntu-24.04
+    # One example per shard, built from cold in release mode. Shards that completed ran 9.0
+    # minutes at their fastest and 34.2 at their longest across the last 16 pull request runs,
+    # and a shard cut at the thirty-five-minute cap had not finished. Fifty minutes is about
+    # half again the 34.2-minute shard.
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.example_matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Make room for the example builds
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/.ghcup /usr/share/swift
+          df -h /
+      - name: Install the host's build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang lld pkg-config \
+            libcairo2-dev libfreetype-dev libfontconfig-dev libharfbuzz-dev \
+            libpng-dev libjpeg-dev libgif-dev libdbus-1-dev libasound2-dev \
+            libegl-dev libgl-dev libgl1-mesa-dri libsqlite3-dev fonts-dejavu-core \
+            libxcb1 libxcb-randr0 libxkbcommon-x11-0 ffmpeg
+          sudo apt-get clean
+      - name: Restore the FFmpeg the Linux host decodes video with
+        id: ffmpeg-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: packages/cli/host/ffmpeg/prefix
+          key: ffmpeg-linux-x64-${{ hashFiles('packages/cli/host/ffmpeg/build.sh') }}
+      - name: Build the FFmpeg the Linux host decodes video with
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        working-directory: packages/cli
+        run: sh ./host/ffmpeg/build.sh
+      - name: Drop the FFmpeg build tree
+        run: rm -rf packages/cli/host/ffmpeg/build packages/cli/host/ffmpeg/src
+      - run: pnpm install --frozen-lockfile
+      - name: Read the compiler version
+        id: scriptc
+        working-directory: packages/cli
+        run: echo "version=$(node -p 'require("./node_modules/scriptc/package.json").version')" >> "$GITHUB_OUTPUT"
+      - name: Restore the compiler's object cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/scriptc-cache
+          key: scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}
+          restore-keys: |
+            scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}-
+      - name: Build and run this shard's examples
+        working-directory: packages/cli
+        env:
+          NATIVE_NO_CACHE: "1"
+          SCRIPTC_CACHE_DIR: ${{ runner.temp }}/scriptc-cache
+          SCRIPTC_LANES: "4"
+          EXAMPLES: ${{ matrix.examples }}
+        run: node tests/scratch.ts node tests/examples.ts $EXAMPLES
+
+  ci-pr:
+    name: ci-pr
+    needs: [plan, checks, unit-compiled, wpt-focused, pr-examples-smoke, windows-gpu-cross, windows-gpu-warp]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every lane the plan turned on passed
+        env:
+          MODE: ${{ needs.plan.outputs.mode }}
+          PLAN: ${{ needs.plan.result }}
+          CHECKS: ${{ needs.checks.result }}
+          UNIT: ${{ needs.unit-compiled.result }}
+          WPT: ${{ needs.wpt-focused.result }}
+          EXAMPLES: ${{ needs.pr-examples-smoke.result }}
+          WINDOWS_GPU_CROSS: ${{ needs.windows-gpu-cross.result }}
+          WINDOWS_GPU_WARP: ${{ needs.windows-gpu-warp.result }}
+        run: |
+          if [ "$PLAN" != success ]; then echo "plan $PLAN"; exit 1; fi
+          if [ "$MODE" = skip ]; then
+            echo "::notice::ci-pr does not cover pull requests to main"
+            exit 0
+          fi
+          if [ "$MODE" = deferred-stack ]; then
+            echo "::error::this pull request is stacked on another feature branch; retarget it once the lower pull request lands"
+            exit 1
+          fi
+          [ "$CHECKS" = success ] || { echo "checks $CHECKS"; exit 1; }
+          for lane in "$UNIT" "$WPT" "$EXAMPLES" "$WINDOWS_GPU_CROSS" "$WINDOWS_GPU_WARP"; do
+            case "$lane" in success|skipped) ;; *) echo "lane $lane"; exit 1 ;; esac
+          done
+          echo "ci-pr: mode $MODE, checks $CHECKS, unit $UNIT, wpt $WPT, examples $EXAMPLES, windows-gpu $WINDOWS_GPU_CROSS/$WINDOWS_GPU_WARP"

@@ -473,6 +473,15 @@ export function parseHtml(src: string, file: string, diags: Diagnostics, kind: "
       if (text.startsWith("\r\n")) text = text.slice(2);
       else if (text.startsWith("\n")) text = text.slice(1);
     }
+    // Non-space text while the head is still the current node closes it and starts the body, as a
+    // browser's "in head" mode does: a page that writes its text after <title>/<link> with no
+    // <body> tag has that text in the body, not in the head it would never render.
+    if (kind === "html" && top().tag === "head" && /\S/.test(text)) {
+      for (let s = stack.length - 1; s > 0; s--) {
+        if (stack[s].tag === "head") { stack.length = s; break; }
+      }
+      stack.push(enterBody(line, col));
+    }
     // Text under <html> with no body yet builds the implicit body too: a browser puts the page's
     // text in the body, and the box it makes (a flex or grid item, say) has to exist for layout.
     // Text after </body> belongs to the body all the same.

@@ -10,6 +10,13 @@ on:
     - cron: "17 7 * * *"
   workflow_dispatch:
 
+# The nightly run and a manual one on the same ref cover the same code; the newer supersedes the
+# older. A manual run on another branch or tag checks different code, so it gets its own group and
+# cannot cancel the nightly run.
+concurrency:
+  group: wpt-incremental-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   verify:
     runs-on: ubuntu-24.04

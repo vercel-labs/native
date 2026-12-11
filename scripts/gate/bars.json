@@ -53,7 +53,7 @@
   },
   "coverage": {
     "passRate": 0.9,
-    "wptRevision": "056c528ccb5844b01628e0cd667520535dee16cc",
+    "wptRevision": "24ddf405a0048ff9472543d44d2410f1fbea9a35",
     "dirs": [
       "css/css-box",
       "css/css-cascade",
