@@ -267,6 +267,37 @@ int main(void) {
           if (after <= before) churn_ok = 0;
         }
         check("the presenter survives repeated resizes", churn_ok, "no frame after a resize");
+
+        // A swapchain recreation that fails must not strand the stage's ready semaphore: the next
+        // frame has to keep presenting, and teardown must still finish.
+        setenv("NATIVE_VK_RECREATE_FAIL", "1", 1);
+        uint32_t churn_size[2] = {(uint32_t)(360 * scale + 0.5), (uint32_t)(280 * scale + 0.5)};
+        xcb_configure_window(conn, win, XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT,
+                             churn_size);
+        xcb_flush(conn);
+        for (int attempt = 0; attempt < 50; attempt++) {
+          pump(w, 10);
+          if ((int)linux_window_width(w) == (int)(churn_size[0] / scale)) break;
+        }
+        comp_vulkan_present_resize(backend, (int)churn_size[0], (int)churn_size[1]);
+        unsigned char *after_fail = (unsigned char *)malloc((size_t)churn_size[0] *
+                                                            (size_t)churn_size[1] * 4u);
+        int survives = 0;
+        if (after_fail != NULL) {
+          fill_solid(after_fail, (int)churn_size[0], (int)churn_size[1], 0x80ff00u);
+          unsigned long long before = 0, after = 0;
+          comp_vulkan_present_stats(backend, &before, NULL);
+          // Two frames: the first hits the forced recreate failure, the next must present again.
+          comp_vulkan_present(backend, after_fail, (int)churn_size[0], (int)churn_size[1],
+                              (int)churn_size[0] * 4);
+          pump(w, 30);
+          after = present_and_wait(backend, w, after_fail, (int)churn_size[0],
+                                   (int)churn_size[1], 5000);
+          survives = after > before;
+          free(after_fail);
+        }
+        check("a failed swapchain recreation does not strand the presenter", survives,
+              "no frame after the forced failure");
       }
       xcb_disconnect(conn);
     }
