@@ -1,0 +1,35 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><meta name="native-window" content="width=420, height=160">
+<style>
+@font-face { font-family: Synth; src: url(inter.ttf); font-weight: 400; }
+html, body { margin: 0; background: #ffffff; }
+canvas { position: absolute; left: 0; top: 0; }
+/* Off the window but still laid out: 600 sizes of the same face, past the host cache's bound. */
+#churn { position: absolute; left: 0; top: -6000px; width: 420px; color: #000000; white-space: nowrap; }
+</style></head><body>
+<canvas id="c" width="840" height="320" style="width:420px;height:160px"></canvas>
+<div id="churn"></div>
+<script>
+// The churn lands on the second frame; every span asks for its own size of the same face, more than
+// the 256-entry bound, so the canvas text's font is evicted while its shaped line stays cached. The
+// canvas is redrawn every frame, so its text is drawn again from the cached line.
+const ctx = document.getElementById('c').getContext('2d');
+let n = 0;
+function tick() {
+  n++;
+  if (n === 2) {
+    let s = '';
+    for (let i = 0; i < 600; i++) s += '<span style="font-family:Synth;font-size:' + (9 + i * 0.01) + 'px">A</span>';
+    document.getElementById('churn').innerHTML = s;
+  }
+  ctx.clearRect(0, 0, 840, 320);
+  ctx.fillStyle = '#000000';
+  ctx.font = '400 96px Synth';
+  ctx.fillText('Hamburgefonstiv', 20, 110);
+  ctx.font = '700 96px Synth';
+  ctx.fillText('Hamburgefonstiv', 20, 300);
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+</script>
+</body></html>
