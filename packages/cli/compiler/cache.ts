@@ -58,6 +58,8 @@ export interface CacheOptions {
   root: string;
   /** The page the build was asked for, before it was resolved to the directory's index.html. */
   input: string;
+  /** The digest of the build's feature decisions, when it made one (see features.ts). */
+  features?: string;
 }
 
 function isElementSet(value: unknown): value is ElementSet {
@@ -726,6 +728,7 @@ export function programKey(fast: string, files: Manifest): string {
  */
 export function programIdentity(options: CacheOptions, files: Manifest): string {
   const parts: [string, string][] = [...files];
+  if (options.features !== undefined) parts.push(["features", options.features]);
   for (const [name, digest] of fastManifest(options)) {
     // The page's own files and the public directory are data the build copies, and the terminal
     // only decides how a diagnostic is coloured.

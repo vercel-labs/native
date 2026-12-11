@@ -21,7 +21,8 @@ import { clearToolOutput, copyIntoBuildDir, ensureBuildSubdir, prepareBuildDir, 
 import { elementSetFor, scanElementSet, writeElementSet, type ElementSet } from "./element-set.ts";
 import { workerEntries } from "./worker-entries.ts";
 import { TABLE_FIELDS } from "./fields.ts";
-import { BuildCache, cacheEnabled, fastKey, programIdentity, programKey, programManifest, readBuildRecord, runtimeDataFileNames, writeBuildRecord, writeManifest, type CacheEntry } from "./cache.ts";
+import { BuildCache, cacheEnabled, fastKey, hashText, programIdentity, programKey, programManifest, readBuildRecord, runtimeDataFileNames, writeBuildRecord, writeManifest, type CacheEntry } from "./cache.ts";
+import { FEATURES_FILE, FEATURES_SPECIFIER, below, featuresSource, scanFeatures, transparentRenderer, type FeatureScan, type Source as FeatureSource } from "./features.ts";
 import { findScriptc } from "./scriptc.ts";
 export { findScriptc } from "./scriptc.ts";
 import { PAGE_TABLES_DIR, PAGE_TABLES_FILE } from "../shared/page-tables.ts";
@@ -825,26 +826,124 @@ export function declarationsLoadDomLib(buildDir: string): boolean {
   return walk(buildDir);
 }
 
-/** The tsconfig scriptc reads beside the build, naming the JSX mode the app asked for. It lives
- *  in .native so scriptc finds it from every copied source and the app's own tsconfig can stay
- *  where it is (with settings, such as paths, that mean nothing from here). */
-function writeJsxTsconfig(buildDir: string, srcOut: string, jsx: JsxSettings): void {
+/** The `paths` and `baseUrl` a tsconfig names, following its `extends` chain: the settings a
+ *  build's generated tsconfig keeps when it extends the app's own. Per TypeScript, the nearest
+ *  `paths` map and the nearest `baseUrl` win independently, and a `paths` map written without a
+ *  `baseUrl` resolves against the directory of the config that declares it. */
+function appPathOptions(appDir: string): { baseUrl: string | null; paths: { [key: string]: unknown } | null; pathsDir: string | null } {
+  const read = (file: string, depth: number): { baseUrl: string | null; paths: { [key: string]: unknown } | null; pathsDir: string | null } | null => {
+    if (depth > 8) return null;
+    let cfg: any;
+    try {
+      cfg = parseJsonc(readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+    } catch {
+      return null;
+    }
+    if (cfg === null || typeof cfg !== "object") return null;
+    let inherited: { baseUrl: string | null; paths: { [key: string]: unknown } | null; pathsDir: string | null } = { baseUrl: null, paths: null, pathsDir: null };
+    const parents = typeof cfg.extends === "string" ? [cfg.extends] : Array.isArray(cfg.extends) ? cfg.extends.filter((v: any) => typeof v === "string") : [];
+    // An array `extends` applies its configs in order; a later one overrides only the options
+    // it sets, so paths and baseUrl from an earlier entry survive.
+    for (const spec of parents) {
+      const parent = extendsFile(spec, dirname(file));
+      if (parent === null) continue;
+      const value = read(parent, depth + 1);
+      if (value === null) continue;
+      if (value.baseUrl !== null) inherited.baseUrl = value.baseUrl;
+      if (value.paths !== null) {
+        inherited.paths = value.paths;
+        inherited.pathsDir = value.pathsDir;
+      }
+    }
+    const options = cfg.compilerOptions !== null && typeof cfg.compilerOptions === "object" ? cfg.compilerOptions : {};
+    const baseUrl = typeof options.baseUrl === "string" ? resolve(dirname(file), options.baseUrl) : inherited.baseUrl;
+    // A config's own `paths` replaces the inherited map; the file that declares it is the base
+    // its entries resolve against when no `baseUrl` applies.
+    if (options.paths !== null && typeof options.paths === "object") {
+      return { baseUrl, paths: options.paths, pathsDir: dirname(file) };
+    }
+    return { baseUrl, paths: inherited.paths, pathsDir: inherited.pathsDir };
+  };
+  const file = join(appDir, "tsconfig.json");
+  if (!existsSync(file)) return { baseUrl: null, paths: null, pathsDir: null };
+  return read(file, 0) ?? { baseUrl: null, paths: null, pathsDir: null };
+}
+
+/** A path mapping rewritten from the directory that declared it to another directory, keeping
+ *  any `*` pattern. A value that is not a string is left as written. */
+function rebasePaths(paths: { [key: string]: unknown }, fromDir: string, toDir: string): { [key: string]: unknown } {
+  const rebase = (entry: string): string => {
+    const star = entry.indexOf("*");
+    const head = star < 0 ? entry : entry.slice(0, star);
+    const tail = star < 0 ? "" : entry.slice(star);
+    const slash = head.endsWith("/");
+    const base = slash ? head.slice(0, -1) : head;
+    let rel = relative(toDir, resolve(fromDir, base === "" ? "." : base)).split("\\").join("/");
+    if (rel === "") rel = ".";
+    else if (!rel.startsWith(".")) rel = "./" + rel;
+    // A pattern that starts with the wildcard keeps the matched text directly under the
+    // original base, so the directory separator goes before the whole entry.
+    if (star === 0) return rel === "." ? entry : rel + "/" + entry;
+    return rel + (slash ? "/" : "") + tail;
+  };
+  const out: { [key: string]: unknown } = {};
+  for (const [key, value] of Object.entries(paths)) {
+    out[key] = Array.isArray(value) ? value.map((entry) => (typeof entry === "string" ? rebase(entry) : entry)) : value;
+  }
+  return out;
+}
+
+/** The tsconfig scriptc reads beside the build: the program's entry, the JSX mode the app asked
+ *  for, and the `@native/features` mapping to the generated feature module. It extends the app's
+ *  own tsconfig when there is one, and carries the app's `paths` and `baseUrl` into this
+ *  directory so those settings resolve where they did. */
+export function writeBuildTsconfig(buildDir: string, appDir: string, srcOut: string, jsx: JsxSettings | null): void {
   // scriptc requires null and undefined to be distinct static types, as its inherited default
   // has them; only the JSX options come from the app's own tsconfig. The automatic runtime's
   // import source is an absolute path, so every JSX file reaches the build's own runtime
   // whatever directory it sits in.
-  const compilerOptions: { [key: string]: string | boolean } = { jsx: jsx.jsx, strictNullChecks: true };
-  if (jsx.jsx === "react-jsx" || jsx.jsx === "react-jsxdev") {
-    compilerOptions.jsxImportSource = join(srcOut, JSX_SHIM);
-  } else if (jsx.jsx === "react") {
-    compilerOptions.jsxFactory = jsx.jsxFactory;
-    compilerOptions.jsxFragmentFactory = jsx.jsxFragmentFactory;
+  const compilerOptions: { [key: string]: unknown } = { strictNullChecks: true };
+  if (jsx !== null) {
+    compilerOptions.jsx = jsx.jsx;
+    if (jsx.jsx === "react-jsx" || jsx.jsx === "react-jsxdev") {
+      compilerOptions.jsxImportSource = join(srcOut, JSX_SHIM);
+    } else if (jsx.jsx === "react") {
+      compilerOptions.jsxFactory = jsx.jsxFactory;
+      compilerOptions.jsxFragmentFactory = jsx.jsxFragmentFactory;
+    }
   }
+  const own = join(appDir, "tsconfig.json");
+  const appOptions = appPathOptions(appDir);
+  const toBuild = (path: string): string => relative(buildDir, path).split("\\").join("/") || ".";
+  // With a baseUrl, path entries resolve against it. Without one, they resolve against the
+  // directory of the config that declared them, so a build config here rebases each entry to
+  // this directory rather than inventing a baseUrl.
+  let baseDir = buildDir;
+  let paths = appOptions.paths;
+  if (appOptions.baseUrl !== null) {
+    baseDir = appOptions.baseUrl;
+    compilerOptions.baseUrl = toBuild(baseDir);
+  } else if (paths === null) {
+    baseDir = appDir;
+    compilerOptions.baseUrl = toBuild(baseDir);
+  } else {
+    paths = rebasePaths(paths, appOptions.pathsDir ?? appDir, buildDir);
+  }
+  const featuresPath = relative(baseDir, join(buildDir, FEATURES_FILE)).split("\\").join("/");
+  compilerOptions.paths = {
+    ...(paths ?? {}),
+    [FEATURES_SPECIFIER]: [featuresPath.startsWith(".") ? featuresPath : "./" + featuresPath],
+  };
   // The entry and what it imports are the program. Left to itself, the compiler also takes every
   // file under the build dir as a root, and a declaration file it is handed that way is one it
   // can't load; the declarations the build copies for a vendored module are read through the
   // import that names them instead.
-  writeBuildFile(buildDir, join(buildDir, "tsconfig.json"), JSON.stringify({ files: ["./entry.ts"], compilerOptions }, null, 2) + "\n");
+  const config: { [key: string]: unknown } = { files: ["./entry.ts"], compilerOptions };
+  if (existsSync(own)) {
+    const relativeOwn = relative(buildDir, own).split("\\").join("/");
+    config["extends"] = relativeOwn.startsWith(".") ? relativeOwn : "./" + relativeOwn;
+  }
+  writeBuildFile(buildDir, join(buildDir, "tsconfig.json"), JSON.stringify(config, null, 2) + "\n");
 }
 
 /** True when the tsconfig the build reads names the browser's DOM library in `lib`, so a build
@@ -3353,6 +3452,47 @@ export function buildHostObjects(buildDir: string, extraLibrary: string | null =
   return objects;
 }
 
+/** The build's feature scan over the page, its scripts and handlers, and the sources the build
+ *  copied. Renderer sources and the runtime's own modules are never the page's code. */
+function scanBuildFeatures(built: AppBuild, srcOut: string, copied: Vendored): FeatureScan {
+  const runtimeDir = join(ROOT, "runtime");
+  const app: FeatureSource[] = [];
+  const deps: FeatureSource[] = [];
+  let unreadable = false;
+  const read = (path: string): string => {
+    try {
+      return readFileSync(path, "utf8");
+    } catch {
+      unreadable = true;
+      return "";
+    }
+  };
+  for (const original of copied.appFiles) {
+    if (below(original, runtimeDir)) continue;
+    const out = join(srcOut, relative(built.appDir, original));
+    app.push({ path: out, text: read(out) });
+  }
+  for (const [original, out] of copied.bySource) {
+    if (below(original, runtimeDir) || transparentRenderer(original)) continue;
+    deps.push({ path: out, text: read(out) });
+  }
+  let html = "";
+  try {
+    html = readFileSync(built.htmlPath, "utf8");
+  } catch {
+    unreadable = true;
+  }
+  return scanFeatures({
+    html,
+    handlers: built.app.handlers.map((h) => h.code),
+    scripts: built.app.scripts,
+    app,
+    deps,
+    pageTags: built.app.tables.tags,
+    unreadable,
+  });
+}
+
 /** Writes the generated canvas-features module the way `.element-set.json` is written (#1090): a
  *  symbolic link or anything that isn't a regular file planted at the name is refused rather than
  *  written through, and the text lands in a fresh temporary directory and is renamed into place,
@@ -3446,6 +3586,15 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   setFeatureGlobalsFile(join(buildDir, "canvas-features.ts"));
 
   const copied = copySources(appDir, srcOut);
+  // The features the program can reach, written as the generated module the runtime imports as
+  // `@native/features` (see features.ts). It is written before the JSX runtime's shim so the
+  // scan reads only what the page's own sources reach.
+  const features = scanBuildFeatures(built, srcOut, copied);
+  writeBuildFile(buildDir, join(buildDir, FEATURES_FILE), featuresSource(features));
+  if (process.env["NATIVE_FEATURES"] === "1") {
+    console.error(`native: features file input ${features.fileInput ? "on" : "off"}, ` +
+      `drop files ${features.dropFiles ? "on" : "off"} (${features.complete ? "complete" : "incomplete"} element set, ${features.tags.length} tags)`);
+  }
 
   // A build that cannot reach a canvas compiles neither context
   // implementation: the generated feature surface installs only the ones the
@@ -3482,18 +3631,9 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
     "",
   ].join("\n"));
   setFeatureGlobalsFile(join(buildDir, "canvas-features.ts"));
-  let jsxEntry: string | null = null;
-  if (copied.jsx) {
-    const jsx = jsxSettings(appDir, dev);
-    writeJsxTsconfig(buildDir, srcOut, jsx);
-    jsxEntry = installJsxRuntime(appDir, srcOut, copied, jsx);
-  } else if (!existsSync(join(appDir, "tsconfig.json"))) {
-    // scriptc reads the nearest tsconfig to the entry. Without one, every vendored dependency
-    // under .native/src/deps is a project source, so a package's shipped JavaScript is checked
-    // like the app's own; the file is what marks the entry as the project and the copies as
-    // dependencies. An app with its own tsconfig keeps it: it names settings this one can't.
-    writeProjectTsconfig(buildDir);
-  }
+  const jsx = copied.jsx ? jsxSettings(appDir, dev) : null;
+  writeBuildTsconfig(buildDir, appDir, srcOut, jsx);
+  const jsxEntry = jsx === null ? null : installJsxRuntime(appDir, srcOut, copied, jsx);
   // The DOM names a vendored package's declarations use resolve to the runtime's classes and
   // types, the way a browser's lib.dom.d.ts resolves them in an ordinary web app. A JSX build
   // type-checks with .native/tsconfig.json, which carries the app's JSX settings and no lib, so
@@ -3588,6 +3728,8 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
     "// Generated by native.",
     // The web Worker members the runtime adds to the worker_threads class, for the page's types.
     `import ${JSON.stringify(importPath(buildDir, join(RUNTIME, "worker-types.ts")))};`,
+    // The feature decisions the runtime imports as `@native/features`.
+    `import "./${FEATURES_FILE}";`,
     // The build's canvas and WebGL features, and every network API, load before the page mounts
     // and before the app's modules run. A media element needs the network stack's file reader,
     // and a program that could reach the APIs in a way the name scan can't see links them too, so
@@ -3643,10 +3785,13 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   // path was built from has nothing for scriptc to do: it writes the new tables and the app's
   // files beside the executable it already has.
   const files = programManifest(buildDir);
+  // The feature decisions are part of the program: a page edit that turns one on or off must
+  // compile a new executable even when no copied module changed.
+  const featuresDigest = hashText(JSON.stringify({ fileInput: features.fileInput, dropFiles: features.dropFiles }));
   // The element interfaces this program can construct: the page's tags plus every tag its
   // sources name, complete only when no source can name one at run time (element-set.ts).
   const elementSet = recordElementSet(buildDir, app.tables.tags);
-  const identity = programIdentity({ appDir, out: wanted, dev, packaged: info !== null, root: ROOT, input: built.htmlPath }, files);
+  const identity = programIdentity({ appDir, out: wanted, dev, packaged: info !== null, root: ROOT, input: built.htmlPath, features: featuresDigest }, files);
   // NATIVE_NO_CACHE turns off the whole cache: the build cache above, and the record a release
   // build keeps of the program its executable compiles. With the cache off, an unchanged program
   // still runs scriptc — a compiler swap must never be answered from a record that cannot see it.
