@@ -76,14 +76,44 @@ export const LINUX_WINDOW_SOURCES = [
   "vendor/wayland/tablet-v2-client-protocol.c",
 ];
 
+/** The Vulkan compositor backend, for a Linux target: the window presenter and the GPU rasterizer
+ *  draw through it, and libvulkan.so.1 is only ever opened at run time. The compositor core it
+ *  calls is part of the host source itself, as on macOS. */
+export const LINUX_GPU_SOURCES = [
+  "compositor/vulkan.c",
+];
+
 /** Every source a build compiles into the host, the platform's own first. */
+
+/** The source that shows the platform's own file dialogs (host/picker-*), compiled the way the
+ *  platform's host source is. */
+export function pickerSource(hostDir: string, platform: NodeJS.Platform = process.platform,
+                             target = buildTarget()): string {
+  if (buildingWindows(platform, target)) return join(hostDir, "picker-windows.cpp");
+  return join(hostDir, platform === "darwin" ? "picker-macos.m" : "picker-linux.c");
+}
+
+/** Whether a source is compiled like the platform's host source (as Objective-C on macOS, C++
+ *  on Windows): the platform host itself, and the file dialogs beside it. */
+export function isPlatformSource(source: string, hostDir: string, platform: NodeJS.Platform = process.platform,
+                                 target = buildTarget()): boolean {
+  return resolve(source) === resolve(hostSource(hostDir, platform, target)) ||
+    resolve(source) === resolve(pickerSource(hostDir, platform, target));
+}
+
+/** Every source a build compiles into the host, the platform's own first. A build links the file
+ *  dialogs only when the app can open a picker (`withPickers`); everything else is shared. */
+
 export function hostSources(hostDir: string, platform: NodeJS.Platform = process.platform,
-                             target = buildTarget()): string[] {
-  const sources = [hostSource(hostDir, platform, target), ...HOST_COMMON_SOURCES.map((name) => join(hostDir, name))];
+                             target = buildTarget(), withPickers: boolean = true): string[] {
+  const sources = [hostSource(hostDir, platform, target)];
+  if (withPickers) sources.push(pickerSource(hostDir, platform, target));
+  sources.push(...HOST_COMMON_SOURCES.map((name) => join(hostDir, name)));
   if (buildingWindows(platform, target)) {
     for (const name of WINDOWS_COMPOSITOR_SOURCES) sources.push(join(hostDir, name));
   } else if (platform !== "darwin") {
     for (const name of LINUX_WINDOW_SOURCES) sources.push(join(hostDir, name));
+    for (const name of LINUX_GPU_SOURCES) sources.push(join(hostDir, name));
   }
   return sources;
 }
@@ -349,9 +379,10 @@ export function prepareMetalShaders(hostDir: string, buildDir: string,
   const source = inlineLocalIncludes(readFileSync(shaderPath, "utf8"), join(hostDir, "compositor"));
   const helperPath = join(hostDir, "compositor", "capture-shaders.m");
   const helperSource = readFileSync(helperPath, "utf8");
-  // The helper archives the pipelines shader_manifest.h names, so a change to the manifest is a
-  // change to what the build captures.
-  const manifestSource = readFileSync(join(hostDir, "compositor", "shader_manifest.h"), "utf8");
+  // The helper archives the pipelines shader_manifest.h names, so a change to the manifest (or to
+  // the Metal descriptor built from it) is a change to what the build captures.
+  const manifestSource = readFileSync(join(hostDir, "compositor", "shader_manifest.h"), "utf8") +
+    "\0" + readFileSync(join(hostDir, "compositor", "shader_manifest_metal.h"), "utf8");
   const headerPath = join(buildDir, METAL_SHADER_HEADER);
   const metallibPath = join(buildDir, "native-metal-shaders.metallib");
   const keyPath = headerPath + ".key";
@@ -414,8 +445,9 @@ export function prepareMetalShaders(hostDir: string, buildDir: string,
     // helper compiles the source with it and takes the AIR metallib it writes.
     const helperBin = join(buildDir, "capture-shaders");
     clearToolOutput(buildDir, helperBin);
-    const helper = spawnSync("clang", ["-fobjc-arc", "-O2", "-Wall", "-framework", "Metal", "-framework", "Foundation",
-                                       helperPath, "-o", helperBin], { encoding: "utf8" });
+    const toolchain = macosToolchain();
+    const helper = spawnSync(toolchain.cc, [...macosSdkFlags(), "-fobjc-arc", "-O2", "-Wall", "-framework", "Metal",
+                                            "-framework", "Foundation", helperPath, "-o", helperBin], { encoding: "utf8" });
     if (helper.status === 0 && !helper.error) {
       clearToolOutput(buildDir, metallibPath);
       const captured = spawnSync(helperBin, [compiledShaderPath, metallibPath], { encoding: "utf8" });
@@ -458,14 +490,47 @@ function hostExtraFlags(name: string): string[] {
   return raw.trim().split(/\s+/).filter(Boolean);
 }
 
+/**
+ * The clang a macOS host build uses. A developer's PATH often has Homebrew LLVM ahead of Apple's
+ * clang, and the two build and link against different toolchains: objects built by one do not
+ * link with the other's runtime (an AddressSanitizer build fails with
+ * ___asan_version_mismatch_check_apple_clang_<version>), and the newer compiler's defaults are
+ * stricter. So the toolchain is resolved the way Xcode intends: xcrun names the clang and its SDK.
+ * NATIVE_CLANG overrides the compiler and NATIVE_SDKROOT the SDK; a machine without xcrun falls
+ * back to `clang` on PATH.
+ */
+export function macosToolchain(): { cc: string; sdk: string | null } {
+  const xcrun = (args: string[]): string | null => {
+    const r = spawnSync("xcrun", args, { encoding: "utf8" });
+    const out = (r.stdout ?? "").trim();
+    return r.status === 0 && out !== "" ? out : null;
+  };
+  const override = (name: string): string | null => {
+    const value = process.env[name];
+    return value !== undefined && value.trim() !== "" ? value.trim() : null;
+  };
+  return {
+    cc: override("NATIVE_CLANG") ?? xcrun(["--find", "clang"]) ?? "clang",
+    sdk: override("NATIVE_SDKROOT") ?? xcrun(["--show-sdk-path"]),
+  };
+}
+
+/** The flags every macOS host or harness compile carries after the compiler: the SDK xcrun names,
+ *  so a clang found elsewhere still builds against the same headers and libraries. */
+export function macosSdkFlags(): string[] {
+  const { sdk } = macosToolchain();
+  return sdk === null ? [] : ["-isysroot", sdk];
+}
+
 /** The compiler and flags that build the host source. `includeDirs` are searched before the
  *  source's own directory, which is how the generated shader header reaches the macOS host. */
 export function hostCompileCommand(hostSrc: string, outObj: string, platform: NodeJS.Platform = process.platform,
                                    target = buildTarget(), includeDirs: string[] = []): { cc: string; args: string[] } {
   if (buildingWindows(platform, target)) return windowsHostCommand(hostSrc, outObj, target);
   if (platform === "darwin") {
-    return { cc: "clang", args: ["-c", "-O2", "-fobjc-arc", "-Wall", ...hostExtraFlags("NATIVE_HOST_CFLAGS"),
-                                 ...includeDirs.map((dir) => "-I" + dir), hostSrc, "-o", outObj] };
+    return { cc: macosToolchain().cc, args: ["-c", "-O2", "-fobjc-arc", "-Wall", ...macosSdkFlags(),
+                                             ...hostExtraFlags("NATIVE_HOST_CFLAGS"),
+                                             ...includeDirs.map((dir) => "-I" + dir), hostSrc, "-o", outObj] };
   }
   const flags: string[] = ["-c", "-O2", "-Wall", ...hostExtraFlags("NATIVE_HOST_CFLAGS")];
   // The video backend needs the FFmpeg headers from host/ffmpeg/prefix, which build.sh makes; a
@@ -495,8 +560,9 @@ export function hostCommonCompileCommand(hostSrc: string, outObj: string, hostDi
     ? []
     : ["-I", join(hostDir, "vendor", "xcb"), "-I", join(hostDir, "vendor", "xkbcommon")];
   return {
-    cc: MACOS ? "clang" : "cc",
-    args: ["-c", "-O2", "-Wall", "-std=gnu11", ...hostExtraFlags("NATIVE_HOST_CFLAGS"), "-I", hostDir, ...vendorIncludes, hostSrc, "-o", outObj],
+    cc: MACOS ? macosToolchain().cc : "cc",
+    args: ["-c", "-O2", "-Wall", "-std=gnu11", ...(MACOS ? macosSdkFlags() : []), ...hostExtraFlags("NATIVE_HOST_CFLAGS"),
+           "-I", hostDir, ...vendorIncludes, hostSrc, "-o", outObj],
   };
 }
 

@@ -10,9 +10,11 @@
 // for the generated project a build compiles, without compiling or linking anything.
 
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ensureBuildSubdir, prepareBuildDir, removeBuildPath, writeBuildFile } from "./build-dir.ts";
+import { FEATURES_FILE, FEATURES_SPECIFIER } from "./features.ts";
 import type { AppBuild } from "./build.ts";
 import { declarationsLoadDomLib, domGlobalsFor, findScriptc, jsxSettings, prepareAnalysisProject } from "./build.ts";
 import { importPath } from "./scripts.ts";
@@ -84,13 +86,20 @@ export function writeCoverageProject(built: AppBuild): string | null {
     "",
   ].join("\n"));
   const jsx = jsxSettings(appDir, false);
-  const compilerOptions: { [key: string]: string | boolean } = { jsx: jsx.jsx, strictNullChecks: true };
+  const compilerOptions: { [key: string]: unknown } = { jsx: jsx.jsx, strictNullChecks: true };
   if (jsx.jsx === "react") {
     compilerOptions.jsxFactory = jsx.jsxFactory;
     compilerOptions.jsxFragmentFactory = jsx.jsxFragmentFactory;
   } else {
     compilerOptions.jsxImportSource = jsxImportSource ?? jsx.jsxImportSource;
   }
+  // The features module a build writes beside this analysis, or the all-on default when the
+  // build has not written one: a source that imports `@native/features` still resolves.
+  const features = join(appDir, ".native", FEATURES_FILE);
+  compilerOptions.baseUrl = ".";
+  compilerOptions.paths = {
+    [FEATURES_SPECIFIER]: [existsSync(features) ? relative(dir, features) : join(ROOT, "runtime", "features-default.ts")],
+  };
   writeBuildFile(buildDir, join(dir, "tsconfig.json"),
     JSON.stringify({ files: ["./entry.ts"], compilerOptions }, null, 2) + "\n");
   return entry;

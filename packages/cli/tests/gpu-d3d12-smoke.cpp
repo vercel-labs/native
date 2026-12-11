@@ -89,6 +89,53 @@ static int offscreen_frame(int id, int w, int h, unsigned int rgba, Pixel want, 
   return differing == 0;
 }
 
+
+/** Reads one straight RGBA8 pixel of an offscreen target back. */
+static int read_pixel(int id, int w, int h, int x, int y, unsigned char out[4]) {
+  unsigned char *pixels = (unsigned char *)malloc((size_t)w * (size_t)h * 4u);
+  if (pixels == NULL) return 0;
+  int ok = gpu_d3d12_readback(id, pixels, w * 4);
+  if (ok) memcpy(out, pixels + ((size_t)y * (size_t)w + (size_t)x) * 4u, 4);
+  free(pixels);
+  return ok;
+}
+
+/** Clears a target white, draws a scene into it, and reads one pixel back. */
+static int render_scene(int id, int w, int h, const GpuD3D12Scene *scene, int x, int y,
+                        unsigned char out[4]) {
+  if (!gpu_d3d12_begin(id, w, h)) {
+    std::printf("     render_scene: begin failed\n");
+    return 0;
+  }
+  gpu_d3d12_clear(0xffffffffu);
+  int ok = gpu_d3d12_draw_scene(scene);
+  if (!ok) std::printf("     render_scene: draw failed\n");
+  int ended = gpu_d3d12_end(0);
+  if (!ended) std::printf("     render_scene: end failed\n");
+  if (!ok || !ended) return 0;
+  int read = read_pixel(id, w, h, x, y, out);
+  if (!read) std::printf("     render_scene: readback failed\n");
+  return read;
+}
+
+static int pixel_near(const unsigned char got[4], int r, int g, int b, int a, int tolerance) {
+  const int want[4] = {r, g, b, a};
+  for (int i = 0; i < 4; i++) {
+    int delta = (int)got[i] - want[i];
+    if (delta < 0) delta = -delta;
+    if (delta > tolerance) return 0;
+  }
+  return 1;
+}
+
+static void check_pixel(const char *name, const unsigned char got[4], int r, int g, int b, int a,
+                        int tolerance) {
+  char detail[128];
+  std::snprintf(detail, sizeof(detail), "got %u,%u,%u,%u want %d,%d,%d,%d (+-%d)", got[0], got[1],
+                got[2], got[3], r, g, b, a, tolerance);
+  check(name, pixel_near(got, r, g, b, a, tolerance), detail);
+}
+
 static LRESULT CALLBACK smoke_window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
   return DefWindowProcW(hwnd, message, wparam, lparam);
 }
@@ -98,6 +145,10 @@ int main(int argc, char **argv) {
   std::setvbuf(stdout, NULL, _IONBF, 0);
   const int warp = has_arg(argc, argv, "--warp");
   const int require_debug = has_arg(argc, argv, "--require-debug");
+  const char *cache_expect = NULL;
+  for (int i = 1; i < argc; i++) {
+    if (std::strncmp(argv[i], "--pso-cache=", 12) == 0) cache_expect = argv[i] + 12;
+  }
   if (warp) _putenv_s("NATIVE_GPU_WARP", "1");
   if (getenv("NATIVE_D3D12_DEBUG") == NULL) _putenv_s("NATIVE_D3D12_DEBUG", "1");
   // The gate counts the layer's stored errors; a break would stop the process before it can.
@@ -173,6 +224,154 @@ int main(int argc, char **argv) {
   check("the lazy D3D11-on-12 device is made", gpu_d3d12_fallback_device());
   check("the D3D11-on-12 device is reused", gpu_d3d12_fallback_device());
 
+  // The shared ui_quad/ui_image pipelines against the merged DXIL: a solid rect, a rounded rect
+  // and a 2x2 texture, each read back at pixels whose analytic coverage is unambiguous.
+  int lazy_created = 0, lazy_loaded = 0;
+  gpu_d3d12_pso_counters(&lazy_created, &lazy_loaded);
+  char lazy_detail[64];
+  std::snprintf(lazy_detail, sizeof(lazy_detail), "created=%d cached=%d", lazy_created,
+                lazy_loaded);
+  check("pipeline objects are made lazily", lazy_created == 0 && lazy_loaded == 0, lazy_detail);
+
+  GpuTransform xform;
+  std::memset(&xform, 0, sizeof(xform));
+  xform.m[0] = xform.m[3] = 1.0f;
+  xform.inv[0] = xform.inv[3] = 1.0f;
+  xform.scale = 1.0f;
+  xform.flags = GPU_XFORM_AXIS_ALIGNED;
+  GpuClip clip;
+  std::memset(&clip, 0, sizeof(clip));
+  clip.rect[2] = (float)kWidth;
+  clip.rect[3] = (float)kHeight;
+  clip.curve0_mode = GPU_CLIP_CURVE_NONE;
+  clip.curve1_mode = GPU_CLIP_CURVE_NONE;
+  GpuQuad quad;
+  std::memset(&quad, 0, sizeof(quad));
+  quad.box[0] = 8.0f;
+  quad.box[1] = 8.0f;
+  quad.box[2] = 16.0f;
+  quad.box[3] = 16.0f;
+  quad.fill_color[0] = 1.0f;
+  quad.fill_color[3] = 1.0f;
+  quad.flags = GPU_QUAD_AXIS_FAST;
+  GpuD3D12Draw draw;
+  draw.kind = GPU_BATCH_QUAD;
+  draw.index = 0;
+  GpuD3D12Scene scene;
+  std::memset(&scene, 0, sizeof(scene));
+  scene.quads = &quad;
+  scene.quad_count = 1;
+  scene.xforms = &xform;
+  scene.xform_count = 1;
+  scene.clips = &clip;
+  scene.clip_count = 1;
+  scene.draws = &draw;
+  scene.draw_count = 1;
+
+  unsigned char pixel[4];
+  check("the ui_quad scene draws", render_scene(target, kWidth, kHeight, &scene, 16, 16, pixel));
+  check_pixel("a solid quad fills its interior", pixel, 255, 0, 0, 255, 0);
+  render_scene(target, kWidth, kHeight, &scene, 4, 4, pixel);
+  check_pixel("a solid quad leaves the background", pixel, 255, 255, 255, 255, 0);
+  render_scene(target, kWidth, kHeight, &scene, 30, 30, pixel);
+  check_pixel("a solid quad stops at its edge", pixel, 255, 255, 255, 255, 0);
+
+  // The rounded path: radius 8 on a 32x24 box, so the corner at (16,16) is empty while the centre
+  // is filled.
+  quad.box[2] = 32.0f;
+  quad.box[3] = 24.0f;
+  quad.radii0[0] = quad.radii0[1] = quad.radii0[2] = quad.radii0[3] = 8.0f;
+  quad.radii1[0] = quad.radii1[1] = quad.radii1[2] = quad.radii1[3] = 8.0f;
+  quad.flags = 0;
+  render_scene(target, kWidth, kHeight, &scene, 24, 20, pixel);
+  check_pixel("a rounded quad fills its centre", pixel, 255, 0, 0, 255, 0);
+  render_scene(target, kWidth, kHeight, &scene, 9, 9, pixel);
+  check_pixel("a rounded quad cuts its corner", pixel, 255, 255, 255, 255, 0);
+
+  // The image pipeline: a 2x2 opaque texture scaled to 16x16, sampled nearest, so each quadrant
+  // is one texel.
+  unsigned char texels[16] = {255, 0,   0,   255, 0,   255, 0,   255,
+                              0,   0,   255, 255, 255, 255, 255, 255};
+  int texture = gpu_d3d12_texture_create(2, 2, texels, 8);
+  check("a sampled texture is created", texture >= 0);
+  GpuImage image;
+  std::memset(&image, 0, sizeof(image));
+  image.dst_box[0] = 40.0f;
+  image.dst_box[1] = 8.0f;
+  image.dst_box[2] = 16.0f;
+  image.dst_box[3] = 16.0f;
+  image.src_uv[2] = image.src_uv[3] = 1.0f;
+  image.uv_clamp[2] = image.uv_clamp[3] = 1.0f;
+  image.tint[0] = image.tint[1] = image.tint[2] = image.tint[3] = 1.0f;
+  image.texture_id = (uint32_t)texture;
+  image.flags = GPU_IMAGE_OPAQUE | GPU_IMAGE_NEAREST;
+  draw.kind = GPU_BATCH_IMAGE;
+  scene.quads = NULL;
+  scene.quad_count = 0;
+  scene.images = &image;
+  scene.image_count = 1;
+  int drawn = render_scene(target, kWidth, kHeight, &scene, 44, 12, pixel);
+  check("the ui_image scene draws", drawn);
+  check_pixel("an image's top-left texel lands top-left", pixel, 255, 0, 0, 255, 0);
+  render_scene(target, kWidth, kHeight, &scene, 52, 12, pixel);
+  check_pixel("an image's top-right texel lands top-right", pixel, 0, 255, 0, 255, 0);
+  render_scene(target, kWidth, kHeight, &scene, 44, 20, pixel);
+  check_pixel("an image's bottom-left texel lands bottom-left", pixel, 0, 0, 255, 255, 0);
+  render_scene(target, kWidth, kHeight, &scene, 52, 20, pixel);
+  check_pixel("an image's bottom-right texel lands bottom-right", pixel, 255, 255, 255, 255, 0);
+
+  int created = 0, loaded = 0;
+  gpu_d3d12_pso_counters(&created, &loaded);
+  std::printf("info pso created=%d cached=%d\n", created, loaded);
+  if (cache_expect != NULL) {
+    char detail[128];
+    std::snprintf(detail, sizeof(detail), "created=%d cached=%d", created, loaded);
+    if (std::strcmp(cache_expect, "create") == 0) {
+      check("the first run creates both pipelines with no cached blob", created == 2 && loaded == 0,
+            detail);
+    } else if (std::strcmp(cache_expect, "load") == 0) {
+      check("the warm run creates both pipelines from their cached blobs", created == 2 && loaded == 2,
+            detail);
+    }
+  }
+  gpu_d3d12_texture_destroy(texture);
+
+  // 260 create/destroy rounds outlast the 255 texture descriptors a full heap holds; a destroyed
+  // texture must give its descriptor back, or uploads start failing before device teardown.
+  int churn_ok = 1;
+  for (int i = 0; i < 260; i++) {
+    int churn = gpu_d3d12_texture_create(1, 1, texels, 8);
+    if (churn < 0) {
+      churn_ok = 0;
+      break;
+    }
+    gpu_d3d12_texture_destroy(churn);
+  }
+  check("texture descriptors are reused after destroy", churn_ok, churn_ok ? "" : "creation failed");
+
+  // Fill the texture table: 256 textures plus the white pair must fit the 257-pair heap, the
+  // next texture is refused, and a destroyed slot is reused. gpu_d3d12.cpp's GPU_D3D12_TEXTURES.
+  const int kTextureSlots = 256;
+  int ids[256];
+  int made = 0;
+  for (int i = 0; i < kTextureSlots; i++) {
+    ids[i] = gpu_d3d12_texture_create(1, 1, texels, 8);
+    if (ids[i] < 0) break;
+    made++;
+  }
+  char fill_detail[64];
+  std::snprintf(fill_detail, sizeof(fill_detail), "made=%d/%d", made, kTextureSlots);
+  check("the texture table fills every slot", made == kTextureSlots, fill_detail);
+  check("a texture beyond the table is refused", gpu_d3d12_texture_create(1, 1, texels, 8) < 0);
+  int reused_slot = -1;
+  if (made > 0) {
+    gpu_d3d12_texture_destroy(ids[0]);
+    reused_slot = gpu_d3d12_texture_create(1, 1, texels, 8);
+  }
+  check("a freed texture slot is reused", reused_slot >= 0);
+  if (reused_slot >= 0) gpu_d3d12_texture_destroy(reused_slot);
+  for (int i = 1; i < made; i++) gpu_d3d12_texture_destroy(ids[i]);
+
   // A real HWND's flip-model chain: attach, clear three frames, present, resize, retarget.
   WNDCLASSEXW window_class;
   std::memset(&window_class, 0, sizeof(window_class));
@@ -229,6 +428,7 @@ int main(int argc, char **argv) {
     std::snprintf(detail, sizeof(detail), "the debug layer stored %d error%s", layer_errors,
                   layer_errors == 1 ? "" : "s");
     check("the D3D12 debug layer recorded no errors", layer_errors == 0, detail);
+    if (layer_errors != 0) gpu_d3d12_debug_print_messages();
   }
 
   gpu_d3d12_offscreen_destroy(target);

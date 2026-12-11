@@ -6,7 +6,7 @@
 //   npm test
 
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -49,11 +49,29 @@ if (cflags.status === 0 && libs.status === 0) {
     join(host, "linux.c"), join(host, "audio.c"), join(host, "audio-decode.c"),
     join(host, "stb_vorbis_impl.c"), join(host, "svg-filter.c"),
     ...["linux_window.c", "linux_window_backend.c", "linux_window_x11.c", "linux_wayland.c",
-      "clipboard_transfer.c"].map((name) => join(host, name)),
+      "clipboard_transfer.c", "compositor/vulkan.c"].map((name) => join(host, name)),
     join(host, "vendor", "xcb", "xcb_dyn.c"), join(host, "vendor", "wayland", "wayland_dyn.c"),
     ...wayland, ...libs.stdout.trim().split(/\s+/), "-ldl", "-lpthread", "-lm", "-o", bin],
     { encoding: "utf8" });
   ok("the host-path harness builds", build.status === 0, (build.stderr ?? "").slice(-1400));
+
+  // A build without Vulkan headers at all: the compositor's Vulkan source is an empty translation
+  // unit and the host keeps its Cairo window path. This is what a machine without libvulkan-dev
+  // builds, and what the CI lanes without the GPU packages exercise.
+  const binNoVk = join(dir, "linux-host-open-novk");
+  const buildNoVk = spawnSync("cc", ["-O1", "-g", "-Wall", "-std=gnu11", "-DNATIVE_NO_FFMPEG",
+    "-DNATIVE_NO_VULKAN", "-DNATIVE_WINDOW_TEST", "-I", host, "-I", join(host, "vendor", "xcb"),
+    "-I", join(host, "vendor", "xkbcommon"), ...cflags.stdout.trim().split(/\s+/),
+    join(import.meta.dirname, "linux-host-open.c"),
+    join(host, "linux.c"), join(host, "audio.c"), join(host, "audio-decode.c"),
+    join(host, "stb_vorbis_impl.c"), join(host, "svg-filter.c"),
+    ...["linux_window.c", "linux_window_backend.c", "linux_window_x11.c", "linux_wayland.c",
+      "clipboard_transfer.c", "compositor/vulkan.c"].map((name) => join(host, name)),
+    join(host, "vendor", "xcb", "xcb_dyn.c"), join(host, "vendor", "wayland", "wayland_dyn.c"),
+    ...wayland, ...libs.stdout.trim().split(/\s+/), "-ldl", "-lpthread", "-lm", "-o", binNoVk],
+    { encoding: "utf8" });
+  ok("the host builds without Vulkan headers", buildNoVk.status === 0,
+     (buildNoVk.stderr ?? "").slice(-1400));
 
   const has = (command: string): boolean =>
     spawnSync("sh", ["-c", `command -v ${command}`], { stdio: "ignore" }).status === 0;
@@ -71,13 +89,42 @@ if (cflags.status === 0 && libs.status === 0) {
         const env: NodeJS.ProcessEnv = { ...process.env, DISPLAY: display, NATIVE_SCALE: "2.5" };
         delete env.WAYLAND_DISPLAY;
         delete env.XDG_RUNTIME_DIR;
-        const r = spawnSync(bin, ["x11"], { encoding: "utf8", env, timeout: 20000 });
+        // With lavapipe the host's own present path runs through the Vulkan window presenter, so
+        // the frame and the teardown are exercised for real; the validation layer is the gate.
+        const icdDir = "/usr/share/vulkan/icd.d";
+        const icdName = existsSync(icdDir) ? readdirSync(icdDir).find((f) => f.startsWith("lvp_icd")) : undefined;
+        if (icdName !== undefined && existsSync("/usr/include/vulkan/vulkan.h")) {
+          env.NATIVE_GPU_RASTER = "1";
+          env.NATIVE_VK_VALIDATE = "1";
+          env.NATIVE_VK_DEBUG = "1";
+          env.VK_ICD_FILENAMES = join(icdDir, icdName);
+        }
+        const snap = join(dir, "damage.rgba");
+        const plain = join(dir, "damage-plain.rgba");
+        const r = spawnSync(bin, ["x11", snap, plain], { encoding: "utf8", env, timeout: 20000 });
+        if (buildNoVk.status === 0) {
+          const envNoVk: NodeJS.ProcessEnv = { ...env };
+          delete envNoVk.NATIVE_GPU_RASTER;
+          delete envNoVk.NATIVE_VK_VALIDATE;
+          delete envNoVk.NATIVE_VK_DEBUG;
+          delete envNoVk.VK_ICD_FILENAMES;
+          const rn = spawnSync(binNoVk, ["x11"], { encoding: "utf8", env: envNoVk, timeout: 20000 });
+          ok("X11-only: a host built without Vulkan opens the window",
+             rn.status === 0 && (rn.stdout ?? "").includes("PASS host-open x11"),
+             ((rn.stdout ?? "") + (rn.stderr ?? "")).trim().slice(-600));
+        }
         const out = `${r.stdout ?? ""}${r.stderr ?? ""}`;
         const passed = (r.stdout ?? "").includes("PASS host-open x11");
         const skipped = (r.stdout ?? "").includes("SKIP host-open x11");
         if (skipped) console.log("ok   X11-only: the X11 libraries are not installed (skipped)");
         ok("X11-only: host_open opens an X11 window", r.status === 0 && (passed || skipped),
            out.trim().slice(-800));
+        if (env.NATIVE_GPU_RASTER !== undefined) {
+          ok("X11-only: the host creates the window presenter",
+             out.includes("vk backend created (presenting)"), out.trim().slice(-800));
+          ok("X11-only: the host's presenter frame is validation-clean",
+             !/VUID-|Validation Error|Validation Warning/.test(out), out.trim().slice(-800));
+        }
       }
     } finally {
       xvfb.kill("SIGTERM");

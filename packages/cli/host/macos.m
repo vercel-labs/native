@@ -42,6 +42,11 @@
 /** gpu_scene.c: waits for a GPU raster frame still sampling `tex`, so the canvas reuse paths
  *  below never overwrite a buffer an in-flight frame reads. */
 static void gpu_raster_wait_texture(int tex);
+// The GPU raster frame entry points, defined beside the scene builder below.
+static int gpu_raster_frame(int target, double scale, int pw, int ph);
+static int gpu_raster_frame_stage(void *texture, double scale, int pw, int ph);
+static int gpu_raster_readback(int target, unsigned char *out, int stride);
+static void gpu_raster_shutdown(void);
 #include <mach-o/dyld.h>
 #include <pthread.h>
 
@@ -184,15 +189,12 @@ static int g_reference_paint = 0;
 static int g_skip_background = 0;
 /** A compositor frame presents an already-recorded list but repaints only its moving layers. */
 static int g_present_region = 0;
-/** Whether the last full frame the window's compositor drew was chunked: the compositor draws
- *  the frames after it too, and a damaged frame can patch the picture it left. */
-static int g_pic_chunked = 0;
-// The frame as it was presented, in device pixels, so a damaged frame paints the damaged region
-// over the last picture instead of drawing the whole page again. Two textures alternate: the
-// last picture is read while this frame's is drawn.
-static int g_pic_tex[2] = {-1, -1};
-static int g_pic_cur = -1; // the picture the last presented frame made; -1 when there is none
-static int g_pic_w = 0, g_pic_h = 0;
+// Whether the window's frames are drawn into the compositor's retained picture, so a damaged
+// frame can patch the frame the window shows: on while damaged frames keep arriving (and for the
+// frame after one the picture couldn't take), and off once two full frames have gone by without
+// one. A window that never damages draws straight into the drawable and keeps no picture.
+static int g_retain_frames = 0;
+static int g_retain_idle = 0;
 static int g_patch_tex = -1, g_patch_w = 0, g_patch_h = 0; // a damaged frame's region raster
 static int32_t g_damage_count = 0;
 static double g_damage_rects[16][4];
@@ -8947,10 +8949,6 @@ int32_t host_gl_window(void) {
       break;
     }
   }
-  // A compositing window hands a finished frame to the presenter thread, and that thread is where
-  // the wait for the display happens: the frame loop has no present to block on here, so it can
-  // start each frame on the display's refresh as a window without GL does.
-  if (gl && g_window_backend != NULL && mt_presenter_active(g_window_backend)) return 0;
   return gl;
 }
 
@@ -10010,6 +10008,7 @@ void host_drop_file_path(int32_t index, text_cb cb) {
     cb((const uint8_t *)u, strlen(u));
   }
 }
+
 
 /**
  * The system's selection colour, which follows the user's accent colour, as 0xRRGGBBAA. The
@@ -11474,7 +11473,6 @@ static int window_composite(void);
 static void headless_live_composite(void);
 
 /** Whether an unsplittable page may fall back to the grouped chunk walk. */
-static int compositor_grouped_fallback(void);
 
 /** The picture a headless run keeps of its last full frame (see the damage section below). */
 static unsigned char *g_head_pic;
@@ -11574,7 +11572,7 @@ void host_present_region(const uint8_t *rects, size_t n, double width, double he
     return;
   }
   // The frame is drawn by the view instead, so the picture no longer matches what it shows.
-  g_pic_cur = -1;
+  mt_layer_picture_drop(g_window_backend);
   parse_damage_rects(rects, n);
   g_present_region = 1;
   // Only compositor properties moved, so nothing behind a backdrop filter changed: its kept
@@ -12272,28 +12270,32 @@ int32_t host_damage_can_merge(const uint8_t *serials, size_t n, const uint8_t *r
   (void)serials; // the boxes are named; the picture is patched over their rectangles
   (void)rects;
   // A headless run with no compositor has no window context to patch: it keeps the picture its
-  // last full frame left. A headless run that composites presents through the compositor, as a
-  // window does, and follows the window's rules below.
-  if (g_view == nil && !(headless_live() && window_compositing())) {
-    return head_pic_ready() ? 1 : 0;
-  }
+  // last full frame left. A headless run that composites draws each frame whole into the texture
+  // a composited snapshot reads, so it has no picture to patch either.
+  if (g_view == nil) return headless_live() ? 0 : (head_pic_ready() ? 1 : 0);
   if (!window_compositing() || n == 0 || m == 0) return 0;
   // The picture holds the last frame at the size it was drawn: a window that changed size has
   // none of this frame's size to patch, and a damaged list painted as a whole frame would show
   // the rest of the page empty. The frame paints the page whole instead.
-  double scale = g_view != nil && g_view.window != nil ? (double)g_view.window.backingScaleFactor
-                                                       : host_backing_scale();
+  double scale = g_view.window != nil ? (double)g_view.window.backingScaleFactor
+                                      : host_backing_scale();
   int pw = (int)lround(host_view_width() * scale);
   int ph = (int)lround(host_view_height() * scale);
   if (pw <= 0 || ph <= 0) return 0;
-  // A frame the presenter takes is drawn into a stage of its own, and that stage is the picture:
-  // it is held until the next frame draws over it. Without the presenter the picture is one of
-  // the host's own textures.
-  if (g_window_backend != NULL && mt_presenter_active(g_window_backend)) {
-    return mt_stage_picture_ready(g_window_backend, pw, ph);
+  if (g_window_backend == NULL) {
+    // The window draws through its own view, not the compositor: there is no picture of ours.
+    return 0;
   }
-  if (g_pic_cur < 0 || g_pic_w != pw || g_pic_h != ph) return 0;
-  return 1;
+  if (mt_layer_picture_ready(g_window_backend, pw, ph)) {
+    if (g_win_stats > 0) fprintf(stderr, "native: damage merge=patched picture=valid\n");
+    return 1;
+  }
+  // The frame the damaged list would patch isn't held: the frame paints the page whole, and that
+  // whole frame draws into the retained picture so the next damaged one can patch it.
+  if (g_win_stats > 0) fprintf(stderr, "native: damage merge=refused\n");
+  g_retain_frames = 1;
+  g_retain_idle = 0;
+  return 0;
 }
 
 /** Whether the display list the painter last recorded is a damage-limited one: it holds only the
@@ -12351,19 +12353,13 @@ static void win_drop_tiles(WinChunk *e) {
   e->transient = 0;
 }
 
-/** Drops the pictures a damaged frame would patch, for a new scale or a new frame the cache can't
+/** Drops the picture a damaged frame would patch, for a new scale or a new frame the cache can't
  *  describe. */
 static void win_pic_drop(CompBackend *b) {
-  mt_drop_stage_picture(b);
-  for (int i = 0; i < 2; i++) {
-    if (g_pic_tex[i] >= 0 && b != NULL) b->vt->tex_destroy(b, g_pic_tex[i]);
-    g_pic_tex[i] = -1;
-  }
+  mt_layer_picture_drop(b);
   if (g_patch_tex >= 0 && b != NULL) b->vt->tex_destroy(b, g_patch_tex);
   g_patch_tex = -1;
   g_patch_w = g_patch_h = 0;
-  g_pic_cur = -1;
-  g_pic_w = g_pic_h = 0;
 }
 
 /** Drops every tile, for a new scale or a new frame the cache can't describe. */
@@ -12374,31 +12370,6 @@ static void win_drop_all(void) {
   g_win_tiles = 0;
   g_win_scale = 0;
   win_pic_drop(g_window_backend);
-}
-
-/** Makes sure there are two picture textures of the frame's size; answers 0 when there aren't. */
-static int win_pic_ensure(CompBackend *b, int pw, int ph) {
-  if (g_pic_w == pw && g_pic_h == ph && g_pic_tex[0] >= 0 && g_pic_tex[1] >= 0) return 1;
-  win_pic_drop(b);
-  g_pic_tex[0] = mt_tex_create_private(b, pw, ph);
-  g_pic_tex[1] = mt_tex_create_private(b, pw, ph);
-  if (g_pic_tex[0] < 0 || g_pic_tex[1] < 0) {
-    win_pic_drop(b);
-    return 0;
-  }
-  g_pic_w = pw;
-  g_pic_h = ph;
-  return 1;
-}
-
-/** Draws a frame's picture into `target` as it is: its pixels are premultiplied and already hold
- *  the page's background, so the copy is the picture itself. `tex` is the backend texture the
- *  picture was drawn into, as `g_pic_tex[pic]` holds it: a picture's slot is not its texture id. */
-static void win_pic_show(CompBackend *b, int target, int tex, int pw, int ph) {
-  b->vt->pass_begin(b, target, pw, ph, 0);
-  CompMatrix M = comp_matrix_identity();
-  b->vt->draw_quad(b, tex, (CompRect){0, 0, pw, ph}, &M, 1.0f, NULL, 0.0f);
-  b->vt->present(b);
 }
 
 /** Makes room for `add` more tiles on a chunk. */
@@ -12705,6 +12676,33 @@ static void window_stats_init(void) {
   g_win_stats = s != NULL && s[0] != 0 && strcmp(s, "0") != 0;
 }
 
+/** Keeps or lets go the retained picture after a frame: a damaged frame (or the whole frame that
+ *  follows one the picture couldn't take) keeps it, and two full frames without a damaged one let
+ *  it go, so a window that stops damaging draws straight into its drawable again. */
+static void win_retain_settle(CompBackend *b, int presented, int damage, int keep) {
+  if (!presented || mt_present_stats_on()) return;
+  if (damage) {
+    g_retain_frames = 1;
+    g_retain_idle = 0;
+    return;
+  }
+  if (keep) {
+    // This frame needed the picture for its own pixels (a backdrop pass): it stays for the next.
+    g_retain_idle = 0;
+    return;
+  }
+  if (!g_retain_frames) {
+    // This frame drew straight into the drawable, so a picture left from an earlier one (a backdrop
+    // frame, say) no longer holds what the window shows: let it go rather than patch it later.
+    mt_layer_picture_drop(b);
+    return;
+  }
+  if (++g_retain_idle < 2) return;
+  g_retain_frames = 0;
+  g_retain_idle = 0;
+  mt_layer_picture_drop(b);
+}
+
 /** Draws this frame on the window's Metal layer. Answers 1 when the layer took the frame. */
 static int window_composite(void) {
   if (g_window_comp < 0) g_window_comp = window_compositing() ? 1 : 0;
@@ -12715,9 +12713,17 @@ static int window_composite(void) {
   // whole and draws it as one picture. The view's layer has no backing store of its own, so a
   // frame turned away here would leave the window blank.
   if (g_metal_layer == nil || g_view == nil) return 0;
-  if (window_backend() == NULL) {
+  CompBackend *b = window_backend();
+  if (b == NULL) {
     g_window_comp = 0;
     return 0;
+  }
+  if (g_window != nil && g_window.isMiniaturized) {
+    // A minimized window's drawables aren't returned until it comes back: asking for one would
+    // wait a second per frame on the thread that runs the page. The picture it comes back to is
+    // dropped, and the page's next frame paints it whole.
+    win_pic_drop(b);
+    return 1;
   }
   NSRect bounds = g_view.bounds;
   double scale = g_view.window != nil ? (double)g_view.window.backingScaleFactor : 1.0;
@@ -12728,31 +12734,42 @@ static int window_composite(void) {
   if ((int)g_metal_layer.drawableSize.width != pw || (int)g_metal_layer.drawableSize.height != ph) {
     g_metal_layer.drawableSize = CGSizeMake(pw, ph);
   }
-  // A damage-limited frame is a partial display list: the existing compositor patches it into the
-  // picture it kept, reusing its chunks. Full frames draw through the GPU scene into the same
-  // picture texture, so a later damage patch has the picture the window shows.
-  if (!g_damage_frame && !g_gpu_skip_frame && gpu_raster_on()) {
-    // With the presenter, draw straight into the stage the window shows: that stage is the picture
-    // a damaged frame patches next, so there is no picture texture of ours and no full-surface
-    // copy back to the drawable (and no synchronous wait for the GPU at the end of the frame).
-    if (mt_presenter_active(g_window_backend)) {
-      id<MTLTexture> stage = mt_stage_frame_begin(g_window_backend, pw, ph);
-      if (stage != nil) {
-        if (gpu_raster_frame_stage((__bridge void *)stage, scale, pw, ph)) {
-          mt_stage_frame_end(g_window_backend);
-          return 1;
-        }
-        mt_stage_frame_release(g_window_backend);
+  int damage = g_damage_frame;
+  mt_layer_set_retained(b, g_retain_frames || damage);
+  int retain = mt_layer_retained(b);
+  int keep = 0;
+  // A damage-limited frame is a partial display list: the compositor patches it into the picture
+  // it kept, reusing its chunks. Full frames draw through the GPU scene, straight into the
+  // drawable when no damaged frame is expected, so the frame pays no full-screen copy at all.
+  if (!damage && !g_gpu_skip_frame && gpu_raster_on()) {
+    if (retain) {
+      id<MTLTexture> picture = mt_layer_picture_begin(b, pw, ph);
+      if (picture != nil && gpu_raster_frame_stage((__bridge void *)picture, scale, pw, ph)) {
+        mt_layer_picture_present(b);
+        win_retain_settle(b, 1, damage, keep);
+        return 1;
       }
-    }
-    int pic = win_pic_ensure(g_window_backend, pw, ph) ? (g_pic_cur == 0 ? 1 : 0) : -1;
-    if (pic >= 0 && gpu_raster_frame(g_pic_tex[pic], scale, pw, ph)) {
-      win_pic_show(g_window_backend, -1, g_pic_tex[pic], pw, ph);
-      g_pic_cur = pic;
+    } else if (gpu_raster_frame(-1, scale, pw, ph)) {
+      // The GPU scene drew the drawable itself: the picture is now the frame before this one.
+      mt_layer_picture_invalidate(b);
+      win_retain_settle(b, 1, damage, keep);
       return 1;
     }
   }
-  return composite_frame_into(g_window_backend, -1, scale, pw, ph);
+  if (g_needs_backdrop) {
+    // The compositor's backdrop pass reads the frame's own pixels, which a drawable can't hand it:
+    // the frame is drawn into the picture, and the present copies it.
+    mt_layer_set_retained(b, 1);
+    keep = 1;
+  }
+  if (g_win_stats > 0) {
+    fprintf(stderr, "native: window frame damage=%d keep=%d retain=%d backdrop=%d picture=%s\n",
+            damage, keep, retain, g_needs_backdrop,
+            mt_layer_picture_ready(b, pw, ph) ? "valid" : "none");
+  }
+  int presented = composite_frame_into(b, -1, scale, pw, ph);
+  win_retain_settle(b, presented, damage, keep);
+  return presented;
 }
 
 /** The device-space region a chunk's raster covers: its commands' box through `m`, cut to the
@@ -13446,6 +13463,554 @@ static uint64_t chunk_key(const CompWalkChunk *c, int own, const CompMatrix *ras
 #include "compositor/gpu_text_mac.m"
 #include "compositor/gpu_scene.c"
 
+// --- The GPU scene's host side ---------------------------------------------------------------
+//
+// gpu_scene.c lowers through compositor/gpu_device.h; everything the scene builder may not name
+// itself -- the display list, CoreText, canvases and videos, the ink a run paints, and the CPU
+// raster of a chunk the GPU can't lower -- arrives through these hooks. The Metal rasterizer sits
+// behind gpu_metal_device().
+
+static GpuScene g_gpu_scene;
+static GpuMetal *g_gpu_metal = NULL;
+/** CoreGraphics rasters the fallback bridge made, counted per frame for the stats line and the
+ *  cache test. */
+static unsigned long g_gpu_scene_rasters = 0;
+/** The face table behind the GPU text path, made when the first line is emitted. */
+static GpuTextFonts *g_gpu_text_fonts = NULL;
+static GpuGlyphRasterizer g_gpu_text_raster;
+
+static int mac_gpu_text_fonts(void) {
+  if (g_gpu_text_fonts != NULL) return 1;
+  g_gpu_text_fonts = gpu_text_fonts_create();
+  if (g_gpu_text_fonts == NULL) return 0;
+  g_gpu_text_raster = gpu_text_rasterizer(g_gpu_text_fonts);
+  return 1;
+}
+
+/** The display list the scene builder reads: the walk's view of it, and the commands themselves. */
+static const void *mac_gpu_cmd_at(void *ctx, int list_id, size_t index) {
+  (void)ctx;
+  CmdList *l = list_id < 0 ? &g_root
+                          : (list_id < g_layer_count ? &g_layers[list_id].list : NULL);
+  if (l == NULL || index >= l->count) return NULL;
+  return &l->cmds[index];
+}
+
+static size_t mac_gpu_cmd_count(void *ctx, int list_id) {
+  (void)ctx;
+  CmdList *l = list_id < 0 ? &g_root
+                          : (list_id < g_layer_count ? &g_layers[list_id].list : NULL);
+  return l == NULL ? 0 : l->count;
+}
+
+static int mac_gpu_list_count(void *ctx) {
+  (void)ctx;
+  return g_layer_count;
+}
+
+static const GpuCmdSource *mac_gpu_chunk_source(void *ctx) {
+  (void)ctx;
+  static GpuCmdSource source;
+  source.walk = METAL_CHUNK_SOURCE;
+  source.list_count = mac_gpu_list_count;
+  source.cmd_at = mac_gpu_cmd_at;
+  source.cmd_count = mac_gpu_cmd_count;
+  source.ctx = NULL;
+  return &source;
+}
+
+/** Shapes one text command with CoreText and emits its glyphs into the run. With no output
+ *  buffer it answers the glyphs the line holds, which the scene sizes the block by. */
+static int mac_gpu_text_emit_line(void *ctx, GpuTextLine *line, const void *cmdv) {
+  (void)ctx;
+  const Cmd *cmd = (const Cmd *)cmdv;
+  if (!mac_gpu_text_fonts()) return -1;
+  CTLineRef shaped = line_for_text(cmd->text, cmd->len, cmd->size, cmd->weight, cmd->letter,
+                                   cmd->word, NO);
+  if (shaped == NULL) return -1;
+  if (line->glyphs == NULL) {
+    CFIndex want = CTLineGetGlyphCount(shaped);
+    CFRelease(shaped);
+    return want > 0 ? (int)want : 0;
+  }
+  NSFont *font = font_for(cmd->size, cmd->weight);
+  if (font == NULL) { CFRelease(shaped); return -1; }
+  double baseline = text_baseline(font, line->y_local, cmd->line_height);
+  double x_css = line->x_local + line->tx / line->scale;
+  double baseline_css = (round(baseline * line->scale) + line->ty) / line->scale;
+  GpuTextRun run;
+  gpu_text_run_init(&run, g_gpu_text_fonts, line->atlas, &g_gpu_text_raster, line->scale,
+                    line->color, font_is_fake_bold(cmd->size, cmd->weight),
+                    font_is_fake_italic(cmd->size, cmd->weight), line->glyphs, line->cap);
+  int added = gpu_text_add_line(&run, shaped, x_css, baseline_css);
+  CFRelease(shaped);
+  if (added < 0 || run.fallback) return -1;
+  line->count = added;
+  return added;
+}
+
+/** The texture for a decoded image slot, made lazily: the CGImage drawn into a premultiplied
+ *  sRGB bitmap, top row first, and uploaded into a backend texture. -1 while it is undecoded. */
+static int mac_gpu_image_texture(void *ctx, int id, int *w, int *h) {
+  (void)ctx;
+  CompBackend *b = window_backend();
+  if (b == NULL || id < 0 || id >= g_image_count) return -1;
+  ImageSlot *slot = &g_image_slots[id];
+  if (slot->state != 1 || slot->img == NULL || slot->w <= 0 || slot->h <= 0) return -1;
+  if (slot->gpu_tex >= 0) {
+    *w = slot->w;
+    *h = slot->h;
+    return slot->gpu_tex;
+  }
+  int tw = slot->w, th = slot->h;
+  CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+  CGContextRef bctx = CGBitmapContextCreate(NULL, (size_t)tw, (size_t)th, 8, 0, cs,
+                                            kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+  CGColorSpaceRelease(cs);
+  if (bctx == NULL) return -1;
+  // The bitmap context is y-up: draw directly, so row 0 holds the image's top row. (The CG
+  // replay draws into a y-down context, where the flip is needed; here it would turn the image
+  // upside down.)
+  CGContextDrawImage(bctx, CGRectMake(0, 0, tw, th), slot->img);
+  const unsigned char *data = CGBitmapContextGetData(bctx);
+  int tex = -1;
+  if (data != NULL) {
+    tex = b->vt->tex_create(b, tw, th);
+    if (tex >= 0) {
+      b->vt->tex_upload(b, tex, (CompRect){0, 0, tw, th}, data,
+                        (int)CGBitmapContextGetBytesPerRow(bctx));
+    }
+  }
+  CGContextRelease(bctx);
+  slot->gpu_tex = tex;
+  *w = tw;
+  *h = th;
+  return tex;
+}
+
+static int canvas_texture(CompBackend *b, const Cmd *cmd, CompRect *src, int *flags);
+
+static int mac_gpu_canvas_texture(void *ctx, const void *cmd, CompRect *src, int *flags) {
+  (void)ctx;
+  return canvas_texture(window_backend(), (const Cmd *)cmd, src, flags);
+}
+
+/** The backend texture for a video's current frame, wrapped zero-copy from its CVPixelBuffer.
+ *  The previous frame's texture is destroyed once no in-flight frame samples it. */
+static int mac_gpu_video_texture(void *ctx, GpuRasterDevice *dev, const void *cmdv, int *w,
+                                 int *h) {
+  (void)ctx;
+  const Cmd *c = (const Cmd *)cmdv;
+  static int held[VIDEO_MAX];
+  static int held_w[VIDEO_MAX], held_h[VIDEO_MAX];
+  static uint64_t held_frame[VIDEO_MAX];
+  static int started;
+  if (!started) {
+    for (int i = 0; i < VIDEO_MAX; i++) { held[i] = -1; held_frame[i] = 0; }
+    started = 1;
+  }
+  int vi = video_index(c->image);
+  CompBackend *b = window_backend();
+  if (b == NULL || vi < 0 || g_video_player[vi] == nil || g_video_output[vi] == nil) return -1;
+  // A second draw of the same video in one frame samples the texture made for the first: a new
+  // wrap would destroy the one the earlier draw already references.
+  if (held_frame[vi] == gpu_scene_seq() && held[vi] >= 0) {
+    *w = held_w[vi];
+    *h = held_h[vi];
+    return held[vi];
+  }
+  CMTime at = g_video_player[vi].currentTime;
+  CVPixelBufferRef pb = [g_video_output[vi] copyPixelBufferForItemTime:at itemTimeForDisplay:NULL];
+  if (pb == NULL) return -1;
+  int tw = 0, th = 0;
+  int tex = mt_tex_wrap_cv_pixelbuffer(b, pb, &tw, &th);
+  CVPixelBufferRelease(pb);
+  if (tex < 0) return -1;
+  if (held[vi] >= 0) {
+    if (dev != NULL && dev->ops->wait_texture != NULL) dev->ops->wait_texture(dev->impl, held[vi]);
+    b->vt->tex_destroy(b, held[vi]);
+  }
+  held[vi] = tex;
+  held_w[vi] = tw;
+  held_h[vi] = th;
+  held_frame[vi] = gpu_scene_seq();
+  *w = tw;
+  *h = th;
+  return tex;
+}
+
+/** The ink a run of commands paints, through the host's own measure (ink_range). */
+static int mac_gpu_ink_box(void *ctx, int list_id, size_t first, size_t last, const double m[6],
+                           int depth, GpuInkBox *out) {
+  (void)ctx;
+  if (list_id >= g_layer_count) return 0;
+  CmdList *l = list_id < 0 ? &g_root : &g_layers[list_id].list;
+  InkBox ink;
+  ink.x0 = ink.y0 = ink.x1 = ink.y1 = 0.0;
+  ink.any = 0;
+  ink.full = 0;
+  ink_range(&ink, l, first, last, CGAffineTransformMake(m[0], m[1], m[2], m[3], m[4], m[5]), depth);
+  out->x0 = ink.x0;
+  out->y0 = ink.y0;
+  out->x1 = ink.x1;
+  out->y1 = ink.y1;
+  out->any = ink.any;
+  out->full = ink.full;
+  return 1;
+}
+
+/** The draw a deferred fallback left in the scene, by raster job index. */
+static int g_scene_job_draw[COMP_MAX_LAYERS];
+
+/** Queues a CoreGraphics raster of this chunk for the frame's batch on the compositor's raster
+ *  pool, and leaves a fallback image in its place in paint order. The pixels and the box are
+ *  installed together once the batch is done (see mac_gpu_fallback_flush). */
+static int mac_gpu_chunk_raster(GpuScene *s, const CompWalkChunk *c, CompRect region,
+                                uint64_t key) {
+  if (g_job_count >= COMP_MAX_LAYERS) return 0;
+  int image = gpu_scene_defer_image(s, c->alpha);
+  if (image < 0) return 0;
+  int at = g_job_count++;
+  RasterJob *job = &g_jobs[at];
+  memset(job, 0, sizeof(*job));
+  job->chunk = *c;
+  job->m = c->m;
+  job->clips = 1;
+  job->region = region;
+  job->entry = image; // a GPU scene job: the GpuImage that takes the pixels, not a WinChunk
+  job->key = key;
+  g_scene_job_draw[at] = s->draw_count - 1;
+  g_gpu_scene_rasters++;
+  return 1;
+}
+
+/** A keyless chunk the scene can't lower command by command: raster it once for this frame and
+ *  draw that picture where the compositor would. Nothing is kept across frames, since the pixels
+ *  aren't pinned by the commands; a media chunk takes the media texture path instead. */
+static int mac_gpu_chunk_transient(GpuScene *s, const CompWalkChunk *c, int pw, int ph) {
+  CompRect region = chunk_region(c, &c->m, pw, ph);
+  if (region.w <= 0 || region.h <= 0) return 1;
+  // The cache lives across frames, so the key names this frame and this chunk: a fresh raster
+  // every frame, and entries age out instead of being reused for other pixels.
+  uint64_t key = 0x243f6a8885a308d3ull;
+  key = key_mix(key, gpu_scene_seq());
+  key = key_mix(key, (uint64_t)(uint32_t)c->list_id | ((uint64_t)(uint32_t)c->first << 32));
+  key = key_mix(key, (uint64_t)(uint32_t)c->count);
+  for (int i = 0; i < 16; i++) key = key_double(key, c->m.m[i]);
+  key = key_double(key, c->alpha);
+  for (int k = 0; k < c->clip_count; k++) {
+    key = key_double(key, c->clips[k].x);
+    key = key_double(key, c->clips[k].y);
+    key = key_double(key, c->clips[k].w);
+    key = key_double(key, c->clips[k].h);
+  }
+  if (key == 0) key = 1;
+  return mac_gpu_chunk_raster(s, c, region, key);
+}
+
+/** key_range for a chunk whose unpinnable commands are canvases: each canvas command's hash
+ *  carries the canvas's generation, which moves whenever its pixels do, so the chunk's picture
+ *  can be kept until the canvas is drawn into again. Answers 0 for a video or an unknown canvas,
+ *  whose pixels the commands don't pin down. */
+static int mac_gpu_key_range_canvas(uint64_t *out, CmdList *l, size_t first, size_t count,
+                                    int depth) {
+  uint64_t h = *out;
+  for (size_t i = 0; i < count; i++) {
+    const Cmd *cmd = &l->cmds[first + i];
+    if (cmd->kind == CMD_VIDEO) return 0;
+    if (cmd->kind == CMD_CANVAS) {
+      Canvas *cv = canvas_at(cmd->image);
+      if (cv == NULL || cv->ctx == NULL) return 0;
+      h = key_cmd(h, cmd);
+      h = key_mix(h, (uint64_t)cv->gen);
+      continue;
+    }
+    if (cmd->kind == CMD_LAYER_REF) {
+      if (depth >= 6 || cmd->layer < 0 || cmd->layer >= g_layer_count) return 0;
+      CmdList *inner = &g_layers[cmd->layer].list;
+      h = key_mix(h, 0x6c62272e07bb0142ull);
+      if (!mac_gpu_key_range_canvas(&h, inner, 0, inner->count, depth + 1)) return 0;
+      continue;
+    }
+    h = key_cmd(h, cmd);
+  }
+  *out = h;
+  return 1;
+}
+
+/** The key of a chunk that holds canvases: the same state chunk_key hashes, with each canvas's
+ *  generation standing in for pixels that change without a command. Answers 0 when the chunk
+ *  can't be pinned down this way (a video, a canvas with no context). */
+static uint64_t mac_gpu_canvas_key(const CompWalkChunk *c, int pw, int ph) {
+  if (c->count <= 0 || c->list_id >= g_layer_count) return 0;
+  CmdList *l = c->list_id < 0 ? &g_root : &g_layers[c->list_id].list;
+  if ((size_t)(c->first + c->count) > l->count) return 0;
+  uint64_t h = 0x243f6a8885a308d3ull;
+  h = key_mix(h, (uint64_t)g_raster_epoch);
+  h = key_mix(h, (uint64_t)(c->list_id < 0) | ((uint64_t)(uint32_t)c->full << 2) |
+                     ((uint64_t)(uint32_t)c->transforms << 8) |
+                     ((uint64_t)(uint32_t)c->mask_role << 24) |
+                     ((uint64_t)(uint32_t)c->mask_id << 32));
+  h = key_mix(h, (uint64_t)(uint32_t)pw | ((uint64_t)(uint32_t)ph << 32));
+  for (int i = 0; i < 16; i++) h = key_double(h, c->m.m[i]);
+  h = key_double(h, c->bx);
+  h = key_double(h, c->by);
+  h = key_double(h, c->bw);
+  h = key_double(h, c->bh);
+  h = key_mix(h, (uint64_t)c->clip_count);
+  for (int k = 0; k < c->clip_count; k++) {
+    h = key_double(h, c->clips[k].x);
+    h = key_double(h, c->clips[k].y);
+    h = key_double(h, c->clips[k].w);
+    h = key_double(h, c->clips[k].h);
+    h = key_double(h, c->clips[k].r);
+  }
+  if (!mac_gpu_key_range_canvas(&h, l, (size_t)c->first, (size_t)c->count, 0)) return 0;
+  return h == 0 ? 1 : h;
+}
+
+/** Whether a run of commands has anything to paint. A run of clips, transforms and effects alone
+ *  changes the state the next run sits in, but leaves no pixels of its own, so the scene can skip
+ *  it instead of rastering an empty picture. */
+static int mac_gpu_range_paints(CmdList *l, size_t first, size_t count) {
+  for (size_t i = 0; i < count; i++) {
+    size_t at = first + i;
+    if (at >= l->count) break;
+    switch (l->cmds[at].kind) {
+      case CMD_CLIP:
+      case CMD_UNCLIP:
+      case CMD_CLIP_ROUND:
+      case CMD_CLIP_POLY:
+      case CMD_CLIP_ELLIPSE:
+      case CMD_CLIP_SHAPE:
+      case CMD_TRANSFORM:
+      case CMD_EFFECT_PUSH:
+      case CMD_EFFECT_POP:
+      case CMD_MASK_PUSH:
+      case CMD_MASK_SPLIT:
+      case CMD_MASK_POP:
+      case CMD_PERSPECTIVE_PUSH:
+      case CMD_PERSPECTIVE_POP:
+        break;
+      default:
+        return 1;
+    }
+  }
+  return 0;
+}
+
+/** Rasters a chunk with CoreGraphics and adds it as a cached image quad. Answers 1 when the span
+ *  was added (or painted nothing), 0 when the frame must use the existing replay. */
+static int mac_gpu_fallback_raster_batch(void *ctx, GpuScene *s, GpuRasterDevice *dev,
+                                         const CompWalkChunk *c, int pw, int ph) {
+  (void)ctx;
+  if (dev == NULL) return 0;
+  CmdList *list = c->list_id < 0 ? &g_root
+                                : (c->list_id < g_layer_count ? &g_layers[c->list_id].list : NULL);
+  if (list == NULL || (size_t)c->first >= list->count) return 0;
+  if (!mac_gpu_range_paints(list, (size_t)c->first, (size_t)c->count)) return 1;
+  CompRect region = chunk_region(c, &c->m, pw, ph);
+  if (region.w <= 0 || region.h <= 0) return 1;
+  uint64_t key = chunk_key(c, 0, &c->m, pw, ph);
+  // A chunk whose pixels its commands don't pin down (a canvas, a video): a canvas in an opacity
+  // group or a transform still draws from its own texture; anything else keys on the canvases'
+  // generations, so a still canvas is kept across frames and only a redrawn one rasters again;
+  // a video or an unkeyable run rasters for this frame only. Either way the frame joins the GPU
+  // scene instead of falling back whole.
+  if (key == 0) {
+    if (gpu_scene_chunk_media(s, c, pw, ph)) return 1;
+    key = mac_gpu_canvas_key(c, pw, ph);
+    if (key == 0) return mac_gpu_chunk_transient(s, c, pw, ph);
+  }
+  int x = 0, y = 0, w = 0, h = 0;
+  int tex = dev->ops->fallback_lookup(dev->impl, key, &x, &y, &w, &h);
+  if (tex < 0) {
+    // Only a cache miss pays the CoreGraphics raster; unchanged content draws its kept texture.
+    return mac_gpu_chunk_raster(s, c, region, key);
+  }
+  if (!gpu_scene_place_image(s, x, y, w, h, tex, c->alpha)) return 0;
+  gpu_scene_note_fallback_span(s, c, key, (CompRect){x, y, w, h});
+  return 1;
+}
+
+/** Removes the draw a raster that painted nothing left in paint order; the chunk then draws
+ *  nothing, as the replay of it would. `idx` is in increasing order. */
+static void mac_gpu_drop_draws(GpuScene *s, const int *idx, int n) {
+  if (n <= 0) return;
+  int w = 0, k = 0;
+  for (int r = 0; r < s->draw_count; r++) {
+    while (k < n && idx[k] < r) k++;
+    if (k < n && idx[k] == r) {
+      k++;
+      continue;
+    }
+    if (w != r) s->draws[w] = s->draws[r];
+    w++;
+  }
+  s->draw_count = w;
+}
+
+/** Runs the frame's fallback rasters together on the compositor's raster pool, then gives each
+ *  picture to the image quad that was left for it. A chunk whose raster paints nothing (a clip
+ *  that cut everything away, say) loses its draw, as the replay would paint nothing there.
+ *  Answers 1 when every picture landed. */
+static int mac_gpu_fallback_flush(void *ctx, GpuScene *s, GpuRasterDevice *dev) {
+  (void)ctx;
+  if (g_job_count == 0) return 1;
+  start_raster_jobs();
+  wait_raster_jobs();
+  static int drops[COMP_MAX_LAYERS];
+  int ndrops = 0, ok = 1;
+  for (int j = 0; j < g_job_count; j++) {
+    RasterJob *r = &g_jobs[j];
+    unsigned char *rgba = r->rgba;
+    r->rgba = NULL;
+    if (rgba == NULL || r->w <= 0 || r->h <= 0) {
+      free(rgba);
+      drops[ndrops++] = g_scene_job_draw[j];
+      continue;
+    }
+    int tex = dev != NULL ? dev->ops->fallback_texture(dev->impl, r->key, rgba, r->w, r->h, r->x,
+                                                       r->y)
+                          : -1;
+    free(rgba);
+    if (tex < 0 || r->entry < 0 || r->entry >= s->image_count) {
+      ok = 0;
+      break;
+    }
+    GpuImage *im = &s->images[r->entry];
+    im->texture_id = (gpu_u32)tex;
+    im->dst_box[0] = (float)(r->x / s->scale);
+    im->dst_box[1] = (float)(r->y / s->scale);
+    im->dst_box[2] = (float)(r->w / s->scale);
+    im->dst_box[3] = (float)(r->h / s->scale);
+    gpu_scene_note_fallback_span(s, &r->chunk, r->key, (CompRect){r->x, r->y, r->w, r->h});
+  }
+  for (int k = 0; k < g_job_count; k++) {
+    free(g_jobs[k].rgba);
+    g_jobs[k].rgba = NULL;
+  }
+  g_job_count = 0;
+  mac_gpu_drop_draws(s, drops, ndrops);
+  return ok;
+}
+
+/** A frame that gave up after queueing rasters discards them, so the compositor's own batch
+ *  later in the frame starts from an empty list. */
+static void mac_gpu_fallback_cancel(void *ctx, GpuScene *s) {
+  (void)ctx;
+  (void)s;
+  g_job_count = 0;
+}
+
+static GpuHostHooks g_mac_gpu_hooks = {
+  NULL,
+  NULL, // the backend is filled in when a frame starts
+  mac_gpu_chunk_source,
+  mac_gpu_text_emit_line,
+  mac_gpu_image_texture,
+  mac_gpu_canvas_texture,
+  mac_gpu_video_texture,
+  mac_gpu_ink_box,
+  mac_gpu_fallback_raster_batch,
+  mac_gpu_fallback_flush,
+  mac_gpu_fallback_cancel,
+};
+
+// --- The GPU raster frame entry points -------------------------------------------------------
+
+/** The fallback cache's size after a frame that cancelled, for the cancel path's tests. */
+static void print_gpu_cache_stats(const char *why) {
+  int entries = 0;
+  size_t bytes = 0;
+  gpu_metal_fallback_stats(g_gpu_metal, &entries, &bytes);
+  fprintf(stderr, "native: gpu_raster_%s: rasters=%lu fallback_entries=%d fallback_bytes=%zu\n",
+          why, g_gpu_scene_rasters, entries, bytes);
+}
+
+static int gpu_raster_frame(int target, double scale, int pw, int ph) {
+  if (!gpu_raster_on() || pw <= 0 || ph <= 0) return 0;
+  CompBackend *b = window_backend();
+  if (b == NULL) return 0;
+  if (g_gpu_metal == NULL) {
+    g_gpu_metal = gpu_metal_create(b, (__bridge void *)g_metal_layer);
+    if (g_gpu_metal != NULL) atexit(gpu_raster_shutdown);
+  }
+  if (g_gpu_metal == NULL) return 0;
+  GpuRasterDevice *dev = gpu_metal_device(g_gpu_metal);
+  if (dev == NULL) return 0;
+  g_gpu_scene_rasters = 0;
+  // Begin the frame first: the scene build touches fallback textures, whose LRU stamps carry the
+  // current frame number.
+  if (!dev->ops->begin_frame(dev->impl)) return 0;
+  dev->ops->fallback_begin_frame(dev->impl);
+  g_mac_gpu_hooks.backend = b;
+  if (!gpu_scene_build(&g_gpu_scene, dev, &g_mac_gpu_hooks, scale, pw, ph, g_background)) {
+    dev->ops->cancel_frame(dev->impl);
+    if (gpu_raster_stats()) print_gpu_cache_stats("cancel");
+    return 0;
+  }
+  if (!dev->ops->draw_scene(dev->impl, &g_gpu_scene, target, pw, ph)) {
+    dev->ops->cancel_frame(dev->impl);
+    if (gpu_raster_stats()) print_gpu_cache_stats("cancel");
+    return 0;
+  }
+  dev->ops->end_frame(dev->impl);
+  dev->ops->fallback_end_frame(dev->impl);
+  if (gpu_raster_stats()) {
+    int entries = 0;
+    size_t bytes = 0;
+    gpu_metal_fallback_stats(g_gpu_metal, &entries, &bytes);
+    fprintf(stderr, "native: gpu_raster_scene: fallbacks=%d rasters=%lu fallback_entries=%d fallback_bytes=%zu group_kb=%zu pass=%d\n",
+            g_gpu_scene.fallback_count, g_gpu_scene_rasters, entries, bytes,
+            (gpu_scene_group_bytes() + 1023u) / 1024u,
+            gpu_scene_passthrough_count(&g_gpu_scene));
+  }
+  return 1;
+}
+
+/** Waits until a GPU raster frame still sampling `tex` has completed, so the host can write that
+ *  texture again (a canvas's next present or upload, or a texture it is about to destroy). The
+ *  raster frames record their tracked reads in GpuMetal, apart from the compositor backend's
+ *  own waits, so the canvas paths call this as well as mt_tex_wait_idle. */
+static void gpu_raster_wait_texture(int tex) {
+  if (g_gpu_metal != NULL && tex >= 0) gpu_metal_wait_texture(g_gpu_metal, tex);
+}
+
+static int gpu_raster_frame_stage(void *texture, double scale, int pw, int ph) {
+  if (!gpu_raster_on() || texture == NULL || pw <= 0 || ph <= 0) return 0;
+  CompBackend *b = window_backend();
+  if (b == NULL) return 0;
+  if (g_gpu_metal == NULL) {
+    g_gpu_metal = gpu_metal_create(b, (__bridge void *)g_metal_layer);
+    if (g_gpu_metal != NULL) atexit(gpu_raster_shutdown);
+  }
+  if (g_gpu_metal == NULL) return 0;
+  GpuRasterDevice *dev = gpu_metal_device(g_gpu_metal);
+  if (dev == NULL || dev->ops->set_stage_texture == NULL) return 0;
+  dev->ops->set_stage_texture(dev->impl, texture);
+  return gpu_raster_frame(-1, scale, pw, ph);
+}
+
+static void gpu_raster_shutdown(void) {
+  if (g_gpu_metal != NULL) {
+    gpu_metal_destroy(g_gpu_metal);
+    g_gpu_metal = NULL;
+  }
+  gpu_scene_destroy(&g_gpu_scene);
+  if (g_gpu_atlas_ready) {
+    gpu_atlas_free(&g_gpu_atlas);
+    if (g_gpu_text_fonts != NULL) gpu_text_fonts_destroy(g_gpu_text_fonts);
+    g_gpu_text_fonts = NULL;
+    g_gpu_atlas_ready = 0;
+  }
+}
+
+static int gpu_raster_readback(int target, unsigned char *out, int stride) {
+  if (g_gpu_metal == NULL) return 0;
+  return gpu_metal_readback(g_gpu_metal, target, out, stride);
+}
+
 // --- GPU canvas: drawing a batch --------------------------------------------------------------
 
 /** Draws a batch on the CPU, for a canvas with no texture to draw into: a flat snapshot, or a
@@ -13948,28 +14513,12 @@ static int mask_split_wanted(CompBackend *b) {
 /** Composites the frame into `target` (-1 for the window's drawable), reusing the tiles the last
  *  frame left, and presents it. Every chunk is drawn from a picture of its own current commands:
  *  one the last frame had, or one rastered now. Answers 1 when the target was drawn. */
-/** Whether a page the nested walk can't split falls back to the grouped walk. On by default;
- *  NATIVE_COMPOSITOR_GROUPED=0 keeps the old flat replay, for measuring the difference. */
-static int compositor_grouped_fallback(void) {
-  static int on = -1;
-  if (on < 0) {
-    const char *env = getenv("NATIVE_COMPOSITOR_GROUPED");
-    on = !(env != NULL && env[0] == '0' && env[1] == 0);
-  }
-  return on;
-}
-
 static int composite_frame_into(CompBackend *b, int target, double scale, int pw, int ph) {
-  // A windowed frame the presenter takes is drawn straight into the stage the presenter shows it
-  // from: that stage is the picture a damaged frame patches, so no second texture copies it.
-  int staged = target < 0 && mt_presenter_active(b);
   // A damaged frame paints the damaged region over the picture the last frame presented, instead
-  // of drawing the page again; with no picture to patch, it is painted whole below.
+  // of drawing the page again; with no picture to patch, it is painted whole by the caller.
   if (g_damage_frame) {
     g_damage_frame = 0;
-    int picture = staged ? mt_stage_picture_ready(b, pw, ph)
-                         : (g_pic_cur >= 0 && g_pic_w == pw && g_pic_h == ph);
-    if (picture) {
+    if (target < 0 && mt_layer_picture_ready(b, pw, ph)) {
       return composite_damaged_into(b, target, scale, pw, ph);
     }
     // A damaged list is only part of the page: drawing it as a whole frame would show the rest
@@ -13980,10 +14529,10 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
     win_drop_all(); // the tiles were rastered for another scale
     g_win_scale = scale;
   }
-  // The frame is drawn into a picture of its own first, which the window shows and a damaged
-  // frame patches next time. With the presenter it is the stage the frame is presented from.
-  int pic = staged ? -1 : (win_pic_ensure(b, pw, ph) ? (g_pic_cur == 0 ? 1 : 0) : -1);
-  int into = staged ? -1 : (pic >= 0 ? g_pic_tex[pic] : target);
+  // A windowed frame is drawn into the retained picture while damaged frames keep arriving, which
+  // the present copies to a drawable; otherwise it is drawn straight into the drawable (or, for a
+  // snapshot, into its target), so it pays no full-screen copy at all.
+  int into = target;
   CompWalk *walk = (CompWalk *)malloc(sizeof(CompWalk));
   // A mask is split into its image and its content only when this backend can composite them.
   comp_walk_set_mask_split(mask_split_wanted(b));
@@ -14028,7 +14577,6 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
       }
     }
   }
-  g_pic_chunked = chunked && pic >= 0;
   unsigned char *flat = NULL;
   double flat_ms = 0;
   if (!chunked) {
@@ -14325,16 +14873,12 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
     }
   }
   free(flat);
-  if (staged && !mt_pass_open(b)) {
-    // Every stage is with the presenter: this frame drew nothing, and the next damaged frame is
-    // painted whole rather than patched over a picture that missed it.
-    mt_drop_stage_picture(b);
+  if (!mt_pass_open(b)) {
+    // The frame's target could not be had (a drawable the layer refused): it drew nothing, and the
+    // next damaged frame is painted whole rather than patched over a picture that missed it.
+    mt_layer_picture_drop(b);
   }
   b->vt->present(b);
-  if (!staged && pic >= 0) {
-    win_pic_show(b, target, g_pic_tex[pic], pw, ph);
-    g_pic_cur = pic;
-  }
   // A chunk that outgrew the budget was drawn from textures of its own: release them now, after
   // the frame that reads them is on the GPU's queue.
   for (int i = 0; chunked && i < g_win_count; i++) {
@@ -14398,39 +14942,19 @@ static int composite_damaged_into(CompBackend *b, int target, double scale, int 
     if (by > ph) by = ph;
     if (bx > ax && by > ay) region = (CompRect){ax, ay, bx - ax, by - ay};
   }
-  // A damaged list is the page clipped to the damaged rects: drawing it as a whole frame would
-  // leave everything outside them empty. Even when the region covers most of the frame, the
-  // patch is the only correct draw — the rest of the picture is what stays.
+  // The base is the picture the last presented frame was drawn into: the patch is drawn over it in
+  // place, and the present copies the picture to a drawable. A frame whose target is a texture of
+  // its own (a snapshot) has no such picture, and a damaged list can't be drawn as a whole frame.
+  if (target >= 0 || !mt_layer_picture_ready(b, pw, ph) ||
+      !mt_layer_picture_patch_begin(b, pw, ph)) {
+    return 0; // the frame is dropped, and the next one is painted whole
+  }
   double raster_started = now_ms();
   unsigned char *rgba = NULL;
   if (region.w > 0 && region.h > 0) {
     raster_region_rgba(scale, region, (double)pw / scale, (double)ph / scale, &rgba);
   }
   double raster_ms = now_ms() - raster_started;
-  // With the presenter the base is the stage the last frame was drawn into, and the patch is drawn
-  // into the stage this frame will be presented from; without it the two are the host's pictures.
-  int staged = target < 0 && mt_presenter_active(b);
-  int cur = -1, next = -1;
-  if (staged) {
-    if (!mt_stage_picture_ready(b, pw, ph)) {
-      free(rgba); // the frame is dropped: the region's pixels go with it
-      return 0;
-    }
-    b->vt->pass_begin(b, -1, pw, ph, 0);
-    if (!mt_draw_stage_picture(b)) {
-      // Every stage is with the presenter: no picture was made this frame, so the next one is
-      // painted whole rather than patched over a picture that missed this change.
-      mt_drop_stage_picture(b);
-      free(rgba); // the frame is dropped: the region's pixels go with it
-      return 0;
-    }
-  } else {
-    cur = g_pic_cur;
-    next = cur == 0 ? 1 : 0;
-    b->vt->pass_begin(b, g_pic_tex[next], pw, ph, 0);
-    CompMatrix identity = comp_matrix_identity();
-    b->vt->draw_quad(b, g_pic_tex[cur], (CompRect){0, 0, pw, ph}, &identity, 1.0f, NULL, 0.0f);
-  }
   if (rgba != NULL) {
     if (g_patch_tex < 0 || g_patch_w != region.w || g_patch_h != region.h) {
       if (g_patch_tex >= 0) b->vt->tex_destroy(b, g_patch_tex);
@@ -14446,10 +14970,6 @@ static int composite_damaged_into(CompBackend *b, int target, double scale, int 
     free(rgba);
   }
   b->vt->present(b);
-  if (!staged) {
-    win_pic_show(b, target, g_pic_tex[next], pw, ph);
-    g_pic_cur = next;
-  }
   if (g_win_stats) {
     fprintf(stderr, "native: composite damage region=%d,%d %dx%d rasterms=%g rects=%d\n",
             region.x, region.y, region.w, region.h, raster_ms, g_damage_count);
