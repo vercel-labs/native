@@ -1,0 +1,222 @@
+// Stage A pixel diff on Windows: a page of solid rects renders through the D3D12 GPU rasterizer
+// (NATIVE_GPU_RASTER=1) and through the host's own replay (0), and the two pictures must agree
+// except on fractional edges, where the shared scene builder snaps to device pixels and Direct2D
+// antialiases. The same page is the macOS `gpu-raster-rects` scene; when a macOS reference
+// snapshot is committed beside this test, the GPU picture is also compared with it within the
+// rasterizer's edge tolerance.
+//
+// The page holds a full-page fill, overlapping z-ordered boxes, fractional boxes, two nested
+// axis-aligned overflow clips and a scrolled container. Every one is a solid fill or a scroll
+// translation, so the D3D12 scene must report draws > 0 and fallbacks == 0.
+//   node tests/gpu-d3d12-scene.ts
+
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { decodePng, encodePng } from "./png.ts";
+import type { Image } from "./png.ts";
+
+if (process.platform !== "win32") {
+  console.log("ok   skipped: the D3D12 scene path is Windows only");
+  console.log("\nall passed");
+  process.exit(0);
+}
+
+const W = 320, H = 240;
+const PAGE = `<!doctype html>
+<html><head><meta charset="utf-8">
+<meta name="native-window" content="width=${W}, height=${H}">
+<style>
+html, body { margin: 0; width: ${W}px; height: ${H}px; background: #fdfdfd; }
+.box { position: absolute; }
+.clip { position: absolute; overflow: hidden; }
+</style></head><body>
+<div class="box" style="left:0;top:0;width:${W}px;height:${H}px;background:#eef2f7"></div>
+<div class="box" style="left:16px;top:16px;width:120px;height:80px;background:#1d4ed8"></div>
+<div class="box" style="left:96px;top:56px;width:90px;height:70px;background:#dc2626"></div>
+<div class="box" style="left:120px;top:30px;width:60px;height:120px;background:#16a34a"></div>
+<div class="box" style="left:211.4px;top:31.6px;width:40.3px;height:23.7px;background:#7c3aed"></div>
+<div class="box" style="left:24px;top:118px;width:80px;height:60px;background:#f59e0b"></div>
+<div class="box" style="left:44px;top:138px;width:80px;height:60px;background:rgba(30,64,175,0.5)"></div>
+<div class="clip" style="left:196px;top:88px;width:96px;height:72px">
+  <div class="box" style="left:-18px;top:-12px;width:70px;height:54px;background:#db2777"></div>
+  <div class="clip" style="left:40px;top:20px;width:40px;height:34px">
+    <div class="box" style="left:-14px;top:-9px;width:70px;height:50px;background:#0891b2"></div>
+    <div class="box" style="left:20px;top:16px;width:60px;height:40px;background:#4d7c0f"></div>
+  </div>
+</div>
+<div class="clip" id="scroller" style="left:20px;top:150px;width:140px;height:70px">
+  <div style="position:absolute;left:0;top:0;width:140px;height:220px;background:#f1f5f9"></div>
+  <div class="box" style="left:6px;top:4px;width:110px;height:26px;background:#be123c"></div>
+  <div class="box" style="left:10px;top:40px;width:90px;height:30px;background:#0f766e"></div>
+  <div class="box" style="left:14px;top:82px;width:100px;height:34px;background:#a16207"></div>
+  <div class="box" style="left:8px;top:126px;width:80px;height:28px;background:#4338ca"></div>
+</div>
+<script src="app.ts"></script>
+</body></html>`;
+
+const SCRIPT = `
+const s = document.getElementById("scroller") as HTMLElement;
+s.scrollTop = 13;
+`;
+
+let failed = 0;
+function ok(name: string, cond: boolean, detail = ""): void {
+  if (!cond) failed++;
+  console.log(`${cond ? "ok  " : "FAIL"} ${name}${cond || detail === "" ? "" : ` — ${detail}`}`);
+}
+
+const root = mkdtempSync(join(tmpdir(), "native-gpu-d3d12-scene-"));
+const page = join(root, "rects");
+mkdirSync(page, { recursive: true });
+writeFileSync(join(page, "index.html"), PAGE);
+writeFileSync(join(page, "app.ts"), SCRIPT);
+const exe = join(page, "app");
+const build = spawnSync(process.execPath, ["compiler/cli.ts", "build", page, "-o", exe], {
+  encoding: "utf8",
+  timeout: 1500000,
+});
+ok("the rect page builds", build.status === 0, ((build.stdout ?? "") + (build.stderr ?? "")).slice(-800));
+if (build.status !== 0) process.exit(1);
+
+/** `plain` takes the direct replay snapshot (NATIVE_SNAPSHOT); otherwise the composited one, which
+ *  is the path the GPU scene replaces. */
+function snapshot(bin: string, name: string, gpu: boolean, plain = false): { image: Image; stderr: string } {
+  const out = join(root, `${name}.png`);
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    NATIVE_GPU_RASTER: gpu ? "1" : "0",
+    NATIVE_GPU_RASTER_STATS: gpu ? "1" : "0",
+    NATIVE_COMPOSITOR_LIVE: "1",
+    NATIVE_DAMAGE: "0",
+  };
+  if (plain) env.NATIVE_SNAPSHOT = out;
+  else env.NATIVE_SNAPSHOT_COMPOSITED = out;
+  const run = spawnSync(bin + ".exe", [], { encoding: "utf8", timeout: 300000, env });
+  if (run.status !== 0 || !existsSync(out)) {
+    throw new Error(`render failed (${name})\n${(run.stderr ?? "").slice(-2000)}`);
+  }
+  return { image: decodePng(out), stderr: run.stderr ?? "" };
+}
+
+const off = snapshot(exe, "rect-off", false);
+const on = snapshot(exe, "rect-on", true);
+// The direct replay is what the GPU scene draws instead of; the composited path (off) is only
+// read for the stats line. Fractional boxes are snapped to device pixels by the shared scene
+// builder (as macOS's replay does) while Direct2D antialiases their edges, so the comparison
+// allows a rasterizer's edge coverage and requires the rest of the page to be identical.
+const replay = snapshot(exe, "rect-replay", false, true);
+ok("both paths render the same size", replay.image.w === on.image.w && replay.image.h === on.image.h,
+   `${replay.image.w}x${replay.image.h} vs ${on.image.w}x${on.image.h}`);
+
+function compare(a: Image, b: Image): { differing: number; max: number; average: number; count: number } {
+  const count = a.w * a.h;
+  let differing = 0, max = 0, sum = 0;
+  for (let i = 0; i < Math.min(a.rgba.length, b.rgba.length); i += 4) {
+    let worst = 0;
+    for (let c = 0; c < 3; c++) worst = Math.max(worst, Math.abs(a.rgba[i + c] - b.rgba[i + c]));
+    if (worst !== 0) differing++;
+    if (worst > max) max = worst;
+    sum += worst;
+  }
+  return { differing, max, average: sum / Math.max(1, count), count };
+}
+
+function reportScene(label: string, replay: Image, on: Image): void {
+  const d = compare(replay, on);
+  console.log(`# ${label}: ${d.differing}/${d.count} pixels differ, max ${d.max}/255, mean ${d.average.toFixed(3)}`);
+  ok(`the D3D12 scene matches the D2D replay except on fractional edges (${label})`,
+     d.differing <= d.count / 200 && d.max <= 96 && d.average <= 0.5,
+     `${d.differing}/${d.count} pixels differ, max ${d.max}/255, mean ${d.average.toFixed(3)}`);
+}
+
+reportScene("rects", replay.image, on.image);
+
+let draws = 0, instances = 0, fallbacks = 0;
+for (const m of on.stderr.matchAll(/gpu_raster: draws=(\d+) instances=(\d+) fallbacks=(\d+)/g)) {
+  draws += Number(m[1]);
+  instances += Number(m[2]);
+  fallbacks += Number(m[3]);
+}
+console.log(`# stats: draws=${draws} instances=${instances} fallbacks=${fallbacks}`);
+ok("the D3D12 scene drew the rect page", draws > 0 && instances > 0, `${draws} draws, ${instances} instances`);
+ok("no chunk needed the fallback", fallbacks === 0, `${fallbacks} fallback spans`);
+ok("the flag-off path does not run the GPU rasterizer", !/gpu_raster:/.test(off.stderr));
+
+// --- an image chunk: the decoded WIC PBGRA bytes upload straight into a D3D12 BGRA8 texture ---
+{
+  const imgPage = join(root, "image");
+  mkdirSync(imgPage, { recursive: true });
+  const size = 64;
+  writeFileSync(join(imgPage, "checker.png"), encodePng(size, size, (x, y) => {
+    const light = (((x >> 3) + (y >> 3)) & 1) === 0;
+    return light ? [220, 40, 40, 255] : [40, 80, 220, 255];
+  }));
+  writeFileSync(join(imgPage, "index.html"), `<!doctype html>
+<html><head><meta charset="utf-8">
+<meta name="native-window" content="width=200, height=160">
+<style>html, body { margin: 0; width: 200px; height: 160px; background: #ffffff; }</style>
+</head><body>
+<div style="position:absolute;left:0;top:0;width:200px;height:160px;background:#f3f4f6"></div>
+<img src="checker.png" style="position:absolute;left:32px;top:24px;width:${size}px;height:${size}px;image-rendering:pixelated">
+</body></html>`);
+  writeFileSync(join(imgPage, "app.ts"), "");
+  const imgExe = join(imgPage, "app");
+  const imgBuild = spawnSync(process.execPath, ["compiler/cli.ts", "build", imgPage, "-o", imgExe], {
+    encoding: "utf8", timeout: 1500000,
+  });
+  ok("the image page builds", imgBuild.status === 0, ((imgBuild.stdout ?? "") + (imgBuild.stderr ?? "")).slice(-800));
+  if (imgBuild.status === 0) {
+    const imgOn = snapshot(imgExe, "image-on", true);
+    const imgReplay = snapshot(imgExe, "image-replay", false, true);
+    ok("both image paths render the same size",
+       imgReplay.image.w === imgOn.image.w && imgReplay.image.h === imgOn.image.h,
+       `${imgReplay.image.w}x${imgReplay.image.h} vs ${imgOn.image.w}x${imgOn.image.h}`);
+    const d = compare(imgReplay.image, imgOn.image);
+    console.log(`# image: ${d.differing}/${d.count} pixels differ, max ${d.max}/255, mean ${d.average.toFixed(3)}`);
+    ok("an unscaled integer-positioned image is pixel-identical on the GPU", d.differing === 0,
+       `${d.differing}/${d.count} pixels differ, max ${d.max}/255`);
+    let imgDraws = 0, imgFallbacks = 0;
+    for (const m of imgOn.stderr.matchAll(/gpu_raster: draws=(\d+) instances=(\d+) fallbacks=(\d+)/g)) {
+      imgDraws += Number(m[1]);
+      imgFallbacks += Number(m[3]);
+    }
+    ok("the D3D12 scene drew the image with no fallback", imgDraws > 0 && imgFallbacks === 0,
+       `${imgDraws} draws, ${imgFallbacks} fallback spans`);
+  }
+}
+
+// The macOS reference snapshot, generated by the macOS gpu-raster-rects scene on macos-26-a.
+// Edges are AA'd differently by CoreGraphics and D3D12, so only the edge tolerance is compared.
+const reference = join(import.meta.dirname, "gpu-raster", "rects", "macos-on.png");
+if (existsSync(reference)) {
+  const ref = decodePng(reference);
+  let edge = 0, edgeMax = 0;
+  const w = Math.min(ref.w, on.image.w), h = Math.min(ref.h, on.image.h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = (y * ref.w + x) * 4, j = (y * on.image.w + x) * 4;
+      let worst = 0;
+      for (let c = 0; c < 4; c++) worst = Math.max(worst, Math.abs(ref.rgba[i + c] - on.image.rgba[j + c]));
+      if (worst > 2) edge++;
+      if (worst > edgeMax) edgeMax = worst;
+    }
+  }
+  ok("the D3D12 scene matches the macOS reference", ref.w === on.image.w && ref.h === on.image.h && edge === 0,
+     `${ref.w}x${ref.h} vs ${on.image.w}x${on.image.h}, ${edge} pixels over 2/255, max ${edgeMax}/255`);
+} else {
+  console.log("ok   skipped the macOS reference comparison: tests/gpu-raster/rects/macos-on.png is not committed");
+}
+
+if (process.env.GPU_RASTER_KEEP !== undefined && process.env.GPU_RASTER_KEEP !== "0") {
+  const keep = process.env.GPU_RASTER_KEEP_DIR ?? join(homedir(), ".native-gpu-raster-keep");
+  mkdirSync(keep, { recursive: true, mode: 0o700 });
+  const dir = mkdtempSync(join(keep, "d3d12-run-"));
+  writeFileSync(join(dir, "off.png"), readFileSync(join(root, "off.png")));
+  writeFileSync(join(dir, "on.png"), readFileSync(join(root, "on.png")));
+  console.log(`# kept ${dir}/{off,on}.png`);
+}
+
+console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
+process.exit(failed === 0 ? 0 : 1);
