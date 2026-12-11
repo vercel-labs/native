@@ -22,6 +22,7 @@ import { dirty, invalidateStyle, invalidateStyleOf } from "./invalidation.ts";
 import { animationTick } from "./animation.ts";
 import { flushLayoutHook } from "./layout-flush-hook.ts";
 import { isReplaced, len as boxLen, zeroIfNaN } from "./layout/box-model.ts";
+import { containingBlock } from "./layout/positioned.ts";
 import {
   computeStyles, featureSpec, logicalPhysicalProp, paletteName, registerFeatureSpec, registerPaletteName,
   registerVariationSpec, tables, variationSpec,
@@ -532,14 +533,16 @@ function hasLayoutBox(el: Node): boolean {
  */
 function containingInlineSize(el: Node): number {
   const pos = el.sv[P.P_POSITION];
-  if (pos === P.POS_FIXED) return viewport.w;
-  if (pos === P.POS_ABSOLUTE) {
-    // An absolutely positioned box measures against the nearest positioned ancestor's padding box,
-    // and against the initial containing block when there is none.
-    for (let a = el.parentElement; a !== null; a = a.parentElement) {
-      if (a.sv[P.P_POSITION] !== P.POS_STATIC) return a.clientWidth;
-    }
-    return viewport.w;
+  if (pos === P.POS_FIXED || pos === P.POS_ABSOLUTE) {
+    // A grid's out-of-flow box whose containing block the grid is takes the grid area it was
+    // placed in (CSS Grid 9.1), not the container's content box.
+    if (el.gridCbValid) return el.gridCbW;
+    // The containing block of a fixed or absolute box is the padding box of the nearest ancestor
+    // that establishes one: a positioned ancestor for absolute boxes, and a transformed,
+    // filtered, clipped or masked one for both (CSS Transform, Filter Effects, Masking). Layout
+    // already works that out; null is the initial containing block, the viewport.
+    const cb = containingBlock(el);
+    return cb instanceof Element ? cb.clientWidth : viewport.w;
   }
   const parent = el.parentElement;
   if (parent !== null) {
