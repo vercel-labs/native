@@ -21,6 +21,7 @@ import { hasTransform, pageQuad } from "./transform.ts";
 import { hasMask } from "./mask.ts";
 import { elementFilter, elementBackdropFilter } from "./filters.ts";
 import { display, isReplaced, borderPx } from "./layout/box-model.ts";
+import { hasBackgroundImage } from "./background.ts";
 import { hostCompositorOn } from "./host.ts";
 import { isScrollContainer } from "./layout/flex.ts";
 
@@ -279,6 +280,10 @@ export function computeDamage(): void {
   let surfaceRects: number[][] = [];
   let surfaceNodes: Node[] = [];
   let surfaceCovered: boolean[] = [];
+  // Surfaces whose box the texture does not replace whole (a cleared or translucent canvas): the
+  // page under them is painted with them, so their rectangles join the page walk. They are still
+  // a texture upload, not page content, so their area doesn't count towards the page's budget.
+  const withPage: number[][] = [];
   for (let i = 0; i < paintDamage.surfaces.length; i++) {
     const node = paintDamage.surfaces[i];
     if (!node.isConnected) return damageFull("disconnected");
@@ -287,14 +292,18 @@ export function computeDamage(): void {
     if (now === null) return damageFull("no-bounds");
     const rect = before === null ? now : union(before, now);
     // A surface with nothing composed around it is drawn on its own over the page the host keeps,
-    // so the boxes under it are not painted at all; anything else is page damage, as before.
-    if (paintsAlone(node)) {
+    // so the boxes under it are not painted at all; anything else is page damage, as before. The
+    // box must also be one the quad replaces whole (surfaceReplacesBox): a transparent texture
+    // blended over the kept picture would leave the drawing it replaced showing.
+    if (paintsAlone(node) && surfaceReplacesBox(node as Element)) {
       surfaceRects.push(rect);
       surfaceNodes.push(node);
       // A box painted over the surface would be covered by the surface's own pixels: the surface
       // is painted with the page instead.
       const own = surfaceBox(node);
       surfaceCovered.push(own !== null && paintsOverSurface(node, own));
+    } else if (paintsAlone(node)) {
+      withPage.push(rect);
     } else {
       rects.push(rect);
     }
@@ -305,7 +314,7 @@ export function computeDamage(): void {
   // A surface whose texture changed inside one has to be seen by the filter again, so it counts
   // as changed here too.
   addBackdropDamage(rects, paintDamage.nodes.concat(paintDamage.surfaces),
-                    paintDamage.rects.concat(surfaceRects), surfaceRects);
+                    paintDamage.rects.concat(surfaceRects, withPage), surfaceRects.concat(withPage));
   // A frame whose only damage is a surface's pixels has no page rectangles to merge.
   let merged: number[][] = [];
   if (rects.length > 0) {
@@ -313,6 +322,16 @@ export function computeDamage(): void {
     if (page === null) return damageFull(mergeReason);
     merged = page;
   }
+  // The surfaces painted with the page: a texture upload plus the boxes under them, so the budget
+  // they are merged against is the surface's, not the page's. The page walk paints them (they are
+  // in damage.rects), which is what redraws the content under a transparent canvas.
+  const uploads = (): number[][] | null => {
+    if (withPage.length === 0) return [];
+    return mergeRects(withPage, SURFACE_DAMAGE_AREA);
+  };
+  const upload = uploads();
+  if (upload === null) return damageFull(mergeReason);
+  if (upload.length > 0) merged = merged.concat(upload);
   // A surface the page's own damage reaches is painted by the page walk, in its place: drawn on its
   // own it would go over content painted above it, a backdrop filter's box or a sibling's.
   if (surfaceRects.length > 0) {
@@ -331,6 +350,9 @@ export function computeDamage(): void {
       const page = mergeRects(rects, PAGE_DAMAGE_AREA);
       if (page === null) return damageFull(mergeReason);
       merged = page;
+      const again = uploads();
+      if (again === null) return damageFull(mergeReason);
+      if (again.length > 0) merged = merged.concat(again);
       surfaceRects = keepRects;
       surfaceNodes = keepNodes;
     }
@@ -640,12 +662,34 @@ function overlaps(a: number[], b: number[]): boolean {
 }
 
 /**
+ * Whether the surface's own painting replaces every pixel of its box, so the box can be drawn on
+ * its own over the picture the host keeps. A canvas's bitmap can be transparent - a cleared
+ * canvas, a drawing with an alpha - and that picture holds the page *including* the surface's old
+ * pixels, so a partly transparent quad would blend the old drawing through instead of showing the
+ * page under it. The box is replaced whole only when the element's own opaque background fills it:
+ * the background and the quad together are opaque there (a video frame likewise, over the same
+ * background). A box that is faded, rounded, or has an image behind it may leave its old pixels
+ * showing at the edge or through it, and is painted as page damage so the content under it is
+ * repainted.
+ */
+function surfaceReplacesBox(node: Element): boolean {
+  // Its own alpha fades the quad it draws.
+  if (node.sv[P.P_OPACITY] < 1) return false;
+  if ((node.sv[P.P_BACKGROUND_COLOR] & 255) < 255) return false;
+  if (hasBackgroundImage(node)) return false;
+  if (node.sv[P.P_BORDER_TOP_LEFT_RADIUS] !== 0 || node.sv[P.P_BORDER_TOP_RIGHT_RADIUS] !== 0 ||
+      node.sv[P.P_BORDER_BOTTOM_RIGHT_RADIUS] !== 0 || node.sv[P.P_BORDER_BOTTOM_LEFT_RADIUS] !== 0) return false;
+  return true;
+}
+
+/**
  * Whether a surface can be drawn on its own: its texture is the only thing that changed in its
  * place, and a plain box around it means painting just the box puts every pixel where the walk
  * would have. A filter, a mask, a clip path, a blend, a transform, a will-change or a scroll above
  * it composes the surface with the page, so its place is painted as page damage instead. A group
  * opacity is carried onto the surface's own quad, and an overflow clip above it is fine when the
- * surface lies wholly inside the clip.
+ * surface lies wholly inside the clip. The box itself must be opaque under the quad
+ * (surfaceReplacesBox), or the old pixels show through what the quad doesn't cover.
  */
 function paintsAlone(node: Node): boolean {
   if (!(node instanceof Element)) return false;

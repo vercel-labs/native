@@ -643,6 +643,25 @@ function isInset(p: number): boolean {
  * works out. The values layout doesn't read are left out too (signKind): a list window moved by
  * a transform isn't laid out either.
  */
+/**
+ * Records a box's transform (and origin) signature. A transform lays nothing out, but the reach
+ * a box paints at grows its ancestors' scroll extents: a changed signature has to measure them
+ * again, so it asks for a layout pass. The self-only restyle path resolves a transform without
+ * running the rest of this pass, and calls this on its own.
+ */
+export function noteTransformInputs(el: Node): void {
+  if (!incremental.on) return;
+  const sv = el.sv;
+  const su = el.su;
+  let t = 0x510e527f | 0;
+  for (const p of transformSigProps) t = Math.imul(t ^ (sv[p] + 1) ^ (su[p] << 16), 0x01000193);
+  if (t !== el.lTransformSig) {
+    const known = el.lTransformSig !== -1;
+    el.lTransformSig = t;
+    if (known) dirty.layout = true;
+  }
+}
+
 export function noteLayoutInputs(el: Node): void {
   if (!incremental.on) return;
   if (el.lUnsupportedPass !== unsupportedLayout.pass && usesUnsupportedLayout(el)) {
@@ -689,15 +708,7 @@ export function noteLayoutInputs(el: Node): void {
     el.lInsets = ins;
     notePlacementChanged(el);
   }
-  // A transform lays nothing out, but the reach a box paints at grows its ancestors' scroll
-  // extents: a changed transform (or origin) has to measure them again, so it asks for a pass.
-  let t = 0x510e527f | 0;
-  for (const p of transformSigProps) t = Math.imul(t ^ (sv[p] + 1) ^ (su[p] << 16), 0x01000193);
-  if (t !== el.lTransformSig) {
-    const known = el.lTransformSig !== -1;
-    el.lTransformSig = t;
-    if (known) dirty.layout = true;
-  }
+  noteTransformInputs(el);
   const kids = el.kids;
   let c = Math.imul(0x3c6ef372 ^ kids.length, 0x01000193);
   for (let i = 0; i < kids.length; i++) c = Math.imul(c ^ kids[i].serial, 0x01000193);

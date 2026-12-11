@@ -3251,8 +3251,9 @@ function paintBox(el: Node, x: number, y: number, parentOpacity: number, skipBg:
   if (scrollsHere) {
     if (scrollLayer) hostLayerPop();
     if (scrollsOurs && !paintState.partial && scrollComposites(el)) paintMoves--;
-  }
-  if (scrollsOurs) {
+    // The floats-only pass opens the same transform and bookkeeping as the content pass (`own`
+    // is false there, not no scroll), so both passes close them: a transform left open would
+    // carry every later sibling float by this container's scroll offset.
     scrollDepth--;
     hostStatePop();
     scrolledContent.pop();
@@ -3598,11 +3599,14 @@ function paintPositioned(el: Node, parentOpacity: number): void {
   const moving = movesWithScroll(el);
   // A positioned box whose own rectangle, children and shadows all stay inside it is skipped
   // when the clip misses that rectangle, as the in-flow walk skips its children.
+  // A skipped positioned box records the skip as a scroll's incomplete content (noteCulled), so
+  // a later scroll of the scroller it belongs to knows the range it holds is not the whole
+  // subtree. A box that moves with a scroll is never skipped: where it stands now is not where
+  // the scroll shows it.
   if (cullingOn() && !moving && subtreeFitsBox(el) && !screenInClip(p[0], p[1], el.w, el.h)) {
     noteCulled(el);
     return;
   }
-  if (cullingOn() && subtreeFitsBox(el) && !screenInClip(p[0], p[1], el.w, el.h)) return;
   // A box whose subtree ink misses the clip holds nothing that can paint inside it, whatever
   // shape its subtree has (a row whose pseudo box is positioned, say): skip the whole subtree.
   if (paintCullByInk(el)) return;
