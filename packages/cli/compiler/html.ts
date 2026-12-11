@@ -365,9 +365,12 @@ export function parseHtml(src: string, file: string, diags: Diagnostics, kind: "
         else j++;
       }
       const el: HElement = { kind: "element", tag, attrs, children: [], line, col };
-      // A tag <head> can't hold ends it: the browser closes the head there.
+      // A tag <head> can't hold ends it: the browser closes the head there. Content inside a
+      // <template> is the template's, wherever the template sits — a <p> in a template in the
+      // head stays in the template's content, as a browser keeps it.
       if (!HEAD_CONTENT.has(tag)) {
         for (let s = stack.length - 1; s > 0; s--) {
+          if (stack[s].tag === "template") break;
           if (stack[s].tag !== "head") continue;
           stack.length = s;
           break;
