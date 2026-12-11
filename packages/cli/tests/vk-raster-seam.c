@@ -509,6 +509,100 @@ int main(void) {
     }
   }
 
+  // A scene with many clips and alternating fill/image runs: the transform and clip tables are
+  // uploaded once per pass, not once per run. Re-copying them per run overruns the 2 MB frame
+  // ring and the whole frame would answer "replay".
+  {
+    enum { RUNS = 100 };
+    GpuTransform *xf = (GpuTransform *)calloc(RUNS, sizeof(GpuTransform));
+    GpuClip *cl = (GpuClip *)calloc(RUNS, sizeof(GpuClip));
+    GpuQuad *quads = (GpuQuad *)calloc(RUNS, sizeof(GpuQuad));
+    GpuImage *images = (GpuImage *)calloc(RUNS, sizeof(GpuImage));
+    GpuDraw *draws = (GpuDraw *)calloc(RUNS * 2, sizeof(GpuDraw));
+    int tex = backend->vt->tex_create(backend, 2, 2);
+    check("the many-run scene has its tables and its texture",
+          xf != NULL && cl != NULL && quads != NULL && images != NULL && draws != NULL && tex >= 0);
+    if (xf != NULL && cl != NULL && quads != NULL && images != NULL && draws != NULL && tex >= 0) {
+      const unsigned char white[2 * 2 * 4] = {255, 255, 255, 255, 255, 255, 255, 255,
+                                              255, 255, 255, 255, 255, 255, 255, 255};
+      backend->vt->tex_upload(backend, tex, (CompRect){0, 0, 2, 2}, white, 2 * 4);
+      for (int i = 0; i < RUNS; i++) {
+        xf[i].m[0] = 1.0f;
+        xf[i].m[3] = 1.0f;
+        xf[i].inv[0] = 1.0f;
+        xf[i].inv[3] = 1.0f;
+        xf[i].scale = 1.0f;
+        xf[i].flags = GPU_XFORM_AXIS_ALIGNED;
+        cl[i].rect[2] = 32.0f;
+        cl[i].rect[3] = 24.0f;
+        quads[i].box[0] = 2.0f;
+        quads[i].box[1] = 2.0f;
+        quads[i].box[2] = 6.0f;
+        quads[i].box[3] = 4.0f;
+        quads[i].fill_color[0] = 1.0f;
+        quads[i].fill_color[3] = 1.0f;
+        quads[i].xform_id = (gpu_u32)i;
+        quads[i].clip_id = (gpu_u32)i;
+        quads[i].flags = GPU_QUAD_AXIS_FAST;
+        images[i].dst_box[0] = 10.0f;
+        images[i].dst_box[1] = 2.0f;
+        images[i].dst_box[2] = 6.0f;
+        images[i].dst_box[3] = 4.0f;
+        images[i].src_uv[2] = 1.0f;
+        images[i].src_uv[3] = 1.0f;
+        images[i].uv_clamp[2] = 1.0f;
+        images[i].uv_clamp[3] = 1.0f;
+        images[i].tint[0] = 1.0f;
+        images[i].tint[1] = 1.0f;
+        images[i].tint[2] = 1.0f;
+        images[i].tint[3] = 1.0f;
+        images[i].texture_id = (gpu_u32)tex;
+        images[i].xform_id = (gpu_u32)i;
+        images[i].clip_id = (gpu_u32)i;
+        draws[i * 2].kind = GPU_BATCH_QUAD;
+        draws[i * 2].index = (uint32_t)i;
+        draws[i * 2 + 1].kind = GPU_BATCH_IMAGE;
+        draws[i * 2 + 1].index = (uint32_t)i;
+      }
+      GpuScene many;
+      gpu_scene_init(&many);
+      many.transforms = xf;
+      many.transform_count = RUNS;
+      many.clips = cl;
+      many.clip_count = RUNS;
+      many.quads = quads;
+      many.quad_count = RUNS;
+      many.images = images;
+      many.image_count = RUNS;
+      many.draws = draws;
+      many.draw_count = RUNS * 2;
+      many.pw = 32;
+      many.ph = 24;
+      many.background = 0x203040ffu;
+      int began = dev->ops->begin_frame(dev->impl);
+      int encoded = began ? dev->ops->draw_scene(dev->impl, &many, -1, 32, 24) : 0;
+      if (encoded == 1) dev->ops->end_frame(dev->impl);
+      else if (began) dev->ops->cancel_frame(dev->impl);
+      check("a hundred clips under alternating runs fit the frame ring", encoded == 1);
+      many.transforms = NULL;
+      many.transform_count = 0;
+      many.clips = NULL;
+      many.clip_count = 0;
+      many.quads = NULL;
+      many.quad_count = 0;
+      many.images = NULL;
+      many.image_count = 0;
+      many.draws = NULL;
+      many.draw_count = 0;
+      backend->vt->tex_destroy(backend, tex);
+    }
+    free(xf);
+    free(cl);
+    free(quads);
+    free(images);
+    free(draws);
+  }
+
   gpu_scene_destroy(&scene);
   gpu_vulkan_destroy(dev);
   backend->vt->destroy(backend);

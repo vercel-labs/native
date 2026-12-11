@@ -285,6 +285,12 @@ typedef struct VkBackend {
   VkPipelineLayout ui_pipe_layout;
   VkPipeline ui_pipe[COMP_SHADER_PIPELINE_VK_COUNT];
   int erf_tex; // the shadow shader's erf table, made on first use
+  // The transform and clip tables an open pass last uploaded, with the source they came from: a
+  // scene draws many runs, and re-copying the tables for each one exhausts the frame ring.
+  VkDeviceSize ui_xf_off, ui_clip_off;
+  size_t ui_xf_bytes, ui_clip_bytes;
+  const void *ui_xf_src, *ui_clip_src;
+  int ui_tables_ready;
   VkDescriptorPool desc_pool;
   VkSampler nearest;
   VkSampler linear;
@@ -1090,6 +1096,7 @@ static void vk_pass_begin(CompBackend *backend, int target, int w, int h, uint32
   b->CmdSetViewport(b->cmd, 0, 1, &vport);
   b->CmdSetScissor(b->cmd, 0, 1, &scissor);
   b->pass_open = 1;
+  b->ui_tables_ready = 0;
   b->pass_target = target;
   b->pass_w = w;
   b->pass_h = h;
@@ -1296,10 +1303,26 @@ int comp_vulkan_ui_draw(CompBackend *backend, const char *pipeline, int vertex_c
   size_t clip_bytes = (size_t)clip_count * sizeof(GpuClip);
   if (!frame_slot(b, inst_bytes, &inst_off)) return 0;
   memcpy((unsigned char *)b->frame_ptr + inst_off, instances, inst_bytes);
-  if (!frame_slot(b, xf_bytes, &xf_off)) return 0;
-  memcpy((unsigned char *)b->frame_ptr + xf_off, xforms, xf_bytes);
-  if (!frame_slot(b, clip_bytes, &clip_off)) return 0;
-  memcpy((unsigned char *)b->frame_ptr + clip_off, clips, clip_bytes);
+  // The tables are one scene's for the whole pass: upload them once and share the offsets across
+  // its runs (a hundred clips under alternating runs would otherwise copy the tables for every
+  // run and overrun the ring).
+  if (!b->ui_tables_ready || b->ui_xf_src != xforms || b->ui_xf_bytes != xf_bytes ||
+      b->ui_clip_src != clips || b->ui_clip_bytes != clip_bytes) {
+    if (!frame_slot(b, xf_bytes, &xf_off)) return 0;
+    memcpy((unsigned char *)b->frame_ptr + xf_off, xforms, xf_bytes);
+    if (!frame_slot(b, clip_bytes, &clip_off)) return 0;
+    memcpy((unsigned char *)b->frame_ptr + clip_off, clips, clip_bytes);
+    b->ui_xf_off = xf_off;
+    b->ui_xf_bytes = xf_bytes;
+    b->ui_xf_src = xforms;
+    b->ui_clip_off = clip_off;
+    b->ui_clip_bytes = clip_bytes;
+    b->ui_clip_src = clips;
+    b->ui_tables_ready = 1;
+  } else {
+    xf_off = b->ui_xf_off;
+    clip_off = b->ui_clip_off;
+  }
   if (aux != NULL && aux_bytes > 0) {
     if (!frame_slot(b, aux_bytes, &aux_off)) return 0;
     memcpy((unsigned char *)b->frame_ptr + aux_off, aux, aux_bytes);
