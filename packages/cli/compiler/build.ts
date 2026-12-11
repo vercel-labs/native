@@ -3631,6 +3631,22 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
     return false;
   };
   const needsPickers = app.usesPickers || scanUsesPickers();
+  // The same page-and-source scan for the File System Access API: its installer is separate.
+  const scanUsesFsa = (): boolean => {
+    const fsa = /(getAsFileSystemHandle|showOpenFilePicker|showSaveFilePicker|showDirectoryPicker|FileSystem(File|Directory|WritableFile)?Handle|createWritable)/;
+    const reads = (file: string): boolean => {
+      try {
+        const text = readFileSync(file, "utf8");
+        if (text.indexOf("\u0000") >= 0) return true;
+        return fsa.test(text);
+      } catch {
+        return true;
+      }
+    };
+    for (const file of copied.appFiles) if (reads(file)) return true;
+    return false;
+  };
+  const needsFsa = app.usesFsa || scanUsesFsa();
 
   // A build that cannot reach a canvas compiles neither context
   // implementation: the generated feature surface installs only the ones the
@@ -3780,6 +3796,7 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
     // file field reads the hook seam while it is made, so the installer has to come first. An
     // app that can't use them never links this module.
     ...(needsPickers ? [`import ${JSON.stringify(importPath(buildDir, join(RUNTIME, "install-file-input.ts")))};`] : []),
+    ...(needsFsa ? [`import ${JSON.stringify(importPath(buildDir, join(RUNTIME, "install-fsa.ts")))};`] : []),
     `import "./boot.ts";`,
     ...entryImports,
     `import { document } from ${JSON.stringify(importPath(buildDir, join(RUNTIME, "dom.ts")))};`,
@@ -3795,7 +3812,7 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   progress?.phase("host");
   const iconObject = buildingWindows() && info !== null && info.icon !== null && info.icon.type === "image/png"
     ? windowsIconObject(buildDir, info.icon.source) : null;
-  buildHostObjects(buildDir, iconObject, needsPickers);
+  buildHostObjects(buildDir, iconObject, needsPickers || needsFsa);
 
   // The program is written; only the page's tables are missing from it, since a release build
   // carries them as data. A build whose program is byte for byte the one the executable at this

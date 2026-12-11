@@ -505,6 +505,7 @@ export function devHostSource(dir: string): string {
     // Dev has no build-time feature scan: the file features install for every page, before boot
     // mounts the document, so a file field made by the mount finds its hooks.
     `import ${JSON.stringify(join(RUNTIME, "install-file-input.ts").split("\\").join("/"))};`,
+    `import ${JSON.stringify(join(RUNTIME, "install-fsa.ts").split("\\").join("/"))};`,
     'import "./boot.ts";',
     'import "./dom-globals.ts";',
     'import "./dev-globals.ts";',

@@ -143,6 +143,9 @@ export interface CompiledApp {
    *  has a file input or a download link, or a script can reach one (its text names the file
    *  APIs, a file field or a picker). A build that doesn't pays nothing for them. */
   usesPickers: boolean;
+  /** Whether the build should link the File System Access API: a script names one of its pickers
+   *  or handles. Markup can't reach the API, so only the scripts are scanned. */
+  usesFsa: boolean;
   stats: {
     elements: number; rules: number; rulesDropped: number; conditionalRules: number; dynamicSelectors: number;
     staticChains: number; runtimeChains: number;
@@ -553,6 +556,8 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
   const inlineScripts: string[] = [];
   /** Whether the page can open a picker or save a file (see CompiledApp.usesPickers). */
   let usesPickers = false;
+  /** Whether a script can reach the File System Access API (see CompiledApp.usesFsa). */
+  let usesFsa = false;
   /** Counts <script> elements as the document is scanned, for document.currentScript. */
   let scriptOrder = 0;
   const scriptSrcs: string[] = [];
@@ -2326,12 +2331,16 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
   // A script can reach the file features without the markup saying so (a field it makes, a
   // download it starts, a handle it picks). The build links them only when one might, which
   // includes a token scan of the scripts: a page that never mentions them pays nothing for them.
-  if (!usesPickers) {
+  {
     const text = scripts.map((s) => s.text).join("\n") + "\n" + handlers.map((h) => h.code).join("\n");
-    usesPickers = /(\bfile\b|FileList|webkitdirectory|showPicker|pickFiles|pickSave|pickDirectory|showOpenFilePicker|showSaveFilePicker|showDirectoryPicker|FileSystem(File|Directory|WritableFile)?Handle|getAsFileSystemHandle|createWritable|\bdownload\b)/.test(text);
+    if (!usesPickers) {
+      usesPickers = /(\bfile\b|FileList|webkitdirectory|showPicker|pickFiles|pickSave|pickDirectory|\bdownload\b)/.test(text);
+    }
+    usesFsa = /(showOpenFilePicker|showSaveFilePicker|showDirectoryPicker|FileSystem(File|Directory|WritableFile)?Handle|getAsFileSystemHandle|createWritable)/.test(text);
   }
   return {
     title, width, height, scripts, handlers, genSource, tables, inlineScripts, scriptSrcs, fonts, images, usesPickers,
+    usesFsa,
     ids: nodes.map((n) => n.id).filter((id) => id !== ""),
     stats: {
       elements: nodes.length, rules: outRules.length, rulesDropped, conditionalRules, dynamicSelectors: dynRules.length,
