@@ -10,7 +10,8 @@ import { tmpdir } from "node:os";
 
 // The apps below use the Preact install the example already has, the way an app's own
 // node_modules would resolve it.
-const DEPS = "examples/preact-todo";
+// The suite runs from packages/cli, two levels below the repository root.
+const DEPS = join("..", "..", "examples", "preact-todo");
 if (!existsSync(join(DEPS, "node_modules", "preact"))) {
   const r = spawnSync("npm", ["install", "--no-audit", "--no-fund"], { cwd: DEPS, encoding: "utf8" });
   if (r.status !== 0) {

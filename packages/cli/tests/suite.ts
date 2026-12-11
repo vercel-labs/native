@@ -12,7 +12,7 @@
 // one job runs are the same whichever machine runs it.
 
 import { spawnSync } from "node:child_process";
-import { readdirSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseShard } from "../compiler/wpt-select.ts";
@@ -36,39 +36,62 @@ const NOT_TESTS = new Set([
  */
 export const FAST_TESTS: ReadonlySet<string> = new Set([
   "app-info.ts",
+  "audio-decode-limits.ts",
   "build-cache.ts",
+  "build-dir-links.ts",
+  "canvas-premultiply.ts",
   "ci-fast-tier.ts",
   "ci-flake-log.ts",
   "ci-green-next.ts",
   "ci-quarantine.ts",
+  "ci-plan-canary.ts",
   "ci-select-pr.ts",
   "ci-select-wpt-dirs.ts",
   "ci-suite-import.ts",
   "ci-test-dev.ts",
+  "ci-wpt-baseline.ts",
   "ci-wpt-cli.ts",
   "ci-wpt-gate.ts",
   "cjs-vendoring.ts",
+  "clipboard-html.ts",
   "compositor-core.ts",
   "device-scale.ts",
+  "dev-host-warm.ts",
+  "dev-trace.ts",
   "diagnostics.ts",
   "directive-prologue.ts",
+  "element-set.ts",
   "example-coverage.ts",
+  "feature-examples.ts",
+  "features.ts",
   "example-selection.ts",
+  "host-compiler.ts",
   "html-parse.ts",
+  "individual-transform-calc.ts",
   "jsx-dev-runtime-types.ts",
+  "linux-host-open.ts",
+  "linux-window-live.ts",
+  "linux-window-x11-live.ts",
+  "linux-window.ts",
+  "metallib-target.ts",
   "package-imports.ts",
   "package-linux.ts",
   "png-decode.ts",
   "props.ts",
   "refresh-schedule.ts",
+  "release-target.ts",
   "rendered-rules.ts",
   "scripts-names.ts",
   "selector-parse-depth.ts",
   "selector-scan-depth.ts",
   "selectors-has-meta.ts",
+  "shaders-slang.ts",
   "svg-filter-core.ts",
+  "testharness-helpers.ts",
   "transform-math.ts",
   "vendored-declaration-pairing.ts",
+  "vk-backend-smoke.ts",
+  "vk-present-live.ts",
   "wpt-pin.ts",
   "wpt-select.ts",
 ]);
@@ -110,7 +133,13 @@ export function main(): void {
     .filter((f) => !fast || FAST_TESTS.has(f))
     .filter((f) => wanted.length === 0 || wanted.includes(f))
     .sort();
-  const missing = wanted.filter((w) => !files.includes(w));
+  // A name that exists in tests/ but is not a test of its own — a helper the suite's NOT_TESTS
+  // names, which a selector running the base branch's older list can still put in a shard — is
+  // skipped with a note, not called a typo: a pull request that adds a helper must not fail its
+  // own unit shard. A name that is nothing at all stays an error.
+  const helpers = wanted.filter((w) => !files.includes(w) && existsSync(join(DIR, w)) && !present.includes(w));
+  const missing = wanted.filter((w) => !files.includes(w) && !helpers.includes(w));
+  if (helpers.length > 0) console.log(`skipping ${helpers.join(", ")}: not a test`);
   if (missing.length > 0) {
     console.error(`no such test${fast ? " in --fast" : ""}: ${missing.join(", ")}`);
     process.exit(2);
