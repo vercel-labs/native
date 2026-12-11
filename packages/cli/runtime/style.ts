@@ -18,7 +18,7 @@ import { compileValue } from "../shared/css/declarations.ts";
 import { SYSTEM_COLOR_PREFIX, hasDeferredCurrentColor, imageForm, modernColorForm, resolveCurrentColor, resolveLightDark, withSystemColors } from "../shared/css/colors.ts";
 import { gradientCss } from "../shared/css/gradients.ts";
 import { colorText, systemColorText } from "./system-colors.ts";
-import { evalExpr, exprHasCq, exprHasPercent } from "../shared/css/length-exprs.ts";
+import { evalExpr, exprHasCq, exprHasPercent, exprRows } from "../shared/css/length-exprs.ts";
 import { longhandIds } from "../shared/css/shorthands.ts";
 import { hasVar, stripComments, substituteVars, wideKeyword } from "../shared/css/vars.ts";
 import { fitsSyntax } from "../shared/css/syntax.ts";
@@ -3028,6 +3028,12 @@ function tablesUseContainerUnits(): boolean {
   for (let i = 0; !found && i < tables.textDeclValues.length; i++) {
     if (tables.textDeclValues[i].indexOf("cq") >= 0) found = true;
   }
+  // A calc() keeps its units in the expression table, not in the declaration's own unit, so a
+  // container unit inside one (calc(100cqw - 10px)) is invisible to the scan above.
+  const exprs = exprRows.all();
+  for (let id = 0; !found && id < exprs.length; id++) {
+    if (exprHasCq(id)) found = true;
+  }
   containerUnitsInTables = found ? 1 : 0;
   return found;
 }
@@ -5230,6 +5236,9 @@ export function containerBasis(el: Node, block: boolean): number {
 export function exprLength(el: Node, id: number, base: number, fontSize: number): number {
   const rem = rootFontSize(), lh = el.sv[P.P_LINE_HEIGHT];
   if (!exprHasCq(id)) return evalExpr(id, base, viewport.w, viewport.h, fontSize, viewport.w, viewport.h, rem, lh);
+  // The value moves when its container resizes, like a bare cq length: keep the page on the full
+  // subtree pass so the descendants that depend on it are restyled.
+  containerUnitsSeen = true;
   return evalExpr(id, base, viewport.w, viewport.h, fontSize, cqLength(el, false), cqLength(el, true), rem, lh);
 }
 
