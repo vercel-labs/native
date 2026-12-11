@@ -820,7 +820,7 @@ export function resetPage(): void {
   // A browser gives each page its own event loop and window: the last page's timers, frames and
   // listeners die with it, and the document it listened on starts over.
   clearAllTimers();
-  window.reset();
+  window.resetPageState();
   resetLoadGate();
   document.listeners.clear();
   // The WPT runner reads a testharness page's result off the window. The last page's result must
