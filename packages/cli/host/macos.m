@@ -221,6 +221,9 @@ static int headless_live(void);
 static int window_composite(void);
 /** Set while a damaged display list is being presented: the frame patches the previous chunks. */
 static int g_damage_frame = 0;
+/** Whether the scene builder is building a damaged frame's list: the compositor clears
+ *  g_damage_frame before it presents one, so the build's own passes read this instead. */
+static int g_in_gpu_damage_build = 0;
 /** NATIVE_DAMAGE_PROFILE: the damaged-frame patch's own time split (scene build, draw, present;
  *  CPU raster, upload, present), printed per frame. */
 static int damage_profile_on(void) {
@@ -13870,7 +13873,7 @@ static int mac_gpu_chunk_transient(GpuScene *s, const CompWalkChunk *c, int pw, 
   if (region.w <= 0 || region.h <= 0) return 1;
   // A damaged frame rasters only its rectangles; each names this frame and this rectangle, so
   // nothing is kept for pixels the commands don't pin down.
-  if (g_damage_frame && g_damage_count > 0 && s->scale > 0) {
+  if (g_in_gpu_damage_build && g_damage_count > 0 && s->scale > 0) {
     for (int i = 0; i < g_damage_count && i < 16; i++) {
       const double *d = g_damage_rects[i];
       int x0 = (int)floor(d[0] * s->scale) - 1, y0 = (int)floor(d[1] * s->scale) - 1;
@@ -14027,7 +14030,7 @@ static int mac_gpu_fallback_raster_batch(void *ctx, GpuScene *s, GpuRasterDevice
   // of them, so a frame that changes two small boxes costs two small rasters and uploads instead
   // of one the size of the chunk's whole box (which, in a damaged list clipped to the damage,
   // is the window). A rectangle's pixels are cached under a key of their own.
-  if (g_damage_frame && g_damage_count > 0 && s->scale > 0) {
+  if (g_in_gpu_damage_build && g_damage_count > 0 && s->scale > 0) {
     int any = 0;
     for (int i = 0; i < g_damage_count && i < 16; i++) {
       const double *d = g_damage_rects[i];
@@ -14260,9 +14263,11 @@ static int gpu_raster_frame_damaged_stage(void *texture, double scale, int pw, i
   if (!dev->ops->begin_frame(dev->impl)) return 0;
   dev->ops->fallback_begin_frame(dev->impl);
   g_mac_gpu_hooks.backend = b;
+  g_in_gpu_damage_build = 1;
   double t_build = now_ms();
   if (!gpu_scene_build(&g_gpu_scene, dev, &g_mac_gpu_hooks, scale, pw, ph, g_background)) {
     dev->ops->cancel_frame(dev->impl);
+    g_in_gpu_damage_build = 0;
     return 0;
   }
   g_dmg_build_ms = now_ms() - t_build;
@@ -14270,6 +14275,7 @@ static int gpu_raster_frame_damaged_stage(void *texture, double scale, int pw, i
   double t_draw = now_ms();
   if (!dev->ops->draw_scene_damaged(dev->impl, &g_gpu_scene, rects, count, pw, ph)) {
     dev->ops->cancel_frame(dev->impl);
+    g_in_gpu_damage_build = 0;
     return 0;
   }
   g_dmg_draw_ms = now_ms() - t_draw;
@@ -14277,6 +14283,7 @@ static int gpu_raster_frame_damaged_stage(void *texture, double scale, int pw, i
   // The fallback cache's entries are marked for this frame only when the frame ends: without
   // this the cache keeps every damaged frame's rasters (and the memory they hold).
   dev->ops->fallback_end_frame(dev->impl);
+  g_in_gpu_damage_build = 0;
   return 1;
 }
 
