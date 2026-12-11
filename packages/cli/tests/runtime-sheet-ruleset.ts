@@ -1,0 +1,109 @@
+// A runtime <style> (or an adopted sheet) joins the cascade whatever its size. Its rules used to
+// be scanned one by one for every element, twice per pass (once to find boxes, once for the
+// cascade); they are now bucketed by their selectors' most selective rightmost key, and the
+// element's own matches are worked out once. This page adds 500 rules at runtime, then edits the
+// sheet through insertRule, deleteRule and a style setter, and makes a box from a generated
+// content rule; every answer has to follow the cascade as it stood at that moment.
+//   npm test
+
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+
+const PAGE = `<!doctype html>
+<html><head><meta name="native-window" content="width=300, height=200"><style>
+body { margin: 0; }
+.a { width: 100px; height: 10px; }
+#x { width: 200px; }
+</style></head><body>
+<div id="host"></div>
+<script src="app.ts"></script>
+</body></html>`;
+
+const SCRIPT = `
+const host = document.getElementById("host") as HTMLElement;
+const sheet = document.createElement("style");
+// 500 rules, each naming a class of its own, plus the handful this test edits.
+let text = "";
+for (let i = 0; i < 500; i++) text += ".r" + i + " { height: " + (1 + (i % 7)) + "px; }\\n";
+text += ".a { color: rgb(1, 2, 3); }\\n";
+text += "#x { height: 40px; }\\n";
+text += ".badge::before { content: \\"R\\"; display: block; }\\n";
+sheet.appendChild(document.createTextNode(text));
+document.head.appendChild(sheet);
+
+const make = (id: string, cls: string): HTMLElement => {
+  const el = document.createElement("div");
+  if (id !== "") el.id = id;
+  el.className = cls;
+  host.appendChild(el);
+  return el;
+};
+const a = make("", "a r499");
+const x = make("x", "a");
+const badge = make("", "badge");
+
+const cs = (el: Element): CSSStyleDeclaration => getComputedStyle(el);
+console.log("a width=" + cs(a).width + " color=" + cs(a).color + " h=" + cs(a).height);
+console.log("x width=" + cs(x).width + " h=" + cs(x).height);
+console.log("badge before=" + cs(badge, "::before").content);
+
+// insertRule: a rule added at the start of the sheet.
+sheet.sheet.insertRule(".late { height: 31px; }", 0);
+const late = make("", "late");
+console.log("late h=" + cs(late).height);
+
+// A rule's style setter is a new declaration, and deleteRule takes the rule away again.
+const rules = sheet.sheet.cssRules;
+let at = -1;
+for (let i = 0; i < rules.length; i++) if (rules[i].selectorText === ".a") at = i;
+(rules[at] as any).style.color = "rgb(9, 8, 7)";
+console.log("a color after set=" + cs(a).color);
+sheet.sheet.deleteRule(at);
+console.log("a color after delete=" + cs(a).color);
+
+// A whole @media block inserted as one rule.
+sheet.sheet.insertRule("@media (min-width: 1px) { .media { height: 44px; } }", 0);
+const media = make("", "media");
+console.log("media h=" + cs(media).height);
+`;
+
+const dir = mkdtempSync(join(tmpdir(), "native-runtime-sheet-ruleset-"));
+writeFileSync(join(dir, "index.html"), PAGE);
+writeFileSync(join(dir, "app.ts"), SCRIPT);
+const exe = join(dir, "app");
+const b = spawnSync("node", ["compiler/cli.ts", "build", dir, "-o", exe], { encoding: "utf8" });
+if (b.status !== 0) {
+  console.error(`build failed\n${b.stderr}`);
+  process.exit(1);
+}
+const r = spawnSync(exe, [], { encoding: "utf8", env: { ...process.env, NATIVE_STEPS: "frame 2" } });
+if (r.status !== 0) {
+  console.error(`run failed\n${r.stderr}`);
+  process.exit(1);
+}
+const lines = `${r.stdout}${r.stderr}`.split("\n");
+
+let failed = 0;
+function check(name: string, ok: boolean, detail = ""): void {
+  if (!ok) failed++;
+  console.log(`${ok ? "ok  " : "FAIL"} ${name}${ok || detail === "" ? "" : ` — ${detail}`}`);
+}
+const want = (prefix: string, wantText: string): void => {
+  const line = lines.find((l) => l.startsWith(prefix));
+  check(prefix.slice(0, -1), line === `${prefix}${wantText}`, `got ${line ?? "no line"}`);
+};
+
+// The compiled .a rule and the runtime .a rule of equal specificity: the runtime sheet comes
+// later in the document, so its colour wins while its width agrees with the compiled one.
+want("a width=", "100px color=rgb(1, 2, 3) h=3px");
+// #x wins the width; the runtime id rule's height applies.
+want("x width=", "200px h=40px");
+want("badge before=", `"R"`);
+want("late h=", "31px");
+want("a color after set=", "rgb(9, 8, 7)");
+want("a color after delete=", "rgb(0, 0, 0)");
+want("media h=", "44px");
+
+if (failed > 0) process.exit(1);
