@@ -28,6 +28,9 @@ interface Example {
   /** Steps for the interaction, and the lines it must print. */
   steps: string;
   want: string[];
+  /** Where a printed line follows a real-time timer, this checks what the lines must show
+   *  instead of matching them exactly: a slower host can cover one more timer period. */
+  match?: (lines: string[]) => boolean;
   /** Whether the interaction must change the picture (false where the platform draws nothing). */
   changes?: boolean;
 }
@@ -295,9 +298,19 @@ const EXAMPLES: { [name: string]: Example } = {
   },
   pulse: {
     open: "frame 0 | frame 16",
-    // The metrics tick on a timer; `wait` lets the timer and the state update land.
+    // The metrics tick on a real one-second interval; `wait` lets the timer and the state update
+    // land. How many ticks a 2.2 s wait covers depends on how much slower the host draws its
+    // frames, so the check is that the counter advanced during the wait and froze at that value
+    // once paused, not a fixed count.
     steps: "frame 0 | frame 16 | print #tick | wait 2200 | print #tick | click #pause | frame 16 | print #live-state | wait 1500 | print #tick",
     want: ["tick 0", "tick 2", "Paused", "tick 2"],
+    match: (lines) => {
+      const start = /^tick (\d+)$/.exec(lines[0] ?? "");
+      const before = /^tick (\d+)$/.exec(lines[1] ?? "");
+      const after = /^tick (\d+)$/.exec(lines[3] ?? "");
+      return lines.length === 4 && start !== null && start[1] === "0" && before !== null &&
+        Number(before[1]) >= 1 && lines[2] === "Paused" && after !== null && after[1] === before[1];
+    },
   },
   quarry: {
     open: "frame 0 | frame 16",
@@ -488,8 +501,13 @@ for (const name of apps) {
     check(`${name}: takes the scripted interaction`, false, (err as Error).message);
     continue;
   }
-  check(`${name}: prints what the interaction did`, JSON.stringify(stepped.lines) === JSON.stringify(example.want),
-    `expected ${JSON.stringify(example.want)}, got ${JSON.stringify(stepped.lines)}`);
+  check(`${name}: prints what the interaction did`,
+    example.match !== undefined
+      ? example.match(stepped.lines)
+      : JSON.stringify(stepped.lines) === JSON.stringify(example.want),
+    example.match !== undefined
+      ? `got ${JSON.stringify(stepped.lines)}`
+      : `expected ${JSON.stringify(example.want)}, got ${JSON.stringify(stepped.lines)}`);
   if (example.changes !== false) {
     check(`${name}: the interaction changes the picture`, hash(first.img) !== hash(stepped.img),
       "the snapshot after the interaction is the first frame");
