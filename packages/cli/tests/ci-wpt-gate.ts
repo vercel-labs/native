@@ -168,6 +168,33 @@ check("a base without results fails closed", missingFallback.status === 1, missi
 const buildFallback = gate([write("build-known-run", [error("known.html", "ERROR scriptc build failed")])], undefined, undefined, [], { cwd: knownBase, baseRef: "canary" });
 check("a build failure still fails with the fallback", buildFallback.status === 1, buildFallback.text);
 
+// The no-artifact fallback reads the committed results as the base branch's known non-pass rows:
+// they are the macOS run, so their failures are known on Linux, but their passes are not
+// authoritative for a Linux run — a page macOS passes and this run skips is a platform
+// difference, not a lost pass. Each workflow's fallback branch must therefore pass --base-ref.
+const committed = JSON.parse(readFileSync(join(ROOT, "packages/cli/wpt/results.json"), "utf8")).results as
+  { path: string; kind: string; status: string; reason?: string }[];
+for (const workflow of [".github/workflows/ci-canary.yml", ".github/workflows/ci-wpt-full.yml"]) {
+  const text = readFileSync(join(ROOT, workflow), "utf8");
+  check(`${workflow}: the fallback reads the committed results as known rows`,
+    text.includes("baseline+=(--base-ref canary)") &&
+    /wpt baseline: committed.*results\.json/.test(text),
+    "fallback branch");
+}
+const macosBase = baseRepo(committed);
+const knownFromCommit = gate([write("fallback-known", [error("css/css-images/empty-background-image.html",
+  "compiler crash: EISDIR: illegal operation on a directory, read")])], undefined, undefined, [], { cwd: macosBase, baseRef: "canary" });
+check("a known error from the committed results is not new with the fallback", knownFromCommit.status === 0, knownFromCommit.text);
+const passRows = committed.filter((result) => result.status === "pass");
+const platformGap = gate([write("fallback-platform", [
+  { path: passRows[0].path, kind: "reftest", status: "pass" },
+  { path: passRows[1].path, kind: "reftest", status: "skip", reason: "script: not in checkout" },
+])], undefined, undefined, [], { cwd: macosBase, baseRef: "canary" });
+check("a page macOS passes and this run skips is not a lost pass", platformGap.status === 0, platformGap.text);
+const absentFromCommit = gate([write("fallback-absent", [error("not/in/the/results.html", "compiler crash")])],
+  undefined, undefined, [], { cwd: macosBase, baseRef: "canary" });
+check("an error on a page the committed results do not record is new", absentFromCommit.status === 1, absentFromCommit.text);
+
 const merged = join(dir, "merged.json");
 const run = spawnSync(process.execPath, [SCRIPT, "--results", write("s1", [pass("a.html")]), write("s2", [pass("b.html")]), "--out", merged], { encoding: "utf8" });
 check("shards merge", run.status === 0 && JSON.parse(readFileSync(merged, "utf8")).results.length === 2);

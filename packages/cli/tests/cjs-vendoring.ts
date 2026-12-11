@@ -4,7 +4,7 @@
 // uses are required there, after the directive, so the file stays strict.
 //   npm test
 
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { vendorSources } from "../compiler/build.ts";
@@ -54,7 +54,9 @@ module.exports = {
 };
 `;
 
-const dir = mkdtempSync(join(tmpdir(), "native-cjs-"));
+// A vendored copy is keyed by the canonical path of its source, so the app root has to be
+// spelled the same way macOS's temporary directory reports itself (/var -> /private/var).
+const dir = realpathSync(mkdtempSync(join(tmpdir(), "native-cjs-")));
 const app = join(dir, "app");
 install(app, {
   "index.html": PAGE,
