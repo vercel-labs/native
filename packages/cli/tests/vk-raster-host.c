@@ -17,8 +17,12 @@ void host_text(const uint8_t *s, size_t n, double x, double y, double line_heigh
 int32_t host_snapshot_composited(const uint8_t *path, size_t path_len, double width, double height,
                                  double scale);
 
+void host_clip_push(int32_t serial, int32_t pkind, double x, double y, double w, double h,
+                    double radius);
+void host_clip_pop(void);
+
 int main(int argc, char **argv) {
-  if (argc < 3) return 2;
+  if (argc < 4) return 2;
   const uint8_t title[] = "vk raster";
   host_open(32, 24, title, sizeof(title) - 1);
 
@@ -40,6 +44,18 @@ int main(int argc, char **argv) {
   host_text(hi, sizeof(hi) - 1, 4, 4, 12, 10, 400, 0xffffffffu, 0, 0, 0, 0);
   if (!host_snapshot_composited((const uint8_t *)argv[2], strlen(argv[2]), 32, 24, 1.0)) {
     fprintf(stderr, "text snapshot failed\n");
+    return 1;
+  }
+
+  // Frame three: text inside an inherited overflow clip. The text is a fallback raster, and that
+  // raster must be cut by the clip: the line starts at x=4 but the clip begins at x=12.
+  host_begin(0x203040ffu);
+  host_clip_push(1, 0, 12, 2, 14, 12, 0);
+  const uint8_t clipped[] = "Cl";
+  host_text(clipped, sizeof(clipped) - 1, 4, 2, 12, 10, 400, 0xffffffffu, 0, 0, 0, 0);
+  host_clip_pop();
+  if (!host_snapshot_composited((const uint8_t *)argv[3], strlen(argv[3]), 32, 24, 1.0)) {
+    fprintf(stderr, "clip snapshot failed\n");
     return 1;
   }
   return 0;

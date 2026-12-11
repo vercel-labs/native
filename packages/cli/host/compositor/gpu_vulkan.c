@@ -9,13 +9,15 @@
 // scene builder lower every text run as a fallback span instead.
 
 #include "gpu_vulkan.h"
+#include "vulkan.h"
+
+#if COMP_VULKAN_BUILD
 
 #include <stdlib.h>
 #include <string.h>
 
 #include "backend.h"
 #include "gpu_scene.h"
-#include "vulkan.h"
 
 /** The fallback texture cache's byte ceiling, matching the Metal rasterizer's. */
 #define GPU_VK_FALLBACK_MAX_BYTES (64u * 1024u * 1024u)
@@ -86,6 +88,13 @@ static int quad_rect(const GpuScene *scene, const GpuQuad *q, CompRect *out, Com
     cy0 = c->rect[1];
     cx1 = c->rect[2];
     cy1 = c->rect[3];
+    // This encoder draws into whole pixels; a fractional clip edge truncated to the pixel grid
+    // would move the fill and drop its edge coverage, so that frame replays instead.
+    double edge[4] = {cx0, cy0, cx1, cy1};
+    for (int i = 0; i < 4; i++) {
+      double r = (double)(int)(edge[i] + (edge[i] < 0 ? -0.5 : 0.5));
+      if (edge[i] - r > 0.02 || r - edge[i] > 0.02) return QUAD_UNSUPPORTED;
+    }
   }
   double x0 = ex[0] > cx0 ? ex[0] : cx0;
   double y0 = ex[1] > cy0 ? ex[1] : cy0;
@@ -170,6 +179,11 @@ static int encode_image(GpuVulkan *g, const GpuScene *scene, const GpuImage *im)
   if (im->clip_id < (gpu_u32)scene->clip_count) {
     const GpuClip *c = &scene->clips[im->clip_id];
     if (c->curve0_mode != GPU_CLIP_CURVE_NONE || c->curve1_mode != GPU_CLIP_CURVE_NONE) return 0;
+    double edge[4] = {c->rect[0], c->rect[1], c->rect[2], c->rect[3]};
+    for (int i = 0; i < 4; i++) {
+      double r = (double)(int)(edge[i] + (edge[i] < 0 ? -0.5 : 0.5));
+      if (edge[i] - r > 0.02 || r - edge[i] > 0.02) return 0;
+    }
     clip_rect.x = (int)(c->rect[0] + 0.5);
     clip_rect.y = (int)(c->rect[1] + 0.5);
     clip_rect.w = (int)(c->rect[2] + 0.5) - clip_rect.x;
@@ -422,3 +436,5 @@ void gpu_vulkan_fallback_stats(GpuRasterDevice *dev, int *entries, size_t *bytes
   if (entries != NULL) *entries = g != NULL ? g->entry_count : 0;
   if (bytes != NULL) *bytes = g != NULL ? g->entry_bytes : 0;
 }
+
+#endif // COMP_VULKAN_BUILD

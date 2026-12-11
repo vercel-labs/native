@@ -67,7 +67,8 @@ function run(label: string, gpu: boolean): { status: number | null; stdout: stri
     env.NATIVE_VK_VALIDATE = "1";
     env.VK_ICD_FILENAMES = icd;
   }
-  return spawnSync(bin, [join(dir, `${label}-fills.rgba`), join(dir, `${label}-text.rgba`)],
+  return spawnSync(bin, [join(dir, `${label}-fills.rgba`), join(dir, `${label}-text.rgba`),
+                         join(dir, `${label}-clip.rgba`)],
                    { encoding: "utf8", env, timeout: 60000 });
 }
 
@@ -85,14 +86,16 @@ if (build.status === 0) {
   for (const m of gpu.stderr.matchAll(/gpu_raster: draws=(\d+) instances=(\d+) fallbacks=(\d+)/g)) {
     frames.push([m[1], m[2], m[3]]);
   }
-  ok("the GPU run reports both frames", frames.length === 2, `${frames.length} counter lines`);
-  if (frames.length === 2) {
+  ok("the GPU run reports every frame", frames.length === 3, `${frames.length} counter lines`);
+  if (frames.length === 3) {
     ok("the fills frame is drawn as quads with no fallback",
        Number(frames[0][0]) > 0 && Number(frames[0][2]) === 0, frames[0].join("/"));
     ok("the text frame draws from the fallback cache",
        Number(frames[1][0]) > 0 && Number(frames[1][2]) === 1, frames[1].join("/"));
+    ok("the clipped text frame draws from the fallback cache",
+       Number(frames[2][0]) > 0 && Number(frames[2][2]) === 1, frames[2].join("/"));
   }
-  for (const name of ["fills", "text"]) {
+  for (const name of ["fills", "text", "clip"]) {
     const a = join(dir, `cairo-${name}.rgba`);
     const b = join(dir, `gpu-${name}.rgba`);
     const same = existsSync(a) && existsSync(b) && readFileSync(a).equals(readFileSync(b));

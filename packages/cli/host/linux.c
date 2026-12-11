@@ -9435,7 +9435,8 @@ static int snapshot_write_named(const uint8_t *path, size_t path_len, cairo_surf
 
 // ---------------------------------------------------------------------------
 // The GPU rasterizer
-//
+#if COMP_VULKAN_BUILD
+
 // NATIVE_GPU_RASTER=1 (or NATIVE_GPU_SOFTWARE=1) asks for the Vulkan rasterizer: the frame's
 // display list is lowered by compositor/gpu_scene.c into quads and image quads, drawn by
 // compositor/gpu_vulkan.c over the Vulkan compositor backend, and read back for the snapshot. A
@@ -9566,6 +9567,14 @@ static cairo_surface_t *linux_gpu_raster_chunk(const CompWalkChunk *c, double sc
     cairo_set_source_rgba(cr, 0, 0, 0, 0);
     cairo_paint(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+    // The chunk's clips are device-space rects: the replay draws under the page matrix, so they
+    // go on first, exactly as the compositor's own chunk raster does. Without them an inherited
+    // overflow clip would paint past its edge.
+    for (int k = 0; k < c->clip_count; k++) {
+      const CompWalkClip *cl = &c->clips[k];
+      cairo_rectangle(cr, cl->x, cl->y, cl->w, cl->h);
+    }
+    if (c->clip_count > 0) cairo_clip(cr);
     cairo_set_matrix(cr, &cm);
     double saved_scale = g_scale;
     g_scale = fabs(cm.xx) > 0 ? fabs(cm.xx) : scale;
@@ -9649,6 +9658,12 @@ static int linux_gpu_fallback_raster(void *ctx, GpuScene *s, GpuRasterDevice *de
                                      const CompWalkChunk *c, int pw, int ph) {
   (void)ctx;
   if (dev == NULL || s == NULL || c == NULL || c->count <= 0) return 0;
+  // A rounded clip is the rounded-clip stage's work; until then the frame takes the replay.
+  for (int k = 0; k < c->clip_count; k++) {
+    const CompWalkClip *cl = &c->clips[k];
+    if (cl->r > 0.0) return 0;
+    for (int i = 0; i < 8; i++) if (cl->radii[i] > 0.0f) return 0;
+  }
   uint64_t key = gpu_chunk_key(c, &c->m, pw, ph);
   if (key == 0) return 0; // a canvas or video: the whole frame takes the replay
   int x = 0, y = 0, w = 0, h = 0;
@@ -9755,10 +9770,14 @@ static int linux_gpu_frame(int target, double scale, int pw, int ph, uint32_t ba
   hooks.backend = g_gpu_vk_backend;
   if (!gpu_scene_build(&g_gpu_scene, dev, &hooks, scale, pw, ph, background)) {
     dev->ops->cancel_frame(dev->impl);
+    // The build may have filled fallback cache entries before it declined; age them like any
+    // other frame's, or a run of declined frames would hold every texture it ever made.
+    dev->ops->fallback_end_frame(dev->impl);
     return 0;
   }
   if (!dev->ops->draw_scene(dev->impl, &g_gpu_scene, target, pw, ph)) {
     dev->ops->cancel_frame(dev->impl);
+    dev->ops->fallback_end_frame(dev->impl);
     return 0;
   }
   dev->ops->end_frame(dev->impl);
@@ -9797,6 +9816,20 @@ static int linux_gpu_snapshot(unsigned char **out, double scale, int pw, int ph,
   return 1;
 }
 
+
+#else
+// A build without Vulkan headers has no GPU rasterizer: every snapshot is the Cairo picture, as
+// it was before the renderer existed.
+static int linux_gpu_snapshot(unsigned char **out, double scale, int pw, int ph,
+                              uint32_t background) {
+  (void)scale;
+  (void)pw;
+  (void)ph;
+  (void)background;
+  if (out != NULL) *out = NULL;
+  return 0;
+}
+#endif
 
 int32_t host_snapshot_composited(const uint8_t *path, size_t path_len, double width, double height, double scale) {
   if (path_len == 0 || path_len >= 4096) return 0;

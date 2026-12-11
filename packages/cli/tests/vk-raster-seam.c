@@ -296,6 +296,75 @@ int main(void) {
   if (getenv("NATIVE_VK_DEBUG") != NULL) fprintf(stderr, "shadow: began=%d built=%d encoded=%d quads=%d draws=%d fallbacks=%d\n", began, built, encoded, scene.quad_count, scene.draw_count, scene.fallback_count);
   check("a box shadow declines instead of painting partly", began && encoded == 0);
 
+  // A frame the device declines after the host rastered a fallback: the cache must still age the
+  // textures out, or a run of declined frames would hold every picture it ever made.
+  {
+    int peak = 0;
+    for (int i = 0; i < 80; i++) {
+      char text[16];
+      snprintf(text, sizeof(text), "fallback-%d", i);
+      g_cmd_count = 1;
+      memset(g_cmds, 0, sizeof(g_cmds));
+      g_cmds[0].kind = CMD_TEXT;
+      g_cmds[0].x = 4; g_cmds[0].y = 4; g_cmds[0].w = 16; g_cmds[0].h = 8;
+      g_cmds[0].size = 12; g_cmds[0].weight = 400;
+      g_cmds[0].text = text;
+      g_cmds[0].len = strlen(text);
+      g_cmds[0].color = 0xffffffffu;
+      if (!dev->ops->begin_frame(dev->impl)) { peak = -1; break; }
+      dev->ops->fallback_begin_frame(dev->impl);
+      if (!gpu_scene_build(&scene, dev, &kHooks, 1.0, 32, 24, g_background)) {
+        dev->ops->cancel_frame(dev->impl);
+        dev->ops->fallback_end_frame(dev->impl);
+        peak = -1;
+        break;
+      }
+      if (scene.draw_count > 0) scene.draws[0].kind = GPU_BATCH_GRADIENT; // declined
+      int encoded = dev->ops->draw_scene(dev->impl, &scene, -1, 32, 24);
+      if (encoded == 1) dev->ops->end_frame(dev->impl);
+      else dev->ops->cancel_frame(dev->impl);
+      dev->ops->fallback_end_frame(dev->impl);
+      gpu_vulkan_fallback_stats(dev, &entries, NULL);
+      if (entries > peak) peak = entries;
+    }
+    check("declined frames age their fallback textures out", peak > 0 && peak <= 66);
+  }
+
+  // A solid quad under a fractional device clip: the encoder draws whole pixels, so truncating
+  // the clip would move the fill and drop its edge coverage. The frame must replay instead.
+  {
+    static GpuTransform fx;
+    memset(&fx, 0, sizeof(fx));
+    fx.m[0] = 1.0f; fx.m[3] = 1.0f; fx.inv[0] = 1.0f; fx.inv[3] = 1.0f;
+    fx.scale = 1.0f; fx.flags = GPU_XFORM_AXIS_ALIGNED;
+    static GpuClip fc;
+    memset(&fc, 0, sizeof(fc));
+    fc.rect[0] = 4.0f; fc.rect[1] = 0.0f; fc.rect[2] = 10.5f; fc.rect[3] = 24.0f;
+    static GpuQuad fq;
+    memset(&fq, 0, sizeof(fq));
+    fq.box[0] = 2.0f; fq.box[1] = 2.0f; fq.box[2] = 12.0f; fq.box[3] = 12.0f;
+    fq.fill_color[0] = 1.0f; fq.fill_color[3] = 1.0f;
+    fq.flags = GPU_QUAD_AXIS_FAST;
+    static GpuDraw fd;
+    fd.kind = GPU_BATCH_QUAD;
+    fd.index = 0;
+    GpuScene fs;
+    gpu_scene_init(&fs);
+    fs.transforms = &fx; fs.transform_count = 1;
+    fs.clips = &fc; fs.clip_count = 1;
+    fs.quads = &fq; fs.quad_count = 1;
+    fs.draws = &fd; fs.draw_count = 1;
+    fs.pw = 32; fs.ph = 24; fs.background = 0x203040ffu;
+    int began = dev->ops->begin_frame(dev->impl);
+    int encoded = dev->ops->draw_scene(dev->impl, &fs, -1, 32, 24);
+    if (began && encoded == 0) dev->ops->cancel_frame(dev->impl);
+    fs.transforms = NULL; fs.transform_count = 0;
+    fs.clips = NULL; fs.clip_count = 0;
+    fs.quads = NULL; fs.quad_count = 0;
+    fs.draws = NULL; fs.draw_count = 0;
+    check("a fractional clip declines instead of truncating the fill", began && encoded == 0);
+  }
+
   gpu_scene_destroy(&scene);
   gpu_vulkan_destroy(dev);
   backend->vt->destroy(backend);
