@@ -5,7 +5,7 @@ import { DocumentType, Element, HTMLElement, adoptImageSource, adoptMediaSource,
 import { setDocumentMode } from "../quirk.ts";
 import { setPageCharset } from "../dom.ts";
 import { clearPaintDamage, layoutEpoch, stateUsage, takeStyleRoots, paintMarkTrace } from "../invalidation.ts";
-import { computeStyles, restyleSubtree, containerStale, disableCompiledSheet, resetCompiledText, setCompiledSheetOff, resetCounterStyles, resetDeviceMetrics, resetDisabledSheets, resetAppendedSubtreeCheck, refreshTextRunDependence, setFontFeatures, setFontPalettes, setFontVariations, tables, takeStartingDirty } from "../style.ts";
+import { computeStyles, restyleSubtree, containerStale, disableCompiledSheet, resetCompiledText, setCompiledSheetOff, resetCounterStyles, resetDeviceMetrics, resetDisabledSheets, resetAppendedSubtreeCheck, refreshTextRunDependence, setFontFeatures, setFontPalettes, setFontVariations, resetFontRuns, tables, takeStartingDirty } from "../style.ts";
 import { absolutePosition, layoutRoot, viewport, scrollIntoView, snapAfterLayout } from "../layout.ts";
 import { resetMeasureCache } from "../layout/box-model.ts";
 import { resetBreakCache } from "../layout/inline.ts";
@@ -21,7 +21,7 @@ import { axDirty, axGeometryDirty, flushAx, resetAx } from "../ax-tree.ts";
 import { deliverIntersectionObservers } from "../intersection.ts";
 import { hostBundleDir, hostRegisterFont, hostRegisterFontLocal, hostRegisterFontNamed, hostResetFonts } from "../host.ts";
 import { firstFramePainted } from "./frame-ready.ts";
-import { compositeDamage, compositeFrame, pendingDamageRects, pendingElements, resetCompositeDamage } from "../compositor.ts";
+import { clearAutoLayers, compositeDamage, compositeFrame, fallbackDamageRects, pendingDamageRects, pendingElements, resetCompositeDamage } from "../compositor.ts";
 import { addBackdropDamage, addDamageRects, markDamageFull } from "../paint-damage.ts";
 import { bg, resetRuntimeRows } from "../background.ts";
 import { setBorderImageRows } from "../border-image.ts";
@@ -40,7 +40,7 @@ import { animKeyframes, animNames, animRows } from "../../shared/css/anim.ts";
 import { animationTick, flushAnimationEvents, resetAnimations, resetKeyframes, setKeyframeTexts } from "../animation.ts";
 import { nextPage } from "./page-clock.ts";
 import { setImageBase, setImageFiles, setInlineImages, setSvgImages } from "../images.ts";
-import { setFetchBase } from "../fetch.ts";
+import { setFetchBase } from "../fetch-base.ts";
 import { setStoreAppName } from "../sqlite.ts";
 import { assetPath, assetRoot, setAssetRoot } from "../assets.ts";
 import { setPaintUrls } from "../svg-paint.ts";
@@ -48,14 +48,15 @@ import * as P from "../../shared/props.ts";
 import { pointer } from "./pointer.ts";
 import { clearSmoothScrolls } from "./smooth.ts";
 import { clearAdopted, refreshSheet, setSheetLiveSink, resetRuntimeLayers } from "../sheets.ts";
-import { applyWindowEnvironment, clearAllTimers, resetLoadGate, window, reportUnhandledRejection } from "../window.ts";
+import { applyWindowEnvironment, applyWindowOptions, clearAllTimers, resetLoadGate, window, reportUnhandledRejection } from "../window.ts";
+import { installProcessStubs } from "../process-stubs.ts";
 import { clearLiveCollections, clearLiveRanges, setValueRangeGeometryHook } from "../dom.ts";
 import { resetAccessibleProperties } from "../a11y.ts";
 import { clearRegistrations, registerCustomProperty } from "../registered.ts";
 import { setFlushLayoutHook } from "../layout-flush-hook.ts";
 import { audioFrameHook } from "../audio-hook.ts";
 import { endFrame, frameClock, frameTimes } from "../frame-times.ts";
-import { hostDamageReference, hostLayerCount } from "../host.ts";
+import { hostDamageReference, hostLayerCount, hostSetListPartial } from "../host.ts";
 import { beginDamageFrame, computeDamage, damage, damageVerify, endDamageFrame } from "../paint-damage.ts";
 
 // The offset queries read layout through the dom module, so they are wired in once every module
@@ -396,6 +397,8 @@ export function applyTables(t: AppTables): void {
   tables.counterStyleNames = t.counterStyleNames;
   tables.fontFamilies = t.fontFamilies;
   tables.fontInstalledFamilies = t.fontInstalledFamilies;
+  // A script-set font's run names these families by id, so the runs from the old tables go.
+  resetFontRuns();
   tables.fontFamilyLists = t.fontFamilyLists;
   tables.fontFaceRanges = t.fontFaceRanges;
   tables.fontFaceFeatures = t.fontFaceFeatures;
@@ -580,6 +583,9 @@ function applyWindowEnvironmentOverrides(): void {
 let rejectionListener = false;
 
 export function mount(t: AppTables): void {
+  // A headless run's `stub` steps go on PATH before any of the page's scripts run: a screen
+  // whose data loader shells out to `gh`, say, asks the stub for its answer.
+  installProcessStubs();
   // A rejection nothing handled is reported and the page keeps running, as in a browser.
   if (!rejectionListener) {
     rejectionListener = true;
@@ -598,6 +604,10 @@ export function mount(t: AppTables): void {
   // for the page's native-window ones; its route is the address the page starts at.
   applyWindowEnvironment();
   applyWindowEnvironmentOverrides();
+  // The resizability and size limits the page named reach the host before the page's scripts
+  // run, so a script that reads them sees the window it was given, and changing them later is a
+  // single assignment.
+  applyWindowOptions(config.windowOptions);
   setDocumentMode(t.quirks);
   setPageCharset(t.charset === undefined ? "UTF-8" : t.charset);
   viewport.w = config.width;
@@ -718,6 +728,7 @@ export function paintPage(): void {
   // A snapshot paints the page as it stands, so a subtree a change restyled is styled first.
   styleSubtrees(takeStyleRoots());
   paintRoot(document.documentElement);
+  hostSetListPartial(0);
   dirty.paint = false;
   clearPaintDamage();
 }
@@ -811,6 +822,7 @@ export function resetPage(): void {
   clearSmoothScrolls();
   nextPage();
   resetAnimations();
+  clearAutoLayers();
   // A browser gives each page its own event loop and window: the last page's timers, frames and
   // listeners die with it, and the document it listened on starts over.
   clearAllTimers();
@@ -824,130 +836,151 @@ export function resetPage(): void {
 
 export function frame(): void {
   const started = frameClock();
-  // One wall-clock reading decides every scrollbar this frame draws (scrollbar.ts).
-  beginScrollbarFrame();
-  // A layout that moves boxes moves the accessibility tree with them.
-  const moves = dirty.layout || dirty.style;
-  flushStyleAndLayout();
-  // A page's autofocus candidates take focus in this rendering update, once the styles that say
-  // whether each one is drawn are resolved and before observers see the frame, as a browser's do.
-  // A focus changes the styles (:focus rules) and can move boxes from a focus handler, so the
-  // frame is laid out once more before the observers measure it and the paint reads it.
-  if (flushAutofocus()) flushStyleAndLayout();
-  // A focused element that the style change hid loses the focus before anything observes it.
-  if (dropFocusIfUnrendered()) flushStyleAndLayout();
-  // Sizes and positions are final for this frame, so the observers hear about them after the
-  // layout pass.
-  deliverResizeObservers();
-  deliverIntersectionObservers();
-  const root = document.documentElement;
-  if (dirty.paint || dirty.layout || dirty.style) {
-    const painted = frameClock();
-    beginDamageFrame();
-    computeDamage();
-    if (!damage.full) {
-      // Animations changing in this frame too: their old and new boxes join the text damage.
-      const extra = pendingDamageRects();
-      if (extra === null) markDamageFull("composite-overflow");
-      else {
-        // What the animation moved may sit inside a backdrop filter's box, whose filter region
-        // the damage has to cover too.
-        addBackdropDamage(extra, pendingElements(), []);
-        if (!addDamageRects(extra)) markDamageFull("composite-overflow");
+  inFrame = true;
+  try {
+    // One wall-clock reading decides every scrollbar this frame draws (scrollbar.ts).
+    beginScrollbarFrame();
+    // A layout that moves boxes moves the accessibility tree with them.
+    const moves = dirty.layout || dirty.style;
+    flushStyleAndLayout();
+    // A page's autofocus candidates take focus in this rendering update, once the styles that say
+    // whether each one is drawn are resolved and before observers see the frame, as a browser's do.
+    // A focus changes the styles (:focus rules) and can move boxes from a focus handler, so the
+    // frame is laid out once more before the observers measure it and the paint reads it.
+    if (flushAutofocus()) flushStyleAndLayout();
+    // A focused element that the style change hid loses the focus before anything observes it.
+    if (dropFocusIfUnrendered()) flushStyleAndLayout();
+    // Sizes and positions are final for this frame, so the observers hear about them after the
+    // layout pass.
+    deliverResizeObservers();
+    deliverIntersectionObservers();
+    const root = document.documentElement;
+    if (dirty.paint || dirty.layout || dirty.style) {
+      const painted = frameClock();
+      beginDamageFrame();
+      computeDamage();
+      if (!damage.full) {
+        // Animations changing in this frame too: their old and new boxes join the text damage.
+        const extra = pendingDamageRects();
+        if (extra === null) markDamageFull("composite-overflow");
+        else {
+          // What the animation moved may sit inside a backdrop filter's box, whose filter region
+          // the damage has to cover too.
+          addBackdropDamage(extra, pendingElements(), []);
+          if (!addDamageRects(extra)) markDamageFull("composite-overflow");
+        }
       }
-    }
-    if (damage.full) {
-      paintRoot(root);
-    } else {
-      if (damageVerify.on) {
-        paintRootReference(root);
-        hostDamageReference(viewport.w, viewport.h);
+      // For the damage tests: the rectangles a limited frame is about to repaint.
+      if (!damage.full && process.env.NATIVE_DAMAGE_STATS !== undefined && process.env.NATIVE_DAMAGE_STATS !== "0") {
+        console.error("native: damage rects " + damage.rects.map((r) => r.join(",")).join(";"));
       }
-      paintRootDamage(root, damage.rects);
-    }
-    if (frameTimes.on) {
-      frameTimes.paint += performance.now() - painted;
-      frameTimes.layers = hostLayerCount();
-      frameTimes.damaged = damage.limited;
-      frameTimes.damageRects = damage.rects.length;
-      frameTimes.damageArea = damage.limited ? rectsArea(damage.rects) : viewport.w * viewport.h;
-      frameTimes.damageReason = damage.reason;
-    }
-    endDamageFrame();
-    dirty.paint = false;
-    clearPaintDamage();
-    if (paintMarkTrace.on && paintMarkTrace.counts.size > 0) {
-      let line = "";
-      for (const [k, v] of paintMarkTrace.counts) line += (line === "" ? "" : " ") + k + "=" + v;
-      console.error("native: paintmarks " + line);
-      paintMarkTrace.counts.clear();
-    }
-  } else if (dirty.composite) {
-    // Only transforms and opacities moved: update the layers the host already holds. A layer the
-    // last paint didn't record (a transform that just appeared, an opacity group that started or
-    // ended) can't be answered that way — and neither can any of them when the host has no
-    // compositor — so the regions those boxes cover are painted instead of the whole page.
-    const painted = frameClock();
-    // A backdrop filter's box has to repaint where the animation inside it changed: the moving
-    // elements name what is inside, and compositeFrame clears the list.
-    const moving = pendingElements().slice();
-    const moved = pendingDamageRects();
-    if (moved !== null && compositeFrame()) {
-      axGeometryDirty();
+      if (damage.full) {
+        paintRoot(root);
+        hostSetListPartial(0);
+      } else {
+        if (damageVerify.on) {
+          paintRootReference(root);
+          hostDamageReference(viewport.w, viewport.h);
+        }
+        // The host answers true when it couldn't patch its retained picture and painted the page
+        // whole; the list then holds the frame, and a transform-only frame can composite it.
+        hostSetListPartial(paintRootDamage(root, damage.rects) ? 0 : 1);
+      }
       if (frameTimes.on) {
         frameTimes.paint += performance.now() - painted;
         frameTimes.layers = hostLayerCount();
-        frameTimes.damaged = compositeDamage.usedRegion;
-        frameTimes.damageRects = compositeDamage.rects.length;
-        frameTimes.damageArea = compositeDamage.usedRegion ? rectsArea(compositeDamage.rects) : viewport.w * viewport.h;
-        frameTimes.damageReason = "composite";
+        frameTimes.damaged = damage.limited;
+        frameTimes.damageRects = damage.rects.length;
+        frameTimes.damageArea = damage.limited ? rectsArea(damage.rects) : viewport.w * viewport.h;
+        frameTimes.damageReason = damage.reason;
       }
-    } else if (moved !== null) {
-      beginDamageFrame();
-      // A change inside a backdrop filter's box repaints the filter's region around it.
-      addBackdropDamage(moved, moving, []);
-      damage.full = false;
-      damage.limited = true;
-      damage.reason = "composite";
-      damage.rects = moved;
-      paintRootDamage(root, moved);
       endDamageFrame();
       dirty.paint = false;
       clearPaintDamage();
-      axGeometryDirty();
-      if (frameTimes.on) {
-        frameTimes.paint += performance.now() - painted;
-        frameTimes.layers = hostLayerCount();
-        frameTimes.damaged = true;
-        frameTimes.damageRects = moved.length;
-        frameTimes.damageArea = rectsArea(moved);
-        frameTimes.damageReason = "composite";
+      if (paintMarkTrace.on && paintMarkTrace.counts.size > 0) {
+        let line = "";
+        for (const [k, v] of paintMarkTrace.counts) line += (line === "" ? "" : " ") + k + "=" + v;
+        console.error("native: paintmarks " + line);
+        paintMarkTrace.counts.clear();
       }
-    } else {
-      paintRoot(root);
-      axGeometryDirty();
-      if (frameTimes.on) {
-        frameTimes.paint += performance.now() - painted;
-        frameTimes.layers = hostLayerCount();
-        frameTimes.damaged = false;
-        frameTimes.damageRects = 0;
-        frameTimes.damageArea = viewport.w * viewport.h;
-        frameTimes.damageReason = "composite-full";
+    } else if (dirty.composite) {
+      // Only transforms and opacities moved: update the layers the host already holds. A layer the
+      // last paint didn't record (a transform that just appeared, an opacity group that started or
+      // ended) can't be answered that way, so the regions those boxes cover are painted instead
+      // of the whole page.
+      const painted = frameClock();
+      // A backdrop filter's box has to repaint where the animation inside it changed: the moving
+      // elements name what is inside, and compositeFrame clears the list.
+      const moving = pendingElements().slice();
+      const moved = pendingDamageRects();
+      if (moved !== null && compositeFrame()) {
+        axGeometryDirty();
+        if (frameTimes.on) {
+          frameTimes.paint += performance.now() - painted;
+          frameTimes.layers = hostLayerCount();
+          frameTimes.damaged = compositeDamage.usedRegion;
+          frameTimes.damageRects = compositeDamage.rects.length;
+          frameTimes.damageArea = compositeDamage.usedRegion ? rectsArea(compositeDamage.rects) : viewport.w * viewport.h;
+          frameTimes.damageReason = "composite";
+        }
+      } else {
+        // A scroll moves content inside its scrollport without touching a pending element, so
+        // its damage is in compositeDamage. The frame that has to paint instead of compositing
+        // repaints those regions too, or the rows a scroll moved to stay where the last paint
+        // left the scroller's layer — and an empty set would leave nothing to paint at all.
+        const rects = moved === null ? null : fallbackDamageRects(moved);
+        if (rects === null || rects.length === 0) {
+          paintRoot(root);
+          hostSetListPartial(0);
+          axGeometryDirty();
+          if (frameTimes.on) {
+            frameTimes.paint += performance.now() - painted;
+            frameTimes.layers = hostLayerCount();
+            frameTimes.damaged = false;
+            frameTimes.damageRects = 0;
+            frameTimes.damageArea = viewport.w * viewport.h;
+            frameTimes.damageReason = "composite-full";
+          }
+        } else {
+          beginDamageFrame();
+          // A change inside a backdrop filter's box repaints the filter's region around it.
+          addBackdropDamage(rects, moving, []);
+          damage.full = false;
+          damage.limited = true;
+          damage.reason = "composite";
+          damage.rects = rects;
+          hostSetListPartial(paintRootDamage(root, rects) ? 0 : 1);
+          endDamageFrame();
+          dirty.paint = false;
+          clearPaintDamage();
+          axGeometryDirty();
+          if (frameTimes.on) {
+            frameTimes.paint += performance.now() - painted;
+            frameTimes.layers = hostLayerCount();
+            frameTimes.damaged = true;
+            frameTimes.damageRects = rects.length;
+            frameTimes.damageArea = rectsArea(rects);
+            frameTimes.damageReason = "composite";
+          }
+        }
       }
     }
+    // transitionend and the animation events go out once the frame they belong to is painted.
+    flushAnimationEvents();
+    // The host's next accessibility query sees the page as this frame left it.
+    if (moves) axDirty();
+    flushAx();
+    // A finished audio source reports it on the frame, as a browser dispatches "ended" from its
+    // audio thread's work rather than inside the script that started it.
+    audioFrameHook();
+    // A scroll step or animation may have added to the next frame's compositor damage already.
+    resetCompositeDamage();
+    inFrame = false;
+    endFrame(started);
+    firstFramePainted();
+  } finally {
+    inFrame = false;
   }
-  // transitionend and the animation events go out once the frame they belong to is painted.
-  flushAnimationEvents();
-  // The host's next accessibility query sees the page as this frame left it.
-  if (moves) axDirty();
-  flushAx();
-  // A finished audio source reports it on the frame, as a browser dispatches "ended" from its
-  // audio thread's work rather than inside the script that started it.
-  audioFrameHook();
-  // A scroll step or animation may have added to the next frame's compositor damage already.
-  resetCompositeDamage();
-  endFrame(started);
-  firstFramePainted();
 }
 
 /** The area a damaged frame paints, in CSS px². */
@@ -977,8 +1010,13 @@ export function flushStyleAndLayout(): void {
 /** True while a style-and-layout flush runs, so a read made inside it doesn't re-enter. */
 let flushingLayout = false;
 
+/** True while frame() runs, so a flush an on-demand read makes between frames (a DOM read in a
+ *  rAF callback, a timer or an event handler) isn't counted into a frame that starts after it. */
+let inFrame = false;
+
 function flushStyleAndLayoutInner(): void {
   const root = document.documentElement;
+  const timed = inFrame && frameTimes.on;
   let t = frameClock();
   // The subtrees a localised change restyled; a page pass covers them, so it takes priority.
   const roots = takeStyleRoots();
@@ -993,18 +1031,18 @@ function flushStyleAndLayoutInner(): void {
   // A @starting-style first state gave way to the real one: compute that now, so the transition
   // from the starting values starts before the tick below moves it.
   if (takeStartingDirty()) computeStyles(root, null);
-  if (frameTimes.on) frameTimes.style += performance.now() - t;
+  if (timed) frameTimes.style += performance.now() - t;
   // Transitions and animations move values between the cascade and layout.
   t = frameClock();
   animationTick();
-  if (frameTimes.on) frameTimes.anim += performance.now() - t;
+  if (timed) frameTimes.anim += performance.now() - t;
   t = frameClock();
   if (dirty.style) {
     // An inherited value moved, so the subtree takes the new one before it is laid out.
     dirty.style = false;
     computeStyles(root, null);
   }
-  if (frameTimes.on) frameTimes.style += performance.now() - t;
+  if (timed) frameTimes.style += performance.now() - t;
   if (dirty.layout) {
     t = frameClock();
     layoutRoot(root);
@@ -1030,7 +1068,7 @@ function flushStyleAndLayoutInner(): void {
       computeStyles(root, null);
       layoutRoot(root);
     }
-    if (frameTimes.on) frameTimes.layout += performance.now() - t;
+    if (timed) frameTimes.layout += performance.now() - t;
   }
 }
 

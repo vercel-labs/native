@@ -1,0 +1,14 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><meta name="native-window" content="width=420, height=160">
+<style>
+@font-face { font-family: Colr; src: url(colr.ttf); }
+@font-palette-values --red { font-family: Colr; override-colors: 3 #ff0000, 7 #ff0000; }
+@font-palette-values --blue { font-family: Colr; override-colors: 3 #0000ff, 7 #0000ff; }
+html, body { margin: 0; background: #ffffff; }
+.line { position: absolute; left: 10px; font-family: Missing, Colr; font-size: 64px; color: #000000; }
+#a { top: 6px; font-palette: --red; }
+#b { top: 82px; font-palette: --blue; }
+</style></head><body>
+<div class="line" id="a">A</div>
+<div class="line" id="b">A</div>
+</body></html>
