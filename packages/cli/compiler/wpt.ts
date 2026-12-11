@@ -835,6 +835,7 @@ function writeMain(dir: string, keys: string[], layout: boolean[], test: boolean
     // The file features' implementations, installed for every page the runner drives: this is a
     // test binary, and a page may use any of them.
     `import ${JSON.stringify(importPath(dir, join(RUNTIME, "install-file-input.ts")))};`,
+    `import ${JSON.stringify(importPath(dir, join(RUNTIME, "install-fsa.ts")))};`,
     `import { paintPage, renderFrame, resetPage, settlePage } from ${JSON.stringify(importPath(dir, join(RUNTIME, "app.ts")))};`,
     `import { checkLayout } from ${JSON.stringify(importPath(dir, join(RUNTIME, "wpt.ts")))};`,
     `import { settleTests } from ${JSON.stringify(importPath(dir, join(RUNTIME, "app.ts")))};`,

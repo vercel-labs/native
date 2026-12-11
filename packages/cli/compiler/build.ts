@@ -3660,6 +3660,11 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   if (app.usesPickers) {
     entryImports.push(`import ${JSON.stringify(importPath(buildDir, join(RUNTIME, "install-file-input.ts")))};`);
   }
+  // The File System Access API installs itself before any page code runs, and only in an app
+  // that can use it; its pickers are the dialog host's (see CompiledApp.usesFsa).
+  if (app.usesFsa) {
+    entryImports.push(`import ${JSON.stringify(importPath(buildDir, join(RUNTIME, "install-fsa.ts")))};`);
+  }
   if (jsxEntry !== null) entryImports.push(`import ${JSON.stringify(importPath(buildDir, jsxEntry))};`);
   const classic = app.scripts.filter((s) => !s.module);
   const bundle = classic.length > 0 ? writeClassicScripts(srcOut, classic, app.handlers, appDir, built.htmlPath) : null;
@@ -3783,7 +3788,7 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   progress?.phase("host");
   const iconObject = buildingWindows() && info !== null && info.icon !== null && info.icon.type === "image/png"
     ? windowsIconObject(buildDir, info.icon.source) : null;
-  buildHostObjects(buildDir, iconObject, needsPickers);
+  buildHostObjects(buildDir, iconObject, needsPickers || app.usesFsa);
 
   // The program is written; only the page's tables are missing from it, since a release build
   // carries them as data. A build whose program is byte for byte the one the executable at this

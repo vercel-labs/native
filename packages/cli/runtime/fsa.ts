@@ -1,0 +1,499 @@
+// The File System Access API: the pickers, the file and folder handles they return, and the
+// writable stream a handle opens. Chrome is the reference for every member and its output; the
+// files themselves are read and written with the same filesystem calls the rest of the runtime
+// uses, and every entry a handle names is checked before it reaches a path, so a page can't walk
+// out of the folder it was given.
+//
+// Nothing here runs until a page opens a picker or walks a handle: an app that does neither takes
+// the path it took before the API existed.
+
+import { mkdir, readFile, readdir, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { File, consumeUserActivation, hasTransientActivation } from "./dom.ts";
+import { fileTypeNamed } from "./file-types.ts";
+
+/** The last segment of a path, "/" or "\\" separated: the file or folder's own name. */
+function baseNameOf(path: string): string {
+  let cut = -1;
+  for (let i = path.length - 1; i >= 0; i--) {
+    const c = path[i];
+    if (c === "/" || c === "\\") { cut = i; break; }
+  }
+  const name = cut < 0 ? path : path.slice(cut + 1);
+  return name === "" ? path : name;
+}
+import { pickDirectory, pickFiles, pickSave } from "./file-picker.ts";
+
+/** What the pickers' permission queries answer: a desktop app the user started has it. */
+const GRANTED = "granted";
+
+/** A browser's abort: a picker the user dismissed, or a handle that was closed. */
+function abortError(message: string): Error {
+  return new Error("AbortError: " + message);
+}
+
+/** A name an entry may have: one path segment, never one that walks up or names the folder. */
+function entryName(value: any): string {
+  const name = String(value);
+  if (name === "" || name === "." || name === ".." || name.indexOf("/") >= 0 ||
+    name.indexOf("\\") >= 0 || name.indexOf("\u0000") >= 0) {
+    throw new Error("TypeError: A name must be a valid path segment: not empty, not '.' or '..', and without a slash.");
+  }
+  return name;
+}
+
+/** A filesystem error as the DOMException name Chrome reports for the same condition. */
+function namedError(error: any, fallback: string, message: string): Error {
+  const code = error === null || error === undefined ? "" : String((error as any).code);
+  let name = fallback;
+  if (code === "ENOENT") name = "NotFoundError";
+  else if (code === "ENOTDIR" || code === "EISDIR") name = "TypeMismatchError";
+  else if (code === "ENOTEMPTY" || code === "EEXIST") name = "InvalidModificationError";
+  else if (code === "EACCES" || code === "EPERM") name = "NotAllowedError";
+  return new Error(name + ": " + message);
+}
+
+/** The bytes of a write's chunk: text, a Blob, or a buffer. */
+async function chunkBytes(chunk: any): Promise<Uint8Array> {
+  if (typeof chunk === "string") return new TextEncoder().encode(chunk);
+  if (chunk instanceof Blob) return new Uint8Array(await chunk.arrayBuffer());
+  if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
+  if (chunk !== null && typeof chunk === "object" && typeof (chunk as any).byteLength === "number" &&
+    (chunk as any).buffer !== undefined) {
+    const view = chunk as any;
+    return new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+  }
+  throw new Error("TypeError: Failed to execute 'write' on 'FileSystemWritableFileStream': The chunk is not text, a Blob or a buffer.");
+}
+
+/** A file or a folder a page holds: a path on disk and its last segment. */
+export class FileSystemHandle {
+  get [Symbol.toStringTag](): string { return "FileSystemHandle"; }
+  /** "file" or "directory". */
+  readonly kind: string;
+  /** The entry's own name. */
+  readonly name: string;
+  /** The path on disk the handle names; the runtime's, not part of the API. */
+  protected path: string;
+
+  constructor(kind: string, name: string, path: string) {
+    this.kind = kind;
+    this.name = name;
+    this.path = path;
+  }
+
+  /** Whether two handles name the same entry. */
+  isSameEntry(other: any): Promise<boolean> {
+    return Promise.resolve(other instanceof FileSystemHandle && other.canonicalPath() === this.canonicalPath());
+  }
+
+  /** What this handle may do; a picked entry is granted what the picker asked for. */
+  queryPermission(options?: any): Promise<string> {
+    void options;
+    return Promise.resolve(GRANTED);
+  }
+
+  /** Asks for permission; the user already chose the entry, so it is granted at once. */
+  requestPermission(options?: any): Promise<string> {
+    void options;
+    return Promise.resolve(GRANTED);
+  }
+
+  /** The runtime's own comparison key. */
+  canonicalPath(): string {
+    return this.path;
+  }
+}
+
+/**
+ * A file's handle: its File, and a stream that writes it atomically — the bytes go to a sibling
+ * file and are renamed over the original when the stream closes, as Chrome's do.
+ */
+export class FileSystemFileHandle extends FileSystemHandle {
+  get [Symbol.toStringTag](): string { return "FileSystemFileHandle"; }
+
+  /** The file as a File, read from disk when its bytes are asked for. */
+  async getFile(): Promise<File> {
+    let size = 0;
+    let modified = 0;
+    try {
+      const info = await stat(this.path);
+      if (info.isDirectory()) {
+        throw new Error("TypeMismatchError: Failed to execute 'getFile' on 'FileSystemFileHandle': The entry is a directory.");
+      }
+      size = info.size < 0 ? 0 : info.size;
+      modified = info.mtimeMs;
+    } catch (error) {
+      if (error instanceof Error && error.message.indexOf("TypeMismatchError") >= 0) throw error;
+      throw namedError(error, "NotFoundError", "Failed to execute 'getFile' on 'FileSystemFileHandle': The file could not be read.");
+    }
+    return File.fromPath(this.name, size, fileTypeNamed(this.name), Math.trunc(modified), this.path);
+  }
+
+  /** A stream that writes the file, from nothing or from its current bytes. */
+  async createWritable(options?: any): Promise<FileSystemWritableFileStream> {
+    let data = new Uint8Array(0);
+    if (options !== null && options !== undefined && options.keepExistingData === true) {
+      try {
+        data = new Uint8Array(await readFile(this.path));
+      } catch {
+        data = new Uint8Array(0);
+      }
+    }
+    return new FileSystemWritableFileStream(this.path, data);
+  }
+}
+
+/** A folder's handle: the entries in it, and the files and folders under it. */
+export class FileSystemDirectoryHandle extends FileSystemHandle {
+  get [Symbol.toStringTag](): string { return "FileSystemDirectoryHandle"; }
+
+  /** The file handle for a child entry, made when `create` asks for a missing one. */
+  async getFileHandle(name: any, options?: any): Promise<FileSystemFileHandle> {
+    const entry = entryName(name);
+    const path = join(this.path, entry);
+    const create = options !== null && options !== undefined && options.create === true;
+    try {
+      const info = await stat(path);
+      if (info.isDirectory()) {
+        throw new Error("TypeMismatchError: Failed to execute 'getFileHandle' on 'FileSystemDirectoryHandle': The entry is a directory.");
+      }
+    } catch (error) {
+      if (error instanceof Error && error.message.indexOf("TypeMismatchError") >= 0) throw error;
+      const missing = error === null || error === undefined ? "" : String((error as any).code);
+      if (missing !== "ENOENT" || !create) {
+        throw namedError(error, "NotFoundError", "Failed to execute 'getFileHandle' on 'FileSystemDirectoryHandle': The file could not be found.");
+      }
+      try {
+        await writeFile(path, "");
+      } catch (makeError) {
+        throw namedError(makeError, "NotAllowedError", "Failed to execute 'getFileHandle' on 'FileSystemDirectoryHandle': The file could not be created.");
+      }
+    }
+    return new FileSystemFileHandle("file", entry, path);
+  }
+
+  /** The folder handle for a child entry, made when `create` asks for a missing one. */
+  async getDirectoryHandle(name: any, options?: any): Promise<FileSystemDirectoryHandle> {
+    const entry = entryName(name);
+    const path = join(this.path, entry);
+    const create = options !== null && options !== undefined && options.create === true;
+    try {
+      const info = await stat(path);
+      if (!info.isDirectory()) {
+        throw new Error("TypeMismatchError: Failed to execute 'getDirectoryHandle' on 'FileSystemDirectoryHandle': The entry is a file.");
+      }
+    } catch (error) {
+      if (error instanceof Error && error.message.indexOf("TypeMismatchError") >= 0) throw error;
+      const missing = error === null || error === undefined ? "" : String((error as any).code);
+      if (missing !== "ENOENT" || !create) {
+        throw namedError(error, "NotFoundError", "Failed to execute 'getDirectoryHandle' on 'FileSystemDirectoryHandle': The folder could not be found.");
+      }
+      try {
+        await mkdir(path);
+      } catch (makeError) {
+        throw namedError(makeError, "NotAllowedError", "Failed to execute 'getDirectoryHandle' on 'FileSystemDirectoryHandle': The folder could not be created.");
+      }
+    }
+    return new FileSystemDirectoryHandle("directory", entry, path);
+  }
+
+  /** Removes a child entry; a folder with anything in it needs `recursive: true`. */
+  async removeEntry(name: any, options?: any): Promise<void> {
+    const entry = entryName(name);
+    const path = join(this.path, entry);
+    const recursive = options !== null && options !== undefined && options.recursive === true;
+    let isDir = false;
+    try {
+      isDir = (await stat(path)).isDirectory();
+    } catch (error) {
+      throw namedError(error, "NotFoundError", "Failed to execute 'removeEntry' on 'FileSystemDirectoryHandle': The entry could not be found.");
+    }
+    try {
+      // A folder goes through rmdir so an empty one needs no recursive flag, as Chrome removes
+      // it; one with anything in it then fails as InvalidModificationError.
+      if (isDir && !recursive) await rmdir(path);
+      else if (recursive) await rm(path, { recursive: true, force: false });
+      else await rm(path, { force: false });
+    } catch (error) {
+      throw namedError(error, "InvalidModificationError", "Failed to execute 'removeEntry' on 'FileSystemDirectoryHandle': The entry could not be removed.");
+    }
+  }
+
+  /** The path from this folder to a handle under it, or null for one outside it. */
+  resolve(possibleDescendant: any): Promise<string[] | null> {
+    if (!(possibleDescendant instanceof FileSystemHandle)) {
+      return Promise.reject(new Error("TypeError: Failed to execute 'resolve' on 'FileSystemDirectoryHandle': The argument is not a FileSystemHandle."));
+    }
+    const root = this.path;
+    const target = possibleDescendant.canonicalPath();
+    if (target === root) return Promise.resolve([]);
+    const prefix = root.endsWith("/") ? root : root + "/";
+    if (!target.startsWith(prefix)) return Promise.resolve(null);
+    return Promise.resolve(target.slice(prefix.length).split("/"));
+  }
+
+  /** The entries' names, in order. */
+  keys(): any {
+    return new DirectoryIterator(this, 0);
+  }
+
+  /** The entries' handles, in order. */
+  values(): any {
+    return new DirectoryIterator(this, 1);
+  }
+
+  /** Each entry as [name, handle], in order. */
+  entries(): any {
+    return new DirectoryIterator(this, 2);
+  }
+
+  /** The same as entries(), which is what `for await` over a folder walks. */
+  [Symbol.asyncIterator](): any {
+    return new DirectoryIterator(this, 2);
+  }
+}
+
+/**
+ * The entries of a folder, one at a time: `mode` picks names (0), handles (1) or pairs (2). The
+ * names are read once, when the first entry is asked for, so a walk sees the folder as it was
+ * when it started. It is its own async iterator, which is what `for await` over a folder walks.
+ */
+class DirectoryIterator {
+  private dir: FileSystemDirectoryHandle;
+  private mode: number;
+  private names: string[] | null = null;
+  private at = 0;
+
+  constructor(dir: FileSystemDirectoryHandle, mode: number) {
+    this.dir = dir;
+    this.mode = mode;
+  }
+
+  [Symbol.asyncIterator](): DirectoryIterator {
+    return this;
+  }
+
+  async next(): Promise<any> {
+    if (this.names === null) {
+      try {
+        this.names = await readdir(this.dir.canonicalPath());
+      } catch (error) {
+        throw namedError(error, "NotFoundError", "Failed to read the folder's entries.");
+      }
+      this.names.sort();
+    }
+    const list = this.names;
+    if (this.at >= list.length) return { value: undefined, done: true };
+    const name = list[this.at++];
+    if (this.mode === 0) return { value: name, done: false };
+    const path = join(this.dir.canonicalPath(), name);
+    let isDir = false;
+    try {
+      isDir = (await stat(path)).isDirectory();
+    } catch {
+      isDir = false;
+    }
+    const handle = isDir
+      ? new FileSystemDirectoryHandle("directory", name, path)
+      : new FileSystemFileHandle("file", name, path);
+    if (this.mode === 1) return { value: handle, done: false };
+    return { value: [name, handle], done: false };
+  }
+}
+
+/**
+ * A file being written: writes land in memory until close(), which writes a sibling file and
+ * renames it over the target. Until then the file on disk is untouched, so a failed write or an
+ * abort leaves what was there.
+ */
+export class FileSystemWritableFileStream {
+  get [Symbol.toStringTag](): string { return "FileSystemWritableFileStream"; }
+  private target: string;
+  private bytes: Uint8Array;
+  private position = 0;
+  private closed = false;
+  private aborted = false;
+  /** The promise a writer's `closed` settles when the stream closes or gives up. */
+  private done: Promise<void>;
+  private settle: (() => void) | null = null;
+  private reject: ((error: Error) => void) | null = null;
+
+  constructor(target: string, bytes: Uint8Array) {
+    this.target = target;
+    this.bytes = bytes;
+    this.done = new Promise<void>((resolve, reject) => {
+      this.settle = resolve;
+      this.reject = reject;
+    });
+    // A writer nobody awaits shouldn't report its abort as an unhandled rejection.
+    this.done.catch(() => {});
+  }
+
+  /** Whether the stream has been closed or aborted. */
+  get locked(): boolean {
+    return this.closed || this.aborted;
+  }
+
+  /** Writes a chunk, or runs a write parameter ({type: "seek"|"truncate"|"write"}). */
+  async write(chunk: any): Promise<void> {
+    if (this.locked) throw new Error("TypeError: Failed to execute 'write' on 'FileSystemWritableFileStream': The stream is locked.");
+    if (chunk !== null && typeof chunk === "object" && typeof (chunk as any).type === "string") {
+      const params = chunk as any;
+      const type = String(params.type);
+      if (type === "seek") {
+        this.seek(Number(params.position));
+        return;
+      }
+      if (type === "truncate") {
+        this.truncate(Number(params.size));
+        return;
+      }
+      if (type === "write") {
+        if (params.position !== undefined && params.position !== null) {
+          this.seek(Number(params.position));
+        }
+        await this.put(await chunkBytes(params.data));
+        return;
+      }
+      throw new Error("TypeError: Failed to execute 'write' on 'FileSystemWritableFileStream': The write type is not supported.");
+    }
+    await this.put(await chunkBytes(chunk));
+  }
+
+  /** Moves the write position. */
+  seek(offset: any): void {
+    const n = Number(offset);
+    this.position = n > 0 && isFinite(n) ? Math.trunc(n) : 0;
+  }
+
+  /** Cuts the file to `size` bytes, filling it out with zeros when it grows. */
+  truncate(size: any): void {
+    const n = Number(size);
+    const length = n > 0 && isFinite(n) ? Math.trunc(n) : 0;
+    const next = new Uint8Array(length);
+    const keep = Math.min(length, this.bytes.length);
+    for (let i = 0; i < keep; i++) next[i] = this.bytes[i];
+    this.bytes = next;
+    if (this.position > length) this.position = length;
+  }
+
+  /** Writes bytes at the position, extending the file with zeros to reach it. */
+  private async put(chunk: Uint8Array): Promise<void> {
+    const end = this.position + chunk.length;
+    if (end > this.bytes.length) {
+      const next = new Uint8Array(end);
+      for (let i = 0; i < this.bytes.length; i++) next[i] = this.bytes[i];
+      this.bytes = next;
+    }
+    for (let i = 0; i < chunk.length; i++) this.bytes[this.position + i] = chunk[i];
+    this.position = end;
+  }
+
+  /** Writes the file: a sibling first, then a rename over the target. */
+  async close(): Promise<void> {
+    if (this.aborted) throw abortError("Failed to execute 'close' on 'FileSystemWritableFileStream': The stream was aborted.");
+    if (this.closed) return;
+    this.closed = true;
+    if (this.settle !== null) this.settle();
+    const partial = this.target + ".native-writable";
+    try {
+      await writeFile(partial, this.bytes);
+      await rename(partial, this.target);
+    } catch (error) {
+      try {
+        await writeFile(this.target, this.bytes);
+      } catch {
+        throw namedError(error, "NotAllowedError", "Failed to close the writable stream.");
+      }
+    }
+  }
+
+  /** Gives up the write, leaving the file on disk as it was. */
+  async abort(): Promise<void> {
+    this.aborted = true;
+    if (this.reject !== null) this.reject(abortError("The writable stream was aborted."));
+  }
+
+  /** The stream's writer, for code that writes through the streams API's shape. */
+  getWriter(): any {
+    const stream = this;
+    return {
+      write(chunk: any): Promise<void> { return stream.write(chunk); },
+      close(): Promise<void> { return stream.close(); },
+      abort(reason?: any): Promise<void> { void reason; return stream.abort(); },
+      releaseLock(): void {},
+      closed: stream.done,
+    };
+  }
+}
+
+/** The picker options a File System Access picker's types and startIn name. */
+function pickerOptionsFrom(options: any, suggestedName: string): any {
+  const opts: any = {};
+  if (suggestedName !== "") opts.suggestedName = suggestedName;
+  if (options === null || options === undefined) return opts;
+  if (options.multiple === true) opts.multiple = true;
+  if (options.excludeAcceptAllOption === true) opts.excludeAcceptAllOption = true;
+  if (typeof options.startIn === "string") opts.startIn = options.startIn;
+  const accept: string[] = [];
+  const types = options.types;
+  if (types !== undefined && types !== null) {
+    for (const type of types) {
+      const map = type === null || type === undefined ? null : type.accept;
+      if (map === null || map === undefined) continue;
+      for (const mime of Object.keys(map)) {
+        const list = map[mime];
+        if (list !== null && list !== undefined) for (const ext of list) accept.push(String(ext));
+      }
+    }
+  }
+  if (accept.length > 0) opts.accept = accept;
+  return opts;
+}
+
+/** Whether a picker may open now: a user's gesture, spent by the call, as Chrome spends it. */
+function gestureFor(name: string): void {
+  if (!hasTransientActivation()) {
+    throw new Error("SecurityError: Failed to execute '" + name + "' on 'Window': Must be handling a user gesture to show a file picker.");
+  }
+  consumeUserActivation();
+}
+
+/** Opens the system's open dialog and answers the files it chose, as handles. */
+export async function showOpenFilePicker(options?: any): Promise<FileSystemFileHandle[]> {
+  gestureFor("showOpenFilePicker");
+  const opts = pickerOptionsFrom(options, "");
+  const result = pickFiles(opts);
+  if (result.status !== "ok") throw abortError("The user aborted a request.");
+  const handles: FileSystemFileHandle[] = [];
+  for (const path of result.paths) handles.push(new FileSystemFileHandle("file", baseNameOf(path), path));
+  return handles;
+}
+
+/** Opens the system's save dialog and answers the file it chose, as a handle. */
+export async function showSaveFilePicker(options?: any): Promise<FileSystemFileHandle> {
+  gestureFor("showSaveFilePicker");
+  const suggested = options === null || options === undefined || options.suggestedName === undefined
+    ? "" : String(options.suggestedName);
+  const result = pickSave(pickerOptionsFrom(options, suggested));
+  if (result.status !== "ok" || result.paths.length === 0) throw abortError("The user aborted a request.");
+  const path = result.paths[0];
+  return new FileSystemFileHandle("file", baseNameOf(path), path);
+}
+
+/** Opens the system's folder dialog and answers the folder it chose, as a handle. */
+export async function showDirectoryPicker(options?: any): Promise<FileSystemDirectoryHandle> {
+  gestureFor("showDirectoryPicker");
+  const opts: any = {};
+  if (options !== null && options !== undefined && typeof options.startIn === "string") opts.startIn = options.startIn;
+  const result = pickDirectory(opts);
+  if (result.status !== "ok" || result.paths.length === 0) throw abortError("The user aborted a request.");
+  const path = result.paths[0];
+  return new FileSystemDirectoryHandle("directory", baseNameOf(path), path);
+}
+
+/** The handle a dragged or picked file's path names, for DataTransferItem.getAsFileSystemHandle. */
+export function fileSystemHandleForPath(path: string): Promise<any> {
+  return Promise.resolve(new FileSystemFileHandle("file", baseNameOf(path), path));
+}

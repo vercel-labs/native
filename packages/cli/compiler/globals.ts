@@ -484,6 +484,24 @@ export const GLOBALS: { file: string; values: string[]; types: string[] }[] = [
     values: ["DataTransferItemList", "FileList"],
     types: [],
   },
+  {
+    file: "fsa.ts",
+    values: [
+      "FileSystemDirectoryHandle",
+      "FileSystemFileHandle",
+      "FileSystemHandle",
+      "FileSystemWritableFileStream",
+      "showDirectoryPicker",
+      "showOpenFilePicker",
+      "showSaveFilePicker",
+    ],
+    types: [
+      "FileSystemDirectoryHandle",
+      "FileSystemFileHandle",
+      "FileSystemHandle",
+      "FileSystemWritableFileStream",
+    ],
+  },
 ];
 
 /** The globals a worker's own module script names, from the worker runtime rather than the page's:

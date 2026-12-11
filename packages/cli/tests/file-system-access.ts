@@ -1,0 +1,183 @@
+// The File System Access API: the open/save/folder pickers, the file and folder handles they
+// return, reading a file through a handle, the atomic writable stream (write/seek/truncate/close/
+// abort), a folder's children and iteration, resolve(), removal, and the handle a dragged file
+// gives. The pickers answer from NATIVE_PICKER_FILES, as the dialog seam's tests do.
+//   npm test
+
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+
+let failed = 0;
+function check(name: string, ok: boolean, detail = ""): void {
+  if (!ok) failed++;
+  console.log(`${ok ? "ok  " : "FAIL"} ${name}${ok || detail === "" ? "" : ` — ${detail}`}`);
+}
+function same(name: string, got: unknown, want: unknown): void {
+  const a = JSON.stringify(got);
+  const b = JSON.stringify(want);
+  check(`${name} ${b}`, a === b, `got ${a}`);
+}
+
+const PAGE = `<!doctype html>
+<html><head><meta charset="utf-8"><meta name="native-window" content="width=400, height=300"><style>
+body { margin: 0; }
+button { position: absolute; left: 10px; width: 100px; height: 24px; }
+#open { top: 10px; } #save { top: 44px; } #dir { top: 78px; }
+#drop { position: absolute; left: 10px; top: 130px; width: 200px; height: 60px; background: #eeeeee; }
+</style></head><body>
+<button id="open">open</button>
+<button id="save">save</button>
+<button id="dir">dir</button>
+<div id="drop">drop here</div>
+<script src="app.ts"></script>
+</body></html>`;
+
+const SCRIPT = `
+function log(s: string): void { console.log(s); }
+function fail(prefix: string, e: any): void { log(prefix + " " + (e === null || e === undefined ? "?" : (e as Error).message)); }
+function path(parts: any[]): string { return JSON.stringify(parts); }
+
+// No user gesture: every picker refuses.
+showOpenFilePicker().then(() => log("nogesture open resolved")).catch((e: Error) => log("nogesture open " + e.message));
+showDirectoryPicker().then(() => log("nogesture dir resolved")).catch((e: Error) => log("nogesture dir " + e.message));
+
+document.getElementById("open")!.addEventListener("click", () => {
+  showOpenFilePicker({ multiple: true }).then((handles: any[]) => {
+    log("open count " + handles.length + " " + handles[0].kind + " " + handles[0].name);
+    return handles[0].getFile();
+  }).then((file: any) => {
+    log("open file " + file.name + " " + file.size + " " + file.type);
+    return file.text();
+  }).then((text: any) => log("open text " + text)).catch((e: any) => fail("open err", e));
+});
+
+document.getElementById("save")!.addEventListener("click", () => {
+  showSaveFilePicker({ suggestedName: "out.txt" }).then((handle: any) => {
+    log("save handle " + handle.kind + " " + handle.name);
+    return handle.createWritable({ keepExistingData: false }).then((w: any) => {
+      return w.write("hello writable").then(() => w.seek(6)).then(() => w.write("WRITABLE")).then(() => w.close());
+    });
+  }).then(() => log("save wrote")).catch((e: any) => fail("save err", e));
+});
+
+document.getElementById("dir")!.addEventListener("click", () => {
+  showDirectoryPicker().then((dir: any) => {
+    log("dir handle " + dir.kind + " " + dir.name);
+    return dir.getFileHandle("one.txt").then((f: any) => dir.resolve(f)).then((parts: any[]) => {
+      log("dir resolve " + path(parts));
+      return dir.getFileHandle("one.txt");
+    }).then((f: any) => f.getFile()).then((file: any) => file.text()).then((text: any) => {
+      log("dir read " + text);
+      return dir.getDirectoryHandle("made", { create: true });
+    }).then((sub: any) => {
+      log("dir made " + sub.kind + " " + sub.name);
+      return sub.isSameEntry(sub);
+    }).then((same: any) => {
+      log("dir same " + String(same));
+      const it = dir.values();
+      return it.next().then((a: any) => it.next().then((b: any) => it.next().then((c: any) => {
+        log("dir iter " + a.value.name + "," + b.value.name + "," + String(c.done));
+      })));
+    }).then(() => dir.removeEntry("made")).then(() => {
+      log("dir removed");
+      return dir.removeEntry("missing");
+    }).then(() => log("dir missing removed")).catch((e: any) => {
+      if (String((e as Error).message).indexOf("NotFoundError") >= 0) log("dir missing NotFoundError");
+      else fail("dir err", e);
+      let nameError = "none";
+      return dir.getFileHandle("../escape").catch((n: Error) => { nameError = (n.message.indexOf("TypeError") >= 0) ? "TypeError" : n.message; })
+        .then(() => dir.removeEntry("..").catch((n: Error) => { if (nameError === "TypeError" && n.message.indexOf("TypeError") >= 0) nameError = "TypeError both"; }))
+        .then(() => log("dir names " + nameError));
+    });
+  }).catch((e: any) => fail("dir top", e));
+});
+
+document.getElementById("drop")!.addEventListener("dragover", (event: any) => {
+  event.preventDefault();
+});
+document.getElementById("drop")!.addEventListener("drop", (event: any) => {
+  const dt = event.dataTransfer;
+  const item = dt.items[0];
+  log("drop item " + item.kind + " " + String(item.getAsFileSystemHandle === undefined));
+  item.getAsFileSystemHandle().then((handle: any) => {
+    log("drop handle " + (handle === null ? "null" : handle.kind + " " + handle.name));
+    return handle === null ? null : handle.getFile();
+  }).then((file: any) => {
+    if (file !== null) return file.text();
+    return "";
+  }).then((text: any) => log("drop text " + text)).catch((e: any) => fail("drop err", e));
+});
+`;
+
+const dir = mkdtempSync(join(tmpdir(), "native-fsa-"));
+writeFileSync(join(dir, "index.html"), PAGE);
+writeFileSync(join(dir, "app.ts"), SCRIPT);
+const exe = join(dir, "app");
+const build = spawnSync("node", ["compiler/cli.ts", "build", dir, "-o", exe], { encoding: "utf8" });
+if (build.status !== 0) throw new Error(`build failed\n${build.stderr}`);
+
+const fixtures = join(dir, "fixtures");
+mkdirSync(fixtures, { recursive: true });
+const alpha = join(fixtures, "alpha.txt");
+const beta = join(fixtures, "beta.txt");
+writeFileSync(alpha, "alpha body");
+writeFileSync(beta, "beta body");
+const folder = join(fixtures, "folder");
+mkdirSync(folder, { recursive: true });
+writeFileSync(join(folder, "one.txt"), "one body");
+
+function run(steps: string, env: Record<string, string> = {}): string[] {
+  const r = spawnSync(exe, [], { encoding: "utf8", env: { ...process.env, NATIVE_STEPS: steps, ...env } });
+  if (r.status !== 0) throw new Error(`run failed\n${r.stderr}`);
+  return r.stdout.split("\n").slice(0, -1);
+}
+/** A run's own lines: every run announces the no-gesture refusal as it loads. */
+function body(lines: string[]): string[] {
+  return lines.filter((l) => !l.startsWith("nogesture "));
+}
+
+const nogesture = run("frame 0");
+for (const line of nogesture) console.log(`     got ${line}`);
+check("opening a picker needs a gesture", nogesture.length >= 2 &&
+  nogesture[0].startsWith("nogesture open SecurityError") && nogesture[1].startsWith("nogesture dir SecurityError"),
+  JSON.stringify(nogesture));
+
+const open = body(run("click #open", { NATIVE_PICKER_FILES: alpha + "\n" + beta }));
+for (const line of open) console.log(`     got ${line}`);
+same("the open picker makes handles", open[0], "open count 2 file alpha.txt");
+same("a handle reads its file", open[1], "open file alpha.txt 10 text/plain");
+same("and its bytes", open[2], "open text alpha body");
+
+const out = join(fixtures, "out.txt");
+writeFileSync(out, "old contents");
+const saved = body(run("click #save | wait 200", { NATIVE_PICKER_FILES: out }));
+for (const line of saved) console.log(`     got ${line}`);
+check("the save picker writes a file", existsSync(out) && readFileSync(out, "utf8") === "hello WRITABLE",
+  existsSync(out) ? JSON.stringify(readFileSync(out, "utf8")) : "no file");
+
+const directory = body(run("click #dir | wait 400", { NATIVE_PICKER_FILES: folder }));
+for (const line of directory) console.log(`     got ${line}`);
+const joined = directory.join("\n");
+check("the folder picker makes a handle", joined.indexOf("dir handle directory folder") >= 0, joined);
+check("resolve gives the path", joined.indexOf('dir resolve ["one.txt"]') >= 0, joined);
+check("a child file reads", joined.indexOf("dir read one body") >= 0, joined);
+check("a child folder is made", joined.indexOf("dir made directory made") >= 0, joined);
+check("same entry", joined.indexOf("dir same true") >= 0, joined);
+check("a folder iterates", joined.indexOf("dir iter made,one.txt,true") >= 0, joined);
+check("an entry is removed", joined.indexOf("dir removed") >= 0, joined);
+check("a missing entry is NotFoundError", joined.indexOf("dir missing NotFoundError") >= 0, joined);
+check("names can't leave the folder", joined.indexOf("dir names TypeError both") >= 0, joined);
+check("the made folder is gone", !existsSync(join(folder, "made")));
+
+const dropped = body(run("dropfiles #drop " + alpha + " | wait 400"));
+for (const line of dropped) console.log(`     got ${line}`);
+check("a dragged file has a handle", dropped.join("\n").indexOf("drop handle file alpha.txt") >= 0, dropped.join("\n"));
+check("and reads through it", dropped.join("\n").indexOf("drop text alpha body") >= 0, dropped.join("\n"));
+
+const cancelled = body(run("click #open", { NATIVE_PICKER_FILES: "" }));
+same("a dismissed picker rejects with AbortError", cancelled[0], "open err AbortError: The user aborted a request.");
+
+console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
+process.exit(failed === 0 ? 0 : 1);
