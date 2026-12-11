@@ -12,6 +12,13 @@ export function noteScroll(el: Node): void {
   if (scrolling.active.indexOf(el) < 0) scrolling.active.push(el);
 }
 
+/** Forgets every bar that was fading: another page starts with no scrollers of its own, so the
+ *  last page's containers (some already detached) must not stay in the fade list. The WPT runner
+ *  mounts many pages in one process; the windowed loop also uses this on a reload. */
+export function resetScrollbarFades(): void {
+  scrolling.active.length = 0;
+}
+
 /**
  * The wall-clock time a frame decides scrollbar visibility by, read once per frame: the loop's fade
  * check, and every recording the frame makes (a damage-verify pass records the page twice), see

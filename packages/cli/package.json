@@ -35,7 +35,7 @@
     "@scriptc/node": "^0.5.1",
     "@scriptc/types": "^0.5.1",
     "esbuild": "^0.27.7",
-    "scriptc": "^0.5.1"
+    "scriptc": "0.5.2"
   },
   "optionalDependencies": {
     "@native-sdk/angle-win32-x64": "workspace:*",

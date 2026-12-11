@@ -1,0 +1,11 @@
+{
+  "name": "@native-sdk/example-rollout",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "native build . -o build/rollout"
+  },
+  "devDependencies": {
+    "@native-sdk/cli": "workspace:*"
+  }
+}
