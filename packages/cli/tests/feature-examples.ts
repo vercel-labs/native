@@ -84,7 +84,7 @@ const FILE_INPUT_ON = new Set([
   "editor",
   "three-game", "three-hero", "orbit",
   "chat", "checkout", "data-table", "gallery", "halyard", "kanban", "notes", "player",
-  "pulse", "quarry", "tessel", "tonal", "ui-dashboard", "ui-settings",
+  "pulse", "quarry", "strike", "tessel", "tonal", "ui-dashboard", "ui-settings",
 ]);
 
 /** The examples that keep the drop-files feature: only a live HTML write from a run-time value.
@@ -92,7 +92,7 @@ const FILE_INPUT_ON = new Set([
 const DROP_FILES_ON = new Set([
   "editor",
   "chat", "checkout", "data-table", "gallery", "halyard", "kanban", "notes", "player",
-  "pulse", "quarry", "tessel", "tonal", "ui-dashboard", "ui-settings",
+  "pulse", "quarry", "strike", "tessel", "tonal", "ui-dashboard", "ui-settings",
 ]);
 
 let plain = 0;
