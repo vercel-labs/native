@@ -6,6 +6,7 @@
 // exactly as macos.m's and linux.c's commands are read, so a platform type slipping back into the
 // shared file (a CoreText line, an MTLTexture, a g_root) fails to compile here on every OS.
 
+#include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -119,6 +120,14 @@ static int seam_image_texture(void *ctx, int id, int *w, int *h) {
   return 1;
 }
 
+static int seam_canvas_texture(void *ctx, const void *cmd, CompRect *src, int *flags) {
+  (void)cmd;
+  if (ctx != &g_seam_host) return -1;
+  *src = (CompRect){0, 0, 16, 16};
+  *flags = 0;
+  return 7;
+}
+
 static int seam_video_texture(void *ctx, GpuRasterDevice *dev, const void *cmd, int *w, int *h) {
   (void)dev;
   (void)cmd;
@@ -144,8 +153,8 @@ static const GpuHostHooks kNoMediaHooks = {
 };
 
 static const GpuHostHooks kMediaHooks = {
-  &g_seam_host, NULL, seam_chunk_source, NULL, seam_image_texture, NULL, seam_video_texture, NULL,
-  NULL, NULL, NULL,
+  &g_seam_host, NULL, seam_chunk_source, NULL, seam_image_texture, seam_canvas_texture,
+  seam_video_texture, NULL, NULL, NULL, NULL,
 };
 
 static const GpuHostHooks kFallbackHooks = {
@@ -243,6 +252,83 @@ int main(void) {
     if (handled != 0) { fprintf(stderr, "FAIL the media helper claimed a video it cannot draw\n"); failed++; }
   }
 
+  // A sliced canvas under a 180-degree turn: the media helper draws the same box mirrored in the
+  // shader, so the slice keeps its ordered UVs (a reversed pair reads as an empty slice) and the
+  // flags carry both mirrors. The whole box is mirrored inside the source rect, not the texture.
+  {
+    g_seam_cmd.kind = CMD_CANVAS;
+    g_seam_cmd.image = 0;
+    g_seam_cmd.x = 4; g_seam_cmd.y = 4; g_seam_cmd.w = 8; g_seam_cmd.h = 8;
+    g_seam_cmd.sx = 4; g_seam_cmd.sy = 2; g_seam_cmd.sw = 8; g_seam_cmd.sh = 12;
+    CompWalkChunk chunk;
+    memset(&chunk, 0, sizeof(chunk));
+    chunk.list_id = -1;
+    chunk.first = 0;
+    chunk.count = 1;
+    chunk.alpha = 1.0f;
+    // 180 degrees about the box's centre in device pixels: x' = 32 - 2x (the display scale is 2).
+    chunk.m.m[0] = -2; chunk.m.m[5] = -2; chunk.m.m[12] = 32; chunk.m.m[13] = 32;
+    GpuScene scene;
+    gpu_scene_init(&scene);
+    scene.scale = 2.0;
+    g_hooks = &kMediaHooks;
+    g_device = NULL;
+    int handled = gpu_scene_chunk_media(&scene, &chunk, 64, 64);
+    g_hooks = NULL;
+    g_device = NULL;
+    if (handled != 1 || scene.image_count != 1) {
+      fprintf(stderr, "FAIL a sliced canvas under a 180-degree turn did not lower (%d, %d)\n",
+              handled, scene.image_count);
+      failed++;
+    } else {
+      const GpuImage *im = &scene.images[0];
+      int flips = (im->flags & GPU_IMAGE_FLIP_X) != 0u && (im->flags & GPU_IMAGE_FLIP_Y) != 0u;
+      int ordered = im->src_uv[2] > im->src_uv[0] && im->src_uv[3] > im->src_uv[1];
+      int slice = fabs((double)im->src_uv[0] - 0.25) < 1e-5 &&
+                  fabs((double)im->src_uv[2] - 0.75) < 1e-5 &&
+                  fabs((double)im->src_uv[1] - 0.125) < 1e-5 &&
+                  fabs((double)im->src_uv[3] - 0.875) < 1e-5;
+      if (!flips) { fprintf(stderr, "FAIL the 180-degree canvas is not flagged as mirrored\n"); failed++; }
+      if (!ordered || !slice) {
+        fprintf(stderr, "FAIL the 180-degree canvas lost its source slice (uv %.3f %.3f %.3f %.3f)\n",
+                (double)im->src_uv[0], (double)im->src_uv[1], (double)im->src_uv[2],
+                (double)im->src_uv[3]);
+        failed++;
+      }
+      if (fabs((double)im->dst_box[0] - 4.0) > 1e-4 || fabs((double)im->dst_box[2] - 8.0) > 1e-4) {
+        fprintf(stderr, "FAIL the 180-degree canvas draws the wrong box (%.3f %.3f)\n",
+                (double)im->dst_box[0], (double)im->dst_box[2]);
+        failed++;
+      }
+    }
+    gpu_scene_destroy(&scene);
+  }
+
+  // The same chunk without the turn keeps its slice and sets no flip.
+  {
+    CompWalkChunk chunk;
+    memset(&chunk, 0, sizeof(chunk));
+    chunk.list_id = -1;
+    chunk.first = 0;
+    chunk.count = 1;
+    chunk.alpha = 1.0f;
+    chunk.m.m[0] = 2; chunk.m.m[5] = 2;
+    GpuScene scene;
+    gpu_scene_init(&scene);
+    scene.scale = 2.0;
+    g_hooks = &kMediaHooks;
+    g_device = NULL;
+    int handled = gpu_scene_chunk_media(&scene, &chunk, 64, 64);
+    g_hooks = NULL;
+    g_device = NULL;
+    if (handled != 1 || scene.image_count != 1 ||
+        (scene.images[0].flags & (GPU_IMAGE_FLIP_X | GPU_IMAGE_FLIP_Y)) != 0u) {
+      fprintf(stderr, "FAIL an upright sliced canvas is flagged as mirrored or did not lower\n");
+      failed++;
+    }
+    gpu_scene_destroy(&scene);
+  }
+
   if (failed != 0) return 1;
   printf("ok   the shared scene builder runs with no platform code\n");
   printf("ok   a host without a texture hook declines image and video chunks\n");
@@ -250,6 +336,7 @@ int main(void) {
   printf("ok   image and video chunks lower when the host has textures\n");
   printf("ok   the media-only helper declines a video it cannot draw\n");
   printf("ok   every walk callback saw the source context\n");
+  printf("ok   a sliced canvas under a 180-degree turn keeps its slice and sets both mirrors\n");
   printf("ok   gpu_device.h and gpu_scene.c cross-compile\n");
   return 0;
 }
