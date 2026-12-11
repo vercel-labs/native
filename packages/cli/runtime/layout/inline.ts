@@ -87,7 +87,15 @@ export function isBlankPieces(pieces: Piece[]): boolean {
  */
 export function isNoLineBoxRun(pieces: Piece[]): boolean {
   for (const p of pieces) {
-    if (p.kind === K_ABS || p.kind === K_OPEN || p.kind === K_CLOSE || p.kind === K_SPACE) continue;
+    if (p.kind === K_OPEN || p.kind === K_CLOSE) {
+      // An empty inline box still makes a line box when its edge shows: padding, a border or a
+      // margin is drawn (or takes space) on the line, so the block edges either side of it do
+      // not adjoin and a nested margin must not be trimmed across it. An edge at a break inside
+      // the box draws nothing (bare).
+      if (!p.bare && edgeShows(p.style)) return false;
+      continue;
+    }
+    if (p.kind === K_ABS || p.kind === K_SPACE) continue;
     if (p.kind === K_SHY) continue;
     if (p.kind === K_TEXT && p.style.sv[P.P_WHITE_SPACE] === P.W_NOWRAP && !/[^ \t\f\r\n]/.test(p.text)) continue;
     return false;
