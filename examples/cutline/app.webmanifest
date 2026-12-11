@@ -1,0 +1,7 @@
+{
+  "name": "Cutline",
+  "short_name": "Cutline",
+  "id": "dev.native-sdk.cutline",
+  "version": "1.0.0",
+  "icons": [{ "src": "icon.png", "sizes": "1024x1024", "type": "image/png" }]
+}
