@@ -12,6 +12,7 @@ import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import { fetch as runtimeFetch } from "./fetch.ts";
 import { pickSave } from "./file-picker.ts";
+import { suggestedDownloadName } from "./download-name.ts";
 import type { HTMLAnchorElement } from "./dom.ts";
 
 /** An unguessable name beside the target for the bytes a download is still writing. */
@@ -39,59 +40,39 @@ async function openPartial(target: string): Promise<{ handle: FileHandle; path: 
   return null;
 }
 
-/** The last segment of a URL's path, decoded, or `fallback` when it names none. */
-function nameFromUrl(url: string, fallback: string): string {
-  let path = url;
-  const cut = path.search(/[?#]/);
-  if (cut >= 0) path = path.slice(0, cut);
-  // A scheme and authority don't hold the name: only the path does.
-  const scheme = path.indexOf("://");
-  if (scheme >= 0) {
-    const slash = path.indexOf("/", scheme + 3);
-    path = slash < 0 ? "" : path.slice(slash);
-  }
-  const at = path.lastIndexOf("/");
-  const name = at >= 0 ? path.slice(at + 1) : path;
-  if (name === "") return fallback;
-  try {
-    return decodeURIComponent(name);
-  } catch {
-    return name;
-  }
-}
-
-/** A name a save dialog can start with: no directory parts, nothing that can't be a filename. */
-function safeFileName(name: string, fallback: string): string {
-  let out = "";
-  for (let i = 0; i < name.length; i++) {
-    const c = name[i];
-    if (c === "/" || c === "\\" || c === "\u0000") continue;
-    out += c;
-  }
-  out = out.trim();
-  return out === "" || out === "." || out === ".." ? fallback : out;
-}
-
 /** Saves what `href` names under a name the user chooses; a dismissed dialog saves nothing. */
 async function saveUrl(href: string, wanted: string): Promise<void> {
   if (href === "" || href.startsWith("#")) return;
-  // The dialog opens before the response is read: a server that never finishes, or sends a huge
-  // body, cannot make the app hold it in memory or do work the user didn't ask for. A dismissed
-  // dialog makes no request at all.
-  const suggested = safeFileName(wanted !== "" ? wanted : nameFromUrl(href, "download"), "download");
+  // Start the request so its headers can name the file, as Chrome does, but do not read the
+  // body yet: the dialog opens first and the bytes are copied only after the user chooses. A
+  // response that never ends therefore costs no memory and no body work before the dialog.
+  let response;
+  try {
+    response = await runtimeFetch(href);
+  } catch {
+    return;
+  }
+  const headers: any = (response as any).headers;
+  const disposition = headers !== null && headers !== undefined && typeof headers.get === "function"
+    ? headers.get("content-disposition") : null;
+  const suggested = suggestedDownloadName(wanted, disposition, href);
+  let reader: any = null;
+  const body: any = (response as any).body;
+  if (body !== null && body !== undefined && typeof body.getReader === "function") reader = body.getReader();
   const saved = pickSave({ suggestedName: suggested });
-  if (saved.status !== "ok" || saved.paths.length === 0) return;
+  if (saved.status !== "ok" || saved.paths.length === 0) {
+    // Cancelling the dialog aborts the request instead of leaving its body to arrive.
+    if (reader !== null) { try { await reader.cancel(); } catch {} }
+    return;
+  }
   const target = saved.paths[0];
   const partial = await openPartial(target);
-  if (partial === null) return;
-  let reader: any = null;
+  if (partial === null) {
+    if (reader !== null) { try { await reader.cancel(); } catch {} }
+    return;
+  }
   try {
-    const response = await runtimeFetch(href);
-    // The body is copied one chunk at a time, so memory use follows the chunk size, not the
-    // response size.
-    const body: any = (response as any).body;
-    if (body !== null && body !== undefined && typeof body.getReader === "function") {
-      reader = body.getReader();
+    if (reader !== null) {
       for (;;) {
         const step = await reader.read();
         if (step.done) break;
@@ -103,10 +84,8 @@ async function saveUrl(href: string, wanted: string): Promise<void> {
     }
     await partial.handle.close();
     await rename(partial.path, target);
-  } catch (e) {
-    if (reader !== null) {
-      try { await reader.cancel(); } catch {}
-    }
+  } catch {
+    if (reader !== null) { try { await reader.cancel(); } catch {} }
     try { await partial.handle.close(); } catch {}
     try { await unlink(partial.path); } catch {}
   }
