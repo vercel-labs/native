@@ -10,7 +10,7 @@
 // translation, so the D3D12 scene must report draws > 0 and fallbacks == 0.
 //   node tests/gpu-d3d12-scene.ts
 
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { homedir, tmpdir } from "node:os";
@@ -270,6 +270,56 @@ span { position: absolute; font-family: sans-serif; }</style></head><body>
        `${spanDraws} draws, ${spanFallbacks} fallback spans`);
     ok("the text page did not replay whole", !/the scene build declined/.test(textOn.stderr),
        textOn.stderr.split("\n").filter((l) => l.includes("gpu_raster")).slice(-3).join(" | "));
+  }
+}
+
+// --- scrolling a viewport-sized text chunk, frame after frame ---
+// The span clamps to the frame, so its region does not move when the scroller scrolls; the span
+// key must change with the translation or the next frame reuses the picture from before the
+// scroll. The app scrolls itself twice while its window runs; the fallback cache must upload a
+// new span after each.
+if (process.platform === "win32") {
+  const scrollPage = join(root, "scroll");
+  mkdirSync(scrollPage, { recursive: true });
+  let lines = "";
+  for (let i = 0; i < 12; i++) {
+    lines += `<span style="position:absolute;left:8px;top:${i * 40 + 8}px;font-size:16px;color:#0f172a">scrolled line ${i}</span>`;
+  }
+  writeFileSync(join(scrollPage, "index.html"), `<!doctype html>
+<html><head><meta charset="utf-8">
+<meta name="native-window" content="width=200, height=120">
+<style>html, body { margin: 0; width: 200px; height: 120px; background: #ffffff; }
+#s { position: absolute; left: 0; top: 0; width: 200px; height: 120px; overflow: hidden; }
+#c { position: absolute; left: 0; top: 0; width: 200px; height: 480px; background: #ffffff; }</style>
+</head><body><div id="s"><div id="c">${lines}</div></div></body></html>`);
+  writeFileSync(join(scrollPage, "app.ts"), `const s = document.getElementById("s") as HTMLElement;
+setTimeout(() => { s.scrollTop = 40; }, 150);
+setTimeout(() => { s.scrollTop = 90; }, 400);
+`);
+  const scrollExe = join(scrollPage, "app");
+  const scrollBuild = spawnSync(process.execPath, ["compiler/cli.ts", "build", scrollPage, "-o", scrollExe], {
+    encoding: "utf8", timeout: 1500000,
+  });
+  ok("the scroll page builds", scrollBuild.status === 0, ((scrollBuild.stdout ?? "") + (scrollBuild.stderr ?? "")).slice(-800));
+  if (scrollBuild.status === 0 && process.env.CI === undefined) {
+    const out = await new Promise<string>((resolve) => {
+      const child = spawn(scrollExe + ".exe", [], {
+        env: { ...process.env, NATIVE_GPU_RASTER: "1", NATIVE_GPU_RASTER_STATS: "1" },
+      });
+      let log = "";
+      child.stderr.on("data", (d) => { log += d; });
+      child.stdout.on("data", (d) => { log += d; });
+      setTimeout(() => {
+        child.kill();
+        setTimeout(() => resolve(log), 250);
+      }, 1500);
+    });
+    const frames = [...out.matchAll(/gpu_raster: draws=(\d+) instances=(\d+) fallbacks=(\d+) fallback_uploads=(\d+)/g)];
+    const last = frames[frames.length - 1];
+    console.log(`# scroll window: ${frames.length} GPU frames, last ${last === undefined ? "-" : last.slice(1).join("/")}`);
+    ok("a scrolled text chunk uploads a span per scroll step",
+       last !== undefined && Number(last[3]) > 0 && Number(last[4]) >= 2,
+       last === undefined ? "no GPU frame" : `fallbacks=${last[3]} uploads=${last[4]}`);
   }
 }
 

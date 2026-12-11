@@ -1914,6 +1914,20 @@ typedef struct {
 
 static GpuFallbackEntry g_fb_entries[D3D12_FALLBACK_ENTRIES];
 static size_t g_fb_bytes;
+/** Spans uploaded since start, for the frame stats (NATIVE_GPU_RASTER_STATS). */
+static unsigned long g_fb_uploads;
+
+/** The cache's byte budget. NATIVE_GPU_FALLBACK_BUDGET lowers it for tests; the default is the
+ *  design's 64 MB. */
+static size_t d3d12_fb_budget(void) {
+  static size_t budget;
+  if (budget == 0) {
+    const char *env = getenv("NATIVE_GPU_FALLBACK_BUDGET");
+    long long value = env != NULL ? atoll(env) : 0;
+    budget = value > 0 ? (size_t)value : D3D12_FALLBACK_BUDGET_BYTES;
+  }
+  return budget;
+}
 
 static void d3d12_fb_drop(GpuFallbackEntry *entry) {
   if (entry->tex >= 0) gpu_d3d12_texture_destroy(entry->tex);
@@ -1952,28 +1966,34 @@ static int d3d12_dev_fallback_texture(void *impl, uint64_t key, const unsigned c
   (void)impl;
   if (rgba == NULL || w <= 0 || h <= 0) return -1;
   size_t bytes = (size_t)w * (size_t)h * 4u;
-  if (bytes > D3D12_FALLBACK_BUDGET_BYTES / 4u) return -1;
+  size_t budget = d3d12_fb_budget();
+  if (bytes > budget) return -1;
   int tex = gpu_d3d12_texture_create(w, h, rgba, w * 4);
   if (tex < 0) return -1;
   GpuFallbackEntry *slot = NULL;
   // A free entry if there is one, and when the span would take the cache past its budget, the
-  // least recently drawn spans go first.
+  // least recently drawn spans go first. A span this frame already looked up is never evicted:
+  // the scene's earlier draws still name its texture, and reusing the id would paint the new
+  // span into them. If nothing else can go, the span is refused and the frame replays instead.
   for (;;) {
     slot = NULL;
     for (int i = 0; i < D3D12_FALLBACK_ENTRIES; i++) {
       if (g_fb_entries[i].tex < 0) { slot = &g_fb_entries[i]; break; }
     }
-    if (slot != NULL && g_fb_bytes + bytes <= D3D12_FALLBACK_BUDGET_BYTES) break;
+    if (slot != NULL && g_fb_bytes + bytes <= budget) break;
     GpuFallbackEntry *oldest = NULL;
     for (int i = 0; i < D3D12_FALLBACK_ENTRIES; i++) {
       GpuFallbackEntry *entry = &g_fb_entries[i];
-      if (entry->tex < 0) continue;
+      if (entry->tex < 0 || entry->touched == g_fb_frame) continue;
       if (oldest == NULL || entry->touched < oldest->touched) oldest = entry;
     }
-    if (oldest == NULL) break;  // no room and nothing to evict: the span cannot be kept
+    if (oldest == NULL) break;  // no room and nothing this frame does not use: the span cannot be kept
     d3d12_fb_drop(oldest);
   }
-  if (slot == NULL) { gpu_d3d12_texture_destroy(tex); return -1; }
+  if (slot == NULL || g_fb_bytes + bytes > budget) {
+    gpu_d3d12_texture_destroy(tex);
+    return -1;
+  }
   if (slot->tex >= 0) d3d12_fb_drop(slot);
   slot->key = key;
   slot->tex = tex;
@@ -1984,6 +2004,7 @@ static int d3d12_dev_fallback_texture(void *impl, uint64_t key, const unsigned c
   slot->bytes = bytes;
   slot->touched = g_fb_frame;
   g_fb_bytes += bytes;
+  g_fb_uploads++;
   return tex;
 }
 
@@ -2016,6 +2037,8 @@ static const GpuRasterDeviceOps kD3D12RasterDeviceOps = {
   d3d12_dev_fallback_end_frame,
   d3d12_dev_wait_texture,
 };
+
+unsigned long gpu_d3d12_fallback_uploads(void) { return g_fb_uploads; }
 
 GpuRasterDevice *gpu_d3d12_raster_device(void) {
   static GpuRasterDevice device;

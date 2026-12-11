@@ -5328,8 +5328,9 @@ static int win_gpu_present(void) {
     return 0;
   }
   if (gpu_raster_stats()) {
-    fprintf(stderr, "native: gpu_raster: draws=%d instances=%d fallbacks=%d\n",
-            g_win_scene.draw_count, g_win_scene.draw_count, g_win_scene.fallback_count);
+    fprintf(stderr, "native: gpu_raster: draws=%d instances=%d fallbacks=%d fallback_uploads=%lu\n",
+            g_win_scene.draw_count, g_win_scene.draw_count, g_win_scene.fallback_count,
+            gpu_d3d12_fallback_uploads());
   }
   return 1;
 }
@@ -5769,6 +5770,11 @@ static int win_gpu_fallback_raster(void *ctx, GpuScene *s, GpuRasterDevice *dev,
   if (region.w <= 0 || region.h <= 0) return 1; // the chunk paints nothing
   uint64_t key = chunk_key(c, 0, region, NULL, 0);
   if (key == 0) return 0;
+  // The raster bakes the chunk's translation. A span clamped to the frame keeps the same region
+  // while it scrolls, and chunk_key only sees that translation's fraction, so mix the whole
+  // translation in: an integer scroll changes the pixels and must change the key.
+  key = comp_mix(key, (uint64_t)(int64_t)llround(c->m.m[12]));
+  key = comp_mix(key, (uint64_t)(int64_t)llround(c->m.m[13]));
   int x = 0, y = 0, w = 0, h = 0;
   int tex = dev->ops->fallback_lookup(dev->impl, key, &x, &y, &w, &h);
   if (tex < 0) {
@@ -6765,8 +6771,9 @@ static int win_gpu_snapshot(const char *name, int pw, int ph, double scale) {
   g_view_w = saved_w;
   g_view_h = saved_h;
   if (gpu_raster_stats() && ok) {
-    fprintf(stderr, "native: gpu_raster: draws=%d instances=%d fallbacks=%d\n",
-            g_win_scene.draw_count, g_win_scene.draw_count, g_win_scene.fallback_count);
+    fprintf(stderr, "native: gpu_raster: draws=%d instances=%d fallbacks=%d fallback_uploads=%lu\n",
+            g_win_scene.draw_count, g_win_scene.draw_count, g_win_scene.fallback_count,
+            gpu_d3d12_fallback_uploads());
   }
   uint8_t *rgba = NULL;
   if (ok) {
