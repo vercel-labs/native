@@ -285,9 +285,10 @@ const EXAMPLES: { [name: string]: Example } = {
   board: {
     open: "frame 0 | frame 16",
     // No server runs in the gate: the page says it is offline, and a card added meanwhile waits for
-    // the connection rather than appearing.
-    steps: "frame 0 | frame 16 | wait 400 | frame 16 | print #status | click #text | type Buy milk | click #add | frame 16 | print #cards",
-    want: ["Offline", "0 cards"],
+    // the connection rather than appearing. The draft stays in the field, unsent, so the user can
+    // submit it once the board is back.
+    steps: "frame 0 | frame 16 | wait 400 | frame 16 | print #status | click #text | type Buy milk | click #add | frame 16 | print #cards | print #text",
+    want: ["Offline", "0 cards", "Buy milk"],
     // Offline, the card that was typed waits for the connection, so the picture is the same.
     changes: false,
   },

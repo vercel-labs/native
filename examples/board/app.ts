@@ -57,12 +57,15 @@ function draw(): void {
   columnsOut.textContent = lists[0].children.length + " / " + lists[1].children.length + " / " + lists[2].children.length;
 }
 
-function send(message: { type: string; text?: string; id?: number }): void {
+/** Sends a message to the board; false when there is no connection, so the caller keeps what the
+ *  user gave it instead of dropping a draft the server never saw. */
+function send(message: { type: string; text?: string; id?: number }): boolean {
   if (socket === null || socket.readyState !== 1) {
     status.textContent = "Offline";
-    return;
+    return false;
   }
   socket.send(JSON.stringify(message));
+  return true;
 }
 
 function connect(): void {
@@ -96,8 +99,9 @@ composer.addEventListener("submit", (event: Event) => {
   event.preventDefault();
   const value = text.value.trim();
   if (value === "") return;
-  send({ type: "add", text: value });
-  text.value = "";
+  // A card the board never received is still the user's draft: leave it in the field so it can be
+  // sent when the connection is back.
+  if (send({ type: "add", text: value })) text.value = "";
 });
 
 draw();
