@@ -45,10 +45,14 @@ function ring(cx: number, cy: number, r: number, width: number, color: number): 
   hostFillRing(cx - r, cy - r, r * 2, r * 2, r, width, color);
 }
 
-/** The tick inside a checkbox, as the vertices of its thick stroke, in CSS px. */
+/**
+ * The tick inside a checkbox, as the outline of the 2px stroke Chrome draws through the middle
+ * of a 13px box: (2,7) -> (5,10) -> (11,4), with a mitered joint and flat caps. The vertices are
+ * that union (the inner joint is where the two arms' inner edges cross), scaled to `size`.
+ */
 function checkPoints(cx: number, cy: number, size: number): string {
   const s = size / 13;
-  const p = [2.54, 7.38, 4.94, 9.68, 10.62, 4.62, 9.18, 3.38, 6.26, 8.32, 3.86, 6.02];
+  const p = [1.29, 7.71, 4.29, 10.71, 5.71, 10.71, 11.71, 4.71, 10.29, 3.29, 5.0, 8.58, 2.71, 6.29];
   let out = "";
   for (let i = 0; i < p.length; i += 2) {
     if (i > 0) out += " ";

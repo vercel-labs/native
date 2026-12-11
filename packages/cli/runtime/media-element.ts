@@ -11,12 +11,27 @@ import type { AudioBuffer } from "./audio/buffer.ts";
 import type { AudioBufferSourceNode } from "./audio/sources.ts";
 import type { GainNode } from "./audio/effects.ts";
 import { Event, HTMLMediaElement, HTMLVideoElement, invalidatePaint, setMediaDelegate, setMediaRouteHook } from "./dom.ts";
-import { fetch, resolveAssetPath } from "./fetch.ts";
+import { networkValue } from "./net-registry.ts";
+import { isLocalMediaSource } from "./media-source.ts";
 import {
   hostVideoClose, hostVideoDuration, hostVideoHeight, hostVideoOpen, hostVideoPause, hostVideoPlay,
   hostVideoReady, hostVideoSeek, hostVideoSetMuted, hostVideoSetRate, hostVideoSetVolume, hostVideoTime,
   hostVideoWidth,
 } from "./host.ts";
+
+/** The runtime fetch when it is part of this program (a page with a media element links it), the
+ *  host's own otherwise: an http(s) source loads either way. */
+function mediaFetch(url: string): Promise<any> {
+  const impl = networkValue("fetch");
+  return impl === null ? globalThis.fetch(url) : impl(url);
+}
+
+/** A source's path: the build's file for a page-relative source, as fetch()'s asset resolution
+ *  gives it. Without the runtime fetch the source stands as written. */
+function assetPath(src: string): string {
+  const resolve = networkValue("resolveAssetPath");
+  return resolve === null ? src : resolve(src);
+}
 
 /** One element's playback: its buffer, the source playing it, and where the playhead is. */
 class Playback {
@@ -171,8 +186,10 @@ function loadVideo(el: HTMLVideoElement): void {
   }
   el.networkState = 2;
   fire(el, "loadstart");
-  const path = resolveAssetPath(src);
-  if (path === "" || /^data:/i.test(src) || /^https?:/i.test(src)) {
+  const path = assetPath(src);
+  // A video is opened by the platform's media stack, which can speak network protocols: only a
+  // local file is ever handed to it, whether or not fetch is part of this program.
+  if (path === "" || !isLocalMediaSource(src)) {
     videoError(el, "the video source isn't a file in the app");
     return;
   }
@@ -363,7 +380,7 @@ function load(el: HTMLMediaElement): void {
 
 function fetchSource(el: HTMLMediaElement, p: Playback, token: number, src: string): void {
   p.loading = true;
-  fetch(src).then((response) => response.arrayBuffer()).then((bytes) => {
+  mediaFetch(src).then((response) => response.arrayBuffer()).then((bytes) => {
     if (p.token !== token) return undefined;
     return audioContext().decodeAudioData(bytes);
   }).then((buffer) => {

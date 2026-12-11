@@ -30,6 +30,13 @@ export declare function hostMenuSpec(receive: (spec: string) => void): void;
  * Returns the window's id, or -1 when no window could be opened.
  */
 export declare function hostWindowOpen(url: string, name: string, features: string): number;
+/**
+ * Opens `url` in the application the system has for it — the browser for http and https, the mail
+ * client for mailto — as a link to another site does. The runtime has already refused every other
+ * scheme and every call outside a user gesture. Returns 1 when the system took the URL, 0 when it
+ * did not.
+ */
+export declare function hostOpenExternal(url: string): number;
 /** This window's id, the same number a WindowProxy for it reports. */
 export declare function hostWindowId(): number;
 /** Asks the window `id` to close; 0 is this window. */
@@ -44,6 +51,15 @@ export declare function hostWindowClosed(): number;
 export declare function hostWindowSetFrame(x: number, y: number, w: number, h: number): void;
 /** One number of this window's frame: 0 x, 1 y, 2 width, 3 height, in screen coordinates. */
 export declare function hostWindowFrame(which: number): number;
+/** 1 while the user can resize this window by its edges, 0 when they cannot. */
+export declare function hostWindowResizable(): number;
+/** Lets the user resize this window, or stops them; resizeTo() still works either way. */
+export declare function hostWindowSetResizable(on: number): void;
+/** One of this window's content size limits: 0 min width, 1 min height, 2 max width, 3 max height;
+ *  0 for a limit that is not set. */
+export declare function hostWindowSizeLimit(which: number): number;
+/** Sets this window's content size limits, in CSS px; 0 leaves that limit unset. */
+export declare function hostWindowSetSizeLimits(minWidth: number, minHeight: number, maxWidth: number, maxHeight: number): void;
 /** Puts this window in or out of fullscreen, as the green button does. */
 export declare function hostWindowFullscreen(on: number): void;
 /** 1 while this window is fullscreen. */
@@ -93,7 +109,21 @@ export declare function hostAxAction(): number;
 export declare function hostAxActionTarget(): number;
 /** The text a set-value or insert-text action carries, handed over inside the call. */
 export declare function hostAxActionText(receive: (text: string) => void): void;
-export declare function hostPoll(timeoutSeconds: number): number;
+/**
+ * Drains the window's messages into the event queue, waiting up to `timeoutSeconds` for one.
+ * `tick` is the runtime's frame, and is valid only for the length of this call: a host whose
+ * own modal loop can hold the thread (Windows pumps a window drag inside DefWindowProc, where
+ * this loop never runs) calls it there to keep frames and input alive. Hosts with no such loop
+ * ignore it.
+ */
+export declare function hostPoll(timeoutSeconds: number, tick: () => void): number;
+/**
+ * The next event already queued, without pumping the host's messages. A host whose modal loop
+ * holds the thread calls its frame tick from inside that loop, where a nested poll would take
+ * mouse movement and Escape before the loop itself sees them; the tick drains the queue with
+ * this instead.
+ */
+export declare function hostNextEvent(): number;
 /** Where in a wheel gesture the event is: 0 none, 1 began, 2 changed, 3 ended, 4 cancelled, then
  *  5–8 for the momentum that follows the fingers lifting. */
 export declare function hostEventPhase(): number;
@@ -164,6 +194,14 @@ export declare function hostPresentDamage(rects: string, width: number, height: 
 export declare function hostPresentRegion(rects: string, width: number, height: number): void;
 /** 1 while the window draws through the compositor, which needs the whole display list. */
 export declare function hostCompositorOn(): number;
+/** Whether the host's display list holds the whole frame, so a transform- or opacity-only frame
+ *  can be composited from it. A host that patches a kept picture answers 0 after a damage-limited
+ *  frame, whose list holds only the damaged regions. */
+export declare function hostFrameListWhole(): number;
+/** Tells the host whether the display list the painter just recorded holds the whole frame or
+ *  only the regions a damage-limited paint drew. A host that patches a kept picture needs to
+ *  know: compositing a damaged list as a whole frame would draw the page's rest as empty. */
+export declare function hostSetListPartial(partial: number): void;
 /** Rasters the display list the painter just recorded as the reference a damaged frame is held
  *  to (NATIVE_VERIFY_DAMAGE). */
 export declare function hostDamageReference(width: number, height: number): void;
@@ -301,6 +339,18 @@ export declare function hostCompositionRect(x: number, y: number, w: number, h: 
  */
 export declare function hostClipboardRead(format: string, receive: (value: string) => void): void;
 /**
+ * Starts a deferred clipboard read: a native selection can be a pipe another program owns, so the
+ * host collects it on its event loop instead of inside a call. Answers 1 when a read began (see
+ * hostClipboardReadStatus), 0 when there is no selection and hostClipboardRead reads its own store.
+ */
+export declare function hostClipboardReadStart(format: string): number;
+/** The deferred read's state: 0 idle, 1 in flight, 2 ready to take, 3 failed. */
+export declare function hostClipboardReadStatus(): number;
+/** Hands over the ready value inside the call; "" when the read failed. */
+export declare function hostClipboardReadValue(receive: (value: string) => void): void;
+/** Abandons the deferred read. */
+export declare function hostClipboardReadCancel(): void;
+/**
  * Replaces the clipboard's contents: `text` as text/plain, and `html` as text/html when it isn't
  * empty. An empty `text` with no `html` clears it.
  */
@@ -347,6 +397,7 @@ export declare function hostPerspectivePush(serial: number, kind: number, x: num
   x0: number, y0: number, x1: number, y1: number, x2: number, y2: number, x3: number, y3: number): void;
 export declare function hostPerspectivePop(): void;
 
+export declare function hostFontAvgCharWidth(size: number, weight: number): number;
 export declare function hostFontAscent(size: number, weight: number): number;
 export declare function hostFontDescent(size: number, weight: number): number;
 /** The font's recommended line gap, part of `line-height: normal`. */
@@ -374,17 +425,18 @@ export declare function hostTextMetrics(text: string, size: number, weight: numb
 
 /**
  * A rect of the canvas bitmap's own pixels, as getImageData hands them over: RGBA with every
- * channel straight rather than premultiplied, rows top down. Pixels outside the bitmap read as
- * transparent black. The bytes come to the callback once, inside the call.
+ * channel straight rather than premultiplied, rows top down, written into `out` (which holds
+ * `sw * sh * 4` bytes). Pixels outside the bitmap read as transparent black.
  */
 export declare function hostCanvasGetImageData(id: number, sx: number, sy: number, sw: number, sh: number,
-  receive: (bytes: Uint8Array) => void): void;
+  out: Uint8Array): void;
 /**
- * Writes straight RGBA pixels into the bitmap at an integer offset, replacing what is there. The
- * pixels are base64: FFI strings are the only bytes that can be handed to the host, and a pixel
- * buffer isn't text.
+ * Writes the `w * h` block at (x0, y0) of a `srcWidth`-wide straight RGBA image into the bitmap at
+ * (dx + x0, dy + y0), replacing what is there. The host premultiplies as it stores, so the bytes
+ * go across the FFI as they are.
  */
-export declare function hostCanvasPutImageData(id: number, dx: number, dy: number, w: number, h: number, pixels: string): void;
+export declare function hostCanvasPutImageData(id: number, dx: number, dy: number, srcWidth: number,
+  x0: number, y0: number, w: number, h: number, pixels: Uint8Array): void;
 
 /** Registers a font file and binds it to a family name. Call before drawing text in it. */
 /** One @font-face file: its family id minus FF_CUSTOM, its weight range and 1 when italic. */

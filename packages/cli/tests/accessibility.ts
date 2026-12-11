@@ -22,7 +22,14 @@ const PAGE = `<!doctype html>
 <p id="live" aria-live="polite">Ready</p>
 <button id="go">Refresh</button>
 <input id="val" value="one" aria-label="Amount">
+<label for="pw">Password</label><input id="pw" type="password" value="hunter2">
+<label id="wl">Wrapped <input id="wp" type="password" value="secret"></label>
+<div id="g" role="group" aria-labelledby="wl">x</div>
+<label for="pwu">Upper</label><input id="pwu" type="PASSWORD" value="hunter3">
+<label for="pwm">Mixed</label><input id="pwm" type="Password" value="hunter4">
 <script>
+console.log("OUT drawn " + document.getElementById("pwu").displayText + "|" +
+  document.getElementById("pwm").displayText);
 document.getElementById("go").addEventListener("click", function () {
   document.getElementById("live").textContent = "Updated";
 });
@@ -35,6 +42,12 @@ const ROLES = process.platform === "darwin"
       textField: "AXTextField", checkBox: "AXCheckBox" }
   : { heading: "heading", staticText: "static", button: "button", link: "link",
       textField: "entry", checkBox: "check box" };
+
+/** How each host marks a password field: AppKit's secure subrole, AT-SPI's password text role, or
+ *  UIA's text box with the password marker. */
+const PASSWORD_ROLE = process.platform === "darwin" ? "AXTextField/AXSecureTextField"
+  : process.platform === "win32" ? "textbox" : "password text";
+const PASSWORD_MARK = process.platform === "win32" ? " password" : "";
 
 /** The line a role and a label describe, whatever else the dump says about it. */
 function roleLine(role: string, label: string): RegExp {
@@ -78,6 +91,26 @@ const field = find(new RegExp(`${ROLES.textField} .*label=\\[Search\\] value=\\[
 check("a text field carries its name and value", field !== "", field);
 const box = find(new RegExp(`${ROLES.checkBox} .*label=\\[Agree\\] value=\\[1\\]`));
 check("a checked box says it is checked", box !== "", box);
+// Chrome 158 sends a password field's value as one bullet per character and marks the field
+// protected: a secure subrole on macOS, AT-SPI's password text role, UIA's IsPassword.
+const password = find(new RegExp(`${PASSWORD_ROLE} .*label=\\[Password\\] value=\\[•{7}\\]${PASSWORD_MARK}`));
+check("a password field's value reaches the tree masked", password !== "",
+  password !== "" ? password : lines.find((l) => l.includes("[Password]")) ?? "no password node");
+check("a password's plaintext is nowhere in the tree",
+  !lines.some((l) => /hunter[234]|secret/.test(l)),
+  lines.find((l) => /hunter[234]|secret/.test(l)) ?? "");
+check("a label wrapping a password field names with bullets",
+  find(/label=\[Wrapped •{6}\]/) !== "", lines.find((l) => l.includes("Wrapped")) ?? "");
+// HTML's type attribute is an ASCII case-insensitive enum: type="PASSWORD" and type="Password"
+// are the password state, so the tree value and the drawn text mask them too (Chrome 158 does).
+const upper = find(new RegExp(`${PASSWORD_ROLE} .*label=\\[Upper\\] value=\\[•{7}\\]${PASSWORD_MARK}`));
+check("a type=PASSWORD field reads masked", upper !== "",
+  upper !== "" ? upper : lines.find((l) => l.includes("[Upper]")) ?? "no Upper node");
+const mixed = find(new RegExp(`${PASSWORD_ROLE} .*label=\\[Mixed\\] value=\\[•{7}\\]${PASSWORD_MARK}`));
+check("a type=Password field reads masked", mixed !== "",
+  mixed !== "" ? mixed : lines.find((l) => l.includes("[Mixed]")) ?? "no Mixed node");
+const drawnText = out.find((l) => l.startsWith("OUT drawn")) ?? "";
+check("the case variants draw bullets", drawnText === "OUT drawn •••••••|•••••••", drawnText);
 check("an aria-hidden subtree is left out", !lines.some((l) => l.includes("[hidden]")),
   lines.find((l) => l.includes("[hidden]")) ?? "");
 check("the tree keeps document order", lines.findIndex((l) => l.includes("[Shop]")) <

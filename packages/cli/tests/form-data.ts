@@ -35,9 +35,21 @@ function strings(list: FormDataEntryValue[]): string[] {
   for (const v of list) out.push(String(v));
   return out;
 }
+function collect<T>(it: Iterator<T, any, any>): T[] {
+  const out: T[] = [];
+  for (;;) {
+    const step = it.next();
+    if (step.done === true) break;
+    out.push(step.value as T);
+  }
+  return out;
+}
 function show(fd: FormData): string {
-  return fd.entries().map((e: [string, FormDataEntryValue]) =>
-    e[0] + "=" + (typeof e[1] === "string" ? e[1] : "file:" + (e[1] as File).name)).join(",");
+  const rows: string[] = [];
+  fd.forEach((value, name) => {
+    rows.push(name + "=" + (typeof value === "string" ? value : "file:" + value.name));
+  });
+  return rows.join(",");
 }
 // The build has no <select> or <textarea> in markup yet, so the page makes them, which is where a
 // dynamic tree gets them too; a browser's DOM ends up the same.
@@ -77,8 +89,8 @@ d.append("a", "1");
 d.append("b", "2");
 d.append("a", "3");
 log("all " + show(d) + " get " + String(d.get("a")) + " has " + d.has("a") + " " + d.has("z"));
-log("getall " + strings(d.getAll("a")).join("|") + " keys " + d.keys().join("|")
-  + " values " + strings(d.values()).join("|"));
+log("getall " + strings(d.getAll("a")).join("|") + " keys " + collect(d.keys()).join("|")
+  + " values " + strings(collect(d.values())).join("|"));
 d.set("a", "9");
 log("set " + show(d) + " getall " + strings(d.getAll("a")).join("|"));
 d.delete("a");

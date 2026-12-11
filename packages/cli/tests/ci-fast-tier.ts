@@ -8,8 +8,10 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = fileURLToPath(new URL("../../..", import.meta.url));
-const ci = readFileSync(join(ROOT, ".github/workflows/ci.yml"), "utf8");
-const examples = [...ci.matchAll(/fast_example:\s*([A-Za-z0-9_-]+)/g)].map((m) => m[1]);
+// examples/coverage.json names the representative apps a change with broad reach runs; the
+// selection job reads the same `smoke` list.
+const coverage = JSON.parse(readFileSync(join(ROOT, "examples/coverage.json"), "utf8")) as { smoke?: string[] };
+const examples = coverage.smoke ?? [];
 
 let failed = 0;
 function check(name: string, ok: boolean, detail = ""): void {
