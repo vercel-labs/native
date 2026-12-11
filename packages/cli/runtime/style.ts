@@ -3971,6 +3971,51 @@ function applyRules(el: Element, important: boolean, parent: Node | null): void 
   }
 }
 
+/** Whether a declaration's property id is the inset `prop`, following a logical side
+ *  (`inset-block-start` and its siblings) to the physical side it settles on. */
+function isInsetProperty(el: Element, p: number, prop: number): boolean {
+  return p === prop || (isLogicalSide(p) && logicalPhysicalProp(el, p) === prop);
+}
+
+/** Whether the element's own cascade sets the inset `prop`: a compiled rule, a rule a script
+ *  added at runtime, or an inline style — a value kept as text, like a var(), included — as
+ *  opposed to leaving it at the initial value. */
+function declaresInset(el: Element, prop: number, name: string): boolean {
+  if (declaresProperty(el, prop, name)) return true;
+  // A sheet a script added is matched at runtime, not in the compiled tables: read its rules the
+  // way the cascade does.
+  for (const entry of activeSheets) {
+    const sheet = entry.sheet;
+    if (sheet.disabledFlag) continue;
+    for (const rule of sheet.styleRules) {
+      if (!runtimeRuleApplies(rule, el)) continue;
+      let fits = false;
+      for (const sel of rule.selectors) {
+        if (sel.pseudo === P.PE_NONE && selectorFitsSheet(el, sel, entry.scope)) { fits = true; break; }
+      }
+      if (!fits) continue;
+      for (const d of rule.decls) {
+        if (d.prop !== undefined) { if (d.prop === name) return true; continue; }
+        if (isInsetProperty(el, d.p, prop)) return true;
+      }
+    }
+  }
+  const decls = el.styleDecl;
+  if (decls !== null) {
+    for (const d of decls.decls) {
+      if (d.prop !== undefined) {
+        // A declaration kept as text names its property (`top: var(--y)`), and the name may be a
+        // logical one (`inset-block-start`).
+        const id = P.propertyId(d.prop);
+        if (id >= 0 && isInsetProperty(el, id, prop)) return true;
+        continue;
+      }
+      if (isInsetProperty(el, d.p, prop)) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Whether a rule that matches the element declares the property — the element's own value, as
  * opposed to what it inherits. The SVG painter asks this of the content a <use> references: the
@@ -3978,28 +4023,14 @@ function applyRules(el: Element, important: boolean, parent: Node | null): void 
  * Sheets a script adds at runtime are not consulted; their rules were matched when the element
  * was styled, so a copy of an element that a runtime sheet styles inherits instead.
  */
-/** Whether the element's own cascade — a matching rule or its inline style — sets `prop`, as
- *  opposed to leaving it at the initial value. */
-function declaresInset(el: Element, prop: number, name: string): boolean {
-  if (declaresProperty(el, prop, name)) return true;
-  const decls = el.styleDecl;
-  if (decls !== null) {
-    for (const d of decls.decls) {
-      if (d.prop !== undefined) continue;
-      if (d.p === prop) return true;
-      if (d.p < 0 && tables.textDeclProps[-1 - d.p] === name) return true;
-    }
-  }
-  return false;
-}
-
 export function declaresProperty(el: Element, prop: number, name: string): boolean {
   for (const r of el.rules) {
     if (ruleStandsDown(r)) continue;
     if (!ruleApplies(el, r)) continue;
     const d = tables.ruleDecls[r];
     for (let k = 0; k + 2 < d.length; k += 3) {
-      if (d[k] === prop) return true;
+      // A logical side settles on a physical one, so an author's inset-block-start is an inset.
+      if (d[k] === prop || (isLogicalSide(d[k]) && logicalPhysicalProp(el, d[k]) === prop)) return true;
       if (d[k] < 0 && tables.textDeclProps[-1 - d[k]] === name) return true;
     }
   }
