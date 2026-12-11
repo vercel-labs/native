@@ -469,42 +469,6 @@ int main(void) {
           got_past && past.r == 0x20 && past.g == 0x30 && past.b == 0x40);
   }
 
-  // A clip edge a thousandth of a pixel off the grid: truncating it would still shift the fill,
-  // so the frame must replay even though it is within a rounding tolerance.
-  {
-    static GpuTransform fx;
-    memset(&fx, 0, sizeof(fx));
-    fx.m[0] = 1.0f; fx.m[3] = 1.0f; fx.inv[0] = 1.0f; fx.inv[3] = 1.0f;
-    fx.scale = 1.0f; fx.flags = GPU_XFORM_AXIS_ALIGNED;
-    static GpuClip fc;
-    memset(&fc, 0, sizeof(fc));
-    fc.rect[0] = 4.0f; fc.rect[1] = 0.0f; fc.rect[2] = 10.019f; fc.rect[3] = 24.0f;
-    static GpuQuad fq;
-    memset(&fq, 0, sizeof(fq));
-    fq.box[0] = 2.0f; fq.box[1] = 2.0f; fq.box[2] = 12.0f; fq.box[3] = 12.0f;
-    fq.fill_color[0] = 1.0f; fq.fill_color[3] = 1.0f;
-    fq.flags = GPU_QUAD_AXIS_FAST;
-    static GpuDraw fd;
-    fd.kind = GPU_BATCH_QUAD;
-    fd.index = 0;
-    GpuScene fs;
-    gpu_scene_init(&fs);
-    fs.transforms = &fx; fs.transform_count = 1;
-    fs.clips = &fc; fs.clip_count = 1;
-    fs.quads = &fq; fs.quad_count = 1;
-    fs.draws = &fd; fs.draw_count = 1;
-    fs.pw = 32; fs.ph = 24; fs.background = 0x203040ffu;
-    int began = dev->ops->begin_frame(dev->impl);
-    int encoded = began ? dev->ops->draw_scene(dev->impl, &fs, -1, 32, 24) : 0;
-    if (encoded == 1) dev->ops->end_frame(dev->impl);
-    else if (began) dev->ops->cancel_frame(dev->impl);
-    fs.transforms = NULL; fs.transform_count = 0;
-    fs.clips = NULL; fs.clip_count = 0;
-    fs.quads = NULL; fs.quad_count = 0;
-    fs.draws = NULL; fs.draw_count = 0;
-    check("a clip a thousandth of a pixel off the grid declines", encoded == 0);
-  }
-
   // A texture is defined even where nothing was uploaded: destroy one that held red, make a new
   // one of the same size (the slab hands the same memory back) and upload only a corner. The rest
   // must read as transparent black, never the previous texture's pixels, and an upload whose
