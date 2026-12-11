@@ -15,6 +15,13 @@
 // The build only uses the file after loading it and building the compositor's pipelines from it;
 // when the helper cannot, the build falls back to compiling the shaders at launch.
 //
+// The source is compiled at Metal 3.0 (which macOS 13 provides), not the runtime compiler's default
+// (Metal 4.0 on macOS 26 and 27): a library that asks for a language version newer than the OS
+// opening it is rejected, and the app would silently compile its shaders at every launch. The
+// runtime compiler also always targets the build OS, and has no deployment-target option, so a
+// library captured on a newer Mac runs only there; the app falls back to compiling the source when
+// opening the library or building its pipelines fails.
+//
 // Usage: capture-shaders <source.metal> <out.metallib>
 
 #import <Foundation/Foundation.h>
@@ -25,7 +32,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#include "shader_manifest.h"
+#include "shader_manifest_metal.h"
 
 /** The directory the Metal compiler keeps its per-user work in. */
 static NSString *cache_root(void) {
@@ -73,7 +80,7 @@ static MTLRenderPipelineDescriptor *pairing(id<MTLDevice> device, id<MTLLibrary>
   MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
   pd.vertexFunction = [library newFunctionWithName:vertex];
   pd.fragmentFunction = [library newFunctionWithName:fragment];
-  pd.colorAttachments[0].pixelFormat = kNativeShaderPipelines[0].colorFormat;
+  pd.colorAttachments[0].pixelFormat = native_shader_metal_format(kNativeShaderPipelines[0].surface);
   if ([device newRenderPipelineStateWithDescriptor:pd error:NULL] == nil) return nil;
   return pd;
 }
@@ -104,7 +111,14 @@ int main(int argc, char **argv) {
         @"\nvertex float4 %@_vertex(uint i [[vertex_id]]) { return float4(0.0); }\n", marker];
     NSSet<NSString *> *before = [NSSet setWithArray:air_libraries()];
     NSError *error = nil;
-    id<MTLLibrary> library = [device newLibraryWithSource:marked options:NULL error:&error];
+    // Pin the language version to Metal 3.0 rather than taking the runtime compiler's default,
+    // Metal 4.0 on macOS 26 and 27: a library newer than the OS opening it is rejected, turning
+    // every launch back into a compile from source. The deployment target stays the build OS
+    // because the runtime compiler has no option for it; the app's runtime pipeline check falls
+    // back to the source on an OS older than that.
+    MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
+    options.languageVersion = MTLLanguageVersion3_0;
+    id<MTLLibrary> library = [device newLibraryWithSource:marked options:options error:&error];
     if (library == nil || !usable(device, library)) {
       fprintf(stderr, "capture-shaders: the shaders did not compile: %s\n",
               error == nil ? "unknown error" : [[error description] UTF8String]);
