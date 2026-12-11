@@ -1,4 +1,5 @@
 import { svgDetach } from "./svg-detach.ts";
+import { autoLayerDetach } from "./auto-layer-detach.ts";
 import { textRunDependence } from "./text-runs.ts";
 // The DOM subset native supports. Anything not declared here is a type error at build time,
 // which is how unsupported DOM APIs get reported.
@@ -28,12 +29,12 @@ import { pathPointAtLength, pathTotalLength } from "./svg-geometry.ts";
 import { BAR_FADED, scrollBarState, updateScroll } from "./compositor.ts";
 import { noteScroll } from "./app/scrollbar.ts";
 import type { Decl, Selector } from "../shared/css/types.ts";
-import { CanvasRenderingContext2D, createContext } from "./canvas.ts";
 // TexImageSource names ImageData, and a name is a type here only when it is imported: the compiler
-// that builds a page has no DOM lib to fall back on.
-import type { ImageData } from "./canvas.ts";
-import { WebGL2RenderingContext, createWebGL2Context } from "./webgl.ts";
-import type { WebGLContextAttributes } from "./webgl.ts";
+// that builds a page has no DOM lib to fall back on. The factories and constructors come from the
+// generated feature surface so a build without canvas support links neither module.
+import type { CanvasRenderingContext2D, ImageData } from "./canvas.ts";
+import type { WebGL2RenderingContext, WebGLContextAttributes } from "./webgl.ts";
+import { canvasFeatures, webglFeatures } from "./features.ts";
 import { StyleDeclaration, styleView } from "./cssom.ts";
 import type { CSSStyleDeclaration } from "./cssom.ts";
 import { hostFileRead, hostSetTitle, hostVideoCanPlay, hostWindowFullscreen, hostWindowFullscreenState } from "./host.ts";
@@ -44,7 +45,7 @@ import { ROW_GROUP, ROW_OPTION, closeSelectPopup, openSelectPopup, selectPopupSe
 import type { SelectPopupRow } from "./select-popup.ts";
 import { isQuirks } from "./quirk.ts";
 import { decodedImageNow, imageId, imageSizeById, resolveImageSource, whenImageReady } from "./images.ts";
-import { borderBottom, borderTop, display, isReplaced, len, measure, scriptScrollsX, scriptScrollsY, zeroIfNaN, padV } from "./layout/box-model.ts";
+import { borderBottom, borderTop, display, isReplaced, len, scriptScrollsX, scriptScrollsY, zeroIfNaN, padV } from "./layout/box-model.ts";
 import { appendedSubtreeStylesAlone, restyleForState, fontBoxHeight, fontBoxLeading, computeStyles, fontKey, lineAlign, lineHeightPx, selectorMatches, usedWritingMode } from "./style.ts";
 import { letterSpacingPx, spacingPx, textWidth, wordSpacingPx } from "./layout/text.ts";
 import { dirty, invalidateStyle, invalidateStyleOf, invalidateLayout, invalidatePaint, markFullPaint, markPaintDirty, markPaintRects, stateUsage, textVersion, LAYOUT_SELF, boxChanges, markLayoutDirty, noteBoxKindChanged, noteClassChange, noteOtherIdentityChange, noteStructureChange } from "./invalidation.ts";
@@ -75,7 +76,6 @@ export { CSSRule, CSSCounterStyleRule, CSSMediaRule, CSSStyleSheet, MediaList } 
 export { getComputedStyle } from "./cssom.ts";
 // Canvas types user code names, re-exported for the same reason.
 export type { CanvasGradient, CanvasRenderingContext2D, TextMetrics } from "./canvas.ts";
-export { WebGL2RenderingContext };
 export type { WebGLContextAttributes, WebGLBuffer, WebGLTexture, WebGLFramebuffer,
   WebGLRenderbuffer, WebGLProgram, WebGLShader, WebGLVertexArrayObject, WebGLUniformLocation,
   WebGLActiveInfo, WebGLShaderPrecisionFormat } from "./webgl.ts";
@@ -577,8 +577,8 @@ export class DragEvent extends MouseEvent {
 /** The event a page gets when it asks whether the window may unload. */
 export class BeforeUnloadEvent extends Event {
   get [Symbol.toStringTag](): string { return "BeforeUnloadEvent"; }
-  constructor(type: string) {
-    super(type, {});
+  constructor(type: string, init: EventInit = {}) {
+    super(type, init);
   }
 }
 
@@ -622,6 +622,20 @@ export class HashChangeEvent extends Event {
     super(type, init);
     this.oldURL = init.oldURL === undefined ? "" : init.oldURL;
     this.newURL = init.newURL === undefined ? "" : init.newURL;
+  }
+}
+
+export interface PopStateEventInit extends EventInit {
+  state?: any;
+}
+
+/** A traversal to another entry of the session history: the entry's state comes along. */
+export class PopStateEvent extends Event {
+  get [Symbol.toStringTag](): string { return "PopStateEvent"; }
+  readonly state: any;
+  constructor(type: string, init: PopStateEventInit = {}) {
+    super(type, init);
+    this.state = init.state === undefined ? null : init.state;
   }
 }
 
@@ -1274,7 +1288,7 @@ export class DOMTokenList {
     // as the id setter does for an id. A compiled element's rules already cover every class a
     // script can add, since the build keeps them all.
     if (this.owner !== null && this.owner.dynamic) this.owner.rulesStale = true;
-    if (liveHead !== null) refreshLiveCollections();
+    if (liveHead !== null || optionCollections.size > 0) refreshLiveCollections();
     else refreshLabelsIfHeld();
   }
 
@@ -1711,7 +1725,7 @@ function noteChildList(target: Node, added: Node[], removed: Node[], previousSib
   for (const r of removed) if (holdsPositioned(r)) boxChanges.growthStale = true;
   // The live getElements* lists read the tree, which has just changed, and a labels list a
   // script kept names elements by where they are.
-  if (liveHead !== null) refreshLiveCollections();
+  if (liveHead !== null || optionCollections.size > 0) refreshLiveCollections();
   else refreshLabelsIfHeld();
 }
 /** Whether a subtree holds a box incremental layout counts as positioned. */
@@ -1719,6 +1733,53 @@ function holdsPositioned(n: Node): boolean {
   if (n.lInOof) return true;
   for (const c of n.kids) if (holdsPositioned(c)) return true;
   return false;
+}
+/** Whether a subtree holds an element whose rules join or leave the page's cascade with it: a
+ *  <style> element or a stylesheet <link>. */
+function styleCarriersIn(node: Node, out: Element[]): void {
+  if (node instanceof Element && node.pseudoKind === P.PE_NONE) {
+    if (node.localName === "style") out.push(node);
+    else if (node.localName === "link" &&
+      (node.getAttribute("rel") ?? "").toLowerCase().split(/\s+/).includes("stylesheet")) out.push(node);
+  }
+  for (const c of node.kids) if (c.pseudoKind === P.PE_NONE) styleCarriersIn(c, out);
+  // A host carries its shadow root's sheets in and out with it.
+  const shadow = node.shadowTree();
+  if (shadow !== null) styleCarriersIn(shadow, out);
+}
+
+/** Whether a sheet element's own flag keeps it out of the cascade: a <style>'s sheet flag, or a
+ *  <link>'s disabled attribute (its rules are only in the build's tables). */
+function sheetElementDisabled(el: Element): boolean {
+  if (el instanceof HTMLStyleElement) {
+    if (el.sheet === null) refreshSheet(el);
+    return el.sheet !== null && el.sheet.disabledFlag;
+  }
+  return el.getAttribute("disabled") !== null;
+}
+
+/** The style elements and stylesheet links a subtree holds. */
+function styleCarriers(nodes: readonly Node[]): Element[] {
+  const out: Element[] = [];
+  for (const n of nodes) styleCarriersIn(n, out);
+  return out;
+}
+
+/**
+ * A subtree joined (`connected`) or left the document: every sheet element it holds takes its
+ * rules with it. A compiled sheet's rows stand down while its element is out and come back with
+ * it, keeping the sheet's own disabled flag (a <link>'s disabled attribute); a runtime sheet joins
+ * or leaves the next pass's sheet list, which only a pass from the root rebuilds. Answers whether
+ * any sheet element was found — a page pass has then already been asked for.
+ */
+function noteSheetsConnected(nodes: readonly Node[], connected: boolean): boolean {
+  const sheets = styleCarriers(nodes);
+  if (sheets.length === 0) return false;
+  for (const el of sheets) {
+    if (el.sheetIndex >= 0) setCompiledSheetOffByIndex(el.sheetIndex, !connected || sheetElementDisabled(el));
+  }
+  invalidateStyle();
+  return true;
 }
 function noteAttribute(target: Element, name: string, oldValue: string | null): void {
   // An attribute can move a used value an element kind depends on (an input's type, a picture's
@@ -1742,7 +1803,7 @@ function noteAttribute(target: Element, name: string, oldValue: string | null): 
   notifyAttribute(target, name, oldValue);
   // Only these attributes decide which lists an element belongs to or answers for.
   if (name === "id" || name === "class" || name === "name") {
-    if (liveHead !== null) refreshLiveCollections();
+    if (liveHead !== null || optionCollections.size > 0) refreshLiveCollections();
     else refreshLabelsIfHeld();
   } else if (name === "type" || name === "for") {
     // An input's type decides whether it is labelable, and a label's for= names its control.
@@ -2078,6 +2139,30 @@ export function requireNode(value: any, method: string): Node {
   throw new TypeError("Failed to execute '" + method + "': parameter is not of type 'Node'.");
 }
 
+/** The filter a walker takes: any object, a function included, or null. WebIDL's conversion of a
+ *  callback interface refuses a primitive, and does not look at acceptNode: the operation is read
+ *  when a node is tested, so a getter runs once per test and an object without one is refused at
+ *  that test, not when the walker is made (DOM Standard, TreeWalker / NodeIterator). */
+function requireNodeFilter(filter: any, method: string): any {
+  if (filter === null || typeof filter === "function" || typeof filter === "object") return filter;
+  throw new TypeError("Failed to execute '" + method + "': The provided value is not of type 'NodeFilter'.");
+}
+
+/**
+ * Asks a filter about a node the way WebIDL invokes a callback interface: a function filter is
+ * the callback itself; any other object's acceptNode is read now (a getter runs on every test)
+ * and called with the filter as its `this`. A value that is not callable throws the TypeError a
+ * browser throws at the same point, and nothing before the first test does.
+ */
+function filterAnswer(filter: any, node: Node): number {
+  if (typeof filter === "function") return filter(node);
+  const accept = (filter as any).acceptNode;
+  if (typeof accept !== "function") {
+    throw new TypeError("Failed to execute 'acceptNode' on 'NodeFilter': The provided callback is not callable.");
+  }
+  return accept.call(filter, node);
+}
+
 /** The element child of a document, when it has one. */
 function documentElementChild(doc: Node): Element | null {
   for (const k of doc.kids) if (k.isElementNode && k.pseudoKind === P.PE_NONE) return k as Element;
@@ -2182,6 +2267,9 @@ function appendChecked(parent: Node, node: Node): void {
   // What a detached tree holds has no box to style yet: the insertion that puts it in the
   // document styles the subtree then.
   if (!parent.isConnected) return;
+  // A sheet element joining the page changes the cascade for everything its rules reach, and the
+  // pass rebuilds the sheet list from the root; ask for that pass instead of this subtree's.
+  if (noteSheetsConnected([node], true)) return;
   if (styleInsertedText(parent, node) || styleAppendedBox(parent, node)) return;
   noteStructureChange(parent);
   noteDetailsInserted(node);
@@ -3021,6 +3109,8 @@ export class Node extends EventTarget {
     }
     // A <style>'s text is its sheet's source.
     refreshSheet(this);
+    // A sheet element among the cleared children takes its rules with it.
+    if (this.isConnected && removed.length > 0) noteSheetsConnected(removed, false);
     if (!this.isConnected) return;
     let textOnly = true;
     for (const c of removed) if (!c.isTextNode) { textOnly = false; break; }
@@ -3260,6 +3350,9 @@ export class Node extends EventTarget {
     noteChildList(this, [node], [], node.previousSibling, before);
     refreshAdded(node);
     if (!this.isConnected) return node;
+    // A sheet element joining the page changes the cascade for everything its rules reach; a pass
+    // from the root rebuilds the sheet list.
+    if (noteSheetsConnected([node], true)) return node;
     if (styleInsertedText(this, node)) return node;
     noteStructureChange(this);
     invalidateStyleOf(this);
@@ -3302,10 +3395,18 @@ export class Node extends EventTarget {
     if (!atomicMove && wasConnected && topLayer.length > 0) dropTopLayerIn(child);
     if (wasConnected && CUSTOM_DEFS > 0) disconnectedSubtree(child);
     if (wasConnected && svgDetach.fn !== null) svgDetach.fn(child);
+    if (wasConnected && autoLayerDetach.fn !== null) autoLayerDetach.fn(child);
     // A transition doesn't survive the element leaving the document: it is canceled there.
     if (wasConnected) cancelTransitionOnDetach(child);
     noteStructureChange(this);
-    invalidateStyleOf(this);
+    // A sheet that leaves the document takes its rules with it: a compiled sheet's rows stand
+    // down, and a runtime sheet leaves the pass's sheet list, which only a pass from the root
+    // rebuilds — a restyle of this subtree would keep the rules the sheet had.
+    if (!atomicMove && wasConnected && noteSheetsConnected([child], false)) {
+      // The sheet pass has already restyled the page.
+    } else {
+      invalidateStyleOf(this);
+    }
     return child;
   }
   replaceChild(next?: any, old?: any): Node {
@@ -3398,6 +3499,7 @@ export class Node extends EventTarget {
     if (wasConnected && topLayer.length > 0) for (const c of removed) dropTopLayerIn(c);
     if (wasConnected && CUSTOM_DEFS > 0) for (const c of removed) disconnectedSubtree(c);
     if (wasConnected && svgDetach.fn !== null) for (const c of removed) svgDetach.fn(c);
+    if (wasConnected && autoLayerDetach.fn !== null) for (const c of removed) autoLayerDetach.fn(c);
     // One childList record carries both sides: replace all is a single mutation, as a browser
     // reports it (removedChildren and addedChildren together), so inserting the new nodes one by
     // one through appendChild would report one record per node instead.
@@ -3428,6 +3530,10 @@ export class Node extends EventTarget {
     if (added.length > 0 || removed.length > 0) noteChildList(this, added, removed);
     refreshSheet(this);
     if (added.length > 0 || removed.length > 0) noteStructureChange(this);
+    // A sheet element among the children that left or arrived takes its rules with it, whatever
+    // path removed it: replaceChildren also answers innerHTML and setHTMLUnsafe.
+    if (wasConnected && removed.length > 0) noteSheetsConnected(removed, false);
+    if (this.isConnected && added.length > 0) noteSheetsConnected(added, true);
     if (this.isConnected) invalidateStyleOf(this);
   }
   replaceWith(...nodes: (Node | string | number | null | undefined)[]): void {
@@ -4070,6 +4176,7 @@ let liveHead: HTMLCollection | null = null;
 
 function refreshLiveCollections(): void {
   refreshAllLabels();
+  refreshOptionCollections();
   let c: HTMLCollection | null = liveHead;
   while (c !== null) {
     fillCollection(c);
@@ -4087,6 +4194,9 @@ export function clearLiveCollections(): void {
   // The labels lists a page handed out belong to that page: a runner's next page starts with
   // none, so a previous page's controls are not retained and refreshed on every mutation.
   labelLists.clear();
+  // A page's options collections are the page's too: the next page's selects make their own, and
+  // a previous page's are not refreshed on its mutations.
+  optionCollections.clear();
 }
 
 /**
@@ -4593,6 +4703,13 @@ function fireFullscreenChange(): void {
   dispatch(ev, document);
 }
 
+/** Fires fullscreenerror at an element whose request the window refused, as a browser does: the
+ *  event bubbles to the document, cannot be cancelled, and crosses shadow boundaries. */
+function fireFullscreenError(el: Element): void {
+  const ev = trusted(new Event("fullscreenerror", { bubbles: true, cancelable: false, composed: true }));
+  dispatch(ev, el);
+}
+
 /** Leaves fullscreen, as Escape or the menu's role does; the window goes back to its frame. */
 export function exitFullscreenDocument(): Promise<void> {
   if (fullscreenEl === null) return Promise.resolve();
@@ -4714,6 +4831,14 @@ export class Element extends Node {
    */
   requestFullscreen(): Promise<void> {
     if (fullscreenEl === this) return Promise.resolve();
+    // A browser grants fullscreen only during a user gesture, and only to an element in the
+    // document: anything else is refused with a TypeError and a fullscreenerror at the element.
+    if (!hasTransientActivation() || !this.isConnected) {
+      fireFullscreenError(this);
+      return Promise.reject(new TypeError("Failed to execute 'requestFullscreen' on 'Element': Fullscreen request denied."));
+    }
+    // The gesture the call used is spent, as a browser's transient activation is.
+    consumeUserActivation();
     fullscreenEl = this;
     hostWindowFullscreen(1);
     fireFullscreenChange();
@@ -5358,7 +5483,9 @@ export class Element extends Node {
         noteSheetAttr(this, key, text);
         if (key === "for") refreshAllLabels();
         if (key === "focusgroup") this.syncFocusGroup();
-        if (key === "autofocus" && this.isConnected) queueAutofocus(this);
+        // Autofocus is the page's: a candidate in a document of its own — one DOMParser or
+        // createHTMLDocument made — is never the active document, so it is not queued.
+        if (key === "autofocus" && this.isConnected && this.ownerDocument === document) queueAutofocus(this);
       }
     }
   }
@@ -6009,6 +6136,10 @@ export class Element extends Node {
    * the style pass walks it with the rest of the children.
    */
   setCarrierRules(kind: number, rules: readonly number[]): void {
+    // A scroll marker's box belongs to its scroll container's ::scroll-marker-group, not beside
+    // the element its rule matches, so the style pass makes it (see syncScrollMarkers in
+    // style.ts) and it is never a carrier child.
+    if (kind === P.PE_SCROLL_MARKER || kind === P.PE_SCROLL_MARKER_GROUP) return;
     if (rules.length === 0) return;
     let box: Element | null =
       kind === P.PE_FIRST_LINE ? this.firstLinePseudo
@@ -6059,6 +6190,9 @@ export class Element extends Node {
    */
   ensurePseudoBox(kind: number): Element | null {
     if (kind === P.PE_MARKER) return this.ensureMarker();
+    // A scroll marker's box lives in its scroll container's marker group, never beside the
+    // element its rule matches; the style sync makes it (see syncScrollMarkers in style.ts).
+    if (kind === P.PE_SCROLL_MARKER || kind === P.PE_SCROLL_MARKER_GROUP) return null;
     if (kind === P.PE_PLACEHOLDER) {
       if (this.placeholderPseudo === null && (this.localName === "input" || this.localName === "textarea")) this.addPseudoChild(kind, []);
       return this.placeholderPseudo;
@@ -6657,6 +6791,8 @@ export class HTMLImageElement extends HTMLElement {
   /**
    * Resolves when the image's pixels are ready to paint, as a browser's decode() does, and rejects
    * with an EncodingError when they can't be made, or an InvalidStateError when there is no source.
+   * The element's own load settles first — it is what sets the decoded id that drawImage and
+   * naturalWidth read — so a drawImage on the turn this resolves paints the picture.
    */
   decode(): Promise<void> {
     return new Promise<void>((resolve, reject) => {
@@ -7110,7 +7246,9 @@ export class File extends Blob {
   readonly lastModified: number;
 
   constructor(parts: any[], name: string, options?: { type?: string; lastModified?: number }) {
-    super(parts, { type: options === undefined ? undefined : options.type });
+    // Passing undefined for an optional property is not the same as leaving it out under
+    // exactOptionalPropertyTypes, so the options object is made only when there is a type.
+    super(parts, options?.type === undefined ? undefined : { type: options.type });
     this.name = String(name);
     this.lastModified = options === undefined || options.lastModified === undefined
       ? Date.now() : Number(options.lastModified);
@@ -7330,6 +7468,71 @@ function collectSelectOptions(root: Node, out: HTMLOptionElement[], inOptgroup: 
       continue;
     }
     collectSelectOptions(e, out, inOptgroup);
+  }
+}
+
+/** The live options list each select handed out, so the same object answers for the field as it
+ *  is now, as a browser's HTMLOptionsCollection does. */
+const optionCollections = new Map<HTMLSelectElement, HTMLOptionsCollection>();
+
+/** Refills a collection from its select's options, in place: the slots a page indexed before
+ *  point at the field's options as they are now. */
+function fillOptionCollection(sel: HTMLSelectElement, coll: HTMLOptionsCollection): void {
+  const now: HTMLOptionElement[] = [];
+  collectSelectOptions(sel, now, false);
+  while (coll.length > 0) coll.pop();
+  for (const o of now) coll.push(o);
+}
+
+function refreshOptionCollections(): void {
+  for (const sel of optionCollections.keys()) {
+    const coll = optionCollections.get(sel);
+    if (coll !== undefined) fillOptionCollection(sel, coll);
+  }
+}
+
+/**
+ * A select's options, as the live HTMLOptionsCollection a browser hands out: the same object
+ * answers for the field as it is now, its items are the field's own option elements in document
+ * order, and add/remove/item/namedItem work on that list.
+ */
+export class HTMLOptionsCollection extends Array<HTMLOptionElement> {
+  get [Symbol.toStringTag](): string { return "HTMLOptionsCollection"; }
+  /** The field this list belongs to. */
+  select: HTMLSelectElement | null = null;
+  item(index: number): HTMLOptionElement | null {
+    this.refresh();
+    const at = Math.trunc(index);
+    return at >= 0 && at < this.length ? this[at] : null;
+  }
+  namedItem(name: string): HTMLOptionElement | null {
+    this.refresh();
+    const key = String(name);
+    if (key === "") return null;
+    for (const o of this) if (o.id === key) return o;
+    for (const o of this) if (o.getAttribute("name") === key) return o;
+    return null;
+  }
+  add(element: any, before?: any): void {
+    this.refresh();
+    const select = this.select;
+    if (select === null) return;
+    select.addOption(element, before);
+    this.refresh();
+  }
+  remove(index: number): void {
+    this.refresh();
+    const select = this.select;
+    if (select === null) return;
+    select.removeOption(Math.trunc(index));
+    this.refresh();
+  }
+  /** The chosen option's place, as the field reports it. */
+  get selectedIndex(): number { return this.select === null ? -1 : this.select.selectedIndex; }
+  set selectedIndex(value: any) { if (this.select !== null) this.select.selectedIndex = value; }
+  /** Re-reads the field's options into this list, in place. */
+  refresh(): void {
+    if (this.select !== null) fillOptionCollection(this.select, this);
   }
 }
 
@@ -8183,44 +8386,49 @@ interface ClickActivation {
   changed: boolean;
 }
 
-/** The state a click activates on a checkbox or radio, applied before the click event runs. */
-function preClickActivate(target: Node): ClickActivation | null {
+/** The checkbox or radio a click at `target` activates, or null when it activates none. */
+function activationBox(target: Node): HTMLInputElement | null {
   let n: Node | null = target;
   while (n !== null) {
     if (n instanceof HTMLInputElement) {
       const kind = controlKind(n.type);
-      if (kind === CONTROL_CHECKBOX || kind === CONTROL_RADIO) {
-        const act: ClickActivation = { el: n, checked: n.checked, indeterminate: n.indeterminate, groupPrev: null, changed: false };
-        if (kind === CONTROL_RADIO) {
-          if (!n.checked) {
-            // A radio's click takes the group's checkedness: the one that had it is unchecked
-            // now, so only this radio is left checked.
-            const group: HTMLInputElement[] = [];
-            radioGroup(n, group);
-            for (const o of group) {
-              if (o === n || !o.checked) continue;
-              act.groupPrev = o;
-              o.checked = false;
-            }
-            n.checked = true;
-            act.changed = true;
-          }
-        } else {
-          // A half-checked box goes the rest of the way to checked, and clearing the half state
-          // is a change of its own.
-          const next = n.indeterminate ? true : !n.checked;
-          act.changed = next !== n.checked || n.indeterminate;
-          n.indeterminate = false;
-          n.checked = next;
-        }
-        return act;
-      }
-      return null;
+      return kind === CONTROL_CHECKBOX || kind === CONTROL_RADIO ? n : null;
     }
     if (n instanceof HTMLButtonElement) return null;
     n = n.parentNode;
   }
   return null;
+}
+
+/** The state a click activates on a checkbox or radio, applied before the click event runs. */
+function preClickActivate(target: Node): ClickActivation | null {
+  const box = activationBox(target);
+  if (box === null) return null;
+  const act: ClickActivation = { el: box, checked: box.checked, indeterminate: box.indeterminate, groupPrev: null, changed: false };
+  const kind = controlKind(box.type);
+  if (kind === CONTROL_RADIO) {
+    if (!box.checked) {
+      // A radio's click takes the group's checkedness: the one that had it is unchecked now, so
+      // only this radio is left checked.
+      const group: HTMLInputElement[] = [];
+      radioGroup(box, group);
+      for (const o of group) {
+        if (o === box || !o.checked) continue;
+        act.groupPrev = o;
+        o.checked = false;
+      }
+      box.checked = true;
+      act.changed = true;
+    }
+  } else {
+    // A half-checked box goes the rest of the way to checked, and clearing the half state is a
+    // change of its own.
+    const next = box.indeterminate ? true : !box.checked;
+    act.changed = next !== box.checked || box.indeterminate;
+    box.indeterminate = false;
+    box.checked = next;
+  }
+  return act;
 }
 
 /** The input and change events a completed click activation sends. */
@@ -8241,7 +8449,9 @@ function cancelClickActivation(act: ClickActivation): void {
 
 /**
  * Dispatches a click at `target` and runs what it activates: a checkbox or radio is toggled
- * before the click event, the event is dispatched, and a canceled event puts the toggle back.
+ * before the click event (the pre-click activation steps), the event is dispatched, and a
+ * canceled event puts the toggle back. `element.click()` runs the same steps, as WPT's checkbox
+ * tests and Chrome do: a listener sees the new checkedness, and preventDefault() restores it.
  */
 export function dispatchClick(target: Node, makeEvent: () => MouseEvent, user: boolean): boolean {
   const act = preClickActivate(target);
@@ -8253,25 +8463,6 @@ export function dispatchClick(target: Node, makeEvent: () => MouseEvent, user: b
     runClickDefault(target, user);
   }
   return accepted;
-}
-
-function activateControl(el: HTMLInputElement): void {
-  if (controlDisabled(el)) return;
-  if (controlKind(el.type) === CONTROL_RADIO) {
-    // A radio that is already checked stays checked and sends no event.
-    if (el.checked) return;
-    const group: HTMLInputElement[] = [];
-    radioGroup(el, group);
-    for (const other of group) if (other !== el) other.checked = false;
-    el.checked = true;
-  } else {
-    // A half-checked box goes the rest of the way to checked, as a browser does.
-    const next = el.indeterminate ? true : !el.checked;
-    el.indeterminate = false;
-    el.checked = next;
-  }
-  dispatch(trusted(new Event("input", { bubbles: true })), el);
-  dispatch(trusted(new Event("change", { bubbles: true })), el);
 }
 
 /**
@@ -8314,7 +8505,7 @@ export function runClickDefault(target: Node, user: boolean = false): void {
   let link: Node | null = target;
   while (link !== null && !(link instanceof HTMLAnchorElement)) link = link.parentNode;
   if (link !== null && link.hasAttribute("href")) {
-    followLinkHook(link.getAttribute("href") ?? "", link.getAttribute("target"));
+    followLinkHook(link.getAttribute("href") ?? "", link.getAttribute("target"), link.getAttribute("rel"));
     return;
   }
   // A menuitem's command is its click's default action, as an invoker's: the command event goes
@@ -9642,14 +9833,77 @@ export class HTMLSelectElement extends HTMLElement {
     super();
     this.initEl("select", id, text, rules, states, inline);
   }
-  /** The options in the select, including those inside option groups, in document order. */
-  get options(): HTMLOptionElement[] {
-    const out: HTMLOptionElement[] = [];
-    collectSelectOptions(this, out, false);
-    return out;
+  /** The options in the select, including those inside option groups, in document order, as the
+   *  live collection a browser hands out: the same object each time, refreshed in place. */
+  get options(): HTMLOptionsCollection {
+    let coll = optionCollections.get(this);
+    if (coll === undefined) {
+      coll = new HTMLOptionsCollection();
+      coll.select = this;
+      optionCollections.set(this, coll);
+    }
+    fillOptionCollection(this, coll);
+    return coll;
   }
   get length(): number {
     return this.options.length;
+  }
+  /** Setting the length grows the field with bare options or trims it from the end, as a
+   *  browser's select.length does. */
+  set length(value: any) {
+    const n = Math.trunc(Number(value));
+    if (isNaN(n) || n < 0) throw new Error("IndexSizeError: Failed to set the 'length' property on 'HTMLSelectElement': The value provided is negative.");
+    const options = this.options;
+    if (n < options.length) {
+      for (let i = options.length - 1; i >= n; i--) this.removeOption(i);
+    } else {
+      for (let i = options.length; i < n; i++) this.appendChild(new HTMLOptionElement("", "", [], 0, false));
+    }
+    this.options.refresh();
+  }
+  /** Appends an option or option group to the field, for the collection's add(). */
+  addOption(element: any, before?: any): void {
+    const el = element;
+    if (!(el instanceof HTMLOptionElement) && !(el instanceof HTMLOptGroupElement)) {
+      throw new Error("TypeError: Failed to execute 'add' on 'HTMLOptionsCollection': The element provided is neither an option nor an optgroup.");
+    }
+    if (before !== undefined && before !== null && typeof before === "number") {
+      const options = this.options;
+      const at = Math.trunc(before);
+      if (at >= 0 && at < options.length) {
+        const target = options[at];
+        const parent = target.parentNode;
+        if (parent !== null) parent.insertBefore(el, target);
+        return;
+      }
+      this.appendChild(el);
+      return;
+    }
+    if (before !== undefined && before !== null) {
+      const ref = before;
+      if (ref instanceof HTMLOptionElement || ref instanceof HTMLOptGroupElement) {
+        // The reference belongs to this field's options: another select's option names nothing
+        // here, as a browser's add() answers with NotFoundError.
+        let owner: Node | null = ref.parentNode;
+        while (owner !== null && !(owner instanceof HTMLSelectElement)) owner = owner.parentNode;
+        if (owner !== this) {
+          throw new Error("NotFoundError: Failed to execute 'add' on 'HTMLOptionsCollection': The before element is not a child of this select.");
+        }
+        const parent = ref.parentNode;
+        if (parent !== null) parent.insertBefore(el, ref);
+        return;
+      }
+      throw new Error("TypeError: Failed to execute 'add' on 'HTMLOptionsCollection': The before element is neither an option nor an optgroup.");
+    }
+    this.appendChild(el);
+  }
+  /** Removes the option at `index` from the field, for the collection's remove() and select.remove(). */
+  removeOption(index: number): void {
+    const options = this.options;
+    if (index < 0 || index >= options.length) return;
+    const o = options[index];
+    if (o.parentNode !== null) o.parentNode.removeChild(o);
+    this.options.refresh();
   }
   /** Opens the field's picker, as a click on the closed field does, with the checks a browser
    *  makes: a disabled field, one the page doesn't render, and a call with no user gesture each
@@ -9783,8 +10037,9 @@ export class HTMLSelectElement extends HTMLElement {
     const options = this.options;
     return index >= 0 && index < options.length ? options[index] : null;
   }
-  /** The option whose id or name attribute is `name`. */
+  /** The option whose id or name attribute is `name`; an empty name names nothing. */
   namedItem(name: string): HTMLOptionElement | null {
+    if (String(name) === "") return null;
     for (const o of this.options) {
       if (o.getAttribute("id") === name || o.getAttribute("name") === name) return o;
     }
@@ -9991,7 +10246,9 @@ function noteSheetAttr(el: Element, name: string, value: string | null): void {
       setCompiledSheetMediaByIndex(el.sheetIndex, value === null ? "" : value);
     }
   } else if (name === "disabled" && el.localName === "link" && el instanceof HTMLLinkElement) {
-    setCompiledSheetOffByIndex(el.sheetIndex, value !== null);
+    // A link out of the document keeps its rules stood down whatever the attribute says; the
+    // insertion that brings it back reads the attribute again.
+    setCompiledSheetOffByIndex(el.sheetIndex, value !== null || !el.isConnected);
   }
 }
 
@@ -11058,6 +11315,9 @@ export function flushAutofocus(): boolean {
   if (list.length === 0) return false;
   doc.autofocusCandidates = [];
   for (const el of list) {
+    // The candidates are the active document's: a node a parse put in a document of its own is
+    // never the active document, however it got queued.
+    if (el.ownerDocument !== doc) continue;
     if (!el.isConnected) continue;
     // A candidate that is hidden or cannot take focus at this flush is dropped with the rest: it
     // does not wait for a later frame, though it still counts if it can take focus before the
@@ -12037,22 +12297,26 @@ export class TreeWalker {
   get [Symbol.toStringTag](): string { return "TreeWalker"; }
   readonly root: Node;
   readonly whatToShow: number;
-  readonly filter: NodeFilterLike | NodeFilterObject | null;
+  // The filter is kept as the page gave it (`any` on purpose): WebIDL reads acceptNode when a
+  // node is tested, so a typed field here would have the build check or copy it at construction.
+  readonly filter: any;
   private current: Node;
   /** Where the walk is; assigning a non-Node throws, as the DOM's currentNode does. */
   get currentNode(): Node {
     return this.current;
   }
-  set currentNode(value: Node) {
+  // `any` on purpose: a page's JavaScript may pass anything, and the WebIDL conversion below —
+  // not the compiler's argument guard — decides the error, so a non-Node is a TypeError.
+  set currentNode(value: any) {
     this.current = requireNode(value, "TreeWalker.currentNode");
   }
 
-  constructor(root: Node, whatToShow: number = NodeFilter.SHOW_ALL,
-    filter: NodeFilterLike | NodeFilterObject | null = null) {
+  constructor(root: any, whatToShow: any = NodeFilter.SHOW_ALL,
+    filter: any = null) {
     this.root = requireNode(root, "TreeWalker");
     // A null whatToShow is WebIDL's 0, not the default: it asks for no node type at all.
     this.whatToShow = whatToShow === null ? 0 : whatToShow;
-    this.filter = filter === undefined ? null : filter;
+    this.filter = filter === undefined ? null : requireNodeFilter(filter, "createTreeWalker");
     this.current = this.root;
   }
 
@@ -12063,8 +12327,7 @@ export class TreeWalker {
     if ((this.whatToShow & bit) === 0) return NodeFilter.FILTER_SKIP;
     const filter = this.filter;
     if (filter === null) return NodeFilter.FILTER_ACCEPT;
-    if (typeof filter === "function") return filter(node);
-    return filter.acceptNode(node);
+    return filterAnswer(filter, node);
   }
 
   /**
@@ -12260,7 +12523,8 @@ export class NodeIterator {
   get [Symbol.toStringTag](): string { return "NodeIterator"; }
   readonly root: Node;
   readonly whatToShow: number;
-  readonly filter: NodeFilterLike | NodeFilterObject | null;
+  // Kept as the page gave it, as the walker's is above.
+  readonly filter: any;
   private refNode: Node;
   private refBefore: boolean;
   /** The candidate reference while a traversal runs; a filter that removes nodes adjusts it. */
@@ -12274,12 +12538,12 @@ export class NodeIterator {
     return this.refBefore;
   }
 
-  constructor(root: Node, whatToShow: number = NodeFilter.SHOW_ALL,
-    filter: NodeFilterLike | NodeFilterObject | null = null) {
+  constructor(root: any, whatToShow: any = NodeFilter.SHOW_ALL,
+    filter: any = null) {
     this.root = requireNode(root, "NodeIterator");
     // A null whatToShow is WebIDL's 0: it asks for no node type at all.
     this.whatToShow = whatToShow === null ? 0 : whatToShow;
-    this.filter = filter === undefined ? null : filter;
+    this.filter = filter === undefined ? null : requireNodeFilter(filter, "createNodeIterator");
     this.refNode = this.root;
     this.refBefore = true;
     liveIterators.push(this);
@@ -12296,8 +12560,7 @@ export class NodeIterator {
     if ((this.whatToShow & bit) === 0) return NodeFilter.FILTER_SKIP;
     const filter = this.filter;
     if (filter === null) return NodeFilter.FILTER_ACCEPT;
-    if (typeof filter === "function") return filter(node);
-    return filter.acceptNode(node);
+    return filterAnswer(filter, node);
   }
 
   /** The node after `node` in tree order, staying inside the root's subtree. */
@@ -12536,6 +12799,7 @@ export function dispatch(event: Event, target: Node): boolean {
   event.windowCaptureRan = false;
   event.windowBubbleRan = false;
   event.pathItems = [];
+  event.pathWindow = null;
   event.target = null;
   const related = event.relatedSource;
   const relatedAtTarget = related === null ? null : retarget(related, target);
@@ -12603,6 +12867,7 @@ export function dispatch(event: Event, target: Node): boolean {
   const reachesWindow = host !== null && (root === document ||
     (event.composed && root instanceof ShadowRoot && root.host.isConnected));
   if (reachesWindow) {
+    event.pathWindow = host!.windowObject();
     event.windowCaptureRan = true;
     // The window sits above the document in the path, so its listeners see the target and the
     // related target the outermost path item shows, as a browser's do.
@@ -12827,7 +13092,8 @@ export function setFocus(el: Element | null, visible?: boolean): void {
         el.state = ring ? el.state | P.S_FOCUS_VISIBLE : el.state & ~P.S_FOCUS_VISIBLE;
         if (el.state !== was) restyleForState(el, P.S_FOCUS_VISIBLE);
       }
-      invalidatePaint();
+      // Only the ring's own box changed, so the repaint stays inside the focused element.
+      markPaintDirty(el);
     }
     return;
   }
@@ -12852,7 +13118,8 @@ export function setFocus(el: Element | null, visible?: boolean): void {
   // A blur handler may have focused something else; a browser keeps that focus, and the call
   // that lost it in passing does not take it back.
   if (prev !== null && focusState.el !== null) {
-    invalidatePaint();
+    markPaintDirty(prev);
+    if (focusState.el !== prev) markPaintDirty(focusState.el);
     return;
   }
   // A focusout handler may have taken the element out of the page: a browser leaves the document
@@ -12860,7 +13127,7 @@ export function setFocus(el: Element | null, visible?: boolean): void {
   if (el !== null && !el.isConnected) {
     focusState.el = null;
     if (focusChangedHook !== null) focusChangedHook();
-    invalidatePaint();
+    if (prev !== null) markPaintDirty(prev);
     return;
   }
   if (el !== null) {
@@ -12882,7 +13149,9 @@ export function setFocus(el: Element | null, visible?: boolean): void {
     dispatch(trusted(new FocusEvent("focusin", { bubbles: true, composed: true, relatedTarget: prev })), el);
   }
   if (focusChangedHook !== null) focusChangedHook();
-  invalidatePaint();
+  // A focus move repaints the two rings, not the page: each element's own box carries its ring.
+  if (prev !== null) markPaintDirty(prev);
+  if (el !== null) markPaintDirty(el);
 }
 
 // ---------------------------------------------------------------------------
@@ -14143,7 +14412,9 @@ export class HTMLCanvasElement extends HTMLElement {
     if (this.context2d !== null) this.context2d.resize(this.pixelWidth, this.pixelHeight);
     if (this.contextGL !== null) this.contextGL.resize(this.pixelWidth, this.pixelHeight);
     this.lOwnChanged = true;
-    invalidateLayout(this);
+    // A canvas outside the document has no box in the page to lay out: its size is its bitmap's,
+    // and a page that samples one isn't repainting anything of its own for it.
+    if (this.isConnected) invalidateLayout(this);
   }
 
   setAttribute(name: string, value: string | number | boolean): void {
@@ -14165,8 +14436,10 @@ export class HTMLCanvasElement extends HTMLElement {
   getContext(kind: string, attributes?: WebGLContextAttributes | null): CanvasRenderingContext2D | WebGL2RenderingContext | null {
     if (kind === "2d") {
       if (this.contextGL !== null || this.contextGLFailed) return null;
+      const canvas = canvasFeatures();
+      if (canvas === null) return null;
       if (this.context2d === null) {
-        this.context2d = createContext(this.pixelWidth, this.pixelHeight);
+        this.context2d = canvas.createContext(this.pixelWidth, this.pixelHeight);
         // A draw on it damages the canvas box, not the page (style.ts's damage machinery).
         this.context2d.canvasEl = this;
       }
@@ -14175,9 +14448,11 @@ export class HTMLCanvasElement extends HTMLElement {
     if (kind === "webgl2") {
       // A second request for a different kind of context is null, as on the web.
       if (this.context2d !== null) return null;
+      const gl = webglFeatures();
+      if (gl === null) return null;
       if (this.contextGL === null && !this.contextGLFailed) {
-        this.contextGL = createWebGL2Context(this, this.pixelWidth, this.pixelHeight,
-                                             attributes === undefined ? null : attributes);
+        this.contextGL = gl.createWebGL2Context(this, this.pixelWidth, this.pixelHeight,
+                                                attributes === undefined ? null : attributes);
         if (this.contextGL === null) this.contextGLFailed = true;
       }
       return this.contextGL;
@@ -14722,6 +14997,11 @@ export class AbstractRange {
   /** The tree the range lives in: the document, a shadow root, or the control's root. */
   get rangeRoot(): Node {
     return document;
+  }
+  /** The text the range covers. The base answers none; a Range overrides this with its text,
+   *  and naming it here keeps the type callable for code that iterates ranges. */
+  toString(): string {
+    return "";
   }
 }
 
@@ -15487,8 +15767,6 @@ function fragmentRects(holder: Node, node: Node, from: number, to: number): DOMR
   // own text is its text in this model, so a text node is matched through its parent.
   const owner: Node = node.isTextNode && node.parentElement !== null ? node.parentElement : node;
   const origin = viewportOrigin(holder);
-  const size = node.sv[P.P_FONT_SIZE];
-  const weight = node.sv[P.P_FONT_WEIGHT];
   const out: DOMRect[] = [];
   let at = 0;
   let line = -1;
@@ -15511,11 +15789,13 @@ function fragmentRects(holder: Node, node: Node, from: number, to: number): DOMR
       line = holder.fragLine[i];
       top = holder.fragTop[i] + fontBoxLeading(node);
     }
-    // The part of this fragment the range holds, measured from its start.
+    // The part of this fragment the range holds, measured from its start in the face the piece
+    // was laid out in: its style carries the family, weight and spacing the layout used.
     const a = Math.max(from, start) - start;
     const b = Math.min(to, at) - start;
-    const x0 = holder.fragX[i] + (a > 0 ? measure(text.slice(0, a), size, weight) : 0);
-    const x1 = holder.fragX[i] + (b < text.length ? measure(text.slice(0, b), size, weight) : holder.fragW[i]);
+    const style = holder.fragStyle[i];
+    const x0 = holder.fragX[i] + (a > 0 ? textWidth(style, text.slice(0, a)) : 0);
+    const x1 = holder.fragX[i] + (b < text.length ? textWidth(style, text.slice(0, b)) : holder.fragW[i]);
     if (x0 < left) left = x0;
     if (x1 > right) right = x1;
   }
@@ -15535,8 +15815,6 @@ function ownTextRects(parent: Node, node: Node, from: number, to: number): DOMRe
   if (holder === null) return [];
   const origin = viewportOrigin(holder);
   const lh = lineHeightPx(holder);
-  const size = holder.sv[P.P_FONT_SIZE];
-  const weight = holder.sv[P.P_FONT_WEIGHT];
   const text = node.ownText;
   const vturn = holder.vtext !== 0;
   const m = usedWritingMode(holder);
@@ -15564,8 +15842,10 @@ function ownTextRects(parent: Node, node: Node, from: number, to: number): DOMRe
     let tx = ind;
     if (align === P.T_CENTER) tx = ind + (availW - holder.lineWidths[i]) / 2;
     else if (align === P.T_RIGHT) tx = ind + availW - holder.lineWidths[i];
-    const x0 = tx + measure(line.slice(0, s), size, weight);
-    const x1 = tx + measure(line.slice(0, e), size, weight);
+    // The run is measured in the box's own face, the one its lines were laid out in; measuring it
+    // in some default face would move every offset inside the line while leaving its total right.
+    const x0 = tx + textWidth(node, line.slice(0, s));
+    const x1 = tx + textWidth(node, line.slice(0, e));
     if (vturn) {
       // The font box sits inside the line box by the upper leading, on the block-start side here,
       // and the block offset is measured from that side whichever way the frame's block axis runs.
@@ -16362,6 +16642,12 @@ export class Document extends Node {
 
   // The tags whose own class the runtime builds (and whose own APIs they carry) name it in the
   // return type, as lib.dom's overloads do; every other tag is a plain HTMLElement.
+  // The order is lib.dom's: the generic overload first, so a call whose tag is an `any` (a
+  // JavaScript helper's parameter, say) answers the union of every tag's class instead of the
+  // first literal overload's class, then any string, then the literal tags (deprecated in
+  // lib.dom) that keep `createElement("a")` typed as HTMLAnchorElement.
+  createElement<K extends keyof HTMLElementTagNameMap>(tag: K): HTMLElementTagNameMap[K];
+  createElement(tag: string): HTMLElement;
   createElement(tag: "a"): HTMLAnchorElement;
   createElement(tag: "area"): HTMLAreaElement;
   createElement(tag: "base"): HTMLBaseElement;
@@ -16440,7 +16726,6 @@ export class Document extends Node {
   createElement(tag: "blockquote"): HTMLQuoteElement;
   createElement(tag: "source"): HTMLSourceElement;
   createElement(tag: "track"): HTMLTrackElement;
-  createElement(tag: string): HTMLElement;
   // The implementation names the element type its callers get from the overloads above. Typed
   // rather than untyped so a value crossing to a Node island carries the element's own class
   // (exact-class selection), rather than an untyped dynamic value keyed as HTMLElement.
@@ -16663,13 +16948,13 @@ export class Document extends Node {
   }
   /** A walker over `root`'s subtree, taking only the node types `whatToShow` names and what
    *  `filter` accepts. Every document makes walkers the same way, as a browser's does. */
-  createTreeWalker(root: Node, whatToShow: number = NodeFilter.SHOW_ALL,
-    filter: NodeFilterLike | NodeFilterObject | null = null): TreeWalker {
+  createTreeWalker(root: any, whatToShow: any = NodeFilter.SHOW_ALL,
+    filter: any = null): TreeWalker {
     return new TreeWalker(root, whatToShow, filter);
   }
   /** A cursor over `root`'s subtree in document order, taking the types and filter a walker does. */
-  createNodeIterator(root: Node, whatToShow: number = NodeFilter.SHOW_ALL,
-    filter: NodeFilterLike | NodeFilterObject | null = null): NodeIterator {
+  createNodeIterator(root: any, whatToShow: any = NodeFilter.SHOW_ALL,
+    filter: any = null): NodeIterator {
     return new NodeIterator(root, whatToShow, filter);
   }
   /** A query from the document searches the whole tree, root element included, and its :scope
@@ -17440,12 +17725,14 @@ export class DOMParser {
     const doc = new Document();
     doc.mimeType = mime;
     doc.readyState = "complete";
-    if (!xmlFromMarkup(doc, src)) return xmlParserError(mime);
+    const bad = xmlFromMarkup(doc, src);
+    if (bad !== null) return xmlParserError(mime, bad);
     // The parsed tree's root is the document element; a fresh Document() starts out with an
     // html element placeholder that a parsed XML document doesn't have.
     for (const k of doc.kids) {
       if (k.isElementNode && k.pseudoKind === P.PE_NONE) {
         doc.documentElement = k as HTMLElement;
+        stampOwner(k, doc);
         break;
       }
     }
@@ -17453,8 +17740,11 @@ export class DOMParser {
   }
 }
 
-/** The document a browser gives for malformed XML: one parsererror element, in its namespace. */
-function xmlParserError(mime: string): Document {
+/**
+ * The document a browser gives for XML it won't parse: one parsererror element, in its namespace,
+ * whose text carries the parser's complaint.
+ */
+function xmlParserError(mime: string, detail: string): Document {
   const doc = new Document();
   doc.mimeType = mime;
   doc.readyState = "complete";
@@ -17465,7 +17755,7 @@ function xmlParserError(mime: string): Document {
   err.nodeName = "parsererror";
   err.owner = doc;
   err.namespaceURI = "http://www.mozilla.org/newlayout/xml/parsererror.xml";
-  err.textContent = "This page contains the following errors:\n\nerror on line 1 at column 1: not well-formed\n";
+  err.textContent = "This page contains the following errors:\n\nerror on line 1 at column 1: " + detail + "\n";
   doc.documentElement = err;
   doc.kids.push(err);
   err.parentNode = doc;
@@ -17504,44 +17794,65 @@ function htmlFromMarkup(src: string): Document {
   html.owner = doc;
   if (head !== null) head.owner = doc;
   body.owner = doc;
+  // Every node of the parsed tree belongs to the parsed document: ownerDocument on a node with
+  // none of its own falls back to the page's, which a parsed node is not part of.
+  stampOwner(html, doc);
+  // The root joins the document before the body and head properties are set: a document's body
+  // is only accepted once it has a document element.
+  doc.kids.push(html);
+  html.parentNode = doc;
   doc.documentElement = html;
   doc.body = body;
   doc.headEl = head;
-  doc.kids.push(html);
-  html.parentNode = doc;
   return doc;
 }
 
 /**
- * Parses XML markup into `doc`. Returns false when the markup isn't well-formed (an unclosed or
- * mismatched tag, or a stray end tag), which the caller turns into a parsererror document.
+ * What the parser says about markup it refuses. Chrome's XML parser accepts a document nested
+ * 4,096 elements deep and refuses one nested about 5,000 with "Excessive node nesting"; the limit
+ * here is the depth Chrome is known to accept, so every document it parses parses.
  */
-function xmlFromMarkup(doc: Document, src: string): boolean {
+const XML_BAD = "not well-formed";
+const MAX_XML_NESTING = 4096;
+const XML_TOO_DEEP = "Excessive node nesting";
+
+/**
+ * Parses XML markup into `doc`. Returns null on success, or the parser's complaint (an unclosed or
+ * mismatched tag, a stray end tag, or nesting past the depth limit) that the caller turns into a
+ * parsererror document.
+ */
+function xmlFromMarkup(doc: Document, src: string): string | null {
   const stack: Node[] = [doc];
   /** Entities the document's internal subset declares (`<!ENTITY name "value">`). */
   const entities = new Map<string, string>();
-  const scopes: Map<string, string>[] = [new Map([["xml", "http://www.w3.org/XML/1998/namespace"]])];
+  /** Bytes every entity expansion of this document has produced together, not one text node's. */
+  const budget: number[] = [0];
+  // Namespace bindings are a stack of values per prefix: an element pushes only the prefixes it
+  // declares and pops them when it closes, so a deep document's scope costs what it declares, not
+  // a copy of every declaration in scope at every level.
+  const bindings = xmlNsBindings();
+  /** The prefixes each open element declared, parallel to the stack of open elements. */
+  const declaredAt: string[][] = [[]];
   const top = (): Node => stack[stack.length - 1];
-  const scope = (): Map<string, string> => scopes[scopes.length - 1];
   let i = 0;
   while (i < src.length) {
     if (src.startsWith("<!--", i)) {
       const end = src.indexOf("-->", i + 4);
-      if (end < 0) return false;
+      if (end < 0) return XML_BAD;
       top().appendChild(new Comment(src.slice(i + 4, end)));
       i = end + 3;
       continue;
     }
     if (src.startsWith("<![CDATA[", i)) {
       const end = src.indexOf("]]>", i + 9);
-      if (end < 0) return false;
+      if (end < 0) return XML_BAD;
       top().appendChild(new CDATASection(xmlSanitize(src.slice(i + 9, end))));
       i = end + 3;
       continue;
     }
     if (src.startsWith("<?", i)) {
       const end = src.indexOf("?>", i);
-      if (end < 0) return false;
+      if (end < 0) return XML_BAD;
       const body = src.slice(i + 2, end);
       const sp = body.search(/\s/);
       const target = (sp < 0 ? body : body.slice(0, sp)).trim();
@@ -17561,7 +17872,7 @@ function xmlFromMarkup(doc: Document, src: string): boolean {
         else if (c === ">" && depth <= 0) break;
         end++;
       }
-      if (end >= src.length) return false;
+      if (end >= src.length) return XML_BAD;
       const body = src.slice(i + 9, end).trim();
       const nm = /^([^\s\[]+)/.exec(body);
       if (nm !== null) {
@@ -17573,10 +17884,10 @@ function xmlFromMarkup(doc: Document, src: string): boolean {
         const isPublic = /^\s*PUBLIC/i.test(rest);
         const isSystem = /^\s*SYSTEM/i.test(rest);
         // PUBLIC needs the public id and the system id; SYSTEM needs exactly one literal.
-        if (isPublic && ids.length < 1) return false;
+        if (isPublic && ids.length < 1) return XML_BAD;
         const sys = isPublic ? (ids.length > 1 ? ids[1] : null) : ids.length > 0 ? ids[0] : null;
-        if (isPublic && sys === null) return false;
-        if (isSystem && ids.length !== 1) return false;
+        if (isPublic && sys === null) return XML_BAD;
+        if (isSystem && ids.length !== 1) return XML_BAD;
         // An internal subset may declare general entities; they are expanded as text is read.
         const subsetOpen = body.indexOf("[");
         const subsetClose = body.lastIndexOf("]");
@@ -17595,34 +17906,34 @@ function xmlFromMarkup(doc: Document, src: string): boolean {
     }
     if (src.startsWith("<!", i)) {
       const end = src.indexOf(">", i);
-      if (end < 0) return false;
+      if (end < 0) return XML_BAD;
       i = end + 1;
       continue;
     }
     if (src.startsWith("</", i)) {
       const end = src.indexOf(">", i);
-      if (end < 0) return false;
+      if (end < 0) return XML_BAD;
       const rawName = src.slice(i + 2, end);
       const name = rawName.trim();
       // An end tag is `</name>` exactly: spaces inside the name are a parse error in XML.
-      if (rawName !== name || !validXmlName(localOf(name)) || (name.indexOf(":") > 0 && !validXmlName(name.slice(0, name.indexOf(":"))))) return false;
-      if (stack.length <= 1) return false;
+      if (rawName !== name || !validXmlName(localOf(name)) || (name.indexOf(":") > 0 && !validXmlName(name.slice(0, name.indexOf(":"))))) return XML_BAD;
+      if (stack.length <= 1) return XML_BAD;
       const open = top();
-      if (open.nodeType !== 1 || (open as Element).localName !== localOf(name) || stack.length < 2) return false;
+      if (open.nodeType !== 1 || (open as Element).localName !== localOf(name) || stack.length < 2) return XML_BAD;
       stack.pop();
-      scopes.pop();
+      xmlNsPop(bindings, declaredAt.pop() ?? []);
       i = end + 1;
       continue;
     }
     if (src[i] === "<") {
       const end = tagEnd(src, i);
-      if (end < 0) return false;
+      if (end < 0) return XML_BAD;
       const raw = src.slice(i + 1, end);
       const selfClosing = raw.endsWith("/");
       const body = selfClosing ? raw.slice(0, raw.length - 1) : raw;
       const nameEnd = body.search(/\s/);
       const qname = (nameEnd < 0 ? body : body.slice(0, nameEnd)).trim();
-      if (qname === "") return false;
+      if (qname === "") return XML_BAD;
       const el = doc.createElement(qname);
       // XML names keep their case, and an element's tagName is its qualified name as written
       // (an HTML element uppercases both, which is why createElement made one).
@@ -17630,20 +17941,26 @@ function xmlFromMarkup(doc: Document, src: string): boolean {
       el.tagName = qname;
       el.nodeName = qname;
       const attrs = nameEnd < 0 ? "" : body.slice(nameEnd);
-      const scopeMap = new Map<string, string>();
-      for (const [k, v] of scope()) scopeMap.set(k, v);
       // A tag's own xmlns attributes may come after the names they qualify, so they land first.
-      if (!setXmlAttrs(el, attrs, scopeMap)) return false;
+      const declared: string[] = [];
+      if (!setXmlAttrs(el, attrs, bindings, declared)) return XML_BAD;
       const colonAt = qname.indexOf(":");
       const prefix = colonAt > 0 ? qname.slice(0, colonAt) : "";
-      if (!validXmlName(colonAt > 0 ? qname.slice(colonAt + 1) : qname) || (colonAt === 0)) return false;
-      if (prefix !== "" && (!validXmlName(prefix) || !scopeMap.has(prefix))) return false;
-      el.namespaceURI = scopeMap.get(prefix) ?? null;
+      if (!validXmlName(colonAt > 0 ? qname.slice(colonAt + 1) : qname) || (colonAt === 0)) return XML_BAD;
+      if (prefix !== "" && (!validXmlName(prefix) || xmlNsLookup(bindings, prefix) === null)) return XML_BAD;
+      el.namespaceURI = xmlNsLookup(bindings, prefix);
       el.owner = doc;
       top().appendChild(el);
       if (!selfClosing) {
         stack.push(el);
-        scopes.push(scopeMap);
+        declaredAt.push(declared);
+        // The element count is the document's nesting depth (the document itself is the bottom of
+        // the stack). Past the depth limit the document is refused rather than built, so a parsed
+        // document can never be deeper than the walks over it can handle.
+        if (stack.length - 1 > MAX_XML_NESTING) return XML_TOO_DEEP;
+      } else {
+        // A self-closing element declares its namespaces only for itself.
+        xmlNsPop(bindings, declared);
       }
       i = end + 1;
       continue;
@@ -17651,20 +17968,74 @@ function xmlFromMarkup(doc: Document, src: string): boolean {
     const next = src.indexOf("<", i);
     const stop = next < 0 ? src.length : next;
     const raw = src.slice(i, stop);
-    let expanded = raw;
-    if (entities.size > 0) for (let round = 0; round < 2; round++) {
-      for (const [k, v] of entities) expanded = expanded.split("&" + k + ";").join(v);
-    }
+    const expanded = entities.size > 0 ? expandXmlEntities(raw, entities, budget) : raw;
+    // A document whose entities expand past the limits is refused, as Chrome's parser refuses it.
+    if (expanded === null) return XML_ENTITY_TOO_BIG;
     const text = xmlSanitize(decodeEntities(expanded));
     if (text !== "") {
       // Whitespace between the document's nodes is not content; other text there isn't XML.
       if (top().nodeType === 9) {
-        if (text.trim() !== "") return false;
+        if (text.trim() !== "") return XML_BAD;
       } else top().appendChild(new Text(text));
     }
     i = stop;
   }
-  return stack.length === 1;
+  return stack.length === 1 ? null : XML_BAD;
+}
+
+/**
+ * The text with the document's internal entities expanded, or null when the expansion passes the
+ * limits. Entity values can name other entities, so expansion repeats until nothing is left to
+ * replace; the number of rounds is capped, and `budget` counts every byte the document's
+ * expansions produce together, so splitting references across elements cannot reset it. The
+ * budget and the round cap are what stop a document built to blow up ("billion laughs").
+ */
+const XML_ENTITY_TOO_BIG = "Entity too big";
+/** One entity reference's expansion: libxml2's XML_MAX_TEXT_LENGTH, the limit Chrome errors at. */
+const MAX_ENTITY_BYTES = 10 * 1024 * 1024;
+/** The most a document's entity references may produce together. Chrome parses 12 MB of them, so
+ *  the budget sits well above what a document that means it needs. */
+const MAX_DOCUMENT_ENTITY_BYTES = 64 * 1024 * 1024;
+const MAX_ENTITY_ROUNDS = 16;
+function expandXmlEntities(text: string, entities: Map<string, string>, budget: number[]): string | null {
+  let out = text;
+  for (let round = 0; round < MAX_ENTITY_ROUNDS; round++) {
+    let next = "";
+    let i = 0;
+    let changed = false;
+    while (i < out.length) {
+      const amp = out.indexOf("&", i);
+      if (amp < 0) { next += out.slice(i); break; }
+      next += out.slice(i, amp);
+      const semi = out.indexOf(";", amp + 1);
+      if (semi < 0) { next += out.slice(amp); break; }
+      const name = out.slice(amp + 1, semi);
+      const value = entities.get(name);
+      if (value === undefined) { next += out.slice(amp, semi + 1); i = semi + 1; continue; }
+      next += value;
+      budget[0] += value.length;
+      changed = true;
+      i = semi + 1;
+      if (next.length > MAX_ENTITY_BYTES || budget[0] > MAX_DOCUMENT_ENTITY_BYTES) return null;
+    }
+    if (!changed) return next.length > MAX_ENTITY_BYTES ? null : next;
+    out = next;
+    if (out.length > MAX_ENTITY_BYTES) return null;
+  }
+  // A round limit reached with replacements still due: the document expands without end.
+  return null;
+}
+
+/** Gives every node under `node` the document it was parsed into. */
+function stampOwner(root: Node, doc: Document): void {
+  // An explicit stack, not recursion: a document can nest as deep as its text allows, and the
+  // native stack cannot.
+  const pending: Node[] = [root];
+  while (pending.length > 0) {
+    const node = pending.pop() as Node;
+    node.owner = doc;
+    for (const k of node.kids) pending.push(k);
+  }
 }
 
 /** The local name of a qualified name. */
@@ -17774,17 +18145,51 @@ function setParsedAttribute(el: Element, name: string, value: string): void {
   el.setAttribute(name, value);
 }
 
-/** Sets a start tag's attributes, declaring namespaces into `scopeMap` (xmlns, xmlns:p). */
-function setXmlAttrs(el: Element, attrs: string, scopeMap: Map<string, string>): boolean {
+/** A document's namespace bindings: one stack of values per prefix, newest last. */
+function xmlNsBindings(): Map<string, string[]> {
+  const bindings = new Map<string, string[]>();
+  bindings.set("xml", ["http://www.w3.org/XML/1998/namespace"]);
+  return bindings;
+}
+
+/** The namespace a prefix names now, or null when it names none (never declared, or xmlns=""). */
+function xmlNsLookup(bindings: Map<string, string[]>, prefix: string): string | null {
+  const values = bindings.get(prefix);
+  if (values === undefined || values.length === 0) return null;
+  const value = values[values.length - 1];
+  return value === "" ? null : value;
+}
+
+/** Binds a prefix for the element being read; the element remembers it declared it. */
+function xmlNsDeclare(bindings: Map<string, string[]>, prefix: string, ns: string, declared: string[]): void {
+  let values = bindings.get(prefix);
+  if (values === undefined) {
+    values = [];
+    bindings.set(prefix, values);
+  }
+  values.push(ns);
+  declared.push(prefix);
+}
+
+/** Pops the bindings the element that declared them leaves with. */
+function xmlNsPop(bindings: Map<string, string[]>, declared: string[]): void {
+  for (let i = declared.length - 1; i >= 0; i--) {
+    const values = bindings.get(declared[i]);
+    if (values !== undefined && values.length > 0) values.pop();
+  }
+}
+
+/** Sets a start tag's attributes, declaring its namespaces (xmlns, xmlns:p) into `bindings`. */
+function setXmlAttrs(el: Element, attrs: string, bindings: Map<string, string[]>, declared: string[]): boolean {
   const pairs = xmlAttrPairs(attrs);
   if (pairs === null) return false;
   // Declarations first: a prefix may be declared after the attribute that uses it in the tag.
   for (const [name, raw] of pairs) {
-    if (name === "xmlns") scopeMap.set("", xmlSanitize(decodeEntities(raw)));
+    if (name === "xmlns") xmlNsDeclare(bindings, "", xmlSanitize(decodeEntities(raw)), declared);
     else if (name.startsWith("xmlns:")) {
       const p = name.slice(6);
       if (p === "" || p === "xmlns" || !validXmlName(p)) return false;
-      scopeMap.set(p, xmlSanitize(decodeEntities(raw)));
+      xmlNsDeclare(bindings, p, xmlSanitize(decodeEntities(raw)), declared);
     }
   }
   for (const [name, raw] of pairs) {
@@ -17797,8 +18202,9 @@ function setXmlAttrs(el: Element, attrs: string, scopeMap: Map<string, string>):
     if (colon === 0 || !validXmlName(colon > 0 ? name.slice(colon + 1) : name) || (prefix !== "" && !validXmlName(prefix))) return false;
     const value = xmlSanitize(decodeEntities(raw));
     if (prefix !== "") {
-      if (!scopeMap.has(prefix)) return false;
-      el.setAttributeNS(scopeMap.get(prefix) ?? null, name, value);
+      const ns = xmlNsLookup(bindings, prefix);
+      if (ns === null) return false;
+      el.setAttributeNS(ns, name, value);
     } else el.setAttribute(name, value);
   }
   return true;

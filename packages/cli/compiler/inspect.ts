@@ -3,12 +3,13 @@
 // server share the build's `.native/inspect` directory (see runtime/app/inspect.ts).
 
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import type { Socket } from "node:net";
 import { join } from "node:path";
 import { constants as vmConstants, createContext, runInContext } from "node:vm";
+import { ensureBuildSubdir, removeBuildPath, writeBuildFile } from "./build-dir.ts";
 import { INSPECT_HTML } from "./inspect-ui.ts";
 
 /** One console line the app printed, or an exception the runtime reported. */
@@ -166,19 +167,21 @@ export interface Inspector {
 /** A request to the app, answered when its response file appears. */
 class RuntimeChannel {
   private readonly dir: string;
+  /** The build directory every request file is written under. */
+  private readonly root: string;
   private next = 1;
 
-  constructor(dir: string) {
+  constructor(dir: string, root: string = dir) {
     this.dir = dir;
-    mkdirSync(dir, { recursive: true });
+    this.root = root;
   }
 
   request(op: string, params: { [key: string]: unknown } = {}, timeoutMs = 3000): Promise<unknown> {
     const id = this.next++;
     const file = join(this.dir, `req-${id}.json`);
-    const tmp = file + ".tmp";
-    writeFileSync(tmp, JSON.stringify({ id, op, ...params }));
-    renameSync(tmp, file);
+    // A fresh exclusive name and a rename: a link planted at the request's name, or at a
+    // predictable temporary one, is replaced rather than written through.
+    writeBuildFile(this.root, file, JSON.stringify({ id, op, ...params }));
     return new Promise((resolve, reject) => {
       const started = Date.now();
       const poll = (): void => {
@@ -186,7 +189,7 @@ class RuntimeChannel {
         if (existsSync(answer)) {
           try {
             const body = JSON.parse(readFileSync(answer, "utf8")) as { ok: boolean; result: unknown };
-            rmSync(answer, { force: true });
+            removeBuildPath(this.root, answer);
             if (body.ok) resolve(body.result);
             else reject(new Error(String(body.result)));
           } catch (err) {
@@ -195,7 +198,7 @@ class RuntimeChannel {
           return;
         }
         if (Date.now() - started > timeoutMs) {
-          rmSync(file, { force: true });
+          removeBuildPath(this.root, file);
           reject(new Error(`the app did not answer '${op}'`));
           return;
         }
@@ -506,7 +509,7 @@ function splitRequestPath(target: string | undefined): { token: string; path: st
 
 /** Starts the inspector's server and the channel to the app. */
 export async function startInspector(options: InspectorOptions): Promise<Inspector> {
-  const channel = new RuntimeChannel(join(options.buildDir, ".inspect"));
+  const channel = new RuntimeChannel(ensureBuildSubdir(options.buildDir, ".inspect"), options.buildDir);
   const clients = new Set<Client>();
   const logs: ConsoleLine[] = [];
   let cache: { at: number; data: Snapshot } | null = null;

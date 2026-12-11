@@ -3,7 +3,10 @@
 // copy made here is visible to the rest of the system, and the other way round.
 
 import { Blob, DataTransfer } from "./dom.ts";
-import { hostClipboardRead, hostClipboardWrite } from "./host.ts";
+import {
+  hostClipboardRead, hostClipboardReadCancel, hostClipboardReadStart, hostClipboardReadStatus,
+  hostClipboardReadValue, hostClipboardWrite,
+} from "./host.ts";
 
 /** What one format of a ClipboardItem holds: text, or a Blob with its bytes. */
 export type ClipboardItemValue = string | Blob;
@@ -15,6 +18,54 @@ export function clipboardFormat(format: string): string {
     out = value;
   });
   return out;
+}
+
+/** A deferred read's continuation, answered by clipboardPump once the value lands. The host holds
+ *  one selection read at a time, so a newer request supersedes the older one (which gets ""). */
+let pendingClipboard: ((value: string) => void) | null = null;
+
+/**
+ * Advances a deferred clipboard read. The app loop calls it every frame: a native selection is a
+ * pipe another program owns, so the value lands on the host's event loop rather than inside the
+ * call that asked for it.
+ */
+export function clipboardPump(): void {
+  if (pendingClipboard === null) return;
+  const state = hostClipboardReadStatus();
+  if (state === 1) return;
+  const continueWith = pendingClipboard;
+  pendingClipboard = null;
+  if (state === 2) {
+    let value = "";
+    hostClipboardReadValue((text) => {
+      value = text;
+    });
+    continueWith(value);
+  } else {
+    hostClipboardReadCancel();
+    continueWith("");
+  }
+}
+
+/**
+ * One format on the clipboard, deferring when the host streams it: answers true when `receive`
+ * will be called on a later frame (through clipboardPump), false when the value was delivered
+ * before this returned — which is what the pasteboard hosts and the file clipboard do.
+ */
+export function clipboardFormatDeferred(format: string, receive: (value: string) => void): boolean {
+  if (format === "text/plain") {
+    if (pendingClipboard !== null) {
+      const superseded = pendingClipboard;
+      pendingClipboard = null;
+      superseded("");
+    }
+    if (hostClipboardReadStart(format) !== 0) {
+      pendingClipboard = receive;
+      return true;
+    }
+  }
+  receive(clipboardFormat(format));
+  return false;
 }
 
 /**
@@ -94,7 +145,9 @@ export class Clipboard {
   get [Symbol.toStringTag](): string { return "Clipboard"; }
   /** The clipboard's text, or "" when it holds none. */
   async readText(): Promise<string> {
-    return clipboardFormat("text/plain");
+    return new Promise<string>((resolve) => {
+      clipboardFormatDeferred("text/plain", resolve);
+    });
   }
 
   /** Replaces the clipboard with one string of text. */
@@ -104,10 +157,12 @@ export class Clipboard {
 
   /** The clipboard's contents as one item: the formats it holds. Nothing on it gives no items. */
   async read(): Promise<ClipboardItem[]> {
-    const payload = clipboardData();
-    if (payload.types.length === 0) return [];
+    const text = await this.readText();
+    const html = clipboardFormat("text/html");
+    if (text === "" && html === "") return [];
     const items: Record<string, Blob> = {};
-    for (const type of payload.types) items[type] = new Blob([payload.getData(type)], { type });
+    if (text !== "") items["text/plain"] = new Blob([text], { type: "text/plain" });
+    if (html !== "") items["text/html"] = new Blob([html], { type: "text/html" });
     return [new ClipboardItem(items)];
   }
 
