@@ -3208,24 +3208,42 @@ function flushComputedStyle(el: Element): void {
   // The tick runs first: a value that moved may leave the style pass below with an inherited
   // change to hand down.
   animationTick();
+  // The pass starts at the page, or — for an element outside it — at the outermost element a
+  // detached tree has.
+  let root: any = el;
+  // A shadow tree s element has no parentElement — its parent is the root — so the walk to the
+  // page goes on through the host, and the pass styles the whole page rather than that element
+  // alone as if it were the document root.
+  for (;;) {
+    const parent = root.parentElement;
+    if (parent !== null) { root = parent; continue; }
+    const up = root.parentNode;
+    if (up instanceof ShadowRoot) { root = up.host; continue; }
+    break;
+  }
   if (dirty.style) {
-    let root: any = el;
-    // A shadow tree s element has no parentElement — its parent is the root — so the walk to the
-    // page goes on through the host, and the pass styles the whole page rather than that element
-    // alone as if it were the document root.
-    for (;;) {
-      const parent = root.parentElement;
-      if (parent !== null) { root = parent; continue; }
-      const up = root.parentNode;
-      if (up instanceof ShadowRoot) { root = up.host; continue; }
-      break;
-    }
     // A detached tree isn't the page's, so reading it leaves the page's own style work pending;
     // clearing the flag here would skip it and paint stale styles. The flag goes before the
     // pass, so a request made during it (a moved inherited animation value) stays.
     if (root === document.documentElement) dirty.style = false;
     computeStyles(root, null);
+    return;
   }
+  // A write on a detached box moved nothing in the page, so no pass is pending for it (see
+  // invalidateStyleOf); the read still has to resolve what the box was given, which the write
+  // marked on the box itself.
+  if (!el.isConnected && writtenWhileDetached(el)) computeStyles(root, null);
+}
+
+/** Whether a write on `el` or on an ancestor of it, in a tree outside the document, is waiting for
+ *  a style pass (see invalidateStyleOf). The read computes the tree's outermost element, which
+ *  resolves every box under it. */
+function writtenWhileDetached(el: Node): boolean {
+  for (let n: any = el; n !== null; n = n.parentNode) {
+    if (n.styleStale) return true;
+    if (n.parentNode === null) break;
+  }
+  return false;
 }
 
 /** The PE_* kind a getComputedStyle pseudo argument names, or PE_NONE. */

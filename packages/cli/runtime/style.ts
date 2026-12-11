@@ -2455,6 +2455,8 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
   // Any value this pass writes can change a font run, so the remembered one is dropped here
   // rather than compared property by property on every font lookup.
   el.featValid = false;
+  // The node is being computed, so a write made while it was detached has been resolved.
+  el.styleStale = false;
   styleGen++;
   // Every value below can change a used display or spacing, so what this node remembered from
   // its previous pass is dropped. Other nodes keep theirs.
