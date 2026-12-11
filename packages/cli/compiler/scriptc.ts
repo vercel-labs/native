@@ -13,7 +13,7 @@ import { installedPackage, nodeModulesDirs } from "./installed.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
-const PLACEHOLDER_BYTES = 4096;
+export const PLACEHOLDER_BYTES = 4096;
 
 export function findScriptc(): string {
   // A path named outright wins: it is how a checkout of the compiler itself, or a build of it in a

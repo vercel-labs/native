@@ -418,8 +418,11 @@ static void blur_axis(uint8_t *px, int w, int h, double sigma, int horizontal) {
   free(div);
 }
 
-static void blur_buf(Buf *b, double sigmaX, double sigmaY) {
+/** Blurs `b` along each axis, offering the host's blur first: a host that answers non-zero for
+ *  the pair has done both axes (or the equivalent), and the portable kernel stays for the rest. */
+static void blur_buf(Buf *b, double sigmaX, double sigmaY, SvgFilterBlur blur, void *ctx) {
   if (!b->px) return;
+  if (blur != NULL && blur(ctx, b->px, b->w, b->h, sigmaX, sigmaY)) return;
   blur_axis(b->px, b->w, b->h, sigmaX, 1);
   blur_axis(b->px, b->w, b->h, sigmaY, 0);
 }
@@ -576,13 +579,13 @@ static void merge_buf(const Buf *const *ins, int count, Buf *out) {
 
 /** feDropShadow: the input's alpha, blurred and offset, tinted, drawn under the input. */
 static void drop_shadow(const Buf *in, Buf *out, double dx, double dy, double sx, double sy,
-                        const double *rgba) {
+                        const double *rgba, SvgFilterBlur blur, void *ctx) {
   int w = out->w, h = out->h;
   Buf shadow = buf_new(w, h);
   if (!shadow.px) return;
   size_t n = (size_t)w * (size_t)h;
   for (size_t i = 0; i < n; i++) shadow.px[i * 4 + 3] = in->px[i * 4 + 3];
-  blur_buf(&shadow, sx, sy);
+  blur_buf(&shadow, sx, sy, blur, ctx);
   Buf moved = buf_new(w, h);
   if (!moved.px) {
     buf_free(&shadow);
@@ -609,7 +612,8 @@ static void drop_shadow(const Buf *in, Buf *out, double dx, double dy, double sx
 
 // --- The chain ---------------------------------------------------------------
 
-void svg_filter_apply(uint8_t *rgba, int w, int h, const char *def, size_t n, int linear) {
+static void svg_filter_run(uint8_t *rgba, int w, int h, const char *def, size_t n, int linear,
+                           SvgFilterBlur blur, void *ctx) {
   if (!rgba || w <= 0 || h <= 0) return;
   char *text = (char *)malloc(n + 1);
   if (!text) return;
@@ -661,7 +665,7 @@ void svg_filter_apply(uint8_t *rgba, int w, int h, const char *def, size_t n, in
       in1 = idx == -1 ? &source : idx == -2 ? &alpha : idx == -3 ? &clear
         : (idx >= 0 && idx < count ? &results[idx] : &clear);
       memcpy(out.px, in1->px, (size_t)w * (size_t)h * 4);
-      blur_buf(&out, sx, sy);
+      blur_buf(&out, sx, sy, blur, ctx);
     } else if (kind == 'o') {
       double dx = snum(&p), dy = snum(&p);
       int idx = (int)snum(&p);
@@ -718,7 +722,7 @@ void svg_filter_apply(uint8_t *rgba, int w, int h, const char *def, size_t n, in
       int idx = (int)snum(&p);
       in1 = idx == -1 ? &source : idx == -2 ? &alpha : idx == -3 ? &clear
         : (idx >= 0 && idx < count ? &results[idx] : &clear);
-      drop_shadow(in1, &out, dx, dy, sx, sy, c);
+      drop_shadow(in1, &out, dx, dy, sx, sy, c, blur, ctx);
     } else {
       // An operation this build doesn't know: leave the pixels transparent.
       skip_to_end(&p);
@@ -743,4 +747,13 @@ void svg_filter_apply(uint8_t *rgba, int w, int h, const char *def, size_t n, in
   buf_free(&clear);
   from_working(rgba, w, h, linear);
   free(text);
+}
+
+void svg_filter_apply(uint8_t *rgba, int w, int h, const char *def, size_t n, int linear) {
+  svg_filter_run(rgba, w, h, def, n, linear, NULL, NULL);
+}
+
+void svg_filter_apply_with_blur(uint8_t *rgba, int w, int h, const char *def, size_t n, int linear,
+                                SvgFilterBlur blur, void *ctx) {
+  svg_filter_run(rgba, w, h, def, n, linear, blur, ctx);
 }
