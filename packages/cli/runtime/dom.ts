@@ -14010,7 +14010,9 @@ export class HTMLInputElement extends HTMLElement {
   }
   set placeholder(v: string) {
     this.setAttribute("placeholder", v);
-    invalidatePaint();
+    // The field draws its own placeholder (or not): its box repaints, not the page — and a field
+    // that isn't in the document paints nothing at all.
+    if (this.isConnected) markPaintDirty(this);
   }
   get type(): string {
     // type is an ASCII case-insensitive enumerated attribute: type="PASSWORD" is the password
@@ -14020,7 +14022,9 @@ export class HTMLInputElement extends HTMLElement {
   }
   set type(v: string) {
     this.setAttribute("type", v);
-    invalidatePaint();
+    // The field's own box changes what it draws (a checkbox, bullets, date segments), so its box
+    // repaints rather than the page, and a field not in the document paints nothing.
+    if (this.isConnected) markPaintDirty(this);
   }
   get name(): string {
     const v = this.getAttribute("name");
