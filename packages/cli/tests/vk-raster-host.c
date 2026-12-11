@@ -48,7 +48,9 @@ int main(int argc, char **argv) {
   }
 
   // Frame three: text inside an inherited overflow clip. The text is a fallback raster, and that
-  // raster must be cut by the clip: the line starts at x=4 but the clip begins at x=12.
+  // raster must be cut by the clip: the line starts at x=4 but the clip begins at x=12. (The
+  // intersection of several inherited clips is covered by linux-host-open's raster probe, since a
+  // multi-clip chunk takes a layer shape the scene walk declines.)
   host_begin(0x203040ffu);
   host_clip_push(1, 0, 12, 2, 14, 12, 0);
   const uint8_t clipped[] = "Cl";

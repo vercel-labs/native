@@ -767,6 +767,23 @@ static void tex_set_layout(VkBackend *b, int tex, VkImageLayout layout) {
 // ---------------------------------------------------------------------------
 // CompBackendVTable
 
+/** Clears a freshly made texture to transparent black, so a sampler never reads uninitialized
+ *  device memory where nothing was uploaded. */
+static void clear_texture(VkBackend *b, VkImage image, VkImageLayout *layout) {
+  begin_once(b, b->upload_cmd);
+  image_barrier(b, b->upload_cmd, image, *layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+  VkClearColorValue zero;
+  memset(&zero, 0, sizeof(zero));
+  VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  b->CmdClearColorImage(b->upload_cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1,
+                        &range);
+  image_barrier(b, b->upload_cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  b->EndCommandBuffer(b->upload_cmd);
+  submit_and_wait(b, b->upload_cmd);
+  *layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+}
+
 static int vk_tex_create(CompBackend *backend, int w, int h) {
   VkBackend *b = (VkBackend *)backend->impl;
   if (w <= 0 || h <= 0 || b->tex_count >= VK_MAX_TEXTURES) return -1;
@@ -776,6 +793,7 @@ static int vk_tex_create(CompBackend *backend, int w, int h) {
   size_t off;
   VkImageLayout layout;
   if (!create_image(b, w, h, &image, &view, &mem, &off, &layout)) return -1;
+  clear_texture(b, image, &layout);
   int id = b->tex_count++;
   VkTex *t = &b->tex[id];
   memset(t, 0, sizeof(*t));
@@ -793,6 +811,10 @@ static void vk_tex_upload(CompBackend *backend, int tex, CompRect dst,
   VkBackend *b = (VkBackend *)backend->impl;
   int i = tex_index(b, tex);
   if (i < 0 || pixels == NULL || dst.w <= 0 || dst.h <= 0) return;
+  // The source rows are addressed from the destination rect's origin; a negative origin or a
+  // stride narrower than a row would read outside the caller's buffer and copy whatever is there
+  // into the texture (and so into a snapshot). Bound the upload to the pixels it names.
+  if (dst.x < 0 || dst.y < 0 || stride < dst.w * 4) return;
   VkTex *t = &b->tex[i];
   int x0 = dst.x < 0 ? 0 : dst.x;
   int y0 = dst.y < 0 ? 0 : dst.y;

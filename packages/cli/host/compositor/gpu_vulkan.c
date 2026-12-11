@@ -92,8 +92,11 @@ static int quad_rect(const GpuScene *scene, const GpuQuad *q, CompRect *out, Com
     // would move the fill and drop its edge coverage, so that frame replays instead.
     double edge[4] = {cx0, cy0, cx1, cy1};
     for (int i = 0; i < 4; i++) {
-      double r = (double)(int)(edge[i] + (edge[i] < 0 ? -0.5 : 0.5));
-      if (edge[i] - r > 0.02 || r - edge[i] > 0.02) return QUAD_UNSUPPORTED;
+      // The scene snaps device-space clips to whole pixels, so an integral value passes exactly.
+      // Anything else -- even a thousandth of a pixel -- would be truncated, moving the fill, so
+      // the frame replays instead.
+      double r = (double)(long long)edge[i];
+      if (edge[i] != r) return QUAD_UNSUPPORTED;
     }
   }
   double x0 = ex[0] > cx0 ? ex[0] : cx0;
@@ -181,8 +184,7 @@ static int encode_image(GpuVulkan *g, const GpuScene *scene, const GpuImage *im)
     if (c->curve0_mode != GPU_CLIP_CURVE_NONE || c->curve1_mode != GPU_CLIP_CURVE_NONE) return 0;
     double edge[4] = {c->rect[0], c->rect[1], c->rect[2], c->rect[3]};
     for (int i = 0; i < 4; i++) {
-      double r = (double)(int)(edge[i] + (edge[i] < 0 ? -0.5 : 0.5));
-      if (edge[i] - r > 0.02 || r - edge[i] > 0.02) return 0;
+      if (edge[i] != (double)(long long)edge[i]) return 0;
     }
     clip_rect.x = (int)(c->rect[0] + 0.5);
     clip_rect.y = (int)(c->rect[1] + 0.5);

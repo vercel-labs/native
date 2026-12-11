@@ -9570,11 +9570,14 @@ static cairo_surface_t *linux_gpu_raster_chunk(const CompWalkChunk *c, double sc
     // The chunk's clips are device-space rects: the replay draws under the page matrix, so they
     // go on first, exactly as the compositor's own chunk raster does. Without them an inherited
     // overflow clip would paint past its edge.
+    // Each clip intersects what is already on the context. Adding every rect to one path and
+    // clipping once would take their union under the nonzero rule, which lets content spill out
+    // of the inner clip.
     for (int k = 0; k < c->clip_count; k++) {
       const CompWalkClip *cl = &c->clips[k];
       cairo_rectangle(cr, cl->x, cl->y, cl->w, cl->h);
+      cairo_clip(cr);
     }
-    if (c->clip_count > 0) cairo_clip(cr);
     cairo_set_matrix(cr, &cm);
     double saved_scale = g_scale;
     g_scale = fabs(cm.xx) > 0 ? fabs(cm.xx) : scale;
@@ -9817,6 +9820,41 @@ static int linux_gpu_snapshot(unsigned char **out, double scale, int pw, int ph,
 }
 
 
+#ifdef NATIVE_WINDOW_TEST
+/** The fallback raster's ink box for one text run under two inherited device clips. The test
+ *  asserts the ink starts at the intersection's inner edge, not at the union's. */
+int32_t host_test_gpu_raster_clip_box(int *ox, int *oy, int *ow, int *oh) {
+  host_begin(0x00000000u);
+  const uint8_t text[] = "Wild wide line";
+  host_text(text, sizeof(text) - 1, 4, 4, 12, 10, 400, 0xffffffffu, 0, 0, 0, 0);
+  CompWalkChunk c;
+  memset(&c, 0, sizeof(c));
+  c.list_id = -1;
+  c.first = 0;
+  c.count = 1;
+  c.alpha = 1.0f;
+  c.m = comp_matrix_identity();
+  c.clip_count = 2;
+  c.clips[0].x = 4;
+  c.clips[0].y = 0;
+  c.clips[0].w = 28;
+  c.clips[0].h = 24;
+  c.clips[1].x = 14;
+  c.clips[1].y = 0;
+  c.clips[1].w = 10;
+  c.clips[1].h = 24;
+  int x = 0, y = 0, w = 0, h = 0;
+  cairo_surface_t *crop = linux_gpu_raster_chunk(&c, 1.0, 32, 24, &x, &y, &w, &h);
+  if (crop == NULL) return 0;
+  cairo_surface_destroy(crop);
+  if (ox != NULL) *ox = x;
+  if (oy != NULL) *oy = y;
+  if (ow != NULL) *ow = w;
+  if (oh != NULL) *oh = h;
+  return 1;
+}
+#endif
+
 #else
 // A build without Vulkan headers has no GPU rasterizer: every snapshot is the Cairo picture, as
 // it was before the renderer existed.
@@ -9829,6 +9867,15 @@ static int linux_gpu_snapshot(unsigned char **out, double scale, int pw, int ph,
   if (out != NULL) *out = NULL;
   return 0;
 }
+#ifdef NATIVE_WINDOW_TEST
+int32_t host_test_gpu_raster_clip_box(int *ox, int *oy, int *ow, int *oh) {
+  (void)ox;
+  (void)oy;
+  (void)ow;
+  (void)oh;
+  return 0;
+}
+#endif
 #endif
 
 int32_t host_snapshot_composited(const uint8_t *path, size_t path_len, double width, double height, double scale) {
