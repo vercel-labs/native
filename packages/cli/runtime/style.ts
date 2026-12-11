@@ -772,6 +772,43 @@ function dynIndex(): void {
   }
 }
 
+/** Which rules can generate a box: they set `content`, as a compiled value, a text one, or `all`.
+ *  Rebuilt when another page's table set replaces the ids (see ruleHasContent). */
+let ruleContentFor: number[][] | null = null;
+let ruleContentFlags: Uint8Array | null = null;
+
+/**
+ * Whether a rule can generate a ::before or ::after box. A rule that doesn't set `content` only
+ * styles a box another rule generates, so an element whose matching rules all lack it needs no
+ * box at all: Tailwind's preflight writes `*, ::before, ::after { box-sizing: border-box }` on
+ * every element, which used to give each one two empty generated children.
+ */
+function ruleHasContent(r: number): boolean {
+  if (ruleContentFor !== tables.ruleDecls) {
+    ruleContentFor = tables.ruleDecls;
+    const flags = new Uint8Array(tables.ruleDecls.length);
+    for (let i = 0; i < tables.ruleDecls.length; i++) {
+      const d = tables.ruleDecls[i];
+      for (let k = 0; k + 2 < d.length; k += 3) {
+        if (d[k] === P.P_CONTENT) { flags[i] = 1; break; }
+        // A declaration kept as text: `content: var(--x)`, or `all`, which reaches every property.
+        if (d[k] < 0) {
+          const prop = tables.textDeclProps[-1 - d[k]];
+          if (prop === "content" || prop === "all") { flags[i] = 1; break; }
+        }
+      }
+    }
+    ruleContentFlags = flags;
+  }
+  return ruleContentFlags![r] === 1;
+}
+
+/** Whether one of the rules of a generated box could give it content, and so needs a box. */
+function anyHasContent(rules: readonly number[]): boolean {
+  for (let i = 0; i < rules.length; i++) if (ruleHasContent(rules[i])) return true;
+  return false;
+}
+
 /** Adds a table index to this element's candidates once, however many of its classes name it. */
 function addCandidate(i: number): void {
   if (dynSeen[i] === dynStamp) return;
@@ -834,10 +871,19 @@ function resolveDynamicRules(el: Element): void {
   }
   el.rules = rules;
   el.sensitiveStates = states;
-  el.setPseudoRules(P.PE_BEFORE, before);
-  el.setPseudoRules(P.PE_AFTER, after);
-  el.setPseudoRules(P.PE_PLACEHOLDER, placeholder);
-  for (const [pseudo, list] of carriers) el.setCarrierRules(pseudo, list);
+  // A ::before or ::after box exists only when a matching rule gives it content: the rules that
+  // only style it (preflight's box-sizing, a border) apply when another rule generates it, and
+  // the box is made then, since a class change re-resolves these rules. An element that already
+  // has the box keeps its rules, so a rule whose content stops matching takes it away again.
+  if (el.beforePseudo !== null || (before.length > 0 && anyHasContent(before))) el.setPseudoRules(P.PE_BEFORE, before);
+  if (el.afterPseudo !== null || (after.length > 0 && anyHasContent(after))) el.setPseudoRules(P.PE_AFTER, after);
+  // ::placeholder exists on form fields only; Chrome gives no other element one.
+  if (el.localName === "input" || el.localName === "textarea") el.setPseudoRules(P.PE_PLACEHOLDER, placeholder);
+  for (const [pseudo, list] of carriers) {
+    // A ::backdrop belongs to the top layer: an element outside it has none.
+    if (pseudo === P.PE_BACKDROP && !isInTopLayer(el)) continue;
+    el.setCarrierRules(pseudo, list);
+  }
   // A marker box is made only when the element turns out to be a list item, so its rules wait.
   el.markerRules = marker;
   if (el.markerPseudo !== null) el.markerPseudo.rules = marker;
@@ -2415,6 +2461,8 @@ function syncCarriers(el: Element): void {
       const pseudo = rulePseudo(r);
       if (pseudo === P.PE_NONE || pseudo === P.PE_MARKER || pseudo === P.PE_BEFORE ||
         pseudo === P.PE_AFTER || pseudo === P.PE_PLACEHOLDER) continue;
+      // An element outside the top layer has no ::backdrop, whatever its rules say.
+      if (pseudo === P.PE_BACKDROP && !isInTopLayer(el)) continue;
       let list = lists.get(pseudo);
       if (list === undefined) {
         list = [];
@@ -2426,6 +2474,10 @@ function syncCarriers(el: Element): void {
   }
   carrierRuleIndex();
   const take = (i: number): void => {
+    // A ::backdrop rule reaches only an element in the top layer (a modal <dialog>, an open
+    // popover, a fullscreen element); entering it restyles the element, so the carrier is made
+    // on the next pass.
+    if (tables.dynPseudo[i] === P.PE_BACKDROP && !isInTopLayer(el)) return;
     const id = tables.dynIds[i];
     if (id !== "" && !idFits(el, id)) return;
     const r = tables.dynRules[i];
@@ -2442,6 +2494,30 @@ function syncCarriers(el: Element): void {
 export function computeStyles(el: Node, parent: Node | null): void {
   const prepass = computeStyleCore(el, parent);
   styleDescendants(el, parent, prepass);
+}
+
+/**
+ * The style of a pseudo-element that has no box, computed on demand for getComputedStyle(). The
+ * boxes the cascade makes are those a rule gives content to (see resolveDynamicRules); a script
+ * may still read the style of a ::before that none generates, and the spec cascades its rules
+ * anyway. The box is built from the rules that would reach it and styled against the element,
+ * but never inserted: a read must not add children to the page.
+ */
+export function computePseudoStyle(el: Element, kind: number): Element | null {
+  if (kind === P.PE_MARKER) return null;
+  // A ::backdrop exists only while its element is in the top layer.
+  if (kind === P.PE_BACKDROP && !isInTopLayer(el)) return null;
+  const rules: number[] = [];
+  for (const r of el.rules) {
+    if (rulePseudo(r) === kind && !ruleStandsDown(r)) rules.push(r);
+  }
+  if (el.dynamic) {
+    for (const r of dynamicPseudoRules(el, kind)) if (rules.indexOf(r) < 0) rules.push(r);
+  }
+  const box = newElementFor(P.PSEUDO_TAGS[kind], "", "", rules, 0, false) as Element;
+  box.pseudoOrigin = el;
+  computeStyleCore(box, el);
+  return box;
 }
 
 /**
