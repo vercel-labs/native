@@ -4,9 +4,10 @@
 //   npm test
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
 import { inflateSync } from "node:zlib";
 
 interface Image {
@@ -72,7 +73,8 @@ function decodePng(path: string): Image {
 // m  an axis whose value comes from var(), the custom property's own value winning
 const PAGE = `<!doctype html>
 <html><head><meta name="native-window" content="width=400, height=820"><style>
-body { margin: 0; font-size: 40px; color: black; font-family: system-ui; }
+@font-face { font-family: Fixture; src: url("fixture.ttf"); }
+body { margin: 0; font-size: 40px; color: black; font-family: Fixture; }
 div { width: 400px; height: 60px; line-height: 50px; }
 #a { }
 #b { font-variation-settings: "wght" 700; }
@@ -126,6 +128,8 @@ function check(name: string, ok: boolean, detail = ""): void {
 }
 
 const dir = mkdtempSync(join(tmpdir(), "native-variations-"));
+const FONT = fileURLToPath(new URL("./fonts/NotoSans-Variable-Subset.ttf", import.meta.url));
+copyFileSync(FONT, join(dir, "fixture.ttf"));
 writeFileSync(join(dir, "index.html"), PAGE);
 writeFileSync(join(dir, "app.ts"), SCRIPT);
 const exe = join(dir, "app");
@@ -143,36 +147,6 @@ for (const line of r.stdout.split("\n")) {
   if (m) logged[m[1]] = m[2];
 }
 const width = (id: string): number => Number(logged["s" + id + "w"]);
-
-// The axis checks measure a face that has axes, and the face is the one the host draws for
-// system-ui. The host maps that name itself — to Arial through fontconfig on Linux, to the system
-// font on macOS — so asking fontconfig for "system-ui" asks a different question (and on macOS
-// there is no fontconfig to ask). Ask for the face the host would draw.
-function systemUiFaceFile(): string {
-  if (process.platform === "darwin") return "/System/Library/Fonts/SFNS.ttf";
-  if (process.platform !== "linux") return "";
-  const match = spawnSync("fc-match", ["--format=%{file}", "Arial"], { encoding: "utf8" });
-  return match.status === 0 && typeof match.stdout === "string" ? match.stdout.trim() : "";
-}
-
-const faceFile = systemUiFaceFile();
-const faceName = faceFile.slice(faceFile.lastIndexOf("/") + 1);
-let variableFace = false;
-if (faceFile !== "" && existsSync(faceFile)) {
-  try {
-    variableFace = readFileSync(faceFile).includes(Buffer.from("fvar"));
-  } catch {
-    variableFace = false;
-  }
-}
-
-function checkAxis(name: string, ok: boolean, detail = ""): void {
-  if (!variableFace) {
-    console.log(`ok   ${name} (skipped: the system-ui face ${faceName === "" ? "could not be found" : faceName + " has no axes"})`);
-    return;
-  }
-  check(name, ok, detail);
-}
 
 // The snapshot is taken at the display's backing scale, so one CSS pixel is `scale` image pixels.
 const scale = img.w / 400;
@@ -197,24 +171,15 @@ function row(id: string): { right: number; count: number } {
 const plain = width("a");
 const heavy = width("b");
 
-// The guard has to agree with what the page drew: a face it calls static must not move with the
-// axes. If one does, the guard measured a different face from the one the host drew, and a skip
-// would hide a real result.
-if (!variableFace) {
-  check("a face with no axes draws one width at every value",
-    Math.abs(heavy - plain) < 0.5 && Math.abs(width("f") - plain) < 0.5 && Math.abs(width("c") - plain) < 0.5,
-    `"wght" 700 is ${heavy}px, "wght" 100 is ${width("f")}px, "wdth" 80 is ${width("c")}px, the default ${plain}px`);
-}
-
-checkAxis("an axis above the default widens the text",
+check("an axis above the default widens the text",
   heavy > plain + 20, `"wght" 700 is ${heavy}px wide, the default ${plain}px`);
-checkAxis("a heavier value still widens it further",
+check("a heavier value still widens it further",
   width("d") > heavy + 5, `"wght" 900 is ${width("d")}px, "wght" 700 ${heavy}px`);
-checkAxis("a weight below the default narrows the text",
+check("a weight below the default narrows the text",
   width("f") < plain - 10, `"wght" 100 is ${width("f")}px, the default ${plain}px`);
-checkAxis("a narrower width axis narrows the text",
+check("a narrower width axis narrows the text",
   width("c") < plain - 20, `"wdth" 80 is ${width("c")}px, the default ${plain}px`);
-checkAxis("two axes at once take both of them",
+check("two axes at once take both of them",
   width("e") < heavy - 10 && width("e") > width("c") + 10,
   `both axes ${width("e")}px, the weight alone ${heavy}px, the width alone ${width("c")}px`);
 check("the last value a tag gets is the one that counts",
@@ -228,10 +193,10 @@ check("a value that isn't a number leaves the value alone",
 check("font-variation-settings: normal leaves the font as it comes",
   Math.abs(width("j") - plain) < 0.5 && logged.vj === "normal", `${width("j")}px, ${logged.vj}`);
 
-checkAxis("the axes are painted, not only measured",
+check("the axes are painted, not only measured",
   row("b").count > row("a").count && row("d").count > row("b").count,
   `${row("a").count} pixels plain, ${row("b").count} at 700, ${row("d").count} at 900`);
-checkAxis("the narrower axis ends the line sooner on the page too",
+check("the narrower axis ends the line sooner on the page too",
   row("c").right < row("a").right - 20,
   `the narrow row ends at ${row("c").right.toFixed(1)}px, the plain one at ${row("a").right.toFixed(1)}px`);
 
@@ -246,9 +211,9 @@ check("an axis list with no declaration computes to normal",
 check("a signed number computes without its sign",
   logged.vk === '"wght" 700', logged.vk);
 
-checkAxis("an axis whose value comes from var() takes the fallback",
+check("an axis whose value comes from var() takes the fallback",
   Math.abs(width("l") - heavy) < 0.5, `${width("l")}px against ${heavy}px`);
-checkAxis("an axis whose value comes from var() takes the custom property's value",
+check("an axis whose value comes from var() takes the custom property's value",
   Math.abs(width("m") - width("d")) < 0.5, `${width("m")}px against ${width("d")}px`);
 check("the substituted axes compute to the values they name",
   logged.vl === '"wght" 700' && logged.vm === '"wght" 900', `${logged.vl} | ${logged.vm}`);

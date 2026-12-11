@@ -81,14 +81,15 @@ if (r.status !== 0) throw new Error(`render failed\n${r.stderr}`);
 const line = (r.stdout + r.stderr).split("\n").find((l) => l.startsWith("OUT ")) ?? "";
 const got = line.replace(/^OUT /, "");
 const field = (name: string): string => {
-  // The first field has no "|" in front of it; every other one does, and the boundary keeps
-  // "t1" from matching inside "xt1".
-  const at = got.indexOf("|" + name + "=");
-  const start = at >= 0 ? at + name.length + 2
-    : got.startsWith(name + "=") ? name.length + 1 : -1;
-  if (start < 0) return "";
-  const end = got.indexOf("|", start);
-  return got.slice(start, end < 0 ? got.length : end);
+  // The first field of the line has no "|" in front of it; searching a copy that has one makes
+  // every key readable, t0 included. The search and the slice both use that copy, so their
+  // offsets agree.
+  const prefixed = "|" + got;
+  const at = prefixed.indexOf("|" + name + "=");
+  if (at < 0) return "";
+  const start = at + name.length + 2;
+  const end = prefixed.indexOf("|", start);
+  return prefixed.slice(start, end < 0 ? prefixed.length : end);
 };
 const values = ["", "#ffffff", "#FFFFFF", "#0F0F0F", "#fff", "fffffff", "#gggggg", "foobar",
   " #ffffff ", "crimson", "transparent", "inherit", "currentColor", "rgb(1,1,1)",

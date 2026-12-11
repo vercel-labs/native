@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <setjmp.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -21,7 +22,13 @@
 #include <strings.h>
 #include "svg-filter.h"
 #include "premultiply.h"
+#include "linux_window.h"
+#include "compositor/backend.h"
+#include "compositor/vulkan.h"
+#include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/select.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -219,6 +226,10 @@ typedef struct {
   uint16_t num_glyphs, num_hmetrics;
   uint32_t hmtx_off, hmtx_len;
   uint32_t cmap_off, cmap_len;
+  /** The cmap cannot be trusted: a format 12/13 subtable's group count runs past the table (or
+   *  its own declared length), so the face maps nothing rather than reading past it, as OTS
+   *  makes Chrome reject such a font's cmap. */
+  int cmap_untrusted;
   int family;          // the family id minus FF_CUSTOM (3)
   double weight_lo, weight_hi;
   int italic;
@@ -299,6 +310,26 @@ static const uint8_t *find_table(const Face *f, const char tag[4], uint32_t *out
   return NULL;
 }
 
+/** Whether a cmap's format 12/13 subtables can be trusted: each one's group array has to fit
+ *  inside the subtable's own length and the cmap table. A count that overflows either is what a
+ *  sanitizer rejects, and Chrome draws those characters as the missing glyph. */
+static int cmap_trusted(const uint8_t *cmap, uint32_t len) {
+  if (len < 4) return 0;
+  uint32_t count = be16(cmap + 2);
+  for (uint32_t i = 0; i < count; i++) {
+    if (4 + (uint64_t)i * 8 + 8 > len) return 0;
+    uint32_t off = be32(cmap + 4 + i * 8 + 4);
+    if ((uint64_t)off + 16 > len) continue;
+    uint16_t fmt = be16(cmap + off);
+    if (fmt != 12 && fmt != 13) continue;
+    uint32_t sub_len = be32(cmap + off + 4);
+    uint32_t groups = be32(cmap + off + 12);
+    uint64_t need = 16 + (uint64_t)groups * 12;
+    if (sub_len < need || (uint64_t)off + need > len) return 0;
+  }
+  return 1;
+}
+
 /** Reads a face's metric tables through FreeType. A WOFF or WOFF2 file keeps its tables in a
  *  compressed container this walk can't see into, and FreeType hands the same tables back from
  *  it, so a face the page names from one is measured and drawn like a plain font file's. */
@@ -324,6 +355,18 @@ static void load_face_via_ft(Face *f) {
     f->x_height = FT_Load_Sfnt_Table(ft, FT_MAKE_TAG('O', 'S', '/', '2'), 0, os2, &os2_len) == 0 &&
       os2_len >= 88 && be16(os2) >= 2 ? be16s(os2 + 86) : f->ascent * 0.55;
     if (f->upem != 0 && f->num_hmetrics != 0) f->loaded = 1;
+    // The container's tables are compressed: FreeType hands back the original cmap it
+    // decompressed, and that is the table a sanitizer reads.
+    FT_ULong cmap_len = 0;
+    if (FT_Load_Sfnt_Table(ft, FT_MAKE_TAG('c', 'm', 'a', 'p'), 0, NULL, &cmap_len) == 0 &&
+        cmap_len > 0 && cmap_len <= (1u << 24)) {
+      uint8_t *cmap = (uint8_t *)malloc((size_t)cmap_len);
+      if (cmap != NULL) {
+        if (FT_Load_Sfnt_Table(ft, FT_MAKE_TAG('c', 'm', 'a', 'p'), 0, cmap, &cmap_len) == 0 &&
+            !cmap_trusted(cmap, (uint32_t)cmap_len)) f->cmap_untrusted = 1;
+        free(cmap);
+      }
+    }
   }
   FT_Done_Face(ft);
 }
@@ -355,7 +398,10 @@ static void load_face(Face *f, const uint8_t *path, size_t n) {
   f->x_height = os2 && os2_len >= 88 && be16(os2) >= 2 ? be16s(os2 + 86) : f->ascent * 0.55;
   if (!f->upem || !f->num_hmetrics) return;
   const uint8_t *cmap = find_table(f, "cmap", &f->cmap_len);
-  if (cmap) f->cmap_off = (uint32_t)(cmap - f->data);
+  if (cmap) {
+    f->cmap_off = (uint32_t)(cmap - f->data);
+    if (!cmap_trusted(cmap, f->cmap_len)) f->cmap_untrusted = 1;
+  }
   f->loaded = 1;
 }
 
@@ -707,6 +753,13 @@ static Face *resolve_face(double weight) {
   double w = 400;
   int italic = 0;
   split_weight(weight, &family, &w, &italic);
+  // A generic family (system-ui, monospace, serif…) is a face the host draws itself, so a list
+  // that starts with one draws it whatever it names after: only a family with no face of its own
+  // walks the rest of the list. The macOS host resolves the same list this way.
+  if (family < FF_CUSTOM) {
+    Face *base = system_face(family, w, italic);
+    if (base != NULL && base->loaded) return base;
+  }
   // A family with no face of its own falls to the next one the list names, in order, and only
   // the end of the list falls to the standard font.
   FeatureRun *run = run_for_weight(weight);
@@ -983,6 +1036,35 @@ static ShapedRun *shaped_run_store(const uint8_t *text, size_t n, double size, d
   return NULL;
 }
 
+/** Shapes a run whose face's cmap cannot be trusted: every character is the missing glyph, with
+ *  the advance the face gives glyph 0, as Chrome draws a font whose cmap its sanitizer rejected.
+ *  Letter and word spacing are added after each character, as shape_text adds them. */
+static double shape_untrusted(const uint8_t *s, size_t n, double size, Face *face, double letter,
+                              double word, double origin, shape_cb cb, void *ctx) {
+  FT_Face ft = face_ft(face);
+  if (!ft) return -1;
+  double upem = (double)(face->upem ? face->upem : 1000);
+  // Glyph 0's advance, which every face has and a container's compressed hmtx can still give:
+  // FreeType reads it in font units.
+  double advance = 0.6 * upem;
+  if (FT_Load_Glyph(ft, 0, FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING) == 0 && ft->glyph != NULL) {
+    advance = (double)ft->glyph->metrics.horiAdvance;
+  } else if (face->hmtx_len >= 2) {
+    advance = (double)be16(face->data + face->hmtx_off);
+  }
+  advance = advance * size / upem;
+  double pen = origin;
+  size_t i = 0;
+  while (i < n) {
+    uint32_t cp;
+    if (!utf8_next(s, n, &i, &cp)) break;
+    if (cb) cb(ctx, face, ft, 0, pen, 0, advance);
+    pen += advance + letter;
+    if (cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\f') pen += word;
+  }
+  return pen - origin;
+}
+
 /**
  * Shapes a run with HarfBuzz and walks its glyphs in logical order, calling `cb` for each at the
  * pen position it draws at, with the distance its baseline sits above the run's own. The kerning
@@ -992,6 +1074,10 @@ static ShapedRun *shaped_run_store(const uint8_t *text, size_t n, double size, d
  */
 static double shape_text(const uint8_t *s, size_t n, double size, double weight, double letter,
                          double word, double origin, shape_cb cb, void *ctx) {
+  Face *untrusted = resolve_face(weight);
+  if (untrusted != NULL && untrusted->cmap_untrusted) {
+    return shape_untrusted(s, n, size, untrusted, letter, word, origin, cb, ctx);
+  }
   uint64_t hash = shaped_hash(s, n, size, weight, letter, word);
   ShapedRun *cached = shaped_run_find(s, n, size, weight, letter, word, hash);
   if (cached) {
@@ -1106,6 +1192,21 @@ double host_measure_text(const uint8_t *s, size_t n, double size, double weight,
     w += model_advance(weight, cp, size);
   }
   return w + letter * chars + word * spaces;
+}
+
+/** The font's average character width at this size, from its OS/2 xAvgCharWidth, or 0 when the
+ *  table has no usable value (a text field sizes its columns in it, as a browser does). */
+double host_font_avg_char_width(double size, double weight) {
+  Face *face = resolve_face(weight);
+  if (face) {
+    FT_Face ft = face_ft(face);
+    if (ft) {
+      TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(ft, ft_sfnt_os2);
+      if (os2 && os2->version != 0xFFFF && os2->xAvgCharWidth != 0 && face->upem > 0)
+        return (double)os2->xAvgCharWidth * size / face->upem;
+    }
+  }
+  return 0;
 }
 
 double host_font_ascent(double size, double weight) {
@@ -1725,6 +1826,16 @@ static int ax_take_action(void);
 /** Publishes the application on the accessibility bus, with no page under it until one is asked for. */
 static void ax_connect(void);
 
+/** Joins the pipe to the window that opened this one, when this run is an opened window. */
+static void connect_parent(void);
+/** Drains the messages from the opener and the windows this one opened into the event queue. */
+static void pump_messages(void);
+static int take_message(void);
+/** Reports a window this one opened that has exited, as EV_WINDOWCLOSED. */
+static int check_children(void);
+/** Waits for something to arrive on the message pipes, or for `timeout` to pass. */
+static void wait_for_messages(double timeout);
+
 static double g_view_w = 0, g_view_h = 0;
 /** The window's own size, which its frame reports; the view fills it here. */
 static double g_win_w = 0, g_win_h = 0;
@@ -1757,14 +1868,120 @@ static void ax_set_title(const uint8_t *title, size_t title_len) {
   g_ax_title[len] = '\0';
 }
 
+// ---------------------------------------------------------------------------
+// The native window, when the run has a display. The layer owns the Wayland surface and input;
+// these callbacks put its events into the host's own queue and state, the same ones a headless
+// step drives.
+
+static void queue_event(int32_t ev);
+
+static LinuxWindow *g_linux_window = NULL;
+static void presenter_open(void);
+static void presenter_resize(double width, double height);
+static void presenter_destroy(void);
+static int32_t g_key = 13; // KEY_OTHER
+static int32_t g_repeat = 0;
+static char g_key_text[256];
+static int32_t g_compose_phase = -1;
+static char g_compose_text[512];
+
+static void linux_window_event_cb(void *ctx, int32_t ev) {
+  (void)ctx;
+  queue_event(ev);
+}
+
+static void linux_window_pointer_cb(void *ctx, double x, double y, double dx, double dy,
+                                    int clicks, int mods) {
+  (void)ctx;
+  g_ex = x;
+  g_ey = y;
+  g_dx = dx;
+  g_dy = dy;
+  g_clicks = clicks;
+  g_mods = mods;
+}
+
+static void linux_window_key_cb(void *ctx, int32_t key, int mods, int repeat, const char *utf8) {
+  (void)ctx;
+  g_key = key;
+  g_mods = mods;
+  g_repeat = repeat;
+  snprintf(g_key_text, sizeof(g_key_text), "%s", utf8 != NULL ? utf8 : "");
+}
+
+static void linux_window_composition_cb(void *ctx, int phase, const char *utf8) {
+  (void)ctx;
+  g_compose_phase = phase;
+  snprintf(g_compose_text, sizeof(g_compose_text), "%s", utf8 != NULL ? utf8 : "");
+}
+
+static void linux_window_focus_cb(void *ctx, int focused) {
+  (void)ctx;
+  (void)focused;
+}
+
+static int32_t g_fullscreen;          // the state the compositor last confirmed
+static int32_t g_fullscreen_requested; // the state the app last asked for
+static void linux_window_fullscreen_cb(void *ctx, int fullscreen) {
+  (void)ctx;
+  // A configure both reports the state and settles any pending request.
+  g_fullscreen = fullscreen != 0;
+  g_fullscreen_requested = g_fullscreen;
+  queue_event(LINUX_EV_FULLSCREEN);
+}
+
+static void linux_window_resize_cb(void *ctx, double width, double height) {
+  (void)ctx;
+  g_view_w = width;
+  g_view_h = height;
+  g_win_w = width;
+  g_win_h = height;
+  presenter_resize(width, height);
+  queue_event(LINUX_EV_RESIZE);
+}
+
+/** A window opens only when the run has a display and is not a headless step/snapshot run. */
+static int linux_window_should_open(void) {
+  if (getenv("NATIVE_STEPS") != NULL || getenv("NATIVE_SNAPSHOT") != NULL ||
+      getenv("NATIVE_HEADLESS") != NULL) {
+    return 0;
+  }
+  // Either server opens a window: Wayland when its socket is there, X11 when only DISPLAY is.
+  // The window layer's dispatcher picks between them and falls back if the first fails.
+  return linux_window_kind(0, getenv("WAYLAND_DISPLAY"), getenv("DISPLAY")) != LINUX_WINDOW_NONE;
+}
+
 void host_open(double width, double height, const uint8_t *title, size_t title_len) {
+  // A window this one opened is gone: writing to its message pipe must not end this process.
+  signal(SIGPIPE, SIG_IGN);
   if (title_len >= sizeof(g_title)) title_len = sizeof(g_title) - 1;
   memcpy(g_title, title, title_len);
   g_title[title_len] = '\0';
   const char *id = getenv("NATIVE_WINDOW_ID");
   if (id != NULL) g_win_id = (int32_t)strtol(id, NULL, 10);
+  if (id != NULL && id[0] != '\0') {
+    // This process is a window another one opened: it ends when that window ends, even if the
+    // window had no chance to end it itself.
+    prctl(PR_SET_PDEATHSIG, SIGTERM);
+    if (getppid() == 1) _exit(0);
+  }
+  connect_parent();
   g_view_w = g_win_w = clamp_content(width, g_min_w, g_max_w);
   g_view_h = g_win_h = clamp_content(height, g_min_h, g_max_h);
+  if (linux_window_should_open()) {
+    LinuxWindowHost host = {
+      NULL, linux_window_event_cb, linux_window_pointer_cb, linux_window_key_cb,
+      linux_window_composition_cb, linux_window_focus_cb, linux_window_resize_cb,
+      linux_window_fullscreen_cb,
+    };
+    g_linux_window = linux_window_open(g_view_w, g_view_h, title, title_len, &host);
+    if (g_linux_window != NULL) {
+      // The compositor's first configure is the window's real logical size.
+      g_view_w = g_win_w = linux_window_width(g_linux_window);
+      g_view_h = g_win_h = linux_window_height(g_linux_window);
+      presenter_open();
+    }
+  }
   ax_set_title(title, title_len);
   // The application joins the accessibility bus now, so a client can find it before the page is
   // built; its one child, the document, arrives when a client first asks for the tree.
@@ -1776,6 +1993,7 @@ void host_set_title(const uint8_t *title, size_t title_len) {
   memcpy(g_title, title, title_len);
   g_title[title_len] = '\0';
   ax_set_title(title, title_len);
+  if (g_linux_window != NULL) linux_window_set_title(g_linux_window, title, title_len);
 }
 
 /** The events a host delivers, numbered as runtime/host.ts numbers them. */
@@ -1796,10 +2014,14 @@ static int32_t take_event(void);
 
 /** The display's refresh period in milliseconds. A headless host has no display link to ask, so
  *  it answers the rate a display would: sixty frames a second. */
-double host_refresh_interval(void) { return 1000.0 / 60.0; }
+double host_refresh_interval(void) {
+  return g_linux_window != NULL ? linux_window_refresh_interval(g_linux_window) : 1000.0 / 60.0;
+}
 
 /** How long until the display's next refresh in milliseconds; 0 when nothing displays. */
-double host_until_refresh(void) { return 0; }
+double host_until_refresh(void) {
+  return g_linux_window != NULL ? linux_window_until_refresh(g_linux_window) : 0;
+}
 
 /** No display link here: the runtime's timer paces frames. */
 int32_t host_gl_window(void) { return 0; }
@@ -1808,18 +2030,35 @@ int32_t host_gl_window(void) { return 0; }
  *  this runs inside a modal loop, where pumping would take input the loop still needs. */
 int32_t host_next_event(void) {
   if (ax_take_action()) return EV_AXACTION;
+  pump_messages();
+  if (take_message()) return EV_MESSAGE;
+  if (check_children()) return EV_WINDOWCLOSED;
   return take_event();
 }
 
 int32_t host_poll(double timeout, void (*tick)(void)) {
-  (void)timeout;
-  // A headless host has no window and so no modal loop to run frames from: it never ticks.
-  (void)tick;
+  // With a window, its display fd is what the host waits on; the tick runs while waiting so a
+  // frame can be drawn without the page's input arriving first. A headless host has no window
+  // and so no modal loop: it never ticks.
+  if (g_linux_window != NULL) linux_window_poll(g_linux_window, timeout, tick);
+  else (void)tick;
   // Whatever assistive clients asked for arrives on the bus: an event, or an action on a node.
   if (g_ax_bus != NULL) dbus_connection_read_write_dispatch(g_ax_bus, 0);
   // A client's action goes to the runtime first, one per poll, in the order it came.
   if (ax_take_action()) return EV_AXACTION;
-  return take_event();
+  pump_messages();
+  if (take_message()) return EV_MESSAGE;
+  if (check_children()) return EV_WINDOWCLOSED;
+  int32_t ev = take_event();
+  if (ev != EV_NONE) return ev;
+  if (timeout > 0) {
+    wait_for_messages(timeout);
+    pump_messages();
+    if (take_message()) return EV_MESSAGE;
+    if (check_children()) return EV_WINDOWCLOSED;
+    return take_event();
+  }
+  return EV_NONE;
 }
 double host_view_width(void) { return g_view_w; }
 double host_view_height(void) { return g_view_h; }
@@ -1829,17 +2068,34 @@ double host_event_dx(void) { return g_dx; }
 double host_event_dy(void) { return g_dy; }
 int32_t host_event_phase(void) { return 0; }
 int32_t host_event_clicks(void) { return g_clicks; }
-int32_t host_event_key(void) { return 13; }
+int32_t host_event_key(void) { return g_key; }
 int32_t host_event_mods(void) { return g_mods; }
-/** No key here repeats: the host has no keyboard, and a headless step says repeat itself. */
-int32_t host_event_repeat(void) { return 0; }
-void host_event_text(void *receive) { (void)receive; }
-/* There is no window and no input method here, so a composition never starts: a headless run
- * drives one with its compose, commit and cancelcompose steps instead. */
-int32_t host_composition_phase(void) { return -1; }
-void host_composition_text(void *receive) { (void)receive; }
+/** The window's keyboard reports repeats; a headless step says repeat itself. */
+int32_t host_event_repeat(void) { return g_repeat; }
+void host_event_text(void *receive) {
+  if (receive == NULL) return;
+  void (*cb)(const uint8_t *, size_t) = (void (*)(const uint8_t *, size_t))receive;
+  cb((const uint8_t *)g_key_text, strlen(g_key_text));
+}
+/* A window's input method reports compositions; a headless run drives one with its compose,
+ * commit and cancelcompose steps instead. */
+int32_t host_composition_phase(void) { return g_compose_phase; }
+void host_composition_text(void *receive) {
+  if (receive == NULL) return;
+  void (*cb)(const uint8_t *, size_t) = (void (*)(const uint8_t *, size_t))receive;
+  cb((const uint8_t *)g_compose_text, strlen(g_compose_text));
+}
 void host_composition_rect(double x, double y, double w, double h) { (void)x; (void)y; (void)w; (void)h; }
-void host_target_text(void *receive) { (void)receive; }
+/**
+ * The text fragment the app was opened with, from NATIVE_TARGET_TEXT: the value a URL's
+ * #:~:text= directive carries, which ::target-text paints. An app opened without one says so by
+ * answering nothing.
+ */
+void host_target_text(str_cb cb) {
+  const char *t = getenv("NATIVE_TARGET_TEXT");
+  if (t == NULL || t[0] == '\0') return;
+  cb((const uint8_t *)t, strlen(t));
+}
 void host_set_cursor(int32_t cursor) { (void)cursor; }
 
 static void clear_glyph_paths(void);
@@ -1898,7 +2154,9 @@ int32_t host_media_type(void) {
 
 /** This host has no window, so nothing of it is titlebar. */
 double host_titlebar_area(int32_t which) { (void)which; return 0; }
-void host_window_drag(void) {}
+void host_window_drag(void) {
+  if (g_linux_window != NULL) linux_window_start_drag(g_linux_window);
+}
 
 // ---------------------------------------------------------------------------
 // Menus, windows and the app's lifecycle. There is no menu bar and no desktop here, so the calls
@@ -1908,21 +2166,42 @@ void host_window_drag(void) {}
 
 // The events are numbered with the accessibility ones above, as runtime/host.ts numbers them.
 
-static int32_t g_events[64];
-static int g_event_head = 0, g_event_tail = 0;
+/** The queue keeps each event's payload with its type; see LinuxHostEventQueue. */
+static LinuxHostEventQueue g_events;
 
 static void queue_event(int32_t ev) {
-  int next = (g_event_tail + 1) % 64;
-  if (next == g_event_head) return; // full: the newest event is dropped
-  g_events[g_event_tail] = ev;
-  g_event_tail = next;
+  LinuxHostEvent queued;
+  memset(&queued, 0, sizeof(queued));
+  queued.ev = ev;
+  queued.x = g_ex;
+  queued.y = g_ey;
+  queued.dx = g_dx;
+  queued.dy = g_dy;
+  queued.clicks = g_clicks;
+  queued.mods = g_mods;
+  queued.key = g_key;
+  queued.repeat = g_repeat;
+  queued.compose_phase = g_compose_phase;
+  snprintf(queued.text, sizeof(queued.text), "%s", g_key_text);
+  snprintf(queued.compose_text, sizeof(queued.compose_text), "%s", g_compose_text);
+  linux_host_event_queue_push(&g_events, &queued);
 }
 
 static int32_t take_event(void) {
-  if (g_event_head == g_event_tail) return EV_NONE;
-  int32_t ev = g_events[g_event_head];
-  g_event_head = (g_event_head + 1) % 64;
-  return ev;
+  LinuxHostEvent queued;
+  if (!linux_host_event_queue_pop(&g_events, &queued)) return EV_NONE;
+  g_ex = queued.x;
+  g_ey = queued.y;
+  g_dx = queued.dx;
+  g_dy = queued.dy;
+  g_clicks = queued.clicks;
+  g_mods = queued.mods;
+  g_key = queued.key;
+  g_repeat = queued.repeat;
+  g_compose_phase = queued.compose_phase;
+  snprintf(g_key_text, sizeof(g_key_text), "%s", queued.text);
+  snprintf(g_compose_text, sizeof(g_compose_text), "%s", queued.compose_text);
+  return queued.ev;
 }
 
 /** The window's frame on the screen and whether it is fullscreen or hidden. Headless, a move or a
@@ -1931,29 +2210,288 @@ static double g_win_x = 0, g_win_y = 0;
 static int32_t g_fullscreen = 0;
 static int32_t g_hidden = 0;
 
-/** The windows this one opened, by the name a link's target or window.open gave them. */
+/** A window this one opened: the same executable, at its own address, in its own process. The
+ *  pipes carry messages both ways, so a page reaches its opener and the windows it opened. */
+#define MAX_CHILDREN 16
+
 typedef struct {
   int32_t id;
-  char name[128];
+  pid_t pid;
+  int write_fd; // this process to the child
+  int read_fd;  // the child to this process
   int open;
-} OpenedWindow;
-static OpenedWindow g_opened[32];
-static int g_opened_count = 0;
+  char name[128];
+  char *buf;
+  size_t buf_len, buf_cap;
+} ChildWindow;
+
+static ChildWindow g_children[MAX_CHILDREN];
+static int g_child_count = 0;
+/** The next id a window this one opens gets. The first window is 1, so the first opened one is 2. */
 static int32_t g_next_window = 2;
 static int32_t g_closed_window = 0;
 
-/** The message waiting for the page, with the window it came from. */
+/** The pipes to the window that opened this one: fd 3 carries its messages in, fd 4 ours out. */
+static int g_parent_write = -1, g_parent_read = -1;
+static char *g_parent_buf = NULL;
+static size_t g_parent_len = 0, g_parent_cap = 0;
+/** The window that opened this one, from NATIVE_WINDOW_OPENER: 0 for the app's first window. */
+static int32_t g_opener_id = 0;
+
+/** Messages waiting for the page: the window each came from and its JSON body. */
+#define MAX_MESSAGES 16
+typedef struct {
+  int32_t from;
+  char *data;
+} HostMessage;
+static HostMessage g_messages[MAX_MESSAGES];
+static int g_msg_head = 0, g_msg_tail = 0;
 static int32_t g_message_from = 0;
 static char *g_message_data = NULL;
 
 static void queue_message(int32_t from, const char *data, size_t len) {
+  int next = (g_msg_tail + 1) % MAX_MESSAGES;
+  if (next == g_msg_head) return; // full: the newest message is dropped
+  char *copy = (char *)malloc(len + 1);
+  if (copy == NULL) return;
+  memcpy(copy, data, len);
+  copy[len] = '\0';
+  g_messages[g_msg_tail].from = from;
+  g_messages[g_msg_tail].data = copy;
+  g_msg_tail = next;
+  // host_poll hands a message out itself (see take_message), so nothing is queued here.
+}
+
+/** Joins the pipe the opener handed this process on fds 3 and 4, when there is one. */
+static void connect_parent(void) {
+  const char *opener = getenv("NATIVE_WINDOW_OPENER");
+  g_opener_id = opener != NULL && opener[0] != '\0' ? (int32_t)strtol(opener, NULL, 10) : 0;
+  // A window beyond the app's first numbers the ones it opens in its own range, so an id still
+  // names one window along the whole chain an opener hands messages down.
+  if (g_win_id != 1) g_next_window = g_win_id * 1000 + 2;
+  // Every window starts with the pipe a window that opened it handed over, whether or not it has
+  // an opener: the pipe's end of file says that window is gone, and this one ends with it.
+  if (fcntl(3, F_GETFD) != -1) {
+    g_parent_read = 3;
+    fcntl(3, F_SETFL, fcntl(3, F_GETFL) | O_NONBLOCK);
+  }
+  if (fcntl(4, F_GETFD) != -1) g_parent_write = 4;
+}
+
+/** One line of the wire: the window it is for, the window it is from, and the JSON body. */
+static void write_line(int fd, int32_t to, int32_t from, const char *json) {
+  if (fd < 0) return;
+  size_t need = strlen(json) + 64;
+  char *line = (char *)malloc(need);
+  if (line == NULL) return;
+  int n = snprintf(line, need, "%d\t%d\t%s\n", to, from, json);
+  if (n > 0) {
+    size_t off = 0;
+    while (off < (size_t)n) {
+      ssize_t written = write(fd, line + off, (size_t)n - off);
+      if (written <= 0) break;
+      off += (size_t)written;
+    }
+  }
+  free(line);
+}
+
+/** Hands a message to the window `to`: one this process opened, or one further along the chain
+ *  (the window that opened this one, or a window it can reach). */
+static void route_message(int32_t to, int32_t from, const char *json) {
+  for (int i = 0; i < g_child_count; i++) {
+    if (g_children[i].open && g_children[i].id == to) {
+      write_line(g_children[i].write_fd, to, from, json);
+      return;
+    }
+  }
+  write_line(g_parent_write, to, from, json);
+}
+
+static void handle_message_line(char *line) {
+  char *t1 = strchr(line, '\t');
+  if (t1 == NULL) return;
+  char *t2 = strchr(t1 + 1, '\t');
+  if (t2 == NULL) return;
+  int32_t to = (int32_t)strtol(line, NULL, 10);
+  int32_t from = (int32_t)strtol(t1 + 1, NULL, 10);
+  char *json = t2 + 1;
+  if (to == g_win_id) {
+    queue_message(from, json, strlen(json));
+    return;
+  }
+  route_message(to, from, json);
+}
+
+/** Reads what a pipe holds, hands over its complete lines, and keeps the rest for next time.
+ *  Returns 1 at end of file: no process holds the writing end any more. */
+static int read_pipe(int fd, char **buf, size_t *len, size_t *cap) {
+  if (fd < 0) return 0;
+  int eof = 0;
+  char chunk[4096];
+  for (;;) {
+    ssize_t n = read(fd, chunk, sizeof(chunk));
+    if (n == 0) {
+      eof = 1;
+      break;
+    }
+    if (n < 0) break;
+    while (*len + (size_t)n > *cap) {
+      size_t next = *cap == 0 ? 8192 : *cap * 2;
+      char *grown = (char *)realloc(*buf, next);
+      if (grown == NULL) {
+        *len = 0;
+        *cap = 0;
+        return 0;
+      }
+      *buf = grown;
+      *cap = next;
+    }
+    memcpy(*buf + *len, chunk, (size_t)n);
+    *len += (size_t)n;
+  }
+  size_t start = 0;
+  for (size_t i = 0; i < *len; i++) {
+    if ((*buf)[i] == '\n') {
+      (*buf)[i] = '\0';
+      handle_message_line(*buf + start);
+      start = i + 1;
+    }
+  }
+  if (start > 0) {
+    memmove(*buf, *buf + start, *len - start);
+    *len -= start;
+  }
+  return eof;
+}
+
+static void pump_messages(void) {
+  if (read_pipe(g_parent_read, &g_parent_buf, &g_parent_len, &g_parent_cap)) {
+    // The window that opened this one is gone, so this one ends with it, as the last window of
+    // an app does: the process must not outlive its opener and hold the test's output open.
+    g_parent_read = -1;
+    queue_event(EV_QUIT);
+  }
+  for (int i = 0; i < g_child_count; i++) {
+    if (g_children[i].open) {
+      read_pipe(g_children[i].read_fd, &g_children[i].buf, &g_children[i].buf_len, &g_children[i].buf_cap);
+    }
+  }
+}
+
+/** Takes the next message the page should hear; false when none is waiting. */
+static int take_message(void) {
+  if (g_msg_head == g_msg_tail) return 0;
   free(g_message_data);
-  g_message_data = (char *)malloc(len + 1);
-  if (g_message_data == NULL) return;
-  memcpy(g_message_data, data, len);
-  g_message_data[len] = '\0';
-  g_message_from = from;
-  queue_event(EV_MESSAGE);
+  g_message_data = g_messages[g_msg_head].data;
+  g_message_from = g_messages[g_msg_head].from;
+  g_msg_head = (g_msg_head + 1) % MAX_MESSAGES;
+  return 1;
+}
+
+/** Finds a window this one opened that has exited, and reports it. */
+static int check_children(void) {
+  for (int i = 0; i < g_child_count; i++) {
+    if (!g_children[i].open) continue;
+    int status = 0;
+    pid_t exited = waitpid(g_children[i].pid, &status, WNOHANG);
+    if (exited != g_children[i].pid) continue;
+    g_children[i].open = 0;
+    if (g_children[i].write_fd >= 0) close(g_children[i].write_fd);
+    if (g_children[i].read_fd >= 0) close(g_children[i].read_fd);
+    g_children[i].write_fd = g_children[i].read_fd = -1;
+    g_closed_window = g_children[i].id;
+    return 1;
+  }
+  return 0;
+}
+
+/** Ends the windows this one opened, which are its processes to end. */
+static void close_children(void) {
+  for (int i = 0; i < g_child_count; i++) {
+    if (!g_children[i].open) continue;
+    kill(g_children[i].pid, SIGTERM);
+    g_children[i].open = 0;
+  }
+}
+
+/** Waits for something to arrive on the message pipes, or for `timeout` to pass. */
+static void wait_for_messages(double timeout) {
+  fd_set set;
+  FD_ZERO(&set);
+  int maxfd = -1;
+  if (g_parent_read >= 0) {
+    FD_SET(g_parent_read, &set);
+    if (g_parent_read > maxfd) maxfd = g_parent_read;
+  }
+  for (int i = 0; i < g_child_count; i++) {
+    if (g_children[i].open && g_children[i].read_fd >= 0) {
+      FD_SET(g_children[i].read_fd, &set);
+      if (g_children[i].read_fd > maxfd) maxfd = g_children[i].read_fd;
+    }
+  }
+  struct timeval tv;
+  tv.tv_sec = (time_t)timeout;
+  tv.tv_usec = (suseconds_t)((timeout - (double)tv.tv_sec) * 1e6);
+  if (maxfd < 0) {
+    // No other window to hear from: still let time pass rather than spin this process.
+    select(0, NULL, NULL, NULL, &tv);
+    return;
+  }
+  select(maxfd + 1, &set, NULL, NULL, &tv);
+}
+
+/** The value of `feature` in a window-features string, as HTML tokenizes one: `,` and ASCII
+ *  whitespace separate, a bare name has an empty value, and quotes around a value are dropped.
+ *  Returns 1 when the string names the feature (with `value` filled in), 0 when it does not. */
+static int feature_value(const char *features, size_t len, const char *feature, char *value, size_t cap) {
+  size_t at = 0, key_len = strlen(feature);
+  while (at < len) {
+    while (at < len && (features[at] == ',' || features[at] == '=' || isspace((unsigned char)features[at]))) at++;
+    size_t name_start = at;
+    while (at < len && features[at] != ',' && features[at] != '=' && !isspace((unsigned char)features[at])) at++;
+    size_t name_end = at;
+    while (at < len && isspace((unsigned char)features[at])) at++;
+    size_t n = 0;
+    if (at < len && features[at] == '=') {
+      at++;
+      while (at < len && isspace((unsigned char)features[at])) at++;
+      if (at < len && (features[at] == '"' || features[at] == '\'')) {
+        char quote = features[at++];
+        while (at < len && features[at] != quote && n + 1 < cap) value[n++] = features[at++];
+        if (at < len && features[at] == quote) at++;
+      } else {
+        while (at < len && features[at] != ',' && !isspace((unsigned char)features[at]) && n + 1 < cap) {
+          value[n++] = features[at++];
+        }
+      }
+    }
+    value[n] = '\0';
+    if (name_end - name_start == key_len && strncasecmp(features + name_start, feature, key_len) == 0) return 1;
+    // A comma and ASCII whitespace both separate features ("width=420 noopener"), so the next
+    // one starts where this one ended, not after the next comma.
+  }
+  return 0;
+}
+
+/** Whether a window-features string turns `feature` on, the way HTML parses a boolean feature: an
+ *  empty value, "yes" or "true" is on, and so is any value that parses as a nonzero number. */
+static int feature_enabled(const char *features, size_t len, const char *feature) {
+  char value[64];
+  if (!feature_value(features, len, feature, value, sizeof(value))) return 0;
+  if (value[0] == '\0' || strcasecmp(value, "yes") == 0 || strcasecmp(value, "true") == 0) return 1;
+  char *end = NULL;
+  double number = strtod(value, &end);
+  return end != NULL && *end == '\0' && number != 0;
+}
+
+/** One numeric window feature ("width=420"): the value, or -1 when the string doesn't name it. */
+static double feature_number(const char *features, size_t len, const char *feature) {
+  char value[64];
+  if (!feature_value(features, len, feature, value, sizeof(value)) || value[0] == '\0') return -1;
+  char *end = NULL;
+  double number = strtod(value, &end);
+  return end != NULL && *end == '\0' ? number : -1;
 }
 
 /** The menu spec the host built or showed last, for a run's `menu` step. */
@@ -2017,53 +2555,234 @@ int32_t host_open_external(const uint8_t *url, size_t n) {
   return rc == 0 ? 1 : 0;
 }
 
-/** A window this one opens is recorded rather than started: there is no process to run here, so
- *  the handle reports what a browser's would (its name, that it is open) and messages to it go
- *  nowhere. A name that is already open is focused and answered with its id, as a browser reuses
- *  a named window. */
-int32_t host_window_open(const uint8_t *url, size_t n, const uint8_t *name, size_t name_len,
-                         const uint8_t *features, size_t features_len) {
-  (void)url;
-  (void)n;
-  (void)features;
-  (void)features_len;
-  char wanted[128];
-  copy_name(wanted, sizeof(wanted), name, name_len);
-  if (wanted[0] != '\0') {
-    for (int i = 0; i < g_opened_count; i++) {
-      if (g_opened[i].open && strcmp(g_opened[i].name, wanted) == 0) return g_opened[i].id;
+/** Whether an environment variable belongs to this run and must not reach a window it opens. */
+static int env_private(const char *entry) {
+  static const char *const skip[] = {
+    "NATIVE_STEPS=", "NATIVE_SNAPSHOT=", "NATIVE_SNAPSHOT_COMPOSITED=",
+    "NATIVE_WINDOW_URL=", "NATIVE_WINDOW_NAME=", "NATIVE_WINDOW_ID=", "NATIVE_WINDOW_OPENER=",
+    "NATIVE_WINDOW_OPENER_NAME=", "NATIVE_WINDOW_OPTIONS=", "NATIVE_WINDOW_WIDTH=",
+    "NATIVE_WINDOW_HEIGHT=", "NATIVE_WINDOW_TITLE=", NULL,
+  };
+  for (int i = 0; skip[i] != NULL; i++) {
+    if (strncmp(entry, skip[i], strlen(skip[i])) == 0) return 1;
+  }
+  return 0;
+}
+
+/** Opens a window: the same executable, at its own address, in its own process, talking to this
+ *  one over pipes on fds 3 and 4. The child mounts the page at `route` with the name and opener
+ *  the call gave it, as a browser's new window does. */
+static int32_t spawn_window(const uint8_t *route_raw, size_t route_len, const char *name,
+                            const uint8_t *features, size_t features_len) {
+  char exe[4096];
+  ssize_t got = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+  if (got <= 0) return -1;
+  exe[got] = '\0';
+  int to_child[2], from_child[2];
+  if (pipe(to_child) != 0) return -1;
+  if (pipe(from_child) != 0) {
+    close(to_child[0]);
+    close(to_child[1]);
+    return -1;
+  }
+  // Close-on-exec, so a window this one opens later doesn't inherit these pipes: only the child
+  // reading fd 3 and writing fd 4 keeps them, through the dup2 below.
+  int pipes[4] = { to_child[0], to_child[1], from_child[0], from_child[1] };
+  for (int i = 0; i < 4; i++) {
+    int flags = fcntl(pipes[i], F_GETFD);
+    if (flags >= 0) fcntl(pipes[i], F_SETFD, flags | FD_CLOEXEC);
+  }
+  int32_t child_id = g_next_window++;
+  posix_spawn_file_actions_t actions;
+  posix_spawn_file_actions_init(&actions);
+  // The child reads its messages on fd 3 and writes on fd 4. The pipes' own ends may already be
+  // those numbers, so nothing is closed until both are in place, and a pair that has them
+  // swapped goes through a spare fd. An end already numbered 3 or 4 keeps its close-on-exec bit
+  // (dup2 to the same number is a no-op), so that bit is cleared around the spawn instead.
+  int clear_in = -1, clear_out = -1;
+  if (to_child[0] == 4 && from_child[1] == 3) {
+    posix_spawn_file_actions_adddup2(&actions, from_child[1], 8);
+    posix_spawn_file_actions_adddup2(&actions, to_child[0], 3);
+    posix_spawn_file_actions_adddup2(&actions, 8, 4);
+    posix_spawn_file_actions_addclose(&actions, 8);
+  } else {
+    if (to_child[0] != 3) posix_spawn_file_actions_adddup2(&actions, to_child[0], 3);
+    else {
+      int flags = fcntl(3, F_GETFD);
+      if (flags >= 0) fcntl(3, F_SETFD, flags & ~FD_CLOEXEC);
+      clear_in = 3;
+    }
+    if (from_child[1] != 4) posix_spawn_file_actions_adddup2(&actions, from_child[1], 4);
+    else {
+      int flags = fcntl(4, F_GETFD);
+      if (flags >= 0) fcntl(4, F_SETFD, flags & ~FD_CLOEXEC);
+      clear_out = 4;
     }
   }
-  int32_t id = g_next_window++;
-  if (g_opened_count < (int)(sizeof(g_opened) / sizeof(g_opened[0]))) {
-    g_opened[g_opened_count].id = id;
-    copy_name(g_opened[g_opened_count].name, sizeof(g_opened[0].name), name, name_len);
-    g_opened[g_opened_count].open = 1;
-    g_opened_count++;
+  if (to_child[0] != 3 && to_child[0] != 4) posix_spawn_file_actions_addclose(&actions, to_child[0]);
+  if (to_child[1] != 3 && to_child[1] != 4) posix_spawn_file_actions_addclose(&actions, to_child[1]);
+  if (from_child[0] != 3 && from_child[0] != 4) posix_spawn_file_actions_addclose(&actions, from_child[0]);
+  if (from_child[1] != 3 && from_child[1] != 4) posix_spawn_file_actions_addclose(&actions, from_child[1]);
+
+  char route[4096];
+  size_t rl = route_len < sizeof(route) - 1 ? route_len : sizeof(route) - 1;
+  memcpy(route, route_raw, rl);
+  route[rl] = '\0';
+
+  // The window's own size and position, from the features string, reach the child the way a
+  // windowed run's markup does: width/height as its page size, left/top as its frame origin.
+  char options[256] = "";
+  double width = feature_number((const char *)features, features_len, "width");
+  double height = feature_number((const char *)features, features_len, "height");
+  double left = feature_number((const char *)features, features_len, "left");
+  double top = feature_number((const char *)features, features_len, "top");
+  if (width >= 0) snprintf(options + strlen(options), sizeof(options) - strlen(options), "%swidth=%.0f", options[0] ? ";" : "", width);
+  if (height >= 0) snprintf(options + strlen(options), sizeof(options) - strlen(options), "%sheight=%.0f", options[0] ? ";" : "", height);
+  if (left >= 0) snprintf(options + strlen(options), sizeof(options) - strlen(options), "%sx=%.0f", options[0] ? ";" : "", left);
+  if (top >= 0) snprintf(options + strlen(options), sizeof(options) - strlen(options), "%sy=%.0f", options[0] ? ";" : "", top);
+
+  extern char **environ;
+  size_t count = 0;
+  while (environ != NULL && environ[count] != NULL) count++;
+  char **envp = (char **)calloc(count + 8, sizeof(char *));
+  if (envp == NULL) {
+    posix_spawn_file_actions_destroy(&actions);
+    close(to_child[0]); close(to_child[1]); close(from_child[0]); close(from_child[1]);
+    return -1;
   }
-  return id;
+  size_t at = 0;
+  for (char **e = environ; e != NULL && *e != NULL; e++) {
+    if (env_private(*e)) continue;
+    envp[at++] = strdup(*e);
+  }
+  char buffer[512];
+  snprintf(buffer, sizeof(buffer), "NATIVE_WINDOW_ID=%d", child_id);
+  envp[at++] = strdup(buffer);
+  // A window opened with noopener (noreferrer implies it) has no opener to reach.
+  int opener = !feature_enabled((const char *)features, features_len, "noopener") &&
+               !feature_enabled((const char *)features, features_len, "noreferrer");
+  if (opener) {
+    snprintf(buffer, sizeof(buffer), "NATIVE_WINDOW_OPENER=%d", g_win_id);
+    envp[at++] = strdup(buffer);
+    const char *parent_name = getenv("NATIVE_WINDOW_NAME");
+    if (parent_name != NULL && parent_name[0] != '\0') {
+      char opener_name[256];
+      snprintf(opener_name, sizeof(opener_name), "NATIVE_WINDOW_OPENER_NAME=%s", parent_name);
+      envp[at++] = strdup(opener_name);
+    }
+  }
+  char url_env[4096 + 32];
+  snprintf(url_env, sizeof(url_env), "NATIVE_WINDOW_URL=%s", route);
+  envp[at++] = strdup(url_env);
+  char name_env[128 + 32];
+  snprintf(name_env, sizeof(name_env), "NATIVE_WINDOW_NAME=%s", name);
+  envp[at++] = strdup(name_env);
+  if (options[0] != '\0') {
+    char options_env[256 + 32];
+    snprintf(options_env, sizeof(options_env), "NATIVE_WINDOW_OPTIONS=%s", options);
+    envp[at++] = strdup(options_env);
+  }
+  if (width >= 0) {
+    snprintf(buffer, sizeof(buffer), "NATIVE_WINDOW_WIDTH=%.0f", width);
+    envp[at++] = strdup(buffer);
+  }
+  if (height >= 0) {
+    snprintf(buffer, sizeof(buffer), "NATIVE_WINDOW_HEIGHT=%.0f", height);
+    envp[at++] = strdup(buffer);
+  }
+  envp[at] = NULL;
+
+  char *argv[2];
+  argv[0] = exe;
+  argv[1] = NULL;
+  pid_t pid = 0;
+  int rc = posix_spawn(&pid, exe, &actions, NULL, argv, envp);
+  for (size_t i = 0; i < at; i++) free(envp[i]);
+  free(envp);
+  posix_spawn_file_actions_destroy(&actions);
+  // The child has its copies of the pipe now; this process's own ends close on exec again, so a
+  // window opened later doesn't inherit them.
+  for (int fd = 0; fd < 2; fd++) {
+    int which = fd == 0 ? clear_in : clear_out;
+    if (which < 0) continue;
+    int flags = fcntl(which, F_GETFD);
+    if (flags >= 0) fcntl(which, F_SETFD, flags | FD_CLOEXEC);
+  }
+  close(to_child[0]);
+  close(from_child[1]);
+  if (rc != 0) {
+    close(to_child[1]);
+    close(from_child[0]);
+    return -1;
+  }
+  signal(SIGPIPE, SIG_IGN);
+  static int registered = 0;
+  if (!registered) {
+    registered = 1;
+    atexit(close_children);
+  }
+  fcntl(from_child[0], F_SETFL, fcntl(from_child[0], F_GETFL) | O_NONBLOCK);
+  int slot = g_child_count < MAX_CHILDREN ? g_child_count++ : MAX_CHILDREN - 1;
+  ChildWindow *w = &g_children[slot];
+  memset(w, 0, sizeof(*w));
+  w->id = child_id;
+  w->pid = pid;
+  w->write_fd = to_child[1];
+  w->read_fd = from_child[0];
+  w->open = 1;
+  // A noopener window keeps its name for its own page, but this page can't reach it by name.
+  snprintf(w->name, sizeof(w->name), "%s", opener ? name : "");
+  return child_id;
+}
+
+/** Opens `url` in a new window, or focuses the one already open under `name` and answers with its
+ *  id. No window here but the processes themselves: each opened window is another run of the app. */
+int32_t host_window_open(const uint8_t *url, size_t n, const uint8_t *name, size_t name_len,
+                         const uint8_t *features, size_t features_len) {
+  char wanted[128];
+  copy_name(wanted, sizeof(wanted), name, name_len);
+  // noopener always opens a fresh context, even under a name it is given.
+  int fresh = feature_enabled((const char *)features, features_len, "noopener") ||
+              feature_enabled((const char *)features, features_len, "noreferrer");
+  if (!fresh && wanted[0] != '\0') {
+    for (int i = 0; i < g_child_count; i++) {
+      if (g_children[i].open && strcmp(g_children[i].name, wanted) == 0) return g_children[i].id;
+    }
+  }
+  return spawn_window(url, n, wanted, features, features_len);
 }
 
 int32_t host_window_id(void) { return g_win_id; }
 
 void host_window_close(int32_t id) {
+  if (id == 0 || id == g_win_id) {
+    if (g_linux_window != NULL) {
+      presenter_destroy();
+      linux_window_destroy(g_linux_window);
+      g_linux_window = NULL;
+    }
+  }
   if (id == 0) {
     // Closing this window ends the app when it is the only one, as on the desktop.
     queue_event(EV_QUIT);
     return;
   }
-  for (int i = 0; i < g_opened_count; i++) {
-    if (g_opened[i].id == id && g_opened[i].open) {
-      g_opened[i].open = 0;
-      g_closed_window = id;
-      queue_event(EV_WINDOWCLOSED);
+  for (int i = 0; i < g_child_count; i++) {
+    if (g_children[i].open && g_children[i].id == id) {
+      // The child ends as the red button would end it; its exit arrives as EV_WINDOWCLOSED.
+      kill(g_children[i].pid, SIGTERM);
       return;
     }
   }
 }
 
-void host_window_focus(int32_t id) { (void)id; }
-void host_window_blur(void) {}
+void host_window_focus(int32_t id) {
+  (void)id;
+  if (g_linux_window != NULL) linux_window_focus(g_linux_window, 1);
+}
+void host_window_blur(void) {
+  if (g_linux_window != NULL) linux_window_focus(g_linux_window, 0);
+}
 
 int32_t host_window_closed(void) { return g_closed_window; }
 
@@ -2082,6 +2801,7 @@ void host_window_set_frame(double x, double y, double w, double h) {
     if (wanted != g_win_h) { g_view_h = g_win_h = wanted; resized = 1; }
   }
   if (first) return;
+  if (g_linux_window != NULL && resized) linux_window_set_size(g_linux_window, g_win_w, g_win_h);
   if (moved) queue_event(EV_WINDOWMOVE);
   if (resized) queue_event(EV_RESIZE);
 }
@@ -2092,13 +2812,19 @@ double host_window_frame(int32_t which) {
 
 int32_t host_window_resizable(void) { return g_resizable; }
 
-void host_window_set_resizable(int32_t on) { g_resizable = on != 0; }
+void host_window_set_resizable(int32_t on) {
+  g_resizable = on != 0;
+  if (g_linux_window != NULL) linux_window_set_resizable(g_linux_window, on);
+}
 
 void host_window_set_size_limits(double minW, double minH, double maxW, double maxH) {
   g_min_w = minW > 0 ? minW : 0;
   g_min_h = minH > 0 ? minH : 0;
   g_max_w = maxW > 0 ? maxW : 0;
   g_max_h = maxH > 0 ? maxH : 0;
+  if (g_linux_window != NULL) {
+    linux_window_set_size_limits(g_linux_window, g_min_w, g_min_h, g_max_w, g_max_h);
+  }
 }
 
 double host_window_size_limit(int32_t which) {
@@ -2106,7 +2832,13 @@ double host_window_size_limit(int32_t which) {
 }
 
 void host_window_fullscreen(int32_t on) {
-  if ((on != 0) == (g_fullscreen != 0)) return;
+  // The guard is the pending request, not the confirmed state: leaving fullscreen before the
+  // enter request's configure arrives must still reach the compositor.
+  if (!linux_window_fullscreen_request(&g_fullscreen_requested, on)) return;
+  if (g_linux_window != NULL) {
+    linux_window_set_fullscreen(g_linux_window, on);
+    return;
+  }
   g_fullscreen = on != 0;
   queue_event(EV_FULLSCREEN);
 }
@@ -2117,18 +2849,29 @@ int32_t host_window_hidden(void) { return g_hidden; }
 void host_window_set_hidden(int32_t hidden) {
   if ((hidden != 0) == (g_hidden != 0)) return;
   g_hidden = hidden != 0;
-  queue_event(EV_VISIBILITY);
+  if (g_linux_window != NULL) linux_window_set_hidden(g_linux_window, hidden);
+  else queue_event(EV_VISIBILITY);
 }
 
-void host_window_minimize(void) {}
-void host_window_zoom(void) {}
+void host_window_minimize(void) {
+  if (g_linux_window != NULL) linux_window_minimize(g_linux_window);
+}
+void host_window_zoom(void) {
+  if (g_linux_window != NULL) linux_window_zoom(g_linux_window);
+}
 
 void host_title(window_text_cb cb) { cb((const uint8_t *)g_title, strlen(g_title)); }
 
-/** A message to a window this one opened has no receiver here; one to the opener arrives when a
- *  run names it. A headless run delivers a window's message with a `message` step. */
+/** Sends `data` to the window `target`: one this one opened, or the window that opened it (and
+ *  through it, any window that one can reach). A message to this window is delivered at once. */
 void host_post_message(int32_t target, const uint8_t *data, size_t n) {
-  if (target == g_win_id) queue_message(g_win_id, (const char *)data, n);
+  char *json = (char *)malloc(n + 1);
+  if (json == NULL) return;
+  memcpy(json, data, n);
+  json[n] = '\0';
+  if (target == g_win_id) queue_message(g_win_id, json, n);
+  else route_message(target, g_win_id, json);
+  free(json);
 }
 
 int32_t host_message_source(void) { return g_message_from; }
@@ -2693,9 +3436,26 @@ static void clipboard_store(const uint8_t *text, size_t text_len, const uint8_t 
 // A copy replaces the clipboard's contents, as putting a string on the pasteboard does.
 void host_clipboard_write(const uint8_t *text, size_t text_len, const uint8_t *html, size_t html_len) {
   clipboard_store(text, text_len, html, html_len);
+  if (g_linux_window != NULL) {
+    // The desktop's own selection, too: another app pastes what this window copied.
+    char *plain = (char *)malloc(text_len + 1);
+    if (plain != NULL) {
+      memcpy(plain, text, text_len);
+      plain[text_len] = '\0';
+      linux_window_clipboard_write(g_linux_window, plain);
+      free(plain);
+    }
+  }
 }
 
-void host_clipboard_read(const uint8_t *format, size_t n, str_cb cb) {
+// The selection's text arrives through the window's event loop: a paste's read is a pipe whose
+// owner may be another program, so the host never waits on it inline. The runtime starts a read,
+// polls its state every frame and takes the value when it lands (host_clipboard_read_*); the
+// synchronous host_clipboard_read below drives the same state machine for callers that need the
+// value inside their call, such as the text/html format the paste event carries.
+
+/** Reads the format from the file clipboard, or answers "" when it holds none. */
+static void clipboard_read_file(const uint8_t *format, size_t n, str_cb cb) {
   char path[4200];
   if (clipboard_path_for((const char *)format, n, path, sizeof(path)) == NULL) { cb((const uint8_t *)"", 0); return; }
   size_t len = 0;
@@ -2703,6 +3463,65 @@ void host_clipboard_read(const uint8_t *format, size_t n, str_cb cb) {
   if (data == NULL) { cb((const uint8_t *)"", 0); return; }
   cb(data, len);
   free(data);
+}
+
+/** Whether a window selection can serve this format. Only text is offered on Wayland. */
+static int clipboard_window_serves(const uint8_t *format, size_t n) {
+  return g_linux_window != NULL && n == 10 && memcmp(format, "text/plain", 10) == 0;
+}
+
+/** Starts a deferred read of the window's selection. Answers 1 when the read is in flight (its
+ *  state is then polled with host_clipboard_read_status), 0 when there is no selection to read
+ *  and the caller should read the file clipboard. Never blocks on the owner. */
+int32_t host_clipboard_read_start(const uint8_t *format, size_t n) {
+  if (!clipboard_window_serves(format, n)) return 0;
+  return linux_window_clipboard_read_begin(g_linux_window) ? 1 : 0;
+}
+
+/** LINUX_CLIPBOARD_*: IDLE, PENDING, READY or FAILED. */
+int32_t host_clipboard_read_status(void) {
+  return g_linux_window != NULL ? linux_window_clipboard_read_status(g_linux_window)
+                                : LINUX_CLIPBOARD_IDLE;
+}
+
+/** Hands over the ready value ("" when the read failed) and leaves the read idle. */
+void host_clipboard_read_value(str_cb cb) {
+  size_t len = 0;
+  char *text = g_linux_window != NULL ? linux_window_clipboard_read_take(g_linux_window, &len) : NULL;
+  if (text != NULL) {
+    cb((const uint8_t *)text, len);
+    free(text);
+    return;
+  }
+  cb((const uint8_t *)"", 0);
+}
+
+void host_clipboard_read_cancel(void) {
+  if (g_linux_window != NULL) linux_window_clipboard_read_cancel(g_linux_window);
+}
+
+void host_clipboard_read(const uint8_t *format, size_t n, str_cb cb) {
+  if (clipboard_window_serves(format, n) && linux_window_clipboard_read_begin(g_linux_window)) {
+    // Drive the window's event loop until the read lands; its own deadline bounds the wait, so an
+    // owner that never answers cannot hold the caller past that.
+    for (int i = 0; i < 400; i++) {
+      if (linux_window_clipboard_read_status(g_linux_window) != LINUX_CLIPBOARD_PENDING) break;
+      if (linux_window_poll(g_linux_window, 5, NULL) < 0) break;
+    }
+    if (linux_window_clipboard_read_status(g_linux_window) == LINUX_CLIPBOARD_READY) {
+      size_t len = 0;
+      char *text = linux_window_clipboard_read_take(g_linux_window, &len);
+      if (text != NULL) {
+        cb((const uint8_t *)text, len);
+        free(text);
+      } else {
+        cb((const uint8_t *)"", 0);
+      }
+      return;
+    }
+    linux_window_clipboard_read_cancel(g_linux_window);
+  }
+  clipboard_read_file(format, n, cb);
 }
 
 int32_t host_drop_file_count(void) { return 0; }
@@ -2935,7 +3754,9 @@ void host_bundle_dir(dir_cb cb) {
   cb((const uint8_t *)dir, strlen(dir));
 }
 
-double host_backing_scale(void) { return 1; }
+double host_backing_scale(void) {
+  return g_linux_window != NULL ? linux_window_backing_scale(g_linux_window) : 1;
+}
 
 /** The Linux host draws at one device pixel per CSS px, with or without a window. */
 double host_display_scale(void) { return 1; }
@@ -3143,15 +3964,32 @@ static cairo_surface_t *g_pic;
 static int g_pic_damaged;
 /** Device pixels per CSS px the retained picture is kept at: a headless snapshot's scale. */
 static const double PICTURE_SCALE = 2.0;
-static void picture_keep_full(double width, double height);
-static void picture_patch_damaged(double width, double height);
+static void picture_keep_full(cairo_surface_t **slot, int *damaged, double scale, double width,
+                              double height);
+static void picture_patch_damaged(cairo_surface_t **slot, int *damaged, double scale, double width,
+                                  double height);
 static int picture_ready(void);
+/** The window's picture, at the compositor's backing scale: what the Vulkan presenter shows. NULL
+ *  when the run has no window or no presenter. */
+static cairo_surface_t *g_win_pic;
+static int g_win_pic_damaged;
+/** The window's Vulkan presenter (compositor/vulkan.h), NULL when the window has none. */
+static CompBackend *g_vk_presenter;
+static void window_present_full(double width, double height);
+static void window_present_region(double width, double height);
+static void window_present_damage(double width, double height);
 
 /** The headless host has no window: presenting keeps the verification's previous frame and the
  *  picture a later damaged frame patches over. */
 void host_present(double width, double height) {
+  // With a window and a presenter the window's picture is the retained picture: one replay a
+  // frame, not two, and the damage state the runtime reads is that picture's.
+  if (g_vk_presenter != NULL) {
+    window_present_full(width, height);
+    return;
+  }
   if (verify_enabled()) verify_capture_full(width, height);
-  picture_keep_full(width, height);
+  picture_keep_full(&g_pic, &g_pic_damaged, PICTURE_SCALE, width, height);
 }
 
 /** The headless host has no compositor, but it keeps the picture of its last full frame, so a
@@ -3167,8 +4005,12 @@ void host_present_region(const uint8_t *rects, size_t n, double width, double he
   // A frame that follows a damaged one holds only that damage's commands: replacing the picture
   // with them would blank everything outside the damage. Composing them over the picture keeps
   // it whole, and carries the edits the frame made to those commands.
-  if (g_pic_damaged) picture_patch_damaged(width, height);
-  else picture_keep_full(width, height);
+  if (g_vk_presenter != NULL) {
+    window_present_region(width, height);
+    return;
+  }
+  if (g_pic_damaged) picture_patch_damaged(&g_pic, &g_pic_damaged, PICTURE_SCALE, width, height);
+  else picture_keep_full(&g_pic, &g_pic_damaged, PICTURE_SCALE, width, height);
 }
 
 /** Composes a damaged list over the picture the last full frame left, so the next snapshot shows
@@ -3176,7 +4018,11 @@ void host_present_region(const uint8_t *rects, size_t n, double width, double he
 void host_present_damage(const uint8_t *rects, size_t n, double width, double height) {
   (void)rects;
   (void)n;
-  picture_patch_damaged(width, height);
+  if (g_vk_presenter != NULL) {
+    window_present_damage(width, height);
+    return;
+  }
+  picture_patch_damaged(&g_pic, &g_pic_damaged, PICTURE_SCALE, width, height);
 }
 
 /** The number of layers the last frame recorded. */
@@ -4335,11 +5181,40 @@ static void draw_surface_part(cairo_t *cr, cairo_surface_t *surf, double x, doub
   Box r = snapped_rect(x, y, w, h);
   if (!(r.w > 0) || !(r.h > 0) || !(sw > 0) || !(sh > 0)) return;
   double rx = r.w / sw, ry = r.h / sh;
-  cairo_pattern_t *pat = cairo_pattern_create_for_surface(surf);
+  // The pattern is the source rectangle alone, not the whole picture: the filter kernel at the
+  // rectangle's edge then clamps to that edge instead of reading the pixels beside it, which for
+  // a border image would be the neighbouring slice. Two cases keep the whole picture instead: a
+  // rectangle that is the whole picture (every edge is then the surface's own), and a rectangle
+  // too thin to be a surface of its own (a 1x1 picture under a 100% slice), whose subsurface has
+  // no extent to sample and would read as nothing.
+  cairo_surface_t *part = NULL;
+  if (cairo_surface_get_type(surf) == CAIRO_SURFACE_TYPE_IMAGE) {
+    const int iw = cairo_image_surface_get_width(surf);
+    const int ih = cairo_image_surface_get_height(surf);
+    // A rectangle that is the whole picture (a 1x1 picture under a 100% slice) has no edge of
+    // its own to clamp to: the surface's own edges already do. A rectangle with no whole pixel
+    // in it cannot be a subsurface and keeps the same path.
+    const int whole = sx <= 0 && sy <= 0 && sw >= iw && sh >= ih;
+    if (!whole && sw >= 1 && sh >= 1) {
+      cairo_surface_t *sub = cairo_surface_create_for_rectangle(surf, sx, sy, sw, sh);
+      if (sub != NULL) {
+        if (cairo_surface_status(sub) == CAIRO_STATUS_SUCCESS) part = sub;
+        else cairo_surface_destroy(sub);
+      }
+    }
+  }
+  const int wholePattern = part == NULL;
+  if (wholePattern) {
+    part = surf;
+    cairo_surface_reference(part);
+  }
+  double ox = wholePattern ? sx : 0;
+  double oy = wholePattern ? sy : 0;
+  cairo_pattern_t *pat = cairo_pattern_create_for_surface(part);
   cairo_matrix_t m;
   m.xx = 1 / rx; m.yy = 1 / ry; m.xy = 0; m.yx = 0;
-  m.x0 = sx - r.x / rx;
-  m.y0 = sy - r.y / ry;
+  m.x0 = ox - r.x / rx;
+  m.y0 = oy - r.y / ry;
   cairo_pattern_set_matrix(pat, &m);
   cairo_pattern_set_filter(pat, smooth ? CAIRO_FILTER_GOOD : CAIRO_FILTER_NEAREST);
   // A scaled image's filter kernel reaches past the edge texels; a browser clamps them, so the
@@ -4353,6 +5228,7 @@ static void draw_surface_part(cairo_t *cr, cairo_surface_t *surf, double x, doub
   cairo_paint_with_alpha(cr, alpha);
   cairo_restore(cr);
   cairo_pattern_destroy(pat);
+  cairo_surface_destroy(part);
 }
 
 
@@ -4843,6 +5719,8 @@ typedef struct {
   int saved[1024];
   int depth;
   int transforms;
+  /** CMD_CLIP_* states open (the root scroll transform is not a clip). */
+  int clips;
 } Replay;
 
 static size_t replay_effect(Replay *r, size_t i);
@@ -5773,6 +6651,58 @@ static void set_fill_alpha(cairo_t *cr, uint32_t c, double alpha) {
 static void canvas_paint(cairo_t *cr, const Cmd *c);
 
 /**
+ * Composites a square translucent fill itself instead of leaving it to Cairo. Cairo turns the
+ * source into 8-bit premultiplied before blending, so 125 at alpha 38 becomes floor(18.63)=18 and
+ * over white lands on 235 where Chrome rounds 125*38/255 + 255*217/255 to 236. Blend the target's
+ * bytes with that one rounding. Only a whole-pixel, unclipped, unrotated rectangle on the context's
+ * own opaque target qualifies; opaque fills, clips, groups, masks, rounded corners and fractional
+ * edges keep Cairo's path. The target is premultiplied BGRA, so the usual over formula is the
+ * premultiplied one and stays correct if the target is a transparent layer.
+ */
+static int blend_translucent_rect(Replay *r, Box b, uint32_t color) {
+  if (r->cr == NULL || r->surface == NULL || b.w <= 0 || b.h <= 0) return 0;
+  if (cairo_get_group_target(r->cr) != r->surface) return 0;
+  if (cairo_image_surface_get_format(r->surface) != CAIRO_FORMAT_ARGB32) return 0;
+  cairo_matrix_t m;
+  cairo_get_matrix(r->cr, &m);
+  if (!axis_aligned(&m)) return 0;
+  double x0 = b.x, y0 = b.y, x1 = b.x + b.w, y1 = b.y + b.h;
+  cairo_user_to_device(r->cr, &x0, &y0);
+  cairo_user_to_device(r->cr, &x1, &y1);
+  if (x1 < x0) { double t = x0; x0 = x1; x1 = t; }
+  if (y1 < y0) { double t = y0; y0 = y1; y1 = t; }
+  if (fabs(x0 - round(x0)) > 1e-6 || fabs(y0 - round(y0)) > 1e-6 ||
+      fabs(x1 - round(x1)) > 1e-6 || fabs(y1 - round(y1)) > 1e-6) return 0;
+  int left = (int)round(x0), top = (int)round(y0);
+  int right = (int)round(x1), bottom = (int)round(y1);
+  if (left < 0) left = 0;
+  if (top < 0) top = 0;
+  if (right > cairo_image_surface_get_width(r->surface)) right = cairo_image_surface_get_width(r->surface);
+  if (bottom > cairo_image_surface_get_height(r->surface)) bottom = cairo_image_surface_get_height(r->surface);
+  if (right <= left || bottom <= top) return 1;
+  ensure_channels();
+  cairo_surface_flush(r->surface);
+  unsigned char *data = cairo_image_surface_get_data(r->surface);
+  if (data == NULL) return 0;
+  const size_t stride = (size_t)cairo_image_surface_get_stride(r->surface);
+  const unsigned a = color & 255u, ia = 255u - a;
+  const unsigned sr = (color >> 24) & 255u, sg = (color >> 16) & 255u, sb = (color >> 8) & 255u;
+  const int R = g_ch_r, G = g_ch_g, B = g_ch_b, A = g_ch_a;
+  for (int y = top; y < bottom; y++) {
+    unsigned char *row = data + (size_t)y * stride;
+    for (int x = left; x < right; x++) {
+      unsigned char *px = row + (size_t)x * 4;
+      px[R] = (unsigned char)((sr * a + px[R] * ia + 127u) / 255u);
+      px[G] = (unsigned char)((sg * a + px[G] * ia + 127u) / 255u);
+      px[B] = (unsigned char)((sb * a + px[B] * ia + 127u) / 255u);
+      px[A] = (unsigned char)((a * 255u + px[A] * ia + 127u) / 255u);
+    }
+  }
+  cairo_surface_mark_dirty_rectangle(r->surface, left, top, right - left, bottom - top);
+  return 1;
+}
+
+/**
  * Replays the list from `i` into the replay's target, stopping at the command that closes the
  * layer this range belongs to. Returns the index of that command, or the end of the list.
  */
@@ -5813,6 +6743,11 @@ static size_t replay_range(Replay *r, size_t i) {
       continue;
     }
     if (c->kind == CMD_FILL) {
+      const uint32_t alpha = c->color & 255u;
+      if (c->radius <= 0 && alpha > 0 && alpha < 255 && r->clips == 0) {
+        Box b = snapped_for_ctm(cr, c->x, c->y, c->w, c->h, r->transforms > 0);
+        if (blend_translucent_rect(r, b, c->color)) continue;
+      }
       set_fill(cr, c->color);
       if (c->radius > 0) {
         Box b = snapped_for_ctm(cr, c->x, c->y, c->w, c->h, r->transforms > 0);
@@ -5843,7 +6778,7 @@ static size_t replay_range(Replay *r, size_t i) {
       paint_inset_shadow(r, c);
     } else if (c->kind == CMD_CLIP_ELLIPSE) {
       cairo_save(cr);
-      if (r->depth < 1024) r->saved[r->depth++] = 0;
+      if (r->depth < 1024) { r->saved[r->depth++] = 2; r->clips++; }
       cairo_new_path(cr);
       if (c->p2 > 0 && c->p3 > 0) {
         cairo_save(cr);
@@ -5859,7 +6794,7 @@ static size_t replay_range(Replay *r, size_t i) {
       }
     } else if (c->kind == CMD_CLIP_SHAPE) {
       cairo_save(cr);
-      if (r->depth < 1024) r->saved[r->depth++] = 0;
+      if (r->depth < 1024) { r->saved[r->depth++] = 2; r->clips++; }
       cairo_new_path(cr);
       poly_path(cr, c->text, 0, 0);
       cairo_set_fill_rule(cr, c->p0 != 0 ? CAIRO_FILL_RULE_EVEN_ODD : CAIRO_FILL_RULE_WINDING);
@@ -5867,7 +6802,7 @@ static size_t replay_range(Replay *r, size_t i) {
       cairo_set_fill_rule(cr, CAIRO_FILL_RULE_WINDING);
     } else if (c->kind == CMD_CLIP_ROUND) {
       cairo_save(cr);
-      if (r->depth < 1024) r->saved[r->depth++] = 0;
+      if (r->depth < 1024) { r->saved[r->depth++] = 2; r->clips++; }
       cairo_new_path(cr);
       round_path(cr, c->x, c->y, c->w, c->h, c->r);
       cairo_clip(cr);
@@ -5944,13 +6879,13 @@ static size_t replay_range(Replay *r, size_t i) {
       cairo_fill(cr);
     } else if (c->kind == CMD_CLIP_POLY) {
       cairo_save(cr);
-      if (r->depth < 1024) r->saved[r->depth++] = 0;
+      if (r->depth < 1024) { r->saved[r->depth++] = 2; r->clips++; }
       cairo_new_path(cr);
       poly_path(cr, c->text, r->transforms > 0, 1);
       cairo_clip(cr);
     } else if (c->kind == CMD_CLIP) {
       cairo_save(cr);
-      if (r->depth < 1024) r->saved[r->depth++] = 0;
+      if (r->depth < 1024) { r->saved[r->depth++] = 2; r->clips++; }
       // Clips without a radius are snapped along with the fills they contain: a clip edge that
       // falls mid-pixel would otherwise let the antialiased remainder of a rounded fill through.
       Box clip = c->radius > 0 ? (Box){c->x, c->y, c->w, c->h}
@@ -5985,7 +6920,11 @@ static size_t replay_range(Replay *r, size_t i) {
         cairo_clip(cr);
       }
     } else if (c->kind == CMD_UNCLIP) {
-      if (r->depth > 0 && r->saved[--r->depth]) r->transforms--;
+      if (r->depth > 0) {
+        const int state = r->saved[--r->depth];
+        if (state == 1) r->transforms--;
+        else if (state == 2) r->clips--;
+      }
       cairo_restore(cr);
     } else if (c->kind == CMD_IMAGE) {
       cairo_surface_t *surf = image_surface(c->image);
@@ -6078,6 +7017,7 @@ static void replay(Replay *r, cairo_t *cr, cairo_surface_t *surface, double widt
   r->surface = surface;
   cairo_get_matrix(cr, &r->base);
   const int region = g_present_region && g_damage_count > 0;
+  r->clips = region;
   if (region) {
     cairo_save(cr);
     cairo_new_path(cr);
@@ -6158,73 +7098,184 @@ static cairo_surface_t *damage_raster(double width, double height) {
 // kept when a damaged frame asks for it, the damaged list is replayed over a copy of it, and a
 // snapshot that follows shows that composed frame rather than the damaged regions alone.
 
-static int picture_ready(void) { return g_pic != NULL; }
+static int picture_ready(void) { return g_pic != NULL || g_win_pic != NULL; }
 
-static void picture_keep_full(double width, double height) {
-  int pw = (int)ceil(width * PICTURE_SCALE), ph = (int)ceil(height * PICTURE_SCALE);
+/** Replays a full frame into the picture `*slot` at `scale` device pixels per CSS px. */
+static void picture_keep_full(cairo_surface_t **slot, int *damaged, double scale, double width,
+                              double height) {
+  int pw = (int)ceil(width * scale), ph = (int)ceil(height * scale);
   if (pw <= 0 || ph <= 0 || pw > 16384 || ph > 16384) return;
-  cairo_surface_t *surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, pw, ph);
-  if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
-    cairo_surface_destroy(surface);
-    return;
+  // Replay into the picture already kept when it is the right size: the frame paints the page
+  // background over every pixel, so the old picture is fully replaced, and a second window-sized
+  // surface for one frame would double the host's peak (30 MB for an 800x2400 page at 2x).
+  cairo_surface_t *surface = *slot;
+  if (surface == NULL || cairo_image_surface_get_width(surface) != pw ||
+      cairo_image_surface_get_height(surface) != ph) {
+    surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, pw, ph);
+    if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
+      cairo_surface_destroy(surface);
+      return;
+    }
+    if (*slot != NULL) cairo_surface_destroy(*slot);
+    *slot = surface;
   }
   cairo_t *cr = cairo_create(surface);
   if (cairo_status(cr) != CAIRO_STATUS_SUCCESS) {
     cairo_destroy(cr);
-    cairo_surface_destroy(surface);
     return;
   }
   // The same replay a snapshot takes, so the picture is the frame the paint recorded.
   double saved = g_scale;
-  cairo_scale(cr, PICTURE_SCALE, PICTURE_SCALE);
-  g_scale = PICTURE_SCALE;
+  cairo_scale(cr, scale, scale);
+  g_scale = scale;
   Replay r;
   replay(&r, cr, surface, width, height);
   g_scale = saved;
   cairo_destroy(cr);
   cairo_surface_flush(surface);
-  if (g_pic != NULL) cairo_surface_destroy(g_pic);
-  g_pic = surface;
-  g_pic_damaged = 0;
+  *slot = surface;
+  *damaged = 0;
 }
 
-static void picture_patch_damaged(double width, double height) {
-  int want_w = (int)ceil(width * PICTURE_SCALE), want_h = (int)ceil(height * PICTURE_SCALE);
-  if (g_pic == NULL) return;
-  if (cairo_image_surface_get_width(g_pic) != want_w ||
-      cairo_image_surface_get_height(g_pic) != want_h) return;
-  cairo_surface_t *next = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, want_w, want_h);
-  if (cairo_surface_status(next) != CAIRO_STATUS_SUCCESS) {
-    cairo_surface_destroy(next);
-    return;
-  }
+/** Replays a damaged list over the kept picture `*slot`, in place, at `scale`. */
+static void picture_patch_damaged(cairo_surface_t **slot, int *damaged, double scale, double width,
+                                  double height) {
+  int want_w = (int)ceil(width * scale), want_h = (int)ceil(height * scale);
+  if (*slot == NULL) return;
+  if (cairo_image_surface_get_width(*slot) != want_w ||
+      cairo_image_surface_get_height(*slot) != want_h) return;
+  // The damage is replayed straight over the picture kept from the last frame, in place: the
+  // damaged list holds only the damaged commands, under their clip and with no background fill,
+  // so every pixel it does not draw keeps the previous frame's value. A copy of the whole
+  // picture would double the host's peak.
+  cairo_surface_t *next = *slot;
   cairo_t *cr = cairo_create(next);
   if (cairo_status(cr) != CAIRO_STATUS_SUCCESS) {
     cairo_destroy(cr);
-    cairo_surface_destroy(next);
     return;
   }
-  // Start from the picture the last frame left, then replay just the damaged list over it: the
-  // list holds the damaged commands under their clip and no background fill.
-  cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
-  cairo_set_source_surface(cr, g_pic, 0, 0);
-  cairo_paint(cr);
-  cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
   double saved = g_scale;
   LayerRaster *saved_rasters = g_rasters;
   g_rasters = NULL;
-  cairo_scale(cr, PICTURE_SCALE, PICTURE_SCALE);
-  g_scale = PICTURE_SCALE;
+  cairo_scale(cr, scale, scale);
+  g_scale = scale;
   Replay r;
   replay(&r, cr, next, width, height);
   g_scale = saved;
   g_rasters = saved_rasters;
   cairo_destroy(cr);
   cairo_surface_flush(next);
-  cairo_surface_destroy(g_pic);
-  g_pic = next;
-  g_pic_damaged = 1;
+  *slot = next;
+  *damaged = 1;
 }
+
+// ---------------------------------------------------------------------------
+// The window's picture and the Vulkan presenter
+/** Device pixels per CSS px for the window. */
+static double window_scale(void) {
+  double scale = host_backing_scale();
+  return scale > 0 ? scale : 1.0;
+}
+
+#if COMP_VULKAN_BUILD
+//
+// A run with a window draws the same display list a snapshot does, at the compositor's backing
+// scale instead of the snapshot's 2x, into a picture of `g_win_pic`'s own; the presenter uploads
+// that picture and shows it from its own thread. A machine without a usable Vulkan device keeps
+// the picture and shows nothing, exactly as a window did before this layer existed.
+
+static int window_picture_sized(double scale, double width, double height) {
+  if (g_win_pic == NULL) return 0;
+  return cairo_image_surface_get_width(g_win_pic) == (int)ceil(width * scale) &&
+         cairo_image_surface_get_height(g_win_pic) == (int)ceil(height * scale);
+}
+
+/** Uploads the window picture; the presenter scales and shows it on its own thread. */
+static void window_present_picture(void) {
+  if (g_vk_presenter == NULL || g_win_pic == NULL) return;
+  comp_vulkan_present(g_vk_presenter, cairo_image_surface_get_data(g_win_pic),
+                      cairo_image_surface_get_width(g_win_pic),
+                      cairo_image_surface_get_height(g_win_pic),
+                      cairo_image_surface_get_stride(g_win_pic));
+}
+
+static void window_present_full(double width, double height) {
+  if (g_vk_presenter == NULL) return;
+  picture_keep_full(&g_win_pic, &g_win_pic_damaged, window_scale(), width, height);
+  window_present_picture();
+}
+
+static void window_present_region(double width, double height) {
+  if (g_vk_presenter == NULL) return;
+  double scale = window_scale();
+  if (!window_picture_sized(scale, width, height)) {
+    picture_keep_full(&g_win_pic, &g_win_pic_damaged, scale, width, height);
+  } else if (g_win_pic_damaged) {
+    picture_patch_damaged(&g_win_pic, &g_win_pic_damaged, scale, width, height);
+  } else {
+    picture_keep_full(&g_win_pic, &g_win_pic_damaged, scale, width, height);
+  }
+  window_present_picture();
+}
+
+static void window_present_damage(double width, double height) {
+  if (g_vk_presenter == NULL) return;
+  double scale = window_scale();
+  if (!window_picture_sized(scale, width, height)) {
+    picture_keep_full(&g_win_pic, &g_win_pic_damaged, scale, width, height);
+  } else {
+    picture_patch_damaged(&g_win_pic, &g_win_pic_damaged, scale, width, height);
+  }
+  window_present_picture();
+}
+
+static void presenter_open(void) {
+  if (g_linux_window == NULL || g_vk_presenter != NULL) return;
+  int kind = linux_window_surface_kind(g_linux_window);
+  void *display = linux_window_surface_display(g_linux_window);
+  void *handle = linux_window_surface_handle(g_linux_window);
+  if (kind == LINUX_WINDOW_NONE || display == NULL || handle == NULL) return;
+  CompVkWindowSurface window = {kind, display, handle};
+  double scale = window_scale();
+  int dw = (int)llround(g_view_w * scale), dh = (int)llround(g_view_h * scale);
+  if (dw <= 0) dw = 1;
+  if (dh <= 0) dh = 1;
+  char why[192];
+  g_vk_presenter = comp_vulkan_presenter_backend(dw, dh, &window, why, sizeof(why));
+  if (g_vk_presenter == NULL && getenv("NATIVE_VK_DEBUG") != NULL) {
+    fprintf(stderr, "native: vk presenter unavailable: %s\n", why);
+  }
+}
+
+static void presenter_resize(double width, double height) {
+  if (g_vk_presenter == NULL) return;
+  double scale = window_scale();
+  int dw = (int)llround(width * scale), dh = (int)llround(height * scale);
+  if (dw > 0 && dh > 0) comp_vulkan_present_resize(g_vk_presenter, dw, dh);
+}
+
+static void presenter_destroy(void) {
+  if (g_vk_presenter != NULL) {
+    g_vk_presenter->vt->destroy(g_vk_presenter);
+    g_vk_presenter = NULL;
+  }
+  if (g_win_pic != NULL) {
+    cairo_surface_destroy(g_win_pic);
+    g_win_pic = NULL;
+    g_win_pic_damaged = 0;
+  }
+}
+
+#else
+// A build without Vulkan headers has no presenter: every window presents through the Cairo path
+// kept above, exactly as it did before the renderer existed.
+static void presenter_open(void) {}
+static void presenter_resize(double width, double height) { (void)width; (void)height; }
+static void presenter_destroy(void) {}
+static void window_present_full(double width, double height) { (void)width; (void)height; }
+static void window_present_region(double width, double height) { (void)width; (void)height; }
+static void window_present_damage(double width, double height) { (void)width; (void)height; }
+#endif
 
 /** Keeps a full frame's pixels as the base a later damaged frame is replayed over. */
 static void verify_capture_full(double width, double height) {
@@ -6267,7 +7318,13 @@ int32_t host_damage_can_merge(const uint8_t *serials, size_t n, const uint8_t *r
 
 /** A damaged frame's list holds only its regions: a transform-only frame can't be composited
  *  from it, and paints what it moved over the picture instead. */
-int32_t host_frame_list_whole(void) { return g_pic_damaged ? 0 : 1; }
+int32_t host_frame_list_whole(void) {
+  return (g_vk_presenter != NULL ? g_win_pic_damaged : g_pic_damaged) ? 0 : 1;
+}
+
+/** The damage-limited-list flag the runtime sets is the macOS compositor's alone (see
+ *  host_frame_list_whole there); this host tracks the same state with g_pic_damaged. */
+void host_set_list_partial(int32_t partial) { (void)partial; }
 
 int32_t host_verify_damage(const uint8_t *rects, size_t n, double width, double height) {
   parse_damage_rects(rects, n);
@@ -8118,8 +9175,11 @@ static int chunk_cmd_view(void *ctx, int list_id, int index, CompCmdView *out) {
       out->matrix.m[15] = 1.0f;
       return 1;
     case CMD_CLIP:
-      out->kind = COMP_CMD_CLIP;
+      // A clip's own radius is part of its shape: the walk cuts by it, not by the box alone.
+      out->kind = c->radius > 0 ? COMP_CMD_CLIP_ROUND : COMP_CMD_CLIP;
       out->x = c->x; out->y = c->y; out->w = c->w; out->h = c->h;
+      out->radius = c->radius > 0 ? c->radius : 0;
+      for (int k = 0; k < 8; k++) out->radii[k] = c->radius > 0 ? c->radius : 0;
       return 1;
     case CMD_CLIP_ROUND: {
       out->kind = COMP_CMD_CLIP_ROUND;
@@ -8127,6 +9187,7 @@ static int chunk_cmd_view(void *ctx, int list_id, int index, CompCmdView *out) {
       double r = 0;
       for (int k = 0; k < 8; k++) if (c->r[k] > r) r = c->r[k];
       out->radius = r;
+      for (int k = 0; k < 8; k++) out->radii[k] = c->r[k] > 0 ? c->r[k] : 0;
       return 1;
     }
     case CMD_CLIP_POLY:
@@ -8374,10 +9435,15 @@ int32_t host_snapshot_composited(const uint8_t *path, size_t path_len, double wi
   int pw = (int)fw, ph = (int)fh;
   if (pw <= 0 || ph <= 0) return 0;
   // The last frame was damage-limited: the host's kept picture is the whole frame, and the list
-  // holds only the damaged commands, so a chunked or flat replay of it would lose the rest.
-  if (g_pic_damaged && g_pic != NULL &&
-      cairo_image_surface_get_width(g_pic) == (int)ceil(width * PICTURE_SCALE) &&
-      cairo_image_surface_get_height(g_pic) == (int)ceil(height * PICTURE_SCALE)) {
+  // holds only the damaged commands, so a chunked or flat replay of it would lose the rest. With
+  // a Vulkan presenter the retained picture is the window's (the headless one is not kept in that
+  // mode), at the compositor's backing scale.
+  cairo_surface_t *kept = g_vk_presenter != NULL ? g_win_pic : g_pic;
+  int kept_damaged = g_vk_presenter != NULL ? g_win_pic_damaged : g_pic_damaged;
+  double kept_scale = g_vk_presenter != NULL ? window_scale() : PICTURE_SCALE;
+  if (kept_damaged && kept != NULL &&
+      cairo_image_surface_get_width(kept) == (int)ceil(width * kept_scale) &&
+      cairo_image_surface_get_height(kept) == (int)ceil(height * kept_scale)) {
     cairo_surface_t *surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, pw, ph);
     if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
       cairo_surface_destroy(surface);
@@ -8385,10 +9451,10 @@ int32_t host_snapshot_composited(const uint8_t *path, size_t path_len, double wi
     }
     cairo_t *cr = cairo_create(surface);
     if (cairo_status(cr) == CAIRO_STATUS_SUCCESS) {
-      // The picture is the frame at the snapshot scale, so drawing it one to one is exact.
-      cairo_scale(cr, scale / PICTURE_SCALE, scale / PICTURE_SCALE);
+      // The picture is the frame at its own scale, so drawing it to the snapshot's scale is exact.
+      cairo_scale(cr, scale / kept_scale, scale / kept_scale);
       cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
-      cairo_set_source_surface(cr, g_pic, 0, 0);
+      cairo_set_source_surface(cr, kept, 0, 0);
       cairo_paint(cr);
     }
     cairo_destroy(cr);
@@ -8466,15 +9532,20 @@ int32_t host_snapshot(const uint8_t *path, size_t path_len, double width, double
   }
   cairo_t *cr = cairo_create(surface);
   int drew_picture = 0;
-  if (g_pic_damaged && g_pic != NULL &&
-      cairo_image_surface_get_width(g_pic) == (int)ceil(width * PICTURE_SCALE) &&
-      cairo_image_surface_get_height(g_pic) == (int)ceil(height * PICTURE_SCALE)) {
+  // With a Vulkan presenter the retained picture is the window's (the headless one is not kept in
+  // that mode); a damage-only list holds just the damaged commands, so the snapshot starts there.
+  cairo_surface_t *kept = g_vk_presenter != NULL ? g_win_pic : g_pic;
+  int kept_damaged = g_vk_presenter != NULL ? g_win_pic_damaged : g_pic_damaged;
+  double kept_scale = g_vk_presenter != NULL ? window_scale() : PICTURE_SCALE;
+  if (kept_damaged && kept != NULL &&
+      cairo_image_surface_get_width(kept) == (int)ceil(width * kept_scale) &&
+      cairo_image_surface_get_height(kept) == (int)ceil(height * kept_scale)) {
     // The last frame was damage-limited: the host's kept picture is the frame, not the list.
     cairo_save(cr);
     cairo_identity_matrix(cr);
-    cairo_scale(cr, scale / PICTURE_SCALE, scale / PICTURE_SCALE);
+    cairo_scale(cr, scale / kept_scale, scale / kept_scale);
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
-    cairo_set_source_surface(cr, g_pic, 0, 0);
+    cairo_set_source_surface(cr, kept, 0, 0);
     cairo_paint(cr);
     cairo_restore(cr);
     drew_picture = 1;
