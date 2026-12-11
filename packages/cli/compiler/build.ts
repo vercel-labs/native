@@ -3613,11 +3613,12 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
         return true;
       }
     };
-    for (const source of copied.bySource.keys()) if (reads(source)) return true;
+    // The page and its own copied sources decide. A dependency's type declarations or a UI
+    // component it never renders must not link the installer into an app that cannot use it.
     for (const file of copied.appFiles) if (reads(file)) return true;
     return false;
   };
-  const needsPickers = app.usesPickers || features.fileInput || features.dropFiles || features.download || scanUsesPickers();
+  const needsPickers = app.usesPickers || scanUsesPickers();
 
   // A build that cannot reach a canvas compiles neither context
   // implementation: the generated feature surface installs only the ones the
