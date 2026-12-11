@@ -469,6 +469,82 @@ int main(void) {
           got_past && past.r == 0x20 && past.g == 0x30 && past.b == 0x40);
   }
 
+  // A clip edge a thousandth of a pixel off the grid: truncating it would still shift the fill,
+  // so the frame must replay even though it is within a rounding tolerance.
+  {
+    static GpuTransform fx;
+    memset(&fx, 0, sizeof(fx));
+    fx.m[0] = 1.0f; fx.m[3] = 1.0f; fx.inv[0] = 1.0f; fx.inv[3] = 1.0f;
+    fx.scale = 1.0f; fx.flags = GPU_XFORM_AXIS_ALIGNED;
+    static GpuClip fc;
+    memset(&fc, 0, sizeof(fc));
+    fc.rect[0] = 4.0f; fc.rect[1] = 0.0f; fc.rect[2] = 10.019f; fc.rect[3] = 24.0f;
+    static GpuQuad fq;
+    memset(&fq, 0, sizeof(fq));
+    fq.box[0] = 2.0f; fq.box[1] = 2.0f; fq.box[2] = 12.0f; fq.box[3] = 12.0f;
+    fq.fill_color[0] = 1.0f; fq.fill_color[3] = 1.0f;
+    fq.flags = GPU_QUAD_AXIS_FAST;
+    static GpuDraw fd;
+    fd.kind = GPU_BATCH_QUAD;
+    fd.index = 0;
+    GpuScene fs;
+    gpu_scene_init(&fs);
+    fs.transforms = &fx; fs.transform_count = 1;
+    fs.clips = &fc; fs.clip_count = 1;
+    fs.quads = &fq; fs.quad_count = 1;
+    fs.draws = &fd; fs.draw_count = 1;
+    fs.pw = 32; fs.ph = 24; fs.background = 0x203040ffu;
+    int began = dev->ops->begin_frame(dev->impl);
+    int encoded = began ? dev->ops->draw_scene(dev->impl, &fs, -1, 32, 24) : 0;
+    if (encoded == 1) dev->ops->end_frame(dev->impl);
+    else if (began) dev->ops->cancel_frame(dev->impl);
+    fs.transforms = NULL; fs.transform_count = 0;
+    fs.clips = NULL; fs.clip_count = 0;
+    fs.quads = NULL; fs.quad_count = 0;
+    fs.draws = NULL; fs.draw_count = 0;
+    check("a clip a thousandth of a pixel off the grid declines", encoded == 0);
+  }
+
+  // A texture is defined even where nothing was uploaded: destroy one that held red, make a new
+  // one of the same size (the slab hands the same memory back) and upload only a corner. The rest
+  // must read as transparent black, never the previous texture's pixels, and an upload whose
+  // source rect falls outside the caller's buffer must be ignored.
+  {
+    int a = backend->vt->tex_create(backend, 8, 8);
+    check("a texture for the stale-memory check is created", a >= 0);
+    if (a >= 0) {
+      unsigned char red[8 * 8 * 4];
+      for (int i = 0; i < 8 * 8; i++) {
+        red[i * 4 + 0] = 255; red[i * 4 + 1] = 0; red[i * 4 + 2] = 0; red[i * 4 + 3] = 255;
+      }
+      backend->vt->tex_upload(backend, a, (CompRect){0, 0, 8, 8}, red, 8 * 4);
+      backend->vt->tex_destroy(backend, a);
+      int b2 = backend->vt->tex_create(backend, 8, 8);
+      check("a reused texture slot is bounded to the new size", b2 >= 0);
+      if (b2 >= 0) {
+        unsigned char green[2 * 2 * 4];
+        for (int i = 0; i < 4; i++) {
+          green[i * 4 + 0] = 0; green[i * 4 + 1] = 255; green[i * 4 + 2] = 0; green[i * 4 + 3] = 255;
+        }
+        backend->vt->tex_upload(backend, b2, (CompRect){0, 0, 2, 2}, green, 2 * 4);
+        unsigned char out[8 * 8 * 4];
+        int got = backend->vt->readback(backend, b2, (CompRect){0, 0, 8, 8}, out, 8 * 4);
+        const unsigned char *corner = out + ((size_t)0 * 8 + 0) * 4u;
+        const unsigned char *rest = out + ((size_t)4 * 8 + 4) * 4u;
+        check("an uploaded corner holds its pixels", got && corner[1] == 255 && corner[0] == 0);
+        check("a texture never shows the previous contents where nothing was uploaded",
+              got && rest[0] == 0 && rest[1] == 0 && rest[2] == 0 && rest[3] == 0);
+        unsigned char thing[4 * 4 * 4];
+        memset(thing, 0xab, sizeof(thing));
+        backend->vt->tex_upload(backend, b2, (CompRect){-1048576, 0, 4, 4}, thing, 4 * 4);
+        got = backend->vt->readback(backend, b2, (CompRect){0, 0, 8, 8}, out, 8 * 4);
+        check("an upload far outside the buffer leaves the texture alone",
+              got && corner[1] == 255 && rest[0] == 0 && rest[1] == 0);
+        backend->vt->tex_destroy(backend, b2);
+      }
+    }
+  }
+
   gpu_scene_destroy(&scene);
   gpu_vulkan_destroy(dev);
   backend->vt->destroy(backend);

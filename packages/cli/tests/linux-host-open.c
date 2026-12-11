@@ -21,10 +21,13 @@ void host_damage_begin(uint32_t background, const uint8_t *rects, size_t n);
 void host_present_damage(const uint8_t *rects, size_t n, double width, double height);
 int32_t host_snapshot_composited(const uint8_t *path, size_t path_len, double width, double height,
                                  double scale);
+int32_t host_snapshot(const uint8_t *path, size_t path_len, double width, double height,
+                      double scale);
 double host_view_width(void);
 double host_view_height(void);
 double host_backing_scale(void);
 void host_window_close(int32_t id);
+int32_t host_test_gpu_raster_clip_box(int *ox, int *oy, int *ow, int *oh);
 int linux_window_x11_available(void);
 
 int main(int argc, char **argv) {
@@ -91,6 +94,41 @@ int main(int argc, char **argv) {
         ok = 0;
       }
       free(px);
+    }
+    // The fallback raster's clips intersect: a text run starting at x=4 under clips at x=4 and
+    // x=14 may only paint from x=14 on. Only a build with the Vulkan rasterizer has the probe.
+    if (getenv("NATIVE_GPU_RASTER") != NULL) {
+      int ox = 0, oy = 0, ow = 0, oh = 0;
+      int got = host_test_gpu_raster_clip_box(&ox, &oy, &ow, &oh);
+      if (!got || ox < 14) {
+        printf("FAIL host-open %s fallback clips do not intersect (x=%d w=%d)\n", mode, ox, ow);
+        ok = 0;
+      }
+    }
+    // The plain host_snapshot entry has the same duty; a run of the runtime can use either.
+    if (argc > 3) {
+      if (!host_snapshot((const uint8_t *)argv[3], strlen(argv[3]), W, H, 1.0)) {
+        printf("FAIL host-open %s plain snapshot failed\n", mode);
+        ok = 0;
+      } else {
+        FILE *f = fopen(argv[3], "rb");
+        int pw = (int)W, ph = (int)H;
+        unsigned char *px = (unsigned char *)malloc((size_t)pw * (size_t)ph * 4u);
+        size_t got = (f != NULL && px != NULL) ? fread(px, 4, (size_t)pw * (size_t)ph, f) : 0;
+        if (f != NULL) fclose(f);
+        int first_ok = got == (size_t)pw * (size_t)ph &&
+                       px[((size_t)15 * pw + 15) * 4] == 0xff &&
+                       px[((size_t)15 * pw + 15) * 4 + 1] == 0x00;
+        int second_ok = got == (size_t)pw * (size_t)ph &&
+                        px[((size_t)15 * pw + 70) * 4 + 2] == 0xff &&
+                        px[((size_t)15 * pw + 70) * 4] == 0x00;
+        if (!first_ok || !second_ok) {
+          printf("FAIL host-open %s plain snapshot lost content (%d, %d)\n", mode, first_ok,
+                 second_ok);
+          ok = 0;
+        }
+        free(px);
+      }
     }
   }
   printf("%s host-open %s size=%.0fx%.0f scale=%.3f\n", ok ? "PASS" : "FAIL", mode, width, height,
