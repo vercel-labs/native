@@ -14,12 +14,15 @@ import * as P from "../shared/props.ts";
 import type { Node } from "./dom.ts";
 import { Element } from "./dom.ts";
 import { display } from "./layout/box-model.ts";
-import { dirty, markPaintDirty, setCompositorStyleInvalidation } from "./invalidation.ts";
+import { dirty, markFullPaint, markPaintDirty, setCompositorStyleInvalidation } from "./invalidation.ts";
 import { hasTransform, pageMatrix } from "./transform.ts";
 import { viewport } from "./layout.ts";
 import { absolutePosition } from "./layout/geometry.ts";
-import { hostDamageReference, hostPresent, hostPresentRegion, hostUpdateOpacity, hostUpdateTransform, hostVerifyDamage } from "./host.ts";
+import { hostDamageReference, hostFrameListWhole, hostPresent, hostPresentRegion, hostUpdateOpacity, hostUpdateTransform, hostVerifyDamage } from "./host.ts";
 import { damageVerify } from "./paint-damage.ts";
+import { LAYER_TRANSFORM, willChangeBits } from "./layers.ts";
+import { clearAutoLayers, forgetAutoLayers, isAutoLayer, noteAutoLayer } from "./auto-layers.ts";
+import { autoLayerDetach } from "./auto-layer-detach.ts";
 
 /** Bit flags for what the last paint recorded for an element. */
 const RECORDED_TRANSFORM = 1;
@@ -65,6 +68,17 @@ export function pendingDamageRects(): number[][] | null {
   return out;
 }
 
+/**
+ * The damage a frame that cannot composite has to paint: the boxes its pending elements moved,
+ * and the scrollports a scroll moved, which have no pending element of their own — a scroll notes
+ * its scrollport in compositeDamage for the frame that presents it. Null when the composite
+ * damage can't be answered for, which asks for a full paint.
+ */
+export function fallbackDamageRects(pending: number[][]): number[][] | null {
+  if (!compositeDamage.valid) return null;
+  return compositeDamage.rects.length > 0 ? pending.concat(compositeDamage.rects) : pending;
+}
+
 /** The elements this frame's animation moved through the compositor, in frame order. */
 export function pendingElements(): Node[] {
   return pendingList;
@@ -93,8 +107,39 @@ class Recorded {
   w: number = 0;
   h: number = 0;
   m: number[] | null = null;
+  /** Whether the paint gave this box a backdrop filter, whose kept filtered backdrop must be
+   *  filtered again when the box's alpha changes (a composite can't fade the pixels behind it). */
+  backdrop: boolean = false;
+  /** The alpha the paint recorded for that backdrop group. */
+  backdropAlpha: number = 1;
 }
 const recorded = new Map<Node, Recorded>();
+
+/**
+ * Promotes `el` to a composited layer for its scripted transform. Answers true when it promoted
+ * it now; the caller then lets the frame paint, which records the layer. Inline boxes have no
+ * layer of their own, and `will-change: transform` boxes are layered by the paint already.
+ *
+ * The promotion is remembered by identity in auto-layers.ts, which drops it when the element's
+ * subtree leaves the document; the paint reads `isAutoLayer` when it decides whether a box paints
+ * through a layer, and a filtered box keeps its rasterized result with it, so a transform-only
+ * frame moves that picture as a composited layer does in Chrome.
+ */
+export function promoteTransformLayer(el: Node): boolean {
+  if (isAutoLayer(el)) return false;
+  if (!(el instanceof Element) || !recorded.has(el)) return false;
+  if (display(el) === P.D_INLINE) return false;
+  if ((willChangeBits(el) & LAYER_TRANSFORM) !== 0) return false;
+  noteAutoLayer(el);
+  markFullPaint("promote-transform");
+  return true;
+}
+
+// A subtree that leaves the document takes its promoted layers with it.
+autoLayerDetach.fn = (removed) => forgetAutoLayers(removed);
+
+export { clearAutoLayers, isAutoLayer };
+
 /** Elements whose compositor properties moved since the last painted frame, in frame order. */
 const pendingList: Node[] = [];
 const pendingSet = new Map<Node, boolean>();
@@ -108,6 +153,12 @@ class ScrollRecord {
   full: boolean = false;
   barV: number = -1;
   barH: number = -1;
+  /** Transforms around inline content held back for floats: they reapply the scroll the content
+   *  was laid out under outside the scroller, so a scroll edits them to the new offsets too. */
+  textCmds: number[] = [];
+  /** The transform around the floats-only pass's copy of the content. That pass paints the
+   *  floats outside the content transform, but they still move with it on a scroll. */
+  floatCmds: number[] = [];
   /**
    * The transform commands that carry positioned boxes painted outside the content transform
    * (positioned boxes are painted by the stacking context that contains them, above this
@@ -133,11 +184,17 @@ const BAR_DRAWN = 1;
 const BAR_FADED = 2;
 const barStates = new Map<Node, number>();
 
+/** The scroll containers this paint culled content from, whatever order it noted them in: a box
+ *  can be painted twice (its floats get a pass of their own), and the second pass must not record
+ *  a complete list again. */
+const culledScrollers = new Set<Node>();
+
 /** Forgets the commands a full paint is about to replace. */
 export function clearRecorded(): void {
   recorded.clear();
   scrollRecords.clear();
   barStates.clear();
+  culledScrollers.clear();
 }
 
 /** The paint pass drew this element's scrollbars, left them out, or has none to draw. */
@@ -163,12 +220,27 @@ function scrollRecordFor(el: Node): ScrollRecord {
 }
 
 /** The paint pass recorded a scroll container's content under the transform at `index`; `full` is
- *  false for a damaged list, which holds only the regions that changed and can't be composited
+ *  false for a damaged list, which holds only the regions that changed, and for a paint that
+ *  culled content inside the container (see `noteScrollCulled`), and neither can be composited
  *  as a whole. */
 export function noteScroll(el: Node, index: number, full: boolean): void {
   const r = scrollRecordFor(el);
   r.content = index;
-  r.full = full;
+  r.full = full && !culledScrollers.has(el);
+}
+
+/**
+ * The paint left some of `el`'s content out of the list: it culled a box or a text line that the
+ * scrollport's clip hid at the offset it painted. A scroll edits the recorded transform and moves
+ * the pixels already recorded, so it can only reveal what the list holds; from here a scroll of
+ * this container paints the scrollport instead of compositing it.
+ */
+export function noteScrollCulled(el: Node): void {
+  const r = scrollRecords.get(el);
+  if (r !== undefined && r.content >= 0) {
+    culledScrollers.add(el);
+    r.full = false;
+  }
 }
 
 /**
@@ -205,6 +277,22 @@ export function noteOutsideScrollTransform(el: Node, index: number): void {
   r.outsideCmds.push({ index, baseX: e.scrollX, baseY: e.scrollY });
 }
 
+/** The paint pass wrapped held-back inline content in a transform at `index`, outside the
+ *  scroll transform `el` had open when the content was laid out. */
+export function noteScrollText(el: Node, index: number): void {
+  const r = scrollRecords.get(el);
+  if (r === undefined || r.content < 0) return;
+  r.textCmds.push(index);
+}
+
+/** The floats-only pass painted a scroller's floats under a transform at `index`, outside the
+ *  content transform: a scroll moves it by the same offsets. */
+export function noteScrollFloat(el: Node, index: number): void {
+  const r = scrollRecords.get(el);
+  if (r === undefined || r.content < 0) return;
+  r.floatCmds.push(index);
+}
+
 /** The paint pass drew a scrollbar thumb under the transform at `index`. */
 export function noteScrollBar(el: Node, index: number, horizontal: boolean): void {
   const r = scrollRecordFor(el);
@@ -215,14 +303,20 @@ export function noteScrollBar(el: Node, index: number, horizontal: boolean): voi
 /**
  * A scroll moved: the recorded transforms carry the content, the positioned boxes painted outside
  * it and the thumb, and the frame only composites. Answers false when the list can't answer for
- * it — nothing recorded (the element wasn't painted as a scroll container) — and the caller
- * paints the page instead.
+ * it — nothing recorded (the element wasn't painted as a scroll container), a damaged list, or a
+ * paint that culled content inside the scrollport — and the caller paints the scrollport instead.
  */
 export function updateScroll(el: Node, x: number, y: number, viewW: number, viewH: number,
                             totalW: number, totalH: number): boolean {
   const r = scrollRecords.get(el);
   if (r === undefined || r.content < 0 || !r.full) return false;
   if (hostUpdateTransform(r.content, 1, 0, 0, 1, -x, -y) === 0) return false;
+  for (let i = 0; i < r.textCmds.length; i++) {
+    if (hostUpdateTransform(r.textCmds[i], 1, 0, 0, 1, -x, -y) === 0) return false;
+  }
+  for (let i = 0; i < r.floatCmds.length; i++) {
+    if (hostUpdateTransform(r.floatCmds[i], 1, 0, 0, 1, -x, -y) === 0) return false;
+  }
   // A positioned box painted outside the content transform moved by the change in the offsets
   // since its paint: it carries that in a transform command of its own.
   for (let i = 0; i < r.outsideCmds.length; i++) {
@@ -246,7 +340,8 @@ function thumbShift(view: number, total: number, offset: number): number {
   if (total <= view) return 0;
   const track = view - 4;
   const thumb = Math.max(24, (track * view) / total);
-  return ((track - thumb) * offset) / (total - view);
+  // Whole pixels, as paint.ts records the thumb's box and move (see paintScrollbarThumb).
+  return Math.round(((track - thumb) * offset) / (total - view));
 }
 
 function recordFor(el: Node): Recorded {
@@ -268,6 +363,14 @@ export function noteTransform(el: Node, index: number, x: number, y: number, m: 
   r.w = el.w;
   r.h = el.h;
   r.m = [m[0], m[1], m[2], m[3], m[4], m[5]];
+}
+
+/** The paint recorded a backdrop-filter group's alpha for the element: an alpha change then
+ *  paints the box (the kept filtered backdrop can't be faded with the box's own content). */
+export function noteBackdropAlpha(el: Node, alpha: number): void {
+  const r = recordFor(el);
+  r.backdrop = true;
+  r.backdropAlpha = alpha;
 }
 
 /** The paint pass recorded the element's opacity group, as the command at `index`. */
@@ -330,6 +433,10 @@ export function clearPending(): void {
  */
 export function compositeFrame(): boolean {
   compositorStats.frames++;
+  // A host that presents by patching a kept picture holds only the last damage in its list after
+  // a damage-limited frame: compositing that list would blank everything outside the damage. The
+  // frame paints the regions it moved instead.
+  if (hostFrameListWhole() === 0) return fallback();
   for (let i = 0; i < pendingList.length; i++) {
     const el = pendingList[i];
     const rec = recorded.get(el);
@@ -361,6 +468,9 @@ export function compositeFrame(): boolean {
     if (group !== ((bits & RECORDED_OPACITY) !== 0)) return fallback();
     if (group) {
       const alpha = el.sv[P.P_OPACITY];
+      // A backdrop filter's kept result is the page behind the box, and fading the box's own
+      // contents can't fade that: an alpha change paints the box again.
+      if (rec.backdrop && alpha !== rec.backdropAlpha) return fallback();
       if (!hasT) compositeDamage.rects.push([rec.x, rec.y, rec.w, rec.h]);
       for (let k = 0; k < rec.opacities.length; k++) {
         if (hostUpdateOpacity(rec.opacities[k], alpha) === 0) return fallback();
