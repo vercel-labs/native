@@ -1235,14 +1235,14 @@ function evenLines(seg: Piece[], avail: number, indent: number, count: number): 
     return "￼";
   };
   // The places a line may start, as the line breaker finds them: at the first piece, after a
-  // space, beside an atomic box, and at a piece the text marked breakable.
+  // space, after a soft hyphen, beside an atomic box, and at a piece the text marked breakable.
+  // A break taken at a soft hyphen keeps the mark on the line it ends, which the loop below adds
+  // back: the slice a chosen line is built from ends before the hyphen, as `commit` draws it only
+  // when the line breaker itself takes the break.
   const starts: number[] = [0];
   for (let i = 1; i < seg.length; i++) {
     if (isSpacePiece(seg[i].kind) || seg[i].kind === K_BREAK) continue;
     const prev = seg[i - 1];
-    // A line that starts after a soft hyphen would lose the mark that break draws, which the
-    // line breaker places as it breaks the word: those starts are left to the wrapped lines.
-    if (prev.kind === K_SHY) continue;
     const space = isSpacePiece(prev.kind) ? prev : null;
     // A line may also start at an atomic inline that directly follows text: CSS gives that break
     // as it gives the one after the box, unless the text before the box glues to it, as a word
@@ -1323,9 +1323,32 @@ function evenLines(seg: Piece[], avail: number, indent: number, count: number): 
   for (let k = count - 1; k >= 0; k--) {
     const a = breaks[k + 1];
     const b = breaks[k];
-    const part = breakLines(seg.slice(pos(a), pos(b)), avail, undefined, a === 0 ? indent : 0);
+    const from = pos(a);
+    const to = pos(b);
+    // A soft hyphen at the break is the mark the taken break shows: the line breaker places it
+    // only when a following piece pushes the word over, and a range built on its own has none.
+    // The edges of an inline box that ends there stay with the line, past the hyphen.
+    let end = to;
+    while (end > from && (seg[end - 1].kind === K_OPEN || seg[end - 1].kind === K_CLOSE ||
+      seg[end - 1].kind === K_ABS)) end--;
+    const shy = end > from && seg[end - 1].kind === K_SHY ? seg[end - 1] : null;
+    const slice = shy === null
+      ? seg.slice(from, to)
+      : [...seg.slice(from, end - 1), ...seg.slice(end, to)];
+    const part = breakLines(slice, avail, undefined, a === 0 ? indent : 0);
     if (part.length !== 1) return null;
-    lines.push(part[0]);
+    const line = part[0];
+    if (shy !== null) {
+      const tail = line.items.length > 0 ? line.items[line.items.length - 1] : null;
+      if (tail !== null && tail.kind === K_TEXT && tail.style === shy.style) {
+        tail.text += "-";
+        tail.w = textWidth(tail.style, tail.text);
+      } else {
+        const x = tail === null ? 0 : tail.x + tail.w;
+        line.items.push(new Placed(K_TEXT, shy.style, shy.owner, "-", x, shy.w, shy.w));
+      }
+    }
+    lines.push(line);
   }
   return lines;
 }

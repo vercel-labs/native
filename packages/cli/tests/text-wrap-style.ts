@@ -133,6 +133,12 @@ body { margin: 0; font-size: 16px; font-family: Helvetica; line-height: 20px; co
 <div class="big" id="h5">hyphen</div>
 <div class="big" id="h6">hy-</div>
 <div class="big" id="h7">hy</div>
+<div class="row fx" id="shy0"><span>nnn&shy;nnnn&shy;nnn</span></div>
+<div class="row fx" id="shy1" style="text-wrap: balance"><span>nnn&shy;nnnn&shy;nnn</span></div>
+<div class="fx"><span id="r1" style="white-space: nowrap">nnn</span></div>
+<div class="fx"><span id="r2" style="white-space: nowrap">nnnn</span></div>
+<div class="fx"><span id="r3" style="white-space: nowrap">nnn</span></div>
+<div class="fx"><span id="rh" style="white-space: nowrap">-</span></div>
 <script src="app.ts"></script>
 </body></html>`;
 
@@ -176,7 +182,8 @@ requestAnimationFrame(() => {
     for (const id of ["w1", "b1", "w2", "b2", "w6", "b6", "w7", "b7",
       "wbr", "bbr", "wnl", "bnl", "wcl", "bcl", "wcl1", "bcl1", "wcl7", "bcl7",
       "w3", "p3", "w4", "p4",
-      "n1", "n2", "n3", "n4", "m1", "m2", "m3", "j1", "h1", "h2", "h3", "h4", "h5", "h6", "h7"]) {
+      "n1", "n2", "n3", "n4", "m1", "m2", "m3", "j1", "h1", "h2", "h3", "h4", "h5", "h6", "h7",
+      "shy0", "shy1"]) {
       const st = stats(id);
       const parts: string[] = [];
       for (const s of st) parts.push(s.words + ":" + (s.right - s.left).toFixed(1));
@@ -216,7 +223,7 @@ requestAnimationFrame(() => {
       }
       out.push(id + "=" + parts.join(","));
     }
-    for (const id of ["qa", "qb"]) out.push(id + "=" + box(id).getBoundingClientRect().width.toFixed(1));
+    for (const id of ["qa", "qb", "r1", "r2", "r3", "rh"]) out.push(id + "=" + box(id).getBoundingClientRect().width.toFixed(1));
     // A word joiner adds no width, so a box and the text it joins sit side by side only when the
     // line break was not taken there: one non-empty rect per child, as left/right/top.
     for (const id of ["j1"]) {
@@ -470,6 +477,20 @@ check("the mark drawn is a hyphen",
 check("a soft hyphen that isn't needed draws nothing",
   !secondLine("h4") && Math.abs(ink("h4", 0).right - ink("h5", 0).right) < 1.5,
   `the word ends at ${ink("h4", 0).right.toFixed(1)}px with the soft hyphen, ${ink("h5", 0).right.toFixed(1)}px without`);
+
+// A word whose only break opportunities are soft hyphens: the wrap fills the first line to the
+// second hyphen and leaves `nnn` alone on the last one, and balancing breaks at the first hyphen
+// instead so the two lines come out even. The line a taken break ends draws its mark, so each
+// line is as wide as the reference spans for its letters plus the hyphen when it ends on one.
+const [r1, r2, r3, rh] = ["r1", "r2", "r3", "rh"].map((id) => Number(logged[id] ?? "0"));
+check("the wrap of a soft-hyphenated word leaves a short last line",
+  lines("shy0").length === 2 && Math.abs(lines("shy0")[0].width - (r1 + rh + r2)) < 1 &&
+  Math.abs(lines("shy0")[1].width - r3) < 1,
+  `${lines("shy0").map((l) => l.width.toFixed(1)).join("/")} for ${r1.toFixed(1)}+${rh.toFixed(1)}+${r2.toFixed(1)} then ${r3.toFixed(1)}`);
+check("balance breaks a word at an earlier soft hyphen to even the lines",
+  lines("shy1").length === 2 && Math.abs(lines("shy1")[0].width - (r1 + rh)) < 1 &&
+  Math.abs(lines("shy1")[1].width - (r2 + r3)) < 1,
+  `balanced ${lines("shy1").map((l) => l.width.toFixed(1)).join("/")}, wrapped ${lines("shy0").map((l) => l.width.toFixed(1)).join("/")}`);
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);
