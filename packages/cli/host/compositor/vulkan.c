@@ -17,6 +17,7 @@
 
 #include <dlfcn.h>
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,6 +26,7 @@
 #include <time.h>
 
 #include "backend.h"
+#include "gpu_types.h"
 #include "shader_manifest_vk.h"
 #include "vulkan.h"
 #include "../linux_window.h"
@@ -277,6 +279,18 @@ typedef struct VkBackend {
   VkDescriptorSetLayout set0_layout;
   VkDescriptorSetLayout set1_layout;
   VkPipelineLayout pipe_layout;
+  // The GPU rasterizer's pipelines (compositor/gpu_vulkan.c): their set 0 carries the frame
+  // ring's instance block, the transform and clip tables and the auxiliary block.
+  VkDescriptorSetLayout ui_set0_layout;
+  VkPipelineLayout ui_pipe_layout;
+  VkPipeline ui_pipe[COMP_SHADER_PIPELINE_VK_COUNT];
+  int erf_tex; // the shadow shader's erf table, made on first use
+  // The transform and clip tables an open pass last uploaded, with the source they came from: a
+  // scene draws many runs, and re-copying the tables for each one exhausts the frame ring.
+  VkDeviceSize ui_xf_off, ui_clip_off;
+  size_t ui_xf_bytes, ui_clip_bytes;
+  const void *ui_xf_src, *ui_clip_src;
+  int ui_tables_ready;
   VkDescriptorPool desc_pool;
   VkSampler nearest;
   VkSampler linear;
@@ -683,12 +697,13 @@ static int image_barrier(VkBackend *b, VkCommandBuffer cmd, VkImage image,
   return 1;
 }
 
-static int create_image(VkBackend *b, int w, int h, VkImage *out_image, VkImageView *out_view,
-                        VkDeviceMemory *out_mem, size_t *out_off, VkImageLayout *layout) {
+static int create_image_fmt(VkBackend *b, int w, int h, VkFormat fmt, VkImage *out_image,
+                             VkImageView *out_view, VkDeviceMemory *out_mem, size_t *out_off,
+                             VkImageLayout *layout) {
   VkImageCreateInfo ci = {0};
   ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
   ci.imageType = VK_IMAGE_TYPE_2D;
-  ci.format = VK_FORMAT_B8G8R8A8_UNORM;
+  ci.format = fmt;
   ci.extent.width = (uint32_t)w;
   ci.extent.height = (uint32_t)h;
   ci.extent.depth = 1;
@@ -718,7 +733,7 @@ static int create_image(VkBackend *b, int w, int h, VkImage *out_image, VkImageV
   vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
   vi.image = image;
   vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-  vi.format = VK_FORMAT_B8G8R8A8_UNORM;
+  vi.format = fmt;
   vi.components.r = VK_COMPONENT_SWIZZLE_IDENTITY;
   vi.components.g = VK_COMPONENT_SWIZZLE_IDENTITY;
   vi.components.b = VK_COMPONENT_SWIZZLE_IDENTITY;
@@ -737,6 +752,12 @@ static int create_image(VkBackend *b, int w, int h, VkImage *out_image, VkImageV
   *out_off = off;
   *layout = VK_IMAGE_LAYOUT_UNDEFINED;
   return 1;
+}
+
+static int create_image(VkBackend *b, int w, int h, VkImage *out_image, VkImageView *out_view,
+                        VkDeviceMemory *out_mem, size_t *out_off, VkImageLayout *layout) {
+  return create_image_fmt(b, w, h, VK_FORMAT_B8G8R8A8_UNORM, out_image, out_view, out_mem,
+                          out_off, layout);
 }
 
 static void begin_once(VkBackend *b, VkCommandBuffer cmd) {
@@ -936,18 +957,19 @@ static int ensure_render_pass(VkBackend *b) {
   return 1;
 }
 
-static int ensure_pipeline(VkBackend *b) {
-  if (b->pipeline != VK_NULL_HANDLE) return 1;
+/** Builds one graphics pipeline from the shared SPIR-V module's entry points. */
+static int build_pipeline(VkBackend *b, VkPipelineLayout layout, const char *vs, const char *fs,
+                          int blend_enable, VkPipeline *out) {
   if (!ensure_render_pass(b)) return 0;
   VkPipelineShaderStageCreateInfo stages[2] = {{0}, {0}};
   stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
   stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
   stages[0].module = b->vert;
-  stages[0].pName = "quad_vertex";
+  stages[0].pName = vs;
   stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
   stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
   stages[1].module = b->vert;
-  stages[1].pName = "quad_fragment";
+  stages[1].pName = fs;
   VkPipelineVertexInputStateCreateInfo vertex = {0};
   vertex.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
   VkPipelineInputAssemblyStateCreateInfo ia = {0};
@@ -967,7 +989,7 @@ static int ensure_pipeline(VkBackend *b) {
   ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
   ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
   VkPipelineColorBlendAttachmentState att = {0};
-  att.blendEnable = VK_TRUE;
+  att.blendEnable = blend_enable ? VK_TRUE : VK_FALSE;
   att.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
   att.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
   att.colorBlendOp = VK_BLEND_OP_ADD;
@@ -995,14 +1017,30 @@ static int ensure_pipeline(VkBackend *b) {
   ci.pMultisampleState = &ms;
   ci.pColorBlendState = &blend;
   ci.pDynamicState = &ds;
-  ci.layout = b->pipe_layout;
+  ci.layout = layout;
   ci.renderPass = b->render_pass;
   ci.subpass = 0;
-  if (b->CreateGraphicsPipelines(b->dev, b->cache, 1, &ci, NULL, &b->pipeline) != VK_SUCCESS) {
+  if (b->CreateGraphicsPipelines(b->dev, b->cache, 1, &ci, NULL, out) != VK_SUCCESS) {
     vk_set_why(b, "vkCreateGraphicsPipelines failed");
     return 0;
   }
   return 1;
+}
+
+static int ensure_pipeline(VkBackend *b) {
+  if (b->pipeline != VK_NULL_HANDLE) return 1;
+  return build_pipeline(b, b->pipe_layout, "quad_vertex", "quad_fragment", 1, &b->pipeline);
+}
+
+/** The GPU rasterizer's pipeline named in the shared manifest, built on first use. */
+static int ensure_ui_pipeline(VkBackend *b, const char *name) {
+  int index = comp_shader_pipeline_vk_index(name);
+  if (index < 0) return 0;
+  if (b->ui_pipe[index] != VK_NULL_HANDLE) return 1;
+  const CompShaderPipelineVk *p = &kCompShaderPipelinesVk[index];
+  if (p->surface != COMP_SHADER_SURFACE_BGRA8) return 0; // the offscreen target is BGRA8
+  return build_pipeline(b, b->ui_pipe_layout, p->vertex, p->fragment,
+                        p->blend == COMP_SHADER_BLEND_PREMULTIPLIED, &b->ui_pipe[index]);
 }
 
 static int ensure_target(VkBackend *b, int w, int h) {
@@ -1078,6 +1116,7 @@ static void vk_pass_begin(CompBackend *backend, int target, int w, int h, uint32
   b->CmdSetViewport(b->cmd, 0, 1, &vport);
   b->CmdSetScissor(b->cmd, 0, 1, &scissor);
   b->pass_open = 1;
+  b->ui_tables_ready = 0;
   b->pass_target = target;
   b->pass_w = w;
   b->pass_h = h;
@@ -1185,19 +1224,6 @@ int comp_vulkan_texture_size(CompBackend *backend, int tex, int *w, int *h) {
   return 1;
 }
 
-void comp_vulkan_draw_solid(CompBackend *backend, CompRect rect, const CompRect *clip,
-                            const float premultiplied[4]) {
-  VkBackend *b = (VkBackend *)backend->impl;
-  if (b->white_tex < 0 || rect.w <= 0 || rect.h <= 0 || premultiplied == NULL) return;
-  if (clip != NULL && (clip->w <= 0 || clip->h <= 0)) return;
-  CompMatrix m = comp_matrix_mul(comp_matrix_translate((float)rect.x, (float)rect.y),
-                                 comp_matrix_scale((float)rect.w, (float)rect.h));
-  // The shader multiplies the white sample by the tint and the quad's opacity, so a premultiplied
-  // tint at opacity 1 is exactly the scene's colour.
-  vk_draw_impl(backend, b->white_tex, (CompRect){0, 0, 1, 1}, &m, 1.0f, clip, 0.0f,
-               premultiplied, 0);
-}
-
 static void vk_fill_rect(CompBackend *backend, CompRect rect, uint32_t color) {
   VkBackend *b = (VkBackend *)backend->impl;
   if (b->white_tex < 0 || rect.w <= 0 || rect.h <= 0) return;
@@ -1207,6 +1233,177 @@ static void vk_fill_rect(CompBackend *backend, CompRect rect, uint32_t color) {
                    (float)((color >> 8) & 255u) / 255.0f, 1.0f};
   vk_draw_impl(backend, b->white_tex, (CompRect){0, 0, 1, 1}, &m, (float)(color & 255u) / 255.0f,
                NULL, 0.0f, tint, 0);
+}
+
+/** The shadow shader's erf table: erf over [-4, 4] in one R32_SFLOAT row, sampled with linear
+ *  filtering, exactly as the Metal rasterizer's table. Made on the shadow pipeline's first use. */
+static int ensure_erf_lut(VkBackend *b) {
+  if (b->erf_tex >= 0) return 1;
+  enum { N = 2048 };
+  VkImage image = VK_NULL_HANDLE;
+  VkImageView view = VK_NULL_HANDLE;
+  VkDeviceMemory mem = VK_NULL_HANDLE;
+  size_t off = 0;
+  VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+  if (!create_image_fmt(b, N, 1, VK_FORMAT_R32_SFLOAT, &image, &view, &mem, &off, &layout)) return 0;
+  float vals[N];
+  for (int i = 0; i < N; i++) vals[i] = (float)erf(-4.0 + 8.0 * (double)i / (double)(N - 1));
+  void *map = NULL;
+  VkBuffer buf = VK_NULL_HANDLE;
+  VkDeviceMemory buf_mem = VK_NULL_HANDLE;
+  size_t buf_off = 0;
+  if (!create_buffer(b, sizeof(vals), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &map, &buf, &buf_mem,
+                     &buf_off)) {
+    b->DestroyImageView(b->dev, view, NULL);
+    b->DestroyImage(b->dev, image, NULL);
+    return 0;
+  }
+  memcpy(map, vals, sizeof(vals));
+  b->UnmapMemory(b->dev, buf_mem);
+  begin_once(b, b->upload_cmd);
+  image_barrier(b, b->upload_cmd, image, VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+  VkBufferImageCopy region = {0};
+  region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+  region.imageSubresource.layerCount = 1;
+  region.imageExtent.width = N;
+  region.imageExtent.height = 1;
+  region.imageExtent.depth = 1;
+  b->CmdCopyBufferToImage(b->upload_cmd, buf, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                          &region);
+  image_barrier(b, b->upload_cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  b->EndCommandBuffer(b->upload_cmd);
+  submit_and_wait(b, b->upload_cmd);
+  b->FreeMemory(b->dev, buf_mem, NULL);
+  b->DestroyBuffer(b->dev, buf, NULL);
+  if (b->tex_count >= VK_MAX_TEXTURES) {
+    b->DestroyImageView(b->dev, view, NULL);
+    b->DestroyImage(b->dev, image, NULL);
+    return 0;
+  }
+  int id = b->tex_count++;
+  VkTex *t = &b->tex[id];
+  memset(t, 0, sizeof(*t));
+  t->image = image;
+  t->view = view;
+  t->w = N;
+  t->h = 1;
+  t->used = 1;
+  t->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  b->erf_tex = id;
+  return 1;
+}
+
+/**
+ * Draws a run of the GPU rasterizer's instances with the pipeline `name` from the shared manifest:
+ * `instances` holds `instance_count` records of `instance_stride` bytes, and the transform and clip
+ * tables are the scene's. The blocks are copied into the frame ring, one descriptor set binds
+ * them, and one instanced draw expands the quad the shader's SV_VertexID names. Answers 1 when the
+ * draw was recorded.
+ */
+int comp_vulkan_ui_draw(CompBackend *backend, const char *pipeline, int vertex_count,
+                        const void *instances, int instance_count, size_t instance_stride,
+                        const void *xforms, int xform_count, const void *clips, int clip_count,
+                        const void *aux, size_t aux_bytes, int tex0, int tex1) {
+  if (backend == NULL || backend->impl == NULL) return 0;
+  VkBackend *b = (VkBackend *)backend->impl;
+  if (!b->pass_open || pipeline == NULL || instances == NULL || instance_count <= 0) return 0;
+  if (instance_stride == 0 || xform_count <= 0 || clip_count <= 0) return 0;
+  if (!ensure_ui_pipeline(b, pipeline)) return 0;
+  int index = comp_shader_pipeline_vk_index(pipeline);
+  if (index < 0) return 0;
+  if (strcmp(pipeline, "ui_shadow") == 0 && tex1 < 0) {
+    if (!ensure_erf_lut(b)) return 0;
+    tex1 = b->erf_tex;
+  }
+  VkDeviceSize inst_off = 0, xf_off = 0, clip_off = 0, aux_off = 0;
+  size_t inst_bytes = (size_t)instance_count * instance_stride;
+  size_t xf_bytes = (size_t)xform_count * sizeof(GpuTransform);
+  size_t clip_bytes = (size_t)clip_count * sizeof(GpuClip);
+  if (!frame_slot(b, inst_bytes, &inst_off)) return 0;
+  memcpy((unsigned char *)b->frame_ptr + inst_off, instances, inst_bytes);
+  // The tables are one scene's for the whole pass: upload them once and share the offsets across
+  // its runs (a hundred clips under alternating runs would otherwise copy the tables for every
+  // run and overrun the ring).
+  if (!b->ui_tables_ready || b->ui_xf_src != xforms || b->ui_xf_bytes != xf_bytes ||
+      b->ui_clip_src != clips || b->ui_clip_bytes != clip_bytes) {
+    if (!frame_slot(b, xf_bytes, &xf_off)) return 0;
+    memcpy((unsigned char *)b->frame_ptr + xf_off, xforms, xf_bytes);
+    if (!frame_slot(b, clip_bytes, &clip_off)) return 0;
+    memcpy((unsigned char *)b->frame_ptr + clip_off, clips, clip_bytes);
+    b->ui_xf_off = xf_off;
+    b->ui_xf_bytes = xf_bytes;
+    b->ui_xf_src = xforms;
+    b->ui_clip_off = clip_off;
+    b->ui_clip_bytes = clip_bytes;
+    b->ui_clip_src = clips;
+    b->ui_tables_ready = 1;
+  } else {
+    xf_off = b->ui_xf_off;
+    clip_off = b->ui_clip_off;
+  }
+  if (aux != NULL && aux_bytes > 0) {
+    if (!frame_slot(b, aux_bytes, &aux_off)) return 0;
+    memcpy((unsigned char *)b->frame_ptr + aux_off, aux, aux_bytes);
+  }
+  if (tex0 < 0) tex0 = b->white_tex >= 0 ? b->white_tex : 0;
+  if (tex1 < 0) tex1 = tex0;
+  int i0 = tex_index(b, tex0);
+  int i1 = tex_index(b, tex1);
+  if (i0 < 0 || i1 < 0) return 0;
+
+  VkDescriptorSet sets[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+  VkDescriptorSetLayout layouts[2] = {b->ui_set0_layout, b->set1_layout};
+  VkDescriptorSetAllocateInfo ai = {0};
+  ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+  ai.descriptorPool = b->desc_pool;
+  ai.descriptorSetCount = 2;
+  ai.pSetLayouts = layouts;
+  if (b->AllocateDescriptorSets(b->dev, &ai, sets) != VK_SUCCESS) return 0;
+
+  VkDescriptorBufferInfo blocks[4] = {
+      {b->frame_buf, inst_off, inst_bytes},
+      {b->frame_buf, xf_off, xf_bytes},
+      {b->frame_buf, clip_off, clip_bytes},
+      {b->frame_buf, aux_bytes > 0 ? aux_off : xf_off, aux_bytes > 0 ? aux_bytes : xf_bytes},
+  };
+  VkWriteDescriptorSet writes[6];
+  memset(writes, 0, sizeof(writes));
+  for (int i = 0; i < 4; i++) {
+    writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[i].dstSet = sets[0];
+    writes[i].dstBinding = (uint32_t)(i == 3 ? 4 : i);
+    writes[i].descriptorCount = 1;
+    writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[i].pBufferInfo = &blocks[i];
+  }
+  VkDescriptorImageInfo img0 = {VK_NULL_HANDLE, b->tex[i0].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  VkDescriptorImageInfo img1 = {VK_NULL_HANDLE, b->tex[i1].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  writes[4].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+  writes[4].dstSet = sets[1];
+  writes[4].dstBinding = 0;
+  writes[4].descriptorCount = 1;
+  writes[4].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+  writes[4].pImageInfo = &img0;
+  writes[5].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+  writes[5].dstSet = sets[1];
+  writes[5].dstBinding = 1;
+  writes[5].descriptorCount = 1;
+  writes[5].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+  writes[5].pImageInfo = &img1;
+  b->UpdateDescriptorSets(b->dev, 6, writes, 0, NULL);
+
+  float view[2] = {(float)b->pass_w, (float)b->pass_h};
+  b->CmdBindPipeline(b->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, b->ui_pipe[index]);
+  b->CmdBindDescriptorSets(b->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, b->ui_pipe_layout, 0, 2, sets, 0,
+                           NULL);
+  b->CmdPushConstants(b->cmd, b->ui_pipe_layout,
+                      VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(view),
+                      view);
+  b->CmdDraw(b->cmd, (uint32_t)vertex_count, (uint32_t)instance_count, 0, 0);
+  b->draws++;
+  return 1;
 }
 
 static void vk_present(CompBackend *backend) {
@@ -1368,6 +1565,11 @@ static void vk_destroy(CompBackend *backend) {
     if (b->nearest != VK_NULL_HANDLE) b->DestroySampler(b->dev, b->nearest, NULL);
     if (b->linear != VK_NULL_HANDLE) b->DestroySampler(b->dev, b->linear, NULL);
     if (b->desc_pool != VK_NULL_HANDLE) b->DestroyDescriptorPool(b->dev, b->desc_pool, NULL);
+    for (size_t i = 0; i < COMP_SHADER_PIPELINE_VK_COUNT; i++) {
+      if (b->ui_pipe[i] != VK_NULL_HANDLE) b->DestroyPipeline(b->dev, b->ui_pipe[i], NULL);
+    }
+    if (b->ui_pipe_layout != VK_NULL_HANDLE) b->DestroyPipelineLayout(b->dev, b->ui_pipe_layout, NULL);
+    if (b->ui_set0_layout != VK_NULL_HANDLE) b->DestroyDescriptorSetLayout(b->dev, b->ui_set0_layout, NULL);
     if (b->pipe_layout != VK_NULL_HANDLE) b->DestroyPipelineLayout(b->dev, b->pipe_layout, NULL);
     if (b->set0_layout != VK_NULL_HANDLE) b->DestroyDescriptorSetLayout(b->dev, b->set0_layout, NULL);
     if (b->set1_layout != VK_NULL_HANDLE) b->DestroyDescriptorSetLayout(b->dev, b->set1_layout, NULL);
@@ -1452,6 +1654,33 @@ static int create_layouts(VkBackend *b) {
   sizes[1].descriptorCount = 4096;
   sizes[2].type = VK_DESCRIPTOR_TYPE_SAMPLER;
   sizes[2].descriptorCount = 4096;
+  // The GPU rasterizer's set 0: the frame ring's instance block (0), transform table (1), clip
+  // table (2) and auxiliary block (4), exactly the Slang source's binding table.
+  VkDescriptorSetLayoutBinding ub[4];
+  memset(ub, 0, sizeof(ub));
+  const uint32_t ubinding[4] = {0, 1, 2, 4};
+  for (int i = 0; i < 4; i++) {
+    ub[i].binding = ubinding[i];
+    ub[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    ub[i].descriptorCount = 1;
+    ub[i].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+  }
+  VkDescriptorSetLayoutCreateInfo ul = {0};
+  ul.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+  ul.bindingCount = 4;
+  ul.pBindings = ub;
+  if (b->CreateDescriptorSetLayout(b->dev, &ul, NULL, &b->ui_set0_layout) != VK_SUCCESS) return 0;
+  VkPushConstantRange upush = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                               sizeof(float) * 2};
+  VkPipelineLayoutCreateInfo upipe = {0};
+  upipe.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+  upipe.setLayoutCount = 2;
+  VkDescriptorSetLayout usets[2] = {b->ui_set0_layout, b->set1_layout};
+  upipe.pSetLayouts = usets;
+  upipe.pushConstantRangeCount = 1;
+  upipe.pPushConstantRanges = &upush;
+  if (b->CreatePipelineLayout(b->dev, &upipe, NULL, &b->ui_pipe_layout) != VK_SUCCESS) return 0;
+
   VkDescriptorPoolCreateInfo pi = {0};
   pi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
   pi.maxSets = 8192;
@@ -2368,6 +2597,7 @@ static CompBackend *vk_backend_build(int width, int height, const CompVkWindowSu
   backend->vt = &VK_PROC;
   backend->impl = b;
   b->white_tex = -1;
+  b->erf_tex = -1;
   b->pass_target = -2;
   if (window != NULL) b->window = *window;
   b->GetInstanceProcAddr = g_gipa;

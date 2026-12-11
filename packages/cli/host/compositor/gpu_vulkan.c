@@ -44,75 +44,24 @@ typedef struct {
   int entry_cap;
   size_t entry_bytes;
   unsigned long long stamp;
+  // Instance runs for the polygon and shadow pipelines, reused between frames.
+  GpuPoly *polys;
+  int poly_cap;
+  GpuShadow *shadows;
+  int shadow_cap;
+  GpuQuad *quads;
+  int quad_cap;
+  GpuImage *images;
+  int image_cap;
 } GpuVulkan;
 
-enum { QUAD_UNSUPPORTED = 0, QUAD_PAINT = 1, QUAD_EMPTY = 2 };
-
-/** The device rectangle a solid, axis-aligned quad covers, clipped to its rect clip. Answers
- *  QUAD_UNSUPPORTED for a quad this encoder cannot reproduce exactly (curves, a ring, a rotation
- *  or flip, an edge the scene did not snap), and QUAD_EMPTY when the clip leaves nothing. */
-static int quad_rect(const GpuScene *scene, const GpuQuad *q, CompRect *out, CompRect *clip_out,
-                     int pw, int ph) {
-  if (q->flags != GPU_QUAD_AXIS_FAST) return QUAD_UNSUPPORTED;
-  for (int i = 0; i < 4; i++) {
-    if (q->radii0[i] != 0.0f || q->radii1[i] != 0.0f) return QUAD_UNSUPPORTED;
-  }
-  if (q->xform_id >= (gpu_u32)scene->transform_count) return QUAD_UNSUPPORTED;
-  const GpuTransform *x = &scene->transforms[q->xform_id];
-  if (x->m[1] != 0.0f || x->m[2] != 0.0f || x->m[0] <= 0.0f || x->m[3] <= 0.0f) {
-    return QUAD_UNSUPPORTED;
-  }
-  double ex[4] = {
-      (double)x->m[0] * q->box[0] + x->t[0],
-      (double)x->m[3] * q->box[1] + x->t[1],
-      (double)x->m[0] * (q->box[0] + q->box[2]) + x->t[0],
-      (double)x->m[3] * (q->box[1] + q->box[3]) + x->t[1],
-  };
-  for (int i = 0; i < 4; i++) {
-    double r = (double)(int)(ex[i] + (ex[i] < 0 ? -0.5 : 0.5));
-    if (ex[i] - r > 0.02 || r - ex[i] > 0.02) return QUAD_UNSUPPORTED;
-    ex[i] = r;
-  }
-  if (ex[0] < 0) ex[0] = 0;
-  if (ex[1] < 0) ex[1] = 0;
-  if (ex[2] > pw) ex[2] = pw;
-  if (ex[3] > ph) ex[3] = ph;
-  double cx0 = 0, cy0 = 0, cx1 = pw, cy1 = ph;
-  if (q->clip_id < (gpu_u32)scene->clip_count) {
-    const GpuClip *c = &scene->clips[q->clip_id];
-    // The shader evaluates a curved clip analytically; this encoder only reproduces a rect clip.
-    if (c->curve0_mode != GPU_CLIP_CURVE_NONE || c->curve1_mode != GPU_CLIP_CURVE_NONE) {
-      return QUAD_UNSUPPORTED;
-    }
-    cx0 = c->rect[0];
-    cy0 = c->rect[1];
-    cx1 = c->rect[2];
-    cy1 = c->rect[3];
-    // This encoder draws into whole pixels; a fractional clip edge truncated to the pixel grid
-    // would move the fill and drop its edge coverage, so that frame replays instead.
-    double edge[4] = {cx0, cy0, cx1, cy1};
-    for (int i = 0; i < 4; i++) {
-      // The scene snaps device-space clips to whole pixels, so an integral value passes exactly.
-      // Anything else -- even a thousandth of a pixel -- would be truncated, moving the fill, so
-      // the frame replays instead.
-      double r = (double)(long long)edge[i];
-      if (edge[i] != r) return QUAD_UNSUPPORTED;
-    }
-  }
-  double x0 = ex[0] > cx0 ? ex[0] : cx0;
-  double y0 = ex[1] > cy0 ? ex[1] : cy0;
-  double x1 = ex[2] < cx1 ? ex[2] : cx1;
-  double y1 = ex[3] < cy1 ? ex[3] : cy1;
-  if (x1 <= x0 || y1 <= y0) return QUAD_EMPTY;
-  out->x = (int)x0;
-  out->y = (int)y0;
-  out->w = (int)(x1 - x0);
-  out->h = (int)(y1 - y0);
-  clip_out->x = 0;
-  clip_out->y = 0;
-  clip_out->w = pw;
-  clip_out->h = ph;
-  return QUAD_PAINT;
+/** Whether the clip the primitive names cuts with a corner arc: the shadow and polygon pipelines
+ *  evaluate a rect clip only (rounded clips are their own stage). */
+static int clip_is_curved(const GpuScene *scene, uint32_t clip_id) {
+  // A primitive naming a clip the scene does not hold would read past the shader's table.
+  if (clip_id >= (gpu_u32)scene->clip_count) return 1;
+  const GpuClip *c = &scene->clips[clip_id];
+  return c->curve0_mode != GPU_CLIP_CURVE_NONE || c->curve1_mode != GPU_CLIP_CURVE_NONE;
 }
 
 /** The scene holds only the primitive kinds this device encodes. Checked before any pass starts,
@@ -122,15 +71,31 @@ static int scene_supported(const GpuScene *scene) {
     const GpuDraw *d = &scene->draws[i];
     if (d->kind == GPU_BATCH_QUAD) {
       if (d->index >= (uint32_t)scene->quad_count) return 0;
-      CompRect rect, clip;
-      if (quad_rect(scene, &scene->quads[d->index], &rect, &clip, scene->pw, scene->ph) ==
-          QUAD_UNSUPPORTED) {
-        return 0;
-      }
+      const GpuQuad *q = &scene->quads[d->index];
+      if (q->xform_id >= (gpu_u32)scene->transform_count) return 0;
+      if (clip_is_curved(scene, q->clip_id)) return 0;
       continue;
     }
     if (d->kind == GPU_BATCH_IMAGE) {
       if (d->index >= (uint32_t)scene->image_count) return 0;
+      const GpuImage *im = &scene->images[d->index];
+      if (im->xform_id >= (gpu_u32)scene->transform_count) return 0;
+      if (clip_is_curved(scene, im->clip_id)) return 0;
+      continue;
+    }
+    if (d->kind == GPU_BATCH_POLY) {
+      if (d->index >= (uint32_t)scene->poly_count) return 0;
+      const GpuPoly *g = &scene->polys[d->index];
+      if (g->xform_id >= (gpu_u32)scene->transform_count) return 0;
+      if (g->count < 3u || g->count > 8u) return 0;
+      if (clip_is_curved(scene, g->clip_id)) return 0;
+      continue;
+    }
+    if (d->kind == GPU_BATCH_SHADOW) {
+      if (d->index >= (uint32_t)scene->shadow_count) return 0;
+      const GpuShadow *sh = &scene->shadows[d->index];
+      if (sh->xform_id >= (gpu_u32)scene->transform_count) return 0;
+      if (clip_is_curved(scene, sh->clip_id)) return 0;
       continue;
     }
     return 0;
@@ -138,66 +103,81 @@ static int scene_supported(const GpuScene *scene) {
   return 1;
 }
 
-static int encode_quad(GpuVulkan *g, const GpuScene *scene, const GpuQuad *q) {
-  CompRect rect, clip;
-  int kind = quad_rect(scene, q, &rect, &clip, scene->pw, scene->ph);
-  if (kind == QUAD_UNSUPPORTED) return 0;
-  if (kind == QUAD_EMPTY) return 1;
-  // The scene's fill colour is premultiplied and the shader's tint multiplies it straight through.
-  const float pm[4] = {q->fill_color[0], q->fill_color[1], q->fill_color[2], q->fill_color[3]};
-  comp_vulkan_draw_solid(g->backend, rect, &clip, pm);
+static int reserve_quads(GpuVulkan *g, int n) {
+  if (n <= g->quad_cap) return 1;
+  int cap = n < 256 ? 256 : n;
+  GpuQuad *next = (GpuQuad *)realloc(g->quads, (size_t)cap * sizeof(GpuQuad));
+  if (next == NULL) return 0;
+  g->quads = next;
+  g->quad_cap = cap;
   return 1;
 }
 
-static int encode_image(GpuVulkan *g, const GpuScene *scene, const GpuImage *im) {
-  if (im->xform_id >= (gpu_u32)scene->transform_count) return 0;
-  const GpuTransform *x = &scene->transforms[im->xform_id];
-  if (x->m[1] != 0.0f || x->m[2] != 0.0f || x->m[0] <= 0.0f || x->m[3] <= 0.0f) return 0;
-  int tw = 0, th = 0;
-  if (!comp_vulkan_texture_size(g->backend, (int)im->texture_id, &tw, &th) || tw <= 0 || th <= 0) {
-    return 0;
-  }
-  double dbox[4] = {
-      (double)x->m[0] * im->dst_box[0] + x->t[0],
-      (double)x->m[3] * im->dst_box[1] + x->t[1],
-      (double)x->m[0] * (im->dst_box[0] + im->dst_box[2]) + x->t[0],
-      (double)x->m[3] * (im->dst_box[1] + im->dst_box[3]) + x->t[1],
-  };
-  for (int i = 0; i < 4; i++) {
-    double r = (double)(int)(dbox[i] + (dbox[i] < 0 ? -0.5 : 0.5));
-    if (dbox[i] - r > 0.02 || r - dbox[i] > 0.02) return 0;
-    dbox[i] = r;
-  }
-  double dx0 = dbox[0], dy0 = dbox[1], dx1 = dbox[2], dy1 = dbox[3];
-  if (dx1 <= dx0 || dy1 <= dy0) return 1; // clipped away entirely
-  CompRect src = {(int)(im->src_uv[0] * tw + 0.5f), (int)(im->src_uv[1] * th + 0.5f),
-                  (int)((im->src_uv[2] - im->src_uv[0]) * tw + 0.5f),
-                  (int)((im->src_uv[3] - im->src_uv[1]) * th + 0.5f)};
-  if (src.w <= 0 || src.h <= 0) return 0;
-  CompMatrix m = comp_matrix_mul(comp_matrix_translate((float)dx0, (float)dy0),
-                                 comp_matrix_scale((float)((dx1 - dx0) / src.w),
-                                                   (float)((dy1 - dy0) / src.h)));
-  CompRect clip_rect;
-  const CompRect *clip = NULL;
-  if (im->clip_id < (gpu_u32)scene->clip_count) {
-    const GpuClip *c = &scene->clips[im->clip_id];
-    if (c->curve0_mode != GPU_CLIP_CURVE_NONE || c->curve1_mode != GPU_CLIP_CURVE_NONE) return 0;
-    double edge[4] = {c->rect[0], c->rect[1], c->rect[2], c->rect[3]};
-    for (int i = 0; i < 4; i++) {
-      if (edge[i] != (double)(long long)edge[i]) return 0;
-    }
-    clip_rect.x = (int)(c->rect[0] + 0.5);
-    clip_rect.y = (int)(c->rect[1] + 0.5);
-    clip_rect.w = (int)(c->rect[2] + 0.5) - clip_rect.x;
-    clip_rect.h = (int)(c->rect[3] + 0.5) - clip_rect.y;
-    if (clip_rect.w <= 0 || clip_rect.h <= 0) return 0;
-    clip = &clip_rect;
-  }
-  float opacity = im->tint[3];
-  if (opacity <= 0.0f) return 1;
-  if (opacity > 1.0f) opacity = 1.0f;
-  g->backend->vt->draw_quad(g->backend, (int)im->texture_id, src, &m, opacity, clip, 0.0f);
+static int reserve_images(GpuVulkan *g, int n) {
+  if (n <= g->image_cap) return 1;
+  int cap = n < 64 ? 64 : n;
+  GpuImage *next = (GpuImage *)realloc(g->images, (size_t)cap * sizeof(GpuImage));
+  if (next == NULL) return 0;
+  g->images = next;
+  g->image_cap = cap;
   return 1;
+}
+
+static int reserve_polys(GpuVulkan *g, int n) {
+  if (n <= g->poly_cap) return 1;
+  int cap = n < 64 ? 64 : n;
+  GpuPoly *next = (GpuPoly *)realloc(g->polys, (size_t)cap * sizeof(GpuPoly));
+  if (next == NULL) return 0;
+  g->polys = next;
+  g->poly_cap = cap;
+  return 1;
+}
+
+static int reserve_shadows(GpuVulkan *g, int n) {
+  if (n <= g->shadow_cap) return 1;
+  int cap = n < 32 ? 32 : n;
+  GpuShadow *next = (GpuShadow *)realloc(g->shadows, (size_t)cap * sizeof(GpuShadow));
+  if (next == NULL) return 0;
+  g->shadows = next;
+  g->shadow_cap = cap;
+  return 1;
+}
+
+/** Draws one run of consecutive polygons through the shared ui_poly pipeline. */
+static int encode_poly_run(GpuVulkan *g, const GpuScene *scene, const GpuDraw *draws, int n) {
+  if (!reserve_polys(g, n)) return 0;
+  for (int i = 0; i < n; i++) g->polys[i] = scene->polys[draws[i].index];
+  return comp_vulkan_ui_draw(g->backend, "ui_poly", 4, g->polys, n, sizeof(GpuPoly),
+                             scene->transforms, scene->transform_count, scene->clips,
+                             scene->clip_count, NULL, 0, -1, -1);
+}
+
+/** Draws one run of consecutive box shadows through the shared ui_shadow pipeline. */
+static int encode_shadow_run(GpuVulkan *g, const GpuScene *scene, const GpuDraw *draws, int n) {
+  if (!reserve_shadows(g, n)) return 0;
+  for (int i = 0; i < n; i++) g->shadows[i] = scene->shadows[draws[i].index];
+  return comp_vulkan_ui_draw(g->backend, "ui_shadow", 4, g->shadows, n, sizeof(GpuShadow),
+                             scene->transforms, scene->transform_count, scene->clips,
+                             scene->clip_count, NULL, 0, -1, -1);
+}
+
+/** Draws one run of consecutive quads through the shared ui_quad pipeline: the shader computes
+ *  the exact coverage for solid fills, rings (borders) and rounded or turned rectangles. */
+static int encode_quad_run(GpuVulkan *g, const GpuScene *scene, const GpuDraw *draws, int n) {
+  if (!reserve_quads(g, n)) return 0;
+  for (int i = 0; i < n; i++) g->quads[i] = scene->quads[draws[i].index];
+  return comp_vulkan_ui_draw(g->backend, "ui_quad", 4, g->quads, n, sizeof(GpuQuad),
+                             scene->transforms, scene->transform_count, scene->clips,
+                             scene->clip_count, NULL, 0, -1, -1);
+}
+
+static int encode_image_run(GpuVulkan *g, const GpuScene *scene, const GpuDraw *draws, int n,
+                            int tex) {
+  if (!reserve_images(g, n)) return 0;
+  for (int i = 0; i < n; i++) g->images[i] = scene->images[draws[i].index];
+  return comp_vulkan_ui_draw(g->backend, "ui_image", 4, g->images, n, sizeof(GpuImage),
+                             scene->transforms, scene->transform_count, scene->clips,
+                             scene->clip_count, NULL, 0, tex, -1);
 }
 
 static int vk_begin_frame(void *impl) {
@@ -226,14 +206,36 @@ static int vk_draw_scene(void *impl, const GpuScene *scene, int target, int pw, 
   }
   g->backend->vt->pass_begin(g->backend, tex, pw, ph, scene->background);
   int drew = 0;
-  for (int i = 0; i < scene->draw_count; i++) {
+  for (int i = 0; i < scene->draw_count;) {
     const GpuDraw *d = &scene->draws[i];
     if (d->kind == GPU_BATCH_QUAD) {
-      if (!encode_quad(g, scene, &scene->quads[d->index])) return 0;
-      drew++;
+      int run = 0;
+      while (i + run < scene->draw_count && scene->draws[i + run].kind == GPU_BATCH_QUAD) run++;
+      if (!encode_quad_run(g, scene, &scene->draws[i], run)) return 0;
+      drew += run;
+      i += run;
     } else if (d->kind == GPU_BATCH_IMAGE) {
-      if (!encode_image(g, scene, &scene->images[d->index])) return 0;
-      drew++;
+      int run = 0;
+      uint32_t tex = scene->images[d->index].texture_id;
+      while (i + run < scene->draw_count && scene->draws[i + run].kind == GPU_BATCH_IMAGE &&
+             scene->images[scene->draws[i + run].index].texture_id == tex) {
+        run++;
+      }
+      if (!encode_image_run(g, scene, &scene->draws[i], run, (int)tex)) return 0;
+      drew += run;
+      i += run;
+    } else if (d->kind == GPU_BATCH_POLY) {
+      int run = 0;
+      while (i + run < scene->draw_count && scene->draws[i + run].kind == GPU_BATCH_POLY) run++;
+      if (!encode_poly_run(g, scene, &scene->draws[i], run)) return 0;
+      drew += run;
+      i += run;
+    } else if (d->kind == GPU_BATCH_SHADOW) {
+      int run = 0;
+      while (i + run < scene->draw_count && scene->draws[i + run].kind == GPU_BATCH_SHADOW) run++;
+      if (!encode_shadow_run(g, scene, &scene->draws[i], run)) return 0;
+      drew += run;
+      i += run;
     } else {
       return 0;
     }
@@ -428,6 +430,10 @@ void gpu_vulkan_destroy(GpuRasterDevice *dev) {
       if (g->entries[i].tex >= 0) g->backend->vt->tex_destroy(g->backend, g->entries[i].tex);
     }
     free(g->entries);
+    free(g->polys);
+    free(g->shadows);
+    free(g->quads);
+    free(g->images);
     free(g);
   }
   free(dev);
