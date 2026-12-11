@@ -25,11 +25,14 @@ const PAGE = `<!doctype html>
 body { margin: 0; }
 button { position: absolute; left: 10px; width: 100px; height: 24px; }
 #open { top: 10px; } #save { top: 44px; } #dir { top: 78px; }
+#blob { top: 112px; } #pending { top: 112px; left: 220px; }
 #drop { position: absolute; left: 10px; top: 130px; width: 200px; height: 60px; background: #eeeeee; }
 </style></head><body>
 <button id="open">open</button>
 <button id="save">save</button>
 <button id="dir">dir</button>
+<button id="blob">blob</button>
+<button id="pending">pending</button>
 <div id="drop">drop here</div>
 <script src="app.ts"></script>
 </body></html>`;
@@ -60,6 +63,21 @@ document.getElementById("save")!.addEventListener("click", () => {
       return w.write("hello writable").then(() => w.seek(6)).then(() => w.write("WRITABLE")).then(() => w.close());
     });
   }).then(() => log("save wrote")).catch((e: any) => fail("save err", e));
+});
+
+document.getElementById("blob")!.addEventListener("click", () => {
+  showSaveFilePicker({ suggestedName: "blob.txt" }).then((handle: any) => {
+    return handle.createWritable().then((w: any) => w.write(new Blob(["blob bytes"], { type: "text/plain" })).then(() => w.close()));
+  }).then(() => log("blob wrote")).catch((e: any) => fail("blob err", e));
+});
+
+document.getElementById("pending")!.addEventListener("click", () => {
+  showSaveFilePicker({ suggestedName: "pending.txt" }).then((handle: any) => {
+    return handle.createWritable().then((w: any) => {
+      const written = w.write(new Blob(["pending bytes"], { type: "text/plain" }));
+      return w.close().then(() => written).then(() => log("pending wrote"));
+    });
+  }).catch((e: any) => fail("pending err", e));
 });
 
 document.getElementById("dir")!.addEventListener("click", () => {
@@ -156,6 +174,18 @@ const saved = body(run("click #save | wait 200", { NATIVE_PICKER_FILES: out }));
 for (const line of saved) console.log(`     got ${line}`);
 check("the save picker writes a file", existsSync(out) && readFileSync(out, "utf8") === "hello WRITABLE",
   existsSync(out) ? JSON.stringify(readFileSync(out, "utf8")) : "no file");
+
+const blobOut = join(fixtures, "blob.txt");
+const blobWrite = body(run("click #blob | wait 300", { NATIVE_PICKER_FILES: blobOut }));
+for (const line of blobWrite) console.log(`     got ${line}`);
+check("a Blob writes its bytes", existsSync(blobOut) && readFileSync(blobOut, "utf8") === "blob bytes",
+  existsSync(blobOut) ? JSON.stringify(readFileSync(blobOut, "utf8")) : "no file");
+
+const pendingOut = join(fixtures, "pending.txt");
+const pendingWrite = body(run("click #pending | wait 300", { NATIVE_PICKER_FILES: pendingOut }));
+for (const line of pendingWrite) console.log(`     got ${line}`);
+check("close waits for a pending write", existsSync(pendingOut) && readFileSync(pendingOut, "utf8") === "pending bytes",
+  existsSync(pendingOut) ? JSON.stringify(readFileSync(pendingOut, "utf8")) : "no file");
 
 const directory = body(run("click #dir | wait 400", { NATIVE_PICKER_FILES: folder }));
 for (const line of directory) console.log(`     got ${line}`);

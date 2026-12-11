@@ -9,7 +9,7 @@
 
 import { mkdir, readFile, readdir, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { File, consumeUserActivation, hasTransientActivation } from "./dom.ts";
+import { Blob, File, consumeUserActivation, hasTransientActivation } from "./dom.ts";
 import { fileTypeNamed } from "./file-types.ts";
 
 /** The last segment of a path, "/" or "\\" separated: the file or folder's own name. */
@@ -225,8 +225,9 @@ export class FileSystemDirectoryHandle extends FileSystemHandle {
     if (!(possibleDescendant instanceof FileSystemHandle)) {
       return Promise.reject(new Error("TypeError: Failed to execute 'resolve' on 'FileSystemDirectoryHandle': The argument is not a FileSystemHandle."));
     }
-    const root = this.path;
-    const target = possibleDescendant.canonicalPath();
+    // Windows hands paths with backslashes; the comparison and the answer use "/".
+    const root = this.path.split("\\").join("/");
+    const target = possibleDescendant.canonicalPath().split("\\").join("/");
     if (target === root) return Promise.resolve([]);
     const prefix = root.endsWith("/") ? root : root + "/";
     if (!target.startsWith(prefix)) return Promise.resolve(null);
@@ -318,6 +319,8 @@ export class FileSystemWritableFileStream {
   private done: Promise<void>;
   private settle: (() => void) | null = null;
   private reject: ((error: Error) => void) | null = null;
+  /** The writes submitted so far, in order; close() waits for all of them. */
+  private queue: Promise<void> = Promise.resolve();
 
   constructor(target: string, bytes: Uint8Array) {
     this.target = target;
@@ -336,8 +339,20 @@ export class FileSystemWritableFileStream {
   }
 
   /** Writes a chunk, or runs a write parameter ({type: "seek"|"truncate"|"write"}). */
-  async write(chunk: any): Promise<void> {
-    if (this.locked) throw new Error("TypeError: Failed to execute 'write' on 'FileSystemWritableFileStream': The stream is locked.");
+  write(chunk: any): Promise<void> {
+    if (this.locked) return Promise.reject(new Error("TypeError: Failed to execute 'write' on 'FileSystemWritableFileStream': The stream is locked."));
+    const run = this.queue.then(() => this.writeNow(chunk));
+    this.queue = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  /** Runs one write once the writes before it have finished. */
+  private async writeNow(chunk: any): Promise<void> {
+    // A Blob or File carries a `type` (its MIME type); it is data, not a write command.
+    if (chunk instanceof Blob) {
+      await this.put(new Uint8Array(await chunk.arrayBuffer()));
+      return;
+    }
     if (chunk !== null && typeof chunk === "object" && typeof (chunk as any).type === "string") {
       const params = chunk as any;
       const type = String(params.type);
@@ -395,6 +410,9 @@ export class FileSystemWritableFileStream {
     if (this.aborted) throw abortError("Failed to execute 'close' on 'FileSystemWritableFileStream': The stream was aborted.");
     if (this.closed) return;
     this.closed = true;
+    // A write submitted before close may still be waiting to run; closing before it lands would
+    // save the bytes as they were, or an empty buffer.
+    await this.queue;
     if (this.settle !== null) this.settle();
     const partial = this.target + ".native-writable";
     try {
