@@ -561,7 +561,9 @@ export function cancelTransitionOnDetach(node: Node): void {
         for (const c of a.customs) clearAnimatedCustom(el, c.name);
         canceled = true;
       };
-      for (const a of st.anims) if (a !== null) cancelRun(a);
+      // A run that already finished has reported animationend and is no styled effect left to
+      // cancel: removing the element is silent for it. Only the runs still going are cancelled.
+      for (const a of st.anims) if (a !== null && !a.done) cancelRun(a);
       st.anims = [];
       if (canceled) {
         // The values the CSS runs wrote go back to the cascade now, so a detached element reads

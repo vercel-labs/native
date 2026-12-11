@@ -219,5 +219,43 @@ requestAnimationFrame(frame);
     out === "" ? "no output" : out);
 }
 
+// An effect that already finished does not report a cancel when its element is removed:
+// animationend was its one completion event, and taking a finished effect out of the page is
+// silent. The finished run still sits in the element's animation state (getAnimations reports it
+// with fill forwards), so the detach path has to leave it alone.
+{
+  const html = `<!doctype html><html><head><title>finished</title>
+<style>
+html, body { margin: 0; }
+.fin { width: 100px; height: 100px; background: #000; animation: grow 100ms linear forwards; }
+@keyframes grow { from { opacity: 0 } to { opacity: 1 } }
+</style></head><body><div id="stage"><div id="fin" class="fin"></div></div>
+<script type="module" src="app.ts"></script></body></html>`;
+  const app = `const fin = document.getElementById("fin")!;
+const stage = document.getElementById("stage")!;
+let end = "";
+let cancel = "";
+let live = "";
+fin.addEventListener("animationend", () => { end = "end"; });
+fin.addEventListener("animationcancel", () => { cancel = "cancel"; });
+function frame(now: number): void {
+  if (now >= 250 && live === "") {
+    live = String(fin.getAnimations().length);
+    stage.removeChild(fin);
+  }
+  if (now >= 300) {
+    console.log("done end=" + end + " cancel=" + cancel + " live=" + live);
+    return;
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+`;
+  const out = runPage("finished", html, app,
+    "frame 0 | frame 50 | frame 100 | frame 150 | frame 250 | frame 300");
+  ok("removing an element whose animation already finished reports no animationcancel",
+    out.includes("done end=end cancel= live=1"), out === "" ? "no output" : out);
+}
+
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);
