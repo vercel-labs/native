@@ -6,7 +6,7 @@ import {
   ClipboardEvent, DataTransfer, Element, Event, HTMLInputElement, HTMLTextAreaElement, InputEvent, Node, Range,
   dispatch, document, editingHostFor, focusState, trusted,
 } from "./dom.ts";
-import { clipboardData, writeClipboardData } from "./clipboard.ts";
+import { clipboardFormat, clipboardFormatDeferred, writeClipboardData } from "./clipboard.ts";
 import { insertTextInto, offsetOfPoint, pointAtOffset, selectionIn } from "./editable.ts";
 import { noteHostEdit, redoHostEdit, undoHostEdit } from "./editing-history.ts";
 
@@ -92,12 +92,28 @@ export function cutFieldText(el: HTMLInputElement | HTMLTextAreaElement): boolea
  * newlines. Returns whether the page changed.
  */
 export function pasteAt(target: Node): boolean {
-  const dt = clipboardData();
+  let changed = false;
+  // The selection's text may come from another program through a pipe, so the host is allowed to
+  // answer on a later event-loop turn: the paste event then fires when the text lands, as a
+  // browser's does, rather than holding the frame it was asked in.
+  const deliver = (text: string) => {
+    changed = dispatchPaste(target, text);
+  };
+  if (clipboardFormatDeferred("text/plain", deliver)) return false;
+  return changed;
+}
+
+/** Fires the paste event with `text` and the clipboard's markup, then applies the default action
+ *  for a field. Answers whether the page changed. */
+function dispatchPaste(target: Node, text: string): boolean {
+  const dt = new DataTransfer();
+  if (text !== "") dt.setData("text/plain", text);
+  const html = clipboardFormat("text/html");
+  if (html !== "") dt.setData("text/html", html);
   const ev = trusted(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: dt }));
   dispatch(ev, target);
   // A handler that cancels the event has done the pasting itself.
   if (ev.defaultPrevented) return true;
-  const text = dt.getData("text/plain");
   if (text === "") return false;
   if (target instanceof HTMLInputElement) {
     // Inputs are single-line: newlines become spaces.

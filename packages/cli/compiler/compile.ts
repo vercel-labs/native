@@ -139,6 +139,10 @@ export interface CompiledApp {
   fonts: FontFace[]; // @font-face faces, one per file
   images: string[]; // image files referenced by <img> and backgrounds, in table order
   ids: string[]; // the ids the page's elements carry, in tree order (named access on the window)
+  /** Whether the build should link the file pickers (and the rest of the file features): the page
+   *  has a file input or a download link, or a script can reach one (its text names the file
+   *  APIs, a file field or a picker). A build that doesn't pays nothing for them. */
+  usesPickers: boolean;
   stats: {
     elements: number; rules: number; rulesDropped: number; conditionalRules: number; dynamicSelectors: number;
     staticChains: number; runtimeChains: number;
@@ -488,7 +492,18 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
     const under = path.startsWith("/external/wpt/") ? path.slice("/external/wpt/".length) : path;
     return join(options.root, under);
   };
+  /** A script the WPT site serves from another file: /resources/WebIDLParser.js is the webidl2
+   *  bundle in the checkout, the repository itself has no such file, and the idlharness pages
+   *  name it. Only the runner takes this path; an app's missing script keeps its error. */
+  const aliasScript = (src: string): string | null => {
+    if (options.runner !== true || options.root === undefined) return null;
+    if (!/(^|\/)resources\/WebIDLParser\.js$/.test(src.split(/[?#]/)[0])) return null;
+    const file = join(options.root, "resources", "webidl2", "lib", "webidl2.js");
+    return existsSync(file) ? file : null;
+  };
   const inlineScripts: string[] = [];
+  /** Whether the page can open a picker or save a file (see CompiledApp.usesPickers). */
+  let usesPickers = false;
   /** Counts <script> elements as the document is scanned, for document.currentScript. */
   let scriptOrder = 0;
   const scriptSrcs: string[] = [];
@@ -824,8 +839,10 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
     if (el.tag === "title") title = textOf(el).trim() || title;
     if (el.tag === "meta" && el.attrs.get("name") === "native-window") {
       const content = el.attrs.get("content") ?? "";
-      const w = /width\s*=\s*(\d+)/.exec(content);
-      const h = /height\s*=\s*(\d+)/.exec(content);
+      // `width` alone, not `min-width` or `max-width`: the size keys start after a comma or the
+      // content's start.
+      const w = /(?:^|[,\s])width\s*=\s*(\d+)/.exec(content);
+      const h = /(?:^|[,\s])height\s*=\s*(\d+)/.exec(content);
       if (w) width = parseInt(w[1], 10);
       if (h) height = parseInt(h[1], 10);
       windowOptions = parseWindowOptions(content, (msg) => diags.warn(htmlFile, el.line, el.col, msg));
@@ -915,8 +932,9 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
         diags.error(htmlFile, el.line, el.col, `remote script '${src}' can't be compiled`, "vendor it and import it from your entry file");
         continue;
       }
-      const p = resolveUrl(src);
-      if (!existsSync(p)) {
+      const resolved = resolveUrl(src);
+      const p = existsSync(resolved) ? resolved : aliasScript(src);
+      if (p === null) {
         diags.error(htmlFile, el.line, el.col, `script '${src}' not found`);
         continue;
       }
@@ -1470,6 +1488,8 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
     // values here.
     if (isSvg) hintSlots[idx] = true;
     hints.push(hintDecls);
+    if (el.tag === "input" && (el.attrs.get("type") ?? "").toLowerCase() === "file") usesPickers = true;
+    if (el.attrs.has("download")) usesPickers = true;
     if (el.tag === "input" && !["text", "password", "search", "email", "url", "tel", "number", "checkbox", "radio", "range", "hidden", "button", "submit", "reset", "color", "date", "month", "week", "time", "datetime-local", ""].includes((el.attrs.get("type") ?? "").toLowerCase())) {
       diags.warn(htmlFile, el.line, el.col, `<input type="${el.attrs.get("type")}"> isn't supported yet; it renders as a text field`);
     }
@@ -1771,9 +1791,10 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
 
   // A node's unconditional declarations merge into as few baked rules as the cascade allows, but
   // a merged run belongs to one sheet (see below), which costs a rule per sheet per node. Only a
-  // page with a script can reach a sheet through the CSSOM at all, so a build that compiles no
-  // script keeps the compact one-rule-per-node form.
-  const sheetRuns = !options.ignoreScripts && sheets.length > 1 &&
+  // page with a script can reach a sheet at all — through the CSSOM, or by detaching the element
+  // that owns it — so a build that compiles no script keeps the compact one-rule-per-node form.
+  // One sheet is enough to need the index: a script can remove its <style> and put it back.
+  const sheetRuns = !options.ignoreScripts &&
     (scripts.length > 0 || handlers.length > 0 || scriptText.length > 0);
   nodes.forEach((node, i) => {
     if (node.tag === "#text") return;
@@ -2247,8 +2268,15 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
   }
   emittedTables = null;
 
+  // A script can reach the file features without the markup saying so (a field it makes, a
+  // download it starts, a handle it picks). The build links them only when one might, which
+  // includes a token scan of the scripts: a page that never mentions them pays nothing for them.
+  if (!usesPickers) {
+    const text = scripts.map((s) => s.text).join("\n") + "\n" + handlers.map((h) => h.code).join("\n");
+    usesPickers = /(\bfile\b|FileList|webkitdirectory|showPicker|pickFiles|pickSave|pickDirectory|showOpenFilePicker|showSaveFilePicker|showDirectoryPicker|FileSystem(File|Directory|WritableFile)?Handle|getAsFileSystemHandle|createWritable|\bdownload\b)/.test(text);
+  }
   return {
-    title, width, height, scripts, handlers, genSource, tables, inlineScripts, scriptSrcs, fonts, images,
+    title, width, height, scripts, handlers, genSource, tables, inlineScripts, scriptSrcs, fonts, images, usesPickers,
     ids: nodes.map((n) => n.id).filter((id) => id !== ""),
     stats: {
       elements: nodes.length, rules: outRules.length, rulesDropped, conditionalRules, dynamicSelectors: dynRules.length,
@@ -2262,8 +2290,8 @@ function collapse(s: string): string {
 }
 
 /** The window's look from `<meta name="native-window">`, as `key=value` pairs joined by `;` for
- *  the host: titlebar=default|hidden|hidden-inset|transparent, min-width, min-height and
- *  resizable=yes|no. Width and height are read separately. */
+ *  the host: titlebar=default|hidden|hidden-inset|transparent, min-width, min-height, max-width,
+ *  max-height and resizable=yes|no. Width and height are read separately. */
 export function parseWindowOptions(content: string, warn: (msg: string) => void): string {
   const out: string[] = [];
   for (const part of content.split(",")) {
@@ -2275,14 +2303,14 @@ export function parseWindowOptions(content: string, warn: (msg: string) => void)
     if (key === "titlebar") {
       if (["default", "hidden", "hidden-inset", "transparent"].includes(value)) out.push(`titlebar=${value}`);
       else warn(`native-window: unknown titlebar '${value}' (supported: default, hidden, hidden-inset, transparent)`);
-    } else if (key === "min-width" || key === "min-height") {
+    } else if (key === "min-width" || key === "min-height" || key === "max-width" || key === "max-height") {
       if (/^\d+$/.test(value)) out.push(`${key}=${value}`);
       else warn(`native-window: ${key} takes a number of CSS pixels, not '${value}'`);
     } else if (key === "resizable") {
       if (value === "yes" || value === "no") out.push(`resizable=${value}`);
       else warn(`native-window: resizable takes yes or no, not '${value}'`);
     } else {
-      warn(`native-window: unknown option '${key}' (supported: width, height, titlebar, min-width, min-height, resizable)`);
+      warn(`native-window: unknown option '${key}' (supported: width, height, titlebar, min-width, min-height, max-width, max-height, resizable)`);
     }
   }
   return out.join(";");
