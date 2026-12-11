@@ -83,8 +83,11 @@ static const Cmd *scene_cmd(const SceneList *list, size_t index) {
 int gpu_raster_on(void) {
   static int on = -1;
   if (on < 0) {
+    // On by default on macOS: the GPU rasterizer draws the primitives it lowers exactly as the
+    // CoreGraphics raster does, and anything it cannot lower keeps the replay, so the CPU path is
+    // the fallback rather than the default. NATIVE_GPU_RASTER=0 asks for the CPU raster alone.
     const char *env = getenv("NATIVE_GPU_RASTER");
-    on = env != NULL && strcmp(env, "1") == 0;
+    on = env == NULL || strcmp(env, "0") != 0;
   }
   return on;
 }
@@ -2161,7 +2164,17 @@ int gpu_scene_chunk_media(GpuScene *s, const CompWalkChunk *c, int pw, int ph) {
   const Cmd *cmd = scene_cmd(&list, c->first);
   if (cmd->kind != CMD_CANVAS && cmd->kind != CMD_VIDEO) return 0;
   SceneAffine t = {c->m.m[0], c->m.m[1], c->m.m[4], c->m.m[5], c->m.m[12], c->m.m[13]};
-  if (!scene_uniform_scale(&t, s->scale)) return 0;
+  // A 180-degree turn maps an axis-aligned box onto itself: the media quad draws the same box
+  // with both source axes reversed, which is exact. Any other scale, rotation or shear keeps the
+  // chunk on its own raster.
+  int flip180 = 0;
+  if (!scene_uniform_scale(&t, s->scale)) {
+    if (!(fabs(t.b) < 1e-9 && fabs(t.c) < 1e-9 && fabs(t.a + s->scale) < 1e-6 &&
+          fabs(t.d + s->scale) < 1e-6)) {
+      return 0;
+    }
+    flip180 = 1;
+  }
   double cx0 = 0, cy0 = 0, cx1 = pw, cy1 = ph;
   SceneClipCurves rounds;
   memset(&rounds, 0, sizeof(rounds));
@@ -2223,6 +2236,10 @@ int gpu_scene_chunk_media(GpuScene *s, const CompWalkChunk *c, int pw, int ph) {
     }
     SceneSlice slice = scene_slice(src.w, src.h, cmd->sx, cmd->sy, cmd->sw, cmd->sh);
     if (!(slice.uv[2] > slice.uv[0]) || !(slice.uv[3] > slice.uv[1])) return 1;
+    if (flip180) {
+      double u = slice.uv[0]; slice.uv[0] = slice.uv[2]; slice.uv[2] = u;
+      double v = slice.uv[1]; slice.uv[1] = slice.uv[3]; slice.uv[3] = v;
+    }
     gpu_u32 gflags = (gpu_u32)(flags & (GPU_IMAGE_PREMULTIPLY | GPU_IMAGE_OPAQUE |
                                         GPU_IMAGE_LINEAR));
     if (cmd->smooth) gflags |= GPU_IMAGE_LINEAR;
@@ -2239,6 +2256,10 @@ int gpu_scene_chunk_media(GpuScene *s, const CompWalkChunk *c, int pw, int ph) {
   int tex = g_hooks->video_texture(g_hooks->ctx, g_device, cmd, &tw, &th);
   if (tex < 0) return 1;
   SceneSlice slice = scene_slice(tw, th, 0, 0, 0, 0);
+  if (flip180) {
+    double u = slice.uv[0]; slice.uv[0] = slice.uv[2]; slice.uv[2] = u;
+    double v = slice.uv[1]; slice.uv[1] = slice.uv[3]; slice.uv[3] = v;
+  }
   double dx, dy, dw, dh;
   scene_snap_rect(&t, c->transforms - c->scroll_transforms, ph, cmd->x, cmd->y, cmd->w,
                   cmd->h, &dx, &dy, &dw, &dh);
@@ -2283,8 +2304,12 @@ int gpu_scene_build(GpuScene *s, GpuRasterDevice *dev, const GpuHostHooks *hooks
   g_scene_seq++;
   gpu_scene_reset(s);
   s->depth = 0;
-  // A backdrop filter needs the scene behind it; until Stage F, the whole frame replays.
-  if (gpu_scene_has_backdrop()) return 0;
+  // A backdrop filter needs the scene behind it; until Stage F, the whole frame replays. The
+  // reason is on the stats stream so a test can tell this replay from any other fallback.
+  if (gpu_scene_has_backdrop()) {
+    if (gpu_raster_stats()) fprintf(stderr, "native: gpu_raster_backdrop: replay\n");
+    return 0;
+  }
   if (s->fallbacks == NULL) {
     s->fallbacks = (GpuFallbackSpan *)calloc(GPU_SCENE_MAX_FALLBACKS, sizeof(GpuFallbackSpan));
     if (s->fallbacks == NULL) return 0;
@@ -2379,11 +2404,15 @@ int gpu_scene_build(GpuScene *s, GpuRasterDevice *dev, const GpuHostHooks *hooks
         const uint8_t *pixels = NULL;
         size_t stride = 0;
         if (!gpu_atlas_take_upload(&g_gpu_atlas, kind, page, &rect, &pixels, &stride)) continue;
+        int pw = 0, ph = 0;
+        gpu_atlas_page_dims(&g_gpu_atlas, kind, page, &pw, &ph);
         const uint8_t *src_px = pixels + (size_t)rect.y * stride + (size_t)rect.x * (size_t)px;
-        if (!dev->ops->atlas_upload(dev->impl, kind, page, rect.x, rect.y, rect.w, rect.h,
+        if (!dev->ops->atlas_upload(dev->impl, kind, page, pw, ph, rect.x, rect.y, rect.w, rect.h,
                                     src_px, (int)stride)) {
           return 0;
         }
+        // The page's texture now holds every glyph; the CPU copy is no longer needed.
+        gpu_atlas_uploaded(&g_gpu_atlas, kind, page);
       }
     }
   }

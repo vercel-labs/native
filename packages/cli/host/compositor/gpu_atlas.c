@@ -9,6 +9,24 @@ static int pixel_size(int kind) { return kind == GPU_ATLAS_COLOR ? 4 : 1; }
 static int page_w(int kind) { return kind == GPU_ATLAS_COLOR ? GPU_ATLAS_COLOR_PAGE_W : GPU_ATLAS_MONO_PAGE_W; }
 static int page_h(int kind) { return kind == GPU_ATLAS_COLOR ? GPU_ATLAS_COLOR_PAGE_H : GPU_ATLAS_MONO_PAGE_H; }
 
+/** The size a page of `kind` gets when it is opened: the first page starts at the initial size and
+ *  each later one doubles, up to the kind's maximum, so a page that needs a lot of glyphs opens
+ *  big while a page of a few dozen glyphs stays small. */
+static void page_size_for(int kind, int index, int *out_w, int *out_h) {
+  int w = page_w(kind), h = page_h(kind);
+  if (kind == GPU_ATLAS_MONO) {
+    for (int i = 0; i < index; i++) {
+      if (w >= GPU_ATLAS_MONO_PAGE_MAX || h >= GPU_ATLAS_MONO_PAGE_MAX) break;
+      w *= 2;
+      h *= 2;
+    }
+    if (w > GPU_ATLAS_MONO_PAGE_MAX) w = GPU_ATLAS_MONO_PAGE_MAX;
+    if (h > GPU_ATLAS_MONO_PAGE_MAX) h = GPU_ATLAS_MONO_PAGE_MAX;
+  }
+  *out_w = w;
+  *out_h = h;
+}
+
 // --- Skyline packing ---------------------------------------------------------
 //
 // The skyline is the top edge of the packed glyphs: a list of horizontal segments, left to right,
@@ -137,10 +155,11 @@ static int add_page(GpuAtlas *atlas, int kind) {
   int count = page_count(atlas, kind);
   if (count >= max) return -1;
   GpuAtlasPage *p = page_at(atlas, kind, count);
-  int w = page_w(kind), h = page_h(kind);
+  int w = 0, h = 0;
+  page_size_for(kind, count, &w, &h);
   memset(p, 0, sizeof(*p));
-  p->pixels = (uint8_t *)calloc((size_t)w * (size_t)h, (size_t)pixel_size(kind));
-  if (p->pixels == NULL) return -1;
+  // The pixels are made when the first glyph packs; the page's texture is the only copy after
+  // its upload (gpu_atlas_uploaded).
   p->width = w;
   p->height = h;
   p->kind = (uint8_t)kind;
@@ -274,6 +293,31 @@ uint8_t *gpu_atlas_page_pixels(GpuAtlas *atlas, int kind, int page) {
   return page_at(atlas, kind, page)->pixels;
 }
 
+void gpu_atlas_page_dims(const GpuAtlas *atlas, int kind, int page, int *w, int *h) {
+  if (page < 0 || page >= page_count((GpuAtlas *)atlas, kind)) return;
+  const GpuAtlasPage *p = page_at((GpuAtlas *)atlas, kind, page);
+  if (w != NULL) *w = p->width;
+  if (h != NULL) *h = p->height;
+}
+
+void gpu_atlas_uploaded(GpuAtlas *atlas, int kind, int page) {
+  if (page < 0 || page >= page_count(atlas, kind)) return;
+  GpuAtlasPage *p = page_at(atlas, kind, page);
+  if (p->dirty.w > 0 && p->dirty.h > 0) return; // an upload still pending keeps them
+  free(p->pixels);
+  p->pixels = NULL;
+}
+
+/** A page's pixels, made zeroed when the page has none: its earlier glyphs live only in the
+ *  page's texture now, and a new glyph writes just its own rectangle. */
+static uint8_t *page_pixels(GpuAtlasPage *p) {
+  if (p->pixels == NULL && p->width > 0 && p->height > 0) {
+    int px = p->kind == GPU_ATLAS_COLOR ? 4 : 1;
+    p->pixels = (uint8_t *)calloc((size_t)p->width * (size_t)p->height, (size_t)px);
+  }
+  return p->pixels;
+}
+
 int gpu_atlas_take_upload(GpuAtlas *atlas, int kind, int page, GpuAtlasRect *rect,
                           const uint8_t **pixels, size_t *stride) {
   if (page < 0 || page >= page_count(atlas, kind)) return 0;
@@ -369,7 +413,9 @@ GpuAtlasHit gpu_atlas_glyph(GpuAtlas *atlas, const GpuGlyphKey *key,
   if (slot < 0) return empty_hit(GPU_ATLAS_FULL);
   GpuAtlasPage *p = page_at(atlas, kind, page);
   size_t stride = (size_t)p->width * (size_t)pixel_size(kind);
-  uint8_t *dst = p->pixels + (size_t)y * stride + (size_t)x * (size_t)pixel_size(kind);
+  uint8_t *base = page_pixels(p);
+  if (base == NULL) return empty_hit(GPU_ATLAS_FULL);
+  uint8_t *dst = base + (size_t)y * stride + (size_t)x * (size_t)pixel_size(kind);
   for (int row = 0; row < h; row++) {
     memset(dst + (size_t)row * stride, 0, (size_t)w * (size_t)pixel_size(kind));
   }
