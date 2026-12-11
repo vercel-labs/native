@@ -6,7 +6,7 @@ import { autoInsetPx } from "../shared/css/anim.ts";
 import { Element, HTMLElement, HTMLCanvasElement, HTMLDialogElement, HTMLVideoElement, HTMLInputElement, HTMLMeterElement, HTMLOptionElement, HTMLProgressElement, HTMLSelectElement, HTMLTextAreaElement, ShadowRoot, EMPTY_LINE, DOMRect, document, focusState, controlKind, CONTROL_NONE, buttonInputType, isInTopLayer, topLayerElements, rangeStreamSpan, langOf, boxKids, dateKind, dateFieldView, editingHostFor } from "./dom.ts";
 import type { Node, Text, ValueRangeGeometry } from "./dom.ts";
 import { lineHeightPx, fontKey, isFlexContainer, isGridContainer, lastLineAlign, lineAlign, isRtl, isLanesContainer, usedWritingMode } from "./style.ts";
-import { hostBegin, hostCompositorOn, hostDamageBegin, hostDamageCanMerge, hostPresentDamage, hostVerifyDamage, hostClipPushShape, hostFillRect, hostVideoDraw, hostFillLine, hostFillRing, hostFillPoly, hostClipPushPoly, hostFillRoundRect, hostFillRoundRing, hostText, hostTextShadow, hostPresent, hostClipPush, hostClipPushRound, hostClipPop, hostCanvasDraw, hostShadowOuter, hostShadowInset, hostTransformPush, hostTransformPushIndexed, hostStatePop, hostEffectPush, hostEffectPushIndexed, hostEffectPop, hostMaskPop, hostPerspectivePush, hostPerspectivePop, hostLayerPush, hostLayerPop } from "./host.ts";
+import { hostBegin, hostDamageBegin, hostDamageCanMerge, hostPresentDamage, hostVerifyDamage, hostClipPushShape, hostFillRect, hostVideoDraw, hostFillLine, hostFillRing, hostFillPoly, hostClipPushPoly, hostFillRoundRect, hostFillRoundRing, hostText, hostTextShadow, hostPresent, hostClipPush, hostClipPushRound, hostClipPop, hostCanvasDraw, hostShadowOuter, hostShadowInset, hostTransformPush, hostTransformPushIndexed, hostStatePop, hostEffectPush, hostEffectPushIndexed, hostEffectPop, hostMaskPop, hostPerspectivePush, hostPerspectivePop, hostLayerPush, hostLayerPop } from "./host.ts";
 import { drawImagePath, orientedImage } from "./images.ts";
 import { viewport, measure, isOutOfFlow, baselineOffset, fontMetrics, textWidth, inputAlignShift, letterSpacingPx, wordSpacingPx, FRAG_TEXT, absolutePosition, containingBlock } from "./layout.ts";
 import { itemTextSpacing, trailingSeparators } from "./layout/inline.ts";
@@ -43,7 +43,7 @@ import type { FilterOp } from "./filters.ts";
 import { paintSelectPopup } from "./select-popup.ts";
 import { willChangeRows } from "../shared/css/willchange.ts";
 import { scrollbarNow } from "./app/scrollbar.ts";
-import { BAR_DRAWN, BAR_FADED, BAR_NONE, clearPending, clearRecorded, noteOpacity, noteOutsideScrollTransform, noteScroll, noteScrollBar, noteScrollBarState, noteScrollCulled, noteScrollFloat, noteScrollText, noteTransform, scrollContentPainted, scrollContentRecorded } from "./compositor.ts";
+import { BAR_DRAWN, BAR_FADED, BAR_NONE, clearPending, clearRecorded, isAutoLayer, noteBackdropAlpha, noteOpacity, noteOutsideScrollTransform, noteScroll, noteScrollBar, noteScrollBarState, noteScrollCulled, noteScrollFloat, noteScrollText, noteTransform, scrollContentPainted, scrollContentRecorded } from "./compositor.ts";
 import { frameTimes } from "./frame-times.ts";
 
 setPaintBoundsHook(paintBoundsOf);
@@ -2968,7 +2968,10 @@ function paintBoxBody(el: Node, x: number, y: number, parentOpacity: number, ski
       // A layer holds the box's own content, inside the transform, clip, mask and effect pushes:
       // its raster is untransformed and unfaded, and those stay properties of the parent list.
       // The floats-only pass paints the same content a second time, so it gets no layer of its own.
-      const layerBits = (el instanceof Element ? compositableBits(el) : 0) | willChange;
+      // A promoted layer (a scripted transform on a box with no will-change) paints through a
+      // layer too, so the frames after the promotion can move its raster (compositor.ts).
+      const layerBits = (el instanceof Element ? compositableBits(el) : 0) | willChange |
+        (isAutoLayer(el) ? LAYER_TRANSFORM : 0);
       const layered = layerBits !== 0 && mode !== 2;
       if (quad !== null) {
         noteSpecial();
@@ -3023,11 +3026,15 @@ function paintBoxBody(el: Node, x: number, y: number, parentOpacity: number, ski
         const spec = filterSpec(el, elementFilter(el), backdrop, damage.limited && backdropReuses(el));
         // An opacity group alone can fade in place; filters, blend modes and backdrops are part
         // of the recorded spec and need the page painted for a new value.
-        if (effect === 5) {
-          noteOpacity(el, hostEffectPushIndexed(el.serial, P.PK_EFFECT, x, y + top, bw, bh, spec));
-        } else {
-          hostEffectPush(el.serial, P.PK_EFFECT, x, y + top, bw, bh, spec);
-        }
+        const effectHandle = hostEffectPushIndexed(el.serial, P.PK_EFFECT, x, y + top, bw, bh, spec);
+        // The group's alpha is the spec's first number, and a filter group carries it too: the
+        // compositor needs the command for a group whose box may also move, not only for an
+        // opacity-only group.
+        if (effect === 5 || el.sv[P.P_OPACITY] < 1) noteOpacity(el, effectHandle);
+        // A backdrop filter's kept result is the page behind the box; an alpha change paints. The
+        // backdrop chain can ride any effect kind (a filter or isolation in front of it), so ask
+        // for the chain itself.
+        if (effect === 4 || backdrop.length > 0) noteBackdropAlpha(el, el.sv[P.P_OPACITY]);
       }
       if (layered) {
         noteSpecial();
@@ -3461,10 +3468,11 @@ function cullingOn(): boolean {
 }
 
 /** Culling may skip a box, but not one inside a scroll container the compositor can move: the
- *  rows outside today's scrollport are the rows a scroll will expose. The viewport's own scroller
- *  is left out, so a page's list still culls against its viewport. */
+ *  rows outside today's scrollport are the rows a scroll will expose, and a damaged paint of the
+ *  scrollport draws the same content displaced by the scroll transform, so the box's layout
+ *  position is not where the clip sees it. The viewport's own scroller is left out, so a page's
+ *  list still culls against its viewport. */
 function cullAllowed(): boolean {
-  if (paintState.partial) return true;
   if (flushingScrollText) return false;
   for (let i = 0; i < scrolledContent.length; i++) {
     if (scrolledContent[i] !== document.documentElement) return false;
@@ -3779,7 +3787,10 @@ function paintOutline(el: Node, x: number, y: number, opacity: number): void {
   const c = el.sv[P.P_OUTLINE_COLOR];
   const color = withOpacity(c < 0 ? el.sv[P.P_COLOR] : c, opacity);
   if (style === P.OLS_AUTO) {
-    hostFillRing(X - 1, Y - 1, W + 2, H + 2, 6, t + 2, withOpacity(systemFocusRingColor(), opacity));
+    // `outline-style: auto` takes the platform's wider halo shape, but its colour is the author's
+    // `outline-color` when the page gives one; the focus ring's own colour is only the default.
+    const ring = c < 0 ? systemFocusRingColor() : c;
+    hostFillRing(X - 1, Y - 1, W + 2, H + 2, 6, t + 2, withOpacity(ring, opacity));
     return;
   }
   const drawn = style + 1;
@@ -3903,8 +3914,10 @@ function paintViewportScrollbar(root: Element): void {
 }
 
 /** A display list of only the damaged regions: the page is walked once with a clip made of every
- *  damaged rectangle, so the commands recorded are the ones the retained backing has to repaint. */
-export function paintRootDamage(root: Node, rects: number[][]): void {
+ *  damaged rectangle, so the commands recorded are the ones the retained backing has to repaint.
+ *  Answers true when the host couldn't patch its retained picture and the whole page was painted,
+ *  so the list holds the frame; false when it holds only the damaged regions. */
+export function paintRootDamage(root: Node, rects: number[][]): boolean {
   clearRecorded();
   clearPending();
   wrappedScrollers.length = 0;
@@ -3917,14 +3930,12 @@ export function paintRootDamage(root: Node, rects: number[][]): void {
   positionedClips.length = 0;
   const background = canvasColor(root);
   const spec = rectsText(rects);
-  // On a compositing window a damaged frame is patched over the picture the last frame presented:
-  // when the host has no picture to patch, or can't place the damaged boxes in it, it answers no
-  // and the frame paints the whole page instead.
-  // A host with no compositor has no picture to patch, so a damaged frame is painted whole:
-  // ask the host whether it can merge even when it reports no compositor.
-  if (hostCompositorOn() === 0 || hostDamageCanMerge(damageSerialsText(), spec) === 0) {
+  // A damaged frame is patched over the picture the last frame presented: the host keeps that
+  // picture whether or not it has a compositor, and answers no when it can't place the damaged
+  // boxes in it — then the frame paints the whole page instead.
+  if (hostDamageCanMerge(damageSerialsText(), spec) === 0) {
     paintRoot(root);
-    return;
+    return true;
   }
   // The list from here holds only the damaged regions, so a scroll of what it paints can't be
   // composited from it: noteScroll records that for the scroll containers it walks.
@@ -3955,6 +3966,7 @@ export function paintRootDamage(root: Node, rects: number[][]): void {
   if (damageVerify.on) hostVerifyDamage(spec, viewport.w, viewport.h);
   hostPresentDamage(spec, widthOf(root), heightOf(root));
   endSelectionPaint();
+  return false;
 }
 
 /** The damage rectangles as the host reads them: "x,y,w,h" for each, joined by ";". */

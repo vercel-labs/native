@@ -56,7 +56,9 @@ function offsetFrom(el: Node, horizontal: boolean): number {
     v += horizontal ? e.x + stickyShift(e, true) : e.y + stickyShift(e, false);
     e = e.parentElement;
   }
-  return stop instanceof Element ? v - stop.borderWidth : v;
+  // Each axis leaves out the offsetParent's own border on that axis, so offsetLeft subtracts the
+  // left border and offsetTop the top one (as clientLeft/clientTop do for an LTR box).
+  return stop instanceof Element ? v - (horizontal ? stop.borderLeftWidth : stop.borderTopWidth) : v;
 }
 
 export function offsetLeft(el: Node): number {
@@ -194,9 +196,15 @@ export function inputIndexAt(input: HTMLInputElement, viewportX: number): number
 }
 
 /** Clamps scroll offsets once final sizes are known (intermediate flex passes would reset them). */
-export function clampScroll(el: Node): void {
-  clampScrollOf(el);
-  for (const c of boxKids(el)) clampScroll(c);
+export function clampScroll(root: Node): void {
+  // An explicit stack: a deeply nested page clamps its boxes walk by walk, not call by call.
+  const stack: Node[] = [root];
+  while (stack.length > 0) {
+    const el = stack.pop() as Node;
+    clampScrollOf(el);
+    const kids = boxKids(el);
+    for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+  }
 }
 
 /** Clamps one box's scroll offsets to what its layout lets it scroll (see clampScroll). */
