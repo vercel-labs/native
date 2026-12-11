@@ -83,7 +83,7 @@ const names = process.argv.slice(2).length > 0
 const FILE_INPUT_ON = new Set([
   "editor",
   "three-game", "three-hero", "orbit",
-  "chat", "checkout", "data-table", "gallery", "halyard", "kanban", "notes", "player",
+  "chat", "checkout", "data-table", "gallery", "halyard", "kanban", "kite", "notes", "player",
   "pulse", "quarry", "tessel", "tonal", "ui-dashboard", "ui-settings",
 ]);
 
@@ -91,7 +91,7 @@ const FILE_INPUT_ON = new Set([
  *  A parsed document that escapes code keeps the file-input feature but not this one. */
 const DROP_FILES_ON = new Set([
   "editor",
-  "chat", "checkout", "data-table", "gallery", "halyard", "kanban", "notes", "player",
+  "chat", "checkout", "data-table", "gallery", "halyard", "kanban", "kite", "notes", "player",
   "pulse", "quarry", "tessel", "tonal", "ui-dashboard", "ui-settings",
 ]);
 
