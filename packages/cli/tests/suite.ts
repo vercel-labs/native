@@ -91,6 +91,8 @@ export const FAST_TESTS: ReadonlySet<string> = new Set([
   "transform-math.ts",
   "vendored-declaration-pairing.ts",
   "vk-backend-smoke.ts",
+  "vk-raster-host.ts",
+  "vk-raster-seam.ts",
   "vk-present-live.ts",
   "wpt-pin.ts",
   "wpt-select.ts",

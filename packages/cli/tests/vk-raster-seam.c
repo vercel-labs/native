@@ -1,0 +1,304 @@
+// The GPU scene seam's cross-compile witness: compositor/gpu_scene.c must build and run with no
+// Metal, CoreText, CoreGraphics or host display list in sight, only the interfaces in
+// compositor/gpu_device.h and a host that answers them.
+//
+// The command struct below is the host's own, duck-typed: the lowering reads its named fields
+// exactly as macos.m's and linux.c's commands are read, so a platform type slipping back into the
+// shared file (a CoreText line, an MTLTexture, a g_root) fails to compile here on every OS.
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum {
+  CMD_FILL = 0, CMD_TEXT = 1, CMD_CLIP = 2, CMD_UNCLIP = 3, CMD_RING = 4, CMD_IMAGE = 5,
+  CMD_FILL_ROUND = 6, CMD_RING_ROUND = 7, CMD_CLIP_ROUND = 8,
+  CMD_GRADIENT_LINEAR = 9, CMD_GRADIENT_RADIAL = 10, CMD_CANVAS = 11,
+  CMD_SHADOW = 12, CMD_SHADOW_INSET = 13, CMD_TEXT_SHADOW = 14, CMD_TRANSFORM = 15,
+  CMD_GRADIENT_CONIC = 16, CMD_POLY = 17, CMD_CLIP_POLY = 18, CMD_LINE = 19,
+  CMD_EFFECT_PUSH = 20, CMD_EFFECT_POP = 21, CMD_CLIP_ELLIPSE = 22, CMD_CLIP_SHAPE = 23,
+  CMD_MASK_PUSH = 24, CMD_MASK_SPLIT = 25, CMD_MASK_POP = 26,
+  CMD_PERSPECTIVE_PUSH = 27, CMD_PERSPECTIVE_POP = 28,
+  CMD_LAYER_REF = 29, CMD_VIDEO = 30,
+};
+#define CMD_PK_SCROLL 8
+
+/** The host's command, as the scene lowering reads it. */
+typedef struct {
+  int kind;
+  int32_t serial, pkind, layer, handle, image;
+  double x, y, w, h, radius, line_width, line_height, size, weight;
+  double sx, sy, sw, sh;
+  double r[8];
+  double p0, p1, p2, p3;
+  double dx, dy, blur, letter, word;
+  int smooth;
+  uint32_t color, shadow_color, emphasis, emphasis_color;
+  double q[8];
+  int alpha_override, skip_backdrop;
+  double alpha;
+  char *text;
+  size_t len;
+} Cmd;
+
+enum { FK_BLUR = 0, FK_OPACITY = 1 };
+typedef struct { int kind; double a; } FilterOp;
+typedef struct {
+  double alpha;
+  int count;
+  FilterOp ops[16];
+  int bcount;
+  int blend;
+} EffectSpec;
+static inline void effect_spec_parse(EffectSpec *s, const char *text) {
+  (void)text;
+  memset(s, 0, sizeof(*s));
+}
+
+
+#include "compositor/gpu_atlas.c"
+#include "compositor/gpu_scene.c"
+#include "compositor/gpu_vulkan.h"
+#include "compositor/vulkan.h"
+
+// The first-pixels witness: a display list of solid fills lowers to quads the Vulkan device draws,
+// a text chunk falls back to a host raster the device keeps in its fallback cache, and a primitive
+// the device cannot encode makes it answer "replay" rather than paint a partial frame. Pixels are
+// read back from the Vulkan target on lavapipe and compared with the colours the list named.
+
+static int failures;
+static void check(const char *name, int ok) {
+  if (!ok) failures++;
+  printf("%s %s\n", ok ? "ok  " : "FAIL", name);
+}
+
+static Cmd g_cmds[8];
+static int g_cmd_count;
+static int g_walk_boxes;
+static uint32_t g_background = 0x203040ffu;
+
+static size_t list_count_cb(void *ctx, int list_id) {
+  (void)ctx;
+  return list_id < 0 ? (size_t)g_cmd_count : 0;
+}
+
+static int walk_count(void *ctx, int list_id) {
+  (void)ctx;
+  return list_id < 0 ? g_cmd_count : 0;
+}
+
+static int walk_view(void *ctx, int list_id, int index, CompCmdView *out) {
+  (void)ctx;
+  if (list_id >= 0 || index >= g_cmd_count) return 0;
+  memset(out, 0, sizeof(*out));
+  out->kind = COMP_CMD_DRAW;
+  out->x = (int)g_cmds[index].x;
+  out->y = (int)g_cmds[index].y;
+  out->w = (int)g_cmds[index].w;
+  out->h = (int)g_cmds[index].h;
+  out->boxed = 1;
+  g_walk_boxes++;
+  return 1;
+}
+
+static const void *cmd_at(void *ctx, int list_id, size_t index) {
+  (void)ctx;
+  if (list_id >= 0 || index >= (size_t)g_cmd_count) return NULL;
+  return &g_cmds[index];
+}
+
+static int list_count(void *ctx) {
+  (void)ctx;
+  return 0;
+}
+
+static const GpuCmdSource *chunk_source(void *ctx) {
+  static GpuCmdSource source = { { walk_count, walk_view }, list_count, cmd_at, list_count_cb,
+                                 NULL };
+  source.ctx = ctx;
+  return &source;
+}
+
+static int text_emit_line(void *ctx, GpuTextLine *line, const void *cmd) {
+  (void)ctx;
+  (void)line;
+  (void)cmd;
+  return -1; // this device has no glyphs yet, so the line stays on the host's raster
+}
+
+/** The test's host raster: a solid block in the span's device region, cached by key. */
+static int fallback_raster(void *ctx, GpuScene *scene, GpuRasterDevice *dev,
+                           const CompWalkChunk *chunk, int pw, int ph) {
+  (void)ctx;
+  (void)pw;
+  (void)ph;
+  if (dev == NULL || chunk == NULL || chunk->count <= 0) return 0;
+  const Cmd *c = &g_cmds[chunk->first];
+  int x = (int)c->x, y = (int)c->y, w = (int)c->w, h = (int)c->h;
+  if (w <= 0 || h <= 0) return 1;
+  uint64_t key = 0x9e3779b97f4a7c15ull ^ ((uint64_t)x << 32) ^ ((uint64_t)y << 16) ^
+                 ((uint64_t)w << 8) ^ (uint64_t)h;
+  int fx = 0, fy = 0, fw = 0, fh = 0;
+  int tex = dev->ops->fallback_lookup(dev->impl, key, &fx, &fy, &fw, &fh);
+  if (tex < 0) {
+    unsigned char *rgba = (unsigned char *)malloc((size_t)w * (size_t)h * 4u);
+    if (rgba == NULL) return 0;
+    // Premultiplied green at full alpha, in the RGBA order gpu_device.h names.
+    for (int i = 0; i < w * h; i++) {
+      rgba[i * 4 + 0] = 0;
+      rgba[i * 4 + 1] = 200;
+      rgba[i * 4 + 2] = 0;
+      rgba[i * 4 + 3] = 255;
+    }
+    tex = dev->ops->fallback_texture(dev->impl, key, rgba, w, h, x, y);
+    free(rgba);
+    if (tex < 0) return 0;
+    fx = x;
+    fy = y;
+    fw = w;
+    fh = h;
+  }
+  if (!gpu_scene_place_image(scene, fx, fy, fw, fh, tex, chunk->alpha)) return 0;
+  gpu_scene_note_fallback_span(scene, chunk, key, (CompRect){fx, fy, fw, fh});
+  return 1;
+}
+
+static int fallback_flush(void *ctx, GpuScene *scene, GpuRasterDevice *dev) {
+  (void)ctx;
+  (void)scene;
+  (void)dev;
+  return 1;
+}
+
+static void fallback_cancel(void *ctx, GpuScene *scene) {
+  (void)ctx;
+  (void)scene;
+}
+
+static const GpuHostHooks kHooks = {
+  NULL, NULL, chunk_source, text_emit_line, NULL, NULL, NULL, NULL, fallback_raster,
+  fallback_flush, fallback_cancel,
+};
+
+typedef struct {
+  unsigned char r, g, b, a;
+} Rgba;
+
+static int read_pixel(GpuRasterDevice *dev, int pw, int ph, int x, int y, Rgba *out) {
+  static unsigned char rgba[2048 * 1024 * 4];
+  if (pw <= 0 || ph <= 0 || pw > 2048 || ph > 1024) return 0;
+  if (!dev->ops->readback(dev->impl, -1, rgba, pw * 4)) return 0;
+  if (x < 0 || y < 0 || x >= pw || y >= ph) return 0;
+  const unsigned char *p = rgba + ((size_t)y * (size_t)pw + (size_t)x) * 4u;
+  out->r = p[0];
+  out->g = p[1];
+  out->b = p[2];
+  out->a = p[3];
+  return 1;
+}
+
+static int draw(GpuRasterDevice *dev, GpuScene *scene, int pw, int ph) {
+  if (!dev->ops->begin_frame(dev->impl)) return 0;
+  dev->ops->fallback_begin_frame(dev->impl);
+  if (!gpu_scene_build(scene, dev, &kHooks, 1.0, pw, ph, g_background)) {
+    dev->ops->cancel_frame(dev->impl);
+    if (kHooks.fallback_cancel != NULL) kHooks.fallback_cancel(NULL, scene);
+    return 0;
+  }
+  if (!dev->ops->draw_scene(dev->impl, scene, -1, pw, ph)) {
+    dev->ops->cancel_frame(dev->impl);
+    if (kHooks.fallback_cancel != NULL) kHooks.fallback_cancel(NULL, scene);
+    return 0;
+  }
+  dev->ops->end_frame(dev->impl);
+  dev->ops->fallback_end_frame(dev->impl);
+  return 1;
+}
+
+int main(void) {
+  CompBackend *backend = comp_vulkan_backend(32, 24, NULL, 0);
+  if (backend == NULL) {
+    printf("skip: no usable Vulkan device (set NATIVE_GPU_RASTER=1 with lavapipe)\n");
+    return 0;
+  }
+  GpuRasterDevice *dev = gpu_vulkan_create(backend);
+  check("the Vulkan raster device is created", dev != NULL);
+  if (dev == NULL) {
+    backend->vt->destroy(backend);
+    return 1;
+  }
+  GpuScene scene;
+  gpu_scene_init(&scene);
+
+  // Three solid fills, in paint order, over the frame's background.
+  g_cmd_count = 3;
+  memset(g_cmds, 0, sizeof(g_cmds));
+  g_cmds[0].kind = CMD_FILL; g_cmds[0].x = 2; g_cmds[0].y = 2; g_cmds[0].w = 12; g_cmds[0].h = 10;
+  g_cmds[0].color = 0xff0000ffu; // red
+  g_cmds[1].kind = CMD_FILL; g_cmds[1].x = 6; g_cmds[1].y = 6; g_cmds[1].w = 12; g_cmds[1].h = 10;
+  g_cmds[1].color = 0x00ff00ffu; // green
+  g_cmds[2].kind = CMD_FILL; g_cmds[2].x = 18; g_cmds[2].y = 4; g_cmds[2].w = 8; g_cmds[2].h = 6;
+  g_cmds[2].color = 0x0000ffffu; // blue
+  g_walk_boxes = 0;
+  int drew = draw(dev, &scene, 32, 24);
+  check("a frame of solid fills is encoded and drawn", drew);
+  check("the walk lowered every fill without a fallback",
+        drew && scene.fallback_count == 0 && g_walk_boxes > 0);
+  Rgba px = {0, 0, 0, 0};
+  int ok = read_pixel(dev, 32, 24, 4, 4, &px);
+  check("the first fill's pixel is red", ok && px.r == 255 && px.g == 0 && px.b == 0 && px.a == 255);
+  ok = read_pixel(dev, 32, 24, 12, 12, &px);
+  check("the later fill paints over the first", ok && px.g == 255 && px.r == 0);
+  ok = read_pixel(dev, 32, 24, 20, 6, &px);
+  check("a fill beside them keeps its own colour", ok && px.b == 255 && px.r == 0);
+  ok = read_pixel(dev, 32, 24, 30, 22, &px);
+  check("untouched pixels keep the frame background", ok && px.r == 0x20 && px.g == 0x30 && px.b == 0x40);
+
+  // A text chunk: no glyphs on this device, so the host rasters it and the device draws that
+  // picture from its fallback cache.
+  g_cmd_count = 1;
+  memset(g_cmds, 0, sizeof(g_cmds));
+  g_cmds[0].kind = CMD_TEXT;
+  g_cmds[0].x = 4; g_cmds[0].y = 4; g_cmds[0].w = 16; g_cmds[0].h = 8;
+  g_cmds[0].size = 12; g_cmds[0].weight = 400;
+  g_cmds[0].text = (char *)"hi"; g_cmds[0].len = 2;
+  g_cmds[0].color = 0xffffffffu;
+  drew = draw(dev, &scene, 32, 24);
+  check("a text chunk falls back and still draws", drew && scene.fallback_count == 1);
+  ok = read_pixel(dev, 32, 24, 8, 6, &px);
+  check("the fallback picture reaches the target", ok && px.r == 0 && px.g == 200 && px.b == 0);
+  int entries = 0;
+  size_t bytes = 0;
+  gpu_vulkan_fallback_stats(dev, &entries, &bytes);
+  check("the fallback cache holds the picture", entries == 1 && bytes > 0);
+
+  // The same chunk again draws the kept texture, not a new one.
+  drew = draw(dev, &scene, 32, 24);
+  gpu_vulkan_fallback_stats(dev, &entries, &bytes);
+  check("an unchanged fallback is reused from the cache", drew && entries == 1);
+  ok = read_pixel(dev, 32, 24, 8, 6, &px);
+  check("the reused picture still paints", ok && px.g == 200 && px.r == 0);
+
+  // A box shadow is a primitive this encoder does not draw yet: the frame must replay rather than
+  // paint a partial picture.
+  g_cmd_count = 1;
+  memset(g_cmds, 0, sizeof(g_cmds));
+  g_cmds[0].kind = CMD_SHADOW;
+  g_cmds[0].x = 4; g_cmds[0].y = 4; g_cmds[0].w = 16; g_cmds[0].h = 16;
+  g_cmds[0].blur = 4;
+  g_cmds[0].color = 0xff00ffffu;
+  int began = dev->ops->begin_frame(dev->impl);
+  int built = gpu_scene_build(&scene, dev, &kHooks, 1.0, 32, 24, g_background);
+  int encoded = built ? dev->ops->draw_scene(dev->impl, &scene, -1, 32, 24) : -1;
+  if (began && encoded == 0) dev->ops->cancel_frame(dev->impl);
+  if (getenv("NATIVE_VK_DEBUG") != NULL) fprintf(stderr, "shadow: began=%d built=%d encoded=%d quads=%d draws=%d fallbacks=%d\n", began, built, encoded, scene.quad_count, scene.draw_count, scene.fallback_count);
+  check("a box shadow declines instead of painting partly", began && encoded == 0);
+
+  gpu_scene_destroy(&scene);
+  gpu_vulkan_destroy(dev);
+  backend->vt->destroy(backend);
+  printf(failures == 0 ? "all passed\n" : "%d failed\n", failures);
+  return failures == 0 ? 0 : 1;
+}

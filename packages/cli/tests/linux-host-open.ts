@@ -49,7 +49,7 @@ if (cflags.status === 0 && libs.status === 0) {
     join(host, "linux.c"), join(host, "audio.c"), join(host, "audio-decode.c"),
     join(host, "stb_vorbis_impl.c"), join(host, "svg-filter.c"),
     ...["linux_window.c", "linux_window_backend.c", "linux_window_x11.c", "linux_wayland.c",
-      "clipboard_transfer.c", "compositor/vulkan.c"].map((name) => join(host, name)),
+      "clipboard_transfer.c", "compositor/vulkan.c", "compositor/gpu_vulkan.c"].map((name) => join(host, name)),
     join(host, "vendor", "xcb", "xcb_dyn.c"), join(host, "vendor", "wayland", "wayland_dyn.c"),
     ...wayland, ...libs.stdout.trim().split(/\s+/), "-ldl", "-lpthread", "-lm", "-o", bin],
     { encoding: "utf8" });

@@ -1129,6 +1129,29 @@ static int vk_backdrop_blur(CompBackend *b, CompRect rect, const CompRect *clip,
   return 0;
 }
 
+int comp_vulkan_texture_size(CompBackend *backend, int tex, int *w, int *h) {
+  if (backend == NULL || backend->impl == NULL) return 0;
+  VkBackend *b = (VkBackend *)backend->impl;
+  int i = tex_index(b, tex);
+  if (i < 0) return 0;
+  if (w != NULL) *w = b->tex[i].w;
+  if (h != NULL) *h = b->tex[i].h;
+  return 1;
+}
+
+void comp_vulkan_draw_solid(CompBackend *backend, CompRect rect, const CompRect *clip,
+                            const float premultiplied[4]) {
+  VkBackend *b = (VkBackend *)backend->impl;
+  if (b->white_tex < 0 || rect.w <= 0 || rect.h <= 0 || premultiplied == NULL) return;
+  if (clip != NULL && (clip->w <= 0 || clip->h <= 0)) return;
+  CompMatrix m = comp_matrix_mul(comp_matrix_translate((float)rect.x, (float)rect.y),
+                                 comp_matrix_scale((float)rect.w, (float)rect.h));
+  // The shader multiplies the white sample by the tint and the quad's opacity, so a premultiplied
+  // tint at opacity 1 is exactly the scene's colour.
+  vk_draw_impl(backend, b->white_tex, (CompRect){0, 0, 1, 1}, &m, 1.0f, clip, 0.0f,
+               premultiplied, 0);
+}
+
 static void vk_fill_rect(CompBackend *backend, CompRect rect, uint32_t color) {
   VkBackend *b = (VkBackend *)backend->impl;
   if (b->white_tex < 0 || rect.w <= 0 || rect.h <= 0) return;
