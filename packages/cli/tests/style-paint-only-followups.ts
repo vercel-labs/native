@@ -101,5 +101,70 @@ const last = widths.length === 0 ? 0 : Number(widths[widths.length - 1]![2]);
 check("the pane's scroll extent follows a transform the paint-only path resolved",
   last >= 340, `scrollWidth ${last} (want 350: the 50px box moved 300px, in a 200px pane)`);
 
+// (3) A runtime sheet's selectors are not in the compiled index: a rule it adds that tests
+// [style] on the ancestor compound is still a rule the write can move.
+const RUNTIME_PAGE = `<!doctype html>
+<html><head><meta charset="utf-8"><meta name="native-window" content="width=240, height=120"><style>
+html, body { margin: 0; background: #ffffff; }
+#d > span { color: rgb(255, 0, 0); }
+</style></head><body><div id="d"><span id="s">x</span></div>
+<script type="module" src="app.ts"></script></body></html>`;
+
+const RUNTIME_SCRIPT = `
+const d = document.getElementById("d")!;
+const s = document.getElementById("s")!;
+const sheet = document.createElement("style");
+sheet.textContent = "#d[style] > span { color: rgb(0, 128, 0) }";
+document.head.appendChild(sheet);
+let n = 0;
+function tick(): void {
+  n++;
+  const before = getComputedStyle(s).color;
+  if (n === 1) d.style.opacity = "0.5";
+  const after = getComputedStyle(s).color;
+  console.log("r" + n + " " + before + " -> " + after);
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+`;
+
+const runtimeLines = run(build(RUNTIME_PAGE, RUNTIME_SCRIPT), "frame 10 | frame 20 | frame 30")
+  .split("\n").filter((l) => /^r\d+ rgb/.test(l));
+check("a rule a runtime sheet adds sees the write too",
+  runtimeLines.length >= 3 && / -> rgb\(0, 128, 0\)$/.test(runtimeLines[0]) &&
+    /^r\d+ rgb\(0, 128, 0\) -> rgb\(0, 128, 0\)$/.test(runtimeLines[runtimeLines.length - 1]),
+  runtimeLines.join(" | "));
+
+// (4) `:has([style])` on a subject looks down: a write that creates the attribute below it
+// changes what the subject matches, and its descendants inherit the new value.
+const HAS_PAGE = `<!doctype html>
+<html><head><meta charset="utf-8"><meta name="native-window" content="width=240, height=120"><style>
+html, body { margin: 0; background: #ffffff; }
+#w { color: rgb(255, 0, 0); }
+#w:has([style]) { color: rgb(0, 128, 0); }
+</style></head><body><div id="w"><span id="s">x</span></div>
+<script type="module" src="app.ts"></script></body></html>`;
+
+const HAS_SCRIPT = `
+const s = document.getElementById("s")!;
+let n = 0;
+function tick(): void {
+  n++;
+  const before = getComputedStyle(s).color;
+  if (n === 1) s.style.opacity = "0.5";
+  const after = getComputedStyle(s).color;
+  console.log("h" + n + " " + before + " -> " + after);
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+`;
+
+const hasLines = run(build(HAS_PAGE, HAS_SCRIPT), "frame 10 | frame 20 | frame 30")
+  .split("\n").filter((l) => /^h\d+ rgb/.test(l));
+check("a :has([style]) subject sees the attribute a write creates below it",
+  hasLines.length >= 3 && /^h1 rgb\(255, 0, 0\) -> /.test(hasLines[0]) &&
+    /^h\d+ rgb\(0, 128, 0\) -> rgb\(0, 128, 0\)$/.test(hasLines[hasLines.length - 1]),
+  hasLines.join(" | "));
+
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

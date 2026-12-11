@@ -1785,7 +1785,10 @@ setSubtreeRestyleCheck(subtreeRestyleOk);
  */
 setStyleAttrTestedCheck(() => {
   ensureChainIndex();
-  return styleAttrTested;
+  if (styleAttrTested) return true;
+  // A runtime sheet a script wrote has selectors the compiled index never saw: any of them may
+  // test the attribute, so an inline write there takes the ordinary path.
+  return runtimeRulesExist();
 });
 
 /** Styles one element against its parent's current style and nothing below it: for a change that
@@ -3107,7 +3110,12 @@ function ensureChainIndex(): void {
       for (const nots of tables.chainNots[r]) if (nots.length > 0) ancestorStates = -1;
     }
     if (r < tables.chainHas.length) {
-      for (const has of tables.chainHas[r]) if (has.length > 0) ancestorStates = -1;
+      for (const has of tables.chainHas[r]) {
+        if (has.length > 0) ancestorStates = -1;
+        // `:has([style])` tests the attribute just as a plain link does: a write that creates it
+        // can change what the anchor matches.
+        for (const arg of has) if (arg.toLowerCase().indexOf("[style") >= 0) styleAttrTested = true;
+      }
     }
     const links = r < tables.chainClasses.length ? tables.chainClasses[r] : null;
     if (links !== null) {
@@ -3161,9 +3169,11 @@ function ensureChainIndex(): void {
     }
   }
   // A rule whose subject holds :has() looks down at its descendants, so a state change anywhere
-  // below the element can change what it matches.
+  // below the element can change what it matches. An argument that tests the style attribute
+  // makes an inline write below it change the subject's match too.
   for (let r = 0; r < tables.ruleHas.length; r++) {
-    if (tables.ruleHas[r].length > 0) { ancestorStates = -1; break; }
+    if (tables.ruleHas[r].length > 0) ancestorStates = -1;
+    for (const arg of tables.ruleHas[r]) if (arg.toLowerCase().indexOf("[style") >= 0) styleAttrTested = true;
   }
 }
 

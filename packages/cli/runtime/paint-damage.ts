@@ -295,7 +295,7 @@ export function computeDamage(): void {
     // so the boxes under it are not painted at all; anything else is page damage, as before. The
     // box must also be one the quad replaces whole (surfaceReplacesBox): a transparent texture
     // blended over the kept picture would leave the drawing it replaced showing.
-    if (paintsAlone(node) && surfaceReplacesBox(node as Element)) {
+    if (paintsAlone(node) && !needsUnderlay(node as Element)) {
       surfaceRects.push(rect);
       surfaceNodes.push(node);
       // A box painted over the surface would be covered by the surface's own pixels: the surface
@@ -683,6 +683,21 @@ function surfaceReplacesBox(node: Element): boolean {
 }
 
 /**
+ * Whether the page under a surface has to be painted with it. A texture that does not replace the
+ * box (a cleared or translucent canvas) blends with what it is drawn over, and so does any quad
+ * under an opacity group above the surface; the kept picture holds the surface's *old* drawing
+ * there rather than the page's, so drawing the quad alone would show the drawing it replaced
+ * through. Such a surface is painted with the page (withPage in computeDamage).
+ */
+function needsUnderlay(node: Element): boolean {
+  if (!surfaceReplacesBox(node)) return true;
+  for (let a: Node | null = node.parentNode; a !== null; a = a.parentNode) {
+    if (a instanceof Element && a.sv[P.P_OPACITY] < 1) return true;
+  }
+  return false;
+}
+
+/**
  * Whether a surface can be drawn on its own: its texture is the only thing that changed in its
  * place, and a plain box around it means painting just the box puts every pixel where the walk
  * would have. A filter, a mask, a clip path, a blend, a transform, a will-change or a scroll above
@@ -706,7 +721,9 @@ function paintsAlone(node: Node): boolean {
       break;
     }
     if (hasTransform(a) || a.sv[P.P_FILTER] >= 0 || a.sv[P.P_BACKDROP_FILTER] >= 0) return false;
-    // A group opacity above it is fine: the surface's chunk is drawn with the group's alpha.
+    // An opacity group above it is carried onto the surface's own quad only when the page under
+    // it is painted with it (see needsUnderlay): a faded quad over the kept picture would show
+    // the drawing it replaced through.
     if (a.sv[P.P_MIX_BLEND_MODE] !== P.MB_NORMAL || a.sv[P.P_ISOLATION] === P.ISO_ISOLATE) return false;
     if (a.sv[P.P_CLIP_PATH] >= 0 || a.sv[P.P_WILL_CHANGE] >= 0 || hasMask(a)) return false;
     if (a.scrollX !== 0 || a.scrollY !== 0) return false;
