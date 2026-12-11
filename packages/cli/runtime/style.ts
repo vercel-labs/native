@@ -706,6 +706,18 @@ function linkMatches(rule: number, k: number, el: Element): boolean {
 
 /** Right-to-left combinator matching with backtracking over descendant and sibling combinators. */
 function chainMatches(rule: number, k: number, el: Element): boolean {
+  if (k === 0 && bloomActive > 0) {
+    const tokens = ruleBloomTokens(rule);
+    if (tokens !== null) {
+      for (let i = 0; i < tokens.length; i++) {
+        const packed = tokens[i];
+        if (packed < 0) break;
+        const a = packed & 0xffff;
+        const b = packed >>> 16;
+        if (bloomCounts[a] === 0 || bloomCounts[b] === 0) return false;
+      }
+    }
+  }
   const n = tables.chainComb[rule].length;
   if (k === n) return true;
   const comb = tables.chainComb[rule][k];
@@ -728,6 +740,158 @@ function chainMatches(rule: number, k: number, el: Element): boolean {
     a = a.parentElement;
   }
   return false;
+}
+
+/**
+ * A counting Bloom filter of the tokens the ancestors above the element being styled carry, so a
+ * descendant chain that names an ancestor class, id or tag the page doesn't have is rejected in
+ * a couple of loads instead of walking to <html>. Push and pop balance on the way down and up a
+ * pass (a pop that leaves a count at zero clears its bit), so the filter is empty between passes
+ * at no clearing cost. A filter can only produce false positives, never false negatives, while
+ * every token is hashed the same way on both sides.
+ */
+const BLOOM_BITS = 1024;
+const bloomCounts = new Uint16Array(BLOOM_BITS);
+const bloomBits = new Uint32Array(BLOOM_BITS >>> 5);
+/** How deep the primed passes are; zero when a chain is matched outside one (a querySelector). */
+let bloomActive = 0;
+let bloomEnabled = false;
+let bloomEnabledFor: number[][] | null = null;
+const bloomTokenCache = new Map<string, number>();
+
+/** Two 10-bit positions packed into one number, from the token's FNV-1a hash. */
+function bloomToken(token: string): number {
+  const cached = bloomTokenCache.get(token);
+  if (cached !== undefined) return cached;
+  let h = 0x811c9dc5;
+  for (let i = 0; i < token.length; i++) {
+    h ^= token.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  h >>>= 0;
+  const packed = (h & 1023) | (((h >>> 10) & 1023) << 16);
+  bloomTokenCache.set(token, packed);
+  return packed;
+}
+
+function bloomAdd(token: string): void {
+  const packed = bloomToken(token);
+  const a = packed & 0xffff;
+  const b = packed >>> 16;
+  if (bloomCounts[a]++ === 0) bloomBits[a >>> 5] |= 1 << (a & 31);
+  if (bloomCounts[b]++ === 0) bloomBits[b >>> 5] |= 1 << (b & 31);
+}
+
+function bloomRemove(token: string): void {
+  const packed = bloomToken(token);
+  const a = packed & 0xffff;
+  const b = packed >>> 16;
+  if (--bloomCounts[a] === 0) bloomBits[a >>> 5] &= ~(1 << (a & 31));
+  if (--bloomCounts[b] === 0) bloomBits[b >>> 5] &= ~(1 << (b & 31));
+}
+
+/** The tokens any chain condition in the page names; an element's others can't be asked about,
+ *  so they never enter the filter (an element in Tailwind carries a dozen classes and a chain
+ *  rule names one or two). */
+let bloomLexiconFor: number[][] | null = null;
+let bloomLexicon: Set<string> | null = null;
+
+function bloomNamed(token: string): boolean {
+  if (bloomLexiconFor !== tables.chainComb) {
+    bloomLexiconFor = tables.chainComb;
+    const set = new Set<string>();
+    for (let r = 0; r < tables.chainComb.length; r++) {
+      const comb = tables.chainComb[r];
+      for (let k = 0; k < comb.length; k++) {
+        if (comb[k] !== COMB_DESCENDANT && comb[k] !== COMB_CHILD) break;
+        const tag = k < tables.chainTag[r].length ? tables.chainTag[r][k] : "";
+        if (tag !== "") set.add(tag);
+        const id = k < tables.chainId[r].length ? tables.chainId[r][k] : "";
+        if (id !== "") set.add(id);
+        const classes = k < tables.chainClasses[r].length ? tables.chainClasses[r][k] : null;
+        if (classes !== null) for (let c = 0; c < classes.length; c++) set.add(classes[c]);
+      }
+    }
+    bloomLexicon = set;
+  }
+  return bloomLexicon!.has(token);
+}
+
+function bloomPushElement(el: Element): void {
+  if (bloomNamed(el.localName)) bloomAdd(el.localName);
+  if (el.id !== "" && bloomNamed(el.id)) bloomAdd(el.id);
+  const names = el.classList.tokens();
+  for (let i = 0; i < names.length; i++) if (bloomNamed(names[i])) bloomAdd(names[i]);
+}
+
+function bloomPopElement(el: Element): void {
+  if (bloomNamed(el.localName)) bloomRemove(el.localName);
+  if (el.id !== "" && bloomNamed(el.id)) bloomRemove(el.id);
+  const names = el.classList.tokens();
+  for (let i = 0; i < names.length; i++) if (bloomNamed(names[i])) bloomRemove(names[i]);
+}
+
+/** Whether the page has any descendant or child chain at all, and so whether to prime the filter. */
+const bloomOff = process.env.NATIVE_BLOOM === "0";
+
+function bloomWanted(): boolean {
+  if (bloomOff) return false;
+  if (bloomEnabledFor !== tables.chainComb) {
+    bloomEnabledFor = tables.chainComb;
+    let wanted = false;
+    for (let r = 0; r < tables.chainComb.length; r++) {
+      const comb = tables.chainComb[r];
+      for (let k = 0; k < comb.length; k++) {
+        if (comb[k] === COMB_DESCENDANT || comb[k] === COMB_CHILD) { wanted = true; break; }
+      }
+      if (wanted) break;
+    }
+    bloomEnabled = wanted;
+  }
+  return bloomEnabled;
+}
+
+/** Up to four tokens every ancestor of a matching chain has to carry, packed two 10-bit hashes
+ *  per entry; entries past the last are -1. A sibling combinator ends the extraction: ancestors
+ *  above it aren't ancestors of the subject. */
+let bloomRuleFor: number[][] | null = null;
+let bloomRuleTokens: (Int32Array | null)[] | null = null;
+
+function ruleBloomTokens(rule: number): Int32Array | null {
+  if (bloomRuleFor !== tables.chainComb) {
+    bloomRuleFor = tables.chainComb;
+    bloomRuleTokens = new Array(tables.chainComb.length);
+  }
+  const cached = bloomRuleTokens![rule];
+  if (cached !== undefined) return cached;
+  const comb = tables.chainComb[rule];
+  let out: Int32Array | null = null;
+  let at = 0;
+  for (let k = 0; k < comb.length && at < 4; k++) {
+    const c = comb[k];
+    if (c !== COMB_DESCENDANT && c !== COMB_CHILD) break;
+    const tag = k < tables.chainTag[rule].length ? tables.chainTag[rule][k] : "";
+    const id = k < tables.chainId[rule].length ? tables.chainId[rule][k] : "";
+    const classes = k < tables.chainClasses[rule].length ? tables.chainClasses[rule][k] : null;
+    if (tag !== "") {
+      if (out === null) out = new Int32Array(4).fill(-1);
+      out[at++] = bloomToken(tag);
+      if (at >= 4) break;
+    }
+    if (id !== "") {
+      if (out === null) out = new Int32Array(4).fill(-1);
+      out[at++] = bloomToken(id);
+      if (at >= 4) break;
+    }
+    if (classes !== null) {
+      for (let i = 0; i < classes.length && at < 4; i++) {
+        if (out === null) out = new Int32Array(4).fill(-1);
+        out[at++] = bloomToken(classes[i]);
+      }
+    }
+  }
+  bloomRuleTokens![rule] = out;
+  return out;
 }
 
 /** The dynamic rule table indexed by the class its subject names, so a new element looks at
@@ -3051,6 +3215,13 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
  * pass just gave a style.
  */
 function styleDescendants(el: Node, parent: Node | null, prepassEntry: PrepassNode | null): void {
+  // The children's descendant chains can only match an ancestor this element provides if the
+  // filter carries this element's tokens; its own pass already saw its ancestors.
+  const bloom = bloomWanted() && !isQuirks();
+  if (bloom) {
+    bloomActive++;
+    if (el instanceof Element) bloomPushElement(el);
+  }
   // A shadow tree's elements inherit from their host, and a node a slot took inherits from that
   // slot — the flattened tree is the inheritance tree, not the DOM's.
   const shadow = el.shadowTree();
@@ -3067,9 +3238,18 @@ function styleDescendants(el: Node, parent: Node | null, prepassEntry: PrepassNo
   }
   if (shadow !== null) for (const c of shadow.kids) computeStyles(c, el);
   if (el instanceof Element && el.localName === "slot") {
+    // A slotted node is matched through its light-DOM ancestors, which this pass hasn't pushed:
+    // the filter must not reject its chains, so it stands down while the slotted nodes are styled.
+    const saved = bloomActive;
+    bloomActive = 0;
     for (const n of slotAssignedNodes(el)) computeStyles(n, el);
+    bloomActive = saved;
   }
   if (prepassEntry !== null) prepassEntry.end = prepassNodes!.length - 1;
+  if (bloom) {
+    if (el instanceof Element) bloomPopElement(el);
+    bloomActive--;
+  }
   if (runningPrepass) return;
   // A counter-reset is in scope for its element and its subtree only, so it ends here: a reset
   // on a sibling leaves the counter its following siblings count in alone (counter-001). A
@@ -3404,6 +3584,58 @@ function fastWalk(el: Node, mask: Uint32Array, list: number[]): void {
  * when the fast path doesn't apply, the rest of the subtree is styled as a page pass would.
  */
 export function restyleSubtree(root: Node, parent: Node | null): void {
+  // A restyle starts below the page's root, so the filter is primed with the ancestors the
+  // subtree's descendant chains can match against — and with the root itself, which a
+  // descendant's chain may name.
+  const primed = bloomPrimeAncestors(root, parent);
+  try {
+    restyleSubtreeInner(root, parent);
+  } finally {
+    if (primed >= 0) bloomUnprime(primed, root, parent);
+  }
+}
+
+/** Primes the filter with the root being restyled and its ancestors, and reports how many
+ *  elements it added (the last is the root), or -1 when the filter is off (a quirks document
+ *  folds names, so the hashes wouldn't line up). */
+function bloomPrimeAncestors(root: Node, parent: Node | null): number {
+  if (parent === null || !bloomWanted() || isQuirks()) return -1;
+  let count = 0;
+  let a: Node | null = parent;
+  while (a !== null) {
+    if (a instanceof Element) {
+      bloomPushElement(a);
+      count++;
+    }
+    a = a.parentElement;
+  }
+  // The root is an ancestor of every descendant the restyle walks, though not of the root's own
+  // rules: a child's `width: inherit` rule chains through the very element that changed.
+  if (root instanceof Element) {
+    bloomPushElement(root);
+    count++;
+  }
+  bloomActive++;
+  return count;
+}
+
+function bloomUnprime(count: number, root: Node, parent: Node | null): void {
+  if (parent === null || count < 0) return;
+  bloomActive--;
+  if (root instanceof Element) bloomPopElement(root);
+  let popped = 0;
+  const ancestors = count - (root instanceof Element ? 1 : 0);
+  let a: Node | null = parent;
+  while (a !== null && popped < ancestors) {
+    if (a instanceof Element) {
+      bloomPopElement(a);
+      popped++;
+    }
+    a = a.parentElement;
+  }
+}
+
+function restyleSubtreeInner(root: Node, parent: Node | null): void {
   if (!inheritedFastPathOn || !(root instanceof Element) || root.pseudoKind !== P.PE_NONE ||
     parent === null || runningPrepass) {
     computeStyles(root, parent);
