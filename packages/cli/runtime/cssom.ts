@@ -24,8 +24,8 @@ import { flushLayoutHook } from "./layout-flush-hook.ts";
 import { isReplaced, len as boxLen, zeroIfNaN } from "./layout/box-model.ts";
 import { containingBlock } from "./layout/positioned.ts";
 import {
-  computeStyles, featureSpec, logicalPhysicalProp, paletteName, registerFeatureSpec, registerPaletteName,
-  registerVariationSpec, tables, variationSpec,
+  computePseudoStyle, computeStyles, featureSpec, logicalPhysicalProp, paletteName, registerFeatureSpec,
+  registerPaletteName, registerVariationSpec, tables, variationSpec,
 } from "./style.ts";
 import { inlineImageId } from "./images.ts";
 import { backgroundAxisText, bg, registerGradient, registerRow, rowOf } from "./background.ts";
@@ -3194,6 +3194,10 @@ export function getComputedStyle(el: Element, pseudo: any = ""): CSSStyleDeclara
   if (kind !== P.PE_NONE) {
     const box = pseudoBox(el, kind);
     if (box !== null) return styleView(box.computedStyle);
+    // A pseudo-element whose box the cascade didn't make still cascades its rules: --before and
+    // after boxes are made only for content, so a read computes the style on a box of its own.
+    const made = computePseudoStyle(el, kind);
+    if (made !== null) return styleView(made.computedStyle);
   }
   return styleView(el.computedStyle);
 }

@@ -6111,6 +6111,9 @@ export class Element extends Node {
 
   setPseudoRules(kind: number, rules: readonly number[]): void {
     if (kind === P.PE_PLACEHOLDER) {
+      // ::placeholder exists on a form field only: a tailwind-style `::placeholder { color }`
+      // rule matches every element's placeholder, but only an <input> or <textarea> has one.
+      if (this.localName !== "input" && this.localName !== "textarea") return;
       const p = this.placeholderPseudo;
       if (p === null) {
         if (rules.length === 0) return;
