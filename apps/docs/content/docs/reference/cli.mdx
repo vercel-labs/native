@@ -34,7 +34,7 @@ $ npx @native-sdk/cli run hello
 
 A build compiles the whole runtime, so a large app can take minutes. It names the step it is in — resolving modules, compiling TypeScript, generating code, optimizing code, linking, packaging the app — and how long that step took. A terminal shows the current step live, with a spinner, its elapsed time, and an estimate from the last build of the same output. A pipe or CI log gets one line per step, so a long build still says where it is without redrawing the log. The one-time dev host build in `native dev` reports the same steps.
 
-`check` lists everything an app uses that isn't supported, without writing an executable:
+`check` lists everything an app uses that isn't supported, and the type errors in its scripts that a build would stop on, without writing an executable:
 
 ```console
 $ npx @native-sdk/cli check hello

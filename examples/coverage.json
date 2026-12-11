@@ -23,7 +23,10 @@
     "components": "UI SDK primitives",
     "framework": "React and Preact integration",
     "images": "Image decoding, scaling and painting",
+    "pixels": "Canvas pixel readback and writes: getImageData, a per-pixel pass and putImageData every frame",
     "networking": "fetch, XHR, WebSocket, EventSource and streams",
+    "websocket": "WebSocket connections and live shared state",
+    "server-sent-events": "EventSource streams, reconnection and resume",
     "dialogs": "Dialogs, menus and popovers",
     "links": "Links and navigation",
     "scroll-linked": "Page scroll driving scene or layout state"
@@ -150,6 +153,13 @@
       "layout",
       "events"
     ],
+    "tonal": [
+      "pixels",
+      "canvas2d",
+      "svg",
+      "components",
+      "framework"
+    ],
     "gallery": [
       "virtual-list",
       "scrolling",
@@ -176,6 +186,12 @@
       "framework",
       "layout",
       "components"
+    ],
+    "board": [
+      "websocket",
+      "events",
+      "forms",
+      "layout"
     ],
     "chat": [
       "networking",
@@ -205,6 +221,12 @@
       "dialogs",
       "storage",
       "framework"
+    ],
+    "rollout": [
+      "server-sent-events",
+      "networking",
+      "events",
+      "layout"
     ],
     "editor": [
       "editing",

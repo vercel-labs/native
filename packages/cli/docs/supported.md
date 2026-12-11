@@ -535,8 +535,11 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   top-layer elements were shown (later ones on top), at its own place in the viewport rather than where it sits in the
   tree, and a `::backdrop` box fills the viewport under it with that pseudo-element's background (`rgba(0, 0, 0, 0.1)`
   from the UA sheet; only the background is painted, so a blur or an image there isn't). `close()`, a closed `open`
-  attribute or `hidePopover()` takes the element back out, and it paints where it sits again. Light dismiss, Escape and
-  the dialog's `close` event behave as above. A popover in the top layer takes Chrome's place for it — the UA sheet
+  attribute or `hidePopover()` takes the element back out, and it paints where it sits again. Light dismiss and the
+  dialog's `close` event behave as above. Escape is a close request: the topmost modal dialog fires a cancelable
+  `cancel` event and, unless a listener cancels it, closes with the close steps and an empty return value, as Chrome's
+  does; the next press reaches the dialog under it. An open auto popover takes the press as its light dismiss, while a
+  non-modal dialog and a manual popover take no part. A popover in the top layer takes Chrome's place for it — the UA sheet
   gives it `position: fixed`, `inset: 0`, a `fit-content` size in both axes and `margin: auto`, so it sits as big as
   its content wants, centred in the viewport, and an author's `left`/`top` combine with the auto margins Chrome's
   style leaves the other insets at.
