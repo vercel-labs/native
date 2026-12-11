@@ -184,6 +184,23 @@ ok("the flag-off path does not run the GPU rasterizer", !/gpu_raster:/.test(off.
     }
     ok("the D3D12 scene drew the image with no fallback", imgDraws > 0 && imgFallbacks === 0,
        `${imgDraws} draws, ${imgFallbacks} fallback spans`);
+
+    // A decoded image whose CPU pixels were not kept can only be drawn by the host's raster: the
+    // frame must decline rather than omit the picture. The seam frees the retained pixels.
+    process.env.NATIVE_GPU_DROP_IMAGE_PIXELS = "1";
+    try {
+      const droppedOff = snapshot(imgExe, "image-dropped-off", false);
+      const droppedOn = snapshot(imgExe, "image-dropped-on", true);
+      const dd = compare(droppedOff.image, droppedOn.image);
+      console.log(`# image without pixels: ${dd.differing}/${dd.count} pixels differ, max ${dd.max}/255`);
+      ok("an image whose pixels were not kept is replayed, not omitted", dd.differing === 0,
+         `${dd.differing}/${dd.count} pixels differ, max ${dd.max}/255`);
+      ok("the missing pixels declined the frame",
+         /an image texture failed, replaying the frame/.test(droppedOn.stderr),
+         droppedOn.stderr.split("\n").filter((l) => l.includes("gpu_raster")).slice(-2).join(" | "));
+    } finally {
+      delete process.env.NATIVE_GPU_DROP_IMAGE_PIXELS;
+    }
   }
 }
 

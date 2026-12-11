@@ -3209,6 +3209,14 @@ int32_t host_image_load(const uint8_t *path, size_t path_len, int32_t oriented) 
   g_images[id].bitmap = bitmap;
   g_images[id].px = px;
   g_images[id].stride = stride;
+  // A picture the host cannot hand to the GPU: the test seam frees the retained pixels so the
+  // raster span path has to draw it instead.
+  if (px != NULL && getenv("NATIVE_GPU_DROP_IMAGE_PIXELS") != NULL &&
+      strcmp(getenv("NATIVE_GPU_DROP_IMAGE_PIXELS"), "0") != 0) {
+    free(g_images[id].px);
+    g_images[id].px = NULL;
+    g_images[id].stride = 0;
+  }
   g_images[id].w = (int)w;
   g_images[id].h = (int)h;
   g_images[id].gpu_tex = -1;
@@ -5221,9 +5229,14 @@ static const GpuCmdSource *win_scene_chunk_source(void *ctx) {
  *  (uploaded straight into a BGRA8 texture, so no CPU swizzle). */
 static int win_gpu_image_texture(void *ctx, int image_id, int *w, int *h) {
   (void)ctx;
-  if (image_id < 0 || image_id >= g_image_count) return -1;
+  if (image_id < 0 || image_id >= g_image_count) return -1; // no such image: nothing paints
   Image *img = &g_images[image_id];
-  if (img->px == NULL || img->w <= 0 || img->h <= 0 || img->stride < img->w * 4) return -1;
+  if (img->px == NULL || img->w <= 0 || img->h <= 0 || img->stride < img->w * 4) {
+    // The image is decoded (it has a host bitmap) but its pixels were not kept, so only the
+    // host's raster can draw it. The scene answers -1 and would skip it; decline the frame.
+    g_win_gpu_texture_failed = 1;
+    return -1;
+  }
   if (img->gpu_tex < 0) {
     img->gpu_tex = gpu_d3d12_texture_create_pbgra(img->w, img->h, img->px, img->stride);
     if (img->gpu_tex < 0) {
