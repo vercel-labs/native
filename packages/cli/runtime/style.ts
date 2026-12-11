@@ -3402,6 +3402,21 @@ export function restyleSubtree(root: Node, parent: Node | null): void {
     styleDescendants(root, parent, prepass);
     return;
   }
+  // The walk below hands descendants inherited values only, so a value that doesn't inherit can
+  // not reach a descendant's cascade at all: a transition or animation it declares can't start
+  // from an ancestor's move of it, and the child keeps its style.
+  const inheritedMask = new Uint32Array(PROP_WORDS);
+  for (let w = 0; w < PROP_WORDS; w++) {
+    let bits = changed.mask[w];
+    let inh = 0;
+    while (bits !== 0) {
+      const b = bits & -bits;
+      const p = w * 32 + (31 - Math.clz32(b));
+      if (INHERITS[p]) inh |= b;
+      bits ^= b;
+    }
+    inheritedMask[w] = inh;
+  }
   if (changed.list.length === 0) {
     // Nothing moved, so the descendants keep their styles; only one that was never styled — a
     // subtree a script built while detached and just inserted — needs the full pass.
@@ -3412,7 +3427,7 @@ export function restyleSubtree(root: Node, parent: Node | null): void {
       }
     }
   } else {
-    fastWalk(root, changed.mask, changed.list);
+    fastWalk(root, inheritedMask, changed.list);
   }
   // The root's text or children can have moved without its style (an emptied box), and only
   // styleDescendants tells layout so otherwise.
