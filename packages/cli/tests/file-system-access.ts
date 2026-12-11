@@ -5,7 +5,7 @@
 //   npm test
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -26,6 +26,7 @@ body { margin: 0; }
 button { position: absolute; left: 10px; width: 100px; height: 24px; }
 #open { top: 10px; } #save { top: 44px; } #dir { top: 78px; }
 #blob { top: 112px; } #pending { top: 112px; left: 220px; }
+#special { top: 180px; } #mode { top: 214px; }
 #drop { position: absolute; left: 10px; top: 130px; width: 200px; height: 60px; background: #eeeeee; }
 </style></head><body>
 <button id="open">open</button>
@@ -33,6 +34,8 @@ button { position: absolute; left: 10px; width: 100px; height: 24px; }
 <button id="dir">dir</button>
 <button id="blob">blob</button>
 <button id="pending">pending</button>
+<button id="special">special</button>
+<button id="mode">mode</button>
 <div id="drop">drop here</div>
 <script src="app.ts"></script>
 </body></html>`;
@@ -78,6 +81,29 @@ document.getElementById("pending")!.addEventListener("click", () => {
       return w.close().then(() => written).then(() => log("pending wrote"));
     });
   }).catch((e: any) => fail("pending err", e));
+});
+
+document.getElementById("special")!.addEventListener("click", () => {
+  showDirectoryPicker().then((dir: any) => {
+    const names: string[] = [];
+    const it = dir.values();
+    const step = (): any => it.next().then((r: any) => {
+      if (r.done) {
+        log("special " + names.join(","));
+        return dir.getFileHandle("link").then(() => log("link handle yes"))
+          .catch((e: Error) => log("link handle " + e.message.split(":")[0]));
+      }
+      names.push(r.value.name + ":" + r.value.kind);
+      return step();
+    });
+    return step();
+  }).catch((e: any) => fail("special err", e));
+});
+
+document.getElementById("mode")!.addEventListener("click", () => {
+  showSaveFilePicker({ suggestedName: "mode.txt" }).then((handle: any) => {
+    return handle.createWritable().then((w: any) => w.write("mode bytes").then(() => w.close()));
+  }).then(() => log("mode wrote")).catch((e: any) => fail("mode err", e));
 });
 
 document.getElementById("dir")!.addEventListener("click", () => {
@@ -186,6 +212,46 @@ const pendingWrite = body(run("click #pending | wait 300", { NATIVE_PICKER_FILES
 for (const line of pendingWrite) console.log(`     got ${line}`);
 check("close waits for a pending write", existsSync(pendingOut) && readFileSync(pendingOut, "utf8") === "pending bytes",
   existsSync(pendingOut) ? JSON.stringify(readFileSync(pendingOut, "utf8")) : "no file");
+
+// Only regular files and folders are exposed. A FIFO would block a reader, and a link would
+// leave the selected folder.
+const special = join(fixtures, "special");
+mkdirSync(special, { recursive: true });
+writeFileSync(join(special, "ok.txt"), "ok");
+const secret = join(fixtures, "secret.txt");
+writeFileSync(secret, "secret");
+let linkMade = false;
+try { symlinkSync(secret, join(special, "link")); linkMade = true; } catch {}
+const fifo = join(special, "pipe");
+const madeFifo = spawnSync("mkfifo", [fifo]).status === 0;
+const specialRun = body(run("click #special | wait 500", { NATIVE_PICKER_FILES: special }));
+for (const line of specialRun) console.log(`     got ${line}`);
+const specialText = specialRun.join("\n");
+check("a folder lists only regular files and folders",
+  specialText.indexOf("special ok.txt:file") >= 0 && specialText.indexOf("link:") < 0 && specialText.indexOf("pipe:") < 0,
+  specialText);
+if (linkMade) check("a link child is not opened", specialText.indexOf("link handle NotFoundError") >= 0, specialText);
+
+const modeOut = join(fixtures, "mode.txt");
+writeFileSync(modeOut, "old");
+chmodSync(modeOut, 0o600);
+const modeRun = body(run("click #mode | wait 300", { NATIVE_PICKER_FILES: modeOut }));
+for (const line of modeRun) console.log(`     got ${line}`);
+check("close keeps a 0600 file's mode", existsSync(modeOut) && (statSync(modeOut).mode & 0o777) === 0o600,
+  existsSync(modeOut) ? (statSync(modeOut).mode & 0o777).toString(8) : "no file");
+
+const victim = join(fixtures, "writable-victim.txt");
+writeFileSync(victim, "keep");
+const hijack = join(fixtures, "hijack.txt");
+if (linkMade) {
+  try { symlinkSync(victim, hijack + ".native-writable"); } catch {}
+  run("click #mode | wait 300", { NATIVE_PICKER_FILES: hijack });
+  check("a writable doesn't write through a planted partial link",
+    readFileSync(victim, "utf8") === "keep", JSON.stringify(readFileSync(victim, "utf8")));
+  check("the writable saves a regular file over the link",
+    existsSync(hijack) && readFileSync(hijack, "utf8") === "mode bytes",
+    existsSync(hijack) ? JSON.stringify(readFileSync(hijack, "utf8")) : "no file");
+}
 
 const directory = body(run("click #dir | wait 400", { NATIVE_PICKER_FILES: folder }));
 for (const line of directory) console.log(`     got ${line}`);

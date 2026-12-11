@@ -7,8 +7,10 @@
 // Nothing here runs until a page opens a picker or walks a handle: an app that does neither takes
 // the path it took before the API existed.
 
-import { mkdir, readFile, readdir, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { lstat, mkdir, open, readFile, readdir, rename, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
+import { closeSync, constants as fsConstants, fstatSync, openSync, type Stats } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { dirname, join } from "node:path";
 import { Blob, File, consumeUserActivation, hasTransientActivation } from "./dom.ts";
 import { fileTypeNamed } from "./file-types.ts";
 
@@ -116,16 +118,23 @@ export class FileSystemFileHandle extends FileSystemHandle {
   async getFile(): Promise<File> {
     let size = 0;
     let modified = 0;
+    let fd = -1;
     try {
-      const info = await stat(this.path);
-      if (info.isDirectory()) {
-        throw new Error("TypeMismatchError: Failed to execute 'getFile' on 'FileSystemFileHandle': The entry is a directory.");
+      // Only a regular file is exposed. O_NONBLOCK makes an open on a FIFO return instead of
+      // waiting for a writer, and O_NOFOLLOW refuses a link at the last name; the opened
+      // descriptor's own type is then checked before anything is read through it.
+      fd = openSync(this.path, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK | fsConstants.O_NOFOLLOW);
+      const info = fstatSync(fd);
+      if (!info.isFile()) {
+        throw new Error("TypeMismatchError: Failed to execute 'getFile' on 'FileSystemFileHandle': The entry is not a regular file.");
       }
       size = info.size < 0 ? 0 : info.size;
       modified = info.mtimeMs;
     } catch (error) {
       if (error instanceof Error && error.message.indexOf("TypeMismatchError") >= 0) throw error;
       throw namedError(error, "NotFoundError", "Failed to execute 'getFile' on 'FileSystemFileHandle': The file could not be read.");
+    } finally {
+      if (fd >= 0) { try { closeSync(fd); } catch {} }
     }
     return File.fromPath(this.name, size, fileTypeNamed(this.name), Math.trunc(modified), this.path);
   }
@@ -154,7 +163,8 @@ export class FileSystemDirectoryHandle extends FileSystemHandle {
     const path = join(this.path, entry);
     const create = options !== null && options !== undefined && options.create === true;
     try {
-      const info = await stat(path);
+      const info = await lstat(path);
+      if (info.isSymbolicLink()) throw new Error("NotFoundError: Failed to execute 'getFileHandle' on 'FileSystemDirectoryHandle': The entry is a link.");
       if (info.isDirectory()) {
         throw new Error("TypeMismatchError: Failed to execute 'getFileHandle' on 'FileSystemDirectoryHandle': The entry is a directory.");
       }
@@ -179,7 +189,8 @@ export class FileSystemDirectoryHandle extends FileSystemHandle {
     const path = join(this.path, entry);
     const create = options !== null && options !== undefined && options.create === true;
     try {
-      const info = await stat(path);
+      const info = await lstat(path);
+      if (info.isSymbolicLink()) throw new Error("NotFoundError: Failed to execute 'getDirectoryHandle' on 'FileSystemDirectoryHandle': The entry is a link.");
       if (!info.isDirectory()) {
         throw new Error("TypeMismatchError: Failed to execute 'getDirectoryHandle' on 'FileSystemDirectoryHandle': The entry is a file.");
       }
@@ -205,7 +216,9 @@ export class FileSystemDirectoryHandle extends FileSystemHandle {
     const recursive = options !== null && options !== undefined && options.recursive === true;
     let isDir = false;
     try {
-      isDir = (await stat(path)).isDirectory();
+      const info = await lstat(path);
+      if (info.isSymbolicLink()) throw new Error("NotFoundError: Failed to execute 'removeEntry' on 'FileSystemDirectoryHandle': The entry is a link.");
+      isDir = info.isDirectory();
     } catch (error) {
       throw namedError(error, "NotFoundError", "Failed to execute 'removeEntry' on 'FileSystemDirectoryHandle': The entry could not be found.");
     }
@@ -278,28 +291,35 @@ class DirectoryIterator {
   async next(): Promise<any> {
     if (this.names === null) {
       try {
-        this.names = await readdir(this.dir.canonicalPath());
+        const entries = await readdir(this.dir.canonicalPath(), { withFileTypes: true });
+        // Links and special files (FIFOs, devices) are not entries a page may see.
+        this.names = entries.filter((e) => e.isFile() || e.isDirectory()).map((e) => e.name);
       } catch (error) {
         throw namedError(error, "NotFoundError", "Failed to read the folder's entries.");
       }
       this.names.sort();
     }
     const list = this.names;
-    if (this.at >= list.length) return { value: undefined, done: true };
-    const name = list[this.at++];
-    if (this.mode === 0) return { value: name, done: false };
-    const path = join(this.dir.canonicalPath(), name);
-    let isDir = false;
-    try {
-      isDir = (await stat(path)).isDirectory();
-    } catch {
-      isDir = false;
+    while (this.at < list.length) {
+      const name = list[this.at++];
+      if (this.mode === 0) return { value: name, done: false };
+      const path = join(this.dir.canonicalPath(), name);
+      let isDir = false;
+      try {
+        const info = await lstat(path);
+        // An entry that became a link after the listing is skipped, not exposed.
+        if (info.isSymbolicLink()) continue;
+        isDir = info.isDirectory();
+      } catch {
+        continue;
+      }
+      const handle = isDir
+        ? new FileSystemDirectoryHandle("directory", name, path)
+        : new FileSystemFileHandle("file", name, path);
+      if (this.mode === 1) return { value: handle, done: false };
+      return { value: [name, handle], done: false };
     }
-    const handle = isDir
-      ? new FileSystemDirectoryHandle("directory", name, path)
-      : new FileSystemFileHandle("file", name, path);
-    if (this.mode === 1) return { value: handle, done: false };
-    return { value: [name, handle], done: false };
+    return { value: undefined, done: true };
   }
 }
 
@@ -414,16 +434,28 @@ export class FileSystemWritableFileStream {
     // save the bytes as they were, or an empty buffer.
     await this.queue;
     if (this.settle !== null) this.settle();
-    const partial = this.target + ".native-writable";
+    // Keep the file's mode and owner where the platform lets us, and never write through a
+    // link: the sibling name is random and created exclusively, owner-only until it is given
+    // the target's mode.
+    let info: Stats | null = null;
+    try { info = await stat(this.target); } catch {}
+    const mode = info === null ? 0o600 : info.mode & 0o777;
+    const bytes = randomBytes(12);
+    let hex = "";
+    for (let i = 0; i < bytes.length; i++) hex += (bytes[i] < 16 ? "0" : "") + bytes[i].toString(16);
+    const partial = join(dirname(this.target), ".native-writable-" + hex);
+    let handle;
     try {
-      await writeFile(partial, this.bytes);
+      handle = await open(partial, "wx", 0o600);
+      await handle.chmod(mode);
+      if (info !== null) { try { await handle.chown(info.uid, info.gid); } catch {} }
+      await handle.writeFile(this.bytes);
+      await handle.close();
       await rename(partial, this.target);
     } catch (error) {
-      try {
-        await writeFile(this.target, this.bytes);
-      } catch {
-        throw namedError(error, "NotAllowedError", "Failed to close the writable stream.");
-      }
+      if (handle !== undefined) { try { await handle.close(); } catch {} }
+      try { await unlink(partial); } catch {}
+      throw namedError(error, "NotAllowedError", "Failed to close the writable stream.");
     }
   }
 
