@@ -23,6 +23,7 @@
     "framework": "React and Preact integration",
     "images": "Image decoding, scaling and painting",
     "networking": "fetch, XHR, WebSocket, EventSource and streams",
+    "websocket": "WebSocket connections and live shared state",
     "server-sent-events": "EventSource streams, reconnection and resume",
     "dialogs": "Dialogs, menus and popovers",
     "links": "Links and navigation",
@@ -176,6 +177,12 @@
       "framework",
       "layout",
       "components"
+    ],
+    "board": [
+      "websocket",
+      "events",
+      "forms",
+      "layout"
     ],
     "chat": [
       "networking",
