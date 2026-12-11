@@ -3977,6 +3977,22 @@ function isInsetProperty(el: Element, p: number, prop: number): boolean {
   return p === prop || (isLogicalSide(p) && logicalPhysicalProp(el, p) === prop);
 }
 
+/** Whether `prop` is one of the physical inset sides. */
+function isInset(prop: number): boolean {
+  return prop === P.P_TOP || prop === P.P_RIGHT || prop === P.P_BOTTOM || prop === P.P_LEFT;
+}
+
+/** Whether a declaration written under `name` sets the physical inset `prop`: a longhand, a
+ *  shorthand (`inset`, `inset-block`, `inset-inline`) or a logical side, each followed to the
+ *  longhands it sets. A declaration holding a var() is kept as text, so its name is all the
+ *  cascade has to say it is there. */
+function insetNameSets(el: Element, name: string, prop: number): boolean {
+  const ids = longhandIds(name);
+  if (ids === null) return false;
+  for (const id of ids) if (isInsetProperty(el, id, prop)) return true;
+  return false;
+}
+
 /** Whether the element's own cascade sets the inset `prop`: a compiled rule, a rule a script
  *  added at runtime, or an inline style — a value kept as text, like a var(), included — as
  *  opposed to leaving it at the initial value. */
@@ -3995,7 +4011,10 @@ function declaresInset(el: Element, prop: number, name: string): boolean {
       }
       if (!fits) continue;
       for (const d of rule.decls) {
-        if (d.prop !== undefined) { if (d.prop === name) return true; continue; }
+        if (d.prop !== undefined) {
+          if (d.prop === name || (isInset(prop) && insetNameSets(el, d.prop, prop))) return true;
+          continue;
+        }
         if (isInsetProperty(el, d.p, prop)) return true;
       }
     }
@@ -4005,9 +4024,10 @@ function declaresInset(el: Element, prop: number, name: string): boolean {
     for (const d of decls.decls) {
       if (d.prop !== undefined) {
         // A declaration kept as text names its property (`top: var(--y)`), and the name may be a
-        // logical one (`inset-block-start`).
+        // logical one (`inset-block-start`) or a shorthand (`inset`, `inset-block: var(--y)`).
         const id = P.propertyId(d.prop);
         if (id >= 0 && isInsetProperty(el, id, prop)) return true;
+        if (isInset(prop) && insetNameSets(el, d.prop, prop)) return true;
         continue;
       }
       if (isInsetProperty(el, d.p, prop)) return true;
@@ -4031,7 +4051,12 @@ export function declaresProperty(el: Element, prop: number, name: string): boole
     for (let k = 0; k + 2 < d.length; k += 3) {
       // A logical side settles on a physical one, so an author's inset-block-start is an inset.
       if (d[k] === prop || (isLogicalSide(d[k]) && logicalPhysicalProp(el, d[k]) === prop)) return true;
-      if (d[k] < 0 && tables.textDeclProps[-1 - d[k]] === name) return true;
+      if (d[k] < 0) {
+        const textName = tables.textDeclProps[-1 - d[k]];
+        if (textName === name) return true;
+        // A var()-valued shorthand (`inset: var(--y)`) or logical side names itself, not `top`.
+        if (isInset(prop) && insetNameSets(el, textName, prop)) return true;
+      }
     }
   }
   return false;
