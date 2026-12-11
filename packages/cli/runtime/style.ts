@@ -22,7 +22,7 @@ import { evalExpr, exprHasCq, exprHasPercent } from "../shared/css/length-exprs.
 import { longhandIds } from "../shared/css/shorthands.ts";
 import { hasVar, stripComments, substituteVars, wideKeyword } from "../shared/css/vars.ts";
 import { fitsSyntax } from "../shared/css/syntax.ts";
-import { buttonInputType, document, Element, Text, materializeText, newElementFor, refreshFormState, isInTopLayer, langOf, slotAssignedNodes, slotsIn, ShadowRoot } from "./dom.ts";
+import { buttonInputType, document, Element, HTMLDialogElement, Text, materializeText, newElementFor, refreshFormState, isInTopLayer, langOf, slotAssignedNodes, slotsIn, ShadowRoot } from "./dom.ts";
 import { textRunDependence } from "./text-runs.ts";
 import { animatedCustoms, animatedFontSize, elementMoves, noteComputed } from "./animation.ts";
 import { rootFontSize } from "./root-size.ts";
@@ -2823,6 +2823,19 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
      (el.pseudoKind === P.PE_BACKDROP && el.parentElement !== null && isInTopLayer(el.parentElement)))) {
     sv[P.P_DISPLAY] = P.D_BLOCK;
   }
+  // Chrome's UA sheet gives a modal dialog `dialog:modal { position: fixed; inset-block-start: 0;
+  // inset-block-end: 0; }`, while its `dialog` rule has only the inline insets: a dialog in the
+  // top layer is centred by its auto block margins unless the author positions it, and a
+  // non-modal dialog keeps its static position. (Hand-resolved on top of the landed
+  // display-contents change; both blocks stay.)
+  if (!el.isTextNode && el.pseudoKind === P.PE_NONE && el instanceof HTMLDialogElement && isInTopLayer(el)) {
+    // Only an inset the dialog itself never set takes the UA rule's zero. An author's own `auto`
+    // — in a rule, inline, important or not — is a declaration that beats the UA rule, and
+    // rewriting it to 0 would push the dialog to the top edge instead of centring it on its
+    // margins.
+    if (el.su[P.P_TOP] === P.U_AUTO && !declaresInset(el, P.P_TOP, "top")) { el.sv[P.P_TOP] = 0; el.su[P.P_TOP] = P.U_PX; }
+    if (el.su[P.P_BOTTOM] === P.U_AUTO && !declaresInset(el, P.P_BOTTOM, "bottom")) { el.sv[P.P_BOTTOM] = 0; el.su[P.P_BOTTOM] = P.U_PX; }
+  }
   // An absolutely positioned box is blockified (except for a flex container, which stays flex).
   if (!el.isTextNode && (sv[P.P_POSITION] === P.POS_ABSOLUTE || sv[P.P_POSITION] === P.POS_FIXED)) {
     if (isInlineLevelDisplay(sv[P.P_DISPLAY])) {
@@ -3983,6 +3996,71 @@ function applyRules(el: Element, important: boolean, parent: Node | null): void 
   }
 }
 
+/** Whether a declaration's property id is the inset `prop`, following a logical side
+ *  (`inset-block-start` and its siblings) to the physical side it settles on. */
+function isInsetProperty(el: Element, p: number, prop: number): boolean {
+  return p === prop || (isLogicalSide(p) && logicalPhysicalProp(el, p) === prop);
+}
+
+/** Whether `prop` is one of the physical inset sides. */
+function isInset(prop: number): boolean {
+  return prop === P.P_TOP || prop === P.P_RIGHT || prop === P.P_BOTTOM || prop === P.P_LEFT;
+}
+
+/** Whether a declaration written under `name` sets the physical inset `prop`: a longhand, a
+ *  shorthand (`inset`, `inset-block`, `inset-inline`) or a logical side, each followed to the
+ *  longhands it sets. A declaration holding a var() is kept as text, so its name is all the
+ *  cascade has to say it is there. */
+function insetNameSets(el: Element, name: string, prop: number): boolean {
+  const ids = longhandIds(name);
+  if (ids === null) return false;
+  for (const id of ids) if (isInsetProperty(el, id, prop)) return true;
+  return false;
+}
+
+/** Whether the element's own cascade sets the inset `prop`: a compiled rule, a rule a script
+ *  added at runtime, or an inline style — a value kept as text, like a var(), included — as
+ *  opposed to leaving it at the initial value. */
+function declaresInset(el: Element, prop: number, name: string): boolean {
+  if (declaresProperty(el, prop, name)) return true;
+  // A sheet a script added is matched at runtime, not in the compiled tables: read its rules the
+  // way the cascade does.
+  for (const entry of activeSheets) {
+    const sheet = entry.sheet;
+    if (sheet.disabledFlag) continue;
+    for (const rule of sheet.styleRules) {
+      if (!runtimeRuleApplies(rule, el)) continue;
+      let fits = false;
+      for (const sel of rule.selectors) {
+        if (sel.pseudo === P.PE_NONE && selectorFitsSheet(el, sel, entry.scope)) { fits = true; break; }
+      }
+      if (!fits) continue;
+      for (const d of rule.decls) {
+        if (d.prop !== undefined) {
+          if (d.prop === name || (isInset(prop) && insetNameSets(el, d.prop, prop))) return true;
+          continue;
+        }
+        if (isInsetProperty(el, d.p, prop)) return true;
+      }
+    }
+  }
+  const decls = el.styleDecl;
+  if (decls !== null) {
+    for (const d of decls.decls) {
+      if (d.prop !== undefined) {
+        // A declaration kept as text names its property (`top: var(--y)`), and the name may be a
+        // logical one (`inset-block-start`) or a shorthand (`inset`, `inset-block: var(--y)`).
+        const id = P.propertyId(d.prop);
+        if (id >= 0 && isInsetProperty(el, id, prop)) return true;
+        if (isInset(prop) && insetNameSets(el, d.prop, prop)) return true;
+        continue;
+      }
+      if (isInsetProperty(el, d.p, prop)) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Whether a rule that matches the element declares the property — the element's own value, as
  * opposed to what it inherits. The SVG painter asks this of the content a <use> references: the
@@ -3996,8 +4074,14 @@ export function declaresProperty(el: Element, prop: number, name: string): boole
     if (!ruleApplies(el, r)) continue;
     const d = tables.ruleDecls[r];
     for (let k = 0; k + 2 < d.length; k += 3) {
-      if (d[k] === prop) return true;
-      if (d[k] < 0 && tables.textDeclProps[-1 - d[k]] === name) return true;
+      // A logical side settles on a physical one, so an author's inset-block-start is an inset.
+      if (d[k] === prop || (isLogicalSide(d[k]) && logicalPhysicalProp(el, d[k]) === prop)) return true;
+      if (d[k] < 0) {
+        const textName = tables.textDeclProps[-1 - d[k]];
+        if (textName === name) return true;
+        // A var()-valued shorthand (`inset: var(--y)`) or logical side names itself, not `top`.
+        if (isInset(prop) && insetNameSets(el, textName, prop)) return true;
+      }
     }
   }
   return false;

@@ -6313,7 +6313,11 @@ export class Element extends Node {
     const before = new ToggleEvent("beforetoggle", { cancelable: true, oldState: "closed", newState: "open" });
     if (!dispatch(trusted(before), this)) return;
     if (kind === "auto") {
+      // Showing a popover hides every auto popover it does not sit inside: a nested popover's
+      // ancestors stay open (any kind), while everything else closes — including the auto
+      // popovers below a manual ancestor, which a break here used to leave open.
       for (let i = openPopovers.length - 1; i >= 0; i--) {
+        if (openPopovers[i].contains(this)) continue;
         if (openPopovers[i].popover === "auto") hidePopoverNow(openPopovers[i]);
       }
     }

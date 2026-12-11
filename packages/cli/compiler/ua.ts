@@ -40,16 +40,23 @@ math { display: inline; }
 [popover]:not(:popover-open) { display: none; }
 [popover] { position: fixed; inset: 0; width: fit-content; height: fit-content; margin: auto;
   overflow: auto; border: solid; padding: 0.25em; background-color: #ffffff; color: #000000; }
-/* A dialog draws only while it is open; showModal() puts it on top with a ::backdrop under it. */
-dialog:not([open]) { display: none; }
+/* A dialog draws while it is open, or while it is shown as a popover, which needs no open
+   attribute; showModal() puts it on top with a ::backdrop under it. */
+dialog:not([open]):not(:popover-open) { display: none; }
 /* An open, non-modal dialog takes part in the flow as a block. */
 dialog { display: block; }
-dialog { position: fixed; inset: 0; margin: auto; width: fit-content; height: fit-content;
-  border: solid; padding: 1em; background-color: #ffffff; color: #000000; }
+/* An open dialog keeps drawing when it carries a popover attribute: the popover sheet's
+   display: none belongs to a popover that is not open, and a dialog's own open state is what
+   draws it, as in Chrome's sheet. */
+dialog[popover][open]:not(:popover-open) { display: block; }
+dialog { position: fixed; left: 0; right: 0; margin: auto; width: fit-content; height: fit-content;
+  border: solid; padding: 1em; overflow: auto; background-color: #ffffff; color: #000000; }
 /* ::backdrop belongs to every element that can enter the top layer, so the UA sheet places it in
    the viewport whatever the element is (CSS Position 4). */
 ::backdrop { position: fixed; inset: 0; }
 dialog::backdrop { display: block; position: fixed; inset: 0; background-color: rgba(0, 0, 0, 0.1); }
+/* A dialog shown as a popover has a clear backdrop: the dimming belongs to the modal dialog. */
+dialog:popover-open::backdrop { background-color: transparent; }
 /* Keyboard focus shows the system's focus ring, as Chrome's own UA sheet asks for with an auto
    outline; an author's outline wins over this like any other UA declaration. */
 :focus-visible { outline-style: auto; outline-width: 1px; }
