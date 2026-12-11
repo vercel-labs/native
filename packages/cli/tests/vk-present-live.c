@@ -240,6 +240,33 @@ int main(void) {
                 detail);
           free(next);
         }
+        // Churn: every configure forces the swapchain out of date, so the presenter's recreate
+        // and drop paths run under load. A frame slot left with an unsignalled fence, or a stage
+        // whose ready semaphore was never consumed, stalls the presenter here and the waits below
+        // time out.
+        unsigned long long before_churn = 0;
+        comp_vulkan_present_stats(backend, &before_churn, NULL);
+        int churn_ok = 1;
+        for (int round = 0; round < 12 && churn_ok; round++) {
+          uint32_t size[2] = {(uint32_t)((round & 1 ? 320 : 400) * scale + 0.5),
+                              (uint32_t)((round & 1 ? 240 : 300) * scale + 0.5)};
+          xcb_configure_window(conn, win, XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT, size);
+          xcb_flush(conn);
+          for (int attempt = 0; attempt < 50; attempt++) {
+            pump(w, 10);
+            if ((int)linux_window_width(w) == (int)(size[0] / scale)) break;
+          }
+          comp_vulkan_present_resize(backend, (int)size[0], (int)size[1]);
+          unsigned char *pic = (unsigned char *)malloc((size_t)size[0] * (size_t)size[1] * 4u);
+          if (pic == NULL) { churn_ok = 0; break; }
+          fill_solid(pic, (int)size[0], (int)size[1], 0x00ff80u);
+          unsigned long long before = 0, after = 0;
+          comp_vulkan_present_stats(backend, &before, NULL);
+          after = present_and_wait(backend, w, pic, (int)size[0], (int)size[1], 5000);
+          free(pic);
+          if (after <= before) churn_ok = 0;
+        }
+        check("the presenter survives repeated resizes", churn_ok, "no frame after a resize");
       }
       xcb_disconnect(conn);
     }

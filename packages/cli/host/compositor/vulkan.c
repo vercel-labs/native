@@ -8,6 +8,10 @@
 // is present; a CPU device (Mesa lavapipe) only when NATIVE_GPU_RASTER=1 or NATIVE_GPU_SOFTWARE=1
 // asks for the headless CI path. Otherwise the backend answers NULL and the host keeps Cairo.
 
+#include "vulkan.h"
+
+#if COMP_VULKAN_BUILD
+
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 
@@ -1898,6 +1902,36 @@ static int swapchain_recreate(VkBackend *b) {
   return ok;
 }
 
+/**
+ * Releases a frame the presenter could not show. The stage's upload submit signalled its ready
+ * semaphore; a binary semaphore must be consumed before it can be signalled again, so an empty
+ * submit waits it out (and the acquire semaphore when the acquire did signal one). The frame
+ * slot's fence closes when that wait has executed, readying the slot for its next submit.
+ */
+static void presenter_drop(VkBackend *b, uint32_t f, VkStage *s, int acquired) {
+  VkCommandBuffer cmd = b->pcmd[f];
+  begin_once(b, cmd);
+  b->EndCommandBuffer(cmd);
+  VkSemaphore waits[2];
+  VkPipelineStageFlags stages[2] = {VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT};
+  uint32_t n = 0;
+  waits[n++] = s->ready;
+  if (acquired) waits[n++] = b->pacquire[f];
+  VkSubmitInfo si = {0};
+  si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+  si.waitSemaphoreCount = n;
+  si.pWaitSemaphores = waits;
+  si.pWaitDstStageMask = stages;
+  si.commandBufferCount = 1;
+  si.pCommandBuffers = &cmd;
+  b->ResetFences(b->dev, 1, &b->pfence[f]);
+  pthread_mutex_lock(&b->qlock);
+  VkResult r = b->QueueSubmit(b->pqueue, 1, &si, b->pfence[f]);
+  pthread_mutex_unlock(&b->qlock);
+  if (r == VK_SUCCESS) b->WaitForFences(b->dev, 1, &b->pfence[f], VK_TRUE, UINT64_MAX);
+}
+
 /** One presenter frame: acquire, blit the stage, present. Presenter thread only. */
 static int presenter_frame(VkBackend *b, int slot) {
   VkStage *s = &b->stages[slot];
@@ -1914,8 +1948,11 @@ static int presenter_frame(VkBackend *b, int slot) {
     if (!swapchain_recreate(b)) return 0;
   }
   uint32_t f = (uint32_t)(b->presented % VK_STAGES);
+  // The frame slot's previous submit must be complete before its acquire semaphore is reused.
+  // The fence is NOT reset here: an early return below leaves it signalled, so the next use of
+  // this slot still passes this wait instead of blocking forever. It is reset just before the
+  // submit that will signal it again.
   b->WaitForFences(b->dev, 1, &b->pfence[f], VK_TRUE, UINT64_MAX);
-  b->ResetFences(b->dev, 1, &b->pfence[f]);
   uint32_t idx = 0;
   // A bounded wait keeps the thread wakeable: a hidden window can leave the compositor holding
   // every image, and teardown must still join.
@@ -1923,12 +1960,25 @@ static int presenter_frame(VkBackend *b, int slot) {
                                              b->pacquire[f], NULL, &idx);
   if (acquired == VK_ERROR_OUT_OF_DATE_KHR) {
     b->swap_dirty = 0;
-    if (!swapchain_recreate(b)) return 0;
+    if (!swapchain_recreate(b)) {
+      presenter_drop(b, f, s, 0);
+      return 0;
+    }
+    presenter_drop(b, f, s, 0);
     return 0; // retry on the next frame
   }
-  if (acquired == VK_TIMEOUT || acquired == VK_NOT_READY) return 0;
-  if (acquired != VK_SUCCESS && acquired != VK_SUBOPTIMAL_KHR) return 0;
-  if (idx >= b->swap_count) return 0;
+  if (acquired == VK_TIMEOUT || acquired == VK_NOT_READY) {
+    presenter_drop(b, f, s, 0);
+    return 0;
+  }
+  if (acquired != VK_SUCCESS && acquired != VK_SUBOPTIMAL_KHR) {
+    presenter_drop(b, f, s, 0);
+    return 0;
+  }
+  if (idx >= b->swap_count) {
+    presenter_drop(b, f, s, 1);
+    return 0;
+  }
 
   VkImageMemoryBarrier to_dst = {0};
   to_dst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -1982,6 +2032,7 @@ static int presenter_frame(VkBackend *b, int slot) {
   VkSemaphore done = b->render_done[idx];
   submit.signalSemaphoreCount = 1;
   submit.pSignalSemaphores = &done;
+  b->ResetFences(b->dev, 1, &b->pfence[f]);
   pthread_mutex_lock(&b->qlock);
   VkResult r = b->QueueSubmit(b->pqueue, 1, &submit, b->pfence[f]);
   pthread_mutex_unlock(&b->qlock);
@@ -2385,3 +2436,5 @@ CompBackend *comp_vulkan_presenter_backend(int width, int height, const CompVkWi
   }
   return vk_backend_build(width, height, window, why, why_len);
 }
+
+#endif // COMP_VULKAN_BUILD

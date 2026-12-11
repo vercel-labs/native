@@ -187,7 +187,7 @@ export const WINDOWS_HOST_LIBRARIES = [
 const LINUX_HOST_PACKAGES = ["cairo", "freetype2", "fontconfig", "harfbuzz", "libpng", "libjpeg", "libgif", "dbus-1", "alsa", "sqlite3", "egl", "gl"];
 
 /** What a build tells the user to install when pkg-config itself is missing. */
-const LINUX_HOST_INSTALL = "install build-essential (for cc), clang, pkg-config, libcairo2-dev, libfreetype-dev, libfontconfig-dev, libharfbuzz-dev, libpng-dev, libjpeg-dev, libgif-dev, libdbus-1-dev, libasound2-dev, libsqlite3-dev, libegl-dev, libgl-dev and libvulkan-dev";
+const LINUX_HOST_INSTALL = "install build-essential (for cc), clang, pkg-config, libcairo2-dev, libfreetype-dev, libfontconfig-dev, libharfbuzz-dev, libpng-dev, libjpeg-dev, libgif-dev, libdbus-1-dev, libasound2-dev, libsqlite3-dev, libegl-dev and libgl-dev";
 
 /** The compile flags those packages name. A release can ship a package's headers without a .pc
  *  file — Ubuntu 22.04's libgif-dev has no libgif.pc, while 24.04 and later ship one — and one

@@ -9,6 +9,19 @@
 
 #include <stddef.h>
 
+// Whether this build has the Vulkan backend at all. The headers are a build-time dependency of
+// the GPU paths only: a machine without them (or a build that asks for NATIVE_NO_VULKAN) compiles
+// the host exactly as before, with the Cairo paths, and the compositor's Vulkan code is an empty
+// translation unit. libvulkan.so.1 is a run-time dlopen either way.
+#if !defined(NATIVE_NO_VULKAN) && defined(__has_include)
+#if __has_include(<vulkan/vulkan.h>)
+#define COMP_VULKAN_BUILD 1
+#endif
+#endif
+#ifndef COMP_VULKAN_BUILD
+#define COMP_VULKAN_BUILD 0
+#endif
+
 #include "backend.h"
 
 #ifdef __cplusplus
