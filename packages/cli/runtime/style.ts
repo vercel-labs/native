@@ -423,9 +423,10 @@ function idFits(el: Element, want: string): boolean {
   return isQuirks() && el.id.toLowerCase() === want.toLowerCase();
 }
 
-/** Whether the class list carries a class: a quirks document folds the name too. */
+/** Whether the class list carries a class: a quirks document folds the name too. A selector's
+ *  class is never one the DOM would refuse, so the check skips `contains()`'s validation. */
 function classFits(el: Element, want: string): boolean {
-  if (el.classList.contains(want)) return true;
+  if (el.classList.hasRaw(want)) return true;
   if (!isQuirks()) return false;
   const lower = want.toLowerCase();
   const names = el.classList.tokens();
@@ -735,13 +736,18 @@ function chainMatches(rule: number, k: number, el: Element): boolean {
 let dynIndexFor: number[] | null = null;
 /** The document mode the index was built for: a quirks document folds names. */
 let dynIndexQuirks = false;
+let dynById: Map<string, number[]> = new Map();
 let dynByClass: Map<string, number[]> = new Map();
-let dynNoClass: number[] = [];
-let dynSeen: Int32Array = new Int32Array(0);
-let dynStamp = 0;
+let dynByTag: Map<string, number[]> = new Map();
+let dynUniversal: number[] = [];
 let dynCandidates: number[] = [];
 
-/** Builds the class index once per compiled rule table. */
+/**
+ * Builds the index once per compiled rule table. Each rule sits in exactly one bucket, named by
+ * the most selective key its rightmost compound carries: its id, else the last class it names,
+ * else its tag, else the universal bucket. A rule with several classes needs every one of them
+ * to match, so any one names it; the cascade's own conditions decide the rest.
+ */
 function dynIndex(): void {
   const dynRules = tables.dynRules;
   // A quirks document reaches a rule through a class or id in any case, so the index it builds
@@ -750,25 +756,36 @@ function dynIndex(): void {
   if (dynIndexFor === dynRules && dynIndexQuirks === fold) return;
   dynIndexFor = dynRules;
   dynIndexQuirks = fold;
+  dynById = new Map();
   dynByClass = new Map();
-  dynNoClass = [];
-  dynSeen = new Int32Array(dynRules.length);
-  dynStamp = 0;
+  dynByTag = new Map();
+  dynUniversal = [];
+  const push = (map: Map<string, number[]>, key: string, i: number): void => {
+    let list = map.get(key);
+    if (list === undefined) {
+      list = [];
+      map.set(key, list);
+    }
+    list.push(i);
+  };
   for (let i = 0; i < dynRules.length; i++) {
-    const classes = tables.ruleClasses[dynRules[i]];
-    if (classes.length === 0) {
-      dynNoClass.push(i);
+    const id = tables.dynIds[i];
+    if (id !== "") {
+      push(dynById, fold ? id.toLowerCase() : id, i);
       continue;
     }
-    for (let c = 0; c < classes.length; c++) {
-      const key = fold ? classes[c].toLowerCase() : classes[c];
-      let list = dynByClass.get(key);
-      if (list === undefined) {
-        list = [];
-        dynByClass.set(key, list);
-      }
-      list.push(i);
+    const classes = tables.ruleClasses[dynRules[i]];
+    if (classes.length > 0) {
+      const last = classes[classes.length - 1];
+      push(dynByClass, fold ? last.toLowerCase() : last, i);
+      continue;
     }
+    const tag = tables.dynTags[i];
+    if (tag !== "") {
+      push(dynByTag, tag, i);
+      continue;
+    }
+    dynUniversal.push(i);
   }
 }
 
@@ -809,29 +826,45 @@ function anyHasContent(rules: readonly number[]): boolean {
   return false;
 }
 
-/** Adds a table index to this element's candidates once, however many of its classes name it. */
-function addCandidate(i: number): void {
-  if (dynSeen[i] === dynStamp) return;
-  dynSeen[i] = dynStamp;
-  dynCandidates.push(i);
-}
+const numericAscending = (a: number, b: number): number => a - b;
 
 function resolveDynamicRules(el: Element): void {
   // Rules from the compiled selector table whose tag and id fit this element. Classes and
   // pseudo-states stay per-rule conditions, exactly as at build time.
   dynIndex();
-  dynStamp++;
   const candidates = dynCandidates;
   candidates.length = 0;
-  // A rule that names no class can match on its tag or id alone; one that names classes is
-  // reached through the classes the element actually has.
-  for (let i = 0; i < dynNoClass.length; i++) addCandidate(dynNoClass[i]);
-  const names = el.classList.tokens();
   const fold = isQuirks();
+  // Each rule lives in the bucket its most selective key names, so an element looks at the
+  // universal rules, its tag's, its id's and the buckets of the classes it carries. A rule with
+  // several classes is found through the last of them, which every match needs as well.
+  for (let i = 0; i < dynUniversal.length; i++) candidates.push(dynUniversal[i]);
+  const byTag = dynByTag.get(el.localName);
+  if (byTag !== undefined) for (let i = 0; i < byTag.length; i++) candidates.push(byTag[i]);
+  const id = el.id;
+  if (id !== "") {
+    const byId = dynById.get(fold ? id.toLowerCase() : id);
+    if (byId !== undefined) for (let i = 0; i < byId.length; i++) candidates.push(byId[i]);
+  }
+  const names = el.classList.tokens();
   for (let k = 0; k < names.length; k++) {
     const list = dynByClass.get(fold ? names[k].toLowerCase() : names[k]);
     if (list === undefined) continue;
-    for (let i = 0; i < list.length; i++) addCandidate(list[i]);
+    for (let i = 0; i < list.length; i++) candidates.push(list[i]);
+  }
+  // The buckets come out in no order of their own; the cascade's is the table's rule order.
+  if (candidates.length > 24) {
+    candidates.sort(numericAscending);
+  } else {
+    for (let a = 1; a < candidates.length; a++) {
+      const v = candidates[a];
+      let b = a - 1;
+      while (b >= 0 && candidates[b] > v) {
+        candidates[b + 1] = candidates[b];
+        b--;
+      }
+      candidates[b + 1] = v;
+    }
   }
   const rules: number[] = [];
   const before: number[] = [];
@@ -1176,8 +1209,13 @@ function collectCustoms(el: Element, runtime: RuntimeMatch[], parent: Node | nul
       }
     }
     if (!own) {
-      for (const r of el.rules) {
-        if (r < tables.ruleCustoms.length && tables.ruleCustoms[r] && !ruleStandsDown(r)) { own = true; break; }
+      for (let i = 0; i < matchedNormal.length; i++) {
+        const r = matchedNormal[i];
+        if (r < tables.ruleCustoms.length && tables.ruleCustoms[r]) { own = true; break; }
+      }
+      if (!own) for (let i = 0; i < matchedImportant.length; i++) {
+        const r = matchedImportant[i];
+        if (r < tables.ruleCustoms.length && tables.ruleCustoms[r]) { own = true; break; }
       }
     }
     if (!own) {
@@ -1190,10 +1228,9 @@ function collectCustoms(el: Element, runtime: RuntimeMatch[], parent: Node | nul
   const inline = el.styleDecl;
   for (let phase = 0; phase < 2; phase++) {
     const important = phase === 1;
-    for (const r of el.rules) {
-      if (ruleStandsDown(r)) continue;
-      if (tables.ruleImportant[r] !== important) continue;
-      if (!ruleApplies(el, r)) continue;
+    const own = important ? matchedImportant : matchedNormal;
+    for (let m = 0; m < own.length; m++) {
+      const r = own[m];
       const d = tables.ruleDecls[r];
       for (let k = 0; k + 2 < d.length; k += 3) {
         if (d[k] >= 0) continue;
@@ -2637,6 +2674,9 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
     // before custom properties resolve, so `--derived: var(--value)` and `color: var(--value)`
     // both see the animated value in this pass.
     const animated = animatedCustoms(el);
+    // Every rule that matches is worked out once for this pass: the custom properties and both
+    // importance passes below read the same answer.
+    matchCompiledRules(el);
     el.cprops = collectCustoms(el, runtime, parent, animated);
     // The cascade, in order: normal rules, the inline style's normal declarations, important
     // rules, then the inline style's important declarations (which beat author !important).
@@ -4007,6 +4047,32 @@ function applyHintDecls(el: Element, sv: Float64Array, su: Float64Array, importa
   }
 }
 
+/** The rules `el` matches this pass, in cascade order, split by importance. Matching a rule is
+ *  the expensive half of the cascade, and both the custom properties and each importance pass
+ *  used to do it again, so a pass works it out once (see computeStyleCore). */
+let matchedNormal: number[] = [];
+let matchedImportant: number[] = [];
+
+function matchCompiledRules(el: Element): void {
+  matchedNormal.length = 0;
+  matchedImportant.length = 0;
+  const rules = el.rules;
+  for (let i = 0; i < rules.length; i++) {
+    const r = rules[i];
+    if (ruleStandsDown(r)) continue;
+    if (r < tables.ruleHint.length && tables.ruleHint[r]) {
+      // A presentation-attribute slot takes the element's attributes at its place in the cascade
+      // rather than a selector test, so it always matches (applyRules fills it in).
+      if (tables.ruleImportant[r]) matchedImportant.push(r);
+      else matchedNormal.push(r);
+      continue;
+    }
+    if (!ruleApplies(el, r)) continue;
+    if (tables.ruleImportant[r]) matchedImportant.push(r);
+    else matchedNormal.push(r);
+  }
+}
+
 /** Whether the build left the element a slot in the cascade for its presentation attributes. */
 function hasHintSlot(el: Element): boolean {
   for (const r of el.rules) {
@@ -4025,16 +4091,15 @@ function applyRules(el: Element, important: boolean, parent: Node | null): void 
   if (!important && el.namespaceURI === "http://www.w3.org/2000/svg" && !hasHintSlot(el)) {
     applyHintDecls(el, sv, su, false);
   }
-  for (const r of el.rules) {
-    if (ruleStandsDown(r)) continue;
-    if (tables.ruleImportant[r] !== important) continue;
+  const own = important ? matchedImportant : matchedNormal;
+  for (let m = 0; m < own.length; m++) {
+    const r = own[m];
     if (r < tables.ruleHint.length && tables.ruleHint[r]) {
       // A presentation-attribute slot: the declarations are the attributes the element carries
       // now, so setAttribute()/removeAttribute() of a fill, a stroke or a font restyles it.
       applyHintDecls(el, sv, su, important);
       continue;
     }
-    if (!ruleApplies(el, r)) continue;
     const author = !tables.ruleUa[r];
     const d = tables.ruleDecls[r];
     for (let k = 0; k + 2 < d.length; k += 3) {
