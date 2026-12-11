@@ -14,12 +14,15 @@ import * as P from "../shared/props.ts";
 import type { Node } from "./dom.ts";
 import { Element } from "./dom.ts";
 import { borderPx, display, viewportScrollsX, viewportScrollsY } from "./layout/box-model.ts";
-import { dirty, markPaintDirty, setCompositorStyleInvalidation } from "./invalidation.ts";
+import { dirty, markFullPaint, markPaintDirty, setCompositorStyleInvalidation } from "./invalidation.ts";
 import { hasTransform, pageMatrix } from "./transform.ts";
 import { viewport } from "./layout.ts";
 import { absolutePosition } from "./layout/geometry.ts";
-import { hostDamageReference, hostPresent, hostPresentRegion, hostUpdateColor, hostUpdateOpacity, hostUpdateTransform, hostVerifyDamage, hostCompositorOn } from "./host.ts";
+import { hostDamageReference, hostFrameListWhole, hostPresent, hostPresentRegion, hostUpdateColor, hostUpdateOpacity, hostUpdateTransform, hostVerifyDamage } from "./host.ts";
 import { damageVerify } from "./paint-damage.ts";
+import { LAYER_TRANSFORM, willChangeBits } from "./layers.ts";
+import { clearAutoLayers, forgetAutoLayers, isAutoLayer, noteAutoLayer } from "./auto-layers.ts";
+import { autoLayerDetach } from "./auto-layer-detach.ts";
 
 /** Bit flags for what the last paint recorded for an element. */
 const RECORDED_TRANSFORM = 1;
@@ -65,6 +68,17 @@ export function pendingDamageRects(): number[][] | null {
   return out;
 }
 
+/**
+ * The damage a frame that cannot composite has to paint: the boxes its pending elements moved,
+ * and the scrollports a scroll moved, which have no pending element of their own — a scroll notes
+ * its scrollport in compositeDamage for the frame that presents it. Null when the composite
+ * damage can't be answered for, which asks for a full paint.
+ */
+export function fallbackDamageRects(pending: number[][]): number[][] | null {
+  if (!compositeDamage.valid) return null;
+  return compositeDamage.rects.length > 0 ? pending.concat(compositeDamage.rects) : pending;
+}
+
 /** The elements this frame's animation moved through the compositor, in frame order. */
 export function pendingElements(): Node[] {
   return pendingList;
@@ -93,8 +107,39 @@ class Recorded {
   w: number = 0;
   h: number = 0;
   m: number[] | null = null;
+  /** Whether the paint gave this box a backdrop filter, whose kept filtered backdrop must be
+   *  filtered again when the box's alpha changes (a composite can't fade the pixels behind it). */
+  backdrop: boolean = false;
+  /** The alpha the paint recorded for that backdrop group. */
+  backdropAlpha: number = 1;
 }
 const recorded = new Map<Node, Recorded>();
+
+/**
+ * Promotes `el` to a composited layer for its scripted transform. Answers true when it promoted
+ * it now; the caller then lets the frame paint, which records the layer. Inline boxes have no
+ * layer of their own, and `will-change: transform` boxes are layered by the paint already.
+ *
+ * The promotion is remembered by identity in auto-layers.ts, which drops it when the element's
+ * subtree leaves the document; the paint reads `isAutoLayer` when it decides whether a box paints
+ * through a layer, and a filtered box keeps its rasterized result with it, so a transform-only
+ * frame moves that picture as a composited layer does in Chrome.
+ */
+export function promoteTransformLayer(el: Node): boolean {
+  if (isAutoLayer(el)) return false;
+  if (!(el instanceof Element) || !recorded.has(el)) return false;
+  if (display(el) === P.D_INLINE) return false;
+  if ((willChangeBits(el) & LAYER_TRANSFORM) !== 0) return false;
+  noteAutoLayer(el);
+  markFullPaint("promote-transform");
+  return true;
+}
+
+// A subtree that leaves the document takes its promoted layers with it.
+autoLayerDetach.fn = (removed) => forgetAutoLayers(removed);
+
+export { clearAutoLayers, isAutoLayer };
+
 /** Elements whose compositor properties moved since the last painted frame, in frame order. */
 const pendingList: Node[] = [];
 const pendingSet = new Map<Node, boolean>();
@@ -141,12 +186,6 @@ interface OutsideScroll {
 }
 const scrollRecords = new Map<Node, ScrollRecord>();
 
-/** Whether the display list the host holds is the whole page. A damaged paint records only the
- *  regions that changed, and presenting a compositor frame on a compositing window re-presents
- *  the list whole (host_present_region on macOS): over a damaged list that would erase the page
- *  outside the damage. A frame whose only changes are compositor properties refuses to compose
- *  over one, and the caller paints instead. */
-export const retainedList = { full: true };
 
 // What the last paint did with an element's scrollbars: 0 draws none (the style hides them), 1 drew
 // them, 2 left them out because they had faded. A scroll step composites over a bar that is drawn,
@@ -299,7 +338,7 @@ export function setScrollBarVisible(el: Node, visible: boolean): boolean {
   // A scroller that left the document while its bar was up has no geometry to name any more;
   // the fade is dropped, and the next paint has no bar for it (WPT pages remove scrolled nodes).
   // Only the whole page's list may be presented as a frame: a fade from a damaged list would
-  // re-present that list and erase the page around the damage (see retainedList).
+  // re-present that list and erase the page around the damage (see hostFrameListWhole).
   if (r === undefined || !r.full || !el.isConnected) return false;
   if (r.barVFill < 0 && r.barHFill < 0) return false;
   let changed = false;
@@ -438,6 +477,14 @@ export function noteTransform(el: Node, index: number, x: number, y: number, m: 
   r.m = [m[0], m[1], m[2], m[3], m[4], m[5]];
 }
 
+/** The paint recorded a backdrop-filter group's alpha for the element: an alpha change then
+ *  paints the box (the kept filtered backdrop can't be faded with the box's own content). */
+export function noteBackdropAlpha(el: Node, alpha: number): void {
+  const r = recordFor(el);
+  r.backdrop = true;
+  r.backdropAlpha = alpha;
+}
+
 /** The paint pass recorded the element's opacity group, as the command at `index`. */
 export function noteOpacity(el: Node, index: number): void {
   const r = recordFor(el);
@@ -498,12 +545,10 @@ export function clearPending(): void {
  */
 export function compositeFrame(): boolean {
   compositorStats.frames++;
-  // A compositing window presents a compositor frame by re-drawing the list whole
-  // (host_present_region): over a damaged list, which holds only the regions that changed, that
-  // erases everything the last full paint drew around them (see retainedList). A host without a
-  // compositor presents through the view, which patches the damage, so it can composite from a
-  // damaged list as before.
-  if (!retainedList.full && hostCompositorOn() !== 0) return fallback();
+  // A host that presents by patching a kept picture holds only the last damage in its list after
+  // a damage-limited frame: compositing that list would blank everything outside the damage. The
+  // frame paints the regions it moved instead.
+  if (hostFrameListWhole() === 0) return fallback();
   for (let i = 0; i < pendingList.length; i++) {
     const el = pendingList[i];
     const rec = recorded.get(el);
@@ -535,6 +580,9 @@ export function compositeFrame(): boolean {
     if (group !== ((bits & RECORDED_OPACITY) !== 0)) return fallback();
     if (group) {
       const alpha = el.sv[P.P_OPACITY];
+      // A backdrop filter's kept result is the page behind the box, and fading the box's own
+      // contents can't fade that: an alpha change paints the box again.
+      if (rec.backdrop && alpha !== rec.backdropAlpha) return fallback();
       if (!hasT) compositeDamage.rects.push([rec.x, rec.y, rec.w, rec.h]);
       for (let k = 0; k < rec.opacities.length; k++) {
         if (hostUpdateOpacity(rec.opacities[k], alpha) === 0) return fallback();

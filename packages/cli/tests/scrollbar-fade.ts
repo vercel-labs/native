@@ -72,7 +72,7 @@ ok("no frame repainted the whole page", !/reason=too-big/.test(damaged.stderr),
 ok("the fade painted, not composited", /composited 0 fallbacks 0/.test(damaged.stdout), damaged.stdout.trim());
 // If a fade ever has to paint, it names the bar's strip: the last damage after the first limited
 // one is small, and no whole-page paint follows.
-const painted = damaged.stderr.split("\n").filter((l) => /^native: damage /.test(l) && !/ area=0$/.test(l));
+const painted = damaged.stderr.split("\n").filter((l) => /^native: damage limited=/.test(l));
 let sawLimited = false;
 const spread: string[] = [];
 for (const line of painted) {
