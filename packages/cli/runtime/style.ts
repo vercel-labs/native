@@ -2804,8 +2804,12 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
   // non-modal dialog keeps its static position. (Hand-resolved on top of the landed
   // display-contents change; both blocks stay.)
   if (!el.isTextNode && el.pseudoKind === P.PE_NONE && el instanceof HTMLDialogElement && isInTopLayer(el)) {
-    if (el.su[P.P_TOP] === P.U_AUTO) { el.sv[P.P_TOP] = 0; el.su[P.P_TOP] = P.U_PX; }
-    if (el.su[P.P_BOTTOM] === P.U_AUTO) { el.sv[P.P_BOTTOM] = 0; el.su[P.P_BOTTOM] = P.U_PX; }
+    // Only an inset the dialog itself never set takes the UA rule's zero. An author's own `auto`
+    // — in a rule, inline, important or not — is a declaration that beats the UA rule, and
+    // rewriting it to 0 would push the dialog to the top edge instead of centring it on its
+    // margins.
+    if (el.su[P.P_TOP] === P.U_AUTO && !declaresInset(el, P.P_TOP, "top")) { el.sv[P.P_TOP] = 0; el.su[P.P_TOP] = P.U_PX; }
+    if (el.su[P.P_BOTTOM] === P.U_AUTO && !declaresInset(el, P.P_BOTTOM, "bottom")) { el.sv[P.P_BOTTOM] = 0; el.su[P.P_BOTTOM] = P.U_PX; }
   }
   // An absolutely positioned box is blockified (except for a flex container, which stays flex).
   if (!el.isTextNode && (sv[P.P_POSITION] === P.POS_ABSOLUTE || sv[P.P_POSITION] === P.POS_FIXED)) {
@@ -3974,6 +3978,21 @@ function applyRules(el: Element, important: boolean, parent: Node | null): void 
  * Sheets a script adds at runtime are not consulted; their rules were matched when the element
  * was styled, so a copy of an element that a runtime sheet styles inherits instead.
  */
+/** Whether the element's own cascade — a matching rule or its inline style — sets `prop`, as
+ *  opposed to leaving it at the initial value. */
+function declaresInset(el: Element, prop: number, name: string): boolean {
+  if (declaresProperty(el, prop, name)) return true;
+  const decls = el.styleDecl;
+  if (decls !== null) {
+    for (const d of decls.decls) {
+      if (d.prop !== undefined) continue;
+      if (d.p === prop) return true;
+      if (d.p < 0 && tables.textDeclProps[-1 - d.p] === name) return true;
+    }
+  }
+  return false;
+}
+
 export function declaresProperty(el: Element, prop: number, name: string): boolean {
   for (const r of el.rules) {
     if (ruleStandsDown(r)) continue;
