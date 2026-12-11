@@ -24,6 +24,8 @@ section > .child { width: 303px; }
 .miss .target { width: 808px; }
 #p { width: 20px; }
 #p .inh { width: inherit; }
+.mid .leaf { width: 33px; }
+.leaf { color: inherit; }
 </style></head><body>
 <div id="host"></div>
 <script src="app.ts"></script>
@@ -83,6 +85,13 @@ host.appendChild(p);
 const inh = el("div", "inh", p);
 p.style.width = "60px";
 console.log("inherit=" + getComputedStyle(inh).width);
+// A chain that names an intermediate node the inherited-only walk passes through without a
+// cascade of its own: the leaf's own full pass has to see .mid in the filter.
+const midRoot = el("div", "root", host);
+const mid = el("div", "mid", midRoot);
+const leaf = el("div", "leaf", mid);
+midRoot.style.color = "rgb(1, 2, 3)";
+console.log("midchain=" + getComputedStyle(leaf).width);
 
 const w = (e: Element): string => getComputedStyle(e).width;
 console.log("match=" + w(target) + " wrong=" + w(otherTarget) + " missing=" + w(plainTarget));
@@ -126,6 +135,7 @@ const WANT = [
   "has=707px",
   "deep=auto",
   "inherit=60px",
+  "midchain=33px",
 ];
 
 let failed = 0;

@@ -2251,8 +2251,8 @@ function syncScrollMarkers(el: Element): void {
   el.scrollMarkers = boxes;
   // The boxes are made in the middle of a style pass, which may already have walked past where
   // they sit: style them here, against the parent they inherit from.
-  computeStyles(group, parent);
-  for (const box of boxes) computeStyles(box, group);
+  computeStylesInPass(group, parent);
+  for (const box of boxes) computeStylesInPass(box, group);
 }
 
 /** Takes a scroll container's marker boxes out of the tree, as when it stops asking for them. */
@@ -2693,6 +2693,18 @@ function syncCarriers(el: Element): void {
 }
 
 export function computeStyles(el: Node, parent: Node | null): void {
+  // A caller outside a pass (a script's insert, a computed-style read) has not primed the
+  // ancestor filter for this node, so a chain must not be tested against whatever it holds:
+  // the filter stands down for the pass, and a pass that walks into it primes its own.
+  const saved = bloomActive;
+  bloomActive = 0;
+  computeStylesInPass(el, parent);
+  bloomActive = saved;
+}
+
+/** A style pass that is part of one already walking the tree, where the ancestor filter is
+ *  primed for the nodes it reaches. */
+function computeStylesInPass(el: Node, parent: Node | null): void {
   const prepass = computeStyleCore(el, parent);
   styleDescendants(el, parent, prepass);
 }
@@ -3234,15 +3246,15 @@ function styleDescendants(el: Node, parent: Node | null, prepassEntry: PrepassNo
   }
   for (const c of el.kids) {
     if (slotted !== null && slotted.indexOf(c) >= 0) continue;
-    computeStyles(c, el);
+    computeStylesInPass(c, el);
   }
-  if (shadow !== null) for (const c of shadow.kids) computeStyles(c, el);
+  if (shadow !== null) for (const c of shadow.kids) computeStylesInPass(c, el);
   if (el instanceof Element && el.localName === "slot") {
     // A slotted node is matched through its light-DOM ancestors, which this pass hasn't pushed:
     // the filter must not reject its chains, so it stands down while the slotted nodes are styled.
     const saved = bloomActive;
     bloomActive = 0;
-    for (const n of slotAssignedNodes(el)) computeStyles(n, el);
+    for (const n of slotAssignedNodes(el)) computeStylesInPass(n, el);
     bloomActive = saved;
   }
   if (prepassEntry !== null) prepassEntry.end = prepassNodes!.length - 1;
@@ -3538,7 +3550,7 @@ function copyInherited(c: Node, parent: Node, list: number[]): void {
 
 /** The subtree a shadow tree or a slot reshapes is styled in full, as it always was. */
 function fullSubtree(c: Node, parent: Node | null): void {
-  computeStyles(c, parent);
+  computeStylesInPass(c, parent);
 }
 
 /**
@@ -3574,7 +3586,18 @@ function fastWalk(el: Node, mask: Uint32Array, list: number[]): void {
       continue;
     }
     copyInherited(c, el, list);
+    // This node is an ancestor of everything fastWalk visits below it, and its tokens are what
+    // their chains can name; a full pass pushes the node it walks into the same way.
+    const push = bloomActive > 0 && c instanceof Element;
+    if (push) {
+      bloomActive++;
+      bloomPushElement(c);
+    }
     fastWalk(c, mask, list);
+    if (push) {
+      bloomPopElement(c);
+      bloomActive--;
+    }
   }
 }
 
