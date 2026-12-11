@@ -192,7 +192,7 @@ check("and the packing still holds the rest",
   overPlan.unit_matrix);
 
 // tests/examples.ts builds and runs every example: it is the examples lane's, not a compiled unit
-// test that one 35-minute job can finish.
+// test that one 40-minute job can finish.
 const examplesTest = plan(["packages/cli/tests/examples.ts"]);
 const examplesUnits = JSON.parse(examplesTest.unit_matrix) as { shard: number; tests: string }[];
 check("a change to tests/examples.ts runs the example shards, not itself as a unit test",

@@ -221,7 +221,7 @@ function main() {
       // job timeout, and smoke alone runs for over twenty minutes. A test's recorded duration
       // (unit-durations.json) sets its cost; the least-loaded shard takes each next test, the
       // longest first, and the shard count grows until every shard fits the test-time budget
-      // (the 35-minute job less its setup). A large pull request therefore gets an extra shard
+      // (the 40-minute job less its setup). A large pull request therefore gets an extra shard
       // instead of a shard that runs out of time.
       const durations = JSON.parse(readFileSync(UNIT_DURATIONS, "utf8"));
       const seconds = (test) => Number(durations.tests[test] ?? durations._default ?? 180);
