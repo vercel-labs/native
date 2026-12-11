@@ -860,7 +860,9 @@ let bloomRuleTokens: (Int32Array | null)[] | null = null;
 function ruleBloomTokens(rule: number): Int32Array | null {
   if (bloomRuleFor !== tables.chainComb) {
     bloomRuleFor = tables.chainComb;
-    bloomRuleTokens = new Array(tables.chainComb.length);
+    const tokens: (Int32Array | null)[] = [];
+    for (let i = 0; i < tables.chainComb.length; i++) tokens.push(null);
+    bloomRuleTokens = tokens;
   }
   const cached = bloomRuleTokens![rule];
   if (cached !== undefined) return cached;
