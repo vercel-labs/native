@@ -79,6 +79,29 @@ for (let i = 0; i < 2; i++) {
 }
 console.log("adopted=" + cs(adoptedKids[0]).height + "," + cs(adoptedKids[1]).height);
 
+// :host:hover and ::slotted(.s):hover have to make the host and the slotted node hover-
+// sensitive, though neither selector matches while the pointer is away.
+const hovering = new CSSStyleSheet();
+hovering.replaceSync(":host(:hover) { height: 22px; } ::slotted(.s):hover { width: 26px; }");
+const h1 = document.createElement("div");
+h1.id = "h1";
+document.body.appendChild(h1);
+const root1 = h1.attachShadow({ mode: "open" }) as any;
+root1.adoptedStyleSheets = [hovering];
+root1.appendChild(document.createElement("slot"));
+const s1 = document.createElement("div");
+s1.id = "s1";
+s1.className = "s";
+h1.appendChild(s1);
+let frameNo = 0;
+function hoverLoop(): void {
+  if (frameNo === 2) console.log("hostHover=" + getComputedStyle(h1).height);
+  if (frameNo === 4) console.log("slotHover=" + getComputedStyle(s1).width);
+  frameNo++;
+  if (frameNo < 8) requestAnimationFrame(hoverLoop);
+}
+requestAnimationFrame(hoverLoop);
+
 // A whole @media block inserted as one rule.
 sheet.sheet.insertRule("@media (min-width: 1px) { .media { height: 44px; } }", 0);
 const media = make("", "media");
@@ -94,7 +117,13 @@ if (b.status !== 0) {
   console.error(`build failed\n${b.stderr}`);
   process.exit(1);
 }
-const r = spawnSync(exe, [], { encoding: "utf8", env: { ...process.env, NATIVE_STEPS: "frame 2" } });
+const r = spawnSync(exe, [], {
+  encoding: "utf8",
+  env: {
+    ...process.env,
+    NATIVE_STEPS: "hover #h1 | frame 16 | frame 32 | hover #s1 | frame 48 | frame 64 | frame 80",
+  },
+});
 if (r.status !== 0) {
   console.error(`run failed\n${r.stderr}`);
   process.exit(1);
@@ -122,5 +151,9 @@ want("a color after set=", "rgb(9, 8, 7)");
 want("a color after delete=", "rgb(0, 0, 0)");
 want("media h=", "44px");
 want("adopted=", "12px,12px");
+// The pointer is over the host when the first line is read, and over the slotted node for the
+// second (its host area no longer counts as hovered once the pointer moved into the child).
+want("hostHover=", "22px");
+want("slotHover=", "26px");
 
 if (failed > 0) process.exit(1);
