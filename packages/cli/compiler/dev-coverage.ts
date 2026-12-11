@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import { ensureBuildSubdir, prepareBuildDir, removeBuildPath, writeBuildFile } from "./build-dir.ts";
 import { FEATURES_FILE } from "./features.ts";
 import type { AppBuild } from "./build.ts";
-import { declarationsLoadDomLib, domGlobalsFor, findScriptc, jsxSettings, prepareAnalysisProject, writeBuildTsconfigFor } from "./build.ts";
+import { appNamesDomLib, declarationsLoadDomLib, domGlobalsFor, findScriptc, jsxSettings, prepareAnalysisProject, writeBuildTsconfigFor } from "./build.ts";
 import { importPath } from "./scripts.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -74,7 +74,11 @@ export function writeCoverageProject(built: AppBuild): string | null {
   // As a build does: a copied declaration that asks for the browser's DOM library declares the
   // names dom-globals.ts would, and two declarations of them can't coexist (see
   // declarationsLoadDomLib), so the DOM is left to that library.
-  const domGlobals = !declarationsLoadDomLib(srcOut);
+  // The same rule a build uses: the runtime's DOM names are written only when the copied
+  // declarations don't bring the browser library and the app's own tsconfig doesn't ask for it
+  // either. A non-JSX app with `lib: ["esnext", "dom"]` gets the DOM from its tsconfig, so the
+  // aliases would collide with it — and `native check` would reject what the build accepts.
+  const domGlobals = !declarationsLoadDomLib(srcOut) && (jsxImportSource !== null || !appNamesDomLib(appDir));
   if (domGlobals) writeBuildFile(buildDir, join(dir, "dom-globals.ts"), domGlobalsFor(buildDir));
   else removeBuildPath(buildDir, join(dir, "dom-globals.ts"));
   const entry = join(dir, "entry.ts");

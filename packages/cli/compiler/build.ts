@@ -958,7 +958,7 @@ export function writeBuildTsconfigFor(dir: string, appDir: string, compilerOptio
 
 /** True when the tsconfig the build reads names the browser's DOM library in `lib`, so a build
  *  without JSX already type-checks against lib.dom.d.ts. */
-function appNamesDomLib(buildDir: string): boolean {
+export function appNamesDomLib(buildDir: string): boolean {
   const seen = new Set<string>();
   const read = (file: string): string[] | null => {
     if (seen.has(file) || seen.size > 8) return null;
