@@ -351,9 +351,16 @@ export function pushText(style: Node, owner: Node, text: string, out: Piece[]): 
   const isSpace = (ch: string) => ch === " " || ch === "\t";
   // `text-transform` changes the rendered text, not the DOM's.
   text = transformText(style, text);
+  // `hyphens: none` takes the soft hyphens out before the system line breaker sees them: a break
+  // the breaker offers at one is a break this run may not take.
+  if (style.sv[P.P_HYPHENS] === P.HY_NONE) text = text.replace(/\u00ad/g, "");
   // Where the system's line breaker lets a line break inside a word, for the language and
-  // `line-break` value the run has.
-  const lineBreaks = wrap ? lineBreakOffsets(style, text) : null;
+  // `line-break` value the run has. A break at a soft hyphen is left to pushWord: it must make a
+  // K_SHY piece so the mark shows when the break is taken.
+  const breaksAt = wrap ? lineBreakOffsets(style, text) : null;
+  const lineBreaks = breaksAt === null
+    ? null
+    : breaksAt.filter((o) => text[o - 1] !== "\u00ad" && text[o] !== "\u00ad");
   // A preserved tab advances to the next tab stop, which `tab-size` spaces wide; the column it
   // starts from is counted in characters on the line so far.
   const tabSize = style.sv[P.P_TAB_SIZE];
@@ -1121,23 +1128,23 @@ export function breakLines(pieces: Piece[], avail: number, avails?: number[], fi
  * text-wrap: balance. The block keeps the number of lines it wraps to, and its words are handed
  * out so that every line is about as wide as the others: the line that starts with the last word
  * of the text is the one that grows, instead of a long first line and a short last one. A browser
- * balances only a short block, and never one with a forced break in it.
+ * balances only a short block, and stops at a forced break.
  */
 export function balanceLines(pieces: Piece[], avail: number, lines: Line[], indent: number): Line[] {
-  // A forced break starts a new group of lines, and each group is balanced on its own: the
-  // lines either side of it are not each other's business, and the six-line limit is each
-  // group's own.
-  const out: Line[] = [];
-  let start = 0;
-  let ind = indent;
+  // A forced break ends the balancing: Chrome balances the lines up to the first break and
+  // leaves the groups after it as they wrapped. (css-text-4 says the groups are processed
+  // separately, but Chrome 158 does not balance a group that follows a break; Native follows
+  // Chrome here.)
+  let end = pieces.length;
   for (let i = 0; i < pieces.length; i++) {
     if (pieces[i].kind !== K_BREAK) continue;
-    out.push(...balanceSegment(pieces.slice(start, i + 1), avail, ind));
-    start = i + 1;
-    ind = 0;
+    end = i + 1;
+    break;
   }
-  if (start < pieces.length) out.push(...balanceSegment(pieces.slice(start), avail, ind));
-  return out.length === lines.length ? out : lines;
+  const balanced = balanceSegment(pieces.slice(0, end), avail, indent);
+  if (balanced.length === 0 || balanced.length > lines.length) return lines;
+  if (balanced.length === lines.length) return balanced;
+  return [...balanced, ...lines.slice(balanced.length)];
 }
 
 /**
@@ -1148,18 +1155,29 @@ export function balanceLines(pieces: Piece[], avail: number, lines: Line[], inde
  * the lines it came with.
  */
 function balanceSegment(seg: Piece[], avail: number, indent: number): Line[] {
-  const natural = breakLines(seg, avail, undefined, indent);
-  if (natural.length < 2 || natural.length > 6) return natural;
+  // A group ends at its forced break, when it has one: the break is not a word and the line it
+  // opens belongs to the content after it, so only the pieces before it are balanced here.
+  const trailing = seg.length > 0 && seg[seg.length - 1].kind === K_BREAK ? seg[seg.length - 1] : null;
+  const body = trailing === null ? seg : seg.slice(0, -1);
+  const finish = (lines: Line[]): Line[] => {
+    // The break ends the group's last line; one that clears floats opens the line the next
+    // group starts on, and that line is the natural one after this group.
+    if (trailing !== null && lines.length > 0) lines[lines.length - 1].forced = true;
+    return lines;
+  };
+  const natural = breakLines(body, avail, undefined, indent);
+  if (natural.length < 2 || natural.length > 6) return finish(natural);
+  if (body.length === 0 || body.some((p) => p.kind === K_BREAK)) return finish(natural);
   // The search reads the same pieces the line breaker wraps: a space `collapseSpaces` drops
   // across an inline box edge is no break candidate, whatever style the dropped space carries,
   // and a run that may break inside a word (`word-break: break-all`, `line-break: anywhere`) is
   // split into its characters, each a place a line may start, as `breakLines` splits it.
-  const pieces = splitWords(collapseSpaces(seg), avail, indent);
+  const pieces = splitWords(collapseSpaces(body), avail, indent);
   markRunBoundaryBreaks(pieces);
   const even = evenLines(pieces, avail, indent, natural.length);
   // Balancing never leaves a block more ragged than it wrapped: a word too wide for a line of
   // its own, or a break the pieces don't offer, keeps the lines as they came.
-  return even === null || spread(even) >= spread(natural) ? natural : even;
+  return even === null || spread(even) >= spread(natural) ? finish(natural) : finish(even);
 }
 
 /** How far apart the widest and the narrowest of a run of lines are. */

@@ -2153,6 +2153,28 @@ double host_font_x_height(double size, double weight) {
   return size * 0.5;
 }
 
+/** The font's average character width at this size, from its OS/2 xAvgCharWidth, or 0 when the
+ *  table has no usable value (a text field sizes its columns in it, as a browser does). */
+double host_font_avg_char_width(double size, double weight) {
+  FontPick pick = pick_font(weight);
+  if (!pick.face) return 0;
+  const void *data = NULL;
+  UINT32 len = 0;
+  void *context = NULL;
+  BOOL exists = FALSE;
+  HRESULT hr = pick.face->TryGetFontTable(DWRITE_MAKE_OPENTYPE_TAG('O', 'S', '/', '2'),
+                                          &data, &len, &context, &exists);
+  double out = 0;
+  if (SUCCEEDED(hr) && exists && data != NULL && len >= 4) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint16_t version = (uint16_t)((p[0] << 8) | p[1]);
+    int16_t avg = (int16_t)((p[2] << 8) | p[3]);
+    if (version != 0xFFFF && avg > 0) out = (double)avg * size / em_of(&pick.metrics);
+  }
+  if (context != NULL) pick.face->ReleaseFontTable(context);
+  return out;
+}
+
 double host_font_ascent_device(double size, double weight) { return round(host_font_ascent(size, weight)); }
 double host_font_descent_device(double size, double weight) { return round(host_font_descent(size, weight)); }
 double host_font_line_gap_device(double size, double weight) { return round(host_font_line_gap(size, weight)); }
@@ -4884,6 +4906,10 @@ void host_damage_reference(double width, double height) {
 /** The window keeps the whole frame: a transform-only frame can be composited from the list. */
 int32_t host_frame_list_whole(void) { return 1; }
 
+/** The damage-limited-list flag the runtime sets is the macOS compositor's alone (see
+ *  host_frame_list_whole there); this host always holds the whole frame's list. */
+void host_set_list_partial(int32_t partial) { (void)partial; }
+
 /** No chunked compositor on this host: a damaged frame paints fully instead of patching. */
 int32_t host_damage_can_merge(const uint8_t *serials, size_t n, const uint8_t *rects, size_t m) {
   (void)serials; (void)n; (void)rects; (void)m;
@@ -5060,6 +5086,7 @@ static int comp_cmd_view(void *ctx, int list_id, int index, CompCmdView *out) {
       out->w = c->w;
       out->h = c->h;
       out->radius = c->radius > 0 ? c->radius : 0;
+      for (int k = 0; k < 8; k++) out->radii[k] = c->radius > 0 ? c->radius : 0;
       return 1;
     case CMD_CLIP_ROUND: {
       out->kind = COMP_CMD_CLIP_ROUND;
@@ -5070,6 +5097,7 @@ static int comp_cmd_view(void *ctx, int list_id, int index, CompCmdView *out) {
       double r = 0;
       for (int k = 0; k < 8; k++) if (c->r[k] > r) r = c->r[k];
       out->radius = r;
+      for (int k = 0; k < 8; k++) out->radii[k] = c->r[k] > 0 ? c->r[k] : 0;
       return 1;
     }
     case CMD_CLIP_POLY:
@@ -7022,6 +7050,17 @@ void host_clipboard_read(const uint8_t *format, size_t n, str_cb cb) {
   CloseClipboard();
   cb((const uint8_t *)"", 0);
 }
+
+/** The clipboard answers inside the call (the data is a handle, not a pipe another program
+ *  writes), so there is no deferred read to start: hostClipboardRead answers the value. */
+int32_t host_clipboard_read_start(const uint8_t *format, size_t n) {
+  (void)format;
+  (void)n;
+  return 0;
+}
+int32_t host_clipboard_read_status(void) { return 0; }
+void host_clipboard_read_value(str_cb cb) { cb((const uint8_t *)"", 0); }
+void host_clipboard_read_cancel(void) {}
 
 /** The app's own files: fetch() resolves a page-relative URL against the bundle and reads these. */
 int32_t host_file_size(const uint8_t *path, size_t n) {

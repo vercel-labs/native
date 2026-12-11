@@ -170,10 +170,12 @@ input[type=hidden] { display: none !important; }
 /* A select shows its chosen option's label in a field of its own, sized to its widest option; the
    options themselves are only drawn in the menulist it opens, so the tree's boxes are out of the way. */
 select {
-  display: inline-block; box-sizing: border-box; padding: 1px 3px; border: 1px solid #767676;
+  display: inline-block; box-sizing: border-box; padding: 1px 0; border: 1px solid #767676;
   background: #fff; font-family: Arial; font-size: 13.33px; color: #000; overflow: clip;
 }
-select:is([multiple], [size]) { overflow: auto; padding: 0; }
+/* A size of 1 (or 0, which reads as 1) is still a dropdown in Chrome; only a size past 1 lists
+   the options, and size reflects to the attribute, so the selector can tell them apart. */
+select:is([multiple], [size]:not([size="0"]):not([size="1"])) { overflow: auto; padding: 0; }
 /* A list box shows its options as rows; a closed field draws only the chosen label. */
 option, optgroup { display: none; }
 select:is([multiple], [size]) option { display: block; }

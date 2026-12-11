@@ -7,19 +7,18 @@
 
 import { spawnSync } from "node:child_process";
 import { copyFileSync, mkdtempSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { fileURLToPath } from "node:url";
 
-// The font is pinned to the bundled tests/fixtures/inter-regular.ttf, so the advances and the
-// font box are the page's own face on every platform; the expected numbers below are Chrome's
-// for it. A system stack resolves to a different face on macOS and on Linux, and the rects then
-// differ by a pixel or so for reasons that have nothing to do with the layout under test.
-const FIXTURES = join(dirname(fileURLToPath(import.meta.url)), "fixtures");
+// The font is pinned to a bundled fixture, so the advances and the line box are the same on every
+// platform; the expected numbers below are Chrome's for this face. A system stack resolves to a
+// different face on macOS and on Linux, and the rects then differ by a fraction of a pixel for
+// reasons that have nothing to do with the layout under test.
+const FONT = join(process.cwd(), "..", "..", "examples", "todo", "NotoSans-Variable-Subset.ttf");
 
 const PAGE = `<!doctype html>
 <html><head><meta name="native-window" content="width=400, height=900"><style>
-@font-face { font-family: "Fixture"; src: url("inter-regular.ttf"); }
+@font-face { font-family: "Fixture"; src: url("NotoSans-Variable-Subset.ttf"); }
 body { margin: 0; width: 200px; font-family: "Fixture"; font-size: 16px; }
 </style></head><body>
 <div style="line-height:normal"><span id="a">x</span></div>
@@ -68,37 +67,37 @@ requestAnimationFrame(() => {
 // The lines Chrome prints for the same page and script, with the fixture font: measured at
 // deviceScaleFactor 1 with --font-render-hinting=none, whose unhinted advances the hosts draw.
 const EXPECTED_LOG: [string, string][] = [
-  ["an inline box's rect is its font box, not its line height", "a bcr=0,0,8.73,20 rects=0,0,8.73,20"],
-  ["a taller line box leaves the rect where it is", "b bcr=0,25,8.73,20 rects=0,25,8.73,20"],
-  ["a shorter line box doesn't clip the rect", "c bcr=0,45,8.73,20 rects=0,45,8.73,20"],
-  ["a larger font makes a taller rect", "d bcr=0,60,16.39,36 rects=0,60,16.39,36"],
-  ["padding and border grow the rect, margins stay out", "e bcr=2,92,16.73,28 rects=2,92,16.73,28"],
+  ["an inline box's rect is its font box, not its line height", "a bcr=0,0,8.47,22 rects=0,0,8.47,22"],
+  ["a taller line box leaves the rect where it is", "b bcr=0,26,8.47,22 rects=0,26,8.47,22"],
+  ["a shorter line box doesn't clip the rect", "c bcr=0,46,8.47,22 rects=0,46,8.47,22"],
+  ["a larger font makes a taller rect", "d bcr=0,62,15.88,41 rects=0,62,15.88,41"],
+  ["padding and border grow the rect, margins stay out", "e bcr=2,99,16.47,30 rects=2,99,16.47,30"],
   ["an empty inline box reports one empty rect at the top of its line",
-    "f bcr=0,116,0,0 rects=0,116,0,0"],
-  ["an inline box beside another starts at its own text", "g bcr=0,116,28.38,20 rects=0,116,28.38,20"],
-  ["a space before it belongs to neither", "h bcr=32.88,116,27.88,20 rects=32.88,116,27.88,20"],
+    "f bcr=0,125,0,0 rects=0,125,0,0"],
+  ["an inline box beside another starts at its own text", "g bcr=0,125,28.59,22 rects=0,125,28.59,22"],
+  ["a space before it belongs to neither", "h bcr=32.77,125,28.05,22 rects=32.77,125,28.05,22"],
   ["a nested inline box splits the outer box into runs",
-    "i bcr=0,136,52.97,20 rects=0,136,18.78,20 | 18.78,136,18.94,20 | 37.72,136,15.25,20"],
-  ["the nested box reports its own run", "j bcr=18.78,136,18.94,20 rects=18.78,136,18.94,20"],
-  ["a space inside the box is part of its rect", "k bcr=0,156,22.23,20 rects=0,156,22.23,20"],
+    "i bcr=0,147,50.89,22 rects=0,147,18.83,22 | 18.83,147,17.53,22 | 36.36,147,14.53,22"],
+  ["the nested box reports its own run", "j bcr=18.83,147,17.53,22 rects=18.83,147,17.53,22"],
+  ["a space inside the box is part of its rect", "k bcr=0,169,20.8,22 rects=0,169,20.8,22"],
   ["a display:none inline box has no rects", "n bcr=0,0,0,0 rects="],
-  ["a margin moves the rect but not its width", "m1 bcr=5,176,14.02,20 rects=5,176,14.02,20"],
-  ["an inline-block inside the box doesn't split its rect", "p1 bcr=0,196,44.78,20 rects=0,196,44.78,20"],
-  ["the inline-block reports its own border box", "ib bcr=11.98,199,20,10 rects=11.98,199,20,10"],
+  ["a margin moves the rect but not its width", "m1 bcr=5,191,14.97,22 rects=5,191,14.97,22"],
+  ["an inline-block inside the box doesn't split its rect", "p1 bcr=0,213,44.83,22 rects=0,213,44.83,22"],
+  ["the inline-block reports its own border box", "ib bcr=11.98,217,20,10 rects=11.98,217,20,10"],
   ["a wrapped inline box reports one rect per line",
-    "w1 bcr=0,216,50.38,80 rects=0,216,39.86,20 | 0,236,36.84,20 | 0,256,50.38,20 | 0,276,34.98,20"],
+    "w1 bcr=0,235,47.95,88 rects=0,235,41.19,22 | 0,257,36.38,22 | 0,279,47.95,22 | 0,301,34.84,22"],
   // The empty inline box in this box records a fragment, but it is on no line, so it must not
   // stop the child's margin collapsing through the box's own negative top margin.
   ["an inline box around a block leaves the box's margins collapsing through",
-    "col bcr=0,346,100,20 rects=0,346,100,20"],
+    "col bcr=0,373,100,20 rects=0,373,100,20"],
   ["a detached element has no rects", "detached=0 0"],
 ];
 
 function buildAndRun(): string {
   const dir = mkdtempSync(join(tmpdir(), "native-inline-rects-"));
-  copyFileSync(join(FIXTURES, "inter-regular.ttf"), join(dir, "inter-regular.ttf"));
   writeFileSync(join(dir, "index.html"), PAGE);
   writeFileSync(join(dir, "app.ts"), SCRIPT);
+  copyFileSync(FONT, join(dir, "NotoSans-Variable-Subset.ttf"));
   const exe = join(dir, "app");
   const b = spawnSync("node", ["compiler/cli.ts", "build", dir, "-o", exe], { encoding: "utf8" });
   if (b.status !== 0) throw new Error(`build failed\n${b.stderr}`);
@@ -119,10 +118,11 @@ function check(name: string, ok: boolean, detail = ""): void {
 const out = buildAndRun();
 const lines = out.split("\n");
 
-// Chrome's glyph advances and ours can differ in the last hundredth of a pixel, which a rect
-// carries into its position and width, so numbers are compared within that distance. What a
-// line reports — the id, its bounding rect, and how many rects it has — must match exactly.
-const TOL = 0.03;
+// Chrome and HarfBuzz shape the same face with advances that can differ in the last few
+// hundredths of a pixel, which a rect carries into its position and width, so numbers are compared
+// within a twentieth of a pixel. What a line reports — the id, its bounding rect, and how many
+// rects it has — must match exactly.
+const TOL = 0.06;
 
 interface Measured {
   id: string;

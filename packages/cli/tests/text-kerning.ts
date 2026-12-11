@@ -44,12 +44,14 @@ const RUNS: [string, number, string, number][] = [
 ];
 
 // The same checks for the default sans, which the host used to measure with its built-in
-// Helvetica tables while drawing DejaVu Sans. These are Chrome's widths for DejaVu Sans 2.37; a
-// machine whose sans-serif is another font skips them.
+// Helvetica tables while drawing the face it resolved. CSS's sans-serif resolves to Arial, as
+// Chrome's Linux default does, and fontconfig substitutes Liberation Sans for it; these are
+// Chrome 158's widths for Liberation Sans 14px (measured from the face itself, unhinted), and a
+// machine whose Arial is another face skips them.
 const SANS_RUNS: [string, number, string, number][] = [
-  ["sansAvatar14", 14, "AVATAR Wave To.", 118.890625],
-  ["sansArch14", 14, "architecture.md", 111.6875],
-  ["sansOpen14", 14, "Open file", 63.171875],
+  ["sansAvatar14", 14, "AVATAR Wave To.", 113.328125],
+  ["sansArch14", 14, "architecture.md", 96.484375],
+  ["sansOpen14", 14, "Open file", 56.046875],
 ];
 
 const PROBES = RUNS.map(([id, size, text]) =>
@@ -99,11 +101,11 @@ if (b.status !== 0) throw new Error(`build failed\n${b.stderr}`);
 const r = spawnSync(exe, [], { encoding: "utf8", env: { ...process.env, NATIVE_STEPS: "frame | frame" } });
 if (r.status !== 0) throw new Error(`run failed\n${r.stderr}`);
 const out = `${r.stdout}\n${r.stderr}`;
-// The default sans's expected widths are DejaVu Sans's. The host asks fontconfig for the "Arial"
-// family the standard faces stand for, so that is the family these checks measure; where it
-// resolves to another font they are a different run of the same checks and only run on DejaVu.
+// The default sans's expected widths are Liberation Sans's, the face fontconfig substitutes for
+// the Arial the host asks for. Another font is a different run of the same checks, so the sans
+// checks only run where fontconfig resolves that face.
 const fan = spawnSync("fc-match", ["--format=%{family}", "Arial"], { encoding: "utf8" });
-const hasDejaVuSans = fan.status === 0 && fan.stdout.includes("DejaVu Sans");
+const hasLiberationSans = fan.status === 0 && fan.stdout.includes("Liberation Sans");
 
 let failed = 0;
 function check(name: string, ok: boolean, detail = ""): void {
@@ -118,8 +120,8 @@ for (const [id, , text, want] of RUNS) {
     `got ${Number.isFinite(got) ? got.toFixed(3) : "nothing"}, want ${want}`);
 }
 for (const [id, , text, want] of SANS_RUNS) {
-  if (!hasDejaVuSans) {
-    console.log(`ok   ${id} "${text}" is skipped (the default sans is not DejaVu Sans here)`);
+  if (!hasLiberationSans) {
+    console.log(`ok   ${id} "${text}" is skipped (Arial is not Liberation Sans here)`);
     continue;
   }
   const match = out.match(new RegExp(`^${id}=([0-9.]+)$`, "m"));
