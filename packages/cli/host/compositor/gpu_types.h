@@ -17,7 +17,14 @@
 #ifndef NATIVE_GPU_TYPES_H
 #define NATIVE_GPU_TYPES_H
 
-#ifdef __METAL_VERSION__
+#ifdef __SLANG__
+// Slang has no C typedefs and spells a struct declaration through a typedef as a conflict, so the
+// shared layouts reach it as `struct name_s` behind a typealias. Its static_assert has no sizeof,
+// and the C offsets below are checked by the compiler's own static asserts.
+typealias gpu_u32 = uint;
+typealias gpu_u8 = uint8_t;
+#define GPU_STATIC_ASSERT(cond, msg)
+#elif defined(__METAL_VERSION__)
 #include <metal_stdlib>
 using namespace metal;
 typedef unsigned int gpu_u32;
@@ -31,7 +38,9 @@ typedef uint8_t gpu_u8;
 #define GPU_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
 #endif
 
-#if defined(_MSC_VER)
+#ifdef __SLANG__
+#define GPU_STRUCT(name) struct name##_s
+#elif defined(_MSC_VER)
 #define GPU_STRUCT(name) __declspec(align(16)) struct name
 #elif defined(__cplusplus)
 #define GPU_STRUCT(name) struct alignas(16) name
@@ -116,6 +125,10 @@ typedef enum {
   GPU_BATCH_STENCIL_POP = 8,
   GPU_BATCH_BACKDROP_BLUR = 9,
   GPU_BATCH_POLY = 10,
+  /** An opacity group rendered offscreen and composited back at its alpha. */
+  GPU_BATCH_EFFECT_BLUR = 11,
+  /** A mask group: content rendered offscreen and composited through the mask image's alpha. */
+  GPU_BATCH_MASK = 12,
 } GpuBatchKind;
 
 /** Indirection table 0: an active 2D affine map (local -> device) and its inverse. Slot 0 is the
@@ -198,6 +211,31 @@ typedef GPU_STRUCT(GpuImage) {
   gpu_u32 flags;    // GPU_IMAGE_*
 } GpuImage;
 
+/** An opacity group: the content is a scene of its own, rendered into a texture of the group's
+ *  box and composited back at `alpha`. */
+typedef GPU_STRUCT(GpuEffect) {
+  float box[4];    // device-space x, y, w, h of the group's box
+  float sigma;     // blur sigma in device pixels (0 for an opacity group)
+  gpu_u32 flags;   // GPU_EFFECT_*
+  gpu_u32 scene;   // index of the group's sub-scene
+  float alpha;     // the alpha the result composites with
+  gpu_u32 clip_id; // the clip the group composites inside
+  float _pad[2];
+} GpuEffect;
+
+/** A masked group: the mask image and the content are scenes of their own, rendered into
+ *  textures of the mask's device box and composited as a single quad. */
+typedef GPU_STRUCT(GpuMask) {
+  float box[4];    // device-space x, y, w, h of the mask's box
+  float alpha;     // the alpha the masked result composites with
+  gpu_u32 flags;   // GPU_MASK_*
+  gpu_u32 mask_scene;    // sub-scene for the mask image
+  gpu_u32 content_scene; // sub-scene for the content
+  float radius[4]; // the rounded corners the group sits inside, in device pixels
+  gpu_u32 clip_id; // the clip the group composites inside
+  float _pad;
+} GpuMask;
+
 /** Primitive 5: linear, radial and conic gradients. */
 typedef GPU_STRUCT(GpuGradient) {
   float box[4];
@@ -263,7 +301,7 @@ GPU_STATIC_ASSERT(sizeof(GpuPathVertex) == 32, "GpuPathVertex must be 32 bytes")
 GPU_STATIC_ASSERT(sizeof(GpuPoly) == 96, "GpuPoly must be 96 bytes");
 GPU_STATIC_ASSERT(sizeof(GpuBatch) == 48, "GpuBatch must be 48 bytes");
 
-#ifndef __METAL_VERSION__
+#if !defined(__METAL_VERSION__) && !defined(__SLANG__)
 // The one struct whose scalar-array layout a float4 would break.
 GPU_STATIC_ASSERT(offsetof(struct GpuTransform, m) == 0, "GpuTransform.m must start at 0");
 GPU_STATIC_ASSERT(offsetof(struct GpuTransform, t) == 16, "GpuTransform.t must start at 16");

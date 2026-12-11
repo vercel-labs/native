@@ -48,6 +48,8 @@ body { margin: 0; background: #fff; }
          border-color: #ff0000 #00aa00 #0000ff #aa00aa; }
 #frac { top: 460px; width: 60.4px; height: 30.7px; background: #228844; left: 10.6px; }
 #big { top: 530px; width: 100px; height: 60px; background: #774422; border-radius: 100px 0 0 0; }
+#big2 { top: 600px; width: 100px; height: 60px; background: #774422;
+  border-radius: 90px 30px 0 0 / 40px 30px 0 0; }
 </style></head><body>
 <div class="box" id="solid"></div>
 <div class="box" id="round"></div>
@@ -58,6 +60,7 @@ body { margin: 0; background: #fff; }
 <div class="box" id="multi"></div>
 <div class="box" id="frac"></div>
 <div class="box" id="big"></div>
+<div class="box" id="big2"></div>
 <script src="app.ts"></script>
 </body></html>`;
 
@@ -119,6 +122,11 @@ const REGIONS: Region[] = [
   // One corner takes the whole box height, so its ellipse reaches past the box's midpoint.
   { name: "large corner", x: 10, y: 530, w: 100, h: 60, radii: [60, 60, 0, 0, 0, 0, 0, 0],
     fillG: 68 },
+  // The top side's radii overflow it, so CSS scales them down; the top-left centre then sits
+  // right of the box's midpoint, where the corner a pixel belongs to is not the one its midpoint
+  // falls towards.
+  { name: "scaled large corners", x: 10, y: 600, w: 100, h: 60,
+    radii: [90, 40, 30, 30, 0, 0, 0, 0], fillG: 68 },
 ];
 
 let failed = 0;

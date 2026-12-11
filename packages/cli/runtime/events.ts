@@ -77,6 +77,9 @@ export class Event {
   windowBubbleRan = false;
   /** The related target a mouse or focus event was made with, before any retargeting. */
   relatedSource: Node | null = null;
+  /** The window dispatch() put at the end of the path, when the event travels through the page's
+   *  document tree; composedPath() reports it as the outermost item, as a browser's does. */
+  pathWindow: any = null;
 
   constructor(...args: any[]) {
     this.type = eventTypeArg(args);
@@ -139,22 +142,26 @@ export class Event {
     this.target = null;
     this.relatedSource = null;
   }
-  composedPath(): (Node | EventTarget)[] {
+  composedPath(): any[] {
     // The DOM's algorithm: walk the path for the listener's own item, counting the closed subtrees
     // it passes, then take the items above and below it that are no deeper in a closed tree.
     const path = this.pathItems;
     const current = this.currentTarget;
     if (path.length === 0 || current === null) return [];
-    let currentIndex = 0;
+    const win = this.pathWindow;
+    // The window sits above every item, so a listener on it sees the whole path.
+    let currentIndex = win !== null && current === win ? path.length : 0;
     let level = 0;
-    for (let i = path.length - 1; i >= 0; i--) {
-      const item = path[i];
-      if (item.rootClosed) level++;
-      if (item.target === current) {
-        currentIndex = i;
-        break;
+    if (currentIndex === 0) {
+      for (let i = path.length - 1; i >= 0; i--) {
+        const item = path[i];
+        if (item.rootClosed) level++;
+        if (item.target === current) {
+          currentIndex = i;
+          break;
+        }
+        if (item.slotClosed) level--;
       }
-      if (item.slotClosed) level--;
     }
     const before: Node[] = [];
     let hidden = level;
@@ -168,7 +175,7 @@ export class Event {
         if (hidden < max) max = hidden;
       }
     }
-    const out: (Node | EventTarget)[] = [];
+    const out: any[] = [];
     for (let i = before.length - 1; i >= 0; i--) out.push(before[i]);
     out.push(current as any);
     hidden = level;
@@ -182,6 +189,7 @@ export class Event {
         if (hidden < max) max = hidden;
       }
     }
+    if (win !== null && current !== win) out.push(win);
     return out;
   }
 }
