@@ -2,7 +2,7 @@
 
 import * as P from "../../shared/props.ts";
 import { Node, Element, Event, document, dispatch, trusted, invalidatePaint } from "../dom.ts";
-import { markPaintRects } from "../invalidation.ts";
+import { markPaintRectsScrolled } from "../invalidation.ts";
 import { viewportOverflowX, viewportOverflowY, viewportScrollsX, viewportScrollsY, wheelScrollsX, wheelScrollsY } from "../layout/box-model.ts";
 import { hitTest } from "../paint.ts";
 import { scrollbarStripRects, setScrollBarVisible } from "../compositor.ts";
@@ -136,10 +136,10 @@ export function fadeScrollbars(): void {
       if (el instanceof Element) {
         if (!setScrollBarVisible(el, false)) {
           const strips = scrollbarStripRects(el);
-          if (strips.length > 0) markPaintRects(strips);
+          if (strips.length > 0) markPaintRectsScrolled(strips);
           else {
             const box = el.getBoundingClientRect();
-            markPaintRects([[box.left, box.top, box.width, box.height]]);
+            markPaintRectsScrolled([[box.left, box.top, box.width, box.height]]);
           }
         }
       } else invalidatePaint();

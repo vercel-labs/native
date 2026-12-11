@@ -14,6 +14,7 @@ import { installGeometryQueries } from "../layout/geometry.ts";
 import { paintRoot, paintRootDamage, paintRootReference, paintState, valueRangeGeometry } from "../paint.ts";
 import { backgroundLonghandText } from "../background.ts";
 import { setBgTextHook } from "../cssom.ts";
+import { nextFrame, walkWholePage } from "../retained.ts";
 import { closeSelectPopup } from "../select-popup.ts";
 import { resetHighlights } from "../highlights.ts";
 import { readTargetText, resetTargetText } from "../target-text.ts";
@@ -727,6 +728,8 @@ export function renderFrame(): void {
 export function paintPage(): void {
   // A snapshot paints the page as it stands, so a subtree a change restyled is styled first.
   styleSubtrees(takeStyleRoots());
+  // The caller is about to read the pixels: walk the page rather than trust a recorded range.
+  walkWholePage();
   paintRoot(document.documentElement);
   hostSetListPartial(0);
   dirty.paint = false;
@@ -844,6 +847,8 @@ function damageRegionText(rects: number[][]): string {
 
 export function frame(): void {
   const started = frameClock();
+  // The frame's clock moves before style or layout can stamp a change with it.
+  nextFrame();
   inFrame = true;
   try {
     // One wall-clock reading decides every scrollbar this frame draws (scrollbar.ts).

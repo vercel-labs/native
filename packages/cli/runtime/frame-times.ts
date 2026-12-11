@@ -5,6 +5,7 @@
 import { incremental } from "./invalidation.ts";
 import { layoutCounts } from "./layout/incremental.ts";
 import { hostTextShapeTime } from "./host.ts";
+import { retained } from "./retained.ts";
 
 /** One frame's stage times, as the inspector's frame panel lists them. */
 export interface FrameSample {
@@ -61,6 +62,20 @@ export const frameTimes = {
   damageArea: 0,
   damageReason: "start",
   damageRegion: "",
+  /** On a damaged frame, the boxes the walk entered, and how many it culled (their subtree ink
+   *  missed every damaged rect), kept because they were on a damaged box's path, or painted
+   *  because their own ink reached the damage. */
+  paintVisits: 0,
+  paintCulled: 0,
+  paintPath: 0,
+  paintInk: 0,
+  /** Of the boxes kept because their ink reached the damage: elements on a line (inline),
+   *  elements with a box of their own, and text runs. */
+  paintInkInline: 0,
+  paintInkBlock: 0,
+  paintInkText: 0,
+  /** The commands the frame's list holds after the walk. */
+  paintCommands: 0,
   frames: 0,
   /** The most recent frames, oldest first: the inspector's frame panel reads these. */
   history: [] as FrameSample[],
@@ -117,6 +132,9 @@ export function endFrame(started: number): void {
       ` layout=${ms(frameTimes.layout)} shape=${ms(frameTimes.shape)} paint=${ms(frameTimes.paint)}` +
       ` layers=${frameTimes.layers} total=${ms(frameTimes.total)} start-until=${ms(frameTimes.startUntil)}` +
       ` styled=${frameTimes.styled} laidOut=${frameTimes.laidOut} painted=${frameTimes.painted}` +
+      ` replayed=${retained.replays} replaycmds=${retained.replayCmds} recorded=${retained.records}` +
+      ` culled=${frameTimes.paintCulled} dpath=${frameTimes.paintPath} dink=${frameTimes.paintInk}` +
+      ` dkinline=${frameTimes.paintInkInline} dkblock=${frameTimes.paintInkBlock} dktext=${frameTimes.paintInkText} cmds=${frameTimes.paintCommands}` +
       (incremental.on ? ` cached=${layoutCounts.cached}` +
         (incremental.verify ? ` mismatches=${layoutCounts.mismatches}` : "") : ""));
   }
@@ -135,6 +153,14 @@ export function endFrame(started: number): void {
   frameTimes.styled = 0;
   frameTimes.laidOut = 0;
   frameTimes.painted = 0;
+  frameTimes.paintVisits = 0;
+  frameTimes.paintCulled = 0;
+  frameTimes.paintPath = 0;
+  frameTimes.paintInk = 0;
+  frameTimes.paintInkInline = 0;
+  frameTimes.paintInkBlock = 0;
+  frameTimes.paintInkText = 0;
+  frameTimes.paintCommands = 0;
   frameTimes.damageArea = 0;
   frameTimes.damageRegion = "";
 }
