@@ -25,7 +25,7 @@ import { createHash } from "node:crypto";
 import { Diagnostics, type Diagnostic } from "./diagnostics.ts";
 import { WPT_REVISION } from "./wpt-pin.ts";
 import { parseShard, parseSmoke, baseSkipPages, keepResult, shardPages, smokePages } from "./wpt-select.ts";
-import { applyHostLink, buildTarget, hostCommonCompileCommand, hostCompileCommand, hostCompositorCompileCommand, hostSource, hostSources, hostSourceDigest, isCompositorBackend, prepareMetalShaders, MACOS } from "./native-host.ts";
+import { applyHostLink, buildTarget, hostCommonCompileCommand, hostCompileCommand, hostCompositorCompileCommand, hostSource, hostSources, hostSourceDigest, isCompositorBackend, isPlatformSource, prepareMetalShaders, MACOS } from "./native-host.ts";
 import { compileApp, type CompiledApp } from "./compile.ts";
 import { TABLE_FIELDS as FIELDS } from "./fields.ts";
 import { implicitGlobals, namedAccess, topLevelDeclarations, windowAliases, windowVarAliases, withDomImports } from "./scripts.ts";
@@ -622,9 +622,11 @@ function ensureHost(): string[] {
   const includeDirs = shaders === null ? [] : [WORK];
   const objects = sources.map((source) => join(WORK, basename(source).replace(/\.(m|c|cpp)$/, ".o")));
   const builds = sources.map((source, i) =>
-    i === 0 ? hostCompileCommand(source, objects[i], process.platform, buildTarget(), includeDirs)
-    : isCompositorBackend(source) ? hostCompositorCompileCommand(source, objects[i])
-    : hostCommonCompileCommand(source, objects[i], HOST));
+    isPlatformSource(source, HOST, process.platform, buildTarget())
+      ? hostCompileCommand(source, objects[i], process.platform, buildTarget(), includeDirs)
+      : isCompositorBackend(source)
+        ? hostCompositorCompileCommand(source, objects[i])
+        : hostCommonCompileCommand(source, objects[i], HOST));
   // Keyed by the sources' content and the toolchain, like app builds (see compiler/cli.ts).
   const h = createHash("sha256");
   for (const source of sources) h.update(hostSourceDigest(source));

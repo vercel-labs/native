@@ -77,9 +77,31 @@ export const LINUX_WINDOW_SOURCES = [
 ];
 
 /** Every source a build compiles into the host, the platform's own first. */
+
+/** The source that shows the platform's own file dialogs (host/picker-*), compiled the way the
+ *  platform's host source is. */
+export function pickerSource(hostDir: string, platform: NodeJS.Platform = process.platform,
+                             target = buildTarget()): string {
+  if (buildingWindows(platform, target)) return join(hostDir, "picker-windows.cpp");
+  return join(hostDir, platform === "darwin" ? "picker-macos.m" : "picker-linux.c");
+}
+
+/** Whether a source is compiled like the platform's host source (as Objective-C on macOS, C++
+ *  on Windows): the platform host itself, and the file dialogs beside it. */
+export function isPlatformSource(source: string, hostDir: string, platform: NodeJS.Platform = process.platform,
+                                 target = buildTarget()): boolean {
+  return resolve(source) === resolve(hostSource(hostDir, platform, target)) ||
+    resolve(source) === resolve(pickerSource(hostDir, platform, target));
+}
+
+/** Every source a build compiles into the host, the platform's own first. A build links the file
+ *  dialogs only when the app can open a picker (`withPickers`); everything else is shared. */
+
 export function hostSources(hostDir: string, platform: NodeJS.Platform = process.platform,
-                             target = buildTarget()): string[] {
-  const sources = [hostSource(hostDir, platform, target), ...HOST_COMMON_SOURCES.map((name) => join(hostDir, name))];
+                             target = buildTarget(), withPickers: boolean = true): string[] {
+  const sources = [hostSource(hostDir, platform, target)];
+  if (withPickers) sources.push(pickerSource(hostDir, platform, target));
+  sources.push(...HOST_COMMON_SOURCES.map((name) => join(hostDir, name)));
   if (buildingWindows(platform, target)) {
     for (const name of WINDOWS_COMPOSITOR_SOURCES) sources.push(join(hostDir, name));
   } else if (platform !== "darwin") {

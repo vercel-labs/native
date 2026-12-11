@@ -13,7 +13,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { installedPackage, nodeModulesDirs } from "./installed.ts";
 import { Diagnostics } from "./diagnostics.ts";
 import { domGlobalsModule, nodeDeclaredGlobals } from "./dom-globals.ts";
-import { applyHostLink, buildTarget, buildingWindows, hostCommonCompileCommand, hostCompileCommand, hostCompositorCompileCommand, hostSources, hostSourceDigest, isCompositorBackend, prepareMetalShaders, windowsSqliteImportLibrary, MACOS } from "./native-host.ts";
+import { applyHostLink, buildTarget, buildingWindows, hostCommonCompileCommand, hostCompileCommand, hostCompositorCompileCommand, hostSources, hostSourceDigest, isCompositorBackend, isPlatformSource, prepareMetalShaders, windowsSqliteImportLibrary, MACOS } from "./native-host.ts";
 import { windowsIconObject } from "./windows-icon.ts";
 import { compileApp, type CompiledApp, type HandlerAttribute, type ScriptFile } from "./compile.ts";
 import { AssetBundle, assertInsideOutput, clearBundleDir, copyBundle, dirChain, installRuntimeDataFile, linkedComponent, makeChain, publicDirOf, removeStaleRuntimeLinks, type BundleCopy, type BundleFile, type DirChain } from "./bundle.ts";
@@ -3274,15 +3274,15 @@ interface HostObjectsPlan {
   note: string;
 }
 
-function hostObjectsPlan(buildDir: string): HostObjectsPlan {
-  const sources = hostSources(HOST);
+function hostObjectsPlan(buildDir: string, withPickers: boolean = true): HostObjectsPlan {
+  const sources = hostSources(HOST, process.platform, buildTarget(), withPickers);
   // The macOS host includes the compositor's shaders as a header this prepares: the metallib
   // the app carries, or the source it compiles when the build had no Metal toolchain.
   const shaders = buildingWindows() ? null : prepareMetalShaders(HOST, buildDir);
   const includeDirs = shaders === null ? [] : [buildDir];
   const objects = sources.map((source) => join(buildDir, basename(source).replace(/\.(m|c|cpp)$/, ".o")));
   const builds = sources.map((source, i) =>
-    i === 0
+    isPlatformSource(source, HOST, process.platform, buildTarget())
       ? hostCompileCommand(source, objects[i], process.platform, buildTarget(), includeDirs)
       : isCompositorBackend(source)
         ? hostCompositorCompileCommand(source, objects[i])
@@ -3307,8 +3307,8 @@ export function hostBuildKey(buildDir: string): string {
 /** Compiles the host objects into `buildDir` when the keyed ones aren't there, and writes the
  *  host's ffi.json beside them. `extraLibrary` is another object the link takes (the Windows app
  *  icon's resource). Answers the objects. */
-export function buildHostObjects(buildDir: string, extraLibrary: string | null = null): string[] {
-  const { sources, objects, builds, key, note } = hostObjectsPlan(buildDir);
+export function buildHostObjects(buildDir: string, extraLibrary: string | null = null, withPickers: boolean = true): string[] {
+  const { sources, objects, builds, key, note } = hostObjectsPlan(buildDir, withPickers);
   if (note !== "") {
     process.stderr.write(`native: ${note}; the app will compile the shaders when it starts\n`);
   }
@@ -3338,6 +3338,11 @@ export function buildHostObjects(buildDir: string, extraLibrary: string | null =
     writeBuildFile(buildDir, keyFile, key);
   }
   const manifest = JSON.parse(readFileSync(join(HOST, "ffi.json"), "utf8"));
+  // A build that can't open a picker doesn't name the dialog functions in its manifest: their
+  // host code isn't linked, and nothing in the program calls them.
+  if (!withPickers) {
+    manifest.functions = manifest.functions.filter((f: { name: string }) => !/^hostPick(Open|Save|Dir)$/.test(f.name));
+  }
   manifest.libraries = objects;
   if (extraLibrary !== null) manifest.libraries.push(extraLibrary);
   // A Windows build links the import library for the system's winsqlite3.dll beside the host's
@@ -3602,13 +3607,36 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
     "",
   ].join("\n"));
 
+  // The picker scan in compileApp sees the page's own scripts; a file input or picker can also
+  // live in a module the page imports. Scan the whole module graph here, failing closed: a module
+  // that can't be read as text counts as using the picker. Without this, an app whose helper
+  // module opens a picker misses the host object and the FFI declarations and fails to link.
+  const scanUsesPickers = (): boolean => {
+    const picker = /(\bfile\b|FileList|webkitdirectory|showPicker|pickFiles|pickSave|pickDirectory|showOpenFilePicker|showSaveFilePicker|showDirectoryPicker|FileSystem(File|Directory|WritableFile)?Handle|getAsFileSystemHandle|createWritable|\bdownload\b)/;
+    const reads = (file: string): boolean => {
+      try {
+        const text = readFileSync(file, "utf8");
+        // A module with a NUL isn't source this compiler could have read: treat it as a match
+        // rather than skipping it.
+        if (text.indexOf("\u0000") >= 0) return true;
+        return picker.test(text);
+      } catch {
+        return true;
+      }
+    };
+    for (const source of copied.bySource.keys()) if (reads(source)) return true;
+    for (const file of copied.appFiles) if (reads(file)) return true;
+    return false;
+  };
+  const needsPickers = app.usesPickers || scanUsesPickers();
+
   // Native host: the objects cached per build directory, and the ffi manifest beside them. A
   // Windows app's icon is a resource of the executable, so it is compiled into an object first
   // and linked with the host's objects.
   progress?.phase("host");
   const iconObject = buildingWindows() && info !== null && info.icon !== null && info.icon.type === "image/png"
     ? windowsIconObject(buildDir, info.icon.source) : null;
-  buildHostObjects(buildDir, iconObject);
+  buildHostObjects(buildDir, iconObject, needsPickers);
 
   // The program is written; only the page's tables are missing from it, since a release build
   // carries them as data. A build whose program is byte for byte the one the executable at this
