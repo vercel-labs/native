@@ -84,7 +84,7 @@ const stats = spawnSync(exe, [], {
 check("the stats run succeeds", stats.status === 0);
 // The first frame of a run is unprimed (no picture to patch), and the stats line only prints when
 // the frame timings are on. Every other painted frame has to be a damage frame.
-const reasons = stats.stderr.split("\n").filter((l) => l.startsWith("native: damage ") && !/reason=unprimed/.test(l));
+const reasons = stats.stderr.split("\n").filter((l) => /^native: damage limited=/.test(l) && !/reason=unprimed/.test(l));
 check("the surface frames paint only damage",
   reasons.length >= 2 && reasons.every((l) => /reason=damaged/.test(l)),
   JSON.stringify(reasons.slice(-3)));

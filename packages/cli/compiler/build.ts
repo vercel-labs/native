@@ -1,25 +1,28 @@
 // The build pipeline behind native: HTML/CSS/TS app -> native executable, plus the data a dev
 // build reloads. Kept apart from cli.ts so the dev command uses the same steps as build.
 
-import { declNames, hoistableDecl, identifiersOf, importPath, inPlaceNames, isJs, scriptStatements, splitVar, topLevelDeclarations, windowAliases, withDomImports, windowVarNames, implicitGlobals } from "./scripts.ts";
+import { declNames, hoistableDecl, identifiersOf, importPath, inPlaceNames, isJs, scriptStatements, splitVar, topLevelDeclarations, windowAliases, setFeatureGlobalsFile, withDomImports, windowVarNames, implicitGlobals } from "./scripts.ts";
 import { withoutSdkWarnings } from "./build-output.ts";
 import { readFileSync, writeFileSync, copyFileSync, mkdirSync, mkdtempSync, existsSync, statSync, lstatSync, readdirSync, rmSync, unlinkSync, symlinkSync, readlinkSync, realpathSync, renameSync, linkSync } from "node:fs";
-import { dirname, join, relative, resolve, basename, extname } from "node:path";
+import { dirname, join, relative, resolve, basename, extname, sep } from "node:path";
 import { spawn, spawnSync, type SpawnOptions } from "node:child_process";
 import { availableParallelism, tmpdir, totalmem } from "node:os";
 import { createRequire, registerHooks } from "node:module";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { installedPackage, nodeModulesDirs } from "./installed.ts";
 import { Diagnostics } from "./diagnostics.ts";
 import { domGlobalsModule, nodeDeclaredGlobals } from "./dom-globals.ts";
-import { applyHostLink, buildTarget, buildingWindows, hostCommonCompileCommand, hostCompileCommand, hostCompositorCompileCommand, hostSources, hostSourceDigest, isCompositorBackend, prepareMetalShaders, windowsSqliteImportLibrary, MACOS } from "./native-host.ts";
+import { applyHostLink, buildTarget, buildingWindows, hostCommonCompileCommand, hostCompileCommand, hostCompositorCompileCommand, hostSources, hostSourceDigest, isCompositorBackend, isPlatformSource, prepareMetalShaders, windowsSqliteImportLibrary, MACOS } from "./native-host.ts";
 import { windowsIconObject } from "./windows-icon.ts";
 import { compileApp, type CompiledApp, type HandlerAttribute, type ScriptFile } from "./compile.ts";
-import { AssetBundle, copyBundle, publicDirOf, type BundleCopy, type BundleFile } from "./bundle.ts";
+import { AssetBundle, assertInsideOutput, clearBundleDir, copyBundle, dirChain, installRuntimeDataFile, linkedComponent, makeChain, publicDirOf, removeStaleRuntimeLinks, type BundleCopy, type BundleFile, type DirChain } from "./bundle.ts";
+import { clearToolOutput, copyIntoBuildDir, ensureBuildSubdir, prepareBuildDir, removeBuildPath, writeBuildFile } from "./build-dir.ts";
+import { elementSetFor, scanElementSet, writeElementSet, type ElementSet } from "./element-set.ts";
 import { workerEntries } from "./worker-entries.ts";
 import { TABLE_FIELDS } from "./fields.ts";
-import { BuildCache, cacheEnabled, fastKey, programIdentity, programKey, programManifest, readBuildRecord, writeBuildRecord, writeManifest, type CacheEntry } from "./cache.ts";
+import { BuildCache, cacheEnabled, fastKey, hashText, programIdentity, programKey, programManifest, readBuildRecord, runtimeDataFileNames, writeBuildRecord, writeManifest, type CacheEntry } from "./cache.ts";
+import { FEATURES_FILE, FEATURES_SPECIFIER, below, featuresSource, scanFeatures, transparentRenderer, type FeatureScan, type Source as FeatureSource } from "./features.ts";
 import { findScriptc } from "./scriptc.ts";
 export { findScriptc } from "./scriptc.ts";
 import { PAGE_TABLES_DIR, PAGE_TABLES_FILE } from "../shared/page-tables.ts";
@@ -96,6 +99,8 @@ interface Vendored {
   declarations: Map<string, string>;
   /** The app's own script files that were copied, for a dev build's source table. */
   appFiles: string[];
+  /** The build directory the copies are written under. */
+  root: string;
 }
 
 /** App files copied into the build dir. A JSX file is a script like any other, but the build
@@ -509,7 +514,6 @@ function copyDeclaration(decl: string, out: string, srcOut: string, vendored: Ve
   decl = canonicalSource(decl);
   if (!/\.d\.[cm]?ts$/.test(decl)) return null;
   vendored.declarations.set(decl, out); // before rewriting, so a cycle of declarations ends
-  mkdirSync(dirname(out), { recursive: true });
   // A reference names a path relative to the file that holds it, an import a module specifier.
   const rewrite = (reference: boolean) => (whole: string, _quote: string, spec: string): string => {
     // A "#" import is the owning package's `imports` map, which a copy outside the package no
@@ -526,7 +530,7 @@ function copyDeclaration(decl: string, out: string, srcOut: string, vendored: Ve
     return to === null ? whole : whole.replace(spec, to);
   };
   const text = readFileSync(decl, "utf8").replace(SPECIFIER, rewrite(false)).replace(REFERENCE_PATH, rewrite(true));
-  writeFileSync(out, text);
+  writeBuildFile(vendored.root, out, text);
   return out;
 }
 
@@ -581,15 +585,14 @@ function copyDependency(source: string, srcOut: string, vendored: Vendored, spec
   vendored.bySource.set(source, out); // before rewriting, so an import cycle ends
   if (spec !== undefined) vendored.specs.set(out, spec);
   if (extname(source) === ".tsx" || extname(source) === ".jsx") vendored.jsx = true;
-  mkdirSync(dirname(out), { recursive: true });
   if (extname(source) === ".json") {
     // Data names no modules of its own, so a required JSON file is copied as it stands.
-    copyFileSync(source, out);
+    copyIntoBuildDir(vendored.root, source, out);
     return out;
   }
   keepDeclarations(source, out, spec, fromFile, srcOut, vendored);
   const text = rewriteSpecifiers(readFileSync(source, "utf8"), source, out, srcOut, vendored, true);
-  writeFileSync(out, withDomImports(text, out, undefined, isJs(out)));
+  writeBuildFile(vendored.root, out, withDomImports(text, out, undefined, isJs(out)));
   return out;
 }
 
@@ -654,7 +657,7 @@ export function* appSources(appDir: string): Generator<{ path: string; text: str
 
 /** Copies the app's TS/JS sources into the build dir, making the DOM globals importable. */
 function copySources(appDir: string, srcOut: string): Vendored {
-  const vendored: Vendored = { bySource: new Map(), next: 0, specs: new Map(), appDir, jsx: false, declarations: new Map(), appFiles: [] };
+  const vendored: Vendored = { bySource: new Map(), next: 0, specs: new Map(), appDir, jsx: false, declarations: new Map(), appFiles: [], root: dirname(srcOut) };
   const sources = [...appSources(appDir)];
   // The files a `new Worker(...)` names get the worker's globals instead of the page's. They are
   // found before any copy, so a worker that imports another app source is known as it is copied.
@@ -667,7 +670,6 @@ function copySources(appDir: string, srcOut: string): Vendored {
     const ext = extname(p);
     if (ext === ".tsx" || ext === ".jsx") vendored.jsx = true;
     const out = join(srcOut, relative(appDir, p));
-    mkdirSync(dirname(out), { recursive: true });
     rewritten.set(out, rewriteSpecifiers(text, p, out, srcOut, vendored, false));
   }
   const buildRoot = dirname(srcOut);
@@ -687,7 +689,7 @@ function copySources(appDir: string, srcOut: string): Vendored {
   for (const { path: p } of sources) {
     const out = join(srcOut, relative(appDir, p));
     vendored.appFiles.push(p);
-    writeFileSync(out, withDomImports(rewritten.get(out) as string, out, undefined, undefined,
+    writeBuildFile(vendored.root, out, withDomImports(rewritten.get(out) as string, out, undefined, undefined,
       { worker: workers.has(p), appDir, baseFile: out, globalTypes, runtimeDomTypes }));
   }
   return vendored;
@@ -796,7 +798,7 @@ export function jsxSettings(appDir: string, dev: boolean): JsxSettings {
  *  packages copied beside it are dependencies whose shipped JavaScript isn't the app's to check.
  *  `strictNullChecks` matches what the JSX config sets; scriptc's own defaults cover the rest. */
 export function writeProjectTsconfig(buildDir: string, entry: string = "./entry.ts"): void {
-  writeFileSync(join(buildDir, "tsconfig.json"),
+  writeBuildFile(buildDir, join(buildDir, "tsconfig.json"),
     JSON.stringify({ files: [entry], compilerOptions: { strictNullChecks: true } }, null, 2) + "\n");
 }
 
@@ -824,26 +826,124 @@ export function declarationsLoadDomLib(buildDir: string): boolean {
   return walk(buildDir);
 }
 
-/** The tsconfig scriptc reads beside the build, naming the JSX mode the app asked for. It lives
- *  in .native so scriptc finds it from every copied source and the app's own tsconfig can stay
- *  where it is (with settings, such as paths, that mean nothing from here). */
-function writeJsxTsconfig(buildDir: string, srcOut: string, jsx: JsxSettings): void {
+/** The `paths` and `baseUrl` a tsconfig names, following its `extends` chain: the settings a
+ *  build's generated tsconfig keeps when it extends the app's own. Per TypeScript, the nearest
+ *  `paths` map and the nearest `baseUrl` win independently, and a `paths` map written without a
+ *  `baseUrl` resolves against the directory of the config that declares it. */
+function appPathOptions(appDir: string): { baseUrl: string | null; paths: { [key: string]: unknown } | null; pathsDir: string | null } {
+  const read = (file: string, depth: number): { baseUrl: string | null; paths: { [key: string]: unknown } | null; pathsDir: string | null } | null => {
+    if (depth > 8) return null;
+    let cfg: any;
+    try {
+      cfg = parseJsonc(readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+    } catch {
+      return null;
+    }
+    if (cfg === null || typeof cfg !== "object") return null;
+    let inherited: { baseUrl: string | null; paths: { [key: string]: unknown } | null; pathsDir: string | null } = { baseUrl: null, paths: null, pathsDir: null };
+    const parents = typeof cfg.extends === "string" ? [cfg.extends] : Array.isArray(cfg.extends) ? cfg.extends.filter((v: any) => typeof v === "string") : [];
+    // An array `extends` applies its configs in order; a later one overrides only the options
+    // it sets, so paths and baseUrl from an earlier entry survive.
+    for (const spec of parents) {
+      const parent = extendsFile(spec, dirname(file));
+      if (parent === null) continue;
+      const value = read(parent, depth + 1);
+      if (value === null) continue;
+      if (value.baseUrl !== null) inherited.baseUrl = value.baseUrl;
+      if (value.paths !== null) {
+        inherited.paths = value.paths;
+        inherited.pathsDir = value.pathsDir;
+      }
+    }
+    const options = cfg.compilerOptions !== null && typeof cfg.compilerOptions === "object" ? cfg.compilerOptions : {};
+    const baseUrl = typeof options.baseUrl === "string" ? resolve(dirname(file), options.baseUrl) : inherited.baseUrl;
+    // A config's own `paths` replaces the inherited map; the file that declares it is the base
+    // its entries resolve against when no `baseUrl` applies.
+    if (options.paths !== null && typeof options.paths === "object") {
+      return { baseUrl, paths: options.paths, pathsDir: dirname(file) };
+    }
+    return { baseUrl, paths: inherited.paths, pathsDir: inherited.pathsDir };
+  };
+  const file = join(appDir, "tsconfig.json");
+  if (!existsSync(file)) return { baseUrl: null, paths: null, pathsDir: null };
+  return read(file, 0) ?? { baseUrl: null, paths: null, pathsDir: null };
+}
+
+/** A path mapping rewritten from the directory that declared it to another directory, keeping
+ *  any `*` pattern. A value that is not a string is left as written. */
+function rebasePaths(paths: { [key: string]: unknown }, fromDir: string, toDir: string): { [key: string]: unknown } {
+  const rebase = (entry: string): string => {
+    const star = entry.indexOf("*");
+    const head = star < 0 ? entry : entry.slice(0, star);
+    const tail = star < 0 ? "" : entry.slice(star);
+    const slash = head.endsWith("/");
+    const base = slash ? head.slice(0, -1) : head;
+    let rel = relative(toDir, resolve(fromDir, base === "" ? "." : base)).split("\\").join("/");
+    if (rel === "") rel = ".";
+    else if (!rel.startsWith(".")) rel = "./" + rel;
+    // A pattern that starts with the wildcard keeps the matched text directly under the
+    // original base, so the directory separator goes before the whole entry.
+    if (star === 0) return rel === "." ? entry : rel + "/" + entry;
+    return rel + (slash ? "/" : "") + tail;
+  };
+  const out: { [key: string]: unknown } = {};
+  for (const [key, value] of Object.entries(paths)) {
+    out[key] = Array.isArray(value) ? value.map((entry) => (typeof entry === "string" ? rebase(entry) : entry)) : value;
+  }
+  return out;
+}
+
+/** The tsconfig scriptc reads beside the build: the program's entry, the JSX mode the app asked
+ *  for, and the `@native/features` mapping to the generated feature module. It extends the app's
+ *  own tsconfig when there is one, and carries the app's `paths` and `baseUrl` into this
+ *  directory so those settings resolve where they did. */
+export function writeBuildTsconfig(buildDir: string, appDir: string, srcOut: string, jsx: JsxSettings | null): void {
   // scriptc requires null and undefined to be distinct static types, as its inherited default
   // has them; only the JSX options come from the app's own tsconfig. The automatic runtime's
   // import source is an absolute path, so every JSX file reaches the build's own runtime
   // whatever directory it sits in.
-  const compilerOptions: { [key: string]: string | boolean } = { jsx: jsx.jsx, strictNullChecks: true };
-  if (jsx.jsx === "react-jsx" || jsx.jsx === "react-jsxdev") {
-    compilerOptions.jsxImportSource = join(srcOut, JSX_SHIM);
-  } else if (jsx.jsx === "react") {
-    compilerOptions.jsxFactory = jsx.jsxFactory;
-    compilerOptions.jsxFragmentFactory = jsx.jsxFragmentFactory;
+  const compilerOptions: { [key: string]: unknown } = { strictNullChecks: true };
+  if (jsx !== null) {
+    compilerOptions.jsx = jsx.jsx;
+    if (jsx.jsx === "react-jsx" || jsx.jsx === "react-jsxdev") {
+      compilerOptions.jsxImportSource = join(srcOut, JSX_SHIM);
+    } else if (jsx.jsx === "react") {
+      compilerOptions.jsxFactory = jsx.jsxFactory;
+      compilerOptions.jsxFragmentFactory = jsx.jsxFragmentFactory;
+    }
   }
+  const own = join(appDir, "tsconfig.json");
+  const appOptions = appPathOptions(appDir);
+  const toBuild = (path: string): string => relative(buildDir, path).split("\\").join("/") || ".";
+  // With a baseUrl, path entries resolve against it. Without one, they resolve against the
+  // directory of the config that declared them, so a build config here rebases each entry to
+  // this directory rather than inventing a baseUrl.
+  let baseDir = buildDir;
+  let paths = appOptions.paths;
+  if (appOptions.baseUrl !== null) {
+    baseDir = appOptions.baseUrl;
+    compilerOptions.baseUrl = toBuild(baseDir);
+  } else if (paths === null) {
+    baseDir = appDir;
+    compilerOptions.baseUrl = toBuild(baseDir);
+  } else {
+    paths = rebasePaths(paths, appOptions.pathsDir ?? appDir, buildDir);
+  }
+  const featuresPath = relative(baseDir, join(buildDir, FEATURES_FILE)).split("\\").join("/");
+  compilerOptions.paths = {
+    ...(paths ?? {}),
+    [FEATURES_SPECIFIER]: [featuresPath.startsWith(".") ? featuresPath : "./" + featuresPath],
+  };
   // The entry and what it imports are the program. Left to itself, the compiler also takes every
   // file under the build dir as a root, and a declaration file it is handed that way is one it
   // can't load; the declarations the build copies for a vendored module are read through the
   // import that names them instead.
-  writeFileSync(join(buildDir, "tsconfig.json"), JSON.stringify({ files: ["./entry.ts"], compilerOptions }, null, 2) + "\n");
+  const config: { [key: string]: unknown } = { files: ["./entry.ts"], compilerOptions };
+  if (existsSync(own)) {
+    const relativeOwn = relative(buildDir, own).split("\\").join("/");
+    config["extends"] = relativeOwn.startsWith(".") ? relativeOwn : "./" + relativeOwn;
+  }
+  writeBuildFile(buildDir, join(buildDir, "tsconfig.json"), JSON.stringify(config, null, 2) + "\n");
 }
 
 /** True when the tsconfig the build reads names the browser's DOM library in `lib`, so a build
@@ -1151,10 +1251,9 @@ function installJsxRuntime(appDir: string, srcOut: string, vendored: Vendored, j
   if (jsx.jsx === "react") {
     const types = factoryTypes(appDir, jsx.jsxFactory);
     if (types === null) return null;
-    mkdirSync(dir, { recursive: true });
     const out = join(dir, "globals.ts");
     // Type aliases, not interfaces extending the package's: its ElementClass can be a union.
-    writeFileSync(out, [
+    writeBuildFile(vendored.root, out, [
       "// Generated by native: the classic JSX runtime's types, as the global namespace scriptc's",
       "// transform reads. TypeScript would take them from the module that declares the factory.",
       `import type { JSX as AppJSX } from ${JSON.stringify(importPath(dir, types).replace(/\.d\.ts$/, ""))};`,
@@ -1180,7 +1279,6 @@ function installJsxRuntime(appDir: string, srcOut: string, vendored: Vendored, j
   const types = declarationFor(spec, target, join(appDir, "_.js"));
   if (types === null) die(`${spec} has no type declarations, and JSX needs them to type-check`);
 
-  mkdirSync(dir, { recursive: true });
   // The copy needs no declaration beside it: the JSX namespace is a type no JavaScript value
   // stands for, so the shim below names the runtime's types itself and leaves its functions
   // typed from their own JavaScript, as any module without declarations is.
@@ -1194,12 +1292,22 @@ function installJsxRuntime(appDir: string, srcOut: string, vendored: Vendored, j
   const functions = (subpath === "jsx-dev-runtime" ? ["jsxDEV"] : ["jsx", "jsxs"]).filter((name) =>
     new RegExp(`\\bfunction\\s+${name}\\b`).test(declared),
   );
+  // A declared function with type parameters keeps its declared type as a value: forwarding its
+  // generics through a wrapper isn't expressible without copying them, and `Parameters<typeof f>`
+  // erases them (preact's `jsx<P>` became `ComponentType<unknown>`). A non-generic one is wrapped
+  // with the declared parameters, so a call the contract allows still type-checks.
   const typed = functions.flatMap((name) => {
+    const imports = [
+      `import { ${name} as _${name} } from ${JSON.stringify(importPath(dir, copy))};`,
+      `import type { ${name} as _${name}Declared } from ${JSON.stringify(typesSpecifier(dir, types))};`,
+    ];
+    if (new RegExp(`\\bfunction\\s+${name}\\s*<`).test(declared)) {
+      return [...imports, `export const ${name}: typeof _${name}Declared = _${name} as any;`];
+    }
     const parameters = declaredParameters(declared, name);
     const params = parameters.map((_, i) => `p${i}`);
     return [
-      `import { ${name} as _${name} } from ${JSON.stringify(importPath(dir, copy))};`,
-      `import type { ${name} as _${name}Declared } from ${JSON.stringify(typesSpecifier(dir, types))};`,
+      ...imports,
       `export function ${name}(`,
       ...parameters.map(
         (parameter, i) =>
@@ -1232,7 +1340,7 @@ function installJsxRuntime(appDir: string, srcOut: string, vendored: Vendored, j
           "export const Fragment: any = _Fragment;",
         ]
     : [`export * from ${JSON.stringify(importPath(dir, copy))};`];
-  writeFileSync(join(dir, subpath + ".ts"), [
+  writeBuildFile(vendored.root, join(dir, subpath + ".ts"), [
     "// Generated by native: the app's JSX runtime, as one module instance.",
     ...header,
     ...typed,
@@ -1463,9 +1571,12 @@ export function writeInfoPlist(bundleDir: string, executableName: string, title:
     "</plist>",
     "",
   ];
-  mkdirSync(join(bundleDir, "Contents"), { recursive: true });
-  refuseSymlink(join(bundleDir, "Contents", "Info.plist"), "the app bundle's Info.plist");
-  writeFileSync(join(bundleDir, "Contents", "Info.plist"), lines.join("\n"));
+  const contents = join(bundleDir, "Contents");
+  // The bundle's Contents directory is made from the bundle itself, which the build has already
+  // checked: a link at it would put the plist, and the bundle's layout, outside the app.
+  makeRealDir(dirChain(contents, dirname(bundleDir)), contents);
+  refuseSymlink(join(contents, "Info.plist"), "the app bundle's Info.plist");
+  writeFileSync(join(contents, "Info.plist"), lines.join("\n"));
 }
 
 /** The file a dev build's runtime watches for recompiled HTML/CSS tables. */
@@ -1475,18 +1586,51 @@ export function devDataPath(appDir: string): string {
   return join(appDir, ".native", DEV_DATA);
 }
 
+/** Computes and writes the build's element-set fact; returns it for the cache entry. */
+function recordElementSet(buildDir: string, pageTags: readonly string[]): ElementSet {
+  const set = elementSetFor(buildDir, pageTags);
+  writeElementSet(buildDir, set);
+  if (process.env["NATIVE_ELEMENT_SET"] === "1") {
+    console.error(`native: element set ${set.tags.length} tags ` +
+      `(${set.complete ? "complete" : "incomplete"}): ${set.tags.join(" ")}`);
+  }
+  return set;
+}
+
+/** The page's tag list from a written page-tables file, or [] when it has none. */
+function readPageTags(file: string): string[] {
+  try {
+    const data = JSON.parse(readFileSync(file, "utf8")) as { tags?: unknown };
+    return Array.isArray(data.tags) ? data.tags.filter((tag): tag is string => typeof tag === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
 /** Writes the compiled tables to a file a runtime reads them from, replacing it atomically: a
- *  run that is starting reads either the old tables or the new ones. */
-function writeTables(file: string, app: CompiledApp): void {
-  mkdirSync(dirname(file), { recursive: true });
-  const tmp = file + ".tmp";
-  writeFileSync(tmp, JSON.stringify(app.tables));
+ *  run that is starting reads either the old tables or the new ones. `buildDir` says the file is
+ *  the build directory's, written through writeBuildFile; a bundle's tables directory is refused
+ *  when it is a symbolic link instead, since the bundle is shared with the runtime. */
+function writeTables(file: string, app: CompiledApp, root: string = dirname(file),
+  buildDir: string | null = null): void {
+  if (buildDir !== null) {
+    writeBuildFile(buildDir, file, JSON.stringify(app.tables));
+    return;
+  }
+  const dir = dirname(file);
+  // The tables directory is made one name at a time from the build's output root: a link planted
+  // at it would aim this write outside the build. The temporary name is fresh and exclusive, so a
+  // link planted there is not written through either.
+  makeRealDir(dirChain(dir, root), file);
+  assertInsideOutput(dir, root);
+  const tmp = join(dir, `.tables-${randomUUID()}.tmp`);
+  writeFileSync(tmp, JSON.stringify(app.tables), { flag: "wx" });
   renameSync(tmp, file);
 }
 
 /** Writes the compiled tables where a dev build's runtime reads them. */
 export function writeDevData(appDir: string, app: CompiledApp): void {
-  writeTables(devDataPath(appDir), app);
+  writeTables(devDataPath(appDir), app, appDir, prepareBuildDir(appDir));
 }
 
 /** Where a release build's runtime reads the compiled tables: a file in the bundle's own
@@ -1496,8 +1640,121 @@ export function pageDataPath(resources: string): string {
 }
 
 /** Writes the compiled tables into a build's bundle, where the next launch reads them. */
-export function writePageData(resources: string, app: CompiledApp): void {
-  writeTables(pageDataPath(resources), app);
+export function writePageData(resources: string, app: CompiledApp, root: string = resources): void {
+  writeTables(pageDataPath(resources), app, root);
+}
+
+/** The canvas-family class names a page may name without ever building a
+ * canvas: their modules still have to be linked, or the class is an empty
+ * stub and the page's pixel buffers break. */
+const CANVAS_CLASSES =
+  /\b(?:CanvasRenderingContext2D|CanvasGradient|CanvasPattern|ImageData|Path2D|OffscreenCanvas|ImageBitmap|ImageBitmapRenderingContext|DOMMatrix|DOMMatrixReadOnly|DOMPoint|DOMRect|TextMetrics)\b/;
+
+/** The getContext calls in `code`, by their literal kind. A call whose kind is
+ * a template literal or any other expression is dynamic: the build cannot
+ * prove which kind it is, so both stay. */
+function contextKinds(code: string): { two: boolean; webgl: boolean; dynamic: boolean; any: boolean } {
+  let two = false;
+  let webgl = false;
+  let dynamic = false;
+  let any = false;
+  const re = /\bgetContext\s*\(/g;
+  for (let m = re.exec(code); m !== null; m = re.exec(code)) {
+    any = true;
+    let i = m.index + m[0].length;
+    while (i < code.length && /\s/.test(code[i]!)) i++;
+    const quote = code[i];
+    if (quote === '"' || quote === "'") {
+      let value = "";
+      for (i++; i < code.length && code[i] !== quote; i++) {
+        if (code[i] === "\\" && i + 1 < code.length) i++;
+        value += code[i];
+      }
+      if (value === "2d") two = true;
+      else if (value === "webgl" || value === "webgl2" || value === "experimental-webgl") webgl = true;
+      else dynamic = true;
+    } else {
+      // A template literal, an identifier, a member expression: the kind is
+      // not a plain string here, so both context kinds stay available.
+      dynamic = true;
+    }
+  }
+  return { two, webgl, dynamic, any };
+}
+
+/** What the page's sources can reach of the canvas surface. `code` is every
+ * module in the app's import graph plus its inline handlers; `complete` is
+ * false when a source could not be read, in which case both kinds stay. */
+export function canvasFeatureUse(html: string, code: string, complete = true): { two: boolean; webgl: boolean } {
+  if (!complete) return { two: true, webgl: true };
+  const classes = CANVAS_CLASSES.test(code);
+  const webglClasses = /\bWebGL2RenderingContext\b/.test(code);
+  const kinds = contextKinds(code);
+  const canBuildCanvas =
+    /<canvas[\s>]/i.test(html) || /createElement\s*\(\s*["']canvas["']\s*\)/.test(code);
+  if (!canBuildCanvas && !classes && !webglClasses && !kinds.any) return { two: false, webgl: false };
+  // A named canvas-family class keeps the 2D module even with no canvas tag.
+  const two = classes || kinds.two || kinds.dynamic || (kinds.any && !kinds.webgl) || (!kinds.any && !webglClasses);
+  const webgl = webglClasses || kinds.webgl || kinds.dynamic;
+  return { two, webgl };
+}
+
+/** Reads the page and every module the build copied into `sources`, plus the
+ * page's inline handlers. `complete` is false when any source could not be
+ * read: the caller then keeps both context kinds rather than guess. */
+export function canvasFeatureSources(
+  htmlPath: string,
+  sources: string,
+  handlers: readonly { code: string }[],
+  scripts: readonly { text: string; path: string | null }[],
+): { html: string; code: string; complete: boolean } {
+  let html = "";
+  let complete = true;
+  try {
+    html = readFileSync(htmlPath, "utf8");
+  } catch {
+    complete = false;
+  }
+  // Every page script: inline text as parsed, and an external file's own
+  // bytes. The module graph below adds the modules the page imports.
+  const parts: string[] = handlers.map((h) => h.code);
+  for (const script of scripts) {
+    parts.push(script.text);
+    if (script.path === null) continue;
+    try {
+      parts.push(readFileSync(script.path, "utf8"));
+    } catch {
+      complete = false;
+    }
+  }
+  const walk = (dir: string): void => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      complete = false;
+      return;
+    }
+    for (const entry of entries) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else if (/\.(?:ts|tsx|js|jsx|mjs|cjs)$/.test(entry.name)) {
+        try {
+          parts.push(readFileSync(path, "utf8"));
+        } catch {
+          complete = false;
+        }
+      }
+    }
+  };
+  walk(sources);
+  const code = parts.join("\n");
+  // A page can make its canvas through any element-creating API, not only a literal
+  // `createElement("canvas")`: `createElement(tag)`, `innerHTML`, `insertAdjacentHTML` and friends
+  // can make one at run time. The element-set scan (#1090) is complete only when every such API
+  // names its tag literally; when it can't, keep both context kinds rather than drop the one the
+  // page will ask for. A false "incomplete" only costs bytes; a false "complete" changes behavior.
+  return { html, code, complete: complete && scanElementSet(code).complete };
 }
 
 /** A page's scripts as one string: the dev command rebuilds when this changes, since a script
@@ -1665,7 +1922,7 @@ function writeClassicScripts(srcOut: string, classic: ScriptFile[], handlers: Ha
     if (alias !== "") lines.push(alias);
   }
   lines.push("document.currentScript = null;");
-  writeFileSync(out, withDomImports(lines.join("\n") + "\n", out, true, !(allTs || mixed),
+  writeBuildFile(dirname(srcOut), out, withDomImports(lines.join("\n") + "\n", out, true, !(allTs || mixed),
     { appDir, baseFile: htmlPath }));
   return out;
 }
@@ -1762,17 +2019,53 @@ function refuseSymlink(path: string, what: string): void {
     die(`can't write ${relative(process.cwd(), path)}: ${what} is a symbolic link, not a directory`);
 }
 
-/** Checks the published output paths before anything is compiled or moved: no component the
- *  build writes through may be a symbolic link, and the executable may not be a directory. */
-function assertSafeOutput(paths: OutputPaths, output: string): void {
+/** A path as the build's own one-line diagnostics name it: relative to where it was run. */
+function shownPath(path: string): string {
+  return relative(process.cwd(), path) || path;
+}
+
+/** The diagnostic for a link or a file where a directory must go, or null when every directory
+ *  that exists on the chain is a real one. */
+function chainProblem(chain: DirChain, target: string): string | null {
+  const bad = linkedComponent(chain);
+  if (bad === null) return null;
+  return `can't write ${shownPath(target)}: ${shownPath(bad.path)} is ${bad.link ? "a symbolic link" : "a file"}, not a directory`;
+}
+
+/** Refuses a link, or a file where a directory must go, anywhere between a trusted root and a
+ *  directory the build writes into. A link there would put the directory the build creates, and
+ *  everything it publishes beside it, wherever the link points. */
+function refuseChain(chain: DirChain, target: string): void {
+  const problem = chainProblem(chain, target);
+  if (problem !== null) die(problem);
+}
+
+/** Makes the directories that hold `target` real ones, one name at a time from the chain's trusted
+ *  root, and refuses a link or a file on the way instead of creating the rest through it. */
+function makeRealDir(chain: DirChain, target: string): void {
+  const bad = makeChain(chain);
+  if (bad !== null)
+    die(`can't write ${shownPath(target)}: ${shownPath(bad.path)} is ${bad.link ? "a symbolic link" : "a file"}, not a directory`);
+}
+
+/** Checks the published output paths before anything is compiled or moved: every directory the
+ *  build creates or writes through must be a real one, and the executable may not be a directory.
+ *  Inside the app those names are walked from the app's canonical directory; an `-o` path outside
+ *  it is walked from the volume's root, so a link anywhere on it is found. `dirChain` follows only
+ *  a recognized alias spelling (macOS's `/tmp` -> `/private/tmp`, a home or temporary directory
+ *  reached through a link). */
+function assertSafeOutput(paths: OutputPaths, output: string, appDir: string): void {
+  refuseChain(dirChain(dirname(output), appDir), output);
   if (paths.bundle !== null) {
-    refuseSymlink(dirname(paths.bundle), "the app bundle's parent directory");
-    refuseSymlink(paths.bundle, "the app bundle");
-    refuseSymlink(join(paths.bundle, "Contents"), "the app bundle's Contents directory");
-    refuseSymlink(join(paths.bundle, "Contents", "MacOS"), "the app bundle's Contents/MacOS directory");
-    refuseSymlink(join(paths.bundle, "Contents", "Resources"), "the app bundle's Resources directory");
+    refuseChain(dirChain(paths.bundle, appDir), output);
+    // The bundle's own layout is the build's to create: a link at one of these names would take
+    // the executable, or the app's files, outside the bundle.
+    refuseChain(dirChain(join(paths.bundle, "Contents"), appDir), output);
+    refuseChain(dirChain(join(paths.bundle, "Contents", "MacOS"), appDir), output);
+    refuseChain(dirChain(join(paths.bundle, "Contents", "Resources"), appDir), output);
+  } else if (paths.resources !== "") {
+    refuseChain(dirChain(paths.resources, appDir), output);
   }
-  refuseSymlink(dirname(output), "the executable's directory");
   refuseSymlink(output, "the executable");
   const existing = lstatIfPresent(output);
   if (existing?.isDirectory() === true)
@@ -1784,24 +2077,56 @@ function assertSafeOutput(paths: OutputPaths, output: string): void {
   }
 }
 
-/** Removes this output's own scratch directory. A link or file planted at its name is unlinked,
- *  never followed; only a real directory is removed recursively. */
-function removeOwnScratch(output: string): void {
+/** Removes a scratch directory an earlier build left at this output's name, before this build
+ *  makes the directory its own. The scratch name is derived from this output, so a directory there
+ *  belongs to an earlier build of it; nothing has been recorded for the new directory yet. The
+ *  names above it are checked first: a link planted at one of them would aim the recursive removal
+ *  at another directory, so nothing is removed then. A link or file at the scratch name itself is
+ *  unlinked, never followed, and only a real directory is removed recursively. */
+function removeStaleScratch(output: string, appDir: string): void {
   const dir = scriptcScratchDir(output);
+  const chain = dirChain(dir, appDir);
+  const above: DirChain = { root: chain.root, segments: chain.segments.slice(0, -1) };
+  if (linkedComponent(above) !== null) return;
   const existing = lstatIfPresent(dir);
   if (existing === undefined) return;
   if (existing.isDirectory()) rmSync(dir, { recursive: true, force: true });
   else unlinkSync(dir);
 }
 
-/** Creates this output's scratch directory after clearing a stale one, and refuses to compile
- *  through a link planted at the path. */
-function prepareScratchDir(output: string): string {
-  removeOwnScratch(output);
+/** Removes the scratch directory this build made, after the compiler ran. The output's directory
+ *  and the scratch itself must still carry the identities recorded when the build checked and
+ *  made them: a link, or a real directory that took either name's place, is not this build's to
+ *  remove, so nothing is deleted then. The names above the scratch are checked again as well, so a
+ *  link planted at one of them after the build started is never followed. */
+function removeOwnedScratch(output: string, appDir: string, ownership: ScratchOwnership): void {
   const dir = scriptcScratchDir(output);
+  if (!sameIdentity(dirname(output), ownership.parent) || !sameIdentity(dir, ownership.scratch)) return;
+  const chain = dirChain(dir, appDir);
+  const above: DirChain = { root: chain.root, segments: chain.segments.slice(0, -1) };
+  if (linkedComponent(above) !== null) return;
+  const existing = lstatIfPresent(dir);
+  if (existing === undefined) return;
+  if (existing.isDirectory()) rmSync(dir, { recursive: true, force: true });
+  else unlinkSync(dir);
+}
+
+/** Creates this output's scratch directory after clearing a stale one, one name at a time from the
+ *  checked output directory, so a link planted at its name is refused instead of followed, and
+ *  returns it with the identity recorded just after it was made, so publication can tell it is
+ *  still the same directory. */
+function prepareScratchDir(output: string, appDir: string): { dir: string; identity: DirIdentity | null } {
+  removeStaleScratch(output, appDir);
+  const dir = scriptcScratchDir(output);
+  const chain = dirChain(dir, appDir);
+  makeRealDir({ root: chain.root, segments: chain.segments.slice(0, -1) }, output);
+  const existing = lstatIfPresent(dir);
+  if (existing !== undefined) {
+    if (existing.isSymbolicLink()) die(`refusing to build into ${output}: ${dir} is a symbolic link`);
+    die(`refusing to build into ${output}: scratch directory ${dir} already exists`);
+  }
   mkdirSync(dir);
-  if (lstatSync(dir).isSymbolicLink()) die(`can't build ${relative(process.cwd(), output)}: ${relative(process.cwd(), dir)} is a symbolic link`);
-  return dir;
+  return { dir, identity: identityOf(dir) };
 }
 
 /** Moves a file over `to`. A symbolic link or directory already at the destination is refused:
@@ -1858,13 +2183,20 @@ function removeOwnedDebugSymbols(output: string): void {
 }
 
 /** Publishes a finished build from its private scratch directory: the executable takes the
- *  requested path, the runtime data files sit beside it, and a debug-symbol bundle takes the
- *  executable's name. Nothing else in the directory is published; the scratch is removed. */
-function installStagedBuild(staged: string, output: string): void {
+ *  requested path, a debug-symbol bundle takes the executable's name, and the runtime data files
+ *  go to a holding directory the caller installs once the bundle exists. Nothing else in the
+ *  directory is published; the scratch is removed. */
+function installStagedBuild(staged: string, output: string, appDir: string, ownership: ScratchOwnership): string | null {
   const dir = dirname(staged);
+  // The staging directory the compiler wrote into must still be the one this build made: the
+  // files published below are read from it, and a replaced directory's files are not this build's.
+  // `lstat` is used, so a link that resolves to the recorded directory is refused too.
+  if (!sameIdentity(dir, ownership.scratch)) die(`can't write ${relative(process.cwd(), output)}: its staging directory changed while the build ran`);
   const name = basename(staged);
   replaceFile(staged, output);
   let publishedSymbols = false;
+  // Runtime data (ICU's icudt78l.dat) waits here until the bundle's resources exist.
+  let held: string | null = null;
   for (const entry of readdirSync(dir)) {
     // Only the executable, its debug symbols and the runtime's data files are published; an
     // interrupted or older compiler's IR stays in the scratch and is removed with it.
@@ -1873,32 +2205,128 @@ function installStagedBuild(staged: string, output: string): void {
     if (entry === `${name}.dSYM`) {
       publishDebugSymbols(from, `${output}.dSYM`, output);
       publishedSymbols = true;
-    } else replaceFile(from, join(dirname(output), entry));
+      continue;
+    }
+    if (held === null) held = mkdtempSync(join(tmpdir(), "native-data-"));
+    copyFileSync(from, join(held, entry));
+    rmSync(from, { force: true });
   }
   // A release build has no symbols; do not leave an earlier dev build's bundle behind.
   if (!publishedSymbols) removeOwnedDebugSymbols(output);
-  rmSync(dir, { recursive: true, force: true });
+  // The scratch goes the same way it would in the caller's `finally`: only while both recorded
+  // identities still name this build's own directories.
+  removeOwnedScratch(output, appDir, ownership);
+  return held;
 }
 
-/** Creates the output's directory and checks that it is a real directory, not a symbolic link:
- *  a link there could name a directory outside the project, and every later write (the scratch,
- *  the executable, the bundle) would follow it. */
-function ensureOutputDir(output: string): void {
-  const dir = dirname(output);
-  try {
-    mkdirSync(dir, { recursive: true });
-  } catch {
-    die(`can't write ${relative(process.cwd(), output)}: ${relative(process.cwd(), dir) || dir} is a file, not a directory`);
+/** Installs the runtime's data files (ICU's icudt78l.dat) where the runtime reads them. On
+ *  Linux and Windows that is beside the executable. A macOS bundle may hold only its executable
+ *  in Contents/MacOS — codesign refuses a bundle with a data file there ("In subcomponent") — so
+ *  there the file is a resource in Contents/Resources and a relative symbolic link beside the
+ *  executable keeps the path the runtime opens. */
+function installRuntimeData(held: string, paths: OutputPaths): void {
+  const root = paths.bundle ?? dirname(paths.executable);
+  for (const name of readdirSync(held)) {
+    const from = join(held, name);
+    if (paths.bundle === null) {
+      installRuntimeDataFile(from, join(dirname(paths.executable), name), root);
+      continue;
+    }
+    const to = join(paths.resources, name);
+    installRuntimeDataFile(from, to, root);
+    const link = join(dirname(paths.executable), name);
+    const existing = lstatIfPresent(link);
+    if (existing !== undefined && existing.isSymbolicLink()) continue;
+    if (existing !== undefined) rmSync(link, { force: true });
+    symlinkSync(relative(dirname(paths.executable), to), link);
   }
-  const existing = lstatSync(dir);
-  if (existing.isSymbolicLink())
-    die(`can't write ${relative(process.cwd(), output)}: ${relative(process.cwd(), dir)} is a symbolic link, not a directory`);
-  if (!existing.isDirectory())
-    die(`can't write ${relative(process.cwd(), output)}: ${relative(process.cwd(), dir) || dir} is a file, not a directory`);
-  // A reused executable never runs scriptc again, so the cleanup has to happen here too: this
-  // output's own scratch directory, if an earlier build was killed inside it, would otherwise
-  // stay in the bundle. It is keyed by this output, so another output's build is untouched.
-  removeOwnScratch(output);
+}
+
+/**
+ * The runtime data files a bundle cleanup keeps: the names the compiler's own runtime pack
+ * installs, and only in a bundle that holds them. A macOS bundle keeps ICU's data in
+ * Contents/Resources; on Linux and Windows the data sits beside the executable, so nothing in
+ * the resources directory is runtime data and nothing there is kept. A name is kept only while
+ * it is a regular file: a directory or a symbolic link a project planted must never survive the
+ * clean, whatever a build record says.
+ */
+function preservedRuntimeData(paths: OutputPaths): string[] {
+  if (paths.bundle === null || paths.resources === "") return [];
+  const keep: string[] = [];
+  for (const name of runtimeDataFileNames()) {
+    const held = lstatIfPresent(join(paths.resources, name));
+    if (held !== undefined && held.isFile() && !held.isSymbolicLink()) keep.push(name);
+  }
+  return keep;
+}
+
+/** The (device, inode) identity of a directory a build checked, so a later step can tell whether
+ *  the directory it would publish or clean through is still the one that was checked: two real
+ *  directories can carry one name, and a path check alone cannot tell them apart. */
+export interface DirIdentity {
+  dev: number;
+  ino: number;
+}
+
+/** The identities one build invocation recorded for the two directories it publishes or removes
+ *  through: the output's directory, and the scratch directory it made. They live on the invocation
+ *  rather than in a module-level map, so a check can only compare a directory against what this
+ *  build itself observed. An overlapping emit for the same path therefore cannot lend a check
+ *  another invocation's expectations, which may name a directory it never checked. */
+interface ScratchOwnership {
+  /** The output's directory, as recorded when this build made or checked it. */
+  parent: DirIdentity | null;
+  /** The scratch directory this build made, as recorded just after it did. */
+  scratch: DirIdentity | null;
+}
+
+/** The identity of the directory at `path`, or null when the name is not a real directory (a
+ *  symbolic link included) or the filesystem reports no inode number to compare. `lstat` is used
+ *  so a link that resolves to the recorded directory is still a different directory entry. */
+function identityOf(path: string): DirIdentity | null {
+  try {
+    const held = lstatSync(path);
+    if (held.isSymbolicLink() || !held.isDirectory() || (held.ino === 0 && held.dev === 0)) return null;
+    return { dev: held.dev, ino: held.ino };
+  } catch {
+    return null;
+  }
+}
+
+/** Whether the directory at `path` still carries `expected`, the identity this build recorded for
+ *  it. A null identity means the build never observed a real directory there, so the check fails
+ *  closed: every caller publishes or removes through a directory it recorded first. */
+function sameIdentity(path: string, expected: DirIdentity | null): boolean {
+  if (expected === null) return false;
+  const now = identityOf(path);
+  return now !== null && now.dev === expected.dev && now.ino === expected.ino;
+}
+
+/** Checks the published output paths again immediately before a step that publishes or removes
+ *  through them. The compiler runs for a while, and the path strings a build holds can name other
+ *  directories by the time it returns: a fresh path check catches a link planted on the way, and
+ *  the recorded identity catches a real directory that took the checked one's place. Exported for
+ *  the tests, which check that an identity belongs to the invocation that recorded it. */
+export function revalidateOutput(paths: OutputPaths, output: string, appDir: string, parent: DirIdentity | null): void {
+  assertSafeOutput(paths, output, appDir);
+  const dir = dirname(output);
+  if (!sameIdentity(dir, parent)) die(`can't write ${relative(process.cwd(), output)}: its directory changed while the build ran`);
+}
+
+/** Creates the output's directory and checks that it is a real directory, not a symbolic link: a
+ *  link anywhere above it could name a directory outside the project, and every later write (the
+ *  scratch, the executable, the bundle) would follow it. The directory is made one name at a time
+ *  from the trusted root, so `mkdir -p` never creates the rest through a link. The directory's
+ *  identity is returned as the parent half of the pair this invocation checks its later publishes
+ *  and cleanups against; the tests check that the pair belongs to the invocation that recorded it. */
+export function ensureOutputDir(appDir: string, output: string): DirIdentity | null {
+  makeRealDir(dirChain(dirname(output), appDir), output);
+  // A reused executable never runs scriptc again, so the cleanup has to happen here too: a
+  // scratch directory an earlier build was killed inside would otherwise stay in the bundle. It
+  // is keyed by this output, so another output's build is untouched, and it is removed as stale
+  // (nothing has been recorded for this build's own scratch yet).
+  removeStaleScratch(output, appDir);
+  return identityOf(dirname(output));
 }
 
 /** The page's compiled statistics, as the summary line prints them. */
@@ -1947,11 +2375,13 @@ function angleDirectory(): string | null {
 function installAngleLibraries(resources: string): void {
   const dir = angleDirectory();
   if (dir === null) return;
-  mkdirSync(resources, { recursive: true });
   for (const name of ANGLE_LIBRARIES) {
     const source = join(dir, name);
     if (!existsSync(source)) continue;
-    copyFileSync(source, join(resources, name));
+    const to = join(resources, name);
+    // A link planted at the library's name is unlinked, so the copy is a file of the bundle's.
+    if (lstatIfPresent(to)?.isSymbolicLink() === true) rmSync(to, { force: true });
+    copyFileSync(source, to);
   }
 }
 
@@ -1985,8 +2415,9 @@ function writeIcns(png: string, out: string): boolean {
  *  (without its extension) when the bundle has one. */
 function writeAppMetadata(resources: string, info: AppInfo): string | null {
   const dir = join(resources, PAGE_TABLES_DIR);
-  refuseSymlink(dir, "the app bundle's compiled tables directory");
-  mkdirSync(dir, { recursive: true });
+  // Made from the resources directory one name at a time: a link at it would put the app's facts
+  // and icon outside the bundle.
+  makeRealDir(dirChain(dir, resources), dir);
   refuseSymlink(join(dir, "app.json"), "the app bundle's app.json");
   writeFileSync(join(dir, "app.json"), JSON.stringify(bundledInfo(info), null, 2) + "\n");
   if (info.icon === null) return null;
@@ -1998,32 +2429,48 @@ function writeAppMetadata(resources: string, info: AppInfo): string | null {
   return writeIcns(png, join(resources, "AppIcon.icns")) ? "AppIcon" : null;
 }
 
+/** Removes the files an earlier build put in the bundle's resources, keeping the runtime's data
+ *  files: on macOS such a file is a resource in Contents/Resources, and a page-only build does
+ *  not run the compiler to install it again. A link whose file is gone is removed with it. */
+function removeBundleFiles(paths: OutputPaths): void {
+  clearBundleDir(paths.resources, preservedRuntimeData(paths),
+    paths.bundle ?? dirname(paths.executable));
+  // A link beside the executable that pointed at a data file in the bundle is removed with it.
+  removeStaleRuntimeLinks(dirname(paths.executable), paths.resources);
+}
+
 /** Puts the app's own files in place: the bundle beside the executable, the macOS wrapper
  *  that makes it a Finder app, and the requested path as a way to run it. A bundled build also
- *  writes the app's identity and icon. */
-function installBundle(paths: OutputPaths, output: string, title: string, files: readonly BundleFile[],
-  info: AppInfo | null = null): BundleCopy {
+ *  writes the app's identity and icon. Exported for the packaging tests, which call it directly. */
+export function installBundle(paths: OutputPaths, output: string, title: string, files: readonly BundleFile[],
+  info: AppInfo | null, appDir: string): BundleCopy {
   // Every build path installs files here, including a page-only edit that skipped scriptc. Refuse
-  // a symlinked bundle/output path before writing through it, and remove only this output's own
-  // scratch directory, left by a build that was killed inside it; another build's scratch is
-  // keyed by its own output and is never touched.
-  assertSafeOutput(paths, output);
-  removeOwnScratch(output);
+  // a symlinked bundle/output path before writing through it. Publishing never sweeps a scratch
+  // directory: a caller that can still see an earlier build's scratch (the pre-compile, cache and
+  // page-only paths) removes it explicitly before reaching here, and a fresh build's own cleanup
+  // has already run under its identity check. Sweeping again here would delete a directory that
+  // check deliberately left alone, which is not necessarily stale.
+  assertSafeOutput(paths, output, appDir);
   if (paths.resources === "") return { count: 0, bytes: 0 };
+  // The resources directory, and a macOS bundle's Contents with it, is made from the app
+  // directory one name at a time: a link planted at one of those names would carry the app's
+  // files, and its runtime data, outside the bundle.
+  if (files.length > 0 || paths.bundle !== null || info !== null || buildingWindows()) makeRealDir(dirChain(paths.resources, appDir), output);
   let copy: BundleCopy = { count: 0, bytes: 0 };
-  if (files.length > 0) copy = copyBundle(files, paths.resources);
+  if (files.length > 0) {
+    copy = copyBundle(files, paths.resources, preservedRuntimeData(paths),
+      paths.bundle ?? dirname(paths.executable));
+  }
   else {
     // An app bundle always has a Resources directory; one whose app has no files leaves it
     // empty, and an earlier build's files don't stay. A Linux build with nothing to bundle has
     // no resources directory at all, unless a release build writes its app facts there.
-    rmSync(paths.resources, { recursive: true, force: true });
-    if (info !== null) mkdirSync(paths.resources, { recursive: true });
+    removeBundleFiles(paths);
   }
   const icon = info === null ? null : writeAppMetadata(paths.resources, info);
   if (buildingWindows()) installAngleLibraries(paths.resources);
   if (paths.bundle !== null) {
     writeInfoPlist(paths.bundle, basename(output), title, info, icon);
-    mkdirSync(paths.resources, { recursive: true });
     // The requested path keeps working as a way to run the app (a hard link to the same
     // binary, so no second copy), and the host finds the .app's Resources from it.
     if (paths.alias !== paths.bundle) {
@@ -2042,10 +2489,56 @@ function installBundle(paths: OutputPaths, output: string, title: string, files:
   return copy;
 }
 
-/** Signs and packages a release build's .app on macOS. A plain build, a dev build and a build on
- *  another platform have nothing to do here. */
+/** Replaces the linker's ad-hoc signature on a plain macOS build with one codesign writes.
+ *  The compiler's linker hashes 4 KiB pages on every target; an arm64 Mac's pages are 16 KiB,
+ *  so the signature it leaves carries four times the hashes the loader checks (about 380 KB on
+ *  a 68 MB app). codesign uses the platform's page size. A release build is signed again, with
+ *  the hardened runtime, after its resources are in place. */
+function signPlainMacBuild(paths: OutputPaths): void {
+  // codesign reads the bundle an executable path sits in, and a data file the compiler installs
+  // into Contents/MacOS (ICU's icudt78l.dat) is not a code item there, so signing in place fails
+  // with "In subcomponent". Sign a copy outside the bundle and write the signed bytes back over
+  // the executable; the file keeps its inode, so the output path's hard link is still the same one.
+  const dir = mkdtempSync(join(tmpdir(), "native-sign-"));
+  const staged = join(dir, basename(paths.executable));
+  try {
+    copyFileSync(paths.executable, staged);
+    const sign = spawnSync("codesign", ["--force", "--sign", "-", staged], { encoding: "utf8" });
+    if (sign.status !== 0) {
+      const why = (sign.stderr ?? "").trim().split("\n")[0];
+      console.error(`native: could not re-sign ${basename(paths.executable)}${why === "" ? "" : ` (${why})`}`);
+      return;
+    }
+    copyFileSync(staged, paths.executable);
+    // A copy that had to replace the file rather than write through it would leave the output
+    // path's hard link on the unsigned inode; point it at the signed file again.
+    if (paths.alias !== paths.bundle) {
+      const signed = statSync(paths.executable);
+      const alias = existsSync(paths.alias) ? statSync(paths.alias) : null;
+      if (alias === null || alias.ino !== signed.ino || alias.dev !== signed.dev) {
+        rmSync(paths.alias, { force: true });
+        try {
+          linkSync(paths.executable, paths.alias);
+        } catch {
+          copyFileSync(paths.executable, paths.alias);
+        }
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** Signs a build's .app on macOS: a plain build gets the compact signature above, a release
+ *  build is signed and packaged by packageMacApp. A dev build and a build on another platform
+ *  have nothing to do here. */
 function packageRelease(paths: OutputPaths, info: AppInfo | null, release: boolean): void {
-  if (!release || info === null || !MACOS || paths.bundle === null) return;
+  if (!MACOS || paths.bundle === null) return;
+  if (!release) {
+    signPlainMacBuild(paths);
+    return;
+  }
+  if (info === null) return;
   packageMacApp({ bundle: paths.bundle, executable: paths.executable, alias: paths.alias }, info);
 }
 
@@ -2055,19 +2548,35 @@ function reuseBuild(cache: BuildCache, entry: CacheEntry, paths: OutputPaths, de
   appDir: string, app: CompiledApp | null, t0: number, printDiagnostics: boolean,
   files: readonly BundleFile[], title: string, info: AppInfo | null = null, release: boolean = false): BuildResult {
   const output = paths.executable;
-  assertSafeOutput(paths, output);
-  ensureOutputDir(output);
-  cache.restore(entry, output, dev ? devDataPath(appDir) : null);
+  const parent = ensureOutputDir(appDir, output);
+  // The cached executable and its tables are published through the output paths: check them once
+  // more immediately before the restore writes through them.
+  revalidateOutput(paths, output, appDir, parent);
+  cache.restore(entry, output, dev ? devDataPath(appDir) : null, appDir);
   writeManifest(appDir, entry.files);
-  const assets = installBundle(paths, output, title, files, info);
+  const assets = installBundle(paths, output, title, files, info, appDir);
   // The entry keeps the page tables a release build reads; writing them into the bundle a build
   // has just made is all a markup edit needs, and this build didn't even parse the page.
+  let pageTags: string[] = [];
   if (!dev && paths.resources !== "") {
-    cache.restorePage(entry, pageDataPath(paths.resources));
+    cache.restorePage(entry, pageDataPath(paths.resources), paths.bundle ?? dirname(paths.executable));
+    pageTags = readPageTags(pageDataPath(paths.resources));
     packageRelease(paths, info, release);
     if (entry.program !== "") {
       const built = statSync(output);
       writeBuildRecord(appDir, output, { program: entry.program, size: built.size, mtimeMs: built.mtimeMs });
+    }
+  }
+  // A cache hit writes the build's element-set fact too, a dev one included: the entry carries
+  // it. An entry stored before the fact existed has no sources this build can vouch for
+  // (`.native/src` may be another program's), so it writes no tags as incomplete — that only
+  // costs the runtime's full interface set, never a missing one.
+  {
+    const set = entry.elementSet ?? { tags: pageTags, complete: false };
+    writeElementSet(join(appDir, ".native"), set);
+    if (process.env["NATIVE_ELEMENT_SET"] === "1") {
+      console.error(`native: element set ${set.tags.length} tags ` +
+        `(${set.complete ? "complete" : "incomplete"}): ${set.tags.join(" ")}`);
     }
   }
   if (printDiagnostics && entry.diagnostics !== "") process.stderr.write(entry.diagnostics);
@@ -2086,6 +2595,636 @@ export function openApp(input: string, bundled = false): AppBuild {
   return { htmlPath, appDir, app, bundle, frontEndMs, diagnostics };
 }
 
+
+/** The end of a string literal that starts at `i`: the index after its closing quote. Throws on a
+ *  literal that never closes, which makes the caller keep the whole text (fail closed). */
+function stringLiteralEnd(text: string, i: number): number {
+  const quote = text.charAt(i);
+  let j = i + 1;
+  while (j < text.length) {
+    const ch = text.charAt(j);
+    if (ch === "\\") { j += 2; continue; }
+    if (ch === quote) return j + 1;
+    if (ch === "\n" && quote !== "`") break;
+    j++;
+  }
+  throw new Error("unterminated string");
+}
+
+/** The end of a template literal that starts at `i`, with `${…}` expressions and nested
+ *  templates skipped. Throws when it never closes. */
+function templateLiteralEnd(text: string, i: number): number {
+  let j = i + 1;
+  while (j < text.length) {
+    const ch = text.charAt(j);
+    if (ch === "\\") { j += 2; continue; }
+    if (ch === "`") return j + 1;
+    if (ch === "$" && text.charAt(j + 1) === "{") { j = templateExpressionEnd(text, j + 2); continue; }
+    j++;
+  }
+  throw new Error("unterminated template");
+}
+
+/** The index after the `}` that closes a template's `${` expression. */
+function templateExpressionEnd(text: string, j: number): number {
+  let depth = 1;
+  while (j < text.length) {
+    const ch = text.charAt(j);
+    if (ch === "'" || ch === '"') { j = stringLiteralEnd(text, j); continue; }
+    if (ch === "`") { j = templateLiteralEnd(text, j); continue; }
+    if (ch === "/" && text.charAt(j + 1) === "/") { while (j < text.length && text.charAt(j) !== "\n") j++; continue; }
+    if (ch === "/" && text.charAt(j + 1) === "*") {
+      j += 2;
+      while (j < text.length && !(text.charAt(j) === "*" && text.charAt(j + 1) === "/")) j++;
+      if (j >= text.length) throw new Error("unterminated comment");
+      j += 2;
+      continue;
+    }
+    if (ch === "{") { depth++; j++; continue; }
+    if (ch === "}") { depth--; j++; if (depth === 0) return j; continue; }
+    j++;
+  }
+  throw new Error("unterminated template expression");
+}
+
+/** The end of a regular expression literal that starts at `i`, or null when the slashes are a
+ *  division instead. Character classes are followed, so a `/` inside `[…]` doesn't close it. */
+function regexLiteralEnd(text: string, i: number): number | null {
+  let j = i + 1;
+  let inClass = false;
+  while (j < text.length) {
+    const ch = text.charAt(j);
+    if (ch === "\\") { j += 2; continue; }
+    if (ch === "\n") return null;
+    if (ch === "[") { inClass = true; j++; continue; }
+    if (ch === "]") { inClass = false; j++; continue; }
+    if (ch === "/" && !inClass) {
+      j++;
+      while (j < text.length && /[a-z]/i.test(text.charAt(j))) j++;
+      return j;
+    }
+    j++;
+  }
+  return null;
+}
+
+/** Keywords after which an expression — and so a regular expression literal — may start. */
+const EXPRESSION_KEYWORDS = new Set(["await", "case", "delete", "do", "else", "in", "instanceof", "new", "of", "return", "throw", "typeof", "void", "yield"]);
+
+/** The text without its comments: a small tokenizer, not a regex. String, template and regular
+ *  expression literals are copied whole, so a `//` inside one is not a comment (a URL in a string,
+ *  `/[//]/`, a `https://` template). When the text can't be tokenized — an unterminated literal or
+ *  block comment — the original text is returned, so the scan sees more rather than less: it fails
+ *  closed. */
+function withoutComments(text: string): string {
+  let out = "";
+  let i = 0;
+  let expectExpression = true;
+  const braces: boolean[] = [];
+  try {
+    while (i < text.length) {
+      const ch = text.charAt(i);
+      if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") { out += ch; i++; continue; }
+      if (ch === "/" && text.charAt(i + 1) === "/") { while (i < text.length && text.charAt(i) !== "\n") i++; continue; }
+      if (ch === "/" && text.charAt(i + 1) === "*") {
+        i += 2;
+        while (i < text.length && !(text.charAt(i) === "*" && text.charAt(i + 1) === "/")) i++;
+        if (i >= text.length) throw new Error("unterminated comment");
+        i += 2;
+        continue;
+      }
+      // A regex literal where an expression may start; `</` (a JSX closing tag) is not one.
+      if (ch === "/" && expectExpression && text.charAt(i - 1) !== "<") {
+        const end = regexLiteralEnd(text, i);
+        if (end !== null) { out += text.slice(i, end); i = end; expectExpression = false; continue; }
+      }
+      if (ch === "'" || ch === '"') {
+        const end = stringLiteralEnd(text, i);
+        out += text.slice(i, end);
+        i = end;
+        expectExpression = false;
+        continue;
+      }
+      if (ch === "`") {
+        const end = templateLiteralEnd(text, i);
+        out += text.slice(i, end);
+        i = end;
+        expectExpression = false;
+        continue;
+      }
+      if (/[A-Za-z_$]/.test(ch)) {
+        const word = /^[A-Za-z_$][\w$]*/.exec(text.slice(i)) as RegExpExecArray;
+        out += word[0];
+        i += word[0].length;
+        expectExpression = EXPRESSION_KEYWORDS.has(word[0]);
+        continue;
+      }
+      if (/[0-9]/.test(ch)) {
+        const number = /^[0-9][\w.]*/.exec(text.slice(i)) as RegExpExecArray;
+        out += number[0];
+        i += number[0].length;
+        expectExpression = false;
+        continue;
+      }
+      if (ch === "{") { braces.push(!expectExpression); out += ch; i++; expectExpression = true; continue; }
+      if (ch === "}") {
+        const block = braces.length === 0 ? true : braces.pop() === true;
+        out += ch;
+        i++;
+        expectExpression = block;
+        continue;
+      }
+      if (ch === ")" || ch === "]" || ch === ".") { out += ch; i++; expectExpression = false; continue; }
+      if ((ch === "+" || ch === "-") && text.charAt(i + 1) === ch) {
+        out += ch + ch;
+        i += 2;
+        expectExpression = false;
+        continue;
+      }
+      out += ch;
+      i++;
+      expectExpression = true;
+    }
+  } catch (e) {
+    return text;
+  }
+  return out;
+}
+
+/** The scripts of the build: the app's copies, a package's copies, the page's classic bundle, its
+ *  inline scripts and its generated handler file. All of them run and can reach a global, so all
+ *  of them are scanned; declarations are skipped (they describe no runtime access). The text is
+ *  raw here: computed reads are looked for in the code as written, comments included, so a
+ *  tokenizer mistake can only add links, never hide one. */
+function programTexts(srcDir: string, out: string[] = []): string[] {
+  let entries;
+  try {
+    entries = readdirSync(srcDir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const entry of entries) {
+    const path = join(srcDir, entry.name);
+    if (entry.isDirectory()) {
+      programTexts(path, out);
+      continue;
+    }
+    if (/\.d\.[cm]?ts$/.test(entry.name) || entry.name === "package.json") continue;
+    if (!/\.(?:[cm]?[jt]sx?|json)$/.test(entry.name)) continue;
+    try {
+      out.push(readFileSync(path, "utf8"));
+    } catch {
+      // A file that vanished contributes nothing.
+    }
+  }
+  return out;
+}
+
+const GLOBAL_OBJECTS = ["window", "globalThis", "self", "document"] as const;
+
+/** A character a JavaScript identifier can hold. */
+function isWordChar(ch: string): boolean {
+  return /[\w$]/.test(ch);
+}
+
+function skipSpace(text: string, i: number): number {
+  while (i < text.length && (text.charAt(i) === " " || text.charAt(i) === "\t" || text.charAt(i) === "\n" || text.charAt(i) === "\r")) i++;
+  return i;
+}
+
+/** Whether `text` at `i` starts `word` as its own token. */
+function atWord(text: string, i: number, word: string): boolean {
+  if (!text.startsWith(word, i)) return false;
+  if (i > 0 && isWordChar(text.charAt(i - 1))) return false;
+  return !isWordChar(text.charAt(i + word.length));
+}
+
+/** Where a type expression starting at `i` ends: the first delimiter at bracket depth 0. */
+function skipType(text: string, i: number): number {
+  let angle = 0, square = 0, paren = 0;
+  while (i < text.length) {
+    const ch = text.charAt(i);
+    if (ch === "<") angle++;
+    else if (ch === ">" && angle > 0) angle--;
+    else if (ch === "[") square++;
+    else if (ch === "]") { if (square === 0) return i; square--; }
+    else if (ch === "(") paren++;
+    else if (ch === ")") { if (paren === 0) return i; paren--; }
+    else if (angle === 0 && square === 0 && paren === 0 && "?,;:=\n{}".indexOf(ch) >= 0) return i;
+    i++;
+  }
+  return i;
+}
+
+/** After an expression atom ends at `i`: the next significant character, with trailing type
+ *  assertions (`as T`, `satisfies T`) and parentheses skipped. This is how an alias, a cast and
+ *  parentheses are followed to whatever they were applied to. */
+function skipCasts(text: string, i: number): number {
+  for (;;) {
+    i = skipSpace(text, i);
+    if (text.charAt(i) === ")") { i++; continue; }
+    if (atWord(text, i, "as")) { i = skipType(text, skipSpace(text, i + 2)); continue; }
+    if (atWord(text, i, "satisfies")) { i = skipType(text, skipSpace(text, i + 9)); continue; }
+    return i;
+  }
+}
+
+/** Where the expression that starts at `i` ends: `;`, a newline or a comma at depth 0. */
+function expressionEnd(text: string, i: number): number {
+  let paren = 0, square = 0, brace = 0;
+  while (i < text.length) {
+    const ch = text.charAt(i);
+    if (ch === "(") paren++;
+    else if (ch === ")") { if (paren === 0) return i; paren--; }
+    else if (ch === "[") square++;
+    else if (ch === "]") { if (square === 0) return i; square--; }
+    else if (ch === "{") brace++;
+    else if (ch === "}") { if (brace === 0) return i; brace--; }
+    else if (paren === 0 && square === 0 && brace === 0 && (ch === ";" || ch === "\n" || ch === "\r" || ch === ",")) return i;
+    i++;
+  }
+  return i;
+}
+
+/** True when the text reads `name` as a computed property — `name[`, `name?.[` — with casts and
+ *  parentheses allowed around the name. */
+function readsComputed(text: string, name: string): boolean {
+  let from = 0;
+  for (;;) {
+    const at = text.indexOf(name, from);
+    if (at < 0) return false;
+    from = at + name.length;
+    if (at > 0 && isWordChar(text.charAt(at - 1))) continue;
+    if (isWordChar(text.charAt(at + name.length))) continue;
+    let i = skipCasts(text, at + name.length);
+    if (text.charAt(i) === "?" && text.charAt(i + 1) === ".") i = skipSpace(text, i + 2);
+    if (text.charAt(i) === "[") return true;
+  }
+}
+
+/** True when the initializer that starts at `i` can hold a global object: the object itself
+ *  through parentheses and casts, an alias, or — fail-closed — a bare use of one anywhere in the
+ *  expression (`cond ? window : other`, `maybe(window)`). A property read (`window.location`) is
+ *  a value of some other type, so it isn't followed. */
+function initializerHoldsGlobal(text: string, i: number, names: Set<string>): boolean {
+  let j = skipSpace(text, i);
+  while (text.charAt(j) === "(") j = skipSpace(text, j + 1);
+  const head = /^[A-Za-z_$][\w$]*/.exec(text.slice(j));
+  if (head !== null && names.has(head[0])) {
+    const after = skipCasts(text, j + head[0].length);
+    const ch = text.charAt(after);
+    if (ch === "" || ch === ";" || ch === "," || ch === "\n" || ch === "\r" || ch === ")" || ch === "}") return true;
+  }
+  const end = expressionEnd(text, i);
+  const expression = text.slice(i, end);
+  for (const global of GLOBAL_OBJECTS) {
+    const re = new RegExp(`(?<![.\\w$])${global}(?![\\w$])`, "g");
+    let hit = re.exec(expression);
+    while (hit !== null) {
+      const after = skipSpace(expression, hit.index + global.length);
+      const ch = expression.charAt(after);
+      // A bare use of the global object: not `window.location` or `window[...]`.
+      if (ch !== "." && ch !== "[") return true;
+      hit = re.exec(expression);
+    }
+  }
+  return false;
+}
+
+/** Every identifier that can hold a global object: one assigned the object itself through
+ *  parentheses and casts, an alias of an alias, or — fail-closed — an identifier whose
+ *  initializer uses a global object in a way the scan can't resolve. */
+function globalAliasNames(texts: readonly string[]): string[] {
+  const names = new Set<string>(GLOBAL_OBJECTS);
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const text of texts) {
+      const declaration = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=\s*/g;
+      for (const match of text.matchAll(declaration)) {
+        if (names.has(match[1])) continue;
+        if (initializerHoldsGlobal(text, match.index + match[0].length, names)) {
+          names.add(match[1]);
+          grew = true;
+        }
+      }
+      // A bare assignment (`root = window`) can put the object in a variable too.
+      const assignment = /(?<![.\w$:<>])([A-Za-z_$][\w$]*)\s*=(?![=>])\s*/g;
+      for (const match of text.matchAll(assignment)) {
+        if (names.has(match[1])) continue;
+        if (initializerHoldsGlobal(text, match.index + match[0].length, names)) {
+          names.add(match[1]);
+          grew = true;
+        }
+      }
+    }
+  }
+  return [...names].filter((name) => !(GLOBAL_OBJECTS as readonly string[]).includes(name));
+}
+
+/** A token of the escape scan. Comments are dropped; string, template and regular expression
+ *  literals stay whole, so a `//` inside one is not a comment. */
+type EscapeToken = { kind: "id" | "number" | "string" | "template" | "regex" | "punct"; text: string; start: number; end: number };
+
+/** Where code starts again after JSX text: the next tag or `{` expression. -1 when there is
+ *  none, which means the quote was not JSX text. */
+function jsxBoundary(text: string, i: number): number {
+  for (let j = i; j < text.length; j++) {
+    if (text.charAt(j) === "<" || text.charAt(j) === "{") return j;
+  }
+  return -1;
+}
+
+/** Punctuators the escape scan tells apart, longest first. */
+const ESCAPE_PUNCTUATORS = [
+  ">>>=", "...", "===", "!==", "**=", "&&=", "||=", "??=", "<<=", ">>=", ">>>",
+  "=>", "==", "!=", "<=", ">=", "&&", "||", "??", "++", "--", "**", "+=", "-=",
+  "*=", "/=", "%=", "&=", "|=", "^=", "<<", ">>", "?.",
+];
+
+/** The text as tokens for the escape scan, or null when it can't be tokenized (an unterminated
+ *  literal or comment), in which case the caller links: it fails closed. */
+function scanTokens(text: string): EscapeToken[] | null {
+  const tokens: EscapeToken[] = [];
+  const braces: boolean[] = [];
+  let expectExpression = true;
+  let i = 0;
+  try {
+    while (i < text.length) {
+      const ch = text.charAt(i);
+      if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") { i++; continue; }
+      if (ch === "/" && text.charAt(i + 1) === "/") { while (i < text.length && text.charAt(i) !== "\n") i++; continue; }
+      if (ch === "/" && text.charAt(i + 1) === "*") {
+        i += 2;
+        while (i < text.length && !(text.charAt(i) === "*" && text.charAt(i + 1) === "/")) i++;
+        if (i >= text.length) return null;
+        i += 2;
+        continue;
+      }
+      // A regex literal where an expression may start; `</` (a JSX closing tag) is not one.
+      if (ch === "/" && expectExpression && text.charAt(i - 1) !== "<") {
+        const end = regexLiteralEnd(text, i);
+        if (end !== null) { tokens.push({ kind: "regex", text: text.slice(i, end), start: i, end }); i = end; expectExpression = false; continue; }
+      }
+      if (ch === "'" || ch === '"' || ch === "`") {
+        let end = 0;
+        try {
+          end = ch === "`" ? templateLiteralEnd(text, i) : stringLiteralEnd(text, i);
+        } catch {
+          // JSX text can hold an apostrophe or a quote ("Don't", 'he said "hi"'), which isn't a
+          // string. Skip to the next tag or `{` expression, where code starts again; when there
+          // is none the text isn't a page with JSX text, so it fails closed.
+          const next = jsxBoundary(text, i + 1);
+          if (next < 0) return null;
+          i = next;
+          continue;
+        }
+        tokens.push({ kind: ch === "`" ? "template" : "string", text: text.slice(i, end), start: i, end });
+        i = end;
+        expectExpression = false;
+        continue;
+      }
+      if (/[A-Za-z_$]/.test(ch)) {
+        const word = /^[A-Za-z_$][\w$]*/.exec(text.slice(i)) as RegExpExecArray;
+        tokens.push({ kind: "id", text: word[0], start: i, end: i + word[0].length });
+        i += word[0].length;
+        expectExpression = EXPRESSION_KEYWORDS.has(word[0]);
+        continue;
+      }
+      if (/[0-9]/.test(ch)) {
+        const number = /^[0-9][\w.]*/.exec(text.slice(i)) as RegExpExecArray;
+        tokens.push({ kind: "number", text: number[0], start: i, end: i + number[0].length });
+        i += number[0].length;
+        expectExpression = false;
+        continue;
+      }
+      let punct = ch;
+      for (const candidate of ESCAPE_PUNCTUATORS) {
+        if (text.startsWith(candidate, i)) { punct = candidate; break; }
+      }
+      tokens.push({ kind: "punct", text: punct, start: i, end: i + punct.length });
+      i += punct.length;
+      if (punct === "{") { braces.push(!expectExpression); expectExpression = true; }
+      else if (punct === "}") { expectExpression = braces.length === 0 ? true : braces.pop() === true; }
+      else if (punct === ")" || punct === "]" || punct === "." || punct === "?." || punct === "++" || punct === "--") expectExpression = false;
+      else expectExpression = true;
+    }
+  } catch (e) {
+    return null;
+  }
+  return tokens;
+}
+
+/** Keywords that are followed by an expression rather than called: `if (…)` groups, `return x`
+ *  isn't a call, and `new Foo(…)` is a call to Foo. */
+const CALL_EXCLUDED_KEYWORDS = new Set([
+  "if", "for", "while", "switch", "catch", "with", "return", "throw", "typeof", "void", "delete",
+  "await", "yield", "in", "of", "instanceof", "case", "do", "else", "var", "let", "const",
+  "function", "class", "new",
+]);
+
+/** Callees that take a value only as itself: they never read the object's properties, so passing
+ *  a global object to one of them doesn't let a computed access hide in it. */
+const VALUE_ONLY_CALLEES = new Set([
+  "String", "Boolean", "Number", "parseInt", "parseFloat", "isNaN", "isFinite",
+  "Object.is", "Array.isArray",
+]);
+
+/** A `(` while the escape scan walks the code: whether it opens a call (and the callee's name),
+ *  whether the current argument is an arrow function (whose body isn't a value passed to the
+ *  callee), and the brace depth and enclosing call it was opened in. */
+type EscapeFrame = { call: boolean; callee: string; arrow: boolean; braceDepth: number; owner: EscapeFrame | null; };
+
+/** The innermost call that contains `frame`. */
+function enclosingCall(frame: EscapeFrame | null): EscapeFrame | null {
+  for (let f = frame; f !== null; f = f.owner) if (f.call) return f;
+  return null;
+}
+
+/** True when a destructuring pattern with a computed key is initialized from a global object:
+ *  `const { [key]: v } = root` can read any property, so the object escapes. Casts and
+ *  parentheses around the global, and a type annotation after the pattern, are followed. */
+function computedDestructureEscapes(tokens: readonly EscapeToken[], text: string, names: ReadonlySet<string>): boolean {
+  const isPunct = (t: EscapeToken | undefined, p: string): boolean => t !== undefined && t.kind === "punct" && t.text === p;
+  for (let i = 0; i < tokens.length; i++) {
+    if (!isPunct(tokens[i], "}") && !isPunct(tokens[i], "]")) continue;
+    // The opening bracket of the pattern.
+    let depth = 0;
+    let open = -1;
+    for (let j = i; j >= 0; j--) {
+      const t = tokens[j];
+      if (t.kind !== "punct") continue;
+      if (t.text === "}" || t.text === "]") depth++;
+      else if (t.text === "{" || t.text === "[") { depth--; if (depth === 0) { open = j; break; } }
+    }
+    if (open < 0) continue;
+    let computed = false;
+    for (let j = open + 1; j < i; j++) if (isPunct(tokens[j], "[")) { computed = true; break; }
+    if (!computed) continue;
+    // `=`, or a type annotation then `=`.
+    let k = i + 1;
+    if (isPunct(tokens[k], ":")) {
+      let angle = 0, braces = 0, squares = 0, parens = 0;
+      for (k++; k < tokens.length; k++) {
+        const t = tokens[k];
+        if (t.kind !== "punct") continue;
+        if (t.text === "<") angle++;
+        else if (t.text === ">" && angle > 0) angle--;
+        else if (t.text === "{") braces++;
+        else if (t.text === "}") { if (braces === 0) break; braces--; }
+        else if (t.text === "[") squares++;
+        else if (t.text === "]") { if (squares === 0) break; squares--; }
+        else if (t.text === "(") parens++;
+        else if (t.text === ")") { if (parens === 0) break; parens--; }
+        else if (angle === 0 && braces === 0 && squares === 0 && parens === 0 && t.text === "=") break;
+      }
+    }
+    if (!isPunct(tokens[k], "=")) continue;
+    // The initializer: a global object itself, through parentheses and casts.
+    let m = k + 1;
+    while (isPunct(tokens[m], "(")) m++;
+    const source = tokens[m];
+    if (source === undefined || source.kind !== "id" || !names.has(source.text)) continue;
+    const after = skipCasts(text, source.end);
+    const ch = text.charAt(after);
+    if (ch === "." || ch === "[" || (ch === "?" && text.charAt(after + 1) === ".")) continue;
+    return true;
+  }
+  return false;
+}
+
+/** True when a global object escapes to code the name scan can't follow: it is passed as a call
+ *  argument (other than to a value-only callee), spread, iterated, returned, or destructured with
+ *  a computed key. Any of those can read a computed property, so the caller links every network
+ *  API. Text that can't be tokenized counts as an escape: it fails closed. */
+function globalEscapes(text: string, names: readonly string[]): boolean {
+  const tokens = scanTokens(text);
+  if (tokens === null) return true;
+  const globals = new Set<string>(names);
+  if (computedDestructureEscapes(tokens, text, globals)) return true;
+  const isPunct = (t: EscapeToken | undefined, p: string): boolean => t !== undefined && t.kind === "punct" && t.text === p;
+  let braceDepth = 0;
+  const frames: EscapeFrame[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.kind === "punct") {
+      if (t.text === "{") braceDepth++;
+      else if (t.text === "}") braceDepth = Math.max(0, braceDepth - 1);
+      else if (t.text === "(") {
+        const prev = tokens[i - 1];
+        let call = false;
+        let calleeAt = -1;
+        if (prev !== undefined) {
+          if (prev.kind === "id") {
+            call = !CALL_EXCLUDED_KEYWORDS.has(prev.text);
+            calleeAt = i - 1;
+          } else if (isPunct(prev, ")") || isPunct(prev, "]") || isPunct(prev, "?.")) {
+            call = true;
+          } else if (isPunct(prev, ">") || isPunct(prev, "!")) {
+            // A generic call (`f<T>(…)`) or a non-null assertion (`f!(…)`): the identifier
+            // before the `<` (or the `!`) is the callee.
+            let at = i - 2;
+            if (isPunct(prev, ">")) {
+              // Walk back over balanced angle brackets. A statement delimiter at the outer level
+              // means there is no generic here (`a > (b)` is a comparison, not a call).
+              let angle = 1;
+              for (; at >= 0; at--) {
+                if (isPunct(tokens[at], ">")) angle++;
+                else if (isPunct(tokens[at], "<")) { angle--; if (angle === 0) { at--; break; } }
+                else if (angle === 1 && (isPunct(tokens[at], ";") || isPunct(tokens[at], "{") || isPunct(tokens[at], "}") || isPunct(tokens[at], "="))) { at = -1; break; }
+              }
+            }
+            const name = tokens[at];
+            if (name !== undefined && name.kind === "id" && !CALL_EXCLUDED_KEYWORDS.has(name.text)) {
+              call = true;
+              calleeAt = at;
+            }
+          }
+        }
+        let callee = "";
+        if (call && calleeAt >= 0) {
+          const parts = [tokens[calleeAt].text];
+          let j = calleeAt - 1;
+          while (j >= 1 && (isPunct(tokens[j], ".") || isPunct(tokens[j], "?."))) {
+            const name = tokens[j - 1];
+            if (name === undefined || name.kind !== "id") break;
+            parts.unshift(name.text);
+            j -= 2;
+          }
+          callee = parts.join(".");
+        }
+        frames.push({ call, callee, arrow: false, braceDepth, owner: frames.length === 0 ? null : enclosingCall(frames[frames.length - 1]) });
+      } else if (t.text === ")") frames.pop();
+      else if (t.text === ",") { const top = frames[frames.length - 1]; if (top !== undefined) top.arrow = false; }
+      else if (t.text === "=>") { const top = frames[frames.length - 1]; if (top !== undefined) top.arrow = true; }
+      continue;
+    }
+    if (t.kind !== "id" || !globals.has(t.text)) continue;
+    // A property name after `.` is not the global object.
+    const prev = tokens[i - 1];
+    if (isPunct(prev, ".") || isPunct(prev, "?.")) continue;
+    // Spread, iteration, or a return: the object leaves this expression.
+    let j = i - 1;
+    while (j >= 0 && isPunct(tokens[j], "(")) j--;
+    const before = tokens[j];
+    if (before !== undefined && ((before.kind === "punct" && before.text === "...")
+      || (before.kind === "id" && (before.text === "of" || before.text === "in" || before.text === "return" || before.text === "yield")))) return true;
+    // A derived value is not the object itself.
+    const after = skipCasts(text, t.end);
+    const ch = text.charAt(after);
+    if (ch === "." || ch === "[" || (ch === "?" && text.charAt(after + 1) === ".")) continue;
+    // Passed as a call argument, unless the callee only takes the value as itself.
+    const frame = enclosingCall(frames.length === 0 ? null : frames[frames.length - 1]);
+    if (frame !== null && !frame.arrow && frame.braceDepth === braceDepth && !VALUE_ONLY_CALLEES.has(frame.callee)) return true;
+  }
+  return false;
+}
+
+/** Whether the program could reach a global in a way a name scan can't see: a computed property
+ *  access on a global object — followed through aliases, casts and parentheses (`(root as
+ *  any)[k]`, `(root)[k]`, `const root = (window as any)`) — a feature test with `in`, generated
+ *  code (`eval`, `Function`), or the object escaping to code the scan can't follow (passed to a
+ *  function, spread, iterated, returned, destructured with a computed key). A program it can't
+ *  tell about links every network API, so code that works in Chrome — where the APIs are always
+ *  present — never sees `undefined`. Exported for the test that builds one program of each shape. */
+export function programReachesGlobalsDynamically(srcDir: string): boolean {
+  const texts = programTexts(srcDir);
+  const names = [...GLOBAL_OBJECTS, ...globalAliasNames(texts)];
+  const escaped = names.map((name) => name.replace(/[$]/g, "\\$&")).join("|");
+  const generated = /\b(?:eval|Function)\s*\(/;
+  // A quoted name is the feature-detection form; the broad form (any identifier) is matched only
+  // in comment-free text, so a comment's prose ("in document order") is not a test. A computed
+  // read is looked for in the raw text: comment stripping can never hide one.
+  const quotedInTest = new RegExp(`["'][^"'\\n]*["']\\s+in\\s+(?:${escaped})\\b`);
+  const broadInTest = new RegExp(`\\bin\\s+(?:${escaped})\\b`);
+  for (const text of texts) {
+    if (generated.test(text) || quotedInTest.test(text) || broadInTest.test(withoutComments(text))) return true;
+    for (const name of names) if (readsComputed(text, name)) return true;
+    if (globalEscapes(text, names)) return true;
+  }
+  return false;
+}
+
+/** Whether a script creates an audio or video element, which loads its source through fetch (a
+ *  bundled clip has no other reader) and so links the network APIs even when it names none. */
+export function programCreatesMedia(srcDir: string): boolean {
+  const createsPatterns = [
+    // A literal tag: document.createElement("video"), React.createElement("video").
+    /\.createElement(?:NS)?\s*\([^)]*?["'`](?:audio|video)["'`]/,
+    // A tag in a variable or computed expression: fail closed, it may name a media element.
+    /\.createElement(?:NS)?\s*\(\s*(?!["'`])/,
+    // The JSX element itself, before the build's transform lowers it.
+    /<(?:audio|video)(?=[\s/>])/,
+    // A framework's own element call: jsx("video", …), h("audio", …), createElement("video", …).
+    /\b(?:jsx|jsxs|jsxDEV|h|createElement)\s*\(\s*["'`](?:audio|video)["'`]/,
+    // The page's audio constructor.
+    /\bnew\s+Audio\s*\(/,
+  ];
+  for (const text of programTexts(srcDir)) {
+    for (const creates of createsPatterns) if (creates.test(text)) return true;
+  }
+  return false;
+}
 
 /** What a scriptc run printed and how it ended. */
 export interface ScriptcResult {
@@ -2166,9 +3305,14 @@ export async function runScriptc(args: string[], env?: NodeJS.ProcessEnv,
 
 /** Links scriptc's contract types into a build directory, so generated code resolves them from
  *  native's own install. Replaces a link left by an earlier native install or checkout
- *  (existsSync is false for a dangling link). */
-export function linkScriptcTypes(buildDir: string): void {
+ *  (existsSync is false for a dangling link). `root` is the directory every path is checked
+ *  against: the build directory itself, or the cache directory a dev host is built in. */
+export function linkScriptcTypes(buildDir: string, root: string = buildDir): void {
   const typesLink = join(buildDir, "node_modules", "@scriptc", "types");
+  // The directory chain is made real first, before the link is read: a link planted at
+  // node_modules is replaced even when the types link it holds already names the SDK's own
+  // install, so nothing under the build directory keeps pointing outside it.
+  ensureBuildParent(root, typesLink);
   const typesTarget = installedPackage(ROOT, join("@scriptc", "types")) ?? join(ROOT, "node_modules", "@scriptc", "types");
   let current: string | null = null;
   try {
@@ -2181,10 +3325,19 @@ export function linkScriptcTypes(buildDir: string): void {
   const linkType: "dir" | "junction" = process.platform === "win32" ? "junction" : "dir";
   const sameTarget = current !== null && resolve(current) === resolve(typesTarget);
   if (!sameTarget) {
-    rmSync(typesLink, { force: true, recursive: true });
-    mkdirSync(dirname(typesLink), { recursive: true });
+    // The name it takes is cleared of anything already there, a link included, without following
+    // it.
+    removeBuildPath(root, typesLink);
     symlinkSync(typesTarget, typesLink, linkType);
   }
+}
+
+/** Makes the directory `file` goes into under `root`, one component at a time, so nothing the
+ *  build writes below it goes through a symbolic link. */
+function ensureBuildParent(root: string, file: string): void {
+  const rel = relative(resolve(root), resolve(dirname(file)));
+  if (rel === "") return;
+  ensureBuildSubdir(root, rel.split(sep).join("/"));
 }
 
 /** The boot module a dev build compiles: it mounts the page through the generated tables, which
@@ -2220,15 +3373,15 @@ interface HostObjectsPlan {
   note: string;
 }
 
-function hostObjectsPlan(buildDir: string): HostObjectsPlan {
-  const sources = hostSources(HOST);
+function hostObjectsPlan(buildDir: string, withPickers: boolean = true): HostObjectsPlan {
+  const sources = hostSources(HOST, process.platform, buildTarget(), withPickers);
   // The macOS host includes the compositor's shaders as a header this prepares: the metallib
   // the app carries, or the source it compiles when the build had no Metal toolchain.
   const shaders = buildingWindows() ? null : prepareMetalShaders(HOST, buildDir);
   const includeDirs = shaders === null ? [] : [buildDir];
   const objects = sources.map((source) => join(buildDir, basename(source).replace(/\.(m|c|cpp)$/, ".o")));
   const builds = sources.map((source, i) =>
-    i === 0
+    isPlatformSource(source, HOST, process.platform, buildTarget())
       ? hostCompileCommand(source, objects[i], process.platform, buildTarget(), includeDirs)
       : isCompositorBackend(source)
         ? hostCompositorCompileCommand(source, objects[i])
@@ -2253,8 +3406,8 @@ export function hostBuildKey(buildDir: string): string {
 /** Compiles the host objects into `buildDir` when the keyed ones aren't there, and writes the
  *  host's ffi.json beside them. `extraLibrary` is another object the link takes (the Windows app
  *  icon's resource). Answers the objects. */
-export function buildHostObjects(buildDir: string, extraLibrary: string | null = null): string[] {
-  const { sources, objects, builds, key, note } = hostObjectsPlan(buildDir);
+export function buildHostObjects(buildDir: string, extraLibrary: string | null = null, withPickers: boolean = true): string[] {
+  const { sources, objects, builds, key, note } = hostObjectsPlan(buildDir, withPickers);
   if (note !== "") {
     process.stderr.write(`native: ${note}; the app will compile the shaders when it starts\n`);
   }
@@ -2262,6 +3415,9 @@ export function buildHostObjects(buildDir: string, extraLibrary: string | null =
   if (!objects.every((obj) => existsSync(obj)) || !existsSync(keyFile) || readFileSync(keyFile, "utf8") !== key) {
     for (let i = 0; i < sources.length; i++) {
       const build = builds[i];
+      // What a link at the object's name would hold is cleared first, so the compiler writes a
+      // file of its own and never through it.
+      clearToolOutput(buildDir, objects[i]);
       // The compiler's own diagnostics are what says why a host didn't build, so they are
       // captured rather than inherited: a runner that loses a child's console still gets them.
       const cc = spawnSync(build.cc, build.args, { encoding: "utf8" });
@@ -2278,17 +3434,80 @@ export function buildHostObjects(buildDir: string, extraLibrary: string | null =
         process.stderr.write(said + "\n");
       }
     }
-    writeFileSync(keyFile, key);
+    writeBuildFile(buildDir, keyFile, key);
   }
   const manifest = JSON.parse(readFileSync(join(HOST, "ffi.json"), "utf8"));
+  // A build that can't open a picker doesn't name the dialog functions in its manifest: their
+  // host code isn't linked, and nothing in the program calls them.
+  if (!withPickers) {
+    manifest.functions = manifest.functions.filter((f: { name: string }) => !/^hostPick(Open|Save|Dir)$/.test(f.name));
+  }
   manifest.libraries = objects;
   if (extraLibrary !== null) manifest.libraries.push(extraLibrary);
   // A Windows build links the import library for the system's winsqlite3.dll beside the host's
   // own objects; there is no sqlite3 to link the way Linux and macOS link theirs.
   if (buildingWindows()) manifest.libraries.push(windowsSqliteImportLibrary(HOST, buildDir));
   applyHostLink(manifest);
-  writeFileSync(join(buildDir, "ffi.json"), JSON.stringify(manifest, null, 2));
+  writeBuildFile(buildDir, join(buildDir, "ffi.json"), JSON.stringify(manifest, null, 2));
   return objects;
+}
+
+/** The build's feature scan over the page, its scripts and handlers, and the sources the build
+ *  copied. Renderer sources and the runtime's own modules are never the page's code. */
+function scanBuildFeatures(built: AppBuild, srcOut: string, copied: Vendored): FeatureScan {
+  const runtimeDir = join(ROOT, "runtime");
+  const app: FeatureSource[] = [];
+  const deps: FeatureSource[] = [];
+  let unreadable = false;
+  const read = (path: string): string => {
+    try {
+      return readFileSync(path, "utf8");
+    } catch {
+      unreadable = true;
+      return "";
+    }
+  };
+  for (const original of copied.appFiles) {
+    if (below(original, runtimeDir)) continue;
+    const out = join(srcOut, relative(built.appDir, original));
+    app.push({ path: out, text: read(out) });
+  }
+  for (const [original, out] of copied.bySource) {
+    if (below(original, runtimeDir) || transparentRenderer(original)) continue;
+    deps.push({ path: out, text: read(out) });
+  }
+  let html = "";
+  try {
+    html = readFileSync(built.htmlPath, "utf8");
+  } catch {
+    unreadable = true;
+  }
+  return scanFeatures({
+    html,
+    handlers: built.app.handlers.map((h) => h.code),
+    scripts: built.app.scripts,
+    app,
+    deps,
+    pageTags: built.app.tables.tags,
+    unreadable,
+  });
+}
+
+/** Writes the generated canvas-features module the way `.element-set.json` is written (#1090): a
+ *  symbolic link or anything that isn't a regular file planted at the name is refused rather than
+ *  written through, and the text lands in a fresh temporary directory and is renamed into place,
+ *  so a hard link at the name is replaced instead of written through. A project can plant such an
+ *  entry at `.native/canvas-features.ts` before a cache-miss build; the build directory itself is
+ *  a real directory, so directory preparation leaves the entry alone. */
+function writeCanvasFeatures(buildDir: string, text: string): void {
+  const scratch = mkdtempSync(join(tmpdir(), "native-canvas-features-"));
+  try {
+    const temp = join(scratch, "canvas-features.ts");
+    writeFileSync(temp, text);
+    installRuntimeDataFile(temp, join(buildDir, "canvas-features.ts"), buildDir);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
 }
 
 /** Writes the build directory and runs scriptc. In a dev build the executable mounts the page
@@ -2300,14 +3519,16 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   info: AppInfo | null = null, progress?: BuildProgress, release: boolean = false): Promise<BuildResult> {
   const { appDir, app } = built;
   const t0 = performance.now();
-  const buildDir = join(appDir, ".native");
+  // The build directory is checked before the cache, the compiler or any write can reach it: a
+  // link planted at it would aim every later write at another directory.
+  const buildDir = prepareBuildDir(appDir);
   const srcOut = join(buildDir, "src");
   const wanted = outputPath(appDir, out);
   const paths = outputPaths(wanted, built.bundle !== null);
   const output = paths.executable;
   // Refuse a symlinked output/bundle path before the cache, the compiler or a move can write
   // through it. Cached and page-only builds reach installBundle too, which checks again.
-  assertSafeOutput(paths, output);
+  assertSafeOutput(paths, output, appDir);
   // The cache is consulted before anything in the build directory is touched: a hit means
   // none of it is written.
   const cache = BuildCache.open();
@@ -2322,18 +3543,20 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
         built.bundle === null ? hit.assets : built.bundle.files, app.title, info, release);
     }
   }
-  rmSync(srcOut, { recursive: true, force: true });
-  mkdirSync(srcOut, { recursive: true });
+  // The vendored sources are this build's own: a link left at the directory is unlinked itself,
+  // never followed, and a real directory is made in its place.
+  removeBuildPath(buildDir, srcOut);
+  ensureBuildSubdir(buildDir, "src");
 
   // The generated modules and the app's copied sources are ES modules whatever package the app
   // sits in; without this, an app inside a CommonJS package would have its build dir read as CommonJS.
-  writeFileSync(join(buildDir, "package.json"), '{ "type": "module" }\n');
+  writeBuildFile(buildDir, join(buildDir, "package.json"), '{ "type": "module" }\n');
   // A dev build's executable carries the tables it first mounts and reloads newer ones from the
   // dev data file. A release build's tables are data in the bundle instead (see
   // runtime/app/page.ts), so the page is not compiled into its executable at all: an edit to the
   // markup or styles rewrites that file and needs nothing compiled.
-  if (dev) writeFileSync(join(buildDir, "gen.ts"), app.genSource);
-  else rmSync(join(buildDir, "gen.ts"), { force: true });
+  if (dev) writeBuildFile(buildDir, join(buildDir, "gen.ts"), app.genSource);
+  else removeBuildPath(buildDir, join(buildDir, "gen.ts"));
   if (dev) writeDevData(appDir, app);
   linkScriptcTypes(buildDir);
   const boot = ["// Generated by native. Builds the DOM before any user module runs."];
@@ -2347,21 +3570,70 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
       "",
     );
   }
-  writeFileSync(join(buildDir, "boot.ts"), boot.join("\n"));
+  writeBuildFile(buildDir, join(buildDir, "boot.ts"), boot.join("\n"));
+
+  // The copied scripts are rewritten with DOM imports as they are copied,
+  // before the feature scan below has seen the module graph. Point them at a
+  // bootstrap features module that re-exports the real classes, so a script
+  // naming a canvas or WebGL class never imports one from dom.ts (which no
+  // longer re-exports them); the scan then rewrites this file in place.
+  writeCanvasFeatures(buildDir, [
+    "// Generated by native: replaced after the feature scan.",
+    `export { CanvasRenderingContext2D, ImageData } from ${JSON.stringify(importPath(buildDir, join(RUNTIME, "canvas.ts")))};`,
+    `export { WebGL2RenderingContext } from ${JSON.stringify(importPath(buildDir, join(RUNTIME, "webgl.ts")))};`,
+    "",
+  ].join("\n"));
+  setFeatureGlobalsFile(join(buildDir, "canvas-features.ts"));
 
   const copied = copySources(appDir, srcOut);
-  let jsxEntry: string | null = null;
-  if (copied.jsx) {
-    const jsx = jsxSettings(appDir, dev);
-    writeJsxTsconfig(buildDir, srcOut, jsx);
-    jsxEntry = installJsxRuntime(appDir, srcOut, copied, jsx);
-  } else if (!existsSync(join(appDir, "tsconfig.json"))) {
-    // scriptc reads the nearest tsconfig to the entry. Without one, every vendored dependency
-    // under .native/src/deps is a project source, so a package's shipped JavaScript is checked
-    // like the app's own; the file is what marks the entry as the project and the copies as
-    // dependencies. An app with its own tsconfig keeps it: it names settings this one can't.
-    writeProjectTsconfig(buildDir);
+  // The features the program can reach, written as the generated module the runtime imports as
+  // `@native/features` (see features.ts). It is written before the JSX runtime's shim so the
+  // scan reads only what the page's own sources reach.
+  const features = scanBuildFeatures(built, srcOut, copied);
+  writeBuildFile(buildDir, join(buildDir, FEATURES_FILE), featuresSource(features));
+  if (process.env["NATIVE_FEATURES"] === "1") {
+    console.error(`native: features file input ${features.fileInput ? "on" : "off"}, ` +
+      `drop files ${features.dropFiles ? "on" : "off"} (${features.complete ? "complete" : "incomplete"} element set, ${features.tags.length} tags)`);
   }
+
+  // A build that cannot reach a canvas compiles neither context
+  // implementation: the generated feature surface installs only the ones the
+  // page can use, and dom.ts never imports the modules directly.
+  const canvasSources = canvasFeatureSources(built.htmlPath, srcOut, app.handlers, app.scripts);
+  const canvasUse = canvasFeatureUse(canvasSources.html, canvasSources.code, canvasSources.complete);
+  writeCanvasFeatures(buildDir, [
+    "// Generated by native: the runtime features this build compiled in.",
+    `import { installCanvasFeatures } from ${JSON.stringify(importPath(buildDir, join(RUNTIME, "features.ts")))};`,
+    ...(canvasUse.two
+      ? [`import * as canvas from ${JSON.stringify(importPath(buildDir, join(RUNTIME, "canvas.ts")))};`]
+      : []),
+    ...(canvasUse.webgl
+      ? [`import * as webgl from ${JSON.stringify(importPath(buildDir, join(RUNTIME, "webgl.ts")))};`]
+      : []),
+    "installCanvasFeatures(",
+    canvasUse.two
+      ? "  { CanvasRenderingContext2D: canvas.CanvasRenderingContext2D, ImageData: canvas.ImageData, createContext: canvas.createContext },"
+      : "  null,",
+    canvasUse.webgl
+      ? "  { WebGL2RenderingContext: webgl.WebGL2RenderingContext, createWebGL2Context: webgl.createWebGL2Context },"
+      : "  null,",
+    ");",
+    // The page's scripts import these optional class globals from here. A
+    // re-export keeps the class as both a value and a type; a build that left
+    // the feature out declares a placeholder class so a script's type
+    // annotation still checks (such a script would have selected the feature).
+    canvasUse.two
+      ? `export { CanvasRenderingContext2D, ImageData } from ${JSON.stringify(importPath(buildDir, join(RUNTIME, "canvas.ts")))};`
+      : "export class CanvasRenderingContext2D {}\nexport class ImageData {}",
+    canvasUse.webgl
+      ? `export { WebGL2RenderingContext } from ${JSON.stringify(importPath(buildDir, join(RUNTIME, "webgl.ts")))};`
+      : "export class WebGL2RenderingContext {}",
+    "",
+  ].join("\n"));
+  setFeatureGlobalsFile(join(buildDir, "canvas-features.ts"));
+  const jsx = copied.jsx ? jsxSettings(appDir, dev) : null;
+  writeBuildTsconfig(buildDir, appDir, srcOut, jsx);
+  const jsxEntry = jsx === null ? null : installJsxRuntime(appDir, srcOut, copied, jsx);
   // The DOM names a vendored package's declarations use resolve to the runtime's classes and
   // types, the way a browser's lib.dom.d.ts resolves them in an ordinary web app. A JSX build
   // type-checks with .native/tsconfig.json, which carries the app's JSX settings and no lib, so
@@ -2372,10 +3644,10 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   // dom-globals.ts would; two declarations can't coexist (see declarationsLoadDomLib).
   const writeDomGlobals = !declarationsLoadDomLib(buildDir) && (copied.jsx || !appNamesDomLib(buildDir));
   if (writeDomGlobals) {
-    writeFileSync(join(buildDir, "dom-globals.ts"), domGlobalsFor(buildDir));
+    writeBuildFile(buildDir, join(buildDir, "dom-globals.ts"), domGlobalsFor(buildDir));
   } else {
     // A build of this app may have written it before the app named DOM in its tsconfig.
-    rmSync(join(buildDir, "dom-globals.ts"), { force: true });
+    removeBuildPath(buildDir, join(buildDir, "dom-globals.ts"));
   }
   // A page's classic scripts share one scope, as they share the global object in a browser: they
   // are written into one module in document order, and the page's handler attributes are attached
@@ -2399,7 +3671,7 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
       lines.push(h.code);
       lines.push("});");
     }
-    writeFileSync(out, withDomImports(lines.join("\n") + "\n", out, undefined, undefined,
+    writeBuildFile(buildDir, out, withDomImports(lines.join("\n") + "\n", out, undefined, undefined,
       { appDir, baseFile: built.htmlPath }));
     entryImports.push(`import ${JSON.stringify(importPath(buildDir, out))};`);
   }
@@ -2421,7 +3693,7 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
       continue;
     }
     const outFile = join(srcOut, `.inline-${inlineIndex++}.js`);
-    writeFileSync(outFile, withDomImports(s.text, outFile, false, true,
+    writeBuildFile(buildDir, outFile, withDomImports(s.text, outFile, false, true,
       { appDir, baseFile: built.htmlPath }));
     inlineFiles.push({ file: outFile, line: s.line });
     entryImports.push(`import ${JSON.stringify(importPath(buildDir, outFile))};`);
@@ -2444,10 +3716,30 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
       firstHandlerLine: app.handlers.length > 0 ? app.handlers[0].line : 1,
     });
   }
-  writeFileSync(join(buildDir, "entry.ts"), [
+  // A page with an audio or video element loads its source through the runtime's fetch, so such
+  // a page links the network APIs even when none of its scripts names one; without fetch there
+  // would be no file reader for a bundled clip. A program that could reach the APIs in a way the
+  // name scan can't see links them too, so code that works in Chrome never sees `undefined`.
+  const reflectsGlobals = programReachesGlobalsDynamically(srcOut);
+  const allNetwork = /<(?:audio|video)\b/i.test(readFileSync(built.htmlPath, "utf8"))
+    || programCreatesMedia(srcOut)
+    || reflectsGlobals;
+  writeBuildFile(buildDir, join(buildDir, "entry.ts"), [
     "// Generated by native.",
     // The web Worker members the runtime adds to the worker_threads class, for the page's types.
     `import ${JSON.stringify(importPath(buildDir, join(RUNTIME, "worker-types.ts")))};`,
+    // The feature decisions the runtime imports as `@native/features`.
+    `import "./${FEATURES_FILE}";`,
+    // The build's canvas and WebGL features, and every network API, load before the page mounts
+    // and before the app's modules run. A media element needs the network stack's file reader,
+    // and a program that could reach the APIs in a way the name scan can't see links them too, so
+    // code that works in Chrome never sees `undefined`.
+    `import "./canvas-features.ts";`,
+    ...(allNetwork ? [`import ${JSON.stringify(importPath(buildDir, join(RUNTIME, "net-all.ts")))};`] : []),
+    // A program that can reflect the global also finds a browser's own properties on it: the
+    // operations as data properties and the attributes as accessors. Only such a program imports
+    // this module; one that can't reflect links none of it.
+    ...(reflectsGlobals ? [`import ${JSON.stringify(importPath(buildDir, join(RUNTIME, "window-own.ts")))};`] : []),
     `import "./boot.ts";`,
     ...entryImports,
     `import { document } from ${JSON.stringify(importPath(buildDir, join(RUNTIME, "dom.ts")))};`,
@@ -2457,20 +3749,49 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
     "",
   ].join("\n"));
 
+  // The picker scan in compileApp sees the page's own scripts; a file input or picker can also
+  // live in a module the page imports. Scan the whole module graph here, failing closed: a module
+  // that can't be read as text counts as using the picker. Without this, an app whose helper
+  // module opens a picker misses the host object and the FFI declarations and fails to link.
+  const scanUsesPickers = (): boolean => {
+    const picker = /(\bfile\b|FileList|webkitdirectory|showPicker|pickFiles|pickSave|pickDirectory|showOpenFilePicker|showSaveFilePicker|showDirectoryPicker|FileSystem(File|Directory|WritableFile)?Handle|getAsFileSystemHandle|createWritable|\bdownload\b)/;
+    const reads = (file: string): boolean => {
+      try {
+        const text = readFileSync(file, "utf8");
+        // A module with a NUL isn't source this compiler could have read: treat it as a match
+        // rather than skipping it.
+        if (text.indexOf("\u0000") >= 0) return true;
+        return picker.test(text);
+      } catch {
+        return true;
+      }
+    };
+    for (const source of copied.bySource.keys()) if (reads(source)) return true;
+    for (const file of copied.appFiles) if (reads(file)) return true;
+    return false;
+  };
+  const needsPickers = app.usesPickers || scanUsesPickers();
+
   // Native host: the objects cached per build directory, and the ffi manifest beside them. A
   // Windows app's icon is a resource of the executable, so it is compiled into an object first
   // and linked with the host's objects.
   progress?.phase("host");
   const iconObject = buildingWindows() && info !== null && info.icon !== null && info.icon.type === "image/png"
     ? windowsIconObject(buildDir, info.icon.source) : null;
-  buildHostObjects(buildDir, iconObject);
+  buildHostObjects(buildDir, iconObject, needsPickers);
 
   // The program is written; only the page's tables are missing from it, since a release build
   // carries them as data. A build whose program is byte for byte the one the executable at this
   // path was built from has nothing for scriptc to do: it writes the new tables and the app's
   // files beside the executable it already has.
   const files = programManifest(buildDir);
-  const identity = programIdentity({ appDir, out: wanted, dev, packaged: info !== null, root: ROOT, input: built.htmlPath }, files);
+  // The feature decisions are part of the program: a page edit that turns one on or off must
+  // compile a new executable even when no copied module changed.
+  const featuresDigest = hashText(JSON.stringify({ fileInput: features.fileInput, dropFiles: features.dropFiles }));
+  // The element interfaces this program can construct: the page's tags plus every tag its
+  // sources name, complete only when no source can name one at run time (element-set.ts).
+  const elementSet = recordElementSet(buildDir, app.tables.tags);
+  const identity = programIdentity({ appDir, out: wanted, dev, packaged: info !== null, root: ROOT, input: built.htmlPath, features: featuresDigest }, files);
   // NATIVE_NO_CACHE turns off the whole cache: the build cache above, and the record a release
   // build keeps of the program its executable compiles. With the cache off, an unchanged program
   // still runs scriptc — a compiler swap must never be answered from a record that cannot see it.
@@ -2480,24 +3801,39 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
     if (record !== null && existing !== null && record.program === identity &&
         record.size === existing.size && record.mtimeMs === existing.mtimeMs) {
       progress?.phase("packaging");
-      const assets = installBundle(paths, output, app.title, built.bundle === null ? [] : built.bundle.files, info);
-      writePageData(paths.resources, app);
+      // This path reuses the executable and never reaches the pre-compile cleanup, so it removes
+      // a scratch directory an earlier build left at this output's name itself. Packaging no
+      // longer sweeps, so this is the page-only path's explicit stale-scratch cleanup.
+      removeStaleScratch(output, appDir);
+      const assets = installBundle(paths, output, app.title, built.bundle === null ? [] : built.bundle.files, info, appDir);
+      writePageData(paths.resources, app, paths.bundle ?? dirname(output));
+      // A page-only build writes the fact too, so it never describes the previous compile.
+      recordElementSet(buildDir, app.tables.tags);
       packageRelease(paths, info, release);
       writeManifest(appDir, files);
+      // Signing a macOS build is part of publishing it and changes the executable's mtime. The
+      // record names the file the next build looks for, so it is written again here: a stale one
+      // sends every later page edit through a full compile. The compile time it carries stays.
+      const published = statSync(output);
+      writeBuildRecord(appDir, output, { program: identity, size: published.size, mtimeMs: published.mtimeMs });
       const nativeMs = built.frontEndMs + (performance.now() - t0);
       progress?.finish();
-      report(paths.bundle ?? output, existing.size, summaryOf(app), nativeMs, "skipped", assets);
+      report(paths.bundle ?? output, published.size, summaryOf(app), nativeMs, "skipped", assets);
       return { output, resources: paths.resources, assets, nativeMs, scriptcMs: 0, cached: false, app };
     }
   }
 
-  ensureOutputDir(output);
+  const parent = ensureOutputDir(appDir, output);
   const t1 = performance.now();
   // Compile into this output's own scratch directory. scriptc writes its private files beside
   // whatever output it is given; keeping them under one directory per output means the published
   // directory never sees them, and a concurrent build of another output in the same directory is
   // never disturbed.
-  const scratchDir = prepareScratchDir(output);
+  const scratch = prepareScratchDir(output, appDir);
+  const scratchDir = scratch.dir;
+  // The two directories this build owns, recorded here and never shared with another invocation:
+  // a cleanup or publish below compares a directory only against what this build observed.
+  const ownership: ScratchOwnership = { parent, scratch: scratch.identity };
   const stagedOutput = join(scratchDir, basename(output));
   const scArgs = ["build", join(buildDir, "entry.ts"), "--ffi", join(buildDir, "ffi.json")];
   // The compiler keeps its LLVM IR beside the output by default. A build needs the executable,
@@ -2509,6 +3845,12 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   // false whatever the build is, so every app ships the development build — larger, and slower to
   // start — and React's development build fails at run time on scriptc 0.4.15.
   scArgs.push("--define", nodeEnvDefine(dev));
+  // Every app program carries the SDK runtime, whose API boundaries take untyped values by design
+  // (a sequence<>, an attribute of any type, an event's init dictionary). scriptc's advisory that
+  // likely-hot functions use untyped values therefore names the runtime in every app build, which
+  // the app's author cannot act on; `scriptc coverage --explain-dynamic` still lists those
+  // functions for us.
+  scArgs.push("--no-dynamic-tier-warning");
   // A dev build compiles at -O0 with scriptc's cached object shards: faster to rebuild, and it
   // leaves breakpoints in the executable. A release build ships without the symbol and debug
   // tables the linker keeps by default, which no app needs at run time: they are a tenth of a
@@ -2546,7 +3888,7 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
       ? await runScriptc(scArgs, scEnv)
       : await runScriptc(scArgs, { ...scEnv, SCRIPTC_TIMING: "1" }, (event) => progress.scriptc(event.phase));
   } catch (error) {
-    removeOwnScratch(output);
+    removeOwnedScratch(output, appDir, ownership);
     throw error;
   }
   // Point diagnostics in copied sources back at the originals, on their original lines.
@@ -2600,22 +3942,37 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
     const listenerHint = /variadic function values stored as/.test(printed)
       ? " (a function passed to addEventListener must name its event parameter; see compiler-limitations.md)"
       : "";
-    removeOwnScratch(output);
+    removeOwnedScratch(output, appDir, ownership);
     die(`scriptc build failed: ${how}` + (first === "" ? "" : " — " + first + listenerHint));
   }
 
   // The compiler wrote the executable (and any runtime data file) into this output's scratch
-  // directory. Publish exactly those, then drop the scratch; nothing of another build is touched.
+  // directory. Check the output paths again before publishing through them, and keep the data
+  // files until the bundle exists, then drop the scratch; nothing of another build is touched.
+  let runtimeData: string | null = null;
   try {
-    installStagedBuild(stagedOutput, output);
+    revalidateOutput(paths, output, appDir, ownership.parent);
+    runtimeData = installStagedBuild(stagedOutput, output, appDir, ownership);
   } finally {
-    removeOwnScratch(output);
+    // The scratch is removed only while the output's directory and the scratch still carry the
+    // identities this build recorded for them, and after checking the names above it again: a
+    // link, or a real directory that replaced either one while the compiler ran, is not this
+    // build's to remove.
+    removeOwnedScratch(output, appDir, ownership);
   }
+  const runtimeDataNames = runtimeData === null ? [] : readdirSync(runtimeData);
 
   // The app's own files, the page's tables, and the macOS wrapper that makes them a Finder app.
   progress?.phase("packaging");
-  const assets = installBundle(paths, output, app.title, built.bundle === null ? [] : built.bundle.files, info);
-  if (paths.resources !== "") writePageData(paths.resources, app);
+  const assets = installBundle(paths, output, app.title, built.bundle === null ? [] : built.bundle.files, info, appDir);
+  if (paths.resources !== "") writePageData(paths.resources, app, paths.bundle ?? dirname(output));
+  if (runtimeData !== null) {
+    try {
+      installRuntimeData(runtimeData, paths);
+    } finally {
+      rmSync(runtimeData, { recursive: true, force: true });
+    }
+  }
   // A release build is signed after everything the bundle holds is in place.
   packageRelease(paths, info, release);
 
@@ -2628,7 +3985,7 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   const scriptcMs = t2 - t1;
   // Remember the program this executable compiles, so an edit to the page alone can keep it, and
   // how long scriptc took, so the next build's progress can estimate where it is.
-  if (!dev) writeBuildRecord(appDir, output, { program: identity, size, mtimeMs: written.mtimeMs, scriptcMs });
+  if (!dev) writeBuildRecord(appDir, output, { program: identity, size, mtimeMs: written.mtimeMs, scriptcMs, data: runtimeDataNames });
   // Store the executable, its tables and everything needed to answer the same build without
   // scriptc, keyed by every module that went into it.
   if (cache !== null) {
@@ -2647,6 +4004,7 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
       files,
       assets: built.bundle === null ? [] : built.bundle.files,
       title: app.title,
+      elementSet,
     });
     writeManifest(appDir, files);
   }
@@ -2674,6 +4032,9 @@ export async function build(input: string, out: string | null, dev: boolean = fa
   const t0 = performance.now();
   const htmlPath = htmlPathOf(input);
   const appDir = dirname(htmlPath);
+  // Checked before the cache can answer: a link planted at the build directory is refused, never
+  // written through, whatever the build was about to do.
+  prepareBuildDir(appDir);
   const wanted = outputPath(appDir, out);
   const paths = outputPaths(wanted, !dev);
   const info = appInfoFor(htmlPath, !dev);

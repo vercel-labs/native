@@ -1,6 +1,6 @@
-# The post-merge tier for canary: every check, all unit tests, a smoke sample of every WPT
-# directory, and every example on Linux and macOS. A passing run moves the green-canary tag, which
-# is the only promotion source for next.
+# The post-merge tier for canary: every check, all unit tests, a smoke sample of every default WPT
+# directory (the extended html areas are the weekly full run's), and every example on Linux and
+# macOS. A passing run moves the green-canary tag, which is the only promotion source for next.
 #
 # It runs only on the canary branch. Until that branch exists the workflow is inert; a manual run
 # on any other ref skips every job.
@@ -15,8 +15,18 @@ permissions:
   contents: read
   actions: read
 
+# One validation at a time, and never a running one killed by the next push: without
+# cancel-in-progress GitHub keeps the running run and only the latest pending one, so a merge
+# that lands mid-run waits its turn and the run before it still reports. The group is scoped to
+# the ref so a manual dispatch from another branch can never displace canary's pending run.
+#
+# The run history is why this matters: run 48479678196 (6d98d6e1) held the group for 3h13m, and
+# every push in that window (48483716994, 48487835246, 48488047459, 48489256390, 48491592086,
+# 48491665698, 48496152682) queued and was replaced by the latest before it could start — with
+# cancel-in-progress: true they would have killed the running validation instead, and none of the
+# merged fixes would have had a completed lane. A test (ci-canary-concurrency.ts) pins this.
 concurrency:
-  group: ci-canary
+  group: ci-canary-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -39,8 +49,37 @@ jobs:
             build-essential clang lld pkg-config \
             libcairo2-dev libfreetype-dev libfontconfig-dev libharfbuzz-dev \
             libpng-dev libjpeg-dev libgif-dev libdbus-1-dev libasound2-dev \
-            libegl-dev libgl-dev libgl1-mesa-dri libsqlite3-dev fonts-dejavu-core
+            libegl-dev libgl-dev libgl1-mesa-dri libsqlite3-dev fonts-dejavu-core \
+            libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers
           sudo apt-get clean
+      - name: Check the committed shader headers
+        # The compositor's one Slang source is compiled offline into the committed MSL, SPIR-V and
+        # DXIL headers. This recompiles it with the pinned tools, validates the SPIR-V
+        # (spirv-val + std430 offsets against gpu_types.h) and the committed DXIL (dxv), and fails
+        # when a source edit was not regenerated. The tools are build-time only: no user ships them.
+        run: |
+          set -euo pipefail
+          # SPIR-V Tools is pinned rather than taken from the runner's apt: spirv-opt's output
+          # must match the committed module byte for byte, and the distro package differs.
+          curl -L -sS -o "$RUNNER_TEMP/spirv-tools.deb" \
+            http://archive.ubuntu.com/ubuntu/pool/universe/s/spirv-tools/spirv-tools_2026.1-1_amd64.deb
+          echo "24e972ed4f2e92ada6f64b32ff40550fda02038385656736af871ca3dcb2b867  $RUNNER_TEMP/spirv-tools.deb" | sha256sum -c -
+          dpkg-deb -x "$RUNNER_TEMP/spirv-tools.deb" "$RUNNER_TEMP/spirv"
+          curl -L -sS -o "$RUNNER_TEMP/slang.tar.gz" \
+            https://github.com/shader-slang/slang/releases/download/v2026.23.1/slang-2026.23.1-linux-x86_64-glibc-2.28.tar.gz
+          echo "1027518f8cb6930142f5dd6323bb22151c6cf0faa24dd0cd83c80f3ee8522f42  $RUNNER_TEMP/slang.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/slang.tar.gz" -C "$RUNNER_TEMP"
+          curl -L -sS -o "$RUNNER_TEMP/dxc.tar.gz" \
+            https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/linux_dxc_2026_11_25.x86_x64.tar.gz
+          echo "71ee050836a94a9086dd8dfae37c7aa82e7bec55743f4601c3c38d6fb648f005  $RUNNER_TEMP/dxc.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/dxc"
+          tar -xzf "$RUNNER_TEMP/dxc.tar.gz" -C "$RUNNER_TEMP/dxc"
+          node scripts/compile-shaders.ts --check \
+            --slangc "$RUNNER_TEMP/bin/slangc" \
+            --spirv-opt "$RUNNER_TEMP/spirv/usr/bin/spirv-opt" \
+            --spirv-val "$RUNNER_TEMP/spirv/usr/bin/spirv-val" \
+            --dxc-path "$RUNNER_TEMP/dxc/lib" \
+            --dxv "$RUNNER_TEMP/dxc/bin/dxv"
       - run: pnpm install --frozen-lockfile
       - run: node packages/cli/scripts/example-coverage.ts
       - run: pnpm turbo run typecheck
@@ -52,11 +91,36 @@ jobs:
         working-directory: packages/cli
         run: node tests/suite.ts --fast
 
-  canary-unit-tests:
+  plan:
     if: github.ref == 'refs/heads/canary'
     runs-on: ubuntu-24.04
-    # A cold shard compiles the runtime and its tests; eight shards and a three-hour cap keep the
-    # full suite inside one run.
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      unit_matrix: ${{ steps.plan.outputs.unit_matrix }}
+      unit_shards: ${{ steps.plan.outputs.unit_shards }}
+      wpt_smoke: ${{ steps.plan.outputs.wpt_smoke }}
+      wpt_shards: ${{ steps.plan.outputs.wpt_shards }}
+      wpt_matrix: ${{ steps.plan.outputs.wpt_matrix }}
+      wpt_dirs: ${{ steps.plan.outputs.wpt_dirs }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      # The unit shards are balanced by each test's recorded duration and the smoke sample is
+      # sized to the run budget; plan-canary.mjs holds the numbers.
+      - name: Plan the shards
+        id: plan
+        run: node scripts/ci/plan-canary.mjs --github-output "$GITHUB_OUTPUT"
+
+  canary-unit-tests:
+    if: github.ref == 'refs/heads/canary'
+    needs: plan
+    runs-on: ubuntu-24.04
+    # A cold shard compiles the runtime and its tests. plan-canary.mjs gives each shard ~90
+    # minutes of tests, so the three-hour cap is headroom rather than the target.
     timeout-minutes: 180
     permissions:
       contents: read
@@ -64,7 +128,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        shard: ${{ fromJSON(needs.plan.outputs.unit_matrix) }}
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -93,20 +157,22 @@ jobs:
           path: ${{ runner.temp }}/scriptc-cache
           key: scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}
           restore-keys: |
-            scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-
+            scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}-
       - name: Run this shard of the unit tests
         working-directory: packages/cli
         env:
           NATIVE_TEST_DEV: "1"
           SCRIPTC_CACHE_DIR: ${{ runner.temp }}/scriptc-cache
           SCRIPTC_LANES: "4"
-          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
-        run: node tests/scratch.ts node tests/suite.ts --shard "$SHARD"
+          SHARD: ${{ matrix.shard.shard }}/${{ needs.plan.outputs.unit_shards }}
+        # The shard's own file list: the planner balanced it by duration, which --shard's
+        # round-robin split does not.
+        run: node tests/scratch.ts node tests/suite.ts ${{ matrix.shard.tests }}
       # Save the objects the tests just compiled, before a later step can fail or time out.
       # Only a push to canary in this repository writes the cache; a pull request only restores.
       - name: Save the compiler's object cache
         if: >-
-          always() && matrix.shard == 1 && github.event_name == 'push' &&
+          always() && matrix.shard.shard == 1 && github.event_name == 'push' &&
           github.ref == 'refs/heads/canary' && github.repository == 'vercel-labs/native' &&
           steps.scriptc-cache.outputs.cache-hit != 'true'
         continue-on-error: true
@@ -117,17 +183,18 @@ jobs:
 
   canary-wpt-smoke:
     if: github.ref == 'refs/heads/canary'
+    needs: plan
     runs-on: ubuntu-24.04
-    # The smoke sample covers every directory: eight shards and a three-hour cap let the cold
-    # first run finish and save its objects.
-    timeout-minutes: 180
+    # The smoke sample covers every default directory in about nine shards of ~45 minutes; the
+    # nightly run adds the extended html areas and takes the full set with the same sharding.
+    timeout-minutes: 120
     permissions:
       contents: read
       actions: write
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        shard: ${{ fromJSON(needs.plan.outputs.wpt_matrix) }}
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -165,7 +232,7 @@ jobs:
           path: ${{ runner.temp }}/scriptc-cache
           key: scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}
           restore-keys: |
-            scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-
+            scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}-
       - name: Fetch the latest WPT baselines
         env:
           GH_TOKEN: ${{ github.token }}
@@ -180,7 +247,7 @@ jobs:
       # first and save their objects: a later timeout in the full sample still keeps the cache
       # that makes the next run, and a pull request, warm.
       - name: Build a few pages to warm the object cache
-        if: matrix.shard == 1
+        if: matrix.shard.shard == 1
         continue-on-error: true
         working-directory: packages/cli
         env:
@@ -193,7 +260,7 @@ jobs:
       # Only a push to canary in this repository writes the cache; a pull request only restores.
       - name: Save the compiler's object cache
         if: >-
-          always() && matrix.shard == 1 && github.event_name == 'push' &&
+          always() && matrix.shard.shard == 1 && github.event_name == 'push' &&
           github.ref == 'refs/heads/canary' && github.repository == 'vercel-labs/native' &&
           steps.scriptc-cache.outputs.cache-hit != 'true'
         continue-on-error: true
@@ -206,28 +273,89 @@ jobs:
         env:
           SCRIPTC_CACHE_DIR: ${{ runner.temp }}/scriptc-cache
           SCRIPTC_LANES: "4"
-          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+          SHARD: ${{ matrix.shard.shard }}/${{ needs.plan.outputs.wpt_shards }}
+          SMOKE: ${{ needs.plan.outputs.wpt_smoke }}
+          WPT_DIRS: ${{ needs.plan.outputs.wpt_dirs }}
         run: |
-          node compiler/cli.ts wpt run --smoke 0.2 --shard "$SHARD" \
-            --batch 10 --jobs 2 --out "$RUNNER_TEMP/wpt-${{ matrix.shard }}.json"
+          args=($WPT_DIRS --shard "$SHARD" --batch 10 --jobs 2)
+          [ -n "$SMOKE" ] && args+=(--smoke "$SMOKE")
+          node compiler/cli.ts wpt run "${args[@]}" --out "$RUNNER_TEMP/wpt-${{ matrix.shard.shard }}.json"
       - name: Check the WPT result
         working-directory: packages/cli
         env:
           NATIVE_BASELINE: ${{ runner.temp }}/wpt-baseline/wpt-results-linux.json
         run: |
           baseline=()
-          [ -f "$NATIVE_BASELINE" ] && baseline+=(--native-baseline "$NATIVE_BASELINE")
+          # `next` has no ci-next run until it is promoted from a green canary, so the artifact can
+          # be missing. The results the repository carries at this commit are the baseline then, so
+          # an error the baseline already knows stays known instead of failing the shard as new.
+          if [ -f "$NATIVE_BASELINE" ]; then
+            echo "wpt baseline: ci-next artifact $NATIVE_BASELINE"
+            baseline+=(--native-baseline "$NATIVE_BASELINE")
+          else
+            # The committed results are the macOS run: their failures are known here, but their
+            # passes are not authoritative for a Linux run, so the gate reads them as the base
+            # branch's known non-pass rows rather than as the native baseline. A page macOS passes
+            # and this run skips is a platform difference, not a lost pass.
+            echo "wpt baseline: committed packages/cli/wpt/results.json on canary (no ci-next artifact on next)"
+            baseline+=(--base-ref canary)
+          fi
           CHROME_BASELINE=$(ls "$RUNNER_TEMP"/wpt-baseline/wpt-chrome-baseline*.json 2>/dev/null | head -1 || true)
           [ -n "$CHROME_BASELINE" ] && baseline+=(--chrome-baseline "$CHROME_BASELINE")
-          node ../../scripts/ci/wpt-gate.mjs --results "$RUNNER_TEMP/wpt-${{ matrix.shard }}.json" \
+          node ../../scripts/ci/wpt-gate.mjs --results "$RUNNER_TEMP/wpt-${{ matrix.shard.shard }}.json" \
             "${baseline[@]}" --summary "$GITHUB_STEP_SUMMARY"
       - name: Save the WPT checkout
-        if: matrix.shard == 1 && steps.wpt-cache.outputs.cache-hit != 'true'
+        if: matrix.shard.shard == 1 && steps.wpt-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/native/wpt
           key: ${{ steps.wpt-cache.outputs.cache-primary-key }}
+
+  canary-macos-canvas:
+    if: github.ref == 'refs/heads/canary'
+    runs-on: macos-15
+    # The two canvas suites: the example's pixels and the GPU canvas tier's parity with Chrome.
+    # They run on the windowed host, which is the one that draws a canvas at a window's scale.
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Read the compiler version
+        id: scriptc
+        working-directory: packages/cli
+        run: echo "version=$(node -p 'require("./node_modules/scriptc/package.json").version')" >> "$GITHUB_OUTPUT"
+      - name: Restore the compiler's object cache
+        id: scriptc-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/scriptc-cache
+          key: >-
+            scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{
+            hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}
+          restore-keys: |
+            scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}-
+      - name: Check the canvas pixels
+        working-directory: packages/cli
+        env:
+          SCRIPTC_CACHE_DIR: ${{ runner.temp }}/scriptc-cache
+          SCRIPTC_LANES: "3"
+        run: node tests/scratch.ts node tests/suite.ts canvas canvas-gpu-parity
+      - name: Save the compiler's object cache
+        if: steps.scriptc-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/scriptc-cache
+          key: ${{ steps.scriptc-cache.outputs.cache-primary-key }}
 
   canary-linux-examples:
     if: github.ref == 'refs/heads/canary'
@@ -286,7 +414,7 @@ jobs:
           path: ${{ runner.temp }}/scriptc-cache
           key: scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}
           restore-keys: |
-            scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-
+            scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}-
       - name: Build and run this shard's examples
         working-directory: packages/cli
         env:
@@ -348,7 +476,7 @@ jobs:
           path: ${{ runner.temp }}/scriptc-cache
           key: scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}
           restore-keys: |
-            scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-
+            scriptc-${{ runner.os }}-${{ runner.arch }}-${{ steps.scriptc.outputs.version }}-${{ hashFiles('packages/cli/runtime/**', 'packages/cli/shared/**') }}-
       - name: Build and run this shard's examples
         working-directory: packages/cli
         env:
@@ -390,7 +518,7 @@ jobs:
 
   canary-summary:
     if: always() && github.ref == 'refs/heads/canary'
-    needs: [checks, canary-unit-tests, canary-wpt-smoke, canary-linux-examples, canary-macos-examples]
+    needs: [checks, canary-unit-tests, canary-wpt-smoke, canary-linux-examples, canary-macos-examples, canary-macos-canvas]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -401,6 +529,7 @@ jobs:
           WPT: ${{ needs.canary-wpt-smoke.result }}
           LINUX: ${{ needs.canary-linux-examples.result }}
           MACOS: ${{ needs.canary-macos-examples.result }}
+          MACOS_CANVAS: ${{ needs.canary-macos-canvas.result }}
         run: |
           {
             echo "## canary"
@@ -412,6 +541,7 @@ jobs:
             echo "| wpt smoke | $WPT |"
             echo "| linux examples | $LINUX |"
             echo "| macOS examples | $MACOS |"
+            echo "| macOS canvas | $MACOS_CANVAS |"
           } >> "$GITHUB_STEP_SUMMARY"
 
   green-canary:
@@ -419,8 +549,8 @@ jobs:
       github.event_name == 'push' && github.ref == 'refs/heads/canary' &&
       needs.checks.result == 'success' && needs.canary-unit-tests.result == 'success' &&
       needs.canary-wpt-smoke.result == 'success' && needs.canary-linux-examples.result == 'success' &&
-      needs.canary-macos-examples.result == 'success'
-    needs: [checks, canary-unit-tests, canary-wpt-smoke, canary-linux-examples, canary-macos-examples]
+      needs.canary-macos-examples.result == 'success' && needs.canary-macos-canvas.result == 'success'
+    needs: [checks, canary-unit-tests, canary-wpt-smoke, canary-linux-examples, canary-macos-examples, canary-macos-canvas]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     concurrency:
