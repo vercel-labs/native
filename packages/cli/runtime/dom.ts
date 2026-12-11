@@ -1275,12 +1275,15 @@ function elementHasClasses(el: Element, arg: string, fold: boolean): boolean {
 export class DOMTokenList {
   get [Symbol.toStringTag](): string { return "DOMTokenList"; }
   private names: string[] = [];
+  /** The lookups of a long list, built on first use and dropped by every change. */
+  private nameSet: Set<string> | null = null;
   /** The element the list belongs to, so a change can tell whether it is in the document yet. */
   owner: Element | null = null;
 
   /** A class change moves the cascade of the page the element is in; a detached element has no
    *  styled box yet — insertion works its subtree's style out then — so it asks for nothing. */
   private changed(): void {
+    this.nameSet = null;
     if (this.owner === null) invalidateStyle();
     else if (this.owner.isConnected) invalidateStyleOf(this.owner);
     // An element created by script keeps the rules it matched when it was made. A class it gains
@@ -1369,6 +1372,24 @@ export class DOMTokenList {
   contains(token: string): boolean {
     this.valid(token, "contains");
     return this.names.indexOf(token) >= 0;
+  }
+  /**
+   * Whether the list carries a token, without the spec validation `contains()` runs. The style
+   * engine asks this of every class a selector names, and a selector's class never holds the
+   * characters the validation refuses. A long list (a utility-framework element) gets a Set after
+   * the first lookup, cleared whenever the list changes.
+   */
+  hasRaw(token: string): boolean {
+    const names = this.names;
+    if (names.length > 6) {
+      let set = this.nameSet;
+      if (set === null) {
+        set = new Set<string>(names);
+        this.nameSet = set;
+      }
+      return set.has(token);
+    }
+    return names.indexOf(token) >= 0;
   }
   /**
    * Turns a token on or off and reports the state it ends in. A `force` argument makes the call
