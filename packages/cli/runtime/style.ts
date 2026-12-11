@@ -11,7 +11,7 @@ import type { CounterStyleSpec, StyleLookup } from "../shared/css/counter-styles
 import { firstLetterLength } from "../shared/css/first-letter.ts";
 import { contentText } from "../shared/css/content.ts";
 import type { CounterLookup } from "../shared/css/content.ts";
-import { COMB_ADJACENT, COMB_CHILD, COMB_DESCENDANT, COMB_GENERAL } from "../shared/css/types.ts";
+import { COMB_ADJACENT, COMB_CHILD, COMB_DESCENDANT, COMB_GENERAL, genericFamily } from "../shared/css/types.ts";
 import type { ChainLink, Compound, ContentContext, Decl, Selector } from "../shared/css/types.ts";
 import { compoundStates, parseSelector, splitTopLevel, tagMatches } from "../shared/css/selectors.ts";
 import { compileValue } from "../shared/css/declarations.ts";
@@ -510,6 +510,12 @@ function parsedHas(body: string): Selector[] | null {
   return v;
 }
 
+/** A node a :has() walk visits: a DOM element, never a box the style pass generates (::before,
+ *  ::backdrop and the like live among their owner's kids but are not its children). */
+function domElement(n: Node): boolean {
+  return n.isElementNode && n.pseudoKind === P.PE_NONE;
+}
+
 /** Does the element have a relative match for one of the compound's :has() arguments? */
 function hasApplies(el: Element, list: readonly string[]): boolean {
   for (const raw of list) {
@@ -551,15 +557,15 @@ function hasOne(anchor: Element, comb: number, body: string, onSubject: boolean 
       return false;
     }
     if (comb === COMB_CHILD) {
-      for (const k of anchor.kids) if (k instanceof Element && at(k)) return true;
+      for (const k of anchor.kids) if (domElement(k) && at(k as Element)) return true;
       return false;
     }
     let found = false;
     const walk = (n: Node): void => {
       if (found) return;
       for (const k of n.kids) {
-        if (!(k instanceof Element)) continue;
-        if (at(k)) { found = true; return; }
+        if (!domElement(k)) continue;
+        if (at(k as Element)) { found = true; return; }
         walk(k);
       }
     };
@@ -591,19 +597,19 @@ function hasOne(anchor: Element, comb: number, body: string, onSubject: boolean 
   let found = false;
   const walk = (n: Node): void => {
     if (found) return;
-    if (n instanceof Element) {
-      if (tryAt(n)) { found = true; return; }
+    if (n.isElementNode && (n as Element).pseudoKind === P.PE_NONE) {
+      if (tryAt(n as Element)) { found = true; return; }
       for (const kid of n.kids) walk(kid);
     }
   };
-  for (const kid of anchor.kids) walk(kid);
+  for (const kid of anchor.kids) if (domElement(kid)) walk(kid);
   return found;
 }
 
 /** Whether `el` or anything below it matches `f`. */
 function subtreeMatches(el: Element, f: (c: Element) => boolean): boolean {
   if (f(el)) return true;
-  for (const kid of el.kids) if (kid instanceof Element && subtreeMatches(kid, f)) return true;
+  for (const kid of el.kids) if (domElement(kid) && subtreeMatches(kid as Element, f)) return true;
   return false;
 }
 
@@ -1582,6 +1588,7 @@ export function appendedSubtreeStylesAlone(): boolean {
   for (let r = 0; ok && r < tables.chainHas.length; r++) {
     for (const l of tables.chainHas[r]) if (l.length > 0) ok = false;
   }
+  if (ok && ofFilterMentions(":has(")) ok = false;
   for (let r = 0; ok && r < tables.rulePseudo.length; r++) {
     const p = tables.rulePseudo[r];
     if (p === P.PE_SCROLL_MARKER || p === P.PE_SCROLL_MARKER_GROUP || p === P.PE_TARGET_TEXT) ok = false;
@@ -1623,6 +1630,9 @@ export function subtreeRestyleReach(): number {
     for (let r = 0; ok && r < tables.chainHas.length; r++) {
       for (const l of tables.chainHas[r]) if (l.length > 0) ok = false;
     }
+    // A :has() inside an "of S" filter asks the same question of a sibling's subtree: a change
+    // below a sibling can move its match, and only a page pass sees the ancestors it moves.
+    if (ok && ofFilterMentions(":has(")) ok = false;
     for (let r = 0; ok && r < tables.rulePseudo.length; r++) {
       const p = tables.rulePseudo[r];
       if (p === P.PE_SCROLL_MARKER || p === P.PE_SCROLL_MARKER_GROUP || p === P.PE_TARGET_TEXT) ok = false;
@@ -1768,21 +1778,65 @@ export function refreshTextRunDependence(): void {
   textRunDependence.affectSelectors = textRunsAffectSelectors();
 }
 
+/**
+ * Whether any "of S" filter's selector text mentions `needle` (":empty", ":has("). The filters
+ * are selector text, so the check reads the text; an occurrence inside :not() or :has() is the
+ * same text.
+ */
+function ofFilterMentions(needle: string): boolean {
+  const has = (texts: readonly string[]): boolean => {
+    for (const t of texts) if (t.indexOf(needle) >= 0) return true;
+    return false;
+  };
+  for (let r = 0; r < tables.ruleNthStartOf.length; r++) if (has(tables.ruleNthStartOf[r])) return true;
+  for (let r = 0; r < tables.ruleNthEndOf.length; r++) if (has(tables.ruleNthEndOf[r])) return true;
+  for (let r = 0; r < tables.chainNthStartOf.length; r++) {
+    for (const link of tables.chainNthStartOf[r]) if (has(link)) return true;
+  }
+  for (let r = 0; r < tables.chainNthEndOf.length; r++) {
+    for (const link of tables.chainNthEndOf[r]) if (has(link)) return true;
+  }
+  for (let r = 0; r < tables.ruleNots.length; r++) if (has(tables.ruleNots[r])) return true;
+  for (let r = 0; r < tables.chainNots.length; r++) {
+    for (const nots of tables.chainNots[r]) if (has(nots)) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether an "of S" filter reads emptiness. `:nth-child(1 of :empty)` names the first empty
+ * sibling, so a text edit that starts or stops making one element empty moves the answer for its
+ * siblings: the page has to be restyled for the edit like any other :empty page.
+ */
+function ofFilterReadsText(): boolean {
+  return ofFilterMentions(":empty");
+}
+
 function textRunsAffectSelectors(): boolean {
   if (textSelectors < 0) {
-    let found = tables.counterItems.length > 0;
-    for (let r = 0; !found && r < tables.ruleEmpty.length; r++) if (tables.ruleEmpty[r]) found = true;
-    for (let r = 0; !found && r < tables.chainEmpty.length; r++) {
-      for (const empty of tables.chainEmpty[r]) if (empty) found = true;
+    // Only a rule that reads the text can change its answer when the text of a box changes:
+    // `:empty` (on the subject or an ancestor), a `:has()` argument (`:has(:empty)` reaches the
+    // text below), `::first-letter` / `::first-line`, which are computed from it, and an `of S`
+    // filter whose S reads emptiness (checked below). Counters count elements, not text, so a
+    // text edit leaves them alone.
+    let why = "";
+    for (let r = 0; why === "" && r < tables.ruleEmpty.length; r++) if (tables.ruleEmpty[r]) why = ":empty";
+    for (let r = 0; why === "" && r < tables.chainEmpty.length; r++) {
+      for (const empty of tables.chainEmpty[r]) if (empty) why = "chain :empty";
     }
-    for (let r = 0; !found && r < tables.ruleHas.length; r++) if (tables.ruleHas[r].length > 0) found = true;
-    for (let r = 0; !found && r < tables.chainHas.length; r++) {
-      for (const has of tables.chainHas[r]) if (has.length > 0) found = true;
+    for (let r = 0; why === "" && r < tables.ruleHas.length; r++) if (tables.ruleHas[r].length > 0) why = ":has()";
+    for (let r = 0; why === "" && r < tables.chainHas.length; r++) {
+      for (const has of tables.chainHas[r]) if (has.length > 0) why = "chain :has()";
     }
-    for (let r = 0; !found && r < tables.ruleNthStartOf.length; r++) {
-      for (const f of tables.ruleNthStartOf[r]) if (f !== "") found = true;
+    for (let r = 0; why === "" && r < tables.rulePseudo.length; r++) {
+      const p = tables.rulePseudo[r];
+      if (p === P.PE_FIRST_LETTER) why = "::first-letter";
+      else if (p === P.PE_FIRST_LINE) why = "::first-line";
     }
-    textSelectors = found ? 1 : 0;
+    // An "of S" filter counts elements, but S itself can read emptiness: `:nth-child(1 of
+    // :empty)` moves to the next sibling when one stops being empty.
+    if (why === "" && ofFilterReadsText()) why = "of :empty";
+    textSelectors = why !== "" ? 1 : 0;
   }
   return textSelectors === 1;
 }
@@ -2758,6 +2812,14 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
       el.wasInline = true;
       sv[P.P_DISPLAY] = blockified(sv[P.P_DISPLAY]);
     }
+  }
+  // A scroll marker group's box is block-level whatever display its rule gives: a browser
+  // blockifies it (Chrome's AdjustStyleForDisplay), since it sits beside its scroll container in
+  // the block flow rather than in it. inline-table is inline-level too, and becomes table.
+  const groupDisplay = sv[P.P_DISPLAY];
+  if (!el.isTextNode && el.pseudoKind === P.PE_SCROLL_MARKER_GROUP &&
+    (isInlineLevelDisplay(groupDisplay) || groupDisplay === P.D_INLINE_TABLE)) {
+    sv[P.P_DISPLAY] = blockEquivalent(groupDisplay);
   }
   // The formatting context a box takes part in comes from the nearest ancestor that generates a
   // box: a `display: contents` wrapper generates none, so its children are the outer container's
@@ -4349,6 +4411,14 @@ function blockified(d: number): number {
     : d === P.D_INLINE_GRID_LANES ? P.D_GRID_LANES : P.D_BLOCK;
 }
 
+/** The block-level form of an inline-level display, keeping what its inside layout is:
+ * inline-block and inline fall to block, inline-flex to flex, inline-table to table. A browser's
+ * style adjustment gives this to a scroll marker group, which is always block-level. */
+function blockEquivalent(d: number): number {
+  return d === P.D_INLINE_TABLE ? P.D_TABLE : d === P.D_INLINE_FLEX ? P.D_FLEX
+    : d === P.D_INLINE_GRID ? P.D_GRID : d === P.D_INLINE_GRID_LANES ? P.D_GRID_LANES : P.D_BLOCK;
+}
+
 /** A flex container: `flex`, or `inline-flex`, which is also inline-level. */
 export function isFlexContainer(el: Node): boolean {
   const d = el.sv[P.P_DISPLAY];
@@ -4569,6 +4639,68 @@ export function fontKey(el: Node): number {
     (el.sv[P.P_FONT_STYLE] === P.FS_ITALIC ? 1000 : 0) + el.sv[P.P_FONT_WEIGHT];
 }
 
+/**
+ * The family id a name set by a script resolves to, the way a value parsed at runtime does: a
+ * generic keyword, a family the page declared with @font-face, or one the build left to the
+ * system and the host opened by name. -1 for a name no face stands behind: the list walks past
+ * it, as Chrome does, and only a list with no available family falls to the system font.
+ */
+export function runtimeFamilyId(name: string): number {
+  const generic = genericFamily(name);
+  if (generic !== undefined) return generic;
+  // A family name matches case-insensitively, as CSS matches it, and the build's rows are lower
+  // case: "Geist Test" in a script names the face its `@font-face` declared.
+  const key = name.toLowerCase();
+  const face = tables.fontFamilies.indexOf(key);
+  if (face >= 0) return P.FF_CUSTOM + face;
+  const installed = tables.fontInstalledFamilies.indexOf(key);
+  if (installed >= 0) return P.FF_CUSTOM + tables.fontFamilies.length + installed;
+  return -1;
+}
+
+/**
+ * The family ids a list set by a script draws with, in order: the families the page declared, the
+ * system families the build opened by name, and the generic keywords, with a name the host has
+ * no face for left out. Chrome walks the list the same way, so the first available family draws
+ * the text and the ones after it are the fallback; a list with no available family draws in the
+ * system font, as a single unknown name does.
+ */
+export function runtimeFamilyIds(names: string[]): number[] {
+  const ids: number[] = [];
+  for (const name of names) {
+    const id = runtimeFamilyId(name);
+    if (id >= 0) ids.push(id);
+  }
+  return ids.length > 0 ? ids : [P.FF_SYSTEM];
+}
+
+/** The runs registered for fonts a script set, by the family cascade and stretch they name. */
+const scriptFontRuns = new Map<string, number>();
+
+/** Forgets the script fonts' runs: a mount replaces the tables their family ids index. */
+export function resetFontRuns(): void {
+  scriptFontRuns.clear();
+}
+
+/**
+ * The font run a family list set by script needs: the families after the first, which a
+ * character the first has no glyph for falls to, and its stretch. 0 when it has neither.
+ */
+export function fontRunForFamilies(families: number[], stretch: number): number {
+  let cascade = "";
+  for (let i = 1; i < families.length; i++) cascade += (i > 1 ? ";" : "") + families[i];
+  if (cascade === "" && stretch === 100) return 0;
+  const key = cascade + "|" + stretch;
+  const hit = scriptFontRuns.get(key);
+  if (hit !== undefined) return hit;
+  let spec = "f:|v:|s:" + P.FSYNTH_ALL;
+  if (cascade !== "") spec += "|c:" + cascade;
+  if (stretch !== 100) spec += "|t:" + stretch;
+  const run = hostRegisterFeatures(spec);
+  scriptFontRuns.set(key, run);
+  return run;
+}
+
 /** Bumped when the compiled font tables are replaced or appended to, which is when a remembered
  *  font run can no longer name the same list. */
 let fontTables = 0;
@@ -4595,6 +4727,7 @@ export function setFontFeatures(specs: string[]): void {
   featureSpecs = specs;
   extraFeatures = [];
   fontTables++;
+  scriptFontRuns.clear();
 }
 
 /**

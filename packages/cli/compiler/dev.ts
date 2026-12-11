@@ -2,16 +2,19 @@
 // in the host's island, in the page that is already open; `--compiled` rebuilds and relaunches
 // the executable instead, as every build did before the island existed.
 
-import { existsSync, mkdirSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, watch } from "node:fs";
 import type { FSWatcher } from "node:fs";
 import { extname, join, relative, sep } from "node:path";
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
+import { prepareBuildDir, removeBuildPath, writeBuildFile } from "./build-dir.ts";
+import { DevSession } from "./dev-launch.ts";
 import { appDirOf, appSources, emitApp, openApp, scriptSignature, writeDevData } from "./build.ts";
 import type { AppBuild } from "./build.ts";
 import { changedModules, moduleName, readLastManifest, summarizeModules } from "./cache.ts";
 import { createScriptBundler } from "./dev-bundle.ts";
 import type { ScriptBundler } from "./dev-bundle.ts";
+import { reloadStallWatchdog, reloadTracer } from "./dev-trace.ts";
 import { ensureDevHost, libnodePack } from "./dev-host.ts";
 import { findingKey, runCoverage, writeCoverageProject } from "./dev-coverage.ts";
 import type { CoverageFinding } from "./dev-coverage.ts";
@@ -19,6 +22,7 @@ import { startInspector } from "./inspect.ts";
 import type { Inspector } from "./inspect.ts";
 import { devSourcesPath, writeDevSources } from "./source-map.ts";
 import { BuildProgress } from "./progress.ts";
+import { devStatePath, prepareDevStateDir, removeDevState, symlinkAt } from "../shared/dev-state.ts";
 
 /** The markup and style files a reload applies, and the script files that need a rebuild. */
 const EDITABLE = new Set([".html", ".htm", ".css", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".json"]);
@@ -31,9 +35,34 @@ const SETTLE_MS = 80;
 /** How long a script reload waits for the host to say the new bundle ran. The host acknowledges
  *  after re-mounting the page and running the bundle, which on a loaded machine can pass 2 s. */
 const ACK_MS = 5000;
+/** The first bundle a newly started host runs boots the island before it answers: a reload's own
+ *  deadline is too short for that, so the first one gets longer. */
+const START_ACK_MS = 30_000;
+
+/** One burst of edits on its way through the reload queue. */
+interface Reload {
+  changed: string[];
+  /** When the first edit of the burst was seen: the trace and the stall line time from it. */
+  queuedAt: number;
+  /** Says so when the reload has not finished after RELOAD_STALL_MS. */
+  watchdog: ReturnType<typeof setTimeout>;
+}
 
 function say(msg: string): void {
   console.error(`native: ${msg}`);
+}
+
+/** The dev command's hand-over state: one file in an owner-only directory the command never
+ *  reaches through a symbolic link. A file an earlier session left is removed here. */
+function prepareStateFile(buildDir: string): string {
+  if (symlinkAt(buildDir)) throw new Error(`can't keep dev state in ${relative(process.cwd(), buildDir)}: it is a symbolic link, not a directory`);
+  const stateFile = devStatePath(buildDir);
+  const prepared = prepareDevStateDir(stateFile);
+  if (!prepared.ok) throw new Error(`can't keep dev state: ${prepared.reason}`);
+  removeDevState(stateFile);
+  // The path an earlier session used, before the state moved into its own directory.
+  removeDevState(join(buildDir, "dev-state.json"));
+  return stateFile;
 }
 
 /**
@@ -127,21 +156,19 @@ function startExecutable(executable: string, cwd: string, env: NodeJS.ProcessEnv
  *  is a rebundle and a rerun, not a recompile and a relaunch. */
 async function devIsland(input: string, out: string | null, inspectPort: number | null): Promise<void> {
   const appDir = appDirOf(input);
-  const buildDir = join(appDir, ".native");
-  mkdirSync(buildDir, { recursive: true });
+  const buildDir = prepareBuildDir(appDir);
   const dataFile = join(buildDir, "dev.json");
-  const stateFile = join(buildDir, "dev-state.json");
+  const stateFile = prepareStateFile(buildDir);
   const ctlFile = join(buildDir, "dev.ctl");
   const scriptsFile = join(buildDir, "dev-scripts.token");
   const bundleFile = join(buildDir, "dev-bundle.js");
   const findingsFile = join(buildDir, "dev-findings.json");
   const ackFile = `${scriptsFile}.ack`;
-  // State and tokens an earlier session left aren't this page's.
-  rmSync(stateFile, { force: true });
-  rmSync(ctlFile, { force: true });
-  rmSync(scriptsFile, { force: true });
-  rmSync(ackFile, { force: true });
-  rmSync(findingsFile, { force: true });
+  // Tokens an earlier session left aren't this page's; the state file was removed above.
+  removeBuildPath(buildDir, ctlFile);
+  removeBuildPath(buildDir, scriptsFile);
+  removeBuildPath(buildDir, ackFile);
+  removeBuildPath(buildDir, findingsFile);
 
   const inspector = await openInspector(appDir, buildDir, inspectPort);
   const host = await ensureDevHost(say);
@@ -172,19 +199,26 @@ async function devIsland(input: string, out: string | null, inspectPort: number 
   const fail = (err: unknown): void => {
     console.error(err instanceof Error ? err.message : String(err));
   };
+  /** One line per reload stage under NATIVE_DEV_TRACE, timed from the edit that queued it. */
+  const trace = reloadTracer(process.env, say);
 
-  let child: ChildProcess | null = null;
   /** Whether the island is running: the first bundle that builds opens the window. */
   let started = false;
-  const start = (): void => {
-    const running = startExecutable(host.executable, appDir, env, inspector);
-    child = running;
-    running.on("exit", (code) => {
+  /** The host process, and the cleanup that runs when it ends or its launch fails. */
+  const session = new DevSession(
+    () => startExecutable(host.executable, appDir, env, inspector),
+    (end) => {
+      // A launch that never started reports why; an exit is the session's own end.
+      if (end.error !== undefined) fail(end.error);
       if (watcher !== null) watcher.close();
+      // The session is over: a hand-over file left for a relaunch that never came would only be
+      // picked up by a later session.
+      removeDevState(stateFile);
       inspector?.close();
-      process.exit(code ?? 0);
-    });
-  };
+      process.exit(end.code);
+    },
+  );
+  const start = (): void => session.start();
 
   let watcher: FSWatcher | null = null;
   let bundler: ScriptBundler | null = null;
@@ -209,7 +243,7 @@ async function devIsland(input: string, out: string | null, inspectPort: number 
   let findingsToken = 0;
   const writeFindings = (summary: string, findings: CoverageFinding[]): void => {
     findingsToken += 1;
-    writeFileSync(findingsFile, JSON.stringify({ token: findingsToken, summary, findings }) + "\n");
+    writeBuildFile(buildDir, findingsFile, JSON.stringify({ token: findingsToken, summary, findings }) + "\n");
   };
   const coveragePass = async (): Promise<void> => {
     if (coverageRunning) {
@@ -292,8 +326,8 @@ async function devIsland(input: string, out: string | null, inspectPort: number 
   }
 
   /** Waits for the host to acknowledge `token`, or gives up: the window keeps running either way. */
-  const waitForAck = async (token: string): Promise<boolean> => {
-    const deadline = performance.now() + ACK_MS;
+  const waitForAck = async (token: string, ms = ACK_MS): Promise<boolean> => {
+    const deadline = performance.now() + ms;
     while (performance.now() < deadline) {
       if (existsSync(ackFile) && readFileSync(ackFile, "utf8") === token) return true;
       await new Promise<void>((resolve) => setTimeout(resolve, 10));
@@ -301,9 +335,11 @@ async function devIsland(input: string, out: string | null, inspectPort: number 
     return false;
   };
 
-  const flush = async (changed: string[]): Promise<void> => {
+  const flush = async (reload: Reload): Promise<void> => {
+    const { changed, queuedAt } = reload;
     if (changed.length === 0) return;
     const t0 = performance.now();
+    trace("flush-start", queuedAt);
     let built: AppBuild;
     try {
       // A broken edit keeps the last good page on screen; the next save tries again.
@@ -312,6 +348,7 @@ async function devIsland(input: string, out: string | null, inspectPort: number 
       fail(err);
       return;
     }
+    trace("openApp", queuedAt);
     let scriptChanged = false;
     let markupChanged = false;
     for (const file of changed) {
@@ -323,6 +360,7 @@ async function devIsland(input: string, out: string | null, inspectPort: number 
       const signature = scriptSignature(built.app.scripts);
       if (bundler === null) bundler = await createScriptBundler(built);
       const result = await bundler.rebuild(built);
+      trace("bundle", queuedAt);
       if (result.errors !== "") {
         // esbuild's message, named as the failed reload it is: the window stays up on the last
         // bundle that ran, and a caller watching for a reload sees why none came.
@@ -332,16 +370,20 @@ async function devIsland(input: string, out: string | null, inspectPort: number 
       writeDevData(built.appDir, built.app);
       ensureDevSources(built);
       scripts = signature;
-      if (!started) {
+      const firstStart = !started;
+      if (firstStart) {
         start();
         started = true;
       }
       const token = String(Date.now());
-      writeFileSync(scriptsFile, token);
-      const acknowledged = await waitForAck(token);
+      writeBuildFile(buildDir, scriptsFile, token);
+      trace("token-written", queuedAt);
+      const ackMs = firstStart ? START_ACK_MS : ACK_MS;
+      const acknowledged = await waitForAck(token, ackMs);
+      trace(acknowledged ? "ack" : "ack-timeout", queuedAt);
       if (acknowledged) say(`reloaded scripts in ${Math.round(performance.now() - t0)}ms`);
       // The host keeps running either way; a reload no one confirmed is not reported as done.
-      else say(`script reload failed: the host did not acknowledge the new bundle within ${ACK_MS / 1000}s`);
+      else say(`script reload failed: the host did not acknowledge the new bundle within ${ackMs / 1000}s`);
       // In the background: the window has the new scripts, and the report arrives when it does.
       void coveragePass();
       return;
@@ -355,16 +397,22 @@ async function devIsland(input: string, out: string | null, inspectPort: number 
   // Changes are handled one at a time, in the order they were seen: a reload reads the page's
   // files, and two at once would race over the same files.
   let chain: Promise<void> = Promise.resolve();
-  const pending: string[] = [];
+  let batch: Reload | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
   const queue = (file: string): void => {
-    pending.push(file);
+    if (batch === null) {
+      const queuedAt = performance.now();
+      trace("queued", queuedAt);
+      batch = { changed: [], queuedAt, watchdog: reloadStallWatchdog(queuedAt, say) };
+    }
+    batch.changed.push(file);
     if (timer !== null) clearTimeout(timer);
     timer = setTimeout(() => {
       timer = null;
-      const changed = pending.slice();
-      pending.length = 0;
-      chain = chain.then(() => flush(changed));
+      const next = batch;
+      batch = null;
+      if (next === null) return;
+      chain = chain.then(() => flush(next)).finally(() => clearTimeout(next.watchdog));
     }, SETTLE_MS);
   };
 
@@ -386,7 +434,8 @@ async function devIsland(input: string, out: string | null, inspectPort: number 
 
   const stop = (): void => {
     if (watcher !== null) watcher.close();
-    if (child !== null) child.kill();
+    removeDevState(stateFile);
+    session.child?.kill();
     inspector?.close();
     void bundler?.dispose();
     process.exit(0);
@@ -399,16 +448,14 @@ async function devIsland(input: string, out: string | null, inspectPort: number 
 /** The compiled path: every script edit rebuilds the executable and relaunches it. */
 async function devCompiled(input: string, out: string | null, inspectPort: number | null): Promise<void> {
   const appDir = appDirOf(input);
-  const buildDir = join(appDir, ".native");
+  const buildDir = prepareBuildDir(appDir);
   const dataFile = join(buildDir, "dev.json");
-  const stateFile = join(buildDir, "dev-state.json");
+  const stateFile = prepareStateFile(buildDir);
   const ctlFile = join(buildDir, "dev.ctl");
   const readyFile = join(buildDir, "dev-ready");
-  mkdirSync(buildDir, { recursive: true });
-  // A state file left by an earlier session isn't this page's.
-  rmSync(stateFile, { force: true });
-  rmSync(ctlFile, { force: true });
-  rmSync(readyFile, { force: true });
+  // Tokens an earlier session left aren't this page's; the state file was removed above.
+  removeBuildPath(buildDir, ctlFile);
+  removeBuildPath(buildDir, readyFile);
 
   const inspector = await openInspector(appDir, buildDir, inspectPort);
 
@@ -425,8 +472,6 @@ async function devCompiled(input: string, out: string | null, inspectPort: numbe
   };
 
   let watcher: FSWatcher | null = null;
-  let child: ChildProcess | null = null;
-  let restarting = false;
   /** The page's scripts as last built; a change to them needs a new executable. */
   let scripts = "";
   let output = "";
@@ -441,39 +486,25 @@ async function devCompiled(input: string, out: string | null, inspectPort: numbe
     console.error(err instanceof Error ? err.message : String(err));
   };
 
-  const start = (): void => {
-    const running = startExecutable(output, process.cwd(), env, inspector);
-    child = running;
-    running.on("exit", (code) => {
-      if (restarting) return;
+  /** The running executable, and the cleanup that runs when the session ends — by an exit, or by
+   *  a replacement that never started. */
+  const session = new DevSession(
+    () => startExecutable(output, process.cwd(), env, inspector),
+    (end) => {
+      // A launch that never started reports why; an exit is the session's own end.
+      if (end.error !== undefined) fail(end.error);
       if (watcher !== null) watcher.close();
+      // The session is over; a hand-over file left for a relaunch that never came is stale.
+      removeDevState(stateFile);
       inspector?.close();
-      process.exit(code ?? 0);
-    });
-  };
+      process.exit(end.code);
+    },
+  );
 
   /** Asks the running executable to save its state and exit, then starts the new one. */
   const relaunch = (): void => {
-    restarting = true;
-    const old = child;
-    if (old === null) {
-      start();
-      restarting = false;
-      return;
-    }
-    let done = false;
-    const finish = (): void => {
-      if (done) return;
-      done = true;
-      start();
-      restarting = false;
-    };
-    old.once("exit", finish);
     // The running build watches this file; a token it hasn't seen means "save and exit".
-    writeFileSync(ctlFile, String(Date.now()));
-    setTimeout(() => {
-      if (!done) old.kill("SIGTERM");
-    }, 2000);
+    session.relaunch(() => writeBuildFile(buildDir, ctlFile, String(Date.now())));
   };
 
   /** Compiles and starts a new executable, returning false when the scripts didn't compile. */
@@ -500,7 +531,7 @@ async function devCompiled(input: string, out: string | null, inspectPort: numbe
       }
     }
     say(`rebuilt in ${((performance.now() - t0) / 1000).toFixed(1)}s${result.cached ? " (cached)" : ""}`);
-    if (child === null) start();
+    if (session.child === null) session.start();
     else relaunch();
     return true;
   };
@@ -552,13 +583,13 @@ async function devCompiled(input: string, out: string | null, inspectPort: numbe
       else if (MARKUP.has(ext)) markupChanged = true;
     }
     let reloadStart = t0;
-    if (child === null || scriptChanged || signature !== scripts) {
+    if (session.child === null || scriptChanged || signature !== scripts) {
       editAt = editedAt;
       if (await rebuild(built, signature, t0)) return;
       editAt = 0;
       // The scripts didn't compile. If markup changed too, the window that is already up can
       // still show it; a script-only edit has nothing to send, so the next save tries again.
-      if (child === null || !markupChanged) return;
+      if (session.child === null || !markupChanged) return;
       reloadStart = performance.now();
     }
     writeDevData(built.appDir, built.app);
@@ -632,7 +663,7 @@ async function devCompiled(input: string, out: string | null, inspectPort: numbe
       scripts = signature;
       output = result.output;
       ensureDevSources(first);
-      start();
+      session.start();
     } catch (err) {
       progress.fail();
       fail(err);
@@ -642,7 +673,8 @@ async function devCompiled(input: string, out: string | null, inspectPort: numbe
 
   const stop = (): void => {
     if (watcher !== null) watcher.close();
-    if (child !== null) child.kill();
+    removeDevState(stateFile);
+    session.child?.kill();
     inspector?.close();
     process.exit(0);
   };

@@ -7,7 +7,7 @@
 // until then a frame spends nothing here beyond one flag read.
 
 import * as P from "../shared/props.ts";
-import { Element, Node, document, invalidatePaint, setAxChangeHook, setAxGeometryHook, setFocus, setFocusChangedHook } from "./dom.ts";
+import { Element, HTMLAnchorElement, HTMLInputElement, HTMLSelectElement, HTMLTextAreaElement, Node, document, invalidatePaint, setAxChangeHook, setAxGeometryHook, setFocus, setFocusChangedHook } from "./dom.ts";
 import { accessibleNode, computedRole } from "./a11y.ts";
 import { absolutePosition } from "./layout.ts";
 import { hostAxActive, hostAxAnnounce, hostAxTree, hostAxValueChanged } from "./host.ts";
@@ -207,23 +207,22 @@ function axValue(el: Element): string {
   // from the field's type word, which a page may spell in any case (type="PASSWORD"). It wins over
   // aria-valuetext so no plaintext reaches a client.
   if (isPasswordField(el)) {
-    const v = (el as any).value;
-    const text = v === undefined || v === null ? "" : String(v);
+    if (!(el instanceof HTMLInputElement)) return "";
+    const text = el.value;
     let masked = "";
     for (let i = 0; i < text.length; i++) masked += "•";
     return masked;
   }
   const given = el.getAttribute("aria-valuetext");
   if (given !== null && given !== "") return given;
-  if (el.localName === "input" || el.localName === "textarea") {
-    const v = (el as any).value;
-    return v === undefined ? "" : String(v);
-  }
+  if (el instanceof HTMLInputElement) return el.value;
+  if (el instanceof HTMLTextAreaElement) return el.value;
   // A select that shows one option reads as the option it shows.
   if (el.localName === "select" && computedRole(el) === "combobox") {
-    const select = el as any;
-    const option = select.selectedIndex >= 0 ? select.options[select.selectedIndex] : null;
-    return option === null || option === undefined ? "" : axText(option as Element);
+    if (!(el instanceof HTMLSelectElement)) return "";
+    const index = el.selectedIndex;
+    const option = index >= 0 ? el.options[index] : null;
+    return option === null || option === undefined ? "" : axText(option);
   }
   return "";
 }
@@ -284,7 +283,7 @@ function hasMenu(el: Element): boolean {
 function nodeActions(el: Element, role: string, readonly: boolean, disabled: boolean, valueNow: number | null): number {
   let bits = 0;
   if (!disabled && (PRESSABLE.indexOf(role) >= 0 || el.localName === "summary" || listensForClick(el))) bits |= AXA_PRESS;
-  if ((el as any).isFocusable === true && !disabled) bits |= AXA_FOCUS;
+  if (el.isFocusable && !disabled) bits |= AXA_FOCUS;
   const editable = editableText(el, role, readonly, disabled);
   if (editable) bits |= AXA_SET_VALUE | AXA_INSERT_TEXT;
   if (!readonly && !disabled && (role === "slider" || role === "spinbutton") &&
@@ -300,20 +299,21 @@ function nodeActions(el: Element, role: string, readonly: boolean, disabled: boo
 /** A link's address, resolved as the page resolves it. */
 function linkUrl(el: Element, role: string): string {
   if (role !== "link") return "";
-  const href = (el as any).href;
-  if (typeof href === "string") return href;
+  if (el instanceof HTMLAnchorElement) return el.href;
   return el.getAttribute("href") ?? "";
 }
 
 /** A field's caret, selection end, line, or value length (which = 0..3), or -1 when the element
  *  isn't a field. */
 function fieldSelection(el: Element, which: number): number {
-  if (el.localName !== "input" && el.localName !== "textarea") return which === 3 ? 0 : -1;
-  const value = (el as any).value;
-  const text = value === undefined || value === null ? "" : String(value);
+  if (el instanceof HTMLInputElement) return selectionOf(el.value, el.selectionStart, el.selectionEnd, which);
+  if (el instanceof HTMLTextAreaElement) return selectionOf(el.value, el.selectionStart, el.selectionEnd, which);
+  return which === 3 ? 0 : -1;
+}
+
+/** One of a field's selection numbers (0 start, 1 end, 2 line, 3 length). */
+function selectionOf(text: string, start: unknown, end: unknown, which: number): number {
   if (which === 3) return text.length;
-  const start = (el as any).selectionStart;
-  const end = (el as any).selectionEnd;
   const at = typeof start === "number" ? start : 0;
   const last = typeof end === "number" ? end : at;
   if (which === 0) return at;
@@ -387,7 +387,7 @@ export function buildAxTree(): AxNode[] {
         y: r.y,
         w: r.width,
         h: r.height,
-        focusable: (el as any).isFocusable === true || el.getAttribute("tabindex") !== null,
+        focusable: el.isFocusable || el.getAttribute("tabindex") !== null,
         focused: document.activeElement === el,
         disabled: states.disabled,
         checked: states.checked === true ? 1 : states.checked === false ? -1 : 0,
@@ -448,14 +448,22 @@ export function focusAxNode(id: number): void {
 export function selectAxRange(id: number, start: number, length: number): void {
   const el = id > 0 && id <= nodeEls.length ? nodeEls[id - 1] : null;
   if (el === null || !el.isConnected) return;
-  if (el.localName !== "input" && el.localName !== "textarea") return;
   setFocus(el);
-  const field = el as any;
-  const text = field.value === undefined ? "" : String(field.value);
-  const s = Math.max(0, Math.min(Math.round(start), text.length));
-  const e = Math.max(s, Math.min(s + Math.max(0, Math.round(length)), text.length));
-  field.selectionStart = s;
-  field.selectionEnd = e;
+  if (el instanceof HTMLInputElement) {
+    const text = el.value;
+    const s = Math.max(0, Math.min(Math.round(start), text.length));
+    const e = Math.max(s, Math.min(s + Math.max(0, Math.round(length)), text.length));
+    el.selectionStart = s;
+    el.selectionEnd = e;
+  } else if (el instanceof HTMLTextAreaElement) {
+    const text = el.value;
+    const s = Math.max(0, Math.min(Math.round(start), text.length));
+    const e = Math.max(s, Math.min(s + Math.max(0, Math.round(length)), text.length));
+    el.selectionStart = s;
+    el.selectionEnd = e;
+  } else {
+    return;
+  }
   invalidatePaint();
 }
 
