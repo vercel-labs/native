@@ -18,6 +18,7 @@ const {
   prebuiltPackageName, readPrebuiltHost,
 } = await import("../compiler/dev-host.ts");
 const { GLOBALS } = await import("../compiler/globals.ts");
+const { domGlobalsModule } = await import("../compiler/dom-globals.ts");
 
 let failed = 0;
 function check(name: string, ok: boolean, detail = ""): void {
@@ -106,6 +107,16 @@ check("the handler attach is a local const, not a re-export", globals.source.inc
   globals.source.split("\n").filter((line) => line.includes("attachHandler")).join(" | "));
 check("the globals module re-exports nothing", !/^export \{[^}]*\} from /m.test(globals.source),
   globals.source.split("\n").filter((line) => /^export \{/.test(line)).join(" | "));
+// A class a build gates behind the generated features module is still declared as a global, from
+// the runtime module that declares it (webgl.ts), so a page can name its type as it names a
+// browser's.
+const declaredGlobals = domGlobalsModule(join(ROOT, "runtime"), false);
+check("the build's globals declare the WebGL class",
+  declaredGlobals.includes("var WebGL2RenderingContext: typeof WebGL2RenderingContext$impl"),
+  declaredGlobals.split("\n").filter((line) => line.includes("WebGL")).join(" | "));
+check("the WebGL class is declared from webgl.ts",
+  /import type \{[^}]*WebGL2RenderingContext as WebGL2RenderingContext\$impl[^}]*\} from "[^"]*webgl\.ts"/.test(declaredGlobals),
+  declaredGlobals.split("\n").filter((line) => line.includes("webgl.ts")).join(" | "));
 
 // ---------------------------------------------------------------------------
 // Every platform the release pipeline builds has a package name, and no other does
