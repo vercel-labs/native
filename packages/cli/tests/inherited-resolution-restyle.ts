@@ -21,7 +21,7 @@ function ok(name: string, cond: boolean, detail = ""): void {
   console.log(`${cond ? "ok  " : "FAIL"} ${name}${cond || detail === "" ? "" : ` — ${detail}`}`);
 }
 
-const W = 260, H = 260;
+const W = 260, H = 320;
 // #scheme: light-dark() colours resolve against each box's own used color scheme.
 // #lh: a length in the lh unit resolves against the used line height, which an inherited font
 //      size moves when line-height is a number.
@@ -49,21 +49,30 @@ body { font-size: medium; }
 
 #fam { position: absolute; left: 10px; top: 190px; font-family: sans-serif; }
 #fam .own { font-family: sans-serif; white-space: nowrap; }
+
+/* A length in lh under a normal line height: the used line height is the font's own metrics, so
+   an inherited family moves it even when the size does not. */
+#lhfam { position: absolute; left: 10px; top: 240px; width: 220px; font: 20px Helvetica;
+  line-height: normal; }
+#lhfam .bar { width: 80px; height: 2lh; background: #aa1188; }
 </style></head><body>
 <div id="scheme"><div class="sw"></div><div class="sys">Canvas</div><button>Go</button></div>
 <div id="lh"><div class="bar"></div></div>
 <div id="dir"><div class="box"></div></div>
 <div id="fam"><span class="own">Default size</span></div>
+<div id="lhfam"><div class="bar"></div></div>
 <script>
 var scheme = document.getElementById("scheme");
 var lh = document.getElementById("lh");
 var dir = document.getElementById("dir");
 var fam = document.getElementById("fam");
+var lhfam = document.getElementById("lhfam");
 requestAnimationFrame(function () {
   scheme.style.colorScheme = "dark";
   lh.style.fontSize = "20px";
   dir.style.direction = "rtl";
   fam.style.fontFamily = "monospace";
+  lhfam.style.fontFamily = "Courier";
   // The read a script makes after writing, which flushes style and layout.
   document.body.offsetHeight;
 });

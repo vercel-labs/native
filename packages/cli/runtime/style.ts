@@ -2737,10 +2737,13 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
     sv[P.P_LINE_HEIGHT] = sv[P.P_LINE_HEIGHT] * parentLh;
     su[P.P_LINE_HEIGHT] = P.U_PX;
     // The used line height is the parent's, which an inherited font size moves when it is
-    // unitless or normal, so both values are the length's dependencies.
+    // unitless or normal, and an inherited family moves under `normal`, where the font's own
+    // metrics decide it: each value the length was resolved against is a dependency.
     if (el instanceof Element) {
       noteDependency(el, P.P_LINE_HEIGHT);
       noteDependency(el, P.P_FONT_SIZE);
+      noteDependency(el, P.P_FONT_FAMILY);
+      noteDependency(el, P.P_FONT_FAMILY_LIST);
     }
   }
   const lhPx = lineHeightPx(el);
@@ -2751,6 +2754,8 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
       if (el instanceof Element) {
         noteDependency(el, P.P_LINE_HEIGHT);
         noteDependency(el, P.P_FONT_SIZE);
+        noteDependency(el, P.P_FONT_FAMILY);
+        noteDependency(el, P.P_FONT_FAMILY_LIST);
       }
     }
   }
