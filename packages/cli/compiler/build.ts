@@ -22,7 +22,7 @@ import { elementSetFor, scanElementSet, writeElementSet, type ElementSet } from 
 import { workerEntries } from "./worker-entries.ts";
 import { TABLE_FIELDS } from "./fields.ts";
 import { BuildCache, cacheEnabled, fastKey, hashText, programIdentity, programKey, programManifest, readBuildRecord, runtimeDataFileNames, writeBuildRecord, writeManifest, type CacheEntry } from "./cache.ts";
-import { FEATURES_FILE, FEATURES_SPECIFIER, below, featuresSource, scanFeatures, transparentRenderer, type FeatureScan, type Source as FeatureSource } from "./features.ts";
+import { FEATURES_FILE, FEATURES_SPECIFIER, below, featuresSource, scanFeatures, sourceUsesFileFeatures, transparentRenderer, type FeatureScan, type Source as FeatureSource } from "./features.ts";
 import { findScriptc } from "./scriptc.ts";
 export { findScriptc } from "./scriptc.ts";
 import { PAGE_TABLES_DIR, PAGE_TABLES_FILE } from "../shared/page-tables.ts";
@@ -3625,9 +3625,38 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
         return true;
       }
     };
-    // The page and its own copied sources decide. A dependency's type declarations or a UI
-    // component it never renders must not link the installer into an app that cannot use it.
-    for (const file of copied.appFiles) if (reads(file)) return true;
+    // A source's text, or null when it can't be read (the caller fails closed).
+    const readsText = (file: string): string | null => {
+      try {
+        const text = readFileSync(file, "utf8");
+        return text.indexOf("\u0000") >= 0 ? null : text;
+      } catch {
+        return null;
+      }
+    };
+    // Follow the app's imports into the copied dependencies: a helper package that makes the
+    // file input is reachable from the app, while a dependency the app never imports is not.
+    const sources = new Map<string, string>();
+    for (const file of copied.appFiles) sources.set(file, file);
+    for (const [source] of copied.bySource) sources.set(source, source);
+    const seen = new Set<string>();
+    const appFiles = new Set(copied.appFiles);
+    const pending = [...copied.appFiles];
+    while (pending.length > 0) {
+      const file = pending.pop()!;
+      if (seen.has(file)) continue;
+      seen.add(file);
+      const text = readsText(file);
+      if (text === null) return true;
+      if (sourceUsesFileFeatures(text)) return true;
+      // The app's own modules are followed through; a dependency's entry is read, but its
+      // internals are not pulled in just because its package is imported.
+      if (!appFiles.has(file)) continue;
+      for (const match of text.matchAll(SPECIFIER)) {
+        const target = resolveSpecifier(match[2], file, appDir);
+        if (target !== null && sources.has(target) && !seen.has(target)) pending.push(target);
+      }
+    }
     return false;
   };
   const needsPickers = app.usesPickers || scanUsesPickers();

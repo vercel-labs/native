@@ -215,6 +215,27 @@ const onlyExe = join(onlyDir, "app");
 const onlyBuild = spawnSync("node", ["compiler/cli.ts", "build", onlyDir, "-o", onlyExe], { encoding: "utf8" });
 if (onlyBuild.status !== 0) throw new Error(`download-only build failed\n${onlyBuild.stderr}`);
 
+// A dependency, not the app's own source, creates the file input. The installer decision must
+// follow the app's import into the package.
+const depDir = mkdtempSync(join(tmpdir(), "native-file-dep-"));
+const depPkg = join(depDir, "node_modules", "test-file-dep");
+mkdirSync(depPkg, { recursive: true });
+writeFileSync(join(depPkg, "package.json"), '{ "name": "test-file-dep", "version": "1.0.0", "type": "module", "main": "index.js" }\n');
+writeFileSync(join(depPkg, "index.js"),
+  'export function make() {\n' +
+  '  const input = document.createElement("input");\n' +
+  '  input.type = "file";\n' +
+  '  input.id = "dep-input";\n' +
+  '  input.addEventListener("change", () => console.log("dep change " + (input.files === null ? 0 : input.files.length)));\n' +
+  '  document.body.appendChild(input);\n' +
+  '}\n');
+writeFileSync(join(depDir, "index.html"),
+  '<!doctype html><html><body><button id="make">make</button><script type="module" src="./app.ts"></script></body></html>\n');
+writeFileSync(join(depDir, "app.ts"), 'import { make } from "test-file-dep";\nmake();\n');
+const depExe = join(depDir, "app");
+const depBuild = spawnSync("node", ["compiler/cli.ts", "build", depDir, "-o", depExe], { encoding: "utf8" });
+if (depBuild.status !== 0) throw new Error(`dependency file-input build failed\n${depBuild.stderr}`);
+
 const fixtures = join(dir, "fixtures");
 
 same("a Content-Disposition name is used",
@@ -522,6 +543,13 @@ check("a download doesn't write through a planted temporary link",
 check("a download saves a regular file over the planted link",
   existsSync(hijacked) && !statSync(hijacked).isSymbolicLink() && readFileSync(hijacked, "utf8") === "saved bytes",
   existsSync(hijacked) ? String(statSync(hijacked).isSymbolicLink()) : "no file");
+
+// A dependency that creates the input gets the installer and picker too.
+const depRun = pickerLines(runExe(depExe, "click #make | wait 100 | click #dep-input | wait 400",
+  { NATIVE_PICKER_FILES: alpha }));
+for (const line of depRun) console.log(`     got ${line}`);
+check("a dependency's file input opens the picker", depRun.join("\n").indexOf("dep change 1") >= 0,
+  depRun.join("\n"));
 
 // ---------------------------------------------------------------------------
 // What the UA draws

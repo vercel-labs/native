@@ -1442,6 +1442,13 @@ export function scanFeatures(input: ScanInput): FeatureScan {
   return { fileInput, dropFiles, download, tags: [...tags].sort(), complete };
 }
 
+/** Whether one source uses a file feature, for the build deciding whether a reachable dependency
+ *  needs the installer. Reads the same facts as the full scan. */
+export function sourceUsesFileFeatures(text: string): boolean {
+  const facts = scanSource(text);
+  return facts.fileInput || facts.fileApi || facts.dropHandler || facts.dropApi || facts.downloadApi;
+}
+
 /** Whether a path is below a directory, from the paths' text alone. */
 export function below(path: string, dir: string): boolean {
   const a = path.split("\\").join("/");
