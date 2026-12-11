@@ -43,9 +43,11 @@
 #include <shellapi.h>
 #include <uiautomation.h>
 #include <uiautomationcoreapi.h>
+#include <limits.h>
 #include "windows_gl.h"
 #include "svg-filter.h"
 #include "premultiply.h"
+#include "clipboard-html.h"
 // SQLite: the Windows host calls the system's winsqlite3.dll, the SQLite Windows 10 and later
 // ship, through the import library a build makes from vendor/winsqlite3.def. The API is declared
 // here rather than included, since winsqlite3 brings no header and the host uses only these calls.
@@ -230,6 +232,26 @@ static wchar_t *utf8_to_utf16(const uint8_t *s, size_t n, size_t *out_len) {
   }
   out[at] = 0;
   if (out_len) *out_len = at;
+  return out;
+}
+
+/** A run of UTF-16 as UTF-8, each surrogate pair kept together: a character outside the BMP (an
+ *  emoji, a CJK Extension B ideograph) comes out as one code point, and the buffer is the size the
+ *  conversion asks for, its terminator included. */
+static char *utf16_to_utf8(const wchar_t *s, size_t len, size_t *out_len) {
+  if (len >= (size_t)INT_MAX) return NULL;
+  // WideCharToMultiByte answers 0 for a failed conversion and for an empty source alike; an empty
+  // run still gets its empty string, so the caller's callback runs either way.
+  int n = len == 0 ? 0 : WideCharToMultiByte(CP_UTF8, 0, s, (int)len, NULL, 0, NULL, NULL);
+  if (n == 0 && len > 0) return NULL;
+  char *out = (char *)malloc((size_t)n + 1);
+  if (!out) return NULL;
+  if (n > 0 && WideCharToMultiByte(CP_UTF8, 0, s, (int)len, out, n, NULL, NULL) != n) {
+    free(out);
+    return NULL;
+  }
+  out[n] = '\0';
+  if (out_len) *out_len = (size_t)n;
   return out;
 }
 
@@ -743,12 +765,8 @@ static void clear_drops(void) {
 
 static void add_drop(wchar_t *path) {
   if (g_drop_count >= MAX_DROPS) return;
-  size_t len = wcslen(path);
-  char *utf8 = (char *)malloc(len * 4 + 1);
+  char *utf8 = utf16_to_utf8(path, wcslen(path), NULL);
   if (!utf8) return;
-  size_t at = 0;
-  for (size_t i = 0; i < len; i++) at += utf8_put((uint32_t)path[i], utf8 + at);
-  utf8[at] = '\0';
   g_drop_paths[g_drop_count++] = utf8;
 }
 
@@ -2133,6 +2151,28 @@ double host_font_x_height(double size, double weight) {
     if (m1.designUnitsPerEm > 0) return (double)m1.xHeight * size / (double)m1.designUnitsPerEm;
   }
   return size * 0.5;
+}
+
+/** The font's average character width at this size, from its OS/2 xAvgCharWidth, or 0 when the
+ *  table has no usable value (a text field sizes its columns in it, as a browser does). */
+double host_font_avg_char_width(double size, double weight) {
+  FontPick pick = pick_font(weight);
+  if (!pick.face) return 0;
+  const void *data = NULL;
+  UINT32 len = 0;
+  void *context = NULL;
+  BOOL exists = FALSE;
+  HRESULT hr = pick.face->TryGetFontTable(DWRITE_MAKE_OPENTYPE_TAG('O', 'S', '/', '2'),
+                                          &data, &len, &context, &exists);
+  double out = 0;
+  if (SUCCEEDED(hr) && exists && data != NULL && len >= 4) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint16_t version = (uint16_t)((p[0] << 8) | p[1]);
+    int16_t avg = (int16_t)((p[2] << 8) | p[3]);
+    if (version != 0xFFFF && avg > 0) out = (double)avg * size / em_of(&pick.metrics);
+  }
+  if (context != NULL) pick.face->ReleaseFontTable(context);
+  return out;
 }
 
 double host_font_ascent_device(double size, double weight) { return round(host_font_ascent(size, weight)); }
@@ -4866,6 +4906,10 @@ void host_damage_reference(double width, double height) {
 /** The window keeps the whole frame: a transform-only frame can be composited from the list. */
 int32_t host_frame_list_whole(void) { return 1; }
 
+/** The damage-limited-list flag the runtime sets is the macOS compositor's alone (see
+ *  host_frame_list_whole there); this host always holds the whole frame's list. */
+void host_set_list_partial(int32_t partial) { (void)partial; }
+
 /** No chunked compositor on this host: a damaged frame paints fully instead of patching. */
 int32_t host_damage_can_merge(const uint8_t *serials, size_t n, const uint8_t *rects, size_t m) {
   (void)serials; (void)n; (void)rects; (void)m;
@@ -5042,6 +5086,7 @@ static int comp_cmd_view(void *ctx, int list_id, int index, CompCmdView *out) {
       out->w = c->w;
       out->h = c->h;
       out->radius = c->radius > 0 ? c->radius : 0;
+      for (int k = 0; k < 8; k++) out->radii[k] = c->radius > 0 ? c->radius : 0;
       return 1;
     case CMD_CLIP_ROUND: {
       out->kind = COMP_CMD_CLIP_ROUND;
@@ -5052,6 +5097,7 @@ static int comp_cmd_view(void *ctx, int list_id, int index, CompCmdView *out) {
       double r = 0;
       for (int k = 0; k < 8; k++) if (c->r[k] > r) r = c->r[k];
       out->radius = r;
+      for (int k = 0; k < 8; k++) out->radii[k] = c->r[k] > 0 ? c->r[k] : 0;
       return 1;
     }
     case CMD_CLIP_POLY:
@@ -5909,7 +5955,12 @@ void host_event_text(str_cb receive) {
   receive((const uint8_t *)g_event.text, strlen(g_event.text));
 }
 
-void host_target_text(str_cb receive) { receive((const uint8_t *)"", 0); }
+/** NATIVE_TARGET_TEXT is the fragment a URL's #:~:text= directive gives the app, if any. */
+void host_target_text(str_cb receive) {
+  const char *t = getenv("NATIVE_TARGET_TEXT");
+  if (t == NULL || t[0] == '\0') return;
+  receive((const uint8_t *)t, strlen(t));
+}
 
 /** The phase of the input method's composition that the EV_COMPOSE being handled reports. */
 int32_t host_composition_phase(void) { return g_compose_phase; }
@@ -6896,42 +6947,32 @@ void host_clipboard_write(const uint8_t *text, size_t text_len, const uint8_t *h
   if (wide) {
     HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, (wide_len + 1) * sizeof(wchar_t));
     if (mem) {
-      void *dst = GlobalLock(mem);
-      memcpy(dst, wide, (wide_len + 1) * sizeof(wchar_t));
-      GlobalUnlock(mem);
-      SetClipboardData(CF_UNICODETEXT, mem);
+      wchar_t *dst = (wchar_t *)GlobalLock(mem);
+      if (dst) {
+        memcpy(dst, wide, (wide_len + 1) * sizeof(wchar_t));
+        GlobalUnlock(mem);
+        // The system owns the block once SetClipboardData takes it; a failure leaves it ours.
+        if (!SetClipboardData(CF_UNICODETEXT, mem)) GlobalFree(mem);
+      } else {
+        GlobalFree(mem);
+      }
     }
     free(wide);
   }
   if (html_len > 0) {
-    // CF_HTML carries a header with byte offsets into the same buffer, as browsers write it.
-    char header[128];
-    // The header is a fixed width (every offset is ten digits), so its own length is the offset
-    // the fragment starts at: StartHTML and StartFragment both name it.
-    int header_len = snprintf(header, sizeof(header),
-                              "Version:0.9\r\nStartHTML:0000000000\r\nEndHTML:0000000000\r\n"
-                              "StartFragment:0000000000\r\nEndFragment:0000000000\r\n");
-    size_t total = (size_t)header_len + html_len;
-    snprintf(header, sizeof(header),
-             "Version:0.9\r\nStartHTML:%010zu\r\nEndHTML:%010zu\r\nStartFragment:%010zu\r\n"
-             "EndFragment:%010zu\r\n",
-             (size_t)header_len, total, (size_t)header_len, total);
-    header_len = (int)strlen(header);
-    // The fixed header length matters: the offsets above are written in it.
-    char buf[4096];
-    if (html_len < sizeof(buf) / 2) {
-      int at = snprintf(buf, sizeof(buf), "%s", header);
-      memcpy(buf + at, html, html_len);
-      HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, (size_t)at + html_len + 1);
-      if (mem) {
-        void *dst = GlobalLock(mem);
-        memcpy(dst, buf, (size_t)at + html_len);
-        ((char *)dst)[at + html_len] = 0;
-        GlobalUnlock(mem);
-        UINT format = RegisterClipboardFormatA(CLIP_HTML);
-        if (format) SetClipboardData(format, mem);
-        else GlobalFree(mem);
-      }
+    // CF_HTML carries a header with byte offsets into the same buffer, as browsers write it. The
+    // payload is sized from the markup, so a long document isn't dropped; the system owns the block
+    // once SetClipboardData takes it, and every other path frees it.
+    UINT format = RegisterClipboardFormatA(CLIP_HTML);
+    size_t size = format ? cf_html_size(html_len) : 0;
+    HGLOBAL mem = size > 0 ? GlobalAlloc(GMEM_MOVEABLE, size) : NULL;
+    char *dst = mem ? (char *)GlobalLock(mem) : NULL;
+    if (dst && cf_html_write(dst, size, html, html_len)) {
+      GlobalUnlock(mem);
+      if (!SetClipboardData(format, mem)) GlobalFree(mem);
+    } else if (mem) {
+      if (dst) GlobalUnlock(mem);
+      GlobalFree(mem);
     }
   }
   CloseClipboard();
@@ -6951,15 +6992,16 @@ void host_clipboard_read(const uint8_t *format, size_t n, str_cb cb) {
     UINT html_format = RegisterClipboardFormatA(CLIP_HTML);
     HANDLE handle = html_format ? GetClipboardData(html_format) : NULL;
     if (handle) {
-      char *data = (char *)GlobalLock(handle);
-      if (data) {
-        const char *start = strstr(data, "StartFragment:");
-        size_t offset = 0;
-        if (start) offset = (size_t)strtoul(start + 14, NULL, 10);
-        if (offset > 0 && offset < GlobalSize(handle)) {
-          const char *fragment = data + offset;
-          const char *end = strstr(data, "<!--EndFragment-->");
-          size_t len = end && (const char *)end > fragment ? (size_t)(end - fragment) : strlen(fragment);
+      // Another app wrote this block, so it is read within the size the clipboard reports and the
+      // offsets its header names are checked against that size: a header that points outside the
+      // block, or names its end before its start, reads as empty instead of running off the end.
+      size_t raw_cap = GlobalSize(handle);
+      const char *raw = raw_cap > 0 ? (const char *)GlobalLock(handle) : NULL;
+      if (raw) {
+        size_t raw_len = strnlen(raw, raw_cap);
+        size_t len = 0;
+        const char *fragment = cf_html_fragment(raw, raw_len, &len);
+        if (fragment) {
           cb((const uint8_t *)fragment, len);
           GlobalUnlock(handle);
           CloseClipboard();
@@ -6974,14 +7016,14 @@ void host_clipboard_read(const uint8_t *format, size_t n, str_cb cb) {
   }
   HANDLE handle = GetClipboardData(CF_UNICODETEXT);
   if (handle) {
-    wchar_t *wide = (wchar_t *)GlobalLock(handle);
+    // The text is another app's block too: its size bounds the length read, terminator or not.
+    size_t max_wchars = GlobalSize(handle) / sizeof(wchar_t);
+    wchar_t *wide = max_wchars > 0 ? (wchar_t *)GlobalLock(handle) : NULL;
     if (wide) {
-      size_t len = wcslen(wide);
-      char *utf8 = (char *)malloc(len * 4 + 1);
+      size_t wlen = wcsnlen(wide, max_wchars);
+      size_t at = 0;
+      char *utf8 = utf16_to_utf8(wide, wlen, &at);
       if (utf8) {
-        size_t at = 0;
-        for (size_t i = 0; i < len; i++) at += utf8_put((uint32_t)wide[i], utf8 + at);
-        utf8[at] = '\0';
         cb((const uint8_t *)utf8, at);
         free(utf8);
       }
@@ -6993,6 +7035,17 @@ void host_clipboard_read(const uint8_t *format, size_t n, str_cb cb) {
   CloseClipboard();
   cb((const uint8_t *)"", 0);
 }
+
+/** The clipboard answers inside the call (the data is a handle, not a pipe another program
+ *  writes), so there is no deferred read to start: hostClipboardRead answers the value. */
+int32_t host_clipboard_read_start(const uint8_t *format, size_t n) {
+  (void)format;
+  (void)n;
+  return 0;
+}
+int32_t host_clipboard_read_status(void) { return 0; }
+void host_clipboard_read_value(str_cb cb) { cb((const uint8_t *)"", 0); }
+void host_clipboard_read_cancel(void) {}
 
 /** The app's own files: fetch() resolves a page-relative URL against the bundle and reads these. */
 int32_t host_file_size(const uint8_t *path, size_t n) {
@@ -7249,12 +7302,9 @@ void host_bundle_dir(dir_cb cb) {
   const wchar_t *dir = exe;
   DWORD attrs = GetFileAttributesW(candidate);
   if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) dir = candidate;
-  size_t wide_len = wcslen(dir);
-  char *utf8 = (char *)malloc(wide_len * 4 + 1);
-  if (!utf8) return;
   size_t at = 0;
-  for (size_t i = 0; i < wide_len; i++) at += utf8_put((uint32_t)dir[i], utf8 + at);
-  utf8[at] = '\0';
+  char *utf8 = utf16_to_utf8(dir, wcslen(dir), &at);
+  if (!utf8) return;
   cb((const uint8_t *)utf8, at);
   free(utf8);
 }
@@ -7280,6 +7330,7 @@ void host_drop_file_path(int32_t index, str_cb cb) {
   }
   cb((const uint8_t *)g_drop_paths[index], strlen(g_drop_paths[index]));
 }
+
 
 /** The page's cursors: the system's own arrow, hand, text beam and the rest. */
 void host_set_cursor(int32_t cursor) {
