@@ -152,7 +152,6 @@ export const GLOBALS: { file: string; values: string[]; types: string[] }[] = [
       "TreeWalker",
       "UIEvent",
       "ValidityState",
-      "WebGL2RenderingContext",
       "WheelEvent",
       "XMLDocument",
       "XMLSerializer",
@@ -342,6 +341,16 @@ export const GLOBALS: { file: string; values: string[]; types: string[] }[] = [
       "CanvasRenderingContext2D",
       "TextMetrics",
     ],
+  },
+  {
+    // A build's canvas and WebGL classes are behind the generated features module, so the runtime
+    // module that still declares WebGL2RenderingContext as a value is webgl.ts: dom.ts sets the
+    // window property from the feature and no longer re-exports the class.
+    file: "webgl.ts",
+    values: [
+      "WebGL2RenderingContext",
+    ],
+    types: [],
   },
   {
     file: "window.ts",
