@@ -4,7 +4,7 @@
 //   npm test
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -55,6 +55,20 @@ if (existsSync(file)) {
 }
 check("nothing lands loose in the temporary directory",
   !existsSync(join(runtime, `native-pasteboard-${(process.getuid === undefined ? 0 : process.getuid())}.txt`)), "a bare clipboard file exists");
+
+// A symbolic link planted at the directory's name — even one pointing at a 0700 directory of the
+// same user — is not followed: the clipboard must not be written through it.
+const linked = join(dir, "tmp-linked");
+const elsewhere = join(dir, "elsewhere");
+mkdirSync(linked, { recursive: true });
+mkdirSync(elsewhere, { mode: 0o700 });
+const linkName = join(linked, "native-pasteboard-" + (process.getuid === undefined ? 0 : process.getuid()));
+symlinkSync(elsewhere, linkName);
+const linkedEnv: NodeJS.ProcessEnv = { ...env, TMPDIR: linked };
+const lr = spawnSync(exe, [], { encoding: "utf8", env: linkedEnv });
+check("a run with a symlinked clipboard directory still runs", lr.status === 0, `exit ${lr.status}`);
+check("the link is not followed", !existsSync(join(elsewhere, "clipboard.txt")), "a clipboard file appeared through the link");
+check("the link is left as it was", lstatSync(linkName).isSymbolicLink(), "the name is no longer a symbolic link");
 
 if (failed > 0) {
   console.error(`\n${failed} check${failed === 1 ? "" : "s"} failed`);

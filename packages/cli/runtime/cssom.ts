@@ -21,6 +21,8 @@ import type { Decl, FontContext } from "../shared/css/types.ts";
 import { dirty, invalidateStyle, invalidateStyleOf } from "./invalidation.ts";
 import { animationTick } from "./animation.ts";
 import { flushLayoutHook } from "./layout-flush-hook.ts";
+import { isReplaced, len as boxLen, zeroIfNaN } from "./layout/box-model.ts";
+import { containingBlock } from "./layout/positioned.ts";
 import {
   computeStyles, featureSpec, logicalPhysicalProp, paletteName, registerFeatureSpec, registerPaletteName,
   registerVariationSpec, tables, variationSpec,
@@ -43,9 +45,11 @@ import { paintUrlIndex } from "../shared/svg-paint.ts";
 import { filterList, registerFilter } from "./filters.ts";
 import { listCss, lengthText as sharedLengthText, originRows, transformRows } from "../shared/css/transforms.ts";
 import { hasTransform, individualCss, originCss, transformCss } from "./transform.ts";
+import { LAYER_TRANSFORM, willChangeBits } from "./layers.ts";
+import { promoteTransformLayer } from "./compositor.ts";
 import { getSheetContent, setSheetFonts } from "./sheets.ts";
 import { setHintFonts } from "./hints.ts";
-import { ANIMATION_LONGHANDS, TRANSITION_LONGHANDS, animValueText, itemText, valueList } from "../shared/css/anim.ts";
+import { ANIMATION_LONGHANDS, TRANSITION_LONGHANDS, animRows, animValueText, itemText, valueList } from "../shared/css/anim.ts";
 
 /** One declaration held by el.style: the property it sets, and its value and unit. */
 export interface InlineDecl {
@@ -505,6 +509,73 @@ export function setBgTextHook(fn: (el: Node, p: number) => string | null): void 
   bgTextHook = fn;
 }
 
+/**
+ * Whether the element generates a box whose margins and paddings are used. CSSOM reports a
+ * margin's or padding's resolved value only then; an element with no box keeps the percentage it
+ * was computed with, as Chrome does. A block, an inline-block or other atomic inline, and a
+ * replaced inline all generate a box; a non-replaced inline, display:none (and anything inside it)
+ * and display:contents do not.
+ */
+function hasLayoutBox(el: Node): boolean {
+  const display = el.sv[P.P_DISPLAY];
+  if (display === P.D_NONE || display === P.D_CONTENTS) return false;
+  for (let a = el.parentElement; a !== null; a = a.parentElement) {
+    if (a.sv[P.P_DISPLAY] === P.D_NONE) return false;
+  }
+  if (display === P.D_INLINE) return isReplaced(el);
+  return true;
+}
+
+/**
+ * The inline size a percentage margin resolves against, per CSS 2.1 10.2 and 8.3: the containing
+ * block. For an in-flow box that is the parent's content box; for an absolutely positioned box the
+ * padding box of its nearest positioned ancestor; for a fixed box the initial containing block.
+ */
+function containingInlineSize(el: Node): number {
+  const pos = el.sv[P.P_POSITION];
+  if (pos === P.POS_FIXED || pos === P.POS_ABSOLUTE) {
+    // A grid's out-of-flow box whose containing block the grid is takes the grid area it was
+    // placed in (CSS Grid 9.1), not the container's content box.
+    if (el.gridCbValid) return el.gridCbW;
+    // The containing block of a fixed or absolute box is the padding box of the nearest ancestor
+    // that establishes one: a positioned ancestor for absolute boxes, and a transformed,
+    // filtered, clipped or masked one for both (CSS Transform, Filter Effects, Masking). Layout
+    // already works that out; null is the initial containing block, the viewport.
+    const cb = containingBlock(el);
+    return cb instanceof Element ? cb.clientWidth : viewport.w;
+  }
+  // A `display: contents` ancestor generates no box: its children are the items of the nearest
+  // ancestor above it that does, so that box — not the contents wrapper — is their containing
+  // block.
+  let parent = el.parentElement;
+  while (parent !== null && parent.sv[P.P_DISPLAY] === P.D_CONTENTS) parent = parent.parentElement;
+  if (parent !== null) {
+    const d = parent.sv[P.P_DISPLAY];
+    // A grid item's containing block is the grid area it was placed in, not the container's
+    // content box; layout records that area's inline size on the item.
+    if ((d === P.D_GRID || d === P.D_INLINE_GRID || d === P.D_GRID_LANES ||
+        d === P.D_INLINE_GRID_LANES) && el.gridAreaW >= 0) {
+      return el.gridAreaW;
+    }
+  }
+  return parent === null ? viewport.w : contentInlineSize(parent);
+}
+
+/**
+ * The inline size of a box's content box: its padding box less its used padding. A percentage
+ * padding resolves against *its own* containing block, not against the box's own width, so a
+ * 300px-wide box with 10% padding inside a 600px block has 60px of padding a side and 300px of
+ * content.
+ */
+function contentInlineSize(el: Element): number {
+  const w = el.clientWidth;
+  if (!(w > 0)) return 0;
+  const base = containingInlineSize(el);
+  const l = zeroIfNaN(boxLen(el, P.P_PADDING_LEFT, base));
+  const r = zeroIfNaN(boxLen(el, P.P_PADDING_RIGHT, base));
+  return Math.max(0, w - l - r);
+}
+
 export function valueText(p: number, v: number, u: number, currentColor: number, computed: boolean = false): string {
   if (u === P.U_NORMAL) {
     // Chrome reports word-spacing's `normal` as 0px in the computed value; letter-spacing keeps
@@ -554,6 +625,9 @@ export function valueText(p: number, v: number, u: number, currentColor: number,
     case P.P_PAGE: return v < 0 || v >= tables.containerNames.length ? "auto" : tables.containerNames[v];
     case P.P_FLEX_DIRECTION: return keyword(FLEX_DIRECTION_NAMES, v);
     case P.P_FLEX_WRAP: return keyword(FLEX_WRAP_NAMES, v);
+    case P.P_COLOR_SCHEME:
+      // `color-scheme` keeps its keywords in a bit set; the computed value is the words again.
+      return v === P.CS_LIGHT ? "light" : v === P.CS_DARK ? "dark" : v === 0 ? "normal" : "light dark";
     case P.P_ALIGN_CONTENT: return alignKeyword(ALIGN_CONTENT_NAMES, v, P.J_FLEX_START, P.J_FLEX_END, computed);
     case P.P_JUSTIFY_CONTENT: return alignKeyword(JUSTIFY_NAMES, v, P.J_FLEX_START, P.J_FLEX_END, computed);
     case P.P_ALIGN_ITEMS: return alignKeyword(ALIGN_NAMES, v, P.A_FLEX_START, P.A_FLEX_END, computed);
@@ -1159,6 +1233,12 @@ export interface CSSStyleDeclaration {
   removeProperty(name: string): string;
 }
 
+/** Whether a stored timing function (a row id) is the ease curve the transition shorthand omits. */
+function timingRowIsEase(item: number): boolean {
+  const row = animRows.row(item);
+  return row === null || (row.length > 0 ? row[0] : P.TF_EASE) === P.TF_EASE;
+}
+
 export class StyleDeclaration {
   get [Symbol.toStringTag](): string { return "StyleDeclaration"; }
   private el: Element;
@@ -1255,7 +1335,7 @@ export class StyleDeclaration {
     }
     // The old webkit flex spellings read back the standard property's value.
     const lower = written.toLowerCase();
-    const prop = P.WEBKIT_FLEX_ALIASES.has(lower) ? lower.slice("-webkit-".length) : lower;
+    const prop = P.WEBKIT_ALIASES.has(lower) ? lower.slice("-webkit-".length) : lower;
     const ids = shorthandIds(prop);
     if (ids !== null) return this.shorthand(prop, ids);
     const logicalCorner = LOGICAL_CORNER_NAMES.indexOf(prop);
@@ -1347,7 +1427,7 @@ export class StyleDeclaration {
     // A custom property name is case-sensitive and may be written with escapes; every other
     // property name isn't.
     let prop = written.startsWith("--") ? customPropertyName(written) ?? "" : written.toLowerCase();
-    if (P.WEBKIT_FLEX_ALIASES.has(prop)) prop = prop.slice("-webkit-".length);
+    if (P.WEBKIT_ALIASES.has(prop)) prop = prop.slice("-webkit-".length);
     if (prop === "") return;
     const raw = value === null ? "" : String(value);
     const text = raw.trim();
@@ -1365,7 +1445,7 @@ export class StyleDeclaration {
     if (this.computed) return "";
     const written = name.trim();
     let prop = written.startsWith("--") ? customPropertyName(written) ?? "" : written.toLowerCase();
-    if (P.WEBKIT_FLEX_ALIASES.has(prop)) prop = prop.slice("-webkit-".length);
+    if (P.WEBKIT_ALIASES.has(prop)) prop = prop.slice("-webkit-".length);
     if (prop === "") return "";
     const old = this.getPropertyValue(prop);
     if (prop.startsWith("--")) {
@@ -1478,7 +1558,25 @@ export class StyleDeclaration {
     }
     if (out.length === 0) return;
     if (before !== null && before === this.declBlockText()) return;
-    invalidateStyleOf(this.el, true, this.compositesOnly(out));
+    const compositesOnly = this.compositesOnly(out);
+    // A box that already has a transform and no layer of its own moves on the frames after this
+    // one: promote it, so those frames composite the layer instead of painting the page (see
+    // compositor.ts, promoteTransformLayer).
+    if (compositesOnly && this.hasTransformWrite(out) && promoteTransformLayer(this.el)) {
+      invalidateStyleOf(this.el);
+      return;
+    }
+    invalidateStyleOf(this.el, true, compositesOnly);
+  }
+
+  /** Whether this write includes one of the transform-like properties. */
+  private hasTransformWrite(out: Decl[]): boolean {
+    for (const d of out) {
+      if (d.prop !== undefined) continue;
+      if (d.p === P.P_TRANSFORM || d.p === P.P_TRANSLATE || d.p === P.P_ROTATE || d.p === P.P_SCALE)
+        return true;
+    }
+    return false;
   }
 
   /**
@@ -1488,6 +1586,11 @@ export class StyleDeclaration {
    * positioned descendants when it gained one, which is a layout. A frame that changes only these
    * updates the recorded layer instead of repainting the page, the way an animation of the same
    * properties does.
+   *
+   * A `will-change: transform` layer already makes that containing block, and the last paint
+   * recorded the identity transform the compositor moves, so its first transform is a compositor
+   * change too: repainting it would replace the whole page's display list for a value the layer
+   * can take on its own.
    */
   private compositesOnly(out: Decl[]): boolean {
     for (const d of out) {
@@ -1495,7 +1598,7 @@ export class StyleDeclaration {
       if (d.p === P.P_OPACITY) continue;
       if (d.p !== P.P_TRANSFORM && d.p !== P.P_TRANSLATE && d.p !== P.P_ROTATE && d.p !== P.P_SCALE)
         return false;
-      if (!hasTransform(this.el)) return false;
+      if (!hasTransform(this.el) && (willChangeBits(this.el) & LAYER_TRANSFORM) === 0) return false;
     }
     return true;
   }
@@ -1749,13 +1852,39 @@ export class StyleDeclaration {
       lists.push(items);
       if (items.length > layers) layers = items.length;
     }
+    // The transition shorthand leaves out, layer by layer, a longhand whose value is its initial
+    // one (`ease`, `0s` and `normal`): the omitted value re-parses to the same, and Chrome 158
+    // serializes it that way. The duration stays: it is the shorthand's first time, so a layer
+    // always writes it.
+    const isTransition = ids.indexOf(P.P_TRANSITION_BEHAVIOR) >= 0;
+    const durationAt = ids.indexOf(P.P_TRANSITION_DURATION);
+    const timingAt = ids.indexOf(P.P_TRANSITION_TIMING_FUNCTION);
+    const delayAt = ids.indexOf(P.P_TRANSITION_DELAY);
+    const behaviorAt = ids.indexOf(P.P_TRANSITION_BEHAVIOR);
     let out = "";
     for (let i = 0; i < layers; i++) {
       if (i > 0) out += ", ";
+      let written = 0;
       for (let k = 0; k < ids.length; k++) {
-        if (k > 0) out += " ";
         const items = lists[k];
-        out += itemText(ids[k], items[i % items.length]);
+        const item = items[i % items.length];
+        if (isTransition) {
+          // A zero duration goes too, unless the layer has a delay: the shorthand's first time
+          // is always the duration, so `opacity 0s 1s` needs the `0s` to parse.
+          if (k === durationAt && item === 0) {
+            const delayItems = lists[delayAt];
+            if (delayItems[i % delayItems.length] === 0) continue;
+          }
+          // A timing function is a row id, not a kind: compare the row's own kind with ease, so
+          // a cubic-bezier, steps() or linear curve that happens to sit in the row ease uses is
+          // still written. A layer whose function is omitted re-parses as ease.
+          if (k === timingAt && timingRowIsEase(item)) continue;
+          if (k === delayAt && item === 0) continue;
+          if (k === behaviorAt && item === P.TB_NORMAL) continue;
+        }
+        if (written > 0) out += " ";
+        written++;
+        out += itemText(ids[k], item);
       }
     }
     return out;
@@ -1886,6 +2015,14 @@ export class StyleDeclaration {
       if (bgTextHook !== null) {
         const bgText = bgTextHook(this.el, q);
         if (bgText !== null) return bgText;
+      }
+      // CSSOM reports the resolved value of a margin or a padding only for a box whose margins
+      // and paddings are used: a percentage then reads as the pixels it resolves to against the
+      // containing block's inline size, and without a box it keeps the percentage, as Chrome does.
+      if (this.el.su[q] === P.U_PCT && hasLayoutBox(this.el) &&
+        ((q >= P.P_MARGIN_TOP && q <= P.P_MARGIN_LEFT) || (q >= P.P_PADDING_TOP && q <= P.P_PADDING_LEFT))) {
+        const base = containingInlineSize(this.el);
+        if (!Number.isNaN(base)) return numberText((base * this.el.sv[q]) / 100) + "px";
       }
       return valueText(q, this.el.sv[q], this.el.su[q], this.el.sv[P.P_COLOR], true);
     }
@@ -2984,7 +3121,10 @@ function namedProperty(key: string): string | null {
   if (key === "cssFloat") name = "float";
   else if (key.startsWith("--")) name = key;
   else {
-    const dashed = /[A-Z]/.test(key) ? key.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase()) : key;
+    let dashed = /[A-Z]/.test(key) ? key.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase()) : key;
+    // A camelCase spelling of a prefixed property drops the leading dash: `webkitUserSelect` is
+    // `-webkit-user-select`, as the IDL names it.
+    if (!dashed.startsWith("-") && longhandIds("-" + dashed) !== null) dashed = "-" + dashed;
     name = longhandIds(dashed) !== null ? dashed : null;
   }
   NAMED_KEYS.set(key, name === null ? "" : name);

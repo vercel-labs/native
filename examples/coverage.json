@@ -1,6 +1,7 @@
 {
   "tags": {
     "text": "Text shaping, fonts, line breaking and text selection",
+    "streaming-text": "Text appended to laid-out lines every frame, with rows that collapse and shift around it",
     "layout": "Block, flex, grid and lanes layout",
     "paint": "Backgrounds, borders, shadows, images and widget painting",
     "compositing": "Transforms, opacity, layers and compositor work",
@@ -21,7 +22,10 @@
     "components": "UI SDK primitives",
     "framework": "React and Preact integration",
     "images": "Image decoding, scaling and painting",
+    "pixels": "Canvas pixel readback and writes: getImageData, a per-pixel pass and putImageData every frame",
     "networking": "fetch, XHR, WebSocket, EventSource and streams",
+    "websocket": "WebSocket connections and live shared state",
+    "server-sent-events": "EventSource streams, reconnection and resume",
     "dialogs": "Dialogs, menus and popovers",
     "links": "Links and navigation",
     "scroll-linked": "Page scroll driving scene or layout state"
@@ -59,6 +63,13 @@
       "paint",
       "layout",
       "events"
+    ],
+    "tessel": [
+      "streaming-text",
+      "components",
+      "framework",
+      "animation",
+      "canvas2d"
     ],
     "halyard": [
       "components",
@@ -141,6 +152,13 @@
       "layout",
       "events"
     ],
+    "tonal": [
+      "pixels",
+      "canvas2d",
+      "svg",
+      "components",
+      "framework"
+    ],
     "gallery": [
       "virtual-list",
       "scrolling",
@@ -167,6 +185,12 @@
       "framework",
       "layout",
       "components"
+    ],
+    "board": [
+      "websocket",
+      "events",
+      "forms",
+      "layout"
     ],
     "chat": [
       "networking",
@@ -196,6 +220,12 @@
       "dialogs",
       "storage",
       "framework"
+    ],
+    "rollout": [
+      "server-sent-events",
+      "networking",
+      "events",
+      "layout"
     ],
     "editor": [
       "editing",
