@@ -3,13 +3,17 @@
 // the dev tables and the manifest of every module.
 //   npm test
 
-import { spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { fileURLToPath } from "node:url";
-import { BuildCache, changedModules, fastKey, forgetCacheIdentities, moduleName, programIdentity, programKey, programManifest, readBuildRecord, sdkDigest, summarizeModules } from "../compiler/cache.ts";
-import { build, pageDataPath } from "../compiler/build.ts";
+import { BuildCache, changedModules, fastKey, forgetCacheIdentities, moduleName, programIdentity, programKey, programManifest, readBuildRecord, runtimeDataFileNames, sdkDigest, summarizeModules, writeBuildRecord } from "../compiler/cache.ts";
+import { build, outputPaths, pageDataPath, writePageData } from "../compiler/build.ts";
+import { clearBundleDir, copyBundle, installRuntimeDataFile, removeStaleRuntimeLinks } from "../compiler/bundle.ts";
+import { writeUpdateConfig } from "../compiler/updates.ts";
+import { ELEMENT_SET_FILE } from "../compiler/element-set.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -98,6 +102,212 @@ ok("the executable is restored", existsSync(restored));
 ok("the dev tables are restored beside the app", readFileSync(join(appDir, ".native", "dev.json"), "utf8") === '{"page":1}');
 ok("the restored executable runs", readFileSync(restored, "utf8").includes("restored"));
 
+// A temporary name a plant could predict is not used: the cached executable is copied in a fresh
+// directory, so a link planted at the old pid-based name overwrites nothing.
+if (process.platform !== "win32") {
+  const target = join(work, "out", "restored-planted");
+  const externalRestore = join(work, "external-restore.txt");
+  writeFileSync(externalRestore, "external");
+  symlinkSync(externalRestore, `${target}.native-${process.pid}`, "file");
+  cache!.restore(hit!, target, null);
+  ok("a planted cache restore temp link is not followed",
+    readFileSync(externalRestore, "utf8") === "external" && readFileSync(target, "utf8").includes("restored"));
+}
+
+// Replacing a bundle's files keeps the runtime's data files: a symbolic link beside the
+// executable names each one, and a page-only build runs no compiler to put it back.
+const bundleDir = join(work, "bundle");
+mkdirSync(bundleDir, { recursive: true });
+writeFileSync(join(bundleDir, "icudt78l.dat"), "icu data");
+writeFileSync(join(bundleDir, "stale.txt"), "old");
+mkdirSync(join(bundleDir, "nested", "deeper"), { recursive: true });
+writeFileSync(join(bundleDir, "nested", "deeper", "old.txt"), "old");
+const asset = join(work, "asset.txt");
+writeFileSync(asset, "new");
+copyBundle([{ source: asset, dest: "asset.txt" }], bundleDir, ["icudt78l.dat"]);
+ok("a bundle rebuild keeps the runtime data file", readFileSync(join(bundleDir, "icudt78l.dat"), "utf8") === "icu data");
+ok("a bundle rebuild removes the file it replaced", !existsSync(join(bundleDir, "stale.txt")));
+ok("a bundle rebuild removes a nested directory", !existsSync(join(bundleDir, "nested")));
+ok("a bundle rebuild copies the app's files", readFileSync(join(bundleDir, "asset.txt"), "utf8") === "new");
+
+// The cleanup never follows a symbolic link: a linked resources path is removed itself and
+// replaced, a linked entry inside it is unlinked rather than recursed through, and a directory
+// that resolves outside the build's output is refused. An untrusted project can plant these.
+if (process.platform !== "win32") {
+  const linkedAsset = join(work, "linked-asset.txt");
+  writeFileSync(linkedAsset, "asset");
+
+  const target = join(work, "bundle-target");
+  mkdirSync(target, { recursive: true });
+  writeFileSync(join(target, "keep.txt"), "outside");
+  const link = join(work, "bundle-link");
+  symlinkSync(target, link, "dir");
+  copyBundle([{ source: linkedAsset, dest: "asset.txt" }], link);
+  ok("a linked bundle directory is replaced, not followed",
+    existsSync(join(target, "keep.txt")) && !lstatSync(link).isSymbolicLink() &&
+    readFileSync(join(link, "asset.txt"), "utf8") === "asset");
+
+  const outer = join(work, "bundle-outer");
+  mkdirSync(outer, { recursive: true });
+  const outside = join(work, "bundle-outside");
+  mkdirSync(outside, { recursive: true });
+  writeFileSync(join(outside, "keep.txt"), "outside");
+  symlinkSync(outside, join(outer, "sub"), "dir");
+  copyBundle([{ source: linkedAsset, dest: "asset.txt" }], outer);
+  ok("a linked directory inside the bundle is unlinked, not emptied",
+    existsSync(join(outside, "keep.txt")) && !existsSync(join(outer, "sub")) &&
+    readFileSync(join(outer, "asset.txt"), "utf8") === "asset");
+
+  const root = join(work, "bundle-root");
+  mkdirSync(root, { recursive: true });
+  const elsewhere = join(work, "bundle-elsewhere", "resources");
+  mkdirSync(elsewhere, { recursive: true });
+  writeFileSync(join(elsewhere, "keep.txt"), "outside");
+  let refused = false;
+  try {
+    copyBundle([{ source: linkedAsset, dest: "asset.txt" }], elsewhere, [], root);
+  } catch {
+    refused = true;
+  }
+  ok("a directory outside the output root is refused",
+    refused && existsSync(join(elsewhere, "keep.txt")) && !existsSync(join(elsewhere, "asset.txt")));
+
+  // A dangling link beside the executable is removed only when it pointed into the bundle's
+  // resources; an unrelated link there is left alone.
+  const beside2 = join(work, "stale-beside");
+  const resources2 = join(work, "stale-resources");
+  mkdirSync(beside2, { recursive: true });
+  mkdirSync(resources2, { recursive: true });
+  writeFileSync(join(resources2, "keep.dat"), "kept");
+  symlinkSync(join("..", "stale-resources", "gone.dat"), join(beside2, "gone.dat"), "file");
+  symlinkSync(join("..", "stale-resources", "keep.dat"), join(beside2, "keep.dat"), "file");
+  symlinkSync("/nonexistent-elsewhere", join(beside2, "unrelated"), "file");
+  removeStaleRuntimeLinks(beside2, resources2);
+  const linkAt = (path: string): boolean => lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+  ok("a stale link into the resources is removed", !linkAt(join(beside2, "gone.dat")));
+  ok("a live link into the resources is kept", linkAt(join(beside2, "keep.dat")));
+  ok("an unrelated link beside the executable is kept", linkAt(join(beside2, "unrelated")));
+
+  // A runtime data copy uses a fresh directory beside the destination: a planted pid-based
+  // temporary link is not followed, and a destination that is a link is refused.
+  const dataRoot = join(work, "data-root");
+  mkdirSync(dataRoot, { recursive: true });
+  const dataFrom = join(work, "data-from");
+  writeFileSync(dataFrom, "payload");
+  const dataTo = join(dataRoot, "icudt78l.dat");
+  const externalData = join(work, "external-data.txt");
+  writeFileSync(externalData, "external");
+  symlinkSync(externalData, `${dataTo}.native-${process.pid}`, "file");
+  installRuntimeDataFile(dataFrom, dataTo, dataRoot);
+  ok("a planted runtime data temp link is not followed",
+    readFileSync(externalData, "utf8") === "external" && readFileSync(dataTo, "utf8") === "payload");
+  ok("the runtime data source is consumed", !existsSync(dataFrom));
+  const dataFrom2 = join(work, "data-from-2");
+  writeFileSync(dataFrom2, "payload");
+  let refusedData = false;
+  try {
+    installRuntimeDataFile(dataFrom2, externalData, dataRoot);
+  } catch {
+    refusedData = true;
+  }
+  ok("a linked runtime data destination is refused",
+    refusedData && readFileSync(externalData, "utf8") === "external");
+
+  // Page-table writes: a planted temporary link is not followed, and a linked tables directory
+  // is refused instead of written through.
+  const pageRes = join(work, "page-res");
+  mkdirSync(join(pageRes, ".native"), { recursive: true });
+  const externalPage = join(work, "external-page.txt");
+  writeFileSync(externalPage, "external");
+  symlinkSync(externalPage, join(pageRes, ".native", "page.json.tmp"), "file");
+  writePageData(pageRes, { tables: { planted: 1 } } as unknown as Parameters<typeof writePageData>[1], pageRes);
+  ok("a planted page-table temp link is not followed", readFileSync(externalPage, "utf8") === "external");
+  ok("the page tables are written", JSON.parse(readFileSync(pageDataPath(pageRes), "utf8")).planted === 1);
+
+  const badPageRes = join(work, "page-bad");
+  mkdirSync(badPageRes, { recursive: true });
+  const outsideTables = join(work, "outside-tables");
+  mkdirSync(outsideTables, { recursive: true });
+  symlinkSync(outsideTables, join(badPageRes, ".native"), "dir");
+  const buildUrl = pathToFileURL(join(ROOT, "compiler", "build.ts")).href;
+  const childRun = spawnSync(process.execPath, ["-e",
+    `import { writePageData } from ${JSON.stringify(buildUrl)}; writePageData(${JSON.stringify(badPageRes)}, { tables: {} });`],
+    { encoding: "utf8" });
+  ok("a linked page-tables directory is refused", childRun.status !== 0 && readdirSync(outsideTables).length === 0);
+
+  // A cleanup keeps only the regular files it is told to keep: a directory or a link planted at
+  // a kept name goes with everything else, so a kept name cannot carry a link into a later write.
+  const keepDir = join(work, "keep-dir");
+  mkdirSync(join(keepDir, ".native"), { recursive: true });
+  const keepExternal = join(work, "keep-external.txt");
+  writeFileSync(keepExternal, "external");
+  symlinkSync(keepExternal, join(keepDir, ".native", "update.json.tmp"), "file");
+  writeFileSync(join(keepDir, "icudt78l.dat"), "data");
+  symlinkSync(keepExternal, join(keepDir, "linked.dat"), "file");
+  clearBundleDir(keepDir, [".native", "icudt78l.dat", "linked.dat"], keepDir);
+  ok("a kept name that is a directory is removed",
+    !existsSync(join(keepDir, ".native")) && readFileSync(keepExternal, "utf8") === "external");
+  ok("a kept name that is a link is unlinked",
+    !existsSync(join(keepDir, "linked.dat")) && readFileSync(keepExternal, "utf8") === "external");
+  ok("a kept regular file survives the clean", readFileSync(join(keepDir, "icudt78l.dat"), "utf8") === "data");
+
+  // The update config is written through a fresh exclusive name in a real directory: a planted
+  // update.json.tmp link cannot redirect it, and a linked tables directory is refused.
+  const updateRes = join(work, "update-res");
+  const updateManifest = join(work, "update-app.webmanifest");
+  const updateHtml = join(work, "update-app.html");
+  writeFileSync(updateManifest, JSON.stringify({ name: "Up", version: "2.0.0", update_url: "https://example.com/u.json" }));
+  writeFileSync(updateHtml, `<!doctype html><html><head><link rel="manifest" href="update-app.webmanifest"></head><body></body></html>`);
+  mkdirSync(join(updateRes, ".native"), { recursive: true });
+  const updateOutside = join(work, "update-external.txt");
+  writeFileSync(updateOutside, "external");
+  symlinkSync(updateOutside, join(updateRes, ".native", "update.json.tmp"), "file");
+  const updateConfig = writeUpdateConfig(updateRes, updateHtml);
+  ok("a planted update temp link is not followed", readFileSync(updateOutside, "utf8") === "external");
+  ok("the update config is written",
+    updateConfig !== null && JSON.parse(readFileSync(join(updateRes, ".native", "update.json"), "utf8")).version === "2.0.0");
+
+  const linkedUpdateRes = join(work, "update-linked");
+  mkdirSync(linkedUpdateRes, { recursive: true });
+  const updateOutsideDir = join(work, "update-outside-dir");
+  mkdirSync(updateOutsideDir, { recursive: true });
+  symlinkSync(updateOutsideDir, join(linkedUpdateRes, ".native"), "dir");
+  let updateRefused = false;
+  try {
+    writeUpdateConfig(linkedUpdateRes, updateHtml);
+  } catch {
+    updateRefused = true;
+  }
+  ok("a linked update directory is refused",
+    updateRefused && readdirSync(updateOutsideDir).length === 0);
+
+  // The names a cleanup may keep come from the runtime pack, never a project's build record: the
+  // pack's data list is read for its file names, and a path that climbs out names nothing.
+  const fakePack = join(work, "fake-pack");
+  mkdirSync(fakePack, { recursive: true });
+  writeFileSync(join(fakePack, "runtime-pack.json"), JSON.stringify({ data: [
+    { path: "artifacts/icu/icudt78l.dat" },
+    { path: "../escape.dat" },
+    { path: "nested/other.dat" },
+    { path: "plain.dat" },
+  ] }));
+  const savedPack = process.env["SCRIPTC_RUNTIME_PACK"];
+  process.env["SCRIPTC_RUNTIME_PACK"] = fakePack;
+  forgetCacheIdentities();
+  const packNames = runtimeDataFileNames();
+  if (savedPack === undefined) delete process.env["SCRIPTC_RUNTIME_PACK"];
+  else process.env["SCRIPTC_RUNTIME_PACK"] = savedPack;
+  forgetCacheIdentities();
+  ok("runtime data names are the pack's own files", packNames.join(",") === "icudt78l.dat,other.dat,plain.dat");
+}
+
+// A record rewrite without data names keeps the ones the compile recorded: a later page-only
+// build may keep exactly those, never what a planted link claims.
+const recordOut = join(work, "record-out");
+writeBuildRecord(work, recordOut, { program: "p", size: 1, mtimeMs: 1, data: ["icudt78l.dat"] });
+writeBuildRecord(work, recordOut, { program: "p", size: 2, mtimeMs: 2 });
+ok("a record rewrite keeps the runtime data names", readBuildRecord(work, recordOut)?.data?.join(",") === "icudt78l.dat");
+
 // Restoring lands a new executable while a dev session still runs the old one: the write
 // goes to a temporary name and is renamed, so a running executable is never written into.
 const running = join(work, "running");
@@ -112,6 +322,110 @@ try {
 }
 child.kill();
 ok("a running executable is replaced, not written into", replaced && readFileSync(running, "utf8").includes("restored"));
+
+// The compiler and the runtime pack behind a wrapper are part of the key. These rows come before
+// the build() assertions below, so a host whose bundle layout fails those (macOS, the page-table
+// path) still reports them.
+const savedWrapperCompiler = process.env["NATIVE_SCRIPTC"];
+const savedWrapperPack = process.env["SCRIPTC_RUNTIME_PACK"];
+try {
+  // A wrapper around a compiler built from source: the wrapper names the JavaScript front end,
+  // and the toolchain it runs — the native compiler and its runtime pack — sits under it in the
+  // same tree. Swapping either in place rebuilds nothing visible in the wrapper or its dist, so
+  // the cache must key on the resolved compiler and pack, not stop at the wrapper.
+  const tree = join(work, "tree");
+  mkdirSync(join(tree, "bin"), { recursive: true });
+  mkdirSync(join(tree, "packages", "cli", "dist"), { recursive: true });
+  mkdirSync(join(tree, "runtime"), { recursive: true });
+  writeFileSync(join(tree, "bin", "scriptc.exe"), "#!/bin/sh\nexit 0\n");
+  writeFileSync(join(tree, "bin", "scriptc.exe.json"),
+    JSON.stringify({ tsc_ts: "../packages/cli/dist/main.js", runtime_pack: "../runtime" }));
+  writeFileSync(join(tree, "packages", "cli", "dist", "main.js"), "frontend one\n");
+  writeFileSync(join(tree, "runtime", "runtime-pack.json"), '{"runtime_abi":54,"units":"one"}');
+  const treeWrapper = join(work, "wrappers-tree", "scriptc");
+  mkdirSync(dirname(treeWrapper), { recursive: true });
+  writeFileSync(treeWrapper, `#!/bin/sh\nexec node ${join(tree, "packages", "cli", "dist", "main.js")} "$@"\n`);
+  process.env["NATIVE_SCRIPTC"] = treeWrapper;
+  delete process.env["SCRIPTC_RUNTIME_PACK"];
+  forgetCacheIdentities();
+  const wrappedTree = fastKey(options);
+  cache!.save({ key: programKey(wrappedTree, new Map()), fast: wrappedTree, out: output, dev: false,
+    bin: fakeBin, summary: "", stderr: "", diagnostics: "", files: new Map() });
+
+  const treeBin = join(tree, "bin", "scriptc.exe");
+  const treeBinStat = statSync(treeBin);
+  writeFileSync(treeBin, "#!/bin/sh\nexit 1\n");
+  utimesSync(treeBin, treeBinStat.atime, treeBinStat.mtime);
+  forgetCacheIdentities();
+  const wrappedTreeRebuilt = fastKey(options);
+  ok("the compiler under a wrapper rebuilt in place changes the key", wrappedTreeRebuilt !== wrappedTree);
+  ok("a rebuild under a wrapper misses the entry the old toolchain stored", cache!.lookupFast(wrappedTreeRebuilt) === null);
+
+  const treePack = join(tree, "runtime", "runtime-pack.json");
+  const treePackStat = statSync(treePack);
+  writeFileSync(treePack, '{"runtime_abi":54,"units":"two"}');
+  utimesSync(treePack, treePackStat.atime, treePackStat.mtime);
+  forgetCacheIdentities();
+  ok("the runtime pack under a wrapper rebuilt in place changes the key", fastKey(options) !== wrappedTreeRebuilt);
+
+  // An install whose postinstall never ran: node_modules/scriptc/bin/scriptc.exe is still the
+  // placeholder, and the compiler that runs is the platform package's binary. The key follows
+  // that binary, the dist its manifest names, and the pack for the target it states.
+  const install = join(work, "placeholder-install");
+  const installedScriptc = join(install, "node_modules", "scriptc");
+  mkdirSync(join(installedScriptc, "bin"), { recursive: true });
+  writeFileSync(join(installedScriptc, "package.json"), '{"name":"scriptc"}');
+  writeFileSync(join(installedScriptc, "bin", "scriptc.exe"), "#!/usr/bin/env node\n// placeholder\n");
+  const platform = join(install, "node_modules", "@scriptc", "cli-test-arch");
+  mkdirSync(join(platform, "dist", "bin"), { recursive: true });
+  mkdirSync(join(platform, "dist", "lib"), { recursive: true });
+  writeFileSync(join(platform, "dist", "bin", "scriptc.exe"), "#!/bin/sh\nexit 0\n");
+  writeFileSync(join(platform, "dist", "bin", "scriptc.json"),
+    JSON.stringify({ compiler_version: "0.4.17", target: "test-arch", tsc_ts: "../lib/frontend.js" }));
+  writeFileSync(join(platform, "dist", "lib", "frontend.js"), "platform one\n");
+  const packDir = join(install, "node_modules", "@scriptc", "runtime-test-arch");
+  mkdirSync(packDir, { recursive: true });
+  writeFileSync(join(packDir, "package.json"), '{"name":"@scriptc/runtime-test-arch"}');
+  writeFileSync(join(packDir, "runtime-pack.json"), '{"runtime_abi":54,"units":"one"}');
+  writeFileSync(join(install, "main.js"), "frontend\n");
+  const installWrapper = join(work, "wrappers-placeholder", "scriptc");
+  mkdirSync(dirname(installWrapper), { recursive: true });
+  writeFileSync(installWrapper, `#!/bin/sh\nexec node ${join(install, "main.js")} "$@"\n`);
+  process.env["NATIVE_SCRIPTC"] = installWrapper;
+  delete process.env["SCRIPTC_RUNTIME_PACK"];
+  forgetCacheIdentities();
+  const placeholderKey = fastKey(options);
+
+  const platformBin = join(platform, "dist", "bin", "scriptc.exe");
+  const platformBinStat = statSync(platformBin);
+  writeFileSync(platformBin, "#!/bin/sh\nexit 1\n");
+  utimesSync(platformBin, platformBinStat.atime, platformBinStat.mtime);
+  forgetCacheIdentities();
+  const platformRebuilt = fastKey(options);
+  ok("the platform compiler a placeholder install runs is part of the key", platformRebuilt !== placeholderKey);
+
+  const platformDist = join(platform, "dist", "lib", "frontend.js");
+  const platformDistStat = statSync(platformDist);
+  writeFileSync(platformDist, "platform two\n");
+  utimesSync(platformDist, platformDistStat.atime, platformDistStat.mtime);
+  forgetCacheIdentities();
+  const platformDistChanged = fastKey(options);
+  ok("the dist a platform compiler names is part of the key", platformDistChanged !== platformRebuilt);
+
+  const platformPack = join(packDir, "runtime-pack.json");
+  const platformPackStat = statSync(platformPack);
+  writeFileSync(platformPack, '{"runtime_abi":54,"units":"two"}');
+  utimesSync(platformPack, platformPackStat.atime, platformPackStat.mtime);
+  forgetCacheIdentities();
+  ok("the runtime pack for a platform compiler's target is part of the key", fastKey(options) !== platformDistChanged);
+} finally {
+  // A wrapper leaves its own compiler and pack named: put back whatever the run had.
+  if (savedWrapperCompiler === undefined) delete process.env["NATIVE_SCRIPTC"];
+  else process.env["NATIVE_SCRIPTC"] = savedWrapperCompiler;
+  if (savedWrapperPack === undefined) delete process.env["SCRIPTC_RUNTIME_PACK"];
+  else process.env["SCRIPTC_RUNTIME_PACK"] = savedWrapperPack;
+  forgetCacheIdentities();
+}
 
 // A release entry carries the page tables its bundle needs, and the identity of the program its
 // executable compiles. An edit to the page alone leaves that identity as it is; the app's scripts
@@ -134,22 +448,96 @@ cache!.save({
   bin: fakeBin,
   pageData: releasePage,
   program,
+  elementSet: { tags: ["p"], complete: true },
   summary: "1 node, 0 rules (0 conditional, 0 dead removed)",
   stderr: "",
   diagnostics: "",
   files: releaseFiles,
 });
 
+// macOS runs a bundled build's executable inside its .app, with the app's files in
+// Contents/Resources; elsewhere both sit beside the requested output.
+const written = outputPaths(output, true).executable;
+const resDir = outputPaths(output, true).resources;
+
+// A project's build record cannot name what a bundle keeps: the record's data names are never
+// consulted, and a planted .native directory (holding a link a later update write could follow)
+// does not survive a Linux bundle's clean.
+let plantedResources: string | null = null;
+let plantedOutside = "";
+if (process.platform !== "win32") {
+  plantedResources = resDir;
+  mkdirSync(join(plantedResources, ".native"), { recursive: true });
+  plantedOutside = join(work, "planted-outside.txt");
+  writeFileSync(plantedOutside, "outside");
+  symlinkSync(plantedOutside, join(plantedResources, ".native", "update.json.tmp"), "file");
+  writeBuildRecord(appDir, written, { program, size: 1, mtimeMs: 1, data: [".native", "icudt78l.dat"] });
+}
+
 // A build answered from the cache doesn't run the compiler: the entry's executable is the
 // build's output, the bundle gets the entry's page tables, and the build reports itself cached.
 process.env["NATIVE_CACHE_DIR"] = join(work, "cache");
 const result = await build(appDir, output);
 ok("build() answers from the cache", result.cached);
-ok("build() writes the stored executable", readFileSync(output, "utf8").includes("restored"));
-ok("build() writes the entry's page tables into the bundle", readFileSync(pageDataPath(output + ".resources"), "utf8") === '{"title":"tables"}');
-ok("build() returns the requested output", result.output === output);
-ok("build() records the program its executable compiles", readBuildRecord(appDir, output)?.program === program);
+ok("build() writes the stored executable", readFileSync(written, "utf8").includes("restored"));
+ok("build() writes the entry's page tables into the bundle", readFileSync(pageDataPath(resDir), "utf8") === '{"title":"tables"}');
+ok("build() returns the executable it wrote", result.output === written);
+ok("build() records the program its executable compiles", readBuildRecord(appDir, written)?.program === program);
 ok("a build record is kept per output", readBuildRecord(appDir, join(work, "elsewhere")) === null);
+const factPath = join(appDir, ".native", ELEMENT_SET_FILE);
+ok("a cached build writes the element-set fact",
+  existsSync(factPath) && JSON.parse(readFileSync(factPath, "utf8")).tags.join(",") === "p");
+
+// A dev session answered from the cache writes the fact too: the write is not inside the
+// release-only bundle branch, and the entry carries the fact a dev compile computed.
+const devFast = fastKey({ ...options, dev: true });
+cache!.save({
+  key: programKey(devFast, new Map()),
+  fast: devFast,
+  out: output,
+  dev: true,
+  bin: fakeBin,
+  devData,
+  elementSet: { tags: ["dialog"], complete: true },
+  summary: "",
+  stderr: "",
+  diagnostics: "",
+  files: new Map(),
+});
+const devResult = await build(appDir, output, true);
+ok("a cached dev build is answered from the cache", devResult.cached);
+ok("a cached dev build writes the element-set fact",
+  JSON.parse(readFileSync(factPath, "utf8")).tags.join(",") === "dialog");
+// A project cannot aim the cached build's fact write outside the build directory: a linked
+// fact refuses the build, and the outside file it points at is untouched.
+if (process.platform !== "win32") {
+  const outsideFact = join(work, "outside-element-set.txt");
+  writeFileSync(outsideFact, "outside");
+  rmSync(factPath, { force: true });
+  symlinkSync(outsideFact, factPath, "file");
+  let refusedFact = false;
+  try {
+    await build(appDir, output, true);
+  } catch {
+    refusedFact = true;
+  }
+  ok("a linked element-set fact refuses the build",
+    refusedFact && readFileSync(outsideFact, "utf8") === "outside");
+  rmSync(factPath, { force: true });
+}
+if (plantedResources !== null) {
+  ok("a record's data names cannot keep a planted link",
+    lstatSync(join(plantedResources, ".native", "update.json.tmp"), { throwIfNoEntry: false }) === undefined &&
+    readFileSync(plantedOutside, "utf8") === "outside");
+  const cachedHtml = join(work, "cached-update.html");
+  const cachedManifest = join(work, "cached-update.webmanifest");
+  writeFileSync(cachedManifest, JSON.stringify({ name: "Up", update_url: "https://example.com/u.json" }));
+  writeFileSync(cachedHtml,
+    `<!doctype html><html><head><link rel="manifest" href="cached-update.webmanifest"></head><body></body></html>`);
+  writeUpdateConfig(plantedResources, cachedHtml);
+  ok("an update write after a cached build follows no planted link",
+    readFileSync(plantedOutside, "utf8") === "outside");
+}
 
 // The manifest tells a dev session which modules an edit changed.
 const before = new Map([["src/app.ts", "a"], ["src/gen.ts", "b"], ["src/gone.ts", "c"]]);

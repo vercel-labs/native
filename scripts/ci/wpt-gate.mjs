@@ -6,8 +6,11 @@
 //
 // The Chrome baseline is the pinned headless Chrome verdict for every page. Live Chrome runs on
 // deltas are a separate, optional pass; this gate's verdict is the two baselines plus batch
-// validity. Without a native baseline, the pages the base branch's committed results already
-// record as an error or a crash are known, and only new errors count toward the cap.
+// validity. Without a native baseline, the pages the base branch's committed results do not
+// record as a pass are known: a page that already failed has no passing behaviour to regress, and
+// its failure mode can differ between the committed macOS run and this Linux run. Only new errors
+// count toward the cap. Once a native Linux baseline exists, its statuses are authoritative and
+// the strict rule applies.
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 
@@ -34,12 +37,15 @@ function git(cwd, args) {
 }
 
 /**
- * The pages the base branch's committed results already record as an error or a crash. The gate
- * reads them from the base commit, never from the pull request's tree, so a pull request that
- * edits results.json cannot widen its own known list. A missing, empty or unreadable base
- * answers nothing, and the gate then treats every error as new, as it does without a baseline.
+ * The pages the base branch's committed results do not record as a pass: error, crash and fail.
+ * A page that already failed has no passing behaviour to regress, and a cross-platform fallback
+ * (the committed results are macOS, the run is Linux) must not call its different failure mode a
+ * new error. The gate reads them from the base commit, never from the pull request's tree, so a
+ * pull request that edits results.json cannot widen its own known list. A missing, empty or
+ * unreadable base answers nothing, and the gate then treats every error as new, as it does
+ * without a baseline.
  */
-export function knownErrorsFromBase(baseRef, cwd = process.cwd()) {
+export function knownNonPassFromBase(baseRef, cwd = process.cwd()) {
   if (typeof baseRef !== "string" || baseRef === "" || baseRef.startsWith("-")) return [];
   if (spawnSync("git", ["check-ref-format", "--branch", baseRef]).status !== 0) return [];
   let rev = `origin/${baseRef}`;
@@ -53,7 +59,7 @@ export function knownErrorsFromBase(baseRef, cwd = process.cwd()) {
     const data = JSON.parse(out);
     const results = Array.isArray(data) ? data : data.results;
     if (!Array.isArray(results)) return [];
-    return results.filter((result) => result?.status === "error" || result?.status === "crash");
+    return results.filter((result) => result?.status === "error" || result?.status === "crash" || result?.status === "fail");
   } catch {
     return [];
   }
@@ -88,7 +94,7 @@ export function evaluate(results, nativeBaseline, chromeBaseline, { maxErrorRate
   const errors = runnable.filter((result) => result.status === "error" || result.status === "crash");
   const buildFailures = results.filter((result) => /build failed|no output/i.test(result.reason ?? ""));
   const chromeFails = (path) => chrome.get(path)?.status === "fail";
-  const knownError = new Set((knownErrors ?? []).map((result) => result.path));
+  const knownBase = new Map((knownErrors ?? []).map((result) => [result.path, result.status]));
   const lost = [];
   const gained = [];
   const newErrors = [];
@@ -96,8 +102,17 @@ export function evaluate(results, nativeBaseline, chromeBaseline, { maxErrorRate
     const before = native.get(result.path);
     if (before?.status === "pass" && result.status !== "pass" && !chromeFails(result.path)) lost.push(result);
     if (before !== undefined && before.status !== "pass" && result.status === "pass" && !chromeFails(result.path)) gained.push(result);
+    // A crash is a real bug: only a page that already crashed counts as known. An error on a
+    // page that already failed is that same never-passing page failing differently on another
+    // host (the fallback is a macOS file and the run is Linux), so it is not a new error; with a
+    // native baseline the error/crash rows keep their existing meaning.
+    const baseStatus = before?.status ?? knownBase.get(result.path);
     const known =
-      before?.status === "error" || before?.status === "crash" || knownError.has(result.path);
+      result.status === "crash"
+        ? baseStatus === "crash"
+        : before !== undefined
+          ? before.status === "error" || before.status === "crash"
+          : baseStatus !== undefined && baseStatus !== "pass";
     if ((result.status === "error" || result.status === "crash") && !known) newErrors.push(result);
   }
   const errorRate = runnable.length === 0 ? 0 : newErrors.length / runnable.length;
@@ -159,7 +174,7 @@ function main() {
   const merged = mergeResults(files);
   const native = nativeFile === undefined ? null : readResults(nativeFile);
   const chrome = chromeFile === undefined ? null : readResults(chromeFile);
-  const knownErrors = nativeFile === undefined && baseRef !== "" ? knownErrorsFromBase(baseRef) : [];
+  const knownErrors = nativeFile === undefined && baseRef !== "" ? knownNonPassFromBase(baseRef) : [];
   const verdict = evaluate(merged.results, native, chrome, { maxErrorRate, allowEmpty, knownErrors });
   const out = value("--out");
   if (out !== undefined) writeFileSync(out, `${JSON.stringify(merged, null, 2)}\n`);
