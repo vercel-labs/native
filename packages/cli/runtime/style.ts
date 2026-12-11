@@ -2433,6 +2433,8 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
   // Any value this pass writes can change a font run, so the remembered one is dropped here
   // rather than compared property by property on every font lookup.
   el.featValid = false;
+  // The node is being computed, so a write made while it was detached has been resolved.
+  el.styleStale = false;
   styleGen++;
   // Every value below can change a used display or spacing, so what this node remembered from
   // its previous pass is dropped. Other nodes keep theirs.
@@ -3335,8 +3337,13 @@ function fullSubtree(c: Node, parent: Node | null): void {
  * branches whose own declarations are computed from them — a value that inherits explicitly, names
  * currentColor, or is one the element transitions or animates (elementMovesFor), since only a
  * compute compares the value a transition starts from.
+ *
+ * The dependency check takes the full set of values that moved, not just the inherited ones: a
+ * descendant's `inherit` reads a parent's own value even when that property doesn't inherit (a
+ * background, an opacity), so a value the walk has nothing to hand down can still be what a
+ * descendant's declaration resolves from.
  */
-function fastWalk(el: Node, mask: Uint32Array, list: number[]): void {
+function fastWalk(el: Node, mask: Uint32Array, moved: Uint32Array, list: number[]): void {
   // The flattened tree is the inheritance tree, and where a shadow tree or a slot is involved it
   // is not the DOM's.
   if (el.shadowTree() !== null || el.localName === "slot") {
@@ -3356,7 +3363,7 @@ function fastWalk(el: Node, mask: Uint32Array, list: number[]): void {
       fullSubtree(c, el);
       continue;
     }
-    if (c.pseudoKind !== P.PE_NONE || c.sv.length === 0 || dependsOnAny(c.inhDepends, mask)) {
+    if (c.pseudoKind !== P.PE_NONE || c.sv.length === 0 || dependsOnAny(c.inhDepends, moved)) {
       fullSubtree(c, el);
       continue;
     }
@@ -3371,7 +3378,7 @@ function fastWalk(el: Node, mask: Uint32Array, list: number[]): void {
     // A copied value can change the box's layout (a font size moves its text), and only the
     // style pass tells layout so: a full pass does it in styleDescendants, this walk here.
     noteLayoutInputs(c);
-    fastWalk(c, mask, list);
+    fastWalk(c, mask, moved, list);
   }
 }
 
@@ -3427,7 +3434,7 @@ export function restyleSubtree(root: Node, parent: Node | null): void {
       }
     }
   } else {
-    fastWalk(root, inheritedMask, changed.list);
+    fastWalk(root, inheritedMask, changed.mask, changed.list);
   }
   // The root's text or children can have moved without its style (an emptied box), and only
   // styleDescendants tells layout so otherwise.
