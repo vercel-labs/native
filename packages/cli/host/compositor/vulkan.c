@@ -17,10 +17,43 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <pthread.h>
+#include <time.h>
 
 #include "backend.h"
 #include "shader_manifest_vk.h"
 #include "vulkan.h"
+#include "../linux_window.h"
+
+// The platform surface structs are declared by <vulkan/vulkan_wayland.h> and
+// <vulkan/vulkan_xcb.h>, which include the servers' own client headers. The host carries neither
+// header, so the two structs (and their sType values, fixed by the extensions) are repeated here;
+// they are ABI definitions, not toolkit code.
+#define NATIVE_VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR 1000005000
+#define NATIVE_VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR 1000006000
+
+typedef struct {
+  VkStructureType sType;
+  const void *pNext;
+  VkFlags flags;
+  void *connection; // xcb_connection_t *
+  uint32_t window;  // xcb_window_t
+} NativeXcbSurfaceCreateInfoKHR;
+
+typedef struct {
+  VkStructureType sType;
+  const void *pNext;
+  VkFlags flags;
+  void *display; // struct wl_display *
+  void *surface; // struct wl_surface *
+} NativeWaylandSurfaceCreateInfoKHR;
+
+typedef VkResult (*PFN_native_create_xcb_surface)(VkInstance, const NativeXcbSurfaceCreateInfoKHR *,
+                                                  const VkAllocationCallbacks *, VkSurfaceKHR *);
+typedef VkResult (*PFN_native_create_wayland_surface)(VkInstance,
+                                                      const NativeWaylandSurfaceCreateInfoKHR *,
+                                                      const VkAllocationCallbacks *,
+                                                      VkSurfaceKHR *);
 
 // The precompiled module: one VkShaderModule shared by every pipeline.
 #include "generated/shaders_spv.h"
@@ -60,7 +93,30 @@ typedef struct {
   int image;  // image slabs stay apart from buffer slabs (bufferImageGranularity)
 } VkSlab;
 
+/** One slot of the presenter's stage ring: a device-local image the main thread renders this
+ *  frame's picture into, and the host-visible buffer the picture is uploaded through. */
 typedef struct {
+  VkImage image;
+  VkImageView view;
+  VkDeviceMemory mem;
+  VkBuffer buf;
+  VkDeviceMemory buf_mem;
+  void *buf_ptr;
+  size_t buf_size;
+  VkCommandBuffer cmd;
+  VkFence fence;
+  VkSemaphore ready;
+  VkImageLayout layout;
+  VkFormat format; // the swapchain format the stage was made for
+  int w, h;
+} VkStage;
+
+#define VK_STAGES 3
+
+struct VkBackend;
+static void stage_destroy(struct VkBackend *b, VkStage *s);
+
+typedef struct VkBackend {
   // Loader and instance.
   void *lib;
   PFN_vkGetInstanceProcAddr GetInstanceProcAddr;
@@ -69,6 +125,7 @@ typedef struct {
   PFN_vkEnumerateInstanceExtensionProperties EnumerateInstanceExtensionProperties;
   PFN_vkEnumerateInstanceLayerProperties EnumerateInstanceLayerProperties;
   PFN_vkEnumeratePhysicalDevices EnumeratePhysicalDevices;
+  PFN_vkEnumerateDeviceExtensionProperties EnumerateDeviceExtensionProperties;
   PFN_vkGetPhysicalDeviceProperties GetPhysicalDeviceProperties;
   PFN_vkGetPhysicalDeviceQueueFamilyProperties GetPhysicalDeviceQueueFamilyProperties;
   PFN_vkGetPhysicalDeviceMemoryProperties GetPhysicalDeviceMemoryProperties;
@@ -79,8 +136,46 @@ typedef struct {
   VkInstance instance;
   VkPhysicalDevice phys;
   VkDevice dev;
-  VkQueue queue;
+  VkQueue queue;            // the main thread's uploads
+  VkQueue pqueue;           // the presenter's blits and presents
+  int queue_shared;         // one queue only: the main thread takes qlock around its submits
   uint32_t queue_family;
+  uint32_t queue_family_count;
+
+  // Presentation into a window: the surface, the swapchain and the stage ring the presenter
+  // thread blits from. Zero/NULL when the backend is offscreen.
+  int presenting;
+  CompVkWindowSurface window;
+  VkSurfaceKHR surface;
+  VkSwapchainKHR swapchain;
+  VkFormat swap_format;
+  VkExtent2D swap_extent;
+  uint32_t swap_count;
+  VkImage swap_images[8];
+  VkImageLayout swap_layout[8]; // each image's layout: UNDEFINED, then PRESENT_SRC_KHR
+  VkSemaphore img_avail[8];
+  VkSemaphore render_done[8];
+  int swap_dirty;           // recreate before the next frame
+  int want_w, want_h;       // the window's current size, in device pixels
+  int swap_want_w, swap_want_h; // the size the live swapchain was built for
+  VkFormat stage_format;    // the swapchain's colour format, so blits need no conversion
+  VkStage stages[3];
+  int stages_busy[3];       // the main thread is uploading, or the presenter still has the slot
+  int stage_queued[3];      // the slot sits in the presenter's ring, waiting to be blitted
+  int stage_ring[3];        // the slots handed to the presenter, in submission order
+  int stage_head, stage_tail; // ring positions; the difference is the queued frame count
+  VkCommandPool pcmd_pool;   // the presenter thread's blit command buffers, one per frame slot
+  VkCommandBuffer pcmd[3];
+  VkCommandPool scmd_pool;   // the main thread's upload command buffers, one per stage
+  VkSemaphore pacquire[3];   // per frame in flight: the acquired image's ready signal
+  VkFence pfence[3];         // per frame in flight: its submit has finished
+  pthread_mutex_t plock;    // the stage ring and the window size
+  pthread_cond_t pcv;       // a stage entered the ring, or the presenter must stop
+  pthread_mutex_t qlock;    // the one graphics queue, shared with the main thread's uploads
+  pthread_t pth;
+  int pstarted;
+  int pquit;
+  unsigned long long presented, dropped; // frames shown, and frames the main thread dropped
 
   PFN_vkDestroyDevice DestroyDevice;
   PFN_vkDeviceWaitIdle DeviceWaitIdle;
@@ -145,6 +240,22 @@ typedef struct {
   PFN_vkCmdSetScissor CmdSetScissor;
   PFN_vkCmdDraw CmdDraw;
   PFN_vkCmdClearColorImage CmdClearColorImage;
+  // Presentation (loaded only for a presentable backend).
+  PFN_vkDestroySurfaceKHR DestroySurfaceKHR;
+  PFN_vkGetPhysicalDeviceSurfaceSupportKHR GetPhysicalDeviceSurfaceSupportKHR;
+  PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR GetPhysicalDeviceSurfaceCapabilitiesKHR;
+  PFN_vkGetPhysicalDeviceSurfaceFormatsKHR GetPhysicalDeviceSurfaceFormatsKHR;
+  PFN_vkGetPhysicalDeviceSurfacePresentModesKHR GetPhysicalDeviceSurfacePresentModesKHR;
+  PFN_vkCreateSwapchainKHR CreateSwapchainKHR;
+  PFN_vkDestroySwapchainKHR DestroySwapchainKHR;
+  PFN_vkGetSwapchainImagesKHR GetSwapchainImagesKHR;
+  PFN_vkAcquireNextImageKHR AcquireNextImageKHR;
+  PFN_vkQueuePresentKHR QueuePresentKHR;
+  PFN_vkCreateSemaphore CreateSemaphore;
+  PFN_vkDestroySemaphore DestroySemaphore;
+  PFN_vkCmdBlitImage CmdBlitImage;
+  PFN_native_create_wayland_surface CreateWaylandSurfaceKHR;
+  PFN_native_create_xcb_surface CreateXcbSurfaceKHR;
 
   // Long-lived objects.
   VkCommandPool cmd_pool;
@@ -241,7 +352,28 @@ static int layer_present(const char *wanted) {
   return 0;
 }
 
-static int create_instance(VkBackend *b) {
+/** Whether the loader offers an instance extension. */
+static int instance_ext_available(VkBackend *b, const char *name) {
+  if (b->EnumerateInstanceExtensionProperties == NULL) return 0;
+  uint32_t count = 0;
+  if (b->EnumerateInstanceExtensionProperties(NULL, &count, NULL) != VK_SUCCESS || count > 256) return 0;
+  VkExtensionProperties props[256];
+  if (b->EnumerateInstanceExtensionProperties(NULL, &count, props) != VK_SUCCESS) return 0;
+  for (uint32_t i = 0; i < count; i++) {
+    if (strcmp(props[i].extensionName, name) == 0) return 1;
+  }
+  return 0;
+}
+
+/** The loader's surface extension for a window's server, or NULL. */
+static const char *surface_extension(const CompVkWindowSurface *win) {
+  if (win == NULL) return NULL;
+  if (win->kind == LINUX_WINDOW_WAYLAND) return "VK_KHR_wayland_surface";
+  if (win->kind == LINUX_WINDOW_X11) return "VK_KHR_xcb_surface";
+  return NULL;
+}
+
+static int create_instance(VkBackend *b, const CompVkWindowSurface *win) {
   VkApplicationInfo app = {0};
   app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
   app.pApplicationName = "native";
@@ -254,11 +386,24 @@ static int create_instance(VkBackend *b) {
   if (comp_vulkan_validate_enabled() && layer_present("VK_LAYER_KHRONOS_validation")) {
     layers[layer_count++] = "VK_LAYER_KHRONOS_validation";
   }
+  const char *exts[3];
+  uint32_t ext_count = 0;
+  const char *surface_ext = surface_extension(win);
+  if (surface_ext != NULL) {
+    if (!instance_ext_available(b, "VK_KHR_surface") || !instance_ext_available(b, surface_ext)) {
+      vk_set_why(b, surface_ext);
+      return 0;
+    }
+    exts[ext_count++] = "VK_KHR_surface";
+    exts[ext_count++] = surface_ext;
+  }
   VkInstanceCreateInfo ci = {0};
   ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
   ci.pApplicationInfo = &app;
   ci.enabledLayerCount = layer_count;
   ci.ppEnabledLayerNames = layers;
+  ci.enabledExtensionCount = ext_count;
+  ci.ppEnabledExtensionNames = exts;
   VkResult r = b->CreateInstance(&ci, NULL, &b->instance);
   if (r != VK_SUCCESS) {
     vk_set_why(b, "vkCreateInstance failed");
@@ -278,6 +423,8 @@ static int create_instance(VkBackend *b) {
     b->name = (PFN_vk##name)b->GetDeviceProcAddr(b->dev, "vk" #name);                      \
     if (b->name == NULL) { vk_set_why(b, "vkGetDeviceProcAddr missed " #name); goto fail; }   \
   } while (0)
+
+static int device_ext_available(VkBackend *b, VkPhysicalDevice phys, const char *name);
 
 static int device_score(VkPhysicalDeviceProperties *p) {
   switch (p->deviceType) {
@@ -304,6 +451,7 @@ static int pick_device(VkBackend *b) {
   }
   int best = -1, best_score = -1;
   uint32_t best_family = 0;
+  uint32_t best_family_queues = 1;
   for (uint32_t i = 0; i < count; i++) {
     VkPhysicalDeviceProperties p;
     b->GetPhysicalDeviceProperties(devices[i], &p);
@@ -316,13 +464,27 @@ static int pick_device(VkBackend *b) {
     b->GetPhysicalDeviceQueueFamilyProperties(devices[i], &qcount, queues);
     uint32_t family = 0xffffffffu;
     for (uint32_t q = 0; q < qcount; q++) {
-      if ((queues[q].queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0) { family = q; break; }
+      if ((queues[q].queueFlags & VK_QUEUE_GRAPHICS_BIT) == 0) continue;
+      if (b->surface != VK_NULL_HANDLE) {
+        // A presentable backend needs presentation on the graphics family: the blit and the
+        // present run on a queue of this family, so no cross-family image sharing is needed.
+        VkBool32 present = VK_FALSE;
+        if (b->GetPhysicalDeviceSurfaceSupportKHR == NULL ||
+            b->GetPhysicalDeviceSurfaceSupportKHR(devices[i], q, b->surface, &present) != VK_SUCCESS ||
+            present == VK_FALSE) {
+          continue;
+        }
+      }
+      family = q;
+      break;
     }
     if (family == 0xffffffffu) continue;
+    if (b->surface != VK_NULL_HANDLE && !device_ext_available(b, devices[i], "VK_KHR_swapchain")) continue;
     if (score > best_score) {
       best = (int)i;
       best_score = score;
       best_family = family;
+      best_family_queues = queues[family].queueCount;
     }
   }
   if (best < 0) {
@@ -333,16 +495,22 @@ static int pick_device(VkBackend *b) {
   // discrete GPU wins, then integrated, then virtual, then CPU.
   b->phys = devices[best];
   b->queue_family = best_family;
+  b->queue_family_count = best_family_queues;
   return 1;
 }
 
 static int create_device(VkBackend *b) {
-  float priority = 1.0f;
+  float priority[2] = {1.0f, 1.0f};
+  // The presenter gets its own queue when the family has one for it: vkQueuePresentKHR can block
+  // inside the WSI (a Wayland frame callback), and the main thread's uploads must never wait on
+  // that. A family with a single queue shares it, and qlock then serialises both threads.
+  int queues = b->surface != VK_NULL_HANDLE && b->queue_family_count >= 2 ? 2 : 1;
   VkDeviceQueueCreateInfo qi = {0};
   qi.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
   qi.queueFamilyIndex = b->queue_family;
-  qi.queueCount = 1;
-  qi.pQueuePriorities = &priority;
+  qi.queueCount = (uint32_t)queues;
+  qi.pQueuePriorities = priority;
+  b->queue_shared = queues == 1 && b->surface != VK_NULL_HANDLE;
   // The shared SPIR-V module declares OpCapability DrawParameters (the rasterizer's vertex
   // stages index instances), so the device must enable the Vulkan 1.1 shaderDrawParameters
   // feature or the module is invalid. Refuse a device that does not offer it.
@@ -366,6 +534,11 @@ static int create_device(VkBackend *b) {
   ci.queueCreateInfoCount = 1;
   ci.pQueueCreateInfos = &qi;
   ci.pEnabledFeatures = &features;
+  const char *swap_ext = "VK_KHR_swapchain";
+  if (b->surface != VK_NULL_HANDLE) {
+    ci.enabledExtensionCount = 1;
+    ci.ppEnabledExtensionNames = &swap_ext;
+  }
   VkResult r = b->CreateDevice(b->phys, &ci, NULL, &b->dev);
   if (r != VK_SUCCESS) {
     vk_set_why(b, "vkCreateDevice failed");
@@ -383,6 +556,8 @@ static int create_device(VkBackend *b) {
     return 0;
   }
   get_queue(b->dev, b->queue_family, 0, &b->queue);
+  b->pqueue = b->queue;
+  if (queues == 2) get_queue(b->dev, b->queue_family, 1, &b->pqueue);
   return 1;
 }
 
@@ -1074,7 +1249,28 @@ static void vk_destroy(CompBackend *backend) {
     return;
   }
   if (b->dev != VK_NULL_HANDLE && b->DestroyDevice != NULL) {
+    // The presenter thread must be gone before anything it uses is destroyed. Its acquire waits
+    // are bounded, so the join always ends.
+    if (b->pstarted) {
+      pthread_mutex_lock(&b->plock);
+      b->pquit = 1;
+      pthread_cond_broadcast(&b->pcv);
+      pthread_mutex_unlock(&b->plock);
+      pthread_join(b->pth, NULL);
+      b->pstarted = 0;
+    }
     b->DeviceWaitIdle(b->dev);
+    for (int i = 0; i < VK_STAGES; i++) stage_destroy(b, &b->stages[i]);
+    for (uint32_t i = 0; i < b->swap_count; i++) {
+      if (b->render_done[i] != VK_NULL_HANDLE) b->DestroySemaphore(b->dev, b->render_done[i], NULL);
+    }
+    if (b->swapchain != VK_NULL_HANDLE) b->DestroySwapchainKHR(b->dev, b->swapchain, NULL);
+    for (int i = 0; i < VK_STAGES; i++) {
+      if (b->pacquire[i] != VK_NULL_HANDLE) b->DestroySemaphore(b->dev, b->pacquire[i], NULL);
+      if (b->pfence[i] != VK_NULL_HANDLE) b->DestroyFence(b->dev, b->pfence[i], NULL);
+    }
+    if (b->pcmd_pool != VK_NULL_HANDLE) b->DestroyCommandPool(b->dev, b->pcmd_pool, NULL);
+    if (b->scmd_pool != VK_NULL_HANDLE) b->DestroyCommandPool(b->dev, b->scmd_pool, NULL);
     if (b->cache != VK_NULL_HANDLE && b->cache_path[0] != '\0') {
       size_t size = 0;
       b->GetPipelineCacheData(b->dev, b->cache, &size, NULL);
@@ -1124,7 +1320,13 @@ static void vk_destroy(CompBackend *backend) {
     for (int i = 0; i < b->slab_count; i++) b->FreeMemory(b->dev, b->slabs[i].mem, NULL);
     b->DestroyDevice(b->dev, NULL);
   }
+  if (b->surface != VK_NULL_HANDLE && b->DestroySurfaceKHR != NULL && b->instance != VK_NULL_HANDLE) {
+    b->DestroySurfaceKHR(b->instance, b->surface, NULL);
+  }
   if (b->instance != VK_NULL_HANDLE && b->DestroyInstance != NULL) b->DestroyInstance(b->instance, NULL);
+  pthread_mutex_destroy(&b->plock);
+  pthread_cond_destroy(&b->pcv);
+  pthread_mutex_destroy(&b->qlock);
   free(b);
   free(backend);
 }
@@ -1317,6 +1519,615 @@ static int create_frame_resources(VkBackend *b) {
   return 1;
 }
 
+// ---------------------------------------------------------------------------
+// Presentation into a real window
+//
+// A frame is handed over by the main thread: the picture goes into a host-visible staging buffer,
+// is copied into one of three device-local stage images, and the slot joins the presenter ring.
+// The presenter thread owns the swapchain: it acquires an image, blits the stage into it and
+// presents. The main thread never waits on vkAcquireNextImageKHR or on a frame of the composer; a
+// frame that finds every stage busy is dropped, which is what the design allows.
+
+static int device_ext_available(VkBackend *b, VkPhysicalDevice phys, const char *name) {
+  if (b->EnumerateDeviceExtensionProperties == NULL) return 0;
+  uint32_t count = 0;
+  if (b->EnumerateDeviceExtensionProperties(phys, NULL, &count, NULL) != VK_SUCCESS || count > 256) return 0;
+  VkExtensionProperties props[256];
+  if (b->EnumerateDeviceExtensionProperties(phys, NULL, &count, props) != VK_SUCCESS) return 0;
+  for (uint32_t i = 0; i < count; i++) {
+    if (strcmp(props[i].extensionName, name) == 0) return 1;
+  }
+  return 0;
+}
+
+/** Creates the VkSurfaceKHR for the window the backend presents into. */
+static int create_surface(VkBackend *b) {
+  if (b->window.kind == LINUX_WINDOW_WAYLAND) {
+    b->CreateWaylandSurfaceKHR = (PFN_native_create_wayland_surface)
+        b->GetInstanceProcAddr(b->instance, "vkCreateWaylandSurfaceKHR");
+    if (b->CreateWaylandSurfaceKHR == NULL) {
+      vk_set_why(b, "vkCreateWaylandSurfaceKHR is missing");
+      return 0;
+    }
+    NativeWaylandSurfaceCreateInfoKHR ci = {0};
+    ci.sType = NATIVE_VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR;
+    ci.display = b->window.display;
+    ci.surface = b->window.surface;
+    if (b->CreateWaylandSurfaceKHR(b->instance, &ci, NULL, &b->surface) != VK_SUCCESS) {
+      vk_set_why(b, "vkCreateWaylandSurfaceKHR failed");
+      return 0;
+    }
+    return 1;
+  }
+  if (b->window.kind == LINUX_WINDOW_X11) {
+    b->CreateXcbSurfaceKHR = (PFN_native_create_xcb_surface)
+        b->GetInstanceProcAddr(b->instance, "vkCreateXcbSurfaceKHR");
+    if (b->CreateXcbSurfaceKHR == NULL) {
+      vk_set_why(b, "vkCreateXcbSurfaceKHR is missing");
+      return 0;
+    }
+    NativeXcbSurfaceCreateInfoKHR ci = {0};
+    ci.sType = NATIVE_VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR;
+    ci.connection = b->window.display;
+    ci.window = (uint32_t)(uintptr_t)b->window.surface;
+    if (b->CreateXcbSurfaceKHR(b->instance, &ci, NULL, &b->surface) != VK_SUCCESS) {
+      vk_set_why(b, "vkCreateXcbSurfaceKHR failed");
+      return 0;
+    }
+    return 1;
+  }
+  vk_set_why(b, "unknown window server");
+  return 0;
+}
+
+static int dev_alloc_dedicated(VkBackend *b, VkMemoryRequirements req, VkDeviceMemory *out) {
+  int type = find_memory_type(b, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+  if (type < 0) type = find_memory_type(b, req.memoryTypeBits, 0);
+  if (type < 0) return 0;
+  VkMemoryAllocateInfo ai = {0};
+  ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+  ai.allocationSize = req.size;
+  ai.memoryTypeIndex = (uint32_t)type;
+  return b->AllocateMemory(b->dev, &ai, NULL, out) == VK_SUCCESS;
+}
+
+static void stage_destroy(VkBackend *b, VkStage *s) {
+  if (s->cmd != VK_NULL_HANDLE && b->scmd_pool != VK_NULL_HANDLE) {
+    b->FreeCommandBuffers(b->dev, b->scmd_pool, 1, &s->cmd);
+  }
+  if (s->ready != VK_NULL_HANDLE) b->DestroySemaphore(b->dev, s->ready, NULL);
+  if (s->view != VK_NULL_HANDLE) b->DestroyImageView(b->dev, s->view, NULL);
+  if (s->image != VK_NULL_HANDLE) b->DestroyImage(b->dev, s->image, NULL);
+  if (s->mem != VK_NULL_HANDLE) b->FreeMemory(b->dev, s->mem, NULL);
+  if (s->buf_ptr != NULL) b->UnmapMemory(b->dev, s->buf_mem);
+  if (s->buf != VK_NULL_HANDLE) b->DestroyBuffer(b->dev, s->buf, NULL);
+  if (s->buf_mem != VK_NULL_HANDLE) b->FreeMemory(b->dev, s->buf_mem, NULL);
+  memset(s, 0, sizeof(*s));
+}
+
+/** Creates a stage's image, its staging buffer and its command buffer, sized for `w` by `h`. */
+static int stage_create(VkBackend *b, VkStage *s, int w, int h) {
+  memset(s, 0, sizeof(*s));
+  VkImageCreateInfo ci = {0};
+  ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+  ci.imageType = VK_IMAGE_TYPE_2D;
+  ci.format = b->stage_format;
+  ci.extent.width = (uint32_t)w;
+  ci.extent.height = (uint32_t)h;
+  ci.extent.depth = 1;
+  ci.mipLevels = 1;
+  ci.arrayLayers = 1;
+  ci.samples = VK_SAMPLE_COUNT_1_BIT;
+  ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+  ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+  ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  if (b->CreateImage(b->dev, &ci, NULL, &s->image) != VK_SUCCESS) return 0;
+  VkMemoryRequirements req;
+  b->GetImageMemoryRequirements(b->dev, s->image, &req);
+  if (!dev_alloc_dedicated(b, req, &s->mem) || b->BindImageMemory(b->dev, s->image, s->mem, 0) != VK_SUCCESS) {
+    stage_destroy(b, s);
+    return 0;
+  }
+  VkImageViewCreateInfo vi = {0};
+  vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+  vi.image = s->image;
+  vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+  vi.format = b->stage_format;
+  vi.components.r = VK_COMPONENT_SWIZZLE_IDENTITY;
+  vi.components.g = VK_COMPONENT_SWIZZLE_IDENTITY;
+  vi.components.b = VK_COMPONENT_SWIZZLE_IDENTITY;
+  vi.components.a = VK_COMPONENT_SWIZZLE_IDENTITY;
+  vi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+  vi.subresourceRange.levelCount = 1;
+  vi.subresourceRange.layerCount = 1;
+  if (b->CreateImageView(b->dev, &vi, NULL, &s->view) != VK_SUCCESS) {
+    stage_destroy(b, s);
+    return 0;
+  }
+  VkBufferCreateInfo bci = {0};
+  bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+  bci.size = (VkDeviceSize)w * (VkDeviceSize)h * 4u;
+  bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+  bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  if (b->CreateBuffer(b->dev, &bci, NULL, &s->buf) != VK_SUCCESS) {
+    stage_destroy(b, s);
+    return 0;
+  }
+  b->GetBufferMemoryRequirements(b->dev, s->buf, &req);
+  VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+  int type = find_memory_type(b, req.memoryTypeBits, host);
+  if (type < 0) type = find_memory_type(b, req.memoryTypeBits, 0);
+  if (type < 0) {
+    stage_destroy(b, s);
+    return 0;
+  }
+  VkMemoryAllocateInfo ai = {0};
+  ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+  ai.allocationSize = req.size;
+  ai.memoryTypeIndex = (uint32_t)type;
+  if (b->AllocateMemory(b->dev, &ai, NULL, &s->buf_mem) != VK_SUCCESS ||
+      b->BindBufferMemory(b->dev, s->buf, s->buf_mem, 0) != VK_SUCCESS ||
+      b->MapMemory(b->dev, s->buf_mem, 0, VK_WHOLE_SIZE, 0, &s->buf_ptr) != VK_SUCCESS) {
+    stage_destroy(b, s);
+    return 0;
+  }
+  s->buf_size = (size_t)w * (size_t)h * 4u;
+  VkCommandBufferAllocateInfo cai = {0};
+  cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+  cai.commandPool = b->scmd_pool;
+  cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+  cai.commandBufferCount = 1;
+  if (b->AllocateCommandBuffers(b->dev, &cai, &s->cmd) != VK_SUCCESS) {
+    stage_destroy(b, s);
+    return 0;
+  }
+  VkSemaphoreCreateInfo si = {0};
+  si.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+  if (b->CreateSemaphore(b->dev, &si, NULL, &s->ready) != VK_SUCCESS) {
+    stage_destroy(b, s);
+    return 0;
+  }
+  s->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+  s->format = b->stage_format;
+  s->w = w;
+  s->h = h;
+  return 1;
+}
+
+/** Copies premultiplied BGRA rows into the stage's staging buffer in the swapchain's byte order. */
+static void stage_fill(VkStage *s, VkFormat format, const unsigned char *pixels, int w, int h,
+                       int stride) {
+  unsigned char *out = (unsigned char *)s->buf_ptr;
+  int swap_rb = format == VK_FORMAT_R8G8B8A8_UNORM || format == VK_FORMAT_R8G8B8A8_SRGB;
+  for (int y = 0; y < h; y++) {
+    const unsigned char *src = pixels + (size_t)y * (size_t)stride;
+    unsigned char *row = out + (size_t)y * (size_t)w * 4u;
+    if (!swap_rb) {
+      memcpy(row, src, (size_t)w * 4u);
+    } else {
+      for (int x = 0; x < w; x++) {
+        row[x * 4 + 0] = src[x * 4 + 2];
+        row[x * 4 + 1] = src[x * 4 + 1];
+        row[x * 4 + 2] = src[x * 4 + 0];
+        row[x * 4 + 3] = src[x * 4 + 3];
+      }
+    }
+  }
+}
+
+/** Picks the swapchain format the design asks for: B8G8R8A8, then RGBA8, in linear encoding. */
+static int choose_swap_format(VkBackend *b, const VkSurfaceFormatKHR *formats, uint32_t count,
+                              VkSurfaceFormatKHR *out) {
+  static const VkFormat wanted[] = {
+      VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB,
+      VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB,
+  };
+  for (uint32_t w = 0; w < sizeof(wanted) / sizeof(wanted[0]); w++) {
+    for (uint32_t i = 0; i < count; i++) {
+      if (formats[i].format == wanted[w]) {
+        *out = formats[i];
+        return 1;
+      }
+    }
+  }
+  if (count == 1 && formats[0].format == VK_FORMAT_UNDEFINED) {
+    // A surface with no preferred format accepts anything; take the design's first choice.
+    out->format = VK_FORMAT_B8G8R8A8_UNORM;
+    out->colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    return 1;
+  }
+  vk_set_why(b, "no supported swapchain format");
+  return 0;
+}
+
+/** Builds a swapchain (and its per-image semaphores) for the current surface and window size.
+ *  Only the presenter thread calls this. `old` is retired after the new one exists. */
+static int swapchain_build(VkBackend *b, VkSwapchainKHR old) {
+  VkSurfaceCapabilitiesKHR caps;
+  if (b->GetPhysicalDeviceSurfaceCapabilitiesKHR(b->phys, b->surface, &caps) != VK_SUCCESS) {
+    vk_set_why(b, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed");
+    return 0;
+  }
+  uint32_t nformats = 0;
+  if (b->GetPhysicalDeviceSurfaceFormatsKHR(b->phys, b->surface, &nformats, NULL) != VK_SUCCESS ||
+      nformats == 0) {
+    vk_set_why(b, "the surface has no formats");
+    return 0;
+  }
+  if (nformats > 64) nformats = 64;
+  VkSurfaceFormatKHR formats[64];
+  if (b->GetPhysicalDeviceSurfaceFormatsKHR(b->phys, b->surface, &nformats, formats) != VK_SUCCESS) {
+    vk_set_why(b, "vkGetPhysicalDeviceSurfaceFormatsKHR failed");
+    return 0;
+  }
+  VkSurfaceFormatKHR chosen;
+  if (!choose_swap_format(b, formats, nformats, &chosen)) return 0;
+
+  VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
+  const char *asked = getenv("NATIVE_VK_PRESENT");
+  if (asked != NULL && strcmp(asked, "mailbox") == 0) {
+    uint32_t nmodes = 0;
+    if (b->GetPhysicalDeviceSurfacePresentModesKHR(b->phys, b->surface, &nmodes, NULL) == VK_SUCCESS &&
+        nmodes <= 32) {
+      VkPresentModeKHR modes[32];
+      if (b->GetPhysicalDeviceSurfacePresentModesKHR(b->phys, b->surface, &nmodes, modes) == VK_SUCCESS) {
+        for (uint32_t i = 0; i < nmodes; i++) {
+          if (modes[i] == VK_PRESENT_MODE_MAILBOX_KHR) mode = VK_PRESENT_MODE_MAILBOX_KHR;
+        }
+      }
+    }
+  }
+
+  VkExtent2D extent;
+  if (caps.currentExtent.width != 0xffffffffu) {
+    extent = caps.currentExtent;
+  } else {
+    int w = b->want_w > 0 ? b->want_w : 640;
+    int h = b->want_h > 0 ? b->want_h : 480;
+    if (w < (int)caps.minImageExtent.width) w = (int)caps.minImageExtent.width;
+    if (h < (int)caps.minImageExtent.height) h = (int)caps.minImageExtent.height;
+    if (caps.maxImageExtent.width != 0 && w > (int)caps.maxImageExtent.width) w = (int)caps.maxImageExtent.width;
+    if (caps.maxImageExtent.height != 0 && h > (int)caps.maxImageExtent.height) h = (int)caps.maxImageExtent.height;
+    extent.width = (uint32_t)w;
+    extent.height = (uint32_t)h;
+  }
+  if (extent.width == 0 || extent.height == 0) {
+    vk_set_why(b, "the window has no size");
+    return 0;
+  }
+
+  VkCompositeAlphaFlagBitsKHR alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+  const VkCompositeAlphaFlagBitsKHR alphas[] = {
+      VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
+      VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR, VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
+  };
+  int alpha_ok = 0;
+  for (size_t i = 0; i < sizeof(alphas) / sizeof(alphas[0]); i++) {
+    if ((caps.supportedCompositeAlpha & alphas[i]) != 0) {
+      alpha = alphas[i];
+      alpha_ok = 1;
+      break;
+    }
+  }
+  if (!alpha_ok) {
+    vk_set_why(b, "the surface has no composite alpha");
+    return 0;
+  }
+
+  uint32_t count = caps.minImageCount + 1;
+  if (caps.maxImageCount != 0 && count > caps.maxImageCount) count = caps.maxImageCount;
+  if (count > 8) count = 8;
+
+  VkSwapchainCreateInfoKHR ci = {0};
+  ci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
+  ci.surface = b->surface;
+  ci.minImageCount = count;
+  ci.imageFormat = chosen.format;
+  ci.imageColorSpace = chosen.colorSpace;
+  ci.imageExtent = extent;
+  ci.imageArrayLayers = 1;
+  ci.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+  ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  ci.preTransform = caps.currentTransform;
+  ci.compositeAlpha = alpha;
+  ci.presentMode = mode;
+  ci.clipped = VK_TRUE;
+  ci.oldSwapchain = old;
+  if (b->CreateSwapchainKHR(b->dev, &ci, NULL, &b->swapchain) != VK_SUCCESS) {
+    vk_set_why(b, "vkCreateSwapchainKHR failed");
+    b->swapchain = VK_NULL_HANDLE;
+    return 0;
+  }
+  uint32_t images = 0;
+  if (b->GetSwapchainImagesKHR(b->dev, b->swapchain, &images, NULL) != VK_SUCCESS || images == 0) {
+    vk_set_why(b, "vkGetSwapchainImagesKHR failed");
+    b->DestroySwapchainKHR(b->dev, b->swapchain, NULL);
+    b->swapchain = VK_NULL_HANDLE;
+    return 0;
+  }
+  if (images > 8) images = 8;
+  if (b->GetSwapchainImagesKHR(b->dev, b->swapchain, &images, b->swap_images) != VK_SUCCESS) {
+    vk_set_why(b, "vkGetSwapchainImagesKHR failed");
+    b->DestroySwapchainKHR(b->dev, b->swapchain, NULL);
+    b->swapchain = VK_NULL_HANDLE;
+    return 0;
+  }
+  VkSemaphoreCreateInfo si = {0};
+  si.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+  for (uint32_t i = 0; i < images; i++) {
+    b->swap_layout[i] = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (b->CreateSemaphore(b->dev, &si, NULL, &b->render_done[i]) != VK_SUCCESS) {
+      vk_set_why(b, "vkCreateSemaphore failed");
+      for (uint32_t j = 0; j < i; j++) b->DestroySemaphore(b->dev, b->render_done[j], NULL);
+      b->DestroySwapchainKHR(b->dev, b->swapchain, NULL);
+      b->swapchain = VK_NULL_HANDLE;
+      return 0;
+    }
+  }
+  b->swap_count = images;
+  b->swap_format = chosen.format;
+  b->swap_extent = extent;
+  b->swap_want_w = b->want_w;
+  b->swap_want_h = b->want_h;
+  // The stage images follow the swapchain's format; the main thread reads it under plock.
+  pthread_mutex_lock(&b->plock);
+  b->stage_format = chosen.format;
+  pthread_mutex_unlock(&b->plock);
+  return 1;
+}
+
+/** Recreates the swapchain: the queue is drained first, so the old images and semaphores are free
+ *  to drop, and the new chain replaces the old in one step. Presenter thread only. */
+static int swapchain_recreate(VkBackend *b) {
+  pthread_mutex_lock(&b->qlock);
+  b->QueueWaitIdle(b->pqueue);
+  pthread_mutex_unlock(&b->qlock);
+  VkSwapchainKHR old = b->swapchain;
+  for (uint32_t i = 0; i < b->swap_count; i++) {
+    if (b->render_done[i] != VK_NULL_HANDLE) {
+      b->DestroySemaphore(b->dev, b->render_done[i], NULL);
+      b->render_done[i] = VK_NULL_HANDLE;
+    }
+  }
+  b->swapchain = VK_NULL_HANDLE;
+  b->swap_count = 0;
+  int ok = swapchain_build(b, old);
+  if (old != VK_NULL_HANDLE) b->DestroySwapchainKHR(b->dev, old, NULL);
+  return ok;
+}
+
+/** One presenter frame: acquire, blit the stage, present. Presenter thread only. */
+static int presenter_frame(VkBackend *b, int slot) {
+  VkStage *s = &b->stages[slot];
+  if (s->image == VK_NULL_HANDLE) return 0;
+  // The window size and the recreate flag are the main thread's; take one look at both so a
+  // resize that lands beside a recreate is never lost.
+  pthread_mutex_lock(&b->plock);
+  int build_w = b->want_w, build_h = b->want_h;
+  int dirty = b->swap_dirty;
+  b->swap_dirty = 0;
+  pthread_mutex_unlock(&b->plock);
+  if (b->swapchain == VK_NULL_HANDLE || dirty || build_w != b->swap_want_w ||
+      build_h != b->swap_want_h) {
+    if (!swapchain_recreate(b)) return 0;
+  }
+  uint32_t f = (uint32_t)(b->presented % VK_STAGES);
+  b->WaitForFences(b->dev, 1, &b->pfence[f], VK_TRUE, UINT64_MAX);
+  b->ResetFences(b->dev, 1, &b->pfence[f]);
+  uint32_t idx = 0;
+  // A bounded wait keeps the thread wakeable: a hidden window can leave the compositor holding
+  // every image, and teardown must still join.
+  VkResult acquired = b->AcquireNextImageKHR(b->dev, b->swapchain, 100000000ull,
+                                             b->pacquire[f], NULL, &idx);
+  if (acquired == VK_ERROR_OUT_OF_DATE_KHR) {
+    b->swap_dirty = 0;
+    if (!swapchain_recreate(b)) return 0;
+    return 0; // retry on the next frame
+  }
+  if (acquired == VK_TIMEOUT || acquired == VK_NOT_READY) return 0;
+  if (acquired != VK_SUCCESS && acquired != VK_SUBOPTIMAL_KHR) return 0;
+  if (idx >= b->swap_count) return 0;
+
+  VkImageMemoryBarrier to_dst = {0};
+  to_dst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+  to_dst.srcAccessMask = 0;
+  to_dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  to_dst.oldLayout = b->swap_layout[idx];
+  to_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+  to_dst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  to_dst.image = b->swap_images[idx];
+  to_dst.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+  to_dst.subresourceRange.levelCount = 1;
+  to_dst.subresourceRange.layerCount = 1;
+
+  VkCommandBuffer cmd = b->pcmd[f];
+  begin_once(b, cmd);
+  b->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &to_dst);
+  VkImageBlit blit = {0};
+  blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+  blit.srcSubresource.layerCount = 1;
+  blit.srcOffsets[1].x = s->w;
+  blit.srcOffsets[1].y = s->h;
+  blit.srcOffsets[1].z = 1;
+  blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+  blit.dstSubresource.layerCount = 1;
+  blit.dstOffsets[1].x = (int32_t)b->swap_extent.width;
+  blit.dstOffsets[1].y = (int32_t)b->swap_extent.height;
+  blit.dstOffsets[1].z = 1;
+  b->CmdBlitImage(cmd, s->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, b->swap_images[idx],
+                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+  VkImageMemoryBarrier to_present = to_dst;
+  to_present.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  to_present.dstAccessMask = 0;
+  to_present.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+  to_present.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+  b->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &to_present);
+  b->EndCommandBuffer(cmd);
+
+  VkPipelineStageFlags wait_stages[2] = {VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                         VK_PIPELINE_STAGE_TRANSFER_BIT};
+  VkSemaphore waits[2] = {b->pacquire[f], s->ready};
+  VkSubmitInfo submit = {0};
+  submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+  submit.waitSemaphoreCount = 2;
+  submit.pWaitSemaphores = waits;
+  submit.pWaitDstStageMask = wait_stages;
+  submit.commandBufferCount = 1;
+  submit.pCommandBuffers = &cmd;
+  VkSemaphore done = b->render_done[idx];
+  submit.signalSemaphoreCount = 1;
+  submit.pSignalSemaphores = &done;
+  pthread_mutex_lock(&b->qlock);
+  VkResult r = b->QueueSubmit(b->pqueue, 1, &submit, b->pfence[f]);
+  pthread_mutex_unlock(&b->qlock);
+  if (r != VK_SUCCESS) return 0;
+
+  VkPresentInfoKHR pi = {0};
+  pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+  pi.waitSemaphoreCount = 1;
+  pi.pWaitSemaphores = &done;
+  pi.swapchainCount = 1;
+  pi.pSwapchains = &b->swapchain;
+  pi.pImageIndices = &idx;
+  pthread_mutex_lock(&b->qlock);
+  VkResult shown = b->QueuePresentKHR(b->pqueue, &pi);
+  pthread_mutex_unlock(&b->qlock);
+  b->swap_layout[idx] = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+  if (shown == VK_ERROR_OUT_OF_DATE_KHR || shown == VK_SUBOPTIMAL_KHR ||
+      acquired == VK_SUBOPTIMAL_KHR) {
+    b->swap_dirty = 1;
+  }
+  // The submit's fence closes when the blit has executed, so the stage and this frame slot's
+  // command buffer are free once it signals. The main thread may then rewrite the stage.
+  b->WaitForFences(b->dev, 1, &b->pfence[f], VK_TRUE, UINT64_MAX);
+  b->presented++;
+  return shown == VK_SUCCESS || shown == VK_SUBOPTIMAL_KHR || shown == VK_ERROR_OUT_OF_DATE_KHR;
+}
+
+static void *presenter_main(void *arg) {
+  VkBackend *b = (VkBackend *)arg;
+  for (;;) {
+    pthread_mutex_lock(&b->plock);
+    while (!b->pquit && b->stage_head == b->stage_tail) pthread_cond_wait(&b->pcv, &b->plock);
+    if (b->pquit && b->stage_head == b->stage_tail) {
+      pthread_mutex_unlock(&b->plock);
+      break;
+    }
+    int slot = b->stage_ring[b->stage_head % VK_STAGES];
+    b->stage_head++;
+    pthread_mutex_unlock(&b->plock);
+
+    presenter_frame(b, slot);
+
+    pthread_mutex_lock(&b->plock);
+    b->stage_queued[slot] = 0;
+    b->stages_busy[slot] = 0;
+    pthread_mutex_unlock(&b->plock);
+  }
+  return NULL;
+}
+
+int comp_vulkan_present(CompBackend *backend, const void *pixels, int width, int height, int stride) {
+  if (backend == NULL || backend->impl == NULL || pixels == NULL) return 0;
+  VkBackend *b = (VkBackend *)backend->impl;
+  if (!b->presenting || width <= 0 || height <= 0 || stride < width * 4) return 0;
+  pthread_mutex_lock(&b->plock);
+  int slot = -1;
+  for (int i = 0; i < VK_STAGES; i++) {
+    if (!b->stages_busy[i] && !b->stage_queued[i]) {
+      slot = i;
+      break;
+    }
+  }
+  VkFormat format = b->stage_format;
+  if (slot < 0 || format == VK_FORMAT_UNDEFINED) {
+    b->dropped++;
+    pthread_mutex_unlock(&b->plock);
+    return 0;
+  }
+  b->stages_busy[slot] = 1;
+  pthread_mutex_unlock(&b->plock);
+
+  VkStage *s = &b->stages[slot];
+  if (s->image == VK_NULL_HANDLE || s->w != width || s->h != height || s->format != format) {
+    stage_destroy(b, s);
+    if (!stage_create(b, s, width, height)) {
+      pthread_mutex_lock(&b->plock);
+      b->stages_busy[slot] = 0;
+      pthread_mutex_unlock(&b->plock);
+      return 0;
+    }
+  }
+  stage_fill(s, b->stage_format, (const unsigned char *)pixels, width, height, stride);
+
+  begin_once(b, s->cmd);
+  image_barrier(b, s->cmd, s->image, s->layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+  VkBufferImageCopy region = {0};
+  region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+  region.imageSubresource.layerCount = 1;
+  region.imageExtent.width = (uint32_t)width;
+  region.imageExtent.height = (uint32_t)height;
+  region.imageExtent.depth = 1;
+  b->CmdCopyBufferToImage(s->cmd, s->buf, s->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+  image_barrier(b, s->cmd, s->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+  b->EndCommandBuffer(s->cmd);
+
+  VkSubmitInfo submit = {0};
+  submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+  submit.commandBufferCount = 1;
+  submit.pCommandBuffers = &s->cmd;
+  submit.signalSemaphoreCount = 1;
+  submit.pSignalSemaphores = &s->ready;
+  if (b->queue_shared) pthread_mutex_lock(&b->qlock);
+  VkResult r = b->QueueSubmit(b->queue, 1, &submit, VK_NULL_HANDLE);
+  if (b->queue_shared) pthread_mutex_unlock(&b->qlock);
+  s->layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+  if (r != VK_SUCCESS) {
+    pthread_mutex_lock(&b->plock);
+    b->stages_busy[slot] = 0;
+    pthread_mutex_unlock(&b->plock);
+    return 0;
+  }
+  pthread_mutex_lock(&b->plock);
+  b->stage_ring[b->stage_tail % VK_STAGES] = slot;
+  b->stage_tail++;
+  b->stage_queued[slot] = 1;
+  pthread_cond_signal(&b->pcv);
+  pthread_mutex_unlock(&b->plock);
+  return 1;
+}
+
+void comp_vulkan_present_stats(CompBackend *backend, unsigned long long *presented,
+                               unsigned long long *dropped) {
+  if (backend == NULL || backend->impl == NULL) {
+    if (presented != NULL) *presented = 0;
+    if (dropped != NULL) *dropped = 0;
+    return;
+  }
+  VkBackend *b = (VkBackend *)backend->impl;
+  if (presented != NULL) *presented = b->presented;
+  if (dropped != NULL) *dropped = b->dropped;
+}
+
+void comp_vulkan_present_resize(CompBackend *backend, int width, int height) {
+  if (backend == NULL || backend->impl == NULL) return;
+  VkBackend *b = (VkBackend *)backend->impl;
+  if (!b->presenting || width <= 0 || height <= 0) return;
+  pthread_mutex_lock(&b->plock);
+  if (b->want_w != width || b->want_h != height) {
+    b->want_w = width;
+    b->want_h = height;
+    b->swap_dirty = 1;
+  }
+  pthread_mutex_unlock(&b->plock);
+}
+
 static const CompBackendVTable VK_PROC = {
   vk_tex_create, vk_tex_upload, vk_tex_destroy, vk_pass_begin,
   vk_draw_quad, vk_backdrop_blur, vk_fill_rect, vk_readback, vk_present, vk_destroy,
@@ -1330,7 +2141,7 @@ static int probe_device(void) {
   b.GetInstanceProcAddr = g_gipa;
   b.CreateInstance = (PFN_vkCreateInstance)g_gipa(VK_NULL_HANDLE, "vkCreateInstance");
   if (b.CreateInstance == NULL) return 0;
-  if (!create_instance(&b)) return 0;
+  if (!create_instance(&b, NULL)) return 0;
   b.DestroyInstance = (PFN_vkDestroyInstance)g_gipa(b.instance, "vkDestroyInstance");
   if (b.DestroyInstance == NULL) return 0;
   b.EnumeratePhysicalDevices = (PFN_vkEnumeratePhysicalDevices)g_gipa(b.instance, "vkEnumeratePhysicalDevices");
@@ -1348,7 +2159,64 @@ static int probe_device(void) {
 
 int comp_vulkan_supported(void) { return probe_device(); }
 
-CompBackend *comp_vulkan_backend(int width, int height, char *why, size_t why_len) {
+/** Creates the presenter's command pool, semaphores, fences, swapchain, stages and thread. */
+static int presenter_start(VkBackend *b, int width, int height) {
+  VkCommandPoolCreateInfo pci = {0};
+  pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+  pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+  pci.queueFamilyIndex = b->queue_family;
+  if (b->CreateCommandPool(b->dev, &pci, NULL, &b->pcmd_pool) != VK_SUCCESS) {
+    vk_set_why(b, "could not create the presenter's command pool");
+    return 0;
+  }
+  if (b->CreateCommandPool(b->dev, &pci, NULL, &b->scmd_pool) != VK_SUCCESS) {
+    vk_set_why(b, "could not create the stage upload pool");
+    return 0;
+  }
+  VkCommandBufferAllocateInfo cai = {0};
+  cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+  cai.commandPool = b->pcmd_pool;
+  cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+  cai.commandBufferCount = VK_STAGES;
+  if (b->AllocateCommandBuffers(b->dev, &cai, b->pcmd) != VK_SUCCESS) {
+    vk_set_why(b, "could not allocate the presenter's command buffers");
+    return 0;
+  }
+  VkSemaphoreCreateInfo si = {0};
+  si.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+  // Signalled at creation: the first frame's wait must not block before any submit exists.
+  VkFenceCreateInfo fi = {0};
+  fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+  fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+  for (int i = 0; i < VK_STAGES; i++) {
+    if (b->CreateSemaphore(b->dev, &si, NULL, &b->pacquire[i]) != VK_SUCCESS ||
+        b->CreateFence(b->dev, &fi, NULL, &b->pfence[i]) != VK_SUCCESS) {
+      vk_set_why(b, "could not create the presenter's frame objects");
+      return 0;
+    }
+  }
+  b->want_w = width;
+  b->want_h = height;
+  if (!swapchain_build(b, VK_NULL_HANDLE)) return 0;
+  for (int i = 0; i < VK_STAGES; i++) {
+    if (!stage_create(b, &b->stages[i], width, height)) {
+      vk_set_why(b, "could not create the presenter stages");
+      return 0;
+    }
+  }
+  b->presenting = 1;
+  if (pthread_create(&b->pth, NULL, presenter_main, b) != 0) {
+    vk_set_why(b, "could not start the presenter thread");
+    b->presenting = 0;
+    return 0;
+  }
+  b->pstarted = 1;
+  return 1;
+}
+
+/** Builds a backend: an offscreen one when `window` is NULL, otherwise one that presents. */
+static CompBackend *vk_backend_build(int width, int height, const CompVkWindowSurface *window,
+                                     char *why, size_t why_len) {
   if (why != NULL && why_len > 0) why[0] = '\0';
   if (!load_library()) {
     if (why != NULL) snprintf(why, why_len, "libvulkan.so.1 is not loadable");
@@ -1361,10 +2229,14 @@ CompBackend *comp_vulkan_backend(int width, int height, char *why, size_t why_le
     free(b);
     return NULL;
   }
+  pthread_mutex_init(&b->plock, NULL);
+  pthread_cond_init(&b->pcv, NULL);
+  pthread_mutex_init(&b->qlock, NULL);
   backend->vt = &VK_PROC;
   backend->impl = b;
   b->white_tex = -1;
   b->pass_target = -2;
+  if (window != NULL) b->window = *window;
   b->GetInstanceProcAddr = g_gipa;
   b->CreateInstance = (PFN_vkCreateInstance)g_gipa(VK_NULL_HANDLE, "vkCreateInstance");
   b->EnumerateInstanceExtensionProperties =
@@ -1379,7 +2251,7 @@ CompBackend *comp_vulkan_backend(int width, int height, char *why, size_t why_le
     vk_set_why(b, "the Vulkan loader has no vkCreateInstance");
     goto fail;
   }
-  if (!create_instance(b)) goto fail;
+  if (!create_instance(b, window)) goto fail;
   LOAD_INSTANCE(DestroyInstance);
   LOAD_INSTANCE(EnumeratePhysicalDevices);
   LOAD_INSTANCE(GetPhysicalDeviceProperties);
@@ -1388,7 +2260,17 @@ CompBackend *comp_vulkan_backend(int width, int height, char *why, size_t why_le
   // Optional: Vulkan 1.1 has it, but a loader that omits it still lets the device be created.
   b->GetPhysicalDeviceFeatures2 =
       (PFN_vkGetPhysicalDeviceFeatures2)b->GetInstanceProcAddr(b->instance, "vkGetPhysicalDeviceFeatures2");
+  b->EnumerateDeviceExtensionProperties = (PFN_vkEnumerateDeviceExtensionProperties)
+      b->GetInstanceProcAddr(b->instance, "vkEnumerateDeviceExtensionProperties");
   LOAD_INSTANCE(CreateDevice);
+  if (window != NULL) {
+    LOAD_INSTANCE(DestroySurfaceKHR);
+    LOAD_INSTANCE(GetPhysicalDeviceSurfaceSupportKHR);
+    LOAD_INSTANCE(GetPhysicalDeviceSurfaceCapabilitiesKHR);
+    LOAD_INSTANCE(GetPhysicalDeviceSurfaceFormatsKHR);
+    LOAD_INSTANCE(GetPhysicalDeviceSurfacePresentModesKHR);
+    if (!create_surface(b)) goto fail;
+  }
   if (!pick_device(b)) goto fail;
   if (!create_device(b)) goto fail;
   LOAD_DEVICE(DeviceWaitIdle);
@@ -1454,6 +2336,16 @@ CompBackend *comp_vulkan_backend(int width, int height, char *why, size_t why_le
   LOAD_DEVICE(CmdDraw);
   LOAD_DEVICE(CmdClearColorImage);
   LOAD_DEVICE(DestroyDevice);
+  if (window != NULL) {
+    LOAD_DEVICE(CreateSwapchainKHR);
+    LOAD_DEVICE(DestroySwapchainKHR);
+    LOAD_DEVICE(GetSwapchainImagesKHR);
+    LOAD_DEVICE(AcquireNextImageKHR);
+    LOAD_DEVICE(QueuePresentKHR);
+    LOAD_DEVICE(CreateSemaphore);
+    LOAD_DEVICE(DestroySemaphore);
+    LOAD_DEVICE(CmdBlitImage);
+  }
   if (!create_samplers(b)) { vk_set_why(b, "could not create the samplers"); goto fail; }
   if (!create_layouts(b)) { vk_set_why(b, "could not create the descriptor layouts"); goto fail; }
   if (!create_pipeline_cache(b)) goto fail;
@@ -1468,7 +2360,10 @@ CompBackend *comp_vulkan_backend(int width, int height, char *why, size_t why_le
     const unsigned char white[4] = {255, 255, 255, 255};
     vk_tex_upload(backend, b->white_tex, (CompRect){0, 0, 1, 1}, white, 4);
   }
-  if (getenv("NATIVE_VK_DEBUG") != NULL) fprintf(stderr, "native: vk backend created\n");
+  if (window != NULL && !presenter_start(b, width > 0 ? width : 1, height > 0 ? height : 1)) goto fail;
+  if (getenv("NATIVE_VK_DEBUG") != NULL) {
+    fprintf(stderr, "native: vk backend created%s\n", window != NULL ? " (presenting)" : "");
+  }
   return backend;
 
 fail:
@@ -1476,4 +2371,17 @@ fail:
   if (why != NULL && why_len > 0) snprintf(why, why_len, "%s", b->why[0] != '\0' ? b->why : "Vulkan backend creation failed");
   vk_destroy(backend);
   return NULL;
+}
+
+CompBackend *comp_vulkan_backend(int width, int height, char *why, size_t why_len) {
+  return vk_backend_build(width, height, NULL, why, why_len);
+}
+
+CompBackend *comp_vulkan_presenter_backend(int width, int height, const CompVkWindowSurface *window,
+                                           char *why, size_t why_len) {
+  if (window == NULL) {
+    if (why != NULL && why_len > 0) snprintf(why, why_len, "no window to present into");
+    return NULL;
+  }
+  return vk_backend_build(width, height, window, why, why_len);
 }

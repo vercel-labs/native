@@ -32,7 +32,7 @@ Building needs their headers, `pkg-config`, a C compiler for the host's own sour
 ```console
 $ sudo apt-get install build-essential clang pkg-config libcairo2-dev libfreetype-dev \
     libfontconfig-dev libharfbuzz-dev libpng-dev libjpeg-dev libgif-dev libdbus-1-dev \
-    libasound2-dev libsqlite3-dev libegl-dev libgl-dev
+    libasound2-dev libsqlite3-dev libegl-dev libgl-dev libvulkan-dev
 ```
 
 The `.deb` names no `Depends` because the library package names differ across distributions;

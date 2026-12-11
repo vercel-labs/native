@@ -6,7 +6,7 @@
 //   npm test
 
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -49,7 +49,7 @@ if (cflags.status === 0 && libs.status === 0) {
     join(host, "linux.c"), join(host, "audio.c"), join(host, "audio-decode.c"),
     join(host, "stb_vorbis_impl.c"), join(host, "svg-filter.c"),
     ...["linux_window.c", "linux_window_backend.c", "linux_window_x11.c", "linux_wayland.c",
-      "clipboard_transfer.c"].map((name) => join(host, name)),
+      "clipboard_transfer.c", "compositor/vulkan.c"].map((name) => join(host, name)),
     join(host, "vendor", "xcb", "xcb_dyn.c"), join(host, "vendor", "wayland", "wayland_dyn.c"),
     ...wayland, ...libs.stdout.trim().split(/\s+/), "-ldl", "-lpthread", "-lm", "-o", bin],
     { encoding: "utf8" });
@@ -71,6 +71,16 @@ if (cflags.status === 0 && libs.status === 0) {
         const env: NodeJS.ProcessEnv = { ...process.env, DISPLAY: display, NATIVE_SCALE: "2.5" };
         delete env.WAYLAND_DISPLAY;
         delete env.XDG_RUNTIME_DIR;
+        // With lavapipe the host's own present path runs through the Vulkan window presenter, so
+        // the frame and the teardown are exercised for real; the validation layer is the gate.
+        const icdDir = "/usr/share/vulkan/icd.d";
+        const icdName = existsSync(icdDir) ? readdirSync(icdDir).find((f) => f.startsWith("lvp_icd")) : undefined;
+        if (icdName !== undefined && existsSync("/usr/include/vulkan/vulkan.h")) {
+          env.NATIVE_GPU_RASTER = "1";
+          env.NATIVE_VK_VALIDATE = "1";
+          env.NATIVE_VK_DEBUG = "1";
+          env.VK_ICD_FILENAMES = join(icdDir, icdName);
+        }
         const r = spawnSync(bin, ["x11"], { encoding: "utf8", env, timeout: 20000 });
         const out = `${r.stdout ?? ""}${r.stderr ?? ""}`;
         const passed = (r.stdout ?? "").includes("PASS host-open x11");
@@ -78,6 +88,12 @@ if (cflags.status === 0 && libs.status === 0) {
         if (skipped) console.log("ok   X11-only: the X11 libraries are not installed (skipped)");
         ok("X11-only: host_open opens an X11 window", r.status === 0 && (passed || skipped),
            out.trim().slice(-800));
+        if (env.NATIVE_GPU_RASTER !== undefined) {
+          ok("X11-only: the host creates the window presenter",
+             out.includes("vk backend created (presenting)"), out.trim().slice(-800));
+          ok("X11-only: the host's presenter frame is validation-clean",
+             !/VUID-|Validation Error|Validation Warning/.test(out), out.trim().slice(-800));
+        }
       }
     } finally {
       xvfb.kill("SIGTERM");

@@ -76,6 +76,13 @@ export const LINUX_WINDOW_SOURCES = [
   "vendor/wayland/tablet-v2-client-protocol.c",
 ];
 
+/** The Vulkan compositor backend, for a Linux target: the window presenter and the GPU rasterizer
+ *  draw through it, and libvulkan.so.1 is only ever opened at run time. The compositor core it
+ *  calls is part of the host source itself, as on macOS. */
+export const LINUX_GPU_SOURCES = [
+  "compositor/vulkan.c",
+];
+
 /** Every source a build compiles into the host, the platform's own first. */
 
 /** The source that shows the platform's own file dialogs (host/picker-*), compiled the way the
@@ -106,6 +113,7 @@ export function hostSources(hostDir: string, platform: NodeJS.Platform = process
     for (const name of WINDOWS_COMPOSITOR_SOURCES) sources.push(join(hostDir, name));
   } else if (platform !== "darwin") {
     for (const name of LINUX_WINDOW_SOURCES) sources.push(join(hostDir, name));
+    for (const name of LINUX_GPU_SOURCES) sources.push(join(hostDir, name));
   }
   return sources;
 }
@@ -179,7 +187,7 @@ export const WINDOWS_HOST_LIBRARIES = [
 const LINUX_HOST_PACKAGES = ["cairo", "freetype2", "fontconfig", "harfbuzz", "libpng", "libjpeg", "libgif", "dbus-1", "alsa", "sqlite3", "egl", "gl"];
 
 /** What a build tells the user to install when pkg-config itself is missing. */
-const LINUX_HOST_INSTALL = "install build-essential (for cc), clang, pkg-config, libcairo2-dev, libfreetype-dev, libfontconfig-dev, libharfbuzz-dev, libpng-dev, libjpeg-dev, libgif-dev, libdbus-1-dev, libasound2-dev, libsqlite3-dev, libegl-dev and libgl-dev";
+const LINUX_HOST_INSTALL = "install build-essential (for cc), clang, pkg-config, libcairo2-dev, libfreetype-dev, libfontconfig-dev, libharfbuzz-dev, libpng-dev, libjpeg-dev, libgif-dev, libdbus-1-dev, libasound2-dev, libsqlite3-dev, libegl-dev, libgl-dev and libvulkan-dev";
 
 /** The compile flags those packages name. A release can ship a package's headers without a .pc
  *  file — Ubuntu 22.04's libgif-dev has no libgif.pc, while 24.04 and later ship one — and one

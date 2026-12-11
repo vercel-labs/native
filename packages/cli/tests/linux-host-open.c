@@ -13,6 +13,8 @@
 
 void host_open(double width, double height, const uint8_t *title, size_t title_len);
 int32_t host_poll(double timeout, void (*tick)(void));
+void host_begin(uint32_t background);
+void host_present(double width, double height);
 double host_view_width(void);
 double host_view_height(void);
 double host_backing_scale(void);
@@ -39,6 +41,14 @@ int main(int argc, char **argv) {
     // The Wayland compositor's configure is the window's size; a dispatcher that did not open
     // the window leaves it at zero.
     ok = width >= 399.0 && height >= 299.0;
+  }
+  // A frame through the host's own present path: with a GPU device the window presenter takes the
+  // picture, and without one this is the picture the host already kept. Either way it must not
+  // fail or crash, and the presenter's teardown runs in host_window_close.
+  host_begin(0x336699ffu);
+  for (int i = 0; i < 3; i++) {
+    host_present(width > 0 ? width : 400, height > 0 ? height : 300);
+    host_poll(0.01, NULL);
   }
   printf("%s host-open %s size=%.0fx%.0f scale=%.3f\n", ok ? "PASS" : "FAIL", mode, width, height,
          scale);
