@@ -84,6 +84,7 @@ console.log("adopted=" + cs(adoptedKids[0]).height + "," + cs(adoptedKids[1]).he
 const hovering = new CSSStyleSheet();
 hovering.replaceSync(":host(:hover) { height: 22px; } ::slotted(.s):hover { width: 26px; }");
 const h1 = document.createElement("div");
+h1.id = "h1";
 document.body.appendChild(h1);
 const root1 = h1.attachShadow({ mode: "open" }) as any;
 root1.adoptedStyleSheets = [hovering];
