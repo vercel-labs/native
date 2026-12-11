@@ -4286,6 +4286,9 @@ interface SheetRuleEntry {
   order: number;
   /** The query that last looked at this entry, so a rule found through two selectors is one. */
   stamp: number;
+  /** Which occurrence of the sheet in the active list that query saw it at: one sheet object
+   *  can be adopted by several shadow roots, and each occurrence has its own scope. */
+  scopeStamp: number;
 }
 
 /** A runtime sheet's rules bucketed by their selectors' most selective rightmost key, so an
@@ -4304,6 +4307,9 @@ interface SheetRuleSet {
 const sheetRuleSets = new WeakMap<CSSStyleSheet, SheetRuleSet>();
 let runtimeStamp = 0;
 const runtimeScratch: SheetRuleEntry[] = [];
+/** Distinct for every sheet occurrence a query walks, so one sheet adopted by two shadow roots
+ *  is matched against each root instead of being skipped after the first. */
+let runtimeScopeStamp = 0;
 const runtimeBases: number[] = [];
 const runtimeScopes: any[] = [];
 
@@ -4328,7 +4334,7 @@ function sheetRuleSet(sheet: CSSStyleSheet): SheetRuleSet {
   const rules = sheet.styleRules;
   for (let order = 0; order < rules.length; order++) {
     const rule = rules[order];
-    const e: SheetRuleEntry = { rule, order, stamp: 0 };
+    const e: SheetRuleEntry = { rule, order, stamp: 0, scopeStamp: 0 };
     for (const sel of rule.selectors) {
       if (sel.pseudo !== P.PE_NONE) {
         rs.pseudo.push(e);
@@ -4356,11 +4362,12 @@ function sheetRuleSet(sheet: CSSStyleSheet): SheetRuleSet {
 
 /** Adds one bucket's rules to the scratch lists, each with its sheet's cascade base. A rule
  *  found through two selectors of the same bucket is taken once (see SheetRuleEntry.stamp). */
-function addRuntimeList(list: SheetRuleEntry[], sheetBase: number, scope: any): void {
+function addRuntimeList(list: SheetRuleEntry[], sheetBase: number, scope: any, scopeStamp: number): void {
   for (let i = 0; i < list.length; i++) {
     const e = list[i];
-    if (e.stamp === runtimeStamp) continue;
+    if (e.stamp === runtimeStamp && e.scopeStamp === scopeStamp) continue;
     e.stamp = runtimeStamp;
+    e.scopeStamp = scopeStamp;
     runtimeScratch.push(e);
     runtimeBases.push(sheetBase);
     runtimeScopes.push(scope);
@@ -4373,6 +4380,7 @@ function gatherRuntimeRules(test: Element, pseudo: number): number {
   runtimeStamp++;
   runtimeScratch.length = 0;
   runtimeBases.length = 0;
+  runtimeScopes.length = 0;
   const fold = isQuirks();
   let base = 0;
   for (const entry of activeSheets) {
@@ -4382,29 +4390,32 @@ function gatherRuntimeRules(test: Element, pseudo: number): number {
     base += sheet.styleRules.length;
     if (sheet.disabledFlag) continue;
     const scope = entry.scope;
+    runtimeScopeStamp++;
+    const scopeStamp = runtimeScopeStamp;
     if (pseudo !== P.PE_NONE) {
       for (let i = 0; i < rs.pseudo.length; i++) {
         const e = rs.pseudo[i];
-        if (e.stamp === runtimeStamp) continue;
+        if (e.stamp === runtimeStamp && e.scopeStamp === scopeStamp) continue;
         e.stamp = runtimeStamp;
+        e.scopeStamp = scopeStamp;
         runtimeScratch.push(e);
         runtimeBases.push(sheetBase);
         runtimeScopes.push(scope);
       }
       continue;
     }
-    addRuntimeList(rs.universal, sheetBase, scope);
+    addRuntimeList(rs.universal, sheetBase, scope, scopeStamp);
     const byTag = rs.byTag.get(test.localName);
-    if (byTag !== undefined) addRuntimeList(byTag, sheetBase, scope);
+    if (byTag !== undefined) addRuntimeList(byTag, sheetBase, scope, scopeStamp);
     const id = test.id;
     if (id !== "") {
       const byId = rs.byId.get(fold ? id.toLowerCase() : id);
-      if (byId !== undefined) addRuntimeList(byId, sheetBase, scope);
+      if (byId !== undefined) addRuntimeList(byId, sheetBase, scope, scopeStamp);
     }
     const names = test.classList.tokens();
     for (let k = 0; k < names.length; k++) {
       const list = rs.byClass.get(fold ? names[k].toLowerCase() : names[k]);
-      if (list !== undefined) addRuntimeList(list, sheetBase, scope);
+      if (list !== undefined) addRuntimeList(list, sheetBase, scope, scopeStamp);
     }
   }
   return runtimeScratch.length;
