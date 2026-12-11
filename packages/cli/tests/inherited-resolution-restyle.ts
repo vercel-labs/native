@@ -21,7 +21,7 @@ function ok(name: string, cond: boolean, detail = ""): void {
   console.log(`${cond ? "ok  " : "FAIL"} ${name}${cond || detail === "" ? "" : ` — ${detail}`}`);
 }
 
-const W = 260, H = 320;
+const W = 260, H = 400;
 // #scheme: light-dark() colours resolve against each box's own used color scheme.
 // #lh: a length in the lh unit resolves against the used line height, which an inherited font
 //      size moves when line-height is a number.
@@ -55,24 +55,39 @@ body { font-size: medium; }
 #lhfam { position: absolute; left: 10px; top: 240px; width: 220px; font: 20px Helvetica;
   line-height: normal; }
 #lhfam .bar { width: 80px; height: 2lh; background: #aa1188; }
+
+/* The same under a weight and a style change: the face whose metrics decide a normal line height
+   is picked by the family, the weight and the style, so each moves an lh length too. */
+#lhwt { position: absolute; left: 10px; top: 300px; width: 220px; font: 20px Helvetica;
+  line-height: normal; font-weight: 400; }
+#lhwt .bar { width: 80px; height: 2lh; background: #2266cc; }
+#lhst { position: absolute; left: 10px; top: 340px; width: 220px; font: 20px "Times New Roman";
+  line-height: normal; font-style: normal; }
+#lhst .bar { width: 80px; height: 2lh; background: #cc6622; }
 </style></head><body>
 <div id="scheme"><div class="sw"></div><div class="sys">Canvas</div><button>Go</button></div>
 <div id="lh"><div class="bar"></div></div>
 <div id="dir"><div class="box"></div></div>
 <div id="fam"><span class="own">Default size</span></div>
 <div id="lhfam"><div class="bar"></div></div>
+<div id="lhwt"><div class="bar"></div></div>
+<div id="lhst"><div class="bar"></div></div>
 <script>
 var scheme = document.getElementById("scheme");
 var lh = document.getElementById("lh");
 var dir = document.getElementById("dir");
 var fam = document.getElementById("fam");
 var lhfam = document.getElementById("lhfam");
+var lhwt = document.getElementById("lhwt");
+var lhst = document.getElementById("lhst");
 requestAnimationFrame(function () {
   scheme.style.colorScheme = "dark";
   lh.style.fontSize = "20px";
   dir.style.direction = "rtl";
   fam.style.fontFamily = "monospace";
   lhfam.style.fontFamily = "Courier";
+  lhwt.style.fontWeight = "900";
+  lhst.style.fontStyle = "italic";
   // The read a script makes after writing, which flushes style and layout.
   document.body.offsetHeight;
 });
@@ -113,13 +128,14 @@ function styledCounts(log: string): number[] {
 }
 const fastCounts = styledCounts(fast.log);
 console.log(`# styled per frame (fast): ${fastCounts.join(",")}`);
-// The write frame computes the whole of the two subtrees whose values descendants resolve from
-// (the scheme and the direction sections, three and two nodes) and the boxes that resolve a
-// length against the font (the lh bar and the family's text) — eleven nodes is what a fast path
-// that copies those values styles: the four sections, the scheme subtree the state bit drags in,
-// and nothing under the direction, font-size or family sections.
+// The write frame computes every subtree whose values a descendant resolves from (the scheme and
+// direction sections in full) and every box that resolved a length against a font value that
+// moved: the lh bars under the family, weight and style writes. A fast path that copied those
+// values instead styles the sections alone — eighteen nodes, where this page styles twenty.
+// (The system faces keep the same vertical metrics across weight and style, so those two bars'
+// pixels do not move; what the count shows is that they are resolved again.)
 const writeFrame = fastCounts.length > 1 ? Math.max(...fastCounts.slice(1)) : -1;
-ok("a change to a value descendants resolve restyles them", writeFrame >= 13,
+ok("a change to a value descendants resolve restyles them", writeFrame >= 19,
   `${writeFrame} nodes styled on the write frame`);
 
 ok("both renders run", fast.image !== null && full.image !== null,
