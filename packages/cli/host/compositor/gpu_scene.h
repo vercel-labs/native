@@ -99,6 +99,12 @@ typedef struct GpuScene {
   int sub_alloc;   // sub-scenes ever allocated, kept for reuse
   /** Device-space offset subtracted when drawing a sub-scene into its own texture. */
   double off_x, off_y;
+  /** How many group layers deep this scene sits: the root is 0, a group's content 1, and so on.
+   *  The encoder keys its scratch textures and the builder its budget by it. */
+  int depth;
+  /** Opacity groups this scene lowered in place by folding their alpha into their primitives
+   *  instead of rendering them offscreen. */
+  int passthrough_count;
 
   /** The frame's clear colour, straight 0xRRGGBBAA. */
   uint32_t background;
@@ -131,6 +137,9 @@ uint64_t gpu_scene_seq(void);
 
 /** The bytes the last build charged to the frame's group budget, for the stats line. */
 size_t gpu_scene_group_bytes(void);
+
+/** The opacity groups the last build lowered in place, for the stats line. */
+int gpu_scene_passthrough_count(const GpuScene *scene);
 
 // The host's fallback path, for the hooks->fallback_raster_batch implementation: the scene lowers
 // the pieces these helpers name and the host owns the rest.

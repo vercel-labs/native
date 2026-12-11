@@ -13961,9 +13961,10 @@ static int gpu_raster_frame(int target, double scale, int pw, int ph) {
     int entries = 0;
     size_t bytes = 0;
     gpu_metal_fallback_stats(g_gpu_metal, &entries, &bytes);
-    fprintf(stderr, "native: gpu_raster_scene: fallbacks=%d rasters=%lu fallback_entries=%d fallback_bytes=%zu group_kb=%zu\n",
+    fprintf(stderr, "native: gpu_raster_scene: fallbacks=%d rasters=%lu fallback_entries=%d fallback_bytes=%zu group_kb=%zu pass=%d\n",
             g_gpu_scene.fallback_count, g_gpu_scene_rasters, entries, bytes,
-            (gpu_scene_group_bytes() + 1023u) / 1024u);
+            (gpu_scene_group_bytes() + 1023u) / 1024u,
+            gpu_scene_passthrough_count(&g_gpu_scene));
   }
   return 1;
 }

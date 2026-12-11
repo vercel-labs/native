@@ -134,6 +134,7 @@ void gpu_scene_reset(GpuScene *s) {
   s->effect_count = 0;
   s->sub_count = 0;
   s->off_x = s->off_y = 0;
+  s->passthrough_count = 0;
   scene_reset_tables(s);
 }
 
@@ -1122,20 +1123,50 @@ static int scene_mask_range(GpuScene *s, SceneList list, int list_id, size_t fir
 /** The bytes of offscreen group textures one frame may hold. A page of many overlapping blur or
  *  mask groups would otherwise pin a texture per group, which untrusted styled markup can grow
  *  without bound; a group that does not fit keeps the replay, which paints the same picture
- *  through the CoreGraphics raster. */
+ *  through the CoreGraphics raster.
+ *
+ *  Groups at one nesting depth share one scratch texture: the encoder renders a group, composites
+ *  it at once, and the next group at that depth reuses the same texture. So a frame's live group
+ *  memory is the largest group at each depth, not the sum of every group, and that is what the
+ *  budget charges. */
 #define GPU_GROUP_BUDGET_BYTES (64u * 1024u * 1024u)
+/** The budget a frame uses: GPU_GROUP_BUDGET_BYTES, or NATIVE_GPU_GROUP_BUDGET_KB when a test
+ *  asks for a smaller one. */
+static size_t g_group_budget_bytes = GPU_GROUP_BUDGET_BYTES;
+/** How many nesting depths a frame's groups may occupy (the encoder's scratch array is this
+ *  size; deeper nesting keeps the replay). */
+#define GPU_GROUP_MAX_DEPTH 24
+static size_t g_group_depth_bytes[GPU_GROUP_MAX_DEPTH];
 static size_t g_group_bytes;
 
-/** Charges a group's textures to the frame's budget. Answers 0 when it would not fit. */
-static int scene_group_charge(size_t bytes) {
-  if (bytes > GPU_GROUP_BUDGET_BYTES) return 0;
-  if (g_group_bytes > GPU_GROUP_BUDGET_BYTES - bytes) return 0;
+/** Charges a group's textures to the frame's budget at its nesting depth: what the depth already
+ *  holds is paid for, so siblings reuse their layer instead of adding a texture. Answers 0 when
+ *  the frame cannot hold it. */
+static int scene_group_charge(int depth, size_t bytes) {
+  if (bytes > g_group_budget_bytes || depth < 0 || depth >= GPU_GROUP_MAX_DEPTH) return 0;
+  size_t held = g_group_depth_bytes[depth];
+  size_t grow = bytes > held ? bytes - held : 0;
+  if (g_group_bytes > g_group_budget_bytes - grow) return 0;
+  if (grow > 0) g_group_depth_bytes[depth] = bytes;
+  g_group_bytes += grow;
+  return 1;
+}
+
+/** Charges a group texture that is not pooled: a mask group makes its own pair every frame, so
+ *  every allocation counts against the budget rather than sharing its depth's charge. Answers 0
+ *  when the frame cannot hold it. */
+static int scene_group_charge_alloc(size_t bytes) {
+  if (bytes > g_group_budget_bytes) return 0;
+  if (g_group_bytes > g_group_budget_bytes - bytes) return 0;
   g_group_bytes += bytes;
   return 1;
 }
 
 /** The bytes the last build charged to the frame's group budget, for the stats line. */
 size_t gpu_scene_group_bytes(void) { return g_group_bytes; }
+
+/** The opacity groups the last build lowered in place, for the stats line. */
+int gpu_scene_passthrough_count(const GpuScene *scene) { return scene->passthrough_count; }
 
 /** Whether a device box's edges are finite and fit an int. A page can place a box far outside
  *  any display (or at a non-finite coordinate); casting such an edge is undefined, so a group
@@ -1145,6 +1176,144 @@ static int scene_box_measurable(double minx, double miny, double maxx, double ma
   return isfinite(minx) && isfinite(miny) && isfinite(maxx) && isfinite(maxy) &&
          minx > -lim && miny > -lim && maxx < lim && maxy < lim;
 }
+
+/** The most draws one in-place opacity group may hold. A group is a handful of elements in
+ *  practice; a longer range keeps the offscreen layer rather than paying a quadratic overlap
+ *  test. */
+#define GPU_PASSTHROUGH_MAX 64
+
+/** The device-space ink box of one command, as the group's alpha pass-through needs it: the
+ *  command's own box through `t`, padded for the paint it spreads around it (a shadow's offset
+ *  and blur, a line's half width). Answers 0 for anything the pass-through cannot express (state
+ *  commands, canvases and videos whose texture is not known here, emphasis marks, blurred text
+ *  shadows) or a text run whose shaped box is unknown. */
+static int scene_cmd_device_box(const Cmd *cmd, const SceneAffine *t, double *ox0, double *oy0,
+                                double *ox1, double *oy1) {
+  switch (cmd->kind) {
+    case CMD_FILL:
+    case CMD_FILL_ROUND:
+    case CMD_RING:
+    case CMD_RING_ROUND:
+    case CMD_LINE:
+    // CMD_POLY carries its points in `text`, not a rectangle: its command box is empty, so the
+    // overlap test cannot see it. A group holding one keeps its layer.
+    case CMD_IMAGE:
+    case CMD_SHADOW:
+    case CMD_SHADOW_INSET:
+    case CMD_TEXT:
+    case CMD_TEXT_SHADOW:
+    case CMD_GRADIENT_LINEAR:
+    case CMD_GRADIENT_RADIAL:
+    case CMD_GRADIENT_CONIC:
+      break;
+    default:
+      return 0; // a state push, a mask, a layer ref, a canvas or a video: keep the layer
+  }
+  if ((cmd->kind == CMD_TEXT || cmd->kind == CMD_TEXT_SHADOW) && (cmd->w <= 0.0 || cmd->h <= 0.0)) {
+    return 0;
+  }
+  if (cmd->kind == CMD_TEXT && cmd->emphasis != 0) return 0;
+  if (cmd->kind == CMD_TEXT_SHADOW && cmd->blur > 0) return 0;
+  double pad = 0.0;
+  if (cmd->kind == CMD_LINE) pad += fabs(cmd->line_width) * 0.5;
+  if (cmd->kind == CMD_SHADOW || cmd->kind == CMD_SHADOW_INSET || cmd->kind == CMD_TEXT_SHADOW) {
+    pad += fabs(cmd->dx) + fabs(cmd->dy) + 2 * fabs(cmd->blur) + fabs(cmd->line_width);
+  }
+  double x0 = cmd->x - pad, y0 = cmd->y - pad;
+  double x1 = cmd->x + cmd->w + pad, y1 = cmd->y + cmd->h + pad;
+  double xs[4] = {x0, x1, x1, x0}, ys[4] = {y0, y0, y1, y1};
+  double minx = 0, miny = 0, maxx = 0, maxy = 0;
+  for (int k = 0; k < 4; k++) {
+    double px, py;
+    scene_point(t, xs[k], ys[k], &px, &py);
+    if (k == 0) { minx = maxx = px; miny = maxy = py; }
+    else {
+      if (px < minx) minx = px; if (px > maxx) maxx = px;
+      if (py < miny) miny = py; if (py > maxy) maxy = py;
+    }
+  }
+  *ox0 = minx; *oy0 = miny; *ox1 = maxx; *oy1 = maxy;
+  return 1;
+}
+
+/** Whether an opacity group's range is a set of draws the pass-through reproduces exactly: every
+ *  command paints on its own (no state of its own, no nested group) and no two commands' device
+ *  boxes intersect. Folding the group's alpha into each premultiplied colour is then the same
+ *  arithmetic as compositing the group's layer at that alpha. Answers 0 otherwise, which keeps
+ *  the offscreen layer. */
+static int scene_range_passthrough(SceneList list, size_t first, size_t last,
+                                   const SceneAffine *t) {
+  double box[GPU_PASSTHROUGH_MAX][4];
+  int n = 0;
+  for (size_t i = first; i < last; i++) {
+    double x0, y0, x1, y1;
+    if (!scene_cmd_device_box(scene_cmd(&list, i), t, &x0, &y0, &x1, &y1)) return 0;
+    if (!(x1 > x0 && y1 > y0)) continue; // paints nothing
+    if (n >= GPU_PASSTHROUGH_MAX) return 0;
+    box[n][0] = x0; box[n][1] = y0; box[n][2] = x1; box[n][3] = y1;
+    n++;
+  }
+  for (int i = 0; i < n; i++) {
+    for (int j = i + 1; j < n; j++) {
+      if (box[i][0] < box[j][2] && box[j][0] < box[i][2] &&
+          box[i][1] < box[j][3] && box[j][1] < box[i][3]) {
+        return 0;
+      }
+    }
+  }
+  return 1;
+}
+
+/** Multiplies a draw's premultiplied colours by `a`, the in-place opacity pass-through. */
+static void scene_scale_draw_alpha(GpuScene *s, const GpuDraw *d, float a) {
+  switch (d->kind) {
+    case GPU_BATCH_QUAD: {
+      GpuQuad *q = &s->quads[d->index];
+      for (int k = 0; k < 4; k++) {
+        q->fill_color[k] *= a;
+        q->border_color[k] *= a;
+      }
+      return;
+    }
+    case GPU_BATCH_SHADOW: {
+      GpuShadow *sh = &s->shadows[d->index];
+      for (int k = 0; k < 4; k++) sh->color[k] *= a;
+      return;
+    }
+    case GPU_BATCH_GRADIENT: {
+      s->gradients[d->index].alpha *= a;
+      return;
+    }
+    case GPU_BATCH_GLYPH_MONO:
+    case GPU_BATCH_GLYPH_COLOR: {
+      GpuGlyph *g = &s->glyphs[d->index];
+      gpu_u32 c = g->color_rgba8;
+      gpu_u32 ch[4] = {(c >> 24) & 255u, (c >> 16) & 255u, (c >> 8) & 255u, c & 255u};
+      for (int k = 0; k < 4; k++) {
+        ch[k] = (gpu_u32)((double)ch[k] * a + 0.5);
+        if (ch[k] > 255u) ch[k] = 255u;
+      }
+      g->color_rgba8 = (ch[0] << 24) | (ch[1] << 16) | (ch[2] << 8) | ch[3];
+      return;
+    }
+    case GPU_BATCH_IMAGE: {
+      GpuImage *im = &s->images[d->index];
+      for (int k = 0; k < 4; k++) im->tint[k] *= a;
+      return;
+    }
+    case GPU_BATCH_POLY: {
+      GpuPoly *p = &s->polys[d->index];
+      for (int k = 0; k < 4; k++) p->color[k] *= a;
+      return;
+    }
+    default:
+      return;
+  }
+}
+
+static int scene_alpha_passthrough(GpuScene *s, SceneList list, int list_id, size_t first,
+                                   size_t last, MaskState st, double alpha, int pw, int ph,
+                                   int depth);
 
 /** Lowers an opacity or blur-filter group pushed at `at` into an offscreen layer: the content's
  *  commands render into a texture of the group's box, the way the CG path composites the group's
@@ -1194,6 +1363,13 @@ static int scene_effect_group(GpuScene *s, SceneList list, int list_id, size_t a
   }
   if (pop == 0) return 0;
   if (!(alpha > 0.0)) { *after = pop; return 1; } // fully transparent: nothing to paint
+  // An opacity group whose draws do not overlap needs no layer at all: folding its alpha into
+  // each primitive paints the same pixels, and no group texture is made.
+  if (!saw_blur && scene_alpha_passthrough(s, list, list_id, at + 1, pop, *st, alpha, s->pw,
+                                           s->ph, 0)) {
+    *after = pop;
+    return 1;
+  }
   // The filter's sigma is in the element's CSS units; a CSS scale on the group changes the device
   // scale the blur runs at, so use the transform's uniform scale, not the display's. A 90-degree
   // rotation has a == 0 and a 180-degree one a negative a, so take the linear part's magnitude
@@ -1206,7 +1382,9 @@ static int scene_effect_group(GpuScene *s, SceneList list, int list_id, size_t a
     sigma = sigma_css * mscale;
     if (!isfinite(sigma) || sigma < 0.0) return 0;
     reach = (int)ceil(3.0 * sigma);
-    if (reach > 128) return 0; // past the kernel the GPU blur carries
+    // A wide Gaussian renders at a smaller scale (the encoder halves it until its taps fit), so
+    // only a padding too large to hold at all sends the group back to the replay.
+    if (reach > 8192) return 0;
   }
   // The layer is clipped to the surrounding state's clip: where the clip cuts, the box stops, so
   // the texture is no larger than what can paint.
@@ -1318,13 +1496,27 @@ static int scene_effect_group(GpuScene *s, SceneList list, int list_id, size_t a
   int pw2 = bw + 2 * reach, ph2 = bh + 2 * reach;
   // The padding is a texture too: a layer near the box limit would otherwise allocate well past
   // the group budget.
-  if (pw2 > 8192 || ph2 > 8192 || (double)pw2 * ph2 > 16.0 * 1024.0 * 1024.0) return 0;
-  size_t tex_bytes = (size_t)4u * (size_t)pw2 * (size_t)ph2;
-  if (!scene_group_charge(tex_bytes * (reach > 0 ? 2u : 1u))) return 0;
-  if (es == NULL || !scene_sub_init(es, s->scale, pw2, ph2)) return 0;
+  if (pw2 > 16384 || ph2 > 16384) return 0;
+  // A Gaussian wider than the encoder's blur kernel carries (128 taps) renders its whole layer
+  // at 1/k: the group's content is laid out at a scaled-down device scale, so the blur runs at
+  // sigma/k and the composite samples the smaller picture back up. The encoder derives the same
+  // k from the same sigma.
+  int k = 1;
+  while ((int)ceil(3.0 * sigma / (double)k) > 128) k++;
+  int lw = (pw2 + k - 1) / k, lh = (ph2 + k - 1) / k;
+  if (lw > 8192 || lh > 8192) return 0;
+  size_t tex_bytes = (size_t)4u * (size_t)lw * (size_t)lh;
+  if (!scene_group_charge(s->depth + 1, tex_bytes * (reach > 0 ? 2u : 1u))) return 0;
+  if (es == NULL || !scene_sub_init(es, s->scale / (double)k, lw, lh)) return 0;
+  es->depth = s->depth + 1;
   MaskState sub = *st;
-  sub.t.tx += reach - bx;
-  sub.t.ty += reach - by;
+  // The layer's space is the group's device space divided by k.
+  sub.t.a /= (double)k;
+  sub.t.b /= (double)k;
+  sub.t.c /= (double)k;
+  sub.t.d /= (double)k;
+  sub.t.tx = (sub.t.tx + reach - bx) / (double)k;
+  sub.t.ty = (sub.t.ty + reach - by) / (double)k;
   // The descendant's own clip travels into the layer's space, with its per-corner radii. A
   // blurred group takes none of it: its content is the filter input, which the replay gives the
   // layer box, and the surrounding clip applies at the composite.
@@ -1332,7 +1524,8 @@ static int scene_effect_group(GpuScene *s, SceneList list, int list_id, size_t a
   if (saw_blur) {
     CompWalkClip *rcl = &sub.clips[sub.clip_count++];
     memset(rcl, 0, sizeof(*rcl));
-    rcl->x = reach; rcl->y = reach; rcl->w = bw; rcl->h = bh;
+    rcl->x = reach / (double)k; rcl->y = reach / (double)k;
+    rcl->w = bw / (double)k; rcl->h = bh / (double)k;
     rcl->transforms = transforms;
   } else {
     double rx0 = cx0 - bx, ry0 = cy0 - by;
@@ -1356,7 +1549,7 @@ static int scene_effect_group(GpuScene *s, SceneList list, int list_id, size_t a
       cc->transforms = transforms;
     }
   }
-  if (!scene_mask_range(es, list, list_id, at + 1, pop, sub, pw2, ph2, 0)) return 0;
+  if (!scene_mask_range(es, list, list_id, at + 1, pop, sub, lw, lh, 0)) return 0;
   GpuEffect *e;
   GpuDraw *d;
   if (!gpu_scene_pair(s, (void **)&s->effects, &s->effect_count, &s->effect_cap, 256,
@@ -1394,6 +1587,11 @@ static int scene_chunk_alpha_group(GpuScene *s, const CompWalkChunk *c, int pw,
   st.transforms = c->transforms;
   st.clip_count = c->clip_count;
   memcpy(st.clips, c->clips, sizeof(CompWalkClip) * (size_t)c->clip_count);
+  // An opacity group over a set of non-overlapping draws needs no layer at all: its alpha folds
+  // into each primitive exactly. Only the groups that overlap take an offscreen texture.
+  if (scene_alpha_passthrough(s, list, c->list_id, first, end, st, alpha, pw, ph, 0)) {
+    return 1;
+  }
   // The layer stops where the surrounding clip does, as the CG transparency layer does.
   double cx0 = 0.0, cy0 = 0.0, cx1 = (double)pw, cy1 = (double)ph;
   for (int k = 0; k < st.clip_count; k++) {
@@ -1418,11 +1616,12 @@ static int scene_chunk_alpha_group(GpuScene *s, const CompWalkChunk *c, int pw,
   int bw = (int)ceil(maxx) - bx, bh = (int)ceil(maxy) - by;
   if (bw <= 0 || bh <= 0) return 1;
   if (bw > 8192 || bh > 8192 || (double)bw * bh > 16.0 * 1024.0 * 1024.0) return 0;
-  if (!scene_group_charge((size_t)4u * (size_t)bw * (size_t)bh)) return 0;
+  if (!scene_group_charge(s->depth + 1, (size_t)4u * (size_t)bw * (size_t)bh)) return 0;
   if (!scene_subs_reserve(s, s->sub_count + 1)) return 0;
   int scene_index = s->sub_count;
   GpuScene *es = scene_sub_scene(s);
   if (es == NULL || !scene_sub_init(es, s->scale, bw, bh)) return 0;
+  es->depth = s->depth + 1;
   MaskState sub = st;
   sub.t.tx -= bx;
   sub.t.ty -= by;
@@ -1501,7 +1700,9 @@ static int scene_mask_group(GpuScene *s, SceneList list, size_t at, size_t end,
   int bw = (int)ceil(maxx) - bx, bh = (int)ceil(maxy) - by;
   if (bw <= 0 || bh <= 0) { *after = pop; return 1; }
   if (bw > 8192 || bh > 8192 || (double)bw * bh > 16.0 * 1024.0 * 1024.0) return 0;
-  if (!scene_group_charge((size_t)8u * (size_t)bw * (size_t)bh)) return 0;
+  // A mask's two textures are made for it alone, so the pair is charged whole: depth accounting
+  // would let a page of sibling masks share one charge while each keeps its own textures.
+  if (!scene_group_charge_alloc((size_t)8u * (size_t)bw * (size_t)bh)) return 0;
   if (!scene_subs_reserve(s, s->sub_count + 2)) return 0;
   int mask_scene = s->sub_count;
   GpuScene *ms = scene_sub_scene(s);
@@ -1510,6 +1711,7 @@ static int scene_mask_group(GpuScene *s, SceneList list, size_t at, size_t end,
   if (ms == NULL || cs == NULL) return 0;
   if (!scene_sub_init(ms, s->scale, bw, bh)) return 0;
   if (!scene_sub_init(cs, s->scale, bw, bh)) return 0;
+  ms->depth = cs->depth = s->depth + 1;
   MaskState mst;
   memset(&mst, 0, sizeof(mst));
   mst.t.a = c->m.m[0]; mst.t.b = c->m.m[1];
@@ -1630,6 +1832,26 @@ static void scene_rollback(GpuScene *s, const SceneMarks *m) {
   s->effect_count = m->effects;
   s->mask_count = m->masks;
   s->sub_count = m->subs;
+}
+
+/** Lowers an opacity group's range in place when it is a set of non-overlapping draws, folding
+ *  `alpha` into every primitive. Answers 1 when the whole range was lowered and the caller should
+ *  skip the offscreen layer, 0 to take the layer. */
+static int scene_alpha_passthrough(GpuScene *s, SceneList list, int list_id, size_t first,
+                                   size_t last, MaskState st, double alpha, int pw, int ph,
+                                   int depth) {
+  if (!(alpha >= 0.0) || alpha >= 1.0) return 0;
+  if (!scene_range_passthrough(list, first, last, &st.t)) return 0;
+  SceneMarks marks = scene_marks(s);
+  if (!scene_mask_range(s, list, list_id, first, last, st, pw, ph, depth)) {
+    scene_rollback(s, &marks);
+    return 0;
+  }
+  for (int i = marks.draws; i < s->draw_count; i++) {
+    scene_scale_draw_alpha(s, &s->draws[i], (float)alpha);
+  }
+  s->passthrough_count++;
+  return 1;
 }
 
 static int scene_chunk_gpu(GpuScene *s, const CompWalkChunk *c, int pw, int ph) {
@@ -2052,8 +2274,15 @@ int gpu_scene_build(GpuScene *s, GpuRasterDevice *dev, const GpuHostHooks *hooks
   g_hooks = hooks;
   g_device = dev;
   g_group_bytes = 0;
+  memset(g_group_depth_bytes, 0, sizeof(g_group_depth_bytes));
+  const char *budget_kb = getenv("NATIVE_GPU_GROUP_BUDGET_KB");
+  if (budget_kb != NULL) {
+    long kb = strtol(budget_kb, NULL, 10);
+    if (kb > 0) g_group_budget_bytes = (size_t)kb * 1024u;
+  }
   g_scene_seq++;
   gpu_scene_reset(s);
+  s->depth = 0;
   // A backdrop filter needs the scene behind it; until Stage F, the whole frame replays.
   if (gpu_scene_has_backdrop()) return 0;
   if (s->fallbacks == NULL) {
