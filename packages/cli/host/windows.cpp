@@ -5177,6 +5177,9 @@ static int g_win_scene_ready;
 static int g_win_gpu_off;
 static int g_win_gpu_w;
 static int g_win_gpu_h;
+/** A decoded image this frame could not get a D3D12 texture: the scene would skip it, so the
+ *  frame declines and the host's own raster draws the image instead. */
+static int g_win_gpu_texture_failed;
 
 static void win_gpu_detach(void) {
   if (g_win_gpu_w != 0) gpu_d3d12_detach_hwnd();
@@ -5221,8 +5224,15 @@ static int win_gpu_image_texture(void *ctx, int image_id, int *w, int *h) {
   if (image_id < 0 || image_id >= g_image_count) return -1;
   Image *img = &g_images[image_id];
   if (img->px == NULL || img->w <= 0 || img->h <= 0 || img->stride < img->w * 4) return -1;
-  if (img->gpu_tex < 0) img->gpu_tex = gpu_d3d12_texture_create_pbgra(img->w, img->h, img->px, img->stride);
-  if (img->gpu_tex < 0) return -1;
+  if (img->gpu_tex < 0) {
+    img->gpu_tex = gpu_d3d12_texture_create_pbgra(img->w, img->h, img->px, img->stride);
+    if (img->gpu_tex < 0) {
+      // The image is decoded, so only the host's raster can draw it: the scene answers -1 and
+      // would skip it, which would silently drop the picture. Decline the frame instead.
+      g_win_gpu_texture_failed = 1;
+      return -1;
+    }
+  }
   if (w != NULL) *w = img->w;
   if (h != NULL) *h = img->h;
   return img->gpu_tex;
@@ -5254,7 +5264,14 @@ static int win_gpu_raster_frame(int target, double scale, int pw, int ph) {
   if (!dev->ops->begin_frame(dev->impl)) return 0;
   dev->ops->fallback_begin_frame(dev->impl);
   g_win_gpu_hooks.backend = NULL;
+  g_win_gpu_texture_failed = 0;
   int ok = gpu_scene_build(&g_win_scene, dev, &g_win_gpu_hooks, scale, pw, ph, g_background);
+  if (ok && g_win_gpu_texture_failed) {
+    // The build dropped a picture it could not texture; the host's replay is the only path that
+    // still draws it.
+    if (gpu_raster_stats()) fprintf(stderr, "native: gpu_raster: an image texture failed, replaying the frame\n");
+    ok = 0;
+  }
   if (!ok && gpu_raster_stats()) fprintf(stderr, "native: gpu_raster: the scene build declined\n");
   if (ok) ok = dev->ops->draw_scene(dev->impl, &g_win_scene, target, pw, ph);
   if (!ok) {
