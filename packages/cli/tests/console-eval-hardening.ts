@@ -156,16 +156,17 @@ if (isolated === null) {
     ],
     layers: [], frames: [],
   });
-  const answer = (expression: string): { value?: { value?: unknown }; exception?: string } => {
-    const raw = JSON.parse(isolated!.evaluateConsole(snapshot, expression)) as { answer?: { value?: { value?: unknown }; exception?: string } };
+  // The inspector's answer carries the described value under `result` (the key inspect.ts reads).
+  const answer = (expression: string): { result?: { value?: unknown }; exception?: string } => {
+    const raw = JSON.parse(isolated!.evaluateConsole(snapshot, expression)) as { answer?: { result?: { value?: unknown }; exception?: string } };
     return raw.answer ?? {};
   };
   const escaped = answer("({__proto__: getComputedStyle}).constructor('return typeof process')()");
-  check("Node run: the prototype-bearing literal does not reach process", escaped.exception !== undefined || escaped.value?.value === "undefined", JSON.stringify(escaped));
+  check("Node run: the prototype-bearing literal does not reach process", escaped.exception !== undefined || escaped.result?.value === "undefined", JSON.stringify(escaped));
   const dom = answer("document.querySelector('#box').getAttribute('id')");
-  check("Node run: the console reads the snapshot's DOM", dom.value?.value === "box", JSON.stringify(dom));
+  check("Node run: the console reads the snapshot's DOM", dom.result?.value === "box", JSON.stringify(dom));
   const processType = answer("typeof process");
-  check("Node run: process is not defined in the console", processType.value?.value === "undefined", JSON.stringify(processType));
+  check("Node run: process is not defined in the console", processType.result?.value === "undefined", JSON.stringify(processType));
 
   // --- The helpers the host calls are out of the expression's reach, and the host reads only
   // primitive strings from the context -----------------------------------------------------
@@ -181,7 +182,7 @@ if (isolated === null) {
   check("Node run: an expression cannot replace a helper the host calls",
     texts.includes("real log") && !texts.includes("HIJACKED"), JSON.stringify(replaced.logs));
   const descriptor = answer(`JSON.stringify(Object.getOwnPropertyDescriptor(globalThis, "__inspectLogs"))`);
-  const descriptorText = typeof descriptor.value?.value === "string" ? descriptor.value.value : "";
+  const descriptorText = typeof descriptor.result?.value === "string" ? descriptor.result.value : "";
   check("Node run: the helpers are non-writable and non-configurable",
     descriptorText.includes('"writable":false') && descriptorText.includes('"configurable":false'), descriptorText);
 }

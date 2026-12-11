@@ -178,7 +178,9 @@ function (jsonText) {
         var state = { settled: false, error: null };
         lastThenable = state;
         try {
-          then.call(value, undefined, function (reason) {
+          // Both outcomes settle the state: a fulfilled promise is not a rejection to report,
+          // and the host waits for the state below before it answers the console.
+          then.call(value, function () { state.settled = true; }, function (reason) {
             state.settled = true;
             state.error = errorText(reason);
           });
@@ -188,7 +190,7 @@ function (jsonText) {
         }
       }
     }
-    return stringify({ value: describe(value) });
+    return stringify({ result: describe(value) });
   });
   expose("__inspectThenable", function () {
     return lastThenable === null ? "null" : stringify(lastThenable);
@@ -230,9 +232,21 @@ function contextText(code) {
 const run = contextText("__inspectRun(" + JSON.stringify(expression) + ")");
 let raw = run.text !== undefined ? run.text
   : JSON.stringify({ exception: run.error !== undefined ? run.error : "the expression produced no result" });
+// __inspectRun answers before the context's promise settles: its handlers run in a context
+// microtask. Give the context turns until the state settles (a rejection that itself awaits
+// needs more than one), then report a rejection as the console's exception instead of leaving
+// the promise as a successful empty object.
 let thenable = null;
-const thenableRun = contextText("__inspectThenable()");
-if (thenableRun.text !== undefined) { try { thenable = JSON.parse(thenableRun.text); } catch {} }
+for (let attempt = 0; attempt < 100; attempt++) {
+  thenable = null;
+  const thenableRun = contextText("__inspectThenable()");
+  if (thenableRun.text !== undefined) { try { thenable = JSON.parse(thenableRun.text); } catch {} }
+  if (thenable === null || thenable.settled === true) break;
+  await new Promise((resolve) => setTimeout(resolve, 1));
+}
+if (thenable !== null && thenable.settled === true && typeof thenable.error === "string") {
+  raw = JSON.stringify({ exception: thenable.error });
+}
 let logs = [];
 const logsRun = contextText("__inspectLogs()");
 if (logsRun.text !== undefined) { try { logs = JSON.parse(logsRun.text); } catch {} }
