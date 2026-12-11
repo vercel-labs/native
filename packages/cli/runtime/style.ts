@@ -856,16 +856,20 @@ function bloomWanted(): boolean {
  *  above it aren't ancestors of the subject. */
 let bloomRuleFor: number[][] | null = null;
 let bloomRuleTokens: (Int32Array | null)[] | null = null;
+/** 1 once a rule's tokens are worked out: a table entry of null means "not yet", not "none". */
+let bloomRuleReady: Uint8Array | null = null;
 
 function ruleBloomTokens(rule: number): Int32Array | null {
   if (bloomRuleFor !== tables.chainComb) {
     bloomRuleFor = tables.chainComb;
     const tokens: (Int32Array | null)[] = [];
+    const ready = new Uint8Array(tables.chainComb.length);
     for (let i = 0; i < tables.chainComb.length; i++) tokens.push(null);
     bloomRuleTokens = tokens;
+    bloomRuleReady = ready;
   }
-  const cached = bloomRuleTokens![rule];
-  if (cached !== undefined) return cached;
+  const tokensOut = bloomRuleTokens!;
+  if (bloomRuleReady![rule] !== 0) return tokensOut[rule];
   const comb = tables.chainComb[rule];
   let out: Int32Array | null = null;
   let at = 0;
@@ -892,7 +896,8 @@ function ruleBloomTokens(rule: number): Int32Array | null {
       }
     }
   }
-  bloomRuleTokens![rule] = out;
+  tokensOut[rule] = out;
+  bloomRuleReady![rule] = 1;
   return out;
 }
 
@@ -4511,20 +4516,30 @@ function insideShadowTree(el: Node, root: any): boolean {
  * its host (:host) and the nodes its slots took (::slotted) — and nothing outside it.
  */
 function selectorFitsSheet(el: Element, sel: Selector, root: any): boolean {
+  if (!sheetSubjectFits(el, sel, root)) return false;
   if (sel.host === true) {
-    if (root === null || el !== root.host) return false;
     if (sel.hostArg !== undefined && !compoundFits(el, sel.hostArg)) return false;
     return compoundFits(el, sel);
   }
+  if (sel.slotted === true) return compoundFits(el, sel);
+  return selectorFits(el, sel);
+}
+
+/** Whether the element is the subject a sheet selector styles at all, before its compound's
+ *  conditions: the host for :host, a node the tree's slot took for ::slotted, any element of the
+ *  sheet's own tree otherwise. Reading a selector's state bits must not depend on the state
+ *  currently holding, so this half is kept apart from `selectorFitsSheet`. */
+function sheetSubjectFits(el: Element, sel: Selector, root: any): boolean {
+  if (sel.host === true) return root !== null && el === root.host;
   if (sel.slotted === true) {
     if (root === null) return false;
     const slot = el.assignedSlot;
-    return slot !== null && shadowRootOf(slot) === root && compoundFits(el, sel);
+    return slot !== null && shadowRootOf(slot) === root;
   }
   if (root !== null && !insideShadowTree(el, root)) return false;
   // A document's sheet styles the document's own elements, not the trees its elements host.
   if (root === null && shadowRootOf(el) !== null) return false;
-  return selectorFits(el, sel);
+  return true;
 }
 
 /** The shadow tree a node sits in, or null when it is in the document. */
@@ -4865,12 +4880,21 @@ function prepareRuntimeBoxes(el: Element): RuntimeMatch[] {
   // The element's own matches are what the cascade below applies, so they are worked out once,
   // here, and handed back; the state bits their selectors test are collected on the way.
   const own = runtimeMatches(el, P.PE_NONE);
-  const scope = shadowRootOf(el);
   let states = el.sensitiveStates;
-  for (let i = 0; i < own.length; i++) {
-    const rule = own[i].rule;
+  // The state bits a rule tests, taken from the selectors that could style this element whatever
+  // state it is in: a :host:hover or ::slotted(div):hover rule has to make the host and the
+  // slotted node sensitive to hover, and testing the selector against the element's current
+  // state would skip it exactly when the bit is not set.
+  const nStates = gatherRuntimeRules(el, P.PE_NONE);
+  for (let i = 0; i < nStates; i++) {
+    const rule = runtimeScratch[i].rule;
+    if (!runtimeRuleApplies(rule, el)) continue;
+    const root = runtimeScopes[i];
     for (const sel of rule.selectors) {
-      if (sel.pseudo === P.PE_NONE && selectorFitsSheet(el, sel, scope)) states |= compoundStates(sel);
+      if (sel.pseudo !== P.PE_NONE) continue;
+      if (!sheetSubjectFits(el, sel, root)) continue;
+      states |= compoundStates(sel);
+      for (const link of sel.chain) states |= compoundStates(link);
     }
   }
   // Only a rule that styles a pseudo-element can generate its box; the buckets keep those apart.
