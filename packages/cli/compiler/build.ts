@@ -798,8 +798,18 @@ export function jsxSettings(appDir: string, dev: boolean): JsxSettings {
  *  packages copied beside it are dependencies whose shipped JavaScript isn't the app's to check.
  *  `strictNullChecks` matches what the JSX config sets; scriptc's own defaults cover the rest. */
 export function writeProjectTsconfig(buildDir: string, entry: string = "./entry.ts"): void {
+  // A program that is not an app build (the dev host) still imports the runtime's feature
+  // constants: map them to the shipped all-on defaults, since no generated module exists.
+  const features = relative(buildDir, join(RUNTIME, "features-default.ts")).split("\\").join("/");
   writeBuildFile(buildDir, join(buildDir, "tsconfig.json"),
-    JSON.stringify({ files: [entry], compilerOptions: { strictNullChecks: true } }, null, 2) + "\n");
+    JSON.stringify({
+      files: [entry],
+      compilerOptions: {
+        strictNullChecks: true,
+        baseUrl: ".",
+        paths: { "@native/features": [features.startsWith(".") ? features : "./" + features] },
+      },
+    }, null, 2) + "\n");
 }
 
 /** Whether a declaration the build copies asks for the browser's DOM library with a
@@ -3467,13 +3477,15 @@ function scanBuildFeatures(built: AppBuild, srcOut: string, copied: Vendored): F
       return "";
     }
   };
+  // A declaration file is types only: it runs nothing, so it names no feature.
+  const declaration = /\.d\.[cm]?ts$/i;
   for (const original of copied.appFiles) {
-    if (below(original, runtimeDir)) continue;
+    if (below(original, runtimeDir) || declaration.test(original)) continue;
     const out = join(srcOut, relative(built.appDir, original));
     app.push({ path: out, text: read(out) });
   }
   for (const [original, out] of copied.bySource) {
-    if (below(original, runtimeDir) || transparentRenderer(original)) continue;
+    if (below(original, runtimeDir) || transparentRenderer(original) || declaration.test(original)) continue;
     deps.push({ path: out, text: read(out) });
   }
   let html = "";
@@ -3613,13 +3625,13 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
         return true;
       }
     };
-    for (const source of copied.bySource.keys()) if (reads(source)) return true;
+    // The page and its own copied sources decide. A dependency's type declarations or a UI
+    // component it never renders must not link the installer into an app that cannot use it.
     for (const file of copied.appFiles) if (reads(file)) return true;
     return false;
   };
-  const needsPickers = app.usesPickers || features.fileInput || features.dropFiles || features.download || scanUsesPickers();
-  // The same whole-graph read for the File System Access API: its installer is separate from the
-  // file-input one, so a helper module that calls a picker still links it.
+  const needsPickers = app.usesPickers || scanUsesPickers();
+  // The same page-and-source scan for the File System Access API: its installer is separate.
   const scanUsesFsa = (): boolean => {
     const fsa = /(getAsFileSystemHandle|showOpenFilePicker|showSaveFilePicker|showDirectoryPicker|FileSystem(File|Directory|WritableFile)?Handle|createWritable)/;
     const reads = (file: string): boolean => {
@@ -3631,7 +3643,6 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
         return true;
       }
     };
-    for (const source of copied.bySource.keys()) if (reads(source)) return true;
     for (const file of copied.appFiles) if (reads(file)) return true;
     return false;
   };

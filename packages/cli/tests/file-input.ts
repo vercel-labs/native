@@ -5,6 +5,7 @@
 //   npm test
 
 import { spawn, spawnSync } from "node:child_process";
+import { createServer } from "node:http";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -245,6 +246,20 @@ function runExe(program: string, steps: string, env: Record<string, string> = {}
 function run(steps: string, env: Record<string, string> = {}): string[] {
   return runExe(exe, steps, env);
 }
+
+function runAsync(program: string, steps: string, env: Record<string, string>, ms: number): Promise<{ lines: string[]; timedOut: boolean; stderr: string }> {
+  return new Promise((resolve) => {
+    const child = spawn(program, [], { env: { ...process.env, NATIVE_STEPS: steps, ...env } });
+    let out = "", err = "", timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, ms);
+    child.stdout.on("data", (d) => { out += String(d); });
+    child.stderr.on("data", (d) => { err += String(d); });
+    child.on("close", () => {
+      clearTimeout(timer);
+      resolve({ lines: out.split("\n").slice(0, -1), timedOut, stderr: err });
+    });
+  });
+}
 function pickerLines(lines: string[]): string[] {
   return lines.filter((l) => !l.startsWith("load "));
 }
@@ -396,6 +411,49 @@ runExe(onlyExe, "click #d | wait 400", { NATIVE_PICKER_FILES: onlySaved });
 check("a download-only page saves instead of navigating",
   existsSync(onlySaved) && readFileSync(onlySaved, "utf8") === "only bytes",
   existsSync(onlySaved) ? JSON.stringify(readFileSync(onlySaved, "utf8")) : "no file");
+
+// A Save dialog comes before the request. Cancelling the dialog makes no request at all, even to
+// a server that would stream forever; a response that does arrive is copied a chunk at a time.
+{
+  let requests = 0;
+  const sockets = new Set<any>();
+  const server = createServer((req, res) => {
+    requests++;
+    res.writeHead(200, { "content-type": "application/octet-stream" });
+    if (req.url === "/endless") {
+      res.write(new Uint8Array(1024));
+      // Leave the response open: a downloader that buffers cannot finish this one.
+    } else {
+      res.end("streamed bytes");
+    }
+  });
+  server.on("connection", (socket) => { sockets.add(socket); socket.on("close", () => sockets.delete(socket)); });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as any).port;
+  const streamDir = mkdtempSync(join(tmpdir(), "native-download-stream-"));
+  writeFileSync(join(streamDir, "index.html"),
+    '<!doctype html><html><body>' +
+    `<a id="s" download="streamed.bin" href="http://127.0.0.1:${port}/ok">save</a>` +
+    `<a id="e" download="endless.bin" href="http://127.0.0.1:${port}/endless">save endless</a>` +
+    '<script type="module" src="./app.ts"></script></body></html>\n');
+  writeFileSync(join(streamDir, "app.ts"), "export {};\n");
+  const streamExe = join(streamDir, "app");
+  const streamBuild = spawnSync("node", ["compiler/cli.ts", "build", streamDir, "-o", streamExe], { encoding: "utf8" });
+  if (streamBuild.status !== 0) throw new Error(`download-stream build failed\n${streamBuild.stderr}`);
+  try {
+    const cancelled = await runAsync(streamExe, "click #e | wait 300", { NATIVE_PICKER_FILES: "" }, 2500);
+    check("a cancelled download makes no request", requests === 0 && !cancelled.timedOut,
+      `requests=${requests} timedOut=${cancelled.timedOut}`);
+    const streamed = join(fixtures, "streamed.bin");
+    const savedRun = await runAsync(streamExe, "click #s | wait 500", { NATIVE_PICKER_FILES: streamed }, 8000);
+    check("a streamed download writes the response", !savedRun.timedOut && existsSync(streamed) &&
+      readFileSync(streamed, "utf8") === "streamed bytes",
+      savedRun.timedOut ? "timed out" : existsSync(streamed) ? JSON.stringify(readFileSync(streamed, "utf8")) : "no file");
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}
 
 // The partial file a download writes first has a name another process can guess. A link planted
 // at that name must not receive the bytes, and the link itself must not become the saved file.
