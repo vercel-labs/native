@@ -2444,6 +2444,52 @@ export function computeStyles(el: Node, parent: Node | null): void {
   styleDescendants(el, parent, prepass);
 }
 
+/** Whether the pass being run styles a tree outside the document, as its own root. */
+let detachedPass = false;
+
+/**
+ * Styles a tree outside the document as its own root, for a script that reads it (a computed
+ * style of a node a framework built and hasn't inserted yet). The page's pass state stays the
+ * page's: the containers its queries read sizes from are what a later layout-only size change
+ * checks to restyle what depends on them, its counters are what its following boxes continue
+ * from, and its sheets are what its next pass reads. The detached pass starts them fresh for the
+ * tree and puts the page's back afterwards.
+ */
+export function computeStylesDetached(el: Node): void {
+  if (detachedPass) {
+    computeStyles(el, null);
+    return;
+  }
+  const savedContainers = queriedContainers.slice();
+  const savedCounters = new Map<string, CounterInstance[]>();
+  for (const [name, stack] of counterState) {
+    savedCounters.set(name, stack.map((i) => ({ name: i.name, value: i.value, reversed: i.reversed })));
+  }
+  const savedInitials = reversedInitials;
+  const savedSheets = activeSheets;
+  detachedPass = true;
+  queriedContainers.length = 0;
+  counterState.clear();
+  reversedInitials = null;
+  try {
+    computeStyles(el, null);
+  } finally {
+    // The tree's own entries leave with it; the page's come back exactly as the last page pass
+    // left them (an entry is listed exactly when the pass that read it still holds it).
+    for (const c of queriedContainers) c.qListed = false;
+    queriedContainers.length = 0;
+    for (const c of savedContainers) {
+      c.qListed = true;
+      queriedContainers.push(c);
+    }
+    counterState.clear();
+    for (const [name, stack] of savedCounters) counterState.set(name, stack);
+    reversedInitials = savedInitials;
+    activeSheets = savedSheets;
+    detachedPass = false;
+  }
+}
+
 /**
  * Everything a style pass does for one node — what it inherits, its cascade, and the values it
  * resolves — without its children, which `styleDescendants` walks next. The inherited-only fast
@@ -2461,7 +2507,13 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
   // Every value below can change a used display or spacing, so what this node remembered from
   // its previous pass is dropped. Other nodes keep theirs.
   el.styleGen++;
-  if (parent === null) {
+  if (parent === null && detachedPass) {
+    // A detached tree cascades against the page's sheets; the rest of the pass state is the
+    // page's, and computeStylesDetached hands it back when the read is done.
+    activeSheets = [];
+    collectSheets(document.documentElement, activeSheets, null);
+    for (const s of ADOPTED) activeSheets.push({ sheet: s, scope: null });
+  } else if (parent === null) {
     if (!runningPrepass) {
       startUnsupportedCount();
       // A pass over the page records every query again.
