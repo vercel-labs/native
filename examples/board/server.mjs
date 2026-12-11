@@ -94,9 +94,32 @@ function handleMessage(text) {
   broadcast();
 }
 
+/** Whether a request's Host is this server's own loopback address and port. A DNS-rebound page
+ *  reaches loopback under its own name, so the browser sends that name as the Host; refusing any
+ *  other Host keeps the token out of a page an outside site served. */
+function ownHost(host) {
+  if (typeof host !== "string") return false;
+  const at = host.lastIndexOf(":");
+  if (at < 0) return false;
+  const name = host.slice(0, at).toLowerCase();
+  const port = host.slice(at + 1);
+  return port === String(boundPort) && (name === "127.0.0.1" || name === "localhost");
+}
+
+/** The 403 a request from any other Host gets, with nothing of the board in it. */
+function forbidden(response) {
+  response.writeHead(403, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
+  response.end("forbidden\n");
+}
+
 const server = http.createServer((request, response) => {
   // The token is in the page this server serves, which only this origin can read: a page at
-  // another origin, or one with an opaque origin, cannot fetch it.
+  // another origin, or one with an opaque origin, cannot fetch it. A DNS-rebinding page reaches
+  // loopback under its own name, so its Host is not this server's and it gets no page at all.
+  if (!ownHost(request.headers.host)) {
+    forbidden(response);
+    return;
+  }
   response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
   response.end(
     '<!doctype html><meta charset="utf-8"><title>Board</title>' +
@@ -116,6 +139,13 @@ function ownOrigin(origin, port) {
 let boundPort = PORT;
 
 server.on("upgrade", (request, socket) => {
+  // A rebound page's upgrade carries its own Host; it is refused before any token is examined,
+  // so the token it read from nowhere cannot open the board.
+  if (!ownHost(request.headers.host)) {
+    socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    socket.destroy();
+    return;
+  }
   const origin = request.headers.origin;
   // A browser always sends Origin, and one from another site is not this board's to read or
   // change. The app's own client sends none, so a missing header is the app, not a browser.

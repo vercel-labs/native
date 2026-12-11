@@ -32,11 +32,12 @@ const port = await new Promise<number>((resolvePort, reject) => {
   server.on("exit", () => reject(new Error("the server exited before it listened")));
 });
 
-/** One HTTP request on a fresh socket; everything the server wrote back. */
-function fetch(path: string): Promise<string> {
+/** One HTTP request on a fresh socket; everything the server wrote back. `host` is the Host
+ *  header, which a DNS-rebinding page has set to its own name, not the loopback one. */
+function fetch(path: string, host = "127.0.0.1:" + port): Promise<string> {
   return new Promise((resolveRequest) => {
     const socket = connect(port, "127.0.0.1", () => {
-      socket.write(`GET ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n`);
+      socket.write(`GET ${path} HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`);
     });
     let received = "";
     socket.setEncoding("utf8");
@@ -48,12 +49,13 @@ function fetch(path: string): Promise<string> {
   });
 }
 
-/** A WebSocket upgrade with the Origin a page would send (none when it is undefined) and the
- *  path it connects to; what the server wrote back before the socket closed. */
-function upgrade(origin?: string, path = "/"): Promise<string> {
+/** A WebSocket upgrade with the Origin a page would send (none when it is undefined), the
+ *  path it connects to and the Host header (a rebound page's own name, not the loopback one);
+ *  what the server wrote back before the socket closed. */
+function upgrade(origin?: string, path = "/", host = "127.0.0.1:" + port): Promise<string> {
   const headers = [
     "GET " + path + " HTTP/1.1",
-    "Host: 127.0.0.1:" + port,
+    "Host: " + host,
     "Upgrade: websocket",
     "Connection: Upgrade",
     "Sec-WebSocket-Version: 13",
@@ -78,6 +80,19 @@ function upgrade(origin?: string, path = "/"): Promise<string> {
     socket.on("error", () => resolveRequest(received));
   });
 }
+
+// DNS rebinding: a page at evil.example resolves that name to loopback and reaches this server
+// with its own Host. The Host has to be the exact loopback host:port, or the page reads the
+// token as same-origin and passes the opaque-origin check with it.
+const reboundPage = await fetch("/", "evil.example:" + port);
+ok("a rebound page's Host is refused the page", reboundPage.startsWith("HTTP/1.1 403"), reboundPage.split("\r\n")[0]);
+ok("a refused Host never carries the token", !/<meta name="board-token"/.test(reboundPage), reboundPage.slice(0, 120));
+const lookalike = await fetch("/", "127.0.0.1.nip.io:" + port);
+ok("a lookalike loopback Host is refused too", lookalike.startsWith("HTTP/1.1 403"), lookalike.split("\r\n")[0]);
+const reboundUpgrade = await upgrade(undefined, "/", "evil.example:" + port);
+ok("a rebound page's upgrade is refused", reboundUpgrade.startsWith("HTTP/1.1 403"), reboundUpgrade.split("\r\n")[0]);
+const reboundOrigin = await upgrade("http://evil.example:" + port, "/", "evil.example:" + port);
+ok("a rebound page's upgrade with its own Origin is refused", reboundOrigin.startsWith("HTTP/1.1 403"), reboundOrigin.split("\r\n")[0]);
 
 const refused = await upgrade("http://evil.example");
 ok("a page from another origin is refused", refused.startsWith("HTTP/1.1 403"), refused.split("\r\n")[0]);
