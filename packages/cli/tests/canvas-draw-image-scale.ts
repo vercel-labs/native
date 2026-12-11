@@ -52,6 +52,21 @@ img.decode().then(() => {
   const up = canvas(8, 8);
   up.drawImage(img, 0, 0, 4, 4, 0, 0, 8, 8);
   console.log("up " + pixels(up, 8, 8));
+  // A rect whose edges are huge, negative or NaN draws nothing and must not be written through:
+  // an int sum of two rect edges wraps, and a double no int holds converts to nothing defined.
+  const wild = canvas(4, 4);
+  wild.drawImage(img, 2147483000, 0, 1000, 1000);
+  wild.drawImage(img, 0, 2147483000, 1000, 1000);
+  wild.drawImage(img, -2147483000, -2147483000, 1000, 1000);
+  wild.drawImage(img, 1e300, 1e300, 1e300, 1e300);
+  wild.drawImage(img, 0, 0, 1e300, 4);
+  wild.drawImage(img, NaN, 0, 4, 4);
+  wild.drawImage(img, 6.5, 6.5, 2, 2);
+  console.log("wild " + pixels(wild, 4, 4));
+  // The canvas still draws normally afterwards.
+  const after = canvas(4, 4);
+  after.drawImage(img, 0, 0);
+  console.log("after " + pixels(after, 4, 4));
 }).catch((e: Error) => { console.log("decode-failed " + e.message); });
 `;
 
@@ -132,6 +147,10 @@ check("a 2x draw keeps the blue rows below them", means.slice(4, 6).every((m) =>
   means.slice(4, 6).map(lead).join(""));
 check("a 2x draw ends on the white rows", means.slice(6).every((m) => m.every((v) => v >= 150)),
   JSON.stringify(means.slice(6)));
+
+// Nothing reached the canvas: every rect above is off it, and an off-canvas draw paints nothing.
+exact("an off-canvas rect paints nothing", line("wild"), new Array(4 * 4 * 4).fill(0));
+exact("the canvas still draws after an off-canvas rect", line("after"), [...RED, ...GREEN, ...BLUE, ...WHITE]);
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

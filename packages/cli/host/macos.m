@@ -10,6 +10,7 @@
 #import <AppKit/AppKit.h>
 #import <Accelerate/Accelerate.h>
 #import <CoreText/CoreText.h>
+#include "canvas-draw-rect.h"
 #import <CoreImage/CoreImage.h>
 #import <AVFoundation/AVFoundation.h>
 #import <ImageIO/ImageIO.h>
@@ -4825,19 +4826,22 @@ static int canvas_draw_image_scaled(Canvas *c, int32_t imageId, CGImageRef img, 
   CGImageAlphaInfo alpha = CGImageGetAlphaInfo(img);
   if (alpha != kCGImageAlphaNone && alpha != kCGImageAlphaNoneSkipFirst &&
       alpha != kCGImageAlphaNoneSkipLast) return 0;
+  // The destination rect on whole pixels, checked on the doubles before anything is converted or
+  // a pointer is formed; a rect off the canvas stays with CoreGraphics, which clips it.
+  int rx = 0, ry = 0, rw = 0, rh = 0;
+  if (!canvas_draw_dest_rect(dx, dy, dw, dh, (int)c->w, (int)c->h, &rx, &ry, &rw, &rh)) return 0;
   int stride = 0, iw = 0, ih = 0;
   const uint8_t *pixels = image_cpu_pixels(imageId, &stride, &iw, &ih);
   if (pixels == NULL) return 0;
-  // The destination rect on whole pixels, and the source window that snapped rect shows: the
-  // window moves by the same fraction the snap moved the rect, so the picture stays where the
-  // un-snapped draw would put it to within half a source pixel.
-  int rx = (int)llround(dx), ry = (int)llround(dy);
-  int rw = (int)llround(dw), rh = (int)llround(dh);
-  if (rw <= 0 || rh <= 0) return 0;
-  if (rx < 0 || ry < 0 || rx + rw > (int)c->w || ry + rh > (int)c->h) return 0;
+  // The source window that snapped rect shows: it moves by the same fraction the rounding moved
+  // the rect, so the picture stays where the un-snapped draw would put it to within half a
+  // source pixel.
   double x0 = sx + ((double)rx - dx) * sw / dw, w0 = (double)rw * sw / dw;
   double y0 = sy + ((double)ry - dy) * sh / dh, h0 = (double)rh * sh / dh;
-  if (x0 < 0 || y0 < 0 || x0 + w0 > (double)iw || y0 + h0 > (double)ih) return 0; // clipped: CG
+  // The snapped window can reach half a source pixel past the rect it was cut from; a rect
+  // wholly on the canvas can still name a source window the image does not hold, and that draw
+  // stays with CoreGraphics, which clips it.
+  if (!(x0 >= 0) || !(y0 >= 0) || !(x0 + w0 <= (double)iw) || !(y0 + h0 <= (double)ih)) return 0;
   int cx0 = (int)llround(x0), cy0 = (int)llround(y0);
   int cx1 = (int)llround(x0 + w0), cy1 = (int)llround(y0 + h0);
   if (cx1 > iw) cx1 = iw;
