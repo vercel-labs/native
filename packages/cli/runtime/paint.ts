@@ -1574,6 +1574,15 @@ function paintFragments(el: Node, x: number, y: number, opacity: number, bsign: 
       const hang = i === lastRun && (extraWord !== 0 || extraLetter !== 0) ? trailingSeparators(text) : 0;
       // The line box's top in the turned frame's coordinates, which the block axis may flip.
       const top = blockTop(el.fragTop[i], lh);
+      // ::first-letter paints the very first glyph of the first line, and the rest of that run
+      // keeps the line's colour. The first run with text on line 0 owns the letter whether or not
+      // this frame paints it: a later run the damage reaches must not take the styling for the
+      // glyph an earlier, clean run already put on screen.
+      let letter: Element | null = null;
+      if (firstLetterStyle !== null && !letterDone && text.trim() !== "") {
+        letterDone = true;
+        letter = firstLetterStyle;
+      }
       // A damaged frame skips a run the damage doesn't reach; its pixels are already on screen.
       // A text shadow reaches past the run's own rectangle; a run that has one is painted whole.
       // The run is drawn in the scroll container's page coordinates and the damage is the
@@ -1584,13 +1593,6 @@ function paintFragments(el: Node, x: number, y: number, opacity: number, bsign: 
       paintHighlightBackgrounds(s, s, text, tx, top, lh, start);
       if (part !== null) {
         paintSelectionPart(s, text, tx, top, lh, part, colors[0] >= 0 ? colors[0] : systemSelectionColor(s));
-      }
-      // ::first-letter paints the very first glyph of the first line, and the rest of that run
-      // keeps the line's colour.
-      let letter: Element | null = null;
-      if (firstLetterStyle !== null && !letterDone && text.trim() !== "") {
-        letterDone = true;
-        letter = firstLetterStyle;
       }
       paintLineText(s, text, tx, top, lh, color, sop, letter, part,
         colors[1] >= 0 ? colors[1] : systemSelectionTextColor(s), start, extraWord, extraLetter, hang);
@@ -2891,7 +2893,11 @@ function paintBox(el: Node, x: number, y: number, parentOpacity: number, skipBg:
   // Only an element's own painting is recorded: a text run or a generated box paints inside the
   // box that draws it, and a floats-only pass paints a second time under the first.
   if (retained.allowRecord && layerDepth === 0 && mode !== 2 && el.nodeType === 1 && el.pseudoKind === P.PE_NONE) {
-    if (retained.allowSkip && canReplay(el, x, y, parentOpacity, skipBg)) {
+    // A collapsing table holds its cells' inline boxes back until its border grid has painted
+    // (paintHeld). Replaying a row or cell there would append its recorded range and never queue
+    // the held boxes, so those boxes would vanish from the frame; inside the held pass every box
+    // is walked.
+    if (retained.allowSkip && holdDepth === 0 && canReplay(el, x, y, parentOpacity, skipBg)) {
       const at = hostPaintIndex();
       const n = hostPaintReplay(el.paintFirst, el.paintCount);
       if (n >= 0) {
@@ -2906,13 +2912,15 @@ function paintBox(el: Node, x: number, y: number, parentOpacity: number, skipBg:
     const specials = retained.specials;
     const jobs = textJobs.length;
     const bars = pendingBars.length;
+    const held = heldBoxes.length;
     paintBoxBody(el, x, y, parentOpacity, skipBg, below, mode, wrapped, groupApplied);
     const count = hostPaintIndex() - first;
     // A box whose painting waits on a later call (held text, a scrollbar drawn once its
-    // positioned layer is done), opens a layer, or emits a command a range can't hold is walked
-    // every frame; so is every box whose range encloses one.
+    // positioned layer is done, a collapsing table's held inline boxes), opens a layer, or emits
+    // a command a range can't hold is walked every frame; so is every box whose range encloses
+    // one. A range that left content to paintHeld would replay that range without the content.
     if (count > 0 && layerDepth === 0 && retained.specials === specials &&
-      textJobs.length === jobs && pendingBars.length === bars) {
+      textJobs.length === jobs && pendingBars.length === bars && heldBoxes.length === held) {
       noteRange(el, first, count, x, y, parentOpacity, skipBg);
       retained.records++;
     } else {
