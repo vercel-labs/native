@@ -191,11 +191,28 @@ export function paintBoundsOf(node: Node): number[] | null {
     grow = Math.max(grow, el.sv[P.P_OUTLINE_WIDTH] + Math.abs(el.sv[P.P_OUTLINE_OFFSET]) + SLACK);
   }
   if (elementFilter(el).length > 0 || elementBackdropFilter(el).length > 0) {
-    // The filter region is the border box grown by 10% on every side.
-    const ex = w * 0.1, ey = h * 0.1;
+    const [ex, ey] = filterReach(el, w, h);
     x -= ex; y -= ey; w += 2 * ex; h += 2 * ey;
   }
   return [Math.floor(x - grow), Math.floor(y - grow), Math.ceil(w + 2 * grow), Math.ceil(h + 2 * grow)];
+}
+
+/** How far a box's own filter chain paints past its border box, per axis: the filter region is
+ *  the border box grown by 10% on every side, and by how far each filter in the chain spreads —
+ *  a blur of r reaches about 3r, a drop shadow its offset plus its blur. The host paints exactly
+ *  that region, so the ink and the damage have to cover it too. */
+function filterReach(el: Element, w: number, h: number): [number, number] {
+  let fx = w * 0.1, fy = h * 0.1;
+  for (const op of elementFilter(el)) {
+    if (op.kind === P.FK_BLUR) {
+      fx += op.a * 3;
+      fy += op.a * 3;
+    } else if (op.kind === P.FK_DROP_SHADOW) {
+      fx += Math.abs(op.dx) + op.blur * 3;
+      fy += Math.abs(op.dy) + op.blur * 3;
+    }
+  }
+  return [fx, fy];
 }
 
 function abs(el: Element): number[] {
@@ -503,7 +520,7 @@ function ownInk(el: Node, x: number, y: number, w: number, h: number): number[] 
     grow = Math.max(grow, el.sv[P.P_OUTLINE_WIDTH] + Math.abs(el.sv[P.P_OUTLINE_OFFSET]) + 1);
   }
   if (elementFilter(el).length > 0 || elementBackdropFilter(el).length > 0) {
-    const ex = w * 0.1, ey = h * 0.1;
+    const [ex, ey] = filterReach(el, w, h);
     x -= ex; y -= ey; w += 2 * ex; h += 2 * ey;
   }
   // Text that cannot wrap is painted past its box; wrapped text stays inside it.
