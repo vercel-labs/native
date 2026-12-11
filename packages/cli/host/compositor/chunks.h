@@ -35,7 +35,11 @@ typedef struct {
   // for a drawing command, which carries none.
   int32_t serial;
   double x, y, w, h, radius; // a clip's or a draw's geometry, in page pixels
+  // A rounded clip's per-corner radii in page pixels, tl.x,tl.y,tr.x,tr.y,br.x,br.y,bl.x,bl.y:
+  // the GPU evaluates them per fragment, so the walk must keep every corner, not just the largest.
+  double radii[8];
   CompMatrix matrix;         // the page-space matrix a transform opens
+  int scroll;                // the transform is a scroll container's translation, not a CSS one
   float alpha;               // an effect group's alpha
   int simple;                // an effect whose only work is that alpha
   int32_t layer;             // the layer a ref paints
@@ -47,6 +51,18 @@ typedef struct {
   // The command draws a texture the host keeps up to date itself (a canvas's buffer): it is a
   // chunk of its own, which the host draws from that texture instead of rastering.
   int external;
+  // An effect group whose filter chain includes a backdrop filter: it reads the pixels behind its
+  // box, which only the host's compositor can give it, so it is always a chunk of its own. What it
+  // draws depends on the frame around it, so a mask that holds one is not split.
+  int backdrop;
+  // An effect group the host can raster as one chunk of its own: a filter or an opacity group,
+  // which its replay applies to the chunk's own pixels. A blend mode needs what is under it and
+  // leaves this clear, which keeps such a frame on the flat replay.
+  int effect_chunk;
+  // An effect group whose chain blends the group with the page behind it (mix-blend-mode): the
+  // backdrop is not in the group's own commands, so a raster of the group alone cannot reproduce
+  // it, and the frame keeps the flat replay.
+  int blend;
 } CompCmdView;
 
 /** How the walker reads a host's display list: the root is list -1, a layer its id. */
@@ -58,9 +74,19 @@ typedef struct {
 #define COMP_WALK_CLIPS 8
 #define COMP_WALK_STATES 128
 
+/** What a chunk is to a mask the walk split: its image, the content it masks, or neither. */
+typedef enum {
+  COMP_MASK_NONE = 0,   // not part of a mask
+  COMP_MASK_ALPHA = 1,  // paints the mask's image
+  COMP_MASK_CONTENT = 2,// the content the image masks
+} CompMaskRole;
+
 /** A clip a chunk sits inside: a device-space rect, rounded when `r` is above zero. */
 typedef struct {
   double x, y, w, h, r;
+  // The rounded corners in device pixels (same order as CompCmdView.radii); zero when the clip is
+  // a plain rect, or when a radius was negative for that corner.
+  float radii[8];
   int transforms; // how many transforms were open when the clip was pushed
 } CompWalkClip;
 
@@ -78,11 +104,19 @@ typedef struct {
   CompWalkClip clips[COMP_WALK_CLIPS];
   float alpha;
   int transforms;
+  int scroll_transforms; // how many of `transforms` are scroll translations
   // The box the run's commands draw into, in the run's own space before `m`: what a host rasters
   // instead of a whole surface, so a page with many layers doesn't pay for a surface each.
   double bx, by, bw, bh;
   int full; // a run whose commands move things the boxes don't describe: raster the whole frame
   int external; // one command the view marked external, which the host draws from its texture
+  // A chunk of a mask the walk split (comp_walk_mask_split): the role it plays in the mask, the
+  // mask's identity (the index of its push command in the list) and its device box, carried on
+  // every chunk of the group so a host can tell a group from its neighbour and size its surfaces.
+  int mask_role;
+  int mask_id;
+  CompRect mask_box;
+  int backdrop; // the run is one effect group with a backdrop filter, drawn over a sampled backdrop
 } CompWalkChunk;
 
 typedef struct {
@@ -104,6 +138,22 @@ int comp_walk(const CompCmdSource *src, void *ctx, double scale, CompWalk *walk)
 int comp_walk_nested(const CompCmdSource *src, void *ctx, double scale, CompWalk *walk);
 
 /**
+ * Whether a nested walk splits a mask into the chunks that paint its image and the chunks that
+ * paint the content it masks, instead of collapsing the whole mask into one chunk (see
+ * CompMaskRole and CompWalkChunk's mask fields). Off by default, since a host that hasn't the
+ * means to composite the two groups itself must keep the mask whole; a host whose backend can
+ * draws the content onto a surface of the mask's box and composites it through the image. The
+ * environment's `NATIVE_MASK_SPLIT=1` turns it on, `NATIVE_MASK_SPLIT=0` off, and a host that
+ * knows its own backend sets it with comp_walk_set_mask_split.
+ */
+void comp_walk_set_mask_split(int on);
+int comp_walk_mask_split(void);
+
+/** How many masks one walk may split: past it a mask stays one chunk, which a host whose group
+ *  table is smaller can still draw. 8 by default. */
+void comp_walk_set_mask_max(int n);
+
+/**
  * The same walk, for a host that rasters a chunk by replaying its range of commands with every
  * state in it: where comp_walk would hand the whole frame to the flat replay, the state that
  * can't be split — a filter or blend group, a rotated or shaped clip, a mask, a projection — and
@@ -115,6 +165,10 @@ int comp_walk_nested(const CompCmdSource *src, void *ctx, double scale, CompWalk
  * same way. Answers 0 only for a list whose pushes and pops don't balance.
  */
 int comp_walk_grouped(const CompCmdSource *src, void *ctx, double scale, CompWalk *walk);
+
+/** Whether a page the nested walk cannot split falls back to the grouped walk
+ *  (NATIVE_COMPOSITOR_GROUPED=0 turns that off, to measure the difference). */
+int compositor_grouped_fallback(void);
 
 /** Why the last walk answered 0: 1 a rotated clip, 2 the clip budget, 3 the state budget, 4 a
  *  shaped clip, 5 a filter or blend group, 6 a pop with nothing open, 7 an opacity group over

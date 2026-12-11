@@ -46,6 +46,10 @@ export const frameTimes = {
   shape: 0,
   paint: 0,
   total: 0,
+  /** Milliseconds from the frame's start to the display's next refresh, as the host reported it
+   *  when the frame began: a whole period when the frame started on the refresh, less the later
+   *  it started. Zero when the host has no refresh to report. */
+  startUntil: 0,
   layers: 0,
   styled: 0,
   laidOut: 0,
@@ -107,7 +111,7 @@ export function endFrame(started: number): void {
   if (frameTimes.print) {
     console.error(`native: frame ${frameTimes.frames} t=${ms(performance.now() - RUN_STARTED)} style=${ms(frameTimes.style)} anim=${ms(frameTimes.anim)}` +
       ` layout=${ms(frameTimes.layout)} shape=${ms(frameTimes.shape)} paint=${ms(frameTimes.paint)}` +
-      ` layers=${frameTimes.layers} total=${ms(frameTimes.total)}` +
+      ` layers=${frameTimes.layers} total=${ms(frameTimes.total)} start-until=${ms(frameTimes.startUntil)}` +
       ` styled=${frameTimes.styled} laidOut=${frameTimes.laidOut} painted=${frameTimes.painted}` +
       (incremental.on ? ` cached=${layoutCounts.cached}` +
         (incremental.verify ? ` mismatches=${layoutCounts.mismatches}` : "") : ""));
@@ -116,6 +120,7 @@ export function endFrame(started: number): void {
     console.error(`native: damage limited=${frameTimes.damaged ? 1 : 0} rects=${frameTimes.damageRects} reason=${frameTimes.damageReason} area=${Math.round(frameTimes.damageArea)}`);
   }
   frameTimes.style = 0;
+  frameTimes.startUntil = 0;
   layoutCounts.laidOut = 0;
   layoutCounts.cached = 0;
   layoutCounts.mismatches = 0;
