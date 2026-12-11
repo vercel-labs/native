@@ -20,6 +20,8 @@ import { registerNetwork } from "./net-registry.ts";
 import { hostFileRead, hostFileSize } from "./host.ts";
 import { Blob, File, FormData, dictBool, dictUnsignedLong, eventInitArg, eventTypeArg } from "./dom.ts";
 import { objectUrlBlob } from "./url.ts";
+import { FEATURE_FILE_INPUT } from "@native/features";
+import { formDataFileCodec } from "./feature-hooks.ts";
 
 import { fetchAppDir, fetchSiteDir, setFetchBase } from "./fetch-base.ts";
 
@@ -79,7 +81,14 @@ async function bodyBytes(source: any): Promise<Uint8Array | null> {
     }
     return concat(chunks);
   }
-  if (source instanceof FormData) return formDataBytes(source).bytes;
+  if (source instanceof FormData) {
+    // With the file features in, a form that can hold files is encoded when its body is read.
+    if (FEATURE_FILE_INPUT) {
+      const codec = formDataFileCodec();
+      if (codec !== null) return await codec.bytes(source);
+    }
+    return formDataBytes(source).bytes;
+  }
   if (isBlobLike(source)) return new Uint8Array(await source.arrayBuffer());
   if (isURLSearchParamsLike(source)) return utf8(source.toString());
   if (source instanceof ArrayBuffer) return new Uint8Array(source);
@@ -331,16 +340,16 @@ export class Headers {
 // ---------------------------------------------------------------------------
 // Multipart and URL-encoded bodies
 
+/** A name or filename in a multipart part, with the characters a quoted-string escapes. */
+function quoted(text: string): string {
+  return text.replace(/[\r\n]/g, "").replace(/"/g, "%22").replace(/\\/g, "\\\\");
+}
+
 /** A boundary for a FormData body, unique enough for one request. */
 function boundary(): string {
   let b = "----nativeFormBoundary";
   for (let i = 0; i < 16; i++) b += "0123456789abcdef"[Math.floor(Math.random() * 16)];
   return b;
-}
-
-/** A name or filename in a multipart part, with the characters a quoted-string escapes. */
-function quoted(text: string): string {
-  return text.replace(/[\r\n]/g, "").replace(/"/g, "%22").replace(/\\/g, "\\\\");
 }
 
 /** The bytes of a FormData as multipart/form-data, and the Content-Type that names them. */
@@ -515,9 +524,14 @@ export class Response {
     if (source instanceof FormData) {
       // FormData's multipart body and its Content-Type are made together, so the boundary the
       // header names is the one the bytes use.
-      const encoded = formDataBytes(source);
-      if (!this.headers.has("content-type")) this.headers.set("content-type", encoded.type);
-      source = encoded.bytes;
+      if (FEATURE_FILE_INPUT && formDataFileCodec() !== null) {
+        const codec = formDataFileCodec()!;
+        if (!this.headers.has("content-type")) this.headers.set("content-type", codec.type(source));
+      } else {
+        const encoded = formDataBytes(source);
+        if (!this.headers.has("content-type")) this.headers.set("content-type", encoded.type);
+        source = encoded.bytes;
+      }
     } else if (typeof source === "string") {
       if (!this.headers.has("content-type")) this.headers.set("content-type", "text/plain;charset=UTF-8");
     } else if (isBlobLike(source)) {
@@ -930,9 +944,15 @@ export class Request {
       throw new TypeError("Request with GET/HEAD method cannot have body.");
     }
     if (body instanceof FormData) {
-      const encoded = formDataBytes(body);
-      if (!this.headers.has("content-type")) this.headers.set("content-type", encoded.type);
-      body = encoded.bytes;
+      // The body is encoded when it is read, so its files' bytes are read then, not here.
+      if (FEATURE_FILE_INPUT && formDataFileCodec() !== null) {
+        const codec = formDataFileCodec()!;
+        if (!this.headers.has("content-type")) this.headers.set("content-type", codec.type(body));
+      } else {
+        const encoded = formDataBytes(body);
+        if (!this.headers.has("content-type")) this.headers.set("content-type", encoded.type);
+        body = encoded.bytes;
+      }
     } else if (typeof body === "string") {
       if (!this.headers.has("content-type")) this.headers.set("content-type", "text/plain;charset=UTF-8");
     } else if (isBlobLike(body)) {
@@ -1117,7 +1137,11 @@ async function networkFetch(request: Request): Promise<Response> {
   let body = request._takeForSend();
   // An upload stream is read into one buffer for the client: it has no way to pull from a stream
   // while it sends, and the response body is the half that streams here.
-  if (body !== null && (isStreamLike(body) || isBlobLike(body))) body = await bodyBytes(body);
+  if (body !== null && (isStreamLike(body) || isBlobLike(body))) {
+    body = await bodyBytes(body);
+  } else if (FEATURE_FILE_INPUT && body instanceof FormData) {
+    body = await bodyBytes(body);
+  }
   const init: any = {
     method: request.method,
     headers: request.headers.entries(),

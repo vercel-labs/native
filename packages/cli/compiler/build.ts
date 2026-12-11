@@ -3655,6 +3655,11 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   // module script keeps its declarations to itself and is imported where it sits.
   const entryImports: string[] = [];
   if (writeDomGlobals) entryImports.push(`import "./dom-globals.ts";`);
+  // The file features install themselves before any page code runs, and only in an app that can
+  // use them: an app that can't never links their code (see CompiledApp.usesPickers).
+  if (app.usesPickers) {
+    entryImports.push(`import ${JSON.stringify(importPath(buildDir, join(RUNTIME, "install-file-input.ts")))};`);
+  }
   if (jsxEntry !== null) entryImports.push(`import ${JSON.stringify(importPath(buildDir, jsxEntry))};`);
   const classic = app.scripts.filter((s) => !s.module);
   const bundle = classic.length > 0 ? writeClassicScripts(srcOut, classic, app.handlers, appDir, built.htmlPath) : null;

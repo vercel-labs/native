@@ -2,7 +2,7 @@
 
 import * as P from "../../shared/props.ts";
 import { rootFontSize } from "../root-size.ts";
-import { Node, Element, HTMLInputElement, HTMLOptionElement, HTMLSelectElement, HTMLTextAreaElement, controlKind, CONTROL_CHECKBOX, CONTROL_RADIO, CONTROL_RANGE, buttonInputType, boxKids } from "../dom.ts";
+import { Node, Element, HTMLInputElement, HTMLOptionElement, HTMLSelectElement, HTMLTextAreaElement, controlKind, CONTROL_CHECKBOX, CONTROL_RADIO, CONTROL_RANGE, CONTROL_FILE, buttonInputType, boxKids } from "../dom.ts";
 import { exprLength, isFlexContainer, isGridContainer, isLanesContainer, isRowDirection, isVerticalText, lineHeightPx, fontKey, fontDeviceMetrics, lineAlign, lastLineAlign } from "../style.ts";
 import { hostBackingScale, hostFontAvgCharWidth, hostFontXHeight, hostMeasureText } from "../host.ts";
 import { isQuirks, quirkHeight } from "../quirk.ts";
@@ -14,6 +14,8 @@ import { hasTableInternalChild, isIgnorableWhitespace, isTableDisplay, isTableIn
 import { gridIntrinsicWidth } from "./grid.ts";
 import { verticalContentWidth } from "./box.ts";
 import { incremental, layoutEpoch } from "../invalidation.ts";
+import { fileInputHooks } from "../feature-hooks.ts";
+import { FEATURE_FILE_INPUT } from "@native/features";
 
 // ---------------------------------------------------------------------------
 // Intrinsic sizes
@@ -405,6 +407,7 @@ function contentMaxWidthInner(el: Node, cbW: number, cbH: number = NaN, ownH: nu
     // width of its label, and an empty text field the width of ~20 characters.
     const kind = controlKind(el.type);
     content = kind === CONTROL_CHECKBOX || kind === CONTROL_RADIO ? 13 : kind === CONTROL_RANGE ? 129
+      : FEATURE_FILE_INPUT && kind === CONTROL_FILE ? (fileInputHooks()?.width(el) ?? 150)
       : buttonInputType(el.type) ? textWidth(el, el.displayText) : 150;
   } else if (el instanceof HTMLSelectElement) {
     // A select is as wide as the widest label it holds, since the label it shows is one of them.
@@ -621,7 +624,8 @@ function contentMinWidthInner(el: Node, cbW: number, allowRatio = true, cbH: num
     const w = boxedWidthW(el, gridIntrinsicWidth(el, cbW, basis, true, cbH), cbW, padBasis, ortho);
     return allowRatio && transfer ? transferRatioWidth(el, w, cbW, cbH, ortho) : w;
   } else if (el instanceof HTMLInputElement) {
-    content = buttonInputType(el.type) ? textWidth(el, el.displayText) : 150;
+    content = FEATURE_FILE_INPUT && controlKind(el.type) === CONTROL_FILE ? (fileInputHooks()?.width(el) ?? 150)
+      : buttonInputType(el.type) ? textWidth(el, el.displayText) : 150;
   } else if (el instanceof HTMLSelectElement) {
     content = selectMaxContent(el);
   } else if (el instanceof HTMLTextAreaElement) {

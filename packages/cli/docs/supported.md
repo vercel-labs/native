@@ -5,7 +5,14 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
 - **HTML:** block, inline and inline-block elements, mixed text and inline content (`<b>`, `<em>`, `<a>`,
   `<code>`, `<mark>`, `<s>`, `<u>`, `<br>`, …), `<input>` (text and password fields; `checkbox`, `radio` and
   `range` drawn as widgets: a ticked box, a chosen radio dot and a slider whose thumb a click, a drag or the arrow keys
-  move, `appearance: none` handing the box to the author, and `hidden` taking no space; `color` drawn as a 50 by 27
+  move, `appearance: none` handing the box to the author, and `hidden` taking no space; `file` drawn as Chrome
+  draws it — a Choose File button (`Choose Files` for `multiple` and `webkitdirectory`) in the style a
+  `::file-selector-button` rule gives it, and beside it "No file chosen", the chosen file's name or the number
+  of files — whose click opens the system's open dialog filtered by `accept`, taking the files the dialog
+  returns as a real `FileList` (each `File`'s bytes read from disk when asked, a `webkitdirectory` pick walking
+  the folder and leaving each `File.webkitRelativePath` set), with `input.value` the fake path
+  `C:\fakepath\<name>` HTML gives it, `input` and `change` on a choice and `cancel` on a dismissed dialog,
+  `showPicker()` opening the dialog inside a user gesture, and a form reset clearing the selection; `color` drawn as a 50 by 27
   swatch of the colour it holds, its value any CSS colour kept as lowercase `#rrggbb` (`#000000` when the text names
   none), and `appearance: none` or a background or border the page sets taking the swatch away; `date`, `month`, `week`,
   `time` and `datetime-local` drawn as editable segments in en-US order, with digits filling the selected segment, the
@@ -34,7 +41,7 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   unless a script restructures the tree. The rest are matched right to left at runtime, and attribute changes restyle. A rule's subject may end in `::before`,
   `::after`, `::marker` (or the legacy `:before`/`:after`) or `::placeholder`, which styles the element's generated box
   (`::placeholder` styles the text a text field draws while it is empty);
-  pseudo-elements count for one extra unit of specificity and aren't allowed anywhere else in a selector. `::file-selector-button` is valid and styles nothing (there is no file input to draw one). `:host` in a document's sheet is valid too, and matches nothing: only a shadow tree's own sheet has a host to style.
+  pseudo-elements count for one extra unit of specificity and aren't allowed anywhere else in a selector. `::file-selector-button` styles the button a file input draws (its background, border, padding, radius, font and colour), and a rule on any other element matches nothing; `getComputedStyle(input, "::file-selector-button")` reads it, and it inherits what it doesn't set from the field. `:host` in a document's sheet is valid too, and matches nothing: only a shadow tree's own sheet has a host to style.
   `::first-line` and `::first-letter` paint the block's own first formatted line and its first glyph in
   their own `color` and `background-color` (the line's background fills the line box). A `::first-line`
   that changes the line's metrics — font, letter-spacing, word-spacing, line-height — lays the first
@@ -1268,8 +1275,7 @@ checked box or radio (whose value is `on` when its value attribute is absent), a
 files, a select's chosen options, a field's text — and an empty `FormData` takes `append`, `set`
 (which replaces the first entry under the name and drops the rest), `delete`, `get`, `getAll`,
 `has`, `keys`, `values`, `forEach` and `entries`, each list an array here where a browser gives an
-iterator, a file input never opens a picker (so `files` is empty unless
-a script sets it), a `<video>` on a build with no video backend (Linux without FFmpeg), an `<iframe>` has no content document;
+iterator, a `<video>` on a build with no video backend (Linux without FFmpeg), an `<iframe>` has no content document;
 an element's `attachShadow()` makes a shadow tree that layout, paint, hit testing and the DOM
 queries reach through its flattened children, each `<slot>` filled by the light children assigned
 to it (or its own fallback), with `slot`, `assignedSlot`, `assignedNodes()`, `assignedElements()`

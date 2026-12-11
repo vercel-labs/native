@@ -682,6 +682,9 @@ importers:
 
   packages/cli:
     dependencies:
+      '@native/features':
+        specifier: workspace:*
+        version: link:../features
       '@scriptc/experimental':
         specifier: ^0.5.1
         version: 0.5.1
@@ -745,6 +748,8 @@ importers:
   packages/dev-host-linux-x64: {}
 
   packages/dev-host-win32-x64: {}
+
+  packages/features: {}
 
 packages:
 

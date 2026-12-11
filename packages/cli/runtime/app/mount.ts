@@ -45,6 +45,8 @@ import { setStoreAppName } from "../sqlite.ts";
 import { assetPath, assetRoot, setAssetRoot } from "../assets.ts";
 import { setPaintUrls } from "../svg-paint.ts";
 import * as P from "../../shared/props.ts";
+import { fileInputHooks } from "../feature-hooks.ts";
+import { FEATURE_FILE_INPUT } from "@native/features";
 import { pointer } from "./pointer.ts";
 import { clearSmoothScrolls } from "./smooth.ts";
 import { clearAdopted, refreshSheet, setSheetLiveSink, resetRuntimeLayers } from "../sheets.ts";
@@ -647,6 +649,9 @@ export function mount(t: AppTables): void {
         (els[parent] as HTMLElement).afterPseudo = el;
       } else if (el instanceof HTMLElement && el.pseudoKind === P.PE_PLACEHOLDER) {
         (els[parent] as HTMLElement).placeholderPseudo = el;
+      } else if (FEATURE_FILE_INPUT && el instanceof HTMLElement && el.pseudoKind === P.PE_FILE_SELECTOR_BUTTON) {
+        const hooks = fileInputHooks();
+        if (hooks !== null) hooks.setPseudoBox(els[parent], el);
       } else if (el instanceof HTMLElement && el.pseudoKind === P.PE_BACKDROP) {
         (els[parent] as HTMLElement).backdropPseudo = el;
       } else if (el instanceof HTMLElement && el.pseudoKind === P.PE_FIRST_LINE) {

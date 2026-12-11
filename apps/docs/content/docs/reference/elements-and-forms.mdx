@@ -23,6 +23,7 @@ Every tag also makes an element of its own class (`HTMLButtonElement`, `HTMLLabe
 - A checkbox has `checked` and `indeterminate`. A range or number field has `valueAsNumber`, sanitized into the field's `min`/`max` and to a whole number of its `step`s, which is also where a range with no value sits: the middle of its range.
 - A label has `control` and `htmlFor`. A click on the label forwards to the control it names, which takes its own default action.
 - A select has `options`, `selectedIndex` and `value`.
+- A file field has `files`, a `FileList` (shared when a script hands one to two fields, never copied; an array assignment throws), `webkitdirectory`, `showPicker()` inside a user gesture, and a `value` that reads `C:\fakepath\<name>` and can only be set to `""`. A `webkitdirectory` pick sets each `File.webkitRelativePath`.
 - A textarea has `value`, `defaultValue` and a selection range.
 - An image has `naturalWidth`/`naturalHeight`, which are 0 until the load lands because the host decodes it and reports back a turn later, and `complete`, which is true when there is no source or the load has finished or failed.
 - A form has `elements`, `checkValidity()` and `reset()`.
@@ -41,13 +42,15 @@ A form submits as HTML says. A click on a submit button starts its form's submis
 
 - Every named control of the form that isn't disabled and isn't a button.
 - A checked box or radio, whose value is `on` when its value attribute is absent.
-- A file field's files.
+- A file field's files, whose bytes the multipart upload body carries.
 - A select's chosen options.
 - A field's text.
 
 An empty `FormData` takes `append`, `set` (which replaces the first entry under the name and drops the rest), `delete`, `get`, `getAll`, `has`, `keys`, `values`, `forEach` and `entries`. Each list is an array here where a browser gives an iterator.
 
-A file input never opens a picker, so `files` is empty unless a script sets it. A media element has no playback, and an `<iframe>` has no content document.
+An `<a download>` link saves what it names — a `blob:` URL from `URL.createObjectURL()`, a `data:` URL, a bundled file or an http(s) URL — through the system's Save dialog instead of navigating, named by the download attribute, else the response's `Content-Disposition`, else the URL.
+
+A media element has no playback, and an `<iframe>` has no content document.
 
 ## Shadow DOM
 

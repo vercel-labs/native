@@ -195,3 +195,17 @@ textarea {
   background-color: #121212; border-color: #ffffff; color: #ffffff;
 }
 `;
+
+/** The file field's own UA rules: only a build whose app can use a file input carries them. */
+export const FILE_UA_CSS = `
+/* A file field keeps its field's box and draws a button inside it; the button is the push button
+   Chrome draws, in a style ::file-selector-button can change. */
+input[type=file] { white-space: nowrap; cursor: default; }
+input[type=file]::file-selector-button {
+  padding: 1px 6px; border: 1px solid #767676; border-radius: 3px;
+  background: #efefef; color: #000; font-family: Arial; font-size: 13.33px;
+}
+:root:-native-dark input[type=file]::file-selector-button {
+  background: #6b6b6b; border-color: #ffffff; color: #ffffff;
+}
+`;

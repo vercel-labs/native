@@ -6,6 +6,7 @@ import { document, Element, Node, ShadowRoot } from "./dom.ts";
 import { parseSelector, setStrictListArguments, splitTopLevel } from "../shared/css/selectors.ts";
 import { highlights } from "./highlights.ts";
 import * as P from "../shared/props.ts";
+import { FEATURE_FILE_INPUT } from "@native/features";
 import { WC_LIST_AUTO, WC_LIST_CONTENTS, WC_LIST_SCROLL_POSITION, willChangeRows } from "../shared/css/willchange.ts";
 import { BORDER_STYLES } from "../shared/css/borders.ts";
 import { contentCss } from "../shared/css/content.ts";
@@ -3158,6 +3159,7 @@ function pseudoKindOf(pseudo: string): number {
   if (name === "::after" || name === ":after") return P.PE_AFTER;
   if (name === "::marker" || name === ":marker") return P.PE_MARKER;
   if (name === "::placeholder") return P.PE_PLACEHOLDER;
+  if (FEATURE_FILE_INPUT && name === "::file-selector-button") return P.PE_FILE_SELECTOR_BUTTON;
   if (name === "::first-line" || name === ":first-line") return P.PE_FIRST_LINE;
   if (name === "::first-letter" || name === ":first-letter") return P.PE_FIRST_LETTER;
   if (name === "::selection") return P.PE_SELECTION;

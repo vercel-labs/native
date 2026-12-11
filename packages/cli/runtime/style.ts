@@ -2,6 +2,7 @@
 // check class/state conditions, apply inheritance and resolve em units.
 
 import * as P from "../shared/props.ts";
+import { FEATURE_FILE_INPUT } from "@native/features";
 import { parseCounterList } from "../shared/css/lists.ts";
 import type { ParsedCounter } from "../shared/css/lists.ts";
 import {
@@ -801,6 +802,7 @@ function resolveDynamicRules(el: Element): void {
   const after: number[] = [];
   const marker: number[] = [];
   const placeholder: number[] = [];
+  const fileButton: number[] = FEATURE_FILE_INPUT ? [] : [];
   const carriers = new Map<number, number[]>();
   let states = 0;
   // A document's author rules style the document's own elements, not a shadow tree's: the rules
@@ -820,6 +822,10 @@ function resolveDynamicRules(el: Element): void {
     else if (pseudo === P.PE_AFTER) after.push(r);
     else if (pseudo === P.PE_PLACEHOLDER) placeholder.push(r);
     else if (pseudo === P.PE_MARKER) marker.push(r);
+    else if (FEATURE_FILE_INPUT && pseudo === P.PE_FILE_SELECTOR_BUTTON) {
+      // Only a file field draws the button, whatever the selector named.
+      if (el.localName === "input" && String((el as any).type).toLowerCase() === "file") fileButton.push(r);
+    }
     else {
       // A ::selection, ::target-text, ::first-line or ::first-letter rule: the carrier box takes
       // it, and is made here when the rule only starts matching now.
@@ -837,6 +843,7 @@ function resolveDynamicRules(el: Element): void {
   el.setPseudoRules(P.PE_BEFORE, before);
   el.setPseudoRules(P.PE_AFTER, after);
   el.setPseudoRules(P.PE_PLACEHOLDER, placeholder);
+  if (FEATURE_FILE_INPUT) el.setPseudoRules(P.PE_FILE_SELECTOR_BUTTON, fileButton);
   for (const [pseudo, list] of carriers) el.setCarrierRules(pseudo, list);
   // A marker box is made only when the element turns out to be a list item, so its rules wait.
   el.markerRules = marker;
@@ -2516,7 +2523,8 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
     // box is only a carrier for ::placeholder's style: the field draws the text itself.
     if (el.pseudoKind === P.PE_PLACEHOLDER || el.pseudoKind === P.PE_FIRST_LINE ||
       el.pseudoKind === P.PE_FIRST_LETTER || el.pseudoKind === P.PE_SELECTION ||
-      el.pseudoKind === P.PE_HIGHLIGHT || el.pseudoKind === P.PE_TARGET_TEXT) sv[P.P_DISPLAY] = P.D_NONE;
+      el.pseudoKind === P.PE_HIGHLIGHT || el.pseudoKind === P.PE_TARGET_TEXT ||
+      (FEATURE_FILE_INPUT && el.pseudoKind === P.PE_FILE_SELECTOR_BUTTON)) sv[P.P_DISPLAY] = P.D_NONE;
     else if (el.pseudoKind === P.PE_SCROLL_MARKER) sv[P.P_DISPLAY] = P.D_INLINE_BLOCK;
     else if (el.pseudoKind === P.PE_SCROLL_MARKER_GROUP) sv[P.P_DISPLAY] = P.D_INLINE_BLOCK;
     else if (el.pseudoKind !== P.PE_NONE) sv[P.P_DISPLAY] = P.D_INLINE;
@@ -2774,7 +2782,8 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
         el.pseudoKind !== P.PE_FIRST_LINE && el.pseudoKind !== P.PE_FIRST_LETTER &&
         el.pseudoKind !== P.PE_SELECTION && el.pseudoKind !== P.PE_HIGHLIGHT &&
         el.pseudoKind !== P.PE_TARGET_TEXT && el.pseudoKind !== P.PE_SCROLL_MARKER &&
-        el.pseudoKind !== P.PE_SCROLL_MARKER_GROUP && el.pseudoKind !== P.PE_BACKDROP) applyContent(el);
+        el.pseudoKind !== P.PE_SCROLL_MARKER_GROUP && el.pseudoKind !== P.PE_BACKDROP &&
+        !(FEATURE_FILE_INPUT && el.pseudoKind === P.PE_FILE_SELECTOR_BUTTON)) applyContent(el);
     }
     // Every list item has a marker box, including one that only became a list item at runtime.
     if (sv[P.P_DISPLAY] === P.D_LIST_ITEM && el.markerPseudo === null) el.ensureMarker();
