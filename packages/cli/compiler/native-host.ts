@@ -81,6 +81,7 @@ export const LINUX_WINDOW_SOURCES = [
  *  calls is part of the host source itself, as on macOS. */
 export const LINUX_GPU_SOURCES = [
   "compositor/vulkan.c",
+  "compositor/gpu_vulkan.c",
 ];
 
 /** Every source a build compiles into the host, the platform's own first. */
