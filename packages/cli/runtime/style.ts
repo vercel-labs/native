@@ -2656,7 +2656,8 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
     else if (el.pseudoKind === P.PE_SCROLL_MARKER_GROUP) sv[P.P_DISPLAY] = P.D_INLINE_BLOCK;
     else if (el.pseudoKind !== P.PE_NONE) sv[P.P_DISPLAY] = P.D_INLINE;
     // A runtime sheet may generate a box for this element, or react to its state.
-    if (el.pseudoKind === P.PE_NONE) prepareRuntimeBoxes(el);
+    let runtime: RuntimeMatch[] = [];
+    if (el.pseudoKind === P.PE_NONE) runtime = prepareRuntimeBoxes(el);
     // The properties a ::placeholder or ::selection box's rules declare are recorded for the
     // painter that draws with them; only its own declarations count, not what it inherits.
     if (el.pseudoKind === P.PE_PLACEHOLDER || el.pseudoKind === P.PE_SELECTION ||
@@ -2667,7 +2668,9 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
     // A generated box is styled by the element it belongs to: its parent, or for a box that
     // lives elsewhere in the tree (a scroll marker in its group) the origin it records.
     const test = pseudoTest(el);
-    const runtime = test !== null ? runtimeMatches(test, el.pseudoKind) : [];
+    // A generated box is matched against the element that makes it; the element's own matches
+    // came from prepareRuntimeBoxes above.
+    if (el.pseudoKind !== P.PE_NONE) runtime = test !== null ? runtimeMatches(test, el.pseudoKind) : [];
     // Custom properties inherit, and the element's own declarations override them; every var()
     // resolves against the settled cascade, so this comes before any declaration is applied.
     // A keyframe may animate a custom property: its value takes the place of the cascade's
@@ -4251,20 +4254,30 @@ function insideShadowTree(el: Node, root: any): boolean {
  * its host (:host) and the nodes its slots took (::slotted) — and nothing outside it.
  */
 function selectorFitsSheet(el: Element, sel: Selector, root: any): boolean {
+  if (!sheetSubjectFits(el, sel, root)) return false;
   if (sel.host === true) {
-    if (root === null || el !== root.host) return false;
     if (sel.hostArg !== undefined && !compoundFits(el, sel.hostArg)) return false;
     return compoundFits(el, sel);
   }
+  if (sel.slotted === true) return compoundFits(el, sel);
+  return selectorFits(el, sel);
+}
+
+/** Whether the element is the subject a sheet selector styles at all, before its compound's
+ *  conditions: the host for :host, a node the tree's slot took for ::slotted, any element of the
+ *  sheet's own tree otherwise. Reading a selector's state bits must not depend on the state
+ *  currently holding, so this half is kept apart from `selectorFitsSheet`. */
+function sheetSubjectFits(el: Element, sel: Selector, root: any): boolean {
+  if (sel.host === true) return root !== null && el === root.host;
   if (sel.slotted === true) {
     if (root === null) return false;
     const slot = el.assignedSlot;
-    return slot !== null && shadowRootOf(slot) === root && compoundFits(el, sel);
+    return slot !== null && shadowRootOf(slot) === root;
   }
   if (root !== null && !insideShadowTree(el, root)) return false;
   // A document's sheet styles the document's own elements, not the trees its elements host.
   if (root === null && shadowRootOf(el) !== null) return false;
-  return selectorFits(el, sel);
+  return true;
 }
 
 /** The shadow tree a node sits in, or null when it is in the document. */
@@ -4277,26 +4290,167 @@ function shadowRootOf(node: Node): any {
   return null;
 }
 
+/** One rule of a runtime sheet, with its place in the sheet's cascade list. */
+interface SheetRuleEntry {
+  rule: SheetRule;
+  order: number;
+  /** The query that last looked at this entry, so a rule found through two selectors is one. */
+  stamp: number;
+  /** Which occurrence of the sheet in the active list that query saw it at: one sheet object
+   *  can be adopted by several shadow roots, and each occurrence has its own scope. */
+  scopeStamp: number;
+}
+
+/** A runtime sheet's rules bucketed by their selectors' most selective rightmost key, so an
+ *  element looks at a handful of rules instead of every rule of every sheet. */
+interface SheetRuleSet {
+  version: number;
+  quirks: boolean;
+  byId: Map<string, SheetRuleEntry[]>;
+  byClass: Map<string, SheetRuleEntry[]>;
+  byTag: Map<string, SheetRuleEntry[]>;
+  universal: SheetRuleEntry[];
+  /** The rules with a selector for some pseudo-element, for the pass that makes their boxes. */
+  pseudo: SheetRuleEntry[];
+}
+
+const sheetRuleSets = new WeakMap<CSSStyleSheet, SheetRuleSet>();
+let runtimeStamp = 0;
+const runtimeScratch: SheetRuleEntry[] = [];
+/** Distinct for every sheet occurrence a query walks, so one sheet adopted by two shadow roots
+ *  is matched against each root instead of being skipped after the first. */
+let runtimeScopeStamp = 0;
+const runtimeBases: number[] = [];
+const runtimeScopes: any[] = [];
+
+/** The bucket a selector's rule can be found through: its id, else its last class, else its
+ *  tag, else the universal list. Any of these is necessary for the selector to match. */
+function sheetRuleSet(sheet: CSSStyleSheet): SheetRuleSet {
+  const fold = isQuirks();
+  const cached = sheetRuleSets.get(sheet);
+  if (cached !== undefined && cached.version === sheet.version && cached.quirks === fold) return cached;
+  const rs: SheetRuleSet = {
+    version: sheet.version, quirks: fold, byId: new Map(), byClass: new Map(), byTag: new Map(),
+    universal: [], pseudo: [],
+  };
+  const push = (map: Map<string, SheetRuleEntry[]>, key: string, e: SheetRuleEntry): void => {
+    let list = map.get(key);
+    if (list === undefined) {
+      list = [];
+      map.set(key, list);
+    }
+    list.push(e);
+  };
+  const rules = sheet.styleRules;
+  for (let order = 0; order < rules.length; order++) {
+    const rule = rules[order];
+    const e: SheetRuleEntry = { rule, order, stamp: 0, scopeStamp: 0 };
+    for (const sel of rule.selectors) {
+      if (sel.pseudo !== P.PE_NONE) {
+        rs.pseudo.push(e);
+        continue;
+      }
+      // :host and ::slotted selectors have no key of their own; they are tested per element.
+      if (sel.host === true || sel.slotted === true) {
+        rs.universal.push(e);
+        continue;
+      }
+      if (sel.id !== null) push(rs.byId, fold ? sel.id.toLowerCase() : sel.id, e);
+      else if (sel.classes.length > 0) {
+        const last = sel.classes[sel.classes.length - 1];
+        push(rs.byClass, fold ? last.toLowerCase() : last, e);
+      } else {
+        const tag = sel.tag;
+        if (tag !== undefined && tag !== null && tag !== "") push(rs.byTag, tag, e);
+        else rs.universal.push(e);
+      }
+    }
+  }
+  sheetRuleSets.set(sheet, rs);
+  return rs;
+}
+
+/** Adds one bucket's rules to the scratch lists, each with its sheet's cascade base. A rule
+ *  found through two selectors of the same bucket is taken once (see SheetRuleEntry.stamp). */
+function addRuntimeList(list: SheetRuleEntry[], sheetBase: number, scope: any, scopeStamp: number): void {
+  for (let i = 0; i < list.length; i++) {
+    const e = list[i];
+    if (e.stamp === runtimeStamp && e.scopeStamp === scopeStamp) continue;
+    e.stamp = runtimeStamp;
+    e.scopeStamp = scopeStamp;
+    runtimeScratch.push(e);
+    runtimeBases.push(sheetBase);
+    runtimeScopes.push(scope);
+  }
+}
+
+/** Gathers the runtime rules an element could match for one pseudo kind into the scratch lists,
+ *  with the cascade base of each one's sheet. */
+function gatherRuntimeRules(test: Element, pseudo: number): number {
+  runtimeStamp++;
+  runtimeScratch.length = 0;
+  runtimeBases.length = 0;
+  runtimeScopes.length = 0;
+  const fold = isQuirks();
+  let base = 0;
+  for (const entry of activeSheets) {
+    const sheet = entry.sheet;
+    const rs = sheetRuleSet(sheet);
+    const sheetBase = base;
+    base += sheet.styleRules.length;
+    if (sheet.disabledFlag) continue;
+    const scope = entry.scope;
+    runtimeScopeStamp++;
+    const scopeStamp = runtimeScopeStamp;
+    if (pseudo !== P.PE_NONE) {
+      for (let i = 0; i < rs.pseudo.length; i++) {
+        const e = rs.pseudo[i];
+        if (e.stamp === runtimeStamp && e.scopeStamp === scopeStamp) continue;
+        e.stamp = runtimeStamp;
+        e.scopeStamp = scopeStamp;
+        runtimeScratch.push(e);
+        runtimeBases.push(sheetBase);
+        runtimeScopes.push(scope);
+      }
+      continue;
+    }
+    addRuntimeList(rs.universal, sheetBase, scope, scopeStamp);
+    const byTag = rs.byTag.get(test.localName);
+    if (byTag !== undefined) addRuntimeList(byTag, sheetBase, scope, scopeStamp);
+    const id = test.id;
+    if (id !== "") {
+      const byId = rs.byId.get(fold ? id.toLowerCase() : id);
+      if (byId !== undefined) addRuntimeList(byId, sheetBase, scope, scopeStamp);
+    }
+    const names = test.classList.tokens();
+    for (let k = 0; k < names.length; k++) {
+      const list = rs.byClass.get(fold ? names[k].toLowerCase() : names[k]);
+      if (list !== undefined) addRuntimeList(list, sheetBase, scope, scopeStamp);
+    }
+  }
+  return runtimeScratch.length;
+}
+
 function runtimeMatches(test: Element, pseudo: number): RuntimeMatch[] {
   const out: RuntimeMatch[] = [];
   if (activeSheets.length === 0) return out;
-  let order = 0;
-  for (const entry of activeSheets) {
-    const sheet = entry.sheet;
-    if (sheet.disabledFlag) continue;
-    const root = entry.scope;
-    for (const rule of sheet.styleRules) {
-      order++;
-      if (!runtimeRuleApplies(rule, test)) continue;
-      // A rule's declarations come from the rule, so the most specific of its matching
-      // selectors is the one that orders it here.
-      let spec = -1;
-      for (const sel of rule.selectors) {
-        if (sel.pseudo !== pseudo) continue;
-        if (!selectorFitsSheet(test, sel, root)) continue;
-        if (sel.specificity > spec) spec = sel.specificity;
-      }
-      if (spec >= 0) out.push({ rule, spec, order, layer: sheetLayerRank(rule.layer) });
+  const n = gatherRuntimeRules(test, pseudo);
+  // A rule of a shadow tree's sheet styles that tree's elements; the sheet's scope came with
+  // the rule. Rules of one sheet keep their relative order; the sort below puts layers and
+  // specificities above it.
+  for (let i = 0; i < n; i++) {
+    const e = runtimeScratch[i];
+    const rule = e.rule;
+    if (!runtimeRuleApplies(rule, test)) continue;
+    const root = runtimeScopes[i];
+    let spec = -1;
+    for (const sel of rule.selectors) {
+      if (sel.pseudo !== pseudo) continue;
+      if (!selectorFitsSheet(test, sel, root)) continue;
+      if (sel.specificity > spec) spec = sel.specificity;
+    }
+    if (spec >= 0) {
+      out.push({ rule, spec, order: runtimeBases[i] + e.order, layer: sheetLayerRank(rule.layer) });
     }
   }
   // Insertion sort by (layer, specificity, source order): the cascade wants the last applied to
@@ -4459,33 +4613,56 @@ function applyRuntime(el: Element, matched: RuntimeMatch[], important: boolean, 
  * element's matching runtime rules test are marked sensitive so a :hover rule restyles it like
  * a compiled one does.
  */
-function prepareRuntimeBoxes(el: Element): void {
-  if (activeSheets.length === 0) return;
+function prepareRuntimeBoxes(el: Element): RuntimeMatch[] {
+  if (activeSheets.length === 0) return [];
+  // The element's own matches are what the cascade below applies, so they are worked out once,
+  // here, and handed back; the state bits their selectors test are collected on the way.
+  const own = runtimeMatches(el, P.PE_NONE);
   let states = el.sensitiveStates;
-  for (const entry of activeSheets) {
-    const sheet = entry.sheet;
-    if (sheet.disabledFlag) continue;
-    for (const rule of sheet.styleRules) {
-      if (!runtimeRuleApplies(rule, el)) continue;
-      for (const sel of rule.selectors) {
-        if (!selectorFitsSheet(el, sel, entry.scope)) continue;
-        states |= compoundStates(sel);
-        if (sel.pseudo === P.PE_NONE || el.hasPseudoBox(sel.pseudo)) continue;
-        // A ::placeholder rule styles the field's placeholder text, so the carrier box is made
-        // for it whether or not it declares content (which ::placeholder never does).
-        if (sel.pseudo === P.PE_PLACEHOLDER) {
-          el.ensurePseudoBox(sel.pseudo);
-          continue;
-        }
-        for (const d of rule.decls) {
-          if (d.p !== P.P_CONTENT) continue;
-          el.ensurePseudoBox(sel.pseudo);
-          break;
-        }
+  // The state bits a rule tests, taken from the selectors that could style this element whatever
+  // state it is in: a :host:hover or ::slotted(div):hover rule has to make the host and the
+  // slotted node sensitive to hover, and testing the selector against the element's current
+  // state would skip it exactly when the bit is not set.
+  const nStates = gatherRuntimeRules(el, P.PE_NONE);
+  for (let i = 0; i < nStates; i++) {
+    const rule = runtimeScratch[i].rule;
+    if (!runtimeRuleApplies(rule, el)) continue;
+    const root = runtimeScopes[i];
+    for (const sel of rule.selectors) {
+      if (sel.pseudo !== P.PE_NONE) continue;
+      if (!sheetSubjectFits(el, sel, root)) continue;
+      states |= compoundStates(sel);
+      // :host(...) keeps the argument's conditions (and its states) in hostArg.
+      if (sel.hostArg !== undefined) states |= compoundStates(sel.hostArg);
+      for (const link of sel.chain) states |= compoundStates(link);
+    }
+  }
+  // Only a rule that styles a pseudo-element can generate its box; the buckets keep those apart.
+  const n = gatherRuntimeRules(el, -1);
+  for (let i = 0; i < n; i++) {
+    const rule = runtimeScratch[i].rule;
+    if (!runtimeRuleApplies(rule, el)) continue;
+    const root = runtimeScopes[i];
+    for (const sel of rule.selectors) {
+      if (sel.pseudo === P.PE_NONE) continue;
+      if (!selectorFitsSheet(el, sel, root)) continue;
+      states |= compoundStates(sel);
+      if (el.hasPseudoBox(sel.pseudo)) continue;
+      // A ::placeholder rule styles the field's placeholder text, so the carrier box is made
+      // for it whether or not it declares content (which ::placeholder never does).
+      if (sel.pseudo === P.PE_PLACEHOLDER) {
+        el.ensurePseudoBox(sel.pseudo);
+        continue;
+      }
+      for (const d of rule.decls) {
+        if (d.p !== P.P_CONTENT) continue;
+        el.ensurePseudoBox(sel.pseudo);
+        break;
       }
     }
   }
   el.sensitiveStates = states;
+  return own;
 }
 
 /** inline, inline-block, inline-flex and inline-grid are inline-level. */
