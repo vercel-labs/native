@@ -63,6 +63,22 @@ console.log("a color after set=" + cs(a).color);
 sheet.sheet.deleteRule(at);
 console.log("a color after delete=" + cs(a).color);
 
+// One sheet object, adopted by two shadow roots: each root's tree has to be styled by it.
+const adopted = new CSSStyleSheet();
+adopted.replaceSync(".s { height: 12px; }");
+const adoptedKids: HTMLElement[] = [];
+for (let i = 0; i < 2; i++) {
+  const hostEl = document.createElement("div");
+  document.body.appendChild(hostEl);
+  const root = hostEl.attachShadow({ mode: "open" }) as any;
+  root.adoptedStyleSheets = [adopted];
+  const kid = document.createElement("div");
+  kid.className = "s";
+  root.appendChild(kid);
+  adoptedKids.push(kid);
+}
+console.log("adopted=" + cs(adoptedKids[0]).height + "," + cs(adoptedKids[1]).height);
+
 // A whole @media block inserted as one rule.
 sheet.sheet.insertRule("@media (min-width: 1px) { .media { height: 44px; } }", 0);
 const media = make("", "media");
@@ -105,5 +121,6 @@ want("late h=", "31px");
 want("a color after set=", "rgb(9, 8, 7)");
 want("a color after delete=", "rgb(0, 0, 0)");
 want("media h=", "44px");
+want("adopted=", "12px,12px");
 
 if (failed > 0) process.exit(1);
