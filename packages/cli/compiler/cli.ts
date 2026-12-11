@@ -93,8 +93,10 @@ try {
       const report = await runCoverage(front.appDir, entry, process.env);
       const shownPath = (file: string) => relative(process.cwd(), join(front.appDir, file));
       if (report === null) {
-        diags.note(shownPath(relative(front.appDir, front.htmlPath)), 1, 1,
-          "the page's scripts weren't type-checked: scriptc coverage did not finish");
+        // A check that could not run is a failed check: letting it pass would clear an app the
+        // build then rejects, which is the one thing `native check` exists to catch.
+        diags.error(shownPath(relative(front.appDir, front.htmlPath)), 1, 1,
+          "the page's scripts weren't type-checked: scriptc coverage did not start, crashed or timed out");
       } else {
         for (const finding of report.findings) {
           if (finding.severity !== "error") continue;

@@ -14,9 +14,9 @@ import { existsSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ensureBuildSubdir, prepareBuildDir, removeBuildPath, writeBuildFile } from "./build-dir.ts";
-import { FEATURES_FILE, FEATURES_SPECIFIER } from "./features.ts";
+import { FEATURES_FILE } from "./features.ts";
 import type { AppBuild } from "./build.ts";
-import { declarationsLoadDomLib, domGlobalsFor, findScriptc, jsxSettings, prepareAnalysisProject } from "./build.ts";
+import { declarationsLoadDomLib, domGlobalsFor, findScriptc, jsxSettings, prepareAnalysisProject, writeBuildTsconfigFor } from "./build.ts";
 import { importPath } from "./scripts.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -96,12 +96,11 @@ export function writeCoverageProject(built: AppBuild): string | null {
   // The features module a build writes beside this analysis, or the all-on default when the
   // build has not written one: a source that imports `@native/features` still resolves.
   const features = join(appDir, ".native", FEATURES_FILE);
-  compilerOptions.baseUrl = ".";
-  compilerOptions.paths = {
-    [FEATURES_SPECIFIER]: [existsSync(features) ? relative(dir, features) : join(ROOT, "runtime", "features-default.ts")],
-  };
-  writeBuildFile(buildDir, join(dir, "tsconfig.json"),
-    JSON.stringify({ files: ["./entry.ts"], compilerOptions }, null, 2) + "\n");
+  // The project extends the app's own tsconfig, as a build's does: the settings a build keeps
+  // (strictness, lib, paths, baseUrl) are the ones `native check` has to type-check against, or
+  // it rejects scripts the build accepts.
+  writeBuildTsconfigFor(dir, appDir, compilerOptions,
+    existsSync(features) ? features : join(ROOT, "runtime", "features-default.ts"));
   return entry;
 }
 
