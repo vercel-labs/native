@@ -9,6 +9,7 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { METAL_LANGUAGE_VERSION, metallibVers } from "../compiler/native-host.ts";
+import { spawnClang } from "./mac/clang.ts";
 
 let failed = 0;
 function ok(name: string, cond: boolean, detail = ""): void {
@@ -76,7 +77,7 @@ if (!existsSync(metallib)) {
 // so a function no pipeline names still has to reach the library, and one that pairs with
 // nothing has to fail the capture rather than being left out.
 const helper = join(dir, "capture-shaders");
-const cc = spawnSync("clang", ["-fobjc-arc", "-O2", "-Wall", "-framework", "Metal", "-framework", "Foundation",
+const cc = spawnClang(["-fobjc-arc", "-O2", "-Wall", "-framework", "Metal", "-framework", "Foundation",
                                join(compositor, "capture-shaders.m"), "-o", helper], { encoding: "utf8" });
 ok("capture-shaders builds", cc.status === 0, cc.stderr.slice(-400));
 if (cc.status === 0) {

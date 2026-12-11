@@ -96,6 +96,7 @@ typedef struct {
   id<MTLTexture> stageTexture;
   int lastWidth, lastHeight;
   int lastStatsDraws, lastStatsInstances, lastStatsFallbacks, lastStatsTracked;
+  int lastStatsGroups;
   double lastCpuMs;
   BOOL frameOpen;
   BOOL lastOffscreen;
@@ -404,6 +405,7 @@ int gpu_metal_begin_frame(GpuMetal *m) {
   m->lastStatsInstances = 0;
   m->lastStatsFallbacks = 0;
   m->lastStatsTracked = 0;
+  m->lastStatsGroups = 0;
   m->lastCommandBuffer = nil;
   m->lastOffscreen = NO;
   m->lastCpuMs = 0;
@@ -573,21 +575,36 @@ static int gpu_render_subscene(GpuMetal *m, id<MTLCommandBuffer> cb, const GpuSc
 /** A render-target texture of the mask's device box (shader-readable), or nil. */
 static id<MTLTexture> gpu_mask_texture(GpuMetal *m, int w, int h);
 
-/** Renders every opacity group a scene holds into a texture of its box, composited back at its
- *  alpha by the frame's draw list. */
+/** Renders every effect group a scene holds into a texture of its box and blurs it when it has a
+ *  filter: a scene's effect_slot names the first pair of textures the draws use. */
 static int gpu_render_scene_effects(GpuMetal *m, id<MTLCommandBuffer> cb, const GpuScene *scene) {
   if (scene == NULL || scene->effect_count <= 0) return 1;
   NSUInteger base = m->effectTex.count;
   ((GpuScene *)scene)->effect_slot = (int)base;
-  for (int i = 0; i < scene->effect_count; i++) [m->effectTex addObject:[NSNull null]];
+  // Reserve every group's two slots (its layer and the blur's scratch) before rendering any of
+  // them: a group's content can hold nested groups, which append their own textures while it
+  // renders, and a later sibling must still find its textures at base + index * 2.
+  for (int i = 0; i < scene->effect_count * 2; i++) [m->effectTex addObject:[NSNull null]];
   for (int i = 0; i < scene->effect_count; i++) {
     const GpuEffect *e = &scene->effects[i];
     int bw = (int)ceil(e->box[2]), bh = (int)ceil(e->box[3]);
     const GpuScene *es = (int)e->scene < scene->sub_count ? scene->subs[e->scene] : NULL;
-    id<MTLTexture> tex = gpu_mask_texture(m, bw, bh);
-    if (tex == nil || es == NULL) return 0;
-    if (!gpu_render_subscene(m, cb, es, tex, bw, bh)) return 0;
-    [m->effectTex replaceObjectAtIndex:base + (NSUInteger)i withObject:tex];
+    double sigma = (double)e->sigma;
+    int reach = (int)ceil(3.0 * sigma);
+    if (reach > 128) return 0;
+    // A blurred layer is padded by the kernel's reach on every side, so the taps past its edge
+    // read the transparent border instead of repeating the edge texel. The content renders at
+    // the padding offset; the composite samples only the central box.
+    int tw = bw + 2 * reach, th = bh + 2 * reach;
+    // A blur needs a scratch texture; an opacity group (sigma 0) does not.
+    id<MTLTexture> a = gpu_mask_texture(m, tw, th);
+    id<MTLTexture> b = reach > 0 ? gpu_mask_texture(m, tw, th) : nil;
+    if (a == nil || (reach > 0 && b == nil) || es == NULL) return 0;
+    if (!gpu_render_subscene(m, cb, es, a, tw, th)) return 0;
+    if (reach > 0 && !mt_tex_blur_cb(m->backend, cb, a, b, a, sigma, reach)) return 0;
+    [m->effectTex replaceObjectAtIndex:base + (NSUInteger)i * 2u withObject:a];
+    [m->effectTex replaceObjectAtIndex:base + (NSUInteger)i * 2u + 1u
+                             withObject:(b != nil ? (id)b : (id)[NSNull null])];
   }
   return 1;
 }
@@ -729,7 +746,7 @@ static int gpu_encode_draws(GpuMetal *m, const GpuScene *scene, id<MTLCommandBuf
     if (draw->kind == GPU_BATCH_EFFECT_BLUR) {
       if ((size_t)draw->index >= (size_t)scene->effect_count) return -1;
       const GpuEffect *ef = &scene->effects[draw->index];
-      NSUInteger ti = (NSUInteger)scene->effect_slot + (NSUInteger)draw->index;
+      NSUInteger ti = (NSUInteger)scene->effect_slot + (NSUInteger)draw->index * 2u;
       id src = ti < m->effectTex.count ? m->effectTex[ti] : nil;
       if (src != nil && src != [NSNull null]) {
         ringBuf = gpu_ring_alloc(m, sizeof(GpuImage), &ringOff);
@@ -740,9 +757,19 @@ static int gpu_encode_draws(GpuMetal *m, const GpuScene *scene, id<MTLCommandBuf
         im.dst_box[1] = (float)(ef->box[1] / scene->scale);
         im.dst_box[2] = (float)(ef->box[2] / scene->scale);
         im.dst_box[3] = (float)(ef->box[3] / scene->scale);
-        im.src_uv[0] = 0.0f; im.src_uv[1] = 0.0f; im.src_uv[2] = 1.0f; im.src_uv[3] = 1.0f;
+        // A blurred layer carries the kernel's reach as a transparent border; only the central
+        // box is the group's picture. An opacity layer has no border and samples all of it.
+        int reach = (int)ceil(3.0 * (double)ef->sigma);
+        id<MTLTexture> tex = (id<MTLTexture>)src;
+        float tw = (float)tex.width, th = (float)tex.height;
+        float cw = (float)ceil((double)ef->box[2]), ch = (float)ceil((double)ef->box[3]);
+        im.src_uv[0] = reach / tw;
+        im.src_uv[1] = reach / th;
+        im.src_uv[2] = (reach + cw) / tw;
+        im.src_uv[3] = (reach + ch) / th;
         im.uv_clamp[0] = 0.0f; im.uv_clamp[1] = 0.0f; im.uv_clamp[2] = 1.0f; im.uv_clamp[3] = 1.0f;
         im.tint[0] = im.tint[1] = im.tint[2] = im.tint[3] = ef->alpha;
+        im.clip_id = ef->clip_id;
         im.flags = 0;
         memcpy((unsigned char *)ringBuf.contents + ringOff, &im, sizeof(im));
         tableBuf = m->ring[(NSUInteger)m->ringSlot];
@@ -756,6 +783,7 @@ static int gpu_encode_draws(GpuMetal *m, const GpuScene *scene, id<MTLCommandBuf
         [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
         instances++;
         m->lastStatsDraws++;
+        m->lastStatsGroups++;
       }
       i++;
       continue;
@@ -792,6 +820,7 @@ static int gpu_encode_draws(GpuMetal *m, const GpuScene *scene, id<MTLCommandBuf
         [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
         instances++;
         m->lastStatsDraws++;
+        m->lastStatsGroups++;
       }
       i++;
       continue;
@@ -1124,12 +1153,14 @@ int gpu_metal_end_frame(GpuMetal *m) {
     if (cb != nil && cb.GPUStartTime > 0 && cb.GPUEndTime >= cb.GPUStartTime) {
       gpuMs = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
     }
-    fprintf(stderr, "native: gpu_raster: draws=%d instances=%d fallbacks=%d tracked=%d atlas_pages=%d cpu_ms=%.2f gpu_ms=%.2f\n",
+    fprintf(stderr, "native: gpu_raster: draws=%d instances=%d fallbacks=%d tracked=%d atlas_pages=%d groups=%d cpu_ms=%.2f gpu_ms=%.2f\n",
             m->lastStatsDraws, m->lastStatsInstances, m->lastStatsFallbacks, m->lastStatsTracked,
-            m->atlasPages, m->lastCpuMs, gpuMs);
+            m->atlasPages, m->lastStatsGroups, m->lastCpuMs, gpuMs);
   }
   return 1;
 }
+
+int gpu_metal_reader_count(GpuMetal *m) { return m == NULL ? 0 : (int)m->readers.count; }
 
 void gpu_metal_wait_texture(GpuMetal *m, int tex) {
   if (m == NULL) return;
@@ -1163,6 +1194,20 @@ void gpu_metal_fallback_stats(GpuMetal *m, int *entries, size_t *bytes) {
 
 void gpu_metal_cancel_frame(GpuMetal *m) {
   if (m == NULL || !m->frameOpen) return;
+
+  // Readers registered by a command buffer that never committed must not survive the cancel: a
+  // later canvas reuse would wait for a frame that will never run. (A command buffer submitted
+  // but not yet complete stays registered, so reuse still waits for it.)
+  NSMutableArray *drop = [NSMutableArray array];
+  for (NSNumber *key in m->readers) {
+    id<MTLCommandBuffer> cb = m->readers[key];
+    if (cb == nil || cb.status < MTLCommandBufferStatusCommitted) [drop addObject:key];
+  }
+  for (NSNumber *key in drop) [m->readers removeObjectForKey:key];
+  if (getenv("NATIVE_GPU_RASTER_STATS") != NULL) {
+    fprintf(stderr, "native: gpu_raster_cancel: readers=%lu\n", (unsigned long)m->readers.count);
+  }
+
   m->stageTexture = nil;
   m->frameOpen = NO;
   m->lastCommandBuffer = nil;
@@ -1177,4 +1222,92 @@ int gpu_metal_readback(GpuMetal *m, int target, unsigned char *out, int stride) 
   }
   return m->backend->vt->readback(m->backend, target, (CompRect){0, 0, m->lastWidth, m->lastHeight},
                                  out, stride);
+}
+
+// --- The backend-neutral device -----------------------------------------------------------------
+//
+// gpu_scene.c draws through compositor/gpu_device.h; these one-line adapters keep the scene
+// builder from naming Metal. The device borrows the rasterizer, which the host owns.
+
+static int metal_dev_begin_frame(void *impl) { return gpu_metal_begin_frame((__bridge GpuMetal *)impl); }
+
+static int metal_dev_draw_scene(void *impl, const GpuScene *scene, int target, int pw, int ph) {
+  return gpu_metal_draw_scene((__bridge GpuMetal *)impl, scene, target, pw, ph);
+}
+
+static void metal_dev_set_stage_texture(void *impl, void *texture) {
+  gpu_metal_set_stage_texture((__bridge GpuMetal *)impl, texture);
+}
+
+static int metal_dev_end_frame(void *impl) { return gpu_metal_end_frame((__bridge GpuMetal *)impl); }
+
+static void metal_dev_cancel_frame(void *impl) { gpu_metal_cancel_frame((__bridge GpuMetal *)impl); }
+
+static int metal_dev_readback(void *impl, int target, unsigned char *out, int stride) {
+  return gpu_metal_readback((__bridge GpuMetal *)impl, target, out, stride);
+}
+
+static uint64_t metal_dev_frame_seq(void *impl) {
+  return gpu_metal_frame_seq((__bridge GpuMetal *)impl);
+}
+
+static int metal_dev_glyphs_available(void *impl) {
+  return gpu_metal_glyphs_available((__bridge GpuMetal *)impl);
+}
+
+static int metal_dev_atlas_upload(void *impl, int color, int page, int x, int y, int w, int h,
+                                  const void *pixels, int stride) {
+  return gpu_metal_atlas_upload((__bridge GpuMetal *)impl, color, page, x, y, w, h, pixels,
+                                stride);
+}
+
+static int metal_dev_atlas_pages(void *impl) {
+  return gpu_metal_atlas_pages((__bridge GpuMetal *)impl);
+}
+
+static void metal_dev_fallback_begin_frame(void *impl) {
+  gpu_metal_fallback_begin_frame((__bridge GpuMetal *)impl);
+}
+
+static int metal_dev_fallback_lookup(void *impl, uint64_t key, int *x, int *y, int *w, int *h) {
+  return gpu_metal_fallback_lookup((__bridge GpuMetal *)impl, key, x, y, w, h);
+}
+
+static int metal_dev_fallback_texture(void *impl, uint64_t key, const unsigned char *rgba, int w,
+                                      int h, int x, int y) {
+  return gpu_metal_fallback_texture((__bridge GpuMetal *)impl, key, rgba, w, h, x, y);
+}
+
+static void metal_dev_fallback_end_frame(void *impl) {
+  gpu_metal_fallback_end_frame((__bridge GpuMetal *)impl);
+}
+
+static void metal_dev_wait_texture(void *impl, int tex) {
+  gpu_metal_wait_texture((__bridge GpuMetal *)impl, tex);
+}
+
+static const GpuRasterDeviceOps kMetalRasterDeviceOps = {
+  metal_dev_begin_frame,
+  metal_dev_draw_scene,
+  metal_dev_set_stage_texture,
+  metal_dev_end_frame,
+  metal_dev_cancel_frame,
+  metal_dev_readback,
+  metal_dev_frame_seq,
+  metal_dev_glyphs_available,
+  metal_dev_atlas_upload,
+  metal_dev_atlas_pages,
+  metal_dev_fallback_begin_frame,
+  metal_dev_fallback_lookup,
+  metal_dev_fallback_texture,
+  metal_dev_fallback_end_frame,
+  metal_dev_wait_texture,
+};
+
+GpuRasterDevice *gpu_metal_device(GpuMetal *m) {
+  if (m == NULL) return NULL;
+  static GpuRasterDevice device;
+  device.ops = &kMetalRasterDeviceOps;
+  device.impl = (__bridge void *)m;
+  return &device;
 }

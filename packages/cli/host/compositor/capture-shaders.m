@@ -32,7 +32,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#include "shader_manifest.h"
+#include "shader_manifest_metal.h"
 
 /** The directory the Metal compiler keeps its per-user work in. */
 static NSString *cache_root(void) {
@@ -80,7 +80,7 @@ static MTLRenderPipelineDescriptor *pairing(id<MTLDevice> device, id<MTLLibrary>
   MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
   pd.vertexFunction = [library newFunctionWithName:vertex];
   pd.fragmentFunction = [library newFunctionWithName:fragment];
-  pd.colorAttachments[0].pixelFormat = kNativeShaderPipelines[0].colorFormat;
+  pd.colorAttachments[0].pixelFormat = native_shader_metal_format(kNativeShaderPipelines[0].surface);
   if ([device newRenderPipelineStateWithDescriptor:pd error:NULL] == nil) return nil;
   return pd;
 }

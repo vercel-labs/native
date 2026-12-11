@@ -19,7 +19,8 @@
 #include "gpu_types.h"
 #include "gpu_atlas.h"
 #include "gpu_text.h"
-#include "shader_manifest.h"
+#include "gpu_text_mac.h"
+#include "shader_manifest_metal.h"
 #include "native-metal-shaders.h"
 
 static int g_failures = 0;

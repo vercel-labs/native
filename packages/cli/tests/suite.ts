@@ -12,7 +12,7 @@
 // one job runs are the same whichever machine runs it.
 
 import { spawnSync } from "node:child_process";
-import { readdirSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseShard } from "../compiler/wpt-select.ts";
@@ -60,10 +60,12 @@ export const FAST_TESTS: ReadonlySet<string> = new Set([
   "dev-trace.ts",
   "diagnostics.ts",
   "directive-prologue.ts",
+  "element-set.ts",
   "example-coverage.ts",
   "feature-examples.ts",
   "features.ts",
   "example-selection.ts",
+  "host-compiler.ts",
   "html-parse.ts",
   "individual-transform-calc.ts",
   "jsx-dev-runtime-types.ts",
@@ -130,7 +132,13 @@ export function main(): void {
     .filter((f) => !fast || FAST_TESTS.has(f))
     .filter((f) => wanted.length === 0 || wanted.includes(f))
     .sort();
-  const missing = wanted.filter((w) => !files.includes(w));
+  // A name that exists in tests/ but is not a test of its own — a helper the suite's NOT_TESTS
+  // names, which a selector running the base branch's older list can still put in a shard — is
+  // skipped with a note, not called a typo: a pull request that adds a helper must not fail its
+  // own unit shard. A name that is nothing at all stays an error.
+  const helpers = wanted.filter((w) => !files.includes(w) && existsSync(join(DIR, w)) && !present.includes(w));
+  const missing = wanted.filter((w) => !files.includes(w) && !helpers.includes(w));
+  if (helpers.length > 0) console.log(`skipping ${helpers.join(", ")}: not a test`);
   if (missing.length > 0) {
     console.error(`no such test${fast ? " in --fast" : ""}: ${missing.join(", ")}`);
     process.exit(2);

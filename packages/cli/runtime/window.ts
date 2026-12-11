@@ -10,13 +10,14 @@ import { URL } from "./url.ts";
 import * as domIface from "./dom.ts";
 import * as highlightIface from "./highlights.ts";
 import * as intersectIface from "./intersection.ts";
-import * as canvasIface from "./canvas.ts";
-import * as fetchIface from "./fetch.ts";
-import * as xhrIface from "./xhr.ts";
-import * as eventSourceIface from "./eventsource.ts";
-import * as webSocketIface from "./websocket.ts";
+import { canvasFeatures, webglFeatures } from "./features.ts";
+import type * as fetchTypes from "./fetch.ts";
+import type * as xhrTypes from "./xhr.ts";
+import type * as eventSourceTypes from "./eventsource.ts";
+import type * as webSocketTypes from "./websocket.ts";
+import type * as idbTypes from "./indexeddb.ts";
+import { networkValue } from "./net-registry.ts";
 import * as mediaElementIface from "./media-element.ts";
-import * as idbIface from "./indexeddb.ts";
 import { IntersectionObserver } from "./intersection.ts";
 import { localStorage, sessionStorage } from "./storage.ts";
 import { ServiceWorkerContainer } from "./updates.ts";
@@ -831,7 +832,7 @@ export class Window extends EventTarget {
   readonly TreeWalker = domIface.TreeWalker;
   readonly UIEvent = domIface.UIEvent;
   readonly ValidityState = domIface.ValidityState;
-  readonly WebGL2RenderingContext = domIface.WebGL2RenderingContext;
+  readonly WebGL2RenderingContext = webglFeatures()?.WebGL2RenderingContext;
   readonly WheelEvent = domIface.WheelEvent;
   readonly WindowControlsOverlay = WindowControlsOverlay;
   readonly WindowControlsOverlayGeometryChangeEvent = WindowControlsOverlayGeometryChangeEvent;
@@ -840,7 +841,7 @@ export class Window extends EventTarget {
   readonly Highlight = highlightIface.Highlight;
   readonly HighlightRegistry = highlightIface.HighlightRegistry;
   readonly IntersectionObserverEntry = intersectIface.IntersectionObserverEntry;
-  readonly ImageData = canvasIface.ImageData;
+  readonly ImageData = canvasFeatures()?.ImageData;
   readonly Navigator = Navigator;
   /** The window is the global object: `self` is the window itself. */
   get self(): Window {
@@ -850,16 +851,18 @@ export class Window extends EventTarget {
   get window(): Window {
     return this;
   }
-  readonly fetch = fetchIface.fetch;
-  readonly Headers = fetchIface.Headers;
-  readonly ProgressEvent = fetchIface.ProgressEvent;
-  readonly Request = fetchIface.Request;
-  readonly XMLHttpRequest = xhrIface.XMLHttpRequest;
-  readonly XMLHttpRequestUpload = xhrIface.XMLHttpRequestUpload;
-  readonly EventSource = eventSourceIface.EventSource;
-  readonly WebSocket = webSocketIface.WebSocket;
-  readonly indexedDB = idbIface.indexedDB;
-  readonly IDBKeyRange = idbIface.IDBKeyRange;
+  // The network APIs are registered by their own modules, which an app that names one imports;
+  // an app that names none links none of them, and these are null as a platform without them.
+  get fetch(): typeof fetchTypes.fetch { return networkValue("fetch"); }
+  get Headers(): typeof fetchTypes.Headers { return networkValue("Headers"); }
+  get ProgressEvent(): typeof fetchTypes.ProgressEvent { return networkValue("ProgressEvent"); }
+  get Request(): typeof fetchTypes.Request { return networkValue("Request"); }
+  get XMLHttpRequest(): typeof xhrTypes.XMLHttpRequest { return networkValue("XMLHttpRequest"); }
+  get XMLHttpRequestUpload(): typeof xhrTypes.XMLHttpRequestUpload { return networkValue("XMLHttpRequestUpload"); }
+  get EventSource(): typeof eventSourceTypes.EventSource { return networkValue("EventSource"); }
+  get WebSocket(): typeof webSocketTypes.WebSocket { return networkValue("WebSocket"); }
+  get indexedDB(): typeof idbTypes.indexedDB { return networkValue("indexedDB"); }
+  get IDBKeyRange(): typeof idbTypes.IDBKeyRange { return networkValue("IDBKeyRange"); }
   queries: MediaQueryList[] = [];
   windowListeners: Map<string, WindowListenerEntry[]> = new Map();
 
