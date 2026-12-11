@@ -10,7 +10,7 @@ Run the CLI with `node compiler/cli.ts <command>` (shown as `native` below).
 - `native check <dir>`: diagnostics only
 - `native wpt <fetch|run>`: run web-platform-tests; see [wpt.md](wpt.md)
 
-A release build is linked without the symbol table and debug info the linker would otherwise keep, which no app reads at run time. A dev build keeps both, so a debugger can break in the app.
+A release build is linked without the symbol table and debug info the linker would otherwise keep, which no app reads at run time. A dev build keeps both, so a debugger can break in the app. `--release` is for macOS and Linux builds: a macOS release build is signed and packaged, and a Linux one gets a `.deb` and an AppImage. A Windows build has no release packaging, so `--release` stops with an error before anything compiles, and so does a build whose `SCRIPTC_TARGET` names a platform other than the one it runs on, since the packaging names the platform it runs on.
 
 ## The compiler
 
@@ -26,7 +26,16 @@ $ NATIVE_SCRIPTC=~/src/scriptc/bin/scriptc.exe native build . -o build/app
 ```
 
 A checkout of scriptc has to be built first, and its LLVM helper and runtime pack along with it; see
-its own `CONTRIBUTING.md` for the steps.
+its own `CONTRIBUTING.md` for the steps. `NATIVE_SCRIPTC` names an executable, so a compiler built
+from source is wrapped (`#! /bin/sh` + `exec node <tree>/packages/cli/dist/main.js "$@"`), and a
+build with it sets `SCRIPTC_RUNTIME_PACK` to the runtime pack built from the same tree: without it
+the compiler resolves the npm `@scriptc/runtime-*` pack, whose ABI is the released one and not the
+checkout's.
+
+Native SDK moves to the next scriptc release before it ships, so the tree also builds against
+scriptc's canary branch: `scriptc.canary.json` pins the commit and the toolchain (LLVM and Zig),
+and `.github/workflows/scriptc-canary.yml` builds that commit from source and checks the tree against it —
+typecheck, lint, and the pulse example built and run by the canary compiler.
 
 The compiler's frontend runs in a JavaScript heap the build sizes to the machine — most of its
 memory, up to 8 GB, and never less than Node's own default — so a large app, such as a React
@@ -112,9 +121,12 @@ from the display name. On macOS the display name is the app menu's ("About Tide"
 
 The bundle gets `.native/app.json` (the same facts, with the icon at `.native/icon.png`) and the
 platform's packaging reads it. On macOS the icon becomes `Contents/Resources/AppIcon.icns` with
-the system's `sips` and `iconutil`, and the `Info.plist` names it with `CFBundleIconFile`. A
-manifest that can't be read, or an icon file that isn't there, prints one warning and the build
-goes on with what it has.
+the system's `sips` and `iconutil`, and the `Info.plist` names it with `CFBundleIconFile`. On
+Windows the same PNG becomes an .ico at 16, 24, 32, 48, 64 and 256 pixels, compiled into the
+executable's icon resource by zig's resource compiler (a Windows build already needs zig), so
+Explorer, Alt-Tab and the taskbar show it, and the window sets it with `WM_SETICON` for its
+titlebar and taskbar icons. A manifest that can't be read, or an icon file that isn't there,
+prints one warning and the build goes on with what it has.
 
 On macOS a release build is also signed and packaged; [Shipping a macOS app](macos.md) covers the
 identity and notary environment variables, the `.dmg`, and how to check a build.
@@ -135,7 +147,7 @@ WebGL 2, `NATIVE_ANGLE_DIR` naming an ANGLE build: the CLI's own one is packaged
 so npm does not install it on the machine doing the cross-build.
 
 ```console
-$ npm install --force @scriptc/runtime-win32-x64-msvc@0.4.14 @scriptc/llvm-win32-x64-msvc@0.4.14
+$ npm install --force @scriptc/runtime-win32-x64-msvc@0.5.0 @scriptc/llvm-win32-x64-msvc@0.5.0
 $ SCRIPTC_TARGET=x86_64-windows-gnu node compiler/cli.ts build examples/counter -o build/counter
 ```
 
@@ -174,11 +186,14 @@ An exception that no script catches prints against the files the app's author wr
 ## Inspector
 
 `native dev --inspect` serves a browser-devtools-style inspector for the running app on
-`http://127.0.0.1:9229/`; `--inspect=PORT` chooses another port, and `--inspect=0` asks the system
-for one. It shows the page's DOM tree, the computed styles and box model of the selected node, the
-layers the renderer paints (each with the property that gives it a layer, and its z-index), the
-frame times of the last 240 frames, and everything the app prints. The console also evaluates
-read-only expressions against the last snapshot: `document.querySelector('.item').textContent`,
+`http://127.0.0.1:9229/<token>/`; `--inspect=PORT` chooses another port, `--inspect=0` asks the
+system for one, and the printed URL carries a random per-session token, so open the URL the dev
+command prints. Requests without the token, and WebSocket upgrades from another origin or with a
+Host that is not loopback, are refused. It shows the page's DOM tree, the computed styles and box
+model of the selected node, the layers the renderer paints (each with the property that gives it a
+layer, and its z-index), the frame times of the last 240 frames, and everything the app prints. The
+console also evaluates read-only expressions against the last snapshot:
+`document.querySelector('.item').textContent`,
 `getComputedStyle(document.body).getPropertyValue('font-size')`.
 
 The page and a Chrome DevTools Protocol subset come from the same server, so a DevTools client can
@@ -192,7 +207,10 @@ Selecting a node highlights its box in the app; a screenshot comes back as a PNG
 
 The app answers over `.native/.inspect`: a dev build polls that directory and writes the snapshot the
 server asked for. None of it is compiled into a release build, and the server binds to the loopback
-interface only.
+interface only. An evaluated expression runs in an empty `vm` context built from the snapshot's
+JSON; the DOM views, `getComputedStyle` and `console` it uses are created inside that context, so it
+never holds an object or function from the inspector's own realm and the usual constructor-chain
+escapes reach nothing.
 
 ## Build cache
 
@@ -214,7 +232,7 @@ $ NATIVE_STEPS='click #new | type Buy milk | key Enter | hover .item | print #le
 1 item left
 ```
 
-Steps are `click <sel>`, `hover <sel>`, `type <text>`, `compose <text>` (an input method reports the marked text it has composed), `commit <text>` (the input method commits that text) and `cancelcompose` (it abandons the composition), `key [Meta+|Shift+|Alt+|Ctrl+]<Enter|Backspace|ArrowLeft|…|SelectAll|Copy|Cut|Paste>` (a press and a release), `keydown`, `keyrepeat` and `keyup <key>` (the three steps on their own, so a held key's repeat is a `keyrepeat`), `drag <sel> <dx> <dy>` (a press that moves, which a `draggable` element turns into a drag), `dropfiles <sel> <path>[,<path>…]` (files dragged in from outside the app and dropped on the element, as a drop from the Finder arrives), `wheel <sel> <dy> [dx]` (positive `dy` scrolls down, positive `dx` scrolls right), `print <sel>`, `scrolltop <sel>`, `scrollleft <sel>`, `frame [ms]` (runs the animation callbacks queued for the next frame, with that timestamp), `resize <width> <height>` and `wait <ms>` (pauses that long, letting the app's timers, promises and network requests finish). The app shell's own events have steps too: `menu` prints the menu bar the page's markup built, one item per line; `menuclick <path>` chooses an item by its path (`Edit/Copy` walks into the Edit menu for the Copy item); `contextmenu <sel>` is a right-click at the element's centre; and `focus`, `blur`, `hide`, `show`, `title`, `message <id> <json>` and `quit` are the window's and the app's events, `message` arriving with that window's id as its source. Between steps the runner lets queued microtasks and timers settle, so a renderer that batches its updates (as Preact does) is on screen before the next step; work a renderer schedules for the next animation frame, such as Preact's `useEffect`, runs on the next `frame` step. A snapshot is taken after the last step, and `requestAnimationFrame` callbacks only run on a `frame` step, so an app that draws from its frame loop (a canvas, an animation) needs one or more before the snapshot: `NATIVE_STEPS='frame 0 | frame 800'`. `pnpm test` builds the examples and checks scripted flows this way.
+Steps are `click <sel>`, `hover <sel>`, `type <text>`, `compose <text>` (an input method reports the marked text it has composed), `commit <text>` (the input method commits that text) and `cancelcompose` (it abandons the composition), `key [Meta+|Shift+|Alt+|Ctrl+]<Enter|Backspace|ArrowLeft|…|SelectAll|Copy|Cut|Paste>` (a press and a release), `keydown`, `keyrepeat` and `keyup <key>` (the three steps on their own, so a held key's repeat is a `keyrepeat`), `drag <sel> <dx> <dy>` (a press that moves, which a `draggable` element turns into a drag), `dropfiles <sel> <path>[,<path>…]` (files dragged in from outside the app and dropped on the element, as a drop from the Finder arrives), `wheel <sel> <dy> [dx]` (positive `dy` scrolls down, positive `dx` scrolls right), `print <sel>`, `scrolltop <sel>`, `scrollleft <sel>`, `frame [ms]` (runs the animation callbacks queued for the next frame, with that timestamp), `resize <width> <height>`, `stub <program> <json>` (puts a program on `PATH` that answers with the `stdout`, `stderr` and exit `code` the JSON names, and records every call; it is installed as the page mounts, before its scripts run, so a data loader that calls the command at import time sees it) and `processes` (prints the calls the stubs recorded, one per line as `<program>\t<arguments>`), and `wait <ms>` (pauses that long, letting the app's timers, promises and network requests finish). The app shell's own events have steps too: `menu` prints the menu bar the page's markup built, one item per line; `menuclick <path>` chooses an item by its path (`Edit/Copy` walks into the Edit menu for the Copy item); `external` prints the addresses the page handed to the system browser, one per line, which a headless run records instead of opening; `contextmenu <sel>` is a right-click at the element's centre; and `focus`, `blur`, `hide`, `show`, `title`, `message <id> <json>` and `quit` are the window's and the app's events, `message` arriving with that window's id as its source. Between steps the runner lets queued microtasks and timers settle, so a renderer that batches its updates (as Preact does) is on screen before the next step; work a renderer schedules for the next animation frame, such as Preact's `useEffect`, runs on the next `frame` step. A snapshot is taken after the last step, and `requestAnimationFrame` callbacks only run on a `frame` step, so an app that draws from its frame loop (a canvas, an animation) needs one or more before the snapshot: `NATIVE_STEPS='frame 0 | frame 800'`. `pnpm test` builds the examples and checks scripted flows this way.
 
 `NATIVE_SNAPSHOT` is optional: with `NATIVE_STEPS` alone the app still runs the
 steps headlessly, prints what they print, and exits with status 0 after the last
@@ -278,7 +296,7 @@ every canvas into its chunk.
 through the window's path into a texture, and a composited snapshot (or the
 `snapshotcomposited <file>` step, which writes it without a paint first) reads that frame
 back; `tests/compositor-live.ts` holds it to the flat replay. `NATIVE_PRESENT_STATS=1` reads
-every frame the presenter hands the drawable back from the GPU and prints
+every presented frame back from the GPU and prints
 `native: present <w>x<h> colours=<n>`, its device size and how many distinct colours it holds, so
 a test can check that a window is still drawing its page after a change and not only the page's
 background; `tests/window-resize-paint.ts` uses it.
@@ -340,16 +358,30 @@ Set the window's initial size in the page's `<head>`:
 <meta name="native-window" content="width=420, height=480">
 ```
 
-The same tag takes `min-width`, `min-height`, `resizable=no` and a `titlebar` style:
+The same tag takes `min-width`, `min-height`, `max-width`, `max-height`, `resizable=no` and a
+`titlebar` style:
 
 - `default`: the standard macOS titlebar.
 - `hidden`: the page draws to the top edge, under a transparent titlebar, with the traffic lights over it.
 - `hidden-inset`: the same, with a taller bar and the traffic lights set in, as in an app with its own toolbar.
 - `transparent`: like `hidden`, keeping the window title.
 
+The window can change these while it runs, as a browser exposes its own window's members:
+`window.resizable` is whether the user can drag the window's edges (a window that is not
+resizable can still be resized by `resizeTo()`), `window.minWidth`, `minHeight`, `maxWidth` and
+`maxHeight` are content limits in CSS px with `0` for a limit that is not set, and the
+`(resizable)` media feature follows `window.resizable`. A setup window that becomes the main
+workspace is one assignment:
+
+```ts
+window.resizable = false;   // the user can no longer drag the edges
+window.maxWidth = 1200;     // and resizeTo() stays within the page's limits
+```
+
 A page that draws into the titlebar lays out around the traffic lights with
 `env(titlebar-area-x)`, `env(titlebar-area-y)`, `env(titlebar-area-width)`, `env(titlebar-area-height)`
-and `env(safe-area-inset-top)`, and marks the areas that drag the window with `app-region: drag`
+and `env(safe-area-inset-top)`, reads the same area as `navigator.windowControlsOverlay.getTitlebarAreaRect()`
+(and hears `geometrychange` when a resize moves it), and marks the areas that drag the window with `app-region: drag`
 (`no-drag` keeps a control inside one clickable). Double-clicking a drag area zooms the window. These are the
 names the web's Window Controls Overlay uses:
 

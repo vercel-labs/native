@@ -135,12 +135,45 @@ export function decodedImageNow(path: string): number {
 const waiting: Map<number, Array<(ok: boolean) => void>> = new Map();
 
 /**
+ * Settles the callbacks already waiting on an image whose pixels have landed, in the order they
+ * asked: the poll's own delivery, for a host whose decode finished before the poll ran. False
+ * when the pixels aren't there yet. A background or mask image is drawn straight from its file,
+ * with no element to mark, so the whole page is painted once more for it.
+ */
+function settleWaiters(id: number): boolean {
+  if (hostImageReady(id) === 0) return false;
+  const list = waiting.get(id);
+  if (list === undefined) return true;
+  waiting.delete(id);
+  const ok = hostImageFailed(id) === 0;
+  for (const done of list) done(ok);
+  invalidatePaint();
+  return true;
+}
+
+/**
  * Calls `done` once the image's pixels are ready (true) or its decode failed (false). An image
  * whose decode is already over answers on a later turn of the loop, as a load does.
+ *
+ * The callbacks that asked before this one answer first, in the order they asked. An element's
+ * own load is one of them, and it is what makes the element drawable; decode() waits for the same
+ * picture, so resolving it ahead of that load would hand a page an image whose naturalWidth is 0
+ * and whose drawImage paints nothing, while the host already holds the pixels. They answer on a
+ * timer rather than here, so a load still never fires from inside the call that asked for it.
  */
 export function whenImageReady(id: number, done: (ok: boolean) => void): void {
-  if (id < 0 || hostImageReady(id) !== 0) {
-    const ok = id >= 0 && hostImageFailed(id) === 0;
+  if (id < 0) {
+    setTimeout(() => done(false), 0);
+    return;
+  }
+  if (hostImageReady(id) !== 0) {
+    const ok = hostImageFailed(id) === 0;
+    const list = waiting.get(id);
+    if (list !== undefined) {
+      waiting.delete(id);
+      for (const earlier of list) setTimeout(() => earlier(ok), 0);
+      invalidatePaint();
+    }
     setTimeout(() => done(ok), 0);
     return;
   }
@@ -152,17 +185,7 @@ export function whenImageReady(id: number, done: (ok: boolean) => void): void {
 /** Delivers the decodes that landed since the last call, and repaints for them. */
 export function pumpImages(): void {
   if (waiting.size === 0) return;
-  let landed = false;
-  for (const [id, list] of waiting) {
-    if (hostImageReady(id) === 0) continue;
-    waiting.delete(id);
-    landed = true;
-    const ok = hostImageFailed(id) === 0;
-    for (const done of list) done(ok);
-  }
-  // A background or mask image is drawn straight from its file, with no element to mark: the
-  // whole page is painted once more so the picture it now has appears.
-  if (landed) invalidatePaint();
+  for (const id of waiting.keys()) settleWaiters(id);
 }
 
 /** Whether an image is still decoding: a headless run paints only once none is. */

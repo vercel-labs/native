@@ -21,11 +21,13 @@ import { mount, onInput } from "fw";
 import { isDiv } from "./value";
 const callback = (el: HTMLDialogElement | null) => { if (el !== null) console.log(el.open); };
 mount(null, callback);
-onInput((event: InputEvent) => {
-  const field = event.target as HTMLInputElement;
-  field.value = "typed";
-  console.log(field.value);
-});
+const onInputCallback = (field: HTMLInputElement | null) => {
+  if (field !== null) {
+    field.value = "typed";
+    console.log(field.value);
+  }
+};
+onInput(onInputCallback);
 console.log("valued " + String(isDiv));
 `;
 
@@ -43,11 +45,11 @@ const FRAMEWORK = {
 export interface Marker { id: string }
 export type Ref<T> = ((el: T | null) => void) | null;
 export declare function mount(el: HTMLDialogElement | null, ref: Ref<HTMLDialogElement>): void;
-export declare function onInput(callback: (event: InputEvent) => void): void;
+export declare function onInput(callback: (field: HTMLInputElement | null) => void): void;
 `,
   "index.js": `
 export function mount(el, ref) { if (typeof ref === "function") ref(el); }
-export function onInput(callback) { document.addEventListener("input", callback); }
+export function onInput(callback) { void callback; }
 `,
 };
 

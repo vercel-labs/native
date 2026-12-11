@@ -66,7 +66,10 @@ function flowLines(el: Node): number {
 /** Whether a box holds a forced line break, which splits its text into runs of their own. */
 function hasBreak(el: Node): boolean {
   for (const k of boxKids(el)) {
-    if (!k.isTextNode && (k as Element).localName === "br") return true;
+    // A page can hold nodes that are neither text nor elements (a processing instruction, a
+    // doctype): only an element can be a <br>, and narrowing to Element on !isTextNode alone
+    // makes the check trip over those nodes at run time.
+    if (k.isElementNode && (k as Element).localName === "br") return true;
     if (hasBreak(k)) return true;
   }
   return false;
@@ -79,6 +82,48 @@ function clearClamp(n: Node): void {
   n.clampEllipsis = false;
   n.lN = 0;
   for (const k of boxKids(n)) clearClamp(k);
+}
+
+
+
+
+/** The static position of an inline-level out-of-flow box: where an empty inline box of the same
+ *  outer width would sit on the line at `y`. The line's range is the content edge narrowed by the
+ *  floats that reach it, and the box sits at the alignment point the container's resolved
+ *  text-align names in that range (left/right are physical; start/end follow direction; justify
+ *  lays out from the start). In a right-to-left line the inline start is the right edge, so the
+ *  box's left edge is the point less its width. */
+function absStaticX(el: Node, box: Node, ctx: FloatCtx, left: number, innerW: number, y: number): number {
+  const s = floatSlot(ctx, y, 1, left, innerW);
+  const x0 = s[0] > left ? s[0] - left : 0;
+  const x1 = s[1] < left + innerW ? s[1] - left : innerW;
+  const w = Math.max(0, Math.min(x1 - x0, absStaticWidth(box, innerW)));
+  const t = el.sv[P.P_TEXT_ALIGN];
+  const rtl = el.sv[P.P_DIRECTION] === P.DIR_RTL;
+  // start and end name the line's own sides: start is the left edge of a left-to-right line and
+  // the right edge of a right-to-left one, and end is the other way round. justify lays out from
+  // the start, as does the initial value.
+  const atEnd = t === P.T_END || t === (rtl ? P.T_LEFT : P.T_RIGHT);
+  // Where the zero-width empty box sits in the line's range, by the container's alignment.
+  let point: number;
+  if (t === P.T_CENTER) point = x0 + (x1 - x0) / 2;
+  else if (atEnd) point = rtl ? x0 : x1;
+  else point = rtl ? x1 : x0;
+  // A left-to-right line starts at the left edge, so the box begins there; a right-to-left one
+  // starts at the right edge, so its left edge is the point less the box's own width.
+  return rtl ? point - w : point;
+}
+
+/** The outer width an out-of-flow box's hypothetical inline box takes on the line, 0 when its
+ *  width is auto (the box is laid out later; the placement point is then the alignment point). */
+function absStaticWidth(box: Node, innerW: number): number {
+  const w = len(box, P.P_WIDTH, innerW);
+  if (Number.isNaN(w)) return 0;
+  // A border-box width already holds the padding and borders, so only the margins are added to
+  // it; a content-box one needs them too, and either way each counted exactly once.
+  // padH already carries the inline borders, so adding them again would count them twice.
+  const outer = box.sv[P.P_BOX_SIZING] === P.BS_BORDER ? w : w + padH(box, innerW);
+  return outer + marginH(box, innerW);
 }
 
 export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number, pt: number, flow?: Flow): number {
@@ -149,6 +194,34 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
   // The children that take part in the flow, counted once: a clamp only needs to know whether one
   // child holds the whole flow.
   const flowKids = entries.filter((e) => e.block !== null && !isFloat(e.block)).length;
+  // A margin-trim of the block axis takes the block margins of the first and last in-flow children
+  // out of use: those margins sit at this box's own block edges (css-box-4 §margin-trim). The loop
+  // below reads them as zero, so they neither make space nor collapse out through the edge, and it
+  // marks the children so the margins read back as zero.
+  const trim = el.sv[P.P_MARGIN_TRIM];
+  // This box's own trim of its block edges, and one inherited from the container whose edge this
+  // box's margin group sits against. The inherited one applies only while the edge is open: a
+  // border, padding or definite height ends the group that a trim follows (css-box-4 §margin-trim).
+  const trimsStart = (trim & (P.MT_BLOCK | P.MT_BLOCK_START)) !== 0 ||
+    (flow !== undefined && flow.trimStart && openTop);
+  const trimsEnd = (trim & (P.MT_BLOCK | P.MT_BLOCK_END)) !== 0 ||
+    (flow !== undefined && flow.trimEnd && openBottom);
+  // Which block child sits at each trimmed edge is only known as the flow is placed: a line box
+  // laid out before a child takes it off the box's block-start edge, and one laid out after it
+  // takes it off the block-end edge (css-box-4 §margin-trim; the block-in-inline cases trim a
+  // block only when no line box separates it from the edge). `contentSeen` and `contentAfter` are
+  // set by the runs below, at the point they lay out a line box.
+  let contentSeen = false;
+  let lastBlock: Node | null = null;
+  let contentAfter = false;
+  // Whether every block child so far collapsed through, with no line box between them: the
+  // margins that collapse through such children are one group at the block-start edge, so a trim
+  // there takes them all (css-box-4 §margin-trim; block-container-block-start-collapsed-margins).
+  let collapsedOnly = true;
+  // The children whose margins make up the group at the block-end edge, newest first: the last
+  // block child, and the self-collapsing children after it whose margins collapse into it. A trim
+  // of that edge drops the group, and the self-collapsing boxes move up with it.
+  let trail: Node[] = [];
   // The budget this box came in with: the runs below lend it the block children's spend, and it
   // is put back once the flow is placed.
   const clampIncoming = el.clampBudget;
@@ -159,8 +232,10 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
       // auto offsets to fall back on. A pending margin above it is real space in the flow, so
       // the box would have gone below it; a margin at the top edge escapes the box instead.
       const a = entry.abs;
-      a.staticX = pl;
       a.staticY = pt + y + (leading ? 0 : pendP + pendN);
+      // An inline-level box's static position is where an empty inline box would go: beside the
+      // floats that reach the line, not at the box's own content edge (CSS 2.1 9.4.2, 10.3.7).
+      a.staticX = a.wasInline ? pl + absStaticX(el, a, ctx, f.x, innerW, by + a.staticY) : pl;
       a.staticValid = true;
       continue;
     }
@@ -192,8 +267,8 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
       for (; j < entries.length; j++) {
         const e = entries[j];
         if (e.abs !== null) {
-          e.abs.staticX = pl;
           e.abs.staticY = pt + y + (leading ? 0 : pendP + pendN);
+          e.abs.staticX = e.abs.wasInline ? pl + absStaticX(el, e.abs, ctx, f.x, innerW, by + e.abs.staticY) : pl;
           e.abs.staticValid = true;
           continue;
         }
@@ -201,7 +276,8 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
           // A run of nothing but collapsible white space makes no line box; the boxes out of
           // flow in it still need their static position.
           if (isCollapsibleRun(e.pieces)) {
-            placeAbsOfBlankRun(e.pieces, pl, pt + y + (leading ? 0 : pendP + pendN));
+            const blankTop = pt + y + (leading ? 0 : pendP + pendN);
+            placeAbsOfBlankRun(e.pieces, pl, blankTop, (b) => absStaticX(el, b, ctx, f.x, innerW, by + blankTop));
             continue;
           }
           for (const p of e.pieces) pieces.push(p);
@@ -234,6 +310,11 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
       // DOM's rects, but it drew no line box, so it doesn't stop the margins from collapsing
       // through.
       if (next > top || hasLineFragment(el, before)) {
+        // A line box here means the next block child is not at the box's block-start edge, and
+        // the last one placed before it is not at the block-end edge either.
+        contentSeen = true;
+        contentAfter = true;
+        collapsedOnly = false;
         y = next;
         pendP = 0;
         pendN = 0;
@@ -323,9 +404,16 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
       y += th;
       continue;
     }
-    const mt = zeroIfNaN(len(c, P.P_MARGIN_TOP, innerW));
+    // A child at the box's block-start edge has its block-start margin taken out of use; one at
+    // the block-end edge is dealt with when the flow ends, once the last child is known.
+    const trimTop = trimsStart && (!contentSeen || collapsedOnly);
+    const mt = trimTop ? 0 : zeroIfNaN(len(c, P.P_MARGIN_TOP, innerW));
     const mb = zeroIfNaN(len(c, P.P_MARGIN_BOTTOM, innerW));
+    contentSeen = true;
+    lastBlock = c;
+    contentAfter = false;
     const startsBfc = isBfcRoot(c);
+    if (startsBfc) collapsedOnly = false;
     if (startsBfc && ctx.boxes.length > 0) {
       // A box with its own formatting context avoids the floats itself: it narrows into the
       // space beside them, and goes below them when there is none (CSS 2.1 9.5, 10.3.3).
@@ -458,7 +546,7 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
     const cx = pl + zeroIfNaN(len(c, P.P_MARGIN_LEFT, innerW)) + inlineStartBorder(c) +
       zeroIfNaN(len(c, P.P_PADDING_LEFT, innerW));
     const childFlow = startsBfc ? undefined
-      : new Flow(ctx, bx + cx, by + pt + top + blockStartBorder(c) + zeroIfNaN(len(c, P.P_PADDING_TOP, innerW)), mgP, mgN);
+      : new Flow(ctx, bx + cx, by + pt + top + blockStartBorder(c) + zeroIfNaN(len(c, P.P_PADDING_TOP, innerW)), mgP, mgN, trimTop, false);
     const boxesBefore = ctx.boxes.length;
     // A button's box is as wide as its content, even as a block-level box.
     const shrink = shrinksToFit(c);
@@ -477,11 +565,14 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
     const aboveN = pendN;
     if (c.collapsesThrough) {
       // Its margins collapse through it: it takes no space, and the margins around it stay
-      // adjoining.
-      const mbP = Math.max(0, mb, c.escBotP);
-      const mbN = Math.min(0, mb, c.escBotN);
+      // adjoining. A trim of the block-start edge takes the whole group, the block-end margin a
+      // self-collapsing child would leave there included.
+      const mbP = trimTop ? 0 : Math.max(0, mb, c.escBotP);
+      const mbN = trimTop ? 0 : Math.min(0, mb, c.escBotN);
       if (mbP > pendP) pendP = mbP;
       if (mbN < pendN) pendN = mbN;
+      // Its position is inside the group waiting at the edge, so a trim of that edge moves it.
+      if (trimsEnd) trail.push(c);
       // Its top border edge sits after the margin above it, as if it had a bottom border;
       // when nothing is above it inside this box, it sits at the box's top edge instead.
       // Clearance still moves it below the floats it clears, and takes real room there: what
@@ -534,6 +625,7 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
       continue;
     }
     allThrough = false;
+    collapsedOnly = false;
     // clear moves the child's top border edge below the floats it clears, and its top margin
     // no longer escapes this box's top edge.
     let top2 = 0;
@@ -573,7 +665,7 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
       c.escTopN = 0;
       while (ctx.boxes.length > boxesBefore) ctx.boxes.pop();
       const again = new Flow(ctx, bx + cx, by + pt + top + blockStartBorder(c) +
-        zeroIfNaN(len(c, P.P_PADDING_TOP, innerW)), mtP, mtN);
+        zeroIfNaN(len(c, P.P_PADDING_TOP, innerW)), mtP, mtN, trimTop, false);
       layoutBox(c, innerW, innerH, NaN, NaN, shrink, undefined, again);
     }
     top = top2;
@@ -614,10 +706,30 @@ export function layoutBlock(el: Node, innerW: number, innerH: number, pl: number
     // The margin below the child, collapsed with whatever escapes its own bottom edge.
     pendP = Math.max(0, mb, c.escBotP);
     pendN = Math.min(0, mb, c.escBotN);
+    if (trimsEnd) {
+      if (c.collapsesThrough) trail.push(c);
+      else trail = [c];
+    }
   }
   // The runs above lent the container's budget to the block children's spend; the box leaves
   // with the budget it came in with.
   el.clampBudget = clampIncoming;
+  // A margin-trim of the block-end edge takes the margin group waiting at that edge out of use:
+  // it is the last child's own margin plus whatever collapsed through to it.
+  if (trimsEnd && lastBlock !== null && !contentAfter) {
+    const drop = pendP + pendN;
+    if (drop !== 0) {
+      // A self-collapsing child was placed inside the group: with the group trimmed it sits at
+      // the box's block-end edge, so it moves up with the margin that was taken out of use.
+      for (const t of trail) {
+        if (!t.collapsesThrough) continue;
+        t.y -= drop;
+        place(t);
+      }
+    }
+    pendP = 0;
+    pendN = 0;
+  }
   if (leading) {
     // Everything collapsed through, so the margin is at both edges of this box at once: it
     // escapes upward, and downward too when nothing separates it from the bottom edge.
