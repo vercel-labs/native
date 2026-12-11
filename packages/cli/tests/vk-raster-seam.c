@@ -441,6 +441,36 @@ int main(void) {
     }
   }
 
+  // An upload bigger than the staging ring still lands: shrink the ring for a second backend
+  // (NATIVE_VK_TEST_UPLOAD_BYTES) and push a 64x64 picture through it.
+  {
+    setenv("NATIVE_VK_TEST_UPLOAD_BYTES", "4096", 1);
+    CompBackend *small = comp_vulkan_backend(64, 64, NULL, 0);
+    unsetenv("NATIVE_VK_TEST_UPLOAD_BYTES");
+    check("a backend with a tiny staging ring is created", small != NULL);
+    if (small != NULL) {
+      int tex = small->vt->tex_create(small, 64, 64);
+      check("a texture for the oversize upload is created", tex >= 0);
+      if (tex >= 0) {
+        unsigned char *pic = (unsigned char *)malloc(64 * 64 * 4u);
+        if (pic != NULL) {
+          for (int i = 0; i < 64 * 64; i++) {
+            pic[i * 4 + 0] = 0; pic[i * 4 + 1] = 220; pic[i * 4 + 2] = 40; pic[i * 4 + 3] = 255;
+          }
+        }
+        if (pic != NULL) small->vt->tex_upload(small, tex, (CompRect){0, 0, 64, 64}, pic, 64 * 4);
+        unsigned char out[64 * 64 * 4];
+        int got = pic != NULL &&
+                  small->vt->readback(small, tex, (CompRect){0, 0, 64, 64}, out, 64 * 4);
+        const unsigned char *centre = out + ((size_t)32 * 64 + 32) * 4u;
+        check("an upload larger than the staging ring still lands",
+              got && centre[0] == 0 && centre[1] == 220 && centre[2] == 40 && centre[3] == 255);
+        free(pic);
+      }
+      small->vt->destroy(small);
+    }
+  }
+
   gpu_scene_destroy(&scene);
   gpu_vulkan_destroy(dev);
   backend->vt->destroy(backend);

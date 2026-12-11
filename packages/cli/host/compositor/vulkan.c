@@ -822,8 +822,23 @@ static void vk_tex_upload(CompBackend *backend, int tex, CompRect dst,
   int y1 = dst.y + dst.h > t->h ? t->h : dst.y + dst.h;
   if (x1 <= x0 || y1 <= y0) return;
   size_t bytes = (size_t)(x1 - x0) * (size_t)(y1 - y0) * 4u;
-  if (bytes > b->upload_size) return; // a bigger upload is a later packet's growing ring
+  // An upload that outgrows the shared staging ring gets a buffer of its own: returning early
+  // would leave the texture cleared (or, before it was cleared, uninitialized) while the caller
+  // believed its pixels had landed.
+  VkBuffer stage_buf = b->upload_buf;
+  VkDeviceMemory stage_mem = VK_NULL_HANDLE;
+  size_t stage_off = 0;
+  int dedicated = bytes > b->upload_size;
   unsigned char *out = (unsigned char *)b->upload_ptr;
+  if (dedicated) {
+    void *map = NULL;
+    if (!create_buffer(b, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &map, &stage_buf, &stage_mem,
+                       &stage_off)) {
+      return;
+    }
+    stage_off = 0;
+    out = (unsigned char *)map;
+  }
   for (int y = y0; y < y1; y++) {
     const unsigned char *src = pixels + (size_t)(y - dst.y) * (size_t)stride + (size_t)(x0 - dst.x) * 4u;
     unsigned char *row = out + (size_t)(y - y0) * (size_t)(x1 - x0) * 4u;
@@ -853,12 +868,17 @@ static void vk_tex_upload(CompBackend *backend, int tex, CompRect dst,
   region.imageExtent.width = (uint32_t)(x1 - x0);
   region.imageExtent.height = (uint32_t)(y1 - y0);
   region.imageExtent.depth = 1;
-  b->CmdCopyBufferToImage(b->upload_cmd, b->upload_buf, t->image,
+  b->CmdCopyBufferToImage(b->upload_cmd, stage_buf, t->image,
                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
   image_barrier(b, b->upload_cmd, t->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
   b->EndCommandBuffer(b->upload_cmd);
   submit_and_wait(b, b->upload_cmd);
+  if (dedicated) {
+    b->UnmapMemory(b->dev, stage_mem);
+    b->FreeMemory(b->dev, stage_mem, NULL);
+    b->DestroyBuffer(b->dev, stage_buf, NULL);
+  }
   t->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 }
 
@@ -1547,9 +1567,15 @@ static int create_frame_resources(VkBackend *b) {
   size_t off = 0;
   if (!create_buffer(b, VK_FRAME_BYTES, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &b->frame_ptr,
                      &b->frame_buf, &b->frame_mem, &off)) return 0;
-  if (!create_buffer(b, VK_UPLOAD_BYTES, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &b->upload_ptr,
+  size_t upload_bytes = VK_UPLOAD_BYTES;
+  const char *small = getenv("NATIVE_VK_TEST_UPLOAD_BYTES");
+  if (small != NULL) {
+    long v = strtol(small, NULL, 10);
+    if (v >= 1024 && v < (long)upload_bytes) upload_bytes = (size_t)v;
+  }
+  if (!create_buffer(b, upload_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &b->upload_ptr,
                      &b->upload_buf, &b->upload_mem, &off)) return 0;
-  b->upload_size = VK_UPLOAD_BYTES;
+  b->upload_size = upload_bytes;
   VkCommandPoolCreateInfo ci = {0};
   ci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
   ci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
