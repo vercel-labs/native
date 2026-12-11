@@ -20,6 +20,7 @@
 #include <d3d11on12.h>
 
 #include <cmath>
+#include <float.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -27,6 +28,7 @@
 
 #include "gpu_types.h"
 #include "gpu_d3d12.h"
+#include "shader_manifest_d3d12.h"
 
 // MinGW-w64's d3d12.h describes the COM methods that return a struct by value (the descriptor
 // handles) one way unless this is defined, while the device implements MSVC's hidden-pointer
@@ -57,12 +59,33 @@ typedef struct {
   PFN_D3D12_SERIALIZE_ROOT_SIGNATURE serialize_root_signature;
 } D3D12Api;
 
-/** One frame in flight: its own allocator, command list and the fence value its encoder signalled. */
+/** One frame in flight: its own allocator, command list and the fence value its encoder signalled,
+ *  plus the persistently mapped upload ring the frame's tables and primitives are packed into. */
 typedef struct {
   ID3D12CommandAllocator *allocator;
   ID3D12GraphicsCommandList *list;
   uint64_t fence_value;
+  ID3D12Resource *ring;
+  unsigned char *ring_mapped;
+  size_t ring_size;
+  size_t ring_used;
+  D3D12_GPU_VIRTUAL_ADDRESS ring_gpu;
+  /** Whether a draw has packed an address into the ring; a grow after that would invalidate it. */
+  int ring_frozen;
 } GpuFrameSlot;
+
+/** A BGRA8 sampled texture and the shader-visible descriptor that names it. */
+typedef struct {
+  ID3D12Resource *texture;
+  /** The index of the two descriptors (the texture and the white texel) it owns. */
+  int table_pair;
+  int w, h;
+  int used;
+} GpuTexture;
+
+#define GPU_D3D12_TEXTURES 256
+/** Two descriptors per texture, plus pair 0 for the white texel. */
+#define GPU_D3D12_TEXTURE_PAIRS (GPU_D3D12_TEXTURES + 1)
 
 /** An offscreen colour target, and the readback staging buffer of the last size it needed. */
 typedef struct {
@@ -109,6 +132,27 @@ static ID3D12DescriptorHeap *g_off_rtv_heap = NULL;
 static D3D12_CPU_DESCRIPTOR_HANDLE g_off_rtv_start;
 static UINT g_off_rtv_size = 0;
 static GpuOffscreen g_offscreens[GPU_D3D12_OFFSCREENS];
+
+// The render pipelines and the views they bind. Everything here is made on the first draw, so a
+// device used only for its swap chain pays nothing for it.
+static ID3D12RootSignature *g_root_signature = NULL;
+// The shader-visible heap holds one two-descriptor table per texture: the texture at tex0 and
+// the white texel at tex1. A draw points the root table straight at its texture's pair; nothing
+// is copied, so no CopyDescriptorsSimple source-heap restriction applies.
+static ID3D12DescriptorHeap *g_srv_heap = NULL;
+static D3D12_CPU_DESCRIPTOR_HANDLE g_srv_start;
+static D3D12_GPU_DESCRIPTOR_HANDLE g_srv_gpu_start;
+static UINT g_srv_size = 0;
+/** Pairs allocated; pair 0 is the white pair. A destroyed texture returns its pair here. */
+static UINT g_pair_used = 0;
+static UINT g_pair_free[GPU_D3D12_TEXTURE_PAIRS];
+static UINT g_pair_free_count = 0;
+static ID3D12PipelineState *g_pipelines[NATIVE_D3D12_PIPELINE_COUNT];
+static GpuTexture g_textures[GPU_D3D12_TEXTURES];
+static ID3D12Resource *g_white_texture = NULL;
+static int g_pso_created = 0;
+static int g_pso_cache_used = 0;
+static int g_pipeline_state_failed = 0;
 
 static ID3D11Device *g_d3d11_device = NULL;
 static ID3D11DeviceContext *g_d3d11_context = NULL;
@@ -310,6 +354,54 @@ static void attach_info_queue(void) {
 // ---------------------------------------------------------------------------
 // Queue, fence, frame slots and the offscreen target heap
 
+/** Makes a slot's persistently mapped upload ring. The memory stays mapped for the slot's whole
+ *  life; a frame packs its tables and primitives into it at 256-byte-aligned offsets. */
+static int create_ring(GpuFrameSlot *slot, size_t bytes) {
+  D3D12_HEAP_PROPERTIES heap;
+  memset(&heap, 0, sizeof(heap));
+  heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+  D3D12_RESOURCE_DESC desc;
+  memset(&desc, 0, sizeof(desc));
+  desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  desc.Width = (UINT64)bytes;
+  desc.Height = 1;
+  desc.DepthOrArraySize = 1;
+  desc.MipLevels = 1;
+  desc.Format = DXGI_FORMAT_UNKNOWN;
+  desc.SampleDesc.Count = 1;
+  desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  ID3D12Resource *ring = NULL;
+  if (FAILED(g_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                               D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+                                               IID_PPV_ARGS(&ring)))) {
+    return 0;
+  }
+  unsigned char *mapped = NULL;
+  D3D12_RANGE read_range;
+  read_range.Begin = 0;
+  read_range.End = 0;
+  if (FAILED(ring->Map(0, &read_range, (void **)&mapped))) {
+    ring->Release();
+    return 0;
+  }
+  slot->ring = ring;
+  slot->ring_mapped = mapped;
+  slot->ring_size = bytes;
+  slot->ring_used = 0;
+  slot->ring_gpu = ring->GetGPUVirtualAddress();
+  return 1;
+}
+
+static void destroy_ring(GpuFrameSlot *slot) {
+  if (slot->ring_mapped != NULL) slot->ring->Unmap(0, NULL);
+  if (slot->ring != NULL) slot->ring->Release();
+  slot->ring = NULL;
+  slot->ring_mapped = NULL;
+  slot->ring_size = 0;
+  slot->ring_used = 0;
+  slot->ring_gpu = 0;
+}
+
 static int make_frame_state(void) {
   D3D12_COMMAND_QUEUE_DESC queue_desc;
   memset(&queue_desc, 0, sizeof(queue_desc));
@@ -334,6 +426,7 @@ static int make_frame_state(void) {
     // A new list is recording; close it so the first Reset starts a frame cleanly.
     if (FAILED(slot->list->Close())) return 0;
     slot->fence_value = 0;
+    if (!create_ring(slot, GPU_RING_INITIAL_BYTES)) return 0;
   }
 
   if (FAILED(g_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -358,6 +451,7 @@ static int make_frame_state(void) {
 
 static void free_frame_state(void) {
   for (int i = 0; i < D3D12_FRAME_SLOTS; i++) {
+    destroy_ring(&g_slots[i]);
     if (g_slots[i].list != NULL) g_slots[i].list->Release();
     if (g_slots[i].allocator != NULL) g_slots[i].allocator->Release();
     g_slots[i].list = NULL;
@@ -704,6 +798,8 @@ int gpu_d3d12_begin(int target, int w, int h) {
                D3D12_RESOURCE_STATE_RENDER_TARGET);
   slot->list->OMSetRenderTargets(1, &rtv, FALSE, NULL);
 
+  slot->ring_used = 0;
+  slot->ring_frozen = 0;
   g_frame_slot = index;
   g_frame_target = target;
   g_frame_w = w;
@@ -892,6 +988,640 @@ int gpu_d3d12_readback(int target, unsigned char *out, int stride) {
 }
 
 // ---------------------------------------------------------------------------
+// The render pipelines: root signature, upload ring, lazy PSOs and the pipeline library
+
+/** Releases every object the draw path holds. The device is idle when this runs. */
+static void pipeline_state_release(void) {
+  for (size_t i = 0; i < NATIVE_D3D12_PIPELINE_COUNT; i++) {
+    if (g_pipelines[i] != NULL) g_pipelines[i]->Release();
+    g_pipelines[i] = NULL;
+  }
+  for (int i = 0; i < GPU_D3D12_TEXTURES; i++) {
+    if (g_textures[i].texture != NULL) g_textures[i].texture->Release();
+    memset(&g_textures[i], 0, sizeof(g_textures[i]));
+  }
+  if (g_white_texture != NULL) g_white_texture->Release();
+  g_white_texture = NULL;
+  if (g_root_signature != NULL) g_root_signature->Release();
+  g_root_signature = NULL;
+  if (g_srv_heap != NULL) g_srv_heap->Release();
+  g_srv_heap = NULL;
+  g_pair_used = 0;
+  g_pair_free_count = 0;
+  g_pipeline_state_failed = 0;
+}
+
+/** The 13-DWORD root signature every pipeline shares: the view constants, the four buffer views
+ *  and one two-descriptor table for the textures, with two static clamp samplers. */
+static int make_root_signature(void) {
+  D3D12_ROOT_PARAMETER params[6];
+  memset(params, 0, sizeof(params));
+  params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+  params[0].Constants.ShaderRegister = 3;
+  params[0].Constants.RegisterSpace = 0;
+  params[0].Constants.Num32BitValues = 4;  // ViewPush: view width, height, pad, pad
+  params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+  static const UINT kBufferRegisters[4] = {0, 1, 2, 4};
+  for (int i = 0; i < 4; i++) {
+    params[1 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    params[1 + i].Descriptor.ShaderRegister = kBufferRegisters[i];
+    params[1 + i].Descriptor.RegisterSpace = 0;
+    params[1 + i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+  }
+  D3D12_DESCRIPTOR_RANGE texture_range;
+  memset(&texture_range, 0, sizeof(texture_range));
+  texture_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+  texture_range.NumDescriptors = 2;
+  texture_range.BaseShaderRegister = 0;
+  texture_range.RegisterSpace = 1;
+  texture_range.OffsetInDescriptorsFromTableStart = 0;
+  params[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+  params[5].DescriptorTable.NumDescriptorRanges = 1;
+  params[5].DescriptorTable.pDescriptorRanges = &texture_range;
+  params[5].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+  D3D12_STATIC_SAMPLER_DESC samplers[2];
+  memset(samplers, 0, sizeof(samplers));
+  samplers[0].Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+  samplers[0].AddressU = samplers[0].AddressV = samplers[0].AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+  samplers[0].MaxAnisotropy = 1;
+  samplers[0].ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+  samplers[0].MaxLOD = FLT_MAX;
+  samplers[0].ShaderRegister = 0;
+  samplers[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+  samplers[1] = samplers[0];
+  samplers[1].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+  samplers[1].ShaderRegister = 1;
+
+  D3D12_ROOT_SIGNATURE_DESC desc;
+  memset(&desc, 0, sizeof(desc));
+  desc.NumParameters = 6;
+  desc.pParameters = params;
+  desc.NumStaticSamplers = 2;
+  desc.pStaticSamplers = samplers;
+  desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+  void *blob = NULL;
+  void *errors = NULL;
+  if (!gpu_d3d12_serialize_root_signature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) {
+    if (errors != NULL) ((ID3DBlob *)errors)->Release();
+    return 0;
+  }
+  if (errors != NULL) ((ID3DBlob *)errors)->Release();
+  ID3DBlob *signature = (ID3DBlob *)blob;
+  HRESULT hr = g_device->CreateRootSignature(0, signature->GetBufferPointer(),
+                                             signature->GetBufferSize(),
+                                             IID_PPV_ARGS(&g_root_signature));
+  signature->Release();
+  return SUCCEEDED(hr) && g_root_signature != NULL;
+}
+
+/** Uploads premultiplied RGBA8 rows into a new BGRA8 texture and leaves it sampled. Runs on the
+ *  copy list, which the caller has serialized against the frame queue. */
+static ID3D12Resource *upload_texture_resource(int w, int h, const unsigned char *pixels,
+                                               int stride) {
+  D3D12_HEAP_PROPERTIES heap;
+  memset(&heap, 0, sizeof(heap));
+  heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+  D3D12_RESOURCE_DESC desc;
+  memset(&desc, 0, sizeof(desc));
+  desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  desc.Width = (UINT64)w;
+  desc.Height = (UINT)h;
+  desc.DepthOrArraySize = 1;
+  desc.MipLevels = 1;
+  desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  desc.SampleDesc.Count = 1;
+  desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+  ID3D12Resource *texture = NULL;
+  if (FAILED(g_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                               D3D12_RESOURCE_STATE_COPY_DEST, NULL,
+                                               IID_PPV_ARGS(&texture)))) {
+    return NULL;
+  }
+  size_t row_pitch = ((size_t)w * 4u + 255u) & ~(size_t)255u;
+  size_t upload_bytes = row_pitch * (size_t)h;
+  D3D12_HEAP_PROPERTIES upload_heap;
+  memset(&upload_heap, 0, sizeof(upload_heap));
+  upload_heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+  D3D12_RESOURCE_DESC upload_desc;
+  memset(&upload_desc, 0, sizeof(upload_desc));
+  upload_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  upload_desc.Width = (UINT64)upload_bytes;
+  upload_desc.Height = 1;
+  upload_desc.DepthOrArraySize = 1;
+  upload_desc.MipLevels = 1;
+  upload_desc.Format = DXGI_FORMAT_UNKNOWN;
+  upload_desc.SampleDesc.Count = 1;
+  upload_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  ID3D12Resource *upload = NULL;
+  if (FAILED(g_device->CreateCommittedResource(&upload_heap, D3D12_HEAP_FLAG_NONE, &upload_desc,
+                                               D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+                                               IID_PPV_ARGS(&upload)))) {
+    texture->Release();
+    return NULL;
+  }
+  unsigned char *mapped = NULL;
+  D3D12_RANGE read_range;
+  read_range.Begin = 0;
+  read_range.End = 0;
+  if (FAILED(upload->Map(0, &read_range, (void **)&mapped)) || mapped == NULL) {
+    upload->Release();
+    texture->Release();
+    return NULL;
+  }
+  for (int y = 0; y < h; y++) {
+    const unsigned char *source = pixels + (size_t)y * (size_t)stride;
+    unsigned char *destination = mapped + (size_t)y * row_pitch;
+    for (int x = 0; x < w; x++) {
+      // Premultiplied RGBA to the BGRA the texture holds.
+      destination[x * 4 + 0] = source[x * 4 + 2];
+      destination[x * 4 + 1] = source[x * 4 + 1];
+      destination[x * 4 + 2] = source[x * 4 + 0];
+      destination[x * 4 + 3] = source[x * 4 + 3];
+    }
+    memset(destination + (size_t)w * 4u, 0, row_pitch - (size_t)w * 4u);
+  }
+  D3D12_RANGE written;
+  written.Begin = 0;
+  written.End = 0;
+  upload->Unmap(0, &written);
+
+  if (!wait_for_fence(g_copy_fence_value)) {
+    upload->Release();
+    texture->Release();
+    return NULL;
+  }
+  HRESULT hr = g_copy_allocator->Reset();
+  if (SUCCEEDED(hr)) hr = g_copy_list->Reset(g_copy_allocator, NULL);
+  if (SUCCEEDED(hr)) {
+    D3D12_TEXTURE_COPY_LOCATION src;
+    memset(&src, 0, sizeof(src));
+    src.pResource = upload;
+    src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    src.PlacedFootprint.Offset = 0;
+    src.PlacedFootprint.Footprint.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    src.PlacedFootprint.Footprint.Width = (UINT)w;
+    src.PlacedFootprint.Footprint.Height = (UINT)h;
+    src.PlacedFootprint.Footprint.Depth = 1;
+    src.PlacedFootprint.Footprint.RowPitch = (UINT)row_pitch;
+    D3D12_TEXTURE_COPY_LOCATION dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.pResource = texture;
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    dst.SubresourceIndex = 0;
+    g_copy_list->CopyTextureRegion(&dst, 0, 0, 0, &src, NULL);
+    D3D12_RESOURCE_BARRIER barrier;
+    memset(&barrier, 0, sizeof(barrier));
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition.pResource = texture;
+    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    g_copy_list->ResourceBarrier(1, &barrier);
+    hr = g_copy_list->Close();
+  }
+  if (SUCCEEDED(hr)) {
+    ID3D12CommandList *lists[1] = {(ID3D12CommandList *)g_copy_list};
+    g_queue->ExecuteCommandLists(1, lists);
+    g_fence_value++;
+    hr = g_queue->Signal(g_fence, g_fence_value);
+    if (SUCCEEDED(hr)) {
+      g_copy_fence_value = g_fence_value;
+      wait_for_fence(g_copy_fence_value);
+    }
+  }
+  upload->Release();
+  if (FAILED(hr)) {
+    texture->Release();
+    return NULL;
+  }
+  return texture;
+}
+
+static D3D12_CPU_DESCRIPTOR_HANDLE descriptor_cpu(UINT index) {
+  D3D12_CPU_DESCRIPTOR_HANDLE handle = g_srv_start;
+  handle.ptr += (SIZE_T)index * (SIZE_T)g_srv_size;
+  return handle;
+}
+
+static D3D12_GPU_DESCRIPTOR_HANDLE descriptor_gpu(UINT index) {
+  D3D12_GPU_DESCRIPTOR_HANDLE handle = g_srv_gpu_start;
+  handle.ptr += (UINT64)index * (UINT64)g_srv_size;
+  return handle;
+}
+
+static int make_white_texture(void) {
+  static const unsigned char white[4] = {255, 255, 255, 255};
+  g_white_texture = upload_texture_resource(1, 1, white, 4);
+  if (g_white_texture == NULL) return 0;
+  D3D12_SHADER_RESOURCE_VIEW_DESC srv;
+  memset(&srv, 0, sizeof(srv));
+  srv.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+  srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+  srv.Texture2D.MipLevels = 1;
+  // Pair 0 is white in both slots, for quads and for a texture that has no valid id.
+  g_device->CreateShaderResourceView(g_white_texture, &srv, descriptor_cpu(0));
+  g_device->CreateShaderResourceView(g_white_texture, &srv, descriptor_cpu(1));
+  g_pair_used = 1;
+  return 1;
+}
+
+/** The file a pipeline's cached driver blob is saved to: one per adapter, shader set and
+ *  pipeline. */
+static void pipeline_cache_path(const char *name, char *out, size_t capacity) {
+  out[0] = 0;
+  const char *local = getenv("LOCALAPPDATA");
+  if (local == NULL || local[0] == 0) return;
+  uint64_t hash = 14695981039346656037ull;
+  const unsigned char *bytes;
+  size_t len;
+#define FNV_BYTES(data, size)                                       \
+  do {                                                              \
+    bytes = (const unsigned char *)(data);                          \
+    len = (size);                                                   \
+    while (len-- > 0) {                                             \
+      hash ^= *bytes++;                                             \
+      hash *= 1099511628211ull;                                     \
+    }                                                               \
+  } while (0)
+  DXGI_ADAPTER_DESC adapter;
+  if (g_adapter != NULL && SUCCEEDED(g_adapter->GetDesc(&adapter))) {
+    FNV_BYTES(&adapter.AdapterLuid, sizeof(adapter.AdapterLuid));
+    FNV_BYTES(&adapter.VendorId, sizeof(adapter.VendorId));
+    FNV_BYTES(&adapter.DeviceId, sizeof(adapter.DeviceId));
+    FNV_BYTES(&adapter.SubSysId, sizeof(adapter.SubSysId));
+    FNV_BYTES(&adapter.Revision, sizeof(adapter.Revision));
+  }
+  for (size_t i = 0; i < NATIVE_D3D12_PIPELINE_COUNT; i++) {
+    FNV_BYTES(kNativeD3D12Pipelines[i].vertex, kNativeD3D12Pipelines[i].vertex_len);
+    FNV_BYTES(kNativeD3D12Pipelines[i].fragment, kNativeD3D12Pipelines[i].fragment_len);
+  }
+  FNV_BYTES(name, strlen(name));
+#undef FNV_BYTES
+  snprintf(out, capacity, "%s\\native\\pso-%s-%016llx.bin", local, name,
+           (unsigned long long)hash);
+}
+
+/** Fills the state a manifest pipeline draws with. */
+static void fill_pipeline_desc(int index, D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc) {
+  const NativeD3D12Pipeline *pipeline = &kNativeD3D12Pipelines[index];
+  memset(desc, 0, sizeof(*desc));
+  desc->pRootSignature = g_root_signature;
+  desc->VS.pShaderBytecode = pipeline->vertex;
+  desc->VS.BytecodeLength = pipeline->vertex_len;
+  desc->PS.pShaderBytecode = pipeline->fragment;
+  desc->PS.BytecodeLength = pipeline->fragment_len;
+  desc->BlendState.RenderTarget[0].BlendEnable = pipeline->blend == NATIVE_D3D12_BLEND_PREMULTIPLIED;
+  desc->BlendState.RenderTarget[0].SrcBlend = D3D12_BLEND_ONE;
+  desc->BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+  desc->BlendState.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
+  desc->BlendState.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
+  desc->BlendState.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+  desc->BlendState.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+  desc->BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+  desc->RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+  desc->RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+  desc->RasterizerState.FrontCounterClockwise = FALSE;
+  desc->RasterizerState.DepthBias = D3D12_DEFAULT_DEPTH_BIAS;
+  desc->RasterizerState.DepthBiasClamp = D3D12_DEFAULT_DEPTH_BIAS_CLAMP;
+  desc->RasterizerState.SlopeScaledDepthBias = D3D12_DEFAULT_SLOPE_SCALED_DEPTH_BIAS;
+  desc->RasterizerState.DepthClipEnable = TRUE;
+  desc->RasterizerState.MultisampleEnable = FALSE;
+  desc->RasterizerState.AntialiasedLineEnable = FALSE;
+  desc->RasterizerState.ForcedSampleCount = 0;
+  desc->RasterizerState.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
+  desc->DepthStencilState.DepthEnable = FALSE;
+  desc->DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+  desc->DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+  desc->DepthStencilState.StencilEnable = FALSE;
+  desc->InputLayout.pInputElementDescs = NULL;
+  desc->InputLayout.NumElements = 0;
+  desc->PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+  desc->NumRenderTargets = 1;
+  switch (pipeline->format) {
+    case NATIVE_D3D12_RGBA8: desc->RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM; break;
+    case NATIVE_D3D12_R8: desc->RTVFormats[0] = DXGI_FORMAT_R8_UNORM; break;
+    case NATIVE_D3D12_BGRA8:
+    default: desc->RTVFormats[0] = DXGI_FORMAT_B8G8R8A8_UNORM; break;
+  }
+  desc->SampleDesc.Count = 1;
+  desc->SampleMask = UINT_MAX;
+}
+
+/** Creates a pipeline on first use, handing the driver the cached blob from the previous process
+ *  when there is one. The driver's cached PSO blob is what a warm launch skips recompiling with;
+ *  ID3D12PipelineLibrary was tried first but its serialized library crashes the device on the
+ *  NVIDIA L4 driver when a second pipeline is loaded, so the per-pipeline blob is the cache. */
+static int create_pipeline_state(int index, D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc) {
+  char path[MAX_PATH];
+  pipeline_cache_path(kNativeD3D12Pipelines[index].name, path, sizeof(path));
+  unsigned char *cached = NULL;
+  size_t cached_size = 0;
+  if (path[0] != 0) {
+    FILE *file = fopen(path, "rb");
+    if (file != NULL) {
+      fseek(file, 0, SEEK_END);
+      long size = ftell(file);
+      rewind(file);
+      if (size > 0) {
+        cached = (unsigned char *)malloc((size_t)size);
+        if (cached != NULL && fread(cached, 1, (size_t)size, file) != (size_t)size) {
+          free(cached);
+          cached = NULL;
+        }
+        cached_size = (size_t)size;
+      }
+      fclose(file);
+    }
+  }
+  D3D12_GRAPHICS_PIPELINE_STATE_DESC local = *desc;
+  if (cached != NULL) {
+    local.CachedPSO.pCachedBlob = cached;
+    local.CachedPSO.CachedBlobSizeInBytes = cached_size;
+  }
+  ID3D12PipelineState *pso = NULL;
+  HRESULT hr = g_device->CreateGraphicsPipelineState(&local, IID_PPV_ARGS(&pso));
+  if (SUCCEEDED(hr) && cached != NULL) g_pso_cache_used++;
+  if (FAILED(hr) && cached != NULL) {
+    // A blob from another driver or shader set cannot be used; make the pipeline without it.
+    local.CachedPSO.pCachedBlob = NULL;
+    local.CachedPSO.CachedBlobSizeInBytes = 0;
+    hr = g_device->CreateGraphicsPipelineState(&local, IID_PPV_ARGS(&pso));
+  }
+  free(cached);
+  if (FAILED(hr) || pso == NULL) return 0;
+  g_pso_created++;
+  g_pipelines[index] = pso;
+  if (path[0] != 0) {
+    ID3DBlob *blob = NULL;
+    if (SUCCEEDED(pso->GetCachedBlob(&blob)) && blob != NULL) {
+      SIZE_T size = blob->GetBufferSize();
+      if (size > 0) {
+        char directory[MAX_PATH];
+        snprintf(directory, sizeof(directory), "%s\\native", getenv("LOCALAPPDATA"));
+        CreateDirectoryA(directory, NULL);
+        FILE *file = fopen(path, "wb");
+        if (file != NULL) {
+          fwrite(blob->GetBufferPointer(), 1, size, file);
+          fclose(file);
+        }
+      }
+      blob->Release();
+    }
+  }
+  return 1;
+}
+
+static int ensure_pipeline_state(void) {
+  if (g_root_signature != NULL) return 1;
+  if (g_pipeline_state_failed || g_device == NULL) return 0;
+  D3D12_DESCRIPTOR_HEAP_DESC heap;
+  memset(&heap, 0, sizeof(heap));
+  heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+  // Two descriptors per texture, and the heap is shader-visible: the views are created into it
+  // directly, so it is never the source of a descriptor copy.
+  heap.NumDescriptors = GPU_D3D12_TEXTURE_PAIRS * 2;
+  heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+  if (FAILED(g_device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&g_srv_heap)))) {
+    g_pipeline_state_failed = 1;
+    return 0;
+  }
+  g_srv_start = g_srv_heap->GetCPUDescriptorHandleForHeapStart();
+  g_srv_gpu_start = g_srv_heap->GetGPUDescriptorHandleForHeapStart();
+  g_srv_size = g_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+  if (!make_root_signature()) {
+    g_pipeline_state_failed = 1;
+    return 0;
+  }
+  if (!make_white_texture()) {
+    g_pipeline_state_failed = 1;
+    return 0;
+  }
+  return 1;
+}
+
+int gpu_d3d12_texture_create(int w, int h, const unsigned char *pixels, int stride) {
+  if (w <= 0 || h <= 0 || pixels == NULL || stride < w * 4) return -1;
+  if (!gpu_d3d12_init() || g_in_frame) return -1;
+  if (!ensure_pipeline_state()) return -1;
+  int id = -1;
+  for (int i = 0; i < GPU_D3D12_TEXTURES; i++) {
+    if (!g_textures[i].used) {
+      id = i;
+      break;
+    }
+  }
+  if (id < 0) return -1;
+  // A destroyed texture's descriptor pair is reused before the heap grows; pair 0 is white.
+  int pair = -1;
+  if (g_pair_free_count > 0) {
+    pair = (int)g_pair_free[--g_pair_free_count];
+  } else if (g_pair_used < GPU_D3D12_TEXTURE_PAIRS) {
+    pair = (int)g_pair_used++;
+  }
+  if (pair < 0) return -1;
+  ID3D12Resource *texture = upload_texture_resource(w, h, pixels, stride);
+  if (texture == NULL) {
+    if (g_pair_free_count < GPU_D3D12_TEXTURE_PAIRS) g_pair_free[g_pair_free_count++] = (UINT)pair;
+    return -1;
+  }
+  D3D12_SHADER_RESOURCE_VIEW_DESC srv;
+  memset(&srv, 0, sizeof(srv));
+  srv.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+  srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+  srv.Texture2D.MipLevels = 1;
+  g_device->CreateShaderResourceView(texture, &srv, descriptor_cpu((UINT)pair * 2));
+  g_device->CreateShaderResourceView(g_white_texture, &srv, descriptor_cpu((UINT)pair * 2 + 1));
+  GpuTexture *slot = &g_textures[id];
+  slot->texture = texture;
+  slot->table_pair = pair;
+  slot->w = w;
+  slot->h = h;
+  slot->used = 1;
+  return id;
+}
+
+void gpu_d3d12_texture_destroy(int id) {
+  if (id < 0 || id >= GPU_D3D12_TEXTURES) return;
+  GpuTexture *slot = &g_textures[id];
+  if (!slot->used) return;
+  wait_idle();
+  slot->texture->Release();
+  if (slot->table_pair > 0 && g_pair_free_count < GPU_D3D12_TEXTURE_PAIRS) {
+    g_pair_free[g_pair_free_count++] = (UINT)slot->table_pair;
+  }
+  memset(slot, 0, sizeof(*slot));
+}
+
+/** Grows a slot's ring when the frame's whole scene needs more than it holds. Called before the
+ *  frame has recorded any address, so replacing the buffer cannot invalidate a recorded one. */
+static int ring_reserve(GpuFrameSlot *slot, size_t need) {
+  if (slot->ring == NULL || slot->ring_frozen) return 0;
+  if (need <= slot->ring_size) return 1;
+  size_t size = GPU_RING_INITIAL_BYTES;
+  while (size < need && size < GPU_RING_MAX_BYTES) size *= 2;
+  if (size < need || size > GPU_RING_MAX_BYTES) return 0;
+  destroy_ring(slot);
+  return create_ring(slot, size);
+}
+
+static int ring_alloc(GpuFrameSlot *slot, size_t size, unsigned char **cpu,
+                      D3D12_GPU_VIRTUAL_ADDRESS *gpu) {
+  const size_t alignment = 256;  // root descriptors require a 256-byte-aligned address
+  size_t at = (slot->ring_used + alignment - 1) & ~(alignment - 1);
+  if (at + size > slot->ring_size) return 0;
+  *cpu = slot->ring_mapped + at;
+  *gpu = slot->ring_gpu + at;
+  slot->ring_used = at + size;
+  slot->ring_frozen = 1;
+  return 1;
+}
+
+static unsigned char *ring_take(GpuFrameSlot *slot, size_t size,
+                                D3D12_GPU_VIRTUAL_ADDRESS *gpu) {
+  unsigned char *cpu = NULL;
+  if (!ring_alloc(slot, size, &cpu, gpu)) return NULL;
+  return cpu;
+}
+
+int gpu_d3d12_draw_scene(const GpuD3D12Scene *scene) {
+  if (!g_in_frame || g_frame_slot < 0 || scene == NULL) return 0;
+  if (!ensure_pipeline_state()) {
+    if (env_is_set("NATIVE_D3D12_DEBUG")) fprintf(stderr, "native: draw_scene state failed\n");
+    return 0;
+  }
+  GpuFrameSlot *slot = &g_slots[g_frame_slot];
+
+  // Size the whole scene first so one grow covers every table and run this frame packs.
+  size_t need = 4 * 256;
+  need += (size_t)scene->xform_count * sizeof(GpuTransform) + 255;
+  need += (size_t)scene->clip_count * sizeof(GpuClip) + 255;
+  for (int at = 0; at < scene->draw_count;) {
+    uint32_t kind = scene->draws[at].kind;
+    int end = at + 1;
+    while (end < scene->draw_count && scene->draws[end].kind == kind) end++;
+    if (kind == GPU_BATCH_IMAGE) {
+      need += (size_t)(end - at) * (256 + sizeof(GpuImage));
+    } else if (kind == GPU_BATCH_QUAD) {
+      need += 256 + (size_t)(end - at) * sizeof(GpuQuad);
+    } else {
+      return 0;  // a primitive kind these pipelines do not draw
+    }
+    at = end;
+  }
+  if (!ring_reserve(slot, need)) {
+    if (env_is_set("NATIVE_D3D12_DEBUG")) fprintf(stderr, "native: draw_scene ring needs %zu\n", need);
+    return 0;
+  }
+
+  D3D12_GPU_VIRTUAL_ADDRESS xforms_gpu = 0;
+  if (scene->xform_count > 0) {
+    unsigned char *cpu = ring_take(slot, (size_t)scene->xform_count * sizeof(GpuTransform),
+                                   &xforms_gpu);
+    if (cpu == NULL) return 0;
+    memcpy(cpu, scene->xforms, (size_t)scene->xform_count * sizeof(GpuTransform));
+  } else {
+    if (ring_take(slot, 256, &xforms_gpu) == NULL) return 0;
+  }
+  D3D12_GPU_VIRTUAL_ADDRESS clips_gpu = 0;
+  if (scene->clip_count > 0) {
+    unsigned char *cpu = ring_take(slot, (size_t)scene->clip_count * sizeof(GpuClip), &clips_gpu);
+    if (cpu == NULL) return 0;
+    memcpy(cpu, scene->clips, (size_t)scene->clip_count * sizeof(GpuClip));
+  } else {
+    if (ring_take(slot, 256, &clips_gpu) == NULL) return 0;
+  }
+  D3D12_GPU_VIRTUAL_ADDRESS aux_gpu = 0;
+  if (ring_take(slot, 256, &aux_gpu) == NULL) return 0;
+
+  float push[4] = {(float)g_frame_w, (float)g_frame_h, 0.0f, 0.0f};
+  ID3D12GraphicsCommandList *list = slot->list;
+  list->SetGraphicsRootSignature(g_root_signature);
+  ID3D12DescriptorHeap *heaps[1] = {g_srv_heap};
+  list->SetDescriptorHeaps(1, heaps);
+  list->SetGraphicsRoot32BitConstants(0, 4, push, 0);
+  list->SetGraphicsRootShaderResourceView(2, xforms_gpu);
+  list->SetGraphicsRootShaderResourceView(3, clips_gpu);
+  list->SetGraphicsRootShaderResourceView(4, aux_gpu);
+  list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+  list->IASetVertexBuffers(0, 0, NULL);
+
+  for (int at = 0; at < scene->draw_count;) {
+    uint32_t kind = scene->draws[at].kind;
+    int end = at + 1;
+    while (end < scene->draw_count && scene->draws[end].kind == kind) end++;
+    int count = end - at;
+    int pipeline_index;
+    size_t element;
+    if (kind == GPU_BATCH_QUAD) {
+      pipeline_index = 0;
+      element = sizeof(GpuQuad);
+    } else {
+      pipeline_index = 1;
+      element = sizeof(GpuImage);
+    }
+    if (g_pipelines[pipeline_index] == NULL) {
+      D3D12_GRAPHICS_PIPELINE_STATE_DESC desc;
+      fill_pipeline_desc(pipeline_index, &desc);
+      if (!create_pipeline_state(pipeline_index, &desc)) return 0;
+    }
+
+    // Quads share the white view and batch; an image carries its own texture, so each is a draw.
+    int batch = kind == GPU_BATCH_IMAGE ? 1 : count;
+    for (int done = 0; done < count; done += batch) {
+      int this_batch = batch < count - done ? batch : count - done;
+      D3D12_GPU_VIRTUAL_ADDRESS instances_gpu = 0;
+      unsigned char *instances =
+          ring_take(slot, (size_t)this_batch * element, &instances_gpu);
+      if (instances == NULL) {
+        if (env_is_set("NATIVE_D3D12_DEBUG")) fprintf(stderr, "native: draw_scene ring run\n");
+        return 0;
+      }
+      UINT table_pair = 0;
+      if (kind == GPU_BATCH_QUAD) {
+        GpuQuad *out = (GpuQuad *)instances;
+        for (int i = 0; i < this_batch; i++) {
+          uint32_t index = scene->draws[at + done + i].index;
+          if (index >= (uint32_t)scene->quad_count) {
+            if (env_is_set("NATIVE_D3D12_DEBUG")) fprintf(stderr, "native: quad index %u\n", index);
+            return 0;
+          }
+          out[i] = scene->quads[index];
+        }
+      } else {
+        GpuImage *out = (GpuImage *)instances;
+        for (int i = 0; i < this_batch; i++) {
+          uint32_t index = scene->draws[at + done + i].index;
+          if (index >= (uint32_t)scene->image_count) {
+            if (env_is_set("NATIVE_D3D12_DEBUG")) fprintf(stderr, "native: image index %u\n", index);
+            return 0;
+          }
+          out[i] = scene->images[index];
+        }
+        int texture = out[0].texture_id;
+        if (texture >= 0 && texture < GPU_D3D12_TEXTURES && g_textures[texture].used) {
+          table_pair = (UINT)g_textures[texture].table_pair;
+        }
+      }
+
+      list->SetPipelineState(g_pipelines[pipeline_index]);
+      list->SetGraphicsRootShaderResourceView(1, instances_gpu);
+      list->SetGraphicsRootDescriptorTable(5, descriptor_gpu(table_pair * 2));
+      list->DrawInstanced(4, (UINT)this_batch, 0, 0);
+    }
+    at = end;
+  }
+  return 1;
+}
+
+void gpu_d3d12_pso_counters(int *created, int *loaded) {
+  if (created != NULL) *created = g_pso_created;
+  if (loaded != NULL) *loaded = g_pso_cache_used;
+}
+
+// ---------------------------------------------------------------------------
 // The lazy D3D11-on-12 device, for fallback spans and legacy canvases
 
 int gpu_d3d12_fallback_device(void) {
@@ -948,6 +1678,7 @@ static void release_everything(void) {
   // Work submitted by the last frame may still be reading the swap chain's buffers or a frame
   // slot's allocator. A shutdown right after a present must wait for the whole ring first.
   wait_idle();
+  pipeline_state_release();
   release_swap();
   for (int i = 0; i < GPU_D3D12_OFFSCREENS; i++) {
     if (g_offscreens[i].used) gpu_d3d12_offscreen_destroy(i);
@@ -1038,6 +1769,22 @@ int gpu_d3d12_debug_error_count(void) {
     free(message);
   }
   return errors;
+}
+
+void gpu_d3d12_debug_print_messages(void) {
+  if (g_info_queue == NULL) return;
+  UINT64 count = g_info_queue->GetNumStoredMessages();
+  for (UINT64 i = 0; i < count; i++) {
+    SIZE_T length = 0;
+    if (g_info_queue->GetMessage(i, NULL, &length) != S_OK || length == 0) continue;
+    D3D12_MESSAGE *message = (D3D12_MESSAGE *)malloc(length);
+    if (message == NULL) continue;
+    if (g_info_queue->GetMessage(i, message, &length) == S_OK) {
+      fprintf(stderr, "native: d3d12 debug severity=%d id=%d %s\n", (int)message->Severity,
+              (int)message->ID, message->pDescription != NULL ? message->pDescription : "");
+    }
+    free(message);
+  }
 }
 
 int gpu_d3d12_recover(void) {
