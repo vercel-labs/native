@@ -1287,8 +1287,10 @@ function scanSource(text: string, templateIds: ReadonlySet<string> = new Set()):
   if (DROP_FILE_APIS.test(code)) facts.dropApi = true;
   if (/\bnew\s+DataTransfer\b/.test(code) && /\.\s*files\b/.test(code)) facts.dropApi = true;
   if (/\bgetElementById\s*\(\s*["'][^"']*(?:upload|file)/i.test(code)) facts.fileApi = true;
-  // The download member or a markup download attribute: a link that saves its target.
+  // The download member or a markup download attribute: a link that saves its target. A
+  // setAttribute name or an innerHTML string is a literal, not code, so the literals are read too.
   if (/\bdownload\b/.test(code)) facts.downloadApi = true;
+  for (const literal of literals.values()) if (/\bdownload\b/i.test(literal.value)) facts.downloadApi = true;
 
   // A template's substitution runs code this scan does not follow; it can create an element,
   // but the text around it is not an HTML source.

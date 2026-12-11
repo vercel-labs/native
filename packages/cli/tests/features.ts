@@ -292,6 +292,10 @@ ok("a download attribute keeps its feature",
   scan({ html: '<a download href="/report">save</a>' }).download);
 ok("a script that sets download keeps its feature",
   scan({ app: [{ path: "/a.js", text: 'link.download = "report.txt";' }] }).download);
+ok("a setAttribute download keeps its feature",
+  scan({ app: [{ path: "/a.js", text: 'link.setAttribute("download", "report.txt");' }] }).download);
+ok("a literal innerHTML download keeps its feature",
+  scan({ app: [{ path: "/a.js", text: 'el.innerHTML = `<a download href="/report">save</a>`;' }] }).download);
 ok("a page with neither has no download feature",
   !scan({ html: "<p>plain</p>", app: [{ path: "/a.js", text: "export {};" }] }).download);
 ok("a compiled jsx call with a run-time tag leaves the element set incomplete",

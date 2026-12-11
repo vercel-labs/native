@@ -798,8 +798,18 @@ export function jsxSettings(appDir: string, dev: boolean): JsxSettings {
  *  packages copied beside it are dependencies whose shipped JavaScript isn't the app's to check.
  *  `strictNullChecks` matches what the JSX config sets; scriptc's own defaults cover the rest. */
 export function writeProjectTsconfig(buildDir: string, entry: string = "./entry.ts"): void {
+  // A program that is not an app build (the dev host) still imports the runtime's feature
+  // constants: map them to the shipped all-on defaults, since no generated module exists.
+  const features = relative(buildDir, join(RUNTIME, "features-default.ts")).split("\\").join("/");
   writeBuildFile(buildDir, join(buildDir, "tsconfig.json"),
-    JSON.stringify({ files: [entry], compilerOptions: { strictNullChecks: true } }, null, 2) + "\n");
+    JSON.stringify({
+      files: [entry],
+      compilerOptions: {
+        strictNullChecks: true,
+        baseUrl: ".",
+        paths: { "@native/features": [features.startsWith(".") ? features : "./" + features] },
+      },
+    }, null, 2) + "\n");
 }
 
 /** Whether a declaration the build copies asks for the browser's DOM library with a
@@ -3467,13 +3477,15 @@ function scanBuildFeatures(built: AppBuild, srcOut: string, copied: Vendored): F
       return "";
     }
   };
+  // A declaration file is types only: it runs nothing, so it names no feature.
+  const declaration = /\.d\.[cm]?ts$/i;
   for (const original of copied.appFiles) {
-    if (below(original, runtimeDir)) continue;
+    if (below(original, runtimeDir) || declaration.test(original)) continue;
     const out = join(srcOut, relative(built.appDir, original));
     app.push({ path: out, text: read(out) });
   }
   for (const [original, out] of copied.bySource) {
-    if (below(original, runtimeDir) || transparentRenderer(original)) continue;
+    if (below(original, runtimeDir) || transparentRenderer(original) || declaration.test(original)) continue;
     deps.push({ path: out, text: read(out) });
   }
   let html = "";
