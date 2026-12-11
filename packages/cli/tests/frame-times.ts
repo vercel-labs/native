@@ -30,8 +30,9 @@ if (b.status !== 0) {
 }
 
 // Incremental layout appends its own counters (laidOut=, cached=, mismatches=) when it is on, and
-// a line may also carry t= (the time into the run) and shape= (the host's text shaping time).
-const LINE = /^native: frame (\d+)(?: t=[\d.]+)? style=([\d.]+) anim=([\d.]+) layout=([\d.]+)(?: shape=[\d.]+)? paint=([\d.]+) layers=(\d+) total=([\d.]+)( [a-zA-Z]+=\d+)*$/;
+// a line may also carry t= (the time into the run), shape= (the host's text shaping time) and
+// start-until= (milliseconds from the frame's start to the display's next refresh).
+const LINE = /^native: frame (\d+)(?: t=[\d.]+)? style=([\d.]+) anim=([\d.]+) layout=([\d.]+)(?: shape=[\d.]+)? paint=([\d.]+) layers=(\d+) total=([\d.]+)( [a-zA-Z-]+=[\d.]+)*$/;
 
 function run(steps: string, times: boolean): { lines: string[]; stderr: string[] } {
   const env: Record<string, string> = { ...process.env, NATIVE_STEPS: steps };
@@ -77,7 +78,11 @@ ok("no timings without NATIVE_FRAME_TIMES", quiet.stderr.filter((l) => l.include
 
 // One more frame step is one more frame for each of the step's own frame calls.
 const more = run("frame 16 | frame 32", true).stderr.filter((l) => l.startsWith("native: frame "));
-ok("each frame a step runs is timed", more.length === timed.length + 3, `one step: ${timed.length} frames, two steps: ${more.length}`);
+// A step runs four frames: the one before it, the step's own paint, and the two after it (the
+// microtask queue and the host's events). The first step's run also has the frame that draws the
+// page's first paint, which is why one step counts five.
+ok("each frame a step runs is timed", more.length === timed.length + 4,
+  `one step: ${timed.length} frames, two steps: ${more.length}`);
 
 // The flag's "0" means off, as the other NATIVE_* pins' does.
 const env: Record<string, string> = { ...process.env, NATIVE_STEPS: "frame 16", NATIVE_FRAME_TIMES: "0" };

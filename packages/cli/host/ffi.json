@@ -11,6 +11,7 @@
     { "name": "hostMenuSpec", "symbol": "host_menu_spec", "params": [{ "callback": { "id": "spec", "params": ["string"], "returns": "void", "lifetime": "call" } }], "returns": "void" },
 
     { "name": "hostWindowOpen", "symbol": "host_window_open", "params": ["string", "string", "string"], "returns": "i32" },
+    { "name": "hostOpenExternal", "symbol": "host_open_external", "params": ["string"], "returns": "i32" },
     { "name": "hostWindowId", "symbol": "host_window_id", "params": [], "returns": "i32" },
     { "name": "hostWindowClose", "symbol": "host_window_close", "params": ["i32"], "returns": "void" },
     { "name": "hostWindowFocus", "symbol": "host_window_focus", "params": ["i32"], "returns": "void" },
@@ -18,6 +19,10 @@
     { "name": "hostWindowClosed", "symbol": "host_window_closed", "params": [], "returns": "i32" },
     { "name": "hostWindowSetFrame", "symbol": "host_window_set_frame", "params": ["f64", "f64", "f64", "f64"], "returns": "void" },
     { "name": "hostWindowFrame", "symbol": "host_window_frame", "params": ["i32"], "returns": "f64" },
+    { "name": "hostWindowResizable", "symbol": "host_window_resizable", "params": [], "returns": "i32" },
+    { "name": "hostWindowSetResizable", "symbol": "host_window_set_resizable", "params": ["i32"], "returns": "void" },
+    { "name": "hostWindowSizeLimit", "symbol": "host_window_size_limit", "params": ["i32"], "returns": "f64" },
+    { "name": "hostWindowSetSizeLimits", "symbol": "host_window_set_size_limits", "params": ["f64", "f64", "f64", "f64"], "returns": "void" },
     { "name": "hostWindowFullscreen", "symbol": "host_window_fullscreen", "params": ["i32"], "returns": "void" },
     { "name": "hostWindowFullscreenState", "symbol": "host_window_fullscreen_state", "params": [], "returns": "i32" },
     { "name": "hostWindowHidden", "symbol": "host_window_hidden", "params": [], "returns": "i32" },
@@ -44,7 +49,8 @@
     { "name": "hostLineBreakCount", "symbol": "host_line_break_count", "params": ["i32"], "returns": "i32" },
     { "name": "hostLineBreakAt", "symbol": "host_line_break_at", "params": ["i32", "i32"], "returns": "i32" },
     { "name": "hostAtomicBreakForbidden", "symbol": "host_atomic_break_forbidden", "params": ["i32"], "returns": "i32" },
-    { "name": "hostPoll", "symbol": "host_poll", "params": ["f64"], "returns": "i32" },
+    { "name": "hostPoll", "symbol": "host_poll", "params": ["f64", { "callback": { "id": "tick", "params": [], "returns": "void", "lifetime": "call" } }], "returns": "i32" },
+    { "name": "hostNextEvent", "symbol": "host_next_event", "params": [], "returns": "i32" },
     { "name": "hostRefreshInterval", "symbol": "host_refresh_interval", "params": [], "returns": "f64" },
     { "name": "hostUntilRefresh", "symbol": "host_until_refresh", "params": [], "returns": "f64" },
     { "name": "hostGlWindow", "symbol": "host_gl_window", "params": [], "returns": "i32" },
@@ -68,6 +74,15 @@
       "params": ["string", { "callback": { "id": "value", "params": ["string"], "returns": "void", "lifetime": "call" } }],
       "returns": "void"
     },
+    { "name": "hostClipboardReadStart", "symbol": "host_clipboard_read_start", "params": ["string"], "returns": "i32" },
+    { "name": "hostClipboardReadStatus", "symbol": "host_clipboard_read_status", "params": [], "returns": "i32" },
+    {
+      "name": "hostClipboardReadValue",
+      "symbol": "host_clipboard_read_value",
+      "params": [{ "callback": { "id": "value", "params": ["string"], "returns": "void", "lifetime": "call" } }],
+      "returns": "void"
+    },
+    { "name": "hostClipboardReadCancel", "symbol": "host_clipboard_read_cancel", "params": [], "returns": "void" },
     { "name": "hostClipboardWrite", "symbol": "host_clipboard_write", "params": ["string", "string"], "returns": "void" },
     { "name": "hostDropFileCount", "symbol": "host_drop_file_count", "params": [], "returns": "i32" },
     {
@@ -84,6 +99,7 @@
     },
     { "name": "hostBegin", "symbol": "host_begin", "params": ["u32"], "returns": "void" },
     { "name": "hostFillRect", "symbol": "host_fill_rect", "params": ["f64", "f64", "f64", "f64", "f64", "u32"], "returns": "void" },
+    { "name": "hostFillRectIndexed", "symbol": "host_fill_rect_indexed", "params": ["f64", "f64", "f64", "f64", "f64", "u32"], "returns": "i32" },
     { "name": "hostFillRing", "symbol": "host_fill_ring", "params": ["f64", "f64", "f64", "f64", "f64", "f64", "u32"], "returns": "void" },
     { "name": "hostFillPoly", "symbol": "host_fill_poly", "params": ["string", "u32"], "returns": "void" },
     { "name": "hostFillLine", "symbol": "host_fill_line", "params": ["f64", "f64", "f64", "f64", "u32", "f64"], "returns": "void" },
@@ -98,6 +114,8 @@
     { "name": "hostPresentDamage", "symbol": "host_present_damage", "params": ["string", "f64", "f64"], "returns": "void" },
     { "name": "hostPresentRegion", "symbol": "host_present_region", "params": ["string", "f64", "f64"], "returns": "void" },
     { "name": "hostCompositorOn", "symbol": "host_compositor_on", "params": [], "returns": "i32" },
+    { "name": "hostFrameListWhole", "symbol": "host_frame_list_whole", "params": [], "returns": "i32" },
+    { "name": "hostSetListPartial", "symbol": "host_set_list_partial", "params": ["i32"], "returns": "void" },
     { "name": "hostDamageReference", "symbol": "host_damage_reference", "params": ["f64", "f64"], "returns": "void" },
     { "name": "hostVerifyDamage", "symbol": "host_verify_damage", "params": ["string", "f64", "f64"], "returns": "i32" },
     { "name": "hostLayerPush", "symbol": "host_layer_push", "params": ["i32", "i32"], "returns": "void" },
@@ -107,6 +125,24 @@
     { "name": "hostSnapshotComposited", "symbol": "host_snapshot_composited", "params": ["string", "f64", "f64", "f64"], "returns": "i32" },
     { "name": "hostFileSize", "symbol": "host_file_size", "params": ["string"], "returns": "i32" },
     { "name": "hostFileRead", "symbol": "host_file_read", "params": ["string", {"callback": {"id": "chunk", "params": ["bytes"], "returns": "void", "lifetime": "call"}}], "returns": "void" },
+    {
+      "name": "hostPickOpen",
+      "symbol": "host_pick_open",
+      "params": ["string", "string", "string", "i32", { "callback": { "id": "paths", "params": ["string"], "returns": "void", "lifetime": "call" } }],
+      "returns": "i32"
+    },
+    {
+      "name": "hostPickSave",
+      "symbol": "host_pick_save",
+      "params": ["string", "string", "string", "string", { "callback": { "id": "path", "params": ["string"], "returns": "void", "lifetime": "call" } }],
+      "returns": "i32"
+    },
+    {
+      "name": "hostPickDir",
+      "symbol": "host_pick_dir",
+      "params": ["string", "string", { "callback": { "id": "path", "params": ["string"], "returns": "void", "lifetime": "call" } }],
+      "returns": "i32"
+    },
     { "name": "hostStorageDir", "symbol": "host_storage_dir", "params": [{ "callback": { "id": "dir", "params": ["string"], "returns": "void", "lifetime": "call" } }], "returns": "void" },
     { "name": "hostSqliteOpen", "symbol": "host_sqlite_open", "params": ["string"], "returns": "i32" },
     { "name": "hostSqliteClose", "symbol": "host_sqlite_close", "params": ["i32"], "returns": "void" },
@@ -185,6 +221,7 @@
     { "name": "hostTransformPushIndexed", "symbol": "host_transform_push_indexed", "params": ["i32", "i32", "f64", "f64", "f64", "f64", "f64", "f64"], "returns": "i32" },
     { "name": "hostUpdateTransform", "symbol": "host_update_transform", "params": ["i32", "f64", "f64", "f64", "f64", "f64", "f64"], "returns": "i32" },
     { "name": "hostUpdateOpacity", "symbol": "host_update_opacity", "params": ["i32", "f64"], "returns": "i32" },
+    { "name": "hostUpdateColor", "symbol": "host_update_color", "params": ["i32", "u32"], "returns": "i32" },
     { "name": "hostStatePop", "symbol": "host_state_pop", "params": [], "returns": "void" },
     { "name": "hostFontAscent", "symbol": "host_font_ascent", "params": ["f64", "f64"], "returns": "f64" },
     { "name": "hostFontDescent", "symbol": "host_font_descent", "params": ["f64", "f64"], "returns": "f64" },
@@ -193,7 +230,10 @@
     { "name": "hostFontDescentDevice", "symbol": "host_font_descent_device", "params": ["f64", "f64"], "returns": "f64" },
     { "name": "hostFontLineGapDevice", "symbol": "host_font_line_gap_device", "params": ["f64", "f64"], "returns": "f64" },
     { "name": "hostFontXHeight", "symbol": "host_font_x_height", "params": ["f64", "f64"], "returns": "f64" },
+    { "name": "hostFontAvgCharWidth", "symbol": "host_font_avg_char_width", "params": ["f64", "f64"], "returns": "f64" },
     { "name": "hostMeasureText", "symbol": "host_measure_text", "params": ["string", "f64", "f64", "f64", "f64"], "returns": "f64" },
+    { "name": "hostPaintIndex", "symbol": "host_paint_index", "params": [], "returns": "f64" },
+    { "name": "hostPaintReplay", "symbol": "host_paint_replay", "params": ["f64", "f64"], "returns": "f64" },
     { "name": "hostTextShapeTime", "symbol": "host_text_shape_time", "params": [], "returns": "f64" },
     { "name": "hostTextMetrics", "symbol": "host_text_metrics", "params": ["string", "f64", "f64", "f64", "f64", {"callback": {"id": "metrics", "params": ["bytes"], "returns": "void", "lifetime": "call"}}], "returns": "void" },
     { "name": "hostRegisterFont", "symbol": "host_register_font", "params": ["string", "f64", "f64", "f64", "f64", "string", "string", "f64"], "returns": "void" },
@@ -254,6 +294,7 @@
     { "name": "hostCanvasArcTo", "symbol": "host_canvas_arc_to", "params": ["i32", "f64", "f64", "f64", "f64", "f64"], "returns": "void" },
     { "name": "hostCanvasRect", "symbol": "host_canvas_rect", "params": ["i32", "f64", "f64", "f64", "f64"], "returns": "void" },
     { "name": "hostCanvasFill", "symbol": "host_canvas_fill", "params": ["i32", "i32"], "returns": "void" },
+    { "name": "hostCanvasFillTile", "symbol": "host_canvas_fill_tile", "params": ["i32", "i32", "f64", "f64", "f64", "f64", "f64", "f64", "f64", "f64", "i32"], "returns": "i32" },
     { "name": "hostCanvasStroke", "symbol": "host_canvas_stroke", "params": ["i32"], "returns": "void" },
     { "name": "hostCanvasClip", "symbol": "host_canvas_clip", "params": ["i32", "i32"], "returns": "void" },
     { "name": "hostCanvasFillRect", "symbol": "host_canvas_fill_rect", "params": ["i32", "f64", "f64", "f64", "f64"], "returns": "void" },
@@ -262,13 +303,14 @@
     { "name": "hostCanvasFillText", "symbol": "host_canvas_fill_text", "params": ["string", "i32", "f64", "f64", "f64"], "returns": "void" },
     { "name": "hostCanvasStrokeText", "symbol": "host_canvas_stroke_text", "params": ["string", "i32", "f64", "f64", "f64"], "returns": "void" },
     { "name": "hostCanvasDraw", "symbol": "host_canvas_draw", "params": ["i32", "f64", "f64", "f64", "f64", "f64", "f64"], "returns": "void" },
-    { "name": "hostCanvasGetImageData", "symbol": "host_canvas_get_image_data", "params": ["i32", "f64", "f64", "f64", "f64", {"callback": {"id": "pixels", "params": ["bytes"], "returns": "void", "lifetime": "call"}}], "returns": "void" },
-    { "name": "hostCanvasPutImageData", "symbol": "host_canvas_put_image_data", "params": ["i32", "f64", "f64", "f64", "f64", "string"], "returns": "void" },
+    { "name": "hostCanvasGetImageData", "symbol": "host_canvas_get_image_data", "params": ["i32", "f64", "f64", "f64", "f64", "bytes"], "returns": "void" },
+    { "name": "hostCanvasPutImageData", "symbol": "host_canvas_put_image_data", "params": ["i32", "f64", "f64", "f64", "f64", "f64", "f64", "f64", "bytes"], "returns": "void" },
     { "name": "hostCanvasDrawImage", "symbol": "host_canvas_draw_image", "params": ["i32", "i32", "f64", "f64", "f64", "f64", "f64", "f64", "f64", "f64", "f64"], "returns": "void" },
     { "name": "hostCanvasDrawCanvas", "symbol": "host_canvas_draw_canvas", "params": ["i32", "i32", "f64", "f64", "f64", "f64", "f64", "f64", "f64", "f64", "f64"], "returns": "void" },
     { "name": "hostCanvasDrawPart", "symbol": "host_canvas_draw_part", "params": ["i32", "f64", "f64", "f64", "f64", "f64", "f64", "f64", "f64", "f64", "f64"], "returns": "void" },
 
     { "name": "hostBackingScale", "symbol": "host_backing_scale", "params": [], "returns": "f64" },
+    { "name": "hostDisplayScale", "symbol": "host_display_scale", "params": [], "returns": "f64" },
     { "name": "hostReducedMotion", "symbol": "host_reduced_motion", "params": [], "returns": "i32" },
     { "name": "hostColorScheme", "symbol": "host_color_scheme", "params": [], "returns": "i32" },
     { "name": "hostIncreaseContrast", "symbol": "host_increase_contrast", "params": [], "returns": "i32" },
@@ -439,5 +481,5 @@
   ],
   "libraries": ["./host.o"],
   "system_libraries": ["sqlite3"],
-  "frameworks": ["AppKit", "CoreText", "CoreGraphics", "ImageIO", "Foundation", "OpenGL", "IOSurface", "CoreImage", "Metal", "QuartzCore", "AudioToolbox", "AudioUnit", "CoreAudio", "AVFoundation", "CoreVideo", "CoreMedia"]
+  "frameworks": ["AppKit", "CoreText", "CoreGraphics", "ImageIO", "Foundation", "OpenGL", "IOSurface", "CoreImage", "Metal", "QuartzCore", "AudioToolbox", "AudioUnit", "CoreAudio", "AVFoundation", "CoreVideo", "CoreMedia", "UniformTypeIdentifiers"]
 }

@@ -110,5 +110,32 @@ requestAnimationFrame(() => {
     Math.abs(l - (300 - w) / 2) <= 1 && Math.abs(t - (200 - h) / 2) <= 1, `at ${l},${t}`);
 }
 
+{
+  // A top-layer element sits in the viewport whatever an ancestor around it is: a clip-path,
+  // transform, filter, mask or contain ancestor does not place it, as Chrome keeps the top layer
+  // out of those containing blocks.
+  const CLIPPED_PAGE = `<!doctype html>
+<html><head><meta name="native-window" content="width=200, height=200"><style>
+body { margin: 0; }
+#parent { clip-path: circle(20%); }
+dialog { width: 100px; height: 60px; }
+</style></head><body>
+<div id="parent"><dialog id="d">d</dialog></div>
+<script>
+document.getElementById("d").showModal();
+requestAnimationFrame(() => {
+  const r = document.getElementById("d").getBoundingClientRect();
+  console.log("tlplace " + Math.round(r.left) + " " + Math.round(r.top) + " " +
+    Math.round(r.width) + " " + Math.round(r.height));
+});
+</script>
+</body></html>`;
+  const out = runPage(CLIPPED_PAGE, "frame 0|frame 16");
+  const line = out.split("\n").find((l) => l.startsWith("tlplace ")) ?? "";
+  const [l, t, w, h] = line.slice(8).split(" ").map(Number);
+  check("a dialog in a clipped ancestor is placed by the viewport",
+    Math.abs(l - (200 - w) / 2) <= 1 && Math.abs(t - (200 - h) / 2) <= 1, `at ${l},${t} size ${w}x${h}`);
+}
+
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

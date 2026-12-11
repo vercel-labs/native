@@ -3,29 +3,32 @@
 // can share them; the DOM reaches the window object through document.defaultView.
 
 import type { Element, EventListener, EventListenerOrEventListenerObject, ListenerOptions, ScrollToOptions, Selection, WindowEventMap } from "./dom.ts";
-import { Event, MediaQueryListEvent, MutationObserver, ResizeObserver, currentEvent, customElements, dispatch, document, dirty, getComputedStyle, hasTransientActivation, consumeUserActivation, setCurrentEvent, setDefaultView, setWindowEventHost, trusted } from "./dom.ts";
+import { BeforeUnloadEvent, Event, EventTarget, MediaQueryListEvent, MutationObserver, ResizeObserver, currentEvent, customElements, dispatch, document, dirty, getComputedStyle, hasTransientActivation, hasEverActivated, consumeUserActivation, setCurrentEvent, setDefaultView, setWindowEventHost, trusted } from "./dom.ts";
 import { CSS } from "./cssom.ts";
 import { rasterScale } from "./device.ts";
+import { URL } from "./url.ts";
 import * as domIface from "./dom.ts";
 import * as highlightIface from "./highlights.ts";
 import * as intersectIface from "./intersection.ts";
-import * as canvasIface from "./canvas.ts";
-import * as fetchIface from "./fetch.ts";
-import * as xhrIface from "./xhr.ts";
-import * as eventSourceIface from "./eventsource.ts";
-import * as webSocketIface from "./websocket.ts";
+import { canvasFeatures, webglFeatures } from "./features.ts";
+import type * as fetchTypes from "./fetch.ts";
+import type * as xhrTypes from "./xhr.ts";
+import type * as eventSourceTypes from "./eventsource.ts";
+import type * as webSocketTypes from "./websocket.ts";
+import type * as idbTypes from "./indexeddb.ts";
+import { networkValue } from "./net-registry.ts";
 import * as mediaElementIface from "./media-element.ts";
-import * as idbIface from "./indexeddb.ts";
 import { IntersectionObserver } from "./intersection.ts";
 import { localStorage, sessionStorage } from "./storage.ts";
 import { ServiceWorkerContainer } from "./updates.ts";
 import { invalidatePaint, invalidateStyle, layoutEpoch, markFullPaint } from "./invalidation.ts";
 import { viewport } from "./viewport.ts";
-import { hostQuit, hostPostMessage, hostWindowBlur, hostWindowClose, hostWindowFocus, hostWindowFrame, hostWindowId, hostWindowOpen, hostWindowSetFrame } from "./host.ts";
-import { mediaMatches, refreshSystemSettings } from "./media.ts";
+import { hostOpenExternal, hostQuit, hostPostMessage, hostWindowBlur, hostWindowClose, hostWindowFocus, hostWindowFrame, hostWindowId, hostWindowOpen, hostWindowResizable, hostWindowSetFrame, hostWindowSetResizable, hostWindowSetSizeLimits, hostWindowSizeLimit } from "./host.ts";
+import { mediaMatches, refreshSystemSettings, serializeMediaQueryList } from "./media.ts";
 import { setTargetText } from "./target-text.ts";
 import { Clipboard } from "./clipboard.ts";
 import { setFollowLinkHook } from "./link-hook.ts";
+import { WindowControlsOverlay, WindowControlsOverlayGeometryChangeEvent, windowControlsOverlay } from "./window-controls.ts";
 
 // The audio element's engine registers here as the window loads, before any page markup is built.
 mediaElementIface.installMediaElement();
@@ -37,7 +40,8 @@ export class MediaQueryList {
   private listeners: EventListener[] = [];
 
   constructor(media: string) {
-    this.media = media;
+    // The list reads back normalized, as a browser serializes it: an invalid query is "not all".
+    this.media = serializeMediaQueryList(media);
     this.matches = mediaMatches(media);
   }
 
@@ -82,6 +86,11 @@ type FrameCallback = (time: number) => void;
 const frameIds: number[] = [];
 const frameCallbacks: FrameCallback[] = [];
 let nextFrameId = 1;
+/** The ids of the batch running now, and the ones of them cancelled since it began: a callback
+ *  cancelled before its turn in the frame does not run (HTML: "run the animation frame
+ *  callbacks" skips a handle that is no longer in the map). */
+let runningIds: number[] = [];
+const cancelledRunning = new Set<number>();
 
 export function requestAnimationFrame(callback: FrameCallback): number {
   const id = nextFrameId++;
@@ -92,19 +101,37 @@ export function requestAnimationFrame(callback: FrameCallback): number {
 
 export function cancelAnimationFrame(id: number): void {
   const i = frameIds.indexOf(id);
-  if (i < 0) return;
-  frameIds.splice(i, 1);
-  frameCallbacks.splice(i, 1);
+  if (i >= 0) {
+    frameIds.splice(i, 1);
+    frameCallbacks.splice(i, 1);
+    return;
+  }
+  // One of this frame's callbacks that has not run yet: an effect cleanup that runs inside an
+  // earlier callback of the same frame cancels the loop it started, as in a browser.
+  if (runningIds.indexOf(id) >= 0) cancelledRunning.add(id);
 }
 
 /** Runs the callbacks due this frame with the frame's timestamp, in ms. */
 export function runFrameCallbacks(time: number): void {
   if (frameCallbacks.length === 0) return;
+  const ids = frameIds.slice();
   const due = frameCallbacks.slice();
   frameIds.length = 0;
   frameCallbacks.length = 0;
-  // A callback that asks for another frame goes into the next batch, not this one.
-  for (const cb of due) cb(time);
+  runningIds = ids;
+  cancelledRunning.clear();
+  try {
+    // A callback that asks for another frame goes into the next batch, not this one.
+    for (let i = 0; i < due.length; i++) {
+      if (cancelledRunning.has(ids[i])) continue;
+      // Its id is spent once it runs: cancelling it from inside itself, or after, does nothing.
+      cancelledRunning.add(ids[i]);
+      due[i](time);
+    }
+  } finally {
+    runningIds = [];
+    cancelledRunning.clear();
+  }
   // What a callback changed is what invalidated the frame: a DOM write, a canvas draw and a
   // style change of their own ask for the paint they need. A callback that only read the page,
   // or only advanced an animation's state, leaves the frame as it stands.
@@ -166,6 +193,19 @@ export class Navigator {
   /** The app's update check: an app whose web app manifest names `update_url` gets a
    *  registration here, with the browser's update()/updatefound shape. */
   readonly serviceWorker: ServiceWorkerContainer = new ServiceWorkerContainer();
+  /** The Window Controls Overlay: the titlebar region a page that draws under the titlebar can
+   *  lay out into, as env(titlebar-area-*) names it in CSS. */
+  readonly windowControlsOverlay = windowControlsOverlay;
+  /** Whether the page has a user gesture now, and whether it ever had one. */
+  readonly userActivation: UserActivation = new UserActivation();
+}
+
+/** A page's user activation, as navigator.userActivation reports it: whether a gesture's window is
+ *  open now, and whether the page has ever had one. */
+export class UserActivation {
+  get [Symbol.toStringTag](): string { return "UserActivation"; }
+  get isActive(): boolean { return hasTransientActivation(); }
+  get hasBeenActive(): boolean { return hasEverActivated(); }
 }
 
 export const navigator: Navigator = new Navigator();
@@ -215,7 +255,12 @@ export class Location {
   get host(): string { return ""; }
   get hostname(): string { return ""; }
   get port(): string { return ""; }
-  get pathname(): string { const i = this.href.indexOf("file://"); return i < 0 ? this.href : this.href.slice(i + 7).split(/[?#]/)[0]; }
+  get pathname(): string {
+    const i = this.href.indexOf("file://");
+    const path = i < 0 ? this.href : this.href.slice(i + 7).split(/[?#]/)[0];
+    // A file URL with no path is the root, as a browser's `file:///` reports.
+    return path === "" ? "/" : path;
+  }
   get search(): string { const i = this.href.indexOf("?"); return i < 0 ? "" : this.href.slice(i).split("#")[0]; }
   get hash(): string { const i = this.href.indexOf("#"); return i < 0 ? "" : this.href.slice(i); }
   set hash(value: string) {
@@ -231,6 +276,219 @@ export class Location {
   assign(url: string): void { this.href = url; }
   replace(url: string): void { this.href = url; }
   reload(): void {}
+  /** Moves the address for a same-document navigation (history.pushState and its relatives): no
+   *  load happens, and neither hashchange nor the text fragment's effect fires. */
+  navigate(href: string): void { this.hrefValue = href; }
+}
+
+/**
+ * The window's session history: the entries pushState and replaceState record, and the traversal
+ * back(), forward() and go() walk. An app is one document, so every entry is that document at a
+ * different address: a traversal moves the address and fires popstate, as a browser's
+ * same-document navigation does.
+ */
+export class History {
+  get [Symbol.toStringTag](): string { return "History"; }
+  private entries: { url: string; state: any }[];
+  private index: number;
+  private readonly location: Location;
+  /** Traversals queued but not yet run, and the direction they go. */
+  private pending = 0;
+  private pendingDirection = 0;
+  /** Bumped when the window is reused, so a traversal queued by the previous page does not run. */
+  private traversalEpoch = 0;
+  /**
+   * The first entry is recorded when the window is built, before a window opened at a route has
+   * that route as its address. Until the first history call, the entry follows the address.
+   */
+  private openingSealed = false;
+  scrollRestoration = "auto";
+  constructor(location: Location) {
+    this.location = location;
+    this.entries = [{ url: location.href, state: null }];
+    this.index = 0;
+  }
+  get length(): number { return this.entries.length; }
+  get state(): any { return this.entries[this.index].state; }
+  /** Freezes the opening entry at the address the window actually started at. */
+  private sealOpening(): void {
+    if (this.openingSealed) return;
+    this.openingSealed = true;
+    this.entries[0].url = this.location.href;
+  }
+  /** The URL an entry names. The opening entry tracks the address until it is sealed. */
+  private urlOf(index: number): string {
+    if (index === 0 && !this.openingSealed) return this.location.href;
+    return this.entries[index].url;
+  }
+  pushState(data: any, unused: string, url?: string | null): void {
+    this.sealOpening();
+    const address = this.address(url);
+    // A push from an earlier entry drops the entries ahead of it, as a browser's does.
+    if (this.index + 1 < this.entries.length) this.entries = this.entries.slice(0, this.index + 1);
+    this.entries.push({ url: address, state: data });
+    this.index = this.entries.length - 1;
+    this.location.navigate(address);
+  }
+  replaceState(data: any, unused: string, url?: string | null): void {
+    this.sealOpening();
+    this.entries[this.index] = { url: this.address(url), state: data };
+    this.location.navigate(this.entries[this.index].url);
+  }
+  go(delta?: number): void {
+    const step = delta === undefined ? 0 : Math.trunc(delta);
+    if (step === 0) return;
+    // A traversal is a task, as in a browser: go(), back() and forward()
+    // return with the old address and state, and the entry is entered (the
+    // address and state follow it, popstate fires) when the task runs.
+    // Traversals queued before then run in order, each by its own delta; a
+    // call in the opposite direction to one already queued is dropped, as a
+    // browser drops it (back() then forward() in one task moves back once).
+    const direction = step < 0 ? -1 : 1;
+    if (this.pending > 0 && this.pendingDirection !== direction) return;
+    this.pending++;
+    this.pendingDirection = direction;
+    const epoch = this.traversalEpoch;
+    setTimeout(() => {
+      // A reused window cancelled this traversal. Do not touch the new page's queue.
+      if (epoch !== this.traversalEpoch) return;
+      this.pending--;
+      if (this.pending === 0) this.pendingDirection = 0;
+      // The delta is applied when the task runs. A target outside the list is a
+      // no-op: Chrome does not clamp to the nearest end, and it does not fire popstate.
+      const target = this.index + step;
+      if (target < 0 || target >= this.entries.length) return;
+      if (this.index === 0) this.sealOpening();
+      this.index = target;
+      const entry = this.entries[target];
+      const oldURL = this.location.href;
+      const newURL = this.urlOf(target);
+      this.location.navigate(newURL);
+      dispatchWindow(trusted(new domIface.PopStateEvent("popstate", { state: entry.state })));
+      const oldFrag = fragmentOf(oldURL);
+      const newFrag = fragmentOf(newURL);
+      if (oldFrag === newFrag) return;
+      // Chrome fires hashchange after popstate, and only when the fragment changed
+      // while the path and query did not. A text fragment still takes effect either way.
+      if (withoutFragment(oldURL) === withoutFragment(newURL)) {
+        applyFragment(newFrag, oldURL, newURL);
+        return;
+      }
+      const at = newFrag.indexOf(":~:text=");
+      setTargetText(at >= 0 ? newFrag.slice(at + 8).split("&")[0] : "");
+      invalidatePaint();
+    }, 0);
+  }
+  back(): void { this.go(-1); }
+  forward(): void { this.go(1); }
+  /** Drops the previous page's entries and cancels traversals still queued for it. */
+  reset(): void {
+    this.traversalEpoch++;
+    this.pending = 0;
+    this.pendingDirection = 0;
+    this.openingSealed = false;
+    this.scrollRestoration = "auto";
+    this.entries = [{ url: this.location.href, state: null }];
+    this.index = 0;
+  }
+  /** The address a history call names, resolved against the current one; a call that names none
+   *  keeps the current address. */
+  private address(url?: string | null): string {
+    if (url === undefined || url === null || url === "") return this.location.href;
+    return resolveAddress(this.location.href, String(url));
+  }
+}
+
+/** The fragment of `url`, without the leading `#`, or empty when it has none. */
+function fragmentOf(url: string): string {
+  const i = url.indexOf("#");
+  return i < 0 ? "" : url.slice(i + 1);
+}
+
+/** `url` with its fragment removed. */
+function withoutFragment(url: string): string {
+  const i = url.indexOf("#");
+  return i < 0 ? url : url.slice(0, i);
+}
+
+/** Path, query and fragment of a URL that has already lost its scheme. The fragment is not a path. */
+function splitUrlRest(s: string): { path: string; query: string; hash: string } {
+  let hash = "";
+  let rest = s;
+  const h = s.indexOf("#");
+  if (h >= 0) {
+    hash = s.slice(h);
+    rest = s.slice(0, h);
+  }
+  const q = rest.indexOf("?");
+  if (q < 0) return { path: rest, query: "", hash: hash };
+  return { path: rest.slice(0, q), query: rest.slice(q), hash: hash };
+}
+
+/** Removes `.` and `..` segments. Empty segments stay, so a trailing slash and `//` survive. */
+function removeDotSegments(path: string): string {
+  let input = path;
+  let output = "";
+  while (input.length > 0) {
+    if (input.startsWith("../")) input = input.slice(3);
+    else if (input.startsWith("./")) input = input.slice(2);
+    else if (input.startsWith("/./")) input = "/" + input.slice(3);
+    else if (input === "/.") input = "/";
+    else if (input.startsWith("/../")) {
+      input = "/" + input.slice(4);
+      const i = output.lastIndexOf("/");
+      output = i >= 0 ? output.slice(0, i) : "";
+    } else if (input === "/..") {
+      input = "/";
+      const i = output.lastIndexOf("/");
+      output = i >= 0 ? output.slice(0, i) : "";
+    } else if (input === "." || input === "..") input = "";
+    else {
+      const start = input.startsWith("/") ? 1 : 0;
+      const slash = input.indexOf("/", start);
+      if (slash < 0) {
+        output += input;
+        input = "";
+      } else {
+        output += input.slice(0, slash);
+        input = input.slice(slash);
+      }
+    }
+  }
+  return output;
+}
+
+/** `url` resolved against `from` for a same-document navigation. An absolute URL stands alone.
+ *  One starting with `/` replaces the path, `?` replaces the query, `#` replaces the fragment,
+ *  and the rest are relative to the current directory. Dot segments collapse in the path only:
+ *  a trailing slash stays, and a fragment is never read as path segments. */
+function resolveAddress(from: string, url: string): string {
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(url)) return url;
+  const schemeEnd = from.indexOf("://");
+  const prefix = schemeEnd < 0 ? "" : from.slice(0, schemeEnd + 3);
+  const rest = schemeEnd < 0 ? from : from.slice(schemeEnd + 3);
+  // A scheme-relative URL keeps this URL's scheme and names its own host.
+  if (url.startsWith("//")) {
+    const body = splitUrlRest(url.slice(2));
+    const slash = body.path.indexOf("/");
+    const host = slash < 0 ? body.path : body.path.slice(0, slash);
+    let path = slash < 0 ? "/" : removeDotSegments(body.path.slice(slash));
+    if (path === "") path = "/";
+    return prefix + host + path + body.query + body.hash;
+  }
+  const base = splitUrlRest(rest);
+  if (url.startsWith("#")) return prefix + base.path + base.query + url;
+  if (url.startsWith("?")) {
+    const q = splitUrlRest(url);
+    return prefix + base.path + q.query + q.hash;
+  }
+  const next = splitUrlRest(url);
+  const joined = next.path.startsWith("/")
+    ? next.path
+    : base.path.slice(0, base.path.lastIndexOf("/") + 1) + next.path;
+  let path = removeDotSegments(joined);
+  if (path === "") path = "/";
+  return prefix + path + next.query + next.hash;
 }
 
 /**
@@ -263,6 +521,8 @@ export function setStartAddress(route: string): void {
 
 /** The id of the window that opened this one, or 0 for the app's first window. */
 let openerWindowId = 0;
+/** That window's browsing context name, which its handle reports as `opener.name`. */
+let openerWindowName = "";
 
 /** Reads what this window was opened with, before the page's scripts run: its route, the
  *  browsing context's name and the window that opened it. */
@@ -272,7 +532,114 @@ export function applyWindowEnvironment(): void {
   const name = process.env.NATIVE_WINDOW_NAME;
   if (name !== undefined) window.name = name;
   const opener = process.env.NATIVE_WINDOW_OPENER;
-  if (opener !== undefined && opener !== "") openerWindowId = Number(opener);
+  if (opener !== undefined && opener !== "") {
+    openerWindowId = Number(opener);
+    const openerName = process.env.NATIVE_WINDOW_OPENER_NAME;
+    if (openerName !== undefined) openerWindowName = openerName;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Opening an address in the system's own application
+//
+// An app's page can't show another site: a link or window.open() with an http, https or mailto
+// address goes to the system — the browser or the mail client — as another site opened from a
+// page does. Every other scheme is refused, and like a popup without a gesture the call has no
+// effect, so a page can't launch a program by writing a URL.
+
+/** The schemes the system opens for a page: a site's own, and a mail client's. */
+const EXTERNAL_SCHEMES: ReadonlySet<string> = new Set(["http:", "https:", "mailto:"]);
+
+/** The scheme an absolute URL names and the URL as a browser resolves and serializes it, or null
+ *  for a relative address (an app route such as "#/settings", which this page shows itself). */
+function absoluteAddress(value: string): { scheme: string; href: string } | null {
+  try {
+    const url = new URL(value);
+    return { scheme: url.protocol, href: url.href };
+  } catch (e) {
+    return null;
+  }
+}
+
+/** A URL's scheme prefix, for an address the parser rejects ("https://" with no host): it is
+ *  still an address for another site, and is refused rather than opened as an app route. */
+const URL_SCHEME = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+
+/** The name/value pairs in a window-features string, as HTML tokenizes them: ASCII whitespace,
+ *  "," and "=" separate, a name is lowercased, and a name with no "=" has an empty value. */
+function featurePairs(features: string): { name: string; value: string }[] {
+  const isSeparator = (c: string): boolean => c === "," || c === "=" || /\s/.test(c);
+  const pairs: { name: string; value: string }[] = [];
+  let at = 0;
+  while (at < features.length) {
+    while (at < features.length && isSeparator(features[at])) at++;
+    let name = "";
+    while (at < features.length && !isSeparator(features[at])) name += features[at++];
+    // Skips separators up to the "=", but a comma or a non-separator ends the value.
+    while (at < features.length && features[at] !== "=") {
+      if (features[at] === "," || !isSeparator(features[at])) break;
+      at++;
+    }
+    let value = "";
+    if (at < features.length && isSeparator(features[at])) {
+      while (at < features.length && isSeparator(features[at])) {
+        if (features[at] === ",") break;
+        at++;
+      }
+      while (at < features.length && !isSeparator(features[at])) value += features[at++];
+    }
+    pairs.push({ name: name.toLowerCase(), value });
+  }
+  return pairs;
+}
+
+/** Whether a window-features string turns `feature` on, the third argument window.open() takes.
+ *  HTML's parse a boolean feature: an empty value, "yes" or "true" is on, and so is any value
+ *  that parses as a nonzero integer ("noopener=1"); "no", "false" and "0" are off. */
+function featureEnabled(features: string, name: string): boolean {
+  for (const pair of featurePairs(features)) {
+    if (pair.name !== name) continue;
+    const value = pair.value.toLowerCase();
+    if (value === "" || value === "yes" || value === "true") return true;
+    // HTML reads any other value as a number: "1", "1.5" and "-1" turn the feature on, and an
+    // unparsable value or zero leaves it off.
+    const number = Number(value);
+    return value !== "" && !Number.isNaN(number) && number !== 0;
+  }
+  return false;
+}
+
+/** A headless run has no desktop to hand an address to, so it records the calls instead of
+ *  opening anything, for the `external` step a test reads. */
+const headlessRun = process.env.NATIVE_STEPS !== undefined || process.env.NATIVE_SNAPSHOT !== undefined ||
+  process.env.NATIVE_SNAPSHOT_COMPOSITED !== undefined;
+
+/** The addresses this run handed to the system, in the order it did. */
+const externalOpens: string[] = [];
+
+/** The addresses handed to the system browser, in order, for a headless run's `external` step. */
+export function recordedExternalOpens(): readonly string[] { return externalOpens; }
+
+/** Hands `href` to the system, as a page opening another site does: true when it took it. */
+function openExternally(href: string): boolean {
+  if (headlessRun) {
+    externalOpens.push(href);
+    return true;
+  }
+  return hostOpenExternal(href) !== 0;
+}
+
+/** The ids of the handles a page gets on windows the system opened: no window of the app has one,
+ *  so these count down from -1 and never name a window an app call could reach. */
+let nextExternalWindowId = -1;
+
+/**
+ * The handle window.open() returns for a window the system opened in the browser. It answers as a
+ * browser's WindowProxy does — not closed, with the name it was opened under — and its close(),
+ * focus() and postMessage() have no window of the app to act on.
+ */
+function externalWindowHandle(name: string): WindowProxy {
+  return new WindowProxy(nextExternalWindowId--, name, true);
 }
 
 /** One listener the window holds, with the flags a dispatch needs. */
@@ -284,7 +651,10 @@ export interface WindowListenerEntry {
   passive: boolean;
 }
 
-export class Window {
+/** The page's window. It is an EventTarget in the web's shape (composedPath() ends at it), while its
+ *  own listeners live in the host's registry below, so the base class's addEventListener stays
+ *  overridden. */
+export class Window extends EventTarget {
   get [Symbol.toStringTag](): string { return "Window"; }
   /** The event being dispatched, as the legacy global `window.event` reports it. */
   get event(): any {
@@ -292,6 +662,7 @@ export class Window {
   }
   readonly document = document;
   readonly location = new Location();
+  readonly history = new History(this.location);
   /** The window's origin: a built app's page is a file, whose origin is opaque. */
   readonly origin = "null";
   readonly navigator = navigator;
@@ -308,6 +679,20 @@ export class Window {
   readonly customElements = customElements;
   readonly localStorage = localStorage;
   readonly sessionStorage = sessionStorage;
+  // The JavaScript built-ins, which a browser's window carries as its own properties: a page that
+  // looks one up by name -- WPT's reflection suite does `window[JsType]` to cast its expectations --
+  // finds it. The rest of the standard globals (Object, Array, Math, JSON, RegExp, Symbol, Map, Set,
+  // Promise, WeakMap, WeakSet, parseInt, parseFloat, isNaN, isFinite) have no scriptc lowering as
+  // values yet, so they stay bare names the compiled page calls instead of properties it reads.
+  readonly String = String;
+  readonly Number = Number;
+  readonly Boolean = Boolean;
+  readonly Date = Date;
+  readonly Error = Error;
+  readonly TypeError = TypeError;
+  readonly RangeError = RangeError;
+  readonly encodeURIComponent = encodeURIComponent;
+  readonly decodeURIComponent = decodeURIComponent;
   // Every name a page can reach through `window` as the global object: the DOM interfaces it
   // can test with `name in window` or `window[name]`, and the other module's classes.
   // CustomEvent is left out: scriptc can't take a generic class as a value (issue 48).
@@ -425,6 +810,7 @@ export class Window {
   readonly InputEvent = domIface.InputEvent;
   readonly KeyboardEvent = domIface.KeyboardEvent;
   readonly MessageEvent = domIface.MessageEvent;
+  readonly PopStateEvent = domIface.PopStateEvent;
   readonly MouseEvent = domIface.MouseEvent;
   readonly Node = domIface.Node;
   readonly NodeFilter = domIface.NodeFilter;
@@ -446,14 +832,16 @@ export class Window {
   readonly TreeWalker = domIface.TreeWalker;
   readonly UIEvent = domIface.UIEvent;
   readonly ValidityState = domIface.ValidityState;
-  readonly WebGL2RenderingContext = domIface.WebGL2RenderingContext;
+  readonly WebGL2RenderingContext = webglFeatures()?.WebGL2RenderingContext;
   readonly WheelEvent = domIface.WheelEvent;
+  readonly WindowControlsOverlay = WindowControlsOverlay;
+  readonly WindowControlsOverlayGeometryChangeEvent = WindowControlsOverlayGeometryChangeEvent;
   readonly XMLDocument = domIface.XMLDocument;
   readonly implementation = domIface.implementation;
   readonly Highlight = highlightIface.Highlight;
   readonly HighlightRegistry = highlightIface.HighlightRegistry;
   readonly IntersectionObserverEntry = intersectIface.IntersectionObserverEntry;
-  readonly ImageData = canvasIface.ImageData;
+  readonly ImageData = canvasFeatures()?.ImageData;
   readonly Navigator = Navigator;
   /** The window is the global object: `self` is the window itself. */
   get self(): Window {
@@ -463,18 +851,20 @@ export class Window {
   get window(): Window {
     return this;
   }
-  readonly fetch = fetchIface.fetch;
-  readonly Headers = fetchIface.Headers;
-  readonly ProgressEvent = fetchIface.ProgressEvent;
-  readonly Request = fetchIface.Request;
-  readonly XMLHttpRequest = xhrIface.XMLHttpRequest;
-  readonly XMLHttpRequestUpload = xhrIface.XMLHttpRequestUpload;
-  readonly EventSource = eventSourceIface.EventSource;
-  readonly WebSocket = webSocketIface.WebSocket;
-  readonly indexedDB = idbIface.indexedDB;
-  readonly IDBKeyRange = idbIface.IDBKeyRange;
+  // The network APIs are registered by their own modules, which an app that names one imports;
+  // an app that names none links none of them, and these are null as a platform without them.
+  get fetch(): typeof fetchTypes.fetch { return networkValue("fetch"); }
+  get Headers(): typeof fetchTypes.Headers { return networkValue("Headers"); }
+  get ProgressEvent(): typeof fetchTypes.ProgressEvent { return networkValue("ProgressEvent"); }
+  get Request(): typeof fetchTypes.Request { return networkValue("Request"); }
+  get XMLHttpRequest(): typeof xhrTypes.XMLHttpRequest { return networkValue("XMLHttpRequest"); }
+  get XMLHttpRequestUpload(): typeof xhrTypes.XMLHttpRequestUpload { return networkValue("XMLHttpRequestUpload"); }
+  get EventSource(): typeof eventSourceTypes.EventSource { return networkValue("EventSource"); }
+  get WebSocket(): typeof webSocketTypes.WebSocket { return networkValue("WebSocket"); }
+  get indexedDB(): typeof idbTypes.indexedDB { return networkValue("indexedDB"); }
+  get IDBKeyRange(): typeof idbTypes.IDBKeyRange { return networkValue("IDBKeyRange"); }
   queries: MediaQueryList[] = [];
-  listeners: Map<string, WindowListenerEntry[]> = new Map();
+  windowListeners: Map<string, WindowListenerEntry[]> = new Map();
 
   get innerWidth(): number {
     return viewport.w;
@@ -550,29 +940,45 @@ export class Window {
 
   /** The window that opened this one, or null for the app's first window. */
   get opener(): WindowProxy | null {
-    return openerWindowId <= 0 ? null : proxyFor(openerWindowId, "");
+    return openerWindowId <= 0 ? null : proxyFor(openerWindowId, openerWindowName);
   }
 
   /**
    * Opens the window `url` names, as a browser's window.open() does. `url` is an address for this
    * app — "#/settings" or "?doc=2" added to the page's own — and `name` the browsing context's
    * name: a window this page already opened under that name is focused and returned again;
-   * "_blank" or no name always opens a new one. `features` is the features string a browser takes
-   * (`"width=420,height=300,left=100,top=100"`), here for the window's size and position.
-   * Returns a handle to the window, or null when no window could be opened.
+   * "_blank" or no name always opens a new one. An http, https or mailto address is another site,
+   * which the system opens in its own browser or mail client; it needs a user gesture like any
+   * popup, and answers null under "noopener" as Chrome does. `features` is the features string a
+   * browser takes (`"width=420,height=300,left=100,top=100"`), here for the window's size and
+   * position. Returns a handle to the window, or null when no window could be opened.
    */
   open(url?: string, name?: string, features?: string): WindowProxy | null {
     const route = url === undefined ? "" : url;
     const target = name === undefined ? "" : name;
+    const featureText = features === undefined ? "" : features;
+    // A page shows its own routes, and hands every other absolute address to the system: the web's
+    // schemes (http, https, mailto) open there, and every other scheme — file:, javascript:, data:
+    // — is refused, as a browser refuses to navigate to it, leaving this page where it is.
+    const address = absoluteAddress(route);
+    if (address !== null) {
+      if (!EXTERNAL_SCHEMES.has(address.scheme)) return null;
+      return this.openExternal(address.href, target, featureText);
+    }
+    // A scheme the URL parser rejects is still another site's address, not a route of this app.
+    if (URL_SCHEME.test(route.trim())) return null;
     if (target === "_self" || target === "_parent" || target === "_top") {
       // The app has no frames: these all name the window doing the navigation.
       const href = addressWith(route);
       if (href !== "") this.location.href = href;
       return proxyFor(hostWindowId(), this.name);
     }
+    // noopener (and noreferrer, which implies it) opens a fresh context: a name it is given is
+    // treated like _blank when choosing the context to reuse, and the call has no handle to answer.
+    const noOpener = featureEnabled(featureText, "noopener") || featureEnabled(featureText, "noreferrer");
     // A window this page already has open under that name is focused and handed back: reusing a
     // named context is not a popup, so it needs no gesture, as in a browser.
-    if (target !== "" && target !== "_blank") {
+    if (!noOpener && target !== "" && target !== "_blank") {
       const existing = namedWindows.get(target);
       if (existing !== undefined) {
         const proxy = proxies.get(existing);
@@ -586,14 +992,37 @@ export class Window {
     // A page opens a new window only while a user gesture counts, as a browser's popup blocker
     // has it: outside one the call does nothing and answers null.
     if (!hasTransientActivation()) return null;
-    const id = hostWindowOpen(route, target === "_blank" ? "" : target, features === undefined ? "" : features);
+    const id = hostWindowOpen(route, target === "_blank" ? "" : target, featureText);
     if (id < 0) return null;
     // The gesture that opened this window is spent, as a browser spends a transient activation on
     // one popup.
     consumeUserActivation();
     const openedName = target === "_blank" ? "" : target;
-    if (openedName !== "") namedWindows.set(openedName, id);
-    return proxyFor(id, openedName);
+    // A noopener window sits outside this page's browsing context group: a later open by that
+    // name starts a new window instead of reusing it, as Chrome's does.
+    if (openedName !== "" && !noOpener) namedWindows.set(openedName, id);
+    const proxy = proxyFor(id, openedName);
+    return noOpener ? null : proxy;
+  }
+
+  /**
+   * Opens `href` — an http, https or mailto address — in the system's own application, as a
+   * browser hands another site to it. Like a popup the call needs a user gesture; the gesture is
+   * spent on it. Without "noopener" (or "noreferrer", which implies it) the call answers with the
+   * window's handle, as Chrome's WindowProxy does; with it, null.
+   */
+  private openExternal(href: string, target: string, features: string): WindowProxy | null {
+    // _self, _parent and _top name this window. A browser would navigate it to the site; this app
+    // keeps its page and opens the site in the browser, and the handle it answers is its own.
+    const sameWindow = target === "_self" || target === "_parent" || target === "_top";
+    if (!hasTransientActivation()) return null;
+    consumeUserActivation();
+    if (!openExternally(href)) return null;
+    // noopener opens a window without a handle. A named window of this page is not one of those,
+    // so the same-window targets still answer with their own handle, as the spec has it.
+    if (!sameWindow && (featureEnabled(features, "noopener") || featureEnabled(features, "noreferrer"))) return null;
+    if (sameWindow) return proxyFor(hostWindowId(), this.name);
+    return externalWindowHandle(target === "_blank" ? "" : target);
   }
 
   /**
@@ -637,6 +1066,50 @@ export class Window {
   /** Moves this window so its top-left corner is at a point on the screen. */
   moveTo(x: number, y: number): void {
     hostWindowSetFrame(Math.round(x), Math.round(y), -1, -1);
+  }
+
+  /**
+   * Whether the user can resize this window by dragging its edges (and with the system's zoom
+   * control). A window can change this while it runs — a setup window that becomes the main
+   * workspace, for instance. Like a browser window, a window that is not resizable can still be
+   * resized by `resizeTo()`, which a page uses to lay itself out at a size it chooses.
+   */
+  get resizable(): boolean {
+    return hostWindowResizable() !== 0;
+  }
+  set resizable(on: boolean) {
+    hostWindowSetResizable(on ? 1 : 0);
+    windowConstraintsChanged();
+  }
+
+  /**
+   * The window's content limits, in CSS px, the same pixels `resizeTo()` takes; 0 means the
+   * limit is not set. A resize the page asks for, and a drag of the window's edge, stay within
+   * them. Setting a limit does not resize the window now; the next resize respects it.
+   */
+  get minWidth(): number {
+    return hostWindowSizeLimit(0);
+  }
+  set minWidth(px: number) {
+    setWindowSizeLimits(sizeLimit(px), this.minHeight, this.maxWidth, this.maxHeight);
+  }
+  get minHeight(): number {
+    return hostWindowSizeLimit(1);
+  }
+  set minHeight(px: number) {
+    setWindowSizeLimits(this.minWidth, sizeLimit(px), this.maxWidth, this.maxHeight);
+  }
+  get maxWidth(): number {
+    return hostWindowSizeLimit(2);
+  }
+  set maxWidth(px: number) {
+    setWindowSizeLimits(this.minWidth, this.minHeight, sizeLimit(px), this.maxHeight);
+  }
+  get maxHeight(): number {
+    return hostWindowSizeLimit(3);
+  }
+  set maxHeight(px: number) {
+    setWindowSizeLimits(this.minWidth, this.minHeight, this.maxWidth, sizeLimit(px));
   }
 
   /** The window's left edge on screen, in CSS px. */
@@ -707,10 +1180,10 @@ export class Window {
     const passive = typeof options === "object" && options !== null && options.passive !== undefined
       ? options.passive === true
       : type === "touchstart" || type === "touchmove" || type === "wheel" || type === "mousewheel";
-    let list = this.listeners.get(type);
+    let list = this.windowListeners.get(type);
     if (list === undefined) {
       list = [];
-      this.listeners.set(type, list);
+      this.windowListeners.set(type, list);
     }
     // The same listener twice with the same capture flag is kept once, as the DOM has it.
     for (const entry of list) {
@@ -726,7 +1199,7 @@ export class Window {
     options?: ListenerOptions | boolean): void;
   removeEventListener(type: string, listener: EventListenerOrEventListenerObject | null,
     options?: ListenerOptions | boolean): void {
-    const list = this.listeners.get(type);
+    const list = this.windowListeners.get(type);
     if (list === undefined || listener === null) return;
     const capture = typeof options === "boolean" ? options : options !== undefined && options.capture === true;
     for (let i = 0; i < list.length; i++) {
@@ -745,7 +1218,7 @@ export class Window {
    * the listener's currentTarget while it runs.
    */
   invokeWindowListeners(type: string, event: Event, capture: boolean): void {
-    const list = this.listeners.get(type);
+    const list = this.windowListeners.get(type);
     if (list === undefined) return;
     event.eventPhase = capture ? Event.CAPTURING_PHASE : Event.BUBBLING_PHASE;
     const snapshot = list.slice();
@@ -814,8 +1287,9 @@ export class Window {
   // The window's own handler properties (load, resize, error, the page's lifecycle): each one
   // below registers a listener when set, as the browser's does.
 
-  /** Handlers assigned as properties, keyed by event type; they are in `listeners` too. */
-  private propertyHandlers: Map<string, EventListener> | null = null;
+  /** Handlers assigned as properties, keyed by event type; they are in `windowListeners` too. Read
+   *  by `resetWindowState`, which the runner calls between the pages of a batch. */
+  propertyHandlers: Map<string, EventListener> | null = null;
 
   private handlerFor(type: string): EventListener | null {
     const map = this.propertyHandlers;
@@ -826,13 +1300,7 @@ export class Window {
 
   /** Forgets every listener and handler property: the next page gets a window of its own. */
   reset(): void {
-    this.listeners.clear();
-    this.propertyHandlers = null;
-    this.queries.length = 0;
-    // The next page hasn't loaded yet, and it starts at the app's own address: a page that set a
-    // text fragment would otherwise leave the next page's identical set looking unchanged.
-    loadFired = false;
-    this.location.reset();
+    resetWindowState(this);
   }
 
   private setHandler(type: string, fn: EventListener | null): void {
@@ -894,6 +1362,69 @@ export class Window {
 export const window: Window = new Window();
 setWindowEventHost(window);
 
+/**
+ * Forgets every listener, handler property, media query and the address: the next page gets a
+ * window of its own.
+ *
+ * This has to be a binding of the module rather than a method reached through the window. A
+ * page's top-level `function reset()` is a property of the window, so it replaces `Window.reset`
+ * for the rest of the process (`css-scroll-snap/scroll-padding-focus.html` declares one), and the
+ * next page of a WPT batch would then run the previous page's function while it was being
+ * mounted, after the document that function looks elements up in had been cleared. The uncaught
+ * error killed the runner and left the page under test without a result. Page script cannot
+ * replace a binding of the module.
+ */
+export function resetWindowState(w: Window): void {
+  w.windowListeners.clear();
+  w.propertyHandlers = null;
+  w.queries.length = 0;
+  // The next page hasn't loaded yet, and it starts at the app's own address: a page that set a
+  // text fragment would otherwise leave the next page's identical set looking unchanged.
+  loadFired = false;
+  w.location.reset();
+  // The history object lives for the life of the window. A reused window is a new page, so the
+  // previous page's entries and any traversal still queued must not carry over.
+  w.history.reset();
+}
+
+/** A size limit as the host takes it: whole CSS px, and 0 for "not set". */
+function sizeLimit(px: number): number {
+  const n = Number(px);
+  return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+}
+
+/** Hands the four limits to the host in one call, each setter changing only its own. */
+function setWindowSizeLimits(minWidth: number, minHeight: number, maxWidth: number, maxHeight: number): void {
+  hostWindowSetSizeLimits(minWidth, minHeight, maxWidth, maxHeight);
+}
+
+/** Applies the resizability and size limits a build or an opened window named, before the page's
+ *  own scripts run: a page reads the same values from `resizable`, `minWidth` and their siblings
+ *  that a user would change later. */
+export function applyWindowOptions(options: string): void {
+  const values = new Map<string, string>();
+  for (const part of options.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq > 0) values.set(part.slice(0, eq).trim(), part.slice(eq + 1).trim());
+  }
+  if (values.has("resizable")) hostWindowSetResizable(values.get("resizable") === "yes" ? 1 : 0);
+  const limit = (key: string): number => {
+    const value = values.get(key);
+    return value === undefined ? 0 : sizeLimit(Number(value));
+  };
+  if (values.has("min-width") || values.has("min-height") || values.has("max-width") || values.has("max-height")) {
+    hostWindowSetSizeLimits(limit("min-width"), limit("min-height"), limit("max-width"), limit("max-height"));
+  }
+}
+
+/** A window's resizability changed under the page: `(resizable)` and any `@media` it guards are
+ *  evaluated again, as a system setting's change would have them. */
+function windowConstraintsChanged(): void {
+  markFullPaint();
+  invalidateStyle();
+  for (const q of window.queries) q.update();
+}
+
 /** The handles this page has on other windows, by id: the ones it opened, and its opener. */
 const proxies: Map<number, WindowProxy> = new Map();
 /** The windows this page has open by name, so a named open reuses one instead of opening again. */
@@ -916,7 +1447,8 @@ function proxyFor(id: number, name: string): WindowProxy {
  * (window.opener, and a message's `source`). A browser's WindowProxy would also stand for the
  * other window's document; this one is a handle to the window itself — its name, whether it is
  * closed, closing it and focusing it, and posting it messages — because each window is its own
- * run of the app with a heap of its own.
+ * run of the app with a heap of its own. A handle on a window the system opened (the browser, a
+ * mail client) has no run of the app behind it, so nothing this page does reaches that window.
  */
 export class WindowProxy {
   get [Symbol.toStringTag](): string { return "Window"; }
@@ -925,10 +1457,14 @@ export class WindowProxy {
   /** The browsing context's name, as `window.name` reports it in that window. */
   name: string;
   private done = false;
+  /** True for a handle on a window the system opened (the browser, a mail client): no window of
+   *  the app is behind it, so nothing this page does can close, focus or post to it. */
+  private readonly external: boolean;
 
-  constructor(id: number, name: string) {
+  constructor(id: number, name: string, external: boolean = false) {
     this.id = id;
     this.name = name;
+    this.external = external;
   }
 
   /** True once the window has closed, as a browser's `closed` reports. */
@@ -936,9 +1472,10 @@ export class WindowProxy {
     return this.done;
   }
 
-  /** Closes the window; it runs its own beforeunload first. */
+  /** Closes the window; it runs its own beforeunload first. A system window has no app window to
+   *  close. */
   close(): void {
-    if (this.done) return;
+    if (this.done || this.external) return;
     // A handle on this page's own window (window.open(…, "_self")) closes it as window.close().
     if (this.id === hostWindowId()) {
       requestCloseWindow();
@@ -947,15 +1484,15 @@ export class WindowProxy {
     hostWindowClose(this.id);
   }
 
-  /** Brings the window to the front. */
+  /** Brings the window to the front. A system window is not the app's to focus. */
   focus(): void {
-    if (this.done) return;
+    if (this.done || this.external) return;
     hostWindowFocus(this.id === hostWindowId() ? 0 : this.id);
   }
 
   /** Asks the system to move focus off the window, as `window.blur()` does. */
   blur(): void {
-    if (this.done || this.id !== hostWindowId()) return;
+    if (this.done || this.external || this.id !== hostWindowId()) return;
     hostWindowBlur();
   }
 
@@ -966,7 +1503,7 @@ export class WindowProxy {
    * to an origin it doesn't match does.
    */
   postMessage(data: unknown, targetOrigin?: string): void {
-    if (this.done) return;
+    if (this.done || this.external) return;
     if (targetOrigin !== undefined && targetOrigin !== "*" && targetOrigin !== "null") return;
     const text = JSON.stringify(data);
     hostPostMessage(this.id, text === undefined ? "null" : text);
@@ -1023,7 +1560,9 @@ function requestCloseWindow(): void {
 
 /** Runs the page's `beforeunload` listeners: false when one of them cancelled the close. */
 function requestClose(): boolean {
-  const ev = trusted(new Event("beforeunload", { cancelable: true }));
+  // The event a page's beforeunload listener is typed for (WindowEventMap): a plain Event is
+  // refused at the listener's boundary, so a close would throw instead of asking the page.
+  const ev = trusted(new BeforeUnloadEvent("beforeunload", { cancelable: true }));
   dispatchWindow(ev);
   return !ev.defaultPrevented;
 }
@@ -1057,6 +1596,7 @@ export function dispatchEvent(event: Event): boolean {
 
 /** The page's address, bare as a classic script names it. */
 export const location: Location = window.location;
+export const history: History = window.history;
 
 /**
  * Formats an exception for the console. A dev build sets it to a report that names the app's own
@@ -1115,10 +1655,25 @@ setDefaultView(window);
 
 // A link follows its href: a target name opens or reuses that window, and everything else — no
 // target, or _self, _parent and _top, which name this window as the app has no frames — changes
-// this page's address, which for an app is its fragment or query.
-setFollowLinkHook((href: string, target: string | null) => {
+// this page's address, which for an app is its fragment or query. An absolute address is another
+// site, which the system's browser opens, as a link to one leaves the page; a scheme the browser
+// refuses is refused here too.
+setFollowLinkHook((href: string, target: string | null, rel: string | null) => {
+  // A link's rel turns off the opener it would have: rel=noopener, and rel=noreferrer which
+  // implies it. A `_blank` target has the same effect unless the link asks for rel=opener, as
+  // HTML's implicit noopener has it.
+  const tokens = rel === null ? [] : rel.toLowerCase().split(/\s+/).filter((token) => token !== "");
+  const noOpener = tokens.includes("noopener") || tokens.includes("noreferrer") ||
+    (target === "_blank" && !tokens.includes("opener"));
+  const features = noOpener ? "noopener" : "";
+  const address = absoluteAddress(href);
+  if (address !== null) {
+    if (EXTERNAL_SCHEMES.has(address.scheme)) window.open(address.href, target === null ? "" : target, features);
+    return;
+  }
+  if (URL_SCHEME.test(href.trim())) return;
   if (target !== null && target !== "" && target !== "_self" && target !== "_parent" && target !== "_top") {
-    window.open(href, target);
+    window.open(href, target, features);
     return;
   }
   window.location.href = href;
@@ -1152,7 +1707,7 @@ function announceScroll(beforeX: number, before: number): void {
 
 /** Sends an event to the window's listeners, after it has bubbled through the document. */
 export function dispatchWindow(event: Event): void {
-  const list = window.listeners.get(event.type);
+  const list = window.windowListeners.get(event.type);
   // Through .call, as the DOM's own dispatch does: a listener typed for the narrower event
   // class its type name maps to is called with the event as it is, not converted.
   if (list !== undefined) {
@@ -1183,10 +1738,17 @@ let loadFired = false;
  * `TestRendered` makes its change there, so the snapshot shows the state the reference does.
  */
 export function dispatchTestRendered(): void {
-  const event = trusted(new Event("TestRendered"));
-  event.target = document;
-  document.dispatchEvent(event);
+  // WPT fires TestRendered at the document element, and a reftest that changes the page after
+  // its first render listens there to make the change and drop reftest-wait.
+  // The event bubbles, as WPT's runner sends it: a reftest listens on the document (or the
+  // window) for the event that reaches it from the document element.
+  const event = trusted(new Event("TestRendered", { bubbles: true }));
+  const root = document.documentElement;
+  event.target = root;
+  root.dispatchEvent(event);
 }
+
+export function resetLoadGate(): void { loadFired = false; }
 
 export function dispatchLoad(): void {
   if (loadFired) return;
@@ -1209,6 +1771,8 @@ export function clearAllTimers(): void {
   INTERVALS.clear();
   frameIds.length = 0;
   frameCallbacks.length = 0;
+  runningIds = [];
+  cancelledRunning.clear();
 }
 
 /**
