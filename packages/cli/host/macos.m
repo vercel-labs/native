@@ -232,6 +232,20 @@ static int damage_profile_on(void) {
   return on;
 }
 static double g_dmg_build_ms = 0, g_dmg_draw_ms = 0;
+/** How many damaged rectangles the GPU scene builder's patch wins on. Past this, the frame has
+ *  enough per-rectangle runs that the CPU patch is cheaper (measured on the cutline move: 1-2
+ *  rectangles cost 1-2 ms on the GPU, 3-4 cost 30-70 ms in raster jobs; the CPU patch is ~15 ms
+ *  either way). NATIVE_GPU_DAMAGE_MAX_RECTS overrides. Read once. */
+static int gpu_damage_max_rects(void) {
+  static int n = -1;
+  if (n < 0) {
+    const char *env = getenv("NATIVE_GPU_DAMAGE_MAX_RECTS");
+    n = env != NULL ? (int)strtol(env, NULL, 10) : 2;
+    if (n < 0) n = 0;
+  }
+  return n;
+}
+
 /** Whether a damaged frame is drawn by the GPU scene builder. Off by default: the CPU per-rect
  *  patch is the shipped path until the GPU scene beats it on the cutline pair
  *  (NATIVE_GPU_DAMAGE=1 turns it on). Read once. */
@@ -13652,6 +13666,9 @@ static uint64_t chunk_key(const CompWalkChunk *c, int own, const CompMatrix *ras
 // behind gpu_metal_device().
 
 static GpuScene g_gpu_scene;
+/** Device pixels per CSS px for the frame being built: the scene asks for its damage rectangles
+ *  in device pixels, and the host keeps them in CSS px. */
+static double g_dmg_scale = 1.0;
 static GpuMetal *g_gpu_metal = NULL;
 /** CoreGraphics rasters the fallback bridge made, counted per frame for the stats line and the
  *  cache test. */
@@ -14152,6 +14169,27 @@ static void mac_gpu_fallback_cancel(void *ctx, GpuScene *s) {
   g_job_count = 0;
 }
 
+/** The damage-limited frame's rectangles in device pixels, for the scene builder's per-rectangle
+ *  pass over such a frame; 0 for a whole frame. */
+static int mac_gpu_damage_rects(void *ctx, CompRect *out, int max) {
+  (void)ctx;
+  if (!g_in_gpu_damage_build || g_damage_count <= 0 || out == NULL || max <= 0) return 0;
+  int n = 0;
+  for (int i = 0; i < g_damage_count && i < 16 && n < max; i++) {
+    const double *r = g_damage_rects[i];
+    int x0 = (int)floor(r[0] * g_dmg_scale) - 1, y0 = (int)floor(r[1] * g_dmg_scale) - 1;
+    int x1 = (int)ceil((r[0] + r[2]) * g_dmg_scale) + 1;
+    int y1 = (int)ceil((r[1] + r[3]) * g_dmg_scale) + 1;
+    if (x1 <= x0 || y1 <= y0) continue;
+    out[n].x = x0;
+    out[n].y = y0;
+    out[n].w = x1 - x0;
+    out[n].h = y1 - y0;
+    n++;
+  }
+  return n;
+}
+
 static GpuHostHooks g_mac_gpu_hooks = {
   NULL,
   NULL, // the backend is filled in when a frame starts
@@ -14164,6 +14202,7 @@ static GpuHostHooks g_mac_gpu_hooks = {
   mac_gpu_fallback_raster_batch,
   mac_gpu_fallback_flush,
   mac_gpu_fallback_cancel,
+  mac_gpu_damage_rects,
 };
 
 // --- The GPU raster frame entry points -------------------------------------------------------
@@ -14247,6 +14286,7 @@ static int gpu_raster_frame_stage(void *texture, double scale, int pw, int ph) {
 static int gpu_raster_frame_damaged_stage(void *texture, double scale, int pw, int ph,
                                           const int *rects, int count) {
   if (!gpu_raster_on() || texture == NULL || pw <= 0 || ph <= 0 || count <= 0) return 0;
+  g_dmg_scale = scale;
   CompBackend *b = window_backend();
   if (b == NULL) return 0;
   if (g_gpu_metal == NULL) {
@@ -15247,7 +15287,11 @@ static int composite_damaged_into(CompBackend *b, int target, double scale, int 
       rects[n * 4 + 3] = by - ay;
       n++;
     }
-    id<MTLTexture> picture = n > 0 ? mt_layer_picture_patch_texture(b, pw, ph) : nil;
+    // The scene builder's patch wins when the damage is a few rectangles; a frame with many of
+    // them pays more in per-rectangle raster jobs than the CPU patch, and takes that below.
+    id<MTLTexture> picture = n > 0 && n <= gpu_damage_max_rects()
+                                 ? mt_layer_picture_patch_texture(b, pw, ph)
+                                 : nil;
     double t_patch = now_ms();
     if (picture != nil &&
         gpu_raster_frame_damaged_stage((__bridge void *)picture, scale, pw, ph, rects, n)) {

@@ -171,6 +171,12 @@ typedef struct {
 
   /** Drops fallbacks queued by a frame that gave up, so the host's next batch starts empty. */
   void (*fallback_cancel)(void *ctx, struct GpuScene *scene);
+
+  /** The damaged rectangles of a damage-limited frame, in device pixels: the display list then
+   *  holds only those regions, and the scene is built one rectangle at a time so a canvas that
+   *  must be rastered doesn't drag the primitives beside it through the fallback. Answers how
+   *  many were written; 0 for a whole frame. */
+  int (*damage_rects)(void *ctx, CompRect *out, int max);
 } GpuHostHooks;
 
 #ifdef __cplusplus
