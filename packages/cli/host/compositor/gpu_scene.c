@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "gpu_media_flags.h"
 #include "gpu_scene.h"
@@ -2356,24 +2357,38 @@ int gpu_scene_build(GpuScene *s, GpuRasterDevice *dev, const GpuHostHooks *hooks
   if (src == NULL) return 0;
   // The source's context belongs to its walk callbacks as well as to its command callbacks: a
   // host that reads its display list through it gets NULL here if it is not passed on.
+  int dmg_profile = getenv("NATIVE_DAMAGE_PROFILE") != NULL;
+  double t_walk = 0, t_scene = 0, t_fb = 0, t_flush = 0;
+  double t0 = dmg_profile ? (double)clock() / (double)CLOCKS_PER_SEC * 1000.0 : 0;
   int nested_walk = comp_walk_nested(&src->walk, src->ctx, scale, &walk);
   if (!nested_walk && gpu_raster_stats()) {
     fprintf(stderr, "native: gpu_raster_decline: walk=grouped\n");
   }
   if (!nested_walk && !(compositor_grouped_fallback() &&
                         comp_walk_grouped(&src->walk, src->ctx, scale, &walk))) return 0;
+  if (dmg_profile) t_walk = (double)clock() / (double)CLOCKS_PER_SEC * 1000.0 - t0;
   int ok = 1;
   for (int i = 0; i < walk.count; i++) {
     const CompWalkChunk *c = &walk.chunks[i];
     if (c->count <= 0) continue;
-    if (scene_chunk_gpu(s, c, pw, ph)) continue;
+    double tc = dmg_profile ? (double)clock() / (double)CLOCKS_PER_SEC * 1000.0 : 0;
+    if (scene_chunk_gpu(s, c, pw, ph)) {
+      if (dmg_profile) t_scene += (double)clock() / (double)CLOCKS_PER_SEC * 1000.0 - tc;
+      continue;
+    }
+    if (dmg_profile) {
+      t_scene += (double)clock() / (double)CLOCKS_PER_SEC * 1000.0 - tc;
+      tc = (double)clock() / (double)CLOCKS_PER_SEC * 1000.0;
+    }
     if (gpu_raster_stats()) {
       fprintf(stderr, "native: gpu_raster_decline: list=%d first=%d reason=%s kind=%d\n",
               c->list_id, c->first, g_scene_decline_reason != NULL ? g_scene_decline_reason : "replay",
               g_scene_decline_kind);
     }
-    if (hooks == NULL || hooks->fallback_raster_batch == NULL ||
-        !hooks->fallback_raster_batch(hooks->ctx, s, dev, c, pw, ph)) {
+    int fb_ok = hooks != NULL && hooks->fallback_raster_batch != NULL &&
+                hooks->fallback_raster_batch(hooks->ctx, s, dev, c, pw, ph);
+    if (dmg_profile) t_fb += (double)clock() / (double)CLOCKS_PER_SEC * 1000.0 - tc;
+    if (!fb_ok) {
       ok = 0;
       break;
     }
@@ -2384,8 +2399,14 @@ int gpu_scene_build(GpuScene *s, GpuRasterDevice *dev, const GpuHostHooks *hooks
     g_device = NULL;
     return 0;
   }
+  double tf = dmg_profile ? (double)clock() / (double)CLOCKS_PER_SEC * 1000.0 : 0;
   int flushed = hooks == NULL || hooks->fallback_flush == NULL ||
                 hooks->fallback_flush(hooks->ctx, s, dev);
+  if (dmg_profile) t_flush = (double)clock() / (double)CLOCKS_PER_SEC * 1000.0 - tf;
+  if (dmg_profile) {
+    fprintf(stderr, "native: sceneprof chunks=%d walk=%.3f scene=%.3f fallback=%.3f flush=%.3f\n",
+            walk.count, t_walk, t_scene, t_fb, t_flush);
+  }
   g_hooks = NULL;
   g_device = NULL;
   if (!flushed) return 0;

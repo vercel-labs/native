@@ -670,13 +670,18 @@ typedef struct {
   MTLClearColor clear;
   int depth;
   id<MTLRenderCommandEncoder> enc;
+  /** A damaged frame's rectangle: the pass draws only inside it, so the picture it loads keeps
+   *  everything else. */
+  int clipped;
+  int cx, cy, cw, ch;
 } ScenePass;
 
 static int gpu_encode_draws(ScenePass *p, const GpuScene *scene, id<MTLBuffer> tableBuf,
                             NSUInteger xformOff, NSUInteger clipOff, NSUInteger stopOff);
 static int gpu_encode_scene(GpuMetal *m, id<MTLCommandBuffer> cb, const GpuScene *scene,
                             id<MTLTexture> tex, int w, int h, int viewW, int viewH, int depth,
-                            MTLClearColor clear, int clearFirst);
+                            MTLClearColor clear, int clearFirst, int cx, int cy, int cw, int ch,
+                            int masks);
 static int gpu_render_scene_masks(GpuMetal *m, id<MTLCommandBuffer> cb, const GpuScene *scene,
                                   int depth);
 
@@ -704,6 +709,11 @@ static int scene_pass_open(ScenePass *p, int clear) {
   p->enc = [p->cb renderCommandEncoderWithDescriptor:rp];
   if (p->enc == nil) return 0;
   [p->enc setViewport:(MTLViewport){0.0, 0.0, (double)p->w, (double)p->h, 0.0, 1.0}];
+  // A damaged frame's pass draws only its rectangle: the picture it loads keeps the rest.
+  if (p->clipped) {
+    [p->enc setScissorRect:(MTLScissorRect){(NSUInteger)p->cx, (NSUInteger)p->cy,
+                                            (NSUInteger)p->cw, (NSUInteger)p->ch}];
+  }
   return 1;
 }
 
@@ -848,7 +858,7 @@ static id<MTLTexture> gpu_render_effect(GpuMetal *m, id<MTLCommandBuffer> cb, co
   // the padding at its origin; only the group's box is sampled back. A pooled texture was just
   // cleared over the group's extent, so the pass loads instead of clearing the allocation.
   if (!gpu_encode_scene(m, cb, es, a, lw, lh, lw, lh, depth + 1, MTLClearColorMake(0.0, 0.0, 0.0, 0.0),
-                        pooled ? 0 : 1)) {
+                        pooled ? 0 : 1, 0, 0, 0, 0, 1)) {
     return nil;
   }
   if (reach > 0) {
@@ -894,11 +904,11 @@ static int gpu_render_scene_masks(GpuMetal *m, id<MTLCommandBuffer> cb, const Gp
     // Each side renders its own groups and masks first, so a group inside the mask composites its
     // texture instead of drawing nothing.
     if (!gpu_encode_scene(m, cb, ms, mtex, gw, gh, gw, gh, depth + 1,
-                          MTLClearColorMake(0.0, 0.0, 0.0, 0.0), 1)) {
+                          MTLClearColorMake(0.0, 0.0, 0.0, 0.0), 1, 0, 0, 0, 0, 1)) {
       return 0;
     }
     if (!gpu_encode_scene(m, cb, cs, ctex, gw, gh, gw, gh, depth + 1,
-                          MTLClearColorMake(0.0, 0.0, 0.0, 0.0), 1)) {
+                          MTLClearColorMake(0.0, 0.0, 0.0, 0.0), 1, 0, 0, 0, 0, 1)) {
       return 0;
     }
     [m->maskMaskTex replaceObjectAtIndex:base + (NSUInteger)i withObject:mtex];
@@ -911,9 +921,12 @@ static int gpu_render_scene_masks(GpuMetal *m, id<MTLCommandBuffer> cb, const Gp
  *  layer has to be rendered in between) of its draw list. */
 static int gpu_encode_scene(GpuMetal *m, id<MTLCommandBuffer> cb, const GpuScene *scene,
                             id<MTLTexture> tex, int w, int h, int viewW, int viewH, int depth,
-                            MTLClearColor clear, int clearFirst) {
+                            MTLClearColor clear, int clearFirst, int cx, int cy, int cw, int ch,
+                            int masks) {
   if (m == NULL || cb == nil || scene == NULL || tex == nil) return 0;
-  if (!gpu_render_scene_masks(m, cb, scene, depth)) return 0;
+  // A damaged frame draws the same scene once per damaged rectangle: the shadow masks are the
+  // scene's, not a rectangle's, so the first pass renders them and the rest draw with them.
+  if (masks && !gpu_render_scene_masks(m, cb, scene, depth)) return 0;
   NSUInteger xformOff = 0, clipOff = 0, stopOff = 0;
   id<MTLBuffer> tb = gpu_tables(m, scene, &xformOff, &clipOff, &stopOff);
   if (tb == nil) return 0;
@@ -928,6 +941,11 @@ static int gpu_encode_scene(GpuMetal *m, id<MTLCommandBuffer> cb, const GpuScene
   p.clear = clear;
   p.depth = depth;
   p.enc = nil;
+  p.clipped = cw > 0 && ch > 0;
+  p.cx = cx;
+  p.cy = cy;
+  p.cw = cw;
+  p.ch = ch;
   // A pooled texture the caller already cleared over its active extent loads instead.
   if (!scene_pass_open(&p, clearFirst)) return 0;
   int n = gpu_encode_draws(&p, scene, tb, xformOff, clipOff, stopOff);
@@ -1383,13 +1401,87 @@ int gpu_metal_draw_scene(GpuMetal *m, const GpuScene *scene, int target, int pw,
     if (gpu_mask_render(m, cb, mask, sh, x)) m->lastStatsDraws++;
   }
 
-  if (!gpu_encode_scene(m, cb, scene, tex, pw, ph, pw, ph, 0, clear, 1)) return 0;
+  if (!gpu_encode_scene(m, cb, scene, tex, pw, ph, pw, ph, 0, clear, 1, 0, 0, 0, 0, 1)) return 0;
   __block dispatch_semaphore_t sem = m->inFlight;
   [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
     (void)done;
     dispatch_semaphore_signal(sem);
   }];
   if (drawable != nil) [cb presentDrawable:drawable];
+  [cb commit];
+  m->ringNext = (m->ringSlot + 1) % GPU_RING_SLOTS;
+  m->lastStatsFallbacks = scene->fallback_count;
+  m->lastCommandBuffer = cb;
+  m->lastCpuMs = CACurrentMediaTime() * 1000.0 - started;
+  return 1;
+}
+
+/** Draws a damaged frame's scene into the presenter stage texture: the picture there keeps every
+ *  pixel outside the damaged rectangles, and each rectangle is drawn by itself (a scissor, so a
+ *  command that paints past it — a fallback raster of a whole box, say — can't reach the rest of
+ *  the picture). The host presents the patched picture with the compositor's own present. */
+int gpu_metal_draw_scene_damaged(GpuMetal *m, const GpuScene *scene, const int *rects, int count,
+                                 int pw, int ph) {
+  if (m == NULL || scene == NULL || rects == NULL || count <= 0 || !m->frameOpen) return 0;
+  if (pw <= 0 || ph <= 0) return 0;
+  double started = CACurrentMediaTime() * 1000.0;
+  m->lastWidth = pw;
+  m->lastHeight = ph;
+  m->lastOffscreen = NO;
+  id<MTLTexture> tex = m->stageTexture;
+  m->stageTexture = nil;
+  if (tex == nil) return 0;
+  id<MTLCommandBuffer> cb = [m->queue commandBuffer];
+  [m->maskContentTex removeAllObjects];
+  [m->maskMaskTex removeAllObjects];
+  // The shadow masks are rendered once, into textures of their own; a rectangle's pass then draws
+  // the tinted quads the scene names.
+  const char *no_masks = getenv("NATIVE_GPU_NO_MASKS");
+  if (no_masks == NULL || strcmp(no_masks, "0") == 0) {
+    for (int i = 0; i < scene->draw_count; i++) {
+      if (scene->draws[i].kind != GPU_BATCH_SHADOW) continue;
+      if ((size_t)scene->draws[i].index >= (size_t)scene->shadow_count) continue;
+      const GpuShadow *sh = &scene->shadows[scene->draws[i].index];
+      if (sh->xform_id < 0 || (size_t)sh->xform_id >= (size_t)scene->transform_count) continue;
+      const GpuTransform *x = &scene->transforms[sh->xform_id];
+      ShadowMaskKey k;
+      float lo[2], hi[2];
+      if (!gpu_shadow_mask_key(sh, x, &k, lo, hi)) continue;
+      gpu_mask_intern(m, &k, lo, hi, scene->draws[i].index);
+    }
+  }
+  for (int mi = 0; mi < m->maskCount; mi++) {
+    ShadowMask *mask = &m->masks[mi];
+    if (!mask->queued) continue;
+    mask->queued = 0;
+    if (mask->shadowIndex < 0 || (size_t)mask->shadowIndex >= (size_t)scene->shadow_count) continue;
+    const GpuShadow *sh = &scene->shadows[mask->shadowIndex];
+    if (sh->xform_id < 0 || (size_t)sh->xform_id >= (size_t)scene->transform_count) continue;
+    const GpuTransform *x = &scene->transforms[sh->xform_id];
+    if (gpu_mask_render(m, cb, mask, sh, x)) m->lastStatsDraws++;
+  }
+  int drawn = 0;
+  for (int i = 0; i < count; i++) {
+    int x = rects[i * 4 + 0], y = rects[i * 4 + 1];
+    int w = rects[i * 4 + 2], h = rects[i * 4 + 3];
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > pw) w = pw - x;
+    if (y + h > ph) h = ph - y;
+    if (w <= 0 || h <= 0) continue;
+    // Load the picture, not clear it: this pass is a patch over the frame the window shows.
+    if (!gpu_encode_scene(m, cb, scene, tex, pw, ph, pw, ph, 0, MTLClearColorMake(0, 0, 0, 0),
+                          0, x, y, w, h, drawn == 0)) {
+      return 0;
+    }
+    drawn++;
+  }
+  if (drawn == 0) return 0;
+  __block dispatch_semaphore_t sem = m->inFlight;
+  [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+    (void)done;
+    dispatch_semaphore_signal(sem);
+  }];
   [cb commit];
   m->ringNext = (m->ringSlot + 1) % GPU_RING_SLOTS;
   m->lastStatsFallbacks = scene->fallback_count;
@@ -1578,6 +1670,11 @@ static void metal_dev_wait_texture(void *impl, int tex) {
   gpu_metal_wait_texture((__bridge GpuMetal *)impl, tex);
 }
 
+static int metal_dev_draw_scene_damaged(void *impl, const GpuScene *scene, const int *rects,
+                                        int count, int pw, int ph) {
+  return gpu_metal_draw_scene_damaged((__bridge GpuMetal *)impl, scene, rects, count, pw, ph);
+}
+
 static const GpuRasterDeviceOps kMetalRasterDeviceOps = {
   metal_dev_begin_frame,
   metal_dev_draw_scene,
@@ -1594,6 +1691,7 @@ static const GpuRasterDeviceOps kMetalRasterDeviceOps = {
   metal_dev_fallback_texture,
   metal_dev_fallback_end_frame,
   metal_dev_wait_texture,
+  metal_dev_draw_scene_damaged,
 };
 
 GpuRasterDevice *gpu_metal_device(GpuMetal *m) {

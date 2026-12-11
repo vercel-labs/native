@@ -93,6 +93,20 @@ const on = capture("on", {
   NATIVE_WINDOW_ID: "1",
 });
 const off = capture("off", { NATIVE_COMPOSITOR_STATS: "1", NATIVE_DAMAGE: "0", NATIVE_WINDOW_ID: "1" });
+// The same page on the GPU raster path: the damaged frames have to be drawn by the scene builder
+// into the picture (a line of their own), not rastered on the CPU and uploaded.
+const gpu = capture("gpu", {
+  NATIVE_GPU_RASTER: "1", NATIVE_GPU_DAMAGE: "1", NATIVE_COMPOSITOR_STATS: "1",
+  NATIVE_DAMAGE_STATS: "1", NATIVE_FRAME_TIMES: "1", NATIVE_WINDOW_ID: "1",
+});
+const gpuFull = capture("gpu-full", {
+  NATIVE_GPU_RASTER: "1", NATIVE_COMPOSITOR_STATS: "1", NATIVE_DAMAGE: "0",
+  NATIVE_WINDOW_ID: "1",
+});
+const gpuPatches = [...gpu.log.matchAll(/native: composite damage gpu /g)].length;
+const cpuPatches = [...gpu.log.matchAll(/native: composite damage region=/g)].length;
+ok("a damage-limited frame goes through the GPU scene builder", gpuPatches > 0,
+  `${gpuPatches} GPU patches, ${cpuPatches} CPU patches`);
 
 const regions: { x: number; y: number; w: number; h: number }[] = [];
 for (const m of on.log.matchAll(/native: composite damage region=(\d+),(\d+) (\d+)x(\d+)/g)) {
@@ -135,15 +149,18 @@ function anchor(img: Img): { x: number; y: number; scale: number } | null {
 }
 
 const shots: { tag: string; img: Img; at: { x: number; y: number; scale: number } }[] = [];
-for (const { tag, png } of [{ tag: "on", png: on.png }, { tag: "off", png: off.png }]) {
+for (const { tag, png } of [{ tag: "on", png: on.png }, { tag: "off", png: off.png },
+                            { tag: "gpu", png: gpu.png }, { tag: "gpu-full", png: gpuFull.png }]) {
   const img = decodePng(png);
   const at = anchor(img);
   ok(`the ${tag} capture holds the page's marker`, at !== null,
     at === null ? "not found" : `marker at ${at.x},${at.y} scale ${at.scale}`);
   if (at !== null) shots.push({ tag, img, at });
 }
-if (shots.length === 2) {
-  const [patched, full] = shots;
+const byTag = new Map(shots.map((shot) => [shot.tag, shot]));
+for (const [a, b] of [["on", "off"], ["gpu", "gpu-full"]] as const) {
+  const patched = byTag.get(a), full = byTag.get(b);
+  if (patched === undefined || full === undefined) continue;
   for (const box of [A, B]) {
     const edge = Math.round(6 * patched.at.scale);
     let differing = 0, compared = 0, worst = 0;
@@ -164,7 +181,7 @@ if (shots.length === 2) {
         if (d > 0) differing++;
       }
     }
-    ok(`the box at ${box.x},${box.y} is the full repaint, channel for channel`,
+    ok(`the ${patched.tag} box at ${box.x},${box.y} is the full repaint, channel for channel`,
       compared > 0 && differing === 0,
       `${differing} of ${compared} pixels differ (worst ${worst})`);
   }

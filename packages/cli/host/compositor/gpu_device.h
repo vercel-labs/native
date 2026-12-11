@@ -76,6 +76,11 @@ typedef struct {
   void (*fallback_end_frame)(void *impl);
   /** Waits until no in-flight frame samples `tex`, so the host can destroy or rewrite it. */
   void (*wait_texture)(void *impl, int tex);
+  /** Draws a built scene into the presenter stage texture set with `set_stage_texture`, keeping
+   *  the picture there and drawing only inside each device-space rectangle (`x, y, w, h` per
+   *  rect): a damaged frame's patch through the scene builder. Optional; NULL falls back. */
+  int (*draw_scene_damaged)(void *impl, const struct GpuScene *scene, const int *rects, int count,
+                            int pw, int ph);
 } GpuRasterDeviceOps;
 
 struct GpuRasterDevice {
