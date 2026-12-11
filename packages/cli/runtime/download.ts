@@ -7,10 +7,47 @@
 // Nothing here runs until a link with a download attribute is clicked: an app with none takes
 // the path it took before.
 
-import { rename, writeFile } from "node:fs/promises";
+import { open, rename, unlink } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { dirname, join } from "node:path";
 import { fetch as runtimeFetch } from "./fetch.ts";
 import { pickSave } from "./file-picker.ts";
 import type { HTMLAnchorElement } from "./dom.ts";
+
+/** An unguessable name beside the target for the bytes a download is still writing. */
+function partialName(target: string): string {
+  const bytes = randomBytes(12);
+  let hex = "";
+  for (let i = 0; i < bytes.length; i++) hex += (bytes[i] < 16 ? "0" : "") + bytes[i].toString(16);
+  return join(dirname(target), ".native-download-" + hex);
+}
+
+/**
+ * Writes `bytes` to a new file beside `target`, created exclusively and owner-only, and answers
+ * its name. A link planted at a guessed name is not followed: the exclusive create fails and the
+ * next name is tried. Null when no file could be made.
+ */
+async function writePartial(target: string, bytes: Uint8Array): Promise<string | null> {
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const partial = partialName(target);
+    let handle;
+    try {
+      handle = await open(partial, "wx", 0o600);
+    } catch {
+      continue;
+    }
+    try {
+      await handle.writeFile(bytes);
+      await handle.close();
+      return partial;
+    } catch {
+      try { await handle.close(); } catch {}
+      try { await unlink(partial); } catch {}
+      return null;
+    }
+  }
+  return null;
+}
 
 /** A filename from a Content-Disposition header: the RFC 5987 form first, then the plain one. */
 function nameFromDisposition(value: string | null): string {
@@ -89,20 +126,19 @@ async function saveUrl(href: string, wanted: string): Promise<void> {
   const saved = pickSave({ suggestedName: suggested });
   if (saved.status !== "ok" || saved.paths.length === 0) return;
   const target = saved.paths[0];
-  // The bytes land in a sibling file first and are renamed over the target, so a download that
-  // fails halfway leaves the file the user already had, as a browser's .crdownload does.
-  const partial = target + ".native-download";
+  // The bytes land in a new sibling file first and are renamed over the target, so a download
+  // that fails halfway leaves the file the user already had, as a browser's .crdownload does.
+  // The partial file's name is unguessable and it is created exclusively: another process can
+  // neither pre-create it nor point a link at a file of its choosing. The rename replaces the
+  // target itself, so a link at the target is replaced rather than written through.
+  const partial = await writePartial(target, bytes);
+  if (partial === null) return;
   try {
-    await writeFile(partial, bytes);
     await rename(partial, target);
   } catch {
     // A path the user chose but the app can't write (a read-only folder) leaves no file, as a
     // browser's failed download does; nothing else is owed to the page.
-    try {
-      await writeFile(target, bytes);
-    } catch {
-      // Nothing more can be done about a path that can't be written either way.
-    }
+    try { await unlink(partial); } catch {}
   }
 }
 
