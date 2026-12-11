@@ -3,8 +3,10 @@
 // element reports. The host bridge reads accessibleNode() for VoiceOver; nothing here draws.
 
 import * as P from "../shared/props.ts";
-import { Document, Element, HTMLInputElement, HTMLSelectElement, HTMLSlotElement, HTMLTextAreaElement, Node, Text, document, elementNamespace } from "./dom.ts";
+import { Document, Element, HTMLInputElement, HTMLSelectElement, HTMLSlotElement, HTMLTextAreaElement, Node, ShadowRoot, Text, document, elementNamespace } from "./dom.ts";
 import { selectPopupSerial } from "./select-popup.ts";
+import { dirty } from "./invalidation.ts";
+import { computeStyles } from "./style.ts";
 
 /** The states an accessible node reports. A null means the state doesn't apply. */
 export interface AccessibleStates {
@@ -205,6 +207,25 @@ const NAME_FROM_CONTENT = new Set([
   "switch", "tab", "tooltip", "treeitem",
 ]);
 
+/**
+ * Display and visibility are style values, and a page can ask for a name before its first style
+ * pass has run: the pending pass runs here, as a computed-style read runs it (see cssom.ts), so
+ * the hidden checks below see the page's own display and visibility.
+ */
+function flushNameStyles(el: Element): void {
+  if (!dirty.style || !el.isConnected) return;
+  let root: any = el;
+  for (;;) {
+    const parent = root.parentElement;
+    if (parent !== null) { root = parent; continue; }
+    const up = root.parentNode;
+    if (up instanceof ShadowRoot) { root = up.host; continue; }
+    break;
+  }
+  if (root === document.documentElement) dirty.style = false;
+  computeStyles(root, null);
+}
+
 /** Is the element or an ancestor hidden from the accessibility tree? */
 function hiddenToAT(el: Element): boolean {
   let n: Node | null = el;
@@ -246,6 +267,7 @@ function computeName(node: Node, recursive: boolean, visited: Element[], fromCon
   if (node.isTextNode) return node.ownText;
   if (!node.isElementNode) return "";
   const el = node as Element;
+  flushNameStyles(el);
   if (visited.indexOf(el) >= 0) return "";
   if (visited.length > 12) return "";
   visited.push(el);
@@ -315,7 +337,9 @@ function computeName(node: Node, recursive: boolean, visited: Element[], fromCon
     }
   }
 
-  if (!fromContent && (NAME_FROM_CONTENT.has(role) || tag === "summary")) {
+  // An element the tree hides keeps its role but not a name from its content: the subtree is out
+  // of the tree. A hidden node that a name references still contributes through the branch below.
+  if (!fromContent && !hiddenToAT(el) && (NAME_FROM_CONTENT.has(role) || tag === "summary")) {
     const content = flatName(contentName(el, visited));
     if (content !== "") return content;
   }
@@ -359,8 +383,8 @@ function embeddedText(el: Element): string {
     // A password field contributes its bullets, as Chrome names with it: the plaintext never
     // reaches the name around it.
     if ((el.getAttribute("type") ?? "text").toLowerCase() === "password") {
-      const v = (el as any).value;
-      const text = v === undefined || v === null ? "" : String(v);
+      if (!(el instanceof HTMLInputElement)) return "";
+      const text = el.value;
       let masked = "";
       for (let i = 0; i < text.length; i++) masked += "•";
       return masked;
@@ -368,7 +392,7 @@ function embeddedText(el: Element): string {
     return el.getAttribute("value") ?? "";
   }
   // A field's text may be its own or the #text child a DOM read of it gave it; both are its value.
-  if (tag === "textarea") return (el as HTMLTextAreaElement).value;
+  if (tag === "textarea") return el instanceof HTMLTextAreaElement ? el.value : "";
   if (tag === "select") return selectText(el);
   const role = computedRole(el);
   if (role === "slider" || role === "spinbutton" || role === "progressbar") {
@@ -665,11 +689,10 @@ export function computedStates(el: Element): AccessibleStates {
   if (checkedAttr === "true") checked = true;
   else if (checkedAttr === "false") checked = false;
   else if (checkedAttr === "mixed") checked = "mixed";
-  else if ((type === "checkbox" || type === "radio") && el.localName === "input") {
+  else if ((type === "checkbox" || type === "radio") && el instanceof HTMLInputElement) {
     // The control's checkedness, which a click or a script moves, not the checked attribute,
     // which only sets its default; an indeterminate checkbox is mixed.
-    const input = el as any;
-    checked = type === "checkbox" && input.indeterminate === true ? "mixed" : input.checked === true;
+    checked = type === "checkbox" && el.indeterminate === true ? "mixed" : el.checked === true;
   }
   // A checkable role that says nothing reports unchecked, not "no state".
   if (checked === null) {
@@ -690,16 +713,14 @@ export function computedStates(el: Element): AccessibleStates {
   else if (expandedAttr === "false") expanded = false;
   // A closed field with a picker is collapsed, and one whose picker is open is expanded, as a
   // browser reports the field; a list box has no picker of its own.
-  else if (tag === "select") {
-    const picker = el as HTMLSelectElement;
-    if (!picker.multiple && picker.size <= 1) expanded = selectPopupSerial() === picker.serial;
+  else if (el instanceof HTMLSelectElement) {
+    if (!el.multiple && el.size <= 1) expanded = selectPopupSerial() === el.serial;
   }
   let rangeNow: number | null = null;
-  if (tag === "input" && type === "range") {
+  if (type === "range" && el instanceof HTMLInputElement) {
     // A native range's position is its value property, which a drag or a step moves; the
     // attribute only sets the default it started at.
-    const field = el as HTMLInputElement;
-    rangeNow = Number(field.value);
+    rangeNow = Number(el.value);
   }
   let level = numberAttr(el, "aria-level") ?? 0;
   if (level === 0 && /^h[1-6]$/.test(tag)) level = Number(tag.slice(1));
