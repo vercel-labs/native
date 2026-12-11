@@ -2509,7 +2509,12 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
   el.styleGen++;
   if (parent === null && detachedPass) {
     // A detached tree cascades against the page's sheets; the rest of the pass state is the
-    // page's, and computeStylesDetached hands it back when the read is done.
+    // page's, and computeStylesDetached hands it back when the read is done. The media answers
+    // are the exception: they are a cache of this pass's own, and a resize (or a system setting
+    // that moved) since the last page pass makes them wrong — the tree is styled for the
+    // viewport the page has now, as the page's own next pass will be. The next page pass resets
+    // them again at its start, so clearing them here costs it nothing.
+    resetMediaPass();
     activeSheets = [];
     collectSheets(document.documentElement, activeSheets, null);
     for (const s of ADOPTED) activeSheets.push({ sheet: s, scope: null });
