@@ -48,7 +48,7 @@ import { decodedImageNow, imageId, imageSizeById, resolveImageSource, whenImageR
 import { borderBottom, borderTop, display, isReplaced, len, scriptScrollsX, scriptScrollsY, zeroIfNaN, padV } from "./layout/box-model.ts";
 import { appendedSubtreeStylesAlone, restyleForState, fontBoxHeight, fontBoxLeading, computeStyles, fontKey, lineAlign, lineHeightPx, selectorMatches, usedWritingMode } from "./style.ts";
 import { letterSpacingPx, spacingPx, textWidth, wordSpacingPx } from "./layout/text.ts";
-import { dirty, invalidateStyle, invalidateStyleOf, invalidateLayout, invalidatePaint, markFullPaint, markPaintDirty, markPaintRects, stateUsage, textVersion, LAYOUT_SELF, boxChanges, markLayoutDirty, noteBoxKindChanged, noteClassChange, noteOtherIdentityChange, noteStructureChange } from "./invalidation.ts";
+import { culledScrollers, dirty, invalidateStyle, invalidateStyleOf, invalidateLayout, invalidatePaint, markFullPaint, markPaintDirty, markPaintRects, stateUsage, textVersion, LAYOUT_SELF, boxChanges, markLayoutDirty, noteBoxKindChanged, noteClassChange, noteOtherIdentityChange, noteStructureChange } from "./invalidation.ts";
 import { ADOPTED, getSheetFonts, refreshSheet, refreshSubtree, refreshTextOwner, setCompiledSheetMediaByIndex, setCompiledSheetOffByIndex } from "./sheets.ts";
 import type { CSSStyleSheet } from "./sheets.ts";
 import { viewport } from "./viewport.ts";
@@ -2761,6 +2761,10 @@ export class Node extends EventTarget {
    * is out of date until it is first laid out.
    */
   dirtyBits = LAYOUT_SELF;
+  /** The damage frame's mark generation: a node marked twice in one frame is recorded once. */
+  paintMark = 0;
+  /** The generation of the surface (canvas or video) damage a frame has marked on this node. */
+  surfaceMark = 0;
   /**
    * What incremental layout knows about the box's last layouts (see layout/incremental.ts): up
    * to LAYOUT_SLOTS sets of the arguments a layout was called with, when it was made, and the
@@ -5868,6 +5872,10 @@ export class Element extends Node {
     // after that the frame composites and carries the thumb.
     const faded = scrollBarState(this) === BAR_FADED;
     noteScroll(this);
+    // The last full paint skipped boxes inside this container whose ink missed the clip; its
+    // display list is incomplete, so a scroll paints the page again rather than moving a layer
+    // that no longer holds what the scroll brings into view.
+    if (culledScrollers.has(this)) invalidatePaint();
     const composited = updateScroll(this, this.scrollX, this.scrollY, this.clientWidth,
       this.clientHeight, this.scrollWidth, this.scrollHeight);
     if (faded || !composited) {
@@ -13092,8 +13100,11 @@ export function setFocus(el: Element | null, visible?: boolean): void {
         el.state = ring ? el.state | P.S_FOCUS_VISIBLE : el.state & ~P.S_FOCUS_VISIBLE;
         if (el.state !== was) restyleForState(el, P.S_FOCUS_VISIBLE);
       }
+      // Focusing the element that already has focus changes nothing on the page, as in a browser:
+      // only a ring that moved is painted again. A control that re-focuses itself on every value
+      // change (a slider's thumb, say) would otherwise repaint the page on each of its frames.
       // Only the ring's own box changed, so the repaint stays inside the focused element.
-      markPaintDirty(el);
+      if (el.state !== was) markPaintDirty(el);
     }
     return;
   }
@@ -14009,8 +14020,10 @@ export class HTMLInputElement extends HTMLElement {
     return v === null ? "" : v;
   }
   set placeholder(v: string) {
+    // Writing the text it already holds changes nothing a browser would paint.
+    const old = this.getAttribute("placeholder");
     this.setAttribute("placeholder", v);
-    invalidatePaint();
+    if (old !== v) invalidatePaint();
   }
   get type(): string {
     // type is an ASCII case-insensitive enumerated attribute: type="PASSWORD" is the password
@@ -14019,8 +14032,11 @@ export class HTMLInputElement extends HTMLElement {
     return v === null ? "text" : v.toLowerCase();
   }
   set type(v: string) {
+    // A field re-rendered every frame writes its type again: only a type that actually moves
+    // changes what the field draws (and what its value means), so only that repaints the page.
+    const old = this.getAttribute("type");
     this.setAttribute("type", v);
-    invalidatePaint();
+    if (old !== v) invalidatePaint();
   }
   get name(): string {
     const v = this.getAttribute("name");

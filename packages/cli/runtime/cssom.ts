@@ -1497,7 +1497,7 @@ export class StyleDeclaration {
       invalidateStyleOf(this.el);
       return;
     }
-    invalidateStyleOf(this.el, true, compositesOnly);
+    invalidateStyleOf(this.el, true, compositesOnly, this.paintOnlyProps(out));
   }
 
   /** Whether this write includes one of the transform-like properties. */
@@ -1523,6 +1523,17 @@ export class StyleDeclaration {
    * change too: repainting it would replace the whole page's display list for a value the layer
    * can take on its own.
    */
+  private paintOnlyProps(out: Decl[]): boolean {
+    for (const d of out) {
+      if (d.prop !== undefined) return false;
+      if (d.p === P.P_OPACITY || d.p === P.P_Z_INDEX) continue;
+      if (d.p !== P.P_TRANSFORM && d.p !== P.P_TRANSLATE && d.p !== P.P_ROTATE && d.p !== P.P_SCALE) return false;
+      // A box that had no transform moves its positioned descendants when it gains one.
+      if (!hasTransform(this.el)) return false;
+    }
+    return true;
+  }
+
   private compositesOnly(out: Decl[]): boolean {
     for (const d of out) {
       if (d.prop !== undefined) return false; // kept as text: it resolves to something unknown

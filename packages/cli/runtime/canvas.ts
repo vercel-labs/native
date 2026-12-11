@@ -9,7 +9,7 @@
 import { parseColor } from "../shared/css/colors.ts";
 import { FF_SANS } from "../shared/props.ts";
 import { fontRunForFamilies, runtimeFamilyIds } from "./style.ts";
-import { invalidatePaint, markPaintDirty } from "./invalidation.ts";
+import { invalidatePaint, markPaintDirty, markSurfaceDirty } from "./invalidation.ts";
 import type { HTMLCanvasElement, HTMLImageElement, Node } from "./dom.ts";
 import {
   hostCanvasCreate, hostCanvasResize, hostCanvasSave, hostCanvasRestore, hostCanvasSetTransform,
@@ -677,10 +677,11 @@ export class CanvasRenderingContext2D {
 
   /** A draw changed what the canvas shows: its own box needs painting again, not the page. A
    *  canvas that isn't in the document has no pixels on screen — a page that samples one, or
-   *  paints a picture into one to draw later, isn't repainting anything of its own. */
+   *  paints a picture into one to draw later, isn't repainting anything of its own. The box is a
+   *  surface of its own, so the damage it carries never makes a frame paint the whole page. */
   private touched(): void {
     if (this.canvasEl === null) invalidatePaint();
-    else if (this.canvasEl.isConnected) markPaintDirty(this.canvasEl);
+    else if (this.canvasEl.isConnected) markSurfaceDirty(this.canvasEl);
   }
 
   /** Setting width or height resets the canvas to a blank slate, as on the web. */
