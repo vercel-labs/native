@@ -35,17 +35,23 @@ export function flexProperty(prop: string, value: string, out: Decl[]): string |
       return kw(prop, value, { nowrap: P.FW_NOWRAP, wrap: P.FW_WRAP, "wrap-reverse": P.FW_WRAP_REVERSE },
         P.P_FLEX_WRAP, out);
     case "flex-flow": {
-      // The direction and the wrap value, in either order.
+      // The direction and the wrap value, in either order, matched however they are spelled. The
+      // property is a shorthand, so a longhand its value doesn't name is reset to that longhand's
+      // initial value rather than left as it was (CSS Flexible Box Layout 1 §5.3): `flex-flow:
+      // column` makes the container a single-line one.
       const dirs: Record<string, number> = { row: P.FD_ROW, column: P.FD_COLUMN, "row-reverse": P.FD_ROW_REVERSE, "column-reverse": P.FD_COLUMN_REVERSE };
       const wraps: Record<string, number> = { nowrap: P.FW_NOWRAP, wrap: P.FW_WRAP, "wrap-reverse": P.FW_WRAP_REVERSE };
+      const parts = splitValue(value);
+      if (parts.length === 0) return `invalid value '${value}' for 'flex-flow'`;
       let dir = -1, wrap = -1;
-      for (const part of value.split(/\s+/)) {
-        if (dir < 0 && dirs[part] !== undefined) dir = dirs[part];
-        else if (wrap < 0 && wraps[part] !== undefined) wrap = wraps[part];
+      for (const part of parts) {
+        const word = part.toLowerCase();
+        if (dir < 0 && dirs[word] !== undefined) dir = dirs[word];
+        else if (wrap < 0 && wraps[word] !== undefined) wrap = wraps[word];
         else return `unsupported value '${value}' for 'flex-flow'`;
       }
-      if (dir >= 0) out.push({ p: P.P_FLEX_DIRECTION, v: dir, u: P.U_NONE });
-      if (wrap >= 0) out.push({ p: P.P_FLEX_WRAP, v: wrap, u: P.U_NONE });
+      out.push({ p: P.P_FLEX_DIRECTION, v: dir < 0 ? P.FD_ROW : dir, u: P.U_NONE });
+      out.push({ p: P.P_FLEX_WRAP, v: wrap < 0 ? P.FW_NOWRAP : wrap, u: P.U_NONE });
       return null;
     }
     case "place-content": {
@@ -107,15 +113,19 @@ export function flexProperty(prop: string, value: string, out: Decl[]): string |
       return single(prop, value, P.P_FLEX_BASIS, true, out, true, true);
     case "flex":
       {
-      const parts = value.split(/\s+/);
-      if (value === "none") {
+      // A math function holds spaces of its own, so the parts split outside its parentheses:
+      // `flex: 0 0 calc(50% - 20px)` names a basis of `calc(50% - 20px)`.
+      const parts = splitValue(value);
+      const keyword = parts.length === 1 ? parts[0].toLowerCase() : "";
+      if (keyword === "none") {
         out.push({ p: P.P_FLEX_GROW, v: 0, u: 0 }, { p: P.P_FLEX_SHRINK, v: 0, u: 0 }, { p: P.P_FLEX_BASIS, v: 0, u: P.U_AUTO });
         return null;
       }
-      if (value === "auto") {
+      if (keyword === "auto") {
         out.push({ p: P.P_FLEX_GROW, v: 1, u: 0 }, { p: P.P_FLEX_SHRINK, v: 1, u: 0 }, { p: P.P_FLEX_BASIS, v: 0, u: P.U_AUTO });
         return null;
       }
+      if (parts.length === 0) return `invalid value '${value}' for 'flex'`;
       // `flex: <grow> <shrink>? || <basis>`: the basis is optional and comes either side of the
       // two factors, and a factor left out is 1. A bare number fills the factor slots, in order;
       // a factor left out of `flex: <number>` is `0%`, not zero pixels (CSS Flexbox 7.1.1). A
