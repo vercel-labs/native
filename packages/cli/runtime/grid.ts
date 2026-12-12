@@ -8,6 +8,7 @@
 import * as P from "../shared/props.ts";
 import type { Node } from "./dom.ts";
 import { cqUnitPx, exprLength, lineHeightPx } from "./style.ts";
+import { exprHasLh } from "../shared/css/length-exprs.ts";
 import { rootFontSize } from "./root-size.ts";
 import { fontMetrics, textWidth } from "./layout/text.ts";
 import { viewport } from "./layout/box-model.ts";
@@ -212,6 +213,29 @@ export function trackList(id: number): Track[] | null {
   return out.length === 0 ? null : out;
 }
 
+/**
+ * The line height an lh in a track size is, in px: the computed line height of the element the
+ * track belongs to, with `normal` taken from the font's metrics (CSS Values 4 §6.1.1). The stored
+ * style value holds neither the font's metrics nor the font size a number multiplies, so it is only
+ * a length for a px line height, and it is worked out here rather than in the style pass because a
+ * track list keeps its units until layout.
+ *
+ * A sizing pass asks for it once per element, not once per track: the answer moves only with a
+ * style pass, which bumps styleGen, and turning `normal` into a length reads the font.
+ */
+function trackLineHeight(el: Node): number {
+  if (el.lhGen === el.styleGen) return el.lhUsed;
+  el.lhGen = el.styleGen;
+  el.lhUsed = lineHeightPx(el);
+  return el.lhUsed;
+}
+
+/** A calc() track size in px, with an lh leaf resolved against the used line height. */
+function exprTrackPx(el: Node, id: number, base: number): number {
+  const fs = el.sv[P.P_FONT_SIZE];
+  return exprHasLh(id) ? exprLength(el, id, base, fs, trackLineHeight(el)) : exprLength(el, id, base, fs);
+}
+
 /** A track size's length in px, with a percentage resolved against `base`. */
 export function trackPx(size: TrackSize, el: Node, base: number): number {
   const v = size.v;
@@ -219,17 +243,14 @@ export function trackPx(size: TrackSize, el: Node, base: number): number {
     case P.U_PCT: return (v / 100) * base;
     case P.U_EM: return v * el.sv[P.P_FONT_SIZE];
     case P.U_REM: return v * rootFontSize();
-    // An lh is the computed line height of the element the track belongs to, with `normal` taken
-    // from the font's metrics (CSS Values 4 §6.1.1): the stored style value holds neither the
-    // font's metrics nor the font size a number multiplies.
-    case P.U_LH: return v * lineHeightPx(el);
+    case P.U_LH: return v * trackLineHeight(el);
     case P.U_EX: return v * fontMetrics(el)[2];
     case P.U_CH: return v * textWidth(el, "0");
     case P.U_VW: return (v / 100) * viewport.w;
     case P.U_VH: return (v / 100) * viewport.h;
     case P.U_CQW: case P.U_CQH: case P.U_CQI: case P.U_CQB: case P.U_CQMIN: case P.U_CQMAX:
       return cqUnitPx(el, v, size.u);
-    case P.U_EXPR: return exprLength(el, v, base, el.sv[P.P_FONT_SIZE]);
+    case P.U_EXPR: return exprTrackPx(el, v, base);
   }
   return v; // px, or a unitless zero
 }

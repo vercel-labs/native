@@ -144,6 +144,17 @@ export function exprHasCq(id: number): boolean {
   return false;
 }
 
+/** Does the expression use the lh unit anywhere in it? A caller that can resolve the used line
+ *  height — grid track sizes, which keep their units until layout — asks this before handing
+ *  `evalExpr` one, so an expression that has no lh leaf never pays for the resolution. */
+export function exprHasLh(id: number): boolean {
+  const row = exprRows.row(id);
+  if (row === null) return false;
+  if (row[0] === EXPR_LEAF) return row[2] === P.U_LH;
+  for (const id of argIds(row)) if (exprHasLh(id)) return true;
+  return false;
+}
+
 /** Evaluates the expression with that id: px, or NaN when its base is indefinite. An em leaf
  *  resolves against `fontSize`, the element's computed font size in px; a cq leaf against `cqw`
  *  and `cqh`, the query container's content box, which default to the viewport (as CSS does

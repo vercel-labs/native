@@ -2518,6 +2518,10 @@ export class Node extends EventTarget {
   spaceGen = -1;
   spaceLetter = 0;
   spaceWord = 0;
+  /** The line height grid trackPx() resolved for an lh track size, and the generation it belongs
+   *  to: one sizing pass asks for it once per element rather than once per track. */
+  lhGen = -1;
+  lhUsed = 0;
   /** The `hidden` attribute, which hides the box: removing a node from paint and layout. */
   hiddenFlag = false;
   // Inline style: the style="" attribute and el.style. Created on first use; a computed style

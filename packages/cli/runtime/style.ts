@@ -5403,9 +5403,12 @@ export function containerBasis(el: Node, block: boolean): number {
  * An expression evaluated for `el`: one that uses a cq unit measures the element's containers, and
  * the others leave those at their default, the viewport, which is what CSS uses when there is no
  * container. Reading a container's size here records it for containerStale, as cqLength does.
+ * `lh` resolves an lh leaf. It defaults to the stored line-height value, which is the length itself
+ * only for a px line height: a caller that works the value out at layout time, where a `normal` or
+ * a number line height has one too (CSS Values 4 §6.1.1), passes that length instead.
  */
-export function exprLength(el: Node, id: number, base: number, fontSize: number): number {
-  const rem = rootFontSize(), lh = el.sv[P.P_LINE_HEIGHT];
+export function exprLength(el: Node, id: number, base: number, fontSize: number, lh: number = el.sv[P.P_LINE_HEIGHT]): number {
+  const rem = rootFontSize();
   if (!exprHasCq(id)) return evalExpr(id, base, viewport.w, viewport.h, fontSize, viewport.w, viewport.h, rem, lh);
   return evalExpr(id, base, viewport.w, viewport.h, fontSize, cqLength(el, false), cqLength(el, true), rem, lh);
 }

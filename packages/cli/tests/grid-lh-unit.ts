@@ -36,6 +36,10 @@ body { margin: 0; font-family: sans-serif; }
 .m { font-size: 10px; line-height: 1.5; grid-template-columns: minmax(2lh, 1lh); }
 /* G: one line of text at the font size and line height grid A asks for */
 .f { font-size: 20px; line-height: normal; }
+/* H: an lh inside a calc(), which is the computed line height there too: 1lh + 5px */
+.n { font-size: 10px; line-height: 1.5; grid-template-columns: minmax(calc(1lh + 5px), 0px); }
+/* I: the same bound under a normal line height, which only the font knows */
+.o { font-size: 20px; line-height: normal; grid-template-columns: minmax(calc(1lh + 5px), 0px); }
 </style></head><body>
 <div class="g a" id="a"><div style="background: #ff0000"></div><div style="background: #00c000"></div></div>
 <div class="g b" id="b"><div style="background: #0000ff"></div><div style="background: #0000a0"></div></div>
@@ -44,6 +48,8 @@ body { margin: 0; font-family: sans-serif; }
 <div class="g e" id="e"><div style="background: #008080"></div></div>
 <div class="g m" id="m"><div style="background: #806000"></div></div>
 <div class="f" id="f">x</div>
+<div class="g n" id="n"><div style="background: #400040"></div></div>
+<div class="g o" id="o"><div style="background: #004040"></div></div>
 <script>
 window.addEventListener("load", () => {
   const el = (id) => document.getElementById(id);
@@ -58,6 +64,8 @@ window.addEventListener("load", () => {
   console.log("inherit " + round(kid("d", 0).width));
   console.log("row " + round(box("e").height));
   console.log("minmax " + round(kid("m", 0).width));
+  console.log("calc number " + round(kid("n", 0).width));
+  console.log("calc normal " + round(kid("o", 0).width));
 });
 </script>
 </body></html>`;
@@ -90,40 +98,51 @@ const at = (x: number, y: number): string => {
   return `${img.rgba[o]},${img.rgba[o + 1]},${img.rgba[o + 2]}`;
 };
 
-// A: one lh is the line height of the same font and font size, which `normal` takes from the font,
-// and two lh are twice it. A track that resolved to no line at all would have no width.
-const [a1 = -1, a2 = -1] = nums("normal");
-const [line = -1] = nums("line");
-check("one lh of line-height: normal takes the height of a line",
-  a1 > 0 && Math.abs(a1 - line) <= 1, `got ${a1} for a ${line}px line`);
-check("and two lh take twice that line", a1 > 0 && Math.abs(a2 - 2 * a1) <= 2, `got ${a1} and ${a2}`);
+  // A: one lh is the line height of the same font and font size, which `normal` takes from the font,
+  // and two lh are twice it. A track that resolved to no line at all would have no width.
+  const [a1 = -1, a2 = -1] = nums("normal");
+  const [line = -1] = nums("line");
+  check("one lh of line-height: normal takes the height of a line",
+    a1 > 0 && Math.abs(a1 - line) <= 1, `got ${a1} for a ${line}px line`);
+  check("and two lh take twice that line", a1 > 0 && Math.abs(a2 - 2 * a1) <= 2, `got ${a1} and ${a2}`);
 
-// B: a number line height is that many font sizes: 1.5 x 10px, times the number of lh.
-const [b1 = -1, b2 = -1] = nums("number");
-check("3lh of a 1.5 line height on a 10px font is 45px", b1 === 45, `got ${b1}`);
-check("and 1lh of it is 15px", b2 === 15, `got ${b2}`);
-const BLUE = "0,0,255", DARK_BLUE = "0,0,160", WHITE = "255,255,255";
-check("the tracks start and end where those lengths say",
-  at(44, 15) === BLUE && at(46, 15) === DARK_BLUE && at(61, 15) === WHITE,
-  `got ${at(44, 15)} / ${at(46, 15)} / ${at(61, 15)}`);
+  // B: a number line height is that many font sizes: 1.5 x 10px, times the number of lh.
+  const [b1 = -1, b2 = -1] = nums("number");
+  check("3lh of a 1.5 line height on a 10px font is 45px", b1 === 45, `got ${b1}`);
+  check("and 1lh of it is 15px", b2 === 15, `got ${b2}`);
+  const BLUE = "0,0,255", DARK_BLUE = "0,0,160", WHITE = "255,255,255";
+  check("the tracks start and end where those lengths say",
+    at(44, 15) === BLUE && at(46, 15) === DARK_BLUE && at(61, 15) === WHITE,
+    `got ${at(44, 15)} / ${at(46, 15)} / ${at(61, 15)}`);
 
-// C: a px line height, which needs no font metrics at all.
-const [c1 = -1, c2 = -1, c3 = -1] = nums("px");
-check("2lh of a 24px line height is 48px, next to a fixed track", c1 === 48 && c2 === 6, `got ${c1} and ${c2}`);
-check("and 1lh of it is 24px", c3 === 24, `got ${c3}`);
+  // C: a px line height, which needs no font metrics at all.
+  const [c1 = -1, c2 = -1, c3 = -1] = nums("px");
+  check("2lh of a 24px line height is 48px, next to a fixed track", c1 === 48 && c2 === 6, `got ${c1} and ${c2}`);
+  check("and 1lh of it is 24px", c3 === 24, `got ${c3}`);
 
-// D: the number inherits and this box's 20px font size multiplies it, not the parent's 10px.
-const [d1 = -1] = nums("inherit");
-check("an inherited number line height meets the font size of the box with the track",
-  d1 === 60, `got ${d1}`);
+  // D: the number inherits and this box's 20px font size multiplies it, not the parent's 10px.
+  const [d1 = -1] = nums("inherit");
+  check("an inherited number line height meets the font size of the box with the track",
+    d1 === 60, `got ${d1}`);
 
-// E: a row track of lh sizes the row, and the grid with it.
-const [e1 = -1] = nums("row");
-check("a 3lh row of a 1.5 line height on a 10px font is 45px tall", e1 === 45, `got ${e1}`);
+  // E: a row track of lh sizes the row, and the grid with it.
+  const [e1 = -1] = nums("row");
+  check("a 3lh row of a 1.5 line height on a 10px font is 45px tall", e1 === 45, `got ${e1}`);
 
-// F: both sides of a minmax() take lh, and the larger minimum is the track's size.
-const [m1 = -1] = nums("minmax");
-check("minmax(2lh, 1lh) is 30px, so the minimum holds", m1 === 30, `got ${m1}`);
+  // F: both sides of a minmax() take lh, and the larger minimum is the track's size.
+  const [m1 = -1] = nums("minmax");
+  check("minmax(2lh, 1lh) is 30px, so the minimum holds", m1 === 30, `got ${m1}`);
+
+  // H: a mixed-unit bound, whose lh is the computed line height inside a calc() as well: under a
+  // 1.5 line height on a 10px font one lh is 15px, so the minimum is 20px.
+  const [n1 = -1] = nums("calc number");
+  check("calc(1lh + 5px) under a 1.5 line height on a 10px font is 20px", n1 === 20, `got ${n1}`);
+
+  // I: the same bound under line-height: normal, whose line height only the font knows, so the
+  // minimum is that line plus the 5px.
+  const [o1 = -1] = nums("calc normal");
+  check("calc(1lh + 5px) of line-height: normal adds 5px to the line",
+    o1 > 0 && Math.abs(o1 - (line + 5)) <= 1, `got ${o1} for a ${line}px line`);
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);
