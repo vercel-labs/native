@@ -1533,17 +1533,31 @@ function mapSubgridRoom(own: number[][], edges: number[], n: number, start: numb
   for (let k = 0; k < n; k++) {
     const edge = (k === 0 && !startPh ? start : 0) + (k === n - 1 && !endPh ? end : 0);
     const gap = share * (k === 0 || k === n - 1 ? 0.5 : 1);
-    for (let s = 0; s < 3; s++) out[s][k] = Math.max(0, out[s][k] + edge + gap);
+    for (let s = 0; s < 3; s++) {
+      const room = Math.max(0, out[s][k] + edge);
+      // The gutter difference is the room a column asks for so its contents sit as far apart as
+      // the subgrid's own gutter puts them. A column with nothing in it has nothing to space out,
+      // so it asks for none of it: an empty subgrid with a `column-gap` of its own asks for no
+      // room at all, and neither does a column whose room a fixed column of the parent already
+      // takes.
+      out[s][k] = room > 0 ? room + gap : room;
+    }
   }
   for (let i = 0; i < ph.length; i += 7) {
     const side = ph[i];
     const lo = Math.max(0, ph[i + 1]);
     const hi = Math.min(n - 1, ph[i + 2]);
+    const occ = Math.max(0, Math.min(n - 1, ph[i + 3]));
     const inset = side === 0 ? start : end;
     for (let s = 0; s < 3; s++) {
+      // A fixed column gives the item it holds its own size and no more: what the item asks
+      // beyond it overflows the column rather than reaching the empty track at the edge, so the
+      // placeholder asks only what that column takes — a 50px item in a fixed 40px column leaves
+      // its sibling `auto` column at nothing.
+      const ask = Number.isNaN(fixed[occ]) ? ph[i + 4 + s] : Math.min(ph[i + 4 + s], fixed[occ]);
       let have = parentGap * (hi - lo);
       for (let k = lo; k <= hi; k++) have += Number.isNaN(fixed[k]) ? out[s][k] : fixed[k];
-      const extra = ph[i + 4 + s] + inset - have;
+      const extra = ask + inset - have;
       if (extra <= 0) continue;
       // Chrome gives the whole inset to the one empty track at the edge, not a share of it to
       // each empty track out to the occupied one; when that track is fixed too the shortfall

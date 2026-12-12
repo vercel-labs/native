@@ -70,6 +70,9 @@ body { margin: 0; }
 <div><div class="ig" id="k11" style="grid-template-columns: 40px auto"><div class="sc" style="grid-column: 1 / span 2; padding-left: 30px"><div class="sc" style="grid-column: 1 / span 2"><div class="e a" id="k11i" style="grid-column: 2"></div></div></div><div class="e z" id="k11a" style="grid-row: 2; grid-column: 1"></div><div class="e z" id="k11b" style="grid-row: 2; grid-column: 2"></div></div></div>
 <div><div class="ig" id="k12" style="grid-template-columns: 40px auto"><div class="sc" style="grid-column: 1 / span 2; margin-left: -20px"><div class="e a" style="grid-column: 1 / span 2"></div></div><div class="e z" id="k12a" style="grid-row: 2; grid-column: 1"></div><div class="e z" id="k12b" style="grid-row: 2; grid-column: 2"></div></div></div>
 <div><div class="ig" id="k13" style="grid-template-columns: 40px auto"><div class="sc" style="grid-column: 1 / span 2; margin-left: -20px"><div class="sc" style="grid-column: 1 / span 2"><div class="e a" style="grid-column: 1 / span 2"></div></div></div><div class="e z" id="k13a" style="grid-row: 2; grid-column: 1"></div><div class="e z" id="k13b" style="grid-row: 2; grid-column: 2"></div></div></div>
+<div><div class="ig" id="q1" style="grid-template-columns: 40px auto"><div class="sc" style="grid-column: 1 / span 2"><div class="e a" id="q1i" style="grid-column: 1"></div></div><div class="e z" id="q1a" style="grid-row: 2; grid-column: 1"></div><div class="e z" id="q1b" style="grid-row: 2; grid-column: 2"></div></div></div>
+<div><div class="ig" id="q2" style="grid-template-columns: auto auto"><div class="sc" id="q2s" style="grid-column: 1 / span 2; column-gap: 20px"></div></div></div>
+<div><div class="ig" id="q3" style="grid-template-columns: 40px auto; gap: 10px"><div class="sc" style="grid-column: 1 / span 2; column-gap: 20px"><div class="e a" id="q3i" style="grid-column: 1 / span 2"></div></div><div class="e z" id="q3a" style="grid-row: 2; grid-column: 1"></div><div class="e z" id="q3b" style="grid-row: 2; grid-column: 2"></div></div></div>
 </body></html>`;
 
 const SCRIPT = `
@@ -121,6 +124,9 @@ window.addEventListener("load", () => {
   console.log("k12 " + w("k12") + " " + xs("k12", "k12a", "k12b"));
   console.log("k13 " + w("k13") + " " + xs("k13", "k13a", "k13b"));
   console.log("k14 " + w("k14") + " " + xs("k14", "k14a", "k14b"));
+  console.log("q1 " + w("q1") + " " + xw("q1", "q1a", "q1b", "q1i"));
+  console.log("q2 " + w("q2") + " s" + w("q2s"));
+  console.log("q3 " + w("q3") + " " + xw("q3", "q3a", "q3b", "q3i"));
 });
 `;
 
@@ -279,6 +285,22 @@ expect("a negative subgrid margin at a fixed edge column takes room back from a 
   "k12", "40 0,40");
 expect("and the same through a nested subgrid",
   "k13", "40 0,40");
+// The placeholder an empty edge column takes its inset through holds the item closest to that
+// edge, but a fixed column gives the item in it that size and no more: the 10 the 50px item asks
+// beyond the fixed 40 overflows rather than reaching the empty `auto` column, which stays at
+// nothing and leaves the grid 40 wide.
+expect("an edge placeholder does not charge a fixed column's item overflow to the empty edge column",
+  "q1", "40 0/0,40/0,0/50");
+// A subgrid's own gutter only sets how far apart its contents sit, so an empty one asks for no
+// room at all: the `inline-grid` holding it stays at nothing rather than at its 20px gap.
+expect("an empty column-subgrid's own gutter asks a shrink-to-fit parent for no room",
+  "q2", "0 s0");
+// A spanning item's room already reaches across the subgrid's own gutters, so the difference
+// between them and the parent's is not asked for again: the 50px item over the parent's
+// `40px auto` and 10px gap leaves the `auto` column at nothing, not at the 5 a second share of
+// the 10px gutter difference would add.
+expect("the gutter difference is not asked for on top of a spanning item's room",
+  "q3", "50 0/0,50/0,0/50");
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed\n${out.trim()}`);
 process.exit(failed === 0 ? 0 : 1);
