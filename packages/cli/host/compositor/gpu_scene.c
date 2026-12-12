@@ -1309,7 +1309,37 @@ static int scene_alpha_passthrough(GpuScene *s, SceneList list, int list_id, siz
  *  starts, so the element's own content (lowered by the caller right after this) paints over the
  *  filtered backdrop. Answers 1 when the backdrop draw was added, 0 when the chain or the state
  *  cannot be drawn exactly, which keeps the frame's replay. */
-static int scene_backdrop_group_inner(GpuScene *s, SceneList list, size_t at,
+/** The element's own rounded shape inside its effect: the rounded fill, ring or clip whose box is
+ *  the element's. The replay reads the same command to cut a filtered backdrop to the border
+ *  shape. Answers NULL when the element paints no rounded shape of its own. */
+static const Cmd *scene_own_round(const SceneList *list, size_t first, size_t last,
+                                  const Cmd *eff, int layers) {
+  if (layers > 6) return NULL;
+  int depth = 0;
+  for (size_t k = first; k < last && k < list->count; k++) {
+    const Cmd *q = scene_cmd(list, k);
+    if (q == NULL) continue;
+    if (q->kind == CMD_EFFECT_PUSH || q->kind == CMD_MASK_PUSH) { depth++; continue; }
+    if (q->kind == CMD_EFFECT_POP || q->kind == CMD_MASK_POP) { if (depth > 0) depth--; continue; }
+    if (q->kind == CMD_LAYER_REF) {
+      if (depth != 0 || q->layer < 0) continue;
+      SceneList inner = scene_list(q->layer);
+      const Cmd *hit = scene_own_round(&inner, 0, inner.count, eff, layers + 1);
+      if (hit != NULL) return hit;
+      continue;
+    }
+    if (depth != 0) continue;
+    if (q->kind != CMD_CLIP_ROUND && q->kind != CMD_FILL_ROUND && q->kind != CMD_RING_ROUND) continue;
+    if (q->x < eff->x - 8 || q->y < eff->y - 8) continue;
+    if (q->x + q->w > eff->x + eff->w + 8 || q->y + q->h > eff->y + eff->h + 8) continue;
+    if (q->x > eff->x + 0.01 || q->y > eff->y + 0.01) continue;
+    if (q->x + q->w < eff->x + eff->w - 0.01 || q->y + q->h < eff->y + eff->h - 0.01) continue;
+    for (int i = 0; i < 8; i++) if (q->r[i] > 0) return q;
+  }
+  return NULL;
+}
+
+static int scene_backdrop_group_inner(GpuScene *s, SceneList list, size_t at, size_t last,
                                       const MaskState *st, double alpha) {
   if (g_hooks == NULL || g_hooks->backdrop_spec == NULL) return 0;
   // The pass reads the scene behind the element from the pass's own target. Only the root scene's
@@ -1383,6 +1413,25 @@ static int scene_backdrop_group_inner(GpuScene *s, SceneList list, size_t at,
     q->x = cl->x; q->y = cl->y; q->w = cl->w; q->h = cl->h;
     for (int i = 0; i < 8; i++) q->radii[i] = cl->radii[i];
   }
+  // The element's own border shape cuts the filtered backdrop too: the replay takes the radius
+  // from the box's own rounded command and cuts the result with it, so a rounded panel does not
+  // show a square patch of blurred page in its corners.
+  const Cmd *own = scene_own_round(&list, at + 1, last, push, 0);
+  if (own != NULL) {
+    // The shader carries two rounded curves beside the clip rect; an element whose shape would
+    // need a third keeps the frame's replay rather than painting square corners.
+    if (rounds.n >= 2) return 0;
+    double ox0 = 0, oy0 = 0, ox1 = 0, oy1 = 0;
+    scene_point(&st->t, own->x, own->y, &ox0, &oy0);
+    scene_point(&st->t, own->x + own->w, own->y + own->h, &ox1, &oy1);
+    double sx = fabs(st->t.a), sy = fabs(st->t.d);
+    SceneClipCurve *q = &rounds.c[rounds.n++];
+    memset(q, 0, sizeof(*q));
+    q->x = ox0; q->y = oy0; q->w = ox1 - ox0; q->h = oy1 - oy0;
+    for (int i = 0; i < 8; i++) {
+      q->radii[i] = own->r[i] > 0 ? (float)(own->r[i] * (i & 1 ? sy : sx)) : 0.0f;
+    }
+  }
   int clip = gpu_scene_clip_curves(s, cx0, cy0, cx1, cy1, &rounds);
   if (clip < 0) return 0;
   GpuBackdrop *bd;
@@ -1409,9 +1458,9 @@ static int scene_backdrop_group_inner(GpuScene *s, SceneList list, size_t at,
 /** Lowers a backdrop group, or marks the frame: a backdrop the pass cannot draw has no per-chunk
  *  replacement, because a chunk's own raster cannot see the scene behind it. Such a frame keeps
  *  the whole replay, as it did before the pass lowered backdrops. */
-static int scene_backdrop_group(GpuScene *s, SceneList list, size_t at, const MaskState *st,
-                                double alpha) {
-  if (scene_backdrop_group_inner(s, list, at, st, alpha)) return 1;
+static int scene_backdrop_group(GpuScene *s, SceneList list, size_t at, size_t last,
+                                const MaskState *st, double alpha) {
+  if (scene_backdrop_group_inner(s, list, at, last, st, alpha)) return 1;
   g_backdrop_declined = 1;
   return 0;
 }
@@ -1478,7 +1527,7 @@ static int scene_effect_group(GpuScene *s, SceneList list, int list_id, size_t a
       }
       return 0;
     }
-    if (!scene_backdrop_group(s, list, at, st, alpha)) return 0;
+    if (!scene_backdrop_group(s, list, at, pop, st, alpha)) return 0;
     s->backdrop_active++;
     int ok = scene_mask_range(s, list, list_id, at + 1, pop, *st, s->pw, s->ph, 0);
     s->backdrop_active--;
@@ -1986,6 +2035,24 @@ static int scene_alpha_passthrough(GpuScene *s, SceneList list, int list_id, siz
   }
   s->passthrough_count++;
   return 1;
+}
+
+/** Whether a chunk's range carries a backdrop filter. A chunk the lowering refuses for any
+ *  reason cannot become a CPU span when it does: the span's own raster cannot see the scene
+ *  behind the element, so the frame keeps the replay instead. */
+static int scene_chunk_has_backdrop(const CompWalkChunk *c) {
+  SceneList list = scene_list(c->list_id);
+  if (list.src == NULL || c->count <= 0) return 0;
+  size_t first = (size_t)c->first, end = first + (size_t)c->count;
+  if (end > list.count) return 0;
+  for (size_t i = first; i < end; i++) {
+    const Cmd *cmd = scene_cmd(&list, i);
+    if (cmd == NULL || cmd->kind != CMD_EFFECT_PUSH || cmd->text == NULL) continue;
+    EffectSpec spec;
+    effect_spec_parse(&spec, cmd->text);
+    if (spec.bcount != 0) return 1;
+  }
+  return 0;
 }
 
 static int scene_chunk_gpu(GpuScene *s, const CompWalkChunk *c, int pw, int ph) {
@@ -2497,8 +2564,11 @@ int gpu_scene_build(GpuScene *s, GpuRasterDevice *dev, const GpuHostHooks *hooks
               c->list_id, c->first, g_scene_decline_reason != NULL ? g_scene_decline_reason : "replay",
               g_scene_decline_kind);
     }
-    // A backdrop the pass refused is not something a chunk's own raster can replace: the span
-    // would paint the element over nothing. The frame keeps its replay instead.
+    // A backdrop the pass refused, or one in a chunk it refused before reaching the backdrop
+    // (for the chunk's transform, a mask split or a full table), is not something a chunk's own
+    // raster can replace: the span would paint the element over nothing. The frame keeps its
+    // replay instead.
+    if (!g_backdrop_declined && scene_chunk_has_backdrop(c)) g_backdrop_declined = 1;
     if (g_backdrop_declined || hooks == NULL || hooks->fallback_raster_batch == NULL ||
         !hooks->fallback_raster_batch(hooks->ctx, s, dev, c, pw, ph)) {
       ok = 0;

@@ -28,17 +28,21 @@ function ok(name: string, cond: boolean, detail = ""): void {
   console.log(`${cond ? "ok  " : "FAIL"} ${name}${cond || detail === "" ? "" : ` — ${detail}`}`);
 }
 
-function diff(a: Image, b: Image): { size: boolean; max: number; mean: number } {
-  if (a.w !== b.w || a.h !== b.h) return { size: false, max: 255, mean: 255 };
-  let max = 0, sum = 0;
+function diff(a: Image, b: Image):
+    { size: boolean; max: number; mean: number; at: string } {
+  if (a.w !== b.w || a.h !== b.h) return { size: false, max: 255, mean: 255, at: "size" };
+  let max = 0, sum = 0, at = "";
   for (let i = 0; i < a.rgba.length; i += 4) {
     for (let c = 0; c < 3; c++) {
       const d = Math.abs(a.rgba[i + c] - b.rgba[i + c]);
       sum += d;
-      if (d > max) max = d;
+      if (d > max) {
+        max = d;
+        at = `${(i / 4) % a.w},${Math.floor(i / 4 / a.w)}`;
+      }
     }
   }
-  return { size: true, max, mean: sum / (3 * a.w * a.h) };
+  return { size: true, max, mean: sum / (3 * a.w * a.h), at };
 }
 
 function stats(log: string): { frames: number; fallbacks: number; cancelled: number } {
@@ -105,6 +109,106 @@ function shot(exe: string, name: string, gpu: boolean): { image: Image; log: str
   ok("the backdrop lowers with no fallback span", st.fallbacks === 0, `${st.fallbacks}`);
   ok("the filtered backdrop matches the replay within the blur budget",
      d.size && d.max <= 42 && d.mean <= 1.2, `max ${d.max}/255, mean ${d.mean.toFixed(3)}`);
+}
+
+/** The pixels differ inside one box given in CSS pixels, for a case whose whole-page average would
+ *  hide a small but badly wrong patch. Snapshots are at the display scale, so the box scales too. */
+function regionDiff(a: Image, b: Image, x0: number, y0: number, x1: number, y1: number):
+    { max: number; mean: number } {
+  const k = a.w / W;
+  x0 = Math.round(x0 * k); x1 = Math.round(x1 * k);
+  y0 = Math.round(y0 * k); y1 = Math.round(y1 * k);
+  if (a.w !== b.w || a.h !== b.h) return { max: 255, mean: 255 };
+  let max = 0, sum = 0, n = 0;
+  for (let y = Math.max(0, y0); y < Math.min(a.h, y1); y++) {
+    for (let x = Math.max(0, x0); x < Math.min(a.w, x1); x++) {
+      const i = (y * a.w + x) * 4;
+      for (let c = 0; c < 3; c++) {
+        const d = Math.abs(a.rgba[i + c] - b.rgba[i + c]);
+        sum += d;
+        n++;
+        if (d > max) max = d;
+      }
+    }
+  }
+  return { max, mean: n > 0 ? sum / n : 0 };
+}
+
+/** A page whose backdrop is hard-edged stripes: a wrong sample region, a wrong UV or a missing
+ *  rounded corner shows against the replay, where a smooth gradient would hide it. */
+function striped(css: string, markup: string): string {
+  return `<!doctype html><html><head><meta charset="utf-8">
+<meta name="native-window" content="width=${W}, height=${H}"><style>
+html, body { margin: 0; width: ${W}px; height: ${H}px; background: #ffffff; }
+#bg { position: absolute; left: 0; top: 0; width: ${W}px; height: ${H}px;
+  background-image: repeating-linear-gradient(90deg, #000 0 12px, #fff 12px 24px); }
+${css}
+</style></head><body><div id="bg"></div>${markup}</body></html>`;
+}
+
+{
+  // Two backdrops in one frame: the second, smaller one reuses the first's pooled scratch
+  // texture, so it must sample only the region its blit filled.
+  const css = `#big, #small { position: absolute; border-radius: 10px;
+    background: rgba(255, 255, 255, 0.3); backdrop-filter: blur(4px); }
+  #big { left: 8px; top: 8px; width: 150px; height: 100px; }
+  #small { left: 168px; top: 122px; width: 60px; height: 44px; }`;
+  const markup = `<div id="big"></div><div id="small"></div>`;
+  const exe = build("backdrop-pooled", striped(css, markup));
+  const off = shot(exe, "backdrop-pooled-off", false);
+  const on = shot(exe, "backdrop-pooled-on", true);
+  const d = diff(off.image, on.image);
+  const small = regionDiff(off.image, on.image, 168, 122, 228, 166);
+  const st = stats(on.log);
+  const big = regionDiff(off.image, on.image, 8, 8, 158, 108);
+  console.log(`# backdrop-pooled: frames=${st.frames} cancelled=${st.cancelled} max=${d.max}@${d.at} ` +
+              `mean=${d.mean.toFixed(3)} big_max=${big.max} small_max=${small.max}`);
+  ok("backdrop-pooled: both lower on the GPU", st.frames > 0 && st.cancelled === 0,
+     `${st.frames} frames, ${st.cancelled} cancelled`);
+  // The panel's border row differs by a count or two from the replay at its edge; a wrong sample
+  // region scales the stripes and lifts the region's mean by an order of magnitude.
+  ok("backdrop-pooled: the smaller panel samples its own region", small.mean <= 12,
+     `small max ${small.max}/255, mean ${small.mean.toFixed(2)}`);
+}
+
+{
+  // The panel's own border radius cuts the filtered backdrop: its corners show the page, not a
+  // square patch of blurred stripes.
+  const css = `#panel { position: absolute; left: 24px; top: 24px; width: 190px; height: 120px;
+    border-radius: 34px; background: rgba(255, 255, 255, 0.35); backdrop-filter: blur(6px); }`;
+  const exe = build("backdrop-radius", striped(css, `<div id="panel"></div>`));
+  const off = shot(exe, "backdrop-radius-off", false);
+  const on = shot(exe, "backdrop-radius-on", true);
+  const d = diff(off.image, on.image);
+  // The top-left corner of the rounded panel, where the square patch would show.
+  const corner = regionDiff(off.image, on.image, 24, 24, 24 + 30, 24 + 30);
+  const st = stats(on.log);
+  console.log(`# backdrop-radius: frames=${st.frames} cancelled=${st.cancelled} max=${d.max} ` +
+              `mean=${d.mean.toFixed(3)} corner_max=${corner.max} corner_mean=${corner.mean.toFixed(2)}`);
+  ok("backdrop-radius: the panel lowers on the GPU", st.frames > 0 && st.cancelled === 0,
+     `${st.frames} frames, ${st.cancelled} cancelled`);
+  // A square patch of blurred stripes in the corner lifts the corner's mean tenfold; the arc's
+  // own antialiasing keeps a count or two at its edge.
+  ok("backdrop-radius: the filtered backdrop is cut to the panel's radius", corner.mean <= 4,
+     `corner max ${corner.max}/255, mean ${corner.mean.toFixed(2)}`);
+}
+
+{
+  // A chunk the lowering refuses before it reaches the backdrop (here a 90-degree rotation, whose
+  // map is singular) must take the frame's replay: a CPU span would paint the panel without its
+  // backdrop.
+  const css = `#panel { position: absolute; left: 70px; top: 40px; width: 80px; height: 60px;
+    border-radius: 10px; background: rgba(255, 255, 255, 0.35); backdrop-filter: blur(5px);
+    transform: rotate(90deg); }`;
+  const exe = build("backdrop-rotated", striped(css, `<div id="panel"></div>`));
+  const off = shot(exe, "backdrop-rotated-off", false);
+  const on = shot(exe, "backdrop-rotated-on", true);
+  const d = diff(off.image, on.image);
+  const st = stats(on.log);
+  console.log(`# backdrop-rotated: frames=${st.frames} cancelled=${st.cancelled} max=${d.max} ` +
+              `mean=${d.mean.toFixed(3)}`);
+  ok("backdrop-rotated: the frame keeps the replay", st.frames === 0, `${st.frames} GPU frames`);
+  ok("backdrop-rotated: the picture matches the replay", d.size && d.max === 0, `max ${d.max}/255`);
 }
 
 /** A backdrop filter inside an element that needs a group of its own (an opacity) or inside

@@ -1118,12 +1118,21 @@ static int gpu_encode_draws(ScenePass *p, const GpuScene *scene, id<MTLBuffer> t
       bim.dst_box[1] = (float)((double)by / scene->scale);
       bim.dst_box[2] = (float)((double)bw / scene->scale);
       bim.dst_box[3] = (float)((double)bh / scene->scale);
-      // The element's box inside the region the pass read.
-      bim.src_uv[0] = (float)((double)(bx - rx) / (double)rw);
-      bim.src_uv[1] = (float)((double)(by - ry) / (double)rh);
-      bim.src_uv[2] = (float)((double)(bx - rx + bw) / (double)rw);
-      bim.src_uv[3] = (float)((double)(by - ry + bh) / (double)rh);
-      bim.uv_clamp[0] = 0.0f; bim.uv_clamp[1] = 0.0f; bim.uv_clamp[2] = 1.0f; bim.uv_clamp[3] = 1.0f;
+      // The pooled scratch may be larger than this backdrop: the blit filled only its top-left
+      // rw by rh texels, so the box's UVs are against the allocation and sampling is clamped to
+      // the copied region. Against rw/rh a smaller backdrop reusing a larger texture would sample
+      // the whole allocation and paint the wrong pixels.
+      double tw = (double)m->scratchW[p->depth][2], th = (double)m->scratchH[p->depth][2];
+      if (tw < (double)rw) tw = (double)rw;
+      if (th < (double)rh) th = (double)rh;
+      bim.src_uv[0] = (float)((double)(bx - rx) / tw);
+      bim.src_uv[1] = (float)((double)(by - ry) / th);
+      bim.src_uv[2] = (float)((double)(bx - rx + bw) / tw);
+      bim.src_uv[3] = (float)((double)(by - ry + bh) / th);
+      bim.uv_clamp[0] = 0.0f;
+      bim.uv_clamp[1] = 0.0f;
+      bim.uv_clamp[2] = (float)((double)rw / tw);
+      bim.uv_clamp[3] = (float)((double)rh / th);
       bim.tint[0] = bim.tint[1] = bim.tint[2] = bim.tint[3] = bd->alpha;
       bim.texture_id = 0;
       bim.xform_id = 0;
