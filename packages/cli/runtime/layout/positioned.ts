@@ -5,7 +5,7 @@ import { Node, document, boxKids, isInTopLayer } from "../dom.ts";
 import { fitHeight, layoutBox } from "./box.ts";
 import { aspectRatio, aspectW, borderBottom, borderLeft, borderRight, borderTop, boundedRatioH, clampH, clampOrthoWidth, clampW, clipsX, clipsY, display, inlineMirrored, intrinsicBoxW, isIntrinsicSize, isOutOfFlow, isReplaced, len, lenPhys, padH, padV, place, sizeUnit, specH, specW, stretchFill, viewport, zeroIfNaN, allChildren } from "./box-model.ts";
 import { contentMaxWidth, contentMinWidth, maxContentWidth } from "./text.ts";
-import { isVerticalText, lineHeightPx, usedWritingMode } from "../style.ts";
+import { isRtl, isVerticalText, lineHeightPx, usedWritingMode } from "../style.ts";
 import { hasTransform, pageMatrix } from "../transform.ts";
 import { LAYER_FILTER, LAYER_TRANSFORM, willChangeBits } from "../layers.ts";
 import { mul } from "../../shared/css/transforms.ts";
@@ -145,6 +145,114 @@ function orthoBlockAvail(el: Node, cbW: number, staticBlock: number): number {
   return Math.max(0, cbW - start - (Number.isNaN(right) ? 0 : right));
 }
 
+// ---------------------------------------------------------------------------
+// Self-alignment of absolutely positioned boxes (CSS Box Alignment 3 §§6.1-6.2, CSS Position 3
+// §§3.5, 4.1-4.3)
+//
+// `justify-self` aligns along the containing block's inline axis and `align-self` along its block
+// axis, so which property drives a physical axis depends on the containing block's writing mode.
+// The value is resolved once per physical axis into a packed code: the low bits say where the
+// margin box goes (or that the value is `normal`), the flags carry whether the containing block's
+// start edge is the axis's high side and which overflow alignment was asked for.
+
+const SA_NORMAL = 0;
+const SA_LOW = 1; // the physical left or top edge
+const SA_HIGH = 2; // the physical right or bottom edge
+const SA_CENTER = 3;
+const SA_POS = 3;
+const SA_STRETCH = 4; // `stretch`: sized to fill, placed at its fallback (start) when it doesn't
+const SA_CB_START_HIGH = 8;
+const SA_SAFE = 16;
+const SA_UNSAFE = 32;
+
+/**
+ * The self-alignment that applies to an absolutely positioned box along one physical axis
+ * (`horizontal` for x). `auto` behaves as `normal` when placing an absolutely positioned box (CSS
+ * Box Alignment 3 §6.1); `flex-start`/`flex-end` are `start`/`end` outside a flex container;
+ * `self-start`/`self-end` name the box's own edges, which the containing block's writing mode may
+ * put on the other side; `left`/`right` are line-left/line-right in the inline axis and `start` in
+ * the block axis; a baseline position takes its fallback, `start` for `first baseline` and `end`
+ * for `last baseline` (§9.1); `stretch` falls back to `flex-start` where it can't fill (§6.1).
+ */
+function absSelfAlign(el: Node, cbEl: Node, horizontal: boolean, turnedCb: boolean, cbRl: boolean,
+  cbInlineMirrored: boolean): number {
+  // A horizontal containing block runs its inline axis across the page; a turned one down it.
+  const inlineAxis = horizontal !== turnedCb;
+  const prop = inlineAxis ? P.P_JUSTIFY_SELF : P.P_ALIGN_SELF;
+  const v = el.sv[prop];
+  if (v === P.A_AUTO || v === P.A_NORMAL) return SA_NORMAL;
+  const u = el.su[prop];
+  // The containing block's start edge on this axis.
+  const cbStartHigh = horizontal
+    ? (turnedCb ? cbRl : isRtl(cbEl))
+    : (turnedCb && cbInlineMirrored);
+  // The box's own start edge on this axis, in its own writing mode.
+  let selfStartHigh: boolean;
+  if (!isVerticalText(el)) selfStartHigh = horizontal ? isRtl(el) : false;
+  else if (horizontal) {
+    const wm = usedWritingMode(el);
+    selfStartHigh = wm !== P.WM_VERTICAL_LR && wm !== P.WM_SIDEWAYS_LR;
+  } else selfStartHigh = inlineMirrored(el);
+  let pos: number;
+  let flags = (cbStartHigh ? SA_CB_START_HIGH : 0) |
+    (u === P.U_SAFE ? SA_SAFE : u === P.U_UNSAFE ? SA_UNSAFE : 0);
+  const start = cbStartHigh ? SA_HIGH : SA_LOW;
+  const end = cbStartHigh ? SA_LOW : SA_HIGH;
+  switch (v) {
+    case P.A_STRETCH: pos = start; flags |= SA_STRETCH; break;
+    case P.A_CENTER: pos = SA_CENTER; break;
+    case P.A_START: case P.A_FLEX_START: case P.A_BASELINE: pos = start; break;
+    case P.A_END: case P.A_FLEX_END: case P.A_LAST_BASELINE: pos = end; break;
+    case P.A_SELF_START: pos = selfStartHigh ? SA_HIGH : SA_LOW; break;
+    case P.A_SELF_END: pos = selfStartHigh ? SA_LOW : SA_HIGH; break;
+    case P.A_LEFT: case P.A_RIGHT: {
+      if (!inlineAxis) { pos = start; break; }
+      // Line-left is the physical left on a horizontal line, and the top of a vertical one except
+      // in sideways-lr, whose lines run bottom to top (CSS Writing Modes 3 §6.4).
+      const lineLeftHigh = horizontal ? false : usedWritingMode(cbEl) === P.WM_SIDEWAYS_LR;
+      pos = (v === P.A_LEFT) !== lineLeftHigh ? SA_LOW : SA_HIGH;
+      break;
+    }
+    default: return SA_NORMAL;
+  }
+  return pos | flags;
+}
+
+/** Whether the automatic size along an axis is the stretch-fit size (CSS Position 3 §4.1). */
+function absStretchFits(code: number): boolean {
+  return (code & SA_POS) === SA_NORMAL || (code & SA_STRETCH) !== 0;
+}
+
+/**
+ * Where the margin box of size `outer` starts when it is aligned into the inset-modified
+ * containing block running from `a` to `b` in a containing block of size `cbSize` (CSS Position 3
+ * §4.3). A crossed pair of insets is first brought back to an empty block by moving the weaker,
+ * end-side one (§3.5.2). Without `unsafe`, a box that overflows the inset-modified containing
+ * block is kept covering it and inside the overflow limit rect, the union of it and the
+ * containing block, or start-aligned in that rect when it can't fit there either (CSS Box
+ * Alignment 3 §4.4.1.2).
+ */
+function absAlignedStart(code: number, a: number, b: number, cbSize: number, outer: number): number {
+  const startHigh = (code & SA_CB_START_HIGH) !== 0;
+  if (b < a) {
+    if (startHigh) a = b;
+    else b = a;
+  }
+  const pos = code & SA_POS;
+  const free = b - a - outer;
+  let p = pos === SA_LOW ? a : pos === SA_HIGH ? a + free : a + free / 2;
+  if (free >= 0 || (code & SA_UNSAFE) !== 0) return p;
+  const lo = Math.min(a, 0);
+  const hi = Math.max(b, cbSize);
+  if (outer > hi - lo) return startHigh ? hi - outer : lo;
+  // Cover the inset-modified containing block: start at or before a, end at or after b.
+  const min = Math.max(b - outer, lo);
+  const max = Math.min(a, hi - outer);
+  if (p < min) p = min;
+  if (p > max) p = max;
+  return p;
+}
+
 /** Lays out and places one out-of-flow box, then the out-of-flow boxes inside it. */
 export function placeOutOfFlow(el: Node): void {
   const cb = containingBlock(el);
@@ -246,6 +354,13 @@ export function placeOutOfFlow(el: Node): void {
   // whose own writing mode runs down the page as well lays its content out in the frame's axes and
   // layoutBox takes the inline size first; a horizontal box in that containing block keeps the
   // page's axes, where the width comes first.
+  // The self-alignment along each physical axis; `normal` keeps the stretch-fit sizing and the
+  // inset-and-margin placement below.
+  const alX = absSelfAlign(el, cbEl, true, turnedCb, cbRl, inlineTurned);
+  const alY = absSelfAlign(el, cbEl, false, turnedCb, cbRl, inlineTurned);
+  const fillX = absStretchFits(alX);
+  const fillY = absStretchFits(alY);
+
   el.inVtext = turnedCb && isVerticalText(el) ? 1 : 0;
   if (turnedCb) {
     const vEl = el.inVtext !== 0;
@@ -287,7 +402,8 @@ export function placeOutOfFlow(el: Node): void {
       // §3.5.1), so crossed insets still leave a negative margin its room.
       inline = Math.max(0, Math.max(0, cbH - startInline - (hB ? pBottom : 0)) - pmt - pmb);
     }
-    if (Number.isNaN(inline) && hT && hB && !replaced) inline = Math.max(0, cbH - pTop - pBottom - pmt - pmb);
+    // Any other self-alignment leaves the box its fit-content size (CSS Position 3 §4.1).
+    if (Number.isNaN(inline) && hT && hB && !replaced && fillY) inline = Math.max(0, cbH - pTop - pBottom - pmt - pmb);
     if (vEl && Number.isNaN(inline)) inline = maxContentWidth(el, cbW, cbH);
     if (!Number.isNaN(inline)) inline = vEl ? clampW(el, inline, cbH) : clampH(el, inline, cbH, cbH);
     // The block size — the width — is the one asked for, the one left and right pin, or, for a
@@ -318,7 +434,7 @@ export function placeOutOfFlow(el: Node): void {
         block = own;
       } else block = own + padH(el, cbH) - padH(el, cbW);
     }
-    if (Number.isNaN(block) && hL && hR && !replaced) {
+    if (Number.isNaN(block) && hL && hR && !replaced && fillX) {
       block = Math.max(0, cbW - pLeft - pRight - pml - pmr);
     } else if (Number.isNaN(block) && !vEl && !replaced) {
       const start = hL ? pLeft : hR ? 0 : staticBlock;
@@ -348,7 +464,7 @@ export function placeOutOfFlow(el: Node): void {
     if (Number.isNaN(block)) el.w = vEl ? clampH(el, el.w, cbH, cbW) : clampOrthoWidth(el, el.w, cbW, cbH);
     el.fixedViewport = el.sv[P.P_POSITION] === P.POS_FIXED && cb === null;
     placeInFrame(el, cbW, cbH, cbRl, inlineTurned, staticBlock, staticRelY, startInlinePad, padX, padY, coX, coY,
-      scrolledOf(el, cb));
+      scrolledOf(el, cb), alX, alY);
     return;
   }
   // A box whose top and bottom say how tall it is has a definite height already, and its content's
@@ -361,7 +477,9 @@ export function placeOutOfFlow(el: Node): void {
   // An intrinsic height keyword is a definite size of its own: the offsets don't pin it to the
   // containing block, they only leave it room to be measured in (CSS Sizing 3, Position 3).
   const intrinsicH = isIntrinsicSize(el.su[P.P_HEIGHT]);
-  const pinned = Number.isNaN(h) && hasT && hasB && !replaced && !intrinsicH
+  // Only `normal` and `stretch` fill the inset-modified height; any other self-alignment leaves
+  // the box its fit-content height, aligned into that block below (CSS Position 3 §§4.1, 4.3).
+  const pinned = Number.isNaN(h) && hasT && hasB && !replaced && !intrinsicH && fillY
     ? Math.max(0, cbH - top - bottom - mt - mb) : NaN;
   const contentH = Number.isNaN(pinned) ? NaN : Math.max(0, pinned - padV(el, cbW));
   const basisH = Number.isNaN(h) ? contentH : Math.max(0, h - padV(el, cbW));
@@ -382,7 +500,7 @@ export function placeOutOfFlow(el: Node): void {
     // A table with `width: auto` is shrink-to-fit whatever its offsets say: two offsets
     // over-constrain the equation and the one at the inline end is ignored (CSS 2.1 §17.5.2,
     // §10.3.7), which is what browsers do with `position: absolute; left: 1px; right: 1px`.
-    if (hasL && hasR && !table) {
+    if (hasL && hasR && !table && fillX) {
       const pinned = Math.max(0, cbW - left - right - ml - mr);
       w = clampW(el, pinned, cbW);
     } else {
@@ -422,7 +540,7 @@ export function placeOutOfFlow(el: Node): void {
       if (el.su[P.P_MIN_WIDTH] === P.U_AUTO && !clipsX(el)) {
         w = clampW(el, Math.max(w, contentMinWidth(el, cbW, false)), cbW);
       }
-    } else if (!specWidth && !(hasL && hasR) && hasT && hasB) {
+    } else if (!specWidth && !(hasL && hasR) && hasT && hasB && !Number.isNaN(pinned)) {
       // Only the offsets give a definite size, and it is the height: the width follows the ratio.
       h = pinned;
       w = clampW(el, aspectW(el, h, cbW), cbW);
@@ -442,14 +560,19 @@ export function placeOutOfFlow(el: Node): void {
 
   // Horizontal position within the containing block's padding box.
   let x: number;
-  if (hasL && hasR && specWidth) {
-    // Both offsets and the width are fixed: auto margins take the rest (margin: auto centers).
+  if (hasL && hasR && (specWidth || !fillX) && (autoL || autoR)) {
+    // Both offsets are fixed and the width doesn't fill between them: auto margins take the rest
+    // (margin: auto centers; CSS Position 3 §4.2).
     const spare = cbW - left - right - el.w - (autoL ? 0 : ml) - (autoR ? 0 : mr);
     if (autoL && autoR) {
       ml = spare / 2;
       x = aox + left + ml;
     } else if (autoL) x = aox + left + spare;
     else x = aox + left + ml;
+  } else if (hasL && hasR && (alX & SA_POS) !== SA_NORMAL) {
+    // Otherwise justify-self (align-self in a vertical containing block) aligns the margin box in
+    // the inset-modified containing block (CSS Position 3 §4.3).
+    x = aox + absAlignedStart(alX, left, cbW - right, cbW, el.w + ml + mr) + ml;
   } else if (hasL) x = aox + left + ml;
   else if (hasR) x = aox + cbW - right - el.w - mr;
   // static position: where the box would have gone, which the block axis measures from the
@@ -463,11 +586,13 @@ export function placeOutOfFlow(el: Node): void {
   const autoT = sizeUnit(el, P.P_MARGIN_TOP) === P.U_AUTO;
   const autoB = sizeUnit(el, P.P_MARGIN_BOTTOM) === P.U_AUTO;
   let y: number;
-  if (hasT && hasB && specHeight) {
+  if (hasT && hasB && (specHeight || !fillY) && (autoT || autoB)) {
     const spare = cbH - top - bottom - el.h - (autoT ? 0 : mt) - (autoB ? 0 : mb);
     if (autoT && autoB) y = aoy + top + spare / 2;
     else if (autoT) y = aoy + top + spare;
     else y = aoy + top + mt;
+  } else if (hasT && hasB && (alY & SA_POS) !== SA_NORMAL) {
+    y = aoy + absAlignedStart(alY, top, cbH - bottom, cbH, el.h + mt + mb) + mt;
   } else if (hasT) y = aoy + top + mt;
   else if (hasB) y = aoy + cbH - bottom - el.h - mb;
   else y = staticRelY + mt;
@@ -768,7 +893,7 @@ function scrolledOf(el: Node, cb: Node | null): number[] {
  */
 function placeInFrame(el: Node, cbW: number, cbH: number, rl: boolean, rtlInline: boolean, staticBlock: number,
   staticInline: number, startPad: number, padX: number, padY: number, coX: number, coY: number,
-  scrolled: number[]): void {
+  scrolled: number[], alX: number, alY: number): void {
   // Percentage margins measure the containing block's inline size, which runs down the page here.
   const ml = zeroIfNaN(lenPhys(el, P.P_MARGIN_LEFT, cbH));
   const mr = zeroIfNaN(lenPhys(el, P.P_MARGIN_RIGHT, cbH));
@@ -793,7 +918,11 @@ function placeInFrame(el: Node, cbW: number, cbH: number, rl: boolean, rtlInline
   // right one in a right-to-left frame. An over-constrained axis keeps that start inset, which is
   // `right` there and `left` in a left-to-right frame (CSS2.1 10.6.4, mapped by Writing Modes §7.1).
   let block: number;
-  if (hasL && hasR && !Number.isNaN(el.w)) {
+  if (hasL && hasR && (alX & SA_POS) !== SA_NORMAL && !autoL && !autoR) {
+    // align-self aligns the margin box across the inset-modified containing block (CSS Position 3
+    // §4.3), with the block-start edge of the frame as its start.
+    block = absAlignedStart(alX, left, cbW - right, cbW, el.w + ml + mr) + ml;
+  } else if (hasL && hasR && !Number.isNaN(el.w)) {
     const spare = cbW - left - right - el.w - (autoL ? 0 : ml) - (autoR ? 0 : mr);
     if (autoL && autoR) block = left + spare / 2;
     else if (autoL) block = left + spare;
@@ -813,7 +942,10 @@ function placeInFrame(el: Node, cbW: number, cbH: number, rl: boolean, rtlInline
     ? cbH - (el.wasInline ? el.staticFlow : startPad) - el.h - mb
     : staticInline + mt;
   let inline: number;
-  if (hasT && hasB && !Number.isNaN(el.h)) {
+  if (hasT && hasB && (alY & SA_POS) !== SA_NORMAL && !autoT && !autoB) {
+    // justify-self aligns it down the inset-modified containing block (CSS Position 3 §4.3).
+    inline = absAlignedStart(alY, top, cbH - bottom, cbH, el.h + mt + mb) + mt;
+  } else if (hasT && hasB && !Number.isNaN(el.h)) {
     const spare = cbH - top - bottom - el.h - (autoT ? 0 : mt) - (autoB ? 0 : mb);
     // Two auto margins take an equal share of what the box leaves, unless that is negative: then
     // the inline-start margin stays zero and the inline-end one takes the deficit (CSS2.1 10.3.7),
