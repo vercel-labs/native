@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { decodePng } from "./png.ts";
 import type { Image } from "./png.ts";
 import { gradientImage } from "../shared/css/gradients.ts";
+import { CS_HSL, CS_HWB, CS_OKLCH, HUE_SHORTER, interpolateWide, packWide, parseColor, wideColor, wideOfPacked } from "../shared/css/colors.ts";
 
 let failed = 0;
 function check(name: string, bad: string | null): void {
@@ -40,6 +41,33 @@ check("sRGB stops keep their packed form alone",
 const p3 = encoded("linear-gradient(color(display-p3 1 0 0) 10%, red 90%)");
 check("a color() stop outside sRGB keeps its coordinates and its position",
   /^L\|180\|0\|0\|\d+\/[^|]+:10:\d+\|4278190335:90:\d+$/.test(p3) ? null : p3);
+
+// --- The mix ----------------------------------------------------------------
+
+// CSS Color 4 section 12.3 premultiplies a colour's components but leaves a polar space's hue to
+// follow the interpolation parameter itself, so the hue of a half mix is the halfway hue whatever
+// the stops' alphas are. This midpoint is oklch(65% 0.35 90) before the output gamut maps it.
+const quarter = wideColor("oklch(65% 0.35 30 / 0.25)")!;
+const solid = wideColor("oklch(65% 0.35 150)")!;
+const halfway = interpolateWide(quarter, solid, 0.5, CS_OKLCH, HUE_SHORTER);
+const hue90 = wideColor("oklch(65% 0.35 90)")!;
+check("a polar hue interpolates with t, not the alpha-weighted parameter",
+  halfway.slice(0, 3).every((x, i) => Math.abs(x - hue90[i]) < 1e-6) && Math.abs(halfway[3] - 0.625) < 1e-9
+    ? null : `got ${halfway.map((x) => x.toFixed(6)).join(", ")}, want oklch(65% 0.35 90) at alpha 0.625`);
+
+// hsl() and hwb() are conversions of sRGB, which CSS Color 4 section 12 runs over its extended
+// range: a display-p3 stop (color(srgb 1.0930 -0.2267 -0.1501), section 11.1) mixes from those
+// unclipped, unquantized values. The half mix with #ff8000 has a green channel of 35 in hsl() and
+// 37 in hwb(); clipping the stop to rgb(255 0 0) and quantizing the pair first would make it 64.
+const p3Red = wideColor("color(display-p3 1 0 0)")!;
+const orange = wideOfPacked(parseColor("#ff8000")!);
+const rgbOf = (c: number): number[] => [(c >>> 24) & 255, (c >>> 16) & 255, (c >>> 8) & 255];
+const hslHalf = rgbOf(packWide(interpolateWide(p3Red, orange, 0.5, CS_HSL, HUE_SHORTER)));
+const hwbHalf = rgbOf(packWide(interpolateWide(p3Red, orange, 0.5, CS_HWB, HUE_SHORTER)));
+check("in hsl mixes a display-p3 stop's extended sRGB",
+  hslHalf[0] === 255 && Math.abs(hslHalf[1] - 35) <= 1 && hslHalf[2] === 0 ? null : `got rgb(${hslHalf.join(", ")})`);
+check("in hwb mixes a display-p3 stop's extended sRGB",
+  hwbHalf[0] === 255 && Math.abs(hwbHalf[1] - 37) <= 1 && hwbHalf[2] === 0 ? null : `got rgb(${hwbHalf.join(", ")})`);
 
 // --- The computed text -------------------------------------------------------
 
@@ -96,9 +124,10 @@ check("a legacy gradient survives a computed-text round trip",
 // lab, the same cancellation in CIE Lab. #d: display-p3 primaries in the default sRGB space,
 // mixed through sRGB's extended transfer function. #e: a stop outside sRGB with an sRGB one.
 // #f: a colour hint at the midpoint, which samples the same mix. #g: the stops written through
-// custom properties, as Tailwind's gradient utilities compose them.
+// custom properties, as Tailwind's gradient utilities compose them. #j and #k: a display-p3 stop
+// in hsl() and hwb(), which mix its extended sRGB coordinates rather than the clipped ones.
 const PAGE = `<!doctype html>
-<html><head><meta name="native-window" content="width=320, height=280"><style>
+<html><head><meta name="native-window" content="width=320, height=340"><style>
 body { margin: 0; background: #ffffff; }
 div { position: absolute; left: 0; width: 100px; height: 20px; }
 #a { top: 0; background-image: linear-gradient(to right in oklab, oklch(0.6 0.4 140), oklch(0.6 0.4 320)); }
@@ -112,9 +141,11 @@ div { position: absolute; left: 0; width: 100px; height: 20px; }
      background-image: linear-gradient(var(--stops)); }
 #h { top: 210px; background-image: linear-gradient(to right in oklab, oklch(0.6 0.4 140), oklch(0.6 0.4 320)); }
 #i { top: 240px; }
+#j { top: 270px; background-image: linear-gradient(to right in hsl, color(display-p3 1 0 0), #ff8000); }
+#k { top: 300px; background-image: linear-gradient(to right in hwb, color(display-p3 1 0 0), #ff8000); }
 </style></head><body>
 <div id="a"></div><div id="b"></div><div id="c"></div><div id="d"></div><div id="e"></div>
-<div id="f"></div><div id="g"></div><div id="h"></div><div id="i"></div>
+<div id="f"></div><div id="g"></div><div id="h"></div><div id="i"></div><div id="j"></div><div id="k"></div>
 <script src="app.ts"></script>
 </body></html>`;
 
@@ -154,6 +185,10 @@ check("a colour hint mixes from the exact stops", near(img, 50, 160, [128, 128, 
 check("a gradient written through var() mixes from the exact stops", near(img, 50, 190, [128, 128, 128]));
 // #i's gradient is #h's computed text with the wide stops still in oklch().
 check("reapplying a gradient's computed text keeps its stops' coordinates", near(img, 50, 250, [128, 128, 128]));
+// #j and #k mix the display-p3 stop from its extended sRGB coordinates: their green channel is
+// 35 and 37, where clipping the stop to rgb(255 0 0) first would give 64.
+check("in hsl mixes a display-p3 stop from its extended sRGB", near(img, 50, 280, [255, 35, 0]));
+check("in hwb mixes a display-p3 stop from its extended sRGB", near(img, 50, 310, [255, 37, 0]));
 // The ends are the stops mapped into sRGB, the colour a solid fill of them paints.
 check("the gradient starts at its first stop, mapped into sRGB", near(img, 0, 10, [0, 171, 0], 8));
 check("the gradient ends at its last stop, mapped into sRGB", near(img, 99, 10, [220, 0, 255], 8));
