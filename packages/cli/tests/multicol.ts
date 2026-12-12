@@ -47,6 +47,10 @@ body { margin: 0; background: #ffffff; font: 10px/1 sans-serif; }
 #m10 { columns: 2; column-gap: 0; width: 200px; height: 100px; column-fill: auto; margin-top: 20px; }
 #m10 > div { height: 20px; font-size: 0; }
 #m10 #q10 { margin-left: 10%; background: #ffff00; }
+#m11, #m12 { columns: 2; column-gap: 0; width: 200px; margin-top: 20px; }
+#m11 > div, #m12 > div { column-span: all; height: 10px; font-size: 0; background: #0000ff; }
+#m11 #t11a { margin-bottom: 20px; } #m11 #t11b { margin-top: 30px; }
+#m12 #t12a { margin-bottom: -20px; } #m12 #t12b { margin-top: 30px; }
 .c1 { background: #ff0000; } .c2 { background: #00ff00; } .c3 { background: #0000ff; } .c4 { background: #ffff00; }
 </style></head><body>
 <div id="m0"><div id="g1"><div id="g1a"></div><div id="g1b"></div></div></div>
@@ -60,6 +64,8 @@ body { margin: 0; background: #ffffff; font: 10px/1 sans-serif; }
 <div id="m8"><div id="s8"></div></div>
 <div id="m9"><div id="s9"></div></div>
 <div id="m10"><div id="q10"></div></div>
+<div id="m11"><div id="t11a"></div><div id="t11b"></div></div>
+<div id="m12"><div id="t12a"></div><div id="t12b"></div></div>
 <script src="app.ts"></script>
 </body></html>`;
 
@@ -69,7 +75,8 @@ window.addEventListener("load", () => {
   for (const id of ["m0", "g1", "g1a", "g1b",
                     "m1", "a1", "a2", "a3", "a4", "m2", "b1", "b2", "m3", "c1", "s3", "c2",
                     "m4", "d1", "d2", "d3", "d4", "m5", "e1", "e2", "e3", "e4", "m6", "f1", "f2",
-                    "m7", "n7", "m8", "s8", "m9", "s9", "m10", "q10"]) {
+                    "m7", "n7", "m8", "s8", "m9", "s9", "m10", "q10",
+                    "m11", "t11a", "t11b", "m12", "t12a", "t12b"]) {
     const r = document.getElementById(id)!.getBoundingClientRect();
     rects.push([id, Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)]);
   }
@@ -179,6 +186,17 @@ check("a child inside a column resolves its percentage margins against the colum
   mt10 !== undefined && near(rects.q10?.[0], (rects.m10?.[0] ?? 0) + 10) && near(rects.q10?.[1], mt10) &&
   near(rects.q10?.[2], 90),
   JSON.stringify([rects.m10, rects.q10]));
+
+// Two spanners in a row are adjoining block boxes, so the first one's bottom margin collapses with
+// the second one's top margin: the largest positive margin plus the most negative one.
+const gap = (a: string, b: string): number | undefined =>
+  rects[a] === undefined || rects[b] === undefined ? undefined : rects[b][1] - (rects[a][1] + rects[a][3]);
+check("adjacent spanners collapse their positive margins",
+  near(gap("t11a", "t11b"), 30) && near(rects.m11?.[3], 50),
+  JSON.stringify([rects.m11, rects.t11a, rects.t11b]));
+check("adjacent spanners collapse a negative margin with a positive one",
+  near(gap("t12a", "t12b"), 10) && near(rects.m12?.[3], 30),
+  JSON.stringify([rects.m12, rects.t12a, rects.t12b]));
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

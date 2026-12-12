@@ -118,11 +118,24 @@ export function layoutMulticol(el: Node, innerW: number, innerH: number, pl: num
 
   // A run of columns, then a spanner, then another run: each run is laid out on its own and the
   // whole content stacks down the box.
+  // The spanner laid out last, while nothing has followed it yet: where its border box ends and
+  // its signed bottom margin, which the next spanner collapses with and anything else sits below.
+  let pending = false;
+  let pendEnd = 0;
+  let pendMb = 0;
   let i = 0;
   while (i < pieces.length) {
     let j = i;
     while (j < pieces.length && !pieces[j].span) j++;
     const run = pieces.slice(i, j);
+    if (run.length > 0 && pending) {
+      // The columns below a spanner start under its bottom margin, on the next row boundary; the
+      // margin does not collapse with the column content.
+      pending = false;
+      contentH = Math.max(contentH, pendEnd + pendMb);
+      base = contentH;
+      if (rowStep > 0) base = Math.ceil((base - 1e-6) / rowStep) * rowStep;
+    }
     if (run.length > 0) {
       const frag = fragmentedRun(run);
       let total = 0;
@@ -180,8 +193,18 @@ export function layoutMulticol(el: Node, innerW: number, innerH: number, pl: num
       // them, so the columns after it start at the next row boundary below it (CSS Multicol 2).
       const p = pieces[j];
       // A spanner takes whole rows: it starts at the row boundary below the row before it.
-      if (rowStep > 0 && base > 1e-6) base = Math.ceil((base - 1e-6) / rowStep) * rowStep;
-      const top = base + p.mt;
+      let top: number;
+      if (pending) {
+        // Two spanners in a row are adjoining block boxes: the bottom margin of the first and the
+        // top margin of the second collapse into the largest positive one plus the most negative
+        // one (CSS Multi-column 1 §6.1, CSS 2.1 §8.3.1).
+        const pos = Math.max(0, pendMb, p.mt);
+        const neg = Math.min(0, pendMb, p.mt);
+        top = pendEnd + pos + neg;
+      } else {
+        if (rowStep > 0 && base > 1e-6) base = Math.ceil((base - 1e-6) / rowStep) * rowStep;
+        top = base + p.mt;
+      }
       // An auto horizontal margin takes the room the spanner leaves in the box, and two of them
       // share it (CSS 2.1 §10.3.3), so `margin: 0 auto` centres the spanner across the columns.
       let left = p.ml;
@@ -194,16 +217,19 @@ export function layoutMulticol(el: Node, innerW: number, innerH: number, pl: num
       p.c.x = pl + left;
       p.c.y = pt + top;
       place(p.c);
-      // The spanner's own margin-bottom is part of what the box holds: it sits between the
-      // spanner and whatever the columns below it reach, and the box is as tall as both.
-      contentH = Math.max(contentH, top + p.h + p.mb);
-      base = contentH;
-      if (rowStep > 0) base = Math.ceil((base - 1e-6) / rowStep) * rowStep;
+      // The bottom margin stays open until the next piece: a spanner right after collapses with
+      // it, columns or the end of the box sit below it.
+      contentH = Math.max(contentH, top + p.h);
+      pending = true;
+      pendEnd = top + p.h;
+      pendMb = p.mb;
       i = j + 1;
     } else {
       i = j;
     }
   }
+  // The spanner's own margin-bottom is part of what the box holds, and the box is as tall as it.
+  if (pending) contentH = Math.max(contentH, pendEnd + pendMb);
   if (wrapped) {
     // Every row of columns drew its own rules, a row of columns tall.
     if (!Number.isNaN(own) && own > el.colRulesH) el.colRulesH = own;
