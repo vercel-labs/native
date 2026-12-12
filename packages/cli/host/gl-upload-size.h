@@ -1,0 +1,66 @@
+// The byte count an uncompressed texture upload reads, checked at the FFI boundary.
+//
+// The WebGL 2 runtime refuses a view shorter than its region before it calls the host, but the
+// host must not trust that: it receives a pointer and a length, and the driver reads
+// width*height*depth bytes-per-pixel of it. This header lets each host refuse the upload when the
+// length it was handed cannot cover that read, so a short view can never be walked past. It
+// assumes the host's own UNPACK_ALIGNMENT of 1 (each host sets it), which is the tight count.
+
+#ifndef NATIVE_GL_UPLOAD_SIZE_H
+#define NATIVE_GL_UPLOAD_SIZE_H
+
+#include <stddef.h>
+
+/** Bytes per pixel for a format/type pair, or 0 for a pair this check does not know; the driver
+ *  then raises the mismatch itself, before it reads any of the data. */
+static size_t gl_pixel_bytes(double format, double type) {
+  int components;
+  switch ((unsigned)format) {
+    case 0x1906: /* ALPHA */ case 0x1909: /* LUMINANCE */ case 0x1903: /* RED */
+    case 0x8D94: /* RED_INTEGER */ case 0x1902: /* DEPTH_COMPONENT */ components = 1; break;
+    case 0x190A: /* LUMINANCE_ALPHA */ case 0x8227: /* RG */ case 0x8228: /* RG_INTEGER */
+      components = 2; break;
+    case 0x1907: /* RGB */ case 0x8C40: /* SRGB_EXT */ case 0x8D98: /* RGB_INTEGER */
+      components = 3; break;
+    case 0x1908: /* RGBA */ case 0x8C42: /* SRGB_ALPHA_EXT */ case 0x8D99: /* RGBA_INTEGER */
+      components = 4; break;
+    case 0x84F9: /* DEPTH_STENCIL */ components = 0; break;
+    default: return 0;
+  }
+  switch ((unsigned)type) {
+    case 0x1401: /* UNSIGNED_BYTE */ case 0x1400: /* BYTE */
+      return (size_t)components;
+    case 0x1403: /* UNSIGNED_SHORT */ case 0x1402: /* SHORT */ case 0x140B: /* HALF_FLOAT */
+      return (size_t)components * 2u;
+    case 0x1405: /* UNSIGNED_INT */ case 0x1404: /* INT */ case 0x1406: /* FLOAT */
+      return (size_t)components * 4u;
+    case 0x8363: /* UNSIGNED_SHORT_5_6_5 */
+      return (unsigned)format == 0x1907u ? 2u : 0u;
+    case 0x8033: /* UNSIGNED_SHORT_4_4_4_4 */ case 0x8034: /* UNSIGNED_SHORT_5_5_5_1 */
+    case 0x8368: /* UNSIGNED_INT_2_10_10_10_REV */ case 0x8C3E: /* UNSIGNED_INT_5_9_9_9_REV */
+      return (unsigned)format == 0x1908u ? 4u : 0u;
+    case 0x8C3B: /* UNSIGNED_INT_10F_11F_11F_REV */
+      return (unsigned)format == 0x1907u ? 4u : 0u;
+    case 0x84FA: /* UNSIGNED_INT_24_8 */
+      return (unsigned)format == 0x84F9u ? 4u : 0u;
+    case 0x8DAD: /* FLOAT_32_UNSIGNED_INT_24_8_REV */
+      return (unsigned)format == 0x84F9u ? 8u : 0u;
+    default:
+      return 0;
+  }
+}
+
+/** Whether an upload of `width` x `height` x `depth` from a view of `n` bytes stays inside it.
+ *  An unknown format/type pair or a non-positive dimension answers 1: the driver's own error is
+ *  the right one there, and it raises it without reading the data. */
+static int gl_upload_fits(double width, double height, double depth, double format, double type,
+                          size_t n) {
+  size_t bytes = gl_pixel_bytes(format, type);
+  if (bytes == 0u) return 1;
+  if (!(width > 0.0) || !(height > 0.0) || !(depth > 0.0)) return 1;
+  // The lengths in play are far below 2^53, so the product is exact in a double.
+  double need = width * height * depth * (double)bytes;
+  return !(need > (double)n);
+}
+
+#endif
