@@ -440,10 +440,15 @@ export function pushText(style: Node, owner: Node, text: string, out: Piece[]): 
     if (lineBreaks === null) {
       pushWord(style, owner, visibleControls(text.slice(i, j)), out);
     } else {
-      // A line may start at each break the system's line breaker gives inside this word.
+      // A line may start at each break the system's line breaker gives inside this word. A break
+      // at a soft hyphen is not one of them: `pushWord` keeps the soft hyphen as a piece of its
+      // own, so the mark is drawn where the break is taken and `hyphens: none` takes the
+      // opportunity away with it. Splitting the word here would drop the mark and leave the
+      // break standing whatever `hyphens` says.
       let a = i;
       for (const o of lineBreaks) {
         if (o <= a || o >= j) continue;
+        if (text.charCodeAt(o - 1) === 0xad || text.charCodeAt(o) === 0xad) continue;
         pushWord(style, owner, visibleControls(text.slice(a, o)), out, a > i);
         a = o;
       }
@@ -467,7 +472,9 @@ function pushWord(style: Node, owner: Node, word: string, out: Piece[], brk = fa
     return;
   }
   if (style.sv[P.P_HYPHENS] === P.HY_NONE) {
-    out.push(new Piece(K_TEXT, style, owner, word.replace(/\u00ad/g, "")));
+    // A word of soft hyphens alone leaves no text: an empty piece would hide the character before it.
+    const text = word.replace(/\u00ad/g, "");
+    if (text !== "") out.push(new Piece(K_TEXT, style, owner, text));
     return;
   }
   // A soft hyphen at either edge of the word has no line to break: the edge is one already.
@@ -1166,120 +1173,209 @@ export function balanceLines(pieces: Piece[], avail: number, lines: Line[], inde
 }
 
 /**
- * The lines one group of pieces wraps to, balanced: the smallest width that still takes the
- * same number of lines leaves them as even as the text allows. A group a word can't be broken
- * in, or one outside the six lines balancing covers, keeps the lines it came with.
+ * The evenest lines a group of pieces can be broken into: the same number of lines it wraps to,
+ * with the words handed out so that no line is much wider than another — a word moves down
+ * whenever that evens the lines out, which the greedy break the block wrapped with never does.
+ * A group outside the six lines balancing covers, or one whose pieces give no such break, keeps
+ * the lines it came with.
  */
 function balanceSegment(seg: Piece[], avail: number, indent: number): Line[] {
   // A group ends at its forced break, when it has one: the break is not a word and the line it
   // opens belongs to the content after it, so only the pieces before it are balanced here.
   const trailing = seg.length > 0 && seg[seg.length - 1].kind === K_BREAK ? seg[seg.length - 1] : null;
   const body = trailing === null ? seg : seg.slice(0, -1);
-  const natural = breakLines(body, avail, undefined, indent);
   const finish = (lines: Line[]): Line[] => {
     // The break ends the group's last line; one that clears floats opens the line the next
     // group starts on, and that line is the natural one after this group.
     if (trailing !== null && lines.length > 0) lines[lines.length - 1].forced = true;
     return lines;
   };
+  const natural = breakLines(body, avail, undefined, indent);
   if (natural.length < 2 || natural.length > 6) return finish(natural);
   if (body.length === 0 || body.some((p) => p.kind === K_BREAK)) return finish(natural);
-  // Where a line may start: after a space or a soft hyphen, or before a piece the text marked as
-  // a break opportunity. This is a partition problem, not a width search: an even split of a
-  // 16-word block is 6/5/5, which no greedy layout at one width can produce (it makes 6/6/4 at
-  // every width that keeps three lines).
-  const starts: number[] = [0];
-  for (let i = 1; i < body.length; i++) {
-    const prev = body[i - 1], cur = body[i];
-    if (prev.kind === K_SPACE || prev.kind === K_PSPACE || prev.kind === K_BSPACE ||
-      prev.kind === K_SHY || cur.brk) starts.push(i);
+  // The search reads the same pieces the line breaker wraps: a space `collapseSpaces` drops
+  // across an inline box edge is no break candidate, whatever style the dropped space carries,
+  // and a run that may break inside a word (`word-break: break-all`, `line-break: anywhere`) is
+  // split into its characters, each a place a line may start, as `breakLines` splits it.
+  const pieces = splitWords(collapseSpaces(body), avail, indent);
+  markRunBoundaryBreaks(pieces);
+  const even = evenLines(pieces, avail, indent, natural.length);
+  // Balancing never leaves a block more ragged than it wrapped: a word too wide for a line of
+  // its own, or a break the pieces don't offer, keeps the lines as they came.
+  return even === null || spread(even) >= spread(natural) ? finish(natural) : finish(even);
+}
+
+/** How far apart the widest and the narrowest of a run of lines are. */
+function spread(lines: Line[]): number {
+  let lo = Number.POSITIVE_INFINITY;
+  let hi = 0;
+  for (const line of lines) {
+    let w = 0;
+    for (const item of line.items) if (item.x + item.w > w) w = item.x + item.w;
+    if (w < lo) lo = w;
+    if (w > hi) hi = w;
   }
-  starts.push(body.length);
-  if (starts.length < natural.length + 1) return finish(natural);
-  // The search below is quadratic in the number of opportunities, and hostile text (thousands
-  // of tiny soft-hyphen-only words that still wrap to six lines) can offer very many. Past a
-  // generous cap the block keeps its natural wrap, so balancing stays bounded.
-  const MAX_STARTS = 512;
-  if (starts.length > MAX_STARTS) return finish(natural);
-  // A range's width, with the spaces at either edge left out, from prefix sums and the nearest
-  // non-space on each side: each range is O(1), so the six-line search is bounded by the cap.
-  const prefix: number[] = [0];
-  for (let i = 0; i < body.length; i++) prefix.push(prefix[i] + body[i].w);
-  const nextNonSpace: number[] = new Array(body.length + 1);
-  nextNonSpace[body.length] = body.length;
-  for (let i = body.length - 1; i >= 0; i--) nextNonSpace[i] = body[i].kind === K_SPACE ? nextNonSpace[i + 1] : i;
-  const prevNonSpace: number[] = new Array(body.length);
-  let nonSpace = -1;
-  for (let i = 0; i < body.length; i++) {
-    if (body[i].kind !== K_SPACE) nonSpace = i;
-    prevNonSpace[i] = nonSpace;
+  return hi - lo;
+}
+
+/**
+ * Whether the piece at `i` is an atomic inline a line may start at because the text just before
+ * it, past any inline box edges, lets the line break there.
+ */
+function atomicAfterText(seg: Piece[], i: number): boolean {
+  const p = seg[i];
+  if (p.kind !== K_ATOMIC && p.kind !== K_ATABLE) return false;
+  for (let j = i - 1; j >= 0; j--) {
+    const q = seg[j];
+    if (q.kind === K_OPEN || q.kind === K_CLOSE || q.kind === K_ABS) continue;
+    return q.kind === K_TEXT && q.text !== "" && atomicBoundary(lastCodePoint(q.text));
   }
-  const width = (a: number, b: number): number => {
-    const lo = nextNonSpace[a];
-    if (lo >= b) return 0;
-    const hi = prevNonSpace[b - 1];
-    return hi < lo ? 0 : prefix[hi + 1] - prefix[lo];
+  return false;
+}
+
+/** Whether a piece is a run of spaces, which a line breaks around rather than at. */
+function isSpacePiece(kind: number): boolean {
+  return kind === K_SPACE || kind === K_PSPACE || kind === K_BSPACE;
+}
+
+/**
+ * The pieces broken into `count` lines as evenly as the places a line may start allow, or null
+ * when no such break exists. A shortest-path search over those places prices each line by the
+ * room it leaves unused, so a line much shorter than its neighbours costs more than one that
+ * gives a word to the line below it. A group of more than 400 break opportunities is left as it
+ * wrapped: balancing is for the short block, and this keeps a long one from being searched.
+ */
+function evenLines(seg: Piece[], avail: number, indent: number, count: number): Line[] | null {
+  // The character a line starting at a piece would begin with, read as the line breaker reads it:
+  // an atomic box stands in as U+FFFC, a soft hyphen as the mark it draws, and inline box edges
+  // are stepped over to the first content piece the search would hand the line.
+  const startChar = (i: number): string => {
+    for (let j = i; j < seg.length; j++) {
+      const p = seg[j];
+      if (p.kind === K_OPEN || p.kind === K_CLOSE || p.kind === K_ABS) continue;
+      if (p.kind === K_TEXT) return firstCodePoint(p.text);
+      if (p.kind === K_SHY) return "-";
+      return "￼";
+    }
+    return "￼";
   };
-  const n = natural.length;
-  const total = width(0, body.length);
-  const target = total / n;
+  // The places a line may start, as the line breaker finds them: at the first piece, after a
+  // space, after a soft hyphen, beside an atomic box, and at a piece the text marked breakable.
+  // A break taken at a soft hyphen keeps the mark on the line it ends, which the loop below adds
+  // back: the slice a chosen line is built from ends before the hyphen, as `commit` draws it only
+  // when the line breaker itself takes the break.
+  const starts: number[] = [0];
+  for (let i = 1; i < seg.length; i++) {
+    if (isSpacePiece(seg[i].kind) || seg[i].kind === K_BREAK) continue;
+    const prev = seg[i - 1];
+    const space = isSpacePiece(prev.kind) ? prev : null;
+    // A line may also start at an atomic inline that directly follows text: CSS gives that break
+    // as it gives the one after the box, unless the text before the box glues to it, as a word
+    // joiner does. The inline box edges between the two stay with the text, as the line breaker
+    // queues them with it.
+    if (space === null && !seg[i].brk && atomicAfterText(seg, i)) {
+      if (noWrapStyle(seg[i].style)) continue;
+      starts.push(i);
+      continue;
+    }
+    if (!seg[i].brk && space === null && prev.kind !== K_ATOMIC && prev.kind !== K_ATABLE) continue;
+    // Beside an atomic inline CSS gives the break itself, past UAX #14's own answer — except
+    // where the text that starts the line glues to the box, as a word joiner does. The line
+    // breaker keeps the box and that text together, so the search may not part them either.
+    if (space === null && !seg[i].brk && (prev.kind === K_ATOMIC || prev.kind === K_ATABLE) &&
+      !atomicBoundary(startChar(i))) continue;
+    // The line breaker gives no opportunity after a space, or before a piece, that may not wrap:
+    // `white-space: nowrap` and `text-wrap: nowrap` keep the text together, so the search may not
+    // break there either. It reads the style the break leaves hanging — the space's, or else the
+    // piece's own — as `commit` does.
+    if (noWrapStyle(space !== null ? space.style : seg[i].style)) continue;
+    starts.push(i);
+  }
   const m = starts.length;
+  if (m < count || m > 400) return null;
+  const pos = (j: number): number => (j < m ? starts[j] : seg.length);
+  // The width of the pieces up to a place, and of the collapsible spaces that end there: a space
+  // a line breaks after hangs at its edge and takes no room on the line.
+  const prefix: number[] = [0];
+  const trim: number[] = [0];
+  for (let i = 0; i < seg.length; i++) {
+    prefix.push(prefix[i] + seg[i].w);
+    trim.push(seg[i].kind === K_SPACE ? trim[i] + seg[i].w : 0);
+  }
+  const width = (i: number, j: number): number => {
+    const end = pos(j);
+    return prefix[end] - prefix[pos(i)] - trim[end];
+  };
+  const room = (i: number): number => avail - (i === 0 ? indent : 0);
+  // cost[k][j]: the lines k lines cover the first j places with, and where the k-th started.
+  const INF = Number.POSITIVE_INFINITY;
   const cost: number[][] = [];
   const from: number[][] = [];
-  for (let k = 0; k <= n; k++) {
-    cost.push(new Array(m).fill(Infinity));
-    from.push(new Array(m).fill(-1));
+  for (let k = 0; k <= count; k++) {
+    cost.push(new Array<number>(m + 1).fill(INF));
+    from.push(new Array<number>(m + 1).fill(-1));
   }
   cost[0][0] = 0;
-  for (let k = 1; k <= n; k++) {
-    for (let i = 1; i < m; i++) {
-      for (let j = k - 1; j < i; j++) {
-        const prev = cost[k - 1][j];
-        if (prev === Infinity) continue;
-        const w = width(starts[j], starts[i]);
-        if (w > (j === 0 ? avail - indent : avail) + 0.5) continue;
-        const c = prev + (w - target) * (w - target);
-        if (c < cost[k][i]) {
-          cost[k][i] = c;
-          from[k][i] = j;
+  for (let k = 1; k <= count; k++) {
+    for (let j = k; j <= m; j++) {
+      for (let i = k - 1; i < j; i++) {
+        const before = cost[k - 1][i];
+        if (before === INF) continue;
+        const w = width(i, j);
+        // A line that is one word too wide for the box stands: there is nowhere to break it.
+        const stands = w <= room(i) + 0.5 || j === i + 1;
+        if (!stands) continue;
+        const slack = room(i) - w;
+        const total = before + slack * slack;
+        if (total < cost[k][j]) {
+          cost[k][j] = total;
+          from[k][j] = i;
         }
       }
     }
   }
-  if (cost[n][m - 1] === Infinity) return finish(natural);
-  const cuts: number[] = [];
-  for (let k = n, i = m - 1; k > 0; k--) {
-    const j = from[k][i];
-    if (j < 0) return finish(natural);
-    cuts.push(i);
-    i = j;
+  if (cost[count][m] === INF) return null;
+  // Walk the chosen starts back out, then break each range of pieces onto its own line: a range
+  // that takes two lines means the pieces don't break where the search thought, so it is left
+  // alone.
+  const breaks: number[] = [m];
+  for (let k = count, j = m; k > 0; k--) {
+    j = from[k][j];
+    if (j < 0) return null;
+    breaks.push(j);
   }
-  cuts.push(0);
-  cuts.reverse();
-  const out: Line[] = [];
-  for (let k = 0; k < n; k++) {
-    const a = starts[cuts[k]], b = starts[cuts[k + 1]];
-    // A soft hyphen at the break is the mark the taken break shows: breakLines places it only
-    // when a following piece pushes the line over, and here the slice ends at the break.
-    const last = body[b - 1];
-    const shy = b > a && last.kind === K_SHY ? last : null;
-    const slice = body.slice(a, shy === null ? b : b - 1);
-    const built = breakLines(slice, avail, undefined, k === 0 ? indent : 0);
-    if (built.length !== 1) return finish(natural);
+  const lines: Line[] = [];
+  for (let k = count - 1; k >= 0; k--) {
+    const a = breaks[k + 1];
+    const b = breaks[k];
+    const from = pos(a);
+    const to = pos(b);
+    // A soft hyphen at the break is the mark the taken break shows: the line breaker places it
+    // only when a following piece pushes the word over, and a range built on its own has none.
+    // The edges of an inline box that ends there stay with the line, past the hyphen.
+    let end = to;
+    while (end > from && (seg[end - 1].kind === K_OPEN || seg[end - 1].kind === K_CLOSE ||
+      seg[end - 1].kind === K_ABS)) end--;
+    const shy = end > from && seg[end - 1].kind === K_SHY ? seg[end - 1] : null;
+    const slice = shy === null
+      ? seg.slice(from, to)
+      : [...seg.slice(from, end - 1), ...seg.slice(end, to)];
+    const part = breakLines(slice, avail, undefined, a === 0 ? indent : 0);
+    if (part.length !== 1) return null;
+    const line = part[0];
     if (shy !== null) {
-      const line = built[0];
       const tail = line.items.length > 0 ? line.items[line.items.length - 1] : null;
       if (tail !== null && tail.kind === K_TEXT && tail.style === shy.style) {
         tail.text += "-";
         tail.w = textWidth(tail.style, tail.text);
       } else {
-        const item = new Placed(K_TEXT, shy.style, shy.owner, "-", 0, shy.w, shy.w);
-        line.items.push(item);
+        const x = tail === null ? 0 : tail.x + tail.w;
+        line.items.push(new Placed(K_TEXT, shy.style, shy.owner, "-", x, shy.w, shy.w));
       }
     }
-    out.push(built[0]);
+    lines.push(line);
   }
-  return out.length === n ? finish(out) : finish(natural);
+  return lines;
 }
 
 /**

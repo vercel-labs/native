@@ -182,6 +182,7 @@ function initTables(): void {
   set(P.P_TEXT_WRAP_MODE, P.TWM_WRAP, P.U_NONE);
   set(P.P_TEXT_WRAP_STYLE, P.TWS_AUTO, P.U_NONE);
   set(P.P_DIRECTION, P.DIR_LTR, P.U_NONE);
+  set(P.P_UNICODE_BIDI, P.UB_NORMAL, P.U_NONE);
   set(P.P_WRITING_MODE, P.WM_HORIZONTAL_TB, P.U_NONE);
   set(P.P_TEXT_SHADOW, -1, P.U_LIST);
   // text-decoration-inset starts as auto at both ends: a length the line metrics choose.

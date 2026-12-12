@@ -91,6 +91,7 @@ export const FAST_TESTS: ReadonlySet<string> = new Set([
   "svg-filter-core.ts",
   "testharness-helpers.ts",
   "transform-math.ts",
+  "unicode-bidi.ts",
   "vendored-declaration-pairing.ts",
   "vk-backend-smoke.ts",
   "vk-present-live.ts",
