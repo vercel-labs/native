@@ -3,6 +3,7 @@
 // (shared/css/), so a script-set declaration and a style attribute compile alike.
 
 import { document, Element, Node, ShadowRoot } from "./dom.ts";
+import type { UsedTrack } from "./dom.ts";
 import { parseSelector, setStrictListArguments, splitTopLevel } from "../shared/css/selectors.ts";
 import { highlights } from "./highlights.ts";
 import * as P from "../shared/props.ts";
@@ -419,6 +420,30 @@ function stretchKeyword(pct: number): string {
 function numberText(n: number): string {
   const r = Math.round(n * 1000) / 1000;
   return r === 0 ? "0" : String(r);
+}
+
+/** The names two adjacent line-name sets give the line they share, each one once. */
+function lineNamesJoin(a: string[], b: string[]): string[] {
+  const out = a.slice();
+  for (const n of b) if (!out.includes(n)) out.push(n);
+  return out;
+}
+
+/**
+ * A resolved track listing: every used track as its px size, with the line names that separate
+ * them. The names of the lines either side of a track make up one bracketed set, and the names
+ * after the last track follow it (CSS Grid 1 §7.2.6).
+ */
+function usedTracksText(list: UsedTrack[]): string {
+  const parts: string[] = [];
+  for (let i = 0; i < list.length; i++) {
+    const names = i === 0 ? list[0].names : lineNamesJoin(list[i - 1].endNames, list[i].names);
+    if (names.length > 0) parts.push("[" + names.join(" ") + "]");
+    parts.push(numberText(list[i].size) + "px");
+  }
+  const end = list[list.length - 1].endNames;
+  if (end.length > 0) parts.push("[" + end.join(" ") + "]");
+  return parts.join(" ");
 }
 
 function lengthText(v: number, u: number): string {
@@ -1366,17 +1391,15 @@ export class StyleDeclaration {
     }
     const corner = RADIUS_NAMES.indexOf(prop);
     if (corner >= 0) return this.cornerText(corner);
-    // A template with an `auto-fill` or `auto-fit` repeat prints the tracks the last layout
-    // resolved it to, since how many copies fit is only known once the box has been laid out.
+    // A grid container reports the tracks it used, each one in pixels and with the line names
+    // between them; that listing is the resolved value of a track listing (CSS Grid 1 §7.2.6,
+    // CSSOM resolved values). Only a box that lays out as a grid has a used listing: an element
+    // with no box of its own, or one that isn't a grid container, keeps its computed value.
     if (prop === "grid-template-columns" || prop === "grid-template-rows") {
       const id = P.propertyId(prop);
-      if (id >= 0 && this.el.su[id] === P.U_LIST) {
-        const list = trackList(this.el.sv[id]);
-        const repeats = list !== null && list.some((t) => t.repeat !== undefined);
-        const used = prop === "grid-template-columns" ? this.el.gridUsedCols : this.el.gridUsedRows;
-        if (repeats && used.length > 0) {
-          return used.map((px) => numberText(Math.round(px * 100) / 100) + "px").join(" ");
-        }
+      if (this.computed && id >= 0 && this.el.su[id] === P.U_LIST && hasLayoutBox(this.el)) {
+        const used = prop === "grid-template-columns" ? this.el.gridUsedColTracks : this.el.gridUsedRowTracks;
+        if (used !== null && used.length > 0) return usedTracksText(used);
       }
     }
     // One property, two slots: the block and inline alignments print as one pair.
