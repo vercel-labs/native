@@ -55,10 +55,6 @@ const apps = list.length > 0
   : JSON.parse(readFileSync(join(root, "scripts", "ci", "launch-apps.json"), "utf8")).examples as string[];
 ok("the launch app list is not empty", apps.length > 0, `${apps.length}`);
 
-/** Apps that still replay for a feature with no GPU lowering yet, with the reason the test
- *  accepts and a promise to remove the entry when that feature lands. */
-const BACKDROP_ONLY = new Set(["ui-dashboard"]); // backdrop-filter, Stage F
-
 const dir = mkdtempSync(join(tmpdir(), "native-gpu-launch-apps-"));
 
 for (const app of apps) {
@@ -86,21 +82,11 @@ for (const app of apps) {
   const f = frames(log);
   console.log(`# ${app}: frames=${f.count} max_fallbacks=${f.fallbacks} rasters=${f.rasters} ` +
               `group_kb=${f.kb} cancelled=${f.cancelled} backdrop=${f.backdrop}`);
-  if (BACKDROP_ONLY.has(app)) {
-    // The dashboard's header uses backdrop-filter, which has no GPU lowering yet (Stage F). Its
-    // frames may replay for exactly that reason and nothing else: every cancelled frame is
-    // explained by a backdrop replay, and a built frame or a fallback span still fails.
-    const explainedOnly = f.cancelled > 0 && f.cancelled === f.backdrop && f.fallbacks === 0;
-    ok(`${app}: replays only for its backdrop filters (Stage F)`, explainedOnly,
-       `${f.cancelled} cancelled, ${f.backdrop} backdrop replays, ${f.fallbacks} fallback spans, ` +
-       `${f.count} GPU frames`);
-  } else {
-    ok(`${app}: a GPU raster frame was reported`, f.count > 0, `${f.count} frames`);
-    ok(`${app}: no frame falls back to the CPU raster`, f.count > 0 && f.fallbacks === 0,
-       `${f.fallbacks} fallback spans`);
-    ok(`${app}: no frame cancels to the CPU raster`, f.cancelled === 0,
-       `${f.cancelled} cancelled frames`);
-  }
+  ok(`${app}: a GPU raster frame was reported`, f.count > 0, `${f.count} frames`);
+  ok(`${app}: no frame falls back to the CPU raster`, f.count > 0 && f.fallbacks === 0,
+     `${f.fallbacks} fallback spans`);
+  ok(`${app}: no frame cancels to the CPU raster`, f.cancelled === 0,
+     `${f.cancelled} cancelled frames`);
 }
 
 writeFileSync(join(dir, "apps.txt"), apps.join("\n"));

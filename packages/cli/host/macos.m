@@ -9734,7 +9734,10 @@ void host_open(double width, double height, const uint8_t *title, size_t title_l
       ml.device = MTLCreateSystemDefaultDevice();
       if (ml.device != nil) {
         ml.pixelFormat = MTLPixelFormatBGRA8Unorm;
-        ml.framebufferOnly = YES;
+        // A backdrop filter reads the pixels painted behind its element, which on a window frame
+        // are the drawable's: the rasterizer copies that region, so the drawable cannot be
+        // framebuffer-only. (Rendering into it is unchanged; this only allows reading it back.)
+        ml.framebufferOnly = gpu_raster_on() ? NO : YES;
         // Three drawables, as a browser's compositor keeps: one on the display, one waiting for
         // its refresh, and one for the next frame, so feeding a frame never waits for the display.
         ml.maximumDrawableCount = 3;
@@ -14072,6 +14075,28 @@ static void mac_gpu_fallback_cancel(void *ctx, GpuScene *s) {
   g_job_count = 0;
 }
 
+/** What a backdrop filter's chain asks the GPU scene for: the blur's sigma in CSS units. A chain
+ *  with a colour step, a drop shadow or several steps keeps the group on the replay until the
+ *  backdrop pipeline's matrix is wired into the encoder. */
+static int mac_gpu_backdrop_spec(void *ctx, const void *cmdv, GpuBackdropSpec *out) {
+  (void)ctx;
+  const Cmd *c = (const Cmd *)cmdv;
+  if (c->kind != CMD_EFFECT_PUSH || c->text == NULL) return 0;
+  EffectSpec spec;
+  effect_spec_parse(&spec, c->text);
+  int bcount = spec.bcount < 0 ? -spec.bcount : spec.bcount;
+  if (bcount <= 0 || !(spec.alpha > 0)) return 0;
+  double sigma = 0.0;
+  for (int i = 0; i < bcount; i++) {
+    if (spec.bops[i].kind != FK_BLUR) return 0;
+    double b = spec.bops[i].a > 0.0 ? spec.bops[i].a : 0.0;
+    sigma = sqrt(sigma * sigma + b * b);
+  }
+  out->sigma = sigma;
+  out->has_color = 0;
+  return 1;
+}
+
 static GpuHostHooks g_mac_gpu_hooks = {
   NULL,
   NULL, // the backend is filled in when a frame starts
@@ -14084,6 +14109,7 @@ static GpuHostHooks g_mac_gpu_hooks = {
   mac_gpu_fallback_raster_batch,
   mac_gpu_fallback_flush,
   mac_gpu_fallback_cancel,
+  mac_gpu_backdrop_spec,
 };
 
 // --- The GPU raster frame entry points -------------------------------------------------------
