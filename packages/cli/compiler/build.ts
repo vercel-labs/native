@@ -7,7 +7,7 @@ import { readFileSync, writeFileSync, copyFileSync, mkdirSync, mkdtempSync, exis
 import { dirname, join, relative, resolve, basename, extname, sep } from "node:path";
 import { spawn, spawnSync, type SpawnOptions } from "node:child_process";
 import { availableParallelism, tmpdir, totalmem } from "node:os";
-import { createRequire, registerHooks } from "node:module";
+import { builtinModules, createRequire, registerHooks } from "node:module";
 import { createHash, randomUUID } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { installedPackage, nodeModulesDirs } from "./installed.ts";
@@ -25,6 +25,8 @@ import { BuildCache, cacheEnabled, fastKey, hashText, programIdentity, programKe
 import { FEATURES_FILE, FEATURES_SPECIFIER, below, featuresSource, scanFeatures, transparentRenderer, type FeatureScan, type Source as FeatureSource } from "./features.ts";
 import { findScriptc } from "./scriptc.ts";
 export { findScriptc } from "./scriptc.ts";
+import { IMPORT_CONDITIONS, REQUIRE_CONDITIONS, NATIVE_CONDITION } from "./conditions.ts";
+export { IMPORT_CONDITIONS, REQUIRE_CONDITIONS } from "./conditions.ts";
 import { PAGE_TABLES_DIR, PAGE_TABLES_FILE } from "../shared/page-tables.ts";
 import { writeUpdateConfig } from "./updates.ts";
 import { BuildProgress, parseTimingLine, type TimingEvent } from "./progress.ts";
@@ -137,16 +139,31 @@ const esmResolve = typeof registerHooks === "function";
 // A package's "import" condition names the ESM build, which is the one an app's `import` runs;
 // require() would find its CommonJS build instead, whose requires scriptc can't compile.
 // import.meta.resolve only ever resolves from native's own file, so a resolve hook hands the
-// loader the app file to resolve from.
+// loader the app file to resolve from. The runtime's own condition goes with Node's, so a package
+// that ships a `native` build resolves to it here exactly as it does in the dev bundle.
 if (esmResolve) {
   registerHooks({
     resolve(specifier, context, nextResolve) {
       if (probeParent !== null && specifier.startsWith(PROBE)) {
-        return nextResolve(specifier.slice(PROBE.length), { ...context, parentURL: probeParent });
+        return nextResolve(specifier.slice(PROBE.length), {
+          ...context,
+          parentURL: probeParent,
+          conditions: probeConditions(context.conditions),
+        });
       }
       return nextResolve(specifier, context);
     },
   });
+}
+
+/** Node's resolve conditions with the runtime's and the browser's added in front, once each: the
+ *  set an exports object is read with is the one IMPORT_CONDITIONS names, plus whatever else the
+ *  running Node accepts (its `module-sync`, for one). Node keeps the process's conditions; a
+ *  package that ships a `native`, `browser` or `node` build resolves by its own key order, the
+ *  same way the dev bundle's esbuild resolves it. */
+function probeConditions(conditions: readonly string[] | undefined): string[] {
+  const merged = [NATIVE_CONDITION, "browser", ...(conditions ?? [])];
+  return merged.filter((condition, index) => merged.indexOf(condition) === index);
 }
 
 /** The file a specifier names, resolved as Node's ESM loader would from the importing file, so
@@ -184,6 +201,18 @@ function resolveSpecifier(spec: string, fromFile: string, appDir: string): strin
  *  through the extensions and index files require tries. A path Node won't resolve, but a bundler
  *  would have (an extensionless import of a .ts source), is tried as a source file. */
 function resolveRequired(spec: string, fromFile: string, appDir: string): string | null {
+  // A bare require resolves through the package's own exports map first, with the conditions a
+  // require takes here (native, then require/node/browser/default): Node's createRequire can't be
+  // given the runtime's condition, and the dev bundle's esbuild can, so a package that ships a
+  // native CommonJS build beside its plain one must be read the same way by both.
+  const bareSpec = !spec.startsWith(".") && !spec.startsWith("/") && !/^[a-z][a-z0-9+.-]*:/i.test(spec);
+  if (spec.startsWith("#")) {
+    const mappedImport = requiredImportsFile(spec, fromFile, appDir);
+    if (mappedImport !== null) return mappedImport;
+  } else if (bareSpec) {
+    const mapped = requiredExportsFile(spec, fromFile, appDir);
+    if (mapped !== null) return mapped;
+  }
   const from = (parent: string): string | null => {
     const dir = dirname(parent);
     try {
@@ -196,8 +225,65 @@ function resolveRequired(spec: string, fromFile: string, appDir: string): string
   };
   const hit = from(fromFile);
   if (hit !== null) return hit;
-  const bare = !spec.startsWith(".") && !spec.startsWith("/") && !/^[a-z][a-z0-9+.-]*:/i.test(spec);
-  return bare ? from(join(appDir, "_.js")) : null;
+  return bareSpec ? from(join(appDir, "_.js")) : null;
+}
+
+/** The JavaScript a package's exports map names for a require of `spec`, with the conditions a
+ *  require accepts (REQUIRE_CONDITIONS). The `types` condition names a declaration, not the code
+ *  a copy runs, so it is skipped. Null when the package has no exports map for the subpath, and
+ *  the caller falls back to Node's own resolution. */
+function requiredExportsFile(spec: string, fromFile: string, appDir: string): string | null {
+  // A builtin is the host's, never a package of the same name: the dev bundle leaves "events" (and
+  // every other builtin) to the island's Node require, and a build that vendored a userland
+  // package called "events" would run different code.
+  if (builtinModules.indexOf(spec) >= 0) return null;
+  const pkg = packageNameOf(spec);
+  const parts = spec.split("/");
+  const subpath = spec.startsWith("@") ? parts.slice(2).join("/") : parts.slice(1).join("/");
+  const found = resolvePackageDir(pkg, fromFile) ?? resolvePackageDir(pkg, join(appDir, "_.js"));
+  if (found === null) return null;
+  const map = found.data.exports;
+  // `exports` may be one string or an array for the root, or the subpath/condition object. Any
+  // form it takes decides the entry; `main` is only for a package with no `exports` at all.
+  if (map !== undefined && map !== null) {
+    let entry: { value: any; match: string } | null = null;
+    if (typeof map === "string" || Array.isArray(map)) {
+      if (subpath === "") entry = { value: map, match: "" };
+    } else if (typeof map === "object") {
+      // The map may key subpaths ("./x") or conditions for the root (native/require/default): an
+      // object with no subpath key is the root entry's condition object.
+      const keys = Object.keys(map);
+      const bySubpath = keys.some((key) => key === "." || key.startsWith("./"));
+      entry = bySubpath
+        ? exportsEntry(map, subpath === "" ? "." : "./" + subpath)
+        : subpath === "" ? { value: map, match: "" } : null;
+    }
+    if (entry === null) return null;
+    const file = exportsRuntimeFile(entry.value, found.dir, entry.match, REQUIRE_CONDITIONS);
+    return file === null ? null : copyableFile(sourceFileFor(file) ?? "");
+  }
+  if (subpath === "" && typeof found.data.main === "string") {
+    return copyableFile(sourceFileFor(join(found.dir, found.data.main)) ?? "");
+  }
+  return null;
+}
+
+/** The file a package's own `imports` map (`#internal`) names for a require, with the conditions a
+ *  require accepts. Node's createRequire can't be given the runtime's condition, so the map is
+ *  read here, and the bundle's esbuild resolves the same entry from its own conditions. */
+function requiredImportsFile(spec: string, fromFile: string, appDir: string): string | null {
+  const scope = packageScope(fromFile);
+  if (scope === null) return null;
+  const value = importsValue(scope.data.imports, spec);
+  if (value === undefined) return null;
+  // The chosen target is a relative path inside the package, or a bare package specifier: a bare
+  // one resolves through that package's exports map with the same conditions, as esbuild does.
+  const target = runtimeTarget(value, REQUIRE_CONDITIONS);
+  if (target === null) return null;
+  if (target.startsWith("./") || target.startsWith("../") || target.startsWith("/")) {
+    return copyableFile(sourceFileFor(join(scope.dir, target)) ?? "");
+  }
+  return requiredExportsFile(target, join(scope.dir, "_.js"), appDir);
 }
 
 /** The file itself when this build can copy it, null when it holds nothing to copy ("" included,
@@ -330,9 +416,10 @@ function importsDeclarationTarget(value: any, dir: string): string | null {
   }
   if (value !== null && typeof value === "object") {
     // `types` names the declaration; the other conditions name the JavaScript that runs, whose
-    // sibling declares it. Node's object order decides between them, as it does for exports.
+    // sibling declares it. Node's object order decides between them, as it does for exports, and
+    // the runtime's own condition is one of the ones a declaration accepts.
     for (const key of Object.keys(value)) {
-      if (key !== "types" && key !== "node" && key !== "import" && key !== "default" && key !== "browser") continue;
+      if (!acceptedCondition(key, IMPORT_CONDITIONS)) continue;
       const hit = importsDeclarationTarget(value[key], dir);
       if (hit !== null) return hit;
     }
@@ -1071,14 +1158,13 @@ function packageManifest(pkg: string, file: string): { dir: string; data: any } 
 /** The type declarations an exports-map entry names. Only a `types` condition names one: the
  *  other conditions name the JavaScript that runs, which a copy must not be checked against. The
  *  condition's own value may be an object, as DefinitelyTyped writes it. */
-/** The conditions a bare import resolves with: a CommonJS declaration takes the package's
- *  `require` build, an ES module declaration its `import` build. A dual package names different
- *  types for the two, and picking the wrong one hands the program the other module's types.
- *  `node` is a condition of the runtime scriptc produces and `default` is the catch-all; the
- *  map's own key order decides among the conditions the importing declaration accepts, as Node
- *  and TypeScript resolve an exports object, so these lists name what is accepted, not an order. */
-export const IMPORT_CONDITIONS = ["import", "node", "browser", "default"] as const;
-export const REQUIRE_CONDITIONS = ["require", "node", "browser", "default"] as const;
+/** The conditions a bare import resolves with (see conditions.ts): a CommonJS declaration takes
+ *  the package's `require` build, an ES module declaration its `import` build, and both take the
+ *  runtime's `native` build ahead of them. A dual package names different types for the two, and
+ *  picking the wrong one hands the program the other module's types. `node` is a condition of the
+ *  runtime scriptc produces and `default` is the catch-all; the map's own key order decides among
+ *  the conditions the importing declaration accepts, as Node and TypeScript resolve an exports
+ *  object, so these lists name what is accepted, not an order. */
 
 /** Whether an exports or imports map key is a condition this resolution accepts: `types` names a
  *  declaration outright, `default` is the fallback, and the rest are the importing module's. */
@@ -1143,6 +1229,34 @@ function exportsFile(value: any, dir: string, match: string, conditions: readonl
   for (const key of Object.keys(value)) {
     if (!acceptedCondition(key, conditions)) continue;
     const hit = exportsFile(value[key], dir, match, conditions);
+    if (hit !== null) return hit;
+  }
+  return null;
+}
+
+/** The JavaScript file an exports-map value names, following its conditions: `types` names a
+ *  declaration rather than code, so it never answers here. */
+function exportsRuntimeFile(value: any, dir: string, match: string, conditions: readonly string[]): string | null {
+  const target = runtimeTarget(value, conditions, match);
+  return target === null ? null : join(dir, target);
+}
+
+/** The target string an exports/imports map value names under these conditions, with a `*` match
+ *  substituted. The target may be relative to the package or a bare specifier; the caller decides
+ *  how to resolve it. */
+function runtimeTarget(value: any, conditions: readonly string[], match: string = ""): string | null {
+  if (typeof value === "string") return value.replace(/\*/g, match);
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const hit = runtimeTarget(item, conditions, match);
+      if (hit !== null) return hit;
+    }
+    return null;
+  }
+  if (value === null || typeof value !== "object") return null;
+  for (const key of Object.keys(value)) {
+    if (key === "types" || !acceptedCondition(key, conditions)) continue;
+    const hit = runtimeTarget(value[key], conditions, match);
     if (hit !== null) return hit;
   }
   return null;
