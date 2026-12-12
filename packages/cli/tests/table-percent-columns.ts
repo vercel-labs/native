@@ -1,0 +1,122 @@
+// A percentage column beside columns the table sizes: the share is of the table's width, the
+// other columns keep the room they need of their own first, and a cell spanning both does not
+// squeeze the share (CSS 2.1 17.5.2.2; css-tables' table-colspan-percent-auto).
+//   node tests/table-percent-columns.ts
+
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { decodePng } from "./png.ts";
+
+const PAGE = `<!doctype html>
+<html><head><meta name="native-window" content="width=800, height=600"><style>
+body { margin: 0; font: 16px/1 monospace; }
+table { border-spacing: 0; width: 400px; }
+td { padding: 0; }
+.g { height: 20px; background-color: #008000; }
+.b { height: 20px; background-color: #0000ff; }
+.wide { height: 10px; }
+/* A 90% column beside an empty auto column, under a cell spanning both that needs 380px: the
+   share keeps 360px and the auto column takes the 40px left. */
+#case1 { position: absolute; left: 0; top: 0; }
+/* A 100% column beside a 100px one: the length width is kept, the share takes the 300px left. */
+#case2 { position: absolute; left: 0; top: 100px; }
+/* The same spanning case under border-collapse with 1px lines, as css-tables'
+   table-colspan-percent-auto has it. The table's content width is 399px (its border box holds
+   half of each outer line), so the 90% share is an extent of 359.1px: a 358.1px width plus the
+   halves of the two lines inside it. The auto column's extent is the 39.9px left, as a 10%
+   column's would be in the reference. */
+#case3 { position: absolute; left: 0; top: 200px; }
+#case3 table { border-collapse: collapse; }
+#case3 td { border: 1px solid #000; }
+/* A 50% column beside two auto columns that a 300px cell spans: those columns keep the 300px
+   the cell needs of them, and the share takes the 100px left. */
+#case4 { position: absolute; left: 0; top: 300px; }
+</style></head><body>
+<div id="case1"><table><tr><td style="width: 90%"><div class="g"></div></td><td><div class="b"></div></td></tr>
+  <tr><td colspan="2"><div class="wide" style="width: 380px"></div></td></tr></table></div>
+<div id="case2"><table><tr><td style="width: 100%"><div class="g"></div></td>
+  <td style="width: 100px"><div class="b"></div></td></tr></table></div>
+<div id="case3"><table><tr><td style="width: 90%"><div class="g"></div></td><td><div class="b"></div></td></tr>
+  <tr><td colspan="2"><div class="wide" style="width: 380px"></div></td></tr></table></div>
+<div id="case4"><table><tr><td style="width: 50%"><div class="g"></div></td><td><div class="b"></div></td>
+  <td></td></tr><tr><td></td><td colspan="2"><div class="wide" style="width: 300px"></div></td></tr></table></div>
+</body></html>`;
+
+const dir = mkdtempSync(join(tmpdir(), "native-table-percent-"));
+writeFileSync(join(dir, "index.html"), PAGE);
+const exe = join(dir, "app");
+const build = spawnSync("node", ["compiler/cli.ts", "build", dir, "-o", exe], { encoding: "utf8" });
+if (build.status !== 0) throw new Error(`build failed\n${build.stderr}`);
+const png = join(dir, "out.png");
+const run = spawnSync(exe, [], { encoding: "utf8", env: { ...process.env, NATIVE_SNAPSHOT: png } });
+if (run.status !== 0) throw new Error(`render failed\n${run.stderr}`);
+
+let failed = 0;
+function check(name: string, ok: boolean, detail = ""): void {
+  if (!ok) failed++;
+  console.log(`${ok ? "ok  " : "FAIL"} ${name}${ok || detail === "" ? "" : ` — ${detail}`}`);
+}
+
+const img = decodePng(png);
+// The snapshot is two device pixels per CSS pixel.
+const px = (x: number, y: number): number[] => {
+  const o = (y * img.w + x) * 4;
+  return [img.rgba[o], img.rgba[o + 1], img.rgba[o + 2]];
+};
+const near = (p: number[], c: number[]): boolean =>
+  Math.abs(p[0] - c[0]) < 8 && Math.abs(p[1] - c[1]) < 8 && Math.abs(p[2] - c[2]) < 8;
+const GREEN = [0x00, 0x80, 0x00];
+const BLUE = [0x00, 0x00, 0xff];
+
+/** The first contiguous run of `c` in device row `y`, as [start, end], or null. */
+function run1(y: number, c: number[]): number[] | null {
+  let start = -1;
+  for (let x = 0; x <= img.w; x++) {
+    const hit = x < img.w && near(px(x, y), c);
+    if (hit && start < 0) start = x;
+    if (!hit && start >= 0) return [start, x - 1];
+  }
+  return null;
+}
+/** A run's width in CSS px. */
+const cssW = (r: number[] | null): number => (r === null ? -1 : (r[1] - r[0] + 1) / 2);
+
+{
+  const g = run1(20, GREEN);
+  const b = run1(20, BLUE);
+  check("a 90% column keeps its share beside a cell spanning it", cssW(g) === 360, `green ${cssW(g)}`);
+  check("the auto column beside it takes the 40px left", cssW(b) === 40, `blue ${cssW(b)}`);
+}
+
+{
+  const g = run1(220, GREEN);
+  const b = run1(220, BLUE);
+  check("a 100% column leaves a 100px column its width", cssW(g) === 300, `green ${cssW(g)}`);
+  check("the 100px column keeps it", cssW(b) === 100, `blue ${cssW(b)}`);
+}
+
+{
+  const g = run1(420, GREEN);
+  const b = run1(420, BLUE);
+  check("a collapsed 90% share is an extent with its lines' halves", Math.abs(cssW(g) - 358.1) <= 0.5,
+    `green ${cssW(g)}`);
+  check("the collapsed auto column takes the rest of the extent", Math.abs(cssW(b) - 38.9) <= 0.5,
+    `blue ${cssW(b)}`);
+}
+
+{
+  const g = run1(620, GREEN);
+  const b = run1(620, BLUE);
+  check("a spanning cell over auto columns only keeps its room from the share",
+    cssW(g) === 100, `green ${cssW(g)}`);
+  // The spanning cell's 300px is shared by the two empty auto columns.
+  check("the auto columns hold the spanning cell", cssW(b) === 150, `blue ${cssW(b)}`);
+}
+
+if (failed > 0) {
+  console.error(`\n${failed} percentage column check${failed === 1 ? "" : "s"} failed`);
+  process.exit(1);
+}
+console.log("\nall percentage column checks passed");
