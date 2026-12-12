@@ -163,6 +163,10 @@ export const GLOBALS: { file: string; values: string[]; types: string[] }[] = [
     ],
     types: [
       "SVGPathElement",
+      "SVGTextContentElement",
+      "SVGTextElement",
+      "SVGTextPathElement",
+      "SVGTSpanElement",
       "TexImageSource",
       "AddEventListenerOptions",
       "AnimationEventInit",
