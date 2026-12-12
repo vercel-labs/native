@@ -204,7 +204,10 @@ function fnRecord(token: string): number[] | null {
     if (kind === TK_TRANSLATE) {
       if (args.length < 1 || args.length > 2) return null;
       if (!len(args[0], 1)) return null;
+      // translate(tx) leaves ty at the 0 of its grammar, which is a zero length and keeps its
+      // unit when the function is written back out (CSS Values 4 § 9.2, CSSOM § 6.7.2).
       if (args.length > 1) { if (!len(args[1], 3)) return null; }
+      else rec[4] = P.U_PX;
       return record(rec, np);
     }
     if (kind === TK_TRANSLATE_X || kind === TK_TRANSLATE_Y) {
@@ -701,8 +704,11 @@ function numText(n: number): string {
   return String(Math.round(n * 10000) / 10000);
 }
 
-/** A length as CSS writes it, with the unit it was written in. */
+/** A length as CSS writes it, with the unit it was written in. A math function carries the id of
+ *  its expression row, and serializes as that expression, simplified (CSS Values 4 § 10.13), not
+ *  as the id read as a pixel length. */
 export function lengthText(v: number, u: number): string {
+  if (u === P.U_EXPR) return exprText(v);
   const n = numText(v);
   switch (u) {
     case P.U_PCT: return n + "%";
