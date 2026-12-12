@@ -101,9 +101,14 @@ function justifyOffsets(mode: number, free: number, n: number, safe: boolean): n
   if (safe && free < 0) return [0, 0];
   if (mode === P.J_CENTER) return [free / 2, 0];
   if (mode === P.J_END) return [free, 0];
-  // A spacing mode given less room than its items need: space-between packs at the start, while
-  // the two that leave room at both edges fall back to centering (CSS Align 5.4).
+  // A spacing mode given less room than its items need falls back to the default fallback
+  // alignment it names: space-between packs at the start, and the two that leave room at both
+  // edges fall back to a *safe* center, which the overflow puts at the start as well. Spacing the
+  // items out with the negative free space would instead pull each one before the last back
+  // across the one before it, so they overlap (CSS Align 5.4).
   if (mode === P.J_SPACE_BETWEEN) return n > 1 && free > 0 ? [0, free / (n - 1)] : [0, 0];
+  const spaced = mode === P.J_SPACE_AROUND || mode === P.J_SPACE_EVENLY;
+  if (spaced && free < 0) return [0, 0];
   if (mode === P.J_SPACE_AROUND) return [free / n / 2, free / n];
   if (mode === P.J_SPACE_EVENLY) return [free / (n + 1), free / (n + 1)];
   return [0, 0];
@@ -125,9 +130,8 @@ function contentPacking(el: Node, crossReverse: boolean): number {
 /** The lead and the gap between flex lines, packed by align-content. A set that overflows the
  *  container packs against the cross-start edge: `space-between` names that edge as its start,
  *  and the two spacing modes that leave room at both edges fall back to a *safe* center, which
- *  the overflow puts at the start as well (CSS Align 5.4). */
+ *  the overflow puts at the start as well (CSS Align 5.4), as `justifyOffsets` applies. */
 function contentOffsets(mode: number, free: number, n: number, safe: boolean): number[] {
-  if (free < 0 && (mode === P.J_SPACE_AROUND || mode === P.J_SPACE_EVENLY)) return [0, 0];
   return justifyOffsets(mode, free, n, safe);
 }
 
