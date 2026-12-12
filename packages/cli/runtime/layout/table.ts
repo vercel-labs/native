@@ -541,6 +541,13 @@ class TableModel {
   colMin: number[] = [];
   colMax: number[] = [];
   /**
+   * Each column's min and max widths from its own cells and <col> alone, before a spanning cell's
+   * deficit is spread over the columns it covers. A percentage column's share is weighed against
+   * these: what a spanning cell still needs is settled once the shares are known.
+   */
+  colOwnMin: number[] = [];
+  colOwnMax: number[] = [];
+  /**
    * True where a length width was specified for the column, by a <col> or by a cell that spans
    * only it. Such a column keeps its width when a spanning cell or the table asks for more room;
    * the room goes to the columns the table is left to size (CSS 2.1 17.5.2.2).
@@ -987,6 +994,8 @@ function buildModel(table: Node, avail: number, kids: Node[] = visibleChildren(t
     // gutters beside columns the table doesn't have (css-tables' col-definite-size-001).
     if (model.colCollapsed.length > used) model.colCollapsed.length = used;
   }
+  model.colOwnMin = model.colMin.slice(0, model.cols);
+  model.colOwnMax = model.colMax.slice(0, model.cols);
   resolveSpans(model);
   return model;
 }
@@ -1427,16 +1436,34 @@ function autoColumnWidths(model: TableModel, target: number, tableW: number): nu
   const widths: number[] = [];
   if (n === 0) return widths;
   // A percentage column is that share of the table's width and takes none of the room left over:
-  // that goes to the columns the table sizes (CSS 2.1 17.5.2.2). The columns the table sizes from
-  // their content keep the room their minimum needs first, so a share of the whole table cannot
-  // push the table past its width: a 100% column beside a 5px one takes 95px of a 100px table, as
-  // Chrome resolves it. The share is still a floor for the column's own content.
-  let reserve = 0;
+  // that goes to the columns the table sizes (CSS 2.1 17.5.2.2). Those columns keep the room they
+  // need of their own first, so a share of the whole table cannot push the table past its width:
+  // a content-sized column keeps its own min-content width and a column with a length width keeps
+  // that width, so a 100% column beside a 100px one takes 300px of a 400px table. Only the
+  // columns' own widths count here, not what a spanning cell spread over them: once the shares are
+  // set, the columns the table sizes take what the spanning cell still needs (css-tables'
+  // table-colspan-percent-auto: a 90% column keeps 360px of 400px beside a wide spanning cell).
+  // A share is an extent, the column's width plus the halves of the grid lines inside it, as a
+  // declared column width is (CSS 2.1 17.6.2); with separate borders the halves are zero. The
+  // share is still a floor for the column's own content.
+  const lines = model.lines;
+  const half = (i: number): number => (lines === null ? 0 : (lines.x[i] + lines.x[i + 1]) / 2);
+  let anyPct = false;
+  for (let i = 0; i < n; i++) if (!Number.isNaN(model.colPct[i])) anyPct = true;
+  let budget = target;
+  for (let i = 0; i < n; i++) budget += half(i);
+  // A spanning cell that covers only columns the table sizes needs its room from them whatever
+  // the shares are, so that part of its deficit is held back with them.
+  const held: number[] = [];
+  const shares: number[] = [];
   for (let i = 0; i < n; i++) {
-    if (Number.isNaN(model.colPct[i]) || model.colFixed[i]) continue;
-    reserve += model.colMin[i];
+    held.push(model.colFixed[i] ? model.colOwnMax[i] : model.colOwnMin[i]);
+    shares.push(Number.isNaN(model.colPct[i]) ? NaN : 0);
   }
-  let left = target - reserve;
+  if (anyPct) spreadSpansOverShares(model, shares, held, held.slice(), true);
+  let reserve = 0;
+  for (let i = 0; i < n; i++) if (Number.isNaN(model.colPct[i])) reserve += held[i] + half(i);
+  let left = budget - reserve;
   let taken = 0;
   for (let i = 0; i < n; i++) {
     const pct = model.colPct[i];
@@ -1444,12 +1471,21 @@ function autoColumnWidths(model: TableModel, target: number, tableW: number): nu
       widths.push(NaN);
       continue;
     }
-    const share = Math.max(model.colMin[i], Math.min(pct * tableW, Math.max(0, left)));
-    left -= share;
-    let w = share;
-    if (model.lines !== null) w = Math.max(0, w - (model.lines.x[i] + model.lines.x[i + 1]) / 2);
+    const extent = Math.max(model.colOwnMin[i] + half(i), Math.min(pct * tableW, Math.max(0, left)));
+    left -= extent;
+    const w = Math.max(0, extent - half(i));
     widths.push(w);
     taken += w;
+  }
+  // The min and max widths the columns the table sizes are shared out by. With percentage columns
+  // they start from the columns' own widths, and a spanning cell's deficit is spread again with
+  // the shares fixed: it goes to the columns the table sizes, or to the shares when it spans none.
+  let colMin = model.colMin;
+  let colMax = model.colMax;
+  if (anyPct) {
+    colMin = model.colOwnMin.slice();
+    colMax = model.colOwnMax.slice();
+    taken += spreadSpansOverShares(model, widths, colMin, colMax, false);
   }
   // A column the table sizes is one without a percentage; the widths themselves are filled in below.
   const open = (i: number): boolean => Number.isNaN(model.colPct[i]);
@@ -1460,42 +1496,94 @@ function autoColumnWidths(model: TableModel, target: number, tableW: number): nu
   let fixed = 0;
   for (let i = 0; i < n; i++) {
     if (!open(i)) continue;
-    sumMin += model.colMin[i];
-    sumMax += model.colMax[i];
+    sumMin += colMin[i];
+    sumMax += colMax[i];
     count++;
     if (model.colFixed[i]) fixed++;
   }
   if (count === 0) return widths;
   if (rest <= sumMin) {
-    for (let i = 0; i < n; i++) if (open(i)) widths[i] = model.colMin[i];
+    for (let i = 0; i < n; i++) if (open(i)) widths[i] = colMin[i];
     return widths;
   }
   if (rest >= sumMax) {
     const extra = rest - sumMax;
-    for (let i = 0; i < n; i++) if (open(i)) widths[i] = model.colMax[i];
+    for (let i = 0; i < n; i++) if (open(i)) widths[i] = colMax[i];
     // The room the table has to spare goes to the columns the table sizes, not to the ones with a
     // specified width: a 5px column stays 5px while the rest of a wider table gives way. Among
     // those, grow in proportion to the preferred widths, so a wide column stays wide; columns
     // with no preferred width share equally. With every column fixed, they all grow.
     let weight = 0;
-    for (let i = 0; i < n; i++) if (open(i) && !model.colFixed[i]) weight += model.colMax[i];
+    for (let i = 0; i < n; i++) if (open(i) && !model.colFixed[i]) weight += colMax[i];
     let growing = count - fixed;
     if (growing === 0) {
-      for (let i = 0; i < n; i++) if (open(i)) weight += model.colMax[i];
+      for (let i = 0; i < n; i++) if (open(i)) weight += colMax[i];
       growing = count;
     }
     for (let i = 0; i < n; i++) {
       if (!open(i)) continue;
       if (growing !== count && model.colFixed[i]) continue;
-      widths[i] += weight > 0 ? (extra * model.colMax[i]) / weight : extra / growing;
+      widths[i] += weight > 0 ? (extra * colMax[i]) / weight : extra / growing;
     }
     return widths;
   }
   const factor = (rest - sumMin) / (sumMax - sumMin);
   for (let i = 0; i < n; i++) {
-    if (open(i)) widths[i] = model.colMin[i] + (model.colMax[i] - model.colMin[i]) * factor;
+    if (open(i)) widths[i] = colMin[i] + (colMax[i] - colMin[i]) * factor;
   }
   return widths;
+}
+
+/**
+ * Spreads what each spanning cell still needs over the columns of a table with percentage columns,
+ * once the shares are set in `widths` (NaN for a column the table sizes). The columns the table
+ * sizes grow in `colMin` and `colMax`, those without a length width first (CSS 2.1 17.5.2.2); a
+ * cell that spans only percentage columns widens their shares instead. With `openOnly`, only the
+ * cells that span no percentage column count. Returns how much the shares grew.
+ */
+function spreadSpansOverShares(
+  model: TableModel, widths: number[], colMin: number[], colMax: number[], openOnly: boolean,
+): number {
+  const spans = model.cells.filter((c) => c.colspan > 1);
+  spans.sort((a, b) => a.colspan - b.colspan);
+  let grown = 0;
+  for (const cell of spans) {
+    const end = cell.col + cell.colspan;
+    let between = 0;
+    if (model.lines !== null) {
+      for (let i = cell.col + 1; i < end; i++) between += model.lines.x[i];
+    } else {
+      between = model.spacingH * spanGaps(model.colCollapsed, cell.col, cell.colspan);
+    }
+    let open = 0;
+    let free = 0;
+    for (let i = cell.col; i < end; i++) {
+      if (!Number.isNaN(widths[i])) continue;
+      open++;
+      if (!model.colFixed[i]) free++;
+    }
+    if (openOnly && open < cell.colspan) continue;
+    for (const [arr, need] of [[colMin, cell.min], [colMax, cell.max]] as [number[], number][]) {
+      let sum = between;
+      for (let i = cell.col; i < end; i++) sum += Number.isNaN(widths[i]) ? arr[i] : widths[i];
+      const deficit = need - sum;
+      if (deficit <= 0.0001) continue;
+      if (open === 0) {
+        // Only the min-content need widens a share; a share is not a preferred width to grow to.
+        if (arr !== colMin) continue;
+        for (let i = cell.col; i < end; i++) widths[i] += deficit / cell.colspan;
+        grown += deficit;
+        continue;
+      }
+      const grow = free > 0 ? free : open;
+      for (let i = cell.col; i < end; i++) {
+        if (!Number.isNaN(widths[i]) || (free > 0 && model.colFixed[i])) continue;
+        arr[i] += deficit / grow;
+      }
+    }
+  }
+  for (let i = 0; i < model.cols; i++) if (colMax[i] < colMin[i]) colMax[i] = colMin[i];
+  return grown;
 }
 
 /**
