@@ -3,7 +3,7 @@
 import * as P from "../../shared/props.ts";
 import { Node, Element, HTMLInputElement, HTMLSelectElement, HTMLTextAreaElement, hasLineFragment, controlKind, CONTROL_CHECKBOX, CONTROL_RADIO, CONTROL_RANGE, boxKids } from "../dom.ts";
 import { isFlexContainer, isGridContainer, isLanesContainer, isRowDirection, isRtl, isVerticalText, lineHeightPx, usedWritingMode } from "../style.ts";
-import { layoutBlock } from "./block.ts";
+import { alignContentOffset, layoutBlock } from "./block.ts";
 import { aspectH, aspectRatio, aspectW, blockStartBorder, borderLeft, borderTop, boundedRatioH, clampH, clampOrthoWidth, clampW, clipsX, clipsY, containsBlock, display, hasNaturalSize, hasOwnText, inlineStartBorder, intrinsicBoxW, intrinsicSize, isBfcRoot, isScroller, isFloat, isIntrinsicSize, isOutOfFlow, isReplaced, len, marginH, marginV, padH, padV, place, propagatesBodyOverflow, relativeOffset, sizeUnit, specH, specW, stretchFill, viewport, zeroIfNaN } from "./box-model.ts";
 import { isScrollContainer, layoutFlexColumn, layoutFlexRow } from "./flex.ts";
 import { gridIntrinsicWidth, gridLanesShrinkWidth, gridShrinkWidth, layoutGrid, layoutGridLanes } from "./grid.ts";
@@ -523,12 +523,15 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
 
   let contentH = 0;
   let blockFlow = false;
+  // Whether the content went through the plain block flow, which align-content places.
+  let blockContainer = false;
   // Lays the content out once, with `basis` as the block size the percentage heights inside it
   // resolve against, and returns how tall the content came out. Quirks mode runs it a second time
   // once the box's own height is known (see below), so it leaves no line or fragment behind.
   const layContent = (basis: number): number => {
     let h = 0;
     blockFlow = false;
+    blockContainer = false;
     // `content-visibility: hidden` skips the box's content: it is neither laid out nor painted.
     if (el.sv[P.P_CONTENT_VISIBILITY] === P.CV_HIDDEN) return 0;
     el.clearFragments();
@@ -594,6 +597,7 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
       const f = flow === undefined ? new Flow(new FloatCtx(), plL, ptL) : flow;
       h = layoutBlock(el, inlineAvail, basis, plL, ptL, f);
       blockFlow = true;
+      blockContainer = true;
     }
     return h;
   };
@@ -693,6 +697,13 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
   // through: the margin above it stops at its top edge and the margin below it starts there.
   el.collapsesThrough = el.collapsesThrough && blockFlow && el.h === 0 && el.lines.length === 0 &&
     !hasLineFragment(el) && !isBfcRoot(el);
+
+  // align-content places a block container's content in its content box (CSS Box Alignment 3
+  // §5.4), once the box's height is known.
+  if (blockContainer && !vtext) {
+    const dy = alignContentOffset(el, contentH, el.contentH);
+    if (dy !== 0) shiftContent(el, dy);
+  }
 
   const rel = relativeOffset(el, cbW, cbH);
   el.relX = rel[0];
