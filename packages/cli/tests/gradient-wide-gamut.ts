@@ -41,6 +41,53 @@ const p3 = encoded("linear-gradient(color(display-p3 1 0 0) 10%, red 90%)");
 check("a color() stop outside sRGB keeps its coordinates and its position",
   /^L\|180\|0\|0\|\d+\/[^|]+:10:\d+\|4278190335:90:\d+$/.test(p3) ? null : p3);
 
+// --- The computed text -------------------------------------------------------
+
+// CSSOM hands a gradient back as text, and a page that reapplies that text must paint the same
+// colours. A stop's colour therefore serializes in the space it was written in, the way every
+// other computed <color> does (CSS Color 4 section 15): a wide stop written as rgb() would be
+// clipped to sRGB, and the coordinates its gradient interpolates from would be gone.
+function sourceOf(css: string): string {
+  const r = gradientImage(css);
+  return r === null || "error" in r ? `(${r === null ? "not a gradient" : r.error})` : r.source ?? "(none)";
+}
+
+/** Null when reapplying a gradient's computed text encodes the same gradient, else why not. */
+function roundTrip(css: string): string | null {
+  const first = gradientImage(css);
+  if (first === null || "error" in first) return `(${first === null ? "not a gradient" : first.error})`;
+  const text = first.source ?? "";
+  const again = gradientImage(text);
+  if (again === null || "error" in again) return `reapplying '${text}' is not a gradient`;
+  if (again.encoded !== first.encoded) return `reapplying '${text}' encodes ${again.encoded}, not ${first.encoded}`;
+  if (again.source !== text) return `reading that back again gives '${again.source}', not '${text}'`;
+  return null;
+}
+
+const wideText = sourceOf("linear-gradient(to right in oklab, oklch(0.6 0.4 140), oklch(0.6 0.4 320))");
+check("an oklch stop reads back in oklch()",
+  wideText === "linear-gradient(to right in oklab, oklch(0.6 0.4 140), oklch(0.6 0.4 320))" ? null : wideText);
+const pctText = sourceOf("linear-gradient(oklch(60% 0.4 140) 10%, red)");
+check("a percentage stop reads back with its numbers resolved",
+  pctText === "linear-gradient(oklch(0.6 0.4 140) 10%, rgb(255, 0, 0))" ? null : pctText);
+const p3Text = sourceOf("radial-gradient(circle, color(display-p3 1 0 0), color(display-p3 0 0 1))");
+check("a color() stop reads back in its own space",
+  p3Text === "radial-gradient(circle, color(display-p3 1 0 0), color(display-p3 0 0 1))" ? null : p3Text);
+const labText = sourceOf("linear-gradient(lab(50% 40 -30), oklch(0.5 0.1 30))");
+check("a lab() stop keeps its space",
+  labText === "linear-gradient(lab(50 40 -30), oklch(0.5 0.1 30))" ? null : labText);
+const legacyText = sourceOf("linear-gradient(#ff0000, hsl(240 100% 50% / 50%))");
+check("a legacy stop still reads back as rgb()",
+  legacyText === "linear-gradient(rgb(255, 0, 0), rgba(0, 0, 255, 0.502))" ? null : legacyText);
+check("an oklch gradient survives a computed-text round trip",
+  roundTrip("linear-gradient(to right in oklab, oklch(0.6 0.4 140), oklch(0.6 0.4 320))"));
+check("a wide color() gradient survives a computed-text round trip",
+  roundTrip("radial-gradient(circle at 40% 60%, color(display-p3 1 0 0), oklch(0.7 0.35 200) 80%)"));
+check("a repeating wide gradient survives a computed-text round trip",
+  roundTrip("repeating-linear-gradient(45deg in oklch longer hue, oklch(0.6 0.4 140), oklch(0.6 0.4 320) 20px)"));
+check("a legacy gradient survives a computed-text round trip",
+  roundTrip("linear-gradient(to bottom right, #ff0000 10%, rgba(0, 0, 255, 0.25) 90%)"));
+
 // --- Pixels ------------------------------------------------------------------
 
 // #a: oklab between opposite oklch hues at equal lightness and chroma. Unclipped, the a and b
@@ -51,7 +98,7 @@ check("a color() stop outside sRGB keeps its coordinates and its position",
 // #f: a colour hint at the midpoint, which samples the same mix. #g: the stops written through
 // custom properties, as Tailwind's gradient utilities compose them.
 const PAGE = `<!doctype html>
-<html><head><meta name="native-window" content="width=320, height=240"><style>
+<html><head><meta name="native-window" content="width=320, height=280"><style>
 body { margin: 0; background: #ffffff; }
 div { position: absolute; left: 0; width: 100px; height: 20px; }
 #a { top: 0; background-image: linear-gradient(to right in oklab, oklch(0.6 0.4 140), oklch(0.6 0.4 320)); }
@@ -63,13 +110,21 @@ div { position: absolute; left: 0; width: 100px; height: 20px; }
 #g { top: 180px; --pos: to right in oklab; --from: oklch(0.6 0.4 140); --to: oklch(0.6 0.4 320);
      --stops: var(--pos), var(--from) 0%, var(--to) 100%;
      background-image: linear-gradient(var(--stops)); }
+#h { top: 210px; background-image: linear-gradient(to right in oklab, oklch(0.6 0.4 140), oklch(0.6 0.4 320)); }
+#i { top: 240px; }
 </style></head><body>
 <div id="a"></div><div id="b"></div><div id="c"></div><div id="d"></div><div id="e"></div>
-<div id="f"></div><div id="g"></div>
+<div id="f"></div><div id="g"></div><div id="h"></div><div id="i"></div>
 <script src="app.ts"></script>
 </body></html>`;
 
-const SCRIPT = `console.log("READY");\n`;
+// #i takes #h's computed text and reapplies it, the read-and-write a page does with
+// getComputedStyle(). A wide stop that serialized as clipped rgb() would put #i's midpoint at the
+// pinkish grey of sRGB-clipped stops instead of the neutral grey the exact coordinates mix to.
+const SCRIPT = `const byId = (id: string): HTMLElement => document.getElementById(id)!;
+byId("i").style.backgroundImage = getComputedStyle(byId("h")).backgroundImage;
+console.log("READY");
+`;
 
 function near(img: Image, cx: number, cy: number, want: number[], tol = 4): string | null {
   const o = (cy * 2 * img.w + cx * 2) * 4;
@@ -97,6 +152,8 @@ check("display-p3 stops mix through sRGB's extended transfer", near(img, 50, 100
 check("a stop outside sRGB mixes with an sRGB stop", near(img, 50, 130, [255, 144, 150]));
 check("a colour hint mixes from the exact stops", near(img, 50, 160, [128, 128, 128]));
 check("a gradient written through var() mixes from the exact stops", near(img, 50, 190, [128, 128, 128]));
+// #i's gradient is #h's computed text with the wide stops still in oklch().
+check("reapplying a gradient's computed text keeps its stops' coordinates", near(img, 50, 250, [128, 128, 128]));
 // The ends are the stops mapped into sRGB, the colour a solid fill of them paints.
 check("the gradient starts at its first stop, mapped into sRGB", near(img, 0, 10, [0, 171, 0], 8));
 check("the gradient ends at its last stop, mapped into sRGB", near(img, 99, 10, [220, 0, 255], 8));
