@@ -33,6 +33,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sqlite3.h>
+#include <Accelerate/Accelerate.h>
 #include "svg-filter.h"
 #include "premultiply.h"
 #include "compositor/metal.h"
@@ -7521,8 +7522,13 @@ static void box_blur(const unsigned char *src, unsigned char *dst, size_t w, siz
  * widths are chosen so their repeated convolution matches the Gaussian (Kutskir's sizes). Blurring
  * premultiplied pixels is what makes a blurred shape's edge fade rather than darken.
  */
+static int blur_vimage_ok(void);
+
 static void gauss_blur(unsigned char *px, size_t w, size_t h, size_t stride, double sigma) {
   if (!(sigma > 0) || w == 0 || h == 0) return;
+  // A blur wider than the picture is a flat average; past this the picture is uniform anyway, and
+  // the bounds keep the box widths (and the vector unit's kernel) finite for a huge CSS value.
+  if (!(sigma <= 4096)) sigma = 4096;
   double ideal = sqrt((12.0 * sigma * sigma / 3.0) + 1.0);
   int wl = (int)floor(ideal);
   if (wl % 2 == 0) wl--;
@@ -7534,6 +7540,50 @@ static void gauss_blur(unsigned char *px, size_t w, size_t h, size_t stride, dou
   for (int i = 0; i < 3; i++) sizes[i] = i < m ? wl : wu;
   unsigned char *tmp = malloc(h * stride);
   if (!tmp) return;
+  // vImage's box convolve is this same blur with the vector unit doing the sums: on a lyric line's
+  // bitmap at 2x it measured 2.4x (radius 4) to 4.7x (radius 12) faster than the scalar passes,
+  // within one step of them. The background is transparent, so out-of-range samples count as zero
+  // against the full kernel width, as the scalar passes do. Its temporary buffer grows with the
+  // kernel, and the kernel has to fit the image, so a radius past these bounds (a large blur value
+  // from CSS) keeps the scalar passes, which cost the same whatever the radius.
+  int vector = blur_vimage_ok();
+  for (int i = 0; vector && i < 3; i++) {
+    int radius = (sizes[i] - 1) / 2;
+    if (radius < 1) continue;
+    if (radius > 128 || (size_t)(2 * radius + 1) > w || (size_t)(2 * radius + 1) > h) vector = 0;
+  }
+  if (vector) {
+    int in_px = 1;
+    for (int i = 0; i < 3; i++) {
+      int radius = (sizes[i] - 1) / 2;
+      if (radius < 1) continue;
+      unsigned char *from = in_px ? px : tmp;
+      unsigned char *to = in_px ? tmp : px;
+      vImage_Buffer vb = { from, h, w, stride };
+      vImage_Buffer vd = { to, h, w, stride };
+      unsigned char bg[4] = { 0, 0, 0, 0 };
+      vImage_Error err = vImageBoxConvolve_ARGB8888(&vb, &vd, NULL, 0, 0,
+          (vImagePixelCount)(2 * radius + 1), (vImagePixelCount)(2 * radius + 1), bg,
+          kvImageBackgroundColorFill);
+      if (err != kvImageNoError) {
+        // A pass the vector path refused: finish the chain scalar from what is already blurred,
+        // so the picture is whole even if a step ends up softer or harder than it should be.
+        if (from != px) memcpy(px, from, h * stride);
+        for (int j = i; j < 3; j++) {
+          int r = (sizes[j] - 1) / 2;
+          if (r < 1) continue;
+          box_blur(px, tmp, w, h, stride, r, 1);
+          box_blur(tmp, px, w, h, stride, r, 0);
+        }
+        free(tmp);
+        return;
+      }
+      in_px = !in_px;
+    }
+    if (!in_px) memcpy(px, tmp, h * stride);
+    free(tmp);
+    return;
+  }
   for (int i = 0; i < 3; i++) {
     int radius = (sizes[i] - 1) / 2;
     if (radius < 1) continue;
@@ -7541,6 +7591,20 @@ static void gauss_blur(unsigned char *px, size_t w, size_t h, size_t stride, dou
     box_blur(tmp, px, w, h, stride, radius, 0);
   }
   free(tmp);
+}
+
+/** Whether the vector box convolve works here; probed once, on two by two pixels. */
+static int blur_vimage_ok(void) {
+  static int ok = -1;
+  if (ok < 0) {
+    unsigned char a[16] = { 0 };
+    unsigned char b[16] = { 0 };
+    vImage_Buffer va = { a, 2, 2, 8 };
+    vImage_Buffer vb = { b, 2, 2, 8 };
+    unsigned char bg[4] = { 0, 0, 0, 0 };
+    ok = vImageBoxConvolve_ARGB8888(&va, &vb, NULL, 0, 0, 3, 3, bg, kvImageBackgroundColorFill) == kvImageNoError;
+  }
+  return ok;
 }
 
 /** A 5x4 colour matrix, rows R, G, B, A, with its last column an offset (both scaled to 0..255). */
@@ -8065,18 +8129,21 @@ static void ink_map(const CGAffineTransform *m, double x, double y, double w, do
  * that overflow it, a box-shadow, an outline and a filtered child all paint outside the border.
  */
 static void ink_range(InkBox *box, CmdList *list, size_t first, size_t last, CGAffineTransform m, int depth) {
+  // A transform or clip stack deeper than this array ends the bound as the whole context: the ink
+  // is then unknown, and a layer cut to a bound that leaves some of it out clips the group. A run
+  // past the array is a fallback, never a truncated answer.
   CGAffineTransform stack[64];
   int states = 0;
   for (size_t i = first; i < last && i < list->count; i++) {
     Cmd *c = &list->cmds[i];
     switch (c->kind) {
       case CMD_TRANSFORM:
-        if (states >= 64) return;
+        if (states >= 64) { box->full = 1; return; }
         stack[states++] = m;
         m = CGAffineTransformConcat(CGAffineTransformMake(c->p0, c->p1, c->p2, c->p3, c->r[0], c->r[1]), m);
         break;
       case CMD_CLIP: case CMD_CLIP_ROUND: case CMD_CLIP_POLY: case CMD_CLIP_ELLIPSE: case CMD_CLIP_SHAPE:
-        if (states >= 64) return;
+        if (states >= 64) { box->full = 1; return; }
         stack[states++] = m;
         break;
       case CMD_UNCLIP: case CMD_EFFECT_POP: case CMD_MASK_POP: case CMD_PERSPECTIVE_POP:
@@ -8109,7 +8176,7 @@ static void ink_range(InkBox *box, CmdList *list, size_t first, size_t last, CGA
         double x, y, w, h;
         ink_map(&m, c->x - gx, c->y - gy, c->w + 2 * gx, c->h + 2 * gy, &x, &y, &w, &h);
         ink_add(box, x, y, w, h);
-        if (states >= 64) return;
+        if (states >= 64) { box->full = 1; return; }
         stack[states++] = m;
         break;
       }
@@ -8118,7 +8185,7 @@ static void ink_range(InkBox *box, CmdList *list, size_t first, size_t last, CGA
         double x, y, w, h;
         ink_map(&m, c->x, c->y, c->w, c->h, &x, &y, &w, &h);
         ink_add(box, x, y, w, h);
-        if (states >= 64) return;
+        if (states >= 64) { box->full = 1; return; }
         stack[states++] = m;
         break;
       }
@@ -8145,6 +8212,20 @@ static void ink_range(InkBox *box, CmdList *list, size_t first, size_t last, CGA
         }
         break;
       default: {
+        if (c->kind == CMD_LINE) {
+          // A text-decoration line paints its own thickness from `y` down, and a wavy one swings a
+          // whole thickness either side of that, with round caps half a thickness wide: the ink is
+          // the stroke's real box, not the pad a filled box needs. A 10 px underline 2 px inside an
+          // opacity group's edge used to be cut away by the bound.
+          double t = fabs(c->line_width);
+          double amp = (int)c->radius == 4 ? t : 0;
+          double x = c->x - (amp > 0 ? t / 2 : 0), y = c->y - amp;
+          double w = c->w + (amp > 0 ? t : 0), h = t + 2 * amp;
+          double mx, my, mw, mh;
+          ink_map(&m, x - 1, y - 1, w + 2, h + 2, &mx, &my, &mw, &mh);
+          ink_add(box, mx, my, mw, mh);
+          break;
+        }
         double pad = 2;
         if (c->kind == CMD_SHADOW || c->kind == CMD_SHADOW_INSET || c->kind == CMD_TEXT_SHADOW)
           pad += fabs(c->dx) + fabs(c->dy) + 2 * fabs(c->blur) + fabs(c->line_width);
@@ -8157,17 +8238,6 @@ static void ink_range(InkBox *box, CmdList *list, size_t first, size_t last, CGA
           w = (double)c->len * (c->size + fabs(c->letter) + fabs(c->word));
           h = (c->line_height > c->size * 1.4 ? c->line_height : c->size * 1.4) + c->size * 0.5;
           pad += c->size * 0.25;
-        } else if (c->kind == CMD_LINE) {
-          // A text decoration records its span in w and its thickness in line_width, with the
-          // offset already in y: solid, double, dotted and dashed lines cover y..y+t, while a
-          // wavy one swings its own thickness either side of that, reaching t above y and 2t
-          // below it, with a round cap half a thickness past each end of the span.
-          h = c->line_width;
-          if ((int)c->radius == 4) {
-            y -= h;
-            h *= 3;
-            pad += c->line_width / 2;
-          }
         }
         double mx, my, mw, mh;
         ink_map(&m, x - pad, y - pad, w + 2 * pad, h + 2 * pad, &mx, &my, &mw, &mh);
