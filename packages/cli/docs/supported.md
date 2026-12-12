@@ -1242,9 +1242,11 @@ and a url field's absolute URL, `pattern` (anchored and compiled with the `v` fl
 empty value exempt, on text, search, url, tel, email and password fields), `minlength`/`maxlength` in UTF-16 code
 units once a user's edit last changed the value (typing stops at `maxlength`), a number or date field's
 `min`/`max`/`step` (from `min`, else the `value` attribute, with `step="any"` and Chrome's rounding tolerance),
-a number field's unparsable text as `badInput`, and a script's custom error; a field barred from validation fails
-none of them, they decide `:valid`/`:invalid`, `checkValidity()`, `reportValidity()` (which shows no bubble) and
-whether a form submits, and the message is Chrome's English one),
+a number field's unparsable text as `badInput`, and a script's custom error; the flags report the
+value's constraints even on a field barred from validation, as Chrome reports them (`validity.valid`
+sums them), while a barred field is left out of `:valid`/`:invalid`, `checkValidity()`,
+`reportValidity()` (which shows no bubble) and a form's submission, and its `validationMessage` is
+empty; the message is Chrome's English one),
 a checkbox's `checked` and `indeterminate`, a range or number field's `valueAsNumber`
 (sanitized into the field's `min`/`max`, and to a whole number of its `step`s from `min`, else the
 `value` attribute, the nearest such value inside the range, which is also where a

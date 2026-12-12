@@ -40,6 +40,9 @@ const PAGE = `<!doctype html>
 </form>
 <button id="report" type="button">Report</button>
 <p id="out">ready</p>
+<form id="fd">
+  <input id="disdate" type="date" min="2024-05-03" value="2024-05-01" disabled>
+</form>
 <script src="app.ts"></script>
 </body></html>`;
 
@@ -253,19 +256,64 @@ eq("textarea script value not tooLong", flags(tlong), "valid");
 short.value = "";
 long.value = "";
 
-// --- disabled and read-only fields are barred, and fail nothing
+// --- a field barred from validation still reports what its value fails, as Chrome reports it,
+// --- but takes no part in checkValidity() or a form's submission
 pat.pattern = "[0-9]+";
 pat.value = "x";
 pat.disabled = true;
 eq("disabled willValidate", pat.willValidate, false);
-eq("disabled flags", flags(pat), "valid");
+eq("disabled flags", flags(pat), "patternMismatch");
 eq("disabled :invalid", pat.matches(":invalid"), false);
+eq("disabled :valid", pat.matches(":valid"), false);
+eq("disabled checkValidity", pat.checkValidity(), true);
 eq("disabled message", pat.validationMessage, "");
 pat.disabled = false;
 pat.readOnly = true;
-eq("readonly flags", flags(pat), "valid");
+eq("readonly flags", flags(pat), "patternMismatch");
+eq("readonly checkValidity", pat.checkValidity(), true);
 pat.readOnly = false;
 eq("re-enabled flags", flags(pat), "patternMismatch");
+// The controls these checks need are the page's own, and none of them moves another: a disabled
+// number fails its range, a disabled date its minimum in a form of its own.
+num.min = "5";
+num.value = "1";
+num.disabled = true;
+eq("disabled number rangeUnderflow flag", flags(num), "rangeUnderflow");
+eq("disabled number checkValidity", num.checkValidity(), true);
+num.setCustomValidity("custom");
+eq("disabled customError flag", flags(num), "rangeUnderflow,customError");
+eq("disabled custom message empty", num.validationMessage, "");
+eq("disabled custom checkValidity", num.checkValidity(), true);
+num.setCustomValidity("");
+num.disabled = false;
+num.removeAttribute("min");
+const disdate = byId("disdate");
+eq("disabled date rangeUnderflow flag", flags(disdate), "rangeUnderflow");
+eq("disabled date checkValidity", disdate.checkValidity(), true);
+const fd = document.getElementById("fd") as HTMLFormElement;
+let fdSubmits = 0;
+fd.addEventListener("submit", (e) => { fdSubmits++; e.preventDefault(); });
+eq("form of a disabled date checks valid", fd.checkValidity(), true);
+fd.requestSubmit();
+eq("form of a disabled date submits", fdSubmits, 1);
+// --- the step base a value attribute gives, for the step check and for stepUp()/stepDown()
+num.setAttribute("value", "1");
+num.step = "2";
+num.value = "3";
+eq("value-attribute base steps valid", flags(num), "valid");
+num.stepUp();
+eq("number stepUp keeps the value base", num.valueAsNumber, 5);
+eq("number stepUp stays on a step", flags(num), "valid");
+num.stepDown();
+eq("number stepDown keeps the value base", num.valueAsNumber, 3);
+// --- a value many steps from the base is off its steps: the quotient's rounding no longer hides it
+num.removeAttribute("value");
+num.step = "3e-15";
+num.value = "17";
+eq("tiny step mismatch", flags(num), "stepMismatch");
+num.value = "16.5";
+eq("tiny step multiple", flags(num), "valid");
+num.removeAttribute("step");
 
 // --- customError and the invalid event
 pat.setCustomValidity("custom");
@@ -362,7 +410,7 @@ const STEPS = [
 ].join(" | ");
 
 // Every eq() the script makes; a run that skips one fails the count.
-const EXPECTED_PASSED = 373;
+const EXPECTED_PASSED = 391;
 
 let failed = 0;
 function check(name: string, ok: boolean, detail = ""): void {
@@ -387,7 +435,8 @@ if (r.status !== 0) throw new Error(`render failed\n${r.stderr}`);
 const lines = r.stdout.split("\n").filter((l) => l !== "");
 for (const l of lines) if (l.startsWith("FAIL ")) check(l.slice(5), false);
 const last = lines.find((l) => l.startsWith("passed "));
-check("the steps ran to the report", last !== undefined, JSON.stringify(lines.slice(-3)));
+check("the steps ran to the report", last !== undefined,
+  last !== undefined ? "" : `${JSON.stringify(lines.slice(-3))} stderr ${JSON.stringify(r.stderr)}`);
 if (last !== undefined) {
   const n = Number(last.slice("passed ".length));
   check(`assertions passed (${n})`, n === EXPECTED_PASSED);

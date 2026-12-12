@@ -10147,11 +10147,14 @@ export class HTMLSelectElement extends HTMLElement {
   }
   get validationMessage(): string {
     const state = this.validity;
+    if (!this.willValidate) return "";
     if (state.customError) return this.customMessage;
     if (state.valueMissing) return "Please select an item in the list.";
     return "";
   }
+  /** Checks the select; a barred one passes, whatever its flags report. */
   checkValidity(): boolean {
+    if (!this.willValidate) return true;
     const state = this.validity;
     if (state.valid) return true;
     dispatch(trusted(new Event("invalid", { cancelable: true })), this);
@@ -10929,21 +10932,25 @@ export class HTMLTextAreaElement extends HTMLElement {
     const state = new ValidityState();
     state.customError = this.customMessage !== "";
     state.valueMissing = this.willValidate && this.required && this.value === "";
-    const edited = this.willValidate && this.lastChangedByUser;
+    // The length bounds read the value a user's edit left, even on a barred textarea, whose flags
+    // still report it, as Chrome reports them.
+    const edited = this.lastChangedByUser;
     state.tooLong = tooLong(this.value, maxLengthOf(this), edited);
     state.tooShort = tooShort(this.value, minLengthOf(this), edited);
     return state;
   }
   get validationMessage(): string {
     const state = this.validity;
-    if (state.customError) return this.customMessage;
     if (!this.willValidate) return "";
+    if (state.customError) return this.customMessage;
     if (state.valueMissing) return "Please fill out this field.";
     if (state.tooLong) return tooLongMessage(maxLengthOf(this), this.value.length);
     if (state.tooShort) return tooShortMessage(minLengthOf(this), this.value.length);
     return "";
   }
+  /** Checks the textarea; a barred one passes, whatever its flags report. */
   checkValidity(): boolean {
+    if (!this.willValidate) return true;
     const state = this.validity;
     if (state.valid) return true;
     dispatch(trusted(new Event("invalid", { cancelable: true })), this);
@@ -13973,18 +13980,18 @@ export class HTMLInputElement extends HTMLElement {
     const spec = rangeSpec(this);
     const min = numberAttribute(this, "min", t === "range" ? 0 : -Infinity);
     const max = numberAttribute(this, "max", t === "range" ? 100 : Infinity);
-    const stepAttr = this.getAttribute("step");
-    const declared = stepAttr === null ? 1 : Number(stepAttr);
-    const step = isFinite(declared) && declared > 0 ? declared : 1;
+    const step = numberStep(this.getAttribute("step"));
     if (min > max) return;
     // An empty field counts as zero, as the stepping algorithm has it; its bounds then clamp the
     // result, so an unbounded field steps from zero and a bounded one lands on its bound.
     let current = this.val === "" ? (t === "range" ? spec.value : 0) : Number(this.val);
     if (isNaN(current)) current = t === "range" ? spec.value : 0;
     if (current < min || current > max) return;
-    // A number with no min steps from zero, and a range from the base its value snaps to; an
-    // endless bound is no bound at all.
-    const base = t === "range" ? spec.base : isFinite(min) ? min : 0;
+    // The step base the field's own step check reads, so a step taken here lands on a value that
+    // check accepts: `min`, else the value attribute, else 0. An endless bound is no bound at
+    // all, and a range's base comes from the spec its value was snapped to.
+    const base = t === "range" ? spec.base
+      : numberStepBase(this.getAttribute("min"), this.getAttribute("value"));
     const q = (current - base) / step;
     const k = n > 0 ? Math.floor(q + 1e-9) + n : Math.ceil(q - 1e-9) + n;
     let target = base + k * step;
@@ -14325,6 +14332,8 @@ export class HTMLInputElement extends HTMLElement {
     const state = new ValidityState();
     state.customError = this.customMessage !== "";
     const type = this.type.toLowerCase();
+    // `required` is the one flag a barred field doesn't report: a disabled or read-only field is
+    // never missing its value, as Chrome has it.
     if (this.willValidate && this.required) {
       if (type === "checkbox") state.valueMissing = !this.checked;
       else if (type === "radio") {
@@ -14338,18 +14347,19 @@ export class HTMLInputElement extends HTMLElement {
       }
     }
     dateFieldValidity(this, state);
-    // A field barred from validation fails none of its value's constraints, as in Chrome.
-    if (this.willValidate) {
-      textFieldValidity(this, state);
-      numberFieldValidity(this, state);
-    }
+    // Every flag reflects the value itself, as Chrome's do: a field barred from validation (a
+    // disabled or read-only one) still reports what its value fails, and only the checks that
+    // take part in validation (checkValidity(), a form's submission) leave such a field out.
+    textFieldValidity(this, state);
+    numberFieldValidity(this, state);
     return state;
   }
-  /** The message a failed check reports, or "" when the field is valid. */
+  /** The message a failed check reports, or "" when the field is valid. A barred field reports
+   *  none, not even a script's custom message, as Chrome's does. */
   get validationMessage(): string {
     const state = this.validity;
-    if (state.customError) return this.customMessage;
     if (!this.willValidate) return "";
+    if (state.customError) return this.customMessage;
     if (state.valueMissing) {
       const type = this.type;
       if (type === "checkbox" || type === "radio") return "Please check this box if you want to proceed.";
@@ -14373,8 +14383,10 @@ export class HTMLInputElement extends HTMLElement {
     this.customMessage = message;
     noteControlChange(this);
   }
-  /** Checks the field, firing "invalid" at it when a constraint fails. */
+  /** Checks the field, firing "invalid" at it when a constraint fails. A field barred from
+   *  validation passes, whatever its flags report. */
   checkValidity(): boolean {
+    if (!this.willValidate) return true;
     const state = this.validity;
     if (state.valid) return true;
     dispatch(trusted(new Event("invalid", { cancelable: true })), this);

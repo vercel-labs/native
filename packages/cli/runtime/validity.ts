@@ -206,6 +206,10 @@ export function numberStepBase(min: string | null, defaultValue: string | null):
   return 0;
 }
 
+/** The part of a step Chrome forgives as binary drift: the error a single-precision float can't
+ *  represent, as a fraction of the step. */
+const STEP_ACCEPTABLE = 1 / Math.pow(2, 24);
+
 /** Whether a value lies off the field's steps, with the tolerance Chrome allows: the error a
  *  single-precision float can't represent is forgiven. */
 export function stepMismatch(value: number, base: number, step: number): boolean {
@@ -213,9 +217,29 @@ export function stepMismatch(value: number, base: number, step: number): boolean
   const distance = Math.abs(value - base);
   // Past 2^53 steps the remainder means nothing, so such a value is taken as on a step.
   if (distance / Math.pow(2, 53) > step) return false;
-  const remainder = Math.abs(distance - step * Math.round(distance / step));
-  const acceptable = step / Math.pow(2, 24);
-  return acceptable < remainder && remainder < step - acceptable;
+  // The remainder is read in decimal, with the step and the distance scaled by a power of ten
+  // until the step is a whole number: rounding the quotient to a whole number first puts a value
+  // many steps from the base back onto a step, because the step times a quotient that large
+  // rounds to the value itself (17 against steps of 3e-15, where 17 is 5666666666666666.67
+  // steps, not a whole number of them).
+  let wholeStep = step;
+  let scale = 1;
+  while (Math.abs(wholeStep - Math.round(wholeStep)) > Math.abs(wholeStep) * 1e-12 && scale < 1e21) {
+    wholeStep *= 10;
+    scale *= 10;
+  }
+  wholeStep = Math.round(wholeStep);
+  const scaledDistance = distance * scale;
+  if (!(wholeStep >= 1) || !isFinite(scaledDistance)) {
+    // A step no power of ten makes whole, or a distance that overflows the scale: the product of
+    // the rounded quotient is all the precision there is.
+    const remainder = Math.abs(distance - step * Math.round(distance / step));
+    const acceptable = step * STEP_ACCEPTABLE;
+    return acceptable < remainder && remainder < step - acceptable;
+  }
+  // How much of a step is left over, as a fraction of one.
+  const fraction = (scaledDistance % wholeStep) / wholeStep;
+  return STEP_ACCEPTABLE < fraction && fraction < 1 - STEP_ACCEPTABLE;
 }
 
 /** A number as Chrome writes it in a message: no float noise from the step arithmetic. */
