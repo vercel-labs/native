@@ -51,6 +51,9 @@ body { margin: 0; background: #ffffff; font: 10px/1 sans-serif; }
 #m11 > div, #m12 > div { column-span: all; height: 10px; font-size: 0; background: #0000ff; }
 #m11 #t11a { margin-bottom: 20px; } #m11 #t11b { margin-top: 30px; }
 #m12 #t12a { margin-bottom: -20px; } #m12 #t12b { margin-top: 30px; }
+#m13, #m14 { columns: 2; column-gap: 0; width: 200px; margin-top: 20px; }
+#m13 > div, #m14 > div { height: 20px; font-size: 0; background: #ff0000; }
+#m13 #u13, #m14 #u14 { column-span: all; height: 40px; margin-bottom: -10px; background: #0000ff; }
 .c1 { background: #ff0000; } .c2 { background: #00ff00; } .c3 { background: #0000ff; } .c4 { background: #ffff00; }
 </style></head><body>
 <div id="m0"><div id="g1"><div id="g1a"></div><div id="g1b"></div></div></div>
@@ -66,6 +69,8 @@ body { margin: 0; background: #ffffff; font: 10px/1 sans-serif; }
 <div id="m10"><div id="q10"></div></div>
 <div id="m11"><div id="t11a"></div><div id="t11b"></div></div>
 <div id="m12"><div id="t12a"></div><div id="t12b"></div></div>
+<div id="m13"><div id="u13"></div><div id="v13a"></div><div id="v13b"></div></div>
+<div id="m14"><div id="u14"></div></div>
 <script src="app.ts"></script>
 </body></html>`;
 
@@ -76,7 +81,8 @@ window.addEventListener("load", () => {
                     "m1", "a1", "a2", "a3", "a4", "m2", "b1", "b2", "m3", "c1", "s3", "c2",
                     "m4", "d1", "d2", "d3", "d4", "m5", "e1", "e2", "e3", "e4", "m6", "f1", "f2",
                     "m7", "n7", "m8", "s8", "m9", "s9", "m10", "q10",
-                    "m11", "t11a", "t11b", "m12", "t12a", "t12b"]) {
+                    "m11", "t11a", "t11b", "m12", "t12a", "t12b",
+                    "m13", "u13", "v13a", "v13b", "m14", "u14"]) {
     const r = document.getElementById(id)!.getBoundingClientRect();
     rects.push([id, Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)]);
   }
@@ -197,6 +203,19 @@ check("adjacent spanners collapse their positive margins",
 check("adjacent spanners collapse a negative margin with a positive one",
   near(gap("t12a", "t12b"), 10) && near(rects.m12?.[3], 30),
   JSON.stringify([rects.m12, rects.t12a, rects.t12b]));
+
+// A negative bottom margin moves the spanner's bottom margin edge above its border box, and the
+// flow goes on from that edge: the columns below a 40px spanner with `margin-bottom: -10px` start
+// 30px under its top, and an auto height ends there when nothing follows.
+const mt13 = rects.m13?.[1];
+check("columns below a spanner start at its negative bottom margin edge",
+  mt13 !== undefined && near(rects.u13?.[1], mt13) && near(rects.v13a?.[1], mt13 + 30) &&
+  near(rects.v13b?.[1], mt13 + 30) && near(rects.m13?.[3], 50),
+  JSON.stringify([rects.m13, rects.u13, rects.v13a, rects.v13b]));
+const mt14 = rects.m14?.[1];
+check("an auto-height box ends at a trailing spanner's negative bottom margin edge",
+  mt14 !== undefined && near(rects.u14?.[1], mt14) && near(rects.u14?.[3], 40) && near(rects.m14?.[3], 30),
+  JSON.stringify([rects.m14, rects.u14]));
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

@@ -129,11 +129,12 @@ export function layoutMulticol(el: Node, innerW: number, innerH: number, pl: num
     while (j < pieces.length && !pieces[j].span) j++;
     const run = pieces.slice(i, j);
     if (run.length > 0 && pending) {
-      // The columns below a spanner start under its bottom margin, on the next row boundary; the
-      // margin does not collapse with the column content.
+      // The columns below a spanner start at its bottom margin edge, on the next row boundary; the
+      // margin does not collapse with the column content. A negative margin pulls that edge above
+      // the spanner's border box (CSS Multi-column 1 §6.1, CSS 2.1 §8.3), so the cursor takes the
+      // signed edge rather than the lowest point anything has reached.
       pending = false;
-      contentH = Math.max(contentH, pendEnd + pendMb);
-      base = contentH;
+      base = pendEnd + pendMb;
       if (rowStep > 0) base = Math.ceil((base - 1e-6) / rowStep) * rowStep;
     }
     if (run.length > 0) {
@@ -218,8 +219,8 @@ export function layoutMulticol(el: Node, innerW: number, innerH: number, pl: num
       p.c.y = pt + top;
       place(p.c);
       // The bottom margin stays open until the next piece: a spanner right after collapses with
-      // it, columns or the end of the box sit below it.
-      contentH = Math.max(contentH, top + p.h);
+      // it, columns or the end of the box sit at its margin edge. The border box is not where the
+      // flow continues, so it does not move the content height on its own.
       pending = true;
       pendEnd = top + p.h;
       pendMb = p.mb;
@@ -228,7 +229,9 @@ export function layoutMulticol(el: Node, innerW: number, innerH: number, pl: num
       i = j;
     }
   }
-  // The spanner's own margin-bottom is part of what the box holds, and the box is as tall as it.
+  // An auto height ends at the bottom margin edge of the last spanner, even when a negative margin
+  // puts it above the spanner's border box (CSS 2.1 §10.6.3, §10.6.7); the part of the spanner
+  // below that edge overflows the box.
   if (pending) contentH = Math.max(contentH, pendEnd + pendMb);
   if (wrapped) {
     // Every row of columns drew its own rules, a row of columns tall.
