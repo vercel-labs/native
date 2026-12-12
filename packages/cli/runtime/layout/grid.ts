@@ -1978,6 +1978,9 @@ export function layoutGrid(el: Node, innerW: number, innerH: number, pl: number,
     // against this inline size, as Chrome reports (CSS Grid 6.6).
     c.gridAreaW = w;
     const h = Math.max(0, spanH(a));
+    // A percentage inset on a relatively positioned item measures its containing block, this
+    // area, on both axes (CSS Position 3 §3.1, CSS Grid 1 §8).
+    c.gridAreaH = h;
     const mh = marginH(c, w);
     const mv = marginV(c, w);
     const canStretchW = stretched(c);

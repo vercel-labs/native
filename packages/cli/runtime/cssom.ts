@@ -635,11 +635,19 @@ function contentBoxSize(el: Element, vertical: boolean): number {
   return Math.max(0, el.clientWidth - usedPadding(el, P.P_PADDING_LEFT) - usedPadding(el, P.P_PADDING_RIGHT));
 }
 
+/** Whether an element lays its children out as grid items (CSS Grid 1 §5). */
+function isGridContainer(el: Node): boolean {
+  const d = el.sv[P.P_DISPLAY];
+  return d === P.D_GRID || d === P.D_INLINE_GRID || d === P.D_GRID_LANES || d === P.D_INLINE_GRID_LANES;
+}
+
 /**
- * What a relatively positioned box's percentage inset measures on one axis: the content box of
- * its containing block, the nearest block container around it (CSS 2.1 10.1), or the viewport for
- * the root. A percentage of a block size that depends on content behaves as `auto` (CSS Position 3
- * §3.1), so that axis has no basis (NaN).
+ * What a relatively positioned box's percentage inset measures on one axis: the size of its
+ * containing block on that axis (CSS Position 3 §3.1). A grid item's containing block is the grid
+ * area it was placed in, not the grid's content box (CSS Grid 1 §8), so its percentage counts
+ * that area's size on both axes. Any other box measures the nearest block container around it
+ * (CSS 2.1 10.1), or the viewport for the root, and a percentage of a block size that depends on
+ * its content behaves as `auto` (CSS Position 3 §3.1), so that axis has no basis (NaN).
  */
 function relativeBasis(el: Node, vertical: boolean): number {
   let cb = el.parentElement;
@@ -647,6 +655,12 @@ function relativeBasis(el: Node, vertical: boolean): number {
     cb = cb.parentElement;
   }
   if (cb === null) return vertical ? viewport.h : viewport.w;
+  // Layout resolved the area's size, in both axes, when it placed the item in it. The inline
+  // size it recorded runs physically down the page in a vertical writing mode (CSS Writing Modes
+  // 3 §7.1), where these insets still measure the physical axis.
+  if (isGridContainer(cb) && el.gridAreaW >= 0) {
+    return vertical === isVerticalText(cb) ? el.gridAreaW : el.gridAreaH;
+  }
   if (cb !== document.documentElement) {
     // The block axis is the vertical one in a horizontal writing mode and the horizontal one in
     // a vertical writing mode (CSS Writing Modes 3 §7.1).
@@ -657,13 +671,15 @@ function relativeBasis(el: Node, vertical: boolean): number {
 }
 
 /**
- * What a sticky box's percentage inset measures on one axis: the content box of its nearest
- * scrollport, or the viewport when no ancestor scrolls (CSS Position 3 §3.4).
+ * What a sticky box's percentage inset measures on one axis: the size of its nearest scrollport,
+ * or the viewport when no ancestor scrolls. A sticky box's percentage is "relative to the relevant
+ * scrollport's size" (CSS Position 3 §3.1), and the scrollport of a scroll container is its
+ * padding box (CSS Overflow 3 §2.3), which the box's client box reads back.
  */
 function stickyBasis(el: Node, vertical: boolean): number {
   for (let a = el.parentElement; a !== null; a = a.parentElement) {
     if (a === document.documentElement) break;
-    if (isScroller(a)) return contentBoxSize(a, vertical);
+    if (isScroller(a)) return vertical ? a.clientHeight : a.clientWidth;
   }
   return vertical ? viewport.h : viewport.w;
 }

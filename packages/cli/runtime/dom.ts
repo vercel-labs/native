@@ -2675,6 +2675,8 @@ export class Node extends EventTarget {
   gridCbH = 0;
   /** The inline size of the grid area this item was placed in, or -1 while it is not a grid item. */
   gridAreaW = -1;
+  /** The block size of that area, on the same terms: a percentage inset measures it too. */
+  gridAreaH = -1;
   /**
    * The used insets of an absolutely positioned box, physical top, right, bottom and left, as its
    * last placement resolved them against its containing block (CSS Position 3 §3.5), and its used
