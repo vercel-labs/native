@@ -21,10 +21,10 @@ import type { Decl, FontContext } from "../shared/css/types.ts";
 import { dirty, invalidateStyle, invalidateStyleOf } from "./invalidation.ts";
 import { animationTick } from "./animation.ts";
 import { flushLayoutHook } from "./layout-flush-hook.ts";
-import { isReplaced, len as boxLen, zeroIfNaN } from "./layout/box-model.ts";
+import { isReplaced, isScroller, len as boxLen, lenPhys, zeroIfNaN } from "./layout/box-model.ts";
 import { containingBlock } from "./layout/positioned.ts";
 import {
-  computeStyles, computeStylesDetached, featureSpec, logicalPhysicalProp, paletteName,
+  computeStyles, computeStylesDetached, featureSpec, isVerticalText, logicalPhysicalProp, paletteName,
   registerFeatureSpec, registerPaletteName, registerVariationSpec, tables, variationSpec,
 } from "./style.ts";
 import { inlineImageId } from "./images.ts";
@@ -527,6 +527,20 @@ function hasLayoutBox(el: Node): boolean {
 }
 
 /**
+ * Whether the element generates any box, an inline box included: insets apply to every positioned
+ * box (CSS Position 3 §3.1), unlike the margins and paddings hasLayoutBox gates. display:none
+ * (and anything inside it) and display:contents generate none.
+ */
+function generatesBox(el: Node): boolean {
+  const display = el.sv[P.P_DISPLAY];
+  if (display === P.D_NONE || display === P.D_CONTENTS) return false;
+  for (let a = el.parentElement; a !== null; a = a.parentElement) {
+    if (a.sv[P.P_DISPLAY] === P.D_NONE) return false;
+  }
+  return true;
+}
+
+/**
  * The inline size a percentage margin resolves against, per CSS 2.1 10.2 and 8.3: the containing
  * block. For an in-flow box that is the parent's content box; for an absolutely positioned box the
  * padding box of its nearest positioned ancestor; for a fixed box the initial containing block.
@@ -559,6 +573,109 @@ function containingInlineSize(el: Node): number {
     }
   }
   return parent === null ? viewport.w : contentInlineSize(parent);
+}
+
+/** One of four per-side numbers, in the top, right, bottom, left order the property ids run in. */
+function sideOf(side: number, t: number, r: number, b: number, l: number): number {
+  return side === 0 ? t : side === 1 ? r : side === 2 ? b : l;
+}
+
+/**
+ * The resolved value of an inset (`top`, `right`, `bottom` or `left`, which the logical insets map
+ * onto), or null where it is the computed value: on a box that isn't positioned or generates no box
+ * (CSSOM 9, "resolved value special case for properties like top").
+ *
+ * - An absolutely positioned box reports the used insets its placement recorded, measured against
+ *   its containing block (CSS Position 3 §3.5): an `auto` side is the distance from that block's
+ *   edge to the margin box.
+ * - A relatively positioned box resolves its insets against its containing block; an `auto` side
+ *   is the negation of the opposite one, and 0 when both are `auto` (CSS Position 3 §3.3).
+ * - A sticky box keeps `auto`, and resolves a percentage against its nearest scrollport
+ *   (CSS Position 3 §3.4).
+ */
+function resolvedInset(el: Node, q: number): string | null {
+  const pos = el.sv[P.P_POSITION];
+  if (pos === P.POS_STATIC || !el.isConnected || !generatesBox(el)) return null;
+  const side = q - P.P_TOP;
+  if (pos === P.POS_ABSOLUTE || pos === P.POS_FIXED) {
+    const used = sideOf(side, el.usedInsetT, el.usedInsetR, el.usedInsetB, el.usedInsetL);
+    return Number.isNaN(used) ? null : numberText(used) + "px";
+  }
+  const vertical = side === 0 || side === 2;
+  if (pos === P.POS_STICKY) {
+    if (el.su[q] === P.U_AUTO) return null;
+    const v = lenPhys(el, q, stickyBasis(el, vertical));
+    return Number.isNaN(v) ? null : numberText(v) + "px";
+  }
+  if (pos !== P.POS_RELATIVE) return null;
+  const base = relativeBasis(el, vertical);
+  const own = lenPhys(el, q, base);
+  if (!Number.isNaN(own)) return numberText(own) + "px";
+  const other = lenPhys(el, P.P_TOP + ((side + 2) % 4), base);
+  return Number.isNaN(other) ? "0px" : numberText(-other) + "px";
+}
+
+/**
+ * The used padding of a box on one physical side: a percentage measures its containing block's
+ * inline size (CSS Box 4 §4), as the padding's own resolved value does.
+ */
+function usedPadding(el: Node, p: number): number {
+  if (el.su[p] === P.U_PCT) {
+    const base = containingInlineSize(el);
+    return Number.isNaN(base) ? 0 : (base * el.sv[p]) / 100;
+  }
+  return zeroIfNaN(lenPhys(el, p, NaN));
+}
+
+/** The physical width or height of a box's content box, from its laid out padding box. */
+function contentBoxSize(el: Element, vertical: boolean): number {
+  if (vertical) {
+    return Math.max(0, el.clientHeight - usedPadding(el, P.P_PADDING_TOP) - usedPadding(el, P.P_PADDING_BOTTOM));
+  }
+  return Math.max(0, el.clientWidth - usedPadding(el, P.P_PADDING_LEFT) - usedPadding(el, P.P_PADDING_RIGHT));
+}
+
+/**
+ * What a relatively positioned box's percentage inset measures on one axis: the content box of
+ * its containing block, the nearest block container around it (CSS 2.1 10.1), or the viewport for
+ * the root. A percentage of a block size that depends on content behaves as `auto` (CSS Position 3
+ * §3.1), so that axis has no basis (NaN).
+ */
+function relativeBasis(el: Node, vertical: boolean): number {
+  let cb = el.parentElement;
+  while (cb !== null && (cb.sv[P.P_DISPLAY] === P.D_CONTENTS || (cb.sv[P.P_DISPLAY] === P.D_INLINE && !isReplaced(cb)))) {
+    cb = cb.parentElement;
+  }
+  if (cb === null) return vertical ? viewport.h : viewport.w;
+  if (cb !== document.documentElement) {
+    // The block axis is the vertical one in a horizontal writing mode and the horizontal one in
+    // a vertical writing mode (CSS Writing Modes 3 §7.1).
+    const blockAxis = isVerticalText(cb) ? !vertical : vertical;
+    if (blockAxis && cb.su[vertical ? P.P_HEIGHT : P.P_WIDTH] === P.U_AUTO) return NaN;
+  }
+  return contentBoxSize(cb, vertical);
+}
+
+/**
+ * What a sticky box's percentage inset measures on one axis: the content box of its nearest
+ * scrollport, or the viewport when no ancestor scrolls (CSS Position 3 §3.4).
+ */
+function stickyBasis(el: Node, vertical: boolean): number {
+  for (let a = el.parentElement; a !== null; a = a.parentElement) {
+    if (a === document.documentElement) break;
+    if (isScroller(a)) return contentBoxSize(a, vertical);
+  }
+  return vertical ? viewport.h : viewport.w;
+}
+
+/**
+ * The used value of an `auto` margin on one physical side (0 top, 1 right, 2 bottom, 3 left), as
+ * the box's last layout resolved it (CSS 2.1 10.3.3, CSS Position 3 §3.5.1), or NaN where none
+ * was recorded: the margin then reports its computed value.
+ */
+function usedAutoMargin(el: Node, side: number): number {
+  if (!el.isConnected || !hasLayoutBox(el)) return NaN;
+  return sideOf(side, el.usedMarginT, el.usedMarginR, el.usedMarginB, el.usedMarginL);
 }
 
 /**
@@ -2023,6 +2140,22 @@ export class StyleDeclaration {
         ((q >= P.P_MARGIN_TOP && q <= P.P_MARGIN_LEFT) || (q >= P.P_PADDING_TOP && q <= P.P_PADDING_LEFT))) {
         const base = containingInlineSize(this.el);
         if (!Number.isNaN(base)) return numberText((base * this.el.sv[q]) / 100) + "px";
+      }
+      // An inset of a positioned box resolves to its used value (CSSOM 9 "resolved value",
+      // CSS Position 3 §§2.1, 3.2-3.5).
+      if (q >= P.P_TOP && q <= P.P_LEFT) {
+        const inset = resolvedInset(this.el, q);
+        if (inset !== null) return inset;
+      }
+      // So does an `auto` margin of a box that generates one: the share of the space it took.
+      if (q >= P.P_MARGIN_TOP && q <= P.P_MARGIN_LEFT && this.el.su[q] === P.U_AUTO) {
+        const margin = usedAutoMargin(this.el, q - P.P_MARGIN_TOP);
+        if (!Number.isNaN(margin)) return numberText(margin) + "px";
+      }
+      // A unitless line-height resolves to the length it multiplies the font size into (CSSOM 9,
+      // "line-height": the resolved value is the used value when it is a number).
+      if (q === P.P_LINE_HEIGHT && this.el.su[q] === P.U_NONE) {
+        return numberText(this.el.sv[q] * this.el.sv[P.P_FONT_SIZE]) + "px";
       }
       return valueText(q, this.el.sv[q], this.el.su[q], this.el.sv[P.P_COLOR], true);
     }

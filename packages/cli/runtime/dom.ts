@@ -2675,6 +2675,20 @@ export class Node extends EventTarget {
   gridCbH = 0;
   /** The inline size of the grid area this item was placed in, or -1 while it is not a grid item. */
   gridAreaW = -1;
+  /**
+   * The used insets of an absolutely positioned box, physical top, right, bottom and left, as its
+   * last placement resolved them against its containing block (CSS Position 3 §3.5), and its used
+   * margins on the same sides, which an `auto` margin takes from that placement too. NaN while the
+   * box has not been laid out as one: CSSOM then reports the computed value.
+   */
+  usedInsetT = NaN;
+  usedInsetR = NaN;
+  usedInsetB = NaN;
+  usedInsetL = NaN;
+  usedMarginT = NaN;
+  usedMarginR = NaN;
+  usedMarginB = NaN;
+  usedMarginL = NaN;
   /** Out of flow and inline-level before it was blockified: its static position is inline. */
   wasInline = false;
   /** Which of `lines` a forced break ended (1) rather than the wrap (0), for text-align-last. */
