@@ -1213,8 +1213,7 @@ ancestor chain has to interleave with the one the selector was already building,
 namespaced selectors (`ns|tag`, `[ns|attr]`; an `@namespace` rule is read, but its prefixes don't match),
 the `of S` argument of `:nth-child()`,
 the form states beyond what a control's own attributes and value say (`:indeterminate` covers a checkbox, not an unchecked radio group or a `<progress>`;
-`:in-range`/`:out-of-range` compare a `number` or `range` field's value with its `min`/`max`, and no other type has a range here;
-`:invalid` reports a missing `required` value, a failed number range and a custom message, so `pattern`, `step` and a type mismatch don't make a field invalid),
+`:in-range`/`:out-of-range` compare a `number` or `range` field's value with its `min`/`max`, and no other type has a range here),
 `@page` (its `size`, `margin` and page-orientation descriptors are parsed but print output has no pagination yet; the media type is `screen` unless the app runs with NATIVE_MEDIA=print, which makes `@media print` and `matchMedia("print")` match and `screen` not), laying a page out for print, `break-inside` (every CSS Fragmentation keyword, with the `all` alias), `orphans`, `widows` and `print-color-adjust`, which parse and inherit as the spec says but take no effect of their own (a `break-before` or `break-after` on a column child picks where the columns break, and boxes split across columns at their own children's boundaries, but `break-inside` doesn't hold a box together there, as the multi-column entry above says), rubber-band overscroll, transitions, `perspective` (a `w` that varies across the element's plane can't be drawn,
 so the divide is dropped), `transform-box`, `backface-visibility`, `transform-style: preserve-3d`, what a transformed descendant adds to a scroll container's scrollable overflow area,
 a windowed host on Linux, a cookie jar and CORS enforcement in `fetch()` (an app is a privileged client with no origin, and its cookies are not stored), synchronous `XMLHttpRequest`, and WebSocket extensions. Caret movement counts UTF-16 code units, so it can land inside an emoji. Only ASCII spaces and tabs collapse: an ideographic space (U+3000) is preserved,
@@ -1240,11 +1239,20 @@ a bad name or a second definition throws an `Error` whose message names the fail
 `NotSupportedError`) rather than a `DOMException`.
 Every tag also makes an element of its own class (`HTMLButtonElement`, `HTMLLabelElement`,
 …) and those classes carry the members a script reads: a control's `form`, `name`, `value`,
-`disabled`, `required`, `labels`, `setCustomValidity()` and `validity`/`validationMessage` (the
-constraints checked are `required`, a script's custom error and a date or time field's `min`/`max`/`step`;
-`pattern`, `minlength` and other types' `min`/`max`/`step` aren't checked yet, and the message is English),
+`disabled`, `required`, `labels`, `setCustomValidity()` and `validity`/`validationMessage` (every
+`ValidityState` flag is checked: `required`, an email field's address syntax (ASCII domain labels; each address of a `multiple` one)
+and a url field's absolute URL, `pattern` (anchored and compiled with the `v` flag, an invalid pattern ignored, an
+empty value exempt, on text, search, url, tel, email and password fields), `minlength`/`maxlength` in UTF-16 code
+units once a user's edit last changed the value (typing stops at `maxlength`), a number or date field's
+`min`/`max`/`step` (from `min`, else the `value` attribute, with `step="any"` and Chrome's rounding tolerance),
+a number field's unparsable text as `badInput`, and a script's custom error; the flags report the
+value's constraints even on a field barred from validation, as Chrome reports them (`validity.valid`
+sums them), while a barred field is left out of `:valid`/`:invalid`, `checkValidity()`,
+`reportValidity()` (which shows no bubble) and a form's submission, and its `validationMessage` is
+empty; the message is Chrome's English one),
 a checkbox's `checked` and `indeterminate`, a range or number field's `valueAsNumber`
-(sanitized into the field's `min`/`max`, and to a whole number of its `step`s, which is also where a
+(sanitized into the field's `min`/`max`, and to a whole number of its `step`s from `min`, else the
+`value` attribute, the nearest such value inside the range, which is also where a
 range with no value sits: the middle of its range), and a date or time field's `value`, `valueAsDate`
 (not for `datetime-local`), `valueAsNumber` and `stepUp()`/`stepDown()`, with `value` kept in its state's
 canonical syntax (`2024-05-03`, `2019-W50`, `13:45`, and so on) and no value at all when it isn't valid,

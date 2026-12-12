@@ -12,6 +12,11 @@ import * as P from "../shared/props.ts";
 import { NAMED_ENTITIES } from "../shared/entities.ts";
 import type { DateKind, SegmentDef } from "./date-times.ts";
 import {
+  clipToMaxLength, emailTypeMismatch, emailTypeMismatchMessage, isTextLikeType, numberStep, numberStepBase,
+  parseHtmlFloat, patternMismatch, stepMismatch, stepMismatchMessage, tooLong, tooLongMessage, tooShort,
+  tooShortMessage, urlTypeMismatch,
+} from "./validity.ts";
+import {
   dateKindOf, segmentsFor, segmentValues,
   textFromSegments, segmentValueText, segmentMax, adjustSegment,
   sanitizeDateText, dateValueAsNumber, dateTextFromNumber, dateValueOfParts,
@@ -8516,7 +8521,7 @@ export function dispatchClick(target: Node, makeEvent: () => MouseEvent, user: b
  */
 export function setRangeValue(el: HTMLInputElement, value: number, change: boolean): void {
   const spec = rangeSpec(el);
-  const text = String(snapRange(value, spec.min, spec.max, spec.step));
+  const text = String(snapRange(value, spec.min, spec.max, spec.step, spec.base));
   if (text === el.value) return;
   el.value = text;
   dispatch(trusted(new Event("input", { bubbles: true })), el);
@@ -8811,6 +8816,8 @@ export interface RangeSpec {
   max: number;
   /** The step, or 0 for `step="any"`, where any value in the range is allowed. */
   step: number;
+  /** Where the steps count from: `min`, else the `value` attribute, else 0. */
+  base: number;
 }
 
 export function rangeSpec(el: HTMLInputElement): RangeSpec {
@@ -8820,25 +8827,46 @@ export function rangeSpec(el: HTMLInputElement): RangeSpec {
   const stepAttr = el.getAttribute("step");
   const declared = numberAttribute(el, "step", 1);
   const step = stepAttr !== null && stepAttr.trim().toLowerCase() === "any" ? 0 : declared > 0 ? declared : 1;
+  // The step base is the min attribute when it is a number, else the value attribute when it is
+  // one, else 0; the default min of 0 is not a step base.
+  const minAttr = numberAttribute(el, "min", NaN);
+  const valueAttr = numberAttribute(el, "value", NaN);
+  const base = isFinite(minAttr) ? minAttr : isFinite(valueAttr) ? valueAttr : 0;
   // A range with no value sits in the middle of its range, and one whose value isn't a number sits
   // there too.
   const raw = el.value;
   let v = raw === "" ? (min + max) / 2 : Number(raw);
   if (isNaN(v)) v = (min + max) / 2;
-  return { value: snapRange(v, min, max, step), min, max, step };
+  return { value: snapRange(v, min, max, step, base), min, max, step, base };
 }
 
-/** Clamps `v` into `min`..`max` and to a whole number of steps above the minimum. */
-export function snapRange(v: number, min: number, max: number, step: number): number {
+/**
+ * Snaps `v` to the nearest whole number of steps from `base` (the greater one on a tie) that lies
+ * in `min`..`max`: the lowest such step when `v` is below it and the highest when above, so a
+ * value past the last whole step comes back to it rather than to `max`. With no step in the range
+ * the value is just clamped.
+ */
+export function snapRange(v: number, min: number, max: number, step: number, base: number = min): number {
   if (v < min) v = min;
   if (v > max) v = max;
   if (step <= 0) return v;
-  const n = min + Math.round((v - min) / step) * step;
-  if (n < min) return min;
-  if (n > max) return max;
+  // The tolerance keeps a bound that sits on a step, up to binary drift, a legal value.
+  const lo = base + Math.ceil((min - base) / step - 1e-9) * step;
+  const hi = base + Math.floor((max - base) / step + 1e-9) * step;
+  if (lo > hi + 1e-9 * step) return v;
+  let n = base + Math.round((v - base) / step) * step;
+  if (n < lo) n = lo;
+  if (n > hi) n = hi;
+  // The tolerance can admit a step a hair past a bound: take the bound when it is on a step
+  // (up to the step tolerance), else the step back inside it when that stays in range, else min,
+  // which wins when no step lies in the range.
+  if (n > max) n = !stepMismatch(max, base, step) ? max : n - step >= min && n - step <= max ? n - step : min;
+  if (n < min) n = stepMismatch(min, base, step) && n + step >= min && n + step <= max ? n + step : min;
   // A fractional step drifts in binary: 0.1 taken 55 times is not 5.5 exactly. The field's own
-  // precision is what matters, so the drift is rounded away.
-  return Math.round(n * 1e6) / 1e6;
+  // precision is what matters, so the drift is rounded away at twelve significant digits, which
+  // keeps a step as small as 0.0000008 exact. A large value can round off its range or its step.
+  const r = Number(n.toPrecision(12));
+  return r >= min && r <= max && !stepMismatch(r, base, step) ? r : n;
 }
 
 /** The elements the disabled attribute, and so :disabled and :enabled, apply to. */
@@ -9004,14 +9032,17 @@ function rangeBits(el: Element): number {
     const max = valuePosition(dateType, el.max);
     return pos < min || pos > max ? P.S_OUT_OF_RANGE : P.S_IN_RANGE;
   }
-  if (type !== "number" && type !== "range") return 0;
+  // A range field's value is sanitized into its range, the same way validity reads it.
+  if (type === "range") {
+    const spec = rangeSpec(el);
+    return spec.value < spec.min || spec.value > spec.max ? P.S_OUT_OF_RANGE : P.S_IN_RANGE;
+  }
+  if (type !== "number") return 0;
   const raw = el.value;
   let v = 0;
   if (raw !== "") {
     v = Number(raw);
     if (isNaN(v)) return 0;
-  } else if (type === "range") {
-    v = 50; // a range field's value when it has none is the midpoint of its range
   }
   const min = numberAttribute(el, "min", -Infinity);
   const max = numberAttribute(el, "max", Infinity);
@@ -10162,11 +10193,14 @@ export class HTMLSelectElement extends HTMLElement {
   }
   get validationMessage(): string {
     const state = this.validity;
+    if (!this.willValidate) return "";
     if (state.customError) return this.customMessage;
     if (state.valueMissing) return "Please select an item in the list.";
     return "";
   }
+  /** Checks the select; a barred one passes, whatever its flags report. */
   checkValidity(): boolean {
+    if (!this.willValidate) return true;
     const state = this.validity;
     if (state.valid) return true;
     dispatch(trusted(new Event("invalid", { cancelable: true })), this);
@@ -10717,6 +10751,7 @@ export class HTMLTextAreaElement extends HTMLElement {
   set value(value: any) {
     const text = String(value);
     const old = this.textContent;
+    this.lastChangedByUser = false;
     // Writing the text the field already holds changes nothing, and leaves the caret where the
     // page put it, as a browser does; a framework that controls a field rewrites its value after
     // every keystroke, and moving the caret to the end there would send the next character to the
@@ -10870,6 +10905,8 @@ export class HTMLTextAreaElement extends HTMLElement {
     const from = start === undefined ? this.selectionStart : start;
     const to = end === undefined ? this.selectionEnd : end;
     const next = text.slice(0, from) + replacement + text.slice(to);
+    // A script's write: the length bounds stop applying, as after a value write.
+    this.lastChangedByUser = false;
     this.writeText(next, from, to, replacement.length);
     if (mode === "select") {
       this.selectionStart = from;
@@ -10892,6 +10929,9 @@ export class HTMLTextAreaElement extends HTMLElement {
   composeEnd = -1;
   /** The value at focus or the last change event, for deciding when "change" fires. */
   private committed = "";
+  /** Whether the value last changed by a user's edit rather than a script's write, which is
+   *  when minlength and maxlength constrain it. */
+  lastChangedByUser = false;
 
   /** Moves the caret to `pos`; with `extend`, grows the selection from the anchor instead. */
   moveCaret(pos: number, extend: boolean): void {
@@ -10909,7 +10949,12 @@ export class HTMLTextAreaElement extends HTMLElement {
     const v = this.value;
     const s = this.selectionStart;
     const e = this.selectionEnd;
-    this.writeText(v.slice(0, s) + text + v.slice(e), s, e, text.length);
+    // A user's typing stops at maxlength, as a browser's field stops taking characters there.
+    text = clipToMaxLength(text, v.length, e - s, maxLengthOf(this));
+    const next = v.slice(0, s) + text + v.slice(e);
+    // Only an edit that changed the value is a user's change; one maxlength turned away is not.
+    if (next !== v) this.lastChangedByUser = true;
+    this.writeText(next, s, e, text.length);
     this.moveCaret(s + text.length, false);
     noteControlChange(this);
     if (axChangeHook !== null) axChangeHook();
@@ -10933,15 +10978,25 @@ export class HTMLTextAreaElement extends HTMLElement {
     const state = new ValidityState();
     state.customError = this.customMessage !== "";
     state.valueMissing = this.willValidate && this.required && this.value === "";
+    // The length bounds read the value a user's edit left, even on a barred textarea, whose flags
+    // still report it, as Chrome reports them.
+    const edited = this.lastChangedByUser;
+    state.tooLong = tooLong(this.value, maxLengthOf(this), edited);
+    state.tooShort = tooShort(this.value, minLengthOf(this), edited);
     return state;
   }
   get validationMessage(): string {
     const state = this.validity;
+    if (!this.willValidate) return "";
     if (state.customError) return this.customMessage;
     if (state.valueMissing) return "Please fill out this field.";
+    if (state.tooLong) return tooLongMessage(maxLengthOf(this), this.value.length);
+    if (state.tooShort) return tooShortMessage(minLengthOf(this), this.value.length);
     return "";
   }
+  /** Checks the textarea; a barred one passes, whatever its flags report. */
   checkValidity(): boolean {
+    if (!this.willValidate) return true;
     const state = this.validity;
     if (state.valid) return true;
     dispatch(trusted(new Event("invalid", { cancelable: true })), this);
@@ -13573,30 +13628,7 @@ export function dateClearActive(el: HTMLInputElement): boolean {
  * (the form a field's value may hold, not the looser form user input may show while editing).
  */
 function parseFloatingPointNumber(text: string): number {
-  const s = text.trim();
-  let i = 0;
-  if (i < s.length && s[i] === "-") i++;
-  let digits = 0;
-  while (i < s.length && s[i] >= "0" && s[i] <= "9") { i++; digits++; }
-  if (i < s.length && s[i] === ".") {
-    i++;
-    let fraction = 0;
-    while (i < s.length && s[i] >= "0" && s[i] <= "9") { i++; fraction++; }
-    if (digits === 0 && fraction === 0) return NaN;
-    if (fraction === 0) return NaN;
-    digits += fraction;
-  }
-  if (digits === 0) return NaN;
-  if (i < s.length && (s[i] === "e" || s[i] === "E")) {
-    i++;
-    if (i < s.length && (s[i] === "+" || s[i] === "-")) i++;
-    let exponent = 0;
-    while (i < s.length && s[i] >= "0" && s[i] <= "9") { i++; exponent++; }
-    if (exponent === 0) return NaN;
-  }
-  if (i !== s.length) return NaN;
-  const n = Number(s);
-  return isFinite(n) ? n : NaN;
+  return parseHtmlFloat(text.trim());
 }
 
 /** An email field's value: its newlines are stripped and the ends trimmed, and a multiple field
@@ -13620,67 +13652,52 @@ function sanitizeNumberText(text: string): string {
   return isNaN(parseFloatingPointNumber(text)) ? "" : text.trim();
 }
 
-/** Whether an email address passes the check a browser's email field makes. */
-function isEmailAddress(text: string): boolean {
-  const at = text.indexOf("@");
-  if (at <= 0 || at !== text.lastIndexOf("@")) return false;
-  const domain = text.slice(at + 1);
-  if (domain.length === 0 || domain.indexOf(".") <= 0 || domain[domain.length - 1] === ".") return false;
-  for (let i = 0; i < text.length; i++) {
-    const c = text.charCodeAt(i);
-    if (c <= 0x20 || c === 0x7f) return false;
-  }
-  return true;
-}
-
-/** Whether text is an absolute URL, as a browser's url field wants. */
-function isAbsoluteUrl(text: string): boolean {
-  const colon = text.indexOf(":");
-  if (colon <= 0) return false;
-  const scheme = text.slice(0, colon);
-  for (let i = 0; i < scheme.length; i++) {
-    const c = scheme[i];
-    const alpha = (c >= "a" && c <= "z") || (c >= "A" && c <= "Z");
-    if (i === 0 ? !alpha : !(alpha || (c >= "0" && c <= "9") || c === "+" || c === "-" || c === ".")) return false;
-  }
-  return text.length > colon + 1;
-}
-
-/** The type mismatch an email or url field's value has, and whether it is the multiple email
- *  form, into a validity state. */
+/** The type, pattern and length constraints a text-like field's value fails, into a validity
+ *  state; validity.ts holds the checks themselves. */
 function textFieldValidity(el: HTMLInputElement, state: ValidityState): void {
   const type = el.type.toLowerCase();
-  const value = el.value;
-  if (value === "") return;
-  if (type === "email") {
-    const addresses = el.multiple ? value.split(",") : [value];
-    for (const a of addresses) {
-      if (!isEmailAddress(a.trim())) { state.typeMismatch = true; return; }
-    }
-  } else if (type === "url") {
-    if (!isAbsoluteUrl(value.trim())) state.typeMismatch = true;
-  }
+  const value = el.val;
+  // A user's typing isn't sanitized as it goes, so the check reads the value as sanitization keeps it.
+  if (type === "email") state.typeMismatch = emailTypeMismatch(sanitizeEmailText(value, el.multiple), el.multiple);
+  else if (type === "url") state.typeMismatch = urlTypeMismatch(sanitizeUrlText(value));
+  if (!isTextLikeType(type)) return;
+  state.patternMismatch = patternMismatch(value, el.getAttribute("pattern"), type === "email" && el.multiple);
+  state.tooLong = tooLong(value, maxLengthOf(el), el.lastChangedByUser);
+  state.tooShort = tooShort(value, minLengthOf(el), el.lastChangedByUser);
 }
 
 /** The range and step constraints a number or range field's value fails. */
 function numberFieldValidity(el: HTMLInputElement, state: ValidityState): void {
   const type = el.type.toLowerCase();
-  if (type !== "number" && type !== "range") return;
-  const text = type === "range" ? String(el.valueAsNumber) : el.val;
+  if (type === "range") {
+    // A range's value is sanitized onto its steps inside its bounds; the check uses the same base
+    // and step the sanitization does, so the two can't disagree.
+    const spec = rangeSpec(el);
+    if (spec.value < spec.min) state.rangeUnderflow = true;
+    if (spec.value > spec.max) state.rangeOverflow = true;
+    state.stepMismatch = spec.step > 0 && stepMismatch(spec.value, spec.base, spec.step);
+    return;
+  }
+  if (type !== "number") return;
+  const text = el.val;
   if (text === "") return;
-  const v = type === "range" ? el.valueAsNumber : parseFloatingPointNumber(text);
+  const v = parseHtmlFloat(text);
   if (isNaN(v)) { state.badInput = true; return; }
-  const min = numberAttribute(el, "min", type === "range" ? 0 : NaN);
-  const max = numberAttribute(el, "max", type === "range" ? 100 : NaN);
+  const min = numberAttribute(el, "min", NaN);
+  const max = numberAttribute(el, "max", NaN);
   if (!isNaN(min) && v < min) state.rangeUnderflow = true;
   if (!isNaN(max) && v > max) state.rangeOverflow = true;
-  const stepAttr = el.getAttribute("step");
-  if (stepAttr !== null && stepAttr.trim().toLowerCase() === "any") return;
-  const declared = numberAttribute(el, "step", 1);
-  const step = declared > 0 ? declared : 1;
-  const base = !isNaN(min) ? min : 0;
-  const q = (v - base) / step;
-  if (Math.abs(q - Math.round(q)) > 1e-9) state.stepMismatch = true;
+  const step = numberStep(el.getAttribute("step"));
+  const base = numberStepBase(el.getAttribute("min"), el.getAttribute("value"));
+  state.stepMismatch = stepMismatch(v, base, step);
+}
+
+/** The message a number field's step mismatch reports, naming the nearest valid values. */
+function numberStepMessage(el: HTMLInputElement): string {
+  const step = numberStep(el.getAttribute("step"));
+  const base = numberStepBase(el.getAttribute("min"), el.getAttribute("value"));
+  const max = el.getAttribute("max");
+  return stepMismatchMessage(el.valueAsNumber, base, step, max === null ? NaN : parseHtmlFloat(max));
 }
 
 /** The maxlength attribute as the IDL property reads it: -1 when unset or not a number. */
@@ -13778,6 +13795,9 @@ export class HTMLInputElement extends HTMLElement {
   committed = "";
   /** Whether a user's typing changed the value since the last commit. */
   userEdited = false;
+  /** Whether the value last changed by a user's edit rather than a script's write, which is
+   *  when minlength and maxlength constrain it. */
+  lastChangedByUser = false;
   /** A checkbox's state. The box itself isn't drawn yet, but the property is the value frameworks set. */
   private checkedFlag = false;
   /** A checkbox whose state a script put between checked and unchecked. */
@@ -13832,6 +13852,7 @@ export class HTMLInputElement extends HTMLElement {
     // A script may hand the field anything: the IDL attribute converts with ToString, with null
     // as the one exception ({ [LegacyNullToEmptyString] }), so undefined reads as "undefined".
     const given = v === null ? "" : typeof v === "string" ? v : String(v);
+    this.lastChangedByUser = false;
     // A date or time field holds a canonical value, or nothing when the text names none.
     const kind = dateKindOf(this.type);
     if (kind !== null) {
@@ -13906,7 +13927,7 @@ export class HTMLInputElement extends HTMLElement {
       // A value that isn't a number leaves the field at the middle of its range, which is the
       // value a range with no value attribute shows.
       const n = isNaN(v) ? (spec.min + spec.max) / 2 : v;
-      this.value = String(snapRange(n, spec.min, spec.max, spec.step));
+      this.value = String(snapRange(n, spec.min, spec.max, spec.step, spec.base));
       return;
     }
     if (t === "number") {
@@ -14022,17 +14043,18 @@ export class HTMLInputElement extends HTMLElement {
     const spec = rangeSpec(this);
     const min = numberAttribute(this, "min", t === "range" ? 0 : -Infinity);
     const max = numberAttribute(this, "max", t === "range" ? 100 : Infinity);
-    const stepAttr = this.getAttribute("step");
-    const declared = stepAttr === null ? 1 : Number(stepAttr);
-    const step = isFinite(declared) && declared > 0 ? declared : 1;
+    const step = numberStep(this.getAttribute("step"));
     if (min > max) return;
     // An empty field counts as zero, as the stepping algorithm has it; its bounds then clamp the
     // result, so an unbounded field steps from zero and a bounded one lands on its bound.
     let current = this.val === "" ? (t === "range" ? spec.value : 0) : Number(this.val);
     if (isNaN(current)) current = t === "range" ? spec.value : 0;
     if (current < min || current > max) return;
-    // A number or range with no min steps from zero; an endless bound is no bound at all.
-    const base = isFinite(min) ? min : 0;
+    // The step base the field's own step check reads, so a step taken here lands on a value that
+    // check accepts: `min`, else the value attribute, else 0. An endless bound is no bound at
+    // all, and a range's base comes from the spec its value was snapped to.
+    const base = t === "range" ? spec.base
+      : numberStepBase(this.getAttribute("min"), this.getAttribute("value"));
     const q = (current - base) / step;
     const k = n > 0 ? Math.floor(q + 1e-9) + n : Math.ceil(q - 1e-9) + n;
     let target = base + k * step;
@@ -14250,6 +14272,8 @@ export class HTMLInputElement extends HTMLElement {
     const from = start === undefined ? this.selStart : start;
     const to = end === undefined ? this.selectionEnd : end;
     moveValueRanges(this, from, to - from, replacement.length);
+    // A script's write: the length bounds stop applying, as after a value write.
+    this.lastChangedByUser = false;
     this.val = this.val.slice(0, from) + replacement + this.val.slice(to);
     const after = from + replacement.length;
     if (mode === "select") {
@@ -14286,8 +14310,13 @@ export class HTMLInputElement extends HTMLElement {
   replaceSelection(text: string): void {
     const s = this.selStart;
     const e = this.selEnd;
+    // A user's typing stops at maxlength, as a browser's field stops taking characters there.
+    if (isTextLikeType(this.type.toLowerCase())) text = clipToMaxLength(text, this.val.length, e - s, maxLengthOf(this));
+    const next = this.val.slice(0, s) + text + this.val.slice(e);
+    // Only an edit that changed the value is a user's change; one maxlength turned away is not.
+    if (next !== this.val) this.lastChangedByUser = true;
     moveValueRanges(this, s, e - s, text.length);
-    this.val = this.val.slice(0, s) + text + this.val.slice(e);
+    this.val = next;
     this.userEdited = true;
     this.moveCaret(s + text.length, false);
     noteControlChange(this);
@@ -14362,13 +14391,16 @@ export class HTMLInputElement extends HTMLElement {
   }
 
   /**
-   * The constraints the field fails: `required`, a date family field's min/max/step, and the
-   * custom error a script set.
+   * The constraints the field fails: `required`, an email or url field's type, `pattern`,
+   * `minlength`/`maxlength` after a user's edit, a number or date family field's min/max/step,
+   * and the custom error a script set.
    */
   get validity(): ValidityState {
     const state = new ValidityState();
     state.customError = this.customMessage !== "";
     const type = this.type.toLowerCase();
+    // `required` is the one flag a barred field doesn't report: a disabled or read-only field is
+    // never missing its value, as Chrome has it.
     if (this.willValidate && this.required) {
       if (type === "checkbox") state.valueMissing = !this.checked;
       else if (type === "radio") {
@@ -14382,24 +14414,35 @@ export class HTMLInputElement extends HTMLElement {
       }
     }
     dateFieldValidity(this, state);
+    // Every flag reflects the value itself, as Chrome's do: a field barred from validation (a
+    // disabled or read-only one) still reports what its value fails, and only the checks that
+    // take part in validation (checkValidity(), a form's submission) leave such a field out.
     textFieldValidity(this, state);
     numberFieldValidity(this, state);
     return state;
   }
-  /** The message a failed check reports, or "" when the field is valid. */
+  /** The message a failed check reports, or "" when the field is valid. A barred field reports
+   *  none, not even a script's custom message, as Chrome's does. */
   get validationMessage(): string {
     const state = this.validity;
-    if (state.customError) return this.customMessage;
     if (!this.willValidate) return "";
+    if (state.customError) return this.customMessage;
     if (state.valueMissing) {
       const type = this.type;
       if (type === "checkbox" || type === "radio") return "Please check this box if you want to proceed.";
       return "Please fill out this field.";
     }
-    if (state.badInput) return "Please enter a valid value.";
+    const type = this.type.toLowerCase();
+    if (state.badInput) return type === "number" ? "Please enter a number." : "Please enter a valid value.";
+    if (state.typeMismatch) {
+      return type === "email" ? emailTypeMismatchMessage(this.val, this.multiple) : "Please enter a URL.";
+    }
+    if (state.patternMismatch) return "Please match the requested format.";
+    if (state.tooLong) return tooLongMessage(maxLengthOf(this), this.val.length);
+    if (state.tooShort) return tooShortMessage(minLengthOf(this), this.val.length);
     if (state.rangeUnderflow) return `Value must be greater than or equal to ${this.min}.`;
     if (state.rangeOverflow) return `Value must be less than or equal to ${this.max}.`;
-    if (state.stepMismatch) return "Please enter a valid value.";
+    if (state.stepMismatch) return type === "number" ? numberStepMessage(this) : "Please enter a valid value.";
     return "";
   }
   /** Sets the field's own error message; "" clears it. Custom validity is the field's whole check. */
@@ -14407,8 +14450,10 @@ export class HTMLInputElement extends HTMLElement {
     this.customMessage = message;
     noteControlChange(this);
   }
-  /** Checks the field, firing "invalid" at it when a constraint fails. */
+  /** Checks the field, firing "invalid" at it when a constraint fails. A field barred from
+   *  validation passes, whatever its flags report. */
   checkValidity(): boolean {
+    if (!this.willValidate) return true;
     const state = this.validity;
     if (state.valid) return true;
     dispatch(trusted(new Event("invalid", { cancelable: true })), this);
