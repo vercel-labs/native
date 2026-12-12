@@ -41,13 +41,13 @@ a handler that returns `false` cancelling the event; the element's `on…` prope
 with `matches`, `addEventListener("change")`, the legacy `addListener`, and a `change` event when the window is resized or a
 system setting (the appearance, contrast, transparency, reduce motion) changes under the running app; window `addEventListener`/`removeEventListener` for `resize`,
 `load` (fired once the page's first layout is done, as a `<body onload>` attribute waits for) and the key events;
-`localStorage` (`length`, `getItem`, `setItem`, `removeItem`, `clear`, `key`), one file per app under `~/Library/Application Support/native/<title>/localStorage.json`,
+`localStorage` (`length`, `getItem`, `setItem`, `removeItem`, `clear`, `key`), one file per app under `~/Library/Application Support/native/<bundle-id>/localStorage.json` (the directory is keyed by the app's bundle identifier from `.native/app.json`, so two apps with one title never share it),
 created the first time it is used (`NATIVE_STORAGE` points tests at another file, and `NATIVE_REDUCED_MOTION` pins the reduced-motion preference),
 and `sessionStorage` with the same members, which lasts only as long as the app runs;
 the constructors a page reaches through `window` — `ResizeObserver`, `IntersectionObserver`, `MutationObserver` — and
 `window.CSS` / `window.customElements` are the same objects the bare names are.
 `navigator` reports a macOS identity (a Macintosh user agent naming this runtime, platform, language `en-US`,
-no touch points, `cookieEnabled` false as there are no cookies, `onLine`) and `window.navigator` is the same object.
+no touch points, `cookieEnabled` true in an app that stores cookies — one that names fetch, XMLHttpRequest, EventSource or WebSocket — `onLine`) and `window.navigator` is the same object. In such an app `document.cookie` answers "" and ignores writes, as a `file:` page in Chrome: the page has no HTTP document origin, and the network's cookie jar (below) keeps what a server sets.
 The window's titlebar can be hidden, inset or transparent (`<meta name="native-window" content="titlebar=…">`,
 with `min-width`, `min-height` and `resizable=no`); `env(titlebar-area-x/-y/-width/-height)` and `env(safe-area-inset-top)`
 give the area beside the traffic lights, and `app-region: drag`/`no-drag` (also `-webkit-app-region`) marks what drags the window;
@@ -70,9 +70,18 @@ reports progress. A request's `integrity` is enforced as Subresource Integrity s
 checked against its `sha256`/`sha384`/`sha512` digests, a mismatch or a redirect rejects with
 `TypeError: Failed to fetch`, and a `no-cors` request with integrity throws at construction.
 
-The app is a desktop program with no origin, so CORS isn't enforced (no `Origin` header is sent) and cookies are not stored
-or sent: `credentials` is accepted and ignored, and a `Set-Cookie` header is readable on the response. A network failure
-rejects with a `TypeError` (`Failed to fetch`). TLS uses the platform certificate store.
+The app is a desktop program with no origin, so CORS isn't enforced (no `Origin` header is sent). Cookies do work, through
+a per-app jar kept in the app's own data directory (`cookies.sqlite`, a file only the user can read): a request sends the
+cookies its URL matches and stores what the server sets, following RFC 6265bis as Chrome does — `Domain`, `Path`,
+`Secure` (https, or localhost over http), `SameSite`, the `__Secure-` and `__Host-` prefixes, `Max-Age`/`Expires`, the
+Public Suffix List's refusal of a suffix a server doesn't own, and a session cookie that lives only as long as the app
+runs. `credentials: "omit"` neither sends nor stores; the default `"same-origin"` and `"include"` both take part, as a
+desktop app has no origin for them to differ on. A response's `Set-Cookie` headers are hidden from the page's headers, as
+Chrome hides them, and a script's own `Cookie` request header is dropped; `XMLHttpRequest.withCredentials`,
+`EventSource.withCredentials` and a WebSocket handshake send and store the same way. The jar is linked only into an app
+that names one of those APIs, and opened on the first request, so an app that makes none carries none of it
+(`NATIVE_COOKIES` points a test at another file). A network failure rejects with a `TypeError` (`Failed to fetch`).
+TLS uses the platform certificate store.
 
 ## `XMLHttpRequest` and `EventSource`
 

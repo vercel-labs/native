@@ -1004,13 +1004,13 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   with `matches`, `addEventListener("change")`, the legacy `addListener`, and a `change` event when the window is resized or a
   system setting (the appearance, contrast, transparency, reduce motion) changes under the running app; window `addEventListener`/`removeEventListener` for `resize`,
   `load` (fired once the page's first layout is done, as a `<body onload>` attribute waits for) and the key events;
-  `localStorage` (`length`, `getItem`, `setItem`, `removeItem`, `clear`, `key`), one file per app under `~/Library/Application Support/native/<title>/localStorage.json`,
+  `localStorage` (`length`, `getItem`, `setItem`, `removeItem`, `clear`, `key`), one file per app under `~/Library/Application Support/native/<bundle-id>/localStorage.json` (the directory is keyed by the app's bundle identifier from `.app.json`, so two apps with one title never share it),
   created the first time it is used (`NATIVE_STORAGE` points tests at another file, and `NATIVE_REDUCED_MOTION` pins the reduced-motion preference),
   and `sessionStorage` with the same members, which lasts only as long as the app runs;
   the constructors a page reaches through `window` — `ResizeObserver`, `IntersectionObserver`, `MutationObserver` — and
   `window.CSS` / `window.customElements` are the same objects the bare names are.
   `navigator` reports a macOS identity (a Macintosh user agent naming this runtime, platform, language `en-US`,
-  no touch points, `cookieEnabled` false as there are no cookies, `onLine`) and `window.navigator` is the same object.
+  no touch points, `cookieEnabled` true in an app that stores cookies (one that names fetch, XMLHttpRequest, EventSource or WebSocket), `onLine`) and `window.navigator` is the same object; in such an app `document.cookie` answers "" and ignores writes, as a `file:` page in Chrome, while the network's cookie jar keeps what a server sets.
   `navigator.serviceWorker` is the app's update check when its web app manifest names `update_url`: `getRegistration()`,
   `ready`, `registration.update()` and the browser's `updatefound`/`installing`/`waiting` shape (see [updates.md](updates.md)).
   The window's titlebar can be hidden, inset or transparent (`<meta name="native-window" content="titlebar=…">`,
@@ -1078,10 +1078,15 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   request with an integrity list throws at construction. After a successful check the body is still
   readable by the page.
   The network client is the native runtime's, with TLS through the platform's certificate store.
-  The app is a desktop program with no origin, so CORS isn't enforced (no `Origin` header is sent) and cookies are not
-  stored or sent: `credentials` is accepted and ignored, and a `Set-Cookie` header is readable on the response. A URL that
-  names nothing readable, and a network failure, reject with a `TypeError` (`Failed to fetch`). `mode: "no-cors"` and
-  `mode: "same-origin"` are accepted but not enforced, and an `Authorization` header is sent as given.
+  The app is a desktop program with no origin, so CORS isn't enforced (no `Origin` header is sent). Cookies work through
+  a per-app jar in the app's own data directory (`cookies.sqlite`, readable only by the user): a request sends the cookies
+  its URL matches and stores what the server sets, following RFC 6265bis as Chrome does (`Domain`, `Path`, `Secure`,
+  `SameSite`, the `__Secure-`/`__Host-` prefixes, `Max-Age`/`Expires`, the Public Suffix List, session cookies in memory
+  only). `credentials: "omit"` neither sends nor stores; `"same-origin"` (the default) and `"include"` both take part.
+  `Set-Cookie` is hidden from the page's headers, as in Chrome, and a script's own `Cookie` header is dropped. The jar is
+  linked only into an app that names a network API. A URL that names nothing readable, and a network failure, reject with a
+  `TypeError` (`Failed to fetch`). `mode: "no-cors"` and `mode: "same-origin"` are accepted but not enforced, and an
+  `Authorization` header is sent as given.
 - **`XMLHttpRequest`:** asynchronous requests over the same transport and URLs as `fetch()`, with `open`, `send`,
   `setRequestHeader`, `abort`, `timeout`, `responseType` (`""`, `"text"`, `"json"`, `"arraybuffer"` and `"blob"`),
   `responseText`, `response`, `responseURL`, `getResponseHeader`, `getAllResponseHeaders`, `overrideMimeType` and the
@@ -1217,7 +1222,7 @@ the form states beyond what a control's own attributes and value say (`:indeterm
 `:invalid` reports a missing `required` value, a failed number range and a custom message, so `pattern`, `step` and a type mismatch don't make a field invalid),
 `@page` (its `size`, `margin` and page-orientation descriptors are parsed but print output has no pagination yet; the media type is `screen` unless the app runs with NATIVE_MEDIA=print, which makes `@media print` and `matchMedia("print")` match and `screen` not), laying a page out for print, `break-inside` (every CSS Fragmentation keyword, with the `all` alias), `orphans`, `widows` and `print-color-adjust`, which parse and inherit as the spec says but take no effect of their own (a `break-before` or `break-after` on a column child picks where the columns break, and boxes split across columns at their own children's boundaries, but `break-inside` doesn't hold a box together there, as the multi-column entry above says), rubber-band overscroll, transitions, `perspective` (a `w` that varies across the element's plane can't be drawn,
 so the divide is dropped), `transform-box`, `backface-visibility`, `transform-style: preserve-3d`, what a transformed descendant adds to a scroll container's scrollable overflow area,
-a windowed host on Linux, a cookie jar and CORS enforcement in `fetch()` (an app is a privileged client with no origin, and its cookies are not stored), synchronous `XMLHttpRequest`, and WebSocket extensions. Caret movement counts UTF-16 code units, so it can land inside an emoji. Only ASCII spaces and tabs collapse: an ideographic space (U+3000) is preserved,
+a windowed host on Linux, CORS enforcement in `fetch()` (an app is a privileged client with no origin), synchronous `XMLHttpRequest`, and WebSocket extensions. Caret movement counts UTF-16 code units, so it can land inside an emoji. Only ASCII spaces and tabs collapse: an ideographic space (U+3000) is preserved,
 gives a break opportunity and hangs at the end of a line (with `break-spaces` it wraps to the next line instead),
 while other Unicode spaces are drawn as ordinary characters.
 A handler attribute a script adds at runtime (through `setAttribute()` or `innerHTML`) is inert,
