@@ -4,7 +4,8 @@
 import * as P from "../../shared/props.ts";
 import { Node, document } from "../dom.ts";
 import { setStickyShiftHook } from "../sticky-hook.ts";
-import { display, len } from "./box-model.ts";
+import { isRtl, usedWritingMode } from "../style.ts";
+import { display, lenPhys } from "./box-model.ts";
 import { isScrollContainer } from "./flex.ts";
 
 /**
@@ -47,9 +48,28 @@ function offsetIn(from: Node, stop: Node, horizontal: boolean): number | null {
 }
 
 /**
+ * Whether the end side of a physical axis, in the writing mode and direction of the box `cb`, is the
+ * physical left (or top) one (CSS Writing Modes 4 §6). Horizontally that is the inline end of a
+ * right-to-left horizontal box and the block end of a right-to-left block flow; vertically it is the
+ * inline end of a vertical box whose lines run upward.
+ */
+function endIsPhysicalStart(cb: Node, horizontal: boolean): boolean {
+  const wm = usedWritingMode(cb);
+  const rtl = isRtl(cb);
+  if (horizontal) {
+    if (wm === P.WM_HORIZONTAL_TB) return rtl;
+    return wm === P.WM_VERTICAL_RL || wm === P.WM_SIDEWAYS_RL;
+  }
+  if (wm === P.WM_HORIZONTAL_TB) return false;
+  // sideways-lr runs its lines bottom to top, so its inline end is the top in left-to-right text.
+  return wm === P.WM_SIDEWAYS_LR ? !rtl : rtl;
+}
+
+/**
  * How far a sticky box shifts on one axis, given where its scroll container is scrolled to now.
- * The shift is worked out on every read rather than stored, since scrolling doesn't lay the page
- * out again.
+ * The box is held inside its sticky view rectangle — the scrollport inset by the box's own insets —
+ * and shifted only as far as its containing block lets it (CSS Positioned Layout 3 §3.4). The shift
+ * is worked out on every read rather than stored, since scrolling doesn't lay the page out again.
  */
 export function stickyShift(el: Node, horizontal: boolean): number {
   if (el.sv[P.P_POSITION] !== P.POS_STICKY) return 0;
@@ -61,39 +81,66 @@ export function stickyShift(el: Node, horizontal: boolean): number {
   const [sc, anchored] = scrollerOf(el);
   if (sc === null) return 0;
 
-  // The box's own place, and its containing block's content box, in the scroller's coordinates.
+  // The box's own place, and the scrollport it sticks to, in the scroller's coordinates: the
+  // scroller's padding box, which starts inside the scroller's border and travels with the content
+  // as it scrolls (CSS Overflow 3 §3, CSSOM View §7).
   const pos = offsetIn(el, sc, horizontal) ?? 0;
+  // A viewport-anchored box ignores the page's own scroll; otherwise the scroller moves the box.
+  const scroll = anchored ? 0 : horizontal ? sc.scrollX : sc.scrollY;
+  const scroller = sc as unknown as {
+    clientWidth: number;
+    clientHeight: number;
+    clientLeft: number;
+    clientTop: number;
+    scrollWidth: number;
+    scrollHeight: number;
+  };
+  const portSize = horizontal ? scroller.clientWidth : scroller.clientHeight;
+  // The root element's border box starts where the viewport does; any other scroller's padding box
+  // sits inside its border.
+  const portOrigin = sc === document.documentElement ? 0
+    : horizontal ? scroller.clientLeft : scroller.clientTop;
+  const portStart = portOrigin + scroll;
+  const portEnd = portStart + portSize;
+  const size = horizontal ? el.w : el.h;
+
+  // The box's containing block: its content box holds the box back.
   let cb = containingBox(el);
   let cbPos = cb === null ? null : offsetIn(cb, sc, horizontal);
   if (cb === null || cbPos === null) {
     cb = sc;
     cbPos = 0;
   }
-  // A viewport-anchored box ignores the page's own scroll; otherwise the scroller moves the box.
-  const scroll = anchored ? 0 : horizontal ? sc.scrollX : sc.scrollY;
-  const scroller = sc as unknown as { clientWidth: number; clientHeight: number };
-  const portSize = horizontal ? scroller.clientWidth : scroller.clientHeight;
-  const cbStart = cbPos + (horizontal ? cb.contentX : cb.contentY) + (cb === sc ? scroll : 0);
-  const cbSize = horizontal ? cb.contentW : cb.contentH;
-  const size = horizontal ? el.w : el.h;
-  // Percentages of the insets resolve against the containing block, as they do for an offset.
-  const start = startAuto ? NaN : len(el, startP, cbSize);
-  const end = endAuto ? NaN : len(el, endP, cbSize);
+  // Percentages of a sticky box's insets resolve against its scrollport (CSS Positioned Layout 3
+  // §3.1), and an auto inset counts as zero when sizing the sticky view rectangle (§3.4). The
+  // insets are read on the physical sides they name: the shift is worked out in page coordinates.
+  let start = startAuto ? 0 : lenPhys(el, startP, portSize);
+  let end = endAuto ? 0 : lenPhys(el, endP, portSize);
 
+  // Where the containing block starts, and how far it reaches, in the scroller's coordinates. Its
+  // content box scrolls with the content, so a box held to it moves with the content too; when the
+  // containing block is the scroller itself the constraint is instead the scroller's scrollable
+  // overflow region — the content's own extent, which stays put as the content scrolls (CSS
+  // Positioned Layout 3 §3.4, CSS Overflow 3 §3.1).
+  const isScroller = cb === sc;
+  const cbStart = isScroller ? portOrigin : cbPos + (horizontal ? cb.contentX : cb.contentY);
+  const cbSize = isScroller ? (horizontal ? scroller.scrollWidth : scroller.scrollHeight)
+    : horizontal ? cb.contentW : cb.contentH;
+
+  // When the sticky view rectangle is smaller than the box, its end-edge inset — end in the
+  // containing block's writing mode — shrinks, possibly below zero, until the rectangle is as big as
+  // the box (CSS Positioned Layout 3 §3.4).
+  const short = size - (portSize - start - end);
+  if (short > 0) {
+    if (endIsPhysicalStart(cb, horizontal)) start -= short;
+    else end -= short;
+  }
+
+  // Each non-auto inset holds its own side of the view rectangle, and the box stays nearest its
+  // place in the flow that holds both.
   let d = 0;
-  // The start inset pushes the box inward, and wins when both insets would push it.
-  let pushed = false;
-  if (!Number.isNaN(start)) {
-    const want = scroll + start - pos;
-    if (want > 0) {
-      d = want;
-      pushed = true;
-    }
-  }
-  if (!Number.isNaN(end) && !pushed) {
-    const want = scroll + portSize - end - size - pos;
-    if (want < d) d = want;
-  }
+  if (!startAuto) d = Math.max(0, portStart + start - pos);
+  if (!endAuto) d = Math.min(d, portEnd - end - size - pos);
   // The box can't be pushed out of its containing block: a shift down stops at the block's end
   // edge, a shift up at its start edge. A box whose static position is already outside the block
   // stays where it is — its insets don't drag it in.
