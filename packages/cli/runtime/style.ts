@@ -25,6 +25,7 @@ import { fitsSyntax } from "../shared/css/syntax.ts";
 import { buttonInputType, document, Element, Text, materializeText, newElementFor, refreshFormState, isInTopLayer, langOf, slotAssignedNodes, slotsIn, ShadowRoot } from "./dom.ts";
 import { textRunDependence } from "./text-runs.ts";
 import { animatedCustoms, animatedFontSize, elementMoves, noteComputed } from "./animation.ts";
+import { computeTrackListLh } from "./grid.ts";
 import { rootFontSize } from "./root-size.ts";
 import { INITIAL_V, INITIAL_U, INHERITS } from "./initial-values.ts";
 import { incremental, invalidateStyle, invalidateStyleOf, noteLayoutInputs, noteQueriedContainer, queriedContainers, textVersion, setRestyleRootFor, setSubtreeRestyleCheck, startUnsupportedCount, takeIdentityChange } from "./invalidation.ts";
@@ -2928,6 +2929,9 @@ function computeStyleCoreInner(el: Node, parent: Node | null): PrepassNode | nul
       su[p] = P.U_PX;
     }
   }
+  for (let p = P.P_GRID_TEMPLATE_COLUMNS; p <= P.P_GRID_AUTO_ROWS; p++) {
+    if (su[p] === P.U_LIST && sv[p] >= 0) sv[p] = computeTrackListLh(sv[p], lhPx);
+  }
   // A border with no style, or a hidden one, has no used width: it isn't drawn and takes no
   // room. The declared width is kept in the cascade, so setting a style later brings it back.
   if (sv[P.P_BORDER_TOP_STYLE] === P.BRS_NONE || sv[P.P_BORDER_TOP_STYLE] === P.BRS_HIDDEN) {
@@ -5403,9 +5407,12 @@ export function containerBasis(el: Node, block: boolean): number {
  * An expression evaluated for `el`: one that uses a cq unit measures the element's containers, and
  * the others leave those at their default, the viewport, which is what CSS uses when there is no
  * container. Reading a container's size here records it for containerStale, as cqLength does.
+ * `lh` resolves an lh leaf. It defaults to the stored line-height value, which is the length itself
+ * only for a px line height: a caller that works the value out at layout time, where a `normal` or
+ * a number line height has one too (CSS Values 4 §6.1.1), passes that length instead.
  */
-export function exprLength(el: Node, id: number, base: number, fontSize: number): number {
-  const rem = rootFontSize(), lh = el.sv[P.P_LINE_HEIGHT];
+export function exprLength(el: Node, id: number, base: number, fontSize: number, lh: number = el.sv[P.P_LINE_HEIGHT]): number {
+  const rem = rootFontSize();
   if (!exprHasCq(id)) return evalExpr(id, base, viewport.w, viewport.h, fontSize, viewport.w, viewport.h, rem, lh);
   return evalExpr(id, base, viewport.w, viewport.h, fontSize, cqLength(el, false), cqLength(el, true), rem, lh);
 }
