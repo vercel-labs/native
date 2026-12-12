@@ -24,7 +24,7 @@ import { hasVar, stripComments, substituteVars, wideKeyword } from "../shared/cs
 import { fitsSyntax } from "../shared/css/syntax.ts";
 import { buttonInputType, document, Element, Text, materializeText, newElementFor, refreshFormState, isInTopLayer, langOf, slotAssignedNodes, slotsIn, ShadowRoot } from "./dom.ts";
 import { textRunDependence } from "./text-runs.ts";
-import { animatedCustoms, animatedFontSize, elementMoves, noteComputed } from "./animation.ts";
+import { animatedCustoms, animatedFontSize, elementMoves, forgetAnimationState, noteComputed } from "./animation.ts";
 import { rootFontSize } from "./root-size.ts";
 import { INITIAL_V, INITIAL_U, INHERITS } from "./initial-values.ts";
 import { incremental, invalidateStyle, invalidateStyleOf, noteLayoutInputs, noteQueriedContainer, queriedContainers, textVersion, setRestyleRootFor, setSubtreeRestyleCheck, startUnsupportedCount, takeIdentityChange } from "./invalidation.ts";
@@ -875,10 +875,13 @@ function resolveDynamicRules(el: Element): void {
     // The answer is the rules; which boxes to make from them depends on this element: a box for
     // content, a placeholder on a field only, a backdrop in the top layer only, and an existing
     // box always keeps the rules so removing its content can hide it again.
-    el.setPseudoRules(P.PE_BEFORE, known.before);
-    el.setPseudoRules(P.PE_AFTER, known.after);
-    el.setPseudoRules(P.PE_PLACEHOLDER, known.placeholder);
-    for (const [pseudo, list] of known.carriers) el.setCarrierRules(pseudo, list);
+    if (el.beforePseudo !== null || (known.before.length > 0 && anyHasContent(known.before))) el.setPseudoRules(P.PE_BEFORE, known.before);
+    if (el.afterPseudo !== null || (known.after.length > 0 && anyHasContent(known.after))) el.setPseudoRules(P.PE_AFTER, known.after);
+    if (el.localName === "input" || el.localName === "textarea") el.setPseudoRules(P.PE_PLACEHOLDER, known.placeholder);
+    for (const [pseudo, list] of known.carriers) {
+      if (pseudo === P.PE_BACKDROP && !isInTopLayer(el)) continue;
+      el.setCarrierRules(pseudo, list);
+    }
     el.markerRules = known.marker;
     if (el.markerPseudo !== null) el.markerPseudo.rules = known.marker;
     el.rulesStale = false;
@@ -2049,7 +2052,10 @@ function ruleApplies(el: Element, rule: number): boolean {
   // A rule inside @container applies while a matching ancestor container's size says so. The
   // generated box of a pseudo-element asks about the containers around the element that makes it.
   const container = rule < tables.ruleContainer.length ? tables.ruleContainer[rule] : "";
-  if (container !== "" && !containerMatches(el, container, tables.containerNames)) return false;
+  // A generated box's containers are the ones around the element that makes it; a temporary box
+  // a computed-style read built has no parent chain of its own.
+  const containerEl = el.pseudoKind !== P.PE_NONE && el.pseudoOrigin !== null ? el.pseudoOrigin : el;
+  if (container !== "" && !containerMatches(containerEl, container, tables.containerNames)) return false;
   // A rule inside @scope applies only within its scope root, as seen from the element it styles.
   const scope = rule < tables.ruleScope.length ? tables.ruleScope[rule] : "";
   if (scope !== "" && !ruleInScope(test, scope)) return false;
@@ -2642,26 +2648,45 @@ export function computeStylesDetached(el: Node): void {
 }
 
 /**
- * The style of a pseudo-element that has no box, computed on demand for getComputedStyle(). The
- * boxes the cascade makes are those a rule gives content to (see resolveDynamicRules); a script
- * may still read the style of a ::before that none generates, and the spec cascades its rules
- * anyway. The box is built from the rules that would reach it and styled against the element,
- * but never inserted: a read must not add children to the page.
+ * The compiled rules that style one pseudo-element of `el`, for the box a getComputedStyle()
+ * read builds when no rule gives the pseudo-element content (see resolveDynamicRules): a script
+ * may still read a ::before that none generates, and the spec cascades its rules anyway. A
+ * document's author rules do not reach into a shadow tree's elements (only the UA sheet's do),
+ * and a self-built element's rules come from the dynamic selector table; shadow sheets' own
+ * rules are matched against the box at style time, not listed here.
  */
+function pseudoCandidateRules(el: Element, kind: number): number[] {
+  const inShadow = shadowRootOf(el) !== null;
+  const rules: number[] = [];
+  for (const r of el.rules) {
+    if (rulePseudo(r) !== kind || ruleStandsDown(r)) continue;
+    if (inShadow && !(r < tables.ruleUa.length && tables.ruleUa[r])) continue;
+    rules.push(r);
+  }
+  if (el.dynamic) {
+    for (const r of dynamicPseudoRules(el, kind)) {
+      if (rules.indexOf(r) >= 0) continue;
+      if (inShadow && !(r < tables.ruleUa.length && tables.ruleUa[r])) continue;
+      rules.push(r);
+    }
+  }
+  return rules;
+}
+
+/** The style of a pseudo-element that has no box, computed on demand for getComputedStyle(). The
+ *  box is built from the rules that would reach it and styled against the element, but never
+ *  inserted: a read must not add children to the page. */
 export function computePseudoStyle(el: Element, kind: number): Element | null {
   if (kind === P.PE_MARKER) return null;
   // A ::backdrop exists only while its element is in the top layer.
   if (kind === P.PE_BACKDROP && !isInTopLayer(el)) return null;
-  const rules: number[] = [];
-  for (const r of el.rules) {
-    if (rulePseudo(r) === kind && !ruleStandsDown(r)) rules.push(r);
-  }
-  if (el.dynamic) {
-    for (const r of dynamicPseudoRules(el, kind)) if (rules.indexOf(r) < 0) rules.push(r);
-  }
+  const rules = pseudoCandidateRules(el, kind);
   const box = newElementFor(P.PSEUDO_TAGS[kind], "", "", rules, 0, false) as Element;
   box.pseudoOrigin = el;
   computeStyleCore(box, el);
+  // The box never enters the tree, so nothing owns it after this read: drop the transition and
+  // animation state computeStyleCore gave it, which otherwise outlives the read.
+  forgetAnimationState(box);
   return box;
 }
 
@@ -4646,7 +4671,11 @@ function prepareRuntimeBoxes(el: Element): void {
         }
         for (const d of rule.decls) {
           if (d.p !== P.P_CONTENT) continue;
-          el.ensurePseudoBox(sel.pseudo);
+          const box = el.ensurePseudoBox(sel.pseudo);
+          // A box made for a runtime content rule starts with no compiled rules: the compiled
+          // ones only style a box another rule generates, so they were skipped before this rule
+          // existed. Give it them now, or it loses the preflight's box-sizing and border.
+          if (box !== null && box.rules.length === 0) box.rules = pseudoCandidateRules(el, sel.pseudo);
           break;
         }
       }
