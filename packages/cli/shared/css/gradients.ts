@@ -15,10 +15,13 @@
 //   stop                                     <colour>:<value>:<unit>, an empty value for a stop
 //                                            whose position the gradient line fixes up; the colour
 //                                            is `c` for currentColor
+//   colour                                   a packed sRGB colour, followed by /<r>/<g>/<b>/<alpha>
+//                                            for a colour outside sRGB: its exact linear-light sRGB
+//                                            coordinates, unclipped (see wideColor in colors.ts)
 //   h:<value>:<unit>                         a colour hint: the position at which two stops are
 //                                            half mixed
 import * as P from "../props.ts";
-import { CS_SRGB, HUE_SHORTER, gradientHueId, gradientSpaceId, parseColor, polarSpace } from "./colors.ts";
+import { CS_SRGB, HUE_SHORTER, gradientHueId, gradientSpaceId, modernColorForm, parseColor, polarSpace, wideColor } from "./colors.ts";
 import { calcAngle, parseLength } from "./declarations.ts";
 import { splitValue } from "./fonts.ts";
 
@@ -46,8 +49,11 @@ function splitTopLevel(value: string): string[] {
   return out;
 }
 
-/** One colour stop: a packed colour and an optional position (its unit is U_NONE without one). */
-interface Stop { color: number; v: number; u: number }
+/**
+ * One colour stop: a packed colour and an optional position (its unit is U_NONE without one), and
+ * for a colour outside sRGB its exact coordinates, which the gradient interpolates from.
+ */
+interface Stop { color: number; v: number; u: number; wide?: number[] | null }
 
 /** A stop list entry for a colour hint: a position at which the stops either side are half mixed. */
 const HINT = -1;
@@ -96,13 +102,14 @@ function parseStop(token: string, angles = false): Stop[] | null {
   const color = stopColor(words[0]);
   if (color === null) return null;
   if (words.length > 3) return null;
+  const wide = color === CURRENT ? null : wideColor(words[0]);
   const positions = words.slice(1);
-  if (positions.length === 0) return [{ color, v: 0, u: P.U_NONE }];
+  if (positions.length === 0) return [{ color, v: 0, u: P.U_NONE, wide }];
   const stops: Stop[] = [];
   for (const pos of positions) {
     const p = positionOf(pos, angles);
     if (p === null) return null;
-    stops.push({ color, v: p.v, u: p.u });
+    stops.push({ color, v: p.v, u: p.u, wide });
   }
   // A stop with two positions is a hard band: the same colour at both.
   return stops;
@@ -132,7 +139,10 @@ function encodeStops(stops: Stop[]): string | null {
   // the gradient line's stop fixup decides it.
   const field = (s: Stop): string => {
     if (s.color === HINT) return `h:${s.v}:${s.u}`;
-    const c = s.color === CURRENT ? "c" : String(s.color);
+    let c = s.color === CURRENT ? "c" : String(s.color);
+    // CSS Color 4 section 12: a stop enters the interpolation space without gamut clipping, so a
+    // colour outside sRGB carries its exact coordinates next to its clipped packed form.
+    if (s.wide) for (const x of s.wide) c += `/${Math.round(x * 1e7) / 1e7}`;
     if (s.u === P.U_NONE) return `${c}::${s.u}`;
     return `${c}:${s.v}:${s.u}`;
   };
@@ -426,14 +436,23 @@ export function gradientImage(token: string): GradientResult | null {
 // ---------------------------------------------------------------------------
 // The computed text of a gradient
 
-/** A packed colour as the rgb()/rgba() text a computed gradient writes its stops in. */
+/** A packed colour as the rgb()/rgba() text a legacy stop computes to. */
 function colourCss(c: number): string {
   const r = (c >>> 24) & 255, g = (c >>> 16) & 255, b = (c >>> 8) & 255, a = c & 255;
   if (a === 255) return "rgb(" + String(r) + ", " + String(g) + ", " + String(b) + ")";
   return "rgba(" + String(r) + ", " + String(g) + ", " + String(b) + ", " + String(Math.round((a / 255) * 1000) / 1000) + ")";
 }
 
-/** One stop as Chrome reads it back: its colour resolved, then the positions it names. */
+/**
+ * One stop as Chrome reads it back: its colour serialized in the space it was specified in, then
+ * the positions it names.
+ *
+ * A stop's colour follows the same rules as any other computed <color> (CSS Color 4 section 15,
+ * and CSS Images 4 for the stop itself): the legacy syntaxes compute to rgb(), and a colour
+ * function keeps its own space. Writing a wide colour as rgb() would clip it to sRGB, so reading a
+ * gradient back through getComputedStyle() and reapplying it would drop the exact coordinates the
+ * stops interpolate from and paint different colours.
+ */
 function stopCss(token: string): string | null {
   const t = token.trim();
   if (t === "") return null;
@@ -457,13 +476,15 @@ function stopCss(token: string): string | null {
   if (word.toLowerCase() === "currentcolor") return rest === "" ? "currentcolor" : "currentcolor " + rest;
   const c = parseColor(word);
   if (c === null) return null;
+  const modern = modernColorForm(word);
+  if (modern !== null) return rest === "" ? modern : modern + " " + rest;
   return colourCss(c) + (rest === "" ? "" : " " + rest);
 }
 
 /**
- * A gradient the way CSSOM reads it back: its stops' colours resolved to rgb(), the prelude as
- * written except a radial's default centre, which Chrome leaves out. Null when the text isn't a
- * gradient this build understands.
+ * A gradient the way CSSOM reads it back: its stops' colours resolved in their own spaces (the
+ * legacy syntaxes to rgb()), the prelude as written except a radial's default centre, which
+ * Chrome leaves out. Null when the text isn't a gradient this build understands.
  */
 export function gradientCss(value: string): string | null {
   const m = /^([a-z-]+gradient)\(([\s\S]*)\)$/i.exec(value.trim());
