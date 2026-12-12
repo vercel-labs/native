@@ -338,10 +338,19 @@ body { margin: 0; }
 .mn { grid: repeat(auto-fill, 50px) / repeat(auto-fill, 100px); width: 200px; min-height: 120px; }
 .mm { grid-template-columns: repeat(auto-fill, minmax(40px, 1fr)); width: 200px; }
 .wide { width: 150px; }
+.pc { display: inline-grid; grid-template-columns: repeat(auto-fill, 10%); column-gap: 10px; max-width: 300px; }
+.pc > div { width: 20px; height: 10px; }
+.pr { display: grid; width: 100px; grid-template-rows: repeat(auto-fill, 10%); row-gap: 10px; max-height: 200px; position: relative; }
+.pr > div { grid-row: -2; height: 10px; }
+.cf { display: inline-grid; grid-auto-flow: column; grid-template-rows: repeat(auto-fill, 50px); height: 200px; max-height: 300px; position: relative; }
+.cf > div { width: 30px; height: 10px; }
 </style><script src="app.ts"></script></head>
 <body><div class="r mx" id="a"><div id="ai"></div></div>
 <div class="r mn" id="b"><div id="bi"></div></div>
 <div class="r mm" id="c"><div class="wide" id="ci" style="grid-row: 1"></div></div>
+<div><div class="pc" id="d"><div></div></div></div>
+<div class="pr" id="e"><div id="ei"></div></div>
+<div><div class="cf" id="f"><div></div><div></div><div></div><div></div><div></div><div id="fi"></div></div></div>
 </body></html>`;
 const REP_SCRIPT = `
 window.addEventListener("load", () => {
@@ -349,6 +358,7 @@ window.addEventListener("load", () => {
   const at = (g: string, i: string): string => Math.round(box(i).left - box(g).left) + "," +
     Math.round(box(i).top - box(g).top) + " " + Math.round(box(g).width) + "x" + Math.round(box(g).height);
   console.log("max " + at("a", "ai") + " min " + at("b", "bi") + " fixed " + at("c", "ci"));
+  console.log("pct " + Math.round(box("d").width) + " pctrows " + at("e", "ei") + " flow " + at("f", "fi"));
 });
 `;
 const repDir = mkdtempSync(join(tmpdir(), "native-grid-repeat-"));
@@ -365,6 +375,12 @@ check("and reaches its min-height with the fewest rows",
   repOut.includes("min 100,100 200x150"), repOut.trim());
 check("a minmax() repeat counts its fixed minimum, not the width its items ask for",
   repOut.includes("fixed 160,0 200x10"), repOut.trim());
+check("a percentage repeat with no definite size to resolve against repeats once in an intrinsic width",
+  repOut.includes("pct 20 "), repOut.trim());
+check("and once in an indefinite height with a max-height",
+  repOut.includes("pctrows 0,0 100x10 "), repOut.trim());
+check("column-flow auto-placement counts rows against a definite height, not its max-height",
+  repOut.includes("flow 30,50 60x200"), repOut.trim());
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);
