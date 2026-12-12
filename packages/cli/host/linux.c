@@ -23,6 +23,8 @@
 #include "svg-filter.h"
 #include "premultiply.h"
 #include "linux_window.h"
+#include "compositor/backend.h"
+#include "compositor/vulkan.h"
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/select.h>
@@ -1874,6 +1876,9 @@ static void ax_set_title(const uint8_t *title, size_t title_len) {
 static void queue_event(int32_t ev);
 
 static LinuxWindow *g_linux_window = NULL;
+static void presenter_open(void);
+static void presenter_resize(double width, double height);
+static void presenter_destroy(void);
 static int32_t g_key = 13; // KEY_OTHER
 static int32_t g_repeat = 0;
 static char g_key_text[256];
@@ -1931,6 +1936,7 @@ static void linux_window_resize_cb(void *ctx, double width, double height) {
   g_view_h = height;
   g_win_w = width;
   g_win_h = height;
+  presenter_resize(width, height);
   queue_event(LINUX_EV_RESIZE);
 }
 
@@ -1973,6 +1979,7 @@ void host_open(double width, double height, const uint8_t *title, size_t title_l
       // The compositor's first configure is the window's real logical size.
       g_view_w = g_win_w = linux_window_width(g_linux_window);
       g_view_h = g_win_h = linux_window_height(g_linux_window);
+      presenter_open();
     }
   }
   ax_set_title(title, title_len);
@@ -2750,6 +2757,7 @@ int32_t host_window_id(void) { return g_win_id; }
 void host_window_close(int32_t id) {
   if (id == 0 || id == g_win_id) {
     if (g_linux_window != NULL) {
+      presenter_destroy();
       linux_window_destroy(g_linux_window);
       g_linux_window = NULL;
     }
@@ -3901,6 +3909,70 @@ static void clear_list(CmdList *l) {
   l->count = 0;
 }
 
+// --- Retained display lists -------------------------------------------------
+// The last presented full frame's top-level list is kept, so a later frame can append a recorded
+// range of it instead of walking the boxes that made the commands.
+static Cmd *g_prev_cmds = NULL;
+static size_t g_prev_count = 0;
+static int g_prev_valid = 0;
+
+static void prev_list_clear(void) {
+  for (size_t i = 0; i < g_prev_count; i++) free(g_prev_cmds[i].text);
+  free(g_prev_cmds);
+  g_prev_cmds = NULL;
+  g_prev_count = 0;
+  g_prev_valid = 0;
+}
+
+static void prev_list_snapshot(void) {
+  prev_list_clear();
+  if (g_root.count == 0) return;
+  g_prev_cmds = (Cmd *)malloc(g_root.count * sizeof(Cmd));
+  if (g_prev_cmds == NULL) return;
+  memcpy(g_prev_cmds, g_root.cmds, g_root.count * sizeof(Cmd));
+  for (size_t i = 0; i < g_root.count; i++) {
+    Cmd *c = &g_prev_cmds[i];
+    if (c->text == NULL) continue;
+    char *copy = (char *)malloc(c->len + 1);
+    if (copy != NULL) {
+      memcpy(copy, c->text, c->len);
+      copy[c->len] = 0;
+    }
+    c->text = copy;
+  }
+  g_prev_count = g_root.count;
+  g_prev_valid = 1;
+}
+
+/** How many commands the frame's list holds so far: the end of a recorded range. */
+double host_paint_index(void) {
+  return (double)g_list->count;
+}
+
+/** Appends a copy of the last presented frame's commands `first .. first+count`, so a subtree that
+ *  recorded them need not be walked again. Answers the count appended, or -1 when the range is
+ *  not in the last presented list. */
+double host_paint_replay(double first_d, double count_d) {
+  int64_t first = (int64_t)first_d, count = (int64_t)count_d;
+  if (!g_prev_valid || first < 0 || count < 0 || (size_t)(first + count) > g_prev_count) return -1;
+  for (int64_t i = 0; i < count; i++) {
+    Cmd *src = &g_prev_cmds[first + i];
+    Cmd *dst = push_cmd();
+    int32_t handle = dst->handle;
+    *dst = *src;
+    dst->handle = handle;
+    if (dst->text != NULL) {
+      char *copy = (char *)malloc(dst->len + 1);
+      if (copy != NULL) {
+        memcpy(copy, dst->text, dst->len);
+        copy[dst->len] = 0;
+      }
+      dst->text = copy;
+    }
+  }
+  return count;
+}
+
 /** Starts a frame: every list is emptied and the page background set. */
 void host_begin(uint32_t background) {
   clear_list(&g_root);
@@ -3956,15 +4028,34 @@ static cairo_surface_t *g_pic;
 static int g_pic_damaged;
 /** Device pixels per CSS px the retained picture is kept at: a headless snapshot's scale. */
 static const double PICTURE_SCALE = 2.0;
-static void picture_keep_full(double width, double height);
-static void picture_patch_damaged(double width, double height);
+static void picture_keep_full(cairo_surface_t **slot, int *damaged, double scale, double width,
+                              double height);
+static void picture_patch_damaged(cairo_surface_t **slot, int *damaged, double scale, double width,
+                                  double height);
 static int picture_ready(void);
+/** The window's picture, at the compositor's backing scale: what the Vulkan presenter shows. NULL
+ *  when the run has no window or no presenter. */
+static cairo_surface_t *g_win_pic;
+static int g_win_pic_damaged;
+/** The window's Vulkan presenter (compositor/vulkan.h), NULL when the window has none. */
+static CompBackend *g_vk_presenter;
+static void window_present_full(double width, double height);
+static void window_present_region(double width, double height);
+static void window_present_damage(double width, double height);
 
 /** The headless host has no window: presenting keeps the verification's previous frame and the
  *  picture a later damaged frame patches over. */
 void host_present(double width, double height) {
+  // The frame's list is complete here: it is what a later frame replays recorded ranges from.
+  prev_list_snapshot();
+  // With a window and a presenter the window's picture is the retained picture: one replay a
+  // frame, not two, and the damage state the runtime reads is that picture's.
+  if (g_vk_presenter != NULL) {
+    window_present_full(width, height);
+    return;
+  }
   if (verify_enabled()) verify_capture_full(width, height);
-  picture_keep_full(width, height);
+  picture_keep_full(&g_pic, &g_pic_damaged, PICTURE_SCALE, width, height);
 }
 
 /** The headless host has no compositor, but it keeps the picture of its last full frame, so a
@@ -3980,8 +4071,12 @@ void host_present_region(const uint8_t *rects, size_t n, double width, double he
   // A frame that follows a damaged one holds only that damage's commands: replacing the picture
   // with them would blank everything outside the damage. Composing them over the picture keeps
   // it whole, and carries the edits the frame made to those commands.
-  if (g_pic_damaged) picture_patch_damaged(width, height);
-  else picture_keep_full(width, height);
+  if (g_vk_presenter != NULL) {
+    window_present_region(width, height);
+    return;
+  }
+  if (g_pic_damaged) picture_patch_damaged(&g_pic, &g_pic_damaged, PICTURE_SCALE, width, height);
+  else picture_keep_full(&g_pic, &g_pic_damaged, PICTURE_SCALE, width, height);
 }
 
 /** Composes a damaged list over the picture the last full frame left, so the next snapshot shows
@@ -3989,7 +4084,11 @@ void host_present_region(const uint8_t *rects, size_t n, double width, double he
 void host_present_damage(const uint8_t *rects, size_t n, double width, double height) {
   (void)rects;
   (void)n;
-  picture_patch_damaged(width, height);
+  if (g_vk_presenter != NULL) {
+    window_present_damage(width, height);
+    return;
+  }
+  picture_patch_damaged(&g_pic, &g_pic_damaged, PICTURE_SCALE, width, height);
 }
 
 /** The number of layers the last frame recorded. */
@@ -4086,6 +4185,15 @@ void host_fill_rect(double x, double y, double w, double h, double radius, uint3
   Cmd *c = push_cmd();
   c->kind = CMD_FILL;
   c->x = x; c->y = y; c->w = w; c->h = h; c->radius = radius; c->color = color;
+}
+
+/** The same fill, reporting the command's handle so a later frame can change its colour (an
+ *  overlay scrollbar made transparent or shown again without repainting the page). */
+int32_t host_fill_rect_indexed(double x, double y, double w, double h, double radius, uint32_t color) {
+  Cmd *c = push_cmd();
+  c->kind = CMD_FILL;
+  c->x = x; c->y = y; c->w = w; c->h = h; c->radius = radius; c->color = color;
+  return c->handle;
 }
 
 // A text-decoration line from x0 to x1, `thickness` tall, whose top edge is `y`. `style` is a
@@ -4675,6 +4783,15 @@ int32_t host_update_transform(int32_t handle, double a, double b, double cc, dou
   c->p0 = a; c->p1 = b; c->p2 = cc; c->p3 = d;
   c->r[0] = e;
   c->r[1] = f;
+  return 1;
+}
+
+/** Repaints a recorded fill in a new colour: an overlay scrollbar's thumb is faded out and back
+ *  by taking its alpha away and restoring it, with no page paint. */
+int32_t host_update_color(int32_t handle, uint32_t color) {
+  Cmd *c = find_command(handle);
+  if (c == NULL || c->kind != CMD_FILL) return 0;
+  c->color = color;
   return 1;
 }
 
@@ -6061,13 +6178,18 @@ static size_t replay_effect(Replay *r, size_t i) {
     return pop;
   }
   // The filter region is the border box grown by 10% on every side (CSS Filter Effects), mapped
-  // through the page's transform into the device pixels the layer is cut from.
+  // through the transform that reaches this box into the device pixels the layer is cut from. The
+  // current CTM, not the page's base, carries the box's own transform (and every transform above
+  // it): a box that isolates or filters *and* translates is painted where its transform puts it,
+  // so its layer has to be cut and replayed in that same space.
+  cairo_matrix_t ctm;
+  cairo_get_matrix(r->cr, &ctm);
   double ex = c->w * 0.1, ey = c->h * 0.1;
   double minx = 0, miny = 0, maxx = 0, maxy = 0;
   for (int k = 0; k < 4; k++) {
     double ux = k == 0 || k == 3 ? c->x - ex : c->x + c->w + ex;
     double uy = k < 2 ? c->y - ey : c->y + c->h + ey;
-    cairo_matrix_transform_point(&r->base, &ux, &uy);
+    cairo_matrix_transform_point(&ctm, &ux, &uy);
     if (k == 0 || ux < minx) minx = ux;
     if (k == 0 || uy < miny) miny = uy;
     if (k == 0 || ux > maxx) maxx = ux;
@@ -6075,7 +6197,7 @@ static size_t replay_effect(Replay *r, size_t i) {
   }
   double dx = floor(minx), dy = floor(miny);
   double dw = ceil(maxx) - dx, dh = ceil(maxy) - dy;
-  double scale = sqrt(fabs(r->base.xx * r->base.yy - r->base.xy * r->base.yx));
+  double scale = sqrt(fabs(ctm.xx * ctm.yy - ctm.xy * ctm.yx));
   if (!(scale > 0)) scale = 1;
   if (dw * dh > 16.0 * 1024 * 1024) return skip_layer(i);
   if (!(dw > 0 && dh > 0)) {
@@ -6091,7 +6213,7 @@ static size_t replay_effect(Replay *r, size_t i) {
   cairo_t *lcr = cairo_create(layer);
   cairo_matrix_t shift, sub_base;
   cairo_matrix_init_translate(&shift, -dx, -dy);
-  cairo_matrix_multiply(&sub_base, &r->base, &shift);
+  cairo_matrix_multiply(&sub_base, &ctm, &shift);
   cairo_set_matrix(lcr, &sub_base);
   Replay sub = {lcr, layer, sub_base, {0}, 0, 0};
   size_t pop = replay_range(&sub, i + 1);
@@ -6881,6 +7003,10 @@ static size_t replay_range(Replay *r, size_t i) {
         cairo_matrix_invert(&inv) == CAIRO_STATUS_SUCCESS;
       if (invertible) {
         cairo_transform(cr, &m);
+        // A filter, mask or backdrop region cut further in is the box mapped through this matrix:
+        // the element's own transform has to be in it, or the filtered picture is cut where the
+        // box sat before the transform and the transform inside the group paints it out of frame.
+        cairo_get_matrix(cr, &r->base);
       } else {
         cairo_new_path(cr);
         cairo_rectangle(cr, 0, 0, 0, 0);
@@ -6893,6 +7019,7 @@ static size_t replay_range(Replay *r, size_t i) {
         else if (state == 2) r->clips--;
       }
       cairo_restore(cr);
+      cairo_get_matrix(cr, &r->base); // the matrix the popped state saved is current again
     } else if (c->kind == CMD_IMAGE) {
       cairo_surface_t *surf = image_surface(c->image);
       if (surf && c->image >= 0 && c->image < g_image_count) {
@@ -7065,15 +7192,17 @@ static cairo_surface_t *damage_raster(double width, double height) {
 // kept when a damaged frame asks for it, the damaged list is replayed over a copy of it, and a
 // snapshot that follows shows that composed frame rather than the damaged regions alone.
 
-static int picture_ready(void) { return g_pic != NULL; }
+static int picture_ready(void) { return g_pic != NULL || g_win_pic != NULL; }
 
-static void picture_keep_full(double width, double height) {
-  int pw = (int)ceil(width * PICTURE_SCALE), ph = (int)ceil(height * PICTURE_SCALE);
+/** Replays a full frame into the picture `*slot` at `scale` device pixels per CSS px. */
+static void picture_keep_full(cairo_surface_t **slot, int *damaged, double scale, double width,
+                              double height) {
+  int pw = (int)ceil(width * scale), ph = (int)ceil(height * scale);
   if (pw <= 0 || ph <= 0 || pw > 16384 || ph > 16384) return;
   // Replay into the picture already kept when it is the right size: the frame paints the page
   // background over every pixel, so the old picture is fully replaced, and a second window-sized
   // surface for one frame would double the host's peak (30 MB for an 800x2400 page at 2x).
-  cairo_surface_t *surface = g_pic;
+  cairo_surface_t *surface = *slot;
   if (surface == NULL || cairo_image_surface_get_width(surface) != pw ||
       cairo_image_surface_get_height(surface) != ph) {
     surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, pw, ph);
@@ -7081,8 +7210,8 @@ static void picture_keep_full(double width, double height) {
       cairo_surface_destroy(surface);
       return;
     }
-    if (g_pic != NULL) cairo_surface_destroy(g_pic);
-    g_pic = surface;
+    if (*slot != NULL) cairo_surface_destroy(*slot);
+    *slot = surface;
   }
   cairo_t *cr = cairo_create(surface);
   if (cairo_status(cr) != CAIRO_STATUS_SUCCESS) {
@@ -7091,27 +7220,29 @@ static void picture_keep_full(double width, double height) {
   }
   // The same replay a snapshot takes, so the picture is the frame the paint recorded.
   double saved = g_scale;
-  cairo_scale(cr, PICTURE_SCALE, PICTURE_SCALE);
-  g_scale = PICTURE_SCALE;
+  cairo_scale(cr, scale, scale);
+  g_scale = scale;
   Replay r;
   replay(&r, cr, surface, width, height);
   g_scale = saved;
   cairo_destroy(cr);
   cairo_surface_flush(surface);
-  g_pic = surface;
-  g_pic_damaged = 0;
+  *slot = surface;
+  *damaged = 0;
 }
 
-static void picture_patch_damaged(double width, double height) {
-  int want_w = (int)ceil(width * PICTURE_SCALE), want_h = (int)ceil(height * PICTURE_SCALE);
-  if (g_pic == NULL) return;
-  if (cairo_image_surface_get_width(g_pic) != want_w ||
-      cairo_image_surface_get_height(g_pic) != want_h) return;
+/** Replays a damaged list over the kept picture `*slot`, in place, at `scale`. */
+static void picture_patch_damaged(cairo_surface_t **slot, int *damaged, double scale, double width,
+                                  double height) {
+  int want_w = (int)ceil(width * scale), want_h = (int)ceil(height * scale);
+  if (*slot == NULL) return;
+  if (cairo_image_surface_get_width(*slot) != want_w ||
+      cairo_image_surface_get_height(*slot) != want_h) return;
   // The damage is replayed straight over the picture kept from the last frame, in place: the
   // damaged list holds only the damaged commands, under their clip and with no background fill,
   // so every pixel it does not draw keeps the previous frame's value. A copy of the whole
   // picture would double the host's peak.
-  cairo_surface_t *next = g_pic;
+  cairo_surface_t *next = *slot;
   cairo_t *cr = cairo_create(next);
   if (cairo_status(cr) != CAIRO_STATUS_SUCCESS) {
     cairo_destroy(cr);
@@ -7120,17 +7251,125 @@ static void picture_patch_damaged(double width, double height) {
   double saved = g_scale;
   LayerRaster *saved_rasters = g_rasters;
   g_rasters = NULL;
-  cairo_scale(cr, PICTURE_SCALE, PICTURE_SCALE);
-  g_scale = PICTURE_SCALE;
+  cairo_scale(cr, scale, scale);
+  g_scale = scale;
   Replay r;
   replay(&r, cr, next, width, height);
   g_scale = saved;
   g_rasters = saved_rasters;
   cairo_destroy(cr);
   cairo_surface_flush(next);
-  g_pic = next;
-  g_pic_damaged = 1;
+  *slot = next;
+  *damaged = 1;
 }
+
+// ---------------------------------------------------------------------------
+// The window's picture and the Vulkan presenter
+/** Device pixels per CSS px for the window. */
+static double window_scale(void) {
+  double scale = host_backing_scale();
+  return scale > 0 ? scale : 1.0;
+}
+
+#if COMP_VULKAN_BUILD
+//
+// A run with a window draws the same display list a snapshot does, at the compositor's backing
+// scale instead of the snapshot's 2x, into a picture of `g_win_pic`'s own; the presenter uploads
+// that picture and shows it from its own thread. A machine without a usable Vulkan device keeps
+// the picture and shows nothing, exactly as a window did before this layer existed.
+
+static int window_picture_sized(double scale, double width, double height) {
+  if (g_win_pic == NULL) return 0;
+  return cairo_image_surface_get_width(g_win_pic) == (int)ceil(width * scale) &&
+         cairo_image_surface_get_height(g_win_pic) == (int)ceil(height * scale);
+}
+
+/** Uploads the window picture; the presenter scales and shows it on its own thread. */
+static void window_present_picture(void) {
+  if (g_vk_presenter == NULL || g_win_pic == NULL) return;
+  comp_vulkan_present(g_vk_presenter, cairo_image_surface_get_data(g_win_pic),
+                      cairo_image_surface_get_width(g_win_pic),
+                      cairo_image_surface_get_height(g_win_pic),
+                      cairo_image_surface_get_stride(g_win_pic));
+}
+
+static void window_present_full(double width, double height) {
+  if (g_vk_presenter == NULL) return;
+  picture_keep_full(&g_win_pic, &g_win_pic_damaged, window_scale(), width, height);
+  window_present_picture();
+}
+
+static void window_present_region(double width, double height) {
+  if (g_vk_presenter == NULL) return;
+  double scale = window_scale();
+  if (!window_picture_sized(scale, width, height)) {
+    picture_keep_full(&g_win_pic, &g_win_pic_damaged, scale, width, height);
+  } else if (g_win_pic_damaged) {
+    picture_patch_damaged(&g_win_pic, &g_win_pic_damaged, scale, width, height);
+  } else {
+    picture_keep_full(&g_win_pic, &g_win_pic_damaged, scale, width, height);
+  }
+  window_present_picture();
+}
+
+static void window_present_damage(double width, double height) {
+  if (g_vk_presenter == NULL) return;
+  double scale = window_scale();
+  if (!window_picture_sized(scale, width, height)) {
+    picture_keep_full(&g_win_pic, &g_win_pic_damaged, scale, width, height);
+  } else {
+    picture_patch_damaged(&g_win_pic, &g_win_pic_damaged, scale, width, height);
+  }
+  window_present_picture();
+}
+
+static void presenter_open(void) {
+  if (g_linux_window == NULL || g_vk_presenter != NULL) return;
+  int kind = linux_window_surface_kind(g_linux_window);
+  void *display = linux_window_surface_display(g_linux_window);
+  void *handle = linux_window_surface_handle(g_linux_window);
+  if (kind == LINUX_WINDOW_NONE || display == NULL || handle == NULL) return;
+  CompVkWindowSurface window = {kind, display, handle};
+  double scale = window_scale();
+  int dw = (int)llround(g_view_w * scale), dh = (int)llround(g_view_h * scale);
+  if (dw <= 0) dw = 1;
+  if (dh <= 0) dh = 1;
+  char why[192];
+  g_vk_presenter = comp_vulkan_presenter_backend(dw, dh, &window, why, sizeof(why));
+  if (g_vk_presenter == NULL && getenv("NATIVE_VK_DEBUG") != NULL) {
+    fprintf(stderr, "native: vk presenter unavailable: %s\n", why);
+  }
+}
+
+static void presenter_resize(double width, double height) {
+  if (g_vk_presenter == NULL) return;
+  double scale = window_scale();
+  int dw = (int)llround(width * scale), dh = (int)llround(height * scale);
+  if (dw > 0 && dh > 0) comp_vulkan_present_resize(g_vk_presenter, dw, dh);
+}
+
+static void presenter_destroy(void) {
+  if (g_vk_presenter != NULL) {
+    g_vk_presenter->vt->destroy(g_vk_presenter);
+    g_vk_presenter = NULL;
+  }
+  if (g_win_pic != NULL) {
+    cairo_surface_destroy(g_win_pic);
+    g_win_pic = NULL;
+    g_win_pic_damaged = 0;
+  }
+}
+
+#else
+// A build without Vulkan headers has no presenter: every window presents through the Cairo path
+// kept above, exactly as it did before the renderer existed.
+static void presenter_open(void) {}
+static void presenter_resize(double width, double height) { (void)width; (void)height; }
+static void presenter_destroy(void) {}
+static void window_present_full(double width, double height) { (void)width; (void)height; }
+static void window_present_region(double width, double height) { (void)width; (void)height; }
+static void window_present_damage(double width, double height) { (void)width; (void)height; }
+#endif
 
 /** Keeps a full frame's pixels as the base a later damaged frame is replayed over. */
 static void verify_capture_full(double width, double height) {
@@ -7173,7 +7412,9 @@ int32_t host_damage_can_merge(const uint8_t *serials, size_t n, const uint8_t *r
 
 /** A damaged frame's list holds only its regions: a transform-only frame can't be composited
  *  from it, and paints what it moved over the picture instead. */
-int32_t host_frame_list_whole(void) { return g_pic_damaged ? 0 : 1; }
+int32_t host_frame_list_whole(void) {
+  return (g_vk_presenter != NULL ? g_win_pic_damaged : g_pic_damaged) ? 0 : 1;
+}
 
 /** The damage-limited-list flag the runtime sets is the macOS compositor's alone (see
  *  host_frame_list_whole there); this host tracks the same state with g_pic_damaged. */
@@ -9288,10 +9529,15 @@ int32_t host_snapshot_composited(const uint8_t *path, size_t path_len, double wi
   int pw = (int)fw, ph = (int)fh;
   if (pw <= 0 || ph <= 0) return 0;
   // The last frame was damage-limited: the host's kept picture is the whole frame, and the list
-  // holds only the damaged commands, so a chunked or flat replay of it would lose the rest.
-  if (g_pic_damaged && g_pic != NULL &&
-      cairo_image_surface_get_width(g_pic) == (int)ceil(width * PICTURE_SCALE) &&
-      cairo_image_surface_get_height(g_pic) == (int)ceil(height * PICTURE_SCALE)) {
+  // holds only the damaged commands, so a chunked or flat replay of it would lose the rest. With
+  // a Vulkan presenter the retained picture is the window's (the headless one is not kept in that
+  // mode), at the compositor's backing scale.
+  cairo_surface_t *kept = g_vk_presenter != NULL ? g_win_pic : g_pic;
+  int kept_damaged = g_vk_presenter != NULL ? g_win_pic_damaged : g_pic_damaged;
+  double kept_scale = g_vk_presenter != NULL ? window_scale() : PICTURE_SCALE;
+  if (kept_damaged && kept != NULL &&
+      cairo_image_surface_get_width(kept) == (int)ceil(width * kept_scale) &&
+      cairo_image_surface_get_height(kept) == (int)ceil(height * kept_scale)) {
     cairo_surface_t *surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, pw, ph);
     if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
       cairo_surface_destroy(surface);
@@ -9299,10 +9545,10 @@ int32_t host_snapshot_composited(const uint8_t *path, size_t path_len, double wi
     }
     cairo_t *cr = cairo_create(surface);
     if (cairo_status(cr) == CAIRO_STATUS_SUCCESS) {
-      // The picture is the frame at the snapshot scale, so drawing it one to one is exact.
-      cairo_scale(cr, scale / PICTURE_SCALE, scale / PICTURE_SCALE);
+      // The picture is the frame at its own scale, so drawing it to the snapshot's scale is exact.
+      cairo_scale(cr, scale / kept_scale, scale / kept_scale);
       cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
-      cairo_set_source_surface(cr, g_pic, 0, 0);
+      cairo_set_source_surface(cr, kept, 0, 0);
       cairo_paint(cr);
     }
     cairo_destroy(cr);
@@ -9380,15 +9626,20 @@ int32_t host_snapshot(const uint8_t *path, size_t path_len, double width, double
   }
   cairo_t *cr = cairo_create(surface);
   int drew_picture = 0;
-  if (g_pic_damaged && g_pic != NULL &&
-      cairo_image_surface_get_width(g_pic) == (int)ceil(width * PICTURE_SCALE) &&
-      cairo_image_surface_get_height(g_pic) == (int)ceil(height * PICTURE_SCALE)) {
+  // With a Vulkan presenter the retained picture is the window's (the headless one is not kept in
+  // that mode); a damage-only list holds just the damaged commands, so the snapshot starts there.
+  cairo_surface_t *kept = g_vk_presenter != NULL ? g_win_pic : g_pic;
+  int kept_damaged = g_vk_presenter != NULL ? g_win_pic_damaged : g_pic_damaged;
+  double kept_scale = g_vk_presenter != NULL ? window_scale() : PICTURE_SCALE;
+  if (kept_damaged && kept != NULL &&
+      cairo_image_surface_get_width(kept) == (int)ceil(width * kept_scale) &&
+      cairo_image_surface_get_height(kept) == (int)ceil(height * kept_scale)) {
     // The last frame was damage-limited: the host's kept picture is the frame, not the list.
     cairo_save(cr);
     cairo_identity_matrix(cr);
-    cairo_scale(cr, scale / PICTURE_SCALE, scale / PICTURE_SCALE);
+    cairo_scale(cr, scale / kept_scale, scale / kept_scale);
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
-    cairo_set_source_surface(cr, g_pic, 0, 0);
+    cairo_set_source_surface(cr, kept, 0, 0);
     cairo_paint(cr);
     cairo_restore(cr);
     drew_picture = 1;

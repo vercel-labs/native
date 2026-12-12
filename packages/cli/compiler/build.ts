@@ -912,43 +912,53 @@ export function writeBuildTsconfig(buildDir: string, appDir: string, srcOut: str
       compilerOptions.jsxFragmentFactory = jsx.jsxFragmentFactory;
     }
   }
+  writeBuildTsconfigFor(buildDir, appDir, compilerOptions, join(buildDir, FEATURES_FILE));
+}
+
+/**
+ * Writes the tsconfig a generated project reads. It extends the app's own tsconfig — the settings
+ * a build keeps, so a project the compiler analyzes and a build agree on the app's strictness and
+ * library — and carries the app's `paths` and `baseUrl` into `dir` so those resolve where they
+ * did. `features` is the feature module the `@native/features` specifier points at.
+ */
+export function writeBuildTsconfigFor(dir: string, appDir: string, compilerOptions: { [key: string]: unknown }, features: string): void {
   const own = join(appDir, "tsconfig.json");
   const appOptions = appPathOptions(appDir);
-  const toBuild = (path: string): string => relative(buildDir, path).split("\\").join("/") || ".";
+  const toDir = (path: string): string => relative(dir, path).split("\\").join("/") || ".";
   // With a baseUrl, path entries resolve against it. Without one, they resolve against the
-  // directory of the config that declared them, so a build config here rebases each entry to
-  // this directory rather than inventing a baseUrl.
-  let baseDir = buildDir;
+  // directory of the config that declared them, so a config here rebases each entry to this
+  // directory rather than inventing a baseUrl.
+  let baseDir = dir;
   let paths = appOptions.paths;
   if (appOptions.baseUrl !== null) {
     baseDir = appOptions.baseUrl;
-    compilerOptions.baseUrl = toBuild(baseDir);
+    compilerOptions.baseUrl = toDir(baseDir);
   } else if (paths === null) {
     baseDir = appDir;
-    compilerOptions.baseUrl = toBuild(baseDir);
+    compilerOptions.baseUrl = toDir(baseDir);
   } else {
-    paths = rebasePaths(paths, appOptions.pathsDir ?? appDir, buildDir);
+    paths = rebasePaths(paths, appOptions.pathsDir ?? appDir, dir);
   }
-  const featuresPath = relative(baseDir, join(buildDir, FEATURES_FILE)).split("\\").join("/");
+  const featuresPath = relative(baseDir, features).split("\\").join("/");
   compilerOptions.paths = {
     ...(paths ?? {}),
     [FEATURES_SPECIFIER]: [featuresPath.startsWith(".") ? featuresPath : "./" + featuresPath],
   };
   // The entry and what it imports are the program. Left to itself, the compiler also takes every
-  // file under the build dir as a root, and a declaration file it is handed that way is one it
+  // file under the project dir as a root, and a declaration file it is handed that way is one it
   // can't load; the declarations the build copies for a vendored module are read through the
   // import that names them instead.
   const config: { [key: string]: unknown } = { files: ["./entry.ts"], compilerOptions };
   if (existsSync(own)) {
-    const relativeOwn = relative(buildDir, own).split("\\").join("/");
+    const relativeOwn = relative(dir, own).split("\\").join("/");
     config["extends"] = relativeOwn.startsWith(".") ? relativeOwn : "./" + relativeOwn;
   }
-  writeBuildFile(buildDir, join(buildDir, "tsconfig.json"), JSON.stringify(config, null, 2) + "\n");
+  writeBuildFile(dir, join(dir, "tsconfig.json"), JSON.stringify(config, null, 2) + "\n");
 }
 
 /** True when the tsconfig the build reads names the browser's DOM library in `lib`, so a build
  *  without JSX already type-checks against lib.dom.d.ts. */
-function appNamesDomLib(buildDir: string): boolean {
+export function appNamesDomLib(buildDir: string): boolean {
   const seen = new Set<string>();
   const read = (file: string): string[] | null => {
     if (seen.has(file) || seen.size > 8) return null;
@@ -2555,6 +2565,16 @@ function reuseBuild(cache: BuildCache, entry: CacheEntry, paths: OutputPaths, de
   cache.restore(entry, output, dev ? devDataPath(appDir) : null, appDir);
   writeManifest(appDir, entry.files);
   const assets = installBundle(paths, output, title, files, info, appDir);
+  // The entry carries the runtime's data files too: an Intl program answered from the cache has
+  // to put them back where its runtime reads them, which this build never ran the compiler for.
+  const restoredData = cache.restoreData(entry);
+  if (restoredData !== null) {
+    try {
+      installRuntimeData(restoredData, paths);
+    } finally {
+      rmSync(restoredData, { recursive: true, force: true });
+    }
+  }
   // The entry keeps the page tables a release build reads; writing them into the bundle a build
   // has just made is all a markup edit needs, and this build didn't even parse the page.
   let pageTags: string[] = [];
@@ -3997,6 +4017,8 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
       bin: output,
       devData: dev ? devDataPath(appDir) : null,
       pageData: dev ? null : pageDataPath(paths.resources),
+      data: runtimeDataNames.map((name) =>
+        paths.bundle === null ? join(dirname(output), name) : join(paths.resources, name)),
       program: identity,
       summary,
       stderr: printed,

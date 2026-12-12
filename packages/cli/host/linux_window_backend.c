@@ -4,6 +4,7 @@
 // has one real window at a time, so the wrapper remembers which backend it opened.
 #include "linux_window.h"
 
+#include <stdint.h>
 #include <stdlib.h>
 
 static LinuxWindow *g_window;
@@ -163,6 +164,28 @@ char *linux_window_clipboard_read_take(LinuxWindow *window, size_t *len) {
 void linux_window_clipboard_read_cancel(LinuxWindow *window) {
   if (using_wayland()) linux_window_wayland_clipboard_read_cancel(window);
   else if (using_x11()) linux_window_x11_clipboard_read_cancel(window);
+}
+
+int linux_window_surface_kind(LinuxWindow *window) {
+  if (window == NULL) return LINUX_WINDOW_NONE;
+  return g_backend;
+}
+
+void *linux_window_surface_display(LinuxWindow *window) {
+  if (window == NULL) return NULL;
+  if (using_wayland()) return linux_window_wayland_display(window);
+  if (using_x11()) return linux_window_x11_connection(window);
+  return NULL;
+}
+
+void *linux_window_surface_handle(LinuxWindow *window) {
+  if (window == NULL) return NULL;
+  if (using_wayland()) return linux_window_wayland_surface(window);
+  if (using_x11()) {
+    uint32_t id = linux_window_x11_window_id(window);
+    return (void *)(uintptr_t)id;
+  }
+  return NULL;
 }
 
 void linux_window_clipboard_write(LinuxWindow *window, const char *text) {

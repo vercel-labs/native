@@ -129,6 +129,18 @@ ok("a bundle rebuild keeps the runtime data file", readFileSync(join(bundleDir, 
 ok("a bundle rebuild removes the file it replaced", !existsSync(join(bundleDir, "stale.txt")));
 ok("a bundle rebuild removes a nested directory", !existsSync(join(bundleDir, "nested")));
 ok("a bundle rebuild copies the app's files", readFileSync(join(bundleDir, "asset.txt"), "utf8") === "new");
+// The runtime's data files (ICU's icudt78l.dat) travel with the entry: an Intl program answered
+// from the cache has to put them where its runtime reads them, without a compiler run.
+const dataFile = join(work, "icudt78l.dat");
+writeFileSync(dataFile, "icu data");
+const dataFast = `${current}-data`;
+cache!.save({ key: programKey(current, new Map([["src/app.ts", "d"]])), fast: dataFast, out: output, dev: false,
+  bin: fakeBin, data: [dataFile], summary: "", stderr: "", diagnostics: "", files: new Map() });
+const dataHit = cache!.lookupFast(dataFast);
+const restoredData = dataHit === null ? null : cache!.restoreData(dataHit);
+ok("a runtime data file round-trips through the cache",
+  restoredData !== null && readFileSync(join(restoredData!, "icudt78l.dat"), "utf8") === "icu data");
+if (restoredData !== null) rmSync(restoredData, { recursive: true, force: true });
 
 // The cleanup never follows a symbolic link: a linked resources path is removed itself and
 // replaced, a linked entry inside it is unlinked rather than recursed through, and a directory
@@ -307,6 +319,7 @@ const recordOut = join(work, "record-out");
 writeBuildRecord(work, recordOut, { program: "p", size: 1, mtimeMs: 1, data: ["icudt78l.dat"] });
 writeBuildRecord(work, recordOut, { program: "p", size: 2, mtimeMs: 2 });
 ok("a record rewrite keeps the runtime data names", readBuildRecord(work, recordOut)?.data?.join(",") === "icudt78l.dat");
+
 
 // Restoring lands a new executable while a dev session still runs the old one: the write
 // goes to a temporary name and is renamed, so a running executable is never written into.
@@ -768,6 +781,22 @@ process.env["NATIVE_NO_CACHE"] = "1";
 const forcedRelease = await build(example, releaseOut, false, true);
 ok("NATIVE_NO_CACHE=1 runs scriptc again", forcedRelease.scriptcMs > 0);
 delete process.env["NATIVE_NO_CACHE"];
+
+// Cached runtime data counts against the cache's size cap: an entry whose data alone is larger
+// than the cap is evicted rather than left to push the cache past it.
+const bigData = join(work, "icudt-big.dat");
+writeFileSync(bigData, Buffer.alloc(2 * 1024 * 1024, 1));
+const bigFast = `${current}-big-data`;
+const savedCap = process.env["NATIVE_CACHE_MAX_MB"];
+process.env["NATIVE_CACHE_MAX_MB"] = "1";
+try {
+  cache!.save({ key: programKey(current, new Map([["src/app.ts", "e"]])), fast: bigFast, out: output, dev: false,
+    bin: fakeBin, data: [bigData], summary: "", stderr: "", diagnostics: "", files: new Map() });
+  ok("cached runtime data counts against the cache cap", cache!.lookupFast(bigFast) === null);
+} finally {
+  if (savedCap === undefined) delete process.env["NATIVE_CACHE_MAX_MB"];
+  else process.env["NATIVE_CACHE_MAX_MB"] = savedCap;
+}
 
 process.exitCode = failed > 0 ? 1 : 0;
 if (failed > 0) console.error(`${failed} check(s) failed`);

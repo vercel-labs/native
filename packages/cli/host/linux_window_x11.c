@@ -388,6 +388,9 @@ int linux_window_x11_fd(LinuxWindow *w) {
   return w != NULL && w->conn != NULL ? xcb_get_file_descriptor(w->conn) : -1;
 }
 
+void *linux_window_x11_connection(LinuxWindow *w) { return w != NULL ? (void *)w->conn : NULL; }
+uint32_t linux_window_x11_window_id(LinuxWindow *w) { return w != NULL ? (uint32_t)w->win : 0; }
+
 static void handle_event(LinuxWindow *w, xcb_generic_event_t *event) {
   int kind = event->response_type & 0x7f;
   // The XKB extension uses one X event code (base_event_out) and puts the actual event kind in

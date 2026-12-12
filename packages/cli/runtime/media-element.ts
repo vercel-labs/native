@@ -10,7 +10,7 @@ import { AudioContext } from "./audio/context.ts";
 import type { AudioBuffer } from "./audio/buffer.ts";
 import type { AudioBufferSourceNode } from "./audio/sources.ts";
 import type { GainNode } from "./audio/effects.ts";
-import { Event, HTMLMediaElement, HTMLVideoElement, invalidatePaint, setMediaDelegate, setMediaRouteHook } from "./dom.ts";
+import { Event, HTMLMediaElement, HTMLVideoElement, invalidatePaintOf, setMediaDelegate, setMediaRouteHook } from "./dom.ts";
 import { networkValue } from "./net-registry.ts";
 import { isLocalMediaSource } from "./media-source.ts";
 import {
@@ -271,7 +271,7 @@ function tickVideo(v: VideoState): void {
   if (!v.playing || v.handle < 0) return;
   const time = hostVideoTime(v.handle);
   el._setCurrentTime(time);
-  invalidatePaint();
+  invalidatePaintOf(el);
   const now = Date.now();
   if (now - v.lastUpdate >= 250) {
     v.lastUpdate = now;

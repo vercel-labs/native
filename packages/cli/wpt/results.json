@@ -18522,8 +18522,7 @@
   {
    "path": "css/css-conditional/container-queries/custom-property-style-query-multiline-var.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "TypeError: undefined is not representable in the target union (a value narrowed or asserted past it still held it)"
+   "status": "pass"
   },
   {
    "path": "css/css-conditional/container-queries/deep-nested-inline-size-containers.html",
@@ -18545,14 +18544,12 @@
   {
    "path": "css/css-conditional/container-queries/display-contents-dynamic-style-queries.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "TypeError: undefined is not representable in the target union (a value narrowed or asserted past it still held it)"
+   "status": "pass"
   },
   {
    "path": "css/css-conditional/container-queries/display-contents-style-query-descendant-restyle.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "TypeError: undefined is not representable in the target union (a value narrowed or asserted past it still held it)"
+   "status": "pass"
   },
   {
    "path": "css/css-conditional/container-queries/display-contents.html",
@@ -18823,8 +18820,7 @@
   {
    "path": "css/css-conditional/container-queries/pseudo-elements-005.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "TypeError: undefined is not representable in the target union (a value narrowed or asserted past it still held it)"
+   "status": "pass"
   },
   {
    "path": "css/css-conditional/container-queries/pseudo-elements-006.html",
@@ -19387,26 +19383,22 @@
   {
    "path": "css/css-conditional/container-queries/style-query-custom-attr-braces-change.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "Changing data-untyped to 'correct' in container makes target color green: assert_equals: expected \"rgb(0, 128, 0)\", got \"rgb(255, 0, 0)\" (+1 more)"
+   "status": "pass"
   },
   {
    "path": "css/css-conditional/container-queries/style-query-custom-attr-change-named-container.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "Changing myAttribute to 'correct' in named container makes target color green: assert_equals: expected \"rgb(0, 128, 0)\", got \"rgb(255, 0, 0)\""
+   "status": "pass"
   },
   {
    "path": "css/css-conditional/container-queries/style-query-custom-attr-change.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "Changing myAttribute to 'correct' in container makes target color green: assert_equals: expected \"rgb(0, 128, 0)\", got \"rgb(255, 0, 0)\""
+   "status": "pass"
   },
   {
    "path": "css/css-conditional/container-queries/style-query-custom-attr-nested-name-change.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "Changing the attribute named by var(--name) to 'correct' in container makes target color green: assert_equals: expected \"rgb(0, 128, 0)\", got \"rgb(255, 0, 0)\""
+   "status": "pass"
   },
   {
    "path": "css/css-conditional/container-queries/style-query-document-element.html",
@@ -19416,8 +19408,7 @@
   {
    "path": "css/css-conditional/container-queries/style-query-guaranteed-invalid.tentative.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "TypeError: undefined is not representable in the target union (a value narrowed or asserted past it still held it)"
+   "status": "pass"
   },
   {
    "path": "css/css-conditional/container-queries/style-query-no-cycle.html",
@@ -19434,8 +19425,7 @@
   {
    "path": "css/css-conditional/container-queries/style-query-registered-custom-invalid.tentative.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "TypeError: undefined is not representable in the target union (a value narrowed or asserted past it still held it)"
+   "status": "pass"
   },
   {
    "path": "css/css-conditional/container-queries/style-query-registered-custom-rem-change.html",
@@ -19469,8 +19459,7 @@
   {
    "path": "css/css-conditional/container-queries/style-query-with-unknown-width.html",
    "kind": "testharness",
-   "status": "fail",
-   "reason": "TypeError: undefined is not representable in the target union (a value narrowed or asserted past it still held it)"
+   "status": "pass"
   },
   {
    "path": "css/css-conditional/container-queries/style-range-dynamic.html",
