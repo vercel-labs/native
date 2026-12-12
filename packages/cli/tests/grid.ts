@@ -344,6 +344,11 @@ body { margin: 0; }
 .pr > div { grid-row: -2; height: 10px; }
 .cf { display: inline-grid; grid-auto-flow: column; grid-template-rows: repeat(auto-fill, 50px); height: 200px; max-height: 300px; position: relative; }
 .cf > div { width: 30px; height: 10px; }
+.pf { display: grid; width: 100px; height: auto; max-height: 200px; grid-template-rows: 25% repeat(auto-fill, 50px); position: relative; }
+.pf > div { height: 10px; }
+/* One repetition: the 25% row is auto (10px) while sizing, then 25% of the 60px height. */
+.pg { display: inline-grid; grid-auto-flow: column; height: 100px; row-gap: 25%; grid-template-rows: repeat(auto-fill, 40px); position: relative; }
+.pg > div { width: 30px; height: 10px; }
 </style><script src="app.ts"></script></head>
 <body><div class="r mx" id="a"><div id="ai"></div></div>
 <div class="r mn" id="b"><div id="bi"></div></div>
@@ -351,6 +356,8 @@ body { margin: 0; }
 <div><div class="pc" id="d"><div></div></div></div>
 <div class="pr" id="e"><div id="ei"></div></div>
 <div><div class="cf" id="f"><div></div><div></div><div></div><div></div><div></div><div id="fi"></div></div></div>
+<div class="pf" id="g"><div style="grid-row: 1"></div><div id="gi" style="grid-row: -2"></div></div>
+<div><div class="pg" id="h"><div></div><div id="hi"></div></div></div>
 </body></html>`;
 const REP_SCRIPT = `
 window.addEventListener("load", () => {
@@ -359,6 +366,7 @@ window.addEventListener("load", () => {
     Math.round(box(i).top - box(g).top) + " " + Math.round(box(g).width) + "x" + Math.round(box(g).height);
   console.log("max " + at("a", "ai") + " min " + at("b", "bi") + " fixed " + at("c", "ci"));
   console.log("pct " + Math.round(box("d").width) + " pctrows " + at("e", "ei") + " flow " + at("f", "fi"));
+  console.log("pctlead " + at("g", "gi") + " pctgap " + at("h", "hi"));
 });
 `;
 const repDir = mkdtempSync(join(tmpdir(), "native-grid-repeat-"));
@@ -381,6 +389,10 @@ check("and once in an indefinite height with a max-height",
   repOut.includes("pctrows 0,0 100x10 "), repOut.trim());
 check("column-flow auto-placement counts rows against a definite height, not its max-height",
   repOut.includes("flow 30,50 60x200"), repOut.trim());
+check("a percentage track outside the repeat with no definite size to resolve against repeats it once",
+  repOut.includes("pctlead 0,15 100x60"), repOut.trim());
+check("a percentage row gap resolves against a definite height when the inline size is intrinsic",
+  repOut.includes("pctgap 30,0 60x100"), repOut.trim());
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

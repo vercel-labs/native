@@ -119,6 +119,13 @@ typedef struct {
   GpuAtlas *atlas;
 } GpuTextLine;
 
+/** What a backdrop filter's chain asks of the GPU pass (see GpuHostHooks.backdrop_spec). */
+typedef struct GpuBackdropSpec {
+  double sigma;      // the blur's sigma, in the element's CSS units
+  int has_color;     // `color` holds a matrix the pass applies after the blur
+  double color[20];  // 4 rows of 5: a 4x5 matrix on straight colour
+} GpuBackdropSpec;
+
 /** What the scene builder may ask of the host. Every op is optional: a host that cannot answer
  *  makes the affected chunk fall back to the host's own replay. */
 typedef struct {
@@ -166,6 +173,13 @@ typedef struct {
 
   /** Drops fallbacks queued by a frame that gave up, so the host's next batch starts empty. */
   void (*fallback_cancel)(void *ctx, struct GpuScene *scene);
+
+  /** The backdrop filter an effect push asks for, in the element's own CSS units: the blur's
+   *  sigma, or 0 for a chain with no blur. Answers 0 for a chain the GPU pass cannot run yet (a
+   *  colour step, a drop shadow, several blurs are fine), which keeps the frame's replay. A chain
+   *  that runs sets `color` when it has a colour step the pass applies after the blur; none is
+   *  wired into the encoder yet, so a host answers 0 for those. */
+  int (*backdrop_spec)(void *ctx, const void *cmd, struct GpuBackdropSpec *out);
 } GpuHostHooks;
 
 #ifdef __cplusplus

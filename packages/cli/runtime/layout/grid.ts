@@ -518,10 +518,11 @@ function repeatBreadth(t: Track, el: Node, base: number): number {
  * `avail`, or else a definite max size `maxAvail`, the count is the largest whose tracks and gaps
  * don't overflow it; with neither but a definite min size `minAvail`, the smallest that reaches
  * it; and otherwise one. Every track counts for its fixed breadth (see `repeatBreadth`), never the
- * size its items would give it, and the count is at least one. A repetition with a track that has
- * no fixed breadth, such as a percentage with no definite size to resolve against (treated as
- * `auto`, CSS Grid 7.2.1), has nothing to count its copies by, so it repeats once. `fit` marks
- * the tracks an `auto-fit` repeat made, which collapse when no item lands in them.
+ * size its items would give it, and the count is at least one. A track list with any track, inside
+ * the repetition or outside it, that has no fixed breadth, such as a percentage with no definite
+ * size to resolve against (treated as `auto`, CSS Grid 7.2.1), has nothing to count its copies
+ * by, so it repeats once. `fit` marks the tracks an `auto-fit` repeat made, which collapse when
+ * no item lands in them.
  */
 function expandRepeats(el: Node, tracks: Track[], avail: number, gap: number,
   maxAvail: number = NaN, minAvail: number = NaN): { tracks: Track[]; fit: boolean[] } {
@@ -535,6 +536,16 @@ function expandRepeats(el: Node, tracks: Track[], avail: number, gap: number,
   const target = fill ? bound : minAvail;
   // A percentage track resolves against the grid's definite size only.
   const base = avail;
+  // The count is taken over the whole explicit track list, so a track outside the repetition with
+  // no fixed breadth leaves nothing to count by as much as one inside it does (CSS Grid 7.2.3.2).
+  let sized = true;
+  for (const o of tracks) {
+    if (o.repeat === undefined) {
+      if (Number.isNaN(repeatBreadth(o, el, base))) sized = false;
+    } else {
+      for (const e of o.repeat.entries) if (Number.isNaN(repeatBreadth(e, el, base))) sized = false;
+    }
+  }
   const out: Track[] = [];
   const fit: boolean[] = [];
   for (let r = 0; r < tracks.length; r++) {
@@ -548,12 +559,7 @@ function expandRepeats(el: Node, tracks: Track[], avail: number, gap: number,
     const m = entries.length;
     if (m === 0) continue;
     let copy = 0;
-    let sized = true;
-    for (const e of entries) {
-      const b = repeatBreadth(e, el, base);
-      if (Number.isNaN(b)) sized = false;
-      else copy += b;
-    }
+    for (const e of entries) copy += zeroIfNaN(repeatBreadth(e, el, base));
     // The tracks outside this repetition take their room first, each other repetition counting
     // as one copy of itself, and the gutters go between all of them.
     let restSpan = 0;
@@ -1195,9 +1201,12 @@ export function gridIntrinsicWidth(el: Node, cbW: number, cbH: number, minConten
   // The rows fill the grid's definite height when it has one, which column-flow auto-placement
   // needs to wrap its items into the right number of columns; otherwise they count their copies
   // the same way as the columns, against its max-height or min-height (CSS Grid 7.2.3.2).
-  const rowGap = zeroIfNaN(len(el, P.P_ROW_GAP, 0));
+  // A percentage row gap resolves against that definite height, the same one final layout fills,
+  // so both count the same rows; only a height that depends on the rows makes it cyclic, and then
+  // it resolves against zero (CSS Align 3 §8.3).
   const rowAvail = repeatBlock(el, cbW, cbHeight);
   const indefH = Number.isNaN(rowAvail);
+  const rowGap = zeroIfNaN(len(el, P.P_ROW_GAP, indefH ? 0 : rowAvail));
   const explicitRows = expandRepeats(el, trackList(el.sv[P.P_GRID_TEMPLATE_ROWS]) ?? [], rowAvail, rowGap,
     indefH ? repeatMaxBlock(el, cbW, cbHeight) : NaN, indefH ? repeatMinBlock(el, cbW, cbHeight) : NaN).tracks;
   const autoCols = autoTracks(el, P.P_GRID_AUTO_COLUMNS);
