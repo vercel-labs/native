@@ -131,8 +131,17 @@ export function scrollIntoView(el: Node, block: string, inline: string, behavior
       }
       e = p;
     }
-    top -= box.borderWidth;
-    left -= box.clientLeft;
+    // The document element is the viewport's own scroller: its box and the viewport share an
+    // origin, so a line-up of it against itself has no border or client offset to cross, and
+    // moving the view to bring it "into view" would scroll the element inside itself. The other
+    // edges still line it up with the viewport, as a scroll into view of the root element asks.
+    if (inner === box) {
+      top = 0;
+      left = 0;
+    } else {
+      top -= box.borderWidth;
+      left -= box.clientLeft;
+    }
     // The box's scroll margin and the container's scroll padding both keep the box that far from
     // the scrollport's edge, so they widen the box the alignment sees (CSS Scroll Snap 4, 5.1).
     const vt = box.clientHeight;
@@ -164,15 +173,33 @@ function insetPx(el: Node, p: number, base: number): number {
   return zeroIfNaN(len(el, p, base));
 }
 
-/** The offset that lines a box of `size` at `start` up with a scrollport of `view` as `edge` asks. */
+/**
+ * The offset that lines a box of `size` at `start` up with a scrollport of `view` as `edge` asks.
+ *
+ * `nearest` moves no further than it has to, and picks the edge of the box closest to the
+ * scrollport: a box already inside the scrollport stays put, one that covers the scrollport whole
+ * leaves the view where it is, a box shorter than the scrollport lines the edge it runs past up
+ * with that edge, and one longer than the scrollport lines its start edge up once that edge is the
+ * one past the scrollport's start, and its end edge up otherwise (CSSOM View 6.1).
+ */
 function alignTarget(edge: string, start: number, size: number, view: number, current: number): number {
   if (edge === "center") return start - (view - size) / 2;
   if (edge === "end") return start + size - view;
   if (edge === "start") return start;
-  // `nearest`: a box already in the scrollport stays put, and one outside it lines up with the
-  // edge it went past.
-  if (start < current) return start;
-  if (start + size > current + view) return start + size - view;
+  const end = start + size;
+  const limit = current + view;
+  // Both edges outside the scrollport, each on its own side: the box covers the scrollport, so no
+  // edge of it is the near one and the view stays where it is.
+  if (start < current && end > limit) return current;
+  // The start edge is the one past the scrollport, and the box is no longer than the scrollport:
+  // bringing that edge up brings the whole box in.
+  if (start < current && size <= view) return start;
+  // The box runs past the scrollport's end and is at least as long as the scrollport: its start
+  // edge is the nearest one the view can line up.
+  if (end > limit && size >= view) return start;
+  // Otherwise the end edge is the near one: the box is before the scrollport whole, or it runs
+  // past the scrollport's end and fits inside it.
+  if (start < current || end > limit) return end - view;
   return current;
 }
 
