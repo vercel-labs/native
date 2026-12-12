@@ -1951,8 +1951,10 @@ export class StyleDeclaration {
       for (const d of this.decls) if (d.p === p) return filterText(this.el, d.v);
       return "";
     }
-    // The computed transform is the matrix it resolves to, as browsers report it; the specified
-    // one is the function list as written, which is what a read of style.transform answers.
+    // The computed transform is the matrix its list resolves to, as browsers report it, without
+    // the individual translate/rotate/scale properties that compose into the painted matrix; the
+    // specified one is the function list as written, which is what a read of style.transform
+    // answers.
     if (p === P.P_TRANSFORM) {
       if (this.computed) return transformCss(this.el);
       for (const d of this.decls) if (d.p === p) return valueText(d.p, d.v, d.u, -1);

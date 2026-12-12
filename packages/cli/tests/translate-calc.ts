@@ -1,7 +1,8 @@
 // `calc(<length> * <number>)` in `translate` and the transform functions: Tailwind v4's spacing
 // scale is calc(var(--spacing) * N) with --spacing: 0.25rem, so a rem leaf has to keep its unit
 // through the multiplication and resolve against the root's font size. The computed translate
-// resolves those lengths to pixels and keeps percentages, as a browser reports it.
+// resolves those lengths to pixels and keeps percentages, as a browser reports it, and a box with
+// only individual properties resolves its `transform` to `none`.
 //   npm test
 
 import { spawnSync } from "node:child_process";
@@ -74,24 +75,24 @@ const field = (id: string, name: string): string => {
 };
 
 check("calc(0.25rem * 4) translates 16px", field("a", "translate") === "translate(16px, 0px)"
-  && field("a", "transform") === "matrix(1, 0, 0, 1, 16, 0)", got("a"));
+  && field("a", "transform") === "none", got("a"));
 check("calc(1rem * 4) multiplies to 64px", field("b", "translate") === "translate(64px, 0px)"
-  && field("b", "transform") === "matrix(1, 0, 0, 1, 64, 0)", got("b"));
+  && field("b", "transform") === "none", got("b"));
 check("the calc in translateX reaches the matrix", field("c", "transform") === "matrix(1, 0, 0, 1, 16, 0)", got("c"));
 check("Tailwind's var() form translates 16px", field("d", "translate") === "translate(16px, 0px)"
-  && field("d", "transform") === "matrix(1, 0, 0, 1, 16, 0)", got("d"));
+  && field("d", "transform") === "none", got("d"));
 check("calc(var(--spacing) * 8) translates 32px", field("e", "translate") === "translate(32px, 0px)"
-  && field("e", "transform") === "matrix(1, 0, 0, 1, 32, 0)", got("e"));
+  && field("e", "transform") === "none", got("e"));
 check("em resolves against the element's font size", field("f", "translate") === "translate(40px, 0px)"
-  && field("f", "transform") === "matrix(1, 0, 0, 1, 40, 0)", got("f"));
+  && field("f", "transform") === "none", got("f"));
 check("percentages stay percentages as Chrome reports them", field("g", "translate") === "translate(50%, 0px)"
-  && field("g", "transform") === "matrix(1, 0, 0, 1, 5, 0)", got("g"));
+  && field("g", "transform") === "none", got("g"));
 check("a one-value translate reports both axes", field("h", "translate") === "translate(16px, 0)", got("h"));
 check("a remaining calc() folds to pixels", field("i", "translate") === "translate(5px, 0px)"
-  && field("i", "transform") === "matrix(1, 0, 0, 1, 5, 0)", got("i"));
+  && field("i", "transform") === "none", got("i"));
 check("the transform function's pair translates both axes", field("j", "transform") === "matrix(1, 0, 0, 1, 16, 16)", got("j"));
 check("two rem terms add and resolve", field("k", "translate") === "translate(32px, 0px)"
-  && field("k", "transform") === "matrix(1, 0, 0, 1, 32, 0)", got("k"));
+  && field("k", "transform") === "none", got("k"));
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);
