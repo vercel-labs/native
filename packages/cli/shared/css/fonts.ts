@@ -206,23 +206,22 @@ function isDigit(ch: string | undefined): boolean {
   return ch !== undefined && ch >= "0" && ch <= "9";
 }
 
-/** Does a number begin at this character (CSS Syntax 3 4.3.2: an optional sign, then digits)? */
+/** CSS Syntax 3 §4.3.10: check whether three code points would start a number. */
 function numberStarts(chars: readonly string[], at: number): boolean {
-  const ch = chars[at];
-  if (isDigit(ch)) return true;
-  return (ch === "+" || ch === "-" || ch === ".") && isDigit(chars[at + 1]);
+  const first = chars[at], second = chars[at + 1], third = chars[at + 2];
+  if (first === "+" || first === "-") return isDigit(second) || (second === "." && isDigit(third));
+  if (first === ".") return isDigit(second);
+  return isDigit(first);
 }
 
+// The complete number consumed by CSS Syntax 3 §4.3.12, without a unit or "%".
+const cssNumber = /^[+-]?(?:\d*\.\d+|\d+)(?:[eE][+-]?\d+)?$/;
+
 /**
- * Splits a value on whitespace outside parentheses and strings: "1px solid rgb(0, 0, 0)". A
- * function token ends at its closing parenthesis even when the next token touches it: Tailwind's
- * ring shadow writes "calc(1px + var(--ring))#color", and the calc and the color are two tokens.
- *
- * A percentage token ends at its "%" the same way (CSS Syntax 3 4.3.3), so the minified
- * "translate:100%0" is the two components 100% and 0 rather than one token. That end belongs to a
- * number's "%" and needs a number to begin after it: a value with neither, such as the font
- * shorthand's "80%/1.2", keeps its "%" in the component. Inside a string a "%" is only a character
- * (4.3.5), so a quoted family like "ACME%Sans" stays one name.
+ * Splits a value on whitespace outside parentheses and strings, or after a closing parenthesis.
+ * CSS Syntax 3 §4.3.3 consumes "%" into a percentage token, so "100%0" is two components.
+ * Only split after a whole numeric prefix and before another number, keeping the font shorthand's
+ * "80%/1.2" intact. A "%" inside a string is just part of the string (CSS Syntax 3 §4.3.5).
  */
 export function splitValue(value: string): string[] {
   const parts: string[] = [];
@@ -256,7 +255,7 @@ export function splitValue(value: string): string[] {
       }
       continue;
     }
-    if (ch === "%" && depth === 0 && /[0-9]$/.test(cur) && numberStarts(chars, at + 1)) {
+    if (ch === "%" && depth === 0 && numberStarts(chars, at + 1) && cssNumber.test(cur)) {
       parts.push(cur + ch);
       cur = "";
       continue;

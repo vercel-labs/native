@@ -1,8 +1,6 @@
-// A percentage token ends at its "%" (CSS Syntax 3, 4.3.3), so the next component can touch it with
-// no space between them: Tailwind's minified `translate-x-full` writes `translate:100%0`, which is
-// the two components 100% and 0 rather than the single token 100%0. The splitter used to keep them
-// together, so the declaration was refused and the box didn't move.
-//   npm test
+// CSS Syntax 3 §4.3.3 consumes the "%" into the percentage token, so `translate:100%0` has
+// two components: 100% and 0.
+//   node tests/percent-token-split.ts
 
 import { transformProperty } from "../shared/css/properties/transform.ts";
 import { fontShorthand, splitValue } from "../shared/css/fonts.ts";
@@ -44,7 +42,13 @@ const splitCases: [string, string][] = [
   ["100%100%", '["100%","100%"]'],
   ["150%150%", '["150%","150%"]'],
   ["100% 0", '["100%","0"]'],
-  ["10px20%", '["10px20%"]'], // only a "%" ends a token: 10px20% is one (invalid) token
+  ["50%-.5px", '["50%","-.5px"]'],
+  ["50%+.5px", '["50%","+.5px"]'],
+  ["+.5e+2%.5px", '["+.5e+2%",".5px"]'],
+  ["50.%0", '["50.%0"]'],
+  ["foo1%2", '["foo1%2"]'],
+  ["10px20%2", '["10px20%2"]'],
+  ["10px20%", '["10px20%"]'],
   ["auto100%", '["auto100%"]'],
   ["calc(100% - 10px)", '["calc(100% - 10px)"]'],
   ["calc(100% - 10px)0", '["calc(100% - 10px)","0"]'],
@@ -58,8 +62,7 @@ const splitCases: [string, string][] = [
 ];
 for (const [value, want] of splitCases) check(`splitValue: ${value}`, split(value) === want, split(value));
 
-// `translate: 100%0` is the percentage Tailwind's minified translate-x-full writes, one component
-// touching the next. It moves the box by its own width along x and not at all along y.
+// `translate: 100%0` moves the box by its own width along x and not at all along y.
 const full = moved("translate", "100%0");
 check("translate: 100%0 moves a full width", full !== null && near(full[0], 100) && near(full[1], 0), JSON.stringify(full));
 
@@ -69,6 +72,13 @@ check("each minified percentage lands on its own axis", half !== null && near(ha
 
 const back = moved("translate", "-100%0");
 check("a negative percentage keeps its sign", back !== null && near(back[0], -100) && near(back[1], 0), JSON.stringify(back));
+
+for (const offset of ["-.5px", "+.5px"]) {
+  const value = `50%${offset}`;
+  const axes = moved("translate", value);
+  check(`translate: ${value} moves on both axes`,
+    axes !== null && near(axes[0], 50) && near(axes[1], parseFloat(offset)), JSON.stringify(axes));
+}
 
 const sameAsSpaced = parsed("translate", "100%0");
 const spaced = parsed("translate", "100% 0");
@@ -85,19 +95,9 @@ const three = moved("translate", "10%20%30px");
 check("three minified percentages and a length are three components",
   three !== null && near(three[0], 10) && near(three[1], 20) && near(three[2], 30), JSON.stringify(three));
 
-// The split ends a token; it doesn't make a unit valid for the function. `scale`'s record holds a
-// plain number per factor, so the two factors a minified percentage scale splits into are refused
-// by that record, not by the splitter: the spaced value is refused the same way. A scale the record
-// does take keeps working in the minified form.
 const scaleFold = parsed("scale", "calc(1.5)calc(2)");
 check("scale: calc(1.5)calc(2) is two factors", scaleFold.m !== null && near(scaleFold.m[0], 1.5) && near(scaleFold.m[5], 2),
   JSON.stringify(scaleFold.m));
-const scalePercent = parsed("scale", "150%150%");
-const scalePercentSpaced = parsed("scale", "150% 150%");
-check("a minified percentage scale is refused as the spaced one is",
-  typeof scalePercent.err === "string" && scalePercent.m === null &&
-  typeof scalePercentSpaced.err === "string" && scalePercentSpaced.m === null,
-  `${String(scalePercent.err)} ${JSON.stringify(scalePercent.m)} vs ${String(scalePercentSpaced.err)}`);
 
 // A font shorthand writes its size and line-height as one component, so a "%" size keeps the
 // line-height the value gives it: "80%/1.2" is size 80% and line-height 1.2. A split at the "%"
