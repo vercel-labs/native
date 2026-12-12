@@ -108,10 +108,10 @@ typedef struct {
   // rendered into its depth's layer and composited before the next group at that depth starts, so
   // siblings share the texture; the frame that last used each entry is kept so a texture an
   // in-flight frame may still sample is never overwritten.
-  id<MTLTexture> scratchTex[GPU_SCRATCH_MAX_DEPTH][2];
-  int scratchW[GPU_SCRATCH_MAX_DEPTH][2];
-  int scratchH[GPU_SCRATCH_MAX_DEPTH][2];
-  uint64_t scratchFrame[GPU_SCRATCH_MAX_DEPTH][2];
+  id<MTLTexture> scratchTex[GPU_SCRATCH_MAX_DEPTH][3];
+  int scratchW[GPU_SCRATCH_MAX_DEPTH][3];
+  int scratchH[GPU_SCRATCH_MAX_DEPTH][3];
+  uint64_t scratchFrame[GPU_SCRATCH_MAX_DEPTH][3];
   size_t scratchBytes;
   /** The pool's byte budget: GPU_SCRATCH_BUDGET_BYTES unless a test asked for a smaller one. */
   size_t scratchBudget;
@@ -737,7 +737,7 @@ static void gpu_scratch_sweep(GpuMetal *m) {
 static int gpu_scratch_evict_cold(GpuMetal *m) {
   int freed = 0;
   for (int d = 0; d < GPU_SCRATCH_MAX_DEPTH; d++) {
-    for (int s = 0; s < 2; s++) {
+    for (int s = 0; s < 3; s++) {
       if (m->scratchTex[d][s] == nil) continue;
       if (m->scratchFrame[d][s] == m->frameSeq || m->scratchFrame[d][s] + GPU_RING_SLOTS > m->frameSeq) {
         continue; // in use now, or a frame that may still sample it
@@ -753,7 +753,7 @@ static int gpu_scratch_evict_cold(GpuMetal *m) {
 }
 
 static id<MTLTexture> gpu_scratch(GpuMetal *m, int depth, int slot, int w, int h) {
-  if (m == nil || depth < 0 || depth >= GPU_SCRATCH_MAX_DEPTH || slot < 0 || slot > 1) return nil;
+  if (m == nil || depth < 0 || depth >= GPU_SCRATCH_MAX_DEPTH || slot < 0 || slot > 2) return nil;
   if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return nil;
   id<MTLTexture> cur = m->scratchTex[depth][slot];
   int cw = m->scratchW[depth][slot], ch = m->scratchH[depth][slot];
@@ -956,7 +956,7 @@ static int gpu_encode_draws(ScenePass *p, const GpuScene *scene, id<MTLBuffer> t
         draw->kind != GPU_BATCH_POLY && draw->kind != GPU_BATCH_IMAGE &&
         draw->kind != GPU_BATCH_SHADOW && draw->kind != GPU_BATCH_GLYPH_MONO &&
         draw->kind != GPU_BATCH_GLYPH_COLOR && draw->kind != GPU_BATCH_MASK &&
-        draw->kind != GPU_BATCH_EFFECT_BLUR) {
+        draw->kind != GPU_BATCH_EFFECT_BLUR && draw->kind != GPU_BATCH_BACKDROP_BLUR) {
       return -1;
     }
     if (draw->kind == GPU_BATCH_QUAD) {
@@ -1064,6 +1064,84 @@ static int gpu_encode_draws(ScenePass *p, const GpuScene *scene, id<MTLBuffer> t
       instances++;
       m->lastStatsDraws++;
       m->lastStatsGroups++;
+      i++;
+      continue;
+    }
+    if (draw->kind == GPU_BATCH_BACKDROP_BLUR) {
+      if ((size_t)draw->index >= (size_t)scene->backdrop_count) return -1;
+      const GpuBackdrop *bd = &scene->backdrops[draw->index];
+      int rx = (int)bd->region[0], ry = (int)bd->region[1];
+      int rw = (int)bd->region[2], rh = (int)bd->region[3];
+      int bx = (int)bd->box[0], by = (int)bd->box[1];
+      int bw = (int)bd->box[2], bh = (int)bd->box[3];
+      // The pass ends so the pixels painted behind the element can be read from the target, and
+      // resumes on top of them.
+      scene_pass_close(p);
+      if (rw <= 0 || rh <= 0 || bw <= 0 || bh <= 0) {
+        if (!scene_pass_open(p, 0)) return -1;
+        i++;
+        continue;
+      }
+      id<MTLTexture> bsrc = gpu_scratch(m, p->depth, 2, rw, rh);
+      if (bsrc == nil) return -1;
+      m->lastStatsPassPixels += (uint64_t)rw * (uint64_t)rh;
+      id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+      if (blit == nil) return -1;
+      [blit copyFromTexture:p->target
+                sourceSlice:0
+                sourceLevel:0
+               sourceOrigin:MTLOriginMake((NSUInteger)rx, (NSUInteger)ry, 0)
+                 sourceSize:MTLSizeMake((NSUInteger)rw, (NSUInteger)rh, 1)
+                  toTexture:bsrc
+           destinationSlice:0
+           destinationLevel:0
+          destinationOrigin:MTLOriginMake(0, 0, 0)];
+      [blit endEncoding];
+      // The replay's backdrop pass runs ceil(3 sigma) taps, capped at 96: match its kernel so the
+      // two paths agree where a wide blur is still fading at the box edge.
+      double blurSigma = (double)bd->sigma;
+      int taps = (int)ceil(3.0 * blurSigma);
+      if (taps > 96) taps = 96;
+      if (taps > 0) {
+        id<MTLTexture> btmp = gpu_scratch(m, p->depth, 1, rw, rh);
+        if (btmp == nil || btmp == bsrc) return -1;
+        m->lastStatsPassPixels += 2u * (uint64_t)rw * (uint64_t)rh;
+        if (!mt_tex_blur_cb(m->backend, cb, bsrc, btmp, bsrc, blurSigma, taps, rw, rh)) return -1;
+      }
+      if (!scene_pass_open(p, 0)) return -1;
+      ringBuf = gpu_ring_alloc(m, sizeof(GpuImage), &ringOff);
+      if (ringBuf == nil) return -1;
+      tableBuf = m->ring[(NSUInteger)m->ringSlot];
+      GpuImage bim;
+      memset(&bim, 0, sizeof(bim));
+      bim.dst_box[0] = (float)((double)bx / scene->scale);
+      bim.dst_box[1] = (float)((double)by / scene->scale);
+      bim.dst_box[2] = (float)((double)bw / scene->scale);
+      bim.dst_box[3] = (float)((double)bh / scene->scale);
+      // The element's box inside the region the pass read.
+      bim.src_uv[0] = (float)((double)(bx - rx) / (double)rw);
+      bim.src_uv[1] = (float)((double)(by - ry) / (double)rh);
+      bim.src_uv[2] = (float)((double)(bx - rx + bw) / (double)rw);
+      bim.src_uv[3] = (float)((double)(by - ry + bh) / (double)rh);
+      bim.uv_clamp[0] = 0.0f; bim.uv_clamp[1] = 0.0f; bim.uv_clamp[2] = 1.0f; bim.uv_clamp[3] = 1.0f;
+      bim.tint[0] = bim.tint[1] = bim.tint[2] = bim.tint[3] = bd->alpha;
+      bim.texture_id = 0;
+      bim.xform_id = 0;
+      bim.clip_id = bd->clip_id;
+      bim.flags = 0;
+      memcpy((unsigned char *)ringBuf.contents + ringOff, &bim, sizeof(bim));
+      id<MTLRenderPipelineState> pl = gpu_pipeline(m, GPU_PIPE_IMAGE);
+      if (pl == nil) return -1;
+      [p->enc setRenderPipelineState:pl];
+      [p->enc setVertexBuffer:ringBuf offset:ringOff atIndex:0];
+      [p->enc setVertexBuffer:tableBuf offset:xformOff atIndex:1];
+      [p->enc setVertexBuffer:tableBuf offset:clipOff atIndex:2];
+      [p->enc setFragmentBuffer:tableBuf offset:clipOff atIndex:2];
+      [p->enc setVertexBytes:view length:viewBytes atIndex:3];
+      [p->enc setFragmentTexture:bsrc atIndex:0];
+      [p->enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+      instances++;
+      m->lastStatsDraws++;
       i++;
       continue;
     }

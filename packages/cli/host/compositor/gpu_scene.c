@@ -139,6 +139,8 @@ void gpu_scene_reset(GpuScene *s) {
   s->sub_count = 0;
   s->off_x = s->off_y = 0;
   s->passthrough_count = 0;
+  s->backdrop_count = 0;
+  s->backdrop_active = 0;
   scene_reset_tables(s);
 }
 
@@ -153,6 +155,7 @@ void gpu_scene_destroy(GpuScene *s) {
   free(s->polys);
   free(s->masks);
   free(s->effects);
+  free(s->backdrops);
   free(s->shadows);
   free(s->images);
   free(s->gradients);
@@ -719,26 +722,6 @@ static int scene_uniform_scale(const SceneAffine *t, double scale) {
          fabs(t->d - scale) < 1e-6;
 }
 
-/** Whether any recorded effect is a backdrop filter. A backdrop reads the page painted behind the
- *  box, which a chunk's own cached raster cannot hold, so the frame must take the replay until
- *  Stage F renders backdrops against the live scene. */
-static int gpu_scene_has_backdrop(void) {
-  if (g_hooks == NULL || g_hooks->chunk_source == NULL) return 0;
-  const GpuCmdSource *src = g_hooks->chunk_source(g_hooks->ctx);
-  if (src == NULL) return 0;
-  for (int l = -1; l < src->list_count(src->ctx); l++) {
-    SceneList list = scene_list(l);
-    for (size_t i = 0; i < list.count; i++) {
-      const Cmd *cmd = scene_cmd(&list, i);
-      if (cmd->kind != CMD_EFFECT_PUSH || cmd->text == NULL) continue;
-      EffectSpec spec;
-      effect_spec_parse(&spec, cmd->text);
-      if (spec.bcount != 0) return 1;
-    }
-  }
-  return 0;
-}
-
 /** The GpuTransform entry for a chunk's map, deduplicated against the ones already in the scene. */
 static int gpu_scene_transform(GpuScene *s, const SceneAffine *t, int transformed, int skip_zero) {
   // Transform 0 is the display scale, and the glyph shader reads a glyph's id 0 as "no delta":
@@ -1142,6 +1125,8 @@ static size_t g_group_budget_bytes = GPU_GROUP_BUDGET_BYTES;
 #define GPU_GROUP_MAX_DEPTH 24
 static size_t g_group_depth_bytes[GPU_GROUP_MAX_DEPTH];
 static size_t g_group_bytes;
+/** Set when a frame holds a backdrop filter the pass cannot lower: the frame keeps the replay. */
+static int g_backdrop_declined;
 
 /** Charges a group's textures to the frame's budget at its nesting depth: what the depth already
  *  holds is paid for, so siblings reuse their layer instead of adding a texture. Answers 0 when
@@ -1319,6 +1304,118 @@ static int scene_alpha_passthrough(GpuScene *s, SceneList list, int list_id, siz
                                    size_t last, MaskState st, double alpha, int pw, int ph,
                                    int depth);
 
+/** Lowers a group whose push carries a backdrop filter: the scene behind the element's box is
+ *  copied into a pooled scratch texture, blurred there, and composited back where the element
+ *  starts, so the element's own content (lowered by the caller right after this) paints over the
+ *  filtered backdrop. Answers 1 when the backdrop draw was added, 0 when the chain or the state
+ *  cannot be drawn exactly, which keeps the frame's replay. */
+static int scene_backdrop_group_inner(GpuScene *s, SceneList list, size_t at,
+                                      const MaskState *st, double alpha) {
+  if (g_hooks == NULL || g_hooks->backdrop_spec == NULL) return 0;
+  // The pass reads the scene behind the element from the pass's own target. Only the root scene's
+  // target is that scene: inside an effect, mask or opacity group the target is the group's layer,
+  // whose CSS backdrop (what is painted behind the group) the pass cannot see, and a backdrop
+  // inside another backdrop's content would read the ancestor's filtered result. Those groups
+  // keep the replay.
+  if (s->depth != 0 || s->backdrop_active > 0) {
+    if (gpu_raster_stats()) {
+      fprintf(stderr, "native: gpu_backdrop: replay depth=%d active=%d\n", s->depth,
+              s->backdrop_active);
+    }
+    return 0;
+  }
+  const Cmd *push = scene_cmd(&list, at);
+  // The pass filters a rectangle and cuts its shape with the rounded clips, so a rotated or
+  // skewed element (whose shape is a parallelogram) keeps the replay. A 180-degree turn maps the
+  // box onto itself and is exact.
+  if (fabs(st->t.b) > 1e-9 || fabs(st->t.c) > 1e-9) return 0;
+  GpuBackdropSpec bs;
+  memset(&bs, 0, sizeof(bs));
+  if (!g_hooks->backdrop_spec(g_hooks->ctx, push, &bs)) return 0;
+  // The chain's sigma is in the element's CSS units; the transform's uniform scale takes it to
+  // device pixels, as a filter group's blur does.
+  double mscale = sqrt(fabs(st->t.a * st->t.d));
+  if (!(mscale > 0.0)) mscale = 1.0;
+  double sigma = bs.sigma * mscale;
+  if (!isfinite(sigma) || sigma < 0.0) return 0;
+  // The element's box in device pixels.
+  double minx = 1e18, miny = 1e18, maxx = -1e18, maxy = -1e18;
+  double xs[2] = {push->x, push->x + push->w}, ys[2] = {push->y, push->y + push->h};
+  for (int k = 0; k < 4; k++) {
+    double px, py;
+    scene_point(&st->t, xs[k & 1], ys[k >> 1], &px, &py);
+    if (px < minx) minx = px; if (px > maxx) maxx = px;
+    if (py < miny) miny = py; if (py > maxy) maxy = py;
+  }
+  if (!scene_box_measurable(minx, miny, maxx, maxy)) return 0;
+  int bx = (int)floor(minx), by = (int)floor(miny);
+  int bw = (int)ceil(maxx) - bx, bh = (int)ceil(maxy) - by;
+  if (bw <= 0 || bh <= 0) return 1; // paints nothing
+  if (bw > 8192 || bh > 8192) return 0;
+  // The pass reads the element's box alone, clipped to the frame, exactly as the replay's
+  // backdrop pass does: CSS clips the backdrop image at the border box and the blur's edge pixels
+  // extend from there, so sampling past the box would pull in what the element does not cover.
+  int rx = bx < 0 ? 0 : bx, ry = by < 0 ? 0 : by;
+  int rw = (bx + bw > s->pw ? s->pw : bx + bw) - rx;
+  int rh = (by + bh > s->ph ? s->ph : by + bh) - ry;
+  if (rw <= 0 || rh <= 0) return 1;
+  // The pass's copy and blur textures are made for this backdrop alone (they share the depth's
+  // third scratch slot only while one composite runs), so the pair is charged whole.
+  if (!scene_group_charge_alloc((size_t)4u * (size_t)rw * (size_t)rh * 2u)) return 0;
+  // The clip the box paints under: the surrounding clips, rounded corners included, as a blurred
+  // group's composite takes them.
+  double cx0 = 0.0, cy0 = 0.0, cx1 = (double)s->pw, cy1 = (double)s->ph;
+  for (int k = 0; k < st->clip_count; k++) {
+    const CompWalkClip *cl = &st->clips[k];
+    if (cl->x > cx0) cx0 = cl->x;
+    if (cl->y > cy0) cy0 = cl->y;
+    if (cl->x + cl->w < cx1) cx1 = cl->x + cl->w;
+    if (cl->y + cl->h < cy1) cy1 = cl->y + cl->h;
+  }
+  SceneClipCurves rounds;
+  memset(&rounds, 0, sizeof(rounds));
+  for (int k = st->clip_count - 1; k >= 0; k--) {
+    const CompWalkClip *cl = &st->clips[k];
+    if (cl->r <= 0) continue;
+    if (rounds.n >= 2) return 0;
+    SceneClipCurve *q = &rounds.c[rounds.n++];
+    memset(q, 0, sizeof(*q));
+    q->x = cl->x; q->y = cl->y; q->w = cl->w; q->h = cl->h;
+    for (int i = 0; i < 8; i++) q->radii[i] = cl->radii[i];
+  }
+  int clip = gpu_scene_clip_curves(s, cx0, cy0, cx1, cy1, &rounds);
+  if (clip < 0) return 0;
+  GpuBackdrop *bd;
+  GpuDraw *d;
+  if (!gpu_scene_pair(s, (void **)&s->backdrops, &s->backdrop_count, &s->backdrop_cap, 256,
+                      sizeof(GpuBackdrop), (void **)&bd, &d)) return 0;
+  memset(bd, 0, sizeof(*bd));
+  bd->region[0] = (float)rx; bd->region[1] = (float)ry;
+  bd->region[2] = (float)rw; bd->region[3] = (float)rh;
+  bd->box[0] = (float)bx; bd->box[1] = (float)by;
+  bd->box[2] = (float)bw; bd->box[3] = (float)bh;
+  bd->sigma = (float)sigma;
+  bd->alpha = (float)alpha;
+  if (bs.has_color) {
+    bd->flags |= GPU_BACKDROP_COLOR;
+    for (int i = 0; i < 20; i++) bd->color[i] = (float)bs.color[i];
+  }
+  bd->clip_id = (gpu_u32)clip;
+  d->kind = GPU_BATCH_BACKDROP_BLUR;
+  d->index = (gpu_u32)(s->backdrop_count - 1);
+  return 1;
+}
+
+/** Lowers a backdrop group, or marks the frame: a backdrop the pass cannot draw has no per-chunk
+ *  replacement, because a chunk's own raster cannot see the scene behind it. Such a frame keeps
+ *  the whole replay, as it did before the pass lowered backdrops. */
+static int scene_backdrop_group(GpuScene *s, SceneList list, size_t at, const MaskState *st,
+                                double alpha) {
+  if (scene_backdrop_group_inner(s, list, at, st, alpha)) return 1;
+  g_backdrop_declined = 1;
+  return 0;
+}
+
 /** Lowers an opacity or blur-filter group pushed at `at` into an offscreen layer: the content's
  *  commands render into a texture of the group's box, the way the CG path composites the group's
  *  bitmap, a blur filter runs over that texture as a separable Gaussian, and the result
@@ -1332,7 +1429,7 @@ static int scene_effect_group(GpuScene *s, SceneList list, int list_id, size_t a
   effect_spec_parse(&spec, push->text);
   double alpha = spec.alpha;
   if (push->alpha_override) alpha = push->alpha;
-  if (spec.bcount != 0 || spec.blend != 0) return 0;
+  if (spec.blend != 0) return 0;
   // A filter chain lowers when it is blur and opacity steps; any other filter (colour, drop
   // shadow, backdrop) keeps the group on the replay until it has its own lowering.
   int opacity_only = spec.count == 0;
@@ -1353,8 +1450,9 @@ static int scene_effect_group(GpuScene *s, SceneList list, int list_id, size_t a
   }
   if (!saw_blur && !opacity_only) return 0;
   // An opaque group with no filter isolates nothing source-over does not: the caller's replay
-  // draws it in place, and a group that cannot paint is skipped.
-  if (opacity_only && (!(alpha >= 0.0) || alpha >= 1.0)) return 0;
+  // draws it in place, and a group that cannot paint is skipped. A backdrop filter is not such a
+  // group: even with no own filters its push carries work to do.
+  if (opacity_only && spec.bcount == 0 && (!(alpha >= 0.0) || alpha >= 1.0)) return 0;
   size_t pop = 0;
   int inner = 0;
   for (size_t j = at + 1; j < end; j++) {
@@ -1367,6 +1465,27 @@ static int scene_effect_group(GpuScene *s, SceneList list, int list_id, size_t a
   }
   if (pop == 0) return 0;
   if (!(alpha > 0.0)) { *after = pop; return 1; } // fully transparent: nothing to paint
+  // A backdrop filter draws the filtered scene behind the element first; the element's own
+  // content then lowers in place, over it (the CG path's order). Only a plain, fully opaque
+  // element takes this: an own filter chain or an opacity needs a group of its own, which the
+  // replay draws with the backdrop filtered the same way.
+  if (spec.bcount != 0) {
+    if (spec.count != 0 || alpha != 1.0) {
+      g_backdrop_declined = 1;
+      if (gpu_raster_stats()) {
+        fprintf(stderr, "native: gpu_backdrop: replay depth=%d filters=%d alpha=%.3f\n", s->depth,
+                spec.count, alpha);
+      }
+      return 0;
+    }
+    if (!scene_backdrop_group(s, list, at, st, alpha)) return 0;
+    s->backdrop_active++;
+    int ok = scene_mask_range(s, list, list_id, at + 1, pop, *st, s->pw, s->ph, 0);
+    s->backdrop_active--;
+    if (!ok) return 0;
+    *after = pop;
+    return 1;
+  }
   // An opacity group whose draws do not overlap needs no layer at all: folding its alpha into
   // each primitive paints the same pixels, and no group texture is made.
   if (!saw_blur && scene_alpha_passthrough(s, list, list_id, at + 1, pop, *st, alpha, s->pw,
@@ -1518,6 +1637,7 @@ static int scene_effect_group(GpuScene *s, SceneList list, int list_id, size_t a
   if (!scene_group_charge(s->depth + 1, tex_bytes * (reach > 0 ? 2u : 1u))) return 0;
   if (es == NULL || !scene_sub_init(es, s->scale / (double)k, lw, lh)) return 0;
   es->depth = s->depth + 1;
+  es->backdrop_active = s->backdrop_active;
   MaskState sub = *st;
   // The layer's space is the group's device space divided by k.
   sub.t.a /= (double)k;
@@ -1631,6 +1751,7 @@ static int scene_chunk_alpha_group(GpuScene *s, const CompWalkChunk *c, int pw,
   GpuScene *es = scene_sub_scene(s);
   if (es == NULL || !scene_sub_init(es, s->scale, bw, bh)) return 0;
   es->depth = s->depth + 1;
+  es->backdrop_active = s->backdrop_active;
   MaskState sub = st;
   sub.t.tx -= bx;
   sub.t.ty -= by;
@@ -1721,6 +1842,7 @@ static int scene_mask_group(GpuScene *s, SceneList list, size_t at, size_t end,
   if (!scene_sub_init(ms, s->scale, bw, bh)) return 0;
   if (!scene_sub_init(cs, s->scale, bw, bh)) return 0;
   ms->depth = cs->depth = s->depth + 1;
+  ms->backdrop_active = cs->backdrop_active = s->backdrop_active;
   MaskState mst;
   memset(&mst, 0, sizeof(mst));
   mst.t.a = c->m.m[0]; mst.t.b = c->m.m[1];
@@ -1796,6 +1918,7 @@ static int scene_mask_group(GpuScene *s, SceneList list, size_t at, size_t end,
 typedef struct {
   int quads, polys, draws, shadows, images, glyphs, gradients, stops, transforms, clips;
   int effects, masks, subs;
+  int backdrops;
   int stop_keys;
 } SceneMarks;
 
@@ -1814,6 +1937,7 @@ static SceneMarks scene_marks(const GpuScene *s) {
   m.effects = s->effect_count;
   m.masks = s->mask_count;
   m.subs = s->sub_count;
+  m.backdrops = s->backdrop_count;
   m.stop_keys = s->stop_key_count;
   return m;
 }
@@ -1841,6 +1965,7 @@ static void scene_rollback(GpuScene *s, const SceneMarks *m) {
   s->effect_count = m->effects;
   s->mask_count = m->masks;
   s->sub_count = m->subs;
+  s->backdrop_count = m->backdrops;
 }
 
 /** Lowers an opacity group's range in place when it is a set of non-overlapping draws, folding
@@ -2297,6 +2422,7 @@ int gpu_scene_build(GpuScene *s, GpuRasterDevice *dev, const GpuHostHooks *hooks
   g_hooks = hooks;
   g_device = dev;
   g_group_bytes = 0;
+  g_backdrop_declined = 0;
   memset(g_group_depth_bytes, 0, sizeof(g_group_depth_bytes));
   const char *budget_kb = getenv("NATIVE_GPU_GROUP_BUDGET_KB");
   if (budget_kb != NULL) {
@@ -2306,12 +2432,6 @@ int gpu_scene_build(GpuScene *s, GpuRasterDevice *dev, const GpuHostHooks *hooks
   g_scene_seq++;
   gpu_scene_reset(s);
   s->depth = 0;
-  // A backdrop filter needs the scene behind it; until Stage F, the whole frame replays. The
-  // reason is on the stats stream so a test can tell this replay from any other fallback.
-  if (gpu_scene_has_backdrop()) {
-    if (gpu_raster_stats()) fprintf(stderr, "native: gpu_raster_backdrop: replay\n");
-    return 0;
-  }
   if (s->fallbacks == NULL) {
     s->fallbacks = (GpuFallbackSpan *)calloc(GPU_SCENE_MAX_FALLBACKS, sizeof(GpuFallbackSpan));
     if (s->fallbacks == NULL) return 0;
@@ -2377,7 +2497,9 @@ int gpu_scene_build(GpuScene *s, GpuRasterDevice *dev, const GpuHostHooks *hooks
               c->list_id, c->first, g_scene_decline_reason != NULL ? g_scene_decline_reason : "replay",
               g_scene_decline_kind);
     }
-    if (hooks == NULL || hooks->fallback_raster_batch == NULL ||
+    // A backdrop the pass refused is not something a chunk's own raster can replace: the span
+    // would paint the element over nothing. The frame keeps its replay instead.
+    if (g_backdrop_declined || hooks == NULL || hooks->fallback_raster_batch == NULL ||
         !hooks->fallback_raster_batch(hooks->ctx, s, dev, c, pw, ph)) {
       ok = 0;
       break;
