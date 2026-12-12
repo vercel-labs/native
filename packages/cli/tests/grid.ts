@@ -327,5 +327,60 @@ check("with its padding on the outer columns it spans",
 check("and the gutter difference shared out over them",
   subOut.includes("wide 220:0,70,150"), subOut.trim());
 
+// Auto-repeat counts (CSS Grid 7.2.3.2): each track counts for its fixed breadth, not the size its
+// items ask for, and an indefinite axis counts against its max size, or else its min size.
+const REP_PAGE = `<!doctype html>
+<html><head><meta charset="utf-8"><meta name="native-window" content="width=600, height=400"><style>
+body { margin: 0; }
+.r { display: grid; position: relative; }
+.r > div { grid-row: -2; grid-column: -2; height: 10px; }
+.mx { grid: repeat(auto-fill, 50px) / repeat(auto-fill, 100px); max-width: 300px; max-height: 200px; }
+.mn { grid: repeat(auto-fill, 50px) / repeat(auto-fill, 100px); width: 200px; min-height: 120px; }
+.mm { grid-template-columns: repeat(auto-fill, minmax(40px, 1fr)); width: 200px; }
+.wide { width: 150px; }
+.pc { display: inline-grid; grid-template-columns: repeat(auto-fill, 10%); column-gap: 10px; max-width: 300px; }
+.pc > div { width: 20px; height: 10px; }
+.pr { display: grid; width: 100px; grid-template-rows: repeat(auto-fill, 10%); row-gap: 10px; max-height: 200px; position: relative; }
+.pr > div { grid-row: -2; height: 10px; }
+.cf { display: inline-grid; grid-auto-flow: column; grid-template-rows: repeat(auto-fill, 50px); height: 200px; max-height: 300px; position: relative; }
+.cf > div { width: 30px; height: 10px; }
+</style><script src="app.ts"></script></head>
+<body><div class="r mx" id="a"><div id="ai"></div></div>
+<div class="r mn" id="b"><div id="bi"></div></div>
+<div class="r mm" id="c"><div class="wide" id="ci" style="grid-row: 1"></div></div>
+<div><div class="pc" id="d"><div></div></div></div>
+<div class="pr" id="e"><div id="ei"></div></div>
+<div><div class="cf" id="f"><div></div><div></div><div></div><div></div><div></div><div id="fi"></div></div></div>
+</body></html>`;
+const REP_SCRIPT = `
+window.addEventListener("load", () => {
+  const box = (id: string) => document.getElementById(id)!.getBoundingClientRect();
+  const at = (g: string, i: string): string => Math.round(box(i).left - box(g).left) + "," +
+    Math.round(box(i).top - box(g).top) + " " + Math.round(box(g).width) + "x" + Math.round(box(g).height);
+  console.log("max " + at("a", "ai") + " min " + at("b", "bi") + " fixed " + at("c", "ci"));
+  console.log("pct " + Math.round(box("d").width) + " pctrows " + at("e", "ei") + " flow " + at("f", "fi"));
+});
+`;
+const repDir = mkdtempSync(join(tmpdir(), "native-grid-repeat-"));
+writeFileSync(join(repDir, "index.html"), REP_PAGE);
+writeFileSync(join(repDir, "app.ts"), REP_SCRIPT);
+const repExe = join(repDir, "app");
+const rb = spawnSync("node", ["compiler/cli.ts", "build", repDir, "-o", repExe], { encoding: "utf8" });
+if (rb.status !== 0) throw new Error(`auto-repeat build failed\n${rb.stderr}`);
+const rr = spawnSync(repExe, [], { encoding: "utf8", env: { ...process.env, NATIVE_SNAPSHOT: join(repDir, "out.png") } });
+const repOut = `${rr.stdout}${rr.stderr}`;
+check("an auto-fill repeat in an indefinite axis fills its max-width and max-height",
+  repOut.includes("max 200,150 300x200"), repOut.trim());
+check("and reaches its min-height with the fewest rows",
+  repOut.includes("min 100,100 200x150"), repOut.trim());
+check("a minmax() repeat counts its fixed minimum, not the width its items ask for",
+  repOut.includes("fixed 160,0 200x10"), repOut.trim());
+check("a percentage repeat with no definite size to resolve against repeats once in an intrinsic width",
+  repOut.includes("pct 20 "), repOut.trim());
+check("and once in an indefinite height with a max-height",
+  repOut.includes("pctrows 0,0 100x10 "), repOut.trim());
+check("column-flow auto-placement counts rows against a definite height, not its max-height",
+  repOut.includes("flow 30,50 60x200"), repOut.trim());
+
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);
