@@ -87,12 +87,13 @@ function parseColorRgba(value: string): Rgba | null {
   if (h) {
     const parts = h[1].split(/[\s,/]+/).filter(Boolean);
     if (parts.length < 3 || parts.length > 4) return null;
-    const hue = isNone(parts[0]) ? 0 : ((parseFloat(parts[0]) % 360) + 360) % 360;
+    // A hue may be written as an angle: `0.5turn`, `200grad` and `3.14159rad` are all 180deg.
+    const hue = isNone(parts[0]) ? 0 : hueOf(parts[0]);
     // CSS clamps saturation and lightness to 0..100% at parse time; a hue wraps.
     const sat = isNone(parts[1]) ? 0 : Math.max(0, Math.min(100, parseFloat(parts[1]))) / 100;
     const light = isNone(parts[2]) ? 0 : Math.max(0, Math.min(100, parseFloat(parts[2]))) / 100;
     const a = parts[3] === undefined ? 1 : alphaOf(parts[3]);
-    if ([hue, sat, light, a].some((x) => x === null || !Number.isFinite(x))) return null;
+    if (hue === null || [sat, light, a].some((x) => x === null || !Number.isFinite(x))) return null;
     const c = (1 - Math.abs(2 * light - 1)) * sat;
     const x = c * (1 - Math.abs(((hue / 60) % 2) - 1));
     const m0 = light - c / 2;
@@ -105,12 +106,12 @@ function parseColorRgba(value: string): Rgba | null {
   if (hw) {
     const parts = hw[1].split(/[\s,/]+/).filter(Boolean);
     if (parts.length < 3 || parts.length > 4) return null;
-    const hue = isNone(parts[0]) ? 0 : ((parseFloat(parts[0]) % 360) + 360) % 360;
+    const hue = isNone(parts[0]) ? 0 : hueOf(parts[0]);
     // Whiteness and blackness are clamped to 0..100% at parse time.
     const w = isNone(parts[1]) ? 0 : Math.max(0, Math.min(100, parseFloat(parts[1]))) / 100;
     const bl = isNone(parts[2]) ? 0 : Math.max(0, Math.min(100, parseFloat(parts[2]))) / 100;
     const a = parts[3] === undefined ? 1 : alphaOf(parts[3]);
-    if ([hue, w, bl, a].some((x) => x === null || !Number.isFinite(x))) return null;
+    if (hue === null || [w, bl, a].some((x) => x === null || !Number.isFinite(x))) return null;
     const rgb = hwbToRgb(hue, w, bl);
     return { r: rgb[0], g: rgb[1], b: rgb[2], a: a as number };
   }
@@ -574,6 +575,28 @@ function polar(lab: [number, number, number]): [number, number, number] {
 }
 
 /**
+ * A polar colour with no chroma has no hue of its own: CSS calls that hue powerless and treats it
+ * as a missing component, so an interpolation takes the other colour's hue rather than bending
+ * toward an angle the achromatic colour never had. The tolerance is each space's own, since white
+ * carries the round-off of the sRGB→Lab matrices as chroma: 0.016 in Lab's numbers, 4e-8 in
+ * OKLab's, both far below any chroma a display can show.
+ */
+function powerlessHue(chroma: number, ok: boolean): boolean {
+  return Math.abs(chroma) <= (ok ? 1e-6 : 0.02);
+}
+
+/**
+ * The hue an interpolation of two polar colours takes. A powerless side has no angle to offer, so
+ * the other side's hue is used as is; when both are powerless the first one's stands, and the
+ * colour painted is achromatic either way.
+ */
+function mixedHue(h1: number, h2: number, p1: boolean, p2: boolean, mix: (a: number, b: number) => number): number {
+  if (p1) return p2 ? h1 : h2;
+  if (p2) return h1;
+  return mix(h1, h2);
+}
+
+/**
  * color-mix(in <space>, <color> [<percentage>], <color> [<percentage>]). The colors are mixed
  * premultiplied by their alpha, and a hue follows the shorter arc. Spaces: srgb, srgb-linear,
  * oklab, oklch, lab, lch (and their aliases as spelled in the spec).
@@ -617,12 +640,17 @@ function mixEnds(s: string): { space: string; e1: Rgba; e2: Rgba; w1: number; w2
   else { p1 = q1; p2 = q2; }
   const sum = p1 + p2;
   if (!(sum > 0)) return null;
+  // Weights that add up to less than 100% leave the mix more translucent: the total is the alpha
+  // multiplier CSS Color 5 gives the result (color-mix(in srgb, red 20%, blue 20%) has alpha 0.4).
+  // Weights that add up to more than 100% are only a ratio, and the multiplier stays 1.
+  const multiplier = Math.min(1, sum);
   p1 /= sum;
   p2 /= sum;
-  const a1 = e1.color.a, a2 = e2.color.a;
-  const alpha = a1 * p1 + a2 * p2;
-  if (alpha === 0) return { space, e1: { r: 0, g: 0, b: 0, a: 0 }, e2: { r: 0, g: 0, b: 0, a: 0 }, w1: 0, w2: 0, alpha: 0 };
-  return { space, e1: e1.color, e2: e2.color, w1: (a1 * p1) / alpha, w2: (a2 * p2) / alpha, alpha };
+  const a1 = e1.color.a * p1, a2 = e2.color.a * p2;
+  const mixed = a1 + a2;
+  const alpha = mixed * multiplier;
+  if (!(alpha > 0)) return { space, e1: { r: 0, g: 0, b: 0, a: 0 }, e2: { r: 0, g: 0, b: 0, a: 0 }, w1: 0, w2: 0, alpha: 0 };
+  return { space, e1: e1.color, e2: e2.color, w1: a1 / mixed, w2: a2 / mixed, alpha };
 }
 
 /** A color-mix() interpolated in its own space, its components in that space's numbers. */
@@ -649,14 +677,16 @@ function mixInSpace(s: string): MixResult | null {
       const c1 = srgbToOklab(e1), c2 = srgbToOklab(e2);
       if (space === "oklab") return { space, comps: [mix(c1[0], c2[0]), mix(c1[1], c2[1]), mix(c1[2], c2[2])], alpha };
       const l1 = polar(c1), l2 = polar(c2);
-      return { space, comps: [mix(l1[0], l2[0]), mix(l1[1], l2[1]), mixHue(l1[2], l2[2], w2)], alpha };
+      const h = mixedHue(l1[2], l2[2], powerlessHue(l1[1], true), powerlessHue(l2[1], true), (a, b) => mixHue(a, b, w2));
+      return { space, comps: [mix(l1[0], l2[0]), mix(l1[1], l2[1]), h], alpha };
     }
     case "lab":
     case "lch": {
       const c1 = srgbToLab(e1), c2 = srgbToLab(e2);
       if (space === "lab") return { space, comps: [mix(c1[0], c2[0]), mix(c1[1], c2[1]), mix(c1[2], c2[2])], alpha };
       const l1 = polar(c1), l2 = polar(c2);
-      return { space, comps: [mix(l1[0], l2[0]), mix(l1[1], l2[1]), mixHue(l1[2], l2[2], w2)], alpha };
+      const h = mixedHue(l1[2], l2[2], powerlessHue(l1[1], false), powerlessHue(l2[1], false), (a, b) => mixHue(a, b, w2));
+      return { space, comps: [mix(l1[0], l2[0]), mix(l1[1], l2[1]), h], alpha };
     }
     default:
       return null;
@@ -873,7 +903,8 @@ export function interpolateColor(c0: number, c1: number, t: number, space: numbe
         out = oklabToSrgb(mix(l0[0], l1[0]), mix(l0[1], l1[1]), mix(l0[2], l1[2]));
       } else {
         const q0 = polar(l0), q1 = polar(l1);
-        const h = blendHue(q0[2], q1[2], p1, hueMethod) * (Math.PI / 180);
+        const h = mixedHue(q0[2], q1[2], powerlessHue(q0[1], true), powerlessHue(q1[1], true),
+          (a, b) => blendHue(a, b, p1, hueMethod)) * (Math.PI / 180);
         const C = mix(q0[1], q1[1]);
         out = oklabToSrgb(mix(q0[0], q1[0]), C * Math.cos(h), C * Math.sin(h));
       }
@@ -886,7 +917,8 @@ export function interpolateColor(c0: number, c1: number, t: number, space: numbe
         out = labToSrgb(mix(l0[0], l1[0]), mix(l0[1], l1[1]), mix(l0[2], l1[2]));
       } else {
         const q0 = polar(l0), q1 = polar(l1);
-        const h = blendHue(q0[2], q1[2], p1, hueMethod) * (Math.PI / 180);
+        const h = mixedHue(q0[2], q1[2], powerlessHue(q0[1], false), powerlessHue(q1[1], false),
+          (a, b) => blendHue(a, b, p1, hueMethod)) * (Math.PI / 180);
         const C = mix(q0[1], q1[1]);
         out = labToSrgb(mix(q0[0], q1[0]), C * Math.cos(h), C * Math.sin(h));
       }
@@ -894,12 +926,17 @@ export function interpolateColor(c0: number, c1: number, t: number, space: numbe
     }
     case CS_HSL: {
       const q0 = hslOf(e0), q1 = hslOf(e1);
-      out = hslToRgb(blendHue(q0[0], q1[0], p1, hueMethod), mix(q0[1], q1[1]), mix(q0[2], q1[2]));
+      // A colour with no saturation has no hue: hslOf() reports 0 for it, which is an angle the
+      // colour never had, so the mix takes the other side's hue instead.
+      const h = mixedHue(q0[0], q1[0], q0[1] <= 1e-6, q1[1] <= 1e-6, (a, b) => blendHue(a, b, p1, hueMethod));
+      out = hslToRgb(h, mix(q0[1], q1[1]), mix(q0[2], q1[2]));
       break;
     }
     case CS_HWB: {
       const q0 = hwbOf(e0), q1 = hwbOf(e1);
-      out = hwbToRgb(blendHue(q0[0], q1[0], p1, hueMethod), mix(q0[1], q1[1]), mix(q0[2], q1[2]));
+      // Whiteness and blackness that fill the colour leave no hue either.
+      const h = mixedHue(q0[0], q1[0], q0[1] + q0[2] >= 1 - 1e-6, q1[1] + q1[2] >= 1 - 1e-6, (a, b) => blendHue(a, b, p1, hueMethod));
+      out = hwbToRgb(h, mix(q0[1], q1[1]), mix(q0[2], q1[2]));
       break;
     }
     default:
