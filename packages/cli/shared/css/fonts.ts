@@ -204,7 +204,9 @@ export function fontShorthand(value: string, out: Decl[], fonts?: FontContext): 
 export function splitValue(value: string): string[] {
   // Split on whitespace outside parentheses: "1px solid rgb(0, 0, 0)". A function token ends at
   // its closing parenthesis even when the next token touches it: Tailwind's ring shadow writes
-  // "calc(1px + var(--ring))#color", and the calc and the color are two tokens.
+  // "calc(1px + var(--ring))#color", and the calc and the color are two tokens. A percentage token
+  // ends at its "%" the same way, because CSS Syntax 3 4.3.3 takes the "%" into that token and the
+  // digits after it begin another: the minified "translate:100%0" is the two components 100% and 0.
   const parts: string[] = [];
   let depth = 0, cur = "";
   for (const ch of value.trim()) {
@@ -220,6 +222,12 @@ export function splitValue(value: string): string[] {
         parts.push(cur);
         cur = "";
       }
+      continue;
+    }
+    if (ch === "%" && depth === 0 && cur !== "") {
+      cur += ch;
+      parts.push(cur);
+      cur = "";
       continue;
     }
     if (/\s/.test(ch) && depth === 0) {
