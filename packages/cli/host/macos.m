@@ -8,7 +8,9 @@
 #define GL_SILENCE_DEPRECATION 1
 
 #import <AppKit/AppKit.h>
+#import <Accelerate/Accelerate.h>
 #import <CoreText/CoreText.h>
+#include "canvas-draw-rect.h"
 #import <CoreImage/CoreImage.h>
 #import <AVFoundation/AVFoundation.h>
 #import <ImageIO/ImageIO.h>
@@ -2375,6 +2377,10 @@ typedef struct {
   CGImageRef img;  // the pixels once state is 1; kept for the life of the process
   int w, h;        // the size it paints at, with its EXIF orientation applied
   int gpu_tex;     // the GPU rasterizer's texture over the pixels, -1 until it draws one
+  // The pixels as plain premultiplied RGBA, top row first, for the canvas draw's vImage path:
+  // made on first use and kept for the life of the process.
+  uint8_t *cpu;
+  int cpu_stride;
 } ImageSlot;
 
 static ImageSlot *g_image_slots = NULL;
@@ -2553,6 +2559,8 @@ static int32_t image_slot_new(int w, int h) {
   g_image_slots[id].w = w;
   g_image_slots[id].h = h;
   g_image_slots[id].gpu_tex = -1;
+  g_image_slots[id].cpu = NULL;
+  g_image_slots[id].cpu_stride = 0;
   pthread_mutex_unlock(&g_image_lock);
   return id;
 }
@@ -2620,6 +2628,47 @@ static CGImageRef image_at(int32_t id) {
   CGImageRef img = g_image_slots[id].state == 1 ? g_image_slots[id].img : NULL;
   pthread_mutex_unlock(&g_image_lock);
   return img; // the slot keeps its reference for the life of the process
+}
+
+/**
+ * The image's pixels as premultiplied RGBA in sRGB, top row first, made once and kept: the canvas
+ * draw's vImage path reads these instead of having CoreGraphics resample the picture through the
+ * context's transform on every draw. Answers NULL while the image is still decoding or failed.
+ */
+static const uint8_t *image_cpu_pixels(int32_t id, int *stride, int *w, int *h) {
+  if (id < 0 || id >= g_image_count) return NULL;
+  pthread_mutex_lock(&g_image_lock);
+  ImageSlot *slot = &g_image_slots[id];
+  if (slot->state != 1 || slot->img == NULL || slot->w <= 0 || slot->h <= 0) {
+    pthread_mutex_unlock(&g_image_lock);
+    return NULL;
+  }
+  if (slot->cpu == NULL) {
+    size_t row = (size_t)slot->w * 4u;
+    uint8_t *data = (uint8_t *)malloc(row * (size_t)slot->h);
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef ctx = data != NULL
+      ? CGBitmapContextCreate(data, (size_t)slot->w, (size_t)slot->h, 8, row, cs,
+                              (CGBitmapInfo)kCGImageAlphaPremultipliedLast)
+      : NULL;
+    CGColorSpaceRelease(cs);
+    if (ctx != NULL) {
+      // A bitmap context's memory starts with the image's top row, the order the canvas holds
+      // its own pixels and vImage reads and writes, so the image is drawn without a flip.
+      CGContextDrawImage(ctx, CGRectMake(0, 0, slot->w, slot->h), slot->img);
+      CGContextRelease(ctx);
+      slot->cpu = data;
+      slot->cpu_stride = (int)row;
+    } else {
+      free(data);
+    }
+  }
+  const uint8_t *pixels = slot->cpu;
+  *stride = slot->cpu_stride;
+  *w = slot->w;
+  *h = slot->h;
+  pthread_mutex_unlock(&g_image_lock);
+  return pixels;
 }
 
 double host_image_width(int32_t id) {
@@ -4752,6 +4801,65 @@ void host_canvas_get_image_data(int32_t id, double sx, double sy, double sw, dou
   }
 }
 
+/**
+ * Draws an image's source rect into a canvas with vImage's resampler when the draw is the plain
+ * one: an opaque source, source-over at full alpha, no filter, no clip, the identity transform,
+ * and a destination rect wholly on the canvas. Answers 1 when it drew, 0 to fall back to
+ * CoreGraphics.
+ *
+ * CoreGraphics' interpolated draw resamples the picture through the context's transform and
+ * costs about twice the vImage scale over the same source window: on an M1, Cutline's 1324x596
+ * viewer frame (a ~1:1 crop of a 1536x1024 JPEG) takes 5.6 ms through CoreGraphics at medium
+ * quality and 3.0 ms through vImage; the two agree to a mean channel delta under 1.
+ */
+static int canvas_draw_image_scaled(Canvas *c, int32_t imageId, CGImageRef img, double dx, double dy,
+                                    double dw, double dh, double sx, double sy, double sw, double sh,
+                                    double smooth) {
+  if (!(smooth > 0.5)) return 0;
+  if (c->alpha != 1 || c->composite != 0 || c->filterCount != 0 || c->clip_depth != 0) return 0;
+  // Only the bitmap's own scale: user units are the canvas's pixels, so the rects below are the
+  // bitmap's rows and columns.
+  if (c->base.a != 1 || c->base.b != 0 || c->base.c != 0 || c->base.d != -1) return 0;
+  CGAffineTransform m = CGContextGetCTM(c->ctx);
+  if (m.a != c->base.a || m.b != c->base.b || m.c != c->base.c || m.d != c->base.d ||
+      m.tx != c->base.tx || m.ty != c->base.ty) return 0;
+  CGImageAlphaInfo alpha = CGImageGetAlphaInfo(img);
+  if (alpha != kCGImageAlphaNone && alpha != kCGImageAlphaNoneSkipFirst &&
+      alpha != kCGImageAlphaNoneSkipLast) return 0;
+  // The destination rect on whole pixels, checked on the doubles before anything is converted or
+  // a pointer is formed; a rect off the canvas stays with CoreGraphics, which clips it.
+  int rx = 0, ry = 0, rw = 0, rh = 0;
+  if (!canvas_draw_dest_rect(dx, dy, dw, dh, (int)c->w, (int)c->h, &rx, &ry, &rw, &rh)) return 0;
+  int stride = 0, iw = 0, ih = 0;
+  const uint8_t *pixels = image_cpu_pixels(imageId, &stride, &iw, &ih);
+  if (pixels == NULL) return 0;
+  // The source window that snapped rect shows: it moves by the same fraction the rounding moved
+  // the rect, so the picture stays where the un-snapped draw would put it to within half a
+  // source pixel.
+  double x0 = sx + ((double)rx - dx) * sw / dw, w0 = (double)rw * sw / dw;
+  double y0 = sy + ((double)ry - dy) * sh / dh, h0 = (double)rh * sh / dh;
+  // The snapped window can reach half a source pixel past the rect it was cut from; a rect
+  // wholly on the canvas can still name a source window the image does not hold, and that draw
+  // stays with CoreGraphics, which clips it.
+  if (!(x0 >= 0) || !(y0 >= 0) || !(x0 + w0 <= (double)iw) || !(y0 + h0 <= (double)ih)) return 0;
+  int cx0 = (int)llround(x0), cy0 = (int)llround(y0);
+  int cx1 = (int)llround(x0 + w0), cy1 = (int)llround(y0 + h0);
+  if (cx1 > iw) cx1 = iw;
+  if (cy1 > ih) cy1 = ih;
+  if (cx1 - cx0 < 1 || cy1 - cy0 < 1) return 0;
+  uint8_t *canvas = CGBitmapContextGetData(c->ctx);
+  if (canvas == NULL) return 0;
+  size_t canvas_stride = CGBitmapContextGetBytesPerRow(c->ctx);
+  // Scaling is per channel, so the canvas's RGBA bytes go through the ARGB entry point: the
+  // channel order is the same on both sides and the result stays RGBA.
+  vImage_Buffer src = { (void *)(pixels + (size_t)cy0 * (size_t)stride + (size_t)cx0 * 4u),
+                        (vImagePixelCount)(cy1 - cy0), (vImagePixelCount)(cx1 - cx0), (size_t)stride };
+  vImage_Buffer dst = { canvas + (size_t)ry * canvas_stride + (size_t)rx * 4u,
+                        (vImagePixelCount)rh, (vImagePixelCount)rw, canvas_stride };
+  if (vImageScale_ARGB8888(&src, &dst, NULL, kvImageNoFlags) != kvImageNoError) return 0;
+  return 1;
+}
+
 // Draws a decoded image into a canvas bitmap: the source rect (image pixels) into the dest rect.
 // Canvas space is y-down (the base CTM flips the context), so the local flip after the translate
 // keeps the image upright; globalAlpha and the blend mode are already set on the context. The
@@ -4766,6 +4874,10 @@ void host_canvas_draw_image(int32_t id, int32_t imageId, double dx, double dy, d
   canvas_gpu_sync(c);
   CGImageRef img = image_at(imageId);
   if (!img) return;
+  if (canvas_draw_image_scaled(c, imageId, img, dx, dy, dw, dh, sx, sy, sw, sh, smooth)) {
+    canvas_changed(c);
+    return;
+  }
   CGContextSaveGState(c->ctx);
   CGContextClipToRect(c->ctx, CGRectMake(dx, dy, dw, dh));
   CGContextTranslateCTM(c->ctx, dx, dy + dh);
