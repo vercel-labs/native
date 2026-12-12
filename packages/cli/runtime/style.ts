@@ -25,6 +25,7 @@ import { fitsSyntax } from "../shared/css/syntax.ts";
 import { buttonInputType, document, Element, Text, materializeText, newElementFor, refreshFormState, isInTopLayer, langOf, slotAssignedNodes, slotsIn, ShadowRoot } from "./dom.ts";
 import { textRunDependence } from "./text-runs.ts";
 import { animatedCustoms, animatedFontSize, elementMoves, noteComputed } from "./animation.ts";
+import { computeTrackListLh } from "./grid.ts";
 import { rootFontSize } from "./root-size.ts";
 import { INITIAL_V, INITIAL_U, INHERITS } from "./initial-values.ts";
 import { incremental, invalidateStyle, invalidateStyleOf, noteLayoutInputs, noteQueriedContainer, queriedContainers, textVersion, setRestyleRootFor, setSubtreeRestyleCheck, startUnsupportedCount, takeIdentityChange } from "./invalidation.ts";
@@ -2927,6 +2928,9 @@ function computeStyleCoreInner(el: Node, parent: Node | null): PrepassNode | nul
       sv[p] = sv[p] * lhPx;
       su[p] = P.U_PX;
     }
+  }
+  for (let p = P.P_GRID_TEMPLATE_COLUMNS; p <= P.P_GRID_AUTO_ROWS; p++) {
+    if (su[p] === P.U_LIST && sv[p] >= 0) sv[p] = computeTrackListLh(sv[p], lhPx);
   }
   // A border with no style, or a hidden one, has no used width: it isn't drawn and takes no
   // room. The declared width is kept in the cascade, so setting a style later brings it back.

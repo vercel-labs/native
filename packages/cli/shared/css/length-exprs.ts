@@ -67,21 +67,20 @@ export function exprText(id: number): string {
   return row === null ? "" : rowText(row);
 }
 
-/** The argument rows of an expression row, leaving out the operator's own constants. */
-function argIds(row: readonly number[]): number[] {
+/** Where the contiguous argument ids sit, excluding each operator's own constants. */
+function argStart(op: number): number {
+  return op === EXPR_ROUND || op === EXPR_CLAMP || op === EXPR_MIN || op === EXPR_MAX ||
+    op === EXPR_SUM || op === EXPR_HYPOT ? 2 : 1;
+}
+
+function argEnd(row: readonly number[]): number {
   const op = row[0];
-  if (op === EXPR_LEAF) return [];
-  if (op === EXPR_SCALE) return [row[1]];
-  if (op === EXPR_ROUND) return [row[2], row[3]];
-  if (op === EXPR_MOD || op === EXPR_REM || op === EXPR_ATAN2 || op === EXPR_POW) return [row[1], row[2]];
-  if (op === EXPR_LOG) return row[2] < 0 ? [row[1]] : [row[1], row[2]];
-  if (op === EXPR_CLAMP) return [row[2], row[3], row[4]];
-  if (op === EXPR_MIN || op === EXPR_MAX || op === EXPR_SUM || op === EXPR_HYPOT) {
-    const out: number[] = [];
-    for (let k = 0; k < row[1]; k++) out.push(row[2 + k]);
-    return out;
-  }
-  return [row[1]];
+  if (op === EXPR_SCALE || (op === EXPR_LOG && row[2] < 0)) return 2;
+  return row.length;
+}
+
+function argIds(row: readonly number[]): number[] {
+  return row[0] === EXPR_LEAF ? [] : row.slice(argStart(row[0]), argEnd(row));
 }
 
 function callText(name: string, ids: number[]): string {
@@ -144,15 +143,31 @@ export function exprHasCq(id: number): boolean {
   return false;
 }
 
-/** Does the expression use the lh unit anywhere in it? A caller that can resolve the used line
- *  height — grid track sizes, which keep their units until layout — asks this before handing
- *  `evalExpr` one, so an expression that has no lh leaf never pays for the resolution. */
+/** Does the expression use the lh unit anywhere in it? */
 export function exprHasLh(id: number): boolean {
   const row = exprRows.row(id);
   if (row === null) return false;
   if (row[0] === EXPR_LEAF) return row[2] === P.U_LH;
   for (const id of argIds(row)) if (exprHasLh(id)) return true;
   return false;
+}
+
+/** Replaces lh leaves with absolute lengths without evaluating the rest of the expression. */
+export function resolveExprLh(id: number, lh: number): number {
+  const row = exprRows.row(id);
+  if (row === null) return id;
+  if (row[0] === EXPR_LEAF) {
+    return row[2] === P.U_LH ? exprRows.register([EXPR_LEAF, row[1] * lh, P.U_PX]) : id;
+  }
+  let computed: number[] | null = null;
+  const end = argEnd(row);
+  for (let i = argStart(row[0]); i < end; i++) {
+    const arg = resolveExprLh(row[i], lh);
+    if (arg === row[i]) continue;
+    if (computed === null) computed = row.slice();
+    computed[i] = arg;
+  }
+  return computed === null ? id : exprRows.register(computed);
 }
 
 /** Evaluates the expression with that id: px, or NaN when its base is indefinite. An em leaf

@@ -2,13 +2,13 @@
 // belongs to.
 //
 // A value is a row id (U_LIST); each row holds GRID_TRACK_STRIDE numbers per track, the min and
-// max slots of that track's minmax() (see shared/props.ts). The lengths keep their units until
-// layout, which is where em and percentages meet the element and its content box.
+// max slots of that track's minmax() (see shared/props.ts). Style computation resolves lh;
+// layout supplies the percentage base.
 
 import * as P from "../shared/props.ts";
 import type { Node } from "./dom.ts";
 import { cqUnitPx, exprLength, lineHeightPx } from "./style.ts";
-import { exprHasLh } from "../shared/css/length-exprs.ts";
+import { exprHasLh, resolveExprLh } from "../shared/css/length-exprs.ts";
 import { rootFontSize } from "./root-size.ts";
 import { fontMetrics, textWidth } from "./layout/text.ts";
 import { viewport } from "./layout/box-model.ts";
@@ -213,16 +213,36 @@ export function trackList(id: number): Track[] | null {
   return out.length === 0 ? null : out;
 }
 
-/**
- * The line height an lh in a track size is, in px: the computed line height of the element the
- * track belongs to, with `normal` taken from the font's metrics (CSS Values 4 §6.1.1). The stored
- * style value holds neither the font's metrics nor the font size a number multiplies, so it is only
- * a length for a px line height, and it is worked out here rather than in the style pass because a
- * track list keeps its units until layout.
- *
- * A sizing pass asks for it once per element, not once per track: the answer moves only with a
- * style pass, which bumps styleGen, and turning `normal` into a length reads the font.
- */
+/** CSS Grid 1 §§7.2, 7.6: store the computed lh lengths before the track list can be inherited.
+ *  Percentages in the same calculation are still relative to the grid's content box. */
+export function computeTrackListLh(id: number, lh: number): number {
+  if (id < 0) return id;
+  const row = id >= RUNTIME_BASE ? gridTracks.extras.get(id) : gridTracks.rows[id];
+  if (row === undefined) return id;
+  const stride = P.GRID_TRACK_STRIDE;
+  let computed: number[] | null = null;
+  for (let i = 0; i + stride <= row.length; i += stride) {
+    const kind = row[i];
+    if (kind === P.GT_NAMES) {
+      i += Math.ceil(row[i + 1] / P.GT_NAMES_PER_BLOCK) * stride;
+      continue;
+    }
+    // Skip the marker itself, not the track blocks it repeats.
+    if (kind === P.GT_AUTO_FILL || kind === P.GT_AUTO_FIT) continue;
+    for (let slot = i + 1; slot <= i + 8; slot += 7) {
+      const unit = row[slot + 1];
+      const value = row[slot];
+      const next = unit === P.U_LH ? value * lh : unit === P.U_EXPR ? resolveExprLh(value, lh) : value;
+      if (unit !== P.U_LH && next === value) continue;
+      if (computed === null) computed = row.slice();
+      computed[slot] = next;
+      if (unit === P.U_LH) computed[slot + 1] = P.U_PX;
+    }
+  }
+  return computed === null ? id : registerTrackList(computed);
+}
+
+// A keyframe can supply a track list after the cascade's lengths were computed.
 function trackLineHeight(el: Node): number {
   if (el.lhGen === el.styleGen) return el.lhUsed;
   el.lhGen = el.styleGen;

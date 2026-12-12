@@ -1,7 +1,7 @@
 // The lh unit in grid track sizes: it is the computed line height of the element the track belongs
 // to, with `normal` converted to an absolute length from the font's metrics (CSS Values 4
-// §6.1.1). A track list keeps its units until layout, so the resolution happens there, not in the
-// style pass that turns other lh values into px.
+// §6.1.1). Grid track lengths compute to absolute lengths while percentages stay relative
+// (CSS Grid 1 §7.2), so an inherited track does not use the child's line height.
 //   npm test
 
 import { spawnSync } from "node:child_process";
@@ -40,6 +40,9 @@ body { margin: 0; font-family: sans-serif; }
 .n { font-size: 10px; line-height: 1.5; grid-template-columns: minmax(calc(1lh + 5px), 0px); }
 /* I: the same bound under a normal line height, which only the font knows */
 .o { font-size: 20px; line-height: normal; grid-template-columns: minmax(calc(1lh + 5px), 0px); }
+.track-parent { line-height: 20px; width: 200px;
+  grid-template-columns: [start] minmax(calc(1lh + 5px), 0px) 1lh minmax(calc(1lh + 10%), 0px) [end]; }
+.track-child { line-height: 40px; width: 100px; grid-template-columns: inherit; }
 </style></head><body>
 <div class="g a" id="a"><div style="background: #ff0000"></div><div style="background: #00c000"></div></div>
 <div class="g b" id="b"><div style="background: #0000ff"></div><div style="background: #0000a0"></div></div>
@@ -50,6 +53,9 @@ body { margin: 0; font-family: sans-serif; }
 <div class="f" id="f">x</div>
 <div class="g n" id="n"><div style="background: #400040"></div></div>
 <div class="g o" id="o"><div style="background: #004040"></div></div>
+<div class="track-parent" id="track-parent"><div class="g track-child" id="track-child">
+  <div></div><div></div><div></div>
+</div></div>
 <script>
 window.addEventListener("load", () => {
   const el = (id) => document.getElementById(id);
@@ -66,6 +72,11 @@ window.addEventListener("load", () => {
   console.log("minmax " + round(kid("m", 0).width));
   console.log("calc number " + round(kid("n", 0).width));
   console.log("calc normal " + round(kid("o", 0).width));
+  const trackWidths = () => round(kid("track-child", 0).width) + " " +
+    round(kid("track-child", 1).width) + " " + round(kid("track-child", 2).width);
+  console.log("inherited tracks " + trackWidths());
+  el("track-parent").style.lineHeight = "30px";
+  console.log("restyled tracks " + trackWidths());
 });
 </script>
 </body></html>`;
@@ -143,6 +154,14 @@ const at = (x: number, y: number): string => {
   const [o1 = -1] = nums("calc normal");
   check("calc(1lh + 5px) of line-height: normal adds 5px to the line",
     o1 > 0 && Math.abs(o1 - (line + 5)) <= 1, `got ${o1} for a ${line}px line`);
+
+const [calcTrack = -1, bareTrack = -1, percentTrack = -1] = nums("inherited tracks");
+check("inherited columns resolve bare and calculated lh against the parent",
+  calcTrack === 25 && bareTrack === 20, `got ${calcTrack}px and ${bareTrack}px`);
+check("an inherited calculation resolves its percentage against the child's 100px grid",
+  percentTrack === 30, `got ${percentTrack}px`);
+check("changing the parent's line height recomputes the inherited columns",
+  nums("restyled tracks").join(" ") === "35 30 40", `got ${nums("restyled tracks").join(" ")}`);
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);
