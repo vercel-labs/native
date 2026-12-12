@@ -18,6 +18,15 @@ description: "Web platform features that Native SDK does not implement."
 - A counter style's `speak-as` descriptor and the `additive-symbols`/`symbols` forms of scripts beyond the predefined sets above are not supported.
 - `background-clip: text` is not supported.
 
+## Files and downloads
+
+- There are no native file pickers yet: `<input type="file">`, `showOpenFilePicker()`,
+  `showSaveFilePicker()` and `showDirectoryPicker()` are not implemented, and the File System
+  Access handle API is not available. A `File` a page builds itself (`new File(...)`) works, and a
+  file dropped on the window is a real `File`.
+- `<a download>` does not open a Save dialog or write a file yet.
+- Until they are, write user files with `node:fs/promises` (see [Web and Node in one app](/guides/web-and-node)).
+
 ## Canvas
 
 `drawImage`, `toDataURL`, `createPattern`, canvas shadows, `drop-shadow()` filters and `isPointInPath` are not supported.
