@@ -10,14 +10,21 @@
 // box, and how a colour hint bends the mix between two stops.
 
 import * as P from "../shared/props.ts";
-import { interpolateColor } from "../shared/css/colors.ts";
+import { interpolateColor, interpolateWide, packWide, wideOfPacked } from "../shared/css/colors.ts";
 import { evalExpr } from "../shared/css/length-exprs.ts";
 import { hostBackingScale, hostLinearGradient, hostRadialGradient, hostConicGradient } from "./host.ts";
 import { viewport } from "./viewport.ts";
 import { rootFontSize } from "./root-size.ts";
 
-/** One colour stop: a packed colour, and its position (`u` is U_NONE when it has none). */
-interface Stop { color: number; v: number; u: number }
+/**
+ * One colour stop: a packed colour, and its position (`u` is U_NONE when it has none). `wide` is a
+ * colour outside sRGB's exact coordinates (see wideColor in shared/css/colors.ts), empty for any
+ * other colour.
+ */
+interface Stop { color: number; v: number; u: number; wide: number[] }
+
+/** A colour as the stop lists below carry it: packed sRGB, and exact coordinates when it has them. */
+interface Mixed { c: number; w: number[] }
 
 interface Length { v: number; u: number }
 interface Centre { v: number; u: number; edge: number }
@@ -53,14 +60,18 @@ const cache: Map<string, Gradient | null> = new Map();
 
 /**
  * One stop field: `<colour>:<value>:<unit>`, the value empty when it has no position, the colour
- * `c` for currentColor; or `h:<value>:<unit>` for a colour hint.
+ * `c` for currentColor, a packed colour, or a packed colour followed by `/r/g/b/alpha`, the exact
+ * coordinates of one outside sRGB; or `h:<value>:<unit>` for a colour hint.
  */
 function stopOf(field: string): Stop {
   const s = field.split(":");
-  if (s[0] === "h") return { color: HINT, v: Number(s[1]), u: Number(s[2]) };
-  const color = s[0] === "c" ? CURRENT : Number(s[0]);
+  if (s[0] === "h") return { color: HINT, v: Number(s[1]), u: Number(s[2]), wide: [] };
+  const parts = s[0].split("/");
+  const color = parts[0] === "c" ? CURRENT : Number(parts[0]);
+  const wide: number[] = [];
+  if (parts.length === 5) for (let i = 1; i < 5; i++) wide.push(Number(parts[i]));
   const u = Number(s[2]);
-  return { color, v: s[1] === "" ? 0 : Number(s[1]), u: s[1] === "" ? P.U_NONE : u };
+  return { color, v: s[1] === "" ? 0 : Number(s[1]), u: s[1] === "" ? P.U_NONE : u, wide };
 }
 
 function lengthOf(field: string): Length {
@@ -212,9 +223,23 @@ function spreadEqual(pos: number[]): void {
   }
 }
 
-/** One colour, interpolated towards another in the gradient's space, as CSS mixes them. */
-function mix(c0: number, c1: number, t: number, space: number, hue: number): number {
-  return interpolateColor(c0, c1, t, space, hue);
+/**
+ * One colour, interpolated towards another in the gradient's space, as CSS mixes them. Two sRGB
+ * colours mix as packed colours; when either side is outside sRGB the mix starts from the exact
+ * coordinates and stays unclipped, and only its packed form is mapped into sRGB (CSS Color 4
+ * section 12, CSS Images 4 section 3.1.1).
+ */
+function mix(c0: Mixed, c1: Mixed, t: number, space: number, hue: number): Mixed {
+  if (c0.w.length === 0 && c1.w.length === 0) return { c: interpolateColor(c0.c, c1.c, t, space, hue), w: [] };
+  const w = interpolateWide(c0.w.length === 0 ? wideOfPacked(c0.c) : c0.w, c1.w.length === 0 ? wideOfPacked(c1.c) : c1.w, t, space, hue);
+  return { c: packWide(w), w };
+}
+
+/** Whether two colours are the same, so the segment between them is flat. */
+function sameColor(a: Mixed, b: Mixed): boolean {
+  if (a.c !== b.c || a.w.length !== b.w.length) return false;
+  for (let i = 0; i < a.w.length; i++) if (a.w[i] !== b.w[i]) return false;
+  return true;
 }
 
 // The host keeps this many stops (host/macos.m MAX_STOPS, and eight fewer here so the string
@@ -225,7 +250,7 @@ const MAX_STOPS = 4088;
 const SEGMENT_STEPS = 12;
 
 /** The colour a stop list shows at `x` (0..1), mixed in the gradient's space. */
-function colorAt(colors: number[], pos: number[], x: number, space: number, hue: number): number {
+function colorAt(colors: Mixed[], pos: number[], x: number, space: number, hue: number): Mixed {
   const n = pos.length;
   if (x <= pos[0]) return colors[0];
   if (x >= pos[n - 1]) return colors[n - 1];
@@ -241,7 +266,7 @@ function colorAt(colors: number[], pos: number[], x: number, space: number, hue:
  * to after the end, clipped to 0..1. A period too short for the host's stop budget (a few pixels
  * at most) fades into its average colour instead.
  */
-function repeatStops(colors: number[], pos: number[], space: number, hue: number): { colors: number[]; pos: number[] } {
+function repeatStops(colors: Mixed[], pos: number[], space: number, hue: number): { colors: Mixed[]; pos: number[] } {
   const n = pos.length;
   const first = pos[0], last = pos[n - 1];
   const period = last - first;
@@ -253,7 +278,7 @@ function repeatStops(colors: number[], pos: number[], space: number, hue: number
     let ar = 0, ag = 0, ab = 0, aa = 0;
     const samples = 24;
     for (let s = 0; s < samples; s++) {
-      const c = colorAt(colors, pos, first + (period * (s + 0.5)) / samples, space, hue);
+      const c = colorAt(colors, pos, first + (period * (s + 0.5)) / samples, space, hue).c;
       const a = (c & 255) / 255;
       ar += ((c >>> 24) & 255) * a;
       ag += ((c >>> 16) & 255) * a;
@@ -266,14 +291,14 @@ function repeatStops(colors: number[], pos: number[], space: number, hue: number
       avg = ((Math.round(ar / aa) << 24) | (Math.round(ag / aa) << 16) |
              (Math.round(ab / aa) << 8) | Math.round(a * 255)) >>> 0;
     }
-    return { colors: [avg, avg], pos: [0, 1] };
+    return { colors: [{ c: avg, w: [] }, { c: avg, w: [] }], pos: [0, 1] };
   }
   // Where the line starts and ends inside the pattern, which wraps around the period.
-  const at = (x: number): number => {
+  const at = (x: number): Mixed => {
     const t = first + ((x - first) % period + period) % period;
     return colorAt(colors, pos, t, space, hue);
   };
-  const outC: number[] = [at(0)];
+  const outC: Mixed[] = [at(0)];
   const outP: number[] = [0];
   for (let k = k0; k <= k1; k++) {
     for (let i = 0; i < n; i++) {
@@ -299,13 +324,13 @@ function repeatStops(colors: number[], pos: number[], space: number, hue: number
  * segment the mix is t^(log .5 / log h), so the hint's position is where the two stops are half
  * mixed and the mix is otherwise lopsided towards the nearer one.
  */
-function hintedStops(colors: number[], pos: number[], hints: number[], steps: number, space: number,
-  hue: number): { colors: number[]; pos: number[] } {
-  const outC: number[] = [colors[0]];
+function hintedStops(colors: Mixed[], pos: number[], hints: number[], steps: number, space: number,
+  hue: number): { colors: Mixed[]; pos: number[] } {
+  const outC: Mixed[] = [colors[0]];
   const outP: number[] = [pos[0]];
   for (let i = 0; i + 1 < colors.length; i++) {
     const c0 = colors[i], c1 = colors[i + 1], f0 = pos[i], f1 = pos[i + 1], h = hints[i];
-    if (Number.isNaN(h) || !(f1 > f0) || c0 === c1) {
+    if (Number.isNaN(h) || !(f1 > f0) || sameColor(c0, c1)) {
       outC.push(c1);
       outP.push(f1);
       continue;
@@ -334,17 +359,20 @@ function stopsText(g: Gradient, len: number, fontSize: number, basis: Basis, cur
   // A see-through stop contributes nothing to a premultiplied mix, so its own colour is what
   // matters only if it is interpolated straight, as CoreGraphics does: give it the colour of a
   // neighbour that can be seen, and the faint end of the ramp stays the right hue.
-  let colors: number[] = [];
-  for (let i = 0; i < n; i++) colors.push(fixed.colors[i].color === CURRENT ? currentColor : fixed.colors[i].color);
+  let colors: Mixed[] = [];
   for (let i = 0; i < n; i++) {
-    if ((colors[i] & 255) !== 0) continue;
+    const st = fixed.colors[i];
+    colors.push(st.color === CURRENT ? { c: currentColor, w: [] } : { c: st.color, w: st.wide });
+  }
+  for (let i = 0; i < n; i++) {
+    if ((colors[i].c & 255) !== 0) continue;
     let j = i - 1;
-    while (j >= 0 && (colors[j] & 255) === 0) j--;
+    while (j >= 0 && (colors[j].c & 255) === 0) j--;
     if (j < 0) {
       j = i + 1;
-      while (j < n && (colors[j] & 255) === 0) j++;
+      while (j < n && (colors[j].c & 255) === 0) j++;
     }
-    if (j >= 0 && j < n) colors[i] = (colors[j] & 0xFFFFFF00) >>> 0;
+    if (j >= 0 && j < n) colors[i] = { c: (colors[j].c & 0xFFFFFF00) >>> 0, w: [] };
   }
   // A colour hint bends the mix inside its segment; sampling the curve here leaves the rest of the
   // list — tiling, and the host's own steps — plain linear mixes.
@@ -361,8 +389,7 @@ function stopsText(g: Gradient, len: number, fontSize: number, basis: Basis, cur
   }
   if (g.repeat !== 0) {
     const tiled = repeatStops(colors, pos, g.space, g.hue);
-    for (let i = 0; i < tiled.colors.length; i++) colors[i] = tiled.colors[i];
-    colors.length = tiled.colors.length;
+    colors = tiled.colors;
     pos = tiled.pos;
     n = colors.length;
   }
@@ -382,17 +409,17 @@ function stopsText(g: Gradient, len: number, fontSize: number, basis: Basis, cur
     count++;
   };
   for (let i = 0; i < n; i++) {
-    add(colors[i], pos[i]);
+    add(colors[i].c, pos[i]);
     if (i + 1 >= n || count >= MAX_STOPS - SEGMENT_STEPS) continue;
     const c0 = colors[i], c1 = colors[i + 1];
     const f0 = pos[i], f1 = pos[i + 1];
-    if (c0 === c1 || !(f1 > f0)) continue;
+    if (sameColor(c0, c1) || !(f1 > f0)) continue;
     const segPx = (f1 - f0) * pxLen;
     let steps = segPx < SEGMENT_STEPS ? Math.max(2, Math.round(segPx)) : SEGMENT_STEPS;
     steps = Math.min(steps, MAX_STOPS - count);
     for (let s = 1; s < steps; s++) {
       const t = s / steps;
-      add(mix(c0, c1, t, g.space, g.hue), f0 + (f1 - f0) * t);
+      add(mix(c0, c1, t, g.space, g.hue).c, f0 + (f1 - f0) * t);
     }
   }
   return text;
