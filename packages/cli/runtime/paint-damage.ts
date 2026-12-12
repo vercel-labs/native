@@ -319,6 +319,13 @@ function addFollowingSiblingDamage(node: Node, rects: number[][]): void {
   let parent: Node | null = node.parentElement;
   while (parent !== null) {
     if (hasFollowingInFlow(parent, child)) {
+      // Boxes after this one move only when its own ink moved them: a box whose subtree ink is
+      // where the last full paint left it cannot have pushed anything, however its content
+      // moved inside it (a button moving across a sticky header's row, say).
+      const before = lastInk.get(child);
+      const now = child === node ? null : subtreeInk(child);
+      if (before !== undefined && before !== null && now !== null &&
+        before[0] === now[0] && before[1] === now[1] && before[2] === now[2] && before[3] === now[3]) return;
       const box = paintBoundsOf(parent);
       if (box !== null) rects.push(box);
       return;
