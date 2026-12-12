@@ -5,9 +5,10 @@
 //   npm test
 
 import { transformProperty } from "../shared/css/properties/transform.ts";
-import { splitValue } from "../shared/css/fonts.ts";
+import { fontShorthand, splitValue } from "../shared/css/fonts.ts";
 import { listMatrix4, transformRows } from "../shared/css/transforms.ts";
-import type { Decl } from "../shared/css/types.ts";
+import * as P from "../shared/props.ts";
+import type { Decl, FontContext } from "../shared/css/types.ts";
 
 let failed = 0;
 function check(name: string, ok: boolean, detail = ""): void {
@@ -48,6 +49,12 @@ const splitCases: [string, string][] = [
   ["calc(100% - 10px)", '["calc(100% - 10px)"]'],
   ["calc(100% - 10px)0", '["calc(100% - 10px)","0"]'],
   ["min(100%,20rem)0", '["min(100%,20rem)","0"]'],
+  // The "%" ends a token only where a number's "%" meets a number. The font shorthand writes its
+  // size and line-height as one component, and a string is a token of its own however it spells a
+  // "%" (CSS Syntax 3 4.3.5), so neither of these takes a split.
+  ["80%/1.2 Arial", '["80%/1.2","Arial"]'],
+  ["12px \"ACME%Sans\"", '["12px","\\"ACME%Sans\\""]'],
+  ["12px \"ACME 100%20\"", '["12px","\\"ACME 100%20\\""]'],
 ];
 for (const [value, want] of splitCases) check(`splitValue: ${value}`, split(value) === want, split(value));
 
@@ -91,6 +98,29 @@ check("a minified percentage scale is refused as the spaced one is",
   typeof scalePercent.err === "string" && scalePercent.m === null &&
   typeof scalePercentSpaced.err === "string" && scalePercentSpaced.m === null,
   `${String(scalePercent.err)} ${JSON.stringify(scalePercent.m)} vs ${String(scalePercentSpaced.err)}`);
+
+// A font shorthand writes its size and line-height as one component, so a "%" size keeps the
+// line-height the value gives it: "80%/1.2" is size 80% and line-height 1.2. A split at the "%"
+// left the line-height as "normal" and the family as "/1.2 Arial".
+const shorthand: Decl[] = [];
+const shorthandErr = fontShorthand("80%/1.2 Arial", shorthand);
+const lineHeight = shorthand.find((d) => d.p === P.P_LINE_HEIGHT);
+check("font: 80%/1.2 Arial keeps its line-height",
+  shorthandErr === null && lineHeight !== undefined && near(lineHeight.v, 1.2) && lineHeight.u === P.U_NONE,
+  `${String(shorthandErr)} ${JSON.stringify(shorthand)}`);
+
+// A quoted family is one name, "%" and all: the shorthand hands it on as written, so "ACME%Sans"
+// doesn't become the different family "ACME% Sans".
+const names: { name: string; quoted: boolean | undefined }[] = [];
+const fonts = {
+  family(name: string, quoted?: boolean): number { names.push({ name, quoted }); return 7; },
+  available: (): boolean => true,
+} as unknown as FontContext;
+const quoted: Decl[] = [];
+const quotedErr = fontShorthand('12px "ACME%Sans", serif', quoted, fonts);
+check("font: 12px \"ACME%Sans\", serif keeps the family's name",
+  quotedErr === null && names.length === 2 && names[0].name === "acme%sans" && names[0].quoted === true,
+  `${String(quotedErr)} ${JSON.stringify(names)}`);
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

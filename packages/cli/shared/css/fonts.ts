@@ -201,15 +201,47 @@ export function fontShorthand(value: string, out: Decl[], fonts?: FontContext): 
   return null;
 }
 
+/** Is this character a digit? */
+function isDigit(ch: string | undefined): boolean {
+  return ch !== undefined && ch >= "0" && ch <= "9";
+}
+
+/** Does a number begin at this character (CSS Syntax 3 4.3.2: an optional sign, then digits)? */
+function numberStarts(chars: readonly string[], at: number): boolean {
+  const ch = chars[at];
+  if (isDigit(ch)) return true;
+  return (ch === "+" || ch === "-" || ch === ".") && isDigit(chars[at + 1]);
+}
+
+/**
+ * Splits a value on whitespace outside parentheses and strings: "1px solid rgb(0, 0, 0)". A
+ * function token ends at its closing parenthesis even when the next token touches it: Tailwind's
+ * ring shadow writes "calc(1px + var(--ring))#color", and the calc and the color are two tokens.
+ *
+ * A percentage token ends at its "%" the same way (CSS Syntax 3 4.3.3), so the minified
+ * "translate:100%0" is the two components 100% and 0 rather than one token. That end belongs to a
+ * number's "%" and needs a number to begin after it: a value with neither, such as the font
+ * shorthand's "80%/1.2", keeps its "%" in the component. Inside a string a "%" is only a character
+ * (4.3.5), so a quoted family like "ACME%Sans" stays one name.
+ */
 export function splitValue(value: string): string[] {
-  // Split on whitespace outside parentheses: "1px solid rgb(0, 0, 0)". A function token ends at
-  // its closing parenthesis even when the next token touches it: Tailwind's ring shadow writes
-  // "calc(1px + var(--ring))#color", and the calc and the color are two tokens. A percentage token
-  // ends at its "%" the same way, because CSS Syntax 3 4.3.3 takes the "%" into that token and the
-  // digits after it begin another: the minified "translate:100%0" is the two components 100% and 0.
   const parts: string[] = [];
-  let depth = 0, cur = "";
-  for (const ch of value.trim()) {
+  const chars = [...value.trim()];
+  let depth = 0, cur = "", quote = "", escaped = false;
+  for (let at = 0; at < chars.length; at++) {
+    const ch = chars[at];
+    if (quote !== "") {
+      cur += ch;
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
     if (ch === "(") {
       depth++;
       cur += ch;
@@ -224,9 +256,8 @@ export function splitValue(value: string): string[] {
       }
       continue;
     }
-    if (ch === "%" && depth === 0 && cur !== "") {
-      cur += ch;
-      parts.push(cur);
+    if (ch === "%" && depth === 0 && /[0-9]$/.test(cur) && numberStarts(chars, at + 1)) {
+      parts.push(cur + ch);
       cur = "";
       continue;
     }
