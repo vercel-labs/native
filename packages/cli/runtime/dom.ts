@@ -35,7 +35,7 @@ import type { Decl, Selector } from "../shared/css/types.ts";
 import type { CanvasRenderingContext2D, ImageData } from "./canvas.ts";
 import type { WebGL2RenderingContext, WebGLContextAttributes } from "./webgl.ts";
 import { canvasFeatures, webglFeatures } from "./features.ts";
-import { StyleDeclaration, getComputedStyle, styleView } from "./cssom.ts";
+import { StyleDeclaration, styleView } from "./cssom.ts";
 import type { CSSStyleDeclaration } from "./cssom.ts";
 import { hostFileRead, hostSetTitle, hostVideoCanPlay, hostWindowFullscreen, hostWindowFullscreenState } from "./host.ts";
 import { queryEditCommandState, runEditCommand, supportsEditCommand } from "./editing.ts";
@@ -57,8 +57,7 @@ import { pointHitsHook } from "./point-hook.ts";
 import { flushLayoutHook } from "./layout-flush-hook.ts";
 import { cancelSmoothScrollHook, smoothScrollHook } from "./smooth-hook.ts";
 import { snapScrollPositionHook } from "./snap-hook.ts";
-import { svgComputedTextLengthHook, svgNumberOfCharsHook } from "./svg-text-length-hook.ts";
-import { Animation, KeyframeEffect, KeyframeRun, cancelTransitionOnDetach, elementAnimations, startScriptRun } from "./animation.ts";
+import { Animation, KeyframeEffect, KeyframeRun, cancelTransitionOnDetach, elementAnimations, now as animationNow, startScriptRun } from "./animation.ts";
 export { KeyframeEffect };
 export type { ComputedEffectTiming, EffectTiming, KeyframeAnimationOptions } from "./animation.ts";
 import type { KeyframeAnimationOptions } from "./animation.ts";
@@ -4779,12 +4778,6 @@ function makeFocusGroupList(el: Element): FocusGroupTokenList {
   return list;
 }
 
-/** The namespace an SVG element carries. */
-const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
-
-
-
-
 /** Whether a box is rendered: nothing above it, or on it, says display: none or hides its
  *  contents with content-visibility. A picker can't open for a field the page doesn't draw. */
 function isBeingRendered(el: Element): boolean {
@@ -4846,26 +4839,6 @@ export class Element extends Node {
     if (this.localName !== "path") return new DOMPoint(0, 0);
     const p = pathPointAtLength(this.getAttribute("d") ?? "", Number(distance));
     return new DOMPoint(p.x, p.y);
-  }
-
-  /** The advance width of an SVG <text>'s content in user units, as Chrome's
-   *  `getComputedTextLength()` reports it; another element answers 0. */
-  getComputedTextLength(): number {
-    if (this.namespaceURI !== SVG_NAMESPACE) return 0;
-    // The measurement lays the text out from the computed font, so the style pass has to have run
-    // even when the page asks before its first paint.
-    getComputedStyle(this);
-    return svgComputedTextLengthHook === null ? 0 : svgComputedTextLengthHook(this);
-  }
-
-  /** How many characters an SVG <text>'s content holds, as Chrome's `getNumberOfChars()`
-   *  reports it; another element answers 0. */
-  getNumberOfChars(): number {
-    if (this.namespaceURI !== SVG_NAMESPACE) return 0;
-    // The count follows the computed display of the text and its descendants, so the style pass
-    // has to have run: a visibility change made a moment ago must be reflected here.
-    getComputedStyle(this);
-    return svgNumberOfCharsHook === null ? 0 : svgNumberOfCharsHook(this);
   }
 
   /** An element's listeners are typed by ElementEventMap, as the DOM lib types them. */
@@ -6616,13 +6589,6 @@ function dragsByDefault(el: Element): boolean {
  *  geometry methods live on Element; this names the type a path's ref has, and merges with the
  *  empty interface a framework's global declarations already make for it. */
 export interface SVGPathElement extends HTMLElement {}
-
-/** What SVG text is typed as: the runtime builds it as an ordinary element, and the measurements
- *  (`getComputedTextLength()`, `getNumberOfChars()`) live on Element, next to a path's geometry. */
-export interface SVGTextContentElement extends HTMLElement {}
-export interface SVGTextElement extends SVGTextContentElement {}
-export interface SVGTSpanElement extends SVGTextContentElement {}
-export interface SVGTextPathElement extends SVGTextContentElement {}
 
 export class HTMLElement extends Element {
   get [Symbol.toStringTag](): string { return "HTMLElement"; }
@@ -16570,6 +16536,22 @@ export class Document extends Node {
   /** Whether a command can run now; the editing commands above all can. */
   queryCommandEnabled(command: string): boolean {
     return supportsEditCommand(String(command));
+  }
+
+  /**
+   * The document's timeline: the clock the page's animations run on. `currentTime` is the frame
+   * clock in milliseconds, as Chrome's DocumentTimeline reports it: it starts at 0 and moves with
+   * every frame the page is given. A page reads it in `waitForNextFrame()`-style code to tell one
+   * frame from the next.
+   */
+  private timelineOf: { currentTime: number | null } | null = null;
+  get timeline(): { currentTime: number | null } {
+    let t = this.timelineOf;
+    if (t === null) {
+      t = { get currentTime(): number | null { return animationNow(); } };
+      this.timelineOf = t;
+    }
+    return t;
   }
 
   /** The page is visible unless its window is minimized or hidden by the system. */
