@@ -1,5 +1,7 @@
 // The GPU rasterizer's fallback edge cases:
-// 1. a backdrop filter must decline the GPU frame (it reads the page behind it);
+// 1. a backdrop filter lowers on the GPU against the scene painted behind it, matching the
+//    replay apart from a few counts where the pass samples the real backdrop beyond the box and
+//    the replay repeats the box's edge pixels;
 // 2. a chunk with a translucent fill and text draws both on the GPU — the fill as a quad, the
 //    text through the glyph atlas — with no CoreGraphics span and no draw repeated;
 // 3. text a frame draws from the atlas needs no CoreGraphics raster on any frame;
@@ -101,7 +103,7 @@ function snapshot(exe: string, name: string, gpu: boolean, steps = ""): { image:
 
 const W = 160, H = 100;
 
-// 1. Backdrop filter over a gradient: the GPU scene must decline the frame.
+// 1. Backdrop filter over a gradient: the GPU scene lowers the filtered backdrop in place.
 const BACKDROP_PAGE = `<!doctype html><html><head><meta charset="utf-8">
 <meta name="native-window" content="width=${W}, height=${H}">
 <style>html, body { margin: 0; width: ${W}px; height: ${H}px; background: #ffffff; }
@@ -118,9 +120,13 @@ const BACKDROP_PAGE = `<!doctype html><html><head><meta charset="utf-8">
   const d = diffImages(off.image, on.image);
   console.log(`# backdrop: differing=${d.differing} max=${d.max}/255 at ${d.at}`);
   ok("backdrop: both snapshot", on.image.w > 0 && on.image.h > 0);
-  ok("backdrop: matches the flag-off picture", d.differing === 0,
+  // The filtered backdrop's blur samples the real backdrop past the box where the replay repeats
+  // the box's edge pixels; that edge is the only difference (a handful of counts).
+  ok("backdrop: matches the flag-off picture within the backdrop budget", d.max <= 6,
      `${d.differing} differ, max ${d.max} at ${d.at}`);
-  ok("backdrop: the GPU frame declines", !/gpu_raster:/.test(on.stderr), on.stderr.slice(-500));
+  ok("backdrop: the frame lowers with no fallback",
+     /gpu_raster_scene: fallbacks=0/.test(on.stderr) && !/gpu_raster_cancel/.test(on.stderr),
+     on.stderr.slice(-500));
 }
 
 // 2. A translucent fill with text in one chunk. The scene lowers the fill as a quad and the text
