@@ -68,6 +68,25 @@ export function hasStates(list: readonly string[]): number {
   return s;
 }
 
+function isHexDigit(ch: string): boolean {
+  return (ch >= "0" && ch <= "9") || (ch >= "a" && ch <= "f") || (ch >= "A" && ch <= "F");
+}
+
+/**
+ * Index just past the CSS escape starting at `i` (a backslash), which CSS Syntax 3 §4.3.7 makes a
+ * backslash and 1-6 hex digits followed by one optional whitespace, or a backslash and any other
+ * single character. The whitespace ending a hex escape belongs to it: in "#\30 00" the escape is
+ * "\30 " and the id is "000", so the scanner cannot read that space as a descendant combinator.
+ */
+function skipEscape(s: string, i: number): number {
+  const j = i + 1;
+  if (j >= s.length) return j;
+  let k = j;
+  while (k < s.length && k - j < 6 && isHexDigit(s[k])) k++;
+  if (k > j) return k < s.length && isSpace(s[k]) ? k + 1 : k;
+  return j + 1;
+}
+
 /** Splits on `sep` where it is outside brackets, parentheses and strings. */
 export function splitTopLevel(s: string, sep: string): string[] {
   const out: string[] = [];
@@ -76,7 +95,7 @@ export function splitTopLevel(s: string, sep: string): string[] {
   let start = 0;
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
-    if (ch === "\\") { i++; continue; }
+    if (ch === "\\") { i = skipEscape(s, i) - 1; continue; }
     if (quote !== "") { if (ch === quote) quote = ""; continue; }
     if (ch === '"' || ch === "'") { quote = ch; continue; }
     if (ch === "(" || ch === "[") { depth++; continue; }
@@ -99,7 +118,7 @@ function findCloseOf(s: string, open: number): number {
   let quote = "";
   for (let i = open; i < s.length; i++) {
     const ch = s[i];
-    if (ch === "\\") { i++; continue; }
+    if (ch === "\\") { i = skipEscape(s, i) - 1; continue; }
     if (quote !== "") { if (ch === quote) quote = ""; continue; }
     if (ch === '"' || ch === "'") { quote = ch; continue; }
     if (ch === opener) depth++;
@@ -121,10 +140,8 @@ function readEscape(s: string, i: number): [string, number] {
   if (j >= s.length) return ["�", j];
   const hex = /^[0-9a-fA-F]{1,6}/.exec(s.slice(j));
   if (hex !== null) {
-    j += hex[0].length;
-    if (j < s.length && isSpace(s[j])) j++;
     const code = parseInt(hex[0], 16);
-    return [code === 0 || code > 0x10ffff ? "�" : String.fromCodePoint(code), j];
+    return [code === 0 || code > 0x10ffff ? "�" : String.fromCodePoint(code), skipEscape(s, i)];
   }
   if (s[j] === "\n") return ["", j + 1];
   return [s[j], j + 1];
@@ -1140,7 +1157,14 @@ function splitComplex(text: string): { compounds: string[]; combs: number[] } | 
   };
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
-    if (ch === "\\") { cur += ch; if (i + 1 < text.length) { cur += text[i + 1]; i++; } continue; }
+    if (ch === "\\") {
+      // The whole escape is one unit of the compound: neither its hex digits nor the whitespace
+      // that ends them separates anything, just as the character it names does not.
+      const end = skipEscape(text, i);
+      cur += text.slice(i, end);
+      i = end - 1;
+      continue;
+    }
     if (quote !== "") {
       cur += ch;
       if (ch === quote) quote = "";

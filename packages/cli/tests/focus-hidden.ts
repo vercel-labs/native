@@ -24,6 +24,12 @@ const active = (): string => {
 input.focus();
 log("focused " + input.matches(":focus") + " " + active());
 wrapper.style.display = "none";
+// The focus fixup rule runs before a selector is matched, not only at the end of a frame: the
+// style change alone already makes the match answer for the fixed-up focus.
+log("hidden-now " + input.matches(":focus") + " " + wrapper.matches(":focus-within") + " " + active());
+log("selectors " + (input.matches(".none, :focus") ? "matched" : "unmatched") + " " +
+  (input.closest(":focus") === null ? "no-closest" : "closest") + " " +
+  wrapper.querySelectorAll(":focus").length);
 requestAnimationFrame(() => {
   log("hidden " + input.matches(":focus") + " " + active());
   wrapper.style.display = "block";
@@ -36,6 +42,8 @@ requestAnimationFrame(() => {
 
 const EXPECTED_LOG = [
   "focused true input",
+  "hidden-now false false body",
+  "selectors unmatched no-closest 0",
   "hidden false body",
   "shown true input",
 ];
