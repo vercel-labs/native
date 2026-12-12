@@ -17,14 +17,13 @@ import { borderBottom, borderLeft, borderPx, borderRight, borderTop, clipMargin,
 import { paintSvg } from "./svg.ts";
 import { contentRect, smoothImage } from "./image-fit.ts";
 import { isEmptyCell, isVoidTablePart } from "./layout/table.ts";
-import { paintBackgroundImages, paintCanvasImages, hasBackgroundImage, backgroundClipBox, backgroundClipRadii, boxRect, scrollsWithContents } from "./background.ts";
+import { paintBackgroundImages, paintCanvasImages, hasBackgroundImage, hasTextClip, backgroundClipBox, backgroundClipRadii, boxRect, scrollsWithContents } from "./background.ts";
 import { hasBorderImage, paintBorderImage } from "./border-image.ts";
 import { borderRadii, insetRadii, rounded } from "./radius.ts";
 import type { Radii } from "./radius.ts";
 import { UNCLIPPED, clipGrowth, clipRect, contentOverflowClip, grownRadii, hasClipPath, overflowClipBox, pushClipPath, pushClipRect } from "./clip.ts";
 import { hasMask, pushMask } from "./mask.ts";
-import { canvasColourClipsText, paintBackgroundClipText, paintCanvasBackgroundClipText,
-  paintInlineBackgroundClipText } from "./background-clip-text.ts";
+import { paintBackgroundClipText, paintInlineBackgroundClipText } from "./background-clip-text.ts";
 import { hostFocusRingColor } from "./host.ts";
 import { systemColorValue } from "./system-colors.ts";
 import { registeredHighlights } from "./highlights.ts";
@@ -685,7 +684,7 @@ function overColor(top: number, bottom: number): number {
  * The text-emphasis mark an element's text draws, as the host takes it: the style in the low byte
  * and 1 in the next when the mark goes under the text, and 0 when there is no mark.
  */
-function emphasisSpec(el: Node): number {
+export function emphasisSpec(el: Node): number {
   const style = el.sv[P.P_TEXT_EMPHASIS_STYLE];
   if (style === P.TEXTE_NONE) return 0;
   const pos = el.sv[P.P_TEXT_EMPHASIS_POSITION];
@@ -1221,13 +1220,18 @@ function canvasSource(root: Node): Node | null {
 /** The element painted as the canvas's background, so paintBox doesn't paint it a second time. */
 let canvasEl: Node | null = null;
 
-/** Canvas background colour: the propagated element's, or white when it has none. */
+/**
+ * Canvas background colour: the propagated element's, or white when it has none. A background
+ * that reaches the canvas paints the whole canvas whatever box it names as its clip: CSS
+ * Backgrounds 3, 2.11.2, and Chrome with it, ignore `background-clip` on the propagated
+ * background, so `background-clip: text` on the root still fills the page with its colour.
+ */
 export function canvasColor(root: Node): number {
   // A page painted in the UA's dark colours has a dark canvas behind it, as a browser's dark
   // scheme does, unless its own background covers it.
   const base = (root.state & P.S_SCHEME_DARK) !== 0 ? 0x121212ff : 0xffffffff;
   const el = canvasSource(root);
-  if (el === null || canvasColourClipsText(el)) return base;
+  if (el === null) return base;
   const c = el.sv[P.P_BACKGROUND_COLOR];
   // The canvas sits on the page's white backdrop, so a translucent propagated colour shows the
   // two mixed rather than a see-through canvas.
@@ -1250,17 +1254,30 @@ function decorationStops(e: Node): boolean {
  * decoration draws its lines in its own colour, style and thickness, until a box that stops the
  * propagation. A decoration's `currentColor` is the colour of the element that declared it.
  */
-function decorate(style: Node, x: number, baseline: number, w: number, opacity: number): void {
+function decorate(style: Node, x: number, baseline: number, w: number, opacity: number,
+  stencil = false): void {
   let e: Node | null = style;
   while (e !== null) {
-    if (e.decorDeclared) drawDecoration(e, x, baseline, w, opacity);
+    if (e.decorDeclared) drawDecoration(e, x, baseline, w, opacity, stencil);
     if (decorationStops(e)) break;
     e = e.parentElement;
   }
 }
 
+/**
+ * Draws the decorations one run of text is painted with into the glyph stencil a background
+ * clipped to the text is cut by: a `background-clip: text` background fills the underline,
+ * line-through and overline of the text it clips, as Chrome paints them (they are part of the
+ * element's foreground text). The lines keep the geometry their own style gives them and are
+ * drawn opaque, since the mask reads only the alpha of what it holds.
+ */
+export function paintStencilDecorations(style: Node, x: number, baseline: number, w: number): void {
+  decorate(style, x, baseline, w, 1, true);
+}
+
 /** One element's lines: the underline, overline and line-through its own style names. */
-function drawDecoration(style: Node, x: number, baseline: number, w: number, opacity: number): void {
+function drawDecoration(style: Node, x: number, baseline: number, w: number, opacity: number,
+  stencil = false): void {
   const td = style.sv[P.P_TEXT_DECORATION];
   if (td === P.TD_NONE) return;
   const size = style.sv[P.P_FONT_SIZE];
@@ -1290,7 +1307,7 @@ function drawDecoration(style: Node, x: number, baseline: number, w: number, opa
   else if (tu === P.U_PCT) thickness = (thickness / 100) * size;
   if (thickness <= 0) return;
   const c = style.sv[P.P_TEXT_DECORATION_COLOR];
-  const paint = c < 0 ? withOpacity(style.sv[P.P_COLOR], opacity) : c;
+  const paint = stencil ? 0xffffffff : c < 0 ? withOpacity(style.sv[P.P_COLOR], opacity) : c;
   const kind = style.sv[P.P_TEXT_DECORATION_STYLE];
   if (td & P.TD_UNDERLINE) {
     // `auto` puts the line just below the baseline, clear of the descenders' tops.
@@ -2946,9 +2963,10 @@ function paintBox(el: Node, x: number, y: number, parentOpacity: number, skipBg:
   // between them belongs to the table, so the background is painted once per segment and clipped
   // to it (see layout/table.ts). Anything else paints across its whole box. A table part's
   // background box can differ from its own box: a row group's starts at its first row.
-  if (draw && canvasNode && !voidPart) {
-    paintCanvasBackgroundClipText(el, x, boxY, el.w, boxH, radii, opacity);
-  } else if (draw && !canvasNode && !voidPart && frags.length > 0) {
+  // A background that propagates to the canvas paints the whole canvas (canvasColor above), so
+  // the element whose background became the canvas's paints none of it on its own box, whatever
+  // clip its layers name.
+  if (draw && !canvasNode && !voidPart && frags.length > 0) {
     paintFragmentBoxes(el, frags, x, boxY, opacity, skipBg);
   } else if (draw && !canvasNode && !voidPart) {
     const bb = el.bgbox;
@@ -2974,6 +2992,14 @@ function paintBox(el: Node, x: number, y: number, parentOpacity: number, skipBg:
         const sw = el.bgseg[i + 2];
         const sh = el.bgseg[i + 3];
         hostClipPush(el.serial, P.PK_CLIP_RECT, sx, sy, sw, sh, 0);
+        if (!skipBg && hasTextClip(el)) {
+          // A text-clipped layer on a row, row group or column paints inside the glyphs of the
+          // cells that make up its segments, laid out against the row's own box: the whole
+          // layer stack paints in its order within each segment, which the clip then cuts out.
+          paintBackgroundClipText(el, bgX, bgY, bgW, bgH, radii, opacity, x, boxY);
+          hostClipPop();
+          continue;
+        }
         // The background shows over the whole area of the cell that reaches the row, while the
         // image is laid out against the row's own box: the colour fills the cell.
         if (!skipBg) {
@@ -3014,6 +3040,13 @@ function paintBox(el: Node, x: number, y: number, parentOpacity: number, skipBg:
         const sw = part.bgseg[i + 2];
         const sh = part.bgseg[i + 3];
         hostClipPush(part.serial, P.PK_CLIP_RECT, sx, sy, sw, sh, 0);
+        if (hasTextClip(part)) {
+          // A `<col>` box holds none of the text it covers — its cells do — so its text-clipped
+          // layers have no glyphs to fill and paint nothing, as Chrome's column boxes do.
+          paintBackgroundClipText(part, x + b[0], boxY + b[1], b[2], b[3], SQUARE, opacity, x, boxY);
+          hostClipPop();
+          continue;
+        }
         // A cell that spans the column shows the column's background over its whole area: the
         // colour fills the cell, while the image is still laid out against the column's own box.
         const bg = part.sv[P.P_BACKGROUND_COLOR];

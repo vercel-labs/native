@@ -208,7 +208,8 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   rides along as the element scrolls), the `background` shorthand for colours and images (`background: #0f0 url(x.png) no-repeat right 10px / 20px 30px padding-box`;
   the shorthand resets every background longhand, as it does in a browser), with a background on `<html>`,
   or on `<body>` when the root has neither a colour nor an image, painting the whole canvas but
-  sized and positioned against the root's box,
+  sized and positioned against the root's box (a propagated background ignores `background-clip`, so
+  a `text` clip on the root still fills the page, as Chrome paints it),
   a mask on a box keeping that much of its paint as the mask image's alpha has — `mask-image` (`none`,
   a gradient or a local image file), with `mask-repeat`, `mask-position`, `mask-size`, `mask-origin` and `mask-clip`
   placing and clipping it the way their background counterparts do (a mask sits in the middle of its border box

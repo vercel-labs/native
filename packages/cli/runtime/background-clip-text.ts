@@ -21,14 +21,14 @@ import { Element, FRAG_TEXT, boxKids, document } from "./dom.ts";
 import type { Node } from "./dom.ts";
 import { backgroundClipBox, backgroundClipRadii, bg, boxRect, field, hasTextClip, paintBackgroundImages,
   rowOf, scrollsWithContents } from "./background.ts";
-import { clipsX, clipsY, display, flattenContents, isOutOfFlow, isScroller, propagatesBodyOverflow } from "./layout/box-model.ts";
+import { clipsX, clipsY, display, flattenContents, isScroller, propagatesBodyOverflow } from "./layout/box-model.ts";
 import { noteScrollRepaints } from "./compositor.ts";
 import { fontKey, isRtl, lastLineAlign, lineAlign, lineHeightPx, usedWritingMode } from "./style.ts";
-import { letterSpacingPx, wordSpacingPx, textWidth } from "./layout.ts";
+import { baselineOffset, letterSpacingPx, wordSpacingPx, textWidth } from "./layout.ts";
 import { trailingSeparators, itemTextSpacing } from "./layout/inline.ts";
 import { hostClipPop, hostClipPush, hostClipPushRound, hostFillRect, hostFillRoundRect, hostMaskPop, hostMaskPush, hostMaskSplit, hostStatePop, hostText, hostTransformPush } from "./host.ts";
-import { contentOverflowClip, hasClipPath } from "./clip.ts";
-import { hasMask } from "./mask.ts";
+import { contentOverflowClip } from "./clip.ts";
+import { paintStencilDecorations, emphasisSpec } from "./paint.ts";
 import { borderRadii, rounded } from "./radius.ts";
 import type { Radii } from "./radius.ts";
 
@@ -109,6 +109,9 @@ function paintGlyphStencil(el: Node, x: number, y: number): void {
     const key = fontKey(el);
     const letter = letterSpacingPx(el);
     const word = wordSpacingPx(el);
+    // The emphasis marks are part of the element's foreground text, so a background clipped to
+    // the text fills them too: the host draws them beside the glyphs, in the mask's colour.
+    const emph = emphasisSpec(el);
     let ty = vturn ? (vlr ? -lh : 0) : y + el.contentY;
     if (el.tagName === "BUTTON") ty += Math.max(0, (el.contentH - el.lines.length * lh) / 2);
     for (let i = 0; i < el.lines.length; i++) {
@@ -139,13 +142,16 @@ function paintGlyphStencil(el: Node, x: number, y: number): void {
       if (hang > 0) {
         const cut = line.length - hang;
         const head = line.slice(0, cut);
-        if (cut > 0) hostText(head, tx, ty, lh, size, key, STENCIL, spacing, wordSpacing, 0, 0);
+        if (cut > 0) hostText(head, tx, ty, lh, size, key, STENCIL, spacing, wordSpacing, emph, STENCIL);
         const [sep, chars] = itemTextSpacing(head);
         hostText(line.slice(cut), tx + textWidth(el, head) + sep * extraWord + chars * extraLetter,
-          ty, lh, size, key, STENCIL, spacing, word, 0, 0);
+          ty, lh, size, key, STENCIL, spacing, word, emph, STENCIL);
       } else {
-        hostText(line, tx, ty, lh, size, key, STENCIL, spacing, wordSpacing, 0, 0);
+        hostText(line, tx, ty, lh, size, key, STENCIL, spacing, wordSpacing, emph, STENCIL);
       }
+      // An underline, strikeout or overline is foreground text too: the background fills it where
+      // the decoration is drawn, in the mask's own colour.
+      paintStencilDecorations(el, tx, ty + baselineOffset(el), el.lineWidths[i]);
       // A vertical-rl box stacks its lines from its right edge leftwards, and the turn maps that
       // stacking onto the frame's own y, so the -lr modes step the other way.
       ty += vturn && vlr ? -lh : lh;
@@ -172,7 +178,12 @@ function paintGlyphStencil(el: Node, x: number, y: number): void {
     const lh = lineHeightPx(style);
     const top = bsign > 0 ? dy + el.fragTop[i] : dy - el.fragTop[i] - lh;
     hostText(el.fragText[i], dx + el.fragX[i], top, lh, style.sv[P.P_FONT_SIZE],
-      fontKey(style), STENCIL, letterSpacingPx(style) + extraLetter, wordSpacingPx(style) + extraWord, 0, 0);
+      fontKey(style), STENCIL, letterSpacingPx(style) + extraLetter, wordSpacingPx(style) + extraWord,
+      emphasisSpec(style), STENCIL);
+    // The run's own decorations, and those an inline box around it declared, are its foreground
+    // text as well: they are stencilled where paint.ts draws them on the line.
+    const base = bsign > 0 ? dy + el.lineBaseline[el.fragLine[i]] : dy - el.lineBaseline[el.fragLine[i]];
+    paintStencilDecorations(style, dx + el.fragX[i], base, el.fragW[i]);
   }
   if (vturn) hostStatePop();
   // The boxes below this one paint their text at their own offsets, outside the turn the box's
@@ -181,46 +192,29 @@ function paintGlyphStencil(el: Node, x: number, y: number): void {
 }
 
 /**
- * Whether a descendant box paints through a space of its own — a clip, a mask, a filter, a
- * backdrop filter or a blend — inside which this pass cannot place its glyphs: the space changes
- * which pixels the box's glyphs reach, and the stencil drawn here would ink the ones they miss.
- * A transform is not one of these: it moves the box's paint, but the mask is drawn in this
- * element's own space, so the box's glyphs are stencilled where its layout placed them. Nor is
- * `isolation: isolate`, which groups the box's blending without moving or cutting its glyphs.
- */
-function paintsInOwnSpace(el: Node): boolean {
-  return hasClipPath(el) || hasMask(el) || el.sv[P.P_FILTER] >= 0 ||
-    el.sv[P.P_BACKDROP_FILTER] >= 0 || el.sv[P.P_MIX_BLEND_MODE] !== P.MB_NORMAL;
-}
-
-function pushContentClipRect(serial: number, clip: [number, number, number, number, Radii]): void {
-  const r = clip[4];
-  if (rounded(r)) {
-    hostClipPushRound(serial, P.PK_CLIP_RECT, clip[0], clip[1], clip[2], clip[3],
-      r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
-  } else {
-    hostClipPush(serial, P.PK_CLIP_RECT, clip[0], clip[1], clip[2], clip[3], 0);
-  }
-}
-
-/**
- * The glyphs of the element's in-flow descendants: a background clipped to the text shows inside
+ * The glyphs of the element's descendants: a background clipped to the text shows inside
  * the glyphs of the element's whole subtree, and a descendant keeps its text in its own lines and
- * runs, so each box is stencilled at the offset the paint gives it. A positioned box, which its
- * stacking context paints, and a box that opens a space of its own — where this pass cannot say
- * which pixels its glyphs reach — are left out. A transform moves a box's paint without moving its
- * layout, and the mask is drawn in this element's own space, so a transformed box is stencilled at
- * its layout position. An inline box has no text of its own: its runs are the container's
- * fragments, which the walk above draws. A descendant that clips its own overflow pushes the same
- * content clip paint.ts uses before applying its scroll offset, so clipped glyphs never ink the
- * outer box's mask.
+ * runs, so each box is stencilled at the offset the paint gives it. A fixed box is left out: the
+ * viewport anchors it, so it scrolls with nothing here and Chrome leaves its text out of the
+ * ancestor's mask too. Every other box's glyphs are stencilled — an absolutely positioned box's
+ * layout already states its offset from its parent (see layout/positioned.ts), and a box that
+ * opens a space of its own (a filter, a blend, a clip path, a mask) still shows its transparent
+ * text through Chrome's mask, so neither is cut away here. A transform moves a box's paint
+ * without moving its layout, and the mask is drawn in this element's own space, so a transformed
+ * box is stencilled at its layout position. An inline box has no text of its own: its runs are
+ * the container's fragments, which the walk above draws. A descendant that clips its own
+ * overflow pushes the same content clip paint.ts uses before applying its scroll offset, so
+ * clipped glyphs never ink the outer box's mask; a descendant that scrolls makes its container
+ * repaint, since the mask that holds its glyphs cannot move with a composited scroll.
  */
 function paintDescendantStencil(el: Node, x: number, y: number): void {
   if (el.sv[P.P_CONTENT_VISIBILITY] === P.CV_HIDDEN) return;
   // A `display: contents` box has no box of its own: its children take its place in the flow.
   for (const c of flattenContents(boxKids(el))) {
     if (!(c instanceof Element) || display(c) === P.D_NONE) continue;
-    if (paintsInOwnSpace(c) || isOutOfFlow(c) || display(c) === P.D_INLINE) continue;
+    if (display(c) === P.D_INLINE) continue;
+    if (c.sv[P.P_POSITION] === P.POS_FIXED) continue;
+    if (isScroller(c)) noteScrollRepaints(c);
     const cx = x + c.x;
     const cy = y + c.y;
     const clip = contentOverflowClip(c, cx, cy, borderRadii(c, c.w, c.h));
@@ -230,6 +224,16 @@ function paintDescendantStencil(el: Node, x: number, y: number): void {
     const sy = clipsY(c) && !propagate ? c.scrollY : 0;
     paintGlyphStencil(c, cx - sx, cy - sy);
     if (clip !== null) hostClipPop();
+  }
+}
+
+function pushContentClipRect(serial: number, clip: [number, number, number, number, Radii]): void {
+  const r = clip[4];
+  if (rounded(r)) {
+    hostClipPushRound(serial, P.PK_CLIP_RECT, clip[0], clip[1], clip[2], clip[3],
+      r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+  } else {
+    hostClipPush(serial, P.PK_CLIP_RECT, clip[0], clip[1], clip[2], clip[3], 0);
   }
 }
 
@@ -367,13 +371,16 @@ export function paintInlineBackgroundClipText(container: Node, style: Node, line
  * Paints a box's background when some of its layers are clipped to the text, and returns true:
  * every layer paints in its place in the stack, the text-clipped ones inside the glyphs' mask, so
  * the caller has nothing left to paint. Returns false, painting nothing, when no layer names
- * `text` and the ordinary background path should run instead.
+ * `text` and the ordinary background path should run instead. (x, y, w, h) is the box the layers
+ * paint in; `stencilX` and `stencilY` are where its border box sits, which a table part's
+ * background box may shift away from its own box.
  */
 export function paintBackgroundClipText(el: Node, x: number, y: number, w: number, h: number,
-  radii: Radii, opacity: number): boolean {
+  radii: Radii, opacity: number, stencilX = x, stencilY = y): boolean {
   if (!hasBackgroundClipText(el)) return false;
   const color = el.sv[P.P_BACKGROUND_COLOR];
-  paintLayersInOrder(el, x, y, w, h, radii, opacity, () => paintScrolledGlyphStencil(el, x, y, radii), () => {
+  paintLayersInOrder(el, x, y, w, h, radii, opacity,
+    () => paintScrolledGlyphStencil(el, stencilX, stencilY, radii), () => {
     const cr = backgroundClipBox(el, x, y, w, h);
     const rr = backgroundClipRadii(el, radii);
     // A colour that scrolls with its element's contents fills a strip that reaches past the
@@ -387,27 +394,5 @@ export function paintBackgroundClipText(el: Node, x: number, y: number, w: numbe
       fillRoundRect(cr[0], cr[1], cr[2], cr[3], rr, withOpacity(color, opacity));
     }
   }, (lo, hi) => paintBackgroundImages(el, x, y, w, h, radii, opacity, (l, clip) => l >= lo && l <= hi && clip !== P.BX_TEXT));
-  return true;
-}
-
-/**
- * Whether the colour of the element whose background becomes the canvas's is clipped to its text:
- * then the colour shows only through that element's glyphs and never as the canvas's own fill.
- */
-export function canvasColourClipsText(el: Node): boolean {
-  return alpha(el.sv[P.P_BACKGROUND_COLOR]) > 0 && colourClip(el) === P.BX_TEXT;
-}
-
-/**
- * Paints the text-clipped layers of the element that became the canvas's, inside the element's own
- * glyphs, (x, y, w, h) being its border box. The layers clipped to a box are the canvas's: they
- * and the colour are already painted over the whole canvas, below the root stacking context and
- * so below a negative z-index child too (see paint.ts's paintCanvasImages call), and this pass
- * paints none of them. Returns false, painting nothing, when no layer names `text`.
- */
-export function paintCanvasBackgroundClipText(el: Node, x: number, y: number, w: number, h: number,
-  radii: Radii, opacity: number): boolean {
-  if (!hasBackgroundClipText(el)) return false;
-  paintLayersInOrder(el, x, y, w, h, radii, opacity, () => paintScrolledGlyphStencil(el, x, y, radii), null, null);
   return true;
 }

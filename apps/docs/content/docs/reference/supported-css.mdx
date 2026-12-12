@@ -145,7 +145,8 @@ though it is still only visible inside the element's own box, or `local` to posi
 rides along as the element scrolls), the `background` shorthand for colours and images (`background: #0f0 url(x.png) no-repeat right 10px / 20px 30px padding-box`;
 the shorthand resets every background longhand, as it does in a browser), with a background on `<html>`,
 or on `<body>` when the root has neither a colour nor an image, painting the whole canvas but
-sized and positioned against the root's box.
+sized and positioned against the root's box (a propagated background ignores `background-clip`, so
+a `text` clip on the root still fills the page, as Chrome paints it).
 
 ### Masks and clipping
 

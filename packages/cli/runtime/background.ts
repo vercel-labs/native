@@ -291,13 +291,13 @@ export function paintBackgroundImages(el: Node, x: number, y: number, w: number,
 /**
  * The canvas's background images: those the root (or the body, when the root has none) propagates
  * to it. They are sized and positioned against the root's box, as if the background were the
- * root's own, but painted over the whole canvas rather than clipped to that box.
+ * root's own, but painted over the whole canvas rather than clipped to that box. A propagated
+ * background's `background-clip` does not reach the canvas (see paint.ts's canvasColor), so the
+ * layers clipped to the text paint here over the whole page like the others.
  */
 export function paintCanvasImages(el: Node, root: Node, opacity: number, filter: LayerFilter | null = null): void {
-  // The layers clipped to a box are the canvas's, painted here below the root stacking context
-  // and everything in it; a layer clipped to the text is left out, and the element paints it in
-  // its own glyphs when its box is painted (see background-clip-text.ts).
-  paintLayers(el, root, root.x, root.y, root.w, root.h, SQUARE, opacity, true, filter);
+  paintLayers(el, root, root.x, root.y, root.w, root.h, SQUARE, opacity, true,
+    filter !== null ? filter : () => true);
 }
 
 /**

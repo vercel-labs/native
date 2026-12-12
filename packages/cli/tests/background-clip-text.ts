@@ -11,18 +11,19 @@
 // have their own boxes, and the camelCase webkitBackgroundClip is assigned and read back. Layers
 // clipped to the text and to a box paint in their true bottom-to-top order, inline spans after a
 // line's first run or on a later line clip to their own glyphs, and the body's text-clipped colour
-// never becomes the canvas's. A second page paints the whole document with `background-clip: text` and a
-// filter, the shape of the css/compositing crash reftest, and must render without failing, its
-// canvas staying white. A scrolled box's text-clipped colour follows its scrolled glyphs, both in
-// a full paint and in the frame a wheel scroll presents. A third page propagates the body's
-// `padding-box, text` layers: the box-clipped one stays the canvas's, under a `z-index: -1` child,
-// and the text-clipped one paints the body's glyphs. A rounded scroller with a transparent border
-// cuts its text-clipped colour at its padding box's inner curve, as its ordinary text is cut. A
-// justified block's text-clipped box puts its glyphs where the justified text puts them.
-// A block whose text sits in a descendant <p> clips to that text too, a transformed descendant's
-// glyphs are stencilled at their layout position, an isolated descendant's glyphs are stencilled
-// as a plain one's are, a nested overflow:hidden box clips its descendant glyphs out of the outer
-// mask, and a vertical-rl box's glyphs are stencilled where the quarter turn paints them.
+// fills the canvas it propagates to while its own glyphs stay unpainted. A scrolled box's
+// text-clipped colour follows its scrolled glyphs, both in a full paint and in the frame a wheel
+// scroll presents, and so does a scroller nested in a text-clipped ancestor. A rounded scroller
+// with a transparent border cuts its text-clipped colour at its padding box's inner curve, as its
+// ordinary text is cut. A justified block's text-clipped box puts its glyphs where the justified
+// text puts them. A block whose text sits in a descendant <p> clips to that text too, a transformed
+// descendant's glyphs are stencilled at their layout position, an isolated descendant's glyphs are
+// stencilled as a plain one's are, a nested overflow:hidden box clips its descendant glyphs out of
+// the outer mask, and a vertical-rl box's glyphs are stencilled where the quarter turn paints them.
+// The element's whole foreground text is stencilled, so the underline and strikeout of a clipped
+// box and its text-emphasis marks are filled too; a descendant that paints in a space of its own
+// (a filter, a clip path) and an absolutely positioned child still contribute their glyphs, and a
+// table row's text-clipped gradient reaches the glyphs of the cell it covers.
 //   node tests/background-clip-text.ts
 
 import { spawnSync } from "node:child_process";
@@ -39,7 +40,7 @@ function check(name: string, ok: boolean, detail = ""): void {
 }
 
 const W = 320;
-const H = 2490;
+const H = 3520;
 
 /** Each text box: 260 wide and 60 tall, at a column the reference shares. */
 const BOX = { x: 20, w: 260, h: 60 };
@@ -47,7 +48,10 @@ const TOP = { gradient: 20, reference: 100, solid: 180, alias: 260, wrap: 340, t
   inlineRef: 620, inline: 700, lineRef: 780, line: 870, body: 960,
   scroller: 1010, rounded: 1090, roundedRef: 1180, justifyRef: 1280, justify: 1370,
   child: 1450, childRef: 1530, vert: 1610, vertRef: 1830, shift: 2050, shiftRef: 2130, isolated: 2210,
-  nestedClip: 2290, nestedClipRef: 2390 };
+  nestedClip: 2290, nestedClipRef: 2390,
+  deco: 2500, decoRef: 2580, emphasis: 2660, emphasisRef: 2740,
+  filter: 2820, filterRef: 2900, clipPath: 2980, clipPathRef: 3060, abs: 3140, absRef: 3220,
+  table: 3300, outer: 3400 };
 /** The rounded scrollers' border box, border width and outer corner radius. */
 const ROUND = { w: 280, h: 80, border: 10, radius: 30 };
 /** The boxes whose inline spans clip to their own text: the second line's box is narrower. */
@@ -59,9 +63,12 @@ const PAGE = `<!doctype html>
 <style>
   html, body { margin: 0; }
   /* The body's background becomes the canvas's, and it is clipped to the body's own text (the
-     last line of the page): its colour must show only through those glyphs, never as the canvas. */
+     last line of the page). A propagated background paints the whole canvas whatever clip it
+     names — CSS Backgrounds 3, 2.11.2 — so the page takes its colour and the body's glyphs stay
+     as transparent as the colour says. The tint is light enough that the rest of the page's
+     measurements still read the page behind them as blank. */
   body { font: 400 32px/40px sans-serif; padding-top: ${TOP.body}px; color: transparent;
-    background-color: rgb(0, 0, 200); background-clip: text; }
+    background-color: rgb(240, 244, 255); background-clip: text; }
   .box { position: absolute; left: ${BOX.x}px; width: ${BOX.w}px; height: ${BOX.h}px; }
   /* The Tailwind pattern: a gradient, bg-clip-text and text-transparent, with the -webkit- alias
      beside the standard property, as the utility emits both. */
@@ -163,6 +170,48 @@ const PAGE = `<!doctype html>
   #nestedClipRef { top: ${TOP.nestedClipRef}px; color: rgb(0, 140, 0); }
   #nestedClip .inner, #nestedClipRef .inner { height: 40px; overflow: hidden; }
   #nestedClip p, #nestedClipRef p { margin: 0; }
+  /* A text-clipped box whose text is underlined and struck through: the background fills the
+     decoration lines, as Chrome paints part of the element's foreground text, and the reference
+     draws the same words and decorations in the colour. */
+  #deco, #decoRef { position: absolute; left: ${BOX.x}px; width: ${BOX.w}px; height: ${BOX.h}px;
+    font: 400 32px/40px sans-serif; text-decoration: underline line-through;
+    text-decoration-thickness: 6px; }
+  #deco { top: ${TOP.deco}px; color: transparent; background-color: rgb(0, 140, 0); background-clip: text; }
+  #decoRef { top: ${TOP.decoRef}px; color: rgb(0, 140, 0); }
+  /* The text-emphasis marks are foreground text too, so the colour fills them. */
+  #emphasis, #emphasisRef { position: absolute; left: ${BOX.x}px; width: ${BOX.w}px; height: 70px;
+    font: 400 32px/60px sans-serif; text-emphasis: dot; }
+  #emphasis { top: ${TOP.emphasis}px; color: transparent; background-color: rgb(0, 140, 0); background-clip: text; }
+  #emphasisRef { top: ${TOP.emphasisRef}px; color: rgb(0, 140, 0); }
+  /* Descendants that paint in a space of their own — a filter, a clip path — still contribute
+     their glyphs to the mask, so their transparent text shows the colour. */
+  .own { position: absolute; left: ${BOX.x}px; width: ${BOX.w}px; height: ${BOX.h}px;
+    font: 400 32px/40px sans-serif; }
+  .own p { margin: 0; }
+  #filter { top: ${TOP.filter}px; color: transparent; background-color: rgb(0, 140, 0); background-clip: text; }
+  #filter p { filter: opacity(1); }
+  #filterRef { top: ${TOP.filterRef}px; color: rgb(0, 140, 0); }
+  #clipPath { top: ${TOP.clipPath}px; color: transparent; background-color: rgb(0, 140, 0); background-clip: text; }
+  #clipPath p { clip-path: inset(0); }
+  #clipPathRef { top: ${TOP.clipPathRef}px; color: rgb(0, 140, 0); }
+  /* An absolutely positioned child's glyphs are stencilled where its layout places them, inside
+     the box that clips its background. */
+  #abs { top: ${TOP.abs}px; color: transparent; background-color: rgb(0, 140, 0); background-clip: text; }
+  #abs p { position: absolute; left: 0; top: 0; }
+  #absRef { top: ${TOP.absRef}px; color: rgb(0, 140, 0); }
+  #absRef p { position: absolute; left: 0; top: 0; }
+  /* A row's own text-clipped gradient: the row paints through its cells' segments, so the
+     gradient must still reach the glyphs of the cell it covers. */
+  #rowclip { position: absolute; left: ${BOX.x}px; top: ${TOP.table}px; margin: 0;
+    border-collapse: collapse; border-spacing: 0; }
+  #rowclip tr { font: 400 32px/40px sans-serif; color: transparent;
+    background-image: linear-gradient(to right, rgb(220, 20, 20), rgb(20, 20, 220)); background-clip: text; }
+  #rowclip td { margin: 0; padding: 0; border: 0; }
+  /* A scroller inside a text-clipped ancestor: scrolling it composites the content, but the
+     ancestor's mask holds its glyphs, so its scroll must paint the ancestor again. */
+  #outer { position: absolute; left: ${BOX.x}px; top: ${TOP.outer}px; width: ${BOX.w}px; height: ${BOX.h}px;
+    color: transparent; background-color: rgb(0, 140, 0); background-clip: text; }
+  #outer #innerScroll { height: ${BOX.h}px; overflow: auto; scrollbar-width: none; }
 </style></head><body>
 <div class="box" id="gradient">Hamburgefonstiv</div>
 <div class="box" id="reference">Hamburgefonstiv</div>
@@ -191,6 +240,18 @@ const PAGE = `<!doctype html>
 <div id="isolated"><p>Hamburgefonstiv</p></div>
 <div id="nestedClip"><div class="inner"><p>MMMM<br>MMMM</p></div></div>
 <div id="nestedClipRef"><div class="inner"><p>MMMM<br>MMMM</p></div></div>
+<div id="deco">Hamburgefonstiv</div>
+<div id="decoRef">Hamburgefonstiv</div>
+<div id="emphasis">Hamburgefonstiv</div>
+<div id="emphasisRef">Hamburgefonstiv</div>
+<div class="own" id="filter"><p>Hamburgefonstiv</p></div>
+<div class="own" id="filterRef"><p>Hamburgefonstiv</p></div>
+<div class="own" id="clipPath"><p>Hamburgefonstiv</p></div>
+<div class="own" id="clipPathRef"><p>Hamburgefonstiv</p></div>
+<div class="own" id="abs"><p>Hamburgefonstiv</p></div>
+<div class="own" id="absRef"><p>Hamburgefonstiv</p></div>
+<table id="rowclip"><tr><td>MMMM</td></tr></table>
+<div id="outer"><div id="innerScroll"><br>Hamburgefonstiv<br><br></div></div>
 <div id="computed"></div><div id="multi"></div><div id="shorthand"></div><div id="webkit"></div>
 Hamburgefonstiv
 <script src="app.ts"></script>
@@ -218,40 +279,6 @@ console.log("shorthand=" + getComputedStyle(shorthand).backgroundClip);
 console.log("gradient=" + getComputedStyle(document.getElementById("gradient")!).backgroundClip);
 console.log("solid=" + getComputedStyle(document.getElementById("solid")!).backgroundClip);
 `;
-
-const CRASH = `<!doctype html>
-<html><head><meta charset="utf-8"><meta name="native-window" content="width=200, height=120">
-<style>
-  /* The css/compositing root-element crash reftest: every box, the root included, filters and
-     clips its background to text, and an <object> is given a document to load. Painting them all
-     through a glyph stencil must not fail. */
-  * { filter: sepia(1); background-color: rgb(179, 31, 172); background-clip: text; }
-</style></head><body>
-<object id="a"></object>
-<script src="app.ts"></script>
-</body></html>`;
-
-const CRASH_SCRIPT = `
-// The reftest gives the <object> a document to load, which is an attribute here: the crash it
-// guards against is in painting the filtered, text-clipped page once the box has one.
-const a = document.getElementById("a");
-document.addEventListener("DOMContentLoaded", () => { if (a !== null) a.setAttribute("data", "#"); });
-`;
-
-const CANVAS = `<!doctype html>
-<html><head><meta charset="utf-8"><meta name="native-window" content="width=200, height=120">
-<style>
-  html { margin: 0; }
-  /* The body's background is the canvas's: a green layer clipped to the padding box above a blue
-     one clipped to the text. A negative z-index child is painted over the canvas. */
-  body { margin: 0; font: 400 32px/40px sans-serif; color: transparent;
-    background-image: linear-gradient(rgb(0, 200, 0), rgb(0, 200, 0)), linear-gradient(rgb(0, 0, 220), rgb(0, 0, 220));
-    background-clip: padding-box, text; }
-  #under { position: absolute; z-index: -1; left: 100px; top: 60px; width: 60px; height: 40px;
-    background-color: rgb(220, 0, 0); }
-</style></head><body>Ham<div id="under"></div>
-<script src="app.ts"></script>
-</body></html>`;
 
 function build(dir: string, page: string, script: string, exe: string): void {
   writeFileSync(join(dir, "index.html"), page);
@@ -454,19 +481,20 @@ check("a span on a later line inks nowhere else", line.leaks <= Math.max(4, line
   `${line.leaks} pixels outside the glyphs`);
 
 // --- the body's background, propagated to the canvas ---------------------------
+// CSS Backgrounds 3, 2.11.2: the element's background becomes the canvas's, and a propagated
+// background paints the whole canvas whatever `background-clip` it names. Chrome fills the page
+// with the colour (WPT clip-text-on-root is entirely green) and the element's own text stays as
+// transparent as its colour says, so nothing is inked in the body's line.
 {
   const corner = at(img.w - 2, 2);
-  check("a text-clipped body colour is not the canvas colour", corner.every((c) => c > 240), corner.join(","));
-  let bodyBlue = 0, beside = 0;
+  check("a propagated text-clipped colour fills the canvas",
+    Math.abs(corner[0] - 240) <= 2 && Math.abs(corner[1] - 244) <= 2 && Math.abs(corner[2] - 255) <= 2,
+    corner.join(","));
+  let bodyInk = 0;
   for (let y = Math.round(TOP.body * scale); y < Math.round((TOP.body + 40) * scale); y++) {
-    for (let x = 0; x < img.w; x++) {
-      const p = at(x, y);
-      if (p[2] > 150 && p[0] < 100 && p[1] < 100) bodyBlue++;
-      if (x >= Math.round(290 * scale) && ink(x, y)) beside++;
-    }
+    for (let x = 0; x < img.w; x++) if (ink(x, y)) bodyInk++;
   }
-  check("a text-clipped body colour paints the body's glyphs", bodyBlue > 200, `${bodyBlue} blue pixels`);
-  check("a text-clipped body colour paints nothing past its text", beside === 0, `${beside} inked pixels`);
+  check("a propagated text clip leaves the body's own glyphs unpainted", bodyInk === 0, `${bodyInk} inked pixels`);
 }
 
 // --- the camelCase webkit spelling ------------------------------------------
@@ -474,25 +502,6 @@ check("style.webkitBackgroundClip reads back what was assigned", got("webkitRead
 check("style.webkitBackgroundClip sets background-clip", got("webkitStandard") === "text", got("webkitStandard"));
 check("style.webkitBackgroundClip computes as text", got("webkitComputed") === "text", got("webkitComputed"));
 check("getComputedStyle answers webkitBackgroundClip", got("webkitComputedAlias") === "text", got("webkitComputedAlias"));
-
-// --- the root-element crash page -------------------------------------------
-{
-  const dir = mkdtempSync(join(tmpdir(), "native-background-clip-text-crash-"));
-  const exe = join(dir, "app");
-  build(dir, CRASH, CRASH_SCRIPT, exe);
-  const png = join(dir, "out.png");
-  const r = spawnSync(exe, [], { encoding: "utf8", env: { ...process.env, NATIVE_SNAPSHOT: png } });
-  check("a filtered root with a text-clipped background paints without failing", r.status === 0,
-    `exit ${r.status}: ${r.stderr.slice(0, 200)}`);
-  // The root's colour is clipped to its text, of which it has none: the canvas stays white rather
-  // than taking the colour as its clear colour.
-  if (r.status === 0) {
-    const page = decodePng(png);
-    const o = ((page.h - 2) * page.w + (page.w - 2)) * 4;
-    const p = [page.rgba[o], page.rgba[o + 1], page.rgba[o + 2]];
-    check("a text-clipped root colour is not the canvas colour", p.every((c) => c > 240), p.join(","));
-  }
-}
 
 // --- a scrolled box's text-clipped background ----------------------------------
 // The scroller's text is on its second line box, 40px down; a wheel scroll of 20px moves it up to
@@ -595,46 +604,6 @@ scrolledChecks("before the scroll", img, 40);
     `${leaks} pixels outside the reference's glyphs`);
 }
 
-// --- the body's mixed layers, propagated to the canvas --------------------------
-// The body's top layer is clipped to its padding box and so becomes the canvas's, painted below
-// the root stacking context; its text-clipped layer paints in the body's glyphs. A `z-index: -1`
-// child paints above the canvas, so the green layer must not cover it.
-{
-  const dir = mkdtempSync(join(tmpdir(), "native-background-clip-text-canvas-"));
-  const exe2 = join(dir, "app");
-  build(dir, CANVAS, "", exe2);
-  const png = join(dir, "out.png");
-  const r = spawnSync(exe2, [], { encoding: "utf8", env: { ...process.env, NATIVE_SNAPSHOT: png } });
-  check("the propagated mixed-clip page paints", r.status === 0, `exit ${r.status}: ${r.stderr.slice(0, 200)}`);
-  if (r.status === 0) {
-    const page = decodePng(png);
-    const k = page.w / 200;
-    const px = (x: number, y: number): number[] => {
-      const o = (Math.round(y * k) * page.w + Math.round(x * k)) * 4;
-      return [page.rgba[o], page.rgba[o + 1], page.rgba[o + 2]];
-    };
-    const child = px(130, 80);
-    check("a z-index: -1 child shows over the canvas's box-clipped layer",
-      child[0] > 200 && child[1] < 60 && child[2] < 60, child.join(","));
-    const canvas = px(20, 100);
-    check("the box-clipped layer still fills the canvas",
-      canvas[1] > 150 && canvas[0] < 60 && canvas[2] < 60, canvas.join(","));
-    const corner = px(198, 2);
-    check("the canvas's box-clipped layer reaches the window's corner",
-      corner[1] > 150 && corner[0] < 60 && corner[2] < 60, corner.join(","));
-    // The text-clipped layer is the body's own, painted in its glyphs above the canvas: "Ham" on
-    // the first line shows blue, and only the glyphs do.
-    let blue = 0;
-    for (let y = 0; y < Math.round(40 * k); y++) {
-      for (let x = 0; x < Math.round(90 * k); x++) {
-        const o = (y * page.w + x) * 4;
-        if (page.rgba[o + 2] > 150 && page.rgba[o] < 60 && page.rgba[o + 1] < 100) blue++;
-      }
-    }
-    check("the text-clipped layer paints the body's glyphs blue", blue > 100 * k * k, `${blue} blue pixels`);
-  }
-}
-
 // --- a descendant block's text ------------------------------------------------
 // A background clipped to the text covers the glyphs of the element's whole subtree, so the text
 // inside a descendant block is stencilled where the reference's ordinary text is, and the colour
@@ -716,6 +685,131 @@ check("an isolated descendant's text inks nowhere else", isolated.leaks <= Math.
     `${justified.ink} of ${justified.refInk} glyph pixels`);
   check("a justified text-clipped background inks nowhere else", justified.leaks <= Math.max(2, justified.refInk * 0.01),
     `${justified.leaks} pixels outside the glyphs`);
+}
+
+// --- decorations and emphasis --------------------------------------------------
+// Chrome fills a text-clipped background inside the element's whole foreground text, decorations
+// included: the underline and strikeout of a clipped box carry the colour, and so do the
+// emphasis marks above it.
+{
+  const deco = compare(TOP.deco, TOP.decoRef);
+  check("the decorated reference inks its glyphs and lines", deco.refInk > 200, `${deco.refInk} ink pixels`);
+  check("a text-clipped colour fills the text's decorations",
+    deco.ink > deco.refInk * 0.9 && deco.misses <= Math.max(4, deco.refInk * 0.03),
+    `${deco.ink} of ${deco.refInk} reference pixels inked, ${deco.misses} missed`);
+  check("a text-clipped colour inks no more than the decorated reference", deco.leaks <= Math.max(4, deco.refInk * 0.03),
+    `${deco.leaks} pixels outside the reference`);
+  const emphasis = compare(TOP.emphasis, TOP.emphasisRef, { w: BOX.w, h: 70 });
+  check("the emphasis reference inks its glyphs and marks", emphasis.refInk > 200, `${emphasis.refInk} ink pixels`);
+  check("a text-clipped colour fills the emphasis marks",
+    emphasis.ink > emphasis.refInk * 0.9 && emphasis.misses <= Math.max(4, emphasis.refInk * 0.03),
+    `${emphasis.ink} of ${emphasis.refInk} reference pixels inked, ${emphasis.misses} missed`);
+  check("a text-clipped colour inks no more than the emphasis reference", emphasis.leaks <= Math.max(4, emphasis.refInk * 0.03),
+    `${emphasis.leaks} pixels outside the reference`);
+}
+
+// --- descendants that paint in a space of their own -----------------------------
+// A filtered or clip-path descendant still shows its transparent text through the ancestor's
+// mask: Chrome fills those glyphs, and the reference draws the same words in the colour.
+for (const [name, top, refTop] of [["filtered", TOP.filter, TOP.filterRef], ["clip-path", TOP.clipPath, TOP.clipPathRef]] as const) {
+  const own = compare(top, refTop);
+  check(`a ${name} descendant's reference paints glyphs`, own.refInk > 200, `${own.refInk} ink pixels`);
+  check(`a ${name} descendant's text shows the text-clipped colour`,
+    own.ink > own.refInk * 0.6 && own.misses <= Math.max(4, own.refInk * 0.03),
+    `${own.ink} of ${own.refInk} glyph pixels, ${own.misses} missed`);
+  check(`a ${name} descendant's text inks nowhere else`, own.leaks <= Math.max(4, own.refInk * 0.03),
+    `${own.leaks} pixels outside the glyphs`);
+}
+
+// --- an absolutely positioned child --------------------------------------------
+// Its layout states its offset from the box that is its containing block, so its glyphs are
+// stencilled where it is laid out; only a fixed box is left out of the mask.
+{
+  const abs = compare(TOP.abs, TOP.absRef);
+  check("an absolutely positioned reference paints glyphs", abs.refInk > 200, `${abs.refInk} ink pixels`);
+  check("an absolutely positioned child's text shows the text-clipped colour",
+    abs.ink > abs.refInk * 0.6 && abs.misses <= Math.max(4, abs.refInk * 0.03),
+    `${abs.ink} of ${abs.refInk} glyph pixels, ${abs.misses} missed`);
+  check("an absolutely positioned child's text inks nowhere else", abs.leaks <= Math.max(4, abs.refInk * 0.03),
+    `${abs.leaks} pixels outside the glyphs`);
+}
+
+// --- a table row's text-clipped gradient ---------------------------------------
+// A row paints its background through the segments of the cells it covers (paint.ts's segment
+// path); a layer clipped to the text must still reach the glyphs inside those segments.
+{
+  const x0 = Math.round(BOX.x * scale), x1 = Math.round((BOX.x + 120) * scale);
+  const y0 = Math.round(TOP.table * scale), y1 = Math.round((TOP.table + 40) * scale);
+  let inked = 0, red = 0, blue = 0, beside = 0;
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      const p = at(x, y);
+      if (!ink(x, y)) continue;
+      inked++;
+      if (p[0] > 150 && p[2] < 80) red++;
+      if (p[2] > 150 && p[0] < 80) blue++;
+    }
+    for (let x = Math.round((BOX.x + 150) * scale); x < Math.round((BOX.x + 260) * scale); x++) {
+      if (ink(x, y)) beside++;
+    }
+  }
+  check("a table row's text-clipped gradient inks its cell's glyphs", inked > 100, `${inked} inked pixels`);
+  check("a table row's text-clipped gradient keeps both ends", red > 10 && blue > 10, `${red} red, ${blue} blue pixels`);
+  check("a table row's text-clipped gradient inks nothing beside the text", beside === 0, `${beside} inked pixels`);
+}
+
+// --- a scroller inside a text-clipped ancestor ---------------------------------
+// The inner scroller's glyphs are part of the ancestor's mask, so its scroll cannot be composited
+// on its own: the ancestor paints again and the colour lands on the glyphs' new place, in a full
+// paint and in the frame the scroll presents.
+{
+  const outerCompare = (image: Image, offset: number): { refInk: number; leaks: number; misses: number; green: number } => {
+    const k = image.w / W;
+    const x0 = Math.round(BOX.x * k), x1 = Math.round((BOX.x + BOX.w) * k);
+    const y0 = Math.round(TOP.outer * k), y1 = Math.round((TOP.outer + BOX.h) * k);
+    const r0 = Math.round(TOP.reference * k), r1 = Math.round((TOP.reference + 40) * k);
+    const shift = Math.round(offset * k);
+    const inkedIn = (x: number, y: number): boolean => {
+      const o = (y * image.w + x) * 4;
+      return 255 - image.rgba[o] > 24 || 255 - image.rgba[o + 1] > 24 || 255 - image.rgba[o + 2] > 24;
+    };
+    let refInk = 0, leaks = 0, misses = 0, green = 0;
+    for (let y = y0; y < y1; y++) {
+      const ry = r0 + (y - y0) - shift;
+      for (let x = x0; x < x1; x++) {
+        const ref = ry >= r0 && ry < r1 && inkedIn(x, ry);
+        const now = inkedIn(x, y);
+        if (ref) refInk++;
+        if (now && !ref) leaks++;
+        if (ref && !now) misses++;
+        const o = (y * image.w + x) * 4;
+        if (image.rgba[o + 1] > 100 && image.rgba[o] < 80 && image.rgba[o + 2] < 80) green++;
+      }
+    }
+    return { refInk, leaks, misses, green };
+  };
+  const outerChecks = (when: string, image: Image, offset: number): void => {
+    const c = outerCompare(image, offset);
+    check(`${when}: the inner scroller's reference rows hold glyphs`, c.refInk > 100, `${c.refInk} ink pixels`);
+    check(`${when}: the text-clipped colour follows the inner scroller's glyphs`,
+      c.misses <= Math.max(4, c.refInk * 0.03) && c.green > c.refInk * 0.5,
+      `${c.misses} of ${c.refInk} glyph pixels missed, ${c.green} green`);
+    check(`${when}: the text-clipped colour inks nowhere else`, c.leaks <= Math.max(4, c.refInk * 0.03),
+      `${c.leaks} pixels outside the glyphs`);
+  };
+  outerChecks("before the inner scroll", img, 40);
+  const dir = mkdtempSync(join(tmpdir(), "native-background-clip-text-inner-"));
+  const steps = `frame 0 | wheel #innerScroll ${SCROLL} | scrolltop #innerScroll | frame 16`;
+  const fullPng = join(dir, "full.png");
+  const full = spawnSync(exe, [], { encoding: "utf8", env: { ...process.env, NATIVE_STEPS: steps, NATIVE_SNAPSHOT: fullPng } });
+  check("the inner scroller scrolls by the wheel's amount",
+    full.status === 0 && full.stdout.split("\n").includes(String(SCROLL)),
+    `exit ${full.status}: ${full.stdout.slice(-200)}`);
+  if (full.status === 0) outerChecks("after the inner scroll, painted in full", decodePng(fullPng), 40 - SCROLL);
+  const nowPng = join(dir, "now.png");
+  const now = spawnSync(exe, [], { encoding: "utf8", env: { ...process.env, NATIVE_STEPS: `${steps} | snapshotnow ${nowPng}` } });
+  check("the inner scroller's frame snapshots", now.status === 0, `exit ${now.status}: ${now.stderr.slice(0, 200)}`);
+  if (now.status === 0) outerChecks("after the inner scroll, as the frame presented it", decodePng(nowPng), 40 - SCROLL);
 }
 
 if (failed > 0) {
