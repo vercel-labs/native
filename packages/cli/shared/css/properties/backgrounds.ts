@@ -138,9 +138,22 @@ export function sizeLayer(token: string): number[] | string {
 
 export const BOXES: Record<string, number> = { "border-box": P.BX_BORDER, "padding-box": P.BX_PADDING, "content-box": P.BX_CONTENT };
 
+/**
+ * The boxes background-clip takes: the three background-origin boxes, and `text`, which clips the
+ * layer to the element's own glyphs. Only background-clip accepts `text`; background-origin has no
+ * such box.
+ */
+export const CLIP_BOXES: Record<string, number> = { ...BOXES, "text": P.BX_TEXT };
+
 export function boxLayer(token: string): number | string {
   const b = BOXES[token.trim().toLowerCase()];
   return b === undefined ? `unsupported background box '${token}'` : b;
+}
+
+/** One background-clip layer: a background box, or `text` to paint the layer inside the glyphs. */
+export function clipBoxLayer(token: string): number | string {
+  const b = CLIP_BOXES[token.trim().toLowerCase()];
+  return b === undefined ? `unsupported background clip '${token}'` : b;
 }
 
 /** One background-attachment layer: scroll (the initial value), fixed to the viewport, or local. */
@@ -218,7 +231,7 @@ export function backgroundsProperty(prop: string, value: string, out: Decl[], fo
     case "background-origin":
       return listDecl(prop, P.P_BACKGROUND_ORIGIN, P.BG_ORIGIN, value, fonts, boxLayer, out);
     case "background-clip":
-      return listDecl(prop, P.P_BACKGROUND_CLIP, P.BG_CLIP, value, fonts, boxLayer, out);
+      return listDecl(prop, P.P_BACKGROUND_CLIP, P.BG_CLIP, value, fonts, clipBoxLayer, out);
     case "background-attachment":
       return listDecl(prop, P.P_BACKGROUND_ATTACHMENT, P.BG_ATTACHMENT, value, fonts, attachmentLayer, out);
     default:
@@ -249,6 +262,8 @@ function backgroundShorthand(value: string, out: Decl[], fonts?: FontContext, lo
     let size: number[] = [0, P.U_AUTO, 0, P.U_AUTO];
     const boxes: number[] = [];
     let attachment = P.BA_SCROLL;
+    // `text` names the clip of this layer alone: it has no origin box to position against.
+    let clipText = false;
     const posToks: string[] = [];
     const sizeToks: string[] = [];
     let afterSlash = false;
@@ -280,9 +295,15 @@ function backgroundShorthand(value: string, out: Decl[], fonts?: FontContext, lo
         attachment = a;
         continue;
       }
-      if (BOXES[low] !== undefined) {
-        if (boxes.length === 2) return `unsupported background '${layer}' (more than two boxes)`;
-        boxes.push(BOXES[low]);
+      // A layer names at most two boxes, `text` among them, in any order.
+      if (BOXES[low] !== undefined || low === "text") {
+        if (boxes.length + (clipText ? 1 : 0) === 2) return `unsupported background '${layer}' (more than two boxes)`;
+        if (low === "text") {
+          if (clipText) return `unsupported background '${layer}' (more than one text clip)`;
+          clipText = true;
+        } else {
+          boxes.push(BOXES[low]);
+        }
         continue;
       }
       // "center/cover" without spaces: the size follows the slash within the same token. The
@@ -314,9 +335,10 @@ function backgroundShorthand(value: string, out: Decl[], fonts?: FontContext, lo
     repeats.push(repeat[0], repeat[1]);
     for (const n of pos) positions.push(n);
     for (const n of size) sizes.push(n);
-    // One box sets origin and clip together; two set them in order.
+    // One box sets origin and clip together; two set them in order. `text` is only ever the clip,
+    // so beside one box (`padding-box text`, or `text padding-box`) that box is the origin alone.
     origins.push(boxes.length > 0 ? boxes[0] : P.BX_PADDING);
-    clips.push(boxes.length > 1 ? boxes[1] : (boxes.length > 0 ? boxes[0] : P.BX_BORDER));
+    clips.push(clipText ? P.BX_TEXT : boxes.length > 1 ? boxes[1] : (boxes.length > 0 ? boxes[0] : P.BX_BORDER));
     attachments.push(attachment);
   }
 

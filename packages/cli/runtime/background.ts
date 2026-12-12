@@ -108,7 +108,11 @@ export function gradientTextOf(value: number): string {
 /** The row an element's list-valued property points at, or null for the initial value. */
 export function rowOf(el: Node, p: number, rows: number[][], kind: number): readonly number[] | null {
   if (el.su[p] !== P.U_LIST) return null;
-  const id = el.sv[p];
+  return rowById(el.sv[p], rows, kind);
+}
+
+/** The row a list-valued property's id points at, compiled or registered at run time. */
+function rowById(id: number, rows: number[][], kind: number): readonly number[] | null {
   if (id >= RUNTIME_BASE) {
     const row = extraOf(kind).get(id);
     return row === undefined ? null : row;
@@ -173,7 +177,9 @@ export function boxRect(el: Node, x: number, y: number, w: number, h: number, wh
   // lines, which is what its padding and content boxes sit inside.
   const bl = borderPx(borderLeft(el)), br = borderPx(borderRight(el));
   const bt = borderPx(borderTop(el)), bb = borderPx(borderBottom(el));
-  if (which === P.BX_BORDER) return [x, y, w, h];
+  // A layer clipped to the text is painted inside the glyphs, not in a box: that pass lays it out
+  // over the border box, the area its text is drawn in.
+  if (which === P.BX_BORDER || which === P.BX_TEXT) return [x, y, w, h];
   const px = x + bl, py = y + bt, pw = w - bl - br, ph = h - bt - bb;
   if (which === P.BX_PADDING) return [px, py, pw, ph];
   const pl = el.sv[P.P_PADDING_LEFT], pr = el.sv[P.P_PADDING_RIGHT];
@@ -187,7 +193,7 @@ export function boxRect(el: Node, x: number, y: number, w: number, h: number, wh
  * CSS's corner shaping puts the inner curve inside the outer one.
  */
 export function boxRadii(el: Node, which: number, radii: Radii): Radii {
-  if (!rounded(radii) || which === P.BX_BORDER) return radii;
+  if (!rounded(radii) || which === P.BX_BORDER || which === P.BX_TEXT) return radii;
   return innerRadii(el, radii, which === P.BX_CONTENT);
 }
 
@@ -277,17 +283,35 @@ function inTransform(el: Node): boolean {
  * Paints an element's background images. (x, y, w, h) is its border box; `radius` clips a
  * border-box background to the rounded corner.
  */
-export function paintBackgroundImages(el: Node, x: number, y: number, w: number, h: number, radii: Radii, opacity: number): void {
-  paintLayers(el, el, x, y, w, h, radii, opacity, false);
+export function paintBackgroundImages(el: Node, x: number, y: number, w: number, h: number, radii: Radii, opacity: number,
+  filter: LayerFilter | null = null): void {
+  paintLayers(el, el, x, y, w, h, radii, opacity, false, filter);
 }
 
 /**
  * The canvas's background images: those the root (or the body, when the root has none) propagates
  * to it. They are sized and positioned against the root's box, as if the background were the
- * root's own, but painted over the whole canvas rather than clipped to that box.
+ * root's own, but painted over the whole canvas rather than clipped to that box. A propagated
+ * background's `background-clip` does not reach the canvas (see paint.ts's canvasColor), so the
+ * layers clipped to the text paint here over the whole page like the others.
  */
-export function paintCanvasImages(el: Node, root: Node, opacity: number): void {
-  paintLayers(el, root, root.x, root.y, root.w, root.h, SQUARE, opacity, true);
+export function paintCanvasImages(el: Node, root: Node, opacity: number, filter: LayerFilter | null = null): void {
+  paintLayers(el, root, root.x, root.y, root.w, root.h, SQUARE, opacity, true,
+    filter !== null ? filter : () => true);
+}
+
+/**
+ * Whether any of the element's background layers is clipped to its text. A background with no
+ * image still has its colour's one layer, which takes the first clip.
+ */
+export function hasTextClip(el: Node): boolean {
+  const images = rowOf(el, P.P_BACKGROUND_IMAGE, bg.images, P.BG_IMAGE);
+  const layers = images === null || images.length === 0 ? 1 : images.length;
+  const clips = rowOf(el, P.P_BACKGROUND_CLIP, bg.clips, P.BG_CLIP);
+  for (let layer = 0; layer < layers; layer++) {
+    if (field(clips, layer, 0, 1) === P.BX_TEXT) return true;
+  }
+  return false;
 }
 
 // A tile bigger than this in either direction is drawn only where it shows. A cover fit of a
@@ -342,8 +366,15 @@ function drawLargeTile(el: Node, id: number, x: number, y: number, w: number, h:
     cx, cy, cw, ch, alpha, smooth);
 }
 
+/**
+ * Which layers of a background a paint pass draws. `clip` is the layer's own clip box, so a pass
+ * that paints the text-clipped layers inside the text's mask asks for `clip === BX_TEXT` while the
+ * pass that paints everything else asks for the rest.
+ */
+export type LayerFilter = (layer: number, clip: number) => boolean;
+
 function paintLayers(el: Node, geom: Node, x: number, y: number, w: number, h: number, radii: Radii,
-  opacity: number, canvas: boolean): void {
+  opacity: number, canvas: boolean, filter: LayerFilter | null = null): void {
   const images = rowOf(el, P.P_BACKGROUND_IMAGE, bg.images, P.BG_IMAGE);
   if (images === null || images.length === 0) return;
   const repeats = rowOf(el, P.P_BACKGROUND_REPEAT, bg.repeats, P.BG_REPEAT);
@@ -361,6 +392,10 @@ function paintLayers(el: Node, geom: Node, x: number, y: number, w: number, h: n
   for (let layer = images.length - 1; layer >= 0; layer--) {
     const id = images[layer];
     if (id === -1) continue;
+    // A layer clipped to the text paints inside the element's glyphs, which only the mask pass
+    // asks for (see background-clip-text.ts); an ordinary pass leaves it to that one.
+    const layerClip = field(clips, layer, 0, 1);
+    if (filter !== null ? !filter(layer, layerClip) : layerClip === P.BX_TEXT) continue;
     // A gradient is an image with the positioning area's own size; a file has its own, which an
     // SVG may give on one axis only, or as a ratio without a size.
     const gradient = gradientOf(id);
@@ -372,7 +407,7 @@ function paintLayers(el: Node, geom: Node, x: number, y: number, w: number, h: n
     }
 
     const origin = field(origins, layer, 0, 1);
-    const clip = field(clips, layer, 0, 1);
+    const clip = layerClip;
     // A fixed layer is positioned and sized against the viewport and stays there while the
     // page scrolls, though it is still only visible inside the element's own painting area. An
     // ancestor with a transform gives the layer a new containing block, which a fixed layer
@@ -522,7 +557,7 @@ function paintLayers(el: Node, geom: Node, x: number, y: number, w: number, h: n
 
 const REPEAT_TEXT = ["repeat", "no-repeat", "space", "round"];
 const ATTACHMENT_TEXT = ["scroll", "fixed", "local"];
-const BOX_TEXT = ["border-box", "padding-box", "content-box"];
+const BOX_TEXT = ["border-box", "padding-box", "content-box", "text"];
 
 /** One layer of a background longhand as CSS reads it back, or null when it can't be rebuilt. */
 function layerText(kind: number, row: readonly number[], layer: number): string | null {
@@ -577,8 +612,9 @@ function layerText(kind: number, row: readonly number[], layer: number): string 
 }
 
 /** The computed text of a background longhand an element set, or null for an unset one (CSSOM
- *  names its initial value) or a list with a gradient in it. */
-export function backgroundLonghandText(el: Node, p: number): string | null {
+ *  names its initial value) or a list with a gradient in it. (v, u) is the value to read, the
+ *  element's own by default; an inline declaration passes the one it holds. */
+export function backgroundLonghandText(el: Node, p: number, v: number = el.sv[p], u: number = el.su[p]): string | null {
   const kind = p === P.P_BACKGROUND_IMAGE ? P.BG_IMAGE
     : p === P.P_BACKGROUND_REPEAT ? P.BG_REPEAT
       : p === P.P_BACKGROUND_POSITION ? P.BG_POSITION
@@ -593,7 +629,7 @@ export function backgroundLonghandText(el: Node, p: number): string | null {
         : kind === P.BG_SIZE ? bg.sizes
           : kind === P.BG_ORIGIN ? bg.origins
             : kind === P.BG_CLIP ? bg.clips : bg.attachments;
-  const row = rowOf(el, p, table, kind);
+  const row = u === P.U_LIST ? rowById(v, table, kind) : null;
   if (row === null) return null;
   const stride = kind === P.BG_REPEAT ? 2 : kind === P.BG_SIZE ? 4 : kind === P.BG_POSITION ? 6 : 1;
   const layers = Math.max(1, Math.floor(row.length / stride));

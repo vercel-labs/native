@@ -17,12 +17,13 @@ import { borderBottom, borderLeft, borderPx, borderRight, borderTop, clipMargin,
 import { paintSvg } from "./svg.ts";
 import { contentRect, smoothImage } from "./image-fit.ts";
 import { isEmptyCell, isVoidTablePart } from "./layout/table.ts";
-import { paintBackgroundImages, paintCanvasImages, hasBackgroundImage, backgroundClipBox, backgroundClipRadii, boxRect, scrollsWithContents } from "./background.ts";
+import { paintBackgroundImages, paintCanvasImages, hasBackgroundImage, hasTextClip, backgroundClipBox, backgroundClipRadii, boxRect, scrollsWithContents } from "./background.ts";
 import { hasBorderImage, paintBorderImage } from "./border-image.ts";
 import { borderRadii, insetRadii, rounded } from "./radius.ts";
 import type { Radii } from "./radius.ts";
-import { clipRect, hasClipPath, pushClipPath, pushClipRect } from "./clip.ts";
+import { UNCLIPPED, clipGrowth, clipRect, contentOverflowClip, grownRadii, hasClipPath, overflowClipBox, pushClipPath, pushClipRect } from "./clip.ts";
 import { hasMask, pushMask } from "./mask.ts";
+import { paintBackgroundClipText, paintInlineBackgroundClipText } from "./background-clip-text.ts";
 import { hostFocusRingColor } from "./host.ts";
 import { hostPaintIndex, hostPaintReplay } from "./host.ts";
 import { retained, noteSpecial, beginFullPaint, endFullPaint, damagedPaint, referencePaint } from "./retained.ts";
@@ -685,7 +686,7 @@ function overColor(top: number, bottom: number): number {
  * The text-emphasis mark an element's text draws, as the host takes it: the style in the low byte
  * and 1 in the next when the mark goes under the text, and 0 when there is no mark.
  */
-function emphasisSpec(el: Node): number {
+export function emphasisSpec(el: Node): number {
   const style = el.sv[P.P_TEXT_EMPHASIS_STYLE];
   if (style === P.TEXTE_NONE) return 0;
   const pos = el.sv[P.P_TEXT_EMPHASIS_POSITION];
@@ -794,47 +795,6 @@ function clipRound(serial: number, x: number, y: number, w: number, h: number, r
     return;
   }
   hostClipPushRound(serial, P.PK_CLIP_RECT, x, y, w, h, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
-}
-
-/**
- * The radii of a rounded box grown by a margin on each axis, the way an outer shadow's spread
- * grows its corners: each corner's radius grows by the same margin in the same direction.
- */
-function grownRadii(r: Radii, dx: number, dy: number): Radii {
-  return [
-    Math.max(0, r[0] + dx), Math.max(0, r[1] + dy), Math.max(0, r[2] + dx), Math.max(0, r[3] + dy),
-    Math.max(0, r[4] + dx), Math.max(0, r[5] + dy), Math.max(0, r[6] + dx), Math.max(0, r[7] + dy),
-  ];
-}
-
-/**
- * The box content is clipped to: the visual box overflow-clip-margin names (the padding box
- * unless one is named), in page coordinates and before the clip margin grows it. The insets that
- * led to it from the border box come along, for the radii of the rounded clip edge. The box only
- * counts when an axis clips with `overflow: clip` — a scroller's box clips at its padding box
- * whatever the value says. A replaced element's image lives in its content box, so its default
- * clip is there.
- */
-function overflowClipBox(el: Node, x: number, y: number): number[] {
-  const bl = borderPx(borderLeft(el));
-  const bt = borderPx(borderTop(el));
-  // A table's captions sit inside its element box but outside its border box, and they are not
-  // clipped by its overflow: the clip is the table's own box, without the caption space.
-  const by = y + el.boxTop;
-  const bh = Math.max(0, el.h - el.boxTop - el.boxBottom);
-  const clipAxis = el.sv[P.P_OVERFLOW_X] === P.OV_CLIP || el.sv[P.P_OVERFLOW_Y] === P.OV_CLIP;
-  const named = clipAxis ? clipMargin(el)[0] : P.OCM_PADDING_BOX;
-  if (named === P.OCM_BORDER_BOX) return [x, by, el.w, bh, 0, 0, 0, 0];
-  if (named === P.OCM_CONTENT_BOX || isReplaced(el)) {
-    const insetL = Math.max(0, el.contentX);
-    const insetT = Math.max(0, el.contentY);
-    const insetR = Math.max(0, el.w - el.contentX - el.contentW);
-    const insetB = Math.max(0, bh - el.contentY - el.contentH);
-    return [x + el.contentX, by + el.contentY, el.contentW, el.contentH, insetL, insetT, insetR, insetB];
-  }
-  const br = borderPx(borderRight(el));
-  const bb = borderPx(borderBottom(el));
-  return [x + bl, by + bt, el.w - bl - br, bh - bt - bb, bl, bt, br, bb];
 }
 
 /**
@@ -1262,7 +1222,12 @@ function canvasSource(root: Node): Node | null {
 /** The element painted as the canvas's background, so paintBox doesn't paint it a second time. */
 let canvasEl: Node | null = null;
 
-/** Canvas background colour: the propagated element's, or white when it has none. */
+/**
+ * Canvas background colour: the propagated element's, or white when it has none. A background
+ * that reaches the canvas paints the whole canvas whatever box it names as its clip: CSS
+ * Backgrounds 3, 2.11.2, and Chrome with it, ignore `background-clip` on the propagated
+ * background, so `background-clip: text` on the root still fills the page with its colour.
+ */
 export function canvasColor(root: Node): number {
   // A page painted in the UA's dark colours has a dark canvas behind it, as a browser's dark
   // scheme does, unless its own background covers it.
@@ -1291,17 +1256,30 @@ function decorationStops(e: Node): boolean {
  * decoration draws its lines in its own colour, style and thickness, until a box that stops the
  * propagation. A decoration's `currentColor` is the colour of the element that declared it.
  */
-function decorate(style: Node, x: number, baseline: number, w: number, opacity: number): void {
+function decorate(style: Node, x: number, baseline: number, w: number, opacity: number,
+  stencil = false): void {
   let e: Node | null = style;
   while (e !== null) {
-    if (e.decorDeclared) drawDecoration(e, x, baseline, w, opacity);
+    if (e.decorDeclared) drawDecoration(e, x, baseline, w, opacity, stencil);
     if (decorationStops(e)) break;
     e = e.parentElement;
   }
 }
 
+/**
+ * Draws the decorations one run of text is painted with into the glyph stencil a background
+ * clipped to the text is cut by: a `background-clip: text` background fills the underline,
+ * line-through and overline of the text it clips, as Chrome paints them (they are part of the
+ * element's foreground text). The lines keep the geometry their own style gives them and are
+ * drawn opaque, since the mask reads only the alpha of what it holds.
+ */
+export function paintStencilDecorations(style: Node, x: number, baseline: number, w: number): void {
+  decorate(style, x, baseline, w, 1, true);
+}
+
 /** One element's lines: the underline, overline and line-through its own style names. */
-function drawDecoration(style: Node, x: number, baseline: number, w: number, opacity: number): void {
+function drawDecoration(style: Node, x: number, baseline: number, w: number, opacity: number,
+  stencil = false): void {
   const td = style.sv[P.P_TEXT_DECORATION];
   if (td === P.TD_NONE) return;
   const size = style.sv[P.P_FONT_SIZE];
@@ -1331,7 +1309,7 @@ function drawDecoration(style: Node, x: number, baseline: number, w: number, opa
   else if (tu === P.U_PCT) thickness = (thickness / 100) * size;
   if (thickness <= 0) return;
   const c = style.sv[P.P_TEXT_DECORATION_COLOR];
-  const paint = c < 0 ? withOpacity(style.sv[P.P_COLOR], opacity) : c;
+  const paint = stencil ? 0xffffffff : c < 0 ? withOpacity(style.sv[P.P_COLOR], opacity) : c;
   const kind = style.sv[P.P_TEXT_DECORATION_STYLE];
   if (td & P.TD_UNDERLINE) {
     // `auto` puts the line just below the baseline, clear of the descenders' tops.
@@ -1648,8 +1626,11 @@ function paintInlineBox(el: Node, e: Node, left: number, right: number, line: nu
     paintShadows(e, false, bx, by, w, h, r, bx + bl, by + bt, w - bl - br, h - bt - bb,
       insetRadii(r, bl, bt, br, bb), opacity);
   }
-  if (alpha(bg) > 0) fillRoundRect(bx, by, w, h, r, withOpacity(bg, opacity));
-  paintBackgroundImages(e, bx, by, w, h, r, opacity);
+  // A background clipped to this piece's text paints inside its glyphs on this line alone.
+  if (!paintInlineBackgroundClipText(el, e, line, x, y, bsign, bx, by, w, h, r, opacity)) {
+    if (alpha(bg) > 0) fillRoundRect(bx, by, w, h, r, withOpacity(bg, opacity));
+    paintBackgroundImages(e, bx, by, w, h, r, opacity);
+  }
   if (shadowed) {
     paintShadows(e, true, bx, by, w, h, r, bx + bl, by + bt, w - bl - br, h - bt - bb,
       insetRadii(r, bl, bt, br, bb), opacity);
@@ -2180,9 +2161,6 @@ function childOrder(el: Node): Node[] {
  * containing block and everything above it still do. A fixed box's containing block is the
  * viewport, outside the tree, so no ancestor clips it.
  */
-/** How far a clip that covers one axis only reaches along the other. */
-const UNCLIPPED = 1e7;
-
 /**
  * The box a clip starts from and the margin `overflow-clip-margin` grows it by (see
  * layout/box-model.ts): [left, top, width, height, margin] in page coordinates, `x`/`y` being the
@@ -2211,11 +2189,6 @@ function clipFrame(el: Node, x: number, y: number, contentBase: boolean): number
     h = el.h;
   }
   return [left, top, w, h, m[1]];
-}
-
-/** The margin a clip grows by along one axis: only `overflow: clip` takes one. */
-function clipGrowth(el: Node, axis: number): number {
-  return el.sv[axis] === P.OV_CLIP ? clipMargin(el)[1] : 0;
 }
 
 function clipChain(el: Node): number[][] {
@@ -2407,6 +2380,9 @@ function flushBarsReady(from: number, above: Node[], next: number): void {
 /** Paints a box's own background: the colour, then the images painted over it. */
 function paintBoxBackground(el: Node, x: number, y: number, w: number, h: number, radii: Radii,
   opacity: number, skipBg: boolean): void {
+  // A layer clipped to the text paints inside the element's glyphs; that path paints every layer
+  // of the box, so there is nothing left here to paint.
+  if (!skipBg && paintBackgroundClipText(el, x, y, w, h, radii, opacity)) return;
   const bg = el.sv[P.P_BACKGROUND_COLOR];
   if (!skipBg && alpha(bg) > 0) {
     // The colour is clipped to the last layer's painting area, which is the border box by default.
@@ -3151,6 +3127,9 @@ function paintBoxBody(el: Node, x: number, y: number, parentOpacity: number, ski
   // between them belongs to the table, so the background is painted once per segment and clipped
   // to it (see layout/table.ts). Anything else paints across its whole box. A table part's
   // background box can differ from its own box: a row group's starts at its first row.
+  // A background that propagates to the canvas paints the whole canvas (canvasColor above), so
+  // the element whose background became the canvas's paints none of it on its own box, whatever
+  // clip its layers name.
   if (draw && !canvasNode && !voidPart && frags.length > 0) {
     paintFragmentBoxes(el, frags, x, boxY, opacity, skipBg);
   } else if (draw && !canvasNode && !voidPart) {
@@ -3177,6 +3156,14 @@ function paintBoxBody(el: Node, x: number, y: number, parentOpacity: number, ski
         const sw = el.bgseg[i + 2];
         const sh = el.bgseg[i + 3];
         hostClipPush(el.serial, P.PK_CLIP_RECT, sx, sy, sw, sh, 0);
+        if (!skipBg && hasTextClip(el)) {
+          // A text-clipped layer on a row, row group or column paints inside the glyphs of the
+          // cells that make up its segments, laid out against the row's own box: the whole
+          // layer stack paints in its order within each segment, which the clip then cuts out.
+          paintBackgroundClipText(el, bgX, bgY, bgW, bgH, radii, opacity, x, boxY);
+          hostClipPop();
+          continue;
+        }
         // The background shows over the whole area of the cell that reaches the row, while the
         // image is laid out against the row's own box: the colour fills the cell.
         if (!skipBg) {
@@ -3217,6 +3204,13 @@ function paintBoxBody(el: Node, x: number, y: number, parentOpacity: number, ski
         const sw = part.bgseg[i + 2];
         const sh = part.bgseg[i + 3];
         hostClipPush(part.serial, P.PK_CLIP_RECT, sx, sy, sw, sh, 0);
+        if (hasTextClip(part)) {
+          // A `<col>` box holds none of the text it covers — its cells do — so its text-clipped
+          // layers have no glyphs to fill and paint nothing, as Chrome's column boxes do.
+          paintBackgroundClipText(part, x + b[0], boxY + b[1], b[2], b[3], SQUARE, opacity, x, boxY);
+          hostClipPop();
+          continue;
+        }
         // A cell that spans the column shows the column's background over its whole area: the
         // colour fills the cell, while the image is still laid out against the column's own box.
         const bg = part.sv[P.P_BACKGROUND_COLOR];
@@ -3237,23 +3231,10 @@ function paintBoxBody(el: Node, x: number, y: number, parentOpacity: number, ski
   const propagate = propagatesBodyOverflow(el);
   const clipX = clipsX(el) && !propagate;
   const clipY = clipsY(el) && !propagate;
-  const clipped = clipX || clipY;
-  if (clipped) {
-    // Only `overflow: clip` takes a clip margin, and it takes it on that axis alone; the other
-    // axis of a one-axis clip stays unbounded (`overflow-x: clip` with `overflow-y: visible`).
-    const gx = clipGrowth(el, P.P_OVERFLOW_X);
-    const gy = clipGrowth(el, P.P_OVERFLOW_Y);
-    const f = overflowClipBox(el, x, y);
-    if (!(clipX && clipY)) {
-      pushContentClip(el.serial, clipX ? f[0] - gx : -UNCLIPPED, clipY ? f[1] - gy : -UNCLIPPED,
-        clipX ? f[2] + 2 * gx : 2 * UNCLIPPED, clipY ? f[3] + 2 * gy : 2 * UNCLIPPED,
-        [0, 0, 0, 0, 0, 0, 0, 0]);
-    } else {
-      // The clip edge's corners grow with the margin, as an outer shadow's spread would.
-      const fr = insetRadii(radii, f[4], f[5], f[6], f[7]);
-      pushContentClip(el.serial, f[0] - gx, f[1] - gy, f[2] + 2 * gx, f[3] + 2 * gy,
-        gx !== 0 || gy !== 0 ? grownRadii(fr, gx, gy) : fr);
-    }
+  const contentClip = contentOverflowClip(el, x, y, radii);
+  const clipped = contentClip !== null;
+  if (contentClip !== null) {
+    pushContentClip(el.serial, contentClip[0], contentClip[1], contentClip[2], contentClip[3], contentClip[4]);
   }
   // The root element is the viewport's scroller: its scroll position moves the whole page,
   // whether or not the page clips its own overflow.

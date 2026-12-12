@@ -503,9 +503,9 @@ function familyText(id: number): string {
  */
 /** The runtime's reader of a background layer list's text, registered by the mount that brings the
  *  painter and this module together (they can't import each other: style.ts closes the cycle). */
-let bgTextHook: ((el: Node, p: number) => string | null) | null = null;
+let bgTextHook: ((el: Node, p: number, v?: number, u?: number) => string | null) | null = null;
 
-export function setBgTextHook(fn: (el: Node, p: number) => string | null): void {
+export function setBgTextHook(fn: (el: Node, p: number, v?: number, u?: number) => string | null): void {
   bgTextHook = fn;
 }
 
@@ -2034,7 +2034,14 @@ export class StyleDeclaration {
         if (P.propertyId(d.prop) === p) return d.value === undefined ? "" : d.value;
         continue;
       }
-      if (d.p === p) return valueText(p, d.v, d.u, -1);
+      if (d.p === p) {
+        // A background layer list reads back from its row, as the computed value does.
+        if (d.u === P.U_LIST && bgTextHook !== null) {
+          const bgText = bgTextHook(this.el, p, d.v, d.u);
+          if (bgText !== null) return bgText;
+        }
+        return valueText(p, d.v, d.u, -1);
+      }
     }
     return "";
   }
@@ -2586,6 +2593,9 @@ export class StyleDeclaration {
 
   get backgroundClip(): string { return this.getPropertyValue('background-clip'); }
   set backgroundClip(value: string) { this.setProperty('background-clip', value); }
+
+  get webkitBackgroundClip(): string { return this.getPropertyValue('-webkit-background-clip'); }
+  set webkitBackgroundClip(value: string) { this.setProperty('-webkit-background-clip', value); }
 
   get objectFit(): string { return this.getPropertyValue('object-fit'); }
   set objectFit(value: string) { this.setProperty('object-fit', value); }

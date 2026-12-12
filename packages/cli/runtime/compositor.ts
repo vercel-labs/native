@@ -255,6 +255,15 @@ export function noteScrollCulled(el: Node): void {
 }
 
 /**
+ * The paint drew something of `el`'s that follows its scroll offset outside the content transform
+ * (a glyph stencil for a background clipped to its text, see background-clip-text.ts): a scroll of
+ * it can't move the recorded content alone, so it paints the scrollport instead of compositing.
+ */
+export function noteScrollRepaints(el: Node): void {
+  culledScrollers.add(el);
+}
+
+/**
  * Whether the current paint has recorded `el`'s content under a scroll transform: only then can a
  * positioned box below it carry a command that scrolls with the content.
  */

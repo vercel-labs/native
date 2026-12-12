@@ -1872,10 +1872,12 @@ export const BA_SCROLL = 0;
 export const BA_FIXED = 1;
 export const BA_LOCAL = 2;
 
-// background-origin and background-clip boxes.
+// background-origin and background-clip boxes. `text` is a clip box only: it paints the layer
+// inside the element's own glyphs, and never names where a layer is positioned.
 export const BX_BORDER = 0;
 export const BX_PADDING = 1;
 export const BX_CONTENT = 2;
+export const BX_TEXT = 3;
 
 // The list tables a background layer property points into (see P_BACKGROUND_*). One property can
 // hold a comma-separated list of layers; each list is compiled to a flat row of numbers in the
@@ -2029,6 +2031,8 @@ export function propertyId(name: string): number {
   if (name === "-webkit-app-region") return P_APP_REGION;
   if (name === "-webkit-user-select") return P_USER_SELECT;
   if (name === "-webkit-mask-image") return P_MASK_IMAGE;
+  // The prefixed spelling of background-clip, which older pages and gradient-text utilities set.
+  if (name === "-webkit-background-clip") return P_BACKGROUND_CLIP;
   return PROPERTY_NAMES.indexOf(name);
 }
 
