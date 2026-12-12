@@ -33,9 +33,6 @@ export function registrations(): RegisteredProperty[] {
   return out;
 }
 
-// The sheets that hold an `@property` rule for a name, counted so that removing one rule does not
-// drop a registration another live sheet still asks for.
-const RUNTIME: Map<string, number> = new Map();
 // The names whose registration a runtime rule made, rather than a script.
 const OWNED: Set<string> = new Set();
 // The names the build's own `@property` tables registered, so deleting the rule from a sheet's
@@ -49,32 +46,34 @@ export function registerCompiledProperty(name: string, syntax: string, inherits:
 }
 
 /**
- * Registers a property an `@property` rule of a runtime sheet declares. A name a script or another
- * rule already registered is left as it is, as a browser ignores the duplicate rule.
+ * Registers the `@property` rule that wins a name. The rules that define a name compete by cascade
+ * layer and by document order, which the sheet that holds them knows (see runtime/sheets.ts), so
+ * only the winner calls this: the registration replaces the one an earlier rule of that name made.
+ * A name a script registered, or one the build's own tables registered, keeps its registration.
  */
-export function addRuntimeProperty(name: string, syntax: string, inherits: boolean, initialValue: string | null): void {
-  const count = RUNTIME.get(name) ?? 0;
-  RUNTIME.set(name, count + 1);
-  if (count > 0 || REGISTERED.has(name)) return;
+export function setRuntimeProperty(name: string, syntax: string, inherits: boolean, initialValue: string | null): void {
+  if (COMPILED.has(name) || (REGISTERED.has(name) && !OWNED.has(name))) return;
   registerCustomProperty(name, syntax, inherits, initialValue);
   OWNED.add(name);
 }
 
-/** Drops the registration a removed `@property` rule made, once no live rule asks for it. */
-export function removeRuntimeProperty(name: string): void {
-  const count = RUNTIME.get(name) ?? 0;
-  if (count > 1) {
-    RUNTIME.set(name, count - 1);
-    return;
-  }
-  RUNTIME.delete(name);
-  if (OWNED.delete(name) || COMPILED.delete(name)) REGISTERED.delete(name);
+/**
+ * Drops the registration the build's tables made, for a rule a script deleted from the sheet they
+ * were compiled from.
+ */
+export function clearCompiledProperty(name: string): void {
+  if (COMPILED.delete(name)) REGISTERED.delete(name);
+}
+
+/** Drops what an `@property` rule registered for a name, when no live rule defines it any more. */
+export function clearRuntimeProperty(name: string): void {
+  if (!OWNED.delete(name) && !COMPILED.has(name)) return;
+  REGISTERED.delete(name);
 }
 
 /** Forgets every registration: a new document in this process registers its own. */
 export function clearRegistrations(): void {
   REGISTERED.clear();
-  RUNTIME.clear();
   OWNED.clear();
   COMPILED.clear();
 }

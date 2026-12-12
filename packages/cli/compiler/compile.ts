@@ -18,7 +18,7 @@ import { Diagnostics } from "./diagnostics.ts";
 import { TABLE_FIELDS } from "./fields.ts";
 import { documentMode, doctypeOf, pageCharset, parseHtml, findAll, textOf, type HElement, type HNode } from "./html.ts";
 import { genericFamily } from "../shared/css/types.ts";
-import { parseCss, compileDeclarations, scanFontFaces, scanFontFeatureValues, scanPaletteValues, fontPalettes, scanNamespaces, setSelectorNamespaces, GENERIC_FAMILIES, COMB_CHILD, ATTR_SEP, encodeCompound, compoundStates, type CssRule, type Selector, type Decl, type ChainLink, type Compound, type FontContext, type ContentContext, type FontFaceDecl, type FontPaletteDecl, type KeyframesContext, type PropertyRule, type CounterStyleContext, fontFileWeight } from "./css.ts";
+import { parseCss, compileDeclarations, scanFontFaces, scanFontFeatureValues, scanPaletteValues, fontPalettes, scanNamespaces, setSelectorNamespaces, GENERIC_FAMILIES, COMB_CHILD, ATTR_SEP, encodeCompound, compoundStates, type CssRule, type Selector, type Decl, type ChainLink, type Compound, type FontContext, type ContentContext, type FontFaceDecl, type FontPaletteDecl, type KeyframesContext, type NameRule, type PropertyRule, type CounterStyleContext, fontFileWeight } from "./css.ts";
 import { UA_CSS } from "./ua.ts";
 import { isModuleText } from "./scripts.ts";
 import { LayerRegistry } from "./css/layers.ts";
@@ -1160,8 +1160,9 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
     areaList: pageContext.areaList,
     filter: pageContext.filter,
   };
-  // Custom properties the sheets register with @property, in the order they are declared.
-  const props: PropertyRule[] = [];
+  // Custom properties the sheets register with @property, in the order they are declared, each with
+  // the cascade layer it is in: the layer order picks the rule whose registration applies.
+  const props: NameRule<PropertyRule>[] = [];
   // The @counter-style rules, as the rows the runtime reads back, and the names one may name, in
   // first-use order. A later rule for the same name wins when the runtime registers them.
   const counterStyleRows: string[] = [];
@@ -1204,19 +1205,30 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
     return -1 - id;
   };
 
-  // The @keyframes rules, by name: a rule replaces what an earlier one of the same name had,
-  // and a block replaces an earlier one at the same offset.
-  const keyframeBlocks = new Map<string, Map<number, number[]>>();
+  // The @keyframes rules, by name and then by cascade layer: a rule replaces what an earlier one of
+  // the same name in the same layer had, and a block replaces an earlier one at the same offset.
+  // Which layer's definition of a name applies is decided once the layers are ordered (CSS
+  // Cascade 5, §6.4): the highest-priority layer wins, and the last rule within it.
+  const keyframeBlocks = new Map<string, Map<number, Map<number, number[]>>>();
+  const keyframeSet = (name: string, layer: number): Map<number, number[]> => {
+    let byLayer = keyframeBlocks.get(name);
+    if (byLayer === undefined) {
+      byLayer = new Map();
+      keyframeBlocks.set(name, byLayer);
+    }
+    let blocks = byLayer.get(layer);
+    if (blocks === undefined) {
+      blocks = new Map();
+      byLayer.set(layer, blocks);
+    }
+    return blocks;
+  };
   const keyframesContext: KeyframesContext = {
-    rule: (name) => {
-      keyframeBlocks.set(name, new Map());
+    rule: (name, layer) => {
+      keyframeSet(name, layer).clear();
     },
-    block: (name, offset, decls) => {
-      let blocks = keyframeBlocks.get(name);
-      if (blocks === undefined) {
-        blocks = new Map();
-        keyframeBlocks.set(name, blocks);
-      }
+    block: (name, layer, offset, decls) => {
+      const blocks = keyframeSet(name, layer);
       // A property declared twice in one block keeps its last value, as in any other rule.
       const row: number[] = [];
       const put = (p: number, v: number, u: number): void => {
@@ -1282,10 +1294,25 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
     for (const r of parsed) ruleSheet.set(r, si);
     rules.push(...parsed);
   }
+  // A name takes the definition of the highest-priority layer that has one: unlayered rules are
+  // the implicit last layer, so they beat every explicit one, and a layer declared later beats an
+  // earlier one (CSS Cascade 5, §6.4).
+  const layerOrder = layers.order();
+  const priorityOf = (layer: number): number => layer < 0 ? layerOrder.count : layerOrder.key[layer];
   // Each block becomes one row: [name id, offset, property, value, unit, ...], the offsets in
   // order so the engine can step through them.
   for (const name of Array.from(keyframeBlocks.keys())) {
-    const blocks = keyframeBlocks.get(name);
+    const byLayer = keyframeBlocks.get(name);
+    if (byLayer === undefined) continue;
+    let blocks: Map<number, number[]> | undefined;
+    let best = -1;
+    for (const [layer, defined] of byLayer) {
+      const priority = priorityOf(layer);
+      if (blocks === undefined || priority > best) {
+        blocks = defined;
+        best = priority;
+      }
+    }
     if (blocks === undefined) continue;
     const offsets = Array.from(blocks.keys()).sort((a, b) => a - b);
     if (offsets.length === 0) {
@@ -1302,7 +1329,6 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
       animKeyframes.register(row);
     }
   }
-  const layerOrder = layers.order();
 
   // --- Build the node table ------------------------------------------------
   // As in HTML parsing, <html> and <body> are implied when the markup leaves them out.
@@ -1998,10 +2024,22 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
   // While the gen.ts lines are built, table() records each value so the same data can be written
   // for a dev build, where the runtime reloads it without compiling.
   emittedTables = new Map();
-  // A name registered twice keeps its place in the order and the last rule's descriptors.
-  const byName = new Map<string, PropertyRule>();
-  for (const r of props) byName.set(r.name, r);
-  const propRegs = [...byName.values()];
+  // A name registered twice keeps its place in the order and the winning rule's descriptors. The
+  // rule in the highest-priority cascade layer wins, and the last one in a layer, so a rule in an
+  // earlier layer does not take the name back by coming later in the document (CSS Cascade 5,
+  // §6.4; CSS Properties and Values 1, §2.1).
+  const byName = new Map<string, { rule: PropertyRule; priority: number }>();
+  for (const entry of props) {
+    const priority = priorityOf(entry.layer);
+    const seen = byName.get(entry.rule.name);
+    if (seen === undefined) byName.set(entry.rule.name, { rule: entry.rule, priority });
+    else if (priority >= seen.priority) {
+      seen.rule = entry.rule;
+      seen.priority = priority;
+    }
+  }
+  const propRegs: PropertyRule[] = [];
+  for (const seen of byName.values()) propRegs.push(seen.rule);
   // The palettes each @font-face file declares, and the rules that name author palettes. A rule's
   // families resolve to the same family values the declarations use, so the runtime can compare
   // them with an element's font-family directly.

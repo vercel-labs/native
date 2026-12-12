@@ -28,6 +28,25 @@ export class RowTable {
     this.next = rows.length;
   }
 
+  /**
+   * Adds a row under an id of its own even when an identical row is there, for a table a runtime
+   * sheet rewrites: the row a definition added can be taken back without touching another's.
+   */
+  append(row: readonly number[]): number {
+    const id = this.next++;
+    this.put(id, row, row.join(","));
+    return id;
+  }
+
+  /** Drops the row `id`, leaving an identical row that another definition registered alone. */
+  remove(id: number): void {
+    const row = this.rows.get(id);
+    if (row === undefined) return;
+    const key = row.join(",");
+    if (this.ids.get(key) === id) this.ids.delete(key);
+    this.rows.delete(id);
+  }
+
   row(id: number): readonly number[] | null {
     const row = this.rows.get(id);
     return row === undefined ? null : row;
