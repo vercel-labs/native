@@ -138,11 +138,13 @@ function fractionOf(s: Stop, len: number, fontSize: number, basis: Basis): numbe
 }
 
 /**
- * The colour stops of a gradient line `len` px long, as positions in 0..1, with the colour hints
+ * The colour stops of a gradient line `len` px long, as fractions of it, with the colour hints
  * pulled out: `hints[i]` is the fraction of the way from stop i to stop i + 1 at which they are
  * half mixed, or NaN for a segment without a hint. A stop without a position is placed evenly
- * between its neighbours (the first at 0, the last at 1), and every position is clamped to the one
- * before it and to the line, as CSS's colour stop fixup does.
+ * between its neighbours (the first at 0, the last at 1), and every position is pulled back to the
+ * one before it, as CSS's colour stop fixup does. Positions are not otherwise clamped: CSS keeps a
+ * stop at -50% or 150% where it is, and the line's own ends take the colour the ramp shows there
+ * (see clipStops), so a stop outside it still shapes the mix inside.
  */
 function stopPositions(stops: Stop[], len: number, fontSize: number, basis: Basis): { colors: Stop[]; pos: number[]; hints: number[] } {
   const colors: Stop[] = [];
@@ -172,10 +174,11 @@ function stopPositions(stops: Stop[], len: number, fontSize: number, basis: Basi
       i = j;
     } else i++;
   }
-  let prev = 0;
-  for (let k = 0; k < n; k++) {
+  // The fixup only pulls a stop back to the largest position before it, so stops stay in order
+  // however far outside the line they sit.
+  let prev = pos[0];
+  for (let k = 1; k < n; k++) {
     if (pos[k] < prev) pos[k] = prev;
-    if (pos[k] > 1) pos[k] = 1;
     prev = pos[k];
   }
   // A hint is a position along the line; what the mix needs is how far into its segment it is.
@@ -295,6 +298,34 @@ function repeatStops(colors: number[], pos: number[], space: number, hue: number
 }
 
 /**
+ * A stop list trimmed to the line's own span, 0..1. CSS keeps stop positions unclamped — a stop at
+ * -50% starts the ramp before the box — so the colour the line starts (or ends) at is the mix the
+ * stops either side of it give, and the stops outside the line are dropped from what the host
+ * draws. A list with no stop left inside the line is one flat colour.
+ */
+function clipStops(colors: number[], pos: number[], space: number, hue: number): { colors: number[]; pos: number[] } {
+  const n = pos.length;
+  const outC: number[] = [];
+  const outP: number[] = [];
+  if (pos[0] < 0) {
+    outC.push(colorAt(colors, pos, 0, space, hue));
+    outP.push(0);
+  }
+  for (let i = 0; i < n; i++) {
+    if (pos[i] < 0 || pos[i] > 1) continue;
+    outC.push(colors[i]);
+    outP.push(pos[i]);
+  }
+  if (pos[n - 1] > 1) {
+    outC.push(colorAt(colors, pos, 1, space, hue));
+    outP.push(1);
+  }
+  if (outP.length === 0) return { colors: [colors[n - 1], colors[n - 1]], pos: [0, 1] };
+  if (outP.length === 1) return { colors: [outC[0], outC[0]], pos: [0, 1] };
+  return { colors: outC, pos: outP };
+}
+
+/**
  * The stop list with each hinted segment sampled along its hinted curve: at fraction t of the
  * segment the mix is t^(log .5 / log h), so the hint's position is where the two stops are half
  * mixed and the mix is otherwise lopsided towards the nearer one.
@@ -364,6 +395,13 @@ function stopsText(g: Gradient, len: number, fontSize: number, basis: Basis, cur
     for (let i = 0; i < tiled.colors.length; i++) colors[i] = tiled.colors[i];
     colors.length = tiled.colors.length;
     pos = tiled.pos;
+    n = colors.length;
+  } else {
+    // Positions past either end of the line are dropped here, the ends taking the colour the ramp
+    // shows there; a repeating pattern instead tiles from its first stop, so it keeps them.
+    const clipped = clipStops(colors, pos, g.space, g.hue);
+    colors = clipped.colors;
+    pos = clipped.pos;
     n = colors.length;
   }
   spreadEqual(pos);
@@ -436,9 +474,11 @@ function paintRadial(g: Gradient, x: number, y: number, w: number, h: number, fo
     return l.edge === 1 ? base - o : o;
   };
   let cx = x + off(g.cx, w), cy = y + off(g.cy, h);
-  const dl = cx - x, dr = x + w - cx, dt = cy - y, db = y + h - cy;
+  // The keywords measure from the centre to the box's sides and corners, and a centre outside the
+  // box still has a distance to each of them: CSS treats the box's edges as extending, so the
+  // distance is the unsigned one (Blink's radiusToSide).
+  const dl = Math.abs(cx - x), dr = Math.abs(x + w - cx), dt = Math.abs(cy - y), db = Math.abs(y + h - cy);
 
-  // The size keywords measure from the centre to the box's sides (side keywords) or corners.
   const corners: number[][] = [[dl, dt], [dr, dt], [dl, db], [dr, db]];
   let far = corners[0], near = corners[0];
   for (const k of corners.slice(1)) {
@@ -452,18 +492,22 @@ function paintRadial(g: Gradient, x: number, y: number, w: number, h: number, fo
   let rx = 0, ry = 0;
   const circle = g.shape === CIRCLE;
   const u = g.rx.u;
-  // A corner keyword sizes the ellipse so that it meets that corner, keeping the box's aspect
-  // ratio: the corner is at (dx, dy), so rx = sqrt(dx² + (w/h · dy)²) and ry = rx · h/w. A
+  // A corner keyword sizes the ellipse so that it passes through that corner with the aspect ratio
+  // the matching side keyword would give it (CSS Images 3, and what Blink draws): with the corner
+  // at (dx, dy) and the side radii (sx, sy), rx = sqrt(dx² + (sx/sy · dy)²) and ry = rx · sy/sx. A
   // circle instead reaches the corner itself.
   if (u === P.U_FARTHEST_CORNER || u === P.U_CLOSEST_CORNER) {
     const c = u === P.U_FARTHEST_CORNER ? far : near;
     const r = Math.sqrt(c[0] * c[0] + c[1] * c[1]);
-    if (circle || !(h > 0)) {
+    const sx = u === P.U_FARTHEST_CORNER ? maxH : minH;
+    const sy = u === P.U_FARTHEST_CORNER ? maxV : minV;
+    if (circle || !(sx > 0) || !(sy > 0)) {
       rx = r;
       ry = r;
     } else {
-      rx = Math.sqrt(c[0] * c[0] + (w / h) * (w / h) * c[1] * c[1]);
-      ry = (rx * h) / w;
+      const ratio = sx / sy;
+      rx = Math.sqrt(c[0] * c[0] + ratio * ratio * c[1] * c[1]);
+      ry = rx / ratio;
     }
   } else if (u === P.U_FARTHEST_SIDE) {
     rx = circle ? Math.max(maxH, maxV) : maxH;
