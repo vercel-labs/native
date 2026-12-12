@@ -5971,6 +5971,15 @@ export class Element extends Node {
   get scrollWidth(): number {
     flushLayoutHook();
     if (isUnrendered(this)) return 0;
+    // The root's scrollWidth is the width of the viewport's scrolling area — the union of the
+    // border boxes the document lays out — so the root box's own width counts, as its height does
+    // for scrollHeight: a root box wider than the viewport is overflow the viewport scrolls
+    // (CSSOM View 6.1).
+    if ((this as Node) === document.documentElement) {
+      // The root box's padding box, and how far the content reaches past it.
+      const reach = Math.max(this.naturalW, this.w - this.usedBorder(1, P.P_BORDER_RIGHT_WIDTH));
+      return Math.max(reach, this.clientWidth);
+    }
     // How far the content reaches past the content box, added to what the box shows: a browser
     // does not let the box's own padding count as scrollable overflow.
     const over = this.naturalW - this.contentX - this.contentW;
@@ -6775,12 +6784,15 @@ export function rtlScrollsX(el: Element): boolean {
 }
 
 /**
- * Whether the box scrolls its contents bottom to top: in a vertical writing mode the inline axis
- * runs down the page, and `direction: rtl` turns it, so scrollTop reads 0 at the bottom and runs
- * down to minus what the box can scroll.
+ * Whether the box scrolls its contents bottom to top. In a vertical writing mode the inline axis
+ * runs down the page and `direction: rtl` turns it; `sideways-lr` lays its inline axis up the page
+ * to begin with, so there it is `direction: ltr` that turns it (CSS Writing Modes 4, 3.2). A
+ * horizontal box has no such axis: its block axis, which `direction` doesn't turn, runs down.
  */
 export function rtlScrollsY(el: Element): boolean {
-  return el.sv[P.P_DIRECTION] === P.DIR_RTL && el.sv[P.P_WRITING_MODE] !== P.WM_HORIZONTAL_TB;
+  const wm = el.sv[P.P_WRITING_MODE];
+  if (wm === P.WM_HORIZONTAL_TB) return false;
+  return (el.sv[P.P_DIRECTION] === P.DIR_RTL) !== (wm === P.WM_SIDEWAYS_LR);
 }
 
 /** The left-based offset a script's scrollLeft names on this box. */
