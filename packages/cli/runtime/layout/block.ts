@@ -3,7 +3,7 @@
 import * as P from "../../shared/props.ts";
 import { Element, Node, boxKids, hasLineFragment } from "../dom.ts";
 import { layoutBox } from "./box.ts";
-import { allChildren, aspectRatio, blockEndBorder, blockStartBorder, borderBottom, borderLeft, borderRight, borderTop, clampW, display, inlineStartBorder, isBfcRoot, isButtonBox, isFloat, isOutOfFlow, isReplaced, len, marginH, padH, padV, place, sizeUnit, specW, zeroIfNaN } from "./box-model.ts";
+import { allChildren, aspectRatio, blockEndBorder, blockStartBorder, borderBottom, borderLeft, borderRight, borderTop, clampW, display, inlineStartBorder, isBfcRoot, isButtonBox, isFloat, isOutOfFlow, isReplaced, len, marginH, padH, padV, place, sizeUnit, specW, turned, zeroIfNaN } from "./box-model.ts";
 import { clearBottom, FloatBox, FloatCtx, floatBottom, floatFitY, floatSides, Flow, floatSlot, lineFitY } from "./floats.ts";
 import { breakLines, floatLineTop, isBlankPieces, isCollapsibleRun, isNoLineBoxRun, layoutInlinePieces, measurePieces, piecesClearFloat, placeAbsOfBlankRun, Piece, splitFlow } from "./inline.ts";
 import { anonymousTableWidth, isTableDisplay, isTableInternal, layoutAnonymousTable, tableShrinkWidth, tableUsedWidth } from "./table.ts";
@@ -30,6 +30,19 @@ function blockOffsetIn(c: Node, avail: number, cbW: number): number {
   const spare = avail - c.w - marginH(c, cbW);
   if (autoL && autoR) ml += spare / 2;
   else if (autoL) ml += spare;
+  // An auto margin's used value is the share of the spare space it took (CSS 2.1 10.3.3), which
+  // CSSOM reports as its resolved value. The layout's inline start and end are the page's top and
+  // bottom in a turned frame (CSS Writing Modes 3 §7.1).
+  if (autoL) {
+    if (turned(c)) c.usedMarginT = ml;
+    else c.usedMarginL = ml;
+  }
+  if (autoR) {
+    // The end margin takes whatever the start margin and the box leave.
+    const mr = avail - c.w - ml;
+    if (turned(c)) c.usedMarginB = mr;
+    else c.usedMarginR = mr;
+  }
   return ml;
 }
 
