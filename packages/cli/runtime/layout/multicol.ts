@@ -6,7 +6,7 @@ import { boxKids } from "../dom.ts";
 import * as P from "../../shared/props.ts";
 import type { Node } from "../dom.ts";
 import { layoutBox } from "./box.ts";
-import { display, isOutOfFlow, len, padV, place, zeroIfNaN } from "./box-model.ts";
+import { display, isOutOfFlow, len, padV, place, sizeUnit, zeroIfNaN } from "./box-model.ts";
 import { fragmentedRun } from "./fragment.ts";
 import type { FragmentedRun, Piece } from "./fragment.ts";
 
@@ -79,15 +79,20 @@ export function layoutMulticol(el: Node, innerW: number, innerH: number, pl: num
   const kids = boxKids(el).filter((c) => display(c) !== P.D_NONE && !isOutOfFlow(c) &&
     !(c.isTextNode && /^[ \t\n\r\f]*$/.test(c.ownText)));
 
-  // Measure every child once, at the width its column gives it, to know how much room it takes.
+  // Measure every child once, at the width its containing block gives it, to know how much room it
+  // takes: a column's width, or the box's own for a spanner.
   const pieces: Piece[] = [];
   for (const c of kids) {
     const span = c.sv[P.P_COLUMN_SPAN] === P.CS_ALL;
-    layoutBox(c, span ? innerW : w, Number.isNaN(innerH) ? NaN : innerH, NaN, NaN, false);
+    // A child inside a column has that column as its containing block, so its `%` margins measure
+    // the column; a spanner is laid out across the columns, and its containing block is the box's
+    // content box (CSS Multi-column 1 §column-span, CSS 2.1 §8.3), which its margins measure.
+    const cbW = span ? innerW : w;
+    layoutBox(c, cbW, Number.isNaN(innerH) ? NaN : innerH, NaN, NaN, false);
     pieces.push({
       c, span, h: c.h,
-      ml: zeroIfNaN(len(c, P.P_MARGIN_LEFT, w)), mr: zeroIfNaN(len(c, P.P_MARGIN_RIGHT, w)),
-      mt: zeroIfNaN(len(c, P.P_MARGIN_TOP, w)), mb: zeroIfNaN(len(c, P.P_MARGIN_BOTTOM, w)),
+      ml: zeroIfNaN(len(c, P.P_MARGIN_LEFT, cbW)), mr: zeroIfNaN(len(c, P.P_MARGIN_RIGHT, cbW)),
+      mt: zeroIfNaN(len(c, P.P_MARGIN_TOP, cbW)), mb: zeroIfNaN(len(c, P.P_MARGIN_BOTTOM, cbW)),
       bb: c.sv[P.P_BREAK_BEFORE], ba: c.sv[P.P_BREAK_AFTER],
     });
   }
@@ -177,10 +182,21 @@ export function layoutMulticol(el: Node, innerW: number, innerH: number, pl: num
       // A spanner takes whole rows: it starts at the row boundary below the row before it.
       if (rowStep > 0 && base > 1e-6) base = Math.ceil((base - 1e-6) / rowStep) * rowStep;
       const top = base + p.mt;
-      p.c.x = pl + p.ml;
+      // An auto horizontal margin takes the room the spanner leaves in the box, and two of them
+      // share it (CSS 2.1 §10.3.3), so `margin: 0 auto` centres the spanner across the columns.
+      let left = p.ml;
+      const autoL = sizeUnit(p.c, P.P_MARGIN_LEFT) === P.U_AUTO;
+      const autoR = sizeUnit(p.c, P.P_MARGIN_RIGHT) === P.U_AUTO;
+      if (autoL || autoR) {
+        const spare = Math.max(0, innerW - p.c.w - p.ml - p.mr);
+        left += autoL && autoR ? spare / 2 : autoL ? spare : 0;
+      }
+      p.c.x = pl + left;
       p.c.y = pt + top;
       place(p.c);
-      contentH = Math.max(contentH, top + p.h);
+      // The spanner's own margin-bottom is part of what the box holds: it sits between the
+      // spanner and whatever the columns below it reach, and the box is as tall as both.
+      contentH = Math.max(contentH, top + p.h + p.mb);
       base = contentH;
       if (rowStep > 0) base = Math.ceil((base - 1e-6) / rowStep) * rowStep;
       i = j + 1;

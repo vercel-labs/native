@@ -40,6 +40,13 @@ body { margin: 0; background: #ffffff; font: 10px/1 sans-serif; }
 #m6 #f2 { margin-top: 20px; }
 #m7 { columns: 2; column-height: 25px; column-wrap: wrap; column-gap: 0; width: 200px; margin-top: 20px; }
 #m7 > div { height: 60px; font-size: 0; background: #0000ff; }
+#m8 { columns: 2; column-gap: 0; width: 200px; margin-top: 20px; }
+#m8 #s8 { column-span: all; height: 10px; margin: 5% 10%; background: #0000ff; }
+#m9 { columns: 2; column-gap: 0; width: 200px; margin-top: 20px; }
+#m9 #s9 { column-span: all; width: 100px; height: 10px; margin: 0 auto; background: #00ff00; }
+#m10 { columns: 2; column-gap: 0; width: 200px; height: 100px; column-fill: auto; margin-top: 20px; }
+#m10 > div { height: 20px; font-size: 0; }
+#m10 #q10 { margin-left: 10%; background: #ffff00; }
 .c1 { background: #ff0000; } .c2 { background: #00ff00; } .c3 { background: #0000ff; } .c4 { background: #ffff00; }
 </style></head><body>
 <div id="m0"><div id="g1"><div id="g1a"></div><div id="g1b"></div></div></div>
@@ -50,6 +57,9 @@ body { margin: 0; background: #ffffff; font: 10px/1 sans-serif; }
 <div id="m4"><div id="d1"></div><div id="d2"></div><div id="d3"></div><div id="d4"></div></div>
 <div id="m5"><div id="e1"></div><div id="e2"></div><div id="e3"></div><div id="e4"></div></div>
 <div id="m6"><div id="f1"></div><div id="f2"></div></div>
+<div id="m8"><div id="s8"></div></div>
+<div id="m9"><div id="s9"></div></div>
+<div id="m10"><div id="q10"></div></div>
 <script src="app.ts"></script>
 </body></html>`;
 
@@ -59,7 +69,7 @@ window.addEventListener("load", () => {
   for (const id of ["m0", "g1", "g1a", "g1b",
                     "m1", "a1", "a2", "a3", "a4", "m2", "b1", "b2", "m3", "c1", "s3", "c2",
                     "m4", "d1", "d2", "d3", "d4", "m5", "e1", "e2", "e3", "e4", "m6", "f1", "f2",
-                    "m7", "n7"]) {
+                    "m7", "n7", "m8", "s8", "m9", "s9", "m10", "q10"]) {
     const r = document.getElementById(id)!.getBoundingClientRect();
     rects.push([id, Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)]);
   }
@@ -147,6 +157,28 @@ check("columns of a column height wrap into rows a row gap apart",
   mt7 !== undefined && near(rects.m7?.[3], 60) &&
   c7[0] === "0,0,255" && c7[1] === "0,0,255" && c7[2] === "255,255,255" && c7[3] === "0,0,255",
   `${c7.join(" / ")} ${JSON.stringify([rects.m7, rects.n7])}`);
+
+// A spanner is laid out across the columns, so its containing block is the box's content box: a
+// `5% 10%` margin measures 10px above and below and 20px on each side of a 200px box, not of the
+// 100px column it would sit in. The box holds the whole spanner, its bottom margin included.
+const mt8 = rects.m8?.[1];
+check("a spanner's percentage margins resolve against the box, not a column",
+  mt8 !== undefined && near(rects.s8?.[0], (rects.m8?.[0] ?? 0) + 20) && near(rects.s8?.[1], mt8 + 10) &&
+  near(rects.s8?.[2], 160),
+  JSON.stringify([rects.m8, rects.s8]));
+check("the box is as tall as the spanner and the bottom margin after it",
+  near(rects.m8?.[3], 30), JSON.stringify(rects.m8));
+// An auto horizontal margin takes the room the spanner leaves, so `margin: 0 auto` centres it.
+const mt9 = rects.m9?.[1];
+check("auto margins centre a spanner across the columns",
+  mt9 !== undefined && near(rects.s9?.[0], (rects.m9?.[0] ?? 0) + 50) && near(rects.s9?.[1], mt9),
+  JSON.stringify([rects.m9, rects.s9]));
+// A child that stays inside a column measures its `%` margins against that column.
+const mt10 = rects.m10?.[1];
+check("a child inside a column resolves its percentage margins against the column",
+  mt10 !== undefined && near(rects.q10?.[0], (rects.m10?.[0] ?? 0) + 10) && near(rects.q10?.[1], mt10) &&
+  near(rects.q10?.[2], 90),
+  JSON.stringify([rects.m10, rects.q10]));
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);
