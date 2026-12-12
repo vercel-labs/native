@@ -86,7 +86,7 @@ check("em resolves against the element's font size", field("f", "translate") ===
   && field("f", "transform") === "matrix(1, 0, 0, 1, 40, 0)", got("f"));
 check("percentages stay percentages as Chrome reports them", field("g", "translate") === "translate(50%, 0px)"
   && field("g", "transform") === "matrix(1, 0, 0, 1, 5, 0)", got("g"));
-check("a one-value translate reports both axes", field("h", "translate") === "translate(16px, 0)", got("h"));
+check("a one-value translate reports both axes, the zero with its unit", field("h", "translate") === "translate(16px, 0px)", got("h"));
 check("a remaining calc() folds to pixels", field("i", "translate") === "translate(5px, 0px)"
   && field("i", "transform") === "matrix(1, 0, 0, 1, 5, 0)", got("i"));
 check("the transform function's pair translates both axes", field("j", "transform") === "matrix(1, 0, 0, 1, 16, 16)", got("j"));
