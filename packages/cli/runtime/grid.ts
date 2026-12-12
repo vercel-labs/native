@@ -7,7 +7,7 @@
 
 import * as P from "../shared/props.ts";
 import type { Node } from "./dom.ts";
-import { cqUnitPx, exprLength } from "./style.ts";
+import { cqUnitPx, exprLength, lineHeightPx } from "./style.ts";
 import { rootFontSize } from "./root-size.ts";
 import { fontMetrics, textWidth } from "./layout/text.ts";
 import { viewport } from "./layout/box-model.ts";
@@ -219,7 +219,10 @@ export function trackPx(size: TrackSize, el: Node, base: number): number {
     case P.U_PCT: return (v / 100) * base;
     case P.U_EM: return v * el.sv[P.P_FONT_SIZE];
     case P.U_REM: return v * rootFontSize();
-    case P.U_LH: return v * el.sv[P.P_LINE_HEIGHT];
+    // An lh is the computed line height of the element the track belongs to, with `normal` taken
+    // from the font's metrics (CSS Values 4 §6.1.1): the stored style value holds neither the
+    // font's metrics nor the font size a number multiplies.
+    case P.U_LH: return v * lineHeightPx(el);
     case P.U_EX: return v * fontMetrics(el)[2];
     case P.U_CH: return v * textWidth(el, "0");
     case P.U_VW: return (v / 100) * viewport.w;
