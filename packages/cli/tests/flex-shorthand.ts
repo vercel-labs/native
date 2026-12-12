@@ -1,6 +1,7 @@
 // The `flex` and `flex-flow` shorthands: a math function in a flex-basis keeps its own spaces
-// (`flex: 0 0 calc(50% - 20px)`, which Tailwind writes), and flex-flow resets the longhand its
-// value doesn't name, matching its keywords however they are spelled.
+// (`flex: 0 0 calc(50% - 20px)`, which Tailwind writes), the factors are one contiguous pair with
+// the basis at one end of them, and flex-flow resets the longhand its value doesn't name, matching
+// its keywords however they are spelled.
 //   npm test
 
 import * as P from "../shared/props.ts";
@@ -112,6 +113,60 @@ check("flex: 0 0 calc(50% - 20px) 1 is invalid",
   set("flex", "0 0 calc(50% - 20px) 1").error === null && set("flex", "0 0 calc(50% - 20px) 1").decls.length === 0);
 check("flex: 0 calc(50% - 20px) calc(20% + 1px) is invalid",
   set("flex", "0 calc(50% - 20px) calc(20% + 1px)").decls.length === 0);
+
+// ---------------------------------------------------------------------------
+// The factors are one contiguous pair, in order, with the basis at one end
+
+// `[ <'flex-grow'> <'flex-shrink'>? || <'flex-basis'> ]` (CSS Flexible Box Layout 1 §7.1): the
+// basis may come first or last, never between the two factors, so `flex: 1 calc(50% - 20px) 2`
+// names no value at all.
+{
+  const growShrink = (v: string): number[] | null => {
+    const r = set("flex", v);
+    if (r.error !== null || r.decls.length !== 3) return null;
+    return [r.decls[0].v, r.decls[1].v];
+  };
+  const basis = (v: string): Decl | undefined => set("flex", v).decls.find((d) => d.p === P.P_FLEX_BASIS);
+
+  for (const [v, factors] of [
+    ["1 2 calc(50% - 20px)", [1, 2]],
+    ["calc(50% - 20px) 1 2", [1, 2]],
+    ["1 calc(50% - 20px)", [1, 1]],
+    ["calc(50% - 20px) 1", [1, 1]],
+    ["0 0 0", [0, 0]],
+  ] as [string, number[]][]) {
+    const got = growShrink(v);
+    check(`flex: ${v} keeps the factor pair together`,
+      got !== null && got[0] === factors[0] && got[1] === factors[1], JSON.stringify([got, set("flex", v).decls]));
+  }
+  // The basis follows the pair at either end, and a third bare number is the zero-length basis.
+  check("flex: 1 2 calc(50% - 20px) puts the basis last",
+    basis("1 2 calc(50% - 20px)")?.u === P.U_EXPR, JSON.stringify(basis("1 2 calc(50% - 20px)")));
+  check("flex: calc(50% - 20px) 1 2 puts the basis first",
+    basis("calc(50% - 20px) 1 2")?.u === P.U_EXPR, JSON.stringify(basis("calc(50% - 20px) 1 2")));
+  const zero = set("flex", "0 0 0");
+  check("flex: 0 0 0 is a zero-length basis after the pair",
+    zero.error === null && zero.decls.length === 3 && zero.decls[2].v === 0 && zero.decls[2].u === P.U_PX,
+    JSON.stringify(zero.decls));
+  // Two zeros are the pair without a basis, which is `0%`; the third one is what makes it a length.
+  const pair = set("flex", "0 0");
+  check("flex: 0 0 is the pair and the 0% basis it leaves out",
+    pair.error === null && pair.decls.length === 3 && pair.decls[2].v === 0 && pair.decls[2].u === P.U_PCT,
+    JSON.stringify(pair.decls));
+
+  for (const [v, why] of [
+    ["1 calc(50% - 20px) 2", "puts the basis between the two factors"],
+    ["1 20px 2", "puts the basis between the two factors"],
+    ["1 auto 2", "puts the basis between the two factors"],
+    ["1 2 3", "names a third factor"],
+    ["calc(50% - 20px) 1 calc(20% + 1px)", "names a second basis"],
+    ["20px 1 2 1", "names four tokens"],
+  ] as [string, string][]) {
+    const r = set("flex", v);
+    check(`flex: ${v} is invalid: it ${why}`, r.error === null && r.decls.length === 0,
+      JSON.stringify([r.error, r.decls]));
+  }
+}
 
 // The keywords are matched however they are spelled, and nothing else changed about them.
 {

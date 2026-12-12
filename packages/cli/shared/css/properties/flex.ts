@@ -126,35 +126,40 @@ export function flexProperty(prop: string, value: string, out: Decl[]): string |
         return null;
       }
       if (parts.length === 0) return `invalid value '${value}' for 'flex'`;
-      // `flex: <grow> <shrink>? || <basis>`: the basis is optional and comes either side of the
-      // two factors, and a factor left out is 1. A bare number fills the factor slots, in order;
-      // a factor left out of `flex: <number>` is `0%`, not zero pixels (CSS Flexbox 7.1.1). A
-      // third number, or a second basis, makes the declaration invalid.
-      let grow = 1;
-      let shrink = 1;
-      let growSet = false;
-      let shrinkSet = false;
+      // `[ <'flex-grow'> <'flex-shrink'>? || <'flex-basis'> ]` (CSS Flexible Box Layout 1 §7.1):
+      // the factors are one or two numbers, contiguous and in that order, and the basis is at
+      // most one, at either end of them. A basis between the two factors names no value
+      // (`flex: 1 40px 2`), and neither does a third factor or a second basis. A factor left out
+      // is 1, and the basis `flex: <number>` leaves out is `0%`, not zero pixels (CSS Flexible
+      // Box Layout 1 §7.1.1).
+      // Each token is a number (a factor), a length (the basis), or both (`0`), so the token count
+      // alone doesn't say which slot a token fills. The grammar's readings are tried in its own
+      // order — the factors first — and the first one whose tokens all fit names the value.
+      const number = (part: string): number | null => /^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$/.test(part) ? Number(part) : null;
+      const length = (part: string): Len | null => parseLength(part, true, true);
+      const fits = (shape: string): boolean =>
+        [...shape].every((slot, i) => slot === "F" ? number(parts[i]) !== null : length(parts[i]) !== null);
+      const shapes: Record<number, string[]> = { 1: ["F", "B"], 2: ["FF", "FB", "BF"], 3: ["FFB", "BFF"] };
+      const reading = (shapes[parts.length] ?? []).find(fits);
+      // A token that is neither a number nor a length is a value this build doesn't know, and keeps
+      // its diagnostic. Every other shape the grammar lacks is invalid CSS, which drops the
+      // declaration, as does a factor below zero (`<'flex-grow'>` is a `<number [0,∞]>`).
+      if (reading === undefined) {
+        return parts.every((part) => number(part) !== null || length(part) !== null) ? null : `unsupported value '${value}' for 'flex'`;
+      }
+      let grow = 1, shrink = 1;
       let basis: Len = { v: 0, u: P.U_PCT };
-      let basisSet = false;
-      for (const part of parts) {
-        const l = parseLength(part, true, true);
-        const numeric = /^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$/.test(part);
-        // A bare zero is a factor while a factor slot is free, and the basis `0` once both are
-        // taken: the grammar reads it as a length only where no factor can go.
-        if (numeric && !(growSet && shrinkSet && !basisSet && l !== null)) {
-          const n = Number(part);
-          // A negative factor, a third one, or a second basis is invalid CSS, which drops the
-          // declaration; a token that is neither a number nor a length is a value this build
-          // doesn't know and keeps its diagnostic.
-          if (!(n >= 0)) return null;
-          if (!growSet) { grow = n; growSet = true; }
-          else if (!shrinkSet) { shrink = n; shrinkSet = true; }
-          else return null;
-        } else if (l !== null) {
-          if (basisSet) return null;
+      let factors = 0;
+      for (let i = 0; i < reading.length; i++) {
+        if (reading[i] === "B") {
+          const l = length(parts[i]);
+          if (l === null) return null;
           basis = l;
-          basisSet = true;
-        } else return `unsupported value '${value}' for 'flex'`;
+          continue;
+        }
+        const n = number(parts[i]);
+        if (n === null || !(n >= 0)) return null;
+        if (factors++ === 0) grow = n; else shrink = n;
       }
       out.push({ p: P.P_FLEX_GROW, v: grow, u: 0 }, { p: P.P_FLEX_SHRINK, v: shrink, u: 0 }, { p: P.P_FLEX_BASIS, v: basis.v, u: basis.u });
       return null;
