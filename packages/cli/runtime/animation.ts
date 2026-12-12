@@ -11,6 +11,7 @@ import { EXPR_LEAF, EXPR_SUM, exprRows } from "../shared/css/length-exprs.ts";
 import { AnimationEvent, Element, TransitionEvent, dispatch, parseKeyframes, type Node } from "./dom.ts";
 import { dirty, incremental, invalidateStyleOf, markFullPaint, markLayoutDirty, markPaintDirty } from "./invalidation.ts";
 import { invalidateComposite } from "./compositor.ts";
+import { paintOnlyProp } from "./style.ts";
 import { flushLayoutHook } from "./layout-flush-hook.ts";
 import { matrixRow, rowMatrix } from "./transform.ts";
 import { rootFontSize } from "./root-size.ts";
@@ -1367,26 +1368,39 @@ function pseudoText(el: Element): string {
 // ---------------------------------------------------------------------------
 // Per-frame updates
 
-/** One property value for this frame. */
-class Value {
-  p: number = 0;
-  v: number = 0;
-  u: number = 0;
+// The values one element's update produced this frame, as parallel arrays: a frame that moves a
+// dozen properties allocates nothing, and looking up a property is a stamp rather than a scan.
+const outP: number[] = [];
+const outV: number[] = [];
+const outU: number[] = [];
+const outIndex = new Int32Array(P.PROP_COUNT);
+const outSeen = new Int32Array(P.PROP_COUNT);
+let outStamp = 0;
+let outCount = 0;
+
+function outBegin(): void {
+  outStamp++;
+  if (outStamp === 0x7fffffff) {
+    outSeen.fill(0);
+    outStamp = 1;
+  }
+  outCount = 0;
 }
 
-function addValue(out: Value[], p: number, v: number, u: number): void {
-  for (const x of out) {
-    if (x.p === p) {
-      x.v = v;
-      x.u = u;
-      return;
-    }
+/** Files a value: a later one for the same property replaces the earlier, as the cascade of runs does. */
+function addValue(p: number, v: number, u: number): void {
+  if (outSeen[p] === outStamp) {
+    const i = outIndex[p];
+    outV[i] = v;
+    outU[i] = u;
+    return;
   }
-  const x = new Value();
-  x.p = p;
-  x.v = v;
-  x.u = u;
-  out.push(x);
+  outSeen[p] = outStamp;
+  outIndex[p] = outCount;
+  outP[outCount] = p;
+  outV[outCount] = v;
+  outU[outCount] = u;
+  outCount++;
 }
 
 /** The direction-adjusted progress of one iteration. */
@@ -1509,7 +1523,7 @@ function blockComposite(row: readonly number[]): number {
 }
 
 /** Adds the values an animation shows at `t` of the way through. */
-function applyKeyframes(a: KeyframeRun, t: number, el: Element, out: Value[]): void {
+function applyKeyframes(a: KeyframeRun, t: number, el: Element): void {
   const current = el.sv[P.P_COLOR];
   const st = states.get(el);
   for (const p of a.props) {
@@ -1548,7 +1562,7 @@ function applyKeyframes(a: KeyframeRun, t: number, el: Element, out: Value[]): v
         v = st.base[p] + v * copies;
       }
     }
-    addValue(out, p, v, u);
+    addValue(p, v, u);
   }
   if (a.customs.length > 0) applyCustomKeyframes(a, t, el);
 }
@@ -1716,24 +1730,53 @@ function isCompositorProperty(p: number): boolean {
   return COMPOSITOR_PROPS.indexOf(p) >= 0;
 }
 
+/** The properties that can make the box a containing block for its out-of-flow descendants (see
+ *  layout/positioned.ts). What matters is the effect of the value, not whether it is set: see
+ *  containmentEffect below. */
+const CONTAINING_BLOCK_PROPS: number[] = [
+  P.P_FILTER, P.P_BACKDROP_FILTER, P.P_CLIP_PATH, P.P_MASK_IMAGE, P.P_PERSPECTIVE,
+  P.P_BACKFACE_VISIBILITY, P.P_CONTAIN, P.P_WILL_CHANGE,
+];
+
+/**
+ * What layout reads from one of those values: `contain` carries its own bits, so moving between two
+ * set values can still add or drop containment — size and its two axes change the box's intrinsic
+ * size, layout and paint make it a containing block, style scopes counters and quotes; `will-change`
+ * promises a list, and a different promise is a different effect; the rest are on or off.
+ */
+const CONTAINMENT_BITS = P.CONTAIN_SIZE | P.CONTAIN_LAYOUT | P.CONTAIN_STYLE | P.CONTAIN_PAINT |
+  P.CONTAIN_INLINE_SIZE | P.CONTAIN_BLOCK_SIZE;
+
+function containmentEffect(p: number, v: number, u: number): number {
+  if (p === P.P_CONTAIN) return v & CONTAINMENT_BITS;
+  if (p === P.P_WILL_CHANGE) return v;
+  return v !== INITIAL_V[p] || u !== INITIAL_U[p] ? 1 : 0;
+}
+
+/** The family's effect before this update wrote anything, so the change can be seen afterwards. */
+const cbBefore = new Int32Array(CONTAINING_BLOCK_PROPS.length);
+
 /**
  * Advances one element's transitions and animations and writes the values they show over the
  * cascade. Returns false when nothing is left to update. `propagate` asks for another style pass
  * when an inherited property moved, so the element's descendants follow it.
  */
 function updateElement(el: Element, st: AnimState, propagate: boolean): boolean {
-  const out: Value[] = [];
+  outBegin();
+  for (let i = 0; i < CONTAINING_BLOCK_PROPS.length; i++) {
+    cbBefore[i] = containmentEffect(CONTAINING_BLOCK_PROPS[i], el.sv[CONTAINING_BLOCK_PROPS[i]], el.su[CONTAINING_BLOCK_PROPS[i]]);
+  }
   for (const t of st.trans) {
     const local = clock - t.start - t.delay;
     if (local < 0) {
-      addValue(out, t.p, t.fromV, t.fromU);
+      addValue(t.p, t.fromV, t.fromU);
     } else if (local >= t.dur) {
       // A frame that skipped the whole active phase still reports its start, then its end.
       if (!t.started) {
         t.started = true;
         queue("transitionstart", el, P.PROPERTY_NAMES[t.p], "", 0);
       }
-      addValue(out, t.p, t.toV, t.toU);
+      addValue(t.p, t.toV, t.toU);
       t.done = true;
       queue("transitionend", el, P.PROPERTY_NAMES[t.p], "", t.dur);
     } else {
@@ -1743,7 +1786,7 @@ function updateElement(el: Element, st: AnimState, propagate: boolean): boolean 
         queue("transitionstart", el, P.PROPERTY_NAMES[t.p], "", 0);
       }
       const mixed = transitionValue(el, t, el.sv[P.P_COLOR]);
-      addValue(out, t.p, mixed[0], mixed[1]);
+      addValue(t.p, mixed[0], mixed[1]);
     }
   }
   for (let i = st.trans.length - 1; i >= 0; i--) {
@@ -1766,7 +1809,7 @@ function updateElement(el: Element, st: AnimState, propagate: boolean): boolean 
       const total = a.iter < 0 ? -1 : a.dur * a.iter;
       if (local < 0) {
         // Before its delay: only a backwards fill shows anything.
-        if (a.fill === P.AF_BACKWARDS || a.fill === P.AF_BOTH) applyKeyframes(a, directed(a.dir, 0, 0), el, out);
+        if (a.fill === P.AF_BACKWARDS || a.fill === P.AF_BOTH) applyKeyframes(a, directed(a.dir, 0, 0), el);
         continue;
       }
       if (total >= 0 && local >= total) {
@@ -1780,7 +1823,7 @@ function updateElement(el: Element, st: AnimState, propagate: boolean): boolean 
         const held = a.handle;
         a.handle = null;
         settle(held);
-        if (a.fill === P.AF_FORWARDS || a.fill === P.AF_BOTH) applyKeyframes(a, endProgress(a), el, out);
+        if (a.fill === P.AF_FORWARDS || a.fill === P.AF_BOTH) applyKeyframes(a, endProgress(a), el);
         continue;
       }
       // The active phase.
@@ -1797,9 +1840,9 @@ function updateElement(el: Element, st: AnimState, propagate: boolean): boolean 
         if (iter > 0 && a.lastIter >= 0) queue("animationiteration", el, "", animNames.name(a.name), iter * a.dur);
         a.lastIter = iter;
       }
-      applyKeyframes(a, directed(a.dir, iter, frac), el, out);
+      applyKeyframes(a, directed(a.dir, iter, frac), el);
     } else {
-      if (a.fill === P.AF_FORWARDS || a.fill === P.AF_BOTH) applyKeyframes(a, endProgress(a), el, out);
+      if (a.fill === P.AF_FORWARDS || a.fill === P.AF_BOTH) applyKeyframes(a, endProgress(a), el);
     }
   }
 
@@ -1810,18 +1853,27 @@ function updateElement(el: Element, st: AnimState, propagate: boolean): boolean 
   // A value that only moves how the box is composited leaves its style and layout alone: the
   // frame updates the recorded layer instead of painting the page again (compositor.ts).
   let compositorOnly = true;
+  // A value that only changes what the box paints moves no box: the frame repaints the box and
+  // leaves layout alone, as a colour write from script does.
+  let movesLayout = false;
   const moved = (p: number): void => {
     changed = true;
-    if (!isCompositorProperty(p)) compositorOnly = false;
+    if (!isCompositorProperty(p)) {
+      compositorOnly = false;
+      // The paint-only table leaves out what descendants read from the box; the containing-block
+      // family among those is decided by the effect comparison below, so a filter that stays set
+      // is free.
+      if (!paintOnlyProp(p) && CONTAINING_BLOCK_PROPS.indexOf(p) < 0) movesLayout = true;
+    }
     if (P.INHERITED.indexOf(p) >= 0) inherited = true;
   };
-  for (const x of out) {
-    if (el.sv[x.p] !== x.v || el.su[x.p] !== x.u) moved(x.p);
+  for (let i = 0; i < outCount; i++) {
+    const p = outP[i];
+    if (el.sv[p] !== outV[i] || el.su[p] !== outU[i]) moved(p);
   }
   for (const p of st.props) {
-    let kept = false;
-    for (const x of out) if (x.p === p) kept = true;
-    if (!kept && (el.sv[p] !== st.base[p] || el.su[p] !== st.baseU[p])) {
+    if (outSeen[p] === outStamp) continue;
+    if (el.sv[p] !== st.base[p] || el.su[p] !== st.baseU[p]) {
       el.sv[p] = st.base[p];
       el.su[p] = st.baseU[p];
       moved(p);
@@ -1830,14 +1882,29 @@ function updateElement(el: Element, st: AnimState, propagate: boolean): boolean 
   st.props.length = 0;
   // An animated value can be a font setting, so the node's remembered run goes with it.
   el.featValid = false;
-  for (const x of out) {
-    el.sv[x.p] = x.v;
-    el.su[x.p] = x.u;
-    if (st.props.indexOf(x.p) < 0) st.props.push(x.p);
+  for (let i = 0; i < outCount; i++) {
+    const p = outP[i];
+    el.sv[p] = outV[i];
+    el.su[p] = outU[i];
+    st.props.push(p);
   }
   if (changed) {
+    for (let i = 0; i < CONTAINING_BLOCK_PROPS.length; i++) {
+      const p = CONTAINING_BLOCK_PROPS[i];
+      if (containmentEffect(p, el.sv[p], el.su[p]) !== cbBefore[i]) {
+        movesLayout = true;
+        compositorOnly = false;
+        break;
+      }
+    }
     if (compositorOnly) {
       invalidateComposite(el);
+    } else if (!movesLayout) {
+      // A paint-only frame still has to cover what it painted before: with incremental layout the
+      // box's own bounds are the damage; without it the frame repaints the page, as the layout
+      // branch below does, so a shadow or outline that shrinks leaves no pixels behind.
+      if (incremental.on) markPaintDirty(el);
+      else markFullPaint();
     } else {
       dirty.layout = true;
       // A box that moved paints its own bounds; with incremental layout the boxes after it are
