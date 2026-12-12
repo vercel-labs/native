@@ -2662,8 +2662,23 @@ export class Node extends EventTarget {
   gridColMin: number[] = [];
   gridColMax: number[] = [];
   gridColAuto: number[] = [];
+  /** A column-subgrid's edge placeholders, as [side, lo, hi, occupied, min, max, auto] groups in
+   *  its own columns (see `edgePlaceholders` in the grid layout). */
+  gridColEdges: number[] = [];
   gridColGapUsed = 0;
   sgRows: number[] = [];
+  /** The parent's fixed size for each column a column-subgrid adopts, NaN for one sized from
+   *  content, in the subgrid's own order: a spanning item's room skips the fixed ones. */
+  sgColFixed: number[] = [];
+  /** How far past its first adopted column a column-subgrid's start margin, border and padding
+   *  reach (zero or less): its later lines still sit on its parent's, so they move back by it. */
+  sgColLead = 0;
+  /** The same for the first row a row-subgrid adopts. */
+  sgRowLead = 0;
+  /** The start and end margin, border and padding of the column-subgrids it sits in that share
+   *  its first and last lines, in its own order: an item spanning from a fixed edge column asks
+   *  for those as well as its own. */
+  sgColOuter: number[] = [0, 0];
   sgColGap = 0;
   sgRowGap = 0;
   sgColSet = false;
