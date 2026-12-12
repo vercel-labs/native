@@ -72,11 +72,11 @@ html, body { margin: 0; width: ${W}px; height: ${H}px; background: #ffffff; }
 </style></head><body><div id="bg"></div><div id="panel"></div><div id="group"></div></body></html>`;
 }
 
-function build(name: string, html: string): string {
+function build(name: string, html: string, script = "console.log('ready');\n"): string {
   const d = join(dir, name);
   mkdirSync(d, { recursive: true });
   writeFileSync(join(d, "index.html"), html);
-  writeFileSync(join(d, "app.ts"), "console.log('ready');\n");
+  writeFileSync(join(d, "app.ts"), script);
   const exe = join(d, "app");
   const b = spawnSync("node", ["compiler/cli.ts", "build", d, "-o", exe], { encoding: "utf8" });
   ok(`${name}: the page builds`, b.status === 0, (b.stderr ?? "").slice(-600));
@@ -209,6 +209,28 @@ ${css}
               `mean=${d.mean.toFixed(3)}`);
   ok("backdrop-rotated: the frame keeps the replay", st.frames === 0, `${st.frames} GPU frames`);
   ok("backdrop-rotated: the picture matches the replay", d.size && d.max === 0, `max ${d.max}/255`);
+}
+
+{
+  // A backdrop inside a box the compositor kept as its own recorded layer, inside a chunk the
+  // lowering refuses for a clip path: the chunk's own raster would draw the layer's retained
+  // pixels, not the scene behind the element, so the frame must replay. Finding the backdrop means
+  // following the layer reference the chunk draws (the seam test pins that scan directly).
+  const css = `#outer { position: absolute; left: 20px; top: 20px; width: 200px; height: 140px;
+    clip-path: polygon(0 0, 100% 0, 100% 100%, 0 100%); }
+  #anim { width: 200px; height: 140px; will-change: transform; }
+  #panel { position: absolute; left: 20px; top: 24px; width: 90px; height: 70px;
+    border-radius: 10px; background: rgba(255, 255, 255, 0.35); backdrop-filter: blur(5px); }`;
+  const markup = `<div id="outer"><div id="anim"><div id="panel"></div></div></div>`;
+  const exe = build("backdrop-layer-ref", striped(css, markup));
+  const off = shot(exe, "backdrop-layer-ref-off", false);
+  const on = shot(exe, "backdrop-layer-ref-on", true);
+  const d = diff(off.image, on.image);
+  const st = stats(on.log);
+  console.log(`# backdrop-layer-ref: frames=${st.frames} cancelled=${st.cancelled} max=${d.max} ` +
+              `mean=${d.mean.toFixed(3)}`);
+  ok("backdrop-layer-ref: the frame keeps the replay", st.frames === 0, `${st.frames} GPU frames`);
+  ok("backdrop-layer-ref: the picture matches the replay", d.size && d.max === 0, `max ${d.max}/255`);
 }
 
 /** A backdrop filter inside an element that needs a group of its own (an opacity) or inside

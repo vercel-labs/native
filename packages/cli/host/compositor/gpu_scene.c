@@ -2037,22 +2037,37 @@ static int scene_alpha_passthrough(GpuScene *s, SceneList list, int list_id, siz
   return 1;
 }
 
-/** Whether a chunk's range carries a backdrop filter. A chunk the lowering refuses for any
- *  reason cannot become a CPU span when it does: the span's own raster cannot see the scene
- *  behind the element, so the frame keeps the replay instead. */
-static int scene_chunk_has_backdrop(const CompWalkChunk *c) {
-  SceneList list = scene_list(c->list_id);
-  if (list.src == NULL || c->count <= 0) return 0;
-  size_t first = (size_t)c->first, end = first + (size_t)c->count;
-  if (end > list.count) return 0;
-  for (size_t i = first; i < end; i++) {
+/** Whether a command range holds a backdrop filter, following the recorded layers it draws: a
+ *  backdrop inside a layer is just as impossible for a chunk's own raster to reproduce, since the
+ *  span would draw the layer's retained pixels, not the scene behind the element. */
+static int scene_range_has_backdrop(SceneList list, size_t first, size_t last, int depth) {
+  if (list.src == NULL || depth > 6) return 0;
+  if (last > list.count) last = list.count;
+  for (size_t i = first; i < last; i++) {
     const Cmd *cmd = scene_cmd(&list, i);
-    if (cmd == NULL || cmd->kind != CMD_EFFECT_PUSH || cmd->text == NULL) continue;
+    if (cmd == NULL) continue;
+    if (cmd->kind == CMD_LAYER_REF) {
+      if (cmd->layer < 0) continue;
+      SceneList inner = scene_list(cmd->layer);
+      if (scene_range_has_backdrop(inner, 0, inner.count, depth + 1)) return 1;
+      continue;
+    }
+    if (cmd->kind != CMD_EFFECT_PUSH || cmd->text == NULL) continue;
     EffectSpec spec;
     effect_spec_parse(&spec, cmd->text);
     if (spec.bcount != 0) return 1;
   }
   return 0;
+}
+
+/** Whether a chunk's range carries a backdrop filter. A chunk the lowering refuses for any reason
+ *  cannot become a CPU span when it does: the span's own raster cannot see the scene behind the
+ *  element, so the frame keeps the replay instead. */
+static int scene_chunk_has_backdrop(const CompWalkChunk *c) {
+  SceneList list = scene_list(c->list_id);
+  if (list.src == NULL || c->count <= 0) return 0;
+  return scene_range_has_backdrop(list, (size_t)c->first,
+                                  (size_t)c->first + (size_t)c->count, 0);
 }
 
 static int scene_chunk_gpu(GpuScene *s, const CompWalkChunk *c, int pw, int ph) {
