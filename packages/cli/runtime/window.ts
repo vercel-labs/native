@@ -3,7 +3,7 @@
 // can share them; the DOM reaches the window object through document.defaultView.
 
 import type { Element, EventListener, EventListenerOrEventListenerObject, ListenerOptions, OnErrorEventHandler, ScrollToOptions, Selection, WindowEventMap } from "./dom.ts";
-import { BeforeUnloadEvent, Event, EventTarget, MediaQueryListEvent, MutationObserver, ResizeObserver, currentEvent, customElements, dispatch, document, dirty, getComputedStyle, hasTransientActivation, hasEverActivated, consumeUserActivation, setCurrentEvent, setDefaultView, setWindowEventHost, trusted } from "./dom.ts";
+import { BeforeUnloadEvent, Event, EventTarget, MediaQueryListEvent, MutationObserver, ResizeObserver, callEventListener, currentEvent, customElements, dispatch, document, dirty, getComputedStyle, hasTransientActivation, hasEverActivated, consumeUserActivation, setCurrentEvent, setDefaultView, setWindowEventHost, trusted } from "./dom.ts";
 import { CSS } from "./cssom.ts";
 import { rasterScale } from "./device.ts";
 import { URL } from "./url.ts";
@@ -29,6 +29,7 @@ import { setTargetText } from "./target-text.ts";
 import { Clipboard } from "./clipboard.ts";
 import { ErrorEvent } from "./events.ts";
 import { setFollowLinkHook } from "./link-hook.ts";
+import { setReportExceptionHook } from "./exception-hook.ts";
 import { WindowControlsOverlay, WindowControlsOverlayGeometryChangeEvent, windowControlsOverlay } from "./window-controls.ts";
 
 // The audio element's engine registers here as the window loads, before any page markup is built.
@@ -655,6 +656,9 @@ export interface WindowListenerEntry {
   capture: boolean;
   once: boolean;
   passive: boolean;
+  /** The DOM's removed flag: a dispatch that copied the list before the listener was removed
+   *  leaves it out (see ListenerEntry in dom.ts). */
+  removed: boolean;
 }
 
 /** The page's window. It is an EventTarget in the web's shape (composedPath() ends at it), while its
@@ -1202,8 +1206,8 @@ export class Window extends EventTarget {
       if (entry.capture === capture &&
         ((entry.fn !== null && entry.fn === listener) || (entry.object !== null && entry.object === listener))) return;
     }
-    if (typeof listener === "function") list.push({ fn: listener, object: null, capture: capture, once: once, passive: passive });
-    else list.push({ fn: null, object: listener, capture: capture, once: once, passive: passive });
+    if (typeof listener === "function") list.push({ fn: listener, object: null, capture: capture, once: once, passive: passive, removed: false });
+    else list.push({ fn: null, object: listener, capture: capture, once: once, passive: passive, removed: false });
   }
   removeEventListener<K extends keyof WindowEventMap>(type: K,
     listener: (event: WindowEventMap[K]) => void, options?: ListenerOptions | boolean): void;
@@ -1218,6 +1222,8 @@ export class Window extends EventTarget {
       const entry = list[i];
       const same = entry.fn !== null ? entry.fn === listener : entry.object === listener;
       if (same && entry.capture === capture) {
+        // The removed flag reaches a dispatch that already copied the list (WindowListenerEntry).
+        entry.removed = true;
         list.splice(i, 1);
         return;
       }
@@ -1232,19 +1238,21 @@ export class Window extends EventTarget {
   invokeWindowListeners(type: string, event: Event, capture: boolean): void {
     const list = this.windowListeners.get(type);
     if (list === undefined) return;
+    // A stopped event reaches no listener, and a listener that throws is reported rather than
+    // ending the dispatch (inner invoke), so the ones after it still run.
+    if (event.propagationStopped) return;
     event.eventPhase = capture ? Event.CAPTURING_PHASE : Event.BUBBLING_PHASE;
     const snapshot = list.slice();
     for (const entry of snapshot) {
+      if (entry.removed) continue;
       if (entry.capture !== capture) continue;
       if (entry.once) {
+        entry.removed = true;
         const at = list.indexOf(entry);
         if (at >= 0) list.splice(at, 1);
       }
       event.currentTarget = this as any;
-      event.passiveListener = entry.passive;
-      if (entry.fn !== null) entry.fn.call(this as any, event);
-      else if (entry.object !== null) (entry.object as { handleEvent(event: Event): void }).handleEvent(event);
-      event.passiveListener = false;
+      callEventListener(entry.fn, entry.object, entry.passive, this as any, event);
       if (event.immediateStopped) return;
     }
   }
@@ -1262,12 +1270,15 @@ export class Window extends EventTarget {
     if (event.dispatchFlag) throw new Error("InvalidStateError: Failed to execute 'dispatchEvent' on 'EventTarget': The event is already being dispatched.");
     if (!event.initialized) throw new Error("InvalidStateError: Failed to execute 'dispatchEvent' on 'EventTarget': The event's initialized flag is not set.");
     // This is a dispatch of its own, even for an event that travelled through the page before:
-    // its listeners hear it again, as EventTarget.dispatchEvent has it.
+    // its listeners hear it again, as EventTarget.dispatchEvent has it. The propagation flags are
+    // left as the event carries them, so stopPropagation() before the dispatch reaches no
+    // listener; dispatch ends with them clear, as the DOM's dispatch step has it. A dispatch at
+    // the window has no nodes on its path, and a listener's composedPath() is the window itself.
     event.dispatchFlag = true;
     event.windowCaptureRan = false;
     event.windowBubbleRan = false;
-    event.propagationStopped = false;
-    event.immediateStopped = false;
+    event.pathItems = [];
+    event.pathWindow = null;
     event.target = this as any;
     event.currentTarget = this as any;
     event.eventPhase = Event.AT_TARGET;
@@ -1282,9 +1293,12 @@ export class Window extends EventTarget {
       event.currentTarget = null;
       event.dispatchFlag = false;
       event.passiveListener = false;
-      // Dispatch ends with the propagation flags clear, as the DOM's dispatch step has it.
+      // Dispatch ends with the propagation flags clear, as the DOM's dispatch step has it, and the
+      // path empty, so a composedPath() call after the dispatch answers nothing.
       event.propagationStopped = false;
       event.immediateStopped = false;
+      event.pathItems = [];
+      event.pathWindow = null;
     }
     return !event.defaultPrevented;
   }
@@ -1710,6 +1724,29 @@ export function reportError(value: unknown): void {
 export function reportUncaughtError(e: unknown): void {
   reportError(e);
 }
+
+/**
+ * Reports an exception an event listener threw: the DOM's inner invoke reports it and carries on
+ * with the next listener, so one handler that throws doesn't hide the event from the rest. The
+ * report is the page's own, as reportError makes it: an error event at the window, then the
+ * console. That error event runs the window's listeners, so a listener that throws while a report
+ * is running is printed instead of reported again, which could otherwise repeat without end.
+ */
+let reportDepth = 0;
+export function reportListenerException(value: unknown): void {
+  if (reportDepth > 0) {
+    printReport(exceptionText !== null ? exceptionText(value, "Uncaught")
+      : "Uncaught " + thrownText(value) + thrownStack(value));
+    return;
+  }
+  reportDepth++;
+  try {
+    reportError(value);
+  } finally {
+    reportDepth--;
+  }
+}
+setReportExceptionHook(reportListenerException);
 setDefaultView(window);
 
 // A link follows its href: a target name opens or reuses that window, and everything else — no
@@ -1800,16 +1837,21 @@ function legacyErrorHandler(raw: OnErrorEventHandler): EventListener {
 export function dispatchWindow(event: Event): void {
   const list = window.windowListeners.get(event.type);
   // Through .call, as the DOM's own dispatch does: a listener typed for the narrower event
-  // class its type name maps to is called with the event as it is, not converted.
-  if (list !== undefined) {
+  // class its type name maps to is called with the event as it is, not converted. A stopped event
+  // reaches no listener, a removed one is left out, and a listener that throws is reported so the
+  // ones after it still run.
+  if (list !== undefined && !event.propagationStopped) {
     for (const entry of list.slice()) {
+      if (entry.removed) continue;
       // dispatch() runs the window's listeners for an event that travelled through the page;
       // a caller that sends that event on afterwards reaches only the phase dispatch left.
       if (entry.capture ? event.windowCaptureRan : event.windowBubbleRan) continue;
-      event.passiveListener = entry.passive;
-      if (entry.fn !== null) entry.fn.call(window, event);
-      else if (entry.object !== null) (entry.object as { handleEvent(event: Event): void }).handleEvent(event);
-      event.passiveListener = false;
+      if (entry.once) {
+        entry.removed = true;
+        const at = list.indexOf(entry);
+        if (at >= 0) list.splice(at, 1);
+      }
+      callEventListener(entry.fn, entry.object, entry.passive, window, event);
       if (event.immediateStopped) return;
     }
   }
