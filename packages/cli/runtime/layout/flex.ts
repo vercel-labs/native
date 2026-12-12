@@ -219,7 +219,7 @@ export function naturalLastBaseline(c: Node): number {
  *  none. A line along the cross axis has no such group to share, so it always takes the edge item
  *  (CSS Flexbox 8.5). */
 function lineBaselineSet(el: Node, items: Node[], ln: number[], startEdge: boolean, atStart: number, atEnd: number,
-  participate: boolean): number {
+  participate: boolean, innerW: number): number {
   if (participate) {
     let shared = NaN;
     for (const i of ln) {
@@ -227,8 +227,10 @@ function lineBaselineSet(el: Node, items: Node[], ln: number[], startEdge: boole
       const mode = alignFor(el, c);
       if (mode !== P.A_BASELINE && mode !== P.A_LAST_BASELINE) continue;
       if (sizeUnit(c, P.P_MARGIN_TOP) === P.U_AUTO || sizeUnit(c, P.P_MARGIN_BOTTOM) === P.U_AUTO) continue;
-      const b = mode === P.A_LAST_BASELINE ? naturalLastBaseline(c) : naturalBaseline(c);
-      const off = c.y + (b >= 0 ? b : c.h);
+      // The group shares the baseline its items were aligned on, a synthesized one included.
+      const mt = zeroIfNaN(len(c, P.P_MARGIN_TOP, innerW));
+      const [asc] = rowBaselineMetrics(el, c, mode === P.A_LAST_BASELINE, mt, zeroIfNaN(len(c, P.P_MARGIN_BOTTOM, innerW)));
+      const off = c.y - mt + asc;
       if (Number.isNaN(shared) || off > shared) shared = off;
     }
     if (!Number.isNaN(shared)) return shared;
@@ -238,33 +240,76 @@ function lineBaselineSet(el: Node, items: Node[], ln: number[], startEdge: boole
   return c.y + (b >= 0 ? b : c.h);
 }
 
+/** An item's own first or last (`last`) baseline along a row's cross axis, the container's block
+ *  axis, from its border-box top, or -1 when it has none there: a replaced box, a box without
+ *  line boxes, or one whose lines run the other way, since its baselines then cross that axis. */
+function rowItemBaseline(el: Node, c: Node, last: boolean): number {
+  if (isVerticalText(c) !== isVerticalText(el)) return -1;
+  const own = last ? naturalLastBaseline(c) : naturalBaseline(c);
+  if (own < 0) return own;
+  // A scroll container's baseline outside its border box is clamped to that edge (CSS Align 9.1).
+  const b = isScrollContainer(c) ? Math.min(Math.max(own, 0), c.h) : own;
+  // An item whose block axis runs the other way counts its baselines from the other edge.
+  return blockFlowOpposite(el, c) ? c.h - b : b;
+}
+
+/** Whether a vertical item's block flow runs opposite to its vertical container's: one is
+ *  written right to left and the other left to right. */
+function blockFlowOpposite(el: Node, c: Node): boolean {
+  if (!isVerticalText(el) || !isVerticalText(c)) return false;
+  const rl = (wm: number) => wm === P.WM_VERTICAL_RL || wm === P.WM_SIDEWAYS_RL;
+  return rl(usedWritingMode(el)) !== rl(usedWritingMode(c));
+}
+
+/** Whether a row item aligned on its first or last baseline (`mode`) joins the line's last
+ *  baseline-sharing group. An item of the opposite block flow has its first baseline nearest the
+ *  container's cross-end, so it shares a group with the others' last baselines (CSS Align 9.2). */
+function rowLastGroup(el: Node, c: Node, mode: number): boolean {
+  return (mode === P.A_LAST_BASELINE) !== blockFlowOpposite(el, c);
+}
+
+/** A row item's baseline metrics along the cross axis: the distance from its top margin edge to
+ *  its baseline (the ascent) and from that baseline to its bottom margin edge (the descent),
+ *  with margins `mt` and `mb`. An item without a baseline synthesizes one from its border box's
+ *  line-under edge, where all of the border box is ascent (CSS Align 9.1, CSS Flexbox 8.3). */
+function rowBaselineMetrics(el: Node, c: Node, last: boolean, mt: number, mb: number): [number, number] {
+  const own = rowItemBaseline(el, c, last);
+  const b = own >= 0 ? own : c.h;
+  return [mt + b, c.h - b + mb];
+}
+
 /** A column flex item's inline-axis baseline: its offset across the container from the item's
- *  border-box inline-start edge, and the side of the cross axis it lines up on (`true` for the
- *  end group). A vertical item brings the baseline of its block axis, the one that can run
- *  across a column container; a horizontal item has none, so one is synthesized from its edge.
- *  A box without a baseline of its own gets the line-under edge, its block-end side
- *  (CSS Align 9, CSS Flexbox 8.5). */
-function crossBaseline(el: Node, c: Node, last: boolean): [number, boolean] {
+ *  border-box edge at the cross-start side of the line (the right one where `mirrored`, as a
+ *  right-to-left horizontal container lays its lines out), and the group it lines up in (`true`
+ *  for the one at the cross-end). A vertical item brings the baseline of its block axis, the one
+ *  that can run across a column container. An item without one synthesizes it from its border
+ *  box: halfway across it in a vertical container, whose dominant baseline is the central one,
+ *  and otherwise at the line-under edge (CSS Align 9.1, CSS Flexbox 8.5). */
+function crossBaseline(el: Node, c: Node, last: boolean, mirrored: boolean): [number, boolean] {
   const cw = usedWritingMode(el);
   const iw = usedWritingMode(c);
   const cVert = cw !== P.WM_HORIZONTAL_TB;
   const iVert = iw !== P.WM_HORIZONTAL_TB;
   // Only an item whose block axis runs across the container's inline axis — one of the other
-  // orientation — brings a block-axis baseline to this axis. A horizontal item in a horizontal
-  // column has none and takes an edge. Vertical text's baseline runs along the line, through the
-  // middle of its line box: the central baseline, which a box with no line boxes synthesizes in
-  // the middle of its border box (CSS Align 9.2, CSS Flexbox 8.5).
+  // orientation — brings a block-axis baseline to this axis. An item of the container's own
+  // orientation has its baselines along this axis, not across it, so it takes a synthesized one.
   if (cVert === iVert) {
-    if (!cVert) return [last ? c.w : 0, last];
-    const own = last ? naturalLastBaseline(c) : naturalBaseline(c);
-    return [own >= 0 ? own : c.w / 2, false];
+    // A vertical container's dominant baseline is the central one, halfway across the border box.
+    // A horizontal item synthesizes as a vertical writing mode would, on its line-under edge, the
+    // left one: the cross-start in a left-to-right container, the cross-end in a mirrored one.
+    if (cVert) return [c.w / 2, last];
+    return [mirrored ? c.w : 0, last];
   }
   const rl = iw === P.WM_VERTICAL_RL || iw === P.WM_SIDEWAYS_RL;
   const own = last ? naturalLastBaseline(c) : naturalBaseline(c);
-  const b = own >= 0 ? own : c.w;
-  // The first line of an lr block sits at the container's cross-start and an rl one at its
-  // cross-end; a synthesized baseline sits at the block-end, the other way round.
-  return [rl ? c.w - b : b, (last ? !rl : rl) !== (own < 0)];
+  // A scroll container's baseline outside its border box is clamped to that edge (CSS Align 9.1).
+  const b = own < 0 ? c.w : isScrollContainer(c) ? Math.min(own, c.w) : own;
+  // The first line of an lr block sits at the left and an rl one at the right; a synthesized
+  // baseline sits at the block-end, the other way round. A mirrored container counts its cross
+  // axis from the right, which turns both the offset and the group around.
+  const fromLeft = rl ? c.w - b : b;
+  const atRight = (last ? !rl : rl) !== (own < 0);
+  return mirrored ? [c.w - fromLeft, !atRight] : [fromLeft, atRight];
 }
 
 /** Distributes free space by flex-grow or flex-shrink, as the CSS flexbox algorithm does. `grow`
@@ -586,11 +631,34 @@ export function layoutFlexRow(el: Node, innerW: number, innerH: number, pl: numb
     }
     const sizes = resolveFlexible(li, lb, innerW - used, lmins, lmaxes, lineGrows(items, ln, hypo, gap, innerW, true, innerW));
     let cross = 0;
+    // The baseline-aligned items of each group need room for the largest ascent and the largest
+    // descent among them together, which can be more than any one item's outer size (CSS Flexbox
+    // 9.4 step 8).
+    // A baseline can sit outside its item's box, so a descent can be negative; a group's sum is
+    // taken only once it has a member.
+    let firstAsc = -Infinity;
+    let firstDesc = -Infinity;
+    let lastAsc = -Infinity;
+    let lastDesc = -Infinity;
     for (let k = 0; k < ln.length; k++) {
       const c = items[ln[k]];
       layoutBox(c, innerW, innerH, clampW(c, sizes[k], innerW), NaN, false);
       cross = Math.max(cross, c.h + marginV(c, innerW));
+      const mode = alignFor(el, c);
+      if (mode !== P.A_BASELINE && mode !== P.A_LAST_BASELINE) continue;
+      if (sizeUnit(c, P.P_MARGIN_TOP) === P.U_AUTO || sizeUnit(c, P.P_MARGIN_BOTTOM) === P.U_AUTO) continue;
+      const [asc, desc] = rowBaselineMetrics(el, c, mode === P.A_LAST_BASELINE,
+        zeroIfNaN(len(c, P.P_MARGIN_TOP, innerW)), zeroIfNaN(len(c, P.P_MARGIN_BOTTOM, innerW)));
+      if (rowLastGroup(el, c, mode)) {
+        lastAsc = Math.max(lastAsc, asc);
+        lastDesc = Math.max(lastDesc, desc);
+      } else {
+        firstAsc = Math.max(firstAsc, asc);
+        firstDesc = Math.max(firstDesc, desc);
+      }
     }
+    if (firstAsc > -Infinity) cross = Math.max(cross, firstAsc + firstDesc);
+    if (lastAsc > -Infinity) cross = Math.max(cross, lastAsc + lastDesc);
     lineCross.push(cross);
   }
 
@@ -652,25 +720,26 @@ export function layoutFlexRow(el: Node, innerW: number, innerH: number, pl: numb
       if (items[i].su[P.P_MARGIN_LEFT] === P.U_AUTO) autos++;
       if (items[i].su[P.P_MARGIN_RIGHT] === P.U_AUTO) autos++;
     }
-    // The line's baselines: the items that line up on a first baseline share the largest distance
-    // from the line's cross-start edge to one of theirs, and the ones that line up on a last
-    // baseline share the largest distance from one of theirs to the cross-end edge (CSS Flexbox
-    // 8.5). An item with no baseline of its own synthesizes one from its border box's end edge.
-    let lineBaseline = -Infinity;
-    let lineLastBaseline = -Infinity;
+    // The line's baseline-sharing groups: each item's ascent and descent are measured from its
+    // margin box, synthesized from it when the item has no baseline (CSS Align 9.2). The largest
+    // ascent and descent of each group place it in the line (CSS Flexbox 8.3).
+    let firstAsc = -Infinity;
+    let firstDesc = -Infinity;
+    let lastAsc = -Infinity;
+    let lastDesc = -Infinity;
     for (const i of ln) {
       const c = items[i];
       const mode = alignFor(el, c);
       if (mode !== P.A_BASELINE && mode !== P.A_LAST_BASELINE) continue;
       if (sizeUnit(c, P.P_MARGIN_TOP) === P.U_AUTO || sizeUnit(c, P.P_MARGIN_BOTTOM) === P.U_AUTO) continue;
-      if (mode === P.A_LAST_BASELINE) {
-        const b = naturalLastBaseline(c);
-        const off = (c.h - (b >= 0 ? b : c.h)) + zeroIfNaN(len(c, P.P_MARGIN_BOTTOM, innerW));
-        if (off > lineLastBaseline) lineLastBaseline = off;
+      const [asc, desc] = rowBaselineMetrics(el, c, mode === P.A_LAST_BASELINE,
+        zeroIfNaN(len(c, P.P_MARGIN_TOP, innerW)), zeroIfNaN(len(c, P.P_MARGIN_BOTTOM, innerW)));
+      if (rowLastGroup(el, c, mode)) {
+        lastAsc = Math.max(lastAsc, asc);
+        lastDesc = Math.max(lastDesc, desc);
       } else {
-        const b = naturalBaseline(c);
-        const off = zeroIfNaN(len(c, P.P_MARGIN_TOP, innerW)) + (b >= 0 ? b : c.h);
-        if (off > lineBaseline) lineBaseline = off;
+        firstAsc = Math.max(firstAsc, asc);
+        firstDesc = Math.max(firstDesc, desc);
       }
     }
     // Auto margins take the free space, each an equal share, before justify-content gets any.
@@ -697,28 +766,29 @@ export function layoutFlexRow(el: Node, innerW: number, innerH: number, pl: numb
       const outerH = c.h + mt + mb;
       if (toEnd && k === ln.length - 1) pos = innerW - outerW;
       // An auto margin in the cross axis takes the slack there, and align-self has no say.
+      const alongBaseline = alignFor(el, c) === P.A_BASELINE || alignFor(el, c) === P.A_LAST_BASELINE;
       let y = 0;
       if (autoT || autoB) {
         const slack = Math.max(0, lineCross[l] - outerH);
         if (autoT && autoB) y = slack / 2;
         else if (autoT) y = slack;
-      } else if (lineBaseline > -Infinity && alignFor(el, c) === P.A_BASELINE) {
-        // Its baseline lands on the line's, whichever edge of its box that leaves at.
-        const b = naturalBaseline(c);
-        y = lineBaseline - ((b >= 0 ? b : c.h) + mt);
-      } else if (lineLastBaseline > -Infinity && alignFor(el, c) === P.A_LAST_BASELINE) {
-        // The last group packs against the cross-end: the item reaching furthest past its baseline
-        // takes the group's line there and the rest hang before it.
-        const b = naturalLastBaseline(c);
-        y = (lineCross[l] - lineLastBaseline) - (b >= 0 ? b : c.h) - mt;
+      } else if (alongBaseline) {
+        const [asc, desc] = rowBaselineMetrics(el, c, alignFor(el, c) === P.A_LAST_BASELINE, mt, mb);
+        if (!rowLastGroup(el, c, alignFor(el, c))) {
+          // The first group packs against the line's cross-start edge: the item with the largest
+          // distance from its baseline to its cross-start margin edge sits flush there. That edge
+          // is the bottom one under wrap-reverse, where the descent is the distance that counts.
+          y = crossReverse ? lineCross[l] - firstDesc + desc - outerH : firstAsc - asc;
+        } else {
+          // The last group packs against the cross-end edge the same way (CSS Flexbox 8.3).
+          y = crossReverse ? lastAsc - asc : lineCross[l] - lastDesc + desc - outerH;
+        }
       } else {
         y = alignOffset(alignFor(el, c), lineCross[l] - outerH, alignSafe(el, c));
       }
       // wrap-reverse turns the cross axis around, so the line and the item are measured from it.
-      // A baseline-aligned item is placed from the shared baseline instead, which the line already
-      // holds in the container's own coordinates (CSS Flexbox 8.5: a line's baselines sit at the
-      // same place whichever way its cross axis runs), so its offset is not turned again.
-      const alongBaseline = alignFor(el, c) === P.A_BASELINE || alignFor(el, c) === P.A_LAST_BASELINE;
+      // A baseline-aligned item was placed from its group's edge already, which took
+      // wrap-reverse into account, so its offset is not turned again.
       if (crossReverse && !alongBaseline) y = lineCross[l] - outerH - y;
       c.x = pl + (reverse !== rtl ? innerW - pos - outerW : pos) + ml;
       c.y = pt + lineY + y + mt;
@@ -736,9 +806,9 @@ export function layoutFlexRow(el: Node, innerW: number, innerH: number, pl: numb
     el.lineBaseline.length = 0;
     el.lineCentral.length = 0;
     el.lineBaseline.push(lineBaselineSet(el, items, first, true,
-      reverse ? first[first.length - 1] : first[0], reverse ? first[0] : first[first.length - 1], true));
+      reverse ? first[first.length - 1] : first[0], reverse ? first[0] : first[first.length - 1], true, innerW));
     el.lineBaseline.push(lineBaselineSet(el, items, last, false,
-      reverse ? last[last.length - 1] : last[0], reverse ? last[0] : last[last.length - 1], true));
+      reverse ? last[last.length - 1] : last[0], reverse ? last[0] : last[last.length - 1], true, innerW));
   }
   placeOutOfFlowChildren(el, innerW, innerH, innerW, totalCross, pl, pt, true, reverse);
   return totalCross;
@@ -749,6 +819,9 @@ export function layoutFlexColumn(el: Node, innerW: number, innerH: number, pl: n
   const items = orderedItems(el);
   // A column's cross axis is the inline one, which a right-to-left direction runs the other way.
   const rtl = inlineMirrored(el);
+  // A right-to-left horizontal column places its baseline-aligned items from the right; a
+  // vertical one keeps them on the block axis's start edge (see below).
+  const baselineMirrored = rtl && !isVerticalText(el);
   const gap = zeroIfNaN(len(el, P.P_ROW_GAP, innerW)); // between items in a column
   const crossGap = zeroIfNaN(len(el, P.P_COLUMN_GAP, innerW)); // between lines
   const wrapMode = el.sv[P.P_FLEX_WRAP];
@@ -863,6 +936,10 @@ export function layoutFlexColumn(el: Node, innerW: number, innerH: number, pl: n
     // does everywhere else a size is clamped (CSS Sizing 3 §5.2).
     if (Number.isNaN(innerH)) for (let k = 0; k < ln.length; k++) sizes[k] = Math.max(Math.min(sizes[k], lmaxes[k]), lmins[k]);
     let cross = 0;
+    let startAsc = -Infinity;
+    let startDesc = -Infinity;
+    let endAsc = -Infinity;
+    let endDesc = -Infinity;
     for (let k = 0; k < ln.length; k++) {
       const c = items[ln[k]];
       const autoW = c.su[P.P_WIDTH] === P.U_AUTO;
@@ -875,7 +952,25 @@ export function layoutFlexColumn(el: Node, innerW: number, innerH: number, pl: n
       const keepW = autoW && (aspectRatio(c) > 0 || fitW) ? NaN : c.w;
       if (definite || sizes[k] !== c.h) layoutBox(c, innerW, innerH, keepW, sizes[k], fitW);
       cross = Math.max(cross, c.w + marginH(c, innerW));
+      // A baseline group needs room for its largest ascent and largest descent together
+      // (CSS Flexbox 9.4 step 8).
+      const mode = alignFor(el, c);
+      if (mode !== P.A_BASELINE && mode !== P.A_LAST_BASELINE) continue;
+      if (sizeUnit(c, P.P_MARGIN_LEFT) === P.U_AUTO || sizeUnit(c, P.P_MARGIN_RIGHT) === P.U_AUTO) continue;
+      // A mirrored container counts the cross axis from the right, where its start margin is.
+      const sm = zeroIfNaN(len(c, baselineMirrored ? P.P_MARGIN_RIGHT : P.P_MARGIN_LEFT, innerW));
+      const em = zeroIfNaN(len(c, baselineMirrored ? P.P_MARGIN_LEFT : P.P_MARGIN_RIGHT, innerW));
+      const [b, side] = crossBaseline(el, c, mode === P.A_LAST_BASELINE, baselineMirrored);
+      if (side) {
+        endAsc = Math.max(endAsc, sm + b);
+        endDesc = Math.max(endDesc, c.w - b + em);
+      } else {
+        startAsc = Math.max(startAsc, sm + b);
+        startDesc = Math.max(startDesc, c.w - b + em);
+      }
     }
+    if (startAsc > -Infinity) cross = Math.max(cross, startAsc + startDesc);
+    if (endAsc > -Infinity) cross = Math.max(cross, endAsc + endDesc);
     lineCross.push(cross);
   }
 
@@ -958,11 +1053,14 @@ export function layoutFlexColumn(el: Node, innerW: number, innerH: number, pl: n
     // Baseline alignment across the cross axis: each item supplies a baseline across the
     // container, and the items line up in two groups, one nearest the cross-start and one
     // nearest the cross-end (CSS Flexbox 8.5, CSS Align 9). `offsets` holds the items that
-    // take part, and `sides` which group each is in.
+    // take part, and `sides` which group each is in. Each group keeps the largest distance from
+    // an item's baseline to its left margin edge and to its right one.
     const offsets: number[] = [];
     const sides: boolean[] = [];
-    let startTop = -Infinity;
-    let endBottom = -Infinity;
+    let startAsc = -Infinity;
+    let startDesc = -Infinity;
+    let endAsc = -Infinity;
+    let endDesc = -Infinity;
     for (const i of ln) {
       const c = items[i];
       const mode = alignFor(el, c);
@@ -972,11 +1070,19 @@ export function layoutFlexColumn(el: Node, innerW: number, innerH: number, pl: n
         sides.push(false);
         continue;
       }
-      const [b, side] = crossBaseline(el, c, mode === P.A_LAST_BASELINE);
+      // A mirrored container counts the cross axis from the right, where its start margin is.
+      const sm = zeroIfNaN(len(c, baselineMirrored ? P.P_MARGIN_RIGHT : P.P_MARGIN_LEFT, innerW));
+      const em = zeroIfNaN(len(c, baselineMirrored ? P.P_MARGIN_LEFT : P.P_MARGIN_RIGHT, innerW));
+      const [b, side] = crossBaseline(el, c, mode === P.A_LAST_BASELINE, baselineMirrored);
       offsets.push(b);
       sides.push(side);
-      if (!side) startTop = Math.max(startTop, zeroIfNaN(len(c, P.P_MARGIN_LEFT, innerW)) + b);
-      else endBottom = Math.max(endBottom, (c.w - b) + zeroIfNaN(len(c, P.P_MARGIN_RIGHT, innerW)));
+      if (side) {
+        endAsc = Math.max(endAsc, sm + b);
+        endDesc = Math.max(endDesc, c.w - b + em);
+      } else {
+        startAsc = Math.max(startAsc, sm + b);
+        startDesc = Math.max(startDesc, c.w - b + em);
+      }
     }
     // Auto margins take the free space, each an equal share, before justify-content gets any.
     const mainSize = main;
@@ -1009,18 +1115,24 @@ export function layoutFlexColumn(el: Node, innerW: number, innerH: number, pl: n
         if (autoL && autoR) x = slack / 2;
         else if (autoL) x = slack;
       } else if (!Number.isNaN(offsets[k])) {
-        // Its baseline lands on its group's: the group is as far from its edge as the item
-        // reaching furthest across the container.
-        const base = sides[k] ? lineCross[l] - endBottom : startTop;
-        x = base - offsets[k] - ml;
+        // Its baseline lands on its group's, and the group packs against its edge of the line:
+        // the item reaching furthest from its baseline toward that edge sits flush there.
+        // wrap-reverse swaps the line's edges, so each group packs against the other one.
+        const asc = (baselineMirrored ? mr : ml) + offsets[k];
+        const desc = c.w - offsets[k] + (baselineMirrored ? ml : mr);
+        const atRight = sides[k] !== crossReverse;
+        if (atRight) x = lineCross[l] - (sides[k] ? endDesc : startDesc) + desc - outerW;
+        else x = (sides[k] ? endAsc : startAsc) - asc;
       } else {
         x = alignOffset(crossAlign(el, c, false), lineCross[l] - outerW, alignSafe(el, c));
       }
-      if (crossReverse) x = lineCross[l] - outerW - x;
+      // A baseline-aligned item was placed from its group's edge already, which wrap-reverse
+      // accounted for.
+      if (crossReverse && Number.isNaN(offsets[k])) x = lineCross[l] - outerW - x;
       // A baseline group in a vertical writing mode sits from the block axis's start edge,
       // which a right-to-left direction does not turn there — only wrap-reverse moves it
-      // (Chrome's behaviour; the vertical-axis baseline is synthesized).
-      const mirror = rtl && !(isVerticalText(el) && !Number.isNaN(offsets[k]));
+      // (the vertical-axis baseline is synthesized; WPT flex-align-baseline-column-vert-*).
+      const mirror = Number.isNaN(offsets[k]) ? rtl : baselineMirrored;
       c.x = mirror ? pl + innerW - lineX - x - outerW + ml : pl + lineX + x + ml;
       c.y = pt + (reverse ? main - pos - outerH : pos) + mt;
       place(c);
@@ -1037,9 +1149,9 @@ export function layoutFlexColumn(el: Node, innerW: number, innerH: number, pl: n
     el.lineBaseline.length = 0;
     el.lineCentral.length = 0;
     el.lineBaseline.push(lineBaselineSet(el, items, first, true,
-      reverse ? first[first.length - 1] : first[0], reverse ? first[0] : first[first.length - 1], false));
+      reverse ? first[first.length - 1] : first[0], reverse ? first[0] : first[first.length - 1], false, innerW));
     el.lineBaseline.push(lineBaselineSet(el, items, last, false,
-      reverse ? last[last.length - 1] : last[0], reverse ? last[0] : last[last.length - 1], false));
+      reverse ? last[last.length - 1] : last[0], reverse ? last[0] : last[last.length - 1], false, innerW));
   }
   placeOutOfFlowChildren(el, innerW, innerH, main, usedCross, pl, pt, false, reverse);
   // With an auto height the container shrinks to its content (clamped by min/max-height later);
