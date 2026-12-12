@@ -634,7 +634,8 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   intersecting while its box is `display: none` or out of the document. The intersection is clipped by the root's box
   and margin only, not by the scroll containers in between.
 - **Geometry:** `offsetParent`, `offsetLeft`, `offsetTop` and `ResizeObserver`. Offsets measure
-  from the padding edge of the nearest positioned ancestor (a table or table cell counts), and a box with none measures
+  from the padding edge of the nearest positioned ancestor, or of a `table`, `td` or `th` that holds a
+  static box (the tag decides, not the computed display), and a box with none measures
   from the initial containing block. A `ResizeObserver` callback runs in the next frame with the content box as
   `contentRect` and the border box as `borderBoxSize`, once for each observed element and again when a frame's size
   for it differs.
