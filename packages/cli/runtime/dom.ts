@@ -40,6 +40,7 @@ import type { CSSStyleDeclaration } from "./cssom.ts";
 import { hostFileRead, hostSetTitle, hostVideoCanPlay, hostWindowFullscreen, hostWindowFullscreenState } from "./host.ts";
 import { queryEditCommandState, runEditCommand, supportsEditCommand } from "./editing.ts";
 import { followLinkHook } from "./link-hook.ts";
+import { reportExceptionHook } from "./exception-hook.ts";
 import { runCommandHook } from "./command-hook.ts";
 import { ROW_GROUP, ROW_OPTION, closeSelectPopup, openSelectPopup, selectPopupSerial } from "./select-popup.ts";
 import type { SelectPopupRow } from "./select-popup.ts";
@@ -954,6 +955,13 @@ export class ListenerEntry {
   capture: boolean;
   once: boolean;
   passive: boolean;
+  /**
+   * The DOM Standard's `removed` flag: set when the listener is removed from its target, so a
+   * dispatch that took a copy of the listener list before it no longer calls it (inner invoke runs
+   * only the listeners of its copy "whose removed is false"). A once listener sets it as it is
+   * removed too, which keeps a dispatch it re-entered from running it again.
+   */
+  removed: boolean;
   constructor(fn: EventListener | null, object: EventListenerObject | null, capture: boolean,
     once: boolean, passive: boolean) {
     this.fn = fn;
@@ -961,6 +969,7 @@ export class ListenerEntry {
     this.capture = capture;
     this.once = once;
     this.passive = passive;
+    this.removed = false;
   }
 }
 
@@ -991,24 +1000,45 @@ function listenerEntry(listener: EventListenerOrEventListenerObject,
 }
 
 /**
+ * Calls one listener with the event, reporting what it throws instead of letting the exception end
+ * the dispatch: the DOM Standard's inner invoke reports the exception and goes on with the next
+ * listener, so one handler that throws doesn't hide the event from the ones after it.
+ */
+export function callEventListener(fn: EventListener | null,
+  object: EventListenerOrEventListenerObject | null, passive: boolean, thisArg: any, event: Event): void {
+  event.passiveListener = passive;
+  try {
+    if (fn !== null) fn.call(thisArg, event);
+    else if (object !== null) (object as EventListenerObject).handleEvent(event);
+  } catch (e) {
+    reportExceptionHook(e);
+  } finally {
+    event.passiveListener = false;
+  }
+}
+
+/**
  * Runs the listeners on `node`, in the order they were added. `capture` picks the capture
  * listeners (true), the ones that run while the event bubbles (false), or all of them (null,
  * at the target, where a listener runs in the phase it was added for but in add order).
  */
 function invokeListeners(list: ListenerEntry[] | undefined, node: Node, event: Event, capture: boolean | null): void {
   if (list === undefined) return;
+  // Inner invoke returns without calling anything when the event's stop propagation flag is set:
+  // a listener that called stopPropagation() before dispatch kept the event from every listener.
+  if (event.propagationStopped) return;
   const snapshot = list.slice();
   for (const entry of snapshot) {
+    // A listener removed since the copy was made doesn't run: inner invoke skips removed entries.
+    if (entry.removed) continue;
     if (capture !== null && entry.capture !== capture) continue;
     if (entry.once) {
+      entry.removed = true;
       const i = list.indexOf(entry);
       if (i >= 0) list.splice(i, 1);
     }
     event.currentTarget = node;
-    event.passiveListener = entry.passive;
-    if (entry.fn !== null) entry.fn.call(node, event);
-    else if (entry.object !== null) entry.object.handleEvent(event);
-    event.passiveListener = false;
+    callEventListener(entry.fn, entry.object, entry.passive, node, event);
     if (event.immediateStopped) return;
   }
 }
@@ -1173,6 +1203,8 @@ export class EventTarget {
       const entry = list[i];
       const same = entry.fn !== null ? entry.fn === listener : entry.object === listener;
       if (same && entry.capture === capture) {
+        // The removed flag reaches a dispatch that already copied the list (see ListenerEntry).
+        entry.removed = true;
         list.splice(i, 1);
         return;
       }
@@ -1182,26 +1214,27 @@ export class EventTarget {
     if (!(event instanceof Event)) throw new TypeError("Failed to execute 'dispatchEvent': parameter 1 is not of type 'Event'.");
     if (event.dispatchFlag) throw new Error("InvalidStateError: Failed to execute 'dispatchEvent' on 'EventTarget': The event is already being dispatched.");
     if (!event.initialized) throw new Error("InvalidStateError: Failed to execute 'dispatchEvent' on 'EventTarget': The event's initialized flag is not set.");
+    // The DOM's dispatch leaves the propagation flags as the event carries them into it: an event
+    // that had stopPropagation() called before dispatch reaches no listener at all.
     event.dispatchFlag = true;
-    event.propagationStopped = false;
-    event.immediateStopped = false;
+    event.pathItems = [];
+    event.pathWindow = null;
     event.setDispatchTargets(this, this);
     // The legacy window.event is the event while its listeners run, as for a node's dispatch.
     const outerEvent = currentEvent;
     currentEvent = event;
     event.eventPhase = Event.AT_TARGET;
     const list = this.listeners.get(event.type);
-    if (list !== undefined) {
+    if (list !== undefined && !event.propagationStopped) {
       const snapshot = list.slice();
       for (const entry of snapshot) {
+        if (entry.removed) continue;
         if (entry.once) {
+          entry.removed = true;
           const at = list.indexOf(entry);
           if (at >= 0) list.splice(at, 1);
         }
-        event.passiveListener = entry.passive;
-        if (entry.fn !== null) entry.fn.call(this as any, event);
-        else if (entry.object !== null) entry.object.handleEvent(event);
-        event.passiveListener = false;
+        callEventListener(entry.fn, entry.object, entry.passive, this as any, event);
         if (event.immediateStopped) break;
       }
     }
@@ -1209,6 +1242,10 @@ export class EventTarget {
     event.setDispatchTargets(this, null);
     currentEvent = outerEvent;
     event.dispatchFlag = false;
+    event.pathItems = [];
+    event.pathWindow = null;
+    // Dispatch ends with the propagation flags clear, as the DOM's dispatch step has it, so the
+    // event can be dispatched again and cancelBubble reads false afterwards.
     event.propagationStopped = false;
     event.immediateStopped = false;
     return !event.defaultPrevented;
@@ -3814,6 +3851,8 @@ export class Node extends EventTarget {
       const entry = list[i];
       const same = entry.fn !== null ? entry.fn === listener : entry.object === listener;
       if (same && entry.capture === capture) {
+        // A dispatch that already copied the list skips this entry from here on (ListenerEntry).
+        entry.removed = true;
         list.splice(i, 1);
         return;
       }
