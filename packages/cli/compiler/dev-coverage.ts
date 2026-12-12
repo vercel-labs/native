@@ -11,15 +11,14 @@
 
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { fileURLToPath } from "node:url";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { ensureBuildSubdir, prepareBuildDir, removeBuildPath, writeBuildFile } from "./build-dir.ts";
 import { FEATURES_FILE } from "./features.ts";
 import type { AppBuild } from "./build.ts";
 import { appNamesDomLib, declarationsLoadDomLib, domGlobalsFor, findScriptc, jsxSettings, prepareAnalysisProject, writeBuildTsconfigFor } from "./build.ts";
 import { importPath } from "./scripts.ts";
 
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+import { ROOT } from "./root.ts";
 const RUNTIME = join(ROOT, "runtime");
 
 /** One thing the compiler reports about the app: an error, a warning, or a note. */

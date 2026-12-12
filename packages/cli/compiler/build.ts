@@ -3,9 +3,9 @@
 
 import { declNames, hoistableDecl, identifiersOf, importPath, inPlaceNames, isJs, scriptStatements, splitVar, topLevelDeclarations, windowAliases, setFeatureGlobalsFile, withDomImports, windowVarNames, implicitGlobals } from "./scripts.ts";
 import { withoutSdkWarnings } from "./build-output.ts";
-import { readFileSync, writeFileSync, copyFileSync, mkdirSync, mkdtempSync, existsSync, statSync, lstatSync, readdirSync, rmSync, unlinkSync, symlinkSync, readlinkSync, realpathSync, renameSync, linkSync } from "node:fs";
+import { readFileSync, writeFileSync, copyFileSync, mkdirSync, mkdtempSync, existsSync, statSync, lstatSync, readdirSync, rmSync, unlinkSync, symlinkSync, readlinkSync, realpathSync, renameSync, linkSync, type Stats } from "node:fs";
 import { dirname, join, relative, resolve, basename, extname, sep } from "node:path";
-import { spawn, spawnSync, type SpawnOptions } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { availableParallelism, tmpdir, totalmem } from "node:os";
 import { createRequire, registerHooks } from "node:module";
 import { createHash, randomUUID } from "node:crypto";
@@ -31,8 +31,9 @@ import { BuildProgress, parseTimingLine, type TimingEvent } from "./progress.ts"
 import { appInfoOf, bundledInfo, type AppInfo } from "./app-info.ts";
 import { packageMacApp } from "./package-macos.ts";
 import { writeDevSources } from "./source-map.ts";
+import { resolveModule } from "./resolve.ts";
+import { ROOT } from "./root.ts";
 
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const RUNTIME = join(ROOT, "runtime");
 const HOST = join(ROOT, "host");
 export const color = process.stderr.isTTY ?? false;
@@ -129,47 +130,14 @@ function sourceFileFor(path: string): string | null {
   return null;
 }
 
-const PROBE = "native-probe:";
-/** The file a probe resolves from, set for the duration of one resolveSpecifier call. */
-let probeParent: string | null = null;
-const esmResolve = typeof registerHooks === "function";
-
-// A package's "import" condition names the ESM build, which is the one an app's `import` runs;
-// require() would find its CommonJS build instead, whose requires scriptc can't compile.
-// import.meta.resolve only ever resolves from native's own file, so a resolve hook hands the
-// loader the app file to resolve from.
-if (esmResolve) {
-  registerHooks({
-    resolve(specifier, context, nextResolve) {
-      if (probeParent !== null && specifier.startsWith(PROBE)) {
-        return nextResolve(specifier.slice(PROBE.length), { ...context, parentURL: probeParent });
-      }
-      return nextResolve(specifier, context);
-    },
-  });
-}
-
 /** The file a specifier names, resolved as Node's ESM loader would from the importing file, so
  *  the app's own node_modules is searched (where its dependencies are installed). */
 function resolveSpecifier(spec: string, fromFile: string, appDir: string): string | null {
+  // A package's "import" condition names the ESM build, which is the one an app's `import` runs;
+  // require() would find its CommonJS build instead, whose requires scriptc can't compile.
   const from = (parent: string): string | null => {
-    if (esmResolve) {
-      probeParent = pathToFileURL(resolve(parent)).href;
-      try {
-        return sourceFileFor(fileURLToPath(import.meta.resolve(PROBE + spec)));
-      } catch {
-        return null; // a Node builtin, or a package that isn't installed
-      } finally {
-        probeParent = null;
-      }
-    }
-    // Node before 22.15 has no synchronous resolve hook. A require made beside the file finds the
-    // same node_modules, though with require's conditions (a package's CommonJS build).
-    try {
-      return sourceFileFor(createRequire(join(dirname(parent), "_.js")).resolve(spec));
-    } catch {
-      return null; // a Node builtin, or a package that isn't installed
-    }
+    const found = resolveModule(spec, parent, "import");
+    return found === null ? null : sourceFileFor(found);
   };
   const hit = from(fromFile);
   if (hit !== null) return hit;
@@ -186,11 +154,9 @@ function resolveSpecifier(spec: string, fromFile: string, appDir: string): strin
 function resolveRequired(spec: string, fromFile: string, appDir: string): string | null {
   const from = (parent: string): string | null => {
     const dir = dirname(parent);
-    try {
-      return copyableFile(sourceFileFor(createRequire(join(dir, "_.js")).resolve(spec)) ?? "");
-    } catch {
-      // A Node builtin, an uninstalled package, or a resolution require's own rules won't take.
-    }
+    const found = resolveModule(spec, parent, "require");
+    // Null for a Node builtin, an uninstalled package, or a resolution require's own rules won't take.
+    if (found !== null) return copyableFile(sourceFileFor(found) ?? "");
     if (!spec.startsWith(".") && !spec.startsWith("/")) return null;
     return copyableFile(sourceFileFor(resolve(dir, spec)) ?? "");
   };
@@ -1001,13 +967,9 @@ function extendsFile(spec: string, fromDir: string): string | null {
     }
     return null;
   }
-  const require = createRequire(join(fromDir, "_.js"));
   for (const candidate of [spec, spec + ".json", spec + "/tsconfig.json"]) {
-    try {
-      return require.resolve(candidate);
-    } catch {
-      // try the next spelling
-    }
+    const found = resolveModule(candidate, join(fromDir, "_.js"), "require");
+    if (found !== null && existsSync(found)) return found;
   }
   return null;
 }
@@ -2011,9 +1973,9 @@ const DSYM_OWNER = ".native-build-output";
 /** lstat that treats "a component is missing or is not a directory" as "nothing is there".
  *  Without this, a regular file above the output path makes lstat throw a raw ENOTDIR before the
  *  build's own "is a file, not a directory" diagnostic can report it. */
-function lstatIfPresent(path: string): ReturnType<typeof lstatSync> | undefined {
+function lstatIfPresent(path: string): Stats | undefined {
   try {
-    return lstatSync(path);
+    return lstatSync(path) as Stats;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ENOTDIR") return undefined;
@@ -3259,12 +3221,19 @@ export interface ScriptcResult {
 /** Runs `command` with its output collected, handing each scriptc timing line to `onTiming` as it
  *  is written instead of collecting it: that is what lets the build follow its phases while the
  *  compiler works. A timing line is only taken out of the output when a reader takes it. */
-function runStreaming(command: string, args: string[], options: SpawnOptions,
-  onTiming?: (event: TimingEvent) => void): Promise<ScriptcResult> {
+function runStreaming(command: string, args: string[], env: NodeJS.ProcessEnv | undefined,
+  onTiming?: (event: TimingEvent) => void, batch = false): Promise<ScriptcResult> {
   return new Promise((resolve) => {
     let child;
     try {
-      child = spawn(command, args, options);
+      // The options are a literal here: the CLI is compiled by scriptc, which reads the call's
+      // shape at compile time (SC2020). `batch` is set only for a Windows batch shim, whose
+      // command line cmd must see verbatim.
+      child = spawn(command, args, {
+        stdio: ["ignore", "pipe", "pipe"],
+        env: env === undefined ? process.env : { ...process.env, ...env },
+        windowsVerbatimArguments: batch,
+      });
     } catch (error) {
       resolve({ status: null, stdout: "", stderr: "", error: error as Error });
       return;
@@ -3309,18 +3278,14 @@ export async function runScriptc(args: string[], env?: NodeJS.ProcessEnv,
   // The compiler's warnings for a large program (the whole SDK runtime) run past a megabyte. A
   // spawnSync had to be given a maxBuffer well above its 1 MB default to keep them; this reader
   // streams and keeps every line, so nothing is truncated at any size.
-  const options: SpawnOptions = env === undefined
-    ? { stdio: ["ignore", "pipe", "pipe"] }
-    : { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...env } };
   if (isBatchShim(scriptcPath)) {
     // cmd strips the first and last quote of a /c line that starts with one, so the line carries a
     // wrapping pair of its own: without it the trailing arguments are cut off and the compiler
     // sees no command at all.
     const command = '"' + [batchQuote(scriptcPath), ...args.map(batchQuote)].join(" ") + '"';
-    return runStreaming(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", command],
-                        { ...options, windowsVerbatimArguments: true }, onTiming);
+    return runStreaming(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", command], env, onTiming, true);
   }
-  return runStreaming(scriptcPath, args, options, onTiming);
+  return runStreaming(scriptcPath, args, env, onTiming);
 }
 
 /** Links scriptc's contract types into a build directory, so generated code resolves them from
