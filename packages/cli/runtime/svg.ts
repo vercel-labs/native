@@ -580,6 +580,56 @@ function filterTarget(el: Element): Element | null {
   return ref.startsWith("#") ? filterById(ref) : null;
 }
 
+/** The attributes a shape's path is built from, so a cached path is only reused while they and
+ *  the viewBox stay as they were. */
+const SHAPE_ATTRS: { [name: string]: ReadonlyArray<string> } = {
+  rect: ["x", "y", "width", "height", "rx", "ry"],
+  circle: ["cx", "cy", "r"],
+  ellipse: ["cx", "cy", "rx", "ry"],
+  line: ["x1", "y1", "x2", "y2"],
+  polyline: ["points"],
+  polygon: ["points"],
+  path: ["d"],
+};
+
+interface ShapeEntry {
+  key: string;
+  ops: number[];
+  box: number[] | null;
+}
+
+const shapeCache = new WeakMap<Element, ShapeEntry>();
+
+/** A shape's path, parsed once per set of attributes and viewBox. A shape that is drawn every
+ *  frame would otherwise be parsed on each of the walks that ask for it: its changed box, the
+ *  cull test, the stroke and fill, and each paint server that measures it. */
+function shapeOf(el: Element, name: string, vw: number, vh: number): number[] {
+  const attrs = SHAPE_ATTRS[name];
+  if (attrs === undefined) return [];
+  let key = name;
+  for (const a of attrs) {
+    const v = el.getAttribute(a);
+    // An attribute that is present and empty is not the same as one that is absent: an empty
+    // rx or ry is auto, and the path builder tells the two apart.
+    key += "\u0000" + (v === null ? "\u0001" : v);
+  }
+  key += "\u0000" + vw + "\u0000" + vh;
+  const hit = shapeCache.get(el);
+  if (hit !== undefined && hit.key === key) return hit.ops;
+  const ops = shapePath(name, (attr) => el.getAttribute(attr), vw, vh);
+  shapeCache.set(el, { key, ops, box: null });
+  return ops;
+}
+
+/** A shape's path bounding box, kept beside the path it came from. */
+function boxOf(el: Element, name: string, vw: number, vh: number): number[] {
+  const ops = shapeOf(el, name, vw, vh);
+  const hit = shapeCache.get(el);
+  if (hit === undefined) return bboxOf(ops);
+  if (hit.box === null) hit.box = bboxOf(ops);
+  return hit.box;
+}
+
 /** An element's bounds in its own user space, the box a filter region measures in. */
 function filterBBox(node: Element, name: string, vw: number, vh: number): number[] {
   if (name === "text") return textBBox(node, vw, vh);
@@ -589,7 +639,7 @@ function filterBBox(node: Element, name: string, vw: number, vh: number): number
     // region: the viewport stands in, so the filter paints something rather than nothing.
     return box[2] > 0 && box[3] > 0 ? box : [0, 0, vw, vh];
   }
-  return bboxOf(shapePath(name, (attr) => node.getAttribute(attr), vw, vh));
+  return boxOf(node, name, vw, vh);
 }
 
 /** A user-space rect after a transform, as the box that holds every corner. */
@@ -636,7 +686,7 @@ function contentPaintBBox(el: Node, vw: number, vh: number): number[] {
       add(transformBoxRect(textBBox(e, vw, vh), m2));
       return;
     }
-    const ops = shapePath(name, (attr) => e.getAttribute(attr), vw, vh);
+    const ops = shapeOf(e, name, vw, vh);
     if (ops.length > 0) add(bboxOf(transformOps(ops, m2)));
   };
   for (const kid of el.kids) walk(kid, [1, 0, 0, 1, 0, 0]);
@@ -806,7 +856,7 @@ function transformOriginBox(el: Element, vw: number, vh: number): number[] {
   } else if (name === "g" || name === "a" || name === "svg" || name === "use") {
     box = contentBBox(el, vw, vh);
   } else {
-    box = bboxOf(shapePath(name, (attr) => el.getAttribute(attr), vw, vh));
+    box = boxOf(el, name, vw, vh);
   }
   if (tb === P.TB_STROKE_BOX || tb === P.TB_BORDER_BOX) {
     const w = strokeWidth(el.sv[P.P_STROKE_WIDTH], el.su[P.P_STROKE_WIDTH], vw, vh);
@@ -840,7 +890,7 @@ function resolveClip(target: Element, base: number[], bbox: number[] | null, vw:
       for (const kid of el.kids) walk(kid, m2);
       return;
     }
-    const ops = shapePath(name, (attr) => el.getAttribute(attr), vw, vh);
+    const ops = shapeOf(el, name, vw, vh);
     if (ops.length > 0) parts.push({ m: m2, ops });
   };
   for (const kid of target.kids) walk(kid, root);
@@ -861,7 +911,7 @@ function contentBBox(el: Node, vw: number, vh: number): number[] {
       for (const kid of e.kids) walk(kid, m2);
       return;
     }
-    const ops = shapePath(name, (attr) => e.getAttribute(attr), vw, vh);
+    const ops = shapeOf(e, name, vw, vh);
     if (ops.length === 0) return;
     const box = bboxOf(transformOps(ops, m2));
     if (box[0] < x0) x0 = box[0];
@@ -887,7 +937,7 @@ function withClips(node: Element, m: number[], vw: number, vh: number, clips: Cl
       const name = svgName(node);
       const bbox = name === "g" || name === "a" || name === "svg" || name === "use"
         ? contentBBox(node, vw, vh)
-        : bboxOf(shapePath(name, (attr) => node.getAttribute(attr), vw, vh));
+        : boxOf(node, name, vw, vh);
       list = clips.slice();
       list.push(resolveClip(target, m, bbox, vw, vh));
     }
@@ -1043,7 +1093,7 @@ function svgShapeBox(el: Element, ref: number, vw: number, vh: number): number[]
   } else if (name === "g" || name === "a" || name === "svg" || name === "use") {
     box = contentBBox(el, vw, vh);
   } else {
-    box = bboxOf(shapePath(name, (attr) => el.getAttribute(attr), vw, vh));
+    box = boxOf(el, name, vw, vh);
   }
   // An SVG element has no border box: its used value is the stroke box, the object bounding box
   // grown by half the stroke. Every other box a shape names is the object bounding box.
@@ -1199,6 +1249,16 @@ function textPaint(el: Element, inh: UseStyle | null, vw: number, vh: number): {
 }
 
 /**
+ * Whether a node's children include one the page's own markup made. A generated box — the
+ * `::backdrop` carrier the UA sheet gives every element that can enter the top layer — is not
+ * content, so an element carrying one is still an element whose text is its own.
+ */
+function hasContentChild(node: Element): boolean {
+  for (const kid of node.kids) if (kid.pseudoKind === P.PE_NONE) return true;
+  return false;
+}
+
+/**
  * The pieces of text a <text> holds, in the order the pen meets them: each text node with the
  * font, paint and position of the element that holds it. A <tspan> or <a> inside starts a
  * position of its own when it names x or y, and shifts the pen with dx/dy.
@@ -1226,9 +1286,12 @@ function textPieces(el: Element, vw: number, vh: number, inh: UseStyle | null): 
       dx = 0;
       dy = 0;
     };
-    // An element whose only content is text keeps it as its own text, with no child node.
-    if (node.kids.length === 0 && node.ownText !== "") take(node.ownText);
+    // An element whose only content is text keeps it as its own text, with no child node. The
+    // generated boxes an element carries — the ::backdrop carrier every element gets — are not
+    // content: they don't stop the element's text from being its own.
+    if (node.ownText !== "" && !hasContentChild(node)) take(node.ownText);
     for (const kid of node.kids) {
+      if (kid.pseudoKind !== P.PE_NONE) continue;
       if (!kid.isElementNode) {
         take(kid.ownText ?? "");
         continue;
@@ -1555,7 +1618,7 @@ function drawElement(node: Element, name: string, id: number, m2: number[], vw: 
     drawText(node, id, m2, vw, vh, a, inh, inner);
     return;
   }
-  const ops = shapePath(name, (attr) => node.getAttribute(attr), vw, vh);
+  const ops = shapeOf(node, name, vw, vh);
   if (ops.length === 0) return;
   let fill: number, stroke: number, width: number, rule: number;
   let fillOpacity: number, strokeOpacity: number, cap: number, join: number;
@@ -1605,10 +1668,10 @@ function drawElement(node: Element, name: string, id: number, m2: number[], vw: 
       const target = url === null || ids === null ? undefined : ids.get(url);
       if (target !== undefined && paintLookup.kind(url as string) === 2) {
         const pat = patternFor(target, vw, vh);
-        if (pat !== null) drawPatternFill(id, pat, bboxOf(ops), m2, a * fillOpacity, rule, vw, vh, depth);
+        if (pat !== null) drawPatternFill(id, pat, boxOf(node, name, vw, vh), m2, a * fillOpacity, rule, vw, vh, depth);
       } else {
         const g = resolveGradient(fill, paintLookup, vw, vh);
-        if (g !== null) drawGradient(id, g, bboxOf(ops), m2, a * fillOpacity, false, rule);
+        if (g !== null) drawGradient(id, g, boxOf(node, name, vw, vh), m2, a * fillOpacity, false, rule);
       }
     } else {
       hostCanvasSetFillColor(id, withAlpha(fill, a * fillOpacity));
@@ -1618,7 +1681,7 @@ function drawElement(node: Element, name: string, id: number, m2: number[], vw: 
   if (hasStroke) {
     if (isPaintUrl(stroke)) {
       const g = resolveGradient(stroke, paintLookup, vw, vh);
-      if (g !== null && drawGradient(id, g, bboxOf(ops), m2, a * strokeOpacity, true, rule)) {
+      if (g !== null && drawGradient(id, g, boxOf(node, name, vw, vh), m2, a * strokeOpacity, true, rule)) {
         hostCanvasSetLineWidth(id, width);
         hostCanvasSetLineCap(id, cap);
         hostCanvasSetLineJoin(id, join);

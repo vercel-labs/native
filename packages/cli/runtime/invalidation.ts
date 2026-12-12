@@ -4,6 +4,7 @@
 import type { Node } from "./dom.ts";
 import * as P from "../shared/props.ts";
 import { INITIAL_U, INITIAL_V } from "./initial-values.ts";
+import { noteUnknown, stampDirty, stampSubtree } from "./retained.ts";
 
 /**
  * `composite` asks for a frame that only updates recorded compositor values (a transform or an
@@ -29,6 +30,8 @@ export const stateUsage = { mask: 0 };
 
 export function invalidateStyle(): void {
   textVersion.n++;
+  // The page pass styles every subtree a root names, so the pending roots are superseded.
+  styleRoots.length = 0;
   dirty.style = true;
   dirty.layout = true;
   markFullPaint("style");
@@ -41,6 +44,25 @@ export function invalidateStyle(): void {
  * marker); any other page takes the page pass below.
  */
 export const styleRoots: Node[] = [];
+
+/** Whether `a` is an ancestor of `d`. */
+function isAncestorOf(a: Node, d: Node): boolean {
+  for (let p = d.parentNode; p !== null; p = p.parentNode) if (p === a) return true;
+  return false;
+}
+
+/**
+ * Adds a subtree root once per pass: a later write on an element that is already a root keeps the
+ * one root, a root under an existing root folds into it (that root's restyle styles the subtree
+ * anyway), and a new root drops the roots it contains. The roots taken by a pass are then one per
+ * changed subtree, as a browser coalesces a frame's style invalidations per element, instead of
+ * one per written property.
+ */
+function addStyleRoot(el: Node): void {
+  for (const r of styleRoots) if (r === el || isAncestorOf(r, el)) return;
+  for (let i = styleRoots.length - 1; i >= 0; i--) if (isAncestorOf(el, styleRoots[i])) styleRoots.splice(i, 1);
+  styleRoots.push(el);
+}
 
 /**
  * Whether a subtree restyle stands in for a page pass, and how far it reaches; style.ts installs the
@@ -76,6 +98,16 @@ export function setCompositorStyleInvalidation(fn: (el: Node) => boolean): void 
  */
 export function invalidateStyleOf(el: Node, textMoves: boolean = true,
                                   compositorOnly: boolean = false): void {
+  // A style written on a box that isn't in the document moves nothing: it has no box and nothing
+  // paints it, and inserting the subtree it belongs to styles it then (see the insert path in
+  // dom.ts). A page pass here is pure waste — a framework that styles a node before it inserts it
+  // pays one per write, and a re-render that makes fresh nodes pays one every frame. The write is
+  // remembered on the box itself, though: a script can read the style it just wrote before the box
+  // is inserted, and the read resolves it (see flushComputedStyle in cssom.ts).
+  if (!el.isConnected) {
+    el.styleStale = true;
+    return;
+  }
   // The element whose own style changed, whichever subtree the restyle has to start from.
   const changed = el;
   // A change can reach further than its own subtree: an ancestor whose `dir=auto` reads the
@@ -87,23 +119,35 @@ export function invalidateStyleOf(el: Node, textMoves: boolean = true,
     invalidateStyle();
     return;
   }
+  // A style pass over this subtree can change any box inside it: what a range can't see is which
+  // properties moved, so every box below the restyled root records again.
+  stampSubtree(el);
   if (textMoves) textVersion.n++;
   if (reach === 3) {
     // Every sibling can see the change (a filtered :nth-child() count), before it as well as
-    // after it, so each sibling's subtree is styled.
+    // after it, so each sibling's subtree is styled and each sibling's subtree records again.
     const parent = el.parentNode;
-    if (parent === null) styleRoots.push(el);
-    else for (const s of parent.kids) if (s.nodeType === 1) styleRoots.push(s);
+    if (parent === null) addStyleRoot(el);
+    else for (const s of parent.kids) {
+      if (s.nodeType !== 1) continue;
+      addStyleRoot(s);
+      stampSubtree(s);
+    }
     dirty.layout = true;
     if (incremental.on) markPaintDirty(el);
     else markFullPaint();
     return;
   }
-  styleRoots.push(el);
+  addStyleRoot(el);
   // A page whose rules use `+` or `~` can see the change from the boxes after this one: they test
-  // their previous siblings, so they are styled too rather than the whole page.
+  // their previous siblings, so they are styled too rather than the whole page — and they record
+  // again, since a rule this change flipped can have moved any box in their subtrees.
   if (reach === 2) {
-    for (let s = el.nextSibling; s !== null; s = s.nextSibling) if (s.nodeType === 1) styleRoots.push(s);
+    for (let s = el.nextSibling; s !== null; s = s.nextSibling) {
+      if (s.nodeType !== 1) continue;
+      addStyleRoot(s);
+      stampSubtree(s);
+    }
   }
   // A write that only moves or fades the box still has to be resolved by the style pass, but no
   // box moves for it and nothing has to be painted: the frame updates the recorded layer.
@@ -242,6 +286,7 @@ export function invalidateLayout(el: Node | null = null, paint: Node | null = nu
   } else {
     markPaintDirty(span, fresh);
   }
+
   if (el === null) layoutEpoch.n++;
   else markLayoutDirty(el);
 }
@@ -258,6 +303,12 @@ export const paintDamage = {
   /** Each node's painted bounds when it was marked, parallel to `nodes`; null when it had none. */
   oldBounds: [] as (number[] | null)[],
   /**
+   * Each node's used margin values when it was marked, parallel to `nodes`; null for a node
+   * that isn't an element. A margin-box change can move the boxes after it without moving the
+   * box itself, so the damage pass compares these as well as the painted bounds.
+   */
+  oldMargins: [] as (number[] | null)[],
+  /**
    * Rectangles in viewport coordinates to record again, for a change that has geometry of its
    * own: a scroll's scrollport, or the band a selection highlight grew over. They are the old
    * and the new regions together, so they need no bounds captured before the change.
@@ -270,6 +321,21 @@ export const paintDamage = {
  * the frame. A full paint marked earlier this frame already covers them.
  */
 export function markPaintRects(rects: number[][]): void {
+  // The regions are drawn over by painting nobody attributed to a box (a selection changing):
+  // the next full paint records the page rather than replays what the regions held.
+  if (rects.length > 0) noteUnknown();
+  if (paintDamage.full) return;
+  for (const r of rects) paintDamage.rects.push(r);
+  if (rects.length > 0) dirty.paint = true;
+}
+
+/**
+ * Asks for a repaint of the regions a scroll moved, or of a scrollbar coming or going. What is
+ * inside a scroll container is painted in page space under the container's own scroll transform,
+ * which a retained range never holds (the container is walked every frame and edits it), so the
+ * boxes under the scroll keep their commands and a later full paint can still replay them.
+ */
+export function markPaintRectsScrolled(rects: number[][]): void {
   if (paintDamage.full) return;
   for (const r of rects) paintDamage.rects.push(r);
   if (rects.length > 0) dirty.paint = true;
@@ -283,6 +349,7 @@ export const paintMarkTrace = {
 
 /** Asks for a repaint of the whole page: the conservative answer, and free to give. */
 export function markFullPaint(site: string = ""): void {
+  noteUnknown();
   if (paintMarkTrace.on) {
     const key = site === "" ? "(untagged)" : site;
     paintMarkTrace.counts.set(key, (paintMarkTrace.counts.get(key) ?? 0) + 1);
@@ -290,6 +357,7 @@ export function markFullPaint(site: string = ""): void {
   paintDamage.full = true;
   paintDamage.nodes.length = 0;
   paintDamage.oldBounds.length = 0;
+  paintDamage.oldMargins.length = 0;
   paintDamage.rects.length = 0;
   dirty.paint = true;
 }
@@ -303,6 +371,17 @@ let paintBoundsHook: (node: Node) => number[] | null = () => null;
 
 export function setPaintBoundsHook(fn: (node: Node) => number[] | null): void {
   paintBoundsHook = fn;
+}
+
+/**
+ * The painter installs this: a node's margin values as numbers and units, or null when it isn't
+ * an element. Marking a node records them now, before the style pass gives it the new margins,
+ * so a frame can tell a margin change that moved the boxes after it from one that didn't.
+ */
+let marginSignatureHook: (node: Node) => number[] | null = () => null;
+
+export function setMarginSignatureHook(fn: (node: Node) => number[] | null): void {
+  marginSignatureHook = fn;
 }
 
 /**
@@ -340,6 +419,9 @@ export function markLayoutDirty(el: Node): void {
  * localisable, since boxes after it move.
  */
 export function markPaintDirty(node: Node, fresh: boolean = false): void {
+  // The retained list records this span again, whole page or not: a full mark has no boxes to name
+  // and asks for the page-wide answer below.
+  stampDirty(node);
   if (paintDamage.full) return;
   if (!node.isConnected) {
     markFullPaint("dirty-disconnected");
@@ -350,6 +432,9 @@ export function markPaintDirty(node: Node, fresh: boolean = false): void {
     // A box that arrived this frame has no old pixels; its bounds before layout would resolve to
     // the block it was put in, and damaging that whole block is what repainted a whole list.
     paintDamage.oldBounds.push(fresh ? null : paintBoundsHook(node));
+    // Its margins before the restyle: a bottom margin that grows moves the boxes after it
+    // without moving this box, so the damage pass needs the old margin box to notice.
+    paintDamage.oldMargins.push(fresh ? null : marginSignatureHook(node));
   } else {
     markFullPaint("dirty-overflow");
     return;
@@ -362,11 +447,28 @@ export function clearPaintDamage(): void {
   paintDamage.full = false;
   paintDamage.nodes.length = 0;
   paintDamage.oldBounds.length = 0;
+  paintDamage.oldMargins.length = 0;
   paintDamage.rects.length = 0;
 }
 
 export function invalidatePaint(): void {
   markFullPaint("invalidatePaint");
+}
+
+/**
+ * Asks for a whole-page repaint for a change that is exactly one box's own pixels: a canvas
+ * drawing into itself, or a video presenting a frame. The damage stays the conservative page-wide
+ * mark it always was — the compositor re-rasters the frame — but a retained list knows the box the
+ * change belongs to, so the rest of the page can still replay its recorded ranges.
+ */
+export function invalidatePaintOf(el: Node): void {
+  if (paintMarkTrace.on) paintMarkTrace.counts.set("canvas", (paintMarkTrace.counts.get("canvas") ?? 0) + 1);
+  paintDamage.full = true;
+  paintDamage.nodes.length = 0;
+  paintDamage.oldBounds.length = 0;
+  paintDamage.rects.length = 0;
+  dirty.paint = true;
+  stampDirty(el);
 }
 
 /**

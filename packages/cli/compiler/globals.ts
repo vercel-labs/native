@@ -133,6 +133,7 @@ export const GLOBALS: { file: string; values: string[]; types: string[] }[] = [
       "OpaqueRange",
       "Option",
       "PointerEvent",
+      "PopStateEvent",
       "ProcessingInstruction",
       "Range",
       "ResizeObserver",
@@ -151,7 +152,6 @@ export const GLOBALS: { file: string; values: string[]; types: string[] }[] = [
       "TreeWalker",
       "UIEvent",
       "ValidityState",
-      "WebGL2RenderingContext",
       "WheelEvent",
       "XMLDocument",
       "XMLSerializer",
@@ -206,6 +206,7 @@ export const GLOBALS: { file: string; values: string[]; types: string[] }[] = [
       "NodeListOf",
       "ParentNode",
       "PointerEventInit",
+      "PopStateEventInit",
       "PropertyIndexedKeyframes",
       "ProcessingInstruction",
       "Range",
@@ -346,12 +347,23 @@ export const GLOBALS: { file: string; values: string[]; types: string[] }[] = [
     ],
   },
   {
+    // A build's canvas and WebGL classes are behind the generated features module, so the runtime
+    // module that still declares WebGL2RenderingContext as a value is webgl.ts: dom.ts sets the
+    // window property from the feature and no longer re-exports the class.
+    file: "webgl.ts",
+    values: [
+      "WebGL2RenderingContext",
+    ],
+    types: [],
+  },
+  {
     file: "window.ts",
     values: [
       "addEventListener",
       "cancelAnimationFrame",
       "dispatchEvent",
       "getSelection",
+      "history",
       "location",
       "matchMedia",
       "Navigator",
@@ -362,12 +374,29 @@ export const GLOBALS: { file: string; values: string[]; types: string[] }[] = [
       "window",
     ],
     types: [
+      "History",
       "Location",
       "MediaQueryList",
       "VisualViewport",
       "Window",
       "WindowProxy",
     ],
+  },
+  {
+    file: "structured-clone.ts",
+    values: [
+      "structuredClone"
+    ],
+    types: []
+  },
+  {
+    file: "url.ts",
+    values: [
+      "URL"
+    ],
+    types: [
+      "URL"
+    ]
   },
   {
     file: "window-controls.ts",

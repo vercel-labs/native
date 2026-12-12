@@ -11,7 +11,7 @@ import type { CounterStyleSpec, StyleLookup } from "../shared/css/counter-styles
 import { firstLetterLength } from "../shared/css/first-letter.ts";
 import { contentText } from "../shared/css/content.ts";
 import type { CounterLookup } from "../shared/css/content.ts";
-import { COMB_ADJACENT, COMB_CHILD, COMB_DESCENDANT, COMB_GENERAL } from "../shared/css/types.ts";
+import { COMB_ADJACENT, COMB_CHILD, COMB_DESCENDANT, COMB_GENERAL, genericFamily } from "../shared/css/types.ts";
 import type { ChainLink, Compound, ContentContext, Decl, Selector } from "../shared/css/types.ts";
 import { compoundStates, parseSelector, splitTopLevel, tagMatches } from "../shared/css/selectors.ts";
 import { compileValue } from "../shared/css/declarations.ts";
@@ -20,7 +20,7 @@ import { gradientCss } from "../shared/css/gradients.ts";
 import { colorText, systemColorText } from "./system-colors.ts";
 import { evalExpr, exprHasCq, exprHasPercent } from "../shared/css/length-exprs.ts";
 import { longhandIds } from "../shared/css/shorthands.ts";
-import { hasVar, substituteVars, wideKeyword } from "../shared/css/vars.ts";
+import { hasVar, stripComments, substituteVars, wideKeyword } from "../shared/css/vars.ts";
 import { fitsSyntax } from "../shared/css/syntax.ts";
 import { buttonInputType, document, Element, Text, materializeText, newElementFor, refreshFormState, isInTopLayer, langOf, slotAssignedNodes, slotsIn, ShadowRoot } from "./dom.ts";
 import { textRunDependence } from "./text-runs.ts";
@@ -34,7 +34,7 @@ import { hostBackingScale, hostFontAscentDevice, hostFontDescentDevice, hostFont
 import { mediaMatches } from "./media.ts";
 import { containerMatches } from "./container.ts";
 import { hintDecls } from "./hints.ts";
-import { ADOPTED, getSheetFonts, refreshSheet, runtimeRulesExist, runtimeRulesReachBeyond, setCompiledSheetMediaSink, setCompiledSheetOffSink, setCounterStyleSink, setSheetContent, sheetLayerRank, sheetLayerTotal } from "./sheets.ts";
+import { ADOPTED, getSheetFonts, refreshSheet, runtimeContainerRules, runtimeRulesExist, runtimeRulesReachBeyond, runtimeStyleQueryRules, setCompiledSheetMediaSink, setCompiledSheetOffSink, setCounterStyleSink, setSheetContent, sheetLayerRank, sheetLayerTotal } from "./sheets.ts";
 import type { CSSStyleSheet, SheetRule } from "./sheets.ts";
 import { registrationCount, registeredProperty, registrations } from "./registered.ts";
 import { viewport } from "./viewport.ts";
@@ -510,6 +510,12 @@ function parsedHas(body: string): Selector[] | null {
   return v;
 }
 
+/** A node a :has() walk visits: a DOM element, never a box the style pass generates (::before,
+ *  ::backdrop and the like live among their owner's kids but are not its children). */
+function domElement(n: Node): boolean {
+  return n.isElementNode && n.pseudoKind === P.PE_NONE;
+}
+
 /** Does the element have a relative match for one of the compound's :has() arguments? */
 function hasApplies(el: Element, list: readonly string[]): boolean {
   for (const raw of list) {
@@ -551,15 +557,15 @@ function hasOne(anchor: Element, comb: number, body: string, onSubject: boolean 
       return false;
     }
     if (comb === COMB_CHILD) {
-      for (const k of anchor.kids) if (k instanceof Element && at(k)) return true;
+      for (const k of anchor.kids) if (domElement(k) && at(k as Element)) return true;
       return false;
     }
     let found = false;
     const walk = (n: Node): void => {
       if (found) return;
       for (const k of n.kids) {
-        if (!(k instanceof Element)) continue;
-        if (at(k)) { found = true; return; }
+        if (!domElement(k)) continue;
+        if (at(k as Element)) { found = true; return; }
         walk(k);
       }
     };
@@ -591,19 +597,19 @@ function hasOne(anchor: Element, comb: number, body: string, onSubject: boolean 
   let found = false;
   const walk = (n: Node): void => {
     if (found) return;
-    if (n instanceof Element) {
-      if (tryAt(n)) { found = true; return; }
+    if (n.isElementNode && (n as Element).pseudoKind === P.PE_NONE) {
+      if (tryAt(n as Element)) { found = true; return; }
       for (const kid of n.kids) walk(kid);
     }
   };
-  for (const kid of anchor.kids) walk(kid);
+  for (const kid of anchor.kids) if (domElement(kid)) walk(kid);
   return found;
 }
 
 /** Whether `el` or anything below it matches `f`. */
 function subtreeMatches(el: Element, f: (c: Element) => boolean): boolean {
   if (f(el)) return true;
-  for (const kid of el.kids) if (kid instanceof Element && subtreeMatches(kid, f)) return true;
+  for (const kid of el.kids) if (domElement(kid) && subtreeMatches(kid as Element, f)) return true;
   return false;
 }
 
@@ -730,7 +736,10 @@ let dynIndexFor: number[] | null = null;
 /** The document mode the index was built for: a quirks document folds names. */
 let dynIndexQuirks = false;
 let dynByClass: Map<string, number[]> = new Map();
-let dynNoClass: number[] = [];
+/** The classless rules by the tag they name ("" for a universal one): a call reads its own tag's
+ *  list and the universal one instead of every classless rule. */
+let dynNoClassByTag: Map<string, number[]> = new Map();
+let dynNoClassUniversal: number[] = [];
 let dynSeen: Int32Array = new Int32Array(0);
 let dynStamp = 0;
 let dynCandidates: number[] = [];
@@ -745,13 +754,25 @@ function dynIndex(): void {
   dynIndexFor = dynRules;
   dynIndexQuirks = fold;
   dynByClass = new Map();
-  dynNoClass = [];
+  dynNoClassByTag = new Map();
+  dynNoClassUniversal = [];
   dynSeen = new Int32Array(dynRules.length);
   dynStamp = 0;
+  // An answer is only right for the table it was found in.
+  dynAnswers = new Map();
   for (let i = 0; i < dynRules.length; i++) {
     const classes = tables.ruleClasses[dynRules[i]];
     if (classes.length === 0) {
-      dynNoClass.push(i);
+      const tag = tables.dynTags[i];
+      if (tag === "") dynNoClassUniversal.push(i);
+      else {
+        let list = dynNoClassByTag.get(tag);
+        if (list === undefined) {
+          list = [];
+          dynNoClassByTag.set(tag, list);
+        }
+        list.push(i);
+      }
       continue;
     }
     for (let c = 0; c < classes.length; c++) {
@@ -773,23 +794,87 @@ function addCandidate(i: number): void {
   dynCandidates.push(i);
 }
 
+/** What a dynamic-rule call answered for one (tag, id, classes, shadow, quirks) key: the rules
+ *  that fit, split by the box that takes them. A page that builds a list of alike rows asks the
+ *  same question once per row, and the answer is the same for every row. */
+interface DynAnswer {
+  rules: number[];
+  before: number[];
+  after: number[];
+  placeholder: number[];
+  marker: number[];
+  carriers: Map<number, number[]>;
+  states: number;
+}
+
+/** The answers by key, cleared when the rule table or the document's quirks mode changes. */
+let dynAnswers: Map<string, DynAnswer> = new Map();
+
 function resolveDynamicRules(el: Element): void {
   // Rules from the compiled selector table whose tag and id fit this element. Classes and
   // pseudo-states stay per-rule conditions, exactly as at build time.
+  const dprof = process.env.NATIVE_STYLE_PROFILE !== undefined;
+  const dt0 = dprof ? performance.now() : 0;
   dynIndex();
+  if (dprof) { const t = performance.now(); styleProf.dynIndexMs += t - dt0; }
   dynStamp++;
+  styleProf.dynCalls++;
+  const names = el.classList.tokens();
+  const fold = isQuirks();
+  // A document's author rules style the document's own elements, not a shadow tree's: the rules
+  // that tree's sheets carry are matched when the sheet is read (see selectorFitsSheet).
+  const inShadow = shadowRootOf(el) !== null;
+  // Everything a rule's fitness depends on, and nothing else: elements that share a key take the
+  // same answer, and building the key is cheaper than the scan.
+  let key = el.localName + "\u0001" + el.id.length + ":" + el.id + "\u0001";
+  for (let k = 0; k < names.length; k++) {
+    key += (k === 0 ? "" : " ") + (fold ? names[k].toLowerCase() : names[k]);
+  }
+  if (inShadow) key += "\u0001s";
+  const known = dynAnswers.get(key);
+  if (known !== undefined) {
+    el.rules = known.rules;
+    el.sensitiveStates = known.states;
+    el.setPseudoRules(P.PE_BEFORE, known.before);
+    el.setPseudoRules(P.PE_AFTER, known.after);
+    el.setPseudoRules(P.PE_PLACEHOLDER, known.placeholder);
+    for (const [pseudo, list] of known.carriers) el.setCarrierRules(pseudo, list);
+    el.markerRules = known.marker;
+    if (el.markerPseudo !== null) el.markerPseudo.rules = known.marker;
+    el.rulesStale = false;
+    el.carriersDone = true;
+    styleProf.dynHits++;
+    return;
+  }
   const candidates = dynCandidates;
   candidates.length = 0;
   // A rule that names no class can match on its tag or id alone; one that names classes is
-  // reached through the classes the element actually has.
-  for (let i = 0; i < dynNoClass.length; i++) addCandidate(dynNoClass[i]);
-  const names = el.classList.tokens();
-  const fold = isQuirks();
+  // reached through the classes the element actually has. The two classless buckets are merged by
+  // rule index: the candidates have to keep the order the build gave them, since a later rule in
+  // the cascade has to stay later here.
+  const universal = dynNoClassUniversal;
+  const tagList = dynNoClassByTag.get(el.localName);
+  const tagCount = tagList === undefined ? 0 : tagList.length;
+  let ui = 0;
+  let ti = 0;
+  while (ui < universal.length || ti < tagCount) {
+    if (ui >= universal.length) {
+      addCandidate(tagList![ti++]);
+    } else if (tagList === undefined || ti >= tagCount || universal[ui] < tagList[ti]) {
+      addCandidate(universal[ui++]);
+    } else {
+      addCandidate(tagList[ti++]);
+    }
+  }
+  if (dprof) { const t = performance.now(); styleProf.dynTokensMs += t - dt0; }
+  styleProf.dynNames += names.length;
+  const tTok = dprof ? performance.now() : 0;
   for (let k = 0; k < names.length; k++) {
     const list = dynByClass.get(fold ? names[k].toLowerCase() : names[k]);
     if (list === undefined) continue;
     for (let i = 0; i < list.length; i++) addCandidate(list[i]);
   }
+  if (dprof) { styleProf.dynClassMs += performance.now() - tTok; }
   const rules: number[] = [];
   const before: number[] = [];
   const after: number[] = [];
@@ -797,9 +882,8 @@ function resolveDynamicRules(el: Element): void {
   const placeholder: number[] = [];
   const carriers = new Map<number, number[]>();
   let states = 0;
-  // A document's author rules style the document's own elements, not a shadow tree's: the rules
-  // that tree's sheets carry are matched when the sheet is read (see selectorFitsSheet).
-  const inShadow = shadowRootOf(el) !== null;
+  styleProf.dynCand += candidates.length;
+  const tFilt = dprof ? performance.now() : 0;
   for (let c = 0; c < candidates.length; c++) {
     const i = candidates[c];
     const tag = tables.dynTags[i];
@@ -826,6 +910,16 @@ function resolveDynamicRules(el: Element): void {
     }
     states |= tables.ruleStates[r];
   }
+  if (dprof) { styleProf.dynFilterMs += performance.now() - tFilt; }
+  styleProf.dynRules += rules.length;
+  if (dprof) {
+    const t = performance.now();
+    styleProf.dynLoopMs += t - dt0;
+  }
+  const answer: DynAnswer = { rules, before, after, placeholder, marker, carriers, states };
+  if (dynAnswers.size >= 8192) dynAnswers = new Map();
+  dynAnswers.set(key, answer);
+  styleProf.dynSigUniq = dynAnswers.size;
   el.rules = rules;
   el.sensitiveStates = states;
   el.setPseudoRules(P.PE_BEFORE, before);
@@ -969,7 +1063,9 @@ function isCustom(prop: string): boolean {
  */
 function setCustom(out: Map<string, string>, prop: string, value: string,
   parent: Map<string, string> | null): void {
-  const text = value.trim();
+  // A comment is no token of the value: "--foo: 1px /* hello */ red" stands for "1px red" when a
+  // var() substitutes it.
+  const text = stripComments(value).trim();
   const keyword = wideKeyword(text);
   const reg = registeredProperty(prop);
   if (keyword === "inherit" || keyword === "unset") {
@@ -1106,6 +1202,14 @@ function checkRegistered(out: Map<string, string>, parent: Map<string, string> |
  */
 /** The map a subtree with no custom properties of its own shares: nothing writes to it. */
 const EMPTY_CUSTOMS: Map<string, string> = new Map();
+
+/** Counters for NATIVE_STYLE_PROFILE: what a style pass did per node. */
+export const styleProf = { nodes: 0, rules: 0, customMaps: 0, textRuns: 0,
+  preMs: 0, resetMs: 0, customsMs: 0, cascadeMs: 0, restMs: 0,
+  dynMs: 0, carriersMs: 0, setupMs: 0, resolveMs: 0, coreMs: 0,
+  dynCalls: 0, dynCand: 0, dynRules: 0,
+  dynIndexMs: 0, dynTokensMs: 0, dynLoopMs: 0,
+  dynNames: 0, dynClassMs: 0, dynFilterMs: 0, dynSigUniq: 0, dynHits: 0 };
 
 function collectCustoms(el: Element, runtime: RuntimeMatch[], parent: Node | null,
   animated: Map<string, string> | null = null): Map<string, string> {
@@ -1361,8 +1465,30 @@ function applyText(el: Element, prop: string, value: string, parent: Node | null
   // behind, which then resolves through a custom property, so it becomes that var() before the
   // reference is substituted — and again after, since a var() a page wrote may name a colour.
   let chosen = resolveLightDark(prop, value, dark);
-  // A colour function that names currentColor needs the element's own colour to finish.
-  if (hasDeferredCurrentColor(chosen)) chosen = resolveCurrentColor(chosen, colorText(el.sv[P.P_COLOR]));
+  // A colour function that names currentColor needs the element's own colour to finish. A
+  // generated box (::placeholder, ::before, ::after, ::marker) takes it from the element it
+  // belongs to: the box inherits that colour, and reading the box's own property here would read
+  // the initial value it has not been given yet — Tailwind's preflight sets
+  // `::placeholder { color: color-mix(in oklab, currentcolor 50%, transparent) }` and that came
+  // out as half-opacity white on a field whose colour was still inherited.
+  if (hasDeferredCurrentColor(chosen)) {
+    // On the `color` property itself, currentColor is the colour this element inherits; for a
+    // generated box (::placeholder, ::before, ::after, ::marker) that is the colour of the element
+    // that makes it (Tailwind's preflight writes `::placeholder { color: color-mix(in oklab,
+    // currentcolor 50%, transparent) }`). Every other property resolves currentColor against the
+    // box's own computed colour — its declared colour when it has one, else the inherited one — so
+    // a `border-color: currentcolor` next to `color: red` on the box is red, not the field's.
+    const owner = pseudoTest(el);
+    const inherited = parent instanceof Element ? parent.sv[P.P_COLOR] : 0x000000ff;
+    let source: number;
+    if (prop === "color") {
+      source = owner !== null && owner !== el && owner.sv[P.P_COLOR] !== -1
+        ? owner.sv[P.P_COLOR] : inherited;
+    } else {
+      source = el.sv[P.P_COLOR] !== -1 ? el.sv[P.P_COLOR] : inherited;
+    }
+    chosen = resolveCurrentColor(chosen, colorText(source));
+  }
   const rewritten = withSystemColors(prop, chosen);
   const substituted = !hasVar(rewritten) ? rewritten : substituteVars(rewritten, lookup);
   // A value that comes out as a CSS-wide keyword behaves as the keyword, which CSS resolves
@@ -1578,6 +1704,7 @@ export function appendedSubtreeStylesAlone(): boolean {
   for (let r = 0; ok && r < tables.chainHas.length; r++) {
     for (const l of tables.chainHas[r]) if (l.length > 0) ok = false;
   }
+  if (ok && ofFilterMentions(":has(")) ok = false;
   for (let r = 0; ok && r < tables.rulePseudo.length; r++) {
     const p = tables.rulePseudo[r];
     if (p === P.PE_SCROLL_MARKER || p === P.PE_SCROLL_MARKER_GROUP || p === P.PE_TARGET_TEXT) ok = false;
@@ -1615,6 +1742,9 @@ export function subtreeRestyleReach(): number {
     for (let r = 0; ok && r < tables.chainHas.length; r++) {
       for (const l of tables.chainHas[r]) if (l.length > 0) ok = false;
     }
+    // A :has() inside an "of S" filter asks the same question of a sibling's subtree: a change
+    // below a sibling can move its match, and only a page pass sees the ancestors it moves.
+    if (ok && ofFilterMentions(":has(")) ok = false;
     for (let r = 0; ok && r < tables.rulePseudo.length; r++) {
       const p = tables.rulePseudo[r];
       if (p === P.PE_SCROLL_MARKER || p === P.PE_SCROLL_MARKER_GROUP || p === P.PE_TARGET_TEXT) ok = false;
@@ -1760,21 +1890,65 @@ export function refreshTextRunDependence(): void {
   textRunDependence.affectSelectors = textRunsAffectSelectors();
 }
 
+/**
+ * Whether any "of S" filter's selector text mentions `needle` (":empty", ":has("). The filters
+ * are selector text, so the check reads the text; an occurrence inside :not() or :has() is the
+ * same text.
+ */
+function ofFilterMentions(needle: string): boolean {
+  const has = (texts: readonly string[]): boolean => {
+    for (const t of texts) if (t.indexOf(needle) >= 0) return true;
+    return false;
+  };
+  for (let r = 0; r < tables.ruleNthStartOf.length; r++) if (has(tables.ruleNthStartOf[r])) return true;
+  for (let r = 0; r < tables.ruleNthEndOf.length; r++) if (has(tables.ruleNthEndOf[r])) return true;
+  for (let r = 0; r < tables.chainNthStartOf.length; r++) {
+    for (const link of tables.chainNthStartOf[r]) if (has(link)) return true;
+  }
+  for (let r = 0; r < tables.chainNthEndOf.length; r++) {
+    for (const link of tables.chainNthEndOf[r]) if (has(link)) return true;
+  }
+  for (let r = 0; r < tables.ruleNots.length; r++) if (has(tables.ruleNots[r])) return true;
+  for (let r = 0; r < tables.chainNots.length; r++) {
+    for (const nots of tables.chainNots[r]) if (has(nots)) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether an "of S" filter reads emptiness. `:nth-child(1 of :empty)` names the first empty
+ * sibling, so a text edit that starts or stops making one element empty moves the answer for its
+ * siblings: the page has to be restyled for the edit like any other :empty page.
+ */
+function ofFilterReadsText(): boolean {
+  return ofFilterMentions(":empty");
+}
+
 function textRunsAffectSelectors(): boolean {
   if (textSelectors < 0) {
-    let found = tables.counterItems.length > 0;
-    for (let r = 0; !found && r < tables.ruleEmpty.length; r++) if (tables.ruleEmpty[r]) found = true;
-    for (let r = 0; !found && r < tables.chainEmpty.length; r++) {
-      for (const empty of tables.chainEmpty[r]) if (empty) found = true;
+    // Only a rule that reads the text can change its answer when the text of a box changes:
+    // `:empty` (on the subject or an ancestor), a `:has()` argument (`:has(:empty)` reaches the
+    // text below), `::first-letter` / `::first-line`, which are computed from it, and an `of S`
+    // filter whose S reads emptiness (checked below). Counters count elements, not text, so a
+    // text edit leaves them alone.
+    let why = "";
+    for (let r = 0; why === "" && r < tables.ruleEmpty.length; r++) if (tables.ruleEmpty[r]) why = ":empty";
+    for (let r = 0; why === "" && r < tables.chainEmpty.length; r++) {
+      for (const empty of tables.chainEmpty[r]) if (empty) why = "chain :empty";
     }
-    for (let r = 0; !found && r < tables.ruleHas.length; r++) if (tables.ruleHas[r].length > 0) found = true;
-    for (let r = 0; !found && r < tables.chainHas.length; r++) {
-      for (const has of tables.chainHas[r]) if (has.length > 0) found = true;
+    for (let r = 0; why === "" && r < tables.ruleHas.length; r++) if (tables.ruleHas[r].length > 0) why = ":has()";
+    for (let r = 0; why === "" && r < tables.chainHas.length; r++) {
+      for (const has of tables.chainHas[r]) if (has.length > 0) why = "chain :has()";
     }
-    for (let r = 0; !found && r < tables.ruleNthStartOf.length; r++) {
-      for (const f of tables.ruleNthStartOf[r]) if (f !== "") found = true;
+    for (let r = 0; why === "" && r < tables.rulePseudo.length; r++) {
+      const p = tables.rulePseudo[r];
+      if (p === P.PE_FIRST_LETTER) why = "::first-letter";
+      else if (p === P.PE_FIRST_LINE) why = "::first-line";
     }
-    textSelectors = found ? 1 : 0;
+    // An "of S" filter counts elements, but S itself can read emptiness: `:nth-child(1 of
+    // :empty)` moves to the next sibling when one stops being empty.
+    if (why === "" && ofFilterReadsText()) why = "of :empty";
+    textSelectors = why !== "" ? 1 : 0;
   }
   return textSelectors === 1;
 }
@@ -2366,6 +2540,52 @@ export function computeStyles(el: Node, parent: Node | null): void {
   styleDescendants(el, parent, prepass);
 }
 
+/** Whether the pass being run styles a tree outside the document, as its own root. */
+let detachedPass = false;
+
+/**
+ * Styles a tree outside the document as its own root, for a script that reads it (a computed
+ * style of a node a framework built and hasn't inserted yet). The page's pass state stays the
+ * page's: the containers its queries read sizes from are what a later layout-only size change
+ * checks to restyle what depends on them, its counters are what its following boxes continue
+ * from, and its sheets are what its next pass reads. The detached pass starts them fresh for the
+ * tree and puts the page's back afterwards.
+ */
+export function computeStylesDetached(el: Node): void {
+  if (detachedPass) {
+    computeStyles(el, null);
+    return;
+  }
+  const savedContainers = queriedContainers.slice();
+  const savedCounters = new Map<string, CounterInstance[]>();
+  for (const [name, stack] of counterState) {
+    savedCounters.set(name, stack.map((i) => ({ name: i.name, value: i.value, reversed: i.reversed })));
+  }
+  const savedInitials = reversedInitials;
+  const savedSheets = activeSheets;
+  detachedPass = true;
+  queriedContainers.length = 0;
+  counterState.clear();
+  reversedInitials = null;
+  try {
+    computeStyles(el, null);
+  } finally {
+    // The tree's own entries leave with it; the page's come back exactly as the last page pass
+    // left them (an entry is listed exactly when the pass that read it still holds it).
+    for (const c of queriedContainers) c.qListed = false;
+    queriedContainers.length = 0;
+    for (const c of savedContainers) {
+      c.qListed = true;
+      queriedContainers.push(c);
+    }
+    counterState.clear();
+    for (const [name, stack] of savedCounters) counterState.set(name, stack);
+    reversedInitials = savedInitials;
+    activeSheets = savedSheets;
+    detachedPass = false;
+  }
+}
+
 /**
  * Everything a style pass does for one node — what it inherits, its cascade, and the values it
  * resolves — without its children, which `styleDescendants` walks next. The inherited-only fast
@@ -2373,15 +2593,42 @@ export function computeStyles(el: Node, parent: Node | null): void {
  * the subtree needs a pass.
  */
 function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
+  const profOn = process.env.NATIVE_STYLE_PROFILE !== undefined;
+  const t0 = profOn ? performance.now() : 0;
+  const out = computeStyleCoreInner(el, parent);
+  if (profOn) styleProf.coreMs += performance.now() - t0;
+  return out;
+}
+
+function computeStyleCoreInner(el: Node, parent: Node | null): PrepassNode | null {
   frameTimes.styled++;
+  const profOn = process.env.NATIVE_STYLE_PROFILE !== undefined;
+  const t0 = profOn ? performance.now() : 0;
+  let tPrev = t0;
+  styleProf.nodes++;
+  if (el.isTextNode) styleProf.textRuns++;
+  else if (el instanceof Element) styleProf.rules += el.rules.length;
   // Any value this pass writes can change a font run, so the remembered one is dropped here
   // rather than compared property by property on every font lookup.
   el.featValid = false;
+  // The node is being computed, so a write made while it was detached has been resolved.
+  el.styleStale = false;
   styleGen++;
   // Every value below can change a used display or spacing, so what this node remembered from
   // its previous pass is dropped. Other nodes keep theirs.
   el.styleGen++;
-  if (parent === null) {
+  if (parent === null && detachedPass) {
+    // A detached tree cascades against the page's sheets; the rest of the pass state is the
+    // page's, and computeStylesDetached hands it back when the read is done. The media answers
+    // are the exception: they are a cache of this pass's own, and a resize (or a system setting
+    // that moved) since the last page pass makes them wrong — the tree is styled for the
+    // viewport the page has now, as the page's own next pass will be. The next page pass resets
+    // them again at its start, so clearing them here costs it nothing.
+    resetMediaPass();
+    activeSheets = [];
+    collectSheets(document.documentElement, activeSheets, null);
+    for (const s of ADOPTED) activeSheets.push({ sheet: s, scope: null });
+  } else if (parent === null) {
     if (!runningPrepass) {
       startUnsupportedCount();
       // A pass over the page records every query again.
@@ -2413,15 +2660,19 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
       counterState.clear();
     }
   }
+  if (profOn) { const t = performance.now(); styleProf.setupMs += t - tPrev; tPrev = t; }
   if (el.rulesStale && el instanceof Element) resolveDynamicRules(el);
+  if (profOn) { const t = performance.now(); styleProf.dynMs += t - tPrev; tPrev = t; }
   // A compiled pseudo rule that only starts matching at runtime gets its carrier box here, and
   // every pass rechecks the dynamic table, since a class or state can start matching at any time.
   // A generated box is never a carrier's parent, so carriers don't sync carriers.
   if (el instanceof Element && el.pseudoKind === P.PE_NONE) syncCarriers(el);
+  if (profOn) { const t = performance.now(); styleProf.carriersMs += t - tPrev; tPrev = t; }
   // The container sizes this pass reads are recorded again by the queries that read them, so a
   // layout that changes one of them can tell the answers are out of date (see containerStale).
   el.qUsedW = -1;
   el.qUsedH = -1;
+  if (profOn) { const t = performance.now(); styleProf.preMs += t - tPrev; tPrev = t; }
   const sv = el.sv;
   const su = el.su;
   // A text node lays out the data it has now; a flex run may then fold it into a sibling.
@@ -2435,6 +2686,7 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
       su[p] = INITIAL_U[p];
     }
   }
+  if (profOn) { const t = performance.now(); styleProf.resetMs += t - tPrev; tPrev = t; }
   // A colour's computed form inherits with its value, so a child reads back what its parent set.
   if (el instanceof Element) {
     if (el.colorForm !== null) el.colorForm.clear();
@@ -2483,7 +2735,10 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
     // before custom properties resolve, so `--derived: var(--value)` and `color: var(--value)`
     // both see the animated value in this pass.
     const animated = animatedCustoms(el);
+    if (profOn) { const t = performance.now(); styleProf.customsMs += t - tPrev; tPrev = t; }
     el.cprops = collectCustoms(el, runtime, parent, animated);
+    if (el.cprops !== EMPTY_CUSTOMS) styleProf.customMaps++;
+    if (profOn) { const t = performance.now(); styleProf.customsMs += t - tPrev; tPrev = t; }
     // The cascade, in order: normal rules, the inline style's normal declarations, important
     // rules, then the inline style's important declarations (which beat author !important).
     // Runtime sheets are later in the document than the compiled ones, so their rules apply
@@ -2510,9 +2765,13 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
       const waiting = deferredCurrent;
       deferredCurrent = [];
       flushingCurrent = true;
-      for (const d of waiting) applyText(el, d.prop, d.value, parent, d.important, d.author);
+      // The box's `color` settles first: every other currentColor reads it, whichever order the
+      // declarations had in the cascade.
+      for (const d of waiting) if (d.prop === "color") applyText(el, d.prop, d.value, parent, d.important, d.author);
+      for (const d of waiting) if (d.prop !== "color") applyText(el, d.prop, d.value, parent, d.important, d.author);
       flushingCurrent = false;
     }
+    if (profOn) { const t = performance.now(); styleProf.cascadeMs += t - tPrev; tPrev = t; }
     // currentColor: on `color` itself it is the inherited colour, and elsewhere the element's own.
     if (sv[P.P_COLOR] === -1) sv[P.P_COLOR] = parent !== null ? parent.sv[P.P_COLOR] : 0x000000ff;
     if (sv[P.P_BACKGROUND_COLOR] === -1) sv[P.P_BACKGROUND_COLOR] = sv[P.P_COLOR];
@@ -2735,6 +2994,13 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
     (sv[P.P_POSITION] === P.POS_STATIC || sv[P.P_POSITION] === P.POS_RELATIVE)) {
     sv[P.P_POSITION] = P.POS_ABSOLUTE;
   }
+  // CSS Display 3: `display: contents` computes to block on a top-layer element and on its
+  // ::backdrop: the top layer's own box replaces the children's.
+  if (!el.isTextNode && sv[P.P_DISPLAY] === P.D_CONTENTS &&
+    ((el.pseudoKind === P.PE_NONE && isInTopLayer(el)) ||
+     (el.pseudoKind === P.PE_BACKDROP && el.parentElement !== null && isInTopLayer(el.parentElement)))) {
+    sv[P.P_DISPLAY] = P.D_BLOCK;
+  }
   // An absolutely positioned box is blockified (except for a flex container, which stays flex).
   if (!el.isTextNode && (sv[P.P_POSITION] === P.POS_ABSOLUTE || sv[P.P_POSITION] === P.POS_FIXED)) {
     if (isInlineLevelDisplay(sv[P.P_DISPLAY])) {
@@ -2742,6 +3008,14 @@ function computeStyleCore(el: Node, parent: Node | null): PrepassNode | null {
       el.wasInline = true;
       sv[P.P_DISPLAY] = blockified(sv[P.P_DISPLAY]);
     }
+  }
+  // A scroll marker group's box is block-level whatever display its rule gives: a browser
+  // blockifies it (Chrome's AdjustStyleForDisplay), since it sits beside its scroll container in
+  // the block flow rather than in it. inline-table is inline-level too, and becomes table.
+  const groupDisplay = sv[P.P_DISPLAY];
+  if (!el.isTextNode && el.pseudoKind === P.PE_SCROLL_MARKER_GROUP &&
+    (isInlineLevelDisplay(groupDisplay) || groupDisplay === P.D_INLINE_TABLE)) {
+    sv[P.P_DISPLAY] = blockEquivalent(groupDisplay);
   }
   // The formatting context a box takes part in comes from the nearest ancestor that generates a
   // box: a `display: contents` wrapper generates none, so its children are the outer container's
@@ -2887,7 +3161,9 @@ function styleDescendants(el: Node, parent: Node | null, prepassEntry: PrepassNo
 /** Turned off by NATIVE_INHERITED_ONLY=0, to measure (and check pixels) with and without it. */
 const inheritedFastPathOn = process.env.NATIVE_INHERITED_ONLY !== "0";
 
-/** The properties whose change is painted and nothing else, made once from their names. */
+/** The properties whose change a box's descendants cannot see: painted values, and the ones that
+ *  move the box without inheriting. A write that moves only between these leaves every descendant's
+ *  own cascade what it was, so only the box is styled again. */
 let paintOnlyCache: Uint8Array | null = null;
 
 function paintOnlyTable(): Uint8Array {
@@ -2901,7 +3177,10 @@ function paintOnlyTable(): Uint8Array {
       n === "filter" || n === "backdrop-filter" || n === "mix-blend-mode" || n === "isolation" ||
       n.startsWith("mask") || n.startsWith("clip-path") || n.startsWith("outline") ||
       n.startsWith("text-decoration") || n.startsWith("text-emphasis") ||
-      n === "cursor" || n === "pointer-events" || n === "user-select") paint[p] = 1;
+      n === "cursor" || n === "pointer-events" || n === "user-select" ||
+      // A transform reaches a descendant's corners through layout and not through its style: the
+      // box is laid out again, but no descendant's cascade changes.
+      n === "transform" || n === "translate" || n === "rotate" || n === "scale") paint[p] = 1;
   }
   paintOnlyCache = paint;
   return paint;
@@ -2940,9 +3219,16 @@ let ancestorClassNames: Set<string> | null = null;
 /** The document mode the chain index was built for: a quirks document folds class names. */
 let chainIndexQuirks = false;
 let ancestorChainsTestMore = false;
-/** Whether an ancestor chain tests an attribute at all: the only way a rule can see an inline style
- *  from below. An id, a class prefix, a lang or a direction cannot match one. */
-let ancestorChainsTestAttrs = false;
+/** Whether any rule in the page tests the `style` attribute, on its subject or in an ancestor
+ *  chain of a descendant selector. It is the only attribute a script's inline style write can
+ *  move, so it is the only one that decides whether descendants have to be styled again. */
+let styleAttrTested = false;
+
+/** The attribute name inside an encoded attribute test ("name<sep>op<sep>want"). */
+function attrTestName(enc: string): string {
+  const at = enc.indexOf(ATTR_SEP);
+  return at < 0 ? enc : enc.slice(0, at);
+}
 /**
  * The state bits a rule tests on a compound other than its subject — an ancestor or an earlier
  * sibling — so a move of one of them can change what an element's descendants or later siblings
@@ -2960,7 +3246,7 @@ function ensureChainIndex(): void {
   chainIndexQuirks = foldNames;
   ancestorClassNames = null;
   ancestorChainsTestMore = false;
-  ancestorChainsTestAttrs = false;
+  styleAttrTested = false;
   ancestorStates = 0;
   notStates = 0;
   for (let r = 0; r < tables.ruleNots.length; r++) {
@@ -2993,11 +3279,25 @@ function ensureChainIndex(): void {
       // checked against it.
       for (const link of tables.chainClassPrefixes[r]) if (link.length > 0) { ancestorChainsTestMore = true; break; }
     }
+    if (r < tables.ruleAttrs.length) {
+      for (const enc of tables.ruleAttrs[r]) if (attrTestName(enc) === "style") { styleAttrTested = true; break; }
+    }
     if (r < tables.chainAttrs.length) {
       for (const attrs of tables.chainAttrs[r]) if (attrs.length > 0) {
         ancestorChainsTestMore = true;
-        ancestorChainsTestAttrs = true;
-        break;
+        for (const enc of attrs) if (attrTestName(enc) === "style") { styleAttrTested = true; break; }
+      }
+    }
+    // A :not() argument tests an attribute just as a plain test does, and an inline style write
+    // is exactly what `:not([style])` can see, so those tests count here too.
+    if (r < tables.chainNots.length) {
+      for (const nots of tables.chainNots[r]) for (const enc of nots) {
+        if (attrTestName(enc) === "style") { styleAttrTested = true; break; }
+      }
+    }
+    if (r < tables.chainNotSels.length) {
+      for (const sels of tables.chainNotSels[r]) for (const t of sels) {
+        if (t.indexOf("[style") >= 0) styleAttrTested = true;
       }
     }
     if (r < tables.chainLang.length) {
@@ -3007,18 +3307,10 @@ function ensureChainIndex(): void {
       for (const dir of tables.chainDir[r]) if (dir !== 0) { ancestorChainsTestMore = true; break; }
     }
     if (r < tables.chainNots.length) {
-      for (const nots of tables.chainNots[r]) if (nots.length > 0) {
-        ancestorChainsTestMore = true;
-        ancestorChainsTestAttrs = true;
-        break;
-      }
+      for (const nots of tables.chainNots[r]) if (nots.length > 0) { ancestorChainsTestMore = true; break; }
     }
     if (r < tables.chainHas.length) {
-      for (const has of tables.chainHas[r]) if (has.length > 0) {
-        ancestorChainsTestMore = true;
-        ancestorChainsTestAttrs = true;
-        break;
-      }
+      for (const has of tables.chainHas[r]) if (has.length > 0) { ancestorChainsTestMore = true; break; }
     }
   }
   // A rule whose subject holds :has() looks down at its descendants, so a state change anywhere
@@ -3059,6 +3351,46 @@ function pseudoRulesTestIdentity(el: Element, ident: IdentityChange): boolean {
  * tests, a child list whose positions and text runs the pass has to see, or any runtime sheet at
  * all, whose selectors this engine can't index.
  */
+/**
+ * Whether any rule in play is a style query. Its condition is matched against an ancestor's
+ * custom properties and attributes, so an attribute written on an element can turn a rule on for
+ * everything below it — the one way an attribute change reaches descendants that no selector
+ * chain tests.
+ */
+let styleQueriesSeen = false;
+function styleQueryRulesExist(): boolean {
+  if (runtimeStyleQueryRules()) return true;
+  if (styleQueriesSeen) return true;
+  for (const c of tables.ruleContainer) {
+    if (c.indexOf("style(") >= 0) {
+      styleQueriesSeen = true;
+      return true;
+    }
+  }
+  for (const entry of activeSheets) {
+    for (const r of entry.sheet.styleRules) {
+      if (r.container.indexOf("style(") >= 0) {
+        styleQueriesSeen = true;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Whether any rule in play has a container condition. A rule below an element finds its container
+ * by walking ancestors and testing their names, so renaming an element here can turn a container
+ * rule on or off for everything inside it.
+ */
+function containerQueryRulesExist(): boolean {
+  if (tables.ruleContainer.length > 0 || runtimeContainerRules()) return true;
+  for (const entry of activeSheets) {
+    for (const r of entry.sheet.styleRules) if (r.container !== "") return true;
+  }
+  return false;
+}
+
 function descendantsCanSeeChange(el: Element, ident: IdentityChange, stateDelta: number): boolean {
   // A child list moved: `:nth-child` below it, `:empty`, and a flex or grid run that has to merge
   // all need the pass.
@@ -3073,10 +3405,12 @@ function descendantsCanSeeChange(el: Element, ident: IdentityChange, stateDelta:
   // A filtered ancestor compound matches through its descendants' positions, so a restyled root
   // can change what a rule below it matches even when the root's own style did not move.
   if (chainNthOfRulesExist()) return true;
+  // A style query can read an attribute of the container from below, which no selector chain sees.
+  if (ident.other && styleQueryRulesExist()) return true;
   ensureChainIndex();
-  // An inline style is an attribute too, and only an attribute test can match one: a page whose
-  // chains test ids, class prefixes, langs or directions cannot see it from below.
-  if (el.styleDecl !== null && ancestorChainsTestAttrs) return true;
+  // An inline style is an attribute too, and only a rule that tests the style attribute can match
+  // one, on this element or in an ancestor chain below it.
+  if (el.styleDecl !== null && styleAttrTested) return true;
   if (ident.classes !== null && ident.classes.length > 0) {
     if (ancestorChainsTestMore) return true;
     if (ancestorClassNames !== null) {
@@ -3188,7 +3522,16 @@ export function restyleSubtree(root: Node, parent: Node | null): void {
   const prepass = computeStyleCore(root, parent);
   const changed = changedPaintOnly(root, oldV, oldU);
   const customsMoved = !sameCustoms(root.cprops, oldCprops);
-  if (changed === null || customsMoved || descendantsCanSeeChange(root, ident, oldState ^ root.state)) {
+  // A container rule below the element finds its container by name while it is styled, so a
+  // renamed element turns those rules on or off for everything inside it.
+  const renamed = root.sv[P.P_CONTAINER_NAME] !== oldV[P.P_CONTAINER_NAME] && containerQueryRulesExist();
+  // A length in a container query can rest on this element's font size or on the root's, so a
+  // font that moved below restyles the subtree that asks about it.
+  const fontMoved = (root.sv[P.P_FONT_SIZE] !== oldV[P.P_FONT_SIZE] ||
+    root.sv[P.P_LINE_HEIGHT] !== oldV[P.P_LINE_HEIGHT] ||
+    root.sv[P.P_WRITING_MODE] !== oldV[P.P_WRITING_MODE]) && containerQueryRulesExist();
+  if (changed === null || customsMoved || renamed || fontMoved ||
+    descendantsCanSeeChange(root, ident, oldState ^ root.state)) {
     styleDescendants(root, parent, prepass);
     return;
   }
@@ -4245,6 +4588,14 @@ function blockified(d: number): number {
     : d === P.D_INLINE_GRID_LANES ? P.D_GRID_LANES : P.D_BLOCK;
 }
 
+/** The block-level form of an inline-level display, keeping what its inside layout is:
+ * inline-block and inline fall to block, inline-flex to flex, inline-table to table. A browser's
+ * style adjustment gives this to a scroll marker group, which is always block-level. */
+function blockEquivalent(d: number): number {
+  return d === P.D_INLINE_TABLE ? P.D_TABLE : d === P.D_INLINE_FLEX ? P.D_FLEX
+    : d === P.D_INLINE_GRID ? P.D_GRID : d === P.D_INLINE_GRID_LANES ? P.D_GRID_LANES : P.D_BLOCK;
+}
+
 /** A flex container: `flex`, or `inline-flex`, which is also inline-level. */
 export function isFlexContainer(el: Node): boolean {
   const d = el.sv[P.P_DISPLAY];
@@ -4465,6 +4816,68 @@ export function fontKey(el: Node): number {
     (el.sv[P.P_FONT_STYLE] === P.FS_ITALIC ? 1000 : 0) + el.sv[P.P_FONT_WEIGHT];
 }
 
+/**
+ * The family id a name set by a script resolves to, the way a value parsed at runtime does: a
+ * generic keyword, a family the page declared with @font-face, or one the build left to the
+ * system and the host opened by name. -1 for a name no face stands behind: the list walks past
+ * it, as Chrome does, and only a list with no available family falls to the system font.
+ */
+export function runtimeFamilyId(name: string): number {
+  const generic = genericFamily(name);
+  if (generic !== undefined) return generic;
+  // A family name matches case-insensitively, as CSS matches it, and the build's rows are lower
+  // case: "Geist Test" in a script names the face its `@font-face` declared.
+  const key = name.toLowerCase();
+  const face = tables.fontFamilies.indexOf(key);
+  if (face >= 0) return P.FF_CUSTOM + face;
+  const installed = tables.fontInstalledFamilies.indexOf(key);
+  if (installed >= 0) return P.FF_CUSTOM + tables.fontFamilies.length + installed;
+  return -1;
+}
+
+/**
+ * The family ids a list set by a script draws with, in order: the families the page declared, the
+ * system families the build opened by name, and the generic keywords, with a name the host has
+ * no face for left out. Chrome walks the list the same way, so the first available family draws
+ * the text and the ones after it are the fallback; a list with no available family draws in the
+ * system font, as a single unknown name does.
+ */
+export function runtimeFamilyIds(names: string[]): number[] {
+  const ids: number[] = [];
+  for (const name of names) {
+    const id = runtimeFamilyId(name);
+    if (id >= 0) ids.push(id);
+  }
+  return ids.length > 0 ? ids : [P.FF_SYSTEM];
+}
+
+/** The runs registered for fonts a script set, by the family cascade and stretch they name. */
+const scriptFontRuns = new Map<string, number>();
+
+/** Forgets the script fonts' runs: a mount replaces the tables their family ids index. */
+export function resetFontRuns(): void {
+  scriptFontRuns.clear();
+}
+
+/**
+ * The font run a family list set by script needs: the families after the first, which a
+ * character the first has no glyph for falls to, and its stretch. 0 when it has neither.
+ */
+export function fontRunForFamilies(families: number[], stretch: number): number {
+  let cascade = "";
+  for (let i = 1; i < families.length; i++) cascade += (i > 1 ? ";" : "") + families[i];
+  if (cascade === "" && stretch === 100) return 0;
+  const key = cascade + "|" + stretch;
+  const hit = scriptFontRuns.get(key);
+  if (hit !== undefined) return hit;
+  let spec = "f:|v:|s:" + P.FSYNTH_ALL;
+  if (cascade !== "") spec += "|c:" + cascade;
+  if (stretch !== 100) spec += "|t:" + stretch;
+  const run = hostRegisterFeatures(spec);
+  scriptFontRuns.set(key, run);
+  return run;
+}
+
 /** Bumped when the compiled font tables are replaced or appended to, which is when a remembered
  *  font run can no longer name the same list. */
 let fontTables = 0;
@@ -4491,6 +4904,7 @@ export function setFontFeatures(specs: string[]): void {
   featureSpecs = specs;
   extraFeatures = [];
   fontTables++;
+  scriptFontRuns.clear();
 }
 
 /**

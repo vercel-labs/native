@@ -1,0 +1,556 @@
+@import "tailwindcss";
+@source "./index.html";
+@source "./app.tsx";
+
+@font-face {
+  font-family: "Geist";
+  src: url("fonts/Geist-Variable.woff2") format("woff2");
+  font-weight: 100 900;
+}
+@font-face {
+  font-family: "Geist Mono";
+  src: url("fonts/GeistMono-Variable.woff2") format("woff2");
+  font-weight: 100 900;
+}
+
+@theme {
+  --font-sans: "Geist", system-ui, sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, monospace;
+  --color-amber: #ff9f1a;
+  --color-bid: #5fae7c;
+  --color-ask: #c8635a;
+  --color-dim: #7d776a;
+  --color-soft: #a8a294;
+  --color-value: #f2f0ea;
+  --color-line: #262626;
+}
+
+@layer base {
+  html,
+  body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #000;
+    color: var(--color-value);
+    font-family: var(--font-mono);
+    -webkit-font-smoothing: antialiased;
+  }
+  #root {
+    width: 100%;
+    height: 100%;
+  }
+}
+
+@layer components {
+  .window {
+    position: relative;
+    width: 920px;
+    height: 920px;
+    overflow: hidden;
+    background: #000;
+    cursor: default;
+    user-select: none;
+    font-variant-numeric: tabular-nums;
+  }
+  .up {
+    color: var(--color-bid);
+    font-style: normal;
+  }
+  .down {
+    color: var(--color-ask);
+    font-style: normal;
+  }
+  .label {
+    color: var(--color-dim);
+    font-size: 9.5px;
+    line-height: 12px;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+  }
+
+  /* Title bar: drawn under the traffic lights; the strip drags the window. */
+  .titlebar {
+    position: absolute;
+    inset: 0 0 auto 0;
+    height: 48px;
+    box-shadow: inset 0 -1px 0 var(--color-line);
+    app-region: drag;
+  }
+  .app-name {
+    position: absolute;
+    left: 92px;
+    top: 15px;
+    font-family: var(--font-sans);
+    font-size: 13px;
+    line-height: 18px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+  .command {
+    position: absolute;
+    left: 150px;
+    top: 11px;
+    width: 330px;
+    height: 26px;
+    display: flex;
+    align-items: center;
+    padding: 0 9px;
+    background: #0d0d0d;
+    color: var(--color-amber);
+    font-size: 12px;
+    font-weight: 500;
+    letter-spacing: 0.02em;
+    box-shadow: inset 0 0 0 1px #3a3a3a;
+    app-region: no-drag;
+  }
+  .command i {
+    margin-left: 8px;
+    padding: 0 5px;
+    background: var(--color-amber);
+    color: #000;
+    font-style: normal;
+    font-weight: 600;
+  }
+  .command u {
+    display: inline-block;
+    width: 7px;
+    height: 14px;
+    margin-left: 8px;
+    background: var(--color-amber);
+    animation: caret 1060ms steps(1, end) infinite;
+  }
+  .symbols {
+    position: absolute;
+    left: 496px;
+    top: 11px;
+    display: flex;
+  }
+  .symbols b {
+    display: flex;
+    gap: 6px;
+    padding: 6px 8px;
+    color: var(--color-soft);
+    font-size: 10.5px;
+    line-height: 14px;
+    font-weight: 500;
+  }
+  .symbols .symbol-on {
+    color: var(--color-amber);
+  }
+  .live {
+    position: absolute;
+    right: 14px;
+    top: 17px;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    color: var(--color-soft);
+    font-size: 10px;
+    line-height: 14px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+  .live i {
+    width: 6px;
+    height: 6px;
+    background: var(--color-amber);
+  }
+
+  /* The last price: digits that changed invert for a moment. */
+  .quote {
+    position: absolute;
+    left: 20px;
+    top: 58px;
+    width: 616px;
+    height: 74px;
+  }
+  .last {
+    position: absolute;
+    left: 0;
+    top: 4px;
+    color: var(--color-amber);
+    font-size: 52px;
+    line-height: 52px;
+    font-weight: 400;
+    letter-spacing: -0.06em;
+    white-space: nowrap;
+  }
+  .digit {
+    display: inline-block;
+  }
+  .digit-on {
+    background: var(--color-amber);
+    color: #000;
+  }
+  .change {
+    position: absolute;
+    left: 270px;
+    top: 10px;
+    color: var(--color-bid);
+    font-size: 12px;
+    line-height: 16px;
+  }
+  .change span {
+    display: block;
+    margin-top: 5px;
+    color: var(--color-dim);
+    font-size: 9.5px;
+    line-height: 12px;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+  }
+  .stats {
+    position: absolute;
+    right: 0;
+    top: 8px;
+    display: flex;
+    gap: 18px;
+  }
+  .stats div {
+    font-size: 12px;
+    line-height: 16px;
+  }
+  .stats div span {
+    display: block;
+    margin-bottom: 5px;
+  }
+
+  /* Panels: square, hairline, each with a numbered header bar. */
+  .panel {
+    position: absolute;
+    overflow: hidden;
+    background: #000;
+    box-shadow: inset 0 0 0 1px var(--color-line);
+  }
+  .panel canvas {
+    display: block;
+  }
+  .panel-title {
+    position: absolute;
+    inset: 0 0 auto 0;
+    z-index: 2;
+    height: 22px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding-left: 8px;
+    background: #111;
+    box-shadow: inset 0 -1px 0 var(--color-line);
+  }
+  .panel-title b {
+    color: var(--color-amber);
+    font-weight: 600;
+  }
+  .panel-title b em {
+    margin-right: 7px;
+    padding: 0 4px;
+    background: var(--color-amber);
+    color: #000;
+    font-style: normal;
+  }
+  .ma-fast {
+    color: #cfcabd;
+  }
+  .ma-slow {
+    color: #b9801f;
+  }
+  .chips {
+    position: absolute;
+    right: 6px;
+    top: 2px;
+    z-index: 3;
+  }
+  .chips-list {
+    display: flex;
+    gap: 2px;
+  }
+  .chip {
+    padding: 3px 6px;
+    border: 0;
+    background: none;
+    color: #8a8478;
+    font: inherit;
+    font-size: 9.5px;
+    line-height: 12px;
+    font-weight: 500;
+    box-shadow: inset 0 -1px 0 rgba(255, 159, 26, 0);
+  }
+  .chip[data-selected] {
+    color: var(--color-amber);
+    box-shadow: inset 0 -1px 0 var(--color-amber);
+  }
+  .price-tag {
+    position: absolute;
+    right: 4px;
+    top: 0;
+    z-index: 3;
+    padding: 3px 6px;
+    background: var(--color-amber);
+    color: #000;
+    font-size: 10px;
+    line-height: 12px;
+    font-weight: 600;
+  }
+
+  /* The order book. */
+  .book-head {
+    position: absolute;
+    left: 8px;
+    right: 8px;
+    top: 29px;
+    display: flex;
+    justify-content: space-between;
+  }
+  .book-rows {
+    position: absolute;
+    left: 0;
+    right: 0;
+  }
+  .book-row {
+    position: relative;
+    height: 17.6px;
+    display: flex;
+    align-items: center;
+    padding: 0 8px;
+    background-color: #000;
+    font-size: 10.5px;
+  }
+  /* The flash holds for the tick it belongs to and clears at the next tick, on the frame clock:
+     a scripted capture always lands on the same phase, and no CSS transition clock is involved. */
+  .book-flash {
+    background-color: #1c1c1c;
+  }
+  .book-wall {
+    box-shadow: inset 0 0 0 1px var(--color-amber);
+  }
+  .book-meter {
+    position: absolute;
+    inset: 0;
+  }
+  /* The book's bars grow from the right: the track is a row that packs its indicator at the end. */
+  .book-track {
+    display: flex;
+    justify-content: flex-end;
+    width: 100%;
+    height: 100%;
+  }
+  .book-bar {
+    display: block;
+    height: 100%;
+    transition: width 100ms linear;
+  }
+  .book-ask .book-bar {
+    background: rgba(200, 99, 90, 0.2);
+  }
+  .book-bid .book-bar {
+    background: rgba(95, 174, 124, 0.2);
+  }
+  .book-wall.book-ask .book-bar {
+    background: rgba(200, 99, 90, 0.55);
+  }
+  .book-wall.book-bid .book-bar {
+    background: rgba(95, 174, 124, 0.55);
+  }
+  .book-row > span {
+    position: relative;
+    z-index: 1;
+    width: 74px;
+  }
+  .book-row > span:nth-of-type(2) {
+    flex: 1;
+    color: var(--color-value);
+    text-align: right;
+  }
+  .book-row > span:nth-of-type(3) {
+    width: 70px;
+    color: #8a8478;
+    text-align: right;
+  }
+  .book-ask > span:first-of-type {
+    color: var(--color-ask);
+  }
+  .book-bid > span:first-of-type {
+    color: var(--color-bid);
+  }
+  .book-wall > span {
+    color: #fff;
+    font-weight: 600;
+  }
+  .book-mid {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 259px;
+    height: 44px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 0 8px;
+    background: #111;
+    box-shadow:
+      inset 0 1px 0 var(--color-line),
+      inset 0 -1px 0 var(--color-line);
+  }
+  .book-mid b {
+    color: var(--color-amber);
+    font-size: 20px;
+    font-weight: 500;
+    letter-spacing: -0.04em;
+  }
+  .book-mid span {
+    margin-left: auto;
+    color: var(--color-soft);
+    font-size: 10px;
+    line-height: 1.5;
+    text-align: right;
+  }
+
+  /* The tape. */
+  .tape {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 25px;
+  }
+  .tape-row {
+    height: 17.4px;
+    display: flex;
+    align-items: center;
+    padding: 0 8px;
+    font-size: 10.5px;
+  }
+  .tape-row span {
+    flex: 1;
+  }
+  .tape-row span:nth-child(2) {
+    color: var(--color-value);
+    text-align: right;
+  }
+  .tape-row span:nth-child(3) {
+    color: #8a8478;
+    text-align: right;
+  }
+  .tape-large {
+    box-shadow: inset 0 0 0 1px var(--color-amber);
+  }
+  .tape-large span:nth-child(2) {
+    color: #fff;
+    font-weight: 600;
+  }
+
+  /* Position, PnL and the ticket. */
+  .card {
+    top: 780px;
+    width: 200px;
+    height: 112px;
+    padding: 30px 10px 8px;
+  }
+  .card-value {
+    margin-top: 2px;
+    font-size: 22px;
+    line-height: 28px;
+    letter-spacing: -0.04em;
+  }
+  .card-value span {
+    color: var(--color-soft);
+    font-size: 12px;
+    letter-spacing: 0;
+  }
+  .card-line {
+    margin-top: 5px;
+    color: var(--color-soft);
+    font-size: 10.5px;
+    line-height: 14px;
+  }
+  .card-dim {
+    color: var(--color-dim);
+  }
+  .pnl {
+    position: absolute;
+    left: 0;
+    bottom: 0;
+  }
+  .field {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 4px;
+    padding: 4px 8px;
+    background: #0d0d0d;
+    font-size: 11.5px;
+    line-height: 14px;
+    box-shadow: inset 0 0 0 1px #333;
+  }
+  .field span {
+    color: var(--color-dim);
+    font-size: 9.5px;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+  }
+  .actions {
+    display: flex;
+    gap: 8px;
+    margin-top: 5px;
+  }
+  .action {
+    flex: 1;
+    padding: 6px 0;
+    border: 0;
+    background: none;
+    color: var(--color-value);
+    font: inherit;
+    font-size: 11.5px;
+    line-height: 14px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-align: center;
+    box-shadow: inset 0 0 0 1px #5a5a5a;
+  }
+  .action em {
+    margin-right: 6px;
+    font-style: normal;
+    opacity: 0.6;
+  }
+  .action-buy {
+    background: var(--color-amber);
+    color: #000;
+    box-shadow: none;
+  }
+
+  /* The function-key bar. */
+  .keys {
+    position: absolute;
+    inset: auto 0 0 0;
+    height: 22px;
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    padding: 0 16px;
+    background: #111;
+    color: var(--color-soft);
+    font-size: 9.5px;
+    letter-spacing: 0.06em;
+    box-shadow: inset 0 1px 0 var(--color-line);
+  }
+  .keys b {
+    margin-right: 6px;
+    padding: 0 4px;
+    background: var(--color-amber);
+    color: #000;
+    font-weight: 600;
+  }
+  .keys span:last-child {
+    margin-left: auto;
+    color: var(--color-dim);
+  }
+}
+
+@keyframes caret {
+  0% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0;
+  }
+}
