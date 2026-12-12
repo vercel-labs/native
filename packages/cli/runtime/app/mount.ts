@@ -48,7 +48,7 @@ import { setPaintUrls } from "../svg-paint.ts";
 import * as P from "../../shared/props.ts";
 import { pointer } from "./pointer.ts";
 import { clearSmoothScrolls } from "./smooth.ts";
-import { clearAdopted, refreshSheet, setSheetLiveSink, resetRuntimeLayers } from "../sheets.ts";
+import { clearAdopted, refreshSheet, resetNameRules, setSheetLiveSink, resetRuntimeLayers } from "../sheets.ts";
 import { applyWindowEnvironment, applyWindowOptions, clearAllTimers, resetLoadGate, resetWindowState, window, reportUnhandledRejection } from "../window.ts";
 import { installProcessStubs } from "../process-stubs.ts";
 import { clearLiveCollections, clearLiveRanges, setValueRangeGeometryHook } from "../dom.ts";
@@ -804,6 +804,7 @@ export function resetPage(): void {
   resetTargetText();
   clearAdopted();
   resetRuntimeLayers();
+  resetNameRules();
   clearLiveCollections();
   clearLiveRanges();
   clearRegistrations();

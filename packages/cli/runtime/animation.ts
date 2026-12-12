@@ -6,7 +6,7 @@
 // The clock is the requestAnimationFrame timestamp, which headless runs set with `frame <ms>`.
 
 import * as P from "../shared/props.ts";
-import { AC_ACCUMULATE, AC_REPLACE, ANIMATABLE, animKeyframes, animNames, animRows, autoInsetPx, compositeOf, ease, listMix, mixMatrix, mixValue, needsSameUnit, timingText, unitOf, valueList, timingRow } from "../shared/css/anim.ts";
+import { AC_ACCUMULATE, AC_REPLACE, ANIMATABLE, animKeyframes, animNames, animRows, autoInsetPx, compositeOf, ease, keyframesRevision, listMix, mixMatrix, mixValue, needsSameUnit, timingText, unitOf, valueList, timingRow } from "../shared/css/anim.ts";
 import { EXPR_LEAF, EXPR_SUM, exprRows } from "../shared/css/length-exprs.ts";
 import { AnimationEvent, Element, TransitionEvent, dispatch, parseKeyframes, type Node } from "./dom.ts";
 import { dirty, incremental, invalidateStyleOf, markFullPaint, markLayoutDirty, markPaintDirty } from "./invalidation.ts";
@@ -641,9 +641,15 @@ export function now(): number {
 // Keyframes
 
 const blockCache: Map<number, number[][]> = new Map();
+/** The revision the cache was filled at: a sheet that changes a name's blocks empties it. */
+let cachedRevision = -1;
 
 /** The @keyframes blocks of one name, in offset order. */
 function blocksFor(name: number): number[][] {
+  if (cachedRevision !== keyframesRevision) {
+    blockCache.clear();
+    cachedRevision = keyframesRevision;
+  }
   const hit = blockCache.get(name);
   if (hit !== undefined) return hit;
   const out: number[][] = [];

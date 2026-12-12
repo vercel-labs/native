@@ -9,7 +9,7 @@ import type { CounterStyleContext } from "./types.ts";
 import { parsePropertyRule } from "./property.ts";
 import { parseSelector, selectorWasInvalid, splitTopLevel } from "./selectors.ts";
 import { supportsHolds } from "./supports.ts";
-import type { ContentContext, CssRule, Decl, FontContext, KeyframesContext, PropertyRule, Selector } from "./types.ts";
+import type { ContentContext, CssRule, Decl, FontContext, KeyframesContext, NameRule, PropertyRule, Selector } from "./types.ts";
 import * as P from "../../shared/props.ts";
 
 let ruleOrder = 0;
@@ -63,7 +63,7 @@ function findSemicolon(src: string, i: number): number {
   return src.length;
 }
 
-export function parseCss(src: string, file: string, diags: Diagnostics, origin: "ua" | "author", fonts?: FontContext, content?: ContentContext, layers: LayerRegistry | null = null, props: PropertyRule[] | null = null, keyframes?: KeyframesContext, counterStyles?: CounterStyleContext): CssRule[] {
+export function parseCss(src: string, file: string, diags: Diagnostics, origin: "ua" | "author", fonts?: FontContext, content?: ContentContext, layers: LayerRegistry | null = null, props: NameRule<PropertyRule>[] | null = null, keyframes?: KeyframesContext, counterStyles?: CounterStyleContext): CssRule[] {
   // Blank out comments but keep offsets/newlines stable.
   src = src.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, " "));
   // XHTML test files (and some hand-written ones) wrap style sheets in CDATA sections; the XML
@@ -83,7 +83,7 @@ function parseRules(src: string, start: number, stop: number, media: string, con
   starting: boolean, rules: CssRule[],
   file: string, diags: Diagnostics, origin: "ua" | "author", loc: (i: number) => [number, number],
   fonts: FontContext | undefined, content: ContentContext | undefined,
-  layers: LayerRegistry | null, layer: number, props: PropertyRule[] | null, keyframes?: KeyframesContext,
+  layers: LayerRegistry | null, layer: number, props: NameRule<PropertyRule>[] | null, keyframes?: KeyframesContext,
   counterStyles?: CounterStyleContext): void {
   let i = start;
 
@@ -180,8 +180,10 @@ function parseRules(src: string, start: number, stop: number, media: string, con
         if (parsed.rule === null) {
           diags.warn(file, line, col, `invalid @property rule ignored: ${parsed.why}`);
         } else {
-          // Later rules win, as they do in a browser; the runtime registers in this order.
-          props.push(parsed.rule);
+          // A registration competes with the other rules for the same name: the one in the
+          // highest-priority layer wins, and the last one in a layer, so the rule is collected
+          // with the layer it is in (CSS Cascade 5, §6.4; CSS Properties and Values 1, §2.1).
+          props.push({ rule: parsed.rule, layer });
         }
         i = close + 1;
         continue;
@@ -224,7 +226,7 @@ function parseRules(src: string, start: number, stop: number, media: string, con
         if (kfName === "") {
           diags.warn(file, line, col, "@keyframes has no name; ignored");
         } else {
-          parseKeyframes(src, open + 1, close, kfName, file, diags, loc, fonts, keyframes);
+          parseKeyframes(src, open + 1, close, kfName, file, diags, loc, fonts, keyframes, layer);
         }
         i = close + 1;
         continue;
@@ -440,7 +442,7 @@ function nestedSelectorText(parentText: string, childText: string): string {
 function parseStyleBody(src: string, start: number, stop: number, selectorText: string, selectorStart: number,
   line: number, col: number, media: string, container: string, scope: string, starting: boolean, layer: number,
   rules: CssRule[], file: string, diags: Diagnostics, origin: "ua" | "author", loc: (i: number) => [number, number],
-  fonts: FontContext | undefined, content: ContentContext | undefined, props: PropertyRule[] | null): void {
+  fonts: FontContext | undefined, content: ContentContext | undefined, props: NameRule<PropertyRule>[] | null): void {
   const selectors = parseSelectorList(selectorText, selectorStart, src, file, diags, loc);
   const ruleContent = content === undefined ? undefined
     : selectors.some((s) => s.pseudo !== P.PE_NONE) ? content
@@ -558,8 +560,8 @@ function parseStyleBody(src: string, start: number, stop: number, selectorText: 
  */
 function parseKeyframes(src: string, start: number, stop: number, name: string, file: string,
   diags: Diagnostics, loc: (i: number) => [number, number], fonts: FontContext | undefined,
-  keyframes: KeyframesContext): void {
-  keyframes.rule(name);
+  keyframes: KeyframesContext, layer: number): void {
+  keyframes.rule(name, layer);
   let i = start;
   while (i < stop) {
     while (i < stop && /\s/.test(src[i])) i++;
@@ -593,7 +595,7 @@ function parseKeyframes(src: string, start: number, stop: number, name: string, 
         diags.note(file, line, col, `keyframe selector '${raw.trim()}' is not supported; its block is ignored`);
         continue;
       }
-      keyframes.block(name, offset, decls);
+      keyframes.block(name, layer, offset, decls);
     }
   }
 }
