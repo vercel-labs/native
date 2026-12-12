@@ -17,9 +17,10 @@ import type { Image } from "./png.ts";
 // radial with the method after its shape. #g: a conic with the method before its stops. #s: a
 // rule guarded by @supports for the oklab syntax, which a Tailwind gradient utility relies on.
 // #bad: an unknown colour space leaves the gradient invalid. #v: the same gradient written
-// through var(), as Tailwind's utility composes it.
+// through var(), as Tailwind's utility composes it. #p/#q: a polar mix with white, whose hue is
+// powerless, so the gradient keeps blue's angle in oklch and in hsl.
 const PAGE = `<!doctype html>
-<html><head><meta name="native-window" content="width=320, height=520"><style>
+<html><head><meta name="native-window" content="width=320, height=560"><style>
 body { margin: 0; background: #ffffff; }
 div { position: absolute; left: 0; width: 100px; height: 20px; }
 #a { top: 0; background-image: linear-gradient(to right in oklab, #ff0000, #0000ff); }
@@ -35,12 +36,15 @@ div { position: absolute; left: 0; width: 100px; height: 20px; }
 #v { top: 460px; --pos: to right in oklab; --from: #ff0000; --to: #0000ff;
      --stops: var(--pos), var(--from) 0%, var(--to) 100%;
      background-image: linear-gradient(var(--stops)); }
+#p { top: 490px; background-image: linear-gradient(to right in oklch, #0000ff, #ffffff); }
+#q { top: 520px; background-image: linear-gradient(to right in hsl, #0000ff, #ffffff); }
 @supports (background-image: linear-gradient(in lab, red, red)) {
   #s { background-color: #00ff00; }
 }
 </style></head><body>
 <div id="a"></div><div id="b"></div><div id="c"></div><div id="d"></div><div id="e"></div>
 <div id="f"></div><div id="g"></div><div id="s"></div><div id="bad"></div><div id="v"></div>
+<div id="p"></div><div id="q"></div>
 <script src="app.ts"></script>
 </body></html>`;
 
@@ -96,6 +100,10 @@ check("@supports accepts a gradient with a colour space", near(img, 5, 405, [0, 
 // A colour space CSS doesn't name leaves the gradient invalid, as a browser drops it.
 check("an unknown colour space leaves no gradient", near(img, 5, 435, [255, 255, 255], 0));
 check("a gradient written through var() paints in its space", near(img, 50, 470, [140, 83, 162]));
+// White has no hue of its own, so a polar mix keeps blue's rather than bending toward the angle
+// white's round-off carries: the midpoint is a light blue, and hsl's too, not a green or a grey.
+check("oklch mixes a powerless hue as missing", near(img, 50, 500, [116, 163, 255]));
+check("hsl mixes a powerless hue as missing", near(img, 50, 530, [159, 159, 223]));
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

@@ -29,6 +29,13 @@ const CASES: [string, string][] = [
   ["oklch(58.5% 0.233 277.117 / 50%)", "97,95,255,128"],
   ["rgb(255 0 0 / 50%)", "255,0,0,128"],
   ["hsl(0 100% 50% / 50%)", "255,0,0,128"],
+  // A hue is an angle, so deg, grad, rad and turn all name one.
+  ["hsl(0.5turn 100% 50%)", "0,255,255,255"],
+  ["hsl(200grad 100% 50%)", "0,255,255,255"],
+  ["hsl(3.14159rad 100% 50%)", "0,255,255,255"],
+  ["hwb(0.5turn 0% 0%)", "0,255,255,255"],
+  ["hwb(200grad 40% 40%)", "102,153,153,255"],
+  ["hsl(none 0% 50%)", "128,128,128,255"],
   ["hwb(120 0% 49.8039%)", "0,128,0,255"],
   ["hwb(120 20% 30%)", "51,179,51,255"],
   ["hwb(0 100% 100%)", "128,128,128,255"],
@@ -42,6 +49,15 @@ const CASES: [string, string][] = [
   ["color-mix(in srgb, red, blue)", "128,0,128,255"],
   ["color-mix(in oklch, red, blue)", "186,0,194,255"],
   ["color-mix(in oklch, red 25%, blue)", "122,0,244,255"],
+  // Weights that add up to less than 100% leave the mix translucent by their total: 20% + 20% is
+  // a 50/50 mix at alpha 0.4, not an opaque one.
+  ["color-mix(in srgb, red 20%, blue 20%)", "128,0,128,102"],
+  ["color-mix(in oklab, red 20%, blue 20%)", "140,83,162,102"],
+  // White has no hue to mix with blue's, so the mix keeps blue's angle instead of bending toward
+  // the one white's own round-off carries.
+  ["color-mix(in oklch, blue, white)", "116,163,255,255"],
+  ["color-mix(in oklch, white 25%, blue)", "48,109,255,255"],
+  ["color-mix(in lch, blue, white)", "175,137,255,255"],
   ["color-mix(in oklab, oklch(20.8% 0.042 265.755) 5%, oklch(100% 0 0))", "241,242,243,255"],
   ["color-mix(in oklab, oklch(20.8% 0.042 265.755) 5%, transparent)", "15,23,43,13"],
   // A percentage may follow a colour function with no space, as Tailwind's opacity utilities write it.
