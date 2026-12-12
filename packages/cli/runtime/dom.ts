@@ -26,7 +26,7 @@ import { parseDeclarationBlock } from "../shared/css/declarations.ts";
 import { SYSTEM_COLOR_NAMES, parseColor } from "../shared/css/colors.ts";
 import { systemColorValue } from "./system-colors.ts";
 import { pathPointAtLength, pathTotalLength } from "./svg-geometry.ts";
-import { BAR_FADED, scrollBarState, updateScroll } from "./compositor.ts";
+import { BAR_FADED, scrollBarState, scrollbarStripRects, setScrollBarVisible, updateScroll } from "./compositor.ts";
 import { noteScroll } from "./app/scrollbar.ts";
 import type { Decl, Selector } from "../shared/css/types.ts";
 // TexImageSource names ImageData, and a name is a type here only when it is imported: the compiler
@@ -48,7 +48,7 @@ import { decodedImageNow, imageId, imageSizeById, resolveImageSource, whenImageR
 import { borderBottom, borderTop, display, isReplaced, len, scriptScrollsX, scriptScrollsY, zeroIfNaN, padV } from "./layout/box-model.ts";
 import { appendedSubtreeStylesAlone, restyleForState, fontBoxHeight, fontBoxLeading, computeStyles, fontKey, lineAlign, lineHeightPx, selectorMatches, usedWritingMode } from "./style.ts";
 import { letterSpacingPx, spacingPx, textWidth, wordSpacingPx } from "./layout/text.ts";
-import { dirty, invalidateStyle, invalidateStyleOf, invalidateLayout, invalidatePaint, markFullPaint, markPaintDirty, markPaintRects, stateUsage, textVersion, LAYOUT_SELF, boxChanges, markLayoutDirty, noteBoxKindChanged, noteClassChange, noteOtherIdentityChange, noteStructureChange } from "./invalidation.ts";
+import { dirty, invalidateStyle, invalidateStyleOf, invalidateLayout, invalidatePaint, invalidatePaintOf, markFullPaint, markPaintDirty, markPaintRectsScrolled, stateUsage, textVersion, LAYOUT_SELF, boxChanges, markLayoutDirty, noteBoxKindChanged, noteClassChange, noteOtherIdentityChange, noteStructureChange } from "./invalidation.ts";
 import { ADOPTED, getSheetFonts, refreshSheet, refreshSubtree, refreshTextOwner, setCompiledSheetMediaByIndex, setCompiledSheetOffByIndex } from "./sheets.ts";
 import type { CSSStyleSheet } from "./sheets.ts";
 import { viewport } from "./viewport.ts";
@@ -63,11 +63,11 @@ export type { ComputedEffectTiming, EffectTiming, KeyframeAnimationOptions } fro
 import type { KeyframeAnimationOptions } from "./animation.ts";
 import type { Location, Window } from "./window.ts";
 
-export { dirty, invalidateStyle, invalidateStyleOf, invalidateLayout, invalidatePaint, markFullPaint, markPaintDirty };
+export { dirty, invalidateStyle, invalidateStyleOf, invalidateLayout, invalidatePaint, invalidatePaintOf, markFullPaint, markPaintDirty };
 
-import { Event, CustomEvent, MessageEvent, trusted, eventTypeArg, eventInitArg, dictBool, dictString } from "./events.ts";
+import { Event, CustomEvent, ErrorEvent, MessageEvent, trusted, eventTypeArg, eventInitArg, dictBool, dictString } from "./events.ts";
 import type { EventInit, PathItem, CustomEventInit } from "./events.ts";
-export { Event, CustomEvent, MessageEvent, trusted, eventTypeArg, eventInitArg, dictBool, dictString };
+export { Event, CustomEvent, ErrorEvent, MessageEvent, trusted, eventTypeArg, eventInitArg, dictBool, dictString };
 export type { EventInit, PathItem, CustomEventInit };
 // The style-sheet classes a script builds and reads, re-exported with the DOM that owns them.
 export { CSSRule, CSSCounterStyleRule, CSSMediaRule, CSSStyleSheet, MediaList } from "./sheets.ts";
@@ -82,6 +82,13 @@ export type { WebGLContextAttributes, WebGLBuffer, WebGLTexture, WebGLFramebuffe
 
 /** A listener function, called with the event and the target as its `this`. */
 export type EventListener = (event: Event) => void;
+
+/** The web's legacy `onerror` handler: the browser calls it with the message, source, line,
+ *  column and thrown value rather than an event, and returning true cancels the report (HTML's
+ *  event handler processing for `onerror`). Its result is read, so it returns `any` where the
+ *  other handler properties' results are ignored. */
+export type OnErrorEventHandler = (this: any, event: Event | string, source?: string, lineno?: number,
+  colno?: number, error?: any) => any;
 
 /** How many nodes the runtime has made: it orders two nodes in different trees (see Node.serial). */
 let nodeSerial = 0;
@@ -2577,6 +2584,10 @@ export class Node extends EventTarget {
    */
   identClasses: string[] | null = null;
   identOther = false;
+  /** A write on a box that isn't in the document: nothing in the page moves for it, but its own
+   *  style has to be computed when a script reads it (see invalidateStyleOf and
+   *  flushComputedStyle in cssom.ts). Cleared by every style pass that computes the node. */
+  styleStale = false;
   identStructure = false;
   /** The element's state bits at its last style pass, so a restyle can tell what state moved. */
   styleState = 0;
@@ -2586,6 +2597,26 @@ export class Node extends EventTarget {
    * alone; the style pass clears the list and fills it again.
    */
   impProps: number[] = [];
+
+  // Retained display lists (retained.ts): the frame this box's own painting was last marked
+  // changed, and the frame its subtree was (a value its descendants inherit or read); a box whose
+  // range was recorded at a frame both stamps are older than can replay it.
+  dirtyAt = 0;
+  subtreeDirtyAt = 0;
+  /** The paint that recorded the command range below, and where in that list it starts. */
+  paintEpoch = 0;
+  paintFirst = 0;
+  paintCount = 0;
+  /** The box as that paint saw it: a box that has moved, resized, faded or scrolled since records
+   *  again instead of replaying what the old place held. */
+  paintX = 0;
+  paintY = 0;
+  paintW = 0;
+  paintH = 0;
+  paintOpacity = 0;
+  paintBg = 0;
+  paintScrollX = 0;
+  paintScrollY = 0;
 
   // Layout output, border box relative to the parent's border box.
   x = 0;
@@ -5872,10 +5903,22 @@ export class Element extends Node {
     noteScroll(this);
     const composited = updateScroll(this, this.scrollX, this.scrollY, this.clientWidth,
       this.clientHeight, this.scrollWidth, this.scrollHeight);
-    if (faded || !composited) {
+    if (!composited) {
       // A scroll repaints the scrollport and nothing else: the page around it keeps its pixels.
       const box = this.getBoundingClientRect();
-      markPaintRects([[box.left, box.top, box.width, box.height]]);
+      // A scroll repaints the scrollport and nothing else, and what it moves is painted in page
+      // space under the container's own scroll transform (see markPaintRectsScrolled).
+      markPaintRectsScrolled([[box.left, box.top, box.width, box.height]]);
+    } else if (faded && !setScrollBarVisible(this, true)) {
+      // The bar's fill is in the retained list: put its alpha back through the compositor, so the
+      // gesture keeps compositing. If that list can't answer (no bar painted, or a damaged list),
+      // paint the bar's strip — never the scrollport or the page.
+      const strips = scrollbarStripRects(this);
+      if (strips.length > 0) markPaintRectsScrolled(strips);
+      else {
+        const box = this.getBoundingClientRect();
+        markPaintRectsScrolled([[box.left, box.top, box.width, box.height]]);
+      }
     }
   }
 
