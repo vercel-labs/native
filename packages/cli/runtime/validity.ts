@@ -206,40 +206,50 @@ export function numberStepBase(min: string | null, defaultValue: string | null):
   return 0;
 }
 
-/** The part of a step Chrome forgives as binary drift: the error a single-precision float can't
- *  represent, as a fraction of the step. */
-const STEP_ACCEPTABLE = 1 / Math.pow(2, 24);
+/** A finite number as an exact decimal: `digits` times ten to the power `exponent`. */
+interface Decimal {
+  digits: bigint;
+  exponent: number;
+}
 
-/** Whether a value lies off the field's steps, with the tolerance Chrome allows: the error a
- *  single-precision float can't represent is forgiven. */
+/** A finite number read as the decimal it prints as: the shortest one that round-trips to it,
+ *  so the 0.1 a step attribute holds is one tenth, not the binary fraction nearest to it. */
+function toDecimal(n: number): Decimal {
+  const text = String(n);
+  const e = text.indexOf("e");
+  const mantissa = e < 0 ? text : text.slice(0, e);
+  let exponent = e < 0 ? 0 : Number(text.slice(e + 1));
+  const dot = mantissa.indexOf(".");
+  let whole = mantissa;
+  if (dot >= 0) {
+    whole = mantissa.slice(0, dot) + mantissa.slice(dot + 1);
+    exponent -= mantissa.length - dot - 1;
+  }
+  return { digits: BigInt(whole), exponent };
+}
+
+/** Ten to a non-negative whole power, exactly. */
+function powerOfTen(n: number): bigint {
+  return BigInt("1" + "0".repeat(n));
+}
+
+/**
+ * Whether a value lies off the field's steps. HTML's step algorithm makes a value a step mismatch
+ * when its distance from the step base is not an integral multiple of the allowed value step, so
+ * the check is exact: the value, the base and the step are each read as the decimal they print
+ * as and the remainder is taken in whole numbers, with no tolerance for a value near a step.
+ * A step of 7e-16 then takes 0.14 (200000000000000 steps), and one of 3e-15 refuses 17
+ * (5666666666666666.67 steps).
+ */
 export function stepMismatch(value: number, base: number, step: number): boolean {
-  if (isNaN(step) || !isFinite(value)) return false;
-  const distance = Math.abs(value - base);
-  // Past 2^53 steps the remainder means nothing, so such a value is taken as on a step.
-  if (distance / Math.pow(2, 53) > step) return false;
-  // The remainder is read in decimal, with the step and the distance scaled by a power of ten
-  // until the step is a whole number: rounding the quotient to a whole number first puts a value
-  // many steps from the base back onto a step, because the step times a quotient that large
-  // rounds to the value itself (17 against steps of 3e-15, where 17 is 5666666666666666.67
-  // steps, not a whole number of them).
-  let wholeStep = step;
-  let scale = 1;
-  while (Math.abs(wholeStep - Math.round(wholeStep)) > Math.abs(wholeStep) * 1e-12 && scale < 1e21) {
-    wholeStep *= 10;
-    scale *= 10;
-  }
-  wholeStep = Math.round(wholeStep);
-  const scaledDistance = distance * scale;
-  if (!(wholeStep >= 1) || !isFinite(scaledDistance)) {
-    // A step no power of ten makes whole, or a distance that overflows the scale: the product of
-    // the rounded quotient is all the precision there is.
-    const remainder = Math.abs(distance - step * Math.round(distance / step));
-    const acceptable = step * STEP_ACCEPTABLE;
-    return acceptable < remainder && remainder < step - acceptable;
-  }
-  // How much of a step is left over, as a fraction of one.
-  const fraction = (scaledDistance % wholeStep) / wholeStep;
-  return STEP_ACCEPTABLE < fraction && fraction < 1 - STEP_ACCEPTABLE;
+  if (isNaN(step) || !(step > 0) || !isFinite(step) || !isFinite(value) || !isFinite(base)) return false;
+  const v = toDecimal(value);
+  const b = toDecimal(base);
+  const s = toDecimal(step);
+  // Bring all three to the smallest exponent, so each is a whole number of that unit.
+  const unit = Math.min(v.exponent, b.exponent, s.exponent);
+  const scaled = (d: Decimal): bigint => d.digits * powerOfTen(d.exponent - unit);
+  return (scaled(v) - scaled(b)) % scaled(s) !== 0n;
 }
 
 /** A number as Chrome writes it in a message: no float noise from the step arithmetic. */

@@ -313,6 +313,31 @@ num.value = "17";
 eq("tiny step mismatch", flags(num), "stepMismatch");
 num.value = "16.5";
 eq("tiny step multiple", flags(num), "valid");
+// --- the remainder is exact in decimal: a step with many digits once scaled keeps them all, and a
+// value a hair off a step is off it
+num.step = "7e-16";
+num.value = "0.14";
+eq("high-precision step multiple", flags(num), "valid");
+num.value = "0.1400000000000007";
+eq("high-precision step next multiple", flags(num), "valid");
+num.value = "0.14000000000000035";
+eq("high-precision step half step", flags(num), "stepMismatch");
+num.step = "1";
+num.value = "1.00000001";
+eq("near-step value mismatch", flags(num), "stepMismatch");
+num.min = "0.1";
+num.step = "0.2";
+num.value = "0.7";
+eq("decimal base and step multiple", flags(num), "valid");
+num.value = "0.8";
+eq("decimal base and step mismatch", flags(num), "stepMismatch");
+num.min = "100000000000";
+num.step = "0.125";
+num.value = "100000000000.875";
+eq("large base fractional step multiple", flags(num), "valid");
+num.value = "100000000000.8";
+eq("large base fractional step mismatch", flags(num), "stepMismatch");
+num.removeAttribute("min");
 num.removeAttribute("step");
 
 // --- customError and the invalid event
@@ -410,7 +435,7 @@ const STEPS = [
 ].join(" | ");
 
 // Every eq() the script makes; a run that skips one fails the count.
-const EXPECTED_PASSED = 391;
+const EXPECTED_PASSED = 399;
 
 let failed = 0;
 function check(name: string, ok: boolean, detail = ""): void {
