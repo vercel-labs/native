@@ -9,7 +9,7 @@
 // What's left for runtime: class and :hover/:active checks for conditional rules,
 // inheritance, layout, and paint.
 
-import { readFileSync, existsSync, writeFileSync, mkdirSync, openSync, closeSync, writeSync, lstatSync, chmodSync, rmSync, renameSync, constants as fsConstants } from "node:fs";
+import { readFileSync, readdirSync, existsSync, writeFileSync, mkdirSync, openSync, closeSync, writeSync, lstatSync, chmodSync, rmSync, renameSync, constants as fsConstants } from "node:fs";
 import { basename, dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
@@ -19,7 +19,7 @@ import { TABLE_FIELDS } from "./fields.ts";
 import { documentMode, doctypeOf, pageCharset, parseHtml, findAll, textOf, type HElement, type HNode } from "./html.ts";
 import { genericFamily } from "../shared/css/types.ts";
 import { parseCss, compileDeclarations, scanFontFaces, scanFontFeatureValues, scanPaletteValues, fontPalettes, scanNamespaces, setSelectorNamespaces, GENERIC_FAMILIES, COMB_CHILD, ATTR_SEP, encodeCompound, compoundStates, type CssRule, type Selector, type Decl, type ChainLink, type Compound, type FontContext, type ContentContext, type FontFaceDecl, type FontPaletteDecl, type KeyframesContext, type PropertyRule, type CounterStyleContext, fontFileWeight } from "./css.ts";
-import { UA_CSS } from "./ua.ts";
+import { FILE_UA_CSS, UA_CSS } from "./ua.ts";
 import { isModuleText } from "./scripts.ts";
 import { LayerRegistry } from "./css/layers.ts";
 import * as P from "../shared/props.ts";
@@ -482,8 +482,57 @@ export function writePrivateBytes(kind: string, url: string, ext: string, bytes:
   return target;
 }
 
+/** The source extensions a file input's markup, script or style can live in. */
+const FILE_UI_SOURCE = /\.(?:m?[jt]sx?|cjs|html?)$/i;
+/** The words that mean a page can reach a file field or its button. A false positive costs only
+ *  the file UA rules; a false negative would leave a file field unstyled, so unreadable input
+ *  answers true. */
+const FILE_UI_TOKEN = /(?:\bfile\b|FileList|webkitdirectory|webkitRelativePath|showPicker|getAsFileSystemHandle|::file-selector-button|\bdownload\b)/;
+
+/**
+ * Whether the page, or a source beside it, can reach a file field: the file UA rules are parsed
+ * only then, so a build whose app has none carries no rule, selector or property for it. This is
+ * a lexical check, deliberately earlier and coarser than the build's feature scan, because the
+ * UA sheet is parsed before the page's scripts are lowered.
+ */
+function pageReachesFileInput(htmlPath: string, appDir: string): boolean {
+  const reads = (text: string): boolean => FILE_UI_TOKEN.test(text);
+  try {
+    if (reads(readFileSync(htmlPath, "utf8"))) return true;
+  } catch {
+    return true;
+  }
+  const walk = (dir: string, depth: number): boolean => {
+    if (depth > 8) return true;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return true;
+    }
+    for (const entry of entries) {
+      if (entry.name === "node_modules" || entry.name === ".git" || entry.name === ".native" || entry.name === "dist") continue;
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (walk(path, depth + 1)) return true;
+        continue;
+      }
+      if (!FILE_UI_SOURCE.test(entry.name)) continue;
+      try {
+        if (reads(readFileSync(path, "utf8"))) return true;
+      } catch {
+        return true;
+      }
+    }
+    return false;
+  };
+  return walk(appDir, 0);
+}
+
 export function compileApp(htmlPath: string, diags: Diagnostics, options: CompileOptions = {}): CompiledApp {
   const appDir = dirname(htmlPath);
+  // Whether the app can reach a file field, for the UA sheet below.
+  const fileUi = pageReachesFileInput(htmlPath, appDir);
   const resolveUrl = (href: string) => {
     const path = href.split(/[?#]/)[0];
     if (!path.startsWith("/") || !options.root) return join(appDir, path);
@@ -1262,6 +1311,7 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
     },
   };
   rules.push(...parseCss(UA_CSS, "<ua>", diags, "ua", undefined, undefined, null, props));
+  if (fileUi) rules.push(...parseCss(FILE_UA_CSS, "<ua>", diags, "ua", undefined, undefined, null, props));
   // Cascade layers span the document's author style sheets, and their order follows the order the
   // sheets are parsed in, which is the order they appear in the document.
   // @namespace prefixes are page-wide while the sheets parse; an undeclared prefix is an
@@ -1345,7 +1395,8 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
       : tag === P.PSEUDO_TAGS[P.PE_FIRST_LETTER] ? P.PE_FIRST_LETTER
       : tag === P.PSEUDO_TAGS[P.PE_SELECTION] ? P.PE_SELECTION
       : tag === P.PSEUDO_TAGS[P.PE_HIGHLIGHT] ? P.PE_HIGHLIGHT
-      : tag === P.PSEUDO_TAGS[P.PE_TARGET_TEXT] ? P.PE_TARGET_TEXT : P.PE_NONE;
+      : tag === P.PSEUDO_TAGS[P.PE_TARGET_TEXT] ? P.PE_TARGET_TEXT
+      : tag === P.PSEUDO_TAGS[P.PE_FILE_SELECTOR_BUTTON] ? P.PE_FILE_SELECTOR_BUTTON : P.PE_NONE;
 
   /**
    * Could a rule style this element's ::before, ::after or ::marker? The box is generated for
@@ -1490,7 +1541,7 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
     hints.push(hintDecls);
     if (el.tag === "input" && (el.attrs.get("type") ?? "").toLowerCase() === "file") usesPickers = true;
     if (el.attrs.has("download")) usesPickers = true;
-    if (el.tag === "input" && !["text", "password", "search", "email", "url", "tel", "number", "checkbox", "radio", "range", "hidden", "button", "submit", "reset", "color", "date", "month", "week", "time", "datetime-local", ""].includes((el.attrs.get("type") ?? "").toLowerCase())) {
+    if (el.tag === "input" && !["text", "password", "search", "email", "url", "tel", "number", "checkbox", "radio", "range", "file", "hidden", "button", "submit", "reset", "color", "date", "month", "week", "time", "datetime-local", ""].includes((el.attrs.get("type") ?? "").toLowerCase())) {
       diags.warn(htmlFile, el.line, el.col, `<input type="${el.attrs.get("type")}"> isn't supported yet; it renders as a text field`);
     }
     sourceEls.push(el);
@@ -1527,6 +1578,10 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
     // itself never lays out or paints; the field reads the style when it draws the text.
     const placeholder = (localTag === "input" || localTag === "textarea") && hasPseudoRule(el, P.PE_PLACEHOLDER);
     if (placeholder) addPseudo(idx, P.PE_PLACEHOLDER);
+    // A file field's ::file-selector-button is a style carrier the field paints its button with;
+    // it takes no room, so it is made like ::placeholder's.
+    const fileButton = usesPickers && localTag === "input" && hasPseudoRule(el, P.PE_FILE_SELECTOR_BUTTON);
+    if (fileButton) addPseudo(idx, P.PE_FILE_SELECTOR_BUTTON);
     // A dialog's ::backdrop is painted by the top layer, never in the flow; the UA sheet gives it
     // display: none so that it takes no room here.
     const backdrop = localTag === "dialog" && hasPseudoRule(el, P.PE_BACKDROP);

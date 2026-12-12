@@ -4,7 +4,9 @@
 
 import * as P from "../shared/props.ts";
 import { parseColor } from "../shared/css/colors.ts";
-import { HTMLInputElement, HTMLMeterElement, HTMLProgressElement, controlKind, inDisabledFormControl, rangeSpec, snapRange, CONTROL_NONE, CONTROL_COLOR, CONTROL_RADIO, CONTROL_RANGE } from "./dom.ts";
+import { HTMLInputElement, HTMLMeterElement, HTMLProgressElement, controlKind, inDisabledFormControl, rangeSpec, snapRange, CONTROL_NONE, CONTROL_COLOR, CONTROL_RADIO, CONTROL_RANGE, CONTROL_FILE } from "./dom.ts";
+import { fileInputHooks } from "./feature-hooks.ts";
+import { FEATURE_FILE_INPUT } from "@native/features";
 import { hostFillPoly, hostFillRect, hostFillRing } from "./host.ts";
 import { absolutePosition } from "./layout/geometry.ts";
 
@@ -135,6 +137,13 @@ function paintSwatch(el: HTMLInputElement, x: number, y: number, opacity: number
 export function paintControl(el: HTMLInputElement, x: number, y: number, opacity: number): void {
   const kind = controlKind(el.type);
   if (kind === CONTROL_NONE) return;
+  // A file field's button and name are the field's content, not a widget its author replaces with
+  // `appearance: none`: a browser keeps the button whatever the field's appearance is.
+  if (FEATURE_FILE_INPUT && kind === CONTROL_FILE) {
+    const hooks = fileInputHooks();
+    if (hooks !== null) hooks.paint(el, x, y, opacity);
+    return;
+  }
   // `appearance: none` hands the control's box to the author, and no part of the widget is drawn.
   if (el.sv[P.P_APPEARANCE] === P.AP_NONE) return;
   // A background or border the author declares takes the box away the same way: the swatch is the

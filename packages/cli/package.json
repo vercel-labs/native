@@ -51,7 +51,8 @@
   },
   "devDependencies": {
     "@types/node": "^22.15.21",
-    "typescript": "^5.8.3"
+    "typescript": "^5.8.3",
+    "@native/features": "workspace:*"
   },
   "repository": {
     "type": "git",

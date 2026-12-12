@@ -481,6 +481,12 @@ export const GLOBALS: { file: string; values: string[]; types: string[] }[] = [
       "IDBVersionChangeEvent",
     ],
   },
+
+  {
+    file: "file-list.ts",
+    values: ["DataTransferItemList", "FileList"],
+    types: [],
+  },
 ];
 
 /** The globals a worker's own module script names, from the worker runtime rather than the page's:

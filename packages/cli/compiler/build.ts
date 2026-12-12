@@ -22,7 +22,7 @@ import { elementSetFor, scanElementSet, writeElementSet, type ElementSet } from 
 import { workerEntries } from "./worker-entries.ts";
 import { TABLE_FIELDS } from "./fields.ts";
 import { BuildCache, cacheEnabled, fastKey, hashText, programIdentity, programKey, programManifest, readBuildRecord, runtimeDataFileNames, writeBuildRecord, writeManifest, type CacheEntry } from "./cache.ts";
-import { FEATURES_FILE, FEATURES_SPECIFIER, below, featuresSource, scanFeatures, transparentRenderer, type FeatureScan, type Source as FeatureSource } from "./features.ts";
+import { FEATURES_FILE, FEATURES_SPECIFIER, below, featuresSource, scanFeatures, sourceUsesFileFeatures, transparentRenderer, type FeatureScan, type Source as FeatureSource } from "./features.ts";
 import { findScriptc } from "./scriptc.ts";
 export { findScriptc } from "./scriptc.ts";
 import { PAGE_TABLES_DIR, PAGE_TABLES_FILE } from "../shared/page-tables.ts";
@@ -798,8 +798,18 @@ export function jsxSettings(appDir: string, dev: boolean): JsxSettings {
  *  packages copied beside it are dependencies whose shipped JavaScript isn't the app's to check.
  *  `strictNullChecks` matches what the JSX config sets; scriptc's own defaults cover the rest. */
 export function writeProjectTsconfig(buildDir: string, entry: string = "./entry.ts"): void {
+  // A program that is not an app build (the dev host) still imports the runtime's feature
+  // constants: map them to the shipped all-on defaults, since no generated module exists.
+  const features = relative(buildDir, join(RUNTIME, "features-default.ts")).split("\\").join("/");
   writeBuildFile(buildDir, join(buildDir, "tsconfig.json"),
-    JSON.stringify({ files: [entry], compilerOptions: { strictNullChecks: true } }, null, 2) + "\n");
+    JSON.stringify({
+      files: [entry],
+      compilerOptions: {
+        strictNullChecks: true,
+        baseUrl: ".",
+        paths: { "@native/features": [features.startsWith(".") ? features : "./" + features] },
+      },
+    }, null, 2) + "\n");
 }
 
 /** Whether a declaration the build copies asks for the browser's DOM library with a
@@ -3460,7 +3470,7 @@ export function buildHostObjects(buildDir: string, extraLibrary: string | null =
   // A build that can't open a picker doesn't name the dialog functions in its manifest: their
   // host code isn't linked, and nothing in the program calls them.
   if (!withPickers) {
-    manifest.functions = manifest.functions.filter((f: { name: string }) => !/^hostPick(Open|Save|Dir)$/.test(f.name));
+    manifest.functions = manifest.functions.filter((f: { name: string }) => !/^hostPick(Open|Save|Dir)$/.test(f.name) && f.name !== "hostDirWalk");
   }
   manifest.libraries = objects;
   if (extraLibrary !== null) manifest.libraries.push(extraLibrary);
@@ -3487,13 +3497,15 @@ function scanBuildFeatures(built: AppBuild, srcOut: string, copied: Vendored): F
       return "";
     }
   };
+  // A declaration file is types only: it runs nothing, so it names no feature.
+  const declaration = /\.d\.[cm]?ts$/i;
   for (const original of copied.appFiles) {
-    if (below(original, runtimeDir)) continue;
+    if (below(original, runtimeDir) || declaration.test(original)) continue;
     const out = join(srcOut, relative(built.appDir, original));
     app.push({ path: out, text: read(out) });
   }
   for (const [original, out] of copied.bySource) {
-    if (below(original, runtimeDir) || transparentRenderer(original)) continue;
+    if (below(original, runtimeDir) || transparentRenderer(original) || declaration.test(original)) continue;
     deps.push({ path: out, text: read(out) });
   }
   let html = "";
@@ -3613,8 +3625,61 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   writeBuildFile(buildDir, join(buildDir, FEATURES_FILE), featuresSource(features));
   if (process.env["NATIVE_FEATURES"] === "1") {
     console.error(`native: features file input ${features.fileInput ? "on" : "off"}, ` +
-      `drop files ${features.dropFiles ? "on" : "off"} (${features.complete ? "complete" : "incomplete"} element set, ${features.tags.length} tags)`);
+      `drop files ${features.dropFiles ? "on" : "off"}, download ${features.download ? "on" : "off"} (${features.complete ? "complete" : "incomplete"} element set, ${features.tags.length} tags)`);
   }
+
+  // The picker scan in compileApp sees the page's own scripts; a file input, a download link or a
+  // picker can also live in a module the page imports. Scan the whole module graph here, failing
+  // closed: a module that can't be read as text counts as using the features. The same decision
+  // imports the installer before the page mounts and links the picker host code.
+  const scanUsesPickers = (): boolean => {
+    const picker = /(\bfile\b|FileList|webkitdirectory|showPicker|pickFiles|pickSave|pickDirectory|showOpenFilePicker|showSaveFilePicker|showDirectoryPicker|FileSystem(File|Directory|WritableFile)?Handle|getAsFileSystemHandle|createWritable|\bdownload\b)/;
+    const reads = (file: string): boolean => {
+      try {
+        const text = readFileSync(file, "utf8");
+        // A module with a NUL isn't source this compiler could have read: treat it as a match
+        // rather than skipping it.
+        if (text.indexOf("\u0000") >= 0) return true;
+        return picker.test(text);
+      } catch {
+        return true;
+      }
+    };
+    // A source's text, or null when it can't be read (the caller fails closed).
+    const readsText = (file: string): string | null => {
+      try {
+        const text = readFileSync(file, "utf8");
+        return text.indexOf("\u0000") >= 0 ? null : text;
+      } catch {
+        return null;
+      }
+    };
+    // Follow the app's imports into the copied dependencies: a helper package that makes the
+    // file input is reachable from the app, while a dependency the app never imports is not.
+    const sources = new Map<string, string>();
+    for (const file of copied.appFiles) sources.set(file, file);
+    for (const [source] of copied.bySource) sources.set(source, source);
+    const seen = new Set<string>();
+    const appFiles = new Set(copied.appFiles);
+    const pending = [...copied.appFiles];
+    while (pending.length > 0) {
+      const file = pending.pop()!;
+      if (seen.has(file)) continue;
+      seen.add(file);
+      const text = readsText(file);
+      if (text === null) return true;
+      if (sourceUsesFileFeatures(text)) return true;
+      // The app's own modules are followed through; a dependency's entry is read, but its
+      // internals are not pulled in just because its package is imported.
+      if (!appFiles.has(file)) continue;
+      for (const match of text.matchAll(SPECIFIER)) {
+        const target = resolveSpecifier(match[2], file, appDir);
+        if (target !== null && sources.has(target) && !seen.has(target)) pending.push(target);
+      }
+    }
+    return false;
+  };
+  const needsPickers = app.usesPickers || scanUsesPickers();
 
   // A build that cannot reach a canvas compiles neither context
   // implementation: the generated feature surface installs only the ones the
@@ -3760,6 +3825,10 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
     // operations as data properties and the attributes as accessors. Only such a program imports
     // this module; one that can't reflect links none of it.
     ...(reflectsGlobals ? [`import ${JSON.stringify(importPath(buildDir, join(RUNTIME, "window-own.ts")))};`] : []),
+    // The file features install themselves before boot mounts the page: a statically compiled
+    // file field reads the hook seam while it is made, so the installer has to come first. An
+    // app that can't use them never links this module.
+    ...(needsPickers ? [`import ${JSON.stringify(importPath(buildDir, join(RUNTIME, "install-file-input.ts")))};`] : []),
     `import "./boot.ts";`,
     ...entryImports,
     `import { document } from ${JSON.stringify(importPath(buildDir, join(RUNTIME, "dom.ts")))};`,
@@ -3768,29 +3837,6 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
     "run();",
     "",
   ].join("\n"));
-
-  // The picker scan in compileApp sees the page's own scripts; a file input or picker can also
-  // live in a module the page imports. Scan the whole module graph here, failing closed: a module
-  // that can't be read as text counts as using the picker. Without this, an app whose helper
-  // module opens a picker misses the host object and the FFI declarations and fails to link.
-  const scanUsesPickers = (): boolean => {
-    const picker = /(\bfile\b|FileList|webkitdirectory|showPicker|pickFiles|pickSave|pickDirectory|showOpenFilePicker|showSaveFilePicker|showDirectoryPicker|FileSystem(File|Directory|WritableFile)?Handle|getAsFileSystemHandle|createWritable|\bdownload\b)/;
-    const reads = (file: string): boolean => {
-      try {
-        const text = readFileSync(file, "utf8");
-        // A module with a NUL isn't source this compiler could have read: treat it as a match
-        // rather than skipping it.
-        if (text.indexOf("\u0000") >= 0) return true;
-        return picker.test(text);
-      } catch {
-        return true;
-      }
-    };
-    for (const source of copied.bySource.keys()) if (reads(source)) return true;
-    for (const file of copied.appFiles) if (reads(file)) return true;
-    return false;
-  };
-  const needsPickers = app.usesPickers || scanUsesPickers();
 
   // Native host: the objects cached per build directory, and the ffi manifest beside them. A
   // Windows app's icon is a resource of the executable, so it is compiled into an object first
@@ -3807,7 +3853,7 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   const files = programManifest(buildDir);
   // The feature decisions are part of the program: a page edit that turns one on or off must
   // compile a new executable even when no copied module changed.
-  const featuresDigest = hashText(JSON.stringify({ fileInput: features.fileInput, dropFiles: features.dropFiles }));
+  const featuresDigest = hashText(JSON.stringify({ fileInput: features.fileInput, dropFiles: features.dropFiles, download: features.download }));
   // The element interfaces this program can construct: the page's tags plus every tag its
   // sources name, complete only when no source can name one at run time (element-set.ts).
   const elementSet = recordElementSet(buildDir, app.tables.tags);

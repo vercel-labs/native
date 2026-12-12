@@ -3,6 +3,7 @@
 // selectors of style sheets a script adds (see runtime/sheets.ts).
 
 import * as P from "../props.ts";
+import { FEATURE_FILE_INPUT } from "@native/features";
 import { COMB_ADJACENT, COMB_CHILD, COMB_DESCENDANT, COMB_GENERAL } from "./types.ts";
 import type { ChainLink, Compound, Selector } from "./types.ts";
 
@@ -447,11 +448,11 @@ function scanCompoundFresh(text: string, inNot: boolean, allowPseudo: boolean, d
         continue;
       }
       if (doubled) {
-        // ::file-selector-button is a real pseudo-element this runtime draws no box for: there is
-        // no file input, so its rule is valid and styles nothing. Any other pseudo-element is
-        // valid only in a DOM selector, where it is just as true that it matches nothing.
-        if (name === "file-selector-button" && allowPseudo && pseudo === P.PE_NONE && j === text.length) {
-          pseudo = PE_OTHER;
+        // ::file-selector-button is the button a file input draws; a rule for it styles that
+        // field's button, and one on any other element matches nothing. Any other
+        // pseudo-element is valid only in a DOM selector, where it matches nothing too.
+        if (FEATURE_FILE_INPUT && name === "file-selector-button" && allowPseudo && pseudo === P.PE_NONE && j === text.length) {
+          pseudo = P.PE_FILE_SELECTOR_BUTTON;
           i = j;
           continue;
         }

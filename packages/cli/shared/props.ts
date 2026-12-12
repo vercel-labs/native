@@ -1,3 +1,4 @@
+import { FEATURE_FILE_INPUT } from "@native/features";
 // Shared between the native compiler (runs in Node) and the runtime (compiled by scriptc).
 // CSS is parsed at build time into numeric declarations: { p: property, v: value, u: unit }.
 
@@ -1957,7 +1958,7 @@ export const S_FORM_STATES = S_CHECKED | S_INDETERMINATE | S_DEFAULT | S_DISABLE
  */
 // Pseudo-element kinds, in id order: the key its PE_ constant names and the node tag the box
 // carries. Ids are positions, so a new kind inserts a line here.
-const PSEUDOS: readonly (readonly [string, string])[] = [
+const PSEUDOS_BASE: readonly (readonly [string, string])[] = [
   ["-none", ""],
   ["-before", "#before"],
   ["-after", "#after"],
@@ -1972,6 +1973,12 @@ const PSEUDOS: readonly (readonly [string, string])[] = [
   ["-scroll-marker", "#scroll-marker"],
   ["-scroll-marker-group", "#scroll-marker-group"],
 ];
+
+/** The file field's button joins the kinds only in a build whose app can use one; it is last, so
+ *  no other kind's id moves. */
+const PSEUDOS: readonly (readonly [string, string])[] = FEATURE_FILE_INPUT
+  ? [...PSEUDOS_BASE, ["-file-selector-button", "#file-selector-button"] as const]
+  : PSEUDOS_BASE;
 
 const PSEUDO_IDS = new Map<string, number>();
 for (let i = 0; i < PSEUDOS.length; i++) PSEUDO_IDS.set(PSEUDOS[i][0], i);
@@ -2002,6 +2009,9 @@ export const PE_TARGET_TEXT = pseudo("-target-text");
 /** ::scroll-marker and ::scroll-marker-group: the marker boxes CSS Overflow 5 generates. */
 export const PE_SCROLL_MARKER = pseudo("-scroll-marker");
 export const PE_SCROLL_MARKER_GROUP = pseudo("-scroll-marker-group");
+/** ::file-selector-button: the button a file input draws, a style carrier the field paints
+ *  itself (the box never lays out or paints on its own). */
+export const PE_FILE_SELECTOR_BUTTON = FEATURE_FILE_INPUT ? pseudo("-file-selector-button") : -1;
 
 /** The node tag of each pseudo kind, indexed by PE_* ("" for PE_NONE). */
 export const PSEUDO_TAGS: string[] = PSEUDOS.map((p) => p[1]);
