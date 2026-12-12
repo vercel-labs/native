@@ -5,8 +5,9 @@ import { boxKids } from "../dom.ts";
 
 import * as P from "../../shared/props.ts";
 import type { Node } from "../dom.ts";
+import { blockOffset } from "./block.ts";
 import { layoutBox } from "./box.ts";
-import { display, isOutOfFlow, len, padV, place, sizeUnit, zeroIfNaN } from "./box-model.ts";
+import { display, isOutOfFlow, len, padV, place, zeroIfNaN } from "./box-model.ts";
 import { fragmentedRun } from "./fragment.ts";
 import type { FragmentedRun, Piece } from "./fragment.ts";
 
@@ -118,11 +119,12 @@ export function layoutMulticol(el: Node, innerW: number, innerH: number, pl: num
 
   // A run of columns, then a spanner, then another run: each run is laid out on its own and the
   // whole content stacks down the box.
-  // The spanner laid out last, while nothing has followed it yet: where its border box ends and
-  // its signed bottom margin, which the next spanner collapses with and anything else sits below.
+  // Adjoining spanner margins form one group: keep its largest positive and most negative
+  // contributions separate until a box or a column run separates them (CSS 2.1 §8.3.1).
   let pending = false;
-  let pendEnd = 0;
-  let pendMb = 0;
+  let pendBase = 0;
+  let pendP = 0;
+  let pendN = 0;
   let i = 0;
   while (i < pieces.length) {
     let j = i;
@@ -134,7 +136,7 @@ export function layoutMulticol(el: Node, innerW: number, innerH: number, pl: num
       // the spanner's border box (CSS Multi-column 1 §6.1, CSS 2.1 §8.3), so the cursor takes the
       // signed edge rather than the lowest point anything has reached.
       pending = false;
-      base = pendEnd + pendMb;
+      base = pendBase + pendP + pendN;
       if (rowStep > 0) base = Math.ceil((base - 1e-6) / rowStep) * rowStep;
     }
     if (run.length > 0) {
@@ -193,37 +195,28 @@ export function layoutMulticol(el: Node, innerW: number, innerH: number, pl: num
       // The spanner takes the whole width below the columns it follows. It takes whole rows of
       // them, so the columns after it start at the next row boundary below it (CSS Multicol 2).
       const p = pieces[j];
-      // A spanner takes whole rows: it starts at the row boundary below the row before it.
-      let top: number;
-      if (pending) {
-        // Two spanners in a row are adjoining block boxes: the bottom margin of the first and the
-        // top margin of the second collapse into the largest positive one plus the most negative
-        // one (CSS Multi-column 1 §6.1, CSS 2.1 §8.3.1).
-        const pos = Math.max(0, pendMb, p.mt);
-        const neg = Math.min(0, pendMb, p.mt);
-        top = pendEnd + pos + neg;
-      } else {
+      if (!pending) {
         if (rowStep > 0 && base > 1e-6) base = Math.ceil((base - 1e-6) / rowStep) * rowStep;
-        top = base + p.mt;
+        pendBase = base;
+        pendP = 0;
+        pendN = 0;
       }
-      // An auto horizontal margin takes the room the spanner leaves in the box, and two of them
-      // share it (CSS 2.1 §10.3.3), so `margin: 0 auto` centres the spanner across the columns.
-      let left = p.ml;
-      const autoL = sizeUnit(p.c, P.P_MARGIN_LEFT) === P.U_AUTO;
-      const autoR = sizeUnit(p.c, P.P_MARGIN_RIGHT) === P.U_AUTO;
-      if (autoL || autoR) {
-        const spare = Math.max(0, innerW - p.c.w - p.ml - p.mr);
-        left += autoL && autoR ? spare / 2 : autoL ? spare : 0;
-      }
-      p.c.x = pl + left;
+      pendP = Math.max(pendP, p.mt);
+      pendN = Math.min(pendN, p.mt);
+      // A self-collapsing box's top edge is placed as if it had a bottom border, but its
+      // bottom margin still joins the same group for the next box (CSS 2.1 §8.3.1).
+      const top = pendBase + pendP + pendN;
+      p.c.x = pl + blockOffset(el, p.c, innerW);
       p.c.y = pt + top;
       place(p.c);
-      // The bottom margin stays open until the next piece: a spanner right after collapses with
-      // it, columns or the end of the box sit at its margin edge. The border box is not where the
-      // flow continues, so it does not move the content height on its own.
+      if (!p.c.collapsesThrough) {
+        pendBase = top + p.h;
+        pendP = 0;
+        pendN = 0;
+      }
+      pendP = Math.max(pendP, p.mb);
+      pendN = Math.min(pendN, p.mb);
       pending = true;
-      pendEnd = top + p.h;
-      pendMb = p.mb;
       i = j + 1;
     } else {
       i = j;
@@ -232,7 +225,7 @@ export function layoutMulticol(el: Node, innerW: number, innerH: number, pl: num
   // An auto height ends at the bottom margin edge of the last spanner, even when a negative margin
   // puts it above the spanner's border box (CSS 2.1 §10.6.3, §10.6.7); the part of the spanner
   // below that edge overflows the box.
-  if (pending) contentH = Math.max(contentH, pendEnd + pendMb);
+  if (pending) contentH = Math.max(contentH, pendBase + pendP + pendN);
   if (wrapped) {
     // Every row of columns drew its own rules, a row of columns tall.
     if (!Number.isNaN(own) && own > el.colRulesH) el.colRulesH = own;

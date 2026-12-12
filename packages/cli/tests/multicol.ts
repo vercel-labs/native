@@ -54,6 +54,17 @@ body { margin: 0; background: #ffffff; font: 10px/1 sans-serif; }
 #m13, #m14 { columns: 2; column-gap: 0; width: 200px; margin-top: 20px; }
 #m13 > div, #m14 > div { height: 20px; font-size: 0; background: #ff0000; }
 #m13 #u13, #m14 #u14 { column-span: all; height: 40px; margin-bottom: -10px; background: #0000ff; }
+#m15, #m16, #m17 { columns: 2; column-gap: 0; width: 200px; margin-top: 20px; }
+#m15 > div, #m16 > div, #m17 > div { column-span: all; height: 10px; }
+#m15 #a15 { margin-bottom: 10px; }
+#m15 #b15 { height: 0; margin: 20px 0 30px; }
+#m15 #c15 { margin-top: 40px; }
+#m16 { direction: rtl; }
+#m16 #s16 { direction: ltr; width: 300px; margin: 0 auto; }
+#m17 { column-fill: auto; }
+#m17 #a17 { margin-bottom: 30px; }
+#m17 #b17 { height: 0; margin: -20px 0 25px; }
+#m17 #c17 { column-span: none; margin-top: 15px; }
 .c1 { background: #ff0000; } .c2 { background: #00ff00; } .c3 { background: #0000ff; } .c4 { background: #ffff00; }
 </style></head><body>
 <div id="m0"><div id="g1"><div id="g1a"></div><div id="g1b"></div></div></div>
@@ -71,6 +82,9 @@ body { margin: 0; background: #ffffff; font: 10px/1 sans-serif; }
 <div id="m12"><div id="t12a"></div><div id="t12b"></div></div>
 <div id="m13"><div id="u13"></div><div id="v13a"></div><div id="v13b"></div></div>
 <div id="m14"><div id="u14"></div></div>
+<div id="m15"><div id="a15"></div><div id="b15"></div><div id="c15"></div></div>
+<div id="m16"><div id="s16"></div></div>
+<div id="m17"><div id="a17"></div><div id="b17"></div><div id="c17"></div></div>
 <script src="app.ts"></script>
 </body></html>`;
 
@@ -82,7 +96,8 @@ window.addEventListener("load", () => {
                     "m4", "d1", "d2", "d3", "d4", "m5", "e1", "e2", "e3", "e4", "m6", "f1", "f2",
                     "m7", "n7", "m8", "s8", "m9", "s9", "m10", "q10",
                     "m11", "t11a", "t11b", "m12", "t12a", "t12b",
-                    "m13", "u13", "v13a", "v13b", "m14", "u14"]) {
+                    "m13", "u13", "v13a", "v13b", "m14", "u14",
+                    "m15", "a15", "b15", "c15", "m16", "s16", "m17", "a17", "b17", "c17"]) {
     const r = document.getElementById(id)!.getBoundingClientRect();
     rects.push([id, Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)]);
   }
@@ -216,6 +231,18 @@ const mt14 = rects.m14?.[1];
 check("an auto-height box ends at a trailing spanner's negative bottom margin edge",
   mt14 !== undefined && near(rects.u14?.[1], mt14) && near(rects.u14?.[3], 40) && near(rects.m14?.[3], 30),
   JSON.stringify([rects.m14, rects.u14]));
+
+// The empty spanner is positioned by the margins above it, but all four adjoining margins
+// collapse into one group for the next spanner (CSS 2.1 §8.3.1).
+check("adjoining margins collapse through an empty spanner",
+  near(gap("a15", "b15"), 20) && near(gap("a15", "c15"), 40) && near(rects.m15?.[3], 60),
+  JSON.stringify([rects.m15, rects.a15, rects.b15, rects.c15]));
+check("an overwide spanner keeps its right edge in an RTL containing block",
+  near(rects.s16?.[0], (rects.m16?.[0] ?? 0) - 100) && near(rects.s16?.[2], 300),
+  JSON.stringify([rects.m16, rects.s16]));
+check("a column run starts after the collapsed margin and keeps its own top margin",
+  near(gap("a17", "c17"), 30 - 20 + 15) && near(rects.m17?.[3], 45),
+  JSON.stringify([rects.m17, rects.a17, rects.b17, rects.c17]));
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);
