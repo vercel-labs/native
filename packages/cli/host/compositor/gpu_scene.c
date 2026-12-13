@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "gpu_media_flags.h"
 #include "gpu_scene.h"
@@ -2346,16 +2347,23 @@ static int scene_chunk_gpu(GpuScene *s, const CompWalkChunk *c, int pw, int ph) 
   }
   // A test seam for the transaction: the first chunk that packed gradient stops is failed after
   // lowering, so the rollback runs over real draws and cache entries. (The test then draws the
-  // same gradient again and checks the stop table.)
+  // same gradient again and checks the stop table.) `each` fails every such run instead, so a
+  // test can hold one strip of a frame on the fallback while the rest of it lowers.
   static int stop_fail_fired = 0;
-  if (!stop_fail_fired && getenv("NATIVE_GPU_RASTER_FAIL_RANGE") != NULL) {
+  const char *fail_range = getenv("NATIVE_GPU_RASTER_FAIL_RANGE");
+  int fail_each = fail_range != NULL &&
+                  (strcmp(fail_range, "each") == 0 || strcmp(fail_range, "all") == 0);
+  if (fail_range != NULL && (fail_each || !stop_fail_fired)) {
     int has_gradient = 0;
     for (size_t q = first; q < end && !has_gradient; q++) {
       int k = scene_cmd(&list, q)->kind;
       has_gradient = k == CMD_GRADIENT_LINEAR || k == CMD_GRADIENT_RADIAL ||
                      k == CMD_GRADIENT_CONIC;
     }
-    if (has_gradient) { stop_fail_fired = 1; goto fail; }
+    if (has_gradient) {
+      if (!fail_each) stop_fail_fired = 1;
+      goto fail;
+    }
   }
   return 1;
 fail:
@@ -2499,6 +2507,230 @@ int gpu_scene_place_image(GpuScene *s, double devX, double devY, double devW, do
   return gpu_scene_image(s, devX, devY, devW, devH, tex, alpha);
 }
 
+/** Whether a command's own box meets a device-space rectangle, grown by `slack` device pixels (a
+ *  shadow, outline or antialiased edge can paint past the box the command reports). A command
+ *  with no box of its own stays with every rectangle, so nothing is lost to the split. */
+static int scene_cmd_meets(const CompCmdView *v, const CompMatrix *m, const CompRect *r,
+                           double slack) {
+  if (!v->boxed || v->w <= 0 || v->h <= 0) return 1;
+  const double px[4] = {v->x, v->x + v->w, v->x + v->w, v->x};
+  const double py[4] = {v->y, v->y, v->y + v->h, v->y + v->h};
+  double minx = 0, miny = 0, maxx = 0, maxy = 0;
+  for (int i = 0; i < 4; i++) {
+    double x = m->m[0] * px[i] + m->m[4] * py[i] + m->m[12];
+    double y = m->m[1] * px[i] + m->m[5] * py[i] + m->m[13];
+    if (i == 0) {
+      minx = maxx = x;
+      miny = maxy = y;
+    } else {
+      if (x < minx) minx = x;
+      if (x > maxx) maxx = x;
+      if (y < miny) miny = y;
+      if (y > maxy) maxy = y;
+    }
+  }
+  return maxx >= (double)r->x - slack && minx <= (double)(r->x + r->w) + slack &&
+         maxy >= (double)r->y - slack && miny <= (double)(r->y + r->h) + slack;
+}
+
+/** The state a chunk's own commands open: the map a draw sits behind, and how deep it is. The
+ *  walk boxes a chunk through the same pushes (box_range), so culling a damaged run and boxing a
+ *  run must place a draw where it lands after them, not where its untransformed box sits. */
+typedef struct {
+  CompMatrix stack[COMP_WALK_STATES];
+  int depth;
+  CompMatrix rel;
+} ScenePushState;
+
+static void scene_pushes_begin(ScenePushState *st) {
+  st->depth = 0;
+  st->rel = comp_matrix_identity();
+}
+
+/** Steps over one command: a transform multiplies what comes after it, and every other push and
+ *  its pop leave the map as they found it. Answers whether the command opens or closes state. */
+static void scene_pushes_step(ScenePushState *st, const CompCmdView *v) {
+  switch (v->kind) {
+    case COMP_CMD_TRANSFORM:
+      if (st->depth < COMP_WALK_STATES) st->stack[st->depth++] = st->rel;
+      st->rel = comp_matrix_mul(st->rel, v->matrix);
+      break;
+    case COMP_CMD_CLIP:
+    case COMP_CMD_CLIP_ROUND:
+    case COMP_CMD_CLIP_SHAPED:
+    case COMP_CMD_EFFECT:
+      if (st->depth < COMP_WALK_STATES) st->stack[st->depth++] = st->rel;
+      break;
+    case COMP_CMD_MASK:
+    case COMP_CMD_PERSPECTIVE:
+      if (v->op == 0) {
+        if (st->depth < COMP_WALK_STATES) st->stack[st->depth++] = st->rel;
+      } else if (v->op == 2 && st->depth > 0) {
+        st->rel = st->stack[--st->depth];
+      }
+      break;
+    case COMP_CMD_POP:
+      if (st->depth > 0) st->rel = st->stack[--st->depth];
+      break;
+    default:
+      break;
+  }
+}
+
+/** Grows a box in the chunk's space by a command's own box, which sits behind `m`. */
+static void scene_box_through(double *bx, double *by, double *ex, double *ey, int *have,
+                              const CompCmdView *v, const CompMatrix *m) {
+  const double px[4] = {v->x, v->x + v->w, v->x + v->w, v->x};
+  const double py[4] = {v->y, v->y, v->y + v->h, v->y + v->h};
+  double x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+  for (int i = 0; i < 4; i++) {
+    double x = m->m[0] * px[i] + m->m[4] * py[i] + m->m[12];
+    double y = m->m[1] * px[i] + m->m[5] * py[i] + m->m[13];
+    if (i == 0) {
+      x0 = x1 = x;
+      y0 = y1 = y;
+    } else {
+      if (x < x0) x0 = x;
+      if (x > x1) x1 = x;
+      if (y < y0) y0 = y;
+      if (y > y1) y1 = y;
+    }
+  }
+  if (!*have) {
+    *bx = x0;
+    *by = y0;
+    *ex = x1;
+    *ey = y1;
+    *have = 1;
+  } else {
+    if (x0 < *bx) *bx = x0;
+    if (y0 < *by) *by = y0;
+    if (x1 > *ex) *ex = x1;
+    if (y1 > *ey) *ey = y1;
+  }
+}
+
+/** The sub-chunk a damaged chunk's command run [start, end) is built as: the run's own box in
+ *  the chunk's page space, and the damage rectangle appended to its clips. Answers 0 when the
+ *  chunk has no clip slot left for the rectangle (the caller builds the chunk whole). */
+static int scene_run_make(CompWalkChunk *sub, const GpuCmdSource *src, const CompWalkChunk *c,
+                          int start, int end, const CompRect *r) {
+  if (c->clip_count >= COMP_WALK_CLIPS) return 0;
+  *sub = *c;
+  sub->first = c->first + start;
+  sub->count = end - start;
+  int have = 0;
+  double bx = 0, by = 0, ex = 0, ey = 0;
+  ScenePushState st;
+  scene_pushes_begin(&st);
+  for (int j = start; j < end; j++) {
+    CompCmdView cv;
+    memset(&cv, 0, sizeof(cv));
+    if (src->walk.view(src->ctx, c->list_id, c->first + j, &cv) == 0) return -1;
+    if (cv.boxed && cv.w > 0 && cv.h > 0) {
+      scene_box_through(&bx, &by, &ex, &ey, &have, &cv, &st.rel);
+    } else if (cv.kind == COMP_CMD_DRAW) {
+      have = 0;
+      break;
+    }
+    scene_pushes_step(&st, &cv);
+  }
+  if (have) {
+    sub->bx = bx;
+    sub->by = by;
+    sub->bw = ex - bx;
+    sub->bh = ey - by;
+    sub->full = 0;
+  }
+  CompWalkClip *cl = &sub->clips[sub->clip_count++];
+  memset(cl, 0, sizeof(*cl));
+  cl->x = r->x;
+  cl->y = r->y;
+  cl->w = r->w;
+  cl->h = r->h;
+  cl->transforms = c->transforms;
+  return 1;
+}
+
+/** Rasters a damaged chunk's run for the host (one job per run of declined commands), clipped to
+ *  the rectangle it was cut for. Answers 1 built, 0 the frame must fall back whole. */
+static int scene_run_fallback(GpuScene *s, GpuRasterDevice *dev, const GpuHostHooks *hooks,
+                              const GpuCmdSource *src, const CompWalkChunk *c, int start, int end,
+                              const CompRect *r, int pw, int ph) {
+  if (start < 0 || end <= start) return 1;
+  CompWalkChunk sub;
+  int made = scene_run_make(&sub, src, c, start, end, r);
+  if (made == 0) return 0;
+  if (made < 0) return 0;
+  if (hooks == NULL || hooks->fallback_raster_batch == NULL) return 0;
+  return hooks->fallback_raster_batch(hooks->ctx, s, dev, &sub, pw, ph) ? 1 : 0;
+}
+
+/** Builds one chunk of a damage-limited frame, one damaged rectangle at a time: the chunk's
+ *  commands are cut into runs whose own boxes meet a rectangle, each run lowered on its own (with
+ *  the rectangle added to its clips), and the runs that can't be lowered are merged into one
+ *  host raster per contiguous stretch — a canvas forces the fallback inside its own rectangle,
+ *  the primitives beside it still reach the GPU, and a frame doesn't pay a job per run. Answers
+ *  1 built, 0 the frame must fall back whole, 2 this chunk can't be split (the caller builds it
+ *  whole). */
+#define SCENE_DAMAGE_SLACK 256.0
+static int scene_chunk_damaged(GpuScene *s, GpuRasterDevice *dev, const GpuHostHooks *hooks,
+                               const GpuCmdSource *src, const CompWalkChunk *c, const CompRect *dmg,
+                               int dmg_n, int pw, int ph) {
+  for (int d = 0; d < dmg_n; d++) {
+    int run_start = -1;
+    int pending_lo = -1, pending_hi = -1;
+    ScenePushState st;
+    scene_pushes_begin(&st);
+    for (int k = 0; k <= c->count; k++) {
+      int meets = 0;
+      CompCmdView v;
+      memset(&v, 0, sizeof(v));
+      if (k < c->count) {
+        if (src->walk.view(src->ctx, c->list_id, c->first + k, &v) == 0) return 0;
+        // A run never starts or ends inside state its own commands opened: a fallback replays the
+        // run alone, so a transform, clip or group must sit whole in one run. A draw is culled
+        // where it lands, through the pushes open around it (as the walk boxes a chunk).
+        CompMatrix at = comp_matrix_mul(c->m, st.rel);
+        meets = st.depth > 0 || scene_cmd_meets(&v, &at, &dmg[d], SCENE_DAMAGE_SLACK);
+      }
+      if (meets && run_start < 0) run_start = k;
+      if ((meets && k != c->count) || run_start < 0) {
+        if (k < c->count) scene_pushes_step(&st, &v);
+        continue;
+      }
+      // A run [run_start, k) meets this rectangle: lower it, or hold it for one merged raster.
+      CompWalkChunk sub;
+      int made = scene_run_make(&sub, src, c, run_start, k, &dmg[d]);
+      if (made < 0) return 0;
+      if (made == 0) {
+        if (!scene_run_fallback(s, dev, hooks, src, c, pending_lo, pending_hi, &dmg[d], pw, ph)) {
+          return 0;
+        }
+        return 2;
+      }
+      // Paint order: what couldn't be lowered before this run is rastered first, so it stays
+      // under the run's draws instead of being appended after them.
+      if (!scene_run_fallback(s, dev, hooks, src, c, pending_lo, pending_hi, &dmg[d], pw, ph)) {
+        return 0;
+      }
+      pending_lo = pending_hi = -1;
+      if (!scene_chunk_gpu(s, &sub, pw, ph)) {
+        pending_lo = run_start;
+        pending_hi = k;
+      }
+      if (k < c->count) scene_pushes_step(&st, &v);
+      run_start = -1;
+    }
+    if (!scene_run_fallback(s, dev, hooks, src, c, pending_lo, pending_hi, &dmg[d], pw, ph)) {
+      return 0;
+    }
+    if (pending_lo >= 0 && c->clip_count >= COMP_WALK_CLIPS) return 2;
+  }
+  return 1;
+}
+
+
 int gpu_scene_build(GpuScene *s, GpuRasterDevice *dev, const GpuHostHooks *hooks, double scale,
                     int pw, int ph, uint32_t background) {
   g_hooks = hooks;
@@ -2563,17 +2795,46 @@ int gpu_scene_build(GpuScene *s, GpuRasterDevice *dev, const GpuHostHooks *hooks
   if (src == NULL) return 0;
   // The source's context belongs to its walk callbacks as well as to its command callbacks: a
   // host that reads its display list through it gets NULL here if it is not passed on.
+  int dmg_profile = getenv("NATIVE_DAMAGE_PROFILE") != NULL;
+  double t_walk = 0, t_scene = 0, t_fb = 0, t_flush = 0;
+  double t0 = dmg_profile ? (double)clock() / (double)CLOCKS_PER_SEC * 1000.0 : 0;
   int nested_walk = comp_walk_nested(&src->walk, src->ctx, scale, &walk);
   if (!nested_walk && gpu_raster_stats()) {
     fprintf(stderr, "native: gpu_raster_decline: walk=grouped\n");
   }
   if (!nested_walk && !(compositor_grouped_fallback() &&
                         comp_walk_grouped(&src->walk, src->ctx, scale, &walk))) return 0;
+  if (dmg_profile) t_walk = (double)clock() / (double)CLOCKS_PER_SEC * 1000.0 - t0;
+  // A damage-limited frame builds its chunks one damaged rectangle at a time: a canvas that must
+  // be rastered then stays inside its own rectangle instead of dragging the primitives beside it
+  // through the fallback with it.
+  CompRect dmg[16];
+  int dmg_n = hooks != NULL && hooks->damage_rects != NULL
+                  ? hooks->damage_rects(hooks->ctx, dmg, 16)
+                  : 0;
   int ok = 1;
   for (int i = 0; i < walk.count; i++) {
     const CompWalkChunk *c = &walk.chunks[i];
     if (c->count <= 0) continue;
-    if (scene_chunk_gpu(s, c, pw, ph)) continue;
+    double tc = dmg_profile ? (double)clock() / (double)CLOCKS_PER_SEC * 1000.0 : 0;
+    if (dmg_n > 0) {
+      int built = scene_chunk_damaged(s, dev, hooks, src, c, dmg, dmg_n, pw, ph);
+      if (dmg_profile) t_scene += (double)clock() / (double)CLOCKS_PER_SEC * 1000.0 - tc;
+      if (built == 0) {
+        ok = 0;
+        break;
+      }
+      if (built == 1) continue;
+      // 2: this chunk can't carry the split (no clip slot); build it whole, as below.
+    }
+    if (scene_chunk_gpu(s, c, pw, ph)) {
+      if (dmg_profile) t_scene += (double)clock() / (double)CLOCKS_PER_SEC * 1000.0 - tc;
+      continue;
+    }
+    if (dmg_profile) {
+      t_scene += (double)clock() / (double)CLOCKS_PER_SEC * 1000.0 - tc;
+      tc = (double)clock() / (double)CLOCKS_PER_SEC * 1000.0;
+    }
     if (gpu_raster_stats()) {
       fprintf(stderr, "native: gpu_raster_decline: list=%d first=%d reason=%s kind=%d\n",
               c->list_id, c->first, g_scene_decline_reason != NULL ? g_scene_decline_reason : "replay",
@@ -2584,8 +2845,10 @@ int gpu_scene_build(GpuScene *s, GpuRasterDevice *dev, const GpuHostHooks *hooks
     // raster can replace: the span would paint the element over nothing. The frame keeps its
     // replay instead.
     if (!g_backdrop_declined && scene_chunk_has_backdrop(c)) g_backdrop_declined = 1;
-    if (g_backdrop_declined || hooks == NULL || hooks->fallback_raster_batch == NULL ||
-        !hooks->fallback_raster_batch(hooks->ctx, s, dev, c, pw, ph)) {
+    int fb_ok = !g_backdrop_declined && hooks != NULL && hooks->fallback_raster_batch != NULL &&
+                hooks->fallback_raster_batch(hooks->ctx, s, dev, c, pw, ph);
+    if (dmg_profile) t_fb += (double)clock() / (double)CLOCKS_PER_SEC * 1000.0 - tc;
+    if (!fb_ok) {
       ok = 0;
       break;
     }
@@ -2596,8 +2859,14 @@ int gpu_scene_build(GpuScene *s, GpuRasterDevice *dev, const GpuHostHooks *hooks
     g_device = NULL;
     return 0;
   }
+  double tf = dmg_profile ? (double)clock() / (double)CLOCKS_PER_SEC * 1000.0 : 0;
   int flushed = hooks == NULL || hooks->fallback_flush == NULL ||
                 hooks->fallback_flush(hooks->ctx, s, dev);
+  if (dmg_profile) t_flush = (double)clock() / (double)CLOCKS_PER_SEC * 1000.0 - tf;
+  if (dmg_profile) {
+    fprintf(stderr, "native: sceneprof chunks=%d walk=%.3f scene=%.3f fallback=%.3f flush=%.3f\n",
+            walk.count, t_walk, t_scene, t_fb, t_flush);
+  }
   g_hooks = NULL;
   g_device = NULL;
   if (!flushed) return 0;
