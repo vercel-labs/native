@@ -2,7 +2,11 @@
 // function keeps the spaces inside its own sum: `flex: 0 0 calc(10px + 10%)` is grow 0, shrink 0
 // and a calc() basis, not a refused value. The grammar is `flex: none | [ <'flex-grow'>
 // <'flex-shrink'>? || <'flex-basis'> ]` (CSS Flexbox 1 §7.1), and its components are the
-// whitespace-separated component values of CSS Syntax 3 §5.5.8.
+// whitespace-separated component values of CSS Syntax 3 §5.5.8. The two factors are one side of
+// the `||`, so they are contiguous and in order and the basis goes before or after them, which
+// makes `flex: 1 calc(10px + 10%) 2` invalid. A math function is typed by its result (CSS Values 4
+// §10.9), so a calc() that works out to a number fills a factor slot: `flex: calc(2 + 3) 1 20px` is
+// grow 5.
 //   npm test
 
 import { evalExpr, exprText } from "../shared/css/length-exprs.ts";
@@ -82,11 +86,18 @@ function refused(value: string): void {
     `err=${String(p.err)} grow=${p.grow} basis=${p.basis}`);
 }
 
+/** One value of a single longhand, with the diagnostic it reported. */
+function longhand(prop: string, value: string): { err: string | null | undefined; v: number | null } {
+  const out: Decl[] = [];
+  const err = flexProperty(prop, value, out);
+  return { err, v: out[0]?.v ?? null };
+}
+
 // The reported bug: a calc() basis with whitespace inside it, on its own and beside the factors.
 accepted("0 0 calc(10px + 10%)", 0, 0, "calc(10px + 10%)");
 accepted("1 1 calc(10px + 10%)", 1, 1, "calc(10px + 10%)");
 accepted("calc(10px + 10%)", 1, 1, "calc(10px + 10%)");
-// `||` lets the basis come before, between or after the two factors.
+// `||` lets the basis come before or after the two factors, which stay together.
 accepted("calc(10px + 10%) 2 3", 2, 3, "calc(10px + 10%)");
 const split = parsed("0 0 calc(10px + 10%)");
 check("the calc() basis is one component, not three", split.basis === "calc(10px + 10%)" && near(px(split), 20),
@@ -103,6 +114,27 @@ check("a clamp() basis resolves against its percentage base", clamped.basis === 
   `${clamped.basis} → ${px(clamped)}px`);
 // A math function whose units agree folds at build time and keeps the unit it folded to.
 accepted("1 1 calc(.25rem * 5)", 1, 1, "1.25rem");
+
+// CSS types a math function by its result (CSS Values 4 §10.9), so a calc() that works out to a
+// number fills a factor slot, wherever the factors sit around the basis.
+accepted("calc(2 + 3) 1 20px", 5, 1, "20px");
+accepted("calc(2 + 3)", 5, 1, "0%");
+accepted("1 calc(2 * 3)", 1, 6, "0%");
+accepted("calc(2 + 3) calc(1 / 2) 20px", 5, 0.5, "20px");
+accepted("20px calc(2 + 3) 1", 5, 1, "20px");
+accepted("calc(10px + 10%) 1 calc(2 + 3)", 1, 5, "calc(10px + 10%)");
+const mathFactor = parsed("calc(2 + 3) 1 20px");
+check("the numeric calc() factor is 5, the sum it works out to", mathFactor.grow === 5, `grow=${mathFactor.grow}`);
+// A calc() whose result is a length is a basis, never a factor, and a longhand factor reads a
+// number the same way.
+accepted("1 1 calc(2px + 3px)", 1, 1, "5px");
+const grow = longhand("flex-grow", "calc(2 + 3)");
+check("flex-grow: calc(2 + 3) is 5", grow.err === null && grow.v === 5, `err=${String(grow.err)} v=${grow.v}`);
+const shrink = longhand("flex-shrink", "calc(1 / 2)");
+check("flex-shrink: calc(1 / 2) is 0.5", shrink.err === null && shrink.v === 0.5, `err=${String(shrink.err)} v=${shrink.v}`);
+const growLength = longhand("flex-grow", "calc(2px + 3px)");
+check("flex-grow: calc(2px + 3px) is refused, since its result is a length", typeof growLength.err === "string",
+  `err=${String(growLength.err)} v=${growLength.v}`);
 
 // The values around it are unchanged: a plain length, the intrinsic keywords, and the two keywords
 // that expand to all three longhands.
@@ -124,6 +156,15 @@ dropped("0 0 1px calc(1px + 1%)");
 dropped("1 2 3 calc(10px + 10%)");
 dropped("0 0 calc(10px + 10%) 1");
 dropped("-1 1 calc(10px + 10%)");
+// The factors are one side of the `||`, so a basis between them is invalid: `1 calc(10px + 10%) 2`
+// would make the `2` a shrink after the basis rather than after its grow.
+dropped("1 calc(10px + 10%) 2");
+dropped("1 20px 2");
+dropped("0 1px 2");
+dropped("1 1 20px 2");
+// A number is not a length, so a numeric calc() can't be the basis either.
+dropped("1 1 calc(2 + 3)");
+dropped("1 1 calc(0)");
 // `calc(10px+10%)` has no whitespace around its `+`, which CSS Syntax 3 §4.3.3 tokenizes as a
 // dimension followed by a signed percentage rather than a sum, so it stays a value this build
 // doesn't know, as does a sum with a missing term or an unclosed parenthesis.
