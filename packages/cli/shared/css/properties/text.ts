@@ -69,6 +69,9 @@ export function textProperty(prop: string, value: string, out: Decl[], fonts?: F
       return kw(prop, value, {
         left: P.T_LEFT, start: P.T_START, center: P.T_CENTER, right: P.T_RIGHT, end: P.T_END,
         justify: P.T_JUSTIFY,
+        // The UA sheet's own value for a <th>, which only ever appears in the UA sheet: the
+        // runtime resolves it against the inherited alignment (HTML, Rendering, Tables).
+        "-internal-center": P.T_INTERNAL_CENTER,
       }, P.P_TEXT_ALIGN, out);
     case "text-justify":
       return kw(prop, value, {
