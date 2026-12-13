@@ -7508,7 +7508,7 @@ function numberAttribute(el: Element, name: string, fallback: number): number {
   return isNaN(n) ? fallback : n;
 }
 
-/** The elements a form lists and a label can name. */
+/** The elements a label can name: HTML's labelable category (HTML §4.10.3). */
 function isLabelable(el: Element): boolean {
   const n = el.localName;
   // An input in the hidden state is listed but not labelable.
@@ -7517,9 +7517,26 @@ function isLabelable(el: Element): boolean {
     || n === "progress" || n === "select" || n === "textarea";
 }
 
-/** The elements a form lists, which is the same set plus fieldsets and objects. */
+/**
+ * The elements HTML puts in the listed category, which a form lists (HTML §4.10.3): button,
+ * fieldset, input, object, output, select and textarea, and a form-associated custom element. A
+ * meter and a progress bar can be labelled but are not listed, and an input in the hidden state
+ * is listed but cannot be labelled, so neither category is a part of the other.
+ */
 function isListedElement(el: Element): boolean {
-  return isLabelable(el) || el.localName === "input" || el.localName === "fieldset" || el.localName === "object";
+  const n = el.localName;
+  if (n === "button" || n === "fieldset" || n === "input" || n === "object"
+    || n === "output" || n === "select" || n === "textarea") return true;
+  return isFormAssociatedCustomElement(el);
+}
+
+/**
+ * Whether the element is a form-associated custom element: a custom element that attached its
+ * internals, which is what lets it take part in its form, and what makes it listed and labelable
+ * although it has no built-in tag (HTML §4.13.6).
+ */
+function isFormAssociatedCustomElement(el: Element): boolean {
+  return el instanceof HTMLElement && el.internalsObj !== null;
 }
 
 /** The first labelable descendant of `root`, in document order. */
@@ -7666,17 +7683,17 @@ function formOwnerFor(el: HTMLElement): HTMLFormElement | null {
 }
 
 /**
- * The listed elements `form` owns, in tree order, as its elements collection lists them
- * (HTML §4.10.3): the controls anywhere in the form's tree whose form owner is the form, less
- * image buttons, which that collection has never held.
+ * The listed elements `form` owns, in tree order (HTML §4.10.3, §4.10.18.3): the controls
+ * anywhere in the form's tree whose form owner is the form. An image button is listed too, so it
+ * stays here; only the public elements collection leaves images out, and the form's default
+ * button is still the first submit button among them.
  */
-function listedElementsOfForm(form: HTMLFormElement): HTMLElement[] {
+function ownedListedElements(form: HTMLFormElement): HTMLElement[] {
   const out: HTMLElement[] = [];
   const all: Element[] = [];
   collectTreeElements(form.getRootNode(), all);
   for (const e of all) {
     if (!isListedElement(e)) continue;
-    if (e instanceof HTMLInputElement && e.type.toLowerCase() === "image") continue;
     if (formOwnerFor(e as HTMLElement) !== form) continue;
     out.push(e as HTMLElement);
   }
@@ -8284,10 +8301,12 @@ export class HTMLFormElement extends HTMLElement {
   /**
    * The controls the form owns, in tree order: its descendants, and the controls anywhere else in
    * its tree whose form attribute names it. A form's own controls inside a nested form belong to
-   * that form instead, and an image button is listed but never in this collection.
+   * that form instead. An image button is listed, but for historical reasons it is never in this
+   * collection (HTML §4.10.3); the form's default button counts it all the same.
    */
   get elements(): HTMLElement[] {
-    return listedElementsOfForm(this);
+    return ownedListedElements(this)
+      .filter((el) => !(el instanceof HTMLInputElement && el.type.toLowerCase() === "image"));
   }
   get length(): number {
     return this.elements.length;
@@ -8729,9 +8748,13 @@ export function runClickDefault(target: Node, user: boolean = false): void {
   else if (t === "reset") form.reset();
 }
 
-/** The form's default button: the first submit button it lists, in tree order. */
-function defaultSubmitButton(form: HTMLFormElement): HTMLElement | null {
-  for (const el of form.elements) {
+/**
+ * A form's default button: the first submit button it lists, in tree order (HTML §4.10.21.1). The
+ * list comes from ownedListedElements, so an image button before a button is the default one even
+ * though the public elements collection leaves images out.
+ */
+function defaultSubmitButton(listed: readonly HTMLElement[]): HTMLElement | null {
+  for (const el of listed) {
     if (el instanceof HTMLButtonElement && el.type === "submit") return el;
     if (el instanceof HTMLInputElement && isSubmitInput(el)) return el;
   }
@@ -8752,13 +8775,14 @@ export function implicitSubmit(input: HTMLInputElement): void {
   if (!blocksImplicitSubmission(input)) return;
   const form = formOwnerFor(input);
   if (form === null) return;
-  const button = defaultSubmitButton(form);
+  const listed = ownedListedElements(form);
+  const button = defaultSubmitButton(listed);
   if (button !== null) {
     if (!attributeFlag(button, "disabled")) form.startSubmit(button, false);
     return;
   }
   let fields = 0;
-  for (const el of form.elements) if (el instanceof HTMLInputElement && blocksImplicitSubmission(el)) fields++;
+  for (const el of listed) if (el instanceof HTMLInputElement && blocksImplicitSubmission(el)) fields++;
   if (fields > 1) return;
   form.startSubmit(null, false);
 }
@@ -8943,7 +8967,7 @@ function validationCandidate(el: Element): boolean {
 /** Whether the button is its form's default button, the first submit button it lists. */
 function isDefaultButton(el: HTMLElement): boolean {
   const form = formOwnerFor(el);
-  return form !== null && defaultSubmitButton(form) === el;
+  return form !== null && defaultSubmitButton(ownedListedElements(form)) === el;
 }
 
 function checkedBits(el: Element): number {

@@ -3,7 +3,9 @@
 // control with no owner instead of falling back to the form around it. A form's elements
 // collection, checkValidity(), reset() and FormData all work from that owner, so they reach a
 // control the form attribute points at from outside the form and leave out one inside the form
-// that points elsewhere. HTML §4.10.18.3, §4.10.3.
+// that points elsewhere. The collection lists HTML's listed category, less image buttons, which
+// are still the form's default button when they come first; a meter and a progress bar are
+// labelable but not listed. HTML §4.10.18.3, §4.10.3, §4.10.21.1.
 //   npm test
 
 import { spawnSync } from "node:child_process";
@@ -27,6 +29,35 @@ const PAGE = `<!doctype html>
 <input id="byname" name="byname" form="taken">
 <form id="two"><input id="away" name="away" form="det2"></form>
 <div id="host"></div>
+<form id="dflt">
+  <input id="dflt-text" name="q">
+  <input id="dflt-img" type="image" name="go">
+  <button id="dflt-btn">Go</button>
+</form>
+<input id="ext-img" type="image" name="extgo" form="extf">
+<form id="extf">
+  <input id="ext-text" name="e">
+  <button id="ext-btn">Go</button>
+</form>
+<form id="btnonly">
+  <input id="btnonly-text" name="b">
+  <button id="btnonly-btn">Go</button>
+  <input id="btnonly-img" type="image" name="late">
+</form>
+<form id="cats">
+  <label for="cat-meter">m</label>
+  <input id="cat-in" name="ci">
+  <meter id="cat-meter"></meter>
+  <progress id="cat-prog"></progress>
+  <input id="cat-hidden" type="hidden" name="ch">
+  <fieldset id="cat-fs"><input id="cat-fs-in" name="cf"></fieldset>
+  <output id="cat-out"></output>
+  <object id="cat-obj"></object>
+  <select id="cat-sel"></select>
+  <textarea id="cat-ta"></textarea>
+  <button id="cat-btn" type="button"></button>
+  <cat-field id="cat-face" name="face"></cat-field>
+</form>
 <script src="app.ts"></script>
 </body></html>`;
 
@@ -109,6 +140,60 @@ host.appendChild(det);
 log("detached owner " + yes(away.form === det));
 host.removeChild(det);
 log("detached gone " + yes(away.form === null));
+
+function ids(list: HTMLElement[]): string {
+  const out: string[] = [];
+  for (const el of list) out.push(el.id === "" ? el.localName : el.id);
+  return out.join(",");
+}
+
+// An image button belongs to its form, but the elements collection leaves it out; the form's
+// default button still counts it, so Enter in a text field submits through an image that comes
+// before a button, whether the image sits inside the form or outside it with form="id".
+const dflt = document.getElementById("dflt") as HTMLFormElement;
+const dfltImg = document.getElementById("dflt-img") as HTMLInputElement;
+const extf = document.getElementById("extf") as HTMLFormElement;
+const extImg = document.getElementById("ext-img") as HTMLInputElement;
+const btnonly = document.getElementById("btnonly") as HTMLFormElement;
+log("dflt elements " + ids(dflt.elements) + " length " + String(dflt.length));
+log("dflt image " + yes(dfltImg.form === dflt) + " listed " + yes(dflt.elements.indexOf(dfltImg) >= 0));
+log("extf elements " + ids(extf.elements) + " image " + yes(extImg.form === extf));
+log("btnonly elements " + ids(btnonly.elements));
+// :default names the form's default button, so it is the image here and not the button after it.
+const dfltBtn = document.getElementById("dflt-btn") as HTMLButtonElement;
+const btnonlyBtn = document.getElementById("btnonly-btn") as HTMLButtonElement;
+const btnonlyImg = document.getElementById("btnonly-img") as HTMLInputElement;
+log("dflt default image " + yes(dfltImg.matches(":default")) + " button " + yes(dfltBtn.matches(":default")));
+log("btnonly default button " + yes(btnonlyBtn.matches(":default")) + " image " + yes(btnonlyImg.matches(":default")));
+
+// The listed category is not the labelable one: a meter and a progress bar can be labelled but a
+// form does not list them, a hidden input is listed, and a form-associated custom element is
+// listed and owned like a built-in control.
+const cats = document.getElementById("cats") as HTMLFormElement;
+const catMeter = document.getElementById("cat-meter") as HTMLMeterElement;
+class CatField extends HTMLElement {
+  internals: ElementInternals;
+  constructor() {
+    super();
+    this.internals = this.attachInternals();
+  }
+}
+customElements.define("cat-field", CatField);
+const catFace = document.querySelector("cat-field") as CatField;
+log("cats elements " + ids(cats.elements));
+log("meter labelled " + String(catMeter.labels.length) + " listed " + yes(cats.elements.indexOf(catMeter) >= 0));
+log("face form " + yes(catFace.internals.form === cats) + " listed " + yes(cats.elements.indexOf(catFace) >= 0));
+
+// Enter goes through the default button once the steps below type into each text field.
+function onSubmit(where: string): (e: Event) => void {
+  return (e: Event) => {
+    const se = e as SubmitEvent;
+    log(where + " submit by " + (se.submitter === null ? "null" : (se.submitter as HTMLElement).id));
+  };
+}
+dflt.addEventListener("submit", onSubmit("dflt"));
+extf.addEventListener("submit", onSubmit("extf"));
+btnonly.addEventListener("submit", onSubmit("btnonly"));
 `;
 
 const EXPECTED = [
@@ -126,6 +211,24 @@ const EXPECTED = [
   "tie span yes",
   "detached owner yes",
   "detached gone yes",
+  // The image button is owned by the form but is not in its elements collection, here and when
+  // its form attribute names the form from outside it.
+  "dflt elements dflt-text,dflt-btn length 2",
+  "dflt image yes listed no",
+  "extf elements ext-text,ext-btn image yes",
+  "btnonly elements btnonly-text,btnonly-btn",
+  "dflt default image yes button no",
+  "btnonly default button yes image no",
+  // The collection lists HTML's listed category: a meter and a progress bar are labelable but not
+  // listed, a hidden input is listed, and a form-associated custom element is listed and owned.
+  "cats elements cat-in,cat-hidden,cat-fs,cat-fs-in,cat-out,cat-obj,cat-sel,cat-ta,cat-btn,cat-face",
+  "meter labelled 1 listed no",
+  "face form yes listed yes",
+  // Enter submits through the default button: the image before the button inside the form, the
+  // image that names the form from outside it, and the button that comes before its image.
+  "dflt submit by dflt-img",
+  "extf submit by ext-img",
+  "btnonly submit by btnonly-btn",
 ];
 
 let failed = 0;
@@ -141,7 +244,10 @@ const exe = join(dir, "app");
 const build = spawnSync("node", ["compiler/cli.ts", "build", dir, "-o", exe], { encoding: "utf8" });
 if (build.status !== 0) throw new Error(`build failed\n${build.stderr}`);
 
-const env: NodeJS.ProcessEnv = { ...process.env, NATIVE_STEPS: "frame 0" };
+// The steps type into each form's text field and press Enter, which is implicit submission.
+const STEPS = "frame 0 | click #dflt-text | type a | key Enter | click #ext-text | type b | key Enter"
+  + " | click #btnonly-text | type c | key Enter";
+const env: NodeJS.ProcessEnv = { ...process.env, NATIVE_STEPS: STEPS };
 delete env.NATIVE_SNAPSHOT;
 const r = spawnSync(exe, [], { encoding: "utf8", env });
 if (r.status !== 0) throw new Error(`render failed\n${r.stderr}`);
