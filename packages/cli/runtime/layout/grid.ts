@@ -1505,15 +1505,23 @@ export function layoutGrid(el: Node, innerW: number, innerH: number, pl: number,
     if (display(k) !== P.D_NONE && isOutOfFlow(k)) hasOof = true;
   }
   if (items.length === 0 && !hasOof) {
-    // No items: the explicit tracks still take the room they name.
+    // No items: the explicit tracks still take the room they name, and the gutters between them.
+    // A copy of an `auto-fit` repeat no item lands in collapses to nothing, its gutters with it,
+    // so with no items at all none of the copies the box could fit takes any room (CSS Grid 1
+    // §7.2.3.1, `auto-fit`).
     let h = 0;
-    for (const t of explicitRows) {
-      const f = fixedPx(t.max, el, innerH);
+    let rowCount = 0;
+    for (let i = 0; i < explicitRows.length; i++) {
+      if (rowExp.fit[i]) continue;
+      rowCount++;
+      const f = fixedPx(explicitRows[i].max, el, innerH);
       if (!Number.isNaN(f)) h += f;
     }
+    h += rowGap * Math.max(0, rowCount - 1);
     const boxH = Number.isNaN(innerH) ? h : innerH;
     // The tracks the box names have sizes of their own without any item to fill them, and those
-    // used sizes are what the listing reads back as (CSS Grid 1 §7.2.6).
+    // used sizes are what the listing reads back as (CSS Grid 1 §7.2.6). A collapsed copy stays
+    // where it was in the listing as a track of no size.
     const zeroes = (n: number): number[] => {
       const out: number[] = [];
       for (let i = 0; i < n; i++) out.push(0);
@@ -1521,10 +1529,14 @@ export function layoutGrid(el: Node, innerW: number, innerH: number, pl: number,
     };
     const emptyCols = zeroes(explicit.length);
     const emptyRows = zeroes(explicitRows.length);
-    el.gridUsedColTracks = usedTrackList(explicit, sizeTracks(el, explicit, innerW, colGap,
-      emptyCols, emptyCols, contentMode(el, el.sv[P.P_JUSTIFY_CONTENT]) === P.J_NORMAL, false, emptyCols), null);
-    el.gridUsedRowTracks = usedTrackList(explicitRows, sizeTracks(el, explicitRows, innerH, rowGap,
-      emptyRows, emptyRows, contentEdge(el.sv[P.P_ALIGN_CONTENT]) === P.AC_STRETCH, false, emptyRows), null);
+    const emptyColSizes = sizeTracks(el, explicit, innerW, colGap,
+      emptyCols, emptyCols, contentMode(el, el.sv[P.P_JUSTIFY_CONTENT]) === P.J_NORMAL, false, emptyCols);
+    const emptyRowSizes = sizeTracks(el, explicitRows, innerH, rowGap,
+      emptyRows, emptyRows, contentEdge(el.sv[P.P_ALIGN_CONTENT]) === P.AC_STRETCH, false, emptyRows);
+    for (let i = 0; i < explicit.length; i++) if (colExp.fit[i]) emptyColSizes[i] = 0;
+    for (let i = 0; i < explicitRows.length; i++) if (rowExp.fit[i]) emptyRowSizes[i] = 0;
+    el.gridUsedColTracks = usedTrackList(explicit, emptyColSizes, null);
+    el.gridUsedRowTracks = usedTrackList(explicitRows, emptyRowSizes, null);
     placeOutOfFlow(el, innerW, boxH, pl, pt, () => ({ x: pl, y: pt, w: innerW, h: boxH }));
     markDescendantAreas(el, el, () => ({ x: pl, y: pt, w: innerW, h: boxH }));
     return h;
@@ -2270,8 +2282,9 @@ export function layoutGridLanes(el: Node, innerW: number, innerH: number, pl: nu
   const items = orderedItems(el);
   const dirU = el.su[P.P_GRID_LANES_DIRECTION];
   const dirV = el.sv[P.P_GRID_LANES_DIRECTION];
-  // A lanes box isn't a grid container, so a track listing it carries reads back as its computed
-  // value, never as a listing an earlier layout left behind.
+  // A track listing a box reads back is the one this layout settles on: the lanes axis gets the
+  // sizes below, and until then neither axis reports a listing, so nothing an earlier layout of
+  // the box left behind reads back (CSS Grid 1 §7.2.6).
   el.gridUsedColTracks = null;
   el.gridUsedRowTracks = null;
   // A lanes container that is a subgrid itself takes the tracks its parent gave it, in the axis
@@ -2623,6 +2636,12 @@ export function layoutGridLanes(el: Node, innerW: number, innerH: number, pl: nu
     }
   }
   for (const p of placed) place(p.c);
+
+  // The lanes are the tracks of the grid axis, and the sizes they settled on are what the listing
+  // reads back as (CSS Grid 1 §7.2.6, CSS Grid 3 for the lanes axis). The axis the items stack
+  // along has no tracks of its own, so a template it names keeps its computed value.
+  if (rowLanes) el.gridUsedRowTracks = usedTrackList(lanes, sizes, null);
+  else el.gridUsedColTracks = usedTrackList(lanes, sizes, null);
 
   const boxH = Number.isNaN(contentH) ? 0 : contentH;
   placeOutOfFlow(el, innerW, boxH, pl, pt, () => ({ x: pl, y: pt, w: innerW, h: boxH }));

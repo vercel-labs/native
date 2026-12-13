@@ -54,6 +54,31 @@ body { margin: 0; font: 16px/1 sans-serif; }
 /* K and L: an element that generates no grid box keeps its computed value */
 .k { display: block; grid-template-columns: 100px 1fr; }
 .l { display: none; grid-template-columns: 100px 1fr; }
+
+/* M: a grid that becomes a block computes its template again, and a grid again uses its tracks */
+.m { display: grid; width: 300px; height: 100px; grid-template-columns: 100px 1fr;
+     grid-template-rows: 30px 1fr; }
+
+/* N: a detached grid has no used tracks; it reports its computed template until laid out again */
+.n { display: grid; width: 300px; grid-template-columns: repeat(auto-fit, 100px); }
+
+/* O to R: with no items every copy of an auto-fit repeat collapses to nothing, its gutters too */
+.o { display: grid; width: 300px; grid-template-columns: repeat(auto-fit, 100px); }
+.p { display: grid; width: 300px; gap: 10px; grid-template-columns: repeat(auto-fit, 100px); }
+.q { display: grid; width: 300px; grid-template-rows: repeat(auto-fit, 40px); }
+.r2 { display: grid; width: 300px; grid-template-columns: repeat(auto-fit, minmax(100px, 1fr)); }
+
+/* S and T: auto-fill keeps the empty tracks, whose sizes an empty grid takes as its own room */
+.s2 { display: grid; width: 300px; grid-template-columns: repeat(auto-fill, 100px); }
+.t2 { display: grid; width: 300px; row-gap: 10px; grid-template-rows: 30px 30px; }
+
+/* U and X: a box that isn't a grid reads back the template it wrote, repetition and names */
+.u2 { display: block; width: 300px; grid-template-columns: repeat(auto-fit, 120px); }
+.x2 { display: block; width: 300px; grid-template-columns: [a] 50px [b] 50px [c]; }
+
+/* V and W: a lanes box reports its lane tracks as used, and the stacking axis as computed */
+.v2 { display: grid-lanes; width: 300px; grid-template-columns: 50% 50px; }
+.w2 { display: grid-lanes; width: 300px; height: 100px; grid-template-rows: 30px 1fr; }
 </style></head><body>
 <div class="a" id="a"><div class="cell"></div></div>
 <div class="b" id="b"><div class="cell"></div></div>
@@ -68,6 +93,18 @@ body { margin: 0; font: 16px/1 sans-serif; }
 <div class="j"><div class="s" id="s"><div class="cell"></div></div></div>
 <div class="k" id="k"></div>
 <div class="l" id="l"></div>
+<div class="m" id="m"><div class="cell"></div></div>
+<div id="nw"><div class="n" id="n"><div class="cell"></div></div></div>
+<div class="o" id="o"></div>
+<div class="p" id="p"></div>
+<div class="q" id="q"></div>
+<div class="r2" id="r2"></div>
+<div class="s2" id="s2"></div>
+<div class="t2" id="t2"></div>
+<div class="u2" id="u2"></div>
+<div class="x2" id="x2"></div>
+<div class="v2" id="v2"><div class="cell"></div></div>
+<div class="w2" id="w2"><div class="cell"></div></div>
 <script src="app.ts"></script>
 </body></html>`;
 
@@ -101,6 +138,40 @@ const detached = document.createElement("div");
 detached.style.display = "grid";
 detached.style.gridTemplateColumns = "100px 1fr";
 console.log("detached=" + getComputedStyle(detached).gridTemplateColumns);
+// A laid-out grid reports the tracks it used. Give the box another display and the template is
+// its computed value again; a grid again, and the used tracks are back.
+const m = document.getElementById("m")!;
+console.log("m.grid-cols=" + getComputedStyle(m).gridTemplateColumns);
+console.log("m.grid-rows=" + getComputedStyle(m).gridTemplateRows);
+m.style.display = "block";
+console.log("m.block-cols=" + getComputedStyle(m).gridTemplateColumns);
+console.log("m.block-rows=" + getComputedStyle(m).gridTemplateRows);
+m.style.display = "grid";
+console.log("m.back-cols=" + getComputedStyle(m).gridTemplateColumns);
+// A grid taken out of the page has no used tracks either, and finds them again once it is back.
+const n = document.getElementById("n")!;
+console.log("n.grid=" + getComputedStyle(n).gridTemplateColumns);
+document.getElementById("nw")!.removeChild(n);
+console.log("n.detached=" + getComputedStyle(n).gridTemplateColumns);
+document.body.appendChild(n);
+console.log("n.back=" + getComputedStyle(n).gridTemplateColumns);
+// A grid with no items collapses every copy of an auto-fit repeat, and its gutters.
+console.log("o.empty=" + cols("o"));
+console.log("p.empty-gap=" + cols("p"));
+const q = document.getElementById("q")!;
+console.log("q.empty-rows=" + getComputedStyle(q).gridTemplateRows + " h=" + q.getBoundingClientRect().height);
+console.log("r2.empty-minmax=" + cols("r2"));
+// auto-fill keeps the empty tracks, and an empty grid is still as tall as its rows and gutters.
+console.log("s2.empty-fill=" + cols("s2"));
+const t2 = document.getElementById("t2")!;
+console.log("t2.empty-gap=" + getComputedStyle(t2).gridTemplateRows + " h=" + t2.getBoundingClientRect().height);
+// A box that isn't a grid container reads back the template it wrote, repetition and names and all.
+console.log("u2.block-repeat=" + cols("u2"));
+console.log("x2.block-names=" + cols("x2"));
+// A lanes box reports the used sizes of its lane axis; the axis the items stack along computes.
+console.log("v2.lanes-cols=" + cols("v2"));
+console.log("v2.lanes-rows=" + rows("v2"));
+console.log("w2.lanes-rows=" + rows("w2"));
 `;
 
 const dir = mkdtempSync(join(tmpdir(), "native-grid-template-resolved-"));
@@ -141,6 +212,25 @@ at("after", "100px 30px 60px");
 at("inline", "50px 1fr");
 at("inline-used", "50px 150px");
 at("detached", "100px 1fr");
+at("m.grid-cols", "100px 200px");
+at("m.grid-rows", "30px 70px");
+at("m.block-cols", "100px 1fr");
+at("m.block-rows", "30px 1fr");
+at("m.back-cols", "100px 200px");
+at("n.grid", "100px 0px 0px");
+at("n.detached", "repeat(auto-fit, 100px)");
+at("n.back", "100px 0px 0px");
+at("o.empty", "0px 0px 0px");
+at("p.empty-gap", "0px 0px");
+at("q.empty-rows", "0px h=0");
+at("r2.empty-minmax", "0px 0px 0px");
+at("s2.empty-fill", "100px 100px 100px");
+at("t2.empty-gap", "30px 30px h=70");
+at("u2.block-repeat", "repeat(auto-fit, 120px)");
+at("x2.block-names", "[a] 50px [b] 50px [c]");
+at("v2.lanes-cols", "150px 50px");
+at("v2.lanes-rows", "none");
+at("w2.lanes-rows", "30px 70px");
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

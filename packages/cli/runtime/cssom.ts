@@ -39,7 +39,7 @@ import { viewport } from "./viewport.ts";
 import { rowLength } from "./layout/box-model.ts";
 import { registerShadow, shadowList } from "./shadows.ts";
 import { areaList, lineNamesText, nameText, placementRow, registerAreaList, registerPlacement, registerTrackList, registerTrackName, trackList } from "./grid.ts";
-import type { TrackSize } from "./grid.ts";
+import type { Track, TrackSize } from "./grid.ts";
 import { registerBorderImageRow } from "./border-image.ts";
 import { paintUrlAt, registerPaintUrl } from "./svg-paint.ts";
 import { paintUrlIndex } from "../shared/svg-paint.ts";
@@ -552,6 +552,20 @@ function hasLayoutBox(el: Node): boolean {
 }
 
 /**
+ * Whether the element is a grid container that layout has taken through the grid algorithm: a box
+ * of its own, in the document, laid out as a grid or with grid lanes. Only such a box has the used
+ * track sizes a track listing resolves to; every other element — detached, `display: none`,
+ * `display: contents`, or displaying as something else — reports the computed value instead
+ * (CSS Grid 1 §7.2.6).
+ */
+function hasUsedTracks(el: Node): boolean {
+  const display = el.sv[P.P_DISPLAY];
+  if (display !== P.D_GRID && display !== P.D_INLINE_GRID &&
+    display !== P.D_GRID_LANES && display !== P.D_INLINE_GRID_LANES) return false;
+  return el.isConnected && hasLayoutBox(el);
+}
+
+/**
  * The inline size a percentage margin resolves against, per CSS 2.1 10.2 and 8.3: the containing
  * block. For an in-flow box that is the parent's content box; for an absolutely positioned box the
  * padding box of its nearest positioned ancestor; for a fixed box the initial containing block.
@@ -1012,20 +1026,42 @@ function trackSizeText(s: TrackSize): string {
   return s.u === P.U_AUTO ? "fit-content(auto)" : "fit-content(" + lengthText(s.v, s.u) + ")";
 }
 
-/** A grid track list as CSS text: `none`, or each track, a plain size standing for its own
- * minmax() (the way browsers print one). */
+/** A line-name set as CSS: `[a b]`, or nothing when the line has no names. */
+function lineNamesCss(names: string[] | undefined): string {
+  return names === undefined || names.length === 0 ? "" : "[" + names.join(" ") + "]";
+}
+
+/** One track of a computed listing as CSS: the names on the line it starts on, then its size —
+ *  or, for an `auto-fill`/`auto-fit` repetition, the `repeat()` it was written as. */
+function trackCss(t: Track): string {
+  const names = lineNamesCss(t.names);
+  const prefix = names === "" ? "" : names + " ";
+  if (t.repeat !== undefined) {
+    return prefix + "repeat(" + (t.repeat.fit ? "auto-fit" : "auto-fill") + ", " +
+      t.repeat.entries.map(trackCss).join(" ") + ")";
+  }
+  // A bare `<flex>` is minmax(auto, <flex>), which browsers print as the factor alone.
+  const a = t.min.kind === P.GT_AUTO && t.max.kind === P.GT_FR ? trackSizeText(t.max) : trackSizeText(t.min);
+  const b = trackSizeText(t.max);
+  return prefix + (a === b ? a : "minmax(" + a + ", " + b + ")");
+}
+
+/**
+ * A computed grid track list as CSS text: `none`, or each track as it was written, a plain size
+ * standing for its own minmax() (the way browsers print one), with the line names on the lines
+ * around them. An `auto-fill`/`auto-fit` repetition keeps its `repeat()`: how many copies fit is
+ * a used value, which only a laid-out grid reports (CSS Grid 1 §7.2.6).
+ */
 function trackText(id: number): string {
   const tracks = trackList(id);
   if (tracks === null) return "none";
   let out = "";
   for (const t of tracks) {
-    // A bare `<flex>` is minmax(auto, <flex>), which browsers print as the factor alone.
-    const a = t.min.kind === P.GT_AUTO && t.max.kind === P.GT_FR ? trackSizeText(t.max) : trackSizeText(t.min);
-    const b = trackSizeText(t.max);
     if (out !== "") out += " ";
-    out += a === b ? a : "minmax(" + a + ", " + b + ")";
+    out += trackCss(t);
   }
-  return out;
+  const end = lineNamesCss(tracks[tracks.length - 1].endNames);
+  return end === "" ? out : out + " " + end;
 }
 
 /** A `box-shadow` value as CSS text: `none`, or the shadows as color, offsets, blur, spread and
@@ -1393,11 +1429,12 @@ export class StyleDeclaration {
     if (corner >= 0) return this.cornerText(corner);
     // A grid container reports the tracks it used, each one in pixels and with the line names
     // between them; that listing is the resolved value of a track listing (CSS Grid 1 §7.2.6,
-    // CSSOM resolved values). Only a box that lays out as a grid has a used listing: an element
-    // with no box of its own, or one that isn't a grid container, keeps its computed value.
+    // CSSOM resolved values). Only a box that is laid out as a grid has a used listing: an element
+    // with no box of its own, one outside the document, or one that lays out as anything else —
+    // a block it became after a `display` change, say — keeps its computed value.
     if (prop === "grid-template-columns" || prop === "grid-template-rows") {
       const id = P.propertyId(prop);
-      if (this.computed && id >= 0 && this.el.su[id] === P.U_LIST && hasLayoutBox(this.el)) {
+      if (this.computed && id >= 0 && this.el.su[id] === P.U_LIST && hasUsedTracks(this.el)) {
         const used = prop === "grid-template-columns" ? this.el.gridUsedColTracks : this.el.gridUsedRowTracks;
         if (used !== null && used.length > 0) return usedTracksText(used);
       }

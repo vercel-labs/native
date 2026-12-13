@@ -281,6 +281,14 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
   // Counted here, so a layout reused whole is not.
   frameTimes.laidOut++;
   el.escTopP = 0;
+  // A box that doesn't lay out as a grid keeps no used track listing: one an earlier layout left
+  // behind — from before the box was given another `display`, say — is stale, so a computed read
+  // reports the computed value of the template instead (CSS Grid 1 §7.2.6). A lanes box clears
+  // its own too, its tracks being the lanes along its grid axis.
+  if (!isGridContainer(el) && !isLanesContainer(el)) {
+    el.gridUsedColTracks = null;
+    el.gridUsedRowTracks = null;
+  }
   // A box the user's resize drag sized takes that size, whatever its style asks for.
   if (el.resizeW >= 0) fixedW = el.resizeW;
   if (el.resizeH >= 0) fixedH = el.resizeH;
