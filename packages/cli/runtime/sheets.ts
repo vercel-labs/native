@@ -54,53 +54,19 @@ export interface SheetRule {
   decls: Decl[];
   /** The @media condition the rule is inside, or "" for a rule outside any. */
   media: string;
-  /** The @container condition the rule is inside, or ""; tested against ancestor containers. */
+  /** The innermost @container condition the rule is inside, or "" for a rule outside any. */
   container: string;
+  /**
+   * Every @container condition the rule is inside, outermost first. A rule in nested blocks
+   * applies only when each of them holds, each against its own container (CSS Conditional 5 §2).
+   */
+  containers: string[];
   selectorText: string;
   cssText: string;
   /** Where the rule sits in its sheet's text, so the CSSOM list keeps the text's order. */
   pos: number;
   /** The cascade layer the rule is inside (-1 outside every layer). */
   layer: number;
-}
-
-/** A top-level `@container` block of a runtime sheet, as the CSSOM's CSSContainerRule shows it. */
-export interface ContainerBlock {
-  /** The name the block queries, or "" for the nearest container of any name. */
-  name: string;
-  /** The condition, as the block wrote it (its function names lower-cased). */
-  query: string;
-  /** The block's text, so a changed condition parses it again. */
-  body: string;
-  /** Where the block sits in the sheet's text. */
-  pos: number;
-  /** The rules it holds, as indices into the sheet's rule list. */
-  start: number;
-  end: number;
-}
-
-/**
- * A top-level `@supports` block of a runtime sheet, as the CSSOM's CSSSupportsRule shows it. The
- * block's condition is decided once, when the sheet is parsed: its rules are in the CSSOM either
- * way, and they cascade only when the condition holds (CSS Conditional 3 §4).
- */
-export interface SupportsBlock {
-  /** The condition the block was written with. */
-  condition: string;
-  /** The block's text, so a changed condition parses it again. */
-  body: string;
-  /** Where the block sits in the sheet's text. */
-  pos: number;
-  /** Whether the condition held here, so the rules inside it apply. */
-  holds: boolean;
-  /**
-   * Whether the block is written inside another block. Its rules show through that block, so the
-   * sheet lists it through the other one's cssRules rather than as a rule of its own.
-   */
-  nested: boolean;
-  /** The rules it holds, as indices into the sheet's rule list. */
-  start: number;
-  end: number;
 }
 
 /** A top-level `@property` block of a runtime sheet, as the CSSOM's CSSPropertyRule shows it. */
@@ -120,6 +86,9 @@ export interface CounterRule {
 
 /** A rule facade the CSSOM hands out, style or counter style. */
 type Facade = CSSRule | CSSCounterStyleRule | CSSMediaRule | CSSContainerRule | CSSSupportsRule | CSSPropertyRule;
+
+/** A rule that holds rules of its own: CSSOM's CSSGroupingRule (CSSOM §6.4.4). */
+type GroupRule = CSSMediaRule | CSSSupportsRule | CSSContainerRule;
 
 // The style engine registers a runtime counter style here; it can't be imported (style.ts is a
 // client of this module), so the engine hands its two functions over at load time.
@@ -146,6 +115,8 @@ export class CSSRule {
   cssText: string;
   selectorText: string;
   parentStyleSheet: CSSStyleSheet | null = null;
+  /** The grouping rule this one sits in, or null for a rule of the sheet itself (CSSOM §6.4). */
+  parentRule: GroupRule | null = null;
   /** The parsed rule this facade shows, which the cascade matches against. */
   rule: SheetRule | null = null;
   /** Where the rule sits in its sheet's text. */
@@ -251,9 +222,9 @@ function noteRuntimeRules(rules: readonly SheetRule[]): void {
   if (rules.length > 0) runtimeRulesExistFlag = true;
   if (rulesReachBeyond(rules)) runtimeRulesWritten = true;
   for (const rule of rules) {
-    if (rule.container !== "") {
+    for (const query of rule.containers) {
       runtimeContainerRulesFlag = true;
-      if (rule.container.toLowerCase().indexOf("style(") >= 0) runtimeStyleQueryFlag = true;
+      if (query.toLowerCase().indexOf("style(") >= 0) runtimeStyleQueryFlag = true;
     }
   }
 }
@@ -512,11 +483,11 @@ export class CSSContainerRule {
    * container, or the nearest one when an item names none (CSS Conditional 5 §5).
    */
   conditions: { name: string; query: string }[] = [];
-  /** The rules inside the block, in order. */
+  /** The rules inside the block, in order, nested blocks included. */
   cssRules: Facade[] = [];
   parentStyleSheet: CSSStyleSheet | null = null;
-  /** The parsed rules the facades show, so the style engine keeps matching them. */
-  rules: SheetRule[] = [];
+  /** The grouping rule this one sits in, or null for a rule of the sheet itself (CSSOM §6.4). */
+  parentRule: GroupRule | null = null;
   /** Where the block sits among the sheet's rules, for the CSSOM's order. */
   pos = 0;
 
@@ -525,7 +496,7 @@ export class CSSContainerRule {
     return 20;
   }
 
-  /** CSSOM's `conditionText` is the name and the query, as Chrome serializes them. */
+  /** CSSOM's `conditionText` is the whole prelude: the name and the query of each item. */
   get conditionText(): string {
     return this.condition;
   }
@@ -535,6 +506,15 @@ export class CSSContainerRule {
     const inner: string[] = [];
     for (const f of this.cssRules) inner.push("  " + f.cssText);
     return "@container " + this.condition + " {\n" + inner.join("\n") + (inner.length > 0 ? "\n" : "") + "}";
+  }
+
+  /** Adds one rule to the block, a grouping rule included (CSSOM's CSSGroupingRule). */
+  insertRule(rule: string, index: number = 0): number {
+    return groupInsertRule(this, rule, index);
+  }
+
+  deleteRule(index: number): void {
+    groupDeleteRule(this, index);
   }
 }
 
@@ -559,11 +539,11 @@ export class CSSSupportsRule {
   condition = "";
   /** Whether the condition held when the sheet was parsed: the rules inside apply only if it did. */
   holds = false;
-  /** The rules inside the block, in order. */
+  /** The rules inside the block, in order, nested blocks included. */
   cssRules: Facade[] = [];
   parentStyleSheet: CSSStyleSheet | null = null;
-  /** The parsed rules the facades show, so a rewrite can put them back in the cascade list. */
-  rules: SheetRule[] = [];
+  /** The grouping rule this one sits in, or null for a rule of the sheet itself (CSSOM §6.4). */
+  parentRule: GroupRule | null = null;
   /** Where the block sits among the sheet's rules, for the CSSOM's order. */
   pos = 0;
 
@@ -584,39 +564,16 @@ export class CSSSupportsRule {
     return "@supports " + this.condition + " {\n" + inner.join("\n") + (inner.length > 0 ? "\n" : "") + "}";
   }
 
-  /** Adds one rule to the block; its rules enter the cascade only when the condition holds. */
+  /**
+   * Adds one rule to the block, a grouping rule included (CSSOM's CSSGroupingRule). Its rules
+   * enter the cascade only when this condition and every enclosing one hold.
+   */
   insertRule(rule: string, index: number = 0): number {
-    const at = Math.floor(index);
-    if (at < 0 || at > this.cssRules.length) {
-      throw new Error("IndexSizeError: rule index " + at + " is out of range");
-    }
-    // A rule inserted with an empty block is still a rule: its selector has to be readable back.
-    const text = String(rule).trim();
-    // A conditional block of its own would lose the condition it carries here, so it isn't taken.
-    if (/^@/.test(text)) throw new Error("SyntaxError: insertRule() takes a style rule");
-    const parsed = parseRulesText(text, this.parentStyleSheet === null ? "" : this.parentStyleSheet.media.mediaText, true);
-    if (parsed.rules.length !== 1) throw new Error("SyntaxError: insertRule() takes exactly one rule");
-    const rule0 = parsed.rules[0];
-    this.rules.splice(at, 0, rule0);
-    this.cssRules.splice(at, 0, styleFacade(rule0, this.parentStyleSheet));
-    this.noteChange();
-    return at;
+    return groupInsertRule(this, rule, index);
   }
 
   deleteRule(index: number): void {
-    const at = Math.floor(index);
-    if (at < 0 || at >= this.cssRules.length) {
-      throw new Error("IndexSizeError: rule index " + at + " is out of range");
-    }
-    this.rules.splice(at, 1);
-    this.cssRules.splice(at, 1);
-    this.noteChange();
-  }
-
-  /** Hands the block's current rules to the sheet's cascade list and lets the change show. */
-  noteChange(): void {
-    if (this.parentStyleSheet !== null) this.parentStyleSheet.rebuildRules();
-    invalidateStyle();
+    groupDeleteRule(this, index);
   }
 }
 
@@ -628,6 +585,8 @@ export class CSSPropertyRule {
   get [Symbol.toStringTag](): string { return "CSSPropertyRule"; }
   entry: PropertyEntry;
   parentStyleSheet: CSSStyleSheet | null = null;
+  /** The grouping rule this one sits in, or null for a rule of the sheet itself (CSSOM §6.4). */
+  parentRule: GroupRule | null = null;
   /** Not a container rule. */
   containerName = "";
   containerQuery = "";
@@ -694,6 +653,8 @@ export class CSSCounterStyleRule {
   get [Symbol.toStringTag](): string { return "CSSCounterStyleRule"; }
   rule: CounterRule;
   parentStyleSheet: CSSStyleSheet | null = null;
+  /** The grouping rule this one sits in, or null for a rule of the sheet itself (CSSOM §6.4). */
+  parentRule: GroupRule | null = null;
   /** A counter style has no selector, but every rule facade a sheet hands out answers one, so
    *  app code that reads a sheet's rules doesn't have to narrow the type first. */
   readonly selectorText: string = "";
@@ -914,66 +875,109 @@ function styleFacade(r: SheetRule, sheet: CSSStyleSheet | null): CSSRule {
   return facade;
 }
 
-/** The prelude and the body of one conditional block's text, or null when the text is not one. */
-function singleBlock(text: string, kind: string): { prelude: string; body: string } | null {
+/** Whether `text` is one block and nothing after it, as insertRule() takes a grouping rule. */
+function isOneBlock(text: string): boolean {
   const open = findOpen(text, 0);
-  if (open >= text.length) return null;
+  if (open >= text.length) return false;
   const close = findClose(text, open);
-  if (close >= text.length || text.slice(close + 1).trim() !== "") return null;
-  return { prelude: text.slice(kind.length + 1, open).trim(), body: text.slice(open + 1, close) };
+  return close < text.length && text.slice(close + 1).trim() === "";
 }
 
 /**
- * The facade for one `@media`, `@supports` or `@container` block a script inserts, or null when
- * the text is not exactly one block or the block's condition is invalid, which drops the rule
- * (CSS Conditional 3 §4). Its rules join the cascade where the block was inserted.
+ * The one rule the text insertRule() was given writes, built inside `parent` (null for the sheet
+ * itself). Text that is not exactly one rule, or a grouping rule whose condition doesn't parse,
+ * is a SyntaxError (CSSOM §6.4.4 "parse a rule"; CSS Conditional 3 §6.1). The runtime has no
+ * DOMException class, so the name leads the message, as the other DOM errors put it.
  */
-function groupFacade(text: string, kind: string, sheet: CSSStyleSheet,
-  pos: number): CSSMediaRule | CSSSupportsRule | CSSContainerRule | null {
-  const block = singleBlock(text, kind);
-  if (block === null) return null;
-  if (kind === "media") {
-    const mediaRule = new CSSMediaRule();
-    mediaRule.parentStyleSheet = sheet;
-    mediaRule.body = block.body;
-    mediaRule.media.items = splitMediaQueries(block.prelude);
-    mediaRule.pos = pos;
-    const inner = parseRulesText(block.body, block.prelude);
-    mediaRule.rules = inner.rules;
-    const facades: Facade[] = [];
-    for (const r of inner.rules) facades.push(styleFacade(r, sheet));
-    mediaRule.cssRules = facades;
-    return mediaRule;
+function parseOneRule(rule: string, sheet: CSSStyleSheet | null, parent: GroupRule | null): Facade {
+  const text = String(rule).trim();
+  if (/^@(media|supports|container)\b/i.test(text) && !isOneBlock(text)) {
+    throw new Error("SyntaxError: insertRule() takes exactly one rule");
   }
-  if (kind === "supports") {
-    const condition = supportsConditionText(block.prelude);
-    if (condition === null) return null;
-    const supportsRule = new CSSSupportsRule();
-    supportsRule.parentStyleSheet = sheet;
-    supportsRule.pos = pos;
-    supportsRule.condition = condition;
-    supportsRule.holds = supportsHolds(condition);
-    const inner = parseRulesText(block.body, sheet.media.mediaText, true);
-    supportsRule.rules = inner.rules;
-    const facades: Facade[] = [];
-    for (const r of inner.rules) facades.push(styleFacade(r, sheet));
-    supportsRule.cssRules = facades;
-    return supportsRule;
+  const list = parseTree(text, sheet, parent, true);
+  if (list.length !== 1) throw new Error("SyntaxError: insertRule() takes exactly one rule");
+  return list[0];
+}
+
+/** CSSGroupingRule.insertRule(): one rule, a grouping rule included, at `index` in `group`. */
+function groupInsertRule(group: GroupRule, rule: string, index: number): number {
+  const at = Math.floor(index);
+  if (at < 0 || at > group.cssRules.length) {
+    throw new Error("IndexSizeError: rule index " + at + " is out of range");
   }
-  // `@container`: the prelude names a container, if it names one, and the condition each item of
-  // its list queries (CSS Conditional 5 §2.2). Its rules carry that condition to the cascade.
-  const condition = containerQueryText(block.prelude);
-  if (condition === "") return null;
-  const containerRule = new CSSContainerRule();
-  containerRule.parentStyleSheet = sheet;
-  containerRule.pos = pos;
-  setContainerCondition(containerRule, condition);
-  const inner = parseRulesText(block.body, sheet.media.mediaText, true, condition);
-  containerRule.rules = inner.rules;
-  const facades: Facade[] = [];
-  for (const r of inner.rules) facades.push(styleFacade(r, sheet));
-  containerRule.cssRules = facades;
-  return containerRule;
+  const facade = parseOneRule(rule, group.parentStyleSheet, group);
+  group.cssRules.splice(at, 0, facade);
+  groupChanged(group);
+  return at;
+}
+
+/** CSSGroupingRule.deleteRule(): drops the rule at `index` from `group`. */
+function groupDeleteRule(group: GroupRule, index: number): void {
+  const at = Math.floor(index);
+  if (at < 0 || at >= group.cssRules.length) {
+    throw new Error("IndexSizeError: rule index " + at + " is out of range");
+  }
+  group.cssRules.splice(at, 1);
+  groupChanged(group);
+}
+
+/** A grouping rule's contents or condition changed: the sheet's cascade list is rebuilt. */
+function groupChanged(group: GroupRule): void {
+  const sheet = group.parentStyleSheet;
+  if (sheet === null) {
+    invalidateStyle();
+    return;
+  }
+  noteSheetStates();
+  makeLive(sheet);
+  sheet.rebuildRules();
+}
+
+/**
+ * Lays a rule tree out as the cascade list. Each style rule takes the conditions of every block
+ * around it: the @media conditions joined, each @container condition kept to be tested against
+ * its own container, and a rule under any @supports block whose condition doesn't hold stays out
+ * of the list, as its rules never cascade (CSS Conditional 3 §2, §6; CSS Conditional 5 §2).
+ * Counter styles are collected wherever they sit.
+ */
+function flattenRules(list: readonly Facade[], media: string, containers: string[], live: boolean,
+  out: SheetRule[], counters: CounterRule[]): void {
+  for (const f of list) {
+    if (f instanceof CSSSupportsRule) {
+      flattenRules(f.cssRules, media, containers, live && f.holds, out, counters);
+    } else if (f instanceof CSSMediaRule) {
+      const q = queryText(f.media.mediaText);
+      flattenRules(f.cssRules, q === "" ? media : media === "" ? q : media + " and " + q, containers, live, out, counters);
+    } else if (f instanceof CSSContainerRule) {
+      const inner = containers.slice();
+      inner.push(f.condition);
+      flattenRules(f.cssRules, media, inner, live, out, counters);
+    } else if (f instanceof CSSCounterStyleRule) {
+      counters.push(f.rule);
+    } else if (f instanceof CSSPropertyRule) {
+      continue;
+    } else {
+      const r = (f as CSSRule).rule;
+      if (r === null) continue;
+      r.media = media;
+      r.containers = containers;
+      r.container = containers.length === 0 ? "" : containers[containers.length - 1];
+      if (live) out.push(r);
+    }
+  }
+}
+
+/** How many rules of `f` the cascade list holds: a block counts the live rules inside it. */
+function cascadeCount(f: Facade): number {
+  if (f instanceof CSSSupportsRule) {
+    if (!f.holds) return 0;
+  } else if (!(f instanceof CSSMediaRule || f instanceof CSSContainerRule)) {
+    if (f instanceof CSSCounterStyleRule || f instanceof CSSPropertyRule) return 0;
+    return (f as CSSRule).rule === null ? 0 : 1;
+  }
+  let n = 0;
+  for (const k of f.cssRules) n += cascadeCount(k);
+  return n;
 }
 
 /**
@@ -995,13 +999,11 @@ export class CSSMediaRule {
   initialValue: string | null = null;
   /** The condition the block is gated on. */
   media: MediaList = new MediaList();
-  /** The rules inside the block, in order. */
+  /** The rules inside the block, in order, nested blocks included. */
   cssRules: Facade[] = [];
   parentStyleSheet: CSSStyleSheet | null = null;
-  /** The text the block was written with, so a changed condition parses it again. */
-  body = "";
-  /** The parsed rules the facades show. */
-  rules: SheetRule[] = [];
+  /** The grouping rule this one sits in, or null for a rule of the sheet itself (CSSOM §6.4). */
+  parentRule: GroupRule | null = null;
   /** Where the block sits among the sheet's rules, for the CSSOM's order. */
   pos = 0;
 
@@ -1026,48 +1028,18 @@ export class CSSMediaRule {
     return "@media " + this.media.mediaText + " {\n" + inner.join("\n") + (inner.length > 0 ? "\n" : "") + "}";
   }
 
+  /** Adds one rule to the block, a grouping rule included (CSSOM's CSSGroupingRule). */
   insertRule(rule: string, index: number = 0): number {
-    const at = Math.floor(index);
-    if (at < 0 || at > this.cssRules.length) {
-      throw new Error("IndexSizeError: rule index " + at + " is out of range");
-    }
-    // A rule inserted with an empty block is still a rule: its selector has to be readable back.
-    const text = String(rule).trim();
-    // A conditional block of its own would lose the condition it carries here, so it isn't taken.
-    if (/^@/.test(text)) throw new Error("SyntaxError: insertRule() takes a style rule");
-    const parsed = parseRulesText(text, this.media.mediaText, true);
-    if (parsed.rules.length !== 1) throw new Error("SyntaxError: insertRule() takes exactly one rule");
-    const rule0 = parsed.rules[0];
-    this.rules.splice(at, 0, rule0);
-    this.cssRules.splice(at, 0, styleFacade(rule0, this.parentStyleSheet));
-    this.noteChange();
-    return at;
+    return groupInsertRule(this, rule, index);
   }
 
   deleteRule(index: number): void {
-    const at = Math.floor(index);
-    if (at < 0 || at >= this.cssRules.length) {
-      throw new Error("IndexSizeError: rule index " + at + " is out of range");
-    }
-    this.rules.splice(at, 1);
-    this.cssRules.splice(at, 1);
-    this.noteChange();
+    groupDeleteRule(this, index);
   }
 
-  /** The condition changed: the rules inside are parsed again inside the new one. */
+  /** The condition changed: the cascade list takes the new one for every rule inside. */
   mediaChanged(): void {
-    const parsed = parseRulesText(this.body, this.media.mediaText);
-    this.rules = parsed.rules;
-    const facades: Facade[] = [];
-    for (const r of parsed.rules) facades.push(styleFacade(r, this.parentStyleSheet));
-    this.cssRules = facades;
-    this.noteChange();
-  }
-
-  /** Hands the block's current rules to the sheet's cascade list and lets the change show. */
-  noteChange(): void {
-    if (this.parentStyleSheet !== null) this.parentStyleSheet.rebuildRules();
-    invalidateStyle();
+    groupChanged(this);
   }
 }
 
@@ -1171,55 +1143,32 @@ export class CSSStyleSheet {
     if (at < 0 || at > this.cssRules.length) {
       throw new Error("IndexSizeError: rule index " + at + " is out of range");
     }
-    const text = String(rule).trim();
-    // A whole conditional block is one rule: the CSSOM shows it as a grouping rule whose own
-    // rules the block holds, and its rules join the cascade where the block was inserted.
-    const group = /^@(media|supports|container)\b/i.exec(text);
-    if (group !== null) {
-      const block = groupFacade(text, group[1].toLowerCase(), this, at);
-      if (block === null) throw new Error("SyntaxError: insertRule() takes exactly one rule");
-      this.cssRules.splice(at, 0, block);
+    // A whole grouping block is one rule: the CSSOM shows it with its own rules, nested blocks
+    // included, and its rules join the cascade where the block was inserted.
+    const facade = parseOneRule(rule, this, null);
+    if (facade instanceof CSSRule && facade.rule !== null) {
+      // A style rule goes straight into the cascade list where its index puts it: every entry
+      // before it counts the rules it holds there, so a page adding rules one at a time stays
+      // linear in the rules it adds.
+      const rule0 = facade.rule;
+      rule0.media = this.sourceMedia;
+      rule0.containers = [];
+      rule0.container = "";
+      let si = 0;
+      for (let k = 0; k < at; k++) si += cascadeCount(this.cssRules[k]);
+      facade.pos = at;
+      this.cssRules.splice(at, 0, facade);
+      this.styleRules.splice(si, 0, rule0);
+      noteRuntimeRules([rule0]);
       noteSheetStates();
       makeLive(this);
-      this.rebuildRules();
+      invalidateStyle();
       return at;
     }
-    const parsed = parseRulesText(text, this.media.mediaText, true);
-    if (parsed.rules.length + parsed.counters.length !== 1) {
-      throw new Error("SyntaxError: insertRule() takes exactly one rule");
-    }
-    if (parsed.counters.length === 1) {
-      const rule0 = parsed.counters[0];
-      this.counters.push(rule0);
-      const facade = new CSSCounterStyleRule(rule0);
-      facade.parentStyleSheet = this;
-      this.cssRules.splice(at, 0, facade);
-    } else {
-      const rule0 = parsed.rules[0];
-      // Where the rule goes in the cascade list: every entry before it that holds style rules,
-      // a block counting one per rule inside it, a @counter-style rule none.
-      // Where the rule goes in the cascade list: a block counts one per rule inside it, and a
-      // @counter-style or @property entry counts none, since neither style anything.
-      let si = 0;
-      for (let k = 0; k < at; k++) {
-        const f = this.cssRules[k];
-        if (f instanceof CSSMediaRule || f instanceof CSSContainerRule) si += f.rules.length;
-        else if (f instanceof CSSCounterStyleRule || f instanceof CSSPropertyRule) continue;
-        else si += 1;
-      }
-      runtimeRulesExistFlag = true;
-      if (rulesReachBeyond([rule0])) runtimeRulesWritten = true;
-      this.styleRules.splice(si, 0, rule0);
-      const facade = new CSSRule(rule0.cssText, rule0.selectorText);
-      facade.rule = rule0;
-      facade.pos = at;
-      facade.parentStyleSheet = this;
-      this.cssRules.splice(at, 0, facade);
-    }
-    this.syncCounterStyles();
+    this.cssRules.splice(at, 0, facade);
     noteSheetStates();
     makeLive(this);
-    invalidateStyle();
+    this.rebuildRules();
     return at;
   }
 
@@ -1229,16 +1178,6 @@ export class CSSStyleSheet {
       throw new Error("IndexSizeError: rule index " + at + " is out of range");
     }
     const gone = this.cssRules[at];
-    if (gone instanceof CSSMediaRule || gone instanceof CSSContainerRule || gone instanceof CSSSupportsRule) {
-      this.cssRules.splice(at, 1);
-      this.rebuildRules();
-      // A sheet the build compiled keeps its rules in the build's tables, so deleting the CSSOM
-      // entry alone leaves them applying. The sheet becomes a runtime sheet, as it does for a
-      // deleted style rule, and the engine stands its compiled copies down.
-      noteSheetStates();
-      makeLive(this);
-      return;
-    }
     if (gone instanceof CSSPropertyRule) {
       const i = this.properties.indexOf(gone.entry);
       if (i >= 0) this.properties.splice(i, 1);
@@ -1247,21 +1186,23 @@ export class CSSStyleSheet {
       invalidateStyle();
       return;
     }
-    if (gone instanceof CSSCounterStyleRule) {
-      const i = this.counters.indexOf(gone.rule);
-      if (i >= 0) this.counters.splice(i, 1);
-    } else {
-      const parsed = (gone as CSSRule).rule;
-      if (parsed !== null && parsed !== undefined) {
+    this.cssRules.splice(at, 1);
+    // A sheet the build compiled keeps its rules in the build's tables, so deleting the CSSOM
+    // entry alone leaves them applying. The sheet becomes a runtime sheet, and the engine stands
+    // its compiled copies down.
+    noteSheetStates();
+    makeLive(this);
+    if (gone instanceof CSSRule) {
+      const parsed = gone.rule;
+      if (parsed !== null) {
         const i = this.styleRules.indexOf(parsed);
         if (i >= 0) this.styleRules.splice(i, 1);
       }
+      invalidateStyle();
+      return;
     }
-    this.cssRules.splice(at, 1);
-    this.syncCounterStyles();
-    noteSheetStates();
-    makeLive(this);
-    invalidateStyle();
+    // A block or a counter style: the cascade list and the counter styles are laid out again.
+    this.rebuildRules();
   }
 
   /** Replaces every rule from a sheet's text, the rules inside the media condition `media`. */
@@ -1270,89 +1211,15 @@ export class CSSStyleSheet {
     this.source = text;
     this.sourceMedia = media;
     // Every rule the text writes is in the CSSOM, an empty one included (CSSOM §6.4.6), so the
-    // text is parsed keeping empty blocks: `div { }` is a rule a script can read back.
-    const parsed = parseRulesText(text, media, true);
-    // A sheet the build compiled keeps its rules in the compiled tables, which the style engine
-    // indexes; its text is parsed here only for the CSSOM, until a script makes it live.
-    if (!compiled) noteRuntimeRules(parsed.rules);
-    // A `@supports` block whose condition doesn't hold keeps its rules in the CSSOM, but they
-    // never cascade (CSS Conditional 3 §4), so the cascade list leaves them out.
-    const dead = parsed.supports.filter((b) => !b.holds);
-    const styleRules: SheetRule[] = [];
-    for (let k = 0; k < parsed.rules.length; k++) {
-      let live = true;
-      for (const b of dead) {
-        if (k >= b.start && k < b.end) {
-          live = false;
-          break;
-        }
-      }
-      if (live) styleRules.push(parsed.rules[k]);
-    }
-    this.styleRules = styleRules;
-    this.counters = parsed.counters;
+    // text is parsed keeping empty blocks: `div { }` is a rule a script can read back. Grouping
+    // blocks keep the rules they hold, nested blocks included, as one tree.
+    const facades = parseTree(text, this, null, true);
     // A `@property` rule registers the property it names as the sheet parses, and the registration
     // goes with the rule when the sheet is rewritten without it.
     const properties = scanPropertyRules(text);
     for (const p of this.properties) removeRuntimeProperty(p.rule.name);
     for (const p of properties) addRuntimeProperty(p.rule.name, p.rule.syntax, p.rule.inherits, p.rule.initialValue);
     this.properties = properties;
-    const facades: Facade[] = [];
-    // A top-level @container block is one rule the CSSOM shows, with its own rules inside it.
-    const inside = new Set<number>();
-    for (const b of parsed.blocks) {
-      for (let k = b.start; k < b.end; k++) inside.add(k);
-      const facade = new CSSContainerRule();
-      facade.parentStyleSheet = this;
-      facade.pos = b.pos;
-      setContainerCondition(facade, b.name === "" ? b.query : b.name + " " + b.query);
-      facade.rules = parsed.rules.slice(b.start, b.end);
-      const kids: Facade[] = [];
-      for (const r of facade.rules) {
-        const kid = new CSSRule(r.cssText, r.selectorText);
-        kid.rule = r;
-        kid.pos = r.pos;
-        kid.parentStyleSheet = this;
-        kids.push(kid);
-      }
-      facade.cssRules = kids;
-      facades.push(facade);
-    }
-    // A @supports block is a rule too, with the rules it holds inside it.
-    for (const b of parsed.supports) {
-      if (b.nested) continue;
-      for (let k = b.start; k < b.end; k++) inside.add(k);
-      const facade = new CSSSupportsRule();
-      facade.parentStyleSheet = this;
-      facade.pos = b.pos;
-      facade.condition = b.condition;
-      facade.holds = b.holds;
-      facade.rules = parsed.rules.slice(b.start, b.end);
-      const kids: Facade[] = [];
-      for (const r of facade.rules) {
-        const kid = new CSSRule(r.cssText, r.selectorText);
-        kid.rule = r;
-        kid.pos = r.pos;
-        kid.parentStyleSheet = this;
-        kids.push(kid);
-      }
-      facade.cssRules = kids;
-      facades.push(facade);
-    }
-    for (let k = 0; k < parsed.rules.length; k++) {
-      if (inside.has(k)) continue;
-      const r = parsed.rules[k];
-      const facade = new CSSRule(r.cssText, r.selectorText);
-      facade.rule = r;
-      facade.pos = r.pos;
-      facade.parentStyleSheet = this;
-      facades.push(facade);
-    }
-    for (const r of parsed.counters) {
-      const facade = new CSSCounterStyleRule(r);
-      facade.parentStyleSheet = this;
-      facades.push(facade);
-    }
     for (const p of properties) {
       const facade = new CSSPropertyRule(p);
       facade.parentStyleSheet = this;
@@ -1360,6 +1227,14 @@ export class CSSStyleSheet {
     }
     facades.sort((a, b) => posOf(a) - posOf(b));
     this.cssRules = facades;
+    const flat: SheetRule[] = [];
+    const counters: CounterRule[] = [];
+    flattenRules(facades, media, [], true, flat, counters);
+    this.styleRules = flat;
+    this.counters = counters;
+    // A sheet the build compiled keeps its rules in the compiled tables, which the style engine
+    // indexes; its text is parsed here only for the CSSOM, until a script makes it live.
+    if (!compiled) noteRuntimeRules(flat);
     this.syncCounterStyles();
     if (compiled) return;
     noteSheetStates();
@@ -1367,27 +1242,18 @@ export class CSSStyleSheet {
   }
 
   /**
-   * Puts the cascade list back together from the CSSOM's rule list. A block's rules go where the
-   * block sits, so a rule inserted at a CSSOM index lands in the cascade order that index names.
+   * Lays the cascade list out again from the CSSOM's rule tree. A block's rules go where the
+   * block sits, each carrying the conditions of every block around it, so a rule inserted at a
+   * CSSOM index lands in the cascade order that index names.
    */
   rebuildRules(): void {
     const flat: SheetRule[] = [];
-    for (const f of this.cssRules) {
-      if (f instanceof CSSSupportsRule) {
-        // A block whose condition doesn't hold keeps its rules in the CSSOM alone.
-        if (f.holds) for (const r of f.rules) flat.push(r);
-      } else if (f instanceof CSSMediaRule || f instanceof CSSContainerRule) {
-        for (const r of f.rules) flat.push(r);
-      } else if (f instanceof CSSCounterStyleRule || f instanceof CSSPropertyRule) {
-        continue;
-      } else {
-        const r = (f as CSSRule).rule;
-        if (r !== null) flat.push(r);
-      }
-    }
-    if (flat.length > 0) runtimeRulesExistFlag = true;
-    if (rulesReachBeyond(flat)) runtimeRulesWritten = true;
+    const counters: CounterRule[] = [];
+    flattenRules(this.cssRules, this.sourceMedia, [], true, flat, counters);
     this.styleRules = flat;
+    this.counters = counters;
+    noteRuntimeRules(flat);
+    this.syncCounterStyles();
     invalidateStyle();
   }
 
@@ -1560,19 +1426,35 @@ function queryText(query: string): string {
   return query.trim().toLowerCase().replace(/\s+/g, " ");
 }
 
-/** Parses a sheet, or the text insertRule() was given, into rules. */
-export function parseRulesText(src: string, media: string, keepEmpty: boolean = false,
-  container: string = ""): { rules: SheetRule[]; counters: CounterRule[]; blocks: ContainerBlock[]; supports: SupportsBlock[] } {
+/** Blanks a sheet's comments and CDATA markers out, keeping offsets and newlines. */
+function blankComments(src: string): string {
   // Comments are blanked out, keeping offsets and newlines, as the compiler does.
   src = src.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, " "));
   // XHTML viewers wrap sheets in CDATA sections, which the XML parser removes before CSS sees it.
-  src = src.replace(/<!\[CDATA\[/g, (m) => " ".repeat(m.length)).replace(/\]\]>/g, (m) => " ".repeat(m.length));
+  return src.replace(/<!\[CDATA\[/g, (m) => " ".repeat(m.length)).replace(/\]\]>/g, (m) => " ".repeat(m.length));
+}
+
+/**
+ * Parses a sheet's text, or the text insertRule() was given, into the CSSOM's rule tree: style
+ * rules, counter styles, and grouping rules holding rules of their own, each child pointing at
+ * the block it sits in (`parent` for the top of the text).
+ */
+function parseTree(src: string, sheet: CSSStyleSheet | null, parent: GroupRule | null, keepEmpty: boolean): Facade[] {
+  const out: Facade[] = [];
+  parseBlock(blankComments(src), 0, sheet, parent, out, -1, keepEmpty);
+  return out;
+}
+
+/**
+ * Parses a sheet's text into the style rules that cascade, each inside the media condition `media`
+ * and the conditions of the blocks around it: what a rule's declaration block is compiled with
+ * when a script rewrites it.
+ */
+export function parseRulesText(src: string, media: string, keepEmpty: boolean = false): { rules: SheetRule[]; counters: CounterRule[] } {
   const rules: SheetRule[] = [];
   const counters: CounterRule[] = [];
-  const blocks: ContainerBlock[] = [];
-  const supports: SupportsBlock[] = [];
-  parseBlock(src, media, container, rules, counters, -1, keepEmpty, blocks, supports);
-  return { rules, counters, blocks, supports };
+  flattenRules(parseTree(src, null, null, keepEmpty), media, [], true, rules, counters);
+  return { rules, counters };
 }
 
 /**
@@ -1744,25 +1626,118 @@ function containerConditions(text: string): { name: string; query: string }[] {
   return out;
 }
 
+/** The index of the first non-space character at or after `i`. */
+function skipSpaces(text: string, i: number): number {
+  while (i < text.length && /\s/.test(text[i])) i++;
+  return i;
+}
+
+/**
+ * The index just past one operand of a condition starting at `i`, or -1 when none starts there.
+ * An operand is a parenthesised block or a function, whatever it holds: an unknown one is
+ * `<general-enclosed>`, which parses and evaluates to false (CSS Conditional 3 §2.1, CSS
+ * Conditional 5 §3), so the evaluator reads the insides, not the parser.
+ */
+function operandEnd(text: string, i: number): number {
+  let j = i;
+  if (text[j] !== "(") {
+    const fn = /^(?:--|-?[_A-Za-z\u0080-\uffff])[-\w\u0080-\uffff]*\(/.exec(text.slice(j));
+    if (fn === null) return -1;
+    j += fn[0].length - 1;
+  }
+  let depth = 0;
+  for (; j < text.length; j++) {
+    const ch = text[j];
+    if (ch === '"' || ch === "'") j = skipString(text, j) - 1;
+    else if (ch === "\\") j++;
+    else if (ch === "(") depth++;
+    else if (ch === ")") {
+      depth--;
+      if (depth === 0) return j + 1;
+    }
+  }
+  return -1;
+}
+
+/** Whether a keyword (`not`, `and`, `or`) starts at `i` and a space follows it. */
+function keywordAt(text: string, i: number, word: string): boolean {
+  const end = i + word.length;
+  return text.slice(i, end).toLowerCase() === word && end < text.length && /\s/.test(text[end]);
+}
+
+/**
+ * Whether `text` is a boolean condition over operands, as `<supports-condition>` (CSS Conditional 3
+ * §2) and `<container-query>` (CSS Conditional 5 §3) write one: `not` before one operand, or
+ * operands joined all by `and` or all by `or`, with spaces around each keyword. Anything else, a
+ * trailing word or a mix of `and` and `or` with no parentheses, makes the prelude invalid.
+ */
+function conditionParses(text: string): boolean {
+  const n = text.length;
+  let i = skipSpaces(text, 0);
+  if (keywordAt(text, i, "not")) {
+    const end = operandEnd(text, skipSpaces(text, i + 3));
+    return end >= 0 && skipSpaces(text, end) === n;
+  }
+  let end = operandEnd(text, i);
+  if (end < 0) return false;
+  let joiner = "";
+  for (;;) {
+    const j = skipSpaces(text, end);
+    if (j === n) return true;
+    if (j === end) return false;
+    const word = keywordAt(text, j, "and") ? "and" : keywordAt(text, j, "or") ? "or" : "";
+    if (word === "" || (joiner !== "" && joiner !== word)) return false;
+    joiner = word;
+    end = operandEnd(text, skipSpaces(text, j + word.length));
+    if (end < 0) return false;
+  }
+}
+
 /**
  * A `@supports` prelude as the CSSOM serializes it, or null when it isn't a condition, which makes
- * the whole rule invalid (CSS Conditional 3 §4). A condition is a parenthesised operand, a
- * function such as `selector(…)`, or `not` before one, joined by `and`/`or` (§3): a bare word like
- * `screen` is none of those, so `@supports screen` is not a rule at all.
+ * the whole rule invalid and drops it (CSS Conditional 3 §2, §6.1). `@supports screen` and
+ * `@supports (display: block) garbage` are not rules at all; a condition that parses but doesn't
+ * hold, such as `(unknown: value)`, is a rule whose contents never apply.
  */
 function supportsConditionText(text: string): string | null {
   const t = text.trim().replace(/\s+/g, " ");
-  let head = t;
-  while (/^not\s/i.test(head)) head = head.slice(4).trim();
-  if (head === "") return null;
-  if (!(head[0] === "(" || /^[-_A-Za-z\u0080-\uffff][-\w\u0080-\uffff]*\(/.test(head))) return null;
+  return t !== "" && conditionParses(t) ? t : null;
+}
+
+/** Words a `<container-name>` can't be: the keywords of the grammar and the CSS-wide ones. */
+const NOT_CONTAINER_NAMES = ["none", "and", "not", "or", "default", "initial", "inherit", "unset", "revert", "revert-layer"];
+
+/**
+ * A `@container` prelude as the CSSOM serializes it, or null when it doesn't parse, which drops the
+ * whole rule (CSS Conditional 5 §3; CSS Conditional 3 §6.1). Each comma-separated item is an
+ * optional container name and an optional query, though not neither: `@container ???` is not a
+ * rule, while `@container (unknown-feature)` is one that never matches.
+ */
+function containerPreludeText(text: string): string | null {
+  const t = containerQueryText(text);
+  if (t === "") return null;
+  for (const part of splitTopLevel(t, ",")) {
+    const item = part.trim();
+    if (item === "") return null;
+    let rest = item;
+    const m = /^(?:--|-?[_A-Za-z\u0080-\uffff])[-\w\u0080-\uffff]*(?![-\w\u0080-\uffff(])/.exec(item);
+    if (m !== null && !keywordAt(item + " ", 0, "not")) {
+      if (NOT_CONTAINER_NAMES.indexOf(m[0].toLowerCase()) >= 0) return null;
+      rest = item.slice(m[0].length).trim();
+      if (rest === "") continue;
+    }
+    if (!conditionParses(rest)) return null;
+  }
   return t;
 }
 
-
-function parseBlock(src: string, media: string, container: string, out: SheetRule[],
-  counters: CounterRule[], layer: number = -1, keepEmpty: boolean = false,
-  blocks: ContainerBlock[] = [], supports: SupportsBlock[] = [], nested: boolean = false): void {
+/**
+ * Parses one block of a sheet's text into rule facades appended to `out`, each inside `parent`.
+ * `offset` is where `src` starts in the sheet's text, so every rule knows its place there. A
+ * `@layer` block isn't a rule of its own here: its rules join the list it sits in, in its layer.
+ */
+function parseBlock(src: string, offset: number, sheet: CSSStyleSheet | null, parent: GroupRule | null,
+  out: Facade[], layer: number, keepEmpty: boolean): void {
   let i = 0;
   while (i < src.length) {
     while (i < src.length && /\s/.test(src[i])) i++;
@@ -1785,23 +1760,40 @@ function parseBlock(src: string, media: string, container: string, out: SheetRul
       const name = m === null ? "" : m[1].toLowerCase();
       const open = findOpen(src, i);
       const semi = findSemicolon(src, i);
-      if (name === "media" && open < src.length) {
+      const prelude = m === null ? "" : src.slice(i + m[0].length, open);
+      if ((name === "media" || name === "supports" || name === "container") && open < src.length) {
         const close = findClose(src, open);
-        const query = queryText(m === null ? "" : src.slice(i + m[0].length, open));
-        parseBlock(src.slice(open + 1, close), media === "" ? query : media + " and " + query, container, out, counters, layer, keepEmpty, blocks, supports, nested);
-        i = close + 1;
-        continue;
-      }
-      if (name === "supports" && open < src.length) {
-        const close = findClose(src, open);
-        const condition = supportsConditionText(m === null ? "" : src.slice(i + m[0].length, open));
-        if (condition !== null) {
-          // The rules inside are in the CSSOM whatever the condition says; whether they cascade
-          // is decided here, once, since what the build compiles doesn't change (see setSource).
-          const holds = supportsHolds(condition);
-          const start = out.length;
-          parseBlock(src.slice(open + 1, close), media, container, out, counters, layer, keepEmpty, blocks, supports, true);
-          supports.push({ condition, body: src.slice(open + 1, close), pos: i, holds, nested, start, end: out.length });
+        const body = src.slice(open + 1, close);
+        let group: GroupRule | null = null;
+        if (name === "media") {
+          const mediaRule = new CSSMediaRule();
+          mediaRule.media.items = splitMediaQueries(prelude);
+          group = mediaRule;
+        } else if (name === "supports") {
+          // A condition that doesn't parse drops the block; one that parses is a rule whether it
+          // holds or not, decided once here, since what the build compiles doesn't change.
+          const condition = supportsConditionText(prelude);
+          if (condition !== null) {
+            const supportsRule = new CSSSupportsRule();
+            supportsRule.condition = condition;
+            supportsRule.holds = supportsHolds(condition);
+            group = supportsRule;
+          }
+        } else {
+          // A container block nests inside another one, and each queries its own container.
+          const condition = containerPreludeText(prelude);
+          if (condition !== null) {
+            const containerRule = new CSSContainerRule();
+            setContainerCondition(containerRule, condition);
+            group = containerRule;
+          }
+        }
+        if (group !== null) {
+          group.parentStyleSheet = sheet;
+          group.parentRule = parent;
+          group.pos = offset + i;
+          parseBlock(body, offset + open + 1, sheet, group, group.cssRules, layer, keepEmpty);
+          out.push(group);
         }
         i = close + 1;
         continue;
@@ -1810,17 +1802,17 @@ function parseBlock(src: string, media: string, container: string, out: SheetRul
         // `@layer name { … }` puts its rules in that layer (nested names allowed), and a bare
         // `@layer { … }` opens an anonymous one; `@layer a, b;` only fixes the order.
         const before = m === null ? "" : src.slice(i + m[0].length, open < src.length && (semi < 0 || open < semi) ? open : (semi < 0 ? src.length : semi));
-        const prelude = before.trim();
+        const layerName = before.trim();
         if (open < src.length && (semi < 0 || open < semi)) {
           const close = findClose(src, open);
-          const inner = prelude === "" ? runtimeLayers.anonymous(layer) : runtimeLayers.declare(layer, prelude);
+          const inner = layerName === "" ? runtimeLayers.anonymous(layer) : runtimeLayers.declare(layer, layerName);
           runtimeLayerOrder = null;
-          parseBlock(src.slice(open + 1, close), media, container, out, counters, inner, keepEmpty, blocks, supports, nested);
+          parseBlock(src.slice(open + 1, close), offset + open + 1, sheet, parent, out, inner, keepEmpty);
           i = close + 1;
           continue;
         }
         if (semi >= 0) {
-          for (const part of prelude.split(",")) {
+          for (const part of layerName.split(",")) {
             const nm = part.trim();
             if (nm !== "") runtimeLayers.declare(layer, nm);
           }
@@ -1829,35 +1821,20 @@ function parseBlock(src: string, media: string, container: string, out: SheetRul
           continue;
         }
       }
-      if (name === "container" && open < src.length) {
-        const close = findClose(src, open);
-        // The build reads a condition's spacing the same way, and a container query can't nest
-        // inside another one, so there is nowhere for a nested condition to go.
-        const written = (m === null ? "" : src.slice(i + m[0].length, open)).trim().replace(/\s+/g, " ");
-        const query = containerQueryText(written);
-        if (container === "") {
-          // A top-level block is also a rule the CSSOM shows: its own rules sit inside it, and a
-          // block written inside another one shows through that one instead.
-          const start = out.length;
-          parseBlock(src.slice(open + 1, close), media, query, out, counters, layer, keepEmpty, [], supports, true);
-          const end = out.length;
-          if (!nested) {
-            const split = containerNameAndQuery(written);
-            blocks.push({ name: split.name, query: split.query, body: src.slice(open + 1, close), pos: i, start, end });
-          }
-        }
-        i = close + 1;
-        continue;
-      }
       if (name === "counter-style" && open < src.length) {
         const close = findClose(src, open);
-        const after = src.slice(i + m![0].length, open).trim();
+        const after = prelude.trim();
         const body = src.slice(open + 1, close);
         if (/^[-_a-zA-Z\u0080-\uffff][-_a-zA-Z0-9\u0080-\uffff]*$/.test(after)) {
           const seen: { prop: string; text: string }[] = [];
           const parsed = parseCounterStyle(after, body, undefined, seen);
           // A rule that doesn't define a style isn't in the CSSOM at all.
-          if (typeof parsed !== "string") counters.push({ name: after, descriptors: seen, pos: i });
+          if (typeof parsed !== "string") {
+            const facade = new CSSCounterStyleRule({ name: after, descriptors: seen, pos: offset + i });
+            facade.parentStyleSheet = sheet;
+            facade.parentRule = parent;
+            out.push(facade);
+          }
         }
         i = close + 1;
         continue;
@@ -1881,6 +1858,7 @@ function parseBlock(src: string, media: string, container: string, out: SheetRul
       else i = semi === src.length ? src.length : semi + 1;
       continue;
     }
+    const start = i;
     const open = findOpen(src, i);
     if (open >= src.length) break;
     const close = findClose(src, open);
@@ -1900,6 +1878,12 @@ function parseBlock(src: string, media: string, container: string, out: SheetRul
       for (const x of d.decls) decls.push(x);
     }
     if (decls.length === 0 && !keepEmpty) continue;
-    out.push({ selectors, decls, media, container, selectorText, cssText: selectorText + " { " + body.trim() + " }", pos: i, layer });
+    const rule: SheetRule = {
+      selectors, decls, media: "", container: "", containers: [], selectorText,
+      cssText: selectorText + " { " + body.trim() + " }", pos: offset + start, layer,
+    };
+    const facade = styleFacade(rule, sheet);
+    facade.parentRule = parent;
+    out.push(facade);
   }
 }

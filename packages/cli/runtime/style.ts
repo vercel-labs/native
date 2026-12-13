@@ -3369,9 +3369,11 @@ function styleQueryRulesExist(): boolean {
   }
   for (const entry of activeSheets) {
     for (const r of entry.sheet.styleRules) {
-      if (r.container.indexOf("style(") >= 0) {
-        styleQueriesSeen = true;
-        return true;
+      for (const q of r.containers) {
+        if (q.indexOf("style(") >= 0) {
+          styleQueriesSeen = true;
+          return true;
+        }
       }
     }
   }
@@ -4300,12 +4302,14 @@ function collectSheets(node: Node, out: ScopedSheet[], scope: any): void {
 }
 
 /**
- * Whether the at-rules a runtime sheet rule sits inside let it apply: its @media condition, and a
- * @container one against `el`'s ancestors.
+ * Whether the at-rules a runtime sheet rule sits inside let it apply: its @media condition, and
+ * every @container one around it, each against `el`'s ancestors on its own (CSS Conditional 5 §2).
  */
 function runtimeRuleApplies(rule: SheetRule, el: Element): boolean {
   if (rule.media !== "" && !mediaMatches(rule.media)) return false;
-  if (rule.container !== "" && !containerMatches(el, rule.container, tables.containerNames)) return false;
+  for (const query of rule.containers) {
+    if (!containerMatches(el, query, tables.containerNames)) return false;
+  }
   return true;
 }
 
