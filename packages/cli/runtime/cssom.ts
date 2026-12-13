@@ -47,7 +47,7 @@ import { listCss, lengthText as sharedLengthText, originRows, transformRows } fr
 import { hasTransform, individualCss, originCss, transformCss } from "./transform.ts";
 import { LAYER_TRANSFORM, willChangeBits } from "./layers.ts";
 import { promoteTransformLayer } from "./compositor.ts";
-import { getSheetContent, setSheetFonts } from "./sheets.ts";
+import { getSheetContent, setSheetFonts, setSupportsTester } from "./sheets.ts";
 import { setHintFonts } from "./hints.ts";
 import { ANIMATION_LONGHANDS, TRANSITION_LONGHANDS, animRows, animValueText, itemText, valueList } from "../shared/css/anim.ts";
 
@@ -181,6 +181,9 @@ const fonts: FontContext = new RuntimeFonts();
 // image contexts inline styles use.
 setSheetFonts(fonts);
 setHintFonts(fonts);
+// A runtime sheet asks the same question CSS.supports() answers for its `@supports` conditions, so
+// the sheet parser gets the tester the CSS object already holds.
+setSupportsTester(supportsCondition);
 
 // ---------------------------------------------------------------------------
 // Serializing a numeric value back to CSS
