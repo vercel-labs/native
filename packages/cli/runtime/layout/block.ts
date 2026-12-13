@@ -88,6 +88,20 @@ function justifySide(c: Node): number {
   return JS_NONE;
 }
 
+/** Whether the box's used justify-self carries the `safe` keyword: its own when it states the
+ *  value, or the parent's justify-items it takes `auto` from (CSS Box Alignment 3 §4.4, §6.1). */
+function safeJustify(c: Node): boolean {
+  if (c.sv[P.P_JUSTIFY_SELF] !== P.A_AUTO) return c.su[P.P_JUSTIFY_SELF] === P.U_SAFE;
+  const parent = c.parentElement;
+  return parent !== null && parent.su[P.P_JUSTIFY_ITEMS] === P.U_SAFE;
+}
+
+/** The side a box's line starts at: the inline-start edge of its containing block. */
+function justifyStart(c: Node): number {
+  const parent = c.parentElement;
+  return parent !== null && isRtl(parent) ? JS_HIGH : JS_LOW;
+}
+
 /** Horizontal offset of a block-level child: its left margin, solving auto margins. */
 function blockOffset(c: Node, innerW: number): number {
   return blockOffsetIn(c, innerW, innerW);
@@ -103,8 +117,12 @@ function blockOffsetIn(c: Node, avail: number, cbW: number): number {
   else if (autoL) ml += spare;
   else if (!autoR) {
     // With no auto margin, justify-self places the margin box in the space left (CSS Box
-    // Alignment 3 §6.1); auto margins take precedence over it.
-    const side = justifySide(c);
+    // Alignment 3 §6.1); auto margins take precedence over it. A box that overflows its
+    // containing block and asks for `safe` alignment goes to its line's start edge instead of as
+    // specified (§4.4); with no overflow alignment stated, self-alignment stays as specified
+    // (§4.4.1.3), and an unaligned box stays where block layout puts it.
+    let side = justifySide(c);
+    if (side !== JS_NONE && spare < 0 && safeJustify(c)) side = justifyStart(c);
     if (side === JS_CENTER) ml += spare / 2;
     else if (side === JS_HIGH) ml += spare;
   }

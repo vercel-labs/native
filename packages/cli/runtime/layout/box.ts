@@ -699,9 +699,11 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
     !hasLineFragment(el) && !isBfcRoot(el);
 
   // align-content places a block container's content in its content box (CSS Box Alignment 3
-  // §5.4), once the box's height is known.
-  if (blockContainer && !vtext) {
-    const dy = alignContentOffset(el, contentH, el.contentH);
+  // §5.4), once the box's height is known. It aligns along the block axis whatever the writing
+  // mode (§5.1.1): that axis is the box's height in a horizontal flow and its width in a vertical
+  // one, which the content's own axes hold where the flow was swapped.
+  if (blockContainer) {
+    const dy = alignContentOffset(el, contentH, swap ? el.contentW : el.contentH);
     if (dy !== 0) shiftContent(el, dy);
   }
 
