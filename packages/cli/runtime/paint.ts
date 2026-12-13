@@ -1621,6 +1621,21 @@ function elidedBoxes(el: Node): Set<Node> | null {
 }
 
 /**
+ * Whether an ancestor's ellipsis replaces this box: the block container that laid the box out on
+ * its line hides it as one of the atomic inline-level boxes at the end edge (CSS Overflow 3, 5.1).
+ * A box painted in its stacking context's layer rather than its parent's is asked here, since the
+ * parent's own walk leaves it to that layer. Only the box whose fragments hold it knows, so the
+ * walk asks each ancestor.
+ */
+function elidedByAncestor(el: Node): boolean {
+  for (let p = el.parentElement; p !== null; p = p.parentElement) {
+    const hidden = elidedBoxes(p);
+    if (hidden !== null && hidden.has(el)) return true;
+  }
+  return false;
+}
+
+/**
  * Inline fragments of a block container: each line's inline boxes and text, in document order.
  * `bsign` is -1 for a turned frame whose block axis runs towards the page's right (the -lr
  * modes), whose fragments the quarter turn would otherwise place on the page's left.
@@ -3989,6 +4004,9 @@ function positionedClipOpen(x: number, y: number, w: number, h: number, serial: 
 /** Paints one positioned box and, when it is a stacking context, its own positioned layer. */
 function paintPositioned(el: Node, parentOpacity: number): void {
   if (el.sv[P.P_DISPLAY] === P.D_NONE) return;
+  // A box the ellipsis of an ancestor's line replaces draws nothing: that box's own walk leaves it
+  // to this layer, so the layer has to hide it too.
+  if (elidedByAncestor(el)) return;
   const p = absolutePosition(el);
   // A positioned box painted outside a scroll container it will move with carries a transform the
   // scroll edits, so where it stands now is not where a later scroll shows it: it paints whole.

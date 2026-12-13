@@ -30,7 +30,7 @@ const LONG = "0123456789".repeat(18);
 const HEBREW = "אבגדהוזחטיכלמנסעפצקרשת".repeat(8);
 
 const PAGE = `<!doctype html>
-<html><head><meta charset="utf-8"><meta name="native-window" content="width=320, height=620">
+<html><head><meta charset="utf-8"><meta name="native-window" content="width=320, height=700">
 <style>
 html, body { margin: 0; background: #fff; }
 .box { position: absolute; left: 10px; overflow: hidden; white-space: nowrap;
@@ -56,6 +56,11 @@ html, body { margin: 0; background: #fff; }
 #vspill { top: 400px; left: 80px; width: 40px; height: 100px; writing-mode: vertical-rl;
   overflow-x: clip; overflow-y: visible; }
 #contained { top: 520px; left: 10px; width: 100px; height: 40px; contain: paint; overflow: visible; }
+#halfgone { top: 580px; width: 100px; font-size: 10px; }
+#halffit { top: 620px; width: 100px; font-size: 10px; }
+#halfgone b, #halffit b { display: inline-block; height: 10px; background: #00ff00; opacity: 0.5; }
+#halfgone b { width: 150px; }
+#halffit b { width: 40px; }
 </style></head><body>
 <div class="box" id="styled"><span>${TEXT}</span></div>
 <div class="box" id="hidden"><span>${TEXT}</span></div>
@@ -69,6 +74,8 @@ html, body { margin: 0; background: #fff; }
 <div class="box" id="vclip"><span>${LONG}</span></div>
 <div class="box" id="vspill"><span>${LONG}</span></div>
 <div class="box" id="contained"><span>${TEXT}</span></div>
+<div class="box" id="halfgone"><span>abc</span><b></b></div>
+<div class="box" id="halffit"><span>ab</span><b></b><span>cdefghijklmnop</span></div>
 <script src="app.ts"></script>
 </body></html>`;
 
@@ -118,6 +125,11 @@ const isGreen = (x: number, y: number): boolean => {
 const isMagenta = (x: number, y: number): boolean => {
   const [r, g, b] = rgb(x, y);
   return r > 150 && b > 150 && g < 100;
+};
+// A #00ff00 box faded to 50% over the white page, rather than drawn opaque.
+const isHalfGreen = (x: number, y: number): boolean => {
+  const [r, g, b] = rgb(x, y);
+  return g > 200 && r > 70 && r < 180 && b > 70 && b < 180;
 };
 const isInk = (x: number, y: number): boolean => {
   const [r, g, b] = rgb(x, y);
@@ -241,6 +253,23 @@ check("paint containment clips the content past the box", !anyIn(isBlue, 111, 20
   "expected the text past the padding box clipped");
 check("paint containment alone draws no ellipsis", !anyIn(isRed, 60, 110, 520, 560),
   "expected no ellipsis where an `overflow` clip would have ended the line");
+
+// An atomic inline-level box with `opacity` below 1 is a stacking context of its own, so it paints
+// in the context's layer rather than its parent's walk. It is still inline content on the line, and
+// the ellipsis still hides it when it runs past the edge, rather than being covered by it: the line
+// ends in the block's red ellipsis with no faded box under it. (#halfgone is at x=10..110,
+// y=580..590; its trailing box starts at page x=28 and runs past the box's edge at 110.)
+check("an atomic box the ellipsis replaces is hidden though it paints in its context's layer",
+  !anyIn(isHalfGreen, 10, 110, 578, 600), "expected the faded box past the edge hidden");
+check("a line whose atomic box is replaced still ends in the block's ellipsis",
+  anyIn(isRed, 25, 45, 578, 600), "expected the ellipsis the faded box would have covered");
+
+// The box that fits stays, drawn by that same layer and faded by its own opacity: the ellipsis takes
+// its room from the run after it. (#halffit is at x=10..110, y=620..630; its box spans x=22..62.)
+check("an atomic box the ellipsis keeps is painted in its context's layer",
+  anyIn(isHalfGreen, 22, 62, 618, 640), "expected the faded box that fits before the ellipsis");
+check("the run after the kept atomic box makes room for the ellipsis",
+  anyIn(isRed, 90, 110, 618, 640), "expected the ellipsis at the end of that line");
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);
