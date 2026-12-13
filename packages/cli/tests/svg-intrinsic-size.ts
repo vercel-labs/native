@@ -5,6 +5,8 @@
 // absolute, else the viewBox's, and that ratio gives the dimension an attribute leaves out (CSS
 // Images 3 §5.3.1). A box with a ratio and no natural size stretches into the space it has for
 // its max-content size and contributes zero to its container's intrinsic width (CSS Sizing 3 §5.1).
+// A min/max-height transfers through the ratio and limits that stretch: it caps or floors the
+// width the box takes (CSS Sizing 4 §4.4).
 //   node tests/svg-intrinsic-size.ts
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
@@ -17,6 +19,7 @@ body { margin: 0; }
 div { line-height: 0; }
 .fixed { width: 600px; }
 .shrink { width: max-content; }
+.narrow { width: 300px; }
 .tall { width: 400px; height: 400px; }
 .mc { width: max-content; }
 .mch { height: max-content; }
@@ -42,6 +45,10 @@ svg { vertical-align: top; }
 <div class="fixed"><svg id="mc-junk-gap" class="mc" width="40 px" height="40" viewBox="0 0 4 1"></svg></div>
 <div class="fixed"><svg id="mc-auto" class="mc" width="auto" height="40" viewBox="0 0 4 1"></svg></div>
 <div class="fixed"><svg id="mc-zero" class="mc" width="0" viewBox="0 0 4 1"></svg></div>
+<div class="fixed"><svg id="mc-maxh" class="mc" style="max-height:50px" viewBox="0 0 4 1"></svg></div>
+<div class="fixed"><svg id="fc-maxh" style="width:fit-content; max-height:50px" viewBox="0 0 4 1"></svg></div>
+<div class="narrow"><svg id="mc-minh" class="mc" style="min-height:100px" viewBox="0 0 4 1"></svg></div>
+<div class="fixed"><svg id="mc-maxh-pct" class="mc" style="max-height:50%" viewBox="0 0 4 1"></svg></div>
 <script src="app.ts"></script>
 </body></html>`;
 
@@ -49,7 +56,7 @@ const SCRIPT = `
 const out: string[] = [];
 for (const id of ["mc-none","mc-h","mc-w","mc-wh","mc-vb","box-vb","in-vb","box-h","in-h","box-pct","in-pct",
   "box-pct100","in-pct100","mch-h","mch-wh","mch-vb","mc-in","mc-inh","mc-pc","mc-em","mc-junk","mc-junk-gap",
-  "mc-auto","mc-zero"]) {
+  "mc-auto","mc-zero","mc-maxh","fc-maxh","mc-minh","mc-maxh-pct"]) {
   const el = document.getElementById(id)!;
   out.push(id + "=" + el.clientWidth + "x" + el.clientHeight);
 }
@@ -82,6 +89,13 @@ const want = [
   "mc-junk-gap=160x40",
   "mc-auto=160x40", // auto is unresolved, not a natural width of zero
   "mc-zero=0x0", // a zero length is a natural width and ratio of zero, not an absent one
+  // A min/max-height transfers to the inline axis through the ratio (CSS Sizing 4 §4.4), so it
+  // limits the width the box stretches to: 50px caps it at 200, and a 100px floor lifts it past
+  // the 300px block it sits in. A percentage of a height that isn't definite transfers nothing.
+  "mc-maxh=200x50",
+  "fc-maxh=200x50",
+  "mc-minh=400x100",
+  "mc-maxh-pct=600x150",
 ];
 
 const dir = mkdtempSync(join(tmpdir(), "native-svg-intrinsic-"));

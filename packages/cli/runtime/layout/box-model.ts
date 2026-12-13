@@ -389,6 +389,34 @@ export function boundedRatioH(el: Node, cbW: number, cbH: number): number {
 }
 
 /**
+ * The width `w` a box with a preferred aspect ratio takes once its min/max block sizes transfer to
+ * the inline axis: a max-height caps it and a min-height floors it, neither going under the box's
+ * own padding (CSS Sizing 4 §4.4). The floor gives way to a definite max-width, which the box
+ * can't exceed.
+ */
+function boundedRatioW(el: Node, w: number, cbW: number, cbH: number): number {
+  const pad = padV(el, cbW);
+  const adj = el.sv[P.P_BOX_SIZING] === P.BS_BORDER ? 0 : pad;
+  let out = w;
+  const maxH = boundedRatioH(el, cbW, cbH);
+  if (!Number.isNaN(maxH)) {
+    const cap = aspectW(el, maxH, cbW);
+    if (out > cap) out = cap;
+  }
+  const minH = len(el, P.P_MIN_HEIGHT, cbH);
+  if (!Number.isNaN(minH)) {
+    let floor = aspectW(el, minH + adj, cbW);
+    const maxW = len(el, P.P_MAX_WIDTH, cbW);
+    if (!Number.isNaN(maxW)) {
+      const cap = maxW + (el.sv[P.P_BOX_SIZING] === P.BS_BORDER ? 0 : padH(el, cbW));
+      if (floor > cap) floor = cap;
+    }
+    if (out < floor) out = floor;
+  }
+  return out;
+}
+
+/**
  * The border-box width an intrinsic keyword asks for: `min-content` measures the content with no
  * room to spare, `max-content` without wrapping, and `fit-content` clamps max-content to the space
  * available but never below min-content. `ortho` measures a box in a turned frame that states its
@@ -402,10 +430,11 @@ export function intrinsicBoxW(el: Node, u: number, cbW: number, cbH: number = Na
   if (el.measuringW) return NaN;
   // A replaced box with a ratio and no natural size has no width of its own to measure: its
   // max-content size is the stretch fit into the space available, and its min-content size zero
-  // (CSS Sizing 3 §5.1). A definite height still gives the width through the ratio, below.
+  // (CSS Sizing 3 §5.1). A definite height still gives the width through the ratio, below, and so
+  // does a min/max-height, which transfers to this axis as the width's limits.
   if (u !== P.U_MIN_CONTENT && !ortho && ratioWithoutSize(el) && Number.isNaN(specH(el, cbW, cbH))) {
     const avail = cbW - marginH(el, cbW);
-    if (Number.isFinite(avail)) return Math.max(padH(el, cbW), avail);
+    if (Number.isFinite(avail)) return boundedRatioW(el, Math.max(padH(el, cbW), avail), cbW, cbH);
   }
   el.measuringW = true;
   const max = contentMaxWidth(el, cbW, cbH, ownH, true, false, ortho);
