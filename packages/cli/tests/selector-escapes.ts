@@ -47,7 +47,7 @@ check("an escaped comma names the id \",x\"", id("#\\2c x") === ",x", id("#\\2c 
 check("splitTopLevel keeps a hex escape whole", splitTopLevel("#\\30 00, #b", ",")[0] === "#\\30 00",
   JSON.stringify(splitTopLevel("#\\30 00, #b", ",")));
 
-// The escape holds in an argument, in an attribute value, and in a nested argument's list.
+// A CSS escape holds in an argument, in an attribute value, and in a nested argument's list.
 check(":is() keeps an escaped numeric id", (() => {
   const list = parseSelector(":is(#\\30 00, .a)", true);
   return list !== null && list.length === 2 && list[0].id === "000" && list[1].classes[0] === "a";
@@ -60,6 +60,32 @@ check(":not() keeps an escaped numeric id", (() => {
   const s = one(":not(#\\30 00)");
   return s !== null && s.nots.length === 1 && s.nots[0].id === "000";
 })(), JSON.stringify(one(":not(#\\30 00)")?.nots.map((n) => n.id)));
+
+// CRLF is one line break (CSS Syntax 3 §3.3 preprocesses the input stream before anything reads
+// it), so a hex escape at the end of one consumes both characters and leaves no line break, which
+// would otherwise read as a descendant combinator.
+check("a hex escape takes a whole CRLF", id("#\\30\r\n00") === "000", JSON.stringify(id("#\\30\r\n00")));
+check("a hex escape still takes one LF", id("#\\30\n00") === "000", JSON.stringify(id("#\\30\n00")));
+check("a hex escape still takes one space", id("#\\30 00") === "000", JSON.stringify(id("#\\30 00")));
+check("splitTopLevel keeps a CRLF escape whole", splitTopLevel("#\\30\r\n00, #b", ",").length === 2,
+  JSON.stringify(splitTopLevel("#\\30\r\n00, #b", ",")));
+
+// A surrogate is not a code point, so CSS Syntax 3 §4.3.7 answers U+FFFD for it, as for zero and
+// for a number past the last code point.
+const idCodes = (text: string): string => {
+  const s = id(text);
+  return Array.from(s).map((c) => c.codePointAt(0)!.toString(16)).join(" ");
+};
+check("an escaped high surrogate is U+FFFD", idCodes("#\\d800") === "fffd", idCodes("#\\d800"));
+check("an escaped low surrogate is U+FFFD", idCodes("#\\dfff") === "fffd", idCodes("#\\dfff"));
+check("an escape just below the surrogates is kept", idCodes("#\\d7ff") === "d7ff", idCodes("#\\d7ff"));
+check("an escape just above the surrogates is kept", idCodes("#\\e000") === "e000", idCodes("#\\e000"));
+check("an escaped zero is U+FFFD", idCodes("#\\0") === "fffd", idCodes("#\\0"));
+
+// A backslash before a line break escapes nothing: the identifier is unfinished, and the CRLF is
+// one line break, so neither character can end up in the id.
+check("a backslash before a CRLF is no escape", one("#a\\\r\nb") === null, JSON.stringify(one("#a\\\r\nb")?.id));
+check("a backslash before an LF is no escape", one("#a\\\nb") === null, JSON.stringify(one("#a\\\nb")?.id));
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

@@ -37,12 +37,33 @@ export function encodeCompound(c: Compound): string {
 /**
  * Every state bit a compound mentions, including inside its :not() arguments and the selectors
  * its :has() arguments name: a :hover there still means the element has to be restyled when it
- * changes.
+ * changes. The `of S` list of :nth-child(An+B of S) and a :not() argument that is a complex
+ * selector are stored as selector text rather than as compounds, and they decide the match the
+ * same way: Selectors 4 §4.3 has every sibling in the `of S` list match that selector list, and
+ * §14.3.1 matches `:not(body :focus)`'s complex selector against the element, so both read the
+ * focus that `:focus` itself reads.
  */
 export function compoundStates(c: Compound): number {
   let s = c.states;
   for (const n of c.nots) s |= compoundStates(n);
   if (c.has.length > 0) s |= hasStates(c.has);
+  if (c.notSels !== undefined) for (const t of c.notSels) s |= selectorListStates(t);
+  if (c.nthStartOf !== undefined) for (const t of c.nthStartOf) s |= selectorListStates(t);
+  if (c.nthEndOf !== undefined) for (const t of c.nthEndOf) s |= selectorListStates(t);
+  return s;
+}
+
+/** Every state bit any selector of the list in `text` mentions, chains included. */
+function selectorListStates(text: string): number {
+  let s = 0;
+  for (const part of splitTopLevel(text, ",")) {
+    const sels = parseSelector(part.trim());
+    if (sels === null) continue;
+    for (const sel of sels) {
+      s |= compoundStates(sel);
+      for (const l of sel.chain) s |= compoundStates(l);
+    }
+  }
   return s;
 }
 
@@ -77,13 +98,18 @@ function isHexDigit(ch: string): boolean {
  * backslash and 1-6 hex digits followed by one optional whitespace, or a backslash and any other
  * single character. The whitespace ending a hex escape belongs to it: in "#\30 00" the escape is
  * "\30 " and the id is "000", so the scanner cannot read that space as a descendant combinator.
+ * A CRLF is one line break, as §3.3 preprocesses the input stream before it is read, so a hex
+ * escape at the end of a CRLF takes both characters and leaves no line break behind.
  */
 function skipEscape(s: string, i: number): number {
   const j = i + 1;
   if (j >= s.length) return j;
   let k = j;
   while (k < s.length && k - j < 6 && isHexDigit(s[k])) k++;
-  if (k > j) return k < s.length && isSpace(s[k]) ? k + 1 : k;
+  if (k > j) {
+    if (k >= s.length || !isSpace(s[k])) return k;
+    return s[k] === "\r" && s[k + 1] === "\n" ? k + 2 : k + 1;
+  }
   return j + 1;
 }
 
@@ -141,9 +167,15 @@ function readEscape(s: string, i: number): [string, number] {
   const hex = /^[0-9a-fA-F]{1,6}/.exec(s.slice(j));
   if (hex !== null) {
     const code = parseInt(hex[0], 16);
-    return [code === 0 || code > 0x10ffff ? "�" : String.fromCodePoint(code), skipEscape(s, i)];
+    // CSS Syntax 3 §4.3.7 answers U+FFFD for zero, for a number past the last code point, and
+    // for a surrogate: a surrogate is half a code point, not one a selector can name.
+    const bad = code === 0 || (code >= 0xd800 && code <= 0xdfff) || code > 0x10ffff;
+    return [bad ? "�" : String.fromCodePoint(code), skipEscape(s, i)];
   }
-  if (s[j] === "\n") return ["", j + 1];
+  // A backslash before a line break escapes nothing (§4.3.7 reads no code point after it), and
+  // §3.3 makes CRLF one line break, so a CRLF takes both its characters with it.
+  if (s[j] === "\n" || s[j] === "\f") return ["", j + 1];
+  if (s[j] === "\r") return ["", s[j + 1] === "\n" ? j + 2 : j + 1];
   return [s[j], j + 1];
 }
 
