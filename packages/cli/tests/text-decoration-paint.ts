@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { decodePng } from "./png.ts";
 
 const PAGE = `<!doctype html>
-<html><head><meta name="native-window" content="width=600, height=960"><style>
+<html><head><meta name="native-window" content="width=600, height=1100"><style>
 body { margin: 0; background: #ffffff; font: 16px/20px monospace; color: #000000; }
 .band { position: absolute; left: 10px; width: 560px; height: 40px; }
 .u { text-decoration: underline; }
@@ -36,6 +36,10 @@ body { margin: 0; background: #ffffff; font: 16px/20px monospace; color: #000000
 #shadow-order { top: 750px; height: 60px; }
 #shadow-dashed { top: 820px; height: 60px; }
 #shadow-wavy { top: 890px; height: 60px; }
+#shadow-split { top: 960px; }
+#shadow-whole { top: 1010px; }
+.split-shadow { margin-left: 30px; text-decoration: underline; text-decoration-thickness: 2px;
+  text-underline-offset: 2px; color: #000000; text-shadow: -19.2px 0 #ff0000; white-space: pre; }
 </style></head><body>
 <div class="band u" id="atomic-grid"><span style="display: inline-grid">xxxxxxxx</span></div>
 <div class="band u" id="atomic-control">xxxxxxxx</div>
@@ -57,6 +61,8 @@ body { margin: 0; background: #ffffff; font: 16px/20px monospace; color: #000000
 <div class="band" id="shadow-order"><span style="font-size: 24px; line-height: 24px; color: #00a000; text-decoration: underline; text-decoration-thickness: 6px; text-underline-offset: -12px; text-shadow: 0 30px #ff0000, 0 32px #0000ff; white-space: pre">MMMM      </span></div>
 <div class="band" id="shadow-dashed"><span style="text-decoration: underline dashed; text-decoration-thickness: 3px; text-shadow: 0 24px 4px #000000; white-space: pre">ll            </span></div>
 <div class="band" id="shadow-wavy"><span style="text-decoration: underline wavy; text-decoration-thickness: 2px; text-shadow: 0 24px 4px #000000; white-space: pre">ll            </span></div>
+<div class="band" id="shadow-split"><div class="split-shadow"><span>MMMM</span><span>MMMM</span></div></div>
+<div class="band" id="shadow-whole"><div class="split-shadow">MMMMMMMM</div></div>
 </body></html>`;
 
 let failed = 0;
@@ -299,6 +305,37 @@ for (const [name, y] of [["dashed", 820], ["wavy", 890]] as const) {
       `line row clear ${clearPixels(peakRow(line))}, shadow row clear ${clearPixels(peakRow(shadow))}`);
   }
 }
+
+/** Device pixels of one band that differ from the band `dy` CSS px below it. */
+function bandDiff(y: number, dy: number, x0 = 10, x1 = 200, height = 40): number {
+  let n = 0;
+  for (let row = dev(y); row < dev(y + height); row++) {
+    for (let col = dev(x0); col < dev(x1); col++) {
+      const a = at(col, row);
+      const b = at(col, row + dev(dy));
+      if (Math.abs(a[0] - b[0]) > 2 || Math.abs(a[1] - b[1]) > 2 || Math.abs(a[2] - b[2]) > 2) n++;
+    }
+  }
+  return n;
+}
+
+// A decorating box draws its line across every fragment of the run it decorates, and a shadow
+// layer holds the text and all its decorations together and sits below them (CSS Text Decoration 3
+// §4; §5.1 paints shadows, then the lines, then the text). So the shadow of the line goes down
+// across the whole line rather than fragment by fragment over the text already drawn: the second
+// box's shadow here reaches a clear two glyphs back, over the first box's glyphs, and those keep
+// the pixels they take in the same run written as one text node. The two bands are that twin pair.
+const splitGlyphRed = red(40, 960, 78, 1000);
+const wholeGlyphRed = red(40, 1010, 78, 1050);
+const shadowAhead = red(10, 960, 40, 1000);
+check("a decorated run's shadow reaches back past the run's start",
+  shadowAhead > 0, `${shadowAhead} red pixels over the space before the run`);
+check("a later fragment's shadow isn't painted over an earlier fragment's glyphs",
+  splitGlyphRed <= wholeGlyphRed + 20,
+  `split run ${splitGlyphRed} red pixels over the first box, single run ${wholeGlyphRed}`);
+const shadowSplit = bandDiff(960, 50);
+check("splitting a decorated run into two boxes leaves its shadow where it was",
+  shadowSplit <= 64, `${shadowSplit} pixels differ from the single run`);
 
 if (failed > 0) {
   console.error(`\n${failed} check${failed === 1 ? "" : "s"} failed`);
