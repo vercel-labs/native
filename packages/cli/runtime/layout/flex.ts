@@ -418,18 +418,27 @@ function maxMainWidth(c: Node, innerW: number, innerH: number): number {
   return Math.max(pads, max + (c.sv[P.P_BOX_SIZING] === P.BS_BORDER ? 0 : pads));
 }
 
-/** The same for a column item: max-height as a border-box height, an intrinsic keyword naming the
- *  height the item's content takes at the inline size that keyword names (CSS Sizing 3 §5.1). */
-function maxMainHeight(c: Node, innerW: number, innerH: number): number {
+/** The same for a column item: max-height as a border-box height. An intrinsic keyword names the
+ *  height the content takes at the cross size the item has in its line — the inline size it is
+ *  laid out at, `cross` — since the keyword names a block size and not an inline one
+ *  (CSS Sizing 3 §5.1, CSS Flexbox 9.2.3). */
+function maxMainHeight(c: Node, innerW: number, innerH: number, cross: number): number {
   const u = sizeUnit(c, P.P_MAX_HEIGHT);
   if (isIntrinsicSize(u)) {
-    const bh = intrinsicBlockH(c, u, innerW, innerH);
+    const bh = intrinsicBlockH(c, u, innerW, innerH, cross);
     return Number.isNaN(bh) ? Infinity : Math.max(padV(c, innerW), bh);
   }
   const max = len(c, P.P_MAX_HEIGHT, innerH);
   const pads = padV(c, innerW);
   if (Number.isNaN(max)) return Infinity;
   return Math.max(pads, max + (c.sv[P.P_BOX_SIZING] === P.BS_BORDER ? 0 : pads));
+}
+
+/** The inline size an item is laid out at within its line, which its content is measured at. A box
+ *  in a turned frame takes its inline size down the page instead, which this doesn't state, so it
+ *  keeps the size the keyword itself names. */
+function itemInlineSize(c: Node): number {
+  return c.inVtext === 0 ? c.w : NaN;
 }
 
 /** The items of a flex container, sorted by `order` and then by document order. */
@@ -829,9 +838,12 @@ export function layoutFlexColumn(el: Node, innerW: number, innerH: number, pl: n
     const fw = stretch ? clampW(c, avail, innerW) : wrap ? fitCross : aspectRatio(c) > 0 && c.su[P.P_WIDTH] === P.U_AUTO ? cross : NaN;
     const specMin = len(c, P.P_MIN_HEIGHT, innerH);
     if (isIntrinsicSize(c.su[P.P_MIN_HEIGHT])) {
-      // A min-content (or max-content, fit-content) minimum in the block axis is the height the
-      // content takes at the inline size the keyword names, and beats a smaller maximum.
-      minH.push(Math.max(0, fitHeight(c, 0, innerW, innerH)));
+      // A min-content (or max-content, fit-content) minimum in the block axis is the border-box
+      // height the content takes at the cross size the item is laid out at, and beats a smaller
+      // maximum. The item is laid out at that size first, so the height is measured where its
+      // content wraps (CSS Sizing 3 §5.1, CSS Flexbox 9.2.3).
+      layoutBox(c, innerW, NaN, fw, NaN, !stretch && !wrap, true);
+      minH.push(Math.max(0, fitHeight(c, 0, innerW, innerH, itemInlineSize(c))));
     } else if (c.su[P.P_MIN_HEIGHT] !== P.U_AUTO && !Number.isNaN(specMin)) {
       minH.push(Math.max(0, specMin + (c.sv[P.P_BOX_SIZING] === P.BS_BORDER ? 0 : padV(c, innerW))));
     } else if (isScrollContainer(c, mainAxis)) {
@@ -882,7 +894,7 @@ export function layoutFlexColumn(el: Node, innerW: number, innerH: number, pl: n
   // A line breaks on the hypothetical main sizes: the base sizes held inside min/max-height.
   const hypo: number[] = [];
   for (let i = 0; i < items.length; i++) {
-    hypo.push(Math.max(minH[i], Math.min(bases[i], maxMainHeight(items[i], innerW, innerH))));
+    hypo.push(Math.max(minH[i], Math.min(bases[i], maxMainHeight(items[i], innerW, innerH, itemInlineSize(items[i])))));
   }
   const lines = flexLinesV(items, hypo, gap, Number.isNaN(innerH) ? 0 : innerH, wrap, innerW);
 
@@ -897,7 +909,7 @@ export function layoutFlexColumn(el: Node, innerW: number, innerH: number, pl: n
       used += bases[i] + marginV(items[i], innerW);
       lb.push(bases[i]);
       lmins.push(minH[i]);
-      lmaxes.push(maxMainHeight(items[i], innerW, innerH));
+      lmaxes.push(maxMainHeight(items[i], innerW, innerH, itemInlineSize(items[i])));
       li.push(items[i]);
     }
     const sizes = Number.isNaN(innerH) ? lb : resolveFlexible(li, lb, innerH - used, lmins, lmaxes, lineGrows(items, ln, hypo, gap, innerH, false, innerW));

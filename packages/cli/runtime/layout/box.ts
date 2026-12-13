@@ -24,10 +24,13 @@ import { frameTimes } from "../frame-times.ts";
 
 /**
  * The border-box block size an intrinsic keyword names: the content's height with the box laid out
- * at the inline size the same keyword names (CSS Sizing 3). A box that is already being measured
- * for its own height doesn't measure again; that height comes back as unknown.
+ * at the inline size it is taking. The keyword names a block size, so the inline size is not its
+ * to choose: `inlineSize` is that border-box inline size, and without one the box is measured at
+ * the inline size the keyword itself names, which is what a box asks for when the keyword sizes it
+ * across the lines as well (CSS Sizing 3 §5.1, CSS Flexbox 9.2.3). A box that is already being
+ * measured for its own height doesn't measure again; that height comes back as unknown.
  */
-export function intrinsicBlockH(el: Node, u: number, cbW: number, cbH: number): number {
+export function intrinsicBlockH(el: Node, u: number, cbW: number, cbH: number, inlineSize: number = NaN): number {
   // A replaced box's block size at a definite inline size is that size through its ratio: the
   // image's own proportions decide it, not the size its content would take.
   if (isReplaced(el)) {
@@ -35,20 +38,40 @@ export function intrinsicBlockH(el: Node, u: number, cbW: number, cbH: number): 
     if (!Number.isNaN(w) && aspectRatio(el) > 0) return aspectH(el, clampW(el, w, cbW), cbW);
   }
   if (el.measuringH) return NaN;
+  // The measurement lays the box out for its content alone, with no height of its own. The box is
+  // put back afterwards: a percentage height inside a box that has one resolves against it, and a
+  // measurement must not leave the box, and everything it holds, sized for a measurement.
+  const keepW = el.w;
+  const keepH = el.h;
   el.measuringH = true;
-  let out = measuredBlockH(el, u, cbW, cbH);
+  let out = measuredBlockH(el, u, cbW, cbH, inlineSize);
   if (u === P.U_FIT_CONTENT) {
-    const max = measuredBlockH(el, P.U_MAX_CONTENT, cbW, cbH);
-    const min = measuredBlockH(el, P.U_MIN_CONTENT, cbW, cbH);
+    const max = measuredBlockH(el, P.U_MAX_CONTENT, cbW, cbH, inlineSize);
+    const min = measuredBlockH(el, P.U_MIN_CONTENT, cbW, cbH, inlineSize);
     // The block axis has no space of its own to fit into unless the containing block gives it one.
     const avail = Number.isNaN(cbH) ? max : cbH - marginV(el, cbW);
     out = Math.min(max, Math.max(min, avail));
   }
+  // Still counting as measured, so a layout that asks this box for its intrinsic height again is
+  // given none rather than measuring it a second time.
+  restoreHeight(el, cbW, cbH, keepW, keepH);
   el.measuringH = false;
   return out;
 }
 
-/** Lays the box out at the inline size `u` names and returns the border-box height it takes. */
+/**
+ * Puts a box back the way it was laid out before an intrinsic block size was measured from it. A
+ * box with a height of its own takes that height again, so a percentage inside it resolves against
+ * its specified height rather than against none; without one it takes the height it had, and with
+ * neither it is laid out for its content, as a box whose height is `auto` is.
+ */
+function restoreHeight(el: Node, cbW: number, cbH: number, keepW: number, keepH: number): void {
+  const own = specH(el, cbW, cbH);
+  const h = Number.isNaN(own) ? keepH : own;
+  if (!Number.isNaN(h)) layoutBox(el, cbW, cbH, keepW, h, false);
+  else if (el.w !== keepW || el.h !== keepH) layoutBox(el, cbW, cbH, keepW, NaN, false, true);
+}
+
 /** The number of rows a textarea's box is tall, from its rows attribute (2 by default). */
 function rowsOf(el: Node): number {
   const raw = (el as Element).getAttribute("rows");
@@ -57,17 +80,16 @@ function rowsOf(el: Node): number {
   return Number.isFinite(n) && n > 0 ? n : 2;
 }
 
-function measuredBlockH(el: Node, u: number, cbW: number, cbH: number): number {
-  const w = intrinsicBoxW(el, u, cbW);
-  // The box is laid out at the inline size the keyword names to measure its block size. The
-  // layout that asked for the measurement had laid it out at the inline size it is taking, so the
-  // box is put back that way before the measured height goes back to the caller: a text block
-  // stretched to its line's width must not come out as wide as its longest word.
-  const keep = el.w;
+/**
+ * Lays the box out at the inline size the keyword applies at and returns the border-box height it
+ * takes. That size is the one the caller states for the box; without one it is the inline size the
+ * keyword itself names, so a text block stretched to its line's width is measured at that width
+ * rather than coming out as wide as its longest word.
+ */
+function measuredBlockH(el: Node, u: number, cbW: number, cbH: number, inlineSize: number): number {
+  const w = Number.isNaN(inlineSize) ? intrinsicBoxW(el, u, cbW) : inlineSize;
   layoutBox(el, cbW, cbH, Number.isNaN(w) ? NaN : w, NaN, false, true);
-  const h = el.h;
-  if (!Number.isNaN(keep) && keep !== el.w) layoutBox(el, cbW, cbH, keep, NaN, false, true);
-  return h;
+  return el.h;
 }
 
 /**
@@ -98,20 +120,21 @@ export function verticalContentWidth(el: Node, cbW: number, cbH: number, ownH: n
 }
 
 /**
- * Clamps a border-box height, resolving min-height and max-height keywords too: each names the
- * block size the box takes at the inline size it names.
+ * Clamps a border-box height, resolving min-height and max-height keywords too: each names a
+ * border-box block size, the height the box takes at the inline size `inlineSize` states. Those
+ * keyword sizes are border-box already, so they are compared with the border-box height they were
+ * given, without the padding added to it a second time (CSS Sizing 3 §5.1).
  */
-export function fitHeight(el: Node, h: number, cbW: number, cbH: number): number {
-  const adj = el.sv[P.P_BOX_SIZING] === P.BS_BORDER ? 0 : padV(el, cbW);
+export function fitHeight(el: Node, h: number, cbW: number, cbH: number, inlineSize: number = NaN): number {
   const uMax = el.su[P.P_MAX_HEIGHT];
   const uMin = el.su[P.P_MIN_HEIGHT];
-  const max = isIntrinsicSize(uMax) ? intrinsicBlockH(el, uMax, cbW, cbH) : NaN;
-  const min = isIntrinsicSize(uMin) ? intrinsicBlockH(el, uMin, cbW, cbH) : NaN;
-  if (!Number.isNaN(max) && h > max + adj) h = max + adj;
+  const max = isIntrinsicSize(uMax) ? intrinsicBlockH(el, uMax, cbW, cbH, inlineSize) : NaN;
+  const min = isIntrinsicSize(uMin) ? intrinsicBlockH(el, uMin, cbW, cbH, inlineSize) : NaN;
+  if (!Number.isNaN(max) && h > max) h = max;
   h = clampH(el, h, cbW, cbH);
   // An intrinsic minimum is applied after the clamp, so a minimum bigger than the maximum wins,
   // as it does for any other size (CSS Sizing 3 §5.2).
-  if (!Number.isNaN(min) && h < min + adj) h = min + adj;
+  if (!Number.isNaN(min) && h < min) h = min;
   return h;
 }
 
@@ -390,17 +413,19 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
     // In the block axis an intrinsic sizing keyword behaves as `auto` when a preferred aspect
     // ratio decides the height from the width.
     if (isIntrinsicSize(u) && !(aspectRatio(el) > 0)) {
-      const measured = intrinsicBlockH(el, u, cbW, cbH);
+      // An intrinsic height in the block axis is measured at the inline size the box takes: the
+      // keyword names a block size, not an inline one, so the text wraps where the box will.
+      const measured = intrinsicBlockH(el, u, cbW, cbH, w);
       if (Number.isNaN(measured)) h = NaN;
-      else h = fitHeight(el, measured, cbW, cbH);
+      else h = fitHeight(el, measured, cbW, cbH, w);
     } else {
       const spec = specH(el, cbW, cbH);
-      if (!Number.isNaN(spec)) h = fitHeight(el, spec, cbW, cbH);
+      if (!Number.isNaN(spec)) h = fitHeight(el, spec, cbW, cbH, w);
       // A preferred aspect ratio decides an auto height from the width, and the content's own
       // height doesn't take part. Its height is still a definite size for the content to resolve
       // percentages against, and an in-flow block box can grow past it.
       else if (aspectRatio(el) > 0) {
-        const ratioH = fitHeight(el, aspectH(el, w, cbW), cbW, cbH);
+        const ratioH = fitHeight(el, aspectH(el, w, cbW), cbW, cbH, w);
         ratioFloorH = ratioH;
         if (el.sv[P.P_ASPECT_RATIO_AUTO] !== 1) h = ratioH;
       }
@@ -633,7 +658,7 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
     // A table's height can't shrink below the rows it holds, `max-height` included: a table is
     // as tall as its content even when it is capped.
     if (autoHeight === true) h = auto;
-    else h = isTableDisplay(display(el)) ? Math.max(auto, fitHeight(el, auto, cbW, cbH)) : fitHeight(el, auto, cbW, cbH);
+    else h = isTableDisplay(display(el)) ? Math.max(auto, fitHeight(el, auto, cbW, cbH, w)) : fitHeight(el, auto, cbW, cbH, w);
     if (!Number.isNaN(ratioFloorH) && h < ratioFloorH) h = ratioFloorH;
     // A max-height that caps a row flex container makes its height definite: lay its items out
     // again against the cap, so stretched items and the percentage heights inside them resolve
@@ -661,7 +686,7 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
       if (again !== contentH) {
         contentH = again;
         const auto2 = contentH + padV(el, cbW);
-        h = isTableDisplay(display(el)) ? Math.max(auto2, fitHeight(el, auto2, cbW, cbH)) : fitHeight(el, auto2, cbW, cbH);
+        h = isTableDisplay(display(el)) ? Math.max(auto2, fitHeight(el, auto2, cbW, cbH, w)) : fitHeight(el, auto2, cbW, cbH, w);
         if (!Number.isNaN(ratioFloorH) && h < ratioFloorH) h = ratioFloorH;
       }
     }
@@ -672,7 +697,7 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
   else if (!Number.isNaN(ratioFloorH) && growsWithRatioContent(el)) {
     // A definite max-height still wins over that minimum.
     const grown = Math.max(h, contentH + padV(el, cbW));
-    h = autoHeight === true ? grown : fitHeight(el, grown, cbW, cbH);
+    h = autoHeight === true ? grown : fitHeight(el, grown, cbW, cbH, w);
     // The grown height is the one the grid lays its tracks out in, so align-content and the
     // flexible rows see it: lay them out again against it.
     if (isLanesContainer(el)) contentH = layoutGridLanes(el, innerW, Math.max(0, h - padV(el, cbW)), pl, pt);

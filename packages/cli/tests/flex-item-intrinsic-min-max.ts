@@ -10,11 +10,18 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
+// Text long enough to wrap into several lines in a 120px column and to stay on one line at its
+// max-content width, so the height alone tells the two apart.
+const TEXT = "intrinsic flex sizing measures the block size the content takes across every line it " +
+  "makes at the inline size the item is given, not at the width the keyword alone would name";
+
 const PAGE = `<!doctype html>
 <html><head><meta name="native-window" content="width=800, height=600"><style>
 body { margin: 0; }
+p { margin: 0; }
 .row { display: flex; align-items: flex-start; }
 .col { display: flex; flex-direction: column; align-items: flex-start; }
+.col-fill { display: flex; flex-direction: column; }
 .content { width: 100px; height: 100px; }
 /* Only the main axis scrolls here: 100px of content is wider than the line, and the item's
    automatic minimum is zero, so it shrinks to nothing. */
@@ -55,6 +62,31 @@ body { margin: 0; }
 <div class="col" style="width: 300px; height: 200px">
   <div id="fitC" style="width: fit-content"><div class="content"></div></div>
 </div>
+<!-- A narrow column: max-height: max-content names the height the paragraph takes wrapped at the
+     width it is given, which is the height the same paragraph takes with no cap at all. The
+     capped item sets its automatic minimum aside, so the cap is what decides its height. -->
+<div class="col-fill" style="width: 120px">
+  <p id="paraCap" style="min-height: 0; max-height: max-content">${TEXT}</p>
+  <p id="paraAuto">${TEXT}</p>
+</div>
+<!-- The same paragraph where it fits on one line: the height it takes unwrapped. -->
+<div class="col-fill" style="width: 2000px">
+  <p id="paraWide">${TEXT}</p>
+</div>
+<!-- The item's own 100px height is what a percentage inside it resolves against, however the
+     intrinsic max-height that caps it is measured. -->
+<div class="col-fill" style="width: 200px">
+  <div id="pctItem" style="height: 100px; max-height: max-content">
+    <div style="height: 60px"></div>
+    <div id="pctChild" style="height: 50%"></div>
+  </div>
+</div>
+<!-- A min-content minimum is a border-box height: the padding counts once, whether box-sizing
+     puts it inside the 50px of content or around it. -->
+<div class="col-fill" style="width: 200px">
+  <div id="padContent" style="padding: 10px; min-height: min-content; flex: 0 0 0"><div style="height: 50px"></div></div>
+  <div id="padBorder" style="box-sizing: border-box; padding: 10px; min-height: min-content; flex: 0 0 0"><div style="height: 50px"></div></div>
+</div>
 <script src="app.ts"></script>
 </body></html>`;
 
@@ -63,7 +95,8 @@ function size(id: string): string {
   const r = (document.getElementById(id) as HTMLElement).getBoundingClientRect();
   return Math.round(r.width) + "x" + Math.round(r.height);
 }
-for (const id of ["rowX", "rowY", "colY", "colX", "minW", "maxW", "maxH", "fitWith", "fitC"]) {
+for (const id of ["rowX", "rowY", "colY", "colX", "minW", "maxW", "maxH", "fitWith", "fitC",
+  "paraCap", "paraAuto", "paraWide", "pctItem", "pctChild", "padContent", "padBorder"]) {
   console.log(id + " " + size(id));
 }
 `;
@@ -105,6 +138,22 @@ check("max-width: min-content caps a wider flex basis", got("maxW") === "100x100
 check("max-height: min-content caps a taller flex basis", got("maxH") === "100x100", got("maxH"));
 check("a stretched item is measured at its max-width, not the line's", got("fitWith") === "100x100", got("fitWith"));
 check("width: fit-content keeps a column item at its content width", got("fitC") === "100x100", got("fitC"));
+// An intrinsic block size is measured at the inline size the box is laid out at: `max-content` on
+// the block axis names the wrapped height at that width, not the height of one unwrapped line.
+const heightOf = (id: string): number => Number(got(id).split("x")[1]);
+check("max-height: max-content measures the wrapped paragraph at the item's width",
+  heightOf("paraCap") === heightOf("paraAuto"), `cap ${got("paraCap")}, auto ${got("paraAuto")}`);
+check("max-height: max-content keeps the wrapped paragraph taller than one line",
+  heightOf("paraCap") > heightOf("paraWide"), `cap ${got("paraCap")}, one line ${got("paraWide")}`);
+// Measuring the intrinsic cap must not leave a percentage height inside the item resolved against
+// no height: the item takes its own 100px while it is measured, and 60px once the cap applies, so
+// the 50% child is 30px rather than collapsing to the height of its content.
+check("an intrinsic max-height leaves a percentage height against the item's own height",
+  heightOf("pctChild") === 30, got("pctChild"));
+check("the intrinsic max-height caps the item at its content height", heightOf("pctItem") === 60, got("pctItem"));
+// The keyword names a border-box height, so the item's padding is counted once and not again.
+check("min-height: min-content counts a content-box padding once", heightOf("padContent") === 70, got("padContent"));
+check("min-height: min-content counts a border-box padding once", heightOf("padBorder") === 70, got("padBorder"));
 
 if (failed > 0) {
   console.log(`${failed} check(s) failed`);
