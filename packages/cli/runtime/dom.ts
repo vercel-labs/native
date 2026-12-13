@@ -7452,12 +7452,14 @@ export class FormData {
 }
 
 /**
- * Adds the entries `form` would submit: every successful control it owns, in document order — a
+ * Adds the entries `form` would submit: every successful control it owns, in tree order — a
  * named control that isn't disabled and isn't a button, a checked box or radio (its value, which
  * is "on" when it has none), a file field's files, a select's chosen options, a field's own value.
  */
 function collectFormEntries(form: HTMLFormElement, data: FormData): void {
-  for (const node of document.getElementsByTagName("*")) {
+  const all: Element[] = [];
+  collectTreeElements(form.getRootNode(), all);
+  for (const node of all) {
     if (!(node instanceof HTMLElement)) continue;
     if (formOwnerFor(node) !== form) continue;
     const name = node.getAttribute("name");
@@ -7636,12 +7638,24 @@ function collectListedElements(root: Node, out: HTMLElement[]): void {
   }
 }
 
-/** The form a control belongs to: the one its form attribute names, or the one around it. */
+/** Every element in `root`'s tree, the root itself when it is one, in tree order. */
+function collectTreeElements(root: Node, out: Element[]): void {
+  if (root.isElementNode && (root as Element).pseudoKind === P.PE_NONE) out.push(root as Element);
+  collectElements(root, out);
+}
+
+/**
+ * The form a control belongs to, as HTML's form owner is worked out (HTML §4.10.18.3): the form
+ * a form attribute names in the control's own tree while the control is in a document, or the
+ * nearest form around it. A form attribute that is empty, or names no form in that tree, leaves
+ * the control with no owner, and the form around it is not used in its place.
+ */
 function formOwnerFor(el: HTMLElement): HTMLFormElement | null {
   const id = el.getAttribute("form");
-  if (id !== null && id !== "") {
-    const found = document.getElementById(id);
-    if (found !== null && found instanceof HTMLFormElement) return found;
+  if (id !== null && el.isConnected) {
+    // An ID is never empty, so an empty form attribute names nothing.
+    const found = id === "" ? null : findById(el.getRootNode(), id);
+    return found instanceof HTMLFormElement ? found : null;
   }
   let p = el.parentNode;
   while (p !== null) {
@@ -7649,6 +7663,24 @@ function formOwnerFor(el: HTMLElement): HTMLFormElement | null {
     p = p.parentNode;
   }
   return null;
+}
+
+/**
+ * The listed elements `form` owns, in tree order, as its elements collection lists them
+ * (HTML §4.10.3): the controls anywhere in the form's tree whose form owner is the form, less
+ * image buttons, which that collection has never held.
+ */
+function listedElementsOfForm(form: HTMLFormElement): HTMLElement[] {
+  const out: HTMLElement[] = [];
+  const all: Element[] = [];
+  collectTreeElements(form.getRootNode(), all);
+  for (const e of all) {
+    if (!isListedElement(e)) continue;
+    if (e instanceof HTMLInputElement && e.type.toLowerCase() === "image") continue;
+    if (formOwnerFor(e as HTMLElement) !== form) continue;
+    out.push(e as HTMLElement);
+  }
+  return out;
 }
 
 /** The labels that name `el`: the ones around it, and the ones whose for= gives its id. */
@@ -8134,6 +8166,10 @@ export class HTMLObjectElement extends HTMLElement {
     super();
     this.initEl("object", id, text, rules, states, inline);
   }
+  /** The form the object belongs to, as a listed form-associated element. */
+  get form(): HTMLFormElement | null {
+    return formOwnerFor(this);
+  }
 }
 
 export class HTMLParamElement extends HTMLElement {
@@ -8245,11 +8281,13 @@ export class HTMLFormElement extends HTMLElement {
     super();
     this.initEl("form", id, text, rules, states, inline);
   }
-  /** The controls the form holds, in document order. */
+  /**
+   * The controls the form owns, in tree order: its descendants, and the controls anywhere else in
+   * its tree whose form attribute names it. A form's own controls inside a nested form belong to
+   * that form instead, and an image button is listed but never in this collection.
+   */
   get elements(): HTMLElement[] {
-    const out: HTMLElement[] = [];
-    collectListedElements(this, out);
-    return out;
+    return listedElementsOfForm(this);
   }
   get length(): number {
     return this.elements.length;
@@ -8390,7 +8428,7 @@ function radioGroup(el: HTMLInputElement, out: HTMLInputElement[]): void {
     return;
   }
   const all: Element[] = [];
-  collectElements(document.documentElement, all);
+  collectTreeElements(el.getRootNode(), all);
   const owner = formOwnerFor(el);
   for (const e of all) {
     if (!(e instanceof HTMLInputElement) || controlKind(e.type) !== CONTROL_RADIO) continue;
