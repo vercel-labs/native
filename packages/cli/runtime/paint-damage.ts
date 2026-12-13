@@ -319,13 +319,17 @@ function addFollowingSiblingDamage(node: Node, rects: number[][]): void {
   let parent: Node | null = node.parentElement;
   while (parent !== null) {
     if (hasFollowingInFlow(parent, child)) {
-      // Boxes after this one move only when its own ink moved them: a box whose subtree ink is
-      // where the last full paint left it cannot have pushed anything, however its content
-      // moved inside it (a button moving across a sticky header's row, say).
-      const before = lastInk.get(child);
-      const now = child === node ? null : subtreeInk(child);
-      if (before !== undefined && before !== null && now !== null &&
-        before[0] === now[0] && before[1] === now[1] && before[2] === now[2] && before[3] === now[3]) return;
+      // Boxes after this one move only when the box this one sits in has itself moved or resized:
+      // a box still painting where the last full paint left it cannot have pushed anything,
+      // however its content moved inside it (a button crossing a sticky header's row, say). The
+      // subtree ink is cached from that paint and cannot tell; this reads the box's own place now
+      // and compares it with what the paint recorded, which is also how a change nested inside a
+      // box that grew is seen (the change is its child's, the box is not the marked node).
+      if (child !== node && child.nodeType === 1) {
+        const before = lastOwn.get(child);
+        const now = ownInkBox(child);
+        if (before !== undefined && now !== null && sameBounds(before, now)) return;
+      }
       const box = paintBoundsOf(parent);
       if (box !== null) rects.push(box);
       return;
@@ -522,6 +526,9 @@ export function endDamageFrame(): void {
 // change, since nothing inside it was marked.
 
 let inkCache = new Map<Node, number[] | null>();
+/** Each box's own bounds as the last full paint recorded them, or the map being filled now. */
+let lastOwn = new Map<Node, number[]>();
+let recordingOwn: Map<Node, number[]> | null = null;
 
 /** The page box a node's own painting can reach, without its children. */
 function ownInk(el: Node, x: number, y: number, w: number, h: number): number[] {
@@ -546,6 +553,25 @@ function ownInk(el: Node, x: number, y: number, w: number, h: number): number[] 
   return [x - grow, y - grow, w + 2 * grow, h + 2 * grow];
 }
 
+/** A box's own bounds alone, or null when it draws no box of its own (a text run paints inside
+ *  its parent's). Unlike subtreeInk this reads the layout as it stands, never a paint's cache. */
+function ownInkBox(el: Node): number[] | null {
+  if (!(el instanceof Element) || display(el) === P.D_NONE) return null;
+  if (hasTransform(el)) {
+    const p = absolutePosition(el);
+    const quad = pageQuad(el, p[0], p[1]);
+    if (quad !== null) {
+      const x = Math.min(quad[0], quad[2], quad[4], quad[6]);
+      const y = Math.min(quad[1], quad[3], quad[5], quad[7]);
+      return ownInk(el, x, y, Math.max(quad[0], quad[2], quad[4], quad[6]) - x,
+        Math.max(quad[1], quad[3], quad[5], quad[7]) - y);
+    }
+    return ownInk(el, p[0], p[1], el.w, el.h);
+  }
+  const p = absolutePosition(el);
+  return ownInk(el, p[0], p[1], el.w, el.h);
+}
+
 /**
  * The region a box's subtree can paint, from the layout tree: a transformed box contributes its
  * projected quad, everything else its own box grown for shadows and outlines, unioned with its
@@ -555,24 +581,12 @@ export function subtreeInk(el: Node): number[] | null {
   const cached = inkCache.get(el);
   if (cached !== undefined) return cached;
   if (el instanceof Element && elementBackdropFilter(el).length > 0) pageBackdrop = true;
-  let box: number[] | null = null;
-  if (el instanceof Element && display(el) !== P.D_NONE) {
-    if (hasTransform(el)) {
-      const p = absolutePosition(el);
-      const quad = pageQuad(el, p[0], p[1]);
-      if (quad !== null) {
-        const x = Math.min(quad[0], quad[2], quad[4], quad[6]);
-        const y = Math.min(quad[1], quad[3], quad[5], quad[7]);
-        box = ownInk(el, x, y, Math.max(quad[0], quad[2], quad[4], quad[6]) - x,
-          Math.max(quad[1], quad[3], quad[5], quad[7]) - y);
-      } else {
-        box = ownInk(el, p[0], p[1], el.w, el.h);
-      }
-    } else {
-      const p = absolutePosition(el);
-      box = ownInk(el, p[0], p[1], el.w, el.h);
-    }
-  }
+  const own = ownInkBox(el);
+  let box: number[] | null = own;
+  // What the last full paint saw of every box's own place, kept for the walk a change makes up
+  // from the box it was made in (see addFollowingSiblingDamage): the subtree ink is cached from
+  // that paint and cannot answer what the box looks like now.
+  if (own !== null && recordingOwn !== null) recordingOwn.set(el, own);
   const kids = el.kids;
   for (let i = 0; i < kids.length; i++) {
     const k = kids[i];
@@ -622,7 +636,10 @@ export function recordFullInk(root: Node): void {
   // The reuse record is this frame's, made by computeDamage: the damage verification paints its
   // reference frame between computing the damage and painting it.
   beginInk();
+  recordingOwn = new Map<Node, number[]>();
   subtreeInk(root);
+  lastOwn = recordingOwn;
+  recordingOwn = null;
   lastInk = inkCache;
   lastInkPrimed = true;
 }
