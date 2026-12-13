@@ -24,6 +24,8 @@ import type { Radii } from "./radius.ts";
 import { clipRect, hasClipPath, pushClipPath, pushClipRect } from "./clip.ts";
 import { hasMask, pushMask } from "./mask.ts";
 import { hostFocusRingColor, hostBackingScale } from "./host.ts";
+import { autoThickness, autoUnderlineOffset, collectDecorationText, fragmentsByLine } from "./decoration-metrics.ts";
+import type { DecoText } from "./decoration-metrics.ts";
 import { hostPaintIndex, hostPaintReplay } from "./host.ts";
 import { retained, noteSpecial, beginFullPaint, endFullPaint, damagedPaint, referencePaint } from "./retained.ts";
 import { systemColorValue } from "./system-colors.ts";
@@ -1312,57 +1314,21 @@ function eachDecoratingBox(style: Node, visit: (e: Node) => void): void {
   }
 }
 
-/** The automatic underline offset for a font size: just below the baseline, clear of descenders. */
-function autoUnderlineOffset(size: number): number {
-  return Math.max(1, size * 0.09);
-}
-
 /**
- * The automatic thickness for a font size: 1/16 em. CSS Text Decoration 4 §2.4.1 leaves it to the
- * UA and asks it to use the font's own preferred width where the font names one.
+ * Each decorating box's decorated text on one line of a block, keyed by the decorating box, from
+ * that line's own fragments: `frags` is the line's bucket from fragmentsByLine, so a block's lines
+ * together measure each fragment once.
  */
-function autoThickness(size: number): number {
-  return size / 16;
-}
-
-/**
- * The text one decorating box decorates on a line, as its decorations need it: the runs' ideal
- * offsets and automatic thicknesses summed for an average, and the highest edge among them. CSS
- * Text Decoration 4 §2.5 works a line's position and thickness out from all the text the
- * decorating box decorates on that line, so a paragraph in a smaller font inside a larger block
- * takes the paragraph's underline, not the block's.
- */
-interface DecoText {
-  n: number;
-  offset: number;
-  thickness: number;
-  ascent: number;
-}
-
-/** Each decorating box's decorated text on one line of a block, keyed by the decorating box. */
-function lineDecorationText(el: Node, line: number): Map<Node, DecoText> {
-  const out = new Map<Node, DecoText>();
-  for (let i = 0; i < el.fragKind.length; i++) {
-    if (el.fragLine[i] !== line || el.fragKind[i] !== FRAG_TEXT) continue;
+function lineDecorationText(el: Node, frags: readonly number[]): Map<Node, DecoText> {
+  return collectDecorationText(frags, (i) => {
+    if (el.fragKind[i] !== FRAG_TEXT) return null;
     const s = el.fragStyle[i];
     const size = s.sv[P.P_FONT_SIZE];
     // A hidden run paints nothing, and a zero font size draws no line; both are left out of the
     // text the line's decorations are measured from, as browsers leave them out of layout.
-    if (s.sv[P.P_VISIBILITY] !== P.VIS_VISIBLE || !(size > 0)) continue;
-    const ascent = fontMetrics(s)[0];
-    eachDecoratingBox(s, (box) => {
-      const t = out.get(box);
-      if (t === undefined) {
-        out.set(box, { n: 1, offset: autoUnderlineOffset(size), thickness: autoThickness(size), ascent });
-        return;
-      }
-      t.n++;
-      t.offset += autoUnderlineOffset(size);
-      t.thickness += autoThickness(size);
-      if (ascent > t.ascent) t.ascent = ascent;
-    });
-  }
-  return out;
+    if (s.sv[P.P_VISIBILITY] !== P.VIS_VISIBLE || !(size > 0)) return null;
+    return { size, ascent: fontMetrics(s)[0] };
+  }, (i, visit) => eachDecoratingBox(el.fragStyle[i], visit));
 }
 
 /**
@@ -1449,21 +1415,27 @@ function decorationLines(run: Node, box: Node, baseline: number, opacity: number
 }
 
 /** Which of a decoration's lines a paint pass draws, in the order CSS Text Decoration 3 §5.1
- *  layers them: shadows, then the lines under the text, then the line through it. */
-const DECO_SHADOW = 0;
+ *  layers them: the lines under the text, then the line through it. Their shadows are painted
+ *  with the text's own, as one shadow per layer (see paintTextShadows). */
 const DECO_UNDER = 1;
 const DECO_OVER = 2;
 
+/** One decoration line laid over a run, between its two ends after the inset. */
+interface DecoSegment {
+  x0: number;
+  x1: number;
+  line: DecoLine;
+}
+
 /**
- * Draws the decorations of one run of text, layer by layer: each element from the run's own up
- * that declared a decoration draws its lines in its own colour, style and thickness, until a box
- * that stops the propagation. `pass` picks the layer — the text shadows a run casts of its
- * decorations, the underlines and overlines under its text, or the line-throughs over it — and
- * `text` hands over the line's averages for the decorations that measure themselves from it,
- * built only once a decoration asks for them.
+ * The decoration lines over one run of text: each element from the run's own up that declared a
+ * decoration draws its lines in its own colour, style and thickness, until a box that stops the
+ * propagation. `text` hands over the line's averages for the decorations that measure themselves
+ * from it, built only once a decoration asks for them.
  */
-function decorate(style: Node, x: number, baseline: number, w: number, opacity: number,
-  pass: number, text: (() => Map<Node, DecoText>) | null): void {
+function decorationSegments(style: Node, x: number, baseline: number, w: number, opacity: number,
+  text: (() => Map<Node, DecoText>) | null): DecoSegment[] {
+  const out: DecoSegment[] = [];
   eachDecoratingBox(style, (box) => {
     const lines = decorationLines(style, box, baseline, opacity, text !== null ? text().get(box) ?? null : null);
     if (lines.length === 0) return;
@@ -1478,75 +1450,24 @@ function decorate(style: Node, x: number, baseline: number, w: number, opacity: 
       if (u === P.U_EXPR) return 0;
       return len(box, p, size);
     };
-    const insStart = insetOf(P.P_TEXT_DECORATION_INSET);
-    const insEnd = insetOf(P.P_TEXT_DECORATION_INSET_END);
-    const x0 = x + insStart;
-    const x1 = x + w - insEnd;
+    const x0 = x + insetOf(P.P_TEXT_DECORATION_INSET);
+    const x1 = x + w - insetOf(P.P_TEXT_DECORATION_INSET_END);
     if (!(x1 > x0)) return;
-    for (const line of lines) {
-      if (pass === DECO_SHADOW) {
-        paintLineShadows(style, x0, x1, line, opacity);
-        continue;
-      }
-      const through = (line.bit & P.TD_LINE_THROUGH) !== 0;
-      if (through !== (pass === DECO_OVER)) continue;
-      hostFillLine(x0, x1, line.y, line.thickness, line.color, line.kind);
-    }
+    for (const line of lines) out.push({ x0, x1, line });
   });
+  return out;
 }
 
 /**
- * The shadows a run's `text-shadow` casts of one decoration line: each layer shadows the text and
- * all its decorations together (CSS Text Decoration 3 §4), so the line is offset and blurred like
- * the glyphs. The written order puts the first shadow on top, so they are drawn in reverse.
+ * Draws one layer of a run's decorations: the underlines and overlines under its text, or the
+ * line-throughs over it.
  */
-function paintLineShadows(run: Node, x0: number, x1: number, line: DecoLine, opacity: number): void {
-  const list = textShadows(run);
-  for (let i = list.length - 1; i >= 0; i--) {
-    const sh = list[i];
-    const sc = withOpacity(sh.color < 0 ? run.sv[P.P_COLOR] : sh.color, opacity);
-    if (alpha(sc) === 0) continue;
-    paintLineShadow(x0, x1, line, sc, sh.dx, sh.dy, sh.blur);
+function paintDecorations(segments: DecoSegment[], pass: number): void {
+  for (const seg of segments) {
+    const through = (seg.line.bit & P.TD_LINE_THROUGH) !== 0;
+    if (through !== (pass === DECO_OVER)) continue;
+    hostFillLine(seg.x0, seg.x1, seg.line.y, seg.line.thickness, seg.line.color, seg.line.kind);
   }
-}
-
-/**
- * The shadow of one decoration line: the band moved by the shadow's offsets. With no blur it is
- * the line drawn again; a blurred one is a column of rows whose alpha follows the Gaussian across
- * the band's two edges, since the host draws a line as a flat band. A blur is a radius, and the
- * Gaussian behind a shadow has half of it as its deviation, as the host's text shadow has. A line
- * that is more than a solid band keeps its own style and takes the offsets alone: the rows below
- * would draw a solid band where the line is dotted or wavy.
- */
-function paintLineShadow(x0: number, x1: number, line: DecoLine, color: number,
-  dx: number, dy: number, blur: number): void {
-  if (blur <= 0 || line.kind !== P.TDS_SOLID) {
-    hostFillLine(x0 + dx, x1 + dx, line.y + dy, line.thickness, color, line.kind);
-    return;
-  }
-  const sigma = blur / 2;
-  const scale = hostBackingScale();
-  const step = 1 / scale;
-  const top = line.y + dy;
-  const bottom = top + line.thickness;
-  const first = Math.floor((top - 3 * sigma) * scale);
-  const last = Math.ceil((bottom + 3 * sigma) * scale);
-  for (let row = first; row < last; row++) {
-    const y = row / scale;
-    // The share of the row the blurred band covers: the normal's mass below the band's top edge,
-    // less the mass below its bottom edge.
-    const a = normalBelow((y + step / 2 - top) / sigma) - normalBelow((y + step / 2 - bottom) / sigma);
-    if (a <= 0.002) continue;
-    hostFillRect(x0 + dx, y, x1 - x0, step, 0, withOpacity(color, Math.min(1, a)));
-  }
-}
-
-/** The standard normal's share below `x`, to about a tenth of a percent: enough for a shadow edge. */
-function normalBelow(x: number): number {
-  const t = 1 / (1 + 0.2316419 * Math.abs(x));
-  const d = 0.3989422804014327 * Math.exp(-x * x / 2) *
-    t * (0.319381530 + t * (-0.356563782 + t * (1.781477937 + t * (-1.821255978 + t * 1.330274429))));
-  return x >= 0 ? 1 - d : d;
 }
 
 function inlineDepth(e: Node, container: Node): number {
@@ -1650,6 +1571,9 @@ function paintFragments(el: Node, x: number, y: number, opacity: number, bsign: 
   // fragment is painted; otherwise no fragment of its subtree changed, and only the damage test
   // decides.
   const pathBlock = dcull && onDamagePath(el);
+  // The block's fragments by line, for the decorations' line metrics: built once per block, on
+  // the first decorated run, so each line measures only its own fragments.
+  let byLine: number[][] | null = null;
   for (let line = 0; line < el.lineBaseline.length; line++) {
     let bandY = 0;
     let bandH = 0;
@@ -1711,7 +1635,14 @@ function paintFragments(el: Node, x: number, y: number, opacity: number, bsign: 
     // What each decorating box decorates on this line, which its lines' automatic position and
     // thickness are averaged over: gathered once per line, and only when a run has a decoration.
     let decoText: Map<Node, DecoText> | null = null;
-    const decoMetrics = (): Map<Node, DecoText> => (decoText ??= lineDecorationText(el, line));
+    const decoMetrics = (): Map<Node, DecoText> => {
+      if (decoText === null) {
+        // The block's fragments are bucketed by line once, the first time any line needs them.
+        byLine ??= fragmentsByLine(el.fragLine);
+        decoText = lineDecorationText(el, line < byLine.length ? byLine[line] : []);
+      }
+      return decoText;
+    };
     // ::first-line and ::first-letter style the first line's runs: their own colour and the
     // line's background, with the letter's own glyph. The boxes are carriers; layout still
     // measures with each run's own font.
@@ -1794,20 +1725,20 @@ function paintFragments(el: Node, x: number, y: number, opacity: number, bsign: 
       // viewport's: the scroll the container carries comes off before the test.
       if (dcull && !pathBlock && textShadows(s).length === 0 &&
         !damageTouches(tx - openScrollX - 2, top - openScrollY - 2, el.fragW[i] + 4, lh + 4)) continue;
-      paintTextShadows(s, text, tx, top, lh, color, sop, extraWord, extraLetter);
       // The run's decorations are painted in the order CSS Text Decoration 3 §5.1 layers them:
-      // their shadows first, then the lines under the text, and the line through it after the
-      // text, so only a line-through covers the glyph it crosses.
+      // the shadows of the text and its decorations first, then the lines under the text, and
+      // the line through it after the text, so only a line-through covers the glyph it crosses.
       const lineBase = blockBase(el.lineBaseline[el.fragLine[i]]);
-      if (textShadows(s).length > 0) decorate(s, tx, lineBase, el.fragW[i], sop, DECO_SHADOW, decoMetrics);
+      const deco = decorationSegments(s, tx, lineBase, el.fragW[i], sop, decoMetrics);
+      paintTextShadows(s, text, tx, top, lh, color, sop, extraWord, extraLetter, deco, el.fragW[i]);
       paintHighlightBackgrounds(s, s, text, tx, top, lh, start);
       if (part !== null) {
         paintSelectionPart(s, text, tx, top, lh, part, colors[0] >= 0 ? colors[0] : systemSelectionColor(s));
       }
-      decorate(s, tx, lineBase, el.fragW[i], sop, DECO_UNDER, decoMetrics);
+      paintDecorations(deco, DECO_UNDER);
       paintLineText(s, text, tx, top, lh, color, sop, letter, part,
         colors[1] >= 0 ? colors[1] : systemSelectionTextColor(s), start, extraWord, extraLetter, hang);
-      decorate(s, tx, lineBase, el.fragW[i], sop, DECO_OVER, decoMetrics);
+      paintDecorations(deco, DECO_OVER);
     }
     flush(n);
   }
@@ -2074,8 +2005,17 @@ function paintLineText(el: Node, text: string, tx: number, ty: number, lh: numbe
     start + n, extraWord, extraLetter, hang > n ? hang - n : 0);
 }
 
+/**
+ * The shadows of a run of text, and of the decoration lines over it. Each shadow in the list is
+ * one shadow of the text and all its decorations together (CSS Text Decoration 3 §4): the glyphs
+ * and the lines are drawn into one layer in the shadow's colour, offset, blurred as a whole, and
+ * composited once, so a translucent shadow doesn't darken where a glyph meets a line, and a
+ * dashed, dotted or wavy line is blurred like the glyphs. Shadows apply front to back, the first
+ * on top (CSS Text Decoration 3 §4), so the list is painted from its end. `deco` is the run's
+ * decoration lines and `w` its width; a run without decorations shadows its glyphs alone.
+ */
 function paintTextShadows(el: Node, text: string, x: number, y: number, lh: number, color: number,
-  opacity: number, extraWord = 0, extraLetter = 0): void {
+  opacity: number, extraWord = 0, extraLetter = 0, deco: DecoSegment[] = [], w = 0): void {
   const list = textShadows(el);
   if (list.length === 0) return;
   const size = el.sv[P.P_FONT_SIZE];
@@ -2089,9 +2029,62 @@ function paintTextShadows(el: Node, text: string, x: number, y: number, lh: numb
     // The marks are drawn with the text itself, once, in their own colour.
     const em = emphasisSpec(el);
     const emc = emphasisColor(el, opacity);
-    if (sh.blur <= 0) hostText(text, x + sh.dx, y + sh.dy, lh, size, weight, sc, letter, word, em, emc);
+    if (deco.length > 0) {
+      paintCompositeShadow(el, text, x, y, lh, w, size, weight, letter, word, em, emc, deco, sc, sh.dx, sh.dy, sh.blur);
+    } else if (sh.blur <= 0) hostText(text, x + sh.dx, y + sh.dy, lh, size, weight, sc, letter, word, em, emc);
     else hostTextShadow(text, x, y, lh, size, weight, color, sc, letter, word, sh.dx, sh.dy, sh.blur, em, emc);
   }
+}
+
+/**
+ * One shadow of a run's text and its decoration lines, as a single shadow. An opaque, unblurred
+ * shadow is the glyphs and lines drawn again, offset, in its colour: they cover each other the
+ * same either way. Otherwise they are drawn opaque into a layer of their own, which is blurred on
+ * both axes by the shadow's Gaussian (half the blur radius as its deviation: CSS Text Decoration 3
+ * §4 reads the blur as box-shadow's in CSS Backgrounds 3) and composited at the shadow colour's
+ * alpha, so the text and its lines make one silhouette with soft edges all round.
+ */
+function paintCompositeShadow(el: Node, text: string, x: number, y: number, lh: number, w: number,
+  size: number, weight: number, letter: number, word: number, em: number, emc: number,
+  deco: DecoSegment[], sc: number, dx: number, dy: number, blur: number): void {
+  const a = alpha(sc);
+  if (blur <= 0 && a === 255) {
+    hostText(text, x + dx, y + dy, lh, size, weight, sc, letter, word, em, emc);
+    for (const seg of deco) {
+      hostFillLine(seg.x0 + dx, seg.x1 + dx, seg.line.y + dy, seg.line.thickness, sc, seg.line.kind);
+    }
+    return;
+  }
+  const opaque = sc - a + 255;
+  // The layer's box: the run's line box and its lines, moved by the offsets and grown by the
+  // blur's reach (three deviations) and by room for glyphs and wavy lines past their boxes.
+  let left = x;
+  let right = x + w;
+  let top = y;
+  let bottom = y + lh;
+  for (const seg of deco) {
+    const wave = seg.line.thickness * 3;
+    if (seg.x0 < left) left = seg.x0;
+    if (seg.x1 > right) right = seg.x1;
+    if (seg.line.y - wave < top) top = seg.line.y - wave;
+    if (seg.line.y + seg.line.thickness + wave > bottom) bottom = seg.line.y + seg.line.thickness + wave;
+  }
+  const pad = (blur > 0 ? blur * 1.5 : 0) + size / 2 + 1;
+  const bx = left + dx - pad;
+  const by = top + dy - pad;
+  const bw = right - left + 2 * pad;
+  const bh = bottom - top + 2 * pad;
+  // The spec: the layer's alpha, a normal blend, then the filter chain (a blur, or nothing) and
+  // no backdrop chain (see filterSpec).
+  const spec = blur > 0
+    ? `${a / 255} 0 1 ${P.FK_BLUR} ${blur / 2} 0 0 0 0 0`
+    : `${a / 255} 0 0 0`;
+  hostEffectPush(el.serial, P.PK_EFFECT, bx, by, bw, bh, spec);
+  hostText(text, x + dx, y + dy, lh, size, weight, opaque, letter, word, em, emc);
+  for (const seg of deco) {
+    hostFillLine(seg.x0 + dx, seg.x1 + dx, seg.line.y + dy, seg.line.thickness, opaque, seg.line.kind);
+  }
+  hostEffectPop();
 }
 
 /** A positioned box (relative, absolute or fixed) is painted in the positioned layer. */
@@ -2955,17 +2948,18 @@ function paintInlineContent(el: Node, x: number, y: number, opacity: number, scr
       const extraLetter = el.lineExtraLetter[i] ?? 0;
       // A justified line's hanging separators take none of its extra spacing.
       const hang = extraWord !== 0 || extraLetter !== 0 ? trailingSeparators(el.lines[i]) : 0;
-      paintTextShadows(linePaint, el.lines[i], tx, ty, lineLH, lineColor, opacity, extraWord, extraLetter);
       // The box's own line is decorated in §5.1's layers, as a run's fragments are: the shadows
-      // of its decorations, the lines under the text, then the line through it after the text.
+      // of the text and its decorations, the lines under the text, then the line through it.
       const decoBase = ty + baselineOffset(el);
       let ownText: Map<Node, DecoText> | null = null;
       const decoMetrics = (): Map<Node, DecoText> => (ownText ??= ownLineDecorationText(el, linePaint));
-      if (textShadows(linePaint).length > 0) decorate(el, tx, decoBase, el.lineWidths[i], opacity, DECO_SHADOW, decoMetrics);
-      decorate(el, tx, decoBase, el.lineWidths[i], opacity, DECO_UNDER, decoMetrics);
+      const deco = decorationSegments(el, tx, decoBase, el.lineWidths[i], opacity, decoMetrics);
+      paintTextShadows(linePaint, el.lines[i], tx, ty, lineLH, lineColor, opacity, extraWord, extraLetter,
+        deco, el.lineWidths[i]);
+      paintDecorations(deco, DECO_UNDER);
       paintLineText(linePaint, el.lines[i], tx, ty, lineLH, lineColor, opacity,
         first ? firstLetter : null, part, colors[1], start, extraWord, extraLetter, hang);
-      decorate(el, tx, decoBase, el.lineWidths[i], opacity, DECO_OVER, decoMetrics);
+      paintDecorations(deco, DECO_OVER);
       // The marked text an input method is composing is underlined where it sits on the line.
       if (editing !== null && editing.composeStart >= 0 && editing.composeEnd > editing.composeStart) {
         const lineStart = lineStarts[i];

@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { decodePng } from "./png.ts";
 
 const PAGE = `<!doctype html>
-<html><head><meta name="native-window" content="width=600, height=720"><style>
+<html><head><meta name="native-window" content="width=600, height=960"><style>
 body { margin: 0; background: #ffffff; font: 16px/20px monospace; color: #000000; }
 .band { position: absolute; left: 10px; width: 560px; height: 40px; }
 .u { text-decoration: underline; }
@@ -32,6 +32,10 @@ body { margin: 0; background: #ffffff; font: 16px/20px monospace; color: #000000
 #order-under { top: 560px; }
 #order-through { top: 600px; }
 #shadow { top: 640px; }
+#shadow-translucent { top: 680px; height: 60px; }
+#shadow-order { top: 750px; height: 60px; }
+#shadow-dashed { top: 820px; height: 60px; }
+#shadow-wavy { top: 890px; height: 60px; }
 </style></head><body>
 <div class="band u" id="atomic-grid"><span style="display: inline-grid">xxxxxxxx</span></div>
 <div class="band u" id="atomic-control">xxxxxxxx</div>
@@ -49,6 +53,10 @@ body { margin: 0; background: #ffffff; font: 16px/20px monospace; color: #000000
 <div class="band" id="order-under"><span style="color: #ff0000; text-decoration: underline; text-decoration-color: #0000ff; text-decoration-thickness: 14px; text-underline-offset: -14px">MMMM</span></div>
 <div class="band" id="order-through"><span style="color: #0000ff; text-decoration: line-through; text-decoration-color: #ff0000; text-decoration-thickness: 6px">HHHH</span></div>
 <div class="band" id="shadow"><span style="text-decoration: underline; text-shadow: 8px 8px #000000; white-space: pre">ll            </span></div>
+<div class="band" id="shadow-translucent"><span style="font-size: 24px; line-height: 24px; color: #00a000; text-decoration: underline; text-decoration-thickness: 8px; text-underline-offset: -10px; text-shadow: 0 30px rgba(0, 0, 255, 0.5); white-space: pre">MMMM      </span></div>
+<div class="band" id="shadow-order"><span style="font-size: 24px; line-height: 24px; color: #00a000; text-decoration: underline; text-decoration-thickness: 6px; text-underline-offset: -12px; text-shadow: 0 30px #ff0000, 0 32px #0000ff; white-space: pre">MMMM      </span></div>
+<div class="band" id="shadow-dashed"><span style="text-decoration: underline dashed; text-decoration-thickness: 3px; text-shadow: 0 24px 4px #000000; white-space: pre">ll            </span></div>
+<div class="band" id="shadow-wavy"><span style="text-decoration: underline wavy; text-decoration-thickness: 2px; text-shadow: 0 24px 4px #000000; white-space: pre">ll            </span></div>
 </body></html>`;
 
 let failed = 0;
@@ -225,6 +233,72 @@ const shadowStep = Math.round(8 * scale);
 check("an underline casts the run's text shadow",
   shadowGroups.length >= 2 && Math.abs(shadowGroups[1].top - shadowGroups[0].top - shadowStep) <= 1,
   `${JSON.stringify(shadowGroups)}: a shadow ${shadowStep} rows below the line`);
+
+// Each shadow is one shadow of the text and its decorations together, composited once (CSS Text
+// Decoration 3 §4): a half-transparent shadow is the same colour where a glyph's shadow meets the
+// line's as where the line's is alone, not darker for being drawn twice.
+let minRed = 255;
+for (let row = dev(706); row < dev(740); row++) {
+  for (let col = dev(10); col < dev(200); col++) minRed = Math.min(minRed, at(col, row)[0]);
+}
+check("a translucent shadow of text and line is composited once",
+  minRed >= 110 && minRed <= 150, `darkest red channel ${minRed}, one half-blue layer is about 127`);
+
+// The first shadow in the list is on top (CSS Text Decoration 3 §4), and each holds the text and
+// its lines together: the red shadow's glyphs cover the blue shadow's line, rather than every
+// line shadow going over every glyph shadow. The rows where the blue line shows below the red one
+// over the trailing spaces are the blue shadow's alone; over the glyphs, the red glyphs show there.
+const blueOnly: number[] = [];
+for (let row = dev(774); row < dev(810); row++) {
+  const y0 = row / scale;
+  const y1 = (row + 1) / scale;
+  if (blue(80, y0, 150, y1) > 0 && red(80, y0, 150, y1) === 0) blueOnly.push(row);
+}
+const redOverBlue = blueOnly.reduce((sum, row) => sum + red(10, row / scale, 70, (row + 1) / scale), 0);
+check("shadows paint in list order, each with its own lines",
+  blueOnly.length > 0 && redOverBlue > 0, `blue-only rows ${JSON.stringify(blueOnly)}: red glyph pixels ${redOverBlue}`);
+
+/** The runs of rows a band's trailing spaces are inked on at all, as [first, last] device rows. */
+function inkRuns(y: number, height = 60): number[][] {
+  const out: number[][] = [];
+  for (let row = dev(y); row < dev(y + height); row++) {
+    if (cover(dev(40), dev(140), row) <= 0.01) continue;
+    const last = out[out.length - 1];
+    if (last !== undefined && last[1] === row - 1) last[1] = row;
+    else out.push([row, row]);
+  }
+  return out;
+}
+
+/** The pixels of a row over the trailing spaces that hold no ink at all. */
+function clearPixels(row: number): number {
+  let n = 0;
+  for (let col = dev(40); col < dev(140); col++) if (Math.min(...at(col, row).slice(0, 3)) >= 250) n++;
+  return n;
+}
+
+/** The row of a run that ink covers most. */
+function peakRow(run: number[]): number {
+  let best = run[0];
+  for (let row = run[0]; row <= run[1]; row++) if (cover(dev(40), dev(140), row) > cover(dev(40), dev(140), best)) best = row;
+  return best;
+}
+
+// A blurred shadow is blurred whatever the line's style: a dashed or wavy line's shadow spreads
+// above and below the line it copies, and the dashes' gaps fill in along the line.
+for (const [name, y] of [["dashed", 820], ["wavy", 890]] as const) {
+  const runs = inkRuns(y);
+  const line = runs[0];
+  const shadow = runs[runs.length - 1];
+  const tall = (r: number[] | undefined): number => (r === undefined ? 0 : r[1] - r[0] + 1);
+  check(`a blurred shadow of a ${name} line is soft above and below`,
+    runs.length >= 2 && tall(shadow) >= tall(line) + dev(4), `runs ${JSON.stringify(runs)}`);
+  if (name === "dashed" && runs.length >= 2) {
+    check("a blurred shadow of a dashed line fills the gaps between dashes",
+      clearPixels(peakRow(line)) > 0 && clearPixels(peakRow(shadow)) === 0,
+      `line row clear ${clearPixels(peakRow(line))}, shadow row clear ${clearPixels(peakRow(shadow))}`);
+  }
+}
 
 if (failed > 0) {
   console.error(`\n${failed} check${failed === 1 ? "" : "s"} failed`);
