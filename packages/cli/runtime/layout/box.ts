@@ -524,6 +524,12 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
   // before they are laid out (their margins decide where they go), so they are told now.
   for (const c of boxKids(el)) c.inVtext = vtext && !isOutOfFlow(c) ? 1 : 0;
 
+  // A block size that only min-height or max-height gave a flex container is not definite, so the
+  // items' percentages don't resolve against it and neither does a stretch through their ratios
+  // (CSS Flexbox 9.8, CSS 2.1 10.5). A box written across the page takes its block size from the
+  // page instead, and the page's root takes it from the viewport.
+  const autoBlock = autoMain && !swap && !(el.parentElement === null && isVerticalText(el));
+
   let contentH = 0;
   let blockFlow = false;
   // Lays the content out once, with `basis` as the block size the percentage heights inside it
@@ -583,11 +589,6 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
             : el.lines.length * lineHeightPx(el);
       }
     } else if (isFlexContainer(el)) {
-      // A block size that only min-height or max-height gave the box is not definite, so the
-      // items' percentages don't resolve against it and neither does a stretch through their
-      // ratios (CSS Flexbox 9.8, CSS 2.1 10.5). A box written across the page takes its block
-      // size from the page instead, and the page's root takes it from the viewport.
-      const autoBlock = autoMain && !swap && !(el.parentElement === null && isVerticalText(el));
       h = isRowDirection(el.sv[P.P_FLEX_DIRECTION])
         ? layoutFlexRow(el, inlineAvail, basis, plL, ptL, !autoBlock)
         : layoutFlexColumn(el, inlineAvail, basis, plL, ptL, definiteMain, autoBlock ? NaN : basis);
@@ -643,11 +644,14 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
     if (autoHeight === true) h = auto;
     else h = isTableDisplay(display(el)) ? Math.max(auto, fitHeight(el, auto, cbW, cbH)) : fitHeight(el, auto, cbW, cbH);
     if (!Number.isNaN(ratioFloorH) && h < ratioFloorH) h = ratioFloorH;
-    // A max-height that caps a row flex container makes its height definite: lay its items out
-    // again against the cap, so stretched items and the percentage heights inside them resolve
-    // against it instead of the content height the cap cut off.
+    // A max-height that caps a row flex container clamps its single line's cross size (CSS
+    // Flexbox 9.4 step 15): lay its items out again against the cap, so stretched items and the
+    // percentage heights inside them resolve against it instead of the content height the cap cut
+    // off. The cross size was still indefinite when the items' flex base sizes were found, so the
+    // capped pass keeps that: the cap stretches the items' cross sizes but doesn't transfer
+    // through their ratios into their main sizes (CSS Flexbox 9.2 step 3B, 9.8).
     if (h < auto && isFlexContainer(el) && isRowDirection(el.sv[P.P_FLEX_DIRECTION])) {
-      contentH = layoutFlexRow(el, innerW, Math.max(0, h - padV(el, cbW)), pl, pt);
+      contentH = layoutFlexRow(el, innerW, Math.max(0, h - padV(el, cbW)), pl, pt, !autoBlock);
     }
     // A min-height or max-height that decides a grid's height makes it definite in the same way:
     // lay its tracks out again against it, so percentage gaps and align-content see it.

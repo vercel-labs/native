@@ -10,7 +10,7 @@ import { svgViewBox } from "../svg.ts";
 import { cqUnitPx, exprLength, isFlexContainer, isGridContainer, isLanesContainer, isRtl, isVerticalText, usedWritingMode } from "../style.ts";
 import { viewport } from "../viewport.ts";
 import { isQuirks, quirkHeight } from "../quirk.ts";
-import { evalExpr } from "../../shared/css/length-exprs.ts";
+import { evalExpr, exprHasPercent } from "../../shared/css/length-exprs.ts";
 import { clipMarginRows } from "../../shared/css/properties/box.ts";
 import { contentMaxWidth, contentMinWidth, fontMetrics, textWidth } from "./text.ts";
 
@@ -126,6 +126,13 @@ export function lenPhys(el: Node, p: number, base: number): number {
   if (u === P.U_CH) return v * textWidth(el, "0");
   if (u === P.U_EXPR) return exprLength(el, v, base, el.sv[P.P_FONT_SIZE]);
   return NaN;
+}
+
+/** Whether a property's value needs a percentage base to resolve: a percentage, or a calc()
+ *  expression with a percentage anywhere in it, such as `calc(10px + 10%)` (CSS Values 10.1). */
+export function percentDependent(el: Node, p: number): boolean {
+  const u = el.su[p];
+  return u === P.U_PCT || (u === P.U_EXPR && exprHasPercent(el.sv[p]));
 }
 
 export function zeroIfNaN(n: number): number {

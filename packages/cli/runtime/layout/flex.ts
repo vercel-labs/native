@@ -5,7 +5,7 @@ import { settleNode } from "./incremental.ts";
 import { Node, boxKids } from "../dom.ts";
 import { isFlexContainer, isGridContainer, isLanesContainer, isRtl, isVerticalText, lineHeightPx, usedWritingMode } from "../style.ts";
 import { fitHeight, layoutBox } from "./box.ts";
-import { alignEdge, alignOffset, alignValue, aspectH, aspectRatio, aspectW, clampH, clampW, contentEdge, display, hasNaturalSize, inlineMirrored, intrinsicSize, isOutOfFlow, isReplaced, isScroller, len, marginH, marginV, padH, padV, place, sizeUnit, specH, specW, stretchesAcrossLine, visibleChildren, zeroIfNaN, isSvgElement, isIntrinsicSize } from "./box-model.ts";
+import { alignEdge, alignOffset, alignValue, aspectH, aspectRatio, aspectW, clampH, clampW, contentEdge, display, hasNaturalSize, inlineMirrored, intrinsicSize, isOutOfFlow, isReplaced, isScroller, len, marginH, marginV, padH, padV, percentDependent, place, sizeUnit, specH, specW, stretchesAcrossLine, visibleChildren, zeroIfNaN, isSvgElement, isIntrinsicSize } from "./box-model.ts";
 import { baselineOffset, contentMaxWidth, contentMinWidth, maxContentWidth, minContentWidth } from "./text.ts";
 
 /** justify-content's packing for the flex main axis. `start` and `end` name the edges of the
@@ -827,12 +827,13 @@ export function layoutFlexColumn(el: Node, innerW: number, innerH: number, pl: n
     }
     layoutBox(c, innerW, pctH, fw, NaN, !stretch && !wrap);
     let base = flexBase(c, pctH, false, innerW);
-    if (Number.isNaN(base) && c.su[P.P_FLEX_BASIS] === P.U_PCT && Number.isNaN(pctH)) {
-      // A percentage flex-basis against an indefinite height behaves as `content`, so the item's
-      // specified height is ignored (CSS Flexbox 9.2 step 3). An item with a preferred aspect
-      // ratio and a definite cross size — its own width, or the line's where it stretches into
-      // one — takes its base size from that width through the ratio instead (step 3B). An auto
-      // cross-axis margin takes the free space rather than stretching the item (CSS Flexbox 8.1).
+    if (Number.isNaN(base) && percentDependent(c, P.P_FLEX_BASIS) && Number.isNaN(pctH)) {
+      // A percentage flex-basis against an indefinite height — a bare percentage or a calc() that
+      // mixes one in — behaves as `content`, so the item's specified height is ignored (CSS
+      // Flexbox 7.2.3, 9.2 step 3). An item with a preferred aspect ratio and a definite cross
+      // size — its own width, or the line's where it stretches into one — takes its base size from
+      // that width through the ratio instead (step 3B). An auto cross-axis margin takes the free
+      // space rather than stretching the item (CSS Flexbox 8.1).
       const crossW = aspectRatio(c) > 0 ? (stretch ? avail : specW(c, innerW)) : NaN;
       if (!Number.isNaN(crossW)) {
         base = aspectH(c, clampW(c, crossW, innerW), innerW);
