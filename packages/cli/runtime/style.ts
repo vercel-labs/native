@@ -3820,28 +3820,88 @@ function slotProp(slot: number, logical: number): number {
 }
 
 /**
+ * The physical side (0 top, 1 right, 2 bottom, 3 left) a box's block-start lands on: the block axis
+ * runs down the page in horizontal-tb, towards the right in the -rl modes and the left in the -lr
+ * ones (CSS Writing Modes 4 §6.4).
+ */
+function blockStartSide(wm: number): number {
+  if (wm === P.WM_HORIZONTAL_TB) return 0;
+  return wm === P.WM_VERTICAL_LR || wm === P.WM_SIDEWAYS_LR ? 3 : 1;
+}
+
+/**
+ * The physical side a box's inline-start lands on before `direction` mirrors it: the left across the
+ * page, the top down it, and the bottom in sideways-lr, whose glyphs turn counter-clockwise so its
+ * text reads up the page (CSS Writing Modes 4 §6.4).
+ */
+function inlineStartSide(wm: number): number {
+  if (wm === P.WM_HORIZONTAL_TB) return 3;
+  return wm === P.WM_SIDEWAYS_LR ? 2 : 0;
+}
+
+/** The physical side across from `side`, which `direction: rtl` mirrors the inline axis onto. */
+function oppositeSide(side: number): number {
+  return side ^ 2;
+}
+
+/** The physical side (0 top, 1 right, 2 bottom, 3 left) logical side `k` names. */
+function logicalSideOf(k: number, wm: number, rtl: boolean): number {
+  if (k < 2) {
+    const blockStart = blockStartSide(wm);
+    return (k & 1) === 0 ? blockStart : oppositeSide(blockStart);
+  }
+  // Only the inline axis follows `direction`; the block axis is what the writing mode turns.
+  const start = inlineStartSide(wm);
+  const side = (k & 1) === 0 ? start : oppositeSide(start);
+  return rtl ? oppositeSide(side) : side;
+}
+
+/** The slot a family's logical side `k` names, given the family's base slot. */
+function logicalSide(fam: number, k: number, wm: number, rtl: boolean): number {
+  return fam + logicalSideOf(k, wm, rtl);
+}
+
+/**
+ * The corner (0 top-left, 1 top-right, 2 bottom-right, 3 bottom-left) logical corner `k` names: the
+ * two sides it joins, its inline side mirrored by `direction` as the inline axis itself is.
+ */
+export function logicalCorner(k: number, wm: number, rtl: boolean): number {
+  const blockStart = blockStartSide(wm);
+  const block = k < 2 ? blockStart : oppositeSide(blockStart);
+  const inlineStart = inlineStartSide(wm);
+  const inlineSide = (k & 1) === 0 ? inlineStart : oppositeSide(inlineStart);
+  const inline = rtl ? oppositeSide(inlineSide) : inlineSide;
+  // One of the two sides names the top or bottom edge of the corner and the other its left or right
+  // edge, since the block and inline axes are one of each whichever way the page is written.
+  const top = block === 0 || block === 2 ? block === 0 : inline === 0;
+  const left = block === 1 || block === 3 ? block === 3 : inline === 3;
+  return top ? (left ? 0 : 1) : (left ? 3 : 2);
+}
+
+/**
  * The slot a logical side property names: its family, and the physical side its axes put it on. The
  * block axis runs down the page in a horizontal writing mode and across it in a vertical one, and
  * direction ticks the inline axis from its far end in rtl.
  */
-function logicalSlot(p: number, vertical: boolean, rtl: boolean, vlr: boolean): number {
+function logicalSlot(p: number, wm: number, rtl: boolean): number {
   // The scroll insets of the box's own frame settle onto the physical sides its axes name.
   if (p >= P.P_SCROLL_PADDING_BLOCK_START) {
-    return logicalSide(38, p - P.P_SCROLL_PADDING_BLOCK_START, vertical, rtl, vlr);
+    return logicalSide(38, p - P.P_SCROLL_PADDING_BLOCK_START, wm, rtl);
   }
   if (p >= P.P_SCROLL_MARGIN_BLOCK_START) {
-    return logicalSide(34, p - P.P_SCROLL_MARGIN_BLOCK_START, vertical, rtl, vlr);
+    return logicalSide(34, p - P.P_SCROLL_MARGIN_BLOCK_START, wm, rtl);
   }
   if (p >= P.P_BORDER_START_START_RADIUS) {
     // A logical corner: its block side and its inline side pick the physical corner.
     const k = (p - P.P_BORDER_START_START_RADIUS) >> 1;
-    return 30 + logicalCorner(k, vertical, rtl, vlr);
+    return 30 + logicalCorner(k, wm, rtl);
   }
   // A logical size is a width or a height: the inline axis is the inline size and the block axis
   // the block size, whichever way the page is written.
   if (p >= P.P_INLINE_SIZE) {
     const base = p >= P.P_MAX_INLINE_SIZE ? 28 : p >= P.P_MIN_INLINE_SIZE ? 26 : 24;
     const inline = p === P.P_INLINE_SIZE || p === P.P_MIN_INLINE_SIZE || p === P.P_MAX_INLINE_SIZE;
+    const vertical = wm !== P.WM_HORIZONTAL_TB;
     return inline === vertical ? base + 1 : base;
   }
   let fam: number;
@@ -3868,43 +3928,7 @@ function logicalSlot(p: number, vertical: boolean, rtl: boolean, vlr: boolean): 
     fam = 0;
     k = p - P.P_MARGIN_BLOCK_START;
   }
-  const blockStart = k < 2;
-  const start = (k & 1) === 0;
-  return fam + logicalSideOf(k, vertical, rtl, vlr);
-}
-
-/** The physical side (0 top, 1 right, 2 bottom, 3 left) logical side `k` names. */
-function logicalSideOf(k: number, vertical: boolean, rtl: boolean, vlr: boolean): number {
-  const blockStart = k < 2;
-  const start = (k & 1) === 0;
-  if (vertical) {
-    if (blockStart) return vlr ? (start ? 3 : 1) : (start ? 1 : 3);
-    return rtl ? (start ? 2 : 0) : (start ? 0 : 2);
-  }
-  if (blockStart) return start ? 0 : 2;
-  return rtl ? (start ? 1 : 3) : (start ? 3 : 1);
-}
-
-/** The slot a family's logical side `k` names, given the family's base slot. */
-function logicalSide(fam: number, k: number, vertical: boolean, rtl: boolean, vlr: boolean): number {
-  return fam + logicalSideOf(k, vertical, rtl, vlr);
-}
-
-function logicalCorner(k: number, vertical: boolean, rtl: boolean, vlr: boolean): number {
-  const blockStart = k < 2;
-  const start = (k & 1) === 0;
-  let top: boolean;
-  let left: boolean;
-  if (!vertical) {
-    top = blockStart;
-    left = rtl ? !start : start;
-  } else {
-    // vertical-rl stacks its lines from the right, vertical-lr from the left; the inline axis runs
-    // down the page, so inline-start is the top.
-    top = start;
-    left = vlr ? blockStart : !blockStart;
-  }
-  return top ? (left ? 0 : 1) : (left ? 3 : 2);
+  return fam + logicalSideOf(k, wm, rtl);
 }
 
 /** Whether a code point is a strong right-to-left character: Hebrew, Arabic and their blocks. */
@@ -4034,21 +4058,17 @@ function isLogicalSide(p: number): boolean {
 export function logicalPhysicalProp(el: Element, p: number): number {
   if (!isLogicalSide(p)) return -1;
   const wm = el.sv[P.P_WRITING_MODE];
-  const vertical = wm !== P.WM_HORIZONTAL_TB;
-  const vlr = wm === P.WM_VERTICAL_LR || wm === P.WM_SIDEWAYS_LR;
   const rtl = el.sv[P.P_DIRECTION] === P.DIR_RTL;
-  return slotProp(logicalSlot(p, vertical, rtl, vlr), p);
+  return slotProp(logicalSlot(p, wm, rtl), p);
 }
 
 /** Settles the logical sides the element declared into the physical sides its axes name. */
 function resolveLogicalSides(el: Element): void {
   if (logicalAt.length === 0) return;
   const wm = el.sv[P.P_WRITING_MODE];
-  const vertical = wm !== P.WM_HORIZONTAL_TB;
-  const vlr = wm === P.WM_VERTICAL_LR || wm === P.WM_SIDEWAYS_LR;
   const rtl = el.sv[P.P_DIRECTION] === P.DIR_RTL;
   for (let i = 0; i + 4 < logicalAt.length; i += 5) {
-    const slot = logicalSlot(logicalAt[i], vertical, rtl, vlr);
+    const slot = logicalSlot(logicalAt[i], wm, rtl);
     // A physical declaration that came later in the cascade keeps the side.
     if (logicalAt[i + 3] < sideOrder[slot]) continue;
     const p = slotProp(slot, logicalAt[i]);
