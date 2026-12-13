@@ -922,24 +922,46 @@ function svgNaturalLength(el: Element, name: string): number | null {
   const bare = /^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$/.test(s);
   const l = bare ? { v: parseFloat(s), u: P.U_PX } : parseLength(s, true);
   // An unresolvable unit and an invalid value both leave no length: NaN is neither a size nor a
-  // zero, and a negative width or height is an error rather than a size.
+  // zero, a negative width or height is an error rather than a size, and a number too large to
+  // represent overflows to Infinity, which is no length either.
   if (l === null) return null;
   const px = svgLengthPx(el, l);
-  return px >= 0 ? px : null;
+  return Number.isFinite(px) && px >= 0 ? px : null;
+}
+
+/**
+ * An <svg>'s used width or height sizing property in px, or NaN when it isn't an absolute length:
+ * the value the cascade left, with the width and height attributes taking part as presentation
+ * hints at their own priority, so a style that overrides them wins (SVG 2 §8.12). `auto`, a
+ * percentage and the intrinsic sizing keywords name no length. They are read from the computed
+ * value alone, never by measuring the box, since measuring an intrinsic keyword asks for the very
+ * ratio being worked out here.
+ */
+function svgSizingPx(el: Element, p: number): number {
+  const u = el.su[p];
+  const px = u >= P.U_CQW && u <= P.U_CQMAX ? cqUnitPx(el, el.sv[p], u) : lenPhys(el, p, NaN);
+  return Number.isFinite(px) ? px : NaN;
+}
+
+/** A ratio `a / b` when it is finite and positive, otherwise 0: no ratio. */
+function positiveRatio(a: number, b: number): number {
+  const r = a / b;
+  return Number.isFinite(r) && r > 0 ? r : 0;
 }
 
 /**
  * An <svg>'s natural aspect ratio, or 0 when it has none (SVG 2 §8.12): width over height when
- * both attributes give a natural length, otherwise the viewBox's. A zero width or height would make
- * a degenerate ratio, which is no ratio, so the viewBox gives it then too. The 300-by-150 size an
- * <svg> falls back to is a default, not a ratio of its own.
+ * both the width and height sizing properties are absolute lengths, otherwise the viewBox's. The
+ * properties are read after the cascade, so a style that sets either to `auto`, a percentage or
+ * an intrinsic keyword hands the ratio to the viewBox whatever the attributes say. A zero, or a
+ * ratio that isn't finite, is degenerate and no ratio, so the viewBox gives it then too. The
+ * 300-by-150 size an <svg> falls back to is a default, not a ratio of its own.
  */
 function svgNaturalRatio(el: Element): number {
-  const w = svgNaturalLength(el, "width");
-  const h = svgNaturalLength(el, "height");
-  if (w !== null && h !== null && w > 0 && h > 0) return w / h;
+  const r = positiveRatio(svgSizingPx(el, P.P_WIDTH), svgSizingPx(el, P.P_HEIGHT));
+  if (r > 0) return r;
   const view = svgViewBox(el);
-  return view !== null && view[2] > 0 && view[3] > 0 ? view[2] / view[3] : 0;
+  return view !== null ? positiveRatio(view[2], view[3]) : 0;
 }
 
 /** Intrinsic content size [width, height] of a replaced element; [0, 0] when it has no image. */
@@ -960,8 +982,8 @@ export function intrinsicSize(el: Node): number[] {
     const h = svgNaturalLength(e, "height");
     const r = svgNaturalRatio(e);
     if (w !== null && h !== null) return [w, h];
-    if (w !== null) return [w, r > 0 ? w / r : 150];
-    if (h !== null) return [r > 0 ? h * r : 300, h];
+    if (w !== null) return [w, r > 0 && Number.isFinite(w / r) ? w / r : 150];
+    if (h !== null) return [r > 0 && Number.isFinite(h * r) ? h * r : 300, h];
     return [300, 150];
   }
   return imageSize(el.imagePath, orientedImage(el));

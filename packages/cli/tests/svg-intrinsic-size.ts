@@ -1,12 +1,13 @@
 // An inline <svg>'s natural size comes from its width and height attributes when they are absolute
 // lengths, parsed as CSS lengths so a unit converts to px and a bare number is user units; a
-// percentage, `auto`, an invalid value or a missing attribute is no natural dimension, so it never
-// resolves against the viewport (SVG 2 §8.12). Its natural ratio is width over height when both are
-// absolute, else the viewBox's, and that ratio gives the dimension an attribute leaves out (CSS
-// Images 3 §5.3.1). A box with a ratio and no natural size stretches into the space it has for
-// its max-content size and contributes zero to its container's intrinsic width (CSS Sizing 3 §5.1).
-// A min/max-height transfers through the ratio and limits that stretch: it caps or floors the
-// width the box takes (CSS Sizing 4 §4.4).
+// percentage, `auto`, an invalid value, a number too large to represent or a missing attribute is
+// no natural dimension, so it never resolves against the viewport (SVG 2 §8.12). Its natural ratio
+// is width over height when both sizing properties are absolute lengths after the cascade, where
+// the attributes are presentation hints a style overrides, else the viewBox's, and that ratio gives
+// the dimension an attribute leaves out (CSS Images 3 §5.3.1). A box with a ratio and no natural
+// size stretches into the space it has for its max-content size and contributes zero to its
+// container's intrinsic width (CSS Sizing 3 §5.1). A min/max-height transfers through the ratio
+// and limits that stretch: it caps or floors the width the box takes (CSS Sizing 4 §4.4).
 //   node tests/svg-intrinsic-size.ts
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
@@ -49,6 +50,13 @@ svg { vertical-align: top; }
 <div class="fixed"><svg id="fc-maxh" style="width:fit-content; max-height:50px" viewBox="0 0 4 1"></svg></div>
 <div class="narrow"><svg id="mc-minh" class="mc" style="min-height:100px" viewBox="0 0 4 1"></svg></div>
 <div class="fixed"><svg id="mc-maxh-pct" class="mc" style="max-height:50%" viewBox="0 0 4 1"></svg></div>
+<div class="fixed"><svg id="css-mc" width="200" height="100" viewBox="0 0 1 1" style="width:max-content; height:50px"></svg></div>
+<div class="fixed"><svg id="css-auto" width="200" height="100" viewBox="0 0 1 1" style="height:auto"></svg></div>
+<div class="fixed"><svg id="css-pct" width="200" height="100" viewBox="0 0 1 1" style="width:50%; height:auto"></svg></div>
+<div class="fixed"><svg id="css-len" width="200" height="100" viewBox="0 0 1 1" style="width:120px; height:auto"></svg></div>
+<div class="fixed"><svg id="mc-huge" class="mc" width="1e999" height="40" viewBox="0 0 4 1"></svg></div>
+<div class="fixed"><svg id="mc-hugeh" class="mc" width="40" height="1e999" viewBox="0 0 4 1"></svg></div>
+<div class="fixed"><svg id="mc-huge-vb" class="mc" height="40" viewBox="0 0 1e999 1"></svg></div>
 <script src="app.ts"></script>
 </body></html>`;
 
@@ -56,7 +64,8 @@ const SCRIPT = `
 const out: string[] = [];
 for (const id of ["mc-none","mc-h","mc-w","mc-wh","mc-vb","box-vb","in-vb","box-h","in-h","box-pct","in-pct",
   "box-pct100","in-pct100","mch-h","mch-wh","mch-vb","mc-in","mc-inh","mc-pc","mc-em","mc-junk","mc-junk-gap",
-  "mc-auto","mc-zero","mc-maxh","fc-maxh","mc-minh","mc-maxh-pct"]) {
+  "mc-auto","mc-zero","mc-maxh","fc-maxh","mc-minh","mc-maxh-pct","css-mc","css-auto","css-pct","css-len","mc-huge",
+  "mc-hugeh","mc-huge-vb"]) {
   const el = document.getElementById(id)!;
   out.push(id + "=" + el.clientWidth + "x" + el.clientHeight);
 }
@@ -68,14 +77,16 @@ const want = [
   "mc-none=300x150", // no natural size or ratio: the 300 by 150 default
   "mc-h=160x40", // natural height and the viewBox's ratio give the width
   "mc-w=40x10", // natural width and the viewBox's ratio give the height
-  "mc-wh=40x40", // both absolute: the ratio is width over height, not the viewBox's
+  // The max-content width overrides the width attribute's hint, so the sizing properties aren't
+  // both absolute and the viewBox's ratio gives the width from the 40px height.
+  "mc-wh=160x40",
   "mc-vb=600x150", // ratio only: max-content stretches into the 600px block
   "box-vb=0x0", "in-vb=0x0", // ratio only: contributes zero to a max-content container
   "box-h=160x40", "in-h=160x40", // contributes its natural width
   "box-pct=300x30", "in-pct=30x30", // a percentage is no natural width: 300px, then 10% of it
   "box-pct100=300x50", "in-pct100=300x50", // 100% doesn't resolve against the 800px viewport
   "mch-h=160x40", // height: max-content is the natural height; the width follows the ratio
-  "mch-wh=40x40", // the natural height, not the width transferred through the viewBox
+  "mch-wh=40x10", // the max-content height leaves the ratio to the viewBox, which sizes it from the width
   "mch-vb=400x100", // ratio only: fills the block, the ratio gives the height
   // A unit converts to CSS px, so `1in` is 96 and not a bare 1 (SVG 1.1 §4.2): the width is the
   // natural width the max-content box takes, and the viewBox's ratio gives the height.
@@ -96,6 +107,18 @@ const want = [
   "fc-maxh=200x50",
   "mc-minh=400x100",
   "mc-maxh-pct=600x150",
+  // The ratio is width over height only when both sizing properties are absolute lengths after
+  // the cascade, where the attributes are presentation hints a style overrides; otherwise the
+  // viewBox gives it (SVG 2 §8.12). Each of these keeps a 2:1 pair of attributes over a 1:1 viewBox.
+  "css-mc=50x50", // max-content width, 50px height: the viewBox's 1:1 gives the width
+  "css-auto=200x200", // an auto height takes the viewBox's ratio from the 200px width
+  "css-pct=300x300", // a percentage width is no absolute length either
+  "css-len=120x120", // an auto height leaves the ratio to the viewBox, even beside a px width
+  // A number too large to represent is no natural dimension, nor a ratio: the other attribute and
+  // the viewBox size the box.
+  "mc-huge=160x40",
+  "mc-hugeh=40x10",
+  "mc-huge-vb=300x40",
 ];
 
 const dir = mkdtempSync(join(tmpdir(), "native-svg-intrinsic-"));
