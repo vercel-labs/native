@@ -9,6 +9,7 @@ import type { CounterStyleContext } from "./types.ts";
 import { parsePropertyRule } from "./property.ts";
 import { parseSelector, selectorWasInvalid, splitTopLevel } from "./selectors.ts";
 import { supportsHolds } from "./supports.ts";
+import { combineMediaQueries, resolveNestedSelectorList } from "../../shared/css/nesting.ts";
 import type { ContentContext, CssRule, Decl, FontContext, KeyframesContext, PropertyRule, Selector } from "./types.ts";
 import * as P from "../../shared/props.ts";
 
@@ -254,7 +255,7 @@ function parseRules(src: string, start: number, stop: number, media: string, con
         if (feature !== null) {
           diags.warn(file, line, col, `media feature '${feature}' isn't supported yet; the rules in this @media never apply`);
         }
-        parseRules(src, open + 1, close, media === "" ? query : media + " and " + query, container, scope, starting,
+        parseRules(src, open + 1, close, combineMediaQueries(media, query), container, scope, starting,
           rules, file, diags, origin, loc, fonts, content, layers, layer, props, keyframes, counterStyles);
         i = close + 1;
         continue;
@@ -414,23 +415,6 @@ function parseSelectorList(selectorText: string, selectorStart: number, src: str
 }
 
 /**
- * The selector a nested style rule resolves to: its own text with `&` standing for the parent,
- * or, with no `&`, the parent and then the child as a descendant selector. Every parent selector
- * pairs with every child one, as the nesting rules say.
- */
-function nestedSelectorText(parentText: string, childText: string): string {
-  const parents = splitTopLevel(parentText, ",").map((t) => t.trim()).filter((t) => t !== "");
-  const children = splitTopLevel(childText, ",").map((t) => t.trim()).filter((t) => t !== "");
-  const out: string[] = [];
-  for (const p of parents) {
-    for (const c of children) {
-      out.push(c.indexOf("&") >= 0 ? c.split("&").join(p) : p + " " + c);
-    }
-  }
-  return out.join(", ");
-}
-
-/**
  * Parses the body of a style rule: the declarations of the rule itself and the nested rules CSS
  * Nesting allows — nested style rules (with `&`, or as a descendant selector) and the conditional
  * at-rules `@media`, `@supports`, `@container` and `@starting-style`, whose declarations apply to
@@ -463,7 +447,7 @@ function parseStyleBody(src: string, start: number, stop: number, selectorText: 
           diags.warn(file, nl, nc, `media feature '${feature}' isn't supported yet; the rules in this @media never apply`);
         }
         parseStyleBody(src, open, close, selectorText, selectorStart, line, col,
-          media === "" ? query : media + " and " + query, container, scope, starting, layer,
+          combineMediaQueries(media, query), container, scope, starting, layer,
           rules, file, diags, origin, loc, fonts, content, props);
         return;
       }
@@ -495,7 +479,14 @@ function parseStyleBody(src: string, start: number, stop: number, selectorText: 
       diags.warn(file, nl, nc, `@${name} inside a rule isn't supported yet; its declarations are ignored`);
       return;
     }
-    parseStyleBody(src, open, close, nestedSelectorText(selectorText, prelude), preludeAt, line, col,
+    // `&` stands for the parent's selector list (CSS Nesting 1 §4), resolved in shared/css/nesting.ts.
+    const resolved = resolveNestedSelectorList(selectorText, prelude);
+    if (resolved === "") {
+      const [nl, nc] = loc(preludeAt);
+      diags.note(file, nl, nc, `nested selector '${prelude}' is invalid; its rule is ignored`);
+      return;
+    }
+    parseStyleBody(src, open, close, resolved, preludeAt, line, col,
       media, container, scope, starting, layer, rules, file, diags, origin, loc, fonts, content, props);
   };
 
