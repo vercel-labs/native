@@ -2,7 +2,9 @@
 // that ratio (CSS Flexbox 1 §9.2 steps 3B, 3C and 3E): a stretched <img> takes the line's cross
 // size less its margins (§9.8), the container's intrinsic width counts the transferred width, and a
 // column container whose height only a min-height gives it leaves the items' percentage heights
-// indefinite, so they behave as auto (§9.8, CSS Box Sizing 4 §5.1).
+// indefinite, so they behave as auto (§9.8, CSS Box Sizing 4 §5.1). A wrapped line is as tall as its
+// own items, so a wrapping row transfers no cross size before it wraps (§9.4 step 8), and an auto
+// cross-axis margin takes the free space instead of stretching the item (§8.1).
 //   node tests/flex-aspect-ratio-transfer.ts
 
 import { spawnSync } from "node:child_process";
@@ -18,7 +20,10 @@ const PAGE = `<!doctype html>
 body { margin: 0; }
 .row { display: flex; width: 150px; height: 100px; }
 .col { display: flex; flex-direction: column; width: 100px; }
+.wrap-row { display: flex; flex-wrap: wrap; width: 150px; height: 100px; align-content: flex-start; }
+.col-auto { display: flex; flex-direction: column; width: 100px; }
 </style></head><body>
+<div class="wrap-row"><img id="wrap-a" src="square.png"><img id="wrap-b" src="square.png"></div>
 <div class="row"><img id="stretched" src="square.png" style="min-width: 0; flex-shrink: 0"></div>
 <div class="row"><img id="margins" src="square.png" style="margin: 10px 0; min-width: 0"></div>
 <div><div id="inline" style="display: inline-flex; height: 100px"><img src="square.png" style="margin: 10px 0"></div></div>
@@ -26,16 +31,24 @@ body { margin: 0; }
 <div class="col" style="min-height: 300px"><img id="pct" src="wide.png" style="width: 100%; height: 100%; max-width: 100%"><div id="after" style="height: 50px"></div></div>
 <div style="display: flex; flex-direction: column; align-items: flex-start; float: left"><img id="basis" src="tall.png" style="flex: 0 0 0%; width: 40px; height: 500px; min-width: 0; min-height: 0"></div>
 <div style="clear: both; display: flex; flex-direction: column; width: 100px; height: 200px; align-items: flex-start"><img id="min" src="dot.png" style="min-height: 100px; flex: 1 0 auto"><div style="flex: 1 0 1px"></div></div>
+<div><div id="wrap-inline" style="display: inline-flex; flex-wrap: wrap; height: 100px; align-content: flex-start"><img src="square.png"></div></div>
+<div class="col-auto"><img id="col-auto" src="tall.png" style="flex: 0 0 0%; margin: 0 auto; min-height: 0"></div>
+<div style="display: flex; min-height: 100px"><img id="min-row" src="square.png"></div>
 <script src="app.ts"></script>
 </body></html>`;
 
 const SCRIPT = `
-const ids = ["stretched", "margins", "inline", "inline-auto", "pct", "after", "basis", "min"];
+const ids = ["stretched", "margins", "inline", "inline-auto", "pct", "after", "basis", "min",
+  "wrap-a", "wrap-b", "wrap-inline", "col-auto", "min-row"];
+// The wrapped-row items also report where they sit: two items on one line prove the line broke on
+// their own sizes, not on the container's height.
+const placed = new Set(["wrap-a", "wrap-b"]);
 requestAnimationFrame(() => {
   requestAnimationFrame(() => {
     for (const id of ids) {
       const r = document.getElementById(id)!.getBoundingClientRect();
-      console.log(id + "=" + Math.round(r.width) + "x" + Math.round(r.height));
+      const at = placed.has(id) ? "@" + Math.round(r.left) + "," + Math.round(r.top) : "";
+      console.log(id + "=" + Math.round(r.width) + "x" + Math.round(r.height) + at);
     }
   });
 });
@@ -79,6 +92,14 @@ check("a percentage flex-basis against an indefinite height transfers the defini
   values.basis === "40x100", values.basis);
 check("min-height doesn't enter the flex base size the ratio gives (§9.2 step 3E)",
   values.min === "100x100", values.min);
+check("a wrapping row has no line cross size to stretch its images into before it wraps (§9.4 step 8)",
+  values["wrap-a"] === "20x20@0,0" && values["wrap-b"] === "20x20@20,0", `${values["wrap-a"]}, ${values["wrap-b"]}`);
+check("a wrapping row's intrinsic width leaves a stretched image at its natural width",
+  values["wrap-inline"] === "20x100", values["wrap-inline"]);
+check("an auto cross-axis margin keeps a column's percentage basis from stretching into the line (§8.1, §9.8)",
+  values["col-auto"] === "20x50", values["col-auto"]);
+check("a height only min-height bounds transfers nothing into a row item's width (§9.4 step 8)",
+  values["min-row"] === "20x100", values["min-row"]);
 
 if (failed > 0) {
   console.error(`\n${failed} check(s) failed`);

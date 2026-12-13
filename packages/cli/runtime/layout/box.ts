@@ -435,9 +435,9 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
   // the items lay out inside it (a green strip of the ratio's height, not of the content's).
   if (isFlexContainer(el) && isRowDirection(el.sv[P.P_FLEX_DIRECTION]) &&
     el.sv[P.P_ASPECT_RATIO_AUTO] === 1 && !Number.isNaN(ratioFloorH) && growsWithRatioContent(el)) innerH = NaN;
-  // Whether the inner height a flex container lays its items out in comes only from its min-height
-  // or max-height. That height is not definite, so the items' percentage heights don't resolve
-  // against it (CSS Flexbox 9.8, CSS 2.1 10.5).
+  // Whether the inner height a flex container lays its items out in is only what its min-height or
+  // max-height allowed: that height is not definite, so the items' percentage heights don't
+  // resolve against it (CSS Flexbox 9.8, CSS 2.1 10.5).
   const autoMain = Number.isNaN(innerH);
   if (Number.isNaN(innerH) && isFlexContainer(el)) {
     // A positive min-height gives a flex container with auto height a main size for its own
@@ -583,10 +583,14 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
             : el.lines.length * lineHeightPx(el);
       }
     } else if (isFlexContainer(el)) {
+      // A block size that only min-height or max-height gave the box is not definite, so the
+      // items' percentages don't resolve against it and neither does a stretch through their
+      // ratios (CSS Flexbox 9.8, CSS 2.1 10.5). A box written across the page takes its block
+      // size from the page instead, and the page's root takes it from the viewport.
+      const autoBlock = autoMain && !swap && !(el.parentElement === null && isVerticalText(el));
       h = isRowDirection(el.sv[P.P_FLEX_DIRECTION])
-        ? layoutFlexRow(el, inlineAvail, basis, plL, ptL)
-        : layoutFlexColumn(el, inlineAvail, basis, plL, ptL, definiteMain,
-          autoMain && !swap && !(el.parentElement === null && isVerticalText(el)) ? NaN : basis);
+        ? layoutFlexRow(el, inlineAvail, basis, plL, ptL, !autoBlock)
+        : layoutFlexColumn(el, inlineAvail, basis, plL, ptL, definiteMain, autoBlock ? NaN : basis);
     } else if (isLanesContainer(el)) {
       h = layoutGridLanes(el, inlineAvail, basis, plL, ptL);
     } else if (isGridContainer(el)) {

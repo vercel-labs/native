@@ -488,6 +488,29 @@ export function alignEdge(v: number): number {
   return v;
 }
 
+/** A flex item's cross-axis alignment, with `normal` settling on `stretch` like flex's own default. */
+export function alignValue(parent: Node, child: Node): number {
+  const self = child.sv[P.P_ALIGN_SELF];
+  const mode = self === P.A_AUTO ? parent.sv[P.P_ALIGN_ITEMS] : self;
+  return mode === P.A_NORMAL ? P.A_STRETCH : mode;
+}
+
+/**
+ * Whether a flex item's cross size is the one its line gives it: `align-self` (or `align-items`)
+ * settles on `stretch`, the item's own cross size is auto, and neither cross-axis margin is auto,
+ * since auto margins take the line's free space instead of leaving the item to fill it (CSS
+ * Flexbox 8.1, 9.4 step 11, 9.8). A column's cross axis is the inline one — the item's width and
+ * its left and right margins — and a row's the block one, unless the item is written across the
+ * page and the axis it is asked about turns with it.
+ */
+export function stretchesAcrossLine(container: Node, c: Node, horizontal: boolean): boolean {
+  if (alignEdge(alignValue(container, c)) !== P.A_STRETCH) return false;
+  const size = horizontal ? P.P_WIDTH : P.P_HEIGHT;
+  const start = horizontal ? P.P_MARGIN_LEFT : P.P_MARGIN_TOP;
+  const end = horizontal ? P.P_MARGIN_RIGHT : P.P_MARGIN_BOTTOM;
+  return sizeUnit(c, size) === P.U_AUTO && sizeUnit(c, start) !== P.U_AUTO && sizeUnit(c, end) !== P.U_AUTO;
+}
+
 /** The packing a content-alignment value settles on: left and right are its start and end. */
 export function contentEdge(v: number): number {
   // align-content's `normal` grows the auto tracks, which is what `stretch` does.
