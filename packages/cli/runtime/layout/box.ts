@@ -435,10 +435,13 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
   // the items lay out inside it (a green strip of the ratio's height, not of the content's).
   if (isFlexContainer(el) && isRowDirection(el.sv[P.P_FLEX_DIRECTION]) &&
     el.sv[P.P_ASPECT_RATIO_AUTO] === 1 && !Number.isNaN(ratioFloorH) && growsWithRatioContent(el)) innerH = NaN;
+  // Whether the inner height a flex container lays its items out in comes only from its min-height
+  // or max-height. That height is not definite, so the items' percentage heights don't resolve
+  // against it (CSS Flexbox 9.8, CSS 2.1 10.5).
+  const autoMain = Number.isNaN(innerH);
   if (Number.isNaN(innerH) && isFlexContainer(el)) {
     // A positive min-height gives a flex container with auto height a main size for its own
-    // layout (justify-content, percentage heights of items), though it doesn't shrink to less
-    // than its content.
+    // layout (justify-content, flexing), though it doesn't shrink to less than its content.
     const adj = el.sv[P.P_BOX_SIZING] === P.BS_BORDER ? padV(el, cbW) : 0;
     const minH = len(el, P.P_MIN_HEIGHT, cbH);
     if (!Number.isNaN(minH) && minH > 0) innerH = Math.max(0, minH - adj);
@@ -582,7 +585,8 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
     } else if (isFlexContainer(el)) {
       h = isRowDirection(el.sv[P.P_FLEX_DIRECTION])
         ? layoutFlexRow(el, inlineAvail, basis, plL, ptL)
-        : layoutFlexColumn(el, inlineAvail, basis, plL, ptL, definiteMain);
+        : layoutFlexColumn(el, inlineAvail, basis, plL, ptL, definiteMain,
+          autoMain && !swap && !(el.parentElement === null && isVerticalText(el)) ? NaN : basis);
     } else if (isLanesContainer(el)) {
       h = layoutGridLanes(el, inlineAvail, basis, plL, ptL);
     } else if (isGridContainer(el)) {
