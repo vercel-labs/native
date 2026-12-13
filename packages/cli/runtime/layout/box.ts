@@ -590,7 +590,7 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
       }
     } else if (isFlexContainer(el)) {
       h = isRowDirection(el.sv[P.P_FLEX_DIRECTION])
-        ? layoutFlexRow(el, inlineAvail, basis, plL, ptL, !autoBlock)
+        ? layoutFlexRow(el, inlineAvail, basis, plL, ptL, autoBlock ? NaN : basis)
         : layoutFlexColumn(el, inlineAvail, basis, plL, ptL, definiteMain, autoBlock ? NaN : basis);
     } else if (isLanesContainer(el)) {
       h = layoutGridLanes(el, inlineAvail, basis, plL, ptL);
@@ -648,10 +648,13 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
     // Flexbox 9.4 step 15): lay its items out again against the cap, so stretched items and the
     // percentage heights inside them resolve against it instead of the content height the cap cut
     // off. The cross size was still indefinite when the items' flex base sizes were found, so the
-    // capped pass keeps that: the cap stretches the items' cross sizes but doesn't transfer
-    // through their ratios into their main sizes (CSS Flexbox 9.2 step 3B, 9.8).
+    // capped pass keeps that: the cap packs the line and stretches the items' auto cross sizes,
+    // but the items' own percentage heights don't resolve against it and nothing it gives them
+    // transfers through their ratios into their main sizes or automatic minimums (CSS Flexbox 9.2
+    // step 3B, 9.8).
     if (h < auto && isFlexContainer(el) && isRowDirection(el.sv[P.P_FLEX_DIRECTION])) {
-      contentH = layoutFlexRow(el, innerW, Math.max(0, h - padV(el, cbW)), pl, pt, !autoBlock);
+      const capH = Math.max(0, h - padV(el, cbW));
+      contentH = layoutFlexRow(el, innerW, capH, pl, pt, autoBlock ? NaN : capH);
     }
     // A min-height or max-height that decides a grid's height makes it definite in the same way:
     // lay its tracks out again against it, so percentage gaps and align-content see it.

@@ -6,7 +6,8 @@
 // own items, so a wrapping row transfers no cross size before it wraps (§9.4 step 8), and an auto
 // cross-axis margin takes the free space instead of stretching the item (§8.1). A max-height that
 // caps a row's line stretches its items' cross sizes without rebasing their main sizes (§9.4 step
-// 15, §9.8), and a flex-basis whose calc() mixes in a percentage is as unresolvable against an
+// 15, §9.8), nor resolves the items' own percentage heights, bare or inside calc(), which behave as
+// auto against the indefinite height (§9.2 step 3B, §9.8, CSS 2.1 §10.5), and a flex-basis whose calc() mixes in a percentage is as unresolvable against an
 // indefinite height as a bare percentage (§7.2.3).
 //   node tests/flex-aspect-ratio-transfer.ts
 
@@ -38,6 +39,7 @@ body { margin: 0; }
 <div class="col-auto"><img id="col-auto" src="tall.png" style="flex: 0 0 0%; margin: 0 auto; min-height: 0"></div>
 <div style="display: flex; min-height: 100px"><img id="min-row" src="square.png"></div>
 <div style="display: flex; width: 300px; max-height: 50px"><img id="capped" src="big.png"></div>
+<div style="display: flex; width: 300px; max-height: 50px; align-items: flex-start"><div style="width: 50px; height: 200px; flex-shrink: 0"></div><div id="capped-pct" style="aspect-ratio: 1; height: 50%"><div style="width: 20px; height: 10px"></div></div><div id="capped-calc" style="aspect-ratio: 1; height: calc(50% + 2px)"><div style="width: 20px; height: 10px"></div></div></div>
 <div style="display: flex; flex-direction: column; align-items: flex-start; float: left"><img id="calc-basis" src="tall.png" style="flex-shrink: 0; flex-basis: calc(10px + 10%); width: 40px; height: 500px; min-width: 0; min-height: 0"></div>
 <div style="display: flex; flex-direction: column; align-items: flex-start; float: left"><div id="calc-content" style="flex-shrink: 0; flex-basis: calc(10px + 10%); width: 40px; height: 500px; min-height: 0"><div style="height: 30px"></div></div></div>
 <script src="app.ts"></script>
@@ -45,7 +47,7 @@ body { margin: 0; }
 
 const SCRIPT = `
 const ids = ["stretched", "margins", "inline", "inline-auto", "pct", "after", "basis", "min",
-  "wrap-a", "wrap-b", "wrap-inline", "col-auto", "min-row", "capped", "calc-basis", "calc-content"];
+  "wrap-a", "wrap-b", "wrap-inline", "col-auto", "min-row", "capped", "capped-pct", "capped-calc", "calc-basis", "calc-content"];
 // The wrapped-row items also report where they sit: two items on one line prove the line broke on
 // their own sizes, not on the container's height.
 const placed = new Set(["wrap-a", "wrap-b"]);
@@ -109,6 +111,10 @@ check("a height only min-height bounds transfers nothing into a row item's width
   values["min-row"] === "20x100", values["min-row"]);
 check("a max-height cap stretches a row item's cross size but leaves its flex base size alone (§9.2 step 3B, §9.4 step 15, §9.8)",
   values.capped === "100x50", values.capped);
+check("a percentage height beside a sibling that forces the max-height cap behaves as auto, so no cross size transfers (§9.2 step 3B, §9.8)",
+  values["capped-pct"] === "20x20", values["capped-pct"]);
+check("a calc() height with a percentage beside a sibling that forces the max-height cap behaves as auto too (§9.8, CSS Values 10.1)",
+  values["capped-calc"] === "20x20", values["capped-calc"]);
 check("a calc() flex-basis with a percentage against an indefinite height transfers the definite width (§7.2.3, §9.2 step 3B)",
   values["calc-basis"] === "40x100", values["calc-basis"]);
 check("a calc() flex-basis with a percentage against an indefinite height behaves as content (§7.2.3, §9.2 step 3)",

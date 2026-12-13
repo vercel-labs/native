@@ -323,9 +323,9 @@ export function isScrollContainer(el: Node): boolean {
 /** The height a row item gets by stretching into its line, or NaN when it isn't stretched: only a
  *  single-line container whose cross size is definite gives its line a cross size to stretch into
  *  before the lines are formed, since a wrapped line is sized by its own items (CSS Flexbox 9.4
- *  step 8, 9.8). */
-function stretchedHeight(c: Node, innerW: number, innerH: number, crossDefinite = true): number {
-  if (Number.isNaN(innerH) || !crossDefinite) return NaN;
+ *  step 8, 9.8). `innerH` is that definite cross size, NaN when there is none. */
+function stretchedHeight(c: Node, innerW: number, innerH: number): number {
+  if (Number.isNaN(innerH)) return NaN;
   const parent = c.parentElement;
   if (parent === null || parent.sv[P.P_FLEX_WRAP] !== P.FW_NOWRAP) return NaN;
   if (!stretchesAcrossLine(parent, c, false)) return NaN;
@@ -337,7 +337,7 @@ function stretchedHeight(c: Node, innerW: number, innerH: number, crossDefinite 
  * item with an intrinsic ratio transfers its cross size, clamped by min/max-height, to the main
  * axis instead (CSS Flexbox 4.5).
  */
-function contentSuggestion(c: Node, innerW: number, innerH: number, crossDefinite: boolean): number {
+function contentSuggestion(c: Node, innerW: number, innerH: number): number {
   if (isReplaced(c)) {
     const sz = intrinsicSize(c);
     if (sz[1] > 0) {
@@ -345,7 +345,7 @@ function contentSuggestion(c: Node, innerW: number, innerH: number, crossDefinit
       // intrinsic height stands in. min/max-height clamp whichever it is, and the height becomes
       // a width through the item's preferred ratio, which `aspect-ratio` may override.
       let cross = specH(c, innerW, innerH);
-      if (Number.isNaN(cross)) cross = stretchedHeight(c, innerW, innerH, crossDefinite);
+      if (Number.isNaN(cross)) cross = stretchedHeight(c, innerW, innerH);
       if (Number.isNaN(cross)) cross = sz[1];
       return aspectW(c, clampH(c, cross, innerW, innerH), innerW);
     }
@@ -358,15 +358,15 @@ function contentSuggestion(c: Node, innerW: number, innerH: number, crossDefinit
  * capped by a definite width, so a long unbreakable word keeps the item from collapsing
  * (CSS Flexbox 4.5).
  */
-function automaticMinWidth(c: Node, innerW: number, innerH: number, crossDefinite: boolean): number {
+function automaticMinWidth(c: Node, innerW: number, innerH: number): number {
   // An item that scrolls overflows instead of pushing its line wider, so it can shrink to nothing.
   if (isScrollContainer(c)) return 0;
-  let content = contentSuggestion(c, innerW, innerH, crossDefinite);
+  let content = contentSuggestion(c, innerW, innerH);
   // A definite cross size — the item's own, or the line's when it stretches — transfers through a
   // preferred aspect ratio to give a main size the item can't shrink below (CSS Flexbox 4.5).
   if (!isReplaced(c) && aspectRatio(c) > 0 && c.su[P.P_WIDTH] === P.U_AUTO) {
     let cross = specH(c, innerW, innerH);
-    if (Number.isNaN(cross)) cross = stretchedHeight(c, innerW, innerH, crossDefinite);
+    if (Number.isNaN(cross)) cross = stretchedHeight(c, innerW, innerH);
     if (!Number.isNaN(cross)) content = Math.max(content, aspectW(c, clampH(c, cross, innerW, innerH), innerW));
   }
   const spec = specW(c, innerW);
@@ -375,12 +375,12 @@ function automaticMinWidth(c: Node, innerW: number, innerH: number, crossDefinit
 }
 
 /** An item's minimum main size: an explicit min-width, or the automatic one when it is auto. */
-function minMainWidth(c: Node, innerW: number, innerH: number, crossDefinite: boolean): number {
+function minMainWidth(c: Node, innerW: number, innerH: number): number {
   const min = len(c, P.P_MIN_WIDTH, innerW);
   if (c.su[P.P_MIN_WIDTH] !== P.U_AUTO && !Number.isNaN(min)) {
     return Math.max(0, min + (c.sv[P.P_BOX_SIZING] === P.BS_BORDER ? 0 : padH(c, innerW)));
   }
-  return automaticMinWidth(c, innerW, innerH, crossDefinite);
+  return automaticMinWidth(c, innerW, innerH);
 }
 
 /** An item's maximum main size in a row: max-width as a border-box width, unbounded when unset. */
@@ -523,8 +523,15 @@ function placeOutOfFlowChildren(el: Node, innerW: number, innerH: number, mainEx
   }
 }
 
+/**
+ * Lays out a row flex container's items. `innerH` is the inner cross size the lines are packed
+ * into and stretched items fill; `pctH` is the definite cross size the items' own sizes resolve
+ * against — their percentage heights, and the stretched cross size that transfers through a
+ * preferred ratio — and is NaN when the container's height is not definite, as when only a
+ * min-height or max-height gives it one (CSS Flexbox 9.2 step 3B, 9.8, CSS 2.1 10.5).
+ */
 export function layoutFlexRow(el: Node, innerW: number, innerH: number, pl: number, pt: number,
-  crossDefinite = true): number {
+  pctH: number = innerH): number {
   const items = orderedItems(el);
   // A right-to-left direction turns the inline axis around — right to left in a horizontal
   // writing mode, bottom to top in a vertical one — and a row's main axis is that inline axis.
@@ -549,22 +556,22 @@ export function layoutFlexRow(el: Node, innerW: number, innerH: number, pl: numb
     // cross size before the lines are formed (CSS Flexbox 9.4 step 8, 9.8). A replaced item takes
     // that size over its natural width; the item's own definite height stays eligible either way.
     if (Number.isNaN(base) && aspectRatio(c) > 0) {
-      let cross = specH(c, innerW, innerH);
-      if (Number.isNaN(cross)) cross = stretchedHeight(c, innerW, innerH, crossDefinite);
-      if (!Number.isNaN(cross)) base = aspectW(c, clampH(c, cross, innerW, innerH), innerW);
+      let cross = specH(c, innerW, pctH);
+      if (Number.isNaN(cross)) cross = stretchedHeight(c, innerW, pctH);
+      if (!Number.isNaN(cross)) base = aspectW(c, clampH(c, cross, innerW, pctH), innerW);
     }
     // The content size, not clamped by the item's own min/max-width (CSS Flexbox 9.2.3). An image
     // with a ratio but no size of its own takes the main space it is given.
     if (Number.isNaN(base) && !hasNaturalSize(c) && aspectRatio(c) > 0) {
       let fill = Math.max(0, innerW - marginH(c, innerW));
       // A max-height that bounds the height transfers through the ratio as a cap on this width.
-      const maxH = len(c, P.P_MAX_HEIGHT, innerH);
-      if (!Number.isNaN(maxH)) fill = Math.min(fill, aspectW(c, clampH(c, maxH, innerW, innerH), innerW));
+      const maxH = len(c, P.P_MAX_HEIGHT, pctH);
+      if (!Number.isNaN(maxH)) fill = Math.min(fill, aspectW(c, clampH(c, maxH, innerW, pctH), innerW));
       base = fill;
     }
-    if (Number.isNaN(base)) base = contentMaxWidth(c, innerW, innerH);
+    if (Number.isNaN(base)) base = contentMaxWidth(c, innerW, pctH);
     bases.push(Math.max(0, base));
-    mins.push(minMainWidth(c, innerW, innerH, crossDefinite));
+    mins.push(minMainWidth(c, innerW, pctH));
     maxes.push(maxMainWidth(c, innerW));
   }
   // A line breaks on the hypothetical main sizes: the base sizes held within min/max-width.
@@ -591,7 +598,7 @@ export function layoutFlexRow(el: Node, innerW: number, innerH: number, pl: numb
     let cross = 0;
     for (let k = 0; k < ln.length; k++) {
       const c = items[ln[k]];
-      layoutBox(c, innerW, innerH, clampW(c, sizes[k], innerW), NaN, false);
+      layoutBox(c, innerW, pctH, clampW(c, sizes[k], innerW), NaN, false);
       cross = Math.max(cross, c.h + marginV(c, innerW));
     }
     lineCross.push(cross);
