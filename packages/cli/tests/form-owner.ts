@@ -5,7 +5,9 @@
 // control the form attribute points at from outside the form and leave out one inside the form
 // that points elsewhere. The collection lists HTML's listed category, less image buttons, which
 // are still the form's default button when they come first; a meter and a progress bar are
-// labelable but not listed. HTML §4.10.18.3, §4.10.3, §4.10.21.1.
+// labelable but not listed. It is one live HTMLFormControlsCollection per form. A custom element
+// is form-associated when its definition's flag says so, which lists and labels it and lets it
+// submit, whether or not it attached internals. HTML §4.10.18.3, §4.10.3, §4.10.21.1, §4.13.3.
 //   npm test
 
 import { spawnSync } from "node:child_process";
@@ -56,7 +58,10 @@ const PAGE = `<!doctype html>
   <select id="cat-sel"></select>
   <textarea id="cat-ta"></textarea>
   <button id="cat-btn" type="button"></button>
+  <label id="face-label" for="cat-face">face</label>
   <cat-field id="cat-face" name="face"></cat-field>
+  <label id="plain-label" for="cat-plain">plain</label>
+  <cat-plain id="cat-plain" name="plain"></cat-plain>
 </form>
 <script src="app.ts"></script>
 </body></html>`;
@@ -141,6 +146,25 @@ log("detached owner " + yes(away.form === det));
 host.removeChild(det);
 log("detached gone " + yes(away.form === null));
 
+// A form's elements collection is one live object per form: every read hands out the same one, it
+// follows the controls the form owns as they come and go, and item() and namedItem() read it.
+const els = frm.elements;
+log("collection same " + yes(frm.elements === els) + " item " + yes(els.item(0) === outside)
+  + " named " + yes(els.namedItem("inside") === inside));
+const grew = document.createElement("input") as HTMLInputElement;
+grew.id = "grew";
+grew.setAttribute("name", "grew");
+frm.appendChild(grew);
+log("collection grew " + names(els) + " length " + String(els.length));
+grew.setAttribute("name", "renamed");
+log("collection renamed " + names(els) + " named " + yes(els.namedItem("renamed") === grew));
+frm.removeChild(grew);
+log("collection shrank " + names(els) + " length " + String(els.length));
+foreign.setAttribute("form", "frm");
+log("collection moved in " + names(els));
+foreign.setAttribute("form", "other");
+log("collection moved out " + names(els));
+
 function ids(list: HTMLElement[]): string {
   const out: string[] = [];
   for (const el of list) out.push(el.id === "" ? el.localName : el.id);
@@ -168,7 +192,10 @@ log("btnonly default button " + yes(btnonlyBtn.matches(":default")) + " image " 
 
 // The listed category is not the labelable one: a meter and a progress bar can be labelled but a
 // form does not list them, a hidden input is listed, and a form-associated custom element is
-// listed and owned like a built-in control.
+// listed and labelable like a built-in control. A custom element is form-associated because its
+// definition says so, not because it attached internals: the tag below that doesn't declare the
+// flag is not listed and has no labels even though it attached internals and set a value, and
+// the one that does declare it is listed and labelable before it attaches anything.
 const cats = document.getElementById("cats") as HTMLFormElement;
 const catMeter = document.getElementById("cat-meter") as HTMLMeterElement;
 class CatField extends HTMLElement {
@@ -176,13 +203,56 @@ class CatField extends HTMLElement {
   constructor() {
     super();
     this.internals = this.attachInternals();
+    this.internals.setFormValue("face-value");
   }
 }
-customElements.define("cat-field", CatField);
+customElements.define("cat-field", CatField, { formAssociated: true });
+class CatPlain extends HTMLElement {
+  internals: ElementInternals;
+  constructor() {
+    super();
+    this.internals = this.attachInternals();
+    this.internals.setFormValue("plain-value");
+  }
+}
+customElements.define("cat-plain", CatPlain);
 const catFace = document.querySelector("cat-field") as CatField;
+const catPlain = document.querySelector("cat-plain") as CatPlain;
+const faceLabel = document.getElementById("face-label") as HTMLLabelElement;
+const plainLabel = document.getElementById("plain-label") as HTMLLabelElement;
 log("cats elements " + ids(cats.elements));
 log("meter labelled " + String(catMeter.labels.length) + " listed " + yes(cats.elements.indexOf(catMeter) >= 0));
-log("face form " + yes(catFace.internals.form === cats) + " listed " + yes(cats.elements.indexOf(catFace) >= 0));
+log("face form " + yes(catFace.internals.form === cats) + " listed " + yes(cats.elements.indexOf(catFace) >= 0)
+  + " labels " + String(catFace.internals.labels.length) + " label " + yes(faceLabel.control === catFace));
+log("plain form " + yes(catPlain.internals.form === cats) + " listed " + yes(cats.elements.indexOf(catPlain) >= 0)
+  + " labels " + String(catPlain.internals.labels.length) + " label " + yes(plainLabel.control === null));
+// Only a form-associated element submits what its internals say; the other one's value is left out.
+log("face value " + String(new FormData(cats).get("face")) + " plain " + String(new FormData(cats).get("plain")));
+
+// A form-associated element is listed from its definition, before it attaches internals, and its
+// internals submit once they exist.
+class CatLate extends HTMLElement {
+}
+customElements.define("cat-late", CatLate, { formAssociated: true });
+const late = document.createElement("cat-late") as HTMLElement;
+late.setAttribute("name", "late");
+cats.appendChild(late);
+log("late listed " + yes(cats.elements.indexOf(late) >= 0) + " data " + String(new FormData(cats).get("late")));
+late.attachInternals().setFormValue("late-value");
+log("late value " + String(new FormData(cats).get("late")));
+
+// Defining the tag of an element already in the tree upgrades it, and the flag is recorded then
+// too: an undefined <cat-early> becomes a listed form-associated element, while an element of a
+// tag defined without the flag stays out of the list.
+const early = document.createElement("cat-early") as HTMLElement;
+early.setAttribute("name", "early");
+cats.appendChild(early);
+log("early before " + yes(cats.elements.indexOf(early) >= 0));
+class CatEarly extends HTMLElement {
+}
+customElements.define("cat-early", CatEarly, { formAssociated: true });
+const earlyNow = cats.querySelector("cat-early") as HTMLElement;
+log("early after " + yes(cats.elements.indexOf(earlyNow) >= 0) + " stale " + yes(cats.elements.indexOf(early) >= 0));
 
 // Enter goes through the default button once the steps below type into each text field.
 function onSubmit(where: string): (e: Event) => void {
@@ -211,6 +281,15 @@ const EXPECTED = [
   "tie span yes",
   "detached owner yes",
   "detached gone yes",
+  // The collection is one live object a form hands out on every read.
+  "collection same yes item yes named yes",
+  "collection grew outside,req,inside,empty,grew length 5",
+  "collection renamed outside,req,inside,empty,renamed named yes",
+  "collection shrank outside,req,inside,empty length 4",
+  // A control the form attribute moves into the form joins the collection where it sits, and
+  // leaves it when the attribute moves away.
+  "collection moved in outside,req,inside,foreign,empty",
+  "collection moved out outside,req,inside,empty",
   // The image button is owned by the form but is not in its elements collection, here and when
   // its form attribute names the form from outside it.
   "dflt elements dflt-text,dflt-btn length 2",
@@ -220,10 +299,21 @@ const EXPECTED = [
   "dflt default image yes button no",
   "btnonly default button yes image no",
   // The collection lists HTML's listed category: a meter and a progress bar are labelable but not
-  // listed, a hidden input is listed, and a form-associated custom element is listed and owned.
+  // listed, a hidden input is listed, and a form-associated custom element is listed and labelable.
   "cats elements cat-in,cat-hidden,cat-fs,cat-fs-in,cat-out,cat-obj,cat-sel,cat-ta,cat-btn,cat-face",
   "meter labelled 1 listed no",
-  "face form yes listed yes",
+  "face form yes listed yes labels 1 label yes",
+  // A tag defined without the form-associated flag takes no part in its form, though its elements
+  // attach internals, and its internals value is not submitted.
+  "plain form yes listed no labels 0 label yes",
+  "face value face-value plain null",
+  // The flag is the definition's, so an element is listed from its definition on, whether or not
+  // it has attached internals yet.
+  "late listed yes data null",
+  "late value late-value",
+  // An element upgraded by a later define() records the flag then; the element it replaced is stale.
+  "early before no",
+  "early after yes stale no",
   // Enter submits through the default button: the image before the button inside the form, the
   // image that names the form from outside it, and the button that comes before its image.
   "dflt submit by dflt-img",
