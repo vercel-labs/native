@@ -13917,6 +13917,10 @@ static int mac_gpu_chunk_transient(GpuScene *s, const CompWalkChunk *c, int pw, 
       CompRect sub = {x0, y0, x1 - x0, y1 - y0};
       uint64_t tkey = 0x243f6a8885a308d3ull;
       tkey = key_mix(tkey, gpu_scene_seq());
+      // The key names the chunk as well as the rectangle: two transient chunks over one damaged
+      // rectangle are different pictures, and the second must not be handed the first's texture.
+      tkey = key_mix(tkey, (uint64_t)(uint32_t)c->list_id | ((uint64_t)(uint32_t)c->first << 32));
+      tkey = key_mix(tkey, (uint64_t)(uint32_t)c->count);
       tkey = key_mix(tkey, (uint64_t)(uint32_t)sub.x | ((uint64_t)(uint32_t)sub.y << 32));
       tkey = key_mix(tkey, (uint64_t)(uint32_t)sub.w | ((uint64_t)(uint32_t)sub.h << 32));
       if (tkey == 0) tkey = 1;
@@ -14036,6 +14040,9 @@ static uint64_t canvas_chunk_key(const CompWalkChunk *c, int own, const CompMatr
     h = key_double(h, c->clips[k].w);
     h = key_double(h, c->clips[k].h);
     h = key_double(h, c->clips[k].r);
+    // The corners are the clip: changing one inside the maximum radius leaves `r` alone, so the
+    // raster would be reused for a differently clipped canvas.
+    for (int i = 0; i < 8; i++) h = key_double(h, c->clips[k].radii[i]);
   }
   if (!mac_gpu_key_range_canvas(&h, l, (size_t)c->first, (size_t)c->count, 0)) return 0;
   return h == 0 ? 1 : h;
