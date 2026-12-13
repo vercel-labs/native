@@ -9,7 +9,7 @@ import { isScrollContainer, layoutFlexColumn, layoutFlexRow } from "./flex.ts";
 import { gridIntrinsicWidth, gridLanesShrinkWidth, gridShrinkWidth, layoutGrid, layoutGridLanes } from "./grid.ts";
 import { isMulticol, layoutMulticol } from "./multicol.ts";
 import { FloatCtx, Flow } from "./floats.ts";
-import { elideOverflowText, hasInlineContent, layoutOwnText } from "./inline.ts";
+import { hasInlineContent, layoutOwnText } from "./inline.ts";
 import { clampScroll, clampScrollOf } from "./geometry.ts";
 import { placeNestedOutOfFlow, placeOutOfFlow, growTransformedOverflow } from "./positioned.ts";
 import { isQuirks } from "../quirk.ts";
@@ -600,9 +600,6 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
   // A vertical box whose block size comes from its content has none of its own while that content
   // is measured, so nothing inside resolves a percentage against one.
   contentH = layContent(contentBlock && vtext ? NaN : blockAvail);
-  // Text that runs past the content edge of a box that clips it ends in an ellipsis when
-  // `text-overflow` asks for one, just as the box's own text does (see wrapText).
-  elideOverflowText(el, inlineAvail, plL);
   if (contentBlock) {
     // A vertical box's block size, unlike a horizontal block's width, shrinks to its content:
     // the stack of lines is as wide as the columns it holds.

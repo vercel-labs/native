@@ -6,8 +6,8 @@ import { Node, HTMLInputElement, FRAG_TEXT, FRAG_EDGE, EMPTY_LINE, boxKids, lang
 import { isFlexContainer, isGridContainer, isLanesContainer, lineHeightPx, fontKey, lastLineAlign, lineAlign, isRtl, strongDirection } from "../style.ts";
 import { hostAtomicBreakForbidden, hostLineBreakAt, hostLineBreakCount, hostRegisterLineBreaks } from "../host.ts";
 import { layoutBox } from "./box.ts";
-import { borderLeft, borderRight, clipsX, display, flattenContents, hasOwnText, isFloat, isOutOfFlow, isReplaced, len, marginH, marginV, measure, place, relativeOffset, relativeOffsetSum, visibleChildren, zeroIfNaN, inlineEndBorder, inlineStartBorder } from "./box-model.ts";
-import { baselineOffset, ellipsize, firstLineIndent, fontMetrics, intrinsicMaxWidth, intrinsicMinWidth, spacingPx, textWidth, transformText } from "./text.ts";
+import { borderLeft, borderRight, display, flattenContents, hasOwnText, isFloat, isOutOfFlow, isReplaced, len, marginH, marginV, measure, place, relativeOffset, relativeOffsetSum, visibleChildren, zeroIfNaN, inlineEndBorder, inlineStartBorder } from "./box-model.ts";
+import { baselineOffset, firstLineIndent, fontMetrics, intrinsicMaxWidth, intrinsicMinWidth, spacingPx, textWidth, transformText } from "./text.ts";
 import { FloatCtx, clearBottom, lineFitY, floatSlot } from "./floats.ts";
 import { isTableInternal, layoutInlineTableRun, tableRunContentWidth } from "./table.ts";
 
@@ -2162,36 +2162,6 @@ export function layoutInlinePieces(el: Node, pieces: Piece[], innerW: number, pl
     if (!changed) break;
   }
   return used;
-}
-
-/**
- * Cuts the text of `el`'s inline content at its content edge, ending the line in an ellipsis,
- * when `text-overflow` asks for one and the box clips its overflow. A box's own text is treated
- * the same way by wrapText; this is the path for text that arrives as inline content, such as a
- * text node a script inserted. The fragments keep the width they would have had, so the box's
- * scroll width still covers the whole text, as it does in a browser.
- */
-export function elideOverflowText(el: Node, innerW: number, pl: number): void {
-  // The ellipsis replaces text cut off by the inline axis's own overflow.
-  if (el.sv[P.P_TEXT_OVERFLOW] !== P.TO_ELLIPSIS || !clipsX(el)) return;
-  const limit = pl + innerW;
-  let line = -1;
-  let cut = false;
-  for (let i = 0; i < el.fragKind.length; i++) {
-    if (el.fragKind[i] !== FRAG_TEXT) continue;
-    if (el.fragLine[i] !== line) {
-      line = el.fragLine[i];
-      cut = false;
-    }
-    // Once a line has been cut, the text after the ellipsis is not drawn at all.
-    if (cut) {
-      el.fragText[i] = "";
-      continue;
-    }
-    if (el.fragX[i] + el.fragW[i] <= limit + 0.5) continue;
-    el.fragText[i] = ellipsize(el.fragStyle[i], el.fragText[i], limit - el.fragX[i]);
-    cut = true;
-  }
 }
 
 /** Where a run's fragments and line baselines begin, so laying it out can be undone. */

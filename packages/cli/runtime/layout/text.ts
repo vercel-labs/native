@@ -8,7 +8,7 @@ import { hostBackingScale, hostFontAvgCharWidth, hostFontXHeight, hostMeasureTex
 import { isQuirks, quirkHeight } from "../quirk.ts";
 import { evalExpr } from "../../shared/css/length-exprs.ts";
 import { capitalizeText } from "../../shared/css/case.ts";
-import { alignEdge, aspectH, aspectRatio, aspectW, clampContributionW, clampH, clampW, clipsX, containsInline, display, hasOwnText, intrinsicSize, isFloat, isIntrinsicSize, isOutOfFlow, isReplaced, len, marginH, measure, padH, padV, specH, specW, viewport, visibleChildren, zeroIfNaN } from "./box-model.ts";
+import { alignEdge, aspectH, aspectRatio, aspectW, clampContributionW, clampH, clampW, containsInline, display, hasOwnText, intrinsicSize, isFloat, isIntrinsicSize, isOutOfFlow, isReplaced, len, marginH, measure, padH, padV, specH, specW, viewport, visibleChildren, zeroIfNaN } from "./box-model.ts";
 import { Piece, autoClamp, balanceLines, breakLines, breaksAnywhere, hasInlineContent, inlineMaxContent, inlineMinContent, isInlineLevel, itemTextSpacing, measurePieces, piecesMaxContent, piecesMinContent, prettyLines, pushText, splitFlow, trailingSeparators } from "./inline.ts";
 import { hasTableInternalChild, isIgnorableWhitespace, isTableDisplay, isTableInternal, tableMaxContentWidth, tableRunContentWidth } from "./table.ts";
 import { gridIntrinsicWidth } from "./grid.ts";
@@ -1002,13 +1002,9 @@ function ownTextMinWidth(el: Node): number {
 }
 
 /**
- * Cuts `text` back so that it and an ellipsis fit in `avail`. The ellipsis is drawn where the
- * clipped line ends, as `text-overflow: ellipsis` asks.
- */
-/**
  * The line a clamp ends: the text is cut at a word boundary, so the ellipsis follows the last
- * whole word that fits, as Chrome's block-ellipsis does. A cut that already lands on a break
- * keeps every word.
+ * whole word that fits, as the block overflow ellipsis of `line-clamp` does. A cut that already
+ * lands on a break keeps every word (CSS Overflow 3, 5.2).
  */
 export function ellipsizeWords(el: Node, text: string, avail: number): string {
   const ell = "\u2026";
@@ -1026,20 +1022,6 @@ export function ellipsizeWords(el: Node, text: string, avail: number): string {
     if (sp > 0) end = sp;
   }
   return text.slice(0, end).replace(/ +$/, "") + ell;
-}
-
-export function ellipsize(el: Node, text: string, avail: number): string {
-  const ell = "\u2026";
-  if (textWidth(el, ell) > avail) return ell;
-  let lo = 0;
-  let hi = text.length;
-  while (lo < hi) {
-    const mid = (lo + hi + 1) >> 1;
-    if (textWidth(el, text.slice(0, mid) + ell) <= avail) lo = mid;
-    else hi = mid - 1;
-  }
-  // Spaces cut off at the end would sit between the last glyph and the ellipsis.
-  return text.slice(0, lo).replace(/ +$/, "") + ell;
 }
 
 /**
@@ -1209,17 +1191,6 @@ export function wrapText(el: Node, maxWidth: number): void {
       const avail = maxWidth - (i === 0 ? indent : 0);
       el.lines[i] = ellipsizeWords(el, el.lines[i], avail);
       el.lineWidths[i] = textWidth(el, el.lines[i]);
-    }
-  }
-  // A line that runs past the content edge ends in an ellipsis when `text-overflow` asks for
-  // one; the rest is clipped away (so this only shows with `overflow` other than visible).
-  if (el.sv[P.P_TEXT_OVERFLOW] === P.TO_ELLIPSIS && clipsX(el)) {
-    for (let i = 0; i < el.lines.length; i++) {
-      const avail = maxWidth - (i === 0 ? indent : 0);
-      if (el.lineWidths[i] > avail + 0.5) {
-        el.lines[i] = ellipsize(el, el.lines[i], avail);
-        el.lineWidths[i] = textWidth(el, el.lines[i]);
-      }
     }
   }
 }
