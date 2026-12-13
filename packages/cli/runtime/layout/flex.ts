@@ -3,7 +3,7 @@
 import * as P from "../../shared/props.ts";
 import { settleNode } from "./incremental.ts";
 import { Node, boxKids } from "../dom.ts";
-import { isFlexContainer, isGridContainer, isLanesContainer, isRtl, isVerticalText, lineHeightPx, usedWritingMode } from "../style.ts";
+import { isFlexContainer, isGridContainer, isLanesContainer, isRtl, isSidewaysText, isVerticalText, lineHeightPx, usedWritingMode } from "../style.ts";
 import { fitHeight, layoutBox } from "./box.ts";
 import { alignEdge, alignOffset, aspectH, aspectRatio, aspectW, clampH, clampW, contentEdge, display, hasNaturalSize, inlineMirrored, intrinsicSize, isOutOfFlow, isReplaced, isScroller, len, marginH, marginV, padH, padV, place, sizeUnit, specH, specW, visibleChildren, zeroIfNaN, isSvgElement, isIntrinsicSize } from "./box-model.ts";
 import { baselineOffset, contentMaxWidth, contentMinWidth, maxContentWidth, minContentWidth } from "./text.ts";
@@ -237,7 +237,7 @@ function lineBaselineSet(el: Node, items: Node[], ln: number[], startEdge: boole
   }
   const c = items[startEdge ? atStart : atEnd];
   const b = startEdge ? naturalBaseline(c) : naturalLastBaseline(c);
-  return c.y + (b >= 0 ? b : c.h);
+  return c.y + (b >= 0 ? b : rowSynthesizedBaseline(el, c));
 }
 
 /** An item's own first or last (`last`) baseline along a row's cross axis, the container's block
@@ -270,12 +270,30 @@ function rowLastGroup(el: Node, c: Node, mode: number): boolean {
 
 /** A row item's baseline metrics along the cross axis: the distance from its top margin edge to
  *  its baseline (the ascent) and from that baseline to its bottom margin edge (the descent),
- *  with margins `mt` and `mb`. An item without a baseline synthesizes one from its border box's
- *  line-under edge, where all of the border box is ascent (CSS Align 9.1, CSS Flexbox 8.3). */
+ *  with margins `mt` and `mb`. An item without a baseline synthesizes one from its border box
+ *  (CSS Align 9.1, CSS Flexbox 8.3): on its line-under edge, where all of the border box is
+ *  ascent, or halfway across the box when the central baseline is the dominant one there
+ *  (CSS Writing Modes 4.2). */
 function rowBaselineMetrics(el: Node, c: Node, last: boolean, mt: number, mb: number): [number, number] {
   const own = rowItemBaseline(el, c, last);
-  const b = own >= 0 ? own : c.h;
+  const b = own >= 0 ? own : rowSynthesizedBaseline(el, c);
   return [mt + b, c.h - b + mb];
+}
+
+/** Where a row item with no baseline synthesizes one from its border box: the alphabetic
+ *  (line-under) baseline on the box's block-end edge, which leaves all of the border box as
+ *  ascent, unless the central baseline is the dominant one and sits halfway across it instead —
+ *  as it does for vertical text that is not set sideways (CSS Align 9.1, CSS Writing Modes
+ *  4.2, 5.1). */
+function rowSynthesizedBaseline(el: Node, c: Node): number {
+  return centralDominant(el) ? c.h / 2 : c.h;
+}
+
+/** Whether a box aligns on the central baseline rather than the alphabetic one: a vertical
+ *  writing mode makes the central baseline dominant, unless its text is set sideways, which
+ *  keeps the alphabetic one (CSS Writing Modes 4.2, 5.1). */
+function centralDominant(el: Node): boolean {
+  return isVerticalText(el) && !isSidewaysText(el) && el.sv[P.P_TEXT_ORIENTATION] !== P.TO_SIDEWAYS;
 }
 
 /** A column flex item's inline-axis baseline: its offset across the container from the item's
