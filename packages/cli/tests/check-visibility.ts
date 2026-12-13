@@ -1,7 +1,9 @@
 // Element.checkVisibility(): CSSOM View 5's answer to "is this element potentially visible". An
 // element without a box — detached, display: none above it or on it, display: contents itself, a
-// shadow host's child no slot took — is not visible; the options add the opacity, visibility and
-// content-visibility: auto checks the spec defines, each reading the flat tree.
+// shadow host's child no slot took, a slot's fallback content an assignment replaced — is not
+// visible; the options add the opacity, visibility and content-visibility: auto checks the spec
+// defines, each reading the flat tree. The options are a WebIDL dictionary, so they are converted
+// — members read once each, in IDL order — before the element's box is looked at.
 //   npm test
 
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
@@ -162,6 +164,119 @@ test(function () {
 }, "checkVisibility() walks the flat tree's ancestors");
 </script>`);
 
+// A slot that was given nodes stands for them, so its own children — the fallback content written
+// inside it — are not in the flat tree at all, and neither is anything under them. Losing the
+// assignment brings the fallback back.
+page("slot-fallback", `
+<div class="fallback-host"></div>
+<div class="fallback-text-host"></div>
+<script>
+var fallbackHost = document.querySelector(".fallback-host");
+var fallbackShadow = fallbackHost.attachShadow({ mode: "open" });
+var fallbackSlot = document.createElement("slot");
+fallbackSlot.name = "slot";
+var fallback = document.createElement("div");
+var fallbackChild = document.createElement("div");
+fallback.appendChild(fallbackChild);
+fallbackSlot.appendChild(fallback);
+fallbackShadow.appendChild(fallbackSlot);
+
+var textHost = document.querySelector(".fallback-text-host");
+var textShadow = textHost.attachShadow({ mode: "open" });
+var textSlot = document.createElement("slot");
+var textFallback = document.createElement("div");
+textSlot.appendChild(textFallback);
+textShadow.appendChild(textSlot);
+
+test(function () {
+  assert_true(fallback.checkVisibility(), "a slot nothing was given shows its fallback");
+  assert_true(fallbackChild.checkVisibility(), "and so is the content under the fallback");
+  var light = document.createElement("div");
+  light.setAttribute("slot", "slot");
+  fallbackHost.appendChild(light);
+  assert_true(light.checkVisibility(), "the element the slot took has a box");
+  assert_false(fallback.checkVisibility(), "an assigned node replaces the fallback");
+  assert_false(fallbackChild.checkVisibility(), "which takes everything under it out of the flat tree");
+  light.remove();
+  assert_true(fallback.checkVisibility(), "with the assignment gone the fallback is drawn again");
+  assert_true(fallbackChild.checkVisibility(), "and so is the content under it");
+}, "checkVisibility() follows a slot's assigned nodes, not its fallback");
+
+test(function () {
+  assert_true(textFallback.checkVisibility(), "a default slot with only fallback shows it");
+  var text = document.createTextNode("assigned text");
+  textHost.appendChild(text);
+  assert_false(textFallback.checkVisibility(), "assigned text replaces the fallback too");
+  text.remove();
+  assert_true(textFallback.checkVisibility(), "taking the text away brings the fallback back");
+}, "checkVisibility() counts assigned text as an assignment");
+</script>`);
+
+// The options are a WebIDL dictionary: each member is read once, in the IDL's order, and by
+// boolean coercion, before the element's box is looked at; null and undefined are the empty
+// dictionary, and any other value that isn't an object is a TypeError.
+page("options", `
+<div><div><div id="deep">deep</div></div></div>
+<div id="shown">shown</div>
+<div id="transparent" style="opacity:0">transparent</div>
+<div id="invisible" style="visibility:hidden">invisible</div>
+<div id="nobox" style="display:none">none</div>
+<script>
+test(function () {
+  var number: any = { checkOpacity: 1 };
+  assert_false(transparent.checkVisibility(number), "1 asks for the opacity check");
+  var alias: any = { opacityProperty: 1 };
+  assert_false(transparent.checkVisibility(alias), "the alias converts the same way");
+  var text: any = { checkOpacity: "false" };
+  assert_false(transparent.checkVisibility(text), 'a non-empty string is true, even "false"');
+  var zero: any = { checkOpacity: 0 };
+  assert_true(transparent.checkVisibility(zero), "0 is false");
+  var empty: any = { checkVisibilityCSS: "" };
+  assert_true(invisible.checkVisibility(empty), "an empty string is false");
+  assert_false(invisible.checkVisibility({ checkVisibilityCSS: true }), "and true asks for the check");
+}, "checkVisibility() converts each option member to a boolean");
+
+test(function () {
+  var number: any = 1;
+  assert_throws_js(TypeError, function () { shown.checkVisibility(number); },
+    "a number is not a dictionary");
+  var text: any = "";
+  assert_throws_js(TypeError, function () { shown.checkVisibility(text); },
+    "a string is not a dictionary");
+  var flag: any = true;
+  assert_throws_js(TypeError, function () { nobox.checkVisibility(flag); },
+    "a primitive is refused before the box is looked at");
+  var nothing: any = null;
+  assert_true(shown.checkVisibility(nothing), "null is the empty dictionary");
+  assert_false(nobox.checkVisibility(nothing), "and the box still decides the answer");
+  assert_true(shown.checkVisibility(undefined), "undefined is the empty dictionary too");
+}, "checkVisibility() takes a dictionary or nothing at all");
+
+test(function () {
+  var reads: string[] = [];
+  var options: any = {
+    get checkOpacity() { reads.push("checkOpacity"); return false; },
+    get checkVisibilityCSS() { reads.push("checkVisibilityCSS"); return false; },
+    get contentVisibilityAuto() { reads.push("contentVisibilityAuto"); return false; },
+    get opacityProperty() { reads.push("opacityProperty"); return false; },
+    get visibilityProperty() { reads.push("visibilityProperty"); return false; },
+  };
+  assert_false(nobox.checkVisibility(options), "a display: none element is not visible");
+  assert_equals(reads.join(","),
+    "checkOpacity,checkVisibilityCSS,contentVisibilityAuto,opacityProperty,visibilityProperty",
+    "every member is read once, in the order the IDL lists them");
+  assert_false(nobox.checkVisibility(options), "the next call converts them again");
+  assert_equals(reads.length, 10, "one read per member per call");
+}, "checkVisibility() converts its options before it looks at the box");
+
+test(function () {
+  var reads = 0;
+  var options: any = { get contentVisibilityAuto() { reads++; return true; } };
+  assert_true(deep.checkVisibility(options), "nothing above the element skips its contents");
+  assert_equals(reads, 1, "contentVisibilityAuto is read once, whatever the depth");
+}, "checkVisibility() reads a member once");
+</script>`);
+
 // HTML's rendering rules hide a closed details element's content — its ::details-content box has
 // content-visibility: hidden — and keep the summary it heads itself with.
 page("details", `
@@ -227,7 +342,7 @@ function check(name: string, ok: boolean, detail = ""): void {
   if (!ok) failed++;
   console.log(`${ok ? "ok  " : "FAIL"} ${name}${ok || detail === "" ? "" : ` — ${detail}`}`);
 }
-for (const name of ["box", "css", "content-visibility", "shadow", "details", "listbox"]) {
+for (const name of ["box", "css", "content-visibility", "shadow", "slot-fallback", "options", "details", "listbox"]) {
   const got = results.find((x) => x.path === `pages/${name}.html`);
   check(`pages/${name}.html`, got !== undefined && got.status === "pass",
     got === undefined ? "missing" : `${got.status}: ${got.reason ?? ""}`);

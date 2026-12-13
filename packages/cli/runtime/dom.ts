@@ -4405,6 +4405,29 @@ export type CheckVisibilityOptions = {
 };
 
 /**
+ * `checkVisibility()`'s argument converted as WebIDL converts a CheckVisibilityOptions argument:
+ * an object whose five members are read once each, in the IDL's order, and by boolean coercion,
+ * so `{ checkOpacity: 1 }` asks for the opacity check and a getter runs exactly once. A missing
+ * argument is the empty dictionary, and so is null; anything else that isn't an object — a
+ * number, a string, a boolean — is the TypeError dictionary conversion raises.
+ */
+function checkVisibilityOptions(arg: any): CheckVisibilityOptions {
+  if (arg === undefined || arg === null) return {};
+  const kind = typeof arg;
+  if (kind !== "object" && kind !== "function") {
+    throw new TypeError("The provided value is not of a dictionary type.");
+  }
+  // The members are read in the order the IDL lists them, all of them before any check runs.
+  return {
+    checkOpacity: dictBool(arg, "checkOpacity", false),
+    checkVisibilityCSS: dictBool(arg, "checkVisibilityCSS", false),
+    contentVisibilityAuto: dictBool(arg, "contentVisibilityAuto", false),
+    opacityProperty: dictBool(arg, "opacityProperty", false),
+    visibilityProperty: dictBool(arg, "visibilityProperty", false),
+  };
+}
+
+/**
  * Brings the page's computed styles up to date, as a browser does for a DOM call that reads
  * them: a class set in the same task counts before the next frame.
  */
@@ -4819,19 +4842,37 @@ function isBeingRendered(el: Element): boolean {
 }
 
 /**
+ * Whether a `<slot>` stands for the nodes it was given rather than its own children: the flat tree
+ * takes a slot's assigned nodes when it has any, and keeps the slot's fallback children only when
+ * it has none. A manual assignment may name a node that isn't the host's child; that node is not
+ * slotted there, so the fallback stays.
+ */
+function slotStandsForAssigned(slot: Element): boolean {
+  const host = slotHost(slot);
+  if (host === null) return false;
+  for (const n of assignedOf(slot)) if (n.parentNode === host) return true;
+  return false;
+}
+
+/**
  * The node above `n` in the flat tree: the slot that took a shadow host's child, or the element
- * that hosts a shadow tree's root.
+ * that hosts a shadow tree's root. A slot's fallback child that an assignment replaced has no
+ * node above it, because it is not in the flat tree at all.
  */
 function flatParentOf(n: Node): Node | null {
   if (shadowTrees > 0 && n instanceof Element && n.assignedSlot !== null) return n.assignedSlot;
   if (n instanceof ShadowRoot) return n.host;
-  return n.parentNode;
+  const parent = n.parentNode;
+  if (parent instanceof Element && parent.localName === "slot" && slotStandsForAssigned(parent)) return null;
+  return parent;
 }
 
 /**
  * Whether a node stands in the flat tree, the tree boxes are made in: a shadow host's child that
  * no slot took is outside it, and so is every node under that child. A shadow tree's own nodes
- * are in it through the element that hosts the tree.
+ * are in it through the element that hosts the tree. A slot that was given nodes stands for them,
+ * not for the fallback content written inside it, so that content and everything under it is
+ * outside the flat tree too.
  */
 function inFlatTree(n: Node): boolean {
   let node: Node = n;
@@ -4840,6 +4881,9 @@ function inFlatTree(n: Node): boolean {
     const parent = node.parentNode;
     if (parent === null) return node.nodeType === 9;
     if (parent instanceof ShadowRoot) { node = parent.host; continue; }
+    if (parent instanceof Element && parent.localName === "slot" && slotStandsForAssigned(parent)) {
+      return false;
+    }
     if (parent instanceof Element && parent.shadowTree() !== null) {
       if (node.assignedSlot === null) return false;
       node = node.assignedSlot;
@@ -6168,13 +6212,17 @@ export class Element extends Node {
    * `opacityProperty`) hides an element that is, or sits under something, fully transparent, and
    * `checkVisibilityCSS` (or `visibilityProperty`) hides one computed `visibility: hidden` or
    * `collapse`; `contentVisibilityAuto` hides everything a `content-visibility: auto` ancestor
-   * skips while it is off screen.
+   * skips while it is off screen. The argument is converted before layout is settled, as WebIDL
+   * converts a dictionary argument ahead of the operation's steps: a getter runs once, in IDL
+   * order, and a value that isn't an object is a TypeError whatever the element's box is. It is
+   * declared `any` for that reason: the conversion takes whatever a script passes, as the binding
+   * layer does in a browser, rather than having the call refuse a value of the wrong shape.
    */
-  checkVisibility(options?: CheckVisibilityOptions): boolean {
+  checkVisibility(options?: any): boolean {
+    const o: CheckVisibilityOptions = checkVisibilityOptions(options);
     // The box and the styles the answer reads are the page's as of this call: a style or a class
     // written a moment ago counts, as a browser's layout query settles them first.
     flushLayoutHook();
-    const o: CheckVisibilityOptions = options === undefined || options === null ? {} : options;
     if (!this.hasBox()) return false;
     const opacity = o.opacityProperty === true || o.checkOpacity === true;
     if (opacity && this.sv[P.P_OPACITY] === 0) return false;
