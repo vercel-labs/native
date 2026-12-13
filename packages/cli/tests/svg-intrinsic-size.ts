@@ -1,6 +1,7 @@
 // An inline <svg>'s natural size comes from its width and height attributes when they are absolute
-// lengths; a percentage or a missing attribute is no natural dimension, so it never resolves
-// against the viewport (SVG 2 §8.12). Its natural ratio is width over height when both are
+// lengths, parsed as CSS lengths so a unit converts to px and a bare number is user units; a
+// percentage, `auto`, an invalid value or a missing attribute is no natural dimension, so it never
+// resolves against the viewport (SVG 2 §8.12). Its natural ratio is width over height when both are
 // absolute, else the viewBox's, and that ratio gives the dimension an attribute leaves out (CSS
 // Images 3 §5.3.1). A box with a ratio and no natural size stretches into the space it has for
 // its max-content size and contributes zero to its container's intrinsic width (CSS Sizing 3 §5.1).
@@ -33,13 +34,22 @@ svg { vertical-align: top; }
 <div class="tall"><svg id="mch-h" class="mch" height="40" viewBox="0 0 4 1"></svg></div>
 <div class="tall"><svg id="mch-wh" class="mch" width="40" height="40" viewBox="0 0 4 1"></svg></div>
 <div class="tall"><svg id="mch-vb" class="mch" viewBox="0 0 4 1"></svg></div>
+<div class="fixed"><svg id="mc-in" class="mc" width="1in" viewBox="0 0 4 1"></svg></div>
+<div class="fixed"><svg id="mc-inh" class="mc" height="1in" viewBox="0 0 4 1"></svg></div>
+<div class="fixed"><svg id="mc-pc" class="mc" width="6pc" viewBox="0 0 4 1"></svg></div>
+<div class="fixed"><svg id="mc-em" class="mc" width="2em" viewBox="0 0 4 1"></svg></div>
+<div class="fixed"><svg id="mc-junk" class="mc" width="40garbage" height="40" viewBox="0 0 4 1"></svg></div>
+<div class="fixed"><svg id="mc-junk-gap" class="mc" width="40 px" height="40" viewBox="0 0 4 1"></svg></div>
+<div class="fixed"><svg id="mc-auto" class="mc" width="auto" height="40" viewBox="0 0 4 1"></svg></div>
+<div class="fixed"><svg id="mc-zero" class="mc" width="0" viewBox="0 0 4 1"></svg></div>
 <script src="app.ts"></script>
 </body></html>`;
 
 const SCRIPT = `
 const out: string[] = [];
 for (const id of ["mc-none","mc-h","mc-w","mc-wh","mc-vb","box-vb","in-vb","box-h","in-h","box-pct","in-pct",
-  "box-pct100","in-pct100","mch-h","mch-wh","mch-vb"]) {
+  "box-pct100","in-pct100","mch-h","mch-wh","mch-vb","mc-in","mc-inh","mc-pc","mc-em","mc-junk","mc-junk-gap",
+  "mc-auto","mc-zero"]) {
   const el = document.getElementById(id)!;
   out.push(id + "=" + el.clientWidth + "x" + el.clientHeight);
 }
@@ -60,6 +70,18 @@ const want = [
   "mch-h=160x40", // height: max-content is the natural height; the width follows the ratio
   "mch-wh=40x40", // the natural height, not the width transferred through the viewBox
   "mch-vb=400x100", // ratio only: fills the block, the ratio gives the height
+  // A unit converts to CSS px, so `1in` is 96 and not a bare 1 (SVG 1.1 §4.2): the width is the
+  // natural width the max-content box takes, and the viewBox's ratio gives the height.
+  "mc-in=96x24",
+  "mc-inh=384x96", // 1in is a natural height of 96; the viewBox's ratio gives the width
+  "mc-pc=96x24", // 6pc is 96px
+  "mc-em=32x8", // font-relative units follow the element's 16px font
+  // A value the length parser rejects is no declaration, so it leaves the size to the other
+  // attribute and the ratio: `40garbage` is not a width of 40, nor is `40 px`.
+  "mc-junk=160x40",
+  "mc-junk-gap=160x40",
+  "mc-auto=160x40", // auto is unresolved, not a natural width of zero
+  "mc-zero=0x0", // a zero length is a natural width and ratio of zero, not an absent one
 ];
 
 const dir = mkdtempSync(join(tmpdir(), "native-svg-intrinsic-"));

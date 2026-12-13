@@ -7,9 +7,11 @@ import type { Element, Node } from "../dom.ts";
 import { hostMeasureText } from "../host.ts";
 import { imageHasSize, imageObjectSize, imageRatio, imageSize, orientedImage } from "../images.ts";
 import { svgViewBox } from "../svg.ts";
-import { cqUnitPx, exprLength, isFlexContainer, isGridContainer, isLanesContainer, isRtl, isVerticalText, usedWritingMode } from "../style.ts";
+import { cqUnitPx, exprLength, isFlexContainer, isGridContainer, isLanesContainer, isRtl, isVerticalText, lineHeightPx, usedWritingMode } from "../style.ts";
 import { viewport } from "../viewport.ts";
 import { isQuirks, quirkHeight } from "../quirk.ts";
+import { parseLength } from "../../shared/css/declarations.ts";
+import type { Len } from "../../shared/css/declarations.ts";
 import { evalExpr } from "../../shared/css/length-exprs.ts";
 import { clipMarginRows } from "../../shared/css/properties/box.ts";
 import { contentMaxWidth, contentMinWidth, fontMetrics, textWidth } from "./text.ts";
@@ -290,9 +292,10 @@ function naturalRatio(el: Node): number {
  */
 export function hasNaturalSize(el: Node): boolean {
   if (!isReplaced(el) || el.localName === "canvas" || el.localName === "video") return true;
-  // An inline <svg> has a size of its own when either of its width and height attributes is an
-  // absolute length: the ratio, or the 300-by-150 default, gives the other dimension (CSS Images
-  // 3 §5.3.1). A missing or percentage attribute is no natural dimension (SVG 2 §8.12).
+  // An inline <svg> has a size of its own when either of its width and height attributes is a
+  // length that resolves to px: the ratio, or the 300-by-150 default, gives the other dimension
+  // (CSS Images 3 §5.3.1). A missing, percentage or invalid attribute is no natural dimension
+  // (SVG 2 §8.12).
   if (isSvgElement(el)) {
     const e = el as Element;
     return svgNaturalLength(e, "width") !== null || svgNaturalLength(e, "height") !== null;
@@ -847,23 +850,58 @@ export function isReplaced(el: Node): boolean {
 }
 
 /**
- * An <svg>'s width or height attribute as a natural dimension in px, or null when it gives none:
- * only an absolute length is one. A percentage resolves against a containing block the image's
- * own size can't depend on, so it is no natural dimension, as a missing attribute isn't (SVG 2
- * §8.12); it still sizes the box, through the presentation hint it maps to.
+ * A parsed SVG geometry length in CSS px, or NaN when it doesn't resolve to one: a percentage is
+ * resolved against a containing block the image's own size can't depend on, and `auto` leaves the
+ * size to the default sizing algorithm, so neither names a length here (SVG 2 §8.12).
+ */
+function svgLengthPx(el: Element, l: Len): number {
+  const v = l.v;
+  // A container query unit measures the nearest container's content box.
+  if (l.u >= P.U_CQW && l.u <= P.U_CQMAX) return cqUnitPx(el, v, l.u);
+  switch (l.u) {
+    case P.U_PX: case P.U_NONE: return v;
+    case P.U_EM: return v * el.sv[P.P_FONT_SIZE];
+    case P.U_REM: return v * rootFontSize();
+    case P.U_EX: return v * fontMetrics(el)[2];
+    case P.U_CH: return v * textWidth(el, "0");
+    case P.U_LH: return v * lineHeightPx(el);
+    case P.U_VW: return (v / 100) * viewport.w;
+    case P.U_VH: return (v / 100) * viewport.h;
+    // A calc() over absolute and font-relative lengths resolves without a percentage base; one
+    // that reaches a percentage multiplies it by a base of NaN, which is no length.
+    case P.U_EXPR: return exprLength(el, v, NaN, el.sv[P.P_FONT_SIZE]);
+    default: return NaN;
+  }
+}
+
+/**
+ * An <svg>'s width or height attribute as a natural dimension in px, or null when it gives none.
+ * The value is parsed as an SVG length, so a bare number is user units (CSS px) and a unit is
+ * converted: `1in` is 96 and `2em` follows the element's font (SVG 1.1 §4.2). Only a length that
+ * resolves to px is a natural dimension: a percentage resolves against a containing block the
+ * image's own size can't depend on, and `auto` leaves the size to the default sizing algorithm, so
+ * neither is one, as a missing attribute isn't (SVG 2 §8.12); both still size the box, through the
+ * presentation hint they map to. A value the length parser rejects is no declaration at all, so it
+ * leaves `auto` in its place and is no natural dimension either. A length of zero is a natural
+ * dimension of zero, not an absent one.
  */
 function svgNaturalLength(el: Element, name: string): number | null {
   const raw = el.getAttribute(name);
   if (raw === null) return null;
   const s = raw.trim();
-  if (s.endsWith("%")) return null;
-  const n = parseFloat(s);
-  return Number.isFinite(n) && n >= 0 ? n : null;
+  // SVG's attribute grammar reads a bare number as user units, where CSS wants a unit.
+  const bare = /^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$/.test(s);
+  const l = bare ? { v: parseFloat(s), u: P.U_PX } : parseLength(s, true);
+  // An unresolvable unit and an invalid value both leave no length: NaN is neither a size nor a
+  // zero, and a negative width or height is an error rather than a size.
+  if (l === null) return null;
+  const px = svgLengthPx(el, l);
+  return px >= 0 ? px : null;
 }
 
 /**
  * An <svg>'s natural aspect ratio, or 0 when it has none (SVG 2 §8.12): width over height when
- * both attributes are absolute lengths, otherwise the viewBox's. A zero width or height would make
+ * both attributes give a natural length, otherwise the viewBox's. A zero width or height would make
  * a degenerate ratio, which is no ratio, so the viewBox gives it then too. The 300-by-150 size an
  * <svg> falls back to is a default, not a ratio of its own.
  */
