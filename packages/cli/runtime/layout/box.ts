@@ -27,7 +27,7 @@ import { frameTimes } from "../frame-times.ts";
  * at the inline size the same keyword names (CSS Sizing 3). A box that is already being measured
  * for its own height doesn't measure again; that height comes back as unknown.
  */
-function intrinsicBlockH(el: Node, u: number, cbW: number, cbH: number): number {
+export function intrinsicBlockH(el: Node, u: number, cbW: number, cbH: number): number {
   // A replaced box's block size at a definite inline size is that size through its ratio: the
   // image's own proportions decide it, not the size its content would take.
   if (isReplaced(el)) {
