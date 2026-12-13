@@ -107,7 +107,11 @@ export function flexProperty(prop: string, value: string, out: Decl[]): string |
       return single(prop, value, P.P_FLEX_BASIS, true, out, true, true);
     case "flex":
       {
-      const parts = value.split(/\s+/);
+      // The parts split on whitespace outside a function: a math function keeps the spaces of its
+      // own sum, so `flex: 0 0 calc(10px + 10%)` is three components and not five (CSS Syntax 3
+      // §5.5.8 component values; CSS Flexbox 1 §7.1 `flex: <grow> <shrink>? || <basis>`).
+      const parts = splitValue(value);
+      if (parts.length === 0) return `unsupported value '${value}' for 'flex'`;
       if (value === "none") {
         out.push({ p: P.P_FLEX_GROW, v: 0, u: 0 }, { p: P.P_FLEX_SHRINK, v: 0, u: 0 }, { p: P.P_FLEX_BASIS, v: 0, u: P.U_AUTO });
         return null;
