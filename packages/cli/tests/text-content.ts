@@ -100,6 +100,58 @@ const nil = document.createElement("div");
 nil.appendChild(document.createTextNode(""));
 nil.textContent = null;
 log("null " + show(nil.textContent) + " " + String(nil.firstChild === null));
+
+// §4.4 sends a CharacterData assignment through replace data, so a live range endpoint inside
+// the data that was replaced moves to the start of the replacement instead of keeping an offset
+// the new data may not have.
+const rangeText = document.createTextNode("abcd");
+const textRange = document.createRange();
+textRange.setStart(rangeText, 3);
+textRange.collapse(true);
+rangeText.textContent = "x";
+log("range text " + String(textRange.startOffset) + " " + String(textRange.endOffset) + " " +
+  rangeText.data);
+
+// A range spanning the replaced stretch collapses at the replacement's start: both endpoints
+// were inside it.
+const spanText = document.createTextNode("abcd");
+const spanRange = document.createRange();
+spanRange.setStart(spanText, 1);
+spanRange.setEnd(spanText, 4);
+spanText.textContent = "xy";
+log("range span " + String(spanRange.startOffset) + " " + String(spanRange.endOffset) + " " +
+  spanText.data);
+
+const rangeComment = document.createComment("abcd");
+const commentRange = document.createRange();
+commentRange.setStart(rangeComment, 2);
+commentRange.collapse(true);
+rangeComment.textContent = "x";
+log("range comment " + String(commentRange.startOffset) + " " + rangeComment.data);
+
+const rangePi = document.createProcessingInstruction("x", "abcd");
+const piRange = document.createRange();
+piRange.setStart(rangePi, 3);
+piRange.collapse(true);
+rangePi.textContent = "x";
+log("range pi " + String(piRange.startOffset) + " " + rangePi.data + " " + rangePi.target);
+
+const rangeCdata = xml.createCDATASection("abcd");
+const cdataRange = document.createRange();
+cdataRange.setStart(rangeCdata, 2);
+cdataRange.collapse(true);
+rangeCdata.textContent = "x";
+log("range cdata " + String(cdataRange.startOffset) + " " + rangeCdata.data);
+
+// The replacement is a characterData mutation to an observer, as the data assignment is.
+const rangeObserver = new MutationObserver(() => {});
+rangeObserver.observe(rangeText, { characterData: true, characterDataOldValue: true });
+rangeText.textContent = "yz";
+const rangeRecords = rangeObserver.takeRecords();
+rangeObserver.disconnect();
+log("range record " + String(rangeRecords.length) + " " +
+  (rangeRecords.length > 0 ? String(rangeRecords[0].type) + " " + String(rangeRecords[0].oldValue) : "-") +
+  " " + rangeText.data);
 `;
 
 const EXPECTED_LOG = [
@@ -121,6 +173,12 @@ const EXPECTED_LOG = [
   'template set "x" "hi" <b>hi</b> 1',
   'number "42" 1 true',
   'null "" true',
+  "range text 0 0 x",
+  "range span 0 0 xy",
+  "range comment 0 x",
+  "range pi 0 x x",
+  "range cdata 0 x",
+  "range record 1 characterData x yz",
 ];
 
 let failed = 0;

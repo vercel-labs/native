@@ -3111,7 +3111,12 @@ export class Node extends EventTarget {
     // CharacterData takes the text as its data, and writing a document's or a doc type's text
     // does nothing, so a document keeps its root element.
     if (t === 3 || t === 4 || t === 7 || t === 8) {
-      this.setText(text);
+      // §4.4 gives a CharacterData node the whole-data replacement: replace data with offset 0
+      // and the node's length. That moves a live range endpoint inside the old data to the start
+      // of the replacement, where raw assignment would leave a stale offset, and it reports the
+      // change to observers as a characterData mutation.
+      if (t === 7) (this as unknown as ProcessingInstruction).replaceData(0, this.ownText.length, text);
+      else (this as unknown as Text).replaceData(0, this.ownText.length, text);
       return;
     }
     if (t === 9 || t === 10) return;
