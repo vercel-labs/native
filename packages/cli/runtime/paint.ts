@@ -1324,9 +1324,10 @@ function lineDecorationText(el: Node, frags: readonly number[]): Map<Node, DecoT
     if (el.fragKind[i] !== FRAG_TEXT) return null;
     const s = el.fragStyle[i];
     const size = s.sv[P.P_FONT_SIZE];
-    // A hidden run paints nothing, and a zero font size draws no line; both are left out of the
-    // text the line's decorations are measured from, as browsers leave them out of layout.
-    if (s.sv[P.P_VISIBILITY] !== P.VIS_VISIBLE || !(size > 0)) return null;
+    // A hidden run paints nothing but still takes part in layout, so its text still counts
+    // toward the line's decoration thickness, offset and top edge; only its drawing is skipped
+    // (CSS Text Decoration 4 §2). A zero font size draws no line and is left out.
+    if (!(size > 0)) return null;
     return { size, ascent: fontMetrics(s)[0] };
   }, (i, visit) => eachDecoratingBox(el.fragStyle[i], visit));
 }
@@ -1446,6 +1447,8 @@ interface LineRun {
   extraLetter: number;
   hang: number;
   deco: DecoSegment[];
+  /** The ::first-letter style when this run owns the line's first letter, else null. */
+  letter: Element | null;
 }
 
 /**
@@ -1739,6 +1742,16 @@ function paintFragments(el: Node, x: number, y: number, opacity: number, bsign: 
       const hang = i === lastRun && (extraWord !== 0 || extraLetter !== 0) ? trailingSeparators(text) : 0;
       // The line box's top in the turned frame's coordinates, which the block axis may flip.
       const top = blockTop(el.fragTop[i], lh);
+      // ::first-letter paints the very first glyph of the first line, and the rest of that run
+      // keeps the line's colour (CSS Pseudo-Elements 4 §2.2). The first run with text on line 0
+      // owns the letter whether or not this frame paints it, so ownership is settled before the
+      // damage cull: a later run the damage reaches must not take the styling for the glyph an
+      // earlier, clean run already put on screen.
+      let letter: Element | null = null;
+      if (firstLetterStyle !== null && !letterDone && text.trim() !== "") {
+        letterDone = true;
+        letter = firstLetterStyle;
+      }
       // A damaged frame skips a run the damage doesn't reach; its pixels are already on screen.
       // A text shadow reaches past the run's own rectangle; a run that has one is painted whole.
       // The run is drawn in the scroll container's page coordinates and the damage is the
@@ -1750,7 +1763,7 @@ function paintFragments(el: Node, x: number, y: number, opacity: number, bsign: 
       const lineBase = blockBase(el.lineBaseline[el.fragLine[i]]);
       const deco = decorationSegments(s, tx, lineBase, el.fragW[i], sop, decoMetrics);
       runs.push({ style: s, text, x: tx, top, lh, color, opacity: sop, part, colors, start,
-        extraWord, extraLetter, hang, deco });
+        extraWord, extraLetter, hang, deco, letter });
       // The run's shadow layer: its glyphs and its share of the decorations, one shadow each
       // (CSS Text Decoration 3 §4).
       paintTextShadows(s, text, tx, top, lh, color, sop, extraWord, extraLetter, deco, el.fragW[i]);
@@ -1760,22 +1773,13 @@ function paintFragments(el: Node, x: number, y: number, opacity: number, bsign: 
     // line through it, so only a line-through covers the glyph it crosses.
     for (const run of runs) {
       const s = run.style;
-      // ::first-letter paints the very first glyph of the first line, and the rest of that run
-      // keeps the line's colour. The first run with text on line 0 owns the letter whether or not
-      // this frame paints it: a later run the damage reaches must not take the styling for the
-      // glyph an earlier, clean run already put on screen.
-      let letter: Element | null = null;
-      if (firstLetterStyle !== null && !letterDone && run.text.trim() !== "") {
-        letterDone = true;
-        letter = firstLetterStyle;
-      }
       paintHighlightBackgrounds(s, s, run.text, run.x, run.top, run.lh, run.start);
       if (run.part !== null) {
         paintSelectionPart(s, run.text, run.x, run.top, run.lh, run.part,
           run.colors[0] >= 0 ? run.colors[0] : systemSelectionColor(s));
       }
       paintDecorations(run.deco, DECO_UNDER);
-      paintLineText(s, run.text, run.x, run.top, run.lh, run.color, run.opacity, letter, run.part,
+      paintLineText(s, run.text, run.x, run.top, run.lh, run.color, run.opacity, run.letter, run.part,
         run.colors[1] >= 0 ? run.colors[1] : systemSelectionTextColor(s), run.start,
         run.extraWord, run.extraLetter, run.hang);
       paintDecorations(run.deco, DECO_OVER);

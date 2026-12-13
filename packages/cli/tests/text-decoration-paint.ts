@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { decodePng } from "./png.ts";
 
 const PAGE = `<!doctype html>
-<html><head><meta name="native-window" content="width=600, height=1100"><style>
+<html><head><meta name="native-window" content="width=600, height=1290"><style>
 body { margin: 0; background: #ffffff; font: 16px/20px monospace; color: #000000; }
 .band { position: absolute; left: 10px; width: 560px; height: 40px; }
 .u { text-decoration: underline; }
@@ -38,6 +38,11 @@ body { margin: 0; background: #ffffff; font: 16px/20px monospace; color: #000000
 #shadow-wavy { top: 890px; height: 60px; }
 #shadow-split { top: 960px; }
 #shadow-whole { top: 1010px; }
+#hidden-span { top: 1060px; height: 60px; }
+#hidden-twin { top: 1130px; height: 60px; }
+#hidden-control { top: 1200px; height: 60px; }
+.hidden-deco { text-decoration: underline; line-height: 50px; white-space: pre; }
+.big { font-size: 40px; }
 .split-shadow { margin-left: 30px; text-decoration: underline; text-decoration-thickness: 2px;
   text-underline-offset: 2px; color: #000000; text-shadow: -19.2px 0 #ff0000; white-space: pre; }
 </style></head><body>
@@ -63,6 +68,9 @@ body { margin: 0; background: #ffffff; font: 16px/20px monospace; color: #000000
 <div class="band" id="shadow-wavy"><span style="text-decoration: underline wavy; text-decoration-thickness: 2px; text-shadow: 0 24px 4px #000000; white-space: pre">ll            </span></div>
 <div class="band" id="shadow-split"><div class="split-shadow"><span>MMMM</span><span>MMMM</span></div></div>
 <div class="band" id="shadow-whole"><div class="split-shadow">MMMMMMMM</div></div>
+<div class="band hidden-deco" id="hidden-span">xx          <span class="big" style="visibility: hidden">MM</span></div>
+<div class="band hidden-deco" id="hidden-twin">xx          <span class="big" style="color: transparent">MM</span></div>
+<div class="band hidden-deco" id="hidden-control">xx          <span class="big" style="visibility: hidden; display: inline-block">MM</span></div>
 </body></html>`;
 
 let failed = 0;
@@ -336,6 +344,24 @@ check("a later fragment's shadow isn't painted over an earlier fragment's glyphs
 const shadowSplit = bandDiff(960, 50);
 check("splitting a decorated run into two boxes leaves its shadow where it was",
   shadowSplit <= 64, `${shadowSplit} pixels differ from the single run`);
+
+// A hidden box still takes part in layout, so the text it holds still counts toward the
+// thickness, offset and top edge of the decorations of the line; only its drawing is skipped (CSS
+// Text Decoration 4 §2). The underline over the visible text beside a hidden larger span is the
+// one a transparent span of the same size gives, not the one an atomic box (which the decoration
+// doesn't reach) leaves.
+const hiddenLine = (y: number): number[] => lineGroups(y, 40, 100, 60).map((g) => [g.top - dev(y), g.bottom - dev(y)]).flat();
+const hiddenSpan = hiddenLine(1060);
+const hiddenTwin = hiddenLine(1130);
+const hiddenControl = hiddenLine(1200);
+check("a hidden span's text counts toward the line's decoration metrics",
+  hiddenSpan.length === 2 && JSON.stringify(hiddenSpan) === JSON.stringify(hiddenTwin),
+  `hidden ${JSON.stringify(hiddenSpan)}, transparent ${JSON.stringify(hiddenTwin)}`);
+check("the hidden span changes the line it is measured into",
+  hiddenControl.length === 2 && JSON.stringify(hiddenSpan) !== JSON.stringify(hiddenControl),
+  `hidden ${JSON.stringify(hiddenSpan)}, without it ${JSON.stringify(hiddenControl)}`);
+check("a hidden span draws none of the decoration over itself",
+  lineGroups(1060, 135, 170, 60).length === 0, JSON.stringify(lineGroups(1060, 135, 170, 60)));
 
 if (failed > 0) {
   console.error(`\n${failed} check${failed === 1 ? "" : "s"} failed`);
