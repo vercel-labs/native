@@ -312,6 +312,23 @@ export function ratioWithoutSize(el: Node): boolean {
 }
 
 /**
+ * The border-box width a replaced box with a ratio and no natural size takes at max-content when
+ * the space across its inline axis is indefinite, so there is nothing to stretch into (CSS Sizing
+ * 3 §5.1): a definite minimum in the other axis transferred through the ratio, else the initial
+ * containing block's size along this one. In a turned frame this axis is the page's vertical one,
+ * so the initial containing block gives its height. A zero minimum transfers no size. The box's
+ * max-height and the caller's width limits still apply on top of this.
+ */
+export function ratioFallbackW(el: Node, cbW: number, cbH: number, padBasis: number = cbW): number {
+  const minH = len(el, P.P_MIN_HEIGHT, cbH);
+  if (minH > 0) {
+    const adj = el.sv[P.P_BOX_SIZING] === P.BS_BORDER ? 0 : padV(el, padBasis);
+    return aspectW(el, minH + adj, cbW, padBasis);
+  }
+  return Math.max(padH(el, padBasis), turned(el) ? viewport.h : viewport.w);
+}
+
+/**
  * The size an image is fitted into its content box at (object-fit): its own size, or the default
  * object size of 300 by 150 fitted to its ratio when it only has a ratio to go on.
  */
@@ -430,11 +447,14 @@ export function intrinsicBoxW(el: Node, u: number, cbW: number, cbH: number = Na
   if (el.measuringW) return NaN;
   // A replaced box with a ratio and no natural size has no width of its own to measure: its
   // max-content size is the stretch fit into the space available, and its min-content size zero
-  // (CSS Sizing 3 §5.1). A definite height still gives the width through the ratio, below, and so
-  // does a min/max-height, which transfers to this axis as the width's limits.
+  // (CSS Sizing 3 §5.1). With no definite space to fill, a definite min-height transferred through
+  // the ratio, else the initial containing block, takes the place of that space. A definite height
+  // still gives the width through the ratio, below, and so does a min/max-height, which transfers
+  // to this axis as the width's limits.
   if (u !== P.U_MIN_CONTENT && !ortho && ratioWithoutSize(el) && Number.isNaN(specH(el, cbW, cbH))) {
     const avail = cbW - marginH(el, cbW);
-    if (Number.isFinite(avail)) return boundedRatioW(el, Math.max(padH(el, cbW), avail), cbW, cbH);
+    const fill = Number.isFinite(avail) ? Math.max(padH(el, cbW), avail) : ratioFallbackW(el, cbW, cbH);
+    return boundedRatioW(el, fill, cbW, cbH);
   }
   el.measuringW = true;
   const max = contentMaxWidth(el, cbW, cbH, ownH, true, false, ortho);

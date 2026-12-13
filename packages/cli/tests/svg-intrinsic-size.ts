@@ -5,8 +5,9 @@
 // is width over height when both sizing properties are absolute lengths after the cascade, where
 // the attributes are presentation hints a style overrides, else the viewBox's, and that ratio gives
 // the dimension an attribute leaves out (CSS Images 3 §5.3.1). A box with a ratio and no natural
-// size stretches into the space it has for its max-content size and contributes zero to its
-// container's intrinsic width (CSS Sizing 3 §5.1). A min/max-height transfers through the ratio
+// size stretches into the space it has for its max-content size; where that space is indefinite,
+// as in a max-content container, a definite min-height transferred through the ratio, else the
+// initial containing block, takes its place (CSS Sizing 3 §5.1). A min/max-height transfers through the ratio
 // and limits that stretch: it caps or floors the width the box takes (CSS Sizing 4 §4.4).
 //   node tests/svg-intrinsic-size.ts
 import { spawnSync } from "node:child_process";
@@ -57,6 +58,9 @@ svg { vertical-align: top; }
 <div class="fixed"><svg id="mc-huge" class="mc" width="1e999" height="40" viewBox="0 0 4 1"></svg></div>
 <div class="fixed"><svg id="mc-hugeh" class="mc" width="40" height="1e999" viewBox="0 0 4 1"></svg></div>
 <div class="fixed"><svg id="mc-huge-vb" class="mc" height="40" viewBox="0 0 1e999 1"></svg></div>
+<div class="shrink" id="box-vb-minh"><svg id="in-vb-minh" style="min-height:100px" viewBox="0 0 4 1"></svg></div>
+<div class="shrink" id="box-vb-minh0"><svg id="in-vb-minh0" style="min-height:0" viewBox="0 0 4 1"></svg></div>
+<div style="float:left"><svg id="fl-vb" viewBox="0 0 4 1"></svg></div>
 <script src="app.ts"></script>
 </body></html>`;
 
@@ -65,7 +69,7 @@ const out: string[] = [];
 for (const id of ["mc-none","mc-h","mc-w","mc-wh","mc-vb","box-vb","in-vb","box-h","in-h","box-pct","in-pct",
   "box-pct100","in-pct100","mch-h","mch-wh","mch-vb","mc-in","mc-inh","mc-pc","mc-em","mc-junk","mc-junk-gap",
   "mc-auto","mc-zero","mc-maxh","fc-maxh","mc-minh","mc-maxh-pct","css-mc","css-auto","css-pct","css-len","mc-huge",
-  "mc-hugeh","mc-huge-vb"]) {
+  "mc-hugeh","mc-huge-vb","box-vb-minh","in-vb-minh","box-vb-minh0","in-vb-minh0","fl-vb"]) {
   const el = document.getElementById(id)!;
   out.push(id + "=" + el.clientWidth + "x" + el.clientHeight);
 }
@@ -81,7 +85,9 @@ const want = [
   // both absolute and the viewBox's ratio gives the width from the 40px height.
   "mc-wh=160x40",
   "mc-vb=600x150", // ratio only: max-content stretches into the 600px block
-  "box-vb=0x0", "in-vb=0x0", // ratio only: contributes zero to a max-content container
+  // Ratio only in a max-content container: no inline space is definite, so the box takes the
+  // initial containing block's 800px width and the ratio gives the height.
+  "box-vb=800x200", "in-vb=800x200",
   "box-h=160x40", "in-h=160x40", // contributes its natural width
   "box-pct=300x30", "in-pct=30x30", // a percentage is no natural width: 300px, then 10% of it
   "box-pct100=300x50", "in-pct100=300x50", // 100% doesn't resolve against the 800px viewport
@@ -119,6 +125,11 @@ const want = [
   "mc-huge=160x40",
   "mc-hugeh=40x10",
   "mc-huge-vb=300x40",
+  // A definite min-height transfers through the ratio and takes the place of the initial
+  // containing block: 100px tall at 4:1 is 400 wide. A zero minimum transfers nothing.
+  "box-vb-minh=400x100", "in-vb-minh=400x100",
+  "box-vb-minh0=800x200", "in-vb-minh0=800x200",
+  "fl-vb=800x200", // a float shrink-wraps the same way, within the 800px it has
 ];
 
 const dir = mkdtempSync(join(tmpdir(), "native-svg-intrinsic-"));
