@@ -1396,16 +1396,13 @@ export class StyleDeclaration {
     return this.longhand(p);
   }
 
-  /** The inline declaration a custom property's value comes from: an important one wins. */
+  /**
+   * The one inline declaration a custom property's value, priority and text come from: the block
+   * holds a single declaration per property, as CSSOM §6.6.1 requires a set to leave it.
+   */
   private customDecl(prop: string): Decl | null {
-    let found: Decl | null = null;
-    for (const d of this.decls) {
-      if (d.prop !== prop) continue;
-      // A parsed block can hold the same name twice, as "--x: a !important; --x: b" does: the
-      // important declaration overrides the normal one whatever order they are in.
-      if (found === null || d.important === true) found = d;
-    }
-    return found;
+    for (const d of this.decls) if (d.prop === prop) return d;
+    return null;
   }
 
   /** A custom property's value: computed, or as set inline. */
@@ -1532,12 +1529,8 @@ export class StyleDeclaration {
         // reads back as one space, so the value is compared with the declaration the block holds:
         // writing the empty value into a style that already has a declaration adds it, as it does
         // in a browser, instead of matching the empty string an absent property reports.
-        for (let i = this.decls.length - 1; i >= 0; i--) {
-          const d = this.decls[i];
-          if (d.prop !== prop) continue;
-          if ((d.value === undefined ? "" : d.value) === value && (d.important === true) === important) return;
-          break;
-        }
+        const d = this.customDecl(prop);
+        if (d !== null && (d.value === undefined ? "" : d.value) === value && (d.important === true) === important) return;
       } else if (this.getPropertyValue(prop) === value) {
         const id = P.propertyId(prop);
         let prior = "";
@@ -1685,8 +1678,9 @@ export class StyleDeclaration {
   }
 
   /**
-   * Sets a declaration kept as text. It replaces a numeric declaration of the same property, and
-   * a shorthand replaces every longhand it covers, as a shorthand declaration does.
+   * Sets a declaration kept as text. It replaces the declaration the block holds for the same
+   * property, keeping an important one a normal declaration can't override, and a shorthand
+   * replaces every longhand it covers, as a shorthand declaration does.
    */
   private putText(prop: string, value: string, important: boolean, parsed: boolean = false): void {
     this.present = true;
@@ -1695,17 +1689,29 @@ export class StyleDeclaration {
       const d = this.decls[i];
       if (d.prop !== undefined) {
         // A text declaration for the same name is replaced; one for a shorthand that covers a
-        // longhand of this declaration is left where it is, so the later one still wins. A parsed
-        // block keeps the !important declaration it already holds when a normal one follows it,
-        // which can't override it: "--x: a !important; --x: b" reads back a.
-        if (d.prop === prop && !(parsed && d.important === true && !important)) this.decls.splice(i, 1);
+        // longhand of this declaration is left where it is, so the later one still wins.
+        if (d.prop !== prop) continue;
+        // A parsed block holds one declaration per property (CSSOM §6.6.1). An important
+        // declaration wins over a normal one whatever order they are written in, so it stays in
+        // the position it was written and the normal one is dropped: "--x: a !important; --x: b"
+        // is one declaration that reads back a.
+        if (parsed && d.important === true && !important) return;
+        this.decls.splice(i, 1);
         continue;
       }
       // A parsed block keeps an !important longhand that a later shorthand covers, and the
       // cascade decides: "margin-top: 10px !important; margin: var(--m)" keeps 10px. A scripted
       // write of the shorthand replaces the longhands it covers, priority included, as Chrome
       // does: setting "margin" over an important "margin-top" leaves one normal shorthand.
-      if (ids !== null && ids.indexOf(d.p) >= 0 && !(parsed && d.important)) this.decls.splice(i, 1);
+      if (ids === null || ids.indexOf(d.p) < 0) continue;
+      // The same property written again is one declaration too, whichever form its value takes:
+      // "margin-top: 10px !important; margin-top: var(--m)" keeps the important 10px.
+      if (prop === P.PROPERTY_NAMES[d.p]) {
+        if (parsed && d.important === true && !important) return;
+        this.decls.splice(i, 1);
+        continue;
+      }
+      if (!(parsed && d.important)) this.decls.splice(i, 1);
     }
     this.decls.push({ p: -1, v: 0, u: 0, important, prop, value });
   }

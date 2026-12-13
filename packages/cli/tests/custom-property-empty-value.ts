@@ -66,7 +66,8 @@ log("h " + q(getComputedStyle(parent).getPropertyValue("--p")) + " " + q(getComp
 const sheet = document.getElementById("sheet") as HTMLElement;
 const over = document.getElementById("over") as HTMLElement;
 log("i " + q(getComputedStyle(sheet).getPropertyValue("--sheet")) + " " + q(getComputedStyle(over).getPropertyValue("--over")));
-// A parsed block keeps an !important declaration that a normal one after it can't override.
+// A parsed block holds one declaration per property, so an !important declaration is the
+// declaration a later normal one can't override, whichever order the two are written in.
 const imp = mk();
 imp.style.cssText = "--var:value1!important;--var:value2;";
 document.body.appendChild(imp);
@@ -85,6 +86,20 @@ const attr = mk();
 attr.setAttribute("style", "--attr: ;");
 document.body.appendChild(attr);
 log("l " + q(attr.style.getPropertyValue("--attr")) + " " + q(getComputedStyle(attr).getPropertyValue("--attr")));
+// An empty declaration after an important one is dropped at parse, so the block counts one
+// property, writes it back once, and reads value and priority from that one declaration.
+const dup = mk();
+dup.style.cssText = "--x: priority !important; --x:;";
+log("m " + dup.style.length + " " + q(dup.style.cssText) + " " + q(dup.style.getPropertyPriority("--x")) +
+  " " + q(dup.style.getPropertyValue("--x")) + " " + q(dup.style.item(0)) + " " + q(dup.style.item(1)));
+// Writing the empty value over it replaces that declaration: still one property, no priority.
+dup.style.setProperty("--x", " ");
+log("n " + dup.style.length + " " + q(dup.style.cssText) + " " + q(dup.style.getPropertyPriority("--x")) +
+  " " + q(dup.style.getPropertyValue("--x")) + " " + q(dup.style.item(1)));
+// A longhand written twice is one declaration too, whichever form its value takes.
+const twice = mk();
+twice.style.cssText = "margin-top: 10px !important; margin-top: var(--m)";
+log("o " + twice.style.length + " " + q(twice.style.cssText) + " " + q(twice.style.getPropertyPriority("margin-top")));
 `;
 
 const EXPECTED_LOG = [
@@ -101,10 +116,17 @@ const EXPECTED_LOG = [
   'g "" 2',
   'h " " " "',
   'i " " " "',
-  // The important declaration is kept in the block, and it is the value the reads report.
-  'j "value1" 2 "value1" "value1" "--var: value1 !important; --var: value2;"',
+  // The important declaration is the one declaration the block holds, and its value is what the
+  // element and its child compute.
+  'j "value1" 1 "value1" "value1" "--var: value1 !important;"',
   'k 0 "" ""',
   'l " " " "',
+  // One property, its important declaration, readable by name and by index.
+  'm 1 "--x: priority !important;" "important" "priority" "--x" ""',
+  // The empty write replaces that declaration, and the block still counts one property.
+  'n 1 "--x: ;" "" " " ""',
+  // One declaration for the longhand, the important numeric one, written back once.
+  'o 1 "margin-top: 10px !important;" "important"',
 ];
 
 let failed = 0;
