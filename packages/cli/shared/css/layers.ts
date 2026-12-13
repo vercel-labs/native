@@ -38,6 +38,18 @@ export class LayerRegistry {
     return at;
   }
 
+  /**
+   * Declares the layers another registry holds, in its id order: each one's parent and name (""
+   * for an anonymous layer). Into an empty registry this gives every layer the id it had there, so
+   * the runtime's layers continue the ones the build's sheets declared.
+   */
+  restore(parents: readonly number[], names: readonly string[]): void {
+    for (let i = 0; i < parents.length && i < names.length; i++) {
+      if (names[i] === "") this.anonymous(parents[i]);
+      else this.declare(parents[i], names[i]);
+    }
+  }
+
   /** Declares a new anonymous layer inside `parent`; each `@layer { }` block is a layer of its own. */
   anonymous(parent: number): number {
     return this.add(parent, "");

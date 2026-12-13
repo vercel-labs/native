@@ -182,8 +182,9 @@ function parseRules(src: string, start: number, stop: number, media: string, con
         } else {
           // A registration competes with the other rules for the same name: the one in the
           // highest-priority layer wins, and the last one in a layer, so the rule is collected
-          // with the layer it is in (CSS Cascade 5, §6.4; CSS Properties and Values 1, §2.1).
-          props.push({ rule: parsed.rule, layer });
+          // with the layer it is in and the @media condition it applies under (CSS Cascade 5,
+          // §6.4; CSS Properties and Values API 1, §2.1).
+          props.push({ rule: parsed.rule, layer, media });
         }
         i = close + 1;
         continue;
@@ -226,7 +227,7 @@ function parseRules(src: string, start: number, stop: number, media: string, con
         if (kfName === "") {
           diags.warn(file, line, col, "@keyframes has no name; ignored");
         } else {
-          parseKeyframes(src, open + 1, close, kfName, file, diags, loc, fonts, keyframes, layer);
+          parseKeyframes(src, open + 1, close, kfName, file, diags, loc, fonts, keyframes, layer, media);
         }
         i = close + 1;
         continue;
@@ -560,8 +561,8 @@ function parseStyleBody(src: string, start: number, stop: number, selectorText: 
  */
 function parseKeyframes(src: string, start: number, stop: number, name: string, file: string,
   diags: Diagnostics, loc: (i: number) => [number, number], fonts: FontContext | undefined,
-  keyframes: KeyframesContext, layer: number): void {
-  keyframes.rule(name, layer);
+  keyframes: KeyframesContext, layer: number, media: string): void {
+  keyframes.rule(name, layer, media);
   let i = start;
   while (i < stop) {
     while (i < stop && /\s/.test(src[i])) i++;
@@ -595,7 +596,7 @@ function parseKeyframes(src: string, start: number, stop: number, name: string, 
         diags.note(file, line, col, `keyframe selector '${raw.trim()}' is not supported; its block is ignored`);
         continue;
       }
-      keyframes.block(name, layer, offset, decls);
+      keyframes.block(name, offset, decls);
     }
   }
 }

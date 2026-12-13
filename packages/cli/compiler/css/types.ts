@@ -17,26 +17,27 @@ export interface CounterStyleContext {
 }
 
 /**
- * What the compiler does with @keyframes: a rule starts a fresh set of blocks for its name in the
- * layer it is in, and each block adds the declarations at one offset, where 0 is `from` and 1 is
- * `to`. Which layer's definition of a name applies is decided once the whole document is parsed.
+ * What the compiler does with @keyframes: each rule starts a definition of its own, in the layer
+ * and under the @media condition it is in, and each block adds the declarations at one offset of
+ * the rule being read, where 0 is `from` and 1 is `to`. Which definition of a name applies is
+ * decided once the whole document is parsed (CSS Cascade 5, §6.4).
  */
 export interface KeyframesContext {
-  /** A rule starts a fresh set of blocks for its name in the layer it is in: a later rule of the
-   *  same name in the same layer replaces it whole rather than adding to it (CSS Cascade 5, §6.4). */
-  rule(name: string, layer: number): void;
-  block(name: string, layer: number, offset: number, decls: Decl[]): void;
+  rule(name: string, layer: number, media: string): void;
+  block(name: string, offset: number, decls: Decl[]): void;
 }
 
 /**
- * A name-defining rule the parser collected (`@property --x`, `@keyframes name`) with the cascade
- * layer it is inside: the layer order decides which rule of a name wins, and the last one in a
- * layer, rather than the order the rules appear in (CSS Cascade 5, §6.4).
+ * A name-defining rule the parser collected (`@property --x`) with the cascade layer it is inside
+ * and the @media condition it applies under: the layer order decides which rule of a name wins,
+ * and the last one in a layer, rather than the order the rules appear in (CSS Cascade 5, §6.4).
  */
 export interface NameRule<T> {
   rule: T;
   /** The cascade layer the rule is inside (an id in the sheet's LayerRegistry), or -1 unlayered. */
   layer: number;
+  /** The @media condition the rule is inside, or "" outside any. */
+  media: string;
 }
 
 export interface CssRule {

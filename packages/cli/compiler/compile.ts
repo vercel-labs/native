@@ -1163,6 +1163,9 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
   // Custom properties the sheets register with @property, in the order they are declared, each with
   // the cascade layer it is in: the layer order picks the rule whose registration applies.
   const props: NameRule<PropertyRule>[] = [];
+  // The sheet each @property rule came from, by index into `props` (-1 for the UA sheet). The
+  // index into `props` is the rule's ordinal: it advances in document order across the sheets.
+  const propSheets: number[] = [];
   // The @counter-style rules, as the rows the runtime reads back, and the names one may name, in
   // first-use order. A later rule for the same name wins when the runtime registers them.
   const counterStyleRows: string[] = [];
@@ -1205,30 +1208,23 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
     return -1 - id;
   };
 
-  // The @keyframes rules, by name and then by cascade layer: a rule replaces what an earlier one of
-  // the same name in the same layer had, and a block replaces an earlier one at the same offset.
-  // Which layer's definition of a name applies is decided once the layers are ordered (CSS
-  // Cascade 5, §6.4): the highest-priority layer wins, and the last rule within it.
-  const keyframeBlocks = new Map<string, Map<number, Map<number, number[]>>>();
-  const keyframeSet = (name: string, layer: number): Map<number, number[]> => {
-    let byLayer = keyframeBlocks.get(name);
-    if (byLayer === undefined) {
-      byLayer = new Map();
-      keyframeBlocks.set(name, byLayer);
-    }
-    let blocks = byLayer.get(layer);
-    if (blocks === undefined) {
-      blocks = new Map();
-      byLayer.set(layer, blocks);
-    }
-    return blocks;
-  };
+  // The @keyframes rules, one definition per rule in document order, each with the sheet, layer and
+  // @media condition it is in. A block replaces an earlier one of the same rule at the same offset;
+  // a second rule of a name is a definition of its own rather than more blocks for the first. Which
+  // definition of a name applies is decided once the layers are ordered (CSS Cascade 5, §6.4): the
+  // highest-priority layer wins, and the last rule within it. The index into this list is the
+  // rule's ordinal.
+  const keyframeRules: { name: string; sheet: number; layer: number; media: string; blocks: Map<number, number[]> }[] = [];
+  // The sheet being parsed, which each rule records (-1 while the UA sheet parses).
+  let parsingSheet = -1;
   const keyframesContext: KeyframesContext = {
-    rule: (name, layer) => {
-      keyframeSet(name, layer).clear();
+    rule: (name, layer, media) => {
+      keyframeRules.push({ name, sheet: parsingSheet, layer, media, blocks: new Map() });
     },
-    block: (name, layer, offset, decls) => {
-      const blocks = keyframeSet(name, layer);
+    block: (name, offset, decls) => {
+      const current = keyframeRules[keyframeRules.length - 1];
+      if (current === undefined || current.name !== name) return;
+      const blocks = current.blocks;
       // A property declared twice in one block keeps its last value, as in any other rule.
       const row: number[] = [];
       const put = (p: number, v: number, u: number): void => {
@@ -1274,6 +1270,7 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
     },
   };
   rules.push(...parseCss(UA_CSS, "<ua>", diags, "ua", undefined, undefined, null, props));
+  while (propSheets.length < props.length) propSheets.push(-1);
   // Cascade layers span the document's author style sheets, and their order follows the order the
   // sheets are parsed in, which is the order they appear in the document.
   // @namespace prefixes are page-wide while the sheets parse; an undeclared prefix is an
@@ -1290,44 +1287,66 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
     const base = sheet.file === htmlFile ? appDir : dirname(join(process.cwd(), sheet.file));
     const abs = sheet.file === htmlFile ? htmlPath : join(process.cwd(), sheet.file);
     const text = sheet.text;
+    parsingSheet = si;
     const parsed = parseCss(text, sheet.file, diags, "author", contextFor(base, sheet.file), contentContext, layers, props, keyframesContext, counterStylesContext);
+    parsingSheet = -1;
+    while (propSheets.length < props.length) propSheets.push(si);
     for (const r of parsed) ruleSheet.set(r, si);
     rules.push(...parsed);
   }
   // A name takes the definition of the highest-priority layer that has one: unlayered rules are
   // the implicit last layer, so they beat every explicit one, and a layer declared later beats an
-  // earlier one (CSS Cascade 5, §6.4).
+  // earlier one (CSS Cascade 5, §6.4). Within a layer the rule that comes last in document order
+  // wins, which the ordinal gives: it advances through each sheet in turn. The build cannot test an
+  // @media condition, so it leaves those to the runtime, which settles every name again against the
+  // conditions, sheets and runtime rules it finds (see runtime/sheets.ts).
   const layerOrder = layers.order();
   const priorityOf = (layer: number): number => layer < 0 ? layerOrder.count : layerOrder.key[layer];
-  // Each block becomes one row: [name id, offset, property, value, unit, ...], the offsets in
-  // order so the engine can step through them.
-  for (const name of Array.from(keyframeBlocks.keys())) {
-    const byLayer = keyframeBlocks.get(name);
-    if (byLayer === undefined) continue;
-    let blocks: Map<number, number[]> | undefined;
-    let best = -1;
-    for (const [layer, defined] of byLayer) {
-      const priority = priorityOf(layer);
-      if (blocks === undefined || priority > best) {
-        blocks = defined;
-        best = priority;
-      }
-    }
-    if (blocks === undefined) continue;
-    const offsets = Array.from(blocks.keys()).sort((a, b) => a - b);
-    if (offsets.length === 0) {
-      // A @keyframes with no block of its own still defines an animation: one that exists, moves
-      // nothing and reports itself through getAnimations().
-      animKeyframes.register([animNames.register(name), -1]);
-      continue;
-    }
-    for (const offset of offsets) {
+  const keyframeWinner = new Map<string, number>();
+  for (let k = 0; k < keyframeRules.length; k++) {
+    const rule = keyframeRules[k];
+    const seen = keyframeWinner.get(rule.name);
+    if (seen === undefined || priorityOf(rule.layer) >= priorityOf(keyframeRules[seen].layer)) keyframeWinner.set(rule.name, k);
+  }
+  /** One definition's blocks as rows without the name: [offset, property, value, unit, ...], in offset order. */
+  const keyframeRows = (blocks: Map<number, number[]>): number[][] => {
+    const out: number[][] = [];
+    for (const offset of Array.from(blocks.keys()).sort((a, b) => a - b)) {
       const decls = blocks.get(offset);
       if (decls === undefined) continue;
-      const row: number[] = [animNames.register(name), offset];
+      const row: number[] = [offset];
       for (const n of decls) row.push(n);
-      animKeyframes.register(row);
+      out.push(row);
     }
+    return out;
+  };
+  // Each block of the winning definition becomes one row of the engine's table: [name id, offset,
+  // property, value, unit, ...], the offsets in order so the engine can step through them. Every
+  // definition, the winner included, is also listed for the runtime: [name id, sheet, layer,
+  // ordinal, winner, ...], where a losing definition carries its blocks, each as its length and
+  // then its row, since nothing else holds them.
+  const keyframeCandidates: number[][] = [];
+  const keyframeCandidateMedia: string[] = [];
+  for (const [name, k] of keyframeWinner) {
+    const rows = keyframeRows(keyframeRules[k].blocks);
+    const id = animNames.register(name);
+    // A @keyframes with no block of its own still defines an animation: one that exists, moves
+    // nothing and reports itself through getAnimations().
+    if (rows.length === 0) animKeyframes.register([id, -1]);
+    for (const row of rows) animKeyframes.register([id, ...row]);
+  }
+  for (let k = 0; k < keyframeRules.length; k++) {
+    const rule = keyframeRules[k];
+    const winner = keyframeWinner.get(rule.name) === k;
+    const entry: number[] = [animNames.register(rule.name), rule.sheet, rule.layer, k, winner ? 1 : 0];
+    if (!winner) {
+      for (const row of keyframeRows(rule.blocks)) {
+        entry.push(row.length);
+        for (const n of row) entry.push(n);
+      }
+    }
+    keyframeCandidates.push(entry);
+    keyframeCandidateMedia.push(rule.media);
   }
 
   // --- Build the node table ------------------------------------------------
@@ -2027,7 +2046,9 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
   // A name registered twice keeps its place in the order and the winning rule's descriptors. The
   // rule in the highest-priority cascade layer wins, and the last one in a layer, so a rule in an
   // earlier layer does not take the name back by coming later in the document (CSS Cascade 5,
-  // §6.4; CSS Properties and Values 1, §2.1).
+  // §6.4; CSS Properties and Values API 1, §2.1). Every rule is also listed with its sheet, layer,
+  // ordinal and condition, so the runtime can settle a name again when a sheet stops applying or
+  // a runtime sheet defines it too.
   const byName = new Map<string, { rule: PropertyRule; priority: number }>();
   for (const entry of props) {
     const priority = priorityOf(entry.layer);
@@ -2187,6 +2208,18 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
     table("PROPERTY_SYNTAXES", "string[]", propRegs.map((p) => p.syntax)),
     table("PROPERTY_INHERITS", "boolean[]", propRegs.map((p) => p.inherits)),
     table("PROPERTY_INITIALS", "string[]", propRegs.map((p) => p.initialValue ?? "")),
+    "// Every @property rule, losers included: its descriptors, [sheet, layer, ordinal], and the",
+    "// @media condition it is inside. The runtime settles each name from these (runtime/sheets.ts).",
+    table("PROPERTY_RULE_NAMES", "string[]", props.map((p) => p.rule.name)),
+    table("PROPERTY_RULE_SYNTAXES", "string[]", props.map((p) => p.rule.syntax)),
+    table("PROPERTY_RULE_INHERITS", "boolean[]", props.map((p) => p.rule.inherits)),
+    table("PROPERTY_RULE_INITIALS", "string[]", props.map((p) => p.rule.initialValue ?? "")),
+    table("PROPERTY_RULE_PLACES", "number[][]", props.map((p, k) => [propSheets[k] ?? -1, p.layer, k])),
+    table("PROPERTY_RULE_MEDIA", "string[]", props.map((p) => p.media)),
+    "// The cascade layers the sheets declare, by id: each one's parent (-1 at the top level) and",
+    "// name (\"\" for an anonymous one), so the runtime's layers continue the build's.",
+    table("LAYER_PARENTS", "number[]", layers.layers.map((l) => l.parent)),
+    table("LAYER_NAMES", "string[]", layers.layers.map((l) => l.name)),
     table("NODE_TAGS", "string[]", nodes.map((n) => n.tag)),
     table("NODE_IDS", "string[]", nodes.map((n) => n.id)),
     table("NODE_ATTRS", "string[][]", nodes.map((n) => n.attrs)),
@@ -2285,6 +2318,10 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
     "// @keyframes blocks: [name id, offset, property, value, unit, ...], one row per block.",
     table("ANIM_KEYFRAMES", "number[][]", animKeyframes.all()),
     table("ANIM_NAMES", "string[]", animNames.all()),
+    "// Every @keyframes rule, losers included: [name id, sheet, layer, ordinal, winner, ...], a",
+    "// loser's blocks after it as [length, offset, property, value, unit, ...] each.",
+    table("KEYFRAME_RULES", "number[][]", keyframeCandidates),
+    table("KEYFRAME_RULE_MEDIA", "string[]", keyframeCandidateMedia),
     "",
   ].join("\n");
   const tables = { title, width, height, windowOptions, imageBase: options.bundle !== undefined ? "" : appDir,

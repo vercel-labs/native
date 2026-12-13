@@ -33,47 +33,46 @@ export function registrations(): RegisteredProperty[] {
   return out;
 }
 
-// The names whose registration a runtime rule made, rather than a script.
-const OWNED: Set<string> = new Set();
-// The names the build's own `@property` tables registered, so deleting the rule from a sheet's
-// CSSOM can drop the registration again.
-const COMPILED: Set<string> = new Set();
+// The names whose registration an `@property` rule made, the build's or a runtime sheet's, rather
+// than a script. A script's registration takes precedence over every rule (CSS Properties and
+// Values API 1, §2.1), so a rule never replaces or drops one.
+const RULED: Set<string> = new Set();
 
-/** Registers a property the build's `@property` tables carry, when the page mounts. */
+/**
+ * Registers the `@property` rule that wins a name. The rules that define a name compete in one
+ * cascade, the build's and the runtime sheets' together, by layer and then by document order (see
+ * runtime/sheets.ts), so only the winner calls this: it replaces the registration an earlier
+ * winner made. A name a script registered keeps its registration.
+ */
+export function setRuleProperty(name: string, syntax: string, inherits: boolean, initialValue: string | null): void {
+  if (REGISTERED.has(name) && !RULED.has(name)) return;
+  registerCustomProperty(name, syntax, inherits, initialValue);
+  RULED.add(name);
+}
+
+/** Registers a property the build's `@property` tables carry, for tables that list only winners. */
 export function registerCompiledProperty(name: string, syntax: string, inherits: boolean, initialValue: string | null): void {
+  setRuleProperty(name, syntax, inherits, initialValue);
+}
+
+/** Drops the registration a rule made, once no rule that applies defines the name. */
+export function clearRuleProperty(name: string): void {
+  if (RULED.delete(name)) REGISTERED.delete(name);
+}
+
+/** Whether a script registered `name` (CSS.registerProperty), which a second call may not repeat. */
+export function scriptRegistered(name: string): boolean {
+  return REGISTERED.has(name) && !RULED.has(name);
+}
+
+/** Registers a property for CSS.registerProperty: it takes the name over from any rule. */
+export function registerScriptProperty(name: string, syntax: string, inherits: boolean, initialValue: string | null): void {
+  RULED.delete(name);
   registerCustomProperty(name, syntax, inherits, initialValue);
-  COMPILED.add(name);
-}
-
-/**
- * Registers the `@property` rule that wins a name. The rules that define a name compete by cascade
- * layer and by document order, which the sheet that holds them knows (see runtime/sheets.ts), so
- * only the winner calls this: the registration replaces the one an earlier rule of that name made.
- * A name a script registered, or one the build's own tables registered, keeps its registration.
- */
-export function setRuntimeProperty(name: string, syntax: string, inherits: boolean, initialValue: string | null): void {
-  if (COMPILED.has(name) || (REGISTERED.has(name) && !OWNED.has(name))) return;
-  registerCustomProperty(name, syntax, inherits, initialValue);
-  OWNED.add(name);
-}
-
-/**
- * Drops the registration the build's tables made, for a rule a script deleted from the sheet they
- * were compiled from.
- */
-export function clearCompiledProperty(name: string): void {
-  if (COMPILED.delete(name)) REGISTERED.delete(name);
-}
-
-/** Drops what an `@property` rule registered for a name, when no live rule defines it any more. */
-export function clearRuntimeProperty(name: string): void {
-  if (!OWNED.delete(name) && !COMPILED.has(name)) return;
-  REGISTERED.delete(name);
 }
 
 /** Forgets every registration: a new document in this process registers its own. */
 export function clearRegistrations(): void {
   REGISTERED.clear();
-  OWNED.clear();
-  COMPILED.clear();
+  RULED.clear();
 }

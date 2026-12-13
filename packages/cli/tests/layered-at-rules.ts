@@ -22,6 +22,12 @@ interface Tables {
   animKeyframes: number[][];
   propertyNames: string[];
   propertyInitials: string[];
+  propertyRuleNames: string[];
+  propertyRuleInitials: string[];
+  propertyRulePlaces: number[][];
+  propertyRuleMedia: string[];
+  keyframeRules: number[][];
+  keyframeRuleMedia: string[];
 }
 
 /** Compiles a page whose only style sheet is `css` and returns the tables the build wrote. */
@@ -161,6 +167,40 @@ same("each name keeps its own winning registration",
 @layer base { @property --lost { syntax: "<length>"; inherits: false; initial-value: 3px; } }
 @property --lost { syntax: "<length>"; inherits: false; initial-value: 4px; }`),
   ["--kept 1px", "--lost 4px"]);
+
+// --- The rules the runtime settles names from ---------------------------------
+
+// Every rule is listed, the losers too, since a winner whose sheet stops applying (disabled, its
+// media failing) hands the name back to them, and a runtime sheet's rule competes with all of them.
+{
+  const tables = tablesOf(`
+@layer base, top;
+@layer top { @property --x { syntax: "<length>"; inherits: false; initial-value: 1px; } }
+@media (min-width: 9999px) { @layer base { @property --x { syntax: "<length>"; inherits: false; initial-value: 2px; } } }`);
+  const rules: string[] = [];
+  for (let i = 0; i < tables.propertyRuleNames.length; i++) {
+    const [sheet, layer, ordinal] = tables.propertyRulePlaces[i];
+    rules.push(`${tables.propertyRuleNames[i]} ${tables.propertyRuleInitials[i]} sheet=${sheet} layer=${layer} ordinal=${ordinal} media=${tables.propertyRuleMedia[i]}`);
+  }
+  same("every @property rule is listed with its sheet, layer, ordinal and condition", rules, [
+    "--x 1px sheet=0 layer=1 ordinal=0 media=",
+    "--x 2px sheet=0 layer=0 ordinal=1 media=(min-width: 9999px)",
+  ]);
+}
+{
+  const tables = tablesOf(`
+@layer base, top;
+@layer top { @keyframes k { from { opacity: 0.75; } } }
+@layer base { @keyframes k { to { opacity: 0.25; } } }`);
+  const id = tables.animNames.indexOf("k");
+  // [name id, sheet, layer, ordinal, winner, ...]: the winner's blocks are in the engine's table,
+  // and a loser carries its own, each as [length, offset, property, value, unit, ...].
+  const rows = tables.keyframeRules.map((r) => r.slice(0, 5).join(",") + (r.length > 5 ? ` +${r[5]}@${r[6]}:${r[8]}` : ""));
+  same("every @keyframes rule is listed, a loser with its blocks", rows, [
+    `${id},0,1,0,1`,
+    `${id},0,0,1,0 +4@1:0.25`,
+  ]);
+}
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);
