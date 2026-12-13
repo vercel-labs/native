@@ -12,7 +12,7 @@ import { viewport } from "../viewport.ts";
 import { isQuirks, quirkHeight } from "../quirk.ts";
 import { parseLength } from "../../shared/css/declarations.ts";
 import type { Len } from "../../shared/css/declarations.ts";
-import { evalExpr } from "../../shared/css/length-exprs.ts";
+import { evalExpr, exprHasPercent } from "../../shared/css/length-exprs.ts";
 import { clipMarginRows } from "../../shared/css/properties/box.ts";
 import { contentMaxWidth, contentMinWidth, fontMetrics, textWidth } from "./text.ts";
 
@@ -312,20 +312,38 @@ export function ratioWithoutSize(el: Node): boolean {
 }
 
 /**
+ * A min-width or min-height, read in the layout's axes, in px when its computed value is a
+ * <length>, otherwise NaN: `auto`, a percentage (alone or inside a math function) and the
+ * intrinsic sizing keywords are not one, whatever the containing block would resolve them to.
+ */
+function minLength(el: Node, p: number): number {
+  const q = turned(el) ? turnedProp(el, p) : p;
+  const u = el.su[q];
+  if (u === P.U_AUTO || u === P.U_PCT || isIntrinsicSize(u) || (u === P.U_EXPR && exprHasPercent(el.sv[q]))) return NaN;
+  const px = u >= P.U_CQW && u <= P.U_CQMAX ? cqUnitPx(el, el.sv[q], u) : lenPhys(el, q, NaN);
+  return Number.isFinite(px) ? px : NaN;
+}
+
+/**
  * The border-box width a replaced box with a ratio and no natural size takes at max-content when
  * the space across its inline axis is indefinite, so there is nothing to stretch into (CSS Sizing
- * 3 §5.1): a definite minimum in the other axis transferred through the ratio, else the initial
- * containing block's size along this one. In a turned frame this axis is the page's vertical one,
- * so the initial containing block gives its height. A zero minimum transfers no size. The box's
- * max-height and the caller's width limits still apply on top of this.
+ * 3 §5.1). Each minimum whose computed value is a <length> contributes a width: a min-width its
+ * own, box-sized, and a min-height the width the ratio gives it, box-sized; the larger wins, a
+ * zero minimum contributing zero. Only when neither minimum is a <length> does the initial
+ * containing block's size along this axis stand in. In a turned frame this axis is the page's
+ * vertical one, so the initial containing block gives its height. The box's max-height and the
+ * caller's width limits still apply on top of this.
  */
 export function ratioFallbackW(el: Node, cbW: number, cbH: number, padBasis: number = cbW): number {
-  const minH = len(el, P.P_MIN_HEIGHT, cbH);
-  if (minH > 0) {
-    const adj = el.sv[P.P_BOX_SIZING] === P.BS_BORDER ? 0 : padV(el, padBasis);
-    return aspectW(el, minH + adj, cbW, padBasis);
-  }
-  return Math.max(padH(el, padBasis), turned(el) ? viewport.h : viewport.w);
+  const border = el.sv[P.P_BOX_SIZING] === P.BS_BORDER;
+  const pad = padH(el, padBasis);
+  const minW = minLength(el, P.P_MIN_WIDTH);
+  const minH = minLength(el, P.P_MIN_HEIGHT);
+  if (Number.isNaN(minW) && Number.isNaN(minH)) return Math.max(pad, turned(el) ? viewport.h : viewport.w);
+  let w = pad;
+  if (!Number.isNaN(minW)) w = Math.max(w, minW + (border ? 0 : pad));
+  if (!Number.isNaN(minH)) w = Math.max(w, aspectW(el, minH + (border ? 0 : padV(el, padBasis)), cbW, padBasis));
+  return w;
 }
 
 /**

@@ -394,9 +394,9 @@ function contentMaxWidthInner(el: Node, cbW: number, cbH: number = NaN, ownH: nu
   let content = 0;
   if (isReplaced(el)) {
     // A box with a ratio and no natural size stretches into the space it is given, and a
-    // max-content measure gives it no definite space to fill: a definite min-height transferred
-    // through the ratio, else the initial containing block's size along this axis, stands in for
-    // that space (CSS Sizing 3 §5.1). A percentage width isn't that auto size: it takes the 300px
+    // max-content measure gives it no definite space to fill: the larger of its <length> minima,
+    // a min-height transferred through the ratio, else the initial containing block's size along
+    // this axis, stands in for that space (CSS Sizing 3 §5.1). A percentage width isn't that auto size: it takes the 300px
     // default width.
     content = ratioWithoutSize(el) && el.su[P.P_WIDTH] !== P.U_PCT
       ? ratioFallbackW(el, cbW, cbH, padBasis) - padH(el, padBasis) : intrinsicSize(el)[0];

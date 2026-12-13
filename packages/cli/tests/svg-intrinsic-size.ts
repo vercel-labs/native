@@ -6,8 +6,9 @@
 // the attributes are presentation hints a style overrides, else the viewBox's, and that ratio gives
 // the dimension an attribute leaves out (CSS Images 3 §5.3.1). A box with a ratio and no natural
 // size stretches into the space it has for its max-content size; where that space is indefinite,
-// as in a max-content container, a definite min-height transferred through the ratio, else the
-// initial containing block, takes its place (CSS Sizing 3 §5.1). A min/max-height transfers through the ratio
+// as in a max-content container, the larger of the widths its <length> minima give (a min-height
+// through the ratio), zero included, else the initial containing block, takes its place (CSS
+// Sizing 3 §5.1). A min/max-height transfers through the ratio
 // and limits that stretch: it caps or floors the width the box takes (CSS Sizing 4 §4.4).
 //   node tests/svg-intrinsic-size.ts
 import { spawnSync } from "node:child_process";
@@ -60,6 +61,12 @@ svg { vertical-align: top; }
 <div class="fixed"><svg id="mc-huge-vb" class="mc" height="40" viewBox="0 0 1e999 1"></svg></div>
 <div class="shrink" id="box-vb-minh"><svg id="in-vb-minh" style="min-height:100px" viewBox="0 0 4 1"></svg></div>
 <div class="shrink" id="box-vb-minh0"><svg id="in-vb-minh0" style="min-height:0" viewBox="0 0 4 1"></svg></div>
+<div class="shrink" id="box-minw"><svg id="in-minw" style="min-width:40px" viewBox="0 0 100 50"></svg></div>
+<div class="shrink" id="box-minw-lt"><svg id="in-minw-lt" style="min-width:40px; min-height:100px" viewBox="0 0 100 50"></svg></div>
+<div class="shrink" id="box-minw-gt"><svg id="in-minw-gt" style="min-width:300px; min-height:10px" viewBox="0 0 100 50"></svg></div>
+<div class="shrink" id="box-minh2"><svg id="in-minh2" style="min-height:30px" viewBox="0 0 100 50"></svg></div>
+<div class="shrink" id="box-minw0"><svg id="in-minw0" style="min-width:0px" viewBox="0 0 100 50"></svg></div>
+<div class="shrink" id="box-minh-pct"><svg id="in-minh-pct" style="min-height:10%" viewBox="0 0 100 50"></svg></div>
 <div style="float:left"><svg id="fl-vb" viewBox="0 0 4 1"></svg></div>
 <script src="app.ts"></script>
 </body></html>`;
@@ -69,7 +76,9 @@ const out: string[] = [];
 for (const id of ["mc-none","mc-h","mc-w","mc-wh","mc-vb","box-vb","in-vb","box-h","in-h","box-pct","in-pct",
   "box-pct100","in-pct100","mch-h","mch-wh","mch-vb","mc-in","mc-inh","mc-pc","mc-em","mc-junk","mc-junk-gap",
   "mc-auto","mc-zero","mc-maxh","fc-maxh","mc-minh","mc-maxh-pct","css-mc","css-auto","css-pct","css-len","mc-huge",
-  "mc-hugeh","mc-huge-vb","box-vb-minh","in-vb-minh","box-vb-minh0","in-vb-minh0","fl-vb"]) {
+  "mc-hugeh","mc-huge-vb","box-vb-minh","in-vb-minh","box-vb-minh0","in-vb-minh0",
+  "box-minw","in-minw","box-minw-lt","in-minw-lt","box-minw-gt","in-minw-gt","box-minh2","in-minh2","box-minw0","in-minw0",
+  "box-minh-pct","in-minh-pct","fl-vb"]) {
   const el = document.getElementById(id)!;
   out.push(id + "=" + el.clientWidth + "x" + el.clientHeight);
 }
@@ -125,10 +134,19 @@ const want = [
   "mc-huge=160x40",
   "mc-hugeh=40x10",
   "mc-huge-vb=300x40",
-  // A definite min-height transfers through the ratio and takes the place of the initial
-  // containing block: 100px tall at 4:1 is 400 wide. A zero minimum transfers nothing.
+  // A <length> min-height transfers through the ratio and takes the place of the initial
+  // containing block: 100px tall at 4:1 is 400 wide. A zero minimum is a <length> too, and
+  // contributes a width of zero.
   "box-vb-minh=400x100", "in-vb-minh=400x100",
-  "box-vb-minh0=800x200", "in-vb-minh0=800x200",
+  "box-vb-minh0=0x0", "in-vb-minh0=0x0",
+  // A <length> min-width contributes its own width; with both minima the larger contribution wins.
+  "box-minw=40x20", "in-minw=40x20", // min-width alone, 2:1 ratio
+  "box-minw-lt=200x100", "in-minw-lt=200x100", // min-height 100px gives 200, more than 40
+  "box-minw-gt=300x150", "in-minw-gt=300x150", // min-width 300px beats the 20 a 10px min-height gives
+  "box-minh2=60x30", "in-minh2=60x30", // min-height alone, 2:1 ratio
+  "box-minw0=0x0", "in-minw0=0x0", // a zero min-width contributes zero
+  // A percentage min-height is no <length>, so the initial containing block stands in.
+  "box-minh-pct=800x400", "in-minh-pct=800x400",
   "fl-vb=800x200", // a float shrink-wraps the same way, within the 800px it has
 ];
 
