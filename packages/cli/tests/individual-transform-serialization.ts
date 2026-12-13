@@ -1,8 +1,11 @@
 // translate, rotate and scale serialize as the bare values their own grammar takes, not as the
-// transform function their row was parsed from (CSS Transforms 2 §2.1-2.3): `scale: 2` reads back
-// "2", not "scale(2, 2)", so a value read from a style and written back parses again instead of
-// dropping the declaration. Both the specified (`el.style`) and the computed values say it, the
-// computed one with its relative lengths resolved.
+// transform function their row was parsed from (CSS Transforms 2 §5): `scale: 2` reads back "2",
+// not "scale(2, 2)", so a value read from a style and written back parses again instead of
+// dropping the declaration. The components a value only defaults are left out (§5.1), so
+// `translate: 10px 20px 0px` reads as "10px 20px", `scale: 2 2 1` as "2" and `rotate: 2 0 0
+// 45deg` as "x 45deg", while an identity value keeps one component and doesn't read as "none".
+// Both the specified (`el.style`) and the computed values say it, the computed one with its
+// relative lengths resolved.
 //   npm test
 
 import { spawnSync } from "node:child_process";
@@ -18,6 +21,11 @@ const PAGE = `<!doctype html>
 <div id="d" style="translate: 2em"></div>
 <div id="e"></div>
 <div id="f" style="translate: 10px 20px 30px; scale: 2 3 4"></div>
+<div id="g" style="translate: 10px 20px 0px; rotate: 2 0 0 45deg; scale: 2 2 1"></div>
+<div id="h" style="translate: 0px; rotate: 0deg; scale: 1"></div>
+<div id="i" style="translate: 100px 0px 300px; scale: 2 3 1"></div>
+<div id="j" style="translate: 100px 0%; rotate: -2 0 0 45deg; scale: 50%"></div>
+<div id="k" style="translate: none; rotate: none; scale: none"></div>
 <script src="app.ts"></script>
 </body></html>`;
 
@@ -32,6 +40,12 @@ log("b-written " + el("b").style.translate + " " + el("b").style.rotate + " " + 
 log("c " + cs("c").translate + " " + cs("c").rotate + " " + cs("c").scale);
 log("d " + cs("d").translate + " " + el("d").style.translate);
 log("f " + cs("f").translate + " " + cs("f").scale);
+log("g " + cs("g").translate + " " + cs("g").rotate + " " + cs("g").scale);
+log("g-written " + el("g").style.translate + " " + el("g").style.rotate + " " + el("g").style.scale);
+log("h " + cs("h").translate + " " + cs("h").rotate + " " + cs("h").scale);
+log("i " + cs("i").translate + " " + cs("i").scale);
+log("j " + cs("j").translate + " " + cs("j").rotate + " " + cs("j").scale);
+log("k " + cs("k").translate + " " + cs("k").rotate + " " + cs("k").scale);
 el("e").style.scale = cs("a").scale;
 el("e").style.rotate = cs("b").rotate;
 el("e").style.translate = cs("c").translate;
@@ -47,6 +61,12 @@ const EXPECTED_LOG = [
   "c 50% 25% 1 1 0 45deg 3",
   "d 32px 2em",
   "f 10px 20px 30px 2 3 4",
+  "g 10px 20px x 45deg 2",
+  "g-written 10px 20px x 45deg 2",
+  "h 0px 0deg 1",
+  "i 100px 0px 300px 2 3",
+  "j 100px 0% x -45deg 0.5",
+  "k none none none",
   "e 2 x 45deg 50% 25% | 2 x 45deg 50% 25%",
 ];
 
