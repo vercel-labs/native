@@ -1,7 +1,7 @@
 // Compiled app tables, mounting them as a DOM, and the style/layout/paint frame pipeline.
 
 import { beginScrollbarFrame, resetScrollbarFades } from "./scrollbar.ts";
-import { DocumentType, HTMLElement, adoptImageSource, adoptMediaSource, HTMLInputElement, HTMLCanvasElement, HTMLTemplateElement, Node, ProcessingInstruction, Text, adoptDeclarativeIn, document, dirty, elementNamespace, invalidateStyle, newElementFor, setElementNamespace, setFocus, resetInput, dropFocusIfUnrendered, pendingScrollIntoView, deliverResizeObservers, resetSelection, clearTopLayer, flushAutofocus, queueInitialAutofocus, type Listener, type Event } from "../dom.ts";
+import { DocumentType, HTMLElement, setParsedAttribute, adoptImageSource, adoptMediaSource, HTMLInputElement, HTMLCanvasElement, HTMLTemplateElement, Node, ProcessingInstruction, Text, adoptDeclarativeIn, document, dirty, elementNamespace, invalidateStyle, newElementFor, setElementNamespace, setFocus, resetInput, dropFocusIfUnrendered, pendingScrollIntoView, deliverResizeObservers, resetSelection, clearTopLayer, flushAutofocus, queueInitialAutofocus, type Listener, type Event } from "../dom.ts";
 import { setDocumentMode } from "../quirk.ts";
 import { setPageCharset } from "../dom.ts";
 import { clearPaintDamage, layoutEpoch, stateUsage, takeStyleRoots, paintMarkTrace } from "../invalidation.ts";
@@ -493,7 +493,9 @@ export function initNode(t: AppTables, i: number, el: Node): void {
   if (image >= 0 && image < t.imageFiles.length) el.imagePath = t.imageFiles[image];
   el.pseudoName = t.pseudoNames[i];
   const attrs = t.attrs[i];
-  for (let k = 0; k + 1 < attrs.length; k += 2) el.setAttribute(attrs[k], attrs[k + 1]);
+  // The attributes go on through the parser's own step, so the names the SVG, MathML and XMLNS
+  // namespaces claim keep their namespace and prefix, as the markup wrote them.
+  for (let k = 0; k + 1 < attrs.length; k += 2) setParsedAttribute(el, attrs[k], attrs[k + 1]);
   for (const c of t.classes[i]) el.classList.add(c);
   if (t.style[i] !== "") el.setAttribute("style", t.style[i]);
   // An <img> takes its source from the src just set, and starts loading.
@@ -620,8 +622,20 @@ export function mount(t: AppTables): void {
   registerProperties(t);
 
   const els: Node[] = [];
+  // Inline SVG and MathML are namespaces of their own: an element under an <svg> takes the SVG
+  // namespace and one under a <math> the MathML one, as HTML's tree construction gives them
+  // (selectors such as `svg|rect` ask for it). The namespace goes on before the attributes,
+  // because an attribute's namespace follows the parsing rules for the element it is on:
+  // `xlink:href` is namespaced on an SVG element, `xml:lang` on an SVG or MathML one, and neither
+  // on an HTML one.
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const MATHML_NS = "http://www.w3.org/1998/Math/MathML";
   for (let i = 0; i < t.tags.length; i++) {
     const el = createNode(t, i);
+    const owner = t.parents[i];
+    const parentNs = owner >= 0 ? elementNamespace(els[owner]) : null;
+    if (el.isElementNode && el.localName === "svg" || parentNs === SVG_NS) setElementNamespace(el, SVG_NS);
+    else if (el.isElementNode && el.localName === "math" || parentNs === MATHML_NS) setElementNamespace(el, MATHML_NS);
     initNode(t, i, el);
     // A <style> the build compiled is already in the page's rules, so the cascade doesn't apply
     // its runtime sheet; the sheet is still parsed, though, for the CSSOM a script reads.
@@ -663,15 +677,6 @@ export function mount(t: AppTables): void {
       }
     }
     els.push(el);
-  }
-  // Inline SVG is a namespace of its own: elements under an <svg> take the SVG namespace, as a
-  // browser's DOM gives them (selectors such as `svg|rect` ask for it).
-  const SVG_NS = "http://www.w3.org/2000/svg";
-  for (let i = 0; i < els.length; i++) {
-    const p = t.parents[i];
-    const parentSvg = p >= 0 && elementNamespace(els[p]) === SVG_NS;
-    const el = els[i];
-    if (el.isElementNode && (el.localName === "svg" || parentSvg)) setElementNamespace(el, SVG_NS);
   }
   const kept = devKeep.nodes;
   if (kept !== null) {
