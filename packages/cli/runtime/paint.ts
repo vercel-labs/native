@@ -1418,11 +1418,22 @@ interface ElisionEdge {
 }
 
 /**
+ * Whether the box clips its content on the inline axis it lays its lines along: the computed
+ * `overflow` on the physical axis that axis runs on, which for a vertical mode is the box's
+ * physical vertical one (CSS Overflow 3, 5.1, "a clip in the inline axis"; CSS Writing Modes 4,
+ * 6.1, which maps the inline axis onto a physical axis). Paint containment clips a box's contents
+ * to its padding box, but it is not an `overflow` value, so it doesn't clip the box's overflow.
+ */
+function clipsInlineOverflow(el: Node): boolean {
+  return (el.vtext !== 0 ? el.sv[P.P_OVERFLOW_Y] : el.sv[P.P_OVERFLOW_X]) !== P.OV_VISIBLE;
+}
+
+/**
  * Whether the box elides the inline content it clips with an ellipsis: `text-overflow: ellipsis`
  * on a box that clips its overflow on the inline axis (CSS Overflow 3, 5.1).
  */
 function elidesText(el: Node): boolean {
-  return el.sv[P.P_TEXT_OVERFLOW] === P.TO_ELLIPSIS && clipsX(el);
+  return el.sv[P.P_TEXT_OVERFLOW] === P.TO_ELLIPSIS && clipsInlineOverflow(el);
 }
 
 /**

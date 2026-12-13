@@ -11,6 +11,10 @@
 // The ellipsis goes at the end edge the box's direction gives it, so a right-to-left line is
 // trimmed from its left, with what stays flush against its start edge; a right-to-left run at the
 // end of a left-to-right line is trimmed from the side the line ends on.
+//
+// The edge is the one the box's used inline axis ends at, and the box elides only when its
+// `overflow` clips that axis: in a vertical writing mode the inline axis is the physical vertical
+// one, and paint containment, which is not an `overflow` value, leaves both axes visible.
 
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
@@ -26,7 +30,7 @@ const LONG = "0123456789".repeat(18);
 const HEBREW = "אבגדהוזחטיכלמנסעפצקרשת".repeat(8);
 
 const PAGE = `<!doctype html>
-<html><head><meta charset="utf-8"><meta name="native-window" content="width=320, height=390">
+<html><head><meta charset="utf-8"><meta name="native-window" content="width=320, height=620">
 <style>
 html, body { margin: 0; background: #fff; }
 .box { position: absolute; left: 10px; overflow: hidden; white-space: nowrap;
@@ -47,6 +51,11 @@ html, body { margin: 0; background: #fff; }
 #rtl span, #mixed span { font-family: sans-serif; }
 #hiddenrun { top: 350px; width: 200px; }
 #hiddenrun span { visibility: hidden; }
+#vclip { top: 400px; left: 10px; width: 40px; height: 100px; writing-mode: vertical-rl;
+  overflow-x: visible; overflow-y: clip; }
+#vspill { top: 400px; left: 80px; width: 40px; height: 100px; writing-mode: vertical-rl;
+  overflow-x: clip; overflow-y: visible; }
+#contained { top: 520px; left: 10px; width: 100px; height: 40px; contain: paint; overflow: visible; }
 </style></head><body>
 <div class="box" id="styled"><span>${TEXT}</span></div>
 <div class="box" id="hidden"><span>${TEXT}</span></div>
@@ -57,6 +66,9 @@ html, body { margin: 0; background: #fff; }
 <div class="box" id="rtl"><span>${HEBREW}</span></div>
 <div class="box" id="mixed"><span>ab </span><span>${HEBREW}</span></div>
 <div class="box" id="hiddenrun"><span>${TEXT}</span></div>
+<div class="box" id="vclip"><span>${LONG}</span></div>
+<div class="box" id="vspill"><span>${LONG}</span></div>
+<div class="box" id="contained"><span>${TEXT}</span></div>
 <script src="app.ts"></script>
 </body></html>`;
 
@@ -204,6 +216,31 @@ check("nothing of the right-to-left run is drawn past the ellipsis", !anyIn(isBl
 // block still ends the line in its ellipsis.
 check("a hidden run in a visible block still ends in the block's ellipsis", anyIn(isRed, 180, 209, 350, 380));
 check("a hidden run draws none of its text", !anyIn(isBlue, 10, 209, 350, 380));
+
+// `text-overflow` cuts the inline axis its writing mode gives the box, whose overflow property is
+// the physical one that axis runs on (CSS Overflow 3, 5.1, CSS Writing Modes 4, 6.1). A vertical-rl
+// box runs its line down the page, so `overflow-y` clips its inline axis and `overflow-x` clips
+// across its lines. (These boxes are at x=10..50 and x=80..120, y=400..500.)
+check("a vertical line clips on its inline axis and ends in an ellipsis", anyIn(isRed, 10, 50, 470, 500),
+  "expected the block's ellipsis where the vertical line runs past the box");
+check("a vertical line draws no ellipsis across its lines", !anyIn(isRed, 10, 50, 400, 465),
+  "expected the ellipsis only at the end of the inline axis");
+check("a vertical line keeps the text along its inline axis", anyIn(isBlue, 10, 50, 405, 465));
+
+// The inverse: the box clips across its lines and leaves its inline axis visible, which is a
+// combination `overflow` allows (`clip` is not a scroll container, so it doesn't make the other
+// axis `auto`). The line runs past the box with no ellipsis, as its inline axis is not clipped.
+check("a line clipped across its lines draws no ellipsis", !anyIn(isRed, 80, 120, 400, 500),
+  "expected no ellipsis in a box whose overflow on its inline axis is visible");
+check("a line with a visible inline axis runs past the box", anyIn(isBlue, 80, 120, 505, 615),
+  "expected the text below the box");
+
+// Paint containment clips the box's contents to its padding box, but containment is not an
+// `overflow` value: no axis of the box clips its overflow, so there is no ellipsis to draw.
+check("paint containment clips the content past the box", !anyIn(isBlue, 111, 200, 520, 560),
+  "expected the text past the padding box clipped");
+check("paint containment alone draws no ellipsis", !anyIn(isRed, 60, 110, 520, 560),
+  "expected no ellipsis where an `overflow` clip would have ended the line");
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);
