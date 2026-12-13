@@ -73,24 +73,24 @@ const field = (id: string, name: string): string => {
   return got(id).slice(start, end < 0 ? got(id).length : end);
 };
 
-check("calc(0.25rem * 4) translates 16px", field("a", "translate") === "translate(16px, 0px)"
+check("calc(0.25rem * 4) translates 16px", field("a", "translate") === "16px 0px"
   && field("a", "transform") === "matrix(1, 0, 0, 1, 16, 0)", got("a"));
-check("calc(1rem * 4) multiplies to 64px", field("b", "translate") === "translate(64px, 0px)"
+check("calc(1rem * 4) multiplies to 64px", field("b", "translate") === "64px 0px"
   && field("b", "transform") === "matrix(1, 0, 0, 1, 64, 0)", got("b"));
 check("the calc in translateX reaches the matrix", field("c", "transform") === "matrix(1, 0, 0, 1, 16, 0)", got("c"));
-check("Tailwind's var() form translates 16px", field("d", "translate") === "translate(16px, 0px)"
+check("Tailwind's var() form translates 16px", field("d", "translate") === "16px 0px"
   && field("d", "transform") === "matrix(1, 0, 0, 1, 16, 0)", got("d"));
-check("calc(var(--spacing) * 8) translates 32px", field("e", "translate") === "translate(32px, 0px)"
+check("calc(var(--spacing) * 8) translates 32px", field("e", "translate") === "32px 0px"
   && field("e", "transform") === "matrix(1, 0, 0, 1, 32, 0)", got("e"));
-check("em resolves against the element's font size", field("f", "translate") === "translate(40px, 0px)"
+check("em resolves against the element's font size", field("f", "translate") === "40px 0px"
   && field("f", "transform") === "matrix(1, 0, 0, 1, 40, 0)", got("f"));
-check("percentages stay percentages as Chrome reports them", field("g", "translate") === "translate(50%, 0px)"
+check("percentages stay percentages as Chrome reports them", field("g", "translate") === "50% 0px"
   && field("g", "transform") === "matrix(1, 0, 0, 1, 5, 0)", got("g"));
-check("a one-value translate reports both axes", field("h", "translate") === "translate(16px, 0)", got("h"));
-check("a remaining calc() folds to pixels", field("i", "translate") === "translate(5px, 0px)"
+check("a one-value translate reports the axis it wrote", field("h", "translate") === "16px", got("h"));
+check("a remaining calc() folds to pixels", field("i", "translate") === "5px 0px"
   && field("i", "transform") === "matrix(1, 0, 0, 1, 5, 0)", got("i"));
 check("the transform function's pair translates both axes", field("j", "transform") === "matrix(1, 0, 0, 1, 16, 16)", got("j"));
-check("two rem terms add and resolve", field("k", "translate") === "translate(32px, 0px)"
+check("two rem terms add and resolve", field("k", "translate") === "32px 0px"
   && field("k", "transform") === "matrix(1, 0, 0, 1, 32, 0)", got("k"));
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);

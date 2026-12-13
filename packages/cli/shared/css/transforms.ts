@@ -785,6 +785,43 @@ export function listCss(row: readonly number[], ctx?: TransformContext): string 
   return out.join(" ");
 }
 
+/**
+ * `translate`, `rotate` or `scale` as CSS text. These are properties of their own, so their value
+ * is the bare component list their grammar takes, not the transform function the row was parsed
+ * from: `scale: 2` reads back as "2", `rotate: x 45deg` as "x 45deg" (CSS Transforms 2 §2.1-2.3).
+ * A component the value left out stays unwritten. With a context it is the computed form, with the
+ * element's relative lengths resolved; without one it is the value as the declaration wrote it.
+ * A row holding anything else — a matrix, as an interpolated animation leaves — is a transform
+ * list, which serializes as its functions.
+ */
+export function individualListCss(row: readonly number[], ctx?: TransformContext): string {
+  const fns = rowFns(row);
+  if (fns === null) return "none";
+  if (fns.length !== 1) return listCss(row, ctx);
+  const f = fns[0];
+  const val = (i: number): number => f.v[i * 2];
+  const unit = (i: number): number => f.v[i * 2 + 1];
+  const len = (i: number, vertical = false): string =>
+    ctx === undefined ? lengthText(val(i), unit(i)) : computedLengthText(val(i), unit(i), ctx, vertical);
+  const num = (i: number): string => numText(val(i));
+  switch (f.kind) {
+    case TK_TRANSLATE:
+      // A second component the value left out holds no unit, so it isn't written back.
+      return unit(1) === P.U_NONE ? len(0) : `${len(0)} ${len(1, true)}`;
+    case TK_TRANSLATE_3D: return `${len(0)} ${len(1, true)} ${len(2)}`;
+    case TK_SCALE:
+      // One factor scales both axes: it is what the value wrote, and what it reads back as.
+      return val(1) === val(0) ? num(0) : `${num(0)} ${num(1)}`;
+    case TK_SCALE_3D: return `${num(0)} ${num(1)} ${num(2)}`;
+    case TK_ROTATE:
+    case TK_ROTATE_Z: return angleText(val(0));
+    case TK_ROTATE_X: return `x ${angleText(val(0))}`;
+    case TK_ROTATE_Y: return `y ${angleText(val(0))}`;
+    case TK_ROTATE_3D: return `${num(0)} ${num(1)} ${num(2)} ${angleText(val(3))}`;
+  }
+  return listCss(row, ctx);
+}
+
 /** A serialized matrix, as getComputedStyle reports a transform. */
 export function matrixText(m: Matrix): string {
   const r = (n: number): string => {
