@@ -1,11 +1,11 @@
 // Out-of-flow boxes: absolute and fixed positioning against their containing blocks.
 
 import * as P from "../../shared/props.ts";
-import { Node, document, boxKids, isInTopLayer } from "../dom.ts";
+import { Node, document, boxKids, isInTopLayer, FRAG_EDGE, EMPTY_LINE } from "../dom.ts";
 import { fitHeight, layoutBox } from "./box.ts";
 import { aspectRatio, aspectW, borderBottom, borderLeft, borderRight, borderTop, boundedRatioH, clampH, clampOrthoWidth, clampW, clipsX, clipsY, display, inlineMirrored, intrinsicBoxW, isIntrinsicSize, isOutOfFlow, isReplaced, len, lenPhys, padH, padV, place, sizeUnit, specH, specW, stretchFill, viewport, zeroIfNaN, allChildren } from "./box-model.ts";
-import { contentMaxWidth, contentMinWidth, maxContentWidth } from "./text.ts";
-import { isVerticalText, lineHeightPx, usedWritingMode } from "../style.ts";
+import { baselineOffset, contentMaxWidth, contentMinWidth, maxContentWidth } from "./text.ts";
+import { fontBoxHeight, fontBoxLeading, isRtl, isVerticalText, usedWritingMode } from "../style.ts";
 import { hasTransform, pageMatrix } from "../transform.ts";
 import { LAYER_FILTER, LAYER_TRANSFORM, willChangeBits } from "../layers.ts";
 import { mul } from "../../shared/css/transforms.ts";
@@ -57,53 +57,146 @@ export function containingBlock(el: Node): Node | null {
   return null;
 }
 
-// The inline box a split inline element forms is the bounding box of its fragments, as the
-// padding box of its first and last fragments (CSS 2.1 10.1). These carry the box found for the
-// containing block, in the border box coordinates of the block container that holds the
-// fragments, and that container.
+// An inline box that is split across lines forms its containing block from its first and last
+// fragments (CSS 2.1 10.1 item 4.1, CSS Position 3 §2.1): the start and block-start padding edges
+// of the first one and the end and block-end padding edges of the last one. These carry the box
+// found for the containing block, in the border box coordinates of the block container that holds
+// the fragments, and that container.
 let inlineBoxX = 0;
 let inlineBoxY = 0;
 let inlineBoxW = 0;
 let inlineBoxH = 0;
 let inlineBoxContainer: Node | null = null;
 
+/** Whether `node` is `el` or lies inside it, stopping at the block container `stop`. */
+function insideInline(node: Node, el: Node, stop: Node): boolean {
+  for (let e: Node | null = node; e !== null && e !== stop; e = e.parentElement) {
+    if (e === el) return true;
+  }
+  return false;
+}
+
 /**
- * Finds the inline box `el` generates: the union of the fragments it owns in the block container
- * around it. Returns false when it generates no fragment (an empty inline still gets its two
- * edges, so this only happens outside any line box).
+ * The inline-axis span `el` takes on one line of `c`, in the frame's own axes, written to
+ * lineSpan as [left, right]: the fragments of `el` and of everything inside it, with the inline's
+ * own edges counted only up to their padding edge, so its margin and border stay outside. Lines
+ * are laid out left to right in the frame's axes whatever the direction, so the opening edge
+ * always has its content on its right and the closing edge on its left.
+ */
+const lineSpan: number[] = [0, 0];
+function inlineLineSpan(c: Node, el: Node, line: number, basis: number): void {
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (let i = 0; i < c.fragStyle.length; i++) {
+    if (c.fragLine[i] !== line || !insideInline(c.fragStyle[i], el, c)) continue;
+    let a = c.fragX[i];
+    let b = a + c.fragW[i];
+    if (c.fragStyle[i] === el && c.fragKind[i] === FRAG_EDGE) {
+      if (c.fragText[i] === "<") {
+        // Margin, border and padding from left to right; a bare edge is zero wide.
+        a = c.fragW[i] === 0 ? a : b - zeroIfNaN(len(el, P.P_PADDING_LEFT, basis));
+        b = a;
+      } else if (c.fragText[i] === ">") {
+        b = c.fragW[i] === 0 ? a : a + zeroIfNaN(len(el, P.P_PADDING_RIGHT, basis));
+        a = b;
+      }
+    }
+    if (a < lo) lo = a;
+    if (b > hi) hi = b;
+  }
+  lineSpan[0] = lo;
+  lineSpan[1] = hi;
+}
+
+/**
+ * The top of the content area of `el` on one line of `c` (CSS 2.1 10.6.1: the font box, not the
+ * line-height box), in the frame's axes. The inline's own fragment on the line gives the top of
+ * its line-height box; without one, its baseline is the line's.
+ */
+function inlineContentTop(c: Node, el: Node, line: number): number {
+  let top = NaN;
+  for (let i = 0; i < c.fragStyle.length; i++) {
+    if (c.fragLine[i] === line && c.fragStyle[i] === el) {
+      top = c.fragTop[i];
+      break;
+    }
+  }
+  if (Number.isNaN(top)) {
+    top = line >= 0 && line < c.lineBaseline.length ? c.lineBaseline[line] - baselineOffset(el) : 0;
+  }
+  return top + fontBoxLeading(el);
+}
+
+/**
+ * Finds the containing block the inline box `el` forms: from the start padding edge of its first
+ * fragment to the end padding edge of its last one in the inline axis, and from the block-start
+ * padding edge of the first to the block-end padding edge of the last in the block axis, each
+ * measured on the content area rather than the line height. Returns false when it generates no
+ * fragment (an empty inline still gets its two edges, so this only happens outside any line box).
  */
 function findInlineBox(el: Node): boolean {
   for (let c = el.parentElement; c !== null; c = c.parentElement) {
-    let left = NaN;
-    let top = NaN;
-    let right = NaN;
-    let bottom = NaN;
+    let first = -1;
+    let last = -1;
+    let any = -1;
     for (let i = 0; i < c.fragStyle.length; i++) {
-      if (c.fragStyle[i] !== el) continue;
-      const x = c.fragX[i];
-      const t = c.fragTop[i];
-      const r = x + c.fragW[i];
-      const b = t + lineHeightPx(el);
-      if (Number.isNaN(left) || x < left) left = x;
-      if (Number.isNaN(top) || t < top) top = t;
-      if (Number.isNaN(right) || r > right) right = r;
-      if (Number.isNaN(bottom) || b > bottom) bottom = b;
+      if (!insideInline(c.fragStyle[i], el, c)) continue;
+      if (any < 0) any = i;
+      if (c.fragLine[i] === EMPTY_LINE) continue;
+      if (first < 0) first = i;
+      last = i;
     }
-    if (!Number.isNaN(left)) {
-      // Fragments start at the inline's content edge; the padding box reaches back over its
-      // padding. Padding percentages resolve against the block container's content width.
-      const basis = c.contentW;
-      const pl = zeroIfNaN(len(el, P.P_PADDING_LEFT, basis));
-      const pr = zeroIfNaN(len(el, P.P_PADDING_RIGHT, basis));
-      const pt = zeroIfNaN(len(el, P.P_PADDING_TOP, basis));
-      const pb = zeroIfNaN(len(el, P.P_PADDING_BOTTOM, basis));
-      inlineBoxX = left - pl;
-      inlineBoxY = top - pt;
-      inlineBoxW = right - left + pl + pr;
-      inlineBoxH = bottom - top + pt + pb;
-      inlineBoxContainer = c;
-      return true;
+    if (any < 0) continue;
+    // Padding percentages resolve against the block container's content width.
+    const basis = c.contentW;
+    const firstLine = first < 0 ? EMPTY_LINE : c.fragLine[first];
+    const lastLine = last < 0 ? EMPTY_LINE : c.fragLine[last];
+    inlineLineSpan(c, el, firstLine, basis);
+    const firstLo = lineSpan[0];
+    const firstHi = lineSpan[1];
+    inlineLineSpan(c, el, lastLine, basis);
+    const lastLo = lineSpan[0];
+    const lastHi = lineSpan[1];
+    // The start edge is the left one in a left-to-right inline and the right one otherwise. An
+    // end edge that comes before the start edge leaves the containing block no inline size, and
+    // it keeps its start edge.
+    const rtl = isRtl(el);
+    let left: number;
+    let right: number;
+    if (rtl) {
+      right = firstHi;
+      left = Math.min(lastLo, right);
+    } else {
+      left = firstLo;
+      right = Math.max(lastHi, left);
     }
+    const pt = zeroIfNaN(len(el, P.P_PADDING_TOP, basis));
+    const pb = zeroIfNaN(len(el, P.P_PADDING_BOTTOM, basis));
+    const top = inlineContentTop(c, el, firstLine) - pt;
+    const bottom = Math.max(top, inlineContentTop(c, el, lastLine) + fontBoxHeight(el) + pb);
+    const w = right - left;
+    const h = bottom - top;
+    if (c.vtext === 0) {
+      inlineBoxX = left;
+      inlineBoxY = top;
+      inlineBoxW = w;
+      inlineBoxH = h;
+    } else {
+      // A container that lays its lines down the page records them in its own axes, turned a
+      // quarter about its content box's corner (CSS Writing Modes 3 §7.1): the frame's inline
+      // axis runs down the page and its block axis across it, towards the right in the -lr modes
+      // and towards the left in the -rl ones.
+      const m = usedWritingMode(c);
+      const vlr = m === P.WM_VERTICAL_LR || m === P.WM_SIDEWAYS_LR;
+      const u = left - c.contentY;
+      const v = top - (vlr ? c.contentX : c.w - c.contentX - c.contentW);
+      inlineBoxX = vlr ? c.contentX + v : c.contentX + c.contentW - v - h;
+      inlineBoxY = c.contentY + u;
+      inlineBoxW = h;
+      inlineBoxH = w;
+    }
+    inlineBoxContainer = c;
+    return true;
   }
   return false;
 }
