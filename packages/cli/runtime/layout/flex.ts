@@ -626,11 +626,14 @@ export function layoutFlexRow(el: Node, innerW: number, innerH: number, pl: numb
       // size the stretch fills is the item's width; `sizeUnit` asks the property that names it
       // in the item's own axes.
       if (stretchesAcrossLine(el, c, false)) {
-        // Stretching stops at the item's own min/max-height.
-        const want = clampH(c, lineCross[l] - marginV(c, innerW), innerW, innerH);
-        // An item sized against an indefinite height has to lay out again even when its content
-        // already happened to fill the line: percentages inside it need the definite height.
-        if (want !== c.h || Number.isNaN(innerH)) layoutBox(c, innerW, innerH, c.w, want, false);
+        // Stretching stops at the item's own min/max-height, whose percentages resolve against the
+        // container's definite height only: a max-height cap packs the line but leaves them
+        // indefinite, so they behave as none (CSS Flexbox 9.8, CSS 2.1 10.7).
+        const want = clampH(c, lineCross[l] - marginV(c, innerW), innerW, pctH);
+        // The stretched cross size is definite (CSS Flexbox 9.8), so an item laid out against an
+        // indefinite height has to lay out again even when its content already happened to fill
+        // the line: percentages inside it need the definite height.
+        if (want !== c.h || Number.isNaN(pctH)) layoutBox(c, innerW, pctH, c.w, want, false);
       }
     }
   }

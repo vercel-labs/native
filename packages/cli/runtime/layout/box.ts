@@ -649,9 +649,10 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
     // percentage heights inside them resolve against it instead of the content height the cap cut
     // off. The cross size was still indefinite when the items' flex base sizes were found, so the
     // capped pass keeps that: the cap packs the line and stretches the items' auto cross sizes,
-    // but the items' own percentage heights don't resolve against it and nothing it gives them
-    // transfers through their ratios into their main sizes or automatic minimums (CSS Flexbox 9.2
-    // step 3B, 9.8).
+    // but the items' own percentage heights and min/max-heights don't resolve against it and
+    // nothing it gives them transfers through their ratios into their main sizes or automatic
+    // minimums (CSS Flexbox 9.2 step 3B, 9.8). A stretched item's cross size is definite, so the
+    // percentage heights inside it resolve against that size.
     if (h < auto && isFlexContainer(el) && isRowDirection(el.sv[P.P_FLEX_DIRECTION])) {
       const capH = Math.max(0, h - padV(el, cbW));
       contentH = layoutFlexRow(el, innerW, capH, pl, pt, autoBlock ? NaN : capH);

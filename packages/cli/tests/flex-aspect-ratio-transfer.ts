@@ -8,7 +8,9 @@
 // caps a row's line stretches its items' cross sizes without rebasing their main sizes (§9.4 step
 // 15, §9.8), nor resolves the items' own percentage heights, bare or inside calc(), which behave as
 // auto against the indefinite height (§9.2 step 3B, §9.8, CSS 2.1 §10.5), and a flex-basis whose calc() mixes in a percentage is as unresolvable against an
-// indefinite height as a bare percentage (§7.2.3).
+// indefinite height as a bare percentage (§7.2.3). The items' percentage max-heights stay indefinite
+// under such a cap too, while a stretched item's cross size is definite, so percentage heights inside
+// it resolve against the stretched size (§9.8).
 //   node tests/flex-aspect-ratio-transfer.ts
 
 import { spawnSync } from "node:child_process";
@@ -42,12 +44,14 @@ body { margin: 0; }
 <div style="display: flex; width: 300px; max-height: 50px; align-items: flex-start"><div style="width: 50px; height: 200px; flex-shrink: 0"></div><div id="capped-pct" style="aspect-ratio: 1; height: 50%"><div style="width: 20px; height: 10px"></div></div><div id="capped-calc" style="aspect-ratio: 1; height: calc(50% + 2px)"><div style="width: 20px; height: 10px"></div></div></div>
 <div style="display: flex; flex-direction: column; align-items: flex-start; float: left"><img id="calc-basis" src="tall.png" style="flex-shrink: 0; flex-basis: calc(10px + 10%); width: 40px; height: 500px; min-width: 0; min-height: 0"></div>
 <div style="display: flex; flex-direction: column; align-items: flex-start; float: left"><div id="calc-content" style="flex-shrink: 0; flex-basis: calc(10px + 10%); width: 40px; height: 500px; min-height: 0"><div style="height: 30px"></div></div></div>
+<div style="display: flex; max-height: 100px"><div style="width: 20px; height: 150px"></div><div id="capped-limit" style="width: 20px; max-height: 50%"></div><div style="width: 20px"><div id="capped-inner" style="display: block; height: 50%"></div><div style="display: block; height: 100px"></div></div></div>
 <script src="app.ts"></script>
 </body></html>`;
 
 const SCRIPT = `
 const ids = ["stretched", "margins", "inline", "inline-auto", "pct", "after", "basis", "min",
-  "wrap-a", "wrap-b", "wrap-inline", "col-auto", "min-row", "capped", "capped-pct", "capped-calc", "calc-basis", "calc-content"];
+  "wrap-a", "wrap-b", "wrap-inline", "col-auto", "min-row", "capped", "capped-pct", "capped-calc", "calc-basis", "calc-content",
+  "capped-limit", "capped-inner"];
 // The wrapped-row items also report where they sit: two items on one line prove the line broke on
 // their own sizes, not on the container's height.
 const placed = new Set(["wrap-a", "wrap-b"]);
@@ -119,6 +123,10 @@ check("a calc() flex-basis with a percentage against an indefinite height transf
   values["calc-basis"] === "40x100", values["calc-basis"]);
 check("a calc() flex-basis with a percentage against an indefinite height behaves as content (§7.2.3, §9.2 step 3)",
   values["calc-content"] === "40x30", values["calc-content"]);
+check("a percentage max-height beside a sibling that forces the max-height cap behaves as none, so the item stretches to the line (§9.4 step 11, §9.8)",
+  values["capped-limit"] === "20x100", values["capped-limit"]);
+check("a percentage height inside an item stretched to the max-height cap resolves against its definite stretched size (§9.8)",
+  values["capped-inner"] === "20x50", values["capped-inner"]);
 
 if (failed > 0) {
   console.error(`\n${failed} check(s) failed`);
