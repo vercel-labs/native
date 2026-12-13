@@ -3,7 +3,10 @@
 // for either element, and `.outer .inner { .mid & {} }` finds .mid anywhere above), `&div` is
 // invalid, nested @media inside nested @media holds, :has() can't nest, and a runtime sheet keeps
 // nested style rules, nested @media/@supports blocks and nested declarations both in the cascade
-// and in the CSSOM (CSSStyleRule.cssRules, CSSNestedDeclarations).
+// and in the CSSOM (CSSStyleRule.cssRules, CSSNestedDeclarations). A `{}` block in a custom
+// property's value stays part of the value, `&` under a pseudo-element matches nothing while
+// nested declarations still style it, a nested list with an invalid item drops the whole rule
+// (only :is()/:where() forgive), and changing a nested @media's condition keeps its child rules.
 //   node tests/css-nesting-selectors.ts
 
 import { spawnSync } from "node:child_process";
@@ -21,6 +24,9 @@ div.a.c.x { color: rgb(255, 0, 0); }
 .m { @media all { @media all { color: rgb(255, 0, 255); } } }
 ul { background-color: rgb(0, 128, 0); }
 li:has(strong) { :has(> &) { background-color: rgb(255, 0, 0); } }
+.cp { --foo: { color: red; }; color: rgb(0, 128, 0); }
+.pe::before { content: "x"; color: rgb(0, 0, 255); & { color: rgb(255, 0, 0); } background-color: rgb(0, 128, 0); }
+.inv { & span, ? { color: rgb(255, 0, 0); } :is(b, ?) { color: rgb(0, 128, 0); } }
 </style>
 </head><body>
 <div id="spec" class="a c x">spec</div>
@@ -32,6 +38,13 @@ li:has(strong) { :has(> &) { background-color: rgb(255, 0, 0); } }
 <div class="router"><div class="rmid"><div id="r2" class="rinner">r2</div></div></div>
 <div id="r3" class="r3">r3</div>
 <div id="r4" class="r4">r4</div>
+<div id="cp" class="cp">cp</div>
+<div id="pe" class="pe">pe</div>
+<div class="inv"><span id="inv">inv</span><b id="invb">b</b></div>
+<div id="rcp" class="rcp">rcp</div>
+<div id="rpe" class="rpe">rpe</div>
+<div class="rinv"><span id="rinv">rinv</span><b id="rinvb">b</b></div>
+<div id="mq" class="mq">mq</div>
 <script src="app.ts"></script>
 </body></html>`;
 
@@ -48,6 +61,16 @@ log("compiled mid " + colour("mid"));
 log("compiled foo " + colour("foo") + " " + bg("foo"));
 log("compiled media " + colour("m"));
 log("compiled has " + bg("ul"));
+function before(id: string): string {
+  const cs = getComputedStyle(document.getElementById(id) as HTMLElement, "::before");
+  return cs.color + " " + cs.backgroundColor;
+}
+function foo(id: string): string {
+  return "[" + getComputedStyle(document.getElementById(id) as HTMLElement).getPropertyValue("--foo").trim() + "]";
+}
+log("compiled custom block " + colour("cp") + " " + foo("cp"));
+log("compiled pseudo " + before("pe"));
+log("compiled invalid list " + colour("inv") + " " + colour("invb"));
 
 const made = document.createElement("style");
 made.textContent = ".r1, #r1 { &.c { color: rgb(0, 128, 0); } }\\n" +
@@ -60,6 +83,31 @@ log("runtime spec " + colour("r1"));
 log("runtime mid " + colour("r2"));
 log("runtime media " + colour("r3"));
 log("runtime supports " + bg("r4") + " " + colour("r4"));
+
+const fixes = document.createElement("style");
+fixes.textContent = ".rcp { --foo: { color: red; }; color: rgb(0, 128, 0); }" +
+  ".rpe::before { content: 'x'; color: rgb(0, 0, 255); & { color: rgb(255, 0, 0); } background-color: rgb(0, 128, 0); }" +
+  ".rinv { & span, ? { color: rgb(255, 0, 0); } :is(b, ?) { color: rgb(0, 128, 0); } }" +
+  ".mq { @media (width > 1px) { & { color: rgb(1, 1, 1); } } }";
+document.head.appendChild(fixes);
+log("runtime custom block " + colour("rcp") + " " + foo("rcp"));
+const fixSheet = fixes.sheet as CSSStyleSheet;
+const cpRule = fixSheet.cssRules[0] as CSSRule;
+log("runtime custom block kids " + String(cpRule.cssRules.length) + " [" + cpRule.style.getPropertyValue("--foo").trim() + "]");
+log("runtime pseudo " + before("rpe"));
+log("runtime invalid list " + colour("rinv") + " " + colour("rinvb") + " kids " +
+  String((fixSheet.cssRules[2] as CSSRule).cssRules.length));
+const mqGroup = (fixSheet.cssRules[3] as CSSRule).cssRules[0] as CSSMediaRule;
+mqGroup.insertRule("& { color: rgb(0, 128, 0); }", 1);
+mqGroup.deleteRule(0);
+const mqKid = mqGroup.cssRules[0];
+mqGroup.media.mediaText = "(width > 2px)";
+log("runtime media change " + String(mqGroup.cssRules.length) + " " + (mqGroup.cssRules[0] === mqKid ? "same" : "replaced") +
+  " " + colour("mq"));
+mqGroup.media.mediaText = "(width > 100000px)";
+log("runtime media change off " + colour("mq"));
+mqGroup.media.mediaText = "all";
+log("runtime media change back " + colour("mq") + " " + mqGroup.cssText.split("\\n").join("|"));
 
 const s = new CSSStyleSheet();
 s.replaceSync(".p { --a: 1; > .q { --b: 2; } @media (width > 1px) { --c: 3; .r { } } --d: 4; &div { } }");
@@ -82,10 +130,20 @@ const EXPECTED = [
   "compiled foo rgb(0, 0, 0) rgb(0, 128, 0)",
   "compiled media rgb(255, 0, 255)",
   "compiled has rgb(0, 128, 0)",
+  "compiled custom block rgb(0, 128, 0) [{ color: red; }]",
+  "compiled pseudo rgb(0, 0, 255) rgb(0, 128, 0)",
+  "compiled invalid list rgb(0, 0, 0) rgb(0, 128, 0)",
   "runtime spec rgb(0, 128, 0)",
   "runtime mid rgb(0, 0, 255)",
   "runtime media rgb(255, 0, 255)",
   "runtime supports rgb(0, 128, 0) rgb(0, 0, 255)",
+  "runtime custom block rgb(0, 128, 0) [{ color: red; }]",
+  "runtime custom block kids 0 [{ color: red; }]",
+  "runtime pseudo rgb(0, 0, 255) rgb(0, 128, 0)",
+  "runtime invalid list rgb(0, 0, 0) rgb(0, 128, 0) kids 1",
+  "runtime media change 1 same rgb(0, 128, 0)",
+  "runtime media change off rgb(0, 0, 0)",
+  "runtime media change back rgb(0, 128, 0) @media all {|  & { color: rgb(0, 128, 0); }|}",
   "cssom kids 3",
   "cssom 0 & > .q { --b: 2; }",
   "cssom 1 @media (width > 1px) {|  --c: 3;|  & .r { }|}",

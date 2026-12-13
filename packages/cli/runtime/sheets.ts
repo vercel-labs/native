@@ -8,7 +8,9 @@ import * as P from "../shared/props.ts";
 import { LayerRegistry } from "../shared/css/layers.ts";
 import { parseDeclarationBlock, skipString } from "../shared/css/declarations.ts";
 import { parseSelector, splitTopLevel } from "../shared/css/selectors.ts";
-import { combineMediaQueries, nestedSelectorTextForCssom, resolveNestedSelectorList } from "../shared/css/nesting.ts";
+import {
+  combineMediaQueries, customPropertyDeclarationEnd, nestedSelectorTextForCssom, resolveNestedSelectorList,
+} from "../shared/css/nesting.ts";
 import { COMB_ADJACENT, COMB_GENERAL } from "../shared/css/types.ts";
 import { animKeyframes, animNames, wideCode } from "../shared/css/anim.ts";
 import { longhandIds } from "../shared/css/shorthands.ts";
@@ -381,6 +383,28 @@ function facadeRules(f: Facade, out: SheetRule[]): void {
   const r = (f as CSSRule).rule;
   if (r !== null) out.push(r);
   for (const k of f.cssRules) facadeRules(k, out);
+}
+
+/**
+ * Puts a tree of nested rule facades under a new effective media condition, keeping every rule
+ * object: each style rule and nested declarations rule now applies inside `media`, and a nested
+ * @media block below adds its own condition to it (CSS Conditional 3 §2, CSS Nesting 1 §3.3).
+ */
+function setNestedMedia(list: Facade[], media: string): void {
+  for (const f of list) {
+    if (f instanceof CSSMediaRule) {
+      f.outerMedia = media;
+      setNestedMedia(f.cssRules, f.nestedMedia());
+      f.rules = facadeListRules(f.cssRules);
+    } else if (f instanceof CSSSupportsRule) {
+      setNestedMedia(f.cssRules, media);
+    } else if (f instanceof CSSNestedDeclarations) {
+      if (f.rule !== null) f.rule.media = media;
+    } else if (f instanceof CSSRule) {
+      if (f.rule !== null) f.rule.media = media;
+      setNestedMedia(f.cssRules, media);
+    }
+  }
 }
 
 /** The rules a list of facades puts in the cascade, in order. */
@@ -1095,7 +1119,7 @@ export class CSSMediaRule {
   }
 
   /** The media condition the rules inside a nested block are tested against. */
-  private nestedMedia(): string {
+  nestedMedia(): string {
     return combineMediaQueries(this.outerMedia, queryText(this.media.mediaText));
   }
 
@@ -1148,16 +1172,16 @@ export class CSSMediaRule {
     this.noteChange();
   }
 
-  /** The condition changed: the rules inside are parsed again inside the new one. */
+  /**
+   * The condition changed. A block nested in a style rule keeps its child rules — the same
+   * objects, with whatever insertRule()/deleteRule() and style edits made to them (CSSOM §6.4.5:
+   * changing a MediaList doesn't replace the rule's child list) — and only the condition each of
+   * them applies under is worked out again. A top-level block parses its text again.
+   */
   mediaChanged(): void {
     if (this.nestParent !== "") {
-      const out: SheetRule[] = [];
-      const kids: Facade[] = [];
-      parseNestedBody(this.nestParent, this.nestSelectors, cleanSheetText(this.body), this.pos, this.nestedMedia(),
-        this.container, this.layer, out, kids, null);
-      adoptFacades(kids, this.parentStyleSheet);
-      this.cssRules = kids;
-      this.rules = out;
+      setNestedMedia(this.cssRules, this.nestedMedia());
+      this.rules = facadeListRules(this.cssRules);
       this.noteChange();
       return;
     }
@@ -1879,14 +1903,20 @@ function parseBlock(src: string, media: string, container: string, out: SheetRul
   }
 }
 
-/** The selectors of a selector list this build can match. */
-function sheetSelectors(selectorText: string): Selector[] {
+/**
+ * The selectors of a selector list this build can match. With `whole`, the list stands or falls
+ * as one: an item that doesn't parse makes it null, as an invalid selector invalidates its whole
+ * list (Selectors 4 §3.9; a nested rule's list, CSS Nesting 1 §3.1). Only an :is()/:where()
+ * argument forgives its bad items, inside the parser.
+ */
+function sheetSelectors(selectorText: string, whole: boolean = false): Selector[] | null {
   const selectors: Selector[] = [];
   for (const raw of splitTopLevel(selectorText, ",")) {
     // :host and ::slotted are shadow tree syntax; a sheet outside one keeps them as rules that
     // never match (the matcher checks the sheet's scope).
     const parsed = parseSelector(raw.trim(), false, true);
     if (parsed !== null) for (const s of parsed) selectors.push(s);
+    else if (whole) return null;
   }
   return selectors;
 }
@@ -1903,13 +1933,14 @@ function sheetDeclarations(body: string): Decl[] {
 /**
  * One style rule: its own declarations, then the rules nested in its body (CSS Nesting 1 §3),
  * each pushed onto `out` in cascade order. `selectorText` is the rule's resolved selector list.
- * Returns the rule, or null when it is dropped: none of its selectors parse, or a top-level
- * rule holds nothing at all.
+ * Returns the rule, or null when it is dropped: none of its selectors parse, a nested rule's list
+ * has an item that doesn't, or a top-level rule holds nothing at all. A nested list that parses
+ * but matches nothing (`:is(p::before)`, as `&` under a pseudo-element resolves) keeps its rule.
  */
 function parseStyleRule(selectorText: string, body: string, pos: number, media: string, container: string,
   layer: number, out: SheetRule[], keepEmpty: boolean, nested: boolean): SheetRule | null {
-  const selectors = sheetSelectors(selectorText);
-  if (selectors.length === 0) return null;
+  const selectors = sheetSelectors(selectorText, nested);
+  if (selectors === null || (!nested && selectors.length === 0)) return null;
   const rule: SheetRule = { selectors, decls: [], media, container, selectorText, cssText: "", pos, layer, nested, kids: [] };
   const at = out.length;
   out.push(rule);
@@ -1940,6 +1971,17 @@ function parseNestedBody(parentSel: string, parentSelectors: Selector[], body: s
   let declStop = 0;
   let i = 0;
   while (i < body.length) {
+    if (i === declStop) {
+      // A custom property's value may hold `{}` blocks: the whole declaration is consumed here,
+      // so its braces aren't read as a nested rule (CSS Syntax 3 §5.4.4, CSS Variables 1 §2.2).
+      const end = customPropertyDeclarationEnd(body, i);
+      if (end >= 0) {
+        i = end < body.length && body[end] === ";" ? end + 1 : end;
+        declStop = i;
+        if (end >= body.length) break;
+        continue;
+      }
+    }
     const ch = body[i];
     if (ch === '"' || ch === "'") {
       i = skipString(body, i);

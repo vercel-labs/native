@@ -9,7 +9,7 @@ import type { CounterStyleContext } from "./types.ts";
 import { parsePropertyRule } from "./property.ts";
 import { parseSelector, selectorWasInvalid, splitTopLevel } from "./selectors.ts";
 import { supportsHolds } from "./supports.ts";
-import { combineMediaQueries, resolveNestedSelectorList } from "../../shared/css/nesting.ts";
+import { combineMediaQueries, customPropertyDeclarationEnd, resolveNestedSelectorList } from "../../shared/css/nesting.ts";
 import type { ContentContext, CssRule, Decl, FontContext, KeyframesContext, PropertyRule, Selector } from "./types.ts";
 import * as P from "../../shared/props.ts";
 
@@ -486,6 +486,16 @@ function parseStyleBody(src: string, start: number, stop: number, selectorText: 
       diags.note(file, nl, nc, `nested selector '${prelude}' is invalid; its rule is ignored`);
       return;
     }
+    // A nested rule's selector list stands or falls as one (CSS Nesting 1 §3.1, Selectors 4 §3.9):
+    // one item that doesn't parse drops the rule, valid items and all. Only an :is()/:where()
+    // argument forgives its bad items, inside the parser.
+    for (const item of splitTopLevel(resolved, ",")) {
+      if (parseSelector(item.trim()) === null) {
+        const [nl, nc] = loc(preludeAt);
+        diags.note(file, nl, nc, `nested selector '${prelude.trim()}' has an item that isn't a valid selector here; its rule is ignored`);
+        return;
+      }
+    }
     parseStyleBody(src, open, close, resolved, preludeAt, line, col,
       media, container, scope, starting, layer, rules, file, diags, origin, loc, fonts, content, props);
   };
@@ -494,6 +504,17 @@ function parseStyleBody(src: string, start: number, stop: number, selectorText: 
   let declStop = start;
   let i = start;
   while (i < stop) {
+    if (i === declStop) {
+      // A custom property's value may hold `{}` blocks: the whole declaration is consumed here,
+      // so its braces aren't read as a nested rule (CSS Syntax 3 §5.4.4, CSS Variables 1 §2.2).
+      const end = customPropertyDeclarationEnd(src, i, stop);
+      if (end >= 0) {
+        i = end < stop && src[end] === ";" ? end + 1 : end;
+        declStop = i;
+        if (end >= stop) break;
+        continue;
+      }
+    }
     const ch = src[i];
     if (ch === '"' || ch === "'") {
       let j = i + 1;

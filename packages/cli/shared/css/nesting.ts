@@ -93,17 +93,44 @@ export function absoluteNestedSelector(child: string): string | null {
   return text;
 }
 
+/** The legacy pseudo-elements Selectors 4 still accepts with a single colon (§3.6.1). */
+const LEGACY_PSEUDO_ELEMENTS = /^:(?:before|after|first-line|first-letter)(?![-\w\u0080-\uffff])/i;
+
+/**
+ * True when `text` holds a pseudo-element outside parentheses, brackets and strings: `::name`,
+ * or one of the legacy single-colon forms.
+ */
+export function hasPseudoElement(text: string): boolean {
+  let depth = 0;
+  let quote = "";
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "\\") { i++; continue; }
+    if (quote !== "") { if (ch === quote) quote = ""; continue; }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === "(" || ch === "[") { depth++; continue; }
+    if (ch === ")" || ch === "]") { depth--; continue; }
+    if (depth !== 0 || ch !== ":") continue;
+    if (text[i + 1] === ":") return true;
+    if (LEGACY_PSEUDO_ELEMENTS.test(text.slice(i))) return true;
+  }
+  return false;
+}
+
 /**
  * Resolves one absolute nested selector against the parent's selector list (each item already
  * resolved itself). Each `&` becomes `:is(<parent list>)`; when the parent is a single compound,
  * or a single complex selector and the `&` begins the child, writing the parent in place matches
  * the same elements with the same specificity, so the simpler text is used and the selector
- * indexes stay usable.
+ * indexes stay usable. A parent with a pseudo-element never takes the shortcut: `&` can't
+ * represent a pseudo-element (§4), and :is() drops one from its list, so `p::before { & {} }`
+ * matches nothing. (Nested declarations still apply to the pseudo-element, §5; they don't come
+ * through here.)
  */
 function resolveAgainst(parents: string[], text: string): string {
   const offsets = nestingOffsets(text);
   const whole = ":is(" + parents.join(", ") + ")";
-  const single = parents.length === 1 ? parents[0] : "";
+  const single = parents.length === 1 && !hasPseudoElement(parents[0]) ? parents[0] : "";
   const compound = single !== "" && !isComplex(single);
   // A parent compound led by a type selector can't follow other simple selectors, so in the
   // middle of a compound it goes in :is() to keep the type selector first.
@@ -156,6 +183,56 @@ export function nestedSelectorTextForCssom(childText: string): string {
     out.push(abs.replace(/\s+/g, " "));
   }
   return out.join(", ");
+}
+
+/** A custom property name and its colon at the start of a declaration (CSS Variables 1 §2). */
+const CUSTOM_PROPERTY_START = /^--(?:[-\w\u0080-\uffff]|\\[^\n\r\f])*\s*:/;
+
+/**
+ * Where a custom property declaration that begins at `at` (after any whitespace) ends inside
+ * `text[..stop]`: the offset of its terminating top-level `;`, or of the end of the block. Returns
+ * -1 when the text there isn't a custom property name and a colon.
+ *
+ * In a style rule's body a declaration and a nested rule are told apart at their first tokens
+ * (CSS Syntax 3 §5.4.4, consume a block's contents): a custom property name followed by a colon is
+ * always a declaration, never a qualified rule's prelude, and its value is any run of balanced
+ * component values (CSS Variables 1 §2.2), so a `{}` block in it is part of the value rather than
+ * the start of a nested rule: `.a { --foo: { color: red; }; color: red }` holds two declarations.
+ */
+export function customPropertyDeclarationEnd(text: string, at: number, stop: number = text.length): number {
+  let i = at;
+  while (i < stop && isSpace(text[i])) i++;
+  if (text[i] !== "-" || text[i + 1] !== "-") return -1;
+  const head = CUSTOM_PROPERTY_START.exec(text.slice(i, Math.min(stop, i + 512)));
+  if (head === null) return -1;
+  const closers: string[] = [];
+  for (i += head[0].length; i < stop; i++) {
+    const ch = text[i];
+    if (ch === "\\") { i++; continue; }
+    if (ch === '"' || ch === "'") {
+      for (i++; i < stop && text[i] !== ch; i++) {
+        if (text[i] === "\\") i++;
+        // A newline ends a bad string token; the value carries on after it.
+        else if (text[i] === "\n") break;
+      }
+      continue;
+    }
+    if (ch === "(") closers.push(")");
+    else if (ch === "[") closers.push("]");
+    else if (ch === "{") closers.push("}");
+    else if (ch === ")" || ch === "]" || ch === "}") {
+      if (closers.length === 0) {
+        // An unmatched `}` closes the enclosing block; a stray `)` or `]` is just a token.
+        if (ch === "}") return i;
+        continue;
+      }
+      // A closer that doesn't match the innermost block is a lone token inside it.
+      if (closers[closers.length - 1] === ch) closers.pop();
+    } else if (ch === ";" && closers.length === 0) {
+      return i;
+    }
+  }
+  return stop;
 }
 
 /** True when a media condition has an `or` outside its parentheses. */
