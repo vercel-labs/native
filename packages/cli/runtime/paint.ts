@@ -1624,13 +1624,19 @@ function elidedBoxes(el: Node): Set<Node> | null {
  * Whether an ancestor's ellipsis replaces this box: the block container that laid the box out on
  * its line hides it as one of the atomic inline-level boxes at the end edge (CSS Overflow 3, 5.1).
  * A box painted in its stacking context's layer rather than its parent's is asked here, since the
- * parent's own walk leaves it to that layer. Only the box whose fragments hold it knows, so the
- * walk asks each ancestor.
+ * parent's own walk leaves it to that layer. Hiding an atomic box hides its whole content, so a box
+ * inside one that is hidden goes too, even when it paints in a layer of its own. Only the box whose
+ * fragments hold an atomic box knows, so the walk asks each ancestor about every box between it
+ * and `el`.
  */
 function elidedByAncestor(el: Node): boolean {
+  const chain: Node[] = [el];
   for (let p = el.parentElement; p !== null; p = p.parentElement) {
     const hidden = elidedBoxes(p);
-    if (hidden !== null && hidden.has(el)) return true;
+    if (hidden !== null) {
+      for (let i = 0; i < chain.length; i++) if (hidden.has(chain[i])) return true;
+    }
+    chain.push(p);
   }
   return false;
 }

@@ -30,7 +30,7 @@ const LONG = "0123456789".repeat(18);
 const HEBREW = "אבגדהוזחטיכלמנסעפצקרשת".repeat(8);
 
 const PAGE = `<!doctype html>
-<html><head><meta charset="utf-8"><meta name="native-window" content="width=320, height=700">
+<html><head><meta charset="utf-8"><meta name="native-window" content="width=320, height=780">
 <style>
 html, body { margin: 0; background: #fff; }
 .box { position: absolute; left: 10px; overflow: hidden; white-space: nowrap;
@@ -61,6 +61,14 @@ html, body { margin: 0; background: #fff; }
 #halfgone b, #halffit b { display: inline-block; height: 10px; background: #00ff00; opacity: 0.5; }
 #halfgone b { width: 150px; }
 #halffit b { width: 40px; }
+#nestgone { top: 660px; width: 100px; font-size: 10px; }
+#nestfit { top: 700px; width: 100px; font-size: 10px; }
+#nestgone b, #nestfit b { display: inline-block; height: 10px; }
+#nestgone b { width: 150px; }
+#nestfit b { width: 40px; }
+#nestgone i, #nestfit i { display: inline-block; width: 20px; height: 10px; background: #00ff00; }
+.pos { position: relative; }
+.fade { opacity: 0.5; }
 </style></head><body>
 <div class="box" id="styled"><span>${TEXT}</span></div>
 <div class="box" id="hidden"><span>${TEXT}</span></div>
@@ -76,6 +84,8 @@ html, body { margin: 0; background: #fff; }
 <div class="box" id="contained"><span>${TEXT}</span></div>
 <div class="box" id="halfgone"><span>abc</span><b></b></div>
 <div class="box" id="halffit"><span>ab</span><b></b><span>cdefghijklmnop</span></div>
+<div class="box" id="nestgone"><span>abc</span><b><i class="pos"></i><i class="fade"></i></b></div>
+<div class="box" id="nestfit"><span>ab</span><b><i class="pos"></i><i class="fade"></i></b><span>cdefghijklmnop</span></div>
 <script src="app.ts"></script>
 </body></html>`;
 
@@ -270,6 +280,22 @@ check("an atomic box the ellipsis keeps is painted in its context's layer",
   anyIn(isHalfGreen, 22, 62, 618, 640), "expected the faded box that fits before the ellipsis");
 check("the run after the kept atomic box makes room for the ellipsis",
   anyIn(isRed, 90, 110, 618, 640), "expected the ellipsis at the end of that line");
+
+// Hiding an atomic box hides everything inside it, including descendants that paint in a layer
+// of their own: a positioned box and a box with `opacity` below 1 inside the replaced box are
+// gone with it. (#nestgone is at x=10..110, y=660..670; its trailing box starts at page x=28,
+// holding an opaque positioned box at x=28..48 and a faded one at x=48..68, both inside the clip.)
+check("a positioned box inside an atomic box the ellipsis replaces is hidden",
+  !anyIn(isGreen, 10, 110, 658, 680), "expected the positioned descendant hidden with its box");
+check("an opacity box inside an atomic box the ellipsis replaces is hidden",
+  !anyIn(isHalfGreen, 10, 110, 658, 680), "expected the faded descendant hidden with its box");
+
+// Inside the atomic box that fits, the same descendants still paint. (#nestfit is at x=10..110,
+// y=700..710; its box spans x=22..62, the positioned box x=22..42 and the faded one x=42..62.)
+check("a positioned box inside an atomic box the ellipsis keeps is painted",
+  anyIn(isGreen, 22, 42, 698, 720), "expected the positioned descendant of the kept box");
+check("an opacity box inside an atomic box the ellipsis keeps is painted",
+  anyIn(isHalfGreen, 42, 62, 698, 720), "expected the faded descendant of the kept box");
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);
