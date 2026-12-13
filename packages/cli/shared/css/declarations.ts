@@ -390,6 +390,27 @@ function parseCalc(s: string, allowAuto: boolean): Len | null {
   return l;
 }
 
+/** A math function argument written as a bare sum, `-24px + 80vw`, as the length it works out to.
+ *  Null when it isn't one, or when it works out to a number rather than a length. */
+function bareSumLength(s: string, allowAuto: boolean): Len | null {
+  s = s.trim().toLowerCase();
+  // Only a top-level operator makes it a sum; a single term has already been tried as a length.
+  let depth = 0, operator = false;
+  for (let i = 0; i < s.length && !operator; i++) {
+    const ch = s[i];
+    if (ch === "(") depth++;
+    else if (ch === ")") depth = Math.max(0, depth - 1);
+    else if (depth === 0 && (ch === "*" || ch === "/" || ((ch === "+" || ch === "-") && i > 0 &&
+      /\s/.test(s[i - 1]) && i + 1 < s.length && /\s/.test(s[i + 1])))) operator = true;
+  }
+  if (!operator && !wrapped(s)) return null;
+  const t = calcSum(s, allowAuto);
+  if (t === null || t.l === null) return null;
+  const l = t.l;
+  if (!Number.isFinite(l.v) && l.u !== P.U_EXPR) l.v = l.v < 0 ? -MAX_LENGTH : MAX_LENGTH;
+  return l;
+}
+
 /** A calc() that works out to a plain number, such as line-height's `calc(1.75 / 1.25)`. It
  *  folds at build time, since a number has no percentage or font size to wait for. */
 export function calcNumber(s: string): number | null {
@@ -587,9 +608,10 @@ function mathArg(a: string): { id: number; number: boolean } | null {
   if (/^[-+]?(?:\d+\.?\d*|\.\d+)$/.test(a)) {
     return { id: exprRows.register([EXPR_LEAF, parseFloat(a), P.U_NONE]), number: true };
   }
-  const l = parseLength(a, false);
+  const l = parseLength(a, false) ?? bareSumLength(a, false);
   if (l === null || !inRow(l)) return null;
-  return { id: exprRows.register([EXPR_LEAF, l.v, l.u]), number: false };
+  // A nested math function is already a row: its id stands for it, not a length of that size.
+  return { id: exprId(l), number: false };
 }
 
 /** An angle argument as a row, kept in degrees: a plain number is radians, and a percentage or a
@@ -659,7 +681,9 @@ function parseExpr(s: string, allowAuto: boolean): Len | null {
   let numbers = false;
   for (let k = 0; k < args.length; k++) {
     const bareZero = /^[-+]?0*(\.0*)?$/.test(args[k]);
-    const l = parseLength(args[k], allowAuto);
+    // An argument is a whole <calc-sum>, so `min(180px, -24px + 80vw)` takes a sum without a
+    // calc() around it (CSS Values 4 §10.2, §10.8).
+    const l = parseLength(args[k], allowAuto) ?? bareSumLength(args[k], allowAuto);
     // A leaf the runtime can't evaluate on its own — `lh`, which is resolved against the
     // element's line height before the value is stored — can't go into a row.
     if (l === null || !inRow(l)) return null;
@@ -669,7 +693,7 @@ function parseExpr(s: string, allowAuto: boolean): Len | null {
       mathInvalid = true;
       return null;
     }
-    ids.push(exprRows.register(isNumber ? [EXPR_LEAF, 0, P.U_NONE] : [EXPR_LEAF, l.v, l.u]));
+    ids.push(isNumber ? exprRows.register([EXPR_LEAF, 0, P.U_NONE]) : exprId(l));
   }
   if (name === "round") {
     const step = ids.length > 1 ? ids[1] : exprRows.register([EXPR_LEAF, 1, numbers ? P.U_NONE : P.U_PX]);
