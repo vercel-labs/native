@@ -276,17 +276,7 @@ export function isIntrinsicSize(u: number): boolean {
  */
 function naturalRatio(el: Node): number {
   if (!isReplaced(el)) return 0;
-  // An inline <svg>'s ratio is its viewBox's, whatever its width and height attributes say.
-  if (isSvgElement(el)) {
-    const view = svgViewBox(el as Element);
-    if (view !== null) return view[2] / view[3];
-    // Without a viewBox the attributes give a ratio only when both of them state a size; the
-    // 300-by-150 size an <svg> falls back to is a default, not a ratio of its own.
-    const e = el as Element;
-    const w = svgLengthAttr(e, "width", viewport.w);
-    const h = svgLengthAttr(e, "height", viewport.h);
-    return w !== null && h !== null && w > 0 && h > 0 ? w / h : 0;
-  }
+  if (isSvgElement(el)) return svgNaturalRatio(el as Element);
   const s = intrinsicSize(el);
   if (s[0] > 0 && s[1] > 0) return s[0] / s[1];
   // An image with a ratio and no size of its own has its ratio without an intrinsic size.
@@ -300,15 +290,22 @@ function naturalRatio(el: Node): number {
  */
 export function hasNaturalSize(el: Node): boolean {
   if (!isReplaced(el) || el.localName === "canvas" || el.localName === "video") return true;
-  // An inline <svg> has a size of its own only when both of its root width and height
-  // attributes are absolute lengths: a missing one is the 100% default, which is no size.
+  // An inline <svg> has a size of its own when either of its width and height attributes is an
+  // absolute length: the ratio, or the 300-by-150 default, gives the other dimension (CSS Images
+  // 3 §5.3.1). A missing or percentage attribute is no natural dimension (SVG 2 §8.12).
   if (isSvgElement(el)) {
     const e = el as Element;
-    const w = e.getAttribute("width");
-    const h = e.getAttribute("height");
-    return w !== null && h !== null && !w.trim().endsWith("%") && !h.trim().endsWith("%");
+    return svgNaturalLength(e, "width") !== null || svgNaturalLength(e, "height") !== null;
   }
   return imageHasSize(el.imagePath);
+}
+
+/**
+ * Whether a replaced box has a preferred aspect ratio but no natural size: its auto width then
+ * comes from the space it is given rather than from its image (CSS Sizing 3 §5.1).
+ */
+export function ratioWithoutSize(el: Node): boolean {
+  return isReplaced(el) && !hasNaturalSize(el) && aspectRatio(el) > 0;
 }
 
 /**
@@ -400,6 +397,13 @@ export function intrinsicBoxW(el: Node, u: number, cbW: number, cbH: number = Na
   // A table measures its own width through the same clamping that asks this question, so a
   // second visit to the same box means that came back round: it asks for nothing.
   if (el.measuringW) return NaN;
+  // A replaced box with a ratio and no natural size has no width of its own to measure: its
+  // max-content size is the stretch fit into the space available, and its min-content size zero
+  // (CSS Sizing 3 §5.1). A definite height still gives the width through the ratio, below.
+  if (u !== P.U_MIN_CONTENT && !ortho && ratioWithoutSize(el) && Number.isNaN(specH(el, cbW, cbH))) {
+    const avail = cbW - marginH(el, cbW);
+    if (Number.isFinite(avail)) return Math.max(padH(el, cbW), avail);
+  }
   el.measuringW = true;
   const max = contentMaxWidth(el, cbW, cbH, ownH, true, false, ortho);
   let out = max;
@@ -842,14 +846,33 @@ export function isReplaced(el: Node): boolean {
     ((el.localName === "embed" || el.localName === "object") && el.imagePath !== "");
 }
 
-/** A length attribute's px value, a percentage resolved against `base`. */
-function svgLengthAttr(el: Element, name: string, base: number): number | null {
+/**
+ * An <svg>'s width or height attribute as a natural dimension in px, or null when it gives none:
+ * only an absolute length is one. A percentage resolves against a containing block the image's
+ * own size can't depend on, so it is no natural dimension, as a missing attribute isn't (SVG 2
+ * §8.12); it still sizes the box, through the presentation hint it maps to.
+ */
+function svgNaturalLength(el: Element, name: string): number | null {
   const raw = el.getAttribute(name);
   if (raw === null) return null;
   const s = raw.trim();
+  if (s.endsWith("%")) return null;
   const n = parseFloat(s);
-  if (!Number.isFinite(n)) return null;
-  return s.endsWith("%") ? base * n / 100 : n;
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+/**
+ * An <svg>'s natural aspect ratio, or 0 when it has none (SVG 2 §8.12): width over height when
+ * both attributes are absolute lengths, otherwise the viewBox's. A zero width or height would make
+ * a degenerate ratio, which is no ratio, so the viewBox gives it then too. The 300-by-150 size an
+ * <svg> falls back to is a default, not a ratio of its own.
+ */
+function svgNaturalRatio(el: Element): number {
+  const w = svgNaturalLength(el, "width");
+  const h = svgNaturalLength(el, "height");
+  if (w !== null && h !== null && w > 0 && h > 0) return w / h;
+  const view = svgViewBox(el);
+  return view !== null && view[2] > 0 && view[3] > 0 ? view[2] / view[3] : 0;
 }
 
 /** Intrinsic content size [width, height] of a replaced element; [0, 0] when it has no image. */
@@ -861,13 +884,18 @@ export function intrinsicSize(el: Node): number[] {
   }
   // A canvas is sized by its width and height attributes, 300 by 150 by default.
   if (el.localName === "canvas") return [(el as HTMLCanvasElement).width, (el as HTMLCanvasElement).height];
-  // An inline <svg> takes its intrinsic size from its width and height attributes, and is 300 by
-  // 150 without them, as SVG says; a length of zero is an intrinsic size of zero.
+  // An inline <svg> is the size the default sizing algorithm gives it with an auto specified size
+  // (CSS Images 3 §5.3.1): its natural dimensions, the missing one through its natural ratio, and
+  // 300 by 150 for what neither gives; a length of zero is a natural size of zero.
   if (isSvgElement(el)) {
     const e = el as Element;
-    const w = svgLengthAttr(e, "width", viewport.w);
-    const h = svgLengthAttr(e, "height", viewport.h);
-    return [w === null ? 300 : w, h === null ? 150 : h];
+    const w = svgNaturalLength(e, "width");
+    const h = svgNaturalLength(e, "height");
+    const r = svgNaturalRatio(e);
+    if (w !== null && h !== null) return [w, h];
+    if (w !== null) return [w, r > 0 ? w / r : 150];
+    if (h !== null) return [r > 0 ? h * r : 300, h];
+    return [300, 150];
   }
   return imageSize(el.imagePath, orientedImage(el));
 }
