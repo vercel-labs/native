@@ -2,7 +2,10 @@
 // item 4.1, CSS Position 3 §2.1): from the start padding edge of its first fragment to the end
 // padding edge of its last one, and from the block-start padding edge of the first fragment to the
 // block-end padding edge of the last one, measured on the content area (CSS 2.1 10.6.1) rather
-// than the line height. Margins and borders stay outside; padding counts once.
+// than the line height. Margins and borders stay outside; padding counts once. The fragments
+// count where the flow put them, moved only by offsets that move the inline box itself: a
+// relatively positioned box inside it is drawn elsewhere and leaves the containing block alone
+// (CSS Position 3 §2, §2.1).
 //   node tests/abspos-inline-containing-block.ts
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
@@ -24,6 +27,8 @@ body { margin: 0; font: 20px/1 monospace; }
 <div class="c">XX <span class="rel" id="nested" style="line-height: 40px"><b><em>XX<i class="abs" id="nested-abs"></i>XX</em></b></span> ZZ</div>
 <div class="c" id="dyn-c">XX <span class="rel" id="dyn">XX<i class="abs" id="dyn-abs"></i>XX</span> ZZ</div>
 <div class="c" style="writing-mode: vertical-lr; height: 300px; width: 200px">XX <span class="rel deco" id="vlr">XX<i class="abs" id="vlr-abs"></i>XX</span> ZZ</div>
+<div class="c"><span class="rel" id="shift-box"><span style="position: relative; left: 100px"><span style="display: inline-block; width: 30px; height: 10px"></span></span><i class="abs" id="shift-box-abs"></i></span></div>
+<div class="c">XX <span class="rel" id="shift-text" style="left: 5px">XX<b style="position: relative; left: 100px">XX</b><i class="abs" id="shift-text-abs"></i></span> ZZ</div>
 <script src="app.ts"></script>
 </body></html>`;
 
@@ -66,6 +71,22 @@ const deco = document.getElementById("deco-abs")!.getBoundingClientRect();
 const glyphs = document.getElementById("plain-abs")!.getBoundingClientRect().width;
 out.push((Math.abs(deco.width - (glyphs + 13)) <= 0.5 ? "ok   " : "FAIL ") + "deco padding width" +
   (Math.abs(deco.width - (glyphs + 13)) <= 0.5 ? "" : " got " + deco.width + " want " + (glyphs + 13)));
+// A relatively positioned box inside the inline box doesn't widen its containing block: an
+// inline-block 30px wide in an inline box shifted 100px to the right still leaves it 30px wide,
+// where it is.
+function same(label: string, got: number, want: number): void {
+  const ok = Math.abs(got - want) <= 0.5;
+  out.push((ok ? "ok   " : "FAIL ") + label + (ok ? "" : " got " + got + " want " + want));
+}
+const shiftBox = document.getElementById("shift-box-abs")!.getBoundingClientRect();
+same("shifted inline-block width", shiftBox.width, 30);
+same("shifted inline-block left", shiftBox.left, document.getElementById("shift-box")!.parentElement!.getBoundingClientRect().left);
+// Text in a shifted box inside it counts where the flow put it; the inline's own offset moves
+// the containing block with it.
+const shiftText = document.getElementById("shift-text-abs")!.getBoundingClientRect();
+const plainAbs = document.getElementById("plain-abs")!.getBoundingClientRect();
+same("shifted text width", shiftText.width, plainAbs.width);
+same("shifted text left", shiftText.left, plainAbs.left + 5);
 // Content inserted before the inline box moves the containing block with it.
 document.getElementById("dyn")!.before("WWWW");
 check("dyn");
@@ -83,6 +104,6 @@ if (r.status !== 0) throw new Error(`render failed\n${r.stderr}`);
 const got = r.stdout.trim();
 console.log(got);
 const lines = got.split("\n");
-const pass = lines.length === 9 && lines.every((l) => l.startsWith("ok"));
+const pass = lines.length === 13 && lines.every((l) => l.startsWith("ok"));
 console.log(pass ? "ok   inline containing blocks" : "FAIL inline containing blocks");
 process.exit(pass ? 0 : 1);

@@ -2894,6 +2894,9 @@ export class Node extends EventTarget {
   fragTop: number[] = [];
   fragW: number[] = [];
   fragLine: number[] = [];
+  /** Each fragment's x where the line placed it, before any relative positioning moved it: the
+   *  flow position an inline box's containing block is measured from (CSS Position 3 §2.1). */
+  fragFlowX: number[] = [];
   lineBaseline: number[] = [];
   /** The block-axis middle of each line box: a line running down the page is aligned on its
    *  middle rather than on a font baseline, and this is where that middle is. */
@@ -2909,6 +2912,7 @@ export class Node extends EventTarget {
     if (this.fragTop.length > 0) this.fragTop = [];
     if (this.fragW.length > 0) this.fragW = [];
     if (this.fragLine.length > 0) this.fragLine = [];
+    if (this.fragFlowX.length > 0) this.fragFlowX = [];
     if (this.lineBaseline.length > 0) this.lineBaseline = [];
     if (this.lineCentral.length > 0) this.lineCentral = [];
   }

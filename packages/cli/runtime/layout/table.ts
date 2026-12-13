@@ -2731,6 +2731,7 @@ function layoutAnonInline(container: Node, pieces: Piece[], x: number, y: number
       container.fragText.push(item.kind === 0 ? item.text : item.kind === 2 ? "<" : ">");
       const a = baselineOffset(item.style);
       container.fragX.push(x + item.x);
+      container.fragFlowX.push(x + item.x);
       container.fragTop.push(y + baseline - a);
       container.fragW.push(item.w);
       container.fragLine.push(lineIndex);

@@ -3,7 +3,7 @@
 import * as P from "../../shared/props.ts";
 import { Node, document, boxKids, isInTopLayer, FRAG_EDGE, EMPTY_LINE } from "../dom.ts";
 import { fitHeight, layoutBox } from "./box.ts";
-import { aspectRatio, aspectW, borderBottom, borderLeft, borderRight, borderTop, boundedRatioH, clampH, clampOrthoWidth, clampW, clipsX, clipsY, display, inlineMirrored, intrinsicBoxW, isIntrinsicSize, isOutOfFlow, isReplaced, len, lenPhys, padH, padV, place, sizeUnit, specH, specW, stretchFill, viewport, zeroIfNaN, allChildren } from "./box-model.ts";
+import { aspectRatio, aspectW, borderBottom, borderLeft, borderRight, borderTop, boundedRatioH, clampH, clampOrthoWidth, clampW, clipsX, clipsY, display, inlineMirrored, intrinsicBoxW, isIntrinsicSize, isOutOfFlow, isReplaced, len, lenPhys, padH, padV, place, relativeOffsetSum, sizeUnit, specH, specW, stretchFill, viewport, zeroIfNaN, allChildren } from "./box-model.ts";
 import { baselineOffset, contentMaxWidth, contentMinWidth, maxContentWidth } from "./text.ts";
 import { fontBoxHeight, fontBoxLeading, isRtl, isVerticalText, usedWritingMode } from "../style.ts";
 import { hasTransform, pageMatrix } from "../transform.ts";
@@ -77,19 +77,37 @@ function insideInline(node: Node, el: Node, stop: Node): boolean {
 }
 
 /**
+ * How far relative positioning moves `el`'s own fragments along the frame's inline axis: its own
+ * offset and those of the inline boxes around it inside `c`, as the line placed them. Offsets of
+ * the boxes inside `el` move only those boxes, not `el` (CSS Position 3 §2.1).
+ */
+function inlineOwnShift(c: Node, el: Node): number {
+  for (let i = 0; i < c.fragStyle.length; i++) {
+    if (c.fragStyle[i] !== el) continue;
+    // Its text and its two edges carry its own offset; an atomic box inside it does not.
+    if (c.fragKind[i] === FRAG_EDGE && c.fragText[i] !== "<" && c.fragText[i] !== ">") continue;
+    return c.fragX[i] - c.fragFlowX[i];
+  }
+  return relativeOffsetSum(el, c, c.contentW, c.contentH)[0];
+}
+
+/**
  * The inline-axis span `el` takes on one line of `c`, in the frame's own axes, written to
  * lineSpan as [left, right]: the fragments of `el` and of everything inside it, with the inline's
  * own edges counted only up to their padding edge, so its margin and border stay outside. Lines
  * are laid out left to right in the frame's axes whatever the direction, so the opening edge
- * always has its content on its right and the closing edge on its left.
+ * always has its content on its right and the closing edge on its left. Each fragment counts at
+ * its flow position moved by `shift`, the offset that moves `el` itself: a relatively positioned
+ * box inside `el` is drawn elsewhere but leaves `el`'s fragments where they are (CSS Position 3
+ * §2, §2.1).
  */
 const lineSpan: number[] = [0, 0];
-function inlineLineSpan(c: Node, el: Node, line: number, basis: number): void {
+function inlineLineSpan(c: Node, el: Node, line: number, basis: number, shift: number): void {
   let lo = Infinity;
   let hi = -Infinity;
   for (let i = 0; i < c.fragStyle.length; i++) {
     if (c.fragLine[i] !== line || !insideInline(c.fragStyle[i], el, c)) continue;
-    let a = c.fragX[i];
+    let a = c.fragFlowX[i] + shift;
     let b = a + c.fragW[i];
     if (c.fragStyle[i] === el && c.fragKind[i] === FRAG_EDGE) {
       if (c.fragText[i] === "<") {
@@ -151,10 +169,11 @@ function findInlineBox(el: Node): boolean {
     const basis = c.contentW;
     const firstLine = first < 0 ? EMPTY_LINE : c.fragLine[first];
     const lastLine = last < 0 ? EMPTY_LINE : c.fragLine[last];
-    inlineLineSpan(c, el, firstLine, basis);
+    const shift = inlineOwnShift(c, el);
+    inlineLineSpan(c, el, firstLine, basis, shift);
     const firstLo = lineSpan[0];
     const firstHi = lineSpan[1];
-    inlineLineSpan(c, el, lastLine, basis);
+    inlineLineSpan(c, el, lastLine, basis, shift);
     const lastLo = lineSpan[0];
     const lastHi = lineSpan[1];
     // The start edge is the left one in a left-to-right inline and the right one otherwise. An
