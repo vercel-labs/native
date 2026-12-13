@@ -13,6 +13,8 @@ import { rootFontSize } from "./root-size.ts";
 import { evalExpr } from "../shared/css/length-exprs.ts";
 import { viewport } from "./viewport.ts";
 import { registeredProperty } from "./registered.ts";
+import { fontMetrics, textWidth } from "./layout/text.ts";
+import { lineHeightPx } from "./style.ts";
 
 // Three-valued results, so a missing container doesn't turn `not (...)` into a match.
 const FALSE = 0;
@@ -27,9 +29,14 @@ const OPS_GE = 3;
 const OPS_EQ = 4;
 const OPS_NE = 5;
 
-const AXIS_INLINE = 1;
-const AXIS_BLOCK = 2;
-const AXIS_BOTH = 3;
+// The size features a condition reads, so the container it selects answers every one of them:
+// the two physical sizes, the two logical ones, and the ratio and orientation, which read both
+// physical sizes.
+const READS_W = 1;
+const READS_H = 2;
+const READS_INLINE = 4;
+const READS_BLOCK = 8;
+const READS_BOTH = 16;
 
 /** True when the rule's `@container` condition holds for `el`'s ancestor containers. */
 export function containerMatches(el: Node, query: string, names: string[]): boolean {
@@ -48,7 +55,7 @@ export function containerMatches(el: Node, query: string, names: string[]): bool
   if (!validName(item.name)) return false;
   if (item.cond === "") {
     // A bare name asks only that an ancestor be a container with that name.
-    return item.name !== "" && findContainer(el, names, item.name, false, false) !== null;
+    return item.name !== "" && findContainer(el, names, item.name, 0) !== null;
   }
   return evaluate(item.cond, el, names, item.name, axesIn(item.cond)) === TRUE;
 }
@@ -62,16 +69,18 @@ function validName(name: string): boolean {
 }
 
 /**
- * The size axes a condition reads. A condition that reads one picks its container among those
- * that have a `container-type` for the axis, and a style feature in the same condition is then
- * asked of that same container — not of the nearest element, which may not be it.
+ * The size features a condition reads. A condition that reads any picks its container among those
+ * that answer all of them, and a style feature in the same condition is then asked of that same
+ * container — not of the nearest element, which may not be it.
  */
 function axesIn(cond: string): number {
   const bare = blankStyleQueries(cond).toLowerCase();
   let axes = 0;
-  if (/(^|[^a-z-])(min-|max-)?(width|inline-size)([^a-z-]|$)/.test(bare)) axes |= AXIS_INLINE;
-  if (/(^|[^a-z-])(min-|max-)?(height|block-size)([^a-z-]|$)/.test(bare)) axes |= AXIS_BLOCK;
-  if (/(^|[^a-z-])(min-|max-)?(aspect-ratio|orientation)([^a-z-]|$)/.test(bare)) axes |= AXIS_BOTH;
+  if (/(^|[^a-z-])(min-|max-)?width([^a-z-]|$)/.test(bare)) axes |= READS_W;
+  if (/(^|[^a-z-])(min-|max-)?height([^a-z-]|$)/.test(bare)) axes |= READS_H;
+  if (/(^|[^a-z-])(min-|max-)?inline-size([^a-z-]|$)/.test(bare)) axes |= READS_INLINE;
+  if (/(^|[^a-z-])(min-|max-)?block-size([^a-z-]|$)/.test(bare)) axes |= READS_BLOCK;
+  if (/(^|[^a-z-])(min-|max-)?(aspect-ratio|orientation)([^a-z-]|$)/.test(bare)) axes |= READS_BOTH;
   return axes;
 }
 
@@ -232,10 +241,35 @@ function featureName(word: string): string {
   return "";
 }
 
-function featureAxis(word: string): number {
-  if (word === "width" || word === "inline-size") return AXIS_INLINE;
-  if (word === "height" || word === "block-size") return AXIS_BLOCK;
-  return AXIS_BOTH;
+// The physical sizes a size feature reads: `width` and `height` name one each, the logical
+// features name one through the container's writing mode, and the ratio and orientation read both.
+const SIZE_W = 1;
+const SIZE_H = 2;
+const SIZE_BOTH = 3;
+
+/** True when the container writes its lines top to bottom, so its inline axis runs vertically. */
+function writesVertically(el: Node): boolean {
+  return el.sv[P.P_WRITING_MODE] !== P.WM_HORIZONTAL_TB;
+}
+
+/** The physical sizes a feature reads on `container`, which its writing mode decides. */
+function featureSizes(word: string, container: Node): number {
+  if (word === "width") return SIZE_W;
+  if (word === "height") return SIZE_H;
+  const vertical = writesVertically(container);
+  if (word === "inline-size") return vertical ? SIZE_H : SIZE_W;
+  if (word === "block-size") return vertical ? SIZE_W : SIZE_H;
+  return SIZE_BOTH;
+}
+
+/** The size a feature compares against, in px: the physical one, or the logical one it names. */
+function featureSize(word: string, container: Node, w: number, h: number): number {
+  if (word === "height") return h;
+  if (word === "width") return w;
+  const vertical = writesVertically(container);
+  if (word === "block-size") return vertical ? w : h;
+  if (word === "inline-size") return vertical ? h : w;
+  return w;
 }
 
 /** Flips a comparison so the feature stays on the left: `400px < width` is `width > 400px`. */
@@ -320,7 +354,7 @@ function feature(s: string, el: Node, names: string[], name: string, axes: numbe
   const bare = stripParens(s).trim().toLowerCase();
   if ((bare === "width" || bare === "height" || bare === "inline-size" || bare === "block-size") &&
     colonAt(s) < 0 && comparisons(s) === null) {
-    const found = findContainer(el, names, name, (axes & AXIS_INLINE) !== 0, (axes & AXIS_BLOCK) !== 0);
+    const found = findContainer(el, names, name, axes);
     return found === null ? UNKNOWN : TRUE;
   }
   // The comparisons the feature makes, with the feature itself on the left of each.
@@ -356,13 +390,14 @@ function feature(s: string, el: Node, names: string[], name: string, axes: numbe
     wanted.push(raw.startsWith("min-") ? OPS_GE : raw.startsWith("max-") ? OPS_LE : OPS_EQ);
     values.push(s.slice(colon + 1).trim());
   }
-  const axis = featureAxis(word);
-  const container = findContainer(el, names, name, (axes & AXIS_INLINE) !== 0, (axes & AXIS_BLOCK) !== 0);
+  const container = findContainer(el, names, name, axes);
   if (container === null) return UNKNOWN;
   const w = container.contentW;
   const h = container.contentH;
-  if (axis !== AXIS_BLOCK) container.qUsedW = w;
-  if (axis !== AXIS_INLINE) container.qUsedH = h;
+  // The sizes the feature reads are the ones a later layout change can answer differently.
+  const sizes = featureSizes(word, container);
+  if ((sizes & SIZE_W) !== 0) container.qUsedW = w;
+  if ((sizes & SIZE_H) !== 0) container.qUsedH = h;
   noteQueriedContainer(container);
   for (let k = 0; k < values.length; k++) {
     let ok = false;
@@ -378,7 +413,7 @@ function feature(s: string, el: Node, names: string[], name: string, axes: numbe
       if (Number.isNaN(v)) return UNKNOWN;
       ok = compare(w / h, opText(wanted[k]), v);
     } else {
-      const current = word === "height" || word === "block-size" ? h : w;
+      const current = featureSize(word, container, w, h);
       const v = lengthPx(values[k], container, w, h);
       if (Number.isNaN(v)) return UNKNOWN;
       ok = compare(current, opText(wanted[k]), v);
@@ -401,19 +436,51 @@ function ratioValue(text: string): number {
 }
 
 /**
- * A feature's value in px. An em is the query container's own font size, and a cq unit is its
- * content box, as those units are everywhere else.
+ * A feature's value in px, read against the query container the way the style engine reads a
+ * length on it: an em is the container's own font size, an ex or ch its font's, a lh its line
+ * height and a rlh the root's; a cq unit is its content box; vi and vb are the viewport's inline
+ * and block sizes, which swap when the container writes vertically; and a calc() steps through
+ * those same sizes.
  */
 function lengthPx(text: string, container: Node, w: number, h: number): number {
-  const l = parseLength(text.trim(), false);
+  const raw = text.trim();
+  const vertical = writesVertically(container);
+  // The units the length parser leaves alone: rlh is the root's line height, rex and rch its
+  // x-height and zero advance, and vb and vi are the viewport's block and inline sizes.
+  const m = /^([-+]?(?:\d+\.?\d*|\.\d+))(rlh|rex|rch|vi|vb)$/i.exec(raw);
+  if (m !== null) {
+    const n = parseFloat(m[1]);
+    const unit = m[2].toLowerCase();
+    if (unit === "vi") return (n * (vertical ? viewport.h : viewport.w)) / 100;
+    if (unit === "vb") return (n * (vertical ? viewport.w : viewport.h)) / 100;
+    // The root-relative ones measure the root's font, or the container's before there is a root.
+    const root = document.documentElement === null ? container : document.documentElement;
+    if (unit === "rlh") return n * lineHeightPx(root);
+    return n * (unit === "rex" ? fontMetrics(root)[2] : textWidth(root, "0"));
+  }
+  const l = parseLength(raw, false);
   if (l === null) return NaN;
+  const size = container.sv[P.P_FONT_SIZE];
+  // The container's used line height, which its lh unit and a calc()'s lh leaves measure.
+  const lh = lineHeightPx(container);
+  // The container's inline and block sizes, which cqi, cqb and a calc()'s cq units measure.
+  const inlineSize = vertical ? h : w;
+  const blockSize = vertical ? w : h;
   if (l.u === P.U_PX) return l.v;
-  if (l.u === P.U_EM) return l.v * container.sv[P.P_FONT_SIZE];
+  if (l.u === P.U_EM) return l.v * size;
   if (l.u === P.U_REM) return l.v * rootFontSize();
-  if (l.u === P.U_CQW || l.u === P.U_CQI) return (l.v / 100) * w;
-  if (l.u === P.U_CQH || l.u === P.U_CQB) return (l.v / 100) * h;
+  if (l.u === P.U_EX) return l.v * fontMetrics(container)[2];
+  if (l.u === P.U_CH) return l.v * textWidth(container, "0");
+  if (l.u === P.U_LH) return l.v * lh;
+  if (l.u === P.U_VW) return (l.v * viewport.w) / 100;
+  if (l.u === P.U_VH) return (l.v * viewport.h) / 100;
+  if (l.u === P.U_CQW) return (l.v / 100) * w;
+  if (l.u === P.U_CQI) return (l.v / 100) * inlineSize;
+  if (l.u === P.U_CQH) return (l.v / 100) * h;
+  if (l.u === P.U_CQB) return (l.v / 100) * blockSize;
   if (l.u === P.U_CQMIN) return (l.v / 100) * Math.min(w, h);
   if (l.u === P.U_CQMAX) return (l.v / 100) * Math.max(w, h);
+  if (l.u === P.U_EXPR) return evalExpr(l.v, 0, viewport.w, viewport.h, size, inlineSize, blockSize, rootFontSize(), lh);
   return NaN;
 }
 
@@ -520,7 +587,7 @@ function styleFeature(text: string, el: Node, names: string[], name: string, axe
   if (!prop.startsWith("--")) return UNKNOWN;
   // The same container the condition's size features pick, when it reads any; the nearest
   // element when the query is a style query alone.
-  const container = findContainer(el, names, name, (axes & AXIS_INLINE) !== 0, (axes & AXIS_BLOCK) !== 0);
+  const container = findContainer(el, names, name, axes);
   if (container === null) return UNKNOWN;
   const props = container.cprops;
   const have = props === null ? undefined : props.get(prop);
@@ -583,19 +650,45 @@ function squash(s: string): string {
 
 /**
  * The nearest ancestor `el` can query: a container matching the name the query gives (when it
- * gives one) and eligible for the axes the feature reads.
+ * gives one) and eligible for every feature of the condition. A size query is answered on the
+ * axes the container's `container-type` contains, and a logical feature reads the physical axis
+ * the container's own writing mode puts it on.
  */
-function findContainer(el: Node, names: string[], name: string, inline: boolean, block: boolean): Node | null {
+function findContainer(el: Node, names: string[], name: string, axes: number): Node | null {
   for (let p = el.parentElement; p !== null; p = p.parentElement) {
-    // Every element is a query container for container style queries; one that reads a size axis
-    // needs a `container-type` for it.
-    const type = p.sv[P.P_CONTAINER_TYPE];
-    if (inline && type === P.CT_NORMAL) continue;
-    if (block && type !== P.CT_SIZE) continue;
+    // Every element is a query container for container style queries; one that answers a size
+    // feature needs a `container-type` for the axis that feature reads.
+    if (axes !== 0 && !containsAxes(p, axes)) continue;
     if (name !== "" && !hasName(p, name, names)) continue;
     return p;
   }
   return null;
+}
+
+/**
+ * Whether the box answers every size feature `axes` names. `container-type: size` contains both
+ * axes and `inline-size` the inline axis alone, so which containment a feature needs depends on
+ * where the box's writing mode puts the axis it reads.
+ */
+function containsAxes(p: Node, axes: number): boolean {
+  const type = p.sv[P.P_CONTAINER_TYPE];
+  if (type === P.CT_NORMAL) return false;
+  const block = type === P.CT_SIZE;
+  const vertical = writesVertically(p);
+  // The physical axes the box contains: inline-size containment covers its inline axis, size both.
+  const containsW = vertical ? block : true;
+  const containsH = vertical ? true : block;
+  // The physical axes the condition's features read: the logical ones follow the box's mode.
+  const inlineAxis = vertical ? SIZE_H : SIZE_W;
+  const blockAxis = vertical ? SIZE_W : SIZE_H;
+  let sizes = 0;
+  if ((axes & READS_W) !== 0) sizes |= SIZE_W;
+  if ((axes & READS_H) !== 0) sizes |= SIZE_H;
+  if ((axes & READS_INLINE) !== 0) sizes |= inlineAxis;
+  if ((axes & READS_BLOCK) !== 0) sizes |= blockAxis;
+  if ((axes & READS_BOTH) !== 0) sizes |= SIZE_BOTH;
+  if ((sizes & SIZE_W) !== 0 && !containsW) return false;
+  return (sizes & SIZE_H) === 0 || containsH;
 }
 
 function hasName(p: Node, name: string, names: string[]): boolean {
