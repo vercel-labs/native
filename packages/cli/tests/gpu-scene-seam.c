@@ -9,6 +9,7 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -53,8 +54,28 @@ typedef struct {
   int blend;
 } EffectSpec;
 static inline void effect_spec_parse(EffectSpec *s, const char *text) {
-  (void)text;
+  // The host's own format, as far as the scene reads it here: alpha, blend, the filter count and
+  // the backdrop count, so a seam test can carry a real backdrop chain.
   memset(s, 0, sizeof(*s));
+  s->alpha = 1;
+  if (text == NULL) return;
+  const char *q = text;
+  char *end;
+  s->alpha = strtod(q, &end);
+  if (end == q) return;
+  q = end;
+  s->blend = (int)strtol(q, &end, 10);
+  if (end == q) return;
+  q = end;
+  s->count = (int)strtol(q, &end, 10);
+  if (end == q) return;
+  q = end;
+  for (int i = 0; i < s->count && i < 16; i++) {
+    for (int k = 0; k < 6; k++) { (void)strtod(q, &end); if (end == q) return; q = end; }
+  }
+  int bc = (int)strtol(q, &end, 10);
+  if (end == q) return;
+  s->bcount = bc < 0 ? -bc : bc;
 }
 
 #include "compositor/gpu_atlas.c"
@@ -90,19 +111,31 @@ static int seam_walk_view(void *ctx, int list_id, int index, CompCmdView *out) {
   return 1;
 }
 
+// A recorded layer the root list may reference: the backdrop scan has to follow the reference to
+// find a backdrop the chunk's own raster could never reproduce.
+static Cmd g_seam_layer_cmds[8];
+static int g_seam_layer_n = 0;
+static int g_seam_lists = 0;
+
 static size_t seam_cmd_count_cb(void *ctx, int list_id) {
   if (ctx != &g_seam_host) return 0;
-  return list_id < 0 ? (size_t)g_seam_count : 0;
+  if (list_id < 0) return (size_t)g_seam_count;
+  if (list_id == 0 && g_seam_lists > 0) return (size_t)g_seam_layer_n;
+  return 0;
 }
 
 static const void *seam_cmd_at(void *ctx, int list_id, size_t index) {
-  if (ctx != &g_seam_host || list_id >= 0 || index >= (size_t)g_seam_count) return NULL;
-  return &g_seam_cmd;
+  if (ctx != &g_seam_host) return NULL;
+  if (list_id < 0) return index < (size_t)g_seam_count ? &g_seam_cmd : NULL;
+  if (list_id == 0 && g_seam_lists > 0 && index < (size_t)g_seam_layer_n) {
+    return &g_seam_layer_cmds[index];
+  }
+  return NULL;
 }
 
 static int seam_list_count(void *ctx) {
   (void)ctx;
-  return 0;  // one flat list
+  return g_seam_lists;
 }
 
 static const GpuCmdSource *seam_chunk_source(void *ctx) {
@@ -329,6 +362,81 @@ int main(void) {
     gpu_scene_destroy(&scene);
   }
 
+  // A chunk's only backdrop can sit behind a recorded layer: the scan that decides whether a
+  // refused chunk must replay the frame has to follow the layer reference, or the chunk's own
+  // raster would paint the element over the layer's retained pixels instead of the scene behind it.
+  {
+    g_seam_cmd.kind = CMD_LAYER_REF;
+    g_seam_cmd.layer = 0;
+    g_seam_count = 1;
+    g_seam_lists = 1;
+    memset(g_seam_layer_cmds, 0, sizeof(g_seam_layer_cmds));
+    // One backdrop blur, four CSS px: alpha, blend, filter count, backdrop count, then the step.
+    static char backdrop_spec[] = "1 0 0 1 0 4 0 0 0 0";
+    g_seam_layer_cmds[0].kind = CMD_EFFECT_PUSH;
+    g_seam_layer_cmds[0].text = backdrop_spec;
+    g_seam_layer_cmds[0].x = 0; g_seam_layer_cmds[0].y = 0;
+    g_seam_layer_cmds[0].w = 16; g_seam_layer_cmds[0].h = 16;
+    g_seam_layer_cmds[1].kind = CMD_FILL;
+    g_seam_layer_cmds[1].x = 0; g_seam_layer_cmds[1].y = 0;
+    g_seam_layer_cmds[1].w = 16; g_seam_layer_cmds[1].h = 16;
+    g_seam_layer_cmds[2].kind = CMD_EFFECT_POP;
+    g_seam_layer_n = 3;
+    GpuHostHooks *saved = g_hooks;
+    g_hooks = (GpuHostHooks *)&kFallbackHooks;
+    CompWalkChunk chunk;
+    memset(&chunk, 0, sizeof(chunk));
+    chunk.list_id = -1;
+    chunk.first = 0;
+    chunk.count = g_seam_count;
+    int found = scene_chunk_has_backdrop(&chunk);
+    if (found != 1) {
+      fprintf(stderr, "FAIL a backdrop behind a recorded layer was not found by the scan\n");
+      failed++;
+    }
+    // A layer with no backdrop leaves the chunk its own raster.
+    g_seam_layer_cmds[0].kind = CMD_FILL;
+    g_seam_layer_n = 1;
+    found = scene_chunk_has_backdrop(&chunk);
+    if (found != 0) {
+      fprintf(stderr, "FAIL a layer without a backdrop was reported as holding one\n");
+      failed++;
+    }
+    // A damaged run cut from the same commands has to follow the reference too: rastered on its
+    // own, the run would draw the layer's retained pixels over a backdrop with nothing behind it.
+    g_seam_layer_cmds[0].kind = CMD_EFFECT_PUSH;
+    g_seam_layer_n = 3;
+    if (scene_run_has_backdrop(&chunk, 0, chunk.count) != 1) {
+      fprintf(stderr, "FAIL a damaged run's backdrop behind a recorded layer was not found\n");
+      failed++;
+    }
+    g_seam_layer_cmds[0].kind = CMD_FILL;
+    g_seam_layer_n = 1;
+    if (scene_run_has_backdrop(&chunk, 0, chunk.count) != 0) {
+      fprintf(stderr, "FAIL a damaged run without a backdrop was reported as holding one\n");
+      failed++;
+    }
+    // The same scan sees a backdrop the run's own commands open, with no layer in the way.
+    g_seam_lists = 0;
+    g_seam_cmd.kind = CMD_EFFECT_PUSH;
+    g_seam_cmd.text = backdrop_spec;
+    if (scene_run_has_backdrop(&chunk, 0, chunk.count) != 1) {
+      fprintf(stderr, "FAIL a damaged run's own backdrop was not found\n");
+      failed++;
+    }
+    g_seam_cmd.kind = CMD_LAYER_REF;
+    g_seam_cmd.layer = 0;
+    g_seam_cmd.text = NULL;
+    g_seam_lists = 1;
+    if (scene_run_has_backdrop(&chunk, 0, chunk.count) != 0) {
+      failed++;
+      fprintf(stderr, "FAIL a plain recorded layer was reported as holding a backdrop\n");
+    }
+    g_hooks = saved;
+    g_seam_lists = 0;
+    g_seam_layer_n = 0;
+  }
+
   if (failed != 0) return 1;
   printf("ok   the shared scene builder runs with no platform code\n");
   printf("ok   a host without a texture hook declines image and video chunks\n");
@@ -337,6 +445,7 @@ int main(void) {
   printf("ok   the media-only helper declines a video it cannot draw\n");
   printf("ok   every walk callback saw the source context\n");
   printf("ok   a sliced canvas under a 180-degree turn keeps its slice and sets both mirrors\n");
+  printf("ok   a damaged run's backdrop is found through a recorded layer\n");
   printf("ok   gpu_device.h and gpu_scene.c cross-compile\n");
   return 0;
 }
