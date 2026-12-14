@@ -1697,20 +1697,48 @@ function thrownStack(value: unknown): string {
 }
 
 /**
+ * Whether a report of an exception is running. The report's error event is dispatched to the
+ * window's listeners, which are the page's own code, and a listener that throws there is reported
+ * too: HTML's "report an exception" must not report that one the same way, or the report would
+ * reach the same listeners again on the error event of the error event, for as long as it keeps
+ * throwing. The flag is set around the dispatch and cleared in the finally after it, so the whole
+ * report, the error event and what its listeners throw, is one report and one error event.
+ */
+let reportingException = false;
+
+/**
  * HTML's reportError: reports the exception to the page as an `error` event at the window, then to
  * the console unless a listener took it over with preventDefault(). The message is Chrome's
  * (`Uncaught Error: boom`, `Uncaught plain string`, `Uncaught #<Object>`), the event carries the
  * thrown value itself, and it doesn't bubble and is cancelable, as Chrome makes it. The runtime
  * has no script URLs or source positions, so the event's filename is "" and its line and column
  * are 0; Chrome's real positions are not available here.
+ *
+ * A report that starts while one is running is printed rather than dispatched: the listeners that
+ * would hear it are the ones the running report is inside of, so a listener that throws would
+ * otherwise have its own exception reported to itself, on the error event of the error event, for
+ * as long as it keeps throwing. Both the exception an event listener throws (the DOM's inner
+ * invoke, through exception-hook.ts) and an uncaught script error arrive here.
  */
 export function reportError(value: unknown): void {
   const heading = "Uncaught";
   const message = heading + " " + thrownText(value);
+  if (reportingException) {
+    // The listeners a report would reach are the ones handling the running report, so they have
+    // heard this exception already: the console gets it, as a browser prints an exception raised
+    // in an error handler.
+    printReport(exceptionText !== null ? exceptionText(value, heading) : message + thrownStack(value));
+    return;
+  }
   const event = new ErrorEvent("error", {
     message, filename: "", lineno: 0, colno: 0, error: value, cancelable: true,
   });
-  window.dispatchEvent(event);
+  reportingException = true;
+  try {
+    window.dispatchEvent(event);
+  } finally {
+    reportingException = false;
+  }
   if (event.defaultPrevented) return;
   printReport(exceptionText !== null ? exceptionText(value, heading) : message + thrownStack(value));
 }
@@ -1728,25 +1756,10 @@ export function reportUncaughtError(e: unknown): void {
 /**
  * Reports an exception an event listener threw: the DOM's inner invoke reports it and carries on
  * with the next listener, so one handler that throws doesn't hide the event from the rest. The
- * report is the page's own, as reportError makes it: an error event at the window, then the
- * console. That error event runs the window's listeners, so a listener that throws while a report
- * is running is printed instead of reported again, which could otherwise repeat without end.
+ * report is the page's own, as reportError makes it — the hook dom.ts calls is reportError itself,
+ * and reportError keeps a throw in a running report from reaching the listeners again.
  */
-let reportDepth = 0;
-export function reportListenerException(value: unknown): void {
-  if (reportDepth > 0) {
-    printReport(exceptionText !== null ? exceptionText(value, "Uncaught")
-      : "Uncaught " + thrownText(value) + thrownStack(value));
-    return;
-  }
-  reportDepth++;
-  try {
-    reportError(value);
-  } finally {
-    reportDepth--;
-  }
-}
-setReportExceptionHook(reportListenerException);
+setReportExceptionHook(reportError);
 setDefaultView(window);
 
 // A link follows its href: a target name opens or reuses that window, and everything else — no

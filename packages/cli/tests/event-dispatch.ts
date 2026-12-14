@@ -1,7 +1,9 @@
 // The DOM dispatch lifecycle a page depends on: a listener that throws is reported and the ones
 // after it still run, a listener removed during a dispatch no longer runs, initEvent does nothing
 // while the event is being dispatched, stopPropagation() before dispatch keeps the event from every
-// listener, and a dispatch at the window has the window on its composed path.
+// listener, and a dispatch at the window has the window on its composed path. An error listener
+// that throws while a report is running is printed rather than reported again, so the error
+// listeners hear each report — reportError() or an uncaught script error — exactly once.
 //   npm test
 
 import { spawnSync } from "node:child_process";
@@ -13,6 +15,8 @@ const PAGE = `<!doctype html>
 <html><head><meta name="native-window" content="width=200, height=100"></head><body>
 <div id="box"></div>
 <script src="app.ts"></script>
+<script src="crash.ts"></script>
+<script src="after.ts"></script>
 </body></html>`;
 
 const SCRIPT = `
@@ -141,6 +145,33 @@ window.addEventListener("path", (e: Event): void => {
 const pathEvent = new Event("path");
 window.dispatchEvent(pathEvent);
 log("window composedPath " + String(insidePath) + " " + String(insideIsWindow) + " " + String(pathEvent.composedPath().length));
+
+// An error listener that throws while the error event of a report is running is printed, not
+// reported again: the listeners handling the running report would otherwise hear the error event
+// of their own exception, for as long as one of them keeps throwing. Each report reaches both
+// listeners once, the one that throws and the one after it.
+let throwingErrorRuns = 0;
+let followingErrorRuns = 0;
+window.addEventListener("error", (): void => { throwingErrorRuns++; throw new Error("from error listener"); });
+window.addEventListener("error", (e: Event): void => { followingErrorRuns++; e.preventDefault(); });
+window.reportError(new Error("reported"));
+log("error listener runs for reportError " + String(throwingErrorRuns) + " " + String(followingErrorRuns));
+
+/** The error listeners' runs, read by the script after the one that throws uncaught. */
+function errorListenerRuns(): string {
+  return String(throwingErrorRuns) + " " + String(followingErrorRuns);
+}
+`;
+
+/** A script that throws at its top level: the runtime reports the uncaught error, and the page's
+ *  next script still runs. Its error listeners are the ones app.ts added. */
+const CRASH = `
+throw new Error("uncaught boom");
+`;
+
+/** The counts after the uncaught error, from the page's shared classic-script scope. */
+const AFTER = `
+console.log("error listener runs for uncaught error " + errorListenerRuns());
 `;
 
 const EXPECTED = [
@@ -158,6 +189,10 @@ const EXPECTED = [
   "redispatch after stop true",
   "event target stopped before dispatch false",
   "window composedPath 1 true 0",
+  // A report reaches each error listener once, even though the first one throws: the exception it
+  // throws is printed, not dispatched to the listeners again.
+  "error listener runs for reportError 1 1",
+  "error listener runs for uncaught error 2 2",
 ];
 
 let failed = 0;
@@ -169,6 +204,8 @@ function check(name: string, ok: boolean, detail = ""): void {
 const dir = mkdtempSync(join(tmpdir(), "native-event-dispatch-"));
 writeFileSync(join(dir, "index.html"), PAGE);
 writeFileSync(join(dir, "app.ts"), SCRIPT);
+writeFileSync(join(dir, "crash.ts"), CRASH);
+writeFileSync(join(dir, "after.ts"), AFTER);
 const exe = join(dir, "app");
 const build = spawnSync("node", ["compiler/cli.ts", "build", dir, "-o", exe], { encoding: "utf8" });
 if (build.status !== 0) throw new Error(`build failed\n${build.stderr}`);
@@ -183,6 +220,9 @@ check(`log lines (${EXPECTED.length})`, got.length === EXPECTED.length, `got ${g
 for (let i = 0; i < Math.min(got.length, EXPECTED.length); i++) {
   check(EXPECTED[i], got[i] === EXPECTED[i], `got ${JSON.stringify(got[i])}`);
 }
+// The report of a throwing error listener is printed rather than dispatched again.
+check("the throwing error listener is printed", r.stderr.includes("Uncaught Error: from error listener"),
+  JSON.stringify(r.stderr));
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);
