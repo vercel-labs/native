@@ -1486,6 +1486,10 @@ function noteWritten(p: number): void {
 
 /** Holds a declaration that names currentColor until the element's own colour is known. */
 function deferCurrent(prop: string, value: string, important: boolean, author: boolean): void {
+  // A declaration held back while one is replayed can come back to a declaration this pass already
+  // replayed — each replay hands the same unresolved text back — and the pass would never end. It
+  // stops here instead: the value it names is already in the cascade, once.
+  if (flushingCurrent && replayedCurrent !== null && replayedCurrent.has(prop + "\u0000" + value)) return;
   deferredCurrent.push({ prop, value, important, author, seq: ++declSeq, side: ++sideSeq });
 }
 
@@ -1494,20 +1498,45 @@ function deferCurrent(prop: string, value: string, important: boolean, author: b
  * it (CSS Cascade 5 §6): a longhand that a later declaration wrote keeps that value, whatever
  * origin, layer or importance made it later, and only the longhands the deferred declaration
  * still wins take its value.
+ *
+ * The replay ends: a round may hold a declaration back again (a var() that comes out as `inherit`
+ * under a parent whose own value still names the colour), and a declaration that comes back to one
+ * already replayed, or a pass past MAX_FLUSH_ROUNDS, is dropped rather than repeated.
  */
 function flushDeferredCurrent(el: Element, parent: Node | null): void {
-  // A var() that comes out as `inherit` while one applies can hold back an inherited
-  // currentColor text again; it is the latest declaration, so it applies in the next round.
-  while (deferredCurrent.length > 0) flushDeferredRound(el, parent);
+  const replayed = new Set<string>();
+  replayedCurrent = replayed;
+  try {
+    for (let round = 0; deferredCurrent.length > 0; round++) {
+      if (round === MAX_FLUSH_ROUNDS) {
+        deferredCurrent = [];
+        return;
+      }
+      flushDeferredRound(el, parent, replayed);
+    }
+  } finally {
+    replayedCurrent = null;
+  }
 }
 
-function flushDeferredRound(el: Element, parent: Node | null): void {
+/**
+ * The rounds one element's replay may take. One is always enough for a value the cascade settled;
+ * a second serves a var() that comes out as a keyword over an unresolved inherited text. The bound
+ * is what keeps a page's style pass finishing when a value keeps naming the same unresolved text.
+ */
+const MAX_FLUSH_ROUNDS = 8;
+
+/** The declarations this element has already replayed, so one that comes back again stops. */
+let replayedCurrent: Set<string> | null = null;
+
+function flushDeferredRound(el: Element, parent: Node | null, replayed: Set<string>): void {
   const waiting = deferredCurrent;
   deferredCurrent = [];
   // What each declaration lost to a later one is read before any of them applies, as applying
   // one is itself a write.
   const kept: (number[] | null)[] = [];
   for (const d of waiting) {
+    replayed.add(d.prop + "\u0000" + d.value);
     const ids = longhandIds(d.prop);
     let later: number[] | null = null;
     if (ids !== null && propWrite !== null) {
