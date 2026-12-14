@@ -2652,17 +2652,17 @@ static int scene_run_make(CompWalkChunk *sub, const GpuCmdSource *src, const Com
   return 1;
 }
 
-/** Whether a run's commands hold a backdrop filter. Such a group's pixels are the frame behind it,
- *  which a run rastered on its own does not have, so the frame keeps its replay instead. */
-static int scene_run_has_backdrop(const GpuCmdSource *src, const CompWalkChunk *c, int start,
-                                  int end) {
-  for (int j = start; j < end; j++) {
-    CompCmdView v;
-    memset(&v, 0, sizeof(v));
-    if (src->walk.view(src->ctx, c->list_id, c->first + j, &v) == 0) return 1;
-    if (v.backdrop) return 1;
-  }
-  return 0;
+/** Whether a run's commands hold a backdrop filter, following the recorded layers it draws: a
+ *  backdrop inside a layer is just as impossible for an isolated raster to reproduce, since the run
+ *  would draw the layer's retained pixels rather than the scene behind the element. Such a group's
+ *  pixels are the frame behind it, which a run rastered on its own does not have, so the frame
+ *  keeps its replay instead. */
+static int scene_run_has_backdrop(const CompWalkChunk *c, int start, int end) {
+  if (start < 0 || end <= start) return 0;
+  SceneList list = scene_list(c->list_id);
+  if (list.src == NULL) return 1;
+  return scene_range_has_backdrop(list, (size_t)c->first + (size_t)start,
+                                  (size_t)c->first + (size_t)end, 0);
 }
 
 /** Rasters a damaged chunk's run for the host (one job per run of declined commands), clipped to
@@ -2672,7 +2672,7 @@ static int scene_run_fallback(GpuScene *s, GpuRasterDevice *dev, const GpuHostHo
                               const CompRect *r, int pw, int ph) {
   if (start < 0 || end <= start) return 1;
   // A run holding a backdrop filter cannot be rastered apart from the frame behind it.
-  if (scene_run_has_backdrop(src, c, start, end)) return 0;
+  if (scene_run_has_backdrop(c, start, end)) return 0;
   CompWalkChunk sub;
   int made = scene_run_make(&sub, src, c, start, end, r);
   if (made == 0) return 0;
