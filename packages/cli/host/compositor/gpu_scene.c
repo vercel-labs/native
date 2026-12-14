@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "gpu_media_flags.h"
 #include "gpu_scene.h"
@@ -139,6 +140,8 @@ void gpu_scene_reset(GpuScene *s) {
   s->sub_count = 0;
   s->off_x = s->off_y = 0;
   s->passthrough_count = 0;
+  s->backdrop_count = 0;
+  s->backdrop_active = 0;
   scene_reset_tables(s);
 }
 
@@ -153,6 +156,7 @@ void gpu_scene_destroy(GpuScene *s) {
   free(s->polys);
   free(s->masks);
   free(s->effects);
+  free(s->backdrops);
   free(s->shadows);
   free(s->images);
   free(s->gradients);
@@ -719,26 +723,6 @@ static int scene_uniform_scale(const SceneAffine *t, double scale) {
          fabs(t->d - scale) < 1e-6;
 }
 
-/** Whether any recorded effect is a backdrop filter. A backdrop reads the page painted behind the
- *  box, which a chunk's own cached raster cannot hold, so the frame must take the replay until
- *  Stage F renders backdrops against the live scene. */
-static int gpu_scene_has_backdrop(void) {
-  if (g_hooks == NULL || g_hooks->chunk_source == NULL) return 0;
-  const GpuCmdSource *src = g_hooks->chunk_source(g_hooks->ctx);
-  if (src == NULL) return 0;
-  for (int l = -1; l < src->list_count(src->ctx); l++) {
-    SceneList list = scene_list(l);
-    for (size_t i = 0; i < list.count; i++) {
-      const Cmd *cmd = scene_cmd(&list, i);
-      if (cmd->kind != CMD_EFFECT_PUSH || cmd->text == NULL) continue;
-      EffectSpec spec;
-      effect_spec_parse(&spec, cmd->text);
-      if (spec.bcount != 0) return 1;
-    }
-  }
-  return 0;
-}
-
 /** The GpuTransform entry for a chunk's map, deduplicated against the ones already in the scene. */
 static int gpu_scene_transform(GpuScene *s, const SceneAffine *t, int transformed, int skip_zero) {
   // Transform 0 is the display scale, and the glyph shader reads a glyph's id 0 as "no delta":
@@ -1142,6 +1126,8 @@ static size_t g_group_budget_bytes = GPU_GROUP_BUDGET_BYTES;
 #define GPU_GROUP_MAX_DEPTH 24
 static size_t g_group_depth_bytes[GPU_GROUP_MAX_DEPTH];
 static size_t g_group_bytes;
+/** Set when a frame holds a backdrop filter the pass cannot lower: the frame keeps the replay. */
+static int g_backdrop_declined;
 
 /** Charges a group's textures to the frame's budget at its nesting depth: what the depth already
  *  holds is paid for, so siblings reuse their layer instead of adding a texture. Answers 0 when
@@ -1319,6 +1305,167 @@ static int scene_alpha_passthrough(GpuScene *s, SceneList list, int list_id, siz
                                    size_t last, MaskState st, double alpha, int pw, int ph,
                                    int depth);
 
+/** Lowers a group whose push carries a backdrop filter: the scene behind the element's box is
+ *  copied into a pooled scratch texture, blurred there, and composited back where the element
+ *  starts, so the element's own content (lowered by the caller right after this) paints over the
+ *  filtered backdrop. Answers 1 when the backdrop draw was added, 0 when the chain or the state
+ *  cannot be drawn exactly, which keeps the frame's replay. */
+/** The element's own rounded shape inside its effect: the rounded fill, ring or clip whose box is
+ *  the element's. The replay reads the same command to cut a filtered backdrop to the border
+ *  shape. Answers NULL when the element paints no rounded shape of its own. */
+static const Cmd *scene_own_round(const SceneList *list, size_t first, size_t last,
+                                  const Cmd *eff, int layers) {
+  if (layers > 6) return NULL;
+  int depth = 0;
+  for (size_t k = first; k < last && k < list->count; k++) {
+    const Cmd *q = scene_cmd(list, k);
+    if (q == NULL) continue;
+    if (q->kind == CMD_EFFECT_PUSH || q->kind == CMD_MASK_PUSH) { depth++; continue; }
+    if (q->kind == CMD_EFFECT_POP || q->kind == CMD_MASK_POP) { if (depth > 0) depth--; continue; }
+    if (q->kind == CMD_LAYER_REF) {
+      if (depth != 0 || q->layer < 0) continue;
+      SceneList inner = scene_list(q->layer);
+      const Cmd *hit = scene_own_round(&inner, 0, inner.count, eff, layers + 1);
+      if (hit != NULL) return hit;
+      continue;
+    }
+    if (depth != 0) continue;
+    if (q->kind != CMD_CLIP_ROUND && q->kind != CMD_FILL_ROUND && q->kind != CMD_RING_ROUND) continue;
+    if (q->x < eff->x - 8 || q->y < eff->y - 8) continue;
+    if (q->x + q->w > eff->x + eff->w + 8 || q->y + q->h > eff->y + eff->h + 8) continue;
+    if (q->x > eff->x + 0.01 || q->y > eff->y + 0.01) continue;
+    if (q->x + q->w < eff->x + eff->w - 0.01 || q->y + q->h < eff->y + eff->h - 0.01) continue;
+    for (int i = 0; i < 8; i++) if (q->r[i] > 0) return q;
+  }
+  return NULL;
+}
+
+static int scene_backdrop_group_inner(GpuScene *s, SceneList list, size_t at, size_t last,
+                                      const MaskState *st, double alpha) {
+  if (g_hooks == NULL || g_hooks->backdrop_spec == NULL) return 0;
+  // The pass reads the scene behind the element from the pass's own target. Only the root scene's
+  // target is that scene: inside an effect, mask or opacity group the target is the group's layer,
+  // whose CSS backdrop (what is painted behind the group) the pass cannot see, and a backdrop
+  // inside another backdrop's content would read the ancestor's filtered result. Those groups
+  // keep the replay.
+  if (s->depth != 0 || s->backdrop_active > 0) {
+    if (gpu_raster_stats()) {
+      fprintf(stderr, "native: gpu_backdrop: replay depth=%d active=%d\n", s->depth,
+              s->backdrop_active);
+    }
+    return 0;
+  }
+  const Cmd *push = scene_cmd(&list, at);
+  // The pass filters a rectangle and cuts its shape with the rounded clips, so a rotated or
+  // skewed element (whose shape is a parallelogram) keeps the replay. A 180-degree turn maps the
+  // box onto itself and is exact.
+  if (fabs(st->t.b) > 1e-9 || fabs(st->t.c) > 1e-9) return 0;
+  GpuBackdropSpec bs;
+  memset(&bs, 0, sizeof(bs));
+  if (!g_hooks->backdrop_spec(g_hooks->ctx, push, &bs)) return 0;
+  // The chain's sigma is in the element's CSS units; the transform's uniform scale takes it to
+  // device pixels, as a filter group's blur does.
+  double mscale = sqrt(fabs(st->t.a * st->t.d));
+  if (!(mscale > 0.0)) mscale = 1.0;
+  double sigma = bs.sigma * mscale;
+  if (!isfinite(sigma) || sigma < 0.0) return 0;
+  // The element's box in device pixels.
+  double minx = 1e18, miny = 1e18, maxx = -1e18, maxy = -1e18;
+  double xs[2] = {push->x, push->x + push->w}, ys[2] = {push->y, push->y + push->h};
+  for (int k = 0; k < 4; k++) {
+    double px, py;
+    scene_point(&st->t, xs[k & 1], ys[k >> 1], &px, &py);
+    if (px < minx) minx = px; if (px > maxx) maxx = px;
+    if (py < miny) miny = py; if (py > maxy) maxy = py;
+  }
+  if (!scene_box_measurable(minx, miny, maxx, maxy)) return 0;
+  int bx = (int)floor(minx), by = (int)floor(miny);
+  int bw = (int)ceil(maxx) - bx, bh = (int)ceil(maxy) - by;
+  if (bw <= 0 || bh <= 0) return 1; // paints nothing
+  if (bw > 8192 || bh > 8192) return 0;
+  // The pass reads the element's box alone, clipped to the frame, exactly as the replay's
+  // backdrop pass does: CSS clips the backdrop image at the border box and the blur's edge pixels
+  // extend from there, so sampling past the box would pull in what the element does not cover.
+  int rx = bx < 0 ? 0 : bx, ry = by < 0 ? 0 : by;
+  int rw = (bx + bw > s->pw ? s->pw : bx + bw) - rx;
+  int rh = (by + bh > s->ph ? s->ph : by + bh) - ry;
+  if (rw <= 0 || rh <= 0) return 1;
+  // The pass's copy and blur textures are made for this backdrop alone (they share the depth's
+  // third scratch slot only while one composite runs), so the pair is charged whole.
+  if (!scene_group_charge_alloc((size_t)4u * (size_t)rw * (size_t)rh * 2u)) return 0;
+  // The clip the box paints under: the surrounding clips, rounded corners included, as a blurred
+  // group's composite takes them.
+  double cx0 = 0.0, cy0 = 0.0, cx1 = (double)s->pw, cy1 = (double)s->ph;
+  for (int k = 0; k < st->clip_count; k++) {
+    const CompWalkClip *cl = &st->clips[k];
+    if (cl->x > cx0) cx0 = cl->x;
+    if (cl->y > cy0) cy0 = cl->y;
+    if (cl->x + cl->w < cx1) cx1 = cl->x + cl->w;
+    if (cl->y + cl->h < cy1) cy1 = cl->y + cl->h;
+  }
+  SceneClipCurves rounds;
+  memset(&rounds, 0, sizeof(rounds));
+  for (int k = st->clip_count - 1; k >= 0; k--) {
+    const CompWalkClip *cl = &st->clips[k];
+    if (cl->r <= 0) continue;
+    if (rounds.n >= 2) return 0;
+    SceneClipCurve *q = &rounds.c[rounds.n++];
+    memset(q, 0, sizeof(*q));
+    q->x = cl->x; q->y = cl->y; q->w = cl->w; q->h = cl->h;
+    for (int i = 0; i < 8; i++) q->radii[i] = cl->radii[i];
+  }
+  // The element's own border shape cuts the filtered backdrop too: the replay takes the radius
+  // from the box's own rounded command and cuts the result with it, so a rounded panel does not
+  // show a square patch of blurred page in its corners.
+  const Cmd *own = scene_own_round(&list, at + 1, last, push, 0);
+  if (own != NULL) {
+    // The shader carries two rounded curves beside the clip rect; an element whose shape would
+    // need a third keeps the frame's replay rather than painting square corners.
+    if (rounds.n >= 2) return 0;
+    double ox0 = 0, oy0 = 0, ox1 = 0, oy1 = 0;
+    scene_point(&st->t, own->x, own->y, &ox0, &oy0);
+    scene_point(&st->t, own->x + own->w, own->y + own->h, &ox1, &oy1);
+    double sx = fabs(st->t.a), sy = fabs(st->t.d);
+    SceneClipCurve *q = &rounds.c[rounds.n++];
+    memset(q, 0, sizeof(*q));
+    q->x = ox0; q->y = oy0; q->w = ox1 - ox0; q->h = oy1 - oy0;
+    for (int i = 0; i < 8; i++) {
+      q->radii[i] = own->r[i] > 0 ? (float)(own->r[i] * (i & 1 ? sy : sx)) : 0.0f;
+    }
+  }
+  int clip = gpu_scene_clip_curves(s, cx0, cy0, cx1, cy1, &rounds);
+  if (clip < 0) return 0;
+  GpuBackdrop *bd;
+  GpuDraw *d;
+  if (!gpu_scene_pair(s, (void **)&s->backdrops, &s->backdrop_count, &s->backdrop_cap, 256,
+                      sizeof(GpuBackdrop), (void **)&bd, &d)) return 0;
+  memset(bd, 0, sizeof(*bd));
+  bd->region[0] = (float)rx; bd->region[1] = (float)ry;
+  bd->region[2] = (float)rw; bd->region[3] = (float)rh;
+  bd->box[0] = (float)bx; bd->box[1] = (float)by;
+  bd->box[2] = (float)bw; bd->box[3] = (float)bh;
+  bd->sigma = (float)sigma;
+  bd->alpha = (float)alpha;
+  if (bs.has_color) {
+    bd->flags |= GPU_BACKDROP_COLOR;
+    for (int i = 0; i < 20; i++) bd->color[i] = (float)bs.color[i];
+  }
+  bd->clip_id = (gpu_u32)clip;
+  d->kind = GPU_BATCH_BACKDROP_BLUR;
+  d->index = (gpu_u32)(s->backdrop_count - 1);
+  return 1;
+}
+
+/** Lowers a backdrop group, or marks the frame: a backdrop the pass cannot draw has no per-chunk
+ *  replacement, because a chunk's own raster cannot see the scene behind it. Such a frame keeps
+ *  the whole replay, as it did before the pass lowered backdrops. */
+static int scene_backdrop_group(GpuScene *s, SceneList list, size_t at, size_t last,
+                                const MaskState *st, double alpha) {
+  if (scene_backdrop_group_inner(s, list, at, last, st, alpha)) return 1;
+  g_backdrop_declined = 1;
+  return 0;
+}
+
 /** Lowers an opacity or blur-filter group pushed at `at` into an offscreen layer: the content's
  *  commands render into a texture of the group's box, the way the CG path composites the group's
  *  bitmap, a blur filter runs over that texture as a separable Gaussian, and the result
@@ -1332,7 +1479,7 @@ static int scene_effect_group(GpuScene *s, SceneList list, int list_id, size_t a
   effect_spec_parse(&spec, push->text);
   double alpha = spec.alpha;
   if (push->alpha_override) alpha = push->alpha;
-  if (spec.bcount != 0 || spec.blend != 0) return 0;
+  if (spec.blend != 0) return 0;
   // A filter chain lowers when it is blur and opacity steps; any other filter (colour, drop
   // shadow, backdrop) keeps the group on the replay until it has its own lowering.
   int opacity_only = spec.count == 0;
@@ -1353,8 +1500,9 @@ static int scene_effect_group(GpuScene *s, SceneList list, int list_id, size_t a
   }
   if (!saw_blur && !opacity_only) return 0;
   // An opaque group with no filter isolates nothing source-over does not: the caller's replay
-  // draws it in place, and a group that cannot paint is skipped.
-  if (opacity_only && (!(alpha >= 0.0) || alpha >= 1.0)) return 0;
+  // draws it in place, and a group that cannot paint is skipped. A backdrop filter is not such a
+  // group: even with no own filters its push carries work to do.
+  if (opacity_only && spec.bcount == 0 && (!(alpha >= 0.0) || alpha >= 1.0)) return 0;
   size_t pop = 0;
   int inner = 0;
   for (size_t j = at + 1; j < end; j++) {
@@ -1367,6 +1515,27 @@ static int scene_effect_group(GpuScene *s, SceneList list, int list_id, size_t a
   }
   if (pop == 0) return 0;
   if (!(alpha > 0.0)) { *after = pop; return 1; } // fully transparent: nothing to paint
+  // A backdrop filter draws the filtered scene behind the element first; the element's own
+  // content then lowers in place, over it (the CG path's order). Only a plain, fully opaque
+  // element takes this: an own filter chain or an opacity needs a group of its own, which the
+  // replay draws with the backdrop filtered the same way.
+  if (spec.bcount != 0) {
+    if (spec.count != 0 || alpha != 1.0) {
+      g_backdrop_declined = 1;
+      if (gpu_raster_stats()) {
+        fprintf(stderr, "native: gpu_backdrop: replay depth=%d filters=%d alpha=%.3f\n", s->depth,
+                spec.count, alpha);
+      }
+      return 0;
+    }
+    if (!scene_backdrop_group(s, list, at, pop, st, alpha)) return 0;
+    s->backdrop_active++;
+    int ok = scene_mask_range(s, list, list_id, at + 1, pop, *st, s->pw, s->ph, 0);
+    s->backdrop_active--;
+    if (!ok) return 0;
+    *after = pop;
+    return 1;
+  }
   // An opacity group whose draws do not overlap needs no layer at all: folding its alpha into
   // each primitive paints the same pixels, and no group texture is made.
   if (!saw_blur && scene_alpha_passthrough(s, list, list_id, at + 1, pop, *st, alpha, s->pw,
@@ -1518,6 +1687,7 @@ static int scene_effect_group(GpuScene *s, SceneList list, int list_id, size_t a
   if (!scene_group_charge(s->depth + 1, tex_bytes * (reach > 0 ? 2u : 1u))) return 0;
   if (es == NULL || !scene_sub_init(es, s->scale / (double)k, lw, lh)) return 0;
   es->depth = s->depth + 1;
+  es->backdrop_active = s->backdrop_active;
   MaskState sub = *st;
   // The layer's space is the group's device space divided by k.
   sub.t.a /= (double)k;
@@ -1631,6 +1801,7 @@ static int scene_chunk_alpha_group(GpuScene *s, const CompWalkChunk *c, int pw,
   GpuScene *es = scene_sub_scene(s);
   if (es == NULL || !scene_sub_init(es, s->scale, bw, bh)) return 0;
   es->depth = s->depth + 1;
+  es->backdrop_active = s->backdrop_active;
   MaskState sub = st;
   sub.t.tx -= bx;
   sub.t.ty -= by;
@@ -1721,6 +1892,7 @@ static int scene_mask_group(GpuScene *s, SceneList list, size_t at, size_t end,
   if (!scene_sub_init(ms, s->scale, bw, bh)) return 0;
   if (!scene_sub_init(cs, s->scale, bw, bh)) return 0;
   ms->depth = cs->depth = s->depth + 1;
+  ms->backdrop_active = cs->backdrop_active = s->backdrop_active;
   MaskState mst;
   memset(&mst, 0, sizeof(mst));
   mst.t.a = c->m.m[0]; mst.t.b = c->m.m[1];
@@ -1796,6 +1968,7 @@ static int scene_mask_group(GpuScene *s, SceneList list, size_t at, size_t end,
 typedef struct {
   int quads, polys, draws, shadows, images, glyphs, gradients, stops, transforms, clips;
   int effects, masks, subs;
+  int backdrops;
   int stop_keys;
 } SceneMarks;
 
@@ -1814,6 +1987,7 @@ static SceneMarks scene_marks(const GpuScene *s) {
   m.effects = s->effect_count;
   m.masks = s->mask_count;
   m.subs = s->sub_count;
+  m.backdrops = s->backdrop_count;
   m.stop_keys = s->stop_key_count;
   return m;
 }
@@ -1841,6 +2015,7 @@ static void scene_rollback(GpuScene *s, const SceneMarks *m) {
   s->effect_count = m->effects;
   s->mask_count = m->masks;
   s->sub_count = m->subs;
+  s->backdrop_count = m->backdrops;
 }
 
 /** Lowers an opacity group's range in place when it is a set of non-overlapping draws, folding
@@ -1861,6 +2036,39 @@ static int scene_alpha_passthrough(GpuScene *s, SceneList list, int list_id, siz
   }
   s->passthrough_count++;
   return 1;
+}
+
+/** Whether a command range holds a backdrop filter, following the recorded layers it draws: a
+ *  backdrop inside a layer is just as impossible for a chunk's own raster to reproduce, since the
+ *  span would draw the layer's retained pixels, not the scene behind the element. */
+static int scene_range_has_backdrop(SceneList list, size_t first, size_t last, int depth) {
+  if (list.src == NULL || depth > 6) return 0;
+  if (last > list.count) last = list.count;
+  for (size_t i = first; i < last; i++) {
+    const Cmd *cmd = scene_cmd(&list, i);
+    if (cmd == NULL) continue;
+    if (cmd->kind == CMD_LAYER_REF) {
+      if (cmd->layer < 0) continue;
+      SceneList inner = scene_list(cmd->layer);
+      if (scene_range_has_backdrop(inner, 0, inner.count, depth + 1)) return 1;
+      continue;
+    }
+    if (cmd->kind != CMD_EFFECT_PUSH || cmd->text == NULL) continue;
+    EffectSpec spec;
+    effect_spec_parse(&spec, cmd->text);
+    if (spec.bcount != 0) return 1;
+  }
+  return 0;
+}
+
+/** Whether a chunk's range carries a backdrop filter. A chunk the lowering refuses for any reason
+ *  cannot become a CPU span when it does: the span's own raster cannot see the scene behind the
+ *  element, so the frame keeps the replay instead. */
+static int scene_chunk_has_backdrop(const CompWalkChunk *c) {
+  SceneList list = scene_list(c->list_id);
+  if (list.src == NULL || c->count <= 0) return 0;
+  return scene_range_has_backdrop(list, (size_t)c->first,
+                                  (size_t)c->first + (size_t)c->count, 0);
 }
 
 static int scene_chunk_gpu(GpuScene *s, const CompWalkChunk *c, int pw, int ph) {
@@ -2139,16 +2347,23 @@ static int scene_chunk_gpu(GpuScene *s, const CompWalkChunk *c, int pw, int ph) 
   }
   // A test seam for the transaction: the first chunk that packed gradient stops is failed after
   // lowering, so the rollback runs over real draws and cache entries. (The test then draws the
-  // same gradient again and checks the stop table.)
+  // same gradient again and checks the stop table.) `each` fails every such run instead, so a
+  // test can hold one strip of a frame on the fallback while the rest of it lowers.
   static int stop_fail_fired = 0;
-  if (!stop_fail_fired && getenv("NATIVE_GPU_RASTER_FAIL_RANGE") != NULL) {
+  const char *fail_range = getenv("NATIVE_GPU_RASTER_FAIL_RANGE");
+  int fail_each = fail_range != NULL &&
+                  (strcmp(fail_range, "each") == 0 || strcmp(fail_range, "all") == 0);
+  if (fail_range != NULL && (fail_each || !stop_fail_fired)) {
     int has_gradient = 0;
     for (size_t q = first; q < end && !has_gradient; q++) {
       int k = scene_cmd(&list, q)->kind;
       has_gradient = k == CMD_GRADIENT_LINEAR || k == CMD_GRADIENT_RADIAL ||
                      k == CMD_GRADIENT_CONIC;
     }
-    if (has_gradient) { stop_fail_fired = 1; goto fail; }
+    if (has_gradient) {
+      if (!fail_each) stop_fail_fired = 1;
+      goto fail;
+    }
   }
   return 1;
 fail:
@@ -2292,11 +2507,251 @@ int gpu_scene_place_image(GpuScene *s, double devX, double devY, double devW, do
   return gpu_scene_image(s, devX, devY, devW, devH, tex, alpha);
 }
 
+/** Whether a command's own box meets a device-space rectangle, grown by `slack` device pixels (a
+ *  shadow, outline or antialiased edge can paint past the box the command reports). A command
+ *  with no box of its own stays with every rectangle, so nothing is lost to the split. */
+static int scene_cmd_meets(const CompCmdView *v, const CompMatrix *m, const CompRect *r,
+                           double slack) {
+  if (!v->boxed || v->w <= 0 || v->h <= 0) return 1;
+  const double px[4] = {v->x, v->x + v->w, v->x + v->w, v->x};
+  const double py[4] = {v->y, v->y, v->y + v->h, v->y + v->h};
+  double minx = 0, miny = 0, maxx = 0, maxy = 0;
+  for (int i = 0; i < 4; i++) {
+    double x = m->m[0] * px[i] + m->m[4] * py[i] + m->m[12];
+    double y = m->m[1] * px[i] + m->m[5] * py[i] + m->m[13];
+    if (i == 0) {
+      minx = maxx = x;
+      miny = maxy = y;
+    } else {
+      if (x < minx) minx = x;
+      if (x > maxx) maxx = x;
+      if (y < miny) miny = y;
+      if (y > maxy) maxy = y;
+    }
+  }
+  return maxx >= (double)r->x - slack && minx <= (double)(r->x + r->w) + slack &&
+         maxy >= (double)r->y - slack && miny <= (double)(r->y + r->h) + slack;
+}
+
+/** The state a chunk's own commands open: the map a draw sits behind, and how deep it is. The
+ *  walk boxes a chunk through the same pushes (box_range), so culling a damaged run and boxing a
+ *  run must place a draw where it lands after them, not where its untransformed box sits. */
+typedef struct {
+  CompMatrix stack[COMP_WALK_STATES];
+  int depth;
+  CompMatrix rel;
+} ScenePushState;
+
+static void scene_pushes_begin(ScenePushState *st) {
+  st->depth = 0;
+  st->rel = comp_matrix_identity();
+}
+
+/** Steps over one command: a transform multiplies what comes after it, and every other push and
+ *  its pop leave the map as they found it. Answers whether the command opens or closes state. */
+static void scene_pushes_step(ScenePushState *st, const CompCmdView *v) {
+  switch (v->kind) {
+    case COMP_CMD_TRANSFORM:
+      if (st->depth < COMP_WALK_STATES) st->stack[st->depth++] = st->rel;
+      st->rel = comp_matrix_mul(st->rel, v->matrix);
+      break;
+    case COMP_CMD_CLIP:
+    case COMP_CMD_CLIP_ROUND:
+    case COMP_CMD_CLIP_SHAPED:
+    case COMP_CMD_EFFECT:
+      if (st->depth < COMP_WALK_STATES) st->stack[st->depth++] = st->rel;
+      break;
+    case COMP_CMD_MASK:
+    case COMP_CMD_PERSPECTIVE:
+      if (v->op == 0) {
+        if (st->depth < COMP_WALK_STATES) st->stack[st->depth++] = st->rel;
+      } else if (v->op == 2 && st->depth > 0) {
+        st->rel = st->stack[--st->depth];
+      }
+      break;
+    case COMP_CMD_POP:
+      if (st->depth > 0) st->rel = st->stack[--st->depth];
+      break;
+    default:
+      break;
+  }
+}
+
+/** Grows a box in the chunk's space by a command's own box, which sits behind `m`. */
+static void scene_box_through(double *bx, double *by, double *ex, double *ey, int *have,
+                              const CompCmdView *v, const CompMatrix *m) {
+  const double px[4] = {v->x, v->x + v->w, v->x + v->w, v->x};
+  const double py[4] = {v->y, v->y, v->y + v->h, v->y + v->h};
+  double x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+  for (int i = 0; i < 4; i++) {
+    double x = m->m[0] * px[i] + m->m[4] * py[i] + m->m[12];
+    double y = m->m[1] * px[i] + m->m[5] * py[i] + m->m[13];
+    if (i == 0) {
+      x0 = x1 = x;
+      y0 = y1 = y;
+    } else {
+      if (x < x0) x0 = x;
+      if (x > x1) x1 = x;
+      if (y < y0) y0 = y;
+      if (y > y1) y1 = y;
+    }
+  }
+  if (!*have) {
+    *bx = x0;
+    *by = y0;
+    *ex = x1;
+    *ey = y1;
+    *have = 1;
+  } else {
+    if (x0 < *bx) *bx = x0;
+    if (y0 < *by) *by = y0;
+    if (x1 > *ex) *ex = x1;
+    if (y1 > *ey) *ey = y1;
+  }
+}
+
+/** The sub-chunk a damaged chunk's command run [start, end) is built as: the run's own box in
+ *  the chunk's page space, and the damage rectangle appended to its clips. Answers 0 when the
+ *  chunk has no clip slot left for the rectangle (the caller builds the chunk whole). */
+static int scene_run_make(CompWalkChunk *sub, const GpuCmdSource *src, const CompWalkChunk *c,
+                          int start, int end, const CompRect *r) {
+  if (c->clip_count >= COMP_WALK_CLIPS) return 0;
+  *sub = *c;
+  sub->first = c->first + start;
+  sub->count = end - start;
+  int have = 0;
+  double bx = 0, by = 0, ex = 0, ey = 0;
+  ScenePushState st;
+  scene_pushes_begin(&st);
+  for (int j = start; j < end; j++) {
+    CompCmdView cv;
+    memset(&cv, 0, sizeof(cv));
+    if (src->walk.view(src->ctx, c->list_id, c->first + j, &cv) == 0) return -1;
+    if (cv.boxed && cv.w > 0 && cv.h > 0) {
+      scene_box_through(&bx, &by, &ex, &ey, &have, &cv, &st.rel);
+    } else if (cv.kind == COMP_CMD_DRAW) {
+      have = 0;
+      break;
+    }
+    scene_pushes_step(&st, &cv);
+  }
+  if (have) {
+    sub->bx = bx;
+    sub->by = by;
+    sub->bw = ex - bx;
+    sub->bh = ey - by;
+    sub->full = 0;
+  }
+  CompWalkClip *cl = &sub->clips[sub->clip_count++];
+  memset(cl, 0, sizeof(*cl));
+  cl->x = r->x;
+  cl->y = r->y;
+  cl->w = r->w;
+  cl->h = r->h;
+  cl->transforms = c->transforms;
+  return 1;
+}
+
+/** Whether a run's commands hold a backdrop filter, following the recorded layers it draws: a
+ *  backdrop inside a layer is just as impossible for an isolated raster to reproduce, since the run
+ *  would draw the layer's retained pixels rather than the scene behind the element. Such a group's
+ *  pixels are the frame behind it, which a run rastered on its own does not have, so the frame
+ *  keeps its replay instead. */
+static int scene_run_has_backdrop(const CompWalkChunk *c, int start, int end) {
+  if (start < 0 || end <= start) return 0;
+  SceneList list = scene_list(c->list_id);
+  if (list.src == NULL) return 1;
+  return scene_range_has_backdrop(list, (size_t)c->first + (size_t)start,
+                                  (size_t)c->first + (size_t)end, 0);
+}
+
+/** Rasters a damaged chunk's run for the host (one job per run of declined commands), clipped to
+ *  the rectangle it was cut for. Answers 1 built, 0 the frame must fall back whole. */
+static int scene_run_fallback(GpuScene *s, GpuRasterDevice *dev, const GpuHostHooks *hooks,
+                              const GpuCmdSource *src, const CompWalkChunk *c, int start, int end,
+                              const CompRect *r, int pw, int ph) {
+  if (start < 0 || end <= start) return 1;
+  // A run holding a backdrop filter cannot be rastered apart from the frame behind it.
+  if (scene_run_has_backdrop(c, start, end)) return 0;
+  CompWalkChunk sub;
+  int made = scene_run_make(&sub, src, c, start, end, r);
+  if (made == 0) return 0;
+  if (made < 0) return 0;
+  if (hooks == NULL || hooks->fallback_raster_batch == NULL) return 0;
+  return hooks->fallback_raster_batch(hooks->ctx, s, dev, &sub, pw, ph) ? 1 : 0;
+}
+
+/** Builds one chunk of a damage-limited frame, one damaged rectangle at a time: the chunk's
+ *  commands are cut into runs whose own boxes meet a rectangle, each run lowered on its own (with
+ *  the rectangle added to its clips), and the runs that can't be lowered are merged into one
+ *  host raster per contiguous stretch — a canvas forces the fallback inside its own rectangle,
+ *  the primitives beside it still reach the GPU, and a frame doesn't pay a job per run. Answers
+ *  1 built, 0 the frame must fall back whole, 2 this chunk can't be split (the caller builds it
+ *  whole). */
+#define SCENE_DAMAGE_SLACK 256.0
+static int scene_chunk_damaged(GpuScene *s, GpuRasterDevice *dev, const GpuHostHooks *hooks,
+                               const GpuCmdSource *src, const CompWalkChunk *c, const CompRect *dmg,
+                               int dmg_n, int pw, int ph) {
+  for (int d = 0; d < dmg_n; d++) {
+    int run_start = -1;
+    int pending_lo = -1, pending_hi = -1;
+    ScenePushState st;
+    scene_pushes_begin(&st);
+    for (int k = 0; k <= c->count; k++) {
+      int meets = 0;
+      CompCmdView v;
+      memset(&v, 0, sizeof(v));
+      if (k < c->count) {
+        if (src->walk.view(src->ctx, c->list_id, c->first + k, &v) == 0) return 0;
+        // A run never starts or ends inside state its own commands opened: a fallback replays the
+        // run alone, so a transform, clip or group must sit whole in one run. A draw is culled
+        // where it lands, through the pushes open around it (as the walk boxes a chunk).
+        CompMatrix at = comp_matrix_mul(c->m, st.rel);
+        meets = st.depth > 0 || scene_cmd_meets(&v, &at, &dmg[d], SCENE_DAMAGE_SLACK);
+      }
+      if (meets && run_start < 0) run_start = k;
+      if ((meets && k != c->count) || run_start < 0) {
+        if (k < c->count) scene_pushes_step(&st, &v);
+        continue;
+      }
+      // A run [run_start, k) meets this rectangle: lower it, or hold it for one merged raster.
+      CompWalkChunk sub;
+      int made = scene_run_make(&sub, src, c, run_start, k, &dmg[d]);
+      if (made < 0) return 0;
+      if (made == 0) {
+        if (!scene_run_fallback(s, dev, hooks, src, c, pending_lo, pending_hi, &dmg[d], pw, ph)) {
+          return 0;
+        }
+        return 2;
+      }
+      // Paint order: what couldn't be lowered before this run is rastered first, so it stays
+      // under the run's draws instead of being appended after them.
+      if (!scene_run_fallback(s, dev, hooks, src, c, pending_lo, pending_hi, &dmg[d], pw, ph)) {
+        return 0;
+      }
+      pending_lo = pending_hi = -1;
+      if (!scene_chunk_gpu(s, &sub, pw, ph)) {
+        pending_lo = run_start;
+        pending_hi = k;
+      }
+      if (k < c->count) scene_pushes_step(&st, &v);
+      run_start = -1;
+    }
+    if (!scene_run_fallback(s, dev, hooks, src, c, pending_lo, pending_hi, &dmg[d], pw, ph)) {
+      return 0;
+    }
+    if (pending_lo >= 0 && c->clip_count >= COMP_WALK_CLIPS) return 2;
+  }
+  return 1;
+}
+
+
 int gpu_scene_build(GpuScene *s, GpuRasterDevice *dev, const GpuHostHooks *hooks, double scale,
                     int pw, int ph, uint32_t background) {
   g_hooks = hooks;
   g_device = dev;
   g_group_bytes = 0;
+  g_backdrop_declined = 0;
   memset(g_group_depth_bytes, 0, sizeof(g_group_depth_bytes));
   const char *budget_kb = getenv("NATIVE_GPU_GROUP_BUDGET_KB");
   if (budget_kb != NULL) {
@@ -2306,12 +2761,6 @@ int gpu_scene_build(GpuScene *s, GpuRasterDevice *dev, const GpuHostHooks *hooks
   g_scene_seq++;
   gpu_scene_reset(s);
   s->depth = 0;
-  // A backdrop filter needs the scene behind it; until Stage F, the whole frame replays. The
-  // reason is on the stats stream so a test can tell this replay from any other fallback.
-  if (gpu_scene_has_backdrop()) {
-    if (gpu_raster_stats()) fprintf(stderr, "native: gpu_raster_backdrop: replay\n");
-    return 0;
-  }
   if (s->fallbacks == NULL) {
     s->fallbacks = (GpuFallbackSpan *)calloc(GPU_SCENE_MAX_FALLBACKS, sizeof(GpuFallbackSpan));
     if (s->fallbacks == NULL) return 0;
@@ -2361,24 +2810,60 @@ int gpu_scene_build(GpuScene *s, GpuRasterDevice *dev, const GpuHostHooks *hooks
   if (src == NULL) return 0;
   // The source's context belongs to its walk callbacks as well as to its command callbacks: a
   // host that reads its display list through it gets NULL here if it is not passed on.
+  int dmg_profile = getenv("NATIVE_DAMAGE_PROFILE") != NULL;
+  double t_walk = 0, t_scene = 0, t_fb = 0, t_flush = 0;
+  double t0 = dmg_profile ? (double)clock() / (double)CLOCKS_PER_SEC * 1000.0 : 0;
   int nested_walk = comp_walk_nested(&src->walk, src->ctx, scale, &walk);
   if (!nested_walk && gpu_raster_stats()) {
     fprintf(stderr, "native: gpu_raster_decline: walk=grouped\n");
   }
   if (!nested_walk && !(compositor_grouped_fallback() &&
                         comp_walk_grouped(&src->walk, src->ctx, scale, &walk))) return 0;
+  if (dmg_profile) t_walk = (double)clock() / (double)CLOCKS_PER_SEC * 1000.0 - t0;
+  // A damage-limited frame builds its chunks one damaged rectangle at a time: a canvas that must
+  // be rastered then stays inside its own rectangle instead of dragging the primitives beside it
+  // through the fallback with it.
+  CompRect dmg[16];
+  int dmg_n = hooks != NULL && hooks->damage_rects != NULL
+                  ? hooks->damage_rects(hooks->ctx, dmg, 16)
+                  : 0;
   int ok = 1;
   for (int i = 0; i < walk.count; i++) {
     const CompWalkChunk *c = &walk.chunks[i];
     if (c->count <= 0) continue;
-    if (scene_chunk_gpu(s, c, pw, ph)) continue;
+    double tc = dmg_profile ? (double)clock() / (double)CLOCKS_PER_SEC * 1000.0 : 0;
+    if (dmg_n > 0) {
+      int built = scene_chunk_damaged(s, dev, hooks, src, c, dmg, dmg_n, pw, ph);
+      if (dmg_profile) t_scene += (double)clock() / (double)CLOCKS_PER_SEC * 1000.0 - tc;
+      if (built == 0) {
+        ok = 0;
+        break;
+      }
+      if (built == 1) continue;
+      // 2: this chunk can't carry the split (no clip slot); build it whole, as below.
+    }
+    if (scene_chunk_gpu(s, c, pw, ph)) {
+      if (dmg_profile) t_scene += (double)clock() / (double)CLOCKS_PER_SEC * 1000.0 - tc;
+      continue;
+    }
+    if (dmg_profile) {
+      t_scene += (double)clock() / (double)CLOCKS_PER_SEC * 1000.0 - tc;
+      tc = (double)clock() / (double)CLOCKS_PER_SEC * 1000.0;
+    }
     if (gpu_raster_stats()) {
       fprintf(stderr, "native: gpu_raster_decline: list=%d first=%d reason=%s kind=%d\n",
               c->list_id, c->first, g_scene_decline_reason != NULL ? g_scene_decline_reason : "replay",
               g_scene_decline_kind);
     }
-    if (hooks == NULL || hooks->fallback_raster_batch == NULL ||
-        !hooks->fallback_raster_batch(hooks->ctx, s, dev, c, pw, ph)) {
+    // A backdrop the pass refused, or one in a chunk it refused before reaching the backdrop
+    // (for the chunk's transform, a mask split or a full table), is not something a chunk's own
+    // raster can replace: the span would paint the element over nothing. The frame keeps its
+    // replay instead.
+    if (!g_backdrop_declined && scene_chunk_has_backdrop(c)) g_backdrop_declined = 1;
+    int fb_ok = !g_backdrop_declined && hooks != NULL && hooks->fallback_raster_batch != NULL &&
+                hooks->fallback_raster_batch(hooks->ctx, s, dev, c, pw, ph);
+    if (dmg_profile) t_fb += (double)clock() / (double)CLOCKS_PER_SEC * 1000.0 - tc;
+    if (!fb_ok) {
       ok = 0;
       break;
     }
@@ -2389,8 +2874,14 @@ int gpu_scene_build(GpuScene *s, GpuRasterDevice *dev, const GpuHostHooks *hooks
     g_device = NULL;
     return 0;
   }
+  double tf = dmg_profile ? (double)clock() / (double)CLOCKS_PER_SEC * 1000.0 : 0;
   int flushed = hooks == NULL || hooks->fallback_flush == NULL ||
                 hooks->fallback_flush(hooks->ctx, s, dev);
+  if (dmg_profile) t_flush = (double)clock() / (double)CLOCKS_PER_SEC * 1000.0 - tf;
+  if (dmg_profile) {
+    fprintf(stderr, "native: sceneprof chunks=%d walk=%.3f scene=%.3f fallback=%.3f flush=%.3f\n",
+            walk.count, t_walk, t_scene, t_fb, t_flush);
+  }
   g_hooks = NULL;
   g_device = NULL;
   if (!flushed) return 0;
