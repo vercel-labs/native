@@ -377,9 +377,12 @@ function alphaOf(t: string): number | null {
   return Math.max(0, Math.min(1, t.endsWith("%") ? v / 100 : v));
 }
 
-/** A hue: a number of degrees, or a deg/grad/rad/turn angle. Null when it doesn't parse. */
+/**
+ * A hue: a number of degrees, or a deg/grad/rad/turn angle. Null when it doesn't parse. The number
+ * may carry either sign, as CSS syntax allows a leading `+` on any number, so `+120` is a hue.
+ */
 function hueOf(t: string): number | null {
-  const m = /^(-?[\d.]+(?:e[+-]?\d+)?)(deg|grad|rad|turn)?$/.exec(t);
+  const m = /^([+-]?[\d.]+(?:e[+-]?\d+)?)(deg|grad|rad|turn)?$/.exec(t);
   if (m === null) return null;
   const v = parseFloat(m[1]);
   const unit = m[2] ?? "deg";
@@ -586,14 +589,16 @@ function powerlessHue(chroma: number, ok: boolean): boolean {
 }
 
 /**
- * The hue an interpolation of two polar colours takes. A powerless side has no angle to offer, so
- * the other side's hue is used as is; when both are powerless the first one's stands, and the
- * colour painted is achromatic either way.
+ * The hue an interpolation of two polar colours takes. CSS Color 4 resolves a missing component by
+ * giving it the other colour's value and then fixes the hue pair up with the method the caller
+ * asked for, so a powerless side takes the other side's angle before the arc is chosen rather than
+ * standing in for it: a `longer` arc between two equal angles is still a full turn. Where a side has
+ * no chroma the colour painted is achromatic either way. When both sides are powerless the first
+ * one's angle stands.
  */
 function mixedHue(h1: number, h2: number, p1: boolean, p2: boolean, mix: (a: number, b: number) => number): number {
-  if (p1) return p2 ? h1 : h2;
-  if (p2) return h1;
-  return mix(h1, h2);
+  if (p1 && p2) return h1;
+  return mix(p1 ? h2 : h1, p2 ? h1 : h2);
 }
 
 /**

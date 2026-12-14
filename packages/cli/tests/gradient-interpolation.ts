@@ -18,9 +18,10 @@ import type { Image } from "./png.ts";
 // rule guarded by @supports for the oklab syntax, which a Tailwind gradient utility relies on.
 // #bad: an unknown colour space leaves the gradient invalid. #v: the same gradient written
 // through var(), as Tailwind's utility composes it. #p/#q: a polar mix with white, whose hue is
-// powerless, so the gradient keeps blue's angle in oklch and in hsl.
+// powerless, so the gradient keeps blue's angle in oklch and in hsl. #r/#t: the same mixes asking
+// for the longer arc, which a powerless hue still reaches a full turn over.
 const PAGE = `<!doctype html>
-<html><head><meta name="native-window" content="width=320, height=560"><style>
+<html><head><meta name="native-window" content="width=320, height=610"><style>
 body { margin: 0; background: #ffffff; }
 div { position: absolute; left: 0; width: 100px; height: 20px; }
 #a { top: 0; background-image: linear-gradient(to right in oklab, #ff0000, #0000ff); }
@@ -38,13 +39,15 @@ div { position: absolute; left: 0; width: 100px; height: 20px; }
      background-image: linear-gradient(var(--stops)); }
 #p { top: 490px; background-image: linear-gradient(to right in oklch, #0000ff, #ffffff); }
 #q { top: 520px; background-image: linear-gradient(to right in hsl, #0000ff, #ffffff); }
+#r { top: 550px; background-image: linear-gradient(to right in oklch longer hue, #0000ff, #ffffff); }
+#t { top: 580px; background-image: linear-gradient(to right in hsl longer hue, #0000ff, #ffffff); }
 @supports (background-image: linear-gradient(in lab, red, red)) {
   #s { background-color: #00ff00; }
 }
 </style></head><body>
 <div id="a"></div><div id="b"></div><div id="c"></div><div id="d"></div><div id="e"></div>
 <div id="f"></div><div id="g"></div><div id="s"></div><div id="bad"></div><div id="v"></div>
-<div id="p"></div><div id="q"></div>
+<div id="p"></div><div id="q"></div><div id="r"></div><div id="t"></div>
 <script src="app.ts"></script>
 </body></html>`;
 
@@ -104,6 +107,11 @@ check("a gradient written through var() paints in its space", near(img, 50, 470,
 // white's round-off carries: the midpoint is a light blue, and hsl's too, not a green or a grey.
 check("oklch mixes a powerless hue as missing", near(img, 50, 500, [116, 163, 255]));
 check("hsl mixes a powerless hue as missing", near(img, 50, 530, [159, 159, 223]));
+// The powerless hue still takes blue's angle first, and the longer arc is then taken between the
+// two equal angles as a full turn (CSS Color 4, Hue Interpolation; csswg-drafts issue 9224). Its
+// midpoint is blue's complement, olive in oklch and a pale yellow in hsl.
+check("a powerless hue still takes the longer arc", near(img, 50, 560, [212, 156, 0], 6));
+check("a powerless hue still takes the longer arc in hsl", near(img, 50, 590, [223, 223, 159]));
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);
