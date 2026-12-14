@@ -1169,7 +1169,10 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
         provenance_closure: if (provenance_enabled) ui_app_provenance.ClosureFiles else void =
             if (provenance_enabled) .{} else {},
         layout_nodes: [canvas_limits.max_canvas_widget_nodes_per_view]canvas.WidgetLayoutNode = undefined,
-        gpu_commands: [canvas_limits.max_canvas_commands_per_view]canvas.CanvasGpuCommand = undefined,
+        // Packet commands carry shape and clip metadata. Keep the 2048-entry
+        // buffer off the stack even for apps constructed by value. Allocate it
+        // once on the first packet present, like the pixel buffers below.
+        gpu_commands: []canvas.CanvasGpuCommand = &.{},
         /// Packet transport buffer, sized for the larger of the two wire
         /// encodings (the compact binary bound; the JSON bound is
         /// smaller and the runtime clamps JSON encodes to it), so a
@@ -1604,6 +1607,8 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
             }
             for (&self.hover_msg_leave_arenas) |*arena| arena.deinit();
             self.drag_msg_template_arena.deinit();
+            if (self.gpu_commands.len > 0) self.backing.free(self.gpu_commands);
+            self.gpu_commands = &.{};
             if (self.pixel_buffer.len > 0) self.backing.free(self.pixel_buffer);
             if (self.pixel_scratch.len > 0) self.backing.free(self.pixel_scratch);
             self.pixel_buffer = &.{};
@@ -5488,6 +5493,12 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
             if (packet_requested and (services.present_gpu_surface_packet_fn != null or services.present_gpu_surface_packet_binary_fn != null)) {
                 packet_attempted = true;
                 const packet_presented = blk: {
+                    if (self.gpu_commands.len == 0) {
+                        self.gpu_commands = self.backing.alloc(canvas.CanvasGpuCommand, canvas_limits.max_canvas_commands_per_view) catch |err| {
+                            if (services.present_gpu_surface_pixels_fn != null) break :blk false;
+                            return err;
+                        };
+                    }
                     _ = runtime.presentNextCanvasGpuPacketWithScale(
                         frame_event.window_id,
                         canvas_label,
@@ -5500,7 +5511,7 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
                         },
                         runtime.canvasFrameScratchStorage(),
                         clear_color,
-                        &self.gpu_commands,
+                        self.gpu_commands,
                         &self.packet_bytes,
                         null,
                     ) catch |err| switch (err) {
