@@ -24,7 +24,7 @@ import { hasVar, stripComments, substituteVars, wideKeyword } from "../shared/cs
 import { fitsSyntax } from "../shared/css/syntax.ts";
 import { buttonInputType, document, Element, Text, materializeText, newElementFor, refreshFormState, isInTopLayer, langOf, slotAssignedNodes, slotsIn, ShadowRoot } from "./dom.ts";
 import { textRunDependence } from "./text-runs.ts";
-import { animatedCustoms, animatedFontSize, elementMoves, noteComputed } from "./animation.ts";
+import { animatedCustoms, animatedFontSize, animatedLineHeight, elementMoves, noteComputed } from "./animation.ts";
 import { computeTrackListLh } from "./grid.ts";
 import { rootFontSize } from "./root-size.ts";
 import { INITIAL_V, INITIAL_U, INHERITS } from "./initial-values.ts";
@@ -2922,7 +2922,7 @@ function computeStyleCoreInner(el: Node, parent: Node | null): PrepassNode | nul
     sv[P.P_LINE_HEIGHT] = sv[P.P_LINE_HEIGHT] * parentLh;
     su[P.P_LINE_HEIGHT] = P.U_PX;
   }
-  const lhPx = lineHeightPx(el);
+  const lhPx = usedLineHeightPx(el, size);
   for (let p = 0; p < P.PROP_COUNT; p++) {
     if (su[p] === P.U_LH) {
       sv[p] = sv[p] * lhPx;
@@ -4725,6 +4725,27 @@ export function lineHeightPx(el: Node): number {
   const u = el.su[P.P_LINE_HEIGHT];
   if (u === P.U_NORMAL) return normalLineHeight(el.sv[P.P_FONT_SIZE], fontKey(el));
   return u === P.U_NONE ? el.sv[P.P_LINE_HEIGHT] * el.sv[P.P_FONT_SIZE] : el.sv[P.P_LINE_HEIGHT];
+}
+
+/**
+ * The line height an lh length resolves against: the one the element's animations and transitions
+ * show while one moves line-height, and its computed line height otherwise (CSS Values 4 §6.1.1).
+ * `size` is the font size this pass resolved, which a number line height multiplies.
+ */
+function usedLineHeightPx(el: Node, size: number): number {
+  if (el instanceof Element) {
+    const shown = animatedLineHeight(el);
+    if (shown !== null) {
+      const v = shown[0];
+      const u = shown[1];
+      if (u === P.U_NORMAL) return normalLineHeight(size, fontKey(el));
+      if (u === P.U_NONE || u === P.U_EM) return v * size;
+      if (u === P.U_REM) return v * rootFontSize();
+      if (u === P.U_PCT) return (v / 100) * size;
+      return v;
+    }
+  }
+  return lineHeightPx(el);
 }
 
 /** Whether the element's text runs right to left. */
