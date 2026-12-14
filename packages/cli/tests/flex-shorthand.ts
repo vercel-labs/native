@@ -154,8 +154,29 @@ check("flex: 0 calc(50% - 20px) calc(20% + 1px) is invalid",
     pair.error === null && pair.decls.length === 3 && pair.decls[2].v === 0 && pair.decls[2].u === P.U_PCT,
     JSON.stringify(pair.decls));
 
+  // A token is read for the first slot still open, the two factors before the basis, and the
+  // reading is never revisited: the `0` of `flex: 1 2 0` is the basis, the `0` of `flex: 0 0 0`
+  // above is the grow factor, and a basis before the pair leaves both factor slots open.
+  for (const [v, [g, s], b] of [
+    ["1 2 0", [1, 2], { v: 0, u: P.U_PX }],
+    ["3px 1 2", [1, 2], { v: 3, u: P.U_PX }],
+    ["auto 0 0", [0, 0], { v: 0, u: P.U_AUTO }],
+    ["0 0px", [0, 1], { v: 0, u: P.U_PX }],
+  ] as [string, number[], { v: number; u: number }][]) {
+    const r = set("flex", v);
+    const got = r.decls.length === 3 ? [r.decls[0].v, r.decls[1].v] : null;
+    const gotBasis = r.decls[2];
+    check(`flex: ${v} reads each token for the first slot still open`,
+      r.error === null && got !== null && got[0] === g && got[1] === s &&
+      gotBasis.p === P.P_FLEX_BASIS && gotBasis.v === b.v && gotBasis.u === b.u,
+      JSON.stringify([r.error, r.decls]));
+  }
+
   for (const [v, why] of [
     ["1 calc(50% - 20px) 2", "puts the basis between the two factors"],
+    ["0 1 2", "names a third factor rather than re-reading its first token as the basis"],
+    ["0 2 3", "names a third factor"],
+    ["0 0 1", "names a third factor"],
     ["1 20px 2", "puts the basis between the two factors"],
     ["1 auto 2", "puts the basis between the two factors"],
     ["1 2 3", "names a third factor"],
@@ -166,6 +187,12 @@ check("flex: 0 calc(50% - 20px) calc(20% + 1px) is invalid",
     check(`flex: ${v} is invalid: it ${why}`, r.error === null && r.decls.length === 0,
       JSON.stringify([r.error, r.decls]));
   }
+
+  // A value the grammar lacks is dropped where it stands, so an earlier `flex` stays in force.
+  const dropped = parseDeclarationBlock("flex: 1 1 auto; flex: 0 1 2");
+  check("a dropped flex: 0 1 2 leaves the earlier flex declaration in force",
+    dropped.length === 2 && dropped[0].decls.length === 3 && dropped[1].decls.length === 0,
+    JSON.stringify(dropped));
 }
 
 // The keywords are matched however they are spelled, and nothing else changed about them.

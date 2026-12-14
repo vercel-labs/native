@@ -129,38 +129,54 @@ export function flexProperty(prop: string, value: string, out: Decl[]): string |
       // `[ <'flex-grow'> <'flex-shrink'>? || <'flex-basis'> ]` (CSS Flexible Box Layout 1 §7.1):
       // the factors are one or two numbers, contiguous and in that order, and the basis is at
       // most one, at either end of them. A basis between the two factors names no value
-      // (`flex: 1 40px 2`), and neither does a third factor or a second basis. A factor left out
+      // (`flex: 1 20px 2`), and neither does a third factor or a second basis. A factor left out
       // is 1, and the basis `flex: <number>` leaves out is `0%`, not zero pixels (CSS Flexible
       // Box Layout 1 §7.1.1).
       // Each token is a number (a factor), a length (the basis), or both (`0`), so the token count
-      // alone doesn't say which slot a token fills. The grammar's readings are tried in its own
-      // order — the factors first — and the first one whose tokens all fit names the value.
+      // alone doesn't say which slot a token fills. The value is read once, left to right, each
+      // token taking the first slot still open: the two factors first, then the basis. A reading
+      // is never revisited, so the `0` of `flex: 0 0 0` is the grow factor while the `0` of
+      // `flex: 1 2 0` is the basis, and `flex: 0 1 2` leaves its `2` with no slot — it is a third
+      // factor, not a basis the pair could be re-read around. The pair also stays contiguous, so
+      // no factor follows a basis that came after one of them (`flex: 1 20px 2`).
       const number = (part: string): number | null => /^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$/.test(part) ? Number(part) : null;
       const length = (part: string): Len | null => parseLength(part, true, true);
-      const fits = (shape: string): boolean =>
-        [...shape].every((slot, i) => slot === "F" ? number(parts[i]) !== null : length(parts[i]) !== null);
-      const shapes: Record<number, string[]> = { 1: ["F", "B"], 2: ["FF", "FB", "BF"], 3: ["FFB", "BFF"] };
-      const reading = (shapes[parts.length] ?? []).find(fits);
-      // A token that is neither a number nor a length is a value this build doesn't know, and keeps
-      // its diagnostic. Every other shape the grammar lacks is invalid CSS, which drops the
-      // declaration, as does a factor below zero (`<'flex-grow'>` is a `<number [0,∞]>`).
-      if (reading === undefined) {
-        return parts.every((part) => number(part) !== null || length(part) !== null) ? null : `unsupported value '${value}' for 'flex'`;
-      }
       let grow = 1, shrink = 1;
       let basis: Len = { v: 0, u: P.U_PCT };
       let factors = 0;
-      for (let i = 0; i < reading.length; i++) {
-        if (reading[i] === "B") {
-          const l = length(parts[i]);
-          if (l === null) return null;
-          basis = l;
+      let haveBasis = false;
+      let splitGroup = false;
+      let invalid = false;
+      let unknown = false;
+      for (const part of parts) {
+        const n = number(part);
+        // A number fills the grow factor, then the shrink factor, and only while the pair is
+        // still whole: the basis ends the pair when it follows one of the factors, and
+        // `flex: 0 1 2` has no slot for its third one.
+        if (n !== null && factors < 2 && !splitGroup) {
+          // A factor below zero is invalid, as `<'flex-grow'>` is a `<number [0,∞]>`.
+          if (!(n >= 0)) invalid = true;
+          else if (factors++ === 0) grow = n;
+          else shrink = n;
           continue;
         }
-        const n = number(parts[i]);
-        if (n === null || !(n >= 0)) return null;
-        if (factors++ === 0) grow = n; else shrink = n;
+        const l = length(part);
+        if (l !== null && !haveBasis) {
+          basis = l;
+          haveBasis = true;
+          if (factors > 0) splitGroup = true;
+          continue;
+        }
+        // No slot is open for this token: a second basis, a third factor, a factor on the far side
+        // of the basis, an unusable length, or a value this build doesn't know.
+        if (n === null && l === null) unknown = true;
+        else invalid = true;
       }
+      // A token that is neither a number nor a length is a value this build doesn't know, and keeps
+      // its diagnostic. Every other shape the grammar lacks is invalid CSS, which drops the
+      // declaration.
+      if (unknown) return `unsupported value '${value}' for 'flex'`;
+      if (invalid) return null;
       out.push({ p: P.P_FLEX_GROW, v: grow, u: 0 }, { p: P.P_FLEX_SHRINK, v: shrink, u: 0 }, { p: P.P_FLEX_BASIS, v: basis.v, u: basis.u });
       return null;
     }
