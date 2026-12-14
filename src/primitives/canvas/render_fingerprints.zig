@@ -82,6 +82,11 @@ pub fn renderCommandFingerprint(command: anytype) u64 {
     hash = resourceHashOptionalObjectId(hash, command.id);
     hash = resourceHashRect(hash, command.local_bounds);
     hash = resourceHashRect(hash, command.bounds);
+    var current = command.mask;
+    while (current) |record| : (current = record.mask) {
+        const clip = record.command.push_clip;
+        hash = resourceHashRadius(resourceHashRect(hash, clip.rect), clip.radius);
+    }
     return resourceHashCanvasCommand(hash, command.command);
 }
 

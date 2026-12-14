@@ -115,6 +115,9 @@ pub const ReferenceFont = struct {
 };
 
 pub const ReferenceRenderSurface = struct {
+    mask: ?*const RenderCommand = null,
+    mask_scale: f32 = 1,
+
     vector_policy: ?@import("vector_raster_policy.zig").Policy = null,
     width: usize,
     height: usize,
@@ -129,6 +132,27 @@ pub const ReferenceRenderSurface = struct {
     /// instead of re-running its pixel loop. Same bytes either way —
     /// this only moves time.
     render_memo: ?*ReferenceRenderMemo = null,
+
+    fn maskCoverage(self: ReferenceRenderSurface, x: usize, y: usize) f32 {
+        var current = self.mask orelse return 1;
+        const point = referencePixelCenter(x, y);
+        const scale = Affine.scale(self.mask_scale, self.mask_scale);
+        var coverage: f32 = 1;
+        while (true) {
+            const clip = current.command.push_clip;
+            coverage *= referenceRoundedRectCoverage(point, scale.transformRect(clip.rect), referenceScaleRadius(clip.radius, scale));
+            if (coverage == 0) return 0;
+            current = current.mask orelse return coverage;
+        }
+    }
+
+    fn imageCoverage(self: ReferenceRenderSurface, x: usize, y: usize, rect: geometry.RectF, radius: Radius) f32 {
+        const coverage = self.maskCoverage(x, y);
+        if (!radius.hasCorners()) return coverage;
+        const point = referencePixelCenter(x, y);
+        if (radius.shape == .squircle) return coverage * referenceRoundedRectCoverage(point, rect, radius);
+        return if (referencePointInRoundedRect(point, rect, radius)) coverage else 0;
+    }
 
     pub fn init(width: usize, height: usize, pixels: []u8) Error!ReferenceRenderSurface {
         const len = std.math.mul(usize, std.math.mul(usize, width, height) catch return error.ReferenceRenderSurfaceTooSmall, 4) catch return error.ReferenceRenderSurfaceTooSmall;
@@ -283,7 +307,12 @@ pub const ReferenceRenderSurface = struct {
         }
         var owned = self;
         owned.vector_policy = pass.gpu_plan_policy;
-        for (pass.commands) |command| try owned.renderCommand(referenceScaleCommand(command, scale), scissor);
+        owned.mask_scale = scale;
+        for (pass.commands) |command| {
+            owned.mask = command.mask;
+            owned.render_memo = if (command.mask == null) self.render_memo else null;
+            try owned.renderCommand(referenceScaleCommand(command, scale), scissor);
+        }
     }
 
     pub fn pixelRgba8(self: ReferenceRenderSurface, x: usize, y: usize) [4]u8 {
@@ -498,8 +527,6 @@ pub const ReferenceRenderSurface = struct {
         // widget frame), not the fit-expanded rect a `.cover` draw fills.
         const mask_rect = command.transform.transformRect(value.dst).normalized();
         const mask_radius = referenceScaleRadius(value.radius, command.transform);
-        const has_mask = mask_radius.top_left > 0 or mask_radius.top_right > 0 or
-            mask_radius.bottom_right > 0 or mask_radius.bottom_left > 0;
         const clipped = geometry.RectF.intersection(dst_rect, draw_bounds.normalized());
         const pixel_rect = referencePixelRect(clipped, self.width, self.height) orelse return;
         const image_opacity = std.math.clamp(value.opacity, 0, 1);
@@ -525,7 +552,8 @@ pub const ReferenceRenderSurface = struct {
                 while (x < pixel_rect.x + pixel_rect.width) : (x += 1) {
                     const point = referencePixelCenter(x, y);
                     if (!dst_rect.containsPoint(point)) continue;
-                    if (has_mask and !referencePointInRoundedRect(point, mask_rect, mask_radius)) continue;
+                    const coverage = self.imageCoverage(x, y, mask_rect, mask_radius);
+                    if (coverage == 0) continue;
                     const column: usize = @intCast(@as(i64, @intCast(x)) - dst_x0);
                     const row: usize = @intCast(@as(i64, @intCast(y)) - dst_y0);
                     const offset = (row * panel.width + column) * 4;
@@ -537,7 +565,7 @@ pub const ReferenceRenderSurface = struct {
                         self.pixels[index + 2],
                         self.pixels[index + 3],
                     };
-                    const out = blendRgba8(dst, rgba8ToColor(sample), command.opacity * image_opacity);
+                    const out = blendRgba8(dst, rgba8ToColor(sample), command.opacity * image_opacity * coverage);
                     self.pixels[index + 0] = out[0];
                     self.pixels[index + 1] = out[1];
                     self.pixels[index + 2] = out[2];
@@ -552,7 +580,8 @@ pub const ReferenceRenderSurface = struct {
             while (x < pixel_rect.x + pixel_rect.width) : (x += 1) {
                 const point = referencePixelCenter(x, y);
                 if (!dst_rect.containsPoint(point)) continue;
-                if (has_mask and !referencePointInRoundedRect(point, mask_rect, mask_radius)) continue;
+                const coverage = self.imageCoverage(x, y, mask_rect, mask_radius);
+                if (coverage == 0) continue;
                 const u = std.math.clamp((point.x - dst_rect.x) / dst_rect.width, 0, 1);
                 const v = std.math.clamp((point.y - dst_rect.y) / dst_rect.height, 0, 1);
                 const sample = referenceSampleImage(image, src_rect, sample_bounds, u, v, value.sampling);
@@ -563,7 +592,7 @@ pub const ReferenceRenderSurface = struct {
                     self.pixels[index + 2],
                     self.pixels[index + 3],
                 };
-                const out = blendRgba8(dst, rgba8ToColor(sample), command.opacity * image_opacity);
+                const out = blendRgba8(dst, rgba8ToColor(sample), command.opacity * image_opacity * coverage);
                 self.pixels[index + 0] = out[0];
                 self.pixels[index + 1] = out[1];
                 self.pixels[index + 2] = out[2];
@@ -706,6 +735,8 @@ pub const ReferenceRenderSurface = struct {
             while (x < pixel_rect.x + pixel_rect.width) : (x += 1) {
                 const x_i: i64 = @intCast(x);
                 const y_i: i64 = @intCast(y);
+                const coverage = self.maskCoverage(x, y);
+                if (coverage == 0) continue;
                 const blurred = if (kernel) |weights|
                     referenceBlurSampleWithKernel(scratch, self.width, self.height, x_i, y_i, kernel_radius, weights)
                 else
@@ -717,7 +748,7 @@ pub const ReferenceRenderSurface = struct {
                     self.pixels[index + 2],
                     self.pixels[index + 3],
                 };
-                const out = referenceMixRgba8(dst, blurred, command.opacity);
+                const out = referenceMixRgba8(dst, blurred, command.opacity * coverage);
                 self.pixels[index + 0] = out[0];
                 self.pixels[index + 1] = out[1];
                 self.pixels[index + 2] = out[2];
@@ -925,6 +956,8 @@ pub const ReferenceRenderSurface = struct {
     }
 
     fn blendPixel(self: ReferenceRenderSurface, x: usize, y: usize, color: Color, opacity: f32) void {
+        const mask = self.maskCoverage(x, y);
+        if (mask == 0) return;
         const index = (y * self.width + x) * 4;
         const dst = [4]u8{
             self.pixels[index + 0],
@@ -932,7 +965,7 @@ pub const ReferenceRenderSurface = struct {
             self.pixels[index + 2],
             self.pixels[index + 3],
         };
-        const out = blendRgba8(dst, color, opacity);
+        const out = blendRgba8(dst, color, opacity * mask);
         self.pixels[index + 0] = out[0];
         self.pixels[index + 1] = out[1];
         self.pixels[index + 2] = out[2];
@@ -944,6 +977,8 @@ pub const ReferenceRenderSurface = struct {
     /// can tell an AA fringe from a translucent wash — see
     /// `CoverageBlend`).
     fn blendPixelCoverage(self: ReferenceRenderSurface, x: usize, y: usize, color: Color, coverage: f32, opacity: f32, blend: CoverageBlend) void {
+        const mask = self.maskCoverage(x, y);
+        if (mask == 0) return;
         const index = (y * self.width + x) * 4;
         const dst = [4]u8{
             self.pixels[index + 0],
@@ -951,7 +986,7 @@ pub const ReferenceRenderSurface = struct {
             self.pixels[index + 2],
             self.pixels[index + 3],
         };
-        const out = blendRgba8Coverage(dst, color, coverage, opacity, blend);
+        const out = blendRgba8Coverage(dst, color, coverage * mask, opacity, blend);
         self.pixels[index + 0] = out[0];
         self.pixels[index + 1] = out[1];
         self.pixels[index + 2] = out[2];
@@ -1267,16 +1302,16 @@ fn referenceDistanceToRoundedRect(point: geometry.PointF, rect: geometry.RectF, 
     const bottom_left = std.math.clamp(nonNegative(radius.bottom_left), 0, max_radius);
 
     if (point.x < normalized.x + top_left and point.y < normalized.y + top_left) {
-        return referenceDistanceToCircle(point, geometry.PointF.init(normalized.x + top_left, normalized.y + top_left), top_left);
+        return referenceDistanceToCorner(point, geometry.PointF.init(normalized.x + top_left, normalized.y + top_left), top_left, radius.shape);
     }
     if (point.x >= normalized.maxX() - top_right and point.y < normalized.y + top_right) {
-        return referenceDistanceToCircle(point, geometry.PointF.init(normalized.maxX() - top_right, normalized.y + top_right), top_right);
+        return referenceDistanceToCorner(point, geometry.PointF.init(normalized.maxX() - top_right, normalized.y + top_right), top_right, radius.shape);
     }
     if (point.x >= normalized.maxX() - bottom_right and point.y >= normalized.maxY() - bottom_right) {
-        return referenceDistanceToCircle(point, geometry.PointF.init(normalized.maxX() - bottom_right, normalized.maxY() - bottom_right), bottom_right);
+        return referenceDistanceToCorner(point, geometry.PointF.init(normalized.maxX() - bottom_right, normalized.maxY() - bottom_right), bottom_right, radius.shape);
     }
     if (point.x < normalized.x + bottom_left and point.y >= normalized.maxY() - bottom_left) {
-        return referenceDistanceToCircle(point, geometry.PointF.init(normalized.x + bottom_left, normalized.maxY() - bottom_left), bottom_left);
+        return referenceDistanceToCorner(point, geometry.PointF.init(normalized.x + bottom_left, normalized.maxY() - bottom_left), bottom_left, radius.shape);
     }
 
     const dx = @max(@max(normalized.x - point.x, 0), point.x - normalized.maxX());
@@ -1284,10 +1319,10 @@ fn referenceDistanceToRoundedRect(point: geometry.PointF, rect: geometry.RectF, 
     return @sqrt(dx * dx + dy * dy);
 }
 
-fn referenceDistanceToCircle(point: geometry.PointF, center: geometry.PointF, radius: f32) f32 {
+fn referenceDistanceToCorner(point: geometry.PointF, center: geometry.PointF, radius: f32, shape: drawing_model.CornerShape) f32 {
     const dx = point.x - center.x;
     const dy = point.y - center.y;
-    return @max(0, @sqrt(dx * dx + dy * dy) - radius);
+    return @max(0, shape.norm(dx, dy) - radius);
 }
 
 fn referencePixelRect(rect: geometry.RectF, width: usize, height: usize) ?ReferencePixelRect {
@@ -1529,29 +1564,9 @@ fn referenceMixPremultipliedLinearColor(a: ReferencePremultipliedLinearColor, b:
     };
 }
 
-fn referencePointInRoundedRect(point: geometry.PointF, rect: geometry.RectF, radius: Radius) bool {
-    const normalized = rect.normalized();
-    if (!normalized.containsPoint(point)) return false;
-    const max_radius = @min(normalized.width, normalized.height) * 0.5;
-    const top_left = std.math.clamp(nonNegative(radius.top_left), 0, max_radius);
-    const top_right = std.math.clamp(nonNegative(radius.top_right), 0, max_radius);
-    const bottom_right = std.math.clamp(nonNegative(radius.bottom_right), 0, max_radius);
-    const bottom_left = std.math.clamp(nonNegative(radius.bottom_left), 0, max_radius);
-
-    if (point.x < normalized.x + top_left and point.y < normalized.y + top_left) {
-        return referencePointInCorner(point, geometry.PointF.init(normalized.x + top_left, normalized.y + top_left), top_left);
-    }
-    if (point.x >= normalized.maxX() - top_right and point.y < normalized.y + top_right) {
-        return referencePointInCorner(point, geometry.PointF.init(normalized.maxX() - top_right, normalized.y + top_right), top_right);
-    }
-    if (point.x >= normalized.maxX() - bottom_right and point.y >= normalized.maxY() - bottom_right) {
-        return referencePointInCorner(point, geometry.PointF.init(normalized.maxX() - bottom_right, normalized.maxY() - bottom_right), bottom_right);
-    }
-    if (point.x < normalized.x + bottom_left and point.y >= normalized.maxY() - bottom_left) {
-        return referencePointInCorner(point, geometry.PointF.init(normalized.x + bottom_left, normalized.maxY() - bottom_left), bottom_left);
-    }
-    return true;
-}
+const referencePointInRoundedRect = drawing_model.pointInRoundedRect;
+const referenceScaleRadius = drawing_model.scaleRadius;
+const referenceTransformScale = drawing_model.transformScale;
 
 /// True when every corner is square — the gate for the legacy binary
 /// pixel-center rasterization, which keeps radius-0 rects on integer
@@ -1572,7 +1587,8 @@ fn referenceRadiusIsZero(radius: Radius) bool {
 /// The distance is the classic rounded-rect field: with `q = |p - c| -
 /// (half_extent - r)` for the corner radius `r` of the quadrant `p`
 /// lies in, `d = length(max(q, 0)) + min(max(q.x, q.y), 0) - r`. It is
-/// exact for any per-corner radii, including square (r = 0) corners,
+/// exact for circular corners. The L4 field has the same zero contour as
+/// the squircle hit test and approximates Euclidean distance for AA,
 /// and along a straight segment it reduces to the plain axis distance
 /// (the selected radius cancels), so the field is continuous where
 /// quadrants with different radii meet. Cheap fully-inside/outside
@@ -1604,29 +1620,13 @@ fn referenceRoundedRectCoverage(point: geometry.PointF, rect: geometry.RectF, ra
     if (qx - corner_radius >= 0.5 or qy - corner_radius >= 0.5) return 0;
     const mx = @max(qx, 0);
     const my = @max(qy, 0);
-    const distance = @sqrt(mx * mx + my * my) + @min(@max(qx, qy), 0) - corner_radius;
+    const distance = radius.shape.norm(mx, my) + @min(@max(qx, qy), 0) - corner_radius;
     return std.math.clamp(0.5 - distance, 0, 1);
-}
-
-fn referencePointInCorner(point: geometry.PointF, center: geometry.PointF, radius: f32) bool {
-    if (radius <= 0) return false;
-    const dx = point.x - center.x;
-    const dy = point.y - center.y;
-    return dx * dx + dy * dy <= radius * radius;
-}
-
-fn referenceScaleRadius(radius: Radius, transform: Affine) Radius {
-    const scale = referenceTransformScale(transform);
-    return .{
-        .top_left = radius.top_left * scale,
-        .top_right = radius.top_right * scale,
-        .bottom_right = radius.bottom_right * scale,
-        .bottom_left = radius.bottom_left * scale,
-    };
 }
 
 fn referenceInsetRadius(radius: Radius, inset: f32) Radius {
     return .{
+        .shape = radius.shape,
         .top_left = @max(0, radius.top_left - inset),
         .top_right = @max(0, radius.top_right - inset),
         .bottom_right = @max(0, radius.bottom_right - inset),
@@ -1636,17 +1636,12 @@ fn referenceInsetRadius(radius: Radius, inset: f32) Radius {
 
 fn referenceOutsetRadius(radius: Radius, outset: f32) Radius {
     return .{
+        .shape = radius.shape,
         .top_left = @max(0, radius.top_left + outset),
         .top_right = @max(0, radius.top_right + outset),
         .bottom_right = @max(0, radius.bottom_right + outset),
         .bottom_left = @max(0, radius.bottom_left + outset),
     };
-}
-
-fn referenceTransformScale(transform: Affine) f32 {
-    const x_scale = @sqrt(transform.a * transform.a + transform.b * transform.b);
-    const y_scale = @sqrt(transform.c * transform.c + transform.d * transform.d);
-    return @max(0.0001, @max(x_scale, y_scale));
 }
 
 fn referenceFloor(value: f32) i32 {

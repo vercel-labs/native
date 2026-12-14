@@ -142,7 +142,10 @@ pub fn effects(planner: anytype, list: anytype, policy: Policy) @import("root.zi
     planner.reset();
     var count: usize = 0;
     for (list.commands) |command| switch (command) {
-        .shadow, .blur => count += 1,
+        .shadow, .blur => {
+            if (command.usesSquircle()) return planner.build(list);
+            count += 1;
+        },
         else => {},
     };
     const request = alloc(bytes(16, count, 80));

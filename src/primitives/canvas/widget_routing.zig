@@ -42,10 +42,12 @@ const max_widget_depth: usize = 32;
 pub const HitTestPolicy = enum {
     interactive,
     hover_msgs,
+    file_drop,
 
     fn admits(comptime self: HitTestPolicy, widget: Widget) bool {
         return switch (self) {
             .interactive => widget_access.isHitTarget(widget),
+            .file_drop => widget_access.isDropTarget(widget),
             .hover_msgs => widget_access.isHoverMsgHitTarget(widget),
         };
     }
@@ -56,7 +58,8 @@ pub fn hitTestWidgetLayout(layout: anytype, point: geometry.PointF, tokens: Desi
 }
 
 pub fn hitTestWidgetLayoutWithPolicy(layout: anytype, point: geometry.PointF, tokens: DesignTokens, comptime policy: HitTestPolicy) ?WidgetHit {
-    if (tokens.widget_routing_policy orelse portable.owner(layout)) |owner| {
+    const routing = if (policy == .file_drop or tokens.corner_shape != null) null else tokens.widget_routing_policy orelse portable.owner(layout);
+    if (routing) |owner| {
         const result = portable.query(layout, owner, if (policy == .interactive) 0 else 1, 0, null, null, point, tokens, 0, {});
         return hitFromPortableResult(layout, result.target);
     }
@@ -97,7 +100,9 @@ fn hitTestWidgetLayoutNode(layout: anytype, node_index: usize, point: geometry.P
     if (node.widget.semantics.hidden) return null;
 
     const local_point = widgetLocalHitPoint(node.widget, point) orelse return null;
-    if (widget_tree.widgetClipsContent(node.widget) and !node.frame.normalized().containsPoint(local_point)) return null;
+    const inside = node.frame.normalized().containsPoint(local_point) and
+        (tokens.corner_shape == null or insideCorner(layout, node_index, local_point, tokens));
+    if (widget_tree.widgetClipsContent(node.widget) and !inside) return null;
     // Concealed disclosure content is inert: a closed — or still
     // revealing — accordion hit-tests as ONE leaf (its trigger band),
     // so a press inside a partially revealed region cannot reach
@@ -106,12 +111,29 @@ fn hitTestWidgetLayoutNode(layout: anytype, node_index: usize, point: geometry.P
     // shadows the widgets that actually occupy that space.
     const content_interactive = !widget_tree.widgetKindDisclosureAnimated(node.widget.kind) or widget_tree.disclosureSettledOpen(layout, node_index);
     if (content_interactive) {
-        if (hitTestWidgetLayoutChildren(layout, node_index, local_point, tokens, policy)) |hit| return hit;
+        if (hitTestWidgetLayoutChildren(layout, node_index, local_point, tokens, policy)) |hit| {
+            // A decorative child can delegate its press back to this widget.
+            // Independent controls in unclipped content still own their hits.
+            if (policy != .file_drop and tokens.corner_shape != null and !inside and
+                node.frame.normalized().containsPoint(local_point) and widget_access.widgetClaimsPress(node.widget) and
+                widgetPressTargetIndexFromNode(layout, hit.index) == node_index) return null;
+            return hit;
+        }
     }
 
     if (!policy.admits(node.widget)) return null;
-    if (!node.frame.normalized().containsPoint(local_point)) return null;
+    if (!inside) return null;
     return widgetHitFromNode(node, node_index);
+}
+
+fn insideCorner(layout: anytype, index: usize, point: geometry.PointF, tokens: DesignTokens) bool {
+    const render = @import("widget_render.zig");
+    const node = layout.nodes[index];
+    var widget = node.widget;
+    widget.frame = node.frame;
+    widget.group_segment = render.referencePaintWalkSegment(layout, index, tokens);
+    const radius = render.widgetCornerRadius(widget, tokens);
+    return drawing_model.pointInRoundedRect(point, node.frame, radius);
 }
 
 fn widgetLocalHitPoint(widget: Widget, point: geometry.PointF) ?geometry.PointF {
@@ -281,7 +303,8 @@ fn isWidgetFrameVisibleInWidgetAncestors(layout: anytype, node_index: usize) boo
 }
 
 pub fn routeWidgetPointerEvent(layout: anytype, event: WidgetPointerEvent, tokens: DesignTokens, output: []WidgetEventRouteEntry) Error!WidgetEventRoute {
-    if (tokens.widget_routing_policy orelse portable.owner(layout)) |owner| {
+    const routing = if (tokens.corner_shape != null) null else tokens.widget_routing_policy orelse portable.owner(layout);
+    if (routing) |owner| {
         const phase: u8 = switch (event.phase) {
             .hover => 0,
             .down => 1,
@@ -298,9 +321,17 @@ pub fn routeWidgetPointerEvent(layout: anytype, event: WidgetPointerEvent, token
         break :blk capturedWidgetPointerTarget(layout, event) orelse return .{ .entries = output[0..0] };
     } else hitTestWidgetLayout(layout, event.point, tokens) orelse return .{ .entries = output[0..0] };
     const entries = try routeWidgetEventPath(layout, target.index, output);
+    var press = widgetPressTargetForHit(layout, target);
+    if (tokens.corner_shape != null and event.phase == .up and event.captured_id != null and press != null) {
+        // Capture delivers the release for cleanup. Only activate if the
+        // visible hit still delegates to the same control.
+        const hit = hitTestWidgetLayout(layout, event.point, tokens);
+        const released = if (hit) |raw| widgetPressTargetForHit(layout, raw) else null;
+        if (released == null or released.?.index != press.?.index) press = null;
+    }
     return .{
         .target = target,
-        .press_target = widgetPressTargetForHit(layout, target),
+        .press_target = press,
         .entries = entries,
     };
 }
@@ -344,7 +375,12 @@ pub fn routeWidgetKeyboardEvent(layout: anytype, event: WidgetKeyboardEvent, out
     return .{ .target = target, .entries = entries };
 }
 
-pub fn routeWidgetFileDropEvent(layout: anytype, event: WidgetFileDropEvent, output: []WidgetEventRouteEntry) Error!WidgetEventRoute {
+pub fn routeWidgetFileDropEvent(layout: anytype, event: WidgetFileDropEvent, tokens: DesignTokens, output: []WidgetEventRouteEntry) Error!WidgetEventRoute {
+    if (tokens.corner_shape != null) {
+        if (event.paths.len == 0) return .{ .entries = output[0..0] };
+        const target = hitTestWidgetLayoutWithPolicy(layout, event.point, tokens, .file_drop) orelse return .{ .entries = output[0..0] };
+        return .{ .target = target, .entries = try routeWidgetEventPath(layout, target.index, output) };
+    }
     if (portable.owner(layout)) |owner| {
         const result = portable.query(layout, owner, 8, @intFromBool(event.paths.len != 0), null, null, event.point, .{}, output.len, {});
         const entries = try result.copy(layout, output);

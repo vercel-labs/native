@@ -1,4 +1,5 @@
 #include "gpu_surface_renderer.h"
+#include "../squircle.h"
 
 #include <d2d1.h>
 #include <dwrite_3.h>
@@ -16,13 +17,14 @@
 
 namespace {
 
-/* Compact binary gpu-surface packet decoding (wire format v5).
+/* Compact binary gpu-surface packet decoding (wire format v6).
  *
  * This independent decoder deliberately repeats the encoder's tags and
  * bounds rather than sharing packed structs across the Zig/C++ ABI. A
  * version or layout disagreement is a refused present, which makes the
  * runtime resynchronize/fall back instead of drawing corrupt content. */
-constexpr uint8_t kPacketVersion = 5;
+// v6: command kind bits 7 and 6 signal squircle radii and clip masks.
+constexpr uint8_t kPacketVersion = 6;
 constexpr size_t kRetainedCommandCap = 2048;
 constexpr size_t kDirtyRectCap = kWindowsGpuDirtyRectCap;
 constexpr uint32_t kMaxSurfacePixels = 8192;
@@ -94,6 +96,7 @@ struct Radius {
     float top_right = 0;
     float bottom_right = 0;
     float bottom_left = 0;
+    bool squircle = false;
 };
 
 struct Color {
@@ -401,6 +404,7 @@ struct Command {
     uint64_t id = 0;
     bool has_clip = false;
     Rect clip = {};
+    std::vector<std::pair<Rect, Radius>> masks;
     bool has_transform = false;
     Affine transform = {};
     Shape shape;
@@ -619,7 +623,11 @@ enum : uint8_t {
 };
 
 static bool readCommand(Reader &reader, Command *command) {
-    command->kind = reader.u8();
+    const uint8_t tag = reader.u8();
+    command->kind = tag & 0x3f;
+    const bool squircle = (tag & 0x80) != 0;
+    if (squircle && command->kind != 2 && command->kind != 3 && command->kind != 4 &&
+        command->kind != 5 && command->kind != 10 && command->kind != 12) return false;
     const uint8_t flags = reader.u8();
     command->bounds = readRect(reader);
     command->opacity = reader.f32();
@@ -634,6 +642,16 @@ static bool readCommand(Reader &reader, Command *command) {
         command->has_clip = true;
         command->clip = readRect(reader);
     }
+    if (tag & 0x40) {
+        const uint8_t count = reader.u8();
+        if (!count || count > 32) return false;
+        for (unsigned i = 0; i < count; ++i) {
+            Rect rect = readRect(reader);
+            Radius radius = readRadius(reader);
+            radius.squircle = true;
+            command->masks.emplace_back(rect, radius);
+        }
+    }
     if (flags & kCommandFlagTransform) {
         command->has_transform = true;
         command->transform = {reader.f32(), reader.f32(), reader.f32(), reader.f32(), reader.f32(), reader.f32()};
@@ -644,6 +662,10 @@ static bool readCommand(Reader &reader, Command *command) {
     if ((flags & kCommandFlagText) && !readText(reader, &command->text)) return false;
     if ((flags & kCommandFlagEffect) && !readEffect(reader, &command->effect)) return false;
     if (reader.failed()) return false;
+
+    command->shape.radius.squircle = squircle;
+    command->image.radius.squircle = squircle;
+    command->effect.radius.squircle = squircle;
 
     /* Treat the packet as an untrusted ABI boundary even though today's
      * producer lives in the same process. Every command kind has one
@@ -1027,30 +1049,46 @@ static bool makeRoundedGeometry(ID2D1Factory *factory, Rect input, Radius input_
     const float x1 = rect.x + rect.width;
     const float y1 = rect.y + rect.height;
     sink->BeginFigure(D2D1::Point2F(x0 + tl, y0), D2D1_FIGURE_BEGIN_FILLED);
-    sink->AddLine(D2D1::Point2F(x1 - tr, y0));
-    if (tr > 0) sink->AddBezier(D2D1::BezierSegment(
-        D2D1::Point2F(x1 - tr + tr * kBezierCircle, y0),
-        D2D1::Point2F(x1, y0 + tr - tr * kBezierCircle),
-        D2D1::Point2F(x1, y0 + tr)));
-    else sink->AddLine(D2D1::Point2F(x1, y0));
-    sink->AddLine(D2D1::Point2F(x1, y1 - br));
-    if (br > 0) sink->AddBezier(D2D1::BezierSegment(
-        D2D1::Point2F(x1, y1 - br + br * kBezierCircle),
-        D2D1::Point2F(x1 - br + br * kBezierCircle, y1),
-        D2D1::Point2F(x1 - br, y1)));
-    else sink->AddLine(D2D1::Point2F(x1, y1));
-    sink->AddLine(D2D1::Point2F(x0 + bl, y1));
-    if (bl > 0) sink->AddBezier(D2D1::BezierSegment(
-        D2D1::Point2F(x0 + bl - bl * kBezierCircle, y1),
-        D2D1::Point2F(x0, y1 - bl + bl * kBezierCircle),
-        D2D1::Point2F(x0, y1 - bl)));
-    else sink->AddLine(D2D1::Point2F(x0, y1));
-    sink->AddLine(D2D1::Point2F(x0, y0 + tl));
-    if (tl > 0) sink->AddBezier(D2D1::BezierSegment(
-        D2D1::Point2F(x0, y0 + tl - tl * kBezierCircle),
-        D2D1::Point2F(x0 + tl - tl * kBezierCircle, y0),
-        D2D1::Point2F(x0 + tl, y0)));
-    else sink->AddLine(D2D1::Point2F(x0, y0));
+    if (input_radius.squircle) {
+        auto corner = [sink](float x, float y, float u, float v) {
+            NativeCornerPoint p[7];
+            nativeSquircleCorner(p, x, y, u, v);
+            auto point = [&p](int i) { return D2D1::Point2F(static_cast<float>(p[i].x), static_cast<float>(p[i].y)); };
+            sink->AddLine(point(0));
+            if (u == 0 && v == 0) return;
+            sink->AddBezier(D2D1::BezierSegment(point(1), point(2), point(3)));
+            sink->AddBezier(D2D1::BezierSegment(point(4), point(5), point(6)));
+        };
+        corner(x1-tr, y0+tr, 0, -tr);
+        corner(x1-br, y1-br, br, 0);
+        corner(x0+bl, y1-bl, 0, bl);
+        corner(x0+tl, y0+tl, -tl, 0);
+    } else {
+        sink->AddLine(D2D1::Point2F(x1 - tr, y0));
+        if (tr > 0) sink->AddBezier(D2D1::BezierSegment(
+            D2D1::Point2F(x1 - tr + tr * kBezierCircle, y0),
+            D2D1::Point2F(x1, y0 + tr - tr * kBezierCircle),
+            D2D1::Point2F(x1, y0 + tr)));
+        else sink->AddLine(D2D1::Point2F(x1, y0));
+        sink->AddLine(D2D1::Point2F(x1, y1 - br));
+        if (br > 0) sink->AddBezier(D2D1::BezierSegment(
+            D2D1::Point2F(x1, y1 - br + br * kBezierCircle),
+            D2D1::Point2F(x1 - br + br * kBezierCircle, y1),
+            D2D1::Point2F(x1 - br, y1)));
+        else sink->AddLine(D2D1::Point2F(x1, y1));
+        sink->AddLine(D2D1::Point2F(x0 + bl, y1));
+        if (bl > 0) sink->AddBezier(D2D1::BezierSegment(
+            D2D1::Point2F(x0 + bl - bl * kBezierCircle, y1),
+            D2D1::Point2F(x0, y1 - bl + bl * kBezierCircle),
+            D2D1::Point2F(x0, y1 - bl)));
+        else sink->AddLine(D2D1::Point2F(x0, y1));
+        sink->AddLine(D2D1::Point2F(x0, y0 + tl));
+        if (tl > 0) sink->AddBezier(D2D1::BezierSegment(
+            D2D1::Point2F(x0, y0 + tl - tl * kBezierCircle),
+            D2D1::Point2F(x0 + tl - tl * kBezierCircle, y0),
+            D2D1::Point2F(x0 + tl, y0)));
+        else sink->AddLine(D2D1::Point2F(x0, y0));
+    }
     sink->EndFigure(D2D1_FIGURE_END_CLOSED);
     result = sink->Close();
     releaseCom(sink);
@@ -1813,15 +1851,42 @@ private:
 
         resume();
         if (SUCCEEDED(result) && blurred) {
+            if (!pushMasks(command)) {
+                releaseCom(sample_brush);
+                releaseCom(blurred);
+                releaseCom(temporary);
+                return false;
+            }
             backing_target_->PushAxisAlignedClip(d2dRect(target), D2D1_ANTIALIAS_MODE_ALIASED);
             backing_target_->DrawBitmap(blurred, d2dRect(target), opacity,
                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, nullptr);
             backing_target_->PopAxisAlignedClip();
+            for (size_t i = 0; i < command.masks.size(); ++i) backing_target_->PopLayer();
         }
         releaseCom(sample_brush);
         releaseCom(blurred);
         releaseCom(temporary);
         return SUCCEEDED(result);
+    }
+
+    bool pushMasks(const Command &command) {
+        size_t pushed = 0;
+        for (const auto &clip : command.masks) {
+            ID2D1PathGeometry *mask = nullptr;
+            ID2D1Layer *layer = nullptr;
+            if (!makeRoundedGeometry(renderer_->d2dFactory(), clip.first, clip.second, &mask) ||
+                FAILED(backing_target_->CreateLayer(nullptr, &layer))) {
+                releaseCom(mask);
+                releaseCom(layer);
+                for (size_t i = 0; i < pushed; ++i) backing_target_->PopLayer();
+                return false;
+            }
+            backing_target_->PushLayer(D2D1::LayerParameters(d2dRect(clip.first), mask), layer);
+            ++pushed;
+            releaseCom(mask);
+            releaseCom(layer);
+        }
+        return true;
     }
 
     bool drawCommandList(const std::vector<const Command *> &commands, const Rect *outer_clip) {
@@ -1848,6 +1913,7 @@ private:
     bool drawCommand(const Command &command, const Rect *outer_clip) {
         if (outer_clip && !intersects(command.bounds, *outer_clip)) return true;
         backing_target_->SetTransform(D2D1::Matrix3x2F::Identity());
+        if (!pushMasks(command)) return false;
         if (outer_clip) backing_target_->PushAxisAlignedClip(d2dRect(*outer_clip), D2D1_ANTIALIAS_MODE_ALIASED);
         if (command.has_clip) backing_target_->PushAxisAlignedClip(d2dRect(command.clip), D2D1_ANTIALIAS_MODE_ALIASED);
         if (command.has_transform) {
@@ -1878,6 +1944,7 @@ private:
         backing_target_->SetTransform(D2D1::Matrix3x2F::Identity());
         if (command.has_clip) backing_target_->PopAxisAlignedClip();
         if (outer_clip) backing_target_->PopAxisAlignedClip();
+        for (size_t i = 0; i < command.masks.size(); ++i) backing_target_->PopLayer();
         return ok;
     }
 

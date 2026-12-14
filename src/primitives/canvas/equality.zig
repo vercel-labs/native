@@ -283,7 +283,7 @@ pub fn radiiEqual(a: Radius, b: Radius) bool {
     return a.top_left == b.top_left and
         a.top_right == b.top_right and
         a.bottom_right == b.bottom_right and
-        a.bottom_left == b.bottom_left;
+        a.bottom_left == b.bottom_left and a.shape == b.shape;
 }
 
 pub fn affinesEqual(a: Affine, b: Affine) bool {

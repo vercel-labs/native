@@ -128,6 +128,34 @@ Pack selection is deliberately manifest/API vocabulary, not markup: a document d
 
 To detect rendering changes, render a reference screen in a test and pin its pixel signature. Use the same renderer, fonts, scale, and environment for each run. The SDK uses reference signatures for both built-in packs. Review light and dark captures before updating a signature; the test covers the rendered screen, rather than every possible component state.
 
+## Corner shapes
+
+Both packs paint circular corners by default. Set `corner_shape` to `squircle` for fuller corners on native widgets. Each corner follows a superellipse with exponent 4. The straight edges and layout bounds stay in place. This setting has no effect on CSS inside a WebView.
+
+```ts
+import { type ThemeDesignTokenOverrides } from "@native-sdk/core/theme";
+
+export function tokenOverrides(model: Model): ThemeDesignTokenOverrides {
+  return {
+    corner_shape: "squircle",
+    radius: { lg: 12 },
+    controls: { card: { radius: 18 } },
+  };
+}
+```
+
+```zig
+const tokens = canvas.DesignTokens.themeWithOverrides(.{}, .{
+    .corner_shape = .squircle,
+    .radius = .{ .lg = 12 },
+    .controls = .{ .card = .{ .radius = 18 } },
+});
+```
+
+The card uses an 18px corner. A local `radius="sm"` still selects the small radius and `radius="none"` keeps corners square. The shape applies to rounded fills, borders, shadows and image masks. In squircle mode, content clips follow the same curve.
+
+Omit `corner_shape` to keep the original rectangular hit areas. Set `corner_shape: "circular"` to keep the same appearance and make hover and presses follow the circular outline. With `corner_shape: "squircle"`, the fuller corners also respond to the pointer. For a button with a 36-point radius, a pointer 8 points from the top and left edges hovers the squircle but misses the circular outline.
+
 ## The overrides layer
 
 `DesignTokenOverrides` applies a sparse set of optional fields over a base theme. Null fields keep the base value:

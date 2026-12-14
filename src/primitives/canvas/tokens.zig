@@ -1851,6 +1851,7 @@ pub const DesignTokenOverrides = struct {
     colors: ColorTokenOverrides = .{},
     typography: TypographyTokenOverrides = .{},
     spacing: SpacingTokenOverrides = .{},
+    corner_shape: ?canvas.CornerShape = null,
     radius: RadiusTokenOverrides = .{},
     stroke: StrokeTokenOverrides = .{},
     states: StateTokenOverrides = .{},
@@ -1873,6 +1874,9 @@ pub const DesignTokens = struct {
     colors: ColorTokens = ColorTokens.light(),
     typography: TypographyTokens = .{},
     spacing: SpacingTokens = .{},
+    /// Omitted keeps circular painting and legacy rectangular hit areas.
+    /// An explicit shape also defines the pointer boundary.
+    corner_shape: ?canvas.CornerShape = null,
     radius: RadiusTokens = .{},
     stroke: StrokeTokens = .{},
     states: StateTokens = .{},
@@ -1983,6 +1987,7 @@ pub const DesignTokens = struct {
         next.colors = overrides.colors.apply(next.colors);
         next.typography = overrides.typography.apply(next.typography);
         next.spacing = overrides.spacing.apply(next.spacing);
+        next.corner_shape = overrides.corner_shape orelse self.corner_shape;
         next.radius = overrides.radius.apply(next.radius);
         next.stroke = overrides.stroke.apply(next.stroke);
         next.states = overrides.states.apply(next.states);

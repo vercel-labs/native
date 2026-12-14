@@ -132,6 +132,7 @@ pub const default_text_layout_cache_retention_frames: u64 = 120;
 // Canvas drawing primitives live in `drawing.zig`; root keeps the public API stable.
 pub const Color = drawing_model.Color;
 pub const Affine = drawing_model.Affine;
+pub const CornerShape = drawing_model.CornerShape;
 pub const Radius = drawing_model.Radius;
 pub const GradientStop = drawing_model.GradientStop;
 pub const LinearGradient = drawing_model.LinearGradient;

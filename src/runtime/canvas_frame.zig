@@ -1808,7 +1808,7 @@ fn gatherCanvasPacketCurrentCommands(canvas_frame: canvas.CanvasFrame) ?[]const 
 fn gatherCanvasPacketCurrentCommandsFromPlan(render_commands: []const canvas.RenderCommand, surface_size: geometry.SizeF, render_bounds: ?geometry.RectF, policy: ?canvas.GpuPacketPreparationPolicy.Policy) ?[]const CanvasPacketCurrentCommand {
     const full_bounds = canvasFullRepaintBoundsWithPolicy(surface_size, render_bounds, policy) orelse return null;
     const scratch = canvas_frame_scratch.get();
-    if (policy) |owner| {
+    if (if (canvas.RenderCommand.needsNativeCorners(render_commands)) null else policy) |owner| {
         const count = canvas.GpuPacketPreparationPolicy.gatherMaterialized(render_commands, full_bounds, &scratch.packet_current, &scratch.packet_commands, owner) orelse return null;
         return scratch.packet_current[0..count];
     }

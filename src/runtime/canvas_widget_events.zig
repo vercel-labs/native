@@ -300,7 +300,7 @@ pub fn RuntimeCanvasWidgetEvents(comptime Runtime: type) type {
                 .point = point,
                 .paths = drop.paths,
             };
-            const route = try self.views[index].widgetLayoutTree().routeFileDropEvent(widget_drop, output);
+            const route = try self.views[index].widgetLayoutTree().routeFileDropEventWithTokens(widget_drop, self.views[index].widget_tokens, output);
             if (route.target == null) return null;
             return .{
                 .window_id = drop.window_id,
@@ -3036,23 +3036,26 @@ pub fn RuntimeCanvasWidgetEvents(comptime Runtime: type) type {
             // press); the release may land anywhere within the claiming
             // widget's bounds or the raw target's own bounds.
             const press = pointer_event.press_target orelse return;
+            // Shape-aware routing already validated the transformed hit, including
+            // captured releases. The stored bounds are in layout coordinates.
+            const shaped = self.views[index].widget_tokens.corner_shape != null;
             if (self.views[index].canvas_widget_surface_scope_policy != null) {
                 const pressed_id = if (pointer_event.pointer.captured_id != 0) pointer_event.pointer.captured_id else self.views[index].canvas_widget_pressed_id;
                 const facts: u8 = @as(u8, @intFromBool(pressed_id == target.id)) |
                     (@as(u8, @intFromBool(press.id != target.id)) << 1) |
-                    (@as(u8, @intFromBool(press.bounds.normalized().containsPoint(pointer_event.pointer.point))) << 2) |
+                    (@as(u8, @intFromBool(shaped or press.bounds.normalized().containsPoint(pointer_event.pointer.point))) << 2) |
                     (@as(u8, @intFromBool(target.bounds.normalized().containsPoint(pointer_event.pointer.point))) << 3);
                 if (!compiledCanvasCommandActivation(&self.views[index], 1, @intFromEnum(pointer_event.pointer.phase), 0, facts, press.kind).?) return;
             } else switch (pointer_event.pointer.phase) {
                 .down => {
                     if (!canvasWidgetCommandFiresOnPointerDown(press.kind)) return;
-                    if (!canvasWidgetPressReleaseInBounds(press, target, pointer_event.pointer.point)) return;
+                    if (!shaped and !canvasWidgetPressReleaseInBounds(press, target, pointer_event.pointer.point)) return;
                 },
                 .up => {
                     if (canvasWidgetCommandFiresOnPointerDown(press.kind)) return;
                     const pressed_id = if (pointer_event.pointer.captured_id != 0) pointer_event.pointer.captured_id else self.views[index].canvas_widget_pressed_id;
                     if (pressed_id != target.id) return;
-                    if (!canvasWidgetPressReleaseInBounds(press, target, pointer_event.pointer.point)) return;
+                    if (!shaped and !canvasWidgetPressReleaseInBounds(press, target, pointer_event.pointer.point)) return;
                 },
                 .hover, .move, .cancel, .wheel => return,
             }

@@ -1,3 +1,4 @@
+const std = @import("std");
 const geometry = @import("geometry");
 
 const ObjectId = u64;
@@ -90,11 +91,31 @@ pub const Affine = struct {
     }
 };
 
+pub const CornerShape = enum(u8) {
+    circular,
+    squircle,
+
+    /// L4 has the same axis intercepts as L2, with fuller corners.
+    pub fn norm(self: CornerShape, x: f32, y: f32) f32 {
+        const xx = x * x;
+        const yy = y * y;
+        return switch (self) {
+            .circular => @sqrt(xx + yy),
+            .squircle => @sqrt(@sqrt(xx * xx + yy * yy)),
+        };
+    }
+};
+
 pub const Radius = struct {
+    shape: CornerShape = .circular,
     top_left: f32 = 0,
     top_right: f32 = 0,
     bottom_right: f32 = 0,
     bottom_left: f32 = 0,
+
+    pub fn hasCorners(self: Radius) bool {
+        return @max(self.top_left, self.top_right, self.bottom_left, self.bottom_right) > 0;
+    }
 
     pub fn all(value: f32) Radius {
         return .{
@@ -105,6 +126,54 @@ pub const Radius = struct {
         };
     }
 };
+
+pub fn pointInRoundedRect(point: geometry.PointF, rect: geometry.RectF, radius: Radius) bool {
+    const normalized = rect.normalized();
+    if (!normalized.containsPoint(point)) return false;
+    const max_radius = @min(normalized.width, normalized.height) * 0.5;
+    const top_left = std.math.clamp(@max(0, radius.top_left), 0, max_radius);
+    const top_right = std.math.clamp(@max(0, radius.top_right), 0, max_radius);
+    const bottom_right = std.math.clamp(@max(0, radius.bottom_right), 0, max_radius);
+    const bottom_left = std.math.clamp(@max(0, radius.bottom_left), 0, max_radius);
+
+    if (point.x < normalized.x + top_left and point.y < normalized.y + top_left) {
+        return pointInCorner(point, geometry.PointF.init(normalized.x + top_left, normalized.y + top_left), top_left, radius.shape);
+    }
+    if (point.x >= normalized.maxX() - top_right and point.y < normalized.y + top_right) {
+        return pointInCorner(point, geometry.PointF.init(normalized.maxX() - top_right, normalized.y + top_right), top_right, radius.shape);
+    }
+    if (point.x >= normalized.maxX() - bottom_right and point.y >= normalized.maxY() - bottom_right) {
+        return pointInCorner(point, geometry.PointF.init(normalized.maxX() - bottom_right, normalized.maxY() - bottom_right), bottom_right, radius.shape);
+    }
+    if (point.x < normalized.x + bottom_left and point.y >= normalized.maxY() - bottom_left) {
+        return pointInCorner(point, geometry.PointF.init(normalized.x + bottom_left, normalized.maxY() - bottom_left), bottom_left, radius.shape);
+    }
+    return true;
+}
+
+fn pointInCorner(point: geometry.PointF, center: geometry.PointF, radius: f32, shape: CornerShape) bool {
+    if (radius <= 0) return false;
+    const dx = point.x - center.x;
+    const dy = point.y - center.y;
+    return if (shape == .squircle) shape.norm(dx, dy) <= radius else dx * dx + dy * dy <= radius * radius;
+}
+
+pub fn scaleRadius(radius: Radius, transform: Affine) Radius {
+    const scale = transformScale(transform);
+    return .{
+        .shape = radius.shape,
+        .top_left = radius.top_left * scale,
+        .top_right = radius.top_right * scale,
+        .bottom_right = radius.bottom_right * scale,
+        .bottom_left = radius.bottom_left * scale,
+    };
+}
+
+pub fn transformScale(transform: Affine) f32 {
+    const x_scale = @sqrt(transform.a * transform.a + transform.b * transform.b);
+    const y_scale = @sqrt(transform.c * transform.c + transform.d * transform.d);
+    return @max(0.0001, @max(x_scale, y_scale));
+}
 
 pub const GradientStop = struct {
     offset: f32,

@@ -256,7 +256,7 @@ pub fn emitIconButtonWidget(builder: *Builder, widget: Widget, tokens: DesignTok
 /// group read as ONE bar with one corner language instead of three
 /// chips pressed together. Detached members are exactly those chips:
 /// each keeps all four corners.
-fn buttonGroupSegmentRadius(widget: Widget, visual: ControlVisualTokens, tokens: DesignTokens) Radius {
+pub fn buttonGroupSegmentRadius(widget: Widget, visual: ControlVisualTokens, tokens: DesignTokens) Radius {
     const radius = buttonControlRadius(widget, visual, tokens);
     if (tokens.control_geometry_policy != null) return control_geometry.segment(widget, tokens, radius, widget_render_style.buttonInDetachedGroup(widget, tokens));
     if (widget_render_style.buttonInDetachedGroup(widget, tokens)) return radius;
@@ -921,7 +921,7 @@ pub fn emitDataCellWidgetChrome(builder: *Builder, widget: Widget, tokens: Desig
 /// control radius makes the selected segment's corners bulge past the
 /// container's rounding. An explicit style or themed trigger radius
 /// still wins over the concentric default.
-fn segmentedTriggerRadius(widget: Widget, visual: ControlVisualTokens, tokens: DesignTokens) Radius {
+pub fn segmentedTriggerRadius(widget: Widget, visual: ControlVisualTokens, tokens: DesignTokens) Radius {
     if (widget.style.radius) |radius| return Radius.all(@max(0, radius));
     if (visual.radius) |radius| return Radius.all(@max(0, widgetSizedRadiusValue(widget, radius)));
     // Primary underline triggers are square text hit targets; rounding

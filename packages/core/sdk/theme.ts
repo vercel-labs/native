@@ -8,6 +8,7 @@ export type ThemeEasing = "linear" | "standard" | "emphasized" | "spring";
 export type ThemeScrollOverscroll = "none" | "rubber_band";
 export type ThemeTabsIndicatorKind = "pill" | "underline";
 export type ThemeButtonGroupKind = "segmented" | "detached";
+export type ThemeCornerShape = "circular" | "squircle";
 export type ThemeDensity = "compact" | "regular" | "spacious";
 
 export type ThemeColorTokenOverrides = {
@@ -263,5 +264,6 @@ export type ThemeDesignTokenOverrides = {
   readonly layer?: ThemeLayerTokenOverrides;
   readonly pixel_snap?: ThemePixelSnapTokenOverrides;
   readonly controls?: ThemeControlTokenOverrides;
+  readonly corner_shape?: ThemeCornerShape;
   readonly density?: ThemeDensity;
 }

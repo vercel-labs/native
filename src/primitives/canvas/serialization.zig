@@ -359,6 +359,20 @@ fn writeCanvasGpuCommandJson(command: CanvasGpuCommand, writer: anytype) !void {
     try writeCanvasGpuEffectJson(command.effect, writer);
     try writer.writeAll(",\"clip\":");
     try writeOptionalRectJson(command.clip, writer);
+    if (command.mask != null) {
+        try writer.writeAll(",\"masks\":[");
+        var current = command.mask;
+        while (current) |record| : (current = record.mask) {
+            const clip = record.command.push_clip;
+            try writer.writeAll("{\"rect\":");
+            try writeRectJson(clip.rect, writer);
+            try writer.writeAll(",\"radius\":");
+            try writeRadiusJson(clip.radius, writer);
+            try writer.writeByte('}');
+            if (record.mask != null) try writer.writeByte(',');
+        }
+        try writer.writeByte(']');
+    }
     try writer.print(",\"opacity\":{d},\"transform\":", .{command.opacity});
     try writeAffineJson(command.transform, writer);
     try writer.writeAll(",\"usesPathGeometry\":");
@@ -461,8 +475,7 @@ fn writeCanvasGpuImageJson(image: ?CanvasGpuImage, writer: anytype) !void {
 }
 
 fn radiusIsSet(radius: Radius) bool {
-    return radius.top_left > 0 or radius.top_right > 0 or
-        radius.bottom_right > 0 or radius.bottom_left > 0;
+    return radius.hasCorners();
 }
 
 fn writeCanvasGpuTextJson(text: ?CanvasGpuText, writer: anytype) !void {
@@ -575,6 +588,20 @@ fn writeRenderCommandJson(command: RenderCommand, index: usize, writer: anytype)
     try writeOptionalObjectIdJson(command.id, writer);
     try writer.print(",\"opacity\":{d},\"clip\":", .{command.opacity});
     try writeOptionalRectJson(command.clip, writer);
+    if (command.mask != null) {
+        try writer.writeAll(",\"masks\":[");
+        var current = command.mask;
+        while (current) |record| : (current = record.mask) {
+            const clip = record.command.push_clip;
+            try writer.writeAll("{\"rect\":");
+            try writeRectJson(clip.rect, writer);
+            try writer.writeAll(",\"radius\":");
+            try writeRadiusJson(clip.radius, writer);
+            try writer.writeByte('}');
+            if (record.mask != null) try writer.writeByte(',');
+        }
+        try writer.writeByte(']');
+    }
     try writer.writeAll(",\"transform\":");
     try writeAffineJson(command.transform, writer);
     try writer.writeAll(",\"localBounds\":");
@@ -907,7 +934,9 @@ fn writeColorJson(color: Color, writer: anytype) !void {
 }
 
 fn writeRadiusJson(radius: Radius, writer: anytype) !void {
-    try writer.print("[{d},{d},{d},{d}]", .{ radius.top_left, radius.top_right, radius.bottom_right, radius.bottom_left });
+    try writer.print("[{d},{d},{d},{d}", .{ radius.top_left, radius.top_right, radius.bottom_right, radius.bottom_left });
+    if (radius.shape == .squircle) try writer.writeAll(",\"squircle\"");
+    try writer.writeByte(']');
 }
 
 fn writeAffineJson(matrix: Affine, writer: anytype) !void {
@@ -982,7 +1011,7 @@ fn writeGlyphsJson(glyphs: []const Glyph, writer: anytype) !void {
 }
 
 // ---------------------------------------------------------------------------
-// Compact binary gpu-surface packet encoding (wire format v5).
+// Compact binary gpu-surface packet encoding (wire format v6).
 //
 // The version this comment names, the `binary_packet_version` constant
 // below, and both host decoders' spec comments (appkit_host.m and the
@@ -1021,6 +1050,10 @@ fn writeGlyphsJson(glyphs: []const Glyph, writer: anytype) !void {
 // font override, final pen x/baseline, and advance; synthesized elision
 // markers ride as positioned UTF-8 fragments.
 //
+// v6 (from v5): command kind bit 7 selects squircle radii. Bit 6 adds
+// a mask count (u8) and that many { rect f32[4], radius f32[4] } pairs
+// after the optional clip and before the transform, innermost first.
+//
 // Layout:
 //   "NSGP" u8[4] | version u8 | load_action u8 (1 load / 2 clear /
 //     3 patch) | flags u8 (bit0 scissor, bit1 dirty rect list) | reserved u8
@@ -1038,7 +1071,7 @@ fn writeGlyphsJson(glyphs: []const Glyph, writer: anytype) !void {
 //     | order_count u32 | order keys u64[]
 
 pub const binary_packet_magic = "NSGP";
-pub const binary_packet_version: u8 = 5;
+pub const binary_packet_version: u8 = 6;
 
 /// Most dirty rects a patch header carries: enough to keep far-apart
 /// small changes (a switch plus a status line) from fusing into a
@@ -1072,6 +1105,11 @@ pub fn canvasGpuCommandFingerprint(command: CanvasGpuCommand) u64 {
     h = hash.resourceHashEnum(h, @intFromEnum(command.cap));
     h = hash.resourceHashOptionalObjectId(h, command.id);
     h = hash.resourceHashOptionalRect(h, command.clip);
+    var current = command.mask;
+    while (current) |record| : (current = record.mask) {
+        const clip = record.command.push_clip;
+        h = hash.resourceHashRadius(hash.resourceHashRect(h, clip.rect), clip.radius);
+    }
     h = hash.resourceHashAffine(h, command.transform);
     switch (command.shape) {
         .none => h = hash.resourceHashU8(h, 0),
@@ -1282,7 +1320,15 @@ const binary_command_flag_effect: u8 = 0x80;
 /// section present exactly when its flag bit is set. The identity
 /// transform is elided (the flag doubles as "non-identity").
 fn writeCanvasGpuCommandBinary(command: CanvasGpuCommand, writer: anytype) !void {
-    try writer.writeByte(binaryCommandKindCode(command.kind));
+    // High bits extend the kind without changing circular command bytes.
+    const squircle = switch (command.shape) {
+        inline .rounded_rect, .stroke_rect => |v| v.radius.shape == .squircle,
+        else => if (command.image) |v| v.radius.shape == .squircle and radiusIsSet(v.radius) else command.effect == .shadow and command.effect.shadow.radius.shape == .squircle,
+    };
+    var kind = binaryCommandKindCode(command.kind);
+    if (squircle) kind |= 0x80;
+    if (command.mask != null) kind |= 0x40;
+    try writer.writeByte(kind);
     var flags: u8 = 0;
     if (command.id != null) flags |= binary_command_flag_id;
     if (command.clip != null) flags |= binary_command_flag_clip;
@@ -1305,6 +1351,18 @@ fn writeCanvasGpuCommandBinary(command: CanvasGpuCommand, writer: anytype) !void
     });
     if (command.id) |id| try writer.writeInt(u64, id, .little);
     if (command.clip) |clip| try writeBinaryRect(clip, writer);
+    if (command.mask != null) {
+        var count: u8 = 0;
+        var current = command.mask;
+        while (current) |record| : (current = record.mask) count += 1;
+        try writer.writeByte(count);
+        current = command.mask;
+        while (current) |record| : (current = record.mask) {
+            const clip = record.command.push_clip;
+            try writeBinaryRect(clip.rect, writer);
+            try writeBinaryRadius(clip.radius, writer);
+        }
+    }
     if (!identity_transform) try writeBinaryAffine(command.transform, writer);
     if (command.shape != .none) try writeBinaryShape(command.shape, writer);
     if (command.paint != .none) try writeBinaryPaint(command.paint, writer);

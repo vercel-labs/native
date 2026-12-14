@@ -174,6 +174,9 @@ fn activePaintWalk(layout: anytype) ?paint_walk_policy.Plan {
 threadlocal var tree_visible_bounds: ?geometry.RectF = null;
 
 pub fn emitWidgetTree(builder: *Builder, widget: Widget, tokens: DesignTokens) Error!void {
+    const previous_shape = builder.corner_shape;
+    builder.corner_shape = tokens.corner_shape orelse .circular;
+    defer builder.corner_shape = previous_shape;
     const saved_policy = builder.text_run_policy;
     builder.text_run_policy = tokens.text_run_policy;
     defer builder.text_run_policy = saved_policy;
@@ -188,6 +191,9 @@ pub fn emitWidgetLayout(builder: *Builder, layout: anytype, tokens: DesignTokens
 }
 
 pub fn emitWidgetLayoutWithState(builder: *Builder, layout: anytype, tokens: DesignTokens, state: WidgetRenderState) Error!void {
+    const previous_shape = builder.corner_shape;
+    builder.corner_shape = tokens.corner_shape orelse .circular;
+    defer builder.corner_shape = previous_shape;
     const saved_policy = builder.text_run_policy;
     builder.text_run_policy = tokens.text_run_policy;
     defer builder.text_run_policy = saved_policy;
@@ -1316,18 +1322,22 @@ fn pixelSnapTextPoint(tokens: DesignTokens, point: geometry.PointF) geometry.Poi
 }
 
 fn emitWidgetBackdropBlur(builder: *Builder, widget: Widget, tokens: DesignTokens) Error!void {
-    if (tokens.control_command_policy != null) {
+    if (tokens.control_command_policy != null and tokens.corner_shape != .squircle) {
         var plan = effect_plans.Plan.init(.backdrop, widget, tokens, null);
         plan.run();
         return executeEffectPlan(builder, plan);
     }
     const radius = widgetBackdropBlur(widget, tokens);
     if (radius <= 0 or widget.frame.normalized().isEmpty()) return;
+    // The backdrop precedes child clipping and belongs to the surface itself.
+    const corners = if (tokens.corner_shape == .squircle) widgetCornerRadius(widget, tokens) else Radius{};
+    if (corners.hasCorners()) try builder.pushClip(.{ .rect = widget.frame, .radius = corners });
     try builder.blur(.{
         .id = widgetPartId(widget.id, 12),
         .rect = widget.frame,
         .radius = radius,
     });
+    if (corners.hasCorners()) try builder.popClip();
 }
 
 pub fn widgetBackdropBlur(widget: Widget, tokens: DesignTokens) f32 {
@@ -1418,7 +1428,34 @@ fn widgetContentClip(widget: Widget, tokens: DesignTokens) Clip {
 }
 
 fn widgetContentClipRadius(widget: Widget, tokens: DesignTokens) Radius {
-    if (tokens.control_command_policy != null) {
+    if (!widget.layout.clip_content) return .{};
+    return if (tokens.corner_shape == .squircle) widgetCornerRadius(widget, tokens) else surfaceClipRadius(widget, tokens);
+}
+
+/// Resolve the painted frame for both content masks and pointer routing.
+/// Internal marks (checkbox, radio, slider thumb) keep their larger hit targets.
+pub fn widgetCornerRadius(widget: Widget, tokens: DesignTokens) Radius {
+    const style = widget_render_style;
+    var radius = switch (widget.kind) {
+        .button, .icon_button, .toggle_button, .toggle => widget_render_controls.buttonGroupSegmentRadius(widget, style.buttonControlVisualTokens(widget, tokens), tokens),
+        .input, .input_group, .text_field, .search_field, .textarea, .combobox => style.controlRadius(widget, style.textInputControlVisualTokens(widget, tokens), tokens.radius.md),
+        .select => style.controlRadius(widget, style.selectControlVisualTokensForWidget(widget, tokens), tokens.radius.md),
+        .menu_item, .list_item => style.controlRadius(widget, style.listItemControlVisualTokens(widget, tokens), if (widget.kind == .menu_item) tokens.radius.sm else tokens.radius.md),
+        .avatar, .badge => style.componentPillRadius(widget, style.componentControlVisualTokens(widget, tokens), widget.frame.height * 0.5),
+        .stack, .row, .column, .grid, .image, .media_surface => style.widgetRadius(widget, 0),
+        .accordion => controlRadius(widget, surfaceControlVisualTokens(widget, tokens), 0),
+        .tabs => style.controlRadius(widget, tokens.controls.tabs, tokens.radius.lg),
+        .segmented_control => widget_render_controls.segmentedTriggerRadius(widget, style.selectionControlVisualTokens(widget, tokens), tokens),
+        .progress => style.controlRadius(widget, style.selectionControlVisualTokens(widget, tokens), @min(tokens.radius.md, widget.frame.height * 0.5)),
+        .skeleton => style.controlRadius(widget, style.componentControlVisualTokens(widget, tokens), tokens.radius.md),
+        else => surfaceClipRadius(widget, tokens),
+    };
+    if (radius.hasCorners()) radius.shape = tokens.corner_shape orelse .circular;
+    return radius;
+}
+
+fn surfaceClipRadius(widget: Widget, tokens: DesignTokens) Radius {
+    if (tokens.control_command_policy != null and widget.layout.clip_content) {
         var plan = effect_plans.Plan.init(.clip, widget, tokens, null);
         plan.run();
         return switch (plan.clipSource()) {
@@ -1429,7 +1466,6 @@ fn widgetContentClipRadius(widget: Widget, tokens: DesignTokens) Radius {
             .medium => controlRadius(widget, surfaceControlVisualTokens(widget, tokens), tokens.radius.md),
         };
     }
-    if (!widget.layout.clip_content) return .{};
     return switch (widget.kind) {
         // The bubble clips at its own capsule arc so wide content (an
         // image child, a full-bleed row) shears along the chrome's
@@ -3022,6 +3058,7 @@ fn emitImageWidget(builder: *Builder, widget: Widget, tokens: DesignTokens) Erro
         .dst = widget.frame,
         .opacity = widget.image_opacity,
         .fit = widget.image_fit,
+        .radius = if (tokens.corner_shape == .squircle) widgetRadius(widget, 0) else .{},
         // Packet hosts expose filtering but no per-draw sampler-address
         // mode. Nearest sampling keeps an atlas crop from filtering
         // across its source boundary; whole-image draws stay linear.
@@ -4899,7 +4936,7 @@ fn emitCompiledImage(builder: *Builder, widget: Widget, tokens: DesignTokens) Er
     const program = leaves.Program.init(tokens, .image, 0, widget, leafFacts(widget));
     for (program.commands[0..program.count]) |command| switch (command.opcode) {
         .clip => try builder.pushClip(.{ .id = command.id, .rect = leaves.copiedFrame(tokens, widget.frame) }),
-        .image => try leafImage(builder, widget, tokens, command.id, .{}),
+        .image => try leafImage(builder, widget, tokens, command.id, if (tokens.corner_shape == .squircle) widgetRadius(widget, 0) else .{}),
         .unclip => try builder.popClip(),
         else => @panic("unsupported image drawing capability"),
     };

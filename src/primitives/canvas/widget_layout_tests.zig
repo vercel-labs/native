@@ -3100,3 +3100,90 @@ test "axis layout overflow is reported past the float-noise epsilon" {
     const overflow = widget_layout.axisLayoutOverflow(400, 446) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(f32, 46), overflow);
 }
+
+test "squircle file drops respect the target and clipping ancestors" {
+    const rect = geometry.RectF.init(0, 0, 40, 40);
+    var nodes = [_]WidgetLayoutNode{
+        .{ .depth = 0, .frame = rect, .widget = .{ .id = 1, .kind = .card, .layout = .{ .clip_content = true }, .style = .{ .radius = 20 } } },
+        .{ .depth = 1, .parent_index = 0, .frame = rect, .widget = .{ .id = 2, .kind = .button, .style = .{ .radius = 0 }, .semantics = .{ .actions = .{ .drop_files = true } } } },
+    };
+    const layout = WidgetLayoutTree{ .nodes = &nodes };
+    var buffer: [8]WidgetEventRouteEntry = undefined;
+    const tokens = DesignTokens{ .corner_shape = .squircle };
+    var event = WidgetFileDropEvent{ .point = .init(0.5, 0.5), .paths = &.{"demo.txt"} };
+    try std.testing.expect((try layout.routeFileDropEvent(event, &buffer)).target != null);
+    try std.testing.expect((try layout.routeFileDropEventWithTokens(event, tokens, &buffer)).target == null);
+    nodes[0].widget.layout.clip_content = false;
+    try std.testing.expect((try layout.routeFileDropEventWithTokens(event, tokens, &buffer)).target != null);
+    nodes[1].widget.style.radius = 20;
+    try std.testing.expect((try layout.routeFileDropEventWithTokens(event, tokens, &buffer)).target == null);
+    event.point = .init(4.5, 4.5);
+    try std.testing.expect((try layout.routeFileDropEventWithTokens(event, tokens, &buffer)).target != null);
+    nodes[0].widget.transform = Affine.translate(60, 0);
+    try std.testing.expect((try layout.routeFileDropEventWithTokens(event, tokens, &buffer)).target == null);
+    event.point.x += 60;
+    try std.testing.expect((try layout.routeFileDropEventWithTokens(event, tokens, &buffer)).target != null);
+}
+
+test "squircle corners exclude delegated presses without clipping independent controls" {
+    const rect = geometry.RectF.init(0, 0, 40, 40);
+    var nodes = [_]WidgetLayoutNode{
+        .{ .depth = 0, .frame = rect, .widget = .{ .id = 1, .kind = .row, .style = .{ .radius = 20 }, .semantics = .{ .actions = .{ .press = true } } } },
+        .{ .depth = 1, .parent_index = 0, .frame = rect, .widget = .{ .id = 2, .kind = .text } },
+    };
+    const layout = WidgetLayoutTree{ .nodes = &nodes };
+    const tokens = DesignTokens{ .corner_shape = .squircle };
+    const corner = geometry.PointF.init(0.5, 0.5);
+    try std.testing.expect(layout.hitTest(corner) != null);
+    try std.testing.expect(layout.hitTestWithTokens(corner, tokens) == null);
+    try std.testing.expect(layout.hitTestHoverWithTokens(corner, tokens) == null);
+    nodes[1].widget.kind = .button;
+    nodes[1].widget.style.radius = 0;
+    try std.testing.expectEqual(nodes[1].widget.id, layout.hitTestWithTokens(corner, tokens).?.id);
+    const render = @import("widget_render.zig");
+    try std.testing.expectEqual(.circular, render.widgetCornerRadius(nodes[1].widget, tokens).shape);
+    nodes[0].widget.kind = .accordion;
+    try std.testing.expect(layout.hitTestWithTokens(corner, tokens) == null);
+}
+
+test "squircle capture delivers release without activating a cut-off corner" {
+    const rect = geometry.RectF.init(0, 0, 40, 40);
+    const nodes = [_]WidgetLayoutNode{.{ .depth = 0, .frame = rect, .widget = .{ .id = 1, .kind = .button, .style = .{ .radius = 20 } } }};
+    const layout = WidgetLayoutTree{ .nodes = &nodes };
+    var buffer: [4]WidgetEventRouteEntry = undefined;
+    const tokens = DesignTokens{ .corner_shape = .squircle };
+    var release = WidgetPointerEvent{ .phase = .up, .captured_id = 1, .point = .init(0.5, 0.5) };
+    const route = try layout.routePointerEventWithTokens(release, tokens, &buffer);
+    try std.testing.expect(route.target != null and route.entries.len > 0);
+    try std.testing.expect(route.press_target == null);
+    try std.testing.expect((try layout.routePointerEventWithTokens(release, .{}, &buffer)).press_target != null);
+    release.point = .init(4.5, 4.5);
+    try std.testing.expect((try layout.routePointerEventWithTokens(release, tokens, &buffer)).press_target != null);
+}
+
+test "explicit circular and squircle corners match hover and press geometry" {
+    const rect = geometry.RectF.init(0, 0, 140, 72);
+    const nodes = [_]WidgetLayoutNode{.{ .depth = 0, .frame = rect, .widget = .{ .id = 1, .kind = .button, .hover_msgs = true, .style = .{ .radius = 36 } } }};
+    const layout = WidgetLayoutTree{ .nodes = &nodes };
+    var buffer: [4]WidgetEventRouteEntry = undefined;
+    var chain: [1]ObjectId = undefined;
+    const base = DesignTokens.theme(.{});
+    const circular = base.withOverrides(.{ .corner_shape = .circular });
+    const squircle = base.withOverrides(.{ .corner_shape = .squircle });
+    for ([_]f32{ 3, 8, 15 }, [_]bool{ false, false, true }, [_]bool{ false, true, true }) |d, in_circle, in_squircle| {
+        const point = geometry.PointF.init(d, d);
+        // Existing themes retain rectangular hit areas.
+        try std.testing.expect(layout.hitTestWithTokens(point, base) != null);
+        for ([_]DesignTokens{ circular, squircle }, [_]bool{ in_circle, in_squircle }) |tokens, inside| {
+            const raw = layout.hitTestWithTokens(point, tokens);
+            const hover = layout.hoverTargetForHit(raw);
+            try std.testing.expectEqual(inside, hover != null);
+            const listener = layout.hitTestHoverWithTokens(point, tokens);
+            try std.testing.expectEqual(inside, layout.hoverMsgChainForHit(listener, &chain).len == 1);
+            const route = try layout.routePointerEventWithTokens(.{ .phase = .hover, .point = point }, tokens, &buffer);
+            try std.testing.expectEqual(inside, route.target != null);
+            const up = try layout.routePointerEventWithTokens(.{ .phase = .up, .point = point, .captured_id = 1 }, tokens, &buffer);
+            try std.testing.expectEqual(inside, up.press_target != null);
+        }
+    }
+}
