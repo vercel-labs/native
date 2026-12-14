@@ -6,7 +6,7 @@
 // counted in its parent element's stream, since the owner a fragment records is that element.
 
 import type { Node } from "./dom.ts";
-import { Element, Event, document, dispatch, trusted, selectionState, selectionStreamRange, textOwnersBetween, textStreamIndex } from "./dom.ts";
+import { Element, Event, document, dispatch, materializeText, trusted, selectionState, selectionStreamRange, textOwnersBetween, textStreamIndex } from "./dom.ts";
 import { FRAG_TEXT, absolutePosition } from "./layout.ts";
 import { textWidth } from "./layout/text.ts";
 import { clipsX, clipsY, display } from "./layout/box-model.ts";
@@ -129,6 +129,20 @@ function sourceAt(el: Element, offset: number): TextPosition {
   // that source, which is the next source's start unless there is none.
   let end: TextPosition = { el, offset };
   const scan = (node: Element): TextPosition | null => {
+    // A selection point names a text node, as a browser's does. An element that still holds its
+    // text as its own gets the #text child a browser has: Range and Selection read an element's
+    // offset as a child index, so a point made against the element's characters would mean
+    // something else the moment any code materializes the element (firstChild, textContent).
+    if (node.ownText !== "" && node.pseudoKind === P.PE_NONE) {
+      materializeText(node);
+      // A node materialize makes has no layout text until the next style pass; the point made
+      // in this frame still needs the characters. Resolve the child now, and only when the
+      // element still parents it: ownTextNode is the node a materialize made once, and
+      // textContent replaces that child with a detached former node.
+      for (const kid of node.kids) {
+        if (kid.isTextNode && kid.parentNode === node && kid.layoutText !== kid.ownText) kid.layoutText = kid.ownText;
+      }
+    }
     const own = node.ownText;
     if (own !== "") {
       if (rest < own.length) return { el: node, offset: rest };
@@ -137,6 +151,8 @@ function sourceAt(el: Element, offset: number): TextPosition {
     }
     for (const kid of node.kids) {
       if (kid.isTextNode) {
+        // A child textContent detached is not text this element holds now.
+        if (kid.parentNode !== node) continue;
         const text = kid.layoutText;
         if (rest < text.length) return { el: kid, offset: rest };
         end = { el: kid, offset: text.length };

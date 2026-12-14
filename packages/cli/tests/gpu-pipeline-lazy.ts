@@ -72,14 +72,17 @@ function built(log: string, pipeline: string): number {
 const plain = run("plain", PLAIN);
 const masked = run("masked", MASKED);
 
-console.log(`# plain built: mask=${built(plain, "mask")}`);
-console.log(`# masked built: mask=${built(masked, "mask")}`);
+// A mask lowers as the GPU rasterizer's ui_mask pipeline when the frame draws on the GPU, or the
+// compositor's mask pipeline when it comes from the CPU raster; both are built on first use.
+const plainMasks = built(plain, "mask") + built(plain, "ui_mask");
+const maskedMasks = built(masked, "mask") + built(masked, "ui_mask");
+console.log(`# plain built: mask=${built(plain, "mask")} ui_mask=${built(plain, "ui_mask")}`);
+console.log(`# masked built: mask=${built(masked, "mask")} ui_mask=${built(masked, "ui_mask")}`);
 // The quad pipeline is built at startup by mt_build_startup_pipelines, not by the lazy builder,
 // so it has no build line; the masked page's mask build is the check that lazily-built pipelines
 // still appear when a pass needs them.
-ok("the plain page does not compile the mask pipeline", built(plain, "mask") === 0,
-  `${built(plain, "mask")} mask builds`);
-ok("the masked page compiles the mask pipeline when it draws", built(masked, "mask") >= 1,
+ok("the plain page does not compile a mask pipeline", plainMasks === 0, `${plainMasks} mask builds`);
+ok("the masked page compiles the mask pipeline when it draws", maskedMasks >= 1,
   "no mask build line");
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);

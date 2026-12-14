@@ -56,7 +56,9 @@ function offsetFrom(el: Node, horizontal: boolean): number {
     v += horizontal ? e.x + stickyShift(e, true) : e.y + stickyShift(e, false);
     e = e.parentElement;
   }
-  return stop instanceof Element ? v - stop.borderWidth : v;
+  // Each axis leaves out the offsetParent's own border on that axis, so offsetLeft subtracts the
+  // left border and offsetTop the top one (as clientLeft/clientTop do for an LTR box).
+  return stop instanceof Element ? v - (horizontal ? stop.borderLeftWidth : stop.borderTopWidth) : v;
 }
 
 export function offsetLeft(el: Node): number {

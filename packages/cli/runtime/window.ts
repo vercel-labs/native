@@ -2,7 +2,7 @@
 // window-level events. Kept apart from the DOM so the event loop, layout and the style engine
 // can share them; the DOM reaches the window object through document.defaultView.
 
-import type { Element, EventListener, EventListenerOrEventListenerObject, ListenerOptions, ScrollToOptions, Selection, WindowEventMap } from "./dom.ts";
+import type { Element, EventListener, EventListenerOrEventListenerObject, ListenerOptions, OnErrorEventHandler, ScrollToOptions, Selection, WindowEventMap } from "./dom.ts";
 import { BeforeUnloadEvent, Event, EventTarget, MediaQueryListEvent, MutationObserver, ResizeObserver, currentEvent, customElements, dispatch, document, dirty, getComputedStyle, hasTransientActivation, hasEverActivated, consumeUserActivation, setCurrentEvent, setDefaultView, setWindowEventHost, trusted } from "./dom.ts";
 import { CSS } from "./cssom.ts";
 import { rasterScale } from "./device.ts";
@@ -10,13 +10,14 @@ import { URL } from "./url.ts";
 import * as domIface from "./dom.ts";
 import * as highlightIface from "./highlights.ts";
 import * as intersectIface from "./intersection.ts";
-import * as canvasIface from "./canvas.ts";
-import * as fetchIface from "./fetch.ts";
-import * as xhrIface from "./xhr.ts";
-import * as eventSourceIface from "./eventsource.ts";
-import * as webSocketIface from "./websocket.ts";
+import { canvasFeatures, webglFeatures } from "./features.ts";
+import type * as fetchTypes from "./fetch.ts";
+import type * as xhrTypes from "./xhr.ts";
+import type * as eventSourceTypes from "./eventsource.ts";
+import type * as webSocketTypes from "./websocket.ts";
+import type * as idbTypes from "./indexeddb.ts";
+import { networkValue } from "./net-registry.ts";
 import * as mediaElementIface from "./media-element.ts";
-import * as idbIface from "./indexeddb.ts";
 import { IntersectionObserver } from "./intersection.ts";
 import { localStorage, sessionStorage } from "./storage.ts";
 import { ServiceWorkerContainer } from "./updates.ts";
@@ -26,6 +27,7 @@ import { hostOpenExternal, hostQuit, hostPostMessage, hostWindowBlur, hostWindow
 import { mediaMatches, refreshSystemSettings, serializeMediaQueryList } from "./media.ts";
 import { setTargetText } from "./target-text.ts";
 import { Clipboard } from "./clipboard.ts";
+import { ErrorEvent } from "./events.ts";
 import { setFollowLinkHook } from "./link-hook.ts";
 import { WindowControlsOverlay, WindowControlsOverlayGeometryChangeEvent, windowControlsOverlay } from "./window-controls.ts";
 
@@ -144,6 +146,11 @@ type TimerHandle = ReturnType<typeof setTimeout>;
 
 /** The window's timers by the number a script gets back, so clearTimeout can find the handle. */
 const TIMERS = new Map<number, TimerHandle>();
+
+/** How many timers this window still holds: one that has not fired and was not cleared. */
+export function pendingTimers(): number {
+  return TIMERS.size;
+}
 /** The window's intervals, kept apart so clearing everything can tell them from timers. */
 const INTERVALS = new Map<number, TimerHandle>();
 let nextTimerId = 1;
@@ -809,6 +816,7 @@ export class Window extends EventTarget {
   readonly InputEvent = domIface.InputEvent;
   readonly KeyboardEvent = domIface.KeyboardEvent;
   readonly MessageEvent = domIface.MessageEvent;
+  readonly ErrorEvent = ErrorEvent;
   readonly PopStateEvent = domIface.PopStateEvent;
   readonly MouseEvent = domIface.MouseEvent;
   readonly Node = domIface.Node;
@@ -831,7 +839,7 @@ export class Window extends EventTarget {
   readonly TreeWalker = domIface.TreeWalker;
   readonly UIEvent = domIface.UIEvent;
   readonly ValidityState = domIface.ValidityState;
-  readonly WebGL2RenderingContext = domIface.WebGL2RenderingContext;
+  readonly WebGL2RenderingContext = webglFeatures()?.WebGL2RenderingContext;
   readonly WheelEvent = domIface.WheelEvent;
   readonly WindowControlsOverlay = WindowControlsOverlay;
   readonly WindowControlsOverlayGeometryChangeEvent = WindowControlsOverlayGeometryChangeEvent;
@@ -840,7 +848,7 @@ export class Window extends EventTarget {
   readonly Highlight = highlightIface.Highlight;
   readonly HighlightRegistry = highlightIface.HighlightRegistry;
   readonly IntersectionObserverEntry = intersectIface.IntersectionObserverEntry;
-  readonly ImageData = canvasIface.ImageData;
+  readonly ImageData = canvasFeatures()?.ImageData;
   readonly Navigator = Navigator;
   /** The window is the global object: `self` is the window itself. */
   get self(): Window {
@@ -850,16 +858,18 @@ export class Window extends EventTarget {
   get window(): Window {
     return this;
   }
-  readonly fetch = fetchIface.fetch;
-  readonly Headers = fetchIface.Headers;
-  readonly ProgressEvent = fetchIface.ProgressEvent;
-  readonly Request = fetchIface.Request;
-  readonly XMLHttpRequest = xhrIface.XMLHttpRequest;
-  readonly XMLHttpRequestUpload = xhrIface.XMLHttpRequestUpload;
-  readonly EventSource = eventSourceIface.EventSource;
-  readonly WebSocket = webSocketIface.WebSocket;
-  readonly indexedDB = idbIface.indexedDB;
-  readonly IDBKeyRange = idbIface.IDBKeyRange;
+  // The network APIs are registered by their own modules, which an app that names one imports;
+  // an app that names none links none of them, and these are null as a platform without them.
+  get fetch(): typeof fetchTypes.fetch { return networkValue("fetch"); }
+  get Headers(): typeof fetchTypes.Headers { return networkValue("Headers"); }
+  get ProgressEvent(): typeof fetchTypes.ProgressEvent { return networkValue("ProgressEvent"); }
+  get Request(): typeof fetchTypes.Request { return networkValue("Request"); }
+  get XMLHttpRequest(): typeof xhrTypes.XMLHttpRequest { return networkValue("XMLHttpRequest"); }
+  get XMLHttpRequestUpload(): typeof xhrTypes.XMLHttpRequestUpload { return networkValue("XMLHttpRequestUpload"); }
+  get EventSource(): typeof eventSourceTypes.EventSource { return networkValue("EventSource"); }
+  get WebSocket(): typeof webSocketTypes.WebSocket { return networkValue("WebSocket"); }
+  get indexedDB(): typeof idbTypes.indexedDB { return networkValue("indexedDB"); }
+  get IDBKeyRange(): typeof idbTypes.IDBKeyRange { return networkValue("IDBKeyRange"); }
   queries: MediaQueryList[] = [];
   windowListeners: Map<string, WindowListenerEntry[]> = new Map();
 
@@ -900,7 +910,12 @@ export class Window extends EventTarget {
    */
   setTimeout(handler: () => void, timeout?: number): number {
     const id = nextTimerId++;
-    TIMERS.set(id, setTimeout(handler, timeout));
+    // The entry lives until the timer fires or is cleared. A fired timer that kept its entry would
+    // keep its handler's closure, and everything the closure captured, for the life of the page.
+    TIMERS.set(id, setTimeout(() => {
+      TIMERS.delete(id);
+      handler();
+    }, timeout));
     return id;
   }
   clearTimeout(id: number | undefined): void {
@@ -1284,8 +1299,9 @@ export class Window extends EventTarget {
   // The window's own handler properties (load, resize, error, the page's lifecycle): each one
   // below registers a listener when set, as the browser's does.
 
-  /** Handlers assigned as properties, keyed by event type; they are in `listeners` too. */
-  private propertyHandlers: Map<string, EventListener> | null = null;
+  /** Handlers assigned as properties, keyed by event type; they are in `windowListeners` too. Read
+   *  by `resetWindowState`, which the runner calls between the pages of a batch. */
+  propertyHandlers: Map<string, EventListener> | null = null;
 
   private handlerFor(type: string): EventListener | null {
     const map = this.propertyHandlers;
@@ -1296,16 +1312,7 @@ export class Window extends EventTarget {
 
   /** Forgets every listener and handler property: the next page gets a window of its own. */
   reset(): void {
-    this.windowListeners.clear();
-    this.propertyHandlers = null;
-    this.queries.length = 0;
-    // The next page hasn't loaded yet, and it starts at the app's own address: a page that set a
-    // text fragment would otherwise leave the next page's identical set looking unchanged.
-    loadFired = false;
-    this.location.reset();
-    // The history object lives for the life of the window. A reused window is a new page, so the
-    // previous page's entries and any traversal still queued must not carry over.
-    this.history.reset();
+    resetWindowState(this);
   }
 
   private setHandler(type: string, fn: EventListener | null): void {
@@ -1326,8 +1333,21 @@ export class Window extends EventTarget {
   set onresize(fn: EventListener | null) { this.setHandler("resize", fn); }
   get onscroll(): EventListener | null { return this.handlerFor("scroll"); }
   set onscroll(fn: EventListener | null) { this.setHandler("scroll", fn); }
-  get onerror(): EventListener | null { return this.handlerFor("error"); }
-  set onerror(fn: EventListener | null) { this.setHandler("error", fn); }
+  /** The handler assigned to `onerror`, with the web's own signature: a browser keeps the
+   *  assigned function and calls it with the old arguments, and reads its result. The listener
+   *  registered for it is a wrapper that does that (see legacyErrorHandler). */
+  private onerrorRaw: OnErrorEventHandler | null = null;
+  get onerror(): OnErrorEventHandler | null { return this.onerrorRaw; }
+  set onerror(fn: OnErrorEventHandler | null) {
+    this.onerrorRaw = fn;
+    this.setHandler("error", fn === null ? null : legacyErrorHandler(fn));
+  }
+
+  /** Reports an exception as the window's `error` event, then to the console unless a listener
+   *  canceled it: HTML's reportError on the window object. */
+  reportError(e: any): void {
+    reportError(e);
+  }
   get onunload(): EventListener | null { return this.handlerFor("unload"); }
   set onunload(fn: EventListener | null) { this.setHandler("unload", fn); }
   get onbeforeunload(): EventListener | null { return this.handlerFor("beforeunload"); }
@@ -1366,6 +1386,31 @@ export class Window extends EventTarget {
 
 export const window: Window = new Window();
 setWindowEventHost(window);
+
+/**
+ * Forgets every listener, handler property, media query and the address: the next page gets a
+ * window of its own.
+ *
+ * This has to be a binding of the module rather than a method reached through the window. A
+ * page's top-level `function reset()` is a property of the window, so it replaces `Window.reset`
+ * for the rest of the process (`css-scroll-snap/scroll-padding-focus.html` declares one), and the
+ * next page of a WPT batch would then run the previous page's function while it was being
+ * mounted, after the document that function looks elements up in had been cleared. The uncaught
+ * error killed the runner and left the page under test without a result. Page script cannot
+ * replace a binding of the module.
+ */
+export function resetWindowState(w: Window): void {
+  w.windowListeners.clear();
+  w.propertyHandlers = null;
+  w.queries.length = 0;
+  // The next page hasn't loaded yet, and it starts at the app's own address: a page that set a
+  // text fragment would otherwise leave the next page's identical set looking unchanged.
+  loadFired = false;
+  w.location.reset();
+  // The history object lives for the life of the window. A reused window is a new page, so the
+  // previous page's entries and any traversal still queued must not carry over.
+  w.history.reset();
+}
 
 /** A size limit as the host takes it: whole CSS px, and 0 for "not set". */
 function sizeLimit(px: number): number {
@@ -1620,16 +1665,50 @@ export function reportUnhandledRejection(reason: unknown): void {
   window.dispatchEvent(event);
 }
 
+/** The text a thrown value reports as: Chrome's console writes an Error as `Name: message`, a
+ *  string as itself, any other object as `#<Object>`, and a primitive as its string. */
+function thrownText(value: unknown): string {
+  if (value instanceof Error) return value.name + ": " + value.message;
+  if (value === null) return "null";
+  if (typeof value === "string") return value;
+  if (typeof value === "object") return "#<Object>";
+  return String(value);
+}
+
+/** The stack a thrown value carries, on its own line, when the runtime has one. */
+function thrownStack(value: unknown): string {
+  if (!(value instanceof Error)) return "";
+  const stack: any = (value as any).stack;
+  return typeof stack === "string" && stack !== "" ? "\n" + stack : "";
+}
+
 /**
- * Reports a script's uncaught exception the way a browser does: the console prints it and the
- * window gets an error event, which is what window.onerror listens for. A page's classic scripts
- * each run on their own (see compiler/scripts.ts), so a throw in one doesn't stop the next.
+ * HTML's reportError: reports the exception to the page as an `error` event at the window, then to
+ * the console unless a listener took it over with preventDefault(). The message is Chrome's
+ * (`Uncaught Error: boom`, `Uncaught plain string`, `Uncaught #<Object>`), the event carries the
+ * thrown value itself, and it doesn't bubble and is cancelable, as Chrome makes it. The runtime
+ * has no script URLs or source positions, so the event's filename is "" and its line and column
+ * are 0; Chrome's real positions are not available here.
+ */
+export function reportError(value: unknown): void {
+  const heading = "Uncaught";
+  const message = heading + " " + thrownText(value);
+  const event = new ErrorEvent("error", {
+    message, filename: "", lineno: 0, colno: 0, error: value, cancelable: true,
+  });
+  window.dispatchEvent(event);
+  if (event.defaultPrevented) return;
+  printReport(exceptionText !== null ? exceptionText(value, heading) : message + thrownStack(value));
+}
+
+/**
+ * Reports a script's uncaught exception the way a browser does: the window gets an error event,
+ * which is what window.onerror listens for, and the console gets the message unless a listener
+ * canceled it. A page's classic scripts each run on their own (see compiler/scripts.ts), so a
+ * throw in one doesn't stop the next.
  */
 export function reportUncaughtError(e: unknown): void {
-  const heading = "Uncaught";
-  const text = exceptionText !== null ? exceptionText(e, heading) : heading + " " + (e instanceof Error ? e.message : String(e));
-  printReport(text);
-  window.dispatchEvent(new Event("error"));
+  reportError(e);
 }
 setDefaultView(window);
 
@@ -1683,6 +1762,38 @@ function announceScroll(beforeX: number, before: number): void {
   const ev = trusted(new Event("scroll"));
   dispatch(ev, document);
   dispatchWindow(ev);
+}
+
+/**
+ * The listener a window's `onerror` property registers. A browser calls that handler with the
+ * web's old arguments rather than the event, with the window as its receiver, and a true return
+ * cancels the event — which is how onerror takes a reportError report over. A plain Event named
+ * "error" reaches the handler with the event itself, one argument, as Chrome's does. scriptc
+ * drops the return value of an indirect `.call` on a handler read back from the listener table,
+ * so the call goes through `.apply` on this wrapper's own parameter, which keeps both the
+ * receiver and the return.
+ */
+/** Holds an `onerror` handler with the web's signature, so the call to it is a typed method call:
+ *  scriptc keeps a typed call's return value where an indirect call's is dropped. */
+class LegacyErrorCall {
+  handler: OnErrorEventHandler;
+  constructor(handler: OnErrorEventHandler) {
+    this.handler = handler;
+  }
+  invoke(args: any[]): any {
+    return Reflect.apply(this.handler as any, window, args);
+  }
+}
+
+function legacyErrorHandler(raw: OnErrorEventHandler): EventListener {
+  const box = new LegacyErrorCall(raw);
+  const wrapped: any = function (event: any): void {
+    const result: any = event instanceof ErrorEvent
+      ? box.invoke([event.message, event.filename, event.lineno, event.colno, event.error])
+      : box.invoke([event]);
+    if (result === true && event instanceof ErrorEvent) event.preventDefault();
+  };
+  return wrapped as EventListener;
 }
 
 /** Sends an event to the window's listeners, after it has bubbled through the document. */

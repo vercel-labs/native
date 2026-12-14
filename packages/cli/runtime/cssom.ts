@@ -21,9 +21,11 @@ import type { Decl, FontContext } from "../shared/css/types.ts";
 import { dirty, invalidateStyle, invalidateStyleOf } from "./invalidation.ts";
 import { animationTick } from "./animation.ts";
 import { flushLayoutHook } from "./layout-flush-hook.ts";
+import { isReplaced, len as boxLen, zeroIfNaN } from "./layout/box-model.ts";
+import { containingBlock } from "./layout/positioned.ts";
 import {
-  computeStyles, featureSpec, logicalPhysicalProp, paletteName, registerFeatureSpec, registerPaletteName,
-  registerVariationSpec, tables, variationSpec,
+  computeStyles, computeStylesDetached, featureSpec, logicalPhysicalProp, paletteName,
+  registerFeatureSpec, registerPaletteName, registerVariationSpec, tables, variationSpec,
 } from "./style.ts";
 import { inlineImageId } from "./images.ts";
 import { backgroundAxisText, bg, registerGradient, registerRow, rowOf } from "./background.ts";
@@ -505,6 +507,73 @@ let bgTextHook: ((el: Node, p: number) => string | null) | null = null;
 
 export function setBgTextHook(fn: (el: Node, p: number) => string | null): void {
   bgTextHook = fn;
+}
+
+/**
+ * Whether the element generates a box whose margins and paddings are used. CSSOM reports a
+ * margin's or padding's resolved value only then; an element with no box keeps the percentage it
+ * was computed with, as Chrome does. A block, an inline-block or other atomic inline, and a
+ * replaced inline all generate a box; a non-replaced inline, display:none (and anything inside it)
+ * and display:contents do not.
+ */
+function hasLayoutBox(el: Node): boolean {
+  const display = el.sv[P.P_DISPLAY];
+  if (display === P.D_NONE || display === P.D_CONTENTS) return false;
+  for (let a = el.parentElement; a !== null; a = a.parentElement) {
+    if (a.sv[P.P_DISPLAY] === P.D_NONE) return false;
+  }
+  if (display === P.D_INLINE) return isReplaced(el);
+  return true;
+}
+
+/**
+ * The inline size a percentage margin resolves against, per CSS 2.1 10.2 and 8.3: the containing
+ * block. For an in-flow box that is the parent's content box; for an absolutely positioned box the
+ * padding box of its nearest positioned ancestor; for a fixed box the initial containing block.
+ */
+function containingInlineSize(el: Node): number {
+  const pos = el.sv[P.P_POSITION];
+  if (pos === P.POS_FIXED || pos === P.POS_ABSOLUTE) {
+    // A grid's out-of-flow box whose containing block the grid is takes the grid area it was
+    // placed in (CSS Grid 9.1), not the container's content box.
+    if (el.gridCbValid) return el.gridCbW;
+    // The containing block of a fixed or absolute box is the padding box of the nearest ancestor
+    // that establishes one: a positioned ancestor for absolute boxes, and a transformed,
+    // filtered, clipped or masked one for both (CSS Transform, Filter Effects, Masking). Layout
+    // already works that out; null is the initial containing block, the viewport.
+    const cb = containingBlock(el);
+    return cb instanceof Element ? cb.clientWidth : viewport.w;
+  }
+  // A `display: contents` ancestor generates no box: its children are the items of the nearest
+  // ancestor above it that does, so that box — not the contents wrapper — is their containing
+  // block.
+  let parent = el.parentElement;
+  while (parent !== null && parent.sv[P.P_DISPLAY] === P.D_CONTENTS) parent = parent.parentElement;
+  if (parent !== null) {
+    const d = parent.sv[P.P_DISPLAY];
+    // A grid item's containing block is the grid area it was placed in, not the container's
+    // content box; layout records that area's inline size on the item.
+    if ((d === P.D_GRID || d === P.D_INLINE_GRID || d === P.D_GRID_LANES ||
+        d === P.D_INLINE_GRID_LANES) && el.gridAreaW >= 0) {
+      return el.gridAreaW;
+    }
+  }
+  return parent === null ? viewport.w : contentInlineSize(parent);
+}
+
+/**
+ * The inline size of a box's content box: its padding box less its used padding. A percentage
+ * padding resolves against *its own* containing block, not against the box's own width, so a
+ * 300px-wide box with 10% padding inside a 600px block has 60px of padding a side and 300px of
+ * content.
+ */
+function contentInlineSize(el: Element): number {
+  const w = el.clientWidth;
+  if (!(w > 0)) return 0;
+  const base = containingInlineSize(el);
+  const l = zeroIfNaN(boxLen(el, P.P_PADDING_LEFT, base));
+  const r = zeroIfNaN(boxLen(el, P.P_PADDING_RIGHT, base));
+  return Math.max(0, w - l - r);
 }
 
 export function valueText(p: number, v: number, u: number, currentColor: number, computed: boolean = false): string {
@@ -1947,6 +2016,14 @@ export class StyleDeclaration {
         const bgText = bgTextHook(this.el, q);
         if (bgText !== null) return bgText;
       }
+      // CSSOM reports the resolved value of a margin or a padding only for a box whose margins
+      // and paddings are used: a percentage then reads as the pixels it resolves to against the
+      // containing block's inline size, and without a box it keeps the percentage, as Chrome does.
+      if (this.el.su[q] === P.U_PCT && hasLayoutBox(this.el) &&
+        ((q >= P.P_MARGIN_TOP && q <= P.P_MARGIN_LEFT) || (q >= P.P_PADDING_TOP && q <= P.P_PADDING_LEFT))) {
+        const base = containingInlineSize(this.el);
+        if (!Number.isNaN(base)) return numberText((base * this.el.sv[q]) / 100) + "px";
+      }
       return valueText(q, this.el.sv[q], this.el.su[q], this.el.sv[P.P_COLOR], true);
     }
     // An inline value reads back as it was written: the last declaration naming the property,
@@ -3131,24 +3208,53 @@ function flushComputedStyle(el: Element): void {
   // The tick runs first: a value that moved may leave the style pass below with an inherited
   // change to hand down.
   animationTick();
+  // The pass starts at the page, or — for an element outside it — at the outermost element a
+  // detached tree has.
+  let root: any = el;
+  // A shadow tree s element has no parentElement — its parent is the root — so the walk to the
+  // page goes on through the host, and the pass styles the whole page rather than that element
+  // alone as if it were the document root.
+  for (;;) {
+    const parent = root.parentElement;
+    if (parent !== null) { root = parent; continue; }
+    const up = root.parentNode;
+    if (up instanceof ShadowRoot) { root = up.host; continue; }
+    break;
+  }
   if (dirty.style) {
-    let root: any = el;
-    // A shadow tree s element has no parentElement — its parent is the root — so the walk to the
-    // page goes on through the host, and the pass styles the whole page rather than that element
-    // alone as if it were the document root.
-    for (;;) {
-      const parent = root.parentElement;
-      if (parent !== null) { root = parent; continue; }
-      const up = root.parentNode;
-      if (up instanceof ShadowRoot) { root = up.host; continue; }
-      break;
-    }
     // A detached tree isn't the page's, so reading it leaves the page's own style work pending;
     // clearing the flag here would skip it and paint stale styles. The flag goes before the
     // pass, so a request made during it (a moved inherited animation value) stays.
-    if (root === document.documentElement) dirty.style = false;
-    computeStyles(root, null);
+    // A detached tree isn't the page's: its pass leaves the page's own pass state — the query
+    // containers whose sizes later layout checks, its counters, its sheets — as it found it (see
+    // computeStylesDetached).
+    if (root === document.documentElement) {
+      dirty.style = false;
+      computeStyles(root, null);
+    } else {
+      computeStylesDetached(root);
+    }
+    return;
   }
+  // A write on a detached box moved nothing in the page, so no pass is pending for it (see
+  // invalidateStyleOf); the read still has to resolve what the box was given, which the write
+  // marked on the box itself.
+  if (!el.isConnected && writtenWhileDetached(el)) computeStylesDetached(root);
+}
+
+/** Whether a write on `el` or on an ancestor of it, in a tree outside the document, is waiting for
+ *  a style pass (see invalidateStyleOf). The read computes the tree's outermost element, which
+ *  resolves every box under it. A shadow tree's parent is its root, not an element: the walk goes
+ *  on at the host, so a style written on a detached host is seen from inside its shadow tree. */
+function writtenWhileDetached(el: Node): boolean {
+  for (let n: any = el; n !== null;) {
+    if (n.styleStale) return true;
+    const up = n.parentNode;
+    if (up === null) break;
+    if (up instanceof ShadowRoot) { n = up.host; continue; }
+    n = up;
+  }
+  return false;
 }
 
 /** The PE_* kind a getComputedStyle pseudo argument names, or PE_NONE. */
