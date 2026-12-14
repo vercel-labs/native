@@ -2095,14 +2095,14 @@ test "squircle theme keeps numeric overrides and aligns fills, strokes, masks an
     const nodes = [_]WidgetLayoutNode{.{ .widget = widget, .frame = frame, .depth = 0 }};
     const layout = WidgetLayoutTree{ .nodes = &nodes };
     const base = (DesignTokens{}).withOverrides(.{ .radius = .{ .lg = 20 } });
-    try std.testing.expectEqual(canvas.CornerShape.circular, base.corner_shape);
+    try std.testing.expect(base.corner_shape == null);
     for ([_]DesignTokens{ base, base.withOverrides(.{ .corner_shape = .squircle }) }) |tokens| {
         const shaped = tokens.corner_shape == .squircle;
         var list: [16]CanvasCommand = undefined;
         var builder = Builder.init(&list);
         try canvas.emitWidgetTree(&builder, widget, tokens);
         const radius = list[0].fill_rounded_rect.radius;
-        try std.testing.expectEqual(tokens.corner_shape, radius.shape);
+        try std.testing.expectEqual(tokens.corner_shape orelse canvas.CornerShape.circular, radius.shape);
         try std.testing.expectEqual(@as(f32, 20), radius.top_left);
         try std.testing.expect((layout.hitTestWithTokens(.init(0.5, 0.5), tokens) == null) == shaped);
         try std.testing.expect(layout.hitTestWithTokens(.init(4.5, 4.5), tokens) != null);

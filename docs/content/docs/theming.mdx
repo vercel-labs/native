@@ -130,7 +130,7 @@ To detect rendering changes, render a reference screen in a test and pin its pix
 
 ## Corner shapes
 
-Both packs default to `circular`. Set `corner_shape` to `squircle` for fuller corners on native widgets. Each corner follows a superellipse with exponent 4. The straight edges and layout bounds stay in place. This setting has no effect on CSS inside a WebView.
+Both packs paint circular corners by default. Set `corner_shape` to `squircle` for fuller corners on native widgets. Each corner follows a superellipse with exponent 4. The straight edges and layout bounds stay in place. This setting has no effect on CSS inside a WebView.
 
 ```ts
 import { type ThemeDesignTokenOverrides } from "@native-sdk/core/theme";
@@ -152,7 +152,9 @@ const tokens = canvas.DesignTokens.themeWithOverrides(.{}, .{
 });
 ```
 
-The card uses an 18px corner. A local `radius="sm"` still selects the small radius and `radius="none"` keeps corners square. The shape applies to rounded fills, borders, shadows and image masks. In squircle mode, rounded content clips and hit tests on shaped controls exclude the cut-off corners. Circular mode preserves the existing rectangular hit areas and clip bounds.
+The card uses an 18px corner. A local `radius="sm"` still selects the small radius and `radius="none"` keeps corners square. The shape applies to rounded fills, borders, shadows and image masks. In squircle mode, content clips follow the same curve.
+
+Omit `corner_shape` to keep the original rectangular hit areas. Set `corner_shape: "circular"` to keep the same appearance and make hover and presses follow the circular outline. With `corner_shape: "squircle"`, the fuller corners also respond to the pointer. For a button with a 36-point radius, a pointer 8 points from the top and left edges hovers the squircle but misses the circular outline.
 
 ## The overrides layer
 

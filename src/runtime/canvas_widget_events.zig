@@ -3036,9 +3036,9 @@ pub fn RuntimeCanvasWidgetEvents(comptime Runtime: type) type {
             // press); the release may land anywhere within the claiming
             // widget's bounds or the raw target's own bounds.
             const press = pointer_event.press_target orelse return;
-            // Squircle routing already validated the transformed hit, including
+            // Shape-aware routing already validated the transformed hit, including
             // captured releases. The stored bounds are in layout coordinates.
-            const shaped = self.views[index].widget_tokens.corner_shape == .squircle;
+            const shaped = self.views[index].widget_tokens.corner_shape != null;
             if (self.views[index].canvas_widget_surface_scope_policy != null) {
                 const pressed_id = if (pointer_event.pointer.captured_id != 0) pointer_event.pointer.captured_id else self.views[index].canvas_widget_pressed_id;
                 const facts: u8 = @as(u8, @intFromBool(pressed_id == target.id)) |

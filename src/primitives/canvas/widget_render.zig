@@ -175,7 +175,7 @@ threadlocal var tree_visible_bounds: ?geometry.RectF = null;
 
 pub fn emitWidgetTree(builder: *Builder, widget: Widget, tokens: DesignTokens) Error!void {
     const previous_shape = builder.corner_shape;
-    builder.corner_shape = tokens.corner_shape;
+    builder.corner_shape = tokens.corner_shape orelse .circular;
     defer builder.corner_shape = previous_shape;
     const saved_policy = builder.text_run_policy;
     builder.text_run_policy = tokens.text_run_policy;
@@ -192,7 +192,7 @@ pub fn emitWidgetLayout(builder: *Builder, layout: anytype, tokens: DesignTokens
 
 pub fn emitWidgetLayoutWithState(builder: *Builder, layout: anytype, tokens: DesignTokens, state: WidgetRenderState) Error!void {
     const previous_shape = builder.corner_shape;
-    builder.corner_shape = tokens.corner_shape;
+    builder.corner_shape = tokens.corner_shape orelse .circular;
     defer builder.corner_shape = previous_shape;
     const saved_policy = builder.text_run_policy;
     builder.text_run_policy = tokens.text_run_policy;
@@ -1322,7 +1322,7 @@ fn pixelSnapTextPoint(tokens: DesignTokens, point: geometry.PointF) geometry.Poi
 }
 
 fn emitWidgetBackdropBlur(builder: *Builder, widget: Widget, tokens: DesignTokens) Error!void {
-    if (tokens.control_command_policy != null and tokens.corner_shape == .circular) {
+    if (tokens.control_command_policy != null and tokens.corner_shape != .squircle) {
         var plan = effect_plans.Plan.init(.backdrop, widget, tokens, null);
         plan.run();
         return executeEffectPlan(builder, plan);
@@ -1450,7 +1450,7 @@ pub fn widgetCornerRadius(widget: Widget, tokens: DesignTokens) Radius {
         .skeleton => style.controlRadius(widget, style.componentControlVisualTokens(widget, tokens), tokens.radius.md),
         else => surfaceClipRadius(widget, tokens),
     };
-    if (radius.hasCorners()) radius.shape = tokens.corner_shape;
+    if (radius.hasCorners()) radius.shape = tokens.corner_shape orelse .circular;
     return radius;
 }
 

@@ -3136,6 +3136,7 @@ test "squircle corners exclude delegated presses without clipping independent co
     const corner = geometry.PointF.init(0.5, 0.5);
     try std.testing.expect(layout.hitTest(corner) != null);
     try std.testing.expect(layout.hitTestWithTokens(corner, tokens) == null);
+    try std.testing.expect(layout.hitTestHoverWithTokens(corner, tokens) == null);
     nodes[1].widget.kind = .button;
     nodes[1].widget.style.radius = 0;
     try std.testing.expectEqual(nodes[1].widget.id, layout.hitTestWithTokens(corner, tokens).?.id);
@@ -3158,4 +3159,31 @@ test "squircle capture delivers release without activating a cut-off corner" {
     try std.testing.expect((try layout.routePointerEventWithTokens(release, .{}, &buffer)).press_target != null);
     release.point = .init(4.5, 4.5);
     try std.testing.expect((try layout.routePointerEventWithTokens(release, tokens, &buffer)).press_target != null);
+}
+
+test "explicit circular and squircle corners match hover and press geometry" {
+    const rect = geometry.RectF.init(0, 0, 140, 72);
+    const nodes = [_]WidgetLayoutNode{.{ .depth = 0, .frame = rect, .widget = .{ .id = 1, .kind = .button, .hover_msgs = true, .style = .{ .radius = 36 } } }};
+    const layout = WidgetLayoutTree{ .nodes = &nodes };
+    var buffer: [4]WidgetEventRouteEntry = undefined;
+    var chain: [1]ObjectId = undefined;
+    const base = DesignTokens.theme(.{});
+    const circular = base.withOverrides(.{ .corner_shape = .circular });
+    const squircle = base.withOverrides(.{ .corner_shape = .squircle });
+    for ([_]f32{ 3, 8, 15 }, [_]bool{ false, false, true }, [_]bool{ false, true, true }) |d, in_circle, in_squircle| {
+        const point = geometry.PointF.init(d, d);
+        // Existing themes retain rectangular hit areas.
+        try std.testing.expect(layout.hitTestWithTokens(point, base) != null);
+        for ([_]DesignTokens{ circular, squircle }, [_]bool{ in_circle, in_squircle }) |tokens, inside| {
+            const raw = layout.hitTestWithTokens(point, tokens);
+            const hover = layout.hoverTargetForHit(raw);
+            try std.testing.expectEqual(inside, hover != null);
+            const listener = layout.hitTestHoverWithTokens(point, tokens);
+            try std.testing.expectEqual(inside, layout.hoverMsgChainForHit(listener, &chain).len == 1);
+            const route = try layout.routePointerEventWithTokens(.{ .phase = .hover, .point = point }, tokens, &buffer);
+            try std.testing.expectEqual(inside, route.target != null);
+            const up = try layout.routePointerEventWithTokens(.{ .phase = .up, .point = point, .captured_id = 1 }, tokens, &buffer);
+            try std.testing.expectEqual(inside, up.press_target != null);
+        }
+    }
 }

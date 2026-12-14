@@ -58,7 +58,7 @@ pub fn hitTestWidgetLayout(layout: anytype, point: geometry.PointF, tokens: Desi
 }
 
 pub fn hitTestWidgetLayoutWithPolicy(layout: anytype, point: geometry.PointF, tokens: DesignTokens, comptime policy: HitTestPolicy) ?WidgetHit {
-    const routing = if (policy == .file_drop or tokens.corner_shape == .squircle) null else tokens.widget_routing_policy orelse portable.owner(layout);
+    const routing = if (policy == .file_drop or tokens.corner_shape != null) null else tokens.widget_routing_policy orelse portable.owner(layout);
     if (routing) |owner| {
         const result = portable.query(layout, owner, if (policy == .interactive) 0 else 1, 0, null, null, point, tokens, 0, {});
         return hitFromPortableResult(layout, result.target);
@@ -101,7 +101,7 @@ fn hitTestWidgetLayoutNode(layout: anytype, node_index: usize, point: geometry.P
 
     const local_point = widgetLocalHitPoint(node.widget, point) orelse return null;
     const inside = node.frame.normalized().containsPoint(local_point) and
-        (tokens.corner_shape == .circular or insideCorner(layout, node_index, local_point, tokens));
+        (tokens.corner_shape == null or insideCorner(layout, node_index, local_point, tokens));
     if (widget_tree.widgetClipsContent(node.widget) and !inside) return null;
     // Concealed disclosure content is inert: a closed — or still
     // revealing — accordion hit-tests as ONE leaf (its trigger band),
@@ -114,7 +114,7 @@ fn hitTestWidgetLayoutNode(layout: anytype, node_index: usize, point: geometry.P
         if (hitTestWidgetLayoutChildren(layout, node_index, local_point, tokens, policy)) |hit| {
             // A decorative child can delegate its press back to this widget.
             // Independent controls in unclipped content still own their hits.
-            if (policy == .interactive and tokens.corner_shape == .squircle and !inside and
+            if (policy != .file_drop and tokens.corner_shape != null and !inside and
                 node.frame.normalized().containsPoint(local_point) and widget_access.widgetClaimsPress(node.widget) and
                 widgetPressTargetIndexFromNode(layout, hit.index) == node_index) return null;
             return hit;
@@ -303,7 +303,7 @@ fn isWidgetFrameVisibleInWidgetAncestors(layout: anytype, node_index: usize) boo
 }
 
 pub fn routeWidgetPointerEvent(layout: anytype, event: WidgetPointerEvent, tokens: DesignTokens, output: []WidgetEventRouteEntry) Error!WidgetEventRoute {
-    const routing = if (tokens.corner_shape == .squircle) null else tokens.widget_routing_policy orelse portable.owner(layout);
+    const routing = if (tokens.corner_shape != null) null else tokens.widget_routing_policy orelse portable.owner(layout);
     if (routing) |owner| {
         const phase: u8 = switch (event.phase) {
             .hover => 0,
@@ -322,7 +322,7 @@ pub fn routeWidgetPointerEvent(layout: anytype, event: WidgetPointerEvent, token
     } else hitTestWidgetLayout(layout, event.point, tokens) orelse return .{ .entries = output[0..0] };
     const entries = try routeWidgetEventPath(layout, target.index, output);
     var press = widgetPressTargetForHit(layout, target);
-    if (tokens.corner_shape == .squircle and event.phase == .up and event.captured_id != null and press != null) {
+    if (tokens.corner_shape != null and event.phase == .up and event.captured_id != null and press != null) {
         // Capture delivers the release for cleanup. Only activate if the
         // visible hit still delegates to the same control.
         const hit = hitTestWidgetLayout(layout, event.point, tokens);
@@ -376,7 +376,7 @@ pub fn routeWidgetKeyboardEvent(layout: anytype, event: WidgetKeyboardEvent, out
 }
 
 pub fn routeWidgetFileDropEvent(layout: anytype, event: WidgetFileDropEvent, tokens: DesignTokens, output: []WidgetEventRouteEntry) Error!WidgetEventRoute {
-    if (tokens.corner_shape == .squircle) {
+    if (tokens.corner_shape != null) {
         if (event.paths.len == 0) return .{ .entries = output[0..0] };
         const target = hitTestWidgetLayoutWithPolicy(layout, event.point, tokens, .file_drop) orelse return .{ .entries = output[0..0] };
         return .{ .target = target, .entries = try routeWidgetEventPath(layout, target.index, output) };

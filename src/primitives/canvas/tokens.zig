@@ -1874,7 +1874,9 @@ pub const DesignTokens = struct {
     colors: ColorTokens = ColorTokens.light(),
     typography: TypographyTokens = .{},
     spacing: SpacingTokens = .{},
-    corner_shape: canvas.CornerShape = .circular,
+    /// Omitted keeps circular painting and legacy rectangular hit areas.
+    /// An explicit shape also defines the pointer boundary.
+    corner_shape: ?canvas.CornerShape = null,
     radius: RadiusTokens = .{},
     stroke: StrokeTokens = .{},
     states: StateTokens = .{},

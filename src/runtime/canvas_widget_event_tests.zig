@@ -160,6 +160,38 @@ test "runtime tracks retained canvas widget cursor intent" {
     try std.testing.expectEqual(platform.Cursor.arrow, harness.null_platform.view_cursor);
 }
 
+test "mouse movement alone enters and leaves explicit button corners" {
+    const harness = try TestHarness().create(std.testing.allocator, .{});
+    defer harness.destroy(std.testing.allocator);
+    harness.null_platform.gpu_surfaces = true;
+    var context: u8 = 0;
+    const app = App{ .context = &context, .name = "corner-hover", .source = platform.WebViewSource.html("") };
+    try harness.start(app);
+    const frame = geometry.RectF.init(0, 0, 140, 72);
+    _ = try harness.runtime.createView(.{ .window_id = 1, .label = "canvas", .kind = .gpu_surface, .frame = frame });
+    var nodes: [1]canvas.WidgetLayoutNode = undefined;
+    const layout = try canvas.layoutWidgetTree(.{ .id = 1, .kind = .button, .style = .{ .radius = 36 } }, frame, &nodes);
+    _ = try harness.runtime.setCanvasWidgetLayout(1, "canvas", layout);
+
+    const view = &harness.runtime.views[0];
+    for ([_]canvas.CornerShape{ .circular, .squircle }) |shape| {
+        view.widget_tokens.corner_shape = shape;
+        for ([_]f32{ 3, 8, 15, 8, 3 }) |d| {
+            try harness.runtime.dispatchPlatformEvent(app, .{ .gpu_surface_input = .{
+                .window_id = 1,
+                .label = "canvas",
+                .kind = .pointer_move,
+                .x = d,
+                .y = d,
+            } });
+            const state = view.canvasWidgetRenderState();
+            const inside = d == 15 or (d == 8 and shape == .squircle);
+            try std.testing.expectEqual(inside, state.hovered_id == 1);
+            try std.testing.expect(state.pressed_id == null);
+        }
+    }
+}
+
 test "composite list row hovers as one surface: wash, cursor, and pressed wash cover the row" {
     const TestApp = struct {
         fn app(self: *@This()) App {
