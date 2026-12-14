@@ -1885,10 +1885,10 @@ static int d3d12_dev_glyphs_available(void *impl) {
   return 0;  // the D3D12 glyph pipelines arrive with the text stage; until then text falls back
 }
 
-static int d3d12_dev_atlas_upload(void *impl, int color, int page, int x, int y, int w, int h,
-                                  const void *pixels, int stride) {
-  (void)impl; (void)color; (void)page; (void)x; (void)y; (void)w; (void)h; (void)pixels;
-  (void)stride;
+static int d3d12_dev_atlas_upload(void *impl, int color, int page, int pageW, int pageH, int x,
+                                  int y, int w, int h, const void *pixels, int stride) {
+  (void)impl; (void)color; (void)page; (void)pageW; (void)pageH; (void)x; (void)y; (void)w;
+  (void)h; (void)pixels; (void)stride;
   return 0;
 }
 

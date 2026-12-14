@@ -82,6 +82,10 @@ int mt_layer_picture_present(CompBackend *b);
 /** Opens a pass over the retained picture that keeps its pixels, for a damaged frame's patch: the
  *  backend's draws go into it, and its present copies the picture to a drawable. */
 int mt_layer_picture_patch_begin(CompBackend *b, int w, int h);
+/** The retained picture's texture with no pass of ours opened, for another renderer (the GPU
+ *  scene) to patch: the patch keeps its pixels, and the present that follows copies it to a
+ *  drawable. NULL when there is no layer or the picture cannot be made. */
+id<MTLTexture> mt_layer_picture_patch_texture(CompBackend *b, int w, int h);
 /** Forgets the retained picture; the next frame that needs one makes it again. */
 void mt_layer_picture_drop(CompBackend *b);
 id<MTLRenderPipelineState> mt_backend_pipeline(CompBackend *b, const char *name);
