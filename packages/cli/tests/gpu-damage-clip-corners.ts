@@ -8,7 +8,7 @@
 //   NATIVE_WINDOW_TESTS=1 node tests/suite.ts gpu-damage-clip-corners
 
 import { spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { decodePng } from "./png.ts";
@@ -99,10 +99,15 @@ const whole = capture("whole", {
   NATIVE_WINDOW_ID: "1",
 });
 console.log(`# dir ${dir}`);
-const keep = "/private/tmp/gpu-damage-artifacts";
-mkdirSync(keep, { recursive: true });
-copyFileSync(damaged.png, join(keep, "clip-corners-damaged.png"));
-copyFileSync(whole.png, join(keep, "clip-corners-whole.png"));
+// The pictures stay somewhere a run can point at them, in a directory this run alone made: a
+// fixed path under shared /private/tmp let another local user pre-create the directory and leave
+// a symlink under one of these names, and the copy would then write wherever it pointed. mkdtemp
+// makes a fresh 0700 directory, and the writes refuse anything already at the name (`wx`) rather
+// than following it.
+const keep = mkdtempSync(join(tmpdir(), "native-gpu-damage-artifacts-"));
+writeFileSync(join(keep, "clip-corners-damaged.png"), readFileSync(damaged.png), { flag: "wx" });
+writeFileSync(join(keep, "clip-corners-whole.png"), readFileSync(whole.png), { flag: "wx" });
+console.log(`# artifacts ${keep}`);
 const gpuPatches = [...damaged.log.matchAll(/native: composite damage gpu /g)].length;
 ok("the damaged frames went through the GPU scene", gpuPatches > 0, `${gpuPatches} GPU patches`);
 
