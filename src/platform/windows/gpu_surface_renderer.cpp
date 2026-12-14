@@ -17,13 +17,14 @@
 
 namespace {
 
-/* Compact binary gpu-surface packet decoding (wire format v5).
+/* Compact binary gpu-surface packet decoding (wire format v6).
  *
  * This independent decoder deliberately repeats the encoder's tags and
  * bounds rather than sharing packed structs across the Zig/C++ ABI. A
  * version or layout disagreement is a refused present, which makes the
  * runtime resynchronize/fall back instead of drawing corrupt content. */
-constexpr uint8_t kPacketVersion = 5;
+// v6: command kind bits 7 and 6 signal squircle radii and clip masks.
+constexpr uint8_t kPacketVersion = 6;
 constexpr size_t kRetainedCommandCap = 2048;
 constexpr size_t kDirtyRectCap = kWindowsGpuDirtyRectCap;
 constexpr uint32_t kMaxSurfacePixels = 8192;
@@ -1054,6 +1055,7 @@ static bool makeRoundedGeometry(ID2D1Factory *factory, Rect input, Radius input_
             nativeSquircleCorner(p, x, y, u, v);
             auto point = [&p](int i) { return D2D1::Point2F(static_cast<float>(p[i].x), static_cast<float>(p[i].y)); };
             sink->AddLine(point(0));
+            if (u == 0 && v == 0) return;
             sink->AddBezier(D2D1::BezierSegment(point(1), point(2), point(3)));
             sink->AddBezier(D2D1::BezierSegment(point(4), point(5), point(6)));
         };
@@ -1879,7 +1881,7 @@ private:
                 for (size_t i = 0; i < pushed; ++i) backing_target_->PopLayer();
                 return false;
             }
-            backing_target_->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), mask), layer);
+            backing_target_->PushLayer(D2D1::LayerParameters(d2dRect(clip.first), mask), layer);
             ++pushed;
             releaseCom(mask);
             releaseCom(layer);

@@ -133,15 +133,25 @@ pub const ReferenceRenderSurface = struct {
     /// this only moves time.
     render_memo: ?*ReferenceRenderMemo = null,
 
-    fn insideMasks(self: ReferenceRenderSurface, x: usize, y: usize) bool {
-        var current = self.mask orelse return true;
-        const center = referencePixelCenter(x, y);
-        const point = geometry.PointF.init(center.x / self.mask_scale, center.y / self.mask_scale);
+    fn maskCoverage(self: ReferenceRenderSurface, x: usize, y: usize) f32 {
+        var current = self.mask orelse return 1;
+        const point = referencePixelCenter(x, y);
+        const scale = Affine.scale(self.mask_scale, self.mask_scale);
+        var coverage: f32 = 1;
         while (true) {
             const clip = current.command.push_clip;
-            if (!referencePointInRoundedRect(point, clip.rect, clip.radius)) return false;
-            current = current.mask orelse return true;
+            coverage *= referenceRoundedRectCoverage(point, scale.transformRect(clip.rect), referenceScaleRadius(clip.radius, scale));
+            if (coverage == 0) return 0;
+            current = current.mask orelse return coverage;
         }
+    }
+
+    fn imageCoverage(self: ReferenceRenderSurface, x: usize, y: usize, rect: geometry.RectF, radius: Radius) f32 {
+        const coverage = self.maskCoverage(x, y);
+        if (!radius.hasCorners()) return coverage;
+        const point = referencePixelCenter(x, y);
+        if (radius.shape == .squircle) return coverage * referenceRoundedRectCoverage(point, rect, radius);
+        return if (referencePointInRoundedRect(point, rect, radius)) coverage else 0;
     }
 
     pub fn init(width: usize, height: usize, pixels: []u8) Error!ReferenceRenderSurface {
@@ -517,8 +527,6 @@ pub const ReferenceRenderSurface = struct {
         // widget frame), not the fit-expanded rect a `.cover` draw fills.
         const mask_rect = command.transform.transformRect(value.dst).normalized();
         const mask_radius = referenceScaleRadius(value.radius, command.transform);
-        const has_mask = mask_radius.top_left > 0 or mask_radius.top_right > 0 or
-            mask_radius.bottom_right > 0 or mask_radius.bottom_left > 0;
         const clipped = geometry.RectF.intersection(dst_rect, draw_bounds.normalized());
         const pixel_rect = referencePixelRect(clipped, self.width, self.height) orelse return;
         const image_opacity = std.math.clamp(value.opacity, 0, 1);
@@ -544,7 +552,8 @@ pub const ReferenceRenderSurface = struct {
                 while (x < pixel_rect.x + pixel_rect.width) : (x += 1) {
                     const point = referencePixelCenter(x, y);
                     if (!dst_rect.containsPoint(point)) continue;
-                    if (!self.insideMasks(@intCast(x), @intCast(y)) or (has_mask and !referencePointInRoundedRect(point, mask_rect, mask_radius))) continue;
+                    const coverage = self.imageCoverage(x, y, mask_rect, mask_radius);
+                    if (coverage == 0) continue;
                     const column: usize = @intCast(@as(i64, @intCast(x)) - dst_x0);
                     const row: usize = @intCast(@as(i64, @intCast(y)) - dst_y0);
                     const offset = (row * panel.width + column) * 4;
@@ -556,7 +565,7 @@ pub const ReferenceRenderSurface = struct {
                         self.pixels[index + 2],
                         self.pixels[index + 3],
                     };
-                    const out = blendRgba8(dst, rgba8ToColor(sample), command.opacity * image_opacity);
+                    const out = blendRgba8(dst, rgba8ToColor(sample), command.opacity * image_opacity * coverage);
                     self.pixels[index + 0] = out[0];
                     self.pixels[index + 1] = out[1];
                     self.pixels[index + 2] = out[2];
@@ -571,7 +580,8 @@ pub const ReferenceRenderSurface = struct {
             while (x < pixel_rect.x + pixel_rect.width) : (x += 1) {
                 const point = referencePixelCenter(x, y);
                 if (!dst_rect.containsPoint(point)) continue;
-                if (!self.insideMasks(@intCast(x), @intCast(y)) or (has_mask and !referencePointInRoundedRect(point, mask_rect, mask_radius))) continue;
+                const coverage = self.imageCoverage(x, y, mask_rect, mask_radius);
+                if (coverage == 0) continue;
                 const u = std.math.clamp((point.x - dst_rect.x) / dst_rect.width, 0, 1);
                 const v = std.math.clamp((point.y - dst_rect.y) / dst_rect.height, 0, 1);
                 const sample = referenceSampleImage(image, src_rect, sample_bounds, u, v, value.sampling);
@@ -582,7 +592,7 @@ pub const ReferenceRenderSurface = struct {
                     self.pixels[index + 2],
                     self.pixels[index + 3],
                 };
-                const out = blendRgba8(dst, rgba8ToColor(sample), command.opacity * image_opacity);
+                const out = blendRgba8(dst, rgba8ToColor(sample), command.opacity * image_opacity * coverage);
                 self.pixels[index + 0] = out[0];
                 self.pixels[index + 1] = out[1];
                 self.pixels[index + 2] = out[2];
@@ -725,7 +735,8 @@ pub const ReferenceRenderSurface = struct {
             while (x < pixel_rect.x + pixel_rect.width) : (x += 1) {
                 const x_i: i64 = @intCast(x);
                 const y_i: i64 = @intCast(y);
-                if (!self.insideMasks(x, y)) continue;
+                const coverage = self.maskCoverage(x, y);
+                if (coverage == 0) continue;
                 const blurred = if (kernel) |weights|
                     referenceBlurSampleWithKernel(scratch, self.width, self.height, x_i, y_i, kernel_radius, weights)
                 else
@@ -737,7 +748,7 @@ pub const ReferenceRenderSurface = struct {
                     self.pixels[index + 2],
                     self.pixels[index + 3],
                 };
-                const out = referenceMixRgba8(dst, blurred, command.opacity);
+                const out = referenceMixRgba8(dst, blurred, command.opacity * coverage);
                 self.pixels[index + 0] = out[0];
                 self.pixels[index + 1] = out[1];
                 self.pixels[index + 2] = out[2];
@@ -945,7 +956,8 @@ pub const ReferenceRenderSurface = struct {
     }
 
     fn blendPixel(self: ReferenceRenderSurface, x: usize, y: usize, color: Color, opacity: f32) void {
-        if (!self.insideMasks(x, y)) return;
+        const mask = self.maskCoverage(x, y);
+        if (mask == 0) return;
         const index = (y * self.width + x) * 4;
         const dst = [4]u8{
             self.pixels[index + 0],
@@ -953,7 +965,7 @@ pub const ReferenceRenderSurface = struct {
             self.pixels[index + 2],
             self.pixels[index + 3],
         };
-        const out = blendRgba8(dst, color, opacity);
+        const out = blendRgba8(dst, color, opacity * mask);
         self.pixels[index + 0] = out[0];
         self.pixels[index + 1] = out[1];
         self.pixels[index + 2] = out[2];
@@ -965,7 +977,8 @@ pub const ReferenceRenderSurface = struct {
     /// can tell an AA fringe from a translucent wash — see
     /// `CoverageBlend`).
     fn blendPixelCoverage(self: ReferenceRenderSurface, x: usize, y: usize, color: Color, coverage: f32, opacity: f32, blend: CoverageBlend) void {
-        if (!self.insideMasks(x, y)) return;
+        const mask = self.maskCoverage(x, y);
+        if (mask == 0) return;
         const index = (y * self.width + x) * 4;
         const dst = [4]u8{
             self.pixels[index + 0],
@@ -973,7 +986,7 @@ pub const ReferenceRenderSurface = struct {
             self.pixels[index + 2],
             self.pixels[index + 3],
         };
-        const out = blendRgba8Coverage(dst, color, coverage, opacity, blend);
+        const out = blendRgba8Coverage(dst, color, coverage * mask, opacity, blend);
         self.pixels[index + 0] = out[0];
         self.pixels[index + 1] = out[1];
         self.pixels[index + 2] = out[2];

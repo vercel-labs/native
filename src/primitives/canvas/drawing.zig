@@ -113,6 +113,10 @@ pub const Radius = struct {
     bottom_right: f32 = 0,
     bottom_left: f32 = 0,
 
+    pub fn hasCorners(self: Radius) bool {
+        return @max(self.top_left, self.top_right, self.bottom_left, self.bottom_right) > 0;
+    }
+
     pub fn all(value: f32) Radius {
         return .{
             .top_left = value,

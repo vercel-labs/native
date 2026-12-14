@@ -806,6 +806,28 @@ test "runtime routes captured canvas pointer drags without outside release activ
         .y = 28,
     } });
     try std.testing.expectEqual(@as(u32, 1), app_state.command_count);
+
+    // Releasing over the transparent corner ends capture without a command.
+    harness.runtime.views[0].widget_tokens.corner_shape = .squircle;
+    harness.runtime.views[0].widget_tokens.radius.lg = 16;
+    try harness.runtime.dispatchPlatformEvent(app, .{ .gpu_surface_input = .{
+        .window_id = 1,
+        .label = "canvas",
+        .kind = .pointer_down,
+        .x = 20,
+        .y = 28,
+    } });
+    try std.testing.expectEqual(@as(canvas.ObjectId, 2), harness.runtime.views[0].canvas_widget_pressed_id);
+    try harness.runtime.dispatchPlatformEvent(app, .{ .gpu_surface_input = .{
+        .window_id = 1,
+        .label = "canvas",
+        .kind = .pointer_up,
+        .x = 12.5,
+        .y = 16.5,
+    } });
+    try std.testing.expectEqual(@as(canvas.ObjectId, 2), app_state.last_target_id);
+    try std.testing.expectEqual(@as(canvas.ObjectId, 0), harness.runtime.views[0].canvas_widget_pressed_id);
+    try std.testing.expectEqual(@as(u32, 1), app_state.command_count);
 }
 
 test "runtime cancels captured canvas widget pointers without activation" {

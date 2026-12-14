@@ -39,6 +39,7 @@ const Facts = struct {
         if (value) |r| try self.record(r);
     }
     fn command(self: *Facts, value: gpu.CanvasGpuCommand) !void {
+        std.debug.assert(value.mask == null);
         const start = self.bytes.items.len;
         try self.appendWord(0);
         try self.appendWord(@intFromEnum(value.kind));
@@ -306,6 +307,7 @@ pub fn gather(commands: []const canvas.RenderCommand, bounds: @import("geometry"
 /// Preserve the complete compiled payloads through serialization. Their slices
 /// borrow the render plan; the caller owns the materialized command storage.
 pub fn gatherMaterialized(commands: []const canvas.RenderCommand, bounds: @import("geometry").RectF, current: anytype, materialized: ?[]gpu.CanvasGpuCommand, policy: Policy) ?usize {
+    if (canvas.RenderCommand.needsNativeCorners(commands)) return null;
     const capacity = @min(commands.len, current.len);
     const packets = allocator.alloc(gpu.CanvasGpuCommand, capacity) catch @panic("packet gather allocation failed");
     defer allocator.free(packets);

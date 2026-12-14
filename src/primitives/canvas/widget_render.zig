@@ -1322,18 +1322,22 @@ fn pixelSnapTextPoint(tokens: DesignTokens, point: geometry.PointF) geometry.Poi
 }
 
 fn emitWidgetBackdropBlur(builder: *Builder, widget: Widget, tokens: DesignTokens) Error!void {
-    if (tokens.control_command_policy != null) {
+    if (tokens.control_command_policy != null and tokens.corner_shape == .circular) {
         var plan = effect_plans.Plan.init(.backdrop, widget, tokens, null);
         plan.run();
         return executeEffectPlan(builder, plan);
     }
     const radius = widgetBackdropBlur(widget, tokens);
     if (radius <= 0 or widget.frame.normalized().isEmpty()) return;
+    // The backdrop precedes child clipping and belongs to the surface itself.
+    const corners = if (tokens.corner_shape == .squircle) widgetCornerRadius(widget, tokens) else Radius{};
+    if (corners.hasCorners()) try builder.pushClip(.{ .rect = widget.frame, .radius = corners });
     try builder.blur(.{
         .id = widgetPartId(widget.id, 12),
         .rect = widget.frame,
         .radius = radius,
     });
+    if (corners.hasCorners()) try builder.popClip();
 }
 
 pub fn widgetBackdropBlur(widget: Widget, tokens: DesignTokens) f32 {
@@ -1439,13 +1443,14 @@ pub fn widgetCornerRadius(widget: Widget, tokens: DesignTokens) Radius {
         .menu_item, .list_item => style.controlRadius(widget, style.listItemControlVisualTokens(widget, tokens), if (widget.kind == .menu_item) tokens.radius.sm else tokens.radius.md),
         .avatar, .badge => style.componentPillRadius(widget, style.componentControlVisualTokens(widget, tokens), widget.frame.height * 0.5),
         .stack, .row, .column, .grid, .image, .media_surface => style.widgetRadius(widget, 0),
+        .accordion => controlRadius(widget, surfaceControlVisualTokens(widget, tokens), 0),
         .tabs => style.controlRadius(widget, tokens.controls.tabs, tokens.radius.lg),
         .segmented_control => widget_render_controls.segmentedTriggerRadius(widget, style.selectionControlVisualTokens(widget, tokens), tokens),
         .progress => style.controlRadius(widget, style.selectionControlVisualTokens(widget, tokens), @min(tokens.radius.md, widget.frame.height * 0.5)),
         .skeleton => style.controlRadius(widget, style.componentControlVisualTokens(widget, tokens), tokens.radius.md),
         else => surfaceClipRadius(widget, tokens),
     };
-    radius.shape = tokens.corner_shape;
+    if (radius.hasCorners()) radius.shape = tokens.corner_shape;
     return radius;
 }
 

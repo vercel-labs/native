@@ -475,8 +475,7 @@ fn writeCanvasGpuImageJson(image: ?CanvasGpuImage, writer: anytype) !void {
 }
 
 fn radiusIsSet(radius: Radius) bool {
-    return radius.top_left > 0 or radius.top_right > 0 or
-        radius.bottom_right > 0 or radius.bottom_left > 0;
+    return radius.hasCorners();
 }
 
 fn writeCanvasGpuTextJson(text: ?CanvasGpuText, writer: anytype) !void {
@@ -1012,7 +1011,7 @@ fn writeGlyphsJson(glyphs: []const Glyph, writer: anytype) !void {
 }
 
 // ---------------------------------------------------------------------------
-// Compact binary gpu-surface packet encoding (wire format v5).
+// Compact binary gpu-surface packet encoding (wire format v6).
 //
 // The version this comment names, the `binary_packet_version` constant
 // below, and both host decoders' spec comments (appkit_host.m and the
@@ -1051,6 +1050,10 @@ fn writeGlyphsJson(glyphs: []const Glyph, writer: anytype) !void {
 // font override, final pen x/baseline, and advance; synthesized elision
 // markers ride as positioned UTF-8 fragments.
 //
+// v6 (from v5): command kind bit 7 selects squircle radii. Bit 6 adds
+// a mask count (u8) and that many { rect f32[4], radius f32[4] } pairs
+// after the optional clip and before the transform, innermost first.
+//
 // Layout:
 //   "NSGP" u8[4] | version u8 | load_action u8 (1 load / 2 clear /
 //     3 patch) | flags u8 (bit0 scissor, bit1 dirty rect list) | reserved u8
@@ -1068,7 +1071,7 @@ fn writeGlyphsJson(glyphs: []const Glyph, writer: anytype) !void {
 //     | order_count u32 | order keys u64[]
 
 pub const binary_packet_magic = "NSGP";
-pub const binary_packet_version: u8 = 5;
+pub const binary_packet_version: u8 = 6;
 
 /// Most dirty rects a patch header carries: enough to keep far-apart
 /// small changes (a switch plus a status line) from fusing into a
@@ -1320,7 +1323,7 @@ fn writeCanvasGpuCommandBinary(command: CanvasGpuCommand, writer: anytype) !void
     // High bits extend the kind without changing circular command bytes.
     const squircle = switch (command.shape) {
         inline .rounded_rect, .stroke_rect => |v| v.radius.shape == .squircle,
-        else => if (command.image) |v| v.radius.shape == .squircle else command.effect == .shadow and command.effect.shadow.radius.shape == .squircle,
+        else => if (command.image) |v| v.radius.shape == .squircle and radiusIsSet(v.radius) else command.effect == .shadow and command.effect.shadow.radius.shape == .squircle,
     };
     var kind = binaryCommandKindCode(command.kind);
     if (squircle) kind |= 0x80;

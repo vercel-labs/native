@@ -453,6 +453,8 @@ pub const RenderPlanner = struct {
     opacity_stack: [max_render_state_stack]f32 = undefined,
     opacity_stack_len: usize = 0,
 
+    /// Reserve one slot per draw and per rounded squircle clip. The display
+    /// list length is a sufficient upper bound. Masks live in the buffer tail.
     pub fn init(commands: []RenderCommand) RenderPlanner {
         return .{ .commands = commands };
     }
@@ -500,7 +502,7 @@ pub const RenderPlanner = struct {
         self.clip_stack_len += 1;
 
         const transformed_clip = self.state.transform.transformRect(clip.rect);
-        if (clip.radius.shape == .squircle) {
+        if (clip.radius.shape == .squircle and clip.radius.hasCorners()) {
             if (self.len + self.mask_count >= self.commands.len) return error.RenderListFull;
             self.mask_count += 1;
             const record = &self.commands[self.commands.len - self.mask_count];
@@ -615,7 +617,7 @@ pub const RenderBatchPlanner = struct {
     pub fn build(self: *RenderBatchPlanner, render_plan: RenderPlan) Error!RenderBatchPlan {
         self.reset();
         for (render_plan.commands, 0..) |command, index| {
-            try self.consume(command, index);
+            try self.consume(command, index, index > 0 and render_plan.commands[index - 1].mask == command.mask);
         }
         return .{
             .batches = self.batches[0..self.len],
@@ -627,9 +629,9 @@ pub const RenderBatchPlanner = struct {
         return compiled_plan.buildBatch(RenderBatchPlan, self, plan, policy, workspace);
     }
 
-    fn consume(self: *RenderBatchPlanner, command: RenderCommand, index: usize) Error!void {
+    fn consume(self: *RenderBatchPlanner, command: RenderCommand, index: usize, same_mask: bool) Error!void {
         const pipeline = renderPipelineKind(command.command);
-        if (self.len > 0 and renderBatchCanExtend(self.batches[self.len - 1], command, pipeline, index)) {
+        if (same_mask and self.len > 0 and renderBatchCanExtend(self.batches[self.len - 1], command, pipeline, index)) {
             const batch = &self.batches[self.len - 1];
             batch.command_count += 1;
             batch.bounds = geometry.RectF.unionWith(batch.bounds.normalized(), command.bounds.normalized());

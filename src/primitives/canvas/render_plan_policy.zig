@@ -120,6 +120,7 @@ fn applyRenderState(planner: anytype, list: canvas.DisplayList, request: []const
 }
 
 pub fn buildBatch(comptime Result: type, planner: anytype, plan: canvas.RenderPlan, policy: cache.Policy, workspace: *cache.Workspace) canvas.Error!Result {
+    if (canvas.RenderCommand.needsNativeCorners(plan.commands)) return planner.build(plan);
     planner.reset();
     const request = workspace.request[0 .. 32 + plan.commands.len * 48];
     @memset(request, 0);

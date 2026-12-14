@@ -162,7 +162,11 @@ pub const WidgetLayoutTree = struct {
     }
 
     pub fn routeFileDropEvent(self: WidgetLayoutTree, event: WidgetFileDropEvent, output: []WidgetEventRouteEntry) Error!WidgetEventRoute {
-        return widget_routing.routeWidgetFileDropEvent(self, event, output);
+        return self.routeFileDropEventWithTokens(event, .{}, output);
+    }
+
+    pub fn routeFileDropEventWithTokens(self: WidgetLayoutTree, event: WidgetFileDropEvent, tokens: DesignTokens, output: []WidgetEventRouteEntry) Error!WidgetEventRoute {
+        return widget_routing.routeWidgetFileDropEvent(self, event, tokens, output);
     }
 
     pub fn routeDragEvent(self: WidgetLayoutTree, event: WidgetDragEvent, output: []WidgetEventRouteEntry) Error!WidgetEventRoute {

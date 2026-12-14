@@ -2003,7 +2003,7 @@ static void NativeSdkGaussianBoxRadii(NSUInteger sigma, NSUInteger radii[3]) {
     }
 }
 
-static BOOL NativeSdkPacketApplyBlur(NSDictionary *effect, CGFloat opacity, CGContextRef context, CGFloat scale, id transformValue, BOOL hasClip, NSRect clipRect) {
+static BOOL NativeSdkPacketApplyBlur(NSDictionary *effect, CGFloat opacity, CGContextRef context, CGFloat scale, id transformValue, BOOL hasClip, NSRect clipRect, NSArray *masks) {
     if (!effect || !context) return NO;
     void *contextData = CGBitmapContextGetData(context);
     if (!contextData) return NO;
@@ -2089,6 +2089,27 @@ static BOOL NativeSdkPacketApplyBlur(NSDictionary *effect, CGFloat opacity, CGCo
         if (error != kvImageNoError) return NO;
     }
 
+    // Blur writes bitmap bytes directly, bypassing the graphics context clip.
+    // Rasterize the same paths once for both CPU and Metal readback writes.
+    __attribute__((objc_precise_lifetime)) NSMutableData *coverage = nil;
+    if (masks.count) {
+        coverage = [NSMutableData dataWithLength:regionWidth * regionHeight];
+        if (!coverage) return NO;
+        CGContextRef maskContext = CGBitmapContextCreate(coverage.mutableBytes, regionWidth, regionHeight, 8, regionWidth, NULL, (CGBitmapInfo)kCGImageAlphaOnly);
+        if (!maskContext) return NO;
+        CGContextTranslateCTM(maskContext, -(CGFloat)expandedMinX, (CGFloat)expandedMaxY);
+        CGContextScaleCTM(maskContext, normalizedScale, -normalizedScale);
+        [NSGraphicsContext saveGraphicsState];
+        [NSGraphicsContext setCurrentContext:[NSGraphicsContext graphicsContextWithCGContext:maskContext flipped:YES]];
+        for (NSDictionary *mask in masks) {
+            [NativeSdkPacketRoundedRectPath(NativeSdkPacketRect(mask[@"rect"]), mask[@"radius"]) addClip];
+        }
+        CGContextFillRect(maskContext, rect);
+        [NSGraphicsContext restoreGraphicsState];
+        CGContextRelease(maskContext);
+    }
+    const uint8_t *alpha = coverage.bytes;
+
     /* The third pass lands in firstPass. Preserve command opacity by
      * mixing that Gaussian approximation with the untouched backdrop. */
     for (NSUInteger y = minY; y < maxY; y++) {
@@ -2096,11 +2117,12 @@ static BOOL NativeSdkPacketApplyBlur(NSDictionary *effect, CGFloat opacity, CGCo
         for (NSUInteger x = minX; x < maxX; x++) {
             const NSUInteger regionX = x - expandedMinX;
             const size_t regionIndex = regionY * regionBytesPerRow + regionX * 4;
+            const CGFloat weight = alpha ? mix * alpha[regionY * regionWidth + regionX] / 255.0 : mix;
             uint8_t *out = destination + y * bytesPerRow + x * 4;
             for (NSUInteger channel = 0; channel < 4; channel++) {
                 const CGFloat original = (CGFloat)source[regionIndex + channel];
                 const CGFloat blurred = (CGFloat)firstPass[regionIndex + channel];
-                out[channel] = (uint8_t)llround(original + (blurred - original) * mix);
+                out[channel] = (uint8_t)llround(original + (blurred - original) * weight);
             }
         }
     }
@@ -2901,11 +2923,11 @@ static BOOL NativeSdkPacketDrawText(NSDictionary *text, CGFloat opacity) {
     return NativeSdkPacketDrawAttributedText(value, attributes, origin.x, origin.y, textWidth, CGFLOAT_MAX);
 }
 
-static BOOL NativeSdkPacketDrawEffect(NSDictionary *effect, CGFloat opacity, CGContextRef context, CGFloat scale, id transformValue, BOOL hasClip, NSRect clipRect) {
+static BOOL NativeSdkPacketDrawEffect(NSDictionary *effect, CGFloat opacity, CGContextRef context, CGFloat scale, id transformValue, BOOL hasClip, NSRect clipRect, NSArray *masks) {
     if (!effect) return NO;
     NSString *kind = [effect[@"kind"] isKindOfClass:[NSString class]] ? effect[@"kind"] : @"";
     if ([kind isEqualToString:@"blur"]) {
-        return NativeSdkPacketApplyBlur(effect, opacity, context, scale, transformValue, hasClip, clipRect);
+        return NativeSdkPacketApplyBlur(effect, opacity, context, scale, transformValue, hasClip, clipRect, masks);
     }
     if ([kind isEqualToString:@"shadow"]) {
         NSColor *color = NativeSdkPacketColor(effect[@"color"], opacity);
@@ -3202,7 +3224,7 @@ static BOOL NativeSdkPacketDrawCommandBody(NSDictionary *command, NSString *kind
     } else if ([kind isEqualToString:@"draw_text"]) {
         ok = NativeSdkPacketDrawText(NativeSdkPacketDictionary(command[@"text"]), opacity);
     } else if ([kind isEqualToString:@"shadow"] || [kind isEqualToString:@"blur"]) {
-        ok = NativeSdkPacketDrawEffect(NativeSdkPacketDictionary(command[@"effect"]), opacity, context, scale, command[@"transform"], hasEffectiveClip, effectiveClip);
+        ok = NativeSdkPacketDrawEffect(NativeSdkPacketDictionary(command[@"effect"]), opacity, context, scale, command[@"transform"], hasEffectiveClip, effectiveClip, command[@"masks"]);
     } else if ([kind isEqualToString:@"draw_image"]) {
         ok = NativeSdkPacketDrawImage(NativeSdkPacketDictionary(command[@"image"]), imageCache, opacity);
     } else {
@@ -3277,7 +3299,7 @@ static NSRect NativeSdkPacketAlignRectToPixels(NSRect rect, CGFloat scale, NSUIn
 }
 
 /* ---------------------------------------------------------------------------
- * Compact binary gpu-surface packet decoding (wire format v5).
+ * Compact binary gpu-surface packet decoding (wire format v6).
  *
  * Little-endian, length-prefixed, mirror of the engine's binary packet
  * encoder (serialization.zig, `writeCanvasGpuPacketBinary` and the patch
@@ -3293,6 +3315,7 @@ static NSRect NativeSdkPacketAlignRectToPixels(NSRect rect, CGFloat scale, NSUIn
  * command dictionary; v3 added the flag-gated dirty rect list after the
  * scissor; v4 added the per-command stroke end-cap code after
  * stroke_width; v5 added compact positioned glyph runs after text UTF-8.
+ * v6 reserves kind bits 7 and 6 for squircle radii and nested clip masks.
  * The version this comment names and the encoder's spec
  * comment must agree with `binary_packet_version` (serialization.zig);
  * the `test-wire-format-version-prose` build check pins all three.
@@ -3740,7 +3763,7 @@ static NSDictionary *NativeSdkPacketDictionaryFromBinary(const uint8_t *bytes, N
     if (memcmp(bytes, "NSGP", 4) != 0) return nil;
     reader.offset = 4;
     uint8_t version = NativeSdkBinaryReadU8(&reader);
-    if (version != 5) return nil;
+    if (version != 6) return nil;
     uint8_t loadActionCode = NativeSdkBinaryReadU8(&reader);
     uint8_t packetFlags = NativeSdkBinaryReadU8(&reader);
     (void)NativeSdkBinaryReadU8(&reader); /* reserved */
@@ -4716,7 +4739,7 @@ static BOOL NativeSdkCompositeBlurWriteRegion(NSDictionary *command, CGFloat sca
             continue;
         }
         /* Pixel-aligned fully-opaque solid rect: exact flat quad. */
-        if ([kind isEqualToString:@"fill_rect_solid"] && !command[@"transform"]) {
+        if ([kind isEqualToString:@"fill_rect_solid"] && !command[@"transform"] && !command[@"masks"]) {
             NSDictionary *paint = NativeSdkPacketDictionary(command[@"paint"]);
             NSDictionary *shape = NativeSdkPacketDictionary(command[@"shape"]);
             NSArray *colorArray = paint ? NativeSdkPacketArray(paint[@"color"], 4) : nil;
@@ -4879,7 +4902,7 @@ static BOOL NativeSdkCompositeBlurWriteRegion(NSDictionary *command, CGFloat sca
                     hasEffectiveClip = YES;
                 }
                 const uint64_t blurBegin = NativeSdkTimestampNanoseconds();
-                BOOL blurred = NativeSdkPacketApplyBlur(effect, opacity, bitmap, scale, command[@"transform"], hasEffectiveClip, effectiveClip);
+                BOOL blurred = NativeSdkPacketApplyBlur(effect, opacity, bitmap, scale, command[@"transform"], hasEffectiveClip, effectiveClip, command[@"masks"]);
                 self.canvasTraceDirectNs += NativeSdkTimestampNanoseconds() - blurBegin;
                 CGContextRelease(bitmap);
                 if (blurred) {
@@ -5241,11 +5264,7 @@ static BOOL NativeSdkCompositeBlurWriteRegion(NSDictionary *command, CGFloat sca
     NSGraphicsContext *graphics = [NSGraphicsContext graphicsContextWithCGContext:bitmap flipped:YES];
     [NSGraphicsContext saveGraphicsState];
     [NSGraphicsContext setCurrentContext:graphics];
-    CGFloat opacity = fmax(0.0, fmin(1.0, NativeSdkPacketNumber(command[@"opacity"], 1)));
-    if (hasCommandClip) {
-        [NSBezierPath clipRect:commandClip];
-    }
-    BOOL ok = NativeSdkPacketDrawCommandBody(command, kind, opacity, bitmap, scale, hasCommandClip, commandClip, self.canvasImageCache);
+    BOOL ok = NativeSdkPacketDrawCommand(command, bitmap, scale, NO, NSZeroRect, self.canvasImageCache);
     [NSGraphicsContext restoreGraphicsState];
     CGImageRef cgImage = ok ? CGBitmapContextCreateImage(bitmap) : NULL;
     CGContextRelease(bitmap);

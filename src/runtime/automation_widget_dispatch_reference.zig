@@ -829,7 +829,7 @@ pub fn RuntimeAutomationWidgetDispatch(comptime Runtime: type) type {
             const layout = self.views[view_index].widgetLayoutTree();
             var id = target.id;
             if (target.point) |point| {
-                const hit = layout.hitTest(point) orelse {
+                const hit = layout.hitTestWithTokens(point, self.views[view_index].widget_tokens) orelse {
                     try publishAutomationProvenanceError(server, target.view_label, 0, "no widget at the given point (view-local points; the snapshot's bounds= fields name each widget's rectangle)");
                     return error.InvalidCommand;
                 };

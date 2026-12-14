@@ -501,7 +501,7 @@ pub const Builder = struct {
         if (self.corner_shape == .squircle) switch (self.commands[self.len]) {
             inline .push_clip, .fill_rounded_rect, .stroke_rect, .draw_image, .shadow => |*v| {
                 const r = &v.radius;
-                if (@max(r.top_left, r.top_right, r.bottom_left, r.bottom_right) > 0) r.shape = .squircle;
+                if (r.hasCorners()) r.shape = .squircle;
             },
             else => {},
         };

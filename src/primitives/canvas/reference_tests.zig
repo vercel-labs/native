@@ -2120,6 +2120,10 @@ test "squircle theme keeps numeric overrides and aligns fills, strokes, masks an
             var pixels: [40 * 40 * 4]u8 = undefined;
             const surface = try ReferenceRenderSurface.init(40, 40, &pixels);
             try surface.renderPass(.{ .full_repaint = true, .commands = plan.commands, .surface_size = .init(40, 40) }, Color.rgb8(0, 0, 0));
+            if (i == 2 and shaped) {
+                const edge = surface.pixelRgba8(3, 3)[0];
+                try std.testing.expect(edge > 0 and edge < 255);
+            }
             try std.testing.expectEqual(@as(u8, if (i == 2 and !shaped) 255 else 0), surface.pixelRgba8(0, 0)[0]);
             try std.testing.expectEqual(@as(u8, if (shaped or i == 2) 255 else 0), surface.pixelRgba8(if (i == 1) 3 else 4, if (i == 1) 3 else 4)[0]);
         }
@@ -2133,7 +2137,7 @@ test "squircle clips nest, restore and survive GPU serialization" {
     const draw = CanvasCommand{ .fill_rounded_rect = .{ .rect = rect, .radius = radius, .fill = .{ .color = Color.rgb8(0, 0, 0) } } };
     const commands = [_]CanvasCommand{
         .{ .push_clip = .{ .rect = rect, .radius = radius } },
-        .{ .push_clip = .{ .rect = .init(1, 1, 38, 38), .radius = radius } },
+        .{ .push_clip = .{ .rect = rect, .radius = radius } },
         draw,
         .pop_clip,
         draw,
@@ -2145,6 +2149,18 @@ test "squircle clips nest, restore and survive GPU serialization" {
     const nested = canvas.canvasGpuCommandFromRenderCommand(plan.commands[0], 0);
     const single = canvas.canvasGpuCommandFromRenderCommand(plan.commands[1], 0);
     const bare = canvas.canvasGpuCommandFromRenderCommand(plan.commands[2], 0);
+    var batches: [3]RenderBatch = undefined;
+    var batch_planner = RenderBatchPlanner.init(&batches);
+    // The first two rectangular scissor bounds coincide, but the mask stacks differ.
+    try std.testing.expectEqual(3, (try batch_planner.build(plan)).batchCount());
+    const square = [_]CanvasCommand{
+        .{ .push_clip = .{ .rect = rect, .radius = .{ .shape = .squircle } } },
+        draw,
+        .pop_clip,
+    };
+    var slot: [1]RenderCommand = undefined;
+    const square_plan = try (DisplayList{ .commands = &square }).renderPlan(&slot);
+    try std.testing.expect(square_plan.commands[0].mask == null);
     try std.testing.expect(nested.mask.?.mask == single.mask);
     try std.testing.expect(bare.mask == null);
     var circular = bare;
@@ -2156,4 +2172,20 @@ test "squircle clips nest, restore and survive GPU serialization" {
         try @import("serialization.zig").writeCanvasGpuCommandBinaryKeyed(0, command, &writer);
         try std.testing.expectEqual(tag, writer.buffered()[8]);
     }
+}
+
+test "squircle surface masks its own backdrop before child clipping" {
+    const widget = Widget{ .id = 1, .kind = .card, .frame = .init(0, 0, 40, 40), .style = .{ .radius = 20 }, .backdrop_blur = 4 };
+    var list: [16]CanvasCommand = undefined;
+    var builder = Builder.init(&list);
+    try canvas.emitWidgetTree(&builder, widget, .{ .corner_shape = .squircle });
+    var storage: [list.len]RenderCommand = undefined;
+    const plan = try builder.displayList().renderPlan(&storage);
+    for (plan.commands) |draw| {
+        if (draw.command != .blur) continue;
+        const mask = draw.mask orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(f32, 20), mask.command.push_clip.radius.top_left);
+        return;
+    }
+    return error.TestUnexpectedResult;
 }

@@ -3100,3 +3100,62 @@ test "axis layout overflow is reported past the float-noise epsilon" {
     const overflow = widget_layout.axisLayoutOverflow(400, 446) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(f32, 46), overflow);
 }
+
+test "squircle file drops respect the target and clipping ancestors" {
+    const rect = geometry.RectF.init(0, 0, 40, 40);
+    var nodes = [_]WidgetLayoutNode{
+        .{ .depth = 0, .frame = rect, .widget = .{ .id = 1, .kind = .card, .layout = .{ .clip_content = true }, .style = .{ .radius = 20 } } },
+        .{ .depth = 1, .parent_index = 0, .frame = rect, .widget = .{ .id = 2, .kind = .button, .style = .{ .radius = 0 }, .semantics = .{ .actions = .{ .drop_files = true } } } },
+    };
+    const layout = WidgetLayoutTree{ .nodes = &nodes };
+    var buffer: [8]WidgetEventRouteEntry = undefined;
+    const tokens = DesignTokens{ .corner_shape = .squircle };
+    var event = WidgetFileDropEvent{ .point = .init(0.5, 0.5), .paths = &.{"demo.txt"} };
+    try std.testing.expect((try layout.routeFileDropEvent(event, &buffer)).target != null);
+    try std.testing.expect((try layout.routeFileDropEventWithTokens(event, tokens, &buffer)).target == null);
+    nodes[0].widget.layout.clip_content = false;
+    try std.testing.expect((try layout.routeFileDropEventWithTokens(event, tokens, &buffer)).target != null);
+    nodes[1].widget.style.radius = 20;
+    try std.testing.expect((try layout.routeFileDropEventWithTokens(event, tokens, &buffer)).target == null);
+    event.point = .init(4.5, 4.5);
+    try std.testing.expect((try layout.routeFileDropEventWithTokens(event, tokens, &buffer)).target != null);
+    nodes[0].widget.transform = Affine.translate(60, 0);
+    try std.testing.expect((try layout.routeFileDropEventWithTokens(event, tokens, &buffer)).target == null);
+    event.point.x += 60;
+    try std.testing.expect((try layout.routeFileDropEventWithTokens(event, tokens, &buffer)).target != null);
+}
+
+test "squircle corners exclude delegated presses without clipping independent controls" {
+    const rect = geometry.RectF.init(0, 0, 40, 40);
+    var nodes = [_]WidgetLayoutNode{
+        .{ .depth = 0, .frame = rect, .widget = .{ .id = 1, .kind = .row, .style = .{ .radius = 20 }, .semantics = .{ .actions = .{ .press = true } } } },
+        .{ .depth = 1, .parent_index = 0, .frame = rect, .widget = .{ .id = 2, .kind = .text } },
+    };
+    const layout = WidgetLayoutTree{ .nodes = &nodes };
+    const tokens = DesignTokens{ .corner_shape = .squircle };
+    const corner = geometry.PointF.init(0.5, 0.5);
+    try std.testing.expect(layout.hitTest(corner) != null);
+    try std.testing.expect(layout.hitTestWithTokens(corner, tokens) == null);
+    nodes[1].widget.kind = .button;
+    nodes[1].widget.style.radius = 0;
+    try std.testing.expectEqual(nodes[1].widget.id, layout.hitTestWithTokens(corner, tokens).?.id);
+    const render = @import("widget_render.zig");
+    try std.testing.expectEqual(.circular, render.widgetCornerRadius(nodes[1].widget, tokens).shape);
+    nodes[0].widget.kind = .accordion;
+    try std.testing.expect(layout.hitTestWithTokens(corner, tokens) == null);
+}
+
+test "squircle capture delivers release without activating a cut-off corner" {
+    const rect = geometry.RectF.init(0, 0, 40, 40);
+    const nodes = [_]WidgetLayoutNode{.{ .depth = 0, .frame = rect, .widget = .{ .id = 1, .kind = .button, .style = .{ .radius = 20 } } }};
+    const layout = WidgetLayoutTree{ .nodes = &nodes };
+    var buffer: [4]WidgetEventRouteEntry = undefined;
+    const tokens = DesignTokens{ .corner_shape = .squircle };
+    var release = WidgetPointerEvent{ .phase = .up, .captured_id = 1, .point = .init(0.5, 0.5) };
+    const route = try layout.routePointerEventWithTokens(release, tokens, &buffer);
+    try std.testing.expect(route.target != null and route.entries.len > 0);
+    try std.testing.expect(route.press_target == null);
+    try std.testing.expect((try layout.routePointerEventWithTokens(release, .{}, &buffer)).press_target != null);
+    release.point = .init(4.5, 4.5);
+    try std.testing.expect((try layout.routePointerEventWithTokens(release, tokens, &buffer)).press_target != null);
+}
