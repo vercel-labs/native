@@ -23,6 +23,7 @@ import { display, isReplaced, borderPx } from "./layout/box-model.ts";
 import { hostCompositorOn } from "./host.ts";
 import { isScrollContainer } from "./layout/flex.ts";
 import { noteUnknown } from "./retained.ts";
+import { ownDetach } from "./own-detach.ts";
 
 /** Room around a box for antialiased edges and small overhangs; shadows and outlines add more. */
 const SLACK = 24;
@@ -318,17 +319,20 @@ function addFollowingSiblingDamage(node: Node, rects: number[][]): void {
   let child: Node = node;
   let parent: Node | null = node.parentElement;
   while (parent !== null) {
-    const next = firstFollowingInFlow(parent, child);
-    if (next !== null) {
+    const following = followingInFlow(parent, child);
+    if (following !== null) {
       // Boxes after this one move only when the flow past it moved: the box the change climbs
       // through has itself moved or resized (a nested box growing), or it paints in place while
-      // the box after it moved (a last child's bottom margin collapsing out through it, or a
-      // float under it growing past its own box). Both painting where the presented list left
-      // them cannot have pushed anything, however the content moved inside `child` (a button
-      // crossing a sticky header's row, say). The subtree ink is cached from the full paint and
-      // cannot tell any of this; this reads the boxes' own places now. Without a record for
-      // either box, the parent paints.
-      if (child !== node && stillAtPresentedPlace(child) && stillAtPresentedPlace(next)) return;
+      // the boxes after it moved (a last child's bottom margin collapsing out through it, or a
+      // float under it growing past its own box). All of them painting where the presented list
+      // left them cannot have pushed anything, however the content moved inside `child` (a button
+      // crossing a sticky header's row, say). The first box alone is not enough: a growing float
+      // leaves the block beside it in place and moves a later sibling that clears it. A box that
+      // moves pushes the boxes after it, so that later sibling is the last one in flow. The
+      // subtree ink is cached from the full paint and cannot tell any of this; this reads the
+      // boxes' own places now. Without a record for any of them, the parent paints.
+      if (child !== node && stillAtPresentedPlace(child) &&
+        stillAtPresentedPlace(following[0]) && stillAtPresentedPlace(following[1])) return;
       const box = paintBoundsOf(parent);
       if (box !== null) rects.push(box);
       return;
@@ -352,10 +356,14 @@ function stillAtPresentedPlace(node: Node): boolean {
   return before !== undefined && now !== null && sameBounds(before, now);
 }
 
-/** The first box `parent` lays out in flow after `child`, or null when nothing follows it. */
-function firstFollowingInFlow(parent: Node, child: Node): Node | null {
+/** The first and last boxes `parent` lays out in flow after `child`, or null when nothing follows
+ *  it. A box that moves pushes the boxes after it, so this pair tells whether the flow past
+ *  `child` moved: a box between two boxes that stayed put cannot have moved on its own. */
+function followingInFlow(parent: Node, child: Node): [Node, Node] | null {
   const kids = parent.kids;
   let after = false;
+  let first: Node | null = null;
+  let last: Node | null = null;
   for (let i = 0; i < kids.length; i++) {
     const k = kids[i];
     if (k === child) {
@@ -369,9 +377,10 @@ function firstFollowingInFlow(parent: Node, child: Node): Node | null {
       if (display(k) === P.D_NONE) continue;
       if (k.sv[P.P_POSITION] === P.POS_ABSOLUTE || k.sv[P.P_POSITION] === P.POS_FIXED) continue;
     }
-    return k;
+    if (first === null) first = k;
+    last = k;
   }
-  return null;
+  return first === null || last === null ? null : [first, last];
 }
 
 /** Whether a text run holds a glyph that takes room. */
@@ -536,9 +545,12 @@ export function endDamageFrame(): void {
 
 let inkCache = new Map<Node, number[] | null>();
 /** Each box's own bounds as the last presented list holds them (a full paint or a damaged one
- *  that was painted), or the map a full paint fills for the next list. */
+ *  that was painted). A full paint replaces the map, so boxes that left the page drop out of it
+ *  instead of being kept alive by their entries. */
 let lastOwn = new Map<Node, number[]>();
 let recordingOwn: Map<Node, number[]> | null = null;
+/** The map a presented full paint is filling; it becomes `lastOwn` when that walk ends. */
+let fullOwn: Map<Node, number[]> | null = null;
 
 /** The page box a node's own painting can reach, without its children. */
 function ownInk(el: Node, x: number, y: number, w: number, h: number): number[] {
@@ -642,23 +654,34 @@ export function recordFullInk(root: Node): void {
   // The reuse record is this frame's, made by computeDamage: the damage verification paints its
   // reference frame between computing the damage and painting it.
   beginInk();
-  // A full paint reads every box, so it refreshes the whole record of their own places.
-  beginOwnRecord();
   subtreeInk(root);
-  endOwnRecord();
   lastInk = inkCache;
   lastInkPrimed = true;
+  // A scroll container that left the page keeps no thumb record: nothing reads it again, and the
+  // map would hold the container for good.
+  for (const el of lastThumbs.keys()) if (!el.isConnected) lastThumbs.delete(el);
 }
 
-/** Called before a presented paint walk (a full paint or a damaged one): the boxes it reads
- *  update the record in place. A damaged walk culls the boxes outside its regions, and those keep
- *  the place the presented list still holds for them, so the record stays a description of that
- *  list rather than of the last walk. */
+/** Called before a presented full paint's walk: it reads every box, so it records a list of their
+ *  own places from scratch. Replacing the map is what lets a box that left the page go: keeping
+ *  it in the old one would hold its whole subtree in memory for as long as the page runs. */
+export function beginFullOwnRecord(): void {
+  fullOwn = new Map();
+  recordingOwn = fullOwn;
+}
+
+/** Called before a presented damaged paint's walk: the boxes it reads update the record in place.
+ *  The ones it culls keep the place the presented list still holds for them, so the record stays a
+ *  description of that list rather than of the last walk. */
 export function beginOwnRecord(): void {
   recordingOwn = lastOwn;
 }
 
 export function endOwnRecord(): void {
+  if (fullOwn !== null) {
+    lastOwn = fullOwn;
+    fullOwn = null;
+  }
   recordingOwn = null;
 }
 
@@ -670,3 +693,26 @@ export function noteOwnPlace(el: Node, box: number[]): void {
 export function inkPrimed(): boolean {
   return lastInkPrimed;
 }
+
+/** How many boxes the record of the presented list's own places holds: a full paint replaces it,
+ *  so a count that keeps climbing is a page replacing painted subtrees. */
+export function ownPlaceCount(): number {
+  return lastOwn.size;
+}
+
+/** A subtree left the page: its boxes can't paint again, so the record of their own places drops
+ *  them. The maps hold the nodes themselves, and a page that replaces painted subtrees would grow
+ *  them for as long as it runs. */
+function forgetOwnPlaces(root: Node): void {
+  if (lastOwn.size === 0 && lastInk.size === 0 && lastThumbs.size === 0) return;
+  const work: Node[] = [root];
+  while (work.length > 0) {
+    const node = work.pop() as Node;
+    lastOwn.delete(node);
+    lastInk.delete(node);
+    lastThumbs.delete(node);
+    const kids = node.kids;
+    for (let i = 0; i < kids.length; i++) work.push(kids[i]);
+  }
+}
+ownDetach.fn = forgetOwnPlaces;

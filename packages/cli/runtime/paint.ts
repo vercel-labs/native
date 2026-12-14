@@ -35,7 +35,7 @@ import { hasTransform, isBackFacing, pageMatrix, pageQuad, toLocalPoint } from "
 import { compositableBits } from "./animation.ts";
 import { LAYER_TRANSFORM, willChangeBits } from "./layers.ts";
 import { setPointHitsHook } from "./point-hook.ts";
-import { backdropReuses, beginOwnRecord, damage, damageSerialsText, damageTouches, damageVerify, endOwnRecord, lastInkHitsDamage,noteScrollThumb, noteOwnPlace, onDamagePath, ownPaintBox, paintBoundsOf, recordFullInk } from "./paint-damage.ts";
+import { backdropReuses, beginFullOwnRecord, beginOwnRecord, damage, damageSerialsText, damageTouches, damageVerify, endOwnRecord, lastInkHitsDamage,noteScrollThumb, noteOwnPlace, onDamagePath, ownPaintBox, paintBoundsOf, recordFullInk } from "./paint-damage.ts";
 import { setPaintBoundsHook } from "./invalidation.ts";
 import { flushLayoutHook } from "./layout-flush-hook.ts";
 import { elementFilter, elementBackdropFilter } from "./filters.ts";
@@ -4058,7 +4058,6 @@ function recordFull(root: Node, present: boolean): void {
   if (present) {
     if (damageVerify.on) referencePaint();
     else beginFullPaint();
-    beginOwnRecord();
   } else {
     referencePaint();
   }
@@ -4086,6 +4085,9 @@ function recordFull(root: Node, present: boolean): void {
     endSelectionPaint();
     return;
   }
+  // A full paint reads every box: its own places are recorded from scratch, replacing the record
+  // the last presented list left, so a box that left the page is not held there (beginFullOwnRecord).
+  if (present) beginFullOwnRecord();
   // The canvas takes the root's (or body's) background as a whole: its colour and its images.
   canvasEl = canvasSource(root);
   if (canvasEl !== null) {
