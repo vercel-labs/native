@@ -3010,6 +3010,11 @@ fn emitVectorIconWidget(builder: *Builder, widget: Widget, tokens: DesignTokens,
     try widget_render_controls.emitVectorIconWithTokens(builder, widget.id, 1, widget.frame, color, icon, tokens);
 }
 
+fn imageMaskRadius(widget: Widget) Radius {
+    // Images have no size-based rounding. Only an explicit radius masks the draw.
+    return Radius.all(nonNegative(widget.style.radius orelse 0));
+}
+
 fn emitImageWidget(builder: *Builder, widget: Widget, tokens: DesignTokens) Error!void {
     if (tokens.control_command_policy != null) return emitCompiledImage(builder, widget, tokens);
     if (widget.image_id == 0 or widget.frame.normalized().isEmpty()) return;
@@ -3022,6 +3027,7 @@ fn emitImageWidget(builder: *Builder, widget: Widget, tokens: DesignTokens) Erro
         .dst = widget.frame,
         .opacity = widget.image_opacity,
         .fit = widget.image_fit,
+        .radius = imageMaskRadius(widget),
         // Packet hosts expose filtering but no per-draw sampler-address
         // mode. Nearest sampling keeps an atlas crop from filtering
         // across its source boundary; whole-image draws stay linear.
@@ -4899,7 +4905,7 @@ fn emitCompiledImage(builder: *Builder, widget: Widget, tokens: DesignTokens) Er
     const program = leaves.Program.init(tokens, .image, 0, widget, leafFacts(widget));
     for (program.commands[0..program.count]) |command| switch (command.opcode) {
         .clip => try builder.pushClip(.{ .id = command.id, .rect = leaves.copiedFrame(tokens, widget.frame) }),
-        .image => try leafImage(builder, widget, tokens, command.id, .{}),
+        .image => try leafImage(builder, widget, tokens, command.id, imageMaskRadius(widget)),
         .unclip => try builder.popClip(),
         else => @panic("unsupported image drawing capability"),
     };
