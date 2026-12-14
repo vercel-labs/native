@@ -165,6 +165,7 @@ fn materialize(command: canvas.RenderCommand, result: []const u8, at: usize) gpu
         .kind = @enumFromInt(word(result, at + 4)),
         .pipeline = if (word(result, at + 8) == 0xffffffff) null else @enumFromInt(word(result, at + 8)),
         .bounds = command.bounds,
+        .mask = command.mask,
         .clip = command.clip,
         .opacity = command.opacity,
         .transform = command.transform,
@@ -227,7 +228,7 @@ pub fn packet(planner: anytype, pass: anytype, policy: Policy) canvas.Error!gpu.
     planner.unsupported_count = word(result, 16);
     if (word(result, 8) != 0) return error.CanvasGpuCommandListFull;
     var output: gpu.CanvasGpuPacket = .{ .frame_index = pass.frame_index, .timestamp_ns = pass.timestamp_ns, .surface_size = pass.surface_size, .scale = pass.scale, .load_action = @enumFromInt(word(result, 12)) };
-    output.preparation_policy = policy;
+    if (!canvas.RenderCommand.needsNativeCorners(pass.commands)) output.preparation_policy = policy;
     if (output.load_action == .skip) return output;
     output.scissor = pass.dirty_bounds;
     output.images = pass.images;

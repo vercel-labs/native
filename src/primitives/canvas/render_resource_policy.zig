@@ -313,6 +313,7 @@ fn applyResources(planner: anytype, bytes: []const u8) void {
 }
 pub fn resources(planner: anytype, list: anytype, policy: Policy) canvas.Error!@import("render_generic_resources.zig").RenderResourcePlan {
     planner.reset();
+    for (list.commands) |command| if (command.usesSquircle()) return planner.build(list);
     var e = facts(2, list, planner.resources.len);
     defer e.deinit();
     const end = e.data.items.len;
@@ -343,6 +344,7 @@ pub fn resources(planner: anytype, list: anytype, policy: Policy) canvas.Error!@
 }
 pub fn layers(planner: anytype, plan: anytype, policy: Policy) canvas.Error!@import("render_layers.zig").RenderLayerPlan {
     planner.reset();
+    if (canvas.RenderCommand.needsNativeCorners(plan.commands)) return planner.build(plan);
     var e = facts(1, plan, planner.layers.len);
     defer e.deinit();
     const output = alloc(add(32, mul(@min(plan.commands.len, planner.layers.len), 104)));

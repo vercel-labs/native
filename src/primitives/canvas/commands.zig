@@ -65,6 +65,13 @@ pub const CanvasCommand = union(enum) {
     shadow: Shadow,
     blur: Blur,
 
+    pub fn usesSquircle(self: CanvasCommand) bool {
+        return switch (self) {
+            inline .push_clip, .fill_rounded_rect, .stroke_rect, .draw_image, .shadow => |v| v.radius.shape == .squircle,
+            else => false,
+        };
+    }
+
     pub fn objectId(self: CanvasCommand) ?ObjectId {
         const id = switch (self) {
             .push_clip => |value| value.id,
@@ -402,6 +409,7 @@ fn nonNegative(value: f32) f32 {
 pub const max_display_list_text_bytes: usize = 32768;
 
 pub const Builder = struct {
+    corner_shape: drawing_model.CornerShape = .circular,
     commands: []CanvasCommand,
     len: usize = 0,
     /// Portable planner stamped onto emitted text as process-local context.
@@ -489,6 +497,14 @@ pub const Builder = struct {
     pub fn append(self: *Builder, command: CanvasCommand) error{DisplayListFull}!void {
         if (self.len >= self.commands.len) return error.DisplayListFull;
         self.commands[self.len] = command;
+        // Apply after widget recipes, hairline snapping and group segmentation.
+        if (self.corner_shape == .squircle) switch (self.commands[self.len]) {
+            inline .push_clip, .fill_rounded_rect, .stroke_rect, .draw_image, .shadow => |*v| {
+                const r = &v.radius;
+                if (@max(r.top_left, r.top_right, r.bottom_left, r.bottom_right) > 0) r.shape = .squircle;
+            },
+            else => {},
+        };
         self.len += 1;
     }
 

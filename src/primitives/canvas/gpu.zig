@@ -198,6 +198,7 @@ pub const CanvasGpuEffect = union(enum) {
 };
 
 pub const CanvasGpuCommand = struct {
+    mask: ?*const render_model.RenderCommand = null,
     command_index: usize,
     id: ?ObjectId = null,
     kind: CanvasGpuCommandKind,
@@ -485,6 +486,7 @@ pub fn canvasGpuCommandFromRenderCommand(command: RenderCommand, command_index: 
         .id = command.id,
         .kind = .unsupported,
         .bounds = command.bounds,
+        .mask = command.mask,
         .clip = command.clip,
         .opacity = command.opacity,
         .transform = command.transform,

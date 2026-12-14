@@ -1912,7 +1912,7 @@ export type Msg = { readonly kind: "toggle" };
 export function initialModel(): Model { return { dark: false }; }
 export function update(model: Model, msg: Msg): Model { return { dark: !model.dark }; }
 export function tokenOverrides(model: Model): ThemeDesignTokenOverrides {
-  return { typography: { display_size: 36, mono_font_id: 64 }, radius: { sm: 7 },
+  return { corner_shape: "squircle", typography: { display_size: 36, mono_font_id: 64 }, radius: { sm: 7 },
     colors: { accent: { r: 0.1, g: 0.2, b: model.dark ? 0.9 : 0.5, a: 1 } },
     controls: { button_primary: { radius: 10, stroke_width: 1 } }, pixel_snap: { geometry: true, text: true } };
 }
@@ -1920,7 +1920,8 @@ export function tokenOverrides(model: Model): ThemeDesignTokenOverrides {
   assert.equal(result.ok, true, result.diagnostics.map(d => d.message).join("\n"));
   const contract = JSON.parse(result.contract!);
   const register = contract.types.structs.find((record: { name: string }) => record.name === "ThemeDesignTokenOverrides");
-  assert.equal(register.fields.length, 15);
+  assert.equal(register.fields.length, 16);
+  assert.ok(register.fields.some((field: { name: string }) => field.name === "corner_shape"));
   assert.ok(register.fields.every((field: { type: { kind: string } }) => field.type.kind === "optional"));
   const colors = contract.types.structs.find((record: { name: string }) => record.name === "ThemeColorTokenOverrides");
   const typography = contract.types.structs.find((record: { name: string }) => record.name === "ThemeTypographyTokenOverrides");

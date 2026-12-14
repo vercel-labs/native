@@ -89,6 +89,9 @@ pub const RenderState = struct {
 };
 
 pub const RenderCommand = struct {
+    /// Linked clip records live in the unused end of the render buffer,
+    /// one per shaped push (never more slots than display-list commands).
+    mask: ?*const RenderCommand = null,
     command: CanvasCommand,
     id: ?ObjectId = null,
     opacity: f32 = 1,
@@ -96,6 +99,12 @@ pub const RenderCommand = struct {
     transform: Affine = .{},
     local_bounds: geometry.RectF,
     bounds: geometry.RectF,
+
+    /// The portable fingerprint ABI only has room for four radius floats.
+    pub fn needsNativeCorners(commands: []const RenderCommand) bool {
+        for (commands) |item| if (item.mask != null or item.command.usesSquircle()) return true;
+        return false;
+    }
 };
 
 pub const CanvasRenderOverride = struct {
@@ -438,6 +447,9 @@ pub const RenderPlanner = struct {
     bounds_value: ?geometry.RectF = null,
     clip_stack: [max_render_state_stack]?geometry.RectF = undefined,
     clip_stack_len: usize = 0,
+    mask: ?*const RenderCommand = null,
+    mask_count: usize = 0,
+    mask_stack: [max_render_state_stack]?*const RenderCommand = undefined,
     opacity_stack: [max_render_state_stack]f32 = undefined,
     opacity_stack_len: usize = 0,
 
@@ -450,6 +462,8 @@ pub const RenderPlanner = struct {
         self.state = .{};
         self.bounds_value = null;
         self.clip_stack_len = 0;
+        self.mask = null;
+        self.mask_count = 0;
         self.opacity_stack_len = 0;
     }
 
@@ -482,9 +496,20 @@ pub const RenderPlanner = struct {
     fn pushClip(self: *RenderPlanner, clip: drawing_model.Clip) Error!void {
         if (self.clip_stack_len >= self.clip_stack.len) return error.RenderStackOverflow;
         self.clip_stack[self.clip_stack_len] = self.state.clip;
+        self.mask_stack[self.clip_stack_len] = self.mask;
         self.clip_stack_len += 1;
 
         const transformed_clip = self.state.transform.transformRect(clip.rect);
+        if (clip.radius.shape == .squircle) {
+            if (self.len + self.mask_count >= self.commands.len) return error.RenderListFull;
+            self.mask_count += 1;
+            const record = &self.commands[self.commands.len - self.mask_count];
+            var mask = clip;
+            mask.rect = transformed_clip;
+            mask.radius = drawing_model.scaleRadius(clip.radius, self.state.transform);
+            record.* = .{ .command = .{ .push_clip = mask }, .mask = self.mask, .local_bounds = clip.rect, .bounds = transformed_clip };
+            self.mask = record;
+        }
         self.state.clip = if (self.state.clip) |existing|
             geometry.RectF.intersection(existing, transformed_clip)
         else
@@ -494,6 +519,7 @@ pub const RenderPlanner = struct {
     fn popClip(self: *RenderPlanner) Error!void {
         if (self.clip_stack_len == 0) return error.RenderStackUnderflow;
         self.clip_stack_len -= 1;
+        self.mask = self.mask_stack[self.clip_stack_len];
         self.state.clip = self.clip_stack[self.clip_stack_len];
     }
 
@@ -519,12 +545,13 @@ pub const RenderPlanner = struct {
         else
             transformed_bounds;
         if (clipped_bounds.isEmpty()) return;
-        if (self.len >= self.commands.len) return error.RenderListFull;
+        if (self.len + self.mask_count >= self.commands.len) return error.RenderListFull;
 
         self.commands[self.len] = .{
             .command = command,
             .id = command.objectId(),
             .opacity = self.state.opacity,
+            .mask = self.mask,
             .clip = self.state.clip,
             .transform = self.state.transform,
             .local_bounds = command_bounds,

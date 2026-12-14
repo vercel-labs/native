@@ -128,6 +128,32 @@ Pack selection is deliberately manifest/API vocabulary, not markup: a document d
 
 To detect rendering changes, render a reference screen in a test and pin its pixel signature. Use the same renderer, fonts, scale, and environment for each run. The SDK uses reference signatures for both built-in packs. Review light and dark captures before updating a signature; the test covers the rendered screen, rather than every possible component state.
 
+## Corner shapes
+
+Both packs default to `circular`. Set `corner_shape` to `squircle` for fuller corners on native widgets. Each corner follows a superellipse with exponent 4. The straight edges and layout bounds stay in place. This setting has no effect on CSS inside a WebView.
+
+```ts
+import { type ThemeDesignTokenOverrides } from "@native-sdk/core/theme";
+
+export function tokenOverrides(model: Model): ThemeDesignTokenOverrides {
+  return {
+    corner_shape: "squircle",
+    radius: { lg: 12 },
+    controls: { card: { radius: 18 } },
+  };
+}
+```
+
+```zig
+const tokens = canvas.DesignTokens.themeWithOverrides(.{}, .{
+    .corner_shape = .squircle,
+    .radius = .{ .lg = 12 },
+    .controls = .{ .card = .{ .radius = 18 } },
+});
+```
+
+The card uses an 18px corner. A local `radius="sm"` still selects the small radius and `radius="none"` keeps corners square. The shape applies to rounded fills, borders, shadows and image masks. In squircle mode, rounded content clips and hit tests on shaped controls exclude the cut-off corners. Circular mode preserves the existing rectangular hit areas and clip bounds.
+
 ## The overrides layer
 
 `DesignTokenOverrides` applies a sparse set of optional fields over a base theme. Null fields keep the base value:

@@ -1743,6 +1743,19 @@ static NSColor *NativeSdkPacketColor(id value, CGFloat opacity) {
     return [NSColor colorWithDeviceRed:red green:green blue:blue alpha:alpha];
 }
 
+#include "../squircle.h"
+
+static void NativeSdkSquircleCorner(NSBezierPath *path, CGFloat x, CGFloat y, CGFloat u, CGFloat v) {
+    NativeCornerPoint p[7];
+    nativeSquircleCorner(p, x, y, u, v);
+    [path lineToPoint:NSMakePoint(p[0].x, p[0].y)];
+    for (int i = 1; i <= 4; i += 3) {
+        [path curveToPoint:NSMakePoint(p[i+2].x, p[i+2].y)
+             controlPoint1:NSMakePoint(p[i].x, p[i].y)
+             controlPoint2:NSMakePoint(p[i+1].x, p[i+1].y)];
+    }
+}
+
 static NSBezierPath *NativeSdkPacketRoundedRectPath(NSRect rect, id radiusValue) {
     rect = CGRectStandardize(rect);
     CGFloat maxRadius = fmax(0.0, fmin(rect.size.width, rect.size.height) * 0.5);
@@ -1758,6 +1771,14 @@ static NSBezierPath *NativeSdkPacketRoundedRectPath(NSRect rect, id radiusValue)
     NSBezierPath *path = [NSBezierPath bezierPath];
 
     [path moveToPoint:NSMakePoint(minX + topLeft, minY)];
+    if ([NativeSdkPacketArray(radiusValue, 5)[4] isEqual:@"squircle"]) {
+        NativeSdkSquircleCorner(path, maxX-topRight, minY+topRight, 0, -topRight);
+        NativeSdkSquircleCorner(path, maxX-bottomRight, maxY-bottomRight, bottomRight, 0);
+        NativeSdkSquircleCorner(path, minX+bottomLeft, maxY-bottomLeft, 0, bottomLeft);
+        NativeSdkSquircleCorner(path, minX+topLeft, minY+topLeft, -topLeft, 0);
+        [path closePath];
+        return path;
+    }
     [path lineToPoint:NSMakePoint(maxX - topRight, minY)];
     if (topRight > 0) {
         [path curveToPoint:NSMakePoint(maxX, minY + topRight)
@@ -3138,6 +3159,9 @@ static BOOL NativeSdkPacketDrawCommand(NSDictionary *command, CGContextRef conte
         effectiveClip = hasEffectiveClip ? NSIntersectionRect(effectiveClip, commandClip) : commandClip;
         hasEffectiveClip = YES;
     }
+    for (NSDictionary *mask in NativeSdkPacketArray(command[@"masks"], 1)) {
+        [NativeSdkPacketRoundedRectPath(NativeSdkPacketRect(mask[@"rect"]), mask[@"radius"]) addClip];
+    }
     if (!NativeSdkPacketApplyTransform(command[@"transform"])) {
         [NSGraphicsContext restoreGraphicsState];
         return NO;
@@ -3377,7 +3401,7 @@ static NSString *NativeSdkBinaryCommandKindName(uint8_t code) {
     }
 }
 
-static NSDictionary *NativeSdkBinaryReadShape(NativeSdkBinaryPacketReader *reader) {
+static NSDictionary *NativeSdkBinaryReadShape(NativeSdkBinaryPacketReader *reader, BOOL squircle) {
     uint8_t tag = NativeSdkBinaryReadU8(reader);
     switch (tag) {
     case 1: {
@@ -3389,14 +3413,14 @@ static NSDictionary *NativeSdkBinaryReadShape(NativeSdkBinaryPacketReader *reade
         NSArray *rect = NativeSdkBinaryReadF32Array(reader, 4);
         NSArray *radius = NativeSdkBinaryReadF32Array(reader, 4);
         if (!rect || !radius) return nil;
-        return @{ @"kind" : @"rounded_rect", @"rect" : rect, @"radius" : radius };
+        return @{ @"kind" : @"rounded_rect", @"rect" : rect, @"radius" : squircle ? [radius arrayByAddingObject:@"squircle"] : radius };
     }
     case 3: {
         NSArray *rect = NativeSdkBinaryReadF32Array(reader, 4);
         NSArray *radius = NativeSdkBinaryReadF32Array(reader, 4);
         NSNumber *width = NativeSdkBinaryReadF32Number(reader);
         if (!rect || !radius || reader->failed) return nil;
-        return @{ @"kind" : @"stroke_rect", @"rect" : rect, @"radius" : radius, @"width" : width };
+        return @{ @"kind" : @"stroke_rect", @"rect" : rect, @"radius" : squircle ? [radius arrayByAddingObject:@"squircle"] : radius, @"width" : width };
     }
     case 4: {
         NSArray *from = NativeSdkBinaryReadF32Array(reader, 2);
@@ -3475,7 +3499,7 @@ static NSDictionary *NativeSdkBinaryReadPaint(NativeSdkBinaryPacketReader *reade
     }
 }
 
-static NSDictionary *NativeSdkBinaryReadImage(NativeSdkBinaryPacketReader *reader) {
+static NSDictionary *NativeSdkBinaryReadImage(NativeSdkBinaryPacketReader *reader, BOOL squircle) {
     uint64_t imageId = NativeSdkBinaryReadU64(reader);
     uint8_t hasSrc = NativeSdkBinaryReadU8(reader);
     NSArray *src = hasSrc ? NativeSdkBinaryReadF32Array(reader, 4) : nil;
@@ -3493,7 +3517,7 @@ static NSDictionary *NativeSdkBinaryReadImage(NativeSdkBinaryPacketReader *reade
         @"opacity" : opacity,
         @"fit" : fit,
         @"sampling" : sampling,
-        @"radius" : radius,
+        @"radius" : squircle ? [radius arrayByAddingObject:@"squircle"] : radius,
     }];
     if (src) image[@"src"] = src;
     return image;
@@ -3588,7 +3612,7 @@ static NSDictionary *NativeSdkBinaryReadText(NativeSdkBinaryPacketReader *reader
     return result;
 }
 
-static NSDictionary *NativeSdkBinaryReadEffect(NativeSdkBinaryPacketReader *reader) {
+static NSDictionary *NativeSdkBinaryReadEffect(NativeSdkBinaryPacketReader *reader, BOOL squircle) {
     uint8_t tag = NativeSdkBinaryReadU8(reader);
     switch (tag) {
     case 1: {
@@ -3599,7 +3623,7 @@ static NSDictionary *NativeSdkBinaryReadEffect(NativeSdkBinaryPacketReader *read
         NSNumber *spread = NativeSdkBinaryReadF32Number(reader);
         NSArray *color = NativeSdkBinaryReadF32Array(reader, 4);
         if (reader->failed || !rect || !radius || !offset || !color) return nil;
-        return @{ @"kind" : @"shadow", @"rect" : rect, @"radius" : radius, @"offset" : offset, @"blur" : blur, @"spread" : spread, @"color" : color };
+        return @{ @"kind" : @"shadow", @"rect" : rect, @"radius" : squircle ? [radius arrayByAddingObject:@"squircle"] : radius, @"offset" : offset, @"blur" : blur, @"spread" : spread, @"color" : color };
     }
     case 2: {
         NSArray *rect = NativeSdkBinaryReadF32Array(reader, 4);
@@ -3627,6 +3651,9 @@ enum {
 
 static NSDictionary *NativeSdkBinaryReadCommand(NativeSdkBinaryPacketReader *reader) {
     uint8_t kindCode = NativeSdkBinaryReadU8(reader);
+    BOOL squircle = (kindCode & 0x80) != 0;
+    BOOL masked = (kindCode & 0x40) != 0;
+    kindCode &= 0x3f;
     uint8_t flags = NativeSdkBinaryReadU8(reader);
     NSString *kind = NativeSdkBinaryCommandKindName(kindCode);
     NSArray *bounds = NativeSdkBinaryReadF32Array(reader, 4);
@@ -3654,13 +3681,25 @@ static NSDictionary *NativeSdkBinaryReadCommand(NativeSdkBinaryPacketReader *rea
         if (!clip) return nil;
         command[@"clip"] = clip;
     }
+    if (masked) {
+        uint8_t count = NativeSdkBinaryReadU8(reader);
+        if (!count || count > 32) return nil;
+        NSMutableArray *masks = [NSMutableArray arrayWithCapacity:count];
+        for (unsigned i = 0; i < count; ++i) {
+            NSArray *rect = NativeSdkBinaryReadF32Array(reader, 4);
+            NSArray *radius = NativeSdkBinaryReadF32Array(reader, 4);
+            if (!rect || !radius) return nil;
+            [masks addObject:@{@"rect": rect, @"radius": [radius arrayByAddingObject:@"squircle"]}];
+        }
+        command[@"masks"] = masks;
+    }
     if (flags & NativeSdkBinaryCommandFlagTransform) {
         NSArray *transform = NativeSdkBinaryReadF32Array(reader, 6);
         if (!transform) return nil;
         command[@"transform"] = transform;
     }
     if (flags & NativeSdkBinaryCommandFlagShape) {
-        NSDictionary *shape = NativeSdkBinaryReadShape(reader);
+        NSDictionary *shape = NativeSdkBinaryReadShape(reader, squircle);
         if (!shape) return nil;
         command[@"shape"] = shape;
     }
@@ -3670,7 +3709,7 @@ static NSDictionary *NativeSdkBinaryReadCommand(NativeSdkBinaryPacketReader *rea
         command[@"paint"] = paint;
     }
     if (flags & NativeSdkBinaryCommandFlagImage) {
-        NSDictionary *image = NativeSdkBinaryReadImage(reader);
+        NSDictionary *image = NativeSdkBinaryReadImage(reader, squircle);
         if (!image) return nil;
         command[@"image"] = image;
     }
@@ -3680,7 +3719,7 @@ static NSDictionary *NativeSdkBinaryReadCommand(NativeSdkBinaryPacketReader *rea
         command[@"text"] = text;
     }
     if (flags & NativeSdkBinaryCommandFlagEffect) {
-        NSDictionary *effect = NativeSdkBinaryReadEffect(reader);
+        NSDictionary *effect = NativeSdkBinaryReadEffect(reader, squircle);
         if (!effect) return nil;
         command[@"effect"] = effect;
     }

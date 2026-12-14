@@ -56,7 +56,8 @@ pub fn hitTestWidgetLayout(layout: anytype, point: geometry.PointF, tokens: Desi
 }
 
 pub fn hitTestWidgetLayoutWithPolicy(layout: anytype, point: geometry.PointF, tokens: DesignTokens, comptime policy: HitTestPolicy) ?WidgetHit {
-    if (tokens.widget_routing_policy orelse portable.owner(layout)) |owner| {
+    const routing = if (tokens.corner_shape == .squircle) null else tokens.widget_routing_policy orelse portable.owner(layout);
+    if (routing) |owner| {
         const result = portable.query(layout, owner, if (policy == .interactive) 0 else 1, 0, null, null, point, tokens, 0, {});
         return hitFromPortableResult(layout, result.target);
     }
@@ -97,7 +98,9 @@ fn hitTestWidgetLayoutNode(layout: anytype, node_index: usize, point: geometry.P
     if (node.widget.semantics.hidden) return null;
 
     const local_point = widgetLocalHitPoint(node.widget, point) orelse return null;
-    if (widget_tree.widgetClipsContent(node.widget) and !node.frame.normalized().containsPoint(local_point)) return null;
+    const inside = node.frame.normalized().containsPoint(local_point) and
+        (tokens.corner_shape == .circular or insideCorner(layout, node_index, local_point, tokens));
+    if (widget_tree.widgetClipsContent(node.widget) and !inside) return null;
     // Concealed disclosure content is inert: a closed — or still
     // revealing — accordion hit-tests as ONE leaf (its trigger band),
     // so a press inside a partially revealed region cannot reach
@@ -110,8 +113,18 @@ fn hitTestWidgetLayoutNode(layout: anytype, node_index: usize, point: geometry.P
     }
 
     if (!policy.admits(node.widget)) return null;
-    if (!node.frame.normalized().containsPoint(local_point)) return null;
+    if (!inside) return null;
     return widgetHitFromNode(node, node_index);
+}
+
+fn insideCorner(layout: anytype, index: usize, point: geometry.PointF, tokens: DesignTokens) bool {
+    const render = @import("widget_render.zig");
+    const node = layout.nodes[index];
+    var widget = node.widget;
+    widget.frame = node.frame;
+    widget.group_segment = render.referencePaintWalkSegment(layout, index, tokens);
+    const radius = render.widgetCornerRadius(widget, tokens);
+    return drawing_model.pointInRoundedRect(point, node.frame, radius);
 }
 
 fn widgetLocalHitPoint(widget: Widget, point: geometry.PointF) ?geometry.PointF {
@@ -281,7 +294,8 @@ fn isWidgetFrameVisibleInWidgetAncestors(layout: anytype, node_index: usize) boo
 }
 
 pub fn routeWidgetPointerEvent(layout: anytype, event: WidgetPointerEvent, tokens: DesignTokens, output: []WidgetEventRouteEntry) Error!WidgetEventRoute {
-    if (tokens.widget_routing_policy orelse portable.owner(layout)) |owner| {
+    const routing = if (tokens.corner_shape == .squircle) null else tokens.widget_routing_policy orelse portable.owner(layout);
+    if (routing) |owner| {
         const phase: u8 = switch (event.phase) {
             .hover => 0,
             .down => 1,

@@ -89,6 +89,7 @@ pub fn resourceHashRadius(hash: u64, radius: Radius) u64 {
     next = resourceHashF32(next, radius.top_right);
     next = resourceHashF32(next, radius.bottom_right);
     next = resourceHashF32(next, radius.bottom_left);
+    if (radius.shape == .squircle) next = resourceHashU8(next, 1);
     return next;
 }
 

@@ -27,7 +27,11 @@ pub fn buildRender(comptime Result: type, planner: anytype, list: canvas.Display
         const at = 16 + i * 48;
         putWord(request, at, @intFromEnum(std.meta.activeTag(command)));
         switch (command) {
-            .push_clip => |clip| putRect(request, at + 8, clip.rect),
+            // The portable scissor ABI only carries rectangular intersections.
+            .push_clip => |clip| {
+                if (clip.radius.shape == .squircle) return planner.build(list);
+                putRect(request, at + 8, clip.rect);
+            },
             .push_opacity => |opacity| putFloat(request, at + 8, opacity),
             .transform => |transform| putAffine(request, at + 24, transform),
             .pop_clip, .pop_opacity => {},

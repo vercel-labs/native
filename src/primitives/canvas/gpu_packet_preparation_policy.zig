@@ -30,6 +30,10 @@ const Facts = struct {
     fn record(self: *Facts, value: anytype) !void {
         inline for (@typeInfo(@TypeOf(value)).@"struct".fields) |field| try self.scalar(@field(value, field.name));
     }
+    fn radius(self: *Facts, value: canvas.Radius) !void {
+        std.debug.assert(value.shape == .circular);
+        inline for (.{ "top_left", "top_right", "bottom_right", "bottom_left" }) |field| try self.scalar(@field(value, field));
+    }
     fn optionalRect(self: *Facts, value: anytype) !void {
         try self.appendWord(@intFromBool(value != null));
         if (value) |r| try self.record(r);
@@ -53,11 +57,11 @@ const Facts = struct {
             .rect => |r| try self.record(r),
             .rounded_rect => |r| {
                 try self.record(r.rect);
-                try self.record(r.radius);
+                try self.radius(r.radius);
             },
             .stroke_rect => |r| {
                 try self.record(r.rect);
-                try self.record(r.radius);
+                try self.radius(r.radius);
                 try self.scalar(r.width);
             },
             .line => |r| {
@@ -95,7 +99,7 @@ const Facts = struct {
             try self.scalar(image.opacity);
             try self.appendWord(@intFromEnum(image.fit));
             try self.appendWord(@intFromEnum(image.sampling));
-            try self.record(image.radius);
+            try self.radius(image.radius);
         }
         try self.appendWord(@intFromBool(value.text != null));
         if (value.text) |text| {
@@ -129,7 +133,7 @@ const Facts = struct {
             .none => {},
             .shadow => |s| {
                 try self.record(s.rect);
-                try self.record(s.radius);
+                try self.radius(s.radius);
                 try self.record(s.offset);
                 try self.scalar(s.blur);
                 try self.scalar(s.spread);
