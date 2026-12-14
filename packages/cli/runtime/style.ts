@@ -20,6 +20,7 @@ import { gradientCss } from "../shared/css/gradients.ts";
 import { colorText, systemColorText } from "./system-colors.ts";
 import { evalExpr, exprHasCq, exprHasPercent } from "../shared/css/length-exprs.ts";
 import { longhandIds } from "../shared/css/shorthands.ts";
+import { splitValue } from "../shared/css/fonts.ts";
 import { hasVar, stripComments, substituteVars, wideKeyword } from "../shared/css/vars.ts";
 import { fitsSyntax } from "../shared/css/syntax.ts";
 import { buttonInputType, document, Element, Text, materializeText, newElementFor, refreshFormState, isInTopLayer, langOf, slotAssignedNodes, slotsIn, ShadowRoot } from "./dom.ts";
@@ -1436,6 +1437,31 @@ function forgetColorText(el: Element, p: number): void {
 }
 
 /**
+ * The unresolved text one longhand of a declaration keeps for a box that inherits it: the
+ * component of the value that names currentColor, since only that component follows the colour the
+ * inheriting box computes. A shorthand's other longhands hold values the colour can't move — the
+ * `7px` and the `solid` of a `border` — so they keep no text, and a box that inherits one copies
+ * the value the parent computed instead of reading the whole shorthand as that longhand.
+ */
+function longhandColorText(el: Element, parent: Node | null, prop: string, decls: number[], k: number,
+  value: string): string | undefined {
+  const ids = longhandIds(prop);
+  // The declaration is a longhand itself, so all of its text is the value it resolves.
+  if (ids === null || ids.length === 1) return value;
+  if (!hasDeferredCurrentColor(value)) return undefined;
+  const p = decls[k];
+  const name = P.PROPERTY_NAMES[p];
+  for (const part of splitValue(value)) {
+    if (!hasDeferredCurrentColor(part)) continue;
+    // The component belongs to the longhand when it computes to the value the declaration gave it.
+    const mine = compiledText(name, withSystemColors(name, resolveOwnCurrentColor(el, name, part, parent)));
+    if (mine !== null && mine.length === 3 && mine[0] === p && mine[1] === decls[k + 1] &&
+      mine[2] === decls[k + 2]) return part;
+  }
+  return undefined;
+}
+
+/**
  * The declarations whose value needs the element's own colour, applied once the cascade ends.
  * Each keeps the place it had in the cascade: `seq` on the order every declaration write takes
  * (see noteWritten), and `side` on the order the four-sided properties compete by (see noteSide).
@@ -1625,6 +1651,7 @@ function applyText(el: Element, prop: string, value: string, parent: Node | null
           el.sv[p] = ua[0];
           el.su[p] = ua[1];
           noteDeclared(el, p);
+          noteImportance(el, p, important);
           continue;
         }
       }
@@ -1659,6 +1686,7 @@ function applyText(el: Element, prop: string, value: string, parent: Node | null
         forgetColorForm(el, p);
       }
       noteDeclared(el, p);
+      noteImportance(el, p, important);
       if (inherit && parent !== null) noteFollowsParent(el, p);
       if (specified) noteFace(el, p);
       noteSide(p, el.sv[p], el.su[p], important);
@@ -1685,10 +1713,15 @@ function applyText(el: Element, prop: string, value: string, parent: Node | null
     else forgetColorForm(el, decls[k]);
     // A property whose value names currentColor keeps the text that named it, its var()
     // references substituted as a computed value has them; one that resolved to a plain colour
-    // has no text to pass on.
-    if (current) rememberColorText(el, decls[k], viaVar ?? value);
-    else forgetColorText(el, decls[k]);
+    // has no text to pass on. A shorthand keeps only the component of each longhand that names
+    // the colour, so inheriting a width doesn't re-read the rest of the value as a width.
+    if (current) {
+      const text = longhandColorText(el, parent, prop, decls, k, viaVar ?? value);
+      if (text !== undefined) rememberColorText(el, decls[k], text);
+      else forgetColorText(el, decls[k]);
+    } else forgetColorText(el, decls[k]);
     noteDeclared(el, decls[k]);
+    noteImportance(el, decls[k], important);
     if (author) noteFace(el, decls[k]);
     noteSide(decls[k], decls[k + 1], decls[k + 2], important);
     if (decls[k] === P.P_FONT_SIZE) fontSizeDeclared = true;
@@ -4355,6 +4388,15 @@ function applyInline(el: Element, important: boolean, parent: Node | null): void
 /** Remembers that an important declaration set `p`, which a CSS animation must not override. */
 function noteImportant(el: Element, p: number): void {
   if (el.impProps.indexOf(p) < 0) el.impProps.push(p);
+}
+
+/**
+ * The same for a declaration kept as text, which expands to its longhands only here (see
+ * applyText): CSS Cascade 5 §6.1 puts every !important declaration over a CSS animation of the
+ * longhand it wins, whether the value spells out a colour, a keyword or a var() that names one.
+ */
+function noteImportance(el: Element, p: number, important: boolean): void {
+  if (important) noteImportant(el, p);
 }
 
 /** Whether the element's own declarations set font-size, as opposed to inheriting it. */
