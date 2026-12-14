@@ -1741,6 +1741,41 @@ test "reference renderer draws image resources" {
     try expectPixelRgba8(.{ 0, 0, 0, 255 }, surface, 0, 3);
 }
 
+test "image widget masks the destination corners only for an explicit positive radius" {
+    // A wide source overflows the square frame under cover. The mask
+    // belongs to the requested destination, even when the image expands.
+    const red = [4]u8{ 255, 0, 0, 255 };
+    const black = [4]u8{ 0, 0, 0, 255 };
+    const images = [_]ReferenceImage{.{ .id = 7, .width = 2, .height = 1, .pixels = &(red ** 2) }};
+    var pixels: [20 * 20 * 4]u8 = undefined;
+    const surface = (try ReferenceRenderSurface.init(20, 20, &pixels)).withImages(&images);
+
+    for ([_]ImageFit{ .cover, .stretch }) |fit| {
+        for ([_]?f32{ null, -1, 0, 6 }) |radius| {
+            const widget = Widget{
+                .id = 1,
+                .kind = .image,
+                .size = .lg,
+                .frame = .init(2, 2, 16, 16),
+                .image_id = 7,
+                .image_fit = fit,
+                .style = .{ .radius = radius },
+            };
+            var commands: [3]CanvasCommand = undefined;
+            var builder = Builder.init(&commands);
+            try canvas.emitWidgetTree(&builder, widget, .{});
+            var storage: [3]RenderCommand = undefined;
+            const plan = try builder.displayList().renderPlan(&storage);
+            try surface.renderPass(.{ .full_repaint = true, .commands = plan.commands, .surface_size = .init(20, 20) }, Color.rgb8(0, 0, 0));
+
+            try expectPixelRgba8(if ((radius orelse 0) > 0) black else red, surface, 2, 2);
+            try expectPixelRgba8(red, surface, 10, 2);
+            try expectPixelRgba8(red, surface, 10, 10);
+            try expectPixelRgba8(black, surface, 1, 10);
+        }
+    }
+}
+
 test "reference renderer bilinear-filters scaled images" {
     const commands = [_]CanvasCommand{.{ .draw_image = .{
         .id = 1,
