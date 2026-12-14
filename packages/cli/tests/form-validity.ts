@@ -23,6 +23,8 @@ const PAGE = `<!doctype html>
 <input id="rngbig" type="range" min="100000000000" max="100000000000.875" step="0.125">
 <input id="rngedge" type="range" min="0" max="0.29999999999" step="0.1">
 <input id="rngulp" type="range" value="-1" max="2e-16" step="2.24e-16">
+<form id="frange"><input id="rngfine" name="rngfine" type="range" min="0" max="100" step="3e-15"></form>
+<input id="rngwide" type="range" min="0" max="10000000000000" step="0.001">
 <input id="short" minlength="5">
 <input id="long" maxlength="3">
 <textarea id="tshort" minlength="4"></textarea>
@@ -237,6 +239,18 @@ const rngulp = byId("rngulp");
 rngulp.value = "1";
 eq("range sub-step range stays within min..max", rngulp.valueAsNumber >= 0 && rngulp.valueAsNumber <= 2e-16, true);
 eq("range sub-step range no overflow", rngulp.validity.rangeOverflow, false);
+// A step finer than a double can hold is still one the value was rounded onto: the field reports
+// no step mismatch of its own, and the form it sits in submits.
+const rngfine = byId("rngfine");
+expect(rngfine, "17", "valid");
+eq("range fine step value near 17", rngfine.valueAsNumber > 16.999999999999 && rngfine.valueAsNumber < 17.000000000001, true);
+const frange = document.getElementById("frange") as HTMLFormElement;
+eq("range fine step form valid", frange.checkValidity(), true);
+// Snapping is exact rather than rounded to twelve significant digits, so a large value keeps its
+// own digits.
+const rngwide = byId("rngwide");
+expect(rngwide, "1234567890123.456", "valid");
+eq("range wide value keeps its digits", rngwide.valueAsNumber, 1234567890123.456);
 // A script's over-long value, for a typed character maxlength turns away.
 const full = byId("full");
 full.value = "abcd";
@@ -435,7 +449,7 @@ const STEPS = [
 ].join(" | ");
 
 // Every eq() the script makes; a run that skips one fails the count.
-const EXPECTED_PASSED = 399;
+const EXPECTED_PASSED = 410;
 
 let failed = 0;
 function check(name: string, ok: boolean, detail = ""): void {

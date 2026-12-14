@@ -1,7 +1,8 @@
-// Constraint validation for text and number fields: the checks HTML's form validation makes on a
-// field's value (a type mismatch, the `pattern` attribute, the step a number field keeps and the
-// `minlength`/`maxlength` bounds), and the English messages Chrome reports for them. The helpers
-// take the field's value and attributes as plain strings, so the element classes stay in dom.ts.
+// Constraint validation for text, number and range fields: the checks HTML's form validation makes
+// on a field's value (a type mismatch, the `pattern` attribute, the step a number field keeps and
+// the rounding a range field's value takes onto its steps, and the `minlength`/`maxlength` bounds),
+// and the English messages Chrome reports for them. The helpers take the field's value and
+// attributes as plain strings, so the element classes stay in dom.ts.
 import { URL as NodeURL } from "node:url";
 
 /** The characters an email address's local part may hold besides ASCII letters and digits. */
@@ -233,6 +234,36 @@ function powerOfTen(n: number): bigint {
   return BigInt("1" + "0".repeat(n));
 }
 
+/** The lowest whole number at or above the quotient of `a` by a positive `b`. */
+function ceilDiv(a: bigint, b: bigint): bigint {
+  const q = a / b;
+  return a % b !== 0n && a > 0n ? q + 1n : q;
+}
+
+/** The highest whole number at or below the quotient of `a` by a positive `b`. */
+function floorDiv(a: bigint, b: bigint): bigint {
+  const q = a / b;
+  return a % b !== 0n && a < 0n ? q - 1n : q;
+}
+
+/** The nearest whole number to the quotient of `a` by a positive `b`, a tie going to the
+ *  greater one. */
+function roundDiv(a: bigint, b: bigint): bigint {
+  return floorDiv(2n * a + b, 2n * b);
+}
+
+/** A whole number of `10^exponent`s as the decimal it writes as. */
+function decimalText(digits: bigint, exponent: number): string {
+  if (digits === 0n) return "0";
+  const negative = digits < 0n;
+  const text = (negative ? -digits : digits).toString();
+  let out: string;
+  if (exponent >= 0) out = text + "0".repeat(exponent);
+  else if (text.length <= -exponent) out = "0." + "0".repeat(-exponent - text.length) + text;
+  else out = text.slice(0, text.length + exponent) + "." + text.slice(text.length + exponent);
+  return negative ? "-" + out : out;
+}
+
 /**
  * Whether a value lies off the field's steps. HTML's step algorithm makes a value a step mismatch
  * when its distance from the step base is not an integral multiple of the allowed value step, so
@@ -250,6 +281,42 @@ export function stepMismatch(value: number, base: number, step: number): boolean
   const unit = Math.min(v.exponent, b.exponent, s.exponent);
   const scaled = (d: Decimal): bigint => d.digits * powerOfTen(d.exponent - unit);
   return (scaled(v) - scaled(b)) % scaled(s) !== 0n;
+}
+
+/**
+ * HTML's rounding of a number onto a field's steps: the nearest value a whole number of steps
+ * above the step base, kept inside `min`..`max`, with a tie going to the greater value. Nothing is
+ * rounded when no step lies inside the bounds, where `onStep` is false and the number is only
+ * clamped; otherwise the value is the nearest one to such a step, and `onStep` says so even where
+ * a double cannot carry that step exactly. The step count is taken in whole numbers over the
+ * decimals the numbers print as, so a fractional step leaves no drift behind, as 0.1 taken three
+ * times does in binary.
+ */
+export function snapToStep(value: number, base: number, step: number, min: number, max: number): { value: number; onStep: boolean } {
+  let v = value;
+  if (v < min) v = min;
+  if (v > max) v = max;
+  if (!(step > 0) || !isFinite(step) || !isFinite(v) || !isFinite(base) || !isFinite(min) || !isFinite(max)) {
+    return { value: v, onStep: false };
+  }
+  const vd = toDecimal(v);
+  const bd = toDecimal(base);
+  const sd = toDecimal(step);
+  const lod = toDecimal(min);
+  const hid = toDecimal(max);
+  // Bring every number to the smallest exponent among them, so each is a whole number of that unit.
+  const unit = Math.min(vd.exponent, bd.exponent, sd.exponent, lod.exponent, hid.exponent);
+  const scaled = (d: Decimal): bigint => d.digits * powerOfTen(d.exponent - unit);
+  const s = scaled(sd);
+  const b = scaled(bd);
+  // The lowest and highest whole step counts whose values lie inside the bounds.
+  const low = ceilDiv(scaled(lod) - b, s);
+  const high = floorDiv(scaled(hid) - b, s);
+  if (low > high) return { value: v, onStep: false };
+  let k = roundDiv(scaled(vd) - b, s);
+  if (k < low) k = low;
+  if (k > high) k = high;
+  return { value: Number(decimalText(b + k * s, unit)), onStep: true };
 }
 
 /** A number as Chrome writes it in a message: no float noise from the step arithmetic. */

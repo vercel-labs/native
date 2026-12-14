@@ -13,7 +13,7 @@ import { NAMED_ENTITIES } from "../shared/entities.ts";
 import type { DateKind, SegmentDef } from "./date-times.ts";
 import {
   clipToMaxLength, emailTypeMismatch, emailTypeMismatchMessage, isTextLikeType, numberStep, numberStepBase,
-  parseHtmlFloat, patternMismatch, stepMismatch, stepMismatchMessage, tooLong, tooLongMessage, tooShort,
+  parseHtmlFloat, patternMismatch, snapToStep, stepMismatch, stepMismatchMessage, tooLong, tooLongMessage, tooShort,
   tooShortMessage, urlTypeMismatch,
 } from "./validity.ts";
 import {
@@ -8852,6 +8852,9 @@ export interface RangeSpec {
   step: number;
   /** Where the steps count from: `min`, else the `value` attribute, else 0. */
   base: number;
+  /** Whether the value is a whole number of steps above the base. A value is rounded onto a step
+   *  whenever one lies inside the bounds, so only a step finer than they allow leaves it off one. */
+  onStep: boolean;
 }
 
 export function rangeSpec(el: HTMLInputElement): RangeSpec {
@@ -8871,36 +8874,19 @@ export function rangeSpec(el: HTMLInputElement): RangeSpec {
   const raw = el.value;
   let v = raw === "" ? (min + max) / 2 : Number(raw);
   if (isNaN(v)) v = (min + max) / 2;
-  return { value: snapRange(v, min, max, step, base), min, max, step, base };
+  const snap = snapToStep(v, base, step, min, max);
+  return { value: snap.value, min, max, step, base, onStep: snap.onStep };
 }
 
 /**
- * Snaps `v` to the nearest whole number of steps from `base` (the greater one on a tie) that lies
- * in `min`..`max`: the lowest such step when `v` is below it and the highest when above, so a
- * value past the last whole step comes back to it rather than to `max`. With no step in the range
- * the value is just clamped.
+ * Rounds `v` onto the field's steps as HTML has a range field round a value that is a step
+ * mismatch: the nearest whole number of steps from `base` (the greater one on a tie) that lies in
+ * `min`..`max`. A value past the last whole step comes back to that step rather than to `max`, and
+ * with no step inside the bounds the value is only clamped. The step count is exact, so the value
+ * returned is on a step rather than a hair off one.
  */
 export function snapRange(v: number, min: number, max: number, step: number, base: number = min): number {
-  if (v < min) v = min;
-  if (v > max) v = max;
-  if (step <= 0) return v;
-  // The tolerance keeps a bound that sits on a step, up to binary drift, a legal value.
-  const lo = base + Math.ceil((min - base) / step - 1e-9) * step;
-  const hi = base + Math.floor((max - base) / step + 1e-9) * step;
-  if (lo > hi + 1e-9 * step) return v;
-  let n = base + Math.round((v - base) / step) * step;
-  if (n < lo) n = lo;
-  if (n > hi) n = hi;
-  // The tolerance can admit a step a hair past a bound: take the bound when it is on a step
-  // (up to the step tolerance), else the step back inside it when that stays in range, else min,
-  // which wins when no step lies in the range.
-  if (n > max) n = !stepMismatch(max, base, step) ? max : n - step >= min && n - step <= max ? n - step : min;
-  if (n < min) n = stepMismatch(min, base, step) && n + step >= min && n + step <= max ? n + step : min;
-  // A fractional step drifts in binary: 0.1 taken 55 times is not 5.5 exactly. The field's own
-  // precision is what matters, so the drift is rounded away at twelve significant digits, which
-  // keeps a step as small as 0.0000008 exact. A large value can round off its range or its step.
-  const r = Number(n.toPrecision(12));
-  return r >= min && r <= max && !stepMismatch(r, base, step) ? r : n;
+  return snapToStep(v, base, step, min, max).value;
 }
 
 /** The elements the disabled attribute, and so :disabled and :enabled, apply to. */
@@ -13704,12 +13690,13 @@ function textFieldValidity(el: HTMLInputElement, state: ValidityState): void {
 function numberFieldValidity(el: HTMLInputElement, state: ValidityState): void {
   const type = el.type.toLowerCase();
   if (type === "range") {
-    // A range's value is sanitized onto its steps inside its bounds; the check uses the same base
-    // and step the sanitization does, so the two can't disagree.
+    // A range's value is rounded onto its steps inside its bounds by its value sanitization, the
+    // same base and step this check reads, so the two can't disagree: the value is off a step only
+    // when no step lies inside the bounds for it to be rounded to.
     const spec = rangeSpec(el);
     if (spec.value < spec.min) state.rangeUnderflow = true;
     if (spec.value > spec.max) state.rangeOverflow = true;
-    state.stepMismatch = spec.step > 0 && stepMismatch(spec.value, spec.base, spec.step);
+    state.stepMismatch = spec.step > 0 && !spec.onStep;
     return;
   }
   if (type !== "number") return;
