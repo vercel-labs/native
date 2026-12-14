@@ -318,20 +318,17 @@ function addFollowingSiblingDamage(node: Node, rects: number[][]): void {
   let child: Node = node;
   let parent: Node | null = node.parentElement;
   while (parent !== null) {
-    if (hasFollowingInFlow(parent, child)) {
-      // Boxes after this one move only when the box this one sits in has itself moved or resized
-      // since the list the screen holds: a box painting where that list left it cannot have
-      // pushed anything, however its content moved inside it (a button crossing a sticky
-      // header's row, say). The comparison is against the last presented list rather than the
-      // last full paint, because a box that grew and then shrank back is at the full paint's
-      // place and size but not at the presented one — its siblings moved again and are stale.
-      // The subtree ink is cached from the full paint and cannot tell any of this; this reads the
-      // box's own place now.
-      if (child !== node && child.nodeType === 1) {
-        const before = lastOwn.get(child);
-        const now = ownPaintBox(child);
-        if (before !== undefined && now !== null && sameBounds(before, now)) return;
-      }
+    const next = firstFollowingInFlow(parent, child);
+    if (next !== null) {
+      // Boxes after this one move only when the flow past it moved: the box the change climbs
+      // through has itself moved or resized (a nested box growing), or it paints in place while
+      // the box after it moved (a last child's bottom margin collapsing out through it, or a
+      // float under it growing past its own box). Both painting where the presented list left
+      // them cannot have pushed anything, however the content moved inside `child` (a button
+      // crossing a sticky header's row, say). The subtree ink is cached from the full paint and
+      // cannot tell any of this; this reads the boxes' own places now. Without a record for
+      // either box, the parent paints.
+      if (child !== node && stillAtPresentedPlace(child) && stillAtPresentedPlace(next)) return;
       const box = paintBoundsOf(parent);
       if (box !== null) rects.push(box);
       return;
@@ -346,8 +343,17 @@ function sameBounds(a: number[], b: number[]): boolean {
   return a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3];
 }
 
-/** Whether `parent` lays out anything in flow after `child`. */
-function hasFollowingInFlow(parent: Node, child: Node): boolean {
+/** Whether a box still paints where the last presented list put it; anything unknown counts as
+ *  moved, so the damage covers it. */
+function stillAtPresentedPlace(node: Node): boolean {
+  if (node.nodeType !== 1) return false;
+  const before = lastOwn.get(node);
+  const now = ownPaintBox(node);
+  return before !== undefined && now !== null && sameBounds(before, now);
+}
+
+/** The first box `parent` lays out in flow after `child`, or null when nothing follows it. */
+function firstFollowingInFlow(parent: Node, child: Node): Node | null {
   const kids = parent.kids;
   let after = false;
   for (let i = 0; i < kids.length; i++) {
@@ -363,11 +369,12 @@ function hasFollowingInFlow(parent: Node, child: Node): boolean {
       if (display(k) === P.D_NONE) continue;
       if (k.sv[P.P_POSITION] === P.POS_ABSOLUTE || k.sv[P.P_POSITION] === P.POS_FIXED) continue;
     }
-    return true;
+    return k;
   }
-  return false;
+  return null;
 }
 
+/** Whether a text run holds a glyph that takes room. */
 function hasVisibleText(s: string): boolean {
   for (let i = 0; i < s.length; i++) {
     const c = s.charCodeAt(i);
