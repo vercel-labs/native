@@ -15,6 +15,7 @@ import type { Node } from "./dom.ts";
 import { Element } from "./dom.ts";
 import { borderPx, display, viewportScrollsX, viewportScrollsY } from "./layout/box-model.ts";
 import { dirty, markFullPaint, markPaintDirty, setCompositorStyleInvalidation } from "./invalidation.ts";
+import { stampDirty } from "./retained.ts";
 import { hasTransform, pageMatrix } from "./transform.ts";
 import { viewport } from "./layout.ts";
 import { absolutePosition } from "./layout/geometry.ts";
@@ -504,6 +505,10 @@ export function invalidateComposite(el: Node): void {
     markPaintDirty(el);
     return;
   }
+  // How the box composites is part of what its commands paint: a frame that paints before this
+  // one composites has to walk the box again and record it, never replay the range the last full
+  // paint recorded with the old matrix or alpha.
+  stampDirty(el);
   if (pendingSet.get(el) === true) return;
   pendingSet.set(el, true);
   pendingList.push(el);
