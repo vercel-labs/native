@@ -84,7 +84,9 @@ Native SDK supports a growing subset of the web platform. Anything outside it is
   across inline box edges and at line edges, hanging preserved spaces at the end of a line (an ideographic space among them),
   `white-space` (`normal`, `nowrap`, `pre`, `pre-wrap`, `pre-line`, `break-spaces`), inline backgrounds,
   borders and horizontal padding (one box per line, with a box broken by a block keeping its left border on its first piece and its right border on its last),
-  atomic inline-blocks such as buttons and inputs on the baseline, block-level boxes inside an inline box (the inline is broken around them and the block joins the surrounding block flow,
+  atomic inline-blocks such as buttons and inputs on the baseline (an inline-block that clips its overflow, and one that holds no in-flow
+  line box, stands on its bottom margin edge instead, and a single-line select on the baseline of the label line it draws,
+  CSS 2.1 10.8.1 and CSS Inline 3 4.1), block-level boxes inside an inline box (the inline is broken around them and the block joins the surrounding block flow,
   margins included, like CSS's anonymous block boxes), and clicks that target the innermost inline element under the pointer. A collapsible space is dropped at the start or end of a line whatever inline box edges sit around it,
   so it neither takes room nor starts a line; a line box holding only an inline box's edges keeps its height when that box has a margin,
   padding or border, and a piece an inline box is split into that holds nothing draws none of its edges
