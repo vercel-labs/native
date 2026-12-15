@@ -1,6 +1,8 @@
 // A percentage column beside columns the table sizes: the share is of the table's width, the
 // other columns keep the room they need of their own first, and a cell spanning both does not
-// squeeze the share (CSS 2.1 17.5.2.2; css-tables' table-colspan-percent-auto).
+// squeeze the share (CSS 2.1 17.5.2.2; css-tables' table-colspan-percent-auto). A width a spanning
+// cell declares is a floor under the columns it covers, and a share that competing percentages clip
+// still leaves them holding what the cell holds.
 //   node tests/table-percent-columns.ts
 
 import { spawnSync } from "node:child_process";
@@ -10,7 +12,7 @@ import { tmpdir } from "node:os";
 import { decodePng } from "./png.ts";
 
 const PAGE = `<!doctype html>
-<html><head><meta name="native-window" content="width=800, height=900"><style>
+<html><head><meta name="native-window" content="width=800, height=1100"><style>
 body { margin: 0; font: 16px/1 monospace; }
 table { border-spacing: 0; width: 400px; }
 td { padding: 0; }
@@ -50,6 +52,16 @@ td { padding: 0; }
    share and the first auto column. The 200px share holds the cell outright, so the cell asks the
    first auto column for nothing and both keep their own widths: the 100px left splits 40 to 60. */
 #case7 { position: absolute; left: 0; top: 800px; }
+/* A 50% column, an empty auto column and one holding 80px, with a 240px cell spanning the share
+   and the auto column. The share is the 200px of the 400px table, and the auto column takes the
+   half of the declared width outside it, 120px: the declaration is a floor on the columns the cell
+   spans, so it reaches the column even though the cell holds nothing. */
+#case8 { position: absolute; left: 0; top: 900px; }
+/* Two 90% columns and an empty auto column, with a 100px cell spanning the second share and the
+   auto column. The shares are clipped to what the 400px table has (360px and 40px), and the auto
+   column still takes the 60px that keeps the cell's unbreakable content whole: a cell is never
+   narrower than what it holds, so the grid runs 60px past the width the table asked for. */
+#case9 { position: absolute; left: 0; top: 1000px; }
 </style></head><body>
 <div id="case1"><table><tr><td style="width: 90%"><div class="g"></div></td><td><div class="b"></div></td></tr>
   <tr><td colspan="2"><div class="wide" style="width: 380px"></div></td></tr></table></div>
@@ -68,6 +80,14 @@ td { padding: 0; }
   <td><div class="b"><div style="width: 40px; height: 20px"></div></div></td>
   <td><div class="r"><div style="width: 60px; height: 20px"></div></div></td></tr>
   <tr><td colspan="2"><div class="wide" style="width: 40px"></div></td><td></td></tr></table></div>
+<div id="case8"><table><tr><td style="width: 50%"><div class="g"></div></td>
+  <td><div class="b"></div></td>
+  <td><div class="r"><div style="width: 80px; height: 20px"></div></div></td></tr>
+  <tr><td colspan="2" style="width: 240px"></td><td></td></tr></table></div>
+<div id="case9"><table><tr><td style="width: 90%"><div class="g"></div></td>
+  <td style="width: 90%"><div class="b"></div></td><td><div class="r"></div></td></tr>
+  <tr><td></td>
+  <td colspan="2" style="background-color: #ffff00"><div class="wide" style="width: 100px"></div></td></tr></table></div>
 </body></html>`;
 
 const dir = mkdtempSync(join(tmpdir(), "native-table-percent-"));
@@ -96,6 +116,7 @@ const near = (p: number[], c: number[]): boolean =>
 const GREEN = [0x00, 0x80, 0x00];
 const BLUE = [0x00, 0x00, 0xff];
 const RED = [0xff, 0x00, 0x00];
+const YELLOW = [0xff, 0xff, 0x00];
 
 /** The first contiguous run of `c` in device row `y`, as [start, end], or null. */
 function run1(y: number, c: number[]): number[] | null {
@@ -172,6 +193,35 @@ const cssW = (r: number[] | null): number => (r === null ? -1 : (r[1] - r[0] + 1
     `blue ${cssW(b)}`);
   check("the auto column outside the span grows only by its own width", Math.abs(cssW(r) - 120) <= 0.5,
     `red ${cssW(r)}`);
+}
+
+{
+  const g = run1(1820, GREEN);
+  const b = run1(1820, BLUE);
+  const r = run1(1820, RED);
+  check("a cell that declares a width leaves the 50% share its 200px", cssW(g) === 200,
+    `green ${cssW(g)}`);
+  // The 240px the cell declares is a floor on its span: the half outside the share is the auto
+  // column's, 120px, which the cell's empty content asks for just as much as text would.
+  check("the auto column the cell spans takes the half of the width outside the share",
+    cssW(b) === 120, `blue ${cssW(b)}`);
+  check("the column beside them keeps its own 80px", cssW(r) === 80, `red ${cssW(r)}`);
+}
+
+{
+  const g = run1(2020, GREEN);
+  const b = run1(2020, BLUE);
+  const r = run1(2020, RED);
+  check("the first of two 90% shares keeps its 360px", cssW(g) === 360, `green ${cssW(g)}`);
+  // Two 90% shares ask for 720px of a 400px table, so the second keeps what the first left.
+  check("a share competing percentages clip keeps what the table has left", cssW(b) === 40,
+    `blue ${cssW(b)}`);
+  check("the auto column beside a clipped share keeps the room its cell needs", cssW(r) === 60,
+    `red ${cssW(r)}`);
+  // The 100px the cell holds spans the clipped share and the auto column, which together hold it.
+  const cell = run1(2050, YELLOW);
+  check("a cell spanning a clipped share keeps its unbreakable content", cssW(cell) === 100,
+    `cell ${cssW(cell)}`);
 }
 
 if (failed > 0) {
