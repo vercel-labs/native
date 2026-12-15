@@ -19,7 +19,7 @@ import { layoutPasses } from "./layout/box.ts";
 import { boxShadows, textShadows } from "./shadows.ts";
 import { hasTransform, pageQuad } from "./transform.ts";
 import { elementFilter, elementBackdropFilter } from "./filters.ts";
-import { display, isReplaced, borderPx } from "./layout/box-model.ts";
+import { display, isFloat, isReplaced, borderPx } from "./layout/box-model.ts";
 import { hostCompositorOn } from "./host.ts";
 import { isScrollContainer } from "./layout/flex.ts";
 import { noteUnknown } from "./retained.ts";
@@ -326,13 +326,10 @@ function addFollowingSiblingDamage(node: Node, rects: number[][]): void {
       // the boxes after it moved (a last child's bottom margin collapsing out through it, or a
       // float under it growing past its own box). All of them painting where the presented list
       // left them cannot have pushed anything, however the content moved inside `child` (a button
-      // crossing a sticky header's row, say). The first box alone is not enough: a growing float
-      // leaves the block beside it in place and moves a later sibling that clears it. A box that
-      // moves pushes the boxes after it, so that later sibling is the last one in flow. The
-      // subtree ink is cached from the full paint and cannot tell any of this; this reads the
-      // boxes' own places now. Without a record for any of them, the parent paints.
-      if (child !== node && stillAtPresentedPlace(child) &&
-        stillAtPresentedPlace(following[0]) && stillAtPresentedPlace(following[1])) return;
+      // crossing a sticky header's row, say). The subtree ink is cached from the full paint and
+      // cannot tell any of this; this reads the boxes' own places now. Without a record for any of
+      // them, the parent paints.
+      if (child !== node && stillAtPresentedPlace(child) && flowPastStayedPut(following)) return;
       const box = paintBoundsOf(parent);
       if (box !== null) rects.push(box);
       return;
@@ -356,14 +353,28 @@ function stillAtPresentedPlace(node: Node): boolean {
   return before !== undefined && now !== null && sameBounds(before, now);
 }
 
-/** The first and last boxes `parent` lays out in flow after `child`, or null when nothing follows
- *  it. A box that moves pushes the boxes after it, so this pair tells whether the flow past
- *  `child` moved: a box between two boxes that stayed put cannot have moved on its own. */
-function followingInFlow(parent: Node, child: Node): [Node, Node] | null {
+/** Whether the in-flow boxes after the changed one still paint where the presented list left them.
+ *  A box that moves pushes the boxes after it, so the last of them tells for the plain flow. A
+ *  float and a box that clears one are placed by the floats instead of the flow before them: a
+ *  float growing under a box beside it moves the box that clears it, while the last box, which
+ *  clears a taller float, stays. Those are read one by one. */
+function flowPastStayedPut(boxes: Node[]): boolean {
+  const last = boxes.length - 1;
+  if (!stillAtPresentedPlace(boxes[0]) || !stillAtPresentedPlace(boxes[last])) return false;
+  for (let i = 1; i < last; i++) {
+    const k = boxes[i];
+    if (!(k instanceof Element)) continue;
+    if (k.sv[P.P_CLEAR] === P.CL_NONE && !isFloat(k)) continue;
+    if (!stillAtPresentedPlace(k)) return false;
+  }
+  return true;
+}
+
+/** The boxes `parent` lays out in flow after `child`, in order, or null when nothing follows it. */
+function followingInFlow(parent: Node, child: Node): Node[] | null {
   const kids = parent.kids;
+  const boxes: Node[] = [];
   let after = false;
-  let first: Node | null = null;
-  let last: Node | null = null;
   for (let i = 0; i < kids.length; i++) {
     const k = kids[i];
     if (k === child) {
@@ -377,10 +388,9 @@ function followingInFlow(parent: Node, child: Node): [Node, Node] | null {
       if (display(k) === P.D_NONE) continue;
       if (k.sv[P.P_POSITION] === P.POS_ABSOLUTE || k.sv[P.P_POSITION] === P.POS_FIXED) continue;
     }
-    if (first === null) first = k;
-    last = k;
+    boxes.push(k);
   }
-  return first === null || last === null ? null : [first, last];
+  return boxes.length === 0 ? null : boxes;
 }
 
 /** Whether a text run holds a glyph that takes room. */
