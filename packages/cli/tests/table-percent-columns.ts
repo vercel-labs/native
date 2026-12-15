@@ -10,12 +10,13 @@ import { tmpdir } from "node:os";
 import { decodePng } from "./png.ts";
 
 const PAGE = `<!doctype html>
-<html><head><meta name="native-window" content="width=800, height=600"><style>
+<html><head><meta name="native-window" content="width=800, height=800"><style>
 body { margin: 0; font: 16px/1 monospace; }
 table { border-spacing: 0; width: 400px; }
 td { padding: 0; }
 .g { height: 20px; background-color: #008000; }
 .b { height: 20px; background-color: #0000ff; }
+.r { height: 20px; background-color: #ff0000; }
 .wide { height: 10px; }
 /* A 90% column beside an empty auto column, under a cell spanning both that needs 380px: the
    share keeps 360px and the auto column takes the 40px left. */
@@ -33,6 +34,17 @@ td { padding: 0; }
 /* A 50% column beside two auto columns that a 300px cell spans: those columns keep the 300px
    the cell needs of them, and the share takes the 100px left. */
 #case4 { position: absolute; left: 0; top: 300px; }
+/* An empty 25% column beside a 50px <col> whose text is far wider than the table but wraps: the
+   length column holds back its min-content width (at least its 50px) while the share is set, not
+   its max-content width, so the share keeps 100px and the text wraps in the 300px left. */
+#case5 { position: absolute; left: 0; top: 400px; }
+#case5 td { vertical-align: top; }
+#case5 .text { font-size: 8px; line-height: 8px; }
+/* A 50% column and two auto columns, under a 160px cell spanning the share and the first auto
+   column. The 200px share already holds the cell, but the cell still makes the first auto column
+   wide: its max-content width is 80px, half the cell's, against the second's 20px, so of the
+   180px they share beyond those 20px the first takes 144px and the second 56px. */
+#case6 { position: absolute; left: 0; top: 650px; }
 </style></head><body>
 <div id="case1"><table><tr><td style="width: 90%"><div class="g"></div></td><td><div class="b"></div></td></tr>
   <tr><td colspan="2"><div class="wide" style="width: 380px"></div></td></tr></table></div>
@@ -42,6 +54,11 @@ td { padding: 0; }
   <tr><td colspan="2"><div class="wide" style="width: 380px"></div></td></tr></table></div>
 <div id="case4"><table><tr><td style="width: 50%"><div class="g"></div></td><td><div class="b"></div></td>
   <td></td></tr><tr><td></td><td colspan="2"><div class="wide" style="width: 300px"></div></td></tr></table></div>
+<div id="case5"><table><col style="width: 50px"><col><tr><td><span class="text">${"wrap ".repeat(120)}</span></td>
+  <td style="width: 25%"><div class="g"></div></td></tr></table></div>
+<div id="case6"><table><tr><td style="width: 50%"><div class="g"></div></td><td><div class="b"></div></td>
+  <td><div class="r"></div></td></tr><tr><td colspan="2"><div class="wide" style="width: 160px"></div></td>
+  <td><div class="wide" style="width: 20px"></div></td></tr></table></div>
 </body></html>`;
 
 const dir = mkdtempSync(join(tmpdir(), "native-table-percent-"));
@@ -69,6 +86,7 @@ const near = (p: number[], c: number[]): boolean =>
   Math.abs(p[0] - c[0]) < 8 && Math.abs(p[1] - c[1]) < 8 && Math.abs(p[2] - c[2]) < 8;
 const GREEN = [0x00, 0x80, 0x00];
 const BLUE = [0x00, 0x00, 0xff];
+const RED = [0xff, 0x00, 0x00];
 
 /** The first contiguous run of `c` in device row `y`, as [start, end], or null. */
 function run1(y: number, c: number[]): number[] | null {
@@ -113,6 +131,25 @@ const cssW = (r: number[] | null): number => (r === null ? -1 : (r[1] - r[0] + 1
     cssW(g) === 100, `green ${cssW(g)}`);
   // The spanning cell's 300px is shared by the two empty auto columns.
   check("the auto columns hold the spanning cell", cssW(b) === 150, `blue ${cssW(b)}`);
+}
+
+{
+  const g = run1(820, GREEN);
+  check("a 25% column keeps its share beside a 50px column of wrapping text", cssW(g) === 100,
+    `green ${cssW(g)}`);
+  // The text column takes the 300px left, so the share starts there.
+  check("the 50px column of text takes the room left", g !== null && g[0] / 2 === 300,
+    `green starts at ${g === null ? -1 : g[0] / 2}`);
+}
+
+{
+  const g = run1(1320, GREEN);
+  const b = run1(1320, BLUE);
+  const r = run1(1320, RED);
+  check("a 50% column keeps its share under a cell it already holds", cssW(g) === 200, `green ${cssW(g)}`);
+  check("the auto column the cell spans grows by its max-content width", Math.abs(cssW(b) - 144) <= 0.5,
+    `blue ${cssW(b)}`);
+  check("the other auto column grows by its own", Math.abs(cssW(r) - 56) <= 0.5, `red ${cssW(r)}`);
 }
 
 if (failed > 0) {

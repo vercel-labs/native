@@ -300,6 +300,18 @@ function cellIntrinsic(el: Node, cbW: number, halves: number = 0): number[] {
 }
 
 /**
+ * The padding-box width a cell's length width asks of its column, without its content, or NaN
+ * where the cell's width is not a length. It is measured as in cellIntrinsic.
+ */
+function cellLengthW(el: Node, cbW: number, halves: number = 0): number {
+  if (!isLengthWidth(el, cbW)) return NaN;
+  const pad = cellPadIntrinsic(el, cbW);
+  const spec = el.sv[P.P_BOX_SIZING] === P.BS_BORDER
+    ? len(el, P.P_WIDTH, cbW) - pad - halves : len(el, P.P_WIDTH, cbW);
+  return clampCellW(el, Math.max(0, spec) + pad, cbW, pad, halves);
+}
+
+/**
  * Clamps a cell's width by its min/max-width, with `pad` (its padding box) as the box edge.
  * `halves` is the part of the collapsed grid lines inside a border-box width, which a border-box
  * min/max-width covers too.
@@ -547,6 +559,12 @@ class TableModel {
    */
   colOwnMin: number[] = [];
   colOwnMax: number[] = [];
+  /**
+   * The length width declared for each column, by a <col> or by a cell that spans only it, as the
+   * padding-box width the column holds; 0 where none is. Unlike the column's max width it leaves
+   * out content wider than the declared width, which can still wrap.
+   */
+  colSpec: number[] = [];
   /**
    * True where a length width was specified for the column, by a <col> or by a cell that spans
    * only it. Such a column keeps its width when a spanning cell or the table asks for more room;
@@ -885,6 +903,7 @@ function buildModel(table: Node, avail: number, kids: Node[] = visibleChildren(t
     model.colMin.push(0);
     model.colMax.push(0);
     model.colFixed.push(false);
+    model.colSpec.push(0);
     model.colPct.push(NaN);
   }
 
@@ -930,7 +949,11 @@ function buildModel(table: Node, avail: number, kids: Node[] = visibleChildren(t
       cell.max = w[1];
       // A cell that is alone in its column and declares a length width fixes that column: the
       // width it asks for is the column's, and the table's spare room goes elsewhere.
-      if (cell.colspan === 1 && isLengthWidth(cell.el, avail)) model.colFixed[cell.col] = true;
+      if (cell.colspan === 1 && isLengthWidth(cell.el, avail)) {
+        model.colFixed[cell.col] = true;
+        const spec = cellLengthW(cell.el, avail, cellHalves(model, cell));
+        if (spec > model.colSpec[cell.col]) model.colSpec[cell.col] = spec;
+      }
     } else {
       const w = anonymousIntrinsic(cell.content!, avail);
       cell.min = w[0];
@@ -971,6 +994,7 @@ function buildModel(table: Node, avail: number, kids: Node[] = visibleChildren(t
     if (model.lines !== null) spec = Math.max(0, spec - (model.lines.x[i] + model.lines.x[i + 1]) / 2);
     if (spec > model.colMin[i]) model.colMin[i] = spec;
     if (spec > model.colMax[i]) model.colMax[i] = spec;
+    if (spec > model.colSpec[i]) model.colSpec[i] = spec;
   }
   // A collapsed column keeps no width, whatever its <col> or cells asked for.
   for (let i = 0; i < model.cols; i++) {
@@ -978,6 +1002,7 @@ function buildModel(table: Node, avail: number, kids: Node[] = visibleChildren(t
     model.colMin[i] = 0;
     model.colMax[i] = 0;
     model.colFixed[i] = false;
+    model.colSpec[i] = 0;
     model.colPct[i] = NaN;
   }
   // A declared column past the last cell holds nothing: with no width of its own it isn't part
@@ -996,6 +1021,7 @@ function buildModel(table: Node, avail: number, kids: Node[] = visibleChildren(t
   }
   model.colOwnMin = model.colMin.slice(0, model.cols);
   model.colOwnMax = model.colMax.slice(0, model.cols);
+  if (model.colSpec.length > model.cols) model.colSpec.length = model.cols;
   resolveSpans(model);
   return model;
 }
@@ -1452,12 +1478,19 @@ function autoColumnWidths(model: TableModel, target: number, tableW: number): nu
   for (let i = 0; i < n; i++) if (!Number.isNaN(model.colPct[i])) anyPct = true;
   let budget = target;
   for (let i = 0; i < n; i++) budget += half(i);
+  // What a column the table sizes holds back is its min-content width, raised to its length width
+  // when it declares one: that is the column's floor (CSS Tables 3, the min-content and
+  // min-content-specified guesses of width distribution). Its max-content width only counts once
+  // the shares are set, when the room left is shared out, so wide content in a column with a
+  // length width wraps rather than taking a share's room: an empty 25% column beside a 50px
+  // column of long text keeps 100px of a 400px table.
   // A spanning cell that covers only columns the table sizes needs its room from them whatever
   // the shares are, so that part of its deficit is held back with them.
   const held: number[] = [];
   const shares: number[] = [];
   for (let i = 0; i < n; i++) {
-    held.push(model.colFixed[i] ? model.colOwnMax[i] : model.colOwnMin[i]);
+    const own = model.colOwnMin[i];
+    held.push(model.colFixed[i] ? Math.max(own, model.colSpec[i]) : own);
     shares.push(Number.isNaN(model.colPct[i]) ? NaN : 0);
   }
   if (anyPct) spreadSpansOverShares(model, shares, held, held.slice(), true);
@@ -1513,17 +1546,23 @@ function autoColumnWidths(model: TableModel, target: number, tableW: number): nu
     // specified width: a 5px column stays 5px while the rest of a wider table gives way. Among
     // those, grow in proportion to the preferred widths, so a wide column stays wide; columns
     // with no preferred width share equally. With every column fixed, they all grow.
+    // The preferred widths here are the columns' max-content widths with what each spanning cell
+    // contributes to them (CSS Tables 3, distributing excess width in proportion to max-content
+    // width), even where a share already holds that cell: the share settles the cell's deficit
+    // above, but not which columns the cell makes wide. A column the deficit grew further keeps
+    // that larger width as its weight.
+    const pref = (i: number): number => Math.max(model.colMax[i], colMax[i]);
     let weight = 0;
-    for (let i = 0; i < n; i++) if (open(i) && !model.colFixed[i]) weight += colMax[i];
+    for (let i = 0; i < n; i++) if (open(i) && !model.colFixed[i]) weight += pref(i);
     let growing = count - fixed;
     if (growing === 0) {
-      for (let i = 0; i < n; i++) if (open(i)) weight += colMax[i];
+      for (let i = 0; i < n; i++) if (open(i)) weight += pref(i);
       growing = count;
     }
     for (let i = 0; i < n; i++) {
       if (!open(i)) continue;
       if (growing !== count && model.colFixed[i]) continue;
-      widths[i] += weight > 0 ? (extra * colMax[i]) / weight : extra / growing;
+      widths[i] += weight > 0 ? (extra * pref(i)) / weight : extra / growing;
     }
     return widths;
   }
