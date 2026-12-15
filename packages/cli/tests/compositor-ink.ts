@@ -1,8 +1,9 @@
 // An opacity group's layer is bounded by the ink the group actually paints, whatever commands that
 // ink is recorded with: a polygon border (a triangle with no content box), a child a perspective
-// projects past its box, a mask inside a transformed subtree with a sibling after it, and a leaf
-// under seven nested retained layers. Each of them paints outside the group's border box and must
-// still be in the presented frame, which must match the flat replay exactly.
+// projects past its box, a mask inside a transformed subtree with a sibling after it, a decoration
+// line's stroke, a leaf under seven nested retained layers, and a leaf under a stack too deep for
+// the ink walk to follow. Each of them paints outside the group's border box and must still be in
+// the presented frame, which must match the flat replay exactly.
 //
 // On macOS the run composites every frame the way the window does (NATIVE_COMPOSITOR_LIVE=1), so
 // the presented picture is the window's own tile cache; elsewhere it is the host's composited
@@ -24,9 +25,13 @@ function ok(name: string, cond: boolean, detail = ""): void {
 const deep = (n: number): string =>
   n === 0 ? `<i class="leaf"></i>` : `<div class="deep">${deep(n - 1)}</div>`;
 
+// 65 nested transforms and clips in one list: past the ink walk's own stack array.
+const deep65 = (n: number): string =>
+  n === 0 ? `<i class="leaf2"></i>` : `<div class="deep2">${deep65(n - 1)}</div>`;
+
 const dir = mkdtempSync(join(tmpdir(), "native-compositor-ink-"));
 writeFileSync(join(dir, "index.html"), `<!doctype html>
-<html><head><meta charset="utf-8"><meta name="native-window" content="width=360, height=400">
+<html><head><meta charset="utf-8"><meta name="native-window" content="width=360, height=480">
 <style>
 body { margin: 0; background: #060607; color: #f4f2ee; font: 16px/1.3 sans-serif; }
 #poly { position: absolute; left: 20px; top: 150px; width: 60px; height: 20px; opacity: .6; }
@@ -52,9 +57,17 @@ body { margin: 0; background: #060607; color: #f4f2ee; font: 16px/1.3 sans-serif
 #dotted { position: absolute; left: 200px; top: 290px; width: 160px; height: 20px; opacity: .6; }
 .dotted { text-decoration: underline; text-decoration-style: dotted; text-decoration-thickness: 10px;
   text-decoration-color: #6dffb0; text-underline-offset: 40px; }
+#edge { position: absolute; left: 220px; top: 300px; width: 80px; height: 20px; opacity: .6; }
+#edge .under { position: absolute; left: 4px; top: 60px; width: 70px; font: 12px/1 sans-serif;
+  color: #2a3bff; text-decoration: underline; text-decoration-thickness: 10px;
+  text-underline-offset: 20px; }
 #deep { position: absolute; left: 120px; top: 90px; width: 40px; height: 20px; opacity: .6; }
 .deep { position: absolute; left: 0; top: 0; width: 40px; height: 20px; will-change: transform; }
 .leaf { position: absolute; left: 0; top: 30px; width: 40px; height: 16px; background: #6dffb0; }
+#deep65 { position: absolute; left: 20px; top: 400px; width: 40px; height: 20px; opacity: .6; }
+.deep2 { position: absolute; left: 0; top: 0; width: 40px; height: 20px;
+  transform: rotate(0.01deg); clip-path: inset(-400px); }
+.leaf2 { position: absolute; left: 0; top: 30px; width: 40px; height: 16px; background: #ffd166; }
 </style></head><body>
 <div id="poly"><div class="tri"></div></div>
 <div id="persp"><div class="plane"></div></div>
@@ -62,7 +75,9 @@ body { margin: 0; background: #060607; color: #f4f2ee; font: 16px/1.3 sans-serif
 <div id="deco"><span class="deco">decorated</span></div>
 <div id="wavy"><span class="wavy">wavy</span></div>
 <div id="dotted"><span class="dotted">dotted</span></div>
+<div id="edge"><span class="under">uuuuuuuuuu</span></div>
 <div id="deep">${deep(7)}</div>
+<div id="deep65">${deep65(65)}</div>
 </body></html>`);
 
 const exe = join(dir, "app");
@@ -159,9 +174,30 @@ const wavy = inkedIn(24, 333, 100, 343);
 ok("a wavy underline paints outside the group's border box", wavy > 60, `${wavy} px inked`);
 const dotted = inkedIn(202, 338, 260, 358);
 ok("a dotted underline paints outside the group's border box", dotted > 100, `${dotted} px inked`);
+// A 10 px underline whose offset puts it 60 px below its group's border box: its ink is the
+// stroke's own box, not the pad a filled box gets, so the whole line is in the bounds.
+function bluePixels(x0: number, y0: number, x1: number, y1: number): number {
+  let n = 0;
+  for (let y = Math.round(y0 * scale); y <= Math.round(y1 * scale); y++) {
+    for (let x = Math.round(x0 * scale); x <= Math.round(x1 * scale); x++) {
+      const at = (y * b.w + x) * 4;
+      if (b.rgba[at + 2] > 100 && b.rgba[at + 2] > b.rgba[at] + 40 && b.rgba[at + 2] > b.rgba[at + 1] + 40) n++;
+    }
+  }
+  return n;
+}
+// The whole 10 px underline sits 60 px below the group's border box; the box alone would end 46 px
+// above it. A line is ~68 x 10 CSS px, so at 2x an unclipped one is well over a thousand pixels.
+const under = bluePixels(226, 382, 294, 400);
+ok("a 10 px underline below the group's box is in the bounds", under > 1000, `${under} px`);
 // A leaf under seven nested layers sits 30 px below the group's border box.
 const leaf = liveAt(140, 128);
 ok("a leaf under seven nested layers is in the bounds", leaf[1] > 100 && leaf[1] > leaf[0] + 40, `${leaf}`);
+// The same leaf under 65 nested transforms and clips: past the ink walk's array the bound is the
+// whole context, not a truncation of it, so the ink 30 px below the box is still there.
+const leaf65 = liveAt(40, 438);
+ok("a leaf under 65 nested transforms and clips is in the bounds",
+  leaf65[0] > 100 && leaf65[1] > 80 && leaf65[2] < leaf65[1] - 40, `${leaf65}`);
 
 if (process.platform === "darwin") {
   const stats = stderr.split("\n").filter((l) => l.startsWith("native: composite chunks="));
