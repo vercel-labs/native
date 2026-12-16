@@ -397,6 +397,51 @@ int main(int argc, char **argv) {
       std::free(span);
     }
   }
+  // Spans that change every frame: each change is another key, so a page of text redrawn per frame
+  // keeps uploading spans that take no room in bytes. The cache has to keep the device's texture
+  // slots turning over instead: 600 spans for a 256-slot table. Before it retired a span for a
+  // slot, the 257th upload was refused, which replays the frame and leaves the window on the
+  // host's raster for good. 2x2 spans: the budget the block above leaves in place is 200000 bytes,
+  // so nothing here is evicted for bytes and only the table's slots are under pressure.
+  {
+    GpuRasterDevice *dev = gpu_d3d12_raster_device();
+    const int kSpanW = 2, kSpanH = 2;
+    const int kPerFrame = 5, kFrames = 120;
+    unsigned char *span = (unsigned char *)std::malloc(kSpanW * kSpanH * 4);
+    if (span != NULL) std::memset(span, 128, kSpanW * kSpanH * 4);
+    int refused_frame = -1;
+    int lost_frame = -1;
+    if (dev != NULL && dev->ops != NULL && span != NULL) {
+      for (int f = 0; f < kFrames; f++) {
+        if (!dev->ops->begin_frame(dev->impl)) { refused_frame = f; break; }
+        dev->ops->fallback_begin_frame(dev->impl);
+        for (int k = 0; k < kPerFrame; k++) {
+          uint64_t key = 0x90000ull + (uint64_t)f * kPerFrame + (uint64_t)k;
+          if (dev->ops->fallback_texture(dev->impl, key, span, kSpanW, kSpanH, 0, 0) < 0) {
+            if (refused_frame < 0) refused_frame = f;
+          }
+        }
+        // The frame's own spans are still there to be drawn, whatever was retired for them.
+        for (int k = 0; k < kPerFrame; k++) {
+          uint64_t key = 0x90000ull + (uint64_t)f * kPerFrame + (uint64_t)k;
+          int x = 0, y = 0, w = 0, h = 0;
+          if (dev->ops->fallback_lookup(dev->impl, key, &x, &y, &w, &h) < 0 && lost_frame < 0) {
+            lost_frame = f;
+          }
+        }
+        dev->ops->fallback_end_frame(dev->impl);
+      }
+    }
+    std::free(span);
+    char detail[128];
+    std::snprintf(detail, sizeof(detail), "refused on frame %d, a span lost on frame %d of %d",
+                  refused_frame, lost_frame, kFrames);
+    check("spans that change every frame keep uploading", refused_frame < 0,
+          refused_frame < 0 ? "" : detail);
+    check("a frame's own spans survive the spans that take the table's slots", lost_frame < 0,
+          lost_frame < 0 ? "" : detail);
+  }
+
   _putenv_s("NATIVE_GPU_FALLBACK_BUDGET", "");
 
   // A real HWND's flip-model chain: attach, clear three frames, present, resize, retarget.

@@ -5473,6 +5473,10 @@ static uint64_t chunk_key(const CompWalkChunk *c, int plain, CompRect region, co
       // every frame as before.
       int32_t generation = canvas_content_generation(cmd->image);
       if (generation < 0) return 0;
+      // The canvas is named too: two canvases at the same device box whose scripts have drawn
+      // the same number of times are otherwise the same key, and the later one would be handed
+      // the earlier one's raster.
+      h = comp_mix(h, (uint64_t)(uint32_t)cmd->image);
       h = comp_mix(h, (uint64_t)(uint32_t)generation);
       continue;
     }
