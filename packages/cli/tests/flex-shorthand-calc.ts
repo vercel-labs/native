@@ -135,6 +135,21 @@ check("flex-shrink: calc(1 / 2) is 0.5", shrink.err === null && shrink.v === 0.5
 const growLength = longhand("flex-grow", "calc(2px + 3px)");
 check("flex-grow: calc(2px + 3px) is refused, since its result is a length", typeof growLength.err === "string",
   `err=${String(growLength.err)} v=${growLength.v}`);
+// A factor is a <number [0,∞]>, and a math function that works out below zero is clamped to 0
+// rather than dropped (CSS Values 4 §9.1, which is why `width: calc(-5px)` is `width: 0px` but
+// `width: -5px` is invalid). A literal negative factor stays out of range.
+accepted("calc(1 - 2) 1 20px", 0, 1, "20px");
+accepted("1 calc(1 - 2) 20px", 1, 0, "20px");
+accepted("20px calc(1 - 2) calc(-1 * 2)", 0, 0, "20px");
+const clampedGrow = longhand("flex-grow", "calc(1 - 2)");
+check("flex-grow: calc(1 - 2) clamps to 0", clampedGrow.err === null && clampedGrow.v === 0,
+  `err=${String(clampedGrow.err)} v=${clampedGrow.v}`);
+const clampedShrink = longhand("flex-shrink", "calc(-1 * 2)");
+check("flex-shrink: calc(-1 * 2) clamps to 0", clampedShrink.err === null && clampedShrink.v === 0,
+  `err=${String(clampedShrink.err)} v=${clampedShrink.v}`);
+const literalGrow = longhand("flex-grow", "-1");
+check("flex-grow: -1 is refused as out of range, not clamped", typeof literalGrow.err === "string",
+  `err=${String(literalGrow.err)} v=${literalGrow.v}`);
 
 // The values around it are unchanged: a plain length, the intrinsic keywords, and the two keywords
 // that expand to all three longhands.

@@ -27,12 +27,19 @@ const JUSTIFY_CONTENT_POSITION: Record<string, number> = { ...CONTENT_POSITION, 
 /**
  * The number a component stands for: a number token, or a math function that works out to a
  * number. CSS types a math function by its result (CSS Values 4 §10.9), so `calc(2 + 3)` is the
- * factor 5 while `calc(2px + 3px)` is a length. Null for anything else, and for a value that isn't
+ * factor 5 while `calc(2px + 3px)` is a length. A factor is a `<number [0,∞]>`, and a math
+ * function that works out below zero is clamped to 0 at computed-value time instead of making the
+ * declaration invalid (CSS Values 4 §9.1), so `flex: calc(1 - 2) 1 20px` is grow 0; a literal
+ * `-1` is out of range and stays invalid. Null for anything else, and for a value that isn't
  * finite, which no factor can be.
  */
 function flexNumber(part: string): number | null {
-  const n = /^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$/.test(part) ? parseFloat(part) : calcNumber(part);
-  return n !== null && Number.isFinite(n) ? n : null;
+  if (/^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$/.test(part)) {
+    const lit = parseFloat(part);
+    return Number.isFinite(lit) ? lit : null;
+  }
+  const n = calcNumber(part);
+  return n !== null && Number.isFinite(n) ? Math.max(0, n) : null;
 }
 
 export function flexProperty(prop: string, value: string, out: Decl[]): string | null | undefined {
@@ -155,7 +162,9 @@ export function flexProperty(prop: string, value: string, out: Decl[]): string |
         // A number fills the next factor slot while one is free, and a bare zero is the basis `0`
         // once both are taken: the grammar reads it as a length only where no factor can go.
         if (n !== null) {
-          // A negative factor is invalid CSS, which drops the declaration.
+          // A literal negative factor is out of range, which is invalid CSS and drops the
+          // declaration; a math function that works out negative has already been clamped by
+          // flexNumber (CSS Values 4 §9.1).
           if (!(n >= 0)) return null;
           if (!growSet) { grow = n; growSet = true; groupOpen = true; }
           else if (groupOpen) { shrink = n; groupOpen = false; }
