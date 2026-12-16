@@ -903,6 +903,9 @@ export class CSSStyleSheet {
   get [Symbol.toStringTag](): string { return "CSSStyleSheet"; }
   /** The selector rules the cascade matches, in text order. */
   styleRules: SheetRule[] = [];
+  /** Bumped whenever styleRules changes shape (a rewrite, an insert, a delete), so the style
+   *  engine's index of this sheet knows to rebuild it. */
+  version = 0;
   counters: CounterRule[] = [];
   /** The `@property` rules this sheet holds, so a rewrite can drop the registrations it made. */
   properties: PropertyEntry[] = [];
@@ -1043,6 +1046,7 @@ export class CSSStyleSheet {
       runtimeRulesExistFlag = true;
       if (rulesReachBeyond([rule0])) runtimeRulesWritten = true;
       this.styleRules.splice(si, 0, rule0);
+      this.version++;
       const facade = new CSSRule(rule0.cssText, rule0.selectorText);
       facade.rule = rule0;
       facade.pos = at;
@@ -1087,7 +1091,10 @@ export class CSSStyleSheet {
       const parsed = (gone as CSSRule).rule;
       if (parsed !== null && parsed !== undefined) {
         const i = this.styleRules.indexOf(parsed);
-        if (i >= 0) this.styleRules.splice(i, 1);
+        if (i >= 0) {
+          this.styleRules.splice(i, 1);
+          this.version++;
+        }
       }
     }
     this.cssRules.splice(at, 1);
@@ -1099,6 +1106,7 @@ export class CSSStyleSheet {
 
   /** Replaces every rule from a sheet's text, the rules inside the media condition `media`. */
   setSource(text: string, media: string = ""): void {
+    this.version++;
     const compiled = this.ownerNode !== null && this.ownerNode !== undefined && this.ownerNode.compiledSheet === true;
     this.source = text;
     this.sourceMedia = media;
@@ -1182,6 +1190,7 @@ export class CSSStyleSheet {
     if (flat.length > 0) runtimeRulesExistFlag = true;
     if (rulesReachBeyond(flat)) runtimeRulesWritten = true;
     this.styleRules = flat;
+    this.version++;
     invalidateStyle();
   }
 

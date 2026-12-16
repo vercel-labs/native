@@ -706,6 +706,18 @@ function linkMatches(rule: number, k: number, el: Element): boolean {
 
 /** Right-to-left combinator matching with backtracking over descendant and sibling combinators. */
 function chainMatches(rule: number, k: number, el: Element): boolean {
+  if (k === 0 && bloomActive > 0) {
+    const tokens = ruleBloomTokens(rule);
+    if (tokens !== null) {
+      for (let i = 0; i < tokens.length; i++) {
+        const packed = tokens[i];
+        if (packed < 0) break;
+        const a = packed & 0xffff;
+        const b = packed >>> 16;
+        if (bloomCounts[a] === 0 || bloomCounts[b] === 0) return false;
+      }
+    }
+  }
   const n = tables.chainComb[rule].length;
   if (k === n) return true;
   const comb = tables.chainComb[rule][k];
@@ -728,6 +740,165 @@ function chainMatches(rule: number, k: number, el: Element): boolean {
     a = a.parentElement;
   }
   return false;
+}
+
+/**
+ * A counting Bloom filter of the tokens the ancestors above the element being styled carry, so a
+ * descendant chain that names an ancestor class, id or tag the page doesn't have is rejected in
+ * a couple of loads instead of walking to <html>. Push and pop balance on the way down and up a
+ * pass (a pop that leaves a count at zero clears its bit), so the filter is empty between passes
+ * at no clearing cost. A filter can only produce false positives, never false negatives, while
+ * every token is hashed the same way on both sides.
+ */
+const BLOOM_BITS = 1024;
+const bloomCounts = new Uint16Array(BLOOM_BITS);
+const bloomBits = new Uint32Array(BLOOM_BITS >>> 5);
+/** How deep the primed passes are; zero when a chain is matched outside one (a querySelector). */
+let bloomActive = 0;
+let bloomEnabled = false;
+let bloomEnabledFor: number[][] | null = null;
+const bloomTokenCache = new Map<string, number>();
+
+/** Two 10-bit positions packed into one number, from the token's FNV-1a hash. */
+function bloomToken(token: string): number {
+  const cached = bloomTokenCache.get(token);
+  if (cached !== undefined) return cached;
+  let h = 0x811c9dc5;
+  for (let i = 0; i < token.length; i++) {
+    h ^= token.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  h >>>= 0;
+  const packed = (h & 1023) | (((h >>> 10) & 1023) << 16);
+  bloomTokenCache.set(token, packed);
+  return packed;
+}
+
+function bloomAdd(token: string): void {
+  const packed = bloomToken(token);
+  const a = packed & 0xffff;
+  const b = packed >>> 16;
+  if (bloomCounts[a]++ === 0) bloomBits[a >>> 5] |= 1 << (a & 31);
+  if (bloomCounts[b]++ === 0) bloomBits[b >>> 5] |= 1 << (b & 31);
+}
+
+function bloomRemove(token: string): void {
+  const packed = bloomToken(token);
+  const a = packed & 0xffff;
+  const b = packed >>> 16;
+  if (--bloomCounts[a] === 0) bloomBits[a >>> 5] &= ~(1 << (a & 31));
+  if (--bloomCounts[b] === 0) bloomBits[b >>> 5] &= ~(1 << (b & 31));
+}
+
+/** The tokens any chain condition in the page names; an element's others can't be asked about,
+ *  so they never enter the filter (an element in Tailwind carries a dozen classes and a chain
+ *  rule names one or two). */
+let bloomLexiconFor: number[][] | null = null;
+let bloomLexicon: Set<string> | null = null;
+
+function bloomNamed(token: string): boolean {
+  if (bloomLexiconFor !== tables.chainComb) {
+    bloomLexiconFor = tables.chainComb;
+    const set = new Set<string>();
+    for (let r = 0; r < tables.chainComb.length; r++) {
+      const comb = tables.chainComb[r];
+      for (let k = 0; k < comb.length; k++) {
+        if (comb[k] !== COMB_DESCENDANT && comb[k] !== COMB_CHILD) break;
+        const tag = k < tables.chainTag[r].length ? tables.chainTag[r][k] : "";
+        if (tag !== "") set.add(tag);
+        const id = k < tables.chainId[r].length ? tables.chainId[r][k] : "";
+        if (id !== "") set.add(id);
+        const classes = k < tables.chainClasses[r].length ? tables.chainClasses[r][k] : null;
+        if (classes !== null) for (let c = 0; c < classes.length; c++) set.add(classes[c]);
+      }
+    }
+    bloomLexicon = set;
+  }
+  return bloomLexicon!.has(token);
+}
+
+function bloomPushElement(el: Element): void {
+  if (bloomNamed(el.localName)) bloomAdd(el.localName);
+  if (el.id !== "" && bloomNamed(el.id)) bloomAdd(el.id);
+  const names = el.classList.tokens();
+  for (let i = 0; i < names.length; i++) if (bloomNamed(names[i])) bloomAdd(names[i]);
+}
+
+function bloomPopElement(el: Element): void {
+  if (bloomNamed(el.localName)) bloomRemove(el.localName);
+  if (el.id !== "" && bloomNamed(el.id)) bloomRemove(el.id);
+  const names = el.classList.tokens();
+  for (let i = 0; i < names.length; i++) if (bloomNamed(names[i])) bloomRemove(names[i]);
+}
+
+/** Whether the page has any descendant or child chain at all, and so whether to prime the filter. */
+const bloomOff = process.env.NATIVE_BLOOM === "0";
+
+function bloomWanted(): boolean {
+  if (bloomOff) return false;
+  if (bloomEnabledFor !== tables.chainComb) {
+    bloomEnabledFor = tables.chainComb;
+    let wanted = false;
+    for (let r = 0; r < tables.chainComb.length; r++) {
+      const comb = tables.chainComb[r];
+      for (let k = 0; k < comb.length; k++) {
+        if (comb[k] === COMB_DESCENDANT || comb[k] === COMB_CHILD) { wanted = true; break; }
+      }
+      if (wanted) break;
+    }
+    bloomEnabled = wanted;
+  }
+  return bloomEnabled;
+}
+
+/** Up to four tokens every ancestor of a matching chain has to carry, packed two 10-bit hashes
+ *  per entry; entries past the last are -1. A sibling combinator ends the extraction: ancestors
+ *  above it aren't ancestors of the subject. */
+let bloomRuleFor: number[][] | null = null;
+let bloomRuleTokens: (Int32Array | null)[] | null = null;
+/** 1 once a rule's tokens are worked out: a table entry of null means "not yet", not "none". */
+let bloomRuleReady: Uint8Array | null = null;
+
+function ruleBloomTokens(rule: number): Int32Array | null {
+  if (bloomRuleFor !== tables.chainComb) {
+    bloomRuleFor = tables.chainComb;
+    const tokens: (Int32Array | null)[] = [];
+    const ready = new Uint8Array(tables.chainComb.length);
+    for (let i = 0; i < tables.chainComb.length; i++) tokens.push(null);
+    bloomRuleTokens = tokens;
+    bloomRuleReady = ready;
+  }
+  const tokensOut = bloomRuleTokens!;
+  if (bloomRuleReady![rule] !== 0) return tokensOut[rule];
+  const comb = tables.chainComb[rule];
+  let out: Int32Array | null = null;
+  let at = 0;
+  for (let k = 0; k < comb.length && at < 4; k++) {
+    const c = comb[k];
+    if (c !== COMB_DESCENDANT && c !== COMB_CHILD) break;
+    const tag = k < tables.chainTag[rule].length ? tables.chainTag[rule][k] : "";
+    const id = k < tables.chainId[rule].length ? tables.chainId[rule][k] : "";
+    const classes = k < tables.chainClasses[rule].length ? tables.chainClasses[rule][k] : null;
+    if (tag !== "") {
+      if (out === null) out = new Int32Array(4).fill(-1);
+      out[at++] = bloomToken(tag);
+      if (at >= 4) break;
+    }
+    if (id !== "") {
+      if (out === null) out = new Int32Array(4).fill(-1);
+      out[at++] = bloomToken(id);
+      if (at >= 4) break;
+    }
+    if (classes !== null) {
+      for (let i = 0; i < classes.length && at < 4; i++) {
+        if (out === null) out = new Int32Array(4).fill(-1);
+        out[at++] = bloomToken(classes[i]);
+      }
+    }
+  }
+  tokensOut[rule] = out;
+  bloomRuleReady![rule] = 1;
+  return out;
 }
 
 /** The dynamic rule table indexed by the class its subject names, so a new element looks at
@@ -2168,8 +2339,8 @@ function syncScrollMarkers(el: Element): void {
   el.scrollMarkers = boxes;
   // The boxes are made in the middle of a style pass, which may already have walked past where
   // they sit: style them here, against the parent they inherit from.
-  computeStyles(group, parent);
-  for (const box of boxes) computeStyles(box, group);
+  computeStylesInPass(group, parent);
+  for (const box of boxes) computeStylesInPass(box, group);
 }
 
 /** Takes a scroll container's marker boxes out of the tree, as when it stops asking for them. */
@@ -2610,6 +2781,27 @@ function syncCarriers(el: Element): void {
 }
 
 export function computeStyles(el: Node, parent: Node | null): void {
+  // A caller outside a pass (a script's insert, a computed-style read) has not primed the
+  // ancestor filter for this node, so a chain must not be tested against whatever it holds.
+  // styleDescendants reactivates the filter at the node, and everything below it — a child, or a
+  // box a pseudo-element rule makes during this pass — can name any element above the node in its
+  // chain, so the filter is primed here with the node's real parent chain, which is the chain a
+  // match walks. An element with no parent in the page, and a mere text run, prime nothing.
+  const saved = bloomActive;
+  bloomActive = 0;
+  const above = el.parentElement;
+  const primed = el instanceof Element && above !== null ? bloomPrimeAncestors(el, above) : -1;
+  try {
+    computeStylesInPass(el, parent);
+  } finally {
+    if (primed >= 0) bloomUnprime(primed, el, above);
+    bloomActive = saved;
+  }
+}
+
+/** A style pass that is part of one already walking the tree, where the ancestor filter is
+ *  primed for the nodes it reaches. */
+function computeStylesInPass(el: Node, parent: Node | null): void {
   const prepass = computeStyleCore(el, parent);
   styleDescendants(el, parent, prepass);
 }
@@ -2838,7 +3030,8 @@ function computeStyleCoreInner(el: Node, parent: Node | null): PrepassNode | nul
     else if (el.pseudoKind === P.PE_SCROLL_MARKER_GROUP) sv[P.P_DISPLAY] = P.D_INLINE_BLOCK;
     else if (el.pseudoKind !== P.PE_NONE) sv[P.P_DISPLAY] = P.D_INLINE;
     // A runtime sheet may generate a box for this element, or react to its state.
-    if (el.pseudoKind === P.PE_NONE) prepareRuntimeBoxes(el);
+    let runtime: RuntimeMatch[] = [];
+    if (el.pseudoKind === P.PE_NONE) runtime = prepareRuntimeBoxes(el);
     // The properties a ::placeholder or ::selection box's rules declare are recorded for the
     // painter that draws with them; only its own declarations count, not what it inherits.
     if (el.pseudoKind === P.PE_PLACEHOLDER || el.pseudoKind === P.PE_SELECTION ||
@@ -2849,7 +3042,9 @@ function computeStyleCoreInner(el: Node, parent: Node | null): PrepassNode | nul
     // A generated box is styled by the element it belongs to: its parent, or for a box that
     // lives elsewhere in the tree (a scroll marker in its group) the origin it records.
     const test = pseudoTest(el);
-    const runtime = test !== null ? runtimeMatches(test, el.pseudoKind) : [];
+    // A generated box is matched against the element that makes it; the element's own matches
+    // came from prepareRuntimeBoxes above.
+    if (el.pseudoKind !== P.PE_NONE) runtime = test !== null ? runtimeMatches(test, el.pseudoKind) : [];
     // Custom properties inherit, and the element's own declarations override them; every var()
     // resolves against the settled cascade, so this comes before any declaration is applied.
     // A keyframe may animate a custom property: its value takes the place of the cascade's
@@ -3234,6 +3429,13 @@ function computeStyleCoreInner(el: Node, parent: Node | null): PrepassNode | nul
  * pass just gave a style.
  */
 function styleDescendants(el: Node, parent: Node | null, prepassEntry: PrepassNode | null): void {
+  // The children's descendant chains can only match an ancestor this element provides if the
+  // filter carries this element's tokens; its own pass already saw its ancestors.
+  const bloom = bloomWanted() && !isQuirks();
+  if (bloom) {
+    bloomActive++;
+    if (el instanceof Element) bloomPushElement(el);
+  }
   // A shadow tree's elements inherit from their host, and a node a slot took inherits from that
   // slot — the flattened tree is the inheritance tree, not the DOM's.
   const shadow = el.shadowTree();
@@ -3246,13 +3448,22 @@ function styleDescendants(el: Node, parent: Node | null, prepassEntry: PrepassNo
   }
   for (const c of el.kids) {
     if (slotted !== null && slotted.indexOf(c) >= 0) continue;
-    computeStyles(c, el);
+    computeStylesInPass(c, el);
   }
-  if (shadow !== null) for (const c of shadow.kids) computeStyles(c, el);
+  if (shadow !== null) for (const c of shadow.kids) computeStylesInPass(c, el);
   if (el instanceof Element && el.localName === "slot") {
-    for (const n of slotAssignedNodes(el)) computeStyles(n, el);
+    // A slotted node is matched through its light-DOM ancestors, which this pass hasn't pushed:
+    // the filter must not reject its chains, so it stands down while the slotted nodes are styled.
+    const saved = bloomActive;
+    bloomActive = 0;
+    for (const n of slotAssignedNodes(el)) computeStylesInPass(n, el);
+    bloomActive = saved;
   }
   if (prepassEntry !== null) prepassEntry.end = prepassNodes!.length - 1;
+  if (bloom) {
+    if (el instanceof Element) bloomPopElement(el);
+    bloomActive--;
+  }
   if (runningPrepass) return;
   // A counter-reset is in scope for its element and its subtree only, so it ends here: a reset
   // on a sibling leaves the counter its following siblings count in alone (counter-001). A
@@ -3583,7 +3794,7 @@ function copyInherited(c: Node, parent: Node, list: number[]): void {
 
 /** The subtree a shadow tree or a slot reshapes is styled in full, as it always was. */
 function fullSubtree(c: Node, parent: Node | null): void {
-  computeStyles(c, parent);
+  computeStylesInPass(c, parent);
 }
 
 /**
@@ -3619,7 +3830,18 @@ function fastWalk(el: Node, mask: Uint32Array, list: number[]): void {
       continue;
     }
     copyInherited(c, el, list);
+    // This node is an ancestor of everything fastWalk visits below it, and its tokens are what
+    // their chains can name; a full pass pushes the node it walks into the same way.
+    const push = bloomActive > 0 && c instanceof Element;
+    if (push) {
+      bloomActive++;
+      bloomPushElement(c);
+    }
     fastWalk(c, mask, list);
+    if (push) {
+      bloomPopElement(c);
+      bloomActive--;
+    }
   }
 }
 
@@ -3629,6 +3851,59 @@ function fastWalk(el: Node, mask: Uint32Array, list: number[]): void {
  * when the fast path doesn't apply, the rest of the subtree is styled as a page pass would.
  */
 export function restyleSubtree(root: Node, parent: Node | null): void {
+  // A restyle starts below the page's root, so the filter is primed with the ancestors the
+  // subtree's descendant chains can match against — and with the root itself, which a
+  // descendant's chain may name.
+  const primed = bloomPrimeAncestors(root, parent);
+  try {
+    restyleSubtreeInner(root, parent);
+  } finally {
+    if (primed >= 0) bloomUnprime(primed, root, parent);
+  }
+}
+
+/** Primes the filter with the root of the subtree about to be styled and its ancestors, and
+ *  reports how many elements it added (the last is the root), or -1 when the filter is off (the
+ *  root has no parent in the page, or a quirks document folds names, so the hashes wouldn't line
+ *  up). */
+function bloomPrimeAncestors(root: Node, parent: Node | null): number {
+  if (parent === null || !bloomWanted() || isQuirks()) return -1;
+  let count = 0;
+  let a: Node | null = parent;
+  while (a !== null) {
+    if (a instanceof Element) {
+      bloomPushElement(a);
+      count++;
+    }
+    a = a.parentElement;
+  }
+  // The root is an ancestor of every descendant the restyle walks, though not of the root's own
+  // rules: a child's `width: inherit` rule chains through the very element that changed.
+  if (root instanceof Element) {
+    bloomPushElement(root);
+    count++;
+  }
+  bloomActive++;
+  return count;
+}
+
+function bloomUnprime(count: number, root: Node, parent: Node | null): void {
+  if (parent === null || count < 0) return;
+  bloomActive--;
+  if (root instanceof Element) bloomPopElement(root);
+  let popped = 0;
+  const ancestors = count - (root instanceof Element ? 1 : 0);
+  let a: Node | null = parent;
+  while (a !== null && popped < ancestors) {
+    if (a instanceof Element) {
+      bloomPopElement(a);
+      popped++;
+    }
+    a = a.parentElement;
+  }
+}
+
+function restyleSubtreeInner(root: Node, parent: Node | null): void {
   if (!inheritedFastPathOn || !(root instanceof Element) || root.pseudoKind !== P.PE_NONE ||
     parent === null || runningPrepass) {
     computeStyles(root, parent);
@@ -4489,20 +4764,30 @@ function insideShadowTree(el: Node, root: any): boolean {
  * its host (:host) and the nodes its slots took (::slotted) — and nothing outside it.
  */
 function selectorFitsSheet(el: Element, sel: Selector, root: any): boolean {
+  if (!sheetSubjectFits(el, sel, root)) return false;
   if (sel.host === true) {
-    if (root === null || el !== root.host) return false;
     if (sel.hostArg !== undefined && !compoundFits(el, sel.hostArg)) return false;
     return compoundFits(el, sel);
   }
+  if (sel.slotted === true) return compoundFits(el, sel);
+  return selectorFits(el, sel);
+}
+
+/** Whether the element is the subject a sheet selector styles at all, before its compound's
+ *  conditions: the host for :host, a node the tree's slot took for ::slotted, any element of the
+ *  sheet's own tree otherwise. Reading a selector's state bits must not depend on the state
+ *  currently holding, so this half is kept apart from `selectorFitsSheet`. */
+function sheetSubjectFits(el: Element, sel: Selector, root: any): boolean {
+  if (sel.host === true) return root !== null && el === root.host;
   if (sel.slotted === true) {
     if (root === null) return false;
     const slot = el.assignedSlot;
-    return slot !== null && shadowRootOf(slot) === root && compoundFits(el, sel);
+    return slot !== null && shadowRootOf(slot) === root;
   }
   if (root !== null && !insideShadowTree(el, root)) return false;
   // A document's sheet styles the document's own elements, not the trees its elements host.
   if (root === null && shadowRootOf(el) !== null) return false;
-  return selectorFits(el, sel);
+  return true;
 }
 
 /** The shadow tree a node sits in, or null when it is in the document. */
@@ -4515,26 +4800,170 @@ function shadowRootOf(node: Node): any {
   return null;
 }
 
+/** One rule of a runtime sheet, with its place in the sheet's cascade list. */
+interface SheetRuleEntry {
+  rule: SheetRule;
+  order: number;
+  /** The query that last looked at this entry, so a rule found through two selectors is one. */
+  stamp: number;
+  /** Which occurrence of the sheet in the active list that query saw it at: one sheet object
+   *  can be adopted by several shadow roots, and each occurrence has its own scope. */
+  scopeStamp: number;
+}
+
+/** A runtime sheet's rules bucketed by their selectors' most selective rightmost key, so an
+ *  element looks at a handful of rules instead of every rule of every sheet. */
+interface SheetRuleSet {
+  version: number;
+  quirks: boolean;
+  byId: Map<string, SheetRuleEntry[]>;
+  byClass: Map<string, SheetRuleEntry[]>;
+  byTag: Map<string, SheetRuleEntry[]>;
+  universal: SheetRuleEntry[];
+  /** The rules with a selector for some pseudo-element, for the pass that makes their boxes. */
+  pseudo: SheetRuleEntry[];
+}
+
+const sheetRuleSets = new WeakMap<CSSStyleSheet, SheetRuleSet>();
+let runtimeStamp = 0;
+const runtimeScratch: SheetRuleEntry[] = [];
+/** Distinct for every sheet occurrence a query walks, so one sheet adopted by two shadow roots
+ *  is matched against each root instead of being skipped after the first. */
+let runtimeScopeStamp = 0;
+const runtimeBases: number[] = [];
+const runtimeScopes: any[] = [];
+
+/** The bucket a selector's rule can be found through: its id, else its last class, else its
+ *  tag, else the universal list. Any of these is necessary for the selector to match. */
+function sheetRuleSet(sheet: CSSStyleSheet): SheetRuleSet {
+  const fold = isQuirks();
+  const cached = sheetRuleSets.get(sheet);
+  if (cached !== undefined && cached.version === sheet.version && cached.quirks === fold) return cached;
+  const rs: SheetRuleSet = {
+    version: sheet.version, quirks: fold, byId: new Map(), byClass: new Map(), byTag: new Map(),
+    universal: [], pseudo: [],
+  };
+  const push = (map: Map<string, SheetRuleEntry[]>, key: string, e: SheetRuleEntry): void => {
+    let list = map.get(key);
+    if (list === undefined) {
+      list = [];
+      map.set(key, list);
+    }
+    list.push(e);
+  };
+  const rules = sheet.styleRules;
+  for (let order = 0; order < rules.length; order++) {
+    const rule = rules[order];
+    const e: SheetRuleEntry = { rule, order, stamp: 0, scopeStamp: 0 };
+    for (const sel of rule.selectors) {
+      if (sel.pseudo !== P.PE_NONE) {
+        rs.pseudo.push(e);
+        continue;
+      }
+      // :host and ::slotted selectors have no key of their own; they are tested per element.
+      if (sel.host === true || sel.slotted === true) {
+        rs.universal.push(e);
+        continue;
+      }
+      if (sel.id !== null) push(rs.byId, fold ? sel.id.toLowerCase() : sel.id, e);
+      else if (sel.classes.length > 0) {
+        const last = sel.classes[sel.classes.length - 1];
+        push(rs.byClass, fold ? last.toLowerCase() : last, e);
+      } else {
+        const tag = sel.tag;
+        if (tag !== undefined && tag !== null && tag !== "") push(rs.byTag, tag, e);
+        else rs.universal.push(e);
+      }
+    }
+  }
+  sheetRuleSets.set(sheet, rs);
+  return rs;
+}
+
+/** Adds one bucket's rules to the scratch lists, each with its sheet's cascade base. A rule
+ *  found through two selectors of the same bucket is taken once (see SheetRuleEntry.stamp). */
+function addRuntimeList(list: SheetRuleEntry[], sheetBase: number, scope: any, scopeStamp: number): void {
+  for (let i = 0; i < list.length; i++) {
+    const e = list[i];
+    if (e.stamp === runtimeStamp && e.scopeStamp === scopeStamp) continue;
+    e.stamp = runtimeStamp;
+    e.scopeStamp = scopeStamp;
+    runtimeScratch.push(e);
+    runtimeBases.push(sheetBase);
+    runtimeScopes.push(scope);
+  }
+}
+
+/** Gathers the runtime rules an element could match for one pseudo kind into the scratch lists,
+ *  with the cascade base of each one's sheet. */
+function gatherRuntimeRules(test: Element, pseudo: number): number {
+  runtimeStamp++;
+  runtimeScratch.length = 0;
+  runtimeBases.length = 0;
+  runtimeScopes.length = 0;
+  const fold = isQuirks();
+  let base = 0;
+  for (const entry of activeSheets) {
+    const sheet = entry.sheet;
+    const rs = sheetRuleSet(sheet);
+    const sheetBase = base;
+    base += sheet.styleRules.length;
+    if (sheet.disabledFlag) continue;
+    const scope = entry.scope;
+    runtimeScopeStamp++;
+    const scopeStamp = runtimeScopeStamp;
+    if (pseudo !== P.PE_NONE) {
+      for (let i = 0; i < rs.pseudo.length; i++) {
+        const e = rs.pseudo[i];
+        if (e.stamp === runtimeStamp && e.scopeStamp === scopeStamp) continue;
+        e.stamp = runtimeStamp;
+        e.scopeStamp = scopeStamp;
+        runtimeScratch.push(e);
+        runtimeBases.push(sheetBase);
+        runtimeScopes.push(scope);
+      }
+      continue;
+    }
+    addRuntimeList(rs.universal, sheetBase, scope, scopeStamp);
+    const byTag = rs.byTag.get(test.localName);
+    if (byTag !== undefined) addRuntimeList(byTag, sheetBase, scope, scopeStamp);
+    const id = test.id;
+    if (id !== "") {
+      const byId = rs.byId.get(fold ? id.toLowerCase() : id);
+      if (byId !== undefined) addRuntimeList(byId, sheetBase, scope, scopeStamp);
+    }
+    const names = test.classList.tokens();
+    for (let k = 0; k < names.length; k++) {
+      const list = rs.byClass.get(fold ? names[k].toLowerCase() : names[k]);
+      if (list !== undefined) addRuntimeList(list, sheetBase, scope, scopeStamp);
+    }
+  }
+  return runtimeScratch.length;
+}
+
 function runtimeMatches(test: Element, pseudo: number): RuntimeMatch[] {
   const out: RuntimeMatch[] = [];
   if (activeSheets.length === 0) return out;
-  let order = 0;
-  for (const entry of activeSheets) {
-    const sheet = entry.sheet;
-    if (sheet.disabledFlag) continue;
-    const root = entry.scope;
-    for (const rule of sheet.styleRules) {
-      order++;
-      if (!runtimeRuleApplies(rule, test, pseudo !== P.PE_NONE)) continue;
-      // A rule's declarations come from the rule, so the most specific of its matching
-      // selectors is the one that orders it here.
-      let spec = -1;
-      for (const sel of rule.selectors) {
-        if (sel.pseudo !== pseudo) continue;
-        if (!selectorFitsSheet(test, sel, root)) continue;
-        if (sel.specificity > spec) spec = sel.specificity;
-      }
-      if (spec >= 0) out.push({ rule, spec, order, layer: sheetLayerRank(rule.layer) });
+  const n = gatherRuntimeRules(test, pseudo);
+  // A rule that styles a box inside this element makes the element a container that box's query
+  // finds; the element's own rules ask about the containers around it.
+  const self = pseudo !== P.PE_NONE;
+  // A rule of a shadow tree's sheet styles that tree's elements; the sheet's scope came with
+  // the rule. Rules of one sheet keep their relative order; the sort below puts layers and
+  // specificities above it.
+  for (let i = 0; i < n; i++) {
+    const e = runtimeScratch[i];
+    const rule = e.rule;
+    if (!runtimeRuleApplies(rule, test, self)) continue;
+    const root = runtimeScopes[i];
+    let spec = -1;
+    for (const sel of rule.selectors) {
+      if (sel.pseudo !== pseudo) continue;
+      if (!selectorFitsSheet(test, sel, root)) continue;
+      if (sel.specificity > spec) spec = sel.specificity;
+    }
+    if (spec >= 0) {
+      out.push({ rule, spec, order: runtimeBases[i] + e.order, layer: sheetLayerRank(rule.layer) });
     }
   }
   // Insertion sort by (layer, specificity, source order): the cascade wants the last applied to
@@ -4697,41 +5126,64 @@ function applyRuntime(el: Element, matched: RuntimeMatch[], important: boolean, 
  * element's matching runtime rules test are marked sensitive so a :hover rule restyles it like
  * a compiled one does.
  */
-function prepareRuntimeBoxes(el: Element): void {
-  if (activeSheets.length === 0) return;
+function prepareRuntimeBoxes(el: Element): RuntimeMatch[] {
+  if (activeSheets.length === 0) return [];
+  // The element's own matches are what the cascade below applies, so they are worked out once,
+  // here, and handed back; the state bits their selectors test are collected on the way.
+  const own = runtimeMatches(el, P.PE_NONE);
   let states = el.sensitiveStates;
-  for (const entry of activeSheets) {
-    const sheet = entry.sheet;
-    if (sheet.disabledFlag) continue;
-    for (const rule of sheet.styleRules) {
-      // A rule with a pseudo-element selector styles a box inside this element, so the element is
-      // a container that box's query finds.
-      let anyPseudo = false;
-      for (const sel of rule.selectors) if (sel.pseudo !== P.PE_NONE) anyPseudo = true;
-      if (!runtimeRuleApplies(rule, el, anyPseudo)) continue;
-      for (const sel of rule.selectors) {
-        if (!selectorFitsSheet(el, sel, entry.scope)) continue;
-        states |= compoundStates(sel);
-        if (sel.pseudo === P.PE_NONE || el.hasPseudoBox(sel.pseudo)) continue;
-        // A ::placeholder rule styles the field's placeholder text, so the carrier box is made
-        // for it whether or not it declares content (which ::placeholder never does).
-        if (sel.pseudo === P.PE_PLACEHOLDER) {
-          el.ensurePseudoBox(sel.pseudo);
-          continue;
-        }
-        for (const d of rule.decls) {
-          if (d.p !== P.P_CONTENT) continue;
-          const box = el.ensurePseudoBox(sel.pseudo);
-          // A box made for a runtime content rule starts with no compiled rules: the compiled
-          // ones only style a box another rule generates, so they were skipped before this rule
-          // existed. Give it them now, or it loses the preflight's box-sizing and border.
-          if (box !== null && box.rules.length === 0) box.rules = pseudoCandidateRules(el, sel.pseudo);
-          break;
-        }
+  // The state bits a rule tests, taken from the selectors that could style this element whatever
+  // state it is in: a :host:hover or ::slotted(div):hover rule has to make the host and the
+  // slotted node sensitive to hover, and testing the selector against the element's current
+  // state would skip it exactly when the bit is not set.
+  const nStates = gatherRuntimeRules(el, P.PE_NONE);
+  for (let i = 0; i < nStates; i++) {
+    const rule = runtimeScratch[i].rule;
+    // A rule this loop tests styles the element itself, so its @container query asks about the
+    // containers around it.
+    if (!runtimeRuleApplies(rule, el, false)) continue;
+    const root = runtimeScopes[i];
+    for (const sel of rule.selectors) {
+      if (sel.pseudo !== P.PE_NONE) continue;
+      if (!sheetSubjectFits(el, sel, root)) continue;
+      states |= compoundStates(sel);
+      // :host(...) keeps the argument's conditions (and its states) in hostArg.
+      if (sel.hostArg !== undefined) states |= compoundStates(sel.hostArg);
+      for (const link of sel.chain) states |= compoundStates(link);
+    }
+  }
+  // Only a rule that styles a pseudo-element can generate its box; the buckets keep those apart.
+  const n = gatherRuntimeRules(el, -1);
+  for (let i = 0; i < n; i++) {
+    const rule = runtimeScratch[i].rule;
+    // A rule with a pseudo-element selector styles a box inside this element, so the element is
+    // a container that box's query finds.
+    if (!runtimeRuleApplies(rule, el, true)) continue;
+    const root = runtimeScopes[i];
+    for (const sel of rule.selectors) {
+      if (sel.pseudo === P.PE_NONE) continue;
+      if (!selectorFitsSheet(el, sel, root)) continue;
+      states |= compoundStates(sel);
+      if (el.hasPseudoBox(sel.pseudo)) continue;
+      // A ::placeholder rule styles the field's placeholder text, so the carrier box is made
+      // for it whether or not it declares content (which ::placeholder never does).
+      if (sel.pseudo === P.PE_PLACEHOLDER) {
+        el.ensurePseudoBox(sel.pseudo);
+        continue;
+      }
+      for (const d of rule.decls) {
+        if (d.p !== P.P_CONTENT) continue;
+        const box = el.ensurePseudoBox(sel.pseudo);
+        // A box made for a runtime content rule starts with no compiled rules: the compiled
+        // ones only style a box another rule generates, so they were skipped before this rule
+        // existed. Give it them now, or it loses the preflight's box-sizing and border.
+        if (box !== null && box.rules.length === 0) box.rules = pseudoCandidateRules(el, sel.pseudo);
+        break;
       }
     }
   }
   el.sensitiveStates = states;
+  return own;
 }
 
 /** inline, inline-block, inline-flex and inline-grid are inline-level. */
