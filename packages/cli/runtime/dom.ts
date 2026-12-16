@@ -1521,9 +1521,9 @@ export class Attr {
   set nodeValue(value: string) {
     this.value = value;
   }
-  /** A copy of the attribute node, namespaces included. */
+  /** A copy of the attribute node, namespaces included, with the value the node has now. */
   cloneNode(_deep: boolean = false): Attr {
-    const copy = new Attr(this.name, this.held, null, this.namespaceURI, this.prefix, this.localName);
+    const copy = new Attr(this.name, this.value, null, this.namespaceURI, this.prefix, this.localName);
     copy.ownerDoc = this.ownerDoc;
     return copy;
   }
@@ -5753,11 +5753,14 @@ export class Element extends Node {
   /**
    * The first attribute in the element's attribute list whose qualified name is this one, whatever
    * its namespace, as setAttribute, getAttribute and removeAttribute find it (DOM Standard §4.9,
-   * "get an attribute by name").
+   * "get an attribute by name"). `carriedOnly` is false for a write that changes the attribute in
+   * place: the id, class, hidden and style slots keep a node whose slot is empty off the list, and
+   * that node is still the attribute for its name, so setting the name again changes it there
+   * instead of appending a second one.
    */
-  private attributeByName(qname: string): Attr | null {
+  private attributeByName(qname: string, carriedOnly: boolean = true): Attr | null {
     for (const a of this.attrList) {
-      if (a.ownerElement === this && a.name === qname && this.attrCarried(a)) return a;
+      if (a.ownerElement === this && a.name === qname && (!carriedOnly || this.attrCarried(a))) return a;
     }
     return null;
   }
@@ -5765,14 +5768,15 @@ export class Element extends Node {
   /**
    * The attribute with this namespace and local name, whatever its prefix (DOM Standard §4.9,
    * "get an attribute by namespace and local name"). An empty namespace means no namespace, and a
-   * null-namespace lookup keeps the case it was given, unlike getAttribute.
+   * null-namespace lookup keeps the case it was given, unlike getAttribute. `carriedOnly` is
+   * false where attributeByName's is, for setting an attribute in place.
    */
-  private attributeByNS(namespace: any, localName: string): Attr | null {
+  private attributeByNS(namespace: any, localName: string, carriedOnly: boolean = true): Attr | null {
     const ns = namespace === null || namespace === undefined || namespace === "" ? null : String(namespace);
     if (ns === null) {
       for (const a of this.attrList) {
         if (a.ownerElement !== this || a.namespaceURI !== null || a.localName !== localName) continue;
-        if (this.attrCarried(a)) return a;
+        if (!carriedOnly || this.attrCarried(a)) return a;
       }
       return null;
     }
@@ -5868,8 +5872,13 @@ export class Element extends Node {
     this.appendAttrNode(new Attr(from.name, from.held, null, from.namespaceURI, from.prefix, from.localName));
   }
 
-  /** Drops an attribute node from the element's attribute list, leaving it detached. */
+  /**
+   * Drops an attribute node from the element's attribute list, leaving it detached. The node keeps
+   * the value it had on the element: an id, class or style attribute reads its value from the
+   * element's slot, which the caller clears once the node is off the list.
+   */
   private detachAttrNode(a: Attr): void {
+    a.held = this.attributeValue(a);
     const at = this.attrList.indexOf(a);
     if (at >= 0) this.attrList.splice(at, 1);
     if (a.namespaceURI === null) {
@@ -5954,7 +5963,7 @@ export class Element extends Node {
     this.hintStale = true;
     // setAttribute changes the first attribute whose qualified name matches, whatever namespace
     // that attribute is in; only when there is none does it append a null-namespace one.
-    const found = this.attributeByName(qname);
+    const found = this.attributeByName(qname, false);
     if (found !== null) {
       this.changeAttributeValue(found, text);
       return;
@@ -5990,7 +5999,7 @@ export class Element extends Node {
     this.hintStale = true;
     // "Set an attribute value": the attribute with this namespace and local name changes value,
     // keeping the prefix it was created with, or a new one is appended.
-    const found = this.attributeByNS(ns, local);
+    const found = this.attributeByNS(ns, local, false);
     if (found !== null) {
       this.changeAttributeValue(found, text);
       return;
@@ -6033,7 +6042,7 @@ export class Element extends Node {
       throw new Error("InUseAttributeError: Failed to execute 'setAttributeNode' on 'Element': The node provided is already an attribute of another Element.");
     }
     const ns = attr.namespaceURI === null || attr.namespaceURI === "" ? null : attr.namespaceURI;
-    const old = this.attributeByNS(ns, attr.localName);
+    const old = this.attributeByNS(ns, attr.localName, false);
     if (old === attr) return attr;
     this.hintStale = true;
     if (old === null) {
@@ -6053,6 +6062,7 @@ export class Element extends Node {
       const key = this.nsKey(old.namespaceURI, old.localName);
       if (this.nsAttrs.get(key) === old) this.nsAttrs.delete(key);
     }
+    old.held = oldValue;
     old.ownerElement = null;
     attr.ownerElement = this;
     if (at >= 0) this.attrList[at] = attr;
@@ -6088,7 +6098,7 @@ export class Element extends Node {
     if (!validAttributeLocalName(qname)) {
       throw new Error("InvalidCharacterError: Failed to execute 'toggleAttribute' on 'Element': '" + qname + "' is not a valid attribute name.");
     }
-    const found = this.attributeByName(qname);
+    const found = this.attributeByName(qname, false);
     if (found === null) {
       if (force !== undefined && force !== null && !force) return false;
       this.addAttributeNode(new Attr(qname, "", null), "");
