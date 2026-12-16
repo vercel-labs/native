@@ -76,6 +76,11 @@ typedef struct {
   void (*fallback_end_frame)(void *impl);
   /** Waits until no in-flight frame samples `tex`, so the host can destroy or rewrite it. */
   void (*wait_texture)(void *impl, int tex);
+  /** Draws a built scene into the presenter stage texture set with `set_stage_texture`, keeping
+   *  the picture there and drawing only inside each device-space rectangle (`x, y, w, h` per
+   *  rect): a damaged frame's patch through the scene builder. Optional; NULL falls back. */
+  int (*draw_scene_damaged)(void *impl, const struct GpuScene *scene, const int *rects, int count,
+                            int pw, int ph);
 } GpuRasterDeviceOps;
 
 struct GpuRasterDevice {
@@ -118,6 +123,13 @@ typedef struct {
   uint32_t color;    // straight 0xRRGGBBAA
   GpuAtlas *atlas;
 } GpuTextLine;
+
+/** What a backdrop filter's chain asks of the GPU pass (see GpuHostHooks.backdrop_spec). */
+typedef struct GpuBackdropSpec {
+  double sigma;      // the blur's sigma, in the element's CSS units
+  int has_color;     // `color` holds a matrix the pass applies after the blur
+  double color[20];  // 4 rows of 5: a 4x5 matrix on straight colour
+} GpuBackdropSpec;
 
 /** What the scene builder may ask of the host. Every op is optional: a host that cannot answer
  *  makes the affected chunk fall back to the host's own replay. */
@@ -166,6 +178,19 @@ typedef struct {
 
   /** Drops fallbacks queued by a frame that gave up, so the host's next batch starts empty. */
   void (*fallback_cancel)(void *ctx, struct GpuScene *scene);
+
+  /** The backdrop filter an effect push asks for, in the element's own CSS units: the blur's
+   *  sigma, or 0 for a chain with no blur. Answers 0 for a chain the GPU pass cannot run yet (a
+   *  colour step, a drop shadow, several blurs are fine), which keeps the frame's replay. A chain
+   *  that runs sets `color` when it has a colour step the pass applies after the blur; none is
+   *  wired into the encoder yet, so a host answers 0 for those. */
+  int (*backdrop_spec)(void *ctx, const void *cmd, struct GpuBackdropSpec *out);
+
+  /** The damaged rectangles of a damage-limited frame, in device pixels: the display list then
+   *  holds only those regions, and the scene is built one rectangle at a time so a canvas that
+   *  must be rastered doesn't drag the primitives beside it through the fallback. Answers how
+   *  many were written; 0 for a whole frame. */
+  int (*damage_rects)(void *ctx, CompRect *out, int max);
 } GpuHostHooks;
 
 #ifdef __cplusplus

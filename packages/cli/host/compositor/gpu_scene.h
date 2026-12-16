@@ -25,6 +25,20 @@ extern "C" {
 
 /** A contiguous command span the GPU cannot lower yet: it is rastered with CoreGraphics, cached
  *  by key, and drawn as a GpuImage at the span's ink box in exact paint order. */
+/** One backdrop filter: the pixels the pass reads (the element's box grown by the blur's reach),
+ *  the box the filtered backdrop composites into, and the clip that cuts the box's shape. */
+typedef struct {
+  float region[4];   // x, y, w, h of the device pixels the pass copies from the target
+  float box[4];      // x, y, w, h of the element's box in device pixels
+  float sigma;       // the blur's sigma in device pixels
+  float alpha;       // the element's opacity, applied to the filtered backdrop
+  float color[20];   // a 4x5 matrix on straight colour, when flags has BACKDROP_COLOR
+  gpu_u32 flags;
+  gpu_u32 clip_id;
+} GpuBackdrop;
+
+#define GPU_BACKDROP_COLOR 1u
+
 typedef struct {
   int list_id;
   int first;
@@ -105,6 +119,15 @@ typedef struct GpuScene {
   /** Opacity groups this scene lowered in place by folding their alpha into their primitives
    *  instead of rendering them offscreen. */
   int passthrough_count;
+
+  /** Backdrop filters this scene lowers: the filtered backdrop behind an element's box, drawn
+   *  into the parent target before the element's own content. */
+  GpuBackdrop *backdrops;
+  int backdrop_count;
+  int backdrop_cap;
+  /** How many backdrop-filter elements' contents this scene is lowering: a backdrop inside one
+   *  would sample its ancestor's filtered result, so it keeps the replay instead. */
+  int backdrop_active;
 
   /** The frame's clear colour, straight 0xRRGGBBAA. */
   uint32_t background;
