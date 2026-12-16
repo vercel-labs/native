@@ -1403,6 +1403,11 @@ static int ensure_pipeline_state(void) {
   return 1;
 }
 
+/** Retires a fallback span this frame does not name, so a texture the host must make now has a
+ *  slot. Defined with the span cache below; forward declared because the texture table is what
+ *  both of them take from. */
+static int d3d12_texture_reclaim(void);
+
 static int texture_create(int w, int h, const unsigned char *pixels, int stride, int rgba) {
   if (w <= 0 || h <= 0 || pixels == NULL || stride < w * 4) return -1;
   if (!gpu_d3d12_init() || g_in_frame) return -1;
@@ -1412,6 +1417,17 @@ static int texture_create(int w, int h, const unsigned char *pixels, int stride,
     if (!g_textures[i].used) {
       id = i;
       break;
+    }
+  }
+  if (id < 0 && d3d12_texture_reclaim()) {
+    // The table is shared with the fallback span cache, which can hold every slot with spans no
+    // draw of this frame names. One of them goes rather than refuse the texture: the host reads a
+    // refused image texture as a reason to leave the GPU path for good.
+    for (int i = 0; i < GPU_D3D12_TEXTURES; i++) {
+      if (!g_textures[i].used) {
+        id = i;
+        break;
+      }
     }
   }
   if (id < 0) return -1;
@@ -1993,13 +2009,12 @@ static GpuFallbackEntry *d3d12_fb_make_room(size_t bytes, size_t budget) {
   }
 }
 
-/** Whether every slot of the device's texture table is taken: the one failure that retiring a span
- *  can fix. Any other reason a texture cannot be made ends the upload rather than emptying the
- *  cache for nothing. */
-static int d3d12_texture_table_full(void) {
-  for (int i = 0; i < GPU_D3D12_TEXTURES; i++) {
-    if (!g_textures[i].used) return 0;
-  }
+/** Retires the least recently drawn fallback span no draw of this frame names, giving its texture
+ *  slot back to the table. Answers 1 when a span went. */
+static int d3d12_texture_reclaim(void) {
+  GpuFallbackEntry *oldest = d3d12_fb_oldest_evictable();
+  if (oldest == NULL) return 0;
+  d3d12_fb_drop(oldest);
   return 1;
 }
 
@@ -2010,34 +2025,27 @@ static int d3d12_dev_fallback_texture(void *impl, uint64_t key, const unsigned c
   size_t bytes = (size_t)w * (size_t)h * 4u;
   size_t budget = d3d12_fb_budget();
   if (bytes > budget) return -1;
-  for (;;) {
-    GpuFallbackEntry *slot = d3d12_fb_make_room(bytes, budget);
-    if (slot == NULL) return -1;
-    int tex = gpu_d3d12_texture_create(w, h, rgba, w * 4);
-    if (tex < 0) {
-      if (!d3d12_texture_table_full()) return -1;
-      // The device's texture table is shared with the page's images, so the cache's own byte
-      // budget and entry count can both have room while every texture slot is taken: a page of
-      // text that changes every frame never leaves a span past the budget, so its keys keep
-      // arriving with nothing to evict on those grounds. Retire the least recently drawn span
-      // this frame does not use to give the upload a slot, and give up only when there is none.
-      GpuFallbackEntry *oldest = d3d12_fb_oldest_evictable();
-      if (oldest == NULL) return -1;
-      d3d12_fb_drop(oldest);
-      continue;
-    }
-    slot->key = key;
-    slot->tex = tex;
-    slot->x = x;
-    slot->y = y;
-    slot->w = w;
-    slot->h = h;
-    slot->bytes = bytes;
-    slot->touched = g_fb_frame;
-    g_fb_bytes += bytes;
-    g_fb_uploads++;
-    return tex;
-  }
+  // A free entry if there is one, and when the span would take the cache past its budget, the
+  // least recently drawn spans this frame does not use go first. A span this frame already looked
+  // up is never retired: the scene's earlier draws still name its texture, and reusing the id
+  // would paint the new span into them. If nothing else can go, the span is refused and the frame
+  // replays instead. The texture itself comes from the table texture_create shares with the page's
+  // images, so a table with no slot left is that function's to reclaim from.
+  GpuFallbackEntry *slot = d3d12_fb_make_room(bytes, budget);
+  if (slot == NULL) return -1;
+  int tex = gpu_d3d12_texture_create(w, h, rgba, w * 4);
+  if (tex < 0) return -1;
+  slot->key = key;
+  slot->tex = tex;
+  slot->x = x;
+  slot->y = y;
+  slot->w = w;
+  slot->h = h;
+  slot->bytes = bytes;
+  slot->touched = g_fb_frame;
+  g_fb_bytes += bytes;
+  g_fb_uploads++;
+  return tex;
 }
 
 static void d3d12_dev_fallback_end_frame(void *impl) {

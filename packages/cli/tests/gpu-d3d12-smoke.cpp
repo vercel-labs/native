@@ -442,6 +442,47 @@ int main(int argc, char **argv) {
           lost_frame < 0 ? "" : detail);
   }
 
+  // A decoded image takes its texture from the same 256-slot table the fallback spans hold. With
+  // every slot a span this frame does not name, the image's upload has to retire one: a refused
+  // image texture sets the host's texture-failed flag, which replays the frame and leaves the
+  // window on the host's raster for good, though the span was there to give up.
+  {
+    GpuRasterDevice *dev = gpu_d3d12_raster_device();
+    const int kSpanW = 2, kSpanH = 2;
+    unsigned char *span = (unsigned char *)std::malloc(kSpanW * kSpanH * 4);
+    if (span != NULL) std::memset(span, 64, kSpanW * kSpanH * 4);
+    int filled = 0, ours = -1, image = -1, kept = -1;
+    if (dev != NULL && dev->ops != NULL && span != NULL) {
+      // A frame that fills the table with spans of its own, so none of them is evictable yet.
+      if (dev->ops->begin_frame(dev->impl)) {
+        dev->ops->fallback_begin_frame(dev->impl);
+        for (; filled < 1000; filled++) {
+          uint64_t key = 0x710000ull + (uint64_t)filled;
+          if (dev->ops->fallback_texture(dev->impl, key, span, kSpanW, kSpanH, 0, 0) < 0) break;
+        }
+        dev->ops->fallback_end_frame(dev->impl);
+      }
+      // The next frame owns one span, and asks for an image's texture beside it.
+      if (dev->ops->begin_frame(dev->impl)) {
+        dev->ops->fallback_begin_frame(dev->impl);
+        ours = dev->ops->fallback_texture(dev->impl, 0x720000ull, span, kSpanW, kSpanH, 0, 0);
+        image = gpu_d3d12_texture_create_pbgra(kSpanW, kSpanH, span, kSpanW * 4);
+        int x = 0, y = 0, w = 0, h = 0;
+        kept = dev->ops->fallback_lookup(dev->impl, 0x720000ull, &x, &y, &w, &h);
+        dev->ops->fallback_end_frame(dev->impl);
+        dev->ops->cancel_frame(dev->impl);
+        if (image >= 0) gpu_d3d12_texture_destroy(image);
+      }
+    }
+    std::free(span);
+    char detail[160];
+    std::snprintf(detail, sizeof(detail), "filled=%d ours=%d image=%d kept=%d", filled, ours, image,
+                  kept);
+    check("an image texture retires a span for a slot when the table is full", image >= 0, detail);
+    check("the span the frame uploaded keeps its slot for the image's texture",
+          ours >= 0 && kept == ours, detail);
+  }
+
   _putenv_s("NATIVE_GPU_FALLBACK_BUDGET", "");
 
   // A real HWND's flip-model chain: attach, clear three frames, present, resize, retarget.
