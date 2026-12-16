@@ -94,6 +94,11 @@ page("content-visibility", `
 <div style="content-visibility:auto">
   <div id="cvautooffscreen">off screen</div>
 </div>
+<p id="cvbefore">before</p>
+<div style="content-visibility:auto">
+  <div id="cvspaninside">spanned</div>
+</div>
+<p id="cvafter">after</p>
 <script>
 function settle() {
   return new Promise(function (resolve) {
@@ -113,6 +118,23 @@ test(function () {
   assert_false(cvautooffscreen.checkVisibility({ contentVisibilityAuto: true }),
     "an off screen auto container skips its contents");
 }, "checkVisibility() on off screen content-visibility: auto");
+
+test(function () {
+  // A selection that starts before the container and ends after it selects the container's
+  // contents without touching either end, and CSS Containment 2 makes those contents relevant to
+  // the user, so they are not skipped.
+  const sel = document.getSelection()!;
+  const range = document.createRange();
+  range.setStart(cvbefore.firstChild, 0);
+  range.setEnd(cvafter.firstChild, cvafter.firstChild.length);
+  sel.removeAllRanges();
+  sel.addRange(range);
+  assert_true(cvspaninside.checkVisibility({ contentVisibilityAuto: true }),
+    "an off screen auto container a selection spans does not skip its contents");
+  sel.removeAllRanges();
+  assert_false(cvspaninside.checkVisibility({ contentVisibilityAuto: true }),
+    "with the selection gone the off screen container skips them again");
+}, "checkVisibility() counts a selection that spans a content-visibility: auto container");
 
 promise_test(async function () {
   await settle();

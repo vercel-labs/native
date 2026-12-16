@@ -4916,10 +4916,14 @@ function contentVisibilityRelevant(el: Element): boolean {
   const focused = focusState.el;
   if (focused !== null && flatTreeContains(el, focused)) return true;
   if (selection.rangeCount > 0) {
-    const anchor = selection.anchorNode;
-    if (anchor !== null && flatTreeContains(el, anchor)) return true;
-    const focus = selection.focusNode;
-    if (focus !== null && flatTreeContains(el, focus)) return true;
+    // A range selects the box when one of its ends lands in the box's flat subtree, and also when
+    // the box sits between the ends: a selection that spans the box covers its contents just the
+    // same, so they count as selected and stop being skipped.
+    for (let i = 0; i < selection.rangeCount; i++) {
+      const r = selection.getRangeAt(i);
+      if (flatTreeContains(el, r.startContainer) || flatTreeContains(el, r.endContainer)) return true;
+      if (!r.collapsed && r.intersectsNode(el)) return true;
+    }
   }
   for (const top of topLayerElements()) if (top === el || flatTreeContains(el, top)) return true;
   return false;
