@@ -10,11 +10,13 @@
 // for the generated project a build compiles, without compiling or linking anything.
 
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ensureBuildSubdir, prepareBuildDir, removeBuildPath, writeBuildFile } from "./build-dir.ts";
+import { FEATURES_FILE } from "./features.ts";
 import type { AppBuild } from "./build.ts";
-import { declarationsLoadDomLib, domGlobalsFor, findScriptc, jsxSettings, prepareAnalysisProject } from "./build.ts";
+import { appNamesDomLib, declarationsLoadDomLib, domGlobalsFor, findScriptc, jsxSettings, prepareAnalysisProject, writeBuildTsconfigFor } from "./build.ts";
 import { importPath } from "./scripts.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -72,7 +74,11 @@ export function writeCoverageProject(built: AppBuild): string | null {
   // As a build does: a copied declaration that asks for the browser's DOM library declares the
   // names dom-globals.ts would, and two declarations of them can't coexist (see
   // declarationsLoadDomLib), so the DOM is left to that library.
-  const domGlobals = !declarationsLoadDomLib(srcOut);
+  // The same rule a build uses: the runtime's DOM names are written only when the copied
+  // declarations don't bring the browser library and the app's own tsconfig doesn't ask for it
+  // either. A non-JSX app with `lib: ["esnext", "dom"]` gets the DOM from its tsconfig, so the
+  // aliases would collide with it — and `native check` would reject what the build accepts.
+  const domGlobals = !declarationsLoadDomLib(srcOut) && (jsxImportSource !== null || !appNamesDomLib(appDir));
   if (domGlobals) writeBuildFile(buildDir, join(dir, "dom-globals.ts"), domGlobalsFor(buildDir));
   else removeBuildPath(buildDir, join(dir, "dom-globals.ts"));
   const entry = join(dir, "entry.ts");
@@ -84,15 +90,21 @@ export function writeCoverageProject(built: AppBuild): string | null {
     "",
   ].join("\n"));
   const jsx = jsxSettings(appDir, false);
-  const compilerOptions: { [key: string]: string | boolean } = { jsx: jsx.jsx, strictNullChecks: true };
+  const compilerOptions: { [key: string]: unknown } = { jsx: jsx.jsx, strictNullChecks: true };
   if (jsx.jsx === "react") {
     compilerOptions.jsxFactory = jsx.jsxFactory;
     compilerOptions.jsxFragmentFactory = jsx.jsxFragmentFactory;
   } else {
     compilerOptions.jsxImportSource = jsxImportSource ?? jsx.jsxImportSource;
   }
-  writeBuildFile(buildDir, join(dir, "tsconfig.json"),
-    JSON.stringify({ files: ["./entry.ts"], compilerOptions }, null, 2) + "\n");
+  // The features module a build writes beside this analysis, or the all-on default when the
+  // build has not written one: a source that imports `@native/features` still resolves.
+  const features = join(appDir, ".native", FEATURES_FILE);
+  // The project extends the app's own tsconfig, as a build's does: the settings a build keeps
+  // (strictness, lib, paths, baseUrl) are the ones `native check` has to type-check against, or
+  // it rejects scripts the build accepts.
+  writeBuildTsconfigFor(dir, appDir, compilerOptions,
+    existsSync(features) ? features : join(ROOT, "runtime", "features-default.ts"));
   return entry;
 }
 
