@@ -178,8 +178,12 @@ let primed = false;
 export function paintBoundsOf(node: Node): number[] | null {
   let el: Node | null = node;
   if (el !== null && el.nodeType === 3) el = el.parentElement;
-  // An inline box has no box of its own: the block it sits in paints its lines.
+  // An inline box has no box of its own: the block it sits in paints its lines. Its outline is
+  // painted per fragment around its piece, and a piece that meets the block's edge leaves its ring
+  // outside the block's box, so the walk keeps how far those rings reach.
+  let inlineOutline = 0;
   while (el instanceof Element && display(el) === P.D_INLINE && !isReplaced(el) && el.parentElement !== null) {
+    if (el.sv[P.P_OUTLINE_STYLE] !== 0) inlineOutline = Math.max(inlineOutline, outlineReach(el));
     el = el.parentElement;
   }
   if (el === null || !(el instanceof Element)) return null;
@@ -207,6 +211,7 @@ export function paintBoundsOf(node: Node): number[] | null {
   for (const s of boxShadows(el)) grow = Math.max(grow, s.blur * 2 + Math.abs(s.dx) + Math.abs(s.dy) + s.spread + SLACK);
   for (const s of textShadows(el)) grow = Math.max(grow, s.blur * 2 + Math.abs(s.dx) + Math.abs(s.dy) + SLACK);
   if (el.sv[P.P_OUTLINE_STYLE] !== 0) grow = Math.max(grow, outlineReach(el) + SLACK);
+  if (inlineOutline !== 0) grow = Math.max(grow, inlineOutline + SLACK);
   if (elementFilter(el).length > 0 || elementBackdropFilter(el).length > 0) {
     const [ex, ey] = filterReach(el, w, h);
     x -= ex; y -= ey; w += 2 * ex; h += 2 * ey;

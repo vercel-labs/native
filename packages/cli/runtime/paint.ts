@@ -35,7 +35,7 @@ import { hasTransform, isBackFacing, pageMatrix, pageQuad, toLocalPoint } from "
 import { compositableBits } from "./animation.ts";
 import { LAYER_TRANSFORM, willChangeBits } from "./layers.ts";
 import { setPointHitsHook } from "./point-hook.ts";
-import { backdropReuses, damage, damageSerialsText, damageTouches, damageVerify, lastInkHitsDamage,noteScrollThumb, AUTO_OUTLINE_WIDTH, onDamagePath, paintBoundsOf, recordFullInk } from "./paint-damage.ts";
+import { backdropReuses, damage, damageSerialsText, damageTouches, damageVerify, lastInkHitsDamage,noteScrollThumb, AUTO_OUTLINE_WIDTH, onDamagePath, outlineReach, paintBoundsOf, recordFullInk } from "./paint-damage.ts";
 import { setPaintBoundsHook } from "./invalidation.ts";
 import { flushLayoutHook } from "./layout-flush-hook.ts";
 import { elementFilter, elementBackdropFilter } from "./filters.ts";
@@ -1449,6 +1449,26 @@ function paintFragments(el: Node, x: number, y: number, opacity: number, bsign: 
   // fragment is painted; otherwise no fragment of its subtree changed, and only the damage test
   // decides.
   const pathBlock = dcull && onDamagePath(el);
+  // An outlined inline box's ring reaches past its piece, so a line the clip misses by less than
+  // that reach still paints ink the clip shows: each line's cull grows by how far the outlined
+  // boxes on it reach. Without it, culling a line before its boxes are gathered loses the ring.
+  const lineOutline: number[] = [];
+  if (cull) {
+    for (let i = 0; i < n; i++) {
+      const ln = el.fragLine[i];
+      if (ln < 0) continue;
+      while (lineOutline.length <= ln) lineOutline.push(0);
+      let e: Node | null = fragmentBox(el, i);
+      while (e !== null && e !== el && display(e) === P.D_INLINE) {
+        // A box whose outline a clip-path or a mask would cut draws none (see below).
+        if (hasOutline(e) && e.sv[P.P_VISIBILITY] === P.VIS_VISIBLE && !hasClipPath(e) && !hasMask(e)) {
+          const reach = outlineReach(e);
+          if (reach > lineOutline[ln]) lineOutline[ln] = reach;
+        }
+        e = e.parentElement;
+      }
+    }
+  }
   // The outlined inline boxes' pieces, one per line each box shows on, painted once every line
   // is down: an outline goes over the content it surrounds, the text of later lines included.
   const outlined: Node[] = [];
@@ -1468,7 +1488,9 @@ function paintFragments(el: Node, x: number, y: number, opacity: number, bsign: 
       const top = lineTop[line];
       const bottom = lineBottom[line] + lhAll;
       const y0 = bsign > 0 ? y + top : y - bottom;
-      if (!inClip(x, y0, el.w, bottom - top)) {
+      // The rings of the line's outlined boxes go outside its band, on every side.
+      const reach = lineOutline[line] ?? 0;
+      if (!inClip(x - reach, y0 - reach, el.w + 2 * reach, bottom - top + 2 * reach)) {
         noteCulled(el);
         continue;
       }
