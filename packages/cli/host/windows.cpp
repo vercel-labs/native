@@ -5457,6 +5457,10 @@ static uint64_t chunk_key(const CompWalkChunk *c, int plain, CompRect region, co
       h = comp_hash_double(h, c->clips[k].w);
       h = comp_hash_double(h, c->clips[k].h);
       h = comp_hash_double(h, c->clips[k].r);
+      // The corner each radius cuts, not only the largest: a clip at 12px all round and one at
+      // 12px on two corners share a box and a `r`, and rastering one where the other belongs
+      // paints the wrong cut.
+      for (int e = 0; e < 8; e++) h = comp_hash_double(h, (double)c->clips[k].radii[e]);
     }
   } else if (has_clip) {
     h = comp_hash_double(h, clip->x);
@@ -5519,6 +5523,8 @@ static uint64_t chunk_motion_key(const CompWalkChunk *c, int plain, CompRect reg
         // To a 64th of a pixel: the round trip through the transform leaves float noise.
         const double q[5] = {lx0, ly0, lx1, ly1, cl->r};
         for (int e = 0; e < 5; e++) h = comp_mix(h, (uint64_t)(int64_t)llround(q[e] * 64.0));
+        // The corner each radius cuts, as the still key does: two clips can share box and `r`.
+        for (int e = 0; e < 8; e++) h = comp_hash_double(h, (double)cl->radii[e]);
       } else {
         if (cl->r > 0) return 0;
         // One around the whole frame is left out of the raster (see clip_covers_view).

@@ -290,6 +290,53 @@ span { position: absolute; font-family: sans-serif; }</style></head><body>
   }
 }
 
+// --- two overlapping chunks whose clips share a box and a radius but not their corners ---
+// The span key carries each clip's box and its largest radius; the corners it cuts are a per-corner
+// set beside it. Two chunks with the same commands, the same clip box and the same largest radius,
+// one rounded on all four corners and one square on top, are the same key without them: the later
+// chunk is handed the earlier one's raster and paints its corners.
+{
+  const cornersPage = join(root, "clip-corners");
+  mkdirSync(cornersPage, { recursive: true });
+  const card = `<span class="card" style="left:0;top:0">Corner text in a rounded clip</span>`;
+  writeFileSync(join(cornersPage, "index.html"), `<!doctype html>
+<html><head><meta charset="utf-8">
+<meta name="native-window" content="width=240, height=160">
+<style>html, body { margin: 0; width: 240px; height: 160px; background: #ffffff; }
+.clip { position: absolute; left: 32px; top: 48px; width: 96px; height: 72px; overflow: hidden; }
+.a { border-radius: 12px; }
+.b { border-radius: 12px 12px 0 0; }
+.card { position: absolute; width: 96px; height: 72px; background: #1d4ed8; color: #ffffff;
+        font-family: sans-serif; font-size: 11px; line-height: 14px; }</style></head><body>
+<div class="clip a">${card}</div>
+<div class="clip b">${card}</div>
+</body></html>`);
+  writeFileSync(join(cornersPage, "app.ts"), "");
+  const cornersExe = join(cornersPage, "app");
+  const cornersBuild = spawnSync(process.execPath, ["compiler/cli.ts", "build", cornersPage, "-o", cornersExe], {
+    encoding: "utf8", timeout: 1500000,
+  });
+  ok("the clip-corners page builds", cornersBuild.status === 0,
+     ((cornersBuild.stdout ?? "") + (cornersBuild.stderr ?? "")).slice(-800));
+  if (cornersBuild.status === 0) {
+    const cornersOn = snapshot(cornersExe, "clip-corners-on", true);
+    const cornersReplay = snapshot(cornersExe, "clip-corners-replay", false, true);
+    ok("both clip-corners paths render the same size",
+       cornersReplay.image.w === cornersOn.image.w && cornersReplay.image.h === cornersOn.image.h);
+    const d = compare(cornersReplay.image, cornersOn.image);
+    console.log(`# clip corners: ${d.differing}/${d.count} pixels differ, max ${d.max}/255, mean ${d.average.toFixed(3)}`);
+    ok("a clip's own corners decide its raster, not another clip's",
+       d.differing <= d.count / 200 && d.max <= 96 && d.average <= 0.5,
+       `${d.differing}/${d.count} pixels differ, max ${d.max}/255, mean ${d.average.toFixed(3)}`);
+    let cornerUploads = 0;
+    for (const m of cornersOn.stderr.matchAll(/gpu_raster: draws=(\d+) instances=(\d+) fallbacks=(\d+) fallback_uploads=(\d+)/g)) {
+      cornerUploads = Math.max(cornerUploads, Number(m[4]));
+    }
+    ok("each chunk's clip corners get their own span", cornerUploads >= 2,
+       `${cornerUploads} uploads`);
+  }
+}
+
 // --- scrolling a viewport-sized text chunk, frame after frame ---
 // The span clamps to the frame, so its region does not move when the scroller scrolls; the span
 // key must change with the translation or the next frame reuses the picture from before the
