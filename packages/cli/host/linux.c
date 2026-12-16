@@ -9544,6 +9544,12 @@ static int snapshot_write_named(const uint8_t *path, size_t path_len, cairo_surf
 static CompBackend *g_gpu_vk_backend;
 static GpuRasterDevice *g_gpu_vk_dev;
 static GpuScene g_gpu_scene;
+// The texture a snapshot reads back from, made once and reused: the Vulkan backend never reclaims
+// a texture slot or its device memory, so a snapshot that made its own would exhaust both and
+// leave every later snapshot on Cairo. A different snapshot size replaces it.
+static int g_gpu_snap_tex = -1;
+static int g_gpu_snap_w;
+static int g_gpu_snap_h;
 
 static int linux_gpu_ready(int pw, int ph);
 static void linux_gpu_shutdown(void);
@@ -9821,10 +9827,18 @@ static const GpuHostHooks g_linux_gpu_hooks = {
   linux_gpu_fallback_raster, linux_gpu_fallback_flush, linux_gpu_fallback_cancel,
 };
 
+/** Whether the snapshot takes the Vulkan raster. Opt-in on Linux: NATIVE_GPU_RASTER=1 asks for it,
+ *  as the switch always did here. The shared gpu_raster_on() now defaults on for the macOS raster,
+ *  which draws every frame the CoreGraphics path does, and this one does not yet. */
+static int linux_gpu_raster_on(void) {
+  const char *on = getenv("NATIVE_GPU_RASTER");
+  return on != NULL && strcmp(on, "1") == 0;
+}
+
 /** Makes the Vulkan backend and its rasterizer on first use; 0 when the machine has no usable
  *  device (then every frame takes the Cairo path). */
 static int linux_gpu_ready(int pw, int ph) {
-  if (!gpu_raster_on() || pw <= 0 || ph <= 0) return 0;
+  if (!linux_gpu_raster_on() || pw <= 0 || ph <= 0) return 0;
   if (g_gpu_vk_dev != NULL) return 1;
   char why[256] = {0};
   g_gpu_vk_backend = comp_vulkan_backend(pw, ph, why, sizeof(why));
@@ -9844,6 +9858,12 @@ static int linux_gpu_ready(int pw, int ph) {
 }
 
 static void linux_gpu_shutdown(void) {
+  if (g_gpu_snap_tex >= 0 && g_gpu_vk_backend != NULL) {
+    g_gpu_vk_backend->vt->tex_destroy(g_gpu_vk_backend, g_gpu_snap_tex);
+  }
+  g_gpu_snap_tex = -1;
+  g_gpu_snap_w = 0;
+  g_gpu_snap_h = 0;
   if (g_gpu_vk_dev != NULL) {
     gpu_vulkan_destroy(g_gpu_vk_dev);
     g_gpu_vk_dev = NULL;
@@ -9899,12 +9919,20 @@ static int linux_gpu_snapshot(unsigned char **out, double scale, int pw, int ph,
                               uint32_t background) {
   *out = NULL;
   if (!linux_gpu_ready(pw, ph)) return 0;
-  int tex = g_gpu_vk_backend->vt->tex_create(g_gpu_vk_backend, pw, ph);
-  if (tex < 0) return 0;
+  // One target for every snapshot at this size: the backend keeps a texture slot and its device
+  // memory for good, so a fresh one per snapshot would run the table out and strand later
+  // snapshots on Cairo.
+  if (g_gpu_snap_tex < 0 || g_gpu_snap_w != pw || g_gpu_snap_h != ph) {
+    if (g_gpu_snap_tex >= 0) g_gpu_vk_backend->vt->tex_destroy(g_gpu_vk_backend, g_gpu_snap_tex);
+    g_gpu_snap_tex = g_gpu_vk_backend->vt->tex_create(g_gpu_vk_backend, pw, ph);
+    g_gpu_snap_w = pw;
+    g_gpu_snap_h = ph;
+    if (g_gpu_snap_tex < 0) return 0;
+  }
+  int tex = g_gpu_snap_tex;
   int drew = linux_gpu_frame(tex, scale, pw, ph, background);
   unsigned char *px = drew ? (unsigned char *)malloc((size_t)pw * (size_t)ph * 4u) : NULL;
   int ok = px != NULL && g_gpu_vk_dev->ops->readback(g_gpu_vk_dev->impl, tex, px, pw * 4);
-  g_gpu_vk_backend->vt->tex_destroy(g_gpu_vk_backend, tex);
   if (!ok) {
     free(px);
     return 0;

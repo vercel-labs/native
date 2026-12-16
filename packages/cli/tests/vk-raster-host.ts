@@ -2,6 +2,8 @@
 // fills-only frame must be drawn as quads with no fallback, and one of a text frame must draw from
 // the fallback cache. Both are compared byte for byte with the same display list replayed by
 // Cairo (NATIVE_GPU_RASTER=0), on lavapipe with the validation layer gated on zero messages.
+// A snapshot with no NATIVE_GPU_RASTER stays on Cairo, since the raster is opt-in here, and more
+// snapshots than the backend's texture table has slots all still reach the rasterizer.
 // Skips without Vulkan headers or lavapipe.
 //   npm test
 
@@ -101,6 +103,28 @@ if (build.status === 0) {
     const same = existsSync(a) && existsSync(b) && readFileSync(a).equals(readFileSync(b));
     ok(`the GPU ${name} picture matches the Cairo replay byte for byte`, same, `${a} / ${b}`);
   }
+
+  // The Linux raster is opt-in: the shared switch defaults on for the macOS raster, so a snapshot
+  // with no NATIVE_GPU_RASTER must not even try to make a device (NATIVE_VK_DEBUG names the reason
+  // it could not, so its absence shows the gate stayed shut).
+  const plain = spawnSync(bin, [join(dir, "plain-fills.rgba"), join(dir, "plain-text.rgba"),
+                                join(dir, "plain-clip.rgba")],
+                          { encoding: "utf8", env: { ...process.env, NATIVE_HEADLESS: "1",
+                            NATIVE_GPU_RASTER_STATS: "1", NATIVE_VK_DEBUG: "1" }, timeout: 60000 });
+  const plainTried = /vk raster unavailable|gpu_raster: draws=/.test(plain.stderr);
+  ok("a snapshot with no NATIVE_GPU_RASTER never tries the Vulkan raster", plain.status === 0 && !plainTried,
+     (plain.stderr + plain.stdout).trim().slice(-600));
+
+  // More snapshots than the backend's texture table has slots: each one has to reach the
+  // rasterizer, which only holds if a snapshot reuses its target texture.
+  const REPEAT = 2100;
+  const repeat = spawnSync(bin, ["--repeat", String(REPEAT), join(dir, "repeat.rgba")],
+                           { encoding: "utf8", env: { ...process.env, NATIVE_HEADLESS: "1",
+                             NATIVE_GPU_RASTER: "1", NATIVE_GPU_RASTER_STATS: "1",
+                             NATIVE_VK_VALIDATE: "1", VK_ICD_FILENAMES: icd }, timeout: 300000 });
+  const repeatFrames = [...repeat.stderr.matchAll(/gpu_raster: draws=/g)].length;
+  ok(`${REPEAT} snapshots all take the GPU path`, repeat.status === 0 && repeatFrames === REPEAT,
+     `${repeatFrames} GPU frames, exit ${repeat.status}; ${(repeat.stderr + repeat.stdout).trim().slice(-600)}`);
 }
 
 rmSync(dir, { recursive: true, force: true });

@@ -26,6 +26,23 @@ int main(int argc, char **argv) {
   const uint8_t title[] = "vk raster";
   host_open(32, 24, title, sizeof(title) - 1);
 
+  // "--repeat N OUT": the same fills frame N times instead of the three pictures. The backend keeps
+  // a texture slot and its device memory for every texture it makes, so a snapshot has to reuse its
+  // target: past the table's slots every snapshot still reaches the rasterizer, never Cairo.
+  if (strcmp(argv[1], "--repeat") == 0) {
+    int n = atoi(argv[2]);
+    for (int i = 0; i < n; i++) {
+      host_begin(0x203040ffu);
+      host_fill_rect(2, 2, 12, 10, 0, 0xff0000ffu);
+      host_fill_rect(6, 6, 12, 10, 0, 0x00ff00ffu);
+      if (!host_snapshot_composited((const uint8_t *)argv[3], strlen(argv[3]), 32, 24, 1.0)) {
+        fprintf(stderr, "repeat snapshot %d failed\n", i);
+        return 1;
+      }
+    }
+    return 0;
+  }
+
   // Frame one: fills only, so the rasterizer must lower every one to a quad.
   host_begin(0x203040ffu);
   host_fill_rect(2, 2, 12, 10, 0, 0xff0000ffu);
