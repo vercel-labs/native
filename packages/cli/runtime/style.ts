@@ -2783,16 +2783,18 @@ function syncCarriers(el: Element): void {
 export function computeStyles(el: Node, parent: Node | null): void {
   // A caller outside a pass (a script's insert, a computed-style read) has not primed the
   // ancestor filter for this node, so a chain must not be tested against whatever it holds.
-  // The pass walks into the node's children, whose chains can name any element above it, and
-  // styleDescendants reactivates the filter at the node whether or not those elements are in it:
-  // so a node with children primes the filter with its parent's chain here.
+  // styleDescendants reactivates the filter at the node, and everything below it — a child, or a
+  // box a pseudo-element rule makes during this pass — can name any element above the node in its
+  // chain, so the filter is primed here with the node's real parent chain, which is the chain a
+  // match walks. An element with no parent in the page, and a mere text run, prime nothing.
   const saved = bloomActive;
   bloomActive = 0;
-  const primed = el.kids.length === 0 ? -1 : bloomPrimeAncestors(el, parent);
+  const above = el.parentElement;
+  const primed = el instanceof Element && above !== null ? bloomPrimeAncestors(el, above) : -1;
   try {
     computeStylesInPass(el, parent);
   } finally {
-    if (primed >= 0) bloomUnprime(primed, el, parent);
+    if (primed >= 0) bloomUnprime(primed, el, above);
     bloomActive = saved;
   }
 }
