@@ -90,8 +90,31 @@ onload = function () { console.log("bare onload"); };
 onresize = function () { console.log("bare onresize"); };
 </script></body></html>`;
 
-run("inline", { "index.html": PAGE }, EXPECTED, "Uncaught boom");
+// A handler's return value survives the script boundary: `window.onerror` is the web's legacy
+// handler (five arguments, any result), so the function object's own result is what the next
+// classic script and the page's module read back, as Chrome's function object keeps it.
+const HANDLER_RETURN_PAGE = `<!doctype html>
+<html><head><meta name="native-window" content="width=300, height=200"></head>
+<body><script>
+window.onerror = function (message) { return "ret:" + message; };
+</script>
+<script>
+console.log("script " + window.onerror("first"));
+</script>
+<script type="module" src="app.ts"></script>
+</body></html>`;
+
+const HANDLER_RETURN_APP = `const page: any = window;
+console.log("module " + page.onerror("second"));
+`;
+
+run("inline", { "index.html": PAGE }, EXPECTED, "Uncaught Error: boom");
 run("typescript", { "index.html": TS_PAGE, "lib.ts": TS_LIB, "app.ts": TS_APP }, TS_EXPECTED);
+
+run("handler-return", { "index.html": HANDLER_RETURN_PAGE, "app.ts": HANDLER_RETURN_APP }, [
+  "script ret:first",
+  "module ret:second",
+]);
 
 run("bare-handlers", { "index.html": HANDLER_PAGE }, ["bare onload", "bare onresize"], "",
   "resize 200 150 | frame 1");

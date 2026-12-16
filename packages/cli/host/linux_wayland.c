@@ -925,6 +925,9 @@ void linux_window_wayland_destroy(LinuxWindow *w) {
 
 int linux_window_wayland_fd(LinuxWindow *w) { return w != NULL && w->display != NULL ? wl_display_get_fd(w->display) : -1; }
 
+void *linux_window_wayland_display(LinuxWindow *w) { return w != NULL ? (void *)w->display : NULL; }
+void *linux_window_wayland_surface(LinuxWindow *w) { return w != NULL ? (void *)w->surface : NULL; }
+
 int linux_window_wayland_poll(LinuxWindow *w, double timeout_ms, void (*tick)(void)) {
   if (w == NULL || w->display == NULL) return 0;
   uint64_t now = wayland_now_ms();

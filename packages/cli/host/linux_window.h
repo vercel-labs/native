@@ -139,6 +139,8 @@ LinuxWindow *linux_window_wayland_open(double width, double height, const uint8_
                                        size_t title_len, const LinuxWindowHost *host);
 void linux_window_wayland_destroy(LinuxWindow *window);
 int linux_window_wayland_fd(LinuxWindow *window);
+void *linux_window_wayland_display(LinuxWindow *window);
+void *linux_window_wayland_surface(LinuxWindow *window);
 int linux_window_wayland_poll(LinuxWindow *window, double timeout_ms, void (*tick)(void));
 double linux_window_wayland_backing_scale(LinuxWindow *window);
 double linux_window_wayland_refresh_interval(LinuxWindow *window);
@@ -170,6 +172,8 @@ LinuxWindow *linux_window_x11_open(double width, double height, const uint8_t *t
                                    size_t title_len, const LinuxWindowHost *host);
 void linux_window_x11_destroy(LinuxWindow *window);
 int linux_window_x11_fd(LinuxWindow *window);
+void *linux_window_x11_connection(LinuxWindow *window);
+uint32_t linux_window_x11_window_id(LinuxWindow *window);
 int linux_window_x11_poll(LinuxWindow *window, double timeout_ms, void (*tick)(void));
 double linux_window_x11_backing_scale(LinuxWindow *window);
 double linux_window_x11_refresh_interval(LinuxWindow *window);
@@ -233,6 +237,13 @@ char *linux_window_clipboard_read_take(LinuxWindow *window, size_t *len);
 /** Abandons the read: its pipe is closed and any taken value dropped. */
 void linux_window_clipboard_read_cancel(LinuxWindow *window);
 void linux_window_clipboard_write(LinuxWindow *window, const char *text);
+
+/** The native handles a GPU surface is created from: the server in use (LINUX_WINDOW_WAYLAND /
+ *  LINUX_WINDOW_X11), the display (wl_display* / xcb_connection_t*) and the surface (wl_surface* /
+ *  xcb_window_t as a pointer). LINUX_WINDOW_NONE and NULLs when no window is open. */
+int linux_window_surface_kind(LinuxWindow *window);
+void *linux_window_surface_display(LinuxWindow *window);
+void *linux_window_surface_handle(LinuxWindow *window);
 
 #ifdef NATIVE_WINDOW_TEST
 /** The X11 window id, so a live test can send it input and read its properties. */

@@ -54,7 +54,7 @@ import {
 } from "../shared/css/transforms.ts";
 import type { Matrix4, TransformContext } from "../shared/css/transforms.ts";
 import { bboxOf, isPaintUrl, paintUrlIndex, type GradientLookup } from "../shared/svg-paint.ts";
-import { anchorOf, layoutText, ANCHOR_START, type TextPiece } from "../shared/svg-text.ts";
+import { anchorOf, layoutText, ANCHOR_START, type TextPiece, type TextRun } from "../shared/svg-text.ts";
 import { dashRows } from "../shared/css/dasharray.ts";
 import {
   clipPathRows, REF_BORDER_BOX, REF_STROKE_BOX, REF_VIEW_BOX, SH_CIRCLE, SH_ELLIPSE, SH_INSET,
@@ -65,6 +65,7 @@ import { evalExpr } from "../shared/css/length-exprs.ts";
 import { compileValue } from "../shared/css/declarations.ts";
 import type { Decl } from "../shared/css/types.ts";
 import { drawGradient, paintUrlAt, resolveGradient } from "./svg-paint.ts";
+import { setSvgTextHooks } from "./svg-text-length-hook.ts";
 import { compileSvgFilter, shiftFilterDef } from "./svg-filters.ts";
 import { elementFilter } from "./filters.ts";
 import { containerBasis, declaresProperty, fontKey } from "./style.ts";
@@ -709,6 +710,54 @@ function textBBox(node: Element, vw: number, vh: number): number[] {
   return [x0, y0, x1 - x0, y1 - y0];
 }
 
+/** The user-space viewport of the nearest <svg> an element is in: its viewBox, or 0 when it has
+ *  none (percentages inside a text only reach a size with a viewBox, as in the painter). */
+function textViewport(el: Element): [number, number] {
+  let root: Element | null = el;
+  while (root !== null && svgName(root) !== "svg") root = root.parentElement;
+  if (root === null) return [0, 0];
+  const view = svgViewBox(root);
+  return view !== null ? [view[2], view[3]] : [0, 0];
+}
+
+/** Whether a text is not rendered at all, as Chrome decides it for getComputedTextLength: the
+ *  text's own display:none, or an HTML block above it that is display:none. A display:none or
+ *  visibility:hidden SVG ancestor does not hide the measurement — Chrome still measures the text
+ *  under a hidden <g> or <svg>. */
+function textHidden(el: Element): boolean {
+  if (el.sv[P.P_DISPLAY] === P.D_NONE) return true;
+  for (let node: Element | null = el.parentElement; node !== null; node = node.parentElement) {
+    if (node.namespaceURI !== "http://www.w3.org/2000/svg" && node.sv[P.P_DISPLAY] === P.D_NONE) return true;
+  }
+  return false;
+}
+
+/** A text element's runs, laid out and measured the way the painter measures them. */
+function textRunsOf(el: Element): TextRun[] {
+  if (textHidden(el)) return [];
+  const [vw, vh] = textViewport(el);
+  return layoutText(textPieces(el, vw, vh, null), ANCHOR_START,
+    (text, size, font) => hostMeasureText(text, size, font, 0, 0));
+}
+
+/** The advance width of an element's text in user units, as Chrome's getComputedTextLength: the
+ *  sum of the runs' shaped advances, so a positioned or multiline tspan adds its width rather than
+ *  its distance from the first one. */
+function computedTextLength(el: Element): number {
+  let total = 0;
+  for (const r of textRunsOf(el)) total += hostMeasureText(r.text, r.size, r.font, 0, 0);
+  return total;
+}
+
+/** How many characters an element's text holds, as Chrome's getNumberOfChars counts them. */
+function numberOfChars(el: Element): number {
+  let count = 0;
+  for (const r of textRunsOf(el)) count += r.text.length;
+  return count;
+}
+
+setSvgTextHooks(computedTextLength, numberOfChars);
+
 /**
  * The user-space matrix a node draws with: its CSS `transform` and individual `translate`,
  * `rotate` and `scale` properties, or its `transform` attribute when the property is empty (the
@@ -1200,6 +1249,16 @@ function textPaint(el: Element, inh: UseStyle | null, vw: number, vh: number): {
 }
 
 /**
+ * Whether a node's children include one the page's own markup made. A generated box — the
+ * `::backdrop` carrier the UA sheet gives every element that can enter the top layer — is not
+ * content, so an element carrying one is still an element whose text is its own.
+ */
+function hasContentChild(node: Element): boolean {
+  for (const kid of node.kids) if (kid.pseudoKind === P.PE_NONE) return true;
+  return false;
+}
+
+/**
  * The pieces of text a <text> holds, in the order the pen meets them: each text node with the
  * font, paint and position of the element that holds it. A <tspan> or <a> inside starts a
  * position of its own when it names x or y, and shifts the pen with dx/dy.
@@ -1227,9 +1286,12 @@ function textPieces(el: Element, vw: number, vh: number, inh: UseStyle | null): 
       dx = 0;
       dy = 0;
     };
-    // An element whose only content is text keeps it as its own text, with no child node.
-    if (node.kids.length === 0 && node.ownText !== "") take(node.ownText);
+    // An element whose only content is text keeps it as its own text, with no child node. The
+    // generated boxes an element carries — the ::backdrop carrier every element gets — are not
+    // content: they don't stop the element's text from being its own.
+    if (node.ownText !== "" && !hasContentChild(node)) take(node.ownText);
     for (const kid of node.kids) {
+      if (kid.pseudoKind !== P.PE_NONE) continue;
       if (!kid.isElementNode) {
         take(kid.ownText ?? "");
         continue;
