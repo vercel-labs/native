@@ -16,8 +16,8 @@
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { dirChain, makeChain, placeFileChecked, publicDirOf, type BundleFile } from "./bundle.ts";
 import { copyIntoBuildDir, prepareBuildDir, writeBuildFile } from "./build-dir.ts";
 import type { ElementSet } from "./element-set.ts";
@@ -830,7 +830,7 @@ export class BuildCache {
   }
 
   /** Stores a build's executable, tables, warnings and manifest. */
-  save(entry: { key: string; fast: string; out: string; dev: boolean; bin: string; devData?: string | null; pageData?: string | null; program?: string; summary: string; stderr: string; diagnostics: string; files: Manifest; assets?: readonly BundleFile[]; title?: string; elementSet?: ElementSet }): void {
+  save(entry: { key: string; fast: string; out: string; dev: boolean; bin: string; devData?: string | null; pageData?: string | null; data?: readonly string[]; program?: string; summary: string; stderr: string; diagnostics: string; files: Manifest; assets?: readonly BundleFile[]; title?: string; elementSet?: ElementSet }): void {
     const dir = this.entryPath(entry.key);
     // A fresh directory of its own: a name a process could predict cannot be planted as a link
     // that the entry's files (the executable, the tables, the runtime data) are written through.
@@ -843,6 +843,17 @@ export class BuildCache {
       // A release build's page tables are data in the bundle, so the entry keeps them too: an
       // unchanged build that answers from here still has to write them.
       if (!entry.dev && entry.pageData !== undefined && entry.pageData !== null) copyFileSync(entry.pageData, join(temp, PAGE_TABLES_FILE));
+      // The runtime's data files (ICU's icudt78l.dat) are as much a part of the build as its
+      // executable: an Intl program answered from this entry needs them beside it again.
+      let dataBytes = 0;
+      if (entry.data !== undefined && entry.data.length > 0) {
+        mkdirSync(join(temp, "data"), { recursive: true });
+        for (const file of entry.data) {
+          const dest = join(temp, "data", basename(file));
+          copyFileSync(file, dest);
+          dataBytes += statSync(dest).size;
+        }
+      }
       const meta = {
         schema: SCHEMA,
         key: entry.key,
@@ -850,6 +861,7 @@ export class BuildCache {
         out: entry.out,
         dev: entry.dev,
         bytes: statSync(join(temp, "bin")).size,
+        dataBytes,
         program: entry.program === undefined ? "" : entry.program,
         summary: entry.summary,
         diagnostics: entry.diagnostics,
@@ -906,6 +918,16 @@ export class BuildCache {
     }
   }
 
+  /** Copies an entry's runtime data files to a fresh directory, or returns null when it carries
+   *  none. The caller installs them where its bundle reads them and removes the directory. */
+  restoreData(entry: CacheEntry): string | null {
+    const source = join(entry.dir, "data");
+    if (!existsSync(source)) return null;
+    const dir = mkdtempSync(join(tmpdir(), "native-cache-data-"));
+    for (const name of readdirSync(source)) copyFileSync(join(source, name), join(dir, name));
+    return dir;
+  }
+
   /** Copies an entry's page tables to `dest`, inside a bundle a build is writing, through the same
    *  checked writer a fresh or page-only build takes: the tables directory is made from the bundle
    *  (`root`) one name at a time, a link on the way is refused, and a run that is starting reads
@@ -941,8 +963,8 @@ export class BuildCache {
         const dir = join(this.entryDir, bucket, name);
         try {
           const path = join(dir, "meta.json");
-          const meta = JSON.parse(readFileSync(path, "utf8")) as { bytes?: number };
-          const size = (meta.bytes ?? 0) + 4096;
+          const meta = JSON.parse(readFileSync(path, "utf8")) as { bytes?: number; dataBytes?: number };
+          const size = (meta.bytes ?? 0) + (meta.dataBytes ?? 0) + 4096;
           total += size;
           entries.push({ dir, size, at: statSync(path).mtimeMs });
         } catch {

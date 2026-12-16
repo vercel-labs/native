@@ -912,43 +912,53 @@ export function writeBuildTsconfig(buildDir: string, appDir: string, srcOut: str
       compilerOptions.jsxFragmentFactory = jsx.jsxFragmentFactory;
     }
   }
+  writeBuildTsconfigFor(buildDir, appDir, compilerOptions, join(buildDir, FEATURES_FILE));
+}
+
+/**
+ * Writes the tsconfig a generated project reads. It extends the app's own tsconfig — the settings
+ * a build keeps, so a project the compiler analyzes and a build agree on the app's strictness and
+ * library — and carries the app's `paths` and `baseUrl` into `dir` so those resolve where they
+ * did. `features` is the feature module the `@native/features` specifier points at.
+ */
+export function writeBuildTsconfigFor(dir: string, appDir: string, compilerOptions: { [key: string]: unknown }, features: string): void {
   const own = join(appDir, "tsconfig.json");
   const appOptions = appPathOptions(appDir);
-  const toBuild = (path: string): string => relative(buildDir, path).split("\\").join("/") || ".";
+  const toDir = (path: string): string => relative(dir, path).split("\\").join("/") || ".";
   // With a baseUrl, path entries resolve against it. Without one, they resolve against the
-  // directory of the config that declared them, so a build config here rebases each entry to
-  // this directory rather than inventing a baseUrl.
-  let baseDir = buildDir;
+  // directory of the config that declared them, so a config here rebases each entry to this
+  // directory rather than inventing a baseUrl.
+  let baseDir = dir;
   let paths = appOptions.paths;
   if (appOptions.baseUrl !== null) {
     baseDir = appOptions.baseUrl;
-    compilerOptions.baseUrl = toBuild(baseDir);
+    compilerOptions.baseUrl = toDir(baseDir);
   } else if (paths === null) {
     baseDir = appDir;
-    compilerOptions.baseUrl = toBuild(baseDir);
+    compilerOptions.baseUrl = toDir(baseDir);
   } else {
-    paths = rebasePaths(paths, appOptions.pathsDir ?? appDir, buildDir);
+    paths = rebasePaths(paths, appOptions.pathsDir ?? appDir, dir);
   }
-  const featuresPath = relative(baseDir, join(buildDir, FEATURES_FILE)).split("\\").join("/");
+  const featuresPath = relative(baseDir, features).split("\\").join("/");
   compilerOptions.paths = {
     ...(paths ?? {}),
     [FEATURES_SPECIFIER]: [featuresPath.startsWith(".") ? featuresPath : "./" + featuresPath],
   };
   // The entry and what it imports are the program. Left to itself, the compiler also takes every
-  // file under the build dir as a root, and a declaration file it is handed that way is one it
+  // file under the project dir as a root, and a declaration file it is handed that way is one it
   // can't load; the declarations the build copies for a vendored module are read through the
   // import that names them instead.
   const config: { [key: string]: unknown } = { files: ["./entry.ts"], compilerOptions };
   if (existsSync(own)) {
-    const relativeOwn = relative(buildDir, own).split("\\").join("/");
+    const relativeOwn = relative(dir, own).split("\\").join("/");
     config["extends"] = relativeOwn.startsWith(".") ? relativeOwn : "./" + relativeOwn;
   }
-  writeBuildFile(buildDir, join(buildDir, "tsconfig.json"), JSON.stringify(config, null, 2) + "\n");
+  writeBuildFile(dir, join(dir, "tsconfig.json"), JSON.stringify(config, null, 2) + "\n");
 }
 
 /** True when the tsconfig the build reads names the browser's DOM library in `lib`, so a build
  *  without JSX already type-checks against lib.dom.d.ts. */
-function appNamesDomLib(buildDir: string): boolean {
+export function appNamesDomLib(buildDir: string): boolean {
   const seen = new Set<string>();
   const read = (file: string): string[] | null => {
     if (seen.has(file) || seen.size > 8) return null;
@@ -1763,41 +1773,82 @@ export function scriptSignature(scripts: { path: string | null; text: string }[]
   return scripts.map((s) => (s.path !== null ? `file:${s.path}` : `inline:${s.text}`)).join("\u0000");
 }
 
+/** A line of an app's own source: the file as the app names it, and the line in it. */
+export interface SourceLine {
+  file: string;
+  line: number;
+}
+
+/** The module a page's classic scripts share, and where each of its lines was written: a line the
+ *  writer added itself has no origin, since it is the build's, not the app's. */
+export interface ClassicScriptsFile {
+  file: string;
+  /** One entry per line of the module, in order. */
+  origins: readonly (SourceLine | null)[];
+}
+
+/** Whether the module writeClassicScripts writes is type-checked: every script in it is a
+ *  TypeScript file. A page that mixes in a JavaScript or inline script gets a module the compiler
+ *  is told to leave unchecked, so a type error in its TypeScript scripts is not a build's error. */
+export function classicScriptsTypeChecked(classic: ScriptFile[]): boolean {
+  return classic.length > 0 && classic.every((s) => s.path !== null && /\.[cm]?tsx?$/.test(s.path));
+}
+
 /**
  * Writes the one module a page's classic scripts share, in document order, with the page's handler
  * attributes attached in that scope before the first of them runs. A name a script leaves on the
- * window is bound for the scripts after it, as a browser's global object does. Returns the file.
+ * window is bound for the scripts after it, as a browser's global object does. Returns the file and
+ * the source line each of its lines came from, which `native check` reports a finding against.
  *
  * The module is TypeScript when every script in it is (so they keep their checking), and plain
  * JavaScript otherwise; a page that mixes the two loses the checking of its TypeScript scripts,
  * which is the price of their sharing one scope. Inline scripts are JavaScript already.
  */
-function writeClassicScripts(srcOut: string, classic: ScriptFile[], handlers: HandlerAttribute[], appDir: string, htmlPath: string): string {
-  const ts = classic.filter((s) => s.path !== null && /\.[cm]?tsx?$/.test(s.path));
-  const allTs = ts.length === classic.length;
-  const mixed = ts.length > 0 && !allTs;
+export function writeClassicScripts(srcOut: string, classic: ScriptFile[], handlers: HandlerAttribute[], appDir: string, htmlPath: string): ClassicScriptsFile {
+  const allTs = classicScriptsTypeChecked(classic);
+  const mixed = !allTs && classic.some((s) => s.path !== null && /\.[cm]?tsx?$/.test(s.path));
   const out = join(srcOut, allTs || mixed ? ".scripts.ts" : ".scripts.js");
   const lines: string[] = [];
+  // The source line each line of the module came from, so a type error the compiler reports in
+  // the module can be reported against the script the author wrote.
+  const origins: (SourceLine | null)[] = [];
+  const emit = (text: string, from: SourceLine | null = null): void => {
+    const parts = text.split("\n");
+    for (let i = 0; i < parts.length; i++) {
+      lines.push(parts[i]);
+      origins.push(from === null ? null : { file: from.file, line: from.line + i });
+    }
+  };
+  /** The line of a script's own text an offset into it sits on, 1-based. */
+  const lineAt = (text: string, at: number): number => {
+    let line = 1;
+    for (let i = 0; i < at && i < text.length; i++) if (text[i] === "\n") line++;
+    return line;
+  };
+  /** Where a statement of a file script was written; an inline script has no file to report. */
+  const statementLine = (s: ScriptFile, statement: { text: string; at: number }): SourceLine | null =>
+    s.path === null ? null : { file: s.path, line: lineAt(s.text, statement.at) };
   // The pragma has to be the file's first line, which is why the banner follows it. A page of
   // JavaScript gets it too: its scripts are compiled as JavaScript, not checked as TypeScript,
   // and a minified bundle's inferred types (a `window.x = x` the page never wrote, a nullable
   // minified name) are not the page's errors. A TypeScript script in the page keeps its checks.
-  if (!allTs) lines.push("// @ts-nocheck");
-  lines.push("// Generated by native: the page's classic scripts, in document order and in one scope.");
-  lines.push(`import { reportUncaughtError } from ${JSON.stringify(importPath(dirname(out), join(RUNTIME, "window.ts")))};`);
+  if (!allTs) emit("// @ts-nocheck");
+  emit("// Generated by native: the page's classic scripts, in document order and in one scope.");
+  emit(`import { reportUncaughtError } from ${JSON.stringify(importPath(dirname(out), join(RUNTIME, "window.ts")))};`);
   if (handlers.length > 0) {
-    lines.push(`import { attachHandler } from ${JSON.stringify(importPath(dirname(out), join(RUNTIME, "app.ts")))};`);
+    emit(`import { attachHandler } from ${JSON.stringify(importPath(dirname(out), join(RUNTIME, "app.ts")))};`);
     for (const h of handlers) {
-      lines.push(`attachHandler(${h.node}, ${JSON.stringify(h.type)}, function (this: any, event: any): any {`);
-      lines.push(h.code);
-      lines.push("});");
+      const at: SourceLine = { file: htmlPath, line: h.line };
+      emit(`attachHandler(${h.node}, ${JSON.stringify(h.type)}, function (this: any, event: any): any {`, at);
+      emit(h.code, at);
+      emit("});");
     }
   }
   // A declaration that stays in its script's try is block-scoped there; its value is copied
   // into this object as it initializes, which is how the scripts after it see the name at
   // the module's top level. A JavaScript page needs no type on the carrier: only a
   // TypeScript module checks the string index.
-  lines.push(allTs || mixed ? "const __nativeBound: any = {};" : "const __nativeBound = {};");
+  emit(allTs || mixed ? "const __nativeBound: any = {};" : "const __nativeBound = {};");
   const declared = topLevelDeclarations(classic.map((s) => s.text).join("\n"));
   const aliased = new Set<string>();
   const texts = classic.map((s) => s.text);
@@ -1848,14 +1899,14 @@ function writeClassicScripts(srcOut: string, classic: ScriptFile[], handlers: Ha
   // say) hoists to this scope too, and two `var`s of one name are one binding where a `let` and a
   // `var` would be a redeclaration error.
   for (const name of implicit) {
-    lines.push(allTs || mixed
+    emit(allTs || mixed
       ? `var ${name}: any = (window as any).${name};`
       : `var ${name} = window.${name};`);
   }
   for (let i = 0; i < classic.length; i++) {
     const s = classic[i];
     // A script sees its own element through document.currentScript while it runs.
-    lines.push(`document.currentScript = document.getElementsByTagName("script")[${s.order}];`);
+    emit(`document.currentScript = document.getElementsByTagName("script")[${s.order}];`);
     // A script's statements run inside a try: a throw stops that script only, as a browser's does,
     // and the next script still runs. A declaration stays where it stood, so the statements before
     // it run first, and only a name something outside the try can see is declared at the top too.
@@ -1863,16 +1914,17 @@ function writeClassicScripts(srcOut: string, classic: ScriptFile[], handlers: Ha
     // it. Two things a browser does differently: a function declared in a later script is callable
     // before that script runs, since modules hoist them all; and a let or const read before its
     // statement gives undefined here where a browser's temporal dead zone throws.
-    const decls: string[] = [];
-    const body: string[] = [];
+    const decls: { text: string; from: SourceLine | null }[] = [];
+    const body: { text: string; from: SourceLine | null }[] = [];
     const bound: string[] = [];
     for (let k = 0; k < statements[i].length; k++) {
       const st = statements[i][k];
+      const from = statementLine(s, st);
       // An ambient declaration says what exists rather than making it, so it can stand at the top
       // whatever its name is.
       const ambient = /^declare\b/.test(st.text);
       if (!st.decl || !(ambient || names[i][k].some((n) => shared.has(n)))) {
-        body.push(st.text);
+        body.push({ text: st.text, from });
         continue;
       }
       // A module binding is declared at the top and given its value where the statement stood.
@@ -1880,22 +1932,22 @@ function writeClassicScripts(srcOut: string, classic: ScriptFile[], handlers: Ha
       // whole, keeping its inferred types; anything else is split, so its initializer keeps its
       // place in the script (and a TypeScript page gets the split's explicit any).
       if (/^(?:const|let)\b/.test(st.text) && hoistableDecl(st.text, allDeclared)) {
-        decls.push(st.text);
+        decls.push({ text: st.text, from });
         continue;
       }
       const split = splitVar(st.text, allTs || mixed);
       if (split !== null) {
-        decls.push(split.decl);
-        if (split.inits !== "") body.push(split.inits);
+        decls.push({ text: split.decl, from });
+        if (split.inits !== "") body.push({ text: split.inits, from });
         continue;
       }
       // A shared let, const or class keeps its place and publishes each name as it initializes,
       // so its initializer still runs after the statements it uses.
       const inPlace = inPlaceNames(st.text);
-      if (inPlace === null) decls.push(st.text);
+      if (inPlace === null) decls.push({ text: st.text, from });
       else {
-        body.push(st.text);
-        body.push(inPlace.map((n) => `__nativeBound[${JSON.stringify(n)}] = ${n};`).join(" "));
+        body.push({ text: st.text, from });
+        body.push({ text: inPlace.map((n) => `__nativeBound[${JSON.stringify(n)}] = ${n};`).join(" "), from });
         for (const n of inPlace) bound.push(n);
       }
     }
@@ -1906,25 +1958,25 @@ function writeClassicScripts(srcOut: string, classic: ScriptFile[], handlers: Ha
     // The bundle is TypeScript when any script is: an arbitrary window property needs the cast
     // there, as Window's own type has no index signature.
     const windowWrite = (n: string): string => allTs || mixed ? `(window as any).${n} = ${n};` : `window.${n} = ${n};`;
-    for (const n of varNames) if (bound.indexOf(n) < 0) body.push(windowWrite(n));
+    for (const n of varNames) if (bound.indexOf(n) < 0) body.push({ text: windowWrite(n), from: null });
     // A name the script wrote to without declaring it is a window property too, written where
     // the script's own statements end as a browser would have left it.
-    for (const n of implicit) body.push(windowWrite(n));
-    for (const d of decls) lines.push(d);
-    lines.push("try {");
-    for (const b of body) lines.push(b);
-    lines.push("} catch (e) {");
-    lines.push("  reportUncaughtError(e);");
-    lines.push("}");
-    for (const n of bound) lines.push(`var ${n} = __nativeBound[${JSON.stringify(n)}];`);
-    for (const n of lateVars) lines.push(windowWrite(n));
+    for (const n of implicit) body.push({ text: windowWrite(n), from: null });
+    for (const d of decls) emit(d.text, d.from);
+    emit("try {");
+    for (const b of body) emit(b.text, b.from);
+    emit("} catch (e) {");
+    emit("  reportUncaughtError(e);");
+    emit("}");
+    for (const n of bound) emit(`var ${n} = __nativeBound[${JSON.stringify(n)}];`);
+    for (const n of lateVars) emit(windowWrite(n));
     const alias = windowAliases(s.text, aliased, declared);
-    if (alias !== "") lines.push(alias);
+    if (alias !== "") emit(alias);
   }
-  lines.push("document.currentScript = null;");
+  emit("document.currentScript = null;");
   writeBuildFile(dirname(srcOut), out, withDomImports(lines.join("\n") + "\n", out, true, !(allTs || mixed),
     { appDir, baseFile: htmlPath }));
-  return out;
+  return { file: out, origins };
 }
 
 /** Resolves an app directory or index.html and compiles its HTML and CSS the way a build does,
@@ -2555,6 +2607,16 @@ function reuseBuild(cache: BuildCache, entry: CacheEntry, paths: OutputPaths, de
   cache.restore(entry, output, dev ? devDataPath(appDir) : null, appDir);
   writeManifest(appDir, entry.files);
   const assets = installBundle(paths, output, title, files, info, appDir);
+  // The entry carries the runtime's data files too: an Intl program answered from the cache has
+  // to put them back where its runtime reads them, which this build never ran the compiler for.
+  const restoredData = cache.restoreData(entry);
+  if (restoredData !== null) {
+    try {
+      installRuntimeData(restoredData, paths);
+    } finally {
+      rmSync(restoredData, { recursive: true, force: true });
+    }
+  }
   // The entry keeps the page tables a release build reads; writing them into the bundle a build
   // has just made is all a markup edit needs, and this build didn't even parse the page.
   let pageTags: string[] = [];
@@ -3657,7 +3719,8 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   if (writeDomGlobals) entryImports.push(`import "./dom-globals.ts";`);
   if (jsxEntry !== null) entryImports.push(`import ${JSON.stringify(importPath(buildDir, jsxEntry))};`);
   const classic = app.scripts.filter((s) => !s.module);
-  const bundle = classic.length > 0 ? writeClassicScripts(srcOut, classic, app.handlers, appDir, built.htmlPath) : null;
+  const classicFiles = classic.length > 0 ? writeClassicScripts(srcOut, classic, app.handlers, appDir, built.htmlPath) : null;
+  const bundle = classicFiles === null ? null : classicFiles.file;
   let handlerFile: string | null = null;
   if (bundle === null && app.handlers.length > 0) {
     const out = join(srcOut, ".handlers.js");
@@ -3997,6 +4060,8 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
       bin: output,
       devData: dev ? devDataPath(appDir) : null,
       pageData: dev ? null : pageDataPath(paths.resources),
+      data: runtimeDataNames.map((name) =>
+        paths.bundle === null ? join(dirname(output), name) : join(paths.resources, name)),
       program: identity,
       summary,
       stderr: printed,
