@@ -109,9 +109,15 @@ if (cflags.status === 0 && libs.status === 0) {
           delete envNoVk.NATIVE_VK_DEBUG;
           delete envNoVk.VK_ICD_FILENAMES;
           const rn = spawnSync(binNoVk, ["x11"], { encoding: "utf8", env: envNoVk, timeout: 20000 });
+          // A machine without the X11 libraries the host opens at run time says so and passes:
+          // the host's own probe is what decides, and a missing library is no failure of the build
+          // this check is about.
+          const rnOut = `${rn.stdout ?? ""}${rn.stderr ?? ""}`;
+          const rnSkipped = (rn.stdout ?? "").includes("SKIP host-open x11");
+          if (rnSkipped) console.log("ok   X11-only: the X11 libraries are not installed (skipped)");
           ok("X11-only: a host built without Vulkan opens the window",
-             rn.status === 0 && (rn.stdout ?? "").includes("PASS host-open x11"),
-             ((rn.stdout ?? "") + (rn.stderr ?? "")).trim().slice(-600));
+             rn.status === 0 && ((rn.stdout ?? "").includes("PASS host-open x11") || rnSkipped),
+             rnOut.trim().slice(-600));
         }
         const out = `${r.stdout ?? ""}${r.stderr ?? ""}`;
         const passed = (r.stdout ?? "").includes("PASS host-open x11");
@@ -119,7 +125,9 @@ if (cflags.status === 0 && libs.status === 0) {
         if (skipped) console.log("ok   X11-only: the X11 libraries are not installed (skipped)");
         ok("X11-only: host_open opens an X11 window", r.status === 0 && (passed || skipped),
            out.trim().slice(-800));
-        if (env.NATIVE_GPU_RASTER !== undefined) {
+        // The presenter checks read the frame the X11 run presented, so a run that skipped (no
+        // X11 libraries) has none to check.
+        if (env.NATIVE_GPU_RASTER !== undefined && !skipped) {
           ok("X11-only: the host creates the window presenter",
              out.includes("vk backend created (presenting)"), out.trim().slice(-800));
           ok("X11-only: the host's presenter frame is validation-clean",

@@ -5,6 +5,7 @@
 #include <metal_stdlib>
 using namespace metal;
 #include "gpu_types.h"
+#include "gpu_media_flags.h"
 
 struct Uniforms {
   float4x4 m;
@@ -730,12 +731,21 @@ fragment float4 ui_image_fragment(UiImageOut in [[stage_in]],
     float2 tw = float2((float)tex.get_width(), (float)tex.get_height());
     float2 rel = (in.pos.xy - in.rect_dev.xy) / max(in.rect_dev.zw, float2(1e-6f));
     float2 coord = rel * (in.src_uv.zw - in.src_uv.xy) * tw + in.src_uv.xy * tw;
-    if ((in.flags & GPU_IMAGE_FLIP_Y) != 0u) coord.y = tw.y - coord.y;
+    // Mirror inside the source rectangle, not around the whole texture: a sliced chunk (a border
+    // image's part) must keep its slice when a 180-degree turn reverses it.
+    if ((in.flags & GPU_IMAGE_FLIP_X) != 0u) {
+      coord.x = (in.src_uv.x + in.src_uv.z) * tw.x - coord.x;
+    }
+    if ((in.flags & GPU_IMAGE_FLIP_Y) != 0u) {
+      coord.y = (in.src_uv.y + in.src_uv.w) * tw.y - coord.y;
+    }
     coord = clamp(coord, in.uv_clamp.xy * tw, in.uv_clamp.zw * tw);
     uint2 t = uint2(clamp(floor(coord), float2(0.0f), tw - 1.0f));
     c = tex.read(t, 0);
   } else {
-    if ((in.flags & GPU_IMAGE_FLIP_Y) != 0u) uv.y = 1.0f - uv.y;
+    // Mirror inside the source rectangle (the whole texture when the src_uv covers it).
+    if ((in.flags & GPU_IMAGE_FLIP_X) != 0u) uv.x = in.src_uv.x + in.src_uv.z - uv.x;
+    if ((in.flags & GPU_IMAGE_FLIP_Y) != 0u) uv.y = in.src_uv.y + in.src_uv.w - uv.y;
     uv = clamp(uv, in.uv_clamp.xy, in.uv_clamp.zw);
     c = (in.flags & GPU_IMAGE_LINEAR) != 0u ? tex.sample(linear_s, uv) : tex.sample(nearest_s, uv);
   }

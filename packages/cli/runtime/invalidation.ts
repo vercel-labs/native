@@ -101,8 +101,13 @@ export function invalidateStyleOf(el: Node, textMoves: boolean = true,
   // A style written on a box that isn't in the document moves nothing: it has no box and nothing
   // paints it, and inserting the subtree it belongs to styles it then (see the insert path in
   // dom.ts). A page pass here is pure waste — a framework that styles a node before it inserts it
-  // pays one per write, and a re-render that makes fresh nodes pays one every frame.
-  if (!el.isConnected) return;
+  // pays one per write, and a re-render that makes fresh nodes pays one every frame. The write is
+  // remembered on the box itself, though: a script can read the style it just wrote before the box
+  // is inserted, and the read resolves it (see flushComputedStyle in cssom.ts).
+  if (!el.isConnected) {
+    el.styleStale = true;
+    return;
+  }
   // The element whose own style changed, whichever subtree the restyle has to start from.
   const changed = el;
   // A change can reach further than its own subtree: an ancestor whose `dir=auto` reads the

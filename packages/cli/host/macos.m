@@ -8,7 +8,9 @@
 #define GL_SILENCE_DEPRECATION 1
 
 #import <AppKit/AppKit.h>
+#import <Accelerate/Accelerate.h>
 #import <CoreText/CoreText.h>
+#include "canvas-draw-rect.h"
 #import <CoreImage/CoreImage.h>
 #import <AVFoundation/AVFoundation.h>
 #import <ImageIO/ImageIO.h>
@@ -221,6 +223,42 @@ static int headless_live(void);
 static int window_composite(void);
 /** Set while a damaged display list is being presented: the frame patches the previous chunks. */
 static int g_damage_frame = 0;
+/** Whether the scene builder is building a damaged frame's list: the compositor clears
+ *  g_damage_frame before it presents one, so the build's own passes read this instead. */
+static int g_in_gpu_damage_build = 0;
+/** NATIVE_DAMAGE_PROFILE: the damaged-frame patch's own time split (scene build, draw, present;
+ *  CPU raster, upload, present), printed per frame. */
+static int damage_profile_on(void) {
+  static int on = -1;
+  if (on < 0) on = getenv("NATIVE_DAMAGE_PROFILE") != NULL;
+  return on;
+}
+static double g_dmg_build_ms = 0, g_dmg_draw_ms = 0;
+/** How many damaged rectangles the GPU scene builder's patch wins on. Past this, the frame has
+ *  enough per-rectangle runs that the CPU patch is cheaper (measured on the cutline move: 1-2
+ *  rectangles cost 1-2 ms on the GPU, 3-4 cost 30-70 ms in raster jobs; the CPU patch is ~15 ms
+ *  either way). NATIVE_GPU_DAMAGE_MAX_RECTS overrides. Read once. */
+static int gpu_damage_max_rects(void) {
+  static int n = -1;
+  if (n < 0) {
+    const char *env = getenv("NATIVE_GPU_DAMAGE_MAX_RECTS");
+    n = env != NULL ? (int)strtol(env, NULL, 10) : 2;
+    if (n < 0) n = 0;
+  }
+  return n;
+}
+
+/** Whether a damaged frame is drawn by the GPU scene builder. Off by default: the CPU per-rect
+ *  patch is the shipped path until the GPU scene beats it on the cutline pair
+ *  (NATIVE_GPU_DAMAGE=1 turns it on). Read once. */
+static int gpu_damage_on(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *env = getenv("NATIVE_GPU_DAMAGE");
+    on = env != NULL && env[0] != 0 && env[0] != '0';
+  }
+  return on;
+}
 /** Set while a compositor-only frame is presented: it reuses the kept chunks instead of a GPU
  *  scene rebuild. */
 static int g_gpu_skip_frame = 0;
@@ -2375,6 +2413,10 @@ typedef struct {
   CGImageRef img;  // the pixels once state is 1; kept for the life of the process
   int w, h;        // the size it paints at, with its EXIF orientation applied
   int gpu_tex;     // the GPU rasterizer's texture over the pixels, -1 until it draws one
+  // The pixels as plain premultiplied RGBA, top row first, for the canvas draw's vImage path:
+  // made on first use and kept for the life of the process.
+  uint8_t *cpu;
+  int cpu_stride;
 } ImageSlot;
 
 static ImageSlot *g_image_slots = NULL;
@@ -2553,6 +2595,8 @@ static int32_t image_slot_new(int w, int h) {
   g_image_slots[id].w = w;
   g_image_slots[id].h = h;
   g_image_slots[id].gpu_tex = -1;
+  g_image_slots[id].cpu = NULL;
+  g_image_slots[id].cpu_stride = 0;
   pthread_mutex_unlock(&g_image_lock);
   return id;
 }
@@ -2620,6 +2664,47 @@ static CGImageRef image_at(int32_t id) {
   CGImageRef img = g_image_slots[id].state == 1 ? g_image_slots[id].img : NULL;
   pthread_mutex_unlock(&g_image_lock);
   return img; // the slot keeps its reference for the life of the process
+}
+
+/**
+ * The image's pixels as premultiplied RGBA in sRGB, top row first, made once and kept: the canvas
+ * draw's vImage path reads these instead of having CoreGraphics resample the picture through the
+ * context's transform on every draw. Answers NULL while the image is still decoding or failed.
+ */
+static const uint8_t *image_cpu_pixels(int32_t id, int *stride, int *w, int *h) {
+  if (id < 0 || id >= g_image_count) return NULL;
+  pthread_mutex_lock(&g_image_lock);
+  ImageSlot *slot = &g_image_slots[id];
+  if (slot->state != 1 || slot->img == NULL || slot->w <= 0 || slot->h <= 0) {
+    pthread_mutex_unlock(&g_image_lock);
+    return NULL;
+  }
+  if (slot->cpu == NULL) {
+    size_t row = (size_t)slot->w * 4u;
+    uint8_t *data = (uint8_t *)malloc(row * (size_t)slot->h);
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef ctx = data != NULL
+      ? CGBitmapContextCreate(data, (size_t)slot->w, (size_t)slot->h, 8, row, cs,
+                              (CGBitmapInfo)kCGImageAlphaPremultipliedLast)
+      : NULL;
+    CGColorSpaceRelease(cs);
+    if (ctx != NULL) {
+      // A bitmap context's memory starts with the image's top row, the order the canvas holds
+      // its own pixels and vImage reads and writes, so the image is drawn without a flip.
+      CGContextDrawImage(ctx, CGRectMake(0, 0, slot->w, slot->h), slot->img);
+      CGContextRelease(ctx);
+      slot->cpu = data;
+      slot->cpu_stride = (int)row;
+    } else {
+      free(data);
+    }
+  }
+  const uint8_t *pixels = slot->cpu;
+  *stride = slot->cpu_stride;
+  *w = slot->w;
+  *h = slot->h;
+  pthread_mutex_unlock(&g_image_lock);
+  return pixels;
 }
 
 double host_image_width(int32_t id) {
@@ -4752,6 +4837,65 @@ void host_canvas_get_image_data(int32_t id, double sx, double sy, double sw, dou
   }
 }
 
+/**
+ * Draws an image's source rect into a canvas with vImage's resampler when the draw is the plain
+ * one: an opaque source, source-over at full alpha, no filter, no clip, the identity transform,
+ * and a destination rect wholly on the canvas. Answers 1 when it drew, 0 to fall back to
+ * CoreGraphics.
+ *
+ * CoreGraphics' interpolated draw resamples the picture through the context's transform and
+ * costs about twice the vImage scale over the same source window: on an M1, Cutline's 1324x596
+ * viewer frame (a ~1:1 crop of a 1536x1024 JPEG) takes 5.6 ms through CoreGraphics at medium
+ * quality and 3.0 ms through vImage; the two agree to a mean channel delta under 1.
+ */
+static int canvas_draw_image_scaled(Canvas *c, int32_t imageId, CGImageRef img, double dx, double dy,
+                                    double dw, double dh, double sx, double sy, double sw, double sh,
+                                    double smooth) {
+  if (!(smooth > 0.5)) return 0;
+  if (c->alpha != 1 || c->composite != 0 || c->filterCount != 0 || c->clip_depth != 0) return 0;
+  // Only the bitmap's own scale: user units are the canvas's pixels, so the rects below are the
+  // bitmap's rows and columns.
+  if (c->base.a != 1 || c->base.b != 0 || c->base.c != 0 || c->base.d != -1) return 0;
+  CGAffineTransform m = CGContextGetCTM(c->ctx);
+  if (m.a != c->base.a || m.b != c->base.b || m.c != c->base.c || m.d != c->base.d ||
+      m.tx != c->base.tx || m.ty != c->base.ty) return 0;
+  CGImageAlphaInfo alpha = CGImageGetAlphaInfo(img);
+  if (alpha != kCGImageAlphaNone && alpha != kCGImageAlphaNoneSkipFirst &&
+      alpha != kCGImageAlphaNoneSkipLast) return 0;
+  // The destination rect on whole pixels, checked on the doubles before anything is converted or
+  // a pointer is formed; a rect off the canvas stays with CoreGraphics, which clips it.
+  int rx = 0, ry = 0, rw = 0, rh = 0;
+  if (!canvas_draw_dest_rect(dx, dy, dw, dh, (int)c->w, (int)c->h, &rx, &ry, &rw, &rh)) return 0;
+  int stride = 0, iw = 0, ih = 0;
+  const uint8_t *pixels = image_cpu_pixels(imageId, &stride, &iw, &ih);
+  if (pixels == NULL) return 0;
+  // The source window that snapped rect shows: it moves by the same fraction the rounding moved
+  // the rect, so the picture stays where the un-snapped draw would put it to within half a
+  // source pixel.
+  double x0 = sx + ((double)rx - dx) * sw / dw, w0 = (double)rw * sw / dw;
+  double y0 = sy + ((double)ry - dy) * sh / dh, h0 = (double)rh * sh / dh;
+  // The snapped window can reach half a source pixel past the rect it was cut from; a rect
+  // wholly on the canvas can still name a source window the image does not hold, and that draw
+  // stays with CoreGraphics, which clips it.
+  if (!(x0 >= 0) || !(y0 >= 0) || !(x0 + w0 <= (double)iw) || !(y0 + h0 <= (double)ih)) return 0;
+  int cx0 = (int)llround(x0), cy0 = (int)llround(y0);
+  int cx1 = (int)llround(x0 + w0), cy1 = (int)llround(y0 + h0);
+  if (cx1 > iw) cx1 = iw;
+  if (cy1 > ih) cy1 = ih;
+  if (cx1 - cx0 < 1 || cy1 - cy0 < 1) return 0;
+  uint8_t *canvas = CGBitmapContextGetData(c->ctx);
+  if (canvas == NULL) return 0;
+  size_t canvas_stride = CGBitmapContextGetBytesPerRow(c->ctx);
+  // Scaling is per channel, so the canvas's RGBA bytes go through the ARGB entry point: the
+  // channel order is the same on both sides and the result stays RGBA.
+  vImage_Buffer src = { (void *)(pixels + (size_t)cy0 * (size_t)stride + (size_t)cx0 * 4u),
+                        (vImagePixelCount)(cy1 - cy0), (vImagePixelCount)(cx1 - cx0), (size_t)stride };
+  vImage_Buffer dst = { canvas + (size_t)ry * canvas_stride + (size_t)rx * 4u,
+                        (vImagePixelCount)rh, (vImagePixelCount)rw, canvas_stride };
+  if (vImageScale_ARGB8888(&src, &dst, NULL, kvImageNoFlags) != kvImageNoError) return 0;
+  return 1;
+}
+
 // Draws a decoded image into a canvas bitmap: the source rect (image pixels) into the dest rect.
 // Canvas space is y-down (the base CTM flips the context), so the local flip after the translate
 // keeps the image upright; globalAlpha and the blend mode are already set on the context. The
@@ -4766,6 +4910,10 @@ void host_canvas_draw_image(int32_t id, int32_t imageId, double dx, double dy, d
   canvas_gpu_sync(c);
   CGImageRef img = image_at(imageId);
   if (!img) return;
+  if (canvas_draw_image_scaled(c, imageId, img, dx, dy, dw, dh, sx, sy, sw, sh, smooth)) {
+    canvas_changed(c);
+    return;
+  }
   CGContextSaveGState(c->ctx);
   CGContextClipToRect(c->ctx, CGRectMake(dx, dy, dw, dh));
   CGContextTranslateCTM(c->ctx, dx, dy + dh);
@@ -6684,12 +6832,22 @@ static CGPathRef round_path(double x, double y, double w, double h, const double
   if (w < 0) w = 0;
   if (h < 0) h = 0;
   double tlx = r[0], tly = r[1], trx = r[2], trY = r[3], brx = r[4], bry = r[5], blx = r[6], bly = r[7];
-  if (tlx < 0) tlx = 0; if (tly < 0) tly = 0;
-  if (trx < 0) trx = 0; if (trY < 0) trY = 0;
-  if (brx < 0) brx = 0; if (bry < 0) bry = 0;
-  if (blx < 0) blx = 0; if (bly < 0) bly = 0;
-  if (tlx > w) tlx = w; if (trx > w) trx = w; if (brx > w) brx = w; if (blx > w) blx = w;
-  if (tly > h) tly = h; if (trY > h) trY = h; if (bry > h) bry = h; if (bly > h) bly = h;
+  if (tlx < 0) tlx = 0;
+  if (tly < 0) tly = 0;
+  if (trx < 0) trx = 0;
+  if (trY < 0) trY = 0;
+  if (brx < 0) brx = 0;
+  if (bry < 0) bry = 0;
+  if (blx < 0) blx = 0;
+  if (bly < 0) bly = 0;
+  if (tlx > w) tlx = w;
+  if (trx > w) trx = w;
+  if (brx > w) brx = w;
+  if (blx > w) blx = w;
+  if (tly > h) tly = h;
+  if (trY > h) trY = h;
+  if (bry > h) bry = h;
+  if (bly > h) bly = h;
   // The circle-to-cubic magic constant: a quarter arc's control points sit this far along.
   static const double k = 0.5522847498307936;
   CGMutablePathRef p = CGPathCreateMutable();
@@ -9724,7 +9882,10 @@ void host_open(double width, double height, const uint8_t *title, size_t title_l
       ml.device = MTLCreateSystemDefaultDevice();
       if (ml.device != nil) {
         ml.pixelFormat = MTLPixelFormatBGRA8Unorm;
-        ml.framebufferOnly = YES;
+        // A backdrop filter reads the pixels painted behind its element, which on a window frame
+        // are the drawable's: the rasterizer copies that region, so the drawable cannot be
+        // framebuffer-only. (Rendering into it is unchanged; this only allows reading it back.)
+        ml.framebufferOnly = gpu_raster_on() ? NO : YES;
         // Three drawables, as a browser's compositor keeps: one on the display, one waiting for
         // its refresh, and one for the next frame, so feeding a frame never waits for the display.
         ml.maximumDrawableCount = 3;
@@ -13630,6 +13791,9 @@ static uint64_t chunk_key(const CompWalkChunk *c, int own, const CompMatrix *ras
 // behind gpu_metal_device().
 
 static GpuScene g_gpu_scene;
+/** Device pixels per CSS px for the frame being built: the scene asks for its damage rectangles
+ *  in device pixels, and the host keeps them in CSS px. */
+static double g_dmg_scale = 1.0;
 static GpuMetal *g_gpu_metal = NULL;
 /** CoreGraphics rasters the fallback bridge made, counted per frame for the stats line and the
  *  cache test. */
@@ -13849,6 +14013,33 @@ static int mac_gpu_chunk_raster(GpuScene *s, const CompWalkChunk *c, CompRect re
 static int mac_gpu_chunk_transient(GpuScene *s, const CompWalkChunk *c, int pw, int ph) {
   CompRect region = chunk_region(c, &c->m, pw, ph);
   if (region.w <= 0 || region.h <= 0) return 1;
+  // A damaged frame rasters only its rectangles; each names this frame and this rectangle, so
+  // nothing is kept for pixels the commands don't pin down.
+  if (g_in_gpu_damage_build && g_damage_count > 0 && s->scale > 0) {
+    for (int i = 0; i < g_damage_count && i < 16; i++) {
+      const double *d = g_damage_rects[i];
+      int x0 = (int)floor(d[0] * s->scale) - 1, y0 = (int)floor(d[1] * s->scale) - 1;
+      int x1 = (int)ceil((d[0] + d[2]) * s->scale) + 1;
+      int y1 = (int)ceil((d[1] + d[3]) * s->scale) + 1;
+      if (x0 < region.x) x0 = region.x;
+      if (y0 < region.y) y0 = region.y;
+      if (x1 > region.x + region.w) x1 = region.x + region.w;
+      if (y1 > region.y + region.h) y1 = region.y + region.h;
+      if (x1 <= x0 || y1 <= y0) continue;
+      CompRect sub = {x0, y0, x1 - x0, y1 - y0};
+      uint64_t tkey = 0x243f6a8885a308d3ull;
+      tkey = key_mix(tkey, gpu_scene_seq());
+      // The key names the chunk as well as the rectangle: two transient chunks over one damaged
+      // rectangle are different pictures, and the second must not be handed the first's texture.
+      tkey = key_mix(tkey, (uint64_t)(uint32_t)c->list_id | ((uint64_t)(uint32_t)c->first << 32));
+      tkey = key_mix(tkey, (uint64_t)(uint32_t)c->count);
+      tkey = key_mix(tkey, (uint64_t)(uint32_t)sub.x | ((uint64_t)(uint32_t)sub.y << 32));
+      tkey = key_mix(tkey, (uint64_t)(uint32_t)sub.w | ((uint64_t)(uint32_t)sub.h << 32));
+      if (tkey == 0) tkey = 1;
+      if (!mac_gpu_chunk_raster(s, c, sub, tkey)) return 0;
+    }
+    return 1;
+  }
   // The cache lives across frames, so the key names this frame and this chunk: a fresh raster
   // every frame, and entries age out instead of being reused for other pixels.
   uint64_t key = 0x243f6a8885a308d3ull;
@@ -13895,6 +14086,78 @@ static int mac_gpu_key_range_canvas(uint64_t *out, CmdList *l, size_t first, siz
   }
   *out = h;
   return 1;
+}
+
+/** Whether a chunk holds exactly one canvas and no other drawing: state commands may surround
+ *  it, and nothing else paints. Such a chunk is its canvas's pixels, so a raster of it can be
+ *  kept by the canvas's generation and drawn under the chunk's matrix. */
+static int chunk_canvas_only(const CompWalkChunk *c) {
+  if (c->count <= 0 || c->list_id >= g_layer_count) return 0;
+  CmdList *l = c->list_id < 0 ? &g_root : &g_layers[c->list_id].list;
+  if ((size_t)(c->first + c->count) > l->count) return 0;
+  int canvases = 0;
+  for (size_t i = 0; i < (size_t)c->count; i++) {
+    switch (l->cmds[c->first + i].kind) {
+      case CMD_CANVAS:
+        canvases++;
+        break;
+      case CMD_CLIP:
+      case CMD_UNCLIP:
+      case CMD_CLIP_ROUND:
+      case CMD_CLIP_ELLIPSE:
+      case CMD_CLIP_POLY:
+      case CMD_CLIP_SHAPE:
+      case CMD_TRANSFORM:
+      case CMD_EFFECT_PUSH:
+      case CMD_EFFECT_POP:
+      case CMD_MASK_PUSH:
+      case CMD_MASK_SPLIT:
+      case CMD_MASK_POP:
+      case CMD_PERSPECTIVE_PUSH:
+      case CMD_PERSPECTIVE_POP:
+        break;
+      default:
+        return 0;
+    }
+  }
+  return canvases == 1;
+}
+
+/** chunk_key for a chunk whose pixels are its canvas: the same state, with the canvas's
+ *  generation standing in for pixels that change without a command. A chunk rastered in its own
+ *  space keys on the canvas alone, so moving it does not make a new raster; one rastered in
+ *  device space keeps its placement in the key, since its pixels were cut there. */
+static uint64_t canvas_chunk_key(const CompWalkChunk *c, int own, const CompMatrix *raster_m,
+                                 int pw, int ph) {
+  if (c->count <= 0) return 0;
+  if (c->list_id >= g_layer_count) return 0;
+  CmdList *l = c->list_id < 0 ? &g_root : &g_layers[c->list_id].list;
+  if ((size_t)(c->first + c->count) > l->count) return 0;
+  uint64_t h = 0x243f6a8885a308d3ull;
+  h = key_mix(h, (uint64_t)g_raster_epoch);
+  h = key_mix(h, (uint64_t)(c->list_id < 0) | ((uint64_t)(uint32_t)own << 1) |
+                     ((uint64_t)(uint32_t)c->full << 2) | ((uint64_t)(uint32_t)c->transforms << 8) |
+                     ((uint64_t)(uint32_t)c->mask_role << 24) |
+                     ((uint64_t)(uint32_t)c->mask_id << 32));
+  h = key_mix(h, (uint64_t)(uint32_t)pw | ((uint64_t)(uint32_t)ph << 32));
+  for (int i = 0; i < 16; i++) h = key_double(h, raster_m->m[i]);
+  h = key_double(h, c->bx);
+  h = key_double(h, c->by);
+  h = key_double(h, c->bw);
+  h = key_double(h, c->bh);
+  h = key_mix(h, (uint64_t)c->clip_count);
+  for (int k = 0; k < c->clip_count; k++) {
+    h = key_double(h, c->clips[k].x);
+    h = key_double(h, c->clips[k].y);
+    h = key_double(h, c->clips[k].w);
+    h = key_double(h, c->clips[k].h);
+    h = key_double(h, c->clips[k].r);
+    // The corners are the clip: changing one inside the maximum radius leaves `r` alone, so the
+    // raster would be reused for a differently clipped canvas.
+    for (int i = 0; i < 8; i++) h = key_double(h, c->clips[k].radii[i]);
+  }
+  if (!mac_gpu_key_range_canvas(&h, l, (size_t)c->first, (size_t)c->count, 0)) return 0;
+  return h == 0 ? 1 : h;
 }
 
 /** The key of a chunk that holds canvases: the same state chunk_key hashes, with each canvas's
@@ -13981,6 +14244,42 @@ static int mac_gpu_fallback_raster_batch(void *ctx, GpuScene *s, GpuRasterDevice
     key = mac_gpu_canvas_key(c, pw, ph);
     if (key == 0) return mac_gpu_chunk_transient(s, c, pw, ph);
   }
+  // A damage-limited frame paints only its damaged rectangles: the chunk's raster is cut to each
+  // of them, so a frame that changes two small boxes costs two small rasters and uploads instead
+  // of one the size of the chunk's whole box (which, in a damaged list clipped to the damage,
+  // is the window). A rectangle's pixels are cached under a key of their own.
+  if (g_in_gpu_damage_build && g_damage_count > 0 && s->scale > 0) {
+    int any = 0;
+    for (int i = 0; i < g_damage_count && i < 16; i++) {
+      const double *d = g_damage_rects[i];
+      int x0 = (int)floor(d[0] * s->scale) - 1, y0 = (int)floor(d[1] * s->scale) - 1;
+      int x1 = (int)ceil((d[0] + d[2]) * s->scale) + 1;
+      int y1 = (int)ceil((d[1] + d[3]) * s->scale) + 1;
+      if (x0 < region.x) x0 = region.x;
+      if (y0 < region.y) y0 = region.y;
+      if (x1 > region.x + region.w) x1 = region.x + region.w;
+      if (y1 > region.y + region.h) y1 = region.y + region.h;
+      if (x1 <= x0 || y1 <= y0) continue;
+      CompRect sub = {x0, y0, x1 - x0, y1 - y0};
+      uint64_t subkey = key_mix(key, 0x64616d6167657265ull);
+      subkey = key_mix(subkey, (uint64_t)(uint32_t)sub.x | ((uint64_t)(uint32_t)sub.y << 32));
+      subkey = key_mix(subkey, (uint64_t)(uint32_t)sub.w | ((uint64_t)(uint32_t)sub.h << 32));
+      if (subkey == 0) subkey = 1;
+      int sx = 0, sy = 0, sw = 0, sh = 0;
+      int stex = dev->ops->fallback_lookup(dev->impl, subkey, &sx, &sy, &sw, &sh);
+      if (stex < 0) {
+        if (!mac_gpu_chunk_raster(s, c, sub, subkey)) return 0;
+      } else if (!gpu_scene_place_image(s, sx, sy, sw, sh, stex, c->alpha)) {
+        return 0;
+      } else {
+        gpu_scene_note_fallback_span(s, c, subkey, (CompRect){sx, sy, sw, sh});
+      }
+      any = 1;
+    }
+    // A chunk that paints nothing inside the damage paints nothing this frame.
+    (void)any;
+    return 1;
+  }
   int x = 0, y = 0, w = 0, h = 0;
   int tex = dev->ops->fallback_lookup(dev->impl, key, &x, &y, &w, &h);
   if (tex < 0) {
@@ -14016,10 +14315,15 @@ static void mac_gpu_drop_draws(GpuScene *s, const int *idx, int n) {
 static int mac_gpu_fallback_flush(void *ctx, GpuScene *s, GpuRasterDevice *dev) {
   (void)ctx;
   if (g_job_count == 0) return 1;
+  int dmg_profile = getenv("NATIVE_DAMAGE_PROFILE") != NULL;
+  double t_start = dmg_profile ? (double)clock() / (double)CLOCKS_PER_SEC * 1000.0 : 0;
   start_raster_jobs();
   wait_raster_jobs();
+  double t_wait = dmg_profile ? (double)clock() / (double)CLOCKS_PER_SEC * 1000.0 - t_start : 0;
   static int drops[COMP_MAX_LAYERS];
   int ndrops = 0, ok = 1;
+  int jobs = g_job_count;
+  double t_up0 = dmg_profile ? (double)clock() / (double)CLOCKS_PER_SEC * 1000.0 : 0;
   for (int j = 0; j < g_job_count; j++) {
     RasterJob *r = &g_jobs[j];
     unsigned char *rgba = r->rgba;
@@ -14051,6 +14355,10 @@ static int mac_gpu_fallback_flush(void *ctx, GpuScene *s, GpuRasterDevice *dev) 
   }
   g_job_count = 0;
   mac_gpu_drop_draws(s, drops, ndrops);
+  if (dmg_profile) {
+    double t_up = (double)clock() / (double)CLOCKS_PER_SEC * 1000.0 - t_up0;
+    fprintf(stderr, "native: flushprof jobs=%d wait=%.3f upload=%.3f\n", jobs, t_wait, t_up);
+  }
   return ok;
 }
 
@@ -14060,6 +14368,49 @@ static void mac_gpu_fallback_cancel(void *ctx, GpuScene *s) {
   (void)ctx;
   (void)s;
   g_job_count = 0;
+}
+
+/** What a backdrop filter's chain asks the GPU scene for: the blur's sigma in CSS units. A chain
+ *  with a colour step, a drop shadow or several steps keeps the group on the replay until the
+ *  backdrop pipeline's matrix is wired into the encoder. */
+static int mac_gpu_backdrop_spec(void *ctx, const void *cmdv, GpuBackdropSpec *out) {
+  (void)ctx;
+  const Cmd *c = (const Cmd *)cmdv;
+  if (c->kind != CMD_EFFECT_PUSH || c->text == NULL) return 0;
+  EffectSpec spec;
+  effect_spec_parse(&spec, c->text);
+  int bcount = spec.bcount < 0 ? -spec.bcount : spec.bcount;
+  if (bcount <= 0 || !(spec.alpha > 0)) return 0;
+  double sigma = 0.0;
+  for (int i = 0; i < bcount; i++) {
+    if (spec.bops[i].kind != FK_BLUR) return 0;
+    double b = spec.bops[i].a > 0.0 ? spec.bops[i].a : 0.0;
+    sigma = sqrt(sigma * sigma + b * b);
+  }
+  out->sigma = sigma;
+  out->has_color = 0;
+  return 1;
+}
+
+/** The damage-limited frame's rectangles in device pixels, for the scene builder's per-rectangle
+ *  pass over such a frame; 0 for a whole frame. */
+static int mac_gpu_damage_rects(void *ctx, CompRect *out, int max) {
+  (void)ctx;
+  if (!g_in_gpu_damage_build || g_damage_count <= 0 || out == NULL || max <= 0) return 0;
+  int n = 0;
+  for (int i = 0; i < g_damage_count && i < 16 && n < max; i++) {
+    const double *r = g_damage_rects[i];
+    int x0 = (int)floor(r[0] * g_dmg_scale) - 1, y0 = (int)floor(r[1] * g_dmg_scale) - 1;
+    int x1 = (int)ceil((r[0] + r[2]) * g_dmg_scale) + 1;
+    int y1 = (int)ceil((r[1] + r[3]) * g_dmg_scale) + 1;
+    if (x1 <= x0 || y1 <= y0) continue;
+    out[n].x = x0;
+    out[n].y = y0;
+    out[n].w = x1 - x0;
+    out[n].h = y1 - y0;
+    n++;
+  }
+  return n;
 }
 
 static GpuHostHooks g_mac_gpu_hooks = {
@@ -14074,6 +14425,8 @@ static GpuHostHooks g_mac_gpu_hooks = {
   mac_gpu_fallback_raster_batch,
   mac_gpu_fallback_flush,
   mac_gpu_fallback_cancel,
+  mac_gpu_backdrop_spec,
+  mac_gpu_damage_rects,
 };
 
 // --- The GPU raster frame entry points -------------------------------------------------------
@@ -14149,6 +14502,53 @@ static int gpu_raster_frame_stage(void *texture, double scale, int pw, int ph) {
   if (dev == NULL || dev->ops->set_stage_texture == NULL) return 0;
   dev->ops->set_stage_texture(dev->impl, texture);
   return gpu_raster_frame(-1, scale, pw, ph);
+}
+
+/** Draws a damaged frame's rectangles with the scene builder into the picture `texture`, keeping
+ *  what the picture holds outside them. Answers 0 when the GPU path can't take this list, and the
+ *  caller patches with the CPU raster instead. */
+static int gpu_raster_frame_damaged_stage(void *texture, double scale, int pw, int ph,
+                                          const int *rects, int count) {
+  if (!gpu_raster_on() || texture == NULL || pw <= 0 || ph <= 0 || count <= 0) return 0;
+  g_dmg_scale = scale;
+  CompBackend *b = window_backend();
+  if (b == NULL) return 0;
+  if (g_gpu_metal == NULL) {
+    g_gpu_metal = gpu_metal_create(b, (__bridge void *)g_metal_layer);
+    if (g_gpu_metal != NULL) atexit(gpu_raster_shutdown);
+  }
+  if (g_gpu_metal == NULL) return 0;
+  GpuRasterDevice *dev = gpu_metal_device(g_gpu_metal);
+  if (dev == NULL || dev->ops->set_stage_texture == NULL ||
+      dev->ops->draw_scene_damaged == NULL) {
+    return 0;
+  }
+  g_gpu_scene_rasters = 0;
+  if (!dev->ops->begin_frame(dev->impl)) return 0;
+  dev->ops->fallback_begin_frame(dev->impl);
+  g_mac_gpu_hooks.backend = b;
+  g_in_gpu_damage_build = 1;
+  double t_build = now_ms();
+  if (!gpu_scene_build(&g_gpu_scene, dev, &g_mac_gpu_hooks, scale, pw, ph, g_background)) {
+    dev->ops->cancel_frame(dev->impl);
+    g_in_gpu_damage_build = 0;
+    return 0;
+  }
+  g_dmg_build_ms = now_ms() - t_build;
+  dev->ops->set_stage_texture(dev->impl, texture);
+  double t_draw = now_ms();
+  if (!dev->ops->draw_scene_damaged(dev->impl, &g_gpu_scene, rects, count, pw, ph)) {
+    dev->ops->cancel_frame(dev->impl);
+    g_in_gpu_damage_build = 0;
+    return 0;
+  }
+  g_dmg_draw_ms = now_ms() - t_draw;
+  dev->ops->end_frame(dev->impl);
+  // The fallback cache's entries are marked for this frame only when the frame ends: without
+  // this the cache keeps every damaged frame's rasters (and the memory they hold).
+  dev->ops->fallback_end_frame(dev->impl);
+  g_in_gpu_damage_build = 0;
+  return 1;
 }
 
 static void gpu_raster_shutdown(void) {
@@ -14810,15 +15210,22 @@ static int composite_frame_into(CompBackend *b, int target, double scale, int pw
       int wrapper = chunk_wrapper_only(c);
       CompRect wrapper_visible;
       int wrapper_ok = wrapper && win_visible_tiles(c, pw, ph, scale, &wrapper_visible) >= 0;
+      // A chunk that is one canvas is its canvas's pixels: rastered in its own space it can be
+      // kept while the box moves, drawn under the box's matrix, instead of being rastered again
+      // wherever the frame puts it.
+      int canvas_own = chunk_canvas_only(c) && clips && c->count > 0 && !c->full;
       int own = clips && c->count > 0 && !c->full &&
                 ((c->list_id >= 0 && c->list_id < MAX_LAYERS && g_layer_own[c->list_id] &&
-                  (wrapper_ok || !chunk_has_layer_ref(c))) ||
-                 (c->list_id < 0 && wrapper_ok));
+                  (canvas_own || wrapper_ok || !chunk_has_layer_ref(c))) ||
+                 (c->list_id < 0 && (wrapper_ok || canvas_own)));
       CompMatrix raster_m = own ? device : c->m;
       // A chunk in its own space is rastered with the clips own_space_clips baked; any other with
       // its clips as they are, in device pixels.
       const CompWalkChunk *rc = own ? &baked : c;
       uint64_t key = chunk_key(rc, own, &raster_m, pw, ph);
+      // A canvas's pixels change without a command: key them by the canvas's generation, so a
+      // still canvas is kept across frames and a redrawn one keys a new raster.
+      if (key == 0) key = canvas_chunk_key(rc, own, &raster_m, pw, ph);
       g_win_keys[i] = key;
       if (c->full) full_chunks++;
       int from = -1;
@@ -15086,8 +15493,51 @@ static int composite_damaged_into(CompBackend *b, int target, double scale, int 
   // in place, and the present copies the picture to a drawable. A frame whose target is a texture
   // of its own (a snapshot) has no such picture, and a damaged list can't be drawn as a whole
   // frame.
-  if (target >= 0 || !mt_layer_picture_ready(b, pw, ph) ||
-      !mt_layer_picture_patch_begin(b, pw, ph)) {
+  if (target >= 0 || !mt_layer_picture_ready(b, pw, ph)) {
+    return 0; // the frame is dropped, and the next one is painted whole
+  }
+  // With the GPU scene on, the damaged rectangles go through the scene builder into the picture
+  // itself: each rectangle is a scissored pass over the same scene, keeping every pixel outside
+  // it, so the frame pays no CPU raster and no upload. A list the builder can't express falls
+  // back to the CPU patch below.
+  if (gpu_raster_on() && gpu_damage_on() && g_damage_count > 0) {
+    int rects[16 * 4];
+    int n = 0;
+    for (int i = 0; i < g_damage_count && i < 16; i++) {
+      const double *r = g_damage_rects[i];
+      int ax = (int)floor(r[0] * scale) - 1, ay = (int)floor(r[1] * scale) - 1;
+      int bx = (int)ceil((r[0] + r[2]) * scale) + 1, by = (int)ceil((r[1] + r[3]) * scale) + 1;
+      if (ax < 0) ax = 0;
+      if (ay < 0) ay = 0;
+      if (bx > pw) bx = pw;
+      if (by > ph) by = ph;
+      if (bx <= ax || by <= ay) continue;
+      rects[n * 4 + 0] = ax;
+      rects[n * 4 + 1] = ay;
+      rects[n * 4 + 2] = bx - ax;
+      rects[n * 4 + 3] = by - ay;
+      n++;
+    }
+    // The scene builder's patch wins when the damage is a few rectangles; a frame with many of
+    // them pays more in per-rectangle raster jobs than the CPU patch, and takes that below.
+    id<MTLTexture> picture = n > 0 && n <= gpu_damage_max_rects()
+                                 ? mt_layer_picture_patch_texture(b, pw, ph)
+                                 : nil;
+    double t_patch = now_ms();
+    if (picture != nil &&
+        gpu_raster_frame_damaged_stage((__bridge void *)picture, scale, pw, ph, rects, n)) {
+      double t_present = now_ms();
+      if (mt_layer_picture_present(b)) {
+        if (g_win_stats) fprintf(stderr, "native: composite damage gpu rects=%d\n", n);
+        if (damage_profile_on()) {
+          fprintf(stderr, "native: dmgprof gpu rects=%d build=%.3f draw=%.3f present=%.3f total=%.3f\n",
+                  n, g_dmg_build_ms, g_dmg_draw_ms, now_ms() - t_present, now_ms() - t_patch);
+        }
+        return 1;
+      }
+    }
+  }
+  if (!mt_layer_picture_patch_begin(b, pw, ph)) {
     return 0; // the frame is dropped, and the next one is painted whole
   }
   // Each rectangle is rastered and patched on its own: the damaged list holds only the damaged
@@ -15095,6 +15545,7 @@ static int composite_damaged_into(CompBackend *b, int target, double scale, int 
   // rectangle. A frame that changes two boxes at opposite corners costs its two corners; taking
   // the box around every rectangle would raster the whole window for them.
   double raster_started = now_ms();
+  double raster_sum = 0;
   for (int i = 0; i < g_damage_count && i < 16; i++) {
     const double *r = g_damage_rects[i];
     int ax = (int)floor(r[0] * scale) - 1, ay = (int)floor(r[1] * scale) - 1;
@@ -15112,6 +15563,7 @@ static int composite_damaged_into(CompBackend *b, int target, double scale, int 
       continue;
     }
     double rect_ms = now_ms() - rect_started;
+    raster_sum += rect_ms;
     if (rgba != NULL) {
       if (g_patch_tex[i] < 0 || g_patch_w[i] != region.w || g_patch_h[i] != region.h) {
         if (g_patch_tex[i] >= 0) b->vt->tex_destroy(b, g_patch_tex[i]);
@@ -15134,7 +15586,12 @@ static int composite_damaged_into(CompBackend *b, int target, double scale, int 
     }
   }
   double raster_ms = now_ms() - raster_started;
+  double t_present = now_ms();
   b->vt->present(b);
+  if (damage_profile_on()) {
+    fprintf(stderr, "native: dmgprof cpu rects=%d raster=%.3f present=%.3f total=%.3f\n",
+            g_damage_count, raster_sum, now_ms() - t_present, now_ms() - raster_started);
+  }
   if (g_win_stats && g_damage_count == 0) {
     fprintf(stderr, "native: composite damage region=none rasterms=%g rects=0\n", raster_ms);
   }
