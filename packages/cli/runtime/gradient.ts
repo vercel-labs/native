@@ -298,30 +298,67 @@ function repeatStops(colors: number[], pos: number[], space: number, hue: number
 }
 
 /**
- * A stop list trimmed to the line's own span, 0..1. CSS keeps stop positions unclamped — a stop at
- * -50% starts the ramp before the box — so the colour the line starts (or ends) at is the mix the
- * stops either side of it give, and the stops outside the line are dropped from what the host
- * draws. A list with no stop left inside the line is one flat colour.
+ * The stop list as the host draws it: each segment sampled into a few straight steps, and the whole
+ * list trimmed to the line's own span, 0..1. CSS keeps stop positions unclamped — a stop at -50%
+ * starts the ramp before the box — so the colour the line starts (or ends) at is where the two
+ * stops either side of it are at that point, and the samples outside the line are dropped.
+ *
+ * A sample is blended from the two stops its segment lies between, never from another sample: an
+ * `in hsl longer hue` gradient picks the arc from the colours it is given, and a colour taken part
+ * way along the mix is closer to the far stop than the near one, so mixing it with that stop again
+ * would send the hue the long way round the wheel and paint the interior wrong.
  */
-function clipStops(colors: number[], pos: number[], space: number, hue: number): { colors: number[]; pos: number[] } {
+function sampledStops(colors: number[], pos: number[], pxLen: number, space: number, hue: number):
+  { colors: number[]; pos: number[] } {
   const n = pos.length;
   const outC: number[] = [];
   const outP: number[] = [];
-  if (pos[0] < 0) {
-    outC.push(colorAt(colors, pos, 0, space, hue));
+  // The stretch of line before the first stop is that stop's colour, however far past the start it
+  // sits; past the last stop the same holds for the last one (below).
+  if (pos[0] > 0) {
+    outC.push(colors[0]);
     outP.push(0);
   }
   for (let i = 0; i < n; i++) {
-    if (pos[i] < 0 || pos[i] > 1) continue;
-    outC.push(colors[i]);
-    outP.push(pos[i]);
+    if (pos[i] >= 0 && pos[i] <= 1) {
+      outC.push(colors[i]);
+      outP.push(pos[i]);
+    }
+    if (i + 1 >= n || outP.length >= MAX_STOPS - SEGMENT_STEPS) continue;
+    const c0 = colors[i], c1 = colors[i + 1], f0 = pos[i], f1 = pos[i + 1];
+    if (c0 === c1 || !(f1 > f0)) continue;
+    // Only the part of the segment the line shows is sampled, so a stop far outside the line costs
+    // it no samples: the segment keeps as many as it has device pixels inside.
+    const a = f0 > 0 ? f0 : 0, b = f1 < 1 ? f1 : 1;
+    if (!(b > a)) continue;
+    const t0 = (a - f0) / (f1 - f0), t1 = (b - f0) / (f1 - f0);
+    // A segment's own ends are stops of the list, already placed; an end the line cuts is a sample
+    // of its own, at the mix the two stops give there.
+    if (a > f0) {
+      outC.push(mix(c0, c1, t0, space, hue));
+      outP.push(a);
+    }
+    const segPx = (b - a) * pxLen;
+    let steps = segPx < SEGMENT_STEPS ? Math.max(2, Math.round(segPx)) : SEGMENT_STEPS;
+    steps = Math.min(steps, MAX_STOPS - outP.length);
+    for (let s = 1; s < steps; s++) {
+      outC.push(mix(c0, c1, t0 + ((t1 - t0) * s) / steps, space, hue));
+      outP.push(a + ((b - a) * s) / steps);
+    }
+    if (b < f1) {
+      outC.push(mix(c0, c1, t1, space, hue));
+      outP.push(b);
+    }
   }
-  if (pos[n - 1] > 1) {
+  // Every stop sat outside the line: the whole of it is one flat colour.
+  if (outP.length === 0) {
+    outC.push(colorAt(colors, pos, 0, space, hue));
+    outP.push(0);
+  }
+  if (outP[outP.length - 1] < 1) {
     outC.push(colorAt(colors, pos, 1, space, hue));
     outP.push(1);
   }
-  if (outP.length === 0) return { colors: [colors[n - 1], colors[n - 1]], pos: [0, 1] };
-  if (outP.length === 1) return { colors: [outC[0], outC[0]], pos: [0, 1] };
   return { colors: outC, pos: outP };
 }
 
@@ -392,46 +429,26 @@ function stopsText(g: Gradient, len: number, fontSize: number, basis: Basis, cur
   }
   if (g.repeat !== 0) {
     const tiled = repeatStops(colors, pos, g.space, g.hue);
-    for (let i = 0; i < tiled.colors.length; i++) colors[i] = tiled.colors[i];
-    colors.length = tiled.colors.length;
+    colors = tiled.colors;
     pos = tiled.pos;
-    n = colors.length;
-  } else {
-    // Positions past either end of the line are dropped here, the ends taking the colour the ramp
-    // shows there; a repeating pattern instead tiles from its first stop, so it keeps them.
-    const clipped = clipStops(colors, pos, g.space, g.hue);
-    colors = clipped.colors;
-    pos = clipped.pos;
-    n = colors.length;
   }
-  spreadEqual(pos);
+  // The stops as the host draws them: a repeating pattern's copy already lies inside the line, and
+  // a plain one has its stops trimmed to it here, the ends taking the colour the ramp shows there.
   // A segment needs only as many steps as it has device pixels to show them in: a repeating
   // pattern whose period is a few pixels has hundreds of short segments, and subdividing each of
   // them twelve times would spend the room the pattern's own stops need.
   const pxLen = len > 0 ? len * hostBackingScale() : 0;
+  const sampled = sampledStops(colors, pos, pxLen, g.space, g.hue);
+  colors = sampled.colors;
+  pos = sampled.pos;
+  spreadEqual(pos);
   let text = "";
-  let count = 0;
-  const add = (color: number, p: number): void => {
-    if (count > 0) text += ";";
+  for (let i = 0; i < pos.length; i++) {
+    if (i > 0) text += ";";
     // Seven decimals of a 0..1 fraction is well inside a device pixel for any sane box, and keeps
     // the hair a hard stop's equal positions are pulled apart by; scriptc has no toFixed, so the
     // rounding is done with arithmetic.
-    text += `${color},${Math.round(p * 10000000) / 10000000}`;
-    count++;
-  };
-  for (let i = 0; i < n; i++) {
-    add(colors[i], pos[i]);
-    if (i + 1 >= n || count >= MAX_STOPS - SEGMENT_STEPS) continue;
-    const c0 = colors[i], c1 = colors[i + 1];
-    const f0 = pos[i], f1 = pos[i + 1];
-    if (c0 === c1 || !(f1 > f0)) continue;
-    const segPx = (f1 - f0) * pxLen;
-    let steps = segPx < SEGMENT_STEPS ? Math.max(2, Math.round(segPx)) : SEGMENT_STEPS;
-    steps = Math.min(steps, MAX_STOPS - count);
-    for (let s = 1; s < steps; s++) {
-      const t = s / steps;
-      add(mix(c0, c1, t, g.space, g.hue), f0 + (f1 - f0) * t);
-    }
+    text += `${colors[i]},${Math.round(pos[i] * 10000000) / 10000000}`;
   }
   return text;
 }

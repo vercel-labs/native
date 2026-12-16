@@ -7,6 +7,9 @@
 //    ellipse's radii positive.
 //  - a corner keyword sizes an ellipse with the aspect ratio the matching side keyword would give
 //    it, not the box's own.
+//  - a stop outside the line still decides the arc a polar space takes: clipping the list to the
+//    line before it is sampled would leave the interior of an `in hsl longer hue` ramp on the wrong
+//    side of the wheel.
 //   npm test
 
 import { spawnSync } from "node:child_process";
@@ -77,6 +80,8 @@ function decodePng(path: string): Image {
 // #d: `farthest-corner` on a wide box from a centre that is not in the middle: the ellipse takes
 // the aspect ratio of `farthest-side` (350/50 = 7), so its radii are √2 times those.
 // #e: `closest-corner` from the same centre, sized from `closest-side` (50/50 = 1).
+// #f: the ramp of #a in `hsl longer hue`, whose arc runs red → green → blue: the stops outside the
+// line still shape the mix inside it, so the interior stays on that arc.
 const PAGE = `<!doctype html>
 <html><head><meta name="native-window" content="width=480, height=400"><style>
 body { margin: 0; background: #ffffff; }
@@ -91,8 +96,11 @@ div { position: absolute; left: 0; }
      background-image: radial-gradient(ellipse farthest-corner at 50px 50px, #ff0000, #0000ff); }
 #e { top: 310px; width: 400px; height: 100px;
      background-image: radial-gradient(ellipse closest-corner at 50px 50px, #ff0000, #0000ff); }
+#f { top: 170px; width: 100px; height: 20px;
+     background-image: linear-gradient(to right in hsl longer hue, #ff0000 -50%, #0000ff 150%); }
 </style></head><body>
 <div id="a"></div><div id="b"></div><div id="c"></div><div id="d"></div><div id="e"></div>
+<div id="f"></div>
 </body></html>`;
 
 // A pixel is close enough when each channel is within `tol`: the rasterizer samples a device pixel
@@ -139,6 +147,10 @@ check("closest-corner keeps its vertical radius", near(img, 0, 90, [59, 0, 196])
 check("farthest-corner takes the farthest-side aspect", near(img, 399, 250, [75, 0, 180]));
 // closest-side radii 50x50, so the corner ellipse is a circle of radius 50√2 = 70.71.
 check("farthest-corner's neighbour is a circle when the sides are square", near(img, 50, 315, [93, 0, 162]));
+// The same 200px span in `hsl longer hue`: a quarter of the way into the mix is hue 60, half is 120
+// (green) and three quarters is 180, so the line's ends and its middle all lie on that one arc.
+check("a longer hue arc runs unbroken through the line's ends", near(img, 50, 180, [0, 255, 0]));
+check("a longer hue arc keeps its quarter point", near(img, 25, 180, [128, 255, 0]));
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);
