@@ -257,6 +257,10 @@ export function domGlobalsModule(
   const cache = new Map<string, Module>();
   const from = new Map<string, Global>();
   for (const g of GLOBALS) {
+    // A name a browser's DOM declarations already give the program stays out of the generated
+    // module: declaring it again would be a duplicate identifier, and the page's scripts import
+    // its value from the runtime as they do for every other global.
+    if (g.browser) continue;
     const file = join(runtimeDir, g.file);
     for (const name of new Set([...g.values, ...g.types])) {
       if (declared(name)) continue;

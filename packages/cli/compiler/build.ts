@@ -4,7 +4,7 @@
 import { declNames, hoistableDecl, identifiersOf, importPath, inPlaceNames, isJs, scriptStatements, splitVar, topLevelDeclarations, windowAliases, setFeatureGlobalsFile, withDomImports, windowVarNames, implicitGlobals } from "./scripts.ts";
 import { withoutSdkWarnings } from "./build-output.ts";
 import { readFileSync, writeFileSync, copyFileSync, mkdirSync, mkdtempSync, existsSync, statSync, lstatSync, readdirSync, rmSync, unlinkSync, symlinkSync, readlinkSync, realpathSync, renameSync, linkSync } from "node:fs";
-import { dirname, join, relative, resolve, basename, extname, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, basename, extname, sep } from "node:path";
 import { spawn, spawnSync, type SpawnOptions } from "node:child_process";
 import { availableParallelism, tmpdir, totalmem } from "node:os";
 import { createRequire, registerHooks } from "node:module";
@@ -1296,6 +1296,13 @@ function typesSpecifier(fromDir: string, types: string): string {
 /** A URL a script hands fetch() as a string literal, whose file the build can find. */
 const FETCH_LITERAL = /\bfetch\s*\(\s*(["'])([^"'\n]+)\1/g;
 
+/** A literal source handed to the Audio constructor, or to a name an alias holds it in, through
+ *  any reference: a bare call, `new`, or a member of the window or of a global's alias. */
+function audioLiteralPattern(names: readonly string[]): RegExp {
+  const escaped = names.map((name) => name.replace(/[$]/g, "\\$&")).join("|");
+  return new RegExp(`(?<![\\w$])(?:new\\s+)?(?:${escaped})\\s*\\(\\s*(["'])([^"'\\n]+)\\1`, "g");
+}
+
 /** The path a page-relative URL names, with "." and ".." resolved and ".." stopping at the
  *  page's directory, as the runtime resolves a fetch URL (see runtime/fetch.ts). */
 function normalizeUrlPath(path: string): string {
@@ -1318,21 +1325,53 @@ function decodeUrlPath(path: string): string {
 }
 
 /**
- * Collects the files the app's scripts load and the build can see: a literal URL passed to
- * fetch(), and an import of a file that isn't a module (a JSON table, a binary). The runtime
- * resolves a fetch URL against the page's directory, so the build does too, whatever directory
- * the script sits in. A URL that names nothing is left alone: it fails at runtime as it did
- * before, which is how a page that expects a failed fetch keeps working.
+ * The file a URL names for the bundle, or null when it may not travel with the app: an empty or
+ * absolute URL, a path outside the page's directory, a dotfile, or a symlink that leaves the
+ * page. Only a file inside the app's own directory is bundled, as other asset references are.
  */
-function collectScriptAssets(appDir: string, bundle: AssetBundle,
+function bundleAssetTarget(appDir: string, url: string): string | null {
+  const clean = url.split(/[?#]/)[0];
+  if (clean === "" || clean.startsWith("//") || /^[a-z][a-z0-9+.-]*:/i.test(clean)) return null;
+  const path = normalizeUrlPath(decodeUrlPath(clean));
+  if (path === "" || path.split("/").some((part) => part.startsWith("."))) return null;
+  const target = join(appDir, path);
+  const rel = relative(appDir, target);
+  if (rel === "" || rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel)) return null;
+  let real: string;
+  let root: string;
+  try {
+    real = realpathSync(target);
+    root = realpathSync(appDir);
+  } catch {
+    return null;
+  }
+  if (real !== root && !real.startsWith(root + sep)) return null;
+  return existsSync(target) && statSync(target).isFile() ? target : null;
+}
+
+/**
+ * Collects the files the app's scripts load and the build can see: a literal URL passed to
+ * fetch() or to a recognised Audio construction, and an import of a file that isn't a module (a
+ * JSON table, a binary). The runtime resolves a fetch URL against the page's directory, so the
+ * build does too, whatever directory the script sits in. A program whose callee the scan can't
+ * follow still links the loader through the dynamic-global scan, but only a recognised source
+ * argument is a file: another call's literal (a selector, say) is not copied. A URL that names
+ * nothing is left alone: it fails at runtime as it did before, which is how a page that expects a
+ * failed fetch keeps working.
+ */
+export function collectScriptAssets(appDir: string, bundle: AssetBundle,
   sources: Iterable<{ path: string; text: string }> = appSources(appDir)): void {
-  for (const { path, text } of sources) {
-    for (const m of text.matchAll(FETCH_LITERAL)) {
-      const url = m[2];
-      const clean = url.split(/[?#]/)[0];
-      if (clean === "" || clean.startsWith("//") || /^[a-z][a-z0-9+.-]*:/i.test(clean)) continue;
-      const target = join(appDir, normalizeUrlPath(decodeUrlPath(clean)));
-      if (existsSync(target) && statSync(target).isFile()) bundle.add(target);
+  const list = [...sources];
+  // An alias declared in an app file can be used by an inline script or a handler, which a later
+  // call hands in on its own, so every app source contributes to the names.
+  const texts = [...list.map((s) => s.text), ...[...appSources(appDir)].map((s) => s.text)];
+  const audioLiteral = audioLiteralPattern(audioAliasNames(texts));
+  for (const { path, text } of list) {
+    for (const pattern of [FETCH_LITERAL, audioLiteral]) {
+      for (const m of text.matchAll(pattern)) {
+        const target = bundleAssetTarget(appDir, m[2]);
+        if (target !== null) bundle.add(target);
+      }
     }
     for (const m of text.matchAll(SPECIFIER)) {
       if (inComment(text, m.index ?? 0)) continue;
@@ -2817,6 +2856,64 @@ function globalAliasNames(texts: readonly string[]): string[] {
   return [...names].filter((name) => !(GLOBAL_OBJECTS as readonly string[]).includes(name));
 }
 
+/** Every identifier that can hold the Audio constructor: `Audio` itself, one assigned from it or
+ *  from a member of the window (`const A = Audio`, `const B = window.Audio`), an alias of an
+ *  alias, and one destructured from a global object (`const { Audio: C } = window`). An
+ *  initializer that names Audio in any way counts, so a form the scan can't follow still counts
+ *  as the constructor. */
+function audioAliasNames(texts: readonly string[]): string[] {
+  const names = new Set<string>(["Audio"]);
+  const holdsAudio = (text: string, i: number): boolean => {
+    // Fail closed on any mention of the constructor itself: `cond ? Audio : other`, `f(Audio)`.
+    const expression = text.slice(i, expressionEnd(text, i));
+    if (/(?<![\w$])Audio(?![\w$])/.test(expression)) return true;
+    // An alias used as the value itself, through parentheses and casts (`const B = A`), so a
+    // short variable name is not taken for an alias wherever it is mentioned.
+    let j = skipSpace(text, i);
+    while (text.charAt(j) === "(") j = skipSpace(text, j + 1);
+    const head = /^[A-Za-z_$][\w$]*/.exec(text.slice(j));
+    if (head === null || !names.has(head[0])) return false;
+    const ch = text.charAt(skipCasts(text, j + head[0].length));
+    return ch === "" || ch === ";" || ch === "," || ch === "\n" || ch === "\r" || ch === ")" || ch === "}";
+  };
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const text of texts) {
+      const declaration = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=\s*/g;
+      for (const match of text.matchAll(declaration)) {
+        if (names.has(match[1])) continue;
+        if (holdsAudio(text, match.index + match[0].length)) {
+          names.add(match[1]);
+          grew = true;
+        }
+      }
+      // A bare assignment (`A = Audio`) can put the constructor in a variable too.
+      const assignment = /(?<![.\w$:<>])([A-Za-z_$][\w$]*)\s*=(?![=>])\s*/g;
+      for (const match of text.matchAll(assignment)) {
+        if (names.has(match[1])) continue;
+        if (holdsAudio(text, match.index + match[0].length)) {
+          names.add(match[1]);
+          grew = true;
+        }
+      }
+      const destructuring = /\b(?:const|let|var)\s*\{([^}]*)\}\s*=/g;
+      for (const match of text.matchAll(destructuring)) {
+        for (const part of match[1].split(",")) {
+          const bits = part.trim().split(/\s*:\s*/);
+          if (bits[0] !== "Audio") continue;
+          const local = bits[1] ?? "Audio";
+          if (!names.has(local)) {
+            names.add(local);
+            grew = true;
+          }
+        }
+      }
+    }
+  }
+  return [...names];
+}
+
 /** A token of the escape scan. Comments are dropped; string, template and regular expression
  *  literals stay whole, so a `//` inside one is not a comment. */
 type EscapeToken = { kind: "id" | "number" | "string" | "template" | "regex" | "punct"; text: string; start: number; end: number };
@@ -3083,7 +3180,12 @@ function globalEscapes(text: string, names: readonly string[]): boolean {
  *  tell about links every network API, so code that works in Chrome — where the APIs are always
  *  present — never sees `undefined`. Exported for the test that builds one program of each shape. */
 export function programReachesGlobalsDynamically(srcDir: string): boolean {
-  const texts = programTexts(srcDir);
+  return textsReachGlobalsDynamically(programTexts(srcDir));
+}
+
+/** `programReachesGlobalsDynamically` for a program whose text is already in hand, as the asset
+ *  scan has it. */
+function textsReachGlobalsDynamically(texts: readonly string[]): boolean {
   const names = [...GLOBAL_OBJECTS, ...globalAliasNames(texts)];
   const escaped = names.map((name) => name.replace(/[$]/g, "\\$&")).join("|");
   const generated = /\b(?:eval|Function)\s*\(/;
@@ -3100,9 +3202,11 @@ export function programReachesGlobalsDynamically(srcDir: string): boolean {
   return false;
 }
 
-/** Whether a script creates an audio or video element, which loads its source through fetch (a
- *  bundled clip has no other reader) and so links the network APIs even when it names none. */
+/** Whether a program creates an audio or video element, or names the Audio constructor in any
+ *  form. Either way a source is loaded through the runtime fetch, which a bundled clip has no
+ *  other reader for, so the program links the network APIs even when it names none. */
 export function programCreatesMedia(srcDir: string): boolean {
+  const texts = programTexts(srcDir);
   const createsPatterns = [
     // A literal tag: document.createElement("video"), React.createElement("video").
     /\.createElement(?:NS)?\s*\([^)]*?["'`](?:audio|video)["'`]/,
@@ -3112,10 +3216,17 @@ export function programCreatesMedia(srcDir: string): boolean {
     /<(?:audio|video)(?=[\s/>])/,
     // A framework's own element call: jsx("video", …), h("audio", …), createElement("video", …).
     /\b(?:jsx|jsxs|jsxDEV|h|createElement)\s*\(\s*["'`](?:audio|video)["'`]/,
-    // The page's audio constructor.
-    /\bnew\s+Audio\s*\(/,
   ];
-  for (const text of programTexts(srcDir)) {
+  // The Audio constructor however a script names it: a bare call, `new`, a member of the window
+  // (`window.Audio`, `self.Audio`, `globalThis.Audio`), a member of a global's alias
+  // (`const root = window; root.Audio`), or a name an alias holds it in (`const A = Audio;
+  // new A()`). Any reference to the constructor counts too, since a program can hand it to a
+  // function that constructs it.
+  const escaped = audioAliasNames(texts).map((name) => name.replace(/[$]/g, "\\$&")).join("|");
+  const audioCall = new RegExp(`(?<![\\w$])(?:new\\s+)?(?:${escaped})\\s*\\(`);
+  const audioName = /(?<![\w$])Audio(?![\w$])/;
+  for (const text of texts) {
+    if (audioName.test(text) || audioCall.test(text)) return true;
     for (const creates of createsPatterns) if (creates.test(text)) return true;
   }
   return false;
@@ -3582,6 +3693,10 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
     // code that works in Chrome never sees `undefined`.
     `import "./canvas-features.ts";`,
     ...(allNetwork ? [`import ${JSON.stringify(importPath(buildDir, join(RUNTIME, "net-all.ts")))};`] : []),
+    // The page's window has Audio when a media element is there or the program could reach a
+    // global by name the scan can't see. A script's own `new Audio(...)` links this module by
+    // naming it, so the plain app that does neither links nothing here.
+    ...(allNetwork ? [`import ${JSON.stringify(importPath(buildDir, join(RUNTIME, "audio-ctor.ts")))};`] : []),
     `import "./boot.ts";`,
     ...entryImports,
     `import { document } from ${JSON.stringify(importPath(buildDir, join(RUNTIME, "dom.ts")))};`,
