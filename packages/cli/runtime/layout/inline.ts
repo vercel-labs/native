@@ -2,7 +2,7 @@
 
 import * as P from "../../shared/props.ts";
 import { settleNode } from "./incremental.ts";
-import { Node, HTMLInputElement, FRAG_TEXT, FRAG_EDGE, EMPTY_LINE, boxKids, langOf } from "../dom.ts";
+import { Node, HTMLInputElement, HTMLSelectElement, FRAG_TEXT, FRAG_EDGE, EMPTY_LINE, boxKids, langOf } from "../dom.ts";
 import { isFlexContainer, isGridContainer, isLanesContainer, lineHeightPx, fontKey, lastLineAlign, lineAlign, isRtl, strongDirection } from "../style.ts";
 import { hostAtomicBreakForbidden, hostLineBreakAt, hostLineBreakCount, hostRegisterLineBreaks } from "../host.ts";
 import { layoutBox } from "./box.ts";
@@ -1532,12 +1532,36 @@ export function inlineMinContent(el: Node, cbW: number, cbH: number = NaN, items
   return max;
 }
 
+/**
+ * The baseline a control draws its one line of text on, from the top of its border box: the
+ * field's line, centred in its content box, as the label it shows is painted there (CSS Inline 3
+ * 4.1). A text field's line is its whole content; a select's is the label of the option it shows.
+ */
+function controlTextBaseline(c: Node): number {
+  return c.contentY + (c.contentH - lineHeightPx(c)) / 2 + baselineOffset(c);
+}
+
 /** Baseline position of an atomic inline box, from the top of its margin box. */
 export function atomicBaseline(c: Node, cbW: number): number {
   // A box showing an older layout's outputs lays out for real before its content is read.
   if (c.lPending >= 0) settleNode(c);
   const mt = zeroIfNaN(len(c, P.P_MARGIN_TOP, cbW));
-  if (c instanceof HTMLInputElement) return mt + c.contentY + (c.contentH - lineHeightPx(c)) / 2 + baselineOffset(c);
+  const bottomEdge = mt + c.h + zeroIfNaN(len(c, P.P_MARGIN_BOTTOM, cbW));
+  // A single-line control stands on the baseline of the line it draws inside its own box: a text
+  // field, and a select, whose one label line is the whole of its content (CSS Inline 3 4.1).
+  if (c instanceof HTMLInputElement || (c instanceof HTMLSelectElement && !c.isListBox)) {
+    return mt + controlTextBaseline(c);
+  }
+  // A box that clips its overflow has no line to stand on, since the content it holds may reach
+  // past the box the line was laid out in, so its baseline is its bottom margin edge
+  // (CSS 2.1 10.8.1). Paint containment is not the overflow property and leaves the line's
+  // baseline alone. A flex or grid container keeps the baseline of its first line or row
+  // (CSS Flexbox 8.5, CSS Grid 10.1), and a button the baseline of the content it centres, which
+  // is its own whoever clips it.
+  if ((c.sv[P.P_OVERFLOW_X] !== P.OV_VISIBLE || c.sv[P.P_OVERFLOW_Y] !== P.OV_VISIBLE) &&
+    c.tagName !== "BUTTON" && !isFlexContainer(c) && !isGridContainer(c) && !isLanesContainer(c)) {
+    return bottomEdge;
+  }
   if (c.lines.length > 0) {
     const lh = lineHeightPx(c);
     const center = c.tagName === "BUTTON" ? Math.max(0, (c.contentH - c.lines.length * lh) / 2) : 0;
@@ -1549,7 +1573,9 @@ export function atomicBaseline(c: Node, cbW: number): number {
     const byFirst = isGridContainer(c) || isLanesContainer(c) || isFlexContainer(c);
     return mt + c.lineBaseline[byFirst ? 0 : c.lineBaseline.length - 1];
   }
-  return mt + c.h + zeroIfNaN(len(c, P.P_MARGIN_BOTTOM, cbW));
+  // No in-flow line box at all: the box has no baseline of its own either, and stands on its
+  // bottom margin edge (CSS 2.1 10.8.1).
+  return bottomEdge;
 }
 
 /**

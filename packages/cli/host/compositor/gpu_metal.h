@@ -40,6 +40,10 @@ int gpu_metal_draw_scene(GpuMetal *m, const GpuScene *scene, int target, int pw,
 /** Draw the next scene into this presenter stage texture (a void * to an id<MTLTexture>) instead
  *  of a drawable or a backend texture id: the picture the window presents without a copy. */
 void gpu_metal_set_stage_texture(GpuMetal *m, void *texture);
+/** Draws a built scene into the stage texture, keeping its picture and drawing only inside each
+ *  device-space rectangle: the patch of a damaged frame, without a CPU raster. */
+int gpu_metal_draw_scene_damaged(GpuMetal *m, const GpuScene *scene, const int *rects, int count,
+                                 int pw, int ph);
 /** Commits the frame; for a drawable target this presents it. */
 int gpu_metal_end_frame(GpuMetal *m);
 /** Releases the frame's ring slot after a draw that never committed (a failed allocation). */
@@ -54,10 +58,11 @@ uint64_t gpu_metal_frame_seq(GpuMetal *m);
 /** Whether the glyph pipelines built (text can run on the GPU). */
 int gpu_metal_glyphs_available(GpuMetal *m);
 
-/** Creates a glyph atlas page's texture on first use and copies `rect` from the atlas's page
- *  pixels. `color` picks the BGRA page set; the pixels are the page's own bytes. */
-int gpu_metal_atlas_upload(GpuMetal *m, int color, int page, int x, int y, int w, int h,
-                           const void *pixels, int stride);
+/** Creates a glyph atlas page's texture on first use, `pageW` by `pageH` (pages of one kind may
+ *  differ in size), and copies `rect` from the atlas's page pixels. `color` picks the BGRA page
+ *  set; the pixels are the page's own bytes. */
+int gpu_metal_atlas_upload(GpuMetal *m, int color, int page, int pageW, int pageH, int x, int y,
+                           int w, int h, const void *pixels, int stride);
 
 /** How many glyph atlas pages have been allocated, for the stats line. */
 int gpu_metal_atlas_pages(GpuMetal *m);

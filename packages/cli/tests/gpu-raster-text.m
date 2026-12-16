@@ -146,10 +146,13 @@ static void metal_upload_atlas(GpuAtlas *atlas) {
       size_t stride = 0;
       if (!gpu_atlas_take_upload(atlas, kind, page, &r, &pixels, &stride)) continue;
       if (g_atlas_tex[kind][page] == nil) {
+        // Pages of one kind may differ in size: the first mono page is smaller than later ones.
+        int pageW = 0, pageH = 0;
+        gpu_atlas_page_dims(atlas, kind, page, &pageW, &pageH);
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:
             (kind == GPU_ATLAS_COLOR ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatR8Unorm)
-            width:(NSUInteger)(kind == GPU_ATLAS_COLOR ? GPU_ATLAS_COLOR_PAGE_W : GPU_ATLAS_MONO_PAGE_W)
-            height:(NSUInteger)(kind == GPU_ATLAS_COLOR ? GPU_ATLAS_COLOR_PAGE_H : GPU_ATLAS_MONO_PAGE_H)
+            width:(NSUInteger)pageW
+            height:(NSUInteger)pageH
             mipmapped:NO];
         td.usage = MTLTextureUsageShaderRead;
         td.storageMode = MTLStorageModeShared;
@@ -160,6 +163,9 @@ static void metal_upload_atlas(GpuAtlas *atlas) {
                                  mipmapLevel:0
                                    withBytes:pixels + (size_t)r.y * stride + (size_t)r.x * (size_t)px
                                  bytesPerRow:stride];
+      // The pixels stay: this harness renders several frames from the same atlas page, and the
+      // host's drop-after-upload (gpu_atlas_uploaded) would leave the later frames only the
+      // glyphs packed since. The host path is what gpu-raster-text-page exercises.
     }
   }
 }

@@ -13,6 +13,7 @@
 
 #include <stdint.h>
 
+#include "gpu_device.h"
 #include "gpu_types.h"
 
 #ifdef __cplusplus
@@ -104,9 +105,15 @@ typedef struct {
   int draw_count;
 } GpuD3D12Scene;
 
+/** The Direct3D 12 rasterizer as the backend-neutral device the scene builder draws through
+ *  (compositor/gpu_device.h). The device borrows the process's one D3D12 device and frame ring. */
+GpuRasterDevice *gpu_d3d12_raster_device(void);
+
 /** Creates a BGRA8 sampled texture from premultiplied RGBA8 pixels, rows `stride` bytes apart,
  *  and returns its id (>= 0), or -1. Not inside a frame. */
 int gpu_d3d12_texture_create(int w, int h, const unsigned char *pixels, int stride);
+/** The same, from premultiplied BGRA8 pixels (WIC's PBGRA), copied without a channel swizzle. */
+int gpu_d3d12_texture_create_pbgra(int w, int h, const unsigned char *pixels, int stride);
 /** Releases a texture made by gpu_d3d12_texture_create. */
 void gpu_d3d12_texture_destroy(int id);
 
