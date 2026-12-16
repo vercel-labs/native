@@ -25,6 +25,13 @@ dialog { width: 40px; height: 40px; }
 .shadowx::before { content: "outer"; }
 .cont { container-type: size; width: 100px; height: 100px; }
 @container (min-width: 50px) { .cq::before { color: rgb(1, 2, 3); } }
+.selfcont { container-type: inline-size; width: 100px; height: 20px; }
+@container (min-width: 50px) { .selfcont::before { color: rgb(4, 5, 6); } }
+.selfcontgen { container-type: inline-size; width: 100px; height: 20px; }
+.selfcontgen::before { content: "s"; display: block; width: 10px; }
+@container (min-width: 50px) { .selfcontgen::before { color: rgb(7, 8, 9); } }
+.selfunit { container-type: inline-size; width: 100px; height: 20px; }
+.selfunit::before { width: 10cqw; }
 </style></head><body>
 <input id="field" placeholder="Name">
 <dialog id="sheet">modal</dialog>
@@ -85,6 +92,24 @@ cq.className = "cq";
 cont.appendChild(cq);
 // No rule gives the box content, so the read is what computes it.
 console.log("container ::before color=" + getComputedStyle(cq, "::before").getPropertyValue("color"));
+
+// The element that makes the box can be the container itself: the box is its child, so the
+// query asks the element, not only the elements around it. Both boxes no rule generates and
+// boxes the cascade makes answer the same way.
+const selfcont = document.createElement("div");
+selfcont.className = "selfcont";
+document.body.appendChild(selfcont);
+console.log("self container ::before color=" + getComputedStyle(selfcont, "::before").getPropertyValue("color"));
+const selfcontgen = document.createElement("div");
+selfcontgen.className = "selfcontgen";
+document.body.appendChild(selfcontgen);
+console.log("self container generated ::before color=" + getComputedStyle(selfcontgen, "::before").getPropertyValue("color"));
+
+// Container query units in a read box measure the same containers its query asks.
+const selfunit = document.createElement("div");
+selfunit.className = "selfunit";
+document.body.appendChild(selfunit);
+console.log("self container ::before width=" + getComputedStyle(selfunit, "::before").getPropertyValue("width"));
 
 // A runtime sheet that starts generating a box later: the box still gets the compiled rules that
 // style every generated box.
@@ -148,6 +173,9 @@ want("field ::placeholder color", "rgb(128, 128, 128)");
 want("sheet ::backdrop background", "rgb(0, 0, 0)");
 want("shadow ::before content", "normal");
 want("container ::before color", "rgb(1, 2, 3)");
+want("self container ::before color", "rgb(4, 5, 6)");
+want("self container generated ::before color", "rgb(7, 8, 9)");
+want("self container ::before width", "10px");
 want("runtime ::before content", `"R"`);
 want("runtime ::before box-sizing", "border-box");
 

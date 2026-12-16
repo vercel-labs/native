@@ -2685,6 +2685,10 @@ export function computePseudoStyle(el: Element, kind: number): Element | null {
   const rules = pseudoCandidateRules(el, kind);
   const box = newElementFor(P.PSEUDO_TAGS[kind], "", "", rules, 0, false) as Element;
   box.pseudoOrigin = el;
+  // The box stands where a generated box of the element would: inside it. It stays out of the
+  // element's kids, so the read adds no child to the page, but its place in the box tree is what
+  // container query units in its values measure (see cqLength).
+  box.parentNode = el;
   computeStyleCore(box, el);
   // The box never enters the tree, so nothing owns it after this read: drop the transition and
   // animation state computeStyleCore gave it, which otherwise outlives the read.
