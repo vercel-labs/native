@@ -28,6 +28,8 @@
 
 #include "gpu_types.h"
 #include "gpu_d3d12.h"
+#include "gpu_device.h"
+#include "gpu_scene.h"
 #include "shader_manifest_d3d12.h"
 
 // MinGW-w64's d3d12.h describes the COM methods that return a struct by value (the descriptor
@@ -1078,7 +1080,7 @@ static int make_root_signature(void) {
 /** Uploads premultiplied RGBA8 rows into a new BGRA8 texture and leaves it sampled. Runs on the
  *  copy list, which the caller has serialized against the frame queue. */
 static ID3D12Resource *upload_texture_resource(int w, int h, const unsigned char *pixels,
-                                               int stride) {
+                                               int stride, int rgba) {
   D3D12_HEAP_PROPERTIES heap;
   memset(&heap, 0, sizeof(heap));
   heap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -1133,10 +1135,10 @@ static ID3D12Resource *upload_texture_resource(int w, int h, const unsigned char
     const unsigned char *source = pixels + (size_t)y * (size_t)stride;
     unsigned char *destination = mapped + (size_t)y * row_pitch;
     for (int x = 0; x < w; x++) {
-      // Premultiplied RGBA to the BGRA the texture holds.
-      destination[x * 4 + 0] = source[x * 4 + 2];
+      // Premultiplied RGBA to the BGRA the texture holds (or BGRA straight through).
+      destination[x * 4 + 0] = source[x * 4 + (rgba ? 2 : 0)];
       destination[x * 4 + 1] = source[x * 4 + 1];
-      destination[x * 4 + 2] = source[x * 4 + 0];
+      destination[x * 4 + 2] = source[x * 4 + (rgba ? 0 : 2)];
       destination[x * 4 + 3] = source[x * 4 + 3];
     }
     memset(destination + (size_t)w * 4u, 0, row_pitch - (size_t)w * 4u);
@@ -1212,7 +1214,7 @@ static D3D12_GPU_DESCRIPTOR_HANDLE descriptor_gpu(UINT index) {
 
 static int make_white_texture(void) {
   static const unsigned char white[4] = {255, 255, 255, 255};
-  g_white_texture = upload_texture_resource(1, 1, white, 4);
+  g_white_texture = upload_texture_resource(1, 1, white, 4, 1);
   if (g_white_texture == NULL) return 0;
   D3D12_SHADER_RESOURCE_VIEW_DESC srv;
   memset(&srv, 0, sizeof(srv));
@@ -1401,7 +1403,7 @@ static int ensure_pipeline_state(void) {
   return 1;
 }
 
-int gpu_d3d12_texture_create(int w, int h, const unsigned char *pixels, int stride) {
+static int texture_create(int w, int h, const unsigned char *pixels, int stride, int rgba) {
   if (w <= 0 || h <= 0 || pixels == NULL || stride < w * 4) return -1;
   if (!gpu_d3d12_init() || g_in_frame) return -1;
   if (!ensure_pipeline_state()) return -1;
@@ -1421,7 +1423,7 @@ int gpu_d3d12_texture_create(int w, int h, const unsigned char *pixels, int stri
     pair = (int)g_pair_used++;
   }
   if (pair < 0) return -1;
-  ID3D12Resource *texture = upload_texture_resource(w, h, pixels, stride);
+  ID3D12Resource *texture = upload_texture_resource(w, h, pixels, stride, rgba);
   if (texture == NULL) {
     if (g_pair_free_count < GPU_D3D12_TEXTURE_PAIRS) g_pair_free[g_pair_free_count++] = (UINT)pair;
     return -1;
@@ -1441,6 +1443,14 @@ int gpu_d3d12_texture_create(int w, int h, const unsigned char *pixels, int stri
   slot->h = h;
   slot->used = 1;
   return id;
+}
+
+int gpu_d3d12_texture_create(int w, int h, const unsigned char *pixels, int stride) {
+  return texture_create(w, h, pixels, stride, 1);
+}
+
+int gpu_d3d12_texture_create_pbgra(int w, int h, const unsigned char *pixels, int stride) {
+  return texture_create(w, h, pixels, stride, 0);
 }
 
 void gpu_d3d12_texture_destroy(int id) {
@@ -1798,4 +1808,223 @@ int gpu_d3d12_recover(void) {
   if (!gpu_d3d12_init()) return 0;
   if (hwnd != NULL && w > 0 && h > 0) return gpu_d3d12_attach_hwnd(hwnd, w, h);
   return 1;
+}
+
+// --- The backend-neutral raster device ---------------------------------------------------------
+//
+// gpu_scene.c draws through compositor/gpu_device.h; this adapter is the Direct3D 12 side of it,
+// the same way gpu_metal_device() adapts the Metal rasterizer. The device borrows the process's
+// one D3D12 device and frame ring.
+
+static uint64_t g_dev_frame_seq;
+static int g_dev_target = -1;
+static int g_dev_in_frame;
+/** The frame stamp the fallback cache's LRU compares against; bumped by begin_frame. */
+static uint64_t g_fb_frame;
+
+static int d3d12_dev_begin_frame(void *impl) {
+  (void)impl;
+  if (!gpu_d3d12_ready() && !gpu_d3d12_init()) return 0;
+  g_dev_frame_seq++;
+  g_fb_frame++;
+  return 1;
+}
+
+static int d3d12_dev_draw_scene(void *impl, const GpuScene *scene, int target, int pw, int ph) {
+  (void)impl;
+  if (scene == NULL || !gpu_d3d12_begin(target, pw, ph)) return 0;
+  gpu_d3d12_clear(scene->background);
+  g_dev_target = target;
+  g_dev_in_frame = 1;
+  GpuD3D12Scene view;
+  memset(&view, 0, sizeof(view));
+  view.quads = scene->quads;
+  view.quad_count = scene->quad_count;
+  view.images = scene->images;
+  view.image_count = scene->image_count;
+  view.xforms = scene->transforms;
+  view.xform_count = scene->transform_count;
+  view.clips = scene->clips;
+  view.clip_count = scene->clip_count;
+  view.draws = (const GpuD3D12Draw *)scene->draws;
+  view.draw_count = scene->draw_count;
+  if (!gpu_d3d12_draw_scene(&view)) {
+    g_dev_in_frame = 0;
+    gpu_d3d12_end(0);
+    return 0;
+  }
+  return 1;
+}
+
+static int d3d12_dev_end_frame(void *impl) {
+  (void)impl;
+  if (!g_dev_in_frame) return 0;
+  g_dev_in_frame = 0;
+  return gpu_d3d12_end(g_dev_target < 0);
+}
+
+static void d3d12_dev_cancel_frame(void *impl) {
+  (void)impl;
+  if (!g_dev_in_frame) return;
+  g_dev_in_frame = 0;
+  gpu_d3d12_end(0);
+}
+
+static int d3d12_dev_readback(void *impl, int target, unsigned char *out, int stride) {
+  (void)impl;
+  return gpu_d3d12_readback(target, out, stride);
+}
+
+static uint64_t d3d12_dev_frame_seq(void *impl) {
+  (void)impl;
+  return g_dev_frame_seq;
+}
+
+static int d3d12_dev_glyphs_available(void *impl) {
+  (void)impl;
+  return 0;  // the D3D12 glyph pipelines arrive with the text stage; until then text falls back
+}
+
+static int d3d12_dev_atlas_upload(void *impl, int color, int page, int x, int y, int w, int h,
+                                  const void *pixels, int stride) {
+  (void)impl; (void)color; (void)page; (void)x; (void)y; (void)w; (void)h; (void)pixels;
+  (void)stride;
+  return 0;
+}
+
+static int d3d12_dev_atlas_pages(void *impl) {
+  (void)impl;
+  return 0;
+}
+
+/** The host rasters a chunk the GPU cannot lower and asks this cache to keep it. One entry per
+ *  span key; the LRU drops the least recently drawn span past the budget, and spans no frame has
+ *  touched for `D3D12_FALLBACK_IDLE_FRAMES` go first. */
+#define D3D12_FALLBACK_ENTRIES 512
+#define D3D12_FALLBACK_BUDGET_BYTES (64u * 1024u * 1024u)
+#define D3D12_FALLBACK_IDLE_FRAMES 60
+
+typedef struct {
+  uint64_t key;
+  int tex;
+  int x, y, w, h;
+  uint64_t touched;
+  size_t bytes;
+} GpuFallbackEntry;
+
+static GpuFallbackEntry g_fb_entries[D3D12_FALLBACK_ENTRIES];
+static size_t g_fb_bytes;
+
+static void d3d12_fb_drop(GpuFallbackEntry *entry) {
+  if (entry->tex >= 0) gpu_d3d12_texture_destroy(entry->tex);
+  g_fb_bytes -= entry->bytes;
+  memset(entry, 0, sizeof(*entry));
+  entry->tex = -1;
+}
+
+static void d3d12_dev_fallback_begin_frame(void *impl) {
+  (void)impl;
+  for (int i = 0; i < D3D12_FALLBACK_ENTRIES; i++) {
+    GpuFallbackEntry *entry = &g_fb_entries[i];
+    if (entry->tex >= 0 && g_fb_frame > entry->touched + D3D12_FALLBACK_IDLE_FRAMES) {
+      d3d12_fb_drop(entry);
+    }
+  }
+}
+
+static int d3d12_dev_fallback_lookup(void *impl, uint64_t key, int *x, int *y, int *w, int *h) {
+  (void)impl;
+  for (int i = 0; i < D3D12_FALLBACK_ENTRIES; i++) {
+    GpuFallbackEntry *entry = &g_fb_entries[i];
+    if (entry->tex < 0 || entry->key != key) continue;
+    entry->touched = g_fb_frame;
+    if (x != NULL) *x = entry->x;
+    if (y != NULL) *y = entry->y;
+    if (w != NULL) *w = entry->w;
+    if (h != NULL) *h = entry->h;
+    return entry->tex;
+  }
+  return -1;
+}
+
+static int d3d12_dev_fallback_texture(void *impl, uint64_t key, const unsigned char *rgba,
+                                      int w, int h, int x, int y) {
+  (void)impl;
+  if (rgba == NULL || w <= 0 || h <= 0) return -1;
+  size_t bytes = (size_t)w * (size_t)h * 4u;
+  if (bytes > D3D12_FALLBACK_BUDGET_BYTES / 4u) return -1;
+  int tex = gpu_d3d12_texture_create(w, h, rgba, w * 4);
+  if (tex < 0) return -1;
+  GpuFallbackEntry *slot = NULL;
+  // A free entry if there is one, and when the span would take the cache past its budget, the
+  // least recently drawn spans go first.
+  for (;;) {
+    slot = NULL;
+    for (int i = 0; i < D3D12_FALLBACK_ENTRIES; i++) {
+      if (g_fb_entries[i].tex < 0) { slot = &g_fb_entries[i]; break; }
+    }
+    if (slot != NULL && g_fb_bytes + bytes <= D3D12_FALLBACK_BUDGET_BYTES) break;
+    GpuFallbackEntry *oldest = NULL;
+    for (int i = 0; i < D3D12_FALLBACK_ENTRIES; i++) {
+      GpuFallbackEntry *entry = &g_fb_entries[i];
+      if (entry->tex < 0) continue;
+      if (oldest == NULL || entry->touched < oldest->touched) oldest = entry;
+    }
+    if (oldest == NULL) break;  // no room and nothing to evict: the span cannot be kept
+    d3d12_fb_drop(oldest);
+  }
+  if (slot == NULL) { gpu_d3d12_texture_destroy(tex); return -1; }
+  if (slot->tex >= 0) d3d12_fb_drop(slot);
+  slot->key = key;
+  slot->tex = tex;
+  slot->x = x;
+  slot->y = y;
+  slot->w = w;
+  slot->h = h;
+  slot->bytes = bytes;
+  slot->touched = g_fb_frame;
+  g_fb_bytes += bytes;
+  return tex;
+}
+
+static void d3d12_dev_fallback_end_frame(void *impl) {
+  (void)impl;
+}
+
+static void d3d12_dev_wait_texture(void *impl, int tex) {
+  (void)impl; (void)tex;
+  // The whole ring drains: a texture can be named by any in-flight frame, and the ring is three
+  // frames deep, so this costs one frame's latency and never lets the host rewrite a live one.
+  if (!gpu_d3d12_ready()) return;
+  for (int i = 0; i < D3D12_FRAME_SLOTS; i++) wait_for_fence(g_slots[i].fence_value);
+}
+
+static const GpuRasterDeviceOps kD3D12RasterDeviceOps = {
+  d3d12_dev_begin_frame,
+  d3d12_dev_draw_scene,
+  NULL, // set_stage_texture: the window presents the swap chain's back buffer directly
+  d3d12_dev_end_frame,
+  d3d12_dev_cancel_frame,
+  d3d12_dev_readback,
+  d3d12_dev_frame_seq,
+  d3d12_dev_glyphs_available,
+  d3d12_dev_atlas_upload,
+  d3d12_dev_atlas_pages,
+  d3d12_dev_fallback_begin_frame,
+  d3d12_dev_fallback_lookup,
+  d3d12_dev_fallback_texture,
+  d3d12_dev_fallback_end_frame,
+  d3d12_dev_wait_texture,
+};
+
+GpuRasterDevice *gpu_d3d12_raster_device(void) {
+  static GpuRasterDevice device;
+  static int started;
+  if (!started) {
+    device.ops = &kD3D12RasterDeviceOps;
+    device.impl = NULL;
+    for (int i = 0; i < D3D12_FALLBACK_ENTRIES; i++) g_fb_entries[i].tex = -1;
+    started = 1;
+  }
+  return &device;
 }

@@ -55,10 +55,11 @@ typedef struct {
   /** Whether the glyph pipelines built (text can run on the GPU). */
   int (*glyphs_available)(void *impl);
 
-  /** Creates a glyph atlas page's texture on first use and copies `rect` from the atlas's page
-   *  pixels. `color` picks the BGRA page set; the pixels are the page's own bytes. */
-  int (*atlas_upload)(void *impl, int color, int page, int x, int y, int w, int h,
-                      const void *pixels, int stride);
+  /** Creates a glyph atlas page's texture on first use, `pageW` by `pageH` (pages of one kind
+   *  may differ in size), and copies `rect` from the atlas's page pixels. `color` picks the BGRA
+   *  page set; the pixels are the page's own bytes. */
+  int (*atlas_upload)(void *impl, int color, int page, int pageW, int pageH, int x, int y,
+                      int w, int h, const void *pixels, int stride);
   /** How many glyph atlas pages have been allocated, for the stats line. */
   int (*atlas_pages)(void *impl);
 

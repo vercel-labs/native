@@ -22,6 +22,7 @@ import { elementFilter, elementBackdropFilter } from "./filters.ts";
 import { display, isReplaced, borderPx } from "./layout/box-model.ts";
 import { hostCompositorOn } from "./host.ts";
 import { isScrollContainer } from "./layout/flex.ts";
+import { noteUnknown } from "./retained.ts";
 
 /** Room around a box for antialiased edges and small overhangs; shadows and outlines add more. */
 const SLACK = 24;
@@ -394,6 +395,14 @@ function addScrollbarDamage(node: Node, rects: number[][]): void {
 }
 
 function damageFull(reason: string): void {
+  // A full paint whose changes the frame didn't name is a full repaint for a retained list too:
+  // it can't know which boxes moved. A full mark, a merge that covered too much, a composite
+  // overflow and the damage switch are boxes the DOM did name, or composited boxes whose ranges
+  // are never replayed; those keep their recorded ranges.
+  if (reason === "full-layout" || reason === "no-nodes" || reason === "disconnected" ||
+    reason === "no-bounds" || reason === "unprimed") {
+    noteUnknown();
+  }
   changedSet.clear();
   ancestorPath.clear();
   damage.full = true;
@@ -472,12 +481,11 @@ function mergeRects(input: number[][]): number[][] | null {
   }
   if (out.length === 0) { mergeReason = "empty"; return null; }
   if (out.length > MAX_RECTS) { mergeReason = "too-many:" + out.length; return null; }
-  let area = 0;
-  for (const r of out) area += r[2] * r[3];
-  if (area >= viewport.w * viewport.h * 0.6) {
-    mergeReason = "too-big:" + Math.round((area * 100) / (viewport.w * viewport.h));
-    return null;
-  }
+  // No area cutoff: the damaged list is clipped to these rectangles and walks past the boxes
+  // they miss, so it never records more than a full paint would, and for a document taller than
+  // the window it records far less. A full paint walks and records every offscreen box, which is
+  // what made a window-sized scroll damage — a scrollport, a fading bar — cost a second on a
+  // long list.
   mergeReason = "ok";
   return out;
 }

@@ -54,10 +54,11 @@ uint64_t gpu_metal_frame_seq(GpuMetal *m);
 /** Whether the glyph pipelines built (text can run on the GPU). */
 int gpu_metal_glyphs_available(GpuMetal *m);
 
-/** Creates a glyph atlas page's texture on first use and copies `rect` from the atlas's page
- *  pixels. `color` picks the BGRA page set; the pixels are the page's own bytes. */
-int gpu_metal_atlas_upload(GpuMetal *m, int color, int page, int x, int y, int w, int h,
-                           const void *pixels, int stride);
+/** Creates a glyph atlas page's texture on first use, `pageW` by `pageH` (pages of one kind may
+ *  differ in size), and copies `rect` from the atlas's page pixels. `color` picks the BGRA page
+ *  set; the pixels are the page's own bytes. */
+int gpu_metal_atlas_upload(GpuMetal *m, int color, int page, int pageW, int pageH, int x, int y,
+                           int w, int h, const void *pixels, int stride);
 
 /** How many glyph atlas pages have been allocated, for the stats line. */
 int gpu_metal_atlas_pages(GpuMetal *m);

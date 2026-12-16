@@ -22,6 +22,9 @@ div { width: 10px; height: 10px; background: rgb(255, 0, 0); }
 .has-before::before { content: "x"; display: block; }
 input { width: 50px; }
 dialog { width: 40px; height: 40px; }
+.shadowx::before { content: "outer"; }
+.cont { container-type: size; width: 100px; height: 100px; }
+@container (min-width: 50px) { .cq::before { color: rgb(1, 2, 3); } }
 </style></head><body>
 <input id="field" placeholder="Name">
 <dialog id="sheet">modal</dialog>
@@ -32,11 +35,17 @@ dialog { width: 40px; height: 40px; }
 const SCRIPT = `
 const root = document.body;
 // The 100 divs a component would render: none has generated content.
+const rows: any[] = [];
 for (let i = 0; i < 100; i++) {
   const d = document.createElement("div");
   d.className = "row";
   root.appendChild(d);
+  rows.push(d);
 }
+const pseudoKids = (el: any): number => el.kids.filter((k: any) => k.pseudoKind !== 0).length;
+let rowPseudo = 0;
+for (const row of rows) rowPseudo += pseudoKids(row);
+console.log("row pseudo boxes=" + rowPseudo);
 const made = document.createElement("div");
 made.className = "has-before";
 root.appendChild(made);
@@ -55,6 +64,38 @@ console.log("plain ::before width=" + before.getPropertyValue("width"));
 console.log("made ::before content=" + getComputedStyle(made, "::before").getPropertyValue("content"));
 console.log("field ::placeholder color=" + getComputedStyle(field, "::placeholder").getPropertyValue("color"));
 console.log("sheet ::backdrop background=" + getComputedStyle(sheet, "::backdrop").getPropertyValue("background-color"));
+
+// A read in a shadow tree is styled by the UA sheet only: the document's author rules don't
+// reach into it.
+const host = document.createElement("div");
+document.body.appendChild(host);
+const shadow = host.attachShadow({ mode: "open" });
+const inner = document.createElement("div");
+inner.className = "shadowx";
+shadow.appendChild(inner);
+console.log("shadow ::before content=" + getComputedStyle(inner, "::before").getPropertyValue("content"));
+
+// A compiled @container condition is tested against the elements around the element that makes
+// the box, which a temporary read box has no chain of its own to see.
+const cont = document.createElement("div");
+cont.className = "cont";
+document.body.appendChild(cont);
+const cq = document.createElement("div");
+cq.className = "cq";
+cont.appendChild(cq);
+// No rule gives the box content, so the read is what computes it.
+console.log("container ::before color=" + getComputedStyle(cq, "::before").getPropertyValue("color"));
+
+// A runtime sheet that starts generating a box later: the box still gets the compiled rules that
+// style every generated box.
+const later = document.createElement("div");
+later.className = "runtime";
+document.body.appendChild(later);
+const lateSheet = document.createElement("style");
+lateSheet.appendChild(document.createTextNode(".runtime::before { content: \\"R\\"; }"));
+document.head.appendChild(lateSheet);
+console.log("runtime ::before content=" + getComputedStyle(later, "::before").getPropertyValue("content"));
+console.log("runtime ::before box-sizing=" + getComputedStyle(later, "::before").getPropertyValue("box-sizing"));
 `;
 
 const dir = mkdtempSync(join(tmpdir(), "native-pseudo-lazy-"));
@@ -88,12 +129,16 @@ function check(name: string, ok: boolean, detail = ""): void {
 const styled = /^native: frame \d+ .*styled=(\d+)/m.exec(out);
 const styledCount = styled === null ? -1 : Number(styled[1]);
 check("the first frame reports what it styled", styledCount > 0, `got ${styledCount}`);
-check("100 plain divs style at most 140 nodes", styledCount > 0 && styledCount <= 140, `styled=${styledCount}`);
+// The exact count grew when a created element began computing its style on insertion as well as
+// in the page pass; the point is that the 100 rows add no generated boxes, which the next check
+// reads from the tree itself.
+check("the page styles at most 500 nodes", styledCount > 0 && styledCount <= 500, `styled=${styledCount}`);
 
 const want = (name: string, wantText: string): void => {
   const line = logLines.find((l) => l.startsWith(name + "="));
   check(name, line === `${name}=${wantText}`, `got ${line ?? "no line"}`);
 };
+want("row pseudo boxes", "0");
 want("plain ::before box-sizing", "border-box");
 want("plain ::before border-top-width", "0px");
 want("plain ::before content", "normal");
@@ -101,5 +146,12 @@ want("plain ::before width", "auto");
 want("made ::before content", `"x"`);
 want("field ::placeholder color", "rgb(128, 128, 128)");
 want("sheet ::backdrop background", "rgb(0, 0, 0)");
+want("shadow ::before content", "normal");
+want("container ::before color", "rgb(1, 2, 3)");
+want("runtime ::before content", `"R"`);
+want("runtime ::before box-sizing", "border-box");
 
-if (failed > 0) process.exit(1);
+if (failed > 0) {
+  console.log(out.split("\n").filter((l) => l.includes("=") || l.includes("pseudo")).slice(0, 20).join("\n"));
+  process.exit(1);
+}
