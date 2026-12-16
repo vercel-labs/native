@@ -10,7 +10,7 @@
 // translation, so the D3D12 scene must report draws > 0 and fallbacks == 0.
 //   node tests/gpu-d3d12-scene.ts
 
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { homedir, tmpdir } from "node:os";
@@ -242,6 +242,223 @@ ok("the flag-off path does not run the GPU rasterizer", !/gpu_raster:/.test(off.
     ok("the texture-table limit declined the frame",
        /an image texture failed, replaying the frame/.test(manyOn.stderr),
        manyOn.stderr.split("\n").filter((l) => l.includes("gpu_raster")).slice(-2).join(" | "));
+  }
+}
+
+// --- a chunk the scene cannot lower: text is rastered by the host and placed as a span ---
+// Windows has no glyph pipelines yet, so a text chunk declines. The fallback raster hook draws it
+// with Direct2D into a cached texture and the scene places it as an image; the frame stays on the
+// GPU instead of replaying whole, and the picture is the replay's.
+{
+  const textPage = join(root, "text");
+  mkdirSync(textPage, { recursive: true });
+  writeFileSync(join(textPage, "index.html"), `<!doctype html>
+<html><head><meta charset="utf-8">
+<meta name="native-window" content="width=240, height=120">
+<style>html, body { margin: 0; width: 240px; height: 120px; background: #ffffff; }
+span { position: absolute; font-family: sans-serif; }</style></head><body>
+<div style="position:absolute;left:0;top:0;width:240px;height:120px;background:#f8fafc"></div>
+<span style="left:12px;top:16px;font-size:18px;color:#0f172a">Fallback span text</span>
+<span style="left:12px;top:48px;font-size:14px;color:#b91c1c">second line, smaller</span>
+</body></html>`);
+  writeFileSync(join(textPage, "app.ts"), "");
+  const textExe = join(textPage, "app");
+  const textBuild = spawnSync(process.execPath, ["compiler/cli.ts", "build", textPage, "-o", textExe], {
+    encoding: "utf8", timeout: 1500000,
+  });
+  ok("the text page builds", textBuild.status === 0, ((textBuild.stdout ?? "") + (textBuild.stderr ?? "")).slice(-800));
+  if (textBuild.status === 0) {
+    const textOn = snapshot(textExe, "text-on", true);
+    const textReplay = snapshot(textExe, "text-replay", false, true);
+    ok("both text paths render the same size",
+       textReplay.image.w === textOn.image.w && textReplay.image.h === textOn.image.h,
+       `${textReplay.image.w}x${textReplay.image.h} vs ${textOn.image.w}x${textOn.image.h}`);
+    const d = compare(textReplay.image, textOn.image);
+    console.log(`# text span: ${d.differing}/${d.count} pixels differ, max ${d.max}/255, mean ${d.average.toFixed(3)}`);
+    ok("a text chunk is rastered by the host and stays on the GPU frame",
+       d.differing <= d.count / 200 && d.max <= 96 && d.average <= 0.5,
+       `${d.differing}/${d.count} pixels differ, max ${d.max}/255, mean ${d.average.toFixed(3)}`);
+    let spanDraws = 0, spanFallbacks = 0;
+    for (const m of textOn.stderr.matchAll(/gpu_raster: draws=(\d+) instances=(\d+) fallbacks=(\d+)/g)) {
+      spanDraws = Math.max(spanDraws, Number(m[1]));
+      spanFallbacks = Math.max(spanFallbacks, Number(m[3]));
+    }
+    ok("the text page was drawn on the GPU with a fallback span", spanDraws > 0 && spanFallbacks > 0,
+       `${spanDraws} draws, ${spanFallbacks} fallback spans`);
+    ok("the text page did not replay whole", !/the scene build declined/.test(textOn.stderr),
+       textOn.stderr.split("\n").filter((l) => l.includes("gpu_raster")).slice(-3).join(" | "));
+  }
+}
+
+// --- two overlapping chunks whose clips share a box and a radius but not their corners ---
+// The span key carries each clip's box and its largest radius; the corners it cuts are a per-corner
+// set beside it. Two chunks with the same commands, the same clip box and the same largest radius,
+// one rounded on all four corners and one square on top, are the same key without them: the later
+// chunk is handed the earlier one's raster and paints its corners.
+{
+  const cornersPage = join(root, "clip-corners");
+  mkdirSync(cornersPage, { recursive: true });
+  const card = `<span class="card" style="left:0;top:0">Corner text in a rounded clip</span>`;
+  writeFileSync(join(cornersPage, "index.html"), `<!doctype html>
+<html><head><meta charset="utf-8">
+<meta name="native-window" content="width=240, height=160">
+<style>html, body { margin: 0; width: 240px; height: 160px; background: #ffffff; }
+.clip { position: absolute; left: 32px; top: 48px; width: 96px; height: 72px; overflow: hidden; }
+.a { border-radius: 12px; }
+.b { border-radius: 12px 12px 0 0; }
+.card { position: absolute; width: 96px; height: 72px; background: #1d4ed8; color: #ffffff;
+        font-family: sans-serif; font-size: 11px; line-height: 14px; }</style></head><body>
+<div class="clip a">${card}</div>
+<div class="clip b">${card}</div>
+</body></html>`);
+  writeFileSync(join(cornersPage, "app.ts"), "");
+  const cornersExe = join(cornersPage, "app");
+  const cornersBuild = spawnSync(process.execPath, ["compiler/cli.ts", "build", cornersPage, "-o", cornersExe], {
+    encoding: "utf8", timeout: 1500000,
+  });
+  ok("the clip-corners page builds", cornersBuild.status === 0,
+     ((cornersBuild.stdout ?? "") + (cornersBuild.stderr ?? "")).slice(-800));
+  if (cornersBuild.status === 0) {
+    const cornersOn = snapshot(cornersExe, "clip-corners-on", true);
+    const cornersReplay = snapshot(cornersExe, "clip-corners-replay", false, true);
+    ok("both clip-corners paths render the same size",
+       cornersReplay.image.w === cornersOn.image.w && cornersReplay.image.h === cornersOn.image.h);
+    const d = compare(cornersReplay.image, cornersOn.image);
+    console.log(`# clip corners: ${d.differing}/${d.count} pixels differ, max ${d.max}/255, mean ${d.average.toFixed(3)}`);
+    ok("a clip's own corners decide its raster, not another clip's",
+       d.differing <= d.count / 200 && d.max <= 96 && d.average <= 0.5,
+       `${d.differing}/${d.count} pixels differ, max ${d.max}/255, mean ${d.average.toFixed(3)}`);
+    let cornerUploads = 0;
+    for (const m of cornersOn.stderr.matchAll(/gpu_raster: draws=(\d+) instances=(\d+) fallbacks=(\d+) fallback_uploads=(\d+)/g)) {
+      cornerUploads = Math.max(cornerUploads, Number(m[4]));
+    }
+    ok("each chunk's clip corners get their own span", cornerUploads >= 2,
+       `${cornerUploads} uploads`);
+  }
+}
+
+// --- scrolling a viewport-sized text chunk, frame after frame ---
+// The span clamps to the frame, so its region does not move when the scroller scrolls; the span
+// key must change with the translation or the next frame reuses the picture from before the
+// scroll. The app scrolls itself twice while its window runs; the fallback cache must upload a
+// new span after each.
+if (process.platform === "win32") {
+  const scrollPage = join(root, "scroll");
+  mkdirSync(scrollPage, { recursive: true });
+  let lines = "";
+  for (let i = 0; i < 12; i++) {
+    lines += `<span style="position:absolute;left:8px;top:${i * 40 + 8}px;font-size:16px;color:#0f172a">scrolled line ${i}</span>`;
+  }
+  writeFileSync(join(scrollPage, "index.html"), `<!doctype html>
+<html><head><meta charset="utf-8">
+<meta name="native-window" content="width=200, height=120">
+<style>html, body { margin: 0; width: 200px; height: 120px; background: #ffffff; }
+#s { position: absolute; left: 0; top: 0; width: 200px; height: 120px; overflow: hidden; }
+#c { position: absolute; left: 0; top: 0; width: 200px; height: 480px; background: #ffffff; }</style>
+</head><body><div id="s"><div id="c">${lines}</div></div></body></html>`);
+  writeFileSync(join(scrollPage, "app.ts"), `const s = document.getElementById("s") as HTMLElement;
+setTimeout(() => { s.scrollTop = 40; }, 150);
+setTimeout(() => { s.scrollTop = 90; }, 400);
+`);
+  const scrollExe = join(scrollPage, "app");
+  const scrollBuild = spawnSync(process.execPath, ["compiler/cli.ts", "build", scrollPage, "-o", scrollExe], {
+    encoding: "utf8", timeout: 1500000,
+  });
+  ok("the scroll page builds", scrollBuild.status === 0, ((scrollBuild.stdout ?? "") + (scrollBuild.stderr ?? "")).slice(-800));
+  if (scrollBuild.status === 0 && process.env.CI === undefined) {
+    const out = await new Promise<string>((resolve) => {
+      const child = spawn(scrollExe + ".exe", [], {
+        env: { ...process.env, NATIVE_GPU_RASTER: "1", NATIVE_GPU_RASTER_STATS: "1" },
+      });
+      let log = "";
+      child.stderr.on("data", (d) => { log += d; });
+      child.stdout.on("data", (d) => { log += d; });
+      setTimeout(() => {
+        child.kill();
+        setTimeout(() => resolve(log), 250);
+      }, 1500);
+    });
+    const frames = [...out.matchAll(/gpu_raster: draws=(\d+) instances=(\d+) fallbacks=(\d+) fallback_uploads=(\d+)/g)];
+    const last = frames[frames.length - 1];
+    console.log(`# scroll window: ${frames.length} GPU frames, last ${last === undefined ? "-" : last.slice(1).join("/")}`);
+    ok("a scrolled text chunk uploads a span per scroll step",
+       last !== undefined && Number(last[3]) > 0 && Number(last[4]) >= 2,
+       last === undefined ? "no GPU frame" : `fallbacks=${last[3]} uploads=${last[4]}`);
+  }
+}
+
+// --- two overlapping canvases whose scripts have drawn the same number of times ---
+// A canvas is a fallback span whose pixels no command in the list records, and the span key mixes
+// how often the canvas's own GL calls have drawn into it. Two canvases at the same device box with
+// the same count are otherwise the same key, and the second one is handed the first one's raster:
+// the top canvas then shows the bottom canvas's pixels.
+{
+  const canvasPage = join(root, "canvases");
+  mkdirSync(canvasPage, { recursive: true });
+  writeFileSync(join(canvasPage, "index.html"), `<!doctype html>
+<html><head><meta charset="utf-8">
+<meta name="native-window" content="width=240, height=160">
+<style>html, body { margin: 0; width: 240px; height: 160px; background: #ffffff; }
+.layer { position: absolute; left: 32px; top: 48px; width: 96px; height: 72px; overflow: hidden; }
+canvas { display: block; width: 96px; height: 72px; }</style></head><body>
+<div class="layer"><canvas id="a" width="96" height="72"></canvas></div>
+<div class="layer"><canvas id="b" width="96" height="72"></canvas></div>
+<script src="app.ts"></script>
+</body></html>`);
+  writeFileSync(join(canvasPage, "app.ts"), `function paint(id: string, r: number, g: number, b: number): WebGL2RenderingContext | null {
+  const el = document.getElementById(id) as HTMLCanvasElement;
+  const gl = el.getContext("webgl2") as WebGL2RenderingContext | null;
+  if (gl === null) console.log("probe webgl=null " + id);
+  else {
+    gl.clearColor(r, g, b, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.finish();
+  }
+  return gl;
+}
+const bottom = paint("a", 0.85, 0.15, 0.15);
+const top = paint("b", 0.15, 0.25, 0.85);
+console.log("probe canvases=" + (bottom !== null) + "," + (top !== null));
+`);
+  const canvasExe = join(canvasPage, "app");
+  const canvasBuild = spawnSync(process.execPath, ["compiler/cli.ts", "build", canvasPage, "-o", canvasExe], {
+    encoding: "utf8", timeout: 1500000,
+  });
+  ok("the canvases page builds", canvasBuild.status === 0, ((canvasBuild.stdout ?? "") + (canvasBuild.stderr ?? "")).slice(-800));
+  if (canvasBuild.status !== 0) {
+    // the rest of the file still reports
+  } else {
+    const canvasOn = snapshot(canvasExe, "canvases-on", true);
+    const canvasOff = snapshot(canvasExe, "canvases-off", false);
+    const box = { x: 32, y: 48, w: 96, h: 72 };
+    let worst = 0, differing = 0, sum = 0;
+    for (let y = box.y; y < box.y + box.h; y++) {
+      for (let x = box.x; x < box.x + box.w; x++) {
+        if (y >= canvasOn.image.h || x >= canvasOn.image.w || y >= canvasOff.image.h || x >= canvasOff.image.w) continue;
+        const i = (y * canvasOn.image.w + x) * 4;
+        const j = (y * canvasOff.image.w + x) * 4;
+        let pixel = 0;
+        for (let c = 0; c < 3; c++) {
+          const d = Math.abs(canvasOn.image.rgba[i + c] - canvasOff.image.rgba[j + c]);
+          sum += d;
+          if (d > pixel) pixel = d;
+        }
+        if (pixel > 0) differing++;
+        if (pixel > worst) worst = pixel;
+      }
+    }
+    const count = box.w * box.h;
+    console.log(`# canvases: ${differing}/${count} pixels differ, max ${worst}/255, mean ${(sum / (3 * count)).toFixed(3)}`);
+    ok("two overlapping canvases each draw their own pixels on the GPU",
+       differing === 0, `${differing}/${count} pixels differ, max ${worst}/255`);
+    let canvasFrames = 0, canvasUploads = 0;
+    for (const m of canvasOn.stderr.matchAll(/gpu_raster: draws=(\d+) instances=(\d+) fallbacks=(\d+) fallback_uploads=(\d+)/g)) {
+      canvasFrames++;
+      canvasUploads = Math.max(canvasUploads, Number(m[4]));
+    }
+    ok("the canvases were rastered into spans on the GPU",
+       canvasFrames > 0 && canvasUploads >= 1,
+       `${canvasFrames} GPU frames, ${canvasUploads} uploads`);
   }
 }
 
