@@ -10,7 +10,7 @@ import { dispatchLoad, messageDelivered, recordedExternalOpens, reportUncaughtEr
 import { now, setClock } from "../animation.ts";
 import { keyDown, keyUp } from "./keyboard.ts";
 import { compositionCancel, compositionEnd, compositionUpdate } from "../composition.ts";
-import { handleHostEvent, hostFrameTick, tick } from "./loop.ts";
+import { handleHostEvent, hostFrameTick, setStepping, tick } from "./loop.ts";
 import { config, frame, paintPage } from "./mount.ts";
 import { windowControlsOverlay } from "../window-controls.ts";
 import { applicationMenuItemIndex, chooseApplicationMenuItem, installApplicationMenu } from "../menus.ts";
@@ -397,6 +397,9 @@ async function runSteps(): Promise<void> {
   dispatchLoad();
   const steps = process.env.NATIVE_STEPS;
   if (steps === undefined) return;
+  // The steps own the frame clock from here: a host display frame that arrives while one runs
+  // delivers its events but does not draw a frame at the wall clock.
+  setStepping(true);
   for (const s of steps.split("|")) {
     const step = s.trim();
     // `wait <ms>` lets the run's own timers, network requests and promise work finish before the

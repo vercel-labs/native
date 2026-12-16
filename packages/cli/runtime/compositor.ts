@@ -68,6 +68,17 @@ export function pendingDamageRects(): number[][] | null {
   return out;
 }
 
+/**
+ * The damage a frame that cannot composite has to paint: the boxes its pending elements moved,
+ * and the scrollports a scroll moved, which have no pending element of their own — a scroll notes
+ * its scrollport in compositeDamage for the frame that presents it. Null when the composite
+ * damage can't be answered for, which asks for a full paint.
+ */
+export function fallbackDamageRects(pending: number[][]): number[][] | null {
+  if (!compositeDamage.valid) return null;
+  return compositeDamage.rects.length > 0 ? pending.concat(compositeDamage.rects) : pending;
+}
+
 /** The elements this frame's animation moved through the compositor, in frame order. */
 export function pendingElements(): Node[] {
   return pendingList;

@@ -87,20 +87,26 @@ function unitShards() {
   return shards.map((shard, at) => ({ shard: at + 1, tests: shard.tests.sort().join(" "), seconds: Math.round(shard.load) }));
 }
 
-/** Every directory the post-merge run covers, from the runner's own list: the default set plus
- *  the extended html areas, the same list `--set extended` runs. One source for the runner and
- *  the plan means the pages a shard is sized for are the pages it executes. */
-const WPT_DIRS = [...new Set([...DEFAULT_DIRS, ...EXTENDED_DIRS])].sort();
+/** Every directory the post-merge smoke run covers: the runner's default set, the same list a
+ *  bare `native wpt run` takes. The extended html areas are a whole-suite cost (their pages are
+ *  many and slow), so the smoke leaves them to the weekly full run rather than sampling them on
+ *  every merge. */
+const SMOKE_DIRS = [...new Set(DEFAULT_DIRS)].sort();
+
+/** Every directory the weekly full run covers: the default set plus the extended html areas, the
+ *  same list `--set extended` runs. One source for the runner and the plan means the pages a shard
+ *  is sized for are the pages it executes. */
+const FULL_DIRS = [...new Set([...DEFAULT_DIRS, ...EXTENDED_DIRS])].sort();
 
 /** Runnable pages per WPT directory, from the committed results. */
-function pagesByDir() {
+function pagesByDir(directories) {
   const counts = new Map();
   if (!existsSync(RESULTS)) return counts;
   const result = JSON.parse(readFileSync(RESULTS, "utf8"));
   for (const test of result.results ?? []) {
     if (test.status === "skip") continue;
     const path = String(test.path ?? "");
-    const dir = [...WPT_DIRS]
+    const dir = [...directories]
       .filter((candidate) => path === candidate || path.startsWith(`${candidate}/`))
       .sort((a, b) => b.length - a.length)[0];
     if (dir !== undefined) counts.set(dir, (counts.get(dir) ?? 0) + 1);
@@ -108,22 +114,24 @@ function pagesByDir() {
   return counts;
 }
 
-/** The WPT plan: the sample fraction, the pages it covers and the shard count. */
+/** The WPT plan: the directories the lane covers, the sample fraction, the pages it covers and the
+ *  shard count. */
 function wptPlan(full) {
-  const counts = pagesByDir();
-  const runnable = [...WPT_DIRS].reduce((sum, dir) => sum + Math.ceil((counts.get(dir) ?? 0) * RESULTS_TO_RUNNABLE), 0);
+  const dirs = full ? FULL_DIRS : SMOKE_DIRS;
+  const counts = pagesByDir(dirs);
+  const runnable = [...dirs].reduce((sum, dir) => sum + Math.ceil((counts.get(dir) ?? 0) * RESULTS_TO_RUNNABLE), 0);
   const smoke = full || runnable === 0
     ? ""
     : String(Math.min(0.2, Math.floor((SMOKE_PAGES / runnable) * 1000) / 1000));
   let pages = 0;
-  for (const dir of WPT_DIRS) {
+  for (const dir of dirs) {
     const run = Math.ceil((counts.get(dir) ?? 0) * RESULTS_TO_RUNNABLE);
     pages += smoke === "" ? run : Math.min(run, Math.max(MIN_PER_DIR, Math.ceil(run * Number(smoke))));
   }
   const target = Math.max(1, Math.floor((WPT_SHARD_SECONDS - WPT_SETUP_SECONDS) / WPT_PAGE_SECONDS));
   const perShard = Math.max(target, Math.ceil(pages / MAX_WPT_SHARDS));
   const shards = Math.max(1, Math.ceil(pages / perShard));
-  return { smoke, pages, shards, perShard, matrix: Array.from({ length: shards }, (_, at) => ({ shard: at + 1 })) };
+  return { dirs, smoke, pages, shards, perShard, matrix: Array.from({ length: shards }, (_, at) => ({ shard: at + 1 })) };
 }
 
 function main() {
@@ -142,9 +150,10 @@ function main() {
     wpt_shards: String(wpt.shards),
     wpt_matrix: JSON.stringify(wpt.matrix),
     wpt_pages: String(wpt.pages),
-    // Every directory the run covers: without the list the runner's compiled-in default set
-    // leaves the html suites out, even in the full run.
-    wpt_dirs: WPT_DIRS.join(" "),
+    // The directories the lane runs, spelled out for the runner: the smoke takes the default set,
+    // the full run the extended one, and either way the runner's compiled-in default cannot widen
+    // or narrow the lane behind the plan's back.
+    wpt_dirs: wpt.dirs.join(" "),
   };
   const output = value("--github-output");
   if (output !== undefined) {

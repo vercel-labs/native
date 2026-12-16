@@ -183,6 +183,19 @@ interface Page {
 
 const pageCache = new Map<string, Page | { reasons: string[] } | { error: string }>();
 
+/** How many compiled pages the cache keeps. A run visits every page in every selected directory
+ *  before it selects the slice it executes, and a compiled document is large: keeping one for
+ *  every page of an extended run holds several gigabytes and runs the process out of memory. The
+ *  run compiles the pages it selects again once it has selected them (see the enumeration in
+ *  `run`), so the cache exists only to spare repeated work on references shared between tests. */
+const PAGE_CACHE_SIZE = 256;
+
+/** A page's key, from everything that identifies its compilation. Stable across compilations, so
+ *  a page compiled during the enumeration and again for the run has one key for its snapshots. */
+function pageKey(cacheKey: string): string {
+  return "p" + createHash("sha256").update(cacheKey).digest("hex").slice(0, 20);
+}
+
 /** Compiles a page: with its scripts for a reftest (they are run, and may hold the snapshot back
  *  with `reftest-wait`), without them for a layout test, whose script is the testharness
  *  plumbing the runner does itself. */
@@ -206,11 +219,18 @@ function compilePage(path: string, withScripts: boolean, testharness: boolean = 
       reasons.push("script: not in checkout");
       result = { reasons };
     } else if (warnings.length > 0) result = { reasons: [...new Set(warnings.map(featureOf))] };
-    else result = { key: `p${pageCache.size}`, app, dir: dirname(path) };
+    else result = { key: pageKey(cacheKey), app, dir: dirname(path) };
   } catch (e) {
     result = { error: `compiler crash: ${(e as Error).message}` };
   }
   pageCache.set(cacheKey, result);
+  // A Map iterates in insertion order, so the first key is the oldest compile: dropping it keeps
+  // the cache bounded without having to track use. Evicted pages are compiled again when needed.
+  while (pageCache.size > PAGE_CACHE_SIZE) {
+    const oldest = pageCache.keys().next().value;
+    if (oldest === undefined) break;
+    pageCache.delete(oldest);
+  }
   return result;
 }
 
@@ -626,7 +646,7 @@ function ensureHost(): string[] {
 const MAX_REASON = 160;
 
 /** One scriptc diagnostic line for a page's script module, with its page key and error. */
-const SC_ERROR = /^(?:\S*\/)?s(p\d+)\.(?:ts|js):\d+:\d+ - error (SC\d+): (.*)$/;
+const SC_ERROR = /^(?:\S*\/)?s(p[0-9a-f]{20})\.(?:ts|js):\d+:\d+ - error (SC\d+): (.*)$/;
 
 /** The scriptc errors that belong to a page's scripts, keyed by page key, from a failed build. */
 function scriptErrors(text: string, known: Set<string>): Map<string, string> {
@@ -1322,7 +1342,17 @@ async function run(rawArgs: string[]): Promise<void> {
     process.exit(1);
   }
   const results: Result[] = [];
-  let runnable: { test: Test; page: Page; matchRefs: Page[]; mismatchRefs: Page[] }[] = [];
+  // A runnable test as the enumeration finds it: the key of its page and of each reference, with
+  // the reference paths, but not the compiled documents. The run selects a slice of these and
+  // compiles only that slice (below), so enumerating a whole directory set does not keep every
+  // compiled document alive at once.
+  interface Ready {
+    test: Test;
+    key: string;
+    matchRefs: { key: string; path: string }[];
+    mismatchRefs: { key: string; path: string }[];
+  }
+  let runnable: Ready[] = [];
   for (const f of files.sort()) {
     if (filter && !new RegExp(filter).test(relative(WPT, f))) continue;
     const c = classify(f);
@@ -1342,6 +1372,9 @@ async function run(rawArgs: string[]): Promise<void> {
     // references, so one of them with unsupported CSS doesn't sink a test whose other is fine.
     const matchRefs: Page[] = [];
     const mismatchRefs: Page[] = [];
+    // The same references as path and key, for the run's second compile of its selected pages.
+    const matchRefPaths: { key: string; path: string }[] = [];
+    const mismatchRefPaths: { key: string; path: string }[] = [];
     const refReasons: string[] = [];
     let refError = "";
     if (c.kind === "reftest") {
@@ -1352,7 +1385,10 @@ async function run(rawArgs: string[]): Promise<void> {
           break;
         }
         if ("reasons" in r) refReasons.push(...r.reasons);
-        else matchRefs.push(r);
+        else {
+          matchRefs.push(r);
+          matchRefPaths.push({ key: r.key, path: refPath });
+        }
       }
       if (refError === "") {
         for (const refPath of c.mismatchRefs ?? []) {
@@ -1362,7 +1398,10 @@ async function run(rawArgs: string[]): Promise<void> {
             break;
           }
           if ("reasons" in r) refReasons.push(...r.reasons);
-          else mismatchRefs.push(r);
+          else {
+            mismatchRefs.push(r);
+            mismatchRefPaths.push({ key: r.key, path: refPath });
+          }
         }
       }
     }
@@ -1385,8 +1424,12 @@ async function run(rawArgs: string[]): Promise<void> {
       results.push({ path: c.path, kind: c.kind, status: "skip", reason: sp });
       continue;
     }
-    runnable.push({ test: c, page: p, matchRefs, mismatchRefs });
+    runnable.push({ test: c, key: p.key, matchRefs: matchRefPaths, mismatchRefs: mismatchRefPaths });
   }
+  // Every page that could run has its verdict; the documents the enumeration compiled are not
+  // needed again until the run knows which pages it executes. Drop them, so a whole-suite
+  // enumeration holds only paths and verdicts, not one compiled document per page.
+  pageCache.clear();
 
   // A CI job runs one slice of the suite: a smoke sample of every selected directory, one shard of
   // the pages, or both. The sample and shards only reorder and cut the runnable list, so the pages
@@ -1410,17 +1453,34 @@ async function run(rawArgs: string[]): Promise<void> {
     }
   }
 
-  // Unique pages to render (references are shared between tests).
+  // Unique pages to render (references are shared between tests). Only the selected slice is
+  // compiled here: a shard of a full run is a fraction of the suite, and holding the whole suite's
+  // documents is what ran the enumeration out of memory.
+  const compiled = (path: string, withScripts: boolean, testharness: boolean, key: string): Page => {
+    const page = compilePage(path, withScripts, testharness);
+    // The page compiled and the enumeration saw the same thing, so its verdict still holds.
+    if ("error" in page || "reasons" in page || page.key !== key) {
+      throw new Error(`native wpt: ${path} changed between selection and compile: ${JSON.stringify(page).slice(0, 200)}`);
+    }
+    return page;
+  };
   const jobs = new Map<string, Job>();
   for (const r of runnable) {
-    const prev = jobs.get(r.page.key);
-    jobs.set(r.page.key, {
-      page: r.page,
+    const page = compiled(r.test.path, r.test.kind === "reftest" || r.test.kind === "testharness", r.test.kind === "testharness", r.key);
+    const prev = jobs.get(page.key);
+    jobs.set(page.key, {
+      page,
       layout: r.test.kind === "layout" || (prev?.layout ?? false),
       test: r.test.kind === "testharness" || (prev?.test ?? false),
     });
-    for (const ref of r.matchRefs) if (!jobs.has(ref.key)) jobs.set(ref.key, { page: ref, layout: false, test: false });
-    for (const ref of r.mismatchRefs) if (!jobs.has(ref.key)) jobs.set(ref.key, { page: ref, layout: false, test: false });
+    for (const ref of r.matchRefs) {
+      if (jobs.has(ref.key)) continue;
+      jobs.set(ref.key, { page: compiled(ref.path, true, false, ref.key), layout: false, test: false });
+    }
+    for (const ref of r.mismatchRefs) {
+      if (jobs.has(ref.key)) continue;
+      jobs.set(ref.key, { page: compiled(ref.path, true, false, ref.key), layout: false, test: false });
+    }
   }
   const outDir = join(WORK, "snapshots");
   rmSync(outDir, { recursive: true, force: true });
@@ -1437,12 +1497,12 @@ async function run(rawArgs: string[]): Promise<void> {
     // A page whose scripts scriptc refused has a verdict of its own (a skip), so it is ready too:
     // an interrupted run keeps it along with the pages that ran.
     const hasRun = (key: string): boolean => outputs.has(key) || scriptFailures.has(key);
-    const ready = hasRun(r.page.key) &&
+    const ready = hasRun(r.key) &&
       r.matchRefs.every((ref) => hasRun(ref.key)) && r.mismatchRefs.every((ref) => hasRun(ref.key));
     if (!ready && !final) continue;
     // A page whose scripts scriptc refused is a skip with the error; a script that throws while
     // running is an error, since what the page shows then isn't what it means to show.
-    const failed = scriptFailures.get(r.page.key);
+    const failed = scriptFailures.get(r.key);
     let refFailed: string | undefined;
     for (const ref of r.matchRefs) if (refFailed === undefined) refFailed = scriptFailures.get(ref.key);
     for (const ref of r.mismatchRefs) if (refFailed === undefined) refFailed = scriptFailures.get(ref.key);
@@ -1451,7 +1511,7 @@ async function run(rawArgs: string[]): Promise<void> {
       target.push({ path: r.test.path, kind: r.test.kind, status: "skip", reason: `${failed === undefined ? "reference script: " : "script: "}${msg}` });
       continue;
     }
-    const out = outputs.get(r.page.key) ?? "ERROR no output";
+    const out = outputs.get(r.key) ?? "ERROR no output";
     const refOuts = [...r.matchRefs, ...r.mismatchRefs].map((ref) => outputs.get(ref.key) ?? "ERROR no output");
     // A script module scriptc could not compile reports its SC error while the page runs: a
     // deferred construct throws where it runs, and on a host where the trap aborts the page is a
@@ -1511,10 +1571,10 @@ async function run(rawArgs: string[]): Promise<void> {
     } else {
       // The page passes when it matches any one of its match references and differs from every
       // one of its mismatch references; the closest reference names the difference otherwise.
-      const testRaw = join(outDir, `${r.page.key}.rgba`);
-      const cmpOf = (ref: Page, mismatch: boolean) => compareImages(testRaw, join(outDir, `${ref.key}.rgba`), r.test.fuzzy, mismatch);
-      const matches = r.matchRefs.map((ref) => cmpOf(ref, false));
-      const differs = r.mismatchRefs.map((ref) => cmpOf(ref, true));
+      const testRaw = join(outDir, `${r.key}.rgba`);
+      const cmpOf = (key: string, mismatch: boolean) => compareImages(testRaw, join(outDir, `${key}.rgba`), r.test.fuzzy, mismatch);
+      const matches = r.matchRefs.map((ref) => cmpOf(ref.key, false));
+      const differs = r.mismatchRefs.map((ref) => cmpOf(ref.key, true));
       const ok = (matches.length === 0 || matches.some((c) => c.pass)) && differs.every((c) => c.pass);
       const cmps = matches.concat(differs);
       const nearest = cmps.reduce((a, b) => (b.pixels < a.pixels ? b : a));

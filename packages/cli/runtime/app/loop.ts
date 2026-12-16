@@ -94,6 +94,13 @@ const blink = { last: 0 };
  * callbacks and the frame all run here, at the display's own period.
  */
 let hostFrameRunning = false;
+
+/** True while a headless run's steps drive the frame clock: the host's own display frame folds
+ *  into the steps' frames instead of running one at the wall clock, so a 16 ms step runs the same
+ *  frames on every host. */
+let stepping = false;
+export function setStepping(on: boolean): void { stepping = on; }
+
 export function hostFrameTick(): void {
   // A message this frame dispatches can reach the host's timer again; that tick folds into the
   // frame already running rather than nesting another one inside it.
@@ -108,6 +115,9 @@ export function hostFrameTick(): void {
       if (ev === EV_KEY || ev === EV_DOWN) blink.last = Date.now();
       ev = hostNextEvent();
     }
+    // A step owns the clock: a display frame the host pumps here while one runs only delivers
+    // the events above, and the step's own frames draw at the step's time.
+    if (stepping) return;
     const time = performance.now();
     setClock(time);
     runFrameCallbacks(time);

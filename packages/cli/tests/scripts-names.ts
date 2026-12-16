@@ -807,29 +807,39 @@ hoists("a leading byte order mark does not shift the scan",
   "\uFEFFfunction f() { \"use strict\"; strictOnly = 1; } after = 1;", ["after"]);
 
 // Every bracket is matched once, so a script scans in time linear in its length. Brackets nested
-// as deep as the script is long make a rescan from each bracket quadratic: four times the text
-// would take sixteen times as long, where one pass takes about four.
+// as deep as the script is long make a rescan from each bracket quadratic: twice the text would
+// take four times as long, where one pass takes about two.
+//
+// The property is the growth rate, not a wall time: a single small/large pair at this size sits at
+// the timer's noise floor, and one scheduling hiccup on a loaded runner turns a linear scan into a
+// "failure". Each sample here times two scans (well above the timer's resolution), the median of
+// three samples is taken, and the check reads the ratio from each size to twice it. A linear scan
+// sits near two, a quadratic one near four; one noisy sample cannot move the median past the bound.
 {
   const nested = (depth: number): string =>
     `deep = ${"[(".repeat(depth)}0${")]".repeat(depth)};\nafter = 1;\n`;
-  const time = (text: string): number => {
-    let best = Infinity;
-    for (let run = 0; run < 3; run++) {
+  const scan = (text: string): number => {
+    const samples: number[] = [];
+    for (let sample = 0; sample < 3; sample++) {
       const start = performance.now();
-      implicitGlobals(text, new Set<string>(), new Set<string>());
-      best = Math.min(best, performance.now() - start);
+      for (let run = 0; run < 2; run++) implicitGlobals(text, new Set<string>(), new Set<string>());
+      samples.push(performance.now() - start);
     }
-    return best;
+    samples.sort((a, b) => a - b);
+    return samples[1];
   };
-  const small = nested(5000);
-  const large = nested(20000);
-  time(small);
-  const smallMs = time(small);
-  const largeMs = time(large);
+  const depths = [5000, 10000, 20000, 40000];
+  const texts = depths.map(nested);
+  // Warm the parser and the JIT before the ratios are read.
+  implicitGlobals(texts[0], new Set<string>(), new Set<string>());
+  const ms = texts.map(scan);
+  const ratios = ms.slice(1).map((t, i) => t / Math.max(ms[i], 0.001));
+  const median = [...ratios].sort((a, b) => a - b)[Math.floor(ratios.length / 2)];
+  const large = texts[texts.length - 1];
   check("a deeply nested script's writes are found",
     JSON.stringify(globalsOf(large)) === '["after","deep"]', JSON.stringify(globalsOf(large)));
-  check("the scan grows linearly with deeply nested brackets", largeMs < Math.max(smallMs, 1) * 8,
-    `${smallMs.toFixed(1)} ms for ${small.length} bytes, ${largeMs.toFixed(1)} ms for ${large.length} bytes`);
+  check("the scan grows linearly with deeply nested brackets", median < 2.7,
+    `median x${median.toFixed(2)} per doubling (${ratios.map((r) => r.toFixed(2)).join(", ")}) at ${depths.join("/")} levels: ${ms.map((t) => t.toFixed(1)).join("/")} ms`);
 }
 
 console.log(failed === 0 ? "\nall passed" : `\n${failed} failed`);

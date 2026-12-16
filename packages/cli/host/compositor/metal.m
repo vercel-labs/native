@@ -680,6 +680,57 @@ int mt_tex_blur(CompBackend *backend, id<MTLTexture> src, id<MTLTexture> tmp, id
   return 1;
 }
 
+/**
+ * The same two passes on the caller's command buffer, so a filter group's layer is blurred inside
+ * the frame that renders it (mt_tex_blur commits its own buffer, which would let the composite
+ * draw run before the blur). The kernel is the blur pipeline's own, built on first use.
+ */
+int mt_tex_blur_cb(CompBackend *backend, id<MTLCommandBuffer> cb, id<MTLTexture> src,
+                   id<MTLTexture> tmp, id<MTLTexture> dst, double sigma, int taps) {
+  if (backend == NULL || cb == nil) return 0;
+  MtBackend *m = (__bridge MtBackend *)backend->impl;
+  if (m == nil || src == nil || tmp == nil || dst == nil) return 0;
+  id<MTLRenderPipelineState> pipeline = mt_pipeline_named(m, "blur");
+  if (pipeline == nil) return 0;
+  if (mt_blur_reach(sigma) > 128) return 0;
+  if (taps < 0) taps = 0;
+  if (taps > 128) taps = 128;
+  for (int pass = 0; pass < 2; pass++) {
+    id<MTLTexture> from = pass == 0 ? src : tmp;
+    id<MTLTexture> to = pass == 0 ? tmp : dst;
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = to;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+    if (enc == nil) return 0;
+    MTUniforms u;
+    memset(&u, 0, sizeof(u));
+    u.m[0] = 1.0f;
+    u.m[5] = 1.0f;
+    u.m[10] = 1.0f;
+    u.m[15] = 1.0f;
+    u.params[0] = 1.0f;
+    u.params[1] = (float)from.width;
+    u.params[2] = (float)from.height;
+    u.params[3] = (float)sigma;
+    u.view[0] = (float)to.width;
+    u.view[1] = (float)to.height;
+    u.tint[0] = u.tint[1] = u.tint[2] = u.tint[3] = 1.0f;
+    u.blur[0] = pass == 0 ? 0.0f : 1.0f;
+    u.blur[1] = (float)taps;
+    mt_blur_kernel(&u, sigma, taps);
+    [enc setRenderPipelineState:pipeline];
+    [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
+    [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+    [enc setFragmentTexture:from atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    [enc endEncoding];
+  }
+  return 1;
+}
+
 /** The texture set an in-place blur of `w` by `h` padded texels, downsampled by `f`, runs
  *  through: reused when the backend already holds one for this size and region, else made and
  *  zeroed here. Answers nil when a texture could not be made. */
