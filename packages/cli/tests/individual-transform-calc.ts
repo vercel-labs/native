@@ -146,6 +146,20 @@ const percent = parsed("scale", "calc(50%)").m;
 check("scale: calc(50%) halves both axes", percent !== null && near(percent[0], 0.5) && near(percent[5], 0.5),
   JSON.stringify(percent));
 
+// Each percentage is a factor of one on its own, so a calc() that divides or multiplies them works
+// them out as factors rather than as plain numbers divided once at the end: `calc(50% / 50%)` is
+// one, not 0.01, and `calc(50% * 200%)` is one, not 100.
+const divided = parsed("scale", "calc(50% / 50%)").m;
+check("scale: calc(50% / 50%) is one", divided !== null && near(divided[0], 1) && near(divided[5], 1),
+  JSON.stringify(divided));
+
+const multiplied = parsed("scale", "calc(50% * 200%)").m;
+check("scale: calc(50% * 200%) is one", multiplied !== null && near(multiplied[0], 1) && near(multiplied[5], 1),
+  JSON.stringify(multiplied));
+
+const [dividedText] = written("scale", "calc(50% / 50%)");
+check("scale: calc(50% / 50%) reads back as 1", dividedText === "1", JSON.stringify(dividedText));
+
 // A value that balances but still carries a separator the property doesn't take, or a second
 // function hidden behind a stray `)`, is refused whole: `translate: 10px) scale(2` must not become
 // a two-function list, and `translate(10px,, 20px)` has no argument between its commas.

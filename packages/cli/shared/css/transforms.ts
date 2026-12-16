@@ -73,8 +73,10 @@ function parseNumber(s: string): number | null {
 /**
  * A scale factor: a <number>, or the <percentage> that names the same factor of one, which is how
  * `scale: 50%` is `scale: 0.5` in the property (CSS Transforms 2 §5) and in the `scale()` function
- * (§12.1). A percentage is linear, so a calc() of them folds as one once its own `%` signs are
- * taken out; each of those has to be the one a number carries, or the text isn't a percentage.
+ * (§12.1). A percentage is linear but it is a factor of one on its own, so each one folds as
+ * `(50 / 100)` before the calc() is worked out: dividing the whole result by 100 would only be
+ * right when every percentage is added, and `calc(50% / 50%)` is 1, not 0.01. Each `%` has to be
+ * the one a number carries, or the text isn't a percentage.
  */
 function parseScale(s: string): number | null {
   const n = parseNumber(s);
@@ -85,8 +87,13 @@ function parseScale(s: string): number | null {
     if (i === 0 || !/[\d)]/.test(t[i - 1])) return null;
     if (i + 1 < t.length && !/[\s+\-*/)]/.test(t[i + 1])) return null;
   }
-  const pct = parseNumber(t.replace(/%/g, ""));
-  return pct === null ? null : pct / 100;
+  // A bare `50%` is the factor itself. Inside a calc() a sign directly in front of the number
+  // belongs to it, so `calc(-50%)` folds as `(-50 / 100)`, while a binary sign keeps its
+  // whitespace and stays outside the pair.
+  const bare = /^([-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?)%$/.exec(t);
+  if (bare !== null) return parseFloat(bare[1]) / 100;
+  const folded = t.replace(/([-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?)%/g, "($1 / 100)");
+  return folded.includes("%") ? null : parseNumber(folded);
 }
 
 /** The arguments of a function `name(...)`, or null when the text isn't that function. */
