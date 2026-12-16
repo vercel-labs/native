@@ -11700,6 +11700,30 @@ export function materializeText(node: Node): void {
   node.flat = null;
 }
 
+/**
+ * Gives an element whose content is one run of text the #text child a browser has, with the style
+ * that run lays out with: the text a selection point names has to draw like any other. A run
+ * materialize makes without this has no display at all (a text node's values start empty), so an
+ * inline box holding it collapses to nothing until some later pass happens to style it.
+ */
+export function materializeTextForRead(node: Node): void {
+  if (node.nodeType !== 1 || node.ownText === "" || hasRealChild(node)) return;
+  const el = node as Element;
+  materializeText(el);
+  const t = el.ownTextNode;
+  if (t === null) return;
+  // The point a read makes in this frame needs the characters now, whether or not a style pass
+  // follows; the run lays out with its own text from here.
+  t.layoutText = t.ownText;
+  if (!el.isConnected) return;
+  if (!isTablePart(el) && !textDataMovesStyle(el)) {
+    computeStyles(t, el);
+    invalidateLayout(el);
+    return;
+  }
+  invalidateStyle();
+}
+
 /** A text node. Its data is the text layout formats, so a change repaints the page. */
 /**
  * The boxes a node's children stand for. A shadow host's content is the shadow tree, and each
