@@ -2049,13 +2049,15 @@ function ruleApplies(el: Element, rule: number): boolean {
   const prefixes = rule < tables.ruleClassPrefixes.length ? tables.ruleClassPrefixes[rule] : undefined;
   if (prefixes !== undefined) for (const p of prefixes) if (!classPrefixFits(test, p)) return false;
   if (!ruleMediaHolds(rule)) return false;
-  // A rule inside @container applies while a matching ancestor container's size says so. The
-  // generated box of a pseudo-element asks about the containers around the element that makes it.
+  // A rule inside @container applies while a matching container around the element says so. The
+  // generated box of a pseudo-element sits inside the element that makes it, so that element is
+  // the innermost container the box's query searches.
   const container = rule < tables.ruleContainer.length ? tables.ruleContainer[rule] : "";
-  // A generated box's containers are the ones around the element that makes it; a temporary box
-  // a computed-style read built has no parent chain of its own.
-  const containerEl = el.pseudoKind !== P.PE_NONE && el.pseudoOrigin !== null ? el.pseudoOrigin : el;
-  if (container !== "" && !containerMatches(containerEl, container, tables.containerNames)) return false;
+  // A box that records its origin asks from that element itself; a temporary box a computed-style
+  // read built has no parent chain of its own to ask from.
+  const boxOrigin = el.pseudoKind !== P.PE_NONE ? el.pseudoOrigin : null;
+  const containerEl = boxOrigin !== null ? boxOrigin : el;
+  if (container !== "" && !containerMatches(containerEl, container, tables.containerNames, boxOrigin !== null)) return false;
   // A rule inside @scope applies only within its scope root, as seen from the element it styles.
   const scope = rule < tables.ruleScope.length ? tables.ruleScope[rule] : "";
   if (scope !== "" && !ruleInScope(test, scope)) return false;
@@ -4405,11 +4407,12 @@ function collectSheets(node: Node, out: ScopedSheet[], scope: any): void {
 
 /**
  * Whether the at-rules a runtime sheet rule sits inside let it apply: its @media condition, and a
- * @container one against `el`'s ancestors.
+ * @container one against `el`'s containers. `self` says the rule styles a box inside `el`, which
+ * makes `el` itself a container the box's query finds.
  */
-function runtimeRuleApplies(rule: SheetRule, el: Element): boolean {
+function runtimeRuleApplies(rule: SheetRule, el: Element, self: boolean): boolean {
   if (rule.media !== "" && !mediaMatches(rule.media)) return false;
-  if (rule.container !== "" && !containerMatches(el, rule.container, tables.containerNames)) return false;
+  if (rule.container !== "" && !containerMatches(el, rule.container, tables.containerNames, self)) return false;
   return true;
 }
 
@@ -4479,7 +4482,7 @@ function runtimeMatches(test: Element, pseudo: number): RuntimeMatch[] {
     const root = entry.scope;
     for (const rule of sheet.styleRules) {
       order++;
-      if (!runtimeRuleApplies(rule, test)) continue;
+      if (!runtimeRuleApplies(rule, test, pseudo !== P.PE_NONE)) continue;
       // A rule's declarations come from the rule, so the most specific of its matching
       // selectors is the one that orders it here.
       let spec = -1;
@@ -4658,7 +4661,11 @@ function prepareRuntimeBoxes(el: Element): void {
     const sheet = entry.sheet;
     if (sheet.disabledFlag) continue;
     for (const rule of sheet.styleRules) {
-      if (!runtimeRuleApplies(rule, el)) continue;
+      // A rule with a pseudo-element selector styles a box inside this element, so the element is
+      // a container that box's query finds.
+      let anyPseudo = false;
+      for (const sel of rule.selectors) if (sel.pseudo !== P.PE_NONE) anyPseudo = true;
+      if (!runtimeRuleApplies(rule, el, anyPseudo)) continue;
       for (const sel of rule.selectors) {
         if (!selectorFitsSheet(el, sel, entry.scope)) continue;
         states |= compoundStates(sel);
