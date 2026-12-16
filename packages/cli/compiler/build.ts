@@ -3613,18 +3613,6 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   // closed: a module that can't be read as text counts as using the features. The same decision
   // imports the installer before the page mounts and links the picker host code.
   const scanUsesPickers = (): boolean => {
-    const picker = /(\bfile\b|FileList|webkitdirectory|showPicker|pickFiles|pickSave|pickDirectory|showOpenFilePicker|showSaveFilePicker|showDirectoryPicker|FileSystem(File|Directory|WritableFile)?Handle|getAsFileSystemHandle|createWritable|\bdownload\b)/;
-    const reads = (file: string): boolean => {
-      try {
-        const text = readFileSync(file, "utf8");
-        // A module with a NUL isn't source this compiler could have read: treat it as a match
-        // rather than skipping it.
-        if (text.indexOf("\u0000") >= 0) return true;
-        return picker.test(text);
-      } catch {
-        return true;
-      }
-    };
     // A source's text, or null when it can't be read (the caller fails closed).
     const readsText = (file: string): string | null => {
       try {
@@ -3634,13 +3622,14 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
         return null;
       }
     };
-    // Follow the app's imports into the copied dependencies: a helper package that makes the
-    // file input is reachable from the app, while a dependency the app never imports is not.
-    const sources = new Map<string, string>();
-    for (const file of copied.appFiles) sources.set(file, file);
-    for (const [source] of copied.bySource) sources.set(source, source);
+    // Follow the app's imports through every module they reach: a helper package that makes the
+    // file input is reachable from the app, while a dependency the app never imports is not
+    // copied and so never visited. A package can hand the input on from another module (a
+    // re-export, or an import it exports again), so a dependency's own imports are followed too.
+    // Only copied sources are followed, so the walk stays inside what the app can run.
+    const sources = new Set<string>(copied.appFiles);
+    for (const [source] of copied.bySource) sources.add(source);
     const seen = new Set<string>();
-    const appFiles = new Set(copied.appFiles);
     const pending = [...copied.appFiles];
     while (pending.length > 0) {
       const file = pending.pop()!;
@@ -3649,9 +3638,6 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
       const text = readsText(file);
       if (text === null) return true;
       if (sourceUsesFileFeatures(text)) return true;
-      // The app's own modules are followed through; a dependency's entry is read, but its
-      // internals are not pulled in just because its package is imported.
-      if (!appFiles.has(file)) continue;
       for (const match of text.matchAll(SPECIFIER)) {
         const target = resolveSpecifier(match[2], file, appDir);
         if (target !== null && sources.has(target) && !seen.has(target)) pending.push(target);

@@ -236,6 +236,28 @@ const depExe = join(depDir, "app");
 const depBuild = spawnSync("node", ["compiler/cli.ts", "build", depDir, "-o", depExe], { encoding: "utf8" });
 if (depBuild.status !== 0) throw new Error(`dependency file-input build failed\n${depBuild.stderr}`);
 
+// The same, with the package's entry only re-exporting the module that makes the input: the scan
+// has to follow the package's own import to reach it.
+const barrelDir = mkdtempSync(join(tmpdir(), "native-file-barrel-"));
+const barrelPkg = join(barrelDir, "node_modules", "test-barrel-dep");
+mkdirSync(barrelPkg, { recursive: true });
+writeFileSync(join(barrelPkg, "package.json"), '{ "name": "test-barrel-dep", "version": "1.0.0", "type": "module", "main": "index.js" }\n');
+writeFileSync(join(barrelPkg, "index.js"), 'export { make } from "./make.js";\n');
+writeFileSync(join(barrelPkg, "make.js"),
+  'export function make() {\n' +
+  '  const input = document.createElement("input");\n' +
+  '  input.type = "file";\n' +
+  '  input.id = "barrel-input";\n' +
+  '  input.addEventListener("change", () => console.log("barrel change " + (input.files === null ? 0 : input.files.length)));\n' +
+  '  document.body.appendChild(input);\n' +
+  '}\n');
+writeFileSync(join(barrelDir, "index.html"),
+  '<!doctype html><html><body><button id="make-barrel">make</button><script type="module" src="./app.ts"></script></body></html>\n');
+writeFileSync(join(barrelDir, "app.ts"), 'import { make } from "test-barrel-dep";\nmake();\n');
+const barrelExe = join(barrelDir, "app");
+const barrelBuild = spawnSync("node", ["compiler/cli.ts", "build", barrelDir, "-o", barrelExe], { encoding: "utf8" });
+if (barrelBuild.status !== 0) throw new Error(`re-exported file-input build failed\n${barrelBuild.stderr}`);
+
 const fixtures = join(dir, "fixtures");
 
 same("a Content-Disposition name is used",
@@ -550,6 +572,13 @@ const depRun = pickerLines(runExe(depExe, "click #make | wait 100 | click #dep-i
 for (const line of depRun) console.log(`     got ${line}`);
 check("a dependency's file input opens the picker", depRun.join("\n").indexOf("dep change 1") >= 0,
   depRun.join("\n"));
+
+// A package whose entry re-exports the factory gets the installer too.
+const barrelRun = pickerLines(runExe(barrelExe, "click #make-barrel | wait 100 | click #barrel-input | wait 400",
+  { NATIVE_PICKER_FILES: alpha }));
+for (const line of barrelRun) console.log(`     got ${line}`);
+check("a re-exported file input opens the picker", barrelRun.join("\n").indexOf("barrel change 1") >= 0,
+  barrelRun.join("\n"));
 
 // ---------------------------------------------------------------------------
 // What the UA draws
