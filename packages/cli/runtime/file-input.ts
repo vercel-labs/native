@@ -29,12 +29,16 @@ const states = new WeakMap<any, FileState>();
 /** The ::file-selector-button carrier boxes, one per element the style pass made one for. */
 const pseudoBoxes = new WeakMap<any, any>();
 
-function pseudoBox(el: HTMLInputElement): any {
+// The style pass asks every element for this carrier, whatever the element is: a rule can name the
+// pseudo on any selector, and one that names no file field matches nothing. So these two take the
+// element the pass asks about, not only a file field (see feature-hooks.ts, which types the seam
+// this way).
+function pseudoBox(el: any): any {
   const box = pseudoBoxes.get(el);
   return box === undefined ? null : box;
 }
 
-function setPseudoBox(el: HTMLInputElement, box: any): void {
+function setPseudoBox(el: any, box: any): void {
   if (box === null) pseudoBoxes.delete(el);
   else pseudoBoxes.set(el, box);
 }

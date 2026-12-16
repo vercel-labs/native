@@ -702,6 +702,56 @@ export function vendorSources(appDir: string, srcOut: string): Map<string, strin
   return copySources(appDir, srcOut).bySource;
 }
 
+/**
+ * Whether a source the build can run uses a file feature, which is what makes the build import
+ * the installer and link the picker host code. Walks the specifiers the copy step rewrites — an
+ * import, and a dependency's CommonJS require() — from the app's own files, so a file input a
+ * package hands on through a require reaches the page the same way an imported one does. A source
+ * that can't be read as text counts as using the features, and only copied sources are followed,
+ * so the walk fails closed and stays inside what the app can run.
+ */
+export function copiesUsePickers(appFiles: readonly string[], copies: Map<string, string>, appDir: string): boolean {
+  // A source's text, or null when it can't be read (the caller fails closed).
+  const readsText = (file: string): string | null => {
+    try {
+      const text = readFileSync(file, "utf8");
+      return text.indexOf("\u0000") >= 0 ? null : text;
+    } catch {
+      return null;
+    }
+  };
+  // A helper package that makes the file input is reachable from the app, while a dependency the
+  // app never reaches is not copied and so never visited. A package can hand the input on from
+  // another module (a re-export, an import it exports again, or a require), so a dependency's own
+  // specifiers are followed too.
+  const sources = new Set<string>(appFiles);
+  for (const [source] of copies) sources.add(source);
+  const seen = new Set<string>();
+  const pending = [...appFiles];
+  while (pending.length > 0) {
+    const file = pending.pop()!;
+    if (seen.has(file)) continue;
+    seen.add(file);
+    const text = readsText(file);
+    if (text === null) return true;
+    if (sourceUsesFileFeatures(text)) return true;
+    const reached: string[] = [];
+    for (const match of text.matchAll(SPECIFIER)) {
+      const target = resolveSpecifier(match[2], file, appDir);
+      if (target !== null) reached.push(target);
+    }
+    for (const match of text.matchAll(REQUIRED)) {
+      if (inComment(text, match.index ?? 0)) continue;
+      const target = resolveRequired(match[2], file, appDir);
+      if (target !== null) reached.push(target);
+    }
+    for (const target of reached) {
+      if (sources.has(target) && !seen.has(target)) pending.push(target);
+    }
+  }
+  return false;
+}
+
 /** The vendored project a build analyzes, without compiling it: the app's sources copied and
  *  the JSX runtime wired to the build's own module, exactly as a build writes them before it
  *  compiles. `native dev`'s coverage check reads this program, so its findings are the build's. */
@@ -3609,43 +3659,11 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   }
 
   // The picker scan in compileApp sees the page's own scripts; a file input, a download link or a
-  // picker can also live in a module the page imports. Scan the whole module graph here, failing
-  // closed: a module that can't be read as text counts as using the features. The same decision
-  // imports the installer before the page mounts and links the picker host code.
-  const scanUsesPickers = (): boolean => {
-    // A source's text, or null when it can't be read (the caller fails closed).
-    const readsText = (file: string): string | null => {
-      try {
-        const text = readFileSync(file, "utf8");
-        return text.indexOf("\u0000") >= 0 ? null : text;
-      } catch {
-        return null;
-      }
-    };
-    // Follow the app's imports through every module they reach: a helper package that makes the
-    // file input is reachable from the app, while a dependency the app never imports is not
-    // copied and so never visited. A package can hand the input on from another module (a
-    // re-export, or an import it exports again), so a dependency's own imports are followed too.
-    // Only copied sources are followed, so the walk stays inside what the app can run.
-    const sources = new Set<string>(copied.appFiles);
-    for (const [source] of copied.bySource) sources.add(source);
-    const seen = new Set<string>();
-    const pending = [...copied.appFiles];
-    while (pending.length > 0) {
-      const file = pending.pop()!;
-      if (seen.has(file)) continue;
-      seen.add(file);
-      const text = readsText(file);
-      if (text === null) return true;
-      if (sourceUsesFileFeatures(text)) return true;
-      for (const match of text.matchAll(SPECIFIER)) {
-        const target = resolveSpecifier(match[2], file, appDir);
-        if (target !== null && sources.has(target) && !seen.has(target)) pending.push(target);
-      }
-    }
-    return false;
-  };
-  const needsPickers = app.usesPickers || scanUsesPickers();
+  // picker can also live in a module the page imports or a dependency requires. Scan the whole
+  // module graph here, failing closed: a module that can't be read as text counts as using the
+  // features. The same decision imports the installer before the page mounts and links the picker
+  // host code.
+  const needsPickers = app.usesPickers || copiesUsePickers(copied.appFiles, copied.bySource, appDir);
 
   // A build that cannot reach a canvas compiles neither context
   // implementation: the generated feature surface installs only the ones the
