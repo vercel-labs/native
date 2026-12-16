@@ -47,6 +47,8 @@ XCB_FN(xcb_xkb_get_state_reply);
 XCB_FN(xcb_xkb_select_events);
 XCB_FN(xcb_setup_roots_iterator);
 XCB_FN(xcb_get_property_value);
+XCB_FN(xcb_get_image);
+XCB_FN(xcb_get_image_reply);
 XCB_FN(xcb_get_property_value_length);
 #undef XCB_FN
 
@@ -84,6 +86,8 @@ int linux_xcb_loaded(void) {
   LOAD(xcb_discard_reply);
   LOAD(xcb_setup_roots_iterator);
   LOAD(xcb_get_property_value);
+  LOAD(xcb_get_image);
+  LOAD(xcb_get_image_reply);
   LOAD(xcb_get_property_value_length);
 #undef LOAD
   if (g_randr != NULL) {
@@ -226,6 +230,20 @@ xcb_screen_iterator_t xcb_setup_roots_iterator(const xcb_setup_t *R) {
   xcb_screen_iterator_t empty;
   memset(&empty, 0, sizeof(empty));
   return linux_xcb_loaded() ? p_xcb_setup_roots_iterator(R) : empty;
+}
+xcb_get_image_cookie_t xcb_get_image(xcb_connection_t *c, uint8_t format, xcb_drawable_t drawable,
+                                    int16_t x, int16_t y, uint16_t width, uint16_t height,
+                                    uint32_t plane_mask) {
+  xcb_get_image_cookie_t cookie = {0};
+  return linux_xcb_loaded() && p_xcb_get_image != NULL
+             ? p_xcb_get_image(c, format, drawable, x, y, width, height, plane_mask)
+             : cookie;
+}
+xcb_get_image_reply_t *xcb_get_image_reply(xcb_connection_t *c, xcb_get_image_cookie_t cookie,
+                                           xcb_generic_error_t **e) {
+  return linux_xcb_loaded() && p_xcb_get_image_reply != NULL
+             ? p_xcb_get_image_reply(c, cookie, e)
+             : NULL;
 }
 void *xcb_get_property_value(const xcb_get_property_reply_t *R) {
   return linux_xcb_loaded() ? p_xcb_get_property_value(R) : NULL;

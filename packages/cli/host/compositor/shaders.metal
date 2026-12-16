@@ -5,6 +5,7 @@
 #include <metal_stdlib>
 using namespace metal;
 #include "gpu_types.h"
+#include "gpu_media_flags.h"
 
 struct Uniforms {
   float4x4 m;
@@ -68,17 +69,22 @@ fragment float4 quad_mask_fragment(VOut in [[stage_in]], texture2d<float> conten
 fragment float4 blur_fragment(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]],
                               constant Uniforms &u [[buffer(0)]]) {
   constexpr sampler lin(coord::normalized, filter::linear, address::clamp_to_edge);
-  float2 texel = float2(1.0f / max(u.params.y, 1.0f), 1.0f / max(u.params.z, 1.0f));
+  // `params.y/z` is the region the quad covers and `blur.z/w` the texture it samples: a pass over
+  // a pooled scratch texture larger than the group covers only the group's top-left extent, so
+  // its uv is that extent over the texture's own size. Both are equal for a whole-texture pass.
+  float2 srcSize = float2(max(u.blur.z, 1.0f), max(u.blur.w, 1.0f));
+  float2 uv = in.uv * float2(u.params.y / srcSize.x, u.params.z / srcSize.y);
+  float2 texel = float2(1.0f / srcSize.x, 1.0f / srcSize.y);
   float2 dir = float2(1.0f - u.blur.x, u.blur.x);
   int taps = (int)u.blur.y;
-  if (taps < 1) return tex.sample(lin, in.uv);
+  if (taps < 1) return tex.sample(lin, uv);
   // The kernel is symmetric and comes from the host: one fetch per tap either side, weighted.
-  float4 sum = tex.sample(lin, in.uv) * u.w[0];
+  float4 sum = tex.sample(lin, uv) * u.w[0];
   float wsum = u.w[0];
   for (int i = 1; i <= taps; i++) {
     float w = u.w[i];
-    sum += tex.sample(lin, in.uv + dir * texel * float(i)) * w;
-    sum += tex.sample(lin, in.uv - dir * texel * float(i)) * w;
+    sum += tex.sample(lin, uv + dir * texel * float(i)) * w;
+    sum += tex.sample(lin, uv - dir * texel * float(i)) * w;
     wsum += 2.0f * w;
   }
   return sum / wsum;
@@ -725,12 +731,21 @@ fragment float4 ui_image_fragment(UiImageOut in [[stage_in]],
     float2 tw = float2((float)tex.get_width(), (float)tex.get_height());
     float2 rel = (in.pos.xy - in.rect_dev.xy) / max(in.rect_dev.zw, float2(1e-6f));
     float2 coord = rel * (in.src_uv.zw - in.src_uv.xy) * tw + in.src_uv.xy * tw;
-    if ((in.flags & GPU_IMAGE_FLIP_Y) != 0u) coord.y = tw.y - coord.y;
+    // Mirror inside the source rectangle, not around the whole texture: a sliced chunk (a border
+    // image's part) must keep its slice when a 180-degree turn reverses it.
+    if ((in.flags & GPU_IMAGE_FLIP_X) != 0u) {
+      coord.x = (in.src_uv.x + in.src_uv.z) * tw.x - coord.x;
+    }
+    if ((in.flags & GPU_IMAGE_FLIP_Y) != 0u) {
+      coord.y = (in.src_uv.y + in.src_uv.w) * tw.y - coord.y;
+    }
     coord = clamp(coord, in.uv_clamp.xy * tw, in.uv_clamp.zw * tw);
     uint2 t = uint2(clamp(floor(coord), float2(0.0f), tw - 1.0f));
     c = tex.read(t, 0);
   } else {
-    if ((in.flags & GPU_IMAGE_FLIP_Y) != 0u) uv.y = 1.0f - uv.y;
+    // Mirror inside the source rectangle (the whole texture when the src_uv covers it).
+    if ((in.flags & GPU_IMAGE_FLIP_X) != 0u) uv.x = in.src_uv.x + in.src_uv.z - uv.x;
+    if ((in.flags & GPU_IMAGE_FLIP_Y) != 0u) uv.y = in.src_uv.y + in.src_uv.w - uv.y;
     uv = clamp(uv, in.uv_clamp.xy, in.uv_clamp.zw);
     c = (in.flags & GPU_IMAGE_LINEAR) != 0u ? tex.sample(linear_s, uv) : tex.sample(nearest_s, uv);
   }
