@@ -281,20 +281,116 @@ int main(void) {
   ok = read_pixel(dev, 32, 24, 8, 6, &px);
   check("the reused picture still paints", ok && px.g == 200 && px.r == 0);
 
-  // A box shadow is a primitive this encoder does not draw yet: the frame must replay rather than
-  // paint a partial picture.
+  // A batch kind the encoder does not draw (a gradient) makes the frame answer "replay" before
+  // any pass starts, so the host paints it whole.
   g_cmd_count = 1;
   memset(g_cmds, 0, sizeof(g_cmds));
-  g_cmds[0].kind = CMD_SHADOW;
+  g_cmds[0].kind = CMD_FILL;
   g_cmds[0].x = 4; g_cmds[0].y = 4; g_cmds[0].w = 16; g_cmds[0].h = 16;
-  g_cmds[0].blur = 4;
   g_cmds[0].color = 0xff00ffffu;
   int began = dev->ops->begin_frame(dev->impl);
   int built = gpu_scene_build(&scene, dev, &kHooks, 1.0, 32, 24, g_background);
-  int encoded = built ? dev->ops->draw_scene(dev->impl, &scene, -1, 32, 24) : -1;
+  int encoded = -1;
+  if (built && scene.draw_count > 0) {
+    scene.draws[0].kind = GPU_BATCH_GRADIENT; // what the device must refuse
+    encoded = dev->ops->draw_scene(dev->impl, &scene, -1, 32, 24);
+  }
   if (began && encoded == 0) dev->ops->cancel_frame(dev->impl);
-  if (getenv("NATIVE_VK_DEBUG") != NULL) fprintf(stderr, "shadow: began=%d built=%d encoded=%d quads=%d draws=%d fallbacks=%d\n", began, built, encoded, scene.quad_count, scene.draw_count, scene.fallback_count);
-  check("a box shadow declines instead of painting partly", began && encoded == 0);
+  check("a batch kind the device cannot draw declines instead of painting partly",
+        began && built && encoded == 0);
+
+  // The shared polygon and box-shadow pipelines through the UI draw path: a triangle fills its
+  // interior, an outer shadow darkens only where the caster sits outside the punched box, and a
+  // blurred one feathers past the caster's edge.
+  {
+    int tex = backend->vt->tex_create(backend, 32, 24);
+    check("a shape target is created", tex >= 0);
+    if (tex >= 0) {
+      GpuTransform xf[1];
+      memset(xf, 0, sizeof(xf));
+      xf[0].m[0] = 1.0f;
+      xf[0].m[3] = 1.0f;
+      xf[0].inv[0] = 1.0f; // the inverse linear part, device -> local
+      xf[0].inv[3] = 1.0f;
+      xf[0].scale = 1.0f;
+      xf[0].flags = GPU_XFORM_AXIS_ALIGNED;
+      GpuClip clip[1];
+      memset(clip, 0, sizeof(clip));
+      clip[0].rect[2] = 32.0f;
+      clip[0].rect[3] = 24.0f;
+
+      GpuPoly poly;
+      memset(&poly, 0, sizeof(poly));
+      poly.pos[0][0] = 8.0f;  poly.pos[0][1] = 4.0f;
+      poly.pos[1][0] = 24.0f; poly.pos[1][1] = 4.0f;
+      poly.pos[2][0] = 16.0f; poly.pos[2][1] = 20.0f;
+      poly.count = 3;
+      poly.color[0] = 1.0f; poly.color[1] = 0.0f; poly.color[2] = 0.0f; poly.color[3] = 1.0f;
+      backend->vt->pass_begin(backend, tex, 32, 24, 0x203040ffu);
+      int drew = comp_vulkan_ui_draw(backend, "ui_poly", 4, &poly, 1, sizeof(poly), xf, 1, clip,
+                                     1, NULL, 0, -1, -1);
+      backend->vt->present(backend);
+      unsigned char rgba[32 * 24 * 4];
+      int read = backend->vt->readback(backend, tex, (CompRect){0, 0, 32, 24}, rgba, 32 * 4);
+      check("the polygon pipeline draws", drew && read);
+      const unsigned char *mid = rgba + ((size_t)10 * 32 + 16) * 4u;
+      if (getenv("NATIVE_RASTER_DEBUG") != NULL) {
+        fprintf(stderr, "poly mid %d %d %d %d\n", mid[0], mid[1], mid[2], mid[3]);
+        for (int yy = 0; yy < 24; yy += 4) {
+          fprintf(stderr, "row %2d:", yy);
+          for (int xx = 0; xx < 32; xx += 2) {
+            const unsigned char *q = rgba + ((size_t)yy * 32 + (size_t)xx) * 4u;
+            fprintf(stderr, " %02x%02x%02x", q[0], q[1], q[2]);
+          }
+          fprintf(stderr, "\n");
+        }
+      }
+      check("the polygon's interior is filled", mid[0] == 255 && mid[1] == 0 && mid[2] == 0);
+      const unsigned char *out = rgba + ((size_t)2 * 32 + 2) * 4u;
+      check("outside the polygon keeps the frame background",
+            out[0] == 0x20 && out[1] == 0x30 && out[2] == 0x40);
+
+      GpuShadow shadow;
+      memset(&shadow, 0, sizeof(shadow));
+      shadow.cast_box[0] = 12.0f; shadow.cast_box[1] = 12.0f;
+      shadow.cast_box[2] = 16.0f; shadow.cast_box[3] = 16.0f;
+      shadow.clip_box[0] = 8.0f; shadow.clip_box[1] = 8.0f;
+      shadow.clip_box[2] = 16.0f; shadow.clip_box[3] = 16.0f;
+      shadow.color[0] = 0.0f; shadow.color[1] = 0.0f; shadow.color[2] = 0.0f; shadow.color[3] = 0.5f;
+      backend->vt->pass_begin(backend, tex, 32, 24, 0x203040ffu);
+      drew = comp_vulkan_ui_draw(backend, "ui_shadow", 4, &shadow, 1, sizeof(shadow), xf, 1, clip,
+                                 1, NULL, 0, -1, -1);
+      backend->vt->present(backend);
+      read = backend->vt->readback(backend, tex, (CompRect){0, 0, 32, 24}, rgba, 32 * 4);
+      check("the shadow pipeline draws", drew && read);
+      const unsigned char *inside = rgba + ((size_t)16 * 32 + 16) * 4u;
+      check("an outer shadow leaves the punched box untouched",
+            inside[0] == 0x20 && inside[1] == 0x30 && inside[2] == 0x40);
+      const unsigned char *crescent = rgba + ((size_t)16 * 32 + 26) * 4u;
+      check("the shadow darkens where the caster sits outside the box",
+            crescent[0] < 0x18 && crescent[1] < 0x24 && crescent[2] < 0x30);
+
+      memset(&shadow, 0, sizeof(shadow));
+      shadow.cast_box[0] = 8.0f; shadow.cast_box[1] = 8.0f;
+      shadow.cast_box[2] = 16.0f; shadow.cast_box[3] = 16.0f;
+      // No punch box (the element is elsewhere): the shadow shows wherever the blur reaches.
+      shadow.clip_box[0] = 0.0f; shadow.clip_box[1] = 0.0f;
+      shadow.clip_box[2] = 0.0f; shadow.clip_box[3] = 0.0f;
+      shadow.color[3] = 0.5f;
+      shadow.sigma = 4.0f;
+      backend->vt->pass_begin(backend, tex, 32, 24, 0x203040ffu);
+      drew = comp_vulkan_ui_draw(backend, "ui_shadow", 4, &shadow, 1, sizeof(shadow), xf, 1, clip,
+                                 1, NULL, 0, -1, -1);
+      backend->vt->present(backend);
+      read = backend->vt->readback(backend, tex, (CompRect){0, 0, 32, 24}, rgba, 32 * 4);
+      check("the blurred shadow pipeline draws", drew && read);
+      const unsigned char *feather = rgba + ((size_t)12 * 32 + 26) * 4u;
+      if (getenv("NATIVE_RASTER_DEBUG") != NULL) fprintf(stderr, "feather %d %d %d %d\n", feather[0], feather[1], feather[2], feather[3]);
+      check("a blurred shadow feathers past its caster's edge",
+            feather[0] > 0x14 && feather[0] < 0x1e && feather[2] > 0x2c && feather[2] < 0x3c);
+      backend->vt->tex_destroy(backend, tex);
+    }
+  }
 
   // A frame the device declines after the host rastered a fallback: the cache must still age the
   // textures out, or a run of declined frames would hold every picture it ever made.
@@ -330,8 +426,8 @@ int main(void) {
     check("declined frames age their fallback textures out", peak > 0 && peak <= 66);
   }
 
-  // A solid quad under a fractional device clip: the encoder draws whole pixels, so truncating
-  // the clip would move the fill and drop its edge coverage. The frame must replay instead.
+  // A solid quad under a fractional device clip: the shader evaluates the clip's edge exactly, so
+  // the pixel straddling x=10.5 is half covered and the one past it is untouched.
   {
     static GpuTransform fx;
     memset(&fx, 0, sizeof(fx));
@@ -356,41 +452,6 @@ int main(void) {
     fs.draws = &fd; fs.draw_count = 1;
     fs.pw = 32; fs.ph = 24; fs.background = 0x203040ffu;
     int began = dev->ops->begin_frame(dev->impl);
-    int encoded = dev->ops->draw_scene(dev->impl, &fs, -1, 32, 24);
-    if (began && encoded == 0) dev->ops->cancel_frame(dev->impl);
-    fs.transforms = NULL; fs.transform_count = 0;
-    fs.clips = NULL; fs.clip_count = 0;
-    fs.quads = NULL; fs.quad_count = 0;
-    fs.draws = NULL; fs.draw_count = 0;
-    check("a fractional clip declines instead of truncating the fill", began && encoded == 0);
-  }
-
-  // A clip edge a thousandth of a pixel off the grid: truncating it would still shift the fill,
-  // so the frame must replay even though it is within a rounding tolerance.
-  {
-    static GpuTransform fx;
-    memset(&fx, 0, sizeof(fx));
-    fx.m[0] = 1.0f; fx.m[3] = 1.0f; fx.inv[0] = 1.0f; fx.inv[3] = 1.0f;
-    fx.scale = 1.0f; fx.flags = GPU_XFORM_AXIS_ALIGNED;
-    static GpuClip fc;
-    memset(&fc, 0, sizeof(fc));
-    fc.rect[0] = 4.0f; fc.rect[1] = 0.0f; fc.rect[2] = 10.019f; fc.rect[3] = 24.0f;
-    static GpuQuad fq;
-    memset(&fq, 0, sizeof(fq));
-    fq.box[0] = 2.0f; fq.box[1] = 2.0f; fq.box[2] = 12.0f; fq.box[3] = 12.0f;
-    fq.fill_color[0] = 1.0f; fq.fill_color[3] = 1.0f;
-    fq.flags = GPU_QUAD_AXIS_FAST;
-    static GpuDraw fd;
-    fd.kind = GPU_BATCH_QUAD;
-    fd.index = 0;
-    GpuScene fs;
-    gpu_scene_init(&fs);
-    fs.transforms = &fx; fs.transform_count = 1;
-    fs.clips = &fc; fs.clip_count = 1;
-    fs.quads = &fq; fs.quad_count = 1;
-    fs.draws = &fd; fs.draw_count = 1;
-    fs.pw = 32; fs.ph = 24; fs.background = 0x203040ffu;
-    int began = dev->ops->begin_frame(dev->impl);
     int encoded = began ? dev->ops->draw_scene(dev->impl, &fs, -1, 32, 24) : 0;
     if (encoded == 1) dev->ops->end_frame(dev->impl);
     else if (began) dev->ops->cancel_frame(dev->impl);
@@ -398,7 +459,14 @@ int main(void) {
     fs.clips = NULL; fs.clip_count = 0;
     fs.quads = NULL; fs.quad_count = 0;
     fs.draws = NULL; fs.draw_count = 0;
-    check("a clip a thousandth of a pixel off the grid declines", encoded == 0);
+    check("a fractional clip draws", encoded == 1);
+    Rgba half = {0, 0, 0, 0}, past = {0, 0, 0, 0};
+    int got_half = read_pixel(dev, 32, 24, 10, 6, &half);
+    int got_past = read_pixel(dev, 32, 24, 11, 6, &past);
+    check("a pixel straddling the clip's half-pixel edge is half covered",
+          got_half && half.r > 100 && half.r < 180 && half.g < 60);
+    check("a pixel past the fractional clip keeps the background",
+          got_past && past.r == 0x20 && past.g == 0x30 && past.b == 0x40);
   }
 
   // A texture is defined even where nothing was uploaded: destroy one that held red, make a new
@@ -439,6 +507,100 @@ int main(void) {
         backend->vt->tex_destroy(backend, b2);
       }
     }
+  }
+
+  // A scene with many clips and alternating fill/image runs: the transform and clip tables are
+  // uploaded once per pass, not once per run. Re-copying them per run overruns the 2 MB frame
+  // ring and the whole frame would answer "replay".
+  {
+    enum { RUNS = 100 };
+    GpuTransform *xf = (GpuTransform *)calloc(RUNS, sizeof(GpuTransform));
+    GpuClip *cl = (GpuClip *)calloc(RUNS, sizeof(GpuClip));
+    GpuQuad *quads = (GpuQuad *)calloc(RUNS, sizeof(GpuQuad));
+    GpuImage *images = (GpuImage *)calloc(RUNS, sizeof(GpuImage));
+    GpuDraw *draws = (GpuDraw *)calloc(RUNS * 2, sizeof(GpuDraw));
+    int tex = backend->vt->tex_create(backend, 2, 2);
+    check("the many-run scene has its tables and its texture",
+          xf != NULL && cl != NULL && quads != NULL && images != NULL && draws != NULL && tex >= 0);
+    if (xf != NULL && cl != NULL && quads != NULL && images != NULL && draws != NULL && tex >= 0) {
+      const unsigned char white[2 * 2 * 4] = {255, 255, 255, 255, 255, 255, 255, 255,
+                                              255, 255, 255, 255, 255, 255, 255, 255};
+      backend->vt->tex_upload(backend, tex, (CompRect){0, 0, 2, 2}, white, 2 * 4);
+      for (int i = 0; i < RUNS; i++) {
+        xf[i].m[0] = 1.0f;
+        xf[i].m[3] = 1.0f;
+        xf[i].inv[0] = 1.0f;
+        xf[i].inv[3] = 1.0f;
+        xf[i].scale = 1.0f;
+        xf[i].flags = GPU_XFORM_AXIS_ALIGNED;
+        cl[i].rect[2] = 32.0f;
+        cl[i].rect[3] = 24.0f;
+        quads[i].box[0] = 2.0f;
+        quads[i].box[1] = 2.0f;
+        quads[i].box[2] = 6.0f;
+        quads[i].box[3] = 4.0f;
+        quads[i].fill_color[0] = 1.0f;
+        quads[i].fill_color[3] = 1.0f;
+        quads[i].xform_id = (gpu_u32)i;
+        quads[i].clip_id = (gpu_u32)i;
+        quads[i].flags = GPU_QUAD_AXIS_FAST;
+        images[i].dst_box[0] = 10.0f;
+        images[i].dst_box[1] = 2.0f;
+        images[i].dst_box[2] = 6.0f;
+        images[i].dst_box[3] = 4.0f;
+        images[i].src_uv[2] = 1.0f;
+        images[i].src_uv[3] = 1.0f;
+        images[i].uv_clamp[2] = 1.0f;
+        images[i].uv_clamp[3] = 1.0f;
+        images[i].tint[0] = 1.0f;
+        images[i].tint[1] = 1.0f;
+        images[i].tint[2] = 1.0f;
+        images[i].tint[3] = 1.0f;
+        images[i].texture_id = (gpu_u32)tex;
+        images[i].xform_id = (gpu_u32)i;
+        images[i].clip_id = (gpu_u32)i;
+        draws[i * 2].kind = GPU_BATCH_QUAD;
+        draws[i * 2].index = (uint32_t)i;
+        draws[i * 2 + 1].kind = GPU_BATCH_IMAGE;
+        draws[i * 2 + 1].index = (uint32_t)i;
+      }
+      GpuScene many;
+      gpu_scene_init(&many);
+      many.transforms = xf;
+      many.transform_count = RUNS;
+      many.clips = cl;
+      many.clip_count = RUNS;
+      many.quads = quads;
+      many.quad_count = RUNS;
+      many.images = images;
+      many.image_count = RUNS;
+      many.draws = draws;
+      many.draw_count = RUNS * 2;
+      many.pw = 32;
+      many.ph = 24;
+      many.background = 0x203040ffu;
+      int began = dev->ops->begin_frame(dev->impl);
+      int encoded = began ? dev->ops->draw_scene(dev->impl, &many, -1, 32, 24) : 0;
+      if (encoded == 1) dev->ops->end_frame(dev->impl);
+      else if (began) dev->ops->cancel_frame(dev->impl);
+      check("a hundred clips under alternating runs fit the frame ring", encoded == 1);
+      many.transforms = NULL;
+      many.transform_count = 0;
+      many.clips = NULL;
+      many.clip_count = 0;
+      many.quads = NULL;
+      many.quad_count = 0;
+      many.images = NULL;
+      many.image_count = 0;
+      many.draws = NULL;
+      many.draw_count = 0;
+      backend->vt->tex_destroy(backend, tex);
+    }
+    free(xf);
+    free(cl);
+    free(quads);
+    free(images);
+    free(draws);
   }
 
   // An upload bigger than the staging ring still lands: shrink the ring for a second backend

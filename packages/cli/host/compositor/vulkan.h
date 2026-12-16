@@ -79,14 +79,21 @@ void comp_vulkan_present_resize(CompBackend *backend, int width, int height);
 void comp_vulkan_present_stats(CompBackend *backend, unsigned long long *presented,
                                unsigned long long *dropped);
 
-/** Draws one premultiplied solid rectangle into the open pass, clipped to `clip` (NULL for the
- *  whole pass). The GPU rasterizer's quad encoder uses it: the colour goes to the shader as the
- *  tint, so the value blended is the one the scene lowered, not a re-derived straight colour. */
-void comp_vulkan_draw_solid(CompBackend *backend, CompRect rect, const CompRect *clip,
-                            const float premultiplied[4]);
-
 /** A texture's device-pixel size; answers 0 when the id is not a live texture. */
 int comp_vulkan_texture_size(CompBackend *backend, int tex, int *w, int *h);
+
+/**
+ * Records one instanced draw of the GPU rasterizer's primitives inside the open pass: the
+ * pipeline `name` from shader_manifest_vk.h, `instance_count` records of `instance_stride` bytes in
+ * `instances`, and the scene's transform and clip tables. The blocks go into the backend's frame
+ * ring. `tex0` is the pipeline's texture (`ui_image`'s source; -1 for the backend's white) and
+ * `tex1` its second one (the shadow shader's erf table; -1 for the backend's own). Vertex count is
+ * 4: every entry expands its quad from SV_VertexID.
+ */
+int comp_vulkan_ui_draw(CompBackend *backend, const char *pipeline, int vertex_count,
+                        const void *instances, int instance_count, size_t instance_stride,
+                        const void *xforms, int xform_count, const void *clips, int clip_count,
+                        const void *aux, size_t aux_bytes, int tex0, int tex1);
 
 #ifdef __cplusplus
 }

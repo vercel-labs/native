@@ -37,6 +37,10 @@ const ENTRIES = [
   { name: "ui_quad_fragment", stage: "fragment" },
   { name: "ui_image_vertex", stage: "vertex" },
   { name: "ui_image_fragment", stage: "fragment" },
+  { name: "ui_poly_vertex", stage: "vertex" },
+  { name: "ui_poly_fragment", stage: "fragment" },
+  { name: "ui_shadow_vertex", stage: "vertex" },
+  { name: "ui_shadow_fragment", stage: "fragment" },
 ];
 
 /** One scalar member per struct, only to keep its StructuredBuffer alive in the layout witness;

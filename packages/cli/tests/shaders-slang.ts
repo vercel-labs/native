@@ -25,7 +25,7 @@ for (const m of source.matchAll(/^\[shader\("(vertex|fragment)"\)\]\s*\n(?:\w+)\
   declared.push({ name: m[2], stage: m[1] });
 }
 ok("shaders.slang includes the shared layouts", source.includes('#include "gpu_types.h"'));
-ok("shaders.slang declares the stage's entry points", declared.length === 6,
+ok("shaders.slang declares the stage's entry points", declared.length === 10,
    declared.map((d) => `${d.stage} ${d.name}`).join(", "));
 for (const stage of ["vertex", "fragment"]) {
   ok(`shaders.slang declares a ${stage} entry point`, declared.some((d) => d.stage === stage));
