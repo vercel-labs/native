@@ -142,6 +142,8 @@ export declare function hostSetCursorImage(image: number, x: number, y: number):
 
 export declare function hostBegin(background: number): void;
 export declare function hostFillRect(x: number, y: number, w: number, h: number, radius: number, color: number): void;
+/** The same fill, answering the command's handle so a later frame can change its colour. */
+export declare function hostFillRectIndexed(x: number, y: number, w: number, h: number, radius: number, color: number): number;
 export declare function hostFillRing(x: number, y: number, w: number, h: number, radius: number, lineWidth: number, color: number): void;
 /**
  * A filled polygon, or several as one path: `points` is `x,y x,y x,y` vertices with the path's
@@ -175,6 +177,10 @@ export declare function hostLineBreakCount(id: number): number;
 export declare function hostLineBreakAt(id: number, i: number): number;
 export declare function hostAtomicBreakForbidden(cp: number): number;
 
+/** How many commands the frame's list holds so far. */
+export declare function hostPaintIndex(): number;
+/** Appends a copy of the previous frame's commands `first .. first+count` to this frame's list. */
+export declare function hostPaintReplay(first: number, count: number): number;
 export declare function hostText(text: string, x: number, y: number, lineHeight: number, size: number, weight: number, color: number, letter: number, word: number, emphasis: number, emphasisColor: number): void;
 export declare function hostTextShadow(text: string, x: number, y: number, lineHeight: number, size: number, weight: number, color: number, shadowColor: number, letter: number, word: number, dx: number, dy: number, blur: number, emphasis: number, emphasisColor: number): void;
 export declare function hostPresent(width: number, height: number): void;
@@ -238,6 +244,8 @@ export declare function hostEffectPushIndexed(serial: number, kind: number, x: n
 export declare function hostUpdateTransform(index: number, a: number, b: number, c: number, d: number, e: number, f: number): number;
 /** Sets the alpha of the opacity command at `index`, as hostUpdateTransform does. */
 export declare function hostUpdateOpacity(index: number, alpha: number): number;
+/** Repaints a recorded fill in a new colour; 0 when the command is gone. */
+export declare function hostUpdateColor(index: number, color: number): number;
 export declare function hostEffectPop(): void;
 /**
  * Starts a mask layer over the box (x, y, w, h), the border box in the current user space. What

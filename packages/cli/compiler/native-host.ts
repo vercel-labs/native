@@ -53,6 +53,12 @@ export const WINDOWS_COMPOSITOR_SOURCES = [
   "compositor/tiles.c",
   "compositor/chunks.c",
   "compositor/d3d11.cpp",
+  // The backend-neutral GPU scene and its D3D12 device: gpu_scene_win.c compiles the shared
+  // builder as C against the Windows command struct, and gpu_d3d12.cpp draws it. Both are inert
+  // unless NATIVE_GPU_RASTER=1 makes a frame take that path.
+  "compositor/gpu_atlas.c",
+  "compositor/gpu_scene_win.c",
+  "compositor/gpu_d3d12.cpp",
 ];
 
 /** The Wayland window layer and its checked-in protocol glue, for a Linux target. It is a
@@ -74,6 +80,13 @@ export const LINUX_WINDOW_SOURCES = [
   "vendor/wayland/text-input-unstable-v3-client-protocol.c",
   "vendor/wayland/cursor-shape-v1-client-protocol.c",
   "vendor/wayland/tablet-v2-client-protocol.c",
+];
+
+/** The Vulkan compositor backend, for a Linux target: the window presenter and the GPU rasterizer
+ *  draw through it, and libvulkan.so.1 is only ever opened at run time. The compositor core it
+ *  calls is part of the host source itself, as on macOS. */
+export const LINUX_GPU_SOURCES = [
+  "compositor/vulkan.c",
 ];
 
 /** Every source a build compiles into the host, the platform's own first. */
@@ -111,6 +124,7 @@ export function hostSources(hostDir: string, platform: NodeJS.Platform = process
     for (const name of WINDOWS_COMPOSITOR_SOURCES) sources.push(join(hostDir, name));
   } else if (platform !== "darwin") {
     for (const name of LINUX_WINDOW_SOURCES) sources.push(join(hostDir, name));
+    for (const name of LINUX_GPU_SOURCES) sources.push(join(hostDir, name));
   }
   return sources;
 }

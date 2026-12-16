@@ -1,12 +1,14 @@
-// Blur group textures are bounded per frame. A page of many overlapping blur groups used to pin
-// two full-region GPU textures per group — untrusted styled markup could grow that without bound.
-// Each group's layer is now cropped to its ink and the surrounding clip (grown by the blur's
-// reach) and charged to a per-frame byte budget; a group that does not fit keeps the replay.
+// Blur group textures are bounded per frame. Each group's layer is cropped to its ink and the
+// surrounding clip (grown by the blur's reach), and every group at one nesting depth shares that
+// depth's scratch texture: the next group renders into it only after the previous one was
+// composited. A page of many groups therefore holds a texture per depth, not per group, and the
+// frame budget bounds a page that nests its groups deeply instead.
 //   npm test
 //
 // Page A: sparse groups (small ink in large boxes), which the crop keeps tiny.
-// Page B: dense groups that together exceed the budget, so the extra ones replay. Both pages must
-// report group_kb under the 64 MB budget and match the replay within the blur budget.
+// Page B: dense groups that used to exceed a per-group budget. They now share the depth's layer,
+// so every one lowers and the page stays far under the budget. Both pages must report group_kb
+// under the 64 MB budget and match the replay within the blur budget.
 
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
@@ -131,8 +133,9 @@ function shot(exe: string, name: string, gpu: boolean): { image: Image; log: str
               `max=${d.max} mean=${d.mean.toFixed(3)}`);
   ok("a frame of dense blur groups stays under the frame budget", st.kb > 0 && st.kb <= BUDGET_KB,
      `${st.kb} KB`);
-  ok("the groups that do not fit keep the replay", st.rasters > 0 || st.fallbacks > 0,
-     "every dense group lowered; the page does not exercise the budget");
+  ok("the dense groups share their depth's layer", st.rasters === 0 && st.fallbacks === 0,
+     `${st.rasters} rasters, ${st.fallbacks} fallbacks`);
+  ok("sharing keeps the frame's layers small", st.kb <= 4096, `${st.kb} KB`);
   ok("the mixed page matches the replay within the blur budget", d.size && d.max <= 42 && d.mean <= 1.2,
      `max ${d.max}/255, mean ${d.mean.toFixed(3)}`);
 }

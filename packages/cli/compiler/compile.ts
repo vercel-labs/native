@@ -1584,8 +1584,10 @@ export function compileApp(htmlPath: string, diags: Diagnostics, options: Compil
     const placeholder = (localTag === "input" || localTag === "textarea") && hasPseudoRule(el, P.PE_PLACEHOLDER);
     if (placeholder) addPseudo(idx, P.PE_PLACEHOLDER);
     // A file field's ::file-selector-button is a style carrier the field paints its button with;
-    // it takes no room, so it is made like ::placeholder's.
-    const fileButton = usesPickers && localTag === "input" && hasPseudoRule(el, P.PE_FILE_SELECTOR_BUTTON);
+    // it takes no room, so it is made like ::placeholder's. Only a file field has one: a rule
+    // naming the pseudo on any other kind of field styles nothing, as it does in Chrome.
+    const fileButton = usesPickers && localTag === "input" &&
+      (el.attrs.get("type") ?? "").toLowerCase() === "file" && hasPseudoRule(el, P.PE_FILE_SELECTOR_BUTTON);
     if (fileButton) addPseudo(idx, P.PE_FILE_SELECTOR_BUTTON);
     // A dialog's ::backdrop is painted by the top layer, never in the flow; the UA sheet gives it
     // display: none so that it takes no room here.

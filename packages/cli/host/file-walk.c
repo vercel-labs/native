@@ -293,8 +293,10 @@ static void walk_fd(int fd, const char *prefix, int depth, str_cb cb, int *count
       }
     } else if (S_ISREG(found.st_mode)) {
       // Open the file without following a link and check that it is the entry fstatat saw: a
-      // file swapped for a link between the two calls is refused.
-      int file = openat(fd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+      // file swapped for a link between the two calls is refused. O_NONBLOCK makes an open on a
+      // FIFO return at once instead of waiting for a writer; the fstat below then rejects it as
+      // not a regular file.
+      int file = openat(fd, name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
       if (file >= 0) {
         struct stat opened;
         if (fstat(file, &opened) == 0 && S_ISREG(opened.st_mode) &&

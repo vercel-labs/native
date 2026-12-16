@@ -6,7 +6,8 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { suggestedDownloadName } from "../runtime/download-name.ts";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { inflateSync } from "node:zlib";
@@ -214,7 +215,57 @@ const onlyExe = join(onlyDir, "app");
 const onlyBuild = spawnSync("node", ["compiler/cli.ts", "build", onlyDir, "-o", onlyExe], { encoding: "utf8" });
 if (onlyBuild.status !== 0) throw new Error(`download-only build failed\n${onlyBuild.stderr}`);
 
+// A dependency, not the app's own source, creates the file input. The installer decision must
+// follow the app's import into the package.
+const depDir = mkdtempSync(join(tmpdir(), "native-file-dep-"));
+const depPkg = join(depDir, "node_modules", "test-file-dep");
+mkdirSync(depPkg, { recursive: true });
+writeFileSync(join(depPkg, "package.json"), '{ "name": "test-file-dep", "version": "1.0.0", "type": "module", "main": "index.js" }\n');
+writeFileSync(join(depPkg, "index.js"),
+  'export function make() {\n' +
+  '  const input = document.createElement("input");\n' +
+  '  input.type = "file";\n' +
+  '  input.id = "dep-input";\n' +
+  '  input.addEventListener("change", () => console.log("dep change " + (input.files === null ? 0 : input.files.length)));\n' +
+  '  document.body.appendChild(input);\n' +
+  '}\n');
+writeFileSync(join(depDir, "index.html"),
+  '<!doctype html><html><body><button id="make">make</button><script type="module" src="./app.ts"></script></body></html>\n');
+writeFileSync(join(depDir, "app.ts"), 'import { make } from "test-file-dep";\nmake();\n');
+const depExe = join(depDir, "app");
+const depBuild = spawnSync("node", ["compiler/cli.ts", "build", depDir, "-o", depExe], { encoding: "utf8" });
+if (depBuild.status !== 0) throw new Error(`dependency file-input build failed\n${depBuild.stderr}`);
+
+// The same, with the package's entry only re-exporting the module that makes the input: the scan
+// has to follow the package's own import to reach it.
+const barrelDir = mkdtempSync(join(tmpdir(), "native-file-barrel-"));
+const barrelPkg = join(barrelDir, "node_modules", "test-barrel-dep");
+mkdirSync(barrelPkg, { recursive: true });
+writeFileSync(join(barrelPkg, "package.json"), '{ "name": "test-barrel-dep", "version": "1.0.0", "type": "module", "main": "index.js" }\n');
+writeFileSync(join(barrelPkg, "index.js"), 'export { make } from "./make.js";\n');
+writeFileSync(join(barrelPkg, "make.js"),
+  'export function make() {\n' +
+  '  const input = document.createElement("input");\n' +
+  '  input.type = "file";\n' +
+  '  input.id = "barrel-input";\n' +
+  '  input.addEventListener("change", () => console.log("barrel change " + (input.files === null ? 0 : input.files.length)));\n' +
+  '  document.body.appendChild(input);\n' +
+  '}\n');
+writeFileSync(join(barrelDir, "index.html"),
+  '<!doctype html><html><body><button id="make-barrel">make</button><script type="module" src="./app.ts"></script></body></html>\n');
+writeFileSync(join(barrelDir, "app.ts"), 'import { make } from "test-barrel-dep";\nmake();\n');
+const barrelExe = join(barrelDir, "app");
+const barrelBuild = spawnSync("node", ["compiler/cli.ts", "build", barrelDir, "-o", barrelExe], { encoding: "utf8" });
+if (barrelBuild.status !== 0) throw new Error(`re-exported file-input build failed\n${barrelBuild.stderr}`);
+
 const fixtures = join(dir, "fixtures");
+
+same("a Content-Disposition name is used",
+  suggestedDownloadName("", 'attachment; filename="server.bin"', "http://x/url.bin"), "server.bin");
+same("a download attribute name wins over the header",
+  suggestedDownloadName("attr.bin", "attachment; filename=server.bin", "http://x/url.bin"), "attr.bin");
+same("an RFC 5987 name is decoded",
+  suggestedDownloadName("", "attachment; filename*=UTF-8''caf%C3%A9.txt", "http://x/url.bin"), "café.txt");
 mkdirSync(fixtures, { recursive: true });
 const alpha = join(fixtures, "alpha.txt");
 const beta = join(fixtures, "beta.png");
@@ -392,6 +443,43 @@ if (walked.length === 2) {
   check("a directory swapped for a link during the walk stays inside", !escaped);
 }
 
+// A regular entry swapped for a FIFO while the walk runs must not block the walk: the file open
+// is non-blocking and the opened descriptor's type is checked before it is reported.
+{
+  const race = join(fixtures, "fifo-race");
+  mkdirSync(race, { recursive: true });
+  for (let i = 0; i < 200; i++) writeFileSync(join(race, `a${String(i).padStart(3, "0")}.txt`), "x");
+  const fifo = join(race, "fifo-source");
+  const made = spawnSync("mkfifo", [fifo]).status === 0;
+  if (made) {
+    const reg = join(race, "reg-source");
+    writeFileSync(reg, "r");
+    const target = join(race, "zzz");
+    writeFileSync(target, "r");
+    const toggle = `
+      const fs = require("node:fs");
+      const [target, fifo, reg] = process.argv.slice(1);
+      let which = false;
+      for (;;) {
+        try { fs.unlinkSync(target); } catch {}
+        try { fs.linkSync(which ? fifo : reg, target); } catch {}
+        which = !which;
+      }
+    `;
+    const toggler = spawn(process.execPath, ["-e", toggle, target, fifo, reg], { stdio: "ignore" });
+    let hung = false;
+    try {
+      for (let i = 0; i < 20 && !hung; i++) {
+        const r = await runAsync(exe, "click #dir | wait 600", { NATIVE_PICKER_FILES: race }, 3000);
+        hung = r.timedOut;
+      }
+    } finally {
+      toggler.kill("SIGKILL");
+    }
+    check("a FIFO swapped into the walk does not block it", !hung);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // <a download> saves its bytes to the path the Save dialog answers with
 
@@ -419,10 +507,14 @@ check("a download-only page saves instead of navigating",
   const sockets = new Set<any>();
   const server = createServer((req, res) => {
     requests++;
-    res.writeHead(200, { "content-type": "application/octet-stream" });
+    const headers: Record<string, string> = { "content-type": "application/octet-stream" };
+    if (req.url === "/named") headers["content-disposition"] = 'attachment; filename="server-name.bin"';
+    res.writeHead(200, headers);
     if (req.url === "/endless") {
       res.write(new Uint8Array(1024));
       // Leave the response open: a downloader that buffers cannot finish this one.
+    } else if (req.url === "/named") {
+      res.end("named bytes");
     } else {
       res.end("streamed bytes");
     }
@@ -435,6 +527,7 @@ check("a download-only page saves instead of navigating",
     '<!doctype html><html><body>' +
     `<a id="s" download="streamed.bin" href="http://127.0.0.1:${port}/ok">save</a>` +
     `<a id="e" download="endless.bin" href="http://127.0.0.1:${port}/endless">save endless</a>` +
+    `<a id="n" download="" href="http://127.0.0.1:${port}/named">save named</a>` +
     '<script type="module" src="./app.ts"></script></body></html>\n');
   writeFileSync(join(streamDir, "app.ts"), "export {};\n");
   const streamExe = join(streamDir, "app");
@@ -442,13 +535,18 @@ check("a download-only page saves instead of navigating",
   if (streamBuild.status !== 0) throw new Error(`download-stream build failed\n${streamBuild.stderr}`);
   try {
     const cancelled = await runAsync(streamExe, "click #e | wait 300", { NATIVE_PICKER_FILES: "" }, 2500);
-    check("a cancelled download makes no request", requests === 0 && !cancelled.timedOut,
+    check("a cancelled download reads only headers and exits", requests === 1 && !cancelled.timedOut,
       `requests=${requests} timedOut=${cancelled.timedOut}`);
     const streamed = join(fixtures, "streamed.bin");
     const savedRun = await runAsync(streamExe, "click #s | wait 500", { NATIVE_PICKER_FILES: streamed }, 8000);
     check("a streamed download writes the response", !savedRun.timedOut && existsSync(streamed) &&
       readFileSync(streamed, "utf8") === "streamed bytes",
       savedRun.timedOut ? "timed out" : existsSync(streamed) ? JSON.stringify(readFileSync(streamed, "utf8")) : "no file");
+    const namedTarget = join(fixtures, "named.bin");
+    const namedRun = await runAsync(streamExe, "click #n | wait 500", { NATIVE_PICKER_FILES: namedTarget }, 8000);
+    check("a Content-Disposition response is saved", !namedRun.timedOut && existsSync(namedTarget) &&
+      readFileSync(namedTarget, "utf8") === "named bytes",
+      namedRun.timedOut ? "timed out" : existsSync(namedTarget) ? JSON.stringify(readFileSync(namedTarget, "utf8")) : "no file");
   } finally {
     for (const socket of sockets) socket.destroy();
     await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -467,6 +565,20 @@ check("a download doesn't write through a planted temporary link",
 check("a download saves a regular file over the planted link",
   existsSync(hijacked) && !statSync(hijacked).isSymbolicLink() && readFileSync(hijacked, "utf8") === "saved bytes",
   existsSync(hijacked) ? String(statSync(hijacked).isSymbolicLink()) : "no file");
+
+// A dependency that creates the input gets the installer and picker too.
+const depRun = pickerLines(runExe(depExe, "click #make | wait 100 | click #dep-input | wait 400",
+  { NATIVE_PICKER_FILES: alpha }));
+for (const line of depRun) console.log(`     got ${line}`);
+check("a dependency's file input opens the picker", depRun.join("\n").indexOf("dep change 1") >= 0,
+  depRun.join("\n"));
+
+// A package whose entry re-exports the factory gets the installer too.
+const barrelRun = pickerLines(runExe(barrelExe, "click #make-barrel | wait 100 | click #barrel-input | wait 400",
+  { NATIVE_PICKER_FILES: alpha }));
+for (const line of barrelRun) console.log(`     got ${line}`);
+check("a re-exported file input opens the picker", barrelRun.join("\n").indexOf("barrel change 1") >= 0,
+  barrelRun.join("\n"));
 
 // ---------------------------------------------------------------------------
 // What the UA draws

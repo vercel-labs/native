@@ -22,7 +22,7 @@ import { elementSetFor, scanElementSet, writeElementSet, type ElementSet } from 
 import { workerEntries } from "./worker-entries.ts";
 import { TABLE_FIELDS } from "./fields.ts";
 import { BuildCache, cacheEnabled, fastKey, hashText, programIdentity, programKey, programManifest, readBuildRecord, runtimeDataFileNames, writeBuildRecord, writeManifest, type CacheEntry } from "./cache.ts";
-import { FEATURES_FILE, FEATURES_SPECIFIER, below, featuresSource, scanFeatures, transparentRenderer, type FeatureScan, type Source as FeatureSource } from "./features.ts";
+import { FEATURES_FILE, FEATURES_SPECIFIER, below, featuresSource, scanFeatures, sourceUsesFileFeatures, transparentRenderer, type FeatureScan, type Source as FeatureSource } from "./features.ts";
 import { findScriptc } from "./scriptc.ts";
 export { findScriptc } from "./scriptc.ts";
 import { PAGE_TABLES_DIR, PAGE_TABLES_FILE } from "../shared/page-tables.ts";
@@ -702,6 +702,56 @@ export function vendorSources(appDir: string, srcOut: string): Map<string, strin
   return copySources(appDir, srcOut).bySource;
 }
 
+/**
+ * Whether a source the build can run uses a file feature, which is what makes the build import
+ * the installer and link the picker host code. Walks the specifiers the copy step rewrites — an
+ * import, and a dependency's CommonJS require() — from the app's own files, so a file input a
+ * package hands on through a require reaches the page the same way an imported one does. A source
+ * that can't be read as text counts as using the features, and only copied sources are followed,
+ * so the walk fails closed and stays inside what the app can run.
+ */
+export function copiesUsePickers(appFiles: readonly string[], copies: Map<string, string>, appDir: string): boolean {
+  // A source's text, or null when it can't be read (the caller fails closed).
+  const readsText = (file: string): string | null => {
+    try {
+      const text = readFileSync(file, "utf8");
+      return text.indexOf("\u0000") >= 0 ? null : text;
+    } catch {
+      return null;
+    }
+  };
+  // A helper package that makes the file input is reachable from the app, while a dependency the
+  // app never reaches is not copied and so never visited. A package can hand the input on from
+  // another module (a re-export, an import it exports again, or a require), so a dependency's own
+  // specifiers are followed too.
+  const sources = new Set<string>(appFiles);
+  for (const [source] of copies) sources.add(source);
+  const seen = new Set<string>();
+  const pending = [...appFiles];
+  while (pending.length > 0) {
+    const file = pending.pop()!;
+    if (seen.has(file)) continue;
+    seen.add(file);
+    const text = readsText(file);
+    if (text === null) return true;
+    if (sourceUsesFileFeatures(text)) return true;
+    const reached: string[] = [];
+    for (const match of text.matchAll(SPECIFIER)) {
+      const target = resolveSpecifier(match[2], file, appDir);
+      if (target !== null) reached.push(target);
+    }
+    for (const match of text.matchAll(REQUIRED)) {
+      if (inComment(text, match.index ?? 0)) continue;
+      const target = resolveRequired(match[2], file, appDir);
+      if (target !== null) reached.push(target);
+    }
+    for (const target of reached) {
+      if (sources.has(target) && !seen.has(target)) pending.push(target);
+    }
+  }
+  return false;
+}
+
 /** The vendored project a build analyzes, without compiling it: the app's sources copied and
  *  the JSX runtime wired to the build's own module, exactly as a build writes them before it
  *  compiles. `native dev`'s coverage check reads this program, so its findings are the build's. */
@@ -922,43 +972,53 @@ export function writeBuildTsconfig(buildDir: string, appDir: string, srcOut: str
       compilerOptions.jsxFragmentFactory = jsx.jsxFragmentFactory;
     }
   }
+  writeBuildTsconfigFor(buildDir, appDir, compilerOptions, join(buildDir, FEATURES_FILE));
+}
+
+/**
+ * Writes the tsconfig a generated project reads. It extends the app's own tsconfig — the settings
+ * a build keeps, so a project the compiler analyzes and a build agree on the app's strictness and
+ * library — and carries the app's `paths` and `baseUrl` into `dir` so those resolve where they
+ * did. `features` is the feature module the `@native/features` specifier points at.
+ */
+export function writeBuildTsconfigFor(dir: string, appDir: string, compilerOptions: { [key: string]: unknown }, features: string): void {
   const own = join(appDir, "tsconfig.json");
   const appOptions = appPathOptions(appDir);
-  const toBuild = (path: string): string => relative(buildDir, path).split("\\").join("/") || ".";
+  const toDir = (path: string): string => relative(dir, path).split("\\").join("/") || ".";
   // With a baseUrl, path entries resolve against it. Without one, they resolve against the
-  // directory of the config that declared them, so a build config here rebases each entry to
-  // this directory rather than inventing a baseUrl.
-  let baseDir = buildDir;
+  // directory of the config that declared them, so a config here rebases each entry to this
+  // directory rather than inventing a baseUrl.
+  let baseDir = dir;
   let paths = appOptions.paths;
   if (appOptions.baseUrl !== null) {
     baseDir = appOptions.baseUrl;
-    compilerOptions.baseUrl = toBuild(baseDir);
+    compilerOptions.baseUrl = toDir(baseDir);
   } else if (paths === null) {
     baseDir = appDir;
-    compilerOptions.baseUrl = toBuild(baseDir);
+    compilerOptions.baseUrl = toDir(baseDir);
   } else {
-    paths = rebasePaths(paths, appOptions.pathsDir ?? appDir, buildDir);
+    paths = rebasePaths(paths, appOptions.pathsDir ?? appDir, dir);
   }
-  const featuresPath = relative(baseDir, join(buildDir, FEATURES_FILE)).split("\\").join("/");
+  const featuresPath = relative(baseDir, features).split("\\").join("/");
   compilerOptions.paths = {
     ...(paths ?? {}),
     [FEATURES_SPECIFIER]: [featuresPath.startsWith(".") ? featuresPath : "./" + featuresPath],
   };
   // The entry and what it imports are the program. Left to itself, the compiler also takes every
-  // file under the build dir as a root, and a declaration file it is handed that way is one it
+  // file under the project dir as a root, and a declaration file it is handed that way is one it
   // can't load; the declarations the build copies for a vendored module are read through the
   // import that names them instead.
   const config: { [key: string]: unknown } = { files: ["./entry.ts"], compilerOptions };
   if (existsSync(own)) {
-    const relativeOwn = relative(buildDir, own).split("\\").join("/");
+    const relativeOwn = relative(dir, own).split("\\").join("/");
     config["extends"] = relativeOwn.startsWith(".") ? relativeOwn : "./" + relativeOwn;
   }
-  writeBuildFile(buildDir, join(buildDir, "tsconfig.json"), JSON.stringify(config, null, 2) + "\n");
+  writeBuildFile(dir, join(dir, "tsconfig.json"), JSON.stringify(config, null, 2) + "\n");
 }
 
 /** True when the tsconfig the build reads names the browser's DOM library in `lib`, so a build
  *  without JSX already type-checks against lib.dom.d.ts. */
-function appNamesDomLib(buildDir: string): boolean {
+export function appNamesDomLib(buildDir: string): boolean {
   const seen = new Set<string>();
   const read = (file: string): string[] | null => {
     if (seen.has(file) || seen.size > 8) return null;
@@ -2565,6 +2625,16 @@ function reuseBuild(cache: BuildCache, entry: CacheEntry, paths: OutputPaths, de
   cache.restore(entry, output, dev ? devDataPath(appDir) : null, appDir);
   writeManifest(appDir, entry.files);
   const assets = installBundle(paths, output, title, files, info, appDir);
+  // The entry carries the runtime's data files too: an Intl program answered from the cache has
+  // to put them back where its runtime reads them, which this build never ran the compiler for.
+  const restoredData = cache.restoreData(entry);
+  if (restoredData !== null) {
+    try {
+      installRuntimeData(restoredData, paths);
+    } finally {
+      rmSync(restoredData, { recursive: true, force: true });
+    }
+  }
   // The entry keeps the page tables a release build reads; writing them into the bundle a build
   // has just made is all a markup edit needs, and this build didn't even parse the page.
   let pageTags: string[] = [];
@@ -3609,29 +3679,12 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
   }
 
   // The picker scan in compileApp sees the page's own scripts; a file input, a download link or a
-  // picker can also live in a module the page imports. Scan the whole module graph here, failing
-  // closed: a module that can't be read as text counts as using the features. The same decision
-  // imports the installer before the page mounts and links the picker host code.
-  const scanUsesPickers = (): boolean => {
-    const picker = /(\bfile\b|FileList|webkitdirectory|showPicker|pickFiles|pickSave|pickDirectory|showOpenFilePicker|showSaveFilePicker|showDirectoryPicker|FileSystem(File|Directory|WritableFile)?Handle|getAsFileSystemHandle|createWritable|\bdownload\b)/;
-    const reads = (file: string): boolean => {
-      try {
-        const text = readFileSync(file, "utf8");
-        // A module with a NUL isn't source this compiler could have read: treat it as a match
-        // rather than skipping it.
-        if (text.indexOf("\u0000") >= 0) return true;
-        return picker.test(text);
-      } catch {
-        return true;
-      }
-    };
-    // The page and its own copied sources decide. A dependency's type declarations or a UI
-    // component it never renders must not link the installer into an app that cannot use it.
-    for (const file of copied.appFiles) if (reads(file)) return true;
-    return false;
-  };
-  const needsPickers = app.usesPickers || scanUsesPickers();
-  // The same page-and-source scan for the File System Access API: its installer is separate.
+  // picker can also live in a module the page imports or a dependency requires. Scan the whole
+  // module graph here, failing closed: a module that can't be read as text counts as using the
+  // features. The same decision imports the installer before the page mounts and links the picker
+  // host code.
+  const needsPickers = app.usesPickers || copiesUsePickers(copied.appFiles, copied.bySource, appDir);
+  // The same page-and-source scan for the File System Access API, whose installer is separate.
   const scanUsesFsa = (): boolean => {
     const fsa = /(getAsFileSystemHandle|showOpenFilePicker|showSaveFilePicker|showDirectoryPicker|FileSystem(File|Directory|WritableFile)?Handle|createWritable)/;
     const reads = (file: string): boolean => {
@@ -4031,6 +4084,8 @@ export async function emitApp(built: AppBuild, out: string | null, dev: boolean 
       bin: output,
       devData: dev ? devDataPath(appDir) : null,
       pageData: dev ? null : pageDataPath(paths.resources),
+      data: runtimeDataNames.map((name) =>
+        paths.bundle === null ? join(dirname(output), name) : join(paths.resources, name)),
       program: identity,
       summary,
       stderr: printed,
