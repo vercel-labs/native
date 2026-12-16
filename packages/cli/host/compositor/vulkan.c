@@ -767,6 +767,23 @@ static void tex_set_layout(VkBackend *b, int tex, VkImageLayout layout) {
 // ---------------------------------------------------------------------------
 // CompBackendVTable
 
+/** Clears a freshly made texture to transparent black, so a sampler never reads uninitialized
+ *  device memory where nothing was uploaded. */
+static void clear_texture(VkBackend *b, VkImage image, VkImageLayout *layout) {
+  begin_once(b, b->upload_cmd);
+  image_barrier(b, b->upload_cmd, image, *layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+  VkClearColorValue zero;
+  memset(&zero, 0, sizeof(zero));
+  VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  b->CmdClearColorImage(b->upload_cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1,
+                        &range);
+  image_barrier(b, b->upload_cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  b->EndCommandBuffer(b->upload_cmd);
+  submit_and_wait(b, b->upload_cmd);
+  *layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+}
+
 static int vk_tex_create(CompBackend *backend, int w, int h) {
   VkBackend *b = (VkBackend *)backend->impl;
   if (w <= 0 || h <= 0 || b->tex_count >= VK_MAX_TEXTURES) return -1;
@@ -776,6 +793,7 @@ static int vk_tex_create(CompBackend *backend, int w, int h) {
   size_t off;
   VkImageLayout layout;
   if (!create_image(b, w, h, &image, &view, &mem, &off, &layout)) return -1;
+  clear_texture(b, image, &layout);
   int id = b->tex_count++;
   VkTex *t = &b->tex[id];
   memset(t, 0, sizeof(*t));
@@ -793,6 +811,10 @@ static void vk_tex_upload(CompBackend *backend, int tex, CompRect dst,
   VkBackend *b = (VkBackend *)backend->impl;
   int i = tex_index(b, tex);
   if (i < 0 || pixels == NULL || dst.w <= 0 || dst.h <= 0) return;
+  // The source rows are addressed from the destination rect's origin; a negative origin or a
+  // stride narrower than a row would read outside the caller's buffer and copy whatever is there
+  // into the texture (and so into a snapshot). Bound the upload to the pixels it names.
+  if (dst.x < 0 || dst.y < 0 || stride < dst.w * 4) return;
   VkTex *t = &b->tex[i];
   int x0 = dst.x < 0 ? 0 : dst.x;
   int y0 = dst.y < 0 ? 0 : dst.y;
@@ -800,8 +822,23 @@ static void vk_tex_upload(CompBackend *backend, int tex, CompRect dst,
   int y1 = dst.y + dst.h > t->h ? t->h : dst.y + dst.h;
   if (x1 <= x0 || y1 <= y0) return;
   size_t bytes = (size_t)(x1 - x0) * (size_t)(y1 - y0) * 4u;
-  if (bytes > b->upload_size) return; // a bigger upload is a later packet's growing ring
+  // An upload that outgrows the shared staging ring gets a buffer of its own: returning early
+  // would leave the texture cleared (or, before it was cleared, uninitialized) while the caller
+  // believed its pixels had landed.
+  VkBuffer stage_buf = b->upload_buf;
+  VkDeviceMemory stage_mem = VK_NULL_HANDLE;
+  size_t stage_off = 0;
+  int dedicated = bytes > b->upload_size;
   unsigned char *out = (unsigned char *)b->upload_ptr;
+  if (dedicated) {
+    void *map = NULL;
+    if (!create_buffer(b, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &map, &stage_buf, &stage_mem,
+                       &stage_off)) {
+      return;
+    }
+    stage_off = 0;
+    out = (unsigned char *)map;
+  }
   for (int y = y0; y < y1; y++) {
     const unsigned char *src = pixels + (size_t)(y - dst.y) * (size_t)stride + (size_t)(x0 - dst.x) * 4u;
     unsigned char *row = out + (size_t)(y - y0) * (size_t)(x1 - x0) * 4u;
@@ -831,12 +868,17 @@ static void vk_tex_upload(CompBackend *backend, int tex, CompRect dst,
   region.imageExtent.width = (uint32_t)(x1 - x0);
   region.imageExtent.height = (uint32_t)(y1 - y0);
   region.imageExtent.depth = 1;
-  b->CmdCopyBufferToImage(b->upload_cmd, b->upload_buf, t->image,
+  b->CmdCopyBufferToImage(b->upload_cmd, stage_buf, t->image,
                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
   image_barrier(b, b->upload_cmd, t->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
   b->EndCommandBuffer(b->upload_cmd);
   submit_and_wait(b, b->upload_cmd);
+  if (dedicated) {
+    b->UnmapMemory(b->dev, stage_mem);
+    b->FreeMemory(b->dev, stage_mem, NULL);
+    b->DestroyBuffer(b->dev, stage_buf, NULL);
+  }
   t->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 }
 
@@ -1131,6 +1173,29 @@ static int vk_backdrop_blur(CompBackend *b, CompRect rect, const CompRect *clip,
   (void)b; (void)rect; (void)clip; (void)rounds; (void)nrounds; (void)pre_color; (void)sigma;
   (void)taps; (void)radius; (void)color;
   return 0;
+}
+
+int comp_vulkan_texture_size(CompBackend *backend, int tex, int *w, int *h) {
+  if (backend == NULL || backend->impl == NULL) return 0;
+  VkBackend *b = (VkBackend *)backend->impl;
+  int i = tex_index(b, tex);
+  if (i < 0) return 0;
+  if (w != NULL) *w = b->tex[i].w;
+  if (h != NULL) *h = b->tex[i].h;
+  return 1;
+}
+
+void comp_vulkan_draw_solid(CompBackend *backend, CompRect rect, const CompRect *clip,
+                            const float premultiplied[4]) {
+  VkBackend *b = (VkBackend *)backend->impl;
+  if (b->white_tex < 0 || rect.w <= 0 || rect.h <= 0 || premultiplied == NULL) return;
+  if (clip != NULL && (clip->w <= 0 || clip->h <= 0)) return;
+  CompMatrix m = comp_matrix_mul(comp_matrix_translate((float)rect.x, (float)rect.y),
+                                 comp_matrix_scale((float)rect.w, (float)rect.h));
+  // The shader multiplies the white sample by the tint and the quad's opacity, so a premultiplied
+  // tint at opacity 1 is exactly the scene's colour.
+  vk_draw_impl(backend, b->white_tex, (CompRect){0, 0, 1, 1}, &m, 1.0f, clip, 0.0f,
+               premultiplied, 0);
 }
 
 static void vk_fill_rect(CompBackend *backend, CompRect rect, uint32_t color) {
@@ -1502,9 +1567,15 @@ static int create_frame_resources(VkBackend *b) {
   size_t off = 0;
   if (!create_buffer(b, VK_FRAME_BYTES, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &b->frame_ptr,
                      &b->frame_buf, &b->frame_mem, &off)) return 0;
-  if (!create_buffer(b, VK_UPLOAD_BYTES, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &b->upload_ptr,
+  size_t upload_bytes = VK_UPLOAD_BYTES;
+  const char *small = getenv("NATIVE_VK_TEST_UPLOAD_BYTES");
+  if (small != NULL) {
+    long v = strtol(small, NULL, 10);
+    if (v >= 1024 && v < (long)upload_bytes) upload_bytes = (size_t)v;
+  }
+  if (!create_buffer(b, upload_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &b->upload_ptr,
                      &b->upload_buf, &b->upload_mem, &off)) return 0;
-  b->upload_size = VK_UPLOAD_BYTES;
+  b->upload_size = upload_bytes;
   VkCommandPoolCreateInfo ci = {0};
   ci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
   ci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
