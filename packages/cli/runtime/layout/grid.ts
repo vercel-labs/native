@@ -1527,14 +1527,31 @@ export function layoutGrid(el: Node, innerW: number, innerH: number, pl: number,
       for (let i = 0; i < n; i++) out.push(0);
       return out;
     };
-    const emptyCols = zeroes(explicit.length);
-    const emptyRows = zeroes(explicitRows.length);
-    const emptyColSizes = sizeTracks(el, explicit, innerW, colGap,
-      emptyCols, emptyCols, contentMode(el, el.sv[P.P_JUSTIFY_CONTENT]) === P.J_NORMAL, false, emptyCols);
-    const emptyRowSizes = sizeTracks(el, explicitRows, innerH, rowGap,
-      emptyRows, emptyRows, contentEdge(el.sv[P.P_ALIGN_CONTENT]) === P.AC_STRETCH, false, emptyRows);
-    for (let i = 0; i < explicit.length; i++) if (colExp.fit[i]) emptyColSizes[i] = 0;
-    for (let i = 0; i < explicitRows.length; i++) if (rowExp.fit[i]) emptyRowSizes[i] = 0;
+    // A collapsed copy takes no room and the gutters on either side of it go with it, so the
+    // tracks that stay are the only ones sharing out the box: sizing them alongside the copies
+    // that collapse leaves a flexible or auto track with a share of room the copies then drop.
+    const survivors = (tracks: Track[], fit: boolean[]): { tracks: Track[]; at: number[] } => {
+      const out: Track[] = [];
+      const at: number[] = [];
+      for (let i = 0; i < tracks.length; i++) {
+        if (fit[i]) continue;
+        out.push(tracks[i]);
+        at.push(i);
+      }
+      return { tracks: out, at };
+    };
+    const colKeep = survivors(explicit, colExp.fit);
+    const rowKeep = survivors(explicitRows, rowExp.fit);
+    const keepCols = zeroes(colKeep.tracks.length);
+    const keepRows = zeroes(rowKeep.tracks.length);
+    const emptyColSizes = zeroes(explicit.length);
+    const emptyRowSizes = zeroes(explicitRows.length);
+    const keepColSizes = sizeTracks(el, colKeep.tracks, innerW, colGap,
+      keepCols, keepCols, contentMode(el, el.sv[P.P_JUSTIFY_CONTENT]) === P.J_NORMAL, false, keepCols);
+    const keepRowSizes = sizeTracks(el, rowKeep.tracks, innerH, rowGap,
+      keepRows, keepRows, contentEdge(el.sv[P.P_ALIGN_CONTENT]) === P.AC_STRETCH, false, keepRows);
+    for (let i = 0; i < colKeep.at.length; i++) emptyColSizes[colKeep.at[i]] = keepColSizes[i];
+    for (let i = 0; i < rowKeep.at.length; i++) emptyRowSizes[rowKeep.at[i]] = keepRowSizes[i];
     el.gridUsedColTracks = usedTrackList(explicit, emptyColSizes, null);
     el.gridUsedRowTracks = usedTrackList(explicitRows, emptyRowSizes, null);
     placeOutOfFlow(el, innerW, boxH, pl, pt, () => ({ x: pl, y: pt, w: innerW, h: boxH }));

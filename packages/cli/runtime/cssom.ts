@@ -1031,14 +1031,25 @@ function lineNamesCss(names: string[] | undefined): string {
   return names === undefined || names.length === 0 ? "" : "[" + names.join(" ") + "]";
 }
 
+/** The names on the line a track ends on: inside an `auto-fill`/`auto-fit` repetition they are the
+ *  names its last entry carries, which print before the `repeat()` closes. */
+function trackEndNames(t: Track): string[] | undefined {
+  const r = t.repeat;
+  if (r === undefined || r.entries.length === 0) return t.endNames;
+  return trackEndNames(r.entries[r.entries.length - 1]);
+}
+
 /** One track of a computed listing as CSS: the names on the line it starts on, then its size —
  *  or, for an `auto-fill`/`auto-fit` repetition, the `repeat()` it was written as. */
 function trackCss(t: Track): string {
   const names = lineNamesCss(t.names);
   const prefix = names === "" ? "" : names + " ";
   if (t.repeat !== undefined) {
+    const entries = t.repeat.entries;
+    const body = entries.map(trackCss).join(" ");
+    const end = entries.length === 0 ? "" : lineNamesCss(trackEndNames(entries[entries.length - 1]));
     return prefix + "repeat(" + (t.repeat.fit ? "auto-fit" : "auto-fill") + ", " +
-      t.repeat.entries.map(trackCss).join(" ") + ")";
+      body + (end === "" ? "" : " " + end) + ")";
   }
   // A bare `<flex>` is minmax(auto, <flex>), which browsers print as the factor alone.
   const a = t.min.kind === P.GT_AUTO && t.max.kind === P.GT_FR ? trackSizeText(t.max) : trackSizeText(t.min);

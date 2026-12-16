@@ -72,6 +72,15 @@ body { margin: 0; font: 16px/1 sans-serif; }
 .s2 { display: grid; width: 300px; grid-template-columns: repeat(auto-fill, 100px); }
 .t2 { display: grid; width: 300px; row-gap: 10px; grid-template-rows: 30px 30px; }
 
+/* Y: an empty grid shares out its box among the tracks an auto-fit repeat leaves behind, not the
+   copies that collapse with their gutters */
+.y1 { display: grid; width: 300px; grid-template-columns: repeat(auto-fit, 100px) 1fr; }
+.y2 { display: grid; width: 300px; gap: 10px; grid-template-columns: repeat(auto-fit, 100px) 1fr; }
+.y3 { display: grid; height: 200px; grid-template-rows: repeat(auto-fit, 40px) 1fr; }
+
+/* Z: a box that isn't a grid reads back the names an auto-repeat body ends with */
+.z2 { display: block; width: 300px; grid-template-columns: repeat(auto-fill, [a] 50px [b]); }
+
 /* U and X: a box that isn't a grid reads back the template it wrote, repetition and names */
 .u2 { display: block; width: 300px; grid-template-columns: repeat(auto-fit, 120px); }
 .x2 { display: block; width: 300px; grid-template-columns: [a] 50px [b] 50px [c]; }
@@ -103,6 +112,10 @@ body { margin: 0; font: 16px/1 sans-serif; }
 <div class="t2" id="t2"></div>
 <div class="u2" id="u2"></div>
 <div class="x2" id="x2"></div>
+<div class="y1" id="y1"></div>
+<div class="y2" id="y2"></div>
+<div class="y3" id="y3"></div>
+<div class="z2" id="z2"></div>
 <div class="v2" id="v2"><div class="cell"></div></div>
 <div class="w2" id="w2"><div class="cell"></div></div>
 <script src="app.ts"></script>
@@ -168,6 +181,13 @@ console.log("t2.empty-gap=" + getComputedStyle(t2).gridTemplateRows + " h=" + t2
 // A box that isn't a grid container reads back the template it wrote, repetition and names and all.
 console.log("u2.block-repeat=" + cols("u2"));
 console.log("x2.block-names=" + cols("x2"));
+// With no items, an auto-fit repeat's copies collapse before the tracks that stay are sized.
+console.log("y1.empty-fr=" + cols("y1"));
+console.log("y2.empty-fr-gap=" + cols("y2"));
+const y3 = document.getElementById("y3")!;
+console.log("y3.empty-fr-rows=" + getComputedStyle(y3).gridTemplateRows + " h=" + y3.getBoundingClientRect().height);
+// The names an auto-repeat body ends with are part of the template it reads back.
+console.log("z2.block-repeat-names=" + cols("z2"));
 // A lanes box reports the used sizes of its lane axis; the axis the items stack along computes.
 console.log("v2.lanes-cols=" + cols("v2"));
 console.log("v2.lanes-rows=" + rows("v2"));
@@ -228,6 +248,10 @@ at("s2.empty-fill", "100px 100px 100px");
 at("t2.empty-gap", "30px 30px h=70");
 at("u2.block-repeat", "repeat(auto-fit, 120px)");
 at("x2.block-names", "[a] 50px [b] 50px [c]");
+at("y1.empty-fr", "0px 0px 0px 300px");
+at("y2.empty-fr-gap", "0px 0px 300px");
+at("y3.empty-fr-rows", "0px 0px 0px 0px 0px 200px h=200");
+at("z2.block-repeat-names", "repeat(auto-fill, [a] 50px [b])");
 at("v2.lanes-cols", "150px 50px");
 at("v2.lanes-rows", "none");
 at("w2.lanes-rows", "30px 70px");
