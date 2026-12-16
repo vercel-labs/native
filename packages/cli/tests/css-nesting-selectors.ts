@@ -7,6 +7,8 @@
 // property's value stays part of the value, `&` under a pseudo-element matches nothing while
 // nested declarations still style it, a nested list with an invalid item drops the whole rule
 // (only :is()/:where() forgive), and changing a nested @media's condition keeps its child rules.
+// Editing a nested @media block through the CSSOM re-renders in a sheet a script wrote and in the
+// sheet the build compiled, whose compiled copies stand down once the CSSOM takes the sheet over.
 //   node tests/css-nesting-selectors.ts
 
 import { spawnSync } from "node:child_process";
@@ -27,6 +29,7 @@ li:has(strong) { :has(> &) { background-color: rgb(255, 0, 0); } }
 .cp { --foo: { color: red; }; color: rgb(0, 128, 0); }
 .pe::before { content: "x"; color: rgb(0, 0, 255); & { color: rgb(255, 0, 0); } background-color: rgb(0, 128, 0); }
 .inv { & span, ? { color: rgb(255, 0, 0); } :is(b, ?) { color: rgb(0, 128, 0); } }
+.cmq { @media (width > 1px) { color: rgb(0, 128, 0); } }
 </style>
 </head><body>
 <div id="spec" class="a c x">spec</div>
@@ -45,6 +48,7 @@ li:has(strong) { :has(> &) { background-color: rgb(255, 0, 0); } }
 <div id="rpe" class="rpe">rpe</div>
 <div class="rinv"><span id="rinv">rinv</span><b id="rinvb">b</b></div>
 <div id="mq" class="mq">mq</div>
+<div id="cmq" class="cmq">cmq</div>
 <script src="app.ts"></script>
 </body></html>`;
 
@@ -122,6 +126,25 @@ log("cssom insert " + String(at) + " " + String(outer.cssRules.length) + " " + o
 let threw = "no";
 try { outer.insertRule("xwidth: 1px;", 0); } catch (e) { threw = "yes"; }
 log("cssom invalid insert threw " + threw);
+
+// A compiled <style>'s rules live in the build's tables: a change through the CSSOM only reaches
+// the cascade once the sheet stops being compiled, or the compiled copies keep applying.
+const compiledSheet = document.styleSheets[0] as CSSStyleSheet;
+let cmqRule: CSSRule | null = null;
+for (let i = 0; i < compiledSheet.cssRules.length; i++) {
+  const one = compiledSheet.cssRules[i] as CSSRule;
+  if (one.selectorText === ".cmq") cmqRule = one;
+}
+const cmqBlock = (cmqRule as CSSRule).cssRules[0] as CSSMediaRule;
+log("compiled cssom media before " + colour("cmq") + " " + cmqBlock.cssText.split("\\n").join("|"));
+cmqBlock.media.mediaText = "(width > 100000px)";
+log("compiled cssom media off " + colour("cmq"));
+cmqBlock.media.mediaText = "all";
+log("compiled cssom media back " + colour("cmq"));
+cmqBlock.deleteRule(0);
+log("compiled cssom media deleted " + colour("cmq"));
+cmqBlock.insertRule("& { color: rgb(0, 0, 255); }", 0);
+log("compiled cssom media inserted " + colour("cmq"));
 `;
 
 const EXPECTED = [
@@ -151,6 +174,11 @@ const EXPECTED = [
   "cssom outer .p {|  --a: 1;|  & > .q { --b: 2; }|  @media (width > 1px) {|  --c: 3;|  & .r { }|}|  --d: 4;|}",
   "cssom insert 0 4 width: 10px; height: 20px;",
   "cssom invalid insert threw yes",
+  "compiled cssom media before rgb(0, 128, 0) @media (width > 1px) {|  color: rgb(0, 128, 0);|}",
+  "compiled cssom media off rgb(0, 0, 0)",
+  "compiled cssom media back rgb(0, 128, 0)",
+  "compiled cssom media deleted rgb(0, 0, 0)",
+  "compiled cssom media inserted rgb(0, 0, 255)",
 ];
 
 let failed = 0;

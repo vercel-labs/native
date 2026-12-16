@@ -1195,7 +1195,13 @@ export class CSSMediaRule {
 
   /** Hands the block's current rules to the sheet's cascade list and lets the change show. */
   noteChange(): void {
-    if (this.parentStyleSheet !== null) this.parentStyleSheet.rebuildRules();
+    const sheet = this.parentStyleSheet;
+    if (sheet !== null) {
+      sheet.rebuildRules();
+      // A sheet the build compiled keeps its rules in the build's tables, so the cascade list built
+      // here only applies once the sheet stands its compiled copies down — as a deleted rule does.
+      makeLive(sheet);
+    }
     invalidateStyle();
   }
 }
