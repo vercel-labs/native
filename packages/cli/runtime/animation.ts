@@ -1016,6 +1016,17 @@ function mixShadows(el: Element, av: number, bv: number, t: number, current: num
   return shadowRows.register(row);
 }
 
+/**
+ * Forgets an element's transition and animation state. A computed-style read of a pseudo-element
+ * computes a temporary box that never enters the tree, and its baseline has no use after the
+ * read: without this, every read left another box in the state map.
+ */
+export function forgetAnimationState(el: Element): void {
+  states.delete(el);
+  const at = running.indexOf(el);
+  if (at >= 0) running.splice(at, 1);
+}
+
 function stateFor(el: Element): AnimState {
   const st = new AnimState();
   for (let p = 0; p < P.PROP_COUNT; p++) {
