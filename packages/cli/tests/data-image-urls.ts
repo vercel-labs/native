@@ -12,7 +12,8 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { decodeDataImageUrl, isSvgDocument } from "../compiler/data-url-image.ts";
 import { writePrivateBytes } from "../compiler/compile.ts";
-import { WRITTEN_LIMIT, dataImagePath, decodeDataImageUrl as runtimeDecodeDataImageUrl, isReplaceableRenameError } from "../runtime/data-image-url.ts";
+import { WRITTEN_LIMIT, dataImagePath, decodeDataImageUrl as runtimeDecodeDataImageUrl, forgetDataImagePath, isReplaceableRenameError } from "../runtime/data-image-url.ts";
+import { RUNTIME_DATA_LIMIT, RuntimeDataCache, type RuntimeDataFile } from "../runtime/data-image-cache.ts";
 import { isAbsolutePath } from "../runtime/assets.ts";
 import { decodePng, encodePng } from "./png.ts";
 
@@ -299,6 +300,83 @@ const svgUtf8 = (fill: string): string => `data:image/svg+xml;utf8,${svg(fill)}`
   check("an EEXIST Windows build rename replaces the target",
     renames === 2 && Buffer.from(readFileSync(winTarget)).equals(Buffer.from([1, 2, 3])));
   rmSync(winDir, { recursive: true, force: true });
+}
+
+// The runtime keeps a bounded number of the data: URLs a page set: past RUNTIME_DATA_LIMIT the
+// least recently used ones are dropped, their IMAGE_FILES entries given back to the next URL rather
+// than growing the table, and their files removed. A page that sets a fresh data: URL every frame
+// grows neither the tables nor the private directory that way.
+{
+  const dropped: string[] = [];
+  const droppedFiles: RuntimeDataFile[] = [];
+  const files = ["build.png"];
+  const cache = new RuntimeDataCache(RUNTIME_DATA_LIMIT, (url: string, entry: RuntimeDataFile) => {
+    dropped.push(url);
+    droppedFiles.push(entry);
+  });
+  // The URL set k-th gets IMAGE_FILES entry k + 1, after the one the build resolved.
+  const slotOf = (k: number): number => k + 1;
+  const urlAt = (k: number): string => `data:image/png;base64,${b64(Buffer.from(`runtime-${k}`))}`;
+  for (let k = 0; k < RUNTIME_DATA_LIMIT; k++) cache.add(urlAt(k), `file-${k}.png`, files);
+  check("the cache keeps the bound and the table holds one entry each",
+    cache.size === RUNTIME_DATA_LIMIT && files.length === RUNTIME_DATA_LIMIT + 1,
+    `${cache.size} URLs, ${files.length} entries`);
+  check("nothing is dropped before the bound", dropped.length === 0, dropped.join(","));
+  check("a URL the page set is found", cache.get(urlAt(0))?.index === slotOf(0));
+
+  // urlAt(0) was just used, so urlAt(1) is now the least recently used one.
+  const entered = cache.add(urlAt(RUNTIME_DATA_LIMIT), "file-new.png", files);
+  check("past the bound the least recently used URL is dropped", dropped.join(",") === urlAt(1), dropped.join(","));
+  check("a dropped URL's entry holds no stale file",
+    files[slotOf(1)] === "file-new.png", JSON.stringify(files.slice(0, 3)));
+  check("the entry it gave back is reused rather than growing the table",
+    entered.index === slotOf(1) && files.length === RUNTIME_DATA_LIMIT + 1, `${entered.index}, ${files.length}`);
+  check("a dropped URL is no longer held", cache.get(urlAt(1)) === undefined);
+  check("a URL still held keeps its entry", cache.get(urlAt(0))?.index === slotOf(0));
+  check("the dropped URL is reported with the file it named",
+    droppedFiles.length === 1 && droppedFiles[0]!.path === "file-1.png" && droppedFiles[0]!.index === slotOf(1),
+    JSON.stringify(droppedFiles));
+
+  // Every URL set after the bound goes into the entry the one before gave back.
+  for (let k = 0; k < 4 * RUNTIME_DATA_LIMIT; k++) {
+    cache.add(urlAt(RUNTIME_DATA_LIMIT + 1 + k), `file-${RUNTIME_DATA_LIMIT + 1 + k}.png`, files);
+  }
+  check("a page that keeps setting URLs doesn't grow the table",
+    files.length === RUNTIME_DATA_LIMIT + 1 && cache.size === RUNTIME_DATA_LIMIT,
+    `${files.length} entries, ${cache.size} URLs`);
+  check("every dropped URL is dropped once", new Set(dropped).size === dropped.length,
+    `${dropped.length} drops, ${new Set(dropped).size} URLs`);
+
+  const cleared = new RuntimeDataCache(RUNTIME_DATA_LIMIT, () => { throw new Error("nothing to drop"); });
+  const firstTable = ["build.png"];
+  cleared.add(urlAt(0), "file-0.png", firstTable);
+  cleared.clear();
+  check("a new image table drops what the old one held",
+    cleared.size === 0 && cleared.get(urlAt(0)) === undefined);
+  // The build replaces IMAGE_FILES itself, so a URL set after the clear appends to that table.
+  const replaced = ["build.png"];
+  const entry = cleared.add(urlAt(0), "file-0.png", replaced);
+  check("a URL set after the clear starts the table it is given",
+    entry.index === 1 && replaced.length === 2 && replaced[1] === "file-0.png", JSON.stringify(replaced));
+  check("the runtime's bound leaves the decoded files a longer table",
+    RUNTIME_DATA_LIMIT < WRITTEN_LIMIT, `${RUNTIME_DATA_LIMIT} vs ${WRITTEN_LIMIT}`);
+}
+
+// Forgetting a URL the runtime dropped removes the file it wrote, and leaves it writable again: a
+// page that sets it once more gets its picture back. A file another URL names stays where it is.
+{
+  const url = pngUrl([41, 42, 43]);
+  const other = pngUrl([44, 45, 46]);
+  const path = dataImagePath(url);
+  const otherPath = dataImagePath(other);
+  check("a runtime URL is written to the private directory", existsSync(path) && existsSync(otherPath));
+  forgetDataImagePath(url);
+  check("forgetting a URL removes its file", !existsSync(path));
+  check("forgetting a URL leaves another URL's file alone", existsSync(otherPath));
+  check("a forgotten URL is written again", dataImagePath(url) === path && existsSync(path));
+  check("a forgotten URL that is written again is remembered", dataImagePath(url) === path);
+  rmSync(path, { force: true });
+  rmSync(otherPath, { force: true });
 }
 
 // The runtime remembers at most WRITTEN_LIMIT written URLs, least recently used first: a URL past

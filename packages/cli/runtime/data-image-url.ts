@@ -125,6 +125,26 @@ function stageAndRename(dir: string, target: string, ext: string, bytes: Uint8Ar
 }
 
 /**
+ * Forgets a URL the caller no longer holds, and removes the file it was written to: the runtime
+ * keeps a bounded number of data: URLs a page set (see RUNTIME_DATA_LIMIT in data-image-cache.ts),
+ * and a page that sets a fresh one every frame must not fill the private directory either. A URL
+ * forgotten here is decoded and written once more if a page sets it again. Only the file this
+ * module wrote for the URL is removed, by the path it recorded itself.
+ */
+export function forgetDataImagePath(url: string): void {
+  const key = urlKey(url);
+  const path = written.get(key);
+  written.delete(key);
+  failed.delete(key);
+  if (path === undefined) return;
+  try {
+    rmSync(path, { force: true });
+  } catch {
+    // Already gone, or not ours to remove: the table is what a later call goes by.
+  }
+}
+
+/**
  * Writes the bytes a data: image URL carries into the private directory, and answers the absolute
  * path the image loaders read. "" for a URL that isn't a decodable image, one over the byte limit,
  * or a directory that isn't this user's: the caller leaves the image unloaded, as an element with
