@@ -81,6 +81,24 @@ p { margin: 0; }
     <div id="pctChild" style="height: 50%"></div>
   </div>
 </div>
+<!-- An intrinsic keyword on an auto-height block is measured from the block itself, and the
+     measurement must not leave a percentage height inside it resolved against the height the block
+     happened to have: the child keeps its content height, as it does in the same block with no
+     keyword at all. -->
+<div style="width: 200px">
+  <div id="pctAuto" style="max-height: max-content">
+    <div style="height: 20px"></div>
+    <div id="pctAutoChild" style="height: 50%">x</div>
+  </div>
+  <div id="pctAutoMin" style="min-height: min-content">
+    <div style="height: 20px"></div>
+    <div id="pctAutoMinChild" style="height: 50%">x</div>
+  </div>
+  <div id="pctRef">
+    <div style="height: 20px"></div>
+    <div id="pctRefChild" style="height: 50%">x</div>
+  </div>
+</div>
 <!-- A min-content minimum is a border-box height: the padding counts once, whether box-sizing
      puts it inside the 50px of content or around it. -->
 <div class="col-fill" style="width: 200px">
@@ -96,7 +114,8 @@ function size(id: string): string {
   return Math.round(r.width) + "x" + Math.round(r.height);
 }
 for (const id of ["rowX", "rowY", "colY", "colX", "minW", "maxW", "maxH", "fitWith", "fitC",
-  "paraCap", "paraAuto", "paraWide", "pctItem", "pctChild", "padContent", "padBorder"]) {
+  "paraCap", "paraAuto", "paraWide", "pctItem", "pctChild", "pctAutoChild", "pctAutoMinChild",
+  "pctRefChild", "padContent", "padBorder"]) {
   console.log(id + " " + size(id));
 }
 `;
@@ -151,6 +170,15 @@ check("max-height: max-content keeps the wrapped paragraph taller than one line"
 check("an intrinsic max-height leaves a percentage height against the item's own height",
   heightOf("pctChild") === 30, got("pctChild"));
 check("the intrinsic max-height caps the item at its content height", heightOf("pctItem") === 60, got("pctItem"));
+// Measuring an auto-height block for an intrinsic keyword must put it back at its content height
+// rather than at the height it happened to have (zero before its first layout), or the percentage
+// inside it resolves against that height and collapses.
+check("an intrinsic max-height leaves a percentage in an auto-height block its content height",
+  heightOf("pctAutoChild") === heightOf("pctRefChild") && heightOf("pctRefChild") > 0,
+  `keyword ${got("pctAutoChild")}, no keyword ${got("pctRefChild")}`);
+check("an intrinsic min-height leaves a percentage in an auto-height block its content height",
+  heightOf("pctAutoMinChild") === heightOf("pctRefChild") && heightOf("pctRefChild") > 0,
+  `keyword ${got("pctAutoMinChild")}, no keyword ${got("pctRefChild")}`);
 // The keyword names a border-box height, so the item's padding is counted once and not again.
 check("min-height: min-content counts a content-box padding once", heightOf("padContent") === 70, got("padContent"));
 check("min-height: min-content counts a border-box padding once", heightOf("padBorder") === 70, got("padBorder"));

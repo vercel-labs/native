@@ -62,14 +62,18 @@ export function intrinsicBlockH(el: Node, u: number, cbW: number, cbH: number, i
 /**
  * Puts a box back the way it was laid out before an intrinsic block size was measured from it. A
  * box with a height of its own takes that height again, so a percentage inside it resolves against
- * its specified height rather than against none; without one it takes the height it had, and with
- * neither it is laid out for its content, as a box whose height is `auto` is.
+ * its specified height rather than against none. A box with an `auto` height is laid out for its
+ * content instead, as a box whose height is `auto` is: the height it had used may be one the
+ * measurement itself gave it — zero before the box's first layout — and a percentage inside it
+ * would then resolve against a height the box doesn't have (CSS 2.1 §10.5).
  */
 function restoreHeight(el: Node, cbW: number, cbH: number, keepW: number, keepH: number): void {
   const own = specH(el, cbW, cbH);
-  const h = Number.isNaN(own) ? keepH : own;
-  if (!Number.isNaN(h)) layoutBox(el, cbW, cbH, keepW, h, false);
-  else if (el.w !== keepW || el.h !== keepH) layoutBox(el, cbW, cbH, keepW, NaN, false, true);
+  if (!Number.isNaN(own)) {
+    layoutBox(el, cbW, cbH, keepW, own, false);
+    return;
+  }
+  if (el.w !== keepW || el.h !== keepH) layoutBox(el, cbW, cbH, keepW, NaN, false, true);
 }
 
 /** The number of rows a textarea's box is tall, from its rows attribute (2 by default). */
