@@ -255,21 +255,30 @@ export function parseCounterStyle(name: string, body: string, warn?: (why: strin
       }
       case "additive-symbols": {
         if (value.toLowerCase() === "none") break;
+        // A later declaration replaces the earlier pairs, as `symbols` does, so the style that
+        // formats and the descriptor CSSOM reports are the same pairs.
+        const pairs: { value: number; symbol: string }[] = [];
+        let unreadable = false;
         for (const part of commaParts(value)) {
           const m = /^([-+]?\d+)\s+([\s\S]+)$/.exec(part);
           if (m === null) {
             note(`unreadable additive-symbols entry '${part}'`);
+            unreadable = true;
             continue;
           }
           const sym = readSymbol(m[2], 0);
           if (sym === null || sym[1] !== m[2].length) {
             note(`unreadable symbol '${m[2]}'`);
+            unreadable = true;
             continue;
           }
-          style.additive.push({ value: parseInt(m[1], 10), symbol: sym[0] });
+          pairs.push({ value: parseInt(m[1], 10), symbol: sym[0] });
         }
+        // A value with no readable pair is not a valid value, so the earlier declaration stands.
+        if (unreadable && pairs.length === 0) break;
         // A browser wants the pairs in descending order of value; the formatter walks them down.
-        style.additive.sort((a, b) => b.value - a.value);
+        pairs.sort((a, b) => b.value - a.value);
+        style.additive = pairs;
         style.set |= SET_ADDITIVE;
         record(prop, value);
         break;
@@ -594,6 +603,15 @@ export function markerCounterText(spec: CounterStyleSpec, value: number, lookup:
 }
 
 /**
+ * §7's complex predefined counter styles: for these, `range: auto` is the range the spec defines
+ * for the style, not the one `auto` gives its system.
+ */
+const COMPLEX_PREDEFINED = ["japanese", "japanese-formal", "japanese-informal", "korean-hangul",
+  "korean-hangul-formal", "korean-hanja", "korean-hanja-informal", "korean-hanja-formal",
+  "simp-chinese-formal", "simp-chinese-informal", "trad-chinese-formal", "trad-chinese-informal",
+  "ethiopic-numeric"];
+
+/**
  * A style that extends another, with the descriptors its rule left out filled in from the base.
  * Returns null when the base is unknown, which leaves the style undefined (as in a browser).
  */
@@ -609,7 +627,14 @@ export function resolveCounterStyle(spec: CounterStyleSpec, lookup: StyleLookup,
   const out: CounterStyleSpec = { ...resolved, name: spec.name, set: spec.set };
   if (spec.set & SET_SYMBOLS) out.symbols = spec.symbols;
   if (spec.set & SET_ADDITIVE) out.additive = spec.additive;
-  if (spec.set & SET_RANGE) out.ranges = spec.ranges;
+  // `range: auto` is what `auto` gives the extended system, except when that style is one of §7's
+  // complex predefined styles, where it is the style's defined range (§3.5); an explicit range
+  // wins either way.
+  if (spec.set & SET_RANGE) {
+    out.ranges = spec.ranges.length === 0 && COMPLEX_PREDEFINED.indexOf(resolved.name) >= 0
+      ? resolved.ranges
+      : spec.ranges;
+  }
   if (spec.set & SET_PAD) {
     out.padWidth = spec.padWidth;
     out.padSymbol = spec.padSymbol;

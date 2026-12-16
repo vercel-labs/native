@@ -100,6 +100,21 @@ check("`extends` with `range: auto` overrides the base range",
   withBase !== null && withBase.ranges.length === 0 && formatCounter(withBase, 3, lookup) === "A",
   JSON.stringify(withBase === null ? null : withBase.ranges));
 
+// `range: auto` on a style that extends a complex predefined style is that style's defined range
+// (§3.5), so a value past it drops to the base's fallback instead of overrunning the pairs.
+const informal = row("informal", "system: extends japanese-informal; range: auto;");
+const withInformal = resolveCounterStyle(informal, lookup);
+check("`range: auto` extending a complex predefined style keeps its defined range",
+  withInformal !== null && JSON.stringify(withInformal.ranges) === "[[-9999,9999]]",
+  JSON.stringify(withInformal === null ? null : withInformal.ranges));
+check("a value past a complex predefined style's range falls back",
+  withInformal !== null && formatCounter(withInformal, 10000, lookup) === "一〇〇〇〇",
+  JSON.stringify(withInformal === null ? null : formatCounter(withInformal, 10000, lookup)));
+check("a value inside a complex predefined style's range keeps the base's pairs",
+  withInformal !== null && formatCounter(withInformal, 9999, lookup) === "九千九百九十九" &&
+  formatCounter(withInformal, 11, lookup) === "十一",
+  JSON.stringify(withInformal === null ? null : formatCounter(withInformal, 9999, lookup)));
+
 // --- system: the initial value is symbolic, so a symbols-only rule repeats them
 const defsys = row("defsys", "symbols: A B;");
 check("system defaults to symbolic", defsys.system === "symbolic", defsys.system);
@@ -154,6 +169,31 @@ check("a later range is the recorded range",
   JSON.stringify(recorded("system: cyclic; symbols: A B; range: 1 2; range: 3 4;")));
 check("an invalid later range keeps the earlier recorded one",
   rangeText(recorded("system: cyclic; symbols: A B; range: 1 2; range: 1 2,;")) === "1 2");
+
+// --- a repeated `additive-symbols` replaces the pairs it overrides, so the row, the format and
+// the recorded descriptor all carry the same pairs
+const replaced = row("replaced", "system: additive; additive-symbols: 10 X; additive-symbols: 1 I;");
+check("a later additive-symbols replaces the earlier pairs",
+  JSON.stringify(replaced.additive) === JSON.stringify([{ value: 1, symbol: "I" }]),
+  JSON.stringify(replaced.additive));
+check("a style formats with the additive pairs that replaced the earlier ones",
+  formatCounter(replaced, 11, lookup) === "IIIIIIIIIII" && formatCounter(replaced, 10, lookup) === "IIIIIIIIII",
+  `${formatCounter(replaced, 11, lookup)} / ${formatCounter(replaced, 10, lookup)}`);
+const additiveText = (d: { prop: string; text: string }[]): string | null =>
+  d.find((x) => x.prop === "additive-symbols")?.text ?? null;
+// What a CSSOM read reports and what the row carries must be the same pairs, for the same rule.
+const repeatedBody = "system: additive; additive-symbols: 10 X; additive-symbols: 1 I;";
+const repeatedText = additiveText(recorded(repeatedBody)) ?? "";
+const fromText = row("replaced", `system: additive; additive-symbols: ${repeatedText};`);
+check("the recorded additive-symbols names the pairs the row carries",
+  repeatedText === "1 I" &&
+  JSON.stringify(fromText.additive) === JSON.stringify(replaced.additive) &&
+  formatCounter(fromText, 11, lookup) === formatCounter(replaced, 11, lookup),
+  `${repeatedText}: ${JSON.stringify(fromText.additive)} vs ${JSON.stringify(replaced.additive)}`);
+check("an unreadable later additive-symbols keeps the earlier pairs and its recorded text",
+  JSON.stringify(row("kept", "system: additive; additive-symbols: 10 X; additive-symbols: 1X;").additive) ===
+    JSON.stringify([{ value: 10, symbol: "X" }]) &&
+  additiveText(recorded("system: additive; additive-symbols: 10 X; additive-symbols: 1X;")) === "10 X");
 
 // --- CSSOM setters: an invalid value leaves the previous one in place
 const base0 = recorded("system: cyclic; symbols: A B;");
