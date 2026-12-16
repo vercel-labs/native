@@ -569,6 +569,9 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
       h = layoutTable(el, inlineAvail, basis, plL, ptL);
       blockFlow = true;
     } else if (hasOwnText(el) || el.isTextNode) {
+      // A block's own text is its content, so align-content places it (§5.4) just as it places
+      // child boxes. A text node has no alignment of its own to apply.
+      blockContainer = !el.isTextNode;
       if (flow !== undefined && flow.ctx.boxes.length > 0) {
         // Floats reach into the text, so it needs the line breaker that knows where they are.
         h = layoutOwnText(el, inlineAvail, plL, ptL, flow.ctx, flow.x, flow.y);
@@ -757,8 +760,10 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
   // content box at the content edge, so when the button is taller than what it holds, the content
   // moves down to the middle: the fragments and line baselines it made, and the boxes those lines
   // placed. This happens for every layout of the button, so a later one (after its text changed,
-  // say) puts the content where the first one did.
-  if (el.tagName === "BUTTON" && blockFlow && el.lines.length === 0) {
+  // say) puts the content where the first one did. An align-content of the button's own replaces
+  // that default (CSS Box Alignment 3 §5.4), so the two shifts never add up.
+  if (el.tagName === "BUTTON" && blockFlow && el.lines.length === 0 &&
+    el.sv[P.P_ALIGN_CONTENT] === P.AC_NORMAL) {
     const spare = el.contentH - contentH;
     if (spare > 0) shiftContent(el, spare / 2);
   }
