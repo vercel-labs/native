@@ -11380,6 +11380,15 @@ export class CustomElementRegistry {
     const upgraded = upgradeSubtree(root);
     for (const el of upgraded) if (el.isConnected) fireConnected(el);
     invalidateStyle();
+    // An upgrade puts an instance of the class in the tree where the old element was, and a
+    // form-associated definition changes which elements a form lists and labels, so a collection
+    // a page kept is brought up to date here, as a mutation brings it up to date: it holds the
+    // element the upgrade left in the tree, and it lists a newly form-associated element before
+    // the getter is read again.
+    if (upgraded.length > 0) {
+      if (hasLiveLists()) refreshLiveCollections();
+      else refreshLabelsIfHeld();
+    }
   }
 }
 

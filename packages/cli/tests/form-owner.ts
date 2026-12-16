@@ -254,6 +254,19 @@ customElements.define("cat-early", CatEarly, { formAssociated: true });
 const earlyNow = cats.querySelector("cat-early") as HTMLElement;
 log("early after " + yes(cats.elements.indexOf(earlyNow) >= 0) + " stale " + yes(cats.elements.indexOf(early) >= 0));
 
+// A collection a page kept before the define() follows the upgrade itself: it lists the newly
+// form-associated element and holds the instance the upgrade left in the tree, without the getter
+// being read again in between.
+const warm = document.createElement("cat-warm") as HTMLElement;
+warm.setAttribute("name", "warm");
+cats.appendChild(warm);
+const keptWarm = cats.elements;
+class CatWarm extends HTMLElement {
+}
+customElements.define("cat-warm", CatWarm, { formAssociated: true });
+const warmNow = cats.querySelector("cat-warm") as HTMLElement;
+log("warm kept " + yes(keptWarm.indexOf(warmNow) >= 0) + " stale " + yes(keptWarm.indexOf(warm) >= 0));
+
 // Enter goes through the default button once the steps below type into each text field.
 function onSubmit(where: string): (e: Event) => void {
   return (e: Event) => {
@@ -314,6 +327,9 @@ const EXPECTED = [
   // An element upgraded by a later define() records the flag then; the element it replaced is stale.
   "early before no",
   "early after yes stale no",
+  // A collection kept before a define() is refreshed by the upgrade: the form-associated element
+  // joins it and the element the upgrade replaced is not in it.
+  "warm kept yes stale no",
   // Enter submits through the default button: the image before the button inside the form, the
   // image that names the form from outside it, and the button that comes before its image.
   "dflt submit by dflt-img",
