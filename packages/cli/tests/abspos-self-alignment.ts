@@ -1,7 +1,8 @@
 // `align-self`, `justify-self` and `place-self` on an absolutely positioned box: any value but
 // `normal` and `stretch` leaves the box its fit-content size and aligns its margin box inside the
 // inset-modified containing block (CSS Position 3 §§4.1, 4.3; CSS Box Alignment 3 §§6.1-6.2), in
-// the containing block's writing mode, with `self-*` keywords read from the box's own direction.
+// the containing block's writing mode, with `self-*` keywords and the fallback of a baseline
+// position read from the box's own edges, and in a grid area's axes where those turn.
 // An overflowing box without `unsafe` is kept inside the containing block (Box Alignment 3
 // §4.4.1.2).
 //   node tests/abspos-self-alignment.ts
@@ -12,6 +13,9 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 
 // Each case is an item inside a 100x80 containing block at (0, 0); its content is a 20x10 block.
+// A square one, so that the grid cases read the same whichever way its tracks are measured.
+const GRID_VERTICAL = "display: grid; width: 80px; height: 80px; " +
+  "writing-mode: vertical-rl; grid-template: 1fr / 1fr;";
 const CASES: [id: string, cb: string, item: string][] = [
   ["center", "", "inset: 0; place-self: center;"],
   ["endStart", "", "inset: 0; align-self: end; justify-self: start;"],
@@ -29,13 +33,18 @@ const CASES: [id: string, cb: string, item: string][] = [
   ["vrlStart", "writing-mode: vertical-rl;", "inset: 0; height: 10px; align-self: start; justify-self: end;"],
   ["overflow", "", "inset: 0; width: 140px; height: 10px; justify-self: center;"],
   ["unsafe", "", "inset: 0; width: 140px; height: 10px; justify-self: unsafe center;"],
+  ["rtlBaseline", "", "inset: 0; justify-self: baseline; direction: rtl;"],
+  ["rtlLastBaseline", "", "inset: 0; justify-self: last baseline; direction: rtl;"],
+  ["gridVertFill", GRID_VERTICAL, "inset: 0;"],
+  ["gridVertEnd", GRID_VERTICAL, "inset: 0; width: 20px; height: 10px; justify-self: end; align-self: start;"],
+  ["gridVertStart", GRID_VERTICAL, "inset: 0; width: 20px; height: 10px; justify-self: start; align-self: end;"],
 ];
 
 const PAGE = `<!doctype html>
 <html><head><meta name="native-window" content="width=400, height=1400"><style>
 body { margin: 0; }
 .cb { position: relative; width: 100px; height: 80px; margin-bottom: 4px; }
-.item { position: absolute; background: lime; }
+.item { position: absolute; background: lime; grid-row: 1; grid-column: 1; }
 .item::before { content: ""; display: block; width: 20px; height: 10px; }
 </style></head><body>
 ${CASES.map(([id, cb, item]) =>
@@ -88,6 +97,17 @@ const EXPECTED: Record<string, string> = {
   // Too wide for the block: kept covering it from the start edge rather than centered past it.
   overflow: "0,0,140x10",
   unsafe: "-20,0,140x10",
+  // A baseline position has no baseline to share, so it falls back to `safe self-start`, which is
+  // the box's own start edge: the right one when it runs right to left (CSS Box Alignment 3 §4.2).
+  rtlBaseline: "80,0,20x80",
+  // `last baseline` falls back to `safe self-end`, the box's own left edge here.
+  rtlLastBaseline: "0,0,20x80",
+  // The cell of an 80x80 vertical-rl grid, which the two cases below align within.
+  gridVertFill: "0,0,80x80",
+  // A grid area's axes run down the page even though its box is measured in page space, so
+  // align-self starts this one at the right edge of the cell and justify-self ends it at the bottom.
+  gridVertEnd: "60,70,20x10",
+  gridVertStart: "0,0,20x10",
 };
 
 let failed = 0;

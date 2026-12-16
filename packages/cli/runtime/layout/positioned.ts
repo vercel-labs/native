@@ -171,8 +171,10 @@ const SA_UNSAFE = 32;
  * Box Alignment 3 §6.1); `flex-start`/`flex-end` are `start`/`end` outside a flex container;
  * `self-start`/`self-end` name the box's own edges, which the containing block's writing mode may
  * put on the other side; `left`/`right` are line-left/line-right in the inline axis and `start` in
- * the block axis; a baseline position takes its fallback, `start` for `first baseline` and `end`
- * for `last baseline` (§9.1); `stretch` falls back to `flex-start` where it can't fill (§6.1).
+ * the block axis; a baseline position takes its fallback, `safe self-start` for `first baseline` and
+ * `safe self-end` for `last baseline` (§4.2), which are the box's own edges as well, so a box
+ * running the other way from its containing block still starts from its own side; `stretch` falls
+ * back to `flex-start` where it can't fill (§6.1).
  */
 function absSelfAlign(el: Node, cbEl: Node, horizontal: boolean, turnedCb: boolean, cbRl: boolean,
   cbInlineMirrored: boolean): number {
@@ -201,8 +203,10 @@ function absSelfAlign(el: Node, cbEl: Node, horizontal: boolean, turnedCb: boole
   switch (v) {
     case P.A_STRETCH: pos = start; flags |= SA_STRETCH; break;
     case P.A_CENTER: pos = SA_CENTER; break;
-    case P.A_START: case P.A_FLEX_START: case P.A_BASELINE: pos = start; break;
-    case P.A_END: case P.A_FLEX_END: case P.A_LAST_BASELINE: pos = end; break;
+    case P.A_START: case P.A_FLEX_START: pos = start; break;
+    case P.A_END: case P.A_FLEX_END: pos = end; break;
+    case P.A_BASELINE: pos = selfStartHigh ? SA_HIGH : SA_LOW; break;
+    case P.A_LAST_BASELINE: pos = selfStartHigh ? SA_LOW : SA_HIGH; break;
     case P.A_SELF_START: pos = selfStartHigh ? SA_HIGH : SA_LOW; break;
     case P.A_SELF_END: pos = selfStartHigh ? SA_LOW : SA_HIGH; break;
     case P.A_LEFT: case P.A_RIGHT: {
@@ -295,11 +299,14 @@ export function placeOutOfFlow(el: Node): void {
   // frame — at the inline start down the page. The static positions are recorded in those axes, so
   // the two swap over. The initial containing block is the viewport, which takes the page's axes.
   const cbEl = cb !== null ? cb : document.documentElement as Node;
-  const turnedCb = cb !== null
-    ? !inlineCb && !gridArea && cb.vtext !== 0
+  // Whether the containing block's own axes run down the page: a grid area's box is measured in page
+  // space, but its axes still turn with the grid's writing mode (CSS Writing Modes 3 §7.1).
+  const cbTurned = cb !== null
+    ? !inlineCb && (gridArea || cb.vtext !== 0)
     : isVerticalText(cbEl);
+  const turnedCb = cbTurned && !gridArea;
   const cbWm = usedWritingMode(cbEl);
-  const cbRl = turnedCb && cbWm !== P.WM_VERTICAL_LR && cbWm !== P.WM_SIDEWAYS_LR;
+  const cbRl = cbTurned && cbWm !== P.WM_VERTICAL_LR && cbWm !== P.WM_SIDEWAYS_LR;
   const blockPadStart = turnedCb ? (cbRl ? borderRight(cbEl) : borderLeft(cbEl)) : padX;
   // The inline axis runs down the page in a turned frame; whether it runs up it instead is what
   // mirrors the inline start onto the bottom edge, as a right-to-left line does in every vertical
@@ -355,9 +362,10 @@ export function placeOutOfFlow(el: Node): void {
   // layoutBox takes the inline size first; a horizontal box in that containing block keeps the
   // page's axes, where the width comes first.
   // The self-alignment along each physical axis; `normal` keeps the stretch-fit sizing and the
-  // inset-and-margin placement below.
-  const alX = absSelfAlign(el, cbEl, true, turnedCb, cbRl, inlineTurned);
-  const alY = absSelfAlign(el, cbEl, false, turnedCb, cbRl, inlineTurned);
+  // inset-and-margin placement below. It follows the containing block's own axes, which a grid area
+  // still has even though its box and its offsets are measured in page space.
+  const alX = absSelfAlign(el, cbEl, true, cbTurned, cbRl, cbTurned && inlineMirrored(cbEl));
+  const alY = absSelfAlign(el, cbEl, false, cbTurned, cbRl, cbTurned && inlineMirrored(cbEl));
   const fillX = absStretchFits(alX);
   const fillY = absStretchFits(alY);
 
