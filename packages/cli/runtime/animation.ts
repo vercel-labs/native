@@ -550,12 +550,20 @@ function settle(held: Animation | null, canceled: boolean = false): void {
  *  walking. */
 let pendingHandlers: (() => void)[] = [];
 
-/** Runs the pending settled handlers, including handlers a handler settles. */
+/** Runs the pending settled handlers, including handlers a handler settles. One handler that
+ *  throws does not cost the rest of its batch its run: the error is reported the way an uncaught
+ *  callback error is reported elsewhere in the runtime, and the queue keeps draining. */
 function runHandlers(): void {
   while (pendingHandlers.length > 0) {
     const handlers = pendingHandlers;
     pendingHandlers = [];
-    for (const handler of handlers) handler();
+    for (const handler of handlers) {
+      try {
+        handler();
+      } catch (error) {
+        console.error("Uncaught " + String(error));
+      }
+    }
   }
 }
 
@@ -626,6 +634,9 @@ function cancelAnimation(held: Animation): void {
   dirty.layout = true;
   markFullPaint();
   syncRunning(held.el, st);
+  // A script's cancel() settles oncancel here: with nothing else running there may be no later
+  // frame to drain it, and the handler would wait for an unrelated update.
+  runHandlers();
 }
 
 /** How long a transition has been in its active phase, in ms. */
@@ -1148,6 +1159,9 @@ export function noteComputed(el: Element): void {
     copyBase(el, st);
     st.props.length = 0;
     st.settled = true;
+    // This path returns before the pass that drains settled handlers, and the element may have
+    // nothing left to animate, so its oncancel handlers run here.
+    runHandlers();
     for (const a of st.anims) if (a !== null && a.customs.length > 0) dirty.style = true;
     // A run a script started still shows its value: a pseudo-element's style carrier is a
     // display:none child, and the box that paints with it reads the value from its style.
