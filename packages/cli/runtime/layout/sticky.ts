@@ -23,13 +23,20 @@ function scrollerOf(el: Node): [Node | null, boolean] {
   return [null, false];
 }
 
+/** Whether a sticky box holds an inset on this axis, so it moves along it. */
+function sticksOn(el: Node, horizontal: boolean): boolean {
+  const startP = horizontal ? P.P_LEFT : P.P_TOP;
+  const endP = horizontal ? P.P_RIGHT : P.P_BOTTOM;
+  return el.su[startP] !== P.U_AUTO || el.su[endP] !== P.U_AUTO;
+}
+
 /**
- * The box that constrains a sticky box: its nearest block container ancestor's content box. A
- * sticky table part — a row group, a row, a cell — is constrained by the table it belongs to
- * instead: its row is only as tall as the cell itself, so a cell bounded by its row could never
+ * The box that constrains a sticky box on one axis: its nearest block container ancestor's content
+ * box. A sticky table part — a row group, a row, a cell — is constrained by the table it belongs
+ * to instead: its row is only as tall as the cell itself, so a cell bounded by its row could never
  * stick (CSS Position 3, sticky positioning of table parts).
  */
-function containingBox(el: Node): Node | null {
+function containingBox(el: Node, horizontal: boolean): Node | null {
   if (isTableInternal(display(el))) {
     // A cell is kept in its row: when the row, or a group above it, sticks, the row carries the
     // cell with it (its sticky shift is added to every descendant), and the cell itself must not
@@ -40,14 +47,18 @@ function containingBox(el: Node): Node | null {
       for (let a: Node | null = row; a !== null; a = a.parentElement) {
         const d = display(a);
         if (d === P.D_TABLE || d === P.D_INLINE_TABLE) break;
-        if (a.sv[P.P_POSITION] === P.POS_STICKY) return row;
+        // Only a row that sticks on this axis carries the cell along it: a row with left and
+        // right insets alone leaves the cell's vertical shift to the cell, so bounding the cell
+        // by the row here would pin it vertically to a row that never moves that way.
+        if (a.sv[P.P_POSITION] === P.POS_STICKY && sticksOn(row, horizontal)) return row;
       }
     }
     for (let a = el.parentElement; a !== null; a = a.parentElement) {
       const d = display(a);
       // A sticky ancestor already carries this part with it (a row that sticks takes its cells
-      // along), so the part is bounded by that ancestor rather than by the table as well.
-      if (a.sv[P.P_POSITION] === P.POS_STICKY) return a;
+      // along), so the part is bounded by that ancestor rather than by the table as well. That
+      // holds on the axis the ancestor sticks on, which the caller asks about.
+      if (a.sv[P.P_POSITION] === P.POS_STICKY && sticksOn(a, horizontal)) return a;
       if (d === P.D_TABLE || d === P.D_INLINE_TABLE) return a;
     }
   }
@@ -90,7 +101,7 @@ export function stickyShift(el: Node, horizontal: boolean): number {
 
   // The box's own place, and its containing block's content box, in the scroller's coordinates.
   const pos = offsetIn(el, sc, horizontal) ?? 0;
-  let cb = containingBox(el);
+  let cb = containingBox(el, horizontal);
   let cbPos = cb === null ? null : offsetIn(cb, sc, horizontal);
   if (cb === null || cbPos === null) {
     cb = sc;
