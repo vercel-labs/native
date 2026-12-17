@@ -54,7 +54,7 @@ int main(void) {
       c.count = 2;
       c.bw = 60; c.bh = 50;
       c.m.m[0] = 2; c.m.m[5] = 2;
-      int lowered = scene_chunk_gpu(&s, NULL, &c, 400, 300);
+      int lowered = scene_chunk_gpu(&s, &c, 400, 300);
       check("a shadowed-text chunk falls back", lowered == 0, "");
       char detail[128];
       snprintf(detail, sizeof(detail), "shadow_count=%d draw_count=%d", s.shadow_count, s.draw_count);

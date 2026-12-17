@@ -383,8 +383,8 @@ function embeddedText(el: Element): string {
     // A password field contributes its bullets, as Chrome names with it: the plaintext never
     // reaches the name around it.
     if ((el.getAttribute("type") ?? "text").toLowerCase() === "password") {
-      const v = (el as any).value;
-      const text = v === undefined || v === null ? "" : String(v);
+      if (!(el instanceof HTMLInputElement)) return "";
+      const text = el.value;
       let masked = "";
       for (let i = 0; i < text.length; i++) masked += "•";
       return masked;
@@ -392,7 +392,7 @@ function embeddedText(el: Element): string {
     return el.getAttribute("value") ?? "";
   }
   // A field's text may be its own or the #text child a DOM read of it gave it; both are its value.
-  if (tag === "textarea") return (el as HTMLTextAreaElement).value;
+  if (tag === "textarea") return el instanceof HTMLTextAreaElement ? el.value : "";
   if (tag === "select") return selectText(el);
   const role = computedRole(el);
   if (role === "slider" || role === "spinbutton" || role === "progressbar") {
@@ -689,11 +689,10 @@ export function computedStates(el: Element): AccessibleStates {
   if (checkedAttr === "true") checked = true;
   else if (checkedAttr === "false") checked = false;
   else if (checkedAttr === "mixed") checked = "mixed";
-  else if ((type === "checkbox" || type === "radio") && el.localName === "input") {
+  else if ((type === "checkbox" || type === "radio") && el instanceof HTMLInputElement) {
     // The control's checkedness, which a click or a script moves, not the checked attribute,
     // which only sets its default; an indeterminate checkbox is mixed.
-    const input = el as any;
-    checked = type === "checkbox" && input.indeterminate === true ? "mixed" : input.checked === true;
+    checked = type === "checkbox" && el.indeterminate === true ? "mixed" : el.checked === true;
   }
   // A checkable role that says nothing reports unchecked, not "no state".
   if (checked === null) {
@@ -714,16 +713,14 @@ export function computedStates(el: Element): AccessibleStates {
   else if (expandedAttr === "false") expanded = false;
   // A closed field with a picker is collapsed, and one whose picker is open is expanded, as a
   // browser reports the field; a list box has no picker of its own.
-  else if (tag === "select") {
-    const picker = el as HTMLSelectElement;
-    if (!picker.multiple && picker.size <= 1) expanded = selectPopupSerial() === picker.serial;
+  else if (el instanceof HTMLSelectElement) {
+    if (!el.multiple && el.size <= 1) expanded = selectPopupSerial() === el.serial;
   }
   let rangeNow: number | null = null;
-  if (tag === "input" && type === "range") {
+  if (type === "range" && el instanceof HTMLInputElement) {
     // A native range's position is its value property, which a drag or a step moves; the
     // attribute only sets the default it started at.
-    const field = el as HTMLInputElement;
-    rangeNow = Number(field.value);
+    rangeNow = Number(el.value);
   }
   let level = numberAttr(el, "aria-level") ?? 0;
   if (level === 0 && /^h[1-6]$/.test(tag)) level = Number(tag.slice(1));

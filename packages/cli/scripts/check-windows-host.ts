@@ -19,6 +19,7 @@ import {
   hostCompositorCompileCommand,
   hostSources,
   isCompositorBackend,
+  isPlatformSource,
 } from "../compiler/native-host.ts";
 
 const TARGET = "x86_64-windows-gnu";
@@ -39,10 +40,12 @@ try {
   // its device code and ABI flags are checked on every Windows GPU change.
   if (!sources.includes(D3D12)) sources.push(D3D12);
 
-  const builds: { source: string; cc: string; args: string[] }[] = sources.map((source, at) => {
+  const builds: { source: string; cc: string; args: string[] }[] = sources.map((source) => {
     const object = join(dir, basename(source).replace(/\.(c|cpp)$/, ".o"));
+    // picker-windows.cpp is C++ beside the platform host, so it is compiled the way windows.cpp
+    // is (zig c++), not with the portable sources' C flags. at === 0 alone missed it.
     const build =
-      at === 0
+      isPlatformSource(source, HOST, "linux", TARGET)
         ? hostCompileCommand(source, object, "linux", TARGET)
         : isCompositorBackend(source)
           ? hostCompositorCompileCommand(source, object)

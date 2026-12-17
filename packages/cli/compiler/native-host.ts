@@ -53,6 +53,12 @@ export const WINDOWS_COMPOSITOR_SOURCES = [
   "compositor/tiles.c",
   "compositor/chunks.c",
   "compositor/d3d11.cpp",
+  // The backend-neutral GPU scene and its D3D12 device: gpu_scene_win.c compiles the shared
+  // builder as C against the Windows command struct, and gpu_d3d12.cpp draws it. Both are inert
+  // unless NATIVE_GPU_RASTER=1 makes a frame take that path.
+  "compositor/gpu_atlas.c",
+  "compositor/gpu_scene_win.c",
+  "compositor/gpu_d3d12.cpp",
 ];
 
 /** The Wayland window layer and its checked-in protocol glue, for a Linux target. It is a
@@ -76,14 +82,45 @@ export const LINUX_WINDOW_SOURCES = [
   "vendor/wayland/tablet-v2-client-protocol.c",
 ];
 
+/** The Vulkan compositor backend, for a Linux target: the window presenter and the GPU rasterizer
+ *  draw through it, and libvulkan.so.1 is only ever opened at run time. The compositor core it
+ *  calls is part of the host source itself, as on macOS. */
+export const LINUX_GPU_SOURCES = [
+  "compositor/vulkan.c",
+  "compositor/gpu_vulkan.c",
+];
+
 /** Every source a build compiles into the host, the platform's own first. */
+
+/** The source that shows the platform's own file dialogs (host/picker-*), compiled the way the
+ *  platform's host source is. */
+export function pickerSource(hostDir: string, platform: NodeJS.Platform = process.platform,
+                             target = buildTarget()): string {
+  if (buildingWindows(platform, target)) return join(hostDir, "picker-windows.cpp");
+  return join(hostDir, platform === "darwin" ? "picker-macos.m" : "picker-linux.c");
+}
+
+/** Whether a source is compiled like the platform's host source (as Objective-C on macOS, C++
+ *  on Windows): the platform host itself, and the file dialogs beside it. */
+export function isPlatformSource(source: string, hostDir: string, platform: NodeJS.Platform = process.platform,
+                                 target = buildTarget()): boolean {
+  return resolve(source) === resolve(hostSource(hostDir, platform, target)) ||
+    resolve(source) === resolve(pickerSource(hostDir, platform, target));
+}
+
+/** Every source a build compiles into the host, the platform's own first. A build links the file
+ *  dialogs only when the app can open a picker (`withPickers`); everything else is shared. */
+
 export function hostSources(hostDir: string, platform: NodeJS.Platform = process.platform,
-                             target = buildTarget()): string[] {
-  const sources = [hostSource(hostDir, platform, target), ...HOST_COMMON_SOURCES.map((name) => join(hostDir, name))];
+                             target = buildTarget(), withPickers: boolean = true): string[] {
+  const sources = [hostSource(hostDir, platform, target)];
+  if (withPickers) sources.push(pickerSource(hostDir, platform, target));
+  sources.push(...HOST_COMMON_SOURCES.map((name) => join(hostDir, name)));
   if (buildingWindows(platform, target)) {
     for (const name of WINDOWS_COMPOSITOR_SOURCES) sources.push(join(hostDir, name));
   } else if (platform !== "darwin") {
     for (const name of LINUX_WINDOW_SOURCES) sources.push(join(hostDir, name));
+    for (const name of LINUX_GPU_SOURCES) sources.push(join(hostDir, name));
   }
   return sources;
 }
@@ -349,9 +386,10 @@ export function prepareMetalShaders(hostDir: string, buildDir: string,
   const source = inlineLocalIncludes(readFileSync(shaderPath, "utf8"), join(hostDir, "compositor"));
   const helperPath = join(hostDir, "compositor", "capture-shaders.m");
   const helperSource = readFileSync(helperPath, "utf8");
-  // The helper archives the pipelines shader_manifest.h names, so a change to the manifest is a
-  // change to what the build captures.
-  const manifestSource = readFileSync(join(hostDir, "compositor", "shader_manifest.h"), "utf8");
+  // The helper archives the pipelines shader_manifest.h names, so a change to the manifest (or to
+  // the Metal descriptor built from it) is a change to what the build captures.
+  const manifestSource = readFileSync(join(hostDir, "compositor", "shader_manifest.h"), "utf8") +
+    "\0" + readFileSync(join(hostDir, "compositor", "shader_manifest_metal.h"), "utf8");
   const headerPath = join(buildDir, METAL_SHADER_HEADER);
   const metallibPath = join(buildDir, "native-metal-shaders.metallib");
   const keyPath = headerPath + ".key";
