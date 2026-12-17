@@ -35,7 +35,7 @@ import { hasTransform, isBackFacing, pageMatrix, pageQuad, toLocalPoint } from "
 import { compositableBits } from "./animation.ts";
 import { LAYER_TRANSFORM, willChangeBits } from "./layers.ts";
 import { setPointHitsHook } from "./point-hook.ts";
-import { backdropReuses, damage, damageSerialsText, damageTouches, damageVerify, lastInkHitsDamage,noteScrollThumb, onDamagePath, paintBoundsOf, recordFullInk } from "./paint-damage.ts";
+import { backdropReuses, damage, damageSerialsText, damageTouches, damageVerify, lastInkHitsDamage,noteScrollThumb, AUTO_OUTLINE_WIDTH, onDamagePath, outlineReach, paintBoundsOf, recordFullInk } from "./paint-damage.ts";
 import { setPaintBoundsHook } from "./invalidation.ts";
 import { flushLayoutHook } from "./layout-flush-hook.ts";
 import { elementFilter, elementBackdropFilter } from "./filters.ts";
@@ -1449,6 +1449,31 @@ function paintFragments(el: Node, x: number, y: number, opacity: number, bsign: 
   // fragment is painted; otherwise no fragment of its subtree changed, and only the damage test
   // decides.
   const pathBlock = dcull && onDamagePath(el);
+  // An outlined inline box's ring reaches past its piece, so a line the clip misses by less than
+  // that reach still paints ink the clip shows: each line's cull grows by how far the outlined
+  // boxes on it reach. Without it, culling a line before its boxes are gathered loses the ring.
+  const lineOutline: number[] = [];
+  if (cull) {
+    for (let i = 0; i < n; i++) {
+      const ln = el.fragLine[i];
+      if (ln < 0) continue;
+      while (lineOutline.length <= ln) lineOutline.push(0);
+      let e: Node | null = fragmentBox(el, i);
+      while (e !== null && e !== el && display(e) === P.D_INLINE) {
+        // A box whose outline a clip-path or a mask would cut draws none (see below).
+        if (hasOutline(e) && e.sv[P.P_VISIBILITY] === P.VIS_VISIBLE && !hasClipPath(e) && !hasMask(e)) {
+          const reach = outlineReach(e);
+          if (reach > lineOutline[ln]) lineOutline[ln] = reach;
+        }
+        e = e.parentElement;
+      }
+    }
+  }
+  // The outlined inline boxes' pieces, one per line each box shows on, painted once every line
+  // is down: an outline goes over the content it surrounds, the text of later lines included.
+  const outlined: Node[] = [];
+  const outlineBox: number[] = [];
+  const outlineOpacity: number[] = [];
   for (let line = 0; line < el.lineBaseline.length; line++) {
     let bandY = 0;
     let bandH = 0;
@@ -1463,7 +1488,9 @@ function paintFragments(el: Node, x: number, y: number, opacity: number, bsign: 
       const top = lineTop[line];
       const bottom = lineBottom[line] + lhAll;
       const y0 = bsign > 0 ? y + top : y - bottom;
-      if (!inClip(x, y0, el.w, bottom - top)) {
+      // The rings of the line's outlined boxes go outside its band, on every side.
+      const reach = lineOutline[line] ?? 0;
+      if (!inClip(x - reach, y0 - reach, el.w + 2 * reach, bottom - top + 2 * reach)) {
         noteCulled(el);
         continue;
       }
@@ -1547,6 +1574,22 @@ function paintFragments(el: Node, x: number, y: number, opacity: number, bsign: 
         paintInlineBox(el, boxes[k], x0[k], x1[k], line, baseline, dy, x, y, inlineOpacity(el, boxes[k], opacity), extent, bsign);
       }
     };
+    // Each outlined box gets an outline around its piece on this line (CSS UI 4, outline
+    // properties: an inline box broken across lines is outlined fragment by fragment). Gathered
+    // before the damage test, since the outline reaches past the box's own rectangle.
+    for (let k = 0; k < boxes.length; k++) {
+      const e = boxes[k];
+      if (!hasOutline(e) || e.sv[P.P_VISIBILITY] !== P.VIS_VISIBLE) continue;
+      // A clip-path or a mask cuts what the box paints, outline included, and the line paints
+      // outside that clip: rather than an outline drawn past it, none.
+      if (hasClipPath(e) || hasMask(e)) continue;
+      const f = at[k];
+      const dy = el.fragStyle[f] === e ? el.fragTop[f] - (baseline - baselineOffset(e)) : 0;
+      const g = inlinePieceBox(el, e, x0[k], x1[k], line, baseline, dy, x, y, extent, bsign);
+      outlined.push(e);
+      outlineBox.push(g[0], g[1], g[2], g[3], g[4], g[5]);
+      outlineOpacity.push(inlineOpacity(el, e, opacity));
+    }
     for (let i = 0; i < n; i++) {
       if (el.fragLine[i] !== line) continue;
       flush(i);
@@ -1600,6 +1643,33 @@ function paintFragments(el: Node, x: number, y: number, opacity: number, bsign: 
     }
     flush(n);
   }
+  for (let k = 0; k < outlined.length; k++) {
+    const e = outlined[k];
+    const b = k * 6;
+    const w = outlineBox[b + 2];
+    const h = outlineBox[b + 3];
+    const r = borderRadii(e, w, h, outlineBox[b + 4] === 1, outlineBox[b + 5] === 1);
+    paintOutlineBox(e, outlineBox[b], outlineBox[b + 1], w, h, r, outlineOpacity[k]);
+  }
+}
+
+/**
+ * The border box of one inline box's piece on one line, across the [left, right] span its
+ * fragments take up there: [x, y, w, h, first, last], `first` and `last` 1 when the piece is the
+ * box's first or last (the ones that keep its start and end sides).
+ */
+function inlinePieceBox(el: Node, e: Node, left: number, right: number, line: number, baseline: number,
+  dy: number, x: number, y: number, extent: Map<Node, number[]>, bsign: number): number[] {
+  const m = fontMetrics(e);
+  const top = baseline - m[0] - e.sv[P.P_PADDING_TOP] - e.sv[P.P_BORDER_TOP_WIDTH] + dy;
+  const h = m[0] + m[1] + e.sv[P.P_PADDING_TOP] + e.sv[P.P_PADDING_BOTTOM] +
+    e.sv[P.P_BORDER_TOP_WIDTH] + e.sv[P.P_BORDER_BOTTOM_WIDTH];
+  // A turned frame's block axis may run towards the page's right, which the turn already mirrors.
+  const by = bsign > 0 ? y + top : y - top - h;
+  const ext = extent.get(e);
+  const first = ext === undefined || line === ext[0];
+  const last = ext === undefined || line === ext[1];
+  return [x + left, by, right - left, h, first ? 1 : 0, last ? 1 : 0];
 }
 
 /**
@@ -1614,16 +1684,10 @@ function paintInlineBox(el: Node, e: Node, left: number, right: number, line: nu
   const b = uniformBorder(e);
   const shadowed = boxShadows(e).length > 0;
   if (alpha(bg) === 0 && b === 0 && !hasBackgroundImage(e) && !shadowed) return;
-  const m = fontMetrics(e);
-  const top = baseline - m[0] - e.sv[P.P_PADDING_TOP] - e.sv[P.P_BORDER_TOP_WIDTH] + dy;
-  const h = m[0] + m[1] + e.sv[P.P_PADDING_TOP] + e.sv[P.P_PADDING_BOTTOM] +
-    e.sv[P.P_BORDER_TOP_WIDTH] + e.sv[P.P_BORDER_BOTTOM_WIDTH];
-  const w = right - left;
-  // A turned frame's block axis may run towards the page's right, which the turn already mirrors.
-  const bx = x + left, by = bsign > 0 ? y + top : y - top - h;
-  const ext = extent.get(e);
-  const first = ext === undefined || line === ext[0];
-  const last = ext === undefined || line === ext[1];
+  const piece = inlinePieceBox(el, e, left, right, line, baseline, dy, x, y, extent, bsign);
+  const bx = piece[0], by = piece[1], w = piece[2], h = piece[3];
+  const first = piece[4] === 1;
+  const last = piece[5] === 1;
   // A piece of a sliced box is drawn as a box of its own: only the first piece has a left edge
   // and only the last a right one, so the corners on the missing side stay square.
   const r = borderRadii(e, w, h, first, last);
@@ -3506,7 +3570,7 @@ function paintsInsideBox(el: Node): boolean {
   if (boxShadows(el).length > 0) return false;
   // A text shadow is painted beyond the glyphs, outside the box as easily as inside it.
   if (textShadows(el).length > 0) return false;
-  if (el.sv[P.P_OUTLINE_STYLE] !== 0 && el.sv[P.P_OUTLINE_WIDTH] > 0) return false;
+  if (hasOutline(el)) return false;
   // A replaced box or a control draws what its own object says, not only its box's decoration.
   const name = el.localName;
   if (name === "img" || name === "canvas" || name === "video" || name === "svg" ||
@@ -3546,7 +3610,7 @@ function computeFits(el: Node): boolean {
   if (hasTransform(el) || effectKind(el) !== 0) return false;
   if (hasClipPath(el) || hasMask(el) || willChangeBits(el) !== 0) return false;
   if (boxShadows(el).length > 0 || textShadows(el).length > 0) return false;
-  if (el.sv[P.P_OUTLINE_STYLE] !== 0 && el.sv[P.P_OUTLINE_WIDTH] > 0) return false;
+  if (hasOutline(el)) return false;
   const name = el.localName;
   if (name === "img" || name === "canvas" || name === "video" || name === "svg" ||
       name === "input" || name === "select" || name === "textarea") return false;
@@ -3776,32 +3840,88 @@ function paintContextBody(el: Node, x: number, y: number, parentOpacity: number,
   }
 }
 
+/** Whether a box draws an outline: any style but `none`, at a width above zero unless `auto`. */
+function hasOutline(el: Node): boolean {
+  const style = el.sv[P.P_OUTLINE_STYLE];
+  return style !== P.OLS_NONE && (style === P.OLS_AUTO || el.sv[P.P_OUTLINE_WIDTH] > 0);
+}
+
 /**
- * Paints an outline: a ring of `outline-width` around the border box, moved out by
- * `outline-offset`. It takes no room in layout, so it can overlap whatever is beside the box.
- * The four sides are drawn in the outline's style, as border sides are, and `auto` paints solid.
+ * The corner radii of an outline whose outer edge is `g` past the border edge (CSS UI 4, the
+ * outline-offset property: the outline follows the border-radius curve, as a box-shadow's spread
+ * does). A rounded corner grows by `g`, or shrinks for a negative one, down to square; a square
+ * corner stays square. The radii are scaled to fit the outline's box as border radii are.
  */
+function outlineRadii(r: Radii, g: number, w: number, h: number): Radii {
+  const out: Radii = [0, 0, 0, 0, 0, 0, 0, 0];
+  for (let i = 0; i < 8; i += 2) {
+    if (!(r[i] > 0) || !(r[i + 1] > 0)) continue;
+    const rx = r[i] + g;
+    const ry = r[i + 1] + g;
+    if (rx > 0 && ry > 0) {
+      out[i] = rx;
+      out[i + 1] = ry;
+    }
+  }
+  const fit = (sum: number, size: number) => (sum > 0 ? Math.max(0, size) / sum : 1);
+  const f = Math.min(1, fit(out[0] + out[2], w), fit(out[6] + out[4], w), fit(out[1] + out[7], h), fit(out[3] + out[5], h));
+  if (f < 1) for (let i = 0; i < 8; i++) out[i] *= f;
+  return out;
+}
+
+/** Paints a block box's outline around its border box. */
 function paintOutline(el: Node, x: number, y: number, opacity: number): void {
+  if (!hasOutline(el)) return;
+  paintOutlineBox(el, x, y, el.w, el.h, borderRadii(el, el.w, el.h), opacity);
+}
+
+/**
+ * Paints an outline around one border box (a block's, or one fragment of an inline box's): a ring
+ * of `outline-width` outside it, moved out by `outline-offset`. It takes no room in layout, so it
+ * can overlap whatever is beside the box. The four sides are drawn in the outline's style, as
+ * border sides are, and the ring follows the box's rounded corners.
+ *
+ * A negative offset moves the outline into the box, but never so far that the outline's outer
+ * edge is less than twice `outline-width` across, in each dimension on its own (CSS UI 4,
+ * outline-offset): a large negative offset leaves a box filled with outline, centred on the box.
+ */
+function paintOutlineBox(el: Node, bx: number, by: number, bw: number, bh: number, r: Radii, opacity: number): void {
   const style = el.sv[P.P_OUTLINE_STYLE];
   if (style === P.OLS_NONE) return;
-  const t = el.sv[P.P_OUTLINE_WIDTH];
+  const auto = style === P.OLS_AUTO;
+  // `auto` draws the platform's ring at its own width, whatever `outline-width` says.
+  const t = auto ? AUTO_OUTLINE_WIDTH : el.sv[P.P_OUTLINE_WIDTH];
   if (!(t > 0)) return;
   const o = el.sv[P.P_OUTLINE_OFFSET];
-  const X = x - o - t;
-  const Y = y - o - t;
-  const W = el.w + 2 * (o + t);
-  const H = el.h + 2 * (o + t);
-  if (W <= 0 || H <= 0) return;
+  const g = o + t;
+  let X = bx - g;
+  let Y = by - g;
+  let W = bw + 2 * g;
+  let H = bh + 2 * g;
+  if (W < 2 * t) {
+    W = 2 * t;
+    X = bx + bw / 2 - t;
+  }
+  if (H < 2 * t) {
+    H = 2 * t;
+    Y = by + bh / 2 - t;
+  }
+  const rr = outlineRadii(r, g, W, H);
   const c = el.sv[P.P_OUTLINE_COLOR];
-  const color = withOpacity(c < 0 ? el.sv[P.P_COLOR] : c, opacity);
-  if (style === P.OLS_AUTO) {
+  if (auto) {
     // `outline-style: auto` takes the platform's wider halo shape, but its colour is the author's
     // `outline-color` when the page gives one; the focus ring's own colour is only the default.
-    const ring = c < 0 ? systemFocusRingColor() : c;
-    hostFillRing(X - 1, Y - 1, W + 2, H + 2, 6, t + 2, withOpacity(ring, opacity));
+    const ring = withOpacity(c < 0 ? systemFocusRingColor() : c, opacity);
+    if (rounded(rr)) fillRoundRing(X - 1, Y - 1, W + 2, H + 2, outlineRadii(rr, 1, W + 2, H + 2), t + 2, ring);
+    else hostFillRing(X - 1, Y - 1, W + 2, H + 2, 6, t + 2, ring);
     return;
   }
+  const color = withOpacity(c < 0 ? el.sv[P.P_COLOR] : c, opacity);
   const drawn = style + 1;
+  if (rounded(rr)) {
+    if (alpha(color) > 0) paintRoundedBorder(el.serial, drawn, color, X, Y, W, H, rr, t);
+    return;
+  }
   const sideH = Math.max(0, H - 2 * t);
   paintBorderSide(drawn, color, X, Y, W, t, false, true);
   paintBorderSide(drawn, color, X, Y + H - t, W, t, false, false);
