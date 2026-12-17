@@ -113,7 +113,13 @@ function runRows(base: string): void {
             history.pushState({ n: 1 }, "", "/one");
             history.pushState({ n: 2 }, "", "/two");
             history.back();
-            window.reset();
+            // A classic script publishes its top-level names as window properties, so a page that
+            // defines a global reset() leaves it on the window. Teardown must still reach the
+            // runtime's own reset: the page's helper would run against the next page's document.
+            (window as any).reset = () => {
+              throw new Error("a page's reset() ran during teardown");
+            };
+            window.resetPageState();
             let leaked = 0;
             window.addEventListener("popstate", () => leaked++);
             const restored = history.scrollRestoration;
