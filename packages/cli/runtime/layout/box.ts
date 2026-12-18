@@ -586,7 +586,7 @@ function layoutBoxFull(el: Node, cbW: number, cbH: number, fixedW: number, fixed
     } else if (isLanesContainer(el)) {
       h = layoutGridLanes(el, inlineAvail, basis, plL, ptL);
     } else if (isGridContainer(el)) {
-      h = layoutGrid(el, inlineAvail, basis, plL, ptL);
+      h = layoutGrid(el, inlineAvail, basis, plL, ptL, cbW, cbH);
     } else if (isMulticol(el)) {
       h = layoutMulticol(el, inlineAvail, basis, plL, ptL);
       blockFlow = true;
