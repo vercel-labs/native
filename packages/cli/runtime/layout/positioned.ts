@@ -300,9 +300,10 @@ export function placeOutOfFlow(el: Node): void {
   // the two swap over. The initial containing block is the viewport, which takes the page's axes.
   const cbEl = cb !== null ? cb : document.documentElement as Node;
   // Whether the containing block's own axes run down the page: a grid area's box is measured in page
-  // space, but its axes still turn with the grid's writing mode (CSS Writing Modes 3 §7.1).
+  // space, but its axes still turn with the grid's writing mode (CSS Writing Modes 3 §7.1), which a
+  // grid laid out in page space leaves off its `vtext` flag.
   const cbTurned = cb !== null
-    ? !inlineCb && (gridArea || cb.vtext !== 0)
+    ? !inlineCb && (gridArea ? isVerticalText(cbEl) : cb.vtext !== 0)
     : isVerticalText(cbEl);
   const turnedCb = cbTurned && !gridArea;
   const cbWm = usedWritingMode(cbEl);

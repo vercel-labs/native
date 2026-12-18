@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 // A square one, so that the grid cases read the same whichever way its tracks are measured.
 const GRID_VERTICAL = "display: grid; width: 80px; height: 80px; " +
   "writing-mode: vertical-rl; grid-template: 1fr / 1fr;";
+const GRID_HORIZONTAL = "display: grid; width: 80px; height: 80px; grid-template: 1fr / 1fr;";
 const CASES: [id: string, cb: string, item: string][] = [
   ["center", "", "inset: 0; place-self: center;"],
   ["endStart", "", "inset: 0; align-self: end; justify-self: start;"],
@@ -38,6 +39,9 @@ const CASES: [id: string, cb: string, item: string][] = [
   ["gridVertFill", GRID_VERTICAL, "inset: 0;"],
   ["gridVertEnd", GRID_VERTICAL, "inset: 0; width: 20px; height: 10px; justify-self: end; align-self: start;"],
   ["gridVertStart", GRID_VERTICAL, "inset: 0; width: 20px; height: 10px; justify-self: start; align-self: end;"],
+  // A horizontal grid keeps the page's axes, so justify-self runs along x and align-self along y.
+  ["gridEndStart", GRID_HORIZONTAL, "inset: 0; width: 20px; height: 10px; justify-self: end; align-self: start;"],
+  ["gridRtlStart", "direction: rtl; " + GRID_HORIZONTAL, "inset: 0; width: 20px; height: 10px; justify-self: start; align-self: end;"],
 ];
 
 const PAGE = `<!doctype html>
@@ -108,6 +112,12 @@ const EXPECTED: Record<string, string> = {
   // align-self starts this one at the right edge of the cell and justify-self ends it at the bottom.
   gridVertEnd: "60,70,20x10",
   gridVertStart: "0,0,20x10",
+  // A grid laid out in page space still has the page's axes, so the two stay unswapped: end on the
+  // x axis and start down it.
+  gridEndStart: "60,0,20x10",
+  // A right-to-left horizontal grid starts on the right, so justify-self: start is the right edge
+  // and align-self: end the bottom.
+  gridRtlStart: "60,70,20x10",
 };
 
 let failed = 0;
